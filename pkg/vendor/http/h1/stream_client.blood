@@ -15,8 +15,9 @@
 ///
 /// Reuses `pkg/http`'s existing URL validation (`parse_url`, `fetch_valid_host`), SSRF checks
 /// (`fetch_addresses`), request serializer (`format_request_head`), response head scanner/parser
-/// (`take_final_head` -> `parse_reply_head`, rejecting `Transfer-Encoding` + `Content-Length`
-/// smuggling and skipping bounded `1xx` interim heads), incremental body framing
+/// (`take_final_head` -> `parse_reply_head_span`, rejecting `Transfer-Encoding` +
+/// `Content-Length` smuggling, skipping bounded `1xx` interim heads and refusing one that closes or
+/// upgrades the connection), incremental body framing
 /// (`response_decode_step_bounded`, `ChunkedDecoder`), and WHATWG §9.2.6 SSE parser (`SseParser`).
 ///
 /// TLS I/O runs strictly through the `http.Tls` service (host validation still reuses
@@ -802,7 +803,7 @@ priv fn stream_read_head(
     cancel: Option<std.tasks.CancelToken>,
     method: Method,
     url: str,
-) -> ReplyHead needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { ClientError } {
+) -> (ReplyHead, ClientHeaders) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { ClientError } {
     let scan: u64 = 0u64
     let interim: u8 = 0u8
     let continued: bool = false
@@ -810,7 +811,7 @@ priv fn stream_read_head(
     let is_tls: bool = transport is StreamTransport.Tls { .. }
     loop {
         stream_check_cancel(cancel, method, url)?
-        let parsed: Option<ReplyHead> = try {
+        let parsed: Option<(ReplyHead, u64)> = try {
             take_final_head(mut rx, mut scan, mut interim, mut continued, head_only, head_limit)?
         } catch {
             http.BadReply { at } => {
@@ -821,10 +822,11 @@ priv fn stream_read_head(
             },
         }
         match parsed {
-            .Some(h) => {
+            .Some((h, head_start)) => {
                 if h.body_start > max_rx {
                     fail stream_malformed_err(method, url, 0u16, ClientHeaders.new(), "response headers exceed limit of $head_limit bytes")
                 }
+                let hdrs = client_fetch_parse_headers(rx.view_of()[head_start..h.body_start - 2], method, url, h.status)?
                 if is_tls {
                     consume_zeroize(mut rx, h.body_start)
                 } else {
@@ -843,7 +845,7 @@ priv fn stream_read_head(
                         rx = move compact
                     }
                 }
-                break h
+                break (h, hdrs)
             },
             .None => {
                 if rx.len() >= max_rx {
@@ -902,7 +904,7 @@ priv fn stream_exchange_open(
     let head_res: Result<(ReplyHead, ClientHeaders), ClientError> = try {
         stream_check_cancel(cancel, req.method, req.url)?
         stream_transport_write(mut transport, wire_req, head_deadline, cancel, req.method, req.url)?
-        let h: ReplyHead = stream_read_head(
+        let (h, hdrs) = stream_read_head(
             mut transport,
             mut rx,
             req.method is Method.Head,
@@ -913,7 +915,6 @@ priv fn stream_exchange_open(
             req.method,
             req.url,
         )?
-        let hdrs: ClientHeaders = client_fetch_parse_headers(h.headers, req.method, req.url, h.status)?
         if cfg.max_body_bytes is .Some(max) {
             if h.framing is BodyFraming.Sized { len } && len > max {
                 fail stream_too_large_err(req.method, req.url, h.status, hdrs, len, max)
@@ -991,7 +992,13 @@ priv fn stream_dial_addrs(
             .None => read_deadline(std.sys.Clock.now(), CLIENT_FETCH_NO_TIMEOUT_MS),
         }
         let dialed: Result<std.os.Fd, FetchError> = try {
-            Result<std.os.Fd, FetchError>.Ok { value: fetch_dial_one(addrs[i], port, eff_deadline)? }
+            let is_v4: bool = http.parse_ip(addrs[i]) is Option.Some { value: http.Ip.V4 { .. } }
+            let attempt_dl: u64 = if is_v4 && deadline is .Some(_) {
+                fetch_attempt_deadline(eff_deadline, fetch_remaining_dialable(addrs, i))?
+            } else {
+                eff_deadline
+            }
+            Result<std.os.Fd, FetchError>.Ok { value: fetch_dial_one(addrs[i], port, attempt_dl)? }
         } catch {
             err => Result<std.os.Fd, FetchError>.Err { error: err },
         }
@@ -1016,7 +1023,11 @@ priv fn stream_dial_addrs(
                     .Some(d) => d.phase,
                     .None => TimeoutPhase.Connect,
                 }
-                fail stream_req_err(method, url, RequestError.Timeout { phase })
+                let err: ClientError = stream_req_err(method, url, RequestError.Timeout { phase })
+                if i + 1u64 >= addrs.len() || std.sys.Clock.now() >= eff_deadline || fetch_remaining_dialable(addrs, i + 1u64) == 0u64 {
+                    fail err
+                }
+                continue(i + 1u64, Option.Some { value: err })
             },
             .Err(error) => {
                 stream_check_cancel(cancel, method, url)?

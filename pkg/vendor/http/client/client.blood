@@ -29,15 +29,15 @@ pub enum http.Scheme {
 /// A URL `request_text` can send to: its scheme, a host, the port (the scheme's own unless the URL
 /// gives one), and the request target (`/` when the URL has no path).
 pub struct http.Url {
-    scheme: Scheme,
-    host: str,
-    port: u16,
-    target: str,
+    pub scheme: Scheme,
+    pub host: str,
+    pub port: u16,
+    pub target: str,
 }
 
 /// A URL `request_text` can't use: not `http://` or `https://`, no host, or a bad port.
 pub struct http.BadUrl {
-    url: str,
+    pub url: str,
 }
 
 /// A URL this client cannot fetch: it has no TLS, so an `https` URL is refused here instead of
@@ -45,30 +45,31 @@ pub struct http.BadUrl {
 /// client would need, so the refusal names what was asked for.
 @derive(std.Eq, std.Show)
 pub struct http.NoTls {
-    host: str,
-    port: u16,
+    pub host: str,
+    pub port: u16,
 }
 
 /// A response that isn't HTTP/1.x, or whose framing doesn't hold together: `at` is the byte
 /// offset where it stopped making sense.
 @derive(Copy)
 pub struct http.BadReply {
-    at: u64,
+    pub at: u64,
 }
 
 /// A body larger than the cap its reader was given: `len` is the size the framing asks for (decoded for chunked).
 @derive(Copy)
 pub struct http.BodyTooLarge {
-    len: u64,
-    max: u64,
+    pub len: u64,
+    pub max: u64,
 }
 
-/// A response: its status, its header lines as sent (`Name: value\r\n` each), and its body.
+/// A response: its status, its header lines as sent (`Name: value\r\n` each), and its body. Bytes
+/// that are not UTF-8 read as `U+FFFD` in `headers` and `trailers`.
 pub struct http.Reply {
-    status: u16,
-    headers: str,
-    body: Vec<u8>,
-    trailers: str = "",
+    pub status: u16,
+    pub headers: str,
+    pub body: Vec<u8>,
+    pub trailers: str = "",
 }
 
 /// Whether `url`'s authority holds `@` (userinfo, deprecated by RFC 9110 §4.2.4), including an
@@ -86,7 +87,7 @@ priv fn authority_has_at(url: str) -> bool {
 
 @cold
 priv fn parse_url_slow(url: str) -> http.Url fails { http.BadUrl } {
-    let u: std.url.UrlView = try {
+    let u: std.url.View = try {
         std.url.parse_view(url)?
     } catch {
         std.Malformed { at: _ } => fail http.BadUrl { url: url.clone() },
@@ -215,7 +216,7 @@ priv fn http.request_line_ok(s: str) -> bool {
 }
 
 /// Whether `host` may stand in `Host:`: a strict RFC 4291 bracketed IPv6 literal or an RFC 3986
-/// `reg-name` (no whitespace, controls, port colon, brackets, or invalid delimiters/escapes).
+/// `reg-name` excluding `,` (no whitespace, controls, port colon, brackets, or invalid delimiters/escapes).
 priv fn http.host_ok(host: str) -> bool {
     if host.len == 0 { return false }
     if host.byte(0) == 91 {
@@ -240,6 +241,7 @@ priv const REQ_HDR_ACCEPT: u8 = 1u8
 priv const REQ_HDR_CONN: u8 = 2u8
 priv const REQ_HDR_EXPECT: u8 = 4u8
 priv const REQ_HDR_TRACE_SECRET: u8 = 8u8
+priv const REQ_HDR_USER_AGENT: u8 = 16u8
 
 @overflow(wrap)
 priv fn scan_req_headers(headers: str) -> Option<u8> {
@@ -264,6 +266,8 @@ priv fn scan_req_headers(headers: str) -> Option<u8> {
             10u64 => if is_hdr_connection(bs, at) {
                 if !connection_value_ok(bs, colon + 1u64, eol) { return .None }
                 flags = flags | REQ_HDR_CONN
+            } else if eq_ci_at(bs, at, b"user-agent") {
+                flags = flags | REQ_HDR_USER_AGENT
             },
             13u64 => if eq_ci_at(bs, at, b"authorization") { flags = flags | REQ_HDR_TRACE_SECRET },
             14u64 => if is_hdr_content_length(bs, at) { return .None },
@@ -278,8 +282,8 @@ priv fn scan_req_headers(headers: str) -> Option<u8> {
 
 /// The request bytes: request line, `Host`, the caller's `headers` (whole lines, each ending
 /// `\r\n`), `Content-Length` when there is a body or the method carries one, then the body.
-/// `Accept: */*` is written only when the caller's `headers` name no `Accept` (any case), so a
-/// caller that sets its own never sends two.
+/// `User-Agent: blood` and `Accept: */*` are each written only when the caller's `headers`
+/// do not already name them (any case), so a caller that sets its own never sends two.
 pub fn http.request_text(method: http.Method, u: http.Url, headers: str, body: str) -> str fails { http.BadUrl, http.NoTls } {
     http.request_text_accept(method, u, "*/*", headers, body)?
 }
@@ -292,7 +296,7 @@ pub fn http.request_text_accept(method: http.Method, u: http.Url, accept: str, h
     request_text_body(method, u, accept, headers, body)?
 }
 
-/// The request bytes for an `https` `Url`, which `fetch.blood` seals under TLS: every check the
+/// The HTTP/1.1 request bytes for an `https` `Url`, to be sent over TLS: every check the
 /// cleartext writer makes (no CRLF/control bytes, no caller framing headers), without `NoTls`.
 pub fn http.request_text_tls(method: http.Method, u: http.Url, headers: str, body: str) -> str fails { http.BadUrl } {
     request_text_body(method, u, "*/*", headers, body)?
@@ -345,12 +349,20 @@ priv fn request_wire_head(method: Method, u: Url, accept: str, headers: str, fra
         out.push(":")
         out.push_u64(port.to_u64())
     }
-    if (hflags & REQ_HDR_ACCEPT) == 0u8 {
+    if (hflags & (REQ_HDR_USER_AGENT | REQ_HDR_ACCEPT)) == 0u8 {
         out.push("\r\nUser-Agent: blood\r\nAccept: ")
         out.push(accept)
         out.push("\r\n")
     } else {
-        out.push("\r\nUser-Agent: blood\r\n")
+        out.push("\r\n")
+        if (hflags & REQ_HDR_USER_AGENT) == 0u8 {
+            out.push("User-Agent: blood\r\n")
+        }
+        if (hflags & REQ_HDR_ACCEPT) == 0u8 {
+            out.push("Accept: ")
+            out.push(accept)
+            out.push("\r\n")
+        }
     }
     if (hflags & REQ_HDR_CONN) == 0u8 {
         out.push(if keep_alive { "Connection: keep-alive\r\n" } else { "Connection: close\r\n" })
@@ -472,18 +484,100 @@ priv fn final_coding_ci(rx: [u8], from: u64, to: u64, lit: str) -> bool requires
 pub enum http.BodyFraming { Empty, Chunked, Sized { len: u64 }, UntilClose }
 
 /// A parsed HTTP/1.x response head: status, HTTP/1 minor version (`0` or `1`), header lines, framing, and body start offset.
-pub struct http.ReplyHead { status: u16, minor: u8 = 1, headers: str, framing: http.BodyFraming, body_start: u64 }
+/// Bytes that are not UTF-8 read as `U+FFFD` in `headers`.
+pub struct http.ReplyHead { pub status: u16, pub minor: u8 = 1, pub headers: str, pub framing: http.BodyFraming, pub body_start: u64 }
 
 /// Borrow-friendly parsed HTTP/1.x response head referencing `rx[head_start..head_end]` directly
-/// (already validated as UTF-8) without allocating an owned header `str`.
+/// without allocating an owned header `str`. Field values may hold RFC 9110 `obs-text`
+/// (`0x80..=0xff`) that is not UTF-8.
 @derive(Copy)
-pub struct http.ReplyHeadSpan { status: u16, minor: u8 = 1, head_start: u64, head_end: u64, framing: http.BodyFraming, body_start: u64 }
+pub struct http.ReplyHeadSpan { pub status: u16, pub minor: u8 = 1, pub head_start: u64, pub head_end: u64, pub framing: http.BodyFraming, pub body_start: u64 }
 
-/// Parses an HTTP/1.x response head (status line through blank line) and validates/reads its
-/// framing headers (`Transfer-Encoding`, `Content-Length`) and UTF-8 header bytes in one pass
-/// without copying headers into an owned `str`.
+/// Whether `at` starts an HTTP/1.x continuation line (`SP` or `HTAB` immediately after `\r\n`)
+/// within `rx[0..limit]`.
+priv fn is_obs_fold_at(rx: [u8], at: u64, limit: u64) -> bool requires limit <= rx.len() {
+    at >= 2 && at < limit && rx[at - 2] == '\r' && rx[at - 1] == '\n' && http.is_ows(rx[at])
+}
+
+/// Whether `BadReply { at }` from `parse_reply_head_span` landed either on a continuation line
+/// itself or on a header line immediately followed by one (for example `Content-Length:\r\n 2`,
+/// which `parse_reply_head_span` validates before advancing to the next line).
+priv fn is_obs_fold_failure(rx: [u8], at: u64, limit: u64) -> bool requires limit <= rx.len() {
+    if at >= limit { return false }
+    if is_obs_fold_at(rx, at, limit) { return true }
+    let cr = http.line_end_of(rx, at, limit)
+    cr < limit && limit - cr >= 3 && is_obs_fold_at(rx, cr + 2, limit)
+}
+
+/// Collapses RFC 9112 section 5.2 `obs-fold` (`OWS CRLF RWS`) sequences in the HTTP/1.x response
+/// head `buf[0..limit]` to a single `SP` in place, shifting any trailing bytes past `limit` left
+/// and zeroizing the vacated tail. Returns the shortened head length, or `None` when no fold was
+/// found. Leading whitespace on the first line after the status line (no preceding header field)
+/// is left untouched, and scanning stops at the first blank line or malformed line so the follow-up
+/// parse still rejects it with its original boundary intact.
+@cold
+priv fn unfold_reply_head_in_place(mut buf: std.bytes.Bytes, limit: u64) -> Option<u64>
+    requires limit <= buf.len() {
+    let status_end = http.line_end_of(buf.view_of(), 0, limit)
+    if status_end >= limit || limit - status_end < 2 { return .None }
+    if buf.byte(status_end) != '\r' || buf.byte(status_end + 1) != '\n' { return .None }
+    let head_start = status_end + 2
+    let r = head_start
+    let w = head_start
+    let changed = false
+    let seen_header = false
+    loop {
+        if r >= limit { break }
+        let cr = http.line_end_of(buf.view_of(), r, limit)
+        if cr >= limit || limit - cr < 2 || cr == r { break }
+        if buf.byte(cr) != '\r' || buf.byte(cr + 1) != '\n' { break }
+        let next = cr + 2
+        if seen_header && http.is_ows(buf.byte(r)) {
+            if scan_field_value_inner(buf.view_of(), r, cr) != cr { break }
+            // Drop the previous line's CRLF and trailing OWS, then emit one SP.
+            // `w <= r` before this step, so `w` stays strictly below `r` and `s`.
+            w -= 2
+            while w > head_start && http.is_ows(buf.byte(w - 1)) {
+                w -= 1
+            }
+            buf.set(w, ' ')
+            w += 1
+            let s = r
+            while s < cr && http.is_ows(buf.byte(s)) {
+                s += 1
+            }
+            let keep = next - s
+            buf.copy_within(w, s, keep)
+            w += keep
+            r = next
+            changed = true
+        } else {
+            let tok = http.token_end(buf.view_of(), r, cr)
+            if tok == r || tok >= cr || buf.byte(tok) != ':' { break }
+            if scan_field_value_inner(buf.view_of(), tok + 1, cr) != cr { break }
+            seen_header = true
+            let keep = next - r
+            if changed { buf.copy_within(w, r, keep) }
+            w += keep
+            r = next
+        }
+    }
+    if !changed { return .None }
+    let new_limit = w + (limit - r)
+    let tail = buf.len() - r
+    if tail > 0 { buf.copy_within(w, r, tail) }
+    buf.truncate_zeroize(w + tail)
+    .Some(new_limit)
+}
+
+/// Reads a response head and its framing headers (`Transfer-Encoding`, `Content-Length`) in one
+/// pass without copying. `rx` must hold all of it, including the blank line that ends it; anything
+/// less fails `BadReply`. Rejects `obs-fold` continuation lines because `rx` is borrowed in place;
+/// call [[http.parse_reply_head]] or [[http.parse_reply]] to unfold them. The status is any three
+/// digits from `100` to `999`, reported unchanged; RFC 9110 §15 has a client treat one above `599`
+/// as a server error.
 @overflow(wrap)
-priv fn parse_reply_head_inner(rx: [u8], head_only: bool, check_utf8: bool) -> http.ReplyHeadSpan fails { http.BadReply } {
+pub fn http.parse_reply_head_span(rx: [u8], head_only: bool) -> http.ReplyHeadSpan fails { http.BadReply } {
     let capped: bool = rx.len > http.MAX_REPLY_HEAD + 2u64
     let limit: u64 = if capped { http.MAX_REPLY_HEAD + 2u64 } else { rx.len }
     if limit < 12u64 || (std.bytes.load_u64_le(rx, 0u64) & 0xfeff_ffff_ffff_ffffu64) != 0x302e_312f_5054_5448u64 || rx[8u64] != 32u8 {
@@ -495,14 +589,14 @@ priv fn parse_reply_head_inner(rx: [u8], head_only: bool, check_utf8: bool) -> h
         if le < 12u64 { fail http.BadReply { at: 0u64 } }
         if le == limit { fail http.BadReply { at: if capped { http.MAX_REPLY_HEAD } else { limit } } }
         let d0e: u8 = rx[9u64] - 48u8; let d1e: u8 = rx[10u64] - 48u8; let d2e: u8 = rx[11u64] - 48u8
-        if d0e > 9u8 || d1e > 9u8 || d2e > 9u8 || le == 12u64 || rx[12u64] != 32u8 || d0e == 0u8 || d0e > 5u8 { fail http.BadReply { at: 9u64 } }
+        if d0e > 9 || d1e > 9 || d2e > 9 || le == 12 || rx[12] != ' ' || d0e == 0 { fail http.BadReply { at: 9 } }
         fail http.BadReply { at: status_end }
     }
     let minor: u8 = rx[7u64] - 48u8
     let d0: u8 = rx[9u64] - 48u8
     let d1: u8 = rx[10u64] - 48u8
     let d2: u8 = rx[11u64] - 48u8
-    if d0 == 0u8 || d0 > 5u8 || d1 > 9u8 || d2 > 9u8 || status_end == 12u64 || rx[12u64] != 32u8 {
+    if d0 == 0 || d0 > 9 || d1 > 9 || d2 > 9 || status_end == 12 || rx[12] != ' ' {
         if line_end_of(rx, 9u64, 12u64) < 12u64 { fail http.BadReply { at: 0u64 } }
         fail http.BadReply { at: 9u64 }
     }
@@ -510,7 +604,6 @@ priv fn parse_reply_head_inner(rx: [u8], head_only: bool, check_utf8: bool) -> h
     let head_start: u64 = status_end + 2u64
     let seen_framing: HeadFraming = HeadFraming.None
     let count: u64 = 0u64
-    let has_non_ascii: bool = false
     let at: u64 = head_start
     let head_end: u64 = loop {
         if at + 1u64 >= limit { fail http.BadReply { at: if capped { http.MAX_REPLY_HEAD } else { at } } }
@@ -525,21 +618,13 @@ priv fn parse_reply_head_inner(rx: [u8], head_only: bool, check_utf8: bool) -> h
             let c: u64 = scan_byte_inner(rx, at, eol, 58u8)
             fail http.BadReply { at: if c == at || c >= eol { at } else { tok } }
         }
-        let cr: u64 = if check_utf8 && !has_non_ascii {
-            let s: u64 = scan_field_value_ascii(rx, tok + 1u64, limit)
-            if s < limit && rx[s] >= 128u8 {
-                has_non_ascii = true
-                scan_field_value_inner(rx, s + 1u64, limit)
-            } else { s }
-        } else {
-            scan_field_value_inner(rx, tok + 1u64, limit)
-        }
+        let cr = scan_field_value_inner(rx, tok + 1, limit)
         if cr + 1u64 >= limit { fail http.BadReply { at: if capped { http.MAX_REPLY_HEAD } else { at } } }
         if rx[cr] != 13u8 || rx[cr + 1u64] != 10u8 { fail http.BadReply { at: cr } }
         match tok - at {
             10u64 => if is_hdr_connection(rx, at) {
                 let tokens = ConnTokens { close: false, keep_alive: false, upgrade: false }
-                let bad = scan_connection_tokens(rx, tok + 1u64, cr, mut tokens)
+                let bad = scan_connection_list(rx, tok + 1, cr, .Allow, mut tokens)
                 if bad != cr { fail BadReply { at: bad } }
             },
             14u64 => if is_hdr_content_length(rx, at) {
@@ -571,13 +656,12 @@ priv fn parse_reply_head_inner(rx: [u8], head_only: bool, check_utf8: bool) -> h
         }
         at = cr + 2u64
     }
-    if (status < 200u16 || status == 204u16) && !(seen_framing is HeadFraming.None) {
-        fail BadReply { at: head_start }
+    let bad_framing = match seen_framing {
+        .None => false,
+        .Length { len } => status < 200 || ((status == 204 || status == 205) && len != 0),
+        .Chunked => status < 200 || status == 204,
     }
-    if status == 205u16 && seen_framing is .Length(n) && n != 0u64 { fail BadReply { at: head_start } }
-    if check_utf8 && has_non_ascii {
-        try { std.bytes.validate_utf8(rx[head_start..head_end])? } catch { std.Malformed { at: bad } => fail http.BadReply { at: head_start + bad } }
-    }
+    if bad_framing { fail BadReply { at: head_start } }
     let bodiless: bool = head_only || status == 204u16 || status == 304u16 || (status >= 100u16 && status < 200u16)
     let framing: http.BodyFraming = if bodiless {
         http.BodyFraming.Empty
@@ -591,16 +675,59 @@ priv fn parse_reply_head_inner(rx: [u8], head_only: bool, check_utf8: bool) -> h
     http.ReplyHeadSpan { status, minor, head_start, head_end, framing, body_start: head_end + 2u64 }
 }
 
-/// Reads a response head. `rx` must hold all of it, including the blank line that ends it;
-/// anything less fails `BadReply`.
-pub fn http.parse_reply_head_span(rx: [u8], head_only: bool) -> http.ReplyHeadSpan fails { http.BadReply } {
-    parse_reply_head_inner(rx, head_only, true)?
+/// Cold fallback for [[http.parse_reply_head]] when `parse_reply_head_span` stops at an `obs-fold`
+/// continuation line. Enforces `MAX_REPLY_HEAD` on the wire bytes before copying the head, unfolds
+/// into a zeroized scratch buffer, and preserves `body_start` as the original offset in `rx`.
+@cold
+priv fn parse_reply_head_folded(rx: [u8], head_only: bool, first_at: u64) -> http.ReplyHead
+    fails { http.BadReply } {
+    let capped = rx.len() > http.MAX_REPLY_HEAD + 2
+    let limit = if capped { http.MAX_REPLY_HEAD + 2 } else { rx.len() }
+    if first_at < 2 || first_at >= limit { fail http.BadReply { at: first_at } }
+    let status_end = http.line_end_of(rx, 0, limit)
+    if status_end >= limit || limit - status_end < 2 || first_at <= status_end + 2 {
+        fail http.BadReply { at: first_at }
+    }
+    if !is_obs_fold_failure(rx, first_at, limit) { fail http.BadReply { at: first_at } }
+    let scan: u64 = 0
+    let wire_end = http.scan_head(rx[0..limit], mut scan) catch {
+        std.NotFound => fail http.BadReply {
+            at: if capped { http.MAX_REPLY_HEAD } else { first_at },
+        },
+    }
+    let tmp = std.bytes.Bytes.with_capacity(wire_end)
+    defer tmp.zeroize()
+    tmp.push_bytes(rx[0..wire_end])
+    let .Some(unfolded_end) = unfold_reply_head_in_place(mut tmp, wire_end) else {
+        fail http.BadReply { at: first_at }
+    }
+    let sp = http.parse_reply_head_span(tmp.view_of()[0..unfolded_end], head_only)?
+    let head = reply_head_at(tmp.view_of(), sp)
+    http.ReplyHead {
+        status: head.status,
+        minor: head.minor,
+        headers: move head.headers,
+        framing: head.framing,
+        body_start: wire_end,
+    }
 }
 
-/// Parses an HTTP/1.x response head and copies its validated header block into an owned `str`.
+/// [[http.parse_reply_head_span]] with the header block copied into an owned `str`, where bytes that
+/// are not UTF-8 become `U+FFFD`. Collapses RFC 9112 section 5.2 `obs-fold` continuation lines to a
+/// single `SP` while keeping `body_start` at the original offset in `rx` and enforcing
+/// `MAX_REPLY_HEAD` against the wire bytes (if a malformed line follows a fold, `BadReply.at`
+/// points into the unfolded head).
 pub fn http.parse_reply_head(rx: [u8], head_only: bool) -> http.ReplyHead fails { http.BadReply } {
-    let sp: http.ReplyHeadSpan = parse_reply_head_inner(rx, head_only, false)?
-    let headers: str = try { http.text(rx, sp.head_start, sp.head_end)? } catch { std.Malformed { at } => fail http.BadReply { at: sp.head_start + at } }
+    let sp = http.parse_reply_head_span(rx, head_only) catch {
+        http.BadReply { at } => return parse_reply_head_folded(rx, head_only, at)?,
+    }
+    reply_head_at(rx, sp)
+}
+
+/// The owned head for `sp`, which was parsed from `rx`.
+priv fn reply_head_at(rx: [u8], sp: ReplyHeadSpan) -> ReplyHead
+    requires sp.head_start <= sp.head_end && sp.head_end <= rx.len() {
+    let headers = std.text.from_utf8_lossy(rx[sp.head_start..sp.head_end])
     http.ReplyHead { status: sp.status, minor: sp.minor, headers, framing: sp.framing, body_start: sp.body_start }
 }
 
@@ -646,5 +773,5 @@ priv fn reply_trailers(rx: [u8], end: u64, n: u64) -> str fails { BadReply } {
     if n == 0 { return "" }
     if end > rx.len() || end < 2 || n > end - 2 { fail BadReply { at: end } }
     let at = end - 2 - n
-    text(rx, at, end - 2) ?? fail BadReply { at }
+    std.text.from_utf8_lossy(rx[at..end - 2])
 }

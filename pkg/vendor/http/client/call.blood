@@ -98,14 +98,18 @@ pub layer http.Call.FromClient: Call needs { Client } {
     }
 }
 
-priv fn loopback_wipe_slots(store: std.sync.Shared<std.sync.Mutex<ClientFetchState>>) {
-    std.sync.Shared.with_mutex<ClientFetchState, ()>(store, |mut st: ClientFetchState| {
-        for slot in mut st.slots {
-            std.crypto.Wipe.wipe_in_place(mut slot.body)
-            slot.live = false
-        }
-        st.open_count = 0u64
-    })
+priv fn loopback_wipe_slots(mut st: ClientFetchState) {
+    for slot in mut st.slots {
+        std.crypto.Wipe.wipe_in_place(mut slot.body)
+        slot.live = false
+    }
+    st.open_count = 0u64
+}
+
+priv fn loopback_shutdown(move store: std.sync.Mutex<ClientFetchState>) {
+    let st = std.sync.Mutex.into_inner<ClientFetchState>(move store)
+    loopback_wipe_slots(mut st)
+    client_fetch_state_drop(move st)
 }
 
 priv fn loopback_push_body(mut dst: std.bytes.Bytes, body: ClientBody) {
@@ -226,11 +230,10 @@ priv fn loopback_drive(
 /// (1 MiB body, 8 KiB head), ignores `req.timeout`, and stamps the deterministic fixed `Date`
 /// from the in-memory testkit clock (so callers need no `Clock` service).
 pub layer http.Call.Loopback: Call needs { App } {
-    let store: std.sync.Shared<std.sync.Mutex<ClientFetchState>> =
-        std.sync.Shared.new_mutex<ClientFetchState>(client_fetch_state_new())
+    let store: std.sync.Mutex<ClientFetchState> = std.sync.Mutex.new<ClientFetchState>(client_fetch_state_new())
     let router_cache: std.sync.Shared<std.sync.Mutex<Option<Router>>> =
         std.sync.Shared.new_mutex<Option<Router>>(Option.None)
-    defer loopback_wipe_slots(store)
+    defer loopback_shutdown(move store)
 
     fn open(req: ClientRequest) -> OpenedResponse fails { ClientError } {
         client_fetch_check_cancel(req.method, req.url)?
@@ -287,7 +290,7 @@ pub layer http.Call.Loopback: Call needs { App } {
             },
         }
         let alloc: Option<(BodyMintCap, u32, u32)> = Option.None
-        std.sync.Shared.with_mutex<ClientFetchState, ()>(store, |mut st: ClientFetchState| {
+        std.sync.Mutex.with<ClientFetchState, ()>(store, |mut st: ClientFetchState| {
             alloc = client_fetch_alloc_slot(mut st, req.method, req.url, move reply_body)
         })
         match alloc {

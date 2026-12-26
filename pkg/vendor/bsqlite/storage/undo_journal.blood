@@ -130,7 +130,7 @@ priv fn journal_header(bytes: [u8], at: u64, length: u64) -> Option<Segment> fai
     for i in 0..8 {
         if bytes[at + i] != UJ_JOURNAL_MAGIC[i] { fail Error.Unsupported }
     }
-    // An armed header cut short is never a clean end (INTERFACE 1062).
+    // An armed header cut short is never a clean end.
     if avail < UJ_HEAD_BYTES { fail Error.Truncated }
     let count = be32(bytes, at + 8)?
     let nonce = be32(bytes, at + 12)?
@@ -364,7 +364,7 @@ priv fn uj_scan_chain(journal: FileRef, length: u64, first: Segment, zero_only: 
 /// Validate a hot journal completely before exposing a single preimage.
 /// An empty journal slot is not hot; a recognized unarmed prefix is inert.
 /// Every byte after the first header is either another checked segment or
-/// an inert end; nothing else is skipped (INTERFACE 1061-1063, P09).
+/// an inert end; nothing else is skipped (P09).
 priv fn scan_hot(mut p: Pager) -> Option<Recovery> needs { std.sys.Fs } fails { Error } {
     let .Some(journal) = p.files.journal else { return .None }
     let length = slot_len(p.files.journal)?
@@ -499,11 +499,10 @@ priv fn uj_retire_journal(mut p: Pager, expect: Option<Recovery>, nonce: Option<
             if length != s.start + head_size + s.count.to_u64() * stride { fail Error.Busy }
         }
     }
-    // The name must still resolve to this very descriptor before it is unlinked.
+    // The name and descriptor must still identify one singly linked journal.
     let path = "${p.files.path}-journal"
-    let st: std.sys.Stat = try { std.sys.Fs.stat(path)? } catch { e => fail Error.Busy }
-    if !(st.kind is .File) || st.file_id() != .Some(journal.id) { fail Error.Busy }
-    try { std.sys.Fs.remove(path)? } catch { e => fail Error.Io }
+    check_name(path, journal, .Single)?
+    try { std.sys.Fs.remove(path)? } catch { e => fail io_to_err(e) }
     if sync_dir { sync_parent(path)? }
     close_slot(mut p.files.journal)
 }
@@ -546,7 +545,7 @@ priv fn restore_hot(mut p: Pager) needs { std.sys.Fs } fails { Error } {
     p.io.proof_run = .None
 }
 
-/// The shared install/drain/retire tail of a restoration (INTERFACE 1068).
+/// The shared install/drain/retire tail of a restoration.
 /// main ends byte-identical to the logical snapshot the hot journal exposed,
 /// so the caller's snapshot id, head and open batch stay valid; only the
 /// physical source moves from .Hot to a fresh main epoch.
@@ -758,14 +757,14 @@ priv fn band_records(b: Band, lock_page: u32) -> u64 fails { Error } {
 priv fn uj_ensure_main(mut p: Pager) needs { std.sys.Fs } fails { Error } {
     if p.files.main is .Some { return }
     let path = p.files.path
-    let main = create_exclusive_file(path, false)?
+    let main = create_exclusive_file(path, .AllowAliases)?
     let id = main.id
     let raw = main.raw
     p.files.main = .Some(main)
     let held = try {
         if std.os.target_os() != 1u8 && !guard_try_slot(raw, .ExclusiveNonBlocking)? { fail Error.Busy }
         if !guard_try_slot(raw, .RangeExclusive { start: GUARD_LOCK_START, len: GUARD_LOCK_LEN })? { fail Error.Busy }
-        let st = guard_verify_slot(raw, path)?
+        let st = guard_verify_slot(raw, path, .AllowAliases)?
         if st.len != 0 || st.file_id() != .Some(id) { fail Error.Busy }
     }
     if held is .Err(e) {
@@ -773,8 +772,9 @@ priv fn uj_ensure_main(mut p: Pager) needs { std.sys.Fs } fails { Error } {
         fail e
     }
     p.lease.guard = .Private
+    p.main_lock = .Exclusive
     if regular_stat("${path}-shm")? is .Some { fail Error.Busy }
-    guard_verify_names(p.files)?
+    guard_verify_names(p.files, .Single)?
     if slot_len(p.files.wal)? != 0 || slot_len(p.files.journal)? != 0 { fail Error.Busy }
 }
 
@@ -797,19 +797,19 @@ priv fn uj_prepare_journal(mut p: Pager) needs { std.sys.Fs } fails { Error } {
         // replayed by uj_settle_sidecars first.
         if opt is .Some { fail Error.Busy }
         let path = "${p.files.path}-journal"
-        check_name(path, journal)?
-        try { std.sys.Fs.remove(path)? } catch { e => fail Error.Io }
+        check_name(path, journal, .Single)?
+        try { std.sys.Fs.remove(path)? } catch { e => fail io_to_err(e) }
         sync_parent(path)?
         close_slot(mut p.files.journal)
     }
-    p.files.journal = .Some(create_exclusive_file("${p.files.path}-journal", false)?)
+    p.files.journal = .Some(create_exclusive_file("${p.files.path}-journal", .Single)?)
 }
 
 /// Before any rollback publication: a nonempty WAL beside a rollback main is
 /// never silently ignored (P10), a hot journal is restored onto main first so
-/// preimages come from the verified old main (INTERFACE 1066, 1068), and an
+/// preimages come from the verified old main, and an
 /// inherited zero WAL is drained so an unsynced truncate cannot resurrect
-/// committed frames after power loss (INTERFACE 1067).
+/// committed frames after power loss.
 priv fn uj_settle_sidecars(mut p: Pager) needs { std.sys.Fs } fails { Error } {
     if slot_len(p.files.wal)? != 0 { fail Error.Corrupt }
     if p.snap.base is .Recovered(r) { uj_replay_hot(mut p, r)? }
@@ -996,6 +996,7 @@ priv fn arm_undo(mut p: Pager, batch: Sealed, sync: SyncPolicy) needs { std.sys.
     buf.put_u32_le(16, old.swap_bytes())
     buf.put_u32_le(20, sector.to_u32().swap_bytes())
     buf.put_u32_le(24, size.to_u32().swap_bytes())
+    check_name(p.files.journal_name, journal, .Single)?
     uj_write_ref(journal, 0, buf.view_range(0, sector))?
     let run_limit = std.num.max(1, UJ_RUN_BYTES / stride)
     if count > 0 {

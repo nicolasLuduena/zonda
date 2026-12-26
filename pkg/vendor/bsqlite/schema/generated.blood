@@ -18,10 +18,10 @@ priv fn schema_has_dot(text: str) -> Option<u64> {
     .None
 }
 
-priv fn parse_schema_expr(text: str) -> Query fails { Error } {
-    if text.len == 0 { fail Error.Sql { at: 0 } }
+priv fn parse_schema_expr_with(text: str, syntax: SyntaxUse) -> Query fails { Error } {
+    if text.len() == 0 { fail Error.Sql { at: 0 } }
     let toks: Vec<Token> = tokenize(text)?
-    let p: Parser = Parser { b: text, toks: move toks, params: [], pos: 0, slots: .None, syntax: .SchemaExpr }
+    let p: Parser = Parser { b: text, toks: move toks, params: [], pos: 0, slots: .None, syntax }
     let q: Query = empty_query()
     let e: ExprId = parse_expr(mut p, mut q, 0)?
     let tail: Token = p.peek()
@@ -29,6 +29,10 @@ priv fn parse_schema_expr(text: str) -> Query fails { Error } {
     if q.has_ordered_agg { fail Error.Unsupported }
     q.cols.push(ProjCol { expr: e, alias: .None, is_star: false })
     q
+}
+
+priv fn parse_schema_expr(text: str) -> Query fails { Error } {
+    parse_schema_expr_with(text, .SchemaExpr)?
 }
 
 priv fn schema_text_arg_ok(q: Query, arg: ExprId, timestring: bool) -> bool {
@@ -119,6 +123,52 @@ priv fn bind_generated_text(t: TableRef, text: str) -> Query fails { Error } {
     let q0 = parse_schema_expr(text)?
     bind_schema_expr_ref(mut q0, t, "", true)?
     q0
+}
+
+priv fn bind_default_expr_with(text: str, syntax: SyntaxUse) -> Query fails { Error } {
+    let q = try { parse_schema_expr_with(text, syntax)? } catch {
+        e => {
+            if e is .Usage | .NotFound { fail Error.Sql { at: 0 } }
+            fail e
+        }
+    }
+    if !is_plain_schema_query(q) { fail Error.Sql { at: 0 } }
+    let empty = TableRef { cols: [], root: 0, rowid_alias: .None }
+    try { bind_query(mut q, empty)? } catch {
+        e => {
+            if e is .NotFound { fail Error.Sql { at: 0 } }
+            fail e
+        }
+    }
+    for node in q.exprs {
+        match node.kind {
+            .Col(_) | .CmpCol(_) | .Rowid | .Name(_) | .Star | .Agg(_) | .Win(_) | .Extension(_) => {
+                fail Error.Sql { at: 0 }
+            }
+            .Call(c) => {
+                if c.func is .Core(.FtsMatch | .FtsCheck) { fail Error.Sql { at: 0 } }
+            }
+            _ => (),
+        }
+    }
+    q
+}
+
+/// Parse and validate a `DEFAULT (expr)` column default as a standalone scalar
+/// expression with no column references, subqueries, parameters, aggregates,
+/// window functions, or FTS operators. Unlike generated columns, SQLite permits
+/// non-deterministic and date/time functions in `DEFAULT (expr)`.
+priv fn bind_default_expr(text: str) -> Query fails { Error } {
+    bind_default_expr_with(text, .SchemaExpr)?
+}
+
+/// Structurally validates a stored `DEFAULT (expr)` using `.StoredDefault`:
+/// accepts arbitrary function names/arities (including quoted `"cast"(...)`)
+/// and bare aggregates (as SQLite does at `CREATE TABLE`), while rejecting
+/// syntax errors, column/rowid references, subqueries, bound parameters,
+/// window `OVER` clauses, and aggregate `FILTER` clauses.
+priv fn validate_stored_default_expr(text: str) fails { Error } {
+    let _ = bind_default_expr_with(text, .StoredDefault)?
 }
 
 priv fn generated_dep(q: Query, ci: u32) -> bool {
@@ -258,6 +308,9 @@ priv fn compute_virtual_row(t: Table, mut row: WriteRow, mut tmp: std.bytes.Byte
 }
 
 priv fn compute_generated_cols(t: Table, mut row: WriteRow, mut tmp: std.bytes.Bytes, sql: SqlState, virtual_only: bool) fails { Error } {
+    if !virtual_only {
+        for ci in t.generated_order { row.vals[ci.to_u64()] = .Null }
+    }
     for ci in t.generated_order {
         if virtual_only && !t.cols[ci.to_u64()].generated_virtual { continue }
         let .Some(gi) = generated_index_table(t, ci) else { fail Error.Corrupt }

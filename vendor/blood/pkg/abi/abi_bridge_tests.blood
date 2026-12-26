@@ -610,7 +610,7 @@ test "abi.C matches foreign.blood: refuses out-sinks/str/refined on @export, lin
     assert emitted(derive_c(ffi_schema(fn_decl_item("exp_mut_opt", [ps_of("r", 29, m)], 16, [])))).starts_with("!r: `@export` refuses nullable")
     assert emitted(derive_c(ffi_schema(svc_decl("OptU32", [op_of("f", "c_f", [ps_of("x", 33, r)], 16, [], false)])))).starts_with("!x: `Option` parameter requires")
 
-    // P0-HOST-8 foreign.blood sync assertions:
+    // foreign.blood sync assertions:
     assert emitted(derive_c(ffi_schema(fn_decl_item("exp_bytes", [ps_of("b", 24, m)], 16, [])))).starts_with("!b: `mut Bytes` out-sink is only permitted on `extern service`")
     assert emitted(derive_c(ffi_schema(fn_decl_item("exp_pool", [ps_of("p", 22, m)], 16, [])))).starts_with("!p: `mut StringPool` out-sink is only permitted on `extern service`")
     assert emitted(derive_c(ffi_schema(fn_decl_item("exp_vec", [ps_of("v", 21, m)], 16, [])))).starts_with("!v: `Vec<T>` is only permitted on `extern service`")
@@ -897,12 +897,37 @@ test "abi.C emits host-OS-independent blood_cnfds_t and blood_coff_t typedefs an
     tys.push(std.meta.TyNode.Named { def: mdef(id_nfds), args: [] })
     tys.push(std.meta.TyNode.Named { def: mdef(id_off), args: [] })
     let c = emitted(derive_c(extended(id_svc, base, tys)))
-    assert c.contains("#ifndef blood_cnfds_t_defined\n#define blood_cnfds_t_defined\n#ifdef __linux__\ntypedef uint64_t blood_cnfds_t;\n#else\ntypedef uint32_t blood_cnfds_t;\n#endif\n#endif\n")
+    let want_nfds = "#ifndef blood_cnfds_t_defined\n#define blood_cnfds_t_defined\n"
+    want_nfds.push("#if defined(__linux__) && !defined(__ANDROID__)\n")
+    want_nfds.push("typedef uint64_t blood_cnfds_t;\n#else\n")
+    want_nfds.push("typedef uint32_t blood_cnfds_t;\n#endif\n#endif\n")
+    assert c.contains(want_nfds)
     assert c.contains("#ifndef blood_coff_t_defined\n#define blood_coff_t_defined\n#ifdef _WIN32\ntypedef int32_t blood_coff_t;\n#else\ntypedef int64_t blood_coff_t;\n#endif\n#endif\n")
     assert c.contains("extern blood_coff_t c_poll_n(blood_cnfds_t nfds, blood_coff_t off);\n")
     let hdr = abi.c_header("BLOOD_ABI_TARGET_INTS_H", [c.clone(), c])
     assert std.text.count(hdr, "#ifndef blood_cnfds_t_defined\n") == 1
+    assert std.text.count(hdr, "#if defined(__linux__) && !defined(__ANDROID__)\n") == 1
     assert std.text.count(hdr, "#ifndef blood_coff_t_defined\n") == 1
+    let targets: [(str, u64); 6] = [
+        ("aarch64-unknown-linux-android28", 4),
+        ("x86_64-unknown-linux-gnu", 8),
+        ("aarch64-unknown-linux-gnu", 8),
+        ("aarch64-apple-darwin", 4),
+        ("x86_64-pc-windows-msvc", 4),
+        ("wasm32-unknown-unknown", 4),
+    ]
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        for (triple, want_size) in targets {
+            let probe = "#include \"target_ints.h\"\n"
+            probe.push("_Static_assert(sizeof(blood_cnfds_t) == ${want_size}, \"nfds size\");\n")
+            let files = [
+                std.r#test.ClangFile { name: "target_ints.h", text: hdr.clone() },
+                std.r#test.ClangFile { name: "probe.c", text: probe },
+            ]
+            let flags = ["--target=${triple}", "-ffreestanding"]
+            std.r#test.assert_clang_c11("abi-cnfds", files, ["probe.c"], flags)?
+        }
+    }
 }
 
 test "abi.C emits deduplicated blood_f16_abi_checked guard only for by-value f16 prototypes and clang accepts it" {
@@ -1174,7 +1199,7 @@ test "abi.C derives LinkNode { key: i64, next: Ptr<LinkNode>, mark: u64 } with e
     assert c.contains("_Static_assert(sizeof(LinkNode) == 24, \"LinkNode: size\");")
 }
 
-/// The three pointer/generic crossings a delta audit found escaping `check_c_names_seen`:
+/// The three pointer/generic crossings that previously escaped `check_c_names_seen`:
 /// a linear struct, a type name C reserves (`size_t`), and a zero-length array behind `CFn`.
 @derive(Copy)
 priv enum BadCross { LinearPtr, ReservedPtr, ZeroCfn }
@@ -2447,9 +2472,21 @@ test "abi.C requires private field for handle wrappers/ffi_ctx and private varia
     let id_pub_lin: u64 = 9u64 + base.len()
     base.push(decl_of("PubLin", std.meta.DefShape.Struct { linear: true, fields: [fld("raw", U64)] }, tr.clone()))
     let id_pub_ctx: u64 = 9u64 + base.len()
-    base.push(strukt("PubCtx", [fld("ffi_ctx", U64)], tr.clone()))
+    base.push(Decl {
+        layout: tr.clone(),
+        ..path_decl("PubCtx", "std.ffi.Ctx", .Struct {
+            linear: false, fields: [fld("ffi_ctx", U64)],
+        })
+    })
     let id_priv_ctx: u64 = 9u64 + base.len()
-    base.push(strukt("PrivCtx", [priv_fld("ffi_ctx", U64)], tr.clone()))
+    base.push(Decl {
+        layout: tr.clone(),
+        ..path_decl("PrivCtx", "std.ffi.Ctx", .Struct {
+            linear: false, fields: [priv_fld("ffi_ctx", U64)],
+        })
+    })
+    let id_user_ctx = 9 + base.len()
+    base.push(strukt("UserCtx", [priv_fld("ffi_ctx", U64)], tr.clone()))
     let id_pub_enum: u64 = 9u64 + base.len()
     base.push(enum_of("PubEnum", [arm("Raw", [fld("addr", U64)])], std.meta.Repr.Default, 0))
     let id_pub_var_priv_fld: u64 = 9u64 + base.len()
@@ -2464,11 +2501,13 @@ test "abi.C requires private field for handle wrappers/ffi_ctx and private varia
     let t_priv_ctx = t0 + 2
     let t_opt_pub = t0 + 3
     let t_slice_pub = t0 + 4
+    let t_user_ctx = t0 + 5
     tys.push(std.meta.TyNode.Named { def: mdef(id_pub), args: [] })
     tys.push(std.meta.TyNode.Named { def: mdef(id_pub_ctx), args: [] })
     tys.push(std.meta.TyNode.Named { def: mdef(id_priv_ctx), args: [] })
     tys.push(std.meta.TyNode.Named { def: mdef(9), args: [mty(t_pub)] })
     tys.push(std.meta.TyNode.Slice { elem: mty(t_pub) })
+    tys.push(.Named { def: mdef(id_user_ctx), args: [] })
 
     let d_opt = base.clone()
     d_opt.push(svc_decl("OptPubWrap", [op_of("f", "c_opt", [], t_opt_pub, [], false)]))
@@ -2484,6 +2523,11 @@ test "abi.C requires private field for handle wrappers/ffi_ctx and private varia
     let d_priv_ctx = base.clone()
     d_priv_ctx.push(svc_decl("PrivCtxHost", [op_of("priv_op", "c_priv", [ps_of("c", t_priv_ctx, r)], 16, [], false)]))
     assert emitted(derive_c(extended(id_svc, d_priv_ctx, tys.clone()))) == "!c_priv: `ffi_ctx` handle requires a paired callback parameter"
+    let d_user_ctx = base.clone()
+    let user_op = op_of("user_op", "c_user", [ps_of("c", t_user_ctx, r)], 16, [], false)
+    d_user_ctx.push(svc_decl("UserCtxHost", [user_op]))
+    assert emitted(derive_c(extended(id_svc, d_user_ctx, tys.clone())))
+        == "extern void c_user(UserCtx c);\n"
 
     let pub_enum_why = emitted(derive_c(extended(id_pub_enum, base.clone(), tys.clone())))
     assert pub_enum_why.contains("`PubEnum` is not `@repr(C)`") && pub_enum_why.contains("has no C layout")

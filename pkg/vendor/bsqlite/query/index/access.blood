@@ -195,7 +195,7 @@ priv fn partial_pred_implied(pq: Query, pe: ExprId, q: Query, qe: ExprId, depth:
 /// True when `q` is a direct single-table query whose top-level `WHERE`
 /// conjuncts syntactically contain every conjunct of `ix`'s partial predicate.
 /// Callers must only accept this for explicit `INDEXED BY` and keep residual
-/// filtering intact (`all_stripped = false`, `ord_key = .None`, `unique_eq = false`).
+/// filtering intact (`all_stripped = false`, `unique_eq = false`).
 priv fn partial_index_implied(s: Schema, ix: DbIndex, q: Query, t: TableRef) -> bool {
     if q.sources.len() != 1 || q.sources[0].on is .Some || q.sources[0].sql.len != 0 { return false }
     if q.arms.len() != 0 || q.outer is .Some || q.defer_key_err || q.defer_filter is .Some { return false }
@@ -229,7 +229,13 @@ priv fn choose_index(s: Schema, q: Query, t: TableRef) -> Option<IndexPlan> fail
     }
     let src: Source = q.sources[0]
     let forced: bool = src.hint is .Force
-    if src.hint is .Table || (!forced && q.filter is .None) { return .None }
+    let order_only: bool = !forced && q.filter is .None && q.order.len() > 0 && q.limit is .Some &&
+        !q.has_per_row_sub && !has_win_syntax(q)
+    if src.hint is .Table || (!forced && q.filter is .None && !order_only) { return .None }
+    let wr_ordered: bool = !t.without_rowid || (match s.table_index(src.name) {
+        .Some(ti) => s.tables[ti].cluster is .Some(c) && c.ordered
+        .None => false
+    })
     let best: Option<IndexPlan> = .None
     let best_score: u64 = 0
     for i in 0..s.indexes.len() {
@@ -246,7 +252,10 @@ priv fn choose_index(s: Schema, q: Query, t: TableRef) -> Option<IndexPlan> fail
             continue
         }
         let tail: IndexTail = if t.without_rowid { .Primary(i) } else { .Rowid }
-        let plan: IndexPlan = IndexPlan { tail, root: ix.root, arity: ix.layout.arity, access: .All }
+        let plan: IndexPlan = IndexPlan {
+            tail, root: ix.root, arity: ix.layout.arity, access: .All,
+            all_stripped: !is_partial && q.filter is .None && ix.layout.keys.len() > 0,
+        }
         if q.filter is .Some(fe) && ix.layout.keys.len() > 0 {
             let strip = ExprStripSet {}
             if narrow_keys(q, t, ix.layout.keys.view_of(), fe, false, mut strip) is .Some(access) {
@@ -254,12 +263,22 @@ priv fn choose_index(s: Schema, q: Query, t: TableRef) -> Option<IndexPlan> fail
                 if !is_partial {
                     plan.unique_eq = ix.unique && is_full_eq_access(access, ix.layout.keys.len())
                     plan.all_stripped = expr_all_stripped(q, fe, strip)
-                    plan.ord_key = plan_ord_key(ix.layout.keys.view_of(), access)
-                    let sc = access_score(access, false, ix.unique, ix.layout.keys.len())
+                    let ord_bonus: u64 = if plan.all_stripped && !has_second_phase(plan) &&
+                        match_keys_order_limit(q, t, ix.layout.keys.view_of(), access, std.u64.MAX) is .Some { 8u64 } else { 0u64 }
+                    let sc = access_score(access, false, ix.unique, ix.layout.keys.len()) + ord_bonus
                     if sc > best_score {
                         best_score = sc
                         best = .Some(plan)
                     }
+                }
+            }
+        } else if order_only && !is_partial && wr_ordered && ix.layout.keys.len() > 0 {
+            let cap_limit: u64 = if t.without_rowid { MAX_INDEX_IDS } else { std.u64.MAX }
+            if match_keys_order_limit(q, t, ix.layout.keys.view_of(), .All, cap_limit) is .Some {
+                let sc: u64 = 8
+                if sc > best_score {
+                    best_score = sc
+                    best = .Some(plan)
                 }
             }
         }
@@ -270,15 +289,19 @@ priv fn choose_index(s: Schema, q: Query, t: TableRef) -> Option<IndexPlan> fail
     if t.without_rowid && s.table_index(src.name) is .Some(ti) {
         let table = s.tables[ti]
         if src.hint is .Force(name) {
-            let number = if table.cluster is .Some(cluster) { cluster.number } else { write_table_with_key(table.sql, s.hash_key)?.primary_index }
+            let number = if table.cluster is .Some(cluster) { cluster.number } else { write_table_with_key_mode(table.sql, s.hash_key, .DeferUnsupported)?.primary_index }
             if number is .Some(n) && name_eq(name, ddl_auto_name(src.name, n)) {
                 if table.cluster is .Some(cluster) && cluster.ordered && cluster.terms.len() > 0 {
-                    let plan = IndexPlan { tail: .Clustered(ti), root: t.root, arity: cluster.terms.len(), access: .All }
+                    let plan = IndexPlan {
+                        tail: .Clustered(ti), root: t.root, arity: cluster.terms.len(), access: .All,
+                        all_stripped: q.filter is .None,
+                    }
                     if q.filter is .Some(fe) {
                         let strip = ExprStripSet {}
                         if narrow_keys(q, t, cluster.terms.view_of(), fe, false, mut strip) is .Some(access) {
                             plan.access = access
                             plan.unique_eq = is_full_eq_access(access, cluster.terms.len())
+                            plan.all_stripped = expr_all_stripped(q, fe, strip)
                         }
                     }
                     return .Some(plan)
@@ -288,10 +311,28 @@ priv fn choose_index(s: Schema, q: Query, t: TableRef) -> Option<IndexPlan> fail
         } else if q.filter is .Some(fe) && table.cluster is .Some(cluster) && cluster.ordered && cluster.terms.len() > 0 {
             let strip = ExprStripSet {}
             if narrow_keys(q, t, cluster.terms.view_of(), fe, false, mut strip) is .Some(access) {
-                let sc = access_score(access, true, true, cluster.terms.len())
+                let stripped = expr_all_stripped(q, fe, strip)
+                let cplan = IndexPlan {
+                    tail: .Clustered(ti), root: t.root, unique_eq: is_full_eq_access(access, cluster.terms.len()),
+                    arity: cluster.terms.len(), access, all_stripped: stripped,
+                }
+                let ord_bonus: u64 = if stripped && !has_second_phase(cplan) &&
+                    match_keys_order_limit(q, t, cluster.terms.view_of(), access, std.u64.MAX) is .Some { 8u64 } else { 0u64 }
+                let sc = access_score(access, true, true, cluster.terms.len()) + ord_bonus
                 if sc > best_score {
                     best_score = sc
-                    best = .Some(IndexPlan { tail: .Clustered(ti), root: t.root, unique_eq: is_full_eq_access(access, cluster.terms.len()), arity: cluster.terms.len(), access })
+                    best = .Some(cplan)
+                }
+            }
+        } else if order_only && table.cluster is .Some(cluster) && cluster.ordered && cluster.terms.len() > 0 {
+            if match_keys_order_limit(q, t, cluster.terms.view_of(), .All, std.u64.MAX) is .Some {
+                let sc: u64 = 10
+                if sc > best_score {
+                    best_score = sc
+                    best = .Some(IndexPlan {
+                        tail: .Clustered(ti), root: t.root, arity: cluster.terms.len(),
+                        access: .All, all_stripped: true,
+                    })
                 }
             }
         }

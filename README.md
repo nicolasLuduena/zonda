@@ -1,6 +1,6 @@
 # Zonda
 
-Zonda is a local-first, non-destructive creative studio and media composition workspace built in Blood (`0.0.19`), combining an exact rational/integer timeline (`pkg/time`), a GPU-accelerated 120Hz desktop UI (`apps/zonda_ui`), in-process FFmpeg decoding/export (`apps/frames`, `apps/encode`, `apps/mix`, `apps/export`), Fluent BCP-47 localization (`pkg/i18n`), a local daemon (`apps/zondad`), CLI (`apps/zonda_cli`), and agent-native Plugins, Skills, and ACP integration.
+Zonda is a local-first, non-destructive creative studio and media composition workspace built in Blood (`0.0.23`), combining an exact rational/integer timeline (`pkg/time`), a GPU-accelerated 120Hz desktop UI (`apps/zonda_ui`), in-process FFmpeg decoding/export (`apps/frames`, `apps/encode`, `apps/mix`, `apps/export`), Fluent BCP-47 localization (`pkg/i18n`), a local daemon (`apps/zondad`), CLI (`apps/zonda_cli`), and agent-native Plugins, Skills, and ACP integration.
 
 ---
 
@@ -10,7 +10,7 @@ Zonda is a local-first, non-destructive creative studio and media composition wo
 
 - Linux x64 with AVX2
 - System development libraries for the window host and FFmpeg: `wayland-client`, `xcb`, `xcb-randr`, `xkbcommon`, `freetype2`, `harfbuzz`, `fontconfig`, `libavcodec`, `libavformat`, `libavutil`, `libswscale`, `libswresample`, and `pkg-config`
-- `tools/blood` automatically fetches the pinned Blood `0.0.19` toolchain, `wgpu-native`, and pinned HarfBuzz into `${ZONDA_BLOOD_CACHE:-$HOME/.cache/zonda}` on first run.
+- `tools/blood` automatically fetches the pinned Blood `0.0.23` toolchain, `wgpu-native`, and pinned HarfBuzz into `${ZONDA_BLOOD_CACHE:-$HOME/.cache/zonda}` on first run.
 
 ### Build and launch
 

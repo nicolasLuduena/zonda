@@ -195,7 +195,7 @@ priv fn worker_zeroize_response(mut res: Response) {
     std.text.zeroize(mut res.headers)
     let body: Body = std.mem.replace<Body>(mut res.body, Body.Empty)
     match move body {
-        Body.Empty => (),
+        Body.Empty | Body.SizedEmpty(_) => (),
         Body.Text(text) => std.text.zeroize(mut text),
         Body.Bytes(bytes) => std.crypto.Wipe.wipe_in_place(mut bytes),
     }
@@ -598,7 +598,8 @@ priv fn worker_run_job(pool: WorkerPool, move work: WorkerWork) needs { WorkerHa
 }
 
 priv fn worker_task_loop(pool: WorkerPool) needs { WorkerHandler, SseHub } {
-    loop {
+    // A cancelled worker finishes the request it has, but starts none of those still queued.
+    while !std.tasks.scope_cancelled() {
         let next: Option<WorkerWork> = worker_recv_one(pool)
         let .Some(work) = move next else { break }
         worker_run_job(pool, move work)
@@ -724,8 +725,10 @@ pub fn WorkerPool.in_flight(pool: WorkerPool) -> u64 {
 }
 
 /// Runs `pool`'s worker tasks inside a structured `scope` until [[WorkerPool.close]] is called
-/// and joins all workers. Returns immediately if already started, already closed, or configured
-/// with `max_in_flight == 0`.
+/// and joins all workers. If the calling task is cancelled first, each worker finishes the request it
+/// has (an idle one may still get one that arrives just then, and on VM fibers those still queued)
+/// and leaves, and `run` closes `pool` itself, so no request waits for a worker that is gone.
+/// Returns immediately if already started, already closed, or configured with `max_in_flight == 0`.
 ///
 /// An outcome finished after its queue closed is wiped, and its connection is removed from the
 /// [[SseHub]] provided around `run`. Keep `run` under the same hub that [[WorkerHandler]] subscribes
@@ -756,6 +759,7 @@ pub fn WorkerPool.run(pool: WorkerPool) needs { WorkerHandler, SseHub, std.tasks
             std.tasks.Task.join_ok<()>(move t)
         }
     }
+    guard.close()
 }
 
 priv fn worker_pool_max_resp(pool: WorkerPool) -> u64 {

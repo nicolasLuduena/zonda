@@ -10,7 +10,7 @@ namespace tls
 
 /// What a handshake was asked for.
 priv struct HelloPlan {
-    priv cfg: ClientConfig
+    priv cfg: ClientHandshakeConfig
     /// Every random byte this handshake uses is `seed_bytes(seed, ..)`.
     priv seed: [u8; 32]
     priv now: std.time.Timestamp
@@ -40,7 +40,7 @@ priv struct HelloSent {
 /// The protected part of a handshake: suite and keys fixed, the server's flight arriving. It
 /// keeps what the plan asked for but not its seed, whose last use was the (EC)DHE secret.
 priv struct Flight {
-    priv cfg: ClientConfig
+    priv cfg: ClientHandshakeConfig
     /// The time certificates are judged at.
     priv now: std.time.Timestamp
     priv suite: CipherSuite
@@ -514,7 +514,7 @@ priv fn hs_push_extensions(plan: HelloPlan, group: Group, cookie: [u8], mut out:
 /// Whether `cfg` yields a valid ClientHello for `group`: a `ServerName.Dns` is a non-empty DNS
 /// host of at most 253 bytes with no trailing dot (RFC 6066 §3, not an IP literal), every ALPN
 /// protocol is 1..=255 bytes (RFC 7301 §3.1), and the total extensions fit in 16 bits (§4.1.2).
-priv fn hs_cfg_valid(cfg: ClientConfig, group: Group) -> bool {
+priv fn hs_cfg_valid(cfg: ClientHandshakeConfig, group: Group) -> bool {
     let sni_ext: u64 = match cfg.server_name {
         ServerName.Dns { name } => {
             let raw: [u8] = name
@@ -791,14 +791,64 @@ priv fn hs_close_guard(move g: SessionGuard) { let SessionGuard { live } = g }
 /// The one way a session is made: by `step`, from the keys Finished confirmed.
 priv fn hs_established(move state: TrafficState) -> Session { Session { guard: SessionGuard.open(), state } }
 
-/// A client handshake for `cfg`, with nothing sent yet: the first `step` writes ClientHello.
-/// `seed` is 32 fresh random bytes and `now` the time certificates are judged at.
-///
-/// Copies `cfg` (including its roots) until a handshake can borrow its configuration.
-priv fn hs_client(cfg: ClientConfig, seed: [u8; 32], now: std.time.Timestamp) -> TlsHandshake {
-    TlsHandshake { state: HandshakeState.Start { plan: HelloPlan { cfg: cfg.clone(), seed, now } } }
+priv fn hs_config(move cfg: ClientConfig) -> ClientHandshakeConfig {
+    let ClientConfig { server_name, roots, alpn, sig_schemes } = cfg
+    ClientHandshakeConfig {
+        server_name, roots: std.sync.Shared.new<TrustStore>(move roots), alpn, sig_schemes,
+    }
 }
 
-pub fn TlsHandshake.client(cfg: ClientConfig, seed: [u8; 32], now: std.time.Timestamp) -> TlsHandshake {
-    hs_client(cfg, seed, now)
+priv fn hs_share_config(cfg: ClientHandshakeConfig) -> ClientHandshakeConfig {
+    ClientHandshakeConfig {
+        server_name: cfg.server_name.clone(),
+        roots: std.sync.Shared.share<TrustStore>(cfg.roots),
+        alpn: cfg.alpn.clone(),
+        sig_schemes: cfg.sig_schemes.clone(),
+    }
+}
+
+priv fn hs_release_config(move cfg: ClientHandshakeConfig) {
+    let ClientHandshakeConfig { roots, .. } = cfg
+    std.sync.Shared.release<TrustStore>(move roots)
+}
+
+/// A client handshake for an owned per-handshake config, with nothing sent yet: the first `step`
+/// writes ClientHello. `seed` is 32 fresh random bytes and `now` the certificate validation time.
+priv fn hs_with_config(move cfg: ClientHandshakeConfig, seed: [u8; 32], now: std.time.Timestamp) -> TlsHandshake {
+    TlsHandshake { state: HandshakeState.Start { plan: HelloPlan { cfg, seed, now } } }
+}
+
+/// Builds a reusable client around an existing shared trust store and one origin's connection
+/// settings. The client consumes this handle as its own reference; other handles stay valid.
+pub fn Client.from_shared(
+    move server_name: ServerName,
+    move roots: std.sync.Shared<TrustStore>,
+    move alpn: Vec<str>,
+    move sig_schemes: Vec<SigScheme>,
+) -> Client {
+    Client { cfg: ClientHandshakeConfig { server_name, roots, alpn, sig_schemes } }
+}
+
+/// Takes ownership of a reusable client configuration without cloning its trust store.
+pub fn Client.from_config(move config: ClientConfig) -> Client {
+    let ClientConfig { server_name, roots, alpn, sig_schemes } = config
+    Client.from_shared(server_name, std.sync.Shared.new<TrustStore>(move roots), alpn, sig_schemes)
+}
+
+/// Starts a handshake that shares this client's trust store. The client remains usable for more
+/// handshakes and must eventually be closed, independently of the handshakes it started.
+pub fn Client.handshake(c: Client, seed: [u8; 32], now: std.time.Timestamp) -> TlsHandshake {
+    hs_with_config(hs_share_config(c.cfg), seed, now)
+}
+
+/// Releases this client's reference to its trust store. In-flight handshakes retain their own.
+pub fn Client.close(move c: Client) {
+    let Client { cfg } = c
+    hs_release_config(move cfg)
+}
+
+/// Starts one client handshake, consuming `cfg` without cloning its trust store. Use `Client`
+/// to start multiple handshakes with the same configuration.
+pub fn TlsHandshake.client(move cfg: ClientConfig, seed: [u8; 32], now: std.time.Timestamp) -> TlsHandshake {
+    hs_with_config(hs_config(move cfg), seed, now)
 }

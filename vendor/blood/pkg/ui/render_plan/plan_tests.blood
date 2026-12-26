@@ -22,9 +22,14 @@ test "glass samples the correct backdrop and glyphs depend on a real atlas" {
     assert (try validate(plan, leases)) is .Ok(_)
     plan.passes[3] = .Backdrop(pass_id(0))
     assert (try validate(plan, leases)) is .Err(.BadBackdrop)
+    assert (try submit(mut leases, plan)) is .Err(.BadBackdrop)
     plan.passes[3] = .Backdrop(pass_id(2))
     plan.passes[2] = .Glyphs { color: pass_id(0), atlas: pass_id(0) }
     assert (try validate(plan, leases)) is .Err(.BadAtlas)
+    assert (try submit(mut leases, plan)) is .Err(.BadAtlas)
+    plan.passes[2] = .Glyphs { color: pass_id(0), atlas: pass_id(1) }
+    let .Ok(first) = (try submit(mut leases, plan)) else { assert false; return }
+    assert first.serial == 1
 }
 
 test "feedback, cyclic forward reads and absent producers are rejected before encoding" {
@@ -496,4 +501,125 @@ test "pairing rejects shared depth and yields to earlier edge errors" {
         passes: [.Depth(2), .Color, .Present(pass_id(9))]
     }
     assert (try validate(missing_edge, leases)) is .Err(.MissingPass)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_render_plan_validate_zero_alloc(mut plan: RenderPlan, tracker: LeaseTracker) {
+    assert (try validate(plan, tracker)) is .Ok
+    assert (try validate_passes(plan.passes, plan.device_gen, tracker.state)) is .Ok
+    let empty_result = try validate_passes(
+        plan.passes.view_of()[0..0],
+        plan.device_gen,
+        tracker.state,
+    )
+    assert empty_result is .Err(.BadPresent)
+    assert (try validate_passes(plan.passes, 8, tracker.state)) is .Err(.StaleTexture)
+    plan.passes[8] = .Backdrop(pass_id(0))
+    assert (try validate(plan, tracker)) is .Err(.BadBackdrop)
+    plan.passes[8] = .Backdrop(pass_id(7))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_render_plan_leases_zero_alloc(
+    mut tracker: LeaseTracker,
+    mut plan: RenderPlan,
+    mut overflow_plan: RenderPlan,
+) {
+    let .Some(first) = tracker.bind(1, 7) else { assert false; return }
+    assert tracker.bind(1, 7) is .None
+    let .Some(second) = tracker.bind(2, 7) else { assert false; return }
+    let .Some(third) = tracker.bind(3, 7) else { assert false; return }
+    assert tracker.bind(4, 7) is .None
+
+    plan.passes[10] = .External { color: pass_id(9), texture: first }
+    plan.passes[11] = .External { color: pass_id(10), texture: first }
+    let .Ok(first_fence) = (try submit(mut tracker, plan)) else { assert false; return }
+    assert tracker.state.uses.len() == 1
+
+    overflow_plan.passes[1] = .External { color: pass_id(0), texture: first }
+    overflow_plan.passes[2] = .External { color: pass_id(1), texture: second }
+    overflow_plan.passes[3] = .External { color: pass_id(2), texture: third }
+    let serial_before = tracker.state.next_serial
+    let overflow = try record_submission(mut tracker.state, overflow_plan.passes, 7)
+    assert overflow is .Err(.Capacity)
+    assert tracker.state.uses.len() == 1
+    assert tracker.state.flights.len() == 1
+    assert tracker.state.next_serial == serial_before
+
+    let recorded = try record_submission(mut tracker.state, plan.passes, 7)
+    let .Ok(second_fence) = recorded else { assert false; return }
+    assert second_fence.serial == serial_before
+    assert tracker.state.uses.len() == 2
+
+    plan.passes[10] = .External { color: pass_id(9), texture: second }
+    plan.passes[11] = .External { color: pass_id(10), texture: second }
+    let .Ok(third_fence) = (try submit(mut tracker, plan)) else { assert false; return }
+    assert (try record_submission(mut tracker.state, plan.passes, 7)) is .Err(.Capacity)
+    assert (try submit(mut tracker, plan)) is .Err(.Capacity)
+
+    assert tracker.retire(first)
+    assert !tracker.retire(first)
+    assert tracker.reclaim() is .None
+    plan.passes[10] = .External { color: pass_id(9), texture: first }
+    assert (try submit(mut tracker, plan)) is .Err(.StaleTexture)
+
+    assert !complete(mut tracker, Fence { device_gen: 8, ..first_fence })
+    assert complete(mut tracker, second_fence)
+    assert !complete(mut tracker, second_fence)
+    assert tracker.reclaim() is .None
+    assert complete(mut tracker, first_fence)
+    assert tracker.reclaim() == .Some(first)
+    assert tracker.reclaim() is .None
+
+    let .Some(rebound) = tracker.bind(1, 7) else { assert false; return }
+    assert rebound.gen > third.gen
+    assert complete(mut tracker, third_fence)
+    assert tracker.retire(second)
+    assert tracker.retire(third)
+    assert tracker.retire(rebound)
+    assert tracker.reclaim() == .Some(second)
+    assert tracker.reclaim() == .Some(third)
+    assert tracker.reclaim() == .Some(rebound)
+    assert tracker.reclaim() is .None
+}
+
+test "render plan validation and lease tracking perform zero heap allocations" {
+    let tracker = LeaseTracker.new(3, 3, 3)
+    let .Some(seed) = tracker.bind(0, 7) else { assert false; return }
+    let plan = RenderPlan {
+        device_gen: 7
+        passes: [
+            .Color,
+            .Atlas,
+            .Depth(4),
+            .Scene { depth: pass_id(2), samples: 4 },
+            .Resolve(pass_id(3)),
+            .Depth(1),
+            .Scene { depth: pass_id(5), samples: 1 },
+            .Glyphs { color: pass_id(0), atlas: pass_id(1) },
+            .Backdrop(pass_id(7)),
+            .Glass { color: pass_id(7), backdrop: pass_id(8) },
+            .External { color: pass_id(9), texture: seed },
+            .External { color: pass_id(10), texture: seed },
+            .Composite { color: pass_id(11), source: pass_id(4) },
+            .Composite { color: pass_id(12), source: pass_id(6) },
+            .Present(pass_id(13))
+        ]
+    }
+    let overflow_plan = RenderPlan {
+        device_gen: 7
+        passes: [
+            .Color,
+            .External { color: pass_id(0), texture: seed },
+            .External { color: pass_id(1), texture: seed },
+            .External { color: pass_id(2), texture: seed },
+            .Present(pass_id(3))
+        ]
+    }
+    exercise_render_plan_validate_zero_alloc(mut plan, tracker)
+    let .Ok(warm_fence) = (try submit(mut tracker, plan)) else { assert false; return }
+    assert complete(mut tracker, warm_fence)
+    assert tracker.retire(seed)
+    assert tracker.reclaim() == .Some(seed)
+    exercise_render_plan_leases_zero_alloc(mut tracker, mut plan, mut overflow_plan)
 }

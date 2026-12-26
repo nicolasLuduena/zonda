@@ -342,7 +342,7 @@ priv fn ddl_key_parts_in(b: [u8], open: u64, close: u64, cols: [ColDdl], col_idx
 }
 
 /// Parses one column definition and appends its facts, keys and checks.
-priv fn ddl_column(b: [u8], from: u64, to: u64, column: u64, mut cols: Vec<ColDdl>, mut keys: Vec<KeyDef>, mut checks: Vec<str>, mut sites: DefinitionSites) fails { Error } {
+priv fn ddl_column(b: [u8], from: u64, to: u64, column: u64, mode: DefaultExprMode, mut cols: Vec<ColDdl>, mut keys: Vec<KeyDef>, mut checks: Vec<str>, mut sites: DefinitionSites) fails { Error } {
     let d: Ddl = Ddl { b, at: from }
     let name_tok: Token = d.take_name()?
     if tok_after(name_tok) > to { fail Error.Sql { at: name_tok.off } }
@@ -409,19 +409,28 @@ priv fn ddl_column(b: [u8], from: u64, to: u64, column: u64, mut cols: Vec<ColDd
             d.at = next
         } else if tok_is(b, t, "DEFAULT") {
             let first = d.peek()
-            let value_head = first
-            while tok_punct(b, value_head, '(') { value_head = lex_at(b, tok_after(value_head)) }
-            if value_head != first && value_head.kind == TK_QUOTED { fail Error.Unsupported }
-            if tok_punct(b, value_head, '+') || tok_punct(b, value_head, '-') {
-                let arg = lex_at(b, tok_after(value_head))
+            let paren: bool = tok_punct(b, first, '(')
+            if !paren && (tok_punct(b, first, '+') || tok_punct(b, first, '-')) {
+                let arg = lex_at(b, tok_after(first))
                 if arg.kind != TK_NUM && !tok_is(b, arg, "NULL") { fail Error.Unsupported }
             }
             let (value, next) = parse_default(b, d.at, to, 0)
             if value is .Blob(hex) {
                 let bytes: Vec<u8> = []
                 let _ = decode_blob(mut bytes, hex, first.off)?
+            } else if value is .Expr(expr) {
+                // Under .Strict (CREATE TABLE and ALTER TABLE ADD COLUMN), validate
+                // every DEFAULT occurrence eagerly so malformed or shadowed earlier
+                // defaults (e.g. `DEFAULT (uuid() + ) DEFAULT 1`) can never be stored.
+                // Under .DeferUnsupported (opening an existing SQLite file), check
+                // structural SQLite validity on every occurrence (rejecting syntax
+                // errors, column/rowid refs, subqueries, parameters, windows, and
+                // aggregate FILTER clauses) while deferring unevaluable calls to `ss_default_exprs`.
+                if mode == .Strict { let _ = bind_default_expr(expr)? }
+                else { validate_stored_default_expr(expr)? }
             }
             if value is .Unsupported || next <= d.at || next > to {
+                if paren { fail Error.Sql { at: first.off } }
                 fail Error.Unsupported
             }
             d.at = next
@@ -653,19 +662,22 @@ priv fn ddl_strict_type(decl: str, at: u64) -> StrictClass fails { Error } {
 }
 
 /// Parses and validates CREATE TABLE [IF NOT EXISTS] [main.]name (...) (rejecting TEMP/TEMPORARY).
-/// Delegates with the all-zero `default_hash_key()` (`b1430`); keyed callers use `write_table_with_key`.
+/// Delegates with the all-zero `default_hash_key()`; keyed callers use `write_table_with_key`.
 priv fn write_table(sql: str) -> WriteDef fails { Error } {
     write_table_with_key(sql, default_hash_key())?
 }
 
 /// Parses and validates CREATE TABLE [IF NOT EXISTS] [main.]name (...) using `key` for its keyed parse maps (rejecting TEMP/TEMPORARY).
 priv fn write_table_with_key(sql: str, key: std.crypto.SipKey) -> WriteDef fails { Error } {
-    let sites = DefinitionSites {}
-    table_definition_with_key(sql, mut sites, key)?
+    write_table_with_key_mode(sql, key, .Strict)?
 }
 
+priv fn write_table_with_key_mode(sql: str, key: std.crypto.SipKey, mode: DefaultExprMode) -> WriteDef fails { Error } {
+    let sites = DefinitionSites {}
+    table_definition_with_key_mode(sql, mut sites, key, mode)?
+}
 
-priv fn table_definition_with_key(sql: str, mut sites: DefinitionSites, hash_key: std.crypto.SipKey) -> WriteDef fails { Error } {
+priv fn table_definition_with_key_mode(sql: str, mut sites: DefinitionSites, hash_key: std.crypto.SipKey, mode: DefaultExprMode) -> WriteDef fails { Error } {
     let b: [u8] = sql
     if sql.len() == 0 { fail Error.Sql { at: 0 } }
     if sql.len() > MAX_SQL_BYTES { fail Error.Unsupported }
@@ -717,7 +729,7 @@ priv fn table_definition_with_key(sql: str, mut sites: DefinitionSites, hash_key
             ddl_table_constraint_in(b, from, to, cols, col_idx, mut keys, mut checks, mut sites)?
         } else {
             if seen_table { fail Error.Sql { at: start.off } }
-            ddl_column(b, from, to, cols.len(), mut cols, mut keys, mut checks, mut sites)?
+            ddl_column(b, from, to, cols.len(), mode, mut cols, mut keys, mut checks, mut sites)?
             if cols.len() > 2_000 { fail Error.Unsupported }
         }
         si += 1

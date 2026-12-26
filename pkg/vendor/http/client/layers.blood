@@ -156,11 +156,25 @@ priv fn client_batch_response(req: ClientRequest, move resp: ClientResponse) -> 
     ClientResponse { status, headers, body, method: req.method, url: req.url.clone() }
 }
 
-/// Wipes the URL, headers, and body (or downgrade target) of a batch result nobody will see.
+/// Wipes the URL, headers, body, and owned error strings of a batch result nobody will see.
 priv fn client_batch_discard(move res: Result<ClientResponse, ClientError>) {
     match move res {
         .Ok(resp) => client_response_zeroize(mut resp),
         .Err(err) => client_error_zeroize(move err),
+    }
+}
+
+/// Stores `value` at `out[slot]`, wiping the replaced slot value (or `value` itself if `slot`
+/// is out of range).
+priv fn client_batch_set(
+    mut out: Vec<Result<ClientResponse, ClientError>>,
+    slot: u64,
+    move value: Result<ClientResponse, ClientError>,
+) {
+    if slot < out.len() {
+        client_batch_discard(std.mem.replace(mut out[slot], move value))
+    } else {
+        client_batch_discard(move value)
     }
 }
 
@@ -276,7 +290,7 @@ priv fn client_batch_settle(
             }
         },
     }
-    out.set(slot, move settled) ?? ()
+    client_batch_set(mut out, slot, move settled)
 }
 
 /// Sends one batch through the wrapped client with each request rewritten (`Ok(None)` keeps the
@@ -305,7 +319,7 @@ priv fn client_execute_rewritten(
                 slots.push(slot)
             },
             .Err(err) => {
-                out.set(slot, Result.Err(move err)) ?? ()
+                client_batch_set(mut out, slot, .Err(move err))
             },
         }
     }
@@ -323,10 +337,10 @@ priv fn client_execute_rewritten(
         sent += 1u64
         match move res {
             .Ok(resp) => {
-                out.set(slot, Result.Ok(client_batch_response(reqs[slot], move resp))) ?? ()
+                client_batch_set(mut out, slot, .Ok(client_batch_response(reqs[slot], move resp)))
             },
             .Err(err) => {
-                out.set(slot, Result.Err(move err)) ?? ()
+                client_batch_set(mut out, slot, .Err(move err))
             },
         }
     }
@@ -689,7 +703,7 @@ priv fn client_execute_all_redirects(
                         },
                         .Err(err) => {
                             client_response_zeroize(mut resp)
-                            out.set(slot, Result.Err(move err)) ?? ()
+                            client_batch_set(mut out, slot, .Err(move err))
                         },
                     }
                 },
@@ -1041,7 +1055,7 @@ priv fn client_execute_all_retrying(
             if std.tasks.scope_cancelled() {
                 for k in from..due.len() {
                     let slot: u64 = due[k]
-                    out.set(slot, client_batch_failed(reqs[slot], RequestError.Cancelled)) ?? ()
+                    client_batch_set(mut out, slot, client_batch_failed(reqs[slot], .Cancelled))
                 }
                 stopped = true
                 break
@@ -1082,7 +1096,7 @@ priv fn client_execute_all_retrying(
             } else {
                 RequestError.Timeout { phase: TimeoutPhase.Total }
             }
-            out.set(slot, client_batch_failed(reqs[slot], move kind)) ?? ()
+            client_batch_set(mut out, slot, client_batch_failed(reqs[slot], move kind))
         }
     }
     out
@@ -1182,6 +1196,7 @@ pub layer http.Client.Retry(move config: RetryConfig): Client needs { Client, st
                     if !client_retry_wait(mut driver, mut rng, Option.None, abs_deadline) {
                         fail err
                     }
+                    client_error_zeroize(move err)
                 },
             }
         }

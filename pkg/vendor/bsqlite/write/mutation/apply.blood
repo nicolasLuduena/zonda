@@ -155,7 +155,7 @@ priv fn mu_certify_lockstep_fast(mut p: Pager, t: Table, primary: TreeSpec, ix: 
                             }
                             if ibody == 0 || ibody > u || itot < 3 || itot > max_ix || itot > u - ibody { page_ok = false; break }
                             let rid_ty = serial_int(rid)
-                            let rid_w = (0x0088_6432_10u64 >> (rid_ty << 2)) & 0xf
+                            let rid_w = serial_width_1b(rid_ty.to_u8())
                             if itot != 3 + col_w + rid_w || ibytes[ibody] != 3u8 ||
                                ibytes[ibody + 1] != col_ty.to_u8() || ibytes[ibody + 2] != rid_ty.to_u8() {
                                 page_ok = false
@@ -251,6 +251,67 @@ priv fn mu_certify_lockstep_fast(mut p: Pager, t: Table, primary: TreeSpec, ix: 
     if ok && (iat is .None) { return true }
     seek_undo(mut p, mark)
     false
+}
+
+/// Whether a clustered (WITHOUT ROWID) primary tree repeats a column in its
+/// primary-key prefix (for example under distinct collations).
+priv fn mu_has_dup_pk(primary: TreeSpec) -> bool fails { Error } {
+    if !(primary.kind is .Clustered(_)) { return false }
+    let n = primary.order.len()
+    if n > primary.slots.len() { fail .Corrupt }
+    for i in 0..n {
+        let .Column(ci) = primary.slots[i] else { continue }
+        for j in (i + 1)..n {
+            if primary.slots[j] is .Column(cj) && ci == cj { return true }
+        }
+    }
+    false
+}
+
+/// Certify a structurally verified secondary index `ix` (already proven
+/// strictly ordered with `expected_entries` entries by `proof_walk_live`)
+/// against its verified primary table using extra memory independent of row
+/// count (bounded by row/key size and existing page-claim metadata) and zero
+/// sort-spool I/O, matching SQLite's probe-and-count integrity check.
+priv fn mu_certify_verified(
+    mut p: Pager, cat: Catalog, table: TableId, ix: TreeSpec,
+    expected_entries: u64, mut tmp: TreeWork,
+) needs { std.sys.Fs } fails { Error } {
+    let primary = cat.trees[cat.tables[table.raw].primary.raw]
+    let t = cat.schema.tables[table.raw]
+    if mu_certify_lockstep_fast(mut p, t, primary, ix, mut tmp)? { return }
+    if ix.order.len() == 0 { fail .Corrupt }
+    let check_pk = mu_has_dup_pk(primary)?
+    let pk_len = primary.order.len()
+    let pk_terms = pk_len.to_u32()
+    let defaults = ss_defaults_at(t, p.sql.now_ns)?
+    let src = open_cursor(p, primary, .Current, .Asc)
+    let idx = open_cursor(p, ix, .Current, .Asc)
+    let count: u64 = 0
+    let pbuf = std.bytes.Bytes.new()
+    let at = first(mut p, primary, mut src)?
+    while at is .Some(pos) {
+        let row = mu_at(mut p, primary, t, defaults.view_of(), src, pos, mut tmp.decode)?
+        if check_pk {
+            // `ss_row_values` keeps the last slot per column; confirm the
+            // re-encoded PK still matches so probing stays injective.
+            encode_record_into(row, primary.slots.view_of()[0..pk_len], mut tmp.out)?
+            let expected_pk = tmp.out.bytes.view_of()
+            let actual_pk = tmp.decode.bytes.view_of()
+            let ord = compare_split(
+                primary, actual_pk, expected_pk, pk_terms,
+                mut tmp.decode.left, mut tmp.decode.right,
+            )?
+            if !(ord is .Equal) { fail .Corrupt }
+        }
+        if partial_match(ix, t, row, mut pbuf)? {
+            encode_record_into(row, ix.slots.view_of(), mut tmp.out)?
+            mu_require_at(mut p, t, ix, mut idx, tmp.out.bytes.view_of(), mut tmp.decode)?
+            count += 1
+        }
+        at = advance(mut p, primary, mut src, mut tmp.decode)?
+    }
+    if count != expected_entries { fail .Corrupt }
 }
 
 // Amortize unproved UNIQUE misses in a batch. One bounded external sort
@@ -480,12 +541,35 @@ priv fn mu_account(mut facts: Evidence, table: TableId, row: WriteRow, adding: b
     if facts.current is .Active(cs) && cs.len() == 0 { return }
     if facts.current is .Same {
         if facts.committed.len() == 0 { return }
-        // hand: clone until commit adopts the working fork or abort restores the base.
-        facts.current = .Active(facts.committed.clone())
     }
-    if facts.current is .Delta(d) {
-        let materialized = materialize_class_deltas(facts.committed.view_of(), d)
-        facts.current = .Active(move materialized)
+    if facts.current is .Same || facts.current is .Delta(_) {
+        let pending: ClassDelta = if facts.current is .Delta(d) { d } else { ClassDelta {} }
+        let next: ClassDelta = pending
+        let dir: ClassDeltaDir = if adding { .Add } else { .Sub }
+        let mask = CLASS_BUCKETS - 1u64
+        let ci = 0u64
+        let fallback: bool = for class in facts.committed.view_of() {
+            let idx = ci
+            ci += 1u64
+            if class.table != table || class.state is .Unavailable { continue }
+            if !(class.state is .Ready(_)) { break true }
+            let col = class.column.raw.to_u64()
+            if col >= row.vals.len() { break true }
+            match row.vals[col] {
+                .Null => continue,
+                .Int(n) => {
+                    if !class_delta_record(mut next, class.state, idx, n.to_u64() & mask, dir) {
+                        break true
+                    }
+                }
+                _ => break true,
+            }
+        } else { false }
+        if !fallback {
+            facts.current = if next.len > 0u8 { .Delta(next) } else { .Same }
+            return
+        }
+        facts.current = .Active(materialize_class_deltas(facts.committed.view_of(), pending))
     }
     let held = move facts.current
     facts.current = .Unavailable
@@ -762,18 +846,46 @@ priv fn apply_checked_hinted(mut p: Pager, cat: Catalog, table: TableId, indexes
     apply_checked(mut p, cat, table, indexes, mut facts, change, mut work, mut tmp)?
 }
 
+@inline(never)
 priv fn rekey_coverage(mut facts: Evidence, from_epoch: Epoch, from_revision: Epoch, to_epoch: Epoch, to_revision: Epoch) {
     for item in mut facts.coverage {
-        if item == .Exact(from_epoch, from_revision) {
-            item = .Exact(to_epoch, to_revision)
+        match item {
+            .Exact(e, r) if e == from_epoch && r == from_revision => item = .Exact(to_epoch, to_revision),
+            .Pending(e, r) if e == from_epoch && r == from_revision => item = .Pending(to_epoch, to_revision),
+            _ => (),
         }
     }
 }
 
+/// Promote coverage certificates valid at commit time onto the new committed snapshot.
+@inline(never)
+priv fn commit_coverage(mut facts: Evidence, from_epoch: Epoch, from_revision: Epoch, to_epoch: Epoch, to_revision: Epoch) {
+    for item in mut facts.coverage {
+        if coverage_matches(item, from_epoch, from_revision) {
+            item = .Exact(to_epoch, to_revision)
+        } else {
+            item = .Unknown
+        }
+    }
+}
+
+/// Carry committed-snapshot coverage certificates across a full rollback and drop
+/// any certificate proved only inside the rolled-back transaction.
+@inline(never)
+priv fn rollback_coverage(mut facts: Evidence, from_epoch: Epoch, to_epoch: Epoch, to_revision: Epoch) {
+    for item in mut facts.coverage {
+        match item {
+            .Exact(e, _) if e == from_epoch => item = .Exact(to_epoch, to_revision),
+            _ => item = .Unknown,
+        }
+    }
+}
+
+@inline(always)
 priv fn mu_advance(mut facts: Evidence, epoch: Epoch, revision: Epoch, current: Epoch) {
     // A full logical edit (including all victims) has accounted for every
     // delta. A stale certificate must never acquire a fresh revision.
-    if revision == current { return }
+    if facts.coverage.len() == 0 || revision == current { return }
     rekey_coverage(mut facts, epoch, revision, epoch, current)
 }
 
@@ -1045,9 +1157,20 @@ priv fn mu_submit(mut p: Pager, cat: Catalog, table: TableId, indexes: IndexSet,
 priv fn mu_point(m: Mutation, t: Table, values: [OwnedVal]) -> Option<i64> {
     if t.without_rowid { return .None }
     let .Some(expr) = m.query.filter else { return .None }
-    let .CmpCol(cmp) = m.query.exprs[expr.raw].kind else { return .None }
-    if cmp.op != CMP_EQ || !(cmp.aff is .Integer) || !is_rowid_col(writable_ref(t), cmp.col) { return .None }
-    if values.len == 1 && values[0] is .Int(id) { return .Some(id) }
-    if values.len == 0 && cmp.lit is .Int(id) { return .Some(id) }
-    .None
+    let tref = writable_ref(t)
+    match m.query.exprs[expr.raw].kind {
+        .CmpCol(cmp) => {
+            if cmp.op != CMP_EQ || !(cmp.aff is .Integer) || !is_rowid_col(tref, cmp.col) { return .None }
+            if values.len() == 1 && values[0] is .Int(id) { return .Some(id) }
+            if values.len() == 0 && cmp.lit is .Int(id) { return .Some(id) }
+            .None
+        }
+        .Bin(bn) if values.len() == 0 => {
+            let .Some((col, aff, _, other)) = eq_col_operand(m.query, bn) else { return .None }
+            if !(aff is .Integer) || !is_rowid_col(tref, col) { return .None }
+            let .Some(.Int(id)) = eval_const_key(m.query, other) else { return .None }
+            .Some(id)
+        }
+        _ => .None
+    }
 }

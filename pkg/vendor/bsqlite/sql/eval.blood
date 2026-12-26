@@ -46,13 +46,18 @@ priv fn read_col(q: Query, row: RowView, ci: u32, mut tmp: std.bytes.Bytes) -> V
     let col: ColSpec = row.table.cols[ci]
     if row.values.len > 0 {
         if ci.to_u64() >= row.values.len { fail Error.Corrupt }
-        return row.values[ci]
+        let v: Val = row.values[ci]
+        if row.wins is .None && col.is_json_tvf_val && v is .Text { off, len } &&
+            ci.to_u64() + 2 < row.values.len && (row.values[ci.to_u64() + 2] is .Null) {
+            return computed_json(row.payload[off.to_u64()..(off.to_u64() + len.to_u64())], mut tmp)?
+        }
+        return v
     }
     if col.generated_virtual { return read_generated(row, ci, col, mut tmp)? }
     if col.slot < 0 { fail Error.Unsupported }
     let slot: u64 = col.slot.to_u64()
     if slot >= row.types.len {
-        if col.dflt is .Unsupported { fail Error.Unsupported }
+        if dflt_short_unsupported(col.dflt) { fail Error.Unsupported }
         return col_default(q, ci)
     }
     real_affinity(val_from_serial(row.payload, row.types[slot], row.offsets[slot])?, col.affinity)
@@ -82,7 +87,9 @@ priv fn bitwise(op: u8, a: Val, b: Val, buf: Buf) -> Val {
 @inline
 priv fn eval_leaf(q: Query, row: RowView, e: ExprId, mut tmp: std.bytes.Bytes) -> Val fails { Error } {
     match q.exprs[e.raw].kind {
-        .Lit(v) => v,
+        .Lit(v) => if (q.exprs[e.raw].json_lit is .Tvf | .Fn) && !(row.wins is .Some && q.exprs[e.raw].from_outer) && v is .LitText { off, len } {
+            computed_json(q.lits.view_of()[off.to_u64()..(off.to_u64() + len.to_u64())], mut tmp)?
+        } else { v },
         .Col(ci) => read_col(q, row, ci, mut tmp)?,
         .Rowid => if row.missing { Val.Null } else { Val.Int(row.rowid) },
         _ => eval_expr(q, row, e, mut tmp)?,
@@ -209,11 +216,28 @@ priv fn eval_between(q: Query, row: RowView, x: BetweenArg, hint: u8, mut tmp: s
 priv fn eval_expr(q: Query, row: RowView, e: ExprId, mut tmp: std.bytes.Bytes) -> Val fails { Error } {
     let node_hint: u8 = q.exprs[e.raw].hint
     match q.exprs[e.raw].kind {
-        .Lit(v) => v,
+        .Lit(v) => if (q.exprs[e.raw].json_lit is .Tvf | .Fn) && !(row.wins is .Some && q.exprs[e.raw].from_outer) && v is .LitText { off, len } {
+            computed_json(q.lits.view_of()[off.to_u64()..(off.to_u64() + len.to_u64())], mut tmp)?
+        } else { v },
         .Truth(b) => truth_int(b),
         .Rowid => if row.missing { Val.Null } else { Val.Int(row.rowid) },
         .Col(ci) => read_col(q, row, ci, mut tmp)?,
-        .Alias(inner) => eval_expr(q, row, inner, mut tmp)?,
+        .Alias(inner) => {
+            if (node_hint & EXPR_HINT_SCALAR_SUB) != 0 {
+                let cur: ExprId = inner
+                let hops: u32 = 0
+                while hops < MAX_EXPR_DEPTH {
+                    match q.exprs[cur.raw].kind {
+                        .Alias(next) => { cur = next; hops += 1 }
+                        _ => break,
+                    }
+                }
+                if (q.exprs[cur.raw].json_lit is .Tvf | .Fn) && q.exprs[cur.raw].kind is .Lit(.LitText { off, len }) {
+                    return computed_json(q.lits.view_of()[off.to_u64()..(off.to_u64() + len.to_u64())], mut tmp)?
+                }
+            }
+            eval_expr(q, row, inner, mut tmp)?
+        }
         .Positive(inner) => eval_expr(q, row, inner, mut tmp)?,
         .Neg(inner) => {
             let v: Val = eval_expr(q, row, inner, mut tmp)?

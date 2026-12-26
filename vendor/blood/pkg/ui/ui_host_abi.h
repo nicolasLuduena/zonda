@@ -78,7 +78,7 @@
 
 // Wire key codes carried in HostEvent.a (matching pkg/ui/shell_core.blood's HOST_KEY_*).
 // Arrow, function (F1..F12), and navigation/editing keys use AppKit function-key scalars
-// 0xF700..0xF703, 0xF704..0xF70F, and 0xF728..0xF72D across macOS, Linux, and Windows
+// 0xF700..0xF703, 0xF704..0xF70F, and 0xF727..0xF72D across macOS, Linux, and Windows
 // without changing HostEvent layout.
 #define UI_KEY_TAB        9
 #define UI_KEY_ENTER      13
@@ -101,6 +101,7 @@
 #define UI_KEY_F10        0xF70D
 #define UI_KEY_F11        0xF70E
 #define UI_KEY_F12        0xF70F
+#define UI_KEY_INSERT     0xF727
 #define UI_KEY_DELETE     0xF728
 #define UI_KEY_HOME       0xF729
 #define UI_KEY_END        0xF72B
@@ -234,8 +235,8 @@
 // - blood_ui_font_metrics: out[0..4] = ascent, descent (positive), leading, cap height in points;
 //   returns slots written, 0 if none.
 // - blood_ui_gpu_fence: pending token or zero if complete; zero selects the most recent submission.
-// - blood_ui_watch_fd: registers a one-shot read-readiness watcher (macOS GCD dispatch source;
-//   returns 0 when unsupported, e.g. Linux/Windows, or on invalid host/fd/capacity).
+// - blood_ui_watch_fd: registers a one-shot read-readiness watcher (macOS GCD dispatch source, Linux poll;
+//   returns 0 when unsupported, e.g. Windows, or on invalid host/fd/capacity).
 // - blood_ui_font_features: sets comma-separated OpenType features on face (0..255; empty clears); returns 1 on success, 0 on invalid syntax or when unsupported (Linux/Windows).
 // - blood_ui_wait: waits up to wait_ms (capped at 2000 ms per call) for app-level wakeups when
 //   zero windows are open; returns immediately on wait_ms == 0, inside a live-poll callback, in

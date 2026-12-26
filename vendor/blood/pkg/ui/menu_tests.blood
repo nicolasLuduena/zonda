@@ -121,15 +121,6 @@ priv fn mn_test_build_sample(mut m: ui.Menu<MnTestAction>, save_enabled: bool, w
 }
 
 @budget(max_heap_allocs: 0)
-priv fn mn_test_warm_shortcuts() -> (ui.KeyChord, ui.KeyChord, ui.KeyChord, ui.KeyChord) {
-    let a = ui.cmd("s")
-    let b = ui.cmd_shift("Z")
-    let c = ui.alt("x")
-    let d = ui.keys(.F { n: 5u8 }, ui.Mods { cmd: true })
-    (a, b, c, d)
-}
-
-@budget(max_heap_allocs: 0)
 priv fn mn_test_warm_matches(m: ui.Menu<MnTestAction>, prev: [u8], mut scratch: std.bytes.Bytes) -> bool {
     m.matches_wire(prev, mut scratch)
 }
@@ -421,52 +412,52 @@ test "menu: MAX_MENU_NODES inside submenu reserves SubmenuEnd and stays balanced
 
 // --- Label sanitization ---
 
-test "menu: mn_sanitize_label strips controls/bidi, preserves UTF-8, and truncates on scalar boundary" {
-    assert mn_sanitize_label("") == ""
-    assert mn_sanitize_label("Save As...") == "Save As..."
-    assert mn_sanitize_label("Caf\u{00E9}\u{2026}") == "Caf\u{00E9}\u{2026}"
-    assert mn_sanitize_label("\u{958B}\u{304F}") == "\u{958B}\u{304F}"
+test "menu: menu_sanitize_label strips controls/bidi, preserves UTF-8, and truncates on scalar boundary" {
+    assert menu_sanitize_label("") == ""
+    assert menu_sanitize_label("Save As...") == "Save As..."
+    assert menu_sanitize_label("Caf\u{00E9}\u{2026}") == "Caf\u{00E9}\u{2026}"
+    assert menu_sanitize_label("\u{958B}\u{304F}") == "\u{958B}\u{304F}"
 
     let dirty = "A\u{0}B\rC\nD\u{1B}E\u{7F}F\u{0080}G\u{009B}H\u{009F}I\u{2028}J\u{2029}K\u{061C}L\u{200E}M\u{200F}N\u{202A}O\u{202E}P\u{2066}Q\u{2069}R"
-    assert mn_sanitize_label(dirty) == "ABCDEFGHIJKLMNOPQR"
+    assert menu_sanitize_label(dirty) == "ABCDEFGHIJKLMNOPQR"
 
     let invis = "a\u{00AD}b\u{180E}c\u{200B}d\u{200C}e\u{200D}f\u{2060}g\u{2064}h\u{FEFF}i\u{FFF9}j\u{FFFB}k\u{E0000}l\u{E0041}m\u{E007F}n"
-    assert mn_sanitize_label(invis) == "abcdefghijklmn"
+    assert menu_sanitize_label(invis) == "abcdefghijklmn"
 
     // 2-byte scalar boundary: 255 + 2 = 257 -> 255; 254 + 2 = 256 -> 256.
     let a255 = mn_test_repeat("a", 255u64)
     let a254 = mn_test_repeat("a", 254u64)
     let over2 = a255.clone()
     over2.push("\u{00E9}")
-    assert mn_sanitize_label(over2) == a255
+    assert menu_sanitize_label(over2) == a255
 
     let fit2 = a254.clone()
     fit2.push("\u{00E9}")
-    assert mn_sanitize_label(fit2) == fit2
-    assert mn_sanitize_label(fit2).len() == 256u64
+    assert menu_sanitize_label(fit2) == fit2
+    assert menu_sanitize_label(fit2).len() == 256u64
 
     // 3-byte scalar boundary: 254 + 3 = 257 -> 254.
     let over3 = a254.clone()
     over3.push("\u{958B}")
-    assert mn_sanitize_label(over3) == a254
+    assert menu_sanitize_label(over3) == a254
 
     // 4-byte scalar boundary: 253 + 4 = 257 -> 253; 252 + 4 = 256 -> 256.
     let a253 = mn_test_repeat("a", 253u64)
     let a252 = mn_test_repeat("a", 252u64)
     let over4 = a253.clone()
     over4.push("\u{1F600}")
-    assert mn_sanitize_label(over4) == a253
+    assert menu_sanitize_label(over4) == a253
 
     let fit4 = a252.clone()
     fit4.push("\u{1F600}")
-    assert mn_sanitize_label(fit4) == fit4
-    assert mn_sanitize_label(fit4).len() == 256u64
+    assert menu_sanitize_label(fit4) == fit4
+    assert menu_sanitize_label(fit4).len() == 256u64
 
     // Stripped prefix bytes do not consume the 256-byte output budget.
     let bidi_prefix = mn_test_repeat("\u{202E}", 100u64)
     let a256 = mn_test_repeat("a", 256u64)
     bidi_prefix.push(a256)
-    assert mn_sanitize_label(bidi_prefix) == a256
+    assert menu_sanitize_label(bidi_prefix) == a256
 }
 
 // --- Shortcut helpers & masking ---
@@ -525,6 +516,104 @@ test "menu: shortcut helpers normalize ASCII case, reject invalid inputs, and ma
     assert m.nodes()[0u64] == ui.MenuNode.Item {
         id: 1u32
         label: "Test"
+        chord: .None
+        enabled: true
+        checked: false
+    }
+}
+
+test "menu: Menu.key and decode_menu accept functional and valid scalars and reject invalid key codes" {
+    let bad_keys: [u32; 14] = [
+        0u32, 0x0Au32, 0x1Fu32, 0x80u32, 0x9Fu32, 0x00ADu32, 0x200Bu32, 0x202Eu32,
+        0xD800u32, 0xDFFFu32, 0xFEFFu32, 0xE0001u32, 0x11_0000u32, 0xFFFF_FFFFu32,
+    ]
+    let ok_lbl: [u8; 4] = [0x54u8, 0x65u8, 0x73u8, 0x74u8]
+    let m = ui.Menu.new<u32>()
+    m.item("Test", 1u32)
+    for bad in bad_keys {
+        m.key(ui.cmd("s"))
+        m.key(ui.KeyChord { key_code: bad, mods: ui.tokens.MOD_SUPER.to_u16() })
+        assert m.nodes()[0u64] == .Item {
+            id: 1u32
+            label: "Test"
+            chord: .None
+            enabled: true
+            checked: false
+        }
+        let wire = m.encode_bytes()
+        let decoded = mn_test_decode_ok(wire.view_of())
+        assert decoded[0u64] == .Item {
+            id: 1u32
+            label: "Test"
+            chord: .None
+            enabled: true
+            checked: false
+        }
+
+        let b_item = std.bytes.Bytes.new()
+        b_item.push_byte(ui.MENU_WIRE_VERSION)
+        mn_test_push_item(mut b_item, ui.MENU_FLAG_HAS_KEY, 1u32, ok_lbl, true, bad, 0u16)
+        mn_test_expect_err(b_item.view_of(), .InvalidKeyChord)
+    }
+
+    let good_keys: [u32; 13] = [
+        ui.tokens.KEY_TAB,
+        ui.tokens.KEY_ENTER,
+        ui.tokens.KEY_ESCAPE,
+        ui.tokens.KEY_BACKSPACE,
+        ' ',
+        'a',
+        'A',
+        0xD7FFu32,
+        0xE000u32,
+        ui.tokens.KEY_DELETE,
+        ui.tokens.KEY_F1,
+        ui.tokens.KEY_F1 + 34u32,
+        0x10_FFFFu32,
+    ]
+    for ok_key in good_keys {
+        let gm = ui.Menu.new<u32>()
+        gm.item("Good", 1u32)
+        gm.key(ui.KeyChord { key_code: ok_key, mods: 0x00FFu16 })
+        assert gm.nodes()[0u64] == .Item {
+            id: 1u32
+            label: "Good"
+            chord: .Some(ui.KeyChord { key_code: ok_key, mods: 0x000Fu16 })
+            enabled: true
+            checked: false
+        }
+        let gwire = gm.encode_bytes()
+        let gdec = mn_test_decode_ok(gwire.view_of())
+        assert gdec[0u64] == .Item {
+            id: 1u32
+            label: "Good"
+            chord: .Some(ui.KeyChord { key_code: ok_key, mods: 0x000Fu16 })
+            enabled: true
+            checked: false
+        }
+    }
+
+    let tab_chord = ui.keys(.Tab, ui.Mods {})
+    assert tab_chord == ui.KeyChord { key_code: ui.tokens.KEY_TAB, mods: 0u16 }
+    let tm = ui.Menu.new<u32>()
+    tm.item("Tab", 1u32)
+    tm.key(tab_chord)
+    let twire = tm.encode_bytes()
+    let tdec = mn_test_decode_ok(twire.view_of())
+    assert tdec[0u64] == .Item {
+        id: 1u32
+        label: "Tab"
+        chord: .Some(tab_chord)
+        enabled: true
+        checked: false
+    }
+
+    let tab_char = ui.keys(.Char { ch: '\t' }, ui.Mods {})
+    assert tab_char.key_code == 0u32
+    tm.key(tab_char)
+    assert tm.nodes()[0u64] == .Item {
+        id: 1u32
+        label: "Tab"
         chord: .None
         enabled: true
         checked: false
@@ -790,13 +879,157 @@ test "menu: decode_menu rejects every MenuDecodeError variant" {
 
 // --- Zero-allocation budget checks ---
 
-test "menu: shortcut helpers and warm matches_wire stay 0-alloc under @budget" {
-    let (a, b, c, d) = mn_test_warm_shortcuts()
-    assert a.key_code == 's'
-    assert b.key_code == 'z'
-    assert c.key_code == 'x'
-    assert d.key_code == ui.tokens.KEY_F1 + 4u32
+/// 29-byte label exceeding the 23-byte inline `str` threshold to test heap-backed borrows.
+priv const MENU_HEAP_LABEL: str = "Save Document With Heap Label"
 
+@budget(max_heap_allocs: 0)
+priv fn exercise_menu_zero_alloc(
+    empty_menu: Menu<u32>,
+    sample_menu: Menu<MnTestAction>,
+    heap_label: str,
+) {
+    let shift_modifier = ui.tokens.MOD_SHIFT.to_u16()
+    let alt_modifier = ui.tokens.MOD_ALT.to_u16()
+    let control_modifier = ui.tokens.MOD_CTRL.to_u16()
+    let super_modifier = ui.tokens.MOD_SUPER.to_u16()
+    let super_shift = super_modifier | shift_modifier
+    let all_modifiers = Mods { cmd: true, shift: true, opt: true, ctrl: true }
+    let all_modifier_bits = shift_modifier | alt_modifier | control_modifier | super_modifier
+    let empty_chord = KeyChord { key_code: 0, mods: 0 }
+    assert heap_label.len() == MENU_HEAP_LABEL.len()
+
+    // cmd: lowercase, ASCII uppercase folding bounds, multi-byte scalars, and rejected strings.
+    assert cmd("s") == KeyChord { key_code: 's', mods: super_modifier }
+    assert cmd("A") == KeyChord { key_code: 'a', mods: super_modifier }
+    assert cmd("Z") == KeyChord { key_code: 'z', mods: super_modifier }
+    assert cmd("@") == KeyChord { key_code: '@', mods: super_modifier }
+    assert cmd("[") == KeyChord { key_code: '[', mods: super_modifier }
+    assert cmd("\u{00E9}") == KeyChord { key_code: 0x00E9, mods: super_modifier }
+    assert cmd("\u{20AC}") == KeyChord { key_code: 0x20AC, mods: super_modifier }
+    assert cmd("\u{1F600}") == KeyChord { key_code: 0x1F600, mods: super_modifier }
+    for rejected in [
+        "", "ab", "\u{00E9}x", "\n", "\u{0}", "\u{7F}",
+        "\u{0085}", "\u{200B}", "\u{202E}", "\u{FEFF}", "\u{E0001}",
+    ] {
+        assert cmd(rejected) == empty_chord
+    }
+    assert cmd(heap_label) == empty_chord
+
+    // cmd_shift: valid ASCII/multi-byte scalars and empty, multi-scalar, and control rejections.
+    assert cmd_shift("z") == KeyChord { key_code: 'z', mods: super_shift }
+    assert cmd_shift("Z") == KeyChord { key_code: 'z', mods: super_shift }
+    assert cmd_shift("\u{00E9}") == KeyChord { key_code: 0x00E9, mods: super_shift }
+    for rejected in ["", "zz", "\t", "\u{200B}"] {
+        assert cmd_shift(rejected) == empty_chord
+    }
+    assert cmd_shift(heap_label) == empty_chord
+
+    // alt: valid ASCII/multi-byte scalars and empty, multi-scalar, and control rejections.
+    assert alt("x") == KeyChord { key_code: 'x', mods: alt_modifier }
+    assert alt("X") == KeyChord { key_code: 'x', mods: alt_modifier }
+    assert alt("\u{20AC}") == KeyChord { key_code: 0x20AC, mods: alt_modifier }
+    for rejected in ["", "xy", "\u{1B}", "\u{00AD}"] {
+        assert alt(rejected) == empty_chord
+    }
+    assert alt(heap_label) == empty_chord
+
+    // keys: Char folding, scalar boundaries, rejected scalars, and non-Char KeyIn mapping.
+    assert keys(.Char('A'), Mods { cmd: true }) == KeyChord { key_code: 'a', mods: super_modifier }
+    assert keys(.Char('Z'), Mods { opt: true }) == KeyChord { key_code: 'z', mods: alt_modifier }
+    assert keys(.Char('s'), all_modifiers) == KeyChord { key_code: 's', mods: all_modifier_bits }
+    assert keys(.Char(0x00E9), Mods {}) == KeyChord { key_code: 0x00E9, mods: 0 }
+    assert keys(.Char(0xD7FF), Mods {}) == KeyChord { key_code: 0xD7FF, mods: 0 }
+    assert keys(.Char(0xE000), Mods {}) == KeyChord { key_code: 0xE000, mods: 0 }
+    assert keys(.Char(0x10_FFFF), Mods { ctrl: true }) == KeyChord {
+        key_code: 0x10_FFFF
+        mods: control_modifier
+    }
+    let bad_scalars: [u32; 9] = [
+        0, '\n', 0x7F, 0xD800, 0xDFFF, 0x11_0000, 0x200B, 0x202E, 0xE0001,
+    ]
+    for scalar in bad_scalars {
+        assert keys(.Char(scalar), all_modifiers) == empty_chord
+    }
+
+    assert keys(.Tab, Mods {}) == KeyChord { key_code: ui.tokens.KEY_TAB, mods: 0 }
+    assert keys(.Enter, Mods { cmd: true }) == KeyChord {
+        key_code: ui.tokens.KEY_ENTER
+        mods: super_modifier
+    }
+    assert keys(.Escape, Mods {}) == KeyChord { key_code: ui.tokens.KEY_ESCAPE, mods: 0 }
+    assert keys(.Backspace, Mods { shift: true }) == KeyChord {
+        key_code: ui.tokens.KEY_BACKSPACE
+        mods: shift_modifier
+    }
+    assert keys(.Space, Mods {}) == KeyChord { key_code: ' ', mods: 0 }
+    assert keys(.F(1), Mods { cmd: true }) == KeyChord {
+        key_code: ui.tokens.KEY_F1
+        mods: super_modifier
+    }
+    assert keys(.F(KEY_FN_MAX), all_modifiers) == KeyChord {
+        key_code: ui.tokens.KEY_F1 + (KEY_FN_MAX - 1).to_u32()
+        mods: all_modifier_bits
+    }
+    assert keys(.F(0), all_modifiers) == empty_chord
+    assert keys(.F(KEY_FN_MAX + 1), all_modifiers) == empty_chord
+    assert keys(.Hotkey(1), all_modifiers) == empty_chord
+
+    // Menu.nodes: empty slice and populated pre-order slice with all four variants and heap label.
+    assert empty_menu.nodes().is_empty()
+    let nodes = sample_menu.nodes()
+    assert nodes.len() == 12
+    assert nodes[0] == .Item {
+        id: 1
+        label: "New"
+        chord: .Some(KeyChord { key_code: 'n', mods: super_modifier })
+        enabled: true
+        checked: false
+    }
+    assert nodes[1] == .SubmenuStart("Open Recent")
+    assert nodes[3] is .Line
+    assert nodes[4] == .Item {
+        id: 3
+        label: "Clear Menu"
+        chord: .None
+        enabled: false
+        checked: false
+    }
+    assert nodes[5] is .SubmenuEnd
+    if nodes[7] is .Item { id, label, chord, enabled, checked } {
+        assert id == 4
+        assert label == heap_label
+        assert chord == .Some(KeyChord { key_code: 's', mods: super_modifier })
+        assert enabled
+        assert !checked
+    } else {
+        assert false
+    }
+    assert nodes[9] == .Item {
+        id: 6
+        label: "Word Wrap"
+        chord: .Some(KeyChord { key_code: 'z', mods: alt_modifier })
+        enabled: true
+        checked: true
+    }
+    assert nodes[11] == .Item {
+        id: 7
+        label: "Quit"
+        chord: .Some(KeyChord { key_code: 'q', mods: super_modifier })
+        enabled: true
+        checked: false
+    }
+}
+
+test "menu: shortcut helpers and node slice borrowing perform zero heap allocations" {
+    let empty_menu = Menu.new<u32>()
+    let heap_label = std.text.with_capacity(MENU_HEAP_LABEL.len())
+    heap_label.push(MENU_HEAP_LABEL)
+    let sample_menu = Menu.new<MnTestAction>()
+    mn_test_build_sample(mut sample_menu, true, true, heap_label)
+    exercise_menu_zero_alloc(empty_menu, sample_menu, heap_label)
+}
+
+test "menu: warm matches_wire stays 0-alloc under @budget" {
     let m = ui.Menu.new<MnTestAction>()
     mn_test_build_sample(mut m, true, false, "Save")
     let prev = m.encode_bytes()

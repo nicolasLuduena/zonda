@@ -218,6 +218,21 @@ priv fn chars(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.Bytes) 
     computed(bytes.view_of(), true, mut tmp)?
 }
 
+/// Byte length of a direct physical BLOB column straight from its record header,
+/// without requiring overflowing payload bytes to be loaded into `row.payload`.
+@inline
+priv fn blob_header_len(q: Query, row: RowView, e: ExprId) -> Option<i64> fails { Error } {
+    if row.missing || row.values.len() > 0 { return .None }
+    let .Col(ci) = q.exprs[e.raw].kind else { return .None }
+    let end = tree_slot(row.table, ci)
+    if end == 0 || row.table.cols[ci].generated_virtual { return .None }
+    let slot = end - 1
+    if slot >= row.types.len() { return .None }
+    let serial = row.types[slot]
+    if !serial_is_blob(serial) { return .None }
+    .Some(serial_len(serial)?.to_i64())
+}
+
 priv fn eval_call(q: Query, row: RowView, x: Call, mut tmp: std.bytes.Bytes) -> Val fails { Error } {
     let start: u64 = x.first.to_u64()
     let args: [ExprId] = q.args.view_of()[start..(start + x.count.to_u64())]
@@ -236,6 +251,9 @@ priv fn eval_call(q: Query, row: RowView, x: Call, mut tmp: std.bytes.Bytes) -> 
             if !(v is .Null) { return v }
         }
         return Val.Null
+    }
+    if x.func is .Length && args.len() == 1 {
+        if blob_header_len(q, row, args[0])? is .Some(n) { return Val.Int(n) }
     }
     let v: Val = eval_expr(q, row, args[0], mut tmp)?
     if x.func is .NullIf {
@@ -709,33 +727,6 @@ priv fn utf8_offset(b: [u8], chars: u64) -> u64 {
     i
 }
 
-priv fn utf8_prev(b: [u8], end: u64) -> u64 {
-    if end == 0 { return 0 }
-    let i: u64 = end - 1
-    while i > 0 && (b[i] & 0xC0u8) == 0x80u8 { i -= 1 }
-    i
-}
-
-priv fn utf8_code_at(b: [u8], i: u64) -> i64 {
-    let lead: u8 = b[i]
-    let w: u64 = utf8_step(b, i) - i
-    if w <= 1 { return lead.to_i64() }
-    let mut_cp: i64 = (lead & (0x7fu8 >> w.to_u8())).to_i64()
-    let j: u64 = 1
-    let lim: u64 = if i + w > b.len { b.len - i } else { w }
-    while j < lim {
-        mut_cp = (mut_cp << 6) | (b[i + j] & 0x3fu8).to_i64()
-        j += 1
-    }
-    mut_cp
-}
-
-@inline
-priv fn bytes_match_at(b: [u8], at: u64, p: [u8]) -> bool {
-    if at > b.len || p.len > b.len - at { return false }
-    std.bytes.eq(b[at..at + p.len], p)
-}
-
 priv fn find_bytes(hay: [u8], needle: [u8], from: u64) -> Option<u64> {
     if needle.len == 0 { return .Some(from) }
     if from > hay.len || needle.len > hay.len - from { return .None }
@@ -744,15 +735,9 @@ priv fn find_bytes(hay: [u8], needle: [u8], from: u64) -> Option<u64> {
 }
 
 priv fn val_real_whole(v: Val, buf: Buf) -> Option<f64> {
-    if v is .Null { return .None }
-    if v is .Int(i) { return .Some(i.to_f64()) }
-    if v is .Real(f) { return .Some(f) }
-    let parsed: Option<Val> = parse_numeric(val_bytes(v, buf), true)
-    match parsed {
-        .Some(.Int(i)) => .Some(i.to_f64()),
-        .Some(.Real(f)) => .Some(f),
-        _ => .None,
-    }
+    if is_num(v) { return .Some(real_of(v)) }
+    if !is_text(v) { return .None }
+    .Some(real_of(parse_numeric(val_bytes(v, buf), true)?))
 }
 
 priv fn wrap_add_i64(a: i64, b: i64) -> i64 {
@@ -869,105 +854,101 @@ priv fn eval_instr(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.By
     }
 }
 
-priv fn eval_replace(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.Bytes) -> Val fails { Error } {
-    let x: Val = arg_at(q, row, args, 0, mut tmp)?
-    let y: Val = arg_at(q, row, args, 1, mut tmp)?
-    let z: Val = arg_at(q, row, args, 2, mut tmp)?
-    if x is .Null || y is .Null || z is .Null { return Val.Null }
-    let buf: Buf = row.buf(q, tmp)
-    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
-    let ry: std.bytes.Bytes = std.bytes.Bytes.new()
-    let rz: std.bytes.Bytes = std.bytes.Bytes.new()
-    let src: [u8] = until_nul(arg_text(x, buf, mut rx))
-    let pat: [u8] = until_nul(arg_text(y, buf, mut ry))
-    let rep: [u8] = until_nul(arg_text(z, buf, mut rz))
-    let first_hit: Option<u64> = if pat.len == 0u64 { .None } else { find_bytes(src, pat, 0u64) }
-    let .Some(first) = first_hit else {
-        if (x is .Text | .LitText | .AggText) && src.len == val_bytes(x, buf).len { return x }
-        if src.len == 0u64 { return computed(b"", true, mut tmp)? }
-        let cp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(src.len)
-        cp.push_bytes(src)
-        return computed(cp.view_of(), true, mut tmp)?
+/// Only numbers need new storage: the other arguments already name a range of bytes.
+priv fn arg_text_range(x: Val, rendered: std.bytes.Bytes, start: u64, end: u64, mut tmp: std.bytes.Bytes) -> Val fails { Error } {
+    let skip = start.to_u32()
+    let len = (end - start).to_u32()
+    match x {
+        .Text { off, .. } | .Blob { off, .. } => .Text { off: off + skip, len },
+        .LitText { off, .. } | .LitBlob { off, .. } => .LitText { off: off + skip, len },
+        .AggText { off, .. } | .AggBlob { off, .. } | .JsonText { off, .. } => .AggText { off: off + skip, len },
+        .Int(_) | .Real(_) => computed(rendered.view_range(start, end), true, mut tmp)?,
+        .Null => .Null,
     }
-    let cap: u64 = if rep.len < pat.len {
-        first + rep.len
-    } else {
-        let extra: u64 = rep.len - pat.len
-        if src.len <= MAX_BUFFERED_RECORD && extra <= MAX_BUFFERED_RECORD - src.len { src.len + extra } else { src.len }
-    }
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
-    let at: u64 = 0u64
-    let hit: u64 = first
-    loop {
-        if hit > at { push_bounded(mut out, src[at..hit])? }
-        push_bounded(mut out, rep)?
-        at = hit + pat.len
-        if at >= src.len { break }
-        if find_bytes(src, pat, at) is .Some(next) {
-            hit = next
-        } else {
-            push_bounded(mut out, src[at..src.len])?
-            break
-        }
-    }
-    computed(out.view_of(), true, mut tmp)?
 }
 
-priv fn in_char_set(cand: [u8], set: [u8]) -> bool {
-    let i: u64 = 0
-    while i < set.len {
-        let next: u64 = utf8_step(set, i)
-        let w: u64 = next - i
-        if w == cand.len && bytes_match_at(set, i, cand) { return true }
-        i = next
+priv fn eval_replace(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.Bytes) -> Val fails { Error } {
+    let x = arg_at(q, row, args, 0, mut tmp)?
+    let y = arg_at(q, row, args, 1, mut tmp)?
+    let z = arg_at(q, row, args, 2, mut tmp)?
+    if x is .Null || y is .Null { return .Null }
+    let buf = row.buf(q, tmp)
+    let rx = std.bytes.Bytes.new()
+    let ry = std.bytes.Bytes.new()
+    let src = arg_text(x, buf, mut rx)
+    let pat = arg_text(y, buf, mut ry)
+    // SQLite 3.55 checks the pattern's first byte before inspecting a NULL
+    // replacement. Everywhere else all three arguments use their full byte lengths.
+    let hit: Option<u64> = if pat.len() == 0 || pat[0] == 0 {
+        .None
+    } else {
+        if z is .Null { return .Null }
+        find_bytes(src, pat, 0)
     }
-    false
+    let .Some(first) = hit else {
+        let len = src.len()
+        return arg_text_range(x, rx, 0, len, mut tmp)?
+    }
+    let rz = std.bytes.Bytes.new()
+    let rep = arg_text(z, buf, mut rz)
+    let cap = if rep.len() < pat.len() { first + rep.len() } else { src.len() - pat.len() + rep.len() }
+    if cap > MAX_BUFFERED_RECORD { fail .ResourceLimit }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    let at: u64 = 0
+    while hit is .Some(pos) {
+        if pos > at { push_bounded(mut out, src[at..pos])? }
+        push_bounded(mut out, rep)?
+        at = pos + pat.len()
+        hit = find_bytes(src, pat, at)
+    }
+    push_bounded(mut out, src[at..])?
+    computed(out.view_of(), true, mut tmp)?
 }
 
 @derive(Copy, Eq)
 priv enum TrimSides { Both, Left, Right }
 
+@derive(Copy)
+priv enum TrimEdge { Left, Right }
+
+priv fn trim_width(src: [u8], set: [u8], edge: TrimEdge) -> Option<u64> {
+    let i: u64 = 0
+    while i < set.len() {
+        let next = sqlite_utf8_step(set, i)
+        let ch = set[i..next]
+        let matched = if edge is .Right { src.ends_with(ch) } else { src.starts_with(ch) }
+        if matched { return .Some(next - i) }
+        i = next
+    }
+    .None
+}
+
 priv fn eval_trim(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.Bytes, side: TrimSides) -> Val fails { Error } {
-    let x: Val = arg_at(q, row, args, 0, mut tmp)?
-    if x is .Null { return Val.Null }
-    let y: Val = if args.len > 1 { arg_at(q, row, args, 1, mut tmp)? } else { Val.Null }
-    if args.len > 1 && y is .Null { return Val.Null }
-    let buf: Buf = row.buf(q, tmp)
-    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
-    let ry: std.bytes.Bytes = std.bytes.Bytes.new()
-    let src: [u8] = until_nul(arg_text(x, buf, mut rx))
-    let set: [u8] = if args.len > 1 { until_nul(arg_text(y, buf, mut ry)) } else { b" " }
-    let blob: bool = class_rank(x) == 3
+    let x = arg_at(q, row, args, 0, mut tmp)?
+    if x is .Null { return .Null }
+    let y = arg_at(q, row, args, 1, mut tmp)?
+    if args.len() > 1 && y is .Null { return .Null }
+    let buf = row.buf(q, tmp)
+    let rx = std.bytes.Bytes.new()
+    let ry = std.bytes.Bytes.new()
+    let src = arg_text(x, buf, mut rx)
+    let set: [u8] = if args.len() > 1 { until_nul(arg_text(y, buf, mut ry)) } else { b" " }
     let start: u64 = 0
-    let end: u64 = src.len
-    let do_left: bool = if side is .Right { false } else { true }
-    let do_right: bool = if side is .Left { false } else { true }
-    if set.len == 1u64 && set[0u64] < 0x80u8 {
-        let tb: u8 = set[0u64]
-        if do_left { while start < end && src[start] == tb { start += 1u64 } }
-        if do_right { while end > start && src[end - 1u64] == tb { end -= 1u64 } }
-    } else if set.len > 0u64 {
-        if do_left {
-            while start < end {
-                let next: u64 = if blob { start + 1 } else { utf8_step(src, start) }
-                if in_char_set(src[start..next], set) { start = next } else { break }
-            }
+    let end = src.len()
+    if set.len() == 1 {
+        if side != .Right { while start < end && src[start] == set[0] { start += 1 } }
+        if side != .Left { while end > start && src[end - 1] == set[0] { end -= 1 } }
+    } else if set.len() > 1 {
+        while side != .Right && start < end {
+            let .Some(width) = trim_width(src[start..end], set, .Left) else { break }
+            start += width
         }
-        if do_right {
-            while end > start {
-                let prev: u64 = if blob { end - 1 } else { utf8_prev(src, end) }
-                if in_char_set(src[prev..end], set) { end = prev } else { break }
-            }
+        while side != .Left && end > start {
+            let .Some(width) = trim_width(src[start..end], set, .Right) else { break }
+            end -= width
         }
     }
-    if start == 0u64 && (x is .Text | .LitText | .AggText | .Blob | .LitBlob | .AggBlob) && end == val_bytes(x, buf).len {
-        return x
-    }
-    let n: u64 = end - start
-    if n == 0u64 { return computed(b"", !blob, mut tmp)? }
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
-    out.push_bytes(src[start..end])
-    computed(out.view_of(), !blob, mut tmp)?
+    arg_text_range(x, rx, start, end, mut tmp)?
 }
 
 priv fn eval_round(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.Bytes) -> Val fails { Error } {

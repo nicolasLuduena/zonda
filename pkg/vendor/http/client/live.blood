@@ -1,4 +1,4 @@
-/// Live `http.Client` adapter layer (`ClientFetch`) backed by `fetch_once_timed`,
+/// Live `http.Client` adapter layer (`ClientFetch`) backed by `fetch_once_timed_with_client`,
 /// with issuer-checked, generation-stamped `BodyHandle` slots matching `Client.Stub`.
 /// `ClientTimeout` is enforced per phase (`connect_ms` for DNS/dial/TLS, `headers_ms` for
 /// request send and response head, `idle_ms` for each body read), each capped by `total_ms`,
@@ -15,7 +15,7 @@
 namespace http
 
 /// Fallback deadline in milliseconds used when both the active phase and `total_ms` are `0`
-/// (disabled). Matches `std.os.timeout_ms`'s 2,000,000-second clamp so `fetch_once_timed` does
+/// (disabled). Matches `std.os.timeout_ms`'s 2,000,000-second clamp so `fetch_once_timed_with_client` does
 /// not interpret `0` as an immediate timeout or pass an oversized `timespec` to OS pollers.
 pub const CLIENT_FETCH_NO_TIMEOUT_MS: u64 = 2_000_000_000u64;
 
@@ -163,23 +163,18 @@ priv fn client_fetch_tls_rule_kind(rule: tls.Rule) -> TlsErrorKind {
 
 priv fn client_fetch_tls_io_kind(kind: std.sys.IoKind) -> TlsErrorKind {
     match kind {
-        std.sys.IoKind.BrokenPipe | std.sys.IoKind.UnexpectedEof => TlsErrorKind.Closed,
-        std.sys.IoKind.Other { code } => {
-            if code == std.os.ECONNRESET || code == std.os.EPIPE {
-                TlsErrorKind.Closed
-            } else {
-                TlsErrorKind.Handshake
-            }
-        },
-        std.sys.IoKind.TimedOut
-            | std.sys.IoKind.NotFound
-            | std.sys.IoKind.Denied
-            | std.sys.IoKind.Exists
-            | std.sys.IoKind.NotDir
-            | std.sys.IoKind.IsDir
-            | std.sys.IoKind.Invalid
-            | std.sys.IoKind.NotEmpty
-            | std.sys.IoKind.WouldBlock => TlsErrorKind.Handshake,
+        .UnexpectedEof => .Closed,
+        .BrokenPipe | .Other { .. } =>
+            if http.internal.io_kind_is_peer_closed(kind) { .Closed } else { .Handshake },
+        .TimedOut
+            | .NotFound
+            | .Denied
+            | .Exists
+            | .NotDir
+            | .IsDir
+            | .Invalid
+            | .NotEmpty
+            | .WouldBlock => .Handshake,
     }
 }
 
@@ -342,7 +337,8 @@ priv fn client_fetch_malformed_headers(method: Method, url: str, status: u16, de
 }
 
 @cold
-priv fn client_fetch_parse_header_err(raw: str, at: u64, method: Method, url: str, status: u16) -> ClientHeaders fails { ClientError } {
+priv fn client_fetch_parse_header_err(raw: [u8], at: u64, method: Method, url: str, status: u16) -> ClientHeaders
+    fails { ClientError } {
     let total: u64 = raw.len()
     let end: u64 = http.line_end_of(raw, at, total)
     if end == total || end + 1u64 >= total {
@@ -351,17 +347,19 @@ priv fn client_fetch_parse_header_err(raw: str, at: u64, method: Method, url: st
     if end == at {
         fail client_fetch_malformed_headers(method, url, status, "unexpected empty line in response headers")
     }
-    let colon: u64 = http.colon_in(raw, at, end)
+    let colon = std.bytes.find_byte(raw, at, end, ':')
     if colon == at || colon >= end {
         fail client_fetch_malformed_headers(method, url, status, "response header line missing name or colon")
     }
-    let name: str = raw[at..colon].clone()
     let v0: u64 = 0u64; let v1: u64 = 0u64
     trim_ows(raw, colon + 1u64, end, mut v0, mut v1)
-    let val: str = if v0 == v1 { "" } else { raw[v0..v1].clone() }
+    let name = std.text.from_utf8_lossy(raw[at..colon])
+    let bad = scan_nibble_not_32(raw, at, colon, TCHAR_LOW32, TCHAR_HIGH32, TCHAR_LOW, TCHAR_HIGH)
     let tmp: ClientHeaders = ClientHeaders.new()
     try {
-        tmp.append(name, val)?
+        // `name` may hold `U+FFFD`, so the refused byte comes from `raw`.
+        if bad < colon { fail InvalidHeader.BadNameByte { name, at: bad - at, byte: raw[bad] } }
+        tmp.append_bytes(name, raw[v0..v1])?
     } catch {
         err => {
             let msg: str = std.text.show(err)
@@ -372,24 +370,24 @@ priv fn client_fetch_parse_header_err(raw: str, at: u64, method: Method, url: st
 }
 
 @overflow(wrap)
-priv fn client_fetch_parse_headers(raw: str, method: Method, url: str, status: u16) -> ClientHeaders fails { ClientError } {
-    let rb: [u8] = raw
-    let total: u64 = rb.len
+priv fn client_fetch_parse_headers(raw: [u8], method: Method, url: str, status: u16) -> ClientHeaders
+    fails { ClientError } {
+    let total: u64 = raw.len()
     let cap_est: u64 = if total == 0u64 { 0u64 } else { std.num.min<u64>(64u64, total / 24u64 + 4u64) }
     let out: ClientHeaders = client_headers_with_cap(cap_est)
     let at: u64 = 0u64
     while at < total {
-        let colon: u64 = scan_nibble_not_32(rb, at, total, TCHAR_LOW32, TCHAR_HIGH32, TCHAR_LOW, TCHAR_HIGH)
-        if colon == at || colon >= total || rb[colon] != 58u8 {
+        let colon: u64 = scan_nibble_not_32(raw, at, total, TCHAR_LOW32, TCHAR_HIGH32, TCHAR_LOW, TCHAR_HIGH)
+        if colon == at || colon >= total || raw[colon] != ':' {
             return client_fetch_parse_header_err(raw, at, method, url, status)?
         }
-        let end: u64 = scan_field_value_inner(rb, colon + 1u64, total)
-        if end + 1u64 >= total || rb[end] != 13u8 || rb[end + 1u64] != 10u8 {
+        let end: u64 = scan_field_value_inner(raw, colon + 1, total)
+        if end + 1 >= total || raw[end] != '\r' || raw[end + 1] != '\n' {
             return client_fetch_parse_header_err(raw, at, method, url, status)?
         }
         let v0: u64 = 0u64; let v1: u64 = 0u64
-        trim_ows(rb, colon + 1u64, end, mut v0, mut v1)
-        client_headers_push_validated(mut out, raw[at..colon].clone(), rb[v0..v1])
+        trim_ows(raw, colon + 1, end, mut v0, mut v1)
+        client_headers_push_validated(mut out, std.text.from_utf8_lossy(raw[at..colon]), raw[v0..v1])
         at = end + 2u64
     }
     out
@@ -414,7 +412,7 @@ priv struct ClientFetchBodySlot {
 
 priv struct ClientFetchState {
     priv cap: BodyMintCap,
-    priv roots: Option<tls.TrustStore>,
+    priv roots: Option<std.sync.Shared<tls.TrustStore>>,
     priv slots: Vec<ClientFetchBodySlot>,
     priv free_list: Vec<u32>,
     priv open_count: u64,
@@ -430,36 +428,57 @@ priv fn client_fetch_state_new() -> ClientFetchState {
     }
 }
 
-priv fn client_fetch_cap(store: std.sync.Shared<std.sync.Mutex<ClientFetchState>>) -> BodyMintCap {
-    std.sync.Shared.with_mutex<ClientFetchState, BodyMintCap>(store, |mut st: ClientFetchState| -> BodyMintCap { st.cap })
+priv fn client_fetch_cap(store: std.sync.Mutex<ClientFetchState>) -> BodyMintCap {
+    std.sync.Mutex.with<ClientFetchState, BodyMintCap>(store, |mut st: ClientFetchState| -> BodyMintCap { st.cap })
 }
 
 priv fn client_fetch_load_roots(
-    store: std.sync.Shared<std.sync.Mutex<ClientFetchState>>,
+    store: std.sync.Mutex<ClientFetchState>,
     method: Method,
     url: str,
-) -> tls.TrustStore needs { std.sys.TlsRoots } fails { ClientError } {
-    let cached: Option<tls.TrustStore> = Option.None
-    std.sync.Shared.with_mutex<ClientFetchState, ()>(store, |mut st: ClientFetchState| {
-        match st.roots {
-            .Some(r) => { cached = Option.Some(r.clone()) },
-            .None => (),
-        }
-    })
-    match cached {
-        .Some(r) => r,
-        .None => {
-            let loaded: tls.TrustStore = try {
-                tls.TrustStore.system()?
-            } catch {
-                err => fail map_fetch_error_for(method, url, FetchError.Tls { err }),
+) -> std.sync.Shared<tls.TrustStore> needs { std.sys.TlsRoots } fails { ClientError } {
+    let cached: Option<std.sync.Shared<tls.TrustStore>> =
+        std.sync.Mutex.with<ClientFetchState, Option<std.sync.Shared<tls.TrustStore>>>(store, |mut st: ClientFetchState| -> Option<std.sync.Shared<tls.TrustStore>> {
+            match st.roots {
+                .Some(r) => Option.Some(std.sync.Shared.share<tls.TrustStore>(r)),
+                .None => Option.None,
             }
-            std.sync.Shared.with_mutex<ClientFetchState, ()>(store, |mut st: ClientFetchState| {
-                st.roots = Option.Some(loaded.clone())
-            })
-            loaded
-        },
+        })
+    match move cached {
+        .Some(shared) => return shared
+        .None => ()
     }
+
+    let loaded: tls.TrustStore = try {
+        tls.TrustStore.system()?
+    } catch {
+        err => fail map_fetch_error_for(method, url, FetchError.Tls { err }),
+    }
+    let fresh = std.sync.Shared.new<tls.TrustStore>(move loaded)
+    let returned = std.sync.Shared.share<tls.TrustStore>(fresh)
+    let pending: Option<std.sync.Shared<tls.TrustStore>> = Option.Some(fresh)
+    let unused: Option<std.sync.Shared<tls.TrustStore>> =
+        std.sync.Mutex.with<ClientFetchState, Option<std.sync.Shared<tls.TrustStore>>>(store, |mut st: ClientFetchState| -> Option<std.sync.Shared<tls.TrustStore>> {
+            if st.roots is .None {
+                let take = std.mem.replace<Option<std.sync.Shared<tls.TrustStore>>>(mut pending, Option.None)
+                std.mem.replace<Option<std.sync.Shared<tls.TrustStore>>>(mut st.roots, move take)
+            } else {
+                Option.None
+            }
+        })
+    if move pending is .Some(extra0) { std.sync.Shared.release<tls.TrustStore>(move extra0) }
+    if move unused is .Some(extra) { std.sync.Shared.release<tls.TrustStore>(move extra) }
+    returned
+}
+
+priv fn client_fetch_state_shutdown(move store: std.sync.Mutex<ClientFetchState>) {
+    let st = std.sync.Mutex.into_inner<ClientFetchState>(move store)
+    client_fetch_state_drop(move st)
+}
+
+priv fn client_fetch_state_drop(move st: ClientFetchState) {
+    let ClientFetchState { roots, .. } = st
+    if move roots is .Some(shared) { std.sync.Shared.release<tls.TrustStore>(move shared) }
 }
 
 priv fn client_fetch_alloc_slot(mut st: ClientFetchState, method: Method, url: str, move body: Vec<u8>) -> Option<(BodyMintCap, u32, u32)> {
@@ -594,7 +613,7 @@ priv fn client_fetch_check_cancel(method: Method, url: str) fails { ClientError 
 }
 
 priv fn client_fetch_open(
-    store: std.sync.Shared<std.sync.Mutex<ClientFetchState>>,
+    store: std.sync.Mutex<ClientFetchState>,
     cfg: ClientFetchConfig,
     req: ClientRequest,
 ) -> OpenedResponse
@@ -604,9 +623,9 @@ priv fn client_fetch_open(
     let parsed: Url = client_fetch_parse_url(req.method, req.url)?
     let headers: str = client_fetch_headers_str(req)?
     defer std.text.zeroize(mut headers)
-    let roots: tls.TrustStore = if parsed.scheme is Scheme.Https {
+    let client: Option<tls.Client> = if parsed.scheme is Scheme.Https {
         client_fetch_check_cancel(req.method, req.url)?
-        let loaded: tls.TrustStore = try {
+        let loaded = try {
             client_fetch_load_roots(store, req.method, req.url)?
         } catch {
             err => {
@@ -614,22 +633,33 @@ priv fn client_fetch_open(
                 fail err
             },
         }
-        client_fetch_check_cancel(req.method, req.url)?
-        loaded
+        if std.tasks.scope_cancelled() {
+            std.sync.Shared.release<tls.TrustStore>(move loaded)
+            fail client_fetch_cancelled(req.method, req.url)
+        }
+        try { fetch_client_shared_for_url(parsed, move loaded, "http/1.1")? } catch {
+            err => fail map_fetch_error_for(req.method, req.url, err),
+        }
     } else {
-        tls.TrustStore.new()
+        Option.None
+    }
+    defer fetch_client_close(move client)
+    let reader = Reader.new(req.max_response_bytes, req.method is .Head)
+    defer {
+        reader.plain.zeroize()
+        reader.body.zeroize()
     }
     let reply: Reply = try {
-        fetch_once_timed(
+        fetch_once_timed_with_client(
             parsed,
             req.method,
             headers,
             req.body,
-            req.max_response_bytes,
             req.timeout,
             cfg.allow_http,
             cfg.allow_private_ips,
-            roots,
+            client,
+            mut reader,
         )?
     } catch {
         FetchTimedError { err, phase } => {
@@ -637,13 +667,13 @@ priv fn client_fetch_open(
             fail map_fetch_error_with_phase(req.method, req.url, err, phase)
         },
     }
-    let Reply { status, headers: raw_headers, body: reply_body, trailers: _ } = move reply
+    let Reply { status, body: reply_body, .. } = move reply
     if std.tasks.scope_cancelled() {
         std.crypto.Wipe.wipe_in_place(mut reply_body)
         fail client_fetch_cancelled(req.method, req.url)
     }
     let resp_headers: ClientHeaders = try {
-        client_fetch_parse_headers(raw_headers, req.method, req.url, status)?
+        client_fetch_parse_headers(reader_header_lines(reader), req.method, req.url, status)?
     } catch {
         err => {
             std.crypto.Wipe.wipe_in_place(mut reply_body)
@@ -652,7 +682,7 @@ priv fn client_fetch_open(
         },
     }
     let alloc: Option<(BodyMintCap, u32, u32)> = Option.None
-    std.sync.Shared.with_mutex<ClientFetchState, ()>(store, |mut st: ClientFetchState| {
+    std.sync.Mutex.with<ClientFetchState, ()>(store, |mut st: ClientFetchState| {
         alloc = client_fetch_alloc_slot(mut st, req.method, req.url, move reply_body)
     })
     match alloc {
@@ -666,7 +696,7 @@ priv fn client_fetch_open(
 }
 
 priv fn client_fetch_read(
-    store: std.sync.Shared<std.sync.Mutex<ClientFetchState>>,
+    store: std.sync.Mutex<ClientFetchState>,
     issuer: u64,
     slot: u32,
     gen: u32,
@@ -676,7 +706,7 @@ priv fn client_fetch_read(
     let outcome: Result<ClientBodyChunk, ClientError> = Result<ClientBodyChunk, ClientError>.Ok {
         value: ClientBodyChunk { data: [], done: true },
     }
-    std.sync.Shared.with_mutex<ClientFetchState, ()>(store, |mut st: ClientFetchState| {
+    std.sync.Mutex.with<ClientFetchState, ()>(store, |mut st: ClientFetchState| {
         outcome = client_fetch_read_locked(mut st, issuer, slot, gen, max_bytes, cancelled)
     })
     match outcome {
@@ -686,7 +716,7 @@ priv fn client_fetch_read(
 }
 
 priv fn client_fetch_close(
-    store: std.sync.Shared<std.sync.Mutex<ClientFetchState>>,
+    store: std.sync.Mutex<ClientFetchState>,
     cap: BodyMintCap,
     move handle: BodyHandle,
 ) fails { ClientError } {
@@ -694,7 +724,7 @@ priv fn client_fetch_close(
         fail invalid_body_handle_error(Method.Get, "", "body handle belongs to a different http.Client provider")
     }
     let err_opt: Option<ClientError> = Option.None
-    std.sync.Shared.with_mutex<ClientFetchState, ()>(store, |mut st: ClientFetchState| {
+    std.sync.Mutex.with<ClientFetchState, ()>(store, |mut st: ClientFetchState| {
         err_opt = client_fetch_close_locked(mut st, cap.id(), slot, gen)
     })
     match err_opt {
@@ -704,7 +734,7 @@ priv fn client_fetch_close(
 }
 
 priv fn client_fetch_read_handle(
-    store: std.sync.Shared<std.sync.Mutex<ClientFetchState>>,
+    store: std.sync.Mutex<ClientFetchState>,
     handle: BodyHandle,
     max_bytes: u64,
 ) -> ClientBodyChunk fails { ClientError } {
@@ -717,7 +747,7 @@ priv fn client_fetch_read_handle(
 }
 
 priv fn client_fetch_execute_one(
-    store: std.sync.Shared<std.sync.Mutex<ClientFetchState>>,
+    store: std.sync.Mutex<ClientFetchState>,
     cfg: ClientFetchConfig,
     cap: BodyMintCap,
     req: ClientRequest,
@@ -752,7 +782,7 @@ priv fn client_fetch_execute_one(
 /// Runs the batch one request at a time: `ClientFetch` has no `Tasks` and no reactor to overlap
 /// exchanges on.
 priv fn client_fetch_execute_all(
-    store: std.sync.Shared<std.sync.Mutex<ClientFetchState>>,
+    store: std.sync.Mutex<ClientFetchState>,
     cfg: ClientFetchConfig,
     reqs: [ClientRequest],
 ) -> Vec<Result<ClientResponse, ClientError>>
@@ -772,7 +802,8 @@ priv fn client_fetch_execute_all(
 /// active phase and `total_ms` are `0`, `CLIENT_FETCH_NO_TIMEOUT_MS` applies. Timeouts report the
 /// expiring `TimeoutPhase`.
 pub layer ClientFetch(config: ClientFetchConfig): Client, ClientFetchCtrl needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
-    let store: std.sync.Shared<std.sync.Mutex<ClientFetchState>> = std.sync.Shared.new_mutex<ClientFetchState>(client_fetch_state_new())
+    let store: std.sync.Mutex<ClientFetchState> = std.sync.Mutex.new<ClientFetchState>(client_fetch_state_new())
+    defer client_fetch_state_shutdown(move store)
 
     fn open(req: ClientRequest) -> OpenedResponse fails { ClientError } {
         client_fetch_open(store, config, req)?
@@ -789,12 +820,12 @@ pub layer ClientFetch(config: ClientFetchConfig): Client, ClientFetchCtrl needs 
         client_fetch_execute_all(store, config, reqs)
     }
     fn open_body_count() -> u64 {
-        std.sync.Shared.with_mutex<ClientFetchState, u64>(store, |mut st: ClientFetchState| -> u64 {
+        std.sync.Mutex.with<ClientFetchState, u64>(store, |mut st: ClientFetchState| -> u64 {
             st.open_count
         })
     }
     fn issuer_id() -> u64 {
-        std.sync.Shared.with_mutex<ClientFetchState, u64>(store, |mut st: ClientFetchState| -> u64 {
+        std.sync.Mutex.with<ClientFetchState, u64>(store, |mut st: ClientFetchState| -> u64 {
             st.cap.id()
         })
     }

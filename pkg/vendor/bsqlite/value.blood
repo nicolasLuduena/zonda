@@ -326,6 +326,14 @@ priv fn numeric_bounds(b: [u8]) -> (u64, u64, u64) {
     (start, end, tail)
 }
 
+priv fn parse_i64_bytes_opt(b: [u8]) -> Option<i64> {
+    try { .Some(std.num.parse_i64_bytes(b)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+priv fn parse_f64_bytes_opt(b: [u8]) -> Option<f64> {
+    try { .Some(std.num.parse_f64_bytes(b)?) } catch { std.Malformed { .. } => .None }
+}
+
 /// SQLite arithmetic interprets a numeric prefix; comparison affinity, unlike
 /// arithmetic, needs a complete decimal (up to the first NUL).
 priv fn parse_numeric(b: [u8], whole: bool) -> Option<Val> {
@@ -333,18 +341,18 @@ priv fn parse_numeric(b: [u8], whole: bool) -> Option<Val> {
     let at_nul = tail < b.len && b[tail] == 0
     if end == start || (whole && tail < b.len && !at_nul) { return .None }
     let sign: u64 = if b[start] == '+' { start + 1 } else { start }
-    let s: str = std.text.from_utf8_slice(b[sign..end]) ?? ""
+    let slice: [u8] = b[sign..end]
     // A NUL stops the decimal scan but not the exact integer scan. Only
     // affinity can recover an integer here, in SQLite's signed 52-bit
     // round-trip range. Arithmetic still uses the REAL prefix.
     if !at_nul || whole {
-        if parse_i64_opt(s) is .Some(i) {
+        if parse_i64_bytes_opt(slice) is .Some(i) {
             if !at_nul || (i >= -2_251_799_813_685_248 && i < 2_251_799_813_685_248) {
                 return .Some(Val.Int(i))
             }
         }
     }
-    if parse_f64_opt(s) is .Some(f) { return .Some(Val.Real(f)) }
+    if parse_f64_bytes_opt(slice) is .Some(f) { return .Some(Val.Real(f)) }
     .None
 }
 
@@ -780,6 +788,19 @@ priv fn compare_owned(a: OwnedVal, b: OwnedVal, coll: Collation) -> Ordering {
 
 priv fn owned_cmp(a: OwnedVal, b: OwnedVal) -> Ordering { compare_owned(a, b, .Binary) }
 
+/// Exact number of bytes `append_key(v, buf, coll, ...)` appends (saturating at `u64.MAX`).
+@inline
+priv fn key_encoded_len(v: Val, buf: Buf, coll: Collation) -> u64 {
+    if v is .Null { return 1u64 }
+    if !is_text(v) || coll is .Binary {
+        let bl: u64 = val_bytes(v, buf).len
+        return if bl > std.u64.MAX - 9u64 { std.u64.MAX } else { 9u64 + bl }
+    }
+    let b: [u8] = val_bytes(v, buf)
+    let n: u64 = if coll is .RTrim { rtrim_len(b) } else { b.len }
+    if n > std.u64.MAX - 9u64 { std.u64.MAX } else { 9u64 + n }
+}
+
 /// Encode the equality class used by GROUP BY, DISTINCT and DISTINCT aggregates.
 priv fn append_key(v: Val, buf: Buf, coll: Collation, mut out: std.bytes.Bytes) {
     if !is_text(v) || coll is .Binary {
@@ -790,6 +811,15 @@ priv fn append_key(v: Val, buf: Buf, coll: Collation, mut out: std.bytes.Bytes) 
     let n: u64 = if coll is .RTrim { rtrim_len(b) } else { b.len }
     push_key_bytes(3, b[0..n], mut out)
     if coll is .NoCase { fold_key_case(n, mut out) }
+}
+
+/// `append_key` guarded by `cap`, failing `Error.ResourceLimit` before
+/// allocating or copying if the encoded bytes would exceed `cap`.
+@inline
+priv fn append_key_capped(v: Val, buf: Buf, coll: Collation, cap: u64, mut out: std.bytes.Bytes) fails { Error } {
+    let need: u64 = key_encoded_len(v, buf, coll)
+    if need > cap || out.len() > cap - need { fail Error.ResourceLimit }
+    append_key(v, buf, coll, mut out)
 }
 
 /// `append_key` for TEXT or BLOB bytes already held at `out[lo..lo + n]`.

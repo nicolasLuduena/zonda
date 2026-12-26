@@ -314,8 +314,7 @@ priv fn decode_gen_tail(body: [u8], base: [u32], lit: [u32], dist: [u32], window
     false
 }
 /// Fast general RFC 1950/1951 inflate using an 11-bit multi-symbol literal table
-/// and packed length/distance entries. Returns None on any unsupported or malformed
-/// stream so `std.compress.deflate.inflate_into_exact` emits the exact error.
+/// and packed length/distance entries. Returns `None` on unsupported or malformed streams.
 pub fn try_fast_zlib_inflate(z: [u8], expected: u64, max_blocks: u64) -> Option<Vec<u8>> {
     try_fast_zlib_inflate_cap(z, expected, max_blocks, expected)
 }
@@ -682,7 +681,8 @@ priv fn validate_zlib_rows_header(z: [u8], expected: u64, chunks: u64) -> u64 fa
     std.num.min<u64>(limit, expected + std.num.min<u64>(chunks, limit))
 }
 
-/// IDAT holds one zlib stream with an already-budgeted row count.
+/// Decode one zlib stream of exactly `expected` row bytes. PNG 3 §11.2.3
+/// allows unused IDAT bytes after the stream's Adler-32 checksum.
 pub fn inflate_rows(z: [u8], expected: u64, chunks: u64) -> Vec<u8> fails { image.Error } {
     inflate_rows_with_cap(z, expected, expected, chunks)?
 }
@@ -698,20 +698,9 @@ pub fn inflate_rows_with_cap(z: [u8], expected: u64, min_cap: u64, chunks: u64) 
     if expected >= 4096u64 && z.len() * 100u64 >= expected * 30u64 && (z[1] != 0x01u8 || z.len() * 100u64 > expected * 88u64) {
         if try_soa_zlib_inflate_cap(z, expected, max_blocks, min_cap) is .Some(bytes) { return bytes }
     }
-    if min_cap > expected {
-        let out: Vec<u8> = Vec.with_capacity_u8(std.num.max<u64>(min_cap, expected + 32))
-        let opts = std.compress.deflate.Options { max_out: expected, max_blocks, size_hint: expected }
-        let got = try { std.compress.deflate.inflate_zlib_into(z, opts, mut out)? } catch {
-            std.compress.deflate.Error.UnsupportedDictionary => fail image.Error.Unsupported,
-            _ => fail image.Error.Malformed,
-        }
-        if got != expected { fail image.Error.Malformed }
-        return out
-    }
-    try { std.compress.deflate.inflate_into_exact(z, expected, max_blocks)? } catch {
-        std.compress.deflate.Error.UnsupportedDictionary => fail image.Error.Unsupported,
-        _ => fail image.Error.Malformed,
-    }
+    let out = Vec.with_capacity_u8(std.num.max<u64>(min_cap, expected))
+    inflate_stream(z, expected, max_blocks, mut out)?
+    out
 }
 
 /// Like `inflate_rows_with_cap`, appending `expected` bytes onto `out` (reusing its capacity when
@@ -734,10 +723,14 @@ pub fn inflate_rows_into(z: [u8], expected: u64, min_cap: u64, chunks: u64, mut 
     if want > 0u64 && out.cap() - base < want {
         out.reserve_u8(want)
     }
+    inflate_stream(z, expected, max_blocks, mut out)?
+}
+
+priv fn inflate_stream(z: [u8], expected: u64, max_blocks: u64, mut out: Vec<u8>) fails { image.Error } {
     let opts = std.compress.deflate.Options { max_out: expected, max_blocks, size_hint: expected }
-    let got = try { std.compress.deflate.inflate_zlib_into(z, opts, mut out)? } catch {
-        std.compress.deflate.Error.UnsupportedDictionary => fail image.Error.Unsupported,
-        _ => fail image.Error.Malformed,
+    let got = try { std.compress.deflate.inflate_zlib_consumed_into(z, opts, mut out)? } catch {
+        std.compress.deflate.Error.UnsupportedDictionary => fail .Unsupported,
+        _ => fail .Malformed,
     }
-    if got != expected { fail image.Error.Malformed }
+    if got.written != expected { fail .Malformed }
 }

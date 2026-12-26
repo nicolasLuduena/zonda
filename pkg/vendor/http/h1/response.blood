@@ -29,9 +29,11 @@ pub fn http.status_line(status: u16) -> str {
         409 => "HTTP/1.1 409 Conflict\r\n",
         410 => "HTTP/1.1 410 Gone\r\n",
         411 => "HTTP/1.1 411 Length Required\r\n",
+        412 => "HTTP/1.1 412 Precondition Failed\r\n",
         413 => "HTTP/1.1 413 Content Too Large\r\n",
         414 => "HTTP/1.1 414 URI Too Long\r\n",
         415 => "HTTP/1.1 415 Unsupported Media Type\r\n",
+        416 => "HTTP/1.1 416 Range Not Satisfiable\r\n",
         417 => "HTTP/1.1 417 Expectation Failed\r\n",
         422 => "HTTP/1.1 422 Unprocessable Content\r\n",
         429 => "HTTP/1.1 429 Too Many Requests\r\n",
@@ -73,9 +75,11 @@ pub fn http.reason(status: u16) -> str {
         409 => "Conflict",
         410 => "Gone",
         411 => "Length Required",
+        412 => "Precondition Failed",
         413 => "Content Too Large",
         414 => "URI Too Long",
         415 => "Unsupported Media Type",
+        416 => "Range Not Satisfiable",
         417 => "Expectation Failed",
         422 => "Unprocessable Content",
         429 => "Too Many Requests",
@@ -107,37 +111,13 @@ pub fn http.date_header(t: std.time.Timestamp) -> [u8; 37] {
     let dt: std.time.DateTime = std.time.utc(t)
     let out: [u8; 37] = [0; 37]
     put_str_at_37(mut out, 0, "Date: ")
-    let wd: str = match std.time.weekday(dt.date) {
-        std.time.Weekday.Mon => "Mon",
-        std.time.Weekday.Tue => "Tue",
-        std.time.Weekday.Wed => "Wed",
-        std.time.Weekday.Thu => "Thu",
-        std.time.Weekday.Fri => "Fri",
-        std.time.Weekday.Sat => "Sat",
-        std.time.Weekday.Sun => "Sun",
-    }
-    put_str_at_37(mut out, 6, wd)
+    put_str_at_37(mut out, 6, std.time.weekday_short(std.time.weekday(dt.date)))
     out[9] = 44
     out[10] = 32
     let day_u8: u8 = dt.date.day
     put_2digits_37(mut out, 11, day_u8)
     out[13] = 32
-    let m_u8: u8 = dt.date.month
-    let mon: str = match m_u8 {
-        1 => "Jan",
-        2 => "Feb",
-        3 => "Mar",
-        4 => "Apr",
-        5 => "May",
-        6 => "Jun",
-        7 => "Jul",
-        8 => "Aug",
-        9 => "Sep",
-        10 => "Oct",
-        11 => "Nov",
-        _ => "Dec",
-    }
-    put_str_at_37(mut out, 14, mon)
+    put_str_at_37(mut out, 14, std.time.month_short(dt.date.month))
     out[17] = 32
     let y: u32 = if dt.date.year < 0 {
         0
@@ -328,7 +308,7 @@ pub fn http.begin_response_minor(mut tx: std.bytes.Bytes, status: u16, date: [u8
 
 /// Begins a `101 Switching Protocols` response with `Connection: Upgrade` and
 /// `Upgrade: protocol` and no body framing headers. Callers must validate `protocol` with
-/// `upgrade_protocol_usable` first, then finish with `finish_headers`.
+/// `upgrade_protocol_ok` first, then finish with `finish_headers`.
 priv fn begin_upgrade(mut tx: std.bytes.Bytes, protocol: str, date: [u8]) -> http.ResponseWriter {
     let r: http.ResponseWriter = http.begin_response(mut tx, 101, date)
     let _ = http.push_header(mut tx, r, "Connection", "Upgrade")
@@ -336,21 +316,11 @@ priv fn begin_upgrade(mut tx: std.bytes.Bytes, protocol: str, date: [u8]) -> htt
     r
 }
 
-/// One RFC 9110 §7.8 upgrade protocol: `protocol-name ["/" protocol-version]`, both tokens.
-priv fn upgrade_protocol_usable(value: str) -> bool {
-    if value.len == 0 { return false }
-    let slash: u64 = std.text.find_byte_in(value, 0, value.len, 47)
-    if slash >= value.len { return http.token_end(value, 0, value.len) == value.len }
-    if slash == 0 { return false }
-    let version: u64 = slash + 1
-    http.token_end(value, 0, slash) == slash && version < value.len && http.token_end(value, version, value.len) == value.len
-}
-
 /// Appends a complete `101 Switching Protocols` response for `protocol` plus `extra_headers`
 /// (whole CRLF lines) and the blank line. No `Content-Length` or `Transfer-Encoding` is written;
 /// invalid extra header lines are dropped as a unit. Returns `false` for an invalid protocol.
 pub fn http.write_upgrade_response(mut tx: std.bytes.Bytes, protocol: str, extra_headers: str, date: [u8]) -> bool {
-    if !upgrade_protocol_usable(protocol) { return false }
+    if !upgrade_protocol_ok(protocol, 0, protocol.len()) { return false }
     let r: http.ResponseWriter = begin_upgrade(mut tx, protocol, date)
     http.push_header_lines(mut tx, r, extra_headers)
     http.finish_headers(mut tx, move r)
@@ -651,19 +621,46 @@ priv fn append_date(mut tx: std.bytes.Bytes, date: [u8]) {
 /// filtered and validated user headers (no framing or hop-by-hop fields), written `Content-Type`,
 /// and reserved `tx`. Emits an exact-width `Content-Length` (matching `begin_body_sized` +
 /// `end_response`, [[PreparedReply]], and [[write_bytes_response]]) without `response_framing`
-/// re-walk, `decimal_digits`, or backpatching.
+/// re-walk, `decimal_digits`, or backpatching, using `declared_len` for `Content-Length` when
+/// `send_body` is `false` (for example header-only `Body.SizedEmpty(n)` on `HEAD`). When
+/// `send_body` is `true`, callers must reject a non-zero `Body.SizedEmpty(n)` before writing any
+/// header bytes; as defense-in-depth, `send_body == true` always frames with `body.len()` so
+/// `Content-Length` can never exceed the emitted bytes.
 @inline
-priv fn finish_known_response(mut tx: std.bytes.Bytes, status: u16, close: bool, body: [u8], send_body: bool) {
+priv fn finish_known_response_len(
+    mut tx: std.bytes.Bytes,
+    status: u16,
+    close: bool,
+    body: [u8],
+    declared_len: u64,
+    send_body: bool,
+) {
     if close { tx.push_str("Connection: close\r\n") }
     if !has_representation(status) {
         if !no_length(status) { append_length(mut tx, 0) }
         tx.push_str("\r\n")
         return
     }
+    let wire_len: u64 = if send_body { body.len() } else { declared_len }
     tx.push_str("Content-Length: ")
-    tx.push_u64(body.len())
+    tx.push_u64(wire_len)
     tx.push_str("\r\n\r\n")
     if send_body && body.len() > 0 { tx.push_bytes(body) }
+}
+
+/// Appends a clean `500 Internal Server Error` carrying `date` (when valid),
+/// `Content-Type: text/plain; charset=utf-8`, `Connection: close` (when `close`), and
+/// `Content-Length: 0`. Used to fail closed before writing a response head when a non-zero
+/// `Body.SizedEmpty(n)` is serialized for a full response body.
+priv fn write_internal_error_empty(mut tx: std.bytes.Bytes, date: [u8], close: bool) {
+    let has_date: bool = valid_date_line(date)
+    let date_len: u64 = if has_date { date.len } else { 0u64 }
+    tx.reserve(128u64 + date_len)
+    tx_put_status_line_valid(mut tx, 500u16)
+    if has_date { tx.push_bytes(date) }
+    tx.push_str("Content-Type: text/plain; charset=utf-8\r\n")
+    if close { tx.push_str("Connection: close\r\n") }
+    tx.push_str("Content-Length: 0\r\n\r\n")
 }
 
 /// Appends a complete HTTP/1.1 `application/json` response directly into `tx` via
@@ -846,59 +843,6 @@ pub fn with_chunks(
     let _ = http.finish_chunks(mut tx, move w, "")
 }
 
-priv fn forbidden_trailer_name(lines: str, at: u64, colon: u64) -> bool {
-    let n: u64 = colon - at
-    if n == 2u64 {
-        std.bytes.eq_ignore_ascii_case(lines, at, colon, "te")
-    } else if n == 4u64 {
-        std.bytes.eq_ignore_ascii_case(lines, at, colon, "host")
-            || std.bytes.eq_ignore_ascii_case(lines, at, colon, "vary")
-    } else if n == 5u64 {
-        std.bytes.eq_ignore_ascii_case(lines, at, colon, "range")
-    } else if n == 6u64 {
-        std.bytes.eq_ignore_ascii_case(lines, at, colon, "cookie")
-            || std.bytes.eq_ignore_ascii_case(lines, at, colon, "expect")
-    } else if n == 7u64 {
-        std.bytes.eq_ignore_ascii_case(lines, at, colon, "upgrade")
-    } else if n == 8u64 {
-        std.bytes.eq_ignore_ascii_case(lines, at, colon, "if-match")
-            || std.bytes.eq_ignore_ascii_case(lines, at, colon, "if-range")
-            || std.bytes.eq_ignore_ascii_case(lines, at, colon, "location")
-    } else if n == 10u64 {
-        std.bytes.eq_ignore_ascii_case(lines, at, colon, "connection")
-            || std.bytes.eq_ignore_ascii_case(lines, at, colon, "keep-alive")
-            || std.bytes.eq_ignore_ascii_case(lines, at, colon, "set-cookie")
-    } else if n == 11u64 {
-        std.bytes.eq_ignore_ascii_case(lines, at, colon, "retry-after")
-    } else if n == 12u64 {
-        std.bytes.eq_ignore_ascii_case(lines, at, colon, "content-type")
-            || std.bytes.eq_ignore_ascii_case(lines, at, colon, "max-forwards")
-    } else if n == 13u64 {
-        std.bytes.eq_ignore_ascii_case(lines, at, colon, "authorization")
-            || std.bytes.eq_ignore_ascii_case(lines, at, colon, "cache-control")
-            || std.bytes.eq_ignore_ascii_case(lines, at, colon, "content-range")
-            || std.bytes.eq_ignore_ascii_case(lines, at, colon, "if-none-match")
-    } else if n == 14u64 {
-        std.bytes.eq_ignore_ascii_case(lines, at, colon, "content-length")
-    } else if n == 16u64 {
-        std.bytes.eq_ignore_ascii_case(lines, at, colon, "content-encoding")
-            || std.bytes.eq_ignore_ascii_case(lines, at, colon, "content-language")
-            || std.bytes.eq_ignore_ascii_case(lines, at, colon, "content-location")
-            || std.bytes.eq_ignore_ascii_case(lines, at, colon, "proxy-connection")
-            || std.bytes.eq_ignore_ascii_case(lines, at, colon, "www-authenticate")
-    } else if n == 17u64 {
-        std.bytes.eq_ignore_ascii_case(lines, at, colon, "if-modified-since")
-            || std.bytes.eq_ignore_ascii_case(lines, at, colon, "transfer-encoding")
-    } else if n == 18u64 {
-        std.bytes.eq_ignore_ascii_case(lines, at, colon, "proxy-authenticate")
-    } else if n == 19u64 {
-        std.bytes.eq_ignore_ascii_case(lines, at, colon, "if-unmodified-since")
-            || std.bytes.eq_ignore_ascii_case(lines, at, colon, "proxy-authorization")
-    } else {
-        false
-    }
-}
-
 priv fn valid_trailers(lines: str) -> bool {
     if lines.len() > CHUNK_TRAILER_MAX { return false }
     let at: u64 = 0
@@ -906,7 +850,8 @@ priv fn valid_trailers(lines: str) -> bool {
         let end = line_end_of(lines, at, lines.len)
         if end == lines.len() || !header_line_ok(lines[at..end + 2]) { return false }
         let colon = colon_in(lines, at, end)
-        if forbidden_trailer_name(lines, at, colon) { return false }
+        let raw: [u8] = lines[at..colon]
+        if is_forbidden_trailer(raw) { return false }
         at = end + 2
     }
     true

@@ -31,10 +31,29 @@ priv fn fires_for(rule: TriggerRule, target: ObjectRef, verb: RowVerb, mentioned
     false
 }
 
+/// Describe colliding FROM sources once, before rewriting trigger names.
+/// prepare_sources lowers USING, so keep the executable query intact.
+priv fn raise_source_cols(mut p: Pager, schema: Schema, q: Query, verb: RowVerb) -> Vec<ColSpec> needs { std.sys.Fs } fails { Error } {
+    for src in q.sources {
+        let shadows_new = verb != .Delete && qualifier_matches(src, "new")
+        let shadows_old = verb != .Insert && qualifier_matches(src, "old")
+        if !shadows_new && !shadows_old { continue }
+        let env = Scope { tables: [], retained: 0, statements: 0, params: [], pass: .Describe([]),
+            describe_only: true, hash_key: schema.hash_key }
+        let probe = q.clone()
+        let cols: Vec<ColSpec> = []
+        let ids: Vec<u64> = []
+        prepare_sources(mut p, mut probe, schema, mut env, 0, false, mut cols, mut ids)?
+        return cols
+    }
+    []
+}
+
 /// Resolve the pseudo-tables without interpolating text or disturbing a
 /// local source called old or new. SQLite assigns these registers the
 /// declared collation, but not the storage affinity except for rowids.
-priv fn trigger_registers(mut q: Query, owner: Table, verb: RowVerb, local: Option<str>) -> Vec<RegisterRead> fails { Error } {
+priv fn trigger_registers(mut q: Query, owner: Table, verb: RowVerb, local: Option<str>,
+                          raise_cols: [ColSpec]) -> Vec<RegisterRead> fails { Error } {
     let reads: Vec<RegisterRead> = []
     for i in 0..q.exprs.len() {
         let node = q.exprs[i]
@@ -44,11 +63,19 @@ priv fn trigger_registers(mut q: Query, owner: Table, verb: RowVerb, local: Opti
         let qualifier = span_str(q.lits.view_of(), prefix)
         let side: RegisterSide = if name_eq(qualifier, "old") { .Old }
             else if name_eq(qualifier, "new") { .New } else { continue }
-        let shadow = local is .Some(name) && name_eq(name, qualifier)
+        let shadow = local is .Some(table) && name_eq(table, qualifier)
         for src in q.sources { if qualifier_matches(src, qualifier) { shadow = true } }
-        if shadow { continue }
-        if (side == .Old && verb == .Insert) || (side == .New && verb == .Delete) { fail Error.NotFound }
+        let unavailable = (side == .Old && verb == .Insert) || (side == .New && verb == .Delete)
+        if shadow && (raise_cols.len() == 0 || unavailable) { continue }
+        if unavailable { fail .NotFound }
         let name = span_str(q.lits.view_of(), span)
+        if shadow {
+            let tab = TableRef { cols: raise_cols, root: 0, rowid_alias: .None }
+            let column = resolve_trigger_local(q, tab, name, .Some(qualifier)) {
+                !owner.without_rowid || owner.col_index(name) is .Some(_)
+            }?
+            if column is .Some(_) { continue }
+        }
         let target = target_column(owner, name)?
         let id = register_id(mut reads, side, target)
         if target is .Rowid { node.affinity = .Integer }
@@ -72,6 +99,8 @@ priv fn trigger_check_subqueries(subs: [Subquery], depth: u64) fails { Error } {
 priv struct TriggerShadow {
     priv qual: str,
     priv cols: Vec<str>,
+    priv hidden: Vec<str> = [],
+    priv merged: Vec<str> = [],
 }
 
 priv fn trigger_shadow_has(shadowed: [TriggerShadow], qual: str, col: str) -> bool {
@@ -89,6 +118,7 @@ priv struct ArmShadow {
     priv shadows: Vec<TriggerShadow>,
     priv star_new: bool,
     priv star_old: bool,
+    priv star_all: bool = false,
     /// Bare non-`main` non-star `(qual, col)` projections for `new`/`old` (unqualified `col`
     /// recorded only on single-source arms under `shadows[0].qual`). Qualifier and column
     /// uniqueness are checked lazily per named compound `ORDER BY` term in `trigger_arms_shadow`.
@@ -99,11 +129,17 @@ priv fn arm_shadow_of(q: Query, move shadows: Vec<TriggerShadow>) -> ArmShadow {
     let projected: Vec<(str, str)> = []
     let star_new: bool = false
     let star_old: bool = false
+    let star_all: bool = false
     if shadows.len() != 0 && q.arms.len() == 0 && q.value_rows.len() == 0 {
         let single_src: bool = q.sources.len() == 1
         for pc in q.cols {
             let node = q.exprs[pc.expr.raw]
-            if node.in_main || (node.qualifier is .None && !single_src) { continue }
+            if node.in_main { continue }
+            if pc.is_star && node.qualifier is .None {
+                star_all = true
+                continue
+            }
+            if node.qualifier is .None && !single_src { continue }
             let qn: str = match node.qualifier {
                 .Some(qs) => span_str(q.lits.view_of(), qs),
                 .None => shadows[0].qual,
@@ -118,7 +154,7 @@ priv fn arm_shadow_of(q: Query, move shadows: Vec<TriggerShadow>) -> ArmShadow {
             projected.push((qn.clone(), span_str(q.lits.view_of(), nspan).clone()))
         }
     }
-    ArmShadow { shadows: move shadows, star_new, star_old, projected: move projected }
+    ArmShadow { shadows: move shadows, star_new, star_old, star_all, projected: move projected }
 }
 
 priv fn trigger_arms_shadow(arm_shadows: [ArmShadow], qual: str, col: str) -> bool {
@@ -127,18 +163,26 @@ priv fn trigger_arms_shadow(arm_shadows: [ArmShadow], qual: str, col: str) -> bo
     for arm in arm_shadows {
         let q_count: u64 = 0
         let col_count: u64 = 0
+        let is_hidden: bool = false
+        let is_merged: bool = false
         for sh in arm.shadows {
             if !name_eq(sh.qual, qual) { continue }
             q_count += 1
             for c in sh.cols {
                 if name_eq(c, col) { col_count += 1 }
             }
+            for hc in sh.hidden {
+                if name_eq(hc, col) { is_hidden = true }
+            }
+            for mc in sh.merged {
+                if name_eq(mc, col) { is_merged = true }
+            }
         }
         if q_count == 0 { continue }
         seen_qual = true
         if col_count == 0 { return false }
         if q_count == 1 && col_count == 1 {
-            if (is_new && arm.star_new) || (!is_new && arm.star_old) { return true }
+            if !is_hidden && ((is_new && arm.star_new) || (!is_new && arm.star_old) || (arm.star_all && !is_merged)) { return true }
             for (rq, rc) in arm.projected {
                 if name_eq(rq, qual) && name_eq(rc, col) { return true }
             }
@@ -212,28 +256,33 @@ priv fn trigger_sub_scan_query(
             .None => src.name.clone(),
         }
         if nm.len == 0 || (!name_eq(nm, "new") && !name_eq(nm, "old")) { continue }
-        if src.sql.len == 0 && (src.in_main || lookup_cte(env, src.name) is .None) {
+        let merged: Vec<str> = if si > 0 { src.using_cols.clone() } else { [] }
+        if src.sql.len == 0 && src.tvf_kind is .None && (src.in_main || lookup_cte(env, src.name) is .None) {
             if name_eq(src.name, "sqlite_schema") || name_eq(src.name, "sqlite_master") {
                 let cols: Vec<str> = []
                 for c in schema_columns() {
                     if !(c.visibility is .Rowid) { cols.push(c.name.clone()) }
                 }
-                local.push(TriggerShadow { qual: nm, cols: move cols })
+                local.push(TriggerShadow { qual: nm, cols: move cols, merged: move merged })
                 continue
             }
             if s.table_index(src.name) is .Some(ti) {
                 let tbl = s.tables[ti]
                 let cols: Vec<str> = [c.name.clone() for c in tbl.cols]
-                local.push(TriggerShadow { qual: nm, cols: move cols })
+                local.push(TriggerShadow { qual: nm, cols: move cols, merged: move merged })
                 continue
             }
         }
         if trigger_describe_shadow(mut p, s, mut env, owner, verb, src, depth)? is .Some(dc) {
             let cols: Vec<str> = Vec.with_capacity(dc.len())
+            let hidden: Vec<str> = []
             for c in dc {
-                if !(c.visibility is .Rowid) { cols.push(c.name.clone()) }
+                if !(c.visibility is .Rowid) {
+                    cols.push(c.name.clone())
+                    if c.visibility is .Hidden | .MergedHidden { hidden.push(c.name.clone()) }
+                }
             }
-            local.push(TriggerShadow { qual: nm, cols: move cols })
+            local.push(TriggerShadow { qual: nm, cols: move cols, hidden: move hidden, merged: move merged })
         } else {
             // Fail closed in trigger_arms_shadow when a source aliasing NEW/OLD cannot be described.
             local.push(TriggerShadow { qual: nm, cols: [] })
@@ -360,23 +409,73 @@ priv fn trigger_outer_scope(owner: Table, side: u8, row: Option<WriteRow>, used_
     })
 }
 
+priv fn trigger_validate_one(mut p: Pager, cat: Catalog, owner: Table, side: u8, sub: Subquery) needs { std.sys.Fs } fails { Error } {
+    let outer = trigger_outer_scope(owner, side, .None, [])?
+    let child = parse_deferred_child(sub)?
+    child.outer = outer.clone()
+    let env = Scope {
+        tables: [], retained: 0, statements: 0, params: [],
+        pass: .Describe(sub.uses.view_of()), no_values_merge: sub.after_with,
+        outer, hash_key: cat.schema.hash_key,
+    }
+    let rel = relation()
+    let sink = Output.memory()
+    let _ = run_query(mut p, mut child, cat.schema, mut env, Run { destination: .Typed }, mut rel, mut sink)?
+    if !(sub.kind is .Exists) && rel.cols.len() != 1 { fail Error.Unsupported }
+}
+
+priv fn trigger_sub_matches_target(mut p: Pager, cat: Catalog, owner: Table, side: u8, target: Table, sub: Subquery) -> bool needs { std.sys.Fs } fails { Error } {
+    let child = parse_deferred_child(sub)?
+    let t_outer = validation_outer(target, .None)
+    child.outer = .Some(t_outer.clone())
+    let extra: Vec<OuterScope> = []
+    if trigger_outer_scope(owner, side, .None, [])? is .Some(to) { extra.push(move to) }
+    child.outer_extra = extra.clone()
+    let env = Scope {
+        tables: [], retained: 0, statements: 0, params: [],
+        pass: .Describe(sub.uses.view_of()), no_values_merge: sub.after_with,
+        outer: .Some(move t_outer), outer_extra: move extra, hash_key: cat.schema.hash_key,
+    }
+    let rel = relation()
+    let sink = Output.memory()
+    match (try run_query(mut p, mut child, cat.schema, mut env, Run { destination: .Typed }, mut rel, mut sink)) {
+        .Ok(_) => true,
+        // Preserve NotFound when target is still missing or when attaching env.outer
+        // trips prepare_nested_mode's lifted-subquery Unsupported guard before binding.
+        .Err(Error.NotFound) | .Err(Error.Unsupported) => false,
+        .Err(e) => fail e,
+    }
+}
+
 priv fn trigger_validate_subqueries(mut p: Pager, cat: Catalog, owner: Table, verb: RowVerb, subs: [Subquery]) needs { std.sys.Fs } fails { Error } {
     for sub in subs {
         if sub.row_count >= 2 || sub.row_pair != 0 { fail Error.Unsupported }
         let (side, _) = trigger_sub_outer_side(mut p, cat.schema, owner, sub.sql, verb)?
-        let outer = trigger_outer_scope(owner, side, .None, [])?
-        let child = parse_deferred_child(sub)?
-        child.outer = outer.clone()
-        let env = Scope {
-            tables: [], retained: 0, statements: 0, params: [],
-            pass: .Describe(sub.uses.view_of()), no_values_merge: sub.after_with,
-            outer, hash_key: cat.schema.hash_key,
-        }
-        let rel = relation()
-        let sink = Output.memory()
-        let _ = run_query(mut p, mut child, cat.schema, mut env, Run { destination: .Typed }, mut rel, mut sink)?
-        if !(sub.kind is .Exists) && rel.cols.len() != 1 { fail Error.Unsupported }
+        trigger_validate_one(mut p, cat, owner, side, sub)?
     }
+}
+
+priv fn trigger_validate_target_subqueries(mut p: Pager, cat: Catalog, owner: Table, verb: RowVerb, target: Table, subs: [Subquery]) needs { std.sys.Fs } fails { Error } {
+    for sub in subs {
+        if sub.row_count >= 2 || sub.row_pair != 0 { fail Error.Unsupported }
+        let (side, _) = trigger_sub_outer_side(mut p, cat.schema, owner, sub.sql, verb)?
+        match (try trigger_validate_one(mut p, cat, owner, side, sub)) {
+            .Ok(_) => (),
+            // Report target-correlated DELETE subqueries as Unsupported rather than NotFound.
+            .Err(Error.NotFound) => if trigger_sub_matches_target(mut p, cat, owner, side, target, sub)? { fail Error.Unsupported } else { fail Error.NotFound },
+            .Err(e) => fail e,
+        }
+    }
+}
+
+/// Preserve the unbound template when a firing must supply subquery
+/// results before binding comparisons and membership sets.
+priv fn bind_trigger_terms(mut p: Pager, cat: Catalog, owner: Table, verb: RowVerb, mut q: Query) needs { std.sys.Fs } fails { Error } {
+    let tab = TableRef { cols: [], root: 0, rowid_alias: .None }
+    if q.subqueries.len() == 0 { bind_query(mut q, tab)?; return }
+    trigger_validate_subqueries(mut p, cat, owner, verb, q.subqueries.view_of())?
+    let chk = q.clone()
+    bind_query(mut chk, tab)?
 }
 
 priv fn bind_trigger_guard(mut p: Pager, cat: Catalog, rule: TriggerRule, owner: Table) -> Option<BoundTerms> needs { std.sys.Fs } fails { Error } {
@@ -387,15 +486,9 @@ priv fn bind_trigger_guard(mut p: Pager, cat: Catalog, rule: TriggerRule, owner:
     let root = parse_expr(mut p_when, mut q, 0)?
     end_statement(p_when)?
     if q.agg_args.len() != 0 || has_win_syntax(q) { fail Error.Unsupported }
-    let reads = trigger_registers(mut q, owner, rule.verb, .None)?
+    let reads = trigger_registers(mut q, owner, rule.verb, .None, [])?
     q.filter = .Some(root)
-    if q.subqueries.len() != 0 {
-        trigger_validate_subqueries(mut p, cat, owner, rule.verb, q.subqueries.view_of())?
-        let chk = q.clone()
-        bind_query(mut chk, TableRef { cols: [], root: 0, rowid_alias: .None })?
-    } else {
-        bind_query(mut q, TableRef { cols: [], root: 0, rowid_alias: .None })?
-    }
+    bind_trigger_terms(mut p, cat, owner, rule.verb, mut q)?
     .Some(BoundTerms { arena: q, roots: [root], reads, affinities: [], rowid_alias: owner.rowid_alias })
 }
 
@@ -429,7 +522,8 @@ priv fn compile_trigger_step(mut p: Pager, cat: Catalog, rule: TriggerRule, mut 
     let owner = target_meta(cat, cache.views.view_of(), event_target(cat, rule.target)?)?
     let local: Option<str> = if verb == .Update || verb == .Delete { .Some(syntax.table.clone()) } else { .None }
     let q = move syntax.arena
-    let reads = trigger_registers(mut q, owner, rule.verb, local)?
+    let raise_cols = if verb == .Raise { raise_source_cols(mut p, cat.schema, q, rule.verb)? } else { [] }
+    let reads = trigger_registers(mut q, owner, rule.verb, local, raise_cols.view_of())?
     let targets: Vec<Target> = []
     let target: Option<ChangeTarget> = .None
     let fragments: Vec<ReadFragment> = []
@@ -443,20 +537,21 @@ priv fn compile_trigger_step(mut p: Pager, cat: Catalog, rule: TriggerRule, mut 
         target = .Some(dest)
         if verb != .Insert {
             if q.subqueries.len() != 0 {
-                trigger_validate_subqueries(mut p, cat, owner, rule.verb, q.subqueries.view_of())?
+                trigger_validate_target_subqueries(mut p, cat, owner, rule.verb, t, q.subqueries.view_of())?
                 let chk = q.clone()
-                bind_write_resolved(mut chk, t)?
+                bind_write_resolved(mut chk, t, .None)?
             } else {
-                bind_write(mut q, t)?
+                bind_write(mut q, t, .None)?
             }
         }
     }
-    if verb == .Select || verb == .Insert {
+    if verb == .Select || verb == .Insert || (verb == .Raise && q.sources.len() != 0) {
         let cols = describe_read(mut p, cat.schema, q, [], mut fragments)?
         width = cols.len()
         if verb == .Insert && cols.len() != targets.len() { fail Error.Sql { at: 0 } }
+    } else if verb == .Raise {
+        bind_trigger_terms(mut p, cat, owner, rule.verb, mut q)?
     }
-    if verb == .Raise { bind_query(mut q, TableRef { cols: [], root: 0, rowid_alias: .None })? }
     TriggerStep { verb, target, mode: syntax.mode, targets, mentioned: move syntax.fields,
         arena: q, reads, fragments, width, action: move syntax.action }
 }
@@ -596,7 +691,7 @@ priv fn visit_actions(cat: Catalog, objects: SqlObjects, visit: TriggerVisit, mu
         sets.actions.insert(move akey, ())
         visits.actions.push((id, visit.verb))
         if action == .Cascade && visit.verb == .Delete {
-            visit_trigger(mut visits, .Table(rule.owner), .Delete, .Some(.Abort), [], [], false)?
+            visit_trigger(mut visits, .Table(rule.owner), .Delete, fk_action_mode(.Delete), [], [], false)?
         } else {
             let child = cat.schema.tables[rule.owner.raw]
             let fields: Vec<str> = []
@@ -606,9 +701,16 @@ priv fn visit_actions(cat: Catalog, objects: SqlObjects, visit: TriggerVisit, mu
                 fields.push(name.clone())
                 targets.push(target_column(child, name)?)
             }
-            visit_trigger(mut visits, .Table(rule.owner), .Update, .Some(.Abort), fields.view_of(), targets.view_of(), false)?
+            visit_trigger(mut visits, .Table(rule.owner), .Update, fk_action_mode(.Update), fields.view_of(), targets.view_of(), false)?
         }
     }
+}
+
+/// Conflict policy carried by a synthesized foreign-key action.
+/// Cascaded deletes have no OR clause so child delete triggers keep their own;
+/// SET NULL, SET DEFAULT, and ON UPDATE CASCADE run as UPDATE OR ABORT.
+priv fn fk_action_mode(verb: RowVerb) -> Option<ConflictPolicy> {
+    if verb == .Delete { .None } else { .Some(.Abort) }
 }
 
 priv fn trigger_mode(outer: Option<ConflictPolicy>, inner: Option<ConflictPolicy>) -> Option<ConflictPolicy> {

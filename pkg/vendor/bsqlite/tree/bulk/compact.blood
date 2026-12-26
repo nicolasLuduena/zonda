@@ -267,12 +267,102 @@ priv fn bk_drain(mut p: Pager, mut b: Builder, mut space: BkSpace, first: Demand
     }
 }
 
-@inline
-priv fn bk_leaf_put(mut cur: std.bytes.Bytes, count: u64, top: u64, src: [u8], off: u64, raw_len: u64, cell_sz: u64) {
-    cur.copy_from_slice(top, src, off, raw_len)
+/// Destination-leaf packing cursor and monotonic rowid tracker for `bk_rebuild_table`.
+/// `has_prev` and `last_rowid` persist across leaf flushes so `last_rowid` serves
+/// both as the monotonic-order bound and as the flushed leaf's divider key.
+@derive(Copy)
+priv struct BkLeafCursor {
+    priv count: u64 = 0,
+    priv top: u64 = 0,
+    priv has_prev: bool = false,
+    priv last_rowid: i64 = 0,
+}
+
+/// Whether one more cell of `cell_sz` bytes and its 2-byte pointer fit in the
+/// remaining gap below `lc.top`. Caller guarantees `lc.count <= (MAX_PAGE_SIZE - 8) / 2`
+/// and `cell_sz <= MAX_PAGE_SIZE`.
+@inline(always) @overflow(wrap)
+priv fn BkLeafCursor.fits(lc: BkLeafCursor, cell_sz: u64) -> bool {
+    8 + (lc.count + 1) * 2 + cell_sz <= lc.top
+}
+
+@inline(always)
+priv fn bk_cell_size(raw_len: u64) -> u64 {
+    if raw_len < 4 { 4 } else { raw_len }
+}
+
+/// Copy one cell of `raw_len` bytes from `src[off..]` into `dst[top..]`,
+/// zero-padding up to `cell_sz`, and write its cell pointer at slot `count`.
+/// Caller guarantees `cell_sz >= 4`, `raw_len <= cell_sz`,
+/// `off + raw_len <= src.len()`, `top + cell_sz <= dst.len() <= MAX_PAGE_SIZE`
+/// (so `top <= 65532` fits in `u16`), and `8 + (count + 1) * 2 <= top`.
+@inline(always) @overflow(wrap)
+priv fn bk_leaf_put(mut dst: [u8], count: u64, top: u64, src: [u8], off: u64, raw_len: u64, cell_sz: u64) {
+    let _ = std.slice.copy_bytes(mut dst[top..top + raw_len], src[off..off + raw_len])
     let k = raw_len
-    while k < cell_sz { cur.set(top + k, 0); k += 1 }
-    cur.put_u16_be(8 + 2 * count, top.to_u16())
+    while k < cell_sz { dst[top + k] = 0; k += 1 }
+    std.bytes.store_u16_be_slice(mut dst, 8 + 2 * count, top.to_u16())
+}
+
+/// Copy local cells from one source `TableLeaf` slice directly into the
+/// destination leaf's mutable byte slice, stopping at leaf end, destination
+/// flush, or the first overflow cell. Kept out of line so `bk_rebuild_table`'s
+/// owned-buffer drop paths stay outside the per-cell loop. Copies `slot` and
+/// `lc` into locals for register promotion across the loop and writes them back
+/// on normal exit; on error the caller exits via `?` and discards them.
+@inline(never) @overflow(wrap)
+priv fn bk_copy_leaf_cells(page: [u8], mut dst: [u8], g: Geometry, pg_id: PageId,
+    first: u64, content: u64, ncount: u32, mut slot: u32,
+    mut lc: BkLeafCursor) -> BkLeafStep fails { Error } {
+    let u = page.len()
+    let end = ncount.to_u64()
+    if u < MIN_USABLE_SIZE || u > MAX_PAGE_SIZE || dst.len() < u || dst.len() > MAX_PAGE_SIZE ||
+       first > u || content > u || end > (u - first) / 2 ||
+       lc.top > u || lc.count > (u - 8) / 2 {
+        fail .Corrupt
+    }
+    let max_local = u - 35
+    let s = slot.to_u64()
+    let st = lc
+    let out: BkLeafStep = .Done
+    while s < end {
+        let off = std.bytes.load_u16_be(page, first + 2 * s).to_u64()
+        if off < content || off >= u { fail .Corrupt }
+        let (total, key_u, body) = (0u64, 0u64, 0u64)
+        if !fast_short_leaf_cell(page, u, off, mut total, mut key_u, mut body) {
+            let (t, at) = varint(page, off)?
+            if t == 0 || t > 2_147_483_647 { fail .Corrupt }
+            let (k, next) = varint(page, at)?
+            total = t; key_u = k; body = next
+        }
+        let rowid = key_u.to_i64()
+        if st.has_prev && rowid <= st.last_rowid { fail .Corrupt }
+        if total <= max_local {
+            if total > u - body { fail .Corrupt }
+            let raw_len = (body + total) - off
+            let cell_sz = bk_cell_size(raw_len)
+            if !st.fits(cell_sz) {
+                if st.count == 0 { fail .Corrupt }
+                out = .Flush
+                break
+            }
+            st.top -= cell_sz
+            bk_leaf_put(mut dst, st.count, st.top, page, off, raw_len, cell_sz)
+            st.count += 1
+            st.has_prev = true
+            st.last_rowid = rowid
+            s += 1
+        } else {
+            let local = local_payload_size(.Table, total, u)
+            if local >= total || local + 4 > u - body { fail .Corrupt }
+            let first_ov = node_page_ref(g, pg_id, be32(page, body + local)?)?
+            out = .Overflow(rowid, body, total, first_ov.raw)
+            break
+        }
+    }
+    slot = s.to_u32()
+    lc = st
+    out
 }
 
 priv fn bk_leaf_finish(mut cur: std.bytes.Bytes, count: u64, top: u64) {
@@ -308,19 +398,14 @@ priv fn bk_rebuild_table(mut p: Pager, spec: TreeSpec, mut space: BkSpace, mut w
     let g = p.pool.geometry
     let size = g.size
     let u = g.usable
-    let max_local = u - 35
     let branch_cap = node_capacity(.TableBranch, u, .Child)?
     let old = space.old
     let root = bk_claim(mut p, mut space)?
     let b = builder(root, .Table, g)
     b.kind = .TableBranch
     let cur = std.bytes.Bytes.zeroed(u)
-    let cur_count = 0u64
-    let cur_top = u
-    let cur_last = 0i64
+    let lc = BkLeafCursor { top: u }
     let emitted = 0u64
-    let has_prev = false
-    let prev_rowid = 0i64
     let row = std.bytes.Bytes.new()
     let ov_buf = std.bytes.Bytes.new()
     let stack: Vec<BkBranch> = []
@@ -360,50 +445,16 @@ priv fn bk_rebuild_table(mut p: Pager, spec: TreeSpec, mut space: BkSpace, mut w
                         .Pool(tk) => slot_bytes(p.pool, tk.slot)
                         .Win(off) => win.buf.view_range(off, off + size)
                     }
-                    let page = raw_page[0..u]
-                    let out: BkLeafStep = .Done
-                    while slot < ncount {
-                        let ptr = first + 2 * slot.to_u64()
-                        let off = (page[ptr].to_u64() << 8) | page[ptr + 1].to_u64()
-                        if off < content || off >= u { fail Error.Corrupt }
-                        let (total, at) = varint(page, off)?
-                        if total == 0 || total > 2_147_483_647 { fail Error.Corrupt }
-                        let (key_u, body) = varint(page, at)?
-                        let rowid = key_u.to_i64()
-                        if has_prev && rowid <= prev_rowid { fail Error.Corrupt }
-                        if total <= max_local {
-                            if total > u - body { fail Error.Corrupt }
-                            let raw_len = (body + total) - off
-                            let cell_sz = if raw_len < 4 { 4u64 } else { raw_len }
-                            if 8 + (cur_count + 1) * 2 + cell_sz > cur_top {
-                                if cur_count == 0 { fail Error.Corrupt }
-                                out = .Flush
-                                break
-                            }
-                            cur_top -= cell_sz
-                            bk_leaf_put(mut cur, cur_count, cur_top, page, off, raw_len, cell_sz)
-                            cur_count += 1
-                            cur_last = rowid
-                            has_prev = true
-                            prev_rowid = rowid
-                            slot += 1
-                        } else {
-                            let local = local_payload_size(.Table, total, u)
-                            if local >= total || local + 4 > u - body { fail Error.Corrupt }
-                            let first_ov = node_page_ref(g, pg_id, be32(page, body + local)?)?
-                            out = .Overflow(rowid, body, total, first_ov.raw)
-                            break
-                        }
-                    }
-                    out
+                    let dst = cur.slice_mut(0, u)
+                    bk_copy_leaf_cells(raw_page[0..u], mut dst, g, pg_id, first, content, ncount, mut slot, mut lc)?
                 }
                 match step {
                     .Done => break
                     .Flush => {
-                        bk_emit_leaf(mut p, mut space, mut b, mut cur, u, cur_count, cur_top, cur_last, branch_cap)?
+                        bk_emit_leaf(mut p, mut space, mut b, mut cur, u, lc.count, lc.top, lc.last_rowid, branch_cap)?
                         emitted += 1
-                        cur_count = 0
-                        cur_top = u
+                        lc.count = 0
+                        lc.top = u
                         if leaf_loc is .Pool { leaf_loc = bk_win_fetch(mut p, pg_id, mut win)? }
                     }
                     .Overflow(rowid, body, total, first_ov) => {
@@ -433,20 +484,23 @@ priv fn bk_rebuild_table(mut p: Pager, spec: TreeSpec, mut space: BkSpace, mut w
                         cell_body(.TableLeaf, .Some(rowid), row.view_of(), .Some(first_new), u, mut ov_buf)?
                         if row.cap() > 65_536 { row = std.bytes.Bytes.new() }
                         let raw_len = ov_buf.len()
-                        let cell_sz = if raw_len < 4 { 4u64 } else { raw_len }
-                        if cur_count > 0 && 8 + (cur_count + 1) * 2 + cell_sz > cur_top {
-                            bk_emit_leaf(mut p, mut space, mut b, mut cur, u, cur_count, cur_top, cur_last, branch_cap)?
+                        let cell_sz = bk_cell_size(raw_len)
+                        if cell_sz > u { fail .Corrupt }
+                        if lc.count > 0 && !lc.fits(cell_sz) {
+                            bk_emit_leaf(mut p, mut space, mut b, mut cur, u, lc.count, lc.top, lc.last_rowid, branch_cap)?
                             emitted += 1
-                            cur_count = 0
-                            cur_top = u
+                            lc.count = 0
+                            lc.top = u
                         }
-                        if 8 + (cur_count + 1) * 2 + cell_sz > cur_top { fail Error.Corrupt }
-                        cur_top -= cell_sz
-                        bk_leaf_put(mut cur, cur_count, cur_top, ov_buf.view_of(), 0, raw_len, cell_sz)
-                        cur_count += 1
-                        cur_last = rowid
-                        has_prev = true
-                        prev_rowid = rowid
+                        if !lc.fits(cell_sz) { fail .Corrupt }
+                        lc.top -= cell_sz
+                        {
+                            let dst = cur.slice_mut(0, u)
+                            bk_leaf_put(mut dst, lc.count, lc.top, ov_buf.view_of(), 0, raw_len, cell_sz)
+                        }
+                        lc.count += 1
+                        lc.has_prev = true
+                        lc.last_rowid = rowid
                         slot += 1
                         if leaf_loc is .Pool && slot < ncount { leaf_loc = bk_win_fetch(mut p, pg_id, mut win)? }
                     }
@@ -479,12 +533,12 @@ priv fn bk_rebuild_table(mut p: Pager, spec: TreeSpec, mut space: BkSpace, mut w
         }
     }
     if emitted == 0 {
-        bk_leaf_finish(mut cur, cur_count, cur_top)
+        bk_leaf_finish(mut cur, lc.count, lc.top)
         overwrite_usable(mut p, root, cur.view_range(0, u))?
         return root.raw.to_u64()
     }
-    if cur_count == 0 { fail Error.Corrupt }
-    bk_leaf_finish(mut cur, cur_count, cur_top)
+    if lc.count == 0 { fail .Corrupt }
+    bk_leaf_finish(mut cur, lc.count, lc.top)
     let last_id = bk_claim(mut p, mut space)?
     overwrite_usable(mut p, last_id, cur.view_range(0, u))?
     b.levels[0].left.right = .Some(last_id)

@@ -105,6 +105,16 @@ priv fn hpack_size(f: H2Field) -> u64 { 32 + f.name.len() + f.value.len() }
 pub const H2_MAX_LIST: u64 = 65_536
 pub const H2_MAX_FIELDS: u64 = 128
 priv const HPACK_LIMIT: u64 = 4096
+/// Allow two default-size field lists of burst work. Each compressed byte decoded pays for
+/// 64 more bytes of dynamic names copied into new entries (a two-byte literal covers 128).
+priv const HPACK_NAME_BURST: u64 = 2 * H2_MAX_LIST
+priv const HPACK_NAME_RATIO: u64 = 64
+
+@derive(Copy)
+priv enum HpackNameUse { Unindexed, Incremental }
+
+@derive(Copy)
+priv enum HpackClassification { Eager, Deferred }
 
 priv struct HpackEntry {
     priv field: H2Field,
@@ -150,6 +160,7 @@ pub struct Hpack {
     priv used: u64 = 0,
     priv capacity: u64 = HPACK_LIMIT,
     priv gen_next: u64 = 1,
+    priv name_credit: u64 = HPACK_NAME_BURST,
     priv huff_name: std.bytes.Bytes = std.bytes.Bytes.new(),
     priv huff_val: std.bytes.Bytes = std.bytes.Bytes.new(),
 }
@@ -162,8 +173,29 @@ priv fn hpack_state_sig(hp: Hpack) -> (u64, u64, u64) {
     (hp.gen_next, hp.count, hp.capacity)
 }
 
+/// `ListTooLarge` leaves the compression context synchronized. `Compression` and `WorkLimit`
+/// are terminal: the caller must discard this context and close its connection.
 @derive(Copy, Eq, Show)
-pub enum HpackError { Compression, ListTooLarge }
+pub enum HpackError { Compression, ListTooLarge, WorkLimit }
+
+/// Bound both one block and repeated small blocks on the same connection. Credit from an
+/// ordinary block can be saved only up to the burst; ignored and rejected blocks pay too.
+@inline
+priv fn hpack_begin_block(mut hp: Hpack, wire_len: u64) {
+    let saved = std.num.min<u64>(hp.name_credit, HPACK_NAME_BURST)
+    hp.name_credit = saved.saturating_add(wire_len.saturating_mul(HPACK_NAME_RATIO))
+}
+
+/// Credit one cleanly completed stream (4,096 bytes of dynamic-name work, capped at the
+/// 128 KiB burst). Call once per cleanly completed stream, never per block or on reset or
+/// rejected streams. Does not resynchronize a decoder after a terminal `Compression` or
+/// `WorkLimit`; callers must still discard it.
+@inline(always)
+pub fn Hpack.credit_stream(mut hp: Hpack) {
+    if hp.name_credit < HPACK_NAME_BURST {
+        hp.name_credit = std.num.min<u64>(HPACK_NAME_BURST, hp.name_credit + HPACK_LIMIT)
+    }
+}
 
 @cold
 priv fn hpack_int_slow(src: [u8], mut at: u64, init: u64) -> u64 fails { HpackError } {
@@ -532,14 +564,22 @@ priv fn hpack_cached_path(meta: HpackMeta, value: [u8]) -> str {
 
 /// Inserts an entry whose `cost` is already known to fit in `hp.capacity` after eviction,
 /// taking ownership of `f` and `cached_path` without cloning.
-priv fn hpack_insert_fit(mut hp: Hpack, move f: H2Field, cost: u64, meta: HpackMeta, move cached_path: str, classified: bool) -> u32 {
+priv fn hpack_insert_fit(
+    mut hp: Hpack,
+    move f: H2Field,
+    cost: u64,
+    meta: HpackMeta,
+    move cached_path: str,
+    classification: HpackClassification,
+) -> u32 {
     if hp.count == hp.entries.len() { hpack_ring_grow(mut hp) }
     let mask: u64 = hp.entries.len() - 1u64
     let tail: u64 = (hp.head + hp.count) & mask
     let gen: u64 = hp.gen_next
     hp.gen_next = if hp.gen_next == std.u64.MAX { 1u64 } else { hp.gen_next + 1u64 }
     hp.entries[tail] = Option.Some { value: HpackEntry {
-        field: move f, entry_size: cost, gen, meta, cached_path: move cached_path, classified,
+        field: move f, entry_size: cost, gen, meta, cached_path: move cached_path,
+        classified: classification is .Eager,
     } }
     hp.count += 1
     hp.used += cost
@@ -547,27 +587,32 @@ priv fn hpack_insert_fit(mut hp: Hpack, move f: H2Field, cost: u64, meta: HpackM
 }
 
 @inline(always)
-priv fn hpack_insert_owned(mut hp: Hpack, move f: H2Field, cost: u64, eager_cls: bool) {
-    if eager_cls {
+priv fn hpack_insert_owned(mut hp: Hpack, move f: H2Field, cost: u64, classification: HpackClassification) {
+    if classification is .Eager {
         let meta: HpackMeta = hpack_classify(f.name.view_of(), f.value.view_of())
         let cp: str = hpack_cached_path(meta, f.value.view_of())
-        let _ = hpack_insert_fit(mut hp, move f, cost, meta, move cp, true)
+        let _ = hpack_insert_fit(mut hp, move f, cost, meta, move cp, classification)
     } else {
-        let _ = hpack_insert_fit(mut hp, move f, cost, HpackMeta {}, "", false)
+        let _ = hpack_insert_fit(mut hp, move f, cost, HpackMeta {}, "", classification)
     }
 }
 
-priv fn hpack_entry_name(hp: Hpack, n: u64) -> Vec<u8> fails { HpackError } {
+priv fn hpack_entry_name(mut hp: Hpack, n: u64, name_use: HpackNameUse) -> Vec<u8> fails { HpackError } {
     if n <= HPACK_STATIC_LEN {
-        return hpack_static_name_vec(n - 1u64)
+        return hpack_static_name_vec(n - 1)
     }
     let row: u64 = n - HPACK_STATIC_LEN
-    if row > hp.count { fail HpackError.Compression }
-    let idx: u64 = (hp.head + hp.count - row) & (hp.entries.len() - 1u64)
+    if row > hp.count { fail .Compression }
+    let idx: u64 = (hp.head + hp.count - row) & (hp.entries.len() - 1)
     if hp.entries[idx] is .Some(entry) {
+        if name_use is .Incremental {
+            let len = entry.field.name.len()
+            if len > hp.name_credit { fail .WorkLimit }
+            hp.name_credit -= len
+        }
         return hpack_vec_copy(entry.field.name.view_of())
     }
-    fail HpackError.Compression
+    fail .Compression
 }
 
 priv fn hpack_entry(hp: Hpack, n: u64, name_only: bool) -> H2Field fails { HpackError } {
@@ -587,20 +632,17 @@ priv fn hpack_entry(hp: Hpack, n: u64, name_only: bool) -> H2Field fails { Hpack
     fail HpackError.Compression
 }
 
-/// Decode one literal field without touching the dynamic table. Returns the field and whether
-/// the wire representation requests incremental indexing.
-priv fn hpack_literal_decode(hp: Hpack, src: [u8], mut at: u64) -> (H2Field, bool) fails { HpackError } {
-    let tag: u8 = src[at]
-    let index: bool = tag >= 64u8
-    let name_idx: u64 = hpack_int(src, mut at, if index { 63u8 } else { 15u8 })?
-    let name_vec: Vec<u8> = if name_idx == 0u64 {
+/// Decode an incremental-indexing literal without changing the dynamic table. Copying a
+/// dynamic name debits `hp.name_credit` before the caller evicts or inserts any entry.
+priv fn hpack_literal_decode(mut hp: Hpack, src: [u8], mut at: u64) -> H2Field fails { HpackError } {
+    let name_idx: u64 = hpack_int(src, mut at, 63)?
+    let name_vec: Vec<u8> = if name_idx == 0 {
         hpack_string(src, mut at)?
     } else {
-        hpack_entry_name(hp, name_idx)?
+        hpack_entry_name(mut hp, name_idx, .Incremental)?
     }
     let val_vec: Vec<u8> = hpack_string(src, mut at)?
-    let never_index: bool = !index && (tag & 16u8) != 0u8
-    (H2Field { name: move name_vec, value: move val_vec, never_index }, index)
+    H2Field { name: move name_vec, value: move val_vec }
 }
 
 @cold
@@ -614,7 +656,12 @@ priv fn hpack_decode_size_update(mut hp: Hpack, src: [u8], mut at: u64, size: u6
 }
 
 @cold
-priv fn hpack_decode_over(mut hp: Hpack, src: [u8], mut at: u64, eager_cls: bool) fails { HpackError } {
+priv fn hpack_sync_remaining(
+    mut hp: Hpack,
+    src: [u8],
+    mut at: u64,
+    classification: HpackClassification,
+) fails { HpackError } {
     while at < src.len() {
         let tag: u8 = src[at]
         if (tag & 0xe0u8) == 0x20u8 {
@@ -631,39 +678,49 @@ priv fn hpack_decode_over(mut hp: Hpack, src: [u8], mut at: u64, eager_cls: bool
             }
             hpack_skip_string(src, mut at)?
         } else {
-            let (f, _index) = hpack_literal_decode(hp, src, mut at)?
+            let f = hpack_literal_decode(mut hp, src, mut at)?
             let cost: u64 = hpack_size(f)
             hpack_evict(mut hp, cost)
             if cost <= hp.capacity {
-                hpack_insert_owned(mut hp, move f, cost, eager_cls)
+                hpack_insert_owned(mut hp, move f, cost, classification)
             }
         }
     }
-    fail HpackError.ListTooLarge
 }
 
 /// Decode one complete field block. Even when the list exceeds local limits
-/// finish decoding to keep the dynamic table synchronized for other streams.
+/// finish decoding to keep the dynamic table synchronized, unless doing so exceeds the
+/// connection's dynamic-name work limit and fails `WorkLimit`. Standalone callers should
+/// call [[Hpack.credit_stream]] once per cleanly completed stream.
 pub fn Hpack.decode(mut hp: Hpack, src: [u8]) -> Vec<H2Field> fails { HpackError } {
     hp.decode_limits(src, H2_MAX_FIELDS, H2_MAX_LIST)?
 }
 
 /// [[Hpack.decode]] under caller limits: at most `max_fields` fields and `max_list` bytes
-/// (RFC 7541 §4.1 field size accounting), still updating the dynamic table when over.
+/// (RFC 7541 §4.1 field size accounting), still updating the dynamic table when over unless
+/// the separate dynamic-name work limit is exceeded.
 pub fn Hpack.decode_limits(mut hp: Hpack, src: [u8], max_fields: u64, max_list: u64) -> Vec<H2Field> fails { HpackError } {
-    hpack_decode_limits(mut hp, src, max_fields, max_list, true)?
+    hpack_decode_limits(mut hp, src, max_fields, max_list, .Eager)?
 }
 
-/// Internal HPACK decoder; H2Conn passes `eager_cls = false` because `h2_meta` validates
+/// Internal HPACK decoder; H2Conn defers classification because `h2_meta` validates
 /// every decoded field and gRPC indexing lazily populates `HpackEntry.meta` if ever read.
-priv fn hpack_decode_limits(mut hp: Hpack, src: [u8], max_fields: u64, max_list: u64, eager_cls: bool) -> Vec<H2Field> fails { HpackError } {
+priv fn hpack_decode_limits(
+    mut hp: Hpack,
+    src: [u8],
+    max_fields: u64,
+    max_list: u64,
+    classification: HpackClassification,
+) -> Vec<H2Field> fails { HpackError } {
     let at: u64 = 0u64
     let updates: u64 = 0u64
     let size: u64 = 0u64
     let slen: u64 = src.len()
+    hpack_begin_block(mut hp, slen)
     let fields: Vec<H2Field> = Vec.with_capacity(std.num.min<u64>(16u64, max_fields))
     while at < slen {
         let tag: u8 = src[at]
+        if fields.len() >= max_fields && (tag & 0xe0) != 0x20 { break }
         if tag >= 128u8 {
             let n: u64 = if tag != 255u8 {
                 at += 1u64
@@ -678,16 +735,13 @@ priv fn hpack_decode_limits(mut hp: Hpack, src: [u8], max_fields: u64, max_list:
                 hpack_entry(hp, n, false)?
             }
             size += hpack_size(f)
-            if fields.len() >= max_fields || size > max_list {
-                hpack_decode_over(mut hp, src, mut at, eager_cls)?
-            } else {
-                fields.push(move f)
-            }
+            if size > max_list { break }
+            fields.push(move f)
         } else if (tag & 0xe0u8) == 0x20u8 {
             hpack_decode_size_update(mut hp, src, mut at, size, mut updates)?
         } else {
-            let index: bool = tag >= 64u8
-            let name_idx: u64 = if index {
+            let name_use: HpackNameUse = if tag >= 64 { .Incremental } else { .Unindexed }
+            let name_idx: u64 = if name_use is .Incremental {
                 let raw: u8 = tag & 63u8
                 at += 1u64
                 if raw < 63u8 { raw.to_u64() } else { hpack_int_slow(src, mut at, 63u64)? }
@@ -699,37 +753,41 @@ priv fn hpack_decode_limits(mut hp: Hpack, src: [u8], max_fields: u64, max_list:
             let name_vec: Vec<u8> = if name_idx == 0u64 {
                 hpack_string(src, mut at)?
             } else {
-                hpack_entry_name(hp, name_idx)?
+                hpack_entry_name(mut hp, name_idx, name_use)?
             }
             let val_vec: Vec<u8> = hpack_string(src, mut at)?
             let f: H2Field = H2Field {
                 name: move name_vec,
                 value: move val_vec,
-                never_index: !index && (tag & 16u8) != 0u8,
+                never_index: name_use is .Unindexed && (tag & 16) != 0,
             }
             let cost: u64 = hpack_size(f)
             size += cost
-            let over: bool = fields.len() >= max_fields || size > max_list
-            if index {
+            let over: bool = size > max_list
+            if name_use is .Incremental {
                 if over {
                     hpack_evict(mut hp, cost)
                     if cost <= hp.capacity {
-                        hpack_insert_owned(mut hp, move f, cost, eager_cls)
+                        hpack_insert_owned(mut hp, move f, cost, classification)
                     }
-                    hpack_decode_over(mut hp, src, mut at, eager_cls)?
+                    break
                 } else {
                     hpack_evict(mut hp, cost)
                     if cost <= hp.capacity {
-                        hpack_insert_owned(mut hp, f.clone(), cost, eager_cls)
+                        hpack_insert_owned(mut hp, f.clone(), cost, classification)
                     }
                     fields.push(move f)
                 }
             } else if over {
-                hpack_decode_over(mut hp, src, mut at, eager_cls)?
+                break
             } else {
                 fields.push(move f)
             }
         }
+    }
+    if at < slen || size > max_list {
+        hpack_sync_remaining(mut hp, src, mut at, classification)?
+        fail .ListTooLarge
     }
     fields
 }
@@ -1626,21 +1684,18 @@ priv fn h2_grpc_scan_finish(move s: H2GrpcScan) -> (H2GrpcHead, H2Meta) {
     (head, meta)
 }
 
-/// Decode one complete field block directly into an H2GrpcHead, updating the dynamic table
-/// exactly as decode_limits does (including over-limit entries).
 @inline
 priv fn hpack_grpc_scan_unindexed(
     mut scan: H2GrpcScan,
     name: [u8],
     value: [u8],
-    max_fields: u64,
     max_list: u64,
     mut list_size: u64,
     hp: Hpack,
     mut scratch: std.bytes.Bytes,
 ) {
     list_size += 32u64 + name.len + value.len
-    if scan.field_count >= max_fields || list_size > max_list {
+    if list_size > max_list {
         scan.over = true
         return
     }
@@ -1649,20 +1704,27 @@ priv fn hpack_grpc_scan_unindexed(
     h2_grpc_scan_field(mut scan, name, value, meta, 0u64, 0u32, hp, mut scratch)
 }
 
+/// Appends RFC 7541 Appendix B Huffman-decoded bytes of `src` to `out`, returning the
+/// number of bytes written. Leaves `out` unchanged on error.
 @inline(always)
-priv fn hpack_huffman_into_bytes(src: [u8], mut out: std.bytes.Bytes) fails { HpackError } {
-    out.clear()
+pub fn hpack_huffman_decode(src: [u8], mut out: std.bytes.Bytes) -> u64 fails { HpackError } {
     let n: u64 = src.len()
-    if n == 0u64 { return }
+    if n == 0u64 { return 0u64 }
     if n <= 40u64 {
         let tmp: [u8; 72] = [0u8; 72]
         let tn: u64 = hpack_huff_small_buf(src, mut tmp)?
         if tn > 0u64 { out.push_bytes(tmp[0u64..tn]) }
-        return
+        return tn
     }
-    let _ = out.write_spare(hpack_huff_bound(n), |mut w: std.bytes.SpareWriter| -> () {
+    out.write_spare(hpack_huff_bound(n), |mut w: std.bytes.SpareWriter| -> () {
         hpack_huffman_write(src, mut w)?
     })
+}
+
+@inline(always)
+priv fn hpack_huffman_into_bytes(src: [u8], mut out: std.bytes.Bytes) fails { HpackError } {
+    out.clear()
+    let _ = hpack_huffman_decode(src, mut out)?
 }
 
 @cold
@@ -1670,17 +1732,16 @@ priv fn hpack_grpc_insert_literal(
     mut hp: Hpack,
     src: [u8],
     mut at: u64,
-    max_fields: u64,
     max_list: u64,
     mut list_size: u64,
     mut scan: H2GrpcScan,
     mut scratch: std.bytes.Bytes,
 ) fails { HpackError } {
-    let (f, _index) = hpack_literal_decode(hp, src, mut at)?
-    let meta: HpackMeta = hpack_classify(f.name.view_of(), f.value.view_of())
+    let f = hpack_literal_decode(mut hp, src, mut at)?
     let cost: u64 = hpack_size(f)
     list_size += cost
-    if scan.field_count >= max_fields || list_size > max_list { scan.over = true }
+    if list_size > max_list { scan.over = true }
+    let meta: HpackMeta = if scan.over { HpackMeta {} } else { hpack_classify(f.name.view_of(), f.value.view_of()) }
     if !scan.over {
         h2_grpc_scan_keep_authority(mut scan, hp, mut scratch)
         h2_grpc_scan_keep_path(mut scan, hp)
@@ -1688,7 +1749,8 @@ priv fn hpack_grpc_insert_literal(
     hpack_evict(mut hp, cost)
     if cost <= hp.capacity {
         let cp: str = hpack_cached_path(meta, f.value.view_of())
-        let slot: u32 = hpack_insert_fit(mut hp, move f, cost, meta, move cp, true)
+        let classification: HpackClassification = if scan.over { .Deferred } else { .Eager }
+        let slot: u32 = hpack_insert_fit(mut hp, move f, cost, meta, move cp, classification)
         if !scan.over {
             scan.field_count += 1u64
             match hp.entries[slot.to_u64()] {
@@ -1702,27 +1764,14 @@ priv fn hpack_grpc_insert_literal(
     }
 }
 
-@cold
-priv fn hpack_grpc_skip_over_one(hp: Hpack, src: [u8], mut at: u64, tag: u8) fails { HpackError } {
-    if tag >= 128u8 {
-        let n: u64 = hpack_int(src, mut at, 127u8)?
-        if n == 0u64 || n > HPACK_STATIC_LEN + hp.count { fail HpackError.Compression }
-    } else {
-        let name: u64 = hpack_int(src, mut at, 15u8)?
-        if name == 0u64 {
-            hpack_skip_string(src, mut at)?
-        } else if name > HPACK_STATIC_LEN + hp.count {
-            fail HpackError.Compression
-        }
-        hpack_skip_string(src, mut at)?
-    }
-}
-
+/// Decode directly into a gRPC head, sharing the ordinary decoder's dynamic-name work
+/// allowance and compression synchronization after the field list is rejected.
 priv fn hpack_grpc_decode(mut hp: Hpack, src: [u8], max_fields: u64, max_list: u64, stream: u32, end_stream: bool, mut scratch: std.bytes.Bytes) -> (H2GrpcHead, H2Meta) fails { HpackError } {
     let at: u64 = 0u64
     let updates: u64 = 0u64
     let list_size: u64 = 0u64
     let slen: u64 = src.len()
+    hpack_begin_block(mut hp, slen)
     let scan = h2_grpc_scan_new(stream, end_stream)
     let huff_name: std.bytes.Bytes = move hp.huff_name
     let huff_val: std.bytes.Bytes = move hp.huff_val
@@ -1734,11 +1783,12 @@ priv fn hpack_grpc_decode(mut hp: Hpack, src: [u8], max_fields: u64, max_list: u
     }
     while at < slen {
         let tag: u8 = src[at]
+        if scan.over || (scan.field_count >= max_fields && (tag & 0xe0) != 0x20) {
+            scan.over = true
+            hpack_sync_remaining(mut hp, src, mut at, .Deferred)?
+            break
+        }
         if tag >= 128u8 {
-            if scan.over {
-                hpack_grpc_skip_over_one(hp, src, mut at, tag)?
-                continue
-            }
             let n: u64 = if tag != 255u8 {
                 at += 1u64
                 (tag & 127u8).to_u64()
@@ -1749,7 +1799,7 @@ priv fn hpack_grpc_decode(mut hp: Hpack, src: [u8], max_fields: u64, max_list: u
             if n <= HPACK_STATIC_LEN {
                 if n == 3u64 {
                     list_size += 43u64
-                    if scan.field_count >= max_fields || list_size > max_list { scan.over = true }
+                    if list_size > max_list { scan.over = true }
                     if !scan.over {
                         scan.field_count += 1u64
                         if scan.regular_seen { scan.h2_bad = true }
@@ -1758,7 +1808,7 @@ priv fn hpack_grpc_decode(mut hp: Hpack, src: [u8], max_fields: u64, max_list: u
                     }
                 } else if n == 6u64 || n == 7u64 {
                     list_size += if n == 6u64 { 43u64 } else { 44u64 }
-                    if scan.field_count >= max_fields || list_size > max_list { scan.over = true }
+                    if list_size > max_list { scan.over = true }
                     if !scan.over {
                         scan.field_count += 1u64
                         if scan.regular_seen { scan.h2_bad = true }
@@ -1769,7 +1819,7 @@ priv fn hpack_grpc_decode(mut hp: Hpack, src: [u8], max_fields: u64, max_list: u
                     let name: str = hpack_static_name(n - 1u64)
                     let value: str = hpack_static_value(n - 1u64)
                     list_size += 32u64 + name.len() + value.len()
-                    if scan.field_count >= max_fields || list_size > max_list { scan.over = true }
+                    if list_size > max_list { scan.over = true }
                     if !scan.over {
                         scan.field_count += 1u64
                         let meta: HpackMeta = hpack_static_meta(n)
@@ -1789,7 +1839,7 @@ priv fn hpack_grpc_decode(mut hp: Hpack, src: [u8], max_fields: u64, max_list: u
                 }
                 if hp.entries[idx] is .Some(entry) {
                     list_size += entry.entry_size
-                    if scan.field_count >= max_fields || list_size > max_list { scan.over = true }
+                    if list_size > max_list { scan.over = true }
                     if !scan.over {
                         scan.field_count += 1u64
                         h2_grpc_scan_field(mut scan, entry.field.name.view_of(), entry.field.value.view_of(), entry.meta, entry.gen, idx.to_u32(), hp, mut scratch)
@@ -1801,10 +1851,6 @@ priv fn hpack_grpc_decode(mut hp: Hpack, src: [u8], max_fields: u64, max_list: u
         } else if (tag & 0xe0u8) == 0x20u8 {
             hpack_decode_size_update(mut hp, src, mut at, list_size, mut updates)?
         } else if tag < 64u8 {
-            if scan.over {
-                hpack_grpc_skip_over_one(hp, src, mut at, tag)?
-                continue
-            }
             let name_idx: u64 = hpack_int(src, mut at, 15u8)?
             if name_idx == 0u64 {
                 let name_coded: bool = false
@@ -1815,14 +1861,14 @@ priv fn hpack_grpc_decode(mut hp: Hpack, src: [u8], max_fields: u64, max_list: u
                 if val_coded { hpack_huffman_into_bytes(src[vs..ve], mut huff_val)? }
                 let nv: [u8] = if name_coded { huff_name.view_of() } else { src[ns..ne] }
                 let vv: [u8] = if val_coded { huff_val.view_of() } else { src[vs..ve] }
-                hpack_grpc_scan_unindexed(mut scan, nv, vv, max_fields, max_list, mut list_size, hp, mut scratch)
+                hpack_grpc_scan_unindexed(mut scan, nv, vv, max_list, mut list_size, hp, mut scratch)
             } else if name_idx <= HPACK_STATIC_LEN {
                 let sname: str = hpack_static_name(name_idx - 1u64)
                 let val_coded: bool = false
                 let (vs, ve) = hpack_string_bounds(src, mut at, mut val_coded)?
                 if val_coded { hpack_huffman_into_bytes(src[vs..ve], mut huff_val)? }
                 let vv: [u8] = if val_coded { huff_val.view_of() } else { src[vs..ve] }
-                hpack_grpc_scan_unindexed(mut scan, sname, vv, max_fields, max_list, mut list_size, hp, mut scratch)
+                hpack_grpc_scan_unindexed(mut scan, sname, vv, max_list, mut list_size, hp, mut scratch)
             } else {
                 let row: u64 = name_idx - HPACK_STATIC_LEN
                 if row > hp.count { fail HpackError.Compression }
@@ -1832,12 +1878,12 @@ priv fn hpack_grpc_decode(mut hp: Hpack, src: [u8], max_fields: u64, max_list: u
                 if val_coded { hpack_huffman_into_bytes(src[vs..ve], mut huff_val)? }
                 let vv: [u8] = if val_coded { huff_val.view_of() } else { src[vs..ve] }
                 match hp.entries[idx] {
-                    .Some(entry) => hpack_grpc_scan_unindexed(mut scan, entry.field.name.view_of(), vv, max_fields, max_list, mut list_size, hp, mut scratch),
+                    .Some(entry) => hpack_grpc_scan_unindexed(mut scan, entry.field.name.view_of(), vv, max_list, mut list_size, hp, mut scratch),
                     .None => fail HpackError.Compression,
                 }
             }
         } else {
-            hpack_grpc_insert_literal(mut hp, src, mut at, max_fields, max_list, mut list_size, mut scan, mut scratch)?
+            hpack_grpc_insert_literal(mut hp, src, mut at, max_list, mut list_size, mut scan, mut scratch)?
         }
     }
     h2_grpc_scan_finish(move scan)

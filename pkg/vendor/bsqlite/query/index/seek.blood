@@ -209,7 +209,7 @@ priv fn seek_page_int_range(page: [u8], meta: u64, lo_v: i64, hi_v: i64) -> u64 
         let is_lt = false
         let is_gt = false
         if st >= 1 && st <= 9 && st != 7 {
-            let w = (0x0088_6432_10u64 >> (st.to_u64() << 2)) & 0xf
+            let w = serial_width_1b(st)
             if w > rem || (hlen == 2 && w != rem) { return pack_res(lo, hi, 4) }
             let vi = page_int_inline(page, start + hlen, st, w)
             is_lt = has_lo && (vi < lo_v || (vi == lo_v && !lo_inc))
@@ -637,16 +637,57 @@ fn IndexCursor.next(mut c: IndexCursor, mut p: Pager, lits: [u8]) -> Option<u64>
                 }
                 return .Some(at)
             }
-            if c.frames[top].bytes.cap() == 0 {
-                c.frames.truncate(top)
-            } else {
-                pop_frame_owned(mut c)?
-            }
+            c.pop_top(top)?
             continue
         }
         step_interior_child(mut c, mut p, top)?
     }
 }
+
+priv fn IndexCursor.pop_top(mut c: IndexCursor, top: u64) fails { Error } {
+    if c.frames[top].bytes.cap() == 0 {
+        c.frames.truncate(top)
+    } else {
+        pop_frame_owned(mut c)?
+    }
+}
+
+/// Steps a fresh reverse cursor to the next smaller entry index, mirroring
+/// `IndexCursor.next`. On the initial descent from the root (`frames.len() == 0`),
+/// enables `c.has_seek` so `descend_upper` positions at the plan's upper bound;
+/// callers must pass a fresh cursor opened with `seek = .None` (ignores
+/// `c.exhausted` and `c.seek_mode`).
+priv fn IndexCursor.prev(mut c: IndexCursor, mut p: Pager, plan: IndexPlan, lits: [u8]) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    loop {
+        if c.next_page is .Some(pgno) {
+            if c.frames.len() == 0 { c.has_seek = true }
+            descend_upper(mut c, mut p, pgno, plan, lits, c.has_seek)?
+        }
+        let n = c.frames.len()
+        if n == 0 { return .None }
+        let top: u64 = n - 1
+        if c.frames[top].child_next {
+            step_interior_child(mut c, mut p, top)?
+            continue
+        }
+        let at: u64 = c.frames[top].at
+        if at == 0 {
+            c.pop_top(top)?
+            continue
+        }
+        let idx: u64 = at - 1
+        if !c.borrowed && c.frames[top].bytes.len() == 0 {
+            ensure_owned_top(mut c, mut p, top)?
+        }
+        if c.has_seek { c.has_seek = false }
+        c.frames[top].at = idx
+        if c.frames[top].layout.kind == PAGE_INTERIOR_INDEX {
+            c.frames[top].child_next = true
+        }
+        return .Some(idx)
+    }
+}
+
 /// Decodes the top frame's entry `i`: on the borrowed frame when its record is
 /// local, otherwise on a copy with the overflow assembled. An in-range entry's
 /// primary locator is read into `target` when `slots` names one.
@@ -719,38 +760,13 @@ priv fn index_rowids_rev(mut p: Pager, plan: IndexPlan, lits: [u8], cap: u64, mu
     let c: IndexCursor = IndexCursor.open_borrowed(p, plan.root, .None)
     let slots: Vec<u64> = []
     let target: Vec<OwnedVal> = []
-    let seek = true
     while rowids.len() < cap {
-        if c.next_page is .Some(pgno) {
-            descend_upper(mut c, mut p, pgno, plan, lits, seek)?
-        }
-        let n = c.frames.len()
-        if n == 0 { break }
-        let top: u64 = n - 1
-        if c.frames[top].child_next {
-            step_interior_child(mut c, mut p, top)?
-            continue
-        }
-        let at: u64 = c.frames[top].at
-        if at > 0 {
-            let idx: u64 = at - 1
-            seek = false
-            c.frames[top].at = idx
-            if c.frames[top].layout.kind == PAGE_INTERIOR_INDEX {
-                c.frames[top].child_next = true
-            }
-            let (ord, rowid) = c.entry(mut p, idx, plan, lits, slots.view_of(), mut target)?
-            if ord is .Less { break }
-            if ord is .Greater { fail Error.Corrupt }
-            let .Some(id) = rowid else { fail Error.Corrupt }
-            rowids.push(id)
-            continue
-        }
-        if c.frames[top].bytes.cap() == 0 {
-            c.frames.truncate(top)
-        } else {
-            pop_frame_owned(mut c)?
-        }
+        let .Some(idx) = c.prev(mut p, plan, lits)? else { break }
+        let (ord, rowid) = c.entry(mut p, idx, plan, lits, slots.view_of(), mut target)?
+        if ord is .Less { break }
+        if ord is .Greater { fail .Corrupt }
+        let .Some(id) = rowid else { fail .Corrupt }
+        rowids.push(id)
     }
 }
 
@@ -789,30 +805,56 @@ priv fn scan_primary(mut p: Pager, q: Query, t: TableRef, mut acc: Acc, mut out:
     }
 }
 
-priv fn scan_clustered(mut p: Pager, q: Query, t: TableRef, plan: IndexPlan, mut acc: Acc, mut out: Output) -> Plan needs { std.sys.Fs } fails { Error } {
+priv fn clustered_cell_order(mut p: Pager, page: [u8], cell: IndexCell, plan: IndexPlan, lits: [u8], mut scratch: std.bytes.Bytes) -> Ordering needs { std.sys.Fs } fails { Error } {
+    let head: [u8] = page[cell.payload_off..(cell.payload_off + cell.local)]
+    if cell.local == cell.total {
+        return clustered_order(head, plan, lits)?
+    }
+    if cell.total > reachable_pages(p) * usable(p) { fail .Corrupt }
+    let cmp_cols: u64 = access_cols(plan.access)
+    if local_key_prefix_len(head, cell.total, cmp_cols)? is .Some(need) {
+        return clustered_order_prefix(head[0..need], cell.total, plan, lits)?
+    }
+    assemble_key_prefix(mut p, page, cell.payload_off, cell.total, cell.local, cmp_cols, mut scratch)?
+    clustered_order_prefix(scratch.view_of(), cell.total, plan, lits)?
+}
+
+priv fn scan_clustered_rev(mut p: Pager, q: Query, t: TableRef, plan: IndexPlan, cap: u64, mut acc: Acc, mut out: Output) -> Plan needs { std.sys.Fs } fails { Error } {
+    if has_second_phase(plan) { fail Error.Unsupported }
+    let lits: [u8] = q.lits.view_of()
+    let c: IndexCursor = IndexCursor.open(p, plan.root, .None)
+    let b: ScanBuffers = scan_buffers(p)
+    while acc.seen < cap && !acc.stopped {
+        let .Some(idx) = c.prev(mut p, plan, lits)? else { break }
+        let frame: IndexFrame = c.frames[c.frames.len() - 1]
+        let page: [u8] = frame.bytes.view_range(0, usable(p))
+        let cell: IndexCell = index_cell(page, frame.layout, idx)?
+        let ord: Ordering = clustered_cell_order(mut p, page, cell, plan, lits, mut c.scratch)?
+        if ord is .Less { break }
+        if ord is .Greater { fail Error.Corrupt }
+        let record: TableCell = TableCell { rowid: 0, payload_off: cell.payload_off, total: cell.total, local: cell.local }
+        emit_record(mut p, q, t, page, record, mut b.rec, mut b.bytes, mut acc, mut out)?
+    }
+    index_plan(plan)
+}
+
+priv fn scan_clustered(mut p: Pager, q: Query, t: TableRef, s: Schema, plan: IndexPlan, mut acc: Acc, mut out: Output) -> Plan needs { std.sys.Fs } fails { Error } {
+    let cap = std.u64.MAX
+    if trim_index_order(s, q, t, plan, std.u64.MAX) is .Some((limit, reverse)) {
+        if reverse { return scan_clustered_rev(mut p, q, t, plan, limit, mut acc, mut out)? }
+        cap = limit
+    }
     let lits: [u8] = q.lits.view_of()
     let eff = plan_for_phase(plan, 0)
     let c: IndexCursor = IndexCursor.open(p, plan.root, .Some(eff))
     let b: ScanBuffers = scan_buffers(p)
     let unique_eq = is_full_clustered_eq(plan)
-    while !acc.stopped {
+    while acc.seen < cap && !acc.stopped {
         let .Some(j) = c.next(mut p, lits)? else { break }
         let frame: IndexFrame = c.frames[c.frames.len() - 1]
         let page: [u8] = frame.bytes.view_range(0, usable(p))
         let cell: IndexCell = index_cell(page, frame.layout, j)?
-        let head: [u8] = page[cell.payload_off..(cell.payload_off + cell.local)]
-        let ord: Ordering = if cell.local == cell.total {
-            clustered_order(head, eff, lits)?
-        } else {
-            if cell.total > reachable_pages(p) * usable(p) { fail Error.Corrupt }
-            let cmp_cols: u64 = access_cols(eff.access)
-            if local_key_prefix_len(head, cell.total, cmp_cols)? is .Some(need) {
-                clustered_order_prefix(head[0..need], cell.total, eff, lits)?
-            } else {
-                assemble_key_prefix(mut p, page, cell.payload_off, cell.total, cell.local, cmp_cols, mut c.scratch)?
-                clustered_order_prefix(c.scratch.view_of(), cell.total, eff, lits)?
-            }
-        }
+        let ord: Ordering = clustered_cell_order(mut p, page, cell, eff, lits, mut c.scratch)?
         if ord is .Greater {
             if c.advance_phase(p, plan) {
                 eff = plan_for_phase_like(plan, 1)
@@ -875,12 +917,153 @@ priv fn primary_step(page: [u8], h: PageLayout, from: u64, to: u64, primary: Vec
     .Next(if lo == h.count { page_right_child(page, 0)? } else { be32(page, h.cell(page, lo)?)? })
 }
 
+@derive(Copy)
+priv struct PrimaryHit {
+    priv page: u32,
+    priv cell: TableCell,
+}
+
+/// Packs `(page, payload_off)` into one `u64` (`payload_off < usable(p) <= 65536`),
+/// identifying a resolved primary-tree cell independent of key size or collation.
+priv fn PrimaryHit.locator(h: PrimaryHit) -> u64 {
+    (h.page.to_u64() << 32) | h.cell.payload_off
+}
+
+@derive(Copy, Eq)
+priv enum TrimPhase {
+    Combined,
+    VerifyOnly,
+    EmitOnly,
+    Off,
+}
+
+/// Tracks resolved primary-tree locators for a trimmed `WITHOUT ROWID` secondary-index
+/// scan inside `acc.results.retained` / `MAX_RETAINED` (expects an empty `acc.results`).
+/// Uses a flat `Vec<u64>` charged from live `Vec.cap()` (8 bytes per slot, floored at
+/// `charged / 8` because the BIR VM returns `len()` from `Vec.cap()`) via
+/// `charge_tracked`, and checks uniqueness with zero-allocation in-place
+/// `std.slice.sort_unstable()` (pinned by `check_trim_unique_zero_alloc`). When holding both buffered
+/// rows and `locators` would exceed `MAX_RETAINED`, drops the buffered rows, finishes
+/// collecting and verifying the entire original `limit` prefix in `.VerifyOnly`, frees
+/// `locators`, and re-walks the prefix in `.EmitOnly` with full row headroom.
+priv struct TrimSeen {
+    priv locators: Vec<u64> = [],
+    priv limit: u64 = 0,
+    priv charged: u64 = 0,
+    priv base_retained: u64 = 0,
+    priv phase: TrimPhase = .Off,
+}
+
+priv fn trim_seen_new(trim: Option<u64>, base_retained: u64) -> TrimSeen {
+    if trim is .Some(lim) {
+        if lim > 1 {
+            return TrimSeen { limit: lim, base_retained, phase: .Combined }
+        }
+        return TrimSeen { limit: lim, base_retained, phase: .Off }
+    }
+    TrimSeen { base_retained, phase: .Off }
+}
+
+priv fn trim_seen_release(mut ts: TrimSeen, mut retained: u64) {
+    ts.locators = []
+    retained -= ts.charged
+    ts.charged = 0
+}
+
+priv fn trim_seen_drop_rows(mut ts: TrimSeen, mut acc: Acc) {
+    acc.results.rows = []
+    acc.results.peak = 0
+    acc.results.retained = ts.base_retained + ts.charged
+    acc.seen = 0
+    ts.phase = .VerifyOnly
+}
+
+priv fn trim_seen_check_unique(mut ts: TrimSeen, extra: Option<u64>) fails { Error } {
+    let n = ts.locators.len()
+    if n > 1 {
+        let sorted = ts.locators.slice_mut(0, n)
+        sorted.sort_unstable()
+        for i in 1..n {
+            if sorted[i] == sorted[i - 1] { fail .Corrupt }
+        }
+    }
+    if extra is .Some(loc) {
+        for prev in ts.locators {
+            if prev == loc { fail .Corrupt }
+        }
+    }
+}
+
+priv fn trim_seen_record(mut ts: TrimSeen, hit: PrimaryHit, mut acc: Acc) fails { Error } {
+    if ts.phase is .Off | .EmitOnly { return }
+    let loc = hit.locator()
+    let n = ts.locators.len()
+    let cur_cap = std.num.max(ts.locators.cap(), ts.charged / 8)
+    if n == cur_cap {
+        // `Vec.reserve` requests exact `target` from `cap == 0` and `max(target, cap * 2)`
+        // once allocated (`push_buf_grow_u8`), so charging `cur_cap * 2` matches the real
+        // allocation instead of under-checking non-power-of-two `ts.limit` (no `reserve_exact`).
+        let grow_cap = if cur_cap == 0 { std.num.min(ts.limit, 8u64) } else { cur_cap * 2 }
+        let peak = (cur_cap + grow_cap) * 8
+        let rows_ret = acc.results.retained - ts.charged
+        if peak > MAX_RETAINED - rows_ret {
+            if ts.phase is .Combined && rows_ret > ts.base_retained && peak <= MAX_RETAINED - ts.base_retained {
+                trim_seen_drop_rows(mut ts, mut acc)
+            } else {
+                trim_seen_check_unique(mut ts, .Some(loc))?
+                fail .ResourceLimit
+            }
+        }
+        ts.locators.reserve(grow_cap - n)
+        let actual_bytes = std.num.max(ts.locators.cap(), grow_cap) * 8
+        let delta = actual_bytes - ts.charged
+        if (try charge_tracked(mut acc.results.retained, mut ts.charged, delta)) is .Err(e) {
+            if ts.phase is .Combined && acc.results.retained - ts.charged > ts.base_retained {
+                trim_seen_drop_rows(mut ts, mut acc)
+                if (try charge_tracked(mut acc.results.retained, mut ts.charged, delta)) is .Ok(_) {
+                    ts.locators.push(loc)
+                    return
+                }
+            }
+            trim_seen_check_unique(mut ts, .Some(loc))?
+            fail e
+        }
+    }
+    ts.locators.push(loc)
+}
+
+priv fn trim_seen_emit(mut ts: TrimSeen, mut p: Pager, q: Query, t: TableRef, page: [u8], cell: TableCell,
+                       mut rec: Rec, mut bytes: std.bytes.Bytes, mut acc: Acc, mut out: Output) needs { std.sys.Fs } fails { Error } {
+    if ts.phase is .VerifyOnly { return }
+    if (try emit_record(mut p, q, t, page, cell, mut rec, mut bytes, mut acc, mut out)) is .Err(e) {
+        if e is .ResourceLimit && ts.phase is .Combined {
+            trim_seen_drop_rows(mut ts, mut acc)
+            return
+        }
+        fail e
+    }
+}
+
+priv fn trim_seen_finish_pass(mut ts: TrimSeen, hits: u64, emitted: u64, mut retained: u64) -> bool fails { Error } {
+    if ts.phase is .VerifyOnly {
+        trim_seen_check_unique(mut ts, .None)?
+        trim_seen_release(mut ts, mut retained)
+        ts.phase = .EmitOnly
+        return true
+    }
+    if ts.phase is .Combined {
+        trim_seen_check_unique(mut ts, .None)?
+    }
+    if hits == ts.limit && emitted < hits { fail .Corrupt }
+    false
+}
+
 // A primary b-tree has data on interior pages too. On equality use that
 // cell directly; otherwise follow the first greater divider's left child.
 // Interior descents stay on borrowed frames; the landing page, or a page
 // with an overflowing record, is copied into `b.page`.
-priv fn primary_hit(mut p: Pager, t: TableRef, primary: Vec<IndexKey>, target: Vec<OwnedVal>,
-               mut b: ScanBuffers) -> TableCell needs { std.sys.Fs } fails { Error } {
+priv fn primary_hit_at(mut p: Pager, t: TableRef, primary: Vec<IndexKey>, target: Vec<OwnedVal>,
+                  mut b: ScanBuffers) -> PrimaryHit needs { std.sys.Fs } fails { Error } {
     let pg: u32 = t.root
     let u: u64 = usable(p)
     for _ in 0..MAX_BTREE_DEPTH {
@@ -899,7 +1082,7 @@ priv fn primary_hit(mut p: Pager, t: TableRef, primary: Vec<IndexKey>, target: V
         let page: [u8] = b.page.view_range(0, u)
         loop {
             match step {
-                .Found(cell) => return cell
+                .Found(cell) => return PrimaryHit { page: pg, cell }
                 .Next(next) => {
                     pg = next
                     break
@@ -909,7 +1092,12 @@ priv fn primary_hit(mut p: Pager, t: TableRef, primary: Vec<IndexKey>, target: V
                     let cell: IndexCell = index_cell(page, h, mid)?
                     assemble_key_prefix(mut p, page, cell.payload_off, cell.total, cell.local, primary.len(), mut b.bytes)?
                     let ord: Ordering = primary_cmp(b.bytes.view_of(), primary, target, mut b.rec)?
-                    if ord is .Equal { return TableCell { rowid: 0, payload_off: cell.payload_off, total: cell.total, local: cell.local } }
+                    if ord is .Equal {
+                        return PrimaryHit {
+                            page: pg,
+                            cell: TableCell { rowid: 0, payload_off: cell.payload_off, total: cell.total, local: cell.local },
+                        }
+                    }
                     step = if ord is .Less { primary_step(page, h, mid + 1, hi, primary, target, mut b.rec)? }
                         else { primary_step(page, h, lo, mid, primary, target, mut b.rec)? }
                 }
@@ -917,6 +1105,11 @@ priv fn primary_hit(mut p: Pager, t: TableRef, primary: Vec<IndexKey>, target: V
         }
     }
     fail Error.Corrupt
+}
+
+priv fn primary_hit(mut p: Pager, t: TableRef, primary: Vec<IndexKey>, target: Vec<OwnedVal>,
+               mut b: ScanBuffers) -> TableCell needs { std.sys.Fs } fails { Error } {
+    primary_hit_at(mut p, t, primary, target, mut b)?.cell
 }
 
 priv fn index_locator(slots: [u64], payload: [u8], rec: Rec, mut target: Vec<OwnedVal>) fails { Error } {
@@ -929,10 +1122,38 @@ priv fn index_locator(slots: [u64], payload: [u8], rec: Rec, mut target: Vec<Own
     }
 }
 
+priv fn scan_primary_secondary_rev(mut p: Pager, q: Query, t: TableRef, plan: IndexPlan,
+                              primary: Vec<IndexKey>, slots: Vec<u64>, trim: Option<u64>,
+                              mut acc: Acc, mut out: Output) -> Plan needs { std.sys.Fs } fails { Error } {
+    if has_second_phase(plan) { fail Error.Unsupported }
+    let cap: u64 = trim ?? std.u64.MAX
+    let lits: [u8] = q.lits.view_of()
+    let b: ScanBuffers = scan_buffers(p)
+    let seen = trim_seen_new(trim, acc.results.retained)
+    defer { acc.results.retained -= seen.charged }
+    let target: Vec<OwnedVal> = []
+    loop {
+        let c: IndexCursor = IndexCursor.open_borrowed(p, plan.root, .None)
+        let hits = 0u64
+        while hits < cap && !acc.stopped {
+            let .Some(idx) = c.prev(mut p, plan, lits)? else { break }
+            let (ord, _) = c.entry(mut p, idx, plan, lits, slots.view_of(), mut target)?
+            if ord is .Less { break }
+            if ord is .Greater { fail .Corrupt }
+            hits += 1
+            let hit = primary_hit_at(mut p, t, primary, target, mut b)?
+            trim_seen_record(mut seen, hit, mut acc)?
+            trim_seen_emit(mut seen, mut p, q, t, b.page.view_range(0, usable(p)), hit.cell, mut b.rec, mut b.bytes, mut acc, mut out)?
+        }
+        if !trim_seen_finish_pass(mut seen, hits, acc.seen, mut acc.results.retained)? { break }
+    }
+    index_plan(plan)
+}
+
 priv fn scan_secondary(mut p: Pager, q: Query, t: TableRef, s: Schema, plan: IndexPlan, mut acc: Acc,
                   mut out: Output) -> Plan needs { std.sys.Fs } fails { Error } {
     if plan.tail is .Clustered {
-        return scan_clustered(mut p, q, t, plan, mut acc, mut out)?
+        return scan_clustered(mut p, q, t, s, plan, mut acc, mut out)?
     }
     let .Primary(i) = plan.tail else { fail Error.Corrupt }
     let ix: DbIndex = s.indexes[i]
@@ -941,24 +1162,45 @@ priv fn scan_secondary(mut p: Pager, q: Query, t: TableRef, s: Schema, plan: Ind
     if !k.ordered { fail Error.Unsupported }
     let primary = k.terms.clone()
     let slots = locator_slots(ix.layout.keys, primary)?
-    let target: Vec<OwnedVal> = []
-    let eff = plan_for_phase(plan, 0)
-    let c: IndexCursor = IndexCursor.open_borrowed(p, plan.root, .Some(eff))
-    let b: ScanBuffers = scan_buffers(p)
-    let lits: [u8] = q.lits.view_of()
-    while !acc.stopped {
-        let .Some(j) = c.next(mut p, lits)? else { break }
-        let (ord, _) = c.entry(mut p, j, eff, lits, slots.view_of(), mut target)?
-        if ord is .Greater {
-            if c.advance_phase(p, plan) {
-                eff = plan_for_phase_like(plan, 1)
-                continue
+    // Keep the planner's unbounded order proof (and reverse traversal direction)
+    // independent of the `MAX_INDEX_IDS` cap on early truncation and `seen` tracking.
+    let trim: Option<u64> = match trim_index_order(s, q, t, plan, std.u64.MAX) {
+        .Some((limit, reverse)) => {
+            let bounded: Option<u64> = if limit <= MAX_INDEX_IDS { .Some(limit) } else { .None }
+            if reverse {
+                return scan_primary_secondary_rev(mut p, q, t, plan, primary, slots, bounded, mut acc, mut out)?
             }
-            break
+            bounded
         }
-        if ord is .Less { fail Error.Corrupt }
-        let row = primary_hit(mut p, t, primary, target, mut b)?
-        emit_record(mut p, q, t, b.page.view_range(0, usable(p)), row, mut b.rec, mut b.bytes, mut acc, mut out)?
+        .None => .None,
+    }
+    let cap: u64 = trim ?? std.u64.MAX
+    let target: Vec<OwnedVal> = []
+    let b: ScanBuffers = scan_buffers(p)
+    let seen = trim_seen_new(trim, acc.results.retained)
+    defer { acc.results.retained -= seen.charged }
+    let lits: [u8] = q.lits.view_of()
+    loop {
+        let eff = plan_for_phase(plan, 0)
+        let c: IndexCursor = IndexCursor.open_borrowed(p, plan.root, .Some(eff))
+        let hits = 0u64
+        while hits < cap && !acc.stopped {
+            let .Some(j) = c.next(mut p, lits)? else { break }
+            let (ord, _) = c.entry(mut p, j, eff, lits, slots.view_of(), mut target)?
+            if ord is .Greater {
+                if c.advance_phase(p, plan) {
+                    eff = plan_for_phase_like(plan, 1)
+                    continue
+                }
+                break
+            }
+            if ord is .Less { fail .Corrupt }
+            hits += 1
+            let hit = primary_hit_at(mut p, t, primary, target, mut b)?
+            trim_seen_record(mut seen, hit, mut acc)?
+            trim_seen_emit(mut seen, mut p, q, t, b.page.view_range(0, usable(p)), hit.cell, mut b.rec, mut b.bytes, mut acc, mut out)?
+        }
+        if !trim_seen_finish_pass(mut seen, hits, acc.seen, mut acc.results.retained)? { break }
     }
     index_plan(plan)
 }

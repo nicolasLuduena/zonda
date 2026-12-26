@@ -116,55 +116,68 @@ priv fn emit_single_text_key(q: Query, row: RowView, mut buckets: Buckets) -> Op
     .None
 }
 
+@inline
+priv fn emit_agg_fast(q: Query, row: RowView, spec: AggArg, raw_row: bool,
+                      mut tmp: std.bytes.Bytes, mut state: AggState,
+                      mut aux: AggAux, mut retained: u64) -> bool fails { Error } {
+    let .Some(ae) = spec.arg else {
+        if spec.func is .Count {
+            state.count += 1
+            return true
+        }
+        return false
+    }
+    if !(spec.func is .Count | .Sum | .Avg | .Total) { return false }
+    let target: ExprId = gs_target(q, ae)
+    if raw_row && q.exprs[target.raw].kind is .Col(ci) && !is_rowid_col(row.table, ci) && ci.to_u64() < row.table.cols.len {
+        let col: ColSpec = row.table.cols[ci]
+        if col.slot >= 0 && col.slot.to_u64() < row.types.len && !(col.affinity is .Real) {
+            let slot: u64 = col.slot.to_u64()
+            let serial: u64 = row.types[slot]
+            let off: u64 = row.offsets[slot]
+            if serial == 0 && off <= row.payload.len { return true }
+            if serial_is_int(serial) {
+                let w: u64 = int_width(serial.to_u8())
+                if off <= row.payload.len && w <= row.payload.len - off {
+                    if spec.func is .Count {
+                        state.count += 1
+                        return true
+                    }
+                    if exact_term(mut state, page_int(row.payload, off, serial.to_u8())) {
+                        state.count += 1
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    let v: Val = eval_leaf(q, row, target, mut tmp)?
+    if v is .Null { return true }
+    if spec.func is .Count {
+        state.count += 1
+        return true
+    }
+    if v is .Int(iv) && exact_term(mut state, iv) {
+        state.count += 1
+        return true
+    }
+    let _ = add_agg(spec, v, .Null, row.buf(q, tmp), .Binary, mut state, mut aux, mut retained)?
+    true
+}
+
 priv fn emit_group_aggs(q: Query, row: RowView, gi: u64, grouped: bool, raw_row: bool,
                         mut tmp: std.bytes.Bytes, mut buckets: Buckets, mut sample: bool) fails { Error } {
     let n_aggs: u64 = q.agg_args.len()
     let base: u64 = gi * n_aggs
     for i in 0..n_aggs {
         let spec: AggArg = q.agg_args[i]
-        if grouped && spec.filter is .None && spec.separator is .None && !spec.distinct {
-            if spec.arg is .None {
-                if spec.func is .Count {
-                    buckets.aggs[base + i].count += 1
-                    continue
-                }
-            } else if spec.arg is .Some(ae) && (spec.func is .Count | .Sum | .Avg | .Total) {
-                let target: ExprId = gs_target(q, ae)
-                if raw_row && q.exprs[target.raw].kind is .Col(ci) && !is_rowid_col(row.table, ci) && ci.to_u64() < row.table.cols.len {
-                    let col: ColSpec = row.table.cols[ci]
-                    if col.slot >= 0 && col.slot.to_u64() < row.types.len && !(col.affinity is .Real) {
-                        let slot: u64 = col.slot.to_u64()
-                        let serial: u64 = row.types[slot]
-                        let off: u64 = row.offsets[slot]
-                        if serial == 0 && off <= row.payload.len { continue }
-                        if serial_is_int(serial) {
-                            let w: u64 = int_width(serial.to_u8())
-                            if off <= row.payload.len && w <= row.payload.len - off {
-                                if spec.func is .Count {
-                                    buckets.aggs[base + i].count += 1
-                                    continue
-                                }
-                                if exact_term(mut buckets.aggs[base + i], page_int(row.payload, off, serial.to_u8())) {
-                                    buckets.aggs[base + i].count += 1
-                                    continue
-                                }
-                            }
-                        }
-                    }
-                }
-                let v: Val = eval_leaf(q, row, target, mut tmp)?
-                if v is .Null { continue }
-                if spec.func is .Count {
-                    buckets.aggs[base + i].count += 1
-                    continue
-                }
-                if v is .Int(iv) && exact_term(mut buckets.aggs[base + i], iv) {
-                    buckets.aggs[base + i].count += 1
-                    continue
-                }
-                let _ = add_agg(spec, v, Val.Null, row.buf(q, tmp), .Binary, mut buckets.aggs[base + i], mut buckets.aux, mut buckets.retained)?
-                continue
+        if spec.filter is .None && spec.separator is .None && !spec.distinct {
+            let handled: bool = if grouped {
+                emit_agg_fast(q, row, spec, raw_row, mut tmp, mut buckets.aggs[base + i], mut buckets.aux, mut buckets.retained)?
+            } else {
+                emit_agg_fast(q, row, spec, raw_row, mut tmp, mut buckets.groups[0].aggs[i], mut buckets.aux, mut buckets.retained)?
             }
+            if handled { continue }
         }
         if spec.filter is .Some(e) && !(predicate(q, row, e, mut tmp)? is .True) { continue }
         let sep: Val = if spec.separator is .Some(e) { eval_expr(q, row, e, mut tmp)? } else { Val.Null }

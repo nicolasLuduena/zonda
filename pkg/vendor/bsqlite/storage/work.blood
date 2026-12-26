@@ -490,7 +490,7 @@ priv fn ws_open_role(w: Workspace, role: ScratchRole) -> PrivateFile needs { std
 priv fn ws_unlink(name: str, id: std.sys.FileId) needs { std.sys.Fs } fails { Error } {
     let .Some(st) = regular_stat(name)? else { fail Error.Io }
     if st.file_id() != .Some(id) { fail Error.Io }
-    try { std.sys.Fs.remove(name)? } catch { _ => fail Error.Io }
+    try { std.sys.Fs.remove(name)? } catch { e => fail io_to_err(e) }
 }
 
 priv fn ws_unlinked(dir: str, leaf: str) -> PrivateFile needs { std.sys.Fs } fails { Error } {
@@ -498,14 +498,14 @@ priv fn ws_unlinked(dir: str, leaf: str) -> PrivateFile needs { std.sys.Fs } fai
     for attempt in 0..64 {
         let name = std.os.temp_name(dir, leaf, pid, seed.wrapping_add(attempt))
         let wfd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(name), .CreateNew, WS_SCRATCH_MODE)? } catch {
-            std.sys.IoError { kind, .. } => {
-                if kind is .Exists { continue }
-                fail Error.Io
+            e => {
+                if e.kind is .Exists { continue }
+                fail io_to_err(e)
             }
         }
         errdefer std.sys.close_quiet(move wfd)
         let created: std.sys.Stat = try {
-            verify_locked_path(name, wfd)?
+            verify_locked_path(name, wfd, .AllowAliases)?
         } catch {
             e => {
                 let made = try { std.sys.Fs.stat_fd(wfd)? } catch { _ => fail e }
@@ -515,10 +515,10 @@ priv fn ws_unlinked(dir: str, leaf: str) -> PrivateFile needs { std.sys.Fs } fai
         }
         let .Some(id) = created.file_id() else { fail Error.Io }
         let rfd = try { std.sys.Fs.open(name, .Read)? } catch {
-            _ => { ws_unlink(name, id)?; fail Error.Io }
+            e => { ws_unlink(name, id)?; fail io_to_err(e) }
         }
         errdefer std.sys.close_quiet(move rfd)
-        let reader = try { verify_locked_path(name, rfd)? } catch {
+        let reader = try { verify_locked_path(name, rfd, .AllowAliases)? } catch {
             e => { ws_unlink(name, id)?; fail e }
         }
         if !same_regular_file(created, reader) {
@@ -537,7 +537,7 @@ priv fn ws_read(file: PrivateFile, at: u64, len: u64, mut dst: std.bytes.Bytes) 
         try read_exact(fd, at, len, mut dst)
     }) {
         .Ok(_) => ()
-        .Err(_) => fail Error.Io
+        .Err(e) => if e is .Full { fail .Full } else { fail .Io }
     }
 }
 
@@ -547,7 +547,7 @@ priv fn ws_write(file: PrivateFile, at: u64, src: [u8]) needs { std.sys.Fs } fai
         try write_exact(fd, at, src)
     }) {
         .Ok(_) => ()
-        .Err(_) => fail Error.Io
+        .Err(e) => if e is .Full { fail .Full } else { fail .Io }
     }
 }
 

@@ -265,8 +265,9 @@ fn draw_rows(s: Rows, mut v: ui.View<Outer>) {
     let target: f32 = if s.on { 100.0 } else { 10.0 }
     v.col("root", ui.Box {}) { mut v =>
         // Nothing the stamp knows about changes while the number moves.
-        v.memo("held", if s.on { 1 } else { 0 }) { mut v =>
+        if v.begin_memo("held", if s.on { 1 } else { 0 }) is .Some(g) {
             v.spacer("a", .Fixed(v.spring("w", target, ui.motion.SWIFT)), .Fixed(10.0))
+            v.end_memo(move g)
         }
         v.scope("child", { move n: u64 => Outer.In { n } }) { mut v =>
             v.spacer("b", .Fixed(v.spring("w", target * 2.0, ui.motion.SWIFT)), .Fixed(10.0))
@@ -516,7 +517,7 @@ fn slide_past_pointer(from: Hot) {
         assert w.slab.shown.presented[2].x == w.slab.laid.target[2].x
         if w.slab.shown.style[2].opacity == 0.5 { hot += 1 }
     }
-    assert leaves || hot > 3 && hot < 89
+    if leaves { assert hot == 0 && w.eph.hover.is_none() } else { assert hot > 3 && hot < 89 }
     assert w.slab.laid.target[2].x == WIDE
 }
 
@@ -777,7 +778,7 @@ test "looking for who answers a drag neither moves a spring nor makes one" {
     let s = Knob {}
     let sh = ui.FakeShell {}
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_glow)
-    let steps: [(u64, ui.Input)] = [(10, .Down { x: 5.0, y: 35.0 }), (20, .Move { x: 5.0, y: 5.0 }), (36, .Move { x: 5.0, y: 35.0 })]
+    let steps: [(u64, ui.Input)] = [(5, .Move { x: 5.0, y: 35.0 }), (10, .Down { x: 5.0, y: 35.0 }), (20, .Move { x: 5.0, y: 5.0 }), (36, .Move { x: 5.0, y: 35.0 })]
     for (t, ev) in steps {
         w.input_with(mut s, .Tick { now_ns: t * MS }, draw_glow, update_knob)
         w.input_with(mut s, ev, draw_glow, update_knob)
@@ -821,6 +822,33 @@ test "arrow keys move the caret while something slides" {
     assert caret.at == 4
 }
 
+test "resume_morph resets touch pointer to Away so a later Move hovers" {
+    let (w, s) = (opened(), Hot {})
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_hot)
+    w.input_serial_with(mut s, .Down { x: 10.0, y: 10.0 }, 5u64, draw_hot, update_hot)
+    assert w.eph.pointer is .Touches { .. }
+    w.resume_morph([])
+    assert w.eph.pointer is .Away
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_hot)
+    w.input_with(mut s, .Move { x: 10.0, y: 10.0 }, draw_hot, update_hot)
+    assert w.eph.pointer is .Hovers && !w.eph.hover.is_none()
+}
+
+test "touch Move does not set control hover in input_begin" {
+    let (w, s) = (opened(), Hot {})
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_hot)
+    w.input_with(mut s, .Move { x: 10.0, y: 10.0 }, draw_hot, update_hot)
+    assert w.eph.pointer is .Hovers && !w.eph.hover.is_none()
+    let (wt, st) = (opened(), Hot {})
+    let sht = ui.FakeShell {}
+    let _ = wt.step_with(st, mut sht, ui.OutlineText {}, draw_hot)
+    wt.input_with(mut st, .Down { x: 10.0, y: 10.0 }, draw_hot, update_hot)
+    wt.input_with(mut st, .Move { x: 10.0, y: 10.0 }, draw_hot, update_hot)
+    assert wt.eph.pointer is .Touches { .. } && wt.eph.hover.is_none()
+}
+
 /// How far the bar has come after five frames, dragging the knob on each of them or not.
 fn bar_after_five(drag: bool) -> f32 {
     let w = ui.Scene.open<Turn>(16, 500.0, 100.0)
@@ -845,4 +873,197 @@ test "dragging something else mid-slide neither loses the spring nor nudges it" 
     let still = bar_after_five(false)
     assert still > 0.0 && still < 100.0
     assert bar_after_five(true) == still
+}
+
+namespace ui.engine
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_spring_book_zero_alloc(mut book: SpringBook, mut fresh_book: SpringBook) {
+    // Dirty every field cleared by undo (at draw 0) and begin before asserting defaults.
+    fresh_book.scope_depth = 2
+    fresh_book.rollback.push(SpringRollback {
+        idx: 0
+        track: ui.motion.Track.rest(1.0)
+        before: .None
+        seen: 0
+    })
+    fresh_book.undo()
+    assert fresh_book.draw == 0
+    assert fresh_book.scope_depth == 0
+    assert fresh_book.rollback.is_empty()
+
+    fresh_book.draw = std.u64.MAX
+    fresh_book.next = 3
+    fresh_book.scope_depth = 2
+    fresh_book.rollback.push(SpringRollback {
+        idx: 0
+        track: ui.motion.Track.rest(2.0)
+        before: .None
+        seen: 0
+    })
+    fresh_book.begin()
+    assert fresh_book.draw == 0
+    assert fresh_book.next == 0
+    assert fresh_book.scope_depth == 0
+    assert fresh_book.rollback.is_empty()
+
+    fresh_book.rollback.push(SpringRollback {
+        idx: 0
+        track: ui.motion.Track.rest(3.0)
+        before: .None
+        seen: 0
+    })
+    fresh_book.leave_scope()
+    assert fresh_book.scope_depth == 0
+    assert fresh_book.rollback.is_empty()
+
+    let first = ui.key("first")
+    let second = ui.key("second")
+    let third = ui.key("third")
+    let token = ui.motion.SETTLE
+
+    // Exercise file-local SpringBook.find miss branch via SpringBook.at into reserved storage.
+    book.begin()
+    assert book.draw == 1
+    assert book.at(first, 0.0, token, 0) == 0.0
+    assert book.at(second, 10.0, token, 0) == 10.0
+    assert book.at(third, 20.0, token, 0) == 20.0
+    assert book.items.len() == 3
+    book.commit(0)
+    assert book.draw == 2
+    assert !book.moving
+    assert !book.slides()
+    assert !book.show()
+    assert !book.slides()
+
+    // Exercise SpringBook.find fast-path cursor hit (first) and linear-scan hits (third, first).
+    assert book.at(first, 100.0, token, 0) == 0.0
+    assert book.next == 1
+    assert book.at(third, 20.0, token, 0) == 20.0
+    assert book.next == 3
+    assert book.at(first, 999.0, token, 0) == 0.0
+    assert book.items[0].track.target() == 100.0
+    book.commit(0)
+    assert book.draw == 3
+    assert book.items.len() == 2
+    assert book.moving
+    assert !book.moved
+
+    let base_ns: u64 = 10_000_000_000
+    let end_before = book.items[0].track.end_ns()
+    assert end_before > 0
+    book.rebase(base_ns)
+    assert book.items[0].track.end_ns() == end_before + base_ns
+    assert book.items[0].track.is_active(base_ns + 50_000_000)
+    assert book.items[1].track.end_ns() == 0
+    book.rebase(base_ns * 2)
+    assert book.items[0].track.end_ns() == end_before + base_ns
+
+    // Nested scopes: rollback_scope restores only the inner scope, then leave_scope retains
+    // rollback entries until the outer scope unwinds or closes.
+    let mid_ns = base_ns + 50_000_000
+    let outer = book.enter_scope()
+    assert outer.len == 2
+    assert outer.next == 0
+    assert outer.rb_len == 0
+    let mid_first = book.at(first, 50.0, token, mid_ns)
+    assert mid_first > 0.0
+    assert mid_first < 100.0
+    assert book.rollback.len() == 1
+
+    let inner = book.enter_scope()
+    assert inner.len == 2
+    assert inner.next == 1
+    assert inner.rb_len == 1
+    assert book.at(third, 80.0, token, mid_ns) == 20.0
+    assert book.at(second, 40.0, token, mid_ns) == 40.0
+    assert book.items.len() == 3
+    assert book.rollback.len() == 2
+    book.rollback_scope(inner)
+    assert book.scope_depth == 1
+    assert book.items.len() == 2
+    assert book.rollback.len() == 1
+    assert book.next == 1
+    assert book.items[0].track.target() == 50.0
+    assert book.items[1].track.target() == 20.0
+    assert book.items[1].seen == 2
+
+    let kept_inner = book.enter_scope()
+    assert kept_inner.len == 2
+    assert kept_inner.next == 1
+    assert kept_inner.rb_len == 1
+    assert book.at(third, 60.0, token, mid_ns) == 20.0
+    book.leave_scope()
+    assert book.scope_depth == 1
+    assert book.rollback.len() == 2
+
+    book.rollback_scope(outer)
+    assert book.scope_depth == 0
+    assert book.rollback.is_empty()
+    assert book.next == 0
+    assert book.items.len() == 2
+    assert book.items[0].track.target() == 100.0
+    assert book.items[1].track.target() == 20.0
+
+    let closing = book.enter_scope()
+    assert closing.len == 2
+    assert closing.next == 0
+    assert closing.rb_len == 0
+    assert book.at(first, 75.0, token, mid_ns) == mid_first
+    assert book.rollback.len() == 1
+    book.leave_scope()
+    assert book.scope_depth == 0
+    assert book.rollback.is_empty()
+
+    let undone_scope = book.enter_scope()
+    assert undone_scope.len == 2
+    assert undone_scope.next == 1
+    assert undone_scope.rb_len == 0
+    assert book.at(third, 90.0, token, mid_ns) == 20.0
+    assert book.at(second, 33.0, token, mid_ns) == 33.0
+    assert book.scope_depth == 1
+    assert book.rollback.len() == 1
+    assert book.next == 3
+    book.undo()
+    assert book.draw == 4
+    assert book.next == 0
+    assert book.scope_depth == 0
+    assert book.rollback.is_empty()
+    assert book.items.len() == 2
+    assert book.items[0].track.target() == 100.0
+    assert book.items[1].track.target() == 20.0
+
+    let settle_ns = base_ns + 10_000_000_000
+    assert book.at(first, 100.0, token, settle_ns) == 100.0
+    assert book.at(third, 20.0, token, settle_ns) == 20.0
+    book.commit(settle_ns)
+    assert book.draw == 5
+    assert !book.moving
+    assert book.moved
+    assert book.slides()
+    assert book.show()
+    assert !book.moved
+    assert book.slid
+    assert book.slides()
+    assert !book.show()
+    assert !book.slides()
+
+    // A snapped retarget still marks moved on commit without leaving moving set.
+    book.pref = .Instant
+    assert book.at(third, 55.0, token, settle_ns) == 55.0
+    book.commit(settle_ns)
+    assert book.items.len() == 1
+    assert !book.moving
+    assert book.moved
+    assert book.show()
+    assert book.slides()
+}
+
+test "spring book operations perform zero heap allocations" {
+    let book = SpringBook {}
+    book.items.reserve(8)
+    book.rollback.reserve(8)
+    let fresh_book = SpringBook {}
+    fresh_book.rollback.reserve(2)
+    exercise_spring_book_zero_alloc(mut book, mut fresh_book)
 }

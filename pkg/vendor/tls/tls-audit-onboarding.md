@@ -25,7 +25,7 @@ effects, checked error propagation, and an LLVM release backend.
 ### 1.1 Memory Safety Without Garbage Collection
 
 - **Single ownership and no hidden refcounts:** Values have one owner and are freed
-  deterministically at scope exit. Containers (`buf<T>`, `Vec<T>`, `Map<K, V>`, `str`,
+  deterministically after their last use, which can be before scope exit. Containers (`buf<T>`, `Vec<T>`, `Map<K, V>`, `str`,
   `std.bytes.Bytes`) carry no garbage collector, no implicit reference counting, and no
   copy-on-write. Atomic reference counts appear only in `Shared<T>` and `Channel<T>`/`Sink<T>`; recursive enum
   variant cells are headerless and uniquely owned (deep-copied on `.clone()`, with no reference

@@ -190,20 +190,28 @@ priv fn host_cache_prewarm_one(cache: HostCache, mut seen: std.SecureMap<str, ()
     host_cache_store(cache, host, addrs, seq, std.sys.Clock.now(), false)
 }
 
-/// Looks up stale hosts in the background until [[HostCache.close]], so callers get the old
-/// addresses at once instead of waiting. Returns immediately when the cache is closed, when its
-/// config stores nothing, or when another refresher is running.
+/// Looks up stale hosts in the background until [[HostCache.close]] or until the calling task's
+/// scope is cancelled, so callers get the old addresses at once instead of waiting. Returns
+/// immediately when the cache is closed, when its config stores nothing, when another refresher is
+/// running, or when the calling scope is already cancelled.
 ///
 /// It blocks while it waits for work, so `fork` it under a concurrent `std.tasks.Tasks` layer such
 /// as `std.tasks.PoolTasks`; a layer that runs `fork` inline never gets past it. Fork it outside the
 /// `http.HostLookup.FromCache` scope (see [[HostCache]]), with `defer cache.close()` in the same
-/// `scope` so that every exit path stops it before the join, as for [[WorkerPool.run]].
+/// `scope` so that every exit path stops it before the join, as for [[WorkerPool.run]]. Keep that
+/// `defer cache.close()` because under VM fibers `std.tasks.scope_cancelled()` is always `false`, so
+/// a cancelled refresher that is not closed still finishes already-queued items before stopping.
+///
+/// Cancellation on a native thread finishes any lookup already in flight, starts none of the hosts
+/// still buffered in the queue, leaves the cache open, and gives all queued claims back to callers.
+/// A later caller for a stale host then refreshes it itself.
 ///
 /// Hosts are looked up one at a time and up to 256 more wait in a queue. When the queue is full a
 /// stale answer is still served at once but its refresh is not queued, and the next caller for that
 /// host tries again. A failed refresh leaves the old answer in place, and the next caller inside the
 /// stale window queues another.
 pub fn HostCache.run_refresher(cache: HostCache) needs { http.HostLookup, std.sys.Clock } {
+    if std.tasks.scope_cancelled() { return }
     let guard: HostCache = cache.share()
     defer guard.release()
     if !host_cache_claim_refresher(guard) { return }
@@ -401,17 +409,18 @@ priv fn host_cache_lookup(cache: HostCache, host: str, seq: u64, claimed: bool) 
 /// claim up on return.
 priv fn host_cache_serve_refreshes(cache: HostCache) needs { http.HostLookup, std.sys.Clock } {
     defer host_cache_end_refresher(cache)
-    loop {
+    // A cancelled refresher finishes any lookup already in flight and starts none still queued.
+    while !std.tasks.scope_cancelled() {
         let next: Option<RefreshItem> = host_cache_next_refresh(cache)
         let .Some(item) = move next else { break }
         if !host_cache_refresh_queued(cache, item) { break }
     }
 }
 
-/// Refreshes one queued host. Returns `false`, without a lookup, if the cache closed after `item`
-/// left the queue; returns `true`, without a lookup, if `item`'s host was evicted or claimed by a
-/// newer lookup. A failure stores nothing: the old answer stays until its stale window closes, and
-/// from then on callers see the error themselves.
+/// Refreshes one queued host. Returns `false`, without a lookup, if the cache closed or the calling
+/// scope was cancelled after `item` left the queue; returns `true`, without a lookup, if `item`'s
+/// host was evicted or claimed by a newer lookup. A failure stores nothing: the old answer stays
+/// until its stale window closes, and from then on callers see the error themselves.
 priv fn host_cache_refresh_queued(cache: HostCache, item: RefreshItem) -> bool needs { http.HostLookup, std.sys.Clock } {
     match host_cache_begin_refresh(cache, item) {
         .Stop => return false,
@@ -480,7 +489,8 @@ priv fn host_cache_end_refresher(cache: HostCache) {
     })
 }
 
-/// The next queued host, waiting for one; `None` once the cache is closed or if it has no queue.
+/// The next queued host, waiting for one; `None` once the cache is closed, when the queue is empty
+/// and the calling scope is cancelled, or if it has no queue.
 priv fn host_cache_next_refresh(cache: HostCache) -> Option<RefreshItem> {
     std.sync.Shared.with<HostCacheInner, Option<RefreshItem>>(cache.inner, |inn: HostCacheInner| -> Option<RefreshItem> {
         match inn.refresh_ch {
@@ -604,11 +614,11 @@ priv fn host_inner_unclaim(inn: HostCacheInner, host: str, token: u64) {
 @derive(Copy, std.Eq)
 priv enum RefreshStart { Run, Skip, Stop }
 
-/// Whether `item` may still be looked up. Receiving it and [[HostCache.close]] can overlap, so a
-/// cache that has closed since takes the claim back here.
+/// Whether `item` may still be looked up. Receiving it can overlap with [[HostCache.close]] or scope
+/// cancellation, so if either happened in between the claim is returned here.
 priv fn host_inner_begin_refresh(inn: HostCacheInner, item: RefreshItem) -> RefreshStart {
     std.sync.Mutex.with<HostCacheState, RefreshStart>(inn.state, |mut st: HostCacheState| -> RefreshStart {
-        if st.closed {
+        if st.closed || std.tasks.scope_cancelled() {
             host_state_unclaim(mut st, item.host, item.token)
             return RefreshStart.Stop
         }
@@ -635,9 +645,15 @@ priv fn host_inner_claim_refresher(inn: HostCacheInner) -> bool {
     })
 }
 
+/// A cancelled refresher leaves an open cache behind, so what is still queued gives its claims back
+/// here. From then on callers refresh stale hosts themselves.
 priv fn host_inner_end_refresher(inn: HostCacheInner) {
     std.sync.Mutex.with<HostCacheState, ()>(inn.state, |mut st: HostCacheState| {
         st.refresher_active = false
+        match inn.refresh_ch {
+            .Some(ch) => host_state_drain_queue(mut st, ch),
+            .None => (),
+        }
     })
 }
 
@@ -655,6 +671,11 @@ priv fn host_inner_close(inn: HostCacheInner) {
 
 priv fn host_state_close_queue(mut st: HostCacheState, ch: std.sync.Channel<RefreshItem>) {
     ch.close()
+    host_state_drain_queue(mut st, ch)
+}
+
+/// Drops every queued refresh and gives its claim back.
+priv fn host_state_drain_queue(mut st: HostCacheState, ch: std.sync.Channel<RefreshItem>) {
     loop {
         match ch.try_recv() {
             .Ok(item) => host_state_unclaim(mut st, item.host, item.token),

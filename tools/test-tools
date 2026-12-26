@@ -1008,6 +1008,7 @@ ci_refuses "9l: ci-test refuses a name in its lists whose package is gone, whate
 # 10: warm-store
 umask 022
 mkdir "$TMP/warm"; R=$(readlink -f "$TMP/warm"); mkdir -p "$R/bin" "$R/main/tools" "$R/main/pkg"
+export ZONDA_BLOOD_CACHE=$R/cache; S=$R/cache/stores  # the store of a workspace is at its path in $S
 # Without `--reflink`, so that it works on any file system; $R/during runs while the store is copied.
 cat > "$R/bin/cp" <<EOF
 #!/bin/bash
@@ -1025,26 +1026,27 @@ wgit() { git -c user.name=t -c user.email=t@example.invalid -C "$R/$1" "${@:2}" 
 git init -q -b main "$R/main"
 cp "$BLOOD" "$R/main/tools/blood"; cp "$WARM_STORE" "$R/main/tools/warm-store"
 cp "$(dirname "$0")/fetch-toolchain" "$R/main/tools/fetch-toolchain"
-echo .blood/ > "$R/main/.gitignore"; echo x > "$R/main/pkg/x"
+echo x > "$R/main/pkg/x"
 wgit main add -A; wgit main commit -m one
 wgit main worktree add --detach "$R/far"; wgit main worktree add --detach "$R/near"
 echo a > "$R/far/a"; echo b > "$R/far/b"; wgit far add -A; wgit far commit -m far
 echo a > "$R/near/a"; wgit near add -A; wgit near commit -m near
-stock() { mkdir -p "$R/$1/.blood/store-main"/{k2-objects,k2-verdicts,test-runs}; echo "${1%%/*}" > "$R/$1/.blood/store-main/k2-objects/whose"; }
+stock() { mkdir -p "$S$R/$1/.blood"/{k2-objects,k2-verdicts,test-runs}; echo "${1%%/*}" > "$S$R/$1/.blood/k2-objects/whose"; }
 # A store that changed in the last two seconds isn't at rest.
 rest() { sleep 2.1; }
 n=0
 # Case $1: a new checkout, in folder $3 if given, ends up with the store of $2, or with none.
 warm() {
     local w=${3:-$R}/new$((n += 1)) rc=0 got
+    local store=$S$w/.blood
     wgit main worktree add --detach "$w"
     env ${HOOK:+"GIT_DIR=$HOOK"} PATH="$R/bin:$PATH" timeout 20 "$WARM_STORE" "$w" >/dev/null 2>&1 || rc=$?
-    got=$(cat "$w/.blood/store-main/k2-objects/whose" 2>/dev/null || echo none)
-    if [ -d "$w/.blood" ] && [ -z "$(ls -A "$w/.blood")" ]; then got="an empty one"; fi
-    if [ -d "$w/.blood/store-main/k2-verdicts" ] || [ -d "$w/.blood/store-main/test-runs" ]; then got+=" with its results"; fi
-    if compgen -G "$R/main/.git/worktrees/$(basename "$w")/warm-store.*" >/dev/null; then got+=" and leftovers"; fi
+    got=$(cat "$store/k2-objects/whose" 2>/dev/null || echo none)
+    if [ -d "$store" ] && [ -z "$(ls -A "$store")" ]; then got="an empty one"; fi
+    if [ -d "$store/k2-verdicts" ] || [ -d "$store/test-runs" ]; then got+=" with its results"; fi
+    if compgen -G "$S$w/warm-store.*" >/dev/null; then got+=" and leftovers"; fi
     if [ "$rc" = 0 ] && [ "$got" = "$2" ]; then pass "$1"; else fail "$1" "rc=$rc, got $got, wanted $2"; fi
-    chmod -R u+rwX "$w" "$R/main/.git/worktrees"; wgit main worktree remove --force "$w"
+    wgit main worktree remove --force "$w"
 }
 # A stand-in for a Blood command that works in checkout $1, as $busy.
 # Bash, because on Ubuntu `sleep` is one of many commands in a single program that goes by its file's name.
@@ -1060,7 +1062,7 @@ work_in() {
 stop_work() { kill "$busy" 2>/dev/null || true; wait "$busy" 2>/dev/null || true; }
 
 stock far; stock near; stock near/pkg
-echo x > "$R/near/.blood/store-main/test-runs/x"; chmod 555 "$R/near/.blood/store-main/test-runs"
+echo x > "$S$R/near/.blood/test-runs/x"; chmod 555 "$S$R/near/.blood/test-runs"
 rest
 warm "10a: warm-store takes over the store of the nearest commit, without its test results" near
 work_in near
@@ -1086,39 +1088,51 @@ warm "10h: and none where the file system can't share the blocks" none
 rm "$R/no-reflink"; touch "$R/no-find"
 warm "10i: and none when it can't tell whether the store changed" none
 rm "$R/no-find"
-echo "for w in '$R'/new*; do mkdir \"\$w/.blood\"; done" > "$R/during"
+echo "for w in '$S$R'/new*; do mkdir \"\$w/.blood\"; done" > "$R/during"
 warm "10j: and an empty store that another command made meanwhile stays empty" "an empty one"
 rm "$R/during"
 SHM=$(mktemp -d /dev/shm/zonda-test-tools.XXXXXX 2>/dev/null) || SHM=
 if [ -n "$SHM" ] && [ "$(stat -c %d "$SHM")" != "$(stat -c %d "$R")" ]; then
-    warm "10k: and none in a checkout on another file system" none "$SHM"
+    warm "10k: and a checkout on another file system gets one too" near "$SHM"
 else
     echo "SKIP: 10k: no second file system to write to"
 fi
 
 # With the real tools/blood, in front of a toolchain that only notes that it ran.
 T=$R/cache/$(sed -n 's/^T=$C\///p' "$BLOOD"); mkdir -p "$T/release" "$T/bin"
-printf '#!/bin/bash\ntouch "%s/built"\n' "$R" > "$T/release/blood"
+printf '#!/bin/bash\necho "$BLOOD_DB" > "%s/built"\n' "$R" > "$T/release/blood"
 cp "$T/release/blood" "$T/bin/clang"; cp "$T/bin/clang" "$T/bin/lld"; cp "$T/bin/clang" "$T/bin/ld.lld"
 chmod +x "$T"/*/*
 wgit main worktree add --detach "$R/stop"
-first_build() ( cd "$R/stop/pkg" && PATH=$R/bin:$PATH ZONDA_BLOOD_CACHE=$R/cache timeout 20 setsid -w ../tools/blood build >/dev/null 2>&1 )
+first_build() ( cd "$R/stop/pkg" && PATH=$R/bin:$PATH timeout 20 setsid -w ../tools/blood build >/dev/null 2>&1 )
 echo 'kill -INT 0; sleep 1' > "$R/during"
 rc=0; first_build || rc=$?
-if [ "$rc" = 130 ] && [ ! -e "$R/built" ] && [ ! -e "$R/stop/pkg/.blood" ] \
-    && ! compgen -G "$R/main/.git/worktrees/stop/warm-store.*" >/dev/null; then
+if [ "$rc" = 130 ] && [ ! -e "$R/built" ] && [ ! -e "$S$R/stop/pkg/.blood" ] \
+    && ! compgen -G "$S$R/stop/pkg/warm-store.*" >/dev/null; then
     pass "10l: Ctrl+C while it copies ends tools/blood and leaves nothing behind"
 else fail "10l: Ctrl+C while it copies" "rc=$rc, built: $(ls "$R/built" 2>&1)"; fi
-rm -f "$R/during" "$R/built"; rm -rf "$R/stop/pkg/.blood"
+rm -f "$R/during" "$R/built"; rm -rf "$S$R/stop/pkg/.blood"
 rc=0; first_build || rc=$?
-if [ "$rc" = 0 ] && [ -e "$R/built" ] && [ "$(cat "$R/stop/pkg/.blood/store-main/k2-objects/whose" 2>/dev/null)" = near ]; then
+if [ "$rc" = 0 ] && [ "$(cat "$R/built")" = "$S$R/stop/pkg/.blood" ] && [ "$(cat "$S$R/stop/pkg/.blood/k2-objects/whose" 2>/dev/null)" = near ]; then
     pass "10m: and without it tools/blood goes on with the store of pkg/"
 else fail "10m: tools/blood with a store taken over" "rc=$rc"; fi
 
-stock main; echo mine > "$R/main/.blood/store-main/k2-objects/whose"
+stock main; echo mine > "$S$R/main/.blood/k2-objects/whose"
 PATH=$R/bin:$PATH "$WARM_STORE" "$R/main" >/dev/null 2>&1 || true
-if [ "$(cat "$R/main/.blood/store-main/k2-objects/whose")" = mine ]; then pass "10n: and leaves a store that is already there"; else fail "10n: warm-store" "replaced it"; fi
-rm -rf "$R/main/.blood"
+if [ "$(cat "$S$R/main/.blood/k2-objects/whose")" = mine ]; then pass "10n: and leaves a store that is already there"; else fail "10n: warm-store" "replaced it"; fi
+rm -rf "$S$R/main/.blood"
+stock gone; stock gone/pkg; chmod 555 "$S$R/gone/.blood/test-runs"
+warm "10t: and it deletes the stores of checkouts that are gone" near
+if [ ! -e "$S$R/gone" ] && [ -d "$S$R/near/pkg/.blood" ] && [ -d "$S$R/far/.blood" ]; then pass "10u: but no others"; else fail "10u: the stores left" "$(find "$S" -name .blood)"; fi
+stock gone; chmod 777 "$S"
+warm "10v: and takes over none where others can write to all stores" none
+if [ -d "$S$R/gone/.blood" ]; then pass "10w: and deletes none there"; else fail "10w: warm-store" "deleted a store in a folder that others can write to"; fi
+chmod 755 "$S"; chmod 777 "$S$R/gone"
+warm "10x: and where others can write to one store that is gone" near
+if [ -d "$S$R/gone/.blood" ]; then pass "10y: it leaves that one"; else fail "10y: warm-store" "deleted a store that others can write to"; fi
+rm -rf "$S$R/gone"
+mkdir "$R/plain"; GIT_CEILING_DIRECTORIES=$R "$WARM_STORE" "$R/plain"
+if [ ! -e "$S$R/plain" ]; then pass "10z: and it leaves nothing for a folder that git doesn't know"; else fail "10z: warm-store" "made $S$R/plain"; fi
 
 git init -q "$R/other"
 HOOK=$R/other/.git warm "10o: and in a git hook, which names another repository, it still finds its own" near
@@ -1127,13 +1141,14 @@ warm "10p: and a Blood whose program was removed or replaced while it runs still
 stop_work
 
 # These change the store of the nearest, so they come last.
-W=$R/near/.blood/store-main/k2-objects
+W=$S$R/near/.blood/k2-objects
 echo "echo x >> '$W/whose'; touch -d '1 hour ago' '$W/whose'" > "$R/during"
 warm "10q: and none that changed while it was copied, whatever time the file shows" none
 rm "$R/during"; stock near; ln -s whose "$W/link"; rest
 warm "10r: and none with a link in it" none
 rm "$W/link"; chmod 777 "$W"; rest
 warm "10s: and none that others can write to" none
+unset ZONDA_BLOOD_CACHE
 
 # --- Case 11: tools/build-bin cross-worktree cache, lock-recheck, dirty bypass, and race guard ---
 B11=$TMP/b11_repo
@@ -1170,7 +1185,7 @@ chmod +x "$out"
 EOF
 chmod +x "$B11/tools/blood"
 printf 'Workspace { members: ["pkg/*", "apps/*"] }\n' > "$B11/workspace.blood"
-printf 'VERSION=0.0.19\n' > "$B11/tools/fetch-toolchain"
+printf 'VERSION=0.0.23\n' > "$B11/tools/fetch-toolchain"
 printf 'Package { name: "zonda.acp" }\n' > "$B11/pkg/acp/package.blood"
 printf 'Package { name: "mock_acp" deps: [ Dep { name: "zonda.acp" } ] }\n' > "$B11/apps/mock_acp/package.blood"
 printf 'const V = 1\n' > "$B11/apps/mock_acp/main.blood"
@@ -1358,13 +1373,13 @@ else fail "11j: build-bin arguments" "$bad11j"; fi
 
 # --- Case 12: another fetch-harfbuzz.patch means another HarfBuzz ---
 H=$TMP/r12; HC=$TMP/c12
-mkdir -p "$H/tools" "$H/bin" "$HC"/blood-0.0.19/{bin,release}
+HT=$HC/$(sed -n 's/^T=$C\///p' "$BLOOD"); mkdir -p "$H/tools" "$H/bin" "$HT"/{bin,release}
 cp "$BLOOD" "$H/tools/blood"; cp "$(dirname "$0")/fetch-harfbuzz" "$H/tools/"
 # Nothing is downloaded or built here: the cache has a library for the first patch only.
 for f in tools/fetch-wgpu tools/fetch-toolchain bin/pkg-config; do printf '#!/bin/bash\n' > "$H/$f"; done
 printf '#!/bin/bash\necho no download >&2; exit 1\n' > "$H/bin/curl"
-for f in release/blood bin/clang bin/lld bin/ld.lld; do printf '#!/bin/bash\necho ran\n' > "$HC/blood-0.0.19/$f"; done
-chmod +x "$H"/tools/* "$H"/bin/* "$HC"/blood-0.0.19/*/*
+for f in release/blood bin/clang bin/lld bin/ld.lld; do printf '#!/bin/bash\necho ran\n' > "$HT/$f"; done
+chmod +x "$H"/tools/* "$H"/bin/* "$HT"/*/*
 hb_blood() { (cd "$H" && PATH=$H/bin:$PATH ZONDA_BLOOD_CACHE=$HC tools/blood) 2>&1; }
 HB_BUILD=$(sed -n 's/^BUILD=//p' "$H/tools/fetch-harfbuzz")
 echo one > "$H/tools/fetch-harfbuzz.patch"

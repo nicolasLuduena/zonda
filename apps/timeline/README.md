@@ -12,7 +12,7 @@ From the repository root, copy a Zonda project folder and launch the Blood timel
 cp -a /path/to/your-project /tmp/zonda-trial && (cd blood && tools/blood build timeline.main --release -o out/timeline && ./out/timeline /tmp/zonda-trial)
 ```
 
-On the first run, `blood/tools/blood` fetches the pinned Blood `0.0.19` toolchain, `wgpu-native`, and HarfBuzz into `${ZONDA_BLOOD_CACHE:-$HOME/.cache/zonda}` automatically. Subsequent builds reuse the cache.
+On the first run, `blood/tools/blood` fetches the pinned Blood `0.0.23` toolchain, `wgpu-native`, and HarfBuzz into `${ZONDA_BLOOD_CACHE:-$HOME/.cache/zonda}` automatically. Subsequent builds reuse the cache.
 
 If you have the trial footage project path in `ZONDA_TRIAL_PROJECT`:
 

@@ -96,10 +96,9 @@ priv fn push_local_stored(f: LocalFields, payload: [u8], rowid: i64, slot: u64, 
 }
 
 /// Length in bytes of a 1-byte SQLite serial type (`s < 0x80`, `s != 10`, `s != 11`).
-/// Nibbles of `0x0088_6432_10` hold lengths for `s = 0..9`: 0,1,2,3,4,6,8,8,0,0.
-@inline @overflow(wrap)
+@inline(always)
 priv fn fast_serial_len(s: u8) -> u64 {
-    if s < 10 { (0x0088_6432_10u64 >> (s.to_u64() << 2)) & 0xf } else { (s - 12).to_u64() >> 1 }
+    serial_width_1b(s)
 }
 
 /// Sign-extended big-endian SQLite integer (`t` in `1..=6, 8, 9`) when 8 bytes
@@ -107,8 +106,9 @@ priv fn fast_serial_len(s: u8) -> u64 {
 @inline(always) @overflow(wrap)
 priv fn fast_page_int8(page: [u8], at: u64, t: u8) -> i64 {
     if t >= 8 { return (t - 8).to_i64() }
-    let w = (0x0864_3210u64 >> (t.to_u64() << 2)) & 0xf
-    std.bytes.load_u64_le(page, at).swap_bytes().to_i64() >> ((8 - w) << 3).to_i64()
+    // Byte lanes 1..=6 hold (8 - width) * 8: 56, 48, 40, 32, 16, 0.
+    let sh = (0x0000_1020_2830_3800u64 >> (t.to_u64() << 3)) & 0x3f
+    std.bytes.load_u64_be(page, at).to_i64() >> sh.to_i64()
 }
 
 /// Sign-extended big-endian SQLite integer (`t` in `1..=6, 8, 9`) from
@@ -120,10 +120,10 @@ priv fn fast_page_int8(page: [u8], at: u64, t: u8) -> i64 {
 @inline(always) @overflow(wrap)
 priv fn fast_page_int_short(page: [u8], u: u64, at: u64, t: u8) -> i64 {
     if t >= 8 { return if t == 9 { 1 } else { 0 } }
-    let w = int_width(t)
-    if w == 0 { return 0 }
+    if t == 0 || t == 7 { return 0 }
     let base = u - 8
     if at <= base { return fast_page_int8(page, at, t) }
+    let w = int_width(t)
     let raw = std.bytes.load_u64_le(page, base).swap_bytes() << ((at - base) << 3)
     raw.to_i64() >> ((8 - w) << 3).to_i64()
 }
@@ -167,19 +167,31 @@ priv fn hdr_cache_slot(key: u64) -> u64 {
     (key * SHORT_CACHE_MUL) >> HDR_CACHE_SHIFT
 }
 
-/// Validate remaining 1-byte serial types in a short header and confirm their
-/// widths end at `total`. Caller guarantees `body + hdr_len <= body + total <= u <= page.len()`, `at <= hdr_len`, and `boff <= total`. 
+/// Validate remaining 1-byte and canonical 2-byte serial types in a short
+/// header and confirm their widths end at `total`. Caller guarantees
+/// `body + hdr_len <= body + total <= u <= page.len()`, `at <= hdr_len`, and `boff <= total`.
 @inline(always) @overflow(wrap)
 priv fn hdr_tail_matches(page: [u8], body: u64, total: u64, hdr_len: u64, at: u64, boff: u64) -> bool {
     let tail_at = at
     let tail_off = boff
     while tail_at < hdr_len {
         let s = page[body + tail_at]
-        if s >= 0x80 || s == 10 || s == 11 { return false }
-        let fw = fast_serial_len(s)
+        let fw = if s < 0x80 {
+            if s == 10 || s == 11 { return false }
+            tail_at += 1
+            fast_serial_len(s)
+        } else {
+            // Canonical 2-byte varints encode serial types >= 128 (BLOB/TEXT of
+            // >= 58 bytes); reject overlong 0x80, truncated, and 3+ byte varints.
+            if s == 0x80 || tail_at + 1 >= hdr_len { return false }
+            let lo = page[body + tail_at + 1]
+            if lo >= 0x80 { return false }
+            let st = ((s & 0x7f).to_u64() << 7) | lo.to_u64()
+            tail_at += 2
+            (st - 12) >> 1
+        }
         if fw > total - tail_off { return false }
         tail_off += fw
-        tail_at += 1
     }
     tail_off == total
 }
@@ -591,8 +603,7 @@ priv fn point_cells_fast(plan: FastPoint, payload: [u8], rowid: i64, mut cells: 
                         let raw = own_bytes(payload[off..(off + w)])
                         cells.push(if (st & 1u8) == 1u8 { .Text(move raw) } else { .Blob(move raw) })
                     } else {
-                        let w = (0x0088_6432_10u64 >> (st.to_u64() << 2u64)) & 0xfu64
-                        let v = page_int_inline(payload, off, st, w)
+                        let v = local_page_int(payload, off, st)
                         charge(mut bytes, 32u64)?
                         cells.push(if affinity is .Real { .Real(v.to_f64()) } else { .Int(v) })
                     }
@@ -887,25 +898,26 @@ priv struct PackedHdr8 {
 @inline(always) @overflow(wrap)
 priv fn fast_short_leaf_cell(page: [u8], u: u64, off: u64, mut total: u64, mut raw_id: u64, mut body: u64) -> bool {
     if off >= u || u - off < 4 { return false }
-    let tb = page[off]
+    let w = std.bytes.load_u32_be(page, off)
+    let tb = w >> 24
     if tb == 0 || tb >= 0x80 { return false }
     let tot = tb.to_u64()
     let rv = 0u64
     let b = 0u64
-    let b0 = page[off + 1]
+    let b0 = (w >> 16) & 0xff
     if b0 < 0x80 {
         rv = b0.to_u64()
         b = off + 2
     } else {
-        let b1 = page[off + 2]
-        let v1 = ((b0 & 0x7f).to_u64() << 7) | (b1 & 0x7f).to_u64()
+        let b1 = (w >> 8) & 0xff
+        let v1 = ((b0 & 0x7f) << 7) | (b1 & 0x7f)
         if b1 < 0x80 {
-            rv = v1
+            rv = v1.to_u64()
             b = off + 3
         } else {
-            let b2 = page[off + 3]
+            let b2 = w & 0xff
             if b2 < 0x80 {
-                rv = (v1 << 7) | b2.to_u64()
+                rv = ((v1 << 7) | b2).to_u64()
                 b = off + 4
             } else {
                 let (p_rv, next) = page_varint(page, off + 1)
@@ -915,7 +927,7 @@ priv fn fast_short_leaf_cell(page: [u8], u: u64, off: u64, mut total: u64, mut r
             }
         }
     }
-    if b > u || tot > u - b { return false }
+    if tot > u - b { return false }
     total = tot
     raw_id = rv
     body = b

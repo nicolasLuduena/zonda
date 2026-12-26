@@ -15,6 +15,7 @@ priv enum JKind {
 priv struct JMember {
     key_raw: Vec<u8>,
     key_dec: Vec<u8>,
+    key_src: StrSpan = StrSpan { off: 0, len: 0 },
     val: u64,
 }
 
@@ -39,12 +40,33 @@ priv fn jp_is_line_sep(b: [u8], at: u64) -> bool {
         (b[at + 2] == 0xa8u8 || b[at + 2] == 0xa9u8)
 }
 
+priv fn jp_ws5_len(b: [u8], at: u64) -> u64 {
+    let c: u8 = b[at]
+    if c == 0x0bu8 || c == 0x0cu8 { return 1 }
+    if c == 0xc2u8 && at + 1 < b.len && b[at + 1] == 0xa0u8 { return 2 }
+    if at + 2 < b.len {
+        let b1: u8 = b[at + 1]
+        let b2: u8 = b[at + 2]
+        if c == 0xe1u8 && b1 == 0x9au8 && b2 == 0x80u8 { return 3 }
+        if c == 0xe2u8 {
+            if b1 == 0x80u8 && ((b2 >= 0x80u8 && b2 <= 0x8au8) || b2 == 0xa8u8 || b2 == 0xa9u8 || b2 == 0xafu8) { return 3 }
+            if b1 == 0x81u8 && b2 == 0x9fu8 { return 3 }
+        }
+        if c == 0xe3u8 && b1 == 0x80u8 && b2 == 0x80u8 { return 3 }
+        if c == 0xefu8 && b1 == 0xbbu8 && b2 == 0xbfu8 { return 3 }
+    }
+    0
+}
+
 priv fn jp_skip(mut p: JParse) fails { Error } {
     loop {
         while p.at < p.b.len {
             let c: u8 = p.b[p.at]
             if c == ' ' || c == '\t' || c == '\n' || c == '\r' { p.at += 1 }
-            else if p.json5 && jp_is_line_sep(p.b, p.at) { p.at += 3 }
+            else if p.json5 {
+                let wl: u64 = jp_ws5_len(p.b, p.at)
+                if wl != 0 { p.at += wl } else { break }
+            }
             else { break }
         }
         if p.json5 && p.at + 1 < p.b.len && p.b[p.at] == '/' && p.b[p.at + 1] == '*' {
@@ -181,6 +203,7 @@ priv fn jp_scan_string_mode(mut p: JParse, allow_other_escape: bool) -> Vec<u8> 
                 out.push_str("\\u000b")
                 p.at += 1
             } else if e == '0' && p.json5 {
+                if p.at + 1 < p.b.len && is_digit(p.b[p.at + 1]) { fail Error.Sql { at: p.at } }
                 out.push_str("\\u0000")
                 p.at += 1
             } else if (e == '\n' || e == '\r') && p.json5 {
@@ -406,6 +429,14 @@ priv fn jp_number5(mut p: JParse) -> u64 fails { Error } {
     jp_new(mut p, JKind.RawNumber(out.into_vec()))?
 }
 
+priv fn j5_id_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' || c >= 0x80u8
+}
+
+priv fn j5_id_cont(c: u8) -> bool {
+    j5_id_start(c) || (c >= '0' && c <= '9')
+}
+
 priv fn jp_parse_value(mut p: JParse) -> u64 fails { Error } {
     if p.depth >= 256 { fail Error.ResourceLimit }
     p.depth += 1
@@ -424,22 +455,52 @@ priv fn jp_parse_value(mut p: JParse) -> u64 fails { Error } {
             if p.json5 && p.at < p.b.len && p.b[p.at] == '}' { p.at += 1; break }
             let kr: Vec<u8> = []
             let kd: Vec<u8> = []
+            let key_src: StrSpan = StrSpan { off: 0, len: 0 }
             if p.json5 && p.at < p.b.len && p.b[p.at] != '"' && p.b[p.at] != '\'' {
                 let ks: u64 = p.at
+                let has_esc: bool = false
                 while p.at < p.b.len {
                     let c: u8 = p.b[p.at]
-                    if c <= 0x20u8 || c == ':' || c == ',' || c == '}' || c == ']' || c == '[' || c == '{' || c == '/' { break }
-                    p.at += 1
+                    if c == '\\' {
+                        if p.at + 5 >= p.b.len || p.b[p.at + 1] != 'u' { fail Error.Sql { at: p.at } }
+                        for k in 2..6 {
+                            if hex_digit(p.b[p.at + k]) < 0 { fail Error.Sql { at: p.at + k } }
+                        }
+                        has_esc = true
+                        p.at += 6
+                    } else if c >= 0x80u8 && jp_ws5_len(p.b, p.at) != 0 {
+                        break
+                    } else if if p.at == ks { j5_id_start(c) } else { j5_id_cont(c) } {
+                        p.at += 1
+                    } else {
+                        break
+                    }
                 }
                 if p.at == ks { fail Error.Sql { at: p.at } }
-                let dec: Vec<u8> = []
-                dec.push_bytes(p.b[ks..p.at])
-                let enc: std.bytes.Bytes = std.bytes.Bytes.new()
-                j_encode_bounded(dec.view_of(), mut enc)?
-                kr.push_bytes(enc.view_of())
-                kd.push_bytes(dec.view_of())
+                if p.at > std.u32.MAX_U64 { fail Error.ResourceLimit }
+                let raw_tok: [u8] = p.b[ks..p.at]
+                key_src = StrSpan { off: ks.to_u32(), len: raw_tok.len.to_u32() }
+                if has_esc {
+                    let quoted: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw_tok.len + 2)
+                    quoted.push_byte('"')
+                    quoted.push_bytes(raw_tok)
+                    quoted.push_byte('"')
+                    let dec: Vec<u8> = j_decode_string(quoted.view_of(), true)
+                    kr.push_bytes(quoted.view_of())
+                    kd.push_bytes(dec.view_of())
+                } else {
+                    let enc: std.bytes.Bytes = std.bytes.Bytes.new()
+                    j_encode_bounded(raw_tok, mut enc)?
+                    kr.push_bytes(enc.view_of())
+                    kd.push_bytes(raw_tok)
+                }
             } else {
+                let ks: u64 = p.at
                 let raw: Vec<u8> = jp_scan_string(mut p)?
+                if p.at > std.u32.MAX_U64 { fail Error.ResourceLimit }
+                if p.at >= ks + 2 {
+                    key_src = StrSpan { off: (ks + 1).to_u32(), len: (p.at - ks - 2).to_u32() }
+                }
                 kr.push_bytes(raw.view_of())
                 let dec: Vec<u8> = j_decode_string(raw.view_of(), true)
                 kd.push_bytes(dec.view_of())
@@ -449,7 +510,7 @@ priv fn jp_parse_value(mut p: JParse) -> u64 fails { Error } {
             p.at += 1
             let child: u64 = jp_parse_value(mut p)?
             j_charge(mut p.doc, j_cap_add(J_MEMBER_BYTES, j_cap_add(kr.len(), kd.len())))?
-            members.push(JMember { key_raw: kr, key_dec: kd, val: child })
+            members.push(JMember { key_raw: kr, key_dec: kd, key_src, val: child })
             jp_skip(mut p)?
             if p.at >= p.b.len { fail Error.Sql { at: p.at } }
             if p.b[p.at] == ',' { p.at += 1; continue }

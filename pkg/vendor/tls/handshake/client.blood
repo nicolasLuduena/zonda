@@ -146,11 +146,13 @@ priv fn hs_await_hello(move sent: HelloSent, mut rx: std.bytes.Bytes, mut tx: st
                 // Hand the pending prefix to `hs_await_flight` so ServerHello..Finished
                 // consumes `rx` at most once.
                 at = 0u64
+                hs_wipe_sent(mut st)
                 break hs_await_flight(hs_flight(move st, move keyed), HsWait.EncryptedExtensions, mut rx, next_at, mut tx)?
             }
             HsHelloTook.Stop { error } => {
                 hs_answer_plain(error, mut tx)
                 hs_wipe_sent(mut st)
+                let _ = hs_end_sent(move st)
                 fail error
             }
         }
@@ -273,10 +275,12 @@ priv fn hs_abort(move hs: TlsHandshake) -> Phase {
     match state {
         HandshakeState.Start { plan } => {
             hs_wipe_plan(mut plan)
+            hs_end_plan(move plan)
             Phase.ClientHello
         }
         HandshakeState.WaitServerHello { sent } => {
             hs_wipe_sent(mut sent)
+            let _ = hs_end_sent(move sent)
             Phase.ServerHello
         }
         HandshakeState.WaitEncryptedExtensions { flight } => {
@@ -320,10 +324,20 @@ pub fn TlsHandshake.abort(move hs: TlsHandshake) -> Phase {
 @inline
 priv fn hs_end_plan(move p: HelloPlan) {
     hs_wipe_plan(mut p)
+    hs_release_config(move p.cfg)
+}
+
+priv fn hs_end_sent(move s: HelloSent) -> [u8; 32] {
+    hs_wipe_sent(mut s)
+    let wiped = s.plan.seed
+    let HelloSent { plan, .. } = s
+    hs_release_config(move plan.cfg)
+    wiped
 }
 
 priv fn hs_disarm_flight(move f: Flight) {
-    let Flight { transcript, schedule, read, write, .. } = f
+    let Flight { cfg, transcript, schedule, read, write, .. } = f
+    hs_release_config(move cfg)
     tls.internal.disarm_sha2(move transcript)
     hs_disarm_schedule(move schedule)
     tls.internal.disarm_half_conn(move read)
@@ -556,6 +570,11 @@ priv fn hs_session_record(mut t: TrafficState, rx: [u8], mut plain: std.bytes.By
 /// False after the first fatal error retired the traffic keys.
 pub fn Session.is_alive(s: Session) -> bool {
     !hs_dead(s.state)
+}
+
+/// True once the peer's `close_notify` alert has been consumed by [[Session.open]].
+pub fn Session.peer_closed(s: Session) -> bool {
+    s.state.peer_closed
 }
 
 /// Ends a session the transport failed under, in place: for a peer that vanished mid-stream, so

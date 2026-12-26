@@ -99,7 +99,7 @@ priv fn push_event(mut stack: TriggerStack, move event: EventFrame, mode: Option
     stack.frames.push(EventResume { event, stage: .Before, command: 0, floor, jobs, retained, mode })
 }
 
-priv fn collect_event(mut p: Pager, cat: Catalog, state: RuleState, facts: Evidence,
+priv fn collect_event(mut p: Pager, cat: Catalog, state: RuleState, mut facts: Evidence, mut tmp: TreeWork,
                  mut frame: EventResume, mut budget: CallBudget) needs { std.sys.Fs } fails { Error } {
     if !state.foreign_keys || frame.event.verb == .Insert { return }
     let .Some(objects) = cat.objects else { fail Error.Corrupt }
@@ -109,7 +109,7 @@ priv fn collect_event(mut p: Pager, cat: Catalog, state: RuleState, facts: Evide
             fail Error.Sql { at: 0 }
         }
         let before = frame.jobs.count
-        collect_actions(mut p, cat, frame.event, rule, facts, mut frame.jobs)?
+        collect_actions(mut p, cat, frame.event, rule, mut facts, mut tmp, mut frame.jobs)?
         if frame.jobs.count != before && !state.defer_all && reference_action_for(frame.event.verb, rule) == .Restrict {
             fail_constraint(mut p, EXT_CONSTRAINT_FOREIGNKEY)?
         }
@@ -174,17 +174,29 @@ priv fn prepare_effect(mut p: Pager, cat: Catalog, table: TableId, mut frame: Ev
     if frame.event.verb == .Insert && t.autoincrement is .Some(_) && frame.mode != .Some(.Fail) {
         seq_advance_cached(mut p, cat, t.name, next.id, mut seq_cache)?
     }
+    let check_budget = p.stepped || frame.event.caller is .Some(_) || rules.defaults.len() != 0
     if frame.mode == .Some(.Replace) {
         let defaults = trigger_table_defaults(t, p.sql.now_ns)?
+        let dtmp = std.bytes.Bytes.new()
+        let data: u64 = 0
         for i in 0..next.vals.len() {
-            if rules.required[i] && next.vals[i] is .Null { next.vals[i] = defaults[i].clone() }
+            if t.cols[i].generated { next.vals[i] = .Null }
+            else if check_budget { charge_buffered(mut data, next.vals[i])? }
+        }
+        for i in 0..next.vals.len() {
+            if rules.required[i] && next.vals[i] is .Null {
+                let col_data: u64 = if check_budget { data } else { 0 }
+                let val = eval_col_default(t, rules, defaults.view_of(), i, live_sql(p), mut dtmp, mut col_data)?
+                if check_budget { data = col_data }
+                next.vals[i] = move val
+            }
         }
     }
     if t.generated_order.len() != 0 {
         let gtmp = std.bytes.Bytes.new()
         compute_generated_row(t, mut next, mut gtmp, live_sql(p))?
     }
-    if p.stepped || frame.event.caller is .Some { write_budget(cat, rules, next, .All)? }
+    if check_budget { write_budget(cat, rules, next, .All)? }
     frame.event.new = .Some(move next)
     recount_event(mut frame, mut budget)?
 }
@@ -366,7 +378,7 @@ priv fn drive_event(mut p: Pager, cat: Catalog, mut facts: Evidence, mut state: 
             let rid: i64 = 0i64
             if is_ins {
                 let .Some(row) = std.mem.replace(mut frame.event.new, .None) else { fail Error.Corrupt }
-                rid = fts_apply_insert(mut p, cat, cat.schema.fts[fi], row, frame.event.automatic, mut facts, mut tmp)?
+                rid = fts_apply_insert(mut p, cat, fi, mut work.fts, row, frame.event.automatic, mut facts, mut tmp)?
                 changed = true
             } else {
                 let .Some(row) = std.mem.replace(mut frame.event.old, .None) else { fail Error.Corrupt }
@@ -499,7 +511,7 @@ priv fn drive_event(mut p: Pager, cat: Catalog, mut facts: Evidence, mut state: 
                 continue
             }
             if !nested { stage_effect(mut p, cat, table, mut work, mut frame, returning, header, mut out)? }
-            collect_event(mut p, cat, state, facts, mut frame, mut stack.budget)?
+            collect_event(mut p, cat, state, mut facts, mut tmp, mut frame, mut stack.budget)?
             frame.stage = .Apply
         }
         if frame.stage == .Apply {
@@ -560,7 +572,10 @@ priv fn drive_event(mut p: Pager, cat: Catalog, mut facts: Evidence, mut state: 
                 let action = action_event(mut p, cat, frame.event, job, facts, mut state, mut tmp.decode)?
                 if action is .Some { frame.action_rule = .Some(job.rule) }
                 stack.frames.push(move frame)
-                if action is .Some(child) { push_event(mut stack, move child, .Some(.Abort), p.work.spool_top)? }
+                if action is .Some(child) {
+                    let child_mode = fk_action_mode(child.verb)
+                    push_event(mut stack, move child, child_mode, p.work.spool_top)?
+                }
                 continue
             }
             flush_action_changes(mut p, mut work, mut frame)

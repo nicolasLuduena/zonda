@@ -411,6 +411,20 @@ priv fn bl_splice_parent(mut p: Pager, parent: PageId, pn: Node, lo: u32, hi: u3
     next.right = if hi == pn.count { .Some(tail) } else { pn.right }
 }
 
+/// A new last cell can also be a replacement, or sit at the right edge
+/// of an interior subtree. Check the old leaf count and the path above
+/// the parent before leaving all the free space on the new page.
+priv fn bl_right_append(mut p: Pager, spec: TreeSpec, path: [Step], d: u64, tail: u64) -> bool needs { std.sys.Fs } fails { Error } {
+    if path[d].child.to_u64() != tail { return false }
+    let leaf = tr_node(mut p, spec, .Current, path[d].page)?
+    if leaf.count.to_u64() != tail { return false }
+    for i in 0..d - 1 {
+        let ancestor = tr_node(mut p, spec, .Current, path[i].page)?
+        if path[i].child != ancestor.count { return false }
+    }
+    true
+}
+
 /// Pure overflow with no pending divider: split tmp.group directly into two
 /// pages without gathering siblings, or return .None for bl_neighbors.
 priv fn bl_split_overflow(mut p: Pager, spec: TreeSpec, d: u64, kind: NodeKind, mut tmp: TreeWork) -> Option<NodeKind> needs { std.sys.Fs } fails { Error } {
@@ -419,6 +433,14 @@ priv fn bl_split_overflow(mut p: Pager, spec: TreeSpec, d: u64, kind: NodeKind, 
     if c > pn.count || (pn.count == 0 && d - 1 != 0) { fail Error.Corrupt }
     partition(mut tmp.group, kind, p.pool.geometry.usable.to_u32(), .Child)?
     if tmp.group.cuts.len() != 2 { return .None }
+    // Sequential inserts never revisit the left leaf. A table copies its
+    // fence; an index promotes the previous last entry and leaves the new
+    // entry alone on the right. Both sides fit: the left was a valid leaf.
+    let tail = tmp.group.cells.len() - 1
+    let secondary = kind is .IndexLeaf && spec.kind is .Secondary
+    if (kind is .TableLeaf || secondary) && c == pn.count && bl_right_append(mut p, spec, tmp.path.view_of(), d, tail)? {
+        tmp.group.cuts[0] = if secondary { (tail - 1).to_u32() } else { tail.to_u32() }
+    }
     let p0 = tr_child(mut p, .Current, parent, pn, c)?
     let grant = allocate_page(mut p, .Node(spec.id))?
     let p1 = detached_page(grant)

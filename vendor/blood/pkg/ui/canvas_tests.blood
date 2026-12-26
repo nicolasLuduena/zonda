@@ -1263,3 +1263,459 @@ test "canvas_finish guards node/from bounds and clamps oversized Ctx counters" {
     assert v.decl.canvases[0u64].from == 0u32 && v.decl.canvases[0u64].to == CTX_STROKES.to_u32()
     v.finish_build()
 }
+
+@derive(Copy)
+priv struct ScaledCanvasApp {
+    priv scale: f32
+}
+
+priv fn scaled_canvas_draw(s: ScaledCanvasApp, mut v: ui.View<u64>) {
+    let white = ui.Color.srgb(255, 255, 255, 1.0)
+    let full = StrokeStyle {
+        width: 4.0
+        ink: white
+        s0: 0.0
+        s1: 1.0
+        tail_feather_px: 6.0
+        dash_period: 8.0
+        dash_duty: 0.5
+        caps: ui.CAP_DASH
+    }
+    let partial = StrokeStyle { s0: 0.25, s1: 0.75, ..full }
+    v.col("group", ui.Box { style: v.style(ui.Style { scale: s.scale }) }, { mut v =>
+        v.canvas("c", ui.Size { w: 40.0, h: 40.0 }, { mut c, _ =>
+            c.line(Pt.new(2.0, 4.0), Pt.new(10.0, 4.0), full)
+            c.arc(Pt.new(12.0, 16.0), 8.0, 0.5, 1.5, partial)
+        })
+    })
+}
+
+test "scaled keeps normalized stroke trim window and clamps scaled dash period" {
+    let white = ui.Color.srgb(255, 255, 255, 1.0)
+    let scales: [f32; 2] = [0.5, 2.0]
+    for k in scales {
+        let app = ScaledCanvasApp { scale: k }
+        let w = ui.Scene.open<u64>(16, 200.0, 200.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let fb = ui.engine.FrameBuffers.new()
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, scaled_canvas_draw)
+        ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, .Dark, mut fb)
+        assert fb.strokes.len() == 2
+
+        // Full-window line: arc.xy stays [0, 1], feather stays 6 px, dash period and length scale.
+        let line_arc = std.simd.f16x4.to_array(fb.strokes[0].arc)
+        let line_end = std.simd.f32x4.to_array(fb.strokes[0].end_w)
+        assert line_arc[0].to_f32() == 0.0 && line_arc[1].to_f32() == 1.0
+        assert line_arc[2].to_f32() == 6.0 && line_arc[3].to_f32() == 8.0 * k
+        assert line_end[2] == 2.0 * k && line_end[3] == 8.0 * k
+
+        // Partial-window arc: trim and sweep angles stay unscaled; radius, length, dash scale.
+        let arc_ctrl = std.simd.f32x4.to_array(fb.strokes[1].ctrl)
+        let arc_end = std.simd.f32x4.to_array(fb.strokes[1].end_w)
+        let arc_win = std.simd.f16x4.to_array(fb.strokes[1].arc)
+        assert arc_ctrl[2] == 0.5 && arc_ctrl[3] == 1.5
+        assert arc_end[0] == 8.0 * k && arc_end[3] == 8.0 * k
+        assert arc_win[0].to_f32() == 0.25 && arc_win[1].to_f32() == 0.75
+        assert arc_win[2].to_f32() == 6.0 && arc_win[3].to_f32() == 8.0 * k
+    }
+
+    // Scaling a large finite dash period saturates to the finite f16 ceiling instead of Inf.
+    let big = ui.engine.stroke_inst(
+        0.0, 0.0, 5.0, 0.0, 10.0, 0.0,
+        1.0, 10.0, 0.25, 0.75, 4.0, 40000.0,
+        128, ui.engine.STROKE_LINE, ui.CAP_DASH, white, 1.0, ui.engine.NO_CLIP,
+    )
+    let big_arc = std.simd.f16x4.to_array(scaled(big, 2.0).arc)
+    assert big_arc[0].to_f32() == 0.25 && big_arc[1].to_f32() == 0.75
+    assert big_arc[2].to_f32() == 4.0 && big_arc[3].to_f32() == ui.PAINT_HALF_MAX
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_canvas_math_and_time_zero_alloc(samples: [f32], stops: [Stop]) {
+    let start = Pt.new(1.0, 2.0)
+    let finish = Pt.new(4.0, 6.0)
+    assert Pt.mid(start, Pt.new(5.0, 6.0)) == Pt.new(3.0, 4.0)
+    assert Pt.dist(start, finish) == 5.0
+    assert start.translate(3.0, -5.0) == Pt.new(4.0, -3.0)
+    let rotated = Pt.new(10.0, 0.0).rotate(Pt.new(0.0, 0.0), std.f32.PI * 0.5)
+    assert rotated.x.abs() < 1.0e-4
+    assert (rotated.y - 10.0).abs() < 1.0e-4
+    assert finish.scale(Pt.new(2.0, 2.0), 2.0, 0.5) == Pt.new(6.0, 4.0)
+
+    let active = Time { now_ns: 1_500_000_000, origin_ns: 500_000_000, dt_ns: 250_000_000 }
+    assert active.elapsed_ns() == 1_000_000_000
+    assert active.seconds() == 1.0
+    assert active.dt() == 0.25
+    assert active.cycle(0) == 0.0
+    assert active.cycle(400_000_000) == 0.5
+    assert active.progress(0) == 1.0
+    assert active.progress(2_000_000_000) == 0.5
+    assert active.progress(500_000_000) == 1.0
+    assert active.ping_pong(0) == 0.0
+    assert active.ping_pong(400_000_000) == 1.0
+    assert active.ping_pong(800_000_000) == 0.5
+    assert (Time { now_ns: 750 }).ping_pong(1_000) == 0.5
+    assert active.done(1_000_000_000)
+    assert !active.done(1_000_000_001)
+    assert (Time { now_ns: 100, origin_ns: 500 }).elapsed_ns() == 0
+    assert (Time { now_ns: 999_999_999 }).cycle(1_000_000_000) < 1.0
+
+    let reduced = Time { now_ns: 500, reduced: true }
+    assert reduced.cycle(1_000) == 0.0
+    assert reduced.progress(1_000) == 1.0
+    assert reduced.ping_pong(1_000) == 0.0
+    assert reduced.done(1_000)
+
+    assert lerp_f32(2.0, 6.0, 0.25) == 3.0
+    assert lerp_f32(2.0, 6.0, -1.0) == 2.0
+    assert lerp_f32(2.0, 6.0, 2.0) == 6.0
+    assert lerp_f32(2.0, 6.0, std.f32.NAN) == 2.0
+    assert lerp_f32(4.0, 4.0, 0.5) == 4.0
+
+    assert sample_uniform(samples[0..0], 0.5) == 0.0
+    assert sample_uniform(samples[0..1], 0.5) == 2.0
+    assert sample_uniform(samples, -1.0) == 2.0
+    assert sample_uniform(samples, std.f32.NAN) == 2.0
+    assert sample_uniform(samples, 2.0) == 14.0
+    assert sample_uniform(samples, 0.25) == 4.0
+    assert sample_uniform(samples, 0.75) == 10.0
+
+    assert sample_stops(stops[0..0], 0.5) == 0.0
+    assert sample_stops(stops[0..1], 0.5) == 2.0
+    assert sample_stops(stops, 0.0) == 2.0
+    assert sample_stops(stops, 1.0) == 14.0
+    assert sample_stops(stops, 0.375) == 4.0
+    assert sample_stops(stops, 0.5) == 10.0
+    assert sample_stops(stops, 0.625) == 12.0
+
+    assert cycle(250, 0) == 0.0
+    assert cycle(250, 1_000) == 0.25
+    assert cycle(1_750, 1_000) == 0.75
+
+    let frame_time = ui.Time.from_ns(1_500_000_000)
+    assert frame_time.seconds() == 1.5
+    assert frame_time.millis() == 1500.0
+    assert frame_time.cycle_ns(0) == 0.0
+    assert frame_time.cycle_ns(1_000_000_000) == 0.5
+    assert ui.Time.from_ns(999_999_999).cycle_ns(1_000_000_000) < 1.0
+    assert frame_time.cycle_ms(0) == 0.0
+    assert frame_time.cycle_ms(1_000) == 0.5
+    let saturated_phase = frame_time.cycle_ms(std.u64.MAX)
+    assert saturated_phase > 0.0
+    assert saturated_phase < 1.0
+}
+
+test "canvas point, time, and sampling helpers perform zero heap allocations" {
+    let samples: [f32; 3] = [2.0, 6.0, 14.0]
+    let stops: [Stop; 4] = [
+        Stop { at: 0.25, value: 2.0 },
+        Stop { at: 0.5, value: 6.0 },
+        Stop { at: 0.5, value: 10.0 },
+        Stop { at: 0.75, value: 14.0 },
+    ]
+    exercise_canvas_math_and_time_zero_alloc(samples, stops)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_canvas_draw_zero_alloc() {
+    let white = ui.Color.srgb(255, 255, 255, 1.0)
+    let red = ui.Color.srgb(255, 0, 0, 1.0)
+    let blue = ui.Color.srgb(0, 0, 255, 1.0)
+    let plain_style = StrokeStyle.plain(white)
+    let trimmed_style = StrokeStyle.sliced(plain_style, 0.25, 0.75)
+    assert trimmed_style.s0 == 0.25
+    assert trimmed_style.s1 == 0.75
+
+    assert duty_q8(-0.5) == 0
+    assert duty_q8(0.5) == 128
+    assert duty_q8(1.5) == 255
+    assert duty_q8(std.f32.NAN) == 0
+    assert pt_finite(Pt.new(1.0, -2.0))
+    assert !pt_finite(Pt.new(std.f32.NAN, 0.0))
+    assert !pt_finite(Pt.new(0.0, std.f32.INFINITY))
+    assert half_nonneg(-1.0) == 0.0
+    assert half_nonneg(std.f32.NAN) == 0.0
+    assert half_nonneg(12.5) == 12.5
+    assert half_nonneg(100_000.0) == ui.PAINT_HALF_MAX
+    assert ink_finite_half(white, 1.0)
+    assert !ink_finite_half(ui.Color.clear(), 1.0)
+    assert !ink_finite_half(ui.Color { r: 100_000.0, g: 0.0, b: 0.0, a: 1.0 }, 1.0)
+    assert !ink_finite_half(ui.Color { r: std.f32.NAN, g: 0.0, b: 0.0, a: 1.0 }, 1.0)
+    assert quad_len(Pt.new(0.0, 0.0), Pt.new(4.0, 0.0), Pt.new(8.0, 0.0)) == 8.0
+
+    let canvas = Ctx.new(ui.Rect.new(0.0, 0.0, 200.0, 200.0), 1_000)
+    assert canvas.len() == 0
+    assert canvas.tri_len() == 0
+
+    canvas.set_clip(ui.Rect.zero())
+    assert canvas.clip == ui.engine.empty_clip()
+    canvas.line(Pt.new(10.0, 10.0), Pt.new(40.0, 10.0), plain_style)
+    assert canvas.len() == 0
+
+    canvas.set_clip(ui.Rect.new(0.0, 0.0, 120.0, 120.0))
+    canvas.set_alpha(0.5)
+    canvas.set_overlay(true)
+    canvas.line(Pt.new(10.0, 10.0), Pt.new(40.0, 10.0), plain_style)
+    assert canvas.len() == 1
+    assert stroke_is_overlay(canvas.strokes[0])
+    assert std.simd.f16x4.to_array(canvas.strokes[0].ink)[3].to_f32() == 0.5
+
+    canvas.clear_clip()
+    assert canvas.clip == ui.Rect.zero()
+    canvas.set_alpha(1.5)
+    assert canvas.alpha == 1.0
+    canvas.set_overlay(false)
+
+    put(
+        mut canvas,
+        Pt.new(0.0, 0.0),
+        Pt.new(5.0, 0.0),
+        Pt.new(10.0, 0.0),
+        10.0,
+        ui.engine.STROKE_LINE,
+        plain_style,
+    )
+    put_finite_quad(
+        mut canvas,
+        Pt.new(0.0, 0.0),
+        Pt.new(5.0, 10.0),
+        Pt.new(10.0, 0.0),
+        14.0,
+        plain_style,
+    )
+    put_finite_quad(
+        mut canvas,
+        Pt.new(std.f32.NAN, 0.0),
+        Pt.new(5.0, 10.0),
+        Pt.new(10.0, 0.0),
+        14.0,
+        plain_style,
+    )
+    assert canvas.len() == 3
+    assert !stroke_is_overlay(canvas.strokes[1])
+
+    canvas.quad_bezier(Pt.new(0.0, 20.0), Pt.new(20.0, 0.0), Pt.new(40.0, 20.0), plain_style)
+    canvas.pulse(
+        Pt.new(0.0, 30.0), Pt.new(20.0, 10.0), Pt.new(40.0, 30.0), 0.2, 0.6, 4.0, plain_style
+    )
+    canvas.arc(Pt.new(50.0, 50.0), 20.0, 0.0, std.f32.PI, plain_style)
+    canvas.arc(Pt.new(50.0, 50.0), 20.0, 1.0, 1.0, plain_style)
+    canvas.ring(Pt.new(50.0, 50.0), 24.0, 0.0, std.f32.PI, 0.5, plain_style)
+    assert canvas.len() == 7
+
+    // Single-quad, full multi-segment, trimmed multi-segment, and inverted-trim cubics.
+    canvas.cubic_bezier(
+        Pt.new(0.0, 0.0), Pt.new(10.0, 0.0), Pt.new(20.0, 0.0), Pt.new(30.0, 0.0), plain_style
+    )
+    assert canvas.len() == 8
+    canvas.cubic_bezier(
+        Pt.new(0.0, 0.0), Pt.new(0.0, 80.0), Pt.new(100.0, 0.0), Pt.new(100.0, 80.0), plain_style
+    )
+    assert canvas.len() == 16
+    canvas.cubic_bezier(
+        Pt.new(0.0, 0.0), Pt.new(0.0, 80.0), Pt.new(100.0, 0.0), Pt.new(100.0, 80.0), trimmed_style
+    )
+    let after_trimmed = canvas.len()
+    assert after_trimmed > 16
+    assert after_trimmed < 24
+    let inverted_style = StrokeStyle.sliced(plain_style, 0.8, 0.2)
+    canvas.cubic_bezier(
+        Pt.new(0.0, 0.0), Pt.new(0.0, 80.0), Pt.new(100.0, 0.0), Pt.new(100.0, 80.0), inverted_style
+    )
+    assert canvas.len() == after_trimmed
+
+    canvas.tri(Pt.new(0.0, 0.0), Pt.new(10.0, 0.0), Pt.new(5.0, 10.0), red, white, blue, 0)
+    canvas.tri_solid(Pt.new(20.0, 0.0), Pt.new(30.0, 0.0), Pt.new(25.0, 10.0), white, 0)
+    assert canvas.tri_len() == 2
+
+    canvas.n = CTX_STROKES
+    canvas.tri_n = CTX_TRIS
+    canvas.line(Pt.new(0.0, 0.0), Pt.new(10.0, 0.0), plain_style)
+    canvas.tri_solid(Pt.new(0.0, 0.0), Pt.new(10.0, 0.0), Pt.new(5.0, 10.0), white, 0)
+    assert canvas.dropped == 2
+
+    canvas.set_alpha(0.5)
+    canvas.set_overlay(true)
+    canvas.set_clip(ui.Rect { x: 1.0, y: 2.0, w: 30.0, h: 40.0 })
+    canvas.begin()
+    assert canvas.len() == 0
+    assert canvas.tri_len() == 0
+    assert canvas.dropped == 0
+    assert canvas.alpha == 1.0
+    assert !canvas.overlay
+    assert canvas.clip == ui.Rect.zero()
+}
+
+test "canvas drawing and context helpers perform zero heap allocations" {
+    exercise_canvas_draw_zero_alloc()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_canvas_instances_zero_alloc(
+    line: ui.engine.StrokeInst,
+    arc_stroke: ui.engine.StrokeInst,
+    triangle: ui.engine.TriInst,
+) {
+    assert std.simd.f16x4.to_array(scale_half4(triangle.ink_a, 1.0))[3].to_f32() == 1.0
+    assert std.simd.f16x4.to_array(scale_half4(triangle.ink_a, 0.5))[3].to_f32() == 0.5
+    assert std.simd.f16x4.to_array(scale_half4(triangle.ink_a, 0.0))[3].to_f32() == 0.0
+
+    assert !tri_is_overlay(triangle)
+    assert std.simd.f16x4.to_array(tri_scale_alpha(triangle, 1.0).ink_a)[3].to_f32() == 1.0
+    assert std.simd.f16x4.to_array(tri_scale_alpha(triangle, 0.5).ink_b)[3].to_f32() == 0.5
+    let unchanged_triangle = tri_styled(triangle, ui.engine.NO_CLIP, 1.0, false)
+    assert !tri_is_overlay(unchanged_triangle)
+    let styled_triangle = tri_styled(triangle, 3, 0.5, true)
+    assert tri_is_overlay(styled_triangle)
+    assert std.simd.u32x4.to_array(styled_triangle.meta)[0] == 3
+    assert std.simd.f16x4.to_array(styled_triangle.ink_c)[3].to_f32() == 0.5
+
+    let moved_triangle = tri_shifted(triangle, 5.0, -2.0)
+    assert std.simd.f32x2.to_array(moved_triangle.a)[0] == 7.0
+    assert std.simd.f32x2.to_array(moved_triangle.c)[1] == 10.0
+    assert tri_in_clip(triangle, 0.0, 0.0, ui.Rect.zero())
+    assert tri_in_clip(triangle, 0.0, 0.0, ui.Rect.new(0.0, 0.0, 20.0, 20.0))
+    assert !tri_in_clip(triangle, 50.0, 0.0, ui.Rect.new(0.0, 0.0, 20.0, 20.0))
+    assert !tri_in_clip(triangle, 0.0, 0.0, ui.engine.empty_clip())
+    assert !tri_in_clip(triangle, std.f32.NAN, 0.0, ui.Rect.zero())
+
+    let unit_triangle = tri_scaled(triangle, 1.0)
+    assert std.simd.f32x2.to_array(unit_triangle.a)[0] == 2.0
+    let grown_triangle = tri_scaled(triangle, 2.0, 3.0)
+    assert std.simd.f32x2.to_array(grown_triangle.a)[0] == 4.0
+    assert std.simd.f32x2.to_array(grown_triangle.b)[0] == 20.0
+    assert std.simd.f32x2.to_array(grown_triangle.c)[1] == 36.0
+
+    assert stroke_clip_ix(line) == ui.engine.NO_CLIP
+    assert !stroke_is_overlay(line)
+    assert std.simd.f16x4.to_array(scale_alpha(line, 1.0).ink)[3].to_f32() == 1.0
+    assert std.simd.f16x4.to_array(scale_alpha(line, 0.5).ink)[3].to_f32() == 0.5
+    let unchanged_line = styled(line, ui.engine.NO_CLIP, 1.0, false)
+    assert !stroke_is_overlay(unchanged_line)
+    let styled_line = styled(line, 7, 0.5, true)
+    assert stroke_clip_ix(styled_line) == 7
+    assert stroke_is_overlay(styled_line)
+    assert std.simd.f16x4.to_array(styled_line.ink)[3].to_f32() == 0.5
+
+    let (line_min_x, line_min_y, line_max_x, line_max_y) = stroke_bounds(line, 5.0, -10.0)
+    assert line_min_x == 11.0
+    assert line_min_y == 6.0
+    assert line_max_x == 59.0
+    assert line_max_y == 14.0
+    let (arc_min_x, arc_min_y, arc_max_x, arc_max_y) = stroke_bounds(arc_stroke, 10.0, -20.0)
+    assert arc_min_x == 36.0
+    assert arc_min_y == 16.0
+    assert arc_max_x == 84.0
+    assert arc_max_y == 64.0
+
+    assert in_clip(line, 0.0, 0.0, ui.Rect.zero())
+    assert in_clip(line, 0.0, 0.0, ui.Rect.new(0.0, 0.0, 60.0, 60.0))
+    assert !in_clip(line, 100.0, 0.0, ui.Rect.new(0.0, 0.0, 60.0, 60.0))
+    assert !in_clip(line, 0.0, 0.0, ui.engine.empty_clip())
+    assert !in_clip(line, std.f32.NAN, 0.0, ui.Rect.new(0.0, 0.0, 60.0, 60.0))
+
+    let windowed = std.simd.f16x4.to_array(with_window(line, 0.25, 0.75).arc)
+    assert windowed[0].to_f32() == 0.25
+    assert windowed[1].to_f32() == 0.75
+    assert windowed[2].to_f32() == 4.0
+    assert windowed[3].to_f32() == 8.0
+
+    let still_arc = std.simd.f16x4.to_array(drifted(line, .Still, 500).arc)
+    assert still_arc[1].to_f32() == 0.25
+    let slid_arc = std.simd.f16x4.to_array(drifted(line, .Slide(1_000), 500).arc)
+    assert slid_arc[0].to_f32() == 0.375
+    assert slid_arc[1].to_f32() == 0.625
+    let filled_arc = std.simd.f16x4.to_array(drifted(line, .Fill(1_000), 500).arc)
+    assert filled_arc[0].to_f32() == 0.0
+    assert filled_arc[1].to_f32() == 0.125
+    assert std.simd.f32x4.to_array(drifted(line, .Spin(2.0), 500).ctrl)[2] == 30.0
+    let breathed = drifted(line, .Breathe { period_ns: 1_000, low: 0.25 }, 500)
+    assert (std.simd.f16x4.to_array(breathed.ink)[3].to_f32() - 0.25).abs() < 0.002
+
+    let forward_spin = drifted(arc_stroke, .Spin(std.f32.PI), 500_000_000)
+    let spun_forward = std.simd.f32x4.to_array(forward_spin.ctrl)
+    assert spun_forward[2] > 1.5
+    assert spun_forward[2] < 1.6
+    let reverse_spin = drifted(arc_stroke, .Spin(-std.f32.PI), 500_000_000)
+    let spun_back = std.simd.f32x4.to_array(reverse_spin.ctrl)
+    assert spun_back[2] < -1.5
+    assert spun_back[2] > -1.6
+    let spun_fast = std.simd.f32x4.to_array(drifted(arc_stroke, .Spin(1.0e12), 1_000).ctrl)
+    assert std.f32.is_finite(spun_fast[2])
+    assert std.simd.f32x4.to_array(drifted(arc_stroke, .Spin(0.0), 1_000).ctrl)[2] == 0.0
+
+    let moved_line = shifted(line, 5.0, -10.0)
+    assert std.simd.f32x4.to_array(moved_line.ctrl)[0] == 15.0
+    assert std.simd.f32x4.to_array(moved_line.end_w)[0] == 55.0
+    assert std.simd.f32x4.to_array(moved_line.end_w)[1] == 10.0
+    let moved_arc = std.simd.f32x4.to_array(shifted(arc_stroke, 5.0, -10.0).ctrl)
+    assert moved_arc[0] == 55.0
+    assert moved_arc[1] == 50.0
+    assert moved_arc[2] == 0.0
+    assert moved_arc[3] == 1.0
+
+    let scaled_line = scaled(line, 2.0, 3.0)
+    assert std.simd.f32x4.to_array(scaled_line.ctrl)[0] == 20.0
+    assert std.simd.f32x4.to_array(scaled_line.ctrl)[1] == 60.0
+    assert std.simd.f32x4.to_array(scaled_line.end_w)[0] == 100.0
+    assert std.simd.f16x4.to_array(scaled_line.arc)[3].to_f32() == 16.0
+    let scaled_arc = scaled(arc_stroke, 0.5)
+    assert std.simd.f32x4.to_array(scaled_arc.ctrl)[0] == 25.0
+    assert std.simd.f32x4.to_array(scaled_arc.ctrl)[3] == 1.0
+    assert std.simd.f32x4.to_array(scaled_arc.end_w)[0] == 10.0
+}
+
+test "canvas stroke and triangle instance helpers perform zero heap allocations" {
+    let white = ui.Color.srgb(255, 255, 255, 1.0)
+    let line = ui.engine.stroke_inst(
+        10.0, 20.0, 30.0, 20.0, 50.0, 20.0,
+        2.0, 40.0, 0.0, 0.25, 4.0, 8.0,
+        128, ui.engine.STROKE_LINE, ui.CAP_ROUND | ui.CAP_DASH, white, 1.0, ui.engine.NO_CLIP,
+    )
+    let arc_stroke = ui.engine.stroke_inst(
+        50.0, 60.0, 0.0, 1.0, 20.0, 0.0,
+        2.0, 20.0, 0.0, 1.0, 0.0, 0.0,
+        255, ui.engine.STROKE_ARC, ui.CAP_ROUND, white, 1.0, ui.engine.NO_CLIP,
+    )
+    let triangle = ui.engine.tri_inst(
+        2.0, 4.0, 10.0, 4.0, 6.0, 12.0, white, white, white, 1.0, ui.engine.NO_CLIP, 0,
+    )
+    exercise_canvas_instances_zero_alloc(line, arc_stroke, triangle)
+}
+
+test "Ctx.dropped counts strokes and triangles past their caps and resets on begin" {
+    let bounds = ui.Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 }
+    let context = ui.canvas.Ctx.new(bounds, 0u64)
+    let ink = ui.Color.srgb(255, 255, 255, 1.0)
+    let first = ui.canvas.Pt { x: 2.0, y: 2.0 }
+    let second = ui.canvas.Pt { x: 20.0, y: 2.0 }
+    let third = ui.canvas.Pt { x: 10.0, y: 20.0 }
+    let style = ui.canvas.StrokeStyle.plain(ink)
+    assert context.dropped() == 0u64
+
+    for _index in 0u64..ui.canvas.CTX_STROKES {
+        context.line(first, second, style)
+    }
+    assert context.len() == ui.canvas.CTX_STROKES
+    assert context.dropped() == 0u64
+
+    for _index in 0u64..3u64 {
+        context.line(first, second, style)
+    }
+    assert context.dropped() == 3u64
+
+    for _index in 0u64..ui.canvas.CTX_TRIS {
+        context.tri_solid(first, second, third, ink, 0u32)
+    }
+    assert context.tri_len() == ui.canvas.CTX_TRIS
+    assert context.dropped() == 3u64
+
+    for _index in 0u64..2u64 {
+        context.tri_solid(first, second, third, ink, 0u32)
+    }
+    assert context.dropped() == 5u64
+
+    context.begin()
+    assert context.dropped() == 0u64
+}

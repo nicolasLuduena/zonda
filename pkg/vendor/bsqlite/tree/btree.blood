@@ -48,21 +48,49 @@ pub struct PageLayout {
     pub content: u64,
 }
 
+/// Decodes and validates the `(count, content)` tail of a big-endian 8-byte
+/// B-tree page header against `first` and the usable page length. SQLite
+/// encodes a 65,536-byte content start as 0, cell payloads occupy at least four
+/// bytes (including padding), and fragmented free bytes may not exceed
+/// `MAX_FRAG_BYTES`.
+@inline(always) @overflow(wrap)
+priv fn decode_page_header_span(raw: u64, first: u64, page_len: u64) -> Option<(u64, u64)> {
+    let count = (raw >> 24) & 0xffff
+    let start = (raw >> 8) & 0xffff
+    let content = if start == 0 { MAX_PAGE_SIZE } else { start }
+    let frags = raw & 0xff
+    if frags > MAX_FRAG_BYTES || content > page_len || first > content ||
+       (count << 1) > content - first || (count << 2) > page_len - content {
+        return .None
+    }
+    .Some((count, content))
+}
+
+/// Cell count of a freeblock-free table leaf page whose 8-byte header starts at
+/// offset 0 inside `page[..usable_len]`. Returns `.None` for non-leaf/index
+/// pages, pages with a non-zero first freeblock, or any header rejected by
+/// `decode_page_header_span`, so callers fall back to `page_layout`.
+@inline(always) @overflow(wrap)
+priv fn page_leaf_count_fast(page: [u8], usable_len: u64) -> Option<u64> {
+    if usable_len < 8 || page.len() < usable_len { return .None }
+    let raw = std.bytes.load_u64_be(page, 0)
+    // Top 24 bits hold (kind: u8, first_freeblock: u16).
+    if (raw >> 40) != (PAGE_LEAF_TABLE.to_u64() << 16) { return .None }
+    let .Some((count, _)) = decode_page_header_span(raw, 8, usable_len) else { return .None }
+    .Some(count)
+}
+
 @inline
 priv fn page_layout(page: [u8], hdr: u64) -> PageLayout fails { Error } {
     if !span_ok(page, hdr, 8) { fail Error.Corrupt }
-    let kind: u8 = page[hdr]
+    let raw = std.bytes.load_u64_be(page, hdr)
+    let kind = (raw >> 56).to_u8()
     if kind != PAGE_LEAF_TABLE && kind != PAGE_INTERIOR_TABLE &&
        kind != PAGE_LEAF_INDEX && kind != PAGE_INTERIOR_INDEX { fail Error.Corrupt }
-    let first: u64 = hdr + page_hdr_len(kind)
-    let count: u64 = be16(page, hdr + 3)?.to_u64()
-    let start: u64 = be16(page, hdr + 5)?.to_u64()
-    let content: u64 = if start == 0 { MAX_PAGE_SIZE } else { start }
-    if first + count * 2 > content || content > page.len || page[hdr + 7] > 60 { fail Error.Corrupt }
-    // Cell payloads occupy at least four bytes, including padding. Freeblocks
-    // ascend by address and must fit completely within the usable cell area.
-    if 4 * count > page.len - content { fail Error.Corrupt }
-    let block: u64 = be16(page, hdr + 1)?.to_u64()
+    let first = hdr + page_hdr_len(kind)
+    let .Some((count, content)) = decode_page_header_span(raw, first, page.len()) else { fail .Corrupt }
+    // Freeblocks ascend by address and must fit completely within the usable cell area.
+    let block = (raw >> 40) & 0xffff
     if block != 0 { check_freeblocks(page, block, content)? }
     PageLayout { kind, first, count, content }
 }
@@ -79,12 +107,38 @@ priv fn check_freeblocks(page: [u8], start: u64, content: u64) fails { Error } {
     }
 }
 
+@inline(always) @overflow(wrap)
+priv fn PageLayout.cell_offset(h: PageLayout, page: [u8], i: u64) -> Option<u64> {
+    let len = page.len()
+    if i >= h.count || h.first > len || i >= (len - h.first) >> 1 { return .None }
+    let off = std.bytes.load_u16_be(page, h.first + (i << 1)).to_u64()
+    if off < h.content || off >= len { return .None }
+    .Some(off)
+}
+
 @inline
 pub fn PageLayout.cell(h: PageLayout, page: [u8], i: u64) -> u64 fails { Error } {
-    if i >= h.count { fail Error.Corrupt }
-    let off: u64 = be16(page, h.first + 2 * i)?.to_u64()
-    if off < h.content || off >= page.len { fail Error.Corrupt }
+    let .Some(off) = h.cell_offset(page, i) else { fail .Corrupt }
     off
+}
+
+/// Child page number at `idx` (`0..=h.count`, where `h.count` selects the
+/// right-most child) of an interior page whose usable prefix is `page` and
+/// whose 12-byte header starts at `hdr`. Checks the index, cell offset, and
+/// readable byte span, returning `.None` when any of those fail (matching
+/// `page_right_child` and `PageLayout.cell` plus `interior_table_child`);
+/// callers validate the resulting page number.
+@inline(always) @overflow(wrap)
+priv fn page_interior_child(h: PageLayout, page: [u8], hdr: u64, idx: u64) -> Option<u32> {
+    let len = page.len()
+    if len < 12 { return .None }
+    if idx == h.count {
+        if hdr > len - 12 { return .None }
+        return .Some(std.bytes.load_u32_be(page, hdr + 8))
+    }
+    let .Some(off) = h.cell_offset(page, idx) else { return .None }
+    if off > len - 4 { return .None }
+    .Some(std.bytes.load_u32_be(page, off))
 }
 
 pub fn bsqlite.internal.page_ncells(page: [u8], hdr: u64) -> u64 fails { Error } {

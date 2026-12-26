@@ -666,23 +666,59 @@ priv fn fts_pb_push_posting(
     }
 }
 
-/// Write a sorted, non-empty list of term postings as a single FTS5 v4 segment.
-/// Returns `pgno_last`.
-priv fn fts_write_seg(mut p: Pager, sh: FtsShadows, segid: u64, pgsz: u64, terms: [FtsTermPostings], mut tmp: TreeWork) -> u64 needs { std.sys.Fs } fails { Error } {
-    let pb = fts_pb_new(segid, pgsz)
-    for tp in terms {
-        if tp.entries.len() == 0 { continue }
-        let first_e = tp.entries[0]
-        let first_sz_del = (first_e.poslist.len() << 1u64) | (if first_e.delete { 1u64 } else { 0u64 })
-        fts_pb_begin_term(mut p, sh, mut pb, tp.term.view_of(), first_e.rowid, first_sz_del, mut tmp)?
-        let prev_rowid: i64 = 0
-        let ei: u64 = 0
-        while ei < tp.entries.len() {
-            let e = tp.entries[ei]
-            fts_pb_push_posting(mut p, sh, mut pb, ei == 0, e.rowid, prev_rowid, e.delete, e.poslist.view_of(), mut tmp)?
-            prev_rowid = e.rowid
-            ei += 1
+/// Sort just the dictionary, then scatter posting indices into term order.
+/// The common increasing-rowid case is already ordered within each term.
+/// Leave the append buffers untouched: a pager rollback may need a prefix.
+priv fn fts_posting_order(keys: [Vec<u8>], posts: [FtsPosting]) -> Vec<u32> {
+    let ids: Vec<u32> = Vec.with_capacity(keys.len)
+    for i in 0..keys.len { ids.push(i.to_u32()) }
+    ids.sort_unstable_by(|a: u32, b: u32| std.slice.cmp<u8>(keys[a.to_u64()].view_of(), keys[b.to_u64()].view_of()))
+    let offsets = Vec.filled(keys.len, 0u64)
+    let ordered = true
+    for i in 0..posts.len {
+        offsets[posts[i].term.to_u64()] += 1
+        if i != 0 && posts[i].rowid < posts[i - 1].rowid { ordered = false }
+    }
+    let at: u64 = 0
+    for id in ids {
+        let count = offsets[id.to_u64()]
+        offsets[id.to_u64()] = at
+        at += count
+    }
+    let order = Vec.filled(posts.len, 0u32)
+    for i in 0..posts.len {
+        let id = posts[i].term.to_u64()
+        order[offsets[id]] = i.to_u32()
+        offsets[id] += 1
+    }
+    if !ordered {
+        let start: u64 = 0
+        for id in ids {
+            let end = offsets[id.to_u64()]
+            std.slice.sort_unstable_by(mut order[start..end], |a: u32, b: u32| posts[a.to_u64()].rowid.cmp(posts[b.to_u64()].rowid))
+            start = end
         }
+    }
+    order
+}
+
+priv fn fts_write_seg(mut p: Pager, sh: FtsShadows, segid: u64, pgsz: u64, terms: FtsTerms, mut tmp: TreeWork) -> u64 needs { std.sys.Fs } fails { Error } {
+    let pb = fts_pb_new(segid, pgsz)
+    let keys = terms.ids.keys_view()
+    let order = fts_posting_order(keys, terms.posts.view_of())
+    let prev: i64 = 0
+    for i in 0..order.len() {
+        let idx = order[i].to_u64()
+        let post = terms.posts[idx]
+        let start = if idx == 0 { 0u64 } else { terms.posts[idx - 1].end.to_u64() }
+        let pos = terms.positions.view_of()[start..post.end.to_u64()]
+        let first = i == 0 || terms.posts[order[i - 1].to_u64()].term != post.term
+        if first {
+            let sz_del = (pos.len << 1u64) | (if terms.delete { 1u64 } else { 0u64 })
+            fts_pb_begin_term(mut p, sh, mut pb, keys[post.term.to_u64()].view_of(), post.rowid, sz_del, mut tmp)?
+        }
+        fts_pb_push_posting(mut p, sh, mut pb, first, post.rowid, prev, terms.delete, pos, mut tmp)?
+        prev = post.rowid
     }
     if pb.buf.len() > 4 {
         fts_pb_flush(mut p, sh, mut pb, false, mut tmp)?
@@ -999,8 +1035,8 @@ priv fn fts_maybe_compact(mut p: Pager, sh: FtsShadows, pgsz: u64, mut st: FtsSt
     }
 }
 
-priv fn fts_append_terms(mut p: Pager, sh: FtsShadows, cfg: FtsConfig, terms: [FtsTermPostings], mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
-    if terms.len == 0 { return }
+priv fn fts_append_terms(mut p: Pager, sh: FtsShadows, cfg: FtsConfig, terms: FtsTerms, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    if terms.posts.len() == 0 { return }
     let st = fts_read_struct(mut p, sh, mut tmp.decode)?
     if st.levels.len() == 0 {
         st.levels.push(FtsLevel { n_merge: 0, segs: [] })

@@ -28,22 +28,22 @@ pub fn c_bs_close(db: u64) -> i32 needs { std.sys.Fs } {
 
 @inline
 pub fn bsqlite.internal.close_handle(db: u64) -> i32 needs { std.sys.Fs } {
-    close_handle_inner(db)
+    close_handle_inner(db, .Checkpoint)
 }
 
 @inline
 priv fn close_handle(db: u64) -> i32 needs { std.sys.Fs } {
-    close_handle_inner(db)
+    close_handle_inner(db, .Checkpoint)
 }
 
-priv fn close_handle_inner(db: u64) -> i32 needs { std.sys.Fs } {
+priv fn close_handle_inner(db: u64, mode: WalClose) -> i32 needs { std.sys.Fs } {
     let c = match claim_db(db) { .Err(rc) => return rc, .Ok(held) => move held }
     if c.data[0].db.family is .Some(f) && f.children != 0 {
         put_db(move c)
         return ABI_BUSY
     }
     let DbClaim { lease, data } = move c
-    abi_close(move data)
+    abi_close(move data, mode)
     std.hot.box_retire(move lease)
     ABI_OK
 }
@@ -603,6 +603,7 @@ priv const BAS_BATCH_VALID_FLAGS: u32 = 7u32
 priv const BAS_OUT_APPLIED_MASK: u32 = 0x0fff_ffffu32
 priv const BAS_OUT_RESET_DONE: u32 = 0x1000_0000u32
 priv const BAS_OUT_CLEAN_DONE: u32 = 0x2000_0000u32
+priv const BAS_OUT_REBOUND: u32 = 0x4000_0000
 
 priv const BAS_HDR_MASK: u64 = 0xffff_ffff_ffff_0000u64
 priv const BAS_HDR_I64: u64 = 0x0000_0008_0001_0000u64
@@ -739,11 +740,14 @@ priv fn bas_finish_gate_slow_write_cold(mut c: AbiConnection) {
 }
 
 @inline
-priv fn bas_step_clean_flag(st: Statement, status: i32, final_gate: u64) -> u32 {
-    if (final_gate & GATE_RESET_MASK) == 0u64 && status == ABI_DONE && st.state is .Done {
-        BAS_OUT_CLEAN_DONE
+priv fn take_bas_step_out_flags(mut st: Statement, status: i32, final_gate: u64) -> u32 {
+    let clean = (final_gate & GATE_RESET_MASK) == 0 && status == ABI_DONE && st.state is .Done
+    let flags: u32 = if clean { BAS_OUT_CLEAN_DONE } else { 0 }
+    if st.meta_rebound && (status == ABI_ROW || status == ABI_DONE) {
+        st.meta_rebound = false
+        flags | BAS_OUT_REBOUND
     } else {
-        0u32
+        flags
     }
 }
 
@@ -766,7 +770,8 @@ priv fn bas_finish_gate(mut c: AbiConnection, mut child: AbiPrepared, saved_gate
 }
 
 @inline
-priv fn bas_step_with_db(mut child: AbiPrepared, mut clean_flag: u32) -> i32 needs { std.sys.Fs, std.sys.Clock } {
+priv fn bas_step_with_db(mut child: AbiPrepared, mut out_flags: u32) -> i32
+    needs { std.sys.Fs, std.sys.Clock } {
     let dt = match std.hot.try_box_ticket(child.parent, DB_KEY) {
         .Busy => return ABI_BUSY, .Invalid => return ABI_MISUSE, .Claimed(t) => move t,
     }
@@ -775,7 +780,7 @@ priv fn bas_step_with_db(mut child: AbiPrepared, mut clean_flag: u32) -> i32 nee
     db_gate_set(dbs[0], saved_gate | GATE_BUSY)
     let (status, mode) = step_child_body(mut dbs[0], mut child)
     bas_finish_gate(mut dbs[0], mut child, saved_gate, mode, false)
-    clean_flag = bas_step_clean_flag(child.stmt, status, dbs[0].gate_val)
+    out_flags = take_bas_step_out_flags(mut child.stmt, status, dbs[0].gate_val)
     std.hot.box_restore(move owner, move dbs)
     status
 }
@@ -813,7 +818,7 @@ priv fn bas_reset_bind_step_with_db(mut child: AbiPrepared, binds: [u8],
     }
     let (status, mode) = step_child_body(mut dbs[0], mut child)
     bas_finish_gate(mut dbs[0], mut child, saved_gate, mode, !inline_row)
-    out_flags |= bas_step_clean_flag(child.stmt, status, dbs[0].gate_val)
+    out_flags |= take_bas_step_out_flags(mut child.stmt, status, dbs[0].gate_val)
     std.hot.box_restore(move owner, move dbs)
     status
 }

@@ -1,5 +1,6 @@
 namespace bsqlite
 
+@cold
 priv fn abi_bind_int64_err(mut child: AbiPrepared, index: u32, tag: u64) -> i32 {
     if index == 0 || index > child.stmt.parameter_count() {
         return set_range_diag(mut child.last, mut child.meta)
@@ -16,21 +17,27 @@ priv fn abi_column_err(mut child: AbiPrepared, column: u32, tag: u64) -> i32 {
     set_simple_err(mut child.last, mut child.meta, e)
 }
 
+/// Borrow the claimed statement slot once so binding and diagnostic updates
+/// share one static-buffer guard.
+@inline(always)
+priv fn bind_int64_prepared(mut child: AbiPrepared, index: u32, value: i64) -> i32 {
+    let tag = family_tag(child.stmt)
+    if tag == child.stmt.owner && child.stmt.state is .Ready &&
+        index != 0 && index.to_u64() <= child.stmt.values.len() {
+        write_binding_int64(mut child.stmt, index - 1, value)
+        if !(child.last is .Good) { clear_child_diag_cold(mut child) }
+        return ABI_OK
+    }
+    abi_bind_int64_err(mut child, index, tag)
+}
+
 @inline
 priv fn abi_bind_int64(handle: u64, index: u32, value: i64) -> i32 {
     let ticket = match std.hot.try_box_ticket(handle, CHILD_KEY) {
         .Busy => return ABI_BUSY, .Invalid => return ABI_MISUSE, .Claimed(t) => move t,
     }
     let (token, stmts) = std.hot.box_open(move ticket)
-    let tag = family_tag(stmts[0].stmt)
-    let rc = if tag == stmts[0].stmt.owner && stmts[0].stmt.state is .Ready &&
-        index != 0 && index.to_u64() <= stmts[0].stmt.values.len() {
-        write_binding_int64(mut stmts[0].stmt, index - 1, value)
-        if !(stmts[0].last is .Good) { clear_diag(mut stmts[0].last, mut stmts[0].meta) }
-        ABI_OK
-    } else {
-        abi_bind_int64_err(mut stmts[0], index, tag)
-    }
+    let rc = bind_int64_prepared(mut stmts[0], index, value)
     std.hot.box_restore(move token, move stmts)
     rc
 }

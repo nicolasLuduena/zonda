@@ -1,5 +1,5 @@
 /// Pure streaming bottom-up B-tree builder (`builder`, `feed`, `pending_page`) and
-/// database build sinks (`build_sorted`, `IntKeys`) for `bulk.blood`.
+/// database build sinks (`build_sorted`, `IntKeys`, `IndexKeys`) for `bulk.blood`.
 namespace bsqlite;
 
 // ---- pure streaming builder ------------------------------------------------
@@ -499,69 +499,163 @@ priv fn build_sorted(mut p: Pager, spec: TreeSpec, mut rows: Sorter, mut tmp: Tr
     }
 }
 
-/// The most bytes the integer-key path holds, 16 per row (a key and a rowid),
-/// which also keeps every row index inside a packed key's low PACK_IDX_BITS.
+/// Logical-plus-radix-scratch byte cap (16 MiB) for in-memory index builds
+/// (`IntKeys` and `IndexKeys`). Includes the transient 8 B/row scratch buffer
+/// allocated by `std.slice.sort_u64` on large unordered inputs, and excludes
+/// geometric `Vec`/`Bytes` growth slack.
 priv const BK_INT_KEY_MEM: u64 = 16 << PACK_IDX_BITS
 
-/// The entries of a (key, rowid) index whose keys are integers or NULL, in
-/// index order: NULL rows' rowids, and the others' rowids with packed keys
-/// sorted by key (direction-encoded, less lo) and then row index.
-priv struct IntKeys { pub nulls: Vec<i64>, pub rowids: Vec<i64>, pub packed: Vec<u64>, pub lo: u64, pub desc: bool }
+/// Per-row budget for narrow-span `IntKeys`: 8B key + 8B rowid + 8B `sort_u64` scratch.
+priv const INT_KEY_NARROW_ROW_BYTES: u64 = 24
+/// Per-row budget for wide-span `IntKeys`: 8B key + 8B rowid + 8B bucket + 8B `sort_u64` scratch.
+priv const INT_KEY_WIDE_ROW_BYTES: u64 = 32
+/// Per-row budget for NULL entries in `IntKeys`: 8B rowid.
+priv const INT_KEY_NULL_ROW_BYTES: u64 = 8
+/// Per-row metadata budget for `IndexKeys`: 8B span + 24B `IntSortSlot` + 8B packed
+/// radix slot + 8B transient `sort_u64` scratch (sub-slice MSD passes run sequentially
+/// after `pack_radix_slots` releases its scratch buffer).
+priv const INDEX_KEY_ROW_BYTES: u64 = 48
+/// Fixed slot capacity of the stack scratch arrays in `append_local_index_key`.
+priv const MAX_INDEX_KEY_SLOTS: u64 = 32
 
-/// The keys of index `tree` when it is a plain BINARY key column of a rowid
-/// table read from local leading fields, every value is an integer or NULL,
-/// their span packs beside a row index and they fit BK_INT_KEY_MEM. `.None`
-/// leaves the build to the general sorter; nothing is written either way.
-priv fn bk_int_keys(mut p: Pager, cat: Catalog, ti: u64, tree: TreeId) -> Option<IntKeys> needs { std.sys.Fs } fails { Error } {
+priv enum IntKeyOrder {
+    Packed(u64),
+    Wide(Vec<u64>),
+}
+
+/// The entries of a (key, rowid) index whose keys are integers or NULL, in
+/// index order: NULL rows' rowids, and the others' rowids sorted by
+/// direction-encoded key and then row index (packed in place when the span
+/// fits in `64 - PACK_IDX_BITS` bits, otherwise ordered by `Wide`).
+priv struct IntKeys {
+    priv nulls: Vec<i64>,
+    priv rowids: Vec<i64>,
+    priv keys: Vec<u64>,
+    priv order: IntKeyOrder,
+    priv desc: bool,
+}
+
+/// Outcome of scanning for `IntKeys`, distinguishing an index that can still
+/// use the general in-memory key builder from one that must spill to `Sorter`.
+priv enum IntKeyScan {
+    Ready(IntKeys),
+    TryGeneral,
+    Spill,
+}
+
+priv fn table_has_unsupported_short_default(t: Table) -> bool {
+    for col in t.cols {
+        if dflt_short_unsupported(col.dflt) { return true }
+    }
+    false
+}
+
+/// Scan a plain single-column BINARY integer/NULL index into memory within
+/// `mem_cap` logical-plus-scratch bytes, handling both narrow-span and
+/// wide-span integer ranges in a single table walk.
+priv fn scan_int_keys(mut p: Pager, cat: Catalog, ti: u64, tree: TreeId, mem_cap: u64) -> IntKeyScan needs { std.sys.Fs } fails { Error } {
     let t = cat.schema.tables[ti]
     let primary = cat.trees[cat.tables[ti].primary.raw]
     let spec = cat.trees[tree.raw]
-    if !(primary.kind is .Rowids(_)) || spec.partial is .Some(_) || t.generated.len() != 0 { return .None }
-    if spec.slots.len() != 2 || spec.order.len() != 2 || !(spec.slots[1] is .Rowid) || !(spec.order[0].coll is .Binary) { return .None }
-    if !(spec.unique is .None | .Terms(1)) { return .None }
-    let .Column(c) = spec.slots[0] else { return .None }
-    let .Some((col, _)) = local_col(writable_ref(t), c.raw) else { return .None }
+    if !(primary.kind is .Rowids(_)) || !(spec.kind is .Secondary(_)) || spec.partial is .Some(_) || t.generated.len() != 0 { return .Spill }
+    if table_has_unsupported_short_default(t) { return .Spill }
+    if spec.slots.len() != 2 || spec.order.len() != 2 || !(spec.slots[1] is .Rowid) || !(spec.order[0].coll is .Binary) { return .TryGeneral }
+    if spec.order[0].field != 0 || spec.order[1].field != 1 || !(spec.order[1].direction is .Asc) { return .Spill }
+    if !(spec.unique is .None | .Terms(1)) { return .Spill }
+    let .Column(c) = spec.slots[0] else { return .Spill }
+    let .Some((col, _)) = local_col(writable_ref(t), c.raw) else { return .Spill }
     let desc = spec.order[0].direction is .Desc
-    let k = IntKeys { nulls: [], rowids: [], packed: [], lo: std.u64.MAX, desc }
+    let nulls: Vec<i64> = []
+    let rowids: Vec<i64> = []
+    let keys: Vec<u64> = []
+    let used = 0u64
+    let lo = std.u64.MAX
     let hi = 0u64
     let f = LocalFields.empty()
     let cur = TableCursor.open(p, primary.root.raw, false)
     while next_leaf(mut cur, mut p)? is .Some(leaf) {
         let page = leaf.view(p)?
         for i in 0..leaf.layout.count {
-            let .Row(rowid, payload) = cur.local_cell(page, leaf.layout, i)? else { return .None }
-            if 16 * (k.nulls.len() + k.rowids.len() + 1) > BK_INT_KEY_MEM { return .None }
+            let .Row(rowid, payload) = cur.local_cell(page, leaf.layout, i)? else { return .Spill }
             if col.need() > 0 { f.read(payload, col.need())? }
             match f.num(payload, rowid, col) {
                 .Int(v) => {
+                    if keys.len() >= (1u64 << PACK_IDX_BITS) || INT_KEY_NARROW_ROW_BYTES > mem_cap - used {
+                        return .Spill
+                    }
+                    used += INT_KEY_NARROW_ROW_BYTES
                     let u = encode_int_sort_key(v, desc)
-                    k.lo = std.num.min(k.lo, u)
+                    lo = std.num.min(lo, u)
                     hi = std.num.max(hi, u)
-                    k.packed.push(u)
-                    k.rowids.push(rowid)
+                    keys.push(u)
+                    rowids.push(rowid)
                 }
-                .Null => k.nulls.push(rowid),
-                .Other => return .None,
+                .Null => {
+                    if INT_KEY_NULL_ROW_BYTES > mem_cap - used { return .Spill }
+                    used += INT_KEY_NULL_ROW_BYTES
+                    nulls.push(rowid)
+                }
+                .Other => return .TryGeneral,
             }
         }
     }
-    if k.lo <= hi && hi - k.lo >= 1u64 << (64 - PACK_IDX_BITS) { return .None }
-    for i in 0..k.packed.len() { k.packed[i] = ((k.packed[i] - k.lo) << PACK_IDX_BITS) | i }
-    k.packed.sort_u64()
-    .Some(k)
+    let n = keys.len()
+    if lo <= hi && hi - lo >= 1u64 << (64 - PACK_IDX_BITS) {
+        let extra = INT_KEY_WIDE_ROW_BYTES - INT_KEY_NARROW_ROW_BYTES
+        if n > (mem_cap - used) / extra { return .Spill }
+        let buckets: Vec<u64> = Vec.with_capacity(n)
+        for i in 0..n {
+            buckets.push(((keys[i] >> PACK_IDX_BITS) << PACK_IDX_BITS) | i)
+        }
+        buckets.sort_u64()
+        let key_view = keys.view_of()
+        let rlo = 0u64
+        while rlo < n {
+            let rhi = next_packed_run(buckets.view_of(), rlo, n)
+            if rhi - rlo > 1 {
+                let run = buckets.slice_mut(rlo, rhi)
+                run.sort_unstable_by { a, b =>
+                    let ai = a & PACK_IDX_MASK
+                    let bi = b & PACK_IDX_MASK
+                    let ka = key_view[ai]
+                    let kb = key_view[bi]
+                    if ka != kb { ka.cmp(kb) } else { ai.cmp(bi) }
+                }
+            }
+            rlo = rhi
+        }
+        return .Ready(IntKeys { nulls, rowids, keys, order: .Wide(move buckets), desc })
+    }
+    for i in 0..n { keys[i] = ((keys[i] - lo) << PACK_IDX_BITS) | i }
+    keys.sort_u64()
+    .Ready(IntKeys { nulls, rowids, keys, order: .Packed(lo), desc })
+}
+
+@inline
+priv fn IntKeys.entry(k: IntKeys, pos: u64) -> (u64, i64) {
+    match k.order {
+        .Packed(lo) => {
+            let x = k.keys[pos]
+            ((x >> PACK_IDX_BITS) + lo, k.rowids[x & PACK_IDX_MASK])
+        }
+        .Wide(ord) => {
+            let idx = ord[pos] & PACK_IDX_MASK
+            (k.keys[idx], k.rowids[idx])
+        }
+    }
 }
 
 /// Encode entry `at` in index order into rec: NULLs first ascending, last
 /// descending, equal keys in rowid order. False past the last entry.
 priv fn IntKeys.record(k: IntKeys, at: u64, mut rec: std.bytes.Bytes) -> bool {
     let lead = if k.desc { 0 } else { k.nulls.len() }
-    if at >= lead && at - lead < k.packed.len() {
-        let x = k.packed[at - lead]
-        let key = encode_int_sort_key(((x >> PACK_IDX_BITS) + k.lo).to_i64(), k.desc).to_i64()
-        put_index_int_record(.Some(key), k.rowids[x & ((1u64 << PACK_IDX_BITS) - 1)], mut rec)
+    if at >= lead && at - lead < k.keys.len() {
+        let (enc, rowid) = k.entry(at - lead)
+        let key = encode_int_sort_key(enc.to_i64(), k.desc).to_i64()
+        put_index_int_record(.Some(key), rowid, mut rec)
         return true
     }
-    let j = if k.desc { at - k.packed.len() } else { at }
+    let j = if k.desc { at - k.keys.len() } else { at }
     if j >= k.nulls.len() { return false }
     put_index_int_record(.None, k.nulls[j], mut rec)
     true
@@ -574,8 +668,9 @@ priv fn build_sorted_int_keys(mut p: Pager, spec: TreeSpec, k: IntKeys) needs { 
     let empty = tr_node(mut p, spec, .Current, spec.root)?
     if empty.count != 0 || !(empty.kind is .IndexLeaf) { fail Error.Corrupt }
     if spec.unique is .Terms(1) {
-        for i in 0..k.packed.len() {
-            if i > 0 && k.packed[i] >> PACK_IDX_BITS == k.packed[i - 1] >> PACK_IDX_BITS { fail_constraint(mut p, if spec.kind is .Clustered { EXT_CONSTRAINT_PRIMARYKEY } else { EXT_CONSTRAINT_UNIQUE })? }
+        let code = if spec.kind is .Clustered { EXT_CONSTRAINT_PRIMARYKEY } else { EXT_CONSTRAINT_UNIQUE }
+        for i in 1..k.keys.len() {
+            if k.entry(i).0 == k.entry(i - 1).0 { fail_constraint(mut p, code)? }
         }
     }
     errdefer { p.phase = .Poisoned }
@@ -590,6 +685,303 @@ priv fn build_sorted_int_keys(mut p: Pager, spec: TreeSpec, k: IntKeys) needs { 
                 at += 1
                 input = .Finish
                 if k.record(at, mut rec) { input = .Cell(0, rec.view_of()) }
+            }
+            .Allocate(h) => input = .Address(bk_grant(mut p, spec, h)?)
+            .Emit(id) => {
+                overwrite_usable(mut p, id, pending_page(b))?
+                input = .Written
+            }
+            .Done => return
+        }
+    }
+}
+
+@derive(Copy)
+priv struct IndexKeySpan {
+    priv off: u32,
+    priv len: u32,
+}
+
+/// Canonical encoded index records stored in one flat arena, ordered by
+/// `order[i].idx` after `sort_radix_entries`.
+priv struct IndexKeys {
+    priv arena: std.bytes.Bytes,
+    priv spans: Vec<IndexKeySpan>,
+    priv order: Vec<IntSortSlot>,
+}
+
+@inline
+priv fn IndexKeys.record(k: IndexKeys, at: u64) -> [u8] from { k } {
+    let sp = k.spans[k.order[at].idx.to_u64()]
+    let off = sp.off.to_u64()
+    k.arena.view_range(off, off + sp.len.to_u64())
+}
+
+@derive(Copy)
+priv struct IndexKeyOrder {
+    priv arena: [u8],
+    priv spans: [IndexKeySpan],
+    priv trees: [TreeSpec],
+    priv tree_idx: u64,
+    priv key_terms: u32,
+}
+
+@inline
+priv fn IndexKeyOrder.rec(ctx: IndexKeyOrder, idx: u64) -> [u8] from { ctx } {
+    let sp = ctx.spans[idx]
+    let off = sp.off.to_u64()
+    ctx.arena[off..(off + sp.len.to_u64())]
+}
+
+impl RadixSortOrder for IndexKeyOrder {
+    @inline
+    fn chunk40_0(ctx: IndexKeyOrder, idx: u64, coll: Collation, depth: u64) -> (u64, u64) {
+        let rec = ctx.rec(idx)
+        let (hlen, first) = if rec[0] < 0x80 { (rec[0].to_u64(), 1u64) } else { page_varint(rec, 0) }
+        let (st, _) = if rec[first] < 0x80 { (rec[first].to_u64(), first + 1) } else { page_varint(rec, first) }
+        let w = (st - 12) >> 1
+        bytes_chunk40(rec[hlen..(hlen + w)], coll, depth)
+    }
+    @inline
+    fn cmp_term0_body(ctx: IndexKeyOrder, ai: u64, bi: u64, _pa: u64, _pb: u64) -> Ordering {
+        let l = rec_new()
+        let r = rec_new()
+        (try compare_split(ctx.trees[ctx.tree_idx], ctx.rec(ai), ctx.rec(bi), 1, mut l, mut r)).ok() ?? .Equal
+    }
+    @inline
+    fn cmp_tail(ctx: IndexKeyOrder, a: IntSortSlot, b: IntSortSlot) -> Ordering {
+        let l = rec_new()
+        let r = rec_new()
+        let ord = (try compare_split(ctx.trees[ctx.tree_idx], ctx.rec(a.idx.to_u64()), ctx.rec(b.idx.to_u64()), ctx.key_terms, mut l, mut r)).ok() ?? .Equal
+        if !(ord is .Equal) { return ord }
+        a.idx.cmp(b.idx)
+    }
+    @inline
+    fn cmp_tie(_ctx: IndexKeyOrder, a: IntSortSlot, b: IntSortSlot) -> Ordering {
+        a.idx.cmp(b.idx)
+    }
+}
+
+/// Coarse monotonic sort slot for the first canonical key field of an index record.
+@inline
+priv fn leading_index_slot(code: u64, word: u64, payload: [u8], term0: SortTerm, row_idx: u64) -> IntSortSlot {
+    let desc = term0.direction is .Desc
+    let (tag, prefix) = if code == 0 {
+        (KEY_NULL, 0u64)
+    } else if code == 7 {
+        (KEY_REAL, encode_f64_order(std.f64.from_bits(word)))
+    } else if code <= 9 {
+        (KEY_INT, encode_f64_order(word.to_i64().to_f64()))
+    } else {
+        let w = (code - 12) >> 1
+        let bytes = payload[word..(word + w)]
+        if (code & 1) == 1 {
+            (KEY_TEXT, text_prefix_be(bytes, term0.coll).0)
+        } else {
+            (KEY_BLOB, bytes_prefix_be(bytes, w))
+        }
+    }
+    let rank = class_rank_of(tag, .Native, desc)
+    let sort_key = if desc && tag != KEY_NULL { prefix ^ std.u64.MAX } else { prefix }
+    IntSortSlot { sort_key, ord: row_idx, idx: row_idx.to_u32(), null_rank: rank }
+}
+
+/// Append one canonical index record directly from borrowed local fields into
+/// `arena` and return its leading sort slot, or `.None` when `mem_cap` is hit.
+/// `words[s]` holds the decoded `i64` bits for INT, raw BE `f64` bits for REAL,
+/// or the payload byte offset for TEXT/BLOB; stored `NaN` normalizes to NULL.
+@inline
+priv fn append_local_index_key(
+    cols: [LocalCol],
+    f: LocalFields,
+    payload: [u8],
+    rowid: i64,
+    term0: SortTerm,
+    row_idx: u64,
+    mem_cap: u64,
+    mut used: u64,
+    mut arena: std.bytes.Bytes,
+    mut spans: Vec<IndexKeySpan>,
+) -> Option<IntSortSlot> {
+    let nkeys = cols.len()
+    let nslots = nkeys + 1
+    if nslots > MAX_INDEX_KEY_SLOTS { return .None }
+    let codes = [0u64; 32]
+    let words = [0u64; 32]
+    let serials = 0u64
+    let body = 0u64
+    for s in 0..nkeys {
+        match cols[s] {
+            .Rowid => {
+                let c = serial_int(rowid)
+                codes[s] = c
+                words[s] = rowid.to_u64()
+                serials += 1
+                body += tr_int_width(c)
+            }
+            .Field(fi) => {
+                if fi >= f.count || f.types[fi] == 0 {
+                    codes[s] = 0
+                    serials += 1
+                } else {
+                    let st = f.types[fi]
+                    let off = f.offs[fi]
+                    if serial_is_int(st) {
+                        let iv = local_page_int(payload, off, st.to_u8())
+                        let c = serial_int(iv)
+                        codes[s] = c
+                        words[s] = iv.to_u64()
+                        serials += 1
+                        body += tr_int_width(c)
+                    } else if st == 7 {
+                        let bits = std.bytes.load_u64_be(payload, off)
+                        if std.f64.is_nan(std.f64.from_bits(bits)) {
+                            codes[s] = 0
+                            serials += 1
+                        } else {
+                            codes[s] = 7
+                            words[s] = bits
+                            serials += 1
+                            body += 8
+                        }
+                    } else {
+                        let w = (st - 12) >> 1
+                        codes[s] = st
+                        words[s] = off
+                        serials += varint_len(st)
+                        body += w
+                    }
+                }
+            }
+        }
+    }
+    let rc = serial_int(rowid)
+    codes[nkeys] = rc
+    words[nkeys] = rowid.to_u64()
+    serials += 1
+    body += tr_int_width(rc)
+    let h = serial_header_len(serials)
+    let rec_len = h + body
+    if rec_len > mem_cap || INDEX_KEY_ROW_BYTES > mem_cap - rec_len { return .None }
+    let need = rec_len + INDEX_KEY_ROW_BYTES
+    if used > mem_cap - need || row_idx >= (1u64 << PACK_IDX_BITS) { return .None }
+    let start = arena.len()
+    if start > 0xffff_ffff || rec_len > 0xffff_ffff - start { return .None }
+    used += need
+    arena.reserve(rec_len)
+    put_varint(mut arena, h)
+    for s in 0..nslots { put_varint(mut arena, codes[s]) }
+    for s in 0..nslots {
+        let c = codes[s]
+        if c == 0 {
+            ()
+        } else if c == 7 {
+            arena.push_u64_be(words[s])
+        } else if c <= 9 {
+            tr_put_int(mut arena, words[s].to_i64(), tr_int_width(c))
+        } else {
+            let off = words[s]
+            let w = (c - 12) >> 1
+            arena.push_bytes(payload[off..(off + w)])
+        }
+    }
+    spans.push(IndexKeySpan { off: start.to_u32(), len: rec_len.to_u32() })
+    .Some(leading_index_slot(codes[0], words[0], payload, term0, row_idx))
+}
+
+/// Collect and sort all canonical records of a secondary index on a rowid table
+/// inside `mem_cap` bytes without copying unindexed columns. Returns `.None`
+/// (having written nothing) when the index or any row must use the general path.
+priv fn collect_index_keys(mut p: Pager, cat: Catalog, ti: u64, tree: TreeId, mem_cap: u64) -> Option<IndexKeys> needs { std.sys.Fs } fails { Error } {
+    let t = cat.schema.tables[ti]
+    let primary = cat.trees[cat.tables[ti].primary.raw]
+    let spec = cat.trees[tree.raw]
+    if !(primary.kind is .Rowids(_)) || !(spec.kind is .Secondary(_)) { return .None }
+    if spec.partial is .Some(_) || t.generated.len() != 0 || table_has_unsupported_short_default(t) { return .None }
+    let nslots = spec.slots.len()
+    if nslots < 2 || nslots > LOCAL_FIELDS || nslots > MAX_INDEX_KEY_SLOTS || spec.order.len() != nslots { return .None }
+    let nkeys = nslots - 1
+    if !(spec.slots[nkeys] is .Rowid) || !(spec.order[nkeys].direction is .Asc) { return .None }
+    if spec.unique is .Terms(u) && (u == 0 || u.to_u64() > nslots) { return .None }
+    for i in 0..nslots {
+        if spec.order[i].field.to_u64() != i || spec.order[i].coll is .Unknown { return .None }
+    }
+    let tref = writable_ref(t)
+    let cols: Vec<LocalCol> = Vec.with_capacity(nkeys)
+    let max_need = 0u64
+    for i in 0..nkeys {
+        let .Column(c) = spec.slots[i] else { return .None }
+        let .Some((col, _)) = local_col(tref, c.raw) else { return .None }
+        max_need = std.num.max(max_need, col.need())
+        cols.push(col)
+    }
+    let term0 = spec.order[0]
+    let arena = std.bytes.Bytes.new()
+    let spans: Vec<IndexKeySpan> = []
+    let order: Vec<IntSortSlot> = []
+    let used = 0u64
+    let f = LocalFields.empty()
+    let cur = TableCursor.open(p, primary.root.raw, false)
+    while next_leaf(mut cur, mut p)? is .Some(leaf) {
+        let page = leaf.view(p)?
+        for i in 0..leaf.layout.count {
+            let .Row(rowid, payload) = cur.local_cell(page, leaf.layout, i)? else { return .None }
+            if max_need > 0 { f.read(payload, max_need)? }
+            let row_idx = spans.len()
+            let .Some(slot) = append_local_index_key(
+                cols.view_of(), f, payload, rowid, term0, row_idx, mem_cap, mut used, mut arena, mut spans,
+            ) else { return .None }
+            order.push(slot)
+        }
+    }
+    if order.len() >= 2 {
+        let ctx = IndexKeyOrder {
+            arena: arena.view_of(),
+            spans: spans.view_of(),
+            trees: cat.trees.view_of(),
+            tree_idx: tree.raw.to_u64(),
+            key_terms: nkeys.to_u32(),
+        }
+        let opts = RadixSortOptions {
+            desc0: term0.direction is .Desc,
+            coll0: term0.coll,
+            single: nkeys == 1,
+            ords_nd: true,
+        }
+        let _ = sort_radix_entries(ctx, opts, mut order)
+    }
+    .Some(IndexKeys { arena, spans, order })
+}
+
+/// Build an empty secondary index root from sorted in-memory `IndexKeys`.
+/// Validates any `UNIQUE` prefix (allowing repeated prefixes containing NULL)
+/// before touching any page so a conflict leaves the transaction editable.
+priv fn build_sorted_index_keys(mut p: Pager, spec: TreeSpec, k: IndexKeys) needs { std.sys.Fs } fails { Error } {
+    require_edit(p)?
+    let empty = tr_node(mut p, spec, .Current, spec.root)?
+    if empty.count != 0 || !(empty.kind is .IndexLeaf) { fail Error.Corrupt }
+    let n = k.order.len()
+    if spec.unique is .Terms(u) {
+        let lrec = rec_new()
+        let rrec = rec_new()
+        for i in 1..n {
+            let prev = k.record(i - 1)
+            let cur = k.record(i)
+            if compare_split(spec, prev, cur, u, mut lrec, mut rrec)? is .Equal &&
+                !bk_null_prefix(spec, cur, u, mut rrec)? {
+                fail_constraint(mut p, EXT_CONSTRAINT_UNIQUE)?
+            }
+        }
+    }
+    errdefer { p.phase = .Poisoned }
+    let b = builder(spec.root, .Index, p.pool.geometry)
+    let at = 0u64
+    let input: Feed = if at < n { .Cell(0, k.record(at)) } else { .Finish }
+    loop {
+        match feed(mut b, input)? {
+            .More => {
+                at += 1
+                input = if at < n { .Cell(0, k.record(at)) } else { .Finish }
             }
             .Allocate(h) => input = .Address(bk_grant(mut p, spec, h)?)
             .Emit(id) => {

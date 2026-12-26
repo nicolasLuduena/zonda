@@ -1,6 +1,6 @@
 # Zonda
 
-Zonda is a local-first, non-destructive creative studio and media composition workspace built in Blood (`0.0.19`), featuring a strict layered architecture (`pkg/time` exact rational/integer ticks, `pkg/doc` core, `pkg/proto`, `pkg/engine`, `apps/render` GPU rendering, `apps/zondad` local daemon, `apps/zonda_cli` CLI, and `apps/zonda_ui` desktop UI with Fluent BCP-47 i18n and agent-native Plugins, Skills, and ACP integration).
+Zonda is a local-first, non-destructive creative studio and media composition workspace built in Blood (`0.0.23`), featuring a strict layered architecture (`pkg/time` exact rational/integer ticks, `pkg/doc` core, `pkg/proto`, `pkg/engine`, `apps/render` GPU rendering, `apps/zondad` local daemon, `apps/zonda_cli` CLI, and `apps/zonda_ui` desktop UI with Fluent BCP-47 i18n and agent-native Plugins, Skills, and ACP integration).
 
 Layer order (`docs/adr/0001-crate-dag-and-boundaries.md`), lowest first: `time` → `doc` → `proto` → `engine`, `render`, `media`, `plugin` → `acp` → `daemon` → `UI`. The UI reaches the engine only through the daemon.
 
@@ -21,13 +21,15 @@ There are three nested Blood workspaces. Blood loads the whole workspace even wh
 | `.` | Everything: `apps/` (window programs, daemon, CLI) and packages that call C | `tools/build-bin APP.main -o out/APP` (shared cache + lock-recheck), `tools/heavy tools/blood test apps/APP` (path form avoids symbol clashes like `probe`; bare `test` runs 1,300 `ui` tests) |
 | `vendor/blood/` | Upstream's `ui` with our Linux host patch | `../../tools/blood test pkg/ui` |
 
-`tools/blood` is the pinned `0.0.19` toolchain and fetches what it lacks (toolchain, `wgpu-native`, HarfBuzz) into `${ZONDA_BLOOD_CACHE:-$HOME/.cache/zonda}`. Read `tools/blood guide`, `guide std`, `guide ffi` before writing Blood; the language is newer than your training.
+`tools/blood` is the pinned `0.0.23` toolchain and fetches what it lacks (toolchain, `wgpu-native`, HarfBuzz) into `${ZONDA_BLOOD_CACHE:-$HOME/.cache/zonda}`. Read `tools/blood guide`, `guide std`, `guide ffi` before writing Blood; the language is newer than your training.
 
 The tests in `pkg/acp/acceptance_client_tests.blood` that start the mock agent (`apps/mock_acp`) fail with `MockBinaryNotFound` until you build it: `tools/build-bin mock_acp.main -o out/zonda-mock-acp`, from `.`. They look in `out/`; `ZONDA_MOCK_ACP_BIN` names another one, by its absolute path. The daemon never looks in its working folder, only beside itself and on `PATH`.
 
 Commit new files before timing a build: uncommitted ones make checks several times slower.
 
-The first build in a new checkout takes over the build store of the checkout with the nearest commit, in about a second (`tools/warm-store`), where the file system can share blocks. It leaves a store that is in use, changed in the last seconds, or that others can write to; with none left, the build starts from nothing. To start from nothing yourself, make an empty `.blood` folder first.
+Each workspace has its build store outside the checkout, at `${ZONDA_BLOOD_CACHE:-$HOME/.cache/zonda}/stores/<path of the workspace>/.blood`. Two builds in one workspace at the same time end the first with `superseded by a newer owner`.
+
+The first build in a new checkout takes over the build store of the checkout with the nearest commit, in about a second (`tools/warm-store`), where the file system can share blocks. It leaves a store that is in use, changed in the last seconds, or that others can write to; with none left, the build starts from nothing. It also deletes the stores of checkouts that are gone. To start from nothing yourself, set `BLOOD_DB` to a new folder outside the checkout.
 
 ## Sharing the machine
 
@@ -64,16 +66,16 @@ Language:
 | Trap | Instead |
 |---|---|
 | `for x in [24, 30]` is refused as untyped | Suffix the first element: `24i64` |
-| `match try f() {` reads `{` as a closure | Bind the result first |
 | `x?` on an `Option` returns from the function | `let .Some(v) = x else { .. }` |
 | There is no `i128` | `std.u64.mul_wide` and `div_rem_wide` |
 | `"\$"` is not an escape | `"$$"` |
 | `find` and `find_from` fail when nothing is found | Wrap them in `try` |
 | Fixed arrays have no `.contains` | A `match` or a `Vec` |
-| Closures can't be stored in a variable or field | A named function |
+| A closure that captures can't be stored in a variable or field | A named function, or `let f: fn(u64) -> u64 = { x => x + 1 }` without captures |
+| `if x is .Some(v)` binds a copy that can't be changed in place | `.Some(held) { let v = held; .. }`, and put it back where it belongs |
+| A dot-call on a type of a package that isn't in `deps` is refused | Add the package; in `apps/zonda_ui` never the engine |
 | JSON decoding ignores unknown fields by default | `@std.Json(deny_unknown_fields)` |
 | `catch` guards can't call functions with `needs` | Test inside the arm |
-| A scope with more than eight `fork`s in its text passes `check` and fails `build` with `UseUninit` | One `fork` in a loop, with an `if` inside |
 | A match arm returning `text[..n]` makes the whole result a borrow | `"${text[..n]}"` |
 
 C and shaders:

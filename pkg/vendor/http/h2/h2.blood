@@ -231,6 +231,10 @@ priv enum H2Send { AwaitReply, Sending, Streaming, Complete }
 @derive(Copy, Eq)
 priv enum H2StreamEnd { Open, DataEnd, Trailers, Done }
 
+/// Server-side `Expect: 100-continue` transition state for one stream.
+@derive(Copy, Eq)
+priv enum H2ContinueState { Idle, Sent, ResetReserved }
+
 priv struct H2Stream {
     priv id: u32,
     priv send_window: i64,
@@ -255,6 +259,8 @@ priv struct H2Stream {
     priv out_length: Option<u64> = .None,
     priv out_total: u64 = 0,
     priv out_no_content: bool = false,
+    /// Server-side 100 Continue emission and pre-emit refusal-reset reservation state.
+    priv continue_state: H2ContinueState = .Idle,
 }
 
 @derive(Copy)
@@ -314,6 +320,8 @@ pub struct H2Conn {
     priv frames_received: u64 = 0,
     /// Stream resets this connection has caused (see [[H2_MAX_RESETS]]).
     priv resets: u64 = 0,
+    /// Unspent `max_resets` slots reserved for pending refusal `RST_STREAM(NO_ERROR)` frames.
+    priv reserved_resets: u64 = 0,
     /// Streams this endpoint reset: in-flight peer frames on them stay legal (RFC 9113 §5.1).
     priv local_resets: H2Ring = H2Ring {},
     /// Streams retired or dropped: a later HEADERS or DATA is STREAM_CLOSED.
@@ -331,6 +339,9 @@ pub struct H2Conn {
     priv hpack_epoch: u64 = 0,
     /// True only while the latest epoch step came from an uncommitted [[H2Conn.begin_grpc_ok_into]].
     priv grpc_ok_speculative: bool = false,
+    /// Stream ID whose refusal-reset reservation was newly acquired by the latest uncommitted
+    /// [[H2Conn.begin_grpc_ok_into]] (0 when none). Cleared by [[h2_hpack_touch]].
+    priv grpc_ok_reserved_stream: u32 = 0,
     /// Single in-flight fused unary token emitted by [[H2Conn.try_grpc_unary]].
     priv pending_unary: Option<H2PendingUnary> = .None,
     priv frame: std.bytes.Bytes,
@@ -473,6 +484,7 @@ priv fn h2_next_conn_id() -> u64 {
 priv fn h2_hpack_touch(mut c: H2Conn) {
     c.hpack_epoch += 1u64
     c.grpc_ok_speculative = false
+    c.grpc_ok_reserved_stream = 0u32
 }
 
 @inline(always)
@@ -775,19 +787,47 @@ priv fn h2_recently_closed(c: H2Conn, id: u32) -> bool {
     h2_ring_has(c.closed, id)
 }
 
+/// Verifies that spent plus reserved resets can fit one more slot without overflow.
+@inline(always)
+priv fn h2_check_reset_budget(c: H2Conn) fails { H2Error } {
+    if c.resets >= c.cfg.max_resets || c.reserved_resets >= c.cfg.max_resets - c.resets {
+        fail h2_error(0, .EnhanceYourCalm)
+    }
+}
+
 /// Counts one stream reset against [[H2_MAX_RESETS]]: past it the connection is refused.
 priv fn h2_note_reset(mut c: H2Conn) fails { H2Error } {
-    if c.resets >= c.cfg.max_resets { fail h2_error(0, .EnhanceYourCalm) }
+    h2_check_reset_budget(c)?
     c.resets += 1
 }
 
-/// Credits one cleanly completed stream back to the reset budget, never below zero.
+/// Check the combined reset budget, queueing `GOAWAY` and aborting on exhaustion.
+priv fn h2_check_reset_or_abort(mut c: H2Conn, mut out: std.bytes.Bytes) fails { H2Error } {
+    try { h2_check_reset_budget(c)? } catch {
+        err => {
+            h2_goaway(mut c, err.code, mut out)
+            h2_abort(mut c)
+            fail err
+        },
+    }
+}
+
+/// Charge one spent reset against `max_resets`, queueing `GOAWAY` and aborting on exhaustion.
+priv fn h2_charge_reset_or_abort(mut c: H2Conn, mut out: std.bytes.Bytes) fails { H2Error } {
+    h2_check_reset_or_abort(mut c, mut out)?
+    c.resets += 1
+}
+
+/// A cleanly completed stream pays back one reset and one dynamic table's worth of HPACK
+/// name work, so a regular request can reinsert one long name even on highly compressed wire.
 @inline(always)
 priv fn h2_credit(mut c: H2Conn) {
     if c.resets > 0 { c.resets -= 1 }
+    c.decoder.credit_stream()
 }
 
 priv fn h2_drop(mut c: H2Conn, index: u64) {
+    h2_refund_refusal_reset(mut c, index)
     let id = c.streams[index].id
     h2_remember(mut c.closed, id)
     let queued = c.streams[index].pending.body.len()
@@ -858,6 +898,77 @@ pub fn H2Conn.send_credit(c: H2Conn, id: u32) -> i64 {
     let .Some(i) = h2_find(c, id) else { return 0 }
     if !(c.streams[i].outgoing is .Streaming) { return 0 }
     std.num.min<i64>(c.send_window, c.streams[i].send_window)
+}
+
+/// Whether an unapproved `100 Continue` expectation still has no received request content.
+@inline(always)
+priv fn h2_continue_unstarted(c: H2Conn, slot: u64) -> bool {
+    c.streams[slot].incoming is .Body
+        && c.streams[slot].recv_body == 0
+        && c.streams[slot].meta.expect is .Continue
+        && !(c.streams[slot].continue_state is .Sent)
+}
+
+/// Whether a server stream can still emit its requested `100 Continue`.
+@inline(always)
+priv fn h2_continue_eligible(c: H2Conn, slot: u64) -> bool {
+    c.role is .Server
+        && c.streams[slot].outgoing is .AwaitReply
+        && c.streams[slot].continue_state is .Idle
+        && h2_continue_unstarted(c, slot)
+}
+
+/// Refund an unspent refusal-reset reservation once the stream no longer needs a
+/// `RST_STREAM(NO_ERROR)` (request content arrived, the peer finished, or the stream dropped).
+@inline(always)
+priv fn h2_refund_refusal_reset(mut c: H2Conn, slot: u64) {
+    if c.streams[slot].continue_state is .ResetReserved {
+        c.streams[slot].continue_state = .Idle
+        if c.reserved_resets > 0 { c.reserved_resets -= 1 }
+    }
+}
+
+/// Move a stream's pending refusal-reset reservation into spent `resets` before emitting reset.
+@inline(always)
+priv fn h2_consume_refusal_reset(mut c: H2Conn, slot: u64) {
+    if c.streams[slot].continue_state is .ResetReserved {
+        c.streams[slot].continue_state = .Idle
+        if c.reserved_resets > 0 { c.reserved_resets -= 1 }
+        c.resets += 1
+    }
+}
+
+/// Reserve one `max_resets` slot before emitting or queueing `END_STREAM` on an unapproved
+/// streaming server `expect: 100-continue` stream. Idempotent when already reserved.
+priv fn h2_reserve_refusal_reset(
+    mut c: H2Conn,
+    slot: u64,
+    mut out: std.bytes.Bytes,
+) fails { H2Error } {
+    if !(c.role is .Server) || !(c.cfg.mode is .Streaming) { return }
+    if c.streams[slot].continue_state is .ResetReserved { return }
+    if !h2_continue_unstarted(c, slot) { return }
+    h2_check_reset_or_abort(mut c, mut out)?
+    c.reserved_resets += 1
+    c.streams[slot].continue_state = .ResetReserved
+}
+
+/// Claim the one `100 Continue` response permitted for a stream.
+@inline(always)
+priv fn h2_begin_continue(mut c: H2Conn, slot: u64) -> bool {
+    if !h2_continue_eligible(c, slot) { return false }
+    c.streams[slot].continue_state = .Sent
+    true
+}
+
+/// True when `id` is a live server stream in `H2Mode.Streaming` whose request carried
+/// `expect: 100-continue`, whose request body has neither started nor ended, and to which neither
+/// `100 Continue` nor final response headers have been sent (or begun with
+/// [[H2Conn.begin_grpc_ok_into]]) yet.
+pub fn H2Conn.expects_continue(c: H2Conn, id: u32) -> bool {
+    if !(c.cfg.mode is .Streaming) { return false }
+    let .Some(slot) = h2_find(c, id) else { return false }
+    h2_continue_eligible(c, slot)
 }
 
 priv fn h2_goaway(mut c: H2Conn, code: H2Code, mut out: std.bytes.Bytes) {
@@ -1018,4 +1129,5 @@ priv fn h2_abort(mut c: H2Conn) {
     c.stream_index_fill = 0
     c.queued_send_total = 0
     c.recv_buffered_total = 0
+    c.reserved_resets = 0
 }

@@ -44,7 +44,7 @@ priv fn pin_files_in(mut f: Files, access: Access, shared_open: bool) -> (Guard,
         .Lost => fail Error.Io,
     }
     let held: MainLock = if lock_exclusive { .Exclusive } else { .Shared }
-    let post = guard_verify_slot(main.raw, path)?
+    let post = guard_verify_slot(main.raw, path, .AllowAliases)?
     if !same_regular_file(post, pre) { fail Error.Busy }
     let journal = regular_stat(f.journal_name)?
     let wal = regular_stat(f.wal_name)?
@@ -56,8 +56,8 @@ priv fn pin_files_in(mut f: Files, access: Access, shared_open: bool) -> (Guard,
     if access is .Exclusive && shm is .Some(s) &&
         (s.len != 0 && s.len % GUARD_SHM_REGION != 0) { fail Error.Busy }
     sidecars_distinct(pre, journal, wal, shm)?
-    if journal is .Some(j) { f.journal = .Some(guard_open_existing(f.journal_name, how, j)?) }
-    if wal is .Some(w) { f.wal = .Some(guard_open_existing(f.wal_name, how, w)?) }
+    if journal is .Some(j) { f.journal = .Some(guard_open_existing(f.journal_name, how, j, input_links(access))?) }
+    if wal is .Some(w) { f.wal = .Some(guard_open_existing(f.wal_name, how, w, input_links(access))?) }
     if shm is .Some(s) {
         if access is .Exclusive && !lock_exclusive {
             match guard_try_upgrade_main_exclusive(main.raw)? {
@@ -97,56 +97,77 @@ priv enum IndexRights { ReadOnly, ReadWrite }
 
 @inline
 pub fn bsqlite.internal.inspect_index(bytes: [u8]) -> Published fails { Error } {
-    inspect_index_inner(bytes)?
+    inspect_guard_index(bytes)?.published
 }
 
 @inline
 priv fn inspect_index(bytes: [u8]) -> Published fails { Error } {
-    inspect_index_inner(bytes)?
+    inspect_guard_index(bytes)?.published
 }
 
-priv fn inspect_index_inner(bytes: [u8]) -> Published fails { Error } {
-    if bytes.len < GUARD_SHM_PREFIX { fail Error.Busy }
-    // Read copy 2 before copy 1 (reverse of publication order) so a torn
-    // header update is always detected as a mismatch. Both copies must be
-    // initialized and identical, and the native checksum covers the first
-    // 40 bytes (never the two checksum words).
-    let copy2 = bytes[48..96]
-    let copy1 = bytes[0..48]
-    if !copy2.eq(copy1) || bytes[12] != 1 || bytes[13] > 1 { fail Error.Busy }
-    if le32(bytes, 0)? != WAL_VERSION { fail Error.Busy }
+/// Validate the post-header words (`nBackfill`, `nBackfillAttempted`, and
+/// `aReadMark[0] == 0`) of a `GUARD_SHM_PREFIX`-byte snapshot against `frame`,
+/// returning `nBackfill`. Caller guarantees `bytes.len() >= GUARD_SHM_PREFIX`.
+@inline(always)
+priv fn inspect_index_tail(bytes: [u8], frame: u32) -> u32 fails { Error } {
+    let backfill = std.bytes.load_u32_le(bytes, GUARD_SHM_BACKFILL)
+    let attempted = std.bytes.load_u32_le(bytes, GUARD_SHM_ATTEMPTED)
+    if backfill > attempted || attempted > frame ||
+        std.bytes.load_u32_le(bytes, GUARD_SHM_MARKS) != 0 {
+        fail .Busy
+    }
+    backfill
+}
+
+/// Validate and decode a `GUARD_SHM_PREFIX`-byte snapshot whose two 48-byte
+/// header copies have already been verified equal by the caller. The leading
+/// length check is defensive; current callers already guarantee it.
+@inline
+priv fn inspect_index_matched(bytes: [u8]) -> GuardIndex fails { Error } {
+    if bytes.len() < GUARD_SHM_PREFIX { fail .Busy }
+    if bytes[12] != 1 || bytes[13] > 1 { fail .Busy }
+    if std.bytes.load_u32_le(bytes, 0) != WAL_VERSION { fail .Busy }
     let (x, y) = wal_cksum(bytes[0..40], 0, 0, false)
-    if x != le32(bytes, 40)? || y != le32(bytes, 44)? { fail Error.Busy }
-    let frame: u32 = le32(bytes, 16)?
-    let pages: u32 = le32(bytes, 20)?
-    let raw_size: u64 = le16(bytes, 14)?.to_u64()
-    let size: u64 = if raw_size == 1 { MAX_PAGE_SIZE } else { raw_size }
-    let backfill: u32 = le32(bytes, GUARD_SHM_BACKFILL)?
-    let attempted = le32(bytes, GUARD_SHM_ATTEMPTED)?
-    if backfill > attempted || attempted > frame { fail Error.Busy }
+    if x != std.bytes.load_u32_le(bytes, 40) || y != std.bytes.load_u32_le(bytes, 44) { fail .Busy }
+    let frame = std.bytes.load_u32_le(bytes, 16)
+    let pages = std.bytes.load_u32_le(bytes, 20)
+    let raw_size = std.bytes.load_u16_le(bytes, 14).to_u64()
+    let size = if raw_size == 1 { MAX_PAGE_SIZE } else { raw_size }
+    let backfill = inspect_index_tail(bytes, frame)?
     // Recovery can leave szPage and nPage zero; a restart may instead retain
-    // the preceding transaction's page size and count.
+    // the preceding transaction's page size and count. Like SQLite's
+    // walIndexTryHdr, aReadMark[1..4] are not range-checked here: a mark past
+    // mxFrame is ignored by slot selection and checkpointing, and overwritten
+    // when the slot is next claimed under its exclusive lock.
     if frame == GUARD_MARK_UNUSED || pages == 0xffff_ffff || (frame != 0 && pages == 0) ||
-        ((frame != 0 || size != 0) && !page_size_valid(size)) ||
-        le32(bytes, GUARD_SHM_MARKS)? != 0 { fail Error.Busy }
-    for i in 1..GUARD_SHM_READERS {
-        let mark: u32 = le32(bytes, GUARD_SHM_MARKS + i * 4)?
-        if mark != GUARD_MARK_UNUSED && mark > frame { fail Error.Busy }
-    }
-    Published {
-        change: le32(bytes, 8)?, end: frame, pages, size,
+        ((frame != 0 || size != 0) && !page_size_valid(size)) { fail .Busy }
+    let published = Published {
+        change: std.bytes.load_u32_le(bytes, 8), end: frame, pages, size,
         big: bytes[13] == 1,
-        salt1: be32(bytes, 32)?, salt2: be32(bytes, 36)?,
-        sum1: le32(bytes, 24)?, sum2: le32(bytes, 28)?,
+        salt1: std.bytes.load_u32_be(bytes, 32), salt2: std.bytes.load_u32_be(bytes, 36),
+        sum1: std.bytes.load_u32_le(bytes, 24), sum2: std.bytes.load_u32_le(bytes, 28),
     }
+    GuardIndex { published, backfill }
 }
 
-priv fn pin_live(fd: std.os.Fd, rights: IndexRights) -> LivePin needs { std.sys.Fs } fails { Error } {
+priv fn inspect_guard_index(bytes: [u8]) -> GuardIndex fails { Error } {
+    if bytes.len() < GUARD_SHM_PREFIX { fail .Busy }
+    // Both copied 48-byte headers must be initialized and identical; the
+    // native checksum covers the first 40 bytes (never the two checksum words).
+    // Read ordering against concurrent writers is enforced when sampling the
+    // live index (see `guard_read_prefix`).
+    if !bytes[0..48].eq(bytes[48..96]) { fail .Busy }
+    inspect_index_matched(bytes)?
+}
+
+priv fn pin_live(
+    fd: std.os.Fd, rights: IndexRights, name: Option<str>,
+) -> LivePin needs { std.sys.Fs } fails { Error } {
     let before = std.bytes.Bytes.new()
     let after = std.bytes.Bytes.new()
     let none = no_shm_maps()
     defer drop_shm_maps(move none)
-    match guard_pin_live_keep(fd, rights, .None, none.view_linear(), mut before, mut after)? {
+    match guard_pin_live_keep(fd, rights, .None, none.view_linear(), mut before, mut after, name)? {
         .Pinned(pin) => pin,
         .Lost => fail Error.Io,
     }
@@ -158,12 +179,15 @@ priv fn pin_live(fd: std.os.Fd, rights: IndexRights) -> LivePin needs { std.sys.
 /// Answers `.Lost` without retrying when abandoning a provisional or upgraded
 /// slot fails, leaving its lock held. `maps` holds at most one live view of
 /// this very index (see [[ShmMap]]).
-priv fn guard_pin_live_keep(fd: std.os.Fd, rights: IndexRights, keep: Option<u32>, maps: [ShmMap], mut before: std.bytes.Bytes, mut after: std.bytes.Bytes) -> SlotPin needs { std.sys.Fs } fails { Error } {
+priv fn guard_pin_live_keep(
+    fd: std.os.Fd, rights: IndexRights, keep: Option<u32>, maps: [ShmMap],
+    mut before: std.bytes.Bytes, mut after: std.bytes.Bytes, name: Option<str>,
+) -> SlotPin needs { std.sys.Fs } fails { Error } {
     let writable: bool = rights is .ReadWrite
     // A commit can separate the two header copies at any read. Retry only the
     // sampling window, never a query.
     for _ in 0..16 {
-        let sampled = try { guard_pin_sample(fd, writable, maps, mut before, mut after, keep)? }
+        let sampled = try { guard_pin_sample(fd, writable, maps, mut before, mut after, keep, name)? }
         match sampled {
             .Ok(.Pinned(pin)) => return .Pinned(pin),
             .Ok(.Lost) => return .Lost,
@@ -232,18 +256,23 @@ priv fn zero_idle_index(mut p: Pager, zeroed: Option<u64>) -> u64 needs { std.sy
         try std.sys.Fs.stat_fd(fd)
     }) {
         .Ok(st) => st,
-        .Err(_) => fail Error.Io,
+        .Err(e) => fail io_to_err(e),
     }
     if held.file_id() != .Some(shm.id) || held.len == 0 || held.len % GUARD_SHM_REGION != 0 { fail Error.Busy }
+    let pinned = descriptor_pinned_wal(p)
+    // A pinned file was admitted with one link. Zero can mean it has since
+    // been unlinked; preserve that descriptor-only lease, but never clear
+    // an index with a known additional name. Named proofs still require one.
+    if held.nlink != 1 && !(pinned && held.nlink == 0) { fail Error.Io }
     // A commit after the first finds both copies already zero: no read when
     // this hold left them so at this length, otherwise one read, no write.
     if zeroed is .Some(len) && len == held.len { return held.len }
     if idle_headers_zero(mut p)? { return held.len }
     // A descriptor-pinned lease clears the index it holds, as stock SQLite
     // does; any other proves the names first.
-    if !descriptor_pinned_wal(p) {
-        guard_verify_names(p.files)?
-        let got = guard_verify_slot(shm.raw, p.files.shm_name)?
+    if !pinned {
+        guard_verify_names(p.files, .Single)?
+        let got = guard_verify_slot(shm.raw, p.files.shm_name, .Single)?
         if got.file_id() != .Some(shm.id) || got.len == 0 || got.len % GUARD_SHM_REGION != 0 { fail Error.Busy }
     }
     // Copy 1 at offset 48 goes first, then copy 0 at offset 0; nBackfill, the
@@ -259,15 +288,17 @@ priv fn zero_idle_index(mut p: Pager, zeroed: Option<u64>) -> u64 needs { std.sy
 
 /// Recheck the entire sampled namespace under the index locks before a
 /// mark write or idle invalidation. A different sidecar needs a fresh pin.
-priv fn guard_verify_names_mode(f: Files, allow_new_wal: bool) needs { std.sys.Fs } fails { Error } {
+priv fn guard_verify_names_mode(
+    f: Files, allow_new_wal: bool, links: LinkPolicy,
+) needs { std.sys.Fs } fails { Error } {
     let .Some(main) = f.main else { fail Error.Busy }
-    check_name(f.path, main)?
-    if !allow_new_wal || f.wal is .Some { check_slot(f.wal_name, f.wal)? }
-    check_slot(f.journal_name, f.journal)?
+    check_name(f.path, main, .AllowAliases)?
+    if !allow_new_wal || f.wal is .Some(_) { check_slot(f.wal_name, f.wal, links)? }
+    check_slot(f.journal_name, f.journal, links)?
 }
 
-priv fn guard_verify_names(f: Files) needs { std.sys.Fs } fails { Error } {
-    guard_verify_names_mode(f, false)?
+priv fn guard_verify_names(f: Files, links: LinkPolicy) needs { std.sys.Fs } fails { Error } {
+    guard_verify_names_mode(f, false, links)?
 }
 
 priv fn guard_lock_error(err: std.sys.IoError) -> Error {
@@ -280,10 +311,10 @@ priv fn guard_lock_error(err: std.sys.IoError) -> Error {
             } else if code == std.os.ENOSYS || code == std.os.ENOTSUP || code == eopnotsupp {
                 Error.Unsupported
             } else {
-                Error.Io
+                io_to_err(err)
             }
         }
-        _ => Error.Io,
+        _ => io_to_err(err),
     }
 }
 
@@ -309,9 +340,11 @@ priv fn guard_try_slot(raw: i32, mode: std.os.FlockMode) -> bool needs { std.sys
     }
 }
 
-priv fn guard_verify_slot(raw: i32, name: str) -> std.sys.Stat needs { std.sys.Fs } fails { Error } {
+priv fn guard_verify_slot(
+    raw: i32, name: str, links: LinkPolicy,
+) -> std.sys.Stat needs { std.sys.Fs } fails { Error } {
     match fd_io(raw, |fd: std.os.Fd| -> Result<std.sys.Stat, Error> {
-        try verify_locked_path(name, fd)
+        try verify_locked_path(name, fd, links)
     }) {
         .Ok(value) => value,
         .Err(e) => fail e,
@@ -320,29 +353,41 @@ priv fn guard_verify_slot(raw: i32, name: str) -> std.sys.Stat needs { std.sys.F
 
 /// A reader opens the main file read-write when the filesystem allows it so
 /// its shared main lock can be upgraded to exclusive for the alone probe; a
-/// read-only file or filesystem falls back to a read descriptor.
+/// read-only or full filesystem falls back to a read descriptor.
 priv fn guard_open_main(name: str, access: Access, pre: std.sys.Stat) -> FileRef needs { std.sys.Fs } fails { Error } {
-    if !(access is .Reader) { return guard_open_existing(name, .ReadWrite, pre)? }
-    let writable: Option<FileRef> = try { .Some(guard_open_existing(name, .ReadWrite, pre)?) } catch {
-        Error.Io => .None,
+    if !(access is .Reader) { return guard_open_existing(name, .ReadWrite, pre, .AllowAliases)? }
+    let writable: Option<FileRef> = try { .Some(guard_open_existing(name, .ReadWrite, pre, .AllowAliases)?) } catch {
+        Error.Io | Error.Full => .None,
         e => fail e,
     }
     if writable is .Some(held) { return held }
-    guard_open_existing(name, .Read, pre)?
+    guard_open_existing(name, .Read, pre, .AllowAliases)?
 }
 
 /// Open a sampled name, prove the pre-open, pinned and post-open identities
-/// agree, then adopt the descriptor exactly once.
-priv fn guard_open_existing(name: str, how: std.sys.OpenHow, pre: std.sys.Stat) -> FileRef needs { std.sys.Fs } fails { Error } {
+/// agree, then adopt the descriptor exactly once. Mutable sidecars must be
+/// singly linked; main and read-only WAL/journal inputs may have aliases.
+priv fn guard_open_existing(
+    name: str, how: std.sys.OpenHow, pre: std.sys.Stat, links: LinkPolicy,
+) -> FileRef needs { std.sys.Fs } fails { Error } {
     if !has_file_identity(pre) { fail Error.Io }
+    if links is .Single && pre.nlink != 1 { fail Error.Io }
     let fd: std.os.Fd = try { std.sys.Fs.open(name, how)? } catch {
-        std.sys.IoError { kind, .. } => {
-            if kind is .NotFound { fail Error.Busy }
-            fail Error.Io
+        e => {
+            if e.kind is .NotFound { fail Error.Busy }
+            fail io_to_err(e)
         }
     }
+    guard_adopt_existing(name, move fd, pre, links)?
+}
+
+/// Keep open failures separate from the identity and link proof: a reader
+/// may decline an unavailable SHM handle, never a failed proof.
+priv fn guard_adopt_existing(
+    name: str, move fd: std.os.Fd, pre: std.sys.Stat, links: LinkPolicy,
+) -> FileRef needs { std.sys.Fs } fails { Error } {
     errdefer std.sys.close_quiet(move fd)
-    let got: std.sys.Stat = verify_locked_path(name, fd)?
+    let got: std.sys.Stat = verify_locked_path(name, fd, links)?
     if !same_regular_file(got, pre) { fail Error.Busy }
     let .Some(id) = got.file_id() else { fail Error.Io }
     FileRef { id, raw: adopt_fd(move fd), reader: -1 }
@@ -429,8 +474,8 @@ priv fn guard_pin_absent(mut f: Files, path: str, access: Access) -> Guard needs
     if wal is .Some(w) && !has_file_identity(w) { fail Error.Io }
     if journal is .Some(j) && wal is .Some(w) && same_regular_file(j, w) { fail Error.Io }
     let how: std.sys.OpenHow = if access is .Reader { .Read } else { .ReadWrite }
-    if journal is .Some(j) { f.journal = .Some(guard_open_existing(f.journal_name, how, j)?) }
-    if wal is .Some(w) { f.wal = .Some(guard_open_existing(f.wal_name, how, w)?) }
+    if journal is .Some(j) { f.journal = .Some(guard_open_existing(f.journal_name, how, j, input_links(access))?) }
+    if wal is .Some(w) { f.wal = .Some(guard_open_existing(f.wal_name, how, w, input_links(access))?) }
     .Absent
 }
 
@@ -452,7 +497,7 @@ priv fn guard_take_write_span(raw: i32, span: u64) needs { std.sys.Fs } fails { 
 priv fn guard_claim_offline_index(raw: i32, name: str, pre: std.sys.Stat, span: u64) -> Guard needs { std.sys.Fs } fails { Error } {
     guard_take_write_span(raw, span)?
     errdefer guard_unlock_with_dms(raw, GUARD_WAL_WRITE_LOCK, span)
-    let verified = guard_verify_slot(raw, name)?
+    let verified = guard_verify_slot(raw, name, .Single)?
     if !same_regular_file(verified, pre) || verified.len != pre.len { fail Error.Busy }
     .IdleLocked
 }
@@ -487,7 +532,7 @@ priv fn guard_shm_distinct(f: Files, id: std.sys.FileId) fails { Error } {
 
 priv fn guard_shm_stat_distinct(f: Files, st: std.sys.Stat) fails { Error } {
     let .Some(id) = st.file_id() else { fail Error.Io }
-    if !(st.kind is .File) { fail Error.Io }
+    if !(st.kind is .File) || st.nlink != 1 { fail Error.Io }
     guard_shm_distinct(f, id)?
 }
 
@@ -508,16 +553,14 @@ priv fn guard_pin_shm(mut f: Files, pre: std.sys.Stat, access: Access) -> Guard 
         // Never advertise a live participant from a new DMS owner, and never
         // write the index while a real owner has it live.
         if !guard_try_slot(raw, .RangeExclusive { start: GUARD_WAL_WRITE_LOCK, len: span + 1 })? { fail Error.Busy }
-        let got = guard_verify_slot(raw, f.shm_name)?
+        let got = guard_verify_slot(raw, f.shm_name, .Single)?
         if !same_regular_file(got, pre) { fail Error.Busy }
         if got.len != pre.len { fail Error.Busy }
         return .IdleLocked
     }
-    // An O_RDONLY shm cannot be serialized through WAL_RECOVER_LOCK or
-    // recovered/rebuilt. Fail closed rather than trust stale crashed shared
-    // memory or allow two provisional read-only openers to validate each other.
+    // A read-only index cannot serialize recovery or install a read mark.
     if !writable { fail Error.Busy }
-    match guard_join_shm_dms(f, raw, .Stat(pre))? {
+    match guard_join_shm_dms(f, raw, .Stat(pre), input_links(access))? {
         .FirstOwner => guard_claim_offline_index(raw, f.shm_name, pre, span)?,
         .Live(pin) => .Live(pin),
     }
@@ -540,7 +583,9 @@ priv enum ShmJoin {
 
 /// Serialize first-owner detection and live join under `WAL_RECOVER_LOCK` so
 /// provisional openers never mutually validate a crashed index.
-priv fn guard_join_shm_dms(f: Files, raw: i32, expected: ShmIdentity) -> ShmJoin needs { std.sys.Fs } fails { Error } {
+priv fn guard_join_shm_dms(
+    f: Files, raw: i32, expected: ShmIdentity, links: LinkPolicy,
+) -> ShmJoin needs { std.sys.Fs } fails { Error } {
     if !guard_try_slot(raw, .RangeExclusive { start: GUARD_WAL_RECOVER_LOCK, len: 1 })? {
         fail Error.Busy
     }
@@ -563,15 +608,15 @@ priv fn guard_join_shm_dms(f: Files, raw: i32, expected: ShmIdentity) -> ShmJoin
     }
     guard_unlock_raw(raw, GUARD_WAL_RECOVER_LOCK, 1)
     recover_held = false
-    let got = guard_verify_slot(raw, f.shm_name)?
+    guard_verify_names(f, links)?
+    let got = guard_verify_slot(raw, f.shm_name, .Single)?
     match expected {
         .Stat(pre) => if !same_regular_file(got, pre) { fail Error.Busy },
         .FileId(id) => if got.file_id() != .Some(id) { fail Error.Busy },
     }
     if got.len == 0 || got.len % GUARD_SHM_REGION != 0 { fail Error.Busy }
-    guard_verify_names(f)?
     let pin = match fd_io(raw, |fd: std.os.Fd| -> Result<LivePin, Error> {
-        try pin_live(fd, .ReadWrite)
+        try pin_live(fd, .ReadWrite, .Some(f.shm_name.clone()))
     }) {
         .Ok(value) => value,
         .Err(e) => fail e,
@@ -579,24 +624,22 @@ priv fn guard_join_shm_dms(f: Files, raw: i32, expected: ShmIdentity) -> ShmJoin
     .Live(pin)
 }
 
-/// Open the WAL index for read-write access (falling back to a read-only
-/// probe handle so `guard_pin_shm` can fail closed with `Busy`). Identity
-/// changes are `Busy` and never trigger the narrower retry.
-priv fn guard_open_shm(name: str, pre: std.sys.Stat, access: Access) -> (FileRef, bool) needs { std.sys.Fs } fails { Error } {
-    if access is .Exclusive || access is .SharedWriter {
-        let held = guard_open_existing(name, .ReadWrite, pre)?
-        return (held, true)
+/// Even a reader needs a writable index for the recovery lock and read marks.
+/// Fall back to a read-only probe only on an open error, never on a failed
+/// identity or link proof. A caller cannot join using the probe.
+priv fn guard_open_shm(
+    name: str, pre: std.sys.Stat, access: Access,
+) -> (FileRef, bool) needs { std.sys.Fs } fails { Error } {
+    if !(access is .Reader) { return (guard_open_existing(name, .ReadWrite, pre, .Single)?, true) }
+    if !has_file_identity(pre) || pre.nlink != 1 { fail Error.Io }
+    match move (try std.sys.Fs.open(name, .ReadWrite)) {
+        .Ok(fd) => (guard_adopt_existing(name, move fd, pre, .Single)?, true),
+        .Err(e) => {
+            if e.kind is .NotFound { fail Error.Busy }
+            let ro = try { std.sys.Fs.open(name, .Read)? } catch { _ => fail Error.Busy }
+            (guard_adopt_existing(name, move ro, pre, .Single)?, false)
+        }
     }
-    let rw: Option<FileRef> = try {
-        .Some(guard_open_existing(name, .ReadWrite, pre)?)
-    } catch {
-        Error.Busy => fail Error.Busy,
-        Error.Io => .None,
-        e => fail e,
-    }
-    if rw is .Some(held) { return (held, true) }
-    let ro: FileRef = try { guard_open_existing(name, .Read, pre)? } catch { e => fail Error.Busy }
-    (ro, false)
 }
 
 priv const GUARD_EINTR_LIMIT: u64 = 128
@@ -628,7 +671,7 @@ priv fn guard_write_exact(fd: std.os.Fd, offset: u64, src: [u8]) needs { std.sys
                 if guard_is_eintr(e) && retries < GUARD_EINTR_LIMIT {
                     retries += 1
                 } else {
-                    fail Error.Io
+                    fail io_to_err(e)
                 }
             }
         }
@@ -679,31 +722,10 @@ priv fn guard_append_fd(fd: std.os.Fd, at: u64, n: u64, mut dst: std.bytes.Bytes
                     if dst.len() > base + done { dst.resize(base + done, 0) }
                     retries += 1
                 } else {
-                    fail Error.Io
+                    fail io_to_err(e)
                 }
             }
         }
-    }
-}
-
-/// Write the index words `[from, to)` from a live map into
-/// `out[from_off..from_off + (to - from))`, one acquire load per aligned word in
-/// ascending order; pairs of words use one little-endian `u64` store.
-@inline(always)
-priv fn guard_copy_map(maps: [ShmMap], from: u64, to: u64, mut out: [u8], from_off: u64) requires maps.len != 0 && from % 4 == 0 && from_off % 8 == 0 && from <= to && (to - from) % 4 == 0 {
-    let span = to - from
-    let end = from_off + span
-    let at = from
-    let off = from_off
-    while off + 8 <= end {
-        let lo = maps[0].load_u32_le(at).to_u64()
-        let hi = maps[0].load_u32_le(at + 4).to_u64()
-        std.bytes.store_u64_le_slice(mut out, off, lo | (hi << 32))
-        at += 8
-        off += 8
-    }
-    if off < end {
-        std.bytes.store_u32_le_slice(mut out, off, maps[0].load_u32_le(at))
     }
 }
 
@@ -717,27 +739,33 @@ priv fn guard_word(fd: std.os.Fd, maps: [ShmMap], at: u64, mut scratch: std.byte
     le32(scratch.view_of(), 0)?
 }
 
-priv fn guard_read_index(fd: std.os.Fd, maps: [ShmMap], mut bytes: std.bytes.Bytes) -> GuardIndex needs { std.sys.Fs } fails { Error } {
-    // SQLite's published copies are two separate 48-byte reads: offset 0 then
-    // offset 48. Any mismatch is a torn header and must fail as Busy.
-    if maps.len != 0 {
+/// Read the `GUARD_SHM_PREFIX`-byte WAL-index prefix into `bytes`, failing
+/// `.Busy` when the two 48-byte header copies do not match (or defensively if
+/// a map is shorter than `GUARD_SHM_PREFIX`). On success,
+/// `bytes.len() == GUARD_SHM_PREFIX` and `bytes[0..48]` equals `bytes[48..96]`.
+priv fn guard_read_prefix(fd: std.os.Fd, maps: [ShmMap], mut bytes: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    // Writers publish offset 48 before offset 0; readers sample offset 0 before
+    // offset 48 (ascending acquire loads on a live map, or two 48-byte reads on
+    // a descriptor) so a torn update fails as Busy.
+    if maps.len() != 0 {
         // Size the scratch once; a reused buffer keeps its prefix initialized.
         // No caller reads `bytes` after an error, so a Busy return need not restore it.
-        bytes.resize(GUARD_SHM_PREFIX, 0)
+        if bytes.len() != GUARD_SHM_PREFIX { bytes.resize(GUARD_SHM_PREFIX, 0) }
         let out = bytes.slice_mut(0, GUARD_SHM_PREFIX)
-        guard_copy_map(maps, 0, 96, mut out, 0)
-        let copies_match = out[0..48].eq(out[48..96])
-        if !copies_match { fail Error.Busy }
-        guard_copy_map(maps, 96, GUARD_SHM_PREFIX, mut out, 96)
+        if shm_map_copy_out(maps[0], 0, mut out) != GUARD_SHM_PREFIX { fail .Busy }
+        if !out[0..48].eq(out[48..96]) { fail .Busy }
     } else {
         bytes.clear()
         guard_append_fd(fd, 0, 48, mut bytes)?
         guard_append_fd(fd, 48, 48, mut bytes)?
-        if !bytes.view_range(0, 48).eq(bytes.view_range(48, 96)) { fail Error.Busy }
+        if !bytes.view_range(0, 48).eq(bytes.view_range(48, 96)) { fail .Busy }
         guard_append_fd(fd, 96, GUARD_SHM_PREFIX - 96, mut bytes)?
     }
-    let published = inspect_index(bytes.view_of())?
-    GuardIndex { published, backfill: le32(bytes.view_of(), GUARD_SHM_BACKFILL)? }
+}
+
+priv fn guard_read_index(fd: std.os.Fd, maps: [ShmMap], mut bytes: std.bytes.Bytes) -> GuardIndex needs { std.sys.Fs } fails { Error } {
+    guard_read_prefix(fd, maps, mut bytes)?
+    inspect_index_matched(bytes.view_of())?
 }
 
 @derive(Copy)
@@ -775,7 +803,10 @@ priv fn guard_abandon_slot(fd: std.os.Fd, slot: u64, keep: Option<u32>) -> bool 
 /// exclusive lock, rechecks the header, writes the mark and downgrades without
 /// an unlocked interval. With every positive slot held, share the newest
 /// suitable older mark (a stricter backfill limit, not a lower snapshot end).
-priv fn guard_take_slot(fd: std.os.Fd, maps: [ShmMap], b: [u8], frame: u32, writable: bool, keep: Option<u32>) -> SlotTake needs { std.sys.Fs } fails { Error } {
+priv fn guard_take_slot(
+    fd: std.os.Fd, maps: [ShmMap], b: [u8], frame: u32,
+    writable: bool, keep: Option<u32>, name: Option<str>,
+) -> SlotTake needs { std.sys.Fs } fails { Error } {
     let first: u64 = if frame == 0 { 0 } else { 1 }
     let limit: u64 = if frame == 0 { 1 } else { GUARD_SHM_READERS }
     for i in first..limit {
@@ -809,6 +840,12 @@ priv fn guard_take_slot(fd: std.os.Fd, maps: [ShmMap], b: [u8], frame: u32, writ
             prev_mark
         } else {
             GUARD_MARK_UNUSED
+        }
+        // At named admission the exclusive slot lock grants a new write.
+        // A later repin of an admitted descriptor may outlive its old name.
+        if name is .Some(path) && (try verify_locked_path(path, fd, .Single)) is .Err(e) {
+            if !guard_abandon_slot(fd, i, keep) { return .Lost }
+            fail e
         }
         let wrote = try { guard_write_u32(fd, GUARD_SHM_MARKS + i * 4, end.published.end)?; true }
         if wrote is .Err(e) {

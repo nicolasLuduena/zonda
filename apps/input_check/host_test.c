@@ -289,9 +289,10 @@ static bool test_wayland_text_input_v3(void) {
     s.wl_dpy = wl_display_connect_to_fd(sv[0]);
     CHECK(s.wl_dpy != NULL);
     s.wl_reg = wl_display_get_registry(s.wl_dpy);
-    reg_global(&s, s.wl_reg, 1, wl_compositor_interface.name, 4);
-    reg_global(&s, s.wl_reg, 2, wl_seat_interface.name, 5);
-    reg_global(&s, s.wl_reg, 3, zwp_text_input_manager_v3_interface.name, 1);
+    WaylandRegistry reg = { .shell = &s };
+    reg_global(&reg, s.wl_reg, 1, wl_compositor_interface.name, 4);
+    reg_global(&reg, s.wl_reg, 2, wl_seat_interface.name, 5);
+    reg_global(&reg, s.wl_reg, 3, zwp_text_input_manager_v3_interface.name, 1);
     s.wl_surf = wl_compositor_create_surface(s.wl_comp);
     s.ti = zwp_text_input_manager_v3_get_text_input(s.ti_mgr, s.wl_seat);
     CHECK(s.wl_surf && s.ti);
@@ -374,9 +375,10 @@ static bool test_wayland_keyup_drag_leave_and_cursors(void) {
     s.kind = UI_SURFACE_WAYLAND;
     s.wl_dpy = wl_display_connect_to_fd(sv[0]);
     s.wl_reg = wl_display_get_registry(s.wl_dpy);
-    reg_global(&s, s.wl_reg, 1, wl_compositor_interface.name, 4);
-    reg_global(&s, s.wl_reg, 2, wl_seat_interface.name, 5);
-    reg_global(&s, s.wl_reg, 3, wp_cursor_shape_manager_v1_interface.name, 1);
+    WaylandRegistry reg = { .shell = &s };
+    reg_global(&reg, s.wl_reg, 1, wl_compositor_interface.name, 4);
+    reg_global(&reg, s.wl_reg, 2, wl_seat_interface.name, 5);
+    reg_global(&reg, s.wl_reg, 3, wp_cursor_shape_manager_v1_interface.name, 1);
     s.wl_surf = wl_compositor_create_surface(s.wl_comp);
     seat_caps(&s, s.wl_seat, WL_SEAT_CAPABILITY_POINTER);
     wl_display_flush(s.wl_dpy);
@@ -437,7 +439,7 @@ static bool test_x11_input_paths(void) {
     xcb_button_press_event_t bpr = { .response_type = XCB_BUTTON_PRESS, .detail = 3, .event_x = 40, .event_y = 50, .state = XCB_MOD_MASK_CONTROL | XCB_MOD_MASK_SHIFT };
     xcb_button_release_event_t brm = { .response_type = XCB_BUTTON_RELEASE, .detail = 2, .event_x = 40, .event_y = 50, .state = XCB_MOD_MASK_1 };
     // Horizontal scroll left(6) & right(7) with Shift
-    xcb_button_press_event_t hl = { .response_type = XCB_BUTTON_PRESS, .detail = 6, .state = XCB_MOD_MASK_SHIFT };
+    xcb_button_press_event_t hl = { .response_type = XCB_BUTTON_PRESS, .detail = 6, .event_x = 30, .event_y = 20, .state = XCB_MOD_MASK_SHIFT };
     xcb_button_press_event_t hr = { .response_type = XCB_BUTTON_PRESS, .detail = 7, .state = XCB_MOD_MASK_CONTROL };
     // Auto-repeat KeyRelease + KeyPress pair (same detail & time -> NO UI_EV_KEY_UP, press has MOD_REPEAT)
     xcb_key_release_event_t rep_rel = { .response_type = XCB_KEY_RELEASE, .detail = KEY_A + 8, .time = 500 };
@@ -461,14 +463,17 @@ static bool test_x11_input_paths(void) {
     pump_x11(&s);
     HostEvent ev[16];
     uint64_t n = drain_inbox(&s, ev, 16);
-    CHECK(n == 7u);
+    CHECK(n == 9u);
     CHECK(ev[0].kind == EV_DOWN && ev[0].mods == (MOD_PRIMARY | MOD_SHIFT | LINUX_BUTTON_RIGHT));
     CHECK(ev[1].kind == EV_UP && ev[1].mods == (MOD_ALT | LINUX_BUTTON_MIDDLE));
-    CHECK(ev[2].kind == EV_SCROLL && ev[2].a == 24 * 16 && ev[2].b == 0 && ev[2].mods == MOD_SHIFT);
-    CHECK(ev[3].kind == EV_SCROLL && ev[3].a == -24 * 16 && ev[3].b == 0 && ev[3].mods == MOD_PRIMARY);
-    CHECK(ev[4].kind == EV_TEXT && ev[4].b == 'a' && (ev[4].mods & MOD_REPEAT) != 0u);
-    CHECK(ev[5].kind == UI_EV_KEY_UP && ev[5].a == 'a' && ev[5].b == KEY_A + 8 && ev[5].mods == MOD_SHIFT);
-    CHECK(ev[6].kind == EV_MOVE && ev[6].a == -16 && ev[6].b == -16 && ev[6].mods == MOD_PRIMARY);
+    // Each scroll says first where the pointer is.
+    CHECK(ev[2].kind == EV_MOVE && ev[2].a == 30 * 16 && ev[2].b == 20 * 16 && ev[2].mods == MOD_SHIFT);
+    CHECK(ev[3].kind == EV_SCROLL && ev[3].a == 24 * 16 && ev[3].b == 0 && ev[3].mods == MOD_SHIFT);
+    CHECK(ev[4].kind == EV_MOVE && ev[4].a == 0 && ev[4].b == 0 && ev[4].mods == MOD_PRIMARY);
+    CHECK(ev[5].kind == EV_SCROLL && ev[5].a == -24 * 16 && ev[5].b == 0 && ev[5].mods == MOD_PRIMARY);
+    CHECK(ev[6].kind == EV_TEXT && ev[6].b == 'a' && (ev[6].mods & MOD_REPEAT) != 0u);
+    CHECK(ev[7].kind == UI_EV_KEY_UP && ev[7].a == 'a' && ev[7].b == KEY_A + 8 && ev[7].mods == MOD_SHIFT);
+    CHECK(ev[8].kind == EV_MOVE && ev[8].a == -16 && ev[8].b == -16 && ev[8].mods == MOD_PRIMARY);
 
     x11_q_reset();
     fini_shell(&s);

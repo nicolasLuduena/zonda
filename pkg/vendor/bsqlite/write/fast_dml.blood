@@ -296,7 +296,15 @@ priv fn fast_update_plan(cat: Catalog, m: Mutation) -> Option<FastDml> {
     }
     if fd_key(q, t) is .Some(key) { return .Some(.Update(FastUpdate { table, key, sets })) }
     if m.policy == .Some(.Ignore) || q.order.len() != 0 || q.limit is .Some || q.offset != 0 || q.bounds.len() != 0 { return .None }
-    let .Some(filter) = local_filter(q, writable_ref(t), q.filter) else { return .None }
+    let tref = writable_ref(t)
+    if q.filter is .Some(fe) && cat.tables[table.raw].secondaries.len() != 0 {
+        let range = RowRange {}
+        narrow_rows(q, tref, fe, mut range)
+        if range.lo == std.i64.MIN && range.hi == std.i64.MAX && mu_find_index_prefix(cat, table, q, fe) is .Some {
+            return .None
+        }
+    }
+    let .Some(filter) = local_filter(q, tref, q.filter) else { return .None }
     if filter.sets.len() != 0 { return .None }
     for pr in filter.preds {
         let .Field(i) = pr.col() else { continue }
@@ -334,10 +342,6 @@ priv fn fast_dml(mut s: Session, fast: FastDml, prog: Program, values: [OwnedVal
 }
 
 priv fn fd_route(mut s: Session, fast: FastDml, prog: Program, values: [OwnedVal]) -> bool needs { std.sys.Fs } fails { Error } {
-    match prog.body {
-        .Update(m) | .Delete(m) => if !fd_within_arena(m.query, values) { return false },
-        _ => (),
-    }
     match fast {
         .Insert(plan) => {
             let .Insert(ins) = prog.body else { return false }
@@ -353,17 +357,24 @@ priv fn fd_route(mut s: Session, fast: FastDml, prog: Program, values: [OwnedVal
         }
         .Update(plan) => {
             let .Update(m) = prog.body else { return false }
+            if !fd_within_arena(m.query, values) { return false }
             fast_update(mut s, plan, m.query.lits.view_of(), values)?
         }
         .UpdateChecked(plan) => {
             let .Update(m) = prog.body else { return false }
+            if !fd_within_arena(m.query, values) { return false }
             fast_update_checked(mut s, plan.view(), m.query.lits.view_of(), values)?
         }
         .UpdateScan(plan) => {
             let .Update(m) = prog.body else { return false }
+            if !fd_within_arena(m.query, values) { return false }
             fast_update_scan(mut s, plan, m.query, values)?
         }
-        .Delete(plan) => fast_delete(mut s, plan, values)?,
+        .Delete(plan) => {
+            let .Delete(m) = prog.body else { return false }
+            if !fd_within_arena(m.query, values) { return false }
+            fast_delete(mut s, plan, values)?
+        }
     }
 }
 
@@ -373,39 +384,69 @@ priv fn fd_route(mut s: Session, fast: FastDml, prog: Program, values: [OwnedVal
 @inline
 priv fn fd_within_arena(q: Query, values: [OwnedVal]) -> bool {
     let total = q.lits.len()
+    if total > MAX_BUFFERED_RECORD { return false }
     for i in 0..q.operands.len() {
         let n = q.operands[i].slot.raw
         if n.to_u64() >= values.len { return false }
-        let seen = false
-        for j in 0..i { if q.operands[j].slot.raw == n { seen = true } }
-        if !seen { total += fd_len(values, n) }
+        let len = fd_len(values, n)
+        if len == 0 { continue }
+        let seen = for j in 0..i { if q.operands[j].slot.raw == n { break true } } else { false }
+        if !seen {
+            if len > MAX_BUFFERED_RECORD - total { return false }
+            total += len
+        }
     }
-    total <= MAX_BUFFERED_RECORD
+    true
 }
 
-/// The session state every fast write needs: a writable open transaction
-/// holding its write lock, a private, live, or descriptor-pinned EXCLUSIVE
-/// WAL lease (Absent, Watch, and unpinned IdleLocked names without a -wal
-/// descriptor are rechecked at the statement boundary, which needs a mark to
-/// undo the row), no pending drain or foreign-key debt, the plan's catalog
-/// and no trigger or reference on the table.
+/// Fast writes omit the statement mark. A named private WAL writer can
+/// lose its lease on a later page miss, so it needs ordinary DML's rollback.
 @inline(always)
-priv fn fd_ready_kind(s: Session, table: TableId, shape: TableShape) -> bool {
+priv fn fd_ready_session(s: Session) -> bool {
     if s.draining.len() != 0 || !in_transaction(s.pager) || !(s.pager.phase is .Editing) { return false }
-    let pinned_excl = exclusive_wal(s.pager) && s.pager.files.main is .Some &&
-        s.pager.files.shm is .Some && s.pager.files.wal is .Some
-    if !writer_access(s.pager.lease.access) || !(s.pager.lease.guard is .Private | .Live || pinned_excl) { return false }
-    // Writer names were proved when tx_write_lock was taken and are proved
-    // again at commit; without the lock, ordinary DML takes it first.
+    if !writer_access(s.pager.lease.access) { return false }
     if s.pager.lease.access is .SharedWriter && !s.pager.tx_write_lock { return false }
     if s.rules.foreign_keys && s.rules.log.live.len() != 0 { return false }
-    let .Some(cat) = s.catalog else { return false }
-    if cat.epoch != s.pager.schema_epoch || !fd_table_kind(cat, table, shape) { return false }
-    !needs_events(cat, s.rules, table)
+    private_edit_pinned(s.pager) || s.pager.lease.guard is .Live ||
+        (exclusive_wal(s.pager) && s.pager.files.main is .Some &&
+         s.pager.files.shm is .Some && s.pager.files.wal is .Some)
 }
 
-@inline
-priv fn fd_ready(s: Session, table: TableId) -> bool { fd_ready_kind(s, table, .Rowid) }
+@inline(always)
+priv fn fd_table_ready(cat: Catalog, rules: RuleState, table: TableId, shape: TableShape) -> bool {
+    fd_table_kind(cat, table, shape) && !needs_events(cat, rules, table)
+}
+
+@inline(always)
+priv fn fd_ready_kind(s: Session, table: TableId, shape: TableShape) -> bool {
+    if !fd_ready_session(s) { return false }
+    let .Some(cat) = s.catalog else { return false }
+    cat.epoch == s.pager.schema_epoch && fd_table_ready(cat, s.rules, table, shape)
+}
+
+@cold
+priv fn fd_ready_miss(mut s: Session, table: TableId, epoch: Epoch, fk_mode: ReadyFkMode) -> bool {
+    let .Some(cat) = s.catalog else { return false }
+    if !fd_table_ready(cat, s.rules, table, .Rowid) { return false }
+    s.insert.ready = ReadyTableMemo { epoch, table, fk_mode }
+    true
+}
+
+/// Memoized rowid-table fast-DML readiness check. `fd_ready_session` and the
+/// live `cat.epoch == s.pager.schema_epoch` check still run on every call;
+/// only the positive `fd_table_ready(..., .Rowid)` result is cached across
+/// calls at the same monotonic `schema_epoch`, `table`, and `foreign_keys` mode.
+@inline(always)
+priv fn fd_ready(mut s: Session, table: TableId) -> bool {
+    if !fd_ready_session(s) { return false }
+    let .Some(cat) = s.catalog else { return false }
+    let epoch = cat.epoch
+    if epoch != s.pager.schema_epoch { return false }
+    let fk_mode: ReadyFkMode = if s.rules.foreign_keys { .On } else { .Off }
+    let rm = s.insert.ready
+    if rm.epoch == epoch && rm.table == table && rm.fk_mode == fk_mode { return true }
+    fd_ready_miss(mut s, table, epoch, fk_mode)
+}
 
 /// The integer a key or an arithmetic operand names; .Some(.None) is NULL
 /// (a NULL key matches no row). A value needing affinity (text, real) goes
@@ -766,7 +807,7 @@ priv fn fd_diff(old: [u8], next: [u8]) -> Option<(u64, u64)> {
 
 /// Fast UPDATE of one rowid.
 priv fn fast_update(mut s: Session, fast: FastUpdate, lits: [u8], values: [OwnedVal]) -> bool needs { std.sys.Fs } fails { Error } {
-    if !fd_ready(s, fast.table) { return false }
+    if !fd_ready(mut s, fast.table) { return false }
     s.rules.schema_used = true
     let .Some(cat) = s.catalog else { return false }
     let epoch = cat.epoch
@@ -797,22 +838,50 @@ priv fn fd_int_be(page: [u8], at: u64, ty: u64) -> i64 {
     page_int(page, at, ty.to_u8())
 }
 
+/// Overwrite exactly `w` big-endian bytes of `v` at `dst[at..at + w]` for
+/// SQLite integer widths `{0, 1, 2, 3, 4, 6, 8}` without touching trailing bytes
+/// (unlike `fa_put_int_buf`, which zeroes `buf[at + w..at + 8]` when `at <= 88`).
+/// Returns `false` for unsupported widths without writing.
+@inline(always) @overflow(wrap)
+priv fn put_int_be_slice(mut dst: [u8], at: u64, v: i64, w: u64) -> bool {
+    let bits = v.to_u64()
+    if w == 4 { std.bytes.store_u32_be_slice(mut dst, at, (bits & 0xffff_ffff).to_u32()); return true }
+    if w == 2 { std.bytes.store_u16_be_slice(mut dst, at, (bits & 0xffff).to_u16()); return true }
+    if w == 1 { dst[at] = (bits & 0xff).to_u8(); return true }
+    if w == 8 { std.bytes.store_u64_be_slice(mut dst, at, bits); return true }
+    if w == 3 {
+        dst[at] = ((bits >> 16) & 0xff).to_u8()
+        std.bytes.store_u16_be_slice(mut dst, at + 1, (bits & 0xffff).to_u16())
+        return true
+    }
+    if w == 6 {
+        std.bytes.store_u16_be_slice(mut dst, at, ((bits >> 32) & 0xffff).to_u16())
+        std.bytes.store_u32_be_slice(mut dst, at + 2, (bits & 0xffff_ffff).to_u32())
+        return true
+    }
+    w == 0
+}
+
 /// Overwrite a `w`-byte big-endian integer directly at `b[at..at + w]`.
 @inline
 priv fn fd_put_int_at(mut b: std.bytes.Bytes, at: u64, v: i64, w: u64) {
-    let bits = v.to_u64()
-    if w == 4 { b.put_u32_be(at, (bits & 0xffff_ffff).to_u32()); return }
-    if w == 2 { b.put_u16_be(at, (bits & 0xffff).to_u16()); return }
-    if w == 1 { b.set(at, (bits & 0xff).to_u8()); return }
-    if w == 8 { b.put_u64_be(at, bits); return }
-    if w == 3 {
-        b.set(at, ((bits >> 16) & 0xff).to_u8())
-        b.put_u16_be(at + 1, (bits & 0xffff).to_u16())
-        return
-    }
-    if w == 6 {
-        b.put_u16_be(at, ((bits >> 32) & 0xffff).to_u16())
-        b.put_u32_be(at + 2, (bits & 0xffff_ffff).to_u32())
+    if w == 0 { return }
+    let dst = b.slice_mut(at, at + w)
+    let _ = put_int_be_slice(mut dst, 0, v, w)
+}
+
+/// Splice a single resized integer column into `dst` (length `total - old_width + new_width`).
+@inline(always) @overflow(wrap)
+priv fn splice_int_record(mut dst: [u8], page: [u8], off: u64, total: u64,
+                          header_index: u64, value_index: u64, old_width: u64,
+                          new_type: u8, new_value: i64, new_width: u64) {
+    copy_bytes_exact(mut dst[0..value_index], page[off..(off + value_index)])
+    dst[header_index] = new_type
+    if new_width != 0 { let _ = put_int_be_slice(mut dst, value_index, new_value, new_width) }
+    let tail_at = value_index + old_width
+    if tail_at < total {
+        let new_total = dst.len()
+        copy_bytes_exact(mut dst[(value_index + new_width)..new_total], page[(off + tail_at)..(off + total)])
     }
 }
 
@@ -831,18 +900,86 @@ priv fn fd_append_small(mut out: std.bytes.Bytes, src: [u8]) {
 
 /// Body width of a single-byte SQLite serial type (`b < 0x80`, `b != 10`, `b != 11`).
 @inline
-priv fn fd_small_serial_len(b: u64) -> u64 {
-    if b == 0 { 0 }
-    else if b <= 4 { b }
-    else if b == 5 { 6 }
-    else if b <= 7 { 8 }
-    else if b <= 9 { 0 }
-    else { (b - 12) >> 1 }
+priv fn fd_small_serial_len(b: u64) -> u64 { serial_width_1b(b.to_u8()) }
+
+/// Validated coordinates and replacement bytes for an in-place 1-to-3-byte integer column shrink.
+@derive(Copy)
+priv struct FastUpdate.IntShrinkPatch {
+    priv value: i64,
+    priv slot_index: u32,
+    priv begin: u32,
+    priv header_offset: u32,
+    priv value_offset: u32,
+    priv tail_length: u8,
+    priv new_total: u8,
+    priv new_type: u8,
+    priv old_width: u8,
+    priv new_width: u8,
+    priv new_frags: u8,
 }
 
-/// Apply a `Patch.Replace` on `leaf` and return the refreshed ticket for `LeafCache`.
+/// Applies an in-place 1-to-3-byte shrink of a single integer column in a
+/// private table-leaf cell approved by `slab_shrink_in_place_frags`, with
+/// a canonical 1-byte payload-length varint and a canonical rowid varint of
+/// any width. Produces the exact same
+/// page bytes as `tr_local_leaf_swap` taking `.SelfUnlink` without staging a
+/// record copy or rewriting the unchanged rowid, prefix, or cell pointer.
+@inline(always) @overflow(wrap)
+priv fn shrink_int_cell_slot(mut p: Pager, leaf: PageId, ticket: Ticket, patch: FastUpdate.IntShrinkPatch) -> Ticket fails { Error } {
+    errdefer { p.phase = .Poisoned }
+    let low = page_header_off(leaf.raw)
+    let usable = p.pool.geometry.usable
+    let slot_index = patch.slot_index.to_u64()
+    let begin = patch.begin.to_u64()
+    let header_offset = patch.header_offset.to_u64()
+    let value_offset = patch.value_offset.to_u64()
+    let tail_length = patch.tail_length.to_u64()
+    let old_width = patch.old_width.to_u64()
+    let new_width = patch.new_width.to_u64()
+    if usable > p.pool.slabs[slot_index].len() || usable < 8 || low > usable - 8 ||
+       new_width >= old_width || patch.new_frags.to_u64() > MAX_FRAG_BYTES {
+        fail .Corrupt
+    }
+    checked_range(begin, 1, low + 8, usable)?
+    checked_range(header_offset, 1, low + 8, usable)?
+    checked_range(value_offset, old_width + tail_length, low + 8, usable)?
+    let stamp = tr_stamp_private(mut p, leaf)?
+    {
+        let dst = p.pool.slabs[slot_index].slice_mut(0, usable)
+        dst[low + 7] = patch.new_frags
+        dst[begin] = patch.new_total
+        dst[header_offset] = patch.new_type
+        if new_width != 0 { let _ = put_int_be_slice(mut dst, value_offset, patch.value, new_width) }
+    }
+    if tail_length != 0 {
+        p.pool.slabs[slot_index].copy_within(value_offset + new_width, value_offset + old_width, tail_length)
+    }
+    commit_private_slot(mut p, slot_index, ticket, stamp)?
+}
+
 @inline
-priv fn fd_replace_page(mut p: Pager, leaf: PageId, ticket: Ticket, at: u32, bytes: [u8]) -> Option<Ticket> needs { std.sys.Fs } fails { Error } {
+priv fn fd_replace_int_slot(mut p: Pager, leaf: PageId, sidx: u64, ticket: Ticket, at: u64, val: i64, w: u64) -> Ticket fails { Error } {
+    errdefer { p.phase = .Poisoned }
+    let usable = p.pool.geometry.usable
+    checked_range(at, w, page_header_off(leaf.raw), usable)?
+    if usable > p.pool.slabs[sidx].len() { fail Error.Corrupt }
+    let stamp = tr_stamp_private(mut p, leaf)?
+    fd_put_int_at(mut p.pool.slabs[sidx], at, val, w)
+    commit_private_slot(mut p, sidx, ticket, stamp)?
+}
+
+priv fn fd_replace_bytes_slot(mut p: Pager, leaf: PageId, sidx: u64, ticket: Ticket, at: u64, bytes: [u8]) -> Ticket fails { Error } {
+    errdefer { p.phase = .Poisoned }
+    let usable = p.pool.geometry.usable
+    checked_range(at, bytes.len, page_header_off(leaf.raw), usable)?
+    if usable > p.pool.slabs[sidx].len() { fail Error.Corrupt }
+    let stamp = tr_stamp_private(mut p, leaf)?
+    copy_patch_bytes(mut p.pool.slabs[sidx], at, bytes, 0, bytes.len)
+    commit_private_slot(mut p, sidx, ticket, stamp)?
+}
+
+@cold
+priv fn fd_replace_page_slow(mut p: Pager, leaf: PageId, ticket: Ticket, at: u32, bytes: [u8]) -> Option<Ticket> needs { std.sys.Fs } fails { Error } {
     tr_maybe_materialize(mut p)?
     let permit = permit_page(p, leaf, .Existing)?
     let before_heads = p.edits.heads.count
@@ -854,6 +991,15 @@ priv fn fd_replace_page(mut p: Pager, leaf: PageId, ticket: Ticket, at: u32, byt
         set_proven_changed(mut p, leaf, wv)
     }
     tr_ticket_after_patch(p, ws, wt, wi)
+}
+
+/// Apply a `Patch.Replace` on `leaf` and return the refreshed ticket for `LeafCache`.
+priv fn fd_replace_page(mut p: Pager, leaf: PageId, ticket: Ticket, at: u32, bytes: [u8]) -> Option<Ticket> needs { std.sys.Fs } fails { Error } {
+    let fs = private_known_slot(p, leaf, ticket)
+    if fs >= 0i64 {
+        return .Some(fd_replace_bytes_slot(mut p, leaf, fs.to_u64(), ticket, at.to_u64(), bytes)?)
+    }
+    fd_replace_page_slow(mut p, leaf, ticket, at, bytes)?
 }
 
 @inline
@@ -873,6 +1019,7 @@ priv fn fd_lc_finish(mut tmp: TreeWork, leaf: PageId, next_t: Option<Ticket>, wa
 /// for ordinary DML. One descent lands on the leaf slot; an equal-size record
 /// overwrites just its changed bytes, any other size swaps the cell in place
 /// on the same leaf, or rebalances the leaf as change_cell does.
+@overflow(wrap)
 priv fn fd_update_row(mut s: Session, table: TableId, sets: [FastSet], id: i64, values: [OwnedVal], lits: [u8], tracked: bool) -> Option<i64> needs { std.sys.Fs } fails { Error } {
     let .Some(cat) = s.catalog else { return .None }
     let t = cat.schema.tables[table.raw]
@@ -883,8 +1030,10 @@ priv fn fd_update_row(mut s: Session, table: TableId, sets: [FastSet], id: i64, 
     // An overflow chain must be retired with the cell: ordinary DML.
     if hit.has_overflow { return .None }
     let usable = s.pager.pool.geometry.usable
+    if usable < 35 || usable > MAX_PAGE_SIZE || hit.end < hit.begin { fail .Corrupt }
     let off = hit.off.to_u64()
     let total = hit.total
+    if total > usable { fail .Corrupt }
     let ncols = primary.slots.len()
     let leaf = hit.leaf
     let slot = hit.slot
@@ -892,7 +1041,7 @@ priv fn fd_update_row(mut s: Session, table: TableId, sets: [FastSet], id: i64, 
     let was_virtual = s.pager.edits.live is .Some(lv) && lv.extent is .Virtual
     let keep_free: Option<u32> = if hit.has_free { .Some(hit.free_bytes) } else { .None }
     // Single-SET integer fast path: inline 1-byte header scan, zero Vec/FdPlan sret.
-    // kind: 0 = fallback, 1 = reject, 2 = noop, 3 = same-type replace, 4 = 0-width header replace, 5 = splice in record.bytes
+    // kind: 0 = fallback, 1 = reject, 2 = noop, 3 = same-type replace, 4 = 0-width header replace, 5 = splice (stack <= 96 B, else record.bytes)
     if !tracked && sets.len == 1 && ncols <= 32 {
         let set = sets[0]
         let f = set.field.to_u64()
@@ -900,6 +1049,8 @@ priv fn fd_update_row(mut s: Session, table: TableId, sets: [FastSet], id: i64, 
         let aff = t.cols[set.col].affinity
         if !(aff is .Text) && !(aff is .Real) {
             let (kind, patch_off, patch_w, patch_val, patch_ty) = (0u64, 0u64, 0u64, 0i64, 0u8)
+            let (splice_hdr, splice_ow, splice_len) = (0u64, 0u64, 0u64)
+            let shrink_patch: Option<FastUpdate.IntShrinkPatch> = .None
             {
                 let page = slot_bytes(s.pager.pool, ticket.slot)
                 if off > page.len || total > page.len - off { fail Error.Corrupt }
@@ -962,15 +1113,45 @@ priv fn fd_update_row(mut s: Session, table: TableId, sets: [FastSet], id: i64, 
                                         if new_total > usable - 35 {
                                             kind = 1
                                         } else {
-                                            s.insert.record.bytes.clear()
-                                            s.insert.record.bytes.reserve(new_total)
-                                            fd_append_small(mut s.insert.record.bytes, page[off..off + f_off])
-                                            s.insert.record.bytes.set(f_hdr, nt.to_u8())
-                                            tr_put_int(mut s.insert.record.bytes, nv, nw)
-                                            if f_off + ow < total {
-                                                fd_append_small(mut s.insert.record.bytes, page[off + f_off + ow..off + total])
+                                            if nw < ow && total < 0x80 && (ticket.tag.version is .Private) {
+                                                let begin = hit.begin.to_u64()
+                                                let old_len = (hit.end - hit.begin).to_u64()
+                                                let delta = ow - nw
+                                                if off > begin && off + total == begin + old_len &&
+                                                   off - begin == 1 + varint_len(id.to_u64()) &&
+                                                   page[begin] == total.to_u8() {
+                                                    let low = page_header_off(leaf.raw)
+                                                    if slab_shrink_in_place_frags(page, low, usable, node.count.to_u64(),
+                                                                                   node.content.to_u64(), begin, old_len, old_len - delta) is .Some(new_frags) {
+                                                        let fs = private_known_slot(s.pager, leaf, ticket)
+                                                        if fs >= 0 {
+                                                            shrink_patch = .Some(FastUpdate.IntShrinkPatch {
+                                                                value: nv,
+                                                                slot_index: fs.to_u32(),
+                                                                begin: begin.to_u32(),
+                                                                header_offset: (off + f_hdr).to_u32(),
+                                                                value_offset: (off + f_off).to_u32(),
+                                                                tail_length: (total - (f_off + ow)).to_u8(),
+                                                                new_total: new_total.to_u8(),
+                                                                new_type: nt.to_u8(),
+                                                                old_width: ow.to_u8(),
+                                                                new_width: nw.to_u8(),
+                                                                new_frags,
+                                                            })
+                                                        }
+                                                    }
+                                                }
                                             }
-                                            kind = 5
+                                            if shrink_patch is .None {
+                                                splice_hdr = f_hdr
+                                                splice_ow = ow
+                                                splice_len = new_total
+                                                patch_off = f_off
+                                                patch_w = nw
+                                                patch_val = nv
+                                                patch_ty = nt.to_u8()
+                                                kind = 5
+                                            }
                                         }
                                     }
                                 }
@@ -983,23 +1164,57 @@ priv fn fd_update_row(mut s: Session, table: TableId, sets: [FastSet], id: i64, 
             if kind == 2 { s.insert.mark = .None; return .Some(1) }
             if kind == 3 {
                 s.insert.mark = .None
-                s.tree.out.bytes.clear()
-                tr_put_int(mut s.tree.out.bytes, patch_val, patch_w)
-                let nt = fd_replace_page(mut s.pager, leaf, ticket, patch_off.to_u32(), s.tree.out.bytes.view_of())?
+                let fs = private_known_slot(s.pager, leaf, ticket)
+                let nt: Option<Ticket> = if fs >= 0i64 {
+                    .Some(fd_replace_int_slot(mut s.pager, leaf, fs.to_u64(), ticket, patch_off, patch_val, patch_w)?)
+                } else {
+                    s.tree.out.bytes.clear()
+                    tr_put_int(mut s.tree.out.bytes, patch_val, patch_w)
+                    fd_replace_page_slow(mut s.pager, leaf, ticket, patch_off.to_u32(), s.tree.out.bytes.view_of())?
+                }
                 fd_lc_finish(mut s.tree, leaf, nt, was_virtual, keep_free, s.pager.mutation)
                 return .Some(1)
             }
             if kind == 4 {
                 s.insert.mark = .None
-                s.tree.out.bytes.clear()
-                s.tree.out.bytes.push_byte(patch_ty)
-                let nt = fd_replace_page(mut s.pager, leaf, ticket, patch_off.to_u32(), s.tree.out.bytes.view_of())?
+                let fs = private_known_slot(s.pager, leaf, ticket)
+                let nt: Option<Ticket> = if fs >= 0i64 {
+                    .Some(fd_replace_int_slot(mut s.pager, leaf, fs.to_u64(), ticket, patch_off, patch_ty.to_u64().to_i64(), 1u64)?)
+                } else {
+                    s.tree.out.bytes.clear()
+                    s.tree.out.bytes.push_byte(patch_ty)
+                    fd_replace_page_slow(mut s.pager, leaf, ticket, patch_off.to_u32(), s.tree.out.bytes.view_of())?
+                }
                 fd_lc_finish(mut s.tree, leaf, nt, was_virtual, keep_free, s.pager.mutation)
+                return .Some(1)
+            }
+            if shrink_patch is .Some(patch) {
+                s.insert.mark = .None
+                let nt = shrink_int_cell_slot(mut s.pager, leaf, ticket, patch)?
+                let delta = (patch.old_width - patch.new_width).to_u32()
+                let next_free: Option<u32> = match keep_free {
+                    .Some(fb) => if fb <= MAX_PAGE_SIZE.to_u32() { .Some(fb + delta) } else { .None },
+                    .None => .None,
+                }
+                fd_lc_finish(mut s.tree, leaf, .Some(nt), was_virtual, next_free, s.pager.mutation)
                 return .Some(1)
             }
             if kind == 5 {
                 s.insert.mark = .None
-                let payload = s.insert.record.bytes.view_of()
+                let stack_rec = [0u8; 96]
+                let use_stack = splice_len <= stack_rec.len()
+                {
+                    let page = slot_bytes(s.pager.pool, ticket.slot)
+                    if use_stack {
+                        splice_int_record(mut stack_rec[0..splice_len], page, off, total, splice_hdr, patch_off, splice_ow, patch_ty, patch_val, patch_w)
+                    } else {
+                        s.insert.record.bytes.clear()
+                        s.insert.record.bytes.resize(splice_len, 0)
+                        let dst = s.insert.record.bytes.slice_mut(0, splice_len)
+                        splice_int_record(mut dst, page, off, total, splice_hdr, patch_off, splice_ow, patch_ty, patch_val, patch_w)
+                    }
+                }
+                let payload = if use_stack { stack_rec[0..splice_len] } else { s.insert.record.bytes.view_of() }
                 let before_heads = s.pager.edits.heads.count
                 let single_level = leaf.raw != 1 && !was_virtual && payload.len != total && s.pager.edits.levels.len() == 1
                 let next_t: Option<Ticket> = .None
@@ -1102,7 +1317,7 @@ priv fn fd_account(mut facts: Evidence, table: TableId, sets: [FastSet], cells: 
 /// patches each leaf once and rewrites a resized row through fd_update_row,
 /// resuming past it. changes counts every matched row, rewritten or not.
 priv fn fast_update_scan(mut s: Session, fast: FastUpdateScan, q: Query, values: [OwnedVal]) -> bool needs { std.sys.Fs } fails { Error } {
-    if !fd_ready(s, fast.table) { return false }
+    if !fd_ready(mut s, fast.table) { return false }
     let .Some(cat) = s.catalog else { return false }
     let before = s.pager.mutation
     let .Some(n) = run_update_scan(mut s, cat, fast, q, values, before, true)? else { return false }

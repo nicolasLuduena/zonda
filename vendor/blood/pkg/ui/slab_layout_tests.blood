@@ -1,9 +1,66 @@
 namespace ui.layout_tests
 
 @budget(max_heap_allocs: 0)
-priv fn host_memo_record_find_zero_alloc(mut memo: ui.engine.HostMemo, exact: [u8; 96], font: ui.Font, ink: ui.engine.GlyphMetrics) -> Option<ui.engine.GlyphMetrics> {
-    memo.record(0u64, exact, font, .None, ink)
-    memo.find(0u64, exact, font, .None)
+priv fn host_memo_record_find_zero_alloc(
+    mut memo: ui.engine.HostMemo,
+    exact: [u8; 96],
+    font: ui.Font,
+    ink: ui.engine.GlyphMetrics,
+) {
+    // Empty miss, then push at slot 0 with the exact 96-byte HOST_MEMO_MAX_BYTES limit.
+    assert memo.find(0, exact, font, .None) is .None
+    memo.record(0, exact, font, .None, ink)
+    assert memo.entries.len() == 1
+    assert memo.find(0, exact, font, .None) == .Some(ink)
+
+    // Out-of-bounds slot, length, font, width, and first/last-byte mismatches.
+    let other_font = ui.Font { size_pt: 18.0 }
+    let changed_first = exact
+    changed_first[0] = 'b'
+    let changed_last = exact
+    changed_last[95] = 'b'
+    let empty_bytes = exact[0..0]
+    assert memo.find(1, exact, font, .None) is .None
+    assert memo.find(std.u64.MAX, exact, font, .None) is .None
+    assert memo.find(0, exact[0..95], font, .None) is .None
+    assert memo.find(0, empty_bytes, font, .None) is .None
+    assert memo.find(0, exact, other_font, .None) is .None
+    assert memo.find(0, exact, font, .Some(120.0)) is .None
+    assert memo.find(0, changed_first, font, .None) is .None
+    assert memo.find(0, changed_last, font, .None) is .None
+
+    // Push at slot == len with a wrapped width; check longer-length and .Some width mismatches.
+    let short_bytes = exact[0..5]
+    let wrapped_ink = ui.engine.GlyphMetrics { w: 35.0, h: 32.0, base: 12.0, cap: 9.0 }
+    memo.record(1, short_bytes, font, .Some(120.0), wrapped_ink)
+    assert memo.entries.len() == 2
+    assert memo.find(1, short_bytes, font, .Some(120.0)) == .Some(wrapped_ink)
+    assert memo.find(1, exact, font, .Some(120.0)) is .None
+    assert memo.find(1, short_bytes, font, .Some(80.0)) is .None
+    assert memo.find(1, short_bytes, font, .None) is .None
+
+    // Push at slot > len appends at index 2 (also covers a 0-byte probe).
+    let empty_ink = ui.engine.GlyphMetrics { w: 0.0, h: 16.0, base: 12.0, cap: 9.0 }
+    memo.record(5, empty_bytes, other_font, .None, empty_ink)
+    assert memo.entries.len() == 3
+    assert memo.find(5, empty_bytes, other_font, .None) is .None
+    assert memo.find(2, empty_bytes, other_font, .None) == .Some(empty_ink)
+
+    // Overwrite existing slots (shorter over 96-byte, and 96-byte over shorter) without growing.
+    let replaced_ink = ui.engine.GlyphMetrics { w: 48.0, h: 20.0, base: 15.0, cap: 11.0 }
+    let replaced_bytes = changed_first[0..5]
+    memo.record(0, replaced_bytes, other_font, .Some(64.0), replaced_ink)
+    assert memo.entries.len() == 3
+    assert memo.find(0, exact, font, .None) is .None
+    assert memo.find(0, replaced_bytes, other_font, .Some(64.0)) == .Some(replaced_ink)
+    assert memo.find(1, short_bytes, font, .Some(120.0)) == .Some(wrapped_ink)
+    assert memo.find(2, empty_bytes, other_font, .None) == .Some(empty_ink)
+
+    let full_ink = ui.engine.GlyphMetrics { w: 410.0, h: 18.0, base: 13.0, cap: 10.0 }
+    memo.record(1, changed_last, font, .None, full_ink)
+    assert memo.entries.len() == 3
+    assert memo.find(1, short_bytes, font, .Some(120.0)) is .None
+    assert memo.find(1, changed_last, font, .None) == .Some(full_ink)
 }
 
 @derive(Eq, Show, Copy)
@@ -392,7 +449,7 @@ test "layout sanitizes +Inf viewport, gaps, pads, fixed sizes, and font metrics 
     let _ = w.step_with(InfLayoutApp {}, mut shell, ui.OutlineText {}, inf_layout_app_draw)
     for i in 0..w.slab.laid.target.len() {
         let r = w.slab.laid.target[i]
-        assert std.f32.is_finite(r.x) && std.f32.is_finite(r.y) && std.f32.is_finite(r.w) && std.f32.is_finite(r.h)
+        assert ui.engine.finite_rect(r)
         assert r.w >= 0.0 && r.h >= 0.0
     }
 }
@@ -772,9 +829,9 @@ test "HostMemo records exact 96-byte probes allocation-free and cacheable_probe 
     memo.entries.reserve(4u64)
     let font = ui.Font {}
     let ink = ui.engine.GlyphMetrics { w: 420.0, h: 16.0, base: 12.0, cap: 9.0 }
-    let hit = host_memo_record_find_zero_alloc(mut memo, exact, font, ink)
-    assert hit == .Some(ink)
-    assert memo.entries.len() == 1u64
+    let reserved_capacity = memo.entries.cap()
+    host_memo_record_find_zero_alloc(mut memo, exact, font, ink)
+    assert memo.entries.cap() == reserved_capacity
 }
 
 priv const ULP_ALPHA: f32 = 48.873500824
@@ -1574,4 +1631,158 @@ test "fixed-width fixed-height Kind.Text skips probing only with Style.skip_text
     assert laid.target[2].w == 40.0 && laid.target[2].h == 20.0
     // Hug width with Fixed height still probes even when the style opts out.
     assert laid.probes[3] >= 1u8
+}
+
+test "RTL places a leading child on the right and leaves explicit LTR content alone" {
+    let v = ui.View.new<Msg>(8, 100.0, 60.0)
+    let rtl = v.style(ui.Style { direction: .RightToLeft })
+    let ltr = v.style(ui.Style { direction: .LeftToRight })
+    let left = v.style(ui.Style { text_align: .Some(.Left) })
+    let pad = ui.Insets { left: 7.0, right: 3.0, top: 0.0, bottom: 0.0 }
+    v.row("root", ui.Box { style: rtl, gap: 5.0, pad }, |mut v| {
+        v.text_box("first", "1", .Fixed { pt: 20.0 }, .Hug, ui.StyleId.none())
+        v.row("path", ui.Box { style: ltr, w: .Fill }, |mut v| {
+            v.spacer("icon", .Fixed { pt: 10.0 }, .Hug)
+        })
+        v.text_box("last", "2", .Fixed { pt: 10.0 }, .Hug, left)
+    })
+    let laid = ui.engine.Laid.new(8)
+    ui.engine.place(v.decl, 100.0, 60.0, ui.OutlineText {}, mut laid)
+    assert laid.target[1].x == 73.0
+    assert laid.target[2].x == 18.0 && laid.target[3].x == 18.0
+    assert laid.target[4].x == 3.0
+    assert v.decl.style_of(1).text_align == .Some(.Right)
+    assert v.decl.style_of(4).text_align == .Some(.Left)
+
+    let motion = ui.engine.Tracks.new(8)
+    motion.animate(v.decl.id[1], .X, ui.motion.Pose { x: 8.0, v: 0.0 }, 8.0, 0, .Inherit)
+    let shown = ui.engine.Shown.new(8)
+    ui.engine.commit(v.decl, laid, ui.engine.Ephemera.with_capacity(8), ui.engine.Shown.new(8),
+        mut motion, .Paint, 0, mut shown)
+    assert shown.presented[1].x == 65.0
+    assert shown.presented[2].x == 18.0
+}
+
+namespace ui.engine
+
+priv fn assert_outline_source(memo: HostMemo, expected: ui.OutlineText) {
+    assert memo.source is .None
+    let .Some(stored) = memo.outline else { assert false; return }
+    assert same_outline(stored, expected)
+    assert memo.active
+    assert memo.next == memo.limit
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_laid_outline_zero_alloc(
+    mut fresh_laid: Laid,
+    mut warm_laid: Laid,
+    host_text: HostText,
+    sentinel_probe: HostProbe,
+    warm_capacity: u64,
+) {
+    let base_outline = ui.OutlineText {}
+
+    // Fresh Laid activates outline reuse without reserving HostProbe storage.
+    assert fresh_laid.memo.entries.cap() == 0
+    fresh_laid.begin_outline(base_outline)
+    assert_outline_source(fresh_laid.memo, base_outline)
+    assert fresh_laid.memo.entries.is_empty()
+    assert active_host_memo_source(fresh_laid.memo) == .Some(.Outline(base_outline))
+
+    fresh_laid.end_host()
+    assert !fresh_laid.memo.active
+    assert fresh_laid.memo.next == fresh_laid.memo.limit
+    let .Some(kept_outline) = fresh_laid.memo.outline else { assert false; return }
+    assert same_outline(kept_outline, base_outline)
+    assert active_host_memo_source(fresh_laid.memo) is .None
+
+    // Dirty host-backed Laid: end_host clears active and resets next without dropping probes.
+    warm_laid.end_host()
+    assert !warm_laid.memo.active
+    assert warm_laid.memo.next == warm_laid.memo.limit
+    assert warm_laid.memo.entries.len() == 2
+    assert warm_laid.memo.source == .Some(host_text)
+
+    // Switching from Host to Outline clears stored probes while retaining capacity.
+    warm_laid.memo.next = 1
+    warm_laid.begin_outline(base_outline)
+    assert_outline_source(warm_laid.memo, base_outline)
+    assert warm_laid.memo.entries.is_empty()
+    assert warm_laid.memo.entries.cap() == warm_capacity
+
+    // Matching Outline keeps entries intact (false branch) while restoring active and next.
+    warm_laid.memo.entries.push(sentinel_probe)
+    warm_laid.memo.active = false
+    warm_laid.memo.next = 0
+    warm_laid.begin_outline(base_outline)
+    assert_outline_source(warm_laid.memo, base_outline)
+    assert warm_laid.memo.entries.len() == 1
+
+    // Isolate each metric, then check signed zero and distinct NaN payloads.
+    let negative_zero = std.f32.from_bits(std.f32.SIGN)
+    let nan_first = ui.OutlineText { cap: std.f32.from_bits(0x7fc0_0001) }
+    let nan_second = ui.OutlineText { cap: std.f32.from_bits(0x7fc0_0002) }
+    let distinct_outlines = [
+        ui.OutlineText { advance: 9.0, line: 16.0, ascent: 12.0, cap: 9.0 },
+        ui.OutlineText { advance: 9.0, line: 20.0, ascent: 12.0, cap: 9.0 },
+        ui.OutlineText { advance: 9.0, line: 20.0, ascent: 14.0, cap: 9.0 },
+        ui.OutlineText { advance: 9.0, line: 20.0, ascent: 14.0, cap: 11.0 },
+        ui.OutlineText { advance: 0.0 },
+        ui.OutlineText { advance: negative_zero },
+        nan_first,
+    ]
+    for next_outline in distinct_outlines {
+        if warm_laid.memo.entries.is_empty() {
+            warm_laid.memo.entries.push(sentinel_probe)
+        }
+        warm_laid.begin_outline(next_outline)
+        assert_outline_source(warm_laid.memo, next_outline)
+        assert warm_laid.memo.entries.is_empty()
+    }
+
+    // Identical NaN payload matches by raw bits; a distinct NaN payload invalidates.
+    warm_laid.memo.entries.push(sentinel_probe)
+    warm_laid.begin_outline(nan_first)
+    assert warm_laid.memo.entries.len() == 1
+    warm_laid.begin_outline(nan_second)
+    assert_outline_source(warm_laid.memo, nan_second)
+    assert warm_laid.memo.entries.is_empty()
+
+    // Both source and outline set simultaneously combines to .None, forcing a reset.
+    warm_laid.memo.source = .Some(host_text)
+    warm_laid.memo.outline = .Some(base_outline)
+    warm_laid.memo.entries.push(sentinel_probe)
+    warm_laid.memo.active = false
+    warm_laid.memo.next = 2
+    warm_laid.begin_outline(base_outline)
+    assert_outline_source(warm_laid.memo, base_outline)
+    assert warm_laid.memo.entries.is_empty()
+    assert warm_laid.memo.entries.cap() == warm_capacity
+}
+
+test "Laid begin_outline and end_host perform zero heap allocations" {
+    let fresh_laid = Laid.new(4)
+    let warm_laid = Laid.new(4)
+    let host_text = HostText.headless()
+    let sentinel_probe = HostProbe {
+        font: ui.Font {},
+        width: .None,
+        ink: GlyphMetrics { w: 14.0, h: 16.0, base: 12.0, cap: 9.0 },
+        len: 0,
+    }
+    warm_laid.memo.entries.push(sentinel_probe)
+    warm_laid.memo.entries.push(sentinel_probe)
+    warm_laid.memo.source = .Some(host_text)
+    warm_laid.memo.active = true
+    warm_laid.memo.next = 1
+    let warm_capacity = warm_laid.memo.entries.cap()
+
+    exercise_laid_outline_zero_alloc(
+        mut fresh_laid,
+        mut warm_laid,
+        host_text,
+        sentinel_probe,
+        warm_capacity,
+    )
 }

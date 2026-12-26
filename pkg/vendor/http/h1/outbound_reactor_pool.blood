@@ -467,7 +467,32 @@ priv fn pool_insert(
     Option.None
 }
 
-/// Checks out the most recently used (LIFO) matching, unexpired, quiet pooled transport for `key`.
+/// Asks the socket of an idle transport whether it is still open and quiet. `pool_transport_quiet`
+/// alone cannot tell: a connection that the peer or the system closed also has no bytes waiting, and
+/// its readiness event may not have been seen while no request is polling. Cleartext is open only on
+/// `WouldBlock`/`EAGAIN` (not `EINTR`, EOF, or data). TLS is open only when `Stream.read` returns
+/// `Blocked` and `pool_transport_quiet` still holds, so a partial record or a backpressured
+/// reciprocal `KeyUpdate` is not reused.
+priv fn pool_ask_open(move t: LiveTransport) -> (LiveTransport, bool) needs { std.sys.Net } {
+    let scratch = std.bytes.Bytes.new()
+    match move t {
+        .Clear(fd) => {
+            let is_open = match try std.sys.Net.recv_upto(fd, mut scratch, 1) {
+                .Ok(_) => false,
+                .Err(err) => fetch_is_errno(err, std.os.EAGAIN),
+            }
+            (.Clear(fd), is_open)
+        },
+        .Tls(stream) => {
+            let (next, flow) = stream.read(mut scratch)
+            let transport = LiveTransport.Tls(next)
+            let is_open = (flow is .Blocked) && pool_transport_quiet(transport)
+            (transport, is_open)
+        },
+    }
+}
+
+/// Checks out the most recently used (LIFO) matching, unexpired, still open pooled transport for `key`.
 /// Unwatches and releases the `IdlePooled` slot before returning so the caller can register the
 /// descriptor on its own request slot with no token collision.
 priv fn pool_checkout(mut c: ClientReactorState, mut poll: std.sys.Poller, key: PoolKey, now_ns: u64) -> Option<LiveTransport>
@@ -532,10 +557,15 @@ priv fn pool_checkout(mut c: ClientReactorState, mut poll: std.sys.Poller, key: 
                 unwatch_transport(mut c, mut poll, s, transport)
                 release_slot(mut c, s)
                 if !has_ready && expires_ns > now_ns && pool_transport_quiet(transport) {
-                    if need_host_compact { pool_host_maybe_compact(mut c, key.origin) }
-                    return Option.Some(move transport)
+                    let (asked, is_open) = pool_ask_open(move transport)
+                    if is_open {
+                        if need_host_compact { pool_host_maybe_compact(mut c, key.origin) }
+                        return Option.Some(move asked)
+                    }
+                    reactor_abort_transport(move asked)
+                } else {
+                    reactor_abort_transport(move transport)
                 }
-                reactor_abort_transport(move transport)
             },
             other => {
                 reactor_abort_phase_no_poll(move other)

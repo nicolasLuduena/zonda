@@ -10,8 +10,12 @@
 /// Cancelling a caller's scope wakes that caller directly, with no periodic check: a leader's
 /// `Poll.wait` returns early, and a parked follower's `WaitFlag.wait_cancel` ends without setting
 /// the flag. The caller then queues its own `Cancel` and waits for the socket to close. Only where
-/// the scope cannot wake its caller (a native `defer`, VM fibers) does each wait end after
-/// [[REACTOR_UNWATCHED_CANCEL_SLICE_NS]] to check again.
+/// `scope_watches(tok)` is false (VM fibers or an unwatched token) does the reactor itself cap
+/// waits at [[REACTOR_UNWATCHED_CANCEL_SLICE_NS]]; inside an `@export` frame `scope_watches(tok)`
+/// stays true while `!std.rt.cancel_poll_trackable()` slices waits at 20 ms inside
+/// `Poll.Live.wait` and `WaitFlag.wait_cancel`. A request run inside a native `defer` opens a fresh
+/// shielded scope (ignoring outer cancellation while honoring cancellation from a scope opened
+/// inside that `defer`).
 ///
 /// `HostLookup.resolve`, lazy `tls.TrustStore.system()`, `Poll.open`, `Poll.wait_timers`,
 /// `Waker.wake`, every `WaitFlag` wait, `WaitFlag.notify_all`, and `ClientReactorCore.shutdown`
@@ -25,10 +29,11 @@ namespace http
 /// [[ServerHandle.wait]]. The waiter then checks again and parks for as long once more.
 priv const REACTOR_IDLE_WAIT_NS: u64 = 30_000_000_000u64
 
-/// Longest single wait when a cancel cannot wake the caller (`!std.tasks.scope_watches(tok)`, as in
-/// a native `defer` or on VM fibers). Shares the same unwatched-token fallback trigger as
-/// `HttpStream`, using 20 ms (matching `std.sys.Poll` and `std.sync.WaitFlag`) rather than
-/// `HttpStream`'s 50 ms `STREAM_CANCEL_SLICE_NS`.
+/// Longest single wait when `!std.tasks.scope_watches(tok)` (for example on VM fibers; inside an
+/// `@export` frame `scope_watches(tok)` stays true and `!std.rt.cancel_poll_trackable()` slices at
+/// 20 ms inside `Poll.Live.wait` / `WaitFlag.wait_cancel`). Shares the same unwatched-token
+/// fallback trigger as `HttpStream`, using 20 ms (matching `std.sys.Poll` and `std.sync.WaitFlag`)
+/// rather than `HttpStream`'s 50 ms `STREAM_CANCEL_SLICE_NS`.
 priv const REACTOR_UNWATCHED_CANCEL_SLICE_NS: u64 = 20_000_000u64
 
 /// Control and inspection service paired with [[Client.Reactor]] inside
@@ -304,16 +309,15 @@ priv fn reactor_drop_outcome(issuer: BodyMintCap, move out: WaitOutcome) {
             let _ = BodyHandle.unpack(issuer, move body)
         },
         WaitOutcome.ReadDone { chunk } => reactor_wipe_chunk(move chunk),
-        WaitOutcome.Pending
-            | WaitOutcome.OpenFailed { .. }
-            | WaitOutcome.ReadFailed { .. }
-            | WaitOutcome.CloseFailed { .. }
-            | WaitOutcome.Closed => (),
+        .OpenFailed { err, .. } => client_error_zeroize(move err),
+        .ReadFailed(err) | .CloseFailed(err) => client_error_zeroize(move err),
+        .Pending | .Closed => (),
     }
 }
 
 priv fn reactor_drop_wait_slot(issuer: BodyMintCap, move ws: WaitSlot) {
-    let WaitSlot { flag, outcome, .. } = move ws
+    let WaitSlot { url, flag, outcome, .. } = move ws
+    std.text.zeroize(mut url)
     if move flag is .Some(f) {
         std.sync.Shared.release<std.sync.WaitFlag>(move f)
     }
@@ -723,6 +727,7 @@ priv fn reactor_take_and_free_waiter(
     let out: WaitOutcome = std.mem.replace<WaitOutcome>(mut h.waiters[i].outcome, WaitOutcome.Pending)
     h.waiters[i].ticket = Option.None
     h.waiters[i].cancel_requested = false
+    std.text.zeroize(mut h.waiters[i].url)
     h.waiters[i].url = ""
     h.waiters[i].gen = next_gen(h.waiters[i].gen)
     reactor_sync_waiter_track(mut h, i)
@@ -886,7 +891,11 @@ priv fn reactor_flush_events(
                     let i: u64 = wid.idx.to_u64()
                     if reactor_waiter_valid(h, wid) && h.waiters[i].outcome is WaitOutcome.Pending {
                         reactor_resolve_waiter(mut h, wid, WaitOutcome.OpenFailed { err, retryable_stale }, mut wakes)
+                    } else {
+                        client_error_zeroize(move err)
                     }
+                } else {
+                    client_error_zeroize(move err)
                 }
             },
             ReactorEvent.ReadDone { slot, gen, chunk } => {
@@ -912,7 +921,11 @@ priv fn reactor_flush_events(
                     let i: u64 = wid.idx.to_u64()
                     if h.waiters[i].outcome is WaitOutcome.Pending {
                         reactor_resolve_waiter(mut h, wid, WaitOutcome.ReadFailed { err }, mut wakes)
+                    } else {
+                        client_error_zeroize(move err)
                     }
+                } else {
+                    client_error_zeroize(move err)
                 }
             },
             ReactorEvent.Closed { slot, gen } => {
@@ -1171,19 +1184,18 @@ priv fn reactor_drain_cmds(
         let i: u64 = wid.idx.to_u64()
         if epoch < cancel_epoch || h.waiters[i].cancel_requested {
             let method: Method = prep.method
-            let url: str = prep.url_text.clone()
+            let out = reactor_cancel_outcome(.Open, method, prep.url_text)
             PreparedOpen.zeroize(move prep)
-            reactor_resolve_waiter(mut h, wid, reactor_cancel_outcome(WaitKind.Open, method, url), mut wakes)
+            reactor_resolve_waiter(mut h, wid, move out, mut wakes)
             return
         }
         let method: Method = prep.method
-        let url: str = prep.url_text.clone()
         let open_now: u64 = now_ns
         if prep.connect_dl is .Some(_) || prep.total_dl is .Some(_) {
             let fresh_now: u64 = std.sys.Clock.now()
             if fresh_now > open_now { open_now = fresh_now }
             let rem_res: Result<ClientTimeout, ClientError> = try {
-                Result.Ok(reactor_remaining_timeout(method, url, open_now, prep.connect_dl, prep.total_dl, prep.timeout)?)
+                .Ok(reactor_remaining_timeout(method, prep.url_text, open_now, prep.connect_dl, prep.total_dl, prep.timeout)?)
             } catch {
                 err => Result.Err(err),
             }
@@ -1202,7 +1214,7 @@ priv fn reactor_drain_cmds(
             if reactor_waiter_valid(h, wid) && h.waiters[i].outcome is WaitOutcome.Pending {
                 let err: ClientError = ClientError.Request {
                     method,
-                    url,
+                    url: h.waiters[i].url.clone(),
                     kind: RequestError.Connect { detail: "client reactor rejected open" },
                 }
                 reactor_resolve_waiter(mut h, wid, WaitOutcome.OpenFailed { err, retryable_stale: false }, mut wakes)
@@ -1677,7 +1689,7 @@ priv fn reactor_load_roots(
     hub: std.sync.Mutex<ReactorHub>,
     method: Method,
     url: str,
-) -> tls.TrustStore needs { std.sys.TlsRoots } fails { ClientError } {
+) -> std.sync.Shared<tls.TrustStore> needs { std.sys.TlsRoots } fails { ClientError } {
     let cached: Option<std.sync.Shared<tls.TrustStore>> =
         std.sync.Mutex.with<ReactorHub, Option<std.sync.Shared<tls.TrustStore>>>(hub, |mut h: ReactorHub| -> Option<std.sync.Shared<tls.TrustStore>> {
             match h.roots {
@@ -1685,19 +1697,15 @@ priv fn reactor_load_roots(
                 .None => Option.None,
             }
         })
-    if move cached is .Some(shared) {
-        let store: tls.TrustStore = std.sync.Shared.with<tls.TrustStore, tls.TrustStore>(shared, |r: tls.TrustStore| -> tls.TrustStore {
-            r.clone()
-        })
-        std.sync.Shared.release<tls.TrustStore>(move shared)
-        return store
-    }
+    if move cached is .Some(shared) { return shared }
     let loaded: tls.TrustStore = try {
         tls.TrustStore.system()?
     } catch {
         err => fail map_fetch_error_for(method, url, FetchError.Tls { err }),
     }
-    let pending: Option<std.sync.Shared<tls.TrustStore>> = Option.Some(std.sync.Shared.new<tls.TrustStore>(loaded.clone()))
+    let fresh = std.sync.Shared.new<tls.TrustStore>(move loaded)
+    let returned = std.sync.Shared.share<tls.TrustStore>(fresh)
+    let pending: Option<std.sync.Shared<tls.TrustStore>> = Option.Some(fresh)
     let unused: Option<std.sync.Shared<tls.TrustStore>> =
         std.sync.Mutex.with<ReactorHub, Option<std.sync.Shared<tls.TrustStore>>>(hub, |mut h: ReactorHub| -> Option<std.sync.Shared<tls.TrustStore>> {
             if !h.closed && h.roots is .None {
@@ -1714,7 +1722,7 @@ priv fn reactor_load_roots(
     if move unused is .Some(extra) {
         std.sync.Shared.release<tls.TrustStore>(move extra)
     }
-    loaded
+    returned
 }
 
 priv fn reactor_clone_body(b: ClientBody) -> ClientBody {
@@ -1824,23 +1832,6 @@ priv fn reactor_prepare_attempt(
 
     let parsed: Url = reactor_validate_pre_lookup(cfg, req, method, url)?
 
-    let roots_opt: Option<tls.TrustStore> = if parsed.scheme is http.Scheme.Https {
-        reactor_check_cancel(method, url, tok)?
-        let loaded: tls.TrustStore = try {
-            reactor_load_roots(hub, method, url)?
-        } catch {
-            err => {
-                reactor_check_cancel(method, url, tok)?
-                fail err
-            },
-        }
-        reactor_check_cancel(method, url, tok)?
-        let _ = reactor_remaining_timeout(method, url, std.sys.Clock.now(), connect_dl, total_dl, req.timeout)?
-        Option.Some(loaded)
-    } else {
-        Option.None
-    }
-
     // Synchronous HostLookup runs on the caller thread outside the mutex, bounded by cancel and timeout checks.
     reactor_check_cancel(method, url, tok)?
     let _ = reactor_remaining_timeout(method, url, std.sys.Clock.now(), connect_dl, total_dl, req.timeout)?
@@ -1855,9 +1846,23 @@ priv fn reactor_prepare_attempt(
     reactor_check_cancel(method, url, tok)?
     let rem_timeout: ClientTimeout = reactor_remaining_timeout(method, url, std.sys.Clock.now(), connect_dl, total_dl, req.timeout)?
     // Force a fresh dial on the single stale-pooled-socket retry without checking out another idle socket.
+    let roots_opt: Option<std.sync.Shared<tls.TrustStore>> = if parsed.scheme is http.Scheme.Https {
+        reactor_check_cancel(method, url, tok)?
+        let loaded = try {
+            reactor_load_roots(hub, method, url)?
+        } catch {
+            err => {
+                reactor_check_cancel(method, url, tok)?
+                fail err
+            },
+        }
+        Option.Some(loaded)
+    } else {
+        Option.None
+    }
     let prep_cfg: ClientReactorConfig = if force_fresh { cfg.with_max_idle_per_host(0u64) } else { cfg }
     let req_copy: ClientRequest = reactor_clone_request(req, rem_timeout)
-    prep_cfg.prepare_request(move req_copy, move roots_opt, raw_addrs)?
+    prep_cfg.prepare_request_shared(move req_copy, move roots_opt, raw_addrs)?
 }
 
 // ---------------------------------------------------------------------------

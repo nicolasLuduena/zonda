@@ -1,45 +1,46 @@
 /// `bsqlite` join inner-step selection, cached step plans, and `scan_relations`.
 namespace bsqlite
 
-priv fn pick_inner_step(q: Query, t: TableRef, schema: Schema, env: Scope, ids: [u64], starts: [u64], ests: [SourceEstimate], conjuncts: [Conjunct], assigned: [bool], placed: [bool], k: u64, outer_est: u64) -> (CandScore, Option<u64>) {
+@derive(Copy)
+priv enum ReadyKeyMode { CountOnly, Collect }
+
+/// Counts unassigned source-bearing conjuncts ready once `s` is placed. When `mode` is `.Collect`, appends each
+/// distinct equi-join key to `keys` and calls `on_key` with its conjunct index.
+@inline
+priv fn collect_ready_equi_keys(q: Query, t: TableRef, s: u64, start: u64, placed: [bool], conjuncts: [Conjunct], assigned: [bool], mode: ReadyKeyMode, mut keys: Vec<JoinKey>, on_key: u64 -> ()) -> u64 {
+    let preds: u64 = 0
+    for ci in 0..conjuncts.len {
+        if assigned[ci] || conjuncts[ci].srcs.len() == 0 { continue }
+        if !conjunct_ready(conjuncts[ci].srcs.view_of(), placed, s) { continue }
+        preds += 1
+        if mode is .Collect {
+            if equi_key(q, t, s, start, placed, conjuncts[ci].expr) is .Some(key) {
+                if push_unique_join_key(key, mut keys) { on_key(ci) }
+            }
+        }
+    }
+    preds
+}
+
+priv fn pick_inner_step(q: Query, t: TableRef, schema: Schema, env: Scope, ids: [u64], starts: [u64], ests: [SourceEstimate], conjuncts: [Conjunct], assigned: [bool], placed: [bool], k: u64, outer_est: u64) -> CandScore {
     let n: u64 = ids.len
     let has_best: bool = false
     let best_score: CandScore = CandScore { tier: 0, probe_rank: 0, equi: 0, rows: 0, preds: 0, source: 0 }
-    let best_key: Option<u64> = .None
     for s in 0..n {
         if placed[s] || cross_blocked(q, placed, s) { continue }
         let rows: u64 = ests[s].est_rows
-        let equi: u64 = 0
-        let preds: u64 = 0
-        let cand_key: Option<u64> = .None
-        let cand_rank: u64 = 0
-        let cand_fast: bool = false
+        let cand_keys: Vec<JoinKey> = []
         let tidx: Option<u64> = env.tables[ids[s]].outer
         let hint: IndexHint = q.sources[s].hint
-        for ci in 0..conjuncts.len {
-            if assigned[ci] || conjuncts[ci].srcs.len() == 0 { continue }
-            if !conjunct_ready(conjuncts[ci].srcs.view_of(), placed, s) { continue }
-            preds += 1
-            if k > 0 {
-                if equi_key(q, t, s, starts[s], placed, conjuncts[ci].expr) is .Some(key) {
-                    equi += 1
-                    let pkind: Option<ProbeKind> = if tidx is .Some(ti) {
-                        classify_join_probe(schema, schema.tables[ti], hint, key)
-                    } else { .None }
-                    let usable_probe: bool = match pkind {
-                        .Some(pk) => should_use_index_probe(pk, outer_est, rows),
-                        .None => false,
-                    }
-                    let prank: u64 = if usable_probe { probe_kind_rank(pkind) } else { 0 }
-                    let fast: bool = key.can_strip && key.numeric
-                    if cand_key is .None || prank > cand_rank || (prank == cand_rank && fast && !cand_fast) {
-                        cand_key = .Some(ci)
-                        cand_rank = prank
-                        cand_fast = fast
-                    }
-                }
+        let mode: ReadyKeyMode = if k > 0 { .Collect } else { .CountOnly }
+        let preds = collect_ready_equi_keys(q, t, s, starts[s], placed, conjuncts, assigned, mode, mut cand_keys) { _ => () }
+        let equi: u64 = cand_keys.len()
+        let cand_rank: u64 = if k > 0 && equi > 0 && tidx is .Some(ti) {
+            match find_best_join_probe(schema, schema.tables[ti], hint, cand_keys.view_of()) {
+                .Some(pm) => if should_use_join_probe(pm, equi, outer_est, rows) { probe_match_score(pm) } else { 0 },
+                .None => 0,
             }
-        }
+        } else { 0 }
         let tier: u64 = if rows == 0 { 0 }
             else if k > 0 && cand_rank > 0 { 1 }
             else if rows <= 1 && equi > 0 { 2 }
@@ -52,10 +53,9 @@ priv fn pick_inner_step(q: Query, t: TableRef, schema: Schema, env: Scope, ids: 
         if !has_best || better_candidate(score, best_score) {
             has_best = true
             best_score = score
-            best_key = cand_key
         }
     }
-    (best_score, best_key)
+    best_score
 }
 
 /// Checks whether the greedy order starting at `first > 0` actually probes
@@ -69,8 +69,8 @@ priv fn order_probes_source_zero(q: Query, t: TableRef, schema: Schema, env: Sco
     for ci in 0..conjuncts.len { assigned.push(conjuncts[ci].assigned) }
     let outer_est: u64 = 1
     for k in 0..n {
-        let (score, best_key): (CandScore, Option<u64>) = if k == 0 {
-            (CandScore { tier: 0, probe_rank: 0, equi: 0, rows: 0, preds: 0, source: first }, .None)
+        let score: CandScore = if k == 0 {
+            CandScore { tier: 0, probe_rank: 0, equi: 0, rows: 0, preds: 0, source: first }
         } else {
             pick_inner_step(q, t, schema, env, ids, starts, ests, conjuncts, assigned.view_of(), placed.view_of(), k, outer_est)
         }
@@ -79,15 +79,15 @@ priv fn order_probes_source_zero(q: Query, t: TableRef, schema: Schema, env: Sco
         if k == 0 {
             outer_est = limit_cap_est(q, std.num.max(1u64, inner_est))
         } else {
-            let idx_step: Option<(JoinStep, bool)> = if best_key is .Some(ci) && env.tables[ids[s]].outer is .Some(ti) {
-                if equi_key(q, t, s, starts[s], placed.view_of(), conjuncts[ci].expr) is .Some(key) {
-                    try_build_index_step(q, schema, ti, q.sources[s].hint, key, .None, outer_est, inner_est)?
-                } else { .None }
+            let step_keys: Vec<JoinKey> = []
+            let _ = collect_ready_equi_keys(q, t, s, starts[s], placed.view_of(), conjuncts, assigned.view_of(), .Collect, mut step_keys) { _ => () }
+            let idx_step: Option<(JoinStep, Vec<u64>)> = if step_keys.len() > 0 && env.tables[ids[s]].outer is .Some(ti) {
+                try_build_index_step_many(q, schema, ti, q.sources[s].hint, step_keys.view_of(), [], .None, outer_est, inner_est)?
             } else { .None }
             if s == 0 { return idx_step is .Some }
             let joined: u64 = match idx_step {
                 .Some((step, _)) => next_outer_est(outer_est, inner_est, step, false),
-                .None => if best_key is .Some {
+                .None => if step_keys.len() > 0 {
                     std.num.min(outer_est.saturating_mul(2), std.num.max(outer_est, inner_est))
                 } else {
                     outer_est.saturating_mul(std.num.max(1u64, inner_est))
@@ -117,8 +117,8 @@ priv fn plan_inner_order(mut p: Pager, q: Query, t: TableRef, schema: Schema, mu
     let steps: Vec<StepPlan> = Vec.with_capacity(n)
     let outer_est: u64 = 1
     for k in 0..n {
-        let (best_score, best_key): (CandScore, Option<u64>) = if k == 0 && forced_first is .Some(first) {
-            (CandScore { tier: 0, probe_rank: 0, equi: 0, rows: 0, preds: 0, source: first }, .None)
+        let best_score: CandScore = if k == 0 && forced_first is .Some(first) {
+            CandScore { tier: 0, probe_rank: 0, equi: 0, rows: 0, preds: 0, source: first }
         } else {
             pick_inner_step(q, t, schema, env, ids, starts, ests.view_of(), conjuncts.view_of(), assigned.view_of(), placed.view_of(), k, outer_est)
         }
@@ -127,17 +127,26 @@ priv fn plan_inner_order(mut p: Pager, q: Query, t: TableRef, schema: Schema, mu
         let tidx: Option<u64> = env.tables[id].outer
         let is_outer_stream: bool = k == 0 && tidx is .Some
         let use_keep: bool = kept[s].active
-        let stripped_ci: Option<u64> = .None
+        let stripped_cis: Vec<u64> = []
         let (packed, packed_locals): (bool, Vec<u32>) = if is_packed_mat[s] { step_packing(scans[s]) } else { (false, []) }
+        let step_keys: Vec<JoinKey> = []
+        let step_cis: Vec<u64> = []
+        if !is_outer_stream && k > 0 {
+            let _ = collect_ready_equi_keys(q, t, s, starts[s], placed.view_of(), conjuncts.view_of(), assigned.view_of(), .Collect, mut step_keys) { ci => step_cis.push(ci) }
+        }
         let step: JoinStep = if is_outer_stream {
             JoinStep.Walk(.None)
-        } else if best_key is .Some(ci) && equi_key(q, t, s, starts[s], placed.view_of(), conjuncts[ci].expr) is .Some(key) {
-            let idx_step: Option<(JoinStep, bool)> = if tidx is .Some(ti) {
-                try_build_index_step(q, schema, ti, q.sources[s].hint, key, .None, outer_est, ests[s].est_rows)?
+        } else if step_keys.len() > 0 {
+            let idx_step: Option<(JoinStep, Vec<u64>)> = if tidx is .Some(ti) {
+                try_build_index_step_many(q, schema, ti, q.sources[s].hint, step_keys.view_of(), [], .None, outer_est, ests[s].est_rows)?
             } else { .None }
             if idx_step is .Some((built, stripped)) {
-                if stripped && !(tail_where == .Inline && conjuncts[ci].from_where && is_secondary_index_step(built)) {
-                    stripped_ci = .Some(ci)
+                let sec_inline: bool = tail_where == .Inline && is_secondary_index_step(built)
+                for ki in stripped {
+                    let ci: u64 = step_cis[ki]
+                    if !(sec_inline && conjuncts[ci].from_where) {
+                        stripped_cis.push(ci)
+                    }
                 }
                 move built
             } else {
@@ -150,9 +159,9 @@ priv fn plan_inner_order(mut p: Pager, q: Query, t: TableRef, schema: Schema, mu
                     packed = pk_flag
                     packed_locals = pk_locs
                 }
-                let pk: JoinKey = pack_join_key(key, packed, packed_locals.view_of())?
-                let (built, stripped) = build_probe_with_key(q, pk, env.tables[id], kept[s].rows.view_of(), use_keep, .None, env.hash_key, mut retained)?
-                if stripped { stripped_ci = .Some(ci) }
+                let pkeys: Vec<JoinKey> = pack_join_keys(step_keys.view_of(), packed, packed_locals.view_of())?
+                let (built, stripped) = build_probe_with_keys(q, pkeys.view_of(), [], env.tables[id], kept[s].rows.view_of(), use_keep, .None, env.hash_key, mut retained)?
+                for ki in stripped { stripped_cis.push(step_cis[ki]) }
                 if use_keep {
                     retained -= kept[s].rows.len() * 8
                     kept[s].rows.clear()
@@ -185,7 +194,7 @@ priv fn plan_inner_order(mut p: Pager, q: Query, t: TableRef, schema: Schema, mu
             if assigned[ci] { continue }
             if !conjunct_ready(conjuncts[ci].srcs.view_of(), placed.view_of(), s) { continue }
             assigned[ci] = true
-            if stripped_ci is .Some(sci) && sci == ci { continue }
+            if contains_u64(stripped_cis.view_of(), ci) { continue }
             if tail_where == .Defer && k + 1 == n && conjuncts[ci].from_where { continue }
             on_filters.push(conjuncts[ci].expr)
         }
@@ -364,7 +373,7 @@ priv fn may_join_plan(q: Query, schema: Schema) -> bool {
     if q.sources.len() < 2 || q.arms.len() > 0 || q.ctes.len() > 0 { return false }
     if q.subqueries.len() > 0 || has_win_syntax(q) || q.value_rows.len() > 0 || q.sets.len() > 0 || q.outer is .Some { return false }
     for i in 0..q.sources.len() {
-        if q.sources[i].sql.len > 0 || q.sources[i].hint is .Force { return false }
+        if q.sources[i].sql.len > 0 || !(q.sources[i].tvf_kind is .None) || q.sources[i].hint is .Force { return false }
         if schema.table_index(q.sources[i].name) is .None { return false }
     }
     true
@@ -407,6 +416,7 @@ priv fn compile_join_read(p: Pager, schema: Schema, move q: Query) -> CompiledJo
         if table.cols.len() == 0 { fail Error.Unsupported }
         if table.root < 2 || table.root.to_u64() > pages { fail Error.Corrupt }
         q.sources[i].is_main_table = true
+        q.sources[i].is_base_table = true
         if q.sources[i].join is .Left { has_left = true }
         for col in table.cols {
             if col.dflt is .CurrentDate | .CurrentTime | .CurrentTimestamp { has_clock_default = true }
@@ -702,9 +712,23 @@ priv fn eval_cached_outer_fast(q: Query, cs: CachedJoinSteps) -> Option<SourceEs
     .None
 }
 
+priv fn reset_probe_key_peaks(mut probes: Vec<ProbeState>) {
+    for ps in mut probes {
+        if ps.key_peak > 4096 || ps.key_buf.len() > 4096 {
+            ps.key_buf = std.bytes.Bytes.new()
+        }
+        ps.key_peak = 0
+    }
+}
+
 priv fn run_cached_steps(mut p: Pager, mut jp: JoinPlan, t: TableRef, schema: Schema, cs: CachedJoinSteps, access: SourceAccess, mut acc: Acc, mut out: Output) needs { std.sys.Fs } fails { Error } {
     init_tuple_snap(mut p, mut jp.tuple)
-    defer { jp.tuple.memo_gen = 0 }
+    let saved_tvf_ret: u64 = acc.tvf_retained
+    defer {
+        jp.tuple.memo_gen = 0
+        acc.tvf_retained = saved_tvf_ret
+        reset_probe_key_peaks(mut jp.probes)
+    }
     let empty_env: Scope = Scope { tables: [], retained: 0, statements: 0, params: [], hash_key: schema.hash_key }
     if cs.filter_done && p.fast_paths {
         jp.tuple.skip_filter = true
@@ -712,14 +736,14 @@ priv fn run_cached_steps(mut p: Pager, mut jp: JoinPlan, t: TableRef, schema: Sc
         jp.query.filter = .None
         defer { jp.query.filter = saved_filter; jp.tuple.skip_filter = false }
         join_outer(
-            mut p, jp.query, t, schema, schema.tables[cs.outer_table_idx], jp.scans[cs.outer_source],
+            mut p, mut jp.query, t, schema, schema.tables[cs.outer_table_idx], jp.scans[cs.outer_source],
             access, empty_env, [], jp.scans.view_of(), cs.steps.view_of(),
             mut jp.tuple, mut jp.probes, mut jp.outer_walk, mut acc, mut out,
         )?
         return
     }
     join_outer(
-        mut p, jp.query, t, schema, schema.tables[cs.outer_table_idx], jp.scans[cs.outer_source],
+        mut p, mut jp.query, t, schema, schema.tables[cs.outer_table_idx], jp.scans[cs.outer_source],
         access, empty_env, [], jp.scans.view_of(), cs.steps.view_of(),
         mut jp.tuple, mut jp.probes, mut jp.outer_walk, mut acc, mut out,
     )?
@@ -808,7 +832,7 @@ priv fn run_cached_join(mut p: Pager, mut jp: JoinPlan, schema: Schema, mut acc:
         ids.push(i)
     }
     plan_and_run_relations(
-        mut p, jp.query, t, schema, mut env, ids.view_of(),
+        mut p, mut jp.query, t, schema, mut env, ids.view_of(),
         jp.starts.view_of(), jp.widths.view_of(), jp.scans.view_of(), jp.has_left,
         jp.has_operand.view_of(),
         mut jp.tuple, mut jp.probes, mut jp.outer_walk, mut acc, mut out, cache_mode,
@@ -819,7 +843,7 @@ priv fn run_cached_join(mut p: Pager, mut jp: JoinPlan, schema: Schema, mut acc:
 priv enum StepCacheMode { Discard, Capture }
 
 priv fn plan_and_run_relations(
-    mut p: Pager, q: Query, t: TableRef, schema: Schema, mut env: Scope, ids: [u64],
+    mut p: Pager, mut q: Query, t: TableRef, schema: Schema, mut env: Scope, ids: [u64],
     starts: [u64], widths: [u64], scans: [SourceScan], has_left: bool,
     has_operand: [bool],
     mut tuple: Tuple, mut probes: Vec<ProbeState>, mut outer_walk: TableCursor,
@@ -828,10 +852,23 @@ priv fn plan_and_run_relations(
     let saved_fast: bool = tuple.fast
     let saved_skip: bool = tuple.skip_filter
     let saved_gen: u64 = tuple.memo_gen
+    let saved_tvf_end: u64 = tuple.tvf_guard_end
+    let saved_guard_skip: bool = tuple.guard_skipped
+    let saved_pending_res: Residual = tuple.pending_inner_res
     tuple.fast = p.fast_paths
     tuple.skip_filter = false
+    tuple.tvf_guard_end = 0
+    tuple.guard_skipped = false
+    tuple.pending_inner_res = .None
     init_tuple_snap(mut p, mut tuple)
-    defer { tuple.fast = saved_fast; tuple.skip_filter = saved_skip; tuple.memo_gen = saved_gen }
+    defer {
+        tuple.fast = saved_fast
+        tuple.skip_filter = saved_skip
+        tuple.memo_gen = saved_gen
+        tuple.tvf_guard_end = saved_tvf_end
+        tuple.guard_skipped = saved_guard_skip
+        tuple.pending_inner_res = saved_pending_res
+    }
     let want_cache: bool = cache_mode == .Capture
     let cap_snap_id: Epoch = p.snap.id
     let cap_mutation: Epoch = p.mutation
@@ -844,9 +881,12 @@ priv fn plan_and_run_relations(
     let ests: Vec<SourceEstimate> = Vec.with_capacity(n)
     let outer_conj: Vec<ExprId> = []
     let outer_has_param: bool = false
-    let can_cache_steps: bool = want_cache && n >= 2
+    let has_tvf: bool = for src in q.sources { if !(src.tvf_kind is .None) { break true } } else { false }
+    if has_tvf && n >= 2 { tuple.tvf_guard_end = n - 1 }
+    let can_cache_steps: bool = want_cache && n >= 2 && !has_tvf
     let collect_outer_src: Option<u64> = .None
     let filter_done: bool = false
+    let join_extra: u64 = 0
     if n == 1 {
         if env.tables[ids[0]].outer is .Some(tidx) {
             ests.push(plan_src_access(mut p, q, t, schema, tidx, q.sources[0].hint, 0, widths[0], [])?)
@@ -886,7 +926,7 @@ priv fn plan_and_run_relations(
         if !all_safe { wconj.clear() }
         let tail_where: TailWhere = if all_safe && p.fast_paths { .Inline } else { .Defer }
         filter_done = tail_where == .Inline
-        if !has_left && all_safe {
+        if !has_left && !has_tvf && all_safe {
             conjuncts.append_move(move wconj)
             collect_estimates_in(mut p, q, t, schema, env, ids, starts, widths, conjuncts.view_of(), .All, mut ests)?
             let built: InnerPlan = plan_inner_with(mut p, q, t, schema, mut env, ids, starts, widths, scans, mut ests, base_plan, mut conjuncts, tail_where, mut retained, mut tuple, mut acc.tmp)?
@@ -953,6 +993,7 @@ priv fn plan_and_run_relations(
                 can_cache_steps = false
             }
         }
+        if retained > env.retained { join_extra = retained - env.retained }
     }
     let need_probes: bool = for k in 0..steps.len() {
         if steps[k].step is .ProbeRowid | .ProbeIndex {
@@ -963,13 +1004,23 @@ priv fn plan_and_run_relations(
         probes.reserve(n - probes.len())
         while probes.len() < n { probes.push(empty_probe_state()) }
     }
+
+    let saved_tvf_ret: u64 = acc.tvf_retained
+    acc.tvf_retained = if saved_tvf_ret > std.u64.MAX - join_extra { std.u64.MAX } else { saved_tvf_ret + join_extra }
+    defer {
+        acc.tvf_retained = saved_tvf_ret
+        acc.tvf_cache.clear()
+        if tuple.key_peak > 4096 || tuple.key.len() > 4096 { tuple.key = std.bytes.Bytes.new() }
+        tuple.key_peak = 0
+        reset_probe_key_peaks(mut probes)
+    }
     tuple.skip_filter = filter_done
     let s0: u64 = steps[0].source
     let outer_tidx: Option<u64> = env.tables[ids[s0]].outer
     if outer_tidx is .Some(tidx0) {
-        join_outer(mut p, q, t, schema, schema.tables[tidx0], scans[s0], ests[s0].access, env, ids, scans, steps.view_of(), mut tuple, mut probes, mut outer_walk, mut acc, mut out)?
+        join_outer(mut p, mut q, t, schema, schema.tables[tidx0], scans[s0], ests[s0].access, env, ids, scans, steps.view_of(), mut tuple, mut probes, mut outer_walk, mut acc, mut out)?
     } else {
-        join_next(mut p, q, t, schema, env, ids, scans, steps.view_of(), 0, mut tuple, mut probes, mut acc, mut out)?
+        join_next(mut p, mut q, t, schema, env, ids, scans, steps.view_of(), 0, mut tuple, mut probes, mut acc, mut out)?
     }
     if !can_cache_steps || n < 2 || steps.len() != n { return (plan, .None) }
     let .Some(tidx0) = outer_tidx else { return (plan, .None) }
@@ -1028,7 +1079,7 @@ priv fn plan_and_run_relations(
     })))
 }
 
-priv fn scan_relations(mut p: Pager, q: Query, t: TableRef, schema: Schema, mut env: Scope, ids: [u64], mut acc: Acc, mut out: Output) -> Plan needs { std.sys.Fs } fails { Error } {
+priv fn scan_relations(mut p: Pager, mut q: Query, t: TableRef, schema: Schema, mut env: Scope, ids: [u64], mut acc: Acc, mut out: Output) -> Plan needs { std.sys.Fs } fails { Error } {
     let n: u64 = ids.len
     let starts: Vec<u64> = Vec.with_capacity(n)
     let widths: Vec<u64> = Vec.with_capacity(n)
@@ -1045,7 +1096,7 @@ priv fn scan_relations(mut p: Pager, q: Query, t: TableRef, schema: Schema, mut 
             scans.push(empty_source_scan())
         }
         total_cols += w
-        if q.sources[i].join is .Left { has_left = true }
+        if (q.sources[i].join is .Left) || !(q.sources[i].tvf_kind is .None) { has_left = true }
         if q.sources[i].on is .Some(e) {
             if q.facts[e.raw].need > total_cols { fail Error.Unsupported }
         }
@@ -1054,7 +1105,7 @@ priv fn scan_relations(mut p: Pager, q: Query, t: TableRef, schema: Schema, mut 
     let probes: Vec<ProbeState> = []
     let outer_walk: TableCursor = idle_walk()
     let (plan, _) = plan_and_run_relations(
-        mut p, q, t, schema, mut env, ids, starts.view_of(), widths.view_of(), scans.view_of(),
+        mut p, mut q, t, schema, mut env, ids, starts.view_of(), widths.view_of(), scans.view_of(),
         has_left, [], mut tuple, mut probes, mut outer_walk, mut acc, mut out, .Discard,
     )?
     plan

@@ -129,6 +129,7 @@ pub fn Statement.bind(mut st: Statement, index: u32, value: OwnedVal) fails { Er
 @derive(Copy)
 priv enum Binding { Null, Int(i64), Real(f64), Text([u8]), Blob([u8]) }
 
+@cold
 priv fn write_binding_int64_slow(mut st: Statement, slot: u32, value: i64) {
     let old = binding_bytes(st.values[slot])
     if old != 0 { st.retained -= old }
@@ -145,7 +146,7 @@ priv fn clear_owned_val(mut slot: OwnedVal) {
     if !(slot is .Null) { slot = .Null }
 }
 
-@inline
+@inline(always)
 priv fn write_binding_int64(mut st: Statement, slot: u32, value: i64) {
     if st.values[slot] is .Text | .Blob {
         write_binding_int64_slow(mut st, slot, value)
@@ -579,11 +580,13 @@ priv fn rebind(mut s: Session, mut st: Statement, form: ReadForm) needs { std.sy
     apply_prepared_trusted_schema(mut s, next)
     next.source = std.mem.replace(mut st.plan.source, "")
     st.plan = move next
+    st.meta_rebound = true
 }
 
 /// The read rules have run. Only an overflow or an unclassified key needs
 /// the full bound cursor; retain it for subsequent resets under this stamp.
 priv fn promote_read(mut s: Session, mut st: Statement) -> StepResult needs { std.sys.Fs } fails { Error } {
+    // Also calls rebind without a schema change; causes one harmless shim metadata refresh.
     rebind(mut s, mut st, .Framed)?
     let _ = start_stmt_plan(mut s, mut st)?
     resume_stmt_plan(mut s, mut st)?
@@ -617,6 +620,7 @@ priv fn start_on_owner(mut s: Session, mut st: Statement, kind: ActiveKind, skip
             let out = Output { buf: std.bytes.Bytes.new(), destination: .Typed }
             if st.plan.page_access { end_read_rules(mut s) }
             errdefer { if s.reading.len() != 0 { s.reading.clear() } }
+            stamp_sql_clock(mut s.pager)
             control(mut s, op.clone(), false, mut out)?
             if s.reading.len() != 0 {
                 st.reading = std.mem.replace(mut s.reading, [])
@@ -732,12 +736,14 @@ priv fn step_checked(mut s: Session, mut st: Statement, kind: ActiveKind, maps: 
             st.plan.stamp != schema_stamp(s)
         }
         if stale || (!s.pager.fast_paths && has_fast_plan(st.plan)) {
+            // Form switch also rebinds without a schema change (one harmless shim refresh).
             let form = if s.pager.fast_paths { ReadForm.Compact } else { ReadForm.Framed }
             rebind(mut s, mut st, form)?
             skip_fast_dml = false
             if st.plan.uses_clock { s.pager.real_clock = saved_real_clock }
         }
         fresh_catalog(mut s)?
+        if !(st.plan.body is .Command) && !st.plan.writes { fts_flush(mut s)? }
         if st.plan.page_access { ss_page_access(mut s) }
         if s.pager.fast_paths && st.plan.body is .Single(fast) {
             let direct = start_single(mut s, fast, st.values.view_of(), mut st.single, mut st.state)?
@@ -907,7 +913,7 @@ priv fn reset_on_owner(mut st: Statement, mut db: Database) needs { std.sys.Fs }
             let is_writer = st.active_kind == .Writer
             if previous is .Pull { stop_stmt_read(mut db.session, mut st) }
             leave_activity(mut db, mut st)
-            if is_writer && db.session.draining.len() != 0 { complete_change(mut db.session)? }
+            if is_writer && db.session.draining.len() != 0 { complete_change(mut db.session, st.plan.columns.len())? }
             watch_lease(db.session.pager)?
         }
     }

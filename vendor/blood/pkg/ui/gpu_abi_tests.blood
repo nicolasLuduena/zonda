@@ -118,18 +118,13 @@ test "the checked-in mac/ui_types.h is the header the structs derive, and clang 
     }
 }
 
-test "the checked-in mac/ui_types.metal.inc is the Metal the structs derive, and shaders.metal.inc includes it rather than redeclaring" {
+test "the checked-in mac/ui_types.metal.inc is the Metal the structs derive" {
     provide { std.sys.FsSys, std.sys.SystemFs } {
         let derived: str = std.sys.Fs.read_text("pkg/ui/mac/ui_types.metal.inc")?
         assert derived == ui.engine.abi_metal_header()
         assert derived.contains("struct QuadInst {\n    float4 rect;\n    float4 clip;\n")
         assert derived.contains("    half4 radii;\n")
         assert derived.contains("static_assert(__builtin_offsetof(GlyphInst, uv_size) == 24, \"GlyphInst.uv_size: offset\");")
-        let shaders: str = std.sys.Fs.read_text("pkg/ui/mac/shaders.metal.inc")?
-        assert shaders.contains("#include \"ui_types.metal.inc\"\n")
-        for name in ["QuadInst", "GlyphInst", "FrameUniforms"] {
-            assert !shaders.contains("struct ${name} {")
-        }
     }
 }
 
@@ -408,10 +403,6 @@ test "an external slot is 1 through MAX_EXTERNAL, its image id sets IMAGE_EXTERN
     assert !plain.is_external()
     let im = ui.engine.image_inst(ui.Rect.new(1.0, 2.0, 30.0, 40.0), ui.Rect.zero(), id, 0u32, 1.0)
     assert im.image == ui.IMAGE_EXTERNAL | 3u32
-    provide { std.sys.FsSys, std.sys.SystemFs } {
-        let h: str = std.sys.Fs.read_text("pkg/ui/ui_host_abi.h")?
-        assert h.contains("#define UI_IMAGE_EXTERNAL 0x80000000u") && h.contains("#define UI_MAX_EXTERNAL   64u")
-    }
 }
 
 test "txc exact sizes saturate at 65535 past 4095.9375 pt and never wrap to a 0-point face" {
@@ -424,7 +415,7 @@ test "txc exact sizes saturate at 65535 past 4095.9375 pt and never wrap to a 0-
     assert txc_milli(0.0001) == 1u16
 }
 
-test "IconRun derives one 48-byte 16-aligned layout for C and Metal, syncs ICON_* with ui_abi.h, and builds runs with 0 warm allocs" {
+test "IconRun derives one 48-byte 16-aligned layout for C and Metal, and builds runs with 0 warm allocs" {
     let fb = ui.engine.FrameBuffers.new()
     let r = ui.Rect.new(12.0, 24.0, 28.0, 28.0)
     let c = ui.Rect.new(0.0, 0.0, 480.0, 320.0)
@@ -451,18 +442,6 @@ test "IconRun derives one 48-byte 16-aligned layout for C and Metal, syncs ICON_
     let mh: str = ui.engine.abi_metal_header()
     assert mh.contains("struct IconRun {\n    float4 rect;\n    float4 clip;\n    uint byte_off;\n    uint byte_len;\n    ushort size_milli;\n    uchar kind;\n    uchar weight;\n    uchar rgba[4];\n};")
     assert mh.contains("static_assert(sizeof(IconRun) == 48, \"IconRun: size\");")
-
-    provide { std.sys.FsSys, std.sys.SystemFs } {
-        let abi_h: str = std.sys.Fs.read_text("pkg/ui/ui_host_abi.h")?
-        let shaders: str = std.sys.Fs.read_text("pkg/ui/mac/shaders.metal.inc")?
-        assert abi_h.contains("#define UI_ICON_SYMBOL     0u")
-        assert abi_h.contains("#define UI_ICON_FILE       1u")
-        assert abi_h.contains("#define UI_ICON_EMOJI      2u")
-        assert abi_h.contains("#define UI_ICON_PREWARM    3u")
-        assert abi_h.contains("#define UI_ICON_OVERLAY    0x80u")
-        assert abi_h.contains("#define UI_ICON_MULTICOLOR 0x08u")
-        assert shaders.contains("fragment float4 icon_fs(")
-    }
 }
 
 test "TriInst is 64 B 16-aligned, QUAD_GLOW/CAP_DASH/NO_CLIP match shaders, and glyphs reserve 4096" {
@@ -708,17 +687,12 @@ test "encode_gpu carries more than 1024 distinct canvas clips and never reindexe
     let last = std.simd.f32x4.to_array(fb.clips[1499u64].rect)
     assert last[0u64] == 1499.0 && last[2u64] == 4.0
 }
-test "RUN_TRIM_CAP matches ui_clips.h and stays disjoint from other TextRun.align bits" {
+test "RUN_TRIM_CAP and RUN_BANDED stay disjoint from other TextRun.align bits" {
     assert ui.engine.RUN_TRIM_CAP == 4u8
     assert ui.engine.RUN_BANDED == 8u8
     let others: u8 = 3u8 | ui.engine.RUN_BANDED | ui.engine.RUN_ON_LIGHT | ui.engine.RUN_ON_DARK | ui.engine.RUN_CLIP_INDEX | 128u8
     assert (ui.engine.RUN_TRIM_CAP & others) == 0u8
     assert (ui.engine.RUN_BANDED & (3u8 | ui.engine.RUN_TRIM_CAP | ui.engine.RUN_ON_LIGHT | ui.engine.RUN_ON_DARK | ui.engine.RUN_CLIP_INDEX | 128u8)) == 0u8
-    provide { std.sys.FsSys, std.sys.SystemFs } {
-        let clips_h: str = std.sys.Fs.read_text("pkg/ui/ui_clips.h")?
-        assert clips_h.contains("#define UI_RUN_TRIM_CAP 0x04u")
-        assert clips_h.contains("#define UI_RUN_BANDED 0x08u")
-    }
     let st_default = ui.Style {}
     let st_cap = ui.Style { text_trim: ui.TextTrim.Cap }
     assert st_default.text_trim == ui.TextTrim.None && st_cap.text_trim == ui.TextTrim.Cap
@@ -987,7 +961,57 @@ test "Color.from_packed_linear_premul unpacks baked ThemeTable words with zero h
     assert diff < 0.005
 }
 
-test "overlay band flags match ui_clips.h, stay disjoint, and survive with_clip_ix" {
+/// `ui_clips.h` repeats these by hand for the native hosts, so clang reads the header and compares.
+/// `window_host_tests.blood` does the same for `ui_host_abi.h`.
+test "the numbers ui_clips.h repeats are the ones Blood uses" {
+    let rows: Vec<(str, u64)> = [
+        ("UI_NO_CLIP", ui.engine.NO_CLIP.to_u64()),
+        ("UI_CLIP_CAP", ui.engine.MAX_CLIPS),
+        ("UI_STROKE_OVERLAY", ui.canvas.STROKE_OVERLAY.to_u64()),
+        ("UI_FLAG_OVERLAY", ui.engine.QUAD_OVERLAY.to_u64()),
+        ("UI_FLAG_CLIP_INDEX", ui.engine.QUAD_CLIP_INDEX.to_u64()),
+        ("UI_RUN_CLIP_INDEX", ui.engine.RUN_CLIP_INDEX.to_u64()),
+        ("UI_ICON_CLIP_INDEX", ui.engine.ICON_CLIP_INDEX.to_u64()),
+        ("UI_RUN_TRIM_CAP", ui.engine.RUN_TRIM_CAP.to_u64()),
+        ("UI_RUN_BANDED", ui.engine.RUN_BANDED.to_u64()),
+        ("UI_FLAG_OVERLAY_BAND_SHIFT", ui.engine.QUAD_OVERLAY_BAND_SHIFT.to_u64()),
+        ("UI_FLAG_OVERLAY_BAND_MASK", ui.engine.QUAD_OVERLAY_BAND_MASK.to_u64()),
+        ("UI_MAX_OVERLAY_BAND", ui.engine.MAX_OVERLAY_BAND.to_u64()),
+        ("UI_FLAG_DRAW_BAND_SHIFT", ui.engine.QUAD_DRAW_BAND_SHIFT.to_u64()),
+        ("UI_FLAG_DRAW_BAND_MASK", ui.engine.QUAD_DRAW_BAND_MASK.to_u64()),
+        ("UI_MAX_DRAW_BAND", ui.engine.MAX_DRAW_BAND.to_u64()),
+        ("UI_TRI_BAND_SHIFT", ui.engine.TRI_BAND_SHIFT.to_u64()),
+        ("UI_TRI_BAND_MASK", ui.engine.TRI_BAND_MASK.to_u64()),
+        ("UI_STROKE_BAND_SHIFT", ui.engine.STROKE_BAND_SHIFT.to_u64()),
+        ("UI_STROKE_BAND_MASK", ui.engine.STROKE_BAND_MASK.to_u64()),
+        ("UI_ICON_KIND_MASK", ui.engine.ICON_KIND_MASK.to_u64()),
+        ("UI_ICON_WEIGHT_MASK", ui.engine.ICON_WEIGHT_MASK.to_u64()),
+        ("UI_ICON_BAND_LO_SHIFT", ui.engine.ICON_BAND_LO_SHIFT.to_u64()),
+        ("UI_ICON_BAND_LO_MASK", ui.engine.ICON_BAND_LO_MASK.to_u64()),
+        ("UI_ICON_BAND_HI_MASK", ui.engine.ICON_BAND_HI_MASK.to_u64()),
+        // One bit for each draw band.
+        ("UI_BAND_MASK_WORDS", (ui.engine.MAX_DRAW_BAND.to_u64() + 32) / 32),
+    ]
+    let source: str = "#include \"pkg/ui/ui_clips.h\"\n"
+    for (name, want) in rows { source.push("_Static_assert(($name) == ${want}u, \"$name\");\n") }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.test.TempDir.with_prefix("ui_clips_numbers")?
+        defer std.test.TempDir.close_quiet(move td)
+        let path: str = td.join("ui_clips_numbers.c")?
+        std.sys.write_text(path, source)?
+        // Matches ui.window_host_tests.host_cc_run / assert_c_syntax_ok (priv to that namespace).
+        let os = std.os.target_os()
+        let cmd = std.sys.command(if os == 0 { "clang-23" } else if os == 1 { "xcrun" } else { "clang" })
+        if os == 1 { std.sys.arg(mut cmd, "clang") }
+        for a in ["-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-Wstrict-prototypes", "-fsyntax-only", "-I.", path] {
+            std.sys.arg(mut cmd, a)
+        }
+        let out = std.sys.Process.run_status(cmd)?
+        std.test.assert_msg(out.status is .Code(0), out.stderr)
+    }
+}
+
+test "overlay band flags stay disjoint and survive with_clip_ix" {
     assert ui.engine.QUAD_OVERLAY_BAND_SHIFT == 8u32
     assert ui.engine.QUAD_OVERLAY_BAND_MASK == 0xFF00u32
     assert ui.engine.IMAGE_OVERLAY_BAND_SHIFT == 8u32
@@ -1021,26 +1045,6 @@ test "overlay band flags match ui_clips.h, stay disjoint, and survive with_clip_
     assert ui.engine.ICON_WEIGHT_MASK == 0x07u8 && ui.engine.ICON_BAND_HI_MASK == 0xF0u8
     assert (ui.engine.ICON_BAND_LO_MASK & (ui.engine.ICON_KIND_MASK | ui.engine.ICON_CLIP_INDEX | ui.engine.ICON_OVERLAY)) == 0u8
     assert (ui.engine.ICON_BAND_HI_MASK & (ui.engine.ICON_WEIGHT_MASK | ui.engine.ICON_MULTICOLOR)) == 0u8
-
-    provide { std.sys.FsSys, std.sys.SystemFs } {
-        let clips_h: str = std.sys.Fs.read_text("pkg/ui/ui_clips.h")?
-        assert clips_h.contains("#define UI_FLAG_OVERLAY_BAND_SHIFT 8u")
-        assert clips_h.contains("#define UI_FLAG_OVERLAY_BAND_MASK 0xFF00u")
-        assert clips_h.contains("#define UI_MAX_OVERLAY_BAND 255u")
-        assert clips_h.contains("#define UI_FLAG_DRAW_BAND_SHIFT 8u")
-        assert clips_h.contains("#define UI_FLAG_DRAW_BAND_MASK 0xFF00u")
-        assert clips_h.contains("#define UI_MAX_DRAW_BAND 255u")
-        assert clips_h.contains("#define UI_TRI_BAND_SHIFT 8u")
-        assert clips_h.contains("#define UI_TRI_BAND_MASK 0xFF00u")
-        assert clips_h.contains("#define UI_STROKE_BAND_SHIFT 8u")
-        assert clips_h.contains("#define UI_STROKE_BAND_MASK 0xFF00u")
-        assert clips_h.contains("#define UI_ICON_KIND_MASK 0x03u")
-        assert clips_h.contains("#define UI_ICON_BAND_LO_SHIFT 2u")
-        assert clips_h.contains("#define UI_ICON_BAND_LO_MASK 0x3Cu")
-        assert clips_h.contains("#define UI_ICON_WEIGHT_MASK 0x07u")
-        assert clips_h.contains("#define UI_ICON_BAND_HI_MASK 0xF0u")
-        assert clips_h.contains("#define UI_BAND_MASK_WORDS 8u")
-    }
 }
 
 priv fn band_of(flags: u32) -> u32 {
@@ -1526,5 +1530,273 @@ test "quad_flags_for_band packs band bits and overlay bit with overflow masking"
     assert ui.engine.quad_flags_for_band(256u32, false) == 0u32
     assert ui.engine.quad_flags_for_band(511u32, false) == 65280u32
     assert ui.engine.quad_flags_for_band(511u32, true) == (65280u32 | ui.engine.QUAD_OVERLAY)
+}
+
+@derive(Eq, Show, Copy)
+priv enum TallFieldMsg { Edit, Toggle }
+
+@derive(Copy)
+priv struct TallFieldApp {
+    priv tall: bool = true
+    priv open: bool = true
+}
+
+priv fn tall_field_draw(s: TallFieldApp, mut v: ui.View<TallFieldMsg>) {
+    let fh: f32 = if s.tall { 80.0 } else { 34.0 }
+    let frac_font = ui.Font.sized(13.03, ui.FACE_REGULAR)
+    let sel = ui.FieldSelection { anchor: 0u64, caret: 0u64 }
+    let half_st = v.style(ui.Style { scale: 0.5, anchor_x: 0.0, anchor_y: 0.0 })
+    let dbl_st = v.style(ui.Style {
+        scale: 2.0
+        anchor_x: 0.0
+        anchor_y: 0.0
+        pad: ui.Insets.xy(8.0, 4.0)
+    })
+    v.col("root", ui.Box { gap: 4.0 }) { mut v =>
+        v.row("base", ui.Box { gap: 8.0, align: .Baseline }) { mut v =>
+            v.text("beside", "Beside", ui.StyleId.none())
+            let spec = ui.FieldSpec { w: .Fixed(160.0), h: .Fixed(fh) }
+            v.field("box", "Name", "Ada", spec, { move _t => .Edit })
+        }
+        let frac_spec = ui.FieldSpec { w: .Fixed(160.0), h: .Fixed(80.0), font: .Some(frac_font) }
+        v.field("frac", "Frac", "FracVal", frac_spec, { move _t => .Edit })
+        let empty_spec = ui.FieldSpec { w: .Fixed(160.0), h: .Fixed(80.0) }
+        v.field("empty", "EmptyHint", "", empty_spec, { move _t => .Edit })
+        let half_spec = ui.FieldSpec { w: .Fixed(160.0), h: .Fixed(80.0), style: half_st }
+        v.field("half", "Half", "HalfVal", half_spec, { move _t => .Edit })
+        let dbl_spec = ui.FieldSpec { w: .Fixed(160.0), h: .Fixed(34.0), style: dbl_st }
+        v.field("dbl", "Dbl", "DblVal", dbl_spec, { move _t => .Edit })
+        v.spacer("dbl_gap", .Fixed(10.0), .Fixed(40.0))
+        v.text_box("plain", "PlainTall", .Fixed(160.0), .Fixed(80.0), ui.StyleId.none())
+        let ml_spec = ui.FieldSpec { w: .Fixed(160.0), h: .Fixed(80.0) }
+        v.platform_field("multi", "Multi", "MultiTall", sel, 0u64, true, ml_spec)
+        if s.open {
+            let fade_st = v.style(ui.Style { fade_exit: true })
+            let card_box = ui.Box { style: fade_st, w: .Fixed(340.0), h: .Fixed(340.0), gap: 4.0 }
+            v.col("card", card_box) { mut v =>
+                let gs = ui.FieldSpec { w: .Fixed(160.0), h: .Fixed(80.0) }
+                v.field("ghost", "G", "GhostVal", gs, { move _t => .Edit })
+                v.field("ghost_half", "GH", "GhostHalf", half_spec, { move _t => .Edit })
+                v.field("ghost_dbl", "GD", "GhostDbl", dbl_spec, { move _t => .Edit })
+                v.spacer("gd_gap", .Fixed(10.0), .Fixed(40.0))
+                v.platform_field("ghost_ml", "GM", "GhostMulti", sel, 0u64, true, ml_spec)
+            }
+        }
+    }
+}
+
+priv fn tall_field_on(
+    mut s: TallFieldApp,
+    move msg: TallFieldMsg,
+    move cmds: ui.Cmds<TallFieldMsg>,
+) -> ui.Cmds<TallFieldMsg> {
+    match move msg {
+        .Edit => {}
+        .Toggle => { s.open = !s.open }
+    }
+    cmds
+}
+
+priv fn find_run_by_text(
+    buf: [u8],
+    runs: [ui.engine.TextRun],
+    want: str,
+) -> Option<ui.engine.TextRun> {
+    for r in runs {
+        let lo = r.byte_off.to_u64()
+        let hi = lo + r.byte_len.to_u64()
+        if hi <= buf.len() && std.text.from_utf8_lossy(buf[lo..hi]) == want {
+            return .Some(r)
+        }
+    }
+    .None
+}
+
+priv fn run_clip_rect_of(fb: ui.engine.FrameBuffers, r: ui.engine.TextRun) -> ui.Rect {
+    let raw = if (r.align & ui.engine.RUN_CLIP_INDEX) != 0u8 {
+        let slot = run_clip_slot_of(r).to_u64()
+        std.simd.f32x4.to_array(fb.clips[slot].rect)
+    } else {
+        std.simd.f32x4.to_array(r.clip)
+    }
+    ui.Rect.new(raw[0u64], raw[1u64], raw[2u64], raw[3u64])
+}
+
+priv fn shown_field_text_rect(shown: ui.engine.Shown, id: ui.Id) -> Option<ui.Rect> {
+    let .Some(ix) = shown.find(id) else { return .None }
+    .Some(ui.engine.button_text_rect(shown.presented[ix], shown.style[ix].pad))
+}
+
+priv fn assert_centered_single_line_run(
+    fb: ui.engine.FrameBuffers,
+    r: ui.engine.TextRun,
+    tr: ui.Rect,
+    raw_pt: f32,
+    scale_y: f32,
+) {
+    let rc = std.simd.f32x4.to_array(r.rect)
+    let dec_pt = r.size_milli.to_f32() / 16.0
+    let nat_h = rc[3u64] / scale_y
+    assert (r.align & ui.engine.RUN_TRIM_CAP) == 0u8
+    assert !ui.engine.text_run_is_wrapped(r.align, raw_pt, nat_h)
+    assert !ui.engine.text_run_is_wrapped(r.align, dec_pt, nat_h)
+    let run_mid = rc[1u64] + rc[3u64] * 0.5
+    let tr_mid = tr.y + tr.h * 0.5
+    assert (run_mid - tr_mid).abs() < 0.001
+    let clip = run_clip_rect_of(fb, r)
+    assert (clip.y - tr.y).abs() < 0.001 && (clip.h - tr.h).abs() < 0.001
+}
+
+test "tall single-line field stays centered, unwrapped, and baseline-aligned" {
+    // 34 pt and 80 pt fields both center their baseline in an Align.Baseline row.
+    let row = ui.key("root").child("base")
+    let short_w = ui.Scene.open<TallFieldMsg>(64, 480.0, 1200.0)
+    short_w.prefer(.Instant)
+    let short_sh = ui.Window.headless(.Dark)
+    let _ = short_w.step_with(
+        TallFieldApp { tall: false },
+        mut short_sh,
+        ui.OutlineText {},
+        tall_field_draw,
+    )
+    let .Some(sl) = short_w.rect_of(row.child("beside")) else { assert false; return }
+    let .Some(sf) = short_w.rect_of(row.child("box")) else { assert false; return }
+    assert (sl.y - sf.y - 9.0).abs() < 0.001
+
+    let app = TallFieldApp { tall: true, open: true }
+    let w = ui.Scene.open<TallFieldMsg>(64, 480.0, 1200.0)
+    let sh = ui.Window.headless(.Dark)
+    let frame_ns: u64 = 16_666_667u64
+    let t_settle: u64 = 2_000_000_000u64
+    w.input_with(mut app, .Tick { now_ns: frame_ns }, tall_field_draw, tall_field_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, tall_field_draw)
+    w.input_with(mut app, .Tick { now_ns: t_settle }, tall_field_draw, tall_field_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, tall_field_draw)
+
+    let .Some(tl) = w.rect_of(row.child("beside")) else { assert false; return }
+    let .Some(tf) = w.rect_of(row.child("box")) else { assert false; return }
+    assert (tl.y - tf.y - 32.0).abs() < 0.001
+
+    let root = ui.key("root")
+    let card = root.child("card")
+    let body_pt = ui.Font.body().effective_pt()
+    let bytes: [u8] = w.slab.v.decl.bytes.view_of()
+    let runs: [ui.engine.TextRun] = sh.core.fb.runs.view_of()
+
+    let .Some(ada) = find_run_by_text(bytes, runs, "Ada") else { assert false; return }
+    let .Some(ada_tr) = shown_field_text_rect(w.slab.shown, row.child("box")) else {
+        assert false; return
+    }
+    assert_centered_single_line_run(sh.core.fb, ada, ada_tr, body_pt, 1.0)
+
+    let .Some(frac) = find_run_by_text(bytes, runs, "FracVal") else { assert false; return }
+    let .Some(frac_tr) = shown_field_text_rect(w.slab.shown, root.child("frac")) else {
+        assert false; return
+    }
+    assert_centered_single_line_run(sh.core.fb, frac, frac_tr, 13.03, 1.0)
+
+    // Empty tall single-line field centers its placeholder label.
+    let .Some(empty) = find_run_by_text(bytes, runs, "EmptyHint") else { assert false; return }
+    let .Some(empty_tr) = shown_field_text_rect(w.slab.shown, root.child("empty")) else {
+        assert false; return
+    }
+    assert_centered_single_line_run(sh.core.fb, empty, empty_tr, body_pt, 1.0)
+
+    // Presentation scale 0.5 stays unwrapped after unscaling; scale 2.0 keeps full 52 pt band.
+    let .Some(half) = find_run_by_text(bytes, runs, "HalfVal") else { assert false; return }
+    let .Some(half_tr) = shown_field_text_rect(w.slab.shown, root.child("half")) else {
+        assert false; return
+    }
+    assert_centered_single_line_run(sh.core.fb, half, half_tr, body_pt, 0.5)
+    let half_rc = std.simd.f32x4.to_array(half.rect)
+    assert (half_rc[3u64] - body_pt * 2.0 * 0.5).abs() < 0.001
+
+    let .Some(dbl) = find_run_by_text(bytes, runs, "DblVal") else { assert false; return }
+    let .Some(dbl_tr) = shown_field_text_rect(w.slab.shown, root.child("dbl")) else {
+        assert false; return
+    }
+    assert_centered_single_line_run(sh.core.fb, dbl, dbl_tr, body_pt, 2.0)
+    let dbl_rc = std.simd.f32x4.to_array(dbl.rect)
+    assert (dbl_rc[3u64] - body_pt * 2.0 * 2.0).abs() < 0.001
+
+    // Non-field tall text and multiline fields keep the wrapped path.
+    let .Some(plain) = find_run_by_text(bytes, runs, "PlainTall") else { assert false; return }
+    let plain_rc = std.simd.f32x4.to_array(plain.rect)
+    let plain_pt = plain.size_milli.to_f32() / 16.0
+    assert ui.engine.text_run_is_wrapped(plain.align, plain_pt, plain_rc[3u64])
+    let .Some(multi) = find_run_by_text(bytes, runs, "MultiTall") else { assert false; return }
+    let multi_rc = std.simd.f32x4.to_array(multi.rect)
+    let multi_pt = multi.size_milli.to_f32() / 16.0
+    assert ui.engine.text_run_is_wrapped(multi.align, multi_pt, multi_rc[3u64])
+
+    // Capture ghost rects before exit, then verify single-line (1x/0.5x/2x) and multiline ghosts.
+    let .Some(ghost_tr) = shown_field_text_rect(w.slab.shown, card.child("ghost")) else {
+        assert false; return
+    }
+    let .Some(gh_tr) = shown_field_text_rect(w.slab.shown, card.child("ghost_half")) else {
+        assert false; return
+    }
+    let .Some(gd_tr) = shown_field_text_rect(w.slab.shown, card.child("ghost_dbl")) else {
+        assert false; return
+    }
+    ui.dispatch_with(mut w, mut app, .Toggle, tall_field_draw, tall_field_on)
+    w.input_with(mut app, .Tick { now_ns: t_settle + frame_ns }, tall_field_draw, tall_field_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, tall_field_draw)
+    w.input_with(
+        mut app,
+        .Tick { now_ns: t_settle + frame_ns * 3u64 },
+        tall_field_draw,
+        tall_field_on,
+    )
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, tall_field_draw)
+    let gbuf: [u8] = if sh.core.fb.text.len() > 0u64 {
+        sh.core.fb.text.view_of()
+    } else {
+        w.slab.v.decl.bytes.view_of()
+    }
+    let gruns: [ui.engine.TextRun] = sh.core.fb.runs.view_of()
+    let .Some(ghost) = find_run_by_text(gbuf, gruns, "GhostVal") else { assert false; return }
+    assert_centered_single_line_run(sh.core.fb, ghost, ghost_tr, body_pt, 1.0)
+
+    let .Some(gh) = find_run_by_text(gbuf, gruns, "GhostHalf") else { assert false; return }
+    assert_centered_single_line_run(sh.core.fb, gh, gh_tr, body_pt, 0.5)
+    assert (std.simd.f32x4.to_array(gh.rect)[3u64] - body_pt * 2.0 * 0.5).abs() < 0.001
+
+    let .Some(gd) = find_run_by_text(gbuf, gruns, "GhostDbl") else { assert false; return }
+    assert_centered_single_line_run(sh.core.fb, gd, gd_tr, body_pt, 2.0)
+    assert (std.simd.f32x4.to_array(gd.rect)[3u64] - body_pt * 2.0 * 2.0).abs() < 0.001
+
+    let .Some(gml) = find_run_by_text(gbuf, gruns, "GhostMulti") else { assert false; return }
+    let gml_rc = std.simd.f32x4.to_array(gml.rect)
+    let gml_pt = gml.size_milli.to_f32() / 16.0
+    assert ui.engine.text_run_is_wrapped(gml.align, gml_pt, gml_rc[3u64])
+}
+
+namespace ui.engine
+
+test "single_line_field_text_band guards non-finite inputs, quantization, and scale_y" {
+    let sample = ui.Rect.new(4.0, 10.0, 100.0, 80.0)
+    let nan: f32 = 0.0 / 0.0
+    let inf: f32 = 1.0 / 0.0
+    assert single_line_field_text_band(sample, 0.0, 1.0, 1.0) == sample
+    assert single_line_field_text_band(sample, -12.0, 1.0, 1.0) == sample
+    assert single_line_field_text_band(sample, nan, 1.0, 1.0) == sample
+    assert single_line_field_text_band(sample, inf, 1.0, 1.0) == sample
+    let inf_h = ui.Rect.new(4.0, 10.0, 100.0, inf)
+    assert single_line_field_text_band(inf_h, 13.0, 1.0, 1.0) == inf_h
+    let nan_h = ui.Rect.new(4.0, 10.0, 100.0, nan)
+    assert !std.f32.is_finite(single_line_field_text_band(nan_h, 13.0, 1.0, 1.0).h)
+    // Overflowing max_h leaves the rect untouched instead of producing NaN/Inf.
+    assert single_line_field_text_band(sample, 13.0, 1.0, 1.0e38) == sample
+    // 13.03 pt rounds down to 13.0 pt in 1/16 pt size_milli; band stays <= 26.0 pt (< 13.0 * 2.2).
+    let qband = single_line_field_text_band(sample, 13.03, 1.0, 1.0)
+    assert (qband.h - 26.0).abs() < 0.001 && (qband.y - 37.0).abs() < 0.001
+    // Effective vertical scale matches ui_run_scale_y (zoom_y -> zoom -> 1.0).
+    let half = single_line_field_text_band(sample, 13.0, 0.5, 0.0)
+    assert (half.h - 13.0).abs() < 0.001 && (half.y - 43.5).abs() < 0.001
+    let dbl = single_line_field_text_band(sample, 13.0, 1.0, 2.0)
+    assert (dbl.h - 52.0).abs() < 0.001 && (dbl.y - 24.0).abs() < 0.001
+    let fallback = single_line_field_text_band(sample, 13.0, nan, inf)
+    assert (fallback.h - 26.0).abs() < 0.001 && (fallback.y - 37.0).abs() < 0.001
 }
 

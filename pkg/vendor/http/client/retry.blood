@@ -1,5 +1,5 @@
 /// `pkg/schedule`-backed HTTP client retry middleware with idempotency gating, `Retry-After`
-/// delta-seconds hints, and a single monotonic deadline budget.
+/// delta-seconds and HTTP-date hints, and a single monotonic deadline budget.
 ///
 /// Drives `schedule.Schedule` / `schedule.Driver` directly via `std.sys.Clock`
 /// without duplicating backoff math or calling `Clock.sleep` for `0`-ns delays.
@@ -158,25 +158,50 @@ pub fn parse_retry_after_secs(raw: str) -> Option<u64> {
     Option.Some(acc)
 }
 
-priv fn client_retry_after_hint_headers_ns(status: u16, headers: ClientHeaders, respect: bool, max_ns: u64) -> Option<u64> {
-    if !respect || (status != 429u16 && status != 503u16) {
-        return .None
+/// Parses a `Retry-After` header value as RFC 9110 section 10.2.3 `delay-seconds` or `HTTP-date`
+/// (via [[http.parse_date_at]], covering `std.time.Timestamp`'s `1677..=2262` year range),
+/// returning the unclamped nanosecond delay or `None` when unparseable. Reads `Clock.wall` only
+/// when `raw` is not a valid `u64` integer and its OWS-trimmed form is at least 24 bytes starting
+/// with an ASCII letter; past dates yield `0`, and future differences use unsigned wrapping
+/// subtraction so wide signed spans never overflow `i64`.
+priv fn client_retry_after_delay_ns(raw: str) -> Option<u64> needs { std.sys.Clock } {
+    if parse_retry_after_secs(raw) is .Some(secs_val) {
+        return .Some(schedule.secs(secs_val))
     }
-    match headers.get("Retry-After") {
-        .None => Option.None,
-        .Some(raw) => match parse_retry_after_secs(raw) {
-            .None => Option.None,
-            .Some(secs_val) => {
-                // `schedule.secs` saturates at `std.u64.MAX` before clamping to `max_ns`.
-                let ns: u64 = schedule.secs(secs_val)
-                let clamped: u64 = if ns > max_ns { max_ns } else { ns }
-                Option.Some(clamped)
-            },
-        },
+    let v0: u64 = 0
+    let v1: u64 = 0
+    trim_ows(raw, 0, raw.len(), mut v0, mut v1)
+    let trimmed = raw[v0..v1]
+    if trimmed.len() < 24 || !std.text.is_ascii_alpha(trimmed.byte(0)) { return .None }
+    let now = std.sys.Clock.wall()
+    let .Some(target) = http.parse_date_at(trimmed, now) else { return .None }
+    if target.ns <= now.ns {
+        .Some(0)
+    } else {
+        .Some(target.ns.to_u64().wrapping_sub(now.ns.to_u64()))
     }
 }
 
-priv fn client_retry_after_hint_ns(resp: ClientResponse, respect: bool, max_ns: u64) -> Option<u64> {
+/// Resolves the `Retry-After` delay hint in nanoseconds for a `429` or `503` response, clamped to
+/// `max_ns`, or `None` when disabled, inapplicable, absent, or malformed.
+priv fn client_retry_after_hint_headers_ns(
+    status: u16,
+    headers: ClientHeaders,
+    respect: bool,
+    max_ns: u64,
+) -> Option<u64> needs { std.sys.Clock } {
+    if !respect || (status != 429 && status != 503) { return .None }
+    let .Some(raw) = headers.get("Retry-After") else { return .None }
+    let .Some(ns) = client_retry_after_delay_ns(raw) else { return .None }
+    .Some(std.num.min<u64>(ns, max_ns))
+}
+
+/// Resolves the `Retry-After` delay hint in nanoseconds for a buffered `ClientResponse`.
+priv fn client_retry_after_hint_ns(
+    resp: ClientResponse,
+    respect: bool,
+    max_ns: u64,
+) -> Option<u64> needs { std.sys.Clock } {
     client_retry_after_hint_headers_ns(resp.status, resp.headers, respect, max_ns)
 }
 
@@ -355,10 +380,7 @@ priv fn client_execute_with_retry_until(
                 if !client_retry_wait(mut driver, mut rng, Option.None, abs_deadline_ns) {
                     fail err
                 }
-                // TODO(pain #331): wipe discarded `ClientError.Response` headers/body once
-                // `flow_consumed_enum` (`compiler/own/flow.blood`) consumes multi-field enum
-                // variants without cloning owned fields; today destructuring `ClientError.Response`
-                // copies `headers`/`body` and would wipe only the clone.
+                client_error_zeroize(move err)
             },
         }
     }
@@ -374,9 +396,10 @@ priv fn client_execute_with_retry_until(
 /// `BodyRead`, and `Header`/`Idle`/`Total` timeouts) are retried while permanent errors
 /// remain non-retryable. `TRACE` requests carrying a non-empty body or
 /// `Authorization`/`Proxy-Authorization`/`Cookie` headers are never retried automatically
-/// (RFC 9110 §9.3.8). On `429`/`503` responses with a valid integer
-/// `Retry-After` header (when `config.respect_retry_after` is `true`), passes
-/// `min(secs * 1_000_000_000, config.max_retry_after_ns)` (saturating) as `delay_hint_ns`.
+/// (RFC 9110 §9.3.8). On `429`/`503` responses with a valid `Retry-After` header (delta-seconds or
+/// RFC 9110 section 5.6.7 HTTP-date parsed via [[http.parse_date_at]] in `1677..=2262` against
+/// `std.sys.Clock.wall()`, with past dates yielding `0`) when `config.respect_retry_after` is
+/// `true`, passes the nanosecond delay clamped to `config.max_retry_after_ns` as `delay_hint_ns`.
 ///
 /// When `config.deadline_ns` is `Some(dur)`, captures one absolute deadline
 /// `started + dur` (saturating) before the first attempt. Before every attempt dispatch

@@ -1,0 +1,422 @@
+/// Zero-allocation budget tests for `ui.Histo` and `ui.Metrics` frame and phase accumulators.
+namespace ui
+
+@derive(Copy)
+priv struct MetricsSampleApp {}
+
+priv fn metrics_sample_draw(_state: MetricsSampleApp, mut builder: View<u32>) {
+    let card_style = builder.style(Style { radius: 8.0 })
+    builder.col("root", Box { style: card_style, gap: 4.0 }) { mut column =>
+        column.text("title", "Sample", StyleId.none())
+        column.button("action", "Run", 1)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_histo_zero_alloc() {
+    let histogram = Histo.empty()
+    for count in histogram.buckets {
+        assert count == 0
+    }
+    assert histogram.is_empty()
+    assert histogram.total() == 0
+    assert histogram.percentile_upper(0) is .None
+    assert histogram.percentile_upper(500) is .None
+    assert histogram.percentile_upper(1000) is .None
+
+    assert Histo.bucket_index(0) == 0
+    assert Histo.bucket_index(1) == 1
+    assert Histo.bucket_index(2) == 2
+    assert Histo.bucket_index(3) == 2
+    assert Histo.bucket_index(4) == 3
+    assert Histo.bucket_index(7) == 3
+    assert Histo.bucket_index(8192) == 14
+    assert Histo.bucket_index(16383) == 14
+    assert Histo.bucket_index(16384) == HISTO_MAX_BUCKET
+    assert Histo.bucket_index(32768) == HISTO_MAX_BUCKET
+    assert Histo.bucket_index(std.u64.MAX) == HISTO_MAX_BUCKET
+
+    let (zero_low, zero_high) = Histo.bucket_bounds(0)
+    assert zero_low == 0
+    assert zero_high == 0
+    let (one_low, one_high) = Histo.bucket_bounds(1)
+    assert one_low == 1
+    assert one_high == 1
+    let (two_low, two_high) = Histo.bucket_bounds(2)
+    assert two_low == 2
+    assert two_high == 3
+    let (three_low, three_high) = Histo.bucket_bounds(3)
+    assert three_low == 4
+    assert three_high == 7
+    let (fourteen_low, fourteen_high) = Histo.bucket_bounds(14)
+    assert fourteen_low == 8192
+    assert fourteen_high == 16383
+    for bucket in [HISTO_MAX_BUCKET, HISTO_MAX_BUCKET + 1, std.u64.MAX] {
+        let (overflow_low, overflow_high) = Histo.bucket_bounds(bucket)
+        assert overflow_low == 16384
+        assert overflow_high == std.u64.MAX
+    }
+
+    histogram.record(0)
+    histogram.record(1)
+    histogram.record(5)
+    histogram.record(50)
+    assert !histogram.is_empty()
+    assert histogram.total() == 4
+    assert histogram.buckets[0] == 1
+    assert histogram.buckets[1] == 1
+    assert histogram.buckets[3] == 1
+    assert histogram.buckets[6] == 1
+
+    assert histogram.percentile_upper(0) == .Some(0)
+    assert histogram.percentile_upper(1) == .Some(0)
+    assert histogram.percentile_upper(250) == .Some(0)
+    assert histogram.percentile_upper(251) == .Some(1)
+    assert histogram.percentile_upper(500) == .Some(1)
+    assert histogram.percentile_upper(750) == .Some(7)
+    assert histogram.percentile_upper(950) == .Some(63)
+    assert histogram.percentile_upper(1000) == .Some(63)
+    assert histogram.percentile_upper(5000) == .Some(63)
+    assert histogram.percentile_upper(std.u64.MAX) == .Some(63)
+
+    histogram.record(16384)
+    histogram.record(std.u64.MAX)
+    assert histogram.buckets[HISTO_MAX_BUCKET] == 2
+    assert histogram.total() == 6
+    assert histogram.percentile_upper(1000) == .Some(std.u64.MAX)
+
+    // Permille 0 clamps raw rank 0 to 1 and skips empty leading buckets.
+    let shifted = Histo.empty()
+    shifted.record(5)
+    assert shifted.percentile_upper(0) == .Some(7)
+
+    // Rank 1 skips all 15 empty leading buckets down to the overflow bucket.
+    let tail_only = Histo.empty()
+    tail_only.record(16384)
+    assert tail_only.percentile_upper(0) == .Some(std.u64.MAX)
+
+    let saturated = Histo.empty()
+    saturated.buckets[2] = std.u32.MAX
+    saturated.record(2)
+    assert saturated.buckets[2] == std.u32.MAX
+    saturated.buckets[4] = std.u32.MAX - 1
+
+    let addition = Histo.empty()
+    addition.record(0)
+    addition.record(3)
+    addition.buckets[4] = 5
+    addition.record(100)
+    addition.record(16384)
+    saturated.merge(addition)
+    assert saturated.buckets[0] == 1
+    assert saturated.buckets[2] == std.u32.MAX
+    assert saturated.buckets[4] == std.u32.MAX
+    assert saturated.buckets[7] == 1
+    assert saturated.buckets[HISTO_MAX_BUCKET] == 1
+
+    let snapshot = saturated
+    saturated.merge(Histo.empty())
+    assert saturated == snapshot
+
+    // All-full buckets exercise u64 total accumulation, overflow-free rank math, and full reset.
+    // The post-loop fallback in percentile_upper is unreachable because rank <= total always holds.
+    let full = Histo.empty()
+    for index in 0..HISTO_BUCKETS {
+        full.buckets[index] = std.u32.MAX
+    }
+    assert full.total() == HISTO_BUCKETS * std.u32.MAX_U64
+    assert full.percentile_upper(0) == .Some(0)
+    assert full.percentile_upper(1000) == .Some(std.u64.MAX)
+    full.reset()
+    assert full.is_empty()
+    assert full.total() == 0
+    assert full == Histo.empty()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_metrics_zero_alloc(empty_scene: Scene<u32>, populated_scene: Scene<u32>) {
+    let metrics = Metrics.new()
+    assert metrics.frames == 0
+    assert metrics.rebuilds == 0
+    assert metrics.relayouts == 0
+    assert metrics.paints == 0
+    assert metrics.idles == 0
+    assert metrics.viewport_rebuilds == 0
+    assert metrics.style_interns == 0
+    assert metrics.style_probes == 0
+    assert metrics.style_unique_peak == 0
+    assert metrics.nodes_last == 0
+    assert metrics.nodes_peak == 0
+    assert metrics.heap_allocs == 0
+    assert metrics.warm_heap_allocs == 0
+    assert metrics.memo_hits == 0
+    assert metrics.memo_misses == 0
+    assert metrics.a11y_nodes_synced == 0
+    assert metrics.frame_us.is_empty()
+    assert metrics.build_us.is_empty()
+    assert metrics.layout_us.is_empty()
+    assert metrics.paint_us.is_empty()
+    assert metrics.intern_us.is_empty()
+    assert metrics.a11y_us.is_empty()
+    assert metrics.active_frames() == 0
+
+    // Idle steps charge heap_allocs and update peaks without advancing active_frames or frame_us.
+    metrics.record_frame(.Idle, 999, 1, 5, 2)
+    assert metrics.frames == 1
+    assert metrics.idles == 1
+    assert metrics.active_frames() == 0
+    assert metrics.heap_allocs == 1
+    assert metrics.warm_heap_allocs == 0
+    assert metrics.nodes_last == 5
+    assert metrics.nodes_peak == 5
+    assert metrics.style_unique_peak == 2
+    assert metrics.frame_us.is_empty()
+
+    // Active frames 1 and 2 precede WARM_FRAME_START (3).
+    metrics.record_frame(.Rebuild(.Open), 200, 10, 30, 4)
+    assert metrics.frames == 2
+    assert metrics.rebuilds == 1
+    assert metrics.viewport_rebuilds == 0
+    assert metrics.active_frames() == 1
+    assert metrics.heap_allocs == 11
+    assert metrics.warm_heap_allocs == 0
+    assert metrics.nodes_last == 30
+    assert metrics.nodes_peak == 30
+    assert metrics.style_unique_peak == 4
+    assert metrics.frame_us.total() == 1
+
+    metrics.record_frame(.Rebuild(.Viewport), 150, 5, 40, 6)
+    assert metrics.frames == 3
+    assert metrics.rebuilds == 2
+    assert metrics.viewport_rebuilds == 1
+    assert metrics.active_frames() == 2
+    assert metrics.heap_allocs == 16
+    assert metrics.warm_heap_allocs == 0
+    assert metrics.nodes_last == 40
+    assert metrics.nodes_peak == 40
+    assert metrics.style_unique_peak == 6
+    assert metrics.frame_us.total() == 2
+
+    // Active frame 3 starts warm_heap_allocs; smaller counts preserve existing peaks.
+    metrics.record_frame(.Relayout, 20, 3, 25, 3)
+    assert metrics.frames == 4
+    assert metrics.relayouts == 1
+    assert metrics.active_frames() == WARM_FRAME_START
+    assert metrics.heap_allocs == 19
+    assert metrics.warm_heap_allocs == 3
+    assert metrics.nodes_last == 25
+    assert metrics.nodes_peak == 40
+    assert metrics.style_unique_peak == 6
+    assert metrics.frame_us.total() == 3
+
+    metrics.record_frame(.Paint, 12, 2, 25, 6)
+    assert metrics.frames == 5
+    assert metrics.paints == 1
+    assert metrics.active_frames() == 4
+    assert metrics.heap_allocs == 21
+    assert metrics.warm_heap_allocs == 5
+    assert metrics.nodes_peak == 40
+    assert metrics.style_unique_peak == 6
+    assert metrics.frame_us.total() == 4
+
+    metrics.record_frame(.Rebuild(.Msg), 0, 1, 10, 1)
+    metrics.record_frame(.Rebuild(.Motion), 16384, 0, 12, 2)
+    assert metrics.frames == 7
+    assert metrics.rebuilds == 4
+    assert metrics.viewport_rebuilds == 1
+    assert metrics.active_frames() == 6
+    assert metrics.heap_allocs == 22
+    assert metrics.warm_heap_allocs == 6
+    assert metrics.frame_us.total() == 6
+
+    // Idle after WARM_FRAME_START still skips warm_heap_allocs and frame_us.
+    metrics.record_frame(.Idle, 500, 4, 8, 1)
+    assert metrics.frames == 8
+    assert metrics.idles == 2
+    assert metrics.active_frames() == 6
+    assert metrics.heap_allocs == 26
+    assert metrics.warm_heap_allocs == 6
+    assert metrics.nodes_last == 8
+    assert metrics.nodes_peak == 40
+    assert metrics.style_unique_peak == 6
+    assert metrics.frame_us.total() == 6
+
+    metrics.record_phases(0, 5, 50)
+    assert metrics.build_us.buckets[0] == 1
+    assert metrics.build_us.total() == 1
+    assert metrics.layout_us.buckets[3] == 1
+    assert metrics.layout_us.total() == 1
+    assert metrics.paint_us.buckets[6] == 1
+    assert metrics.paint_us.total() == 1
+
+    metrics.record_intern(20, 24, 5, 3)
+    assert metrics.style_unique_peak == 6
+    metrics.record_intern(4, 6, 9, 100)
+    assert metrics.style_interns == 24
+    assert metrics.style_probes == 30
+    assert metrics.style_unique_peak == 9
+    assert metrics.intern_us.buckets[2] == 1
+    assert metrics.intern_us.buckets[7] == 1
+    assert metrics.intern_us.total() == 2
+
+    metrics.record_memo(7, 2)
+    assert metrics.memo_hits == 7
+    assert metrics.memo_misses == 2
+
+    metrics.record_a11y(12, 1)
+    assert metrics.a11y_nodes_synced == 12
+    assert metrics.a11y_us.buckets[1] == 1
+    assert metrics.a11y_us.total() == 1
+
+    // Merging a zero-frame source keeps nodes_last and higher destination peaks.
+    let zero_frame = Metrics {
+        style_unique_peak: 4
+        nodes_last: 999
+        nodes_peak: 10
+        memo_hits: 3
+    }
+    metrics.merge(zero_frame)
+    assert metrics.frames == 8
+    assert metrics.nodes_last == 8
+    assert metrics.nodes_peak == 40
+    assert metrics.style_unique_peak == 9
+    assert metrics.memo_hits == 10
+
+    // Merging a non-empty source updates nodes_last, raises both peaks, and sums every field.
+    let other = Metrics.new()
+    other.record_frame(.Rebuild(.Viewport), 1, 2, 55, 14)
+    other.record_frame(.Relayout, 2, 0, 50, 10)
+    other.record_frame(.Paint, 4, 3, 19, 10)
+    other.record_frame(.Idle, 9, 1, 17, 1)
+    other.record_phases(1, 2, 4)
+    other.record_intern(5, 8, 12, 1)
+    other.record_memo(2, 4)
+    other.record_a11y(6, 2)
+    metrics.merge(other)
+    assert metrics.frames == 12
+    assert metrics.rebuilds == 5
+    assert metrics.relayouts == 2
+    assert metrics.paints == 2
+    assert metrics.idles == 3
+    assert metrics.viewport_rebuilds == 2
+    assert metrics.active_frames() == 9
+    assert metrics.style_interns == 29
+    assert metrics.style_probes == 38
+    assert metrics.style_unique_peak == 14
+    assert metrics.nodes_last == 17
+    assert metrics.nodes_peak == 55
+    assert metrics.heap_allocs == 32
+    assert metrics.warm_heap_allocs == 9
+    assert metrics.memo_hits == 12
+    assert metrics.memo_misses == 6
+    assert metrics.a11y_nodes_synced == 18
+    assert metrics.frame_us.total() == 9
+    assert metrics.build_us.total() == 2
+    assert metrics.layout_us.total() == 2
+    assert metrics.paint_us.total() == 2
+    assert metrics.intern_us.total() == 3
+    assert metrics.a11y_us.total() == 2
+
+    // Every counter and histogram is dirty above; reset returns to Metrics.new().
+    metrics.reset()
+    assert metrics == Metrics.new()
+
+    // sample_scene reads declared node and unique-style counts from empty and populated scenes.
+    let sampled = Metrics.new()
+    let empty_nodes = empty_scene.slab.v.decl.len()
+    let empty_styles = empty_scene.slab.v.decl.styles.len()
+    sampled.sample_scene(empty_scene, .Idle, 10, 1)
+    assert sampled.frames == 1
+    assert sampled.idles == 1
+    assert sampled.nodes_last == empty_nodes
+    assert sampled.nodes_peak == empty_nodes
+    assert sampled.style_unique_peak == empty_styles
+    assert sampled.heap_allocs == 1
+    assert sampled.warm_heap_allocs == 0
+    assert sampled.frame_us.is_empty()
+
+    let populated_nodes = populated_scene.slab.v.decl.len()
+    let populated_styles = populated_scene.slab.v.decl.styles.len()
+    sampled.sample_scene(populated_scene, .Rebuild(.Open), 30, 2)
+    assert sampled.rebuilds == 1
+    assert sampled.active_frames() == 1
+    assert sampled.nodes_last == populated_nodes
+    assert sampled.nodes_peak == populated_nodes
+    assert sampled.style_unique_peak == populated_styles
+    assert sampled.warm_heap_allocs == 0
+    assert sampled.frame_us.total() == 1
+
+    sampled.sample_scene(populated_scene, .Relayout, 15, 1)
+    assert sampled.active_frames() == 2
+    assert sampled.warm_heap_allocs == 0
+    sampled.sample_scene(populated_scene, .Paint, 8, 5)
+    assert sampled.active_frames() == WARM_FRAME_START
+    assert sampled.heap_allocs == 9
+    assert sampled.warm_heap_allocs == 5
+    assert sampled.frame_us.total() == 3
+
+    // Saturating arithmetic across active_frames, record_*, and merge.
+    let first_saturated = Metrics { rebuilds: std.u64.MAX, relayouts: 1 }
+    assert first_saturated.active_frames() == std.u64.MAX
+    let second_saturated = Metrics { rebuilds: std.u64.MAX - 1, relayouts: 1, paints: 5 }
+    assert second_saturated.active_frames() == std.u64.MAX
+
+    let saturated = Metrics {
+        frames: std.u64.MAX
+        rebuilds: std.u64.MAX
+        relayouts: std.u64.MAX
+        paints: std.u64.MAX
+        idles: std.u64.MAX
+        viewport_rebuilds: std.u64.MAX
+        style_interns: std.u64.MAX
+        style_probes: std.u64.MAX
+        heap_allocs: std.u64.MAX
+        warm_heap_allocs: std.u64.MAX
+        memo_hits: std.u64.MAX
+        memo_misses: std.u64.MAX
+        a11y_nodes_synced: std.u64.MAX
+    }
+    saturated.frame_us.buckets[0] = std.u32.MAX
+    saturated.frame_us.buckets[1] = std.u32.MAX
+    saturated.record_frame(.Idle, 0, 1, 0, 0)
+    saturated.record_frame(.Paint, 0, 1, 0, 0)
+    saturated.record_frame(.Relayout, 0, 1, 0, 0)
+    saturated.record_frame(.Rebuild(.Viewport), 0, 1, 0, 0)
+    saturated.record_intern(1, 1, 0, 0)
+    saturated.record_memo(1, 1)
+    saturated.record_a11y(1, 0)
+    saturated.merge(other)
+    assert saturated.frames == std.u64.MAX
+    assert saturated.rebuilds == std.u64.MAX
+    assert saturated.relayouts == std.u64.MAX
+    assert saturated.paints == std.u64.MAX
+    assert saturated.idles == std.u64.MAX
+    assert saturated.viewport_rebuilds == std.u64.MAX
+    assert saturated.style_interns == std.u64.MAX
+    assert saturated.style_probes == std.u64.MAX
+    assert saturated.heap_allocs == std.u64.MAX
+    assert saturated.warm_heap_allocs == std.u64.MAX
+    assert saturated.memo_hits == std.u64.MAX
+    assert saturated.memo_misses == std.u64.MAX
+    assert saturated.a11y_nodes_synced == std.u64.MAX
+    assert saturated.frame_us.buckets[0] == std.u32.MAX
+    assert saturated.frame_us.buckets[1] == std.u32.MAX
+}
+
+test "Histo helpers perform zero heap allocations" {
+    exercise_histo_zero_alloc()
+}
+
+test "Metrics helpers and scene sampling perform zero heap allocations" {
+    let empty_scene = Scene.open<u32>(4, 200.0, 120.0)
+    let populated_scene = Scene.open<u32>(8, 200.0, 120.0)
+    populated_scene.prefer(.Instant)
+    let shell = FakeShell {}
+    let _ = populated_scene.step_with(
+        MetricsSampleApp {}, mut shell, OutlineText {}, metrics_sample_draw,
+    )
+    assert empty_scene.slab.v.decl.len() == 0
+    assert populated_scene.slab.v.decl.len() == 3
+    assert populated_scene.slab.v.decl.styles.len() > 1
+    exercise_metrics_zero_alloc(empty_scene, populated_scene)
+}

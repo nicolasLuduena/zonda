@@ -168,7 +168,7 @@ priv fn tr_leaf_key_slow(bytes: [u8], off: u64, mut ok: bool) -> i64 {
 /// A probe reads only the key varint, as SQLite's binary search does; the
 /// landing cell is checked in full (tr_cell_at) before its body or child
 /// link is used.
-@inline @overflow(wrap)
+@inline(always) @overflow(wrap)
 priv fn tr_leaf_key(bytes: [u8], first: u64, content: u64, slot: u32, mut ok: bool) -> i64 {
     let u = bytes.len
     if u > MAX_PAGE_SIZE || first > u { ok = false; return 0 }
@@ -191,23 +191,16 @@ priv fn tr_leaf_key(bytes: [u8], first: u64, content: u64, slot: u32, mut ok: bo
     tr_leaf_key_slow(bytes, off, mut ok)
 }
 
-@inline
+/// Caller (`tr_slot_ge` via `tr_slot_key`) proves `first + 2 * (slot + 1) <= content <= bytes.len() <= MAX_PAGE_SIZE`.
+@inline @overflow(wrap)
 priv fn tr_branch_key(bytes: [u8], first: u64, content: u64, slot: u32, mut ok: bool) -> i64 {
-    let at = first + 2 * slot.to_u64()
-    let off = (bytes[at].to_u64() << 8) | bytes[at + 1].to_u64()
+    let at = first + (slot.to_u64() << 1)
+    let off = std.bytes.load_u16_be(bytes, at).to_u64()
     if off < content || off + 4 >= bytes.len { ok = false; return 0 }
     let key = off + 4
     if key + 4 <= bytes.len {
-        let w = std.bytes.load_u32_be(bytes, key)
-        if (w & 0x8080_8000) != 0x8080_8000 {
-            let r0 = ((w >> 24) & 0x7f).to_u64()
-            let r1 = ((w >> 16) & 0x7f).to_u64()
-            let r2 = ((w >> 8) & 0x7f).to_u64()
-            let v1 = (r0 << 7) | r1
-            let v2 = (v1 << 7) | r2
-            let v12 = if (w & 0x0080_0000) == 0 { v1 } else { v2 }
-            return (if (w & 0x8000_0000) == 0 { r0 } else { v12 }).to_i64()
-        }
+        let decoded = interior_key_word(std.bytes.load_u32_be(bytes, key))
+        if decoded >= 0 { return decoded }
     }
     let (rowid, end) = page_varint(bytes, key)
     if end == 0 { ok = false; return 0 }
@@ -217,7 +210,7 @@ priv fn tr_branch_key(bytes: [u8], first: u64, content: u64, slot: u32, mut ok: 
 @derive(Copy)
 priv enum SlotKind { Leaf, Branch }
 
-@inline
+@inline(always)
 priv fn tr_slot_key(bytes: [u8], first: u64, content: u64, slot: u32, kind: SlotKind, mut ok: bool) -> i64 {
     match kind {
         .Leaf => tr_leaf_key(bytes, first, content, slot, mut ok),
@@ -227,11 +220,13 @@ priv fn tr_slot_key(bytes: [u8], first: u64, content: u64, slot: u32, kind: Slot
 
 /// First slot in a proven `TableLeaf` or `TableBranch` whose rowid is `>= target`, or `count`.
 /// Returns `NO_FRAME` (`0xffff_ffff`) on corrupt pointer/varint (single-register return).
-@inline
+@inline(always) @overflow(wrap)
 priv fn tr_slot_ge(bytes: [u8], first: u64, content: u64, count: u32, target: i64, kind: SlotKind) -> u32 {
-    if content > bytes.len || first + count.to_u64() * 2 > content { return NO_FRAME }
+    if content > bytes.len || bytes.len > MAX_PAGE_SIZE || first > content || first + count.to_u64() * 2 > content { return NO_FRAME }
     let ok = true
     let (lo, hi) = (0u32, count)
+    // Deferred to the branches entering the loop so interpolation hits skip the midpoint.
+    let mid = 0u32
     if count >= 8 {
         let low = tr_slot_key(bytes, first, content, 0, kind, mut ok)
         if !ok { return NO_FRAME }
@@ -253,31 +248,28 @@ priv fn tr_slot_ge(bytes: [u8], first: u64, content: u64, count: u32, target: i6
                 if !ok { return NO_FRAME }
                 if right < target {
                     lo = i + 1
-                    if i + 8 < hi {
-                        let gk = tr_slot_key(bytes, first, content, i + 8, kind, mut ok)
-                        if !ok { return NO_FRAME }
-                        if gk >= target { hi = i + 8 } else { lo = i + 9 }
-                    }
+                    mid = if hi > lo + 8 { lo + 3 } else { lo + ((hi - lo) >> 1) }
                 } else {
                     let left = tr_slot_key(bytes, first, content, i - 1, kind, mut ok)
                     if !ok { return NO_FRAME }
                     if left < target { return i }
                     hi = i - 1
-                    if hi > lo + 8 {
-                        let j = hi - 8
-                        let gk = tr_slot_key(bytes, first, content, j, kind, mut ok)
-                        if !ok { return NO_FRAME }
-                        if gk < target { lo = j + 1 } else { hi = j }
-                    }
+                    mid = if hi > lo + 8 { hi - 4 } else { lo + ((hi - lo) >> 1) }
                 }
+            } else {
+                mid = lo + ((hi - lo) >> 1)
             }
+        } else {
+            mid = lo + ((hi - lo) >> 1)
         }
+    } else {
+        mid = count >> 1
     }
     while lo < hi {
-        let mid = lo + ((hi - lo) >> 1)
         let k = tr_slot_key(bytes, first, content, mid, kind, mut ok)
         if !ok { return NO_FRAME }
         if k < target { lo = mid + 1 } else { hi = mid }
+        mid = lo + ((hi - lo) >> 1)
     }
     lo
 }

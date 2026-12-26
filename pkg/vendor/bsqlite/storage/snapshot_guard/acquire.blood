@@ -191,6 +191,12 @@ priv fn ensure_deferred_write_lock(mut p: Pager) needs { std.sys.Fs } fails { Er
         },
         .None => (),
     }
+    if p.files.wal is .None {
+        if (try adopt_live_wal_sidecar(mut p)) is .Err(e) {
+            release_wal_write_lock(mut p)
+            fail e
+        }
+    }
     // A write transaction holds the WAL write lock, not a read-mark slot.
     release_read_lock(mut p)
     p.tx_snap = .None
@@ -244,9 +250,8 @@ priv fn rw_pin(p: Pager, shm: FileRef) -> Option<std.SharedRwPin> {
 priv fn pin_read_index(pin: std.SharedRwPin, mut bytes: std.bytes.Bytes) -> GuardIndex fails { Error } {
     if bytes.len() != GUARD_SHM_PREFIX { bytes.resize(GUARD_SHM_PREFIX, 0) }
     let dst = bytes.slice_mut(0, GUARD_SHM_PREFIX)
-    if pin.copy_out(0, mut dst) != GUARD_SHM_PREFIX { fail Error.Busy }
-    let published = inspect_index(bytes.view_of())?
-    GuardIndex { published, backfill: le32(bytes.view_of(), GUARD_SHM_BACKFILL)? }
+    if pin.copy_out(0, mut dst) != GUARD_SHM_PREFIX { fail .Busy }
+    inspect_guard_index(bytes.view_of())?
 }
 
 /// One 48-byte header copy, 8-byte word by word through the pinned map (callers pass 8-aligned offsets 0 and 48).
@@ -612,26 +617,43 @@ priv fn upgrade_shared_writer(mut p: Pager) needs { std.sys.Fs } fails { Error }
     upgrade_shared_writer_until(mut p, guard_deadline(p))?
 }
 
-priv fn upgrade_shared_writer_until(mut p: Pager, deadline: u64) needs { std.sys.Fs } fails { Error } {
-    if !(p.lease.access is .SharedWriter) { return }
+/// Move `p` into the idle-locked exclusive WAL state once both the exclusive
+/// main lock and the full `-shm` lock span (`WRITE..=DMS`) are held.
+priv fn enter_idle_locked(mut p: Pager) {
+    p.lease.access = .Exclusive
+    p.lease.guard = .IdleLocked
+    p.idle_append = .None
+    p.wal_token = .None
+    p.tx_snap = .None
+    p.tx_write_lock = false
+    p.read_lock_held = false
+    p.main_lock = .None
+}
+
+/// Upgrade a live shared WAL writer's main lock and `-shm` lock span
+/// (`WRITE..=DMS`) to exclusive without changing `p.lease` yet, so callers that
+/// refresh before leaving `.SharedWriter` (such as `wal_close`) can skip I/O on
+/// contended closes. On contention or failure before both locks are held,
+/// restores the shared main lock or poisons `p`.
+priv fn lock_shared_writer_exclusive_until(mut p: Pager, deadline: u64) needs { std.sys.Fs } fails { Error } {
     let .Live(_) = p.lease.guard else { fail Error.Busy }
     let .Some(main) = p.files.main else { fail Error.Busy }
     let .Some(shm) = p.files.shm else { fail Error.Busy }
     release_read_lock(mut p)
+    if p.phase is .Poisoned || p.read_lock_held { fail Error.Io }
     let wait = GUARD_WAIT_MIN_NS
     loop {
-        if guard_try_slot(main.raw, .RangeExclusive { start: GUARD_LOCK_START, len: GUARD_LOCK_LEN })? {
-            let ok = if !(std.os.target() is .MacOs) {
-                try { guard_try_slot(main.raw, .ExclusiveNonBlocking)? } catch {
-                    e => {
-                        let _ = guard_restore_or_poison(mut p, main)
-                        fail e
-                    }
-                }
-            } else { true }
-            if ok { break }
-            if !guard_restore_or_poison(mut p, main) { fail Error.Io }
+        match guard_try_upgrade_main_exclusive(main.raw)? {
+            .Upgraded => break,
+            .Busy => (),
+            .Lost => {
+                p.phase = .Poisoned
+                p.lock_exclusive_mode = false
+                let _ = guard_unlock_main(main.raw)
+                fail Error.Io
+            },
         }
+        if deadline == 0 { fail Error.Busy }
         let now = std.perf.now_ns()
         if now >= deadline { fail Error.Busy }
         let nap = std.num.min(deadline - now, wait)
@@ -651,14 +673,12 @@ priv fn upgrade_shared_writer_until(mut p: Pager, deadline: u64) needs { std.sys
         if !guard_restore_or_poison(mut p, main) { fail Error.Io }
         fail Error.Busy
     }
-    p.lease.access = .Exclusive
-    p.lease.guard = .IdleLocked
-    p.idle_append = .None
-    p.wal_token = .None
-    p.tx_snap = .None
-    p.tx_write_lock = false
-    p.read_lock_held = false
-    p.main_lock = .None
+}
+
+priv fn upgrade_shared_writer_until(mut p: Pager, deadline: u64) needs { std.sys.Fs } fails { Error } {
+    if !(p.lease.access is .SharedWriter) { return }
+    lock_shared_writer_exclusive_until(mut p, deadline)?
+    enter_idle_locked(mut p)
 }
 
 /// Best-effort release of an exclusive guard after a failed WAL->DELETE
@@ -706,16 +726,20 @@ priv fn claim_wal_index(mut p: Pager) -> i32 needs { std.sys.Fs } fails { Error 
     p.idle_append = .None
     let created = false
     if p.files.shm is .None {
-        let .Some(made) = guard_create_shm(p.files.shm_name, true)? else { fail Error.Busy }
-        if (try guard_shm_distinct(p.files, made.0.id)) is .Err(e) {
-            let slot: Option<FileRef> = .Some(made.0)
+        let (opened, is_new) = match guard_create_shm(p.files.shm_name, .Required)? {
+            .Created(file) => (file, true),
+            .Adopted(file) => (file, false),
+            .Unavailable => fail Error.Busy,
+        }
+        if (try guard_shm_distinct(p.files, opened.id)) is .Err(e) {
+            let slot: Option<FileRef> = .Some(opened)
             close_slot(mut slot)
             fail e
         }
-        p.files.shm = .Some(made.0)
-        p.files.made_shm = made.1
+        p.files.shm = .Some(opened)
+        p.files.made_shm = is_new
         p.files.shm_rw = true
-        created = made.1
+        created = is_new
     }
     if !p.files.shm_rw { fail Error.Busy }
     let .Some(shm) = p.files.shm else { fail Error.Busy }
@@ -727,23 +751,34 @@ priv fn claim_wal_index(mut p: Pager) -> i32 needs { std.sys.Fs } fails { Error 
         }
     }
     let recovered = try {
-        guard_same_shm(p.files, shm)?
-        guard_verify_names(p.files)?
+        guard_verify_names(p.files, .Single)?
         guard_recover(mut p, shm, size)?
         true
     }
     if recovered is .Err(e) {
+        // Unlink a freshly created index only while still holding both the
+        // exclusive main lock and the full exclusive -shm span (WRITE..=DMS).
+        if created && !was_idle && p.lease.access is .Exclusive && p.main_lock is .Exclusive {
+            let main_ok = match p.files.main {
+                .Some(main) => p.lease.scope is .PrivateVolume ||
+                    (try check_name(p.files.path, main, .AllowAliases)) is .Ok(_),
+                .None => false,
+            }
+            if main_ok {
+                let verified = try guard_verify_slot(raw, p.files.shm_name, .Single)
+                let made: Option<std.sys.Stat> = match verified {
+                    .Ok(st) => .Some(st),
+                    .Err(_) => .None,
+                }
+                cleanup_created_file(p.files.shm_name, made, .Single)
+            }
+        }
         if !was_idle { guard_unlock_raw(raw, GUARD_WAL_WRITE_LOCK, span + 1) }
         if created {
-            let made: Option<std.sys.Stat> = match (try { guard_verify_slot(raw, p.files.shm_name)? }) {
-                .Ok(st) => .Some(st),
-                .Err(_) => .None,
-            }
             close_slot(mut p.files.shm)
             p.files.shm = .None
             p.files.made_shm = false
             p.files.shm_rw = false
-            cleanup_created_file(p.files.shm_name, made)
         }
         fail e
     }
@@ -757,12 +792,7 @@ priv fn claim_wal_index(mut p: Pager) -> i32 needs { std.sys.Fs } fails { Error 
 priv fn keep_wal_exclusive(mut p: Pager) needs { std.sys.Fs } fails { Error } {
     if !(p.lease.access is .Exclusive) { fail Error.Busy }
     let _ = claim_wal_index(mut p)?
-    p.lease.guard = .IdleLocked
-    p.wal_token = .None
-    p.tx_snap = .None
-    p.tx_write_lock = false
-    p.read_lock_held = false
-    p.main_lock = .None
+    enter_idle_locked(mut p)
 }
 
 priv fn downgrade_wal_writer(mut p: Pager) needs { std.sys.Fs } fails { Error } {
@@ -778,8 +808,10 @@ priv fn downgrade_wal_writer(mut p: Pager) needs { std.sys.Fs } fails { Error } 
     // the shared DMS and main range, never a recovery or read lock.
     guard_unlock(raw, GUARD_WAL_WRITE_LOCK, span)?
     if !guard_try_slot(raw, .RangeShared { start: GUARD_SQLITE_SHM_DMS, len: 1 })? { fail Error.Busy }
+    let .Some(shm) = p.files.shm else { fail Error.Io }
+    check_name(p.files.shm_name, shm, .Single)?
     let pin_holder = fd_io(raw, |fd: std.os.Fd| -> Result<LivePin, Error> {
-        try pin_live(fd, .ReadWrite)
+        try pin_live(fd, .ReadWrite, .Some(p.files.shm_name.clone()))
     })
     let pin = match pin_holder {
         .Ok(v) => v,

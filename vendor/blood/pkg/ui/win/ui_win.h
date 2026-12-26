@@ -94,6 +94,8 @@ void           ui_text_set_scale(UiText *t, float scale);
 void           ui_text_begin_frame(UiText *t);
 bool           ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight);
 bool           ui_text_has_icon_face(const UiText *t);
+// Returns DWRITE_FONT_STYLE (0 normal, 1 oblique, 2 italic) for a registered slot, or UINT32_MAX if unset.
+uint32_t       ui_text_face_style(const UiText *t, uint32_t face);
 uint32_t       ui_text_shape(
     UiText *t,
     const TextRun *runs, uint32_t run_count,
@@ -183,6 +185,11 @@ bool     ui_gpu_save_png(UiGpu *g, const char *path);
 // DirectComposition hook: returns IDXGISwapChain3* (opaque void*) and monotonic generation.
 void    *ui_gpu_swapchain(UiGpu *g);
 uint64_t ui_gpu_swapchain_gen(const UiGpu *g);
+// Frame-latency waitable swapchain hook: returns the DXGI waitable HANDLE (opaque void*) while
+// the next onscreen present still needs to consume a semaphore token (else NULL when headless,
+// device-lost, non-waitable, or already acquired), and marks that token acquired after a wait.
+void    *ui_gpu_frame_latency_handle(const UiGpu *g);
+void     ui_gpu_note_frame_latency_ready(UiGpu *g);
 // Diagnostics & DXGI_ERROR_DEVICE_REMOVED recovery hook.
 bool     ui_gpu_is_warp(const UiGpu *g);
 uint64_t ui_gpu_device_removed_count(const UiGpu *g);
@@ -238,6 +245,9 @@ int32_t  ui_win_vk_to_key(uint32_t vk);
 uint32_t ui_win_repeat_mod(uint64_t lparam_bits);
 // Returns whether WM_CHAR / WM_UNICHAR should emit text for the current modifier/AltGr state.
 bool     ui_win_should_accept_char(uint32_t mods, bool is_altgr);
+// Converts a raw MapVirtualKeyW(..., MAPVK_VK_TO_CHAR) result to a lowercase unshifted base
+// scalar, returning 0 for dead keys (bit 31 set), controls, surrogates, and 0xF700..0xF8FF.
+int32_t  ui_win_mapvk_char_to_scalar(uint32_t raw);
 // Decodes one WM_CHAR UTF-16 code unit with surrogate-pair assembly across calls.
 // Returns the decoded Unicode scalar (>= 0x20, != 0x7F, outside private function-key range) or 0.
 uint32_t ui_win_decode_wm_char(uint16_t *pending_high, uint32_t wparam);

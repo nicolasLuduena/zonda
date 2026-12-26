@@ -117,10 +117,6 @@ priv struct Vp8Fast {
 @inline @overflow(wrap) priv fn vp8_fast_save(mut d: Vp8Fast, s: Vp8Fast) { d.pos = s.pos; d.value = s.value; d.range_m1 = s.range_m1; d.bits = s.bits; d.eof = s.eof }
 
 @inline @overflow(wrap) priv fn vp8_partition_to_fast(p: Vp8Partition) -> Vp8Fast { Vp8Fast { pos: p.at, value: (p.bits >> (16 - p.nbits)).to_u64(), range_m1: p.range_m1, bits: p.nbits.to_i32() - 8, eof: p.eof } }
-@overflow(wrap) priv fn vp8_fast_to_partition(fast: Vp8Fast, mut p: Vp8Partition) {
-    let s = fast; while s.bits >= 8 { s.pos -= 1; s.value >>= 8; s.bits -= 8 }
-    let n = (s.bits + 8).to_u32(); p.at = s.pos; p.range_m1 = s.range_m1; p.nbits = n; p.bits = (s.value << (16 - n)).to_u32(); p.eof = s.eof
-}
 @cold
 @overflow(wrap) priv fn vp8_fast_refill_tail(data: [u8], pos: u64, value: u64, bits: i32) -> (u64, u64, i32) {
     let p = pos; let v = value; let b = bits; while p < data.len() && b < 48 { v = (v << 8) | data[p].to_u64(); p += 1; b += 8 }; (p, v, b)
@@ -141,27 +137,6 @@ priv fn vp8_fast_refill(data: [u8], mut s: Vp8Fast) -> bool {
     s.pos = p; s.value = v; s.bits = b
     if b < 0 { s.eof = true; return false }
     true
-}
-
-/// Read one boolean bit without refilling (caller ensures `s.bits >= 0`).
-/// Shifts `value` right in parallel with `range_m1 * probability`, looks up `range_m1` in `VP8_NORM`,
-/// and computes the shift count via `leading_zeros` to remove the second table load on the critical path.
-/// Indexes `VP8_NORM_P1` directly by `sm1` on the `0` branch to skip `+ 1` before the load.
-@inline(always) @overflow(wrap)
-priv fn vp8_fast_read_nr(mut s: Vp8Fast, probability: u32) -> u32 {
-    let sh_bits = s.bits.to_u32()
-    let top = s.value >> sh_bits
-    let sm1 = ((s.range_m1 * probability) >> 8) & 255
-    if top > sm1.to_u64() {
-        s.value -= (sm1 + 1).to_u64() << sh_bits
-        let w = (s.range_m1 - sm1) & 255
-        s.range_m1 = VP8_NORM[w.to_u64()].to_u32()
-        s.bits -= (w.leading_zeros() - 24).to_i32()
-        return 1
-    }
-    s.range_m1 = VP8_NORM_P1[sm1.to_u64()].to_u32()
-    s.bits -= ((sm1 + 1).leading_zeros() - 24).to_i32()
-    0
 }
 
 /// Branchless boolean read without refilling (for fixed-prob category/sign bits).
@@ -197,21 +172,9 @@ priv fn vp8_fast_read_half_bl(mut s: Vp8Fast) -> u32 {
     if high { 1u32 } else { 0u32 }
 }
 
-/// Branchless sign-bit (p=128) read without refilling (`s.bits >= 0`, `s.range_m1 in 127..=253`).
-/// Returns `0xffff_ffff` for bit 1 (negative) or `0` for bit 0 (non-negative).
-@inline(always) @overflow(wrap)
-priv fn vp8_fast_read_sign_nr(mut s: Vp8Fast) -> u32 {
-    let sh_bits = s.bits.to_u32()
-    let top = s.value >> sh_bits
-    let half = s.range_m1 >> 1
-    let mask = if top > half.to_u64() { 0xffff_ffffu32 } else { 0u32 }
-    s.value -= (((half + 1) & mask).to_u64()) << sh_bits
-    s.range_m1 = (s.range_m1 + mask) | 1
-    s.bits -= 1
-    mask
-}
-
 /// Branchless sign-bit (p=128) read with cold refill (`s.range_m1 in 127..=253`).
+/// Returns `0xffff_ffff` for bit 1 (negative) or `0` for bit 0 (non-negative), and returns `0`
+/// when refill fails on EOF.
 @inline(always) @overflow(wrap)
 priv fn vp8_fast_read_sign(data: [u8], mut s: Vp8Fast) -> u32 {
     if s.bits < 0 && !vp8_fast_refill(data, mut s) { return 0 }
@@ -237,6 +200,11 @@ priv fn vp8_fast_read_branchless(data: [u8], mut s: Vp8Fast, probability: u32) -
     vp8_fast_read_bl(mut s, probability)
 }
 
+/// Read one boolean bit with cold refill when `s.bits < 0` (returns `0` on EOF refill failure).
+/// Shifts `s.value` right in parallel with `s.range_m1 * probability`, looks up `range_m1` in
+/// `VP8_NORM`, and computes the shift count via `leading_zeros` to avoid a second table load on
+/// the critical path. Indexes `VP8_NORM_P1` directly by `sm1` on the `0` branch to skip `+ 1`
+/// before the load.
 @inline(always) @overflow(wrap)
 priv fn vp8_fast_read(data: [u8], mut s: Vp8Fast, probability: u32) -> u32 {
     if s.bits < 0 && !vp8_fast_refill(data, mut s) { return 0 }

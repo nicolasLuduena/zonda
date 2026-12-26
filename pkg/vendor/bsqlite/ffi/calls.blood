@@ -152,6 +152,7 @@ priv fn try_step_resident(mut db: Database, mut st: Statement) -> ResidentStep {
 /// .PrivateVolume.
 priv fn try_step_resident_in(mut db: Database, mut st: Statement, allow_live_tx: bool) -> ResidentStep {
     if !(st.state is .Ready) || st.plan.writes || st.plan.uses_clock || st.cells.len() != 0 || db.active_serial != 0 { return .NeedFs }
+    if db.session.work.fts.prior.bytes != 0 { return .NeedFs }
     if !db.session.pager.fast_paths || db.session.pager.phase is .Poisoned { return .NeedFs }
     let private = db.session.pager.lease.scope is .PrivateVolume
     if !private {
@@ -352,7 +353,7 @@ priv fn point_pack_payload_direct(plan: FastPoint, payload: [u8], rowid: i64,
         let (sv, fw) = if s < 0x80u8 {
             if s == 7u8 || s == 10u8 || s == 11u8 { return false }
             at += 1u64
-            (s.to_u32(), fast_serial_len(s))
+            (s.to_u32(), serial_width_1b(s))
         } else {
             if at + 1u64 >= hlen { return false }
             let s2 = payload[at + 1u64]
@@ -410,7 +411,7 @@ priv fn point_pack_payload_direct(plan: FastPoint, payload: [u8], rowid: i64,
                             bp = end + 1u64
                         }
                     } else {
-                        let fw = (0x0088_6432_10u64 >> (st.to_u64() << 2u64)) & 0xfu64
+                        let fw = serial_width_1b(st.to_u8())
                         let v = page_int_inline(payload, off, st.to_u8(), fw)
                         charge(mut charged, 32u64)?
                         if affinity is .Real {
@@ -437,6 +438,7 @@ priv fn point_pack_can_run(db: Database, st: Statement, w: u64, allow_ac_rb: boo
     if !(st.state is .Ready) || st.plan.writes || st.plan.uses_clock || st.cells.len() != 0u64 || db.active_serial != 0u64 {
         return false
     }
+    if db.session.work.fts.prior.bytes != 0 { return false }
     if db.session.pager.phase is .Poisoned || w == 0u64 || w > 8u64 { return false }
     let in_tx = in_transaction(db.session.pager)
     let private = db.session.pager.lease.scope is .PrivateVolume
@@ -800,7 +802,7 @@ priv fn step_child_body(mut c: AbiConnection, mut child: AbiPrepared) -> (i32, S
     } else if child.stmt.state is .Pull && !(child.stmt.plan.body is .Point) && try_resume_range(mut c.db, mut child.stmt) {
         clear_pager_err(mut c.db.session.pager)
         (ABI_ROW, .RangeRow)
-    } else if finish_single_resident(mut c.db, mut child.stmt) {
+    } else if !(child.stmt.state is .Ready) && finish_single_resident(mut c.db, mut child.stmt) {
         (ABI_DONE, .FastSlow)
     } else if ((child.stmt.state is .Pull && child.stmt.plan.body is .Point) || (child.stmt.state is .SingleRow | .BoundRow)) &&
         !in_transaction(c.db.session.pager) && pinned_rollback_read(c.db.session.pager) &&

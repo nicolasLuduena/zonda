@@ -1,4 +1,4 @@
-/// Wave B3 regression tests:
+/// Regression tests:
 /// 1. `v.pad` / `v.clip` before `v.style` preservation (`pad`-before-`style` == `style`-before-`pad`)
 /// 2. `Row` water-filling `Hug` fairness (wide first `Hug` child no longer starves compact `Hug` siblings)
 /// 3. `View.editor` `.Hug` multiline height (both hard-newline and soft-wrapped paragraphs via `Window.headless`,
@@ -647,4 +647,464 @@ test "multiline field self-clips its text run without overwriting shown.clip" {
     assert sh.core.fb.runs.len() == 1u64
     let rc = std.simd.f32x4.to_array(sh.core.fb.runs[0u64].clip)
     assert rc[2] > 0.0 && rc[2] < 80.0
+}
+
+/// 30-byte UTF-8 text (above the 23-byte inline `str` limit) with a 2-byte scalar at bytes 1..3.
+priv const EDITOR_HEAP_TEXT: str = "a\u{00E9}b shared document text body"
+
+priv const EDITOR_BUDGET_DOCUMENT_KEY: str = "budget-doc"
+
+@derive(Copy)
+priv struct EditorBudgetIds {
+    priv missing: ui.Id,
+    priv button: ui.Id,
+    priv single: ui.Id,
+    priv other: ui.Id,
+    priv left: ui.Id,
+    priv disabled: ui.Id,
+    priv revoked: ui.Id,
+    priv retired: ui.Id,
+}
+
+priv fn make_editor_budget_ids(root: ui.Id) -> EditorBudgetIds {
+    EditorBudgetIds {
+        missing: root.child("missing"),
+        button: root.child("act"),
+        single: root.child("single"),
+        other: root.child("other"),
+        left: root.child("left"),
+        disabled: root.child("disabled"),
+        revoked: root.child("revoked"),
+        retired: root.child("retired"),
+    }
+}
+
+priv fn make_editor_heap_text() -> str {
+    let owned = std.text.with_capacity(EDITOR_HEAP_TEXT.len())
+    owned.push(EDITOR_HEAP_TEXT)
+    owned
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_shared_document_zero_alloc(mut document: ui.SharedDocument) {
+    let document_key = ui.key(EDITOR_BUDGET_DOCUMENT_KEY)
+    let document_owner = document.owner
+    let first_key = ui.key("pane-first")
+    let second_key = ui.key("pane-second")
+    let third_key = ui.key("pane-third")
+    let unknown_owner = ui.authority.Owner { key: third_key.bits, gen: 99 }
+    let text_len = EDITOR_HEAP_TEXT.len()
+
+    // pane_live rejects the document owner (action != PANE) and absent keys.
+    assert !document.pane_live(document_owner)
+    assert !document.pane_live(unknown_owner)
+    assert document.session(unknown_owner) is .None
+    assert !document.position(unknown_owner, 0, ui.doc.Selection { anchor: 0, caret: 1 }, 10.0)
+
+    // mount rejects duplicate keys and full capacity, and appends distinct live panes.
+    assert document.mount(document_key, 1) is .None
+    let .Some(first) = document.mount(first_key, 1) else { assert false; return }
+    assert document.mount(first_key, 1) is .None
+    let .Some(second) = document.mount(second_key, 2) else { assert false; return }
+    assert document.panes.len() == 2
+    assert document.mount(third_key, 1) is .None
+    assert document.pane_live(first)
+    assert document.pane_live(second)
+
+    let .Some(first_session) = document.session(first) else { assert false; return }
+    assert first_session.owner == first
+    assert first_session.selection == ui.doc.Selection {}
+    assert first_session.scroll_y == 0.0
+    assert first_session.rev == 0
+
+    let .Some(second_session) = document.session(second) else { assert false; return }
+    assert second_session.owner == second
+    assert second_session.selection == ui.doc.Selection {}
+    assert second_session.scroll_y == 0.0
+    assert second_session.rev == 0
+
+    // position rejects stale revisions without mutating the pane.
+    assert !document.position(second, 1, ui.doc.Selection { anchor: 3, caret: 4 }, 19.0)
+    let .Some(preserved) = document.session(second) else { assert false; return }
+    assert preserved.selection == ui.doc.Selection {}
+    assert preserved.scroll_y == 0.0
+
+    // position snaps mid-scalar and out-of-range offsets via .Before and keeps reversed direction.
+    assert document.position(second, 0, ui.doc.Selection { anchor: 999, caret: 2 }, 24.5)
+    let .Some(positioned) = document.session(second) else { assert false; return }
+    assert positioned.selection.anchor == text_len
+    assert positioned.selection.caret == 1
+    assert positioned.scroll_y == 24.5
+    assert positioned.rev == 0
+
+    // position clamps scroll_y through ui.nonneg_f32.
+    for bad_scroll in [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY, -5.0] {
+        assert document.position(first, 0, ui.doc.Selection { anchor: 0, caret: 4 }, 12.5)
+        assert document.position(first, 0, ui.doc.Selection { anchor: 2, caret: 3 }, bad_scroll)
+        let .Some(clamped) = document.session(first) else { assert false; return }
+        assert clamped.selection.anchor == 1
+        assert clamped.selection.caret == 3
+        assert clamped.scroll_y == 0.0
+    }
+    assert document.position(first, 0, ui.doc.Selection { anchor: 0, caret: 4 }, std.f32.MAX)
+    let .Some(capped) = document.session(first) else { assert false; return }
+    assert capped.selection.anchor == 0
+    assert capped.selection.caret == 4
+    assert capped.scroll_y == ui.MAX_LAYOUT_F32
+
+    // Retiring and remounting reuses the dead slot and rejects the stale pane generation.
+    assert document.lifetimes.retire(first)
+    assert !document.pane_live(first)
+    assert document.session(first) is .None
+    assert !document.position(first, 0, ui.doc.Selection { anchor: 1, caret: 1 }, 5.0)
+
+    let .Some(remounted) = document.mount(first_key, 3) else { assert false; return }
+    assert remounted != first
+    assert document.panes.len() == 2
+    assert !document.pane_live(first)
+    assert document.pane_live(remounted)
+    assert document.session(first) is .None
+    let .Some(fresh_session) = document.session(remounted) else { assert false; return }
+    assert fresh_session.owner == remounted
+    assert fresh_session.selection == ui.doc.Selection {}
+    assert fresh_session.scroll_y == 0.0
+    assert fresh_session.rev == 0
+
+    // A live PANE owner attached outside mount has no entry in panes.
+    assert document.lifetimes.retire(remounted)
+    let mount_one = ui.authority.Mount { window: 1 }
+    let .Some(untracked) = document.lifetimes.attach(third_key.bits, mount_one, ui.PANE) else {
+        assert false
+        return
+    }
+    assert document.pane_live(untracked)
+    assert document.session(untracked) is .None
+    assert !document.position(untracked, 0, ui.doc.Selection { anchor: 0, caret: 1 }, 8.0)
+    assert document.lifetimes.retire(untracked)
+
+    // Retiring the document owner invalidates pane_live, session, position, and mount.
+    assert document.lifetimes.retire(document_owner)
+    assert !document.pane_live(second)
+    assert document.session(second) is .None
+    assert !document.position(second, 0, ui.doc.Selection { anchor: 0, caret: 1 }, 2.0)
+    assert document.mount(third_key, 1) is .None
+
+    // Re-attaching the document key under a newer generation stays rejected.
+    let home_mount = ui.authority.Mount { window: 0 }
+    let .Some(replacement) = document.lifetimes.attach(
+        document_owner.key, home_mount, ui.DOCUMENT,
+    ) else {
+        assert false
+        return
+    }
+    assert replacement != document_owner
+    assert !document.pane_live(second)
+    assert document.mount(third_key, 1) is .None
+}
+
+test "SharedDocument pane lifecycle and positioning perform zero heap allocations" {
+    let text = make_editor_heap_text()
+    let .Some(document) = ui.SharedDocument.new(
+        ui.key(EDITOR_BUDGET_DOCUMENT_KEY), move text, ui.doc.HistoryLimit {}, 2,
+    ) else {
+        assert false
+        return
+    }
+    exercise_shared_document_zero_alloc(mut document)
+}
+
+priv struct EditorBudgetApp {
+    priv document: ui.SharedDocument
+    priv other_document: ui.SharedDocument
+    priv left_pane: ui.authority.Owner
+    priv disabled_pane: ui.authority.Owner
+    priv revoked_pane: ui.authority.Owner
+    priv retired_pane: ui.authority.Owner
+    priv overlap_pane: ui.authority.Owner
+    priv remote_pane: ui.authority.Owner
+    priv other_pane: ui.authority.Owner
+    priv single_field: ui.TextField = ui.TextField {}
+}
+
+priv fn editor_budget_draw(state: EditorBudgetApp, mut builder: ui.View<Msg>) {
+    builder.col("root", ui.Box {}) { mut column =>
+        column.button("act", "Go", .Go)
+        column.text_field("single", "Line", state.single_field, ui.FieldSpec {}, ignore_field)
+        column.editor("other", "Other", state.other_document, state.other_pane)
+        column.editor("left", "Left", state.document, state.left_pane)
+        column.editor("disabled", "Disabled", state.document, state.disabled_pane)
+        column.editor("revoked", "Revoked", state.document, state.revoked_pane)
+        column.editor("retired", "Retired", state.document, state.retired_pane)
+    }
+}
+
+priv fn editor_overlap_draw(state: EditorBudgetApp, mut builder: ui.View<Msg>) {
+    builder.col("root", ui.Box {}) { mut column =>
+        column.editor("overlap", "Overlap", state.document, state.overlap_pane)
+    }
+}
+
+priv fn editor_remote_draw(state: EditorBudgetApp, mut builder: ui.View<u32>) {
+    builder.col("root", ui.Box {}) { mut column =>
+        column.editor("remote", "Remote", state.document, state.remote_pane)
+    }
+}
+
+priv fn editor_budget_on(
+    mut _state: EditorBudgetApp,
+    move _message: Msg,
+    move commands: ui.Cmds<Msg>,
+) -> ui.Cmds<Msg> {
+    commands
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_scene_editor_zero_alloc(
+    mut source: ui.Scene<Msg>,
+    mut same_window: ui.Scene<Msg>,
+    mut destination: ui.Scene<u32>,
+    mut document: ui.SharedDocument,
+    mut other_document: ui.SharedDocument,
+    ids: EditorBudgetIds,
+    left_pane: ui.authority.Owner,
+    delta: ui.doc.EditDelta,
+) {
+    let missing_id = ids.missing
+    let button_id = ids.button
+    let single_id = ids.single
+    let other_id = ids.other
+    let left_id = ids.left
+    let disabled_id = ids.disabled
+    let revoked_id = ids.revoked
+    let retired_id = ids.retired
+
+    // reconcile_document: mismatched preedit_document leaves active IME state untouched.
+    source.staged = true
+    source.pending = .Idle
+    source.reconcile_document(other_document, delta)
+    assert !source.staged
+    assert source.pending is .Rebuild(.Msg)
+    let .Some(untouched_mark) = source.eph.preedit else { assert false; return }
+    assert untouched_mark.field == left_id
+    assert untouched_mark.start == 5
+    assert untouched_mark.end == 11
+    assert untouched_mark.doc_rev == 0
+    assert !source.eph.cancel_ime
+
+    // reconcile_document: matching document shifts a non-overlapping preedit and joins pending.
+    source.staged = true
+    source.pending = .Rebuild(.Open)
+    source.reconcile_document(document, delta)
+    assert !source.staged
+    assert source.pending is .Rebuild(.Open)
+    let .Some(shifted_mark) = source.eph.preedit else { assert false; return }
+    assert shifted_mark.field == left_id
+    assert shifted_mark.start == 6
+    assert shifted_mark.end == 12
+    assert shifted_mark.doc_rev == 1
+    assert !source.eph.cancel_ime
+
+    // reconcile_document: matching document cancels an overlapping preedit.
+    same_window.staged = true
+    same_window.pending = .Idle
+    same_window.reconcile_document(document, delta)
+    assert !same_window.staged
+    assert same_window.pending is .Rebuild(.Msg)
+    assert same_window.eph.preedit is .None
+    assert same_window.eph.preedit_document is .None
+    assert same_window.eph.cancel_ime
+    assert same_window.eph.preedit_text().is_empty()
+
+    // reconcile_document: absent preedit_document, then matching preedit_document with no preedit.
+    same_window.staged = true
+    same_window.pending = .Idle
+    same_window.reconcile_document(document, delta)
+    assert !same_window.staged
+    assert same_window.pending is .Rebuild(.Msg)
+    assert same_window.eph.preedit is .None
+
+    same_window.eph.preedit_document = .Some(document.owner)
+    same_window.eph.cancel_ime = false
+    same_window.staged = true
+    same_window.pending = .Idle
+    same_window.reconcile_document(document, delta)
+    assert !same_window.staged
+    assert same_window.pending is .Rebuild(.Msg)
+    assert same_window.eph.preedit is .None
+    assert !same_window.eph.cancel_ime
+    assert same_window.eph.preedit_document == .Some(document.owner)
+
+    // detach_editor pre-call early return: same window id returns before Scene.editor_target.
+    same_window.staged = true
+    same_window.pending = .Idle
+    assert !source.detach_editor(mut same_window, mut document, left_id)
+    assert same_window.staged
+    assert same_window.pending is .Idle
+    assert source.control(left_id) is .Some
+
+    // Exercise file-local Scene.editor_target transitively through Scene.detach_editor.
+    destination.staged = true
+    destination.pending = .Idle
+    assert !source.detach_editor(mut destination, mut document, missing_id)
+    assert !source.detach_editor(mut destination, mut document, button_id)
+    assert !source.detach_editor(mut destination, mut document, single_id)
+    assert !source.detach_editor(mut destination, mut document, other_id)
+    assert !source.detach_editor(mut destination, mut document, retired_id)
+    assert !source.detach_editor(mut destination, mut document, disabled_id)
+    assert !source.detach_editor(mut destination, mut document, revoked_id)
+    assert destination.staged
+    assert destination.pending is .Idle
+    assert source.control(left_id) is .Some
+    assert source.eph.focus == left_id
+
+    // Successful detach skips the earlier other_id link, moves the owner, and retires local focus.
+    // The !move_owner branch in detach_editor is unreachable because editor_target already proved
+    // link.target.owner is live in lifetimes and Mount.parent is .None.
+    let .Some(before_right) = document.lifetimes.right(left_pane.key) else { assert false; return }
+    assert source.detach_editor(mut destination, mut document, left_id)
+    assert !destination.staged
+    assert destination.pending is .Rebuild(.Msg)
+    assert source.control(left_id) is .None
+    assert source.eph.focus.is_none()
+    let .Some(moved_right) = document.lifetimes.right(left_pane.key) else { assert false; return }
+    assert moved_right.target.window == 2
+    assert moved_right.target.owner == left_pane
+    assert moved_right.target.epoch != before_right.target.epoch
+    assert moved_right.enabled
+
+    // Detaching the now-retired control fails at w.control(field), and an empty editors list fails
+    // after passing the .MultiLine field_route check.
+    destination.staged = true
+    destination.pending = .Idle
+    assert !source.detach_editor(mut destination, mut document, left_id)
+    source.routing.displayed.editors.clear()
+    assert source.control(other_id) is .Some
+    assert !source.detach_editor(mut destination, mut other_document, other_id)
+    assert destination.staged
+    assert destination.pending is .Idle
+}
+
+test "Scene editor reconciliation and detach perform zero heap allocations" {
+    let text = make_editor_heap_text()
+    let .Some(document) = ui.SharedDocument.new(
+        ui.key("shared-doc"), move text, ui.doc.HistoryLimit {}, 6,
+    ) else {
+        assert false
+        return
+    }
+    let .Some(other_document) = ui.SharedDocument.new(
+        ui.key("other-doc"), "other body", ui.doc.HistoryLimit {}, 1,
+    ) else {
+        assert false
+        return
+    }
+    let .Some(left_pane) = document.mount(ui.key("left"), 1) else { assert false; return }
+    let .Some(disabled_pane) = document.mount(ui.key("disabled"), 1) else { assert false; return }
+    let .Some(revoked_pane) = document.mount(ui.key("revoked"), 1) else { assert false; return }
+    let .Some(retired_pane) = document.mount(ui.key("retired"), 1) else { assert false; return }
+    let .Some(overlap_pane) = document.mount(ui.key("overlap"), 1) else { assert false; return }
+    let .Some(remote_pane) = document.mount(ui.key("remote"), 2) else { assert false; return }
+    let .Some(other_pane) = other_document.mount(ui.key("other"), 1) else { assert false; return }
+
+    assert document.position(left_pane, 0, ui.doc.Selection { anchor: 5, caret: 11 }, 0.0)
+    assert document.position(overlap_pane, 0, ui.doc.Selection { anchor: 0, caret: 3 }, 0.0)
+
+    let app = EditorBudgetApp {
+        document: move document
+        other_document: move other_document
+        left_pane
+        disabled_pane
+        revoked_pane
+        retired_pane
+        overlap_pane
+        remote_pane
+        other_pane
+    }
+
+    let source = ui.Scene.open_in<Msg>(1, 32, 360.0, 600.0)
+    let same_window = ui.Scene.open_in<Msg>(1, 16, 360.0, 200.0)
+    let destination = ui.Scene.open_in<u32>(2, 16, 360.0, 200.0)
+    source.prefer(.Instant)
+    same_window.prefer(.Instant)
+    destination.prefer(.Instant)
+    let source_shell = ui.Window.headless(.Dark)
+    let same_shell = ui.Window.headless(.Dark)
+    let destination_shell = ui.Window.headless(.Dark)
+    let measurer = ui.OutlineText {}
+
+    let _ = source.step_with(app, mut source_shell, measurer, editor_budget_draw)
+    let _ = same_window.step_with(app, mut same_shell, measurer, editor_overlap_draw)
+    let _ = destination.step_with(app, mut destination_shell, measurer, editor_remote_draw)
+
+    let root = ui.key("root")
+    let ids = make_editor_budget_ids(root)
+    let button_id = ids.button
+    let single_id = ids.single
+    let other_id = ids.other
+    let left_id = ids.left
+    let disabled_id = ids.disabled
+    let revoked_id = ids.revoked
+    let retired_id = ids.retired
+    let overlap_id = root.child("overlap")
+    let remote_id = root.child("remote")
+
+    let composing = std.bytes.of_str("\u{4EEE}")
+    let composing_len = composing.len().to_u32()
+    source.input_with(mut app, .Focus(left_id), editor_budget_draw, editor_budget_on)
+    assert source.mark_document(app.document, left_id, composing.view_of(), 0, composing_len)
+    same_window.input_with(mut app, .Focus(overlap_id), editor_overlap_draw, editor_budget_on)
+    assert same_window.mark_document(
+        app.document, overlap_id, composing.view_of(), 0, composing_len,
+    )
+
+    let .Some(delta) = destination.edit_document(
+        mut app.document,
+        remote_id,
+        0,
+        .Replace { selection: ui.doc.Selection { anchor: 0, caret: 1 }, text: "XY" },
+    ) else {
+        assert false
+        return
+    }
+    assert delta == ui.doc.EditDelta { at: 0, deleted_len: 1, inserted_len: 2, rev: 1 }
+
+    // Mutate pane authority without re-stepping source so displayed routes still reach each guard.
+    assert app.document.lifetimes.retire(app.retired_pane)
+    assert app.document.lifetimes.set_enabled(app.disabled_pane, false)
+    assert app.document.lifetimes.revoke(app.revoked_pane)
+
+    // Query ui.authority.field_route directly (matching Scene.editor_target); Scene.field_route
+    // filters to the currently focused control.
+    let .Some(button_pick) = source.control(button_id) else { assert false; return }
+    assert ui.authority.field_route(source.latch.routes(), button_pick) is .None
+    let .Some(single_pick) = source.control(single_id) else { assert false; return }
+    let .Some(single_route) = ui.authority.field_route(source.latch.routes(), single_pick) else {
+        assert false
+        return
+    }
+    assert single_route.kind is .SingleLine
+    let .Some(other_pick) = source.control(other_id) else { assert false; return }
+    let .Some(other_route) = ui.authority.field_route(source.latch.routes(), other_pick) else {
+        assert false
+        return
+    }
+    assert other_route.kind is .MultiLine
+    assert source.control(left_id) is .Some
+    assert source.control(retired_id) is .Some
+    assert source.control(disabled_id) is .Some
+    assert source.control(revoked_id) is .Some
+    assert !app.document.pane_live(app.retired_pane)
+    assert app.document.pane_live(app.disabled_pane)
+    assert app.document.pane_live(app.revoked_pane)
+
+    exercise_scene_editor_zero_alloc(
+        mut source,
+        mut same_window,
+        mut destination,
+        mut app.document,
+        mut app.other_document,
+        ids,
+        left_pane,
+        delta,
+    )
 }

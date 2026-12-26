@@ -980,6 +980,49 @@ test "lint_contrast honors ascending draw bands and MAX_DRAW_BAND saturation" {
     assert out_sat[0u64].node == must_node(w_sat, ui.key("root").child("t_sat"))
 }
 
+priv fn assert_shadow_alpha_band(shadow_alpha: f32, want_quads: u64, want_band: u32) needs { std.r#test.Asserts } {
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<u64>(8, 200.0, 80.0)
+    w.prefer(.Instant)
+    let _ = w.step_with((), mut sh, ui.OutlineText {}) { _, mut v =>
+        let white = ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+        let txt_st = v.style(ui.Style { color: .Some(white) })
+        let shadow_st = v.style(ui.Style { shadow_blur: 8.0, shadow_alpha })
+        let cover_st = v.style(ui.Style { bg: .Some(white) })
+        let root = v.open_stack("root", ui.Box { w: .Fixed(200.0), h: .Fixed(80.0) })
+        // Preceding text (`RANK_GLYPH > RANK_QUAD`) seeds a band-0 box so an emitted `shadow`
+        // advances `DrawBands` to band 1; `cover` is offset to the right so it only reaches
+        // band 1 if `shadow` actually emitted and bumped the band counter.
+        v.text_box("under", "Under", .Fixed(80.0), .Fixed(24.0), txt_st)
+        v.rect("shadow", ui.Box { style: shadow_st, w: .Fixed(200.0), h: .Fixed(80.0) })
+        let row = v.open_row("row", ui.Box { w: .Fixed(200.0), h: .Fixed(80.0) })
+        v.spacer("gap", .Fixed(120.0), .Fixed(80.0))
+        v.rect("cover", ui.Box { style: cover_st, w: .Fixed(80.0), h: .Fixed(80.0) })
+        v.end(move row)
+        v.end(move root)
+    }
+    let shadow = must_node(w, ui.key("root").child("shadow"))
+    let cover = must_node(w, ui.key("root").child("row").child("cover"))
+    assert ui.ll_replay_quad_band(w, .Dark, shadow.to_u64()) == .Some(want_band)
+    assert ui.ll_replay_quad_band(w, .Dark, cover.to_u64()) == .Some(want_band)
+    let fb = ui.engine.FrameBuffers.empty()
+    fb.ensure_for(w.slab.v.decl, w.slab.shown)
+    ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, .Dark, mut fb)
+    assert fb.runs.len() == 1
+    assert fb.quads.len() == want_quads
+    for i in 0..want_quads {
+        assert quad_band_of(fb.quads[i]) == want_band
+    }
+}
+
+test "non-finite shadow alpha keeps clear flat rects out of encoder and layout lint bands" {
+    assert_shadow_alpha_band(std.f32.INFINITY, 1, 0)
+    assert_shadow_alpha_band(std.f32.NEG_INFINITY, 1, 0)
+    assert_shadow_alpha_band(std.f32.NAN, 1, 0)
+    // Positive control: a finite shadow overlaps the band-0 text and advances both quads to band 1.
+    assert_shadow_alpha_band(0.5, 2, 1)
+}
+
 @derive(Copy)
 priv struct BandLintApp { mode: u8 }
 
@@ -2652,4 +2695,512 @@ test "CanvasOverflow reports dropped triangles and strokes once per canvas and s
     let _ = w.step_with(CanvasLoad { tris: 0u64, strokes: 0u64, mixed_overlay: false }, mut sh, ui.OutlineText {}, canvas_load_draw)
     w.slab.v.decl.canvases.push(ui.canvas.Rec { node: 999u32, from: 0u32, to: 0u32, dropped: 5u32 })
     assert count_rule(ui.lint_layout(w, ui.LayoutLintConfig {}), .CanvasOverflow) == 0u64
+}
+
+namespace ui
+
+@derive(Copy)
+priv enum LayoutLintProbe { Clean, ReadsViewport }
+
+@derive(Copy)
+priv struct LayoutLintNodes {
+    priv wide_button: u32
+    priv wide_row: u32
+    priv quote_row: u32
+    priv rail: u32
+    priv quote_text: u32
+    priv clipped: u32
+    priv scrolled_text: u32
+    priv photo: u32
+    priv sketch: u32
+}
+
+priv fn layout_lint_probe_draw(probe: LayoutLintProbe, mut builder: ui.View<u64>) {
+    if probe is .ReadsViewport {
+        let _ = builder.width()
+    }
+    let surface = ui.Color.srgb(48, 52, 60, 1.0)
+    builder.col("root", ui.Box { w: .Fixed(320.0), h: .Fixed(300.0) }) { mut root_builder =>
+        let pill_style = root_builder.style(ui.Style {
+            bg: .Some(surface)
+            corners: .Capsule
+            pad: ui.Insets { left: 10.0, top: 4.0, right: 4.0, bottom: 4.0 }
+            text_align: .Some(.Left)
+        })
+        root_builder.button_box("wide_button", "Hi", .Fixed(200.0), .Fixed(30.0), pill_style, 0)
+        root_builder.row(
+            "wide_row",
+            ui.Box { style: pill_style, w: .Fixed(200.0), h: .Fixed(30.0) },
+        ) { mut row_builder =>
+            row_builder.text("row_label", "Hi", ui.StyleId.none())
+        }
+        root_builder.row(
+            "quote_row",
+            ui.Box { w: .Fixed(200.0), h: .Fixed(28.0), gap: 6.0 },
+        ) { mut quote_builder =>
+            quote_builder.stack("rail", ui.Box {
+                style: quote_builder.style(ui.Style { bg: .Some(surface) })
+                w: .Fixed(2.0)
+                h: .Fixed(28.0)
+            }) { mut _rail => () }
+            quote_builder.text("quote_text", "Quoted", ui.StyleId.none())
+        }
+        root_builder.stack("clipped", ui.Box {
+            style: root_builder.style(ui.Style { clip_children: true, border_w: 2.0 })
+            w: .Fixed(80.0)
+            h: .Fixed(40.0)
+        }) { mut _clipped => () }
+        root_builder.scroll(
+            "scroller",
+            ui.Box { w: .Fixed(200.0), h: .Fixed(60.0) },
+        ) { mut scroll_builder =>
+            scroll_builder.text("scrolled_text", "Inside", ui.StyleId.none())
+        }
+        root_builder.image("photo", ui.Size { w: 24.0, h: 24.0 }, ui.ImageId { raw: 1 })
+        root_builder.canvas("sketch", ui.Size { w: 24.0, h: 24.0 }) { mut painter, _ =>
+            painter.line(
+                ui.canvas.Pt.new(0.0, 0.0),
+                ui.canvas.Pt.new(10.0, 10.0),
+                ui.canvas.StrokeStyle.plain(surface),
+            )
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_layout_lint_scene_zero_alloc(
+    clean_scene: ui.Scene<u64>,
+    viewport_scene: ui.Scene<u64>,
+    nodes: LayoutLintNodes,
+    fields: [ui.engine.FieldBinding],
+    marks: [u8],
+    mut findings: Vec<ui.LayoutFinding>,
+) {
+    assert ui.LayoutRule.slug(.PillPadAsymmetry) == "pill_pad_asymmetry"
+    assert ui.LayoutRule.slug(.RowAlignmentDrift) == "row_alignment_drift"
+    assert ui.LayoutRule.slug(.ContentOverflow) == "content_overflow"
+    assert ui.LayoutRule.slug(.ClipSlice) == "clip_slice"
+    assert ui.LayoutRule.slug(.ZeroSizeInteractive) == "zero_size_interactive"
+    assert ui.LayoutRule.slug(.TinyHitTarget) == "tiny_hit_target"
+    assert ui.LayoutRule.slug(.SiblingOverlap) == "sibling_overlap"
+    assert ui.LayoutRule.slug(.DuplicateSiblingKey) == "duplicate_sibling_key"
+    assert ui.LayoutRule.slug(.ViewportRead) == "viewport_read"
+    assert ui.LayoutRule.slug(.TextBelow6pt) == "text_below_6pt"
+    assert ui.LayoutRule.slug(.SquircleClip) == "squircle_clip"
+    assert ui.LayoutRule.slug(.ConcentricRadius) == "concentric_radius"
+    assert ui.LayoutRule.slug(.RedundantOverdraw) == "redundant_overdraw"
+    assert ui.LayoutRule.slug(.FocusInHiddenFade) == "focus_in_hidden_fade"
+    assert ui.LayoutRule.slug(.LowContrast) == "low_contrast"
+    assert ui.LayoutRule.slug(.HoverLayoutShift) == "hover_layout_shift"
+    assert ui.LayoutRule.slug(.CanvasOverflow) == "canvas_overflow"
+    assert ui.LayoutRule.slug(.AuditDefect(.ClipViolation)) == "clip_violation"
+
+    let strict = ui.LayoutLintConfig.strict()
+    assert strict.check_viewport_read
+    assert strict.check_text_below_6pt
+    assert strict.flags == ui.LINT_REDUNDANT_OVERDRAW
+
+    let viewport = ui.Rect.new(0.0, 0.0, 320.0, 300.0)
+    let direct_finding = viewport_read_finding(viewport)
+    assert direct_finding.rule == .ViewportRead
+    assert direct_finding.detail == ui.VIEWPORT_READ_DETAIL
+    assert !clean_scene.reads_viewport()
+    assert ui.lint_viewport_read(clean_scene) is .None
+    assert viewport_scene.reads_viewport()
+    let .Some(read_finding) = ui.lint_viewport_read(viewport_scene) else { assert false; return }
+    assert read_finding.rule == .ViewportRead
+    assert read_finding.rect == viewport
+
+    let sample_rect = ui.Rect.new(10.0, 20.0, 40.0, 30.0)
+    assert ll_visible_rect(sample_rect, ui.Rect.zero()) == sample_rect
+    let clipped_sample = ll_visible_rect(sample_rect, ui.Rect.new(20.0, 10.0, 20.0, 30.0))
+    assert clipped_sample == ui.Rect.new(20.0, 20.0, 20.0, 20.0)
+    let disjoint_sample = ll_visible_rect(sample_rect, ui.Rect.new(100.0, 100.0, 10.0, 10.0))
+    assert disjoint_sample == ui.engine.empty_clip()
+
+    let decl = clean_scene.slab.v.decl
+    let laid = clean_scene.slab.laid
+    let shown = clean_scene.slab.shown
+    let wide_button = nodes.wide_button.to_u64()
+    let wide_row = nodes.wide_row.to_u64()
+    let quote_row = nodes.quote_row.to_u64()
+    let rail = nodes.rail.to_u64()
+    let quote_text = nodes.quote_text.to_u64()
+    let clipped = nodes.clipped.to_u64()
+    let scrolled_text = nodes.scrolled_text.to_u64()
+    let photo = nodes.photo.to_u64()
+    let sketch = nodes.sketch.to_u64()
+
+    assert ll_is_field(fields, quote_text)
+    assert !ll_is_field(fields, wide_button)
+    assert ll_is_image(decl, photo)
+    assert !ll_is_image(decl, wide_button)
+    assert ll_is_canvas(decl, sketch)
+    assert !ll_is_canvas(decl, photo)
+    assert ll_in_scroll_or_list(decl, scrolled_text)
+    assert !ll_in_scroll_or_list(decl, wide_button)
+
+    let white = ui.Color.srgb(255, 255, 255, 1.0)
+    let black = ui.Color.srgb(0, 0, 0, 1.0)
+    let accent = ui.Color.srgb(0, 128, 255, 1.0)
+    let gradient = ui.Gradient { from: white, to: black }
+    assert !ll_has_surface(ui.Style { bg: .Some(white) }, .Text)
+    assert ll_has_surface(ui.Style {}, .Button)
+    assert !ll_has_surface(ui.Style {}, .Row(.Start))
+    assert ll_has_surface(ui.Style { bg: .Some(white) }, .Col(.Start))
+    assert !ll_has_surface(ui.Style { bg: .Some(ui.Color.clear()) }, .Stack)
+    assert ll_has_surface(ui.Style { border_w: 1.0 }, .Stack)
+    assert ll_has_surface(ui.Style { gradient: .Some(gradient) }, .Stack)
+    assert ll_has_surface(ui.Style { glass: .Surface }, .Stack)
+
+    assert ll_is_rounded(ui.Style { corners: .Capsule })
+    assert ll_is_rounded(ui.Style { corners: .Circle })
+    assert !ll_is_rounded(ui.Style { corners: .Sharp, radius: 12.0 })
+    assert ll_is_rounded(ui.Style { radius: 4.0 })
+    assert !ll_is_rounded(ui.Style { radius: 0.5 })
+    assert ll_is_rounded(ui.Style { radii: .Some(ui.CornerRadii { br: 2.0 }) })
+    assert !ll_is_rounded(ui.Style { radii: .Some(ui.CornerRadii {}) })
+
+    assert !ll_has_complex_bg(ui.Style {}, 1.0)
+    assert ll_has_complex_bg(ui.Style { vibrancy: true }, 1.0)
+    assert ll_has_complex_bg(ui.Style { gradient: .Some(gradient) }, 1.0)
+    assert ll_has_complex_bg(ui.Style { glass: .Surface }, 1.0)
+    assert ll_has_complex_bg(ui.Style { overlay: true, frost: 0.5 }, 1.0)
+    assert !ll_has_complex_bg(ui.Style { overlay: true, frost: 0.5 }, 0.0)
+    assert !ll_has_complex_bg(ui.Style { overlay: false, frost: 0.5 }, 1.0)
+
+    let span_rect = ui.Rect.new(10.0, 20.0, 100.0, 30.0)
+    let padding = ui.Insets { left: 6.0, top: 4.0, right: 14.0, bottom: 4.0 }
+    let (left_x, left_width, left_inner) = ll_text_span_x(
+        decl, wide_button, span_rect, padding, true, false, 20.0, .Left
+    )
+    assert left_x == 16.0
+    assert left_width == 20.0
+    assert left_inner == ui.Rect.new(16.0, 24.0, 80.0, 22.0)
+    let (center_x, center_width, center_inner) = ll_text_span_x(
+        decl, wide_button, span_rect, ui.Insets.unset(), true, true, 20.0, .Center
+    )
+    assert center_x == 50.0
+    assert center_width == 20.0
+    assert center_inner == ui.Rect.new(11.0, 20.0, 98.0, 30.0)
+    let (right_x, right_width, _) = ll_text_span_x(
+        decl, quote_text, span_rect, padding, false, false, 20.0, .Right
+    )
+    assert right_x == 76.0
+    assert right_width == 20.0
+
+    assert ll_has_leading_rail(decl, shown, quote_row, shown.presented[quote_row])
+    assert !ll_has_leading_rail(decl, shown, wide_row, shown.presented[wide_row])
+    assert !ll_has_leading_rail(decl, shown, rail, shown.presented[rail])
+
+    // Exercise file-local LayoutLintConfig.is_left_row transitively at both ll_check_pills sites.
+    ll_check_pills(decl, laid, shown, fields, marks, ui.LayoutLintConfig {}, mut findings)
+    assert findings.len() == 0
+    let narrow_config = ui.LayoutLintConfig { left_row_min_w_pt: 240.0 }
+    ll_check_pills(decl, laid, shown, fields, marks, narrow_config, mut findings)
+    assert findings.len() == 2
+    assert findings[0].rule == .PillPadAsymmetry
+    assert findings[0].node == nodes.wide_button
+    assert findings[1].rule == .PillPadAsymmetry
+    assert findings[1].node == nodes.wide_row
+
+    let ink_style = ui.Style { color: .Some(white), hover_color: .Some(accent) }
+    assert ll_ink_color(ink_style, shown, wide_button, black) == accent
+    assert ll_ink_color(ink_style, shown, quote_text, black) == white
+    assert ll_ink_color(ui.Style {}, shown, 999, black) == black
+
+    let clipped_box = shown.presented[clipped]
+    let mark = ui.PaintRect {
+        at: ui.Rect.new(0.0, 0.0, 20.0, 20.0)
+        fill: ui.Color { r: 1.0, g: 0.0, b: 0.0, a: 0.5 }
+        border_w: 4.0
+        border_color: ui.Color { r: 0.0, g: 1.0, b: 0.0, a: 0.5 }
+    }
+    let (paint_rect, visible_rect, clip_rect) = ll_paint_rects(mark, clipped, shown)
+    assert paint_rect == ui.Rect.new(clipped_box.x, clipped_box.y, 20.0, 20.0)
+    assert visible_rect == ui.Rect.new(clipped_box.x + 2.0, clipped_box.y + 2.0, 18.0, 18.0)
+    assert clip_rect == ui.Rect.new(clipped_box.x + 2.0, clipped_box.y + 2.0, 76.0, 36.0)
+    let (_, root_visible, _) = ll_paint_rects(mark, 0, shown)
+    assert root_visible == ui.Rect.new(0.0, 0.0, 20.0, 20.0)
+    let clear_mark = ui.PaintRect { at: mark.at, fill: ui.Color.clear() }
+    let (_, clear_visible, _) = ll_paint_rects(clear_mark, clipped, shown)
+    assert clear_visible == ui.Rect.zero()
+    let (_, missing_visible, _) = ll_paint_rects(mark, 999, shown)
+    assert missing_visible == ui.Rect.zero()
+
+    let inner_x = clipped_box.x + 10.0
+    let inner_y = clipped_box.y + 10.0
+    assert ll_paint_effective_alpha(mark, clipped, shown, inner_x, inner_y) == 0.5
+    assert ll_paint_effective_alpha(mark, clipped, shown, clipped_box.x + 3.0, inner_y) == 0.75
+    assert ll_paint_effective_alpha(mark, clipped, shown, clipped_box.x + 1.0, inner_y) == 0.0
+    let material_mark = ui.PaintRect { at: mark.at, fill: ui.Color.clear(), material: 1 }
+    assert ll_paint_effective_alpha(material_mark, clipped, shown, inner_x, inner_y) == 1.0
+    assert ll_paint_effective_alpha(mark, 999, shown, 5.0, 5.0) == 0.0
+}
+
+test "layout lint scene and style helpers perform zero heap allocations" {
+    let shell = ui.FakeShell {}
+    let clean_scene = ui.Scene.open<u64>(32, 320.0, 300.0)
+    clean_scene.prefer(.Instant)
+    let _ = clean_scene.step_with(
+        LayoutLintProbe.Clean, mut shell, ui.OutlineText {}, layout_lint_probe_draw
+    )
+    let viewport_scene = ui.Scene.open<u64>(32, 320.0, 300.0)
+    viewport_scene.prefer(.Instant)
+    let _ = viewport_scene.step_with(
+        LayoutLintProbe.ReadsViewport, mut shell, ui.OutlineText {}, layout_lint_probe_draw
+    )
+
+    let root = ui.key("root")
+    let .Some(wide_button) = clean_scene.slab.v.decl.find(root.child("wide_button")) else {
+        assert false
+        return
+    }
+    let .Some(wide_row) = clean_scene.slab.v.decl.find(root.child("wide_row")) else {
+        assert false
+        return
+    }
+    let quote_key = root.child("quote_row")
+    let .Some(quote_row) = clean_scene.slab.v.decl.find(quote_key) else { assert false; return }
+    let .Some(rail) = clean_scene.slab.v.decl.find(quote_key.child("rail")) else {
+        assert false
+        return
+    }
+    let .Some(quote_text) = clean_scene.slab.v.decl.find(quote_key.child("quote_text")) else {
+        assert false
+        return
+    }
+    let .Some(clipped) = clean_scene.slab.v.decl.find(root.child("clipped")) else {
+        assert false
+        return
+    }
+    let scrolled_key = root.child("scroller").child("scrolled_text")
+    let .Some(scrolled_text) = clean_scene.slab.v.decl.find(scrolled_key) else {
+        assert false
+        return
+    }
+    let .Some(photo) = clean_scene.slab.v.decl.find(root.child("photo")) else {
+        assert false
+        return
+    }
+    let .Some(sketch) = clean_scene.slab.v.decl.find(root.child("sketch")) else {
+        assert false
+        return
+    }
+
+    clean_scene.slab.shown.state[wide_button.to_u64()] = ui.engine.HOVER
+    let nodes = LayoutLintNodes {
+        wide_button, wide_row, quote_row, rail, quote_text, clipped, scrolled_text, photo, sketch
+    }
+    let fields: [ui.engine.FieldBinding; 1] = [ui.engine.FieldBinding {
+        node: quote_text
+        id: ui.key("field")
+        selection: ui.FieldSelection {}
+        text_rev: 1
+        first_stop: 0
+        stop_count: 0
+        kind: .SingleLine
+    }]
+    let marks = ll_inherited_marks(clean_scene.slab.v.decl, clean_scene.slab.v.decl.len())
+    let findings = Vec.with_capacity<ui.LayoutFinding>(4)
+    exercise_layout_lint_scene_zero_alloc(
+        clean_scene, viewport_scene, nodes, fields, marks.view_of(), mut findings
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_layout_lint_geometry_zero_alloc(
+    pixels: [u8],
+    flat_line: ui.engine.StrokeInst,
+    curved_stroke: ui.engine.StrokeInst,
+    dashed_line: ui.engine.StrokeInst,
+    forward_arc: ui.engine.StrokeInst,
+    reverse_arc: ui.engine.StrokeInst,
+) {
+    let clamped = ll_clamp_radii(
+        [-2.0, 4.0, 20.0, std.f32.NAN], ui.Rect.new(0.0, 0.0, 40.0, 16.0)
+    )
+    assert clamped[0] == 0.0
+    assert clamped[1] == 4.0
+    assert clamped[2] == 8.0
+    assert clamped[3] == 0.0
+
+    assert ll_abs(-3.5) == 3.5
+    assert ll_abs(2.25) == 2.25
+    let area = ui.Rect.new(10.0, 20.0, 30.0, 40.0)
+    assert ll_point_in(area, 10.0, 60.0)
+    assert !ll_point_in(area, 9.0, 30.0)
+    assert !ll_point_in(ui.Rect.zero(), 0.0, 0.0)
+
+    assert ll_luma(0.0, 0.0, 0.0) == 0.0
+    assert (ll_luma(1.0, 1.0, 1.0) - 1.0).abs() < 1.0e-5
+    assert (ll_contrast_ratio(1.0, 0.0) - 21.0).abs() < 1.0e-4
+    assert ll_contrast_ratio(0.0, 1.0) == ll_contrast_ratio(1.0, 0.0)
+    assert ll_contrast_ratio(0.5, 0.5) == 1.0
+
+    assert ll_point_in_aabb(0.0, 0.0, 10.0, 10.0, 5.0, 10.0)
+    assert !ll_point_in_aabb(0.0, 0.0, 10.0, 10.0, 11.0, 5.0)
+
+    let counter_clockwise = ResolvedTri {
+        x0: 0.0, y0: 0.0, x1: 10.0, y1: 10.0,
+        ax: 0.0, ay: 0.0, bx: 10.0, by: 0.0, cx: 0.0, cy: 10.0,
+        aa: 1.0, ab: 0.5, ac: 0.0, band: 0, overlay: false,
+    }
+    let clockwise = ResolvedTri {
+        bx: 0.0, by: 10.0, cx: 10.0, cy: 0.0, ab: 0.0, ac: 0.5, ..counter_clockwise
+    }
+    let faint = ResolvedTri { aa: 0.01, ab: 0.01, ac: 0.01, ..counter_clockwise }
+    let degenerate = ResolvedTri { cx: 5.0, cy: 0.0, ..counter_clockwise }
+    assert ll_tri_alpha_at(counter_clockwise, 2.5, 2.5) == 0.625
+    assert ll_tri_alpha_at(counter_clockwise, 8.0, 8.0) == 0.0
+    assert ll_tri_alpha_at(counter_clockwise, 20.0, 2.5) == 0.0
+    assert ll_tri_alpha_at(clockwise, 2.5, 2.5) == 0.625
+    assert ll_tri_alpha_at(clockwise, 8.0, 8.0) == 0.0
+    assert ll_tri_alpha_at(faint, 2.5, 2.5) == 0.0
+    assert ll_tri_alpha_at(degenerate, 2.5, 0.0) == 0.0
+
+    let midpoint = ll_bezier_point(0.0, 0.0, 50.0, 80.0, 100.0, 0.0, 0.5)
+    assert midpoint.0 == 50.0
+    assert midpoint.1 == 40.0
+    assert ll_clamp01_f64(-1.0) == 0.0
+    assert ll_clamp01_f64(0.25) == 0.25
+    assert ll_clamp01_f64(2.0) == 1.0
+    assert ll_clamp01_f64(std.f64.NAN) == 0.0
+    assert ll_clamp01_f64(std.f64.INFINITY) == 0.0
+
+    assert (ll_bezier_t(25.0, 0.0, 0.0, 0.0, 50.0, 0.0, 100.0, 0.0) - 0.25).abs() < 1.0e-6
+    assert (ll_bezier_t(50.0, 40.0, 0.0, 0.0, 50.0, 80.0, 100.0, 0.0) - 0.5).abs() < 1.0e-6
+
+    assert ll_bezier_speed_int(4.0, 0.0, 1.0e-6) == 8.0
+    assert ll_bezier_speed_int(0.0, 16.0, 1.0e-6) == 0.0
+    let positive_integral = ll_bezier_speed_int(3.0, 16.0, 1.0e-6)
+    let negative_integral = ll_bezier_speed_int(-3.0, 16.0, 1.0e-6)
+    assert positive_integral > 13.0
+    assert (positive_integral + negative_integral).abs() < 1.0e-12
+
+    assert ll_bezier_arc_len(10.0, 0.0, 0.0, 0.0, 0.5) == 5.0
+    let curved_total = ll_bezier_arc_len(50.0, 80.0, 0.0, -160.0, 1.0)
+    assert curved_total > 66.0
+    assert curved_total < 67.0
+    let curved_half = ll_bezier_arc_len(50.0, 80.0, 0.0, -160.0, 0.5)
+    assert (curved_half * 2.0 - curved_total).abs() < 1.0e-9
+
+    assert ll_bezier_t_for_s(50.0, 80.0, 0.0, -160.0, curved_total, 0.0) == 0.0
+    assert ll_bezier_t_for_s(50.0, 80.0, 0.0, -160.0, curved_total, 1.0) == 1.0
+    assert ll_bezier_t_for_s(50.0, 80.0, 0.0, -160.0, 0.0, 0.25) == 0.25
+    let quarter_t = ll_bezier_t_for_s(50.0, 80.0, 0.0, -160.0, curved_total, 0.25)
+    let quarter_len = ll_bezier_arc_len(50.0, 80.0, 0.0, -160.0, quarter_t)
+    assert (quarter_len - 0.25 * curved_total).abs() < 1.0e-3
+
+    assert ll_stroke_alpha_at(flat_line, 0.0, 0.0, 1.0, 50.0, 20.0, 1.0) == 1.0
+    assert ll_stroke_alpha_at(flat_line, 0.0, 0.0, 1.0, -5.0, 20.0, 1.0) == 0.0
+    assert ll_stroke_alpha_at(flat_line, 0.0, 0.0, 1.0, 105.0, 20.0, 1.0) == 0.0
+    assert ll_stroke_alpha_at(flat_line, 0.0, 0.0, 1.0, 50.0, 40.0, 1.0) == 0.0
+    assert ll_stroke_alpha_at(flat_line, 0.0, 0.0, 1.0, std.f32.NAN, 20.0, 1.0) == 0.0
+    assert ll_stroke_alpha_at(curved_stroke, 0.0, 0.0, 1.0, 50.0, 40.0, 2.0) == 1.0
+    assert ll_stroke_alpha_at(curved_stroke, 0.0, 0.0, 1.0, 0.0, 0.0, 2.0) == 0.0
+    assert ll_stroke_alpha_at(dashed_line, 0.0, 0.0, 1.0, 25.0, 0.0, 1.0) == 1.0
+    assert ll_stroke_alpha_at(dashed_line, 0.0, 0.0, 1.0, 35.0, 0.0, 1.0) == 0.0
+    assert ll_stroke_alpha_at(forward_arc, 0.0, 0.0, 1.0, 50.0, 70.0, 1.0) == 1.0
+    assert ll_stroke_alpha_at(forward_arc, 0.0, 0.0, 1.0, 50.0, 30.0, 1.0) == 0.0
+    assert ll_stroke_alpha_at(reverse_arc, 0.0, 0.0, 1.0, 50.0, 70.0, 1.0) == 1.0
+
+    assert ll_hit_key(true, 0x12, 0x3, 0x45) == 0x1123_0000_0000_0045
+    assert ll_hit_key(false, 0x1FF, 0x1F, std.u64.MAX) == 0x0FFF_FFFF_FFFF_FFFF
+
+    assert ll_in_bounds_px(1.9, 2) == .Some(1)
+    assert ll_in_bounds_px(-0.1, 2) is .None
+    assert ll_in_bounds_px(2.0, 2) is .None
+    assert ll_in_bounds_px(std.f64.NAN, 2) is .None
+    assert ll_in_bounds_px(std.f64.INFINITY, 2) is .None
+
+    let backdrop = ui.Color { r: 0.25, g: 0.5, b: 0.75, a: 1.0 }
+    let bgra_grid = ui.PixelGrid { width: 2, height: 2, px_per_pt: 1.0, bgra: true }
+    let rgba_grid = ui.PixelGrid { bgra: false, ..bgra_grid }
+    let .Some(red_sample) = ll_sample_px(pixels, bgra_grid, 0, 0, backdrop) else {
+        assert false
+        return
+    }
+    assert red_sample.0 == 1.0
+    assert red_sample.1 == 0.0
+    assert red_sample.2 == 0.0
+    let .Some(blue_sample) = ll_sample_px(pixels, rgba_grid, 0, 0, backdrop) else {
+        assert false
+        return
+    }
+    assert blue_sample.0 == 0.0
+    assert blue_sample.1 == 0.0
+    assert blue_sample.2 == 1.0
+    let .Some(blended) = ll_sample_px(pixels, bgra_grid, 1, 1, backdrop) else {
+        assert false
+        return
+    }
+    assert blended.0 == 0.25
+    assert blended.1 == 0.5
+    assert blended.2 == 0.75
+    assert ll_sample_px(pixels, bgra_grid, 2, 0, backdrop) is .None
+    assert ll_sample_px(pixels, ui.PixelGrid { stride: 4, ..bgra_grid }, 0, 0, backdrop) is .None
+    assert ll_sample_px(pixels, ui.PixelGrid { stride: 16, ..bgra_grid }, 0, 1, backdrop) is .None
+    assert ll_sample_px(pixels[0..3], bgra_grid, 0, 0, backdrop) is .None
+
+    let .Some(corners) = ll_sample_bg_corners(
+        pixels, bgra_grid, ui.Rect.new(0.0, 0.0, 2.0, 2.0), backdrop
+    ) else {
+        assert false
+        return
+    }
+    assert corners.0 == 0.3125
+    assert corners.1 == 0.375
+    assert corners.2 == 0.4375
+    assert ll_sample_bg_corners(
+        pixels, ui.PixelGrid {}, ui.Rect.new(0.0, 0.0, 1.0, 1.0), backdrop
+    ) is .None
+    assert ll_sample_bg_corners(
+        pixels, ui.PixelGrid { px_per_pt: 0.0, ..bgra_grid }, ui.Rect.new(0.0, 0.0, 1.0, 1.0),
+        backdrop,
+    ) is .None
+    assert ll_sample_bg_corners(
+        pixels, bgra_grid, ui.Rect.new(0.0, 0.0, 3.0, 2.0), backdrop
+    ) is .None
+    assert ll_sample_bg_corners(
+        pixels, bgra_grid, ui.Rect.new(std.f32.NAN, 0.0, 1.0, 1.0), backdrop
+    ) is .None
+}
+
+test "layout lint geometry, contrast, and pixel helpers perform zero heap allocations" {
+    let pixels: [u8; 16] = [
+        0, 0, 255, 255,
+        0, 255, 0, 255,
+        255, 0, 0, 255,
+        0, 0, 0, 0,
+    ]
+    let white = ui.Color.srgb(255, 255, 255, 1.0)
+    let flat_line = ui.engine.stroke_inst(
+        0.0, 20.0, 50.0, 20.0, 100.0, 20.0,
+        4.0, 100.0, 0.0, 1.0, 0.0, 0.0,
+        255, ui.engine.STROKE_LINE, 0, white, 1.0, ui.engine.NO_CLIP,
+    )
+    let curved_stroke = ui.engine.stroke_inst(
+        0.0, 0.0, 50.0, 80.0, 100.0, 0.0,
+        4.0, 130.0, 0.2, 0.8, 4.0, 0.0,
+        255, ui.engine.STROKE_BEZIER, ui.CAP_ROUND, white, 1.0, ui.engine.NO_CLIP,
+    )
+    let dashed_line = ui.engine.stroke_inst(
+        0.0, 0.0, 50.0, 0.0, 100.0, 0.0,
+        4.0, 100.0, 0.0, 1.0, 0.0, 20.0,
+        128, ui.engine.STROKE_LINE, ui.CAP_DASH, white, 1.0, ui.engine.NO_CLIP,
+    )
+    let forward_arc = ui.engine.stroke_inst(
+        50.0, 50.0, 0.0, std.f32.PI, 20.0, 0.0,
+        4.0, 62.8, 0.0, 1.0, 0.0, 0.0,
+        255, ui.engine.STROKE_ARC, ui.CAP_ROUND, white, 1.0, ui.engine.NO_CLIP,
+    )
+    let reverse_arc = ui.engine.stroke_inst(
+        50.0, 50.0, std.f32.PI, 0.0, 20.0, 0.0,
+        4.0, 62.8, 0.0, 1.0, 0.0, 0.0,
+        255, ui.engine.STROKE_ARC, ui.CAP_ROUND, white, 1.0, ui.engine.NO_CLIP,
+    )
+    exercise_layout_lint_geometry_zero_alloc(
+        pixels, flat_line, curved_stroke, dashed_line, forward_arc, reverse_arc
+    )
 }

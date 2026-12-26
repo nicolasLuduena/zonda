@@ -104,14 +104,18 @@ priv fn valid_geometry(g: Geometry) -> bool {
         g.usable >= MIN_USABLE_SIZE && g.usable <= g.size && g.size - g.usable <= 255
 }
 
-@inline
-priv fn lock_page(g: Geometry) -> u64 { 0x4000_0000 / g.size + 1 }
+priv const PENDING_BYTE: u64 = 0x4000_0000
 
-/// Whether page n holds the pending byte. A page that ends at or below it
-/// is never the lock page, which skips the division for most databases.
-/// n is at most MAX_DB_PAGES and size at most 64 KiB, so the product fits.
 @inline
-priv fn is_lock_page(g: Geometry, n: u64) -> bool { n * g.size > 0x4000_0000 && n == lock_page(g) }
+priv fn lock_page(g: Geometry) -> u64 { PENDING_BYTE / g.size + 1 }
+
+/// Whether page n holds the pending byte. Callers pass n <= MAX_DB_PAGES and
+/// a power-of-two g.size <= MAX_PAGE_SIZE (or 0). For valid page sizes, g.size
+/// divides PENDING_BYTE (2^30) and (n - 1) * g.size < 2^48 when n >= 1, so
+/// equality holds iff n == lock_page(g); n == 0 wraps to 2^64 - g.size (or 0),
+/// which never equals PENDING_BYTE.
+@inline(always) @overflow(wrap)
+priv fn is_lock_page(g: Geometry, n: u64) -> bool { (n - 1) * g.size == PENDING_BYTE }
 
 priv fn page_id(g: Geometry, n: u64, limit: u64) -> PageId fails { Error } {
     if !valid_geometry(g) || n == 0 || n > limit || n > MAX_DB_PAGES || is_lock_page(g, n) { fail Error.Corrupt }
@@ -140,6 +144,15 @@ pub enum Access { Reader, Exclusive, SharedWriter }
 priv enum MainLock { None, Shared, Exclusive }
 
 priv fn writer_access(access: Access) -> bool { access is .Exclusive || access is .SharedWriter }
+
+/// Named main and read-only log inputs may have aliases; any sidecar granted
+/// mutations must have exactly one link on both its descriptor and its name.
+@derive(Copy, Eq)
+priv enum LinkPolicy { AllowAliases, Single }
+
+priv fn input_links(access: Access) -> LinkPolicy {
+    if writer_access(access) { .Single } else { .AllowAliases }
+}
 @derive(Copy, Eq)
 pub enum MainMode { Rollback, Wal }
 @derive(Copy, Eq)
@@ -370,26 +383,33 @@ priv fn same_regular_file(a: std.sys.Stat, b: std.sys.Stat) -> bool {
 /// Revalidates after acquiring a lock on `fd` that `fd` is a regular file with a known file ID
 /// and `path` still resolves (`lstat`) to that same device and full file number.
 /// Missing file identity or non-regular files fail `Error.Io`; concurrent unlink
-/// or replacement by another known regular file fails `Error.Busy`.
-priv fn verify_locked_path(path: str, fd: std.os.Fd) -> std.sys.Stat needs { std.sys.Fs } fails { Error } {
-    let got: std.sys.Stat = try { std.sys.Fs.stat_fd(fd)? } catch { e => fail Error.Io }
+/// or replacement by another known regular file fails `Error.Busy`. Mutable
+/// sidecars require exactly one link on both the descriptor and the name.
+priv fn verify_locked_path(
+    path: str, fd: std.os.Fd, links: LinkPolicy,
+) -> std.sys.Stat needs { std.sys.Fs } fails { Error } {
+    let got: std.sys.Stat = try { std.sys.Fs.stat_fd(fd)? } catch { e => fail io_to_err(e) }
     if !has_file_identity(got) { fail Error.Io }
     let cur: std.sys.Stat = try { std.sys.Fs.stat(path)? } catch {
-        std.sys.IoError { kind, .. } => {
-            if kind is .NotFound { fail Error.Busy }
-            fail Error.Io
+        e => {
+            if e.kind is .NotFound { fail Error.Busy }
+            fail io_to_err(e)
         }
     }
     if !has_file_identity(cur) { fail Error.Io }
     if !same_regular_file(cur, got) { fail Error.Busy }
+    if links is .Single && (got.nlink != 1 || cur.nlink != 1) { fail Error.Io }
     got
 }
 
 /// Remove a pathname this call just created when later validation fails. Only
-/// unlink after the created inode supplied a usable identity and the path still
-/// names that exact inode; a failed stat or missing identity never authorizes
-/// unlinking a file a racing creator may own.
-priv fn cleanup_created_file(path: str, made: Option<std.sys.Stat>) needs { std.sys.Fs } {
+/// call this for private names (such as spill files) or while holding the
+/// exclusive locks that bar concurrent openers from adopting the same inode.
+/// Unlinks only when the created inode supplied a usable identity and the path
+/// still names that exact inode; a mutable sidecar must still have one link.
+priv fn cleanup_created_file(
+    path: str, made: Option<std.sys.Stat>, links: LinkPolicy,
+) needs { std.sys.Fs } {
     let .Some(created) = made else { return }
     if !has_file_identity(created) { return }
     let current: std.sys.Stat = match (try std.sys.Fs.stat(path)) {
@@ -397,64 +417,70 @@ priv fn cleanup_created_file(path: str, made: Option<std.sys.Stat>) needs { std.
         .Err(_) => return,
     }
     if !same_regular_file(current, created) { return }
+    if links is .Single && (created.nlink != 1 || current.nlink != 1) { return }
     try { std.sys.Fs.remove(path)? } catch { e => { let _ = e; () } }
 }
 
-/// Claim a missing main or WAL name with O_EXCL, then reopen the same
+/// Whether a file reopened right after exclusive creation was still empty or
+/// already written by a concurrent opener of the published name.
+@derive(Copy)
+priv enum ClaimedFile {
+    Empty(FileRef),
+    Populated(FileRef),
+}
+
+/// Claim a missing main or sidecar name with O_EXCL, then reopen the same
 /// inode for reading and writing. The caller drains the name. CreateNew is
-/// write-only. The reopened descriptor must be the file we created.
-priv fn create_exclusive_file(path: str, cleanup_on_fail: bool) -> FileRef needs { std.sys.Fs } fails { Error } {
+/// write-only. The reopened descriptor must be the empty file we created; both
+/// descriptors and the name must show a single link for a sidecar. Once
+/// published, the name is never unlinked on failure because a peer may hold it.
+priv fn create_exclusive_file(
+    path: str, links: LinkPolicy,
+) -> FileRef needs { std.sys.Fs } fails { Error } {
     let claim = try { std.sys.Fs.open(path, .CreateNew)? } catch {
-        e => { if e.kind is .Exists { fail Error.Busy }; fail Error.Io }
+        e => { if e.kind is .Exists { fail Error.Busy }; fail io_to_err(e) }
     }
-    defer std.sys.close_quiet(move claim)
-    let made: std.sys.Stat = try { std.sys.Fs.stat_fd(claim)? } catch {
-        e => {
-            if cleanup_on_fail { cleanup_created_file(path, .None) }
-            fail Error.Io
+    match finish_claimed_file(path, move claim, links)? {
+        .Empty(file) => file,
+        .Populated(file) => {
+            let slot: Option<FileRef> = .Some(file)
+            close_slot(mut slot)
+            fail Error.Busy
         }
     }
-    let made_opt: Option<std.sys.Stat> = .Some(made)
-    if !has_file_identity(made) {
-        if cleanup_on_fail { cleanup_created_file(path, made_opt) }
+}
+
+/// Reopen a freshly created O_EXCL file read-write and verify it still names
+/// the same regular inode. Once the exclusive open succeeds, the name is
+/// visible to peers, so this helper never unlinks it on failure, and metadata
+/// or identity failures are never mistaken for an inability to create it.
+priv fn finish_claimed_file(
+    path: str, move claim: std.os.Fd, links: LinkPolicy,
+) -> ClaimedFile needs { std.sys.Fs } fails { Error } {
+    defer std.sys.close_quiet(move claim)
+    let made: std.sys.Stat = try { std.sys.Fs.stat_fd(claim)? } catch { e => fail io_to_err(e) }
+    if !has_file_identity(made) || (links is .Single && made.nlink != 1) {
         fail Error.Io
     }
     let fd = try { std.sys.Fs.open(path, .ReadWrite)? } catch {
         e => {
-            if cleanup_on_fail { cleanup_created_file(path, made_opt) }
             if e.kind is .NotFound { fail Error.Busy }
-            fail Error.Io
+            fail io_to_err(e)
         }
     }
     errdefer std.sys.close_quiet(move fd)
-    let verified = try { verify_locked_path(path, fd)? }
-    if verified is .Err(e) {
-        if cleanup_on_fail { cleanup_created_file(path, made_opt) }
-        fail e
-    }
-    let st = match verified {
-        .Ok(v) => v,
-        .Err(_) => fail Error.Io,
-    }
-    if !same_regular_file(st, made) || st.len != 0 {
-        if cleanup_on_fail { cleanup_created_file(path, made_opt) }
-        fail Error.Busy
-    }
-    let id = match st.file_id() {
-        .Some(v) => v,
-        .None => {
-            if cleanup_on_fail { cleanup_created_file(path, made_opt) }
-            fail Error.Io
-        },
-    }
-    FileRef { id, raw: adopt_fd(move fd), reader: -1 }
+    let st = verify_locked_path(path, fd, links)?
+    if !same_regular_file(st, made) { fail Error.Busy }
+    let .Some(id) = st.file_id() else { fail Error.Io }
+    let file = FileRef { id, raw: adopt_fd(move fd), reader: -1 }
+    if made.len == 0 && st.len == 0 { .Empty(file) } else { .Populated(file) }
 }
 
 priv fn regular_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { Error } {
     let st: std.sys.Stat = try { std.sys.Fs.stat(path)? } catch {
-        std.sys.IoError { kind, .. } => {
-            if kind is .NotFound { return .None }
-            fail Error.Io
+        e => {
+            if e.kind is .NotFound { return .None }
+            fail io_to_err(e)
         }
     }
     if !(st.kind is .File) { fail Error.Io }
@@ -466,7 +492,7 @@ priv fn read_exact(fd: std.os.Fd, offset: u64, n: u64, mut dst: std.bytes.Bytes)
     if offset > std.sys.MAX_FILE_LEN || n > std.sys.MAX_FILE_LEN - offset { fail Error.ResourceLimit }
     while dst.len() < n {
         let at = dst.len()
-        let got = try { std.sys.Fs.read_at(fd, offset + at, n - at, mut dst)? } catch { e => fail Error.Io }
+        let got = try { std.sys.Fs.read_at(fd, offset + at, n - at, mut dst)? } catch { e => fail io_to_err(e) }
         if got == 0 { fail Error.Truncated }
         if got > n - at || dst.len() - at != got { fail Error.Io }
     }
@@ -478,7 +504,7 @@ priv fn read_exact(fd: std.os.Fd, offset: u64, n: u64, mut dst: std.bytes.Bytes)
 /// per-call append probe.
 priv fn write_exact(fd: std.os.Fd, offset: u64, src: [u8]) needs { std.sys.Fs } fails { Error } {
     if offset > std.sys.MAX_FILE_LEN || src.len > std.sys.MAX_FILE_LEN - offset { fail Error.ResourceLimit }
-    let n = try { std.sys.write_at_non_append_fd(fd, offset, src)? } catch { e => fail Error.Io }
+    let n = try { std.sys.write_at_non_append_fd(fd, offset, src)? } catch { e => fail io_to_err(e) }
     if n != src.len { fail Error.Io }
 }
 
@@ -506,14 +532,19 @@ priv fn slot_len(slot: Option<FileRef>) -> u64 needs { std.sys.Fs } fails { Erro
         try std.sys.Fs.stat_fd(fd)
     }) {
         .Ok(s) => s
-        .Err(_) => fail Error.Io
+        .Err(e) => fail io_to_err(e)
     }
     if !(st.kind is .File) || st.file_id() != .Some(f.id) { fail Error.Io }
     st.len
 }
 
-priv fn check_name(path: str, f: FileRef) needs { std.sys.Fs } fails { Error } {
+priv fn check_name(path: str, f: FileRef, links: LinkPolicy) needs { std.sys.Fs } fails { Error } {
     if f.raw < 0 { fail Error.Io }
+    if links is .Single {
+        let st = guard_verify_slot(f.raw, path, .Single)?
+        if st.file_id() != .Some(f.id) { fail Error.Busy }
+        return
+    }
     let .Some(st) = regular_stat(path)? else { fail Error.Busy }
     if !has_file_identity(st) { fail Error.Io }
     if st.file_id() != .Some(f.id) { fail Error.Busy }
@@ -521,9 +552,9 @@ priv fn check_name(path: str, f: FileRef) needs { std.sys.Fs } fails { Error } {
 
 /// The one sidecar rule: a held slot still names its very file, and an empty
 /// slot still has no file behind its name. Anything else is another owner.
-priv fn check_slot(name: str, slot: Option<FileRef>) needs { std.sys.Fs } fails { Error } {
+priv fn check_slot(name: str, slot: Option<FileRef>, links: LinkPolicy) needs { std.sys.Fs } fails { Error } {
     match slot {
-        .Some(f) => check_name(name, f)?,
+        .Some(f) => check_name(name, f, links)?,
         .None => {
             if regular_stat(name)? is .Some { fail Error.Busy }
         }
@@ -540,9 +571,9 @@ priv fn check_lease(p: Pager) needs { std.sys.Fs } fails { Error } {
     if p.lease.guard is .Live { return pinned_files(p)? }
     if exclusive_wal(p) && p.files.wal is .Some { return pinned_files(p)? }
     if is_rollback_dynamic(p) && p.lease.guard is .Private | .Watch && p.main_lock is .None &&
-        !(p.phase is .Editing | .Armed) {
+        !(p.phase is .Editing | .Sealed | .Armed) {
         let .Some(main) = p.files.main else { fail Error.Io }
-        return check_name(p.files.path, main)?
+        return check_name(p.files.path, main, .AllowAliases)?
     }
     check_lease_names(p)?
 }
@@ -557,17 +588,17 @@ priv fn check_lease_names(p: Pager) needs { std.sys.Fs } fails { Error } {
             regular_stat(p.files.shm_name)? is .Some { fail Error.Busy }
         // Empty WAL/journal names sampled at acquisition stay those very files
         // and stay empty; a new or replaced name belongs to another creator.
-        check_slot(p.files.journal_name, p.files.journal)?
-        check_slot(p.files.wal_name, p.files.wal)?
+        check_slot(p.files.journal_name, p.files.journal, input_links(p.lease.access))?
+        check_slot(p.files.wal_name, p.files.wal, input_links(p.lease.access))?
         if slot_len(p.files.journal)? != 0 || slot_len(p.files.wal)? != 0 { fail Error.Busy }
         return
     }
     let .Some(main) = p.files.main else { fail Error.Io }
-    check_name(p.files.path, main)?
+    check_name(p.files.path, main, .AllowAliases)?
     if p.files.shm is .None && (p.lease.guard is .IdleLocked || p.lease.guard is .Live) { fail Error.Busy }
-    check_slot(p.files.shm_name, p.files.shm)?
-    check_slot(p.files.wal_name, p.files.wal)?
-    check_slot(p.files.journal_name, p.files.journal)?
+    check_slot(p.files.shm_name, p.files.shm, .Single)?
+    check_slot(p.files.wal_name, p.files.wal, input_links(p.lease.access))?
+    check_slot(p.files.journal_name, p.files.journal, input_links(p.lease.access))?
 }
 
 /// PRAGMA locking_mode=EXCLUSIVE on a WAL database: the lease holds every
@@ -602,11 +633,42 @@ priv fn pinned_rollback_read(p: Pager) -> bool {
     is_rollback_dynamic(p) && p.lease.guard is .Private && p.main_lock is .Shared
 }
 
+/// A prepared write can keep editing private pages through the locked
+/// main descriptor. We check all four names on lock acquisition (BEGIN
+/// IMMEDIATE or EXCLUSIVE), on upgrade, or at transaction entry when
+/// locking_mode=EXCLUSIVE retains the lock.
+/// verify_commit_names checks them again before any journal or main-file
+/// write. Never use this proof to open a sidecar or publish a transaction.
+priv fn pinned_rollback_edit(p: Pager) -> bool {
+    is_rollback_dynamic(p) && p.lease.guard is .Private && p.lease.access is .Exclusive &&
+        p.main_lock is .Exclusive && p.phase is .Editing && in_transaction(p) &&
+        p.snap.base is .Main && p.files.main is .Some(main) && main.raw >= 0 &&
+        p.files.journal is .None && p.files.wal is .None && p.files.shm is .None
+}
+
 /// Idle dynamic rollback lease whose main-file name proof runs immediately
 /// when the caller enters `ensure_fresh_session_in`.
 priv fn rollback_deferred_lease_check(p: Pager) -> bool {
     is_rollback_dynamic(p) && p.lease.guard is .Private &&
         p.main_lock is .None && !(p.phase is .Editing | .Armed)
+}
+
+/// A Windows WAL writer without a shared index holds the exclusive main
+/// lock until close. Skip the four path lookups at statement boundaries
+/// only: the lock permits renames, so physical reads, commits, checkpoints
+/// and sidecar changes keep their existing identity checks.
+priv fn windows_wal_statement_pinned(p: Pager) -> bool {
+    std.os.target() is .Windows && p.lease.scope is .Named && p.lease.access is .Exclusive &&
+        p.main_lock is .Exclusive && p.lease.guard is .Private | .Watch && p.snap.base is .Wal &&
+        p.files.shm is .None && p.files.main is .Some(main) && main.raw >= 0 &&
+        p.files.wal is .Some(wal) && wal.raw >= 0 && !(p.phase is .Poisoned)
+}
+
+/// A private main lock cannot pin a named WAL: after a rename, another
+/// owner can reuse its frames even while this writer is editing.
+@inline
+priv fn private_edit_pinned(p: Pager) -> bool {
+    p.lease.guard is .Private && (p.lease.scope is .PrivateVolume || !(p.snap.base is .Wal))
 }
 
 /// The lease a read proves at the API boundary and after unpinned fills.
@@ -924,7 +986,7 @@ priv fn open_base(mut p: Pager) needs { std.sys.Fs } fails { Error } {
             e => {
                 // A foreign index may race its writer; one this lease rebuilt
                 // from the log reports the log's own refusal.
-                if pin is .Some && !p.files.recovered && !(e is .Io) && !(e is .Unsupported) && !(e is .ResourceLimit) { fail Error.Busy }
+                if pin is .Some && !p.files.recovered && !(e is .Io | .Full | .Unsupported | .ResourceLimit) { fail Error.Busy }
                 fail e
             }
         }

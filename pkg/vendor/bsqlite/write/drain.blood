@@ -94,7 +94,7 @@ priv fn drain_row(mut s: Session, mut cells: Vec<OwnedVal>, width: u64) -> StepR
     let more = spool_take(mut s.pager.work, mut s.draining[0].rows, mut s.exec.row, MAX_BUFFERED_RECORD)?
     if !more {
         if s.draining[0].left != 0 { fail Error.Corrupt }
-        complete_change(mut s)?
+        complete_change(mut s, width)?
         return .Done
     }
     if s.draining[0].left == 0 { fail Error.Corrupt }
@@ -132,7 +132,7 @@ priv fn cancel_change(mut s: Session) needs { std.sys.Fs } fails { Error } {
 
 /// Consume the pending boundary before accepting it: a failed final sync
 /// is reported once and is never retried by reset or close.
-priv fn complete_change(mut s: Session) needs { std.sys.Fs } fails { Error } {
+priv fn complete_change(mut s: Session, width: u64) needs { std.sys.Fs } fails { Error } {
     let pending = DmlAttempt {
         changes: s.draining[0].changes,
         total_changes: s.draining[0].total_changes,
@@ -142,8 +142,11 @@ priv fn complete_change(mut s: Session) needs { std.sys.Fs } fails { Error } {
     let boundary = take_boundary(mut s)
     // accept_statement(.Automatic) calls verify_commit_names (check_lease for
     // exclusive_wal) first and cancels the boundary on error, so skip repeating it.
-    if !(s.pager.lease.scope is .PrivateVolume && !(s.pager.phase is .Poisoned)) &&
-        !(boundary is .Automatic && exclusive_wal(s.pager)) {
+    // A nested write without RETURNING only merges its private statement
+    // level into the transaction. Keep the check for parked results.
+    let private_edit = width == 0 && boundary is .Nested && pinned_rollback_edit(s.pager)
+    if !private_edit && !(s.pager.lease.scope is .PrivateVolume && !(s.pager.phase is .Poisoned)) &&
+        !(boundary is .Automatic && exclusive_wal(s.pager)) && !windows_wal_statement_pinned(s.pager) {
         let valid = try check_lease(s.pager)
         if valid is .Err(e) { cancel_statement(mut s, boundary)?; s.pager.sql.changes = 0; fail e }
     }

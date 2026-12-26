@@ -26,7 +26,6 @@ pub struct Handshake {
 pub struct Stream {
     priv wire: Wire,
     priv session: tls.Session,
-    priv peer_closed: bool,
     /// Negotiated protocol for the lifetime of this stream; absent if ALPN was omitted.
     priv alpn: Option<str> = .None,
 }
@@ -71,9 +70,16 @@ pub fn Handshake.server_manual(server: tls.TlsServer, move fd: std.os.Fd, seed: 
     Handshake { role: Role.Server { hs: server.handshake(seed) }, wire: Wire.new(move fd), deadline_ms: .None }
 }
 
+/// One-shot constructor consuming `cfg`. Use `from_client_manual` to reuse a `tls.Client`.
 /// The timestamp is for certificate validation, independent of the caller's deadline.
-pub fn Handshake.client_manual(cfg: tls.ClientConfig, move fd: std.os.Fd, seed: [u8; 32], now: std.time.Timestamp) -> Handshake {
-    Handshake { role: Role.Client { hs: tls.TlsHandshake.client(cfg, seed, now) }, wire: Wire.new(move fd), deadline_ms: .None }
+pub fn Handshake.client_manual(move cfg: tls.ClientConfig, move fd: std.os.Fd, seed: [u8; 32], now: std.time.Timestamp) -> Handshake {
+    Handshake { role: Role.Client { hs: tls.TlsHandshake.client(move cfg, seed, now) }, wire: Wire.new(move fd), deadline_ms: .None }
+}
+
+/// Borrows a reusable client configuration, sharing its trust store with the new handshake.
+/// The caller keeps the client and can start more handshakes before or after closing this one.
+pub fn Handshake.from_client_manual(client: tls.Client, move fd: std.os.Fd, seed: [u8; 32], now: std.time.Timestamp) -> Handshake {
+    Handshake { role: Role.Client { hs: client.handshake(seed, now) }, wire: Wire.new(move fd), deadline_ms: .None }
 }
 
 pub fn Handshake.server(server: tls.TlsServer, move fd: std.os.Fd, seed: [u8; 32], now_ms: u64, timeout_ms: u64) -> Handshake {
@@ -82,8 +88,16 @@ pub fn Handshake.server(server: tls.TlsServer, move fd: std.os.Fd, seed: [u8; 32
     hs
 }
 
-pub fn Handshake.client(cfg: tls.ClientConfig, move fd: std.os.Fd, seed: [u8; 32], now: std.time.Timestamp, now_ms: u64, timeout_ms: u64) -> Handshake {
-    let hs = Handshake.client_manual(cfg, move fd, seed, now)
+/// One-shot constructor consuming `cfg`. Use `from_client` to reuse a `tls.Client`.
+pub fn Handshake.client(move cfg: tls.ClientConfig, move fd: std.os.Fd, seed: [u8; 32], now: std.time.Timestamp, now_ms: u64, timeout_ms: u64) -> Handshake {
+    let hs = Handshake.client_manual(move cfg, move fd, seed, now)
+    hs.deadline_ms = .Some(deadline_at(now_ms, timeout_ms))
+    hs
+}
+
+/// Deadline-enforcing counterpart to `from_client_manual`; borrows rather than consumes `client`.
+pub fn Handshake.from_client(client: tls.Client, move fd: std.os.Fd, seed: [u8; 32], now: std.time.Timestamp, now_ms: u64, timeout_ms: u64) -> Handshake {
+    let hs = Handshake.from_client_manual(client, move fd, seed, now)
     hs.deadline_ms = .Some(deadline_at(now_ms, timeout_ms))
     hs
 }
@@ -101,9 +115,12 @@ pub fn Handshake.pending_write(h: Handshake) -> u64 { h.wire.pending_write() }
 /// Number of unread ciphertext bytes buffered for this handshake.
 pub fn Handshake.buffered_read(h: Handshake) -> u64 { h.wire.buffered_read() }
 
-/// Wraps an already-established TLS session and its buffered socket.
+/// Wraps an already-established TLS session and its buffered socket. The stream inherits
+/// `is_alive()` and `peer_closed()` from `session`; when `session.peer_closed()` is already true,
+/// any trailing buffered receive bytes are discarded (RFC 8446 §6.1).
 pub fn Stream.from_session(move wire: Wire, move session: tls.Session, alpn: Option<str>) -> Stream {
-    Stream { wire, session, peer_closed: false, alpn: alpn.clone() }
+    if session.peer_closed() { wire.clear_read() }
+    Stream { wire, session, alpn: alpn.clone() }
 }
 
 /// Negotiated ALPN protocol for the lifetime of this stream, or `None` if omitted.
@@ -113,7 +130,7 @@ pub fn Stream.alpn(s: Stream) -> Option<str> { s.alpn.clone() }
 pub fn Stream.is_alive(s: Stream) -> bool { s.session.is_alive() }
 
 /// True once the peer's `close_notify` alert has been received.
-pub fn Stream.peer_closed(s: Stream) -> bool { s.peer_closed }
+pub fn Stream.peer_closed(s: Stream) -> bool { s.session.peer_closed() }
 
 /// True while ciphertext remains to flush, even after a write accepted all plaintext.
 pub fn Stream.wants_write(s: Stream) -> bool from { s } { s.wire.wants_write() }
@@ -227,6 +244,17 @@ priv fn fail_stream(mut s: Stream) {
     clear_wire(mut s.wire)
 }
 
+/// Discards any bytes received after a closure alert (RFC 8446 §6.1) and drains queued outbound
+/// ciphertext so a send failure fails the stream closed instead of hiding behind `Flow.Ended`.
+priv fn Stream.finish_peer_closed(move s: Stream) -> (Stream, Flow) needs { std.sys.Net } {
+    s.wire.clear_read()
+    if s.wire.drain() is .Err(error) {
+        fail_stream(mut s)
+        return (s, .Failed(error))
+    }
+    (s, .Ended)
+}
+
 /// Opens records until one yields application data, the peer closes, or the socket has nothing
 /// more to give. At most one non-empty application-data record is delivered per call: records
 /// already buffered behind it stay in `rx` for the next call. Partial records read on until the
@@ -267,7 +295,7 @@ priv fn stream_read(move s: Stream, mut plain: std.bytes.Bytes, allow_recv: bool
         return (s, Flow.Failed { error: tls.Error.Protocol { rule: tls.Rule.SeqOverflow, at: tls.Phase.Connected } })
     }
     loop (cur: Stream = s) {
-        if cur.peer_closed { return (cur, Flow.Ended) }
+        if cur.session.peer_closed() { return cur.finish_peer_closed() }
         if cur.wire.drain() is .Err(error) {
             fail_stream(mut cur)
             return (cur, Flow.Failed(error))
@@ -307,17 +335,7 @@ priv fn stream_read(move s: Stream, mut plain: std.bytes.Bytes, allow_recv: bool
             tls.Opened.Data => {
                 if plain.len() > mark { return (cur, Flow.Moved { n: plain.len() - mark }) }
             }
-            tls.Opened.PeerClosed => {
-                cur.peer_closed = true
-                // RFC 8446 §6.1: any data received after a closure alert MUST be ignored. Drop
-                // coalesced trailing bytes and partial records so no later receive can open them.
-                cur.wire.rx.clear()
-                if cur.wire.drain() is .Err(error) {
-                    fail_stream(mut cur)
-                    return (cur, Flow.Failed(error))
-                }
-                return (cur, Flow.Ended)
-            }
+            .PeerClosed => return cur.finish_peer_closed(),
             // Nothing to hand back: an absorbed record or a record still arriving. Read on; the
             // next pass drains queued ciphertext, flushes, or blocks on the socket.
             tls.Opened.Handled | tls.Opened.NeedMore => (),

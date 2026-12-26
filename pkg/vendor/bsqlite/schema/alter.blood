@@ -25,7 +25,7 @@ priv struct DefinitionSites {
 priv struct AlterRule {
     priv table: TableId, priv dependencies: bool = false, priv rejected: bool = false,
     priv label: Option<str> = .None, priv renamed: bool = false, priv reference_default: bool = false,
-    priv clock_default: bool = false, priv stored_added: bool = false,
+    priv non_constant_default: bool = false, priv stored_added: bool = false,
     priv rename_from: str = "", priv rename_to: str = "", priv drop_column: bool = false,
 }
 
@@ -195,14 +195,20 @@ priv fn add_definition(t: Table, sites: DefinitionSites, text: str, mut rule: Al
     let keys: Vec<KeyDef> = []
     let checks: Vec<str> = []
     let discard = DefinitionSites {}
-    ddl_column(text, 0, text.len, n, mut cols, mut keys, mut checks, mut discard)?
+    ddl_column(text, 0, text.len(), n, .Strict, mut cols, mut keys, mut checks, mut discard)?
     if keys.len() != 0 { fail Error.Sql { at: keys[0].at } }
     if shadows_rowid(t, cols[0].name) || t.col_index(cols[0].name) is .Some { fail Error.Sql { at: end } }
     let desc = false
-    let .Some(added) = parse_column_def(text, 0, text.len, mut desc) else { fail Error.Sql { at: end } }
+    let .Some(added) = parse_column_def(text, 0, text.len(), mut desc) else { fail Error.Sql { at: end } }
     rule.reference_default = discard.references.len() != 0 && !(added.dflt is .Null | .None)
-    rule.clock_default = added.dflt is .CurrentDate | .CurrentTime | .CurrentTimestamp
+    rule.non_constant_default = dflt_is_dynamic(added.dflt)
     rule.stored_added = added.generated && !added.generated_virtual
+    if added.dflt is .Expr(expr) {
+        let q = bind_default_expr(expr)?
+        q.dup_coll_exprs = []
+        let retained: u64 = 0
+        ss_charge_default_expr(q, mut retained)?
+    }
     if cols[0].not_null && (added.dflt is .Null | .None) {
         rule.label = .Some("sqlite_fail('Cannot add a NOT NULL column with default value NULL', 1)")
         rewrite = .Validate(rule.table)
@@ -211,7 +217,7 @@ priv fn add_definition(t: Table, sites: DefinitionSites, text: str, mut rule: Al
         rule.rejected = true
         return next
     }
-    let def = write_table_with_key(next, hash_key)?
+    let def = write_table_with_key_mode(next, hash_key, .DeferUnsupported)?
     if def.table.cols.len() != n + 1 { fail Error.Sql { at: end } }
     if checks.len() > 0 || def.strict.len() > 0 { rewrite = .Validate(rule.table) }
     next
@@ -235,7 +241,7 @@ priv fn add_check(t: Table, sites: DefinitionSites, text: str, mut rule: AlterRu
     let retained = 0u64
     let _ = ss_check_exprs(t, checks.view_of(), mut retained)?
     let next = sql_splice(t.sql, sites.close, sites.close, ", $text")?
-    let _ = write_table_with_key(next, hash_key)?
+    let _ = write_table_with_key_mode(next, hash_key, .DeferUnsupported)?
     next
 }
 
@@ -268,7 +274,7 @@ priv fn plan_alter(cat: Catalog, rows: [SchemaLine], sql: str) -> SchemaDelta fa
     if op is .RenameTable(next) { return plan_rename(cat, rows, table, .Object, next, true)? }
     if op is .RenameColumn(col, next) { return plan_rename(cat, rows, table, .Column(col), next, quoted)? }
     let sites = DefinitionSites { collect: true }
-    let _ = table_definition_with_key(t.sql, mut sites, cat.schema.hash_key)?
+    let _ = table_definition_with_key_mode(t.sql, mut sites, cat.schema.hash_key, .DeferUnsupported)?
     let rule = AlterRule { table }
     let rewrite: RowRewrite = .Metadata
     let changed = match op {

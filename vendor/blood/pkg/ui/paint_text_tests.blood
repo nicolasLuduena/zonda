@@ -191,3 +191,482 @@ test "View.paint_text handles 1000 dense runs with 1 retained node and memo repl
     wl.trim()
     assert wl.sidecars.paint_texts == 0u64
 }
+
+
+priv fn scale_draw(_s: EmptyApp, mut v: ui.View<u64>) {
+    let st = v.style(ui.Style { scale: 0.5, anchor_x: 0.0, anchor_y: 0.0 })
+    v.stack("g", ui.Box { style: st, w: .Fixed { pt: 200.0 }, h: .Fixed { pt: 100.0 } }, |mut v| {
+        let _ = v.paint_text("a", ui.PaintText { at: ui.Rect.new(4.0, 2.0, 80.0, 20.0), color: white(), font: mono14(), scale: 0.5 })
+    })
+}
+
+test "a scaled paint mark composes with its group without changing raster size" {
+    let w = ui.Scene.open<u64>(16, 200.0, 100.0)
+    let fb = step_encode(mut w, scale_draw)
+    assert fb.runs.len() == 1
+    let run = fb.runs[0]
+    assert run.size_milli == 224
+    assert std.simd.f32x4.to_array(run.clip)[2] == 0.25
+    let rect = std.simd.f32x4.to_array(run.rect)
+    assert rect[0] == 12.0 && rect[1] == 3.5 && rect[2] == 20.0 && rect[3] == 5.0
+}
+
+namespace ui
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_paint_text_helpers_zero_alloc(mut builder: View<u64>) {
+    assert pin_code(.Start) == 0
+    assert pin_code(.Center) == 1
+    assert pin_code(.End) == 2
+
+    assert pin_from_code(0) is .Start
+    assert pin_from_code(1) is .Center
+    assert pin_from_code(2) is .End
+    assert pin_from_code(3) is .Start
+    assert pin_from_code(std.u8.MAX) is .Start
+
+    assert text_align_code(.Left) == 0
+    assert text_align_code(.Center) == 1
+    assert text_align_code(.Right) == 2
+
+    // Exercise file-local PaintText.valid transitively through its sole caller View.paint_text.
+    builder.begin()
+    builder.stack("group", Box {}) { mut stack_view =>
+        assert stack_view.paint_group() == .Some(0)
+        let start_generation = stack_view.edit_gen
+        let base_font = ui.paint_text_tests.mono14()
+        let base_color = ui.paint_text_tests.white()
+        let valid_mark = PaintText {
+            at: Rect.new(4.0, 2.0, 80.0, 18.0)
+            color: base_color
+            font: base_font
+            scale: 0.5
+            shift_x: -1.5
+            shift_y: -2.5
+            fade_y: 2.0
+        }
+        let over_half = PAINT_HALF_MAX + 1.0
+        let first_text = "ok"
+        let second_text = "hi"
+
+        let bad_bounds = [
+            Rect.new(std.f32.NAN, 0.0, 10.0, 10.0),
+            Rect.new(0.0, std.f32.INFINITY, 10.0, 10.0),
+            Rect.new(0.0, 0.0, -1.0, 10.0),
+            Rect.new(0.0, 0.0, 10.0, -1.0),
+            // Finite origin and extent whose right/bottom edge overflows f32 to infinity.
+            Rect.new(3.0e38, 0.0, 1.0e38, 10.0),
+            Rect.new(0.0, 3.0e38, 10.0, 1.0e38),
+        ]
+        for bounds in bad_bounds {
+            assert !stack_view.paint_text(first_text, PaintText { at: bounds, ..valid_mark })
+        }
+
+        let bad_colors = [
+            Color { a: -0.1, ..base_color },
+            Color { a: 1.5, ..base_color },
+            Color { a: std.f32.NAN, ..base_color },
+            Color { r: over_half, ..base_color },
+            Color { g: -over_half, ..base_color },
+            Color { b: std.f32.NAN, ..base_color },
+        ]
+        for color in bad_colors {
+            assert !stack_view.paint_text(first_text, PaintText { color, ..valid_mark })
+        }
+
+        let bad_non_negative = [std.f32.NAN, std.f32.INFINITY, -0.5]
+        for value in bad_non_negative {
+            assert !stack_view.paint_text(first_text, PaintText { scale: value, ..valid_mark })
+            let bad_size = Font { size_pt: value, ..base_font }
+            assert !stack_view.paint_text(first_text, PaintText { font: bad_size, ..valid_mark })
+            let bad_scale = Font { scale: value, ..base_font }
+            assert !stack_view.paint_text(first_text, PaintText { font: bad_scale, ..valid_mark })
+            assert !stack_view.paint_text(first_text, PaintText { fade_y: value, ..valid_mark })
+        }
+        let bad_shifts = [std.f32.NAN, std.f32.INFINITY, -std.f32.INFINITY]
+        for shift in bad_shifts {
+            assert !stack_view.paint_text(first_text, PaintText { shift_x: shift, ..valid_mark })
+            assert !stack_view.paint_text(first_text, PaintText { shift_y: shift, ..valid_mark })
+        }
+        assert stack_view.edit_gen == start_generation
+        assert stack_view.decl.paint_texts.is_empty()
+
+        assert stack_view.paint_text(first_text, valid_mark)
+        let zero_mark = PaintText {
+            at: Rect.zero()
+            color: Color.clear()
+            font: Font { scale: 0.0, size_pt: 0.0 }
+            scale: 0.0
+        }
+        assert stack_view.paint_text("", zero_mark)
+        // Font.effective_pt clamps through nonneg_f32 into [0, 13 * MAX_LAYOUT_F32], so the
+        // defensive finite/non-negative pt guards in PaintText.valid cannot return false.
+        let clamped_mark = PaintText {
+            font: Font { scale: std.f32.MAX, size_pt: 0.0 }
+            ..valid_mark
+        }
+        assert stack_view.paint_text(second_text, clamped_mark)
+        assert stack_view.edit_gen == start_generation + 3
+        assert stack_view.decl.paint_texts.len() == 2
+        assert stack_view.decl.bytes.len() == first_text.len() + second_text.len()
+        assert stack_view.decl.paint_texts[0].byte_off == 0
+        assert stack_view.decl.paint_texts[0].byte_len == first_text.len().to_u32()
+        assert stack_view.decl.paint_texts[0].size_pt == 14.0
+        assert stack_view.decl.paint_texts[1].byte_off == first_text.len().to_u32()
+        assert stack_view.decl.paint_texts[1].byte_len == second_text.len().to_u32()
+        assert stack_view.decl.paint_texts[1].size_pt == 13.0 * MAX_LAYOUT_F32
+    }
+    builder.finish_build()
+}
+
+test "paint text helpers and validation perform zero heap allocations" {
+    let builder = View.new<u64>(4, 200.0, 100.0)
+    // Decl.new allocates 256 bytes for decl.bytes, while paint_texts starts at zero capacity.
+    builder.decl.paint_texts.reserve(2)
+    exercise_paint_text_helpers_zero_alloc(mut builder)
+}
+
+// Same-file bridges because ui.text_align_code and ui.pin_code are priv to namespace ui.
+priv fn paint_text_probe_align_code(align: TextAlign) -> u8 { text_align_code(align) }
+priv fn paint_text_probe_pin_code(pin: Pin) -> u8 { pin_code(pin) }
+
+namespace ui.engine
+
+priv const PAINT_TEXT_PROBE_SAMPLE: str = "hello"
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_emit_paint_texts_zero_alloc(
+    decl: Decl,
+    mut shown: Shown,
+    node_zero_end: u64,
+    tabular_style: u32,
+    mut frame: FrameBuffers,
+) {
+    let bands = DrawBands {}
+    let total = decl.paint_texts.len()
+    let sample_len = PAINT_TEXT_PROBE_SAMPLE.len().to_u32()
+
+    // Empty-range returns at the end of the slice and on node-index mismatch.
+    assert emit_paint_texts_at(decl, shown, .Dark, 0, total, mut bands, mut frame) == total
+    assert emit_paint_texts_at(decl, shown, .Dark, 1, 0, mut bands, mut frame) == 0
+    let mismatch_end = emit_paint_texts_at(
+        decl, shown, .Dark, 0, node_zero_end, mut bands, mut frame,
+    )
+    assert mismatch_end == node_zero_end
+    assert frame.runs.is_empty()
+    assert frame.glyph_layers == 0
+
+    // Node-level extent, alpha, and paint_bounds_ok guards skip the whole batch cleanly.
+    let saved_box = shown.presented[0]
+    let bad_boxes = [
+        ui.Rect { w: 0.0, ..saved_box },
+        ui.Rect { h: 0.0, ..saved_box },
+        // Positive extents pass the first guard and hit paint_bounds_ok(box).
+        ui.Rect { x: std.f32.NAN, ..saved_box },
+        ui.Rect { x: 3.0e38, w: 1.0e38, ..saved_box },
+    ]
+    for candidate in bad_boxes {
+        shown.presented[0] = candidate
+        let skipped = emit_paint_texts_at(decl, shown, .Dark, 0, 0, mut bands, mut frame)
+        assert skipped == node_zero_end
+    }
+    shown.presented[0] = saved_box
+
+    let saved_alpha = shown.alpha[0]
+    let bad_alphas: [f32; 3] = [0.0, 1.5, std.f32.NAN]
+    for alpha in bad_alphas {
+        shown.alpha[0] = alpha
+        let skipped = emit_paint_texts_at(decl, shown, .Dark, 0, 0, mut bands, mut frame)
+        assert skipped == node_zero_end
+    }
+    shown.alpha[0] = saved_alpha
+    assert frame.runs.is_empty()
+    assert frame.glyph_layers == 0
+    assert bands.base.count == 0
+
+    // Node 0: base layer, dark backdrop, rounded clip_children, 7 skipped marks + 2 emitted runs.
+    let after_base = emit_paint_texts_at(decl, shown, .Dark, 0, 0, mut bands, mut frame)
+    assert after_base == node_zero_end
+    assert frame.glyph_layers == 1
+    assert frame.runs.len() == 2
+    assert frame.clips.len() == 1
+    assert bands.base.count == 2
+
+    let inner_clip_rect = std.simd.f32x4.to_array(frame.clips[0].rect)
+    assert inner_clip_rect[0] == 12.0
+    assert inner_clip_rect[1] == 22.0
+    assert inner_clip_rect[2] == 196.0
+    assert inner_clip_rect[3] == 76.0
+    let inner_clip_radii = std.simd.f32x4.to_array(frame.clips[0].radii)
+    assert inner_clip_radii[0] == 4.0
+    assert inner_clip_radii[1] == 4.0
+    assert inner_clip_radii[2] == 4.0
+    assert inner_clip_radii[3] == 4.0
+
+    let first_run = frame.runs[0]
+    let first_rect = std.simd.f32x4.to_array(first_run.rect)
+    assert first_rect[0] == 18.0
+    assert first_rect[1] == 32.0
+    assert first_rect[2] == 40.0
+    assert first_rect[3] == 16.0
+    let first_clip = std.simd.f32x4.to_array(first_run.clip)
+    assert first_clip[0].to_bits() == 0
+    assert first_clip[1] == 0.0
+    assert first_clip[2] == 0.0
+    assert first_clip[3] == 0.0
+    assert first_run.byte_off == 0
+    assert first_run.byte_len == sample_len
+    assert first_run.size_milli == 208
+    assert first_run.face == ui.FACE_MONO
+    let expected_first_align =
+        ui.paint_text_probe_align_code(.Center) | RUN_TRIM_CAP | RUN_ON_DARK | RUN_CLIP_INDEX
+    assert first_run.align == expected_first_align
+    assert first_run.rgba[0] == 240
+    assert first_run.rgba[1] == 200
+    assert first_run.rgba[2] == 160
+    assert first_run.rgba[3] == 128
+    let first_shift = std.simd.f32x2.to_array(first_run.shift)
+    assert first_shift[0] == 2.0
+    assert first_shift[1] == 0.0
+    assert first_run.loose == 0.0
+    assert first_run.fade_y == 3.0
+
+    let second_run = frame.runs[1]
+    let second_rect = std.simd.f32x4.to_array(second_run.rect)
+    assert second_rect[0] == 100.0
+    assert second_rect[1] == 79.0
+    assert second_rect[2] == 20.0
+    assert second_rect[3] == 10.0
+    let second_clip = std.simd.f32x4.to_array(second_run.clip)
+    assert second_clip[0].to_bits() == 0
+    assert second_clip[1].to_bits() == tabular_style
+    assert second_clip[2] == 0.5
+    assert second_clip[3] == 0.0
+    assert second_run.byte_off == 1
+    assert second_run.byte_len == sample_len - 1
+    assert second_run.size_milli == 208
+    assert second_run.face == ui.FACE_MONO
+    let expected_second_align =
+        ui.paint_text_probe_align_code(.Right) | RUN_ON_DARK | RUN_CLIP_INDEX | RUN_BANDED
+    assert second_run.align == expected_second_align
+    assert second_run.rgba[0] == 240
+    assert second_run.rgba[1] == 200
+    assert second_run.rgba[2] == 160
+    assert second_run.rgba[3] == 128
+    let second_shift = std.simd.f32x2.to_array(second_run.shift)
+    assert second_shift[0] == 0.0
+    assert second_shift[1] == -4.0
+    assert second_run.loose == 1.0
+    assert second_run.fade_y == 0.0
+
+    // Advance the overlay band to 1 with an empty box list so band_current is distinguishable.
+    let overlay_box = shown.presented[1]
+    let overlay_clip = shown.clip[1]
+    assert band_place_rect(mut bands, true, RANK_GLYPH, overlay_box, overlay_clip) == 0
+    assert band_place_rect(mut bands, true, RANK_QUAD, overlay_box, overlay_clip) == 1
+    assert bands.ov.count == 0
+
+    // Node 1: overlay, light backdrop, unclipped children, non-uniform scale (0.5, 2.0).
+    let after_overlay = emit_paint_texts_at(
+        decl, shown, .Light, 1, after_base, mut bands, mut frame,
+    )
+    assert after_overlay == total
+    assert frame.glyph_layers == 3
+    assert frame.runs.len() == 5
+    assert frame.clips.len() == 2
+    // Zero-width and zero-height marks take band_current; only the positive mark records a box.
+    assert bands.ov.count == 1
+
+    let outer_clip_rect = std.simd.f32x4.to_array(frame.clips[1].rect)
+    assert outer_clip_rect[0] == overlay_clip.x
+    assert outer_clip_rect[1] == overlay_clip.y
+    assert outer_clip_rect[2] == overlay_clip.w
+    assert outer_clip_rect[3] == overlay_clip.h
+    let outer_clip_radii = std.simd.f32x4.to_array(frame.clips[1].radii)
+    assert outer_clip_radii[0] == 0.0
+    assert outer_clip_radii[1] == 0.0
+    assert outer_clip_radii[2] == 0.0
+    assert outer_clip_radii[3] == 0.0
+
+    let overlay_bit: u8 = 128
+    let expected_overlay_align = RUN_ON_LIGHT | overlay_bit | RUN_CLIP_INDEX | RUN_BANDED
+
+    let zero_width_run = frame.runs[2]
+    let zero_width_rect = std.simd.f32x4.to_array(zero_width_run.rect)
+    assert zero_width_rect[0] == 4.0
+    assert zero_width_rect[1] == 8.0
+    assert zero_width_rect[2] == 0.0
+    assert zero_width_rect[3] == 20.0
+    let zero_width_clip = std.simd.f32x4.to_array(zero_width_run.clip)
+    assert zero_width_clip[0].to_bits() == 1
+    assert zero_width_clip[1].to_bits() == 1
+    assert zero_width_clip[2] == 0.5
+    assert zero_width_clip[3] == 2.0
+    assert zero_width_run.align == expected_overlay_align
+
+    let zero_height_run = frame.runs[3]
+    let zero_height_rect = std.simd.f32x4.to_array(zero_height_run.rect)
+    assert zero_height_rect[0] == 4.0
+    assert zero_height_rect[1] == 8.0
+    assert zero_height_rect[2] == 10.0
+    assert zero_height_rect[3] == 0.0
+    let zero_height_clip = std.simd.f32x4.to_array(zero_height_run.clip)
+    assert zero_height_clip[0].to_bits() == 1
+    assert zero_height_clip[1].to_bits() == 1
+    assert zero_height_clip[2] == 0.5
+    assert zero_height_clip[3] == 2.0
+    assert zero_height_run.align == expected_overlay_align
+
+    let overlay_run = frame.runs[4]
+    let overlay_rect = std.simd.f32x4.to_array(overlay_run.rect)
+    assert overlay_rect[0] == 78.0
+    assert overlay_rect[1] == 34.0
+    assert overlay_rect[2] == 20.0
+    assert overlay_rect[3] == 20.0
+    let overlay_run_clip = std.simd.f32x4.to_array(overlay_run.clip)
+    assert overlay_run_clip[0].to_bits() == 1
+    assert overlay_run_clip[1].to_bits() == 1
+    assert overlay_run_clip[2] == 0.5
+    assert overlay_run_clip[3] == 2.0
+    assert overlay_run.byte_off == 0
+    assert overlay_run.byte_len == sample_len
+    assert overlay_run.size_milli == 208
+    assert overlay_run.face == ui.FACE_REGULAR
+    assert overlay_run.align == expected_overlay_align
+    assert overlay_run.rgba[0] == 10
+    assert overlay_run.rgba[1] == 20
+    assert overlay_run.rgba[2] == 30
+    assert overlay_run.rgba[3] == 255
+    let overlay_shift = std.simd.f32x2.to_array(overlay_run.shift)
+    assert overlay_shift[0] == 0.0
+    assert overlay_shift[1] == 0.0
+    assert overlay_run.loose == 1.0
+    assert overlay_run.fade_y == 4.0
+}
+
+test "emit_paint_texts_at performs zero heap allocations" {
+    let decl = Decl.new(2)
+    let shown = Shown.new(2)
+    let viewport_clip = ui.Rect.new(0.0, 0.0, 300.0, 200.0)
+    let zero_radii: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let base_id = ui.key("base")
+    let overlay_id = ui.key("overlay")
+    let black = ui.paint_text_tests.black()
+    let white = ui.paint_text_tests.white()
+
+    decl.id.push(base_id)
+    decl.parent.push(ui.NO_NODE)
+    shown.id.push(base_id)
+    shown.kind.push(.Stack)
+    shown.presented.push(ui.Rect.new(10.0, 20.0, 200.0, 80.0))
+    shown.scales.push(1.0)
+    shown.scales_y.push(1.0)
+    shown.clip.push(viewport_clip)
+    shown.clip_radii.push(zero_radii)
+    shown.alpha.push(0.5)
+    shown.state.push(0)
+    shown.style.push(ui.Style {
+        bg: .Some(black)
+        clip_children: true
+        radius: 6.0
+        border_w: 2.0
+    })
+
+    decl.id.push(overlay_id)
+    decl.parent.push(ui.NO_NODE)
+    shown.id.push(overlay_id)
+    shown.kind.push(.Stack)
+    shown.presented.push(ui.Rect.new(0.0, 0.0, 100.0, 80.0))
+    shown.scales.push(0.5)
+    shown.scales_y.push(2.0)
+    shown.clip.push(viewport_clip)
+    shown.clip_radii.push(zero_radii)
+    shown.alpha.push(1.0)
+    shown.state.push(0)
+    shown.style.push(ui.Style { bg: .Some(white), overlay: true })
+
+    std.buf.push_str(mut decl.bytes.items, PAINT_TEXT_PROBE_SAMPLE)
+    let sample_len = PAINT_TEXT_PROBE_SAMPLE.len().to_u32()
+    let tabular_style = ui.Font { tabular_digits: true }.run_style()
+    let pin_center = ui.paint_text_probe_pin_code(.Center)
+    let pin_end = ui.paint_text_probe_pin_code(.End)
+
+    let base_mark = PaintTextAt {
+        node: 0
+        byte_off: 0
+        byte_len: sample_len
+        x: 8.0
+        y: 12.0
+        w: 40.0
+        h: 16.0
+        shift_x: 2.0
+        shift_y: 0.0
+        fade_y: 3.0
+        scale: 1.0
+        size_pt: 13.0
+        run_style: 0
+        color_a: 1.0
+        ink_lin: 1.0
+        rgb: [240, 200, 160]
+        face: ui.FACE_MONO
+        align: ui.paint_text_probe_align_code(.Center)
+        flags: PT_FLAG_TRIM_CAP
+    }
+    // Seven per-mark skip guards: empty len, off > len, len > rem, zero alpha_u8,
+    // overflowing run_tr, overflowing shifted_tr, and outside run_clip + pad.
+    decl.paint_texts.push(PaintTextAt { byte_len: 0, ..base_mark })
+    decl.paint_texts.push(PaintTextAt { byte_off: sample_len + 1, byte_len: 1, ..base_mark })
+    decl.paint_texts.push(PaintTextAt { byte_off: sample_len - 1, byte_len: 2, ..base_mark })
+    decl.paint_texts.push(PaintTextAt { color_a: 0.001, ..base_mark })
+    decl.paint_texts.push(PaintTextAt { x: 3.0e38, w: 1.0e38, ..base_mark })
+    decl.paint_texts.push(PaintTextAt { x: 0.0, w: 1.0e38, shift_x: 3.0e38, ..base_mark })
+    decl.paint_texts.push(PaintTextAt { x: 500.0, ..base_mark })
+    decl.paint_texts.push(base_mark)
+    // Equal ink_lin and bg_lin (0.0) picks RUN_ON_DARK; high align bits are masked off by & 3.
+    decl.paint_texts.push(PaintTextAt {
+        byte_off: 1
+        byte_len: sample_len - 1
+        x: 0.0
+        y: -6.0
+        h: 20.0
+        shift_x: 0.0
+        shift_y: -4.0
+        fade_y: 0.0
+        scale: 0.5
+        run_style: tabular_style
+        ink_lin: 0.0
+        align: ui.paint_text_probe_align_code(.Right) | RUN_TRIM_CAP
+        flags: pin_center | (pin_end << 2)
+        ..base_mark
+    })
+    let node_zero_end = decl.paint_texts.len()
+
+    let overlay_mark = PaintTextAt {
+        node: 1
+        y: 4.0
+        w: 0.0
+        h: 10.0
+        shift_x: 0.0
+        fade_y: 0.0
+        ink_lin: 0.0
+        rgb: [10, 20, 30]
+        face: ui.FACE_REGULAR
+        align: 0
+        flags: 0
+        ..base_mark
+    }
+    decl.paint_texts.push(overlay_mark)
+    decl.paint_texts.push(PaintTextAt { w: 20.0, h: 0.0, ..overlay_mark })
+    decl.paint_texts.push(PaintTextAt {
+        x: -4.0
+        y: 2.0
+        w: 40.0
+        fade_y: 2.0
+        flags: pin_end | (pin_center << 2)
+        ..overlay_mark
+    })
+
+    let frame = FrameBuffers.new()
+    frame.ensure_for(decl, shown)
+    exercise_emit_paint_texts_zero_alloc(decl, mut shown, node_zero_end, tabular_style, mut frame)
+}
