@@ -2,11 +2,29 @@
 namespace zonda_ui.panels.chat
 
 priv fn tap(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, key: str) fails { probe.Refused } { s.play("[{\"key\": \"$key\"}]")? }
-priv fn point(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, key: str) fails { probe.Refused } { s.play("[{\"type\": \"move\", \"key\": \"$key\"}]")? }
+priv fn point(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, key: str) fails { probe.Refused } { s.play("[{\"type\": \"move\", \"key\": \"$key\"}]")?; look(mut s) }
 priv fn strike(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, name: str, mods: str = "") fails { probe.Refused } { s.play("[{\"type\": \"key\", \"name\": \"$name\"$mods}]")? }
 priv fn write_in(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, text: str) fails { probe.Refused } { s.play("[{\"type\": \"type\", \"text\": ${zonda_ui.json_text(text)}, \"every\": 0.01}]")? }
 
 priv fn redrawn(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) { s.scene.invalidate(); s.pass(0.1) }
+
+/// Some frames as `main.show` makes them, which knows what is pointed at and scrolls the conversation.
+priv fn look(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) {
+    for _ in 0u64..4 {
+        let _ = s.app.note_scene(on_screen(s, s.scene.hovered()), on_screen(s, s.scene.focused()))
+        redrawn(mut s)
+        let _ = s.app.follow_chat(mut s.scene)
+    }
+    redrawn(mut s)
+}
+priv fn on_screen(s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, id: ui.Id) -> ui.Id { if s.scene.rect_of(id) is .Some(_) { id } else { ui.Id.none() } }
+
+/// Whether all of it can be seen in what scrolls in the right pane.
+priv fn is_seen(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, key: str) -> bool {
+    let t = s.tree()
+    t.find(key) is .Some(one) && t.find("slot-chat-content") is .Some(room) && one.rect[1] >= room.rect[1] - 1.0 && one.rect[1] + one.rect[3] <= room.rect[1] + room.rect[3] + 1.0
+}
+
 priv fn has(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, key: str) -> bool { s.tree().find(key) is .Some(_) }
 
 /// What the chat hears, as the shell passes it on, and what it asks for then.
@@ -44,28 +62,27 @@ priv fn three() -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails { zonda.i18n.
     let open = make_thread("chat-aaa", [make_turn("turn-1", 1u64, "Make a poster", "Done.", .Completed)])
     open.title = .Some("Poster for spring")
     s.app.panels.chat.pane.select_loaded_thread(move open)
-    s.app.panels.chat.tick_clock(seconds_of("2026-12-16T12:00:00Z") ?? 0)
+    s.app.desk.now_s = zonda_ui.seconds_of("2026-12-16T12:00:00Z") ?? 0
     redrawn(mut s)
     s
 }
 
-test "when something happened, in a person's words" {
+test "when a conversation was used last, on the clock of the person" {
     let desk = zonda_ui.Desk.new(zonda_ui.LaunchConfig { locale: .Some("en") }, true)?
-    assert seconds_of("1970-01-01T00:00:00Z") == .Some(0) && seconds_of("2026-12-16T12:00:00Z") == .Some(1_797_422_400)
-    assert seconds_of("2024-02-29T00:00:01Z") == .Some(1_709_164_801) && seconds_of("soon") is .None && seconds_of("") is .None
-    let now = seconds_of("2026-12-16T12:00:00Z") ?? 0
+    desk.now_s = zonda_ui.seconds_of("2026-12-16T12:00:00Z") ?? 0
     for (at, words) in [
-        ("2026-12-16T11:59:30Z", "Just now"), ("2026-12-16T12:00:09Z", "Just now"), ("2026-12-16T11:55:00Z", "5 min ago")
-        ("2026-12-16T09:00:00Z", "3 h ago"), ("2026-12-15T11:00:00Z", "Yesterday"), ("2026-12-13T11:00:00Z", "3 days ago")
-        ("2026-11-05T11:00:00Z", "5 Nov"), ("", ""), ("nonsense and more", "")
+        ("2026-12-16T11:59:30Z", "Just now"), ("2026-12-16T11:55:00Z", "5 minutes ago"), ("2026-12-16T09:00:00Z", "Today")
+        ("2026-12-16T01:00:00Z", "Today"), ("2026-12-15T23:00:00Z", "Yesterday"), ("2026-12-13T11:00:00Z", "December 13")
+        ("2025-11-05T11:00:00Z", "November 5, 2025"), ("", ""), ("nonsense and more", "")
     ] {
-        assert when_words(desk, at, now) == words
+        assert list_when(at, desk) == words
     }
-    // Without a clock there is only the date.
-    assert when_words(desk, "2026-12-16T11:59:30Z", 0) == "16 Dec"
+    // Three hours behind UTC it was still the day before.
+    desk.zone = zonda_ui.Zone { steps: [(0, -3 * 3600)] }
+    assert list_when("2026-12-16T01:00:00Z", desk) == "Yesterday" && list_when("2026-12-16T09:00:00Z", desk) == "Today"
 }
 
-test "the requests of a day stand under its name" {
+test "the requests of a day stand under its name, on the clock of the person" {
     let s = make_stage("en")?
     let days = ["2026-12-05T10:00:00Z", "2026-12-15T10:00:00Z", "2026-12-15T23:59:00Z", "2026-12-16T09:00:00Z", ""]
     let turns: Vec<zonda.chats.ChatTurn> = []
@@ -74,11 +91,15 @@ test "the requests of a day stand under its name" {
         turn.started_at = days[i].clone()
         turns.push(move turn)
     }
-    s.app.panels.chat.tick_clock(seconds_of("2026-12-16T12:00:00Z") ?? 0)
+    s.app.desk.now_s = zonda_ui.seconds_of("2026-12-16T12:00:00Z") ?? 0
     s.app.panels.chat.pane.select_loaded_thread(make_thread("chat-aaa", move turns))
     redrawn(mut s)
-    assert s.get("chat-turn-day-0")?.text == .Some("5 Dec") && s.get("chat-turn-day-1")?.text == .Some("Yesterday") && s.get("chat-turn-day-3")?.text == .Some("Today")
+    assert s.get("chat-turn-day-0")?.text == .Some("December 5") && s.get("chat-turn-day-1")?.text == .Some("Yesterday") && s.get("chat-turn-day-3")?.text == .Some("Today")
     assert !has(mut s, "chat-turn-day-2") && !has(mut s, "chat-turn-day-4") && s.tree().warnings == []
+    // Two hours ahead of UTC, the third one was sent today already.
+    s.app.desk.zone = zonda_ui.Zone { steps: [(0, 2 * 3600)] }
+    redrawn(mut s)
+    assert s.get("chat-turn-day-2")?.text == .Some("Today") && !has(mut s, "chat-turn-day-3")
 }
 
 test "the header names the conversation, and its list has the newest first, with when and how much" {
@@ -91,7 +112,7 @@ test "the header names the conversation, and its list has the newest first, with
     assert_vertical_order(t, ["chat-header", "chat-thread-item-chat-ccc", "chat-thread-item-chat-bbb", "chat-thread-item-chat-aaa"])
     assert s.get("chat-thread-item-chat-aaa")?.selected && !s.get("chat-thread-item-chat-bbb")?.selected
     let words = collect_texts(t)
-    for one in ["5 min ago", "Yesterday", "6 days ago", "4 requests", "1 request", "Nothing sent yet", "New conversation"] { assert words.contains(one) }
+    for one in ["5 minutes ago", "Yesterday", "December 10", "4 requests", "1 request", "Nothing sent yet", "New conversation"] { assert words.contains(one) }
     // A conversation without a name is a new one: its id is nobody's business.
     assert !words.contains("chat-ccc")
 
@@ -242,7 +263,7 @@ test "a sent message stands in the conversation at once, and goes back into the 
     // Once, as what the AI reads, with Cancel in reach.
     assert s.get("chat-turn-prompt-text-1")?.label == .Some("Hook writer: Make it warmer") && !has(mut s, "chat-turn-2") && !has(mut s, "chat-sending")
     assert collect_texts(s.tree()).contains("ref.png") && has(mut s, "chat-cancel-btn")
-    assert s.app.panels.chat.wants_end(0.0) && !s.app.panels.chat.wants_end(0.0)
+    assert s.app.panels.chat.to_end
 
     let _ = told(mut s, .Answer { tag: last_tag(s), result: .Err("the daemon is busy") })
     assert has(mut s, "chat-error-banner") && has(mut s, "chat-attachment-chip-0") && s.app.panels.chat.picked_skill == .Some(skill)
@@ -320,21 +341,14 @@ test "Before and After show a version while they are pointed at, and a press goe
     let cmds = ui.Cmds.new<zonda_ui.Msg>()
     let out = zonda_ui.Out.new()
     on(mut s.app.panels.chat, .PointTurn { turn_id: "turn-1", side: .Before }, desk, mut out, mut cmds)
-    on(mut s.app.panels.chat, .PointTurn { turn_id: "turn-1", side: .Before }, desk, mut out, mut cmds)
     on(mut s.app.panels.chat, .PointTurn { turn_id: "turn-1", side: .After }, desk, mut out, mut cmds)
     on(mut s.app.panels.chat, .PointTurn { turn_id: "turn-2", side: .After }, desk, mut out, mut cmds)
     on(mut s.app.panels.chat, .LeaveTurn, desk, mut out, mut cmds)
-    on(mut s.app.panels.chat, .LeaveTurn, desk, mut out, mut cmds)
     let asked: Vec<str> = []
     for (_, ask) in out.take() {
-        match ask { .Preview { change: .Snapshot(id), .. } => asked.push(id.clone()), .EndPreview => asked.push("end"), _ => asked.push("?") }
+        match ask { .Preview { change: .Snapshot(id), .. } => asked.push(id.clone()), .EndPreview => asked.push("end"), .Pointed => asked.push("pointed"), _ => asked.push("?") }
     }
-    assert asked == ["snap-1", "snap-2", "end"]
-
-    point(mut s, "chat-turn-before-btn-0")?
-    assert s.app.panels.chat.pointed_turn == .Some(("turn-1", .Before))
-    point(mut s, "chat-composer-input")?
-    assert s.app.panels.chat.pointed_turn is .None
+    assert asked == ["snap-1", "pointed", "snap-2", "pointed", "end"]
 
     s.app.errands.clear()
     tap(mut s, "chat-turn-before-btn-0")?
@@ -401,7 +415,7 @@ test "the message box grows with its text up to a limit, Shift+Enter begins a li
     let most = s.get("chat-composer-bar")?.rect
     assert most[3] < 330.0 && s.tree().warnings == [] && s.get("slot-chat-content")?.rect[3] > 100.0
     strike(mut s, "Enter")?
-    assert has(mut s, "chat-sending") && std.f64.abs(s.get("chat-composer-bar")?.rect[3] - small[3]) < 1.0
+    assert has(mut s, "chat-turn-1") && has(mut s, "chat-cancel-btn") && std.f64.abs(s.get("chat-composer-bar")?.rect[3] - small[3]) < 1.0
 }
 
 priv const TWO_SKILLS: str = "{\"skills\":[{\"skill\":{\"id\":\"hook-writer\",\"name\":\"Hook Writer\"},\"source\":\"builtin\",\"enabled\":true},{\"skill\":{\"id\":\"repurposer\",\"name\":\"Repurposer\"},\"source\":\"global\",\"enabled\":false}],\"warnings\":[]}"
@@ -431,7 +445,7 @@ test "a picked skill takes the button's place, goes with the message, and comes 
     s.app.errands.clear()
     strike(mut s, "Enter")?
     assert body_for(s, "/v1/chats/prompt") is .Some(body) && body.contains("Hook Writer: for the poster") && !has(mut s, "chat-picked-skill")
-    let _ = told(mut s, .Answer { tag: TAG_PROMPT, result: .Err("busy") })
+    let _ = told(mut s, .Answer { tag: last_tag(s), result: .Err("busy") })
     assert s.app.panels.chat.composer_input == "for the poster" && s.app.panels.chat.picked_skill is .Some(skill) && skill.id == "hook-writer"
 }
 
@@ -440,8 +454,10 @@ test "without a project the skills are still there to read, and nothing else of 
     let s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg> = probe.Stage.open(move shell, zonda_ui.WINDOW_W, zonda_ui.WINDOW_H)
     s.app.desk.status = .Connected { pid: 1u32, port: 2u16 }
     redrawn(mut s)
-    assert has(mut s, "btn-composer-skills") && !has(mut s, "chat-composer-input") && !has(mut s, "chat-send-btn")
-    tap(mut s, "btn-composer-skills")?
+    assert !has(mut s, "chat-composer-input") && !has(mut s, "chat-send-btn")
+    // From the command bar, which is all there is of the window then.
+    s.app.show_section(.Skills)
+    redrawn(mut s)
     assert has(mut s, "skills-popover") && has(mut s, "skills-panel") && s.tree().warnings == []
 }
 
@@ -482,10 +498,160 @@ test "another conversation opens at its end, which stays in sight until somebody
     redrawn(mut s)
     assert s.app.follow_chat(mut s.scene)
     redrawn(mut s)
-    assert is_last_seen(mut s)
+    assert is_last_seen(mut s) && !s.app.follow_chat(mut s.scene)
 
     s.play("[{\"type\": \"wheel\", \"key\": \"slot-chat-content\", \"dy\": 600}]")?
     assert s.app.panels.chat.pane.apply_agent_event("chat-aaa", "turn-30", 2, .MessageChunk { text: more.clone() })
     redrawn(mut s)
     assert !s.app.follow_chat(mut s.scene)
+}
+
+/// Three conversations, of which the open one has this many requests.
+priv fn long(turns: u64) -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails { zonda.i18n.Error, zonda.doc.DocError } {
+    let s = three()?
+    s.app.panels.chat.pane.select_loaded_thread(make_thread("chat-aaa", [make_turn("turn-$i", i + 1, "Prompt $i", "Reply $i", .Completed) for i in 0u64..turns]))
+    s.app.panels.chat.show_end()
+    look(mut s)
+    s
+}
+
+test "the list and the conversation each keep the place that they were scrolled to" {
+    let s = long(30)?
+    let many: Vec<zonda.chats.ChatThreadSummary> = [titled("chat-$i", .Some("Banner $i"), "2026-12-01T10:00:${10 + i}Z", 2) for i in 0u64..40]
+    s.app.panels.chat.pane.set_threads(move many)
+    look(mut s)
+    assert is_seen(mut s, "chat-turn-29") && !is_seen(mut s, "chat-turn-0")
+    tap(mut s, "chat-name-btn")?
+    look(mut s)
+    assert is_seen(mut s, "chat-thread-item-chat-39") && has(mut s, "chat-list-search")
+
+    // The field stays where it is while the list goes by, and the row that comes under the pointer has Rename.
+    s.play("[{\"type\": \"wheel\", \"key\": \"slot-chat-content\", \"dy\": -400}]")?
+    look(mut s)
+    assert !is_seen(mut s, "chat-thread-item-chat-39") && is_seen(mut s, "chat-thread-item-chat-28") && s.get("chat-list-search")?.rect[1] < s.get("slot-chat-content")?.rect[1]
+    let first = s.app.panels.chat.pointed_name.clone()
+    assert first is .Some(_)
+    s.play("[{\"type\": \"wheel\", \"key\": \"slot-chat-content\", \"dy\": -200}]")?
+    look(mut s)
+    assert s.app.panels.chat.pointed_name is .Some(_) && s.app.panels.chat.pointed_name != first && collect_texts(s.tree()).contains("Rename")
+
+    strike(mut s, "Escape")?
+    look(mut s)
+    assert is_seen(mut s, "chat-turn-29")
+    // Somewhere in the middle too.
+    s.play("[{\"type\": \"wheel\", \"key\": \"slot-chat-content\", \"dy\": 600}]")?
+    look(mut s)
+    let before = s.get("chat-turn-20")?.rect[1]
+    assert !is_seen(mut s, "chat-turn-29") && s.app.panels.chat.seen_end is .Some(end) && !end.at_end
+    tap(mut s, "chat-name-btn")?
+    look(mut s)
+    tap(mut s, "chat-name-btn")?
+    look(mut s)
+    assert !is_seen(mut s, "chat-turn-29") && std.f64.abs(s.get("chat-turn-20")?.rect[1] - before) < 1.0
+}
+
+test "a short conversation shows after a long one, and so does an empty one" {
+    let s = long(30)?
+    s.app.panels.chat.pane.select_loaded_thread(make_thread("chat-bbb", [make_turn("turn-1", 1u64, "Short", "Yes.", .Completed)]))
+    look(mut s)
+    assert is_seen(mut s, "chat-turn-0")
+    s.app.panels.chat.pane.select_loaded_thread(make_thread("chat-ccc", []))
+    look(mut s)
+    assert is_seen(mut s, "chat-thread-empty")
+}
+
+priv fn no_changes() -> str {
+    let one = "{\"added\":[],\"modified\":[],\"removed\":[]}"
+    "{\"deliverables\":$one,\"layers\":$one,\"clips\":$one,\"variables\":$one,\"copy_docs\":$one}"
+}
+
+test "what a request changed comes in sight when the end was, and not when somebody reads further up" {
+    for count in [12u64, 100] {
+        for is_reading in [false, true] {
+            let s = long(count)?
+            if is_reading { s.play("[{\"type\": \"wheel\", \"key\": \"slot-chat-content\", \"dy\": 300}]")?; look(mut s) }
+            let last = "chat-turn-receipt-${count - 1}"
+            let _ = told(mut s, .Live { event: .TurnReceiptUpdated { project_dir: TEST_PROJECT_DIR, thread_id: "chat-aaa", turn_id: "turn-${count - 1}", snapshot_link_json: "{\"pre_snapshot_id\":\"a\",\"post_snapshot_id\":\"b\",\"pre_revision\":1,\"post_revision\":2}", diff_summary_json: no_changes() } })
+            look(mut s)
+            assert (count, is_reading, is_seen(mut s, last)) == (count, is_reading, !is_reading)
+        }
+    }
+}
+
+test "a button that is pointed at shows a version only while it is there and can be pressed" {
+    // What ends it: the command bar, another conversation, the list, another tab, a request, the canvas, another project.
+    for what in 0u64..7 {
+        let s = make_stage("en")?
+        s.app.panels.chat.pane.select_loaded_thread(make_thread("chat-aaa", [changed("turn-1", 1, 1, 2)]))
+        look(mut s)
+        point(mut s, "chat-turn-before-btn-0")?
+        let wished = s.app.previews.asked()
+        assert s.app.previews.is_from(.Chat)
+        match what {
+            0u64 => s.play("[{\"type\": \"key\", \"name\": \"k\", \"ctrl\": true}]")?
+            1u64 => s.app.panels.chat.pane.select_loaded_thread(make_thread("chat-bbb", []))
+            2u64 => { let cmds = ui.Cmds.new<zonda_ui.Msg>(); s.app.on(zonda_ui.from_chat(.ToggleList), mut cmds) }
+            3u64 => { let cmds = ui.Cmds.new<zonda_ui.Msg>(); s.app.on(zonda_ui.Msg.Tab(.Inspector), mut cmds) }
+            4u64 => { let cmds = ui.Cmds.new<zonda_ui.Msg>(); s.app.on(zonda_ui.from_chat(.AskFor("More")), mut cmds) }
+            5u64 => tap(mut s, "canvas-gpu-viewport")?
+            _ => { s.app.desk.mirror = .None; s.app.settle() }
+        }
+        look(mut s)
+        assert !s.app.previews.is_from(.Chat) && s.app.previews.asked() > wished
+        if what == 5u64 {
+            // The same button shows it again.
+            point(mut s, "chat-turn-before-btn-0")?
+            assert s.app.previews.is_from(.Chat)
+        }
+    }
+}
+
+test "while the AI works in another conversation, neither Before nor After can be pressed, and both say why" {
+    let s = make_stage("en")?
+    s.app.panels.chat.pane.select_loaded_thread(make_thread("chat-aaa", [changed("turn-1", 1, 1, 2), changed("turn-2", 2, 2, 3)]))
+    s.app.desk.ai_works = true
+    look(mut s)
+    s.app.errands.clear()
+    for key in ["chat-turn-before-btn-0", "chat-turn-after-btn-0"] {
+        assert s.get(key)?.disabled && s.get(key)?.help == .Some(s.app.desk.say("time-travel-err-agent-running"))
+    }
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+    let out = zonda_ui.Out.new()
+    on(mut s.app.panels.chat, .GoToAfter { thread_id: "chat-aaa", turn_id: "turn-1" }, s.app.desk, mut out, mut cmds)
+    assert !out.take().any(|one| one.1 is .Call { route: "/v1/projects/snapshots/restore", .. })
+}
+
+test "a field that goes away with the list leaves the shortcuts working" {
+    let s = three()?
+    s.app.panels.chat.pane.set_threads([titled("chat-$i", .Some("Banner $i"), "2026-12-01T10:00:${10 + i}Z", 2) for i in 0u64..12])
+    tap(mut s, "chat-name-btn")?
+    tap(mut s, "chat-list-search")?
+    look(mut s)
+    assert s.app.desk.typing
+    // Another window deleted some, so there is nothing to search any more.
+    s.app.panels.chat.pane.set_threads([titled("chat-aaa", .Some("Poster"), "2026-12-01T10:00:00Z", 2)])
+    look(mut s)
+    assert !s.app.desk.typing
+}
+
+test "New twice asks for one conversation" {
+    let s = three()?
+    tap(mut s, "chat-new-thread-btn")?
+    s.app.errands.clear()
+    tap(mut s, "chat-new-thread-btn")?
+    assert body_for(s, "/v1/chats/start") is .None
+    // One that could not be made is asked for again.
+    let _ = told(mut s, .Answer { tag: TAG_START, result: .Err("the disk is full") })
+    tap(mut s, "chat-new-thread-btn")?
+    assert body_for(s, "/v1/chats/start") is .Some(_)
+}
+
+test "to look at a request of another conversation the list makes room" {
+    let s = three()?
+    tap(mut s, "chat-name-btn")?
+    assert s.app.panels.chat.pane.push_permission_request("chat-bbb", "turn-1", zonda.acp.PermissionRequest { request_id: "perm-1", tool_call_id: "tc-1", title: .Some("Write launch.png"), options: [zonda.acp.PermissionOption { option_id: "yes", name: "Allow", kind: .AllowOnce }] })
+    redrawn(mut s)
+    s.app.errands.clear()
+    tap(mut s, "chat-permission-review-btn")?
+    assert !has(mut s, "chat-list") && body_for(s, "/v1/chats/get") is .Some(body) && body.contains("chat-bbb")
 }

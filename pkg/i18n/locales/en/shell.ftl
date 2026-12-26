@@ -1020,26 +1020,10 @@ chat-rename-tooltip = Rename this conversation (F2)
 chat-rename-hint = Automatic name
 chat-rename-failed = Could not rename the conversation: { $reason }
 cmd-chat-rename = Rename this conversation
-chat-when-now = Just now
-chat-when-minutes = { $count } min ago
-chat-when-hours = { $count } h ago
-chat-when-today = Today
-chat-when-yesterday = Yesterday
-chat-when-days = { $count } days ago
-chat-when-date = { $day } { $month ->
-    [jan] Jan
-    [feb] Feb
-    [mar] Mar
-    [apr] Apr
-    [may] May
-    [jun] Jun
-    [jul] Jul
-    [aug] Aug
-    [sep] Sep
-    [oct] Oct
-    [nov] Nov
-   *[dec] Dec
-}
+time-day-today = Today
+time-day-yesterday = Yesterday
+time-day-date = { $month } { $day }
+time-day-date-year = { $month } { $day }, { $year }
 chat-sending = Sending…
 chat-steps-failed = { $count } failed
 chat-steps-show = Show what the AI did

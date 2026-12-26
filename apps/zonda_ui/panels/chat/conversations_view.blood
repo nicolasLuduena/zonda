@@ -41,8 +41,21 @@ fn State.open_name(s: State, desk: zonda_ui.Desk) -> str {
     conversation_name(match s.pane.active_thread_val { .Some(thread) => thread.title.clone(), .None => .None }, desk)
 }
 
-/// The conversations that have the words of `search` in their names, the newest first.
-fn State.listed(s: State, desk: zonda_ui.Desk) -> Vec<zonda.chats.ChatThreadSummary> {
+/// The conversations that have the words of the search in their names, the newest first, and for which list, search and
+/// language that is so. A pointer that moves over a long list must not have it sorted again.
+struct Listed { for_state: Option<(u64, str, str)> = .None, found: Vec<zonda.chats.ChatThreadSummary> = [] }
+
+priv fn State.listed_for(s: State, desk: zonda_ui.Desk) -> (u64, str, str) { (pane_revision(s.pane), s.list_search.clone(), desk.i18n.resolved_locale()) }
+
+/// Sorts the list out anew if what it depends on is another by now. Called whenever the chat has done something.
+fn State.sort_list(mut s: State, desk: zonda_ui.Desk) {
+    if !s.list_open { return }
+    let now = s.listed_for(desk)
+    if s.listed.for_state == .Some(now.clone()) { return }
+    s.listed = Listed { for_state: .Some(now), found: s.find_listed(desk) }
+}
+
+priv fn State.find_listed(s: State, desk: zonda_ui.Desk) -> Vec<zonda.chats.ChatThreadSummary> {
     let words = std.text.lower("${s.list_search.trim()}")
     let found: Vec<zonda.chats.ChatThreadSummary> = []
     for one in s.pane.threads_val {
@@ -52,13 +65,39 @@ fn State.listed(s: State, desk: zonda_ui.Desk) -> Vec<zonda.chats.ChatThreadSumm
     found
 }
 
-priv fn chat_pane_id() -> ui.Id { ui.key("window").child("page").child("workspace-body").child("pane-slot-chat") }
+/// The rows of the list, in the place that it scrolls in.
+priv fn list_rows_id() -> ui.Id { pane_id().child("chat-past").child("chat").child("chat-list").child("chat-list-rows") }
 
 /// The field with the name, in the header or in the row `key` of the list.
 fn naming_field_id(in_list: bool, key: str) -> ui.Id {
-    if in_list { return chat_pane_id().child("slot-chat-content").child("chat").child("chat-list").child("chat-list-rows").child(key).child("chat-rename-box").child("chat-rename-input") }
-    chat_pane_id().child("header").child("chat-header").child("chat-rename-box").child("chat-rename-input")
+    let around = if in_list { list_rows_id().child(key) } else { pane_id().child("header").child("chat-header") }
+    around.child("chat-rename-box").child("chat-rename-input")
 }
+
+/// Before each frame, with what the pointer is on and what has the keyboard: whose name that is, so that Rename shows
+/// beside it. A list that scrolls under a pointer at rest is noticed like this too. Says whether that changed anything.
+pub fn State.note_pointed(mut s: State, over: ui.Id, focused: ui.Id) -> bool {
+    let now: Option<str> = if s.naming is .Some(_) { .None } else if s.name_at(over) is .Some(name) { .Some(name) } else { s.name_at(focused) }
+    if s.pointed_name == now { return false }
+    s.pointed_name = now
+    true
+}
+
+priv fn State.name_at(s: State, id: ui.Id) -> Option<str> {
+    if id.is_none() { return .None }
+    let name = pane_id().child("header").child("chat-header").child("name")
+    if id == name.child("chat-name-btn") || id == name.child("chat-rename-btn") { return if s.pane.active_thread_val is .Some(_) { .Some(HEADER_NAME) } else { .None } }
+    if !s.list_open { return .None }
+    let rows = list_rows_id()
+    for i in 0..std.num.min(s.listed.found.len(), MOST_LISTED) {
+        let one = s.listed.found[i].id
+        let row = rows.child(list_row_key(one))
+        if id == row.child("open") || id == row.child(list_rename_key(one)) { return .Some(one.clone()) }
+    }
+    .None
+}
+
+priv fn list_rename_key(thread_id: str) -> str { "chat-rename-btn-${sanitize_element_key_part(thread_id)}" }
 
 fn list_row_key(thread_id: str) -> str { "chat-thread-item-${sanitize_element_key_part(thread_id)}" }
 
@@ -92,8 +131,8 @@ pub fn view_header(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
                     zonda_ui.chevron(mut v, if s.list_open { .Up } else { .Down }, t.text_muted)
                 }
                 if has_name {
-                    on_name(mut v, HEADER_NAME, Msg.BeginRename { thread_id: .None, in_list: false })
-                    rename_button(mut v, "chat-rename-btn", "", rename, s.pointed_name == .Some(HEADER_NAME), rename_w, Msg.BeginRename { thread_id: .None, in_list: false }, HEADER_NAME, desk)
+                    on_name(mut v, Msg.BeginRename { thread_id: .None, in_list: false })
+                    rename_button(mut v, "chat-rename-btn", "", rename, s.pointed_name == .Some(HEADER_NAME), rename_w, Msg.BeginRename { thread_id: .None, in_list: false }, desk)
                 }
             }
         }
@@ -101,24 +140,14 @@ pub fn view_header(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
     }
 }
 
-/// Says when the control declared last is pointed at, by the pointer or by the keyboard, and when it isn't any more.
-fn on_pointing(mut v: ui.View<Msg>, move come: Msg, move gone: Msg) {
-    v.on_input { move e => match e.kind { .Move | .Focus => .Send(move come), .Leave | .Blur => .Send(move gone), _ => .Pass } }
-}
-
-/// `on_pointing` for a name or the Rename beside it, where F2 names it. `View.on_key` would ask the last thing drawn in it.
-priv fn on_name(mut v: ui.View<Msg>, name: str, move rename: Msg) {
-    v.on_input { move e => match e.kind {
-        .Move | .Focus => .Send(Msg.PointName(.Some(name.clone())))
-        .Leave | .Blur => .Send(Msg.PointName(.None))
-        .Key { key: .F { n: 2u8 }, .. } => .Send(move rename)
-        _ => .Pass
-    } }
+/// F2 on a name or on the Rename beside it. `View.on_key` would ask the last thing drawn in it.
+priv fn on_name(mut v: ui.View<Msg>, move rename: Msg) {
+    v.on_input { move e => match e.kind { .Key { key: .F { n: 2u8 }, .. } => .Send(move rename), _ => .Pass } }
 }
 
 /// Rename, which shows while the name beside it is pointed at. Until then `rest` stands in its place, or a hair's
 /// breadth that Tab still reaches.
-priv fn rename_button(mut v: ui.View<Msg>, key: str, rest: str, label: str, is_shown: bool, w: f32, move msg: Msg, name: str, desk: zonda_ui.Desk) {
+priv fn rename_button(mut v: ui.View<Msg>, key: str, rest: str, label: str, is_shown: bool, w: f32, move msg: Msg, desk: zonda_ui.Desk) {
     let t = desk.theme
     let font = if is_shown { kit.font_ui() } else { kit.font_small() }
     let is_hidden = !is_shown && rest == ""
@@ -132,7 +161,7 @@ priv fn rename_button(mut v: ui.View<Msg>, key: str, rest: str, label: str, is_s
         let shown = if is_shown { label } else { rest }
         if shown != "" { zonda_ui.unbroken(mut v, "label", shown, font, v.style(ui.Style { font, color: .Some(if is_shown { t.text_secondary } else { t.text_muted }) })) }
     }
-    on_name(mut v, name, move msg)
+    on_name(mut v, move msg)
 }
 
 /// The name itself, being typed. Enter and clicking away keep it; Escape doesn't (`Shell.escape`).
@@ -142,28 +171,36 @@ priv fn naming_field(mut v: ui.View<Msg>, s: State, n: Naming, desk: zonda_ui.De
     zonda_ui.quiet_field(mut v, field, desk.theme, Msg.ConfirmRename, Msg.Nothing, Msg.RenameTyping(true), Msg.RenameTyping(false)) { move text => Msg.RenameInput(move text) }
 }
 
+/// The field to search a long list, above it, where it can't scroll away.
+pub fn view_list_search(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
+    if !s.list_open || s.pane.threads_val.len() < SEARCH_FROM { return }
+    v.col("chat-list-top", ui.Box { w: .Fill, h: .Hug, style: v.style(ui.Style { pad: ui.Insets { left: 12.0, right: 12.0, bottom: 6.0 } }) }) { mut v =>
+        let field = zonda_ui.QuietField { box_key: "chat-list-search-box", key: "chat-list-search", hint: desk.say("chat-list-search"), value: s.list_search.clone() }
+        zonda_ui.quiet_field(mut v, field, desk.theme, Msg.Nothing, Msg.Nothing, Msg.Typing(true), Msg.Typing(false)) { move text => Msg.SearchList(move text) }
+    }
+}
+
 /// The past conversations, in place of the open one.
 fn view_list(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, width: f32) {
     let t = desk.theme
-    let found = s.listed(desk)
+    let anew: Vec<zonda.chats.ChatThreadSummary> = []
+    let is_sorted = s.listed.for_state == .Some(s.listed_for(desk))
+    if !is_sorted { anew = s.find_listed(desk) }
+    let found: [zonda.chats.ChatThreadSummary] = if is_sorted { s.listed.found.view_of() } else { anew.view_of() }
     let quiet = v.style(ui.Style { font: kit.font_small(), color: .Some(t.text_muted) })
     v.col("chat-list", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
         probe.name(mut v, "chat-list")
         probe.note(mut v, .Label, desk.say("chat-threads-heading"))
-        if s.pane.threads_val.len() >= SEARCH_FROM {
-            let field = zonda_ui.QuietField { box_key: "chat-list-search-box", key: "chat-list-search", hint: desk.say("chat-list-search"), value: s.list_search.clone() }
-            zonda_ui.quiet_field(mut v, field, t, Msg.Nothing, Msg.Nothing, Msg.Typing(true), Msg.Typing(false)) { move text => Msg.SearchList(move text) }
-        }
         if found.is_empty() {
             v.text_box("chat-list-none", desk.say(if s.list_search == "" { "chat-list-empty" } else { "chat-list-none" }), .Fill, .Hug, quiet)
             probe.name(mut v, "chat-list-none")
             return
         }
         v.col("chat-list-rows", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-            for i in 0..std.num.min(found.len(), MOST_LISTED) { list_row(mut v, s, found[i], desk, width) }
+            for i in 0..std.num.min(found.len, MOST_LISTED) { list_row(mut v, s, found[i], desk, width) }
         }
-        if found.len() > MOST_LISTED {
-            v.text_box("chat-list-more", count_words(desk, "chat-list-more", (found.len() - MOST_LISTED).cast_signed()), .Fill, .Hug, quiet)
+        if found.len > MOST_LISTED {
+            v.text_box("chat-list-more", count_words(desk, "chat-list-more", (found.len - MOST_LISTED).cast_signed()), .Fill, .Hug, quiet)
             probe.name(mut v, "chat-list-more")
         }
     }
@@ -178,7 +215,7 @@ priv fn list_row(mut v: ui.View<Msg>, s: State, one: zonda.chats.ChatThreadSumma
     v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, gap: 4.0 }) { mut v =>
         if s.naming is .Some(n) && n.in_list && n.thread_id == one.id { naming_field(mut v, s, n, desk); return }
         let rename = desk.say("chat-rename")
-        let when = when_words(desk, one.updated_at, s.now_s)
+        let when = list_when(one.updated_at, desk)
         let side_w = std.f32.ceil(std.num.max<f32>(v.measure_text(rename, kit.font_ui()), v.measure_text(when, kit.font_small()))) + 16.0
         let room = std.num.max<f32>(width - side_w - 4.0 - 20.0, 40.0)
         let begin = Msg.BeginRename { thread_id: .Some(one.id.clone()), in_list: true }
@@ -193,8 +230,8 @@ priv fn list_row(mut v: ui.View<Msg>, s: State, one: zonda.chats.ChatThreadSumma
             let said = if waits { desk.say("chat-list-waits") } else if one.turn_count == 0 { desk.say("chat-list-nothing-sent") } else { count_words(desk, "chat-list-requests", one.turn_count.cast_signed()) }
             zonda_ui.line(mut v, "said", said, kit.font_small(), if waits { t.status_warn } else { t.text_muted }, room)
         }
-        on_name(mut v, one.id, begin.clone())
-        rename_button(mut v, "chat-rename-btn-${sanitize_element_key_part(one.id)}", when, rename, s.pointed_name == .Some(one.id.clone()), side_w, begin, one.id, desk)
+        on_name(mut v, begin.clone())
+        rename_button(mut v, list_rename_key(one.id), when, rename, s.pointed_name == .Some(one.id.clone()), side_w, begin, desk)
     }
 }
 

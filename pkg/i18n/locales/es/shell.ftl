@@ -1020,26 +1020,10 @@ chat-rename-tooltip = Renombrar esta conversación (F2)
 chat-rename-hint = Nombre automático
 chat-rename-failed = No se pudo renombrar la conversación: { $reason }
 cmd-chat-rename = Renombrar esta conversación
-chat-when-now = Recién
-chat-when-minutes = hace { $count } min
-chat-when-hours = hace { $count } h
-chat-when-today = Hoy
-chat-when-yesterday = Ayer
-chat-when-days = hace { $count } días
-chat-when-date = { $day } { $month ->
-    [jan] ene
-    [feb] feb
-    [mar] mar
-    [apr] abr
-    [may] may
-    [jun] jun
-    [jul] jul
-    [aug] ago
-    [sep] sep
-    [oct] oct
-    [nov] nov
-   *[dec] dic
-}
+time-day-today = Hoy
+time-day-yesterday = Ayer
+time-day-date = { $day } de { $month }
+time-day-date-year = { $day } de { $month } de { $year }
 chat-sending = Enviando…
 chat-steps-failed = { $count ->
     [one] 1 falló
