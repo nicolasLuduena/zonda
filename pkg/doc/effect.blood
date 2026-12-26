@@ -56,6 +56,9 @@ pub const MAX_FILTER_TARGETS: u64 = 512
 /// Maximum number of clip-to-clip transition bindings allowed per Composition.
 pub const MAX_TRANSITIONS_PER_COMPOSITION: u64 = 256
 
+/// Maximum UTF-8 byte length of a binding's `.cube` path.
+priv const MAX_LUT_PATH_BYTES: u64 = 512
+
 /// Allowed plugin subdirectory prefix for project-local `.wgsl` asset paths.
 pub const PLUGINS_SHADER_ROOT_NAME: str = "plugins"
 
@@ -481,6 +484,19 @@ pub struct ShaderFilterBinding {
     pub shader_id: str
     pub enabled: bool = true
     pub params: Map<str, ShaderParamValue> = Map.new()
+    /// The `.cube` file under `assets/` that `cube-lut` applies. Only that built-in filter has one, and it needs one.
+    pub lut: Option<str> = .None
+}
+
+/// Validates a project-relative path of a `.cube` file, strictly under `assets/`.
+pub fn validate_relative_lut_path(rel_path: str) fails { DocError } {
+    if rel_path.len() > MAX_LUT_PATH_BYTES || contains_control(rel_path) {
+        fail .PathTraversal { path: rel_path.clone() }
+    }
+    validate_relative_asset_path(rel_path)?
+    if !rel_path.ends_with(".cube") && !rel_path.ends_with(".CUBE") {
+        fail .InvalidField { field: "shader_filter.lut", reason: "the color table must be a `.cube` file" }
+    }
 }
 
 pub fn ShaderFilterBinding.validate(
@@ -499,6 +515,7 @@ pub fn ShaderFilterBinding.validate(
         }
     }
     let _ = asset.resolve_uniform_params(b.params)?
+    if b.lut is .Some(path) { validate_relative_lut_path(path)? }
 }
 
 /// Binding attaching a validated runtime `.wgsl` two-input transition shader between two
@@ -566,9 +583,21 @@ pub fn AppliedShaderEffectsExt.default() -> AppliedShaderEffectsExt {
     }
 }
 
+/// The ids of the shaders that are the built-in `cube-lut`.
+priv fn cube_lut_shader_ids(shaders: Map<str, ShaderAsset>) -> Set<str> {
+    let ids: Set<str> = Set.new()
+    for id in shaders.keys_view() {
+        if shaders.get_view(id) is .Some(asset) && classify_builtin_shader(asset) == .Some(.CubeLut) {
+            let _ = ids.insert(id.clone())
+        }
+    }
+    ids
+}
+
 priv fn validate_filter_chain(
     bindings: [ShaderFilterBinding],
     shaders: Map<str, ShaderAsset>,
+    cube_luts: Set<str>,
 ) fails { DocError } {
     if bindings.len > MAX_FILTERS_PER_TARGET {
         fail .InvalidField {
@@ -579,6 +608,12 @@ priv fn validate_filter_chain(
     let seen_ids: Set<str> = Set.new()
     for binding in bindings {
         binding.validate(shaders)?
+        if binding.lut.is_some() != cube_luts.contains(binding.shader_id) {
+            fail .InvalidField {
+                field: "shader_filter.lut",
+                reason: "the built-in filter `cube-lut` needs a `.cube` file, and no other shader takes one",
+            }
+        }
         if !seen_ids.insert(binding.id.clone()) {
             fail .InvalidField {
                 field: "shader_filter",
@@ -613,6 +648,7 @@ pub fn AppliedShaderEffectsExt.validate_structure(ext: AppliedShaderEffectsExt) 
         asset.validate()?
     }
 
+    let cube_luts = cube_lut_shader_ids(ext.shaders)
     let total_targets: u64 = 0
     for comp_id in sorted_keys(ext.layer_filters) {
         validate_identifier(comp_id, "shader_filter.composition_id")?
@@ -630,7 +666,7 @@ pub fn AppliedShaderEffectsExt.validate_structure(ext: AppliedShaderEffectsExt) 
                     }
                 }
                 let .Some(bindings) = layers.get_view(layer_id) else { continue }
-                validate_filter_chain(bindings.view_of(), ext.shaders)?
+                validate_filter_chain(bindings.view_of(), ext.shaders, cube_luts)?
             }
         }
     }
@@ -651,7 +687,7 @@ pub fn AppliedShaderEffectsExt.validate_structure(ext: AppliedShaderEffectsExt) 
                     }
                 }
                 let .Some(bindings) = clips.get_view(clip_id) else { continue }
-                validate_filter_chain(bindings.view_of(), ext.shaders)?
+                validate_filter_chain(bindings.view_of(), ext.shaders, cube_luts)?
             }
         }
     }
@@ -1471,6 +1507,8 @@ priv fn decode_shader_filter_binding(mut r: JsonReader) -> ShaderFilterBinding f
     let enabled = true
     let seen_params = false
     let params: Map<str, ShaderParamValue> = Map.new()
+    let seen_lut = false
+    let lut: Option<str> = .None
     let first = true
     while r.next_key(first)? is .Some(key) {
         first = false
@@ -1493,12 +1531,17 @@ priv fn decode_shader_filter_binding(mut r: JsonReader) -> ShaderFilterBinding f
                 seen_params = true
                 params = read_shader_params_map(mut r)?
             },
+            "lut" => {
+                if seen_lut { fail malformed(.Data, "duplicate field `lut`") }
+                seen_lut = true
+                lut = read_opt_str(mut r)?
+            },
             _ => fail malformed(.Data, "unknown field `$key`"),
         }
     }
     let .Some(idv) = id else { fail malformed(.Data, "missing field `id`") }
     let .Some(sidv) = shader_id else { fail malformed(.Data, "missing field `shader_id`") }
-    ShaderFilterBinding { id: move idv, shader_id: move sidv, enabled, params: move params }
+    ShaderFilterBinding { id: move idv, shader_id: move sidv, enabled, params: move params, lut: move lut }
 }
 
 priv fn write_shader_filter_binding(b: ShaderFilterBinding, as_value: bool, mut w: std.json.Writer) {
@@ -1507,6 +1550,7 @@ priv fn write_shader_filter_binding(b: ShaderFilterBinding, as_value: bool, mut 
     w.field_str("shader_id", b.shader_id)
     w.field_bool("enabled", b.enabled)
     write_shader_params_map_opt(b.params, as_value, mut w)
+    if b.lut is .Some(path) { w.field_str("lut", path) }
     w.end_object()
 }
 

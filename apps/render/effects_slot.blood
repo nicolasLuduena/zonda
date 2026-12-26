@@ -35,6 +35,8 @@ fn IntermediateTarget.drop(t: IntermediateTarget) needs { Wgpu } {
 struct PreparedFilteredDraw {
     final_shader_hash: str
     final_params: [[f32; 4]; 4]
+    /// The bind group of the color table of `cube-lut`, or 0. The cache owns it.
+    final_lut: u64
     intermediate: Option<IntermediateTarget>
     source_width: u32
     source_height: u32
@@ -108,6 +110,9 @@ pub struct EffectsSlotState {
     transition_texture_bgl: u64 = 0u64
     effect_filter_pipeline_layout: u64 = 0u64
     effect_transition_pipeline_layout: u64 = 0u64
+    /// The layout of the filters, with a color table more.
+    effect_lut_pipeline_layout: u64 = 0u64
+    luts: LutCache
 
     effect_uniform_buffer: u64 = 0u64
     effect_uniform_bind_group: u64 = 0u64
@@ -127,6 +132,7 @@ pub struct EffectsSlotState {
 
 pub fn EffectsSlotState.new() -> EffectsSlotState {
     EffectsSlotState {
+        luts: LutCache.new(),
         runtime_modules: Map.new(),
         runtime_pipelines: Map.new(),
         premultiplied_targets: Map.new(),
@@ -200,6 +206,14 @@ pub fn EffectsSlotState.on_device_init(mut s: EffectsSlotState, mut gpu: GpuStat
     s.effect_filter_pipeline_layout = Wgpu.pipeline_layout(
         device,
         PipelineLayoutDesc { count: 3u64, layouts: gpu.scratch.put_slice(filter_bgls) },
+    )
+    gpu.scratch.reset()
+
+    s.luts.on_device_init(mut gpu)
+    let lut_bgls: [u64; 4] = [s.effect_params_bgl, gpu.texture_bgl, gpu.uniform_bgl, s.luts.bgl]
+    s.effect_lut_pipeline_layout = Wgpu.pipeline_layout(
+        device,
+        PipelineLayoutDesc { count: 4u64, layouts: gpu.scratch.put_slice(lut_bgls) },
     )
     gpu.scratch.reset()
 
@@ -281,6 +295,8 @@ pub fn EffectsSlotState.release(mut s: EffectsSlotState) needs { Wgpu, Memory } 
     s.next_effect_uniform_slot = 0u32
 
     if s.effect_filter_pipeline_layout != 0u64 { Wgpu.drop_pipeline_layout(s.effect_filter_pipeline_layout); s.effect_filter_pipeline_layout = 0u64 }
+    if s.effect_lut_pipeline_layout != 0u64 { Wgpu.drop_pipeline_layout(s.effect_lut_pipeline_layout); s.effect_lut_pipeline_layout = 0u64 }
+    s.luts.release()
     if s.effect_transition_pipeline_layout != 0u64 { Wgpu.drop_pipeline_layout(s.effect_transition_pipeline_layout); s.effect_transition_pipeline_layout = 0u64 }
     if s.effect_params_bgl != 0u64 { Wgpu.drop_bind_group_layout(s.effect_params_bgl); s.effect_params_bgl = 0u64 }
     if s.transition_texture_bgl != 0u64 { Wgpu.drop_bind_group_layout(s.transition_texture_bgl); s.transition_texture_bgl = 0u64 }
@@ -404,13 +420,14 @@ priv fn source_image_changed(gpu: GpuState, src: EvaluatedVisualSource) -> bool 
     if src is .Image(img) { gpu.image_file_changed(img.media_id) } else { false }
 }
 
-/// Checks whether any image source nested inside `Filtered` or `Transition` layers changed on disk
+/// Checks whether any color table of the last frame, or any image source nested inside `Filtered` or `Transition` layers changed on disk
 /// since it was last prepared.
 pub fn EffectsSlotState.image_files_changed(
-    _s: EffectsSlotState,
+    s: EffectsSlotState,
     gpu: GpuState,
     layers: Vec<EvaluatedLayer>,
 ) -> bool needs { std.sys.Fs } {
+    if layers.any(|l| l is .Filtered(_) || l is .Transition(_)) && s.luts.files_changed() { return true }
     for layer in layers {
         match layer {
             .Filtered(fl) => {
@@ -672,7 +689,7 @@ priv fn EffectsSlotState.ensure_runtime_pipeline(
         fail RenderError.MissingPreparedShaderEffect { key: "shader_module[${shader_hash}]" }
     }
     let layout = match kind {
-        .Filter => s.effect_filter_pipeline_layout,
+        .Filter => if shader_hash == BUILTIN_CUBE_LUT_SHA256 { s.effect_lut_pipeline_layout } else { s.effect_filter_pipeline_layout },
         .Transition => s.effect_transition_pipeline_layout,
     }
     let pipeline = compile_runtime_pipeline_checked(
@@ -1104,6 +1121,7 @@ priv fn EffectsSlotState.run_intermediate_filter_pass(
     input_bg: u64,
     shader_hash: str,
     uniform_params: [[f32; 4]; 4],
+    lut_bg: u64,
     width: u32,
     height: u32,
     time_secs: f32,
@@ -1130,6 +1148,7 @@ priv fn EffectsSlotState.run_intermediate_filter_pass(
     Wgpu.set_bind_group(pass, 0u32, s.effect_uniform_bind_group, 1u64, e_offs)
     Wgpu.set_bind_group_static(pass, 1u32, input_bg, 0u64, 0u64)
     Wgpu.set_bind_group(pass, 2u32, gpu.uniform_bind_group, 1u64, v_offs)
+    if lut_bg != 0u64 { Wgpu.set_bind_group_static(pass, 3u32, lut_bg, 0u64, 0u64) }
     Wgpu.draw(pass, 6u32, 1u32, 0u32, 0u32)
     Wgpu.end_pass(pass)
     Wgpu.drop_pass(pass)
@@ -1194,6 +1213,7 @@ priv fn EffectsSlotState.render_transition_input_to_canvas_rgba8(
     frame: EvaluatedFrame,
     input: EvaluatedTransitionInput,
     filter_hashes: Vec<str>,
+    filter_luts: Vec<u64>,
     time_secs: f32,
     mut retired: Vec<IntermediateTarget>,
 ) -> IntermediateTarget needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
@@ -1287,11 +1307,11 @@ priv fn EffectsSlotState.render_transition_input_to_canvas_rgba8(
 
     let cur = s.convert_to_straight_alpha(mut gpu, encoder, premul_bg, cw, ch)
     let fi: u64 = 0u64
-    while fi < input.filters.len() && fi < filter_hashes.len() {
+    while fi < input.filters.len() && fi < filter_hashes.len() && fi < filter_luts.len() {
         let next = try {
             s.run_intermediate_filter_pass(
                 mut gpu, queue, encoder, cur.bind_group, filter_hashes[fi],
-                input.filters[fi].uniform_params, cw, ch, time_secs,
+                input.filters[fi].uniform_params, filter_luts[fi], cw, ch, time_secs,
             )?
         } catch {
             e => { cur.drop(); fail e }
@@ -1325,6 +1345,30 @@ priv fn EffectsSlotState.prepare_visual_source(
             text_slot.prepare_caption(mut gpu, queue, project_dir, cp, flags.skip_unimplemented)?
         },
     }
+}
+
+/// The color table that a pass needs: one if it is `cube-lut`, else none.
+priv fn needed_lut(pass: EvaluatedShaderPass, hash: str) -> Option<str> fails { RenderError } {
+    if hash != BUILTIN_CUBE_LUT_SHA256 { return .None }
+    let .Some(path) = pass.lut else { fail RenderError.InvalidField { field: "lut", reason: "`cube-lut` needs a `.cube` file" } }
+    .Some(path.clone())
+}
+
+/// The bind groups of the color tables of `passes`, with 0 for each that has none.
+priv fn EffectsSlotState.lut_bind_groups(
+    s: EffectsSlotState,
+    project_dir: str,
+    passes: Vec<EvaluatedShaderPass>,
+    hashes: Vec<str>,
+) -> Vec<u64> fails { RenderError } {
+    let out: Vec<u64> = []
+    for i in 0..passes.len() {
+        out.push(match needed_lut(passes[i], hashes[i])? {
+            .Some(path) => s.luts.bind_group(project_dir, path)?,
+            .None => 0u64,
+        })
+    }
+    out
 }
 
 struct ValidatedModuleSpec {
@@ -1388,6 +1432,7 @@ pub fn EffectsSlotState.prepare_frame_effects(
     let transition_entries: Vec<ResolvedTransitionEntry> = []
     let validated_modules: Map<str, ValidatedModuleSpec> = Map.new()
     let needed_module_keys: Map<str, bool> = Map.new()
+    let luts: Set<str> = Set.new()
     let needed_prepass_pipes: Map<str, NeededPipeSpec> = Map.new()
     let needed_prepass_pipe_keys: Map<str, bool> = Map.new()
 
@@ -1421,6 +1466,7 @@ pub fn EffectsSlotState.prepare_frame_effects(
                 let fi: u64 = 0u64
                 while fi < filters.len() {
                     let (wgsl, hash) = resolve_shader_pass(filters[fi])?
+                    if needed_lut(filters[fi], hash)? is .Some(path) { let _ = luts.insert(move path) }
                     let mk = runtime_module_key(hash, .Filter)
                     if !validated_modules.contains(mk) {
                         validated_modules.insert(mk.clone(), ValidatedModuleSpec { kind: .Filter, hash: hash.clone(), wgsl: move wgsl })
@@ -1466,6 +1512,7 @@ pub fn EffectsSlotState.prepare_frame_effects(
                 let from_hashes: Vec<str> = []
                 for fp in from_in.filters {
                     let (wgsl, hash) = resolve_shader_pass(fp)?
+                    if needed_lut(fp, hash)? is .Some(path) { let _ = luts.insert(move path) }
                     let mk = runtime_module_key(hash, .Filter)
                     if !validated_modules.contains(mk) {
                         validated_modules.insert(mk.clone(), ValidatedModuleSpec { kind: .Filter, hash: hash.clone(), wgsl: move wgsl })
@@ -1482,6 +1529,7 @@ pub fn EffectsSlotState.prepare_frame_effects(
                 let to_hashes: Vec<str> = []
                 for tp in to_in.filters {
                     let (wgsl, hash) = resolve_shader_pass(tp)?
+                    if needed_lut(tp, hash)? is .Some(path) { let _ = luts.insert(move path) }
                     let mk = runtime_module_key(hash, .Filter)
                     if !validated_modules.contains(mk) {
                         validated_modules.insert(mk.clone(), ValidatedModuleSpec { kind: .Filter, hash: hash.clone(), wgsl: move wgsl })
@@ -1510,6 +1558,8 @@ pub fn EffectsSlotState.prepare_frame_effects(
         }
         layer_idx += 1u64
     }
+
+    s.luts.prepare(mut gpu, queue, project_dir, luts, flags.keep_first_images)?
 
     // Reserve uniform buffer slots up front so buffers never reallocate mid-encoder.
     gpu.ensure_uniform_slots(gpu.next_uniform_slot + prepass_vertex_slots)?
@@ -1543,6 +1593,8 @@ pub fn EffectsSlotState.prepare_frame_effects(
             let last_idx = entry.filters.len() - 1u64
             let final_params = entry.filters[last_idx].uniform_params
             let final_hash = entry.hashes[last_idx].clone()
+            let entry_luts = s.lut_bind_groups(project_dir, entry.filters, entry.hashes)?
+            let final_lut = entry_luts[last_idx]
 
             if entry.filters.len() == 1u64 {
                 if entry.source is .Image(img) {
@@ -1552,6 +1604,7 @@ pub fn EffectsSlotState.prepare_frame_effects(
                     s.prepared_filtered.insert(entry.layer_idx, PreparedFilteredDraw {
                         final_shader_hash: move final_hash,
                         final_params,
+                        final_lut,
                         intermediate: .None,
                         source_width: img.source_width,
                         source_height: img.source_height,
@@ -1573,6 +1626,7 @@ pub fn EffectsSlotState.prepare_frame_effects(
                 s.prepared_filtered.insert(entry.layer_idx, PreparedFilteredDraw {
                     final_shader_hash: move final_hash,
                     final_params,
+                    final_lut,
                     intermediate: .None,
                     source_width: 1u32,
                     source_height: 1u32,
@@ -1595,7 +1649,7 @@ pub fn EffectsSlotState.prepare_frame_effects(
                 let next = try {
                     s.run_intermediate_filter_pass(
                         mut gpu, queue, pre_encoder, cur.bind_group, entry.hashes[pass_i],
-                        entry.filters[pass_i].uniform_params, src_w, src_h, time_secs,
+                        entry.filters[pass_i].uniform_params, entry_luts[pass_i], src_w, src_h, time_secs,
                     )?
                 } catch {
                     e => { cur.drop(); fail e }
@@ -1608,6 +1662,7 @@ pub fn EffectsSlotState.prepare_frame_effects(
             s.prepared_filtered.insert(entry.layer_idx, PreparedFilteredDraw {
                 final_shader_hash: move final_hash,
                 final_params,
+                final_lut,
                 intermediate: .Some(move cur),
                 source_width: src_w,
                 source_height: src_h,
@@ -1623,14 +1678,16 @@ pub fn EffectsSlotState.prepare_frame_effects(
         let ti_idx: u64 = 0u64
         while ti_idx < transition_entries.len() {
             let tr = transition_entries[ti_idx]
+            let from_luts = s.lut_bind_groups(project_dir, tr.from.filters, tr.from_hashes)?
+            let to_luts = s.lut_bind_groups(project_dir, tr.to.filters, tr.to_hashes)?
             let from_t = s.render_transition_input_to_canvas_rgba8(
                 mut gpu, text_slot, queue, pre_encoder, frame, clone_transition_input(tr.from),
-                tr.from_hashes, time_secs, mut retired,
+                tr.from_hashes, from_luts, time_secs, mut retired,
             )?
             let to_t = try {
                 s.render_transition_input_to_canvas_rgba8(
                     mut gpu, text_slot, queue, pre_encoder, frame, clone_transition_input(tr.to),
-                    tr.to_hashes, time_secs, mut retired,
+                    tr.to_hashes, to_luts, time_secs, mut retired,
                 )?
             } catch {
                 e => { from_t.drop(); fail e }
@@ -1766,6 +1823,7 @@ pub fn EffectsSlotState.draw_filtered(
 
     let final_hash = prep.final_shader_hash.clone()
     let final_params = prep.final_params
+    let final_lut = prep.final_lut
     let src_w = prep.source_width
     let src_h = prep.source_height
     let text_box = prep.text_box
@@ -1814,6 +1872,7 @@ pub fn EffectsSlotState.draw_filtered(
     Wgpu.set_bind_group(pass, 0u32, s.effect_uniform_bind_group, 1u64, e_offs)
     Wgpu.set_bind_group_static(pass, 1u32, source_bg, 0u64, 0u64)
     Wgpu.set_bind_group(pass, 2u32, gpu.uniform_bind_group, 1u64, v_offs)
+    if final_lut != 0u64 { Wgpu.set_bind_group_static(pass, 3u32, final_lut, 0u64, 0u64) }
     Wgpu.draw(pass, 6u32, 1u32, 0u32, 0u32)
 }
 

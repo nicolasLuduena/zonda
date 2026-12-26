@@ -1,0 +1,378 @@
+/// The built-in `cube-lut`: `.cube` files of all kinds, good and hostile, and what the shader makes of them, compared
+/// with the same table read on the CPU by `color.CubeLut`.
+namespace render
+
+/// Red rises along x, green along y, and blue in steps over both, so that all six tetrahedra of a cell come up.
+priv fn lt_picture(side: u32) -> RgbaImageBuffer fails { RenderError } {
+    let px: Vec<u8> = []
+    for y in 0..side {
+        for x in 0..side {
+            px.push((x * 255u32 / (side - 1u32)).to_u8())
+            px.push((y * 255u32 / (side - 1u32)).to_u8())
+            px.push(((x * 7u32 + y * 13u32) % 256u32).to_u8())
+            px.push(255u8)
+        }
+    }
+    RgbaImageBuffer.new(side, side, move px)?
+}
+
+priv fn lt_identity(side: u64) -> str {
+    let b: Vec<str> = []
+    b.push("TITLE \"identity\"\nLUT_3D_SIZE $side\n")
+    let top = (side - 1).to_f32()
+    for i in 0..(side * side * side) {
+        b.push("${(i % side).to_f32() / top} ${(i / side % side).to_f32() / top} ${(i / side / side).to_f32() / top}\n")
+    }
+    std.text.join(b, "")
+}
+
+/// Mixes the channels and bends them, partly to below 0 and above 1.
+priv fn lt_look(side: u64, domain: str) -> str {
+    let b: Vec<str> = []
+    b.push("$domain\nLUT_3D_SIZE $side\n")
+    let top = (side - 1).to_f32()
+    for i in 0..(side * side * side) {
+        let (r, g, u) = ((i % side).to_f32() / top, (i / side % side).to_f32() / top, (i / side / side).to_f32() / top)
+        b.push("${r * r * 1.2 - 0.05} ${0.3 * r + 0.7 * g * (1.0 - 0.5 * u)} ${1.0 - u + 0.4 * r * g}\n")
+    }
+    std.text.join(b, "")
+}
+
+priv fn lt_image(filters: Vec<EvaluatedShaderPass>, side: u32) -> EvaluatedLayer {
+    let img = EvaluatedImageLayer {
+        layer_id: "l", media_id: "pic", asset_path: "assets/pic.png", source_width: side, source_height: side,
+        transform: Transform2D { x: side.to_f32() / 2.0, y: side.to_f32() / 2.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 },
+        opacity: 1.0,
+    }
+    if filters.is_empty() { return .Image(img) }
+    .Filtered(EvaluatedFilteredLayer { source: .Some(.Image(img)), filters: clone_shader_passes(filters) })
+}
+
+priv fn lt_frame(layer: EvaluatedLayer, side: u32) -> EvaluatedFrame {
+    EvaluatedFrame {
+        time: 0, composition_id: "c", page_id: .None,
+        canvas_width: side, canvas_height: side, output_width: side, output_height: side,
+        background: ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8),
+        layers: [clone_layer(layer)],
+    }
+}
+
+priv fn lt_most_apart(a: Vec<u8>, b: Vec<u8>) -> i32 {
+    assert a.len() == b.len()
+    let most = 0i32
+    for i in 0..a.len() { most = std.num.max(most, std.num.max(a[i].to_i32() - b[i].to_i32(), b[i].to_i32() - a[i].to_i32())) }
+    most
+}
+
+priv fn lt_decode(v: f32) -> f32 { if v <= 0.04045 { v / 12.92 } else { std.f32.pow((v + 0.055) / 1.055, 2.4) } }
+priv fn lt_encode(v: f32) -> f32 { if v <= 0.0031308 { v * 12.92 } else { 1.055 * std.f32.pow(v, 1.0 / 2.4) - 0.055 } }
+
+/// The picture through the table, on the CPU.
+priv fn lt_expected(pic: RgbaImageBuffer, text: str, strength: f32, linear: bool) -> Vec<u8> fails { color.CubeError } {
+    let lut = color.CubeLut.parse(text)?
+    let out: Vec<u8> = []
+    for i in 0..(pic.pixels.len() / 4) {
+        let c: [f32; 3] = [pic.pixels[i * 4].to_f32() / 255.0, pic.pixels[i * 4 + 1].to_f32() / 255.0, pic.pixels[i * 4 + 2].to_f32() / 255.0]
+        let at = if linear { color.Rgb.new(lt_decode(c[0]), lt_decode(c[1]), lt_decode(c[2])) } else { color.Rgb.new(c[0], c[1], c[2]) }
+        let got = lut.sample(at, .Tetrahedral)
+        let to: [f32; 3] = [got.r, got.g, got.b]
+        for k in 0..3u64 {
+            let v = std.f32.clamp(to[k], 0.0, 1.0)
+            let looked = if linear { lt_encode(v) } else { v }
+            out.push((std.f32.clamp(c[k] + (looked - c[k]) * strength, 0.0, 1.0) * 255.0 + 0.5).to_u8())
+        }
+        out.push(255u8)
+    }
+    out
+}
+
+priv fn lt_project(tag: str, side: u32) -> (str, RgbaImageBuffer) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, RenderError } {
+    let dir = temp_test_dir(tag)?
+    std.sys.Fs.make_dir_all("$dir/assets/luts")?
+    let pic = lt_picture(side)?
+    std.sys.Fs.write("$dir/assets/pic.png", encode_png_bytes(pic)?)?
+    (dir, move pic)
+}
+
+priv fn lt_write(dir: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write("$dir/assets/luts/$name", std.bytes.of_str(text))?
+}
+
+test "a .cube table is refused for its size, its numbers, its domain and its length" {
+    let good = parse_lut(lt_identity(2))?
+    assert good.side == 2 && good.colors.len() == 8 && good.low == color.Rgb.new(0.0, 0.0, 0.0) && good.high == color.Rgb.new(1.0, 1.0, 1.0)
+    assert parse_lut(lt_identity(65))?.colors.len() == 274625
+    // As large as numbers may be.
+    let _ = parse_lut("DOMAIN_MIN -65504 0 0\nDOMAIN_MAX 65504 1 1\nLUT_3D_SIZE 2\n${"-65504 65504 0\n".repeat(8)}")?
+
+    let rows = "0 0 0\n".repeat(8)
+    let bad: Vec<str> = [
+        "", "not a table", "\u{0}\u{1}\u{2}",
+        // Sizes.
+        "LUT_3D_SIZE 0\n", "LUT_3D_SIZE 1\n0 0 0\n", "LUT_3D_SIZE 66\n", "LUT_3D_SIZE 256\n", "LUT_3D_SIZE -2\n$rows",
+        "LUT_3D_SIZE 18446744073709551617\n$rows", "LUT_3D_SIZE 2.5\n$rows", "LUT_1D_SIZE 2\n0 0 0\n1 1 1\n", rows.clone(),
+        // Numbers.
+        "LUT_3D_SIZE 2\nnan 0 0\n${"0 0 0\n".repeat(7)}", "LUT_3D_SIZE 2\n0 inf 0\n${"0 0 0\n".repeat(7)}",
+        "LUT_3D_SIZE 2\n0 0 -inf\n${"0 0 0\n".repeat(7)}", "LUT_3D_SIZE 2\n0 0 1e39\n${"0 0 0\n".repeat(7)}",
+        "LUT_3D_SIZE 2\n65505 0 0\n${"0 0 0\n".repeat(7)}", "LUT_3D_SIZE 2\n0 0 -70000\n${"0 0 0\n".repeat(7)}",
+        "LUT_3D_SIZE 2\n0 0\n${"0 0 0\n".repeat(7)}", "LUT_3D_SIZE 2\n0 0 0 0\n${"0 0 0\n".repeat(7)}",
+        // Domains.
+        "DOMAIN_MIN 1 1 1\nDOMAIN_MAX 0 0 0\nLUT_3D_SIZE 2\n$rows", "DOMAIN_MAX 1 0 1\nLUT_3D_SIZE 2\n$rows",
+        "DOMAIN_MAX 1 1 0.00000001\nLUT_3D_SIZE 2\n$rows", "DOMAIN_MAX 1 1 nan\nLUT_3D_SIZE 2\n$rows",
+        "DOMAIN_MAX 1 1 inf\nLUT_3D_SIZE 2\n$rows", "DOMAIN_MAX 1 1 65505\nLUT_3D_SIZE 2\n$rows",
+        "DOMAIN_MIN -3e38 0 0\nDOMAIN_MAX 3e38 1 1\nLUT_3D_SIZE 2\n$rows",
+        // Too few rows and too many.
+        "LUT_3D_SIZE 2\n${"0 0 0\n".repeat(7)}", "LUT_3D_SIZE 65\n$rows", "LUT_3D_SIZE 2\n${"0 0 0\n".repeat(9)}",
+    ]
+    for text in bad { assert (try parse_lut(text)) is .Err(.InvalidLut { .. }) }
+    assert (try parse_lut("#".repeat(MAX_LUT_FILE_BYTES + 1))) is .Err(.AssetTooLarge { .. })
+}
+
+test "a .cube file is read only from the project's assets, and only when it is a file of a fair size" {
+    provide { std.sys.Host } {
+        let (dir, _) = lt_project("lut-files", 2u32)?
+        let text = lt_identity(2)
+        lt_write(dir, "ok.cube", text)?
+        assert read_project_lut(dir, "assets/luts/ok.cube")?.side == 2
+
+        // Out of the assets, by name and by link.
+        std.sys.Fs.write("$dir/outside.cube", std.bytes.of_str(text))?
+        std.sys.Fs.symlink("$dir/outside.cube", "$dir/assets/luts/link.cube")?
+        std.sys.Fs.symlink(dir, "$dir/assets/up")?
+        for path in [
+            "assets/../outside.cube", "outside.cube", "$dir/outside.cube", "/etc/passwd", "assets/luts/link.cube", "assets/up/outside.cube",
+            "assets\\luts\\ok.cube", "", "assets/luts/ok.cube\u{0}", "assets/pic.png",
+        ] {
+            assert (try read_project_lut(dir, path)) is .Err(.PathTraversal { .. })
+        }
+        // A link that stays inside is fine.
+        std.sys.Fs.symlink("$dir/assets/luts/ok.cube", "$dir/assets/luts/inside.cube")?
+        assert read_project_lut(dir, "assets/luts/inside.cube")?.side == 2
+
+        // A folder, a named pipe (without waiting for it), nothing at all, too much, and no text.
+        std.sys.Fs.make_dir_all("$dir/assets/luts/folder.cube")?
+        assert (try read_project_lut(dir, "assets/luts/folder.cube")).is_err()
+        let cmd = std.sys.command("/usr/bin/mkfifo")
+        std.sys.arg(mut cmd, "$dir/assets/luts/pipe.cube")
+        assert std.sys.Process.run_status(cmd)?.status is .Code { code: 0 }
+        assert (try read_project_lut(dir, "assets/luts/pipe.cube")) is .Err(.InvalidLut { .. })
+        assert (try read_project_lut(dir, "assets/luts/none.cube")) is .Err(.Io { .. })
+        std.sys.Fs.write("$dir/assets/luts/huge.cube", Vec.filled(MAX_LUT_FILE_BYTES + 1, 35u8))?
+        assert (try read_project_lut(dir, "assets/luts/huge.cube")) is .Err(.AssetTooLarge { .. })
+        std.sys.Fs.write("$dir/assets/luts/bytes.cube", [255u8, 254u8, 0u8])?
+        assert (try read_project_lut(dir, "assets/luts/bytes.cube")) is .Err(.InvalidLut { .. })
+        rm_tree(dir)
+    }
+}
+
+test "the shader reads a .cube table as the CPU does, alone, in a chain and in a transition" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let (dir, pic) = lt_project("lut-gpu", 64u32)?
+        let looks: Vec<(str, str)> = [
+            ("two.cube", lt_look(2, "# two")), ("many.cube", lt_look(33, "TITLE \"33\"")),
+            ("wide.cube", lt_look(9, "DOMAIN_MIN -0.25 0 0.1\nDOMAIN_MAX 1.5 1 0.8")),
+        ]
+        for (name, text) in looks { lt_write(dir, name, text)? }
+        for side in [2u64, 17u64, 65u64] { lt_write(dir, "same$side.cube", lt_identity(side))? }
+
+        let gpu = OffscreenGpu.new()?
+        let renderer = SceneRenderer.new()
+        for side in [2u64, 17u64, 65u64] {
+            for linear in [false, true] {
+                let same = gpu.render_frame_rgba(mut renderer, dir, lt_frame(lt_image([EvaluatedShaderPass.cube_lut("f", "assets/luts/same$side.cube", 1.0, linear)], 64u32), 64u32))?
+                assert lt_most_apart(same.pixels, pic.pixels) <= 1i32
+            }
+        }
+        for (name, text) in looks {
+            for (strength, linear) in [(1.0f32, false), (0.4f32, false), (1.0f32, true), (0.0f32, true)] {
+                let want = lt_expected(pic, text, strength, linear)?
+                let one = EvaluatedShaderPass.cube_lut("f", "assets/luts/$name", strength, linear)
+                let got = gpu.render_frame_rgba(mut renderer, dir, lt_frame(lt_image([clone_shader_pass(one)], 64u32), 64u32))?
+                assert lt_most_apart(got.pixels, want) <= 2i32
+                if strength == 0.0 { assert got.pixels == pic.pixels }
+                if strength == 1.0 { assert lt_most_apart(got.pixels, pic.pixels) > 40i32 }
+
+                // Before another filter, where it draws into a texture of its own.
+                let same = EvaluatedShaderPass.cube_lut("g", "assets/luts/same17.cube", 1.0, false)
+                let chained = gpu.render_frame_rgba(mut renderer, dir, lt_frame(lt_image([clone_shader_pass(one), same], 64u32), 64u32))?
+                assert lt_most_apart(chained.pixels, want) <= 2i32
+            }
+        }
+        let look = EvaluatedShaderPass.cube_lut("f", "assets/luts/many.cube", 1.0, false)
+        let .Filtered(filtered) = lt_image([look], 64u32) else { assert false; return }
+        let .Image(plain) = lt_image([], 64u32) else { assert false; return }
+        let .Some(source) = filtered.source else { assert false; return }
+        for (progress, text) in [(0.0f32, Option<str>.Some(lt_look(33, ""))), (1.0f32, Option<str>.None)] {
+            let tr = EvaluatedLayer.Transition(EvaluatedTransitionLayer {
+                transition_id: "t",
+                from: .Some(EvaluatedTransitionInput { source: clone_visual_source(source), filters: clone_shader_passes(filtered.filters) }),
+                to: .Some(EvaluatedTransitionInput { source: .Image(plain.clone()), filters: [] }),
+                shader: .Some(EvaluatedShaderPass.builtin("x", "crossfade", .Crossfade, zero_effect_params())),
+                progress,
+            })
+            let got = gpu.render_frame_rgba(mut renderer, dir, lt_frame(tr, 64u32))?
+            let want = match text { .Some(t) => lt_expected(pic, t, 1.0, false)?, .None => pic.pixels.clone() }
+            assert lt_most_apart(got.pixels, want) <= 2i32
+        }
+        renderer.release_gpu()
+        gpu.close()
+        rm_tree(dir)
+    }
+}
+
+test "color tables make room for each other, follow their file, and go with the GPU" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let (dir, pic) = lt_project("lut-cache", 16u32)?
+        for i in 0..(MAX_CACHED_LUTS + 4) { lt_write(dir, "l$i.cube", lt_identity(2 + i % 3))? }
+        let gpu = OffscreenGpu.new()?
+        let renderer = SceneRenderer.new()
+        for i in 0..(MAX_CACHED_LUTS + 4) {
+            let got = gpu.render_frame_rgba(mut renderer, dir, lt_frame(lt_image([EvaluatedShaderPass.cube_lut("f", "assets/luts/l$i.cube", 1.0, false)], 16u32), 16u32))?
+            assert lt_most_apart(got.pixels, pic.pixels) <= 1i32
+            assert renderer.cached_lut_count() == std.num.min(i + 1, MAX_CACHED_LUTS)
+        }
+        // As many as fit, some of them new, and one more.
+        let passes: Vec<EvaluatedShaderPass> = []
+        for i in 0..MAX_CACHED_LUTS { passes.push(EvaluatedShaderPass.cube_lut("f$i", "assets/luts/l$i.cube", 1.0, false)) }
+        let _ = gpu.render_frame_rgba(mut renderer, dir, lt_frame(lt_image(passes, 16u32), 16u32))?
+        assert renderer.cached_lut_count() == MAX_CACHED_LUTS
+        passes.push(EvaluatedShaderPass.cube_lut("more", "assets/luts/l${MAX_CACHED_LUTS}.cube", 1.0, false))
+        assert (try gpu.render_frame_rgba(mut renderer, dir, lt_frame(lt_image(passes, 16u32), 16u32))) is .Err(.ShaderComplexityExceeded { .. })
+
+        // None, or one that isn't there.
+        let bare = EvaluatedShaderPass.builtin("f", "cube-lut", .CubeLut, zero_effect_params())
+        assert (try gpu.render_frame_rgba(mut renderer, dir, lt_frame(lt_image([bare], 16u32), 16u32))) is .Err(.InvalidField { field: "lut", .. })
+        let gone = EvaluatedShaderPass.cube_lut("f", "assets/luts/gone.cube", 1.0, false)
+        assert (try gpu.render_frame_rgba(mut renderer, dir, lt_frame(lt_image([gone], 16u32), 16u32))) is .Err(.Io { .. })
+
+        // The file changes, then breaks, then is gone: the picture follows, and then keeps the last colors.
+        let frame = lt_frame(lt_image([EvaluatedShaderPass.cube_lut("f", "assets/luts/l0.cube", 1.0, false)], 16u32), 16u32)
+        let _ = gpu.render_frame_rgba(mut renderer, dir, frame)?
+        assert !renderer.frame_image_files_changed(frame)
+        lt_write(dir, "l0.cube", lt_look(5, "# new"))?
+        assert renderer.frame_image_files_changed(frame)
+        let looked = gpu.render_frame_rgba(mut renderer, dir, frame)?
+        assert lt_most_apart(looked.pixels, lt_expected(pic, lt_look(5, ""), 1.0, false)?) <= 2i32
+        assert !renderer.frame_image_files_changed(frame)
+        lt_write(dir, "l0.cube", "LUT_3D_SIZE 2\n0 0 0\n")?
+        assert gpu.render_frame_rgba(mut renderer, dir, frame)?.pixels == looked.pixels
+        std.sys.Fs.remove("$dir/assets/luts/l0.cube")?
+        assert gpu.render_frame_rgba(mut renderer, dir, frame)?.pixels == looked.pixels
+        lt_write(dir, "l0.cube", lt_identity(2))?
+        assert lt_most_apart(gpu.render_frame_rgba(mut renderer, dir, frame)?.pixels, pic.pixels) <= 1i32
+
+        // Another device, a lost one, and none.
+        let second = OffscreenGpu.new()?
+        assert lt_most_apart(second.render_frame_rgba(mut renderer, dir, frame)?.pixels, pic.pixels) <= 1i32
+        assert renderer.cached_lut_count() == 1
+        second.destroy_for_test()
+        assert (try second.render_frame_rgba(mut renderer, dir, frame)) is .Err(.DeviceLost { .. })
+        renderer.release_gpu()
+        assert renderer.cached_lut_count() == 0
+        assert lt_most_apart(gpu.render_frame_rgba(mut renderer, dir, frame)?.pixels, pic.pixels) <= 1i32
+        renderer.release_gpu()
+        second.close()
+        gpu.close()
+        rm_tree(dir)
+    }
+}
+
+test "a color table gets from the project to the picture, also as JSON" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let (dir, pic) = lt_project("lut-doc", 16u32)?
+        lt_write(dir, "look.cube", lt_look(5, "# look"))?
+        let pass = zonda.doc.EvaluatedShaderPass {
+            binding_id: "f", shader_id: "cube-lut", kind: .Filter, source: .Inline { wgsl: "" },
+            expected_sha256: .Some(BUILTIN_CUBE_LUT_SHA256),
+            uniform_params: [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]],
+            builtin_effect: .Some(.CubeLut),
+            lut: .Some("assets/luts/look.cube"),
+        }
+        let doc = zonda.doc.EvaluatedFrame {
+            time: zonda.time.Ticks.new(0), composition_id: "c", page_id: .None,
+            canvas_width: 16u32, canvas_height: 16u32, output_width: 16u32, output_height: 16u32,
+            background: doc_color_from_render(ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8)),
+            layers: [.Filtered(zonda.doc.EvaluatedFilteredLayer {
+                source: .Image(zonda.doc.EvaluatedImageLayer {
+                    layer_id: "l", media_id: "pic", asset_path: "assets/pic.png", source_width: 16u32, source_height: 16u32,
+                    transform: doc_transform_from_render(Transform2D { x: 8.0, y: 8.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 }),
+                    opacity: 1.0,
+                }),
+                filters: [pass],
+            })],
+        }
+        let want = lt_expected(pic, lt_look(5, ""), 1.0, false)?
+        let gpu = OffscreenGpu.new()?
+        let renderer = SceneRenderer.new()
+        assert lt_most_apart(gpu.render_frame_rgba(mut renderer, dir, EvaluatedFrame.from_doc(doc))?.pixels, want) <= 2i32
+        let .Frame(parsed) = parse_picture_json(doc.to_picture_json())? else { assert false; return }
+        assert lt_most_apart(gpu.render_frame_rgba(mut renderer, dir, parsed)?.pixels, want) <= 2i32
+        renderer.release_gpu()
+        gpu.close()
+        rm_tree(dir)
+    }
+}
+
+test "an export stops when a color table that made room changed meanwhile" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let (dir, _) = lt_project("lut-export", 16u32)?
+        for i in 0..(MAX_CACHED_LUTS + 1) { lt_write(dir, "l$i.cube", lt_look(3, "# $i"))? }
+        let gpu = OffscreenGpu.new()?
+        let renderer = SceneRenderer.for_export()
+        let frame = lt_frame(lt_image([EvaluatedShaderPass.cube_lut("f", "assets/luts/l0.cube", 1.0, false)], 16u32), 16u32)
+        let first = gpu.render_frame_rgba(mut renderer, dir, frame)?
+        // While it is on the GPU it stays as it was.
+        lt_write(dir, "l0.cube", lt_identity(4))?
+        assert gpu.render_frame_rgba(mut renderer, dir, frame)?.pixels == first.pixels
+        for i in 1..(MAX_CACHED_LUTS + 1) {
+            let _ = gpu.render_frame_rgba(mut renderer, dir, lt_frame(lt_image([EvaluatedShaderPass.cube_lut("f", "assets/luts/l$i.cube", 1.0, false)], 16u32), 16u32))?
+        }
+        assert (try gpu.render_frame_rgba(mut renderer, dir, frame)) is .Err(.InvalidField { field: "lut", .. })
+        // One that did not change is read again.
+        let _ = gpu.render_frame_rgba(mut renderer, dir, lt_frame(lt_image([EvaluatedShaderPass.cube_lut("f", "assets/luts/l1.cube", 1.0, false)], 16u32), 16u32))?
+        renderer.release_gpu()
+        gpu.close()
+        rm_tree(dir)
+    }
+}
+
+test "cube-lut and agx-tone-map keep the alpha of a picture" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let (dir, _) = lt_project("lut-alpha", 2u32)?
+        // Lifts black, so that a color where there is no picture would show.
+        lt_write(dir, "lift.cube", "LUT_3D_SIZE 2\n${"0.9 0.6 0.3\n".repeat(8)}")?
+        let gpu = OffscreenGpu.new()?
+        let renderer = SceneRenderer.new()
+        let agx = zero_effect_params()
+        agx[0] = [1.0, 2.0, 1.0, 0.0]
+        for pass in [
+            EvaluatedShaderPass.cube_lut("f", "assets/luts/lift.cube", 1.0, false),
+            EvaluatedShaderPass.builtin("f", "agx-tone-map", .AgxToneMap, agx),
+        ] {
+            let solid: Vec<u8> = []
+            for alpha in [255u8, 128u8, 0u8] {
+                std.sys.Fs.write("$dir/assets/pic.png", make_solid_png_bytes(2u32, 2u32, [200u8, 120u8, 60u8, alpha])?)?
+                for back in [0u8, 255u8] {
+                    let frame = lt_frame(lt_image([clone_shader_pass(pass)], 2u32), 2u32)
+                    frame.background = ColorRgba.from_u8(back, back, back, 255u8)
+                    let got = gpu.render_frame_rgba(mut renderer, dir, frame)?.pixels
+                    if alpha == 255u8 { solid = got.clone() }
+                    for k in 0..3u64 {
+                        // The filtered color over the background, by the alpha of the picture.
+                        let a = alpha.to_i32()
+                        let want = (solid[k].to_i32() * a + back.to_i32() * (255i32 - a) + 127i32) / 255i32
+                        assert got[k].to_i32() - want <= 2i32 && want - got[k].to_i32() <= 2i32
+                        if alpha == 0u8 { assert got[k] == back }
+                    }
+                }
+                // On nothing, the alpha itself.
+                let bare = lt_frame(lt_image([clone_shader_pass(pass)], 2u32), 2u32)
+                bare.background = ColorRgba.from_u8(0u8, 0u8, 0u8, 0u8)
+                assert gpu.render_frame_rgba(mut renderer, dir, bare)?.pixels[3] == alpha
+            }
+        }
+        renderer.release_gpu()
+        gpu.close()
+        rm_tree(dir)
+    }
+}

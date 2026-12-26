@@ -505,3 +505,68 @@ test "serde externally-tagged enum map forms, Syntax/Data classes, and f32 integ
     assert pos_json == "{\"type\":\"scalar\",\"value\":9.0072e15}" || pos_json == "{\"type\":\"scalar\",\"value\":9.0072e+15}"
     assert neg_json == "{\"type\":\"scalar\",\"value\":-9.0072e15}" || neg_json == "{\"type\":\"scalar\",\"value\":-9.0072e+15}"
 }
+
+/// The built-in `cube-lut` and `vignette`, and `binding` on the layer of the static page.
+priv fn lut_ext(binding: ShaderFilterBinding) -> AppliedShaderEffectsExt {
+    let ext = AppliedShaderEffectsExt.default()
+    for (id, digest) in [("cube-lut", BUILTIN_CUBE_LUT_SHA256), ("vignette", BUILTIN_VIGNETTE_SHA256)] {
+        ext.shaders.insert(id.clone(), ShaderAsset {
+            id: id.clone(), name: id.clone(), kind: .Filter, sha256: .Some(digest.clone()),
+            source: .Inline { wgsl: zonda.data.builtin_effect_wgsl_by_digest(digest, "filter") ?? "" },
+        })
+    }
+    let layers: Map<str, Vec<ShaderFilterBinding>> = Map.new()
+    layers.insert("layer-hero", [binding.clone()])
+    let pages: Map<str, Map<str, Vec<ShaderFilterBinding>>> = Map.new()
+    pages.insert("page-1", move layers)
+    ext.layer_filters.insert("comp-static", move pages)
+    ext
+}
+
+test "a filter's color table is kept, evaluated and written only where there is one" {
+    let project = build_shader_test_project()?
+    write_shader_effects_ext(mut project, lut_ext(ShaderFilterBinding { id: "fx", shader_id: "cube-lut", lut: .Some("assets/luts/look.cube") }))?
+    let written = project.to_json_pretty()?
+    assert written.contains("\"lut\": \"assets/luts/look.cube\"")
+    let again = Project.from_json_str(written)?
+    assert again.to_json_pretty()? == written
+    let .Some(ext) = read_shader_effects_ext(again)? else { assert false; return }
+    let .Some(pages) = ext.layer_filters.lookup("comp-static") else { assert false; return }
+    let .Some(layers) = pages.lookup("page-1") else { assert false; return }
+    let .Some(chain) = layers.lookup("layer-hero") else { assert false; return }
+    assert chain[0].lut == .Some("assets/luts/look.cube")
+
+    // Without one the JSON is as it was before there were color tables.
+    let plain = build_shader_test_project()?
+    write_shader_effects_ext(mut plain, lut_ext(ShaderFilterBinding { id: "fx", shader_id: "vignette" }))?
+    let before = plain.to_json_pretty()?
+    assert !before.contains("\"lut\"")
+    assert Project.from_json_str(before)?.to_json_pretty()? == before
+
+    // Other fields are still refused.
+    assert (try { Project.from_json_str(written.replace("\"lut\":", "\"luts\":"))?.validate()? }).is_err()
+}
+
+test "only cube-lut has a color table, it needs one, and it is a .cube file under assets/" {
+    let project = build_shader_test_project()?
+    let bare = lut_ext(ShaderFilterBinding { id: "fx", shader_id: "cube-lut" })
+    assert (try write_shader_effects_ext(mut project, bare)) is .Err(.InvalidField { field: "shader_filter.lut", .. })
+    let other = lut_ext(ShaderFilterBinding { id: "fx", shader_id: "vignette", lut: .Some("assets/a.cube") })
+    assert (try write_shader_effects_ext(mut project, other)) is .Err(.InvalidField { field: "shader_filter.lut", .. })
+    // One that says it is `cube-lut` and has another text.
+    let forged = lut_ext(ShaderFilterBinding { id: "fx", shader_id: "cube-lut", lut: .Some("assets/a.cube") })
+    forged.shaders.insert("cube-lut", make_filter_asset("cube-lut", .Inline { wgsl: SAMPLE_FILTER_WGSL.clone() }, .None))
+    assert (try write_shader_effects_ext(mut project, forged)) is .Err(.InvalidField { field: "shader_filter.lut", .. })
+
+    validate_relative_lut_path("assets/a.cube")?
+    validate_relative_lut_path("assets/luts/B.CUBE")?
+    for path in [
+        "", "a.cube", "/assets/a.cube", "../assets/a.cube", "assets/../a.cube", "assets/luts/../../a.cube", "plugins/a.cube",
+        "assets\\a.cube", "assets/a\u{0}.cube", "assets/a\n.cube", "assets/${"a".repeat(600)}.cube",
+    ] {
+        assert (try validate_relative_lut_path(path)) is .Err(.PathTraversal { .. })
+        let bad = lut_ext(ShaderFilterBinding { id: "fx", shader_id: "cube-lut", lut: .Some(path.clone()) })
+        assert (try write_shader_effects_ext(mut project, bad)) is .Err(.PathTraversal { .. })
+    }
+    assert (try validate_relative_lut_path("assets/a.png")) is .Err(.InvalidField { field: "shader_filter.lut", .. })
+}
