@@ -20,7 +20,7 @@ Outside the host there are three: `pkg/ui/routing/routes.blood` keeps decorative
 order, and `pkg/ui/slab/field.blood`, `routing/ephemera.blood` and `step.blood` let the pointer select
 in single-line fields (`press_field`, `drag_field`), which upstream only places the caret in. The test
 of that is in `apps/kit/kit_tests.blood`. And in `step.blood` and `routing/ephemera.blood` Space presses the
-control that Tab went to (`tabbed`, `tabbed_press`) before a shortcut of the window with `View.key` gets
+control that Tab or a screen reader went to (`tabbed`, `tabbed_press`) before a shortcut of the window with `View.key` gets
 it, as Space is for playing. Upstream asks the shortcuts first, and a view can't know what has the focus.
 The test is in `apps/zonda_ui/panels/player/panel_tests.blood`.
 `pkg/ui/linux/third_party` also gained:
