@@ -34,7 +34,10 @@ pub fn view_global_permission_banner(mut v: ui.View<Msg>, s: State, desk: zonda_
     }
 
     let target_thread_id = pending.thread_id.clone()
-    let heading = desk.say("chat-permission-other-thread")
+    let args = zonda.i18n.Args.new()
+    args.text("agent", desk.say(profile_label_key(s.who_asks(pending))))
+    args.text("name", conversation_name(s.pane.title_of(target_thread_id), desk))
+    let heading = desk.say_with("chat-permission-other-thread", args)
     let action = pending.request.title.clone() ?? desk.say("chat-permission-unnamed-action")
     let review_label = desk.say("chat-permission-review-button")
 
@@ -67,8 +70,9 @@ priv fn view_action(mut v: ui.View<Msg>, key: str, action: str, thread_id: str, 
     kit.selectable_text(mut v, key, action, kit.sans(13.0, ui.FACE_REGULAR), desk.theme.text_primary, spot, desk.text, desk.theme, text_msg)
 }
 
-/// The agent's question: what it wants to do, and one button per answer it offered, in the
-/// agent's order. Nothing happens until one is pressed.
+/// The AI's question: what it wants to do, and one button per answer it offered, in its order. Nothing happens until
+/// one is pressed, and none can be in the first moment: see `State.mind_question`. In a small window it scrolls, so
+/// that the message box stays.
 pub fn view_permission_prompt(
     mut v: ui.View<Msg>,
     s: State,
@@ -78,51 +82,138 @@ pub fn view_permission_prompt(
 ) {
     let t = desk.theme
     let req = prompt.request
-    let agent_name = desk.say(profile_label_key(pane_active_profile(s.pane)))
-    let question = desk.say_about("chat-permission-question", "agent", agent_name)
+    let args = zonda.i18n.Args.new()
+    args.text("agent", desk.say(profile_label_key(s.who_asks(prompt))))
+    args.text("name", conversation_name(s.pane.title_of(prompt.thread_id), desk))
+    // Which conversation asks goes without saying only while it is on screen.
+    let is_on_screen = !s.list_open && desk.layout.selection.active_chat_tab == .Chat
+    let question = desk.say_with(if is_on_screen { "chat-permission-question" } else { "chat-permission-question-in" }, args)
     let action = req.title.clone() ?? desk.say("chat-permission-unnamed-action")
-    let primary_index = permission_primary_option_index(req)
+    let room = width - 24.0
 
-    v.col("chat-permission-prompt", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-        probe.name(mut v, "chat-permission-prompt")
-        probe.note(mut v, .Label, question)
-        let key = "chat-permission-question"
-        kit.banner_box(mut v, key, .Warning, t) { mut v =>
-            kit.banner_message(mut v, key, question, text_spot(prompt.thread_id, key, width), desk.text, t, text_msg)
-            view_action(mut v, "chat-permission-action", action, prompt.thread_id, width, desk)
-
-            v.row("chat-permission-options", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
-                probe.name(mut v, "chat-permission-options")
-                for index in 0u64..req.options.len() {
-                    let option = req.options[index]
-                    let agent_worded = permission_uses_agent_wording(req, option)
-                    let label = if agent_worded {
-                        option.name.clone()
-                    } else {
-                        desk.say(permission_option_label_key(option.kind))
+    v.scroll("chat-permission-room", ui.Box { w: .Fill, h: .Hug, max_h: room_for_question(s, v.height()) }) { mut v =>
+        v.col("chat-permission-prompt", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+            probe.name(mut v, "chat-permission-prompt")
+            probe.note(mut v, .Label, question)
+            let key = "chat-permission-question"
+            kit.banner_box(mut v, key, .Warning, t) { mut v =>
+                kit.banner_message(mut v, key, question, text_spot(prompt.thread_id, key, width), desk.text, t, text_msg)
+                view_action(mut v, "chat-permission-action", action, prompt.thread_id, width, desk)
+                v.col("chat-permission-options", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                    probe.name(mut v, "chat-permission-options")
+                    let answers = answers_of(req, desk)
+                    let lines = lines_of(mut v, answers.view_of(), room)
+                    for i in 0..lines.len() {
+                        v.row("line-$i", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                            for n in lines[i] {
+                                let say = Msg.AnswerPermission { thread_id: prompt.thread_id.clone(), request_id: req.request_id.clone(), option_id: .Some(req.options[n].option_id.clone()) }
+                                view_answer(mut v, "chat-permission-option-$n", answers[n], !s.is_question_new, room, t, move say)
+                            }
+                        }
                     }
-                    // Only the agent knows what a standing answer covers, so its words are the tooltip.
-                    let tooltip = if permission_option_is_standing(option.kind) && !agent_worded && !option.name.is_empty() {
-                        option.name.clone()
-                    } else {
-                        desk.say(permission_option_tooltip_key(option.kind))
-                    }
-                    let is_primary = primary_index == .Some(index)
-                    let kind: kit.ButtonKind = if is_primary { .Primary } else { .Secondary }
-                    kit.button(
-                        mut v,
-                        "chat-permission-option-${index}",
-                        label,
-                        kit.ButtonSpec { kind, size: .Md, tooltip },
-                        t,
-                        Msg.AnswerPermission {
-                            thread_id: prompt.thread_id.clone(),
-                            request_id: req.request_id.clone(),
-                            option_id: .Some(option.option_id.clone()),
-                        },
-                    )
                 }
             }
         }
     }
+}
+
+/// An answer to choose, in words.
+struct PermissionAnswer {
+    label: str
+    /// What it covers, under the label. Every answer that also holds for later has one, so that it never looks like
+    /// one that holds once.
+    more: str
+    tooltip: str
+    is_primary: bool
+}
+
+priv fn answers_of(req: zonda.acp.PermissionRequest, desk: zonda_ui.Desk) -> Vec<PermissionAnswer> {
+    let primary = permission_primary_option_index(req)
+    let all: Vec<PermissionAnswer> = []
+    for i in 0u64..req.options.len() {
+        let option = req.options[i]
+        let tooltip = desk.say(permission_option_tooltip_key(option.kind))
+        let said = zonda_ui.panels.time_travel.one_line(option.name)
+        // Only the AI knows what its answer covers, unless it says no more than the label.
+        let has_said = said != "" && !says_no_more(std.text.lower(said))
+        let more = if permission_option_is_standing(option.kind) { if has_said { said } else { tooltip.clone() } } else if permission_uses_agent_wording(req, option) { said } else { "" }
+        all.push(PermissionAnswer { label: desk.say(permission_option_label_key(option.kind)), more, tooltip, is_primary: primary == .Some(i) })
+    }
+    all
+}
+
+priv fn says_no_more(said: str) -> bool { match said { "always allow" | "allow always" | "always deny" | "deny always" | "always reject" | "reject always" => true, _ => false } }
+
+/// Which answers stand beside each other. One with words under it has a line of its own.
+priv fn lines_of(mut v: ui.View<Msg>, answers: [PermissionAnswer], room: f32) -> Vec<Vec<u64>> {
+    let lines: Vec<Vec<u64>> = []
+    let left: f32 = 0.0
+    for i in 0u64..answers.len {
+        let w = if answers[i].more == "" { std.f32.ceil(v.measure_text(answers[i].label, kit.sans(kit.TYPE_UI_PT, ui.FACE_SEMIBOLD))) + 24.0 } else { room }
+        if lines.is_empty() || w + 6.0 > left { lines.push([]); left = room } else { left -= 6.0 }
+        left -= w
+        lines[lines.len() - 1].push(i)
+    }
+    lines
+}
+
+priv fn view_answer(mut v: ui.View<Msg>, key: str, one: PermissionAnswer, can_press: bool, room: f32, t: kit.Theme, move msg: Msg) {
+    if one.more == "" {
+        kit.button(mut v, key, one.label, kit.ButtonSpec { kind: if one.is_primary { .Primary } else { .Secondary }, size: .Md, tooltip: one.tooltip.clone(), disabled: !can_press }, t, move msg)
+        return
+    }
+    let look = zonda_ui.pressable(t.bg_surface_raised, if can_press { t.bg_surface_hover } else { t.bg_surface_raised }, t, ui.Insets.xy(9.0, 5.0))
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 1.0, style: v.style(look) }) { mut v =>
+        if can_press { v.on_click(move msg) } else { let _ = move msg; v.describe(ui.DISABLED, "") }
+        probe.name(mut v, key)
+        probe.note(mut v, .Role, "button")
+        probe.note(mut v, .Label, "${one.label}. ${one.more}")
+        probe.note(mut v, .Help, one.tooltip)
+        let font = kit.font_ui_medium()
+        zonda_ui.unbroken(mut v, "label", one.label, font, v.style(ui.Style { font, color: .Some(if can_press { t.text_primary } else { t.text_disabled }) }))
+        v.text_box("more", one.more, .Fixed { pt: room - 22.0 }, .Hug, v.style(ui.Style { font: kit.font_small(), color: .Some(if can_press { t.text_secondary } else { t.text_disabled }) }))
+        probe.name(mut v, "$key-more")
+    }
+}
+
+// ---- Who asks, and since when
+
+/// How long a question is on screen before an answer to it can be pressed. Somebody who was about to press something
+/// else there has seen it by then.
+priv const TOO_SOON_NS: u64 = 500_000_000
+
+/// The AI whose turn this is. The one in use can be another by now.
+fn State.who_asks(s: State, prompt: ChatPermissionPrompt) -> zonda.chats.AgentProfileKind {
+    let chat = Option.Some(prompt.thread_id.clone())
+    for one in s.waiting.taken { if one.turn_id == prompt.turn_id && one.message.thread_id == chat && s.is_here(one.message.project_dir) { return one.message.profile } }
+    for one in s.sending { if one.thread_id == chat && s.is_here(one.project_dir) { return one.profile } }
+    for one in s.pane.threads_val { if one.id == prompt.thread_id { return one.profile } }
+    pane_active_profile(s.pane)
+}
+
+/// Notes which question is on screen now.
+fn State.see_question(mut s: State, desk: zonda_ui.Desk) {
+    let now: Option<str> = if s.pane.pending_permissions.is_empty() { .None } else if pane_current_permission(s.pane) is .Some(one) { .Some("${one.thread_id}/${one.request.request_id}") } else { .None }
+    if s.question == now { return }
+    s.is_question_new = now is .Some(_) && !desk.headless
+    s.question = now
+    s.question_since_ns = 0
+}
+
+/// Lets the question on screen be answered once it has been there for a moment. Says whether to draw anew.
+pub fn State.mind_question(mut s: State, now_ns: u64) -> bool {
+    if !s.is_question_new { return false }
+    if s.question_since_ns == 0 { s.question_since_ns = now_ns; return false }
+    if now_ns < s.question_since_ns + TOO_SOON_NS { return false }
+    s.is_question_new = false
+    true
+}
+
+/// What the tabs, the name and the message box leave of the window. While the list is open a part of it stays in sight.
+priv fn room_for_question(s: State, window_h: f32) -> f32 {
+    let room = window_h - 312.0
+    if pane_will_recap(s.pane) && !s.is_sending() { room -= 60.0 }
+    if !s.pane.staged_attachments_val.is_empty() { room -= 40.0 }
+    if s.list_open { room -= 110.0 }
+    std.num.max<f32>(room, 120.0)
 }

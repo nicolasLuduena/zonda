@@ -18,6 +18,10 @@ pub const TAG_PROMPT_START: str = "chat-prompt-start"
 pub const TAG_PROMPT: str = "chat-prompt"
 pub const TAG_ATTACH_PICK: str = "chat-attach-pick"
 pub const TAG_UNDO_TURN: str = "chat-undo-turn"
+pub const TAG_AFTER_TURN: str = "chat-after-turn"
+pub const TAG_RENAME: str = "chat-rename"
+pub const TAG_COPY_BOX: str = "chat-copy-box"
+pub const TAG_PASTE_BOX: str = "chat-paste-box"
 
 pub struct PendingChatConfig {
     pub thread_id: str
@@ -34,7 +38,10 @@ pub struct PendingChatPrompt {
     pub project_dir: str = ""
     pub thread_id: Option<str> = .None
     pub profile: zonda.chats.AgentProfileKind
+    /// What the AI reads: `written`, after the name of the skill.
     pub prompt: str
+    pub written: str = ""
+    pub skill: Option<PickedSkill> = .None
     pub attachments: Vec<ChatAttachmentInput> = []
     pub workspace_context: WorkspaceContextPayload
     pub staged: Vec<StagedChatAttachment> = []
@@ -48,8 +55,45 @@ pub struct PendingChatPrompt {
     wants_cancel: bool = false
 }
 
+/// A skill that the next message asks for.
+@derive(Eq, Show)
+pub struct PickedSkill { pub id: str, pub name: str }
+
+/// The name of a picked skill in front of the words is how a person would ask for it.
+fn asked_words(skill: Option<PickedSkill>, written: str) -> str {
+    let .Some(one) = skill else { return "${written.trim()}" }
+    if zonda.doc.is_blank(written) { one.name.clone() } else { "${one.name}: ${written.trim()}" }
+}
+
+/// What a request changed: the project before it, or after it.
+@derive(Copy, Eq, Show)
+pub enum TurnSide { Before, After }
+
 pub struct State {
     pub pane: ChatPaneState = ChatPaneState {}
+    /// The past conversations lie over the open one.
+    pub list_open: bool = false
+    pub list_search: str = ""
+    pub naming: Option<Naming> = .None
+    /// The conversation whose name is pointed at; empty for the one in the header. `note_pointed` says so.
+    pub pointed_name: Option<str> = .None
+    /// A Before or an After heard that it is pointed at. Only so that the turns are drawn anew when that is over.
+    heard_turn: bool = false
+    /// The conversations that the list shows, and for what they were sorted out.
+    listed: Listed = Listed {}
+    /// The new conversation that the daemon is asked for.
+    starting: Option<str> = .None
+    /// The conversation has to be scrolled to its end: something was sent, or another one opened.
+    pub to_end: bool = false
+    /// The end of the conversation, as the last frame showed it.
+    seen_end: Option<SeenEnd> = .None
+    /// How often `place` was given up for a new one, which begins at its top.
+    places_left: u64 = 0
+    /// The text of the message box and its caret. `composer_input` says what is written there.
+    box: zonda_ui.panels.copy_docs.MultiLineEdit = zonda_ui.panels.copy_docs.MultiLineEdit.new("")
+    box_widths: kit.GlyphWidths = kit.GlyphWidths.new()
+    box_focused: bool = false
+    pub picked_skill: Option<PickedSkill> = .None
     pub preview_cache: BoundedPreviewCache<Vec<u8>> = BoundedPreviewCache.new(64u64, 128u64)
     /// Decoded preview thumbnail dimensions `(width, height)` keyed alongside `preview_cache`.
     pub preview_dims: Map<ChatPreviewKey, (u32, u32)> = Map.new()
@@ -92,14 +136,48 @@ pub struct State {
     pub undo_in_flight: bool = false
     pub launch_applied: bool = false
     pub bootstrapped_for: Option<str> = .None
+    /// The question of an AI that is on screen, and since when. A new one can't be answered yet: see `mind_question`.
+    question: Option<str> = .None
+    question_since_ns: u64 = 0
+    is_question_new: bool = false
+    /// The request that somebody has just gone back to.
+    went_back: Option<WentBack> = .None
     /// Which AI refused a turn because nobody was signed in to it, by chat and turn.
     refused_by: Map<str, zonda.chats.AgentProfileKind> = Map.new()
     /// Requests that wait for an AI, and drafts of other projects.
     waiting: Waiting = Waiting {}
 }
 
+/// Whether the last frame had the end of the conversation in `place` in sight, and how far it was scrolled, unless it was
+/// about to be scrolled there.
+priv struct SeenEnd { place: str, at_end: bool, y: Option<f32> }
+
+/// Somebody asked for the project before or after a request. `revision` is what it was before that, and once it `is_there`
+/// what it is since: with the next change there is nothing to say about it any more.
+priv struct WentBack { turn_id: str, side: TurnSide, revision: u64, is_there: bool = false, is_done: bool = false }
+
 pub enum Msg {
     Nothing
+    /// Opens the list of conversations, or closes it.
+    ToggleList
+    CloseList
+    SearchList(str)
+    /// Without a `thread_id` it is the open conversation.
+    BeginRename { thread_id: Option<str>, in_list: bool }
+    RenameInput(str)
+    RenameTyping(bool)
+    ConfirmRename
+    CancelRename
+    /// Shows the project before or after a request on the canvas, while it is pointed at.
+    PointTurn { turn_id: str, side: TurnSide }
+    LeaveTurn
+    /// Goes back to how the project was after this request.
+    GoToAfter { thread_id: str, turn_id: str }
+    /// Something done to the text in the message box, and how far it was scrolled then.
+    Box { act: zonda_ui.panels.copy_docs.EditorAct, seen: f32 }
+    /// Puts a skill into the next message.
+    PickSkill(PickedSkill)
+    DropSkill
     /// Somebody selects or copies some of the chat's text.
     Text(kit.TextAct)
     SelectProfile(zonda.chats.AgentProfileKind)
@@ -188,6 +266,12 @@ priv fn chat_body_memo_rev(s: State, desk: zonda_ui.Desk, avail_w: f32, view_h: 
     h = (h ^ preview_cache_revision(s.preview_cache)) * 0x1000_0000_01B3u64
     h = (h ^ s.preview_upload_rev) * 0x1000_0000_01B3u64
     h = mix_str_hash(h, desk.i18n.resolved_locale())
+    if s.being_sent() is .Some(message) { h = mix_str_hash(h, message.tag) }
+    // "Today" is another day tomorrow.
+    h = (h ^ ((desk.now_s + desk.zone.ahead(desk.now_s)) / 86_400).cast_unsigned()) * 0x1000_0000_01B3u64
+    if s.heard_turn { h = mix_str_hash(h, "${desk.pointed_at}") }
+    if desk.ai_works { h = mix_str_hash(h, "works") }
+    if s.went_back is .Some(back) && back.is_done { h = mix_str_hash(h, "back to ${back.turn_id} ${back.side}") }
     if desk.project_dir() is .Some(dir) {
         h = mix_str_hash(h, dir)
     }
@@ -218,20 +302,25 @@ priv fn chat_body_memo_rev(s: State, desk: zonda_ui.Desk, avail_w: f32, view_h: 
 
 pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
     let avail_w = chat_body_width(mut v, desk)
+    if s.list_open { view_list(mut v, s, desk, avail_w); return }
     let memo_rev = chat_body_memo_rev(s, desk, avail_w, v.height())
     v.col_rev("slot-chat-acp-body", memo_rev, ui.Box { w: .Fill, h: .Hug, gap: 14.0 }) { mut v =>
         probe.name(mut v, "slot-chat-acp-body")
-        view_context_bar(mut v, s, desk)
-        view_thread_bar(mut v, s, desk, avail_w)
         if !pane_unreadable_chats(s.pane).is_empty() {
             chat_banner(mut v, "chat-unreadable-notice", .Warning, unreadable_chats_notice(desk, s.pane), avail_w, desk)
-        }
-        if pane_chat_error(s.pane) is .Some(err) {
-            chat_banner(mut v, "chat-error-banner", .Error, err, avail_w, desk)
         }
         view_messages(mut v, s, desk, avail_w)
     }
 }
+
+/// The right pane. What the chat finds by its id lies in it.
+pub fn pane_id() -> ui.Id { ui.key("window").child("page").child("workspace-body").child("pane-slot-chat") }
+
+/// How much room there is below the last thing said.
+pub const END_PAD: f32 = 14.0
+
+/// What the pane scrolls for the chat: the list, or this conversation.
+pub fn State.place(s: State) -> str { "${if s.list_open { "chat-past" } else { "chat-of-${s.shown_chat() ?? "new"}" }}-${s.places_left}" }
 
 /// What the owners of the chat's texts start with, so that a selection elsewhere doesn't draw it anew.
 const TEXT_OWNER: str = "chat/"
@@ -303,13 +392,22 @@ priv fn State.retire_all_preview_images(mut s: State) {
     }
 }
 
+/// Measures the characters in the message box that haven't been seen before, with the fonts of the real
+/// window, and forgets the focus of a box that is no longer on screen. Says whether to draw anew.
+priv fn State.look_after_box(mut s: State, desk: zonda_ui.Desk, sh: ui.Window) -> bool needs { ui.WindowHost } {
+    if desk.layout.selection.active_chat_tab != .Chat || desk.mirror is .None { s.box_focused = false }
+    if s.box.text() != s.composer_input { s.box.set_text(s.composer_input.clone()) }
+    if !s.box.is_unmeasured() || !(sh.measure_text("x", kit.TYPE_BODY_PT, kit.FACE_TEXT, "") > 0.0) { return false }
+    s.box.learn_widths(mut s.box_widths, 512, |part| sh.measure_text(part, kit.TYPE_BODY_PT, kit.FACE_TEXT, ""))
+}
+
 /// Decodes pending `render_frame` visual QA PNG previews with full symlink/`O_NOFOLLOW`/IHDR
 /// bounds checks, uploads RGBA thumbnails to `ui.Window` via `replace_image`, and releases
 /// evicted or retired GPU image handles. Called by `Shell.pump` between frames.
 pub fn State.pump_previews(mut s: State, mut sh: ui.Window, desk: zonda_ui.Desk) -> bool
     needs { ui.WindowHost, std.sys.Fs }
 {
-    let changed = false
+    let changed = s.look_after_box(desk, sh)
 
     // 1. Release any handles retired by project switches or explicit cache clears.
     let retired = std.mem.replace(mut s.preview_retired_images, [])
@@ -430,6 +528,13 @@ fn State.is_sending(s: State) -> bool {
     s.sending.any(|p| !p.is_lost && !p.is_cancelled && s.is_here(p.project_dir) && p.thread_id == shown)
 }
 
+/// The message of the chat on screen whose chat is still being made. In any other it is a turn at once.
+fn State.being_sent(s: State) -> Option<PendingChatPrompt> {
+    let shown = s.shown_chat()
+    for p in s.sending { if p.tag.starts_with(TAG_PROMPT_START) && !p.is_lost && !p.is_cancelled && s.is_here(p.project_dir) && p.thread_id == shown { return .Some(p.clone()) } }
+    .None
+}
+
 priv fn State.new_message_tag(mut s: State, kind: str) -> str {
     s.messages_so_far += 1
     "${kind}:${s.messages_so_far}"
@@ -519,9 +624,11 @@ priv fn State.call_off(mut s: State) {
     for i in 0..s.sending.len() {
         if s.sending[i].is_lost || s.sending[i].is_cancelled || !s.is_here(s.sending[i].project_dir) || s.sending[i].thread_id != shown { continue }
         s.sending[i].is_cancelled = true
-        let text = std.mem.replace(mut s.sending[i].prompt, "")
+        let text = std.mem.replace(mut s.sending[i].written, "")
+        let skill = std.mem.replace(mut s.sending[i].skill, .None)
+        s.sending[i].prompt = ""
         let staged = std.mem.replace(mut s.sending[i].staged, [])
-        write_draft(mut s, text)
+        s.take_back(text, skill)
         s.pane.restore_pending_attachments(move staged)
     }
 }
@@ -640,7 +747,7 @@ pub fn State.apply_launch(mut s: State, desk: zonda_ui.Desk) {
         s.own_chats.push(tid.clone())
     }
     if desk.launch.chat_prompt is .Some(prompt) {
-        s.composer_input = prompt.clone()
+        s.set_draft(prompt)
     }
 }
 
@@ -790,31 +897,78 @@ priv fn choose_category_option(
 priv fn ask_for(mut s: State, text: str, project_dir: Option<str>, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     if zonda.doc.is_blank(text) { return }
     // Another project was opened since: it belongs to the draft of its own.
-    if project_dir is .Some(dir) && !desk.is_open(dir) { s.waiting.lay_down(dir, text, []); return }
-    if must_wait(s, desk) { s.hold(text, [], desk, mut out); return }
-    if pane_is_turn_running(s.pane) || s.is_sending() || desk.mirror is .None { write_draft(mut s, text); return }
+    if project_dir is .Some(dir) && !desk.is_open(dir) { s.waiting.lay_down(dir, text, .None, []); return }
+    if must_wait(s, desk) { s.hold(text, .None, [], desk, mut out); return }
+    if pane_is_turn_running(s.pane) || s.is_sending() || desk.mirror is .None {
+        // It goes as soon as the AI is free, where that can be told.
+        if desk.mirror is .Some(_) && desk.ai.is_ready && desk.is_connected() { s.hold(text, .None, [], desk, mut out) } else { write_draft(mut s, text) }
+        return
+    }
     s.composer_ui.close_all()
-    send_message(mut s, desk, mut out, s.shown_chat(), text, [])
+    s.close_list(mut out)
+    send_message(mut s, desk, mut out, s.shown_chat(), text, .None, [])
 }
 
-/// Adds this to what stands in the message box.
+/// Writes this into the message box in place of what is there.
+fn State.set_draft(mut s: State, text: str) {
+    s.composer_input = text.clone()
+    if s.box.text() != text { s.box.set_text(text) }
+}
+
+/// Adds this to what stands in the message box, as one step that can be undone. Whoever is writing there stays where
+/// they are.
 fn write_draft(mut s: State, text: str) {
     if zonda.doc.is_blank(text) { return }
-    s.composer_input = if zonda.doc.is_blank(s.composer_input) { text.clone() } else { "${s.composer_input} $text" }
+    if s.box.text() != s.composer_input { s.box.set_text(s.composer_input.clone()) }
+    if zonda.doc.is_blank(s.composer_input) {
+        s.box.select_all()
+        let _ = s.box.replace_selected_text(text)
+    } else {
+        let (at, scroll, follow) = (s.box.selection, s.box.scroll, s.box.follow_caret)
+        s.box.set_text_selection(s.box.len(), s.box.len())
+        let _ = s.box.replace_selected_text(" $text")
+        s.box.set_text_selection(at.anchor, at.caret)
+        s.box.scroll = scroll
+        s.box.follow_caret = follow
+    }
+    s.composer_input = s.box.text()
 }
+
+/// Puts what was not sent back into the message box, after what stands there. If that has a skill of its own, the name of
+/// this one goes with the words.
+fn State.take_back(mut s: State, written: str, skill: Option<PickedSkill>) {
+    if skill is .Some(_) && s.picked_skill is .Some(_) && s.picked_skill != skill { write_draft(mut s, asked_words(skill, written)); return }
+    if skill is .Some(_) { s.picked_skill = skill.clone() }
+    write_draft(mut s, written)
+}
+
+/// What a key, a click or the clipboard does to the text of the message box.
+priv fn edit_box(mut s: State, act: zonda_ui.panels.copy_docs.EditorAct, seen: f32, mut out: zonda_ui.Out) {
+    if act is .Focus(on) { s.box_focused = on; s.box.composing = ""; out.ask(.Typing(on)); return }
+    if s.box.text() != s.composer_input { s.box.set_text(s.composer_input.clone()) }
+    s.box.scroll = seen
+    if act is .Paste { out.ask(.ReadClipboard { tag: TAG_PASTE_BOX }); return }
+    if s.box.act(act, TAG_COPY_BOX, mut out) { s.composer_input = s.box.text() }
+}
+
+/// Whether the message box holds something to send: words, files or a skill.
+fn State.has_message(s: State) -> bool { s.picked_skill is .Some(_) || s.pane.can_submit_prompt(s.composer_input) }
 
 fn submit_composer(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     if pane_is_turn_running(s.pane) || s.is_sending() || desk.mirror is .None { return }
-    if !s.pane.can_submit_prompt(s.composer_input) { return }
-    let text = std.mem.replace(mut s.composer_input, "")
+    if !s.has_message() { return }
+    let text = s.composer_input.clone()
+    s.set_draft("")
+    let skill = std.mem.replace(mut s.picked_skill, .None)
     let staged = s.pane.staged_attachments_val.clone()
     s.composer_ui.close_all()
+    s.close_list(mut out)
     s.pane.clear_staged_attachments()
-    send_message(mut s, desk, mut out, s.shown_chat(), text, move staged)
+    send_message(mut s, desk, mut out, s.shown_chat(), text, skill, move staged)
 }
 
 /// Sends `text` to `chat` of the open project, or to a new one. A chat that isn't there yet is made first.
-fn send_message(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out, chat: Option<str>, text: str, move staged: Vec<StagedChatAttachment>) {
+fn send_message(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out, chat: Option<str>, text: str, skill: Option<PickedSkill>, move staged: Vec<StagedChatAttachment>) {
     let .Some(dir) = desk.project_dir() else { return }
     let clip = desk.selected_timeline_clip
     let timed = desk.active_composition_id() is .Some(id) && desk.is_timed(id)
@@ -834,7 +988,9 @@ fn send_message(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out, chat: 
     // One that is listed under the id of a new chat on screen can be another window's.
     let is_there = if is_shown { s.pane.active_thread_val is .Some(_) } else { pane_threads(s.pane).any(|t| t.id == id) }
     let profile = pane_active_profile(s.pane)
-    let pending = PendingChatPrompt { project_dir: dir.clone(), thread_id: .Some(id.clone()), profile, prompt: "${text.trim()}", attachments, workspace_context, staged: move staged }
+    let pending = PendingChatPrompt { project_dir: dir.clone(), thread_id: .Some(id.clone()), profile, prompt: asked_words(skill, text), written: "${text.trim()}", skill: skill.clone(), attachments, workspace_context, staged: move staged }
+    s.went_back = .None
+    if is_shown { s.show_end() }
     if is_there { send_prompt(mut s, desk, mut out, dir, id, move pending); return }
     let start_body = chat_start_request_body(dir, profile, .Some(id), .None)
     pending.tag = s.new_message_tag(TAG_PROMPT_START)
@@ -855,6 +1011,42 @@ priv fn send_prompt(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out, di
     pending.tag = s.new_message_tag(TAG_PROMPT)
     out.call_project_edit(desk, pending.tag, "/v1/chats/prompt", .Some(move body))
     s.sending.push(move pending)
+}
+
+/// Whether a long conversation, which is drawn a windowful at a time, shows its end.
+priv fn State.is_at_long_end(s: State) -> bool {
+    s.pane.active_thread_val is .Some(open) && is_long_thread(open) && s.turn_scroll_y >= max_virtual_turn_scroll(s.pane, s.turn_viewport_h) - 1.0
+}
+
+/// Scrolls the conversation to its end, whatever its length.
+fn State.show_end(mut s: State) {
+    s.to_end = true
+    s.scrolled_by_hand = false
+    s.turn_scroll_y = max_virtual_turn_scroll(s.pane, s.turn_viewport_h)
+}
+
+/// Whether the conversation has to be scrolled to its end, now that a frame has shown it scrolled to `y`, with `left` of it
+/// below what can be seen: something was sent or opened, or the end was in sight and isn't
+/// any more, because something came after it or the room got smaller. Nor does it stay beyond its end.
+pub fn State.wants_end(mut s: State, left: f32, y: f32) -> bool {
+    // All of it has room now, but it stays scrolled: `ui` moves only what is longer than its room, also back.
+    if y > 0.5 && left + y <= -END_PAD {
+        s.places_left += 1
+        s.to_end = false
+        s.seen_end = .Some(SeenEnd { place: s.place(), at_end: true, y: .None })
+        return true
+    }
+    if s.list_open { return false }
+    let place = s.place()
+    // Somebody who scrolls away is let go.
+    let was_there = s.seen_end is .Some(was) && was.at_end && was.place == place && (was.y ?? y) - y <= 0.5
+    let wants = s.to_end || was_there || y > 0.5 && left < -END_PAD - 1.0
+    s.to_end = false
+    // It is there already, or all of it has room.
+    let is_there = std.f32.abs(left + END_PAD) <= 1.0 || y <= 0.5 && left <= 1.0 - END_PAD
+    let scrolls = wants && !is_there
+    s.seen_end = .Some(SeenEnd { place, at_end: wants || left <= 1.0, y: if scrolls { .None } else { .Some(y) } })
+    scrolls
 }
 
 /// Shows a message that was sent as a running turn, in the thread on screen.
@@ -882,7 +1074,7 @@ fn come_back(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out, move pend
     if pending.is_cancelled { return }
     let has_no_chat = pending.tag.starts_with(TAG_PROMPT_START)
     if !desk.is_open(pending.project_dir) {
-        if has_no_chat { s.waiting.lay_down(pending.project_dir, pending.prompt, pending.staged) }
+        if has_no_chat { s.waiting.lay_down(pending.project_dir, pending.written, pending.skill, pending.staged) }
         else { s.unsent.push((move pending, reason.clone())) }
         return
     }
@@ -895,7 +1087,7 @@ fn come_back(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out, move pend
     // While another message of this chat is on its way, the early turn is that one's.
     if !s.is_sending() { s.pane.fail_running_turns(if reason == "" { .None } else { .Some(reason.clone()) }, true) }
     request_refresh(mut s, desk, mut out)
-    write_draft(mut s, pending.prompt)
+    s.take_back(pending.written, pending.skill)
     s.pane.restore_pending_attachments(pending.staged)
     // A newer message of this chat may be on its way or answered, and Cancel was pressed for that one.
     if !s.is_sending() && !pane_is_turn_running(s.pane) { s.pane.set_cancel_requested(false) }
@@ -953,7 +1145,7 @@ priv fn trigger_undo_turn(mut s: State, thread_id: str, turn_id: str, desk: zond
         }
         _ => false,
     }
-    let guard = check_turn_undo_guard(pane_is_turn_running(s.pane), false, has_valid_link)
+    let guard = check_turn_undo_guard(s.is_turn_running() || desk.ai_works, false, has_valid_link)
     if guard != .Allowed {
         if localize_turn_undo_guard(desk, guard) is .Some(reason) {
             let msg = desk.say_about("turn-receipt-undo-failed", "reason", reason)
@@ -965,8 +1157,51 @@ priv fn trigger_undo_turn(mut s: State, thread_id: str, turn_id: str, desk: zond
     s.comparing_turn = .None
     s.pane.set_chat_error(.None)
     s.undo_in_flight = true
+    s.ask_back(turn_id, .Before, desk)
     let body = "{\"project_dir\":${zonda_ui.json_text(dir)},\"thread_id\":${zonda_ui.json_text(thread_id)},\"turn_id\":${zonda_ui.json_text(turn_id)}}"
     out.call_project_edit(desk, TAG_UNDO_TURN, "/v1/chats/undo-turn", .Some(move body))
+}
+
+/// Goes back to the project as this request left it, as one step that can be undone.
+priv fn go_to_after(mut s: State, thread_id: str, turn_id: str, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if s.undo_in_flight || s.is_turn_running() || desk.ai_works { return }
+    let .Some(dir) = desk.project_dir() else { return }
+    let .Some(link) = turn_snapshot_link(s, thread_id, turn_id) else { return }
+    if !is_valid_snapshot_link(link) { return }
+    s.comparing_turn = .None
+    s.pane.set_chat_error(.None)
+    s.undo_in_flight = true
+    s.ask_back(turn_id, .After, desk)
+    out.call_project_edit(desk, TAG_AFTER_TURN, "/v1/projects/snapshots/restore", .Some("{\"project_dir\":${zonda_ui.json_text(dir)},\"snapshot_id\":${zonda_ui.json_text(link.post_snapshot_id)}}"))
+}
+
+priv fn State.ask_back(mut s: State, turn_id: str, side: TurnSide, desk: zonda_ui.Desk) {
+    s.went_back = .Some(WentBack { turn_id: turn_id.clone(), side, revision: if desk.mirror is .Some(m) { m.revision } else { 0 } })
+}
+
+/// Forgets that somebody went back, once the project is another one than they went back to.
+fn State.mind_going_back(mut s: State, desk: zonda_ui.Desk) {
+    let .Some(back) = std.mem.replace(mut s.went_back, .None) else { return }
+    let .Some(m) = desk.mirror else { return }
+    if m.revision != back.revision {
+        if back.is_there { return }
+        back.revision = m.revision
+        back.is_there = true
+    }
+    s.went_back = .Some(move back)
+}
+
+/// Shows on the canvas what the project was before or after a request, for as long as its button is pointed at: see
+/// `Shell.note_scene`.
+priv fn point_turn(mut s: State, turn_id: str, side: TurnSide, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if s.is_turn_running() || desk.ai_works { return }
+    let .Some(thread) = s.pane.active_thread_val else { return }
+    let .Some(link) = turn_snapshot_link(s, thread.id, turn_id) else { return }
+    if !is_valid_snapshot_link(link) { return }
+    s.heard_turn = true
+    let (label, id) = match side { .Before => ("chat-turn-before", link.pre_snapshot_id.clone()), .After => ("chat-turn-after", link.post_snapshot_id.clone()) }
+    out.ask(.Preview { label: desk.say(label), change: .Snapshot(id) })
+    out.ask(.Pointed)
 }
 
 priv fn toggle_overlay_at(mut s: State, kind: OpenComposerOverlay, anchor: Option<ui.Rect>) {
@@ -979,9 +1214,46 @@ priv fn toggle_overlay_at(mut s: State, kind: OpenComposerOverlay, anchor: Optio
     }
 }
 
-fn on_msg(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+/// The model and the effort are chosen from the menu of the AI, whose place the next menu takes.
+priv fn State.anchor_of_choice(s: State, rect: ui.Rect) -> Option<ui.Rect> { if s.composer_ui.open_overlay is .Ai { s.composer_ui.overlay_anchor } else { .Some(rect) } }
+
+fn on_msg(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut cmds: ui.Cmds<zonda_ui.Msg>) {
     match msg {
         .Nothing => {}
+        .ToggleList => if s.list_open { s.close_list(mut out) } else {
+            s.list_open = true
+            s.composer_ui.close_all()
+            request_list(desk, mut out)
+        }
+        .CloseList => s.close_list(mut out)
+        .SearchList(text) => s.list_search = text.clone()
+        .BeginRename { thread_id, in_list } => {
+            if !in_list { s.close_list(mut out) }
+            s.begin_rename(thread_id, in_list, desk, mut cmds)
+        }
+        .RenameInput(text) => if s.naming is .Some(n) { s.naming = .Some(Naming { thread_id: n.thread_id.clone(), in_list: n.in_list, text: text.clone(), typing: n.typing }) }
+        .RenameTyping(yes) => {
+            if yes { out.ask(.Typing(true)) }
+            if s.naming is .Some(n) {
+                // Clicking away keeps the name. A field that never had the keyboard can't lose it.
+                if yes { s.naming = .Some(Naming { thread_id: n.thread_id.clone(), in_list: n.in_list, text: n.text.clone(), typing: true }) }
+                else if n.typing { s.confirm_rename(desk, mut out); out.ask(.Typing(false)) }
+            } else if !yes { out.ask(.Typing(false)) }
+        }
+        .ConfirmRename => s.confirm_rename(desk, mut out)
+        .CancelRename => { s.naming = .None; out.ask(.Typing(false)) }
+        .PointTurn { turn_id, side } => point_turn(mut s, turn_id, side, desk, mut out)
+        .LeaveTurn => { s.heard_turn = false; out.ask(.EndPreview) }
+        .GoToAfter { thread_id, turn_id } => go_to_after(mut s, thread_id, turn_id, desk, mut out)
+        .Box { act, seen } => edit_box(mut s, act, seen, mut out)
+        .PickSkill(skill) => {
+            // Without a project there is no message for it to go into.
+            if desk.mirror is .None { return }
+            s.picked_skill = .Some(skill.clone())
+            s.composer_ui.close_all()
+            cmds.focus(composer_input_id())
+        }
+        .DropSkill => s.picked_skill = .None
         .Typing(yes) => out.ask(.Typing(yes))
         .SelectProfile(profile) => {
             s.pane.set_selected_profile(profile)
@@ -991,17 +1263,29 @@ fn on_msg(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
         .SelectThread(thread_id) => {
             s.turn_scroll_y = 0.0
             s.scrolled_by_hand = false
+            s.close_list(mut out)
+            // Another one than is open: it is read from its end, where it stopped.
             request_thread(desk, mut out, thread_id)
         }
         .NewThread => {
+            s.close_list(mut out)
+            s.naming = .None
+            cmds.focus(composer_input_id())
+            // An empty conversation is a new one already.
+            if !s.is_sending() {
+                // So is one that the daemon is making.
+                let is_new = if s.pane.active_thread_val is .Some(open) { open.turns.is_empty() } else { s.starting is .Some(_) && s.starting == s.pane.preferred_thread_id() }
+                if is_new { return }
+            }
             s.pane.clear_active_thread()
             s.pane.set_preferred_thread_id(.None)
             s.turn_scroll_y = 0.0
             s.scrolled_by_hand = false
             s.followed_turn = .None
             let (entropy, pid_mix) = thread_id_entropy(s, desk)
-            let _ = s.pane.ensure_preferred_thread_id(entropy, pid_mix)
+            let id = s.pane.ensure_preferred_thread_id(entropy, pid_mix)
             if desk.is_connected() && desk.project_dir().is_some() {
+                s.starting = .Some(id)
                 request_start_thread(s, desk, mut out)
             }
         }
@@ -1011,6 +1295,8 @@ fn on_msg(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
         .ToggleStep(tool_call_id) => {
             out.end_press(desk)
             let _ = s.pane.toggle_step_expanded(tool_call_id)
+            // What somebody opens stays where they pressed.
+            s.seen_end = .None
             // Once nothing new can arrive, the row just clicked matters more than the end of the turn.
             if !pane_is_turn_running(s.pane) {
                 s.followed_turn = .None
@@ -1049,6 +1335,7 @@ fn on_msg(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
         .RestorePendingAttachments(pending) => s.pane.restore_pending_attachments(pending.clone())
         .SetDropHovered(hovered) => s.pane.set_drop_hovered(hovered)
         .AnswerPermission { thread_id, request_id, option_id } => {
+            if s.is_question_new { return }
             if s.pane.take_permission(thread_id, request_id) is .Some(_) {
                 if desk.project_dir() is .Some(dir) {
                     let opt_json = match option_id {
@@ -1061,6 +1348,7 @@ fn on_msg(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
             }
         }
         .ReviewPermissionThread(thread_id) => {
+            s.close_list(mut out)
             s.turn_scroll_y = 0.0
             s.scrolled_by_hand = false
             out.ask(.ShowTab(.Chat))
@@ -1105,12 +1393,12 @@ fn on_msg(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
                 s.preview_cache.insert_pixel(res.key.clone(), res.rgba.clone())
             }
         }
-        .ComposerInput(txt) => s.composer_input = txt.clone()
+        .ComposerInput(txt) => s.set_draft(txt)
         .SubmitComposer => if must_wait(s, desk) { s.hold_composer(desk, mut out) } else { submit_composer(mut s, desk, mut out) }
         .ToggleModelPicker => toggle_overlay_at(mut s, .ModelPicker, .None)
-        .ToggleModelPickerAt(rect) => toggle_overlay_at(mut s, .ModelPicker, .Some(rect))
+        .ToggleModelPickerAt(rect) => toggle_overlay_at(mut s, .ModelPicker, s.anchor_of_choice(rect))
         .ToggleEffortPicker => toggle_overlay_at(mut s, .EffortPicker, .None)
-        .ToggleEffortPickerAt(rect) => toggle_overlay_at(mut s, .EffortPicker, .Some(rect))
+        .ToggleEffortPickerAt(rect) => toggle_overlay_at(mut s, .EffortPicker, s.anchor_of_choice(rect))
         .ToggleModePicker => toggle_overlay_at(mut s, .ModePicker, .None)
         .ToggleModePickerAt(rect) => toggle_overlay_at(mut s, .ModePicker, .Some(rect))
         .ToggleAttachPopover => toggle_overlay_at(mut s, .AttachPopover, .None)
@@ -1178,11 +1466,17 @@ fn hear_event(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out:
             s.turn_just_sent = false
             s.turn_scroll_y = 0.0
             s.undo_in_flight = false
+            s.list_open = false
+            s.list_search = ""
+            s.naming = .None
+            s.pointed_name = .None
+            s.went_back = .None
+            s.starting = .None
             s.bootstrapped_for = .None
             if !was_applied {
                 s.apply_launch(desk)
             } else {
-                s.composer_input = ""
+                s.set_draft("")
                 s.pane.set_preferred_thread_id(.None)
             }
             s.find_draft(desk)
@@ -1200,6 +1494,7 @@ fn hear_event(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out:
             s.pending_config = .None
             s.mock_config_check_pending = false
             s.undo_in_flight = false
+            s.starting = .None
             s.bootstrapped_for = .None
             for lost in mut s.sending { lost.is_lost = true }
             // Agents end with their daemon.
@@ -1218,6 +1513,7 @@ fn hear_event(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out:
                 s.comparing_turn = .None
             }
             if desk.layout.selection.active_chat_tab != .Chat {
+                s.naming = .None
                 s.composer_ui.close_all()
             }
             apply_follow_running_chat_turn(mut s, desk)
@@ -1229,6 +1525,7 @@ fn hear_event(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out:
         .Live { event: ws_ev } => {
             handle_ws_event(mut s, ws_ev, desk, mut out)
         }
+        .Clipboard { tag, text } => if tag == TAG_PASTE_BOX { edit_box(mut s, .Insert(text.clone()), s.box.scroll, mut out) }
         .Picked { tag, paths } => {
             if tag == TAG_ATTACH_PICK && !paths.is_empty() {
                 s.pane.stage_local_files(paths.view_of())
@@ -1242,6 +1539,8 @@ fn hear_event(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out:
                 if s.refresh_pending == .Some(refreshed_id) {
                     s.refresh_pending = .None
                 }
+            } else if tag == TAG_START {
+                s.starting = .None
             } else if tag == TAG_CANCEL {
                 s.pane.set_cancel_requested(false)
             } else if tag.starts_with(TAG_PROMPT) {
@@ -1256,8 +1555,9 @@ fn hear_event(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out:
                 }
             } else if agent_install_tag_profile(tag) is .Some(profile) {
                 s.pane.clear_agent_status_if_in_flight(profile)
-            } else if tag == TAG_UNDO_TURN {
+            } else if tag == TAG_UNDO_TURN || tag == TAG_AFTER_TURN {
                 s.undo_in_flight = false
+                s.went_back = .None
             }
         }
         _ => {}
@@ -1275,7 +1575,9 @@ priv fn handle_ws_event(
             if !desk.is_open(project_dir) { return }
             let parsed = try zonda.acp.AgentEvent.decode_json(event_json)
             if parsed is .Ok(ev) {
+                let was_at_end = s.is_at_long_end()
                 if s.pane.apply_agent_event(thread_id, turn_id, sequence, ev) {
+                    if was_at_end { s.turn_scroll_y = max_virtual_turn_scroll(s.pane, s.turn_viewport_h) }
                     mark_pending_previews(mut s, desk)
                     apply_follow_running_chat_turn(mut s, desk)
                 }
@@ -1325,11 +1627,20 @@ priv fn handle_ws_event(
             let link_res = try std.json.decode<zonda.chats.TurnSnapshotLink>(snapshot_link_json)
             let diff_res = try std.json.decode<zonda.chats.TurnDiffSummary>(diff_summary_json)
             if link_res is .Ok(link) && diff_res is .Ok(diff) {
+                let was_at_end = s.is_at_long_end()
                 let _ = s.pane.apply_turn_receipt(thread_id, turn_id, link, diff)
+                if was_at_end { s.turn_scroll_y = max_virtual_turn_scroll(s.pane, s.turn_viewport_h) }
             }
+        }
+        .ChatTitleUpdated { project_dir, thread_id, title, title_source } => {
+            if desk.is_open(project_dir) { s.pane.set_title(thread_id, title, title_source_of(title_source)) }
         }
         _ => {}
     }
+}
+
+priv fn title_source_of(name: Option<str>) -> Option<zonda.chats.ChatTitleSource> {
+    match name { .Some("prompt") => .Some(.Prompt), .Some("agent") => .Some(.Agent), .Some("user") => .Some(.User), _ => .None }
 }
 
 priv fn handle_answer(
@@ -1339,6 +1650,20 @@ priv fn handle_answer(
     desk: zonda_ui.Desk,
     mut out: zonda_ui.Out,
 ) {
+    if tag == TAG_RENAME {
+        match result {
+            .Ok(body) => {
+                let decoded = try zonda.chats.decode_chat_rename_response(body)
+                if decoded is .Ok(resp) && desk.is_open(resp.project_dir) { s.pane.set_title(resp.thread.id, resp.thread.title, resp.thread.title_source) }
+            }
+            .Err(reason) => {
+                s.pane.set_chat_error(.Some(desk.say_about("chat-rename-failed", "reason", reason)))
+                // The list knows what it is still called.
+                request_list(desk, mut out)
+            }
+        }
+        return
+    }
     if tag == TAG_SKILLS {
         if result is .Ok(body) {
             let decoded = try decode_active_skills_response(body)
@@ -1571,6 +1896,7 @@ priv fn handle_answer(
     }
     if tag == TAG_GET || tag == TAG_START {
         s.waiting.is_listing = false
+        if tag == TAG_START { s.starting = .None }
         match result {
             .Ok(body) => {
                 let decoded = try decode_chat_thread_response(body)
@@ -1585,8 +1911,7 @@ priv fn handle_answer(
                         s.pane.list_thread(snap.thread)
                         s.pane.apply_thread_snapshot(move snap.thread, snap.live_sequence, snap.continues_with)
                         if switched {
-                            s.turn_scroll_y = 0.0
-                            s.scrolled_by_hand = false
+                            s.show_end()
                             let i: u64 = 0
                             while i < s.unsent.len() {
                                 let had_no_chat = tag == TAG_START && s.unsent[i].0.tag.starts_with(TAG_PROMPT_START)
@@ -1609,8 +1934,9 @@ priv fn handle_answer(
         }
         return
     }
-    if tag == TAG_UNDO_TURN {
+    if tag == TAG_UNDO_TURN || tag == TAG_AFTER_TURN {
         s.undo_in_flight = false
+        if result is .Ok(_) { if s.went_back is .Some(back) { s.went_back = .Some(WentBack { is_done: true, ..back.clone() }) } } else { s.went_back = .None }
         if result is .Err(reason) {
             let msg = desk.say_about("turn-receipt-undo-failed", "reason", reason)
             s.pane.set_chat_error(.Some(msg.clone()))
