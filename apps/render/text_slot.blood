@@ -91,6 +91,7 @@ pub fn TextSlotState.shape_text(
     let .Some(e) = std.mem.take(mut s.engine) else {
         fail RenderError.InvalidTextLayer { reason: "text engine unavailable" }
     }
+    e.start_frame()
     let res = try e.shape_text_layer(layer.to_text_layer())
     s.engine = .Some(move e)
     match res {
@@ -108,6 +109,7 @@ pub fn TextSlotState.shape_caption(
     let .Some(e) = std.mem.take(mut s.engine) else {
         fail RenderError.InvalidTextLayer { reason: "text engine unavailable" }
     }
+    e.start_frame()
     let res = try shape_caption_layer_with_engine(mut e, doc_layer)
     s.engine = .Some(move e)
     res?
@@ -122,9 +124,38 @@ pub fn TextSlotState.measure_caption(
     let .Some(e) = std.mem.take(mut s.engine) else {
         fail RenderError.InvalidTextLayer { reason: "text engine unavailable" }
     }
+    e.start_frame()
     let res = try measure_caption_with_engine(mut e, doc_layer)
     s.engine = .Some(move e)
     res?
+}
+
+/// Gives the texts of the next frame a new share of work.
+priv fn TextSlotState.start_frame(mut s: TextSlotState) {
+    if std.mem.take(mut s.engine) is .Some(e) {
+        e.start_frame()
+        s.engine = .Some(move e)
+    }
+}
+
+/// Says which layer took too much work.
+priv fn blame_layer(error: RenderError, layer: str) -> RenderError {
+    match error {
+        .TextLayoutExceededLimits { reason } => RenderError.TextLayoutExceededLimits { reason: "${layer}: ${reason}" },
+        other => other.clone(),
+    }
+}
+
+/// Whether the texture of `key` exists. A frame pays for it as if it were made now, so that whether a
+/// frame can be drawn does not depend on the frames before it.
+priv fn TextSlotState.reuse(mut s: TextSlotState, key: TextCacheKey, layer: str) -> bool fails { RenderError } {
+    let .Some(work) = s.cache.work.lookup(key) else { return false }
+    if std.mem.take(mut s.engine) is .Some(e) {
+        let paid = try e.spend_again(work)
+        s.engine = .Some(move e)
+        if paid is .Err(err) { fail blame_layer(map_text_error(err), layer) }
+    }
+    true
 }
 
 /// Called once at the start of `prepare_frame_images_from_project` to collect all text/caption
@@ -136,6 +167,7 @@ pub fn TextSlotState.begin_prepare_frame(
     if frame.canvas_width == 0u32 || frame.canvas_height == 0u32 {
         fail RenderError.InvalidDimensions { width: frame.canvas_width, height: frame.canvas_height }
     }
+    s.start_frame()
     s.protected_keys = collect_text_keys(frame.layers)?
 }
 
@@ -149,20 +181,23 @@ pub fn TextSlotState.prepare_text(
 ) needs { Wgpu, Memory, WgpuCallbacks, text.TextFfi, std.Unsafe } fails { RenderError } {
     let _ = validate_text_layer(layer)?
     let key = TextCacheKey.from_layer(layer)
-    if s.cache.contains(key) { return }
-
+    let name = "text layer `${layer.layer_id}`"
     s.ensure_engine()
+    if s.reuse(key, name)? { return }
+
     let .Some(e) = std.mem.take(mut s.engine) else {
         fail RenderError.InvalidTextLayer { reason: "text engine unavailable" }
     }
     let max_dim = gpu.max_dim()
+    let left = e.work_left()
     let rast_res = try e.rasterize_text_layer(layer.to_text_layer(), max_dim)
+    let work = left - e.work_left()
     s.engine = .Some(move e)
     let rasterized = match move rast_res {
         .Ok(r) => move r,
-        .Err(err) => fail map_text_error(err),
+        .Err(err) => fail blame_layer(map_text_error(err), name),
     }
-    upload_rasterized_text_entry(mut s.cache, mut gpu, queue, move key, move rasterized, s.protected_keys)?
+    upload_rasterized_text_entry(mut s.cache, mut gpu, queue, move key, move rasterized, work, s.protected_keys)?
 }
 
 pub fn TextSlotState.prepare_caption(
@@ -176,17 +211,23 @@ pub fn TextSlotState.prepare_caption(
     let doc_layer = layer.to_doc()
     let _ = validate_caption_layer(doc_layer)?
     let key = TextCacheKey.from_caption_layer(layer)
-    if s.cache.contains(key) { return }
-
+    let name = "caption track `${layer.track_id}`"
     s.ensure_engine()
+    if s.reuse(key, name)? { return }
+
     let .Some(e) = std.mem.take(mut s.engine) else {
         fail RenderError.InvalidTextLayer { reason: "text engine unavailable" }
     }
     let max_dim = gpu.max_dim()
+    let left = e.work_left()
     let rast_res = try rasterize_caption_layer_with_engine(mut e, doc_layer, max_dim)
+    let work = left - e.work_left()
     s.engine = .Some(move e)
-    let rasterized = rast_res?
-    upload_rasterized_text_entry(mut s.cache, mut gpu, queue, move key, move rasterized, s.protected_keys)?
+    let rasterized = match move rast_res {
+        .Ok(r) => move r,
+        .Err(err) => fail blame_layer(err, name),
+    }
+    upload_rasterized_text_entry(mut s.cache, mut gpu, queue, move key, move rasterized, work, s.protected_keys)?
 }
 
 priv fn TextSlotState.prepare_nested_json_source(
@@ -232,6 +273,7 @@ pub fn TextSlotState.prepare_layers(
     queue: u64,
     layers: Vec<EvaluatedLayer>,
 ) needs { Wgpu, Memory, WgpuCallbacks, text.TextFfi, std.Unsafe } fails { RenderError } {
+    s.start_frame()
     s.protected_keys = collect_text_keys(layers)?
     for layer in layers {
         match layer {

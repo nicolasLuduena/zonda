@@ -1,7 +1,8 @@
 #!/bin/bash
 # Tests tools/vendor-blood and tools/heavy against data-loss, race, and stale-cache cases, that
-# tools/ci-test never passes without having run what it was asked to, and that tools/warm-store takes over
-# only a build store that is whole and at rest, and that tools/build-bin shares only binaries of clean sources.
+# tools/ci-test never passes without having run what it was asked to, that tools/warm-store takes over
+# only a build store that is whole and at rest, that tools/build-bin shares only binaries of clean sources,
+# and that tools/blood notices a changed fetch-harfbuzz.patch.
 # Needs no network. Pass alternate paths as $1 (vendor-blood) and optional $2 (heavy), $3 (ci-test),
 # $4 (warm-store), $5 (blood) and $6 (build-bin) to test another copy.
 set -euo pipefail
@@ -1354,6 +1355,42 @@ for wrong in "-o $TMP/a -o $TMP/b" "--dev -o" "--dev $TMP/a" "-o= --dev"; do
 done
 if [ -z "$bad11j" ]; then pass "11j: build-bin takes flags on both sides of -o and refuses unclear ones"
 else fail "11j: build-bin arguments" "$bad11j"; fi
+
+# --- Case 12: another fetch-harfbuzz.patch means another HarfBuzz ---
+H=$TMP/r12; HC=$TMP/c12
+mkdir -p "$H/tools" "$H/bin" "$HC"/blood-0.0.19/{bin,release}
+cp "$BLOOD" "$H/tools/blood"; cp "$(dirname "$0")/fetch-harfbuzz" "$H/tools/"
+# Nothing is downloaded or built here: the cache has a library for the first patch only.
+for f in tools/fetch-wgpu tools/fetch-toolchain bin/pkg-config; do printf '#!/bin/bash\n' > "$H/$f"; done
+printf '#!/bin/bash\necho no download >&2; exit 1\n' > "$H/bin/curl"
+for f in release/blood bin/clang bin/lld bin/ld.lld; do printf '#!/bin/bash\necho ran\n' > "$HC/blood-0.0.19/$f"; done
+chmod +x "$H"/tools/* "$H"/bin/* "$HC"/blood-0.0.19/*/*
+hb_blood() { (cd "$H" && PATH=$H/bin:$PATH ZONDA_BLOOD_CACHE=$HC tools/blood) 2>&1; }
+HB_BUILD=$(sed -n 's/^BUILD=//p' "$H/tools/fetch-harfbuzz")
+echo one > "$H/tools/fetch-harfbuzz.patch"
+HB_LIB=$HC/harfbuzz-$HB_BUILD-$(sha256sum < "$H/tools/fetch-harfbuzz.patch" | cut -c1-12).a
+echo library one > "$HB_LIB"
+sha256sum < "$HB_LIB" | cut -d' ' -f1 > "$HB_LIB.sha256"
+first=$(hb_blood) || true
+echo two > "$H/tools/fetch-harfbuzz.patch"
+second=$(hb_blood) || true
+echo one > "$H/tools/fetch-harfbuzz.patch"
+rm "$HB_LIB"
+third=$(hb_blood) || true
+if [ "$first" = ran ] && [[ $second == *"no download"* && $second != *ran* ]] && [ "$third" = ran ]; then
+    pass "12: tools/blood gets another HarfBuzz for another patch, and only then"
+else
+    fail "12: tools/blood and a changed patch" "first: $first / second: $second / third: $third"
+fi
+
+b11_run mock_acp.main -o "$TMP/b12_out"
+before=$(wc -l < "$B11_COUNT")
+echo one > "$B11/tools/fetch-harfbuzz.patch"; git_commit "$B11" "a patch"
+b11_run mock_acp.main -o "$TMP/b12_out"
+b11_run mock_acp.main -o "$TMP/b12_out"
+if [ $(($(wc -l < "$B11_COUNT") - before)) = 1 ]; then
+    pass "12b: and tools/build-bin builds again for it, once"
+else fail "12b: build-bin and a changed patch" "$before builds before, $(wc -l < "$B11_COUNT") after"; fi
 
 echo "Summary: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

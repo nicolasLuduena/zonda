@@ -2,8 +2,8 @@
 /// a gradient (COLR version 1). HarfBuzz reads the font and says what to paint; here it is painted, with
 /// the rasterizer that letters use.
 ///
-/// Only the bundled font comes here. The fonts of a Project are untrusted and never painted: how much
-/// work a picture may be isn't limited.
+/// Only the bundled font comes here. The fonts of a Project are untrusted and never painted. A text may
+/// still ask for many large pictures, so painting them is paid from the `WorkBudget` of its layer.
 namespace text
 
 // What to paint. HarfBuzz hands it over one call at a time, and the calls only write it down.
@@ -364,12 +364,25 @@ fn circle_at(px: f32, py: f32, d: [f32; 3], r0: f32, square: f32) -> Option<f32>
     if r0 + far * d[2] >= 0.0 { .Some(far) } else if r0 + near * d[2] >= 0.0 { .Some(near) } else { .None }
 }
 
+/// For every call of HarfBuzz, and for every step of an outline.
+const PAINT_STEP_COST: u64 = 20
+/// For every pixel of a layer or a clip, and for every one that is filled.
+const PIXEL_COST: u64 = 2
+/// For every pixel of a gradient, or of a group that is laid over what is below.
+const SHADED_PIXEL_COST: u64 = 8
+/// For the colours of a gradient.
+const RAMP_COST: u64 = 4000
+
+fn Clip.pixels(c: Clip) -> u64 { if c.is_empty() { 0 } else { ((c.x1 - c.x0) * (c.y1 - c.y0)).to_u64() } }
+
 /// A picture in colour, and whether everything in it could be painted.
 struct Painted { mask: Option<Mask>, whole: bool }
 
-/// Paints `glyph` of the bundled emoji font, `scale` pixels to a font unit.
-fn paint(font: u64, pen: u64, painter: u64, glyph: u32, scale: f32, max_dim: u32) -> Painted needs { HarfBuzz, Memory, std.Unsafe } fails { TextError } {
+/// Paints `glyph` of the bundled emoji font, `scale` pixels to a font unit. `.None` when the budget runs
+/// out.
+fn paint(font: u64, pen: u64, painter: u64, glyph: u32, scale: f32, max_dim: u32, mut budget: WorkBudget) -> Option<Painted> needs { HarfBuzz, Memory, std.Unsafe } fails { TextError } {
     let ops = paint_ops(font, painter, glyph)
+    if !budget.spend((ops.len() + 1) * PAINT_STEP_COST) { return .None }
     let whole = true
     let c = Canvas { left: 0, top: 0, w: 0, h: 0, layers: [] }
     let places: Vec<Matrix> = [Matrix { xx: scale, yx: 0.0, xy: 0.0, yy: scale, dx: 0.0, dy: 0.0 }]
@@ -383,14 +396,16 @@ fn paint(font: u64, pen: u64, painter: u64, glyph: u32, scale: f32, max_dim: u32
         if op.kind == MOVE_OUT { let _ = try places.pop(); continue }
         if c.layers.is_empty() {
             // The font says for each picture which box it fills, before anything else.
-            if op.kind != CLIP_BOX { return Painted { mask: .None, whole: false } }
+            if op.kind != CLIP_BOX { return .Some(Painted { mask: .None, whole: false }) }
             let b = box_of(place, op.v)
             if !(b.x1 - b.x0 <= max_dim.to_f32() && b.y1 - b.y0 <= max_dim.to_f32()) { fail too_much("emoji exceeds maximum raster dimension (${max_dim})") }
             let left = std.f32.floor(b.x0).to_i64()
             let top = std.f32.ceil(b.y1).to_i64()
             let w = std.f32.ceil(b.x1).to_i64() - left
             let h = top - std.f32.floor(b.y0).to_i64()
-            if w <= 0 || h <= 0 { return Painted { mask: .None, whole } }
+            if w <= 0 || h <= 0 { return .Some(Painted { mask: .None, whole }) }
+            // To clear it, and to look for its edges in the end.
+            if !budget.spend((w * h).to_u64() * PIXEL_COST * 2) { return .None }
             c = Canvas { left, top, w, h, layers: [Vec.filled((w * h).to_u64(), 0u32)] }
             clips.push(Clip { x0: 0, y0: 0, x1: w, y1: h })
             continue
@@ -400,33 +415,43 @@ fn paint(font: u64, pen: u64, painter: u64, glyph: u32, scale: f32, max_dim: u32
             let b = box_of(place, op.v)
             let next = Clip { x0: std.f32.floor(b.x0).to_i64() - c.left, y0: c.top - std.f32.ceil(b.y1).to_i64(), x1: std.f32.ceil(b.x1).to_i64() - c.left, y1: c.top - std.f32.floor(b.y0).to_i64() }
             let inner = next.within(clips[clips.len() - 1])
+            if !budget.spend(inner.pixels() * PIXEL_COST) { return .None }
             clips.push(move inner)
         } else if op.kind == CLIP_GLYPH {
             let next = Clip { x0: 0, y0: 0, x1: 0, y1: 0 }
             if !clips[clips.len() - 1].is_empty() && outline(font, pen, op.id, 1.0) is .Some(steps) && !steps.is_empty() {
-                let m = rasterize(moved(steps.view_of(), place).view_of())
+                if !budget.spend(steps.len() * PAINT_STEP_COST) { return .None }
+                let .Some(m) = rasterize(moved(steps.view_of(), place).view_of(), mut budget) else { return .None }
+                if !budget.spend(m.alpha.len() * PIXEL_COST) { return .None }
                 let x0 = m.left.to_i64() - c.left
                 let y0 = c.top - m.top.to_i64()
                 if m.w > 0 && m.h > 0 { next = Clip { x0, y0, x1: x0 + m.w.to_i64(), y1: y0 + m.h.to_i64(), cover: std.mem.take(mut m.alpha) } }
             }
             let inner = next.within(clips[clips.len() - 1])
+            if !budget.spend(inner.pixels() * PIXEL_COST) { return .None }
             clips.push(move inner)
-        } else if op.kind == SOLID { c.fill(clips[clips.len() - 1], premultiplied(unpack(op.id))) }
-        else if op.kind == LINEAR || op.kind == RADIAL {
+        } else if op.kind == SOLID {
+            if !budget.spend(clips[clips.len() - 1].pixels() * PIXEL_COST) { return .None }
+            c.fill(clips[clips.len() - 1], premultiplied(unpack(op.id)))
+        } else if op.kind == LINEAR || op.kind == RADIAL {
             let from = i
             while i < ops.len() && ops[i].kind == STOP { i += 1 }
             if i > from && !clips[clips.len() - 1].is_empty() && place.back() is .Some(back) {
+                if !budget.spend(RAMP_COST + clips[clips.len() - 1].pixels() * SHADED_PIXEL_COST) { return .None }
                 c.shade(clips[clips.len() - 1], op, ramp(ops.view_of()[from..i]), back)
             }
-        } else if op.kind == GROUP_IN { c.layers.push(Vec.filled((c.w * c.h).to_u64(), 0u32)) }
-        else if op.kind == GROUP_OUT {
+        } else if op.kind == GROUP_IN {
+            if !budget.spend((c.w * c.h).to_u64() * PIXEL_COST) { return .None }
+            c.layers.push(Vec.filled((c.w * c.h).to_u64(), 0u32))
+        } else if op.kind == GROUP_OUT {
+            if !budget.spend((c.w * c.h).to_u64() * SHADED_PIXEL_COST) { return .None }
             if c.layers.len() > 1 && (try c.layers.pop()) is .Ok(above) {
                 let last = c.layers.len() - 1
                 whole = lay_group(mut c.layers[last], above.view_of(), op.id) && whole
             }
         } else { whole = false }
     }
-    Painted { mask: if c.layers.is_empty() { .None } else { c.trimmed() }, whole }
+    .Some(Painted { mask: if c.layers.is_empty() { .None } else { c.trimmed() }, whole })
 }
 
 /// `[x0, y0, x1, y1]` where `m` puts it.
@@ -465,13 +490,16 @@ const MAX_KEPT_PICTURES: u64 = 33554432
 fn picture_bytes(m: Option<Mask>) -> u64 { 64 + (if m is .Some(p) { p.alpha.len() + p.color.len() } else { 0 }) }
 
 /// Pictures by glyph and size, and when each was last wanted.
-struct Pictures { kept: Map<u64, Option<Mask>>, used: Map<u64, u64>, bytes: u64 = 0, clock: u64 = 0, limit: u64 = MAX_KEPT_PICTURES, painted: u64 = 0 }
-fn Pictures.new() -> Pictures { Pictures { kept: Map.new<u64, Option<Mask>>(), used: Map.new<u64, u64>() } }
+///
+/// `work` is what painting each one took. A layer pays it again for a kept picture, so that a text costs
+/// the same whatever was drawn before it.
+struct Pictures { kept: Map<u64, Option<Mask>>, used: Map<u64, u64>, work: Map<u64, u64>, bytes: u64 = 0, clock: u64 = 0, limit: u64 = MAX_KEPT_PICTURES, painted: u64 = 0 }
+fn Pictures.new() -> Pictures { Pictures { kept: Map.new<u64, Option<Mask>>(), used: Map.new<u64, u64>(), work: Map.new<u64, u64>() } }
 fn Pictures.clear(mut p: Pictures) { p = Pictures.new() }
 fn Pictures.touch(mut p: Pictures, key: u64) { p.clock += 1; p.used.insert(key, p.clock) }
 
 /// Keeps a picture, in place of those that weren't wanted for the longest time.
-fn Pictures.keep(mut p: Pictures, key: u64, move mask: Option<Mask>) {
+fn Pictures.keep(mut p: Pictures, key: u64, move mask: Option<Mask>, work: u64) {
     let size = picture_bytes(mask)
     if size > p.limit { return }
     while p.bytes + size > p.limit {
@@ -479,25 +507,29 @@ fn Pictures.keep(mut p: Pictures, key: u64, move mask: Option<Mask>) {
         let when = std.u64.MAX
         for k in p.used.keys_view() { let at = p.used.lookup(k) ?? 0; if at < when { when = at; oldest = k } }
         let _ = p.used.remove(oldest)
+        let _ = p.work.remove(oldest)
         if p.kept.remove(oldest) is .Some(gone) { p.bytes -= picture_bytes(gone) } else { break }
     }
     p.bytes += size
     p.touch(key)
+    p.work.insert(key, work)
     p.kept.insert(key, move mask)
 }
 
-/// The picture of a glyph of the emoji font at a size, or `.None` when it draws nothing.
-fn TextEngine.picture(mut e: TextEngine, instance: u64, glyph: u32, size: f32, max_dim: u32) -> Option<Mask> needs { TextFfi } fails { TextError } {
+/// The picture of a glyph of the emoji font at a size, or `.None` when it draws nothing. When `budget`
+/// runs out, there is none either.
+fn Fonts.picture(f: Fonts, mut pictures: Pictures, instance: u64, glyph: u32, size: f32, max_dim: u32, mut budget: WorkBudget) -> Option<Mask> needs { TextFfi } fails { TextError } {
     let key = (glyph.to_u64() << 32) | size.to_bits().to_u64()
-    if e.pictures.kept.contains(key) {
-        e.pictures.touch(key)
-        return e.pictures.kept.get_cloned(key) ?? .None
+    if pictures.work.lookup(key) is .Some(work) {
+        if !budget.spend(work) { return .None }
+        pictures.touch(key)
+        return pictures.kept.get_cloned(key) ?? .None
     }
-    let handle = e.fonts.instances[instance].handle
-    let upem = e.fonts.list[e.fonts.instances[instance].font].upem
-    let done = paint(handle, e.fonts.pen, e.fonts.painter, glyph, size / upem, max_dim)?
-    e.pictures.painted += 1
-    e.pictures.keep(key, done.mask.clone())
+    let before = budget.left ?? 0
+    let upem = f.list[f.instances[instance].font].upem
+    let .Some(done) = paint(f.instances[instance].handle, f.pen, f.painter, glyph, size / upem, max_dim, mut budget)? else { return .None }
+    pictures.painted += 1
+    pictures.keep(key, done.mask.clone(), before - (budget.left ?? 0))
     done.mask
 }
 

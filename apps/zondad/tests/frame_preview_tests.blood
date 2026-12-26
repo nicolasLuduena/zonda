@@ -163,3 +163,52 @@ test "a large transparent frame keeps its transparency in the preview" {
         assert picture.pixels[3] == 0 && picture.pixels[picture.pixels.len() - 1] == 255
     }
 }
+
+/// A project with the page `p` (Deliverable `d`) that has one text, in a font that makes shaping slow.
+fn slow_text_project(root: str) -> str needs { std.sys.Fs } fails { EditError, std.sys.IoError } {
+    let folder = init_project_in(root, "slow", NOW)?.folder
+    let font = std.sys.Fs.read("tests/fixtures/fonts/zonda-fixture-slow.ttf")?
+    std.sys.Fs.make_dir_all("${folder}/assets")?
+    std.sys.Fs.write("${folder}/assets/f.ttf", font)?
+    let media = "{\"id\":\"f\",\"kind\":\"font\",\"storage\":\"copied_asset\",\"asset_path\":\"assets/f.ttf\",\"sha256\":\"${zonda.doc.sha256_bytes(font)}\",\"size_bytes\":${font.len()},\"width\":0,\"height\":0}"
+    // Word joiners. See generate_slow_font.py.
+    let content: str = "!"
+    for _ in 0..16000 { content.push_scalar(0x2060) }
+    let style = "{\"font_family\":\"Zonda Fixture Slow\",\"font_size\":20.0,\"font_weight\":400,\"color\":{\"r\":1.0,\"g\":1.0,\"b\":1.0,\"a\":1.0},\"alignment\":\"left\"}"
+    let place = "{\"x\":30.0,\"y\":20.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0}"
+    let layer = "{\"id\":\"l\",\"name\":\"L\",\"visible\":true,\"opacity\":1.0,\"transform\":${place},\"content\":{\"kind\":\"text\",\"text\":\"${content}\",\"language\":\"en\",\"style\":${style}}}"
+    let page = "{\"id\":\"p\",\"name\":\"P\",\"width\":64,\"height\":48,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"layers\":[${layer}]}"
+    let text = "{\"schema_version\":1,\"title\":\"Slow\",\"created_at\":\"${NOW}\",\"updated_at\":\"${NOW}\",\"media\":{\"f\":${media}},\"compositions\":{\"c\":{\"id\":\"c\",\"name\":\"C\",\"body\":{\"kind\":\"static\",\"pages\":[${page}]}}},\"deliverables\":{\"d\":{\"id\":\"d\",\"name\":\"D\",\"composition_id\":\"c\",\"format\":\"png\",\"width\":64,\"height\":48}},\"ext\":{}}"
+    let project = try { zonda.doc.Project.from_json_bytes(std.bytes.of_str(text))? } catch { e => fail EditError.Doc(e) }
+    let _ = try { zonda.doc.save_project_dir(folder, project)? } catch { e => fail EditError.Doc(e) }
+    folder
+}
+
+/// The `render-frame` of the CLI draws with `export`, the canvas and agents ask the daemon.
+test "text in a font that makes shaping slow is refused wherever it is drawn or measured" {
+    provide {
+        Machine, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, std.Unsafe
+    } {
+        let td = std.test.TempDir.with_prefix("zondad_slow_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = slow_text_project(td.path())?
+        let d = desk_for(folder)?
+        // Inside JSON the quotes around the font's name are escaped.
+        let why = "the layout rules of the font "
+        let layer = "text layer `l`: ${why}"
+
+        let shown = try {
+            d.told("/v1/projects/render-frame", "{\"project_dir\":${quoted(folder)},\"deliverable_id\":\"d\",\"target\":{\"kind\":\"page\",\"page_index\":0}}")?.0.body
+        } catch { e => e.to_reply().body }
+        assert shown.contains(layer) && shown.contains("Zonda Fixture Slow")
+        let (measured, _) = d.called("inspect_layout_diagnostics", "{\"deliverable_id\":\"d\",\"page_index\":0}")?
+        assert measured.starts_with("refused") && measured.contains(why)
+
+        let gpu = render.OffscreenGpu.new()?
+        defer gpu.close()
+        let request = export.FrameRenderRequest { project_dir: folder, project: zonda.doc.load_project_dir(folder)?, deliverable_id: .Some("d"), time: zonda.time.ZERO }
+        let exported = try { let _ = export.export_project_frame_png(mut gpu, request, "slow.png", .None)?; "" } catch { e => e.message() }
+        assert exported.contains("${layer}\"Zonda Fixture Slow\" are too complex")
+    }
+}

@@ -78,10 +78,11 @@ test "an emoji is never split by a line, and a line is as tall as without it" {
         }
         assert sizes(mut e, emoji_layer("Tall \u{1f600}", 40.0))?[1] == sizes(mut e, emoji_layer("Tall", 40.0))?[1]
         // Nor by a caption word that starts within it.
+        let budget = WorkBudget.new(MAX_LAYER_WORK)
         let l = lay_out(mut e.fonts, FAMILY, Paragraph {
             families: [SANS], look: Look { size: 40.0, weight: 400.0 }
             spans: [Span { from: 7, to: FAMILY.len(), look: Look { size: 60.0, weight: 700.0, brush: 1 } }]
-        })?
+        }, mut budget)?
         assert l.glyph_count == 1
         e.close()
     }
@@ -148,6 +149,88 @@ test "a painted emoji is kept, within a limit" {
     }
 }
 
+test "an emoji costs the same whether it is painted or kept" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe } {
+        let e = TextEngine.new()
+        defer e.close()
+        let layer = emoji_layer("a\u{1f600}b${FAMILY}\u{1f600}", 60.0)
+        let _ = e.rasterize_text_layer(layer, 4096)?
+        let first = MAX_FRAME_WORK - e.work_left()
+        let painted = e.pictures.painted
+        e.start_frame()
+        let _ = e.rasterize_text_layer(layer, 4096)?
+        assert e.pictures.painted == painted && MAX_FRAME_WORK - e.work_left() == first
+        // Every pixel is paid for.
+        e.start_frame()
+        let _ = e.rasterize_text_layer(emoji_layer(layer.text, 600.0), 4096)?
+        assert MAX_FRAME_WORK - e.work_left() > first * 10
+        // A picture that is no longer kept costs that too.
+        e.pictures.clear()
+        e.pictures.limit = 0
+        for _ in 0u64..2 {
+            e.start_frame()
+            let _ = e.rasterize_text_layer(layer, 4096)?
+            assert MAX_FRAME_WORK - e.work_left() == first
+        }
+    }
+}
+
+test "emojis are refused when the work runs out, at any point" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe } {
+        let e = TextEngine.new()
+        defer e.close()
+        let layer = emoji_layer("a\u{1f600}${FAMILY}", 200.0)
+        let _ = e.rasterize_text_layer(layer, 4096)?
+        let all = MAX_FRAME_WORK - e.work_left()
+        e.start_frame()
+        let _ = e.shape_text_layer(layer)?
+        let shaping = MAX_FRAME_WORK - e.work_left()
+        // Kept pictures or not, the same amounts are enough.
+        for keep in [true, false] {
+            for part in 0u64..40 {
+                let work = if part < 20 { shaping * part / 20 } else { all * (part - 20) / 20 }
+                if !keep { e.pictures.clear() }
+                e.start_frame()
+                e.spend_again(MAX_FRAME_WORK - work)?
+                let refused = try e.rasterize_text_layer(layer, 4096)
+                assert refused is .Err(.TextLayoutExceededLimits { reason }) && reason == "the texts of this frame take too much work together"
+                assert e.work_left() == 0
+            }
+            if !keep { e.pictures.clear() }
+            e.start_frame()
+            e.spend_again(MAX_FRAME_WORK - all)?
+            assert e.rasterize_text_layer(layer, 4096)?.is_some() && e.work_left() == 0
+        }
+        // Both ways of running out were seen, and the emoji font has a name for them.
+        let seen: [bool; 2] = [false, false]
+        for r in e.fonts.refusals {
+            if e.fonts.emoji == .Some(r.font) {
+                if r.key[0] == SHAPING { seen[0] = true }
+                if r.key[0] == DRAWING { seen[1] = true }
+                assert e.fonts.name(r.font) == "Noto Color Emoji"
+            }
+        }
+        assert seen == [true, true]
+    }
+}
+
+test "a refused drawing of emojis is not tried again" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe } {
+        let e = TextEngine.new()
+        defer e.close()
+        let l = e.shape(FAMILY, emoji_layer(FAMILY, 200.0).style, resolve_language("en"))?.layout
+        for _ in 0u64..2 {
+            let budget = WorkBudget.new(100000)
+            let refused = try e.fonts.place_glyphs(l, 4096, "text", mut e.pictures, mut budget)
+            assert refused is .Err(.TextLayoutExceededLimits { reason }) && reason == "the glyph outlines of the font \"Noto Color Emoji\" are too complex"
+            assert budget.left.is_none() && e.fonts.refusals.len() == 1 && e.pictures.painted == 0
+        }
+        // More work is enough, and then the picture is kept.
+        let budget = WorkBudget.new(MAX_LAYER_WORK)
+        assert e.fonts.place_glyphs(l, 4096, "text", mut e.pictures, mut budget)?.glyphs.len() == 1 && e.pictures.painted == 1
+    }
+}
+
 test "every picture of the emoji font can be painted" {
     provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe } {
         let f = Fonts.new()
@@ -156,7 +239,8 @@ test "every picture of the emoji font can be painted" {
         let odd: Vec<u32> = []
         // The font has 41,863 glyphs.
         for glyph in 0u32..42000 {
-            let p = paint(handle, f.pen, f.painter, glyph, 12.0 / 1024.0, 4096)?
+            let budget = WorkBudget.new(MAX_LAYER_WORK)
+            let .Some(p) = paint(handle, f.pen, f.painter, glyph, 12.0 / 1024.0, 4096, mut budget)? else { assert false; return }
             if p.mask.is_some() { drawn += 1 }
             if !p.whole { odd.push(glyph) }
         }

@@ -1,0 +1,635 @@
+Limits how much work a font can cause while text is shaped, and fixes two crashes. Applied by
+tools/fetch-harfbuzz; docs/blood/adr/0008-canvas-text-engine.md says why it is there and what to do with
+it when HarfBuzz is updated.
+
+`hb_shape_within` is `hb_shape` with a limit. It returns the work done, or -1 when that was too much and
+the buffer holds nothing useful. `hb_spend` counts steps through the font's and the text's data, so the
+number is the same with every compiler. Once nothing is left, every function returns the normal way.
+
+A shape plan is counted too: reading the features and lookups of a language, and sorting them. HarfBuzz
+keeps the plans of a font, so a plan remembers what it took and costs that again each time it is used. A
+font keeps 256 plans at most, and none beyond 2M steps together; more are made each time. No plan is kept
+that was stopped half way. Tags and orders that a font can choose no longer make a map or a sort slow, and
+a sort only calls itself for the smaller part.
+
+The crashes: `apply_stch` counted the glyphs to add in 32 bits, and conditions nested without limit used
+up the stack while the font was being checked.
+
+diff --git a/src/OT/Layout/GPOS/CursivePosFormat1.hh b/src/OT/Layout/GPOS/CursivePosFormat1.hh
+--- a/src/OT/Layout/GPOS/CursivePosFormat1.hh
++++ b/src/OT/Layout/GPOS/CursivePosFormat1.hh
+@@ -52,6 +52,9 @@ struct EntryExitRecord
+ 
+ static inline void
+-reverse_cursive_minor_offset (hb_glyph_position_t *pos, unsigned int i, hb_direction_t direction, unsigned int new_parent)
++reverse_cursive_minor_offset (hb_glyph_position_t *pos, unsigned int i, hb_direction_t direction, unsigned int new_parent, unsigned int levels = 1024)
+ {
++  if (unlikely (!levels)) hb_work_left = -1; /* Saves the stack. */
++  if (unlikely (!hb_spend (1))) return;
++
+   int chain = pos[i].attach_chain(), type = pos[i].attach_type();
+   if (likely (!chain || 0 == (type & ATTACH_TYPE_CURSIVE)))
+@@ -66,5 +69,5 @@ reverse_cursive_minor_offset (hb_glyph_p
+     return;
+ 
+-  reverse_cursive_minor_offset (pos, j, direction, new_parent);
++  reverse_cursive_minor_offset (pos, j, direction, new_parent, levels - 1);
+ 
+   if (HB_DIRECTION_IS_HORIZONTAL (direction))
+diff --git a/src/OT/Layout/GPOS/GPOS.hh b/src/OT/Layout/GPOS/GPOS.hh
+--- a/src/OT/Layout/GPOS/GPOS.hh
++++ b/src/OT/Layout/GPOS/GPOS.hh
+@@ -110,4 +110,5 @@ propagate_attachment_offsets (hb_glyph_p
+     pos[i].x_offset += pos[j].x_offset;
+     pos[i].y_offset += pos[j].y_offset;
++    if (unlikely (!hb_spend (j < i ? i - j : j - i))) return;
+ 
+     // i is the position of the mark; j is the base.
+diff --git a/src/OT/Layout/GPOS/MarkBasePosFormat1.hh b/src/OT/Layout/GPOS/MarkBasePosFormat1.hh
+--- a/src/OT/Layout/GPOS/MarkBasePosFormat1.hh
++++ b/src/OT/Layout/GPOS/MarkBasePosFormat1.hh
+@@ -128,4 +128,5 @@ struct MarkBasePosFormat1_2
+       c->last_base = -1;
+     }
++    if (unlikely (!hb_spend (buffer->idx - c->last_base_until))) return_trace (false);
+     unsigned j;
+     for (j = buffer->idx; j > c->last_base_until; j--)
+diff --git a/src/OT/Layout/GPOS/MarkLigPosFormat1.hh b/src/OT/Layout/GPOS/MarkLigPosFormat1.hh
+--- a/src/OT/Layout/GPOS/MarkLigPosFormat1.hh
++++ b/src/OT/Layout/GPOS/MarkLigPosFormat1.hh
+@@ -110,4 +110,5 @@ struct MarkLigPosFormat1_2
+       c->last_base = -1;
+     }
++    if (unlikely (!hb_spend (buffer->idx - c->last_base_until))) return_trace (false);
+     unsigned j;
+     for (j = buffer->idx; j > c->last_base_until; j--)
+diff --git a/src/OT/Layout/GSUB/LigatureSet.hh b/src/OT/Layout/GSUB/LigatureSet.hh
+--- a/src/OT/Layout/GSUB/LigatureSet.hh
++++ b/src/OT/Layout/GSUB/LigatureSet.hh
+@@ -74,5 +74,5 @@ struct LigatureSet
+   bool would_apply (hb_would_apply_context_t *c) const
+   {
+-    return
++    return hb_spend (ligature.len) &&
+     + hb_iter (ligature)
+     | hb_map (hb_add (this))
+@@ -93,4 +93,5 @@ struct LigatureSet
+     {
+     slow:
++      if (unlikely (!hb_spend (num_ligs))) return_trace (false);
+       for (unsigned int i = 0; i < num_ligs; i++)
+       {
+@@ -130,4 +131,5 @@ struct LigatureSet
+     if (seconds && !seconds->may_have (second))
+       return_trace (false);
++    if (unlikely (!hb_spend (num_ligs))) return_trace (false);
+     bool unsafe_to_concat = false;
+     for (unsigned int i = 0; i < num_ligs; i++)
+diff --git a/src/OT/Layout/GSUB/Sequence.hh b/src/OT/Layout/GSUB/Sequence.hh
+--- a/src/OT/Layout/GSUB/Sequence.hh
++++ b/src/OT/Layout/GSUB/Sequence.hh
+@@ -36,4 +36,5 @@ struct Sequence
+     TRACE_APPLY (this);
+     unsigned int count = substitute.len;
++    if (unlikely (!hb_spend (count))) return_trace (false);
+ 
+     /* Special-case to make it in-place and not consider this
+diff --git a/src/OT/glyf/Glyph.hh b/src/OT/glyf/Glyph.hh
+--- a/src/OT/glyf/Glyph.hh
++++ b/src/OT/glyf/Glyph.hh
+@@ -380,4 +380,10 @@ struct Glyph
+     }
+ 
++    if (unlikely (!hb_spend (points.length - old_length)))
++    {
++      points.resize (old_length);
++      return false;
++    }
++
+ #ifndef HB_NO_VAR
+     if (hb_any (coords))
+@@ -392,5 +398,8 @@ struct Glyph
+ 							    gvar_cache,
+ 							    phantom_only && type == SIMPLE))
++	{
++	  points.resize (old_length);
+ 	  return false;
++	}
+       }
+       else
+@@ -402,5 +411,8 @@ struct Glyph
+ 							  gvar_cache,
+ 							  phantom_only && type == SIMPLE))
+-        return false;
++      {
++	points.resize (old_length);
++	return false;
++      }
+     }
+ #endif
+diff --git a/src/OT/glyf/glyf.hh b/src/OT/glyf/glyf.hh
+--- a/src/OT/glyf/glyf.hh
++++ b/src/OT/glyf/glyf.hh
+@@ -228,4 +228,5 @@ struct glyf_accelerator_t
+     auto &all_points = scratch.all_points;
+     all_points.resize (0);
++    scratch.comp_points.resize (0); /* A glyph that failed may have left some. */
+ 
+     bool phantom_only = !consumer.is_consuming_contour_points ();
+diff --git a/src/hb-aat-layout-common.hh b/src/hb-aat-layout-common.hh
+--- a/src/hb-aat-layout-common.hh
++++ b/src/hb-aat-layout-common.hh
+@@ -1362,5 +1362,5 @@ struct StateTableDriver
+ 	break;
+ 
+-      if (is_not_epsilon_transition || buffer->max_ops-- <= 0)
++      if (is_not_epsilon_transition || !hb_spend (1) || buffer->max_ops-- <= 0)
+ 	(void) buffer->next_glyph ();
+     }
+diff --git a/src/hb-aat-layout-kerx-table.hh b/src/hb-aat-layout-kerx-table.hh
+--- a/src/hb-aat-layout-kerx-table.hh
++++ b/src/hb-aat-layout-kerx-table.hh
+@@ -1010,4 +1010,5 @@ struct KerxTable
+     for (unsigned int i = 0; i < count; i++)
+     {
++      if (unlikely (!hb_spend (1 + 2 * c->buffer->len))) break;
+       bool reverse;
+ 
+diff --git a/src/hb-aat-layout-morx-table.hh b/src/hb-aat-layout-morx-table.hh
+--- a/src/hb-aat-layout-morx-table.hh
++++ b/src/hb-aat-layout-morx-table.hh
+@@ -500,5 +500,5 @@ struct LigatureSubtable
+ 	unsigned int end = buffer->out_len;
+ 
+-	if (unlikely (!match_length))
++	if (unlikely (!match_length || !hb_spend (1)))
+ 	  return;
+ 
+@@ -1161,4 +1161,5 @@ struct Chain
+     for (unsigned int i = 0; i < count; i++)
+     {
++      if (unlikely (!hb_spend (1 + 2 * c->buffer->len))) break;
+       bool reverse;
+ 
+diff --git a/src/hb-algs.hh b/src/hb-algs.hh
+--- a/src/hb-algs.hh
++++ b/src/hb-algs.hh
+@@ -1356,4 +1356,5 @@ static inline void sort_r_simple(void *b
+                                  Ts... ds)
+ {
++again:
+   char *b = (char *)base, *end = b + nel*w;
+ 
+@@ -1464,6 +1465,12 @@ static inline void sort_r_simple(void *b
+     printf("\n");*/
+ 
+-    sort_r_simple(b, (pl-ple)/w, w, compar, ds...);
+-    sort_r_simple(end-(pre-pr), (pre-pr)/w, w, compar, ds...);
++    /* Calls itself for the smaller part only, which saves the stack. */
++    char *less = b, *more = end-(pre-pr);
++    size_t num_less = (pl-ple)/w, num_more = (pre-pr)/w;
++    bool less_first = num_less < num_more;
++    sort_r_simple(less_first ? less : more, less_first ? num_less : num_more, w, compar, ds...);
++    base = less_first ? more : less;
++    nel = less_first ? num_more : num_less;
++    goto again;
+   }
+ }
+diff --git a/src/hb-buffer.cc b/src/hb-buffer.cc
+--- a/src/hb-buffer.cc
++++ b/src/hb-buffer.cc
+@@ -479,4 +479,5 @@ hb_buffer_t::move_to (unsigned int i)
+ 
+   assert (i <= out_len + (len - idx));
++  hb_spend (out_len < i ? i - out_len : out_len - i);
+ 
+   if (out_len < i)
+diff --git a/src/hb-buffer.hh b/src/hb-buffer.hh
+--- a/src/hb-buffer.hh
++++ b/src/hb-buffer.hh
+@@ -647,4 +647,5 @@ struct hb_buffer_t
+   set_cluster (hb_glyph_info_t &inf, unsigned int cluster, unsigned int mask = 0)
+   {
++    hb_spend (1);
+     if (inf.cluster != cluster)
+       inf.mask = (inf.mask & ~HB_GLYPH_FLAG_DEFINED) | (mask & HB_GLYPH_FLAG_DEFINED);
+diff --git a/src/hb-ot-font.cc b/src/hb-ot-font.cc
+--- a/src/hb-ot-font.cc
++++ b/src/hb-ot-font.cc
+@@ -427,4 +427,5 @@ hb_ot_get_glyph_h_advances (hb_font_t* f
+ 
+   ot_font->check_serial (font);
++  if (hb_work_left != INT64_MAX) ot_font->h.clear_advance_cache (); /* What it knows costs nothing. */
+   hb_ot_font_advance_cache_t *advance_cache = ot_font->h.acquire_advance_cache ();
+   if (!advance_cache)
+@@ -443,4 +444,5 @@ hb_ot_get_glyph_h_advances (hb_font_t* f
+     for (unsigned int i = 0; i < count; i++)
+     {
++      if (unlikely (hb_work_left < 0)) break;
+       hb_position_t v;
+       unsigned cv;
+@@ -476,4 +478,5 @@ hb_ot_get_glyph_h_advances (hb_font_t* f
+     for (unsigned int i = 0; i < count; i++)
+     {
++      if (unlikely (hb_work_left < 0)) break;
+       hb_position_t v;
+       unsigned cv;
+@@ -568,4 +571,5 @@ hb_ot_get_glyph_v_advances (hb_font_t* f
+     for (unsigned int i = 0; i < count; i++)
+     {
++      if (unlikely (hb_work_left < 0)) break;
+       hb_position_t v;
+       unsigned cv;
+@@ -601,4 +605,5 @@ hb_ot_get_glyph_v_advances (hb_font_t* f
+     for (unsigned int i = 0; i < count; i++)
+     {
++      if (unlikely (hb_work_left < 0)) break;
+       hb_position_t v;
+       unsigned cv;
+diff --git a/src/hb-ot-layout-common.hh b/src/hb-ot-layout-common.hh
+--- a/src/hb-ot-layout-common.hh
++++ b/src/hb-ot-layout-common.hh
+@@ -2887,4 +2887,5 @@ struct VarData
+     bool is_long = longWords ();
+     unsigned int count = regionIndices.len;
++    if (unlikely (!hb_spend ((int64_t) count * (1 + coord_count / 4)))) return 0.;
+     unsigned word_count = wordCount ();
+     unsigned int scount = is_long ? count : word_count;
+@@ -4226,4 +4227,5 @@ struct Condition
+ 		 Instancer *instancer) const
+   {
++    if (unlikely (!hb_spend (1))) return false;
+     switch (u.format.v) {
+     case 1: hb_barrier (); return u.format1.evaluate (coords, coord_len, instancer);
+@@ -4266,4 +4268,11 @@ struct Condition
+     if (!u.format.v.sanitize (c)) return_trace (false);
+     hb_barrier ();
++    if (unlikely (!c->check_start_recursion (HB_MAX_NESTING_LEVEL))) return_trace (false);
++    return_trace (c->end_recursion (sanitize_format (c)));
++  }
++
++  bool sanitize_format (hb_sanitize_context_t *c) const
++  {
++    TRACE_SANITIZE (this);
+     switch (u.format.v) {
+     case 1: hb_barrier (); return_trace (u.format1.sanitize (c));
+@@ -4495,4 +4504,5 @@ struct FeatureTableSubstitution
+   {
+     unsigned int count = substitutions.len;
++    if (unlikely (!hb_spend (count))) return nullptr;
+     for (unsigned int i = 0; i < count; i++)
+     {
+diff --git a/src/hb-ot-layout-gsubgpos.hh b/src/hb-ot-layout-gsubgpos.hh
+--- a/src/hb-ot-layout-gsubgpos.hh
++++ b/src/hb-ot-layout-gsubgpos.hh
+@@ -284,5 +284,5 @@ struct hb_would_apply_context_t :
+ {
+   template <typename T>
+-  return_t dispatch (const T &obj) { return obj.would_apply (this); }
++  return_t dispatch (const T &obj) { return hb_spend (1) && obj.would_apply (this); }
+   static return_t default_return_value () { return false; }
+   bool stop_sublookup_iteration (return_t r) const { return r; }
+@@ -583,4 +583,15 @@ struct skipping_iterator_t
+   bool next (unsigned *unsafe_to = nullptr)
+   {
++    if (unlikely (hb_work_left < 0)) { if (unsafe_to) *unsafe_to = idx + 1; return false; }
++    unsigned from = idx;
++    bool ret = find_next (unsafe_to);
++    hb_spend (idx - from);
++    return ret;
++  }
++#ifndef HB_OPTIMIZE_SIZE
++  HB_ALWAYS_INLINE
++#endif
++  bool find_next (unsigned *unsafe_to)
++  {
+     auto *info = c->buffer->info;
+     const signed stop = (signed) end - 1;
+@@ -614,4 +625,15 @@ struct skipping_iterator_t
+   bool prev (unsigned *unsafe_from = nullptr)
+   {
++    if (unlikely (hb_work_left < 0)) { if (unsafe_from) *unsafe_from = idx; return false; }
++    unsigned from = idx;
++    bool ret = find_prev (unsafe_from);
++    hb_spend (from - idx);
++    return ret;
++  }
++#ifndef HB_OPTIMIZE_SIZE
++  HB_ALWAYS_INLINE
++#endif
++  bool find_prev (unsigned *unsafe_from)
++  {
+     auto *out_info = c->buffer->out_info;
+     const unsigned stop = 0;
+@@ -1383,4 +1405,5 @@ static bool match_input (hb_ot_apply_con
+ 
+   if (unlikely (count > HB_MAX_CONTEXT_LENGTH)) return_trace (false);
++  hb_spend (2);
+ 
+   auto &skippy_iter = c->iter_input;
+@@ -1465,4 +1488,5 @@ static bool match_input (hb_ot_apply_con
+ 	    j--;
+ 	  }
++	  hb_spend (buffer->out_len - j);
+ 
+ 	  if (found && skippy_iter.may_skip (out[j]) == matcher_t::SKIP_YES)
+@@ -1601,5 +1625,5 @@ static inline bool ligate_input (hb_ot_a
+     for (unsigned i = buffer->idx; i < buffer->len; ++i)
+     {
+-      if (last_lig_id != _hb_glyph_info_get_lig_id (&buffer->info[i])) break;
++      if (last_lig_id != _hb_glyph_info_get_lig_id (&buffer->info[i]) || !hb_spend (1)) break;
+ 
+       unsigned this_comp = _hb_glyph_info_get_lig_comp (&buffer->info[i]);
+@@ -1830,4 +1854,5 @@ static inline void apply_lookup (hb_ot_a
+   hb_buffer_t *buffer = c->buffer;
+   int end;
++  hb_spend (lookupCount);
+ 
+   /* All positions are distance from beginning of *output* buffer.
+@@ -2291,5 +2316,5 @@ struct RuleSet
+ 		    const ContextApplyLookupContext &lookup_context) const
+   {
+-    return
++    return hb_spend (rule.len) &&
+     + hb_iter (rule)
+     | hb_map (hb_add (this))
+@@ -2305,4 +2330,5 @@ struct RuleSet
+ 
+     unsigned num_rules = rule.len;
++    if (unlikely (!hb_spend (num_rules))) return_trace (false);
+ 
+ #ifndef HB_NO_OT_RULESETS_FAST_PATH
+@@ -3487,5 +3513,5 @@ struct ChainRuleSet
+ 		    const ChainContextApplyLookupContext &lookup_context) const
+   {
+-    return
++    return hb_spend (rule.len) &&
+     + hb_iter (rule)
+     | hb_map (hb_add (this))
+@@ -3501,4 +3527,5 @@ struct ChainRuleSet
+ 
+     unsigned num_rules = rule.len;
++    if (unlikely (!hb_spend (num_rules))) return_trace (false);
+ 
+ #ifndef HB_NO_OT_RULESETS_FAST_PATH
+@@ -4573,4 +4600,5 @@ struct hb_ot_layout_lookup_accelerator_t
+   bool apply (hb_ot_apply_context_t *c, bool use_cache) const
+   {
++    if (unlikely (!hb_spend (4 + count))) return false;
+     c->lookup_accel = this;
+ #ifndef HB_NO_OT_LAYOUT_LOOKUP_CACHE
+diff --git a/src/hb-ot-layout.cc b/src/hb-ot-layout.cc
+--- a/src/hb-ot-layout.cc
++++ b/src/hb-ot-layout.cc
+@@ -665,4 +665,5 @@ hb_ot_layout_table_find_feature (hb_face
+ 
+   unsigned int num_features = g.get_feature_count ();
++  if (unlikely (!hb_spend (num_features))) num_features = 0;
+   for (unsigned int i = 0; i < num_features; i++)
+   {
+@@ -1016,4 +1017,5 @@ hb_ot_layout_language_find_feature (hb_f
+ 
+   unsigned int num_features = l.get_feature_count ();
++  if (unlikely (!hb_spend (num_features))) num_features = 0;
+   for (unsigned int i = 0; i < num_features; i++) {
+     unsigned int f_index = l.get_feature_index (i);
+@@ -1321,5 +1323,5 @@ hb_ot_layout_collect_features_map (hb_fa
+ 
+   unsigned int count = l.get_feature_indexes (0, nullptr, nullptr);
+-  feature_map->alloc (count);
++  if (unlikely (!hb_spend (4 * (int64_t) count))) return;
+ 
+   /* Loop in reverse, such that earlier entries win. That emulates
+@@ -1336,5 +1338,7 @@ hb_ot_layout_collect_features_map (hb_fa
+       break;
+     hb_tag_t feature_tag = g.get_feature_tag (feature_index);
+-    feature_map->set (feature_tag, feature_index);
++    /* Only the tags that it has. Those of a font could all fall into one place of the map. */
++    if (feature_map->has (feature_tag))
++      feature_map->set (feature_tag, feature_index);
+   }
+ }
+@@ -1552,5 +1556,5 @@ hb_ot_layout_lookup_would_substitute (hb
+ {
+   auto &gsub = face->table.GSUB;
+-  if (unlikely (lookup_index >= gsub->lookup_count)) return false;
++  if (unlikely (lookup_index >= gsub->lookup_count || !hb_spend (1))) return false;
+   OT::hb_would_apply_context_t c (face, glyphs, glyphs_length, (bool) zero_context);
+ 
+@@ -1977,5 +1981,5 @@ apply_string (OT::hb_ot_apply_context_t
+   hb_buffer_t *buffer = c->buffer;
+ 
+-  if (unlikely (!buffer->len || !c->lookup_mask))
++  if (unlikely (!buffer->len || !c->lookup_mask || !hb_spend (buffer->len / 4)))
+     return false;
+ 
+@@ -2028,4 +2032,5 @@ inline void hb_ot_map_t::apply (const Pr
+     {
+       auto &lookup = lookups[table_index][i];
++      if (unlikely (!hb_spend (1))) continue;
+ 
+       unsigned int lookup_index = lookup.index;
+diff --git a/src/hb-ot-map.cc b/src/hb-ot-map.cc
+--- a/src/hb-ot-map.cc
++++ b/src/hb-ot-map.cc
+@@ -152,4 +152,5 @@ hb_ot_map_builder_t::add_lookups (hb_ot_
+ 						      offset, &len,
+ 						      lookup_indices);
++    if (unlikely (!hb_spend (4 * len))) return;
+ 
+     for (unsigned int i = 0; i < len; i++)
+@@ -242,4 +243,7 @@ hb_ot_map_builder_t::compile (hb_ot_map_
+   hb_map_t feature_indices[2];
+   for (unsigned int table_index = 0; table_index < 2; table_index++)
++  {
++    for (auto &info : feature_infos)
++      feature_indices[table_index].set (info.tag, HB_OT_LAYOUT_NO_FEATURE_INDEX);
+     hb_ot_layout_collect_features_map (face,
+ 				       table_tags[table_index],
+@@ -247,4 +251,5 @@ hb_ot_map_builder_t::compile (hb_ot_map_
+ 				       language_index[table_index],
+ 				       &feature_indices[table_index]);
++  }
+ 
+   /* Allocate bits now */
+@@ -277,5 +282,5 @@ hb_ot_map_builder_t::compile (hb_ot_map_
+ 
+       hb_codepoint_t *index;
+-      if (feature_indices[table_index].has (info->tag, &index))
++      if (feature_indices[table_index].has (info->tag, &index) && *index != HB_OT_LAYOUT_NO_FEATURE_INDEX)
+       {
+         feature_index[table_index] = *index;
+diff --git a/src/hb-ot-map.hh b/src/hb-ot-map.hh
+--- a/src/hb-ot-map.hh
++++ b/src/hb-ot-map.hh
+@@ -83,4 +83,5 @@ struct hb_ot_map_t
+       const lookup_map_t *a = (const lookup_map_t *) pa;
+       const lookup_map_t *b = (const lookup_map_t *) pb;
++      if (unlikely (!hb_spend (1))) return 0; /* A font can choose an order that takes long to sort. */
+       return a->index < b->index ? -1 : a->index > b->index ? 1 : 0;
+     }
+diff --git a/src/hb-ot-shaper-arabic.cc b/src/hb-ot-shaper-arabic.cc
+--- a/src/hb-ot-shaper-arabic.cc
++++ b/src/hb-ot-shaper-arabic.cc
+@@ -498,4 +498,5 @@ apply_stch (const hb_ot_shape_plan_t *pl
+   unsigned int extra_glyphs_needed = 0; // Set during MEASURE, used during CUT
+   enum { MEASURE, CUT } /* step_t */;
++  int64_t left = 0;
+ 
+   for (unsigned int step = MEASURE; step <= CUT; step = step + 1)
+@@ -578,5 +579,5 @@ apply_stch (const hb_ot_shape_plan_t *pl
+ 	if (excess > 0)
+ 	{
+-	  extra_repeat_overlap = excess / (n_copies * n_repeating);
++	  extra_repeat_overlap = excess / ((int64_t) n_copies * n_repeating);
+ 	  w_remaining = 0;
+ 	}
+@@ -585,5 +586,6 @@ apply_stch (const hb_ot_shape_plan_t *pl
+       if (step == MEASURE)
+       {
+-	extra_glyphs_needed += n_copies * n_repeating;
++	uint64_t more = extra_glyphs_needed + (uint64_t) n_copies * n_repeating;
++	extra_glyphs_needed = hb_min (more, (uint64_t) INT_MAX); /* More than any buffer may hold. */
+ 	DEBUG_MSG (ARABIC, nullptr, "will add extra %d copies of repeating tiles", n_copies);
+       }
+@@ -630,6 +632,9 @@ apply_stch (const hb_ot_shape_plan_t *pl
+     if (step == MEASURE)
+     {
+-      if (unlikely (!buffer->ensure (count + extra_glyphs_needed)))
++      if (unlikely (hb_work_left < 0 || !buffer->ensure (count + extra_glyphs_needed)))
+ 	break;
++      /* CUT must read the same advances, so it may not run out of work. */
++      left = hb_work_left;
++      hb_work_left = INT64_MAX;
+     }
+     else
+@@ -637,4 +642,5 @@ apply_stch (const hb_ot_shape_plan_t *pl
+       assert (j == 0);
+       buffer->len = new_len;
++      hb_work_left = left;
+     }
+   }
+diff --git a/src/hb-ot-var-gvar-table.hh b/src/hb-ot-var-gvar-table.hh
+--- a/src/hb-ot-var-gvar-table.hh
++++ b/src/hb-ot-var-gvar-table.hh
+@@ -733,4 +733,5 @@ struct gvar_GVAR
+ 						   shared_indices, &iterator))
+ 	return true; /* so isn't applied at all */
++      if (unlikely (!hb_spend (shared_indices.length))) return false;
+ 
+       bool any_private_points = false;
+@@ -759,4 +760,5 @@ struct gvar_GVAR
+       do
+       {
++	if (unlikely (!hb_spend (1 + num_coords / 4))) return false;
+ 	float scalar = iterator.current_tuple->calculate_scalar (coords, num_coords, shared_tuples,
+ 								 gvar_cache);
+@@ -781,4 +783,5 @@ struct gvar_GVAR
+ 	if (unlikely (!iterator.var_data_bytes.check_range (p, length)))
+ 	  return false;
++	if (unlikely (!hb_spend (length + (phantom_only ? 0 : count)))) return false;
+ 
+ 	if (!deltas)
+diff --git a/src/hb-shape-plan.cc b/src/hb-shape-plan.cc
+--- a/src/hb-shape-plan.cc
++++ b/src/hb-shape-plan.cc
+@@ -541,5 +541,5 @@ retry:
+ 		   coords,
+ 		   num_coords,
+-		   shaper_list))
++		   shaper_list) || hb_work_left < 0)
+       return hb_shape_plan_get_empty ();
+ 
+@@ -548,14 +548,34 @@ retry:
+       {
+ 	DEBUG_MSG_FUNC (SHAPE_PLAN, node->shape_plan, "fulfilled from cache");
++	/* Costs what making it took, so that a text costs the same each time. */
++	if (unlikely (!hb_spend (node->shape_plan->work))) return hb_shape_plan_get_empty ();
+ 	return hb_shape_plan_reference (node->shape_plan);
+       }
+   }
+ 
++  int64_t left = hb_work_left;
+   hb_shape_plan_t *shape_plan = hb_shape_plan_create2 (face, props,
+ 						       user_features, num_user_features,
+ 						       coords, num_coords,
+ 						       shaper_list);
++  if (unlikely (hb_work_left < 0))
++  {
++    hb_shape_plan_destroy (shape_plan); /* It is not whole. */
++    return hb_shape_plan_get_empty ();
++  }
++
++  if (unlikely (dont_cache || !hb_object_is_valid (shape_plan)))
++    return shape_plan;
++  shape_plan->work = left - hb_work_left;
+ 
+-  if (unlikely (dont_cache))
++  /* A font keeps its first plans, up to a number and a size. More are made each time. */
++  unsigned plans = 0;
++  int64_t work = shape_plan->work;
++  for (hb_face_t::plan_node_t *node = cached_plan_nodes; node; node = node->next)
++  {
++    plans++;
++    work += node->shape_plan->work;
++  }
++  if (unlikely (plans >= 256 || work > (1 << 21)))
+     return shape_plan;
+ 
+diff --git a/src/hb-shape-plan.hh b/src/hb-shape-plan.hh
+--- a/src/hb-shape-plan.hh
++++ b/src/hb-shape-plan.hh
+@@ -69,4 +69,5 @@ struct hb_shape_plan_t
+   hb_face_t *face_unsafe; /* We don't carry a reference to face. */
+   hb_shape_plan_key_t key;
++  int64_t work; /* What it took to make. */
+ #ifndef HB_NO_OT_SHAPE
+   hb_ot_shape_plan_t ot;
+diff --git a/src/hb-shape.cc b/src/hb-shape.cc
+--- a/src/hb-shape.cc
++++ b/src/hb-shape.cc
+@@ -195,4 +195,16 @@ hb_shape (hb_font_t           *font,
+ }
+ 
++int64_t
++hb_shape_within (hb_font_t   *font,
++		 hb_buffer_t *buffer,
++		 int64_t      most)
++{
++  hb_work_left = most;
++  hb_shape (font, buffer, nullptr, 0);
++  int64_t left = hb_work_left;
++  hb_work_left = INT64_MAX;
++  return left < 0 ? -1 : most - left;
++}
++
+ 
+ #ifdef HB_EXPERIMENTAL_API
+diff --git a/src/hb-shape.h b/src/hb-shape.h
+--- a/src/hb-shape.h
++++ b/src/hb-shape.h
+@@ -47,4 +47,10 @@ hb_shape (hb_font_t           *font,
+ 	  unsigned int         num_features);
+ 
++/* Returns the work it took, or -1 when that is over `most`. */
++HB_EXTERN int64_t
++hb_shape_within (hb_font_t   *font,
++		 hb_buffer_t *buffer,
++		 int64_t      most);
++
+ HB_EXTERN hb_bool_t
+ hb_shape_full (hb_font_t          *font,
+diff --git a/src/hb.hh b/src/hb.hh
+--- a/src/hb.hh
++++ b/src/hb.hh
+@@ -557,4 +557,10 @@ extern "C" void  hb_free_impl(void *ptr)
+  * They express dependency amongst themselves, but no other file should include
+  * them directly.*/
++/* Zonda: how much work `hb_shape_within` may still do on this thread. A step in the font's or the
++ * text's data costs 1. Once it is below 0, everything that spends returns early. */
++static __thread int64_t hb_work_left __attribute__((tls_model ("initial-exec"))) = INT64_MAX;
++static HB_ALWAYS_INLINE bool hb_spend (int64_t work)
++{ return likely ((hb_work_left -= work) >= 0); }
++
+ #include "hb-cplusplus.hh"
+ #include "hb-meta.hh"

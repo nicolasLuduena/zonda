@@ -1,11 +1,7 @@
-/// Small, valid Project fonts whose outlines are built to make rasterizing slow must finish quickly or
-/// be refused: `crates/zonda-render/tests/hostile_fonts.rs`. Rust draws whole scenes on the GPU; these
-/// draw the texture that such a scene would show. Fonts that make shaping slow are not covered:
-/// shaping has no work limit yet.
+/// Small, valid Project fonts that are built to make shaping or drawing slow must finish quickly or be
+/// refused. Without the limits they take minutes, which the test runner's own time limit catches: `crates/zonda-render/tests/hostile_fonts.rs`. Rust draws whole scenes on the GPU; these draw
+/// the texture that such a scene would show.
 namespace text
-
-/// These fonts took minutes without the limits.
-const TIME_LIMIT_NS: u64 = 20000000000
 
 /// Loads `font` through a Project, and an engine with it.
 fn hostile_engine(font: [u8]) -> TextEngine needs { TextFfi, std.sys.Fs } fails { std.sys.IoError, zonda.doc.DocError } {
@@ -18,54 +14,49 @@ fn hostile_engine(font: [u8]) -> TextEngine needs { TextFfi, std.sys.Fs } fails 
     TextEngine.with_project_fonts(fonts, cache)
 }
 
-/// Whether a picture has a bright pixel, `.None` when the text was refused, and why.
+/// Whether a picture has a bright pixel, or why the text was refused and how much work that took.
 @derive(Eq, Show)
-enum Drawn { Light, Dark, Refused { limit: bool, reason: str } }
+enum Drawn { Light, Dark, Refused { limit: bool, reason: str, work: u64 } }
 
-fn outcome(e: TextError) -> Drawn {
-    match e {
-        .TextLayoutExceededLimits { reason } => .Refused { limit: true, reason: reason.clone() },
-        other => .Refused { limit: false, reason: other.message() },
+fn outcome(e: TextEngine, error: TextError) -> Drawn {
+    let work = MAX_FRAME_WORK - e.work_left()
+    match error {
+        .TextLayoutExceededLimits { reason } => .Refused { limit: true, reason: reason.clone(), work },
+        other => .Refused { limit: false, reason: other.message(), work },
     }
 }
 
-/// Draws `text` with `font` as a Project font, failing when that takes too long.
-fn render_quickly(font: [u8], text: str, font_size: f32) -> Drawn needs { TextFfi, Clock, std.sys.Fs } fails { std.sys.IoError, zonda.doc.DocError } {
+/// Draws `text` with `font` as a Project font.
+fn render_quickly(font: [u8], text: str, font_size: f32) -> Drawn needs { TextFfi, std.sys.Fs } fails { std.sys.IoError, zonda.doc.DocError } {
     let e = hostile_engine(font)?
     // The font must pass validation.
     assert e.project_fonts.content_hashes().len() == 1
     let layer = text_layer(text, plain_style(zonda.doc.font_family_name(font)?, font_size, 400))
-    let started = now_ns()
     let result: Drawn = .Dark
     try {
         if e.rasterize_text_layer(layer, 4096)? is .Some(picture) {
             let i: u64 = 3
             while i < picture.rgba8.len() { if picture.rgba8[i] > 127 { result = .Light; break }; i += 4 }
         }
-    } catch { error => { result = outcome(error) } }
-    let took = now_ns() - started
+    } catch { error => { result = outcome(e, error) } }
     e.close()
-    assert took < TIME_LIMIT_NS
     result
 }
 
 /// Draws `text` the way captions are, up to the glyphs that their effects start from.
-fn render_caption_quickly(font: [u8], text: str, font_size: f32) -> Drawn needs { TextFfi, Clock, std.sys.Fs } fails { std.sys.IoError, zonda.doc.DocError } {
+fn render_caption_quickly(font: [u8], text: str, font_size: f32) -> Drawn needs { TextFfi, std.sys.Fs } fails { std.sys.IoError, zonda.doc.DocError } {
     let e = hostile_engine(font)?
     // The font must pass validation.
     assert e.project_fonts.content_hashes().len() == 1
     let family = zonda.doc.font_family_name(font)?
-    let started = now_ns()
     let result: Drawn = .Dark
     try {
         let families = e.families(text, family)?
         let look = Look { size: font_size, weight: 400.0, brush: NO_WORD }
         let shaped = e.finish_layout(text, Paragraph { kind: "caption", families, look, language: "en" }, "en")?
         if !e.place_glyphs(shaped.layout, 4096, "caption")?.glyphs.is_empty() { result = .Light }
-    } catch { error => { result = outcome(error) } }
-    let took = now_ns() - started
+    } catch { error => { result = outcome(e, error) } }
     e.close()
-    assert took < TIME_LIMIT_NS
     result
 }
 
@@ -80,12 +71,19 @@ fn ascii_lines() -> str {
 }
 
 /// Whether the text was refused by the limit whose message mentions `limit`.
-fn hit(result: Drawn, limit: str) -> bool { result is .Refused { limit: true, reason } && reason.contains(limit) }
+fn hit(result: Drawn, limit: str) -> bool { result is .Refused { limit: true, reason, .. } && reason.contains(limit) }
+
+/// Whether a font used up the work of a layer: for its rules, or for its outlines after them.
+fn too_complex(result: Drawn, what: str) -> bool {
+    let .Refused { limit: true, reason, work } = result else { return false }
+    let most = if what == OUTLINES { 2 * MAX_LAYER_WORK } else { MAX_LAYER_WORK }
+    reason.starts_with("the ${what} of the font \"") && work >= MAX_LAYER_WORK && work <= most
+}
 
 fn font_with_glyphs(glyphs: Vec<Vec<u8>>) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { glyf_tables(glyphs)?.font() }
 
 test "hinting programs in a project font do not run" {
-    provide { HarfBuzz, Memory, Pens, BundledFiles, Clock, std.Unsafe, std.sys.Host } {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
         // 200 rounds of 1,000 no-op pairs, repeated for each of the 2,000 components. Each component
         // stays under the interpreter's own instruction limit.
         let program: Vec<u8> = [0xb0u8, 200] // PUSHB 200
@@ -100,7 +98,7 @@ test "hinting programs in a project font do not run" {
 }
 
 test "a dense glyph is rasterized once however often it repeats" {
-    provide { HarfBuzz, Memory, Pens, BundledFiles, Clock, std.Unsafe, std.sys.Host } {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
         let font = font_with_glyphs([simple_glyph(30000, [])])?
         let text: str = ""
         for line in 0..40 {
@@ -112,14 +110,14 @@ test "a dense glyph is rasterized once however often it repeats" {
 }
 
 test "many dense glyphs are refused instead of rasterized" {
-    provide { HarfBuzz, Memory, Pens, BundledFiles, Clock, std.Unsafe, std.sys.Host } {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
         let font = font_with_glyphs(copies(simple_glyph(30000, []), 94))?
-        assert hit(render_quickly(font.view_of(), ascii_lines(), 120.0)?, "outlines")
+        assert too_complex(render_quickly(font.view_of(), ascii_lines(), 120.0)?, OUTLINES)
     }
 }
 
 test "text with more characters than the glyph limit is refused before shaping" {
-    provide { HarfBuzz, Memory, Pens, BundledFiles, Clock, std.Unsafe, std.sys.Host } {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
         let font = font_with_glyphs([simple_glyph(4, [])])?
         let text: str = ""
         for _ in 0..MAX_TEXT_GLYPHS + 1 { text.push("!") }
@@ -131,7 +129,7 @@ test "text with more characters than the glyph limit is refused before shaping" 
 fn call(index: u32) -> Vec<u8> { [((index + 256 - 107 + 139) & 255).to_u8(), 29u8] }
 
 test "outline programs that draw nothing still use up the outline budget" {
-    provide { HarfBuzz, Memory, Pens, BundledFiles, Clock, std.Unsafe, std.sys.Host } {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
         let roll = repeated([28u8, 1, 244, 140, 12, 30], 200) // 500 1 roll
         roll.push(11) // return
         let first = repeated(call(0).view_of(), 70)
@@ -142,8 +140,8 @@ test "outline programs that draw nothing still use up the outline budget" {
         glyph.push_bytes(call(2).view_of())
         glyph.push(14) // endchar
         let font = font_with_cff(cff_table([], [roll, first, second], copies(glyph, 94)), 94)?
-        assert hit(render_quickly(font.view_of(), ascii_lines(), 20.0)?, "outlines")
-        assert hit(render_caption_quickly(font.view_of(), ascii_lines(), 20.0)?, "outlines")
+        assert too_complex(render_quickly(font.view_of(), ascii_lines(), 20.0)?, OUTLINES)
+        assert too_complex(render_caption_quickly(font.view_of(), ascii_lines(), 20.0)?, OUTLINES)
     }
 }
 
@@ -151,13 +149,13 @@ test "outline programs that draw nothing still use up the outline budget" {
 const ACCENTED: [u8; 5] = [139, 139, 204, 205, 14]
 
 test "accented characters use up the outline budget for the tables they search" {
-    provide { HarfBuzz, Memory, Pens, BundledFiles, Clock, std.Unsafe, std.sys.Host } {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
         // An accent reads the whole Top DICT to find both characters.
         let version = repeated([139u8, 0], 30000)
         let glyphs = copies([14u8], 94) // endchar
         glyphs[0] = repeated([32u8, 29], 4000) // Global subroutine 0, 4,000 times.
         let font = font_with_cff(cff_table(version.view_of(), [ACCENTED.to_vec()], glyphs), 94)?
-        assert hit(render_quickly(font.view_of(), "!", 20.0)?, "outlines")
+        assert too_complex(render_quickly(font.view_of(), "!", 20.0)?, OUTLINES)
         // The same work is fine when the tables are small.
         font = font_with_cff(cff_table([], [ACCENTED.to_vec()], glyphs), 94)?
         assert !(render_quickly(font.view_of(), "!", 20.0)? is .Refused { .. })
@@ -173,7 +171,7 @@ fn charset_at(start: u64) -> Vec<u8> {
 }
 
 test "accents that are not in the font use up the outline budget" {
-    provide { HarfBuzz, Memory, Pens, BundledFiles, Clock, std.Unsafe, std.sys.Host } {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
         // A format 1 character set runs to the end of the table, so a missing accent reads all of it.
         let glyphs = copies(ACCENTED.to_vec(), 94)
         let start = cff_table(charset_at(0).view_of(), [[11u8]], glyphs).len()
@@ -182,52 +180,56 @@ test "accents that are not in the font use up the outline budget" {
         // Every range holds only the last string id.
         cff.push_bytes(repeated([0xffu8, 0xff, 0], 4000000).view_of())
         let font = font_with_cff(move cff, 94)?
-        assert hit(render_quickly(font.view_of(), ascii_lines(), 20.0)?, "outlines")
+        assert too_complex(render_quickly(font.view_of(), ascii_lines(), 20.0)?, OUTLINES)
     }
 }
 
 test "composite glyphs made of empty glyphs still use up the outline budget" {
-    provide { HarfBuzz, Memory, Pens, BundledFiles, Clock, std.Unsafe, std.sys.Host } {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
         // Glyph 0 is empty, and Rust's reader puts no limit on how often it is used.
         let glyphs = copies(composite_glyph(2 + 94, 2000), 94)
         glyphs.push(composite_glyph(0, 4000))
-        assert hit(render_quickly(font_with_glyphs(glyphs)?.view_of(), ascii_lines(), 20.0)?, "outlines")
+        assert too_complex(render_quickly(font_with_glyphs(glyphs)?.view_of(), ascii_lines(), 20.0)?, OUTLINES)
     }
 }
 
 test "empty components at the deepest level use up the outline budget" {
-    provide { HarfBuzz, Memory, Pens, BundledFiles, Clock, std.Unsafe, std.sys.Host } {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
         // Each glyph draws the next one, down to the deepest level that is read. The text is only the
         // first glyph: any other reaches the empty components at a higher level.
         let glyphs: Vec<Vec<u8>> = []
         for level in 0u32..63 { glyphs.push(composite_glyph(level + 3, 1)) }
         glyphs.push(composite_glyph(2 + 64, 1900))
         glyphs.push(composite_glyph(0, 14000))
-        assert hit(render_quickly(font_with_glyphs(glyphs)?.view_of(), "!", 20.0)?, "outlines")
+        assert too_complex(render_quickly(font_with_glyphs(glyphs)?.view_of(), "!", 20.0)?, OUTLINES)
     }
 }
 
+/// A font of 32,000 contours that all end at the only point, varied 4,000 times.
+fn many_contours() -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dot: Vec<u8> = []
+    push_all(mut dot, [32000, 0, 0, 10, 10])
+    resize(mut dot, dot.len() + 2 * 32000)
+    push_all(mut dot, [0]) // No instructions.
+    dot.push_bytes([1u8, 0, 0, 0, 0])
+    let glyphs = copies(composite_glyph(2 + 94, 1), 94)
+    glyphs.push(dot)
+    let t = glyf_tables(glyphs)?
+    t.set("fvar", weight_axis())
+    // No change for point 0 only, so the reader looks for the other points of every contour.
+    let peaks = Vec.filled(4000, AT_900)
+    t.set("gvar", last_glyph_variations(95, peaks.view_of(), [1u8, 0, 0], [0x80u8, 0x80]))
+    t.font()
+}
+
 test "contours use up the outline budget each time a variation applies" {
-    provide { HarfBuzz, Memory, Pens, BundledFiles, Clock, std.Unsafe, std.sys.Host } {
-        // Every contour ends at the only point.
-        let dot: Vec<u8> = []
-        push_all(mut dot, [32000, 0, 0, 10, 10])
-        resize(mut dot, dot.len() + 2 * 32000)
-        push_all(mut dot, [0]) // No instructions.
-        dot.push_bytes([1u8, 0, 0, 0, 0])
-        let glyphs = copies(composite_glyph(2 + 94, 1), 94)
-        glyphs.push(dot)
-        let t = glyf_tables(glyphs)?
-        t.set("fvar", weight_axis())
-        // No change for point 0 only, so the reader looks for the other points of every contour.
-        let peaks = Vec.filled(4000, AT_900)
-        t.set("gvar", last_glyph_variations(95, peaks.view_of(), [1u8, 0, 0], [0x80u8, 0x80]))
-        assert hit(render_quickly(t.font().view_of(), ascii_lines(), 20.0)?, "outlines")
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
+        assert too_complex(render_quickly(many_contours()?.view_of(), ascii_lines(), 20.0)?, OUTLINES)
     }
 }
 
 test "outline variations use up the outline budget each time they apply" {
-    provide { HarfBuzz, Memory, Pens, BundledFiles, Clock, std.Unsafe, std.sys.Host } {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
         // Glyph 96 is used 2,000 times by each of the 94 characters. All its points are at the origin.
         let glyphs = copies(composite_glyph(2 + 94, 2000), 94)
         let dot = simple_glyph(4, [])
@@ -240,12 +242,12 @@ test "outline variations use up the outline budget each time they apply" {
         // No change (two runs of zeros) for all 8 points.
         let peaks = Vec.filled(4000, AT_900)
         t.set("gvar", last_glyph_variations(95, peaks.view_of(), [0u8], [0x87u8, 0x87]))
-        assert hit(render_quickly(t.font().view_of(), ascii_lines(), 20.0)?, "outlines")
+        assert too_complex(render_quickly(t.font().view_of(), ascii_lines(), 20.0)?, OUTLINES)
     }
 }
 
 test "text in a font made of many varied components is drawn" {
-    provide { HarfBuzz, Memory, Pens, BundledFiles, Clock, std.Unsafe, std.sys.Host } {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
         // Handjet draws every character with about 20 pixels, and varies each pixel about 160 times.
         // Hardly any of those variations apply at one weight. This font has ten times as many, so
         // charging the others in full would refuse it.
@@ -271,42 +273,92 @@ test "text in a font made of many varied components is drawn" {
 
 fn long(value: u64) -> Vec<u8> { let out: Vec<u8> = [29u8]; out.push_u32_be(value.to_u32()); out }
 
+/// A CFF2 table whose Top DICT starts with `top`.
+fn cff2_table(top: [u8], subroutines: Vec<Vec<u8>>, codes: Vec<Vec<u8>>, store: Option<Vec<u8>>) -> Vec<u8> {
+    let charstrings = index_of(codes, true)
+    let shared = index_of(subroutines, true)
+    let dicts = index_of([[139u8, 139, 18]], true) // An empty Private DICT.
+    let top_len = top.len() + 2 * 5 + 1 + 2 + if store.is_some() { 5 + 1 } else { 0 }
+    let charstrings_at = 5 + top_len + shared.len()
+    let dicts_at = charstrings_at + charstrings.len()
+    let out: Vec<u8> = [2u8, 0, 5]
+    push_all(mut out, [top_len.to_u32()])
+    out.push_bytes(top)
+    out.push_bytes(long(charstrings_at).view_of())
+    out.push(17)
+    out.push_bytes(long(dicts_at).view_of())
+    out.push_bytes([12u8, 36])
+    if store.is_some() { out.push_bytes(long(dicts_at + dicts.len()).view_of()); out.push(24) }
+    out.push_bytes(shared.view_of())
+    out.push_bytes(charstrings.view_of())
+    out.push_bytes(dicts.view_of())
+    if store is .Some(s) {
+        push_all(mut out, [s.len().to_u32()])
+        out.push_bytes(s.view_of())
+    }
+    out
+}
+
+test "a CFF2 table is not read as an older one as well" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
+        // Where an older table lists its names and Top DICTs: no names, and one DICT of almost 1 MB.
+        // For the reader of this table these are operators without a meaning, and numbers.
+        let cff2 = cff2_table([0u8, 0, 0, 1, 4, 0, 0, 0, 1, 0, 15, 60, 1], [], copies([0xccu8, 0xcd], 96), .None)
+        let named = 5 + 2 + 3 + 8 + (15 * 65536 + 60 * 256)
+        resize(mut cff2, named)
+        cff2.push_bytes([0u8, 0, 0, 0])
+        let old = read_cff(cff2.view_of())
+        assert old is .Some(top) && top.dict.end - top.dict.start == named - 18
+        let t = fixture_tables("zonda-fixture-slab.otf")?
+        t.drop_table("CFF ")
+        t.set("CFF2", cff2)
+        map_glyphs(mut t, 94)
+        let font = t.font()
+        let budget = WorkBudget.new(MAX_LAYER_WORK)
+        let .Some(costs) = OutlineCosts.new(font.view_of(), [], mut budget) else { assert false; return }
+        assert costs.kind == .Cff && costs.cff.cff2 && costs.cff.seac_cost == 0
+        // Each `!` is a run of its own, because the font has no such letter in between.
+        assert !(render_quickly(font.view_of(), lines_of("!\u{e9}", 4000, 100), 8.0)? is .Refused { .. })
+    }
+}
+
+test "a CFF2 glyph never combines two characters" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
+        // Two numbers are left at the end, which an older table takes for an accent and a letter. To find
+        // them it reads its Top DICT and character set again, for every glyph.
+        let codes: Vec<Vec<u8>> = [[0xccu8, 0xcd], [0xccu8, 0xcd, 14], [0xccu8, 0xcd, 12, 6]]
+        for code in codes {
+            let t = fixture_tables("zonda-fixture-slab.otf")?
+            t.drop_table("CFF ")
+            t.set("CFF2", cff2_table([], [], copies(code, 96), .None))
+            map_glyphs(mut t, 94)
+            let font = t.font()
+            let budget = WorkBudget.new(MAX_LAYER_WORK)
+            let .Some(costs) = OutlineCosts.new(font.view_of(), [], mut budget) else { assert false; return }
+            assert costs.kind == .Cff && costs.cff.cff2
+            let left = budget.left ?? 0
+            assert costs.charge(font.view_of(), 2, mut budget)
+            let spent = left - (budget.left ?? 0)
+            assert spent < 2000
+            assert !(render_quickly(font.view_of(), ascii_lines(), 8.0)? is .Refused { .. })
+        }
+    }
+}
+
 test "charstring variations use up the outline budget each time they apply" {
-    provide { HarfBuzz, Memory, Pens, BundledFiles, Clock, std.Unsafe, std.sys.Host } {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
         // Blends no values, which still reads every region.
         let blend = repeated([139u8, 16], 1000)
         blend.push(11)
         let codes = copies(Vec.new<u8>(), 2)
         for _ in 0..94 { codes.push(repeated([32u8, 29], 50)) } // Global subroutine 0, 50 times.
-        let store = variation_store(8000)
-        let charstrings = index_of(codes, true)
-        let subroutines = index_of([blend], true)
-        let top_len: u64 = 3 * 5 + 1 + 2 + 1
-        let charstrings_at = 5 + top_len + subroutines.len()
-        let dicts_at = charstrings_at + charstrings.len()
-        let dicts = index_of([[139u8, 139, 18]], true) // An empty Private DICT.
-        let store_at = dicts_at + dicts.len()
-
-        let cff2: Vec<u8> = [2u8, 0, 5]
-        push_all(mut cff2, [top_len.to_u32()])
-        cff2.push_bytes(long(charstrings_at).view_of())
-        cff2.push(17)
-        cff2.push_bytes(long(dicts_at).view_of())
-        cff2.push_bytes([12u8, 36])
-        cff2.push_bytes(long(store_at).view_of())
-        cff2.push(24)
-        cff2.push_bytes(subroutines.view_of())
-        cff2.push_bytes(charstrings.view_of())
-        cff2.push_bytes(dicts.view_of())
-        push_all(mut cff2, [store.len().to_u32()])
-        cff2.push_bytes(store.view_of())
-
+        let cff2 = cff2_table([], [blend], codes, .Some(variation_store(8000)))
         let t = fixture_tables("zonda-fixture-slab.otf")?
         t.drop_table("CFF ")
         t.set("CFF2", cff2)
         t.set("fvar", weight_axis())
         map_glyphs(mut t, 94)
-        assert hit(render_quickly(t.font().view_of(), ascii_lines(), 20.0)?, "outlines")
+        assert too_complex(render_quickly(t.font().view_of(), ascii_lines(), 20.0)?, OUTLINES)
     }
 }
 
@@ -424,11 +476,11 @@ fn raw_cff_table(top: Vec<u8>, charstrings: Vec<Vec<u8>>, private: Vec<u8>) -> V
 }
 
 test "hostile CFF negative DICT offsets fail cleanly without trapping" {
-    provide { HarfBuzz, Memory, Pens, BundledFiles, Clock, std.Unsafe, std.sys.Host } {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
         // Top DICT specifies -1 (0x8a) for CharStrings (0x11): as_offset(-1) == u64.MAX.
         let neg_charstrings = raw_cff_table([0x8au8, 0x11, 139, 139, 18], [], [])
         let font1 = font_with_cff(move neg_charstrings, 1)?
-        assert hit(render_quickly(font1.view_of(), "!", 20.0)?, "outlines")
+        assert too_complex(render_quickly(font1.view_of(), "!", 20.0)?, OUTLINES)
 
         // Private DICT specifies -1 (0x8a) for Subrs (0x13).
         let glyphs = copies([14u8], 3) // endchar for glyphs 0..2
@@ -477,7 +529,7 @@ fn hostile_cff_bomb() -> Vec<u8> {
 }
 
 test "dual-table hostile fonts cannot bypass outline cost accounting" {
-    provide { HarfBuzz, Memory, Pens, BundledFiles, Clock, std.Unsafe, std.sys.Host } {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
         // Baseline: the CFF fixture draws visible pixels on "!".
         let slab = font_bytes("zonda-fixture-slab.otf")?
         assert render_quickly(slab.view_of(), "!", 48.0)? == .Light
@@ -527,6 +579,485 @@ test "dual-table hostile fonts cannot bypass outline cost accounting" {
         let dual_empty_cff2 = t3.font()
         let stripped3 = loaded_tables(dual_empty_cff2.view_of())
         assert !has_table(stripped3.view_of(), "CFF2") && has_table(stripped3.view_of(), "CFF ")
-        assert hit(render_quickly(dual_empty_cff2.view_of(), ascii_lines(), 20.0)?, "outlines")
+        assert too_complex(render_quickly(dual_empty_cff2.view_of(), ascii_lines(), 20.0)?, OUTLINES)
     }
+}
+
+/// `text` on lines of `per_line` characters.
+fn lines_of(text: str, count: u64, per_line: u64) -> str {
+    let out: str = ""
+    for i in 0..count {
+        if i > 0 && i % per_line == 0 { out.push("\n") }
+        out.push(text)
+    }
+    out
+}
+
+/// A font with an empty glyph for `!` and `"`, and this layout table. HarfBuzz ignores a table that
+/// takes too long to check for its size, so `len` buys it time.
+fn font_with_rules(name: str, move table: Vec<u8>, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let t = glyf_tables(copies(simple_glyph(4, []), 2))?
+    if table.len() < len { resize(mut table, len) }
+    t.set(name, move table)
+    t.font()
+}
+
+test "rules that never match use up the shaping budget" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
+        let cases = [("GSUB", "ccmp", 5u32), ("GPOS", "kern", 7)]
+        for (name, feature, kind) in cases {
+            let font = font_with_rules(name, layout_table(feature, [context_lookup(kind, 4000)], 800), 1 << 20)?
+            assert too_complex(render_quickly(font.view_of(), lines_of("!", 1600, 100), 8.0)?, RULES)
+            if name == "GSUB" { assert too_complex(render_caption_quickly(font.view_of(), lines_of("!", 1600, 100), 8.0)?, RULES) }
+            // The same rules are fine for a word.
+            assert !(render_quickly(font.view_of(), "!!!!!!", 8.0)? is .Refused { .. })
+        }
+    }
+}
+
+test "characters that every rule skips use up the shaping budget" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
+        // Each word joiner looks for the next glyph past all the joiners that follow.
+        let t = glyf_tables(copies(simple_glyph(4, []), 2))?
+        t.set("GSUB", layout_table("ccmp", [context_lookup(5, 1)], 20))
+        let cmap: Vec<u8> = []
+        push_all(mut cmap, [0, 1, 3, 10, 0, 12, 12, 0])
+        for v in [28u32, 0, 1, 0x2060, 0x2060, 2] { cmap.push_u32_be(v) }
+        t.set("cmap", move cmap)
+        let joiners: str = ""
+        for _ in 0..16000 { joiners.push_scalar(0x2060) }
+        assert too_complex(render_quickly(t.font().view_of(), joiners, 8.0)?, RULES)
+    }
+}
+
+test "lookups that call each other use up the shaping budget" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
+        // Each lookup applies the next one to both of its glyphs.
+        let lookups: Vec<Vec<u8>> = []
+        for next in 1u32..41 {
+            let out: Vec<u8> = []
+            push_all(mut out, [1, 8, 1, 14, 1, 1, 2, 1, 4, 2, 2, 2, 0, next, 1, next])
+            lookups.push(lookup(5, 0, out.view_of()))
+        }
+        lookups.push(lookup(1, 0, joined([[0u8, 1, 0, 6, 0, 0], [0u8, 1, 0, 1, 0, 2]]).view_of()))
+        let font = font_with_rules("GSUB", layout_table("ccmp", lookups, 1), 0)?
+        assert too_complex(render_quickly(font.view_of(), lines_of("!", 16000, 100), 8.0)?, RULES)
+    }
+}
+
+test "features with long lists of lookups use up the shaping budget" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
+        // HarfBuzz reads the lists for each new language and script, and keeps what it found.
+        let six = ["ccmp", "locl", "rlig", "calt", "clig", "liga"]
+        let cases = [crowded_table(six, 1, 65535, 0), crowded_table(["ccmp"], 1, 65535, 10000)]
+        for table in cases {
+            let font = font_with_rules("GSUB", table.clone(), 1 << 18)?
+            let e = hostile_engine(font.view_of())?
+            defer e.close()
+            let layer = text_layer("!", plain_style(zonda.doc.font_family_name(font)?, 8.0, 400))
+            let each: u64 = 0
+            for language in ["en", "tr", "en", "tr"] {
+                e.start_frame()
+                layer.language = language.clone()
+                let _ = e.rasterize_text_layer(layer, 4096)?
+                let work = MAX_FRAME_WORK - e.work_left()
+                // Two languages, and each of them the second time, cost the same.
+                assert work > 5000000 && (each == 0 || work == each)
+                each = work
+            }
+            // Known or new, a language is refused when there isn't enough work left for it.
+            for language in ["en", "nl", "nl"] {
+                e.start_frame()
+                e.spend_again(MAX_FRAME_WORK - each / 2)?
+                layer.language = language.clone()
+                let refused = try e.rasterize_text_layer(layer, 4096)
+                assert refused is .Err(.TextLayoutExceededLimits { .. }) && e.work_left() == 0
+            }
+            // What was stopped half way is not kept.
+            e.start_frame()
+            let _ = e.rasterize_text_layer(layer, 4096)?
+            assert MAX_FRAME_WORK - e.work_left() == each
+        }
+    }
+}
+
+test "text in many languages does not take more memory each time" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
+        let font = font_with_rules("GSUB", crowded_table(["ccmp"], 16000, 16000, 0), 1 << 20)?
+        let e = hostile_engine(font.view_of())?
+        defer e.close()
+        let layer = text_layer("!", plain_style(zonda.doc.font_family_name(font)?, 8.0, 400))
+        let before: u64 = 0
+        for first in 0u32..12 {
+            for second in 0u32..26 {
+                e.start_frame()
+                let language: str = ""
+                language.push_scalar('a' + first)
+                language.push_scalar('a' + second)
+                layer.language = language.clone()
+                let _ = e.rasterize_text_layer(layer, 4096)?
+            }
+            if first == 0 { before = memory_used()? }
+        }
+        // Each language has 16,000 lookups of 16 bytes. Keeping them would take 70 MB more.
+        assert memory_used()? < before + (20 << 20)
+    }
+}
+
+test "characters that turn into too many glyphs are refused" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
+        let font = font_with_rules("GSUB", layout_table("ccmp", [growing_lookup(40000, 3)], 1), 0)?
+        assert hit(render_quickly(font.view_of(), "!", 8.0)?, "glyph count")
+        assert hit(render_caption_quickly(font.view_of(), "!", 8.0)?, "glyph count")
+        // HarfBuzz stops here, and would leave the text cut.
+        assert too_complex(render_quickly(font.view_of(), lines_of("!", 8000, 100), 8.0)?, RULES)
+    }
+}
+
+test "a long chain of joined glyphs does not use up the stack" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
+        // Joined one way, then the other, which HarfBuzz turns around by calling itself for each glyph.
+        let t = glyf_tables(copies(simple_glyph(4, []), 2))?
+        t.set("GPOS", layout_table("curs", [cursive_lookup(1), cursive_lookup(0)], 2))
+        assert too_complex(render_quickly(t.font().view_of(), lines_of("!", 16000, 16000), 8.0)?, RULES)
+        assert render_quickly(t.font().view_of(), lines_of("!", 200, 200), 8.0)? == .Light
+        t.set("GSUB", layout_table("ccmp", [growing_lookup(256, 2)], 1))
+        assert render_quickly(t.font().view_of(), lines_of("!", 16000, 16000), 8.0)? is .Refused { limit: true, .. }
+    }
+}
+
+/// A glyph whose outline goes `lines` times up and down, and then as often from side to side.
+fn crossing_glyph(lines: u32) -> Vec<u8> {
+    let g: Vec<u8> = []
+    push_all(mut g, [1, 0, 0, 16000, 16000, 2 * lines - 1, 0])
+    for _ in 0..2 * lines { g.push(1) }
+    for axis in 0u32..2 {
+        let previous: u32 = 0
+        for i in 0..2 * lines {
+            let step = (i % lines) * 16000 / lines
+            let v = if (i < lines) == (axis == 0) { step } else if i % 2 == 0 { 0 } else { 16000 }
+            g.push_u16_be(((v + 65536 - previous) & 0xffff).to_u16())
+            previous = v
+        }
+    }
+    g
+}
+
+test "lines that cross each other everywhere use up the outline budget" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
+        // The glyph is 16 times as large as the letters of its font.
+        assert too_complex(render_quickly(font_with_glyphs([crossing_glyph(300)])?.view_of(), "!", 200.0)?, OUTLINES)
+        assert render_quickly(font_with_glyphs([crossing_glyph(30)])?.view_of(), "!", 200.0)? == .Light
+    }
+}
+
+/// A font whose characters from `!` on all draw one glyph with 100 variations of 4,000 points. Each
+/// change is packed alone. The characters take their advance from that glyph, and there is no `HVAR`.
+fn densely_varied_font(count: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let component: Vec<u8> = []
+    push_all(mut component, [0xffff, 0, 0, 1000, 700, 0x0202, 2 + count.to_u32(), 0])
+    let glyphs = copies(component, count)
+    glyphs.push(simple_glyph(4000, []))
+    let t = glyf_tables(glyphs)?
+    t.set("fvar", weight_axis())
+    let deltas = repeated([0u8, 1], 2 * 4004)
+    t.set("gvar", last_glyph_variations(count + 1, Vec.filled(100, AT_900).view_of(), [0u8], deltas.view_of()))
+    t.font()
+}
+
+test "variations packed one by one use up the budgets" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
+        let font = densely_varied_font(1200)?
+        let e = hostile_engine(font.view_of())?
+        defer e.close()
+        let style = plain_style(zonda.doc.font_family_name(font)?, 8.0, 900)
+        let text: str = ""
+        for code in 0x100u32..0x100 + 110 { text.push_scalar(code) }
+        let drawn = try e.rasterize_text_layer(text_layer(text, style), 4096)
+        assert drawn is .Err(.TextLayoutExceededLimits { reason }) && reason.contains("outlines")
+        for code in 0x100u32 + 110..0x100 + 800 { text.push_scalar(code) }
+        let measured = try e.measure_text(text, "en", style)
+        assert measured is .Err(.TextLayoutExceededLimits { reason }) && reason.contains("layout rules")
+    }
+}
+
+test "the texts of a frame share a budget" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
+        let font = font_with_rules("GSUB", layout_table("ccmp", [context_lookup(5, 4000)], 800), 1 << 20)?
+        let e = hostile_engine(font.view_of())?
+        defer e.close()
+        let layer = text_layer("!!!!!!!!!!!!!!!!!!!!!!!!", plain_style(zonda.doc.font_family_name(font)?, 8.0, 400))
+        let _ = e.rasterize_text_layer(layer, 4096)?
+        let each = MAX_FRAME_WORK - e.work_left()
+        assert each < MAX_LAYER_WORK && each > MAX_LAYER_WORK / 4
+        // As if there had been more of them, without the wait. What is left is not enough for another.
+        e.spend_again(e.work_left() - each / 2)?
+        let another = try e.rasterize_text_layer(layer, 4096)
+        assert another is .Err(.TextLayoutExceededLimits { reason }) && reason.contains("texts of this frame")
+        // The next frame can use as much again.
+        e.start_frame()
+        let _ = e.rasterize_text_layer(layer, 4096)?
+        assert e.work_left() == MAX_FRAME_WORK - each
+    }
+}
+
+test "a text takes the same work each time" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
+        let varied = densely_varied_font(94)?
+        let ruled = font_with_rules("GSUB", layout_table("ccmp", [context_lookup(5, 40), growing_lookup(3, 3)], 3), 1 << 16)?
+        for font in [varied, ruled, font_bytes("LiberationSans-Regular.ttf")?] {
+            let e = hostile_engine(font.view_of())?
+            defer e.close()
+            let family = zonda.doc.font_family_name(font)?
+            let first: Vec<u64> = []
+            for round in 0u64..3 {
+                let i: u64 = 0
+                for text in ["!!\"", "!!!! \"!\"", "fi AV", "!!\""] {
+                    e.start_frame()
+                    let _ = e.rasterize_text_layer(text_layer(text, plain_style(family, 20.0, 900)), 4096)?
+                    if round == 0 { first.push(e.work_left()) }
+                    assert e.work_left() == first[i]
+                    i += 1
+                }
+            }
+            assert first[0] == first[3] && first[0] < MAX_FRAME_WORK
+        }
+    }
+}
+
+test "advances read from huge outlines use up the shaping budget" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
+        // `!` is made of 2,040 times the same glyph, and says each time to use its advance. That glyph has
+        // 10,000 components and 4,095 variations. There is no `HVAR` with the advance.
+        let whole = composite_glyph(3, 2040)
+        let i: u64 = 0
+        while i < 2040 { whole[10 + 6 * i] |= 2; i += 1 } // USE_MY_METRICS
+        let t = glyf_tables([whole, composite_glyph(0, 10000)])?
+        t.set("fvar", weight_axis())
+        // No change for point 0 only.
+        t.set("gvar", last_glyph_variations(2, Vec.filled(4095, AT_900).view_of(), [1u8, 0, 0], [0x80u8, 0x80]))
+        assert too_complex(render_quickly(t.font().view_of(), "!", 8.0)?, RULES)
+    }
+}
+
+test "marks far from their letter use up the shaping budget" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
+        // Every `"` turns into marks that belong to the `!` before them all.
+        let t = glyf_tables(copies(simple_glyph(4, []), 2))?
+        let classes: Vec<u8> = []
+        push_all(mut classes, [1, 0, 12, 0, 0, 0, 2, 2, 2, 2, 1, 3, 3, 3])
+        t.set("GDEF", move classes)
+        let marks: Vec<u8> = []
+        push_all(mut marks, [1, 12, 18, 1, 24, 36, 1, 1, 3, 1, 1, 2, 1, 0, 6, 1, 7, 7, 1, 4, 1, 9, 9])
+        t.set("GPOS", layout_table("mark", [lookup(4, 0, marks.view_of())], 1))
+        let more: Vec<u8> = []
+        push_all(mut more, [1, 8, 1, 14, 1, 1, 3, 4, 3, 3, 3, 3])
+        t.set("GSUB", layout_table("ccmp", [lookup(2, 0, more.view_of())], 1))
+        assert too_complex(render_quickly(t.font().view_of(), "!${lines_of("\"", 16000, 16000)}", 8.0)?, RULES)
+        assert !(render_quickly(t.font().view_of(), "!${lines_of("\"", 100, 100)}", 8.0)? is .Refused { .. })
+    }
+}
+
+test "text stretched over more glyphs than can be counted is refused" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
+        // A Syriac abbreviation mark is stretched over the text after it, with tiles of width 1 here. In 32
+        // bits the number of tiles is small again, and HarfBuzz wrote past the end of its memory.
+        let t = glyf_tables(copies(simple_glyph(4, []), 5))?
+        let cmap: Vec<u8> = []
+        push_all(mut cmap, [0, 1, 3, 10, 0, 12, 12, 0])
+        for v in [28u32, 0, 1, 0x70f, 0x710, 2] { cmap.push_u32_be(v) }
+        t.set("cmap", move cmap)
+        let hhea = t.data[t.at("hhea")].clone()
+        set_u16(mut hhea, 34, 7)
+        t.set("hhea", move hhea)
+        let widths: Vec<u8> = []
+        for width in [0u32, 0, 0, 32379, 0, 1, 0] { push_all(mut widths, [width, 0]) }
+        t.set("hmtx", move widths)
+        let tiles: Vec<u8> = []
+        push_all(mut tiles, [1, 8, 1, 14, 1, 1, 2, 2182, 4, 5])
+        for _ in 0..1090 { push_all(mut tiles, [4, 6]) }
+        let rules = layout_table("stch", [lookup(2, 0, tiles.view_of())], 1)
+        // Only the script's own rules stretch.
+        let i: u64 = 0
+        for letter in letters("syrc", false) { rules[12 + i] = letter; i += 1 }
+        t.set("GSUB", move rules)
+        let word: str = "\u{70f}"
+        for _ in 0..15441 { word.push_scalar(0x710) }
+        assert too_complex(render_quickly(t.font().view_of(), word, 8.0)?, RULES)
+    }
+}
+
+test "conditions inside each other do not use up the stack" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
+        // A million conditions, each of which needs the next one.
+        let deep: Vec<u8> = []
+        push_all(mut deep, [1, 0, 0, 1, 0, 16, 0, 0, 1, 0, 6])
+        deep.push_bytes(repeated([0u8, 3, 2, 0, 0, 9, 0, 0, 0], 1000000).view_of())
+        push_all(mut deep, [1, 0, 0, 0])
+        let rules = layout_table("ccmp", [context_lookup(5, 1)], 1)
+        // Version 1.1 has the place of the variations after its other places.
+        let table: Vec<u8> = []
+        push_all(mut table, [1, 1, 14, 34, u16_at(rules.view_of(), 8) + 4])
+        table.push_u32_be(rules.len().to_u32() + 4)
+        table.push_bytes(rules[10..])
+        table.push_bytes(deep.view_of())
+        let t = glyf_tables(copies(simple_glyph(4, []), 2))?
+        t.set("fvar", weight_axis())
+        t.set("GSUB", move table)
+        assert render_quickly(t.font().view_of(), "!!!!", 8.0)? == .Light
+    }
+}
+
+/// A font whose rules are too complex for this text.
+fn endless_font() -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    font_with_rules("GSUB", layout_table("ccmp", [context_lookup(5, 4000)], 800), 1 << 20)?
+}
+
+test "refused texts use up the budget of the frame" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
+        let font = endless_font()?
+        let e = hostile_engine(font.view_of())?
+        defer e.close()
+        let family = zonda.doc.font_family_name(font)?
+        let layer = text_layer(lines_of("!", 1600, 100), plain_style(family, 8.0, 400))
+        for i in 1u64..5 {
+            let refused = try e.rasterize_text_layer(layer, 4096)
+            assert refused is .Err(.TextLayoutExceededLimits { reason }) && reason == "the layout rules of the font \"${family}\" are too complex"
+            assert e.work_left() == MAX_FRAME_WORK - i * MAX_LAYER_WORK
+        }
+        // The font is fine for this one, but nothing is left.
+        let last = try e.rasterize_text_layer(text_layer("Hi", plain_style("Liberation Sans", 8.0, 400)), 4096)
+        assert last is .Err(.TextLayoutExceededLimits { reason }) && reason == "the texts of this frame take too much work together"
+    }
+}
+
+/// Lays out and places a caption whose first word has this size.
+fn animate(mut e: TextEngine, text: str, family: str, size: f32) needs { TextFfi } fails { TextError } {
+    let families = e.families(text, family)?
+    let spans: Vec<Span> = [Span { from: 0, to: 3, look: Look { size, weight: 400.0, brush: 0 } }]
+    let look = Look { size: 20.0, weight: 400.0, brush: NO_WORD }
+    let shaped = e.finish_layout(text, Paragraph { kind: "caption", families, look, spans, language: "en" }, "en")?
+    let _ = e.place_glyphs(shaped.layout, 4096, "caption")?
+}
+
+test "a refused font is not tried again for every frame of an animated caption" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
+        for (font, what) in [(endless_font()?, RULES), (many_contours()?, OUTLINES)] {
+            let e = hostile_engine(font.view_of())?
+            defer e.close()
+            let text = "!!! ${ascii_lines()}${lines_of("!", 1600, 100)}"
+            let left: Vec<u64> = []
+            for size in [21.5f32, 23.0, 24.5] {
+                e.start_frame()
+                let refused = try animate(mut e, text, zonda.doc.font_family_name(font)?, size)
+                let blamed = if left.is_empty() { zonda.doc.font_family_name(font)? } else { "Liberation Sans" }
+                assert refused is .Err(.TextLayoutExceededLimits { reason }) && reason == "the ${what} of the font \"${blamed}\" are too complex"
+                left.push(e.work_left())
+                // Another name shows that the next answers come from here.
+                assert e.fonts.refusals.len() == 1
+                e.fonts.refusals[0].font = 0
+            }
+            assert left[0] <= MAX_FRAME_WORK - MAX_LAYER_WORK && left[1] == left[0] && left[2] == left[0]
+        }
+    }
+}
+
+test "refusals do not keep the memory of a font" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
+        let font = font_with_rules("GSUB", layout_table("ccmp", [context_lookup(5, 4000)], 800), 10 << 20)?
+        let first = hostile_engine(font.view_of())?
+        let loaded = first.project_fonts()
+        first.close()
+        let family = zonda.doc.font_family_name(font)?
+        assert loaded.fonts.len() == 1
+        let before: u64 = 0
+        for round in 0u64..40 {
+            let e = TextEngine.new()
+            e.fonts.add(family, "00", font.clone())
+            // Little is left, so that each refusal is quick.
+            e.spend_again(MAX_FRAME_WORK - 1000000)?
+            let refused = try e.rasterize_text_layer(text_layer("!!!!!!!!", plain_style(family, 8.0, 400)), 4096)
+            assert refused is .Err(_) && e.work_left() == 0
+            e.close()
+            if round == 9 { before = memory_used()? }
+        }
+        // Keeping them would take 300 MB more.
+        assert memory_used()? < before + (100 << 20)
+    }
+}
+
+test "refusals of composite glyphs do not take more memory each time" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
+        // Without `HVAR`, the advance of each letter needs its 10,000 components.
+        let t = glyf_tables(copies(composite_glyph(0, 10000), 94))?
+        t.set("fvar", weight_axis())
+        t.set("gvar", last_glyph_variations(94, [AT_900], [1u8, 0, 0], [0x80u8, 0x80]))
+        let font = t.font()
+        let e = hostile_engine(font.view_of())?
+        defer e.close()
+        let family = zonda.doc.font_family_name(font)?
+        // Another text each time, because a refused one is not shaped again.
+        let text = lines_of("!\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ", 1, 1)
+        let before: u64 = 0
+        for round in 0u64..200 {
+            text.push("!")
+            e.start_frame()
+            // Enough for a few letters.
+            e.spend_again(MAX_FRAME_WORK - 100000)?
+            let refused = try e.rasterize_text_layer(text_layer(text, plain_style(family, 8.0, 400)), 4096)
+            assert refused is .Err(_) && e.work_left() == 0
+            if round == 4 { before = memory_used()? }
+            // It was several megabytes more each time.
+            assert round < 5 || memory_used()? < before + (10 << 20)
+        }
+    }
+}
+
+test "a refused drawing is not read again" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
+        let font = many_contours()?
+        let e = hostile_engine(font.view_of())?
+        defer e.close()
+        let family = zonda.doc.font_family_name(font)?
+        let layer = text_layer(ascii_lines(), plain_style(family, 20.0, 400))
+        let read = try e.rasterize_text_layer(layer, 4096)
+        assert read is .Err(_) && e.fonts.refusals.len() == 1 && e.fonts.refusals[0].key[0] == READING
+        // The same text, as if it could be read and not be drawn at this size. The name shows which refusal
+        // the next answer comes from.
+        e.fonts.refusals[0].key[0] = DRAWING
+        e.fonts.refusals[0].key.push(4096)
+        e.fonts.refusals[0].key.push(20.0f32.to_bits())
+        e.fonts.refusals[0].font = 0
+        e.start_frame()
+        let drawn = try e.rasterize_text_layer(layer, 4096)
+        assert drawn is .Err(.TextLayoutExceededLimits { reason }) && reason == "the glyph outlines of the font \"Liberation Sans\" are too complex"
+        assert e.fonts.refusals.len() == 1
+    }
+}
+
+test "a new refusal only replaces the oldest one" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
+        let e = TextEngine.new()
+        defer e.close()
+        let refuse = [(1u32, 20u64), (1, 30), (1, 10)]
+        for (key, most) in refuse {
+            let budget = WorkBudget.new(most)
+            let _ = e.fonts.refuse([key], most, 0, RULES, mut budget)
+            assert budget.left.is_none()
+        }
+        assert e.fonts.refusals.len() == 1 && e.fonts.refusals[0].most == 30
+        for key in 2u32..66 {
+            let budget = WorkBudget.new(20)
+            let _ = e.fonts.refuse([key], 20, 0, RULES, mut budget)
+        }
+        assert e.fonts.refusals.len() == MAX_REFUSALS
+        assert e.fonts.refused([1u32], 20).is_none()
+        for key in 2u32..66 { assert e.fonts.refused([key], 20) == .Some(0) }
+    }
+}
+
+/// The memory of this process, in bytes.
+fn memory_used() -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow, std.NotFound } {
+    let pages = std.sys.Fs.read_text("/proc/self/statm")?.split(" ").get(1)?
+    std.num.parse_u64(pages)? * 4096
 }

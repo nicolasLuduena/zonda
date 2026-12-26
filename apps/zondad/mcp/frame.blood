@@ -185,15 +185,13 @@ fn frame_guides(
 }
 
 fn measure_text_for_diagnostics(
-    fonts: text.ProjectFonts,
-    cache: text.FontCache,
+    engine: std.sync.Mutex<text.TextEngine>,
     content: str,
     language: str,
     style: zonda.doc.TextStyle,
 ) -> zonda.doc.TextMeasurement needs { text.TextFfi } fails { zonda.proto.ProtoError } {
-    let engine = text.TextEngine.with_project_fonts(fonts, cache)
-    defer engine.close()
-    let res = try { engine.measure_text(content, language, style)? } catch {
+    let measured = engine.with { mut e => try e.measure_text(content, language, style) }
+    let res = try { measured? } catch {
         e => fail zonda.proto.ProtoError.InvalidField {
             field: "text.measured_size",
             reason: "Parley text layout measurement failed: ${render.map_text_error(e).message()}",
@@ -203,16 +201,14 @@ fn measure_text_for_diagnostics(
 }
 
 fn measure_caption_for_diagnostics(
-    fonts: text.ProjectFonts,
-    cache: text.FontCache,
+    engine: std.sync.Mutex<text.TextEngine>,
     caption: zonda.doc.EvaluatedCaptionLayer,
 ) -> zonda.doc.TextMeasurement needs { text.TextFfi } fails { zonda.proto.ProtoError } {
-    let engine = text.TextEngine.with_project_fonts(fonts, cache)
-    defer engine.close()
-    let res = try { render.measure_caption_with_engine(mut engine, caption)? } catch {
+    let measured = engine.with { mut e => try render.measure_caption_with_engine(mut e, caption) }
+    let res = try { measured? } catch {
         e => fail zonda.proto.ProtoError.InvalidField {
             field: "caption.measured_size",
-            reason: "Parley caption layout measurement failed: ${e.message()}",
+            reason: "Parley caption layout measurement failed: caption track `${caption.track_id}`: ${e.message()}",
         },
     }
     res
@@ -229,19 +225,26 @@ fn layout_diagnostics(
 ) -> zonda.diagnostics.LayoutDiagnosticReport needs { text.TextFfi } fails { EditError } {
     let config = zonda.diagnostics.LayoutDiagnosticsConfig.default()
     config.safe_zones = applied_safe_zones(project, composition_id)?
+    // All texts share the work that a frame may take. Two closures can only change the same engine
+    // through a lock.
+    let engine = std.sync.Mutex.new(text.TextEngine.with_project_fonts(fonts, cache))
+    defer {
+        let e = std.sync.Mutex.into_inner(move engine)
+        e.close()
+    }
     let report = try {
         match target {
             .Scene(scene) => zonda.diagnostics.evaluate_scene_layout_diagnostics_with_captions(
                 scene,
                 config,
-                { text, language, style => measure_text_for_diagnostics(fonts, cache, text, language, style)? },
-                { caption => measure_caption_for_diagnostics(fonts, cache, caption)? },
+                { text, language, style => measure_text_for_diagnostics(engine, text, language, style)? },
+                { caption => measure_caption_for_diagnostics(engine, caption)? },
             )?,
             .Frame(frame) => zonda.diagnostics.evaluate_frame_layout_diagnostics_with_captions(
                 frame,
                 config,
-                { text, language, style => measure_text_for_diagnostics(fonts, cache, text, language, style)? },
-                { caption => measure_caption_for_diagnostics(fonts, cache, caption)? },
+                { text, language, style => measure_text_for_diagnostics(engine, text, language, style)? },
+                { caption => measure_caption_for_diagnostics(engine, caption)? },
             )?,
         }
     } catch {
@@ -438,7 +441,6 @@ fn render_one(
             }
         }
     }
-    let report = layout_diagnostics(project, composition_id, target, fonts, cache)?
     let gpu = try { render.OffscreenGpu.new()? } catch {
         e => fail EditError.Chat(.HostRejected { reason: e.message() })
     }
@@ -500,6 +502,8 @@ fn render_one(
             }
         }
     }
+    // After the drawing, whose errors say which layer is to blame.
+    let report = layout_diagnostics(project, composition_id, target, fonts, cache)?
     let png = try { render.encode_png_rgba8_bytes(image)? } catch {
         e => fail EditError.Chat(.HostRejected { reason: e.message() })
     }

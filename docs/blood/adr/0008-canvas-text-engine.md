@@ -30,9 +30,34 @@ letters are accepted, with new reference pictures.
 - **The rasterizer is a port of `zeno`**, which draws the same bytes for the same outline.
 - **No hinting.** Rust moves the outlines of the bundled fonts, and only those, onto whole pixels.
   We draw them as designed, so no font ever runs a program of its own.
-- **Hostile fonts are refused by the same budget as in Rust.** `outline_cost.blood` charges what
-  Rust's reader would do for each glyph, although HarfBuzz mostly does less, so the same fonts and texts
-  are refused. Every other limit has the same value and message.
+- **Hostile fonts are refused by counted work**, never by time, so a machine draws the same texts
+  however busy it is.
+  - *Outlines:* `outline_cost.blood` charges what Rust's reader would do for each glyph, although
+    HarfBuzz mostly does less, and more than Rust for changes that are packed one by one.
+    `raster.blood` charges for every cell that a line passes, which Rust doesn't.
+  - *Shaping:* HarfBuzz limits how long a text gets and how often rules change it, but not how many rules
+    it tries, how far it looks, nor how deep it calls itself. So `tools/fetch-harfbuzz` applies a small
+    patch, `tools/fetch-harfbuzz.patch`, to the released source. It adds `hb_shape_within`, which is
+    `hb_shape` with a limit: it counts steps through the font's and the text's data where that work
+    happens, and once the limit is reached every function returns the normal way. Because steps in the
+    data are counted and not instructions, the number is the same with every compiler. What HarfBuzz
+    remembers from one text to the next is forgotten or paid for again, because a text would cost less the
+    second time.
+  - *Shape plans:* HarfBuzz reads the features of a font and sorts their lookups once for each script,
+    language, direction and variation, and keeps that plan. Making one is counted, a kept one costs the same
+    again, and one that was stopped half way is thrown away. A font keeps at most 256 plans that took
+    2 million steps together. Any others are made, and paid for, each time.
+  - *The patch also fixes two crashes* of 13.0.0: an overflow when Syriac text is stretched, and
+    conditions nested without limit in `GSUB`, `GPOS` or `GDEF`.
+  - *Budgets:* 1,000 million units for the shaping of a layer and as many for its outlines, and 4,000
+    million for all layers of a frame, those already in a cache included. A unit is about a nanosecond,
+    and a step of HarfBuzz costs 3. A refusal uses up the layer's budget, so the frame pays for it.
+  - *Refusals are remembered* by the engine, so that playback doesn't try the same text again for every
+    frame. It costs the frame the same as the first time.
+  - *Emojis* are shaped and painted from the same budgets. Our font is trusted, but a text can ask for
+    many large pictures, so `paint.blood` charges for every step and pixel. A picture that is kept costs a
+    layer what painting it took.
+  Every other limit has the same value and message as in Rust.
 - **The bundled fonts are part of the program** (`#embed` in `bundled_fonts.c`), read from
   `crates/zonda-render/fonts`.
 - **Emojis are painted in colour from a font of ours**, Noto Color Emoji 2.051 in its vector form
@@ -88,6 +113,14 @@ toolchain.
 - *The Rust libraries behind a C interface:* equal to the pixel, but Cargo and 60 crates stay in the
   build for good. This is the way back if HarfBuzz fails us.
 - *The HarfBuzz of the system:* every update of a user's machine could wrap a text elsewhere.
+- *A newer HarfBuzz:* 15.2.0 has limits for much of this work and no longer crashes, but it draws real
+  fonts differently: Hangul, Khmer, Hebrew and the Indic scripts, the order in which marks are attached,
+  and `kerx`. When we move to it for other reasons, much of the patch can go.
+- *Charging HarfBuzz's own `max_ops`:* it depends on the length of the text, real fonts rely on its exact
+  value, a text that reaches it is left half shaped, and reading advances has no buffer to charge.
+- *Counting from outside*, with clang calling us at every branch and `longjmp` to stop: the count depended
+  on the compiler, Urdu took 2.6 times as long, stopping kept the font's memory for good, and our own
+  callback for advances could not be stopped.
 - *Emojis as bitmaps* (`NotoColorEmoji.ttf`): 136 pixels, too few for a post, and twice the size.
 - *Fetching the emoji font like HarfBuzz:* it is 5.0 MB, 3.7 MB in the repository, and changes about
   once a year. Not worth a build that needs the network.
@@ -102,8 +135,13 @@ toolchain.
 - The licences of HarfBuzz, `parley`, `zeno`, ICU4X's data and the fonts belong in the
   third-party notices.
 - `bundled_fonts.c` has to point elsewhere when `crates/` goes away.
-- As in Rust, nothing limits the work of shaping a hostile font, only the number of characters and
-  glyphs.
+- An update of HarfBuzz has to carry the patch along. `tools/fetch-harfbuzz` stops when it no longer fits
+  exactly. Drop the hunks that the new version has itself, and look for new loops over the font's
+  data. Then run `hostile_fonts_tests.blood`, and compare the shaping of real fonts in many
+  scripts with and without the patch.
+- Checking a font's tables and preparing each lookup that is used is not counted, and happens once for each
+  engine. It grows with the size of the file: about 0.2 s for a crafted one of 25 MB. Shape plans are
+  counted, because there is one for each language.
 - HarfBuzz has limits of its own: a glyph of over 200,000 points or `CFF` operations draws nothing or only in
   part, where Rust draws it as long as the budget allows. An outline of more than 4,194,304 pieces is
   refused. No font made for reading comes near.
