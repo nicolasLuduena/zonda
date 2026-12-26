@@ -186,3 +186,118 @@ test "a layer that is pulled stays under the pointer, is let go without a blink,
         assert run_story(.PullLayer) == 0
     }
 }
+
+/// The deck with an output of another shape than its pages, a photo with an effect that every canvas draws, a font
+/// of the project's own, and on the red page an effect that no canvas draws.
+fn save_deck_of_another_size(dir: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, zonda.doc.DocError, zonda.time.TimeError } {
+    save_deck_to_pull(dir)?
+    let p = zonda.doc.Project.from_json_str(std.sys.Fs.read_text("$dir/zonda.json")?)?
+    p.deliverables.insert("deliv-deck", zonda.doc.Deliverable { id: "deliv-deck", name: "Deck", composition_id: "comp-deck", format: .Png, width: 240, height: 240 })
+    let font = std.sys.Fs.read("tests/fixtures/fonts/zonda-fixture-block.ttf")?
+    std.sys.Fs.write("$dir/assets/block.ttf", font)?
+    p.media.insert("block", zonda.doc.SmartMedia { id: "block", kind: .Font, storage: .CopiedAsset, asset_path: "assets/block.ttf", sha256: zonda.doc.sha256_bytes(font.view_of()), size_bytes: font.len(), width: 0, height: 0 })
+    let .Some(deck) = p.compositions.lookup("comp-deck") else { return }
+    let .Static { pages } = deck.body else { return }
+    for i in 0..pages[1].layers.len() {
+        if pages[1].layers[i].id == "words" { pages[1].layers[i].content = .Text { text: "Pull me", language: "en", style: zonda.doc.TextStyle { font_family: "Zonda Fixture Block", font_size: 24.0f32, font_weight: 400, color: color_of(GOLD), alignment: .Center } } }
+    }
+    p.compositions.insert("comp-deck", zonda.doc.Composition { id: "comp-deck", name: "Deck", body: .Static { pages } })
+    let ext = zonda.doc.AppliedShaderEffectsExt.default()
+    ext.shaders.insert("own", zonda.doc.ShaderAsset { id: "own", name: "Own", kind: .Filter, source: .Inline { wgsl: "fn fs_filter() {}" }, sha256: .None, params: [] })
+    ext.shaders.insert("dark", zonda.doc.ShaderAsset { id: "dark", name: "Dark", kind: .Filter, source: .Inline { wgsl: zonda.data.builtin_effect_wgsl("vignette") ?? "" }, sha256: .None, params: [] })
+    let by_page: Map<str, Map<str, Vec<zonda.doc.ShaderFilterBinding>>> = Map.new()
+    for (page, layer, shader) in [("one", "box-one", "own"), ("two", "tile", "dark")] {
+        let layers: Map<str, Vec<zonda.doc.ShaderFilterBinding>> = Map.new()
+        layers.insert(layer.clone(), [zonda.doc.ShaderFilterBinding { id: "f", shader_id: shader.clone(), enabled: true, params: Map.new() }])
+        by_page.insert(page.clone(), move layers)
+    }
+    ext.layer_filters.insert("comp-deck", move by_page)
+    zonda.doc.write_shader_effects_ext(mut p, ext)?
+    std.sys.write_text("$dir/zonda.json", p.to_json_pretty()?)?
+}
+
+fn try_pull_on_another_size(mut app: Shell, mut eye: Eye, dir: str, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, player.Media, ui.LinuxGpu
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } fails { Unmet } {
+    app.do_ask(.Layers, .SelectDeliverable(.Some("deliv-deck")))
+    app.do_ask(.Layers, .SelectComposition { id: .Some("comp-deck"), page_id: .Some("two") })
+    app.do_ask(.Layers, .SelectLayer(.Some("box-two")))
+    eye.frames(mut app, orders, news, jobs, answers)
+    let (first, slot) = (eye.box()?, eye.slot())
+    sure(first[2] - first[0] > 80 && !app.panels.canvas.live.on, "the box is on the page, from the daemon")?
+    let x = (slot[0] + (first[0] + first[2]).to_f64() * 0.5).to_f32()
+    let y = (slot[1] + (first[1] + first[3]).to_f64() * 0.5).to_f32()
+
+    // Pulled before the daemon's first picture is there: the photo is asked for at once, with its effect or without.
+    let wishes = std.sync.Channel.new<zonda_ui.panels.canvas.PictureJob>(0)
+    defer { std.sync.Channel.release(move wishes) }
+    let pictures = std.sync.Channel.new<zonda_ui.panels.canvas.PictureNews>(0)
+    defer { std.sync.Channel.release(move pictures) }
+    let shown = std.mem.replace(mut app.panels.canvas.rendered_key, .None)
+    app.panels.canvas.pump_live(wishes, pictures)
+    sure(wishes.try_recv() is .Err(_), "nothing is read before the daemon's picture is there")?
+    eye.scene.input(mut app, ui.Input.Move { x, y })
+    eye.scene.input(mut app, ui.Input.Down { x, y })
+    eye.scene.input(mut app, ui.Input.Move { x: x + 40.0, y })
+    app.panels.canvas.pump_live(wishes, pictures)
+    let .Ok(wish) = wishes.try_recv() else { fail Unmet { what: "a photo with an effect is asked for as soon as somebody pulls" } }
+    sure(wish.media_id == "tile", "it is the photo")?
+    let _ = pictures.try_send(zonda_ui.panels.canvas.PictureNews { page: wish.page, media_id: wish.media_id, asset_path: wish.asset_path, picture: try render.read_project_image(dir, wish.media_id, wish.asset_path) })
+    app.panels.canvas.pump_live(wishes, pictures)
+    app.panels.canvas.rendered_key = move shown
+    eye.refresh(mut app)
+    sure(app.panels.canvas.live.on && near_to(first, eye.box()?, [40, 0, 40, 0]), "the box is under the pointer")?
+
+    // What the window draws is what the daemon draws, though the output has another size than the page.
+    let pulled = eye.canvas()?
+    eye.scene.input(mut app, ui.Input.Up { x: x + 40.0, y })
+    eye.refresh(mut app)
+    eye.settle(mut app, pulled, 1, orders, news)?
+
+    // A font file that is spoiled meanwhile is not used any more, as the daemon doesn't use it.
+    eye.scene.input(mut app, ui.Input.Down { x: x + 40.0, y })
+    eye.scene.input(mut app, ui.Input.Move { x: x + 60.0, y })
+    eye.refresh(mut app)
+    let own_font = eye.canvas()?
+    eye.scene.input(mut app, ui.Input.Key { key: .Escape })
+    eye.scene.input(mut app, ui.Input.Up { x: x + 60.0, y })
+    eye.frames(mut app, orders, news, jobs, answers)
+    let spoiled = try std.sys.write_text("$dir/assets/block.ttf", "spoiled")
+    sure(spoiled is .Ok(_), "the font is spoiled")?
+    eye.scene.input(mut app, ui.Input.Move { x: x + 40.0, y })
+    eye.scene.input(mut app, ui.Input.Down { x: x + 40.0, y })
+    eye.scene.input(mut app, ui.Input.Move { x: x + 60.0, y })
+    eye.refresh(mut app)
+    sure(app.panels.canvas.live.on && parts_apart(eye.canvas()?, own_font) > 0, "the spoiled font is not used")?
+    eye.scene.input(mut app, ui.Input.Key { key: .Escape })
+    eye.scene.input(mut app, ui.Input.Up { x: x + 60.0, y })
+
+    // A page that can't be drawn here is tried once.
+    app.do_ask(.Layers, .SelectComposition { id: .Some("comp-deck"), page_id: .Some("one") })
+    app.do_ask(.Layers, .SelectLayer(.Some("box-one")))
+    eye.frames(mut app, orders, news, jobs, answers)
+    let tried = app.panels.canvas.live.drawn
+    eye.scene.input(mut app, ui.Input.Move { x, y })
+    eye.scene.input(mut app, ui.Input.Down { x, y })
+    for step in 1i64..5 {
+        eye.scene.input(mut app, ui.Input.Move { x: x + (step * 10).to_f32(), y })
+        eye.refresh(mut app)
+        sure(app.panels.canvas.manipulation.active_drag is .Some(_) && !app.panels.canvas.live.on, "the outline is pulled")?
+    }
+    sure(app.panels.canvas.live.drawn <= tried + 1, "it is tried ${app.panels.canvas.live.drawn - tried} times")?
+    eye.scene.input(mut app, ui.Input.Key { key: .Escape })
+    eye.scene.input(mut app, ui.Input.Up { x: x + 40.0, y })
+}
+
+test "a pulled layer looks as the daemon draws it when the output has another size than the page" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi
+    } {
+        assert run_story(.PullOtherSize) == 0
+    }
+}
