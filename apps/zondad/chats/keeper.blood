@@ -9,9 +9,7 @@ namespace zondad
 const CLOSE_GRACE_MS: u64 = 2_000
 /// How long the agent's stream is waited for before the orders are looked at.
 const STREAM_LOOK_NS: u64 = 20_000_000
-/// How long a keeper sleeps when nobody rings and its agent has gone.
-const NAP_NS: u64 = 60_000_000_000
-/// How often a keeper looks whether an agent without a turn has sent a title.
+/// How often a keeper looks whether an agent without a turn has sent a title, or has gone.
 const IDLE_LOOK_NS: u64 = 500_000_000
 
 /// Keeps the agent of room `key`, beginning with `first`, until the room is closed or its agent
@@ -36,12 +34,11 @@ fn ChatDesk.keep(d: ChatDesk, key: RoomKey, move first: Order) needs { std.sys.C
 
 /// The next order, or `None` when the keeper is to leave.
 fn ChatDesk.await_order(d: ChatDesk, key: RoomKey, mut slot: SessionSlot) -> Option<Order> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    let has_agent = slot.session is .Some(_)
     loop {
-        let nap = if d.look_at_idle(key, mut slot) { IDLE_LOOK_NS } else { NAP_NS }
+        let has_agent = d.look_at_idle(key, mut slot)
         let bell = std.sync.Shared.new(std.sync.WaitFlag.new())
         let next = d.chats.with { mut c => c.next_order(key.id, has_agent, bell) }
-        if next is .Idle { std.sync.Shared.with(bell, |f| { let _ = f.wait_timeout(nap) }) }
+        if next is .Idle { std.sync.Shared.with(bell, |f| { let _ = f.wait_timeout(IDLE_LOOK_NS) }) }
         std.sync.Shared.release(move bell)
         match move next {
             .Do { order } => return .Some(move order),
@@ -53,31 +50,52 @@ fn ChatDesk.await_order(d: ChatDesk, key: RoomKey, mut slot: SessionSlot) -> Opt
 
 // ---- The agent ----
 
-/// Where a room's keeper has its agent, while there is one.
-linear struct SessionSlot { session: Option<zonda.acp.AcpSession> = .None }
+/// Where a room's keeper has its agent, while there is one, with what the chat file says about it.
+linear struct SessionSlot { session: Option<zonda.acp.AcpSession> = .None, record: Option<zonda.chats.AgentSession> = .None }
 
-fn SessionSlot.empty() -> SessionSlot { SessionSlot { session: .None } }
+fn SessionSlot.empty() -> SessionSlot { SessionSlot { session: .None, record: .None } }
+
+/// The session to go on with: that of the agent here, or else `saved`.
+fn SessionSlot.last(slot: SessionSlot, saved: Option<zonda.chats.AgentSession>) -> Option<zonda.chats.AgentSession> {
+    if slot.record is .Some(record) { return .Some(record.clone()) }
+    saved.clone()
+}
 
 fn SessionSlot.close(move slot: SessionSlot) needs { std.sys.Clock, std.sys.Process } {
-    let SessionSlot { session } = move slot
+    let SessionSlot { session, .. } = move slot
     if move session is .Some(s) { s.close() }
 }
 
-/// Starts an agent for the room, with a token for Zonda's tools. `None` as context leaves the
-/// agent without what it should know about the project, which it then hears with its first prompt.
+/// What is known of the chat an agent is started for.
+struct OldChat { session: Option<zonda.chats.AgentSession>, has_turns: bool }
+
+/// Starts an agent for the room, with a token for Zonda's tools. It goes on with the chat's session
+/// if that is one of the same agent in this project and the agent can still open it. `None` as
+/// context leaves the agent without what it should know about the project, which it then hears with
+/// its first prompt.
 fn ChatDesk.start_agent(
     d: ChatDesk,
     key: RoomKey,
     profile: zonda.acp.AgentProfile,
     context: Option<zonda.acp.ClientSessionContext>,
     preferences: ChatThreadPreferences,
-) -> zonda.acp.AcpSession needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { zonda.acp.AcpError } {
+    chat: OldChat,
+) -> SessionSlot needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { zonda.acp.AcpError } {
+    let kind = saved_kind(profile.kind)
+    let old: Option<zonda.chats.AgentSession> = .None
+    if chat.session is .Some(saved) && saved.profile == kind && saved.cwd == key.project { old = .Some(saved.clone()) }
+    // Before the agent may repeat it, even if it is another agent's.
+    if chat.session is .Some(saved) { d.chats.with { mut c => c.know_session(key.project, key.thread, saved.session_id) } }
     let token = new_token() ?? fail zonda.acp.AcpError.RandomFailure { reason: "cryptographic random generator failed" }
     let seated = d.chats.with { mut c => c.seat(key.id, token) }
     if !seated { fail zonda.acp.AcpError.SessionClosed }
     let started = try {
         let tools = zonda.acp.build_zonda_mcp_server_config("http://127.0.0.1:${d.port}${MCP_PATH}", token)?
-        zonda.acp.AcpSession.spawn_with_context(guarded(profile.without_browser(), d.guard), key.project, [tools], context)?
+        let program = guarded(profile.without_browser(), d.guard)
+        match old {
+            .Some(saved) => zonda.acp.AcpSession.spawn_reopening(program, key.project, [tools], context, saved.session_id)?,
+            .None => zonda.acp.AcpSession.spawn_with_context(program, key.project, [tools], context)?,
+        }
     }
     let session = match move started {
         .Ok(s) => s,
@@ -86,14 +104,37 @@ fn ChatDesk.start_agent(
             fail unguarded(e, profile, d.guard)
         }
     }
+    d.chats.with { mut c => c.know_session(key.project, key.thread, session.session_id()) }
     let is_open = d.chats.with { mut c => c.is_open(key.id) }
     if !is_open {
         session.close()
         fail zonda.acp.AcpError.SessionClosed
     }
+    if !session.was_reopened() {
+        let id = session.session_id()
+        if !zonda.acp.is_safe_session_id(id) { id = "" }
+        old = .Some(zonda.chats.AgentSession { session_id: id, profile: kind, cwd: key.project.clone(), can_reopen: session.can_reopen(), needs_recap: chat.has_turns })
+        d.save_session(key, old)
+    }
     replay_saved_preferences(mut session, preferences)
     if !session.initialize_result().supports_mcp_http { d.chats.with { mut c => c.revoke(key.id) } }
-    session
+    SessionSlot { session: .Some(move session), record: old }
+}
+
+/// Writes down which session the chat's agent has. A chat that cannot be saved just does not go on
+/// in that session later.
+fn ChatDesk.save_session(d: ChatDesk, key: RoomKey, session: Option<zonda.chats.AgentSession>) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    d.hold_file(key.project, key.thread)
+    defer { d.let_go(key.project, key.thread) }
+    let is_open = d.chats.with { mut c => c.is_open(key.id) }
+    if !is_open { return }
+    let saved = try {
+        let store = zonda.chats.ChatStore.new(key.project)?
+        let chat = store.load_thread(key.thread)?
+        chat.agent_session = session.clone()
+        let _ = store.save_thread(d.clean_chat(key.project, chat))?
+    }
+    if saved is .Err(e) { std.sys.Stdio.eprintln("zondad error: failed to save the session of thread `${key.thread}`: ${e.message()}") }
 }
 
 /// The agent in `slot`, or a new one when there is none, its session is closed (a message to it
@@ -106,13 +147,14 @@ fn ChatDesk.agent(
     afresh: bool,
     context: Option<zonda.acp.ClientSessionContext>,
     preferences: ChatThreadPreferences,
-) -> zonda.acp.AcpSession needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { zonda.acp.AcpError } {
-    let SessionSlot { session } = move slot
+    chat: OldChat,
+) -> SessionSlot needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { zonda.acp.AcpError } {
+    let SessionSlot { session, record } = move slot
     if move session is .Some(s) {
-        if !afresh && !s.is_closed() { return move s }
+        if !afresh && !s.is_closed() { return SessionSlot { session: .Some(move s), record } }
         s.close()
     }
-    d.start_agent(key, profile, context, preferences)?
+    d.start_agent(key, profile, context, preferences, chat)?
 }
 
 // ---- Turns ----
@@ -121,16 +163,17 @@ fn ChatDesk.agent(
 const AGENT_GONE: str = "ACP session closed before turn completion"
 
 /// The agent, if it can still be used, and the attachments it was given along with the prompt.
-linear struct Begun { slot: SessionSlot, outcome: Result<Vec<zonda.acp.ChatAttachmentRecord>, zonda.acp.AcpError> }
+/// `with_recap` when it was also given a recap, which `slot` says is due until it has taken the turn.
+linear struct Begun { slot: SessionSlot, with_recap: bool = false, outcome: Result<Vec<zonda.acp.ChatAttachmentRecord>, zonda.acp.AcpError> }
 
 fn ChatDesk.run_turn(d: ChatDesk, key: RoomKey, move slot: SessionSlot, move start: TurnStart) -> SessionSlot needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
-    let Begun { slot: left, outcome } = d.begin_prompt(key, move slot, start)
+    let Begun { slot: left, with_recap, outcome } = d.begin_prompt(key, move slot, start)
     // A turn that waits for its user to sign in is kept, with what they wrote.
     let refused: Option<zonda.acp.AcpError> = if outcome is .Err(e) && e is .AuthRequired { .. } { .Some(e.clone()) } else { .None }
     let records = match move outcome {
         .Ok(records) => saved_attachments(records),
         .Err(.AuthRequired { .. }) => refused_attachments(start),
-        .Err(e) => { d.give_up(key, start, e); return move left }
+        .Err(e) => { d.give_up(key, start, left.last(start.before.agent_session), e); return move left }
     }
     let wanted = d.chats.with { mut c => c.begin(key.id, records) }
     let .Some(who) = wanted else {
@@ -139,17 +182,27 @@ fn ChatDesk.run_turn(d: ChatDesk, key: RoomKey, move slot: SessionSlot, move sta
         left.close()
         return SessionSlot.empty()
     }
-    d.answer(who, PROMPT_PATH, Reply { status: 200, body: "{\"project_dir\":${quoted(key.project)},\"thread_id\":${quoted(key.thread)},\"turn_id\":${quoted(start.turn_id)},\"turn_index\":${start.turn_index}}" })
+    d.answer_prompt(who, key, start.turn_id, start.turn_index)
 
     let kept = move left
     let end = if refused is .Some(e) {
         TurnEnd.broken(e, zonda.secrets.now_rfc3339())
     } else {
-        let SessionSlot { session } = move kept
+        let SessionSlot { session, record } = move kept
         let .Some(agent) = move session else { return SessionSlot.empty() }
-        let end = d.follow(key, start.turn_id, mut agent, start.file_bytes, !records.is_empty())
+        let end = d.follow(key, start.turn_id, mut agent, mut record, with_recap, start.file_bytes, !records.is_empty())
+        if with_recap {
+            match end.stop_reason {
+                .EndTurn | .MaxTokens => d.note_recap(key, mut record, false),
+                // The agent leaves a prompt that it refuses out of its session, and all after it.
+                .Refusal => d.note_recap(key, mut record, true),
+                // What it said before it asked its user to sign in was no work yet.
+                .Error if end.error == .Some(SIGNED_OUT) && !d.has_steps(key) => d.note_recap(key, mut record, true),
+                .Cancelled | .Error => (),
+            }
+        }
         let _ = d.take_agent_title(key, mut agent)
-        kept = SessionSlot { session: .Some(move agent) }
+        kept = SessionSlot { session: .Some(move agent), record }
         end
     }
     let receipt = d.receipt(key, start.turn_id)
@@ -158,6 +211,7 @@ fn ChatDesk.run_turn(d: ChatDesk, key: RoomKey, move slot: SessionSlot, move sta
         // Before the event, so that who hears it does not talk to the broken agent.
         kept.close()
         kept = SessionSlot.empty()
+        d.chats.with { mut c => c.agent_gone(key.id) }
     }
     d.report(.ChatTurn { project: key.project.clone(), change: -1 })
     // A turn that could not be saved whole has no receipt either.
@@ -166,35 +220,84 @@ fn ChatDesk.run_turn(d: ChatDesk, key: RoomKey, move slot: SessionSlot, move sta
     kept
 }
 
+fn ChatDesk.answer_prompt(d: ChatDesk, who: u64, key: RoomKey, turn_id: str, turn_index: u64) {
+    d.answer(who, PROMPT_PATH, Reply { status: 200, body: "{\"project_dir\":${quoted(key.project)},\"thread_id\":${quoted(key.thread)},\"turn_id\":${quoted(turn_id)},\"turn_index\":${turn_index}}" })
+}
+
 /// Gives the prompt to the room's agent, starting one if need be. One that turns out to be gone is
-/// replaced once.
-fn ChatDesk.begin_prompt(d: ChatDesk, key: RoomKey, move slot: SessionSlot, start: TurnStart) -> Begun needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+/// replaced once. A session that lacks the chat's earlier turns gets a recap of them first.
+fn ChatDesk.begin_prompt(d: ChatDesk, key: RoomKey, move slot: SessionSlot, start: TurnStart) -> Begun needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     let afresh = start.afresh
     let is_retry = false
+    let had_agent = !afresh && slot.session is .Some(_)
     loop {
-        let got = try d.agent(key, move slot, start.profile, afresh, .Some(start.context.clone()), start.preferences)
-        let session = match move got {
+        // An agent that went away as soon as it was started may do so again in the same session.
+        let last: Option<zonda.chats.AgentSession> = .None
+        if had_agent || !is_retry { last = slot.last(start.before.agent_session) }
+        let chat = OldChat { session: last, has_turns: has_past(start.before) }
+        let got = try d.agent(key, move slot, start.profile, afresh, .Some(start.context.clone()), start.preferences, chat)
+        let ready = match move got {
             .Ok(s) => s,
             .Err(e) => return Begun { slot: SessionSlot.empty(), outcome: .Err(e) },
         }
+        let SessionSlot { session: found, record } = move ready
+        let .Some(session) = move found else { return Begun { slot: SessionSlot.empty(), outcome: .Err(.SessionClosed) } }
+        let recap: Option<str> = .None
+        if record is .Some(r) && r.needs_recap { recap = .Some(chat_recap(start.before, d.hidden_in(key.project, key.thread))) }
         let sent = try {
             let (blocks, records) = build_prompt_blocks(session, start.prompt, start.attachments)?
             let wanted = d.chats.with { mut c => c.wants_turn(key.id) }
             if !wanted { fail zonda.acp.AcpError.SessionClosed }
-            session.start_prompt_blocks_with_context(blocks, .Some(start.context.clone()))?
+            if recap is .Some(text) {
+                blocks.insert(0, .Recap { text: text.clone() }) ?? ()
+                match (try session.start_prompt_blocks_with_context(blocks, .Some(start.context.clone()))) {
+                    .Ok(_) => (),
+                    // The message goes first. The next one brings the recap.
+                    .Err(.MessageTooLarge { .. }) => { blocks = [blocks[i].clone() for i in 1..blocks.len()]; recap = .None }
+                    .Err(e) => fail e,
+                }
+            }
+            if recap is .None { session.start_prompt_blocks_with_context(blocks, .Some(start.context.clone()))? }
             records
         }
         if sent is .Err(.SessionClosed) && !is_retry {
             is_retry = true
             afresh = true
-            slot = SessionSlot { session: .Some(move session) }
+            slot = SessionSlot { session: .Some(move session), record }
             continue
         }
         if sent is .Err(_) && (afresh || session.is_closed()) {
             session.close()
             return Begun { slot: SessionSlot.empty(), outcome: move sent }
         }
-        return Begun { slot: SessionSlot { session: .Some(move session) }, outcome: move sent }
+        return Begun { slot: SessionSlot { session: .Some(move session), record }, with_recap: recap is .Some(_), outcome: move sent }
+    }
+}
+
+/// Writes down whether the session in `record` still needs a recap, when that has changed.
+fn ChatDesk.note_recap(d: ChatDesk, key: RoomKey, mut record: Option<zonda.chats.AgentSession>, is_due: bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let .Some(session) = record else { return }
+    if session.needs_recap == is_due { return }
+    let noted = session.clone()
+    noted.needs_recap = is_due
+    record = .Some(noted)
+    d.save_session(key, record)
+}
+
+/// Whether the agent has taken a step in the room's live turn.
+fn ChatDesk.has_steps(d: ChatDesk, key: RoomKey) -> bool {
+    let live = d.chats.with { mut c => c.raw_turn(key.id) }
+    let .Some((turn, _)) = live else { return false }
+    !turn.steps.is_empty()
+}
+
+/// Whether an agent that streams `item` works on the prompt it was given. It may tell of settings
+/// before it has looked at the prompt.
+fn shows_work(item: zonda.acp.TurnItem) -> bool {
+    match item {
+        .Permission(_) | .Event(.ToolCall(_)) | .Event(.ToolCallUpdate(_)) => true,
+        .Event(.MessageChunk { text }) | .Event(.ThoughtChunk { text }) => !text.is_empty(),
+        _ => false,
     }
 }
 
@@ -206,15 +309,20 @@ fn refused_attachments(start: TurnStart) -> Vec<zonda.chats.ChatAttachmentRecord
     }
 }
 
-/// Takes back a turn that did not start, and answers the client that wanted it.
-fn ChatDesk.give_up(d: ChatDesk, key: RoomKey, start: TurnStart, error: zonda.acp.AcpError) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+/// Takes back a turn that did not start, and answers the client that wanted it. The chat keeps
+/// `session`.
+fn ChatDesk.give_up(d: ChatDesk, key: RoomKey, start: TurnStart, session: Option<zonda.chats.AgentSession>, error: zonda.acp.AcpError) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     d.hold_file(key.project, key.thread)
     // A turn that is no longer there was ended by someone else meanwhile, and stays in the file.
     let was_there = d.chats.with { mut c => c.set_profile(key.id, start.profile_before); c.drop_live(key.id) }
-    if was_there { d.put_back(key, start.before) }
+    if was_there {
+        let before = start.before.clone()
+        before.agent_session = session.clone()
+        d.put_back(key, before)
+    }
     d.let_go(key.project, key.thread)
     if was_there { d.report(.ChatTurn { project: key.project.clone(), change: -1 }) }
-    d.refuse(d.leave(key.id), PROMPT_PATH, error)
+    d.refuse_in(key, d.leave(key.id), PROMPT_PATH, error)
 }
 
 fn ChatDesk.put_back(d: ChatDesk, key: RoomKey, before: zonda.chats.ChatThread) needs { std.sys.Fs, std.sys.Stdio } {
@@ -224,7 +332,7 @@ fn ChatDesk.put_back(d: ChatDesk, key: RoomKey, before: zonda.chats.ChatThread) 
         // The chat may have been renamed since.
         let newer = try store.load_thread(key.thread)
         if newer is .Ok(now) { back.keep_names_of(now) }
-        let clean = clean_thread(back, d.secrets())
+        let clean = d.clean_chat(key.project, back)
         let _ = store.save_thread(clean)?
         if newer is .Ok(now) && now.title != clean.title { d.show_title(key.project, clean.summary()) }
     }
@@ -232,8 +340,9 @@ fn ChatDesk.put_back(d: ChatDesk, key: RoomKey, before: zonda.chats.ChatThread) 
 }
 
 /// Passes on what the agent streams until its turn ends, saves it now and then, and carries out
-/// the orders that come meanwhile.
-fn ChatDesk.follow(d: ChatDesk, key: RoomKey, turn_id: str, mut agent: zonda.acp.AcpSession, file_bytes: u64, has_attachments: bool) -> TurnEnd needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+/// the orders that come meanwhile. The recap that came `with_recap` is no longer due once the agent
+/// shows that it works on the turn: until then it may still refuse the prompt.
+priv fn ChatDesk.follow(d: ChatDesk, key: RoomKey, turn_id: str, mut agent: zonda.acp.AcpSession, mut record: Option<zonda.chats.AgentSession>, with_recap: bool, file_bytes: u64, has_attachments: bool) -> TurnEnd needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let pause = progress_pause_ms(file_bytes) * 1_000_000
     let next_save = std.sys.Clock.now() + pause
     // The attachments are not in the file yet.
@@ -248,7 +357,7 @@ fn ChatDesk.follow(d: ChatDesk, key: RoomKey, turn_id: str, mut agent: zonda.acp
                 .None => break,
                 .Some(.Cancel { who }) => match (try agent.cancel()) {
                     .Ok(_) => d.answer_cancel(who, key, true),
-                    .Err(e) => d.refuse(who, CANCEL_PATH, e),
+                    .Err(e) => d.refuse_in(key, who, CANCEL_PATH, e),
                 },
                 .Some(.Permission { who, request }) => d.pass_permission(who, key, mut agent, request),
                 .Some(.Config { change }) => d.configure_running(key, mut agent, change),
@@ -281,6 +390,7 @@ fn ChatDesk.follow(d: ChatDesk, key: RoomKey, turn_id: str, mut agent: zonda.acp
             .Ok(.Item(item)) => item,
             .Err(e) => return TurnEnd.broken(e, zonda.secrets.now_rfc3339()),
         }
+        if with_recap && shows_work(item) { d.note_recap(key, mut record, false) }
         match item {
             .Permission(request) => if d.ask(key, turn_id, mut agent, request) is .Some(error) { return TurnEnd.failed(error, zonda.secrets.now_rfc3339()) },
             .Event(.TurnCompleted { stop_reason }) => return TurnEnd.stopped(stop_reason, zonda.secrets.now_rfc3339()),
@@ -316,7 +426,7 @@ fn ChatDesk.ask(d: ChatDesk, key: RoomKey, turn_id: str, mut agent: zonda.acp.Ac
         .Failed { error } => return .Some(error.message()),
         .Ask => (),
     }
-    scrub_permission_request_secrets(mut request, d.secrets())
+    scrub_permission_request_secrets(mut request, d.hidden_in(key.project, key.thread))
     d.show(key.project, PermissionRequestEvent { project_dir: key.project.clone(), thread_id: key.thread.clone(), turn_id: turn_id.clone(), request }.encode_json())
     .None
 }
@@ -330,7 +440,7 @@ fn ChatDesk.pass_permission(d: ChatDesk, who: u64, key: RoomKey, mut agent: zond
         .Ok(_) => d.answer_permission(who, key, request, true),
         // Two clients may race to answer.
         .Err(.UnknownPermissionRequest { .. }) | .Err(.SessionClosed) => d.answer_permission(who, key, request, false),
-        .Err(e) => d.refuse(who, PERMISSION_PATH, e),
+        .Err(e) => d.refuse_in(key, who, PERMISSION_PATH, e),
     }
 }
 
@@ -392,7 +502,7 @@ fn ChatDesk.save_held_end(d: ChatDesk, key: RoomKey, end: TurnEnd, receipt: Opti
 /// The agent changed its own settings during a turn: they become the chat's.
 fn ChatDesk.note_config(d: ChatDesk, key: RoomKey, turn_id: str, agent: zonda.acp.AcpSession, event: zonda.acp.AgentEvent) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let config = agent.session_config()
-    scrub_session_config_secrets(mut config, d.secrets())
+    scrub_session_config_secrets(mut config, d.hidden_in(key.project, key.thread))
     let preferences = d.sync_preferences(key, config)
     let told = d.chats.with { mut c => c.tell(key.id, event) }
     d.show_all(key, turn_id, told)
@@ -412,7 +522,7 @@ fn ChatDesk.sync_preferences(d: ChatDesk, key: RoomKey, config: zonda.acp.Sessio
         if saved_preferences(next) != chat.preferences {
             chat.preferences = saved_preferences(next)
             chat.updated_at = zonda.secrets.now_rfc3339()
-            let _ = store.save_thread(clean_thread(chat, d.secrets()))?
+            let _ = store.save_thread(d.clean_chat(key.project, chat))?
         }
         next
     }
@@ -427,32 +537,46 @@ fn ChatDesk.sync_preferences(d: ChatDesk, key: RoomKey, config: zonda.acp.Sessio
 
 /// Changes the chat's settings while no turn runs, starting an agent if there is none that can
 /// take them.
-fn ChatDesk.configure(d: ChatDesk, key: RoomKey, move slot: SessionSlot, change: ConfigChange) -> SessionSlot needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+fn ChatDesk.configure(d: ChatDesk, key: RoomKey, move slot: SessionSlot, change: ConfigChange) -> SessionSlot needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     let afresh = change.afresh
     let is_retry = false
-    let probes = slot.session is .Some(_)
+    let probes = !afresh && slot.session is .Some(_)
     loop {
-        let got = try d.agent(key, move slot, change.profile, afresh, .None, change.preferences)
-        let session = match move got {
+        let last: Option<zonda.chats.AgentSession> = .None
+        if probes || !is_retry { last = slot.last(change.chat.session) }
+        d.chats.with { mut c => c.await_agent(key.id, change.who) }
+        let got = try d.agent(key, move slot, change.profile, afresh, .None, change.preferences, OldChat { session: last, has_turns: change.chat.has_turns })
+        let who = d.chats.with { mut c => c.await_agent(key.id, NO_CLIENT) }
+        if who == NO_CLIENT {
+            // The chat was closed meanwhile, and the client has its answer.
+            if move got is .Ok(late) { late.close() }
+            let _ = d.leave(key.id)
+            return SessionSlot.empty()
+        }
+        let ready = match move got {
             .Ok(s) => s,
             .Err(e) => { d.refuse_config(key, change.who, e); return SessionSlot.empty() }
         }
+        let SessionSlot { session: found, record } = move ready
+        let .Some(session) = move found else { return SessionSlot.empty() }
         // An idle agent may have ended long ago.
         if probes && !afresh && (try session.cancel()) is .Err(_) {
             afresh = true
-            slot = SessionSlot { session: .Some(move session) }
+            slot = SessionSlot { session: .Some(move session), record }
             continue
         }
         match (try d.apply_config(key, mut session, change)) {
-            .Ok(_) => return SessionSlot { session: .Some(move session) },
+            .Ok(_) => return SessionSlot { session: .Some(move session), record },
             .Err(.SessionClosed) if !is_retry => {
                 is_retry = true
                 afresh = true
-                slot = SessionSlot { session: .Some(move session) }
+                slot = SessionSlot { session: .Some(move session), record }
             }
             .Err(e) => {
+                // The chat keeps its agent, so it keeps that one's session.
+                if change.afresh { d.save_session(key, change.chat.session) }
                 d.refuse_config(key, change.who, e)
-                if !change.afresh { return SessionSlot { session: .Some(move session) } }
+                if !change.afresh { return SessionSlot { session: .Some(move session), record } }
                 session.close()
                 return SessionSlot.empty()
             }
@@ -466,14 +590,14 @@ fn ChatDesk.configure_running(d: ChatDesk, key: RoomKey, mut agent: zonda.acp.Ac
 
 fn ChatDesk.refuse_config(d: ChatDesk, key: RoomKey, who: u64, error: zonda.acp.AcpError) {
     let _ = d.leave(key.id)
-    d.refuse(who, CONFIG_PATH, error)
+    d.refuse_in(key, who, CONFIG_PATH, error)
 }
 
 /// Makes the change with the agent, saves what it means for the chat, and tells everyone.
 fn ChatDesk.apply_config(d: ChatDesk, key: RoomKey, mut agent: zonda.acp.AcpSession, change: ConfigChange) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { zonda.acp.AcpError } {
     let category: Option<zonda.acp.SessionConfigCategory> = .None
     if change.request.config_id is .Some(id) && agent.session_config().find_option(id) is .Some(option) { category = .Some(option.category) }
-    let done = apply_session_config_update(mut agent, key.project, change.request, change.preferences, [], d.secrets())?
+    let done = apply_session_config_update(mut agent, key.project, change.request, change.preferences, [], d.hidden_in(key.project, key.thread))?
     let preferences = d.save_config(key, change, category, agent.session_config())?
     d.chats.with { mut c => c.set_profile(key.id, .Some(change.profile.clone())) }
     let _ = d.leave(key.id)
@@ -493,6 +617,6 @@ fn ChatDesk.save_config(d: ChatDesk, key: RoomKey, change: ConfigChange, categor
     chat.profile = saved_kind(change.profile.kind)
     chat.preferences = saved_preferences(preferences)
     chat.updated_at = zonda.secrets.now_rfc3339()
-    let _ = store.save_thread(clean_thread(chat, d.secrets()))?
+    let _ = store.save_thread(d.clean_chat(key.project, chat))?
     preferences
 }

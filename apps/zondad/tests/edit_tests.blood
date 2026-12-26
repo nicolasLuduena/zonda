@@ -4,7 +4,7 @@ const NOW: str = "2026-12-20T12:00:00Z"
 
 /// A project with one timed composition and one clip of two seconds.
 fn timed_project(root: str, name: str) -> str needs { std.sys.Fs } fails { EditError } {
-    let folder = init_project_in(root, name, NOW)?
+    let folder = init_project_in(root, name, NOW)?.folder
     let clip = "{\"id\":\"clip-a\",\"name\":\"A\",\"media_id\":\"m\",\"timeline_in\":0,\"duration\":1411200000,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,\"transform\":{\"x\":0.0,\"y\":0.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0}}"
     let text = "{\"schema_version\":1,\"title\":\"${name}\",\"created_at\":\"${NOW}\",\"updated_at\":\"${NOW}\",\"media\":{\"m\":{\"id\":\"m\",\"kind\":\"video\",\"storage\":\"copied_asset\",\"asset_path\":\"assets/m.mp4\",\"sha256\":\"${"a".repeat(64)}\",\"size_bytes\":4096,\"width\":128,\"height\":96,\"duration\":1411200000}},\"compositions\":{\"c\":{\"id\":\"c\",\"name\":\"C\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":128,\"height\":96,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":1411200000,\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"kind\":\"video\",\"visible\":true,\"clips\":[${clip}]}]}}}},\"ext\":{}}"
     let project = try { zonda.doc.Project.from_json_bytes(std.bytes.of_str(text))? } catch { e => fail EditError.Doc(e) }
@@ -54,7 +54,7 @@ test "a project created here has the files the Rust daemon makes, and is not cre
     provide { Machine, std.tasks.PoolTasks } {
         let td = std.test.TempDir.with_prefix("zondad_edit_new_")?
         defer std.test.TempDir.close_quiet(move td)
-        let folder = init_project_in(std.path.join(td.path(), "projects"), "My film", NOW)?
+        let folder = init_project_in(std.path.join(td.path(), "projects"), "My film", NOW)?.folder
         assert folder.ends_with("/projects/My film")
         assert std.sys.Fs.read_text(std.path.join(folder, ".gitignore"))? == ".zonda/\n"
         assert registry_path_is_dir(std.path.join(folder, ".zonda"))
@@ -66,7 +66,7 @@ test "a project created here has the files the Rust daemon makes, and is not cre
         let kept = std.path.join(td.path(), "kept")
         std.sys.Fs.make_dir_all(kept)?
         std.sys.write_text(std.path.join(kept, ".gitignore"), "target")?
-        let made = init_project(kept, "Kept", NOW)?
+        let made = init_project(kept, "Kept", NOW)?.folder
         assert std.sys.Fs.read_text(std.path.join(made, ".gitignore"))? == "target\n.zonda/\n"
     }
 }
@@ -203,7 +203,7 @@ test "opening a project refuses links and folders without a project" {
     provide { std.sys.Host } {
         let td = std.test.TempDir.with_prefix("zondad_edit_open_")?
         defer std.test.TempDir.close_quiet(move td)
-        let folder = init_project_in(td.path(), "real", NOW)?
+        let folder = init_project_in(td.path(), "real", NOW)?.folder
         assert existing_project("${folder}/./")? == folder
         let link = std.path.join(td.path(), "link")
         std.sys.Fs.symlink(folder, link)?
@@ -231,6 +231,18 @@ test "a snapshot is kept, listed, and restored natively in Blood" {
         let before = zonda.snapshots.list_snapshots(folder)?[0].snapshot_id.clone()
         let (listed, _) = d.told("/v1/projects/snapshots/list", "{\"project_dir\":${quoted(folder)}}")?
         assert listed.body.contains("\"label\":\"before\",\"kind\":\"named\"")
+        // An automatic one gets a label if it has none, and only those two kinds exist.
+        for (rest, said) in [
+            (",\"kind\":\"auto\"", "\"label\":\"Auto checkpoint (rev 0)\",\"kind\":\"auto\""),
+            (",\"kind\":\"auto\",\"label\":\"mine\"", "\"label\":\"mine\",\"kind\":\"auto\""),
+            (",\"kind\":\"named\"", "missing field `label`"),
+            ("", "missing field `label`"),
+            (",\"kind\":\"other\",\"label\":\"x\"", "unknown variant `other`"),
+        ] {
+            let tried = try d.told("/v1/projects/snapshots/create", "{\"project_dir\":${quoted(folder)}${rest}}")
+            let answer = match tried { .Ok((reply, _)) => reply, .Err(e) => e.to_reply() }
+            assert answer.body.contains(said)
+        }
         let (edited, _) = d.told("/v1/projects/tx", "{\"project_dir\":${quoted(folder)},\"transaction\":${SPLIT}}")?
         assert edited.status == 200 && edited.body.contains("\"revision\":1")
         let (restored, _) = d.told("/v1/projects/snapshots/restore", "{\"project_dir\":${quoted(folder)},\"snapshot_id\":${quoted(before)}}")?
@@ -325,7 +337,7 @@ test "a pipe in place of .gitignore is refused and not waited for" {
         assert ran.status is std.sys.Exit.Code { code: 0 }
         let made = try init_project(td.path(), "Piped", NOW)
         assert made is .Err(e) && e.to_reply().status == 400 && e.to_reply().body.contains("expected a regular file at ")
-        assert !(std.sys.Fs.exists(std.path.join(td.path(), "zonda.json"))?)
+        assert names_in(td.path())? == ".gitignore"
     }
 }
 

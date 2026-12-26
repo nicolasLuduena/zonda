@@ -1,14 +1,20 @@
 // `Clip`, `Track`, and `Timeline`, ported from `crates/zonda-doc/src/document.rs`.
 namespace zonda.doc
 
+/// Whether a sound or a caption may go on past the end of its source. `Kept` is for what a project
+/// already holds: older versions let such clips in, and it still has to open, save and undo.
+/// Video clips have always been checked, so they are either way.
+@derive(Copy)
+pub enum SourceBounds { Enforced, Kept }
+
 /// Exact 128-bit rational inequality matching `document.rs:855-875`:
-/// `source_in + duration * (num / den) <= media_duration`.
-priv fn check_source_within_media_duration(
+/// `source_in + duration * rate <= source_duration`. The positions and `rate` can't be negative.
+pub fn source_fits(
     source_in: zonda.time.Ticks,
     duration: zonda.time.Ticks,
     rate: zonda.time.Rational,
-    media_duration: zonda.time.Ticks,
-) fails { DocError } {
+    source_duration: zonda.time.Ticks,
+) -> bool fails { DocError } {
     let den = rate.den().to_u64()
     let num = rate.num().to_u64()
     let s = std.u64.mul_wide(source_in.as_i64().to_u64(), den)
@@ -23,13 +29,9 @@ priv fn check_source_within_media_duration(
     if hi >= 0x8000_0000_0000_0000u64 {
         fail .Time(.Overflow)
     }
-    let rhs = std.u64.mul_wide(media_duration.as_i64().to_u64(), den)
-    if hi > rhs.hi || (hi == rhs.hi && lo > rhs.lo) {
-        fail .InvalidField {
-            field: "clip.source_in",
-            reason: "clip source interval exceeds source media duration",
-        }
-    }
+    if source_duration < zonda.time.ZERO { return false }
+    let rhs = std.u64.mul_wide(source_duration.as_i64().to_u64(), den)
+    hi < rhs.hi || (hi == rhs.hi && lo <= rhs.lo)
 }
 
 /// Bounded temporal segment placed on a `Track`.
@@ -90,6 +92,7 @@ pub fn Clip.validate_with_transcripts(
     transcripts: Map<str, TranscriptAsset>,
     timeline_duration: zonda.time.Ticks,
     track_kind: TrackKind,
+    bounds: SourceBounds = .Enforced,
 ) -> zonda.time.TimeRange fails { DocError } {
     let range = c.validate_structure()?
     if range.end > timeline_duration {
@@ -106,8 +109,11 @@ pub fn Clip.validate_with_transcripts(
                     reason: "video track clip must reference video SmartMedia",
                 }
             }
-            if asset.duration is .Some(media_dur) {
-                check_source_within_media_duration(c.source_in, c.duration, c.playback_rate, media_dur)?
+            if asset.duration is .Some(media_dur) && !source_fits(c.source_in, c.duration, c.playback_rate, media_dur)? {
+                fail .InvalidField {
+                    field: "clip.source_in",
+                    reason: "clip source interval exceeds source media duration",
+                }
             }
         },
         .Overlay => {
@@ -122,8 +128,15 @@ pub fn Clip.validate_with_transcripts(
             }
         },
         .Caption => {
-            if !transcripts.contains(c.media_id) {
+            let .Some(transcript) = transcripts.get_view(c.media_id) else {
                 fail .MissingReference { kind: "transcript", id: c.media_id.clone() }
+            }
+            if bounds is .Enforced && transcript.duration > zonda.time.ZERO
+                && !source_fits(c.source_in, c.duration, c.playback_rate, transcript.duration)? {
+                fail .InvalidField {
+                    field: "clip.source_in",
+                    reason: "caption clip source interval exceeds transcript duration",
+                }
             }
         },
     }
@@ -145,13 +158,14 @@ pub fn Track.validate_with_transcripts(
     media: Map<str, SmartMedia>,
     transcripts: Map<str, TranscriptAsset>,
     timeline_duration: zonda.time.Ticks,
+    bounds: SourceBounds = .Enforced,
 ) fails { DocError } {
     validate_identifier(t.id, "track.id")?
     validate_label(t.name, "track.name")?
     let seen_clip_ids: Set<str> = Set.new()
     let ranges: Vec<zonda.time.TimeRange> = Vec.with_capacity(t.clips.len())
     for clip in t.clips {
-        let range = clip.validate_with_transcripts(media, transcripts, timeline_duration, t.kind)?
+        let range = clip.validate_with_transcripts(media, transcripts, timeline_duration, t.kind, bounds)?
         if !seen_clip_ids.insert(clip.id.clone()) {
             fail .InvalidField { field: "track.clips", reason: "duplicate clip id within track" }
         }
@@ -206,6 +220,7 @@ pub fn Timeline.validate_with_transcripts(
     tl: Timeline,
     media: Map<str, SmartMedia>,
     transcripts: Map<str, TranscriptAsset>,
+    bounds: SourceBounds = .Enforced,
 ) fails { DocError } {
     validate_dimensions(tl.width, tl.height, "timeline.dimensions")?
     tl.background.validate()?
@@ -216,7 +231,7 @@ pub fn Timeline.validate_with_transcripts(
     let seen_track_ids: Set<str> = Set.new()
     let seen_clip_ids: Set<str> = Set.new()
     for track in tl.tracks {
-        track.validate_with_transcripts(media, transcripts, tl.duration)?
+        track.validate_with_transcripts(media, transcripts, tl.duration, bounds)?
         if !seen_track_ids.insert(track.id.clone()) {
             fail .InvalidField { field: "timeline.tracks", reason: "duplicate track id within timeline" }
         }

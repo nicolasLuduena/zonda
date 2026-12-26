@@ -206,24 +206,54 @@ priv fn plan_transcript_write(
     }
 }
 
-/// Puts back the files in `written`, newest first. As in Rust, a new file stays where it is.
-priv fn rollback_transcript_writes(project_dir: str, written: Vec<TranscriptWrite>) needs { std.sys.Fs } {
+/// Puts back the files in `written`, newest first: the old content, or no file if it was new. New
+/// files stay when `project_restored` is false: the `zonda.json` on disk still names them.
+priv fn rollback_transcript_writes(
+    project_dir: str,
+    written: Vec<TranscriptWrite>,
+    project_restored: bool,
+) needs { std.sys.Fs } {
     let i = written.len()
     while i > 0 {
         i -= 1
-        if written[i].prior_bytes is .Some(prior) {
-            let _ = restore_transcript_file_quiet(project_dir, written[i].file_name, prior)
+        let _ = match written[i].prior_bytes {
+            .Some(prior) => restore_transcript_file_quiet(project_dir, written[i].file_name, prior),
+            .None => project_restored && remove_written_transcript_quiet(project_dir, written[i]),
         }
     }
 }
 
+/// The folder that holds transcripts, or `None` if it isn't there.
+priv fn existing_transcripts_dir(dir: str) -> Option<str> needs { std.sys.Fs } fails { zonda.doc.DocError } {
+    let .Some(assets) = zonda.doc.verify_existing_child_within_root(dir, "assets")? else { return .None }
+    zonda.doc.verify_existing_child_within_root(assets, zonda.doc.TRANSCRIPTS_DIR_NAME)?
+}
+
+/// Removes the file only while it holds exactly what `write` put there. Anything else, even half of
+/// it, could be somebody else's and stays. Writing goes through a temporary file, so half a file of
+/// our own needs a name too long for that and a failed write; the next write of it replaces it.
+priv fn remove_written_transcript_quiet(dir: str, write: TranscriptWrite) -> bool needs { std.sys.Fs } {
+    let ours = unchanged_transcript_file(dir, write) ?? return false
+    let .Some(path) = ours else { return false }
+    let res = try std.sys.Fs.remove(path)
+    res.is_ok()
+}
+
+/// Where the file is, if it is still a file of its own with the bytes that `write` put there.
+priv fn unchanged_transcript_file(dir: str, write: TranscriptWrite) -> Option<str> needs { std.sys.Fs } fails { zonda.doc.DocError } {
+    let .Some(transcripts) = existing_transcripts_dir(dir)? else { return .None }
+    let path = std.path.join(transcripts, write.file_name)
+    let stat = try std.sys.Fs.stat(path)
+    let json = write.doc.to_json_pretty()?
+    // The size comes first: a file that grew isn't read.
+    if !(stat is .Ok(st) && st.kind is .File && st.len == json.len()) { return .None }
+    let found = zonda.doc.read_bounded_file(path, zonda.doc.ParseLimits { max_bytes: json.len() })?
+    if found.view_of() == std.bytes.of_str(json) { .Some(path) } else { .None }
+}
+
 priv fn restore_transcript_file_quiet(dir: str, file_name: str, bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
     let res = try {
-        let .Some(assets) = zonda.doc.verify_existing_child_within_root(dir, "assets")? else { return false }
-        let .Some(transcripts) = zonda.doc.verify_existing_child_within_root(
-            assets,
-            zonda.doc.TRANSCRIPTS_DIR_NAME,
-        )? else { return false }
+        let .Some(transcripts) = existing_transcripts_dir(dir)? else { return false }
         let _ = zonda.doc.write_atomic(transcripts, file_name, bytes.view_of())?
     }
     res.is_ok()
