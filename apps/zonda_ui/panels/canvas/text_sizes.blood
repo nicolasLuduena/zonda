@@ -16,7 +16,15 @@ pub struct TextSizes {
     priv shown: Option<MeasuredPage> = .None
     /// By the layer: only a text that changed is measured again.
     priv natural: Map<str, NaturalSize> = Map.new()
+    /// How wide a word is at `WORD_PT`, in regular and in bold. Letters grow evenly with their size, so
+    /// another size of a long text needs nothing measured.
+    priv regular: Map<str, f32> = Map.new()
+    priv bold: Map<str, f32> = Map.new()
 }
+
+priv const WORD_PT: f32 = 100.0
+/// More words than this are forgotten, all at once.
+priv const MOST_WORDS: u64 = 50_000
 
 /// Nothing measured yet.
 pub fn TextSizes.new() -> TextSizes { TextSizes {} }
@@ -33,7 +41,9 @@ pub fn State.learn_sizes(mut s: State, desk: zonda_ui.Desk, sh: ui.Window) needs
         if !(s.sizes.own is .Some(known) && known.for_ == for_) {
             if !can_measure(sh) { return }
             let was = std.mem.replace(mut s.sizes.natural, Map.new())
-            let texts = measure_page(m.project, active.composition_id, page, was, mut s.sizes.natural, sh)
+            let now: Map<str, NaturalSize> = Map.new()
+            let texts = measure_page(m.project, active.composition_id, page, was, mut now, mut s.sizes.regular, mut s.sizes.bold, sh)
+            s.sizes.natural = move now
             s.sizes.own = .Some(MeasuredPage { for_, texts })
         }
     }
@@ -46,21 +56,21 @@ pub fn State.learn_sizes(mut s: State, desk: zonda_ui.Desk, sh: ui.Window) needs
     if s.sizes.shown is .Some(known) && known.for_ == for_ || !can_measure(sh) { return }
     // The sizes of the project's own texts stay, for the next preview.
     let others: Map<str, NaturalSize> = Map.new()
-    let texts = measure_page(p.project, resolved.id, page, s.sizes.natural, mut others, sh)
+    let texts = measure_page(p.project, resolved.id, page, s.sizes.natural, mut others, mut s.sizes.regular, mut s.sizes.bold, sh)
     s.sizes.shown = .Some(MeasuredPage { for_, texts })
 }
 
 priv fn can_measure(sh: ui.Window) -> bool needs { ui.WindowHost } { sh.measure_text("M", 16.0, ui.FACE_REGULAR, "") > 0.0 }
 
 /// `known`: sizes from before. `now` gets those of this page.
-priv fn measure_page(project: zonda.doc.Project, composition_id: str, page: zonda.doc.Page, known: Map<str, NaturalSize>, mut now: Map<str, NaturalSize>, sh: ui.Window) -> Map<str, EvaluatedTextMeasurement> needs { ui.WindowHost } {
+priv fn measure_page(project: zonda.doc.Project, composition_id: str, page: zonda.doc.Page, known: Map<str, NaturalSize>, mut now: Map<str, NaturalSize>, mut regular: Map<str, f32>, mut bold: Map<str, f32>, sh: ui.Window) -> Map<str, EvaluatedTextMeasurement> needs { ui.WindowHost } {
     let texts: Map<str, EvaluatedTextMeasurement> = Map.new()
     let bindings = bindings_by_layer(project, .Some(composition_id.clone()), page.id)
     for layer in page.layers {
         if !(layer.content is .Text { .. }) { continue }
         let bound = bindings.get(layer.id) ?? []
         let .Some(text) = resolve_text_layer_with_bindings(project, bound.view_of(), layer) else { continue }
-        let size: Option<[f32; 2]> = if known.get_view(layer.id) is .Some(k) && k.text == text.text && k.style == text.style { .Some(k.size) } else { size_of(text, sh) }
+        let size: Option<[f32; 2]> = if known.get_view(layer.id) is .Some(k) && takes_as_much(k, text) { .Some(k.size) } else if text.style.font_weight >= 600u16 { size_of(text, mut bold, ui.FACE_BOLD, sh) } else { size_of(text, mut regular, ui.FACE_REGULAR, sh) }
         let .Some(natural) = size else { continue }
         if evaluate_sized(text, natural, page, layer.id, layer.transform, .None) is .Some(one) { texts.insert(layer.id.clone(), one) }
         now.insert(layer.id.clone(), NaturalSize { text: text.text.clone(), style: text.style.clone(), size: natural })
@@ -68,19 +78,24 @@ priv fn measure_page(project: zonda.doc.Project, composition_id: str, page: zond
     texts
 }
 
+/// Another color or another side to start from takes the same room.
+priv fn takes_as_much(k: NaturalSize, text: ResolvedTextLayer) -> bool {
+    k.text == text.text && zonda.doc.TextStyle { color: text.style.color, alignment: text.style.alignment, ..k.style.clone() } == text.style
+}
+
 /// Each word is measured once, however often it comes.
-priv fn size_of(text: ResolvedTextLayer, sh: ui.Window) -> Option<[f32; 2]> needs { ui.WindowHost } {
+priv fn size_of(text: ResolvedTextLayer, mut words: Map<str, f32>, face: u8, sh: ui.Window) -> Option<[f32; 2]> needs { ui.WindowHost } {
+    if words.len() > MOST_WORDS { words.clear() }
     let style = text.style
-    let face = if style.font_weight >= 600u16 { ui.FACE_BOLD } else { ui.FACE_REGULAR }
-    let words: Map<str, f32> = Map.new()
+    let by = style.font_size / WORD_PT
     measure_text_wrapped(text.text, style, { span =>
         let known = words.get(span) ?? -1.0f32
         if known < 0.0 {
-            known = sh.measure_text(span, style.font_size, face, "")
-            if !std.f32.is_finite(known) || known <= 0.0 { known = measure_span_fallback(span, style.font_size, style.font_weight) }
+            known = sh.measure_text(span, WORD_PT, face, "")
+            if !std.f32.is_finite(known) || known <= 0.0 { known = measure_span_fallback(span, WORD_PT, style.font_weight) }
             words.insert("$span", known)
         }
-        known
+        known * by
     })
 }
 
