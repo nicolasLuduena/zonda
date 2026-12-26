@@ -148,7 +148,7 @@ struct SecretRefreshJob {
 }
 enum Done {
     Resolved { who: u64, path: str },
-    Answered { who: u64, reply: Reply, refreshes_secrets: bool = false, eager_secrets: Vec<str> = [] },
+    Answered { who: u64, reply: Reply, refreshes_secrets: bool = false, eager_secrets: Vec<str> = [], changes_preferences: bool = false },
     Secrets { gen: u64, outcome: zonda.redact.SecretLoadOutcome },
     Media_planned { who: u64, plan: MediaPlan },
     Job_progress { number: u64, value: f32 },
@@ -266,6 +266,11 @@ struct Front {
     /// The projects whose files are listened to, and those whose media may be other ones since the last round.
     live_projects: Vec<str> = [],
     live_looks: Vec<str> = [],
+    /// Whether files are listened to at all, and whether they were not until this round.
+    live_reload: bool = true,
+    live_resumes: bool = false,
+    app_cache: Option<CacheRoot> = .None,
+    models: Option<CacheRoot> = .None,
     now: http.Now,
     stopping: bool,
 }
@@ -537,6 +542,8 @@ fn Front.facts(f: Front) -> Facts {
         guard: f.guard.clone(),
         projects_dir: f.projects_dir.clone(),
         ws_subscribers: ws_subscribed_projects(f.feeds),
+        app_cache: f.app_cache.clone(),
+        models: f.models.clone(),
     }
 }
 
@@ -554,7 +561,7 @@ fn Front.dispatch(mut f: Front, i: u64, move request: Request) needs { std.sys.N
             if group == "local_media_jobs" || group == "generate" || group == "mask_jobs" || group == "voice" { f.ask_media_jobs(i, move request); return }
             if group == "mcp" { f.ask_tool(i, move request); return }
             if group == "edits" || group == "render" || group == "media" || group == "transcripts" || group == "styles"
-                || (group == "skills" && request.path == "/v1/skills/toggle") {
+                || (group == "skills" && request.path == "/v1/skills/toggle") || request.path == CLEAR_CACHE_PATH {
                 f.edit(i, move request)
                 return
             }
@@ -593,9 +600,11 @@ fn Front.finished(
     mut f: Front,
     move done: Done,
     cancel: std.sync.Shared<std.sync.Atomic<u8>>,
-) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
     match move done {
-        .Answered { who, reply, refreshes_secrets, eager_secrets } => {
+        .Answered { who, reply, refreshes_secrets, eager_secrets, changes_preferences } => {
+            // Which of two changes was the last is known only to the file.
+            if changes_preferences { f.follow_preferences() }
             if refreshes_secrets {
                 if !eager_secrets.is_empty() {
                     f.secret_cache.remember_active(eager_secrets)
@@ -644,7 +653,8 @@ fn Front.finished(
         .ExportFinished { project_dir, job_id, outcome } => {
             f.export_finished(project_dir, job_id, move outcome, cancel)
         }
-        .Files { project, found } => f.files_found(project, move found),
+        // What was found before the user turned it off is found again once it is on.
+        .Files { project, found } => if f.live_reload { f.files_found(project, move found) },
         .Tools_changed => for project in ws_subscribed_projects(f.feeds) { f.show_event(project, plugins_changed_event(project)) },
         .Told { project, event } => f.show_event(project, event),
         .ChatEvent { project, event } => f.show_event(project, event),

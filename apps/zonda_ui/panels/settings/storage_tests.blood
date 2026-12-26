@@ -1,0 +1,228 @@
+/// Media & Storage in the settings: what it shows of the daemon's answers, and what it asks for.
+namespace zonda_ui.panels.settings
+
+const SAID: str = "{\"default_projects_dir\":\"/home/somebody/Films\",\"projects_dir\":\"/home/somebody/Films\",\"smart_media_policy\":\"always_link\",\"smart_media_copy_threshold_mb\":250,\"live_reload_enabled\":false}"
+const USED: str = "{\"temporary_bytes\":1572864,\"regenerable_bytes\":524288,\"model_bytes\":3221225472,\"is_partial\":false}"
+
+/// The section with everything in it, for whoever looks at how it is drawn.
+pub fn storage_states() -> Vec<State> {
+    let used = StorageUse { temporary_bytes: 900_000, regenerable_bytes: 5_000_000, model_bytes: 3_000_000_000, is_partial: true }
+    let kept = Preferences { default_projects_dir: .Some("/home/somebody/Films"), projects_dir: .Some("/home/somebody/Films"), smart_media_policy: "always_link", live_reload_enabled: false }
+    let full = Storage { preferences: kept, is_known: true, used: .Some(used) }
+    let busy = full.clone()
+    busy.is_clearing = true
+    let all = [State {}, State { storage: busy }]
+    for (at, is_bad) in [(AT_USE, false), (AT_USE, true), (AT_FOLDER, true), (AT_COPY, true), (AT_LIVE, true)] { all.push(State { storage: full.clone(), said: .Some(Said { at: at.clone(), is_bad, text: "It went like this." }) }) }
+    all
+}
+
+/// The section, with nothing answered yet.
+fn at_storage(has_project: bool, tag: str = "en", w: f32 = 1440.0, h: f32 = 900.0) -> Bench fails { zonda.i18n.Error, zonda.doc.DocError } {
+    let b = Bench.open(has_project, tag, w, h)?
+    b.s.app.errands.clear()
+    b.s.app.show(.Settings(.Storage))
+    b.rest()
+    b
+}
+
+fn Bench.answer(mut b: Bench, tag: str, move result: Result<str, str>) { b.s.app.tell(.Some(.Settings), .Answer { tag: tag.clone(), result: move result }); b.rest() }
+
+/// What was asked of the daemon since the last time: the method, the route and the body. The list of the services is
+/// left out: the settings ask for it whatever section they open at.
+fn Bench.asked(mut b: Bench) -> Vec<(str, str, str)> {
+    let all: Vec<(str, str, str)> = []
+    for e in b.s.app.errands {
+        if e.from != .Settings { continue }
+        match e.ask {
+            .Call { route: "/v1/services", .. } => {}
+            .Call { route, body, .. } => all.push((if body is .None { "GET" } else { "POST" }, route.clone(), body.clone() ?? ""))
+            .Patch { route, body, .. } => all.push(("PATCH", route.clone(), body.clone()))
+            .PickFolder { .. } => all.push(("PICK", "", ""))
+            _ => {}
+        }
+    }
+    b.s.app.errands.clear()
+    all
+}
+
+fn Bench.is_off(mut b: Bench, key: str) -> bool { b.s.tree().find(key) is .Some(e) && e.disabled }
+
+test "the section asks for what it shows, about the open project if there is one" {
+    let b = at_storage(false)?
+    assert b.asked() == [("GET", "/v1/settings/preferences", ""), ("GET", "/v1/settings/storage", "")]
+    let b = at_storage(true)?
+    let dir = b.s.app.desk.project_dir() ?? ""
+    assert dir != "" && b.asked() == [("GET", "/v1/settings/preferences", ""), ("GET", "/v1/settings/storage?project_dir=${zonda.client.percent_encode_query_value(dir)}", "")]
+    assert b.is_off("btn-settings-clear-cache") && b.is_off("btn-settings-projects-folder-reset") && !b.has("settings-storage-meter")
+
+    b.answer(TAG_PREFERENCES, .Ok(SAID))
+    b.answer(TAG_STORAGE, .Ok(USED))
+    assert b.label("settings-storage-folder-path") == "/home/somebody/Films" && !b.is_off("btn-settings-projects-folder-reset")
+    assert b.s.get("settings-media-copy-always_link")?.selected && !b.s.get("settings-media-copy-always_copy")?.selected
+    assert b.label("settings-media-copy-copy_under_threshold") == "Copy under 250 MB"
+    assert !b.s.get("settings-live-reload-switch")?.checked && !b.is_off("btn-settings-clear-cache")
+    assert b.label("settings-storage-meter") == "3.0 GB in all"
+    for (kind, size) in [("temporary", "1.5 MB"), ("regenerable", "512.0 KB"), ("models", "3.0 GB")] { assert b.s.get("settings-storage-$kind")?.description == .Some(size.clone()) && b.has("settings-storage-part-$kind") }
+    // Another section, and back: it is asked again, and what is known stays until then.
+    b.s.app.show(.Settings(.Look))
+    b.rest()
+    assert b.asked().is_empty()
+    b.s.app.show(.Settings(.Storage))
+    b.rest()
+    assert b.asked().len() == 2 && b.has("settings-storage-meter")
+    b.key("Escape")?
+    assert b.s.app.panels.settings == State { services: ServicesState { now: b.s.app.panels.settings.services.now } }
+}
+
+test "each setting asks for its own change, one at a time, and shows what was answered" {
+    let b = at_storage(false)?
+    b.answer(TAG_PREFERENCES, .Ok(SAID))
+    let _ = b.asked()
+    b.press("settings-media-copy-always_copy")?
+    assert b.asked() == [("PATCH", "/v1/settings/preferences", "{\"smart_media_policy\":\"always_copy\"}")]
+    // Not before the daemon has it, and nothing else meanwhile.
+    assert b.s.get("settings-media-copy-always_link")?.selected
+    b.press("settings-live-reload-switch")?
+    assert b.asked().is_empty()
+    b.answer(TAG_CHANGE, .Ok(SAID.replace("always_link", "always_copy")))
+    assert b.s.get("settings-media-copy-always_copy")?.selected
+
+    b.press("settings-live-reload-switch")?
+    assert b.asked() == [("PATCH", "/v1/settings/preferences", "{\"live_reload_enabled\":true}")]
+    b.answer(TAG_CHANGE, .Err("preferences.json can't be written: disk full"))
+    assert !b.s.get("settings-live-reload-switch")?.checked && b.has("settings-storage-live-said") && !b.s.tree().json().contains("disk full")
+
+    b.press("btn-settings-projects-folder-change")?
+    assert b.asked() == [("PICK", "", "")] && !b.has("settings-storage-live-said")
+    b.s.app.tell(.Some(.Settings), .Picked { tag: TAG_FOLDER, paths: [] })
+    b.rest()
+    assert b.asked().is_empty()
+    b.s.app.tell(.Some(.Settings), .Picked { tag: TAG_FOLDER, paths: ["/data/My \"films\""] })
+    b.rest()
+    assert b.asked() == [("PATCH", "/v1/settings/preferences", "{\"default_projects_dir\":\"/data/My \\\"films\\\"\"}")]
+    b.answer(TAG_CHANGE, .Err("not a folder"))
+    assert b.has("settings-storage-folder-said") && b.label("settings-storage-folder-path") == "/home/somebody/Films"
+    b.press("btn-settings-projects-folder-reset")?
+    assert b.asked() == [("PATCH", "/v1/settings/preferences", "{\"default_projects_dir\":null}")]
+    b.answer(TAG_CHANGE, .Ok("{\"default_projects_dir\":null,\"projects_dir\":\"/home/somebody/ZondaProjects\"}"))
+    assert b.label("settings-storage-folder-path") == "/home/somebody/ZondaProjects" && b.is_off("btn-settings-projects-folder-reset") && !b.has("settings-storage-folder-said")
+}
+
+test "Clear Cache says what it freed and shows what is left, in both languages" {
+    for (tag, freed, none) in [("en", "2.0 MB freed.", "There was nothing to clear."), ("es", "Se liberaron 2,0 MB.", "No había nada que vaciar.")] {
+        let b = at_storage(true, tag)?
+        b.answer(TAG_STORAGE, .Ok(USED))
+        let _ = b.asked()
+        b.press("btn-settings-clear-cache")?
+        let dir = b.s.app.desk.project_dir() ?? ""
+        assert b.asked() == [("POST", "/v1/settings/storage/clear-cache", "{\"project_dir\":${zonda_ui.json_text(dir)}}")]
+        assert b.is_off("btn-settings-clear-cache")
+        let after = "\"storage\":{\"temporary_bytes\":0,\"regenerable_bytes\":0,\"model_bytes\":3221225472,\"is_partial\":false}}"
+        b.answer(TAG_CLEAR, .Ok("{\"freed_bytes\":2097152,$after"))
+        assert b.label("settings-storage-use-said-message") == freed && b.is_off("btn-settings-clear-cache")
+        assert !b.has("settings-storage-part-temporary") && b.has("settings-storage-part-models")
+        b.answer(TAG_CLEAR, .Ok("{\"freed_bytes\":0,$after"))
+        assert b.label("settings-storage-use-said-message") == none
+
+        // What went wrong, without the daemon's words.
+        b.answer(TAG_STORAGE, .Ok(USED))
+        let said: Vec<str> = []
+        for why in ["HTTP 409: the cache is in use: the project has a chat turn in progress", "disk full"] {
+            b.press("btn-settings-clear-cache")?
+            b.answer(TAG_CLEAR, .Err(why.clone()))
+            let words = b.label("settings-storage-use-said-message")
+            assert words != "" && !words.contains("409") && !words.contains("disk full") && !said.contains(words) && !b.is_off("btn-settings-clear-cache")
+            said.push(words)
+        }
+    }
+    let b = at_storage(false)?
+    b.answer(TAG_STORAGE, .Ok(USED))
+    let _ = b.asked()
+    b.press("btn-settings-clear-cache")?
+    assert b.asked() == [("POST", "/v1/settings/storage/clear-cache", "{}")]
+}
+
+test "without the daemon nothing can be changed, and answers that make no sense are said" {
+    let b = at_storage(false)?
+    b.answer(TAG_PREFERENCES, .Err("HTTP 409: preferences.json is not as Zonda writes it"))
+    assert b.has("settings-storage-folder-said") && b.s.get("settings-live-reload-switch")?.checked
+    b.answer(TAG_STORAGE, .Ok("{}"))
+    assert b.has("settings-storage-use-said") && !b.has("settings-storage-meter")
+    b.s.app.take_in(.Disconnected { reason: "gone" })
+    b.rest()
+    let _ = b.asked()
+    assert b.has("settings-storage-offline") && b.is_off("settings-live-reload-switch") && b.is_off("btn-settings-projects-folder-change") && b.is_off("btn-settings-clear-cache")
+    b.s.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: zonda_ui.panels.connect.a_picture(false)? })
+    b.rest()
+    assert b.asked().len() == 2 && !b.has("settings-storage-offline")
+}
+
+test "the filled section fits in both sizes of the window and in both languages" {
+    for tag in ["en", "es"] {
+        for (w, h) in [(1440.0f32, 900.0f32), (860.0f32, 560.0f32)] {
+            let b = at_storage(true, tag, w, h)?
+            let long = "/home/somebody/${"a-long-name/".repeat(20)}films"
+            for state in storage_states() {
+                b.s.app.panels.settings = state.clone()
+                b.s.app.panels.settings.storage.preferences.projects_dir = .Some(long.clone())
+                b.rest()
+                let tree = b.s.tree()
+                assert tree.warnings == []
+                let place = b.s.get("settings-content")?.rect
+                for e in tree.elements {
+                    let name = e.name ?? ""
+                    if !(name.starts_with("settings-storage") || name.starts_with("settings-media-copy") || name.starts_with("settings-projects") || name.starts_with("settings-live") || name.starts_with("settings-disk") || name.starts_with("btn-settings-projects") || name.starts_with("btn-settings-clear")) { continue }
+                    assert e.rect[0] >= place[0] - 0.5 && e.rect[0] + e.rect[2] <= place[0] + place[2] + 0.5
+                }
+                // The choices are whole words, also in the longer language.
+                for key in ["settings-media-copy-always", "settings-media-copy-never", "settings-storage-clear"] {
+                    if state.storage.is_clearing && key == "settings-storage-clear" { continue }
+                    assert tree.elements.any(|e| e.text == .Some(b.s.app.desk.say(key)))
+                }
+            }
+        }
+    }
+}
+
+test "sizes are said in the unit that suits them" {
+    let b = Bench.open(false)?
+    for (bytes, words) in [(0u64, "0 B"), (1023, "1023 B"), (1024, "1.0 KB"), (1_048_575, "1023.9 KB"), (1_048_576, "1.0 MB"), (1_610_612_736, "1.5 GB")] { assert size_said(b.s.app.desk, bytes) == words }
+}
+
+test "new projects go where the settings say they do: the folder that somebody chose, or else the daemon's own" {
+    assert chosen_projects_folder(SAID) == .Some("/home/somebody/Films")
+    let own = "{\"default_projects_dir\":null,\"projects_dir\":\"/x\"}"
+    assert chosen_projects_folder(own) == .Some("/x")
+    let b = at_storage(false)?
+    b.answer(TAG_PREFERENCES, .Ok(own))
+    assert b.label("settings-storage-folder-path") == "/x"
+    for body in ["{\"default_projects_dir\":null,\"projects_dir\":null}", "", "[]", "{\"error\":\"not found\"}"] { assert chosen_projects_folder(body) is .None }
+}
+
+test "nothing can be changed before the daemon has said what it goes by, and an answer from before a change is not taken in" {
+    let b = at_storage(false)?
+    let _ = b.asked()
+    for key in ["settings-live-reload-switch", "btn-settings-projects-folder-change", "btn-settings-projects-folder-reset", "settings-media-copy-always_copy"] { assert b.is_off(key) }
+    b.s.app.tell(.Some(.Settings), .Picked { tag: TAG_FOLDER, paths: ["/early"] })
+    b.rest()
+    assert b.asked().is_empty()
+    b.answer(TAG_PREFERENCES, .Ok(SAID))
+    for key in ["settings-live-reload-switch", "btn-settings-projects-folder-change", "btn-settings-projects-folder-reset", "settings-media-copy-always_copy"] { assert !b.is_off(key) }
+
+    // Asked again on the way back, and changed before that is answered.
+    b.s.app.show(.Settings(.Look))
+    b.s.app.show(.Settings(.Storage))
+    b.rest()
+    let _ = b.asked()
+    b.press("settings-live-reload-switch")?
+    assert b.asked().len() == 1
+    b.answer(TAG_CHANGE, .Ok(SAID.replace("\"live_reload_enabled\":false", "\"live_reload_enabled\":true")))
+    b.answer(TAG_PREFERENCES, .Ok(SAID))
+    assert b.s.get("settings-live-reload-switch")?.checked
+    // The next time it is asked, it is.
+    b.s.app.show(.Settings(.Look))
+    b.s.app.show(.Settings(.Storage))
+    b.rest()
+    b.answer(TAG_PREFERENCES, .Ok(SAID))
+    assert !b.s.get("settings-live-reload-switch")?.checked
+}

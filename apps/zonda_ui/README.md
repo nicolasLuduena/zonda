@@ -101,6 +101,8 @@ Good to know:
 
 Light or dark, the panes' widths and the volume are in `<config dir>/window.json` (`window_settings.blood`). The shell writes it after a change, never while a splitter or the volume is held; a window always starts with its sound on; `--look` wins and isn't written. A missing or broken file gives the default. The drafts of copy docs have their own journal.
 
+What holds for all projects and not for the window (where new ones go, when media is copied, whether files are followed) is the daemon's: `preferences.json`, read and changed over `/v1/settings/preferences` (`panels/settings/storage.blood`).
+
 ### Which AI answers
 
 One AI answers for the whole window. `panels/connect` finds, connects and changes it, and everybody reads it in `desk.ai`. The panels tell each other about it with `out.ask(.Ai(wish))` and `.Ai(wish)` in `hear`; `Wish` says who sends what. What a person asks for while nobody can answer waits in `panels/chat/waiting.blood`, by project, and goes out as soon as somebody can. A call about an agent can take minutes: call it off with `out.ask(.CancelCall { tag })`, which also ends it at the daemon.
