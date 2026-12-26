@@ -4,12 +4,15 @@
 /// file is another one.
 namespace zonda_ui
 
-/// What the thread is asked for. Every job is answered by any number of pictures and then one `.Done`.
+/// What the thread is asked for. Every job is answered by any number of pictures and then one `.Done`, but
+/// `.Opened` by nothing.
 enum PictureJob {
     /// The pictures of all outputs of this state of the project. A newer one makes the older pointless.
     /// `there` are those that the window has, for it gives them back when the project is closed.
     Outputs { project_dir: str, project_json: str, there: Set<str> }
     File { project_dir: str, wish: FileWish }
+    /// This project is open from now on, or none when it is empty. Nothing more is made for another one.
+    Opened { project_dir: str }
 }
 
 /// A file whose picture is needed. `family` is a font's name for itself. `stamp` changes with what is in it.
@@ -113,7 +116,7 @@ fn Pictures.is_waiting(p: Pictures) -> bool { p.unanswered > 0 }
 /// Between two frames: asks for what is in sight and not there yet, and takes in what is ready. Without a
 /// window it waits for all of it. Says whether the window has to be drawn anew.
 fn Shell.pump_pictures(mut s: Shell, jobs: std.sync.Channel<PictureJob>, answers: std.sync.Channel<PictureAnswer>, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
-    let changed = s.forget_other_project(mut sh)
+    let changed = s.forget_other_project(jobs, mut sh)
     changed = s.forget_gone_outputs(mut sh) || changed
     s.ask_pictures(jobs)
     let taken: u64 = 0
@@ -129,10 +132,11 @@ fn Shell.pump_pictures(mut s: Shell, jobs: std.sync.Channel<PictureJob>, answers
     changed
 }
 
-priv fn Shell.forget_other_project(mut s: Shell, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
+priv fn Shell.forget_other_project(mut s: Shell, jobs: std.sync.Channel<PictureJob>, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
     let dir = s.desk.project_dir() ?? ""
     if dir == s.pictures.project_dir { return false }
     s.release_pictures(mut sh)
+    let _ = jobs.send(PictureJob.Opened { project_dir: dir.clone() })
     s.pictures.project_dir = dir
     s.pictures.outputs_of = .None
     s.pictures.cleared_for = .None
@@ -237,42 +241,66 @@ priv fn Shell.drop_oldest_file(mut s: Shell, mut sh: ui.Window) needs { ui.Windo
 
 // ---- The thread that makes them
 
+/// The jobs that the thread has taken in and not done yet.
+struct Inbox {
+    queue: Vec<PictureJob> = []
+    /// How often another project was opened, or the open one closed.
+    leaves: u64 = 0
+    /// False: there will be no more jobs.
+    open: bool = true
+}
+
 /// Runs until `jobs` is closed.
 fn work_pictures(jobs: std.sync.Channel<PictureJob>, answers: std.sync.Channel<PictureAnswer>, paths: zonda.client.DaemonPaths)
     needs { std.sys.Fs, std.sys.Stdio, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, mix.MixFfi, std.Unsafe } {
     let w = Previewer { paths: paths.clone(), url: .None, renderer: render.SceneRenderer.new() }
     let made = MadeOutputs {}
-    let queue: Vec<PictureJob> = []
-    let open = true
-    while open {
-        if queue.is_empty() {
+    let inbox = Inbox {}
+    // The long sound that had to wait for something else, and how far it was read.
+    let begun = ""
+    let heard = zonda_ui.panels.timeline.Heard {}
+    while inbox.open {
+        if inbox.queue.is_empty() {
             let got = jobs.recv_timeout(PICTURES_REST_NS)
             if got is .Err(.Closed) { break }
-            if move got is .Ok(job) { queue.push(move job) } else {
+            if move got is .Ok(job) { inbox.put(move job, answers) } else {
                 w.leave_gpu()
                 let .Ok(job) = try jobs.recv() else { break }
-                queue.push(move job)
+                inbox.put(move job, answers)
             }
         }
-        open = take_jobs(jobs, mut queue, answers)
-        let .Some(job) = queue.try_remove(most_urgent(queue)) else { continue }
-        match job {
-            .Outputs { project_dir, project_json, there } => {
-                if made.project_dir != project_dir { made = MadeOutputs { project_dir: project_dir.clone() } }
-                let parsed = try zonda.doc.Project.from_json_str(project_json)
-                if move parsed is .Ok(project) {
-                    made.keep_only(there)
-                    for id in zonda.doc.sorted_keys(project.deliverables) {
-                        // A newer state of the project makes the rest of this one pointless.
-                        open = take_jobs(jobs, mut queue, answers)
-                        if !open || queue.any(|j| j is .Outputs { .. }) { break }
-                        let .Some(picture) = made.renew(mut w, project, id) else { continue }
-                        let _ = answers.send(PictureAnswer.Output { project_dir: project_dir.clone(), id: id.clone(), picture: move picture })
+        inbox.take(jobs, answers)
+        if inbox.queue.is_empty() { continue }
+        let .Some(job) = inbox.queue.try_remove(most_urgent(inbox.queue, begun)) else { continue }
+        let leaves = inbox.leaves
+        if job.sound() is .Some(sound) && job is .File { project_dir, wish } {
+            let look = loudness_of(project_dir, wish, mut heard) { last =>
+                inbox.take(jobs, answers)
+                !inbox.open || inbox.leaves != leaves || !last && inbox.queue.any(|j| j.sound() is .None)
+            }
+            if move look is .Some(one) { let _ = answers.send(PictureAnswer.File { project_dir: project_dir.clone(), id: wish.media.id.clone(), stamp: wish.stamp.clone(), look: move one }) }
+            else if inbox.open && inbox.leaves == leaves { begun = sound; inbox.queue.push(move job); continue }
+            begun = ""
+        } else {
+            match job {
+                .Outputs { project_dir, project_json, there } => {
+                    if made.project_dir != project_dir { made = MadeOutputs { project_dir: project_dir.clone() } }
+                    let parsed = try zonda.doc.Project.from_json_str(project_json)
+                    if move parsed is .Ok(project) {
+                        made.keep_only(there)
+                        for id in zonda.doc.sorted_keys(project.deliverables) {
+                            // A newer state of the project makes the rest of this one pointless.
+                            inbox.take(jobs, answers)
+                            if !inbox.open || inbox.leaves != leaves || inbox.queue.any(|j| j is .Outputs { .. }) { break }
+                            let .Some(picture) = made.renew(mut w, project, id) else { continue }
+                            let _ = answers.send(PictureAnswer.Output { project_dir: project_dir.clone(), id: id.clone(), picture: move picture })
+                        }
                     }
                 }
-            }
-            .File { project_dir, wish } => {
-                let _ = answers.send(PictureAnswer.File { project_dir: project_dir.clone(), id: wish.media.id.clone(), stamp: wish.stamp.clone(), look: look_of_file(mut w, project_dir, wish, jobs) })
+                .File { project_dir, wish } => {
+                    let _ = answers.send(PictureAnswer.File { project_dir: project_dir.clone(), id: wish.media.id.clone(), stamp: wish.stamp.clone(), look: look_of_file(mut w, project_dir, wish, jobs) })
+                }
+                .Opened { .. } => {}
             }
         }
         if answers.send(PictureAnswer.Done) is .Err(_) { break }
@@ -281,28 +309,46 @@ fn work_pictures(jobs: std.sync.Channel<PictureJob>, answers: std.sync.Channel<P
     w.renderer.close_text_engine()
 }
 
+/// Which sound this job is about, if it is about one.
+priv fn PictureJob.sound(j: PictureJob) -> Option<str> { if j is .File { project_dir, wish } && wish.media.kind == .Audio { .Some("$project_dir\n${wish.media.id}\n${wish.stamp}") } else { .None } }
+
 /// Which job of `queue` is next: the outputs first, then the file that came into sight last. Sounds wait for
-/// all others, as reading a long one takes seconds.
-fn most_urgent(queue: Vec<PictureJob>) -> u64 {
+/// all others, as reading a long one takes seconds. The one that was `begun` goes before the other sounds.
+fn most_urgent(queue: Vec<PictureJob>, begun: str) -> u64 {
     let last = queue.len() - 1
     if queue.find_index(|j| j is .Outputs { .. }) is .Some(outputs) { return outputs }
-    for back in 0..queue.len() { if queue[last - back] is .File { wish, .. } && wish.media.kind != .Audio { return last - back } }
+    for back in 0..queue.len() { if queue[last - back].sound() is .None { return last - back } }
+    if begun != "" && queue.find_index(|j| j.sound() == .Some(begun.clone())) is .Some(at) { return at }
     last
 }
 
-/// Takes in all jobs that wait. Of those for the outputs only the last one stays. False: there will be no more.
-priv fn take_jobs(jobs: std.sync.Channel<PictureJob>, mut queue: Vec<PictureJob>, answers: std.sync.Channel<PictureAnswer>) -> bool {
+/// Takes in all jobs that wait.
+priv fn Inbox.take(mut i: Inbox, jobs: std.sync.Channel<PictureJob>, answers: std.sync.Channel<PictureAnswer>) {
     loop {
         let got = jobs.try_recv()
-        if got is .Err(.Closed) { return false }
-        let .Ok(job) = move got else { return true }
-        if job is .Outputs { .. } && queue.find_index(|j| j is .Outputs { .. }) is .Some(at) {
-            let _ = queue.try_remove(at)
-            let _ = answers.send(PictureAnswer.Done)
-        }
-        queue.push(move job)
+        if got is .Err(.Closed) { i.open = false; return }
+        let .Ok(job) = move got else { return }
+        i.put(move job, answers)
     }
 }
+
+/// Of the jobs for the outputs only the last one stays, and none of a project that isn't open any more.
+priv fn Inbox.put(mut i: Inbox, move job: PictureJob, answers: std.sync.Channel<PictureAnswer>) {
+    if job is .Opened { project_dir } {
+        i.leaves += 1
+        for old in move std.mem.replace(mut i.queue, []) {
+            if old.project_dir() == project_dir { i.queue.push(move old) } else { let _ = answers.send(PictureAnswer.Done) }
+        }
+        return
+    }
+    if job is .Outputs { .. } && i.queue.find_index(|j| j is .Outputs { .. }) is .Some(at) {
+        let _ = i.queue.try_remove(at)
+        let _ = answers.send(PictureAnswer.Done)
+    }
+    i.queue.push(move job)
+}
+
+priv fn PictureJob.project_dir(j: PictureJob) -> str { match j { .Outputs { project_dir, .. } | .File { project_dir, .. } | .Opened { project_dir } => project_dir.clone() } }
 
 /// What the last pictures of the outputs were made of.
 priv struct MadeOutputs { project_dir: str = "", of: Map<str, str> = Map.new() }
@@ -381,15 +427,20 @@ fn look_of_file(mut w: Previewer, project_dir: str, wish: FileWish, jobs: std.sy
             let zonda_ui.panels.timeline.CachedFilmstrip { width, height, rgba, .. } = move one
             .Film { picture: for_tile(zonda.picture.RgbaImageBuffer { width, height, pixels: move rgba }), sound }
         }
-        .Audio => {
-            let length = wish.media.duration ?? zonda.time.ZERO
-            let wave = try zonda_ui.panels.timeline.load_or_generate_waveform_peaks_for_media(project_dir, wish.media, zonda.time.ZERO, length, LOUDNESS_BARS) { jobs.is_closed() }
-            if move wave is .Ok(one) { return .Loudness(one.peaks.clone()) }
-            let heard = try mix.probe_audio(zonda.doc.resolve_smart_media_path(project_dir, wish.media) ?? "")
-            if heard is .Ok(_) { .Nothing { sound: .None } } else { .Unreadable }
-        }
+        .Audio => loudness_of(project_dir, wish, mut zonda_ui.panels.timeline.Heard {}) { _last => jobs.is_closed() } ?? .Nothing { sound: .None }
         .Font => if font_sample(mut w, project_dir, wish) is .Some(sample) { .Still(for_tile(sample)) } else { .Nothing { sound: .None } }
     }
+}
+
+/// How loud a sound is from start to end. `.None`: `stop` said so before it was read, or before what was heard is
+/// kept in the project. See `load_or_generate_waveform_peaks_for_media`.
+priv fn loudness_of(project_dir: str, wish: FileWish, mut heard: zonda_ui.panels.timeline.Heard, stop: |bool| -> bool) -> Option<FileLook> needs { std.sys.Fs, mix.MixFfi } {
+    let length = wish.media.duration ?? zonda.time.ZERO
+    let wave = try zonda_ui.panels.timeline.load_or_generate_waveform_peaks_for_media(project_dir, wish.media, zonda.time.ZERO, length, LOUDNESS_BARS, mut heard, stop)
+    if wave is .Err(.Stopped) { return .None }
+    if move wave is .Ok(one) { return .Some(.Loudness(one.peaks.clone())) }
+    let there = try mix.probe_audio(zonda.doc.resolve_smart_media_path(project_dir, wish.media) ?? "")
+    .Some(if there is .Ok(_) { .Nothing { sound: .None } } else { .Unreadable })
 }
 
 /// `TooLarge`: more than is decoded for a small picture, which is no fault of the file.

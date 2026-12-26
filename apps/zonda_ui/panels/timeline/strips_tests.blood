@@ -1198,11 +1198,56 @@ test "strips: a sound that is read in parts looks the same as one that is read a
         save_sound(path, 9, 2, 5)?
         let length = zonda.time.Ticks.from_seconds(9)?
         for bins in [7u64, 28, 48] {
-            let whole = peaks_of_source(path, zonda.time.ZERO, length, bins, WAVEFORM_PART_FRAMES) { false }?
-            let parts = peaks_of_source(path, zonda.time.ZERO, length, bins, 70_001) { false }?
+            let whole = peaks_of_source(path, zonda.time.ZERO, length, bins, WAVEFORM_PART_FRAMES, mut Heard {}) { false }?
+            let parts = peaks_of_source(path, zonda.time.ZERO, length, bins, 70_001, mut Heard {}) { false }?
             for i in 0..bins { assert std.f32.abs(whole[i] - parts[i]) <= 0.02f32 }
         }
         // Nobody waits for it any more.
-        assert (try peaks_of_source(path, zonda.time.ZERO, length, 28, 70_001) { true }) is .Err(_)
+        assert (try peaks_of_source(path, zonda.time.ZERO, length, 28, 70_001, mut Heard {}) { true }) is .Err(.Stopped)
+        // Stopped after each part and called again, it goes on where it was, and no part is read twice.
+        let whole = peaks_of_source(path, zonda.time.ZERO, length, 28, 70_001, mut Heard {}) { false }?
+        let heard = Heard {}
+        let (calls, parts) = (0u64, 0u64)
+        loop {
+            calls += 1
+            let first = true
+            let got = try peaks_of_source(path, zonda.time.ZERO, length, 28, 70_001, mut heard) { if first { first = false; parts += 1; false } else { true } }
+            if move got is .Ok(peaks) { assert peaks == whole; break }
+            if calls > 20 { break }
+        }
+        assert calls == 7 && parts == 7
+    }
+}
+
+test "strips: a long sound stops when its project is closed, and writes nothing into it" {
+    provide { frames.FramesFfi, mix.MixFfi, std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda_strip_close")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.Fs.make_dir_all(std.path.join(tmp.path(), "assets"))?
+        let dir = zonda.doc.canonicalize_existing(tmp.path())?
+        save_sound("$dir/assets/hour.wav", 3600, 0, 60)?
+        let length = zonda.time.Ticks.from_seconds(3600)?
+        let sha = "a".repeat(64)
+        let media = zonda.doc.SmartMedia { id: "m", kind: .Audio, storage: .CopiedAsset, asset_path: "assets/hour.wav", sha256: sha.clone(), size_bytes: 28_800_044, width: 0, height: 0, duration: .Some(length) }
+        let jobs = std.sync.Channel.new<TimelineCacheJob>(0)
+        defer std.sync.Channel.release(move jobs)
+        let results = std.sync.Channel.new<TimelineCacheResult>(0)
+        defer std.sync.Channel.release(move results)
+        let failed: Vec<bool> = []
+        scope {
+            let task = fork { cache_worker_work(jobs, results) }
+            for at in [0i64, 1000] {
+                let key = TimelineCacheContentKey { project_dir: dir.clone(), media_id: "m", media_sha256: sha.clone(), kind: .AudioWaveform, source_in: zonda.time.Ticks.new(at), source_duration: length }
+                let _ = jobs.try_send(TimelineCacheJob { key, media: media.clone() })
+            }
+            std.sys.Clock.sleep(std.time.millis(60))
+            let _ = jobs.try_send(opened_job(""))
+            for _ in 0u64..2 { if results.recv_timeout(60_000_000_000) is .Ok(one) { failed.push(one.failed) } }
+            stop_strip_jobs(jobs)
+            std.tasks.Task.join_ok(move task)
+        }
+        assert failed == [true, true]
+        let kept = std.sys.Fs.list("$dir/.zonda/cache/waveforms") ?? []
+        assert kept.is_empty()
     }
 }
