@@ -5,6 +5,7 @@ namespace zonda_ui
 
 pub enum Order {
     Call { route: str, body: Option<str> }
+    Patch { route: str, body: str }
     Edit { transaction: str }
     Undo
     Redo
@@ -161,6 +162,8 @@ struct Worker {
     recent: Vec<Recent> = []
     /// The number that the next project without a name tries.
     untitled: u64 = 1
+    /// Somebody said where projects go when this window was started.
+    has_own_projects_dir: bool = false
     trace_enabled: bool = false
     trace_path: str = ""
     trace_start_ns: u64 = 0u64
@@ -182,6 +185,7 @@ fn work(
     let trace_on = if dev_active is .Some(flag) { zonda_ui.dev.is_active(flag) } else { launch.dev_mode }
     let w = Worker {
         paths: paths.clone(), url: launch.daemon_url.clone()
+        has_own_projects_dir: launch.projects_dir is .Some(_)
         trace_enabled: trace_on, trace_path: trace_path,
         trace_start_ns: launch.trace_start_ns
         trace_secrets: zonda_ui.dev.collect_known_secrets(paths.runtime_dir, paths.config_dir)
@@ -511,13 +515,14 @@ priv fn Worker.finish(mut w: Worker, id: u64, method: str, route: str, move key:
 priv fn order_method(order: Order) -> str {
     match order {
         .Call { body, .. } => if body is .None { "GET" } else { "POST" }
+        .Patch { .. } => "PATCH"
         .Edit { .. } | .Undo | .Redo | .NewProject { .. } | .OpenProject { .. } | .Cancel { .. } => "POST"
     }
 }
 
 priv fn order_route(order: Order) -> str {
     match order {
-        .Call { route, .. } => route.clone()
+        .Call { route, .. } | .Patch { route, .. } => route.clone()
         .Edit { .. } => "/v1/projects/tx"
         .Undo => "/v1/projects/undo"
         .Redo => "/v1/projects/redo"
@@ -544,7 +549,7 @@ priv fn Worker.log_daemon(w: Worker, method: str, route: str, ok: bool, started_
 
 priv fn banner_key(order: Order) -> str {
     match order {
-        .Call { .. } | .Cancel { .. } => ""
+        .Call { .. } | .Patch { .. } | .Cancel { .. } => ""
         .Edit { .. } => "tx-dispatch-failed"
         .Undo => "palette-undo-failed"
         .Redo => "palette-redo-failed"
@@ -557,13 +562,15 @@ priv fn Worker.carry_out(mut w: Worker, r: Request, mut ws: Option<zonda.client.
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { zonda.client.ClientError } {
     match r.order {
         .Call { route, body } => w.the_client()?.call(route, body)?
+        .Patch { route, body } => w.the_client()?.call_method(.Patch, route, .Some(body.clone()))?
         .Edit { transaction } => w.change("/v1/projects/tx", ",\"transaction\":$transaction", false, news, ws is .Some(_))?
         .Undo => w.change("/v1/projects/undo", "", true, news, ws is .Some(_))?
         .Redo => w.change("/v1/projects/redo", "", true, news, ws is .Some(_))?
         .OpenProject { path } => w.switch("/v1/projects/open", open_body(path, w.paths), mut ws, news)?
         .NewProject { name, untitled } => {
-            let called = if name.trim() != "" { "${name.trim()}" } else { w.free_name(untitled) }
-            let body = "{\"name\":${json_text(called)},\"config_dir\":${json_text(w.paths.config_dir)},\"projects_dir\":${json_text(w.paths.projects_dir)}}"
+            let folder = w.projects_folder()
+            let called = if name.trim() != "" { "${name.trim()}" } else { w.free_name(untitled, folder) }
+            let body = "{\"name\":${json_text(called)},\"config_dir\":${json_text(w.paths.config_dir)},\"projects_dir\":${json_text(folder)}}"
             w.switch("/v1/projects/new", body, mut ws, news)?
         }
         // `work` did it.
@@ -571,13 +578,23 @@ priv fn Worker.carry_out(mut w: Worker, r: Request, mut ws: Option<zonda.client.
     }
 }
 
+/// Where a new project goes: the folder that this window was started with, else the one that the person chose in the
+/// settings, else the usual one.
+priv fn Worker.projects_folder(w: Worker) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !w.has_own_projects_dir && w.client is .Some(client) {
+        let said = try client.call("/v1/settings/preferences", .None)
+        if said is .Ok(body) && zonda_ui.panels.settings.chosen_projects_folder(body) is .Some(dir) { return dir }
+    }
+    w.paths.projects_dir.clone()
+}
+
 /// `base`, or `base 2` and so on: the first that no recent project and no folder has. The count
 /// never goes back, so a deleted project's name isn't used again.
-priv fn Worker.free_name(mut w: Worker, base: str) -> str needs { std.sys.Fs } {
+priv fn Worker.free_name(mut w: Worker, base: str, folder: str) -> str needs { std.sys.Fs } {
     loop {
         let name = if w.untitled == 1 { base.clone() } else { "$base ${w.untitled}" }
         w.untitled += 1
-        let taken = w.recent.any(|p| p.title == name) || (std.sys.Fs.exists(std.path.join(w.paths.projects_dir, name)) ?? false)
+        let taken = w.recent.any(|p| p.title == name) || (std.sys.Fs.exists(std.path.join(folder, name)) ?? false)
         if !taken || w.untitled > 10_000 { return name }
     }
 }
