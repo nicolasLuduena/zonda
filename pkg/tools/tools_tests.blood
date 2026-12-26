@@ -552,3 +552,27 @@ test "L3 provenance from_json_str guards against 200000 nested arrays without st
         },
     }
 }
+
+priv fn asks_result_at(cfg: HttpAsyncBackendConfig, url: str) -> HttpAsyncBackendConfig {
+    let one = cfg.clone()
+    if cfg.poll is .Some(poll) { let asks = poll.clone(); asks.result_url_template = .Some(url.clone()); one.poll = .Some(asks) }
+    one
+}
+
+test "a second address for the result is read, written again, and held to the same rules as the first" {
+    let cfg = sample_http_cfg("https://api.example.com/v1/submit", "https://api.example.com/v1/jobs/{job_id}/status")
+    let good = http_video_manifest(parse_json_val("{\"prompt\":\"{prompt}\"}"))
+    good.kind = .ImageGen
+    good.backend = .Some(.HttpAsync(cfg.clone()))
+    assert !good.to_json_str().contains("result_url_template")
+    good.backend = .Some(.HttpAsync(asks_result_at(cfg, "https://api.example.com/v1/jobs/{job_id}")))
+    let read = MediaToolManifest.from_json_bytes_with_policy(std.bytes.of_str(good.to_json_str()), PluginParseLimits.default(), HttpEndpointPolicy.strict())?
+    assert read == good && good.to_json_str().contains("\"result_url_template\":\"https://api.example.com/v1/jobs/{job_id}\"")
+    for bad in ["http://api.example.com/{job_id}", "https://{job_id}.example.com/x", "https://127.0.0.1/{job_id}", "{job_id}://api.example.com/x", ""] {
+        assert (try asks_result_at(cfg, bad).validate(HttpEndpointPolicy.strict())) is .Err(_)
+    }
+    let nameless = asks_result_at(cfg, "https://api.example.com/v1/jobs/{job_id}")
+    nameless.submit.job_id_path = .None
+    if nameless.poll is .Some(p) { let fixed = p.clone(); fixed.url_template = "https://api.example.com/v1/status"; nameless.poll = .Some(fixed) }
+    assert (try nameless.validate(HttpEndpointPolicy.strict())) is .Err(_)
+}

@@ -27,15 +27,19 @@ pub struct ServiceKeySpec {
     pub url: str
 }
 
-/// What a service that runs on this computer needs there. It uses a tool that Zonda has anyway.
+/// What a service that runs on this computer needs there: a program, and a model when it has a name for one. It uses a
+/// tool that Zonda has anyway, or brings one that starts this program.
 @derive(Eq, std.Json)
 @std.Json(deny_unknown_fields)
 pub struct LocalServiceSpec {
-    pub builtin_tool: str
+    pub builtin_tool: Option<str> = .None
     pub binary: str
-    pub model_prefix: str
-    pub model_suffix: str
+    pub model_prefix: str = ""
+    pub model_suffix: str = ""
 }
+
+/// Whether the user has to put a model into the models folder. Without, the program looks after its own.
+pub fn LocalServiceSpec.needs_model(l: LocalServiceSpec) -> bool { l.model_prefix != "" || l.model_suffix != "" }
 
 /// The most things to choose from that are read of a service's own list.
 pub const MAX_LISTED_OPTIONS: u64 = 200
@@ -99,6 +103,8 @@ pub struct ServiceRecipe {
     pub id: str
     pub name: str
     pub capabilities: Vec<str>
+    /// Whether one use of it can cost far more than people expect, as a video does.
+    pub high_cost: bool = false
     pub key: Option<ServiceKeySpec> = .None
     pub verify: Option<VerifyProbeSpec> = .None
     pub local: Option<LocalServiceSpec> = .None
@@ -112,6 +118,7 @@ priv struct WrittenRecipe {
     id: str
     name: str
     capabilities: Vec<str>
+    high_cost: bool = false
     key: Option<ServiceKeySpec> = .None
     verify: Option<VerifyProbeSpec> = .None
     local: Option<LocalServiceSpec> = .None
@@ -137,8 +144,9 @@ pub fn ServiceRecipe.validate(r: ServiceRecipe, policy: HttpEndpointPolicy) fail
     try { zonda.doc.validate_label(r.name, "service.name")? } catch { e => fail .Doc(e) }
     if r.capabilities.is_empty() { fail bad_recipe("capabilities", "a service must be able to do something") }
     for c in r.capabilities {
-        match c { "voiceover" | "images" | "captions" => {}, _ => fail bad_recipe("capabilities", "a capability must be voiceover, images or captions") }
+        if tool_kind_of(c) is .None { fail bad_recipe("capabilities", "a capability must be voiceover, images, video, cutout or captions") }
     }
+    if r.high_cost && r.key is .None { fail bad_recipe("high_cost", "what runs on this computer costs nothing") }
     match (r.key, r.verify, r.local) {
         (.Some(key), .Some(verify), .None) => {
             if !key.url.starts_with("https://") { fail bad_recipe("key.url", "the page for keys must be behind https") }
@@ -154,7 +162,13 @@ pub fn ServiceRecipe.validate(r: ServiceRecipe, policy: HttpEndpointPolicy) fail
         (.None, .None, .Some(local)) => {
             validate_tool_binary(local.binary)?
             if local.model_prefix.contains("/") || local.model_suffix.contains("/") { fail bad_recipe("local", "a model is named, not where it is") }
-            if zonda.data.builtin(local.builtin_tool) is .None { fail bad_recipe("local.builtin_tool", "there is no such built-in tool") }
+            if local.builtin_tool is .Some(name) {
+                if zonda.data.builtin(name) is .None { fail bad_recipe("local.builtin_tool", "there is no such built-in tool") }
+            } else {
+                if r.tools.is_empty() { fail bad_recipe("tools", "a service must bring a tool") }
+                // What is looked for is what is started.
+                for tool in r.tools { if !(tool.effective_backend() is .Subprocess(cfg) && cfg.binary == local.binary) { fail bad_recipe("local.binary", "its tools must start the program that is looked for") } }
+            }
         }
         _ => fail bad_recipe("key", "a service has a key and a probe for it, or is local")
     }
@@ -169,7 +183,7 @@ pub fn ServiceRecipe.validate(r: ServiceRecipe, policy: HttpEndpointPolicy) fail
 
 /// The kind of tool that does what the capability says.
 pub fn tool_kind_of(capability: str) -> Option<MediaToolKind> {
-    match capability { "voiceover" => .Some(.AudioSynth), "images" => .Some(.ImageGen), "captions" => .Some(.Transcribe), _ => .None }
+    match capability { "voiceover" => .Some(.AudioSynth), "images" => .Some(.ImageGen), "video" => .Some(.VideoGen), "cutout" => .Some(.MatteSegment), "captions" => .Some(.Transcribe), _ => .None }
 }
 
 priv fn ServiceOptions.validate(o: ServiceOptions, r: ServiceRecipe, policy: HttpEndpointPolicy) fails { ToolError } {
@@ -264,12 +278,12 @@ pub fn parse_service_recipes(text: str, policy: HttpEndpointPolicy) -> Vec<Servi
         if !ids.insert(w.id.clone()) { fail bad_recipe("id", "two services have the same id") }
         let tools: Vec<MediaToolManifest> = []
         let texts: Vec<str> = [tool.encode() for tool in w.tools]
-        if w.local is .Some(local) && zonda.data.builtin(local.builtin_tool) is .Some(own) { texts.push(own) }
+        if w.local is .Some(local) && local.builtin_tool is .Some(name) && zonda.data.builtin(name) is .Some(own) { texts.push(own) }
         for one in texts {
             tools.push(MediaToolManifest.from_json_bytes_with_policy(std.bytes.of_str(one), PluginParseLimits.default(), policy)?)
         }
         let recipe = ServiceRecipe {
-            id: w.id.clone(), name: w.name.clone(), capabilities: w.capabilities.clone(), key: w.key.clone(), verify: w.verify.clone(), local: w.local.clone(), options: w.options.clone(), tools,
+            id: w.id.clone(), name: w.name.clone(), capabilities: w.capabilities.clone(), high_cost: w.high_cost, key: w.key.clone(), verify: w.verify.clone(), local: w.local.clone(), options: w.options.clone(), tools,
         }
         recipe.validate(policy)?
         out.push(recipe)

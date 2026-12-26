@@ -50,6 +50,7 @@ fn submit_request(spec: MediaJobSpec, cfg: zonda.tools.HttpAsyncBackendConfig, s
         let .Some(path) = spec.media_path else { fail invalid_job("submit.body_template requires {input_image_base64} but no input image was provided") }
         let .Some(picture) = read_job_file(path, MAX_JOB_IMAGE_BYTES)? else { fail invalid_job("source image exceeds maximum size for inline base64 HTTP submit body") }
         if picture.is_empty() { fail invalid_job("source image is empty or exceeds base64 HTTP submit byte limit") }
+        params.insert("input_image_mime", std.json.Value.Str { value: picture_mime(picture.view_of()) })
         params.insert("input_image_base64", std.json.Value.Str { value: zonda.https_client.encode_base64_standard(picture.view_of()) })
         budget = zonda.https_client.MAX_HTTP_MEDIA_BODY_BYTES
     }
@@ -69,6 +70,16 @@ fn submit_request(spec: MediaJobSpec, cfg: zonda.tools.HttpAsyncBackendConfig, s
         url, method: cfg.submit.method, headers, body, timeout_ms: 0, max_response_bytes: cfg.max_response_bytes,
         policy: spec.policy, tls: tls.clone(), redactions: secrets.clone(),
     }
+}
+
+fn begins_at(bytes: [u8], with: [u8], at: u64) -> bool { bytes.len() >= at + with.len() && bytes[at..at + with.len()] == with }
+
+/// What a picture is by its first bytes, for a provider that takes it inside an address (`data:`).
+fn picture_mime(bytes: [u8]) -> str {
+    if begins_at(bytes, [0xFFu8, 0xD8, 0xFF], 0) { return "image/jpeg" }
+    if begins_at(bytes, std.bytes.of_str("RIFF"), 0) && begins_at(bytes, std.bytes.of_str("WEBP"), 8) { return "image/webp" }
+    if begins_at(bytes, std.bytes.of_str("GIF8"), 0) { return "image/gif" }
+    "image/png"
 }
 
 fn submit_body(spec: MediaJobSpec, cfg: zonda.tools.HttpAsyncBackendConfig, params: Map<str, std.json.Value>, budget: u64, store: zonda.secrets.UserSecretStore, mask: str, mut secrets: Vec<str>) -> Vec<u8> needs { std.sys.Env } fails { JobError } {
@@ -96,18 +107,18 @@ fn provider_headers(templates: Map<str, str>, store: zonda.secrets.UserSecretSto
     match headers { .Ok(h) => h, .Err(e) => fail job_https_error(e) }
 }
 
-/// Asks how the job goes until it is done, and answers what the provider said then, or `None` when
-/// the job was cancelled.
+/// The address about the job that `submitted` names, for `template`.
+fn job_url(cfg: zonda.tools.HttpAsyncBackendConfig, template: str, submitted: std.json.Value) -> (str, zonda.https_client.HttpUrlMode) fails { JobError } {
+    if !template.contains("{job_id}") { return (template.clone(), .ManifestEndpoint) }
+    let .Some(path) = cfg.submit.job_id_path else { fail invalid_job("HttpAsync poll spec requires submit.job_id_path when poll.url_template contains {job_id}") }
+    let .Some(id) = zonda.https_client.extract_json_string(submitted, path) else { fail invalid_job("submit response missing string job_id at submit.job_id_path") }
+    try { zonda.https_client.validate_remote_job_id(id)? } catch { e => fail job_https_error(e) }
+    (template.replace("{job_id}", id), .PollWithJobId)
+}
+
+/// Asks how the job goes until it is done, and answers what holds its result, or `None` when the job was cancelled.
 fn poll_provider(spec: MediaJobSpec, cfg: zonda.tools.HttpAsyncBackendConfig, poll: zonda.tools.HttpPollSpec, submitted: std.json.Value, store: zonda.secrets.UserSecretStore, mut secrets: Vec<str>, tls: zonda.https_client.TlsConfig, until: u64, stopped: || -> bool, report: |f32| -> ()) -> Option<std.json.Value> needs { std.sys.Clock, std.sys.Env, zonda.https_client.HttpsFfi } fails { JobError } {
-    let url = poll.url_template.clone()
-    let url_mode: zonda.https_client.HttpUrlMode = .ManifestEndpoint
-    if url.contains("{job_id}") {
-        let .Some(path) = cfg.submit.job_id_path else { fail invalid_job("HttpAsync poll spec requires submit.job_id_path when poll.url_template contains {job_id}") }
-        let .Some(id) = zonda.https_client.extract_json_string(submitted, path) else { fail invalid_job("submit response missing string job_id at submit.job_id_path") }
-        try { zonda.https_client.validate_remote_job_id(id)? } catch { e => fail job_https_error(e) }
-        url = url.replace("{job_id}", id)
-        url_mode = .PollWithJobId
-    }
+    let (url, url_mode) = job_url(cfg, poll.url_template, submitted)?
     let headers = provider_headers(poll.headers, store, mut secrets)?
     let request = zonda.https_client.HttpRequest {
         url, url_mode, method: poll.method, headers, body: .None, timeout_ms: 0, max_response_bytes: cfg.max_response_bytes,
@@ -122,7 +133,18 @@ fn poll_provider(spec: MediaJobSpec, cfg: zonda.tools.HttpAsyncBackendConfig, po
             report(if value > 1.0f32 && value <= 100.0f32 { value / 100.0f32 } else { value })
         }
         let .Some(status) = zonda.https_client.extract_json_string(said, poll.status_path) else { fail invalid_job("poll response missing string status at poll.status_path") }
-        if poll.succeeded_values.contains(status) { return .Some(said) }
+        if poll.succeeded_values.contains(status) {
+            let .Some(template) = poll.result_url_template else { return .Some(said) }
+            // Such a provider may call a job done that failed.
+            if poll.error_path is .Some(path) && zonda.https_client.extract_json_string(said, path) is .Some(reason) && !zonda.doc.is_blank(reason) { fail provider_error(reason) }
+            let (result_url, result_mode) = job_url(cfg, template, submitted)?
+            let asks = request.clone()
+            asks.url = result_url
+            asks.url_mode = result_mode
+            asks.method = .Get
+            let .Some(result) = ask_provider(asks, until, stopped)? else { return .None }
+            return .Some(try { zonda.https_client.parse_bounded_json(result)? } catch { e => fail job_https_error(e) })
+        }
         if poll.failed_values.contains(status) {
             let reason: Option<str> = match poll.error_path { .Some(path) => zonda.https_client.extract_json_string(said, path), .None => .None }
             fail provider_error(reason ?? "provider reported failed status `${status}`")

@@ -7,7 +7,9 @@ priv const TAG_DIAGNOSTICS: str = "settings-diagnostics"
 priv const TAG_TOOLS: str = "settings-tools"
 
 /// How the names of the texts to read begin.
-priv const TEXT_OWNER: str = "settings-"
+const TEXT_OWNER: str = "settings-"
+/// How that of what came of something ends.
+const SAID_TEXT: str = "-said"
 /// The one of them that is with the assistant's settings.
 pub const PAID_FAULT_TEXT: str = "settings-paid-fault"
 
@@ -25,6 +27,7 @@ pub struct State {
     sought: Option<Entry> = .None
     services: ServicesState = ServicesState {}
     storage: Storage = Storage {}
+    plugins: Plugins = Plugins {}
 }
 
 pub enum Msg {
@@ -41,6 +44,7 @@ pub enum Msg {
     OpenTools
     Service(ServiceMsg)
     Storage(StorageMsg)
+    Plugins(PluginsMsg)
     /// A change of what the daemon keeps for all projects, in Canvas & Playback or in Export & Versions.
     Studio(StudioMsg)
     /// Somebody selects or copies some of a text.
@@ -56,14 +60,23 @@ pub fn is_text_of(owner: str, section: Section) -> bool {
         .Advanced => is_advanced_text(owner)
         .Services => owner.starts_with(SERVICES_TEXT_OWNER)
         .Assistant => owner == PAID_FAULT_TEXT || owner.starts_with(zonda_ui.panels.connect.TEXT_OWNER)
-        .Storage | .Playback | .Exports => section_with(owner) == .Some(section)
+        .Storage | .Playback | .Exports | .Plugins => section_with(owner) == .Some(section)
         _ => false
     }
 }
 
+/// Whether a line that comes and goes is there: what came of something, or that a list can't be had. Every other text
+/// is there as long as its section.
+pub fn State.shows_line(s: State, owner: str) -> bool {
+    if owner == PLUGINS_UNREAD { return s.plugins.cannot_warn }
+    if owner == SKILLS_FAILED { return s.plugins.has_failed }
+    if !owner.starts_with(TEXT_OWNER) || !owner.ends_with(SAID_TEXT) || owner.starts_with(WARNING_TEXT) { return true }
+    s.said is .Some(one) && owner == "$TEXT_OWNER${one.at}$SAID_TEXT"
+}
+
 /// The section of those that show what the daemon says which has the text with this name.
 pub fn section_with(owner: str) -> Option<Section> {
-    for (begin, section) in [(STORAGE_TEXT, Section.Storage), (PLAYBACK_TEXT, .Playback), (EXPORTS_TEXT, .Exports)] { if owner.starts_with(begin) { return .Some(section) } }
+    for (begin, section) in [(STORAGE_TEXT, Section.Storage), (PLAYBACK_TEXT, .Playback), (EXPORTS_TEXT, .Exports), (PLUGINS_TEXT, .Plugins)] { if owner.starts_with(begin) { return .Some(section) } }
     .None
 }
 
@@ -91,9 +104,10 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         }
         .Open(id) => for one in search(desk, s.query) { if one.id == id { s.go_to(one, mut out, mut cmds); break } }
         .CopyDiagnostics => out.ask(.WriteClipboard { tag: TAG_DIAGNOSTICS, text: diagnostics(desk) })
-        .OpenTools => out.ask(.OpenToolsFolder { tag: TAG_TOOLS })
+        .OpenTools => out.ask(.OpenToolsFolder { tag: TAG_TOOLS, which: .Plugins })
         .Service(act) => s.services.on(act, desk, mut out, mut cmds)
         .Storage(one) => s.on_storage(one, desk, mut out)
+        .Plugins(one) => s.on_plugins(one, desk, mut out)
         .Studio(one) => s.on_studio(one, desk, mut out)
         .Text(act) => out.answer_text(act)
         .Nothing => {}
@@ -117,15 +131,19 @@ priv fn State.go_to(mut s: State, one: Entry, mut out: zonda_ui.Out, mut cmds: u
 
 pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     s.services.hear(event, desk, mut out)
-    if s.hear_storage(event, desk, mut out) { return }
+    if s.hear_storage(event, desk, mut out) || s.hear_plugins(event, desk, mut out) { return }
     match event {
         .OverlayChanged { .. } => {
             // Picking a setting goes to its section, which is another overlay.
             let sought = std.mem.replace(mut s.sought, .None)
             let services = std.mem.replace(mut s.services, ServicesState {})
             let storage = std.mem.replace(mut s.storage, Storage {})
-            s = if desk.overlay is .Some(.Settings(_)) { State { sought: move sought, services: move services, storage: move storage } } else { State { services: move services } }
+            let plugins = std.mem.replace(mut s.plugins, Plugins {})
+            s = if desk.overlay is .Some(.Settings(_)) { State { sought: move sought, services: move services, storage: move storage, plugins: move plugins } }
+                // Answers to what was asked before it closed may still come: the numbers go on, so that none fits again.
+                else { State { services: move services, plugins: Plugins { now: plugins.now + 1, looks: plugins.looks + 1 } } }
             s.load_open(desk, mut out)
+            s.load_plugins(desk, mut out)
         }
         // It was said in the other language.
         .LocaleChanged => s.said = .None
