@@ -269,6 +269,8 @@ pub struct HttpSubmitSpec {
     pub headers: Map<str, str>
     pub body_template: std.json.Value
     pub job_id_path: Option<str> = .None
+    /// The voice `{voice_id}` stands for when a job names none.
+    pub default_voice_id: Option<str> = .None
 }
 
 /// Declarative async polling specification for an `HttpAsync` Media Tool.
@@ -286,9 +288,23 @@ pub struct HttpPollSpec {
     pub error_path: Option<str> = .None
 }
 
+/// What the provider answers a submitted job with: a JSON text that holds or names the artifact, or the
+/// artifact's own bytes.
+@derive(Copy, Eq)
+pub enum HttpResponseMode { Json, RawBinary }
+
+pub fn HttpResponseMode.as_str(m: HttpResponseMode) -> str {
+    match m { .Json => "json", .RawBinary => "raw_binary" }
+}
+
+pub fn HttpResponseMode.from_str(s: str) -> Option<HttpResponseMode> {
+    match s { "json" => .Some(.Json), "raw_binary" => .Some(.RawBinary), _ => .None }
+}
+
 /// Declarative result extraction specification for an `HttpAsync` Media Tool.
 @derive(Eq)
 pub struct HttpResultSpec {
+    pub response_mode: HttpResponseMode = .Json
     pub result_url_path: Option<str> = .None
     pub result_base64_path: Option<str> = .None
     pub output_extension: str
@@ -333,6 +349,13 @@ pub fn HttpAsyncBackendConfig.validate(
     validate_body_template(cfg.submit.body_template, 0)?
     if cfg.submit.job_id_path is .Some(job_id_path) {
         validate_json_path(job_id_path, "media_tool.backend.submit.job_id_path")?
+    }
+
+    if cfg.submit.default_voice_id is .Some(voice) && !is_plain_voice_id(voice) {
+        fail .InvalidField {
+            field: "media_tool.backend.submit.default_voice_id",
+            reason: "default_voice_id must be 1..=128 letters, digits, '-' or '_'",
+        }
     }
 
     if cfg.poll is .Some(poll_spec) {
@@ -414,7 +437,20 @@ pub fn HttpAsyncBackendConfig.validate(
         }
     }
 
-    if cfg.result.result_url_path.is_none() && cfg.result.result_base64_path.is_none() {
+    if cfg.result.response_mode == .RawBinary {
+        if cfg.poll.is_some() {
+            fail .InvalidField {
+                field: "media_tool.backend.result.response_mode",
+                reason: "raw_binary cannot be combined with poll",
+            }
+        }
+        if cfg.submit.job_id_path.is_some() || cfg.result.result_url_path.is_some() || cfg.result.result_base64_path.is_some() {
+            fail .InvalidField {
+                field: "media_tool.backend.result.response_mode",
+                reason: "raw_binary has no JSON answer, so it cannot be combined with job_id_path, result_url_path or result_base64_path",
+            }
+        }
+    } else if cfg.result.result_url_path.is_none() && cfg.result.result_base64_path.is_none() {
         fail .InvalidField {
             field: "media_tool.backend.result",
             reason: "result must specify result_url_path or result_base64_path",
@@ -449,6 +485,16 @@ pub fn HttpAsyncBackendConfig.validate(
             reason: "max_download_bytes must be within 1..=MAX_HTTP_DOWNLOAD_BYTES",
         }
     }
+}
+
+/// Whether `voice` can stand in an address or a body as it is.
+pub fn is_plain_voice_id(voice: str) -> bool {
+    if voice.is_empty() || voice.len() > 128 { return false }
+    for i in 0..voice.len() {
+        let b = voice.byte(i)
+        if !(is_ascii_alnum(b) || b == '-' || b == '_') { return false }
+    }
+    true
 }
 
 /// Declarative execution backend for a Media Tool manifest.
@@ -1611,6 +1657,9 @@ priv fn write_submit_spec(s: HttpSubmitSpec, mut w: std.json.Writer) {
     if s.job_id_path is .Some(p) {
         w.field_str("job_id_path", p)
     }
+    if s.default_voice_id is .Some(voice) {
+        w.field_str("default_voice_id", voice)
+    }
     w.end_object()
 }
 
@@ -1638,6 +1687,9 @@ priv fn write_poll_spec(p: HttpPollSpec, mut w: std.json.Writer) {
 
 priv fn write_result_spec(res: HttpResultSpec, mut w: std.json.Writer) {
     w.begin_object()
+    if res.response_mode != .Json {
+        w.field_str("response_mode", res.response_mode.as_str())
+    }
     if res.result_url_path is .Some(p) {
         w.field_str("result_url_path", p)
     }
@@ -2018,6 +2070,7 @@ priv fn read_submit_spec(mut r: zonda.doc.JsonReader) -> HttpSubmitSpec fails { 
     let headers: Map<str, str> = Map.new()
     let body_template: std.json.Value = std.json.Value.Null
     let job_id_path: Option<str> = .None
+    let default_voice_id: Option<str> = .None
     let seen: Set<str> = Set.new()
 
     let first = true
@@ -2032,11 +2085,12 @@ priv fn read_submit_spec(mut r: zonda.doc.JsonReader) -> HttpSubmitSpec fails { 
             "headers" => headers = read_string_map(mut r)?,
             "body_template" => body_template = read_json_value(mut r, 128)?,
             "job_id_path" => job_id_path = read_opt_str(mut r)?,
+            "default_voice_id" => default_voice_id = read_opt_str(mut r)?,
             _ => fail zonda.doc.malformed(.Data, "unknown field `$key`"),
         }
     }
     let .Some(u) = url else { fail zonda.doc.malformed(.Data, "missing field `url`") }
-    HttpSubmitSpec { url: u, method, headers, body_template, job_id_path }
+    HttpSubmitSpec { url: u, method, headers, body_template, job_id_path, default_voice_id }
 }
 
 priv fn read_poll_spec(mut r: zonda.doc.JsonReader) -> HttpPollSpec fails { zonda.doc.DocError } {
@@ -2095,6 +2149,7 @@ priv fn read_poll_spec(mut r: zonda.doc.JsonReader) -> HttpPollSpec fails { zond
 
 priv fn read_result_spec(mut r: zonda.doc.JsonReader) -> HttpResultSpec fails { zonda.doc.DocError } {
     r.begin_object()?
+    let response_mode: HttpResponseMode = .Json
     let result_url_path: Option<str> = .None
     let result_base64_path: Option<str> = .None
     let output_extension: Option<str> = .None
@@ -2107,6 +2162,11 @@ priv fn read_result_spec(mut r: zonda.doc.JsonReader) -> HttpResultSpec fails { 
             fail zonda.doc.malformed(.Data, "duplicate field `$key`")
         }
         match key {
+            "response_mode" => {
+                let said = r.read_str()?
+                let .Some(mode) = HttpResponseMode.from_str(said) else { fail zonda.doc.malformed(.Data, "unknown variant `$said`") }
+                response_mode = mode
+            },
             "result_url_path" => result_url_path = read_opt_str(mut r)?,
             "result_base64_path" => result_base64_path = read_opt_str(mut r)?,
             "output_extension" => output_extension = .Some(r.read_str()?),
@@ -2115,6 +2175,7 @@ priv fn read_result_spec(mut r: zonda.doc.JsonReader) -> HttpResultSpec fails { 
     }
     let .Some(ext) = output_extension else { fail zonda.doc.malformed(.Data, "missing field `output_extension`") }
     HttpResultSpec {
+        response_mode,
         result_url_path,
         result_base64_path,
         output_extension: ext,

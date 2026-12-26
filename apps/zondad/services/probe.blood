@@ -1,0 +1,47 @@
+/// Tries whether a service takes a key, and whether a local one has what it needs.
+namespace zondad
+
+/// Why a service can't be used. The UI has words for each.
+@derive(Copy, Eq, Show)
+enum ServiceTrouble { InvalidKey, QuotaOrRateLimited, Unreachable, MissingKey, MissingBinary, MissingModel }
+
+fn ServiceTrouble.as_str(t: ServiceTrouble) -> str {
+    match t {
+        .InvalidKey => "invalid_key",
+        .QuotaOrRateLimited => "quota_or_rate_limited",
+        .Unreachable => "unreachable",
+        .MissingKey => "missing_key",
+        .MissingBinary => "missing_binary",
+        .MissingModel => "missing_model",
+    }
+}
+
+/// Sends the probe with the keys of `store`. Nothing that the service answers goes any further than this,
+/// so it can't quote the key to anybody.
+fn try_service_key(probe: zonda.tools.VerifyProbeSpec, store: zonda.secrets.UserSecretStore, policy: zonda.tools.HttpEndpointPolicy) -> Option<ServiceTrouble> needs { std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
+    if (try probe.validate(policy)) is .Err(_) { return .Some(.Unreachable) }
+    let method = zonda.tools.HttpMethod.from_str(probe.method) ?? .Get
+    let used: Vec<str> = []
+    let headers = zonda.https_client.resolve_headers(probe.headers, store, |_name: str| -> Option<str> { .None }, mut used) ?? return .Some(.InvalidKey)
+    let tls = trusted_roots() ?? return .Some(.Unreachable)
+    let sent = try zonda.https_client.send_http_request_raw(zonda.https_client.HttpRequest {
+        url: probe.url.clone(), method, headers, body: .None, timeout_ms: probe.timeout_ms, max_response_bytes: probe.max_response_bytes, policy, tls, redactions: used,
+    }, .None)
+    match move sent {
+        .Ok(.Response(r)) => if r.status == probe.expected_status { .None } else { .Some(trouble_of_status(r.status)) }
+        .Ok(.Cancelled) => .Some(.Unreachable)
+        // Such a key can't even be written into a header.
+        .Err(.InvalidRequest { .. }) => .Some(.InvalidKey)
+        .Err(_) => .Some(.Unreachable)
+    }
+}
+
+fn trouble_of_status(status: u16) -> ServiceTrouble {
+    match status { 401 | 403 => .InvalidKey, 402 | 429 => .QuotaOrRateLimited, _ => .Unreachable }
+}
+
+fn try_local_service(local: zonda.tools.LocalServiceSpec, config_dir: str) -> Option<ServiceTrouble> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.which(local.binary, .BinaryOnly) is .None { return .Some(.MissingBinary) }
+    if local_model(local, config_dir) is .None { return .Some(.MissingModel) }
+    .None
+}

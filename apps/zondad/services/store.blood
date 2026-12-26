@@ -1,0 +1,73 @@
+/// Which of the bundled services the user has connected, in `<config_dir>/services.json`. The keys are not
+/// there but in the secret store.
+namespace zondad
+
+const SERVICES_FILE_NAME: str = "services.json"
+const MAX_SERVICES_FILE_BYTES: u64 = 64 * 1024
+const SERVICES_SCHEMA_VERSION: u32 = 1u32
+const MODELS_DIR_NAME: str = "models"
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+struct ActiveServices {
+    schema_version: u32
+    /// Ids. One that this version doesn't know stays, for the version that wrote it.
+    active: Vec<str>
+}
+
+fn load_active_services(config_dir: str) -> ActiveServices needs { std.sys.Fs } fails { zonda.secrets.SecretError } {
+    let .Some(text) = zonda.secrets.read_owner_file(config_dir, SERVICES_FILE_NAME, MAX_SERVICES_FILE_BYTES)? else {
+        return ActiveServices { schema_version: SERVICES_SCHEMA_VERSION, active: [] }
+    }
+    let read = try { std.json.decode<ActiveServices>(text)? } catch { _ => fail .MalformedJson { detail: "invalid ${SERVICES_FILE_NAME}" } }
+    if read.schema_version != SERVICES_SCHEMA_VERSION { fail .InvalidRequest { reason: "unsupported ${SERVICES_FILE_NAME} schema_version" } }
+    read
+}
+
+fn ActiveServices.save(s: ActiveServices, config_dir: str) needs { std.sys.Fs } fails { zonda.secrets.SecretError } {
+    zonda.secrets.write_owner_file(config_dir, SERVICES_FILE_NAME, "${std.json.encode(s)}\n", MAX_SERVICES_FILE_BYTES)?
+}
+
+fn ActiveServices.set(mut s: ActiveServices, id: str, active: bool) {
+    let rest: Vec<str> = [it.clone() for it in s.active if it != id]
+    if active { rest.push(id.clone()) }
+    rest.sort()
+    s.active = rest
+}
+
+/// A tool that a connected service brings, and who brings it.
+struct ServiceTool { tool: zonda.tools.MediaToolManifest, plugin_id: str }
+
+/// The tools of the connected services. They count as built-in ones, so the user's own and the project's win over them.
+fn active_service_tools(config_dir: str) -> Vec<ServiceTool> needs { std.sys.Fs } {
+    let out: Vec<ServiceTool> = []
+    // A file that is broken connects nothing. `/v1/services` says what is wrong with it.
+    let state = load_active_services(config_dir) ?? return out
+    if state.active.is_empty() { return out }
+    for recipe in zonda.tools.bundled_service_recipes() {
+        if !state.active.contains(recipe.id) { continue }
+        for given in recipe.tools {
+            let tool = given.clone()
+            if recipe.local is .Some(local) { tool.default_model_path = local_model(local, config_dir) }
+            out.push(ServiceTool { tool, plugin_id: "zonda.service.${recipe.id}" })
+        }
+    }
+    out
+}
+
+/// The first model by name in `<config_dir>/models`.
+fn local_model(local: zonda.tools.LocalServiceSpec, config_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let home = std.sys.Fs.resolve(std.path.join(config_dir, MODELS_DIR_NAME)) ?? return .None
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(home) ?? return .None {
+        if entry.name.starts_with(local.model_prefix) && entry.name.ends_with(local.model_suffix) { names.push(entry.name.clone()) }
+    }
+    names.sort()
+    for name in names {
+        // Links lead to models that other programs keep.
+        let path = std.sys.Fs.resolve(std.path.join(home, name)) ?? continue
+        let stat = std.sys.Fs.lstat(path) ?? continue
+        if stat.kind is .File && stat.len > 0 { return .Some(path) }
+    }
+    .None
+}

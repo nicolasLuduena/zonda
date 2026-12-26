@@ -1,0 +1,82 @@
+namespace zonda.tools
+
+fn raw_tool(result: str, extra: str) -> str {
+    r#"{"schema_version":1,"id":"t.raw","name":"T","version":"1","kind":"audio_synth","output_format":"binary_artifact","args_template":[],"backend":{"type":"http_async","submit":{"url":"https://api.example.com/{voice_id}","headers":{},"body_template":{"text":"{text}"}SUBMIT},"result":RESULT,"timeout_ms":1000,"max_response_bytes":1000,"max_download_bytes":1000}}"#
+        .replace("SUBMIT", extra).replace("RESULT", result)
+}
+
+fn read_tool(text: str) -> MediaToolManifest fails { ToolError } {
+    MediaToolManifest.from_json_bytes_with_policy(std.bytes.of_str(text), PluginParseLimits.default(), HttpEndpointPolicy.strict())?
+}
+
+test "raw_binary is read, written again, and refused beside what only JSON has" {
+    let good = read_tool(raw_tool(r#"{"response_mode":"raw_binary","output_extension":"mp3"}"#, r#","default_voice_id":"abc-1""#))?
+    let .Some(.HttpAsync(cfg)) = good.backend else { assert false; return }
+    assert cfg.result.response_mode == .RawBinary && cfg.submit.default_voice_id == .Some("abc-1")
+    let again = good.to_json_str()
+    assert again.contains(r#""response_mode":"raw_binary""#) && read_tool(again)? == good
+
+    // What was written before means what it did, and is written as it was.
+    let old = read_tool(raw_tool(r#"{"result_url_path":"url","output_extension":"mp3"}"#, ""))?
+    let .Some(.HttpAsync(plain)) = old.backend else { assert false; return }
+    assert plain.result.response_mode == .Json
+    assert !old.to_json_str().contains("response_mode") && !old.to_json_str().contains("default_voice_id")
+    assert read_tool(raw_tool(r#"{"response_mode":"json","result_url_path":"url","output_extension":"mp3"}"#, ""))? == old
+
+    let poll = r#","poll":{"url_template":"https://api.example.com/p","headers":{},"interval_ms":100,"max_attempts":3,"status_path":"s","succeeded_values":["a"],"failed_values":["b"]}"#
+    let raw = r#"{"response_mode":"raw_binary","output_extension":"mp3"}"#
+    let bad: Vec<str> = [
+        raw_tool(r#"{"response_mode":"raw_binary"}"#, ""),
+        raw_tool(r#"{"response_mode":"raw_binary","output_extension":""}"#, ""),
+        raw_tool(r#"{"response_mode":"raw_binary","output_extension":"exe"}"#, ""),
+        raw_tool(r#"{"response_mode":"raw_binary","result_url_path":"u","output_extension":"mp3"}"#, ""),
+        raw_tool(r#"{"response_mode":"raw_binary","result_base64_path":"u","output_extension":"mp3"}"#, ""),
+        raw_tool(r#"{"response_mode":"stream","output_extension":"mp3"}"#, ""),
+        raw_tool(r#"{"output_extension":"mp3"}"#, ""),
+        raw_tool(raw, r#","job_id_path":"id""#),
+        raw_tool(raw, r#","default_voice_id":"a/../b""#),
+        raw_tool(raw, r#","default_voice_id":"""#),
+        raw_tool(raw, "").replace(r#","timeout_ms":1000"#, "${poll},\"timeout_ms\":1000"),
+    ]
+    for text in bad { assert (try read_tool(text)) is .Err(_) }
+}
+
+test "the bundled services are valid, and each can do what it says" {
+    let recipes = parse_service_recipes(zonda.data.builtin("service_recipes") ?? "", HttpEndpointPolicy.strict())?
+    assert [r.id.clone() for r in recipes] == ["elevenlabs", "openai", "local_whisper"]
+    assert bundled_service_recipes() == recipes
+    for r in recipes {
+        for c in r.capabilities {
+            let kind: MediaToolKind = match c { "voiceover" => .AudioSynth, "images" => .ImageGen, _ => .Transcribe }
+            assert r.tools.any(|t| t.kind == kind)
+        }
+        for t in r.tools {
+            if t.kind != .AudioSynth { continue }
+            let .Some(.HttpAsync(cfg)) = t.backend else { assert false; return }
+            // Nobody has to choose a voice first.
+            assert cfg.result.response_mode == .RawBinary && cfg.submit.default_voice_id.is_some()
+        }
+    }
+}
+
+test "a recipe that is wrong is refused" {
+    let good = zonda.data.builtin("service_recipes") ?? ""
+    for (from, to) in [
+        ("\"schema_version\":1,\"services\"", "\"schema_version\":2,\"services\""),
+        ("\"services\":", "\"extra\":1,\"services\":"),
+        ("\"expected_status\":200", "\"expected_status\":302"),
+        ("\"timeout_ms\":10000", "\"timeout_ms\":0"),
+        ("\"timeout_ms\":10000", "\"timeout_ms\":30001"),
+        ("\"timeout_ms\":10000", "\"follow\":true,\"timeout_ms\":10000"),
+        ("https://api.elevenlabs.io/v1/user", "http://api.elevenlabs.io/v1/user"),
+        ("https://api.elevenlabs.io/v1/user", "https://127.0.0.1/v1/user"),
+        ("https://elevenlabs.io/app", "http://elevenlabs.io/app"),
+        ("\"secret\":\"elevenlabs_api_key\"", "\"secret\":\"another_key\""),
+        ("\"id\":\"openai\"", "\"id\":\"elevenlabs\""),
+        ("[\"captions\"]", "[\"transcribe\"]"),
+        ("\"builtin_tool\":\"whisper\"", "\"builtin_tool\":\"none\""),
+    ] {
+        assert good.contains(from)
+        assert (try parse_service_recipes(good.replace(from, to), HttpEndpointPolicy.strict())) is .Err(_)
+    }
+}

@@ -49,6 +49,10 @@ class H(http.server.BaseHTTPRequestHandler):
         if kind == 'deep': return self.say(200, '[' * 100 + ']' * 100)
         if kind == 'away': return self.say(302, '', Location=base + '/b64')
         if kind == 'hang': time.sleep(30)
+        if kind == 'raw': return self.say(200, PNG)
+        if kind == 'rawbig': return self.say(200, PNG + b'x' * 40000)
+        if kind == 'rawnone': return self.say(200, b'')
+        if kind.startswith('status/'): return self.say(int(kind[7:]), {'said': 'no: ' + auth}, Location=base + '/raw')
         self.say(200, {'id': kind})
 s = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)
 s.daemon_threads = True
@@ -177,6 +181,51 @@ test "a provider that misbehaves changes nothing, leaves nothing and tells nothi
         }
         // Nobody followed the redirect or the addresses.
         assert !std.sys.Fs.read_text(p.log)?.contains("GET /b64")
+    }
+}
+
+/// The tool of [[provider_tool]], whose answer is the picture itself.
+fn raw_tool_of(p: Provider, path: str) -> zonda.tools.MediaToolManifest {
+    let tool = provider_tool(p, path, 0)
+    set_backend(mut tool, |cfg: zonda.tools.HttpAsyncBackendConfig| {
+        let c = cfg.clone()
+        c.submit.job_id_path = .None
+        c.result = zonda.tools.HttpResultSpec { response_mode: .RawBinary, output_extension: "png" }
+        // The limit for JSON says nothing about the artifact.
+        c.max_response_bytes = 16
+        c
+    })
+    tool
+}
+
+test "an answer that is the artifact itself is kept, within the limits that every artifact has" {
+    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi, zonda.https_client.HttpsFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_https_raw_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let (child, p) = start_provider(td.path(), JOB_SECRET)?
+        defer { std.sys.IoChild.abort(move child) }
+        let good = try_spec(provider_spec(p, "raw", raw_tool_of(p, "raw"))?, "200 OK", "{\"revision\":3}", || false)?
+        assert good.outcome is .Succeeded { .. } && good.assets == 1 && good.left == 0 && !good.asked.contains(JOB_SECRET)
+        for (path, expected) in [
+            ("rawnone", "downloaded media artifact is empty"),
+            ("rawbig", "request payload exceeds maximum allowed size"),
+            ("garbage", "image_gen output is not a valid"),
+            ("status/401", "HTTP request failed (status 401): "),
+            ("status/500", "HTTP request failed (status 500): "),
+            ("status/302", "HTTP request failed (status 302): "),
+        ] {
+            let t = try_spec(provider_spec(p, path.replace("/", "-"), raw_tool_of(p, path))?, "", "", || false)?
+            let .Failed { reason } = t.outcome else { assert path == "failed"; return }
+            if !reason.contains(expected) { assert reason == expected }
+            assert !reason.contains("fake-") && !reason.contains(JOB_SECRET) && t.assets == 0 && t.left == 0
+        }
+        // Nobody followed the redirect.
+        assert !std.sys.Fs.read_text(p.log)?.contains("GET /raw")
+        for url in ["https://10.0.0.1/x", "https://169.254.169.254/x", "http://example.com/x"] {
+            let tool = raw_tool_of(p, "raw")
+            set_backend(mut tool, |cfg: zonda.tools.HttpAsyncBackendConfig| { let c = cfg.clone(); c.submit.url = url.clone(); c })
+            assert try_spec(provider_spec(p, "away-${url.len()}", tool)?, "", "", || false)?.outcome is .Failed { .. }
+        }
     }
 }
 

@@ -12,16 +12,24 @@ fn execute_https_job(spec: MediaJobSpec, cfg: zonda.tools.HttpAsyncBackendConfig
     let until = std.sys.Clock.now().saturating_add(cfg.timeout_ms.saturating_mul(1_000_000))
     secrets = echoed_forms(secrets)
     let tls = trusted_roots()?
+    let max = job_artifact_limit(spec.tool)
     let submit = submit_request(spec, cfg, store, files.mask, mut secrets, tls)?
+    let is_raw = cfg.result.response_mode == .RawBinary
+    // The answer is the artifact itself, so it may be as large as one.
+    if is_raw { submit.max_response_bytes = max }
     let .Some(answer) = ask_provider(submit, until, stopped)? else { return false }
+    if is_raw { return keep_artifact(spec, cfg, answer, mut files, stopped)? }
     let first = try { zonda.https_client.parse_bounded_json(answer)? } catch { e => fail job_https_error(e) }
     let last = first
     if cfg.poll is .Some(poll) {
         let .Some(settled) = poll_provider(spec, cfg, poll, last, store, mut secrets, tls, until, stopped, report)? else { return false }
         last = settled
     }
-    let max = job_artifact_limit(spec.tool)
     let .Some(artifact) = provider_result(spec, cfg, last, secrets, tls, max, until, stopped)? else { return false }
+    keep_artifact(spec, cfg, artifact, mut files, stopped)?
+}
+
+fn keep_artifact(spec: MediaJobSpec, cfg: zonda.tools.HttpAsyncBackendConfig, artifact: Vec<u8>, mut files: JobFiles, stopped: || -> bool) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { JobError } {
     if artifact.is_empty() { fail invalid_job("downloaded media artifact is empty") }
     if stopped() { return false }
     files.artifact = allocate_job_file(spec.project_dir, cfg.result.output_extension)?
@@ -32,6 +40,11 @@ fn execute_https_job(spec: MediaJobSpec, cfg: zonda.tools.HttpAsyncBackendConfig
 /// The request that starts the job at the provider. `mask` is the drawn mask of an edit, or `""`. Its timeout is set when it is sent.
 fn submit_request(spec: MediaJobSpec, cfg: zonda.tools.HttpAsyncBackendConfig, store: zonda.secrets.UserSecretStore, mask: str, mut secrets: Vec<str>, tls: zonda.https_client.TlsConfig) -> zonda.https_client.HttpRequest needs { std.sys.Env, std.sys.Fs } fails { JobError } {
     let params = spec.params.clone()
+    let voice: Option<str> = match params.lookup("voice_id") {
+        .Some(.Str { value }) => if zonda.doc.is_blank(value) { cfg.submit.default_voice_id } else { .Some(value) }
+        _ => cfg.submit.default_voice_id
+    }
+    if voice is .Some(id) { params.insert("voice_id", std.json.Value.Str { value: id.clone() }) }
     let budget = zonda.https_client.MAX_HTTP_BODY_BYTES
     if zonda.https_client.http_submit_requires_inline_image(cfg.submit.method, cfg.submit.body_template) {
         let .Some(path) = spec.media_path else { fail invalid_job("submit.body_template requires {input_image_base64} but no input image was provided") }
@@ -47,7 +60,6 @@ fn submit_request(spec: MediaJobSpec, cfg: zonda.tools.HttpAsyncBackendConfig, s
     }
     let url = cfg.submit.url.clone()
     if url.contains("{voice_id}") {
-        let voice: Option<str> = match spec.params.lookup("voice_id") { .Some(.Str { value }) => .Some(value), _ => .None }
         let encoded = try { zonda.https_client.validate_url_path_voice_id(voice)? } catch { e => fail job_https_error(e) }
         url = url.replace("{voice_id}", encoded)
         try { zonda.tools.validate_http_endpoint_url(url, spec.policy)? } catch { e => fail JobError { status: 400, message: e.message() } }
