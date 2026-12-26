@@ -11,7 +11,6 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 
 #include <libswscale/swscale.h>
 
@@ -310,12 +309,6 @@ static void decode_clip(Lane *l, uint64_t job, const char *path, int64_t from, i
     }
     if (due.f && ok) offer(l, job, c, due); else drop(&due);
     if (!any && !lane_gone(l, job)) source_close(s); // another try opens it anew
-}
-
-// Whether two looks at a path found the same file, with the same content.
-static bool same_file(const struct stat *a, const struct stat *b) {
-    return a->st_dev == b->st_dev && a->st_ino == b->st_ino && a->st_size == b->st_size
-        && a->st_mtim.tv_sec == b->st_mtim.tv_sec && a->st_mtim.tv_nsec == b->st_mtim.tv_nsec;
 }
 
 static void *lane_main(void *arg) {

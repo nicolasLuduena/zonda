@@ -1148,6 +1148,18 @@ r5-player-volume-wheel = Volumen: { $percent } %. Gira la rueda para cambiarlo
 r5-player-now = Dónde estás
 r5-player-now-of = Dónde estás. El vídeo entero dura { $whole }
 r5-player-whole = Duración total
+r5-player-unseen = No se puede mostrar { $file }: está dañado o no es un vídeo que Zonda pueda abrir
+r5-player-unheard = No se puede reproducir el sonido de { $file }: { $reason }
+r5-player-unheard-more = { $count ->
+    [one] Tampoco el de 1 archivo más
+   *[other] Tampoco el de { $count } archivos más
+}
+r5-player-sound-refused = está dañado o no es un archivo que Zonda pueda abrir
+r5-player-sound-damaged = el archivo está dañado
+r5-player-sound-silent = el archivo no tiene sonido
+r5-player-sound-gone = el archivo no está
+r5-player-sound-locked = Zonda no tiene permiso para leer el archivo
+r5-player-sound-unreadable = no se puede leer el archivo
 r5-pane = Reproductor y línea de tiempo
 r5-timeline-hint = Pulsa un clip para dividirlo, recortarlo o moverlo
 r5-timeline-empty = Los clips que añadas aparecen aquí

@@ -81,7 +81,56 @@ struct FilmLane { pass: Option<Pass> = .None, whole: bool = false, at: Option<i6
 
 /// A sound on the timeline, in samples: see `Clip` in mixer.c.
 @derive(Eq)
-struct FilmSound { path: str, sha: str, start: i64, end: i64, src: i64, src_end: i64, num: u64, den: u64, gain: f32 }
+struct FilmSound {
+    path: str, sha: str
+    /// The file is there for its sound. A video may have none.
+    only_sound: bool
+     start: i64, end: i64, src: i64, src_end: i64, num: u64, den: u64, gain: f32
+}
+
+/// Why a frame is not what it should be.
+@derive(Eq, Show)
+pub enum Fault {
+    /// It can't be drawn. In the words of what draws it.
+    Frame(str)
+    /// The file at `path` gives no picture. The rest of the frame is drawn.
+    Video { path: str }
+}
+
+/// Why the sound of a file can't be read.
+@derive(Copy, Eq, Show)
+pub enum SoundFault {
+    /// Zonda can't open the file: it is damaged, or something else than it was.
+    Refused
+    /// It breaks off.
+    Damaged
+    /// It has no sound at all.
+    Silent
+    Gone
+    /// Zonda may not read it.
+    Locked
+    Unreadable
+}
+
+/// The file at `path`, whose sound should be heard now and can't be read. `more`: how many others there are.
+@derive(Eq, Show)
+pub struct Unheard { path: str, why: SoundFault, more: u64 = 0 }
+
+/// What mixer.c means by its number. `.None`: the sound is fine.
+fn sound_fault(state: u64) -> Option<SoundFault> {
+    match state {
+        2 => .Some(.Refused),
+        3 => .Some(.Damaged),
+        4 => .Some(.Silent),
+        5 => .Some(.Gone),
+        6 => .Some(.Locked),
+        7 => .Some(.Unreadable),
+        _ => .None,
+    }
+}
+
+/// How much news of the mixer's one refresh hears.
+const NEWS: u64 = 64
 
 /// Plays one composition, round and round. A program has one `Film` or one `Player` at a time: the threads
 /// and the speaker behind them are shared.
@@ -99,6 +148,14 @@ pub struct Film {
     stills: Vec<FilmPhoto> = []
     photos: PhotoDesk = PhotoDesk {}
     sounds: Vec<FilmSound> = []
+    /// What is wrong with each of these, and how many there are of that.
+    sound_faults: Vec<Option<SoundFault>> = []
+    unheard: u64 = 0
+    /// The list that the mixer has of them.
+    plan: u64 = 0
+    /// The mixer has not come to the sound at the cue yet. And since when that is awaited.
+    listens: bool = false
+    listens_ns: Option<u64> = .None
     lanes: Vec<FilmLane>
     grid: Grid = Grid {}
     sound: bool
@@ -143,27 +200,27 @@ pub struct Film {
     planes: render.Yuv420pPlaneData
     stats: FilmStats = FilmStats {}
     /// Why the last frame could not be drawn as it is.
-    fault: Option<str> = .None
+    fault: Option<Fault> = .None
     /// What was wrong with that frame before it was drawn.
-    known: Option<str> = .None
+    known: Option<Fault> = .None
 }
 
 /// Opens the composition and holds its first frame until `play`. The texture appears in `slot`.
 pub fn Film.open(project: zonda.doc.Project, project_dir: str, composition: str, slot: ui.ExternalSlot, sound: Sound, exact: bool) -> Film
     needs { Media, std.sys.Fs, std.sys.Stdio } fails { zonda.doc.DocError } {
     let (duration, clips, stills, sounds, lacks) = read_film(project, project_dir, composition, false)?
-    let on = sound != .Off && Media.sound_open(if sound == .Muted { 1 } else { 0 }) == 1
+    let on = open_sound(sound)
     let lanes: Vec<FilmLane> = []
     for _ in 0..Media.film_lanes() { lanes.push(FilmLane {}) }
     let f = Film {
         composition: composition.clone()
         project_dir: project_dir.clone()
-        slot, exact, duration, clips, stills, sounds, lacks, lanes, sound: on
+        slot, exact, duration, clips, stills, lacks, lanes, sound: on
         photos: PhotoDesk { round: Media.film_round() }
         renderer: render.SceneRenderer.new()
         planes: no_planes()
     }
-    f.send_sounds()
+    f.send_sounds(move sounds)
     f.go(0)
     f
 }
@@ -175,6 +232,10 @@ pub fn Film.close(mut f: Film, mut sh: ui.Window) needs { Media, ui.WindowHost, 
     f.settled = false
     f.lanes = []
     f.clips = []
+    f.sounds = []
+    f.sound_faults = []
+    f.unheard = 0
+    f.listens = false
     Media.mix_close() // first: its thread writes to the ring that sound_close clears
     Media.decode_close()
     if f.sound { Media.sound_close() }
@@ -197,13 +258,12 @@ pub fn Film.edit(mut f: Film, project: zonda.doc.Project) needs { Media, std.sys
     f.clips = clips
     f.stills = stills
     f.photos.start_over(Media.film_round())
-    f.sounds = sounds
-    if heard { f.send_sounds() }
+    if heard { f.send_sounds(move sounds) }
     if moved {
         for lane in mut f.lanes { lane = FilmLane {} }
         for i in 0..f.lanes.len() { Media.film_lane_start(i, "", 0, 0) }
     }
-    if moved { f.wish = .None; f.goto(at) } else if heard { f.cue_at(f.at) }
+    if moved { f.wish = .None; f.goto(at) } else if heard || f.unheard > 0 && !f.playing { f.cue_at(f.at) }
     f.forget_failed()
 }
 
@@ -229,8 +289,7 @@ fn Film.look_again(mut f: Film, project: zonda.doc.Project) needs { Media, std.s
         for i in 0..f.lanes.len() { f.lanes[i] = FilmLane {}; Media.film_lane_start(i, "", 0, 0) }
     }
     if sounds != f.sounds {
-        f.sounds = sounds
-        f.send_sounds()
+        f.send_sounds(move sounds)
         f.cue_at(f.at)
     }
 }
@@ -273,7 +332,8 @@ fn read_film(project: zonda.doc.Project, project_dir: str, composition: str, qui
         let .Some((src, src_end)) = window else { continue }
         let start = s.timeline_in.value / SAMPLE
         sounds.push(FilmSound {
-            path, sha: sha_of(project, s.media_id), start, end: std.num.min((s.timeline_in.value + s.duration.value) / SAMPLE, total.to_i64())
+            path, sha: sha_of(project, s.media_id), only_sound: if project.media.get_view(s.media_id) is .Some(m) { m.kind is .Audio } else { false }
+            start, end: std.num.min((s.timeline_in.value + s.duration.value) / SAMPLE, total.to_i64())
             src: src.to_i64(), src_end: src_end.to_i64()
             num: s.playback_rate.num().to_u64(), den: s.playback_rate.den().to_u64(), gain: s.effective_gain
         })
@@ -296,16 +356,82 @@ fn file_of(project: zonda.doc.Project, project_dir: str, media_id: str, mut know
 
 fn sha_of(project: zonda.doc.Project, media_id: str) -> str { match project.media.get_view(media_id) { .Some(media) => media.sha256.clone(), .None => "" } }
 
-fn Film.send_sounds(f: Film) needs { Media } {
+/// Gives the mixer another list. What it said of a file still counts, until it says something else.
+fn Film.send_sounds(mut f: Film, move sounds: Vec<FilmSound>) needs { Media } {
+    let faults: Vec<Option<SoundFault>> = []
+    f.unheard = 0
+    for s in sounds {
+        let known: Option<SoundFault> = .None
+        for i in 0..f.sound_faults.len() {
+            if f.sound_faults[i] is .Some(why) && f.sounds[i].path == s.path && f.sounds[i].sha == s.sha { known = .Some(why); break }
+        }
+        if known is .Some(_) { f.unheard += 1 }
+        faults.push(known)
+    }
+    f.sounds = sounds
+    f.sound_faults = faults
     if !f.sound { return }
-    Media.mix_plan(f.duration)
-    for s in f.sounds { Media.mix_add(s.path, s.start, s.end, s.src, s.src_end, s.num, s.den, s.gain) }
+    f.plan = Media.mix_plan(f.duration)
+    for i in 0..f.sounds.len() {
+        let s = f.sounds[i]
+        Media.mix_add(s.path, s.start, s.end, s.src, s.src_end, s.num, s.den, s.gain, if f.sound_faults[i] is .Some(_) { 1 } else { 0 }, if s.only_sound { 0 } else { 1 })
+    }
+}
+
+/// Hears what the mixer said of the sounds. It never waits.
+fn Film.hear_mixer(mut f: Film, now_ns: u64) needs { Media } {
+    if !f.sound { return }
+    let waited = false
+    let all = false
+    if f.listens {
+        let since = f.listens_ns ?? now_ns
+        f.listens_ns = .Some(since)
+        waited = now_ns > since + SOUND_WAIT_NS
+        // It says what is wrong before it hands over the samples, or that it could not. In this order.
+        all = Media.sound_ready(f.cue) == 1 && Media.mix_owes() == 0
+    }
+    for _ in 0..NEWS {
+        let plan: u64 = 0
+        let i: u64 = 0
+        let state: u64 = 0
+        if Media.mix_news(mut plan, mut i, mut state) == 0 {
+            if all || waited { f.listens = false }
+            return
+        }
+        if plan != f.plan || i >= f.sounds.len() { continue }
+        let why = sound_fault(state)
+        if f.sound_faults[i] is .Some(_) { f.unheard -= 1 }
+        if why is .Some(_) { f.unheard += 1 }
+        f.sound_faults[i] = why
+    }
+    // There may be more, for the next refresh.
+    f.listens = true
+}
+
+/// The file whose sound belongs to the frame on the screen and can't be read. Picture and other sounds go on
+/// without it. It is tried again in the next round, by a seek, an edit or `play`, and soon after somebody
+/// changed the file. One that gives no picture either is named by `fault` alone.
+pub fn Film.unheard(f: Film) -> Option<Unheard> {
+    if f.unheard == 0 { return .None }
+    let at = f.at % f.duration / SAMPLE
+    let r: Option<Unheard> = .None
+    let named: Set<str> = Set.new()
+    if f.fault is .Some(.Video { path }) { let _ = named.insert(path.clone()) }
+    for i in 0..f.sounds.len() {
+        let .Some(why) = f.sound_faults[i] else { continue }
+        let s = f.sounds[i]
+        if at < s.start || at >= s.end || !named.insert(s.path.clone()) { continue }
+        if r is .Some(first) { r = .Some(Unheard { path: first.path.clone(), why: first.why, more: first.more + 1 }) } else { r = .Some(Unheard { path: s.path.clone(), why }) }
+    }
+    r
 }
 
 /// From now on present a frame after every `pump`: the display reports its timing only then.
 pub fn Film.play(mut f: Film) needs { Media } {
     if !f.playing { f.grid.rested() }
     if f.fault is .Some(_) { f.again = true }
+    // The mixer may have come across a file that is whole again by now.
+    if f.unheard > 0 && !f.playing { f.cue_at(f.at) }
     // The end is the start of the next round.
     if f.rests { f.go((f.at / f.duration + 1) * f.duration) }
     f.playing = true
@@ -357,6 +483,8 @@ fn Film.cue_at(mut f: Film, t: i64) needs { Media } {
     f.at = t
     f.waiting_ns = .None
     f.started_ns = .None
+    f.listens = f.sound
+    f.listens_ns = .None
     if f.sound { Media.mix_cue(f.cue, t / SAMPLE) }
 }
 
@@ -372,18 +500,19 @@ pub fn Film.stats(f: Film) -> FilmStats { f.stats }
 /// videos can't be read, and then the texture shows the rest. Time goes on all the same. An edit, a seek or
 /// `play` tries again; so does the next frame when this one couldn't be drawn, and the next round when a
 /// video couldn't be read.
-pub fn Film.fault(f: Film) -> Option<str> { f.fault.clone() }
+pub fn Film.fault(f: Film) -> Option<Fault> { f.fault.clone() }
 /// Whether the frame at `position` is drawn, with everything on it.
 pub fn Film.is_settled(f: Film) -> bool { f.settled && f.wish is .None }
 
 /// Whether `pump` may have something to do.
-pub fn Film.is_busy(f: Film) -> bool { f.playing || !f.is_settled() || (f.edited || f.moved || f.photos.waiting() > 0) && f.gpu is .Some(_) }
+pub fn Film.is_busy(f: Film) -> bool { f.playing || !f.is_settled() || f.listens || (f.edited || f.moved || f.photos.waiting() > 0) && f.gpu is .Some(_) }
 
 /// Call once per refresh, before drawing the window, with the time that refresh will be on the screen.
 /// `project` is the one given last. Where the display reports its timing, that goes before `shown_ns` and
 /// `refresh_ns`. Returns whether the texture shows something else now.
 pub fn Film.pump(mut f: Film, project: zonda.doc.Project, view: FilmView, mut sh: ui.Window, shown_ns: u64, refresh_ns: u64) -> bool
     needs { Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } {
+    f.hear_mixer(shown_ns)
     let same_view = f.view.width == view.width && f.view.height == view.height && f.view.rect == view.rect && same_guides(f.view.guides, view.guides)
     let same_gpu = f.meet_gpu(project, sh)
     if !f.is_busy() && same_view && same_gpu { return false }
@@ -413,11 +542,11 @@ pub fn Film.pump(mut f: Film, project: zonda.doc.Project, view: FilmView, mut sh
     f.fill_lanes(t)
     f.fill_photos(t)
     let on = zonda.time.Ticks.new(t % f.duration)
-    let why: Option<str> = .None
-    let seen = try { zonda.doc.eval_with_policy(project, f.composition, on, .Built_in)?.frame } catch { e => { why = .Some(e.message()); empty_frame(project, f.composition) } }
+    let why: Option<Fault> = .None
+    let seen = try { zonda.doc.eval_with_policy(project, f.composition, on, .Built_in)?.frame } catch { e => { why = .Some(.Frame(e.message())); empty_frame(project, f.composition) } }
     if f.laid is .Some(l) { lay_in(mut seen, l) }
     let frame = f.take_pictures(move seen, t)
-    if why is .None { why = frame.unread.clone() }
+    if why is .None && frame.unread is .Some(path) { why = .Some(.Video { path: path.clone() }) }
     f.at = t
     if f.started_ns is .Some(_) {
         f.rests = false
@@ -604,7 +733,7 @@ fn Film.find_picture(mut f: Film, mut v: zonda.doc.EvaluatedVideoLayer, t: i64, 
         if state == 0 { r.missing = true; return false }
         // The file has no picture, or doesn't open. One that isn't there is among the missing media.
         let path = if f.lanes[i].pass is .Some(p) { f.clips[p.clip].path.clone() } else { "" }
-        if !path.is_empty() { r.unread = .Some("${std.path.file_name(path) ?? path}: not a video that Zonda can open") }
+        if !path.is_empty() { r.unread = .Some(path) }
         return false
     }
     if !f.lanes[i].uploaded && f.upload(i) {
@@ -743,7 +872,7 @@ fn Film.leave_gpu(mut f: Film) needs { render.Wgpu, render.Memory } {
 
 /// Draws the frame into the slot's texture, or the empty canvas when it can't be drawn: then `fault` says
 /// why. It says `why` when that is known before. False: the texture is as it was.
-fn Film.draw(mut f: Film, project: zonda.doc.Project, move seen: zonda.doc.EvaluatedFrame, move why: Option<str>, view: FilmView, mut sh: ui.Window) -> bool
+fn Film.draw(mut f: Film, project: zonda.doc.Project, move seen: zonda.doc.EvaluatedFrame, move why: Option<Fault>, view: FilmView, mut sh: ui.Window) -> bool
     needs { ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } {
     if f.gpu is .None || view.width == 0 || view.height == 0 { return false }
     if f.edited { let _ = f.renderer.load_project_fonts(f.project_dir, project) }
@@ -793,7 +922,7 @@ fn Film.paint(mut f: Film, frame: render.EvaluatedFrame, view: FilmView, mut sh:
     if done is .Err(e) {
         if made is .Some(held) { let new = held; new.close() }
         if e is .DeviceLost { .. } { f.leave_gpu() }
-        f.fault = .Some(e.message())
+        f.fault = .Some(.Frame(e.message()))
         return false
     }
     if made is .Some(new) && std.mem.replace(mut f.target, .Some(new)) is .Some(held) { let old = held; old.close() }

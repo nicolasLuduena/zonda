@@ -26,6 +26,11 @@ void source_close(Source *s) {
     avformat_close_input(&s->fmt);
 }
 
+bool same_file(const struct stat *a, const struct stat *b) {
+    return a->st_dev == b->st_dev && a->st_ino == b->st_ino && a->st_size == b->st_size
+        && a->st_mtim.tv_sec == b->st_mtim.tv_sec && a->st_mtim.tv_nsec == b->st_mtim.tv_nsec;
+}
+
 // The stream to use, or -1. Cover art is a video stream to FFmpeg, but never to Zonda.
 static int pick_stream(AVFormatContext *fmt, enum AVMediaType type) {
     int best = av_find_best_stream(fmt, type, -1, -1, NULL, 0);
@@ -63,6 +68,7 @@ bool source_open(Source *s, const char *path, enum AVMediaType type, int threads
         if (r >= 0) r = AVERROR(ERANGE);
     }
     if (r < 0) fprintf(stderr, "player: %s: %s\n", path, why[0] ? why : av_err2str(r));
+    s->error = r < 0 ? r : AVERROR_STREAM_NOT_FOUND;
     source_close(s);
     return false;
 }
@@ -74,6 +80,7 @@ bool source_seek(Source *s, int64_t at) {
     if (avformat_seek_file(s->fmt, -1, INT64_MIN, (int64_t)us, (int64_t)us, 0) < 0) return false;
     avcodec_flush_buffers(s->dec);
     s->drained = false;
+    s->error = 0;
     return true;
 }
 
@@ -86,15 +93,17 @@ bool source_next(Source *s, AVFrame *f) {
         if (r == AVERROR_EOF || s->drained) return false;
         r = av_read_frame(s->fmt, s->packet);
         if (r == AVERROR_INVALIDDATA) {
-            if (++bad_read >= MAX_INVALID) return false;
+            if (++bad_read >= MAX_INVALID) { s->error = r; return false; }
             continue;
         }
         bad_read = 0;
         s->drained = r < 0;
+        if (r < 0 && r != AVERROR_EOF) s->error = r;
+        if (r >= 0 && s->packet->stream_index == s->stream) s->fed = true;
         if (r < 0 || s->packet->stream_index == s->stream) {
             int sr = avcodec_send_packet(s->dec, r < 0 ? NULL : s->packet);
             if (sr == AVERROR_INVALIDDATA) {
-                if (++bad_send >= MAX_INVALID) { av_packet_unref(s->packet); return false; }
+                if (++bad_send >= MAX_INVALID) { s->error = sr; av_packet_unref(s->packet); return false; }
             } else if (sr >= 0) {
                 bad_send = 0;
             }
