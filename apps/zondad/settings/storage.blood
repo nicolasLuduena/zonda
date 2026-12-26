@@ -1,0 +1,174 @@
+/// How much room Zonda's caches and models take, and the clearing of what can be made again.
+///
+/// Only the folders named here are ever looked at: `<project>/.zonda/cache/`, the cache of the app and the folder
+/// of its models. What else a project has is not in them. Each folder on the way is opened and compared with what
+/// was seen there, and everything below it is reached through the open folder. So no link is followed, not even
+/// one that takes a folder's place while we work, and nothing outside is counted or removed.
+namespace zondad
+
+/// How deep and how far a walk goes at most.
+const MAX_CACHE_DEPTH: u64 = 8
+const MAX_CACHE_ENTRIES: u64 = 100_000
+
+/// A folder of ours: `parts` below `base`, which the user chose and which may lie behind links.
+@derive(Eq, Show)
+struct CacheRoot { base: str, parts: Vec<str> }
+
+/// What the files in a cache are for.
+@derive(Copy, Eq, Show)
+enum CacheKind {
+    /// Left by renders, imports and agents.
+    Temporary,
+    /// Pictures of films and sounds, made again when somebody looks.
+    Regenerable,
+    /// Downloaded once. These are never removed.
+    Model,
+}
+
+fn CacheKind.of_folder(name: str) -> CacheKind {
+    match name { "thumbnails" | "waveforms" | "filmstrips" => .Regenerable, "models" => .Model, _ => .Temporary }
+}
+
+@derive(Eq, Show, std.Json)
+struct StorageUse {
+    temporary_bytes: u64 = 0,
+    regenerable_bytes: u64 = 0,
+    model_bytes: u64 = 0,
+    /// Something was not looked at: a link in a folder's place, a folder that we may not read, or too much of all.
+    is_partial: bool = false,
+}
+
+@derive(std.Json)
+struct ClearedReply { freed_bytes: u64, storage: StorageUse }
+
+/// The cache of the app. A configuration folder that somebody chose has it inside, like everything of that Zonda.
+/// The other one is below `zonda/app`, as developers have their tools beside it.
+fn app_cache_root(config_dir: str) -> Option<CacheRoot> needs { std.sys.Env } { own_root(config_dir, "XDG_CACHE_HOME", ".cache", ["zonda", "app"], "cache") }
+
+fn models_root(config_dir: str) -> Option<CacheRoot> needs { std.sys.Env } { own_root(config_dir, "XDG_DATA_HOME", ".local/share", ["zonda", "models"], "models") }
+
+fn own_root(config_dir: str, name: str, in_home: str, parts: Vec<str>, in_config: str) -> Option<CacheRoot> needs { std.sys.Env } {
+    if config_dir != "" { return if climbs(config_dir) { .None } else { .Some(CacheRoot { base: config_dir.clone(), parts: [in_config.clone()] }) } }
+    let base = if variable(name) is .Some(xdg) { xdg } else if variable("HOME") is .Some(home) { std.path.join(home, in_home) } else { return .None }
+    if is_sound_folder(base) { .Some(CacheRoot { base, parts: parts.clone() }) } else { .None }
+}
+
+/// What a clearing leaves alone.
+struct Clearing {
+    /// Files that the project uses, by their real paths.
+    used: Vec<str>,
+    /// What was written after this is somebody's new work.
+    began: std.time.Timestamp,
+}
+
+/// One walk through the caches. With a `clearing` it removes what it may.
+struct CacheWalk { found: StorageUse = StorageUse {}, entries: u64 = 0, clearing: Option<Clearing> = .None, freed: u64 = 0 }
+
+fn CacheWalk.root(mut w: CacheWalk, root: CacheRoot, whole: Option<CacheKind>) needs { std.sys.Fs } {
+    // Nothing has been put there yet.
+    let base = std.sys.Fs.resolve(root.base) ?? return
+    w.enter(base, base, root.parts, whole, 0, .None)
+}
+
+/// Goes into the folder at `at`, which is `real` to everybody else, down to `rest` and through all that is there.
+/// `kind` is that of all files in it, if it is known by now.
+fn CacheWalk.enter(mut w: CacheWalk, at: str, real: str, rest: [str], kind: Option<CacheKind>, depth: u64, dev: Option<u64>) needs { std.sys.Fs } {
+    let looked = try std.sys.Fs.lstat(at)
+    let .Ok(seen) = looked else { if !(looked is .Err(e) && e.kind is .NotFound) { w.found.is_partial = true }; return }
+    // Another file system may be mounted below the cache, and is not ours.
+    if !(seen.kind is .Dir) || (dev is .Some(d) && d != seen.dev) { w.found.is_partial = true; return }
+    let opened = try std.sys.Fs.open(at, .ReadNonBlockNoFollow)
+    let fd = match move opened { .Ok(fd) => fd, .Err(_) => { w.found.is_partial = true; return } }
+    defer std.sys.Fs.close_quiet(move fd)
+    let held = std.sys.Fs.stat_fd(fd) ?? { w.found.is_partial = true; return }
+    if held.file_id() != seen.file_id() { w.found.is_partial = true; return }
+    // The way through the open folder leads to that very one, whatever has its name by now.
+    let here = "/proc/self/fd/${fd.borrow().raw_fd()}"
+    if rest.len > 0 { w.enter("${here}/${rest[0]}", "${real}/${rest[0]}", rest[1..rest.len], kind, depth, .None); return }
+    let names = std.sys.Fs.list("${here}/.") ?? { w.found.is_partial = true; return }
+    for one in names {
+        if w.entries >= MAX_CACHE_ENTRIES { w.found.is_partial = true; return }
+        w.entries += 1
+        let below = "${here}/${one.name}"
+        let path = "${real}/${one.name}"
+        let entry = std.sys.Fs.lstat(below) ?? continue
+        match entry.kind {
+            .Dir => {
+                if depth + 1 >= MAX_CACHE_DEPTH { w.found.is_partial = true; continue }
+                let of = kind ?? CacheKind.of_folder(one.name)
+                w.enter(below, path, [], .Some(of), depth + 1, .Some(held.dev))
+                // The folders right in the cache stay. With the slash, only an empty folder goes.
+                if w.clearing is .Some(_) && depth > 0 && of != .Model { std.sys.Fs.remove("${below}/") ?? () }
+            }
+            .File => w.file(below, path, entry, kind ?? .Temporary),
+            // A link is not even looked at, let alone removed.
+            _ => (),
+        }
+    }
+}
+
+fn CacheWalk.file(mut w: CacheWalk, at: str, real: str, entry: std.sys.Stat, kind: CacheKind) needs { std.sys.Fs } {
+    if w.clearing is .Some(c) && kind != .Model && entry.modified <= c.began && !c.used.contains(real) {
+        if (try std.sys.Fs.remove(at)) is .Ok(_) { w.freed += entry.len; return }
+    }
+    match kind {
+        .Temporary => w.found.temporary_bytes += entry.len,
+        .Regenerable => w.found.regenerable_bytes += entry.len,
+        .Model => w.found.model_bytes += entry.len,
+    }
+}
+
+/// Walks through the caches of the app and of `project`, which is a real path or `""`. The models are only counted.
+fn CacheWalk.all(mut w: CacheWalk, project: str, facts: Facts) needs { std.sys.Fs } {
+    if project != "" { w.root(CacheRoot { base: project.clone(), parts: [zonda.doc.INTERNALS_DIR_NAME, CACHE_DIR_NAME] }, .None) }
+    if facts.app_cache is .Some(root) { w.root(root, .None) }
+    if facts.models is .Some(root) { w.root(root, .Some(.Model)) }
+}
+
+fn storage_reply(query: str, facts: Facts) -> Reply needs { std.sys.Fs } fails { EditError } {
+    let asked = try { only_parameter(query, "project_dir")? } catch { Failure { message } => fail EditError.Refused { status: 400, message } }
+    let project = match asked { .Some(path) => validate_existing_project_dir_no_symlinks(path)?, .None => "" }
+    let w = CacheWalk {}
+    w.all(project, facts)
+    Reply { status: 200, body: std.json.encode(w.found) }
+}
+
+/// Clears the cache of the app, and that of the project if the request names one. Not while something
+/// works in the project that may have put files there.
+fn Desk.clear_cache(mut d: Desk, body: [u8], facts: Facts) -> Reply needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
+    let asked = read_edit_body(body, [], ["project_dir"])?
+    let clearing = Clearing { used: [], began: std.sys.Clock.wall() }
+    let project = ""
+    if asked.texts.get_cloned("project_dir") is .Some(path) {
+        if facts.cache_user is .Some(who) { fail EditError.Busy { reason: "the cache is in use: the project has ${who}" } }
+        let _ = validate_existing_project_dir_no_symlinks(path)?
+        d.open(path)?
+        let .Some(s) = d.session else { fail not_open() }
+        project = d.project.clone()
+        clearing.used = linked_files(s.store.project())
+    }
+    let w = CacheWalk { clearing: .Some(clearing) }
+    w.all(project, facts)
+    let after = CacheWalk {}
+    after.all(project, facts)
+    Reply { status: 200, body: std.json.encode(ClearedReply { freed_bytes: w.freed, storage: after.found }) }
+}
+
+/// Where the media that the project only refers to really is.
+fn linked_files(project: zonda.doc.Project) -> Vec<str> needs { std.sys.Fs } {
+    let paths: Vec<str> = []
+    for id in zonda.doc.sorted_keys(project.media) {
+        let .Some(media) = project.media.get_cloned(id) else { continue }
+        if media.storage is .PathReference { paths.push(std.sys.Fs.resolve(media.asset_path) ?? media.asset_path) }
+    }
+    paths
+}
+
+/// What goes on in `project` that may need its cache, or `None`.
+fn Front.cache_user(f: Front, project: str) -> Option<str> {
+    if export_has_active_for_project(f.exports, project) { return .Some("an active export job") }
+    if f.media.store.active_in(project) { return .Some("an active media job") }
+    if f.edits.listening.contains(project) { return .Some("an active transcription") }
+    if (f.chat_turns.get_cloned(project) ?? 0) > 0 { return .Some("a chat turn in progress") }
+    .None
+}

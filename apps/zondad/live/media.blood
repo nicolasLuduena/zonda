@@ -45,10 +45,10 @@ fn follow_media(orders: std.sync.Channel<LiveOrder>, done: std.sync.Channel<Done
         for order in given {
             look_at = 0
             match order {
-                .Follow { projects: open } => {
+                .Follow { projects: open, listened } => {
                     let kept: Vec<LiveProject> = []
                     for p in projects { if open.contains(p.dir) { kept.push(p.clone()) } }
-                    for dir in open { if dir != "" && !kept.any(|p| p.dir == dir) { kept.push(LiveProject.of(dir, now)) } }
+                    for dir in open { if dir != "" && !kept.any(|p| p.dir == dir) { kept.push(LiveProject.of(dir, now, listened)) } }
                     projects = move kept
                 }
                 .Look { project } => for p in mut projects { if p.dir == project { p.reread(now) } }
@@ -116,11 +116,14 @@ fn is_plain_path(dir: str, asset_path: str) -> bool needs { std.sys.Fs } {
 
 fn lies_in(path: str, folder: str) -> bool { path == folder || path.starts_with("${folder}/") }
 
-/// What the files are like now is taken for what the project knows: only what changes from here on is news.
-fn LiveProject.of(dir: str, now: u64) -> LiveProject needs { std.sys.Fs } {
+/// What the files are like now is taken for what the project knows: only what changes from here on is news. Unless
+/// nobody `listened` before: then each file is compared with its record.
+fn LiveProject.of(dir: str, now: u64, listened: bool = true) -> LiveProject needs { std.sys.Fs } {
     let p = LiveProject { dir: dir.clone() }
     p.reread(now)
-    for f in mut p.files { f.judged = .Some(Judged { stamp: f.stamp, had: f.media.sha256.clone(), gets: f.media.sha256.clone() }) }
+    for f in mut p.files {
+        f.judged = if listened { .Some(Judged { stamp: f.stamp, had: f.media.sha256.clone(), gets: f.media.sha256.clone() }) } else { .None }
+    }
     p
 }
 
@@ -240,17 +243,25 @@ fn Desk.take_files(mut d: Desk, found: FilesFound) -> Option<Change> needs { std
     .Some(Change { project: d.project.clone(), base: revision, revision, event })
 }
 
+/// Listens, or stops, as the user wants it by now.
+fn Front.follow_preferences(mut f: Front) needs { std.sys.Fs } {
+    let wanted = preferences_or_default(f.default_config_dir.clone() ?? "").live_reload_enabled
+    if wanted && !f.live_reload { f.live_resumes = true }
+    f.live_reload = wanted
+}
+
 /// Tells the two listening tasks which projects are open, and which of them may have other media now.
 fn Front.give_live(mut f: Front, media: std.sync.Channel<LiveOrder>, plugins: std.sync.Channel<LiveOrder>) {
     let open: Vec<str> = []
     for feed in f.feeds {
         let dir = feed.project.clone() ?? ""
-        if feed.open && !open.contains(dir) { open.push(dir) }
+        if f.live_reload && feed.open && !open.contains(dir) { open.push(dir) }
     }
     if open != f.live_projects {
-        let _ = media.send(.Follow { projects: open.clone() })
-        let _ = plugins.send(.Follow { projects: open.clone() })
+        let _ = media.send(.Follow { projects: open.clone(), listened: !f.live_resumes })
+        let _ = plugins.send(.Follow { projects: open.clone(), listened: !f.live_resumes })
         f.live_projects = move open
     }
+    f.live_resumes = false
     for project in move std.mem.take(mut f.live_looks) { let _ = media.send(.Look { project }) }
 }

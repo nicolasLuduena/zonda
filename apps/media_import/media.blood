@@ -877,6 +877,9 @@ pub fn smart_media_import(
     let magic_slice = magic.slice(0, magic_len)
     let requested_name = requested_asset_name(source_path, options.asset_file_name)?
     let explicit_name = options.asset_file_name.is_some()
+    let canonical_source = bytes_prefix_to_str(canon_buf.view_of(), canon_len)?
+    let must_copy = options.is_ai_generated || canonical_source.starts_with("$canonical_project/${zonda.doc.INTERNALS_DIR_NAME}/")
+    let only_refers = options.copy is .Never && !must_copy
 
     // 1. Font candidates (checked before image & FFmpeg probes).
     if is_font_candidate(source_path, magic_slice.view_of()) {
@@ -920,11 +923,16 @@ pub fn smart_media_import(
         }
         let actual_img = img_bytes.slice(0, img_len)
         let (width, height, probed_len, digest) = probe_image_bytes(actual_img.view_of(), size_bytes, source_path)?
-        let (asset_path, _) = copy_asset_ffi(canonical_project, source_path, requested_name, explicit_name, digest)?
+        let (storage, asset_path): (zonda.doc.MediaStorage, str) = if only_refers {
+            (zonda.doc.MediaStorage.PathReference, canonical_source)
+        } else {
+            let (ap, _) = copy_asset_ffi(canonical_project, source_path, requested_name, explicit_name, digest)?
+            (zonda.doc.MediaStorage.CopiedAsset, ap)
+        }
         let media = zonda.doc.SmartMedia {
             id: media_id.clone(),
             kind: .Image,
-            storage: .CopiedAsset,
+            storage,
             asset_path,
             sha256: digest,
             size_bytes: probed_len,
@@ -940,13 +948,18 @@ pub fn smart_media_import(
     let (media_kind, width, height, duration) = probe_container(source_path)?
 
     let digest = sha256_file(source_path)?
-    let should_copy = size_bytes <= MAX_COPY_IMPORT_BYTES || options.is_ai_generated
+    let should_copy = must_copy || match options.copy {
+        .UpTo { bytes } => size_bytes <= bytes,
+        .Always => true,
+        .Never => false,
+    }
 
     let (storage, asset_path): (zonda.doc.MediaStorage, str) = if should_copy {
         let (ap, _) = copy_asset_ffi(canonical_project, source_path, requested_name, explicit_name, digest)?
         (zonda.doc.MediaStorage.CopiedAsset, ap)
+    } else if only_refers {
+        (zonda.doc.MediaStorage.PathReference, canonical_source)
     } else {
-        let canonical_source = bytes_prefix_to_str(canon_buf.view_of(), canon_len)?
         let csbytes = std.bytes.of_str(canonical_source)
         let pbytes = std.bytes.of_str(canonical_project)
         if MediaImportFfi.is_same_filesystem(csbytes.view_of(), pbytes.view_of()) != 0 {
