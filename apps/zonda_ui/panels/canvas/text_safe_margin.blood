@@ -128,10 +128,24 @@ priv fn find_composition_id_for_page(project: zonda.doc.Project, page: zonda.doc
     id_match
 }
 
+/// What the layers of a page follow, by the layer. Each layer looking for its own among all of them made a
+/// page of 500 layers cost more than everything else in the window.
+priv fn bindings_by_layer(project: zonda.doc.Project, composition_id: Option<str>, page_id: str) -> Map<str, Vec<zonda.doc.LayerVariableBinding>> {
+    let by_layer: Map<str, Vec<zonda.doc.LayerVariableBinding>> = Map.new()
+    let .Some(comp_id) = composition_id else { return by_layer }
+    for b in project.variable_bindings {
+        if b.page_id != page_id || b.composition_id != comp_id { continue }
+        let own = by_layer.get(b.layer_id) ?? []
+        own.push(b.clone())
+        by_layer.insert(b.layer_id.clone(), move own)
+    }
+    by_layer
+}
+
+/// `bound`: what this layer follows.
 priv fn resolve_text_layer_with_bindings(
     project: zonda.doc.Project,
-    composition_id: Option<str>,
-    page_id: str,
+    bound: [zonda.doc.LayerVariableBinding],
     layer: zonda.doc.Layer,
 ) -> Option<ResolvedTextLayer> {
     if !layer.visible { return .None }
@@ -141,26 +155,14 @@ priv fn resolve_text_layer_with_bindings(
     let resolved_text = text.clone()
     let resolved_style = style.clone()
 
-    if composition_id is .Some(comp_id) {
-        if project.layer_binding(comp_id, page_id, layer.id, .Opacity) is .Some(var_id)
-            && project.variable(var_id.as_str()) is .Some(v)
-            && v.value is .Scalar(op) {
-            resolved_opacity = op
-        }
-        if project.layer_binding(comp_id, page_id, layer.id, .TextContent) is .Some(var_id)
-            && project.variable(var_id.as_str()) is .Some(v)
-            && v.value is .String(bound_text) {
-            resolved_text = bound_text.clone()
-        }
-        if project.layer_binding(comp_id, page_id, layer.id, .TextFontFamily) is .Some(var_id)
-            && project.variable(var_id.as_str()) is .Some(v)
-            && v.value is .Font(bound_family) {
-            resolved_style.font_family = bound_family.clone()
-        }
-        if project.layer_binding(comp_id, page_id, layer.id, .TextFontSize) is .Some(var_id)
-            && project.variable(var_id.as_str()) is .Some(v)
-            && v.value is .Scalar(bound_size) {
-            resolved_style.font_size = bound_size
+    for b in bound {
+        let .Some(v) = project.variables.get_view(b.variable_id.raw) else { continue }
+        match (b.property, v.value) {
+            (.Opacity, .Scalar(op)) => resolved_opacity = op
+            (.TextContent, .String(bound_text)) => resolved_text = bound_text.clone()
+            (.TextFontFamily, .Font(bound_family)) => resolved_style.font_family = bound_family.clone()
+            (.TextFontSize, .Scalar(bound_size)) => resolved_style.font_size = bound_size
+            _ => {}
         }
     }
 
@@ -347,16 +349,29 @@ pub fn evaluate_single_text_layer_overflow_with_measurer(
     daemon_overflows: Option<[LayerTextOverflow]>,
     measure_span: |str, zonda.doc.TextStyle| -> f32,
 ) -> Option<EvaluatedTextMeasurement> {
+    let comp_id: Option<str> = match composition_id {
+        .Some(cid) => .Some(cid.clone()),
+        .None => find_composition_id_for_page(project, page),
+    }
+    let bound = bindings_by_layer(project, comp_id, page.id).get(layer.id) ?? []
+    evaluate_with_bindings(project, bound.view_of(), page, layer, effective_transform, daemon_overflows, measure_span)
+}
+
+priv fn evaluate_with_bindings(
+    project: zonda.doc.Project,
+    bound: [zonda.doc.LayerVariableBinding],
+    page: zonda.doc.Page,
+    layer: zonda.doc.Layer,
+    effective_transform: zonda.doc.Transform2D,
+    daemon_overflows: Option<[LayerTextOverflow]>,
+    measure_span: |str, zonda.doc.TextStyle| -> f32,
+) -> Option<EvaluatedTextMeasurement> {
     if (try effective_transform.validate()) is .Err(_)
         || std.f32.abs(effective_transform.scale_x) <= 0.0
         || std.f32.abs(effective_transform.scale_y) <= 0.0 {
         return .None
     }
-    let comp_id: Option<str> = match composition_id {
-        .Some(cid) => .Some(cid.clone()),
-        .None => find_composition_id_for_page(project, page),
-    }
-    let .Some(resolved) = resolve_text_layer_with_bindings(project, comp_id, page.id, layer) else {
+    let .Some(resolved) = resolve_text_layer_with_bindings(project, bound, layer) else {
         return .None
     }
     let resolved_font_size = resolved.style.font_size
@@ -411,15 +426,17 @@ pub fn measure_page_text_layers_in_view<M>(
         .None => find_composition_id_for_page(project, page),
     }
     let out: Map<str, EvaluatedTextMeasurement> = Map.new()
+    let bindings = bindings_by_layer(project, comp_id, page.id)
     for layer in page.layers {
         if !(layer.content is .Text { .. }) { continue }
         let eff = match transform_override {
             .Some((oid, tr)) if oid == layer.id => tr,
             _ => layer.transform,
         }
-        if evaluate_single_text_layer_overflow_with_measurer(
+        let bound = bindings.get(layer.id) ?? []
+        if evaluate_with_bindings(
             project,
-            comp_id,
+            bound.view_of(),
             page,
             layer,
             eff,
