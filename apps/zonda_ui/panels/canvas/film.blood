@@ -1,0 +1,111 @@
+/// A film that stands still, as a page: its clips at the playhead are the layers. So all that pages have for
+/// picking a layer, moving it and pulling its corners works on a film too, and only what comes out is another
+/// command. The player draws the clip that is pulled, from the first move on until the project has the change.
+namespace zonda_ui.panels.canvas
+
+/// The id of such a page.
+const FILM_PAGE: str = "film"
+/// How far a press may slip before it pulls, in points: a press alone plays or picks.
+priv const PULL_FROM: f32 = 3.0
+
+/// What the press that is held does.
+@derive(Copy)
+struct FilmPress {
+    /// It plays when it is let go where it was.
+    plays: bool = false
+    pulled: bool = false
+}
+
+/// The clip where the hand has it.
+@derive(Eq)
+pub struct PulledClip { track_id: str, clip_id: str, transform: zonda.doc.Transform2D }
+
+/// No id has a line break in it.
+priv fn clip_key(track_id: str, clip_id: str) -> str { "$track_id\n$clip_id" }
+
+fn clip_of_key(key: str) -> Option<(str, str)> {
+    let .Some(at) = (try { Option<u64>.Some(key.find("\n")?) } catch { _ => .None }) else { return .None }
+    .Some(("${key[..at]}", "${key[at + 1..]}"))
+}
+
+/// The open film's name and its clips that are seen at the playhead, the lowest first. Captions lie where their
+/// style says, so they are not among them.
+fn film_page(desk: zonda_ui.Desk) -> Option<(str, zonda.doc.Page)> {
+    let .Some(m) = desk.mirror else { return .None }
+    let .Some(comp_id) = desk.active_composition_id() else { return .None }
+    let .Some(comp) = m.project.compositions.get_view(comp_id) else { return .None }
+    match comp.body {
+        .Static { .. } => .None
+        .Timed { timeline } => {
+            let at = player.seen_at(desk.playhead, timeline.duration).value
+            let layers: Vec<zonda.doc.Layer> = []
+            for track in timeline.tracks {
+                if !track.visible || track.kind == .Caption { continue }
+                for c in track.clips {
+                    if at < c.timeline_in.value || at >= c.timeline_in.value + c.duration.value || c.opacity <= 0.0 { continue }
+                    layers.push(zonda.doc.Layer { id: clip_key(track.id, c.id), name: c.name.clone(), visible: true, opacity: c.opacity, transform: c.transform, content: .Image { media_id: c.media_id.clone() } })
+                }
+            }
+            .Some((comp_id, zonda.doc.Page { id: FILM_PAGE, name: comp.name.clone(), width: timeline.width, height: timeline.height, background: timeline.background, layers }))
+        }
+    }
+}
+
+/// The open page, or the film as one.
+fn State.open_page(s: State, desk: zonda_ui.Desk) -> Option<(str, zonda.doc.Page)> {
+    let .Some(active) = s.active_static else { return film_page(desk) }
+    let .Some(page) = resolve_active_static_page(desk.mirror, s.active_static, desk.layout.selection.selected_deliverable_id) else { return .None }
+    .Some((active.composition_id.clone(), page))
+}
+
+/// The layer that is picked, or the clip that is picked in the timeline.
+fn State.picked_on_page(s: State, desk: zonda_ui.Desk) -> Option<str> {
+    if s.active_static is .Some(_) { return desk.layout.selection.selected_layer_id.clone() }
+    if desk.selected_timeline_clip is .Some(c) && !c.is_audio { .Some(clip_key(c.track_id, c.clip_id)) } else { .None }
+}
+
+/// Outline and corners of the clip that is picked, when it is seen at the playhead.
+fn State.film_overlay(s: State, desk: zonda_ui.Desk, vp: zonda.canvas_math.CanvasViewportTransform) -> Option<zonda.canvas_math.SelectedLayerOverlay> {
+    if desk.shows_preview_picture() || desk.over_canvas is .Some(_) { return .None }
+    let .Some(m) = desk.mirror else { return .None }
+    let picked = if s.manipulation.active_drag is .Some(drag) { Option<str>.Some(drag.layer_id.clone()) } else { s.picked_on_page(desk) }
+    let .Some(id) = picked else { return .None }
+    let .Some((_, page)) = film_page(desk) else { return .None }
+    let .Some(at) = page.layers.find_index(|l| l.id == id) else { return .None }
+    let size = zonda.canvas_math.layer_natural_size(m.project, page.layers[at])
+    if size is .None { return .None }
+    zonda.canvas_math.compute_selected_layer_overlay_with_size(m.project, page, id, s.effective_selected_layer_transform(id), vp, size)
+}
+
+/// For the player, which draws it there.
+pub fn State.pulled_clip(s: State) -> Option<PulledClip> {
+    if s.active_static is .Some(_) { return .None }
+    let (key, transform) = if s.manipulation.active_drag is .Some(drag) { (drag.layer_id.clone(), drag.preview_transform) }
+        else if s.pending_layer_preview is .Some(p) { (p.layer_id.clone(), p.transform) }
+        else { return .None }
+    let .Some((track_id, clip_id)) = clip_of_key(key) else { return .None }
+    .Some(PulledClip { track_id, clip_id, transform })
+}
+
+/// Nothing is pulled on a film that plays, nor what is no longer at the playhead. Says whether that ended a pull.
+pub fn State.tend_film(mut s: State, desk: zonda_ui.Desk, plays: bool) -> bool {
+    if s.active_static is .Some(_) { return false }
+    let .Some(drag) = s.manipulation.active_drag else { return false }
+    let there = !plays && film_page(desk) is .Some((_, page)) && page.layers.any(|l| l.id == drag.layer_id)
+    if !there { s.cancel_active_drag() }
+    !there
+}
+
+/// A clip was pulled and is let go: one change, and one step to undo.
+fn State.finish_film_pull(mut s: State, drag: zonda.canvas_math.ActiveLayerDrag, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let _ = s.manipulation.cancel_drag()
+    if !zonda.canvas_math.transform_exceeds_epsilon(drag.start_transform, drag.preview_transform) { return }
+    let .Some((track_id, clip_id)) = clip_of_key(drag.layer_id) else { return }
+    let label = desk.say(if drag.mode is .Move { "canvas-tx-move-clip" } else { "canvas-tx-scale-clip" })
+    let made = try {
+        zonda.proto.Transaction.single(label, .UpdateClip { composition_id: drag.composition_id.clone(), track_id, clip_id, transform: .Some(drag.preview_transform) })?.to_json_pretty()?
+    }
+    let .Ok(transaction) = move made else { return }
+    s.pending_layer_preview = .Some(PendingLayerPreview { composition_id: drag.composition_id.clone(), page_id: FILM_PAGE, layer_id: drag.layer_id.clone(), transform: drag.preview_transform })
+    out.ask(.Edit { tag: TAG_TRANSFORM_LAYER, transaction })
+}

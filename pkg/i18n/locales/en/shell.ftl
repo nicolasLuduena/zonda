@@ -315,6 +315,10 @@ canvas-handle-bottom-right-label = Scale bottom-right corner
 canvas-tx-move-layer = Move layer
 canvas-tx-scale-layer = Scale layer
 canvas-selection-readout = Layer { $name } · X { $x } · Y { $y } · Scale { $scaleX }% × { $scaleY }%
+canvas-clip-bounds-label = Selected clip
+canvas-clip-readout = { $name } · X { $x } · Y { $y } · Scale { $scaleX }% × { $scaleY }%
+canvas-tx-move-clip = Move clip on the picture
+canvas-tx-scale-clip = Resize clip
 
 # Left Sidebar Deliverables management (U3a)
 deliverables-rename-button = Rename

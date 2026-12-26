@@ -129,6 +129,9 @@ pub struct Film {
     again: bool = false
     /// The project's texts, shapes or fonts may have changed since.
     edited: bool = true
+    /// A clip that is pulled, and whether that is news.
+    laid: Option<LaidClip> = .None
+    moved: bool = false
     /// The lowest video of that frame, as its clip's number and its picture's time, for a check. And when
     /// the frame was to be on the screen.
     base: Option<(u64, i64)> = .None
@@ -357,7 +360,7 @@ pub fn Film.fault(f: Film) -> Option<str> { f.fault.clone() }
 pub fn Film.is_settled(f: Film) -> bool { f.settled && f.wish is .None }
 
 /// Whether `pump` may have something to do.
-pub fn Film.is_busy(f: Film) -> bool { f.playing || !f.is_settled() || f.edited && f.gpu is .Some(_) }
+pub fn Film.is_busy(f: Film) -> bool { f.playing || !f.is_settled() || (f.edited || f.moved) && f.gpu is .Some(_) }
 
 /// Call once per refresh, before drawing the window, with the time that refresh will be on the screen.
 /// `project` is the one given last. Where the display reports its timing, that goes before `shown_ns` and
@@ -394,6 +397,7 @@ pub fn Film.pump(mut f: Film, project: zonda.doc.Project, view: FilmView, mut sh
     let on = zonda.time.Ticks.new(t % f.duration)
     let why: Option<str> = .None
     let seen = try { zonda.doc.eval_with_policy(project, f.composition, on, .Built_in)?.frame } catch { e => { why = .Some(e.message()); empty_frame(project, f.composition) } }
+    if f.laid is .Some(l) { lay_in(mut seen, l) }
     let frame = f.take_pictures(move seen, t)
     if why is .None { why = frame.unread.clone() }
     f.at = t
@@ -408,6 +412,7 @@ pub fn Film.pump(mut f: Film, project: zonda.doc.Project, view: FilmView, mut sh
     f.stats.uploads += frame.uploaded
     if !frame.ready && (!f.settled || frame.missing) { return false }
     f.settled = true
+    f.moved = false
     let same = if f.shown is .Some(old) { old == frame.seen } else { false }
     if same && f.known == why && frame.uploaded == 0 && same_view && same_gpu && !f.edited { return false }
     f.base = frame.base
@@ -451,6 +456,40 @@ struct FilmFrame {
     /// the timeline.
     base: Option<(u64, i64)> = .None
     on: i64
+}
+
+/// A clip that lies elsewhere than the project says, while somebody pulls at it.
+@derive(Eq)
+pub struct LaidClip { track: str, clip: str, transform: zonda.doc.Transform2D }
+
+/// Shows `one` there from the next `pump` on, in the frame that stands or runs, and any other as the project has it.
+pub fn Film.lay(mut f: Film, move one: Option<LaidClip>) {
+    if one == f.laid { return }
+    f.laid = move one
+    f.moved = true
+}
+
+/// An image has no track of its own any more here. The ids of the clips of a composition differ.
+fn lay_source(mut s: zonda.doc.EvaluatedVisualSource, l: LaidClip) {
+    match s.clone() {
+        .Video(v) => if v.track_id == l.track && v.clip_id == l.clip { v.transform = l.transform; s = .Video(move v) }
+        .Image(i) => if i.layer_id == l.clip { i.transform = l.transform; s = .Image(move i) }
+        _ => {}
+    }
+}
+
+fn lay_in(mut frame: zonda.doc.EvaluatedFrame, l: LaidClip) {
+    let laid: Vec<zonda.doc.EvaluatedLayer> = []
+    for layer in move std.mem.replace(mut frame.layers, []) {
+        laid.push(match move layer {
+            .Video(v) => { if v.track_id == l.track && v.clip_id == l.clip { v.transform = l.transform }; .Video(move v) }
+            .Image(i) => { if i.layer_id == l.clip { i.transform = l.transform }; .Image(move i) }
+            .Filtered(one) => { lay_source(mut one.source, l); .Filtered(move one) }
+            .Transition(one) => { lay_source(mut one.from.source, l); lay_source(mut one.to.source, l); .Transition(move one) }
+            other => move other
+        })
+    }
+    frame.layers = laid
 }
 
 /// The canvas of the composition with nothing on it.
