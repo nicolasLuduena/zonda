@@ -366,15 +366,10 @@ priv fn evaluate_with_bindings(
     daemon_overflows: Option<[LayerTextOverflow]>,
     measure_span: |str, zonda.doc.TextStyle| -> f32,
 ) -> Option<EvaluatedTextMeasurement> {
-    if (try effective_transform.validate()) is .Err(_)
-        || std.f32.abs(effective_transform.scale_x) <= 0.0
-        || std.f32.abs(effective_transform.scale_y) <= 0.0 {
-        return .None
-    }
+    if !can_place(effective_transform) { return .None }
     let .Some(resolved) = resolve_text_layer_with_bindings(project, bound, layer) else {
         return .None
     }
-    let resolved_font_size = resolved.style.font_size
     let .Some(natural_size) = measure_text_wrapped(
         resolved.text,
         resolved.style,
@@ -382,6 +377,22 @@ priv fn evaluate_with_bindings(
     ) else {
         return .None
     }
+    evaluate_sized(resolved, natural_size, page, layer.id, effective_transform, daemon_overflows)
+}
+
+priv fn can_place(t: zonda.doc.Transform2D) -> bool { (try t.validate()) is .Ok(_) && std.f32.abs(t.scale_x) > 0.0 && std.f32.abs(t.scale_y) > 0.0 }
+
+/// The same for a text whose size is known.
+priv fn evaluate_sized(
+    resolved: ResolvedTextLayer,
+    natural_size: [f32; 2],
+    page: zonda.doc.Page,
+    layer_id: str,
+    effective_transform: zonda.doc.Transform2D,
+    daemon_overflows: Option<[LayerTextOverflow]>,
+) -> Option<EvaluatedTextMeasurement> {
+    if !can_place(effective_transform) { return .None }
+    let resolved_font_size = resolved.style.font_size
     if zonda.doc.is_blank(resolved.text) {
         return .Some(EvaluatedTextMeasurement {
             natural_size,
@@ -393,7 +404,7 @@ priv fn evaluate_with_bindings(
     // Prefer authoritative Parley overflow deltas from daemon `render-frame` diagnostics when
     // available for this exact page/revision; otherwise fall back to pure Blood overflow math.
     let overflow = if daemon_overflows is .Some(_) {
-        lookup_daemon_overflow(daemon_overflows, layer.id)
+        lookup_daemon_overflow(daemon_overflows, layer_id)
     } else {
         compute_text_overflow_from_size(
             natural_size,
@@ -433,29 +444,26 @@ pub fn measure_page_text_layers_in_view<M>(
             .Some((oid, tr)) if oid == layer.id => tr,
             _ => layer.transform,
         }
-        let bound = bindings.get(layer.id) ?? []
-        if evaluate_with_bindings(
-            project,
-            bound.view_of(),
-            page,
-            layer,
-            eff,
-            daemon_overflows,
-            { span, style =>
-                let face = if style.font_weight >= 600u16 { ui.FACE_BOLD } else { ui.FACE_REGULAR }
-                let font = ui.Font.sized(style.font_size, face)
-                let measured = v.measure_text(span, font)
-                if std.f32.is_finite(measured) && measured > 0.0 {
-                    measured
-                } else {
-                    measure_span_fallback(span, style.font_size, style.font_weight)
-                }
-            },
-        ) is .Some(m) {
-            out.insert(layer.id.clone(), m)
-        }
+        if evaluate_in_view(mut v, project, bindings, page, layer, eff, daemon_overflows) is .Some(m) { out.insert(layer.id.clone(), m) }
     }
     out
+}
+
+priv fn evaluate_in_view<M>(
+    mut v: ui.View<M>,
+    project: zonda.doc.Project,
+    bindings: Map<str, Vec<zonda.doc.LayerVariableBinding>>,
+    page: zonda.doc.Page,
+    layer: zonda.doc.Layer,
+    transform: zonda.doc.Transform2D,
+    daemon_overflows: Option<[LayerTextOverflow]>,
+) -> Option<EvaluatedTextMeasurement> {
+    let bound = bindings.get(layer.id) ?? []
+    evaluate_with_bindings(project, bound.view_of(), page, layer, transform, daemon_overflows, { span, style =>
+        let face = if style.font_weight >= 600u16 { ui.FACE_BOLD } else { ui.FACE_REGULAR }
+        let measured = v.measure_text(span, ui.Font.sized(style.font_size, face))
+        if std.f32.is_finite(measured) && measured > 0.0 { measured } else { measure_span_fallback(span, style.font_size, style.font_weight) }
+    })
 }
 
 /// Computes dynamic scaling text safe-margin indicator overlays in slot-local logical points from
