@@ -1,0 +1,221 @@
+#!/bin/bash
+# Builds a Blood entry binary with cross-worktree content-addressed caching,
+# double-checked locking (lock-recheck), and atomic staged publishing.
+#
+#   tools/build-bin ENTRY [BLOOD_BUILD_FLAGS...] -o OUT [BLOOD_BUILD_FLAGS...]
+#   tools/build-bin ENTRY OUT [BLOOD_BUILD_FLAGS...]
+#
+# When the target's scoped source paths are clean in git, the binary is keyed by
+# (platform, entry, flags, git blob tree of scoped inputs) under
+# `${ZONDA_BLOOD_CACHE:-$HOME/.cache/zonda}/bin/` (override: `ZONDA_BUILD_CACHE_DIR`).
+# Concurrent agents building the same clean target share one compile via per-key
+# flock + post-lock recheck, and install into OUT via CoW reflink/copy + atomic mv.
+# Dirty worktrees bypass the shared cache and still compile via tools/heavy + staging.
+#
+# A signal sent to this process alone takes effect when the running compile ends: only then can the
+# staging folder be removed for good. Nothing is published or installed after it.
+set -euo pipefail
+# In a git hook these name a repository, and then `git -C` doesn't look for the one of the folder.
+unset "${!GIT_@}"
+unset CDPATH
+
+usage() {
+    echo "usage: build-bin ENTRY [BLOOD_BUILD_FLAGS...] -o OUT [BLOOD_BUILD_FLAGS...]" >&2
+    echo "       build-bin ENTRY OUT [BLOOD_BUILD_FLAGS...]" >&2
+    exit 2
+}
+
+[ $# -ge 2 ] || usage
+ENTRY=$1
+shift
+[[ -n $ENTRY && $ENTRY != -* ]] || usage
+
+OUT=
+FLAGS=("$@")
+ARGS=()
+while [ $# -gt 0 ]; do
+    case $1 in
+        -o)
+            [[ -z $OUT && -n ${2:-} ]] || usage
+            OUT=$2
+            shift 2
+            ;;
+        -o=*)
+            [[ -z $OUT && -n ${1#-o=} ]] || usage
+            OUT=${1#-o=}
+            shift
+            ;;
+        *)
+            ARGS+=("$1")
+            shift
+            ;;
+    esac
+done
+if [ -z "$OUT" ]; then
+    [[ -n ${FLAGS[0]} && ${FLAGS[0]} != -* ]] || usage
+    OUT=${FLAGS[0]}
+    ARGS=("${FLAGS[@]:1}")
+    [ "${ARGS[0]:-}" != "--" ] || ARGS=("${ARGS[@]:1}")
+fi
+
+# Leftovers of this run, removed however it ends.
+STAGE=
+TMP_OUT=
+cleanup() {
+    trap '' INT TERM HUP
+    [ -z "$STAGE" ] || rm -rf -- "$STAGE"
+    [ -z "$TMP_OUT" ] || rm -f -- "$TMP_OUT"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+ROOT=$(cd -- "$(dirname -- "$0")/.." && pwd)
+BLOOD=${ZONDA_BUILD_BLOOD:-$ROOT/tools/blood}
+HEAVY=${ZONDA_BUILD_HEAVY:-$ROOT/tools/heavy}
+CACHE_DIR=${ZONDA_BUILD_CACHE_DIR:-${ZONDA_BLOOD_CACHE:-$HOME/.cache/zonda}/bin}
+
+# The build runs from $ROOT, so paths relative to the caller's folder are made absolute first.
+OUT_DIR=$(dirname -- "$OUT")
+mkdir -p -- "$OUT_DIR"
+OUT_DIR=$(cd -- "$OUT_DIR" && pwd)
+OUT=$OUT_DIR/$(basename -- "$OUT")
+[ ! -d "$OUT" ] || { echo "build-bin: $OUT is a folder" >&2; exit 2; }
+
+install_bin() {
+    TMP_OUT=$(mktemp "$OUT_DIR/.build-bin.XXXXXX")
+    cp --reflink=auto -- "$1" "$TMP_OUT"
+    chmod 0755 -- "$TMP_OUT"
+    mv -fT -- "$TMP_OUT" "$OUT"
+    TMP_OUT=
+}
+
+# Builds into $STAGE/out. The build doesn't inherit the lock on the cache key (FD 9).
+compile() {
+    (
+        exec 9>&-
+        cd -- "$ROOT"
+        exec "$HEAVY" "$BLOOD" build "$ENTRY" -o "$STAGE/out" ${ARGS[@]+"${ARGS[@]}"}
+    )
+}
+
+# Builds without the cache, in a private staging dir beside OUT, and atomically renames.
+build_direct() {
+    STAGE=$(mktemp -d "$OUT_DIR/.build-bin-stage.XXXXXX")
+    compile
+    chmod 0755 -- "$STAGE/out"
+    mv -fT -- "$STAGE/out" "$OUT"
+    exit 0
+}
+
+# These flags read or write files that the key doesn't cover.
+for a in ${ARGS[@]+"${ARGS[@]}"}; do
+    case $a in --pgo* | --emit-header* | --self-profile* | --db*) build_direct ;; esac
+done
+
+# Everything a build could read. Used for entries without a narrower scope.
+BASE_SCOPE=(workspace.blood tools/blood tools/fetch-toolchain tools/fetch-wgpu tools/fetch-harfbuzz tools/fetch-harfbuzz.patch pkg)
+SCOPE=("${BASE_SCOPE[@]}" apps vendor/blood)
+
+# Narrows SCOPE to what package $1 of apps/ needs: all of pkg/, the packages of apps/ that it reaches
+# through `deps`, `test_deps` and C includes, and all of vendor/blood if one of them uses a package of
+# it. So an edit of an unrelated app (e.g. apps/zonda_ui) still hits the cache. Keeps the full scope if
+# a dependency can't be found.
+narrow_scope() {
+    local queue=("apps/$1") seen=" " scope=("${BASE_SCOPE[@]}") vendor=0 dir deps dep
+    while [ "${#queue[@]}" -gt 0 ]; do
+        dir=${queue[0]}
+        queue=("${queue[@]:1}")
+        [[ $seen != *" $dir "* ]] || continue
+        seen+="$dir "
+        scope+=("$dir")
+        [ -f "$ROOT/$dir/package.blood" ] || return 0
+        deps=$(
+            grep -oE 'name:[[:space:]]*"[^"]+"' "$ROOT/$dir/package.blood" | cut -d'"' -f2
+            grep -rhoE --include='*.[chm]' '^[[:space:]]*#[[:space:]]*include[[:space:]]*"\.\./[^/"]+/' "$ROOT/$dir" \
+                | sed 's|.*"\.\./||; s|/$||'
+        ) || true
+        for dep in $deps; do
+            if [ -d "$ROOT/apps/$dep" ]; then
+                queue+=("apps/$dep")
+            elif [ -d "$ROOT/vendor/blood/pkg/${dep%%.*}" ]; then
+                vendor=1
+            elif [[ $dep != zonda.* || ! -d $ROOT/pkg/${dep#zonda.} ]] && [ ! -d "$ROOT/pkg/vendor/${dep//.//}" ]; then
+                return 0
+            fi
+        done
+    done
+    [ "$vendor" = 0 ] || scope+=(vendor/blood)
+    SCOPE=("${scope[@]}")
+}
+case $ENTRY in
+    mock_acp.main | zondad.main | zonda_cli.main) narrow_scope "${ENTRY%.main}" ;;
+esac
+
+# Paths that are neither in HEAD nor here are left out, for small test repos. One that is only in HEAD
+# was deleted here, which `git status` has to see.
+PRE_HEAD=$(git -C "$ROOT" rev-parse --verify HEAD 2>/dev/null) || build_direct
+EXISTING_SCOPE=()
+for p in "${SCOPE[@]}"; do
+    if git -C "$ROOT" cat-file -e "$PRE_HEAD:./$p" 2>/dev/null || [ -e "$ROOT/$p" ]; then
+        EXISTING_SCOPE+=("$p")
+    fi
+done
+[ "${#EXISTING_SCOPE[@]}" -gt 0 ] || build_direct
+
+# What differs from HEAD in the scope. Fails if git can't tell, which doesn't mean "clean".
+scope_status() {
+    git --no-optional-locks -C "$ROOT" status --porcelain --untracked-files=normal -- "${EXISTING_SCOPE[@]}"
+}
+
+# Only share clean scoped trees; dirty worktrees build directly without touching the cache.
+changes=$(scope_status) || build_direct
+[ -z "$changes" ] || build_direct
+
+TREE=$(git -C "$ROOT" ls-tree -r "$PRE_HEAD" -- "${EXISTING_SCOPE[@]}") || build_direct
+SAFE_ENTRY=${ENTRY//[^A-Za-z0-9_.-]/_}
+KEY_HASH=$(
+    {
+        printf 'cache-v2\n'
+        uname -sm
+        printf 'entry=%s\n' "$ENTRY"
+        for a in ${ARGS[@]+"${ARGS[@]}"}; do
+            printf 'arg=%s\n' "$a"
+        done
+        printf '%s\n' "$TREE"
+    } | sha256sum | awk '{print substr($1, 1, 24)}'
+)
+
+mkdir -p -- "$CACHE_DIR"
+CACHE_DIR=$(cd -- "$CACHE_DIR" && pwd)
+CACHED="$CACHE_DIR/${SAFE_ENTRY}-${KEY_HASH}"
+LOCK="$CACHE_DIR/.${SAFE_ENTRY}-${KEY_HASH}.lock"
+
+install_cached() {
+    [ -f "$CACHED" ] && [ -x "$CACHED" ] || return 0
+    install_bin "$CACHED"
+    exit 0
+}
+
+# Fast path (unlocked): binary already built for this exact input tree.
+install_cached
+
+# Double-checked locking: serialize identical cache misses, recheck after lock,
+# stage into a private dir, verify no mid-build source change, and atomically publish.
+exec 9>"$LOCK"
+flock 9
+install_cached
+STAGE=$(mktemp -d "$CACHE_DIR/.stage.XXXXXX")
+compile
+if ! changes=$(scope_status) || ! head=$(git -C "$ROOT" rev-parse HEAD); then
+    echo "build-bin: git can't tell whether the inputs of $ENTRY changed while building; refusing to cache" >&2
+    exit 1
+fi
+if [ "$head" != "$PRE_HEAD" ] || [ -n "$changes" ]; then
+    echo "build-bin: scoped inputs changed while building $ENTRY; refusing to cache" >&2
+    exit 1
+fi
+chmod 0555 -- "$STAGE/out"
+mv -fT -- "$STAGE/out" "$CACHED"
+install_bin "$CACHED"
