@@ -624,3 +624,94 @@ test "a way to sign in is called what can be shown of it, or isn't offered" {
     b.press("connect-other-ways")?
     assert b.label("connect-way-1") == "ab c" && !b.has("connect-way-2")
 }
+
+test "the settings say who answers, switch to another, and sign out" {
+    for has_project in [false, true] {
+        let b = Bench.open(has_project)?
+        b.found("ready", "signed_out", "not_installed", "ready")
+        b.s.app.show(.Settings(.Assistant))
+        b.rest()
+        assert b.label("settings-ai-who") == "Claude" && b.s.get("settings-ai-who")?.description == .Some("Your Claude account")
+        // The settings use what connects an AI in the chat, in one place at a time.
+        b.press("btn-settings-ai-switch")?
+        assert b.has("connect-ai-codex") && b.s.tree().warnings == []
+        b.s.app.on(zonda_ui.from_connect(.Back), mut ui.Cmds.new<zonda_ui.Msg>())
+        b.rest()
+        assert b.label("settings-ai-who") == "Claude"
+        assert b.s.app.desk.say_about("settings-ai-sign-out-about", "name", "Claude").contains("stays signed in")
+
+        b.press("btn-settings-ai-sign-out")?
+        assert !b.s.app.desk.ai.is_ready && b.s.app.panels.connect.in_use is .None
+        // Another look at the same AIs takes none of them into use by itself.
+        b.s.app.on(zonda_ui.Msg.Escape, mut ui.Cmds.new<zonda_ui.Msg>())
+        b.rest()
+        assert !b.s.app.desk.ai.is_ready
+    }
+}
+
+test "that nobody was wanted is remembered until one is picked" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live } {
+        let dir = zonda_ui.own_folder("zonda-left")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert !has_left(dir)
+        save_left(dir)
+        assert has_left(dir) && read_last(dir) is .None
+        save_last(dir, .ClaudeCode)
+        assert !has_left(dir) && read_last(dir) == .Some(.ClaudeCode)
+    }
+}
+
+priv fn picked_text(owner: str) -> kit.TextSelection {
+    kit.TextSelection { owner: owner.clone(), anchor: kit.TextSpan { from: 0u64, to: 0u64 }, reach: kit.TextSpan { from: 4u64, to: 4u64 }, unit: .Letter, press: (0.0, 0.0), is_held: false, is_click: false, line: .None }
+}
+
+test "words selected in the block don't outlive it in the settings, and Escape does one thing there" {
+    let b = Bench.open(false)?
+    b.found("ready", "signed_out", "not_installed", "ready")
+    let ctrl_f = "[{\"type\": \"key\", \"name\": \"f\", \"ctrl\": true}, {\"t\": 0.05, \"type\": \"type\", \"text\": \"theme\"}]"
+    for how in ["escape", "search", "section", "close"] {
+        b.s.app.show(.Settings(.Assistant))
+        b.rest()
+        b.press("btn-settings-ai-switch")?
+        b.s.app.desk.text.selection = .Some(picked_text("${TEXT_OWNER}details"))
+        b.rest()
+        // It is there as long as the block is.
+        assert b.s.app.desk.text.selection is .Some(_)
+        match how {
+            "escape" => {
+                b.s.play("[{\"type\": \"key\", \"name\": \"Escape\"}]")?
+                assert zonda_ui.panels.connect.is_in_settings(b.s.app.desk) && b.s.app.desk.text.selection is .None
+            }
+            "search" => { b.s.play(ctrl_f)?; b.rest(); assert b.s.app.panels.settings.is_searching() && b.s.app.desk.text.selection is .None }
+            "section" => { b.press("settings-section-look")?; assert b.s.app.desk.text.selection is .None }
+            _ => {}
+        }
+        if how != "close" { b.s.play("[{\"type\": \"key\", \"name\": \"Escape\"}]")? } else { b.press("btn-settings-close")? }
+        b.rest()
+        assert b.s.app.desk.overlay is .None && b.s.app.desk.text.selection is .None
+    }
+}
+
+test "leaving the settings without picking another AI leaves none to pick elsewhere, but a sign-in goes on" {
+    for has_project in [false, true] {
+        let b = Bench.open(has_project)?
+        b.found("ready", "signed_out", "not_installed", "ready")
+        for to in [Option<zonda_ui.Overlay>.None, .Some(.Settings(.Look)), .Some(.Export)] {
+            b.s.app.show(.Settings(.Assistant))
+            b.rest()
+            b.press("btn-settings-ai-switch")?
+            assert b.s.app.panels.connect.is_picking
+            if to is .Some(one) { b.s.app.show(one) } else { b.press("btn-settings-close")? }
+            b.rest()
+            assert !b.s.app.panels.connect.is_picking && !b.s.app.panels.connect.shows_block(b.s.app.desk) && b.s.app.desk.ai.is_ready
+            b.s.app.on(zonda_ui.Msg.Escape, mut ui.Cmds.new<zonda_ui.Msg>())
+        }
+        b.s.app.show(.Settings(.Assistant))
+        b.rest()
+        b.press("btn-settings-ai-switch")?
+        b.press("connect-ai-codex")?
+        assert b.s.app.panels.connect.run is .Some(_)
+        b.press("btn-settings-close")?
+        assert b.s.app.panels.connect.run is .Some(_) && b.s.app.panels.connect.shows_block(b.s.app.desk)
+    }
+}

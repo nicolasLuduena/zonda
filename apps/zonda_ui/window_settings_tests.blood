@@ -124,3 +124,70 @@ test "the volume is remembered once it is let go, the silence isn't" {
         assert read_window_settings(dir) == .Some(WindowSettings { volume: 45 })
     }
 }
+
+test "the language and the wish for less motion are remembered, and a file from before has neither" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live } {
+        let dir = own_folder("zonda-window")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path = "$dir/$WINDOW_FILE_NAME"
+        std.sys.write_text(path, "{\"version\":1,\"look\":\"light\",\"left_width\":300,\"right_width\":400,\"volume\":45}")?
+        let s = window_over(dir)?
+        assert s.desk.theme.look is .Light && s.desk.i18n.resolved_locale() == "en" && !s.desk.reduce_motion
+        s.on(Msg.SetLocale("es"), mut ui.Cmds.new<Msg>())
+        s.on(Msg.SetReduceMotion(true), mut ui.Cmds.new<Msg>())
+        s.keep_window()
+        assert read_window_settings(dir) == .Some(WindowSettings { look: .Light, left_width: 300, right_width: 400, volume: 45, locale: "es", reduce_motion: true })
+        assert (std.sys.Fs.lstat(path)?.mode & 0o777u16) == 0o600u16
+
+        let again = window_over(dir)?
+        assert again.desk.i18n.resolved_locale() == "es" && again.desk.reduce_motion
+        // `--locale` wins, and is not remembered.
+        let asked = Shell.new(LaunchConfig { config_dir: .Some(dir.clone()), locale: .Some("en") }, true)?
+        asked.remember_window(dir)
+        assert asked.desk.i18n.resolved_locale() == "en"
+        asked.on(Msg.SetReduceMotion(false), mut ui.Cmds.new<Msg>())
+        asked.keep_window()
+        assert read_window_settings(dir) is .Some(kept) && kept.locale == "es" && !kept.reduce_motion
+
+        // What is no tag of a language makes the file a broken one, so that it is never written back.
+        for bad in ["", " ", "../evil", "en\\n", "en ", "\\u0000", "e", "en/US"] {
+            assert decode_window_settings("{\"version\":1,\"look\":\"light\",\"left_width\":300,\"right_width\":400,\"locale\":\"$bad\"}") is .None
+        }
+        for good in ["en", "es", "es-AR"] {
+            assert decode_window_settings("{\"version\":1,\"look\":\"light\",\"left_width\":300,\"right_width\":400,\"locale\":\"$good\"}") is .Some(read) && read.locale == good
+        }
+
+        // A language that this version doesn't have.
+        std.sys.write_text(path, "{\"version\":1,\"look\":\"light\",\"left_width\":300,\"right_width\":400,\"locale\":\"xx\"}")?
+        let odd = window_over(dir)?
+        assert odd.desk.i18n.resolved_locale() == "en" && odd.desk.theme.look is .Light
+    }
+}
+
+test "the settings opened while something is held let go of it, and what is set there is kept" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live } {
+        let dir = own_folder("zonda-window")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let s = window_with_project()?
+        s.app.desk.config_dir = .Some(dir.clone())
+        s.app.remember_window(dir)
+        let at = s.get("splitter-left-center")?.rect
+        let (x, y) = ((at[0] + at[2] * 0.5).to_f32(), (at[1] + at[3] * 0.5).to_f32())
+        s.scene.input(mut s.app, .Down { x, y })
+        s.scene.input(mut s.app, .Move { x: x + 20.0, y })
+        assert s.app.dragging is .Some(_)
+        s.app.panels.player.volume_held = true
+        s.app.panels.compare.drag_from = .Some(0.5)
+        s.app.panels.timeline.scrubbing = true
+        s.play("[{\"type\": \"key\", \"name\": \",\", \"ctrl\": true}]")?
+        assert s.app.desk.overlay == .Some(.Settings(.Look)) && s.app.dragging is .None && !s.app.panels.player.volume_held
+        assert s.app.panels.compare.drag_from is .None && !s.app.panels.timeline.is_dragging()
+        s.app.on(Msg.SetLook(.Light), mut ui.Cmds.new<Msg>())
+        s.app.on(Msg.SetLocale("es"), mut ui.Cmds.new<Msg>())
+        s.app.keep_window()
+        assert read_window_settings(dir) is .Some(kept) && kept.look is .Light && kept.locale == "es"
+        // There is nothing left for Escape to end first.
+        s.play("[{\"type\": \"key\", \"name\": \"Escape\"}]")?
+        assert s.app.desk.overlay is .None
+    }
+}

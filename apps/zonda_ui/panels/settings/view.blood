@@ -1,0 +1,288 @@
+/// The sheet of the settings: its name and the search at the top, the sections on the left, and the open one, or what
+/// was found, beside them. It is drawn in the window's own messages, for some sections belong to other panels.
+namespace zonda_ui.panels.settings
+
+priv const SHEET_W: f32 = 780.0
+priv const SHEET_H: f32 = 560.0
+priv const LIST_W: f32 = 188.0
+/// The two or three choices of a setting.
+priv const CHOICES_W: f32 = 220.0
+
+priv fn send(move m: Msg) -> zonda_ui.Msg { zonda_ui.from_settings(move m) }
+
+fn text_msg(move act: kit.TextAct) -> zonda_ui.Msg { send(.Text(move act)) }
+
+priv fn sheet_id() -> ui.Id { ui.key("window").child("settings-backdrop").child("place").child("settings-sheet") }
+
+/// The search field, for whoever puts the keyboard there.
+pub fn search_id() -> ui.Id { sheet_id().child("settings-head").child("settings-search") }
+
+fn section_id(section: Section) -> ui.Id { sheet_id().child("body").child("settings-sections").child("settings-section-${section.name()}") }
+
+/// The place that scrolls, and the row in it that was picked in the search. A section, and the AI, which has a whole
+/// section, are seen as soon as that opens.
+fn State.sought_ids(s: State) -> Option<(ui.Id, ui.Id)> {
+    let .Some(one) = s.sought else { return .None }
+    let place = sheet_id().child("body").child("settings-${one.section.name()}")
+    let rows = place.child("in")
+    .Some((place, match one.section {
+        .Shortcuts => rows.child("settings-shortcuts-${one.group}").child("settings-${one.id}")
+        .Advanced => match one.id {
+            "keys" => rows.child("keys").child("providers-keys-section")
+            "jobs" => rows.child("jobs").child("providers-media-jobs-section")
+            "dev" => rows.child("settings-dev")
+            _ => rows.child(one.id).child("settings-${one.id}")
+        }
+        _ => rows.child("settings-${one.id}")
+    }))
+}
+
+/// The turn of the wheel that brings what was picked in the search into view, once a frame has shown where it is.
+pub fn State.take_step(mut s: State, w: ui.Scene<zonda_ui.Msg>) -> Option<ui.Input> {
+    let .Some((place, row)) = s.sought_ids() else { return .None }
+    let .Some(room) = w.rect_of(place) else { return .None }
+    s.sought = .None
+    let .Some(at) = w.rect_of(row) else { return .None }
+    if at.y >= room.y && at.y + at.h <= room.y + room.h { return .None }
+    // `ui` has no other way to scroll than the wheel, so this turns it over the edge of the place.
+    .Some(.Wheel { x: room.x + 1.0, y: room.y + room.h * 0.5, dx: 0.0, dy: at.y - room.y - kit.SPACE_MD, precise: true })
+}
+
+pub fn view(mut v: ui.View<zonda_ui.Msg>, section: Section, p: zonda_ui.Panels, desk: zonda_ui.Desk) {
+    let t = desk.theme
+    let title = desk.say("settings-title")
+    let w = std.num.min(SHEET_W, v.width() - 2.0 * kit.SPACE_XL)
+    let h = std.num.min(SHEET_H, v.height() - 2.0 * kit.SPACE_XL)
+    v.stack("settings-backdrop", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(t.scrim) }) }) { mut v =>
+        probe.name(mut v, "settings-backdrop")
+        // A press beside the sheet closes it. It is no stop for Tab.
+        v.rect("scrim-click", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
+        v.decorative()
+        v.on_input { move ev => match ev.kind { .Down { button: .Left, clicks: _ } => .Send(send(.Close)), _ => .Pass } }
+
+        v.col("place", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.col("settings-sheet", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: v.style(ui.Style { blocks_input: true, clip_children: true, ..kit.float_style(t) }) }) { mut v =>
+                let sheet = v.scope_id()
+                v.describe_dialog()
+                probe.name_id(mut v, sheet, "settings-sheet")
+                probe.note_id(mut v, sheet, .Label, title)
+                let letters: [u32; 2] = ['f', 'F']
+                for ch in letters { for mods in [ui.Mods { cmd: true }, ui.Mods { ctrl: true }] { v.key(.Char { ch }, mods, send(.FocusSearch)) } }
+                head(mut v, title, p.settings, desk)
+                zonda_ui.hairline(mut v, "line", t)
+                v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    sections(mut v, section, p.settings.is_searching(), desk)
+                    let room = w - LIST_W - kit.SPACE_SM - kit.SPACE_LG
+                    // Another place for each, so that none begins where another was scrolled to.
+                    let what = if p.settings.is_searching() { "found" } else { section.name() }
+                    v.scroll("settings-$what", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                        probe.name(mut v, "settings-content")
+                        probe.note(mut v, .Label, desk.say(if p.settings.is_searching() { "settings-found" } else { section.title_key() }))
+                        v.col("in", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_LG, pad: ui.Insets { left: kit.SPACE_SM, right: kit.SPACE_LG, top: kit.SPACE_MD, bottom: kit.SPACE_LG } }) { mut v =>
+                            if p.settings.is_searching() { found(mut v, p.settings, desk, room); return }
+                            match section {
+                                .Look => look_section(mut v, desk, room)
+                                .Assistant => v.scope("connect", zonda_ui.from_connect) { mut v => zonda_ui.panels.connect.view_in_settings(mut v, p.connect, desk, room) }
+                                .Shortcuts => shortcuts_section(mut v, desk, room)
+                                .Advanced => advanced_section(mut v, p, desk, room)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn head(mut v: ui.View<zonda_ui.Msg>, title: str, s: State, desk: zonda_ui.Desk) {
+    let t = desk.theme
+    v.row("settings-head", ui.Box { w: .Fill, h: .Fixed { pt: kit.ROW_TWO_LINES }, align: .Center, gap: kit.SPACE_SM, pad: ui.Insets { left: kit.SPACE_LG, right: kit.SPACE_SM } }) { mut v =>
+        let name_w = LIST_W - kit.SPACE_LG
+        v.row("name", ui.Box { w: .Fixed { pt: name_w }, h: .Hug }) { mut v => zonda_ui.line(mut v, "title", title, kit.font_name(), t.text_primary, name_w) }
+        let hint = desk.say("settings-search-hint")
+        kit.text_field(mut v, "settings-search", hint, s.query, kit.TextFieldSpec { tooltip: desk.say_about("settings-search-tooltip", "shortcut", "Ctrl+F") }, t) { move text => send(.Search(move text)) }
+        zonda_ui.field_keys(mut v, hint, send(.OpenChosen), send(.Nothing), send(.Nothing), send(.Nothing))
+        v.on_key(.Down, ui.Mods {}, send(.Move { down: true }))
+        v.on_key(.Up, ui.Mods {}, send(.Move { down: false }))
+        kit.icon_button(mut v, "btn-settings-close", .Close, desk.say("settings-close"), kit.IconButtonSpec { tooltip: desk.say_about("settings-close-tooltip", "shortcut", "Esc") }, t, send(.Close))
+    }
+}
+
+/// The sections, with more room between those that everybody needs and the others.
+priv fn sections(mut v: ui.View<zonda_ui.Msg>, open: Section, is_searching: bool, desk: zonda_ui.Desk) {
+    let t = desk.theme
+    v.col("settings-sections", ui.Box { w: .Fixed { pt: LIST_W }, h: .Fill, gap: kit.SPACE_HAIR, pad: ui.Insets { left: kit.SPACE_SM, right: kit.SPACE_SM, top: kit.SPACE_MD } }) { mut v =>
+        probe.name(mut v, "settings-sections")
+        probe.note(mut v, .Role, "tablist")
+        for one in SECTIONS {
+            if one.begins_group() { v.spacer("before-${one.name()}", .Fill, .Fixed { pt: kit.SPACE_MD }) }
+            let label = desk.say(one.title_key())
+            let is_open = one == open && !is_searching
+            kit.row(mut v, "settings-section-${one.name()}", kit.RowSpec { label: label.clone(), selected: is_open, role: "tab" }, t, send(.Go(one))) { mut v =>
+                zonda_ui.line(mut v, "label", label, if is_open { kit.font_ui_medium() } else { kit.font_ui() }, t.text_primary, LIST_W - 4.0 * kit.SPACE_SM)
+            }
+            v.on_key(.Down, ui.Mods {}, send(.Go(one.next(true))))
+            v.on_key(.Up, ui.Mods {}, send(.Go(one.next(false))))
+        }
+    }
+}
+
+// What was found.
+
+priv fn found(mut v: ui.View<zonda_ui.Msg>, s: State, desk: zonda_ui.Desk, w: f32) {
+    let t = desk.theme
+    let all = search(desk, s.query)
+    v.col("settings-results", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_HAIR }) { mut v =>
+        probe.name(mut v, "settings-results")
+        if all.is_empty() {
+            v.text_box("settings-no-results", desk.say_about("settings-no-results", "query", "${s.query.trim()}"), .Fill, .Hug, v.style(ui.Style { font: kit.font_ui(), color: .Some(t.text_muted), pad: ui.Insets.xy(kit.SPACE_SM, 0.0) }))
+            probe.name(mut v, "settings-no-results")
+            return
+        }
+        for i in 0u64..all.len() {
+            let one = all[i]
+            let label = desk.say(one.title)
+            kit.row(mut v, "settings-result-${one.id}", kit.RowSpec { label: label.clone(), selected: i == s.chosen }, t, send(.Open(one.id.clone()))) { mut v =>
+                let end_w = if one.keys != "" { caps_width(mut v, one.keys, desk) } else { std.f32.ceil(v.measure_text(desk.say(one.section.title_key()), kit.font_small())) }
+                words(mut v, label, t.text_primary, std.num.max(w - 3.0 * kit.SPACE_SM - end_w, 40.0))
+                if one.keys != "" { caps(mut v, one.keys, desk) } else { zonda_ui.line(mut v, "where", desk.say(one.section.title_key()), kit.font_small(), t.text_muted, end_w) }
+            }
+        }
+    }
+}
+
+/// A line that takes all of `room`, so that what follows stands at the end.
+priv fn words(mut v: ui.View<zonda_ui.Msg>, text: str, color: ui.Color, room: f32) {
+    v.row("words", ui.Box { w: .Fill, h: .Hug }) { mut v => zonda_ui.line(mut v, "label", text, kit.font_ui(), color, room) }
+}
+
+// One setting: what it is, a sentence about it, and what sets it at the end.
+
+@inline
+priv fn setting(mut v: ui.View<zonda_ui.Msg>, key: str, title: str, about: str, desk: zonda_ui.Desk, control: |mut ui.View<zonda_ui.Msg>| -> ()) {
+    let t = desk.theme
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_LG, align: .Center, pad: ui.Insets.xy(kit.SPACE_SM, 0.0) }) { mut v =>
+        probe.name(mut v, key)
+        probe.note(mut v, .Label, title)
+        v.col("words", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_HAIR }) { mut v =>
+            v.text_box("title", title, .Fill, .Hug, v.style(ui.Style { font: kit.font_ui_medium(), color: .Some(t.text_primary) }))
+            if about != "" { v.text_box("about", about, .Fill, .Hug, v.style(ui.Style { font: kit.font_small(), color: .Some(t.text_secondary) })) }
+        }
+        control(mut v)
+    }
+}
+
+// Look & Language
+
+priv fn look_section(mut v: ui.View<zonda_ui.Msg>, desk: zonda_ui.Desk, _w: f32) {
+    setting(mut v, "settings-theme", desk.say("settings-theme"), "", desk) { mut v =>
+        let looks = [kit.Look.Dark, .Light]
+        let items = [zonda_ui.Item { key: "settings-theme-${one.name()}", label: desk.say("settings-theme-${one.name()}"), chosen: desk.theme.look == one } for one in looks]
+        choices(mut v, "settings-theme-choices", items, desk) { i => zonda_ui.Msg.SetLook(looks[i]) }
+    }
+    setting(mut v, "settings-language", desk.say("settings-language"), "", desk) { mut v =>
+        let tags = desk.i18n.available_locales()
+        let now = desk.i18n.resolved_locale()
+        let items = [zonda_ui.Item { key: "settings-language-$tag", label: desk.i18n.lookup_exact_locale(tag, "locale-display-name") ?? tag.clone(), chosen: tag == now } for tag in tags]
+        choices(mut v, "settings-language-choices", items, desk) { i => zonda_ui.Msg.SetLocale(tags[i].clone()) }
+    }
+    setting(mut v, "settings-motion", desk.say("settings-motion"), desk.say("settings-motion-about"), desk) { mut v =>
+        zonda_ui.switch(mut v, "settings-motion-switch", desk.say("settings-motion"), zonda_ui.SwitchSpec { checked: desk.reduce_motion, tooltip: desk.say("settings-motion-about") }, desk.theme, zonda_ui.Msg.SetReduceMotion(!desk.reduce_motion))
+    }
+}
+
+/// A few things of which one is chosen, side by side.
+@inline
+priv fn choices(mut v: ui.View<zonda_ui.Msg>, key: str, items: [zonda_ui.Item], desk: zonda_ui.Desk, pick: |u64| -> zonda_ui.Msg) {
+    v.col("choices", ui.Box { w: .Fixed { pt: CHOICES_W }, h: .Hug }) { mut v =>
+        zonda_ui.segments(mut v, key, items, items.len(), CHOICES_W, true, desk) { i, hand => if hand is .Press { pick(i) } else { send(.Nothing) } }
+    }
+}
+
+// Keyboard Shortcuts
+
+priv fn shortcuts_section(mut v: ui.View<zonda_ui.Msg>, desk: zonda_ui.Desk, w: f32) {
+    let all = shortcuts()
+    for group in ["general", "playback", "timeline"] {
+        v.col("settings-shortcuts-$group", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            probe.name(mut v, "settings-shortcuts-$group")
+            kit.section_heading(mut v, "heading-$group", desk.say("settings-shortcuts-$group"), "", desk.theme) { mut _v => }
+            for one in all {
+                if one.group != group { continue }
+                let label = desk.say(one.title_key())
+                let key = "settings-shortcut-${one.key}"
+                v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: kit.CONTROL_LG }, gap: kit.SPACE_SM, align: .Center, pad: ui.Insets.xy(kit.SPACE_SM, 0.0) }) { mut v =>
+                    probe.name(mut v, key)
+                    probe.note(mut v, .Role, "listitem")
+                    probe.note(mut v, .Label, label)
+                    probe.note(mut v, .Description, keys_said(desk, one.keys))
+                    words(mut v, label, desk.theme.text_primary, std.num.max(w - 3.0 * kit.SPACE_SM - caps_width(mut v, one.keys, desk), 40.0))
+                    caps(mut v, one.keys, desk)
+                }
+            }
+        }
+    }
+}
+
+priv fn cap_width(mut v: ui.View<zonda_ui.Msg>, name: str, desk: zonda_ui.Desk) -> f32 { std.num.max(std.f32.ceil(v.measure_text(cap(desk, name), kit.font_small_medium())) + 2.0 * kit.SPACE_SM, kit.CONTROL_SM) }
+
+priv fn caps_width(mut v: ui.View<zonda_ui.Msg>, keys: str, desk: zonda_ui.Desk) -> f32 {
+    let w: f32 = 0.0
+    for way in keys.split(" ") {
+        if w > 0.0 { w += kit.SPACE_SM }
+        let names = way.split("+")
+        for name in names { w += cap_width(mut v, name, desk) }
+        w += kit.SPACE_XS * (names.len() - 1).to_f32()
+    }
+    w
+}
+
+/// Each key as a cap. Those of one chord stand closer together than two ways to do the same.
+priv fn caps(mut v: ui.View<zonda_ui.Msg>, keys: str, desk: zonda_ui.Desk) {
+    let t = desk.theme
+    v.row("caps", ui.Box { w: .Hug, h: .Hug, gap: kit.SPACE_SM }) { mut v =>
+        for way in keys.split(" ") {
+            v.row(way, ui.Box { w: .Hug, h: .Hug, gap: kit.SPACE_XS }) { mut v =>
+                for name in way.split("+") {
+                    let look = v.style(ui.Style { bg: .Some(t.bg_surface_raised), radius: kit.RADIUS_SMALL })
+                    let wide = cap_width(mut v, name, desk)
+                    v.row(name, ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: kit.CONTROL_SM }, align: .Center, justify: .Center, style: look }) { mut v =>
+                        zonda_ui.line(mut v, "cap", cap(desk, name), kit.font_small_medium(), t.text_primary, wide)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Advanced
+
+priv fn advanced_section(mut v: ui.View<zonda_ui.Msg>, p: zonda_ui.Panels, desk: zonda_ui.Desk, w: f32) {
+    let t = desk.theme
+    v.scope("keys", zonda_ui.from_providers) { mut v => zonda_ui.panels.providers.view_keys(mut v, p.providers, desk, w) }
+    v.scope("jobs", zonda_ui.from_providers) { mut v => zonda_ui.panels.providers.view_jobs(mut v, p.providers, desk, w) }
+    v.col("tools", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_SM }) { mut v =>
+        let label = desk.say("settings-tools-open")
+        setting(mut v, "settings-tools", desk.say("settings-tools"), desk.say("settings-tools-about"), desk) { mut v =>
+            kit.button(mut v, "btn-settings-open-tools", label, kit.ButtonSpec { disabled: desk.config_dir is .None }, t, send(.OpenTools))
+        }
+        v.row("path", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(kit.SPACE_SM, 0.0) }) { mut v =>
+            zonda_ui.readout(mut v, zonda_ui.Readout { key: "path", owner: "${TEXT_OWNER}tools-path", text: tools_path(desk.config_dir), font: kit.numbers(kit.TYPE_SMALL_PT), color: t.text_secondary, room: w - 2.0 * kit.SPACE_SM, name: .Some("settings-tools-path") }, desk, text_msg)
+        }
+        said(mut v, p.settings, "tools", desk, w)
+    }
+    setting(mut v, "settings-dev", desk.say("settings-dev"), desk.say("settings-dev-about"), desk) { mut v =>
+        zonda_ui.switch(mut v, "settings-dev-switch", desk.say("settings-dev"), zonda_ui.SwitchSpec { checked: desk.dev_mode, tooltip: desk.say("settings-dev-about") }, t, zonda_ui.Msg.DevToggle)
+    }
+    v.col("diagnostics", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_SM }) { mut v =>
+        setting(mut v, "settings-diagnostics", desk.say("settings-diagnostics"), desk.say("settings-diagnostics-about"), desk) { mut v =>
+            kit.button(mut v, "btn-settings-copy-diagnostics", desk.say("settings-diagnostics-copy"), kit.ButtonSpec {}, t, send(.CopyDiagnostics))
+        }
+        said(mut v, p.settings, "diagnostics", desk, w)
+    }
+}
+
+/// What came of what was asked for here.
+priv fn said(mut v: ui.View<zonda_ui.Msg>, s: State, at: str, desk: zonda_ui.Desk, w: f32) {
+    if s.said is .Some(one) && one.at == at { zonda_ui.banner(mut v, "settings-$at-said", if one.is_bad { .Error } else { .Info }, one.text, w, desk, text_msg) }
+}
