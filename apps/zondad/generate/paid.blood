@@ -9,10 +9,14 @@ pub const PAID_REQUEST_PREFIX: str = "zonda-paid-"
 /// What follows that when the job makes a video, which costs far more than a picture or a voice.
 const HIGH_COST_MARK: str = "high-"
 const PAID_ALLOW: str = "allow"
+/// Allows the job, and the same tool from then on in the chat that asked ([[PaidAllowance]]).
+const PAID_ALLOW_ALWAYS: str = "allow_always"
 const PAID_REJECT: str = "reject"
 /// How long an agent waits for the answer.
 const PAID_WAIT_MS: u64 = 300_000
 const MAX_PAID_QUESTIONS: u64 = 16
+/// How many are kept. The oldest one goes first, and then its chat asks again.
+const MAX_PAID_ALLOWANCES: u64 = 256
 
 /// The job, and in whose chat to ask. The agent `waits` for what it makes; a job that is `plain` was asked for with
 /// `start_media_job` and is started as one over HTTP.
@@ -20,6 +24,16 @@ struct PaidJob { id: str, project: str, thread: str, turn: str, spec: MediaJobSp
 
 /// One that waits for the user. `who` is the client of the agent.
 struct PaidQuestion { request_id: str, who: u64, until_ms: u64, job: PaidJob }
+
+/// A tool that one chat may use without asking again, until the chat is closed or the daemon ends. It is never written
+/// down. `tool` is how it was when the user allowed it.
+struct PaidAllowance { project: str, thread: str, tool: zonda.tools.MediaToolManifest, is_own: bool }
+
+/// Whether it is about this job. A manifest in a folder can be changed by whoever writes there, an agent too, and may
+/// take the place of a service's: another one than the user saw is asked about again.
+fn PaidAllowance.covers(a: PaidAllowance, job: PaidJob) -> bool {
+    a.project == job.project && a.thread == job.thread && a.tool.id == job.spec.tool.id && a.is_own == job.spec.is_own && (!a.is_own || a.tool == job.spec.tool)
+}
 
 /// Whether the job goes to a service on the internet, which may charge for it.
 fn is_paid(spec: MediaJobSpec) -> bool { spec.tool.effective_backend() is .HttpAsync(_) }
@@ -48,8 +62,9 @@ priv fn hold_job(asked: PaidJob, room: u64, chats: std.sync.Mutex<Chats>) -> Sor
     .Paid { job }
 }
 
-/// Asks the user. The agent's request stays open meanwhile.
-fn Front.ask_paid(mut f: Front, i: u64, job: PaidJob) needs { std.sys.Net, std.sys.Poll } {
+/// Asks the user, unless they allowed the tool in this chat for good. The agent's request stays open meanwhile.
+fn Front.ask_paid(mut f: Front, i: u64, job: PaidJob) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    if f.media.paid_allowed.any(|a| a.covers(job)) { f.start_paid(i, job); return }
     if f.media.paid.len() >= MAX_PAID_QUESTIONS { f.answer(i, tool_refusal(job.id, "${HOST_REFUSED}too many paid cloud jobs wait for the user's permission")); return }
     f.media.paid_asked += 1
     let request_id = "${PAID_REQUEST_PREFIX}${if job.spec.tool.kind is .VideoGen { HIGH_COST_MARK } else { "" }}${f.now.ms}-${f.media.paid_asked}"
@@ -57,11 +72,27 @@ fn Front.ask_paid(mut f: Front, i: u64, job: PaidJob) needs { std.sys.Net, std.s
         request_id: request_id.clone(), tool_call_id: request_id.clone(), title: .Some(job.spec.tool.name.clone()),
         options: [
             zonda.acp.PermissionOption { option_id: PAID_ALLOW, name: "Allow", kind: .AllowOnce }
+            zonda.acp.PermissionOption { option_id: PAID_ALLOW_ALWAYS, name: "Allow always", kind: .AllowAlways }
             zonda.acp.PermissionOption { option_id: PAID_REJECT, name: "Deny", kind: .RejectOnce }
         ]
     }
     f.show_event(job.project, PermissionRequestEvent { project_dir: job.project.clone(), thread_id: job.thread.clone(), turn_id: job.turn.clone(), request }.encode_json())
     f.media.paid.push(PaidQuestion { request_id, who: f.name(i), until_ms: f.now.ms + PAID_WAIT_MS, job: job.clone() })
+}
+
+/// Starts the job that agent `i` asked for.
+priv fn Front.start_paid(mut f: Front, i: u64, job: PaidJob) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    if job.plain { f.clients[i].call_id = job.id.clone(); f.media_planned(i, .Start(job.spec.clone())) }
+    else { f.start_agent_job(i, job.id, job.spec, job.waits) }
+}
+
+/// Other questions that wait already stay: the window takes a question away only when it is answered.
+fn Front.allow_paid_always(mut f: Front, job: PaidJob) {
+    if f.media.paid_allowed.any(|a| a.covers(job)) { return }
+    // The manifest that it had before counts no longer.
+    f.media.paid_allowed = [a.clone() for a in f.media.paid_allowed if a.project != job.project || a.thread != job.thread || a.tool.id != job.spec.tool.id]
+    if f.media.paid_allowed.len() >= MAX_PAID_ALLOWANCES { let _ = f.media.paid_allowed.try_remove(0) }
+    f.media.paid_allowed.push(PaidAllowance { project: job.project.clone(), thread: job.thread.clone(), tool: job.spec.tool.clone(), is_own: job.spec.is_own })
 }
 
 /// The answer to one of these questions, or `None` when the request is about another one.
@@ -74,7 +105,7 @@ fn paid_answer_in(request: Request) -> Option<ChatPermissionAnswerRequest> {
 
 /// Client `i` answers for the user. Only the first answer counts. One that is no answer to the question leaves it open.
 fn Front.answer_paid(mut f: Front, i: u64, asked: ChatPermissionAnswerRequest) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
-    if asked.option_id is .Some(option) && option != PAID_ALLOW && option != PAID_REJECT { f.answer(i, Reply.error(400, "there is no such option")); return }
+    if asked.option_id is .Some(option) && option != PAID_ALLOW && option != PAID_ALLOW_ALWAYS && option != PAID_REJECT { f.answer(i, Reply.error(400, "there is no such option")); return }
     let found = f.media.paid.find_index(|q| q.request_id == asked.request_id && q.job.thread == asked.thread_id)
     if found is .Some(at) && project_at(asked.project_dir) != .Some(f.media.paid[at].job.project.clone()) { f.answer(i, Reply.error(400, "the question is about another project")); return }
     let question: Option<PaidQuestion> = if found is .Some(at) { f.media.paid.try_remove(at) } else { .None }
@@ -83,10 +114,10 @@ fn Front.answer_paid(mut f: Front, i: u64, asked: ChatPermissionAnswerRequest) n
     f.answer(i, Reply { status: 200, body: ChatPermissionAnswerResponse { project_dir: asked.project_dir.clone(), thread_id: asked.thread_id.clone(), request_id: asked.request_id.clone(), answered: agent is .Some(_) }.encode_json() })
     let .Some(q) = move question else { return }
     let .Some(n) = agent else { return }
-    let PaidJob { id, spec, waits, plain, .. } = q.job
-    if asked.option_id != .Some(PAID_ALLOW) { f.answer(n, tool_refusal(id, "${HOST_REFUSED}the user did not allow this paid cloud job")) }
-    else if plain { f.clients[n].call_id = id; f.media_planned(n, .Start(spec)) }
-    else { f.start_agent_job(n, id, spec, waits) }
+    let always = asked.option_id == .Some(PAID_ALLOW_ALWAYS)
+    if always { f.allow_paid_always(q.job) }
+    if always || asked.option_id == .Some(PAID_ALLOW) { f.start_paid(n, q.job) }
+    else { f.answer(n, tool_refusal(q.job.id, "${HOST_REFUSED}the user did not allow this paid cloud job")) }
     f.settle(n)
 }
 
@@ -110,9 +141,11 @@ priv fn chat_stopped_by(request: Request) -> Option<(str, str)> needs { std.sys.
 }
 
 /// Refuses what a chat still asks about once its turn is stopped or the chat is closed: nobody sees the question any more.
+/// A chat that is closed also forgets which tools it may use without asking.
 fn Front.stop_paid(mut f: Front, request: Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
-    if f.media.paid.is_empty() { return }
+    if f.media.paid.is_empty() && f.media.paid_allowed.is_empty() { return }
     let .Some((project, thread)) = chat_stopped_by(request) else { return }
+    if request.path == CLOSE_PATH { f.media.paid_allowed = [a.clone() for a in f.media.paid_allowed if a.project != project || a.thread != thread] }
     let waiting = std.mem.take(mut f.media.paid)
     for q in move waiting {
         if q.job.project != project || q.job.thread != thread { f.media.paid.push(q); continue }
