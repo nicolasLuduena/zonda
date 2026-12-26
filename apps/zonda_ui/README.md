@@ -90,8 +90,12 @@ It reaches its AI once, or its text and files go back to the project and the cha
 | The daemon goes away | waits, and goes out once it is back | becomes a draft of the next project | holds up nothing any more; its answer still comes, as a rule that it failed | forgotten: the turn on screen says that it failed |
 | The daemon refuses it, or it fails | | becomes a draft of the next project | back into the message box, after what stands there, once its chat is on screen | the turn says so |
 | Nobody is signed in to its AI | waits | waits | the AI that it went to is checked | that AI is told to be signed out. It waits again if that one is in use, and else goes back into the message box |
-| Cancel, or Remove | gone | not shown yet | while its chat is made: back into the message box. After that the daemon ends the turn | the daemon ends the turn |
+| Cancel, or Remove | gone | not shown yet | while its chat is made: back into the message box, and the daemon forgets the empty chat (`discard_empty`). After that the daemon ends the turn; it is told again once it has the message, in case the cancel overtook it | the daemon ends the turn |
 | The window closes | is in the message box of its project next time | is in the message box of the next project | as when it waits | |
+
+Send while the daemon is away follows the same rule: without a connected AI, or behind others that wait, the request waits; with one in use it goes out, which brings the daemon back.
+
+A daemon that died is looked for again by itself, after 1 s, 2 s, 4 s and so on up to every minute (`Comeback` in `bridge.blood`). One that was stopped removed its `daemon.json`, and stays stopped until something is asked of it.
 
 A program that runs without a window looks for agents only with `--check-agents`. To see these states, use fake agents only, as `walk_tests.blood` does (`Lab.open_alone`): the real ones belong to somebody's account.
 

@@ -56,6 +56,8 @@ pub enum News {
 priv const LISTEN_MS: u64 = 15
 /// How long it waits for a request while there is no event stream, before it tries to get one.
 priv const IDLE_NS: u64 = 1_000_000_000
+/// The longest pause between two tries to reach a daemon that went away by itself.
+priv const MOST_PAUSE_NS: u64 = 60_000_000_000
 /// How long the daemon has to say that it is alive after a connection broke.
 priv const ALIVE_MS: u64 = 250
 /// How many calls about agents run at once: a check of each of the four, an install and a sign-in.
@@ -129,6 +131,28 @@ priv fn call_beside(wanted: std.sync.Mutex<Vec<SideCall>>, id: u64, replies: std
     let _ = replies.send(SideReply { id, result: move result })
 }
 
+/// When to look for a daemon that went away: soon at first, and less and less often while it doesn't come
+/// back or goes again at once.
+struct Comeback { priv due_ns: u64, priv pause_ns: u64 = IDLE_NS, priv is_there: bool = false, priv since_ns: u64 = 0 }
+
+fn Comeback.new(now: u64) -> Comeback { Comeback { due_ns: now + IDLE_NS } }
+
+/// Told all the time whether the daemon is there.
+fn Comeback.see(mut b: Comeback, is_there: bool, now: u64) {
+    if is_there && !b.is_there { b.since_ns = now }
+    if is_there && now - b.since_ns >= MOST_PAUSE_NS { b.pause_ns = IDLE_NS }
+    if !is_there && b.is_there { b.due_ns = now + b.pause_ns }
+    b.is_there = is_there
+}
+
+/// Whether to try now. The next pause is twice as long then.
+fn Comeback.is_due(mut b: Comeback, now: u64) -> bool {
+    if now < b.due_ns { return false }
+    b.pause_ns = std.num.min(b.pause_ns * 2, MOST_PAUSE_NS)
+    b.due_ns = now + b.pause_ns
+    true
+}
+
 struct Worker {
     paths: zonda.client.DaemonPaths
     url: Option<str>
@@ -183,6 +207,7 @@ fn work(
         let held: Vec<Request> = []
         // When to try for an event stream again.
         let retry_at = std.sys.Clock.now() + IDLE_NS
+        let back = Comeback.new(std.sys.Clock.now())
         loop {
             if dev_active is .Some(flag) { w.trace_enabled = zonda_ui.dev.is_active(flag) }
             while replies.try_recv() is .Ok(reply) {
@@ -196,6 +221,7 @@ fn work(
                 next = held.try_remove(i)
                 break
             }
+            back.see(w.client is .Some(_), std.sys.Clock.now())
             if next is .None {
                 if ws is .Some(_) {
                     let got = orders.try_recv()
@@ -228,6 +254,7 @@ fn work(
                 w.listen_again(mut ws, news, "no event stream")
                 retry_at = std.sys.Clock.now() + IDLE_NS
             }
+            else if w.client is .None && back.is_due(std.sys.Clock.now()) && w.may_come_back() { w.connect_again(mut ws, news) }
         }
         // Nobody waits for a check, an install or a sign-in any more. What was sent to a chat still
         // arrives, but a hanging agent does not keep the program.
@@ -423,17 +450,26 @@ priv fn Worker.end_call(mut w: Worker, mut running: Vec<SideTask>, move reply: S
 
 priv fn Worker.has_open(w: Worker, project_dir: str) -> bool { w.mirror is .Some(m) && m.project_dir == project_dir }
 
+/// A daemon that somebody stopped takes its `daemon.json` away. It stays stopped until something is asked of
+/// it, or another program starts one. One that died left the file.
+priv fn Worker.may_come_back(w: Worker) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(std.path.join(w.paths.runtime_dir, "daemon.json")) ?? false }
+
+/// Finds or starts the daemon after it went away. Says nothing when that fails.
+priv fn Worker.connect_again(mut w: Worker, mut ws: Option<zonda.client.WsStream>, news: std.sync.Channel<News>)
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let again = try w.connect()
+    let .Ok(_) = again else { return }
+    // What was open stays open, as fresh as it can be had.
+    w.refresh()
+    swap_stream(mut ws, w.stream())
+    tell(news, w.connected(ws is .Some(_)))
+}
+
 /// Connects again if need be. Answers `false` when the request is refused, and says so.
 priv fn Worker.admits(mut w: Worker, r: Request, mut ws: Option<zonda.client.WsStream>, news: std.sync.Channel<News>) -> bool
     needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     if w.client is .None {
-        let again = try w.connect()
-        if again is .Ok(_) {
-            // What was open stays open, as fresh as it can be had.
-            w.refresh()
-            swap_stream(mut ws, w.stream())
-            tell(news, w.connected(ws is .Some(_)))
-        }
+        w.connect_again(mut ws, news)
     }
     if r.project_dir is .Some(dir) && !w.has_open(dir) {
         tell(news, News.Done { id: r.id, outcome: .Refused { project_dir: dir.clone() } })
