@@ -809,10 +809,10 @@ cmd-shape-insert-rounded-rect-title = Insert Rounded Card Shape
 cmd-shape-insert-ellipse-title = Insert Ellipse Shape
 cmd-shape-insert-line-title = Insert Line Shape
 
-providers-open-button = Providers & Keys
-providers-drawer-title = AI services and their keys
+providers-open-button = AI services
+providers-drawer-title = AI services
 providers-drawer-close = Close
-providers-keys-heading = Stored user keys
+providers-keys-heading = Saved keys
 providers-keys-empty = No API keys saved yet. Keys stay in your user config folder and never enter project files.
 providers-key-name-label = Key Name
 providers-key-value-label = Secret Value
@@ -860,8 +860,8 @@ image-gen-aspect-ratio-label = Aspect ratio
 image-gen-place-on-page-label = Place on active page
 image-gen-submit-button = Generate Image
 image-gen-setup-hint-title = No image generator configured
-image-gen-setup-hint-body = Add a local or bring-your-own-key image generator manifest in your plugins folder, then save your API key in Providers & Keys.
-image-gen-open-providers-button = Open Providers & Keys
+image-gen-setup-hint-body = Add an image generator to your plugins folder, then save its key in AI services.
+image-gen-open-providers-button = Open AI services
 image-gen-started-notice = Image generation started. Watch progress in Media Jobs.
 image-gen-err-empty-prompt = Enter a prompt before generating an image.
 image-gen-err-prompt-too-long = Prompt exceeds the maximum supported length.
@@ -869,7 +869,7 @@ image-gen-err-negative-prompt-too-long = Negative prompt exceeds the maximum sup
 image-gen-err-invalid-request = Check your prompt, aspect ratio, and target selection before generating.
 image-gen-err-no-tool = Configure an image generator before generating an image.
 image-gen-palette-subtitle-ready = Describe a picture and AI makes it
-image-gen-palette-subtitle-setup = Choose an AI in Providers & Keys
+image-gen-palette-subtitle-setup = Set one up in AI services
 
 # AI Voiceover & TTS (audio_synth)
 cmd-category-media = Media

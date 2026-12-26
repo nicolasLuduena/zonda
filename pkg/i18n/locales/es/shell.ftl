@@ -809,10 +809,10 @@ cmd-shape-insert-rounded-rect-title = Insertar forma de tarjeta redondeada
 cmd-shape-insert-ellipse-title = Insertar forma de elipse
 cmd-shape-insert-line-title = Insertar forma de línea
 
-providers-open-button = Proveedores y Claves
-providers-drawer-title = Servicios de IA y sus claves
+providers-open-button = Servicios de IA
+providers-drawer-title = Servicios de IA
 providers-drawer-close = Cerrar
-providers-keys-heading = Claves de usuario guardadas
+providers-keys-heading = Claves guardadas
 providers-keys-empty = Aún no hay claves API guardadas. Las claves permanecen en tu configuración personal y nunca entran al proyecto.
 providers-key-name-label = Nombre de la clave
 providers-key-value-label = Valor secreto
@@ -860,8 +860,8 @@ image-gen-aspect-ratio-label = Relación de aspecto
 image-gen-place-on-page-label = Colocar en la página activa
 image-gen-submit-button = Generar imagen
 image-gen-setup-hint-title = Ningún generador de imágenes configurado
-image-gen-setup-hint-body = Agrega un manifiesto de generador de imágenes local o con tu propia clave en tu carpeta de complementos y guarda tu clave API en Proveedores y Claves.
-image-gen-open-providers-button = Abrir Proveedores y Claves
+image-gen-setup-hint-body = Agrega un generador de imágenes a tu carpeta de complementos y guarda su clave en Servicios de IA.
+image-gen-open-providers-button = Abrir Servicios de IA
 image-gen-started-notice = Generación de imagen iniciada. Sigue el progreso en Trabajos Multimedia.
 image-gen-err-empty-prompt = Escribe un prompt antes de generar una imagen.
 image-gen-err-prompt-too-long = El prompt supera la longitud máxima permitida.
@@ -869,7 +869,7 @@ image-gen-err-negative-prompt-too-long = El prompt negativo supera la longitud m
 image-gen-err-invalid-request = Revisa el prompt, la relación de aspecto y el destino antes de generar.
 image-gen-err-no-tool = Configura un generador de imágenes antes de generar una imagen.
 image-gen-palette-subtitle-ready = Describe una imagen y la IA la crea
-image-gen-palette-subtitle-setup = Elige una IA en Proveedores y Claves
+image-gen-palette-subtitle-setup = Configura una en Servicios de IA
 
 # Locución y TTS con IA (audio_synth)
 cmd-category-media = Medios
