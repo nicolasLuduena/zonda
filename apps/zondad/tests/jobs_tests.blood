@@ -272,6 +272,41 @@ test "a finished job is an asset of its project, and its record tells no secret"
     }
 }
 
+// The system reads the real `PATH`, so this test starts itself again with a relative entry in it, in a folder
+// that brings such a program.
+test "a job's tool that is not installed is not replaced by a program in the working folder" {
+    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi, zonda.https_client.HttpsFfi } {
+        if std.sys.Env.var("ZONDA_PLANTED_JOB") is .Some(folder) {
+            let config = std.path.join(folder, "config")
+            std.sys.Fs.create_dir_mode(config, 0o700u32)?
+            let secrets = zonda.secrets.UserSecretStore.load_from_config_dir(config)?
+            let _ = secrets.set_secret("JOB_KEY", JOB_SECRET)?
+            let _ = secrets.save_atomic(config)?
+            let t = try_spec(MediaJobSpec { project_dir: job_project(folder, "planted")?, config_dir: config, tool: job_tool(.ImageGen, "zonda-planted-job", ["{output_path}"]), params: Map.new() }, "", "", || false)?
+            assert t.outcome is .Failed { reason } && reason.contains("zonda-planted-job")
+            return
+        }
+        let td = std.test.TempDir.with_prefix("zondad_job_planted_")?
+        defer std.test.TempDir.close_quiet(move td)
+        std.sys.Fs.make_dir_all(std.path.join(td.path(), "bin"))?
+        let planted = std.path.join(td.path(), "bin/zonda-planted-job")
+        put_text(planted, "#!/bin/sh\n: > '${td.path()}/ran'\n")?
+        let chmod = std.sys.command("chmod")
+        chmod.args = ["+x", planted]
+        let _ = std.sys.Process.run_status(chmod)?
+
+        let again = std.sys.command(std.sys.Fs.resolve("/proc/self/exe")?)
+        let args = std.text.from_utf8_lossy(std.sys.Fs.read("/proc/self/cmdline")?).split("\0")
+        // The last argument ends in a NUL too, so the last piece is empty.
+        again.args = args.slice(1, args.len() - 1)
+        again.cwd = "${td.path()}"
+        again.env = .Some(["PATH=bin:/usr/bin:/bin", "ZONDA_PLANTED_JOB=${td.path()}"])
+        let ended = std.sys.Process.run_status(again)?
+        assert !std.sys.Fs.exists(std.path.join(td.path(), "ran"))?
+        assert ended.status is .Code { code: 0 }
+    }
+}
+
 test "a refused change leaves no file, and a lost answer leaves the asset" {
     provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi, zonda.https_client.HttpsFfi } {
         let td = std.test.TempDir.with_prefix("zondad_job_refused_")?

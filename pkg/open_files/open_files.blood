@@ -1,0 +1,67 @@
+namespace zonda.open_files
+
+const SYS_CLOSE_RANGE: i64 = 436
+const CLOSE_RANGE_CLOEXEC: i64 = 4
+/// The most files that are gone through one by one, which takes a fraction of a second. Only root can have
+/// opened one beyond it, and Linux allows no more than this by default.
+const MOST_FILES: u64 = 1_048_576
+
+/// C's `struct rlimit`.
+@repr(C) @derive(Copy)
+struct Limit { soft: u64, hard: u64 }
+
+/// What `std.os.Libc` lacks for this.
+pub shareable extern service OpenFilesSys {
+    /// `close_range` by its number: glibc has the function only since 2.34.
+    @target(os: "linux")
+    fn syscall(number: i64, ...first: i64, last: i64, flags: i64) -> i64 fails { std.os.Errno } = "syscall";
+    @target(os: "linux", os: "macos")
+    fn getrlimit(resource: i32, mut limit: Limit) -> i32 fails { std.os.Errno } = "getrlimit";
+}
+
+/// Marks every open file but the three standard streams close-on-exec, so that no program started from here
+/// on gets it. What we open ourselves is marked as it is opened, but whoever started us may have left files
+/// of its own open in us: a pipe that never ends while an agent holds it, or something an agent must not read.
+/// Call it first thing in `main`: a program that another thread is starting just then would still get them.
+pub fn keep_from_programs() needs { std.os.Libc, std.sys.Fs, OpenFilesSys } {
+    if mark_range() || mark_listed("/proc/self/fd") { return }
+    mark_each()
+}
+
+/// All at once, which Linux can since 5.11. `false` where it can't, or where a sandbox forbids it.
+fn mark_range() -> bool needs { OpenFilesSys } {
+    if std.os.target() is .Linux {
+        return (try OpenFilesSys.syscall(SYS_CLOSE_RANGE, 3, std.u32.MAX.to_i64(), CLOSE_RANGE_CLOEXEC)) is .Ok(_)
+    }
+    false
+}
+
+/// Those in the system's own list of them. `false` when there is no such list.
+fn mark_listed(folder: str) -> bool needs { std.os.Libc, std.sys.Fs } {
+    let .Ok(entries) = try std.sys.Fs.list(folder) else { return false }
+    for e in entries {
+        let fd: Option<i64> = try std.num.parse_i64(e.name)
+        if fd is .Some(n) && n > 2 { mark(n.to_i32()) }
+    }
+    true
+}
+
+/// Every number that an open file can have, whether there is one or not.
+fn mark_each() needs { std.os.Libc, OpenFilesSys } {
+    for fd in 3..most_files().to_i32() { mark(fd) }
+}
+
+/// One more than the highest number that an open file can have here. The hard limit and not the soft one:
+/// whoever started us may have opened files and lowered the soft one after that.
+fn most_files() -> u64 needs { OpenFilesSys } {
+    let limit = Limit { soft: 0, hard: 0 }
+    let known = match std.os.target() {
+        .Linux => (try OpenFilesSys.getrlimit(7, mut limit)) is .Ok(_),
+        .MacOs => (try OpenFilesSys.getrlimit(8, mut limit)) is .Ok(_),
+        _ => false,
+    }
+    if known && limit.hard < MOST_FILES { limit.hard } else { MOST_FILES }
+}
+
+/// It only fails for a number that no open file has.
+priv fn mark(fd: i32) needs { std.os.Libc } { std.sys.close_on_exec(fd) ?? () }
