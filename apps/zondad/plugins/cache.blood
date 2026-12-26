@@ -137,52 +137,57 @@ pub fn get_or_load_plugins(
     cfg_dir: str,
     project_dir: Option<str>,
 ) -> zonda.plugins.PluginRegistry needs { std.sys.Fs } fails { EditError } {
+    let allow_loopback = plugin_cache_allow_loopback(cache)
+    get_or_load_plugins_with(cache, cfg_dir, project_dir, || try discover_plugins_registry(cfg_dir, project_dir, allow_loopback))?
+}
+
+/// [[get_or_load_plugins]] with what `discover` finds. When every attempt is overtaken, nobody can tell whether the
+/// last one knew all secrets, so its warnings are withheld.
+fn get_or_load_plugins_with(
+    cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
+    cfg_dir: str,
+    project_dir: Option<str>,
+    discover: || -> Result<zonda.plugins.PluginRegistry, zonda.plugins.PluginError>,
+) -> zonda.plugins.PluginRegistry needs { std.sys.Fs } fails { EditError } {
     plugin_cache_record_project_config(cache, project_dir, cfg_dir)
     let cfg_key = plugin_config_cache_key(cfg_dir)
     let key = match project_dir {
         .Some(proj) => plugin_project_view_key(cfg_key, proj),
         .None => plugin_global_view_key(cfg_key),
     }
-    let allow_loopback = plugin_cache_allow_loopback(cache)
-    let attempt: u64 = 0
-    while attempt < MAX_PLUGIN_LOAD_ATTEMPTS {
+    let attempt: u64 = 1
+    loop {
         let (found, start_gen) = plugin_cache_lookup(cache, key)
         if found is .Some(registry) { return registry.clone() }
 
-        let discovered = try {
-            discover_plugins_registry(cfg_dir, project_dir, allow_loopback)?
-        } catch {
-            e => fail EditError.Plugin(e),
-        }
+        let discovered = match discover() { .Ok(registry) => registry, .Err(e) => fail EditError.Plugin(e) }
 
-        let decision = std.sync.Shared.with_mutex<PluginCache, (Option<zonda.plugins.PluginRegistry>, bool)>(
+        let decision = std.sync.Shared.with_mutex<PluginCache, Option<zonda.plugins.PluginRegistry>>(
             cache,
-            |mut c: PluginCache| -> (Option<zonda.plugins.PluginRegistry>, bool) {
+            |mut c: PluginCache| -> Option<zonda.plugins.PluginRegistry> {
                 match c.entries.get_view(key) {
-                    .Some(view) => (.Some(view.registry.clone()), false),
+                    .Some(view) => .Some(view.registry.clone()),
                     .None => {
-                        if c.generation != start_gen { (.None, true) } else {
+                        if c.generation != start_gen { .None } else {
                             if !c.entries.contains(key) { plugin_cache_evict_one(mut c) }
                             c.entries.insert(key.clone(), PluginView {
                                 cfg_key: cfg_key.clone(),
                                 project: project_dir.clone(),
                                 registry: discovered.clone(),
                             })
-                            (.Some(discovered.clone()), false)
+                            .Some(discovered.clone())
                         }
                     },
                 }
             },
         )
-        let (existing, raced) = decision
-        if existing is .Some(registry) { return registry.clone() }
-        if raced && attempt + 1 < MAX_PLUGIN_LOAD_ATTEMPTS {
-            attempt += 1
-            continue
+        if decision is .Some(registry) { return registry.clone() }
+        if attempt == MAX_PLUGIN_LOAD_ATTEMPTS {
+            discovered.withhold_warnings()
+            return discovered
         }
-        return discovered.clone()
+        attempt += 1
     }
-    try { discover_plugins_registry(cfg_dir, project_dir, allow_loopback)? } catch { e => fail EditError.Plugin(e) }
 }
 
 /// `reload_plugins`: discovers fresh, bumps the generation and replaces the affected views. It discovers again when
@@ -192,18 +197,28 @@ pub fn reload_plugins_registry(
     cfg_dir: str,
     project_dir: Option<str>,
 ) -> zonda.plugins.PluginRegistry needs { std.sys.Fs } fails { EditError } {
+    let allow_loopback = plugin_cache_allow_loopback(cache)
+    reload_plugins_registry_with(cache, cfg_dir, project_dir, || try discover_plugins_registry(cfg_dir, project_dir, allow_loopback))?
+}
+
+/// [[reload_plugins_registry]] with what `discover` finds. It withholds warnings as [[get_or_load_plugins_with]] does.
+fn reload_plugins_registry_with(
+    cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
+    cfg_dir: str,
+    project_dir: Option<str>,
+    discover: || -> Result<zonda.plugins.PluginRegistry, zonda.plugins.PluginError>,
+) -> zonda.plugins.PluginRegistry needs { std.sys.Fs } fails { EditError } {
     plugin_cache_record_project_config(cache, project_dir, cfg_dir)
     let cfg_key = plugin_config_cache_key(cfg_dir)
-    let allow_loopback = plugin_cache_allow_loopback(cache)
     let attempt: u64 = 1
     loop {
         let start_gen = plugin_cache_generation(cache)
-        let discovered = try {
-            discover_plugins_registry(cfg_dir, project_dir, allow_loopback)?
-        } catch {
-            e => fail EditError.Plugin(e),
+        let discovered = match discover() { .Ok(registry) => registry, .Err(e) => fail EditError.Plugin(e) }
+        if publish_reloaded_plugins(cache, cfg_key, project_dir, discovered, start_gen) { return discovered }
+        if attempt == MAX_PLUGIN_LOAD_ATTEMPTS {
+            discovered.withhold_warnings()
+            return discovered
         }
-        if publish_reloaded_plugins(cache, cfg_key, project_dir, discovered, start_gen) || attempt == MAX_PLUGIN_LOAD_ATTEMPTS { return discovered }
         attempt += 1
     }
 }

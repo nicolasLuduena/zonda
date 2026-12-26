@@ -143,7 +143,7 @@ test "plugin responses list builtin effects captions presets and localized skill
     }
 }
 
-priv fn cached_view_count(cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>) -> u64 {
+fn cached_view_count(cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>) -> u64 {
     std.sync.Shared.with_mutex<PluginCache, u64>(
         cache,
         |mut c: PluginCache| -> u64 { c.entries.len() },
@@ -482,5 +482,82 @@ test "a reload that began before a skill was turned off doesn't turn it on again
         let _ = toggle_global_skill(cache, lock, cfg, zonda.skills.SKILL_ID_HOOK_WRITER, false, .None, old, start_gen)?
         assert !publish_reloaded_plugins(cache, plugin_config_cache_key(cfg), .None, old, start_gen)
         assert get_or_load_plugins(cache, cfg, .None)?.skill(zonda.skills.SKILL_ID_HOOK_WRITER) is .Some(s) && s.disabled_by_global
+    }
+}
+
+test "when every attempt to read the plugins is overtaken, the last one is told without its warnings" {
+    provide { Machine } {
+        let td = std.test.TempDir.with_prefix("zondad_plugins_overtaken_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let key = "correcthorsebattery"
+        let cfg = config_with_broken_plugin(td.path(), key)?
+        for reload in [false, true] {
+            // How many attempts something is thrown away in.
+            for overtaken in [2u64, MAX_PLUGIN_LOAD_ATTEMPTS] {
+                let cache = std.sync.Shared.new_mutex<PluginCache>(PluginCache.new(false))
+                defer { std.sync.Shared.release_mutex<PluginCache>(move cache) }
+                let tries: u64 = 0
+                let got = if reload {
+                    reload_plugins_registry_with(cache, cfg, .None, || { tries += 1; let found = try discover_plugins_registry(cfg, .None, false); if tries <= overtaken { forget_all_plugins(cache) }; found })?
+                } else {
+                    get_or_load_plugins_with(cache, cfg, .None, || { tries += 1; let found = try discover_plugins_registry(cfg, .None, false); if tries <= overtaken { forget_all_plugins(cache) }; found })?
+                }
+                assert tries == MAX_PLUGIN_LOAD_ATTEMPTS
+                let is_current = overtaken < MAX_PLUGIN_LOAD_ATTEMPTS
+                assert got.warnings().any(|one| one.path.contains(key)) == is_current && got.warnings().is_empty() != is_current
+                assert cached_view_count(cache) == if is_current { 1 } else { 0 }
+            }
+        }
+    }
+}
+
+test "a skill whose file goes while it is changed is not found, but the others hear of the change" {
+    provide { Machine, std.tasks.PoolTasks } {
+        let td = std.test.TempDir.with_prefix("zondad_plugins_gone_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let cfg = std.path.join(td.path(), "cfg")
+        std.sys.Fs.make_dir_all(cfg)?
+        let folder = timed_project(td.path(), "film")?
+        std.sys.Fs.make_dir_all(std.path.join(folder, "plugins/skills"))?
+        let file = std.path.join(folder, "plugins/skills/own-one.md")
+        std.sys.write_text(file, "---\nid: own-one\nname: Own one\ndescription: Knows it.\n---\nDo it.")?
+        let facts = Facts { pid: 77, stopping: false, default_config_dir: .Some(cfg.clone()), config_dir: cfg.clone(), chat_config_dir: .Some(cfg.clone()), agents_dir: .None }
+        let body = "{\"project_dir\":${quoted(folder)},\"skill_id\":\"own-one\",\"enabled\":false,\"scope\":\"project\"}"
+        let cache = std.sync.Shared.new_mutex<PluginCache>(PluginCache.new(false))
+        defer { std.sync.Shared.release_mutex<PluginCache>(move cache) }
+        let lock = std.sync.Shared.new_mutex<u8>(0u8)
+        defer { std.sync.Shared.release_mutex<u8>(move lock) }
+        let has_begun = std.sync.Channel.new<()>(1)
+        defer { std.sync.Channel.release(move has_begun) }
+        let told: Vec<(u16, bool)> = []
+        scope {
+            let toggle = fork {
+                let pc = cache.share()
+                defer { std.sync.Shared.release_mutex<PluginCache>(move pc) }
+                let lk = lock.share()
+                defer { std.sync.Shared.release_mutex<u8>(move lk) }
+                let _ = try has_begun.recv()
+                let d = Desk { project: "", session: .None }
+                match (try toggle_skill_in_desk(mut d, std.bytes.of_str(body), facts, lk, pc)) {
+                    .Ok((reply, change)) => (reply.status, change is .Some(c) && c.project == folder && c.revision == 1),
+                    .Err(e) => (e.to_reply().status, false),
+                }
+            }
+            // It has found the skill once the view is kept, and then waits for this lock.
+            let went = std.sync.Shared.with_mutex<u8, bool>(lock, |mut _guard: u8| -> bool {
+                let _ = has_begun.send(())
+                for _ in 0..1_000u64 {
+                    if cached_view_count(cache) == 1 { break }
+                    std.sys.Clock.sleep(std.time.millis(10))
+                }
+                let was_read = cached_view_count(cache) == 1
+                let gone = try std.sys.Fs.remove(file)
+                forget_all_plugins(cache)
+                was_read && gone is .Ok(_)
+            })
+            told.push(std.tasks.Task.join_ok(move toggle))
+            assert went
+        }
+        assert told == [(404u16, true)]
     }
 }
