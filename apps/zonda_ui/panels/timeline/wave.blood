@@ -38,8 +38,8 @@ pub enum WaveJob {
 pub struct WavePiece { media: zonda.doc.SmartMedia, at: u64 }
 
 pub enum WaveNews {
-    /// The values from `from` on. Without `done` more come.
-    Whole { round: u64, of: str, from: u64, values: Vec<u8>, done: bool }
+    /// The values from `from` on, of as much as was asked for. Without `done` more come.
+    Whole { round: u64, of: str, length: zonda.time.Ticks, from: u64, values: Vec<u8>, done: bool }
     /// Empty where nothing could be read.
     Near { round: u64, of: str, at: u64, values: Vec<u8> }
 }
@@ -94,7 +94,7 @@ pub fn wave_work(jobs: std.sync.Channel<WaveJob>, news: std.sync.Channel<WaveNew
         let (values, done) = match move got { .Ok(both) => both, .Err(_) => (nothing, true) }
         let from = one.sent
         one.sent += values.len()
-        if news.try_send(.Whole { round, of: one.media.sha256.clone(), from, values, done }) is .Err(_) { return }
+        if news.try_send(.Whole { round, of: one.media.sha256.clone(), length: one.length, from, values, done }) is .Err(_) { return }
         if !done { wholes.push(move one) }
     }
 }
@@ -210,6 +210,11 @@ fn Sound.new(media: zonda.doc.SmartMedia, length: zonda.time.Ticks) -> Sound {
         count = (count + STEP - 1) / STEP
     }
     Sound { media: media.clone(), length, levels }
+}
+
+/// Of a piece that comes again only the newer one is kept.
+priv fn Sound.forget(mut s: Sound, at: u64) {
+    for i in 0..s.pieces.len() { if s.pieces[i].at == at { let _ = try s.pieces.swap_remove(i); return } }
 }
 
 fn Sound.learn(mut s: Sound, from: u64, values: [u8]) {
@@ -343,10 +348,10 @@ priv fn Waves.take_in(mut w: Waves, news: std.sync.Channel<WaveNews>) -> bool {
 fn Waves.hear(mut w: Waves, move one: WaveNews) {
     w.asked = .None
     match move one {
-        .Whole { round, of, from, values, done } => {
+        .Whole { round, of, length, from, values, done } => {
             if round != w.round { return }
             for sound in mut w.sounds {
-                if sound.media.sha256 != of || sound.done { continue }
+                if sound.media.sha256 != of || sound.length != length || sound.done { continue }
                 sound.learn(from, values.view_of())
                 sound.done = done
             }
@@ -359,6 +364,7 @@ fn Waves.hear(mut w: Waves, move one: WaveNews) {
                 let left: Vec<(u64, u64)> = []
                 for ask in w.wanted { if ask != (i, at) { left.push(ask) } }
                 w.wanted = left
+                w.sounds[i].forget(at)
                 w.sounds[i].pieces.push(Piece { at, values: values.clone(), seen: w.turn })
             }
             w.forget_old()
@@ -446,7 +452,7 @@ priv fn Waves.see(mut w: Waves, which: u64, at: u64) -> bool {
 }
 
 /// The sound of a clip. One that is new is asked for.
-priv fn Waves.sound_for(mut w: Waves, project: zonda.doc.Project, clip: zonda.doc.AudioClip, jobs: std.sync.Channel<WaveJob>) -> Option<u64> {
+fn Waves.sound_for(mut w: Waves, project: zonda.doc.Project, clip: zonda.doc.AudioClip, jobs: std.sync.Channel<WaveJob>) -> Option<u64> {
     let .Some(media) = project.media.get_view(clip.media_id) else { return .None }
     if !(media.kind is .Audio | .Video) { return .None }
     // Of some files nobody knows how long they are, so it is as long as it is used.
@@ -460,7 +466,13 @@ priv fn Waves.sound_for(mut w: Waves, project: zonda.doc.Project, clip: zonda.do
     let _ = jobs.try_send(.Whole { round: w.round, project_dir: w.project_dir.clone(), media: media.to_owned(), length })
     let which = known ?? w.sounds.len()
     let sound = Sound.new(media.to_owned(), length)
-    if which < w.sounds.len() { w.sounds[which] = move sound } else { w.sounds.push(move sound) }
+    if which < w.sounds.len() {
+        w.sounds[which] = move sound
+        // What was asked of the one before is no answer to this one.
+        let left: Vec<(u64, u64)> = []
+        for ask in w.wanted { if ask.0 != which { left.push(ask) } }
+        w.wanted = left
+    } else { w.sounds.push(move sound) }
     w.of_media.insert(clip.media_id.clone(), which)
     .Some(which)
 }
@@ -504,6 +516,8 @@ priv fn view_wave(mut v: ui.View<Msg>, s: State, clip: TimelineClipView, look: L
             if at >= end { break }
             let left = ((at - edge) / scale).to_f32()
             let from = k * next.to_f64() * per_px
+            // A clip's box is wider than the clip when that is very short. What the file has after it isn't heard.
+            if from >= length { break }
             let to = std.num.min(from + next.to_f64() * per_px, length)
             k += 1.0
             let .Some(loud) = sound.loud(source + from * per_tick, source + to * per_tick, near) else { if waits is .None { waits = .Some(left) }; continue }

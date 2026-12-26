@@ -48,7 +48,7 @@ priv fn answer_waves(jobs: std.sync.Channel<WaveJob>, news: std.sync.Channel<Wav
                     let (a, b) = (i.to_f64() / 50.0, (i + 1).to_f64() / 50.0)
                     values.push(if b > LOUD_FROM + 0.0001 && a < LOUD_TO - 0.0001 { 255u8 } else { 0u8 })
                 }
-                let _ = news.try_send(.Whole { round, of: media.sha256.clone(), from: 0, values, done: true })
+                let _ = news.try_send(.Whole { round, of: media.sha256.clone(), length, from: 0, values, done: true })
             }
             .Near { round, pieces, .. } => {
                 for piece in pieces {
@@ -195,6 +195,64 @@ test "the loudest value of any stretch is found from the coarser levels too" {
     let all: u8 = 0
     for v in values { all = std.num.max(all, v) }
     assert s.loudest(0, values.len()) == all
+}
+
+test "a clip too short for its box shows nothing of what the file has after it" {
+    provide { std.sys.Clock.Live } {
+        let jobs = std.sync.Channel.new<WaveJob>(0)
+        defer { std.sync.Channel.release(move jobs) }
+        let news = std.sync.Channel.new<WaveNews>(0)
+        defer { std.sync.Channel.release(move news) }
+        // It ends where the loud stretch starts, and one screen pixel is longer than it.
+        for scale in [1.0f64, 1.25, 2.0] {
+            let s = stage_of(Cut { at: 5.0, long: 0.004, from: LOUD_FROM - 0.03 })?
+            let _ = s.app.panels.timeline.fit_window(zonda_ui.WINDOW_W, scale.to_f32())
+            for _i in 0u64..3 {
+                let _ = s.app.panels.timeline.pump_waves(s.app.desk, jobs, news)
+                let _ = answer_waves(jobs, news)
+            }
+            let _ = s.app.panels.timeline.pump_waves(s.app.desk, jobs, news)
+            assert !s.app.panels.timeline.waves.is_waiting()
+            s.scene.invalidate()
+            s.pass(0.02)
+            let bars = bars_of(mut s, scale)?
+            assert bars.len() == 1
+            for (_, _, high) in bars { assert high <= 2.0 * scale }
+        }
+    }
+}
+
+test "a file that is replaced or used further is asked for anew, and answers about the one before are no answers" {
+    let jobs = std.sync.Channel.new<WaveJob>(0)
+    defer { std.sync.Channel.release(move jobs) }
+    let p = zonda.doc.Project.new("Wave", "2026-12-15T00:00:00Z")?
+    // Nobody knows how long this one is.
+    let media = zonda.doc.SmartMedia { id: "m", kind: .Audio, storage: .CopiedAsset, asset_path: "a", sha256: "x", size_bytes: 1, width: 0, height: 0 }
+    p.media.insert("m", media.clone())
+    let clip = zonda.doc.AudioClip { id: "one", name: "One", media_id: "m", timeline_in: zonda.time.ZERO, duration: secs(2), source_in: zonda.time.ZERO, playback_rate: zonda.time.Rational.new(1, 1)?, gain: 1.0f32 }
+    let w = Waves {}
+    assert w.sound_for(p, clip, jobs) == .Some(0)
+    w.wanted.push((0, 0))
+    // Longer: the short answer that is still on its way doesn't end the wait.
+    clip.duration = secs(4)
+    let _ = w.sound_for(p, clip, jobs)
+    assert w.wanted.is_empty()
+    w.hear(.Whole { round: 0, of: "x", length: secs(2), from: 0, values: [9u8], done: true })
+    assert !w.sounds[0].done && w.sounds[0].known == 0
+    w.hear(.Whole { round: 0, of: "x", length: secs(4), from: 0, values: [9u8], done: true })
+    assert w.sounds[0].done && w.sounds[0].known == 1
+    // Another file: a piece of the old one is neither kept nor waited for.
+    w.wanted.push((0, 0))
+    media.sha256 = "y"
+    p.media.insert("m", media)
+    let _ = w.sound_for(p, clip, jobs)
+    assert w.wanted.is_empty()
+    w.hear(.Near { round: 0, of: "x", at: 0, values: [1u8] })
+    assert w.sounds[0].pieces.is_empty()
+    // The same piece twice is one piece, the newer.
+    w.hear(.Near { round: 0, of: "y", at: 0, values: [1u8] })
+    w.hear(.Near { round: 0, of: "y", at: 0, values: [2u8] })
+    assert w.sounds[0].pieces.len() == 1 && w.sounds[0].pieces[0].values == [2u8]
 }
 
 test "what is kept of a sound stays small, however long it is" {
