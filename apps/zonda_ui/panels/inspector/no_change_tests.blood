@@ -1,0 +1,96 @@
+/// What changes nothing sends nothing, and a pull goes as far as the pointer does.
+namespace zonda_ui.panels.inspector
+
+test "the same stroke width again keeps the brand's color, and another width does too" {
+    let s = make_shape_stage("en")?
+    let on = Picked.Layer(LayerRef { composition_id: "comp-shapes", page_id: "page-1", layer_id: "layer-bound" })
+    let .Some(m) = s.app.desk.mirror else { assert false; return }
+    let .Layer(at) = on else { assert false; return }
+    let .Some(layer) = find_static_layer(m.project, at) else { assert false; return }
+    let .Shape(shape) = layer.content else { assert false; return }
+    let .Some(stroke) = shape.stroke else { assert false; return }
+    assert make(.Stroke(.Set { stroke }), on, s.app.desk) is .None
+    let .Some(wider) = make(.Stroke(.Set { stroke: zonda.doc.ShapeStroke { color: stroke.color, width: stroke.width + 1.0 } }), on, s.app.desk) else { assert false; return }
+    assert zonda.proto.Transaction.from_json_str(wider.transaction)?.commands.len() == 1
+    let .Some(other) = make(.Stroke(.Set { stroke: zonda.doc.ShapeStroke { color: zonda.doc.ColorRgba.from_u8(1, 2, 3, 255), width: stroke.width } }), on, s.app.desk) else { assert false; return }
+    assert zonda.proto.Transaction.from_json_str(other.transaction)?.commands.len() == 2
+}
+
+test "a clip as opaque as it can be is not made more opaque" {
+    let s = make_shape_stage("en")?
+    let on = Picked.Clip { composition_id: "comp-reel", track_id: "track-vid", clip_id: "clip-intro" }
+    assert make(.Opacity(0.8), on, s.app.desk) is .None && make(.Opacity(0.7), on, s.app.desk) is .Some(_)
+}
+
+test "nothing but spaces in the brand's voice is no voice" {
+    let s = make_shape_stage("en")?
+    assert zonda_ui.panels.brand.make(.SetVoice("   "), s.app.desk) is .None
+    assert zonda_ui.panels.brand.make(.SetVoice("Short and warm."), s.app.desk) is .Some(_)
+}
+
+test "a slider that is pulled there and back says again what it said" {
+    let s = make_stage("en", false, true)?
+    let .Some(m) = std.mem.take(mut s.app.desk.mirror) else { assert false; return }
+    // Far beside the page, where the slider has to reach further than the page does.
+    m.project = zonda.doc.Project.from_json_str(m.project_json.replace("\"x\": 540.0, \"y\": 400.0", "\"x\": -300.0, \"y\": 400.0"))?
+    s.app.desk.mirror = .Some(move m)
+    s.app.desk.layout.selection.selected_layer_id = .Some("layer-text")
+    s.scene.invalidate()
+    s.pass(0.1)
+    s.play("[{\"key\": \"inspector-more\"}]")?
+    s.pass(0.1)
+    assert text_inside(s.tree(), "inspector-pos-x-value") == "-300 px"
+    let r = s.get("inspector-pos-x-slider")?.rect
+    let (left, right, y) = ((r[0] + r[2] * 0.25).to_f32(), (r[0] + r[2] * 0.75).to_f32(), (r[1] + r[3] / 2.0).to_f32())
+    s.scene.input(mut s.app, ui.Input.Move { x: left, y })
+    s.scene.input(mut s.app, ui.Input.Down { x: left, y })
+    s.pass(0.05)
+    let from = text_inside(s.tree(), "inspector-pos-x-value")
+    for x in [right, left] {
+        s.scene.input(mut s.app, ui.Input.Move { x, y })
+        s.pass(0.05)
+        if x == right { assert text_inside(s.tree(), "inspector-pos-x-value") != from }
+    }
+    assert text_inside(s.tree(), "inspector-pos-x-value") == from
+    s.scene.input(mut s.app, ui.Input.Up { x: left, y })
+}
+
+test "the other text wins over one's own, whichever way the answers come" {
+    // Whether the project's text or the answer comes first, and what became of one's own words.
+    for (synced_first, ok) in [(true, true), (false, true), (true, false)] {
+        let w = zonda_ui.panels.copy_docs.Writing.new()
+        w.start("Old")
+        w.set_text("Mine")
+        w.wrote()
+        w.meet("Theirs")
+        assert w.send() == .Some("Mine") && w.theirs == .Some("Theirs")
+        // Nothing of it has come back yet.
+        w.take_theirs()
+        assert w.text() == "Theirs" && w.expected() == "Mine" && w.send() == .Some("Theirs")
+        if ok { w.meet("Mine") }
+        assert w.text() == "Theirs" && w.theirs is .None && w.words is .Sent
+        if synced_first { if ok { w.meet("Theirs") }; w.answered(ok) } else { w.answered(ok); w.meet("Theirs") }
+        assert w.text() == "Theirs" && w.words is .Kept && w.theirs is .None && !w.failed
+    }
+    // The answer about one's own came, and the project's text did not yet.
+    let w = zonda_ui.panels.copy_docs.Writing.new()
+    w.start("Old")
+    w.set_text("Mine")
+    w.wrote()
+    w.meet("Theirs")
+    assert w.send() is .Some(_)
+    w.answered(true)
+    w.take_theirs()
+    assert w.send() == .Some("Theirs")
+}
+
+test "a new brand color is the one that a shape shows" {
+    let s = make_shape_stage("en")?
+    let .Some(m) = s.app.desk.mirror else { assert false; return }
+    let primary = m.project.variables.get("brand.primary")?.value
+    s.app.desk.layout.selection.selected_layer_id = .Some("layer-bound")
+    let .Some(choice) = zonda_ui.panels.brand.make(.AddColor, s.app.desk) else { assert false; return }
+    let commands = zonda.proto.Transaction.from_json_str(choice.transaction)?.commands
+    let .DefineVariable { variable } = commands[0] else { assert false; return }
+    assert variable.value == primary
+}

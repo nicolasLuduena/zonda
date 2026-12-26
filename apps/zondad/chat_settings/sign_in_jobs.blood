@@ -1,0 +1,114 @@
+/// The workers that look at agents and sign in to them. A sign-in takes as long as a person does, so
+/// it has workers of its own and ends when nobody waits for it any more.
+///
+/// The loop tells the workers so through shared `cells`: for each agent the ticket of its newest
+/// sign-in, or 0 when that is not wanted; for each agent the ticket of the one that runs; and one
+/// that is set when the daemon stops.
+namespace zondad
+
+/// One for each agent a person may look for at the same time.
+const AGENT_STATUS_WORKERS: u64 = 4
+/// One for each agent, and one for a sign-in that another replaces while it ends.
+const SIGN_IN_WORKERS: u64 = 6
+const AGENT_SLOTS: u64 = 5
+const RUNNING_CELLS: u64 = AGENT_SLOTS
+const STOP_CELL: u64 = AGENT_SLOTS * 2
+const AGENT_CELLS: u64 = AGENT_SLOTS * 2 + 1
+
+fn agent_slot(kind: zonda.acp.AgentProfileKind) -> u64 {
+    match kind { .ClaudeCode => 0, .GeminiCli => 1, .Codex => 2, .OpenCode => 3, .Mock => 4 }
+}
+
+/// The loop's side: the newest sign-in of each agent.
+struct SignIns {
+    last: u64 = 0,
+    newest: Vec<u64> = [0, 0, 0, 0, 0],
+    /// What to write into the cells after this round: which, and the value.
+    marks: Vec<(u64, u64)> = [],
+}
+
+/// A ticket for a new sign-in, which ends the one before it.
+fn SignIns.begin(mut s: SignIns, slot: u64) -> u64 {
+    s.last += 1
+    s.newest[slot] = s.last
+    s.marks.push((slot, s.last))
+    s.last
+}
+
+/// The sign-in with `ticket` is over, or its client is gone. Nothing happens to a newer one.
+fn SignIns.drop_ticket(mut s: SignIns, ticket: u64) {
+    if ticket == 0 { return }
+    for slot in 0..AGENT_SLOTS {
+        if s.newest[slot] == ticket { s.newest[slot] = 0; s.marks.push((slot, 0)) }
+    }
+}
+
+fn SignIns.any(s: SignIns) -> bool { s.newest.any(|t| t != 0) }
+
+fn SignIns.stop(mut s: SignIns) { s.marks.push((STOP_CELL, 1)) }
+
+fn mark_agent_cells(cells: Vec<std.sync.Atomic<u64>>, marks: Vec<(u64, u64)>) {
+    let at = cells.view_of()
+    for (cell, value) in marks { at[cell].store(value, .Release) }
+}
+
+fn agent_cell(cells: Vec<std.sync.Atomic<u64>>, cell: u64) -> u64 {
+    let at = cells.view_of()
+    at[cell].load(.Acquire)
+}
+
+/// Queues a sign-in for client `i`, or refuses a request that names no agent.
+fn Front.sign_in(mut f: Front, i: u64, move request: Request) needs { std.sys.Net, std.sys.Poll } {
+    if !(request.method is .Post) { f.answer(i, Reply.error(405, "method not allowed")); return }
+    let slot = match (try ChatAgentSignInRequest.decode_bytes(request.body.view_of())) {
+        .Ok(asked) => agent_slot(asked.profile),
+        .Err(e) => { f.answer(i, Reply.error(400, e.message)); return }
+    }
+    let ticket = f.sign_ins.begin(slot)
+    f.clients[i].sign_in = ticket
+    f.agent_sign_in_jobs.push(Job.Sign_in { who: f.name(i), request: move request, facts: f.facts(), slot, ticket })
+}
+
+/// One worker for checks or for sign-ins.
+fn work_agents(
+    jobs: std.sync.Channel<Job>,
+    done: std.sync.Channel<Done>,
+    install_lock: std.sync.Channel<()>,
+    cells: Vec<std.sync.Atomic<u64>>,
+    waker: std.sys.Waker,
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    loop {
+        let job = jobs.recv() ?? return
+        let (who, reply) = match move job {
+            .Answer { who, request, facts, .. } => (who, answer_chat_settings_while(request, facts, install_lock, || -> bool { agent_cell(cells, STOP_CELL) == 0 })),
+            .Sign_in { who, request, facts, slot, ticket } => (who, sign_in_in_turn(request, facts, install_lock, cells, slot, ticket)),
+            _ => continue,
+        }
+        let _ = done.send(Done.Answered { who, reply })
+        waker.wake()
+    }
+}
+
+fn sign_in_ended() -> Reply { Reply.error(409, "this sign-in was ended or replaced by a newer one") }
+
+/// Signs in once the sign-in that this one replaces is gone: two would fight over the port on which
+/// the browser reports back.
+fn sign_in_in_turn(
+    request: Request,
+    facts: Facts,
+    install_lock: std.sync.Channel<()>,
+    cells: Vec<std.sync.Atomic<u64>>,
+    slot: u64,
+    ticket: u64,
+) -> Reply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let at = cells.view_of()
+    let is_mine = false
+    while agent_cell(cells, slot) == ticket && agent_cell(cells, STOP_CELL) == 0 {
+        let (_, swapped) = at[RUNNING_CELLS + slot].compare_exchange(0, ticket, .AcqRel, .Acquire)
+        if swapped { is_mine = true; break }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    if !is_mine { return sign_in_ended() }
+    defer { at[RUNNING_CELLS + slot].store(0, .Release) }
+    answer_chat_settings_while(request, facts, install_lock, || -> bool { agent_cell(cells, slot) == ticket && agent_cell(cells, STOP_CELL) == 0 })
+}

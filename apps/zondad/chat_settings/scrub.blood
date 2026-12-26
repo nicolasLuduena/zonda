@@ -175,6 +175,16 @@ pub fn scrub_non_message_agent_event(event: zonda.acp.AgentEvent, secrets: Vec<s
     }
 }
 
+/// Scrubs text that may have been cut in the middle of a secret, which an ellipsis at its end shows.
+fn scrub_excerpt(text: str, secrets: Vec<str>) -> str {
+    let clean = zonda.redact.scrub_string(text, secrets)
+    let kept = std.text.strip_suffix(clean, "…") ?? return clean
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(kept)
+    zonda.redact.drop_partial_secret(mut bytes, secrets)
+    "${bytes.into_str_lossy()}…"
+}
+
 /// Scrubs user secrets out of agent-supplied error payloads before returning API errors.
 /// Ported from `crates/zondad/src/chat.rs:scrub_acp_error_secrets`.
 pub fn scrub_acp_error_secrets(err: zonda.acp.AcpError, secrets: Vec<str>) -> zonda.acp.AcpError {
@@ -184,9 +194,12 @@ pub fn scrub_acp_error_secrets(err: zonda.acp.AcpError, secrets: Vec<str>) -> zo
             code,
             message: zonda.redact.scrub_string(message, secrets),
         },
+        .AuthRequired { reason } => zonda.acp.AcpError.AuthRequired {
+            reason: zonda.redact.scrub_string(reason, secrets),
+        },
         .AgentExited { program, detail } => zonda.acp.AcpError.AgentExited {
             program: program.clone(),
-            detail: zonda.redact.scrub_string(detail, secrets),
+            detail: scrub_excerpt(detail, secrets),
         },
         .Protocol { reason } => zonda.acp.AcpError.Protocol {
             reason: zonda.redact.scrub_string(reason, secrets),
@@ -553,7 +566,7 @@ priv fn scrub_chat_thread_value(thread_val: std.json.Value, secrets: Vec<str>) -
                 let k = keys[i]
                 let v = values[i]
                 let next_v = match k {
-                    "title" => match v.as_str() {
+                    "title" | "prompt_title" | "agent_title" => match v.as_str() {
                         .Some(s) => std.json.Value.Str { value: zonda.redact.scrub_string(s, secrets) },
                         .None => v.clone(),
                     },
@@ -623,8 +636,9 @@ priv fn scrub_unreadable_chat_value(entry_val: std.json.Value, secrets: Vec<str>
     }
 }
 
-/// Scrubs the JSON body of an answer about chats (`/v1/chats/get`, `/v1/chats/list`,
-/// `/v1/chats/config`, `/v1/chats/prompt`, `/v1/chats/permission`, `/v1/chats/cancel`), good or
+/// Scrubs the JSON body of an answer about chats (`/v1/chats/get`, `/v1/chats/start`, `/v1/chats/list`,
+/// `/v1/chats/rename`, `/v1/chats/config`, `/v1/chats/prompt`, `/v1/chats/permission`,
+/// `/v1/chats/cancel`), good or
 /// bad. Step `text_offset`s stay aligned, a running turn's partial secret is held back, and a body
 /// that is no JSON is scrubbed as text.
 pub fn scrub_chat_http_body(path: str, body: [u8], secrets: Vec<str>) -> Vec<u8> {
@@ -640,7 +654,7 @@ pub fn scrub_chat_http_body(path: str, body: [u8], secrets: Vec<str>) -> Vec<u8>
 
     match val {
         .Object { keys, values } => {
-            if path == "/v1/chats/get" {
+            if path == "/v1/chats/get" || path == "/v1/chats/start" {
                 let obj = std.json.object()
                 let count = if keys.len() < values.len() { keys.len() } else { values.len() }
                 for i in 0..count {
@@ -692,6 +706,11 @@ pub fn scrub_chat_http_body(path: str, body: [u8], secrets: Vec<str>) -> Vec<u8>
                     }
                     obj.push(k, next_v)
                 }
+                std.bytes.of_str(obj.finish().encode())
+            } else if path == zonda.chats.CHAT_RENAME_PATH && val.get_view("thread") is .Some(_) {
+                let obj = std.json.object()
+                let count = if keys.len() < values.len() { keys.len() } else { values.len() }
+                for i in 0..count { obj.push(keys[i], if keys[i] == "thread" { scrub_chat_summary_value(values[i], secrets) } else { values[i].clone() }) }
                 std.bytes.of_str(obj.finish().encode())
             } else if path == "/v1/chats/config" {
                 let obj = std.json.object()

@@ -1060,8 +1060,8 @@ static const LinuxIconMap k_linux_icon_map[] = {
     { "bell",                       "!" },
     { "bell.fill",                  "!" },
     { "sparkles",                   "*" },
-    { "bolt",                       "\xE2\x9A\xA1" }, // ⚡
-    { "bolt.fill",                  "\xE2\x9A\xA1" }, // ⚡
+    { "bolt",                       "\xE2\x9A\xA1\xEF\xB8\x8E" }, // ⚡ as a letter
+    { "bolt.fill",                  "\xE2\x9A\xA1\xEF\xB8\x8E" }, // ⚡ as a letter
     { "flame",                      "*" },
     { "flame.fill",                 "*" },
     { "pin",                        "\xE2\x97\x86" }, // ◆

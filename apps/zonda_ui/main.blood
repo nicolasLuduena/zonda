@@ -18,6 +18,7 @@ pub fn main() -> u8 {
         // For the film: its decoders and speaker, the window's GPU, and the renderer's.
         player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe
         text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        kit.FontFiles
     } {
         for arg in std.os.args() { if arg == "--help" || arg == "-h" { return help() } }
         let plan = try { probe.plan()? } catch { probe.Refused { why } => { std.sys.Stdio.eprintln(why); return 2u8 } }
@@ -45,10 +46,10 @@ fn asked(plan: probe.Plan) -> Option<(LaunchConfig, zonda.client.DaemonPaths)> n
 fn run_playing(plan: probe.Plan, launch: LaunchConfig, paths: zonda.client.DaemonPaths) -> u8
     needs {
         ui.WindowHost, ui.LinuxDesktop, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks
-        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, kit.FontFiles, frames.FramesFfi, mix.MixFfi
     } {
     beside_daemon(plan.headless, launch, paths) { mut app, orders, news, dev_active =>
-        show(plan, mut app) { mut app, mut sh =>
+        show_with_previews(plan, mut app, paths, launch.daemon_url) { mut app, mut sh =>
             let changed = if app.desk.headless { app.pump(orders, news, mut sh) } else { app.pump_host(orders, news, mut sh) }
             zonda_ui.dev.set_active(dev_active, app.dev.enabled)
             changed
@@ -56,11 +57,12 @@ fn run_playing(plan: probe.Plan, launch: LaunchConfig, paths: zonda.client.Daemo
     }
 }
 
-/// Runs the app with all it has. Another thread makes the pictures for the timeline's clips.
+/// Runs the app with all it has. Another thread makes the pictures for the timeline's clips, one reads its sounds, and one the
+/// pictures of the open page.
 fn run_with_strips(plan: probe.Plan, launch: LaunchConfig, paths: zonda.client.DaemonPaths) -> u8
     needs {
         ui.WindowHost, ui.LinuxDesktop, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks
-        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, frames.FramesFfi, mix.MixFfi
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, kit.FontFiles, frames.FramesFfi, mix.MixFfi
     } {
     beside_daemon(plan.headless, launch, paths) { mut app, orders, news, dev_active =>
         let strip_jobs = std.sync.Channel.new<zonda_ui.panels.timeline.TimelineCacheJob>(0)
@@ -71,21 +73,36 @@ fn run_with_strips(plan: probe.Plan, launch: LaunchConfig, paths: zonda.client.D
         defer { std.sync.Channel.release(move photo_jobs) }
         let photos = std.sync.Channel.new<player.Photo>(0)
         defer { std.sync.Channel.release(move photos) }
+        let wave_jobs = std.sync.Channel.new<zonda_ui.panels.timeline.WaveJob>(0)
+        defer { std.sync.Channel.release(move wave_jobs) }
+        let wave_news = std.sync.Channel.new<zonda_ui.panels.timeline.WaveNews>(0)
+        defer { std.sync.Channel.release(move wave_news) }
+        let picture_jobs = std.sync.Channel.new<zonda_ui.panels.canvas.PictureJob>(0)
+        defer { std.sync.Channel.release(move picture_jobs) }
+        let picture_news = std.sync.Channel.new<zonda_ui.panels.canvas.PictureNews>(0)
+        defer { std.sync.Channel.release(move picture_news) }
         scope {
             let photo_reader = fork { player.read_photos(photo_jobs, photos) }
             let strips = fork { zonda_ui.panels.timeline.cache_worker_work(strip_jobs, strip_results) }
-            let status = show(plan, mut app) { mut app, mut sh =>
+            let waves = fork { zonda_ui.panels.timeline.wave_work(wave_jobs, wave_news) }
+            let pictures = fork { zonda_ui.panels.canvas.read_pictures(picture_jobs, picture_news) }
+            let status = show_with_previews(plan, mut app, paths, launch.daemon_url) { mut app, mut sh =>
                 app.panels.player.trade_photos(photo_jobs, photos)
                 let changed = if app.desk.headless { app.pump_with_timeline_cache(orders, news, strip_jobs, strip_results, mut sh) } else { app.pump_host_with_timeline_cache(orders, news, strip_jobs, strip_results, mut sh) }
                 zonda_ui.dev.set_active(dev_active, app.dev.enabled)
-                changed
+                app.panels.canvas.pump_live(picture_jobs, picture_news)
+                app.panels.timeline.pump_waves(app.desk, wave_jobs, wave_news) || changed
             }
             // Nothing that still waits is made any more.
             std.sync.Channel.close(photo_jobs)
             std.tasks.Task.join_ok(move photo_reader)
             app.panels.timeline.stop_strip_cache_worker()
             zonda_ui.panels.timeline.stop_strip_jobs(strip_jobs)
+            zonda_ui.panels.timeline.stop_wave_jobs(wave_jobs)
+            zonda_ui.panels.canvas.stop_picture_jobs(picture_jobs)
             std.tasks.Task.join_ok(move strips)
+            std.tasks.Task.join_ok(move waves)
+            std.tasks.Task.join_ok(move pictures)
             status
         }
     }
@@ -99,6 +116,7 @@ fn beside_daemon(headless: bool, launch: LaunchConfig, paths: zonda.client.Daemo
     needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
     let app = try { Shell.new(launch, headless)? } catch { err => { std.sys.Stdio.eprintln("the messages can't be read: ${err.message()}"); return 1u8 } }
     app.desk.config_dir = .Some(paths.config_dir.clone())
+    app.remember_window(paths.config_dir)
     app.desk.window_id = try { std.enc.hex_str(std.sys.Random.bytes(8)?.view_of()) } catch { std.os.Errno { .. } => "${std.sys.Process.pid()}-${std.sys.Clock.now()}" }
     app.dev.add_secrets(zonda_ui.dev.collect_known_secrets(paths.runtime_dir, paths.config_dir))
     if launch.dev_mode { app.dev.trace.prepare() }
@@ -123,9 +141,11 @@ fn beside_daemon(headless: bool, launch: LaunchConfig, paths: zonda.client.Daemo
             work(orders, news, paths, launch, .Some(move active))
         }
         let status = drive(mut app, orders, news, dev_active)
+        app.send_last_words(orders)
         // Keystrokes in the last batch are never lost (L2).
         app.dev.trace.flush()
         app.panels.copy_docs.close_journal(app.desk)
+        app.panels.chat.close_waiting(app.desk)
         std.sync.Channel.close(orders)
         zonda_ui.dev.request_stop(dev_stop)
         std.tasks.Task.join_ok(move dev_worker)
@@ -134,28 +154,77 @@ fn beside_daemon(headless: bool, launch: LaunchConfig, paths: zonda.client.Daemo
     }
 }
 
+/// [[show]] with threads next to it: one makes the previews, one reads the brand's logo, and one makes the small pictures.
+@inline
+priv fn show_with_previews(plan: probe.Plan, mut app: Shell, paths: zonda.client.DaemonPaths, url: Option<str>, pump: |mut Shell, mut ui.Window| -> bool) -> u8
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.sys.Net, std.sys.Poll, std.tasks.Tasks
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, kit.FontFiles, frames.FramesFfi, mix.MixFfi
+    } {
+    let jobs = std.sync.Channel.new<PreviewJob>(0)
+    defer { std.sync.Channel.release(move jobs) }
+    let answers = std.sync.Channel.new<PreviewAnswer>(0)
+    defer { std.sync.Channel.release(move answers) }
+    let logo_jobs = std.sync.Channel.new<zonda_ui.panels.brand.LogoJob>(0)
+    defer { std.sync.Channel.release(move logo_jobs) }
+    let logos = std.sync.Channel.new<zonda_ui.panels.brand.LogoAnswer>(0)
+    defer { std.sync.Channel.release(move logos) }
+    let picture_jobs = std.sync.Channel.new<PictureJob>(0)
+    defer { std.sync.Channel.release(move picture_jobs) }
+    let picture_answers = std.sync.Channel.new<PictureAnswer>(0)
+    defer { std.sync.Channel.release(move picture_answers) }
+    scope {
+        let reader = fork { zonda_ui.panels.brand.work_logos(logo_jobs, logos) }
+        let maker = fork { work_previews(jobs, answers, paths, url) }
+        let painter = fork { work_pictures(picture_jobs, picture_answers, paths) }
+        let status = show(plan, mut app) { mut app, mut sh =>
+            let changed = pump(mut app, mut sh)
+            let logo = app.pump_logo(logo_jobs, logos, mut sh)
+            changed = app.pump_previews(jobs, answers, mut sh) || logo || changed
+            app.pump_pictures(picture_jobs, picture_answers, mut sh) || changed
+        }
+        std.sync.Channel.close(logo_jobs)
+        std.tasks.Task.join_ok(move reader)
+        std.sync.Channel.close(jobs)
+        // Nothing that still waits is made any more.
+        while picture_jobs.try_recv() is .Ok(_) {}
+        std.sync.Channel.close(picture_jobs)
+        std.tasks.Task.join_ok(move painter)
+        std.tasks.Task.join_ok(move maker)
+        status
+    }
+}
+
 /// Shows the app until it is closed, or does what `plan` says without a window. `pump` is what happens
 /// between two frames.
 priv fn show(plan: probe.Plan, mut app: Shell, pump: |mut Shell, mut ui.Window| -> bool) -> u8
-    needs { ui.WindowHost, ui.LinuxDesktop, std.sys.Fs, std.sys.Stdio, std.sys.Clock, player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe } {
+    needs { ui.WindowHost, ui.LinuxDesktop, std.sys.Fs, std.sys.Stdio, std.sys.Clock, player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, kit.FontFiles } {
     if plan.headless {
         let size = if plan.size is .Some((w, h)) { ui.Size { w, h } } else { ui.Size { w: WINDOW_W, h: WINDOW_H } }
-        return probe.run_seeing(plan, look_of(app), mut app) { mut app, move under, mut sh, now =>
+        return probe.run_seeing(plan, look_of(app), watched(), mut app, |app| app.conversation(), |mut app, left, y| app.panels.chat.wants_end(left, y)) { mut app, move under, mut sh, now =>
+            app.dress(mut sh)
+            app.desk.layout.set_viewport_width(size.w)
             let changed = pump(mut app, mut sh)
             let tip = app.tip.follow(under.over, now) || app.tip.due && app.tip.open(under.help)
-            app.tend_player(mut sh, size, now).redraw || tip || changed
+            let seen = app.note_scene(under.over, under.focused)
+            let followed = app.follow(under)
+            let redraw = app.tend_player(mut sh, size, now).redraw
+            app.take_stale() || redraw || tip || followed || changed || seen
         }
     }
-    let sh = ui.Window.open(WINDOW_W, WINDOW_H, app.desk.say("app-window-title"), .Dark, .Standard { min_w_pt: MIN_WINDOW_W, min_h_pt: MIN_WINDOW_H })
+    let sh = ui.Window.open(WINDOW_W, WINDOW_H, app.desk.say("app-window-title"), app.desk.theme.look.host(), .Standard { min_w_pt: MIN_WINDOW_W, min_h_pt: MIN_WINDOW_H })
     if !sh.is_open() { std.sys.Stdio.eprintln("zonda: no window could be opened"); return 1u8 }
     defer {
         app.dev.trace.flush()
         app.panels.copy_docs.close_journal(app.desk)
+        app.panels.chat.close_waiting(app.desk)
         app.panels.player.close(mut sh)
+        app.panels.canvas.close_live(mut sh)
         app.panels.canvas.release_image(mut sh)
         app.panels.compare.release_images(mut sh)
         app.panels.chat.release_previews(mut sh)
         app.panels.timeline.release_strip_images(mut sh)
+        app.release_pictures(mut sh)
         sh.close()
     }
     let w = ui.Scene.open<Msg>(512, WINDOW_W, WINDOW_H)
@@ -163,9 +232,10 @@ priv fn show(plan: probe.Plan, mut app: Shell, pump: |mut Shell, mut ui.Window| 
     let shown = false
     loop {
         // While something plays, `present` waits for the display, unless it could not show anything.
-        let wait = if w.wants_frame_now() || app.panels.player.is_playing() && shown { 0 } else if app.panels.player.is_playing() || app.panels.player.is_loading() { LOADING_MS } else if app.is_busy() { BUSY_MS } else { REST_MS }
+        let wait = if w.wants_frame_now() || app.panels.player.is_playing() && shown { 0 } else if app.panels.player.is_playing() || app.panels.player.is_loading() || app.previews.is_waiting() { LOADING_MS } else if app.is_busy() { BUSY_MS } else { REST_MS }
         let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 64)
         if !sh.poll_inputs(wait, mut into, mut w, mut app, ui.OutlineText {}) { break }
+        app.dress(mut sh)
         if pump(mut app, mut sh) { w.invalidate() }
         if app.dev.pending_tree_path != "" {
             let tree_path = std.mem.replace(mut app.dev.pending_tree_path, "")
@@ -184,15 +254,23 @@ priv fn show(plan: probe.Plan, mut app: Shell, pump: |mut Shell, mut ui.Window| 
     0u8
 }
 
+/// `id`, unless its control is no longer in the window: the scene remembers it until the pointer moves.
+fn on_screen(w: ui.Scene<Msg>, id: ui.Id) -> ui.Id { if w.rect_of(id) is .Some(_) { id } else { ui.Id.none() } }
+
 /// One refresh of the window, up to its place on the screen. Returns what it took: `.Idle` when nothing
 /// was shown, `.Paint` when only the film and the playhead moved, or a build.
 fn Shell.refresh_window(mut app: Shell, mut w: ui.Scene<Msg>, mut sh: ui.Window, now_ns: u64) -> ui.engine.FrameKind
     needs { ui.WindowHost, player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } {
+    app.fit_width(w.vp().w)
+    if app.note_scene(on_screen(w, w.hovered()), on_screen(w, w.focused())) { w.invalidate() }
+    if app.note_lists(w) { w.invalidate() }
     let tended = app.tend_player(mut sh, w.vp(), now_ns)
     let tip = app.tip.follow(w.hovered(), now_ns) || app.tip.due && app.tip.open(probe.help_over(w))
-    if tended.redraw || tip { w.invalidate() }
+    let followed = app.follow(probe.Under.of(w, watched()))
+    if app.take_stale() || tended.redraw || tip || followed { w.invalidate() }
     let kind = w.step_host(app, mut sh)
-    let moved = zonda_ui.panels.player.follow(mut app.panels.player, app.desk, mut w, mut sh, !(kind is .Idle))
+    let moved = zonda_ui.panels.player.follow(mut app.panels.player, app.desk, mut w, mut sh, !(kind is .Idle), app.timeline_part())
+    if !(kind is .Idle) && app.follow_chat(mut w) { w.invalidate() }
     if kind is .Idle && (moved || tended.picture || app.panels.player.is_playing()) { kind = .Paint }
     if sh.present(mut w, kind, true) == 0 { return .Idle }
     if app.dev.enabled { app.dev.observe_frame(now_ns) }

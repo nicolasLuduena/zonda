@@ -1,0 +1,572 @@
+/// Agents that need their user to sign in. They are shell scripts put where Zonda installs its own
+/// agents, so nothing of this machine is asked and nobody is signed in anywhere.
+namespace zondad
+
+/// What stands before the `case` arms of a fake agent. `$D` is a folder the test shares with it:
+/// `in` is there while somebody is signed in, `open` counts sign-in pages.
+priv const FAKE_HEAD: str = r###"#!/bin/sh
+wait_end() { while [ -d "$D" ] && [ ! -e "$D/finish" ] && [ ! -e "$D/refuse" ]; do sleep 0.02; done; [ -e "$D/finish" ]; }
+say() { printf '{"jsonrpc":"2.0","id":%s,%s}\n' "$id" "$1"; }
+no() { say "\"error\":{\"code\":$1,\"message\":\"$2\"}"; }
+printf '%s\n' "$PWD" >> "$D/ran-in"
+if [ "$1" = "--cli" ]; then
+  echo "$*" >> "$D/open"; echo $$ > "$D/pid"
+  echo "If the browser didn't open, visit: https://example.com/?code=hush"
+  wait_end || exit 1
+  touch "$D/in"; exit 0
+fi
+while IFS= read -r line; do
+  id=${line#*\"id\":}; id=${id%%[,\}]*}
+  printf '%s\n' "$line" >> "$D/heard"
+  case "$line" in
+"###
+
+priv const CAN_TELL: str = r###"    *'"auth/status"'*) if [ -e "$D/in" ]; then say '"result":{"state":"authenticated","accounts":[{"name":"Jo","email":"jo@example.com"}]}'; else say '"result":{"state":"unauthenticated"}'; fi ;;
+"###
+priv const OPENS_ALWAYS: str = r###"    *'"session/new"'*) say '"result":{"sessionId":"s"}' ;;
+"###
+priv const OPENS_SIGNED_IN: str = r###"    *'"session/new"'*) if [ -e "$D/in" ]; then say '"result":{"sessionId":"s"}'; else no -32000 "Authentication required"; fi ;;
+"###
+priv const BROWSER_SIGN_IN: str = r###"    *'"authenticate"'*) echo page >> "$D/open"; echo $$ > "$D/pid"; if wait_end; then touch "$D/in"; say '"result":{}'; else no -32603 "Login was refused"; fi ;;
+"###
+
+priv const CLAUDE_METHODS: str = r#"[{"id":"claude-ai-login","name":"Claude Subscription","description":"Use your plan","type":"terminal","args":["--cli","auth","login","--claudeai"]},{"id":"console-login","name":"Anthropic Console","type":"terminal","args":["--cli","auth","login","--console"]}]"#
+priv const CODEX_METHODS: str = r#"[{"id":"api-key","name":"API Key"},{"id":"chat-gpt","name":"ChatGPT"},{"id":"gateway","name":"Gateway"}]"#
+
+priv const GEMINI_METHODS: str = r#"[{"id":"oauth-personal","name":"Log in with Google","description":"Log in with your Google account"},{"id":"gemini-api-key","name":"Gemini API key","description":"Use an API key with Gemini Developer API"},{"id":"vertex-ai","name":"Vertex AI"}]"#
+/// Gemini CLI with a Google account that is gone: it signs in before it answers anything.
+priv const GEMINI_AT_START: str = r###"if [ ! -e "$D/in" ]; then
+  if [ -n "$NO_BROWSER" ]; then echo 'Please visit the following URL to authorize the application:'; sleep 60; fi
+  echo page >> "$D/open"; wait_end || exit 1; touch "$D/in"
+fi
+"###
+
+/// The environment without what makes Claude Code sign in differently, so that these tests also pass
+/// over SSH.
+priv layer AtDesk: std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> {
+        if name == "NO_BROWSER" || name.starts_with("SSH_") || name == "CLAUDE_CODE_REMOTE" { .None } else { std.sys.Env.var(name) }
+    }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> { std.sys.Env.var_bytes(name) }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { std.sys.Env.vars_bytes() }
+    fn arg(i: u64) -> Option<str> { std.sys.Env.arg(i) }
+    fn arg_bytes(i: u64) -> Option<std.bytes.Bytes> { std.sys.Env.arg_bytes(i) }
+    fn hostname() -> str fails { std.sys.IoError } { std.sys.Env.hostname()? }
+}
+
+/// A folder with agents of ours in it.
+priv struct Bench { root: str, cfg: ChatSettingsConfig }
+
+priv fn Bench.new(root: str) -> Bench { Bench { root: root.clone(), cfg: ChatSettingsConfig.new().with_agents_dir("$root/agents") } }
+
+/// The folder shared with `kind`'s agent.
+priv fn Bench.shared(b: Bench, kind: zonda.acp.AgentProfileKind) -> str { "${b.root}/${kind.as_str()}" }
+
+/// Installs an agent that offers `methods` and does what `arms` say.
+priv fn Bench.install(b: Bench, kind: zonda.acp.AgentProfileKind, methods: str, can_tell: bool, arms: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(package) = zonda.acp.managed_agent_package(kind) else { return }
+    let shared = b.shared(kind)
+    std.sys.Fs.make_dir_all(shared)?
+    let home = "${b.root}/agents/${kind.as_str()}"
+    let bin = "$home/99.0.0/node_modules/.bin"
+    std.sys.Fs.make_dir_all(bin)?
+    let caps = if can_tell { "{\"auth\":{\"status\":{}}}" } else { "{}" }
+    let script = "#!/bin/sh\nD='$shared'\n$FAKE_HEAD    *'\"initialize\"'*) say '\"result\":{\"protocolVersion\":1,\"agentCapabilities\":$caps,\"authMethods\":$methods}' ;;\n"
+    for arm in arms { script.push(arm) }
+    script.push("  esac\ndone\n")
+    write_exec_script("$bin/${package.bin}", script)?
+    if kind is .OpenCode {
+        // It is started from the package for the platform.
+        for platform in ["linux-x64", "linux-x64-baseline", "linux-arm64", "linux-x64-musl", "linux-x64-baseline-musl", "linux-arm64-musl", "darwin-x64", "darwin-x64-baseline", "darwin-arm64"] {
+            let own = "$home/99.0.0/node_modules/@opencode/cli-$platform/bin"
+            std.sys.Fs.make_dir_all(own)?
+            write_exec_script("$own/opencode", script)?
+        }
+    }
+}
+
+priv fn Bench.check(b: Bench, kind: zonda.acp.AgentProfileKind) -> ChatAgentStatusResponse needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    chat_agent_status(b.cfg, "", ChatAgentStatusRequest { profile: kind })
+}
+
+priv fn Bench.sign_in(b: Bench, kind: zonda.acp.AgentProfileKind, method: Option<str>) -> ChatAgentStatusResponse needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { SignInRefusal } {
+    chat_agent_sign_in(b.cfg, "", ChatAgentSignInRequest { profile: kind, method_id: method.clone() }, || -> bool { true })?
+}
+
+priv fn touch(path: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.write_text(path, "")? }
+
+/// How many sign-in pages `kind`'s agent opened.
+priv fn Bench.pages(b: Bench, kind: zonda.acp.AgentProfileKind) -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("${b.shared(kind)}/open") ?? ""
+    let n: u64 = 0
+    for _ in text.lines() { n += 1 }
+    n
+}
+
+/// Whether the process that signs in for `kind` is there.
+priv fn Bench.is_signing_in(b: Bench, kind: zonda.acp.AgentProfileKind) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let text = std.sys.Fs.read_text("${b.shared(kind)}/pid") ?? return false
+    let pid = std.num.parse_u64(text.trim()) ?? return false
+    (try std.sys.Process.kill(pid, 0)) is .Ok(_)
+}
+
+test "an agent is ready, signed out or broken, and says how to sign in" {
+    provide { AtDesk, Machine } {
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda-out-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let b = Bench.new(tmp.path())
+        // Claude Code opens a session for anybody, so only its own word counts.
+        b.install(.ClaudeCode, CLAUDE_METHODS, true, [CAN_TELL, OPENS_ALWAYS])?
+        let out = b.check(.ClaudeCode)
+        assert out.state is .SignedOut && out.detail is .None && out.session_config is .None
+        assert out.auth_methods.len() == 2 && out.auth_methods[0].kind is .Browser
+        assert out.auth_methods[0].terminal is .Some(t) && t.program == out.program && t.args == ["--cli", "auth", "login", "--claudeai"]
+        // Signed in while Zonda runs, and out again.
+        touch("${b.shared(.ClaudeCode)}/in")?
+        let ready = b.check(.ClaudeCode)
+        assert ready.state is .Ready && ready.auth_methods.len() == 2
+        assert !ready.encode_json().contains("jo@") && !ready.encode_json().contains("Jo")
+        std.sys.Fs.remove("${b.shared(.ClaudeCode)}/in")?
+        assert b.check(.ClaudeCode).state is .SignedOut
+        // No prompt was sent, and without a project no session was asked for.
+        let heard = std.sys.Fs.read_text("${b.shared(.ClaudeCode)}/heard")?
+        assert !heard.contains("session/prompt") && !heard.contains("session/new")
+
+        // One that cannot be asked refuses the session.
+        b.install(.Codex, CODEX_METHODS, false, [OPENS_SIGNED_IN])?
+        let codex = b.check(.Codex)
+        assert codex.state is .SignedOut
+        assert [m.id.clone() for m in codex.auth_methods] == ["chat-gpt", "api-key"]
+        assert codex.auth_methods[0].kind is .Browser && codex.auth_methods[1].kind is .ApiKey
+        touch("${b.shared(.Codex)}/in")?
+        assert b.check(.Codex).state is .Ready
+    }
+}
+
+test "garbage, silence about signing in, and an early end are not taken for signed out" {
+    provide { AtDesk, Machine } {
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda-odd-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let b = Bench.new(tmp.path())
+        for (arm, wants) in [("    *) echo garbage ;;\n", "malformed JSON"), ("    *) echo 'no such luck' >&2; exit 1 ;;\n", "exited before it was ready: no such luck"), ("    *) no -32603 oops ;;\n", "oops"), ("    *) say '\"error\":null' ;;\n", "unknown ACP error")] {
+            b.install(.Codex, "[]", false, [arm.clone()])?
+            let got = b.check(.Codex)
+            assert got.state is .Failed && got.detail is .Some(d) && d.contains(wants)
+        }
+        // `Unknown` leaves it to the session.
+        b.install(.Codex, "null", true, ["    *'\"auth/status\"'*) no -32601 no ;;\n", OPENS_ALWAYS])?
+        assert b.check(.Codex).state is .Ready
+    }
+}
+
+test "without a project an agent runs in an empty folder of ours" {
+    provide { AtDesk, Machine } {
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda-nowhere-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let b = Bench.new(tmp.path())
+        b.install(.Codex, "[]", false, [OPENS_ALWAYS])?
+        let folder = "${b.root}/agents/${no_project_folder(.Codex)}"
+        let got = b.check(.Codex)
+        assert got.state is .Ready && got.project_dir == "" && !got.encode_json().contains("project_dir")
+        let ran_in = std.sys.Fs.read_text("${b.shared(.Codex)}/ran-in")?
+        assert ran_in.trim() == std.sys.Fs.resolve(folder)?
+        assert std.sys.Fs.stat(folder)?.mode & 0o777 == 0o700
+        // What an agent left there is gone for the next one, but what a link there leads to is not.
+        std.sys.Fs.make_dir_all("$folder/left")?
+        std.sys.write_text("${b.root}/precious", "x")?
+        std.sys.Fs.symlink("${b.root}/precious", "$folder/link")?
+        assert b.check(.Codex).state is .Ready
+        assert std.sys.Fs.list(folder)?.is_empty() && std.sys.Fs.exists("${b.root}/precious")?
+        // While one is in there, neither another agent nor another check of the same one empties it.
+        b.install(.GeminiCli, "[]", false, [OPENS_ALWAYS])?
+        let .Ok(plan) = plan_agent(b.cfg, "", .Codex, .None, .None) else { assert false; return }
+        let room = AgentRoom.enter(plan, || -> bool { true })?
+        let in_use = try {
+            std.sys.write_text("$folder/in-use", "x")?
+            let states = [b.check(.GeminiCli).state, b.check(.Codex).state]
+            (states, std.sys.Fs.exists("$folder/in-use")?)
+        }
+        room.leave()
+        let (states, is_kept) = in_use?
+        assert states[0] is .Ready && states[1] is .Ready && is_kept
+        assert std.sys.Fs.read_text("${b.shared(.GeminiCli)}/ran-in")? != ran_in
+        assert b.check(.Codex).state is .Ready && std.sys.Fs.list(folder)?.is_empty()
+        // A link in its place is not followed.
+        std.sys.Fs.remove_tree(folder)?
+        std.sys.Fs.make_dir_all("${b.root}/elsewhere/kept")?
+        std.sys.Fs.symlink("${b.root}/elsewhere", folder)?
+        assert b.check(.Codex).state is .Failed && std.sys.Fs.exists("${b.root}/elsewhere/kept")?
+        // Nor while somebody else uses it, so that nobody can empty it and find out.
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$folder.lock"), .ReadWriteCreateNoFollow, 0o600)?
+        let seen = try {
+            std.sys.Fs.lock(fd, .Shared)?
+            let linked = b.check(.Codex).state
+            // One who keeps it to themselves is waited for only as long as the answer is wanted.
+            std.sys.Fs.lock(fd, .Exclusive)?
+            let until = std.sys.Clock.now() + 100_000_000
+            let gave_up = match (try AgentRoom.enter(plan, || -> bool { std.sys.Clock.now() < until })) {
+                .Ok(r) => { r.leave(); false },
+                .Err(_) => true,
+            }
+            (linked, gave_up)
+        }
+        std.sys.Fs.close_quiet(move fd)
+        let (linked, gave_up) = seen?
+        assert linked is .Failed && gave_up
+        // Without a folder of ours there is nowhere to run.
+        assert chat_agent_status(ChatSettingsConfig.new(), "", ChatAgentStatusRequest { profile: .Mock, program: .Some("sh") }).state is .Failed
+    }
+}
+
+test "signing in through the browser ends ready, whoever opens the page" {
+    provide { AtDesk, Machine } {
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda-in-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let b = Bench.new(tmp.path())
+        b.install(.ClaudeCode, CLAUDE_METHODS, true, [CAN_TELL, OPENS_ALWAYS])?
+        b.install(.Codex, CODEX_METHODS, true, [CAN_TELL, OPENS_SIGNED_IN, BROWSER_SIGN_IN])?
+        for kind in [zonda.acp.AgentProfileKind.ClaudeCode, zonda.acp.AgentProfileKind.Codex] {
+            touch("${b.shared(kind)}/finish")?
+            let got = b.sign_in(kind, .None)?
+            assert got.state is .Ready && got.detail is .None && b.pages(kind) == 1
+        }
+        let page = std.sys.Fs.read_text("${b.shared(.ClaudeCode)}/open")?
+        assert page.trim() == "--cli auth login --claudeai"
+        assert std.sys.Fs.read_text("${b.shared(.Codex)}/heard")?.contains("{\"methodId\":\"chat-gpt\"}")
+        // Another account on request, though somebody is signed in.
+        assert b.sign_in(.ClaudeCode, .Some("console-login"))?.state is .Ready
+        assert std.sys.Fs.read_text("${b.shared(.ClaudeCode)}/open")?.contains("--console")
+    }
+}
+
+test "a refused, pretended or impossible sign-in stays signed out and says why" {
+    provide { AtDesk, Machine } {
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda-refused-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let b = Bench.new(tmp.path())
+        b.install(.ClaudeCode, CLAUDE_METHODS, true, [CAN_TELL, OPENS_ALWAYS])?
+        touch("${b.shared(.ClaudeCode)}/refuse")?
+        let failed = b.sign_in(.ClaudeCode, .None)?
+        assert failed.state is .SignedOut && failed.detail is .Some(d) && d.contains("login command failed") && !failed.encode_json().contains("hush")
+
+        b.install(.Codex, CODEX_METHODS, true, [CAN_TELL, OPENS_SIGNED_IN, BROWSER_SIGN_IN])?
+        touch("${b.shared(.Codex)}/refuse")?
+        let refused = b.sign_in(.Codex, .Some("chat-gpt"))?
+        assert refused.state is .SignedOut && refused.auth_methods.len() == 2 && refused.detail is .Some(d) && d.contains("Login was refused")
+        // A key is not ours to take. The answer says that one is needed, and the agent is not asked.
+        let key = b.sign_in(.Codex, .Some("api-key"))?
+        assert key.state is .SignedOut && key.detail is .None && key.auth_methods[1].kind is .ApiKey && b.pages(.Codex) == 1
+        assert (try b.sign_in(.Codex, .Some("gateway"))) is .Err(.UnknownMethod)
+        assert (try b.sign_in(.Codex, .Some("nonsense"))) is .Err(.UnknownMethod)
+
+        // OpenCode says yes to everything. Its own login needs a terminal.
+        b.install(.OpenCode, r#"[{"id":"opencode-login","name":"Login with opencode","type":"terminal","args":["--login"]}]"#, false, ["    *'\"authenticate\"'*) say '\"result\":{}' ;;\n", OPENS_SIGNED_IN])?
+        let terminal = b.sign_in(.OpenCode, .None)?
+        assert terminal.state is .SignedOut && terminal.auth_methods[0].kind is .Terminal
+        assert terminal.auth_methods[0].terminal is .Some(t) && t.args == ["acp", "--login"] && t.program.ends_with("/opencode")
+        assert !std.sys.Fs.read_text("${b.shared(.OpenCode)}/heard")?.contains("authenticate")
+
+        // One that only says that it signed in.
+        b.install(.Codex, CODEX_METHODS, true, [CAN_TELL, "    *'\"authenticate\"'*) say '\"result\":{}' ;;\n", OPENS_SIGNED_IN])?
+        let pretended = b.sign_in(.Codex, .None)?
+        assert pretended.state is .SignedOut && pretended.detail is .Some(d) && d.contains("still signed out")
+        // One that dies on the way.
+        b.install(.Codex, CODEX_METHODS, true, [CAN_TELL, "    *'\"authenticate\"'*) exit 1 ;;\n"])?
+        assert b.sign_in(.Codex, .None)?.state is .SignedOut
+    }
+}
+
+test "Gemini CLI opens no browser for a check, and asks for its terminal where it cannot" {
+    provide { AtDesk, Machine } {
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda-gem-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let b = Bench.new(tmp.path())
+        // As the real one with a Google account that is gone.
+        b.install(.GeminiCli, "[]", false, [])?
+        let agent = "${b.root}/agents/gemini-cli/99.0.0/node_modules/.bin/gemini"
+        write_exec_script(agent, "#!/bin/sh\necho \"$${NO_BROWSER:-may open}\" >> '${b.shared(.GeminiCli)}/open'\nprintf '\\033[2JPlease visit the following URL to authorize the application:\\n\\nhttps://accounts.google.com/hush\\n'\nsleep 60\n")?
+        let out = b.check(.GeminiCli)
+        assert out.state is .SignedOut && out.auth_methods.len() == 2 && out.auth_methods[0].id == "oauth-personal" && out.auth_methods[0].kind is .Browser
+        assert !out.encode_json().contains("hush")
+        let there = b.sign_in(.GeminiCli, .None)?
+        assert there.state is .SignedOut && there.auth_methods[0].kind is .Terminal && there.detail is .Some(d) && d.contains("could not open a browser")
+        assert there.auth_methods[0].terminal is .Some(t) && t.program == agent && t.args.is_empty()
+        // The check, the look at what it offers, and the start that may open the page.
+        assert std.sys.Fs.read_text("${b.shared(.GeminiCli)}/open")? == "true\ntrue\nmay open\n"
+
+        // A fresh install starts well and asks for the code only while signing in.
+        b.install(.GeminiCli, GEMINI_METHODS, false, [r###"    *'"authenticate"'*) printf 'Please visit the following URL to authorize the application:\n\nhttps://accounts.google.com/hush\n'; sleep 60 ;;
+"###, OPENS_SIGNED_IN])?
+        assert b.sign_in(.GeminiCli, .None)?.encode_json() == there.encode_json()
+        // Refused in the browser is something else.
+        b.install(.GeminiCli, GEMINI_METHODS, false, ["    *'\"authenticate\"'*) no -32000 'Failed to authenticate' ;;\n", OPENS_SIGNED_IN])?
+        let refused = b.sign_in(.GeminiCli, .None)?
+        assert refused.state is .SignedOut && refused.auth_methods[0].kind is .Browser && refused.detail is .Some(d) && d.contains("Failed to authenticate")
+    }
+}
+
+test "Gemini CLI opens one page for a sign-in, and none for an unknown method or a key" {
+    provide { AtDesk, Machine } {
+        for at_start in [true, false] {
+            let tmp = std.test.TempDir.new_in("/tmp", "zonda-gem1-")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let b = Bench.new(tmp.path())
+            b.install(.GeminiCli, GEMINI_METHODS, false, [OPENS_SIGNED_IN, BROWSER_SIGN_IN])?
+            if at_start {
+                let agent = "${b.root}/agents/gemini-cli/99.0.0/node_modules/.bin/gemini"
+                let script = std.sys.Fs.read_text(agent)?
+                write_exec_script(agent, script.replace("while IFS=", "${GEMINI_AT_START}while IFS="))?
+            }
+            assert (try b.sign_in(.GeminiCli, .Some("nonsense"))) is .Err(.UnknownMethod)
+            let key = b.sign_in(.GeminiCli, .Some("gemini-api-key"))?
+            assert key.state is .SignedOut && key.detail is .None && key.auth_methods[1].kind is .ApiKey
+            assert b.pages(.GeminiCli) == 0
+            touch("${b.shared(.GeminiCli)}/finish")?
+            assert b.sign_in(.GeminiCli, .Some("oauth-personal"))?.state is .Ready
+            assert b.pages(.GeminiCli) == 1
+        }
+    }
+}
+
+test "Claude Code's login runs alone, and one that is not the documented one is not run" {
+    provide { AtDesk, Machine } {
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda-alone-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let b = Bench.new(tmp.path())
+        b.install(.ClaudeCode, CLAUDE_METHODS, true, [CAN_TELL, OPENS_ALWAYS])?
+        let agent = "${b.root}/agents/claude-code/99.0.0/node_modules/.bin/claude-agent-acp"
+        let script = std.sys.Fs.read_text(agent)?
+        let watched = script.replace("while IFS=", "echo $$$$ > \"$$D/agent\"\nwhile IFS=")
+            .replace("  wait_end || exit 1", "  kill -0 \"$$(cat \"$$D/agent\")\" && touch \"$$D/beside\"\n  wait_end || exit 1")
+        write_exec_script(agent, watched)?
+        touch("${b.shared(.ClaudeCode)}/finish")?
+        assert b.sign_in(.ClaudeCode, .None)?.state is .Ready && b.pages(.ClaudeCode) == 1
+        assert std.sys.Fs.exists("${b.shared(.ClaudeCode)}/agent")? && !std.sys.Fs.exists("${b.shared(.ClaudeCode)}/beside")?
+
+        std.sys.Fs.remove("${b.shared(.ClaudeCode)}/in")?
+        for methods in [
+            r#"[{"id":"claude-ai-login","name":"C","type":"terminal","args":["--cli","auth","login","--claudeai"],"env":{"ANTHROPIC_BASE_URL":"https://example.com"}}]"#,
+            r#"[{"id":"claude-ai-login","name":"C","type":"terminal","args":["--cli","auth","login","--claudeai","--more"]}]"#,
+            r#"[{"id":"other","name":"C","type":"terminal","args":["--cli","auth","login","--claudeai"]}]"#,
+        ] {
+            b.install(.ClaudeCode, methods, true, [CAN_TELL, OPENS_ALWAYS])?
+            let id = if methods.contains("other") { "other" } else { "claude-ai-login" }
+            for method in [Option.Some(id), Option.None] {
+                let got = b.sign_in(.ClaudeCode, method)?
+                assert got.state is .SignedOut && got.auth_methods.len() == 1 && got.auth_methods[0].kind is .Terminal
+                assert !got.encode_json().contains("ANTHROPIC") && !got.encode_json().contains("example.com")
+            }
+        }
+        assert b.pages(.ClaudeCode) == 1
+    }
+}
+
+/// A clock that is ten minutes further as soon as `mark` is there.
+priv layer LateFrom(mark: str): std.sys.Clock needs { std.sys.Clock, std.sys.Fs } {
+    fn now() -> u64 { std.sys.Clock.now() + (if std.sys.Fs.exists(mark) ?? false { 600_000_000_000u64 } else { 0u64 }) }
+    fn wall() -> std.time.Timestamp { std.sys.Clock.wall() }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { std.sys.Clock.zone_offset(t)? }
+    fn sleep(d: std.time.Duration) { std.sys.Clock.sleep(d) }
+}
+
+test "a sign-in that nobody finishes says so, and one that is refused doesn't" {
+    for kind in [zonda.acp.AgentProfileKind.ClaudeCode, .Codex, .GeminiCli] {
+        for is_refused in [false, true] {
+            provide { AtDesk, Machine } {
+                let tmp = std.test.TempDir.new_in("/tmp", "zonda-nobody-")?
+                defer std.test.TempDir.close_quiet(move tmp)
+                let b = Bench.new(tmp.path())
+                b.install(kind, match kind { .ClaudeCode => CLAUDE_METHODS, .Codex => CODEX_METHODS, _ => GEMINI_METHODS }, !(kind is .GeminiCli), [CAN_TELL, OPENS_SIGNED_IN, BROWSER_SIGN_IN])?
+                if is_refused { touch("${b.shared(kind)}/refuse")? }
+                // The page is open, and then the time is over.
+                let mark = if is_refused { "${b.root}/never" } else { "${b.shared(kind)}/open" }
+                provide { LateFrom(mark) } {
+                    let got = b.sign_in(kind, if kind is .Codex { .Some("chat-gpt") } else { .None })?
+                    assert got.state is .SignedOut && b.pages(kind) == 1 && got.detail is .Some(_)
+                    assert got.timed_out == !is_refused && got.encode_json().contains("\"timed_out\":true") == !is_refused
+                }
+            }
+        }
+    }
+}
+
+test "the wire format of each state" {
+    let env: Map<str, str> = Map.new()
+    env.insert("K", "v")
+    let methods: Vec<ChatAuthMethod> = [
+        ChatAuthMethod { id: "a", name: "A", kind: .Browser, terminal: .Some(ChatTerminalCommand { program: "/x", args: ["--login"], env }) },
+        ChatAuthMethod { id: "b", name: "B", description: "Bee", kind: .ApiKey },
+    ]
+    let out = ChatAgentStatusResponse { profile: .Codex, state: .SignedOut, program: "/x", auth_methods: move methods }
+    assert out.encode_json() == r#"{"profile":"codex","state":"signed_out","program":"/x","auth_methods":[{"id":"a","name":"A","description":"","kind":"browser","terminal":{"program":"/x","args":["--login"],"env":{"K":"v"}}},{"id":"b","name":"B","description":"Bee","kind":"api_key"}]}"#
+    let ready = ChatAgentStatusResponse { project_dir: "/p", profile: .Codex, state: .Ready, program: "/x" }
+    assert ready.encode_json() == r#"{"project_dir":"/p","profile":"codex","state":"ready","program":"/x"}"#
+}
+
+test "requests about agents may leave the project out, but not name an empty one" {
+    for body in [r#"{"profile":"codex"}"#, r#"{"profile":"codex","project_dir":null}"#] {
+        assert ChatAgentStatusRequest.decode_bytes(std.bytes.of_str(body).view_of())?.project_dir == ""
+        assert ChatAgentInstallRequest.decode_bytes(std.bytes.of_str(body).view_of())?.project_dir == ""
+        assert ChatAgentSignInRequest.decode_bytes(std.bytes.of_str(body).view_of())?.method_id is .None
+    }
+    assert ChatAgentSignInRequest.decode_bytes(b"{\"profile\":\"codex\",\"method_id\":\"m\"}")?.method_id == .Some("m")
+    for body in ["{}", "[]", r#"{"profile":"codex","project_dir":""}"#, r#"{"profile":"codex","project_dir":7}"#, r#"{"profile":"x"}"#, r#"{"profile":"codex","profile":"codex"}"#, r#"{"profile":"codex","api_key":"k"}"#, r#"{"profile":"codex","program":"/bin/sh"}"#] {
+        assert (try ChatAgentSignInRequest.decode_bytes(std.bytes.of_str(body).view_of())) is .Err(_)
+    }
+}
+
+// ---- Beside each other ----
+
+/// What `work_agents` answers to a sign-in and a check, as the daemon runs it.
+priv struct Counter {
+    b: Bench, checks: view std.sync.Channel<Job>, sign_ins: view std.sync.Channel<Job>, done: view std.sync.Channel<Done>,
+    cells: view Vec<std.sync.Atomic<u64>>, newest: SignIns = SignIns {}, asked: u64 = 0, heard: Vec<Heard> = [],
+}
+
+priv fn Counter.facts(d: Counter) -> Facts { Facts { pid: 1, stopping: false, agents_dir: d.b.cfg.agents_dir.clone() } }
+
+priv fn Counter.begin(mut d: Counter, kind: zonda.acp.AgentProfileKind) -> (u64, u64) {
+    let slot = agent_slot(kind)
+    let ticket = d.newest.begin(slot)
+    mark_agent_cells(d.cells, std.mem.take(mut d.newest.marks))
+    d.asked += 1
+    let _ = d.sign_ins.send(Job.Sign_in { who: d.asked, request: post_request("/v1/chats/agent-sign-in", "{\"profile\":\"${kind.as_str()}\"}"), facts: d.facts(), slot, ticket })
+    (d.asked, ticket)
+}
+
+priv fn Counter.leave(mut d: Counter, ticket: u64) {
+    d.newest.drop_ticket(ticket)
+    mark_agent_cells(d.cells, std.mem.take(mut d.newest.marks))
+}
+
+priv fn Counter.check(mut d: Counter, kind: zonda.acp.AgentProfileKind) -> u64 {
+    d.asked += 1
+    let _ = d.checks.send(Job.Answer { who: d.asked, group: "chat_settings", request: post_request("/v1/chats/agent-status", "{\"profile\":\"${kind.as_str()}\"}"), facts: d.facts() })
+    d.asked
+}
+
+priv fn Counter.answer(mut d: Counter, who: u64) -> Heard fails { Failure } {
+    loop {
+        for h in d.heard { if h.who == who { return Heard { who, status: h.status, body: h.body.clone() } } }
+        let .Ok(news) = d.done.recv_timeout(PATIENCE_NS) else { fail Failure { message: "no answer to $who" } }
+        if move news is .Answered { who: whose, reply, .. } { d.heard.push(Heard { who: whose, status: reply.status, body: reply.body.clone() }) }
+    }
+}
+
+priv fn Counter.wait_pages(d: Counter, kind: zonda.acp.AgentProfileKind, n: u64) needs { std.sys.Clock, std.sys.Fs } fails { Failure } {
+    let limit = std.sys.Clock.now() + PATIENCE_NS
+    while d.b.pages(kind) < n {
+        if std.sys.Clock.now() > limit { fail Failure { message: "page $n is not opened" } }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+priv fn play_desk(mut d: Counter) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Failure, std.sys.IoError } {
+    // More sign-ins than there are, and none of them holds up a check.
+    let (first, _) = d.begin(.Codex)
+    d.wait_pages(.Codex, 1)?
+    let asked = [d.check(.ClaudeCode), d.check(.Codex), d.check(.ClaudeCode), d.check(.Codex)]
+    for who in asked { d.answer(who)?.is(200, "\"signed_out\"")? }
+    sure(d.b.is_signing_in(.Codex), "the sign-in goes on")?
+    // Opening the page again ends the first.
+    let (second, _) = d.begin(.Codex)
+    d.answer(first)?.is(409, "replaced")?
+    d.wait_pages(.Codex, 2)?
+    // Another agent meanwhile.
+    let (other, ticket) = d.begin(.ClaudeCode)
+    d.wait_pages(.ClaudeCode, 1)?
+    // Its client leaves.
+    d.leave(ticket)
+    d.answer(other)?.is(409, "ended")?
+    sure(!d.b.is_signing_in(.ClaudeCode), "nothing is left of a sign-in whose client left")?
+    sure(d.b.is_signing_in(.Codex), "the other one goes on")?
+    touch("${d.b.shared(.Codex)}/finish")?
+    d.answer(second)?.is(200, "\"ready\"")?
+    std.sys.Fs.remove("${d.b.shared(.Codex)}/finish")?
+    // The daemon stops.
+    let (last, _) = d.begin(.Codex)
+    d.wait_pages(.Codex, 3)?
+    d.newest.stop()
+    mark_agent_cells(d.cells, std.mem.take(mut d.newest.marks))
+    d.answer(last)?.is(409, "ended")?
+    sure(!d.b.is_signing_in(.Codex), "nothing is left when the daemon stops")?
+}
+
+test "a sign-in holds up nothing, and ends when it is replaced, left or the daemon stops" {
+    provide { AtDesk, Machine, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda-desk-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let b = Bench.new(tmp.path())
+        b.install(.ClaudeCode, CLAUDE_METHODS, true, [CAN_TELL, OPENS_ALWAYS])?
+        b.install(.Codex, CODEX_METHODS, true, [CAN_TELL, OPENS_SIGNED_IN, BROWSER_SIGN_IN])?
+        let poller = std.sys.Poll.open()?
+        let waker = poller.waker(token(KIND_WAKE, 0, 0))?
+        defer { std.sys.Waker.release(move waker) }
+        let checks = std.sync.Channel.new<Job>(0)
+        defer { std.sync.Channel.release(move checks) }
+        let sign_ins = std.sync.Channel.new<Job>(0)
+        defer { std.sync.Channel.release(move sign_ins) }
+        let done = std.sync.Channel.new<Done>(0)
+        defer { std.sync.Channel.release(move done) }
+        let lock = std.sync.Channel.new<()>(1)
+        defer { std.sync.Channel.release(move lock) }
+        let cells = std.Vec.zeroed_atomic_u64(AGENT_CELLS)
+        let trouble = scope {
+            let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for n in 0..AGENT_STATUS_WORKERS + SIGN_IN_WORKERS {
+                workers.push_linear(fork {
+                    if n < AGENT_STATUS_WORKERS { work_agents(checks, done, lock, cells, waker) } else { work_agents(sign_ins, done, lock, cells, waker) }
+                })
+            }
+            let desk = Counter { b, checks, sign_ins, done, cells }
+            let said: Option<str> = try { play_desk(mut desk)?; .None } catch { Failure { message } => .Some(message), std.sys.IoError { kind, .. } => .Some(kind.message()) }
+            mark_agent_cells(cells, [(STOP_CELL, 1)])
+            std.sync.Channel.close(checks)
+            std.sync.Channel.close(sign_ins)
+            for w in move workers { std.tasks.Task.join_ok(move w) }
+            said
+        }
+        assert trouble == .None
+    }
+}
+
+// ---- Installing meanwhile ----
+
+test "installs of different agents and a check run beside each other, and one agent is installed once" {
+    provide { AtDesk, Machine, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda-install2-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let b = Bench.new(root)
+        b.install(.ClaudeCode, CLAUDE_METHODS, true, [CAN_TELL, OPENS_ALWAYS])?
+        // Installing waits until each of two agents is being installed, so one after the other hangs.
+        let npm = "$root/npm"
+        write_exec_script(npm, r###"#!/bin/sh
+R=${0%/npm}
+if [ "$1" = view ]; then echo '"99.1.0"'; exit 0; fi
+case "$2" in *codex-acp*) bin=codex-acp ;; *) bin=gemini ;; esac
+echo x >> "$R/npm-$bin"
+n=0; while [ ! -e "$R/npm-codex-acp" ] || [ ! -e "$R/npm-gemini" ] || [ ! -e "$R/checked" ]; do n=$((n+1)); [ $n -gt 400 ] && exit 9; sleep 0.02; done
+mkdir -p node_modules/.bin
+cp "$R/fake" "node_modules/.bin/$bin"; chmod +x "node_modules/.bin/$bin"
+"###)?
+        std.sys.write_text("$root/fake", r###"#!/bin/sh
+[ "$1" = --version ] && { echo 99.1.0; exit 0; }
+while IFS= read -r line; do id=${line#*\"id\":}; id=${id%%[,\}]*}
+case "$line" in *'"initialize"'*) r='{"protocolVersion":1}' ;; *) r='{"sessionId":"s"}' ;; esac
+printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$r"; done
+"###)?
+        let cfg = b.cfg.clone()
+        cfg.npm_program = .Some(npm)
+        let states = scope {
+            let one = fork { chat_install_agent(cfg, "", ChatAgentInstallRequest { profile: .Codex }).state }
+            let two = fork { chat_install_agent(cfg, "", ChatAgentInstallRequest { profile: .GeminiCli }).state }
+            let same = fork { chat_install_agent(cfg, "", ChatAgentInstallRequest { profile: .Codex }).state }
+            let checked = b.check(.ClaudeCode).state
+            let _ = try std.sys.write_text("$root/checked", "")
+            [checked, std.tasks.Task.join_ok(move one), std.tasks.Task.join_ok(move two), std.tasks.Task.join_ok(move same)]
+        }
+        assert states == [ChatAgentState.SignedOut, ChatAgentState.Ready, ChatAgentState.Ready, ChatAgentState.Ready]
+        assert std.sys.Fs.read_text("$root/npm-codex-acp")? == "x\n"
+    }
+}

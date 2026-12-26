@@ -10,6 +10,9 @@ pub enum Order {
     Redo
     NewProject { name: str, untitled: str }
     OpenProject { path: str }
+    /// Hangs up on the call about an agent that this request made, which ends a sign-in. Nobody is
+    /// told how either of the two ended.
+    Cancel { id: u64 }
 }
 
 pub struct Request {
@@ -53,29 +56,101 @@ pub enum News {
 priv const LISTEN_MS: u64 = 15
 /// How long it waits for a request while there is no event stream, before it tries to get one.
 priv const IDLE_NS: u64 = 1_000_000_000
+/// The longest pause between two tries to reach a daemon that went away by itself.
+priv const MOST_PAUSE_NS: u64 = 60_000_000_000
 /// How long the daemon has to say that it is alive after a connection broke.
 priv const ALIVE_MS: u64 = 250
-/// How long calls that wait for an agent may go on once the window is closed: as long as other
+/// How many calls about agents run at once: a check of each of the four, an install and a sign-in.
+/// Further ones wait for their turn.
+priv const AGENT_CALLS: u64 = 6
+/// How long messages and settings of chats may go on once the window is closed: as long as other
 /// calls may take.
 priv const LAST_CALLS_NS: u64 = 10_000_000_000
 
-/// A call that may have to wait for an agent to start. A task of its own makes it, so that the
-/// worker goes on meanwhile.
-priv struct AgentCall { id: u64, chat: str, route: str, body: Option<str>, client: zonda.client.DaemonClient, started: u64 }
+/// What a request waits for that is not done by the worker itself, because an agent may take long.
+@derive(Eq)
+priv enum Turn {
+    /// A message or a setting, which may start an agent: the ones before it for the same chat, given
+    /// as its project and id.
+    Chat(str)
+    /// A check, an install or a sign-in: until fewer than [[AGENT_CALLS]] are running.
+    Agent
+}
 
-/// How one ended.
-priv struct AgentReply { id: u64, result: Result<str, zonda.client.ClientError> }
-
-priv linear struct AgentTask { id: u64, project_dir: Option<str>, chat: str, route: str, started: u64, task: std.tasks.Task<(), std.tasks.NoError> }
-
-/// The chat that `order` may start an agent for, as its project and id. `None` for everything else.
-priv fn chat_to_start(order: Order) -> Option<str> {
+/// Whether `order` is done beside the worker, and what it waits for then.
+priv fn turn_of(order: Order) -> Option<Turn> {
     let .Call { route, body: .Some(body) } = order else { return .None }
+    if zonda.client.agent_call_limit_ms(route) is .Some(_) { return .Some(.Agent) }
     if route != "/v1/chats/prompt" && route != "/v1/chats/config" { return .None }
     let parsed = std.json.Value.parse(body) ?? return .None
     let id = parsed.get_view("thread_id") ?? return .None
     let project = parsed.get_view("project_dir") ?? return .None
-    .Some("${project.encode()} ${id.encode()}")
+    .Some(.Chat("${project.encode()} ${id.encode()}"))
+}
+
+/// A call that a task of its own makes, so that the worker goes on meanwhile. It is in the list of the
+/// wanted ones until it has ended. Taking it out hangs up.
+priv struct SideCall { id: u64, route: str, body: str, client: zonda.client.DaemonClient }
+
+/// How one ended.
+priv struct SideReply { id: u64, result: Result<str, zonda.client.ClientError> }
+
+/// What the worker keeps of one.
+priv linear struct SideTask { id: u64, project_dir: Option<str>, turn: Turn, route: str, started: u64, task: std.tasks.Task<(), std.tasks.NoError> }
+
+priv fn has_turn(running: Vec<SideTask>, turn: Turn) -> bool {
+    match turn {
+        .Chat(_) => !running.any(|t| t.turn == turn)
+        .Agent => running.count(|t| t.turn is .Agent) < AGENT_CALLS
+    }
+}
+
+priv fn place_of(calls: Vec<SideCall>, id: u64) -> Option<u64> { calls.find_index(|c| c.id == id) }
+
+priv fn is_wanted(wanted: std.sync.Mutex<Vec<SideCall>>, id: u64) -> bool { wanted.with { mut calls => place_of(calls, id) is .Some(_) } }
+
+priv fn hang_up(wanted: std.sync.Mutex<Vec<SideCall>>, id: u64) {
+    wanted.with { mut calls => if place_of(calls, id) is .Some(i) { let _ = calls.try_remove(i) } }
+}
+
+/// Takes a request out of those whose turn has not come. Says whether it was there.
+fn drop_held(mut held: Vec<Request>, id: u64) -> bool {
+    let .Some(at) = held.find_index(|r| r.id == id) else { return false }
+    let _ = held.try_remove(at)
+    true
+}
+
+/// Makes call `id`, unless nobody wants it any more. It always says that it ended, or it would keep its turn.
+priv fn call_beside(wanted: std.sync.Mutex<Vec<SideCall>>, id: u64, replies: std.sync.Channel<SideReply>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let mine: Option<SideCall> = wanted.with { mut calls => if place_of(calls, id) is .Some(i) { .Some(calls[i].clone()) } else { .None } }
+    let .Some(call) = mine else { let _ = replies.send(SideReply { id, result: .Err(.Transport { reason: "cancelled" }) }); return }
+    let result = try {
+        if zonda.client.agent_call_limit_ms(call.route) is .Some(_) { call.client.call_agent(call.route, call.body, || is_wanted(wanted, id))? }
+        else { call.client.call_while(.Post, call.route, .Some(call.body.clone()), || is_wanted(wanted, id))? }
+    }
+    let _ = replies.send(SideReply { id, result: move result })
+}
+
+/// When to look for a daemon that went away: soon at first, and less and less often while it doesn't come
+/// back or goes again at once.
+struct Comeback { priv due_ns: u64, priv pause_ns: u64 = IDLE_NS, priv is_there: bool = false, priv since_ns: u64 = 0 }
+
+fn Comeback.new(now: u64) -> Comeback { Comeback { due_ns: now + IDLE_NS } }
+
+/// Told all the time whether the daemon is there.
+fn Comeback.see(mut b: Comeback, is_there: bool, now: u64) {
+    if is_there && !b.is_there { b.since_ns = now }
+    if is_there && now - b.since_ns >= MOST_PAUSE_NS { b.pause_ns = IDLE_NS }
+    if !is_there && b.is_there { b.due_ns = now + b.pause_ns }
+    b.is_there = is_there
+}
+
+/// Whether to try now. The next pause is twice as long then.
+fn Comeback.is_due(mut b: Comeback, now: u64) -> bool {
+    if now < b.due_ns { return false }
+    b.pause_ns = std.num.min(b.pause_ns * 2, MOST_PAUSE_NS)
+    b.due_ns = now + b.pause_ns
+    true
 }
 
 struct Worker {
@@ -122,25 +197,31 @@ fn work(
     } catch {
         err => { log("no connection to the daemon", err); w.client = .None; tell(news, News.Disconnected { reason: err.message() }) }
     }
-    let calls = std.sync.Channel.new<AgentCall>(0)
-    defer { std.sync.Channel.release(move calls) }
-    let replies = std.sync.Channel.new<AgentReply>(0)
+    let wanted = std.sync.Mutex.new<Vec<SideCall>>([])
+    defer { let _ = std.sync.Mutex.into_inner(move wanted) }
+    let replies = std.sync.Channel.new<SideReply>(0)
     defer { std.sync.Channel.release(move replies) }
     scope {
-        let running = Vec.new_linear<AgentTask>()
-        // Requests about a chat that has a call running. They keep their order.
+        let running = Vec.new_linear<SideTask>()
+        // Requests whose turn has not come. Those that wait for the same keep their order.
         let held: Vec<Request> = []
         // When to try for an event stream again.
         let retry_at = std.sys.Clock.now() + IDLE_NS
+        let back = Comeback.new(std.sys.Clock.now())
         loop {
             if dev_active is .Some(flag) { w.trace_enabled = zonda_ui.dev.is_active(flag) }
-            while replies.try_recv() is .Ok(reply) { w.end_call(mut running, move reply, mut ws, news) }
+            while replies.try_recv() is .Ok(reply) {
+                let is_awaited = is_wanted(wanted, reply.id)
+                hang_up(wanted, reply.id)
+                w.end_call(mut running, move reply, is_awaited, mut ws, news)
+            }
             let next: Option<Request> = .None
             for i in 0..held.len() {
-                if chat_to_start(held[i].order) is .Some(chat) && has_call(running, chat) { continue }
+                if turn_of(held[i].order) is .Some(turn) && !has_turn(running, turn) { continue }
                 next = held.try_remove(i)
                 break
             }
+            back.see(w.client is .Some(_), std.sys.Clock.now())
             if next is .None {
                 if ws is .Some(_) {
                     let got = orders.try_recv()
@@ -153,15 +234,17 @@ fn work(
                 }
             }
             if move next is .Some(request) {
-                let chat = chat_to_start(request.order)
-                if chat is .Some(id) && has_call(running, id) { held.push(move request); continue }
+                if request.order is .Cancel { id } { if !drop_held(mut held, id) { hang_up(wanted, id) }; continue }
+                let beside = turn_of(request.order)
+                if beside is .Some(turn) && !has_turn(running, turn) { held.push(move request); continue }
                 if !w.admits(request, mut ws, news) { continue }
-                if chat is .Some(id) && w.client is .Some(client) && request.order is .Call { route, body } {
-                    let started = std.sys.Clock.now()
-                    let _ = calls.send(AgentCall { id: request.id, chat: id.clone(), route: route.clone(), body: body.clone(), client: client.clone(), started })
-                    running.push_linear(AgentTask { id: request.id, project_dir: request.project_dir.clone(), chat: id.clone(), route: route.clone(), started, task: fork {
-                        if (try calls.recv()) is .Ok(call) { let _ = replies.send(AgentReply { id: call.id, result: try call.client.call(call.route, call.body) }) }
-                    } })
+                if beside is .Some(turn) && w.client is .Some(client) && request.order is .Call { route, body: .Some(body) } {
+                    let id = request.id
+                    wanted.with { mut calls => calls.push(SideCall { id, route: route.clone(), body: body.clone(), client: client.clone() }) }
+                    running.push_linear(SideTask {
+                        id, project_dir: request.project_dir.clone(), turn: turn.clone(), route: route.clone(), started: std.sys.Clock.now()
+                        task: fork { call_beside(wanted, id, replies) }
+                    })
                     continue
                 }
                 w.serve(move request, mut ws, news)
@@ -171,14 +254,21 @@ fn work(
                 w.listen_again(mut ws, news, "no event stream")
                 retry_at = std.sys.Clock.now() + IDLE_NS
             }
+            else if w.client is .None && back.is_due(std.sys.Clock.now()) && w.may_come_back() { w.connect_again(mut ws, news) }
         }
-        // What was sent still arrives, but a hanging agent does not keep the program.
+        // Nobody waits for a check, an install or a sign-in any more. What was sent to a chat still
+        // arrives, but a hanging agent does not keep the program.
+        for t in running { if t.turn is .Agent { hang_up(wanted, t.id) } }
         let until = std.sys.Clock.now() + LAST_CALLS_NS
-        for _ in 0..running.len() {
+        while (wanted.with { mut calls => !calls.is_empty() }) {
             let now = std.sys.Clock.now()
-            if now >= until || replies.recv_timeout(until - now) is .Err(_) { break }
+            if now >= until { break }
+            let got = replies.recv_timeout(until - now)
+            let .Ok(reply) = move got else { break }
+            hang_up(wanted, reply.id)
         }
-        for one in move running { let AgentTask { task, .. } = move one; std.tasks.Task.cancel(move task) }
+        wanted.with { mut calls => calls.clear() }
+        for one in move running { let SideTask { task, .. } = move one; std.tasks.Task.cancel(move task) }
     }
     if move ws is .Some(old) { old.close() }
 }
@@ -189,12 +279,16 @@ priv fn tell(news: std.sync.Channel<News>, move one: News) { let _ = news.send(m
 /// For what goes wrong without anybody having to act on it.
 priv fn log(what: str, err: zonda.client.ClientError) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("zonda: $what: ${err.message()}") }
 
+/// The daemon of `--daemon-url`.
+fn client_at(url: str, token: str) -> zonda.client.DaemonClient fails { zonda.client.ClientError } {
+    let bare = if url.starts_with("http://") { "${url[7..]}" } else { url.clone() }
+    zonda.client.DaemonClient.from_endpoint(zonda.client.strip_trailing_dir_separators(bare), token)?
+}
+
 /// Finds or starts the daemon, and reads the list of projects.
 priv fn Worker.connect(mut w: Worker) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { zonda.client.ClientError } {
     if w.url is .Some(url) {
-        let token = zonda.client.DiscoveryInfo.read_from_dir(w.paths.runtime_dir)?.token
-        let bare = if url.starts_with("http://") { "${url[7..]}" } else { url.clone() }
-        let one = zonda.client.DaemonClient.from_endpoint(zonda.client.strip_trailing_dir_separators(bare), token)?
+        let one = client_at(url, zonda.client.DiscoveryInfo.read_from_dir(w.paths.runtime_dir)?.token)?
         let _ = one.health()?
         w.client = .Some(one)
     } else {
@@ -274,7 +368,7 @@ priv fn shown(m: zonda.client.ReadOnlyMirror) -> Option<Mirror> {
     let .Ok(p) = move project else { return .None }
     .Some(Mirror {
         project_dir: m.project_dir.clone(), revision: m.revision, can_undo: m.can_undo, can_redo: m.can_redo
-        project: move p, project_json: m.project_json.clone(), copy_docs: m.copy_docs.clone(), transcript_docs: m.transcript_docs.clone()
+        project: move p, project_json: m.project_json.clone(), copy_docs: m.copy_docs.clone(), transcript_docs: .Some(m.transcript_docs.clone())
         missing_media: count(m.missing_media_json) ?? 0, missing_media_json: m.missing_media_json.clone()
     })
 }
@@ -332,17 +426,16 @@ priv fn Worker.refresh(mut w: Worker) needs { std.sys.Net, std.sys.Poll, std.sys
     if move fresh is .Ok(f) { w.mirror = .Some(move f) }
 }
 
-priv fn has_call(running: Vec<AgentTask>, chat: str) -> bool { running.any(|t| t.chat == chat) }
-
-/// Says how a call that waited for an agent ended.
-priv fn Worker.end_call(mut w: Worker, mut running: Vec<AgentTask>, move reply: AgentReply, mut ws: Option<zonda.client.WsStream>, news: std.sync.Channel<News>)
+/// Says how a call beside the worker ended, unless it was cancelled: then nobody waits to hear it.
+priv fn Worker.end_call(mut w: Worker, mut running: Vec<SideTask>, move reply: SideReply, is_awaited: bool, mut ws: Option<zonda.client.WsStream>, news: std.sync.Channel<News>)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
-    let AgentReply { id, result } = move reply
+    let SideReply { id, result } = move reply
     for i in 0..running.len() {
         if running[i].id != id { continue }
         let one = running.swap_remove(i) ?? return
-        let AgentTask { project_dir, route, started, task, .. } = move one
+        let SideTask { project_dir, route, started, task, .. } = move one
         std.tasks.Task.join_ok(move task)
+        if !is_awaited { return }
         if result is .Err(err) && project_dir is .Some(dir) {
             if !w.has_open(dir) {
                 w.log_daemon("POST", route, false, started, err.message())
@@ -357,17 +450,26 @@ priv fn Worker.end_call(mut w: Worker, mut running: Vec<AgentTask>, move reply: 
 
 priv fn Worker.has_open(w: Worker, project_dir: str) -> bool { w.mirror is .Some(m) && m.project_dir == project_dir }
 
+/// A daemon that somebody stopped takes its `daemon.json` away. It stays stopped until something is asked of
+/// it, or another program starts one. One that died left the file.
+priv fn Worker.may_come_back(w: Worker) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(std.path.join(w.paths.runtime_dir, "daemon.json")) ?? false }
+
+/// Finds or starts the daemon after it went away. Says nothing when that fails.
+priv fn Worker.connect_again(mut w: Worker, mut ws: Option<zonda.client.WsStream>, news: std.sync.Channel<News>)
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let again = try w.connect()
+    let .Ok(_) = again else { return }
+    // What was open stays open, as fresh as it can be had.
+    w.refresh()
+    swap_stream(mut ws, w.stream())
+    tell(news, w.connected(ws is .Some(_)))
+}
+
 /// Connects again if need be. Answers `false` when the request is refused, and says so.
 priv fn Worker.admits(mut w: Worker, r: Request, mut ws: Option<zonda.client.WsStream>, news: std.sync.Channel<News>) -> bool
     needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     if w.client is .None {
-        let again = try w.connect()
-        if again is .Ok(_) {
-            // What was open stays open, as fresh as it can be had.
-            w.refresh()
-            swap_stream(mut ws, w.stream())
-            tell(news, w.connected(ws is .Some(_)))
-        }
+        w.connect_again(mut ws, news)
     }
     if r.project_dir is .Some(dir) && !w.has_open(dir) {
         tell(news, News.Done { id: r.id, outcome: .Refused { project_dir: dir.clone() } })
@@ -409,7 +511,7 @@ priv fn Worker.finish(mut w: Worker, id: u64, method: str, route: str, move key:
 priv fn order_method(order: Order) -> str {
     match order {
         .Call { body, .. } => if body is .None { "GET" } else { "POST" }
-        .Edit { .. } | .Undo | .Redo | .NewProject { .. } | .OpenProject { .. } => "POST"
+        .Edit { .. } | .Undo | .Redo | .NewProject { .. } | .OpenProject { .. } | .Cancel { .. } => "POST"
     }
 }
 
@@ -421,6 +523,7 @@ priv fn order_route(order: Order) -> str {
         .Redo => "/v1/projects/redo"
         .NewProject { .. } => "/v1/projects/new"
         .OpenProject { .. } => "/v1/projects/open"
+        .Cancel { .. } => ""
     }
 }
 
@@ -441,7 +544,7 @@ priv fn Worker.log_daemon(w: Worker, method: str, route: str, ok: bool, started_
 
 priv fn banner_key(order: Order) -> str {
     match order {
-        .Call { .. } => ""
+        .Call { .. } | .Cancel { .. } => ""
         .Edit { .. } => "tx-dispatch-failed"
         .Undo => "palette-undo-failed"
         .Redo => "palette-redo-failed"
@@ -463,6 +566,8 @@ priv fn Worker.carry_out(mut w: Worker, r: Request, mut ws: Option<zonda.client.
             let body = "{\"name\":${json_text(called)},\"config_dir\":${json_text(w.paths.config_dir)},\"projects_dir\":${json_text(w.paths.projects_dir)}}"
             w.switch("/v1/projects/new", body, mut ws, news)?
         }
+        // `work` did it.
+        .Cancel { .. } => ""
     }
 }
 
@@ -575,6 +680,7 @@ priv fn ws_event_name(event: zonda.client.WsEvent) -> str {
         .SwitchProjectRequested { .. } => "switch_project_requested"
         .ProjectsListUpdated => "projects_list_updated"
         .TurnReceiptUpdated { .. } => "turn_receipt_updated"
+        .ChatTitleUpdated { .. } => "chat_title_updated"
     }
 }
 

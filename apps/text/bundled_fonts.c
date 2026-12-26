@@ -35,3 +35,11 @@ uint64_t zonda_text_bundled_font_size(uint32_t index) {
     if (index >= sizeof(files) / sizeof(files[0])) return 0;
     return files[index].size;
 }
+
+/* Noto Color Emoji 2.051 (COLRv1), for emojis in any font. fonts/Noto-COLRv1.ttf is
+ * fonts/Noto-COLRv1.ttf of googlefonts/noto-emoji at v2.051, unchanged. */
+static const unsigned char emoji[] = {
+#embed "fonts/Noto-COLRv1.ttf"
+};
+uint64_t zonda_text_emoji_font(void) { return (uint64_t)(uintptr_t)emoji; }
+uint64_t zonda_text_emoji_font_size(void) { return sizeof emoji; }

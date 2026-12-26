@@ -40,14 +40,31 @@ priv fn frame(t: f64, fps: f64) -> u64 { (t * fps).round().to_u64() }
 /// to be drawn anew. The app must take the time from here only, or two runs will differ.
 pub fn run<A: ui.App<Msg>, Msg: std.Clone>(plan: Plan, look: Look, mut app: A, feed: |mut A, mut ui.Window, u64| -> bool) -> u8
     needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
-    run_seeing(plan, look, mut app) { mut app, move _under, mut sh, now => feed(mut app, mut sh, now) }
+    run_seeing(plan, look, [], mut app, |_app| .None, |mut _app, _left, _y| false) { mut app, move _under, mut sh, now => feed(mut app, mut sh, now) }
 }
 
-/// What the pointer is on in the frame shown last, with the help text of it and where that belongs.
-pub struct Under { over: ui.Id, help: Option<(str, ui.Rect)> }
+/// What the frame shown last has where: the control under the pointer, the one with the keyboard, the
+/// pointer itself, and where the nodes lie that somebody asked for, in the order they were asked in.
+pub struct Under {
+    over: ui.Id
+    focused: ui.Id
+    x: f32
+    y: f32
+    places: Vec<Option<ui.Rect>>
+    /// The help text of what the pointer is on, and where that belongs. Only `run_seeing` looks it up.
+    help: Option<(str, ui.Rect)> = .None
+}
 
-/// As `run`, for a `feed` that also wants to know what the pointer is on.
-pub fn run_seeing<A: ui.App<Msg>, Msg: std.Clone>(plan: Plan, look: Look, mut app: A, feed: |mut A, move Under, mut ui.Window, u64| -> bool) -> u8
+pub fn Under.of<Msg>(w: ui.Scene<Msg>, watched: [ui.Id]) -> Under from {} {
+    let places: Vec<Option<ui.Rect>> = []
+    for id in watched { places.push(w.rect_of(id)) }
+    Under { over: w.hovered(), focused: w.focused(), x: w.eph.pointer_x, y: w.eph.pointer_y, places }
+}
+
+/// As `run`, for a `feed` that also wants to know what the pointer is on and where the `watched` nodes lie. `follow` names something that
+/// scrolls and what is in it. After each frame `wants_end` hears how much of that is below what can be seen, and how far
+/// it is scrolled, and says whether to scroll to its end.
+pub fn run_seeing<A: ui.App<Msg>, Msg: std.Clone>(plan: Plan, look: Look, watched: Vec<ui.Id>, mut app: A, follow: |A| -> Option<(ui.Id, ui.Id)>, wants_end: |mut A, f32, f32| -> bool, feed: |mut A, move Under, mut ui.Window, u64| -> bool) -> u8
     needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     try {
         let script = if plan.script == "" { Script {} } else { Script.parse(std.sys.Fs.read_text(plan.script)?)? }
@@ -74,30 +91,30 @@ pub fn run_seeing<A: ui.App<Msg>, Msg: std.Clone>(plan: Plan, look: Look, mut ap
                 if real < due { std.sys.Clock.sleep(std.time.nanos(due - real)) }
             }
             if !begun && p.next < p.events.len() && p.events[p.next].t <= 0.000000001 {
-                let stale = feed(mut app, Under { over: w.hovered(), help: help_over(w) }, mut sh, now_ns)
-                let _ = show(mut sh, mut w, mut app, now_ns, stale)
+                let stale = feed(mut app, Under { help: help_over(w), ..Under.of(w, watched) }, mut sh, now_ns)
+                let _ = show(mut sh, mut w, mut app, now_ns, stale, follow, wants_end)
             }
             begun = true
             while p.due(t) is .Some(e) {
-                if w.needs_routes_step() { let _ = show(mut sh, mut w, mut app, now_ns, false) }
+                if w.needs_routes_step() { let _ = show(mut sh, mut w, mut app, now_ns, false, follow, wants_end) }
                 if e.act is .Wait { name, seconds } {
                     // The app's own work goes on by the real clock while the window's stands still.
                     let asked = std.sys.Clock.now()
                     let until = asked + (seconds * 1000000000.0).to_u64()
                     while p.tree(w).find(name) is .None && std.sys.Clock.now() < until {
                         std.sys.Clock.sleep(std.time.millis(5))
-                        let stale = feed(mut app, Under { over: w.hovered(), help: help_over(w) }, mut sh, now_ns)
-                        let _ = show(mut sh, mut w, mut app, now_ns, stale)
+                        let stale = feed(mut app, Under { help: help_over(w), ..Under.of(w, watched) }, mut sh, now_ns)
+                        let _ = show(mut sh, mut w, mut app, now_ns, stale, follow, wants_end)
                     }
                     started += std.sys.Clock.now() - asked
                 }
                 try { p.act(e, mut w, mut app)? } catch { Refused { why } => fail Refused { why: "script: $why" } }
             }
-            let stale = feed(mut app, Under { over: w.hovered(), help: help_over(w) }, mut sh, now_ns)
-            let _ = show(mut sh, mut w, mut app, now_ns, stale)
+            let stale = feed(mut app, Under { help: help_over(w), ..Under.of(w, watched) }, mut sh, now_ns)
+            let _ = show(mut sh, mut w, mut app, now_ns, stale, follow, wants_end)
             let dumped = times.out is .Some(end) && k <= end
             if plan.settle && (k == times.snap || dumped || times.trees.contains(k)) {
-                for _i in 0u64..3 { if show(mut sh, mut w, mut app, now_ns, false) is .Idle { break } }
+                for _i in 0u64..3 { if show(mut sh, mut w, mut app, now_ns, false, follow, wants_end) is .Idle { break } }
             }
             if dumped { picture(sh, std.path.join(plan.out, "frame_${four(k)}.png"))? }
             if k == times.snap && plan.snap != "" { picture(sh, plan.snap)? }
@@ -119,12 +136,24 @@ pub fn run_seeing<A: ui.App<Msg>, Msg: std.Clone>(plan: Plan, look: Look, mut ap
 priv fn failed(why: str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln(why); 1u8 }
 
 /// One frame: the clock, the view, the picture.
-priv fn show<A: ui.App<Msg>, Msg: std.Clone>(mut sh: ui.Window, mut w: ui.Scene<Msg>, mut app: A, now_ns: u64, stale: bool) -> ui.engine.FrameKind needs { ui.WindowHost } {
+priv fn show<A: ui.App<Msg>, Msg: std.Clone>(mut sh: ui.Window, mut w: ui.Scene<Msg>, mut app: A, now_ns: u64, stale: bool, follow: |A| -> Option<(ui.Id, ui.Id)>, wants_end: |mut A, f32, f32| -> bool) -> ui.engine.FrameKind needs { ui.WindowHost } {
     w.input(mut app, ui.Input.Tick { now_ns })
     if stale { w.invalidate() }
     let kind = w.step_host(app, mut sh)
+    if !(kind is .Idle) && follow(app) is .Some((place, body)) && scroll_to_end(mut w, mut app, place, body, wants_end) { w.invalidate(); kind = w.step_host(app, mut sh) }
     if !(kind is .Idle) { let _ = sh.present(mut w, kind, false) }
     kind
+}
+
+/// Asks `wants_end` about `place`, which scrolls, with `body` in it, and does it. `ui` has no other way to scroll than
+/// the wheel, so this turns it over the edge of the place, where there is nothing else. Says whether it did, or `app` wants another frame.
+pub fn scroll_to_end<A: ui.App<Msg>, Msg: std.Clone>(mut w: ui.Scene<Msg>, mut app: A, place: ui.Id, body: ui.Id, wants_end: |mut A, f32, f32| -> bool) -> bool {
+    let .Some(room) = w.rect_of(place) else { return false }
+    let .Some(all) = w.rect_of(body) else { return false }
+    let was = w.scroll_of(place)
+    if !wants_end(mut app, all.y + all.h - room.y - room.h, was) { return false }
+    w.input(mut app, ui.Input.Wheel { x: room.x + 4.0, y: room.y + room.h * 0.5, dx: 0.0, dy: 1000000.0, precise: true })
+    true
 }
 
 priv fn picture(sh: ui.Window, path: str) needs { ui.WindowHost } fails { Refused } {

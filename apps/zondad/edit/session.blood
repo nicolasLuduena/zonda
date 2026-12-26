@@ -94,18 +94,55 @@ pub fn Session.snapshot(
     s: Session,
     label: str,
     kind: zonda.snapshots.SnapshotKind,
+    by: zonda.snapshots.SnapshotBy,
     now: str,
 ) -> zonda.snapshots.SnapshotMetadata needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
     let (project, transcripts) = try { (s.store.project().to_json_pretty()?, s.snapshot_transcripts()?) } catch { e => fail EditError.Doc(e) }
     try {
-        zonda.snapshots.create_snapshot(
-            s.store.project_dir(), project, s.store.copy_docs(), transcripts, s.store.revision(), label, kind, now, zonda.snapshots.ParseLimits.default(),
+        zonda.snapshots.create_snapshot_with_options(
+            s.store.project_dir(), project, s.store.copy_docs(), transcripts, s.store.revision(), label, kind, now, zonda.snapshots.SnapshotOptions { by: .Some(by) },
         )?
     } catch { e => fail EditError.Snapshot(e) }
 }
 
-/// Goes back to snapshot `id` as one more edit, which can be undone.
-pub fn Session.restore(mut s: Session, id: str) -> zonda.proto.DocumentDiff needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
+/// How many snapshots are looked into for the present state: those of about the same size, newest first.
+priv const MOST_LOOKED_INTO: u64 = 16
+/// How much longer or shorter the same project may be, for a time of change that is written in another way.
+priv const TIME_SLACK: u64 = 32
+
+/// Whether a snapshot has the project just as it is now. Only the time of the last change may differ.
+priv fn Session.is_kept(s: Session) -> bool needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
+    let (text, transcripts) = try { (s.store.project().to_json_pretty()?, s.snapshot_transcripts()?) } catch { e => fail EditError.Doc(e) }
+    let docs = s.store.copy_docs()
+    let looked: u64 = 0
+    for one in try { zonda.snapshots.list_snapshots(s.store.project_dir())? } catch { e => fail EditError.Snapshot(e) } {
+        if one.uncompressed_bytes + TIME_SLACK < text.len() || text.len() + TIME_SLACK < one.uncompressed_bytes { continue }
+        if looked >= MOST_LOOKED_INTO { break }
+        looked += 1
+        // One that can't be read keeps nothing.
+        let there = try zonda.snapshots.load_snapshot(s.store.project_dir(), one.snapshot_id, zonda.snapshots.ParseLimits.default())
+        let .Ok(old) = move there else { continue }
+        if old.copy_docs != docs || old.transcript_docs != transcripts { continue }
+        let same = try {
+            let was = zonda.doc.Project.from_json_str(old.project_json)?
+            was.updated_at = s.store.project().updated_at.clone()
+            was.to_json_pretty()? == text
+        }
+        if same is .Ok(true) { return true }
+    }
+    false
+}
+
+/// Keeps the present state before the project goes back to the snapshot called `label`, unless a snapshot
+/// has it already. The undo history ends with the daemon, this does not.
+priv fn Session.keep_before_restore(s: Session, label: str) needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
+    if s.is_kept()? { return }
+    let _ = s.snapshot(zonda.snapshots.before_restore_label(label), .Auto, .Zonda, zonda.secrets.now_rfc3339())?
+}
+
+/// The edit that goes back to snapshot `id`, the time the project gets from it, and what the snapshot is
+/// called. Changes nothing.
+fn Session.restoring(s: Session, id: str) -> (zonda.proto.Transaction, str, str) needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
     let limits = zonda.snapshots.ParseLimits.default()
     let texts = try { s.transcript_texts()? } catch { e => fail EditError.Doc(e) }
     let plan = try {
@@ -132,7 +169,15 @@ pub fn Session.restore(mut s: Session, id: str) -> zonda.proto.DocumentDiff need
         zonda.proto.Transaction { label: plan.tx_label, commands }
     } catch { e => fail EditError.Doc(e) }
     try { tx.validate()? } catch { e => fail EditError.Proto(e) }
-    try { s.store.commit(tx, plan.restored_updated_at)? } catch { e => fail EditError.Engine(move e) }
+    (tx, plan.restored_updated_at, plan.loaded.metadata.label)
+}
+
+/// Goes back to snapshot `id` as one more edit, which can be undone. What was there is kept first, and when
+/// that can't be done the project stays as it is.
+pub fn Session.restore(mut s: Session, id: str) -> zonda.proto.DocumentDiff needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
+    let (tx, at, label) = s.restoring(id)?
+    s.keep_before_restore(label)?
+    try { s.store.commit(tx, at)? } catch { e => fail EditError.Engine(move e) }
 }
 
 /// An agent's turn in a chat, and the snapshot taken before it.
@@ -152,7 +197,7 @@ fn Session.after_turn(
         zonda.snapshots.load_snapshot(s.store.project_dir(), turn.before, zonda.snapshots.ParseLimits.default())?
     } catch { e => fail EditError.Snapshot(e) }
     if s.store.revision() <= old.metadata.revision { return .None }
-    let taken = s.snapshot("AI turn ${turn.thread} (${turn.id}): post-turn", .Auto, now)?
+    let taken = s.snapshot("AI turn ${turn.thread} (${turn.id}): post-turn", .Auto, .Ai, now)?
     let link = zonda.snapshots.TurnSnapshotLink {
         pre_snapshot_id: old.metadata.snapshot_id,
         post_snapshot_id: taken.snapshot_id,

@@ -1,0 +1,105 @@
+/// Emojis in captions and in a drawn page.
+namespace render
+
+/// "Go 🔴 on", whose second word is the emoji, half way lit.
+priv fn emoji_caption(mode: zonda.doc.CaptionAnimationMode, progress: f32) -> zonda.doc.EvaluatedCaptionLayer {
+    let layer = make_scale_test_caption(1.0f32, 400u16)
+    layer.mode = mode
+    layer.full_text = "Go \u{1f534}"
+    layer.font_size = 60.0f32
+    layer.max_width = .None
+    layer.words[1].text = "\u{1f534}"
+    layer.words[1].byte_end = 7u64
+    layer.words[1].progress = progress
+    layer
+}
+
+/// Each caption in order, drawn by one engine.
+priv fn drawn_captions(layers: [zonda.doc.EvaluatedCaptionLayer]) -> Vec<text.RasterizedText> needs { text.TextFfi } fails { RenderError } {
+    let engine = text.TextEngine.new()
+    let out: Vec<text.RasterizedText> = []
+    for layer in layers { if rasterize_caption_layer_with_engine(mut engine, layer, 2048u32)? is .Some(r) { out.push(r.clone()) } }
+    engine.close()
+    out
+}
+
+/// How many pixels of the right part, from `from` on, are not empty, and the most and least opaque of the
+/// red circle's own.
+priv fn red_pixels(r: text.RasterizedText) -> [u64; 3] {
+    let out: [u64; 3] = [0u64, 0u64, 255u64]
+    let i: u64 = 0u64
+    while i < r.rgba8.len() {
+        if r.rgba8[i] > 180u8 && r.rgba8[i + 1u64] < 90u8 && r.rgba8[i + 2u64] < 90u8 && r.rgba8[i + 3u64] > 30u8 {
+            out[0] += 1u64
+            out[1] = std.num.max(out[1], r.rgba8[i + 3u64].to_u64())
+        }
+        i += 4u64
+    }
+    out
+}
+
+test "an emoji in a caption keeps its colours and lights up whole" {
+    provide { text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe } {
+        let plain = emoji_caption(.Pop, 0.5f32)
+        let r = drawn_captions([plain])?
+        assert red_pixels(r[0])[0] > 1500u64 && red_pixels(r[0])[1] == 255u64
+
+        // Karaoke from half opaque to opaque: all of it one or the other, whatever the progress.
+        let early = emoji_caption(.Karaoke, 0.4f32)
+        early.base_color = zonda.doc.ColorRgba.from_u8(255u8, 255u8, 255u8, 128u8)
+        let late = early.clone()
+        late.words[1].progress = 0.6f32
+        let k = drawn_captions([early, late])?
+        assert red_pixels(k[0])[1] == 128u64
+        assert red_pixels(k[1])[0] == red_pixels(r[0])[0] && red_pixels(k[1])[1] == 255u64
+        let half: u64 = 0u64
+        let i: u64 = 0u64
+        while i < k[0].rgba8.len() { if k[0].rgba8[i] > 180u8 && k[0].rgba8[i + 1u64] < 90u8 && k[0].rgba8[i + 3u64] == 128u8 { half += 1u64 }; i += 4u64 }
+        assert half > 1500u64
+    }
+}
+
+test "an outline goes around the letters of a caption, a shadow under its emojis too" {
+    provide { text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe } {
+        let bare = emoji_caption(.Pop, 0.5f32)
+        bare.words[0].byte_start = 0u64
+        bare.full_text = "\u{1f534}"
+        bare.words = [bare.words[1].clone()]
+        bare.words[0].byte_start = 0u64
+        bare.words[0].byte_end = 4u64
+        bare.active_word_index = .Some(0u64)
+        let outlined = bare.clone()
+        outlined.outline = .Some(zonda.doc.CaptionOutlineStyle { color: zonda.doc.ColorRgba.from_u8(0u8, 255u8, 0u8, 255u8), width_px: 4.0f32 })
+        let shadowed = bare.clone()
+        shadowed.shadow = .Some(zonda.doc.CaptionShadowStyle { color: zonda.doc.ColorRgba.from_u8(0u8, 255u8, 0u8, 255u8), offset_x: 6.0f32, offset_y: 6.0f32, blur_px: 0.0f32 })
+        let r = drawn_captions([outlined, shadowed])?
+        let green: [u64; 2] = [0u64, 0u64]
+        for k in 0u64..2u64 {
+            let i: u64 = 0u64
+            while i < r[k].rgba8.len() { if r[k].rgba8[i + 1u64] > 200u8 && r[k].rgba8[i] < 60u8 && r[k].rgba8[i + 3u64] > 200u8 { green[k] += 1u64 }; i += 4u64 }
+        }
+        assert green[0] == 0u64
+        assert green[1] > 200u64
+    }
+}
+
+test "a page draws an emoji in colour, as opaque as its layer" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let gpu = OffscreenGpu.new()?
+        let renderer = SceneRenderer.new()
+        let scene = make_adv_text_scene("\u{1f534}", "en", 80.0f32, .None)
+        let full = gpu.render_scene_rgba(mut renderer, "", scene)?
+        let middle = (64u64 * 256u64 + 128u64) * 4u64
+        assert full.pixels[middle] > 180u8 && full.pixels[middle + 1u64] < 90u8
+        if scene.layers[0] is .Text(layer) {
+            let faint = layer.clone()
+            faint.opacity = 0.5f32
+            faint.transform.rotation_deg = 90.0f32
+            scene.layers[0] = EvaluatedLayer.Text(faint)
+        }
+        let half = gpu.render_scene_rgba(mut renderer, "", scene)?
+        // Over black.
+        assert half.pixels[middle] > 60u8 && half.pixels[middle].to_u32() < full.pixels[middle].to_u32() * 9u32 / 10u32
+        renderer.close_text_engine()
+    }
+}

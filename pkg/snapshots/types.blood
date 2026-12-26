@@ -86,6 +86,8 @@ pub struct SnapshotOptions {
     },
     pub max_snapshots: u64 = MAX_SNAPSHOTS,
     pub busy_timeout_ms: i64 = SQLITE_BUSY_TIMEOUT_MS,
+    /// Who makes the snapshot. None: whoever [[SnapshotBy.guess]] says.
+    pub by: Option<SnapshotBy> = .None,
 }
 
 pub fn SnapshotOptions.default() -> SnapshotOptions {
@@ -120,6 +122,29 @@ pub fn SnapshotKind.parse(raw: str) -> SnapshotKind fails { SnapshotError } {
     }
 }
 
+/// Who made a snapshot: somebody at the window, an AI, or Zonda by itself.
+@derive(Copy, std.Eq, std.Show)
+pub enum SnapshotBy { Person, Ai, Zonda }
+
+pub fn SnapshotBy.as_str(by: SnapshotBy) -> str {
+    match by { .Person => "person", .Ai => "ai", .Zonda => "zonda" }
+}
+
+/// None for a word that this version of Zonda does not know.
+pub fn SnapshotBy.parse(raw: str) -> Option<SnapshotBy> {
+    match raw { "person" => .Some(.Person), "ai" => .Some(.Ai), "zonda" => .Some(.Zonda), _ => .None }
+}
+
+/// For snapshots made before Zonda wrote this down: they tell it by their kind and by the labels that
+/// Zonda gave them.
+pub fn SnapshotBy.guess(kind: SnapshotKind, label: str) -> SnapshotBy {
+    if label.starts_with("AI turn ") { return .Ai }
+    match kind {
+        .Named => if label.starts_with("MCP snapshot (rev ") { .Ai } else { .Person }
+        .Auto => .Zonda
+    }
+}
+
 /// Persisted metadata describing one compressed Time Travel Snapshot in `.zonda/history.db`.
 @derive(std.Eq, std.Show)
 pub struct SnapshotMetadata {
@@ -131,9 +156,10 @@ pub struct SnapshotMetadata {
     pub uncompressed_bytes: u64,
     pub compressed_bytes: u64,
     pub payload_sha256: str,
+    pub by: SnapshotBy,
 }
 
-/// Encodes `SnapshotMetadata` to compact JSON with exact Rust field names and order.
+/// Encodes `SnapshotMetadata` to compact JSON with exact Rust field names and order. `by` came later and stands last.
 pub fn SnapshotMetadata.to_json(m: SnapshotMetadata) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
@@ -145,6 +171,7 @@ pub fn SnapshotMetadata.to_json(m: SnapshotMetadata) -> str {
     w.field_u64("uncompressed_bytes", m.uncompressed_bytes)
     w.field_u64("compressed_bytes", m.compressed_bytes)
     w.field_str("payload_sha256", m.payload_sha256)
+    w.field_str("by", m.by.as_str())
     w.end_object()
     w.finish()
 }
@@ -177,6 +204,18 @@ pub struct RestorePlan {
 /// Generates the deterministic default auto-snapshot label for `revision` (matching `store.rs:236`).
 pub fn default_auto_snapshot_label(revision: u64) -> str {
     "Auto checkpoint (rev ${revision})"
+}
+
+priv const BEFORE_RESTORE: str = "Before going back to "
+
+/// The label of the state that is kept before a project goes back to the snapshot called `label`.
+pub fn before_restore_label(label: str) -> str {
+    if label.starts_with(BEFORE_RESTORE) { return "${BEFORE_RESTORE}an earlier version" }
+    let whole = "$BEFORE_RESTORE$label"
+    if whole.len() <= MAX_SNAPSHOT_LABEL_BYTES { return whole }
+    let end = MAX_SNAPSHOT_LABEL_BYTES - "…".len()
+    while end > 0 && (whole.byte(end) & 0xC0) == 0x80 { end -= 1 }
+    "${whole[..end]}…"
 }
 
 /// Generates the deterministic restore transaction label (matching `store.rs:273`).

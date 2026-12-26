@@ -1,0 +1,157 @@
+namespace zonda.chats
+
+priv fn chat_asked(prompts: Vec<str>) -> ChatThread fails { zonda.acp.AcpError } {
+    let t = ChatThread.new("t", "/p", .Mock, .None, "2026-12-24T00:00:00Z")?
+    for p in prompts {
+        t.turns.push(ChatTurn { turn_id: "turn", turn_index: 1, prompt: p.clone(), assistant_text: "", status: .Completed, started_at: "2026-12-24T00:00:00Z" })
+    }
+    t
+}
+
+test "a title is one line, cut between words" {
+    assert title_line("  one\r\n\ttwo\u{2028}three  ") == "one two three"
+    assert title_line("a\u{202e}b\u{0000}c") == "a b c"
+    assert title_line("one two three", 13) == "one two three"
+    assert title_line("one two three", 12) == "one two"
+    assert title_line("one two three", 8) == "one two"
+    assert title_line("one two three", 7) == "one two"
+    assert title_line("one two three", 6) == "one"
+    assert title_line("ñandúes", 4) == "ñand"
+    assert title_line("🎬🎬🎬", 2) == "🎬🎬"
+    assert title_line(" \n\u{200b}\u{3000}") == ""
+    assert title_line("\u{200e}\u{200f}\u{061c}") == ""
+    assert title_line("a\u{1680}b\u{2000}c\u{200a}d\u{202f}e\u{205f}f\u{200f}g") == "a b c d e f g"
+    assert title_line("Ask 👩\u{200d}💻 now") == "Ask 👩\u{200d}💻 now"
+    assert title_line("") == ""
+}
+
+test "a name may be long, but not too long, and has no control characters" {
+    let long = ""
+    for _ in 0..MAX_CHAT_TITLE_CHARS { long.push("é") }
+    assert title_problem(long) is .None
+    assert title_problem(" ${long}\n") is .None
+    assert title_problem("${long}é") is .Some(_)
+    assert title_problem("") is .None
+    for spaces in ["  ", "\u{1680}\u{2000}\u{200a}\u{202f}\u{205f}", "\u{200b}\u{3000}\u{feff}"] { assert title_problem(spaces) is .None }
+    for hidden in ["\u{0000}", " \u{0000}\u{0007} ", "\u{200e}\u{200f}\u{061c}", "\u{202e}", "\u{200d}", " \u{200c} \u{2060}", "\u{fe0f}", "\u{3164}", "\u{e0041}"] { assert title_problem(hidden) is .Some(_) }
+    assert title_problem("👩\u{200d}💻") is .None
+    for bad in ["a\nb", "a\tb", "a\u{0007}b", "a\u{0085}b", "a\u{2029}b", "a\u{2066}b", "a\u{200e}b", "a\u{200f}b", "a\u{061c}b"] { assert title_problem(bad) is .Some(_) }
+}
+
+test "a person's name is shown before the agent's title, and that before the first words" {
+    let t = chat_asked([" \n", "Make a reel", "And a poster"])?
+    assert t.shown_title() == (.Some("Make a reel"), .Some(.Prompt))
+    assert t.summary().title_source == .Some(.Prompt)
+    t.name_by_agent("Reel")
+    assert t.shown_title() == (.Some("Reel"), .Some(.Agent))
+    t.name_by_user("Mine")
+    t.name_by_agent("Better reel")
+    assert (t.title.clone(), t.title_source) == (.Some("Mine"), .Some(.User))
+    t.name_by_user("")
+    assert (t.title.clone(), t.title_source) == (.Some("Better reel"), .Some(.Agent))
+    t.name_by_agent("")
+    assert (t.title.clone(), t.title_source) == (.Some("Make a reel"), .Some(.Prompt))
+    // The first words stay when the request is gone.
+    t.turns.clear()
+    t.settle_title()
+    assert t.title == .Some("Make a reel")
+}
+
+test "a chat without a request or a name has no title" {
+    let t = chat_asked([])?
+    t.name_by_user("")
+    assert (t.title.clone(), t.title_source) == (.None, .None)
+    assert !std.json.encode(t).contains("title_source")
+    assert !std.json.encode(t.summary()).contains("title_source")
+    t.name_by_agent("Early")
+    assert t.title_source == .Some(.Agent)
+}
+
+test "an old title stays a person's when the agent sends one" {
+    let t = chat_asked(["Make a reel"])?
+    t.title = .Some("Old name")
+    assert t.shown_title() == (.Some("Old name"), .Some(.User))
+    t.name_by_agent("Reel")
+    assert (t.title.clone(), t.title_source) == (.Some("Old name"), .Some(.User))
+}
+
+test "a chat that goes back keeps the names given since, and not a request it does not have" {
+    let before = chat_asked([])?
+    let now = chat_asked(["Make a reel"])?
+    now.settle_title()
+    let back = before.clone()
+    back.keep_names_of(now)
+    assert back.title is .None && back.prompt_title is .None
+    now.name_by_agent("Reel")
+    now.name_by_user("Mine")
+    back.keep_names_of(now)
+    assert back.title == .Some("Mine") && back.agent_title == .Some("Reel")
+}
+
+test "titles are saved and read back" {
+    let t = chat_asked(["Make a reel"])?
+    t.name_by_agent("Reel")
+    t.name_by_user("Mine")
+    assert std.json.decode<ChatThread>(std.json.encode(t))? == t
+    let body = chat_rename_request_body("/p", "t", "Say \"hi\"")
+    assert body == "{\"project_dir\":\"/p\",\"thread_id\":\"t\",\"title\":\"Say \\\"hi\\\"\"}"
+    let answer = ChatRenameResponse { project_dir: "/p", thread: t.summary() }
+    assert decode_chat_rename_response(std.json.encode(answer))? == answer
+}
+
+test "titles from a file are cleaned, cut and skipped when blank" {
+    let long = ""
+    for _ in 0..200u64 { long.push("w") }
+    let t = chat_asked(["Make a reel"])?
+    t.title = .Some(long.clone())
+    let (typed, source) = t.shown_title()
+    assert (typed ?? "").len() == MAX_CHAT_TITLE_CHARS && source == .Some(.User)
+    t.title = .Some("\u{202e}\n")
+    t.title_source = .Some(.User)
+    t.agent_title = .Some("Agent\nsays\u{2066}")
+    assert t.shown_title() == (.Some("Agent says"), .Some(.Agent))
+    t.agent_title = .Some(long.clone())
+    let (sent, _) = t.shown_title()
+    assert (sent ?? "").len() == MAX_CHAT_TITLE_CHARS
+    t.agent_title = .Some("  ")
+    t.prompt_title = .Some(long.clone())
+    let (words, _) = t.shown_title()
+    assert (words ?? "").len() == 60
+    t.agent_title = .Some("\u{200d}")
+    t.prompt_title = .Some("\u{2060}\n")
+    assert t.shown_title() == (.Some("Make a reel"), .Some(.Prompt))
+}
+
+test "a title marked as the agent's counts as sent, until the agent takes it back" {
+    let t = chat_asked(["Make a reel"])?
+    t.title = .Some("Reel")
+    t.title_source = .Some(.Agent)
+    assert t.shown_title() == (.Some("Reel"), .Some(.Agent))
+    let taken = t.clone()
+    t.name_by_user("Mine")
+    t.name_by_user("")
+    assert t.shown_title() == (.Some("Reel"), .Some(.Agent))
+    taken.name_by_agent("")
+    assert taken.shown_title() == (.Some("Make a reel"), .Some(.Prompt))
+}
+
+test "the first words are from the first request that says anything, while it is there" {
+    assert chat_asked([])?.first_request() is .None
+    let t = chat_asked(["\u{200d}\n", "Make a reel", "And a poster"])?
+    assert t.first_request() == .Some(1)
+    t.settle_title()
+    t.turns[1].prompt = "Make a film"
+    t.turns.remove(0)?
+    assert t.first_request() == .Some(0)
+    // Its text was given up. The next request is not the first.
+    t.turns[0].prompt = ""
+    assert t.first_request() is .None
+    assert t.shown_title() == (.Some("Make a reel"), .Some(.Prompt))
+    // A first request of nothing but files never had words.
+    t.turns[0].attachments.push(ChatAttachmentRecord { name: "a.png", mime_type: "image/png", size_bytes: 1, source_kind: .LocalFile, block_kind: .Image })
+    assert t.first_request() == .Some(1)
+    let light = t.without_turns()
+    assert light.turns.is_empty()
+    light.turns = t.turns.clone()
+    assert light == t
+}

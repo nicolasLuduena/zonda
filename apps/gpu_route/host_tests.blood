@@ -8,24 +8,50 @@ fn run_tool(argv: [str]) -> std.sys.Output needs { std.sys.Process } fails { std
     std.sys.Process.run_status(cmd)?
 }
 
+/// Builds a C test together with the window host. `host_test.c` includes `shell_linux.c` itself.
+fn build_host_test(source: str, more: [str], bin: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let host = "vendor/blood/pkg/ui/linux"
+    let flags = run_tool(["pkg-config", "--cflags", "--libs", "freetype2", "harfbuzz", "fontconfig", "wayland-client", "xkbcommon", "xcb", "xcb-randr"])?
+    let argv: Vec<str> = ["clang", "-std=c23", "-O1", "-I${host}", "-I${host}/third_party", "-I${host}/../mac", source.clone()]
+    for f in more { argv.push("${host}/${f}") }
+    for f in ["wgpu_linux.c", "text_linux.c", "a11y_linux.c", "protocols_linux.c", "third_party/lib/libwgpu_native.a"] { argv.push("${host}/${f}") }
+    for f in std.text.split_whitespace(flags.stdout) { argv.push(f.clone()) }
+    for f in ["-lm", "-o", bin.clone()] { argv.push(f.clone()) }
+    let built = run_tool(argv.view_of())?
+    assert built.stderr == ""
+}
+
 test "the window host survives bad images, a lost GPU and a window nobody sees (host_test.c)" {
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         let dir = std.r#test.TempDir.with_prefix("gpu_route_host")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let bin = dir.join("host_test")?
-        let host = "vendor/blood/pkg/ui/linux"
-        let flags = run_tool(["pkg-config", "--cflags", "--libs", "freetype2", "harfbuzz", "fontconfig", "wayland-client", "xkbcommon", "xcb", "xcb-randr"])?
-        let argv: Vec<str> = ["clang", "-std=c23", "-O1", "-I${host}", "-I${host}/third_party", "-I${host}/../mac", "apps/gpu_route/host_test.c"]
-        for f in ["wgpu_linux.c", "text_linux.c", "a11y_linux.c", "protocols_linux.c", "third_party/lib/libwgpu_native.a"] { argv.push("${host}/${f}") }
-        for f in std.text.split_whitespace(flags.stdout) { argv.push(f.clone()) }
-        for f in ["-lm", "-o", bin.clone()] { argv.push(f.clone()) }
-        let built = run_tool(argv.view_of())?
-        assert built.stderr == ""
+        build_host_test("apps/gpu_route/host_test.c", [], bin)?
         let ran = run_tool([bin])?
         // It prints a line for each case. The failing ones are shown.
         let failed: Vec<str> = []
         for l in ran.stderr.lines() { if l.starts_with("FAILED") || l.starts_with("    line") { failed.push(l.clone()) } }
         assert failed == []
+        assert ran.status is std.sys.Exit.Code { code: 0 }
+    }
+}
+
+test "emojis are pictures in colour, one for each sequence, and symbols stay letters (emoji_test.c)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("emoji_host")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bin = dir.join("emoji_test")?
+        build_host_test("apps/gpu_route/emoji_test.c", ["shell_linux.c"], bin)?
+        // Needs a colour emoji font on the computer.
+        let all = run_tool([bin.clone()])?
+        assert all.stderr == ""
+        assert all.status is std.sys.Exit.Code { code: 0 }
+        // A computer without one: only the window's own letters.
+        let fonts = dir.join("fonts.conf")?
+        let own = std.path.join(std.sys.Env.var("PWD") ?? ".", "apps/kit/fonts")
+        std.sys.write_text(fonts, "<?xml version=\"1.0\"?><fontconfig><dir>${own}</dir><cachedir>${dir.join("cache")?}</cachedir></fontconfig>")?
+        let ran = run_tool(["env", "FONTCONFIG_FILE=${fonts}", bin, "--no-emoji-font"])?
+        assert ran.stderr == ""
         assert ran.status is std.sys.Exit.Code { code: 0 }
     }
 }

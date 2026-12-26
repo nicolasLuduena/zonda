@@ -27,6 +27,8 @@ The tests in `pkg/acp/acceptance_client_tests.blood` that start the mock agent (
 
 Commit new files before timing a build: uncommitted ones make checks several times slower.
 
+The first build in a new checkout takes over the build store of the checkout with the nearest commit, in about a second (`tools/warm-store`), where the file system can share blocks. It leaves a store that is in use, changed in the last seconds, or that others can write to; with none left, the build starts from nothing. To start from nothing yourself, make an empty `.blood` folder first.
+
 ## Sharing the machine
 
 - **Heavy commands run one at a time**: whole-package test runs over about 1,000 tests and full app release builds (up to 10 GB each, whatever `BLOOD_JOBS` says). Prefix them with `tools/heavy` (from `.`; `../tools/heavy` from `pkg/`), which locks a single fixed path (`/run/user/<uid>/zonda-heavy.lock`, falling back to `/tmp/zonda-heavy-<uid>.lock`) regardless of `ZONDA_BLOOD_CACHE` or `XDG_RUNTIME_DIR`.

@@ -1,0 +1,353 @@
+/// What stands around the message box: the questions of an AI, the skills, the words being written, and the names.
+namespace zonda_ui.panels.chat
+
+priv const SMALL: (f32, f32) = (860.0, 560.0)
+priv const LONG_WORDS: str = "Yes, and do not ask again for changes to any picture, caption or video inside of the folder with the spring campaign"
+
+/// One answer of each kind, as an AI with many words offers them.
+priv fn four_answers() -> zonda.acp.PermissionRequest {
+    zonda.acp.PermissionRequest {
+        request_id: "perm-1", tool_call_id: "tc-1", title: .Some("Write launch.png"), kind: .Some("edit")
+        options: [
+            zonda.acp.PermissionOption { option_id: "yes", name: "Yes", kind: .AllowOnce }
+            zonda.acp.PermissionOption { option_id: "yes-always", name: LONG_WORDS, kind: .AllowAlways }
+            zonda.acp.PermissionOption { option_id: "no", name: "No", kind: .RejectOnce }
+            zonda.acp.PermissionOption { option_id: "no-always", name: "Always reject", kind: .RejectAlways }
+        ]
+    }
+}
+
+priv fn asked_in(locale: str, size: (f32, f32)) -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails { zonda.i18n.Error, zonda.doc.DocError } {
+    let s = make_stage_of(locale, size.0, size.1)?
+    let thread = make_thread("chat-aaa", [make_turn("turn-1", 1u64, "Make a poster", "", .Running)])
+    thread.title = .Some("Poster for spring")
+    s.app.panels.chat.pane.set_threads([titled("chat-aaa", .Some("Poster for spring"), "2026-12-10T10:00:00Z", 1), titled("chat-bbb", .Some("Warmer colors"), "2026-12-10T10:00:00Z", 1)])
+    s.app.panels.chat.pane.select_loaded_thread(move thread)
+    assert s.app.panels.chat.pane.push_permission_request("chat-aaa", "turn-1", four_answers())
+    redrawn(mut s)
+    s
+}
+
+test "every answer to an AI can be read in full, and one that holds for later never looks like one that holds once" {
+    for locale in ["en", "es"] {
+        for size in [SMALL, (1440.0f32, 900.0f32)] {
+            let s = asked_in(locale, size)?
+            let t = s.tree()
+            assert t.warnings == []
+            let box = s.get("chat-permission-question")?.rect
+            let below: f64 = 0.0
+            for i in 0u64..4 {
+                let one = s.get("chat-permission-option-$i")?
+                assert one.rect[0] >= box[0] && one.rect[0] + one.rect[2] <= box[0] + box[2] + 0.5
+                // They stand one below the other or beside each other, never over each other.
+                assert one.rect[1] >= below - 30.0
+                below = one.rect[1] + one.rect[3]
+            }
+            let says = s.app.desk
+            for (i, key) in [(0u64, "chat-permission-allow-once"), (2u64, "chat-permission-reject-once")] {
+                assert (one_of(s.get("chat-permission-option-$i")?)) == says.say(key) && !has(mut s, "chat-permission-option-$i-more")
+            }
+            // What the AI means by always is on the button, in as many lines as it takes.
+            let more = s.get("chat-permission-option-1-more")?
+            assert more.text is .Some(words) && LONG_WORDS.starts_with(words.replace("…", "")) && more.rect[3] > 40.0
+            // An AI that says no more than that is said for.
+            assert s.get("chat-permission-option-3-more")?.text == .Some(says.say("chat-permission-reject-always-tooltip"))
+            // The message box is still there.
+            assert s.get("chat-composer-bar")?.rect[1] + s.get("chat-composer-bar")?.rect[3] <= size.1.to_f64()
+        }
+    }
+}
+
+test "a question that has just appeared takes no press and no keyboard for half a second" {
+    let s = three()?
+    s.app.desk.headless = false
+    tap(mut s, "chat-composer-input")?
+    assert s.app.panels.chat.pane.push_permission_request("chat-aaa", "turn-1", four_answers())
+    let _ = told(mut s, .EventsMissed)
+    assert s.app.panels.chat.pane.has_pending_permissions()
+    s.app.errands.clear()
+    tap(mut s, "chat-permission-option-0")?
+    tap(mut s, "chat-permission-option-1")?
+    assert has(mut s, "chat-permission-prompt") && s.get("chat-permission-option-0")?.disabled && body_for(s, "/v1/chats/permission") is .None
+    // It is on screen since the first of these.
+    assert !s.app.panels.chat.mind_question(1_000_000_000) && !s.app.panels.chat.mind_question(1_400_000_000) && s.app.panels.chat.mind_question(1_500_000_000)
+    redrawn(mut s)
+    assert !s.get("chat-permission-option-0")?.disabled && !s.get("chat-permission-option-0")?.focused
+    tap(mut s, "chat-permission-option-0")?
+    assert body_for(s, "/v1/chats/permission") is .Some(body) && body.contains("\"yes\"")
+}
+
+test "a question names the AI that asks, and its conversation when that is not on screen" {
+    let s = asked_in("en", (1440.0, 900.0))?
+    // The AI in use is another by now than the one whose request this is.
+    s.app.panels.chat.pane.threads_val = [one.clone() for one in s.app.panels.chat.pane.threads_val]
+    for one in mut s.app.panels.chat.pane.threads_val { one.profile = .ClaudeCode }
+    s.app.panels.chat.pane.set_selected_profile(.Codex)
+    redrawn(mut s)
+    let claude = s.app.desk.say(profile_label_key(.ClaudeCode))
+    assert s.get("chat-permission-prompt")?.label == .Some("Allow $claude to do this?")
+    tap(mut s, "chat-name-btn")?
+    assert s.get("chat-permission-prompt")?.label == .Some("Allow $claude to do this in “Poster for spring”?")
+    s.app.panels.chat.pane.select_loaded_thread(make_thread("chat-bbb", []))
+    redrawn(mut s)
+    assert collect_texts(s.tree()).contains("$claude is waiting for your answer in “Poster for spring”.")
+}
+
+// ---- Skills
+
+test "the skills leave the top bar in sight, and all of their switches" {
+    for size in [SMALL, (1440.0f32, 900.0f32)] {
+        let s = make_stage_of("en", size.0, size.1)?
+        with_skills(mut s)
+        let many: Vec<zonda_ui.panels.skills.SkillItem> = []
+        for i in 0u64..14 { let one = s.app.panels.skills.model.skills[0].clone(); one.id = "skill-$i"; many.push(move one) }
+        s.app.panels.skills.model.skills = move many
+        // A long message pushes the button's line up no further than the box grows.
+        s.app.panels.chat.set_draft("line\n".repeat(30))
+        redrawn(mut s)
+        tap(mut s, "btn-composer-skills")?
+        let pop = s.get("skills-popover")?.rect
+        assert pop[1] >= zonda_ui.TOP_BAR_H.to_f64() && s.tree().warnings == []
+        for key in ["btn-reload-skills", "btn-skills-scope-global"] {
+            let one = s.get(key)?.rect
+            assert one[1] >= pop[1] && one[1] + one[3] <= pop[1] + pop[3]
+        }
+    }
+}
+
+test "a skill that is off can't be picked and says so, and one that is switched off leaves the message" {
+    let s = three()?
+    with_skills(mut s)
+    tap(mut s, "btn-composer-skills")?
+    let off = s.get("skill-pick-repurposer")?
+    assert off.disabled && !off.focusable && off.help is .Some(tip) && tip.contains("This skill is off")
+    assert collect_texts(s.tree()).contains("Off · Yours")
+    tap(mut s, "skill-pick-repurposer")?
+    assert s.app.panels.chat.picked_skill is .None && has(mut s, "skills-popover")
+    strike(mut s, "Escape")?
+    s.play("[{\"type\": \"key\", \"name\": \"k\", \"ctrl\": true}, {\"t\": 0.1, \"type\": \"type\", \"text\": \"Repurposer\", \"every\": 0.01}]")?
+    assert collect_texts(s.tree()).contains("This skill is off")
+    strike(mut s, "Enter")?
+    assert s.app.panels.chat.picked_skill is .None
+
+    s.app.panels.chat.picked_skill = .Some(PickedSkill { id: "hook-writer", name: "Hook Writer" })
+    for one in mut s.app.panels.skills.model.skills { one.enabled = false }
+    s.app.settle()
+    assert s.app.panels.chat.picked_skill is .None
+}
+
+test "without a project no skill is picked, and another project doesn't get the one of this" {
+    let shell = zonda_ui.Shell.new(zonda_ui.LaunchConfig { locale: .Some("en"), layout: .Some(.ChatFirst) }, true)?
+    let empty: probe.Stage<zonda_ui.Shell, zonda_ui.Msg> = probe.Stage.open(move shell, zonda_ui.WINDOW_W, zonda_ui.WINDOW_H)
+    empty.app.desk.status = .Connected { pid: 1u32, port: 2u16 }
+    with_skills(mut empty)
+    empty.app.show_section(.Skills)
+    redrawn(mut empty)
+    tap(mut empty, "skill-pick-hook-writer")?
+    assert empty.app.panels.chat.picked_skill is .None && has(mut empty, "skills-popover")
+
+    let s = three()?
+    s.app.panels.chat.waiting.here = .Some(TEST_PROJECT_DIR)
+    s.app.panels.chat.picked_skill = .Some(PickedSkill { id: "hook-writer", name: "Hook Writer" })
+    let mine: Option<zonda_ui.Mirror> = if s.app.desk.mirror is .Some(m) { .Some(m.clone()) } else { .None }
+    if s.app.desk.mirror is .Some(m) { s.app.desk.mirror = .Some(zonda_ui.Mirror { project_dir: "/projects/other", ..m.clone() }) }
+    let _ = told(mut s, .ProjectChanged)
+    assert s.app.panels.chat.picked_skill is .None
+    // It is there again with its own project.
+    s.app.desk.mirror = move mine
+    let _ = told(mut s, .ProjectChanged)
+    assert s.app.panels.chat.picked_skill is .Some(one) && one.id == "hook-writer"
+}
+
+test "a skill alone can be sent" {
+    let s = three()?
+    s.app.panels.chat.picked_skill = .Some(PickedSkill { id: "hook-writer", name: "Hook Writer" })
+    redrawn(mut s)
+    s.app.errands.clear()
+    tap(mut s, "chat-send-btn")?
+    assert body_for(s, "/v1/chats/prompt") is .Some(body) && body.contains("\"Hook Writer\"")
+}
+
+// ---- Writing
+
+test "what an input method composes shows in the box, and Enter takes it instead of sending" {
+    let s = three()?
+    tap(mut s, "chat-composer-input")?
+    write_in(mut s, "Hola ")?
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+    s.app.on(zonda_ui.from_chat(.Box { act: .Compose { text: "ni", caret: 2 }, seen: 0.0 }), mut cmds)
+    redrawn(mut s)
+    assert s.tree().elements.any(|one| one.text == .Some("Hola ni")) && s.app.panels.chat.composer_input == "Hola "
+    s.app.errands.clear()
+    strike(mut s, "Enter")?
+    assert body_for(s, "/v1/chats/prompt") is .None && s.app.panels.chat.composer_input == "Hola "
+    s.app.on(zonda_ui.from_chat(.Box { act: .Insert("你"), seen: 0.0 }), mut cmds)
+    redrawn(mut s)
+    strike(mut s, "Enter")?
+    assert body_for(s, "/v1/chats/prompt") is .Some(body) && body.contains("Hola 你")
+}
+
+test "a question from the command bar leaves what is being written alone, and is sent when the AI is free" {
+    let s = three()?
+    tap(mut s, "chat-composer-input")?
+    write_in(mut s, "Half a sentence")?
+    for _ in 0u64..4 { strike(mut s, "Left")? }
+    let at = s.app.panels.chat.box.selection
+    s.app.panels.chat.pane.begin_optimistic_turn("chat-aaa", "turn-2", 2, "Something", "")
+    s.app.desk.ai.is_ready = true
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+    s.app.on(zonda_ui.from_chat(.AskFor { text: "Make a banner", project_dir: .None }), mut cmds)
+    redrawn(mut s)
+    let chat = s.app.panels.chat
+    assert chat.composer_input == "Half a sentence" && chat.box.selection == at && chat.has_waiting(s.app.desk)
+
+    // Where it can't wait it goes after the draft, as one step to undo, and the caret stays.
+    write_draft(mut s.app.panels.chat, "Make a poster")
+    assert s.app.panels.chat.composer_input == "Half a sentence Make a poster" && s.app.panels.chat.box.selection == at
+    redrawn(mut s)
+    strike(mut s, "z", ", \"ctrl\": true")?
+    assert s.app.panels.chat.composer_input == "Half a sentence"
+    strike(mut s, "z", ", \"ctrl\": true")?
+    assert s.app.panels.chat.composer_input != "Half a sentence"
+}
+
+test "what the window was started with stands in the box from the first frame on" {
+    let launch = zonda_ui.LaunchConfig { locale: .Some("en"), chat_prompt: .Some("Make a poster") }
+    let s = State {}
+    let desk = zonda_ui.Desk.new(launch, true)?
+    s.apply_launch(desk)
+    assert s.box.text() == s.composer_input
+}
+
+test "the controls under the box stand on one line where there is room, and on two at most" {
+    for locale in ["en", "es"] {
+        for (size, most) in [((1440.0f32, 900.0f32), 1u64), (SMALL, 2u64)] {
+            for skill in ["", "A skill with quite a long name for such a button"] {
+                let s = make_stage_of(locale, size.0, size.1)?
+                s.app.panels.chat.pane.select_loaded_thread(make_thread("chat-aaa", []))
+                // In a pane that somebody has made wider.
+                if most == 1 { let _ = s.app.desk.layout.set_right_width(640.0) }
+                if skill != "" { s.app.panels.chat.picked_skill = .Some(PickedSkill { id: "a", name: skill.clone() }) }
+                redrawn(mut s)
+                assert s.tree().warnings == []
+                let tops: Vec<i64> = []
+                for key in ["btn-composer-ai", if skill == "" { "btn-composer-skills" } else { "chat-picked-skill" }, "chat-attach-btn", "chat-mode-picker-btn"] {
+                    let y = s.get(key)?.rect[1].round().to_i64()
+                    if !tops.contains(y) { tops.push(y) }
+                }
+                assert tops.len() <= if skill == "" { most } else { 2 }
+            }
+        }
+    }
+}
+
+// ---- Names and Escape
+
+test "Escape gives a new name up before anything else, and closes one thing at a time" {
+    let s = three()?
+    s.app.desk.over_canvas = .Some(.Compare)
+    point(mut s, "chat-name-btn")?
+    tap(mut s, "chat-rename-btn")?
+    write_in(mut s, "Other")?
+    strike(mut s, "Escape")?
+    assert s.app.panels.chat.naming is .None && s.app.desk.over_canvas == .Some(.Compare) && !s.app.desk.typing
+    assert s.get("chat-name-btn")?.label == .Some("Poster for spring")
+    // Also when the field has lost the keyboard.
+    s.app.panels.chat.naming = .Some(Naming { thread_id: "chat-aaa", in_list: false, text: "Other" })
+    redrawn(mut s)
+    strike(mut s, "Escape")?
+    assert s.app.panels.chat.naming is .None && s.app.desk.over_canvas == .Some(.Compare)
+
+    // A popover first, then the list that lies under it.
+    tap(mut s, "chat-name-btn")?
+    tap(mut s, "chat-attach-btn")?
+    strike(mut s, "Escape")?
+    assert !has(mut s, "chat-attach-popover") && has(mut s, "chat-list") && s.app.desk.over_canvas == .Some(.Compare)
+    strike(mut s, "Escape")?
+    assert !has(mut s, "chat-list") && s.app.desk.over_canvas == .Some(.Compare)
+}
+
+test "a name that can't be is refused in the person's language, and stays to be put right" {
+    let s = make_stage("es")?
+    let open = make_thread("chat-aaa", [make_turn("turn-1", 1u64, "Make a poster", "Done.", .Completed)])
+    open.title = .Some("Cartel")
+    s.app.panels.chat.pane.select_loaded_thread(move open)
+    redrawn(mut s)
+    tap(mut s, "chat-rename-btn")?
+    let long = "largo ".repeat(30)
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+    s.app.on(zonda_ui.from_chat(.RenameInput(long.clone())), mut cmds)
+    redrawn(mut s)
+    s.app.errands.clear()
+    strike(mut s, "Enter")?
+    assert body_for(s, "/v1/chats/rename") is .None && s.app.panels.chat.naming is .Some(n) && n.text == long
+    assert has(mut s, "chat-error-banner") && collect_texts(s.tree()).contains("Es demasiado largo.") && !collect_texts(s.tree()).contains("title")
+    // Clicking away leaves it there too, and the shortcuts work.
+    tap(mut s, "chat-turn-0")?
+    look(mut s)
+    assert s.app.panels.chat.naming is .Some(_) && !s.app.desk.typing
+}
+
+// ---- Going back
+
+test "who goes back is told that later changes are undone and how to get them back, until something else changes" {
+    let s = make_stage("en")?
+    s.app.panels.chat.pane.select_loaded_thread(make_thread("chat-aaa", [changed("turn-1", 1, 1, 2), changed("turn-2", 2, 2, 3)]))
+    look(mut s)
+    tap(mut s, "chat-turn-after-btn-0")?
+    assert !has(mut s, "chat-turn-went-back-0")
+    if s.app.desk.mirror is .Some(m) { s.app.desk.mirror = .Some(zonda_ui.Mirror { revision: m.revision + 1, ..m.clone() }) }
+    let _ = told(mut s, .Answer { tag: TAG_AFTER_TURN, result: .Ok("{}") })
+    assert s.get("chat-turn-went-back-0")?.text is .Some(says) && says.contains("Ctrl+Z") && !has(mut s, "chat-turn-went-back-1")
+    if s.app.desk.mirror is .Some(m) { s.app.desk.mirror = .Some(zonda_ui.Mirror { revision: m.revision + 1, ..m.clone() }) }
+    let _ = told(mut s, .EventsMissed)
+    assert !has(mut s, "chat-turn-went-back-0")
+}
+
+priv fn one_of(one: probe.Element) -> str { if one.label is .Some(words) { words.clone() } else { "${one.text ?? ""}" } }
+
+test "what an AI says about its failure stands without its protocol's words" {
+    let s = make_stage_of("en", 1440.0, 900.0)?
+    let turn = make_turn("turn-1", 1u64, "Make a poster", "", .Failed)
+    turn.error = .Some("ACP JSON-RPC error (-32001): You've reached your limit (until 5:00): wait")
+    s.app.panels.chat.pane.select_loaded_thread(make_thread("chat-aaa", [move turn]))
+    redrawn(mut s)
+    assert one_of(s.get("chat-turn-error-0")?) == "You've reached your limit (until 5:00): wait"
+}
+
+test "what went wrong in a turn is said once, in the turn" {
+    let s = make_stage_of("en", 1440.0, 900.0)?
+    let turn = make_turn("turn-1", 1u64, "Make a poster", "", .Failed)
+    turn.error = .Some("The poster is locked")
+    s.app.panels.chat.pane.select_loaded_thread(make_thread("chat-aaa", [move turn]))
+    s.app.panels.chat.pane.set_chat_error(.Some("The poster is locked"))
+    redrawn(mut s)
+    assert has(mut s, "chat-turn-error-0") && !has(mut s, "chat-error-banner")
+    // Anything else still has its own place.
+    s.app.panels.chat.pane.set_chat_error(.Some("Zonda can't be reached"))
+    redrawn(mut s)
+    assert has(mut s, "chat-error-banner")
+}
+
+test "a skill that was only picked is not kept as if somebody had written its name" {
+    let s = make_stage_of("en", 1440.0, 900.0)?
+    s.app.panels.chat.waiting.here = .Some("/p")
+    s.app.panels.chat.picked_skill = .Some(PickedSkill { id: "a", name: "Hook Writer" })
+    assert s.app.panels.chat.not_sent().is_empty()
+    s.app.panels.chat.set_draft("for the cake")
+    assert s.app.panels.chat.not_sent()[0].text == "Hook Writer: for the cake"
+}
+
+test "a question of the AI leaves the whole message box, and a part of the list, in a small window" {
+    for locale in ["en", "es"] {
+        for is_list in [false, true] {
+            let s = asked_in(locale, SMALL)?
+            s.app.panels.chat.set_draft("One\nTwo\nThree\nFour\nFive\nSix\nSeven\nEight")
+            s.app.panels.chat.list_open = is_list
+            redrawn(mut s)
+            let box = s.get("chat-composer-bar")?.rect
+            assert box[1] + box[3] <= SMALL.1.to_f64() - 20.0
+            if is_list { assert s.get("chat-permission-prompt")?.rect[1] - s.get("chat-list")?.rect[1] >= 80.0 }
+        }
+    }
+}

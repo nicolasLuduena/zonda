@@ -1,0 +1,140 @@
+/// Changing what a chat is called. The rules are in `zonda.chats` (`titles.blood`).
+///
+/// A title may change while a turn runs, so it is read and written with the chat's file in hand,
+/// like the turn itself, and every save of a turn starts from what the file says by then. A new
+/// title leaves `updated_at` alone: it does not make an old chat the latest one.
+namespace zondad
+
+enum TitleChange {
+    /// A person's name for the chat, or an empty one to take it away.
+    Person { name: str },
+    /// What the agent calls it, or an empty title to take that back.
+    Agent { title: str },
+}
+
+/// Changes the title in the chat's file and tells everyone when another one is shown now. Answers
+/// the chat's entry in the list.
+fn ChatDesk.retitle(d: ChatDesk, project: str, thread: str, change: TitleChange) -> zonda.chats.ChatThreadSummary needs { std.sys.Clock, std.sys.Fs } fails { zonda.acp.AcpError } {
+    let _ = zonda.chats.validate_thread_id(thread)?
+    let store = zonda.chats.ChatStore.new(project)?
+    d.hold_file(project, thread)
+    defer { d.let_go(project, thread) }
+    let going = d.chats.with { mut c => c.deleting.contains(project) }
+    if going { fail being_deleted(project) }
+    let saved = store.load_thread(thread)?
+    let secrets = d.hidden_in(project, thread)
+    let clean = d.clean_chat(project, saved)
+    let before = clean.summary()
+    match change {
+        .Person { name } => clean.name_by_user(clean_title(name, zonda.chats.MAX_CHAT_TITLE_CHARS, secrets)),
+        .Agent { title } => clean.name_by_agent(clean_title(title, zonda.chats.MAX_CHAT_TITLE_CHARS, secrets)),
+    }
+    if clean != saved { let _ = store.save_thread(clean)? }
+    let entry = clean.summary()
+    if entry.title != before.title || entry.title_source != before.title_source { d.show_title(project, entry) }
+    entry
+}
+
+/// How much of a text [[clean_title]] reads at first. Each time that is not enough it reads as much again.
+const TITLE_TEXT_BYTES: u64 = 4096
+
+/// `text` as a title of at most `max` characters. Whole secrets are taken out first and only then is
+/// it cut, so there is never a part of one at the end. It reads no more of a long text than it needs.
+fn clean_title(text: str, max: u64, secrets: Vec<str>) -> str {
+    if secrets.is_empty() { return zonda.chats.title_line(text, max) }
+    let scrubber = zonda.redact.StreamScrubber.new(secrets)
+    let in_line = secrets_in_a_line(secrets)
+    let clean = ""
+    let read: u64 = 0
+    loop {
+        let end = text.floor_char_boundary(std.num.min<u64>(text.len(), std.num.max<u64>(TITLE_TEXT_BYTES, read * 2)))
+        // Holds back what may be the beginning of a secret.
+        clean.push(scrubber.push("${text[read..end]}"))
+        read = end
+        let is_all = read == text.len()
+        if is_all { clean.push(scrubber.finish()) }
+        // Some secrets are only there once line breaks and other gaps have become spaces.
+        let line_scrubber = zonda.redact.StreamScrubber.new(in_line)
+        let line = line_scrubber.push(zonda.chats.title_line(clean, clean.len() + 1))
+        if is_all { line.push(line_scrubber.finish()) }
+        // With two more characters it is known where to cut.
+        if is_all || has_chars(line, max + 2) { return zonda.chats.title_line(line, max) }
+    }
+}
+
+/// `secrets`, and those with gaps in them also as a title has them. One that is so short that way
+/// that secrets of that length are not looked for stays out.
+fn secrets_in_a_line(secrets: Vec<str>) -> Vec<str> {
+    let all = secrets.clone()
+    for secret in secrets {
+        let line = zonda.chats.title_line(secret, secret.len() + 1)
+        if line != secret && secret.trim() == secret && line.len() >= zonda.redact.MIN_SCRUBBED_SECRET_BYTES { all.push(line) }
+    }
+    all
+}
+
+fn has_chars(text: str, count: u64) -> bool {
+    let n: u64 = 0
+    for _ in text.chars() { n += 1; if n == count { return true } }
+    false
+}
+
+/// Takes `secrets` out of a chat's titles, and makes its first words anew from the first request of
+/// `from`, which is the same chat with its turns. Words that were cut before a secret was known are
+/// then right again.
+///
+/// This cannot be done for a name, for the agent's title, or for the first words when the request is
+/// gone. If one of those was cut in the middle of a secret before the secret was known, what is left
+/// of the secret stays: nothing tells it from an ordinary word.
+fn clean_titles(mut chat: zonda.chats.ChatThread, from: zonda.chats.ChatThread, secrets: Vec<str>) {
+    chat.title = clean_saved_title(chat.title, secrets)
+    chat.agent_title = clean_saved_title(chat.agent_title, secrets)
+    chat.prompt_title = match from.first_request() {
+        .Some(i) => .Some(clean_title(from.turns[i].prompt, zonda.chats.FIRST_WORDS_CHARS, secrets)),
+        .None => clean_saved_title(chat.prompt_title, secrets),
+    }
+    chat.settle_title()
+}
+
+fn clean_saved_title(title: Option<str>, secrets: Vec<str>) -> Option<str> {
+    let .Some(text) = title else { return .None }
+    .Some(clean_title(text, zonda.chats.MAX_CHAT_TITLE_CHARS, secrets))
+}
+
+/// A chat's entry in the list, without `secrets`.
+fn clean_entry(chat: zonda.chats.ChatThread, secrets: Vec<str>) -> zonda.chats.ChatThreadSummary {
+    let light = chat.without_turns()
+    clean_titles(mut light, chat, with_names(secrets, saved_names(chat)))
+    let entry = light.summary()
+    entry.turn_count = chat.turns.len()
+    entry
+}
+
+/// Tells everyone what a chat is called now.
+fn ChatDesk.show_title(d: ChatDesk, project: str, entry: zonda.chats.ChatThreadSummary) {
+    d.show(project, "{\"type\":\"chat_title_updated\",\"project_dir\":${quoted(project)},\"thread_id\":${quoted(entry.id)},\"title\":${std.json.encode(entry.title)},\"title_source\":${std.json.encode(entry.title_source)}}")
+}
+
+/// Gives the chat the title its agent has sent, if it has. Answers whether it had.
+fn ChatDesk.take_agent_title(d: ChatDesk, key: RoomKey, mut agent: zonda.acp.AcpSession) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let .Some(title) = agent.take_sent_title() else { return false }
+    if (try d.retitle(key.project, key.thread, .Agent { title })) is .Err(e) {
+        std.sys.Stdio.eprintln("zondad error: failed to save the title of thread `${key.thread}`: ${scrub_acp_error_secrets(e, d.secrets()).message()}")
+    }
+    true
+}
+
+/// Looks whether an agent that has no turn has sent a title. Answers whether there is one. One that
+/// has gone leaves the slot and the room, and its token is worth nothing any more.
+fn ChatDesk.look_at_idle(d: ChatDesk, key: RoomKey, mut slot: SessionSlot) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(agent) = std.mem.replace(mut slot.session, .None) else { return false }
+    agent.read_idle()
+    let _ = d.take_agent_title(key, mut agent)
+    if agent.is_closed() {
+        d.chats.with { mut c => c.agent_gone(key.id); c.revoke(key.id) }
+        agent.close()
+        return false
+    }
+    if std.mem.replace(mut slot.session, .Some(move agent)) is .Some(old) { old.close() }
+    true
+}

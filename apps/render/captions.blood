@@ -261,6 +261,57 @@ pub fn measure_caption(
     res?
 }
 
+/// How much of each pixel of a texture `tex_w` by `tex_h` the glyphs of `placed` cover, with its corner
+/// `min_x` and `min_y` from the layout's origin.
+priv fn glyph_coverage(placed: text.Placed, min_x: i64, min_y: i64, tex_w: u64, tex_h: u64, with_emojis: bool) -> Vec<u8> {
+    let glyph_mask: Vec<u8> = Vec.filled(tex_w * tex_h, 0u8)
+    for g in placed.glyphs {
+        let .Some(mask) = placed.masks.get_view(g.mask) else { continue }
+        if !with_emojis && mask.is_picture() { continue }
+        let dst_x0 = g.left - min_x
+        let dst_y0 = g.top - min_y
+        let gw = mask.w.to_u64()
+        let gh = mask.h.to_u64()
+        let gy: u64 = 0u64
+        while gy < gh {
+            let dy_i = dst_y0 + gy.to_i64()
+            if dy_i >= 0i64 && dy_i < tex_h.to_i64() {
+                let row_off = dy_i.to_u64() * tex_w
+                let gx: u64 = 0u64
+                while gx < gw {
+                    let dx_i = dst_x0 + gx.to_i64()
+                    if dx_i >= 0i64 && dx_i < tex_w.to_i64() {
+                        let cov = mask.alpha[gy * gw + gx]
+                        if cov != 0u8 {
+                            let idx = row_off + dx_i.to_u64()
+                            glyph_mask[idx] = text.blend_alpha_over(cov, glyph_mask[idx])
+                        }
+                    }
+                    gx += 1u64
+                }
+            }
+            gy += 1u64
+        }
+    }
+    glyph_mask
+}
+
+/// The color of the word this glyph belongs to.
+priv fn glyph_fill(layer: zonda.doc.EvaluatedCaptionLayer, g: text.PlacedGlyph) -> [u8; 4] {
+    if g.word_index() is .Some(wi) && wi < layer.words.len() { text.color_to_u8(layer.words[wi].color) } else { text.color_to_u8(layer.base_color) }
+}
+
+/// How far karaoke has lit the active word, when this glyph belongs to it.
+priv fn karaoke_sweep(layer: zonda.doc.EvaluatedCaptionLayer, ink: CaptionInk, g: text.PlacedGlyph) -> Option<f32> {
+    if layer.mode != .Karaoke { return .None }
+    let .Some(wi) = g.word_index() else { return .None }
+    if wi >= layer.words.len() || wi >= ink.words.len() || layer.words[wi].state != .Active { return .None }
+    let .Some(wb) = ink.words[wi] else { return .None }
+    let prog = std.f32.clamp(layer.words[wi].progress, 0.0f32, 1.0f32)
+    let span = std.num.max(std.i32.saturating_sub(wb[2], wb[0]), 1i32).to_f32()
+    .Some(wb[0].to_f32() + span * prog)
+}
+
 /// Rasterizes an evaluated animated caption layer into straight RGBA8 pixels with background pill,
 /// drop shadow, outline stroke, and per-word styling / karaoke sweep.
 pub fn rasterize_caption_layer_with_engine(
@@ -351,38 +402,14 @@ pub fn rasterize_caption_layer_with_engine(
         }
     }
 
+    let has_emojis = false
+    for mask in placed.masks { has_emojis = has_emojis || mask.is_picture() }
+
     // Build union alpha coverage mask once when shadow or outline is active.
     let shadow = layer.painted_shadow()
     let outline = layer.painted_outline()
     if shadow.is_some() || outline.is_some() {
-        let glyph_mask: Vec<u8> = Vec.filled(pixel_count, 0u8)
-        for g in placed.glyphs {
-            let .Some(mask) = placed.masks.get_view(g.mask) else { continue }
-            let dst_x0 = g.left - origin_min_x
-            let dst_y0 = g.top - origin_min_y
-            let gw = mask.w.to_u64()
-            let gh = mask.h.to_u64()
-            let gy: u64 = 0u64
-            while gy < gh {
-                let dy_i = dst_y0 + gy.to_i64()
-                if dy_i >= 0i64 && dy_i < tex_h_i64 {
-                    let row_off = dy_i.to_u64() * tex_w_u64
-                    let gx: u64 = 0u64
-                    while gx < gw {
-                        let dx_i = dst_x0 + gx.to_i64()
-                        if dx_i >= 0i64 && dx_i < tex_w_i64 {
-                            let cov = mask.alpha[gy * gw + gx]
-                            if cov != 0u8 {
-                                let idx = row_off + dx_i.to_u64()
-                                glyph_mask[idx] = text.blend_alpha_over(cov, glyph_mask[idx])
-                            }
-                        }
-                        gx += 1u64
-                    }
-                }
-                gy += 1u64
-            }
-        }
+        let glyph_mask = glyph_coverage(placed, origin_min_x, origin_min_y, tex_w_u64, tex_h_u64, true)
 
         // Pass 2: Drop shadow.
         if shadow is .Some(sh) {
@@ -398,8 +425,9 @@ pub fn rasterize_caption_layer_with_engine(
             )
         }
 
-        // Pass 3: Glyph outline / stroke.
+        // Pass 3: Glyph outline / stroke, around letters only.
         if outline is .Some(ol) {
+            if has_emojis { glyph_mask = glyph_coverage(placed, origin_min_x, origin_min_y, tex_w_u64, tex_h_u64, false) }
             text.composite_glyph_outline(
                 mut rgba8,
                 glyph_mask.view_of(),
@@ -416,39 +444,14 @@ pub fn rasterize_caption_layer_with_engine(
     let active_u8 = text.color_to_u8(layer.active_color)
     for g in placed.glyphs {
         let .Some(mask) = placed.masks.get_view(g.mask) else { continue }
+        if mask.is_picture() { continue }
         let dst_x0 = g.left - origin_min_x
         let dst_y0 = g.top - origin_min_y
         let gw = mask.w.to_u64()
         let gh = mask.h.to_u64()
 
-        let word_idx_opt = g.word_index()
-        let has_word = match word_idx_opt {
-            .Some(wi) => wi < layer.words.len(),
-            .None => false,
-        }
-        let word_fill = if has_word {
-            let wi = word_idx_opt ?? 0u64
-            text.color_to_u8(layer.words[wi].color)
-        } else {
-            base_u8
-        }
-        let karaoke_sweep_x: Option<f32> = if layer.mode == .Karaoke && has_word {
-            let wi = word_idx_opt ?? 0u64
-            let w = layer.words[wi]
-            if w.state == .Active && wi < ink.words.len() {
-                if ink.words[wi] is .Some(wb) {
-                    let prog = std.f32.clamp(w.progress, 0.0f32, 1.0f32)
-                    let span = std.num.max(std.i32.saturating_sub(wb[2], wb[0]), 1i32).to_f32()
-                    .Some(wb[0].to_f32() + span * prog)
-                } else {
-                    .None
-                }
-            } else {
-                .None
-            }
-        } else {
-            .None
-        }
+        let word_fill = glyph_fill(layer, g)
+        let karaoke_sweep_x = karaoke_sweep(layer, ink, g)
 
         let gy: u64 = 0u64
         while gy < gh {
@@ -478,6 +481,16 @@ pub fn rasterize_caption_layer_with_engine(
             }
             gy += 1u64
         }
+    }
+
+    if has_emojis {
+        text.draw_pictures(mut rgba8, tex_w_u64, tex_h_u64, placed, -origin_min_x, -origin_min_y, { g =>
+            // An emoji lights up at once, when karaoke gets to its middle.
+            match karaoke_sweep(layer, ink, g) {
+                .Some(sweep_x) => if (g.left + g.right).to_f32() / 2.0f32 <= sweep_x { active_u8[3] } else { base_u8[3] },
+                .None => glyph_fill(layer, g)[3],
+            }
+        })
     }
 
     .Some(text.RasterizedText {
