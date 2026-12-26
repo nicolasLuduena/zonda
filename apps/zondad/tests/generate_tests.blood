@@ -359,17 +359,49 @@ test "an agent gets its picture when the job ends, or hears why there is none" {
     }
 }
 
-test "an agent does not wait for ever" {
+test "an agent that waits for long gets to know its job, which goes on and ends as any other" {
     provide { std.sys.Host } {
         let listener = any_port()?
         defer { std.sys.Net.close(move listener) ?? () }
-        let f = waiting_front(listener, "7", .Image { placement: .None })?
+        assert JOB_WAIT_MS == 50_000 && PAID_WAIT_MS == 45_000
+        for purpose in [MediaUse.Image { placement: .None }, cutout(.ImportOnly)] {
+            let f = waiting_front(listener, "7", purpose)?
+            f.job_progressed(1, 0.5f32)
+            f.now.ms += JOB_WAIT_MS - 1
+            f.end_waiting()
+            assert f.media.waiting.len() == 1
+            f.now.ms += 1
+            f.end_waiting()
+            // Nothing stops the job, and no second one is there.
+            assert f.media.waiting.is_empty() && f.media.stops.is_empty() && f.media.store.active_in("/p") && f.media.queue.len() == 1
+            let answer = sent_to(listener)?
+            for part in ["\"id\":7", "\"isError\":false", "\"job_id\":\"media-job-1\"", "\"state\":\"running\"", "`media_job_status`", "Do not call the tool again"] { assert answer.contains(part) }
+            assert !answer.contains(JOB_SECRET)
+            // Its end finds nobody who waits.
+            f.job_ended(1, .Succeeded { asset_id: "a", relative_path: "assets/a.png", made: .Nothing })
+            let i = f.new_client(listener)?
+            f.media_planned(i, .Get { project: "/p", job_id: "media-job-1" })
+            f.settle(i)
+            assert sent_to(listener)?.contains("\"asset_id\":\"a\"")
+        }
+    }
+}
+
+test "the time that a call has waited before its job began counts too" {
+    provide { std.sys.Host } {
+        let listener = any_port()?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let f = job_front()?
+        let i = f.new_client(listener)?
+        // As when the user allows the job late.
+        f.now.ms += PAID_WAIT_MS - 1
+        f.start_agent_job(i, "7", job_spec("/p"), true)
+        f.now.ms += JOB_WAIT_MS - PAID_WAIT_MS
         f.end_waiting()
         assert f.media.waiting.len() == 1
-        f.now.ms += 20_000 + IMAGE_GRACE_MS
+        f.now.ms += 1
         f.end_waiting()
-        assert f.media.waiting.is_empty() && f.media.stops == [(0, 1)]
-        assert sent_to(listener)?.contains("transport error: image_gen job timed out after 50000 ms")
+        assert f.media.waiting.is_empty() && f.media.store.active_in("/p") && sent_to(listener)?.contains("media-job-1")
     }
 }
 

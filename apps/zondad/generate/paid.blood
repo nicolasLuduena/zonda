@@ -13,7 +13,7 @@ const PAID_ALLOW: str = "allow"
 const PAID_ALLOW_ALWAYS: str = "allow_always"
 const PAID_REJECT: str = "reject"
 /// How long an agent waits for the answer.
-const PAID_WAIT_MS: u64 = 300_000
+const PAID_WAIT_MS: u64 = 45_000
 const MAX_PAID_QUESTIONS: u64 = 16
 /// How many are kept. The oldest one goes first, and then its chat asks again.
 const MAX_PAID_ALLOWANCES: u64 = 256
@@ -79,7 +79,7 @@ fn Front.ask_paid(mut f: Front, i: u64, job: PaidJob, chats: std.sync.Mutex<Chat
         ]
     }
     f.show_event(job.project, PermissionRequestEvent { project_dir: job.project.clone(), thread_id: job.thread.clone(), turn_id: job.turn.clone(), request }.encode_json())
-    f.media.paid.push(PaidQuestion { request_id, who: f.name(i), until_ms: f.now.ms + PAID_WAIT_MS, job: job.clone() })
+    f.media.paid.push(PaidQuestion { request_id, who: f.name(i), until_ms: f.wait_until(i, PAID_WAIT_MS), job: job.clone() })
 }
 
 /// Whether the chat that asks is still open. From the request to close it on, its room starts no paid job, also
@@ -99,13 +99,30 @@ priv fn Front.start_paid(mut f: Front, i: u64, job: PaidJob) needs { std.sys.Clo
     else { f.start_agent_job(i, job.id, job.spec, job.waits) }
 }
 
-/// Other questions that wait already stay: the window takes a question away only when it is answered.
+/// Notes that the chat may use the tool from now on.
 fn Front.allow_paid_always(mut f: Front, job: PaidJob) {
     if f.media.paid_allowed.any(|a| a.covers(job)) { return }
     // The manifest that it had before counts no longer.
     f.media.paid_allowed = [a.clone() for a in f.media.paid_allowed if a.project != job.project || a.thread != job.thread || a.tool.id != job.spec.tool.id]
     if f.media.paid_allowed.len() >= MAX_PAID_ALLOWANCES { let _ = f.media.paid_allowed.try_remove(0) }
     f.media.paid_allowed.push(PaidAllowance { project: job.project.clone(), thread: job.thread.clone(), tool: job.spec.tool.clone(), is_own: job.spec.is_own })
+}
+
+/// Starts what the chats asked about before the tool was allowed for good. The user has answered those questions too.
+priv fn Front.start_allowed(mut f: Front, chats: std.sync.Mutex<Chats>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let waiting = std.mem.take(mut f.media.paid)
+    for q in move waiting {
+        if !f.media.paid_allowed.any(|a| a.covers(q.job)) { f.media.paid.push(q); continue }
+        f.take_back(q)
+        let .Some(i) = f.find(q.who) else { continue }
+        if f.may_pay(q.job, chats) { f.start_paid(i, q.job) } else { f.answer(i, chat_closed(q.job.id)) }
+        f.settle(i)
+    }
+}
+
+/// Has the windows take away a question that nobody has to answer any more.
+priv fn Front.take_back(mut f: Front, q: PaidQuestion) needs { std.sys.Net, std.sys.Poll } {
+    f.show_event(q.job.project, "{\"type\":\"permission_closed\",\"project_dir\":${quoted(q.job.project)},\"thread_id\":${quoted(q.job.thread)},\"request_id\":${quoted(q.request_id)}}")
 }
 
 /// A project that comes after one of the same name was allowed nothing.
@@ -122,6 +139,8 @@ fn paid_answer_in(request: Request) -> Option<ChatPermissionAnswerRequest> {
 /// Client `i` answers for the user. Only the first answer counts. One that is no answer to the question leaves it open.
 fn Front.answer_paid(mut f: Front, i: u64, asked: ChatPermissionAnswerRequest, chats: std.sync.Mutex<Chats>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
     if asked.option_id is .Some(option) && option != PAID_ALLOW && option != PAID_ALLOW_ALWAYS && option != PAID_REJECT { f.answer(i, Reply.error(400, "there is no such option")); return }
+    // The clock's turn may come only after this request: what is too late by now starts nothing, also not as one of the others.
+    f.end_paid()
     let found = f.media.paid.find_index(|q| q.request_id == asked.request_id && q.job.thread == asked.thread_id)
     if found is .Some(at) && project_at(asked.project_dir) != .Some(f.media.paid[at].job.project.clone()) { f.answer(i, Reply.error(400, "the question is about another project")); return }
     let question: Option<PaidQuestion> = if found is .Some(at) { f.media.paid.try_remove(at) } else { .None }
@@ -130,6 +149,8 @@ fn Front.answer_paid(mut f: Front, i: u64, asked: ChatPermissionAnswerRequest, c
     let is_open = question is .Some(q) && f.may_pay(q.job, chats)
     f.answer(i, Reply { status: 200, body: ChatPermissionAnswerResponse { project_dir: asked.project_dir.clone(), thread_id: asked.thread_id.clone(), request_id: asked.request_id.clone(), answered: agent is .Some(_) && is_open }.encode_json() })
     let .Some(q) = move question else { return }
+    // Other windows show it too.
+    f.take_back(q)
     let .Some(n) = agent else { return }
     if !is_open { f.answer(n, chat_closed(q.job.id)); f.settle(n); return }
     let always = asked.option_id == .Some(PAID_ALLOW_ALWAYS)
@@ -137,6 +158,7 @@ fn Front.answer_paid(mut f: Front, i: u64, asked: ChatPermissionAnswerRequest, c
     if always || asked.option_id == .Some(PAID_ALLOW) { f.start_paid(n, q.job) }
     else { f.answer(n, tool_refusal(q.job.id, "${HOST_REFUSED}the user did not allow this paid cloud job")) }
     f.settle(n)
+    if always { f.start_allowed(chats) }
 }
 
 /// The folder itself, wherever links lead to it.
@@ -175,6 +197,7 @@ fn Front.stop_paid(mut f: Front, request: Request, chats: std.sync.Mutex<Chats>)
     let waiting = std.mem.take(mut f.media.paid)
     for q in move waiting {
         if q.job.project != project || q.job.thread != thread { f.media.paid.push(q); continue }
+        f.take_back(q)
         let .Some(i) = f.find(q.who) else { continue }
         f.answer(i, tool_refusal(q.job.id, "${HOST_REFUSED}the chat was stopped before the user allowed this paid cloud job"))
         f.settle(i)
@@ -185,9 +208,11 @@ fn Front.stop_paid(mut f: Front, request: Request, chats: std.sync.Mutex<Chats>)
 fn Front.end_paid(mut f: Front) needs { std.sys.Net, std.sys.Poll } {
     let waiting = std.mem.take(mut f.media.paid)
     for q in move waiting {
-        let .Some(i) = f.find(q.who) else { continue }
-        if f.now.ms < q.until_ms { f.media.paid.push(q); continue }
-        f.answer(i, tool_refusal(q.job.id, "${HOST_REFUSED}the user did not answer whether this paid cloud job may start"))
+        let agent = f.find(q.who)
+        if agent is .Some(_) && f.now.ms < q.until_ms { f.media.paid.push(q); continue }
+        f.take_back(q)
+        let .Some(i) = agent else { continue }
+        f.answer(i, tool_refusal(q.job.id, "${HOST_REFUSED}not sent to provider: timed out waiting for user approval. No job was started and nothing was billed."))
         f.settle(i)
     }
 }
