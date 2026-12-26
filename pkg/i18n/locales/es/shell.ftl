@@ -321,6 +321,10 @@ canvas-clip-bounds-label = Clip seleccionado
 canvas-clip-readout = { $name } · X { $x } · Y { $y } · Escala { $scaleX }% × { $scaleY }%
 canvas-tx-move-clip = Mover clip en la imagen
 canvas-tx-scale-clip = Cambiar tamaño del clip
+canvas-rotate-label = Rotar
+canvas-rotate-tooltip = Arrastra alrededor para rotar. Mantén Mayús para pasos de 15°. Con el teclado: flechas para 1°, Mayús+flechas para 15°.
+canvas-tx-rotate-layer = Rotar capa
+canvas-tx-rotate-clip = Rotar clip
 
 # Gestión de entregables en la barra lateral izquierda (U3a)
 deliverables-rename-button = Renombrar

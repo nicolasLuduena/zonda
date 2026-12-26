@@ -18,6 +18,15 @@ pub const DRAG_COMMIT_EPSILON: f32 = 1.0e-3
 /// Visual square size (in logical points) of each rendered corner scale handle.
 pub const SELECTION_HANDLE_SIZE: f32 = 10.0
 
+/// The angles that `Shift` keeps to while something is rotated, in degrees.
+pub const ROTATE_STEP_DEG: f32 = 15.0
+
+/// How near 0, 90, 180 or 270 degrees an item is drawn to it while it is rotated without `Shift`.
+pub const ROTATE_PULL_DEG: f32 = 3.0
+
+/// How near the angle that it had an item is drawn back to it, so that a press that slips rotates nothing.
+pub const ROTATE_REST_DEG: f32 = 0.5
+
 /// Stable element keys for the active Layer selection overlay.
 pub const SELECTION_BOUNDS_KEY: str = "canvas-selection-bounds"
 pub const SELECTION_READOUT_KEY: str = "canvas-selection-readout"
@@ -104,6 +113,8 @@ pub fn ScaleHandle.label_key(h: ScaleHandle) -> str {
 pub enum DragMode {
     Move
     Scale(ScaleHandle)
+    /// Around the centre of the item, which is where the renderer turns it.
+    Rotate
 }
 
 /// Oriented corner positions and axis-aligned bounding box of a `Layer` in Composition space.
@@ -116,7 +127,7 @@ pub struct LayerBounds {
     pub corners: [[f32; 2]; 4]
 }
 
-/// Live in-flight drag gesture state (Move or Corner Scale) kept locally in the UI without
+/// Live in-flight drag gesture state (Move, Corner Scale or Rotate) kept locally in the UI without
 /// committing intermediate daemon Transactions.
 @derive(Eq, Show)
 pub struct ActiveLayerDrag {
@@ -393,11 +404,56 @@ pub fn CanvasManipulationState.begin_scale_handle_drag(
     )
 }
 
+/// Begins to rotate `layer_id` around its centre. `canvas_point` is where the pointer takes hold of it. Refuses what
+/// `begin_scale_handle_drag_with_text` refuses.
+pub fn CanvasManipulationState.begin_rotate_drag_with_text(
+    mut s: CanvasManipulationState,
+    project: zonda.doc.Project,
+    composition_id: str,
+    page: zonda.doc.Page,
+    layer_id: str,
+    canvas_point: [f32; 2],
+    measure_text: |str, str, zonda.doc.TextStyle| -> Option<[f32; 2]>,
+) -> bool {
+    if !s.begin_scale_handle_drag_with_text(project, composition_id, page, layer_id, .BottomRight, canvas_point, measure_text) { return false }
+    let .Some(drag) = s.active_drag else { return false }
+    let turned = drag.clone()
+    turned.mode = .Rotate
+    s.active_drag = .Some(move turned)
+    true
+}
+
+/// Rotates what is being rotated by `degrees` more, as the keyboard does it: without any snap.
+pub fn CanvasManipulationState.turn_by(mut s: CanvasManipulationState, degrees: f32) -> Option<zonda.doc.Transform2D> {
+    let .Some(drag) = s.active_drag else { return .None }
+    if drag.mode != .Rotate { return .None }
+    let .Some(next) = compute_turned_transform(drag.preview_transform, degrees) else { return .None }
+    s.show_preview(next)
+    .Some(next)
+}
+
+priv fn CanvasManipulationState.show_preview(mut s: CanvasManipulationState, next: zonda.doc.Transform2D) {
+    let .Some(drag) = s.active_drag else { return }
+    let updated = drag.clone()
+    updated.preview_transform = next
+    updated.moved = transform_exceeds_epsilon(drag.start_transform, next)
+    s.active_drag = .Some(move updated)
+}
+
 /// Updates the live preview `Transform2D` for the active drag gesture without emitting any
 /// daemon Transaction. Non-finite coordinates are safely ignored without corrupting state.
 pub fn CanvasManipulationState.pointer_move(
     mut s: CanvasManipulationState,
     canvas_point: [f32; 2],
+) -> Option<zonda.doc.Transform2D> {
+    s.pointer_move_with_steps(canvas_point, false)
+}
+
+/// The same. With `steps`, which is `Shift`, a rotation keeps to whole `ROTATE_STEP_DEG`.
+pub fn CanvasManipulationState.pointer_move_with_steps(
+    mut s: CanvasManipulationState,
+    canvas_point: [f32; 2],
+    steps: bool,
 ) -> Option<zonda.doc.Transform2D> {
     if !std.f32.is_finite(canvas_point[0]) || !std.f32.is_finite(canvas_point[1]) {
         return .None
@@ -410,20 +466,10 @@ pub fn CanvasManipulationState.pointer_move(
     let next_opt = match drag.mode {
         .Move => compute_moved_transform(drag.start_transform, delta),
         .Scale(handle) => compute_scaled_transform(drag.start_transform, drag.natural_size, handle, delta),
+        .Rotate => compute_rotated_transform(drag.start_transform, drag.start_canvas_point, canvas_point, steps),
     }
     let .Some(next) = next_opt else { return .None }
-    let updated = ActiveLayerDrag {
-        composition_id: drag.composition_id.clone(),
-        page_id: drag.page_id.clone(),
-        layer_id: drag.layer_id.clone(),
-        mode: drag.mode,
-        natural_size: drag.natural_size,
-        start_canvas_point: drag.start_canvas_point,
-        start_transform: drag.start_transform,
-        preview_transform: next,
-        moved: transform_exceeds_epsilon(drag.start_transform, next),
-    }
-    s.active_drag = .Some(move updated)
+    s.show_preview(next)
     .Some(next)
 }
 
@@ -1266,6 +1312,122 @@ pub fn compute_scaled_transform(
     }
     if (try next.validate()) is .Err(_) { return .None }
     .Some(next)
+}
+
+/// `deg` as the same angle in `(-180, 180]`.
+pub fn normalize_deg(deg: f64) -> f64 {
+    let r = deg % 360.0
+    if r > 180.0 { r - 360.0 } else if r <= -180.0 { r + 360.0 } else if r == 0.0 { 0.0 } else { r }
+}
+
+/// `start` rotated around its centre as far as the pointer went around it, from `from` to `to`, all in canvas
+/// pixels. The angle follows the pointer exactly, but near a quarter turn (`ROTATE_PULL_DEG`) it is that quarter, and
+/// with `steps` it is always a whole `ROTATE_STEP_DEG`. Back where it began it is `start` itself, whatever angle
+/// that is. Nothing where the pointer is at the centre, which is at no angle.
+pub fn compute_rotated_transform(
+    start: zonda.doc.Transform2D,
+    from: [f32; 2],
+    to: [f32; 2],
+    steps: bool,
+) -> Option<zonda.doc.Transform2D> {
+    if (try start.validate()) is .Err(_) { return .None }
+    let (cx, cy) = (start.x.to_f64(), start.y.to_f64())
+    let (fx, fy) = (from[0].to_f64() - cx, from[1].to_f64() - cy)
+    let (tx, ty) = (to[0].to_f64() - cx, to[1].to_f64() - cy)
+    let (from_far, to_far) = (std.f64.hypot(fx, fy), std.f64.hypot(tx, ty))
+    if !std.f64.is_finite(from_far) || !std.f64.is_finite(to_far) || from_far < 1.0e-6 || to_far < 1.0e-6 { return .None }
+    // The angle between the two directions. `y` goes down, so clockwise is more, as in the renderer.
+    let went = std.f64.atan2(fx * ty - fy * tx, fx * tx + fy * ty) / DEG_TO_RAD_F64
+    let rest = if steps { DRAG_COMMIT_EPSILON } else { ROTATE_REST_DEG }
+    if std.f64.abs(went) <= rest.to_f64() { return .Some(start) }
+    let turned = start.rotation_deg.to_f64() + went
+    let step = if steps { ROTATE_STEP_DEG.to_f64() } else { 90.0 }
+    let whole = std.f64.round(turned / step) * step
+    if steps || std.f64.abs(turned - whole) <= ROTATE_PULL_DEG.to_f64() { turned = whole }
+    with_rotation(start, turned)
+}
+
+/// `start` rotated by `degrees` more, clockwise.
+pub fn compute_turned_transform(start: zonda.doc.Transform2D, degrees: f32) -> Option<zonda.doc.Transform2D> {
+    if !std.f32.is_finite(degrees) || (try start.validate()) is .Err(_) { return .None }
+    with_rotation(start, start.rotation_deg.to_f64() + degrees.to_f64())
+}
+
+/// The same angle in other words, as 370 for 10, is no change.
+priv fn with_rotation(start: zonda.doc.Transform2D, deg: f64) -> Option<zonda.doc.Transform2D> {
+    if std.f64.abs(normalize_deg(deg - start.rotation_deg.to_f64())) <= DRAG_COMMIT_EPSILON.to_f64() { return .Some(start) }
+    let next = zonda.doc.Transform2D { rotation_deg: normalize_deg(deg).to_f32(), ..start }
+    if (try next.validate()) is .Err(_) { return .None }
+    .Some(next)
+}
+
+/// A side of the frame around an item. It goes round with the item, so `Bottom` is where its own lower edge is.
+@derive(Copy, Eq, Hash, Show)
+pub enum FrameSide { Bottom, Top, Right, Left }
+
+/// Where the button for rotating stands at the frame: outside of it, or inside where the item fills the canvas.
+@derive(Copy, Eq, Hash, Show)
+pub struct RotateSpot { pub side: FrameSide, pub inside: bool = false }
+
+/// The middle of the frame, in slot-local points.
+pub fn SelectedLayerOverlay.center(o: SelectedLayerOverlay) -> [f32; 2] {
+    [o.bounds_slot_local[0] + o.bounds_slot_local[2] * 0.5, o.bounds_slot_local[1] + o.bounds_slot_local[3] * 0.5]
+}
+
+/// Whether some of the item is seen in a slot `slot` large.
+priv fn SelectedLayerOverlay.is_in(o: SelectedLayerOverlay, slot: [f32; 2]) -> bool {
+    let b = o.bounds_slot_local
+    b[0] < slot[0] && b[1] < slot[1] && b[0] + b[2] > 0.0 && b[1] + b[3] > 0.0
+}
+
+/// From the middle of the frame to where the pointer took hold of the button, `size` wide, as the angle is measured
+/// from. A button that was kept inside the canvas can lie on that middle, where the pointer is at no angle, or at a
+/// wild one: then it counts as if it was `size` away, on its side.
+pub fn SelectedLayerOverlay.rotate_arm(o: SelectedLayerOverlay, spot: RotateSpot, arm: [f32; 2], size: f32) -> [f32; 2] {
+    if std.f32.hypot(arm[0], arm[1]) >= size * 0.5 { return arm }
+    let (sin_t, cos_t) = exact_sin_cos_deg(o.transform.rotation_deg.to_f64())
+    let (sin, cos) = (sin_t.to_f32() * size, cos_t.to_f32() * size)
+    match spot.side { .Bottom => [-sin, cos], .Top => [sin, -cos], .Right => [cos, sin], .Left => [-cos, -sin] }
+}
+
+/// The middle of the button at `spot`, `away` from the frame's edge.
+priv fn SelectedLayerOverlay.rotate_center(o: SelectedLayerOverlay, spot: RotateSpot, away: f32) -> [f32; 2] {
+    let (sin_t, cos_t) = exact_sin_cos_deg(o.transform.rotation_deg.to_f64())
+    let by = if spot.inside { -away } else { away }
+    let (half_w, half_h) = (o.oriented_rect_slot_local[2] * 0.5 + by, o.oriented_rect_slot_local[3] * 0.5 + by)
+    let (lx, ly) = match spot.side {
+        .Bottom => (0.0f32, half_h)
+        .Top => (0.0f32, -half_h)
+        .Right => (half_w, 0.0f32)
+        .Left => (-half_w, 0.0f32)
+    }
+    let mid = o.center()
+    [
+        (mid[0].to_f64() + lx.to_f64() * cos_t - ly.to_f64() * sin_t).to_f32(),
+        (mid[1].to_f64() + lx.to_f64() * sin_t + ly.to_f64() * cos_t).to_f32(),
+    ]
+}
+
+/// Where the round button that rotates the item goes in a slot `slot` large, and the middle of it there. `size` is
+/// how wide the button is and `gap` what is left between it and the frame. The first side with room for all of it
+/// has it, `Bottom` before the others and outside before inside. While it is `held` it stays at its side, for it is
+/// under the pointer. It never leaves the slot, and there is none for an item that is wholly outside.
+pub fn SelectedLayerOverlay.rotate_place(o: SelectedLayerOverlay, slot: [f32; 2], size: f32, gap: f32, held: Option<RotateSpot>) -> Option<(RotateSpot, [f32; 2])> {
+    let half = size * 0.5
+    let away = gap + half
+    if held is .None {
+        if !o.is_in(slot) { return .None }
+        for inside in [false, true] {
+            for side in [FrameSide.Bottom, .Top, .Right, .Left] {
+                let spot = RotateSpot { side, inside }
+                let c = o.rotate_center(spot, away)
+                if c[0] >= half && c[1] >= half && c[0] <= slot[0] - half && c[1] <= slot[1] - half { return .Some((spot, c)) }
+            }
+        }
+    }
+    let spot = held ?? RotateSpot { side: .Bottom }
+    let c = o.rotate_center(spot, away)
+    .Some((spot, [std.num.max(std.num.min(c[0], slot[0] - half), half), std.num.max(std.num.min(c[1], slot[1] - half), half)]))
 }
 
 /// Returns `true` when any component of `a` and `b` differs by more than `DRAG_COMMIT_EPSILON`.

@@ -1,0 +1,398 @@
+/// The button that rotates what is picked on the canvas: where it is, dragging it, Shift, Escape and the arrow keys.
+/// The same on a real daemon, with what it draws, is in `rotate_picked_tests.blood`.
+namespace zonda_ui.panels.canvas
+
+priv const HERO: str = "layer-hero"
+
+/// A page of 320 by 240 with the picture on it at `place`, picked, in a window `w` by `h`.
+priv fn rot_stage(place: zonda.doc.Transform2D, w: f32 = 1440.0, h: f32 = 900.0, locale: str = "en") -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg>
+    fails { zonda.i18n.Error, zonda.doc.DocError } {
+    let stage: probe.Stage<zonda_ui.Shell, zonda_ui.Msg> = probe.Stage.open(zonda_ui.Shell.new(zonda_ui.LaunchConfig { locale: .Some(locale.clone()), layout: .Some(.EditorFirst) }, true)?, w, h)
+    stage.app.desk.layout.set_viewport_width(w)
+    let project = rot_project(place)?
+    let m = zonda_ui.Mirror { project_dir: "/projects/rotate", revision: 0, project: project.clone(), project_json: project.to_json_pretty()? }
+    stage.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: zonda_ui.Picture { recent: [], mirror: .Some(move m), ws_live: true, commands_json: "", enabled_commands: [] } })
+    stage.app.desk.layout.selection.selected_layer_id = .Some(HERO)
+    rot_draw(mut stage)
+    stage
+}
+
+priv fn rot_project(place: zonda.doc.Transform2D, locked: bool = false) -> zonda.doc.Project fails { zonda.doc.DocError } {
+    let project = clm_seed_project()?
+    let page = clm_first_page(project, "comp-canvas")?
+    page.layers[0].transform = place
+    page.layers[0].locked = locked
+    project.compositions.insert("comp-canvas", zonda.doc.Composition { id: "comp-canvas", name: "Canvas Stage", body: .Static { pages: [move page] } })
+    project
+}
+
+priv fn rot_draw(mut stage: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) { stage.scene.invalidate(); stage.pass(0.05) }
+
+priv fn rot_put(rotation_deg: f32) -> zonda.doc.Transform2D { zonda.doc.Transform2D { x: 160.0, y: 120.0, scale_x: 1.0, scale_y: 1.0, rotation_deg } }
+
+priv fn rot_middle(mut stage: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, key: str) -> (f32, f32) fails { probe.Refused } {
+    let r = stage.get(key)?.rect
+    ((r[0] + r[2] * 0.5).to_f32(), (r[1] + r[3] * 0.5).to_f32())
+}
+
+/// `at` after going `deg` clockwise around `mid`.
+priv fn rot_around(mid: (f32, f32), at: (f32, f32), deg: f64) -> (f32, f32) {
+    let (sin_t, cos_t) = zonda.canvas_math.exact_sin_cos_deg(deg)
+    let (dx, dy) = ((at.0 - mid.0).to_f64(), (at.1 - mid.1).to_f64())
+    ((mid.0.to_f64() + dx * cos_t - dy * sin_t).to_f32(), (mid.1.to_f64() + dx * sin_t + dy * cos_t).to_f32())
+}
+
+priv fn rot_angle(stage: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> f32 {
+    if stage.app.panels.canvas.effective_selected_layer_transform(HERO) is .Some(t) { t.rotation_deg } else { std.f32.NAN }
+}
+
+/// What the page that is drawn has.
+priv fn rot_drawn(stage: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> f32 {
+    if stage.app.panels.canvas.active_static is .Some(a) { for l in a.scene.layers { if l is .Image(img) && img.layer_id == HERO { return img.transform.rotation_deg } } }
+    std.f32.NAN
+}
+
+priv fn rot_says(mut stage: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> str { if stage.tree().find(ROTATE_ANGLE_KEY) is .Some(_) { collect_all_texts(stage.tree()) } else { "" } }
+
+test "the button is there for one picked layer that is not locked, below its frame, with a label in each language" {
+    let words: Vec<str> = []
+    for locale in ["en", "es"] {
+        let stage = rot_stage(rot_put(0.0), 1440.0, 900.0, locale)?
+        let button = stage.get(ROTATE_KEY)?
+        let frame = stage.get(zonda.canvas_math.SELECTION_BOUNDS_KEY)?.rect
+        assert stage.tree().warnings == []
+        assert button.rect[1] >= frame[1] + frame[3] && button.rect[1] < frame[1] + frame[3] + 20.0
+        assert std.f64.abs(button.rect[0] + button.rect[2] * 0.5 - frame[0] - frame[2] * 0.5) < 1.0 && button.rect[2] == button.rect[3]
+        let (label, help) = (button.label ?? "", button.help ?? "")
+        assert label != "" && help != "" && !label.contains("canvas-") && !help.contains("canvas-") && button.description == .Some("0°")
+        words.push(label); words.push(help)
+        stage.app.desk.layout.selection.selected_layer_id = .None
+        rot_draw(mut stage)
+        assert stage.tree().find(ROTATE_KEY) is .None
+        stage.app.desk.layout.selection.selected_layer_id = .Some(HERO)
+        clm_sync_project(mut stage, rot_project(rot_put(0.0), true)?, 1u64)?
+        assert stage.tree().find(ROTATE_KEY) is .None
+    }
+    assert words[0] != words[2] && words[1] != words[3]
+}
+
+test "dragging the button rotates the picture at once, says the angle, and is one change at the end" {
+    let stage = rot_stage(rot_put(0.0))?
+    let (from, mid) = (rot_middle(mut stage, ROTATE_KEY)?, rot_middle(mut stage, zonda.canvas_math.SELECTION_BOUNDS_KEY)?)
+    stage.scene.input(mut stage.app, .Move { x: from.0, y: from.1 })
+    stage.scene.input(mut stage.app, .Down { x: from.0, y: from.1 })
+    stage.pass(0.05)
+    assert rot_says(mut stage).contains("0°")
+    for deg in [10.0f64, 35.0, 60.0, 130.0, 250.0, 40.0] {
+        let (x, y) = rot_around(mid, from, deg)
+        stage.scene.input(mut stage.app, .Move { x, y })
+        stage.pass(0.05)
+        let wanted = zonda.canvas_math.normalize_deg(deg).to_f32()
+        clm_assert_approx(rot_angle(stage), wanted, 0.05)
+        assert rot_drawn(stage) == rot_angle(stage)
+        assert rot_says(mut stage).contains("${wanted.round().to_i64()}°") && stage.tree().warnings == []
+        // The button is still under the pointer, and its squares went around too.
+        let now = rot_middle(mut stage, ROTATE_KEY)?
+        assert std.f32.hypot(now.0 - x, now.1 - y) < 1.5
+        assert clm_take_edit_transactions(mut stage)?.is_empty()
+    }
+    let (x, y) = rot_around(mid, from, 40.0)
+    stage.scene.input(mut stage.app, .Up { x, y })
+    stage.pass(0.05)
+    let made = clm_take_edit_transactions(mut stage)?
+    assert made.len() == 1 && made[0].label == "Rotate layer" && made[0].commands.len() == 1
+    match made[0].commands[0] {
+        .TransformLayer { layer_id, transform, .. } => {
+            assert layer_id == HERO && transform == zonda.doc.Transform2D { rotation_deg: transform.rotation_deg, ..rot_put(0.0) }
+            clm_assert_approx(transform.rotation_deg, 40.0, 0.05)
+            assert rot_drawn(stage) == transform.rotation_deg
+        }
+        _ => assert false
+    }
+    assert !stage.app.panels.canvas.manipulation.is_dragging() && stage.tree().find(ROTATE_ANGLE_KEY) is .None
+}
+
+test "letting go where it began changes nothing, and Escape puts it back" {
+    let stage = rot_stage(rot_put(33.0))?
+    let (from, mid) = (rot_middle(mut stage, ROTATE_KEY)?, rot_middle(mut stage, zonda.canvas_math.SELECTION_BOUNDS_KEY)?)
+    let (x, y) = rot_around(mid, from, 50.0)
+    // A press alone, and there and back.
+    for goes in [false, true] {
+        stage.scene.input(mut stage.app, .Down { x: from.0, y: from.1 })
+        if goes { stage.scene.input(mut stage.app, .Move { x, y }); stage.pass(0.05); clm_assert_approx(rot_drawn(stage), 83.0, 0.05) }
+        stage.scene.input(mut stage.app, .Move { x: from.0, y: from.1 })
+        stage.scene.input(mut stage.app, .Up { x: from.0, y: from.1 })
+        stage.pass(0.05)
+        assert clm_take_edit_transactions(mut stage)?.is_empty() && rot_drawn(stage) == 33.0 && !stage.app.panels.canvas.manipulation.is_dragging()
+    }
+    stage.scene.input(mut stage.app, .Down { x: from.0, y: from.1 })
+    stage.scene.input(mut stage.app, .Move { x, y })
+    stage.pass(0.05)
+    stage.scene.input(mut stage.app, .Key { key: .Escape })
+    stage.pass(0.05)
+    assert rot_drawn(stage) == 33.0 && stage.tree().find(ROTATE_ANGLE_KEY) is .None
+    // The rest of the press does nothing, and the layer is still picked.
+    stage.scene.input(mut stage.app, .Move { x: x + 20.0, y })
+    stage.scene.input(mut stage.app, .Up { x: x + 20.0, y })
+    stage.pass(0.05)
+    assert rot_drawn(stage) == 33.0 && clm_take_edit_transactions(mut stage)?.is_empty() && stage.tree().find(ROTATE_KEY) is .Some(_)
+    // The window loses the pointer.
+    let again = rot_middle(mut stage, ROTATE_KEY)?
+    stage.scene.input(mut stage.app, .Down { x: again.0, y: again.1 })
+    stage.scene.input(mut stage.app, .Move { x, y })
+    stage.scene.input(mut stage.app, .Cancel)
+    stage.pass(0.05)
+    assert rot_drawn(stage) == 33.0 && clm_take_edit_transactions(mut stage)?.is_empty() && !stage.app.panels.canvas.manipulation.is_dragging()
+}
+
+test "Shift keeps to steps of 15 degrees, also when it is pressed while the pointer rests" {
+    provide { ui.WindowHost } {
+        let stage = rot_stage(rot_put(0.0))?
+        let (from, mid) = (rot_middle(mut stage, ROTATE_KEY)?, rot_middle(mut stage, zonda.canvas_math.SELECTION_BOUNDS_KEY)?)
+        let sh = ui.Window.headless(.Dark)
+        let shift = 2u32
+        let t = 9_000_000_000u64
+        let (x, y) = rot_around(mid, from, 40.0)
+        let steps: [(u32, (f32, f32), u32, f32); 6] = [
+            (ui.engine.EV_DOWN, from, 0u32, 0.0f32), (ui.engine.EV_MOVE, (x, y), 0u32, 40.0), (ui.engine.EV_MODS, (0.0f32, 0.0f32), shift, 45.0)
+            (ui.engine.EV_MODS, (0.0f32, 0.0f32), 0u32, 40.0), (ui.engine.EV_MOVE, (x, y), shift, 45.0), (ui.engine.EV_UP, (x, y), shift, 45.0)
+        ]
+        for (kind, at, mods, wanted) in steps {
+            t += 50_000_000
+            let _ = ui.engine.route_event_dispatch(sh, ui.engine.HostEvent { kind, mods, a: (at.0 * 16.0).round().to_i32(), b: (at.1 * 16.0).round().to_i32(), t_ns: t }, mut stage.scene, mut stage.app)
+            stage.pass(0.05)
+            clm_assert_approx(rot_angle(stage), wanted, 0.1)
+            if mods == shift { assert rot_angle(stage) == wanted }
+        }
+        let made = clm_take_edit_transactions(mut stage)?
+        assert made.len() == 1 && made[0].commands[0] is .TransformLayer { transform, .. } && transform.rotation_deg == 45.0
+    }
+}
+
+test "the arrow keys on the button rotate by 1 degree and with Shift by 15, one change each" {
+    let stage = rot_stage(rot_put(10.0))?
+    let revision: u64 = 0
+    let angle: f32 = 10.0
+    for (key, shift, by) in [(ui.KeyIn.Right, false, 1.0f32), (.Left, false, -1.0), (.Up, true, 15.0), (.Down, true, -15.0), (.Up, false, 1.0), (.Left, true, -15.0)] {
+        // The keyboard gets there with Tab, and stays there.
+        if revision == 0 {
+            let tabs: u64 = 0
+            while !stage.get(ROTATE_KEY)?.focused && tabs < 200 { stage.scene.input(mut stage.app, .Key { key: .Tab }); stage.pass(0.02); tabs += 1 }
+        }
+        assert stage.get(ROTATE_KEY)?.focused
+        stage.scene.input(mut stage.app, .Key { key, mods: ui.Mods { shift } })
+        stage.pass(0.05)
+        angle += by
+        let made = clm_take_edit_transactions(mut stage)?
+        assert made.len() == 1 && made[0].label == "Rotate layer" && made[0].commands[0] is .TransformLayer { transform, .. } && transform.rotation_deg == angle
+        assert rot_drawn(stage) == angle && stage.get(ROTATE_KEY)?.description == .Some("${angle.to_i64()}°")
+        revision += 1
+        clm_sync_project(mut stage, rot_project(rot_put(angle))?, revision)?
+        assert rot_answer(mut stage, true) == 0
+    }
+}
+
+/// Says how many changes the canvas asks for then.
+priv fn rot_answer(mut stage: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, went: bool) -> u64 {
+    let out = zonda_ui.Out.new()
+    hear(mut stage.app.panels.canvas, .Answer { tag: TAG_TRANSFORM_LAYER, result: if went { .Ok("") } else { .Err("no") } }, stage.app.desk, mut out)
+    rot_draw(mut stage)
+    let edits: u64 = 0
+    for (_, ask) in move out.take() { if ask is .Edit { .. } { edits += 1 } }
+    edits
+}
+
+test "presses that come before the daemon answers are all made, in one change after it" {
+    let stage = rot_stage(rot_put(0.0))?
+    let id = stage.get(ROTATE_KEY)?
+    let (x, y) = ((id.rect[0] + 12.0).to_f32(), (id.rect[1] + 12.0).to_f32())
+    stage.scene.input(mut stage.app, .Down { x, y })
+    stage.scene.input(mut stage.app, .Up { x, y })
+    stage.pass(0.05)
+    for _ in 0..4 { stage.scene.input(mut stage.app, .Key { key: .Right }); stage.pass(0.02) }
+    assert clm_take_edit_transactions(mut stage)?.len() == 1 && rot_angle(stage) == 1.0
+    // The project comes first, and the answer after it. A press between the two waits as well.
+    clm_sync_project(mut stage, rot_project(rot_put(1.0))?, 1u64)?
+    stage.scene.input(mut stage.app, .Key { key: .Right })
+    stage.pass(0.02)
+    assert clm_take_edit_transactions(mut stage)?.is_empty()
+    assert rot_answer(mut stage, true) == 1
+    assert rot_angle(stage) == 5.0 && rot_drawn(stage) == 5.0
+    // One that is refused takes those that wait with it.
+    stage.scene.input(mut stage.app, .Key { key: .Right })
+    assert rot_answer(mut stage, false) == 0
+    assert rot_angle(stage).is_nan() && rot_drawn(stage) == 1.0
+}
+
+test "the button is whole and can be pressed in the smallest window, wherever the layer lies" {
+    for locale in ["en", "es"] {
+        for (x, y, sx, sy) in [(160.0f32, 120.0f32, 1.0f32, 1.0f32), (160.0, 120.0, 3.2, 3.0), (160.0, 200.0, 1.0, 1.0), (30.0, 120.0, 0.6, 2.9), (300.0, 230.0, 1.0, 1.0), (0.0, 0.0, 1.0, 1.0), (160.0, 120.0, 9.0, 9.0)] {
+            for deg in [0.0f32, 45.0, 180.0] {
+                let stage = rot_stage(zonda.doc.Transform2D { x, y, scale_x: sx, scale_y: sy, rotation_deg: deg }, 860.0, 560.0, locale)?
+                let (r, slot) = (stage.get(ROTATE_KEY)?.rect, stage.get("canvas-gpu-viewport")?.rect)
+                assert r[2] == 24.0 && r[3] == 24.0 && stage.tree().warnings == []
+                assert r[0] >= slot[0] - 0.01 && r[1] >= slot[1] - 0.01 && r[0] + r[2] <= slot[0] + slot[2] + 0.01 && r[1] + r[3] <= slot[1] + slot[3] + 0.01
+                let at = ((r[0] + 12.0).to_f32(), (r[1] + 12.0).to_f32())
+                stage.scene.input(mut stage.app, .Down { x: at.0, y: at.1 })
+                stage.pass(0.02)
+                assert stage.app.panels.canvas.manipulation.active_drag() is .Some(d) && d.mode == .Rotate
+                // The angle has room beside it too.
+                let a = stage.get(ROTATE_ANGLE_KEY)?.rect
+                assert a[0] >= slot[0] - 0.01 && a[0] + a[2] <= slot[0] + slot[2] + 0.01 && (a[0] >= r[0] + r[2] || a[0] + a[2] <= r[0])
+                stage.scene.input(mut stage.app, .Up { x: at.0, y: at.1 })
+                assert clm_take_edit_transactions(mut stage)?.is_empty()
+            }
+        }
+    }
+}
+
+priv fn rot_does(mut stage: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, move msg: Msg) {
+    stage.app.on(zonda_ui.from_canvas(move msg), mut ui.Cmds.new<zonda_ui.Msg>())
+    rot_draw(mut stage)
+}
+
+priv fn rot_waits(stage: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> bool { stage.app.panels.canvas.rotate.waits is .Some(_) }
+
+/// Two layers that can be rotated, the hero at `angle`.
+priv fn rot_two(angle: f32) -> zonda.doc.Project fails { zonda.doc.DocError } {
+    let project = rot_project(rot_put(angle))?
+    let page = clm_first_page(project, "comp-canvas")?
+    page.layers[1].locked = false
+    project.compositions.insert("comp-canvas", zonda.doc.Composition { id: "comp-canvas", name: "Canvas Stage", body: .Static { pages: [move page] } })
+    project
+}
+
+test "what waits for a layer never rotates another one that is picked before the daemon answers" {
+    for (other, overlay) in [(Option<str>.Some("layer-locked"), false), (.None, false), (.Some(HERO), true)] {
+        let stage = rot_stage(rot_put(0.0))?
+        clm_sync_project(mut stage, rot_two(0.0)?, 1u64)?
+        rot_does(mut stage, .Rotate(.Turn(1.0)))
+        rot_does(mut stage, .Rotate(.Turn(15.0)))
+        assert clm_take_edit_transactions(mut stage)?.len() == 1 && rot_waits(stage)
+        stage.app.do_ask(.Layers, .SelectLayer(other.clone()))
+        if overlay { stage.app.show(.Palette) }
+        clm_sync_project(mut stage, rot_two(1.0)?, 2u64)?
+        assert rot_answer(mut stage, true) == 0 && !rot_waits(stage)
+        assert stage.app.panels.canvas.pending_layer_preview is .None && !stage.app.panels.canvas.manipulation.is_dragging()
+    }
+    // The other one starts anew: with its own degrees alone.
+    let stage = rot_stage(rot_put(0.0))?
+    clm_sync_project(mut stage, rot_two(0.0)?, 1u64)?
+    rot_does(mut stage, .Rotate(.Turn(1.0)))
+    rot_does(mut stage, .Rotate(.Turn(15.0)))
+    stage.app.do_ask(.Layers, .SelectLayer(.Some("layer-locked")))
+    rot_does(mut stage, .Rotate(.Turn(1.0)))
+    clm_sync_project(mut stage, rot_two(1.0)?, 2u64)?
+    assert rot_answer(mut stage, true) == 1
+    assert stage.app.panels.canvas.pending_layer_preview is .Some(p) && p.layer_id == "layer-locked" && p.transform.rotation_deg == 1.0
+}
+
+/// The reel with its small clip picked, one change of it on its way and another that waits.
+priv fn rot_reel() -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails { zonda.i18n.Error, zonda.doc.DocError, zonda.proto.ProtoError } {
+    let stage = zonda_ui.panels.layers.layers_window("b-reel")?
+    stage.app.do_ask(.Layers, .SelectTimelineClip { track_id: "track-ov1", clip_id: "clip-ov1" })
+    stage.app.settle()
+    rot_does(mut stage, .Rotate(.Turn(1.0)))
+    rot_does(mut stage, .Rotate(.Turn(15.0)))
+    assert clm_take_edit_transactions(mut stage)?.len() == 1 && rot_waits(stage)
+    // The project has the change, and the answer follows.
+    stage.app.panels.canvas.pending_layer_preview = .None
+    stage
+}
+
+test "what waits for a clip is dropped when another is picked, when the film plays and when the clip is no longer seen" {
+    let stays = rot_reel()?
+    assert rot_answer(mut stays, true) == 1
+
+    let other = rot_reel()?
+    other.app.do_ask(.Layers, .SelectTimelineClip { track_id: "track-v1", clip_id: "clip-v1" })
+    other.app.settle()
+    assert rot_answer(mut other, true) == 0 && !rot_waits(other) && other.app.panels.canvas.pulled_clip() is .None
+
+    // No refresh is needed between the start and the answer. Nor does it come back when the film is stopped before that.
+    for stops in [false, true] {
+        let plays = rot_reel()?
+        for _ in 0u64..(if stops { 2 } else { 1 }) { plays.app.on(zonda_ui.from_player(.Toggle), mut ui.Cmds.new<zonda_ui.Msg>()) }
+        assert plays.app.panels.player.playing == !stops && !rot_waits(plays)
+        assert rot_answer(mut plays, true) == 0 && plays.app.panels.canvas.pulled_clip() is .None
+        // Nor is a press taken while it plays.
+        if stops { continue }
+        rot_does(mut plays, .Rotate(.Turn(1.0)))
+        assert clm_take_edit_transactions(mut plays)?.is_empty() && !rot_waits(plays)
+    }
+
+    // It is seen in the first half only.
+    let gone = rot_reel()?
+    gone.app.desk.playhead = zonda.time.Ticks.new(900_000_000)
+    let _ = gone.app.panels.canvas.tend_film(gone.app.desk, false)
+    assert !rot_waits(gone) && rot_answer(mut gone, true) == 0
+}
+
+test "the button and the angle are let go when the layer is locked, removed or left while it is rotated" {
+    for how in 0u64..2 {
+        let stage = rot_stage(rot_put(0.0))?
+        let from = rot_middle(mut stage, ROTATE_KEY)?
+        stage.scene.input(mut stage.app, .Down { x: from.0, y: from.1 })
+        stage.scene.input(mut stage.app, .Move { x: from.0 + 40.0, y: from.1 })
+        stage.pass(0.05)
+        assert stage.app.panels.canvas.rotate.held is .Some(_) && stage.tree().find(ROTATE_ANGLE_KEY) is .Some(_)
+        let now = rot_two(0.0)?
+        let page = clm_first_page(now, "comp-canvas")?
+        if how == 0 { page.layers[0].locked = true } else { let _ = page.layers.remove(0)? }
+        now.compositions.insert("comp-canvas", zonda.doc.Composition { id: "comp-canvas", name: "Canvas Stage", body: .Static { pages: [move page] } })
+        clm_sync_project(mut stage, now, 1u64)?
+        assert stage.app.panels.canvas.rotate.held is .None && stage.tree().find(ROTATE_ANGLE_KEY) is .None
+        // Not beside the next one either, and the rest of the press does nothing to it.
+        stage.app.do_ask(.Layers, .SelectLayer(.Some("layer-locked")))
+        rot_draw(mut stage)
+        assert stage.tree().find(ROTATE_KEY) is .Some(_) && stage.tree().find(ROTATE_ANGLE_KEY) is .None
+        stage.scene.input(mut stage.app, .Up { x: from.0 + 60.0, y: from.1 })
+        stage.pass(0.05)
+        assert clm_take_edit_transactions(mut stage)?.is_empty()
+    }
+    let deck = zonda_ui.panels.layers.layers_window("a-deck")?
+    deck.app.do_ask(.Layers, .SelectLayer(.Some("box-1")))
+    rot_draw(mut deck)
+    let from = rot_middle(mut deck, ROTATE_KEY)?
+    deck.scene.input(mut deck.app, .Down { x: from.0, y: from.1 })
+    deck.pass(0.05)
+    assert deck.app.panels.canvas.rotate.held is .Some(_)
+    rot_does(mut deck, .SelectPage("page-2"))
+    deck.app.do_ask(.Layers, .SelectLayer(.Some("box-2")))
+    rot_draw(mut deck)
+    assert deck.app.panels.canvas.rotate.held is .None && deck.tree().find(ROTATE_KEY) is .Some(_) && deck.tree().find(ROTATE_ANGLE_KEY) is .None
+}
+
+/// Much larger than the page, with its middle this far down.
+priv fn rot_large(y: f32) -> zonda.doc.Transform2D { zonda.doc.Transform2D { x: 160.0, y, scale_x: 30.0, scale_y: 30.0, rotation_deg: 0.0 } }
+
+priv fn rot_large_middle(y: f32) -> f32 fails { zonda.i18n.Error, zonda.doc.DocError, probe.Refused } {
+    let stage = rot_stage(rot_large(y), 860.0, 560.0)?
+    rot_middle(mut stage, zonda.canvas_math.SELECTION_BOUNDS_KEY)?.1
+}
+
+test "a large layer is rotated also where the button lies on its middle" {
+    let (first, further) = (rot_large_middle(120.0)?, rot_large_middle(130.0)?)
+    let probe_at = rot_stage(rot_large(120.0), 860.0, 560.0)?
+    let y = 120.0 + (rot_middle(mut probe_at, ROTATE_KEY)?.1 - first) * 10.0 / (further - first)
+    let stage = rot_stage(rot_large(y), 860.0, 560.0)?
+    let (at, mid) = (rot_middle(mut stage, ROTATE_KEY)?, rot_middle(mut stage, zonda.canvas_math.SELECTION_BOUNDS_KEY)?)
+    assert std.f32.hypot(at.0 - mid.0, at.1 - mid.1) < 1.0
+    stage.scene.input(mut stage.app, .Down { x: at.0, y: at.1 })
+    // As if it was held 24 points below the middle: as far to the left is an eighth of a turn.
+    stage.scene.input(mut stage.app, .Move { x: at.0 - 24.0, y: at.1 })
+    stage.pass(0.05)
+    clm_assert_approx(rot_angle(stage), 45.0, 0.1)
+    stage.scene.input(mut stage.app, .Up { x: at.0 - 24.0, y: at.1 })
+    assert clm_take_edit_transactions(mut stage)?.len() == 1
+}
+
+test "the line around a tilted layer has room for its whole width" {
+    for deg in [1.0f32, 3.0, 45.0, 179.0] {
+        let (flat, tilted) = (rot_stage(rot_put(0.0))?, rot_stage(rot_put(deg))?)
+        let (f, b) = (flat.get(zonda.canvas_math.SELECTION_BOUNDS_KEY)?.rect, tilted.get(zonda.canvas_math.SELECTION_BOUNDS_KEY)?.rect)
+        let (s, c) = zonda.canvas_math.exact_sin_cos_deg(deg.to_f64())
+        // Half of the line and half a point for smooth edges lie outside of the corners.
+        assert b[2] >= f[2] * c.abs() + f[3] * s.abs() + 2.5 && b[3] >= f[2] * s.abs() + f[3] * c.abs() + 2.5
+    }
+}

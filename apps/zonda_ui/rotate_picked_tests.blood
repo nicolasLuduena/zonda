@@ -1,0 +1,189 @@
+/// What is picked is rotated with the button beside its frame: what the window draws meanwhile is what the daemon
+/// draws after it, on a page and on a film that stands still. On a real daemon, as in `preview_tests.blood`.
+namespace zonda_ui
+
+/// How wide and how high a found box is.
+priv fn size_of(b: [i64; 4]) -> (f64, f64) { ((b[2] - b[0] + 1).to_f64(), (b[3] - b[1] + 1).to_f64()) }
+
+/// Whether `now` is as large as `flat` is when it is rotated by `deg` around its middle, and still around that.
+/// The squares on the corners of its frame hide the outermost pixels of a tilted one.
+priv fn is_turned(flat: [i64; 4], now: [i64; 4], deg: f64) -> bool {
+    let (sin_t, cos_t) = zonda.canvas_math.exact_sin_cos_deg(deg)
+    let ((w, h), (nw, nh)) = (size_of(flat), size_of(now))
+    let (s, c) = (sin_t.abs(), cos_t.abs())
+    let same_middle = (flat[0] + flat[2] - now[0] - now[2]).abs() <= 4 && (flat[1] + flat[3] - now[1] - now[3]).abs() <= 4
+    same_middle && (nw - w * c - h * s).abs() <= 5.0 && (nh - w * s - h * c).abs() <= 5.0
+}
+
+/// Where the pointer has to go to rotate by `deg`, when it takes hold at `at`.
+priv fn Eye.around(e: Eye, at: (f32, f32), deg: f64) -> (f32, f32) fails { Unmet } {
+    let mid = e.point("canvas-selection-bounds", 0.5, 0.5)?
+    let (sin_t, cos_t) = zonda.canvas_math.exact_sin_cos_deg(deg)
+    let (dx, dy) = ((at.0 - mid.0).to_f64(), (at.1 - mid.1).to_f64())
+    ((mid.0.to_f64() + dx * cos_t - dy * sin_t).to_f32(), (mid.1.to_f64() + dx * sin_t + dy * cos_t).to_f32())
+}
+
+/// The button's own colours fade for a moment.
+priv fn Eye.rest(mut e: Eye, mut app: Shell)
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Stdio, player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe } { for _ in 0u64..40 { e.refresh(mut app) } }
+
+fn try_rotate_layer(mut app: Shell, mut eye: Eye, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, player.Media, ui.LinuxGpu
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } fails { Unmet } {
+    // Its numbers stay then when it is let go, so that whole pictures can be compared.
+    app.desk.dev_mode = true
+    app.do_ask(.Layers, .SelectDeliverable(.Some("deliv-deck")))
+    app.do_ask(.Layers, .SelectComposition { id: .Some("comp-deck"), page_id: .Some("two") })
+    eye.frames(mut app, orders, news, jobs, answers)
+    let (seen, slot) = (eye.box()?, eye.slot())
+    let (cx, cy) = ((slot[0] + (seen[0] + seen[2]).to_f64() * 0.5).to_f32(), (slot[1] + (seen[1] + seen[3]).to_f64() * 0.5).to_f32())
+    eye.down(mut app, cx, cy)
+    eye.scene.input(mut app, ui.Input.Up { x: cx, y: cy })
+    eye.frames(mut app, orders, news, jobs, answers)
+    let flat = eye.box()?
+    let at = eye.point("canvas-rotate", 0.5, 0.5)?
+    eye.down(mut app, at.0, at.1)
+    eye.refresh(mut app)
+    app.errands.clear()
+    // The daemon is not asked while it goes around, and the picture is there in the very refresh after each move.
+    for deg in [90.0f64, 180.0, 30.0] {
+        let (x, y) = eye.around(at, deg)?
+        eye.scene.input(mut app, ui.Input.Move { x, y })
+        eye.refresh(mut app)
+        sure(app.panels.canvas.live.on && app.errands.is_empty() && revision_of(app) == 0, "the window draws it at $deg degrees, and asks nothing")?
+        sure(eye.has("canvas-rotate-angle"), "the angle is said")?
+        if deg != 30.0 { sure(is_turned(flat, eye.box()?, deg), "the box is at $deg degrees: ${corners(eye.box()?)}, and was ${corners(flat)}")? }
+    }
+    let (x, y) = eye.around(at, 30.0)?
+    eye.scene.input(mut app, ui.Input.Up { x, y })
+    eye.rest(mut app)
+    sure(app.panels.canvas.live.on && !eye.has("canvas-rotate-angle"), "the daemon wasn't heard yet")?
+    let turned = eye.canvas()?
+    eye.settle(mut app, turned, 1, orders, news)?
+    sure(revision_of(app) == 1 && largest_step(eye.canvas()?, turned) <= 2, "the window drew it as the daemon does, in one change")?
+    app.do_ask(.Layers, .Undo)
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(near_to(flat, eye.box()?, [0, 0, 0, 0]), "one undo brings it back")?
+
+    // Escape, and letting go where it began.
+    let revision = revision_of(app)
+    let again = eye.point("canvas-rotate", 0.5, 0.5)?
+    for escapes in [true, false] {
+        eye.down(mut app, again.0, again.1)
+        let (x, y) = eye.around(again, 90.0)?
+        eye.scene.input(mut app, ui.Input.Move { x, y })
+        eye.refresh(mut app)
+        sure(is_turned(flat, eye.box()?, 90.0), "it is rotated again")?
+        if escapes { eye.scene.input(mut app, ui.Input.Key { key: .Escape }) } else { eye.scene.input(mut app, ui.Input.Move { x: again.0, y: again.1 }) }
+        eye.refresh(mut app)
+        sure(near_to(flat, eye.box()?, [0, 0, 0, 0]), "it is back")?
+        eye.scene.input(mut app, ui.Input.Up { x: again.0, y: again.1 })
+        eye.frames(mut app, orders, news, jobs, answers)
+        sure(revision_of(app) == revision && app.panels.canvas.pending_layer_preview is .None, "and nothing was changed")?
+    }
+
+    // Keys that come faster than the daemon answers lose nothing. The button has the keyboard since the press.
+    for _ in 0u64..6 { eye.scene.input(mut app, ui.Input.Key { key: .Right, mods: ui.Mods { shift: true } }); eye.refresh(mut app) }
+    for _ in 0u64..200 {
+        eye.frames(mut app, orders, news, jobs, answers)
+        if app.errands.is_empty() && app.panels.canvas.rotate.asked == 0 { break }
+        std.sys.Clock.sleep(std.time.millis(4))
+    }
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(is_turned(flat, eye.box()?, 90.0), "six times 15 degrees is a quarter turn: ${corners(eye.box()?)}")?
+}
+
+fn try_rotate_clip(mut app: Shell, mut eye: Eye, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, player.Media, ui.LinuxGpu
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } fails { Unmet } {
+    app.desk.dev_mode = true
+    app.do_ask(.Layers, .SelectDeliverable(.Some("deliv-reel")))
+    app.do_ask(.Layers, .SelectComposition { id: .Some("comp-reel"), page_id: .None })
+    eye.frames(mut app, orders, news, jobs, answers)
+    eye.frames(mut app, orders, news, jobs, answers)
+    let (seen, slot) = (eye.pink()?, eye.slot())
+    let (cx, cy) = ((slot[0] + (seen[0] + seen[2]).to_f64() * 0.5).to_f32(), (slot[1] + (seen[1] + seen[3]).to_f64() * 0.5).to_f32())
+    sure(!eye.has("canvas-rotate"), "nothing is picked to begin with")?
+    eye.down(mut app, cx, cy)
+    eye.scene.input(mut app, ui.Input.Up { x: cx, y: cy })
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(picked_clip(app) == "clip-pink" && eye.has("canvas-rotate"), "the picked clip can be rotated")?
+    // Not while it plays.
+    for plays in [true, false] {
+        eye.down(mut app, cx, cy)
+        eye.scene.input(mut app, ui.Input.Up { x: cx, y: cy })
+        eye.refresh(mut app)
+        eye.refresh(mut app)
+        sure(app.panels.player.playing == plays && eye.has("canvas-rotate") != plays, "the button is there only while the film stands still")?
+    }
+    app.do_ask(.Timeline, .Seek { ticks: 0, settled: true })
+    eye.frames(mut app, orders, news, jobs, answers)
+    let flat = eye.pink()?
+    let at = eye.point("canvas-rotate", 0.5, 0.5)?
+    let revision = revision_of(app)
+    eye.down(mut app, at.0, at.1)
+    eye.refresh(mut app)
+    app.errands.clear()
+    for deg in [45.0f64, 90.0, 30.0] {
+        let (x, y) = eye.around(at, deg)?
+        eye.scene.input(mut app, ui.Input.Move { x, y })
+        eye.refresh(mut app)
+        sure(is_turned(flat, eye.pink()?, deg), "the tile is at $deg degrees: ${corners(eye.pink()?)}, and was ${corners(flat)}")?
+        sure(app.errands.is_empty() && !app.panels.player.playing && eye.has("canvas-rotate-angle"), "a move asks nothing and plays nothing")?
+    }
+    let (x, y) = eye.around(at, 30.0)?
+    eye.scene.input(mut app, ui.Input.Up { x, y })
+    eye.rest(mut app)
+    let turned = eye.canvas()?
+    eye.settle_film(mut app, turned, revision + 1, orders, news)?
+    sure(!app.panels.player.playing && is_turned(flat, eye.pink()?, 30.0), "it stays as it was let go")?
+    app.do_ask(.Timeline, .Undo)
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(near_to(flat, eye.pink()?, [0, 0, 0, 0]), "one undo brings it back")?
+
+    // Escape, and letting go where it began.
+    let before = revision_of(app)
+    let again = eye.point("canvas-rotate", 0.5, 0.5)?
+    for escapes in [true, false] {
+        eye.down(mut app, again.0, again.1)
+        let (x, y) = eye.around(again, 45.0)?
+        eye.scene.input(mut app, ui.Input.Move { x, y })
+        eye.refresh(mut app)
+        sure(is_turned(flat, eye.pink()?, 45.0), "it is rotated again")?
+        if escapes { eye.scene.input(mut app, ui.Input.Key { key: .Escape }) } else { eye.scene.input(mut app, ui.Input.Move { x: again.0, y: again.1 }) }
+        eye.refresh(mut app)
+        sure(near_to(flat, eye.pink()?, [0, 0, 0, 0]), "it is back")?
+        eye.scene.input(mut app, ui.Input.Up { x: again.0, y: again.1 })
+        eye.frames(mut app, orders, news, jobs, answers)
+        sure(revision_of(app) == before && !app.panels.player.playing, "and nothing was changed")?
+    }
+}
+
+test "a layer is rotated on the page as the daemon draws it, in one change, with the pointer and with the keyboard" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi
+    } {
+        assert run_story(.RotateLayer) == 0
+    }
+}
+
+test "a clip is rotated on a film that stands still, is let go without a blink, and is one step to undo" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi
+    } {
+        assert run_story(.RotateClip) == 0
+    }
+}
+
+/// The numbers of a box, for a message.
+fn corners(b: [i64; 4]) -> str { "${b[0]} ${b[1]} ${b[2]} ${b[3]}" }

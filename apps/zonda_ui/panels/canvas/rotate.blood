@@ -1,0 +1,204 @@
+/// Rotating what is picked on the canvas: with a round button beside its frame that is dragged around, or with the
+/// arrow keys on that button. It is a drag like that of a corner, so what is drawn meanwhile, the one change at its
+/// end and `Escape` are those of `handles.blood`, `live.blood` and `film.blood`.
+namespace zonda_ui.panels.canvas
+
+pub const ROTATE_KEY: str = "canvas-rotate"
+pub const ROTATE_ANGLE_KEY: str = "canvas-rotate-angle"
+/// How wide and high the button is.
+priv const ROTATE_SIDE: f32 = kit.CONTROL_SM
+/// What is left between it and the frame. The squares at the corners reach out into that.
+priv const ROTATE_AWAY: f32 = kit.SPACE_MD
+/// What an arrow key rotates by, in degrees, and what it does with `Shift`.
+priv const KEY_TURN: f32 = 1.0
+priv const KEY_TURN_MORE: f32 = zonda.canvas_math.ROTATE_STEP_DEG
+
+/// The button while it is held.
+@derive(Copy)
+struct HeldRotate {
+    /// Where the pointer took hold of it and where it is, in points of the window.
+    from: [f32; 2]
+    at: [f32; 2]
+    /// `Shift` is held.
+    steps: bool
+    spot: zonda.canvas_math.RotateSpot
+}
+
+/// What the arrow keys were pressed for while a change was on its way.
+@derive(Eq, Show)
+struct QueuedTurn {
+    composition_id: str
+    page_id: str
+    layer_id: str
+    degrees: f32
+}
+
+struct Rotating {
+    held: Option<HeldRotate> = .None
+    /// How many changes of a place are asked for and not answered. Until then the project has an older angle.
+    asked: u64 = 0
+    /// What is rotated when the last change is answered, if it is still picked then.
+    waits: Option<QueuedTurn> = .None
+}
+
+/// What is done with the button. Places are in points of the window, and `steps` says whether `Shift` is held.
+@derive(Copy)
+pub enum RotateAct {
+    /// `arm` goes from the middle of the item to the pointer, `slot` is how large the canvas's place is.
+    Press { arm: [f32; 2], at: [f32; 2], steps: bool, spot: zonda.canvas_math.RotateSpot, slot: [f32; 2] }
+    Move { at: [f32; 2], steps: bool }
+    /// `Shift` was pressed or let go.
+    Steps(bool)
+    Release { at: [f32; 2], steps: bool }
+    Cancel
+    /// An arrow key: so many degrees clockwise.
+    Turn(f32)
+}
+
+/// Where in a drag this is.
+pub fn RotateAct.kind(act: RotateAct) -> Option<ui.DragKind> {
+    match act { .Press { .. } => .Some(.Start), .Move { .. } => .Some(.Move), .Release { .. } => .Some(.End), .Cancel => .Some(.Cancel), .Steps(_) | .Turn(_) => .None }
+}
+
+fn State.rotate(mut s: State, act: RotateAct, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    match act {
+        .Press { arm, at, steps, spot, slot } => {
+            let origin: [f32; 2] = if s.viewport_rect is .Some(was) { [was[0], was[1]] } else { [0.0, 0.0] }
+            if slot[0] > 0.0 && slot[1] > 0.0 { s.viewport_rect = .Some([origin[0], origin[1], slot[0], slot[1]]) }
+            let .Some(vp) = s.static_viewport_transform() else { return }
+            let .Some(arm_px) = vp.viewport_delta_to_canvas(arm) else { return }
+            if s.begin_rotate(arm_px, desk) { s.rotate.held = .Some(HeldRotate { from: at, at, steps, spot }) }
+        }
+        .Move { at, steps } => s.follow_rotate(at, steps)
+        .Steps(steps) => if s.rotate.held is .Some(h) { s.follow_rotate(h.at, steps) }
+        .Release { at, steps } => {
+            if s.rotate.held is .None { return }
+            s.follow_rotate(at, steps)
+            s.rotate.held = .None
+            s.keep_canvas_drag(desk, mut out)
+        }
+        .Cancel => if s.rotate.held is .Some(_) { s.cancel_active_drag() }
+        .Turn(degrees) => s.turn(degrees, desk, mut out)
+    }
+}
+
+/// Takes hold of what is picked, `arm` pixels of the canvas away from its middle.
+priv fn State.begin_rotate(mut s: State, arm: [f32; 2], desk: zonda_ui.Desk) -> bool {
+    if s.film_plays || desk.overlay is .Some(_) || desk.over_canvas is .Some(_) || s.pending_layer_preview is .Some(_) || s.manipulation.is_dragging() { return false }
+    let .Some(m) = desk.mirror else { return false }
+    let .Some((comp_id, page)) = s.open_page(desk) else { return false }
+    sync_manipulation_selection_from_desk(mut s, desk, page)
+    let .Some(id) = s.manipulation.selected_layer_id() else { return false }
+    let .Some(at) = page.layers.find_index(|l| l.id == id) else { return false }
+    let place = page.layers[at].transform
+    s.film_press = FilmPress {}
+    s.manipulation.begin_rotate_drag_with_text(m.project, comp_id, page, id, [place.x + arm[0], place.y + arm[1]], canvas_panel_text_measurer)
+}
+
+priv fn State.follow_rotate(mut s: State, at: [f32; 2], steps: bool) {
+    let .Some(h) = s.rotate.held else { return }
+    s.rotate.held = .Some(HeldRotate { at, steps, ..h })
+    s.apply_canvas_drag_delta([at[0] - h.from[0], at[1] - h.from[1]], steps)
+}
+
+/// The button is no longer held when what it rotated is gone: a lock, a removal or another page ends that too.
+fn State.check_rotate_held(mut s: State) { if !s.is_rotating() { s.rotate.held = .None } }
+
+priv fn State.is_rotating(s: State) -> bool { s.rotate.held is .Some(_) && s.manipulation.active_drag is .Some(d) && d.mode == .Rotate }
+
+/// What is picked now, for `degrees`. Nothing while nothing may be rotated.
+priv fn State.queued_turn(s: State, degrees: f32, desk: zonda_ui.Desk) -> Option<QueuedTurn> {
+    if s.film_plays || desk.overlay is .Some(_) { return .None }
+    let .Some((composition_id, page)) = s.open_page(desk) else { return .None }
+    let .Some(layer_id) = s.picked_on_page(desk) else { return .None }
+    .Some(QueuedTurn { composition_id, page_id: page.id.clone(), layer_id, degrees })
+}
+
+/// One change for each press of a key. Those that come while the last one is on its way are made together after it,
+/// so that a key that is held neither loses a step nor starts from an old angle.
+priv fn State.turn(mut s: State, degrees: f32, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if s.manipulation.is_dragging() { return }
+    if s.rotate.asked > 0 || s.pending_layer_preview is .Some(_) {
+        let .Some(next) = s.queued_turn(degrees, desk) else { s.rotate.waits = .None; return }
+        if s.rotate.waits is .Some(q) && q == (QueuedTurn { degrees: q.degrees, ..next.clone() }) { next.degrees += q.degrees }
+        s.rotate.waits = .Some(move next)
+        return
+    }
+    // The keyboard has no place on the canvas: any will do.
+    if !s.begin_rotate([1.0, 0.0], desk) { return }
+    let _ = s.manipulation.turn_by(degrees)
+    s.keep_canvas_drag(desk, mut out)
+}
+
+/// A change of a place was answered. The project is up to date by then.
+fn State.transform_answered(mut s: State, went: bool, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if s.rotate.asked > 0 { s.rotate.asked -= 1 }
+    if !went { s.rotate.waits = .None }
+    if s.rotate.asked > 0 { return }
+    let .Some(q) = std.mem.replace(mut s.rotate.waits, .None) else { return }
+    // Something else may be picked by now.
+    if s.queued_turn(q.degrees, desk) != .Some(q.clone()) { return }
+    s.turn(q.degrees, desk, mut out)
+}
+
+/// The button, and beside it the angle while it is held. It goes along with a layer that is pulled, so that nothing
+/// comes and goes when that is let go.
+fn view_rotate(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, overlay: zonda.canvas_math.SelectedLayerOverlay, slot_w: f32, slot_h: f32) {
+    let is_held = s.is_rotating()
+    let kept: Option<zonda.canvas_math.RotateSpot> = if is_held && s.rotate.held is .Some(h) { .Some(h.spot) } else { .None }
+    let .Some((spot, center)) = overlay.rotate_place([slot_w, slot_h], ROTATE_SIDE, ROTATE_AWAY, kept) else { return }
+    let t = desk.theme
+    let angle = "${zonda_ui.panels.inspector.format_rounded_i64(zonda.canvas_math.normalize_deg(overlay.transform.rotation_deg.to_f64()).to_f32())}°"
+    let middle = overlay.center()
+    let left = center[0] - ROTATE_SIDE * 0.5
+    let top = center[1] - ROTATE_SIDE * 0.5
+    let look = kit.button_style(t, .Secondary)
+    look.corners = .Capsule
+    look.pad = ui.Insets.zero()
+    // The picture may have the colour of the button.
+    let edge = if is_held { t.accent } else { t.border_strong }
+    look.border = .Some(edge)
+    look.hover_border = .Some(edge)
+    view_positioned_overlay_box(mut v, ROTATE_KEY, left, top, ROTATE_SIDE, ROTATE_SIDE) { mut v =>
+        v.row(ROTATE_KEY, ui.Box { w: .Fixed { pt: ROTATE_SIDE }, h: .Fixed { pt: ROTATE_SIDE }, align: .Center, justify: .Center, style: v.style(look) }) { mut v =>
+            probe.name(mut v, ROTATE_KEY)
+            probe.note(mut v, .Role, "slider")
+            probe.note(mut v, .Label, desk.say("canvas-rotate-label"))
+            probe.note(mut v, .Help, desk.say("canvas-rotate-tooltip"))
+            probe.note(mut v, .Description, angle)
+            for (key, by) in [(ui.KeyIn.Left, -1.0f32), (ui.KeyIn.Down, -1.0f32), (ui.KeyIn.Right, 1.0f32), (ui.KeyIn.Up, 1.0f32)] {
+                v.on_key(key, ui.Mods {}, Msg.Rotate(.Turn(by * KEY_TURN)))
+                v.on_key(key, ui.Mods { shift: true }, Msg.Rotate(.Turn(by * KEY_TURN_MORE)))
+            }
+            kit.icon(mut v, "icon", .Rotate, kit.ICON_ROW, t.text_primary)
+        }
+        // `on_drag` doesn't say whether Shift is held.
+        v.on_input { move ev =>
+            let at = [ev.rect.x + ev.x, ev.rect.y + ev.y]
+            let steps = ev.mods.shift
+            match ev.kind {
+                .Down { button: .Left, .. } => .Send(Msg.Rotate(.Press { arm: overlay.rotate_arm(spot, [left + ev.x - middle[0], top + ev.y - middle[1]], ROTATE_SIDE), at, steps, spot, slot: [slot_w, slot_h] }))
+                .Move if is_held => .Send(Msg.Rotate(.Move { at, steps }))
+                .Mods if is_held => .Send(Msg.Rotate(.Steps(steps)))
+                .Up { button: .Left } if is_held => .Send(Msg.Rotate(.Release { at, steps }))
+                .Cancel if is_held => .Send(Msg.Rotate(.Cancel))
+                _ => .Pass
+            }
+        }
+    }
+    if !is_held { return }
+    let font = kit.numbers(kit.TYPE_SMALL_PT)
+    let words_w = std.f32.ceil(v.measure_text(angle, font))
+    let w = words_w + 2.0 * kit.SPACE_SM
+    // Away from the item, which would be under it otherwise.
+    let (before, after) = (left - kit.SPACE_SM - w, left + ROTATE_SIDE + kit.SPACE_SM)
+    let is_left = center[0] < middle[0] - 1.0
+    let beside = if (is_left && before >= 0.0) || after + w > slot_w { std.num.max(before, 0.0) } else { after }
+    let back = v.style(ui.Style { bg: .Some(t.bg_surface_raised), radius: kit.RADIUS_CONTROL, border_w: kit.HAIRLINE_W, border: .Some(t.border_strong) })
+    view_positioned_overlay_box(mut v, ROTATE_ANGLE_KEY, beside, top, w, ROTATE_SIDE) { mut v =>
+        v.row(ROTATE_ANGLE_KEY, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: ROTATE_SIDE }, align: .Center, justify: .Center, style: back }) { mut v =>
+            probe.name(mut v, ROTATE_ANGLE_KEY)
+            zonda_ui.unbroken(mut v, "text", angle, font, v.style(ui.Style { font, color: .Some(t.text_primary) }))
+        }
+    }
+}

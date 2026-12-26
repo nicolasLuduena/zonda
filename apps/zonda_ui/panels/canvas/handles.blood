@@ -3,8 +3,11 @@
 /// Ported from the 7 canvas transform/drag functions and overlay view in `crates/zonda-ui/src/shell.rs`.
 namespace zonda_ui.panels.canvas
 
-/// Transaction tag for committed canvas layer move/scale `TransformLayer` edits.
+/// Transaction tag for committed canvas layer move/scale/rotate `TransformLayer` edits.
 pub const TAG_TRANSFORM_LAYER: str = "canvas-transform-layer"
+
+/// The line of the frame around what is picked, and of the squares at its corners.
+priv const FRAME_W: f32 = 1.5
 
 /// Pending committed transform held locally until the daemon mirror reconciles it,
 /// preventing visual snap-back between pointer release and WebSocket/snapshot sync.
@@ -94,6 +97,7 @@ pub fn State.restore_committed_canvas_scene(mut s: State) {
 /// Cancels any in-flight canvas drag (e.g. on Escape) and restores the committed scene.
 pub fn State.cancel_active_drag(mut s: State) {
     s.film_press = FilmPress {}
+    s.rotate.held = .None
     if s.manipulation.is_dragging() {
         let _ = s.manipulation.cancel_drag()
         s.restore_committed_canvas_scene()
@@ -328,7 +332,8 @@ pub fn State.handle_canvas_scale_handle_drag_phase(
 
 /// Projects a logical viewport drag delta into canvas space and updates the live scene preview.
 /// Ported from `ShellState::apply_canvas_drag_delta` in `crates/zonda-ui/src/shell.rs`.
-pub fn State.apply_canvas_drag_delta(mut s: State, delta_logical: [f32; 2]) {
+/// `steps` is for a rotation: it keeps to whole steps while `Shift` is held.
+pub fn State.apply_canvas_drag_delta(mut s: State, delta_logical: [f32; 2], steps: bool = false) {
     let .Some(vp) = s.static_viewport_transform() else { return }
     let .Some(delta_canvas) = vp.viewport_delta_to_canvas(delta_logical) else { return }
     let .Some(drag) = s.manipulation.active_drag() else { return }
@@ -336,7 +341,7 @@ pub fn State.apply_canvas_drag_delta(mut s: State, delta_logical: [f32; 2]) {
         drag.start_canvas_point[0] + delta_canvas[0],
         drag.start_canvas_point[1] + delta_canvas[1],
     ]
-    if s.manipulation.pointer_move(next_pt) is .Some(preview) {
+    if s.manipulation.pointer_move_with_steps(next_pt, steps) is .Some(preview) {
         s.apply_live_canvas_preview(drag.layer_id, preview)
     }
 }
@@ -357,6 +362,11 @@ pub fn State.finish_canvas_drag(
         return
     }
     s.apply_canvas_drag_delta(delta_logical)
+    s.keep_canvas_drag(desk, mut out)
+}
+
+/// Makes one change of what the drag that is going on shows, or none where that is what was there before.
+fn State.keep_canvas_drag(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     let .Some(drag) = s.manipulation.active_drag() else { return }
     if s.active_static is .None { s.finish_film_pull(drag, desk, mut out); return }
     let comp_id = drag.composition_id.clone()
@@ -364,6 +374,7 @@ pub fn State.finish_canvas_drag(
     let tx_label_key = match drag.mode {
         .Move => "canvas-tx-move-layer",
         .Scale(_) => "canvas-tx-scale-layer",
+        .Rotate => "canvas-tx-rotate-layer",
     }
     let tx_label = desk.say(tx_label_key)
     match s.manipulation.pointer_up(tx_label) {
@@ -378,6 +389,7 @@ pub fn State.finish_canvas_drag(
                         transform,
                     })
                     s.apply_live_canvas_preview(layer_id, transform)
+                    s.rotate.asked += 1
                     out.ask(.Edit { tag: TAG_TRANSFORM_LAYER, transaction: move tx_json })
                 }
                 .Err(_) => {
@@ -392,9 +404,10 @@ pub fn State.finish_canvas_drag(
 }
 
 /// Renders the active selected Layer's bounding frame, 4 draggable corner scale handles,
-/// and, `with_numbers`, its place and scale inside `viewport-layer`.
+/// the button that rotates it and, `with_numbers`, its place and scale inside `viewport-layer`.
 pub fn view_selection_overlay(
     mut v: ui.View<Msg>,
+    s: State,
     desk: zonda_ui.Desk,
     overlay: zonda.canvas_math.SelectedLayerOverlay,
     slot_w: f32,
@@ -409,13 +422,31 @@ pub fn view_selection_overlay(
     let bh = std.num.max(overlay.oriented_rect_slot_local[3], 2.0)
     let bounds_label = desk.say(if film { "canvas-clip-bounds-label" } else { "canvas-selection-bounds-label" })
 
-    // 1. Selection bounding frame (`canvas-selection-bounds`)
+    // 1. Selection bounding frame (`canvas-selection-bounds`). Boxes stand upright, so one that is turned is drawn.
+    let (sin_t, cos_t) = zonda.canvas_math.exact_sin_cos_deg(overlay.transform.rotation_deg.to_f64())
+    if sin_t != 0.0 {
+        let around = overlay.bounds_slot_local
+        bx = around[0]; by = around[1]
+        bw = std.num.max(around[2], 2.0); bh = std.num.max(around[3], 2.0)
+    }
+    // Its line reaches out over the corners, so it needs more room than they do.
+    let is_tilted = sin_t != 0.0 && cos_t != 0.0
+    if is_tilted { bx -= FRAME_W; by -= FRAME_W; bw += 2.0 * FRAME_W; bh += 2.0 * FRAME_W }
+    let corners = [ui.canvas.Pt.new(hc.center[0] - bx, hc.center[1] - by) for hc in overlay.handle_centers_slot_local]
     view_positioned_overlay_box(mut v, zonda.canvas_math.SELECTION_BOUNDS_KEY, bx, by, bw, bh) { mut v =>
-        v.rect(zonda.canvas_math.SELECTION_BOUNDS_KEY, ui.Box {
-            w: .Fixed { pt: bw }
-            h: .Fixed { pt: bh }
-            style: v.style(ui.Style { border_w: 1.5, border: .Some(t.accent), corners: .Sharp })
-        })
+        if is_tilted {
+            v.canvas_static(zonda.canvas_math.SELECTION_BOUNDS_KEY, ui.Size { w: bw, h: bh }) { mut c =>
+                let pen = ui.canvas.StrokeStyle { width: FRAME_W, ink: t.accent, caps: ui.CAP_ROUND }
+                // The corners come in rows: left and right above, left and right below.
+                for (a, b) in [(0u64, 1u64), (1, 3), (3, 2), (2, 0)] { c.line(corners[a], corners[b], pen) }
+            }
+        } else {
+            v.rect(zonda.canvas_math.SELECTION_BOUNDS_KEY, ui.Box {
+                w: .Fixed { pt: bw }
+                h: .Fixed { pt: bh }
+                style: v.style(ui.Style { border_w: FRAME_W, border: .Some(t.accent), corners: .Sharp })
+            })
+        }
         probe.name(mut v, zonda.canvas_math.SELECTION_BOUNDS_KEY)
         probe.note(mut v, .Label, bounds_label)
     }
@@ -433,7 +464,7 @@ pub fn view_selection_overlay(
             bg: .Some(t.text_primary)
             hover_bg: .Some(t.accent)
             pressed_bg: .Some(t.accent)
-            border_w: 1.5
+            border_w: FRAME_W
             border: .Some(t.accent)
             corners: .Sharp
         })
@@ -449,9 +480,12 @@ pub fn view_selection_overlay(
         }
     }
 
+    // 3. The round button that rotates it.
+    view_rotate(mut v, s, desk, overlay, slot_w, slot_h)
+
     if !with_numbers { return }
 
-    // 3. Selection coordinate/scale readout (`canvas-selection-readout`) at (6, 6) inside viewport-layer,
+    // 4. Selection coordinate/scale readout (`canvas-selection-readout`) at the corner of viewport-layer,
     //    sitting cleanly below `canvas-safe-zone-overlay` (which lives in the 12pt stage top margin).
     let readout_args = zonda.i18n.Args.new()
     readout_args.text("name", overlay.layer_name)
@@ -461,18 +495,18 @@ pub fn view_selection_overlay(
     readout_args.text("scaleY", "${(overlay.transform.scale_y * 100.0).round().to_i64()}")
     let readout_text = desk.say_with(if film { "canvas-clip-readout" } else { "canvas-selection-readout" }, readout_args)
     let max_readout_w = std.num.max(slot_w - 28.0, 120.0)
-    let font = kit.numbers(11.0)
+    let font = kit.numbers(kit.TYPE_TINY_PT)
 
     v.col("${zonda.canvas_math.SELECTION_READOUT_KEY}-pos", ui.Box {
         w: .Fill
         h: .Fill
-        style: v.style(ui.Style { pad: ui.Insets { left: 6.0, top: 6.0 } })
+        style: v.style(ui.Style { pad: ui.Insets.all(kit.SPACE_SM) })
     }) { mut v =>
         v.row(zonda.canvas_math.SELECTION_READOUT_KEY, ui.Box {
             w: .Hug
             h: .Hug
             align: .Center
-            style: v.style(ui.Style { bg: .Some(t.bg_surface_raised), radius: kit.RADIUS_CONTROL, pad: ui.Insets.xy(8.0, 3.0) })
+            style: v.style(ui.Style { bg: .Some(t.bg_surface_raised), radius: kit.RADIUS_CONTROL, pad: ui.Insets.xy(kit.SPACE_SM, kit.SPACE_HAIR) })
         }) { mut v =>
             probe.name(mut v, zonda.canvas_math.SELECTION_READOUT_KEY)
             zonda_ui.line(mut v, "text", readout_text, font, t.text_primary, max_readout_w)
