@@ -1,0 +1,114 @@
+namespace zonda.tools
+
+const ALIGNMENT_SPEC: str = r#"{"paths":["alignment","normalized_alignment"],"characters_field":"chars","start_seconds_field":"starts","end_seconds_field":"ends"}"#
+
+fn words_in(json: str, secrets: Vec<str> = []) -> Option<Vec<WordTimestamp>> fails { std.json.Bad, zonda.doc.DocError } {
+    let r = zonda.doc.JsonReader.new(ALIGNMENT_SPEC)
+    let spec = read_character_alignment(mut r)?
+    spec.words(std.json.Value.parse(json)?, secrets)
+}
+
+/// `text` said one character each 0.1 s.
+fn said_evenly(text: str) -> str {
+    let w = std.json.Writer.new()
+    let count: u64 = 0
+    w.begin_object()
+    w.key("chars")
+    w.begin_array()
+    for c in text.chars() {
+        let one = ""
+        one.push_char(c)
+        w.str(one)
+        count += 1
+    }
+    w.end_array()
+    for (name, from) in [("starts", 0u64), ("ends", 1u64)] {
+        w.key(name)
+        w.begin_array()
+        for i in 0..count { w.f64((i + from).to_f64() / 10.0) }
+        w.end_array()
+    }
+    w.end_object()
+    w.finish()
+}
+
+fn a_word(word: str, start_ms: u64, end_ms: u64) -> WordTimestamp { WordTimestamp { word: word.clone(), start_ms, end_ms } }
+
+test "characters become words, with their punctuation and between any kind of space" {
+    assert words_in(said_evenly("Hi, you!"))? == .Some([a_word("Hi,", 0, 300), a_word("you!", 400, 800)])
+    assert words_in(said_evenly(" \n a\u{a0}\u{3000}b \t"))? == .Some([a_word("a", 300, 400), a_word("b", 600, 700)])
+    assert words_in(said_evenly("¡Olé! 日本 👋"))? == .Some([a_word("¡Olé!", 0, 500), a_word("日本", 600, 800), a_word("👋", 900, 1_000)])
+    assert words_in(said_evenly("  "))? == .Some([]) && words_in(said_evenly(""))? == .Some([])
+    // A character may be several code points, and a word ends when the last of it does.
+    assert words_in(r#"{"chars":["e\u0301","a b"],"starts":[0.0004,0.0005],"ends":[0.9,0.25]}"#)? == .Some([a_word("e\u{301}a", 0, 900), a_word("b", 1, 250)])
+}
+
+test "what is no good alignment gives no words" {
+    let bad: Vec<str> = [
+        "null", "[]", "{}", "7",
+        r#"{"chars":null,"starts":[],"ends":[]}"#,
+        r#"{"chars":"ab","starts":[0,1],"ends":[1,2]}"#,
+        r#"{"chars":["a","b"],"starts":[0],"ends":[1,2]}"#,
+        r#"{"chars":["a","b"],"starts":[0,1],"ends":[1]}"#,
+        r#"{"chars":["a"],"starts":[-0.1],"ends":[1]}"#,
+        r#"{"chars":["a"],"starts":[1],"ends":[0.5]}"#,
+        r#"{"chars":["a"],"starts":[0],"ends":[1e999]}"#,
+        r#"{"chars":["a"],"starts":[0],"ends":[1e18]}"#,
+        r#"{"chars":["a"],"starts":[null],"ends":[1]}"#,
+        r#"{"chars":["a"],"starts":["NaN"],"ends":[1]}"#,
+        r#"{"chars":[1],"starts":[0],"ends":[1]}"#,
+        r#"{"chars":["LONG"],"starts":[0],"ends":[1]}"#.replace("LONG", std.text.repeat("x", MAX_ALIGNED_CHARACTER_BYTES + 1)),
+    ]
+    for json in bad { assert words_in(json)? is .None }
+}
+
+test "words are bounded in number and in length" {
+    let many = words_in(said_evenly(std.text.repeat("a ", MAX_WORD_TIMESTAMPS + 5)))? ?? []
+    assert many.len() == MAX_WORD_TIMESTAMPS && many[MAX_WORD_TIMESTAMPS - 1] == a_word("a", 409_400, 409_500)
+    let long = words_in(said_evenly(std.text.repeat("あ", 200)))? ?? []
+    assert long.len() == 3 && long.all(|w| w.word.len() <= MAX_TIMED_WORD_BYTES)
+    assert long[0].end_ms == long[1].start_ms && long[2].end_ms == 20_000
+}
+
+/// The words of `text` with `secret` told of, joined by spaces.
+fn told_of(text: str, secret: str) -> str fails { std.json.Bad, zonda.doc.DocError } {
+    let words = words_in(said_evenly(text), [secret.clone()])? ?? []
+    std.text.join([w.word.clone() for w in words], " ")
+}
+
+test "a secret is hidden however it is spread over words" {
+    // Longer than a word may be, alone and with something before it.
+    let long = "sk-${std.text.repeat("0123456789abcdef", 18)}"
+    assert long.len() > MAX_TIMED_WORD_BYTES
+    assert told_of("a $long b", long)? == "a [REDACTED] [REDACTED] b" && told_of("a xx$long", long)? == "a [REDACTED] [REDACTED]"
+    // With spaces, also others than its own, and with what shows nothing inside.
+    let spaced = "Bearer super-secret-token-999"
+    for said in [spaced.clone(), "Bearer \n super-secret-token-999", "Be\u{200b}arer super-secret-\u{202e}token-999"] { assert told_of("the $said, yes", spaced)? == "the [REDACTED] [REDACTED] yes" }
+    assert told_of("the Bearer super-secret", spaced)? == "the Bearer super-secret"
+    assert told_of("ab ab ab x", "abab")? == "[REDACTED] [REDACTED] [REDACTED] x" && told_of("éa éa éa", "éaéa")? == "[REDACTED] [REDACTED] [REDACTED]"
+    // Twice, side by side, overlapping, and none.
+    let two = words_in(said_evenly("abcdef abcabc x"), ["abcd", "cdef", "abc", "", " "])? ?? []
+    assert two == [a_word("[REDACTED]", 0, 600), a_word("[REDACTED]", 700, 1_300), a_word("x", 1_400, 1_500)]
+}
+
+test "a secret that goes on after the last word that is told is hidden too" {
+    let words = words_in(said_evenly("${std.text.repeat("a ", MAX_WORD_TIMESTAMPS - 1)}hush hush"), ["hush hush"])? ?? []
+    assert words.len() == MAX_WORD_TIMESTAMPS && words[MAX_WORD_TIMESTAMPS - 1].word == "[REDACTED]" && words[0].word == "a"
+}
+
+test "what shows nothing, or turns the letters around it, is left out" {
+    for (from, to) in [(0x061Cu32, 0x061Cu32), (0x200B, 0x200F), (0x202A, 0x202E), (0x2060, 0x206F), (0xFEFF, 0xFEFF)] {
+        for c in [from, to] {
+            let mark = ""
+            mark.push_char(std.text.Char(c))
+            assert words_in(said_evenly("${mark}a${mark}b${mark} $mark"))? == .Some([a_word("ab", 100, 400)])
+        }
+    }
+}
+
+test "an alignment that goes wrong after the last word that is told is no good either" {
+    let good = said_evenly(std.text.repeat("a ", MAX_WORD_TIMESTAMPS + 5))
+    let last = "410.5,410.6]"
+    assert good.contains(last) && (words_in(good)? ?? []).len() == MAX_WORD_TIMESTAMPS
+    for bad in ["410.5,-1]", "410.5,1e999]", "410.5,null]", "410.5,0.1]"] { assert words_in(good.replace(last, bad))? is .None }
+}

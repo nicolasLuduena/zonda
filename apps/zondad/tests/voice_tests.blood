@@ -180,6 +180,27 @@ fn encode_test_audio_synth_result(res: AudioSynthResult) -> str {
     w.finish()
 }
 
+/// Reads a list of objects of `start_ms`, `end_ms`, and a text named `text_field` unless that is `""`.
+fn read_timed(mut r: zonda.doc.JsonReader, text_field: str) -> Vec<(str, u64, u64)> fails { zonda.doc.DocError } {
+    r.begin_array()?
+    let out: Vec<(str, u64, u64)> = []
+    while r.next_elem(out.is_empty())? {
+        r.begin_object()?
+        let item: (str, u64, u64) = ("", 0, 0)
+        let count: u64 = 0
+        while r.next_key(count == 0)? is .Some(key) {
+            count += 1
+            if key == "start_ms" { item.1 = r.read_u64()? }
+            else if key == "end_ms" { item.2 = r.read_u64()? }
+            else if key == text_field { item.0 = r.read_str()? }
+            else { fail zonda.doc.malformed(.Data, "unknown field `${key}`") }
+        }
+        if count != (if text_field == "" { 2 } else { 3 }) { fail zonda.doc.malformed(.Data, "a timed item is not complete") }
+        out.push(item)
+    }
+    out
+}
+
 fn decode_test_audio_synth_result(bytes: [u8]) -> AudioSynthResult fails { zonda.proto.ProtoError } {
     let text = zonda.proto.check_proto_bytes_and_utf8(bytes, zonda.proto.ProtoParseLimits.default())?
     let r = zonda.doc.JsonReader.new(text)
@@ -195,6 +216,10 @@ fn decode_test_audio_synth_result(bytes: [u8]) -> AudioSynthResult fails { zonda
         let composition_id: Option<str> = .None
         let track_id: Option<str> = .None
         let clip_id: Option<str> = .None
+        let speech_start: Option<u64> = .None
+        let speech_end: Option<u64> = .None
+        let silences: Option<Vec<mix.SilenceSpan>> = .None
+        let words: Vec<zonda.tools.WordTimestamp> = []
         while r.next_key(seen.is_empty())? is .Some(key) {
             if seen.contains(key) { fail zonda.doc.malformed(.Data, "duplicate field `${key}`") }
             match key {
@@ -207,6 +232,10 @@ fn decode_test_audio_synth_result(bytes: [u8]) -> AudioSynthResult fails { zonda
                 "composition_id" => composition_id = read_opt_str_strict(mut r)?,
                 "track_id" => track_id = read_opt_str_strict(mut r)?,
                 "clip_id" => clip_id = read_opt_str_strict(mut r)?,
+                "speech_start_ms" => speech_start = .Some(r.read_u64()?),
+                "speech_end_ms" => speech_end = .Some(r.read_u64()?),
+                "silence_spans" => silences = .Some([mix.SilenceSpan { start_ms: s.1, end_ms: s.2 } for s in read_timed(mut r, "")?]),
+                "words" => words = [zonda.tools.WordTimestamp { word: w.0, start_ms: w.1, end_ms: w.2 } for w in read_timed(mut r, "word")?],
                 _ => fail zonda.doc.malformed(.Data, "unknown field `${key}`"),
             }
             seen.push(key)
@@ -217,6 +246,11 @@ fn decode_test_audio_synth_result(bytes: [u8]) -> AudioSynthResult fails { zonda
         let .Some(aid) = asset_id else { fail zonda.doc.malformed(.Data, "missing field `asset_id`") }
         let .Some(rp) = relative_path else { fail zonda.doc.malformed(.Data, "missing field `relative_path`") }
         let .Some(dt) = duration_ticks else { fail zonda.doc.malformed(.Data, "missing field `duration_ticks`") }
+        let timing: Option<mix.SpeechTiming> = match (speech_start, speech_end, silences) {
+            (.Some(speech_start_ms), .Some(speech_end_ms), .Some(silence_spans)) => .Some(mix.SpeechTiming { speech_start_ms, speech_end_ms, silence_spans }),
+            (.None, .None, .None) => .None,
+            _ => fail zonda.doc.malformed(.Data, "speech timing is not complete"),
+        }
         AudioSynthResult {
             job_id: jid,
             tool_id: tid,
@@ -227,6 +261,8 @@ fn decode_test_audio_synth_result(bytes: [u8]) -> AudioSynthResult fails { zonda
             composition_id,
             track_id,
             clip_id,
+            timing,
+            words,
         }
     } catch { de => fail zonda.proto.map_reader_doc_err(de) }
     res.validate()?
@@ -272,6 +308,12 @@ test "AudioSynthRequest, AudioSynthResult, and AudioSynthDaemonRequest enforce s
     }
     res.validate()?
     assert decode_test_audio_synth_result(std.bytes.of_str(encode_test_audio_synth_result(res)))? == res
+    // What was not measured or told is left out, as before there was any of it.
+    for name in ["speech_", "silence_spans", "words"] { assert !encode_test_audio_synth_result(res).contains(name) }
+    let timed = res.clone()
+    timed.timing = .Some(mix.SpeechTiming { speech_start_ms: 200, speech_end_ms: 900, silence_spans: [mix.SilenceSpan { start_ms: 0, end_ms: 200 }] })
+    timed.words = [zonda.tools.WordTimestamp { word: "¡\"Olé\"!", start_ms: 210, end_ms: 900 }]
+    assert decode_test_audio_synth_result(std.bytes.of_str(encode_test_audio_synth_result(timed)))? == timed
 
     for bad_path in ["", "assets/", "/assets/a.wav", "assets\\a.wav", "assets/../a.wav", "docs/a.wav", "assets/a\0.wav"] {
         let bad_res = AudioSynthResult {
@@ -557,7 +599,7 @@ fn run_voice_scenario(
     resolved_text: str,
     tx_status: str,
     tx_body: str,
-) -> VoiceRun needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks, media_import.MediaImportFfi, zonda.https_client.HttpsFfi } fails { std.sys.IoError, zonda.doc.DocError, zonda.secrets.SecretError } {
+) -> VoiceRun needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks, media_import.MediaImportFfi, mix.MixFfi, zonda.https_client.HttpsFfi } fails { std.sys.IoError, zonda.doc.DocError, zonda.secrets.SecretError } {
     let project = seeded_voice_project(root, name)?
     let config = std.path.join(root, "${name}-cfg")
     std.sys.Fs.create_dir_mode(config, 0o700u32)?
@@ -605,7 +647,7 @@ fn run_voice_scenario(
 }
 
 test "voiceover job synthesizes WAV, probes exact ticks, imports, places AudioTrack, and redacts secrets" {
-    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi, zonda.https_client.HttpsFfi } {
+    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi, mix.MixFfi, zonda.https_client.HttpsFfi } {
         let td = std.test.TempDir.with_prefix("zondad_voice_e2e_ok_")?
         defer std.test.TempDir.close_quiet(move td)
         let req = AudioSynthRequest {
@@ -634,6 +676,8 @@ test "voiceover job synthesizes WAV, probes exact ticks, imports, places AudioTr
         let parsed = decode_test_audio_synth_result(std.bytes.of_str(res_raw))?
         assert parsed.job_id == "media-job-1"
         assert parsed.duration_ticks == zonda.time.Ticks.from_millis(500)?
+        // A tone from start to end, by a program that tells no words.
+        assert parsed.timing == .Some(mix.SpeechTiming { speech_start_ms: 0, speech_end_ms: 500, silence_spans: [] }) && parsed.words.is_empty()
         assert parsed.deliverable_id == .Some("deliv-video")
         assert parsed.composition_id == .Some("comp-video")
         assert parsed.track_id == .Some("audio-voiceover-1")
@@ -642,7 +686,7 @@ test "voiceover job synthesizes WAV, probes exact ticks, imports, places AudioTr
 }
 
 test "voiceover job with Copy Doc stages text_file_path and records source_copy_doc_path" {
-    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi, zonda.https_client.HttpsFfi } {
+    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi, mix.MixFfi, zonda.https_client.HttpsFfi } {
         let td = std.test.TempDir.with_prefix("zondad_voice_copydoc_job_")?
         defer std.test.TempDir.close_quiet(move td)
         let req = AudioSynthRequest {
@@ -665,7 +709,7 @@ test "voiceover job with Copy Doc stages text_file_path and records source_copy_
 }
 
 test "corrupt WAV, timeline overflow, refused tx, and symlink/FIFO outputs fail cleanly with full rollback" {
-    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi, zonda.https_client.HttpsFfi } {
+    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi, mix.MixFfi, zonda.https_client.HttpsFfi } {
         let td = std.test.TempDir.with_prefix("zondad_voice_adv_")?
         defer std.test.TempDir.close_quiet(move td)
         put_text(std.path.join(td.path(), "secret.txt"), "private")?
@@ -770,7 +814,7 @@ fn run_voice_against_server(
     name: str,
     mode: str,
     requests: u64,
-) -> VoiceHttpRun needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks, media_import.MediaImportFfi, zonda.https_client.HttpsFfi } fails { std.sys.IoError, zonda.doc.DocError, zonda.secrets.SecretError, zonda.time.TimeError, media_import.MediaError } {
+) -> VoiceHttpRun needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks, media_import.MediaImportFfi, mix.MixFfi, zonda.https_client.HttpsFfi } fails { std.sys.IoError, zonda.doc.DocError, zonda.secrets.SecretError, zonda.time.TimeError, media_import.MediaError } {
     let project = seeded_voice_project(root, name)?
     let config = std.path.join(root, "${name}-cfg")
     std.sys.Fs.create_dir_mode(config, 0o700u32)?
@@ -831,7 +875,7 @@ fn run_voice_against_server(
 }
 
 test "voice commits detect and repair provenance overwritten between read and transaction" {
-    provide { Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, zonda.https_client.HttpsFfi } {
+    provide { Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, mix.MixFfi, zonda.https_client.HttpsFfi } {
         let td = std.test.TempDir.with_prefix("zondad_voice_race_")?
         defer std.test.TempDir.close_quiet(move td)
         let run = run_voice_against_server(td.path(), "race", "race", 2)?
@@ -848,7 +892,7 @@ test "voice commits detect and repair provenance overwritten between read and tr
 }
 
 test "voice commits treat an already-committed asset as success after a lost or malformed answer" {
-    provide { Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, zonda.https_client.HttpsFfi } {
+    provide { Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, mix.MixFfi, zonda.https_client.HttpsFfi } {
         let td = std.test.TempDir.with_prefix("zondad_voice_lost_")?
         defer std.test.TempDir.close_quiet(move td)
         for mode in ["lost500", "bad200"] {
