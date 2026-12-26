@@ -89,7 +89,7 @@ toolchain.
   build for good. This is the way back if HarfBuzz fails us.
 - *The HarfBuzz of the system:* every update of a user's machine could wrap a text elsewhere.
 - *Emojis as bitmaps* (`NotoColorEmoji.ttf`): 136 pixels, too few for a post, and twice the size.
-- *Fetching the emoji font like HarfBuzz:* it is 5.0 MB, 2.4 MB of them in the repository, and changes about
+- *Fetching the emoji font like HarfBuzz:* it is 5.0 MB, 3.7 MB in the repository, and changes about
   once a year. Not worth a build that needs the network.
 - *The text of `ui`:* it breaks lines at spaces only, uses the fonts of the system and knows only the
   simplest scripts.
