@@ -284,36 +284,36 @@ export-open-button = Export
 export-open-tooltip = Export (Mod+E)
 export-drawer-title = Export
 export-drawer-close = Close
-export-deliverables-heading = Deliverables
-export-select-all = Select All
-export-no-deliverables = Add a deliverable to this project before exporting.
-export-no-project = Open or create a project to configure and run exports.
-export-profile-heading = Format
+export-deliverables-heading = What do you want to save?
+export-select-all = Pick all
+export-no-deliverables = There is nothing to export yet. Make a page or a video first.
+export-no-project = Open or make a project first.
+export-profile-heading = File type
 export-profile-mp4-label = MP4
-export-profile-mp4-desc = Timed video · H.264 + AAC 48kHz
+export-profile-mp4-desc = Plays everywhere. H.264 picture, AAC sound at 48 kHz.
 export-profile-png-label = PNG
-export-profile-png-desc = Lossless RGBA raster
+export-profile-png-desc = Exact colours and sharp text. Can be see-through. Larger files.
 export-profile-jpg-label = JPG
-export-profile-jpg-desc = Compressed high-quality photo
+export-profile-jpg-desc = Small files for photos, accepted everywhere.
 export-profile-webp-label = WebP
-export-profile-webp-desc = Compact web raster
+export-profile-webp-desc = Smallest files, for websites.
 export-profile-pdf-label = PDF
 export-profile-pdf-desc = Multi-page vector/print PDF
-export-start-button = Start Export
-export-start-selected-button = Export { $count } Deliverables
-export-jobs-heading = Jobs
-export-jobs-empty = No export jobs run yet.
-export-state-queued = Queued
-export-state-running = Exporting
-export-state-completed = Completed
-export-state-failed = Failed
+export-start-button = Pick something to export
+export-start-selected-button = Export { $count } things
+export-jobs-heading = Your files
+export-jobs-empty = What you export shows here.
+export-state-queued = Waiting
+export-state-running = Working
+export-state-completed = Done
+export-state-failed = Didn’t work
 export-state-cancelled = Cancelled
-export-job-progress-frames = { $current } / { $total } frames · { $percent }%
+export-job-progress-frames = { $percent }% · frame { $current } of { $total }
 export-cancel-button = Cancel
-export-reveal-button = Reveal
-export-reveal-ready = Output ready at { $path }
-export-reveal-failed = Could not reveal output: { $reason }
-export-action-failed = Export failed: { $reason }
+export-reveal-button = Show in folder
+export-reveal-ready = Your file is { $path } in the project’s folder
+export-reveal-failed = The folder could not be opened: { $reason }
+export-action-failed = The export did not work. { $reason }
 
 # Interactive Canvas Layer Selection, Move & Scale (U4b)
 canvas-selection-bounds-label = Selected layer bounds
@@ -619,46 +619,40 @@ transcript-word-count = { $count ->
     [one] { $count } word
    *[other] { $count } words
 }
-transcript-lang-badge = Lang: { $lang }
-transcript-playhead-label = Playhead
+transcript-lang-badge = In { $lang }
+transcript-playhead-label = Now
 transcript-selector-label = Transcripts
-transcript-empty-static-title = No timeline here
-transcript-empty-static-body = Transcripts belong to timed Deliverables. Switch to one to see its words.
-transcript-empty-none-title = No transcript loaded
-transcript-empty-none-body = Transcribe this composition to see its words here.
-transcript-selection-hint = Click a word to seek. Use Span to mark a range, then Cut.
+transcript-empty-static-title = Stills have no words to cut
+transcript-empty-static-body = Open a video to see what is said in it.
+transcript-empty-none-title = No words yet
+transcript-empty-none-body = Ask the AI to transcribe this video. Then you can cut it by its words.
+transcript-selection-hint = Press a word to go there and pick it
 transcript-selection-summary = { $count ->
-    [one] Selected #{ $start } ({ $count } word · { $from }–{ $to })
-   *[other] Selected #{ $start }–#{ $end } ({ $count } words · { $from }–{ $to })
+    [one] 1 word, { $time }: “{ $words }”
+   *[other] { $count } words, { $time }: “{ $words }”
 }
-transcript-extend-span-btn = Span
-transcript-extend-span-armed = Pick end…
-transcript-extend-span-tooltip = Then click another word to select everything between.
-transcript-mode-delete = Delete
-transcript-mode-keep = Keep
-transcript-btn-cut = Cut
+transcript-btn-cut = Cut these words
 transcript-btn-cut-pending = Cutting…
-transcript-btn-cut-tooltip = Cut the selected words from the timeline. Can be undone.
-transcript-btn-clear = Clear
-transcript-btn-undo = Undo
-transcript-btn-undo-tooltip = Undo the last change
-transcript-word-seek-tooltip = Jump to { $time }
+transcript-word-seek-tooltip = Go to { $time }
 transcript-truncated-notice = Showing first { $shown } of { $total } words
-transcript-cut-tx-label = Transcript cut ({ $transcript }: #{ $start }–#{ $end })
-transcript-cut-applied-notice = Cut applied. Undo reverses it.
-transcript-cut-failed = Transcript cut failed: { $reason }
-transcript-err-comp-not-found = Composition { $id } was not found in the project.
-transcript-err-comp-not-timed = Composition { $id } is static and has no timeline.
-transcript-err-not-found = Transcript { $id } was not found in the project.
-transcript-err-doc-not-loaded = Transcript document { $id } is not loaded yet.
-transcript-err-no-selection = Select at least one word before cutting.
-transcript-err-word-out-of-range = Word #{ $index } is out of range ({ $count } words available).
-transcript-err-cannot-delete-all = Cannot delete all { $count } words; at least one word must remain.
-transcript-err-no-removable-ranges = Kept word span already covers the entire timeline; nothing to cut.
-transcript-err-exceeds-duration = Transcript span exceeds the composition timeline duration.
-transcript-err-shared-across-compositions = Transcript { $transcript } is also used by composition { $other }.
-transcript-err-protocol = Could not construct valid transcript cut transaction: { $reason }
-transcript-err-stale-project = Active project changed before transcript cut could be dispatched.
+transcript-cut-tx-label = Cut { $count ->
+    [one] 1 word
+   *[other] { $count } words
+}
+transcript-cut-applied-notice = Cut. Undo brings the words back.
+transcript-cut-failed = The words could not be cut: { $reason }
+transcript-err-comp-not-found = { $id } is not in this project any more.
+transcript-err-comp-not-timed = { $id } is a still, so there is nothing to cut.
+transcript-err-not-found = The transcript { $id } is not in this project any more.
+transcript-err-doc-not-loaded = The words of { $id } are still loading.
+transcript-err-no-selection = Pick at least one word first.
+transcript-err-word-out-of-range = Word { $index } does not exist: there are { $count }.
+transcript-err-cannot-delete-all = You can’t cut all { $count } words. Leave at least one.
+transcript-err-no-removable-ranges = These words fill the whole film, so there is nothing to cut.
+transcript-err-exceeds-duration = The words go on after the film ends.
+transcript-err-shared-across-compositions = The transcript { $transcript } is also used in { $other }, which a cut would break.
+transcript-err-protocol = The cut could not be made: { $reason }
+transcript-err-stale-project = Another project was opened before the cut was made.
 
 # Top bar history entry and dismissible error banner
 history-open-button = Versions
@@ -954,24 +948,24 @@ video-gen-err-invalid-field = One or more optional identifiers are invalid.
 video-gen-started-notice = Video generation job { $jobId } started.
 
 # AI Image Inpaint & Magic Erase (inpaint_edit) Mask Overlay Mode
-inpaint-mask-overlay-title = Mask Overlay Mode
+inpaint-mask-overlay-title = Mark what should change
 inpaint-mask-tool-rect = Box
 inpaint-mask-tool-brush = Brush
-inpaint-mask-clear = Clear
-inpaint-mask-erase = Erase
-inpaint-mask-fill = Fill
+inpaint-mask-clear = Start over
+inpaint-mask-erase = Remove it
+inpaint-mask-fill = Replace it
 inpaint-mask-cancel = Cancel
-inpaint-mask-prompt-placeholder = Optional fill prompt (leave empty for Magic Erase)
-inpaint-mask-hint = Drag over the image to mask a region. Press Escape to cancel without editing.
+inpaint-mask-prompt-placeholder = What should be there instead?
+inpaint-mask-hint = Drag over what should go. Then remove it, or say what comes in its place.
 palette-cmd-inpaint-mask-overlay = Magic Erase / Generative Fill Mask Overlay
-inpaint-mask-err-no-selected-layer = Select an unlocked Image Layer before opening Mask Overlay Mode.
-inpaint-mask-err-layer-not-found = Target Image Layer was not found on the active page.
-inpaint-mask-err-not-image-layer = Mask Overlay Mode only supports Image Layers.
-inpaint-mask-err-layer-locked = Unlock this Image Layer before running Magic Erase or Generative Fill.
-inpaint-mask-err-layer-hidden = Make this Image Layer visible before running Magic Erase or Generative Fill.
-inpaint-mask-err-empty-mask = Draw at least one box or brush mask region before submitting.
-inpaint-mask-err-prompt-too-long = Prompt exceeds the maximum allowed byte length.
-inpaint-mask-err-invalid-request = Mask edit request failed validation bounds.
+inpaint-mask-err-no-selected-layer = Pick a picture that isn’t locked first.
+inpaint-mask-err-layer-not-found = That picture is not on this page any more.
+inpaint-mask-err-not-image-layer = This works on pictures only.
+inpaint-mask-err-layer-locked = The picture is locked. Unlock it first.
+inpaint-mask-err-layer-hidden = The picture is hidden. Show it first.
+inpaint-mask-err-empty-mask = Mark something on the picture first.
+inpaint-mask-err-prompt-too-long = That text is too long.
+inpaint-mask-err-invalid-request = This can’t be done as marked. Start over and mark it again.
 
 # Signing in to an agent (redesign A1)
 chat-agent-status-signed-out = Signed out
@@ -1103,3 +1097,109 @@ media-import-many-notice = { $count ->
     [one] Imported 1 file
    *[other] Imported { $count } files
 }
+
+# R5: the player, the timeline, the transcript, the mask and export
+r5-player-play = Play
+r5-player-play-tip = Play (Space)
+r5-player-pause = Pause
+r5-player-pause-tip = Pause (Space)
+r5-player-start = Go to the start
+r5-player-start-tip = Go to the start (Home)
+r5-player-back = One frame back
+r5-player-back-tip = One frame back (←)
+r5-player-forward = One frame forward
+r5-player-forward-tip = One frame forward (→)
+r5-player-loop = Repeat
+r5-player-loop-tip = Start again at the end (L)
+r5-player-mute = Sound off
+r5-player-mute-tip = Turn the sound off (M)
+r5-player-unmute = Sound on
+r5-player-unmute-tip = Turn the sound on (M)
+r5-player-volume = Volume
+r5-player-volume-tip = Volume: { $percent }%
+r5-player-volume-wheel = Volume: { $percent }%. Turn the wheel to change it
+r5-player-now = Where you are
+r5-player-now-of = Where you are. The whole film is { $whole } long
+r5-player-whole = Whole length
+r5-pane = Player and timeline
+r5-timeline-hint = Press a clip to split, trim or move it
+r5-timeline-empty = Clips that you add show here
+r5-timeline-ruler = Place in the film
+r5-timeline-ruler-tip = Press or drag to go there. Turn the wheel to zoom.
+r5-zoom-out = Zoom out
+r5-zoom-out-tip = See more of the film (-)
+r5-zoom-fit = Fit
+r5-zoom-fit-tip = See the whole film (0)
+r5-zoom-in = Zoom in
+r5-zoom-in-tip = See it closer (+)
+r5-overview = What part you see
+r5-overview-tip = Drag to see another part (Page Up, Page Down)
+r5-clip-split = Split
+r5-clip-split-tip = Make two clips here, at the playhead (S)
+r5-clip-trim-start = Trim start
+r5-clip-trim-start-tip = Take off what comes before the playhead, or a little when it is elsewhere ([)
+r5-clip-trim-end = Trim end
+r5-clip-trim-end-tip = Take off what comes after the playhead, or a little when it is elsewhere (])
+r5-clip-earlier = Earlier
+r5-clip-earlier-tip = Move it a little earlier (,)
+r5-clip-later = Later
+r5-clip-later-tip = Move it a little later (.)
+r5-clip-remove = Remove
+r5-clip-remove-tip = Remove it and close the gap (Delete)
+r5-clip-sound-note = Sound can’t be cut here yet
+r5-clip-tip = { $name }. Starts at { $start }, { $duration } long. Drag it to move it, or its ends to trim it.
+r5-drag-start = Starts at { $at }, { $long } long
+r5-drag-end = Ends at { $at }, { $long } long
+r5-drag-end-short = Ends at { $at }
+r5-drag-move = Starts at { $at }
+r5-crowd-captions = { $count ->
+    [one] 1 caption
+   *[other] { $count } captions
+}
+r5-crowd-clips = { $count ->
+    [one] 1 clip
+   *[other] { $count } clips
+}
+r5-crowd-tip = Press to come closer
+r5-transcript-pick-hint = Shift+click picks up to there. Esc lets go
+r5-transcript-keep = Keep only these
+r5-transcript-cut-tip = Takes { $time } out of the film. You can undo it.
+r5-transcript-keep-tip = Takes the other { $time } out of the film. You can undo it.
+r5-seconds = { $whole }.{ $tenth } s
+r5-find-tip = Find a word (Ctrl+F)
+r5-find-none = Not found
+r5-find-count = { $current } of { $total }
+r5-mask-rect-tip = Drag a box over it
+r5-mask-brush-tip = Paint over it
+r5-mask-clear-tip = Take all marks away
+r5-mask-erase-tip = Take what is marked out of the picture (Enter)
+r5-mask-fill-tip = Put what you wrote in its place (Enter)
+r5-mask-cancel-tip = Leave the picture as it is (Esc)
+r5-export-video = Video, { $long }
+r5-export-pictures = { $count ->
+    [one] 1 picture
+   *[other] { $count } pictures
+}
+r5-export-for-reels = for Reels, Stories and TikTok
+r5-export-for-stories = for Stories
+r5-export-for-youtube = for YouTube and screens
+r5-export-for-screens = for screens
+r5-export-for-posts = for Instagram posts
+r5-export-start-video = Export the video
+r5-export-start-pictures = { $count ->
+    [one] Export the picture
+   *[other] Export { $count } pictures
+}
+r5-export-under-way = It is being made, see below
+r5-export-beside = This makes a new file. The ones you have stay as they are.
+r5-export-copy-why = Copy the details
+r5-export-why-busy = A lot is being exported already. Wait until some of it is done.
+r5-export-why-full = There is no room left on the disk. Make some and try again.
+r5-export-why-closed = Files can’t be saved in the project’s folder. Check that it isn’t locked.
+r5-export-why-missing = A file that is used here can’t be found. Put it back or choose another one.
+r5-export-why-unreadable = A picture, video or sound that is used here can’t be read. Choose another one.
+r5-export-why-graphics = The graphics card couldn’t do it. Close other programs and try again.
+r5-export-why-other = Try again. If it keeps happening, copy the details and ask for help.
+r5-export-why-gone = the file isn’t there any more.
+r5-export-why-folder = no program that shows folders was found.
+r5-export-why-elsewhere = the file isn’t in the project’s own folder.
