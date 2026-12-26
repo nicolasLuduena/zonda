@@ -1,0 +1,139 @@
+/// Editing photos on a video track: every edit leaves them without a place in a source and at speed 1.
+namespace zonda.engine
+
+priv fn ph_rate(num: i64) -> zonda.time.Rational fails { zonda.time.TimeError } { zonda.time.Rational.new(num, 1)? }
+
+/// Two video tracks and an overlay: a video, a photo from 1 s to 3 s and a video on the first.
+priv fn ph_bus() -> CommandBus fails { EngineError, zonda.doc.DocError, zonda.time.TimeError } {
+    let p = zonda.doc.Project.new("Photos", "2026-12-24T10:00:00Z")?
+    p.media.insert("video", tc_media("video", .Video, "assets/v.mp4", .Some(4_000)))
+    p.media.insert("photo", tc_media("photo", .Image, "assets/p.png", .None))
+    p.media.insert("other", tc_media("other", .Image, "assets/o.png", .None))
+    p.media.insert("sound", tc_media("sound", .Audio, "assets/s.wav", .Some(4_000)))
+    p.compositions.insert(TC_COMP.clone(), zonda.doc.Composition { id: TC_COMP, name: "Main", body: .Timed { timeline: zonda.doc.Timeline {
+        width: 1080, height: 1920, background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255), frame_rate: zonda.time.FrameRate.new(30, 1)?, duration: tc_ms(10_000)
+        tracks: [
+            tc_track("v", .Video, [tc_clip("v1", "video", 0, 1_000, 500)?, tc_clip("p1", "photo", 1_000, 2_000, 0)?, tc_clip("v2", "video", 3_000, 1_000, 0)?])
+            tc_track("w", .Video, [])
+            tc_track("o", .Overlay, [tc_clip("o1", "photo", 0, 1_000, 0)?])
+        ]
+    } } })
+    CommandBus.new(move p)?
+}
+
+/// A track's clips in playing order, as `id:media start+length@source`, in milliseconds. Anything but speed 1 is marked.
+priv fn ph_row(p: zonda.doc.Project, track: str) -> str fails { EngineError } {
+    let line = find_timeline(p, TC_COMP)?
+    let clips = line.tracks[find_track_index(line, track)?].clips.clone()
+    clips.sort_by(|a, b| a.timeline_in.cmp(b.timeline_in))
+    let out: Vec<str> = []
+    for c in clips {
+        let speed = if c.playback_rate.num() == c.playback_rate.den() { "" } else { "!" }
+        out.push("${c.id}:${c.media_id} ${c.timeline_in.value / 705_600}+${c.duration.value / 705_600}@${c.source_in.value / 705_600}$speed")
+    }
+    std.text.join(out, ", ")
+}
+
+/// Does `command`, checks the row, and that undo and redo lead there and back.
+priv fn ph_does(command: zonda.proto.Command, track: str, want: str) fails { EngineError, zonda.proto.ProtoError, zonda.doc.DocError, zonda.time.TimeError } {
+    let bus = ph_bus()?
+    let before = bus.project().compositions
+    let _ = bus.commit(zonda.proto.Transaction.single("edit", command.clone())?, "2026-12-24T10:01:00Z")?
+    let after = bus.project()
+    after.validate()?
+    let row = ph_row(after, track)?
+    assert row == want
+    let _ = bus.undo()?
+    assert bus.project().compositions == before
+    let _ = bus.redo()?
+    assert bus.project().compositions == after.compositions
+}
+
+/// A second photo, a second long.
+priv fn ph_add(start: i64, from: i64, rate: i64) -> zonda.proto.Command fails { zonda.time.TimeError } {
+    let clip = tc_clip("p2", "photo", start, 1_000, from)?
+    clip.playback_rate = ph_rate(rate)?
+    .AddClip { composition_id: TC_COMP, track_id: "v", clip }
+}
+
+priv fn ph_move(track: str, start: i64) -> zonda.proto.Command {
+    .MoveClip { composition_id: TC_COMP, track_id: "v", clip_id: "p1", target_track_id: .Some(track.clone()), new_timeline_in: tc_ms(start) }
+}
+
+priv fn ph_trim(start: i64, length: i64, from: i64) -> zonda.proto.Command {
+    .TrimClip { composition_id: TC_COMP, track_id: "v", clip_id: "p1", timeline_in: tc_ms(start), duration: tc_ms(length), source_in: tc_ms(from) }
+}
+
+priv fn ph_update(clip: str, media: Option<str> = .None, from: Option<i64> = .None, rate: Option<zonda.time.Rational> = .None) -> zonda.proto.Command {
+    .UpdateClip {
+        composition_id: TC_COMP, track_id: "v", clip_id: clip.clone(), name: .None, media_id: media.clone(), timeline_in: .None, duration: .None
+        source_in: if from is .Some(ms) { .Some(tc_ms(ms)) } else { .None }, playback_rate: rate, opacity: .None, transform: .None
+    }
+}
+
+priv fn ph_ripple(from: i64, to: i64) -> zonda.proto.Command fails { zonda.time.TimeError } {
+    .RippleDelete { composition_id: TC_COMP, target: .Range { track_id: .None, range: zonda.time.TimeRange.from_start_duration(tc_ms(from), tc_ms(to - from))? } }
+}
+
+test "a photo goes before, between or after videos, and can be moved to another video track" {
+    ph_does(ph_add(5_000, 0, 1)?, "v", "v1:video 0+1000@500, p1:photo 1000+2000@0, v2:video 3000+1000@0, p2:photo 5000+1000@0")?
+    ph_does(ph_move("w", 0), "w", "p1:photo 0+2000@0")?
+    ph_does(ph_move("v", 4_000), "v", "v1:video 0+1000@500, v2:video 3000+1000@0, p1:photo 4000+2000@0")?
+    // The two kinds of track stay apart.
+    let bus = ph_bus()?
+    assert (try bus.commit(zonda.proto.Transaction.single("edit", ph_move("o", 5_000))?, "2026-12-24T10:01:00Z")) is .Err(.IncompatibleTrackKind { .. })
+}
+
+test "trimming a photo changes only where and how long it shows, also past its first length" {
+    // What a window or an agent sends for a trim at the start: a source that moves along.
+    ph_does(ph_trim(1_500, 1_500, 500), "v", "v1:video 0+1000@500, p1:photo 1500+1500@0, v2:video 3000+1000@0")?
+    ph_does(ph_trim(1_000, 700, 0), "v", "v1:video 0+1000@500, p1:photo 1000+700@0, v2:video 3000+1000@0")?
+    let bus = ph_bus()?
+    for command in [zonda.proto.Command.RemoveClip { composition_id: TC_COMP, track_id: "v", clip_id: "v2" }, ph_trim(1_000, 9_000, 0)] {
+        let _ = bus.commit(zonda.proto.Transaction.single("edit", command.clone())?, "2026-12-24T10:01:00Z")?
+    }
+    assert ph_row(bus.project(), "v")? == "v1:video 0+1000@500, p1:photo 1000+9000@0"
+}
+
+test "a split photo is two photos, each from the start" {
+    ph_does(.SplitClip { composition_id: TC_COMP, track_id: "v", clip_id: "p1", split_at: tc_ms(1_700), new_clip_id: "p2", new_clip_name: .None }, "v"
+        "v1:video 0+1000@500, p1:photo 1000+700@0, p2:photo 1700+1300@0, v2:video 3000+1000@0")?
+}
+
+test "a ripple delete at the end, at the start and inside a photo leaves it without a source place" {
+    ph_does(ph_ripple(2_000, 3_500)?, "v", "v1:video 0+1000@500, p1:photo 1000+1000@0, v2:video 2000+500@500")?
+    ph_does(ph_ripple(500, 1_600)?, "v", "v1:video 0+500@500, p1:photo 500+1400@0, v2:video 1900+1000@0")?
+    ph_does(ph_ripple(1_400, 2_000)?, "v", "v1:video 0+1000@500, p1:photo 1000+400@0, p1-r:photo 1400+1000@0, v2:video 2400+1000@0")?
+    ph_does(.RippleDelete { composition_id: TC_COMP, target: .Clip { track_id: "v", clip_id: "p1" } }, "v", "v1:video 0+1000@500, v2:video 1000+1000@0")?
+}
+
+test "a clip whose video is swapped for a photo starts at 0 at speed 1, and a photo takes neither" {
+    ph_does(ph_update("v1", .Some("photo")), "v", "v1:photo 0+1000@0, p1:photo 1000+2000@0, v2:video 3000+1000@0")?
+    ph_does(ph_update("p1", .Some("other")), "v", "v1:video 0+1000@500, p1:other 1000+2000@0, v2:video 3000+1000@0")?
+    ph_does(ph_update("p1", .Some("video")), "v", "v1:video 0+1000@500, p1:video 1000+2000@0, v2:video 3000+1000@0")?
+    for (command, field) in [
+        (ph_update("p1", .None, .Some(1)), "clip.source_in"), (ph_update("p1", .None, .None, .Some(ph_rate(2)?)), "clip.playback_rate")
+        (ph_update("v1", .Some("photo"), .Some(500)), "clip.source_in"), (ph_add(5_000, 1, 1)?, "clip.source_in"), (ph_add(5_000, 0, 2)?, "clip.playback_rate")
+        (ph_update("p1", .Some("sound")), "clip.media_id")
+    ] {
+        let bus = ph_bus()?
+        assert (try bus.commit(zonda.proto.Transaction.single("edit", command.clone())?, "2026-12-24T10:01:00Z")) is .Err(.Doc(.InvalidField { field: f, .. })) && f == field
+    }
+}
+
+test "a transcript cut through a photo on a video track leaves it without a source place" {
+    let doc = tc_doc("tr", "en", [("one", 0, 500), ("two", 1_000, 1_500), ("three", 2_000, 2_500)])
+    let project = tc_project(doc, 3_000, 0)?
+    let comp = project.compositions.lookup(TC_COMP) ?? fail zonda.doc.DocError.MissingReference { kind: "composition", id: TC_COMP }
+    let timeline = find_timeline(project, TC_COMP)?
+    timeline.tracks[0] = tc_track("track-video", .Video, [tc_clip("v1", "media-video", 0, 500, 0)?, tc_clip("p1", "media-badge", 500, 2_500, 0)?])
+    comp.body = .Timed { timeline }
+    project.compositions.insert(TC_COMP.clone(), move comp)
+    let bus = tc_bus(project, doc)?
+    let _ = bus.commit(tc_tx(tc_cut("tr", .DeleteSpans, [tc_words(1, 1)]))?, "2026-12-24T10:01:00Z")?
+    let row = ph_row(bus.project(), "track-video")?
+    assert row.contains("p1:media-badge 500+") && row.contains("p1-r:media-badge ")
+    for part in row.split(", ") { assert part.ends_with("@0") }
+    let _ = bus.undo()?
+    assert ph_row(bus.project(), "track-video")? == "v1:media-video 0+500@0, p1:media-badge 500+2500@0"
+}
