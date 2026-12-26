@@ -47,7 +47,7 @@ test "the bundled services are valid, and each can do what it says" {
     assert bundled_service_recipes() == recipes
     for r in recipes {
         for c in r.capabilities {
-            let kind: MediaToolKind = match c { "voiceover" => .AudioSynth, "images" => .ImageGen, "video" => .VideoGen, "cutout" => .MatteSegment, _ => .Transcribe }
+            let kind: MediaToolKind = match c { "voiceover" => .AudioSynth, "sfx" => .SoundEffect, "images" => .ImageGen, "video" => .VideoGen, "cutout" => .MatteSegment, _ => .Transcribe }
             assert r.tools.any(|t| t.kind == kind)
         }
         for t in r.tools {
@@ -102,6 +102,33 @@ test "ElevenLabs sends the audio and when each character is said in one answer" 
     let .Some(alignment) = cfg.result.character_alignment else { assert false; return }
     assert alignment.paths == ["alignment", "normalized_alignment"] && alignment.characters_field == "characters"
     assert read_tool(tool.to_json_str())? == tool
+}
+
+test "ElevenLabs makes sound effects with the key of its voices, and no choice of a voice or model reaches them" {
+    let recipe = bundled_service_recipes()[0]
+    assert recipe.capabilities == ["voiceover", "sfx"] && [t.id.clone() for t in recipe.tools] == ["zonda.service.elevenlabs.voiceover", "zonda.service.elevenlabs.sfx"]
+    let tool = recipe.tools[1]
+    let .Some(.HttpAsync(cfg)) = tool.backend else { assert false; return }
+    assert tool.kind == .SoundEffect && tool.name == "ElevenLabs Sound Effects" && cfg.submit.method == .Post
+    assert cfg.submit.url == "https://api.elevenlabs.io/v1/sound-generation?output_format=mp3_44100_128"
+    assert cfg.submit.headers.lookup("xi-api-key") == .Some("$${secret:elevenlabs_api_key}") && cfg.submit.headers.len() == 1
+    assert cfg.submit.body_template.encode() == r#"{"duration_seconds":"{duration_secs}","prompt_influence":0.3,"text":"{prompt}"}"#
+    assert cfg.result.response_mode == .RawBinary && cfg.result.output_extension == "mp3" && cfg.poll is .None
+    assert cfg.timeout_ms <= MAX_MEDIA_TOOL_TIMEOUT_MS && cfg.max_response_bytes <= MAX_HTTP_RESPONSE_BYTES && cfg.max_download_bytes == 16_777_216
+    assert read_tool(tool.to_json_str())? == tool
+    for (kind, id) in [(ServiceOptionKind.Voice, "v-1"), (.Model, "eleven_flash_v2_5")] {
+        let .Some(choice) = recipe.choice(kind) else { assert false; return }
+        assert tool.with_choice(choice, id) == tool && recipe.tools[0].with_choice(choice, id) != recipe.tools[0]
+    }
+}
+
+test "a tool for sound effects says which file of sound it makes" {
+    let good = raw_tool(r#"{"response_mode":"raw_binary","output_extension":"mp3"}"#, "").replace("audio_synth", "sound_effect")
+    assert read_tool(good)?.kind == .SoundEffect
+    for bad in [good.replace("\"output_extension\":\"mp3\"", "\"output_extension\":\"png\""), good.replace("binary_artifact", "whisper_json")] { assert (try read_tool(bad)) is .Err(_) }
+    let near = r#"{"schema_version":1,"id":"t.near","name":"T","version":"1","kind":"sound_effect","output_format":"binary_artifact","args_template":[],"backend":{"type":"subprocess","binary":"sox","args_template":["{prompt}","{output_path}"],"env":{},"timeout_ms":1000,"max_output_bytes":1000EXT}}"#
+    assert read_tool(near.replace("EXT", ",\"output_extension\":\"wav\""))?.kind == .SoundEffect
+    assert (try read_tool(near.replace("EXT", ""))) is .Err(_)
 }
 
 fn tool_giving(fields: str) -> str { raw_tool("{$fields,\"output_extension\":\"mp3\"}", "") }
