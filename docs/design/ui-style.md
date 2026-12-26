@@ -28,7 +28,7 @@ Take colours only from `desk.theme`. Every token is opaque, has one job, and exi
 
 ## Values
 
-Every panel in `apps/zonda_ui` is made of the pieces of `apps/kit`, and no panel writes a corner, a gap, a padding, a letter size or a height as a number: it takes the name from `kit`. `apps/zonda_ui/style_tests.blood` reads the code of the window and fails with the file and the line where one does. What has a reason to be a number is in that test's one list, with the reason: pictures and the canvas, the lanes and the ruler of the timeline, how much of a long list is seen, and what the project itself holds. Before adding to it, look for a value below that fits.
+Every panel in `apps/zonda_ui` is made of the pieces of `apps/kit`, and no panel writes a corner, a gap, a padding, a letter size or a height as a number: it takes the name from `kit`. `apps/zonda_ui/style_tests.blood` reads the code of the window and fails with the file and the line where one does. What has a reason to be a number is in that test's one list, with the reason: pictures and the canvas, the lanes and the ruler of the timeline, how much of a long list is seen, and what the project itself holds. An exception names the value, like `min_h: 74.0`, not the line, so another number on the same line still fails. Before adding to it, look for a value below that fits.
 
 | | Values |
 |---|---|
