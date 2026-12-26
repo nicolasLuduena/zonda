@@ -7,8 +7,8 @@ namespace zondad
 pub const IMAGE_GEN_PATH: str = "/v1/media-jobs/image-gen"
 pub const VIDEO_GEN_PATH: str = "/v1/media-jobs/video-gen"
 
-/// How much longer than its tool an agent's call may take.
-const IMAGE_GRACE_MS: u64 = 30_000
+/// How long an agent's call waits for what its job makes. After that the agent gets the job itself.
+const JOB_WAIT_MS: u64 = 50_000
 
 pub fn generate() -> Group { Group { name: "generate", paths: [IMAGE_GEN_PATH, VIDEO_GEN_PATH] } }
 
@@ -88,24 +88,24 @@ const HOST_REFUSED: str = "AgentHost rejected operation: "
 /// of its folder (`map_daemon_error`).
 fn job_refusal(message: str) -> str { if message.starts_with("path traversal or symlink escape rejected: ") { message.clone() } else { "${HOST_REFUSED}${message}" } }
 
-/// An agent that waits for its picture. `who` is a client's [[Front.name]], `id` its request's, and
-/// `matte` says that it is a cutout, for which an agent waits as long as it takes.
-struct WaitingAgent { number: u64, who: u64, id: str, matte: bool = false, limit_ms: u64, until_ms: u64 }
+/// An agent that waits for what job `number` makes. `who` is a client's [[Front.name]], `id` its request's, and
+/// `matte` says that it is a cutout.
+struct WaitingAgent { number: u64, who: u64, id: str, matte: bool = false, until_ms: u64 }
 
-/// Starts the job that client `i` asked for over MCP. A video is worth a job id at once; for a
-/// picture the agent waits.
+/// Starts the job that client `i` asked for over MCP. A video is worth a job id at once; for the
+/// rest the agent waits, but not longer than [[JOB_WAIT_MS]].
 fn Front.start_agent_job(mut f: Front, i: u64, id: str, planned: MediaJobSpec, waits: bool) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
     let spec = planned.clone()
     spec.agent = f.clients[i].agent.clone()
-    let limit_ms = (match spec.tool.effective_backend() { .Subprocess(cfg) => cfg.timeout_ms, .HttpAsync(cfg) => cfg.timeout_ms }) + IMAGE_GRACE_MS
     let matte = spec.purpose is .Matte { .. }
-    let until_ms = if matte { std.u64.MAX } else { f.now.ms + limit_ms }
     if spec.voice is .Some(_) { spec.caller = f.name(i) }
     let started = try f.start_job(mut spec)
     match started {
-        // [[Front.job_ended]] answers the caller.
-        .Ok(_) if spec.caller != 0 => f.clients[i].call_id = id.clone(),
-        .Ok(_) if waits => f.media.waiting.push(WaitingAgent { number: spec.number, who: f.name(i), id: id.clone(), matte, limit_ms, until_ms }),
+        .Ok(_) if waits => {
+            // [[Front.job_ended]] answers who asked for a voice.
+            if spec.caller != 0 { f.clients[i].call_id = id.clone() }
+            f.media.waiting.push(WaitingAgent { number: spec.number, who: f.name(i), id: id.clone(), matte, until_ms: f.wait_until(i, JOB_WAIT_MS) })
+        }
         .Ok(record) => f.answer(i, tool_answer(id, as_value(job_response(record), false))),
         .Err(e) => f.answer(i, tool_refusal(id, "${HOST_REFUSED}${e.message}")),
     }
@@ -129,18 +129,30 @@ fn Front.answer_waiting(mut f: Front, number: u64, outcome: JobOutcome) needs { 
 }
 
 fn Front.answer_agent(mut f: Front, agent: WaitingAgent, reply: Reply) needs { std.sys.Net, std.sys.Poll } {
-    // An agent that left does not stop its job.
-    let .Some(i) = f.find(agent.who) else { return }
+    // An agent that left does not stop its job. One that asked for a voice may have its answer.
+    let .Some(i) = f.find_waiting(agent.who) else { return }
+    // The reply is a tool's already.
+    f.clients[i].call_id = ""
     f.answer(i, reply)
     f.settle(i)
 }
 
-/// Cancels the jobs that agents have waited for too long.
-fn Front.end_waiting(mut f: Front) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+/// Tells agents that have waited for too long which job they wait for. It goes on, and its tool ends it in time.
+fn Front.end_waiting(mut f: Front) needs { std.sys.Net, std.sys.Poll } {
     let waiting = std.mem.take(mut f.media.waiting)
     for agent in move waiting {
         if f.now.ms < agent.until_ms { f.media.waiting.push(agent); continue }
-        if f.media.store.by_number(agent.number) is .Some(record) { let _ = f.cancel_job(record.project_dir, record.job_id) }
-        f.answer_agent(agent, tool_refusal(agent.id, "${HOST_REFUSED}transport error: image_gen job timed out after ${agent.limit_ms} ms"))
+        let reply = match f.media.store.by_number(agent.number) {
+            .Some(record) => tool_answer(agent.id, as_value(job_goes_on(record), false)),
+            .None => tool_refusal(agent.id, "${HOST_REFUSED}media job `${job_id_of(agent.number)}` not found"),
+        }
+        f.answer_agent(agent, reply)
     }
+}
+
+/// [[job_response]] and what to do about it: calling the tool again would start a second job, and pay for it.
+fn job_goes_on(record: MediaJobRecord) -> str {
+    let body = job_response(record)
+    let message = "The job was started and has not ended yet; only this call stopped waiting for it. Do not call the tool again: that would start, and may bill, another job. Call `media_job_status` with `job_id` `${record.job_id}` until the job has ended."
+    "${body[..body.len() - 1]},\"message\":${quoted(message)}}"
 }

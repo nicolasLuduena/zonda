@@ -899,12 +899,35 @@ test "a voice is made in no project that is being deleted, and is told to whom a
             let g = job_front()?
             let who = g.new_client(listener)?
             if by_agent { g.start_agent_job(who, "9", voice_spec_for("/q"), true) } else { g.media_planned(who, .Start(voice_spec_for("/q"))) }
-            assert g.media.store.active_in("/q") && g.media.queue.len() == 1 && g.media.waiting.is_empty()
+            assert g.media.store.active_in("/q") && g.media.queue.len() == 1 && g.media.waiting.is_empty() != by_agent
             g.job_ended(1, .Succeeded { asset_id: "a", relative_path: "assets/a.wav", made: .Nothing }, g.media.queue[0].caller, .Some(.Ok { json: made.clone() }))
-            assert !g.media.store.active_in("/q")
+            assert !g.media.store.active_in("/q") && g.media.waiting.is_empty()
             let told = sent_to(listener)?
             assert told.starts_with("HTTP/1.1 200 ") && told.contains("\"revision\":4") != by_agent
             if by_agent { assert told.contains("\"id\":9") && told.contains("\"structuredContent\":{\"asset_id\":\"a\"}") }
+        }
+    }
+}
+
+test "an agent that waits too long for a voice gets to know the job, and the user's programs wait on" {
+    provide { std.sys.Host } {
+        let listener = any_port()?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let made = "{\"result\":{\"asset_id\":\"a\"},\"diff\":{\"revision\":4}}"
+        for by_agent in [false, true] {
+            let f = job_front()?
+            let who = f.new_client(listener)?
+            if by_agent { f.start_agent_job(who, "9", voice_spec_for("/q"), true) } else { f.media_planned(who, .Start(voice_spec_for("/q"))) }
+            f.now.ms += JOB_WAIT_MS
+            f.end_waiting()
+            assert f.media.waiting.is_empty() && f.media.stops.is_empty() && f.media.store.active_in("/q")
+            assert (f.clients[who].stage is .Waiting) != by_agent
+            // The end of the job answers only who still waits.
+            f.job_ended(1, .Succeeded { asset_id: "a", relative_path: "assets/a.wav", made: .Nothing }, f.media.queue[0].caller, .Some(.Ok { json: made.clone() }))
+            assert f.media.store.get("/q", "media-job-1") is .Some(record) && record.state is .Succeeded { .. }
+            let told = sent_to(listener)?
+            assert std.text.split(told, "HTTP/1.1 ").len() == 2 && told.contains("\"revision\":4") != by_agent
+            if by_agent { assert told.contains("\"id\":9") && told.contains("\"job_id\":\"media-job-1\"") && told.contains("\"state\":\"queued\"") }
         }
     }
 }

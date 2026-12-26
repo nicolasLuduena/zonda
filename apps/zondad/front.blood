@@ -207,6 +207,8 @@ struct Client {
     request: Option<Request> = .None,
     /// An agent's own token, if that is what the request came with.
     agent: str = "",
+    /// When its whole request was here ([[Front.wait_until]]).
+    asked_ms: u64 = 0,
     /// How large a body it may send.
     limit: u64 = MAX_BODY,
     /// The tool it calls, until an edit worker gets it.
@@ -335,6 +337,13 @@ fn Front.find(f: Front, who: u64) -> Option<u64> {
     let i = who & 0xffff_ffff
     if i < f.clients.len() && f.name(i) == who && !(f.clients[i].stage is .Free) { .Some(i) } else { .None }
 }
+
+/// The same for one that still waits for its answer.
+fn Front.find_waiting(f: Front, who: u64) -> Option<u64> { if f.find(who) is .Some(i) && f.clients[i].stage is .Waiting { .Some(i) } else { .None } }
+
+/// When client `i` has waited for `ms`. Programs of agents hang up on a tool about 60 s after they call it, so it
+/// counts from then, whatever the call waited for in between.
+fn Front.wait_until(f: Front, i: u64, ms: u64) -> u64 { f.clients[i].asked_ms + ms }
 
 fn Front.read_clock(mut f: Front) needs { std.sys.Clock } {
     f.now = http.Now { ms: std.sys.Clock.now() / 1_000_000, date: http.date_header(std.sys.Clock.wall()) }
@@ -556,6 +565,7 @@ fn Front.dispatch(mut f: Front, i: u64, move request: Request, chats: std.sync.M
     f.clients[i].conn.enter_upgraded()
     f.clients[i].conn.tx.clear()
     f.clients[i].stage = .Waiting
+    f.clients[i].asked_ms = f.now.ms
     let .Some(n) = find_route(f.lines, request.path) else { f.answer(i, Reply.error(404, "not found")); return }
     let group = f.lines[n].group.name.clone()
     match f.lines[n].owner {
@@ -677,7 +687,7 @@ fn Front.finished(
 // ---- Time ----
 
 /// Ends requests and answers that take too long.
-fn Front.tick(mut f: Front) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+fn Front.tick(mut f: Front) needs { std.sys.Net, std.sys.Poll } {
     f.end_waiting()
     f.end_paid()
     for i in 0..f.clients.len() {

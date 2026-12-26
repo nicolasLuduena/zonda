@@ -286,6 +286,28 @@ fn say(mut f: Front, listener: std.os.Fd, chats: std.sync.Mutex<Chats>, asked: C
     f.settle(i)
 }
 
+/// The user's end of a window that follows `project` from now on.
+fn window_on(mut f: Front, project: str) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = any_port()?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let i = f.new_client(listener)?
+    f.clients[i].stage = .Listening
+    f.clients[i].feed = f.feeds.len()
+    f.feeds.push(Feed { open: true, project: .Some(project.clone()), followers: [i] })
+    std.sys.Net.accept(listener)?
+}
+
+/// What came to a window since the last look. Something must have.
+fn seen_in(window: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let rx = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv_upto(window, mut rx, 65_536)?
+    rx.into_str_lossy()
+}
+
+fn closes(events: str, project: str, thread: str, request_id: str) -> bool {
+    events.contains("{\"type\":\"permission_closed\",\"project_dir\":${quoted(project)},\"thread_id\":${quoted(thread)},\"request_id\":${quoted(request_id)}}")
+}
+
 fn answer_for(f: Front, option: str) -> Request {
     let q = f.media.paid[0]
     posted(PERMISSION_PATH, "{\"project_dir\":${quoted(q.job.project)},\"thread_id\":${quoted(q.job.thread)},\"request_id\":${quoted(q.request_id)},\"option_id\":${quoted(option)}}")
@@ -356,13 +378,28 @@ test "an agent's paid job waits for the user, and one on this computer never doe
         f.feeds.clear()
 
         // Nobody answers.
-        f.feeds.push(Feed { open: true, project: .Some(p.clone()) })
+        let window = window_on(mut f, p)?
+        defer { std.sys.Net.close(move window) ?? () }
         call_as_agent(mut f, listener, chats, p, "generate_image", paid, settings)?
+        let asked = f.media.paid[0].request_id.clone()
+        f.now.ms += 44_999
         f.end_paid()
-        assert f.media.paid.len() == 1
-        f.now.ms += PAID_WAIT_MS
+        assert f.media.paid.len() == 1 && !seen_in(window)?.contains("permission_closed")
+        f.now.ms += 1
         f.end_paid()
-        assert f.media.paid.is_empty() && f.media.queue.is_empty() && sent_to(listener)?.contains("did not answer")
+        assert f.media.paid.is_empty() && f.media.queue.is_empty() && f.media.store.list(p).is_empty()
+        let late = sent_to(listener)?
+        assert late.contains("${HOST_REFUSED}not sent to provider: timed out waiting for user approval") && late.contains("\"isError\":true")
+        // The window takes its question away.
+        assert closes(seen_in(window)?, p, "t", asked)
+        // An agent that left is asked about no more, and nothing starts.
+        call_as_agent(mut f, listener, chats, p, "generate_image", paid, settings)?
+        let gone = f.media.paid[0].request_id.clone()
+        let at = f.find(f.media.paid[0].who) ?? fail Failure { message: "no agent" }
+        f.lost(at)
+        f.end_paid()
+        assert f.media.paid.is_empty() && f.media.queue.is_empty() && closes(seen_in(window)?, p, "t", gone)
+        let _ = sent_to(listener)?
 
         // One on this computer, and the user's own programs, just start.
         call_as_agent(mut f, listener, chats, p, "generate_image", "{\"prompt\":\"x\",\"tool_id\":\"near.image\"}", settings)?
@@ -490,13 +527,15 @@ test "a paid tool that is always allowed is that one, in that chat, until it is 
         let listener = any_port()?
         defer { std.sys.Net.close(move listener) ?? () }
         let f = job_front()?
-        f.feeds.push(Feed { open: true, project: .Some(p.clone()) })
+        let window = window_on(mut f, p)?
+        defer { std.sys.Net.close(move window) ?? () }
 
-        // Two wait. The answer to one leaves the other, whose question is still on the screen.
+        // Three wait, one of them in another chat. The answer to one is an answer to the other of its chat, whose question goes.
         call_as_agent(mut f, listener, chats, p, "generate_image", image, settings)?
         call_as_agent(mut f, listener, chats, p, "generate_image", image, settings)?
-        assert f.media.paid.len() == 2
-        let second = f.media.paid[1].request_id.clone()
+        call_as_agent(mut f, listener, chats, p, "generate_image", image, settings, 2)?
+        assert f.media.paid.len() == 3
+        let (second, third) = (f.media.paid[1].request_id.clone(), f.media.paid[2].request_id.clone())
         // Neither a wrong project nor a wrong chat allows anything.
         let always = paid_answer_in(answer_for(f, PAID_ALLOW_ALWAYS)) ?? fail Failure { message: "not ours" }
         for (project, thread) in [(other.clone(), "t"), (p.clone(), "u")] {
@@ -504,11 +543,13 @@ test "a paid tool that is always allowed is that one, in that chat, until it is 
             wrong.project_dir = project.clone()
             wrong.thread_id = thread.clone()
             say(mut f, listener, chats, wrong)?
-            assert f.media.paid.len() == 2 && f.media.paid_allowed.is_empty() && f.media.queue.is_empty()
+            assert f.media.paid.len() == 3 && f.media.paid_allowed.is_empty() && f.media.queue.is_empty()
         }
         say(mut f, listener, chats, always)?
-        assert f.media.paid.len() == 1 && f.media.paid[0].request_id == second && f.media.queue.len() == 1 && f.media.paid_allowed.len() == 1
-        say(mut f, listener, chats, paid_answer_in(answer_for(f, PAID_ALLOW)) ?? fail Failure { message: "not ours" })?
+        assert f.media.paid.len() == 1 && f.media.paid[0].job.thread == "u" && f.media.queue.len() == 2 && f.media.paid_allowed.len() == 1
+        let events = seen_in(window)?
+        assert closes(events, p, "t", second) && !closes(events, p, "u", third)
+        say(mut f, listener, chats, paid_answer_in(answer_for(f, PAID_REJECT)) ?? fail Failure { message: "not ours" })?
         assert f.media.paid.is_empty() && f.media.queue.len() == 2
 
         // The same tool just starts from now on, however it is asked for and in later turns too.
