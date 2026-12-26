@@ -1,8 +1,9 @@
 #!/bin/bash
-# Tests tools/vendor-blood and tools/heavy against data-loss, race, and stale-cache cases, and that
-# tools/ci-test never passes without having run what it was asked to.
-# Needs no network. Pass alternate paths as $1 (vendor-blood) and optional $2 (heavy) and $3 (ci-test) to
-# test another copy.
+# Tests tools/vendor-blood and tools/heavy against data-loss, race, and stale-cache cases, that
+# tools/ci-test never passes without having run what it was asked to, and that tools/warm-store takes over
+# only a build store that is whole and at rest.
+# Needs no network. Pass alternate paths as $1 (vendor-blood) and optional $2 (heavy), $3 (ci-test) and
+# $4 (warm-store) to test another copy.
 set -euo pipefail
 
 TOOL=$(readlink -f "${1:-$(dirname "$0")/vendor-blood}")
@@ -14,6 +15,7 @@ else
     HEAVY=$(readlink -f "$(dirname "$0")/heavy")
 fi
 CI_TEST=$(readlink -f "${3:-$(dirname "$0")/ci-test}")
+WARM_STORE=$(readlink -f "${4:-$(dirname "$0")/warm-store}")
 
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/zonda-test-tools.XXXXXX")
 PIDS=()
@@ -812,6 +814,56 @@ sed -i 's/slow one/renamed/' "$C/apps/mixed/tests"
 ci_refuses "9k: ci-test refuses a name in its lists that is no longer a test" "mixed.slow one" apps/mixed
 rm "$C/apps/mixed/package.blood"
 ci_refuses "9l: ci-test refuses a name in its lists whose package is gone, whatever it runs" "mixed.left out" apps/plain
+
+# 10: warm-store
+R=$TMP/warm; mkdir -p "$R/bin" "$R/main/tools"
+# Without `--reflink`, so that it works on any file system; $R/during runs while the store is copied.
+cat > "$R/bin/cp" <<EOF
+#!/bin/bash
+[ ! -f "$R/no-reflink" ] || exit 1
+/usr/bin/cp -a "\${@: -2:1}" "\${@: -1}" || exit
+[ ! -f "$R/during" ] || . "$R/during"
+EOF
+chmod +x "$R/bin/cp"
+wgit() { git -c user.name=t -c user.email=t@example.invalid -C "$R/$1" "${@:2}" >/dev/null 2>&1; }
+git init -q -b main "$R/main"
+echo 'T=$C/blood-0.0.19' > "$R/main/tools/blood"; echo .blood/ > "$R/main/.gitignore"
+wgit main add -A; wgit main commit -m one
+wgit main worktree add --detach "$R/far"; wgit main worktree add --detach "$R/near"
+echo a > "$R/far/a"; echo b > "$R/far/b"; wgit far add -A; wgit far commit -m far
+echo a > "$R/near/a"; wgit near add -A; wgit near commit -m near
+stock() { mkdir -p "$R/$1/.blood/store-main"/{k2-objects,k2-verdicts,test-runs}; echo "$1" > "$R/$1/.blood/store-main/k2-objects/whose"; }
+stock far; stock near
+n=0
+# Case $1: a new checkout ends up with the store of $2, or with none.
+warm() {
+    local w=$R/new$((n += 1)) rc=0 got
+    wgit main worktree add --detach "$w"
+    PATH=$R/bin:$PATH "$WARM_STORE" "$w" >/dev/null 2>&1 || rc=$?
+    got=$(cat "$w/.blood/store-main/k2-objects/whose" 2>/dev/null || echo none)
+    if [ -d "$w/.blood/store-main/k2-verdicts" ] || [ -d "$w/.blood/store-main/test-runs" ]; then got+=" with its results"; fi
+    if compgen -G "$R/main/.git/worktrees/$(basename "$w")/warm-store.*" >/dev/null; then got+=" and leftovers"; fi
+    if [ "$rc" = 0 ] && [ "$got" = "$2" ]; then pass "$1"; else fail "$1" "rc=$rc, got $got, wanted $2"; fi
+    wgit main worktree remove --force "$w"
+}
+warm "10a: warm-store takes over the store of the nearest commit, without its test results" near
+cp /bin/sleep "$R/blood"
+( cd "$R/near" && exec "$R/blood" 60 ) & PIDS+=("$!"); busy=$!
+until [ "$(readlink "/proc/$busy/exe")" = "$R/blood" ]; do sleep 0.02; done
+warm "10b: and not one that a Blood command works in" far
+kill "$busy"; wait "$busy" 2>/dev/null || true
+echo "echo x >> '$R/near/.blood/store-main/k2-objects/whose'" > "$R/during"
+warm "10c: and none that changed while it was copied" none
+rm "$R/during"; echo near > "$R/near/.blood/store-main/k2-objects/whose"
+sed -i 's/0.0.19/0.0.18/' "$R/near/tools/blood"
+warm "10d: and not one of another version of Blood" far
+sed -i 's/0.0.18/0.0.19/' "$R/near/tools/blood"
+touch "$R/no-reflink"
+warm "10e: and none where the file system can't share the blocks" none
+rm "$R/no-reflink"
+stock main; echo mine > "$R/main/.blood/store-main/k2-objects/whose"
+PATH=$R/bin:$PATH "$WARM_STORE" "$R/main" >/dev/null 2>&1 || true
+if [ "$(cat "$R/main/.blood/store-main/k2-objects/whose")" = mine ]; then pass "10f: and leaves a store that is already there"; else fail "10f: warm-store" "replaced it"; fi
 
 echo "Summary: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

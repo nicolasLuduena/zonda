@@ -1,0 +1,58 @@
+#!/bin/bash
+# warm-store WORKSPACE   (called by tools/blood before the first build in a new checkout)
+# Gives WORKSPACE, one of our three workspace folders, the build store `.blood` of another checkout of this
+# repository, so that its first build compiles only what differs instead of everything. It never fails and
+# changes no other checkout: without a store that can be taken over, Blood starts from nothing as before.
+#
+# The copy shares its blocks with the original (btrfs, XFS), which takes a second and no room. Where the file
+# system can't do that, nothing is copied: a store has several GB.
+set -uo pipefail
+
+W=$(readlink -f "${1:?usage: warm-store WORKSPACE}") || exit 0
+[[ ! -e $W/.blood ]] || exit 0
+B=$(git -C "$W" rev-parse --show-toplevel 2>/dev/null) || exit 0
+GIT_DIR_=$(git -C "$W" rev-parse --absolute-git-dir 2>/dev/null) || exit 0
+B=$(readlink -f "$B")
+REL=${W#"$B"}
+[[ $W == "$B$REL" ]] || exit 0
+
+# Whether a Blood process of ours works somewhere in the checkout: a store in use changes while it is copied.
+[[ -d /proc/self/cwd ]] || exit 0
+is_used() {
+    local exe
+    while IFS= read -r exe; do
+        [[ $(readlink "${exe%/exe}/cwd" 2>/dev/null)/ == "$1"/* ]] && return 0
+    done < <(find /proc -maxdepth 2 -name exe -lname '*/blood' 2>/dev/null)
+    return 1
+}
+# Another version of Blood can't use the store.
+version_of() { grep -o -m1 'blood-[0-9][0-9.]*' "$1/tools/blood" 2>/dev/null; }
+
+# The one whose commit differs in the fewest files is the most use.
+best= fewest=
+while IFS= read -r -d '' line; do
+    [[ $line == "worktree "* ]] || continue
+    other=${line#worktree }
+    [[ $other != "$B" && -d $other$REL/.blood && ! -L $other$REL/.blood && -O $other$REL/.blood ]] || continue
+    [[ $(version_of "$other") == "$(version_of "$B")" ]] || continue
+    is_used "$other" && continue
+    n=$(git -C "$B" diff-tree -r --name-only HEAD "$(git -C "$other" rev-parse HEAD 2>/dev/null)" 2>/dev/null | wc -l) || continue
+    [[ -z $fewest || $n -lt $fewest ]] || continue
+    best=$other fewest=$n
+done < <(git -C "$B" worktree list --porcelain -z 2>/dev/null)
+[[ -n $best ]] || exit 0
+
+tmp=$(mktemp -d "$GIT_DIR_/warm-store.XXXXXX" 2>/dev/null) || exit 0
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 0' INT TERM HUP
+: >"$tmp/began"
+cp -a --reflink=always "$best$REL/.blood" "$tmp/store" 2>/dev/null || exit 0
+# Something wrote to it meanwhile, so the copy may not fit together.
+[[ -z $(find "$best$REL/.blood" -newer "$tmp/began" -print -quit 2>/dev/null) ]] || exit 0
+is_used "$best" && exit 0
+# What tests said over there doesn't count here.
+rm -rf "$tmp"/store/store-*/{test-runs,k2-runs,k2-verdicts}
+# Fails if another command made one here meanwhile, and then that one stays.
+mv -T "$tmp/store" "$W/.blood" 2>/dev/null \
+    && echo "blood: took over the build store of $best ($fewest files differ)" >&2
+exit 0
