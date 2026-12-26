@@ -51,12 +51,49 @@ fn asked_for(project: str, path: str, tail: str) -> str needs { std.sys.Fs } {
 
 const ALL: str = "\"mask\":{\"kind\":\"normalized_rects\",\"rects\":[{\"x\":0,\"y\":0,\"width\":1,\"height\":1}]}"
 
+/// The tools that a cutout, an edit, a voice and a video get when nobody asks for one.
+fn chosen_tools(project: str, settings: PlanSettings) -> str needs { std.sys.Fs } {
+    let voice = "{\"project_dir\":\"${project}\",\"request\":{\"text\":\"hi\",\"language\":\"en\"}}"
+    let spoken = match plan_voice_call(std.bytes.of_str(voice), settings) {
+        .Refuse(reply) => "${reply.status} ${reply.body}",
+        .Start(spec) => spec.tool.id.clone(),
+        _ => "?",
+    }
+    let filmed = said(try plan_video(JobPlace { project_dir: project.clone() }, VideoGenRequest { prompt: "x" }, settings))
+    let cut = asked_for(project, MATTE_PATH, ",\"asset_id\":\"photo\"")
+    let edited = asked_for(project, INPAINT_PATH, "\"layer_id\":\"pic\",${ALL}")
+    "${cut} ${edited} ${spoken} ${filmed}"
+}
+
+test "every job runs the tool closest to the project, and of those the first by its id" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("zondad_tool_order_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let p = mask_project(td.path())?
+        let settings = mask_settings(td.path())
+        std.sys.Fs.make_dir_all(std.path.join(td.path(), "plugins"))?
+        for id in ["a.matte", "b.matte", "a.inpaint"] { std.sys.Fs.remove(std.path.join(p, "plugins/${id}.json"))? }
+
+        // The person's own tools first, then those of the project, whose ids come later.
+        for (folder, ids, first) in [(td.path(), ["b", "a"], "a"), (p.clone(), ["z", "y"], "y")] {
+            for id in ids {
+                for (name, kind) in [("matte", zonda.tools.MediaToolKind.MatteSegment), ("inpaint", .InpaintEdit), ("video", .VideoGen)] {
+                    put_text(std.path.join(folder, "plugins/${id}.${name}.json"), tool_named("${id}.${name}", kind).to_json_str())?
+                }
+                let voice = voice_tool_manifest("${id}.voice", PYTHON, ["{output_path}"], .Some("wav"))
+                put_text(std.path.join(folder, "plugins/${id}.voice.json"), voice.to_json_str())?
+            }
+            assert chosen_tools(p, settings) == "${first}.matte ${first}.inpaint ${first}.voice ${first}.video"
+        }
+    }
+}
+
 test "a cutout or an edit is refused in the words of the Rust daemon" {
     provide { std.sys.Host } {
         let td = std.test.TempDir.with_prefix("zondad_mask_plan_")?
         defer std.test.TempDir.close_quiet(move td)
         let p = mask_project(td.path())?
-        // The first tool by its id, or the asked one, and only of the right kind.
+        // The closest tool, or the asked one, and only of the right kind.
         assert asked_for(p, MATTE_PATH, ",\"asset_id\":\"photo\"") == "a.matte"
         assert asked_for(p, MATTE_PATH, ",\"asset_id\":\"photo\",\"tool_id\":\"b.matte\"") == "b.matte"
         assert asked_for(p, INPAINT_PATH, "\"layer_id\":\"pic\",${ALL}") == "a.inpaint"

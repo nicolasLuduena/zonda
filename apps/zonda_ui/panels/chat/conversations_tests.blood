@@ -224,47 +224,79 @@ test "New leaves the open conversation, and an empty one is a new one already" {
 
 // ---- Sending
 
-test "a sent message stands in the conversation at once, and goes back into the box with its file when it fails" {
+/// What the message sent last is answered under.
+priv fn last_tag(s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> str {
+    let all = s.app.panels.chat.sending
+    if all.is_empty() { "" } else { all[all.len() - 1].tag.clone() }
+}
+
+test "a sent message stands in the conversation at once, and goes back into the box with its skill and file when it fails" {
     let s = three()?
     tap(mut s, "chat-composer-input")?
     write_in(mut s, "Make it warmer")?
     s.app.panels.chat.pane.stage_local_files(["/tmp/ref.png"])
+    let skill = PickedSkill { id: "hook-writer", name: "Hook writer" }
+    s.app.panels.chat.picked_skill = .Some(skill.clone())
     strike(mut s, "Enter")?
-    assert s.tree().warnings == [] && has(mut s, "chat-turn-0") && s.app.panels.chat.composer_input == ""
-    let sending = collect_texts(s.tree())
-    assert has(mut s, "chat-sending") && sending.contains("Make it warmer") && sending.contains("ref.png") && s.get("chat-sending-label")?.text == .Some("Sending…")
+    assert s.tree().warnings == [] && has(mut s, "chat-turn-0") && s.app.panels.chat.composer_input == "" && s.app.panels.chat.picked_skill is .None
+    // Once, as what the AI reads, with Cancel in reach.
+    assert s.get("chat-turn-prompt-text-1")?.label == .Some("Hook writer: Make it warmer") && !has(mut s, "chat-turn-2") && !has(mut s, "chat-sending")
+    assert collect_texts(s.tree()).contains("ref.png") && has(mut s, "chat-cancel-btn")
     assert s.app.panels.chat.wants_end(0.0) && !s.app.panels.chat.wants_end(0.0)
 
-    let _ = told(mut s, .Answer { tag: TAG_PROMPT, result: .Err("the daemon is busy") })
-    assert !has(mut s, "chat-sending") && has(mut s, "chat-error-banner") && has(mut s, "chat-attachment-chip-0")
+    let _ = told(mut s, .Answer { tag: last_tag(s), result: .Err("the daemon is busy") })
+    assert has(mut s, "chat-error-banner") && has(mut s, "chat-attachment-chip-0") && s.app.panels.chat.picked_skill == .Some(skill)
     assert s.app.panels.chat.composer_input == "Make it warmer" && s.app.panels.chat.box.text() == "Make it warmer"
 
-    // The second time it goes: then it is a request like any other, once.
+    // The second time it goes.
     strike(mut s, "Enter")?
-    assert has(mut s, "chat-sending") && !has(mut s, "chat-error-banner")
-    let _ = told(mut s, .Answer { tag: TAG_PROMPT, result: .Ok("{\"project_dir\":\"$TEST_PROJECT_DIR\",\"thread_id\":\"chat-aaa\",\"turn_id\":\"turn-2\",\"turn_index\":2}") })
-    assert !has(mut s, "chat-sending") && has(mut s, "chat-turn-1") && s.get("chat-turn-prompt-text-1")?.label == .Some("Make it warmer")
+    assert !has(mut s, "chat-error-banner")
+    let _ = told(mut s, .Answer { tag: last_tag(s), result: .Ok("{\"project_dir\":\"$TEST_PROJECT_DIR\",\"thread_id\":\"chat-aaa\",\"turn_id\":\"turn-2\",\"turn_index\":2}") })
+    assert s.app.panels.chat.sending.is_empty() && s.app.panels.chat.composer_input == ""
 }
 
-test "a message shows only in the conversation it was sent in, and comes back when the connection goes" {
+test "a message that comes back to a box with another skill keeps the name of its own" {
     let s = three()?
-    s.app.panels.chat.composer_input = "Make it warmer"
+    let out = zonda_ui.Out.new()
+    s.app.panels.chat.picked_skill = .Some(PickedSkill { id: "a", name: "Hook writer" })
+    s.app.panels.chat.set_draft("First")
+    submit_composer(mut s.app.panels.chat, s.app.desk, mut out)
+    s.app.panels.chat.picked_skill = .Some(PickedSkill { id: "b", name: "Cheat sheet" })
+    s.app.panels.chat.set_draft("Second")
+    let _ = told(mut s, .Answer { tag: last_tag(s), result: .Err("busy") })
+    assert s.app.panels.chat.composer_input == "Second Hook writer: First" && s.app.panels.chat.box.text() == s.app.panels.chat.composer_input
+    assert s.app.panels.chat.picked_skill is .Some(skill) && skill.id == "b"
+}
+
+test "a message shows only in the conversation it was sent in, and comes back there with all it had" {
+    let s = three()?
+    s.app.panels.chat.set_draft("Make it warmer")
+    s.app.panels.chat.picked_skill = .Some(PickedSkill { id: "a", name: "Hook writer" })
+    s.app.panels.chat.pane.stage_local_files(["/tmp/ref.png"])
+    redrawn(mut s)
     tap(mut s, "chat-send-btn")?
+    let tag = last_tag(s)
     s.app.panels.chat.pane.select_loaded_thread(make_thread("chat-bbb", []))
+    s.app.panels.chat.set_draft("Another matter")
     redrawn(mut s)
     assert !has(mut s, "chat-sending") && has(mut s, "chat-thread-empty")
     let _ = told(mut s, .Disconnected)
-    assert s.app.panels.chat.composer_input == "Make it warmer" && s.app.panels.chat.pane.sending is .None
+    let _ = told(mut s, .Answer { tag, result: .Err("the daemon is gone") })
+    assert s.app.panels.chat.composer_input == "Another matter" && s.app.panels.chat.picked_skill is .None && s.app.panels.chat.pane.staged_attachments_val.is_empty()
+    let thread = make_thread("chat-aaa", [])
+    let _ = told(mut s, .Answer { tag: TAG_GET, result: .Ok("{\"project_dir\":\"$TEST_PROJECT_DIR\",\"thread\":${std.json.encode(thread)}}") })
+    assert s.app.panels.chat.composer_input == "Another matter Make it warmer" && s.app.panels.chat.picked_skill is .Some(_) && s.app.panels.chat.pane.staged_attachments_val.len() == 1
 }
 
-test "what the command bar asks shows as being sent as well" {
+test "a message whose chat is still being made shows as being sent" {
     let s = three()?
+    tap(mut s, "chat-new-thread-btn")?
     let cmds = ui.Cmds.new<zonda_ui.Msg>()
     let out = zonda_ui.Out.new()
     on(mut s.app.panels.chat, .AskFor("Make a banner"), s.app.desk, mut out, mut cmds)
     redrawn(mut s)
-    assert has(mut s, "chat-sending") && collect_texts(s.tree()).contains("Make a banner")
-    let _ = told(mut s, .Refused { tag: TAG_PROMPT, project_dir: TEST_PROJECT_DIR })
+    assert has(mut s, "chat-sending") && collect_texts(s.tree()).contains("Make a banner") && s.get("chat-sending-label")?.text == .Some("Sending…") && has(mut s, "chat-cancel-btn")
+    let _ = told(mut s, .Refused { tag: last_tag(s), project_dir: TEST_PROJECT_DIR })
     assert !has(mut s, "chat-sending") && s.app.panels.chat.composer_input == "Make a banner"
 }
 

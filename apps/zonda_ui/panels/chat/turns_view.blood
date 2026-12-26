@@ -301,8 +301,6 @@ fn is_long_thread(thread: zonda.chats.ChatThread) -> bool { thread.turns.len() >
 /// What opens the steps that stand together as the `n`th of this turn, in `ChatPaneState.expanded_steps`.
 fn step_block_key(turn_id: str, n: u64) -> str { "steps:$turn_id:$n" }
 
-/// How high a message on its way is, about.
-priv const SENDING_H: f32 = 72.0
 /// How high the name of a day is.
 priv const DAY_H: f32 = 18.0
 
@@ -345,7 +343,6 @@ priv fn total_estimated_turns_height(turns: [zonda.chats.ChatTurn], pane: ChatPa
         let tk: [StepRenderKeys] = if i < all_keys.len { all_keys[i].view_of() } else { [] }
         total += estimate_turn_height(turns, i, pane, has_expanded, tk)
     }
-    if pane.sending_here() is .Some(_) { total += SENDING_H }
     total
 }
 
@@ -439,14 +436,14 @@ pub fn view_messages(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, avail_w
     let .Some(thread) = s.pane.active_thread_val else {
         v.col("chat-thread-messages", ui.Box { w: .Fill, h: .Hug, gap: 14.0 }) { mut v =>
             probe.name(mut v, "chat-thread-messages")
-            if s.pane.sending_here() is .Some(message) { view_sending(mut v, message, desk, avail_w) } else { view_empty_thread_card(mut v, desk) }
+            if s.being_sent() is .Some(message) { view_sending(mut v, message, desk, avail_w) } else { view_empty_thread_card(mut v, desk) }
         }
         return
     }
     if thread.turns.is_empty() {
         v.col("chat-thread-messages", ui.Box { w: .Fill, h: .Hug, gap: 14.0 }) { mut v =>
             probe.name(mut v, "chat-thread-messages")
-            if s.pane.sending_here() is .Some(message) { view_sending(mut v, message, desk, avail_w) } else { view_empty_thread_card(mut v, desk) }
+            if s.being_sent() is .Some(message) { view_sending(mut v, message, desk, avail_w) } else { view_empty_thread_card(mut v, desk) }
         }
         return
     }
@@ -455,7 +452,6 @@ pub fn view_messages(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, avail_w
     if is_long_thread(thread) {
         let view_h = long_thread_h(mut v)
         let at = compute_virtual_turn_window(thread.turns.view_of(), s.pane, s.turn_scroll_y, view_h, 220.0)
-        let sending = s.pane.sending_here()
         v.list("chat-thread-messages", ui.Box { w: .Fill, h: .Fixed { pt: view_h } }, at) { mut v =>
             probe.name(mut v, "chat-thread-messages")
             for turn_idx in at.first..at.end {
@@ -467,11 +463,6 @@ pub fn view_messages(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, avail_w
                 }
                 v.col("vturn-${turn_idx}", ui.Box { w: .Fill, h: .Hug, style: v.style(ui.Style { pad: ui.Insets { bottom: 14.0 } }) }) { mut v =>
                     view_turn(mut v, s, desk, thread.id, turn_idx, turn, turn_step_keys, avail_w)
-                    // It belongs to the last row, for it isn't one of the turns yet.
-                    if sending is .Some(message) && turn_idx + 1u64 == thread.turns.len() {
-                        v.spacer("gap", .Fill, .Fixed { pt: 14.0 })
-                        view_sending(mut v, message, desk, avail_w)
-                    }
                 }
             }
         }
@@ -498,7 +489,6 @@ pub fn view_messages(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, avail_w
             }
             view_turn(mut v, s, desk, thread.id, turn_idx, turn, turn_step_keys, avail_w)
         }
-        if s.pane.sending_here() is .Some(message) { view_sending(mut v, message, desk, avail_w) }
     }
 }
 
@@ -520,18 +510,19 @@ priv fn asked_box(mut v: ui.View<Msg>, key: str, text: str, avail_w: f32, desk: 
     }
 }
 
-/// What was just sent, until the daemon has it.
-priv fn view_sending(mut v: ui.View<Msg>, message: SendingMessage, desk: zonda_ui.Desk, avail_w: f32) {
+/// What was just sent, while its chat is still being made.
+priv fn view_sending(mut v: ui.View<Msg>, message: PendingChatPrompt, desk: zonda_ui.Desk, avail_w: f32) {
     let t = desk.theme
     let small = v.style(ui.Style { font: kit.font_small(), color: .Some(t.text_muted) })
     v.col("chat-sending", ui.Box { w: .Fill, h: .Hug, align: .End, gap: 4.0 }) { mut v =>
         probe.name(mut v, "chat-sending")
-        let words = if message.prompt == "" { std.text.join(message.attachments, " · ") } else { message.prompt.clone() }
+        let files = std.text.join([staged_attachment_display_name(a) for a in message.staged], " · ")
+        let words = if message.prompt == "" { files.clone() } else { message.prompt.clone() }
         asked_box(mut v, "chat-sending-prompt", words, avail_w, desk) { mut v, w =>
             let look = v.style(ui.Style { font: kit.font_body(), color: .Some(t.text_secondary) })
             v.text_box("words", words, .Fixed { pt: w }, .Hug, look)
-            if message.prompt != "" && !message.attachments.is_empty() {
-                v.text_box("files", single_line(std.text.join(message.attachments, " · ")), .Fixed { pt: w }, .Hug, small)
+            if message.prompt != "" && files != "" {
+                v.text_box("files", single_line(files), .Fixed { pt: w }, .Hug, small)
             }
         }
         zonda_ui.unbroken(mut v, "chat-sending-label", desk.say("chat-sending"), kit.font_small(), small)
@@ -579,7 +570,9 @@ priv fn view_turn_error(mut v: ui.View<Msg>, s: State, turn_idx: u64, raw_err: s
         raw_err.clone()
     }
     let key = "chat-turn-error-${turn_idx}"
-    kit.selectable_text(mut v, key, message, kit.font_body(), t.status_error, turn_spot(mut v, s, key, avail_w), desk.text, t, text_msg)
+    // The request waits below, with what to do about it.
+    let color = if raw_err == SIGNED_OUT_TURN_ERROR { t.text_secondary } else { t.status_error }
+    kit.selectable_text(mut v, key, message, kit.font_body(), color, turn_spot(mut v, s, key, avail_w), desk.text, t, text_msg)
 }
 
 /// One conversation turn, read top to bottom: the person's prompt, then the agent's text and

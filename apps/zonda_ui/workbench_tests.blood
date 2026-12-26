@@ -17,6 +17,7 @@ priv fn query_of(s: probe.Stage<Shell, Msg>) -> str { s.app.panels.palette.palet
 priv fn asked_beside_a_draft() -> probe.Stage<Shell, Msg> fails { zonda.i18n.Error, zonda.doc.DocError, probe.Refused } {
     let s = window_with_project()?
     s.app.panels.chat.pane.set_preferred_thread_id(.Some("thread-1"))
+    s.app.panels.chat.own_chats.push("thread-1")
     s.app.panels.chat.pane.stage_local_files(["/tmp/ref.png"])
     press(mut s, "chat-composer-input")?
     write(mut s, "draft")?
@@ -31,37 +32,68 @@ priv fn asked_beside_a_draft() -> probe.Stage<Shell, Msg> fails { zonda.i18n.Err
 priv fn hears(mut s: probe.Stage<Shell, Msg>, event: Event) -> str {
     let out = Out.new()
     zonda_ui.panels.chat.hear(mut s.app.panels.chat, event, s.app.desk, mut out)
-    for (_, ask) in out.take() { if ask is .Call { tag: "chat-prompt", body, .. } { return body.clone() ?? "" } }
+    for (_, ask) in out.take() { if ask is .Call { route: "/v1/chats/prompt", body, .. } { return body.clone() ?? "" } }
     ""
 }
+
+/// The tag of the message that is on its way.
+priv fn sent(s: probe.Stage<Shell, Msg>) -> str { if s.app.panels.chat.sending.is_empty() { "" } else { s.app.panels.chat.sending[0].tag.clone() } }
 
 priv fn staged(s: probe.Stage<Shell, Msg>) -> u64 { s.app.panels.chat.pane.staged_attachments_val.len() }
 
 test "what the command bar asks the AI is sent alone: the draft and its file stay behind, and nothing comes back" {
     let s = asked_beside_a_draft()?
-    assert s.app.errands.any(|e| e.ask is .Call { tag: "chat-prompt-start", .. })
-    let body = hears(mut s, .Answer { tag: "chat-prompt-start", result: .Err("409: already exists") })
+    assert s.app.errands.any(|e| e.ask is .Call { route: "/v1/chats/start", .. })
+    let body = hears(mut s, .Answer { tag: sent(s), result: .Err("409: already exists") })
     assert body.contains("\"prompt\":\"make the title warmer\"") && body.contains("\"attachments\":[]") && !body.contains("draft")
-    let _ = hears(mut s, .Answer { tag: "chat-prompt", result: .Ok("{\"project_dir\":\"$DIR\",\"thread_id\":\"thread-1\",\"turn_id\":\"turn-1\",\"turn_index\":0}") })
+    let _ = hears(mut s, .Answer { tag: sent(s), result: .Ok("{\"project_dir\":\"$DIR\",\"thread_id\":\"thread-1\",\"turn_id\":\"turn-1\",\"turn_index\":0}") })
     assert s.app.panels.chat.composer_input == "draft" && staged(s) == 1
 }
 
 test "what the command bar asked for and could not be sent stands in the message box, after the draft" {
     for way in 0..4 {
         let s = asked_beside_a_draft()?
-        if way > 1 { let _ = hears(mut s, .Answer { tag: "chat-prompt-start", result: .Err("409: already exists") }) }
-        let tag = if way > 1 { "chat-prompt" } else { "chat-prompt-start" }
+        if way > 1 { let _ = hears(mut s, .Answer { tag: sent(s), result: .Err("409: already exists") }) }
+        let tag = sent(s)
+        assert tag.starts_with("chat-prompt-start") == (way < 2)
         if way % 2 == 0 { let _ = hears(mut s, .Answer { tag, result: .Err("the daemon is busy") }) } else { let _ = hears(mut s, .Refused { tag, project_dir: DIR }) }
-        assert s.app.panels.chat.composer_input == "draft make the title warmer" && staged(s) == 1 && !s.app.panels.chat.submit_pending
+        assert s.app.panels.chat.composer_input == "draft make the title warmer" && staged(s) == 1 && s.app.panels.chat.sending.is_empty()
     }
 }
 
-test "a sentence for the AI outlives a change of project before the chat was there" {
-    let s = asked_beside_a_draft()?
-    let next = mirror("/projects/Other")?
+priv fn open_next(mut s: probe.Stage<Shell, Msg>, dir: str) fails { zonda.doc.DocError } {
+    let next = mirror(dir)?
     s.app.take_in(.Opened(picture(.Some(move next))))
-    let _ = hears(mut s, .Refused { tag: "chat-prompt-start", project_dir: DIR })
-    assert s.app.panels.chat.composer_input.contains("make the title warmer")
+}
+
+test "a sentence for the AI outlives a change of project before the chat was there, and stays out of the other one" {
+    let s = asked_beside_a_draft()?
+    open_next(mut s, "/projects/Other")?
+    assert !s.app.panels.chat.is_sending()
+    let _ = hears(mut s, .Refused { tag: sent(s), project_dir: DIR })
+    assert s.app.panels.chat.composer_input == ""
+    open_next(mut s, DIR)?
+    assert s.app.panels.chat.composer_input == "draft make the title warmer" && staged(s) == 1
+}
+
+test "a sentence for the AI that failed in a chat that isn't on screen outlives another project too" {
+    let s = asked_beside_a_draft()?
+    let failed = s.app.panels.chat.sending.pop() ?? return
+    s.app.panels.chat.unsent.push((move failed, "agent offline"))
+    open_next(mut s, "/projects/Other")?
+    assert s.app.panels.chat.composer_input == ""
+    open_next(mut s, DIR)?
+    assert s.app.panels.chat.composer_input == "draft make the title warmer" && s.app.panels.chat.unsent.is_empty()
+}
+
+test "a sentence for the AI whose chat was made in a project that was left isn't sent into the next one" {
+    let s = asked_beside_a_draft()?
+    open_next(mut s, "/projects/Other")?
+    assert hears(mut s, .Answer { tag: sent(s), result: .Err("409: already exists") }) == ""
+    assert s.app.panels.chat.composer_input == "" && s.app.panels.chat.sending.is_empty()
+    // It waits for its chat.
+    let (kept, _) = s.app.panels.chat.unsent.pop() ?? return
+    assert kept.project_dir == DIR && kept.thread_id == .Some("thread-1") && kept.prompt == "make the title warmer"
 }
 
 // ---- Picking and letting go

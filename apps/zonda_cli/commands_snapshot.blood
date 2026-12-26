@@ -11,41 +11,28 @@ priv fn run_snapshot_create(
 ) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.os.Libc } fails { CliError } {
     let abs_project: str = absolutize_validated(project)?
     let session = open_session(global, .None)?
-    let request_label: str = match label {
-        .Some(explicit) => explicit,
-        .None => if auto {
-            "Auto checkpoint"
-        } else {
-            fail CliError.MissingSnapshotLabel
-        },
+    let fields: Vec<(str, str)> = [("project_dir", json_str(abs_project))]
+    if auto { fields.push(("kind", json_str("auto"))) }
+    // Only the daemon knows the revision that goes in the label of an automatic one.
+    match label {
+        .Some(explicit) => fields.push(("label", json_str(explicit))),
+        .None => if !auto { fail CliError.MissingSnapshotLabel },
     }
-    let body: str = make_object([
-        ("project_dir", json_str(abs_project)),
-        ("label", json_str(request_label)),
-    ])
     let resp: str = call_daemon(
         session.client,
         "/v1/projects/snapshots/create",
-        .Some(body),
+        .Some(make_object(fields)),
     )?
-    let project_dir: str = json_str_field(resp, "project_dir")?
     let snapshot_raw: str = json_raw_field(resp, "snapshot")?
     let snapshot_id: str = json_str_field(snapshot_raw, "snapshot_id")?
+    let final_label: str = json_str_field(snapshot_raw, "label")?
+    let kind: str = json_str_field(snapshot_raw, "kind")?
     let created_at: str = json_str_field(snapshot_raw, "created_at")?
     let revision: u64 = json_u64_field(snapshot_raw, "revision")?
     let uncompressed_bytes: u64 = json_u64_field(snapshot_raw, "uncompressed_bytes")?
     let compressed_bytes: u64 = json_u64_field(snapshot_raw, "compressed_bytes")?
     let payload_sha256: str = json_str_field(snapshot_raw, "payload_sha256")?
 
-    let final_label: str = match label {
-        .Some(explicit) => explicit,
-        .None => if auto { "Auto checkpoint (rev $revision)" } else { request_label.clone() },
-    }
-    if auto {
-        patch_snapshot_auto(project_dir, snapshot_id, final_label)?
-    }
-
-    let kind: str = if auto { "auto" } else { "named" }
     let meta_compact: str = make_object([
         ("snapshot_id", json_str(snapshot_id)),
         ("label", json_str(final_label)),
@@ -60,66 +47,6 @@ priv fn run_snapshot_create(
         say_raw(pretty_newline(meta_compact)?)
     } else {
         say("Created $kind snapshot `$snapshot_id` (\"$final_label\", rev $revision, ${compressed_bytes} bytes)")
-    }
-}
-
-priv const SNAPSHOT_DB_BUSY_TIMEOUT_NS: i64 = 5_000_000_000i64
-
-/// The daemon's create route always records `kind = 'named'`; rewrite the row to `auto`
-/// (and its resolved label) in `.zonda/history.db` through the pure-Blood SQLite writer.
-fn patch_snapshot_auto(
-    project_dir: str,
-    snapshot_id: str,
-    label: str,
-) -> () needs { std.sys.Fs, std.os.Libc } fails { CliError } {
-    let internals_dir: str = std.path.join(project_dir, zonda.doc.INTERNALS_DIR_NAME)
-    let internals_st: std.sys.CStat = try { std.os.lstat(internals_dir)? } catch {
-        std.os.Errno { .. } => fail CliError.Doc(zonda.doc.DocError.NotADirectory { path: internals_dir.clone() }),
-    }
-    let internals_kind: u32 = std.sys.stat_mode(internals_st).to_u32() & S_IFMT_MASK
-    if internals_kind == S_IFLNK_KIND {
-        fail CliError.Doc(zonda.doc.DocError.PathTraversal { path: internals_dir.clone() })
-    }
-    if internals_kind != S_IFDIR_KIND {
-        fail CliError.Doc(zonda.doc.DocError.NotADirectory { path: internals_dir.clone() })
-    }
-
-    let db_path: str = std.path.join(internals_dir, "history.db")
-    let db_st: std.sys.CStat = try { std.os.lstat(db_path)? } catch {
-        std.os.Errno { .. } => fail CliError.NotAFile { path: db_path.clone() },
-    }
-    let db_kind: u32 = std.sys.stat_mode(db_st).to_u32() & S_IFMT_MASK
-    if db_kind == S_IFLNK_KIND {
-        fail CliError.Doc(zonda.doc.DocError.PathTraversal { path: db_path.clone() })
-    }
-    if db_kind != S_IFREG_KIND {
-        fail CliError.NotAFile { path: db_path.clone() }
-    }
-
-    let db: bsqlite.Database = try { bsqlite.Database.open_rw(db_path)? } catch {
-        e => fail CliError.Sqlite(e),
-    }
-    db.set_busy_timeout(std.time.Duration { ns: SNAPSHOT_DB_BUSY_TIMEOUT_NS })
-    let params: Vec<bsqlite.OwnedVal> = [
-        bsqlite.OwnedVal.text(label),
-        bsqlite.OwnedVal.text(snapshot_id),
-    ]
-    let res: Result<i64, bsqlite.Error> = try {
-        Result<i64, bsqlite.Error>.Ok(db.exec_params(
-            "UPDATE snapshots SET kind = 'auto', label = ?1 WHERE snapshot_id = ?2",
-            params.view_of(),
-        )?)
-    } catch {
-        e => Result<i64, bsqlite.Error>.Err(e),
-    }
-    bsqlite.Database.close(move db)
-    match res {
-        .Ok(changed) => {
-            if changed != 1i64 {
-                fail CliError.Message { text: "snapshot `$snapshot_id` was not updated to auto" }
-            }
-        },
-        .Err(e) => fail CliError.Sqlite(e),
     }
 }
 

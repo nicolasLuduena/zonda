@@ -83,6 +83,7 @@ pub struct Shell {
 pub fn Shell.new(launch: LaunchConfig, headless: bool) -> Shell fails { zonda.i18n.Error } {
     let s = Shell { desk: Desk.new(launch, headless)?, out: Out.new() }
     if launch.locale is .Some(tag) { s.set_locale(tag) }
+    s.learn_ai()
     if launch.dev_mode {
         let dir = launch.trace_dir ?? ""
         let path = launch.trace_path ?? ""
@@ -103,7 +104,8 @@ impl ui.App<Msg> for Shell {
         let was_palette = s.desk.overlay == .Some(.Palette)
         let pick = s.picked()
         s.tab_chosen = false
-        s.tip.dismiss()
+        // Nobody did anything: a tip stays while something is waited for.
+        if !(msg is .Panel(.Connect(.Tick))) { s.tip.dismiss() }
         match msg {
             .SetLocale(tag) => s.set_locale(tag)
             .SetLook(look) => s.desk.theme = kit.theme_of(look)
@@ -438,8 +440,12 @@ fn Shell.settle(mut s: Shell) {
     s.desk.selected_timeline_clip = s.panels.timeline.selected_clip.clone()
     s.desk.playhead = s.panels.player.position()
     s.panels.timeline.video_gen_trigger_enabled = s.can_make_videos()
+    s.learn_ai()
     s.keep_preview()
 }
+
+/// Everybody sees on the desk which AI answers.
+priv fn Shell.learn_ai(mut s: Shell) { s.desk.ai = s.panels.connect.now(s.desk, s.panels.chat.pane.selected_profile()) }
 
 /// As `ShellState::has_configured_video_gen_trigger`: a plugin of the user's own, a key for the built-in
 /// one, or a job that did.
@@ -468,6 +474,10 @@ fn Shell.do_ask(mut s: Shell, from: PanelId, move ask: Ask) {
             s.desk.playhead = s.panels.player.position()
         }
         .PlayheadAt { ticks, settled } => s.tell(.Some(.Compare), .PlayheadAt { ticks, settled })
+        .Ai(wish) => {
+            s.learn_ai()
+            s.tell(.Some(if from == .Connect { .Chat } else { .Connect }), .Ai(wish.clone()))
+        }
         .Typing(yes) => { s.desk.typing = yes; if yes { s.typing_in = .Some(from) } }
         .Close => s.close_top()
         .ShowTab(tab) => s.choose_tab(tab)
@@ -506,7 +516,7 @@ fn Shell.do_ask(mut s: Shell, from: PanelId, move ask: Ask) {
         .ToggleDevMode => s.toggle_dev_mode()
         .MarkBugInTrace => s.request_bookmark()
         .CopyTracePath => s.dev.pending_copy_trace = true
-        .Call { .. } | .Edit { .. } | .Undo | .Redo | .NewProject { .. } | .OpenProject { .. } | .PickFolder { .. } | .PickFiles { .. } | .ReadClipboard { .. } | .WriteClipboard { .. } | .RevealExportPath { .. } => {
+        .Call { .. } | .CancelCall { .. } | .Edit { .. } | .Undo | .Redo | .NewProject { .. } | .OpenProject { .. } | .PickFolder { .. } | .PickFiles { .. } | .ReadClipboard { .. } | .WriteClipboard { .. } | .RevealExportPath { .. } => {
             if ask is .Call { route, body, .. } && zonda_ui.dev.strip_query(route) == "/v1/secrets/set" {
                 if body is .Some(raw) {
                     let parsed = try std.json.Value.parse(raw)
@@ -596,6 +606,10 @@ priv fn Shell.pump_begin(mut s: Shell, news: std.sync.Channel<News>) -> bool nee
     if s.dev.enabled { s.dev.observe_clock(now) }
     s.panels.copy_docs.tick_clock(now)
     let changed = s.panels.copy_docs.load_journal_if_needed(s.desk)
+    s.out.speak_for(.Connect)
+    changed = s.panels.connect.tend(now, s.desk, mut s.out) || changed
+    s.out.speak_for(.Chat)
+    changed = s.panels.chat.keep_waiting(now, s.desk) || changed
     // Every notice that is there now has been on screen.
     if s.desk.notice is .Some(n) && !n.seen { s.desk.notice = .Some(Notice { text: n.text.clone(), refused_for: n.refused_for.clone(), keeps_draft: n.keeps_draft, seen: true }) }
     if s.desk.headless && s.desk.status is .Connecting { changed = s.wait_for(news, HEADLESS_START_NS) || changed }
@@ -638,7 +652,14 @@ fn Shell.dress(mut s: Shell, mut sh: ui.Window) needs { ui.WindowHost, kit.FontF
 }
 
 /// Whether it is worth looking again soon.
-pub fn Shell.is_busy(s: Shell) -> bool { !s.awaited.is_empty() || s.dialog is .Some(_) || s.desk.status is .Connecting || s.previews.will_retry() || s.panels.timeline.has_pending_strip_cache() }
+pub fn Shell.is_busy(s: Shell) -> bool { s.waits_for_answer() || s.dialog is .Some(_) || s.desk.status is .Connecting || s.previews.will_retry() || s.panels.timeline.has_pending_strip_cache() }
+
+/// Somebody waits for an answer that comes soon. The connect panel's calls take minutes, for a person has
+/// to sign in, and it looks after them itself.
+priv fn Shell.waits_for_answer(s: Shell) -> bool {
+    for a in s.awaited { if a.from != .Connect { return true } }
+    false
+}
 
 priv fn Shell.take_waiting(mut s: Shell, news: std.sync.Channel<News>) -> bool {
     let any = false
@@ -652,7 +673,7 @@ priv fn Shell.wait_for(mut s: Shell, news: std.sync.Channel<News>, limit_ns: u64
     let any = false
     loop {
         let now = std.sys.Clock.now()
-        if now >= until || !(s.desk.status is .Connecting) && s.awaited.is_empty() { return any }
+        if now >= until || !(s.desk.status is .Connecting) && !s.waits_for_answer() { return any }
         let got = news.recv_timeout(until - now)
         let .Ok(one) = move got else { return any }
         s.take_in(move one)
@@ -676,6 +697,15 @@ priv fn Shell.run(mut s: Shell, move errand: Errand, orders: std.sync.Channel<Re
     let open = s.desk.project_dir()
     match errand.ask {
         .Call { tag, route, body, project_dir, edits } => s.order(orders, from, tag, project_dir, edits, .Call { route: route.clone(), body: body.clone() })
+        .CancelCall { tag } => {
+            let at: u64 = 0
+            while at < s.awaited.len() && !(s.awaited[at].from == from && s.awaited[at].tag == tag) { at += 1 }
+            if s.awaited.try_remove(at) is .Some(gone) {
+                let id = s.next_id
+                s.next_id += 1
+                let _ = orders.send(Request { id, project_dir: .None, order: .Cancel { id: gone.id } })
+            }
+        }
         .Edit { tag, transaction } => if open is .Some(_) { s.order(orders, from, tag, open, true, .Edit { transaction: transaction.clone() }) }
         .Undo => if open is .Some(_) { s.order(orders, from, "undo", open, true, .Undo) }
         .Redo => if open is .Some(_) { s.order(orders, from, "redo", open, true, .Redo) }
@@ -919,6 +949,7 @@ priv fn panel_id_name(id: PanelId) -> str {
         .TimeTravel => "time_travel"
         .Providers => "providers"
         .Generate => "generate"
+        .Connect => "connect"
     }
 }
 
@@ -943,6 +974,7 @@ priv fn panel_msg_panel(p: PanelMsg) -> str {
         .TimeTravel(_) => "time_travel"
         .Providers(_) => "providers"
         .Generate(_) => "generate"
+        .Connect(_) => "connect"
     }
 }
 
@@ -996,6 +1028,8 @@ priv fn shell_msg_input_action(msg: Msg) -> str {
 priv fn ask_variant(ask: Ask) -> str {
     match ask {
         .Call { .. } => "Call"
+        .CancelCall { .. } => "CancelCall"
+        .Ai(_) => "Ai"
         .Edit { .. } => "Edit"
         .Undo => "Undo"
         .Redo => "Redo"

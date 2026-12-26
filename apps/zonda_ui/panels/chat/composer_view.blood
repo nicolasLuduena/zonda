@@ -92,7 +92,7 @@ priv fn view_attachment_strip(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk
 /// Renders the Send (enabled or disabled) or Cancel button on the right of `chat-composer-controls`.
 priv fn view_composer_action_btn(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
     let t = desk.theme
-    let is_running = pane_is_turn_running(s.pane)
+    let is_running = pane_is_turn_running(s.pane) || s.is_sending()
     if is_running {
         let cancel_label = desk.say("chat-cancel")
         let cancel_tooltip = desk.say("chat-cancel-tooltip")
@@ -116,7 +116,7 @@ priv fn view_composer_action_btn(mut v: ui.View<Msg>, s: State, desk: zonda_ui.D
     let send_label = desk.say("chat-send")
     let send_tooltip = desk.say("chat-send-tooltip")
     let has_project = desk.project_dir().is_some()
-    let can_send = has_project && !s.submit_pending && s.pane.can_submit_prompt(s.composer_input)
+    let can_send = has_project && s.has_message()
     if can_send {
         let font = kit.sans(kit.TYPE_UI_PT, ui.FACE_SEMIBOLD)
         let look = zonda_ui.pressable(t.accent, t.accent_hover, t, ui.Insets.xy(12.0, 0.0))
@@ -155,6 +155,19 @@ priv fn view_composer_action_btn(mut v: ui.View<Msg>, s: State, desk: zonda_ui.D
     }
 }
 
+/// The model and the effort of the AI in use, below the AIs in their menu.
+pub fn view_ai_choices(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, room: f32) {
+    let .Some(config) = s.pane.active_session_config() else { return }
+    let (model, effort) = (config.model_option(), config.effort_option())
+    if model is .None && effort is .None { return }
+    zonda_ui.hairline(mut v, "line", desk.theme)
+    if model is .Some(option) { view_model_picker(mut v, desk, option, room) }
+    if effort is .Some(option) { view_effort_picker(mut v, desk, option, room) }
+}
+
+/// Returns the current width of the chat pane in logical points.
+priv fn chat_pane_width(mut v: ui.View<Msg>, desk: zonda_ui.Desk) -> f32 { zonda_ui.pane_widths(mut v, desk).right }
+
 /// The lowest and the highest that the text gets, in rows. Beyond that it scrolls.
 priv const LEAST_ROWS: f32 = 2.0
 priv const MOST_ROWS: f32 = 9.0
@@ -173,9 +186,12 @@ pub fn view_acp_chat_composer(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk
         }
 
         if pane_chat_error(s.pane) is .Some(err) { chat_banner(mut v, "chat-error-banner", .Error, err, slot_avail, desk) }
-        view_connect_place(mut v, s, desk)
         if pane_drop_hovered(s.pane) {
             kit.banner(mut v, "chat-attach-drop-hint", .Warning, desk.say("chat-attach-drop-hint"), t)
+        }
+        if pane_will_recap(s.pane) && !s.is_sending() {
+            let agent = desk.say(profile_label_key(pane_active_profile(s.pane)))
+            chat_banner(mut v, "chat-recap-notice", .Warning, desk.say_about("chat-recap-notice", "agent", agent), slot_avail, desk)
         }
         // A question from the agent sits on the message box, where it cannot scroll out of view.
         if pane_current_permission(s.pane) is .Some(prompt) {
@@ -222,7 +238,7 @@ priv fn view_controls(mut v: ui.View<Msg>, s: State, width: f32, desk: zonda_ui.
     let policy = pane_active_fallback_policy(s.pane)
     let (mode, _) = mode_picker_display(desk, mode_option, policy)
     let font = kit.sans(kit.TYPE_UI_PT, ui.FACE_REGULAR)
-    let action = desk.say(if pane_is_turn_running(s.pane) { "chat-cancel" } else { "chat-send" })
+    let action = desk.say(if pane_is_turn_running(s.pane) || s.is_sending() { "chat-cancel" } else { "chat-send" })
     let room = std.num.max<f32>(80.0, width - 6.0 - std.f32.ceil(v.measure_text(action, kit.sans(kit.TYPE_UI_PT, ui.FACE_SEMIBOLD))) - 24.0)
     let most = room - 24.0
 
@@ -230,7 +246,7 @@ priv fn view_controls(mut v: ui.View<Msg>, s: State, width: f32, desk: zonda_ui.
     let used: f32 = 0.0
     for one in [Control.Agent, Control.Skills, Control.Attach, Control.Mode] {
         let words = match one {
-            .Agent => desk.say(profile_label_key(pane_active_profile(s.pane)))
+            .Agent => ai_button_label(desk)
             .Skills => if s.picked_skill is .Some(skill) { "${skill.name}  ×" } else { desk.say("skills-panel-heading") }
             .Attach => desk.say("chat-attach-button")
             .Mode => mode_name(mode, desk)
@@ -248,7 +264,7 @@ priv fn view_controls(mut v: ui.View<Msg>, s: State, width: f32, desk: zonda_ui.
                 v.row("line-$i", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 2.0 }) { mut v =>
                     for one in lines[i] {
                         match one {
-                            .Agent => view_agent_button(mut v, s, desk, most)
+                            .Agent => view_ai_trigger(mut v, s, desk, most)
                             .Skills => if s.picked_skill is .Some(skill) { view_picked_skill(mut v, skill, most, desk) } else { view_skills_trigger(mut v, s, desk, most) }
                             .Attach => composer_anchored_trigger(mut v, "chat-attach-btn", desk.say("chat-attach-button"), desk.say("chat-attach-tooltip"), false, desk.theme, Msg.ToggleAttachPopover, |rect| Msg.ToggleAttachPopoverAt(rect), most)
                             .Mode => view_mode_picker(mut v, desk, mode_option, policy, most)
@@ -259,6 +275,14 @@ priv fn view_controls(mut v: ui.View<Msg>, s: State, width: f32, desk: zonda_ui.
         }
         view_composer_action_btn(mut v, s, desk)
     }
+}
+
+/// The AI that answers, or what to do when there is none.
+priv fn ai_button_label(desk: zonda_ui.Desk) -> str { if desk.ai.is_ready || desk.ai.is_looking { zonda_ui.panels.connect.ai_name(desk, desk.ai.who) } else { desk.say("ai-menu-none") } }
+
+/// Opens the AIs to choose from over the message box.
+priv fn view_ai_trigger(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, room: f32) {
+    composer_anchored_trigger(mut v, "btn-composer-ai", ai_button_label(desk), desk.say("ai-menu-tooltip"), s.ai_menu_open(), desk.theme, Msg.ToggleAi, |rect| Msg.ToggleAiAt(rect), room)
 }
 
 /// Opens the skills over the message box.
