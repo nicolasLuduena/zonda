@@ -67,7 +67,7 @@ priv const AGENT_CALLS: u64 = 6
 /// calls may take.
 priv const LAST_CALLS_NS: u64 = 10_000_000_000
 
-/// What a request waits for that is not done by the worker itself, because an agent may take long.
+/// What a request waits for that is not done by the worker itself, because an agent or a service may take long.
 @derive(Eq)
 priv enum Turn {
     /// A message or a setting, which may start an agent: the ones before it for the same chat, given
@@ -75,12 +75,15 @@ priv enum Turn {
     Chat(str)
     /// A check, an install or a sign-in: until fewer than [[AGENT_CALLS]] are running.
     Agent
+    /// A key that is tried at a service on the internet: the one before it.
+    Service
 }
 
 /// Whether `order` is done beside the worker, and what it waits for then.
 priv fn turn_of(order: Order) -> Option<Turn> {
     let .Call { route, body: .Some(body) } = order else { return .None }
     if zonda.client.agent_call_limit_ms(route) is .Some(_) { return .Some(.Agent) }
+    if route == "/v1/services/connect" { return .Some(.Service) }
     if route != "/v1/chats/prompt" && route != "/v1/chats/config" { return .None }
     let parsed = std.json.Value.parse(body) ?? return .None
     let id = parsed.get_view("thread_id") ?? return .None
@@ -100,7 +103,7 @@ priv linear struct SideTask { id: u64, project_dir: Option<str>, turn: Turn, rou
 
 priv fn has_turn(running: Vec<SideTask>, turn: Turn) -> bool {
     match turn {
-        .Chat(_) => !running.any(|t| t.turn == turn)
+        .Chat(_) | .Service => !running.any(|t| t.turn == turn)
         .Agent => running.count(|t| t.turn is .Agent) < AGENT_CALLS
     }
 }
@@ -428,13 +431,14 @@ priv fn Worker.refresh(mut w: Worker) needs { std.sys.Net, std.sys.Poll, std.sys
 
 /// Says how a call beside the worker ended, unless it was cancelled: then nobody waits to hear it.
 priv fn Worker.end_call(mut w: Worker, mut running: Vec<SideTask>, move reply: SideReply, is_awaited: bool, mut ws: Option<zonda.client.WsStream>, news: std.sync.Channel<News>)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    needs { std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let SideReply { id, result } = move reply
     for i in 0..running.len() {
         if running[i].id != id { continue }
         let one = running.swap_remove(i) ?? return
-        let SideTask { project_dir, route, started, task, .. } = move one
+        let SideTask { project_dir, turn, route, started, task, .. } = move one
         std.tasks.Task.join_ok(move task)
+        if result is .Ok(_) && turn is .Service { w.refresh_trace_secrets() }
         if !is_awaited { return }
         if result is .Err(err) && project_dir is .Some(dir) {
             if !w.has_open(dir) {

@@ -359,7 +359,7 @@ priv fn Shell.toggle(mut s: Shell, one: Overlay) {
 priv fn Shell.open_settings(mut s: Shell, mut cmds: ui.Cmds<Msg>) {
     if s.desk.overlay is .Some(.Settings(_)) { cmds.focus(zonda_ui.panels.settings.search_id()); return }
     if s.desk.has_blocking_modal() && !s.desk.has_open_drawer() { return }
-    s.show(.Settings(.Look))
+    s.show(.Settings(.Services))
 }
 
 /// The command bar with the versions, the projects or the messages in it.
@@ -700,19 +700,8 @@ fn Shell.do_ask(mut s: Shell, from: PanelId, move ask: Ask) {
         .ToggleDevMode => s.toggle_dev_mode()
         .MarkBugInTrace => s.request_bookmark()
         .CopyTracePath => s.dev.pending_copy_trace = true
-        .Call { .. } | .CancelCall { .. } | .Edit { .. } | .Undo | .Redo | .NewProject { .. } | .OpenProject { .. } | .PickFolder { .. } | .PickFiles { .. } | .ReadClipboard { .. } | .WriteClipboard { .. } | .RevealExportPath { .. } | .OpenToolsFolder { .. } => {
-            if ask is .Call { route, body, .. } && zonda_ui.dev.strip_query(route) == "/v1/secrets/set" {
-                if body is .Some(raw) {
-                    let parsed = try std.json.Value.parse(raw)
-                    if parsed is .Ok(v) {
-                        if v.get_view("value") is .Some(sv) {
-                            if sv.as_str() is .Some(sec) && sec != "" {
-                                s.dev.add_secrets([sec.clone()])
-                            }
-                        }
-                    }
-                }
-            }
+        .Call { .. } | .CancelCall { .. } | .Edit { .. } | .Undo | .Redo | .NewProject { .. } | .OpenProject { .. } | .PickFolder { .. } | .PickFiles { .. } | .ReadClipboard { .. } | .WriteClipboard { .. } | .RevealExportPath { .. } | .OpenToolsFolder { .. } | .OpenPage { .. } => {
+            if ask is .Call { route, body: .Some(body), .. } && key_in(zonda_ui.dev.strip_query(route), body) is .Some(key) { s.dev.add_secrets([key.clone()]) }
             // What was written goes into the project that it was written for.
             if ask is .OpenProject { .. } | .NewProject { .. } {
                 s.finish_writing()
@@ -722,6 +711,14 @@ fn Shell.do_ask(mut s: Shell, from: PanelId, move ask: Ask) {
         }
     }
     s.mind_selection()
+}
+
+/// The key that goes to the daemon with this call, which the trace never shows.
+fn key_in(route: str, body: str) -> Option<str> {
+    let field = match route { "/v1/secrets/set" => "value", "/v1/services/connect" => "api_key", _ => return .None }
+    let parsed = std.json.Value.parse(body) ?? return .None
+    let held = parsed.get_view(field) ?? return .None
+    if held.as_str() is .Some(key) && key != "" { .Some(key.clone()) } else { .None }
 }
 
 /// How the names of the texts that only Developer Mode shows begin: its overlay's, and those below the film.
@@ -748,6 +745,7 @@ priv fn Shell.mind_selection(mut s: Shell) {
         s.desk.mirror is .Some(_) && s.desk.layout.selection.active_chat_tab == .Inspector && owner.starts_with(zonda_ui.panels.inspector.text_owner(s.desk))
     } else if owner.starts_with(HUD_TEXTS) { s.dev.enabled && !s.dev.pending_disable && s.dev.hud_visible && !s.dev.hud_collapsed }
     else if zonda_ui.panels.settings.is_advanced_text(owner) { s.desk.overlay == .Some(.Settings(.Advanced)) && !s.panels.settings.is_searching() }
+    else if owner.starts_with(zonda_ui.panels.settings.SERVICES_TEXT_OWNER) { s.desk.overlay == .Some(.Settings(.Services)) && !s.panels.settings.is_searching() }
     else if owner.starts_with(zonda_ui.panels.connect.TEXT_OWNER) {
         // The block is in one place at a time, and a selection doesn't move there with it.
         s.panels.connect.shows_block(s.desk) || zonda_ui.panels.connect.is_in_settings(s.desk) && !s.panels.settings.is_searching() && s.panels.connect.has_block(s.desk)
@@ -944,6 +942,12 @@ priv fn Shell.run_host(mut s: Shell, move errand: Errand, orders: std.sync.Chann
         s.settle()
         return true
     }
+    if errand.ask is .OpenPage { tag, url } && !s.desk.headless {
+        let result: Result<str, str> = match zonda_ui.panels.export.open_page_in_os(url) { .Ok(_) => .Ok(""), .Err(why) => .Err(why) }
+        s.tell(.Some(errand.from), .Answer { tag: tag.clone(), result: move result })
+        s.settle()
+        return true
+    }
     s.run(move errand, orders, sh)
 }
 
@@ -992,6 +996,12 @@ priv fn Shell.run(mut s: Shell, move errand: Errand, orders: std.sync.Channel<Re
         .OpenToolsFolder { tag } => {
             let result = zonda_ui.panels.settings.tools_folder(s.desk.config_dir)
             s.tell(.Some(from), .Answer { tag: tag.clone(), result: move result })
+            s.settle()
+            return true
+        }
+        // There is no window, so no browser either.
+        .OpenPage { tag, url } => {
+            s.tell(.Some(from), .Answer { tag: tag.clone(), result: if zonda_ui.panels.export.is_plain_page(url) { .Ok("") } else { .Err("not a web page") } })
             s.settle()
             return true
         }
@@ -1320,6 +1330,7 @@ priv fn ask_variant(ask: Ask) -> str {
         .SelectText(_) => "SelectText"
         .RevealExportPath { .. } => "RevealExportPath"
         .OpenToolsFolder { .. } => "OpenToolsFolder"
+        .OpenPage { .. } => "OpenPage"
         .Show(_) => "Show"
         .CoverCanvas(_) => "CoverCanvas"
         .UncoverCanvas(_) => "UncoverCanvas"

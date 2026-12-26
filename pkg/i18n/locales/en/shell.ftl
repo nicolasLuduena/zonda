@@ -1544,3 +1544,46 @@ settings-why-link = it is a link to another place. Put a real folder there.
 settings-why-file = there is a file with that name. Move it away.
 settings-why-closed = Zonda isn’t allowed to use it. Check that it isn’t locked.
 settings-why-other = the system said no. Try again.
+
+# Connected services
+settings-section-services = Connected Services
+settings-voiceover-words = ElevenLabs, OpenAI, API key, voice, text to speech, narration
+settings-images-words = OpenAI, API key, pictures, generate
+settings-captions-words = Whisper, subtitles, transcript, speech to text, offline
+services-count = { $count ->
+    [one] 1 connected
+   *[other] { $count } connected
+}
+services-looking = Looking at your services…
+services-failed = Your services can’t be shown right now.
+services-again = Try again
+services-advanced-about = Need a custom JSON tool or local CLI?
+services-advanced = Open Advanced →
+service-does-voiceover = Voiceover
+service-does-images = Images
+service-does-captions = Captions
+service-connect = Connect
+service-connect-label = Connect { $name }
+service-connected = Connected
+service-broken = Not working
+service-edit-key = Edit key
+service-try-again = Try again
+service-disconnect = Disconnect
+service-disconnect-tooltip = Stops using { $name } and removes its key from this computer
+service-disconnect-local-tooltip = Stops using { $name }. Its files stay on this computer.
+service-key = API key
+service-key-kept = API key (leave it empty to use the saved one)
+service-key-hint = Paste your { $name } API key. It is kept on this computer, and never in a project.
+service-key-page = Get a key at { $site } →
+service-try = Test & Connect
+service-trying = Testing…
+service-cancel = Cancel
+service-local-ready = Free and offline. Everything it needs is on this computer.
+service-why-key = { $name } doesn’t accept this key. Copy it again and paste the whole of it.
+service-why-quota = { $name } says that this account has no credit left, or was asked too often. Check your account there, or try again later.
+service-why-unreachable = { $name } can’t be reached. Check your internet connection and try again.
+service-why-no-key = It has no key. Paste one to go on.
+service-why-program = The program whisper-cli isn’t on this computer. Install whisper.cpp, then try again.
+service-why-model = There is no Whisper model yet. Put one, a file such as ggml-base.bin, in { $folder }.
+service-why-browser = The page can’t be opened. Its address is { $url }
+service-why-other = That didn’t work. Try again.
