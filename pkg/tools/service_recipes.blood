@@ -1,0 +1,137 @@
+/// The services Zonda knows how to connect to, all of it data (`pkg/data/service_recipes.json`,
+/// ADR-0005): what a service can do, how a key for it is tried, and the Media Tools it brings.
+namespace zonda.tools
+
+const SERVICE_RECIPES_SCHEMA_VERSION: u32 = 1u32
+
+/// The longest a service may take to say whether a key is good.
+pub const MAX_VERIFY_TIMEOUT_MS: u64 = 30_000
+
+/// A request that shows whether a key is good. It changes nothing at the service.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct VerifyProbeSpec {
+    pub url: str
+    pub method: str = "GET"
+    pub headers: Map<str, str>
+    pub expected_status: u16 = 200u16
+    pub timeout_ms: u64
+    pub max_response_bytes: u64
+}
+
+/// The key a service asks for: under which name it is kept, and the page where people get one.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ServiceKeySpec {
+    pub secret: str
+    pub url: str
+}
+
+/// What a service that runs on this computer needs there. It uses a tool that Zonda has anyway.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct LocalServiceSpec {
+    pub builtin_tool: str
+    pub binary: str
+    pub model_prefix: str
+    pub model_suffix: str
+}
+
+/// One service. It has a `key` and a `verify`, or it is `local`.
+@derive(Eq)
+pub struct ServiceRecipe {
+    pub id: str
+    pub name: str
+    pub capabilities: Vec<str>
+    pub key: Option<ServiceKeySpec> = .None
+    pub verify: Option<VerifyProbeSpec> = .None
+    pub local: Option<LocalServiceSpec> = .None
+    pub tools: Vec<MediaToolManifest>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WrittenRecipe {
+    id: str
+    name: str
+    capabilities: Vec<str>
+    key: Option<ServiceKeySpec> = .None
+    verify: Option<VerifyProbeSpec> = .None
+    local: Option<LocalServiceSpec> = .None
+    tools: Vec<std.json.Value>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WrittenRecipes { schema_version: u32, services: Vec<WrittenRecipe> }
+
+pub fn VerifyProbeSpec.validate(v: VerifyProbeSpec, policy: HttpEndpointPolicy) fails { ToolError } {
+    validate_http_endpoint_url(v.url, policy)?
+    validate_http_headers(v.headers, "service.verify.headers")?
+    if HttpMethod.from_str(v.method) is .None { fail bad_recipe("verify.method", "method must be GET, POST or PUT") }
+    if v.expected_status < 200u16 || v.expected_status > 299u16 { fail bad_recipe("verify.expected_status", "expected_status must be within 200..=299") }
+    if v.timeout_ms == 0 || v.timeout_ms > MAX_VERIFY_TIMEOUT_MS { fail bad_recipe("verify.timeout_ms", "timeout_ms must be within 1..=30000") }
+    if v.max_response_bytes == 0 || v.max_response_bytes > MAX_HTTP_RESPONSE_BYTES { fail bad_recipe("verify.max_response_bytes", "max_response_bytes must be within 1..=MAX_HTTP_RESPONSE_BYTES") }
+}
+
+pub fn ServiceRecipe.validate(r: ServiceRecipe, policy: HttpEndpointPolicy) fails { ToolError } {
+    validate_plugin_identifier(r.id, "service.id")?
+    try { zonda.doc.validate_label(r.name, "service.name")? } catch { e => fail .Doc(e) }
+    if r.capabilities.is_empty() { fail bad_recipe("capabilities", "a service must be able to do something") }
+    for c in r.capabilities {
+        match c { "voiceover" | "images" | "captions" => {}, _ => fail bad_recipe("capabilities", "a capability must be voiceover, images or captions") }
+    }
+    match (r.key, r.verify, r.local) {
+        (.Some(key), .Some(verify), .None) => {
+            if !key.url.starts_with("https://") { fail bad_recipe("key.url", "the page for keys must be behind https") }
+            validate_http_endpoint_url(key.url, HttpEndpointPolicy.strict())?
+            verify.validate(policy)?
+            // A probe without the key would take any key for a good one.
+            let wanted = "$${secret:${key.secret}}"
+            let uses_key = false
+            for name in verify.headers.keys_view() { if (verify.headers.lookup(name) ?? "").contains(wanted) { uses_key = true } }
+            if !uses_key { fail bad_recipe("verify.headers", "the probe must send the key") }
+            if r.tools.is_empty() { fail bad_recipe("tools", "a service must bring a tool") }
+        }
+        (.None, .None, .Some(local)) => {
+            validate_tool_binary(local.binary)?
+            if local.model_prefix.contains("/") || local.model_suffix.contains("/") { fail bad_recipe("local", "a model is named, not where it is") }
+            if zonda.data.builtin(local.builtin_tool) is .None { fail bad_recipe("local.builtin_tool", "there is no such built-in tool") }
+        }
+        _ => fail bad_recipe("key", "a service has a key and a probe for it, or is local")
+    }
+    for tool in r.tools { tool.validate_with_policy(policy)? }
+}
+
+priv fn bad_recipe(field: str, reason: str) -> ToolError { ToolError.InvalidField { field: "service.${field}", reason: reason.clone() } }
+
+/// Reads recipes strictly. One that is wrong refuses all of them.
+pub fn parse_service_recipes(text: str, policy: HttpEndpointPolicy) -> Vec<ServiceRecipe> fails { ToolError } {
+    let written = try { std.json.decode<WrittenRecipes>(text)? } catch { _ => fail bad_recipe("json", "malformed service recipes") }
+    if written.schema_version != SERVICE_RECIPES_SCHEMA_VERSION {
+        fail .UnsupportedSchemaVersion { found: written.schema_version, expected: SERVICE_RECIPES_SCHEMA_VERSION }
+    }
+    let out: Vec<ServiceRecipe> = []
+    let ids: Set<str> = Set.new()
+    for w in written.services {
+        if !ids.insert(w.id.clone()) { fail bad_recipe("id", "two services have the same id") }
+        let tools: Vec<MediaToolManifest> = []
+        let texts: Vec<str> = [tool.encode() for tool in w.tools]
+        if w.local is .Some(local) && zonda.data.builtin(local.builtin_tool) is .Some(own) { texts.push(own) }
+        for one in texts {
+            tools.push(MediaToolManifest.from_json_bytes_with_policy(std.bytes.of_str(one), PluginParseLimits.default(), policy)?)
+        }
+        let recipe = ServiceRecipe {
+            id: w.id.clone(), name: w.name.clone(), capabilities: w.capabilities.clone(), key: w.key.clone(), verify: w.verify.clone(), local: w.local.clone(), tools,
+        }
+        recipe.validate(policy)?
+        out.push(recipe)
+    }
+    out
+}
+
+/// The services of this version, or none when the text that is built in is broken, which a test rules out.
+pub fn bundled_service_recipes() -> Vec<ServiceRecipe> {
+    let read = try parse_service_recipes(zonda.data.builtin("service_recipes") ?? "", HttpEndpointPolicy.strict())
+    match read { .Ok(recipes) => recipes, .Err(_) => [] }
+}

@@ -1591,3 +1591,46 @@ settings-why-link = es un enlace a otro lugar. Pon ahí una carpeta de verdad.
 settings-why-file = hay un archivo con ese nombre. Muévelo a otro sitio.
 settings-why-closed = Zonda no tiene permiso para usarla. Mira que no esté bloqueada.
 settings-why-other = el sistema no lo permitió. Prueba otra vez.
+
+# Servicios conectados
+settings-section-services = Servicios conectados
+settings-voiceover-words = ElevenLabs, OpenAI, clave API, voz, texto a voz, narración, locución
+settings-images-words = OpenAI, clave API, fotos, generar
+settings-captions-words = Whisper, subtítulos, transcripción, voz a texto, sin conexión
+services-count = { $count ->
+    [one] 1 conectado
+   *[other] { $count } conectados
+}
+services-looking = Buscando tus servicios…
+services-failed = No se pueden mostrar tus servicios en este momento.
+services-again = Probar otra vez
+services-advanced-about = ¿Necesitas una herramienta JSON o un programa propio?
+services-advanced = Abrir Avanzado →
+service-does-voiceover = Voz en off
+service-does-images = Imágenes
+service-does-captions = Subtítulos
+service-connect = Conectar
+service-connect-label = Conectar { $name }
+service-connected = Conectado
+service-broken = No funciona
+service-edit-key = Cambiar clave
+service-try-again = Probar otra vez
+service-disconnect = Desconectar
+service-disconnect-tooltip = Deja de usar { $name } y borra su clave de este equipo
+service-disconnect-local-tooltip = Deja de usar { $name }. Sus archivos se quedan en este equipo.
+service-key = Clave API
+service-key-kept = Clave API (déjala vacía para usar la guardada)
+service-key-hint = Pega tu clave API de { $name }. Se guarda en este equipo, nunca en un proyecto.
+service-key-page = Consigue una clave en { $site } →
+service-try = Probar y conectar
+service-trying = Probando…
+service-cancel = Cancelar
+service-local-ready = Gratis y sin conexión. Todo lo que necesita está en este equipo.
+service-why-key = { $name } no acepta esta clave. Cópiala otra vez y pégala entera.
+service-why-quota = { $name } dice que esta cuenta no tiene saldo o hizo demasiados pedidos. Revisa tu cuenta allí o prueba más tarde.
+service-why-unreachable = No se puede llegar a { $name }. Revisa tu conexión a internet y prueba otra vez.
+service-why-no-key = No tiene clave. Pega una para seguir.
+service-why-program = El programa whisper-cli no está en este equipo. Instala whisper.cpp y prueba otra vez.
+service-why-model = Todavía no hay un modelo de Whisper. Pon uno, un archivo como ggml-base.bin, en { $folder }.
+service-why-browser = No se puede abrir la página. Su dirección es { $url }
+service-why-other = No funcionó. Prueba otra vez.

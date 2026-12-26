@@ -925,6 +925,8 @@ struct DecodedSubmit {
     job_id_path: Option<str>,
 }
 
+struct DecodedResult { output_extension: str, is_raw: bool }
+
 @derive(Copy)
 struct DecodedPoll {
     needs_job_id: bool,
@@ -935,7 +937,7 @@ priv fn decode_http_async_backend(mut r: zonda.doc.JsonReader) -> DecodedBackend
     let seen: Set<str> = Set.new()
     let submit: Option<DecodedSubmit> = .None
     let poll: Option<DecodedPoll> = .None
-    let output_extension: Option<str> = .None
+    let result: Option<DecodedResult> = .None
     let timeout_ms: Option<u64> = .None
     let max_response_bytes: Option<u64> = .None
     let max_download_bytes: Option<u64> = .None
@@ -956,7 +958,7 @@ priv fn decode_http_async_backend(mut r: zonda.doc.JsonReader) -> DecodedBackend
                     poll = .Some(decode_http_poll_spec(mut r)?)
                 }
             },
-            "result" => output_extension = .Some(decode_http_result_spec(mut r)?),
+            "result" => result = .Some(decode_http_result_spec(mut r)?),
             "timeout_ms" => timeout_ms = .Some(r.read_u64()?),
             "max_response_bytes" => max_response_bytes = .Some(r.read_u64()?),
             "max_download_bytes" => max_download_bytes = .Some(r.read_u64()?),
@@ -966,11 +968,14 @@ priv fn decode_http_async_backend(mut r: zonda.doc.JsonReader) -> DecodedBackend
     r.expect_eof()?
 
     let .Some(sub) = submit else { fail zonda.doc.malformed(.Data, "missing backend.submit") }
-    let .Some(ext) = output_extension else { fail zonda.doc.malformed(.Data, "missing backend.result") }
+    let .Some(res) = result else { fail zonda.doc.malformed(.Data, "missing backend.result") }
     let .Some(tms) = timeout_ms else { fail zonda.doc.malformed(.Data, "missing backend.timeout_ms") }
     let .Some(mrb) = max_response_bytes else { fail zonda.doc.malformed(.Data, "missing backend.max_response_bytes") }
     let .Some(mdb) = max_download_bytes else { fail zonda.doc.malformed(.Data, "missing backend.max_download_bytes") }
 
+    if res.is_raw && (poll is .Some(_) || sub.job_id_path is .Some(_)) {
+        fail zonda.doc.malformed(.Data, "raw_binary cannot be combined with poll or submit.job_id_path")
+    }
     if poll is .Some(p) && p.needs_job_id && sub.job_id_path is .None {
         fail zonda.doc.malformed(.Data, "submit.job_id_path required when poll references {job_id}")
     }
@@ -984,7 +989,7 @@ priv fn decode_http_async_backend(mut r: zonda.doc.JsonReader) -> DecodedBackend
         fail zonda.doc.malformed(.Data, "invalid backend.max_download_bytes")
     }
 
-    DecodedBackend.HttpAsync { output_extension: ext }
+    DecodedBackend.HttpAsync { output_extension: res.output_extension }
 }
 
 priv fn decode_http_submit_spec(mut r: zonda.doc.JsonReader) -> DecodedSubmit fails { zonda.doc.DocError } {
@@ -1006,6 +1011,9 @@ priv fn decode_http_submit_spec(mut r: zonda.doc.JsonReader) -> DecodedSubmit fa
             "headers" => headers = read_str_map(mut r, MAX_HTTP_HEADERS)?,
             "body_template" => validate_body_template_reader(mut r, 0)?,
             "job_id_path" => job_id_path = read_opt_str_field(mut r)?,
+            "default_voice_id" => if read_opt_str_field(mut r)? is .Some(voice) && !zonda.tools.is_plain_voice_id(voice) {
+                fail zonda.doc.malformed(.Data, "invalid submit.default_voice_id")
+            },
             _ => fail zonda.doc.malformed(.Data, "unknown field `${key}`"),
         }
     }
@@ -1110,9 +1118,10 @@ priv fn decode_http_poll_spec(mut r: zonda.doc.JsonReader) -> DecodedPoll fails 
     DecodedPoll { needs_job_id: ut.contains("{job_id}") }
 }
 
-priv fn decode_http_result_spec(mut r: zonda.doc.JsonReader) -> str fails { zonda.doc.DocError } {
+priv fn decode_http_result_spec(mut r: zonda.doc.JsonReader) -> DecodedResult fails { zonda.doc.DocError } {
     r.begin_object()?
     let seen: Set<str> = Set.new()
+    let mode: zonda.tools.HttpResponseMode = .Json
     let result_url_path: Option<str> = .None
     let result_base64_path: Option<str> = .None
     let output_extension: Option<str> = .None
@@ -1123,13 +1132,21 @@ priv fn decode_http_result_spec(mut r: zonda.doc.JsonReader) -> str fails { zond
             fail zonda.doc.malformed(.Syntax, "duplicate field `${key}`")
         }
         match key {
+            "response_mode" => {
+                let .Some(said) = zonda.tools.HttpResponseMode.from_str(r.read_str()?) else { fail zonda.doc.malformed(.Data, "invalid result.response_mode") }
+                mode = said
+            },
             "result_url_path" => result_url_path = read_opt_str_field(mut r)?,
             "result_base64_path" => result_base64_path = read_opt_str_field(mut r)?,
             "output_extension" => output_extension = .Some(r.read_str()?),
             _ => fail zonda.doc.malformed(.Data, "unknown field `${key}`"),
         }
     }
-    if result_url_path is .None && result_base64_path is .None {
+    let is_raw = mode == .RawBinary
+    if is_raw && (result_url_path is .Some(_) || result_base64_path is .Some(_)) {
+        fail zonda.doc.malformed(.Data, "raw_binary cannot be combined with result_url_path or result_base64_path")
+    }
+    if !is_raw && result_url_path is .None && result_base64_path is .None {
         fail zonda.doc.malformed(.Data, "result must specify result_url_path or result_base64_path")
     }
     if result_url_path is .Some(up) && !validate_json_path(up) {
@@ -1142,7 +1159,7 @@ priv fn decode_http_result_spec(mut r: zonda.doc.JsonReader) -> str fails { zond
     if !validate_output_extension(ext) {
         fail zonda.doc.malformed(.Data, "invalid result.output_extension")
     }
-    ext
+    DecodedResult { output_extension: ext, is_raw }
 }
 
 priv fn validate_body_template_reader(mut r: zonda.doc.JsonReader, depth: u64) fails { zonda.doc.DocError } {
