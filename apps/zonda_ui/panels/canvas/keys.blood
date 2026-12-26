@@ -1,0 +1,90 @@
+/// The arrow keys on the handles and on the button that rotates: one change for each press. Those that come while the
+/// last one is on its way are made after it, so that a key that is held neither loses a step nor starts from an old
+/// place. They are for the item that was picked then, and for no other.
+namespace zonda_ui.panels.canvas
+
+/// What an arrow key makes an item larger by, in pixels of the canvas, and what it does with `Shift`.
+priv const KEY_PULL: f32 = 1.0
+priv const KEY_PULL_MORE: f32 = 10.0
+
+@derive(Copy, Eq, Show)
+enum KeyStep {
+    /// So many degrees clockwise.
+    Turn(f32)
+    /// So many pixels away from the middle.
+    Pull { handle: zonda.canvas_math.ScaleHandle, by: f32 }
+}
+
+/// The two as one, where that is the same.
+priv fn KeyStep.and(a: KeyStep, b: KeyStep) -> Option<KeyStep> {
+    match (a, b) {
+        (.Turn(x), .Turn(y)) => .Some(.Turn(x + y))
+        (.Pull { handle: h, by: x }, .Pull { handle: k, by: y }) if h == k => .Some(.Pull { handle: h, by: x + y })
+        _ => .None
+    }
+}
+
+@derive(Eq, Show)
+struct QueuedStep { composition_id: str, page_id: str, layer_id: str, step: KeyStep }
+
+struct KeyQueue {
+    /// How many changes of a place are asked for and not answered. Until then the project has an older place.
+    asked: u64 = 0
+    /// All for the same item, the oldest first.
+    waits: Vec<QueuedStep> = []
+}
+
+/// What is picked now, for `step`. Nothing while nothing may be changed on the canvas.
+priv fn State.queued_step(s: State, step: KeyStep, desk: zonda_ui.Desk) -> Option<QueuedStep> {
+    if s.film_plays || desk.overlay is .Some(_) || desk.over_canvas is .Some(_) { return .None }
+    let .Some((composition_id, page)) = s.open_page(desk) else { return .None }
+    let .Some(layer_id) = s.picked_on_page(desk) else { return .None }
+    .Some(QueuedStep { composition_id, page_id: page.id.clone(), layer_id, step })
+}
+
+fn State.key_step(mut s: State, step: KeyStep, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if s.manipulation.is_dragging() { return }
+    if s.keys.asked == 0 && s.pending_layer_preview is .None { s.make_step(step, desk, mut out); return }
+    let .Some(next) = s.queued_step(step, desk) else { s.keys.waits.clear(); return }
+    if (try s.keys.waits.pop()) is .Ok(q) {
+        if q != (QueuedStep { step: q.step, ..next.clone() }) { s.keys.waits.clear() }
+        else if q.step.and(step) is .Some(both) { next.step = both }
+        else { s.keys.waits.push(q) }
+    }
+    s.keys.waits.push(move next)
+}
+
+priv fn State.make_step(mut s: State, step: KeyStep, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    match step {
+        .Turn(degrees) => {
+            // The keyboard has no place on the canvas: any will do.
+            if !s.begin_rotate([1.0, 0.0], desk) { return }
+            let _ = s.manipulation.turn_by(degrees)
+        }
+        .Pull { handle, by } => {
+            if !s.begin_handle(handle, desk) { return }
+            let .Some(drag) = s.manipulation.active_drag else { return }
+            let way = handle.nudge(drag.start_transform, drag.natural_size, by)
+            s.pull_to([drag.start_canvas_point[0] + way[0], drag.start_canvas_point[1] + way[1]], false)
+        }
+    }
+    s.keep_canvas_drag(desk, mut out)
+}
+
+/// A change of a place was answered. The project is up to date by then.
+fn State.transform_answered(mut s: State, went: bool, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if s.keys.asked > 0 { s.keys.asked -= 1 }
+    if !went { s.keys.waits.clear() }
+    s.make_waiting(desk, mut out)
+}
+
+/// Makes what waits, up to the first change that has to be answered.
+fn State.make_waiting(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let waits = std.mem.replace(mut s.keys.waits, [])
+    for q in waits {
+        if s.keys.asked > 0 || s.pending_layer_preview is .Some(_) || s.manipulation.is_dragging() { s.keys.waits.push(q.clone()); continue }
+        // Something else may be picked by now.
+        if s.queued_step(q.step, desk) != .Some(q.clone()) { return }
+        s.make_step(q.step, desk, mut out)
+    }
+}

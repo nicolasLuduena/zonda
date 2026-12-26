@@ -1,0 +1,231 @@
+/// Pulling at the corners and the sides: what keeps its proportions, what stays in place, and which handles there are.
+namespace zonda.canvas_math
+
+priv const SIZE: [f32; 2] = [100.0f32, 80.0f32]
+
+priv fn stretched(sx: f32, sy: f32, deg: f32 = 0.0) -> zonda.doc.Transform2D { zonda.doc.Transform2D { x: 160.0, y: 120.0, scale_x: sx, scale_y: sy, rotation_deg: deg } }
+
+priv fn opposite(h: ScaleHandle) -> ScaleHandle {
+    match h { .TopLeft => .BottomRight, .TopRight => .BottomLeft, .BottomLeft => .TopRight, .BottomRight => .TopLeft, .Left => .Right, .Right => .Left, .Top => .Bottom, .Bottom => .Top }
+}
+
+/// Whether the place opposite of `h` is where it was. `size` is that of the item after it.
+priv fn holds(h: ScaleHandle, a: zonda.doc.Transform2D, b: zonda.doc.Transform2D, size: [f32; 2] = SIZE) -> bool {
+    let .Some(was) = compute_layer_bounds(SIZE, a) else { return false }
+    let .Some(now) = compute_layer_bounds(size, b) else { return false }
+    let (p, q) = (opposite(h).place(was.corners), opposite(h).place(now.corners))
+    std.f32.hypot(p[0] - q[0], p[1] - q[1]) < 0.01
+}
+
+priv fn ratio(t: zonda.doc.Transform2D) -> f64 { t.scale_x.to_f64() / t.scale_y.to_f64() }
+
+priv const SHAPES: [(f32, f32); 8] = [(1.0f32, 1.0f32), (2.0, 0.5), (0.3, 4.0), (-1.0, 1.0), (1.5, -0.7), (-2.0, -0.4), (60.0, 0.06), (0.05, 64.0)]
+priv const WAYS: [[f32; 2]; 7] = [[40.0f32, 10.0f32], [-25.0, 30.0], [3.0, -70.0], [-0.5, 0.0], [90_000.0, 90_000.0], [-90_000.0, -90_000.0], [90_000.0, -90_000.0]]
+
+test "a corner keeps the proportions that the item had, rotated, flipped, stretched and at the limits, and the opposite corner stays" {
+    for (sx, sy) in SHAPES {
+        for deg in [0.0f32, 30.0, 90.0, -135.0, 180.0] {
+            let start = stretched(sx, sy, deg)
+            for h in CORNER_HANDLES {
+                for way in WAYS {
+                    let .Some(t) = compute_scaled_transform(start, SIZE, h, way) else { assert false; return }
+                    assert std.f64.abs(ratio(t) / ratio(start) - 1.0) < 1.0e-5
+                    assert (t.scale_x < 0.0) == (sx < 0.0) && (t.scale_y < 0.0) == (sy < 0.0) && t.rotation_deg == deg
+                    for scale in [t.scale_x.abs(), t.scale_y.abs()] { assert scale >= MIN_LAYER_SCALE * 0.99999 && scale <= MAX_LAYER_SCALE * 1.00001 }
+                    // Numbers as large as the limits allow are only so exact.
+                    if way[0].abs() < 1_000.0 && t.scale_x.abs() < 8.0 && t.scale_y.abs() < 8.0 { assert holds(h, start, t) }
+                }
+            }
+        }
+    }
+    // The limit that is reached first counts for both.
+    let .Some(large) = compute_scaled_transform(stretched(2.0, 0.5), SIZE, .BottomRight, [90_000.0, 90_000.0]) else { assert false; return }
+    assert large.scale_x == MAX_LAYER_SCALE && large.scale_y == 16.0
+    let .Some(small) = compute_scaled_transform(stretched(2.0, 0.5), SIZE, .BottomRight, [-90_000.0, -90_000.0]) else { assert false; return }
+    assert_approx(small.scale_x, 0.2, 1.0e-6)
+    assert_approx(small.scale_y, MIN_LAYER_SCALE, 1.0e-6)
+}
+
+test "with Shift a corner goes with the pointer on both axes, and without it comes back to the proportions" {
+    let project = seed_manipulation_project()?
+    let page = first_page(project, "comp-canvas")?
+    let state = CanvasManipulationState.new()
+    assert state.begin_scale_handle_drag(project, "comp-canvas", page, "layer-hero", .BottomRight, [160.0, 140.0])
+    for _ in 0u64..2 {
+        let .Some(free) = state.pointer_move_with_shift([210.0, 156.0], true) else { assert false; return }
+        assert_approx(free.scale_x, 1.5, 1.0e-4)
+        assert_approx(free.scale_y, 1.2, 1.0e-4)
+        let .Some(kept) = state.pointer_move_with_shift([210.0, 156.0], false) else { assert false; return }
+        assert kept.scale_x == kept.scale_y && kept.scale_x > 1.2 && kept.scale_x < 1.5
+    }
+    assert state.pointer_move([160.0, 140.0]) is .Some(_) && state.pointer_up("Scale") == .NoOp
+}
+
+test "a side changes one scale, leaves the other exactly as it was, and the opposite side stays" {
+    for (sx, sy) in SHAPES {
+        for deg in [0.0f32, 30.0, 90.0, -135.0] {
+            let start = stretched(sx, sy, deg)
+            for h in SIDE_HANDLES {
+                for way in WAYS {
+                    for shift in [false, true] {
+                        let .Some(t) = compute_scaled_transform(start, SIZE, h, way, shift) else { assert false; return }
+                        if h is .Left | .Right { assert t.scale_y == sy && (t.scale_x < 0.0) == (sx < 0.0) } else { assert t.scale_x == sx && (t.scale_y < 0.0) == (sy < 0.0) }
+                        if way[0].abs() < 1_000.0 && t.scale_x.abs() < 8.0 && t.scale_y.abs() < 8.0 { assert holds(h, start, t) }
+                    }
+                }
+            }
+        }
+    }
+    let .Some(t) = compute_scaled_transform(stretched(1.0, 1.0, 90.0), SIZE, .Right, [7.0, 50.0]) else { assert false; return }
+    assert_approx(t.scale_x, 1.5, 1.0e-5)
+    assert_approx(t.x, 160.0, 1.0e-4)
+    assert_approx(t.y, 145.0, 1.0e-4)
+}
+
+test "an item that is outside of the limits already is not forced back by a press, and can come back" {
+    for (sx, sy) in [(0.01f32, 0.02f32), (100.0, 90.0), (100.0, 0.01), (0.0, 1.0)] {
+        for h in [ScaleHandle.TopLeft, .BottomRight, .Right, .Top] {
+            for shift in [false, true] { assert compute_scaled_transform(stretched(sx, sy), SIZE, h, [0.0, 0.0], shift) == .Some(stretched(sx, sy)) }
+        }
+    }
+    let .Some(t) = compute_scaled_transform(stretched(0.01, 0.02), SIZE, .BottomRight, [50.0, 80.0]) else { assert false; return }
+    assert t.scale_x > 0.05 && std.f64.abs(ratio(t) - 0.5) < 1.0e-5
+    assert compute_scaled_transform(stretched(1.0, 1.0), SIZE, .Left, [std.f32.NAN, 0.0]) is .None
+    assert compute_scaled_transform(stretched(0.0, 0.0), SIZE, .TopLeft, [5.0, 5.0]) is .None
+}
+
+/// Ten words, each 20 wide, on lines 10 high. A line is as wide as the text wraps at, but no narrower than a word.
+priv fn words_at(width: f32) -> Option<[f32; 2]> {
+    let on_line = std.num.max(std.f32.floor(width / 20.0), 1.0)
+    .Some([std.num.max(width, 20.0), std.f32.ceil(10.0 / on_line) * 10.0])
+}
+
+test "the side of a text wraps it anew, changes no scale, and the other side and the first line stay" {
+    let size = [100.0f32, 20.0f32]
+    for (sx, sy) in [(1.0f32, 1.0f32), (2.0, 0.5), (-1.0, 1.0), (1.0, -3.0)] {
+        for deg in [0.0f32, 90.0, 33.0] {
+            for (h, out) in [(ScaleHandle.Right, 1.0f32), (.Left, -1.0)] {
+                let start = stretched(sx, sy, deg)
+                let (sin_t, cos_t) = exact_sin_cos_deg(deg.to_f64())
+                for (by, max_width) in [(-40.0f32, 60.0f32), (60.0, 160.0), (-500.0, 20.0), (5_000.0, 1_000.0)] {
+                    let px = (by * out * sx.abs()).to_f64()
+                    let .Some((t, .Some(wrap))) = compute_wrapped_text(start, size, h, [(px * cos_t).to_f32(), (px * sin_t).to_f32()], (20.0, 1_000.0), words_at) else { assert false; return }
+                    assert t.scale_x == sx && t.scale_y == sy && t.rotation_deg == deg
+                    assert_approx(wrap.max_width, max_width, 0.01)
+                    let .Some(was) = compute_layer_bounds(size, start) else { assert false; return }
+                    let .Some(now) = compute_layer_bounds(wrap.size, t) else { assert false; return }
+                    // The end of the first line on the side that isn't pulled.
+                    let at = match (h, sy < 0.0) { (.Right, false) => 0u64, (.Right, true) => 2u64, (_, false) => 1u64, _ => 3u64 }
+                    assert_approx(now.corners[at][0], was.corners[at][0], 0.01)
+                    assert_approx(now.corners[at][1], was.corners[at][1], 0.01)
+                }
+            }
+        }
+    }
+    let start = stretched(1.0, 1.0)
+    assert compute_wrapped_text(start, size, .Right, [0.0, 30.0], (20.0, 1_000.0), words_at) == .Some((start, .None))
+    // Against the limit where it is already.
+    assert compute_wrapped_text(start, [20.0, 100.0], .Right, [-9.0, 0.0], (20.0, 1_000.0), words_at) == .Some((start, .None))
+    assert compute_wrapped_text(start, size, .Top, [0.0, 30.0], (20.0, 1_000.0), words_at) is .None
+}
+
+priv fn text_project() -> (zonda.doc.Project, zonda.doc.Page) fails { zonda.doc.DocError } {
+    let project = seed_manipulation_project()?
+    let page = first_page(project, "comp-canvas")?
+    let style = zonda.doc.TextStyle { font_family: "Inter", font_size: 20.0, font_weight: 400, color: zonda.doc.ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8), alignment: .Left }
+    page.layers = [zonda.doc.Layer { id: "words", name: "Words", visible: true, opacity: 1.0, transform: stretched(1.5, 1.5), content: .Text { text: "ten words", language: "en", style } }]
+    (project, page)
+}
+
+test "a text has no upper and lower handle, its side is one change of its width, and another text ends it" {
+    let (project, page) = text_project()?
+    let state = CanvasManipulationState.new()
+    for h in [ScaleHandle.Top, .Bottom] { assert !state.begin_scale_handle_drag(project, "comp-canvas", page, "words", h, [0.0, 0.0]) }
+    assert state.begin_scale_handle_drag_with_text(project, "comp-canvas", page, "words", .Right, [0.0, 0.0], { _, _, _ => Option<[f32; 2]>.Some([100.0, 20.0]) })
+    assert state.active_drag() is .Some(d) && d.mode == .Wrap(.Right)
+    assert state.wrap_to([-60.0, 0.0], (20.0, 1_000.0), words_at) is .Some(_)
+    let same = page.clone()
+    state.sync_with_page(same)
+    assert state.is_dragging()
+    let aside = state.clone()
+    match state.pointer_up("Width") {
+        .Commit { transform, wrap, transaction, .. } => {
+            assert wrap == .Some(TextWrap { max_width: 60.0, size: [60.0, 40.0] }) && transaction.commands.len() == 1
+            assert transform.scale_x == 1.5 && transform.scale_y == 1.5
+            assert transaction.commands[0] is .UpdateLayer { transform: .Some(t), content: .Some(.Text { text, style, .. }), .. } && t == transform && text == "ten words" && style.max_width == .Some(60.0) && style.font_size == 20.0
+        }
+        _ => assert false
+    }
+    let .Text { language, style, .. } = same.layers[0].content.clone() else { assert false; return }
+    same.layers[0].content = .Text { text: "eleven", language, style }
+    aside.sync_with_page(same)
+    assert !aside.is_dragging()
+    // Back where it began.
+    assert state.begin_scale_handle_drag_with_text(project, "comp-canvas", page, "words", .Left, [0.0, 0.0], { _, _, _ => Option<[f32; 2]>.Some([100.0, 20.0]) })
+    assert state.wrap_to([-60.0, 0.0], (20.0, 1_000.0), words_at) is .Some(_) && state.wrap_to([0.0, 0.0], (20.0, 1_000.0), words_at) is .Some(_)
+    assert state.pointer_up("Width") == .NoOp
+    // Its corner makes the letters larger.
+    assert state.begin_scale_handle_drag(project, "comp-canvas", page, "words", .TopLeft, [0.0, 0.0])
+    assert state.pointer_move([-60.0, -20.0]) is .Some(t) && t.scale_x == t.scale_y && t.scale_x > 1.5
+    assert state.pointer_up("Scale") is .Commit { wrap: .None, transaction, .. } && transaction.commands[0] is .TransformLayer { .. }
+}
+
+priv fn names(o: SelectedLayerOverlay, button: Option<([f32; 2], f32)> = .None, held: Option<ScaleHandle> = .None) -> Vec<ScaleHandle> { [one.handle for one in o.handles(button, held)] }
+
+test "sides that can't be told from the corners, from each other or from the button are left out" {
+    let project = seed_manipulation_project()?
+    let page = first_page(project, "comp-canvas")?
+    // One point for each pixel.
+    let .Some(vp) = CanvasViewportTransform.fit([0.0, 0.0, 320.0, 240.0], 320u32, 240u32) else { assert false; return }
+    for (w, h, wanted) in [
+        (100.0f32, 80.0f32, SIDE_HANDLES.to_vec()), (100.0, 31.0, [ScaleHandle.Top, .Bottom]), (31.0, 80.0, [ScaleHandle.Left, .Right])
+        (31.0, 31.0, []), (100.0, 19.0, []), (32.0, 32.0, SIDE_HANDLES.to_vec())
+    ] {
+        for deg in [0.0f32, 45.0] {
+            page.layers[0].transform = stretched(w / 100.0, h / 80.0, deg)
+            let .Some(o) = compute_selected_layer_overlay_with_size(project, page, "layer-hero", .None, vp, .Some(SIZE)) else { assert false; return }
+            let all = CORNER_HANDLES.to_vec()
+            for one in wanted { all.push(one) }
+            assert names(o) == all
+            // Their squares stand apart, and so do the places around them.
+            let found = o.handles(.None, .None)
+            for i in 4..found.len() { for k in 0..i {
+                let (a, b) = (found[i].center, found[k].center)
+                assert std.num.max((a[0] - b[0]).abs(), (a[1] - b[1]).abs()) > SELECTION_HANDLE_SIZE
+                if deg == 0.0 && w >= 32.0 && h >= 32.0 { assert std.num.max((a[0] - b[0]).abs(), (a[1] - b[1]).abs()) >= o.handle_reach() - 0.01 }
+            } }
+        }
+    }
+    page.layers[0].transform = stretched(1.0, 1.0)
+    let .Some(o) = compute_selected_layer_overlay_with_size(project, page, "layer-hero", .None, vp, .Some(SIZE)) else { assert false; return }
+    let below = [160.0f32, 170.0f32]
+    assert names(o, .Some((below, 24.0))) == [.TopLeft, .TopRight, .BottomLeft, .BottomRight, .Left, .Right, .Top]
+    assert names(o, .Some((below, 24.0)), .Some(.Bottom)).contains(.Bottom)
+    assert names(o, .Some(([160.0, 184.0], 24.0))).len() == 8
+    let (_, words) = text_project()?
+    let .Some(text) = compute_selected_layer_overlay_with_size(project, words, "words", .None, vp, .Some([100.0, 40.0])) else { assert false; return }
+    assert names(text) == [.TopLeft, .TopRight, .BottomLeft, .BottomRight, .Left, .Right]
+}
+
+test "an arrow key takes a handle where it points, also of a rotated item, and by as many pixels as it says" {
+    let (left, right, up, down) = ((-1.0f64, 0.0f64), (1.0f64, 0.0f64), (0.0f64, -1.0f64), (0.0f64, 1.0f64))
+    for (h, deg, wanted) in [
+        (ScaleHandle.Right, 0.0f32, [-1.0f32, 1.0, 0.0, 0.0]), (.Left, 0.0, [1.0, -1.0, 0.0, 0.0]), (.Top, 0.0, [0.0, 0.0, 1.0, -1.0]), (.Right, 90.0, [0.0, 0.0, -1.0, 1.0])
+        (.Left, 180.0, [-1.0, 1.0, 0.0, 0.0]), (.BottomRight, 0.0, [-1.0, 1.0, -1.0, 1.0]), (.TopRight, 0.0, [-1.0, 1.0, 1.0, -1.0]), (.BottomRight, 45.0, [0.0, 0.0, -1.0, 1.0])
+    ] {
+        for (i, arrow) in [(0u64, left), (1, right), (2, up), (3, down)] { assert h.goes_out(deg, arrow) == wanted[i] }
+    }
+    for deg in [0.0f32, 33.0, 90.0] {
+        for (sx, sy) in [(1.0f32, 1.0f32), (-2.0, 0.5)] {
+            let start = stretched(sx, sy, deg)
+            for by in [10.0f32, -10.0] {
+                for h in [ScaleHandle.Left, .Bottom, .TopLeft] {
+                    let .Some(t) = compute_scaled_transform(start, SIZE, h, h.nudge(start, SIZE, by)) else { assert false; return }
+                    let grew = if h is .Bottom { (t.scale_y.abs() - sy.abs()) * 80.0 } else { (t.scale_x.abs() - sx.abs()) * 100.0 }
+                    assert_approx(grew, by, 1.0e-3)
+                    assert holds(h, start, t)
+                }
+            }
+        }
+    }
+}
