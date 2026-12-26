@@ -269,8 +269,15 @@ fn described(args: str) -> str needs { std.sys.Fs } fails { Failure } {
 
 test "commands are described with and without a filter" {
     provide { Machine } {
-        assert described("{}")? == zonda.data.command_schema(.None)
-        assert described("{\"filter\":\"layer\"}")? == zonda.data.command_schema(.Some("layer"))
+        for args in ["{}", "{\"summary\":true}", "{\"filter\":null,\"summary\":false,\"full\":false}"] {
+            let index = described(args)?
+            assert index == zonda.data.command_index(.None) && index.len() < 10_000
+        }
+        assert described("{\"full\":true}")? == zonda.data.command_schema(.None)
+        for args in ["{\"filter\":\"layer\"}", "{\"filter\":\"layer\",\"full\":true}"] { assert described(args)? == zonda.data.command_schema(.Some("layer")) }
+        assert described("{\"filter\":\"layer\",\"summary\":true}")? == zonda.data.command_index(.Some("layer"))
+        assert rpc(call_text("describe_commands", "{\"summary\":true,\"full\":true}"), .Owner) == refusal("specify either `summary` or `full`, not both")
+        assert rpc(call_text("describe_commands", "{\"full\":1}"), .Owner) == refusal("argument `full` must be a boolean")
     }
 }
 
@@ -391,7 +398,7 @@ test "history half of the frozen plugins and history test, without dropped featu
             assert schema_has_tag(schema, audio_tag)
         }
         assert described.contains("\"oneOf\"") || described.contains("\"schema\"")
-        let (all_described, _) = d.called("describe_commands", "{}")?
+        let (all_described, _) = d.called("describe_commands", "{\"full\":true}")?
         let all_schema = schema_payload(all_described)?
         assert schema_has_tag(all_schema, "update_layer")
         assert schema_has_tag(all_schema, "delete_variable")
@@ -490,11 +497,11 @@ test "tools look at a project, edit it, and go through its history" {
         defer std.test.TempDir.close_quiet(move td)
         let folder = timed_project(td.path(), "tools")?
         let d = desk_for(folder)?
-        let (seen, _) = d.called("inspect_project", "{}")?
+        let (seen, _) = d.called("inspect_project", "{\"full\":true}")?
         assert seen.starts_with("{\"can_redo\":false,\"can_undo\":false,\"copy_docs\":[],\"project\":{\"compositions\":{")
         assert seen.ends_with(",\"project_dir\":${quoted(folder)},\"revision\":0}")
 
-        let (diff, change) = d.called("dispatch_transaction", "{\"transaction\":${SPLIT}}")?
+        let (diff, change) = d.called("dispatch_transaction", "{\"transaction\":${SPLIT},\"include_diff\":true}")?
         // The bare diff, unlike the answers of the history tools.
         assert diff.starts_with("{\"base_revision\":0,") && diff.contains("\"clip-b\"") && !diff.contains("project_dir")
         assert change is .Some(c) && c.base == 0 && c.revision == 1 && c.event.starts_with("{\"type\":\"diff\",")
@@ -1108,5 +1115,199 @@ test "a project that can't be deleted stays where it is and listed" {
 
         let (_, trashed_to) = trash_registered_project(cfg, folder, "Keep Me", lock)?
         assert loaded_title(trashed_to)? == "Keep Me" && loaded_registry(cfg)?.projects.is_empty()
+    }
+}
+
+test "edits are answered with a summary, and with the diff when it is asked for" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi,
+        render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles,
+        frames.FramesFfi, std.Unsafe
+    } {
+        let td = std.test.TempDir.with_prefix("zondad_mcp_summary_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = timed_project(td.path(), "summary")?
+        let d = desk_for(folder)?
+        // Presets and shaders are looked for in the plugins of this folder too.
+        let config = std.path.join(td.path(), "config")
+        std.sys.Fs.make_dir_all(config)?
+        let lock = std.sync.Shared.new_mutex<u8>(0u8)
+        defer { std.sync.Shared.release_mutex<u8>(move lock) }
+        let facts = Facts { pid: 1, stopping: false, config_dir: config }
+        let agent = Caller.Agent { project: folder.clone(), room: 0 }
+        let (split, change) = d.called("dispatch_transaction", "{\"transaction\":${SPLIT}}")?
+        assert split == "{\"base_revision\":0,\"label\":\"Split\",\"op_count\":1,\"ops_summary\":[{\"clip_id\":\"clip-a\",\"composition_id\":\"c\",\"new_clip_id\":\"clip-b\",\"op\":\"clip_split\",\"track_id\":\"t\"}],\"revision\":1}"
+        // Whoever follows the project still gets all of it.
+        assert change is .Some(c) && c.event.contains("\"right_clip\":")
+
+        let background = "\"transaction\":{\"label\":\"Red\",\"commands\":[{\"type\":\"update_timeline\",\"composition_id\":\"c\",\"background\":{\"r\":RED,\"g\":0.0,\"b\":0.0,\"a\":1.0}}]}"
+        let (red, _) = d.called("dispatch_transaction", "{${background.replace("RED", "1.0")},\"include_diff\":false}")?
+        assert red.contains("\"ops_summary\":[{\"composition_id\":\"c\",\"op\":\"timeline_updated\"}]") && red.len() < 2_000
+        let (whole, _) = d.called("dispatch_transaction", "{${background.replace("RED", "0.5")},\"include_diff\":true}")?
+        assert whole.contains("\"old_timeline\":") && whole.contains("\"new_timeline\":")
+
+        let target = "\"target\":{\"target_kind\":\"track_clip\",\"composition_id\":\"c\",\"track_id\":\"t\",\"clip_id\":\"clip-b\"}"
+        let (filtered, filter_change) = d.called_with("apply_shader_filter", "{\"shader_id\":\"vignette\",\"binding_id\":\"b1\",${target}}", agent, facts, lock)?
+        assert filtered.contains("\"bindings\":[{\"binding_id\":\"b1\",\"clip_id\":\"clip-b\",\"composition_id\":\"c\",\"shader_id\":\"vignette\",\"track_id\":\"t\"}],\"namespace\":\"zonda.shader_effects\",\"op\":\"project_ext_updated\"")
+        assert filtered.starts_with("{\"base_revision\":3,") && filtered.ends_with("\"revision\":4}") && filtered.contains("\"op_count\":1") && filtered.contains("\"label\":")
+        assert filtered.len() < 2_000 && !filtered.contains("EffectUniforms")
+        assert filter_change is .Some(c) && c.revision == 4 && c.event.contains("EffectUniforms")
+        let _ = d.called("undo", "{}")?
+        let (raw, _) = d.called_with("apply_shader_filter", "{\"shader_id\":\"vignette\",${target},\"include_diff\":true}", agent, facts, lock)?
+        assert raw.contains("\"diff\":{") && raw.contains("EffectUniforms") && raw.contains("\"project_dir\":")
+
+        let (preset, _) = d.called_with("apply_platform_preset", "{\"composition_id\":\"c\",\"preset_id\":\"9:16\"}", agent, facts, lock)?
+        assert preset.contains("\"op\":\"composition_resized\"") && !preset.contains("old_dimensions") && preset.len() < 2_000
+        let (wrong, _) = d.called("dispatch_transaction", "{\"transaction\":${SPLIT},\"include_diff\":\"yes\"}")?
+        assert wrong.contains("argument `include_diff` must be a boolean")
+
+        // More changes than a summary names are still counted.
+        let commands: Vec<str> = []
+        for i in 0u64..30 { commands.push("{\"type\":\"define_variable\",\"variable\":{\"id\":\"v-${i}\",\"value\":{\"type\":\"scalar\",\"value\":1.0}}}") }
+        let (many, _) = d.called("dispatch_transaction", "{\"transaction\":{\"label\":\"Many\",\"commands\":[${std.text.join(commands, ",")}]}}")?
+        assert many.contains("\"op_count\":30") && many.contains("\"ops_omitted\":10") && many.split("\"op\":").len() == 21 && many.len() < 2_000
+    }
+}
+
+test "only the filters and transitions that changed are named" {
+    let clip = "\"clip_filters\":{\"c\":{\"t\":{\"a\":[{\"id\":\"f1\",\"shader_id\":\"s\"},{\"id\":\"f2\",\"shader_id\":\"s\"}]}}}"
+    let transition = "\"transitions\":{\"c\":[{\"id\":\"x\",\"from_track_id\":\"t\",\"from_clip_id\":\"a\",\"to_track_id\":\"u\",\"to_clip_id\":\"b\",\"shader_id\":\"s\"}]}"
+    let head = "{\"schema_version\":1,\"shaders\":{},"
+    let old = "${head}${clip}}"
+    let new = "${head}${clip.replace("\"id\":\"f1\"", "\"enabled\":false,\"id\":\"f1\"").replace("\"f2\"", "\"f3\"")},${transition}}"
+    let diff = zonda.proto.DocumentDiff {
+        base_revision: 0, revision: 1, kind: .Commit, label: "L",
+        ops: [zonda.proto.DiffOp.ProjectExtUpdated { r#namespace: zonda.doc.SHADER_EFFECTS_EXT_NAMESPACE.clone(), old_value: .Some(old), new_value: .Some(new) }],
+    }
+    let at = "{\"composition_id\":\"c\",\"track_id\":\"t\",\"clip_id\":\"a\",\"binding_id\""
+    let summary = diff_summary(diff)
+    assert summary.contains("\"bindings\":[${at}:\"f1\",\"shader_id\":\"s\"},${at}:\"f3\",\"shader_id\":\"s\"},{\"composition_id\":\"c\",\"from_track_id\":\"t\",\"from_clip_id\":\"a\",\"to_track_id\":\"u\",\"to_clip_id\":\"b\",\"transition_id\":\"x\",\"shader_id\":\"s\"}]")
+    assert summary.contains("\"removed_bindings\":[${at}:\"f2\",\"shader_id\":\"s\"}]")
+}
+
+test "a transition and a caption style are answered with a summary, and with the diff when it is asked for" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi,
+        render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles,
+        frames.FramesFfi, std.Unsafe
+    } {
+        let td = std.test.TempDir.with_prefix("zondad_mcp_styles_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = timed_project(td.path(), "styles")?
+        let d = desk_for(folder)?
+        let config = std.path.join(td.path(), "config")
+        std.sys.Fs.make_dir_all(config)?
+        let lock = std.sync.Shared.new_mutex<u8>(0u8)
+        defer { std.sync.Shared.release_mutex<u8>(move lock) }
+        let facts = Facts { pid: 1, stopping: false, config_dir: config }
+        let agent = Caller.Agent { project: folder.clone(), room: 0 }
+        // A second video over the first, and a track for captions.
+        let track = "{\"type\":\"add_track\",\"composition_id\":\"c\",\"track\":{\"id\":\"ID\",\"name\":\"N\",\"kind\":\"KIND\",\"visible\":true,\"clips\":[]}}"
+        let clip = "{\"type\":\"add_clip\",\"composition_id\":\"c\",\"track_id\":\"u\",\"clip\":{\"id\":\"over\",\"name\":\"O\",\"media_id\":\"m\",\"timeline_in\":0,\"duration\":1411200000,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,\"transform\":{\"x\":0.0,\"y\":0.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0}}}"
+        let (made, _) = d.called("dispatch_transaction", "{\"transaction\":{\"label\":\"Tracks\",\"commands\":[${track.replace("ID", "u").replace("KIND", "video")},${clip},${track.replace("ID", "captions").replace("KIND", "caption")}]}}")?
+        assert made.contains("\"op_count\":3")
+
+        let blend = "\"shader_id\":\"crossfade\",\"composition_id\":\"c\",\"from_track_id\":\"t\",\"from_clip_id\":\"clip-a\",\"to_track_id\":\"u\",\"to_clip_id\":\"over\",\"transition_id\":\"x\""
+        let (blended, _) = d.called_with("apply_clip_transition", "{${blend}}", agent, facts, lock)?
+        assert blended.contains("\"bindings\":[{\"composition_id\":\"c\",\"from_clip_id\":\"clip-a\",\"from_track_id\":\"t\",\"shader_id\":\"crossfade\",\"to_clip_id\":\"over\",\"to_track_id\":\"u\",\"transition_id\":\"x\"}]")
+        assert blended.starts_with("{\"base_revision\":1,") && blended.len() < 2_000 && !blended.contains("EffectUniforms")
+        let _ = d.called("undo", "{}")?
+        let (whole_blend, _) = d.called_with("apply_clip_transition", "{${blend},\"include_diff\":true}", agent, facts, lock)?
+        assert whole_blend.contains("\"diff\":{") && whole_blend.contains("EffectUniforms")
+
+        let style = "\"composition_id\":\"c\",\"track_id\":\"captions\",\"preset_id\":\"karaoke\""
+        let (styled, _) = d.called_with("apply_caption_style", "{${style}}", agent, facts, lock)?
+        assert styled.contains("\"ops_summary\":[{\"namespace\":\"${zonda.doc.CAPTION_STYLE_EXT_NAMESPACE}\",\"op\":\"project_ext_updated\"}]")
+        assert styled.starts_with("{\"base_revision\":4,") && styled.len() < 2_000 && !styled.contains("font_family")
+        let _ = d.called("undo", "{}")?
+        let (whole_style, _) = d.called_with("apply_caption_style", "{${style},\"include_diff\":true}", agent, facts, lock)?
+        assert whole_style.contains("\"diff\":{") && whole_style.contains("font_family")
+
+        for (tool, args) in [("apply_clip_transition", blend), ("apply_caption_style", style)] {
+            let (wrong, no_change) = d.called_with(tool, "{${args},\"include_diff\":1}", agent, facts, lock)?
+            assert wrong.starts_with("refused: ") && wrong.contains("argument `include_diff` must be a boolean") && no_change is .None
+        }
+    }
+}
+
+test "the lists inside a change say how many they leave out" {
+    let filters: Vec<str> = []
+    let updates: Map<str, zonda.proto.TranscriptDocDelta> = Map.new()
+    for i in 0u64..25 {
+        filters.push("{\"id\":\"f${i}\",\"shader_id\":\"s\"}")
+        updates.insert("tr-${i}", zonda.proto.TranscriptDocDelta.Replaced { old_transcript_doc: .None, new_transcript_doc: .None })
+    }
+    let ext = "{\"schema_version\":1,\"shaders\":{},\"clip_filters\":{\"c\":{\"t\":{\"a\":[${std.text.join(filters, ",")}]}}}}"
+    let name = zonda.doc.SHADER_EFFECTS_EXT_NAMESPACE.clone()
+    let diff = zonda.proto.DocumentDiff {
+        base_revision: 0, revision: 1, kind: .Commit, label: "L",
+        ops: [
+            zonda.proto.DiffOp.ProjectExtUpdated { r#namespace: name.clone(), old_value: .None, new_value: .Some(ext.clone()) },
+            zonda.proto.DiffOp.ProjectExtUpdated { r#namespace: name, old_value: .Some(ext), new_value: .None },
+            zonda.proto.DiffOp.TranscriptDocsUpdated { updates },
+        ],
+    }
+    let summary = diff_summary(diff)
+    for list in ["bindings", "removed_bindings", "transcript_ids"] { assert summary.contains("],\"${list}_omitted\":5}") }
+    assert summary.split("\"binding_id\":").len() == 41 && summary.split("\"tr-").len() == 21
+}
+
+test "a project is shown in short, in parts, or whole" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi,
+        render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles,
+        frames.FramesFfi, std.Unsafe
+    } {
+        let td = std.test.TempDir.with_prefix("zondad_mcp_view_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = timed_project(td.path(), "view")?
+        let d = desk_for(folder)?
+        let commands: Vec<str> = []
+        for i in 0u64..60 { commands.push("{\"type\":\"define_variable\",\"variable\":{\"id\":\"v-${100 + i}\",\"value\":{\"type\":\"scalar\",\"value\":1.0}}}") }
+        let _ = d.called("dispatch_transaction", "{\"transaction\":{\"label\":\"Many\",\"commands\":[${std.text.join(commands, ",")}]}}")?
+
+        let (short, _) = d.called("inspect_project", "{}")?
+        assert short == d.called("inspect_project", "{\"compact\":true}")?.0 && short == d.called("inspect_project", "{\"sections\":[\"summary\"],\"compact\":false,\"full\":false}")?.0
+        assert short.contains("\"project\":{\"created_at\":\"${NOW}\",\"schema_version\":1,\"title\":\"view\",\"updated_at\":")
+        assert short.contains("\"compositions\":{\"count\":1,\"items\":[{\"audio_track_count\":0,\"clip_count\":1,\"duration\":1411200000,\"height\":96,\"id\":\"c\",\"kind\":\"timed\",\"name\":\"C\",\"timed_shape_count\":0,\"track_count\":1,\"width\":128}]}")
+        assert short.contains("\"media\":{\"count\":1,\"items\":[{\"id\":\"m\",\"kind\":\"video\"}]}") && short.contains("\"deliverables\":{\"count\":0,\"items\":[]}")
+        // The first fifty of many are listed, and all are counted.
+        assert short.contains("\"variables\":{\"count\":60,") && short.contains("\"v-149\"") && !short.contains("\"v-150\"")
+        assert short.contains("\"revision\":1") && short.contains("\"can_undo\":true") && !short.contains("\"tracks\"")
+
+        let (parts, _) = d.called("inspect_project", "{\"sections\":[\"media\",\"deliverables\",\"variable_bindings\"]}")?
+        assert parts.contains("\"deliverables\":{},\"media\":{\"m\":{") && parts.contains("\"variable_bindings\":[]") && parts.contains("\"sha256\":")
+        assert !parts.contains("\"compositions\"") && !parts.contains("\"summary\"") && !parts.contains("\"variables\"")
+
+        // Each part is given once, and named once, however often it is asked for.
+        let (twice, _) = d.called("inspect_project", "{\"sections\":[${"\"media\",\"deliverables\",".repeat(5_000)}\"variable_bindings\"]}")?
+        assert twice == parts && twice.contains("\"sections\":[\"media\",\"deliverables\",\"variable_bindings\"]")
+
+        let poster = "{\"type\":\"create_composition\",\"composition\":{\"id\":\"s\",\"name\":\"S\",\"body\":{\"kind\":\"static\",\"pages\":[{\"id\":\"p\",\"name\":\"P\",\"width\":320,\"height\":180,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"layers\":[]}]}}}"
+        let _ = d.called("dispatch_transaction", "{\"transaction\":{\"label\":\"Poster\",\"commands\":[${poster}]}}")?
+        assert d.called("inspect_project", "{}")?.0.contains("{\"id\":\"s\",\"kind\":\"static\",\"layer_count\":0,\"name\":\"S\",\"page_count\":1}")
+
+        let (whole, _) = d.called("inspect_project", "{\"full\":true}")?
+        assert whole.contains("\"tracks\":[") && whole.contains("\"v-150\"") && !whole.contains("\"summary\"") && !whole.contains("\"sections\"")
+        // Every part of a document can be asked for, and all the names are in the tool's description.
+        let names: Vec<str> = [SUMMARY_SECTION]
+        for (name, _) in PROJECT_SECTIONS { names.push(name.clone()) }
+        assert zonda.data.tool_descriptors().contains("\"enum\":${std.json.encode(names)}")
+        let .Some(.Object { keys, .. }) = parse_json(whole)?.get_view("project") else { assert false; return }
+        let header: Vec<str> = ["schema_version", "title", "created_at", "updated_at"]
+        for i in 0..keys.len() { assert names.contains(keys.get(i)) || header.contains(keys.get(i)) }
+
+        let known = "expected some of ${std.text.join(names, ", ")}"
+        let own = "\"project_dir\":${quoted(folder)}"
+        assert rpc(call_text("inspect_project", "{${own},\"sections\":[\"media\",\"layers\"]}"), .Owner) == refusal("unknown section `layers` in argument `sections`; ${known}")
+        assert rpc(call_text("inspect_project", "{${own},\"sections\":[]}"), .Owner) == refusal("argument `sections` must name at least one section; ${known}")
+        for wrong in ["\"media\"", "[\"media\",1]"] { assert rpc(call_text("inspect_project", "{${own},\"sections\":${wrong}}"), .Owner) == refusal("argument `sections` must be an array of strings") }
+        for flag in ["compact", "full"] { assert rpc(call_text("inspect_project", "{${own},\"${flag}\":\"yes\"}"), .Owner) == refusal("argument `${flag}` must be a boolean") }
+        for both in ["\"compact\":true,\"full\":true", "\"sections\":[\"ext\"],\"full\":true", "\"sections\":[\"ext\"],\"compact\":true"] {
+            assert rpc(call_text("inspect_project", "{${own},${both}}"), .Owner) == refusal("specify only one of `sections`, `compact` and `full`")
+        }
     }
 }

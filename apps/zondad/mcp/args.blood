@@ -10,10 +10,12 @@ struct ToolCall {
     work: ToolWork,
     /// The chat room of the agent that calls, or 0 for the user's programs.
     room: u64 = 0,
+    /// Whether an edit is answered with its raw diff instead of a summary of it.
+    include_diff: bool = false,
 }
 
 enum ToolWork {
-    Inspect_project,
+    Inspect_project { view: ProjectView },
     Inspect_deliverable { deliverable: str },
     Inspect_copy_docs { path: Option<str> },
     Inspect_transcript { media: Option<str>, path: Option<str> },
@@ -120,6 +122,9 @@ fn ToolArgs.nested(a: ToolArgs) -> ToolArgs fails { Failure } {
     if raw != "null" && !raw.starts_with("{") { fail Failure { message: "argument `args` must be a JSON object" } }
     ToolArgs.read(raw)?
 }
+
+/// An optional boolean, which is `false` when it is absent or null.
+fn ToolArgs.flag(a: ToolArgs, name: str) -> bool fails { Failure } { optional_bool_arg(a, name)? ?? false }
 
 /// A nested argument that is left out of account when it is not text.
 fn ToolArgs.text_if_any(a: ToolArgs, name: str) -> Option<str> { a.text(name) ?? .None }
@@ -257,22 +262,23 @@ fn read_tool(id: str, tool: str, args: ToolArgs, caller: Caller) -> Option<ToolC
     if read_project_tool(tool, args, caller)? is .Some((project, work)) { return .Some(ToolCall { id: id.clone(), project, work, room }) }
     let asked = args.text("project_dir")?
     let own: Vec<str> = match tool {
-        "inspect_project" | "undo" | "redo" | "list_snapshots" => [],
+        "inspect_project" => ["sections", "compact", "full"],
+        "undo" | "redo" | "list_snapshots" => [],
         "inspect_deliverable" => ["deliverable_id"],
         "inspect_copy_docs" => ["path"],
         "inspect_transcript" => ["media_id", "path"],
-        "dispatch_transaction" => ["transaction"],
+        "dispatch_transaction" => ["transaction", "include_diff"],
         "create_snapshot" => ["label"],
         "restore_snapshot" => ["snapshot_id"],
         "run_media_tool" => ["tool_name", "args"],
         "list_plugins" => ["kind"],
         "reload_plugins" => [],
-        "apply_platform_preset" => ["composition_id", "preset_id"],
-        "apply_caption_style" => ["composition_id", "track_id", "preset_id", "clip_ids"],
-        "apply_shader_filter" => ["shader_id", "target", "binding_id", "params"],
+        "apply_platform_preset" => ["composition_id", "preset_id", "include_diff"],
+        "apply_caption_style" => ["composition_id", "track_id", "preset_id", "clip_ids", "include_diff"],
+        "apply_shader_filter" => ["shader_id", "target", "binding_id", "params", "include_diff"],
         "apply_clip_transition" => [
             "shader_id", "composition_id", "from_track_id", "from_clip_id",
-            "to_track_id", "to_clip_id", "transition_id", "params",
+            "to_track_id", "to_clip_id", "transition_id", "params", "include_diff",
         ],
         "render_frame" => [
             "deliverable_id", "target", "page_index", "ticks", "show_safe_zones", "snapshot_id",
@@ -296,7 +302,7 @@ fn read_tool(id: str, tool: str, args: ToolArgs, caller: Caller) -> Option<ToolC
         caller.project(asked)?
     }
     let work: ToolWork = match tool {
-        "inspect_project" => .Inspect_project,
+        "inspect_project" => .Inspect_project { view: project_view_in(args)? },
         "inspect_deliverable" => {
             let deliverable = args.needed("deliverable_id")?
             identifier(deliverable, "deliverable_id")?
@@ -401,7 +407,31 @@ fn read_tool(id: str, tool: str, args: ToolArgs, caller: Caller) -> Option<ToolC
             }
         }
     }
-    .Some(ToolCall { id: id.clone(), project, work, room })
+    let include_diff = own.contains("include_diff") && args.flag("include_diff")?
+    .Some(ToolCall { id: id.clone(), project, work, room, include_diff })
+}
+
+/// How much of the document `inspect_project` is asked for.
+fn project_view_in(args: ToolArgs) -> ProjectView fails { Failure } {
+    let asked = args.string_list("sections")?
+    let compact = args.flag("compact")?
+    let full = args.flag("full")?
+    if (compact && full) || (asked.is_some() && (compact || full)) {
+        fail Failure { message: "specify only one of `sections`, `compact` and `full`" }
+    }
+    if full { return .Full }
+    let .Some(sections) = asked else { return .Sections { names: [SUMMARY_SECTION] } }
+    let known: Vec<str> = [SUMMARY_SECTION]
+    for (name, _) in PROJECT_SECTIONS { known.push(name.clone()) }
+    let expected = "expected some of ${std.text.join(known, ", ")}"
+    if sections.is_empty() { fail Failure { message: "argument `sections` must name at least one section; ${expected}" } }
+    // The answer repeats the names, so each counts once however often it is asked for.
+    let names: Vec<str> = []
+    for name in sections {
+        if !known.contains(name) { fail Failure { message: "unknown section `${name}` in argument `sections`; ${expected}" } }
+        if !names.contains(name) { names.push(name.clone()) }
+    }
+    .Sections { names }
 }
 
 fn transcribe_arguments() -> Vec<str> { ["composition_id", "media_id", "source_path", "language", "tool_id", "model_path"] }
