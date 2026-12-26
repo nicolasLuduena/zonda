@@ -19,6 +19,7 @@ fn ask_services(method: http.Method, path: str, body: str, dir: str, recipes: Ve
     let lock = std.sync.Shared.new_mutex<u8>(0u8)
     defer { std.sync.Shared.release_mutex<u8>(move lock) }
     let facts = Facts { pid: 1, stopping: false, default_config_dir: .Some(dir.clone()), config_dir: dir.clone() }
+    if method is .Get && path == "/v1/services" { return ServicesAnswer { reply: answer_service_list(secret_req(method, path, "", body), facts, recipes) } }
     answer_services(secret_req(method, path, "", body), facts, recipes, zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests(), lock)
 }
 
@@ -119,6 +120,15 @@ test "a key that a service refuses changes nothing, and nobody hears it" {
                 assert !refused.reply.body.contains("fake-") && !refused.reply.body.contains("no: ")
             }
         }
+        // It takes the key, but says more than the probe reads.
+        for id in ["openai", "elevenlabs"] {
+            let recipes = services_at(p, "200")
+            for r in mut recipes { if r.verify is .Some(probe) { let short = probe.clone(); short.max_response_bytes = 8; r.verify = .Some(short) } }
+            let refused = ask_services(.Post, "/v1/services/connect", connect_body(id, SERVICE_KEY), dir, recipes)
+            let said = std.json.decode<ConnectServiceResponse>(refused.reply.body)?
+            assert refused.reply.status == 200 && !said.connected && said.reason == .Some("unreachable") && !refused.changed_tools && !refused.changed_secrets
+            assert !refused.reply.body.contains("fake-") && !other_files(dir)?.contains("fake-") && !std.sys.Fs.read_text(std.path.join(dir, "secrets.json"))?.contains(SERVICE_KEY)
+        }
         // Nobody is there at all, and an address that is not a service's.
         for url in ["http://127.0.0.1:1/v1", "https://10.0.0.1/v1", "https://169.254.169.254/v1"] {
             let recipes = services_at(p, "200")
@@ -130,6 +140,51 @@ test "a key that a service refuses changes nothing, and nobody hears it" {
         assert before == (std.sys.Fs.read_text(std.path.join(dir, "secrets.json"))?, std.sys.Fs.read_text(std.path.join(dir, SERVICES_FILE_NAME))?)
         // Nobody followed the redirect.
         assert !std.sys.Fs.read_text(p.log)?.contains("/raw")
+    }
+}
+
+fn has_line_with(path: str, words: str) -> bool needs { std.sys.Fs } {
+    let read: Option<str> = try std.sys.Fs.read_text(path)
+    read is .Some(text) && text.contains(words)
+}
+
+struct ListedMeanwhile { list: Reply, is_asked: bool, is_still_asked: bool }
+
+/// Asks for the list as the general worker does, once `p` has been asked about a key and before it answers.
+fn list_meanwhile(p: Provider, dir: str, recipes: Vec<zonda.tools.ServiceRecipe>) -> ListedMeanwhile needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, zonda.https_client.HttpsFfi } {
+    let install_lock = std.sync.Channel.new<()>(1)
+    defer { std.sync.Channel.release(move install_lock) }
+    let lock = std.sync.Shared.new_mutex<u8>(0u8)
+    defer { std.sync.Shared.release_mutex<u8>(move lock) }
+    let cache = std.sync.Shared.new_mutex<PluginCache>(PluginCache.new(false))
+    defer { std.sync.Shared.release_mutex<PluginCache>(move cache) }
+    let ended = std.sync.Channel.new<bool>(1)
+    defer { std.sync.Channel.release(move ended) }
+    scope {
+        let slow = fork { let _ = ended.send(ask_services(.Post, "/v1/services/connect", connect_body("openai", SERVICE_KEY), dir, recipes).changed_tools) }
+        let until = std.sys.Clock.now() + 4_000_000_000
+        let is_asked = false
+        while !is_asked && std.sys.Clock.now() < until { is_asked = has_line_with(p.log, "/hang") }
+        // As the general worker answers it.
+        let facts = Facts { pid: 1, stopping: false, default_config_dir: .Some(dir.clone()), config_dir: dir.clone() }
+        let list = answer_with_cache("services", secret_req(.Get, "/v1/services", "", ""), facts, install_lock, lock, cache)
+        let is_still_asked = ended.try_recv() is .Err(_)
+        std.tasks.Task.join_ok(move slow)
+        ListedMeanwhile { list, is_asked, is_still_asked }
+    }
+}
+
+test "the services are listed while one of them still thinks about a key" {
+    provide { Machine, std.tasks.PoolTasks, zonda.https_client.HttpsFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_services_slow_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let (child, p) = start_provider(td.path(), JOB_SECRET)?
+        defer { std.sys.IoChild.abort(move child) }
+        let dir = std.path.join(td.path(), "own")
+        let recipes = services_at(p, "200")
+        for r in mut recipes { if r.verify is .Some(probe) { let slow = probe.clone(); slow.url = "${p.base}/hang"; slow.timeout_ms = 5_000; r.verify = .Some(slow) } }
+        let got = list_meanwhile(p, dir, recipes)
+        assert got.is_asked && got.is_still_asked && status_of(got.list, "openai")?.status == "not_connected"
     }
 }
 

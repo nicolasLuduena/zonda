@@ -13,7 +13,7 @@ fn some_services(status: str = "not_connected", reason: str = "null", has_key: b
     "[${a_service("elevenlabs", "ElevenLabs", "\"voiceover\"", status, reason, has_key)},${a_service("openai", "OpenAI", "\"images\",\"voiceover\"", "not_connected")},${a_service("local_whisper", "Local Whisper", "\"captions\"", whisper, lacks)}]"
 }
 
-fn answer_with_services(mut app: zonda_ui.Shell, list: str) { app.tell(.Some(.Settings), .Answer { tag: TAG_SERVICES, result: .Ok("{\"services\":$list}") }) }
+fn answer_with_services(mut app: zonda_ui.Shell, list: str) { app.tell(.Some(.Settings), .Answer { tag: app.panels.settings.services.list_tag(), result: .Ok("{\"services\":$list}") }) }
 
 /// How the try of a service ended.
 fn answer_connect(mut app: zonda_ui.Shell, id: str, connected: bool, reason: str, list: str) {
@@ -62,7 +62,7 @@ test "a service is connected with a key that is never shown, and disconnected ag
     assert b.s.get("settings-section-services")?.description == .Some("1 connected") && b.hides_key()
     b.press("btn-service-disconnect-elevenlabs")?
     assert b.asked("/v1/services/disconnect") == ["{\"service_id\":\"elevenlabs\",\"remove_secret\":true}"]
-    b.s.app.tell(.Some(.Settings), .Answer { tag: TAG_DISCONNECT, result: .Ok("{\"services\":${some_services()}}") })
+    b.s.app.tell(.Some(.Settings), .Answer { tag: "${TAG_DISCONNECT}elevenlabs", result: .Ok("{\"services\":${some_services()}}") })
     b.rest()
     assert !b.has("service-elevenlabs-status") && b.has("btn-service-connect-elevenlabs") && !b.has("settings-services-count")
 }
@@ -96,12 +96,17 @@ test "why a key was refused is told in the person's language, without the words 
 }
 
 test "a typed key is forgotten with its setup, with the section, with the settings and with the daemon" {
-    for how in ["cancel", "section", "settings", "daemon", "other"] {
+    for how in ["cancel", "search", "section", "settings", "daemon", "other"] {
         let b = Bench.services()?
         b.press("btn-service-connect-elevenlabs")?
         b.write(TEST_KEY)?
         match how {
             "cancel" => b.press("btn-service-cancel")?
+            "search" => {
+                b.key("f", CTRL)?
+                b.write("theme")?
+                assert b.s.app.panels.settings.is_searching() && !b.has("service-key")
+            }
             "section" => b.press("settings-section-look")?
             "settings" => b.key("Escape")?
             "daemon" => { b.s.app.take_in(.Disconnected { reason: "gone" }); b.rest() }
@@ -169,17 +174,86 @@ test "the list is asked for when the settings open, and again when tools change 
     assert b.asked("/v1/services").len() == 1
     b.s.app.show(.Settings(.Services))
     b.rest()
-    assert b.asked("/v1/services").is_empty() && b.has("services-looking")
+    assert b.asked("/v1/services").len() == 1 && b.has("services-looking")
     b.s.app.tell(.None, .PluginsChanged)
     b.s.app.settle()
     assert b.asked("/v1/services").len() == 1
-    b.s.app.tell(.Some(.Settings), .Answer { tag: TAG_SERVICES, result: .Err("words of the daemon") })
+    b.s.app.tell(.Some(.Settings), .Answer { tag: b.s.app.panels.settings.services.list_tag(), result: .Err("words of the daemon") })
     b.rest()
     assert !b.s.tree().json().contains("words of the daemon")
     b.press("btn-services-again")?
     assert b.asked("/v1/services").len() == 1
     b.press("btn-services-advanced")?
     assert b.at() == .Some(.Advanced)
+}
+
+/// Of the names of what was asked of the daemon, the last one.
+priv fn Bench.last_tag(mut b: Bench) -> str {
+    let out = ""
+    for one in b.s.app.errands { if one.ask is .Call { tag, .. } { out = tag.clone() } }
+    out
+}
+
+test "a list that was asked for before a service changed doesn't bring back how it was" {
+    let connected = some_services("connected", "null", true)
+    for connects in [true, false] {
+        let (was, is_now) = if connects { (some_services(), connected.clone()) } else { (connected.clone(), some_services()) }
+        let b = Bench.services()?
+        answer_with_services(mut b.s.app, was)
+        b.rest()
+        b.s.app.tell(.None, .PluginsChanged)
+        b.s.app.settle()
+        let before = b.last_tag()
+        if connects {
+            b.press("btn-service-connect-elevenlabs")?
+            b.write(TEST_KEY)?
+            b.key("Enter")?
+        } else { b.press("btn-service-disconnect-elevenlabs")? }
+        // One that is asked for meanwhile may be as old.
+        b.s.app.tell(.None, .PluginsChanged)
+        b.s.app.settle()
+        let meanwhile = b.last_tag()
+        assert before.starts_with(TAG_SERVICES) && meanwhile.starts_with(TAG_SERVICES) && before != meanwhile
+        b.s.app.tell(.Some(.Settings), .Answer { tag: before.clone(), result: .Err("late") })
+        assert !b.s.app.panels.settings.services.has_failed
+        if connects { answer_connect(mut b.s.app, "elevenlabs", true, "null", is_now) }
+        else { b.s.app.tell(.Some(.Settings), .Answer { tag: "${TAG_DISCONNECT}elevenlabs", result: .Ok("{\"services\":$is_now}") }) }
+        for late in [before.clone(), meanwhile.clone()] { b.s.app.tell(.Some(.Settings), .Answer { tag: late.clone(), result: .Ok("{\"services\":$was}") }) }
+        assert b.s.app.panels.settings.services.count_connected() == (if connects { 1u64 } else { 0 })
+        // The next one is heard again.
+        answer_with_services(mut b.s.app, was)
+        assert b.s.app.panels.settings.services.count_connected() == (if connects { 0u64 } else { 1 })
+    }
+}
+
+test "nothing else is changed while a service is disconnected, and it is said when that fails" {
+    let b = Bench.services()?
+    answer_with_services(mut b.s.app, some_services("connected", "null", true))
+    b.rest()
+    b.s.app.errands.clear()
+    b.press("btn-service-disconnect-elevenlabs")?
+    assert b.s.app.panels.settings.services.busy == .Some("elevenlabs") && b.s.get("btn-service-disconnect-elevenlabs")?.disabled && b.s.get("btn-service-connect-openai")?.disabled
+    for act in [ServiceMsg.Disconnect("elevenlabs"), .SetUp("elevenlabs"), .SetUp("local_whisper")] { b.s.app.on(zonda_ui.from_settings(.Service(act.clone())), mut ui.Cmds.new<zonda_ui.Msg>()) }
+    b.rest()
+    assert b.asked("/v1/services/disconnect").len() == 1 && b.s.app.panels.settings.services.open is .None
+    b.s.app.tell(.Some(.Settings), .Answer { tag: "${TAG_DISCONNECT}elevenlabs", result: .Err("words of the daemon") })
+    b.rest()
+    assert b.s.app.panels.settings.services.busy is .None && b.has("service-elevenlabs-fault") && !b.s.tree().json().contains("words of the daemon")
+    // How it is now is asked anew.
+    assert b.asked("/v1/services").len() == 1 && !b.s.get("btn-service-disconnect-elevenlabs")?.disabled
+}
+
+test "whoever comes back from the saved keys sees the services as they are now" {
+    let b = Bench.services()?
+    answer_with_services(mut b.s.app, some_services("connected", "null", true))
+    b.rest()
+    b.press("settings-section-advanced")?
+    b.s.app.errands.clear()
+    b.press("settings-section-services")?
+    assert b.asked("/v1/services").len() == 1
+    answer_with_services(mut b.s.app, some_services("error", "\"missing_key\""))
+    b.rest()
+    assert b.has("service-elevenlabs-lacks") && !b.has("settings-services-count")
 }
 
 test "a service that is found by what it does is shown, and no word of the machine's is on the screen" {
