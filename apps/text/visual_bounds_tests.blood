@@ -1,0 +1,143 @@
+/// `measure_text` reports the box around the drawn glyphs apart from the layout box they are aligned in.
+namespace text
+
+fn aligned(text: str, align: zonda.doc.TextAlignment, max_width: Option<f32>) -> EvaluatedTextLayer {
+    let layer = sample_text_layer(text, "en", max_width)
+    layer.style.alignment = align
+    layer
+}
+
+fn measured_as(mut e: TextEngine, layer: EvaluatedTextLayer) -> zonda.doc.TextMeasurement needs { TextFfi } fails { TextError } {
+    e.measure_text(layer.text, layer.language, layer.style)?
+}
+
+/// The box around the pixels that a picture of `layer` has, from the layout's origin.
+fn inked(mut e: TextEngine, layer: EvaluatedTextLayer) -> [f32; 4] needs { TextFfi } fails { TextError } {
+    let p = rasterized(mut e, layer)?
+    let w = p.width.to_u64()
+    let left = w
+    let top = p.height.to_u64()
+    let right: u64 = 0
+    let bottom: u64 = 0
+    for y in 0..p.height.to_u64() {
+        for x in 0..w {
+            if p.rgba8[(y * w + x) * 4 + 3] == 0 { continue }
+            left = std.num.min(left, x)
+            top = std.num.min(top, y)
+            right = std.num.max(right, x + 1)
+            bottom = std.num.max(bottom, y + 1)
+        }
+    }
+    [left.to_f32() - p.offset_x, top.to_f32() - p.offset_y, right.to_f32() - p.offset_x, bottom.to_f32() - p.offset_y]
+}
+
+/// Whether no edge of `a` and `b` is more than `by` pixels apart.
+fn near(a: [f32; 4], b: [f32; 4], by: f32) -> bool {
+    for i in 0u64..4 { if !(std.f32.abs(a[i] - b[i]) <= by) { return false } }
+    true
+}
+
+test "visual bounds follow the alignment of a short text in a wide box" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe } {
+        let e = TextEngine.new()
+        let text = "How it works"
+        let free = measured_as(mut e, aligned(text, .Left, .None))?
+        let wide = free.size[0]
+        assert wide > 60.0 && wide < 300.0
+        for (align, from) in [(zonda.doc.TextAlignment.Left, 0.0f32), (.Start, 0.0), (.Center, (900.0 - wide) / 2.0), (.Right, 900.0 - wide), (.End, 900.0 - wide)] {
+            let layer = aligned(text, align, .Some(900.0))
+            let m = measured_as(mut e, layer)?
+            assert m.size == [900.0f32, free.size[1]]
+            // Letters stay within a few pixels of the room they take.
+            assert near(m.visual_bounds, [from, m.visual_bounds[1], from + wide, m.visual_bounds[3]], 3.0)
+            assert m.visual_bounds[1] > 0.0 && m.visual_bounds[3] <= m.size[1]
+            assert near(m.visual_bounds, inked(mut e, layer)?, 1.0)
+        }
+        e.close()
+    }
+}
+
+test "visual bounds hold every line" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe } {
+        let e = TextEngine.new()
+        let short = measured_as(mut e, aligned("Hi", .Right, .Some(600.0)))?
+        let long = measured_as(mut e, aligned("A longer line", .Right, .Some(600.0)))?
+        let layer = aligned("Hi\nA longer line\nHi", .Right, .Some(600.0))
+        let all = measured_as(mut e, layer)?
+        assert all.visual_bounds[0] == long.visual_bounds[0] && all.visual_bounds[0] < short.visual_bounds[0]
+        assert all.visual_bounds[1] == short.visual_bounds[1]
+        assert all.visual_bounds[3] > long.size[1] * 2.0
+        assert near(all.visual_bounds, inked(mut e, layer)?, 1.0)
+
+        // Blank lines and the white space at the ends of a line draw nothing.
+        let padded = measured_as(mut e, aligned("\n  Hi   \n\n", .Left, .Some(600.0)))?
+        let bare = measured_as(mut e, aligned("\n  Hi", .Left, .Some(600.0)))?
+        assert padded.visual_bounds == bare.visual_bounds && padded.size[1] > bare.size[1]
+        assert padded.visual_bounds[1] > short.size[1]
+
+        let wrapped = measured_as(mut e, aligned("Zonda draws wrapped lines within their box", .Center, .Some(160.0)))?
+        assert wrapped.size[0] == 160.0 && wrapped.size[1] > short.size[1] * 2.0
+        assert wrapped.visual_bounds[0] >= -2.0 && wrapped.visual_bounds[2] <= 162.0
+        e.close()
+    }
+}
+
+test "a word wider than its box widens the box and the visual bounds" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe } {
+        let e = TextEngine.new()
+        let m = measured_as(mut e, aligned("Incomprehensibilities", .Left, .Some(50.0)))?
+        assert m.size[0] > 150.0
+        assert m.visual_bounds[2] > 150.0 && m.visual_bounds[2] <= m.size[0] + 2.0
+        e.close()
+    }
+}
+
+test "text that draws nothing has visual bounds without area" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe } {
+        let e = TextEngine.new()
+        for text in ["", "   ", "\n \n", "\u{200b}"] {
+            let m = measured_as(mut e, aligned(text, .Center, .Some(300.0)))?
+            assert m.size[0] == 300.0 && m.size[1] >= 1.0
+            assert m.visual_bounds == [0.0f32, 0.0, 0.0, 0.0]
+        }
+        e.close()
+    }
+}
+
+test "right-to-left text and emojis have visual bounds too" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe } {
+        let e = TextEngine.new()
+        let hebrew = aligned("\u{5e9}\u{5dc}\u{5d5}\u{5dd}   ", .Start, .Some(400.0))
+        hebrew.language = "he"
+        let m = measured_as(mut e, hebrew)?
+        assert m.visual_bounds[0] > 200.0 && m.visual_bounds[2] <= 402.0
+        assert near(m.visual_bounds, inked(mut e, hebrew)?, 1.0)
+        let thumb = aligned(THUMB, .Center, .Some(400.0))
+        let seen = measured_as(mut e, thumb)?.visual_bounds
+        assert std.f32.abs(seen[0] + seen[2] - 400.0) <= 4.0 && seen[2] - seen[0] < 60.0
+        e.close()
+    }
+}
+
+test "text too complex to draw is measured by its lines" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe } {
+        let e = TextEngine.new()
+        for (text, align) in [("  How it works  \nHi", zonda.doc.TextAlignment.Left), ("  How it works  \nHi", .Center), ("  How it works  \nHi", .Right), ("\u{5e9}\u{5dc}\u{5d5}\u{5dd}   ", .Start), ("\u{5e9}\u{5dc}\u{5d5}\u{5dd}   ", .Center)] {
+            let layer = aligned(text, align, .Some(400.0))
+            e.start_frame()
+            let drawn = measured_as(mut e, layer)?
+            let all = MAX_FRAME_WORK - e.work_left()
+            let lines = e.shape(layer.text, layer.style, validate_text_layer(layer)?)?.layout.line_bounds()
+            assert near(lines, [drawn.visual_bounds[0], 0.0, drawn.visual_bounds[2], drawn.size[1]], 3.0)
+            // Enough work to lay it out and not quite to draw it.
+            e.start_frame()
+            e.spend_again(MAX_FRAME_WORK - all + 1)?
+            let m = measured_as(mut e, layer)?
+            assert m.size == drawn.size && m.visual_bounds == lines
+        }
+        e.start_frame()
+        let blank = aligned("  \n ", .Center, .Some(400.0))
+        assert e.shape(blank.text, blank.style, validate_text_layer(blank)?)?.layout.line_bounds() == [0.0f32, 0.0, 0.0, 0.0]
+        e.close()
+    }
+}
