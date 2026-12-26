@@ -11,6 +11,7 @@ priv const WORDS_W: f32 = CONTENT_W - 2.0 * zonda_ui.WORDS_IN
 priv const TAG_LIST: str = "export-list"
 const TAG_START: str = "export-start"
 priv const TAG_CANCEL: str = "export-cancel"
+const TAG_PLACE: str = "export-place"
 
 pub enum Msg {
     Close
@@ -20,6 +21,11 @@ pub enum Msg {
     /// Shows the kinds of file to choose from, or folds them away.
     ToggleDetails
     SelectProfile { deliverable_id: str, profile: ExportProfile }
+    /// Another folder than usual for these exports, or the project's own again.
+    PickPlace
+    OwnPlace
+    /// The daemon's name of how good they are.
+    Quality(str)
     StartExport
     CancelJob(str)
     RevealPath(str)
@@ -72,6 +78,9 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
                 let _ = s.set_profile_for_deliverable(deliverable_id, profile, m.project)
             }
         }
+        .PickPlace => out.ask(.PickFolder { tag: TAG_PLACE, title: desk.say("settings-export-folder-pick") })
+        .OwnPlace => s.place = .Some(.Own)
+        .Quality(name) => s.quality = .Some(name.clone())
         .StartExport => {
             if !desk.is_connected() { return }
             let .Some(m) = desk.mirror else { return }
@@ -85,7 +94,7 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
                 return
             }
             for (deliv_id, prof) in planned {
-                let body = encode_start_export_body(m.project_dir, deliv_id, .Some(prof.format()))
+                let body = encode_start_export_body(m.project_dir, deliv_id, .Some(prof.format()), .None, s.folder(desk), .Some(s.quality_now(desk)))
                 out.call_project_edit(desk, start_tag(deliv_id, prof), "/v1/exports/start", .Some(body))
                 s.starting.push((deliv_id.clone(), prof))
             }
@@ -104,7 +113,7 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         }
         .RevealPath(raw_path) => {
             let .Some(m) = desk.mirror else { return }
-            out.ask(.RevealExportPath { project_dir: m.project_dir.clone(), raw_path: raw_path.clone() })
+            out.ask(.RevealExportPath { project_dir: m.project_dir.clone(), raw_path: raw_path.clone(), lies: if s.went_elsewhere(m.project_dir, raw_path) { .Elsewhere } else { .In_project } })
         }
         .CopyDetails(text) => out.ask(.WriteClipboard { tag: zonda_ui.TAG_COPY_TEXT, text: text.clone() })
         .Nothing => {}
@@ -167,10 +176,11 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
                 request_list_exports(mut s, desk, mut out)
             }
         }
+        .Picked { tag, paths } => if tag == TAG_PLACE && !paths.is_empty() && desk.overlay == .Some(.Export) { s.place = .Some(.At(paths[0].clone())) }
         .RevealResult { project_dir, result, .. } => {
             if !desk.is_open(project_dir) { return }
             match result {
-                .Ok(shown) => s.set_reveal_outcome(.Some(.Ready(desk.say_about("export-reveal-ready", "path", shown))))
+                .Ok(shown) => s.set_reveal_outcome(.Some(.Ready(desk.say_about(if shown.starts_with("/") { "export-reveal-ready-elsewhere" } else { "export-reveal-ready" }, "path", shown))))
                 .Err(reason) => s.set_reveal_outcome(.Some(.Failed(desk.say_about("export-reveal-failed", "reason", why_not_shown(reason, desk)))))
             }
         }
@@ -341,6 +351,7 @@ priv fn view_scroll_body(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
         }
         view_deliverables_section(mut v, s, desk)
         view_profile_section(mut v, s, desk)
+        view_place(mut v, s, desk)
         view_start_export_bar(mut v, s, desk)
         if s.reveal_outcome() is .Some(outcome) {
             let tone: kit.BannerTone = if outcome.is_failed() { .Error } else { .Success }
@@ -476,6 +487,36 @@ priv fn view_profile_section(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk)
             probe.name(mut v, "export-profile-desc")
             if shown != desc { probe.note(mut v, .Label, desc) }
         }
+
+        if !current_profile.has_quality() { return }
+        let now = s.quality_now(desk)
+        v.row("export-quality", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+            probe.name(mut v, "export-quality")
+            for i in 0u64..zonda_ui.panels.settings.QUALITIES.len() { let name = zonda_ui.panels.settings.QUALITIES[i].clone(); zonda_ui.toggle(mut v, "export-quality-$name", desk.say("export-quality-$name"), name == now, false, WORDS_W, t, Msg.Quality(name.clone())) }
+        }
+    }
+}
+
+/// Where the files go, and a way to send them somewhere else.
+priv fn view_place(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
+    let t = desk.theme
+    if desk.mirror is .None { return }
+    let folder = s.folder(desk)
+    let shown = folder.clone() ?? desk.say("export-place-own")
+    let change = desk.say("settings-projects-folder-change")
+    v.col("export-place", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        v.row("line", ui.Box { w: .Fill, h: .Fixed { pt: kit.CONTROL_MD }, align: .Center, justify: .SpaceBetween, gap: kit.SPACE_SM, pad: ui.Insets { left: zonda_ui.WORDS_IN } }) { mut v =>
+            let heading = desk.say("export-place")
+            let font = kit.font_small()
+            let room = WORDS_W - kit.button_width(mut v, change, zonda_ui.QUIET) - v.measure_text(heading, font) - 2.0 * kit.SPACE_SM
+            v.row("words", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: kit.SPACE_SM }) { mut v =>
+                zonda_ui.unbroken(mut v, "heading", heading, font, v.style(ui.Style { font, color: .Some(t.text_secondary) }))
+                zonda_ui.line(mut v, "export-place-now", shown, kit.font_small_medium(), t.text_primary, room)
+                probe.name(mut v, "export-place-now")
+            }
+            kit.button(mut v, "btn-export-place", change, kit.ButtonSpec { disabled: !desk.is_connected(), ..zonda_ui.QUIET }, t, Msg.PickPlace)
+        }
+        if folder is .Some(_) { kit.button(mut v, "btn-export-place-own", desk.say("export-place-use-own"), zonda_ui.QUIET, t, Msg.OwnPlace) }
     }
 }
 
@@ -626,7 +667,8 @@ priv fn view_jobs_section(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
                             for path_idx in 0..job.output_paths.len() {
                                 let raw_output = job.output_paths[path_idx]
                                 if s.has_later(idx, raw_output) { continue }
-                                let .Some(shown_path) = display_export_path(pdir, raw_output) else { continue }
+                                let shown: Option<str> = if is_elsewhere(pdir, raw_output) { .Some(raw_output.clone()) } else { display_export_path(pdir, raw_output) }
+                                let .Some(shown_path) = move shown else { continue }
                                 let path_key = if path_idx == 0 {
                                     "export-job-output-path-$idx"
                                 } else {

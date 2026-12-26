@@ -1,6 +1,6 @@
 // The PipeWire side of the player: a ring of samples that the realtime callback plays from, and the
 // moment each was heard, which is the clock the picture follows. The callback takes no locks and
-// makes no allocations.
+// makes no allocations. What the sound goes to is found out on the thread of the loop, which is another.
 #define _GNU_SOURCE
 #include "media.h"
 
@@ -21,6 +21,14 @@
 // fades out what it played before, skips to the first sample of the cue and plays it at that moment.
 // A cue and its place, which change together: published under a sequence lock by one thread.
 typedef struct { _Atomic uint64_t seq, cue, at; } Mark;
+
+#define OUTPUTS 64u // the outputs that are remembered. Further ones have no name
+#define FEEDS 16u   // the links from the stream that are
+#define NAME_WORDS 16u
+#define NAME_BYTES (NAME_WORDS * 8u) // an output's name with the 0 at its end
+
+typedef struct { uint32_t id; char name[NAME_BYTES]; } Output;
+typedef struct { uint32_t link, output; } Feed;
 
 // How loud the person wants it, in thousandths of full. Kept apart from `S`: it outlives the stream.
 static _Atomic uint32_t loudness = 1000;
@@ -54,6 +62,15 @@ static struct {
     uint64_t next_ns;  // when sample `read` is due
     uint64_t expect_ns; // when the next buffer is due if nothing went wrong
     int odd;           // buffers in a row that were due at another time
+
+    // Where the sound goes, from the server's list of what there is. Only the loop's own thread has these.
+    // It is not the callback's, so it may take its time.
+    struct pw_registry *registry;
+    struct spa_hook registry_hook, registry_gone_hook;
+    Output outputs[OUTPUTS];
+    Feed feeds[FEEDS];
+    // The name of that output for the UI thread, published under a sequence lock.
+    _Atomic uint64_t name_seq, name[NAME_WORDS];
 } S;
 
 static uint64_t samples_ns(uint64_t n) { return (uint64_t)((__uint128_t)n * 1000000000uLL / SOUND_RATE); }
@@ -206,9 +223,93 @@ static void on_process(void *arg) {
 
 static const struct pw_stream_events EVENTS = { PW_VERSION_STREAM_EVENTS, .process = on_process };
 
+// Tells the UI thread what the stream is connected to: the first output that a link of it leads to, or nothing.
+static void tell_output(void) {
+    uint64_t words[NAME_WORDS] = { 0 };
+    for (uint32_t f = 0; f < FEEDS; f++) {
+        if (!S.feeds[f].link) continue;
+        for (uint32_t i = 0; i < OUTPUTS; i++) {
+            if (S.outputs[i].id != S.feeds[f].output) continue;
+            memcpy(words, S.outputs[i].name, NAME_BYTES);
+            goto found;
+        }
+    }
+found:;
+    uint64_t q = atomic_load_explicit(&S.name_seq, memory_order_relaxed);
+    atomic_store_explicit(&S.name_seq, q + 1, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
+    for (uint32_t i = 0; i < NAME_WORDS; i++) atomic_store_explicit(&S.name[i], words[i], memory_order_relaxed);
+    atomic_store_explicit(&S.name_seq, q + 2, memory_order_release);
+}
+
+static void on_global(void *arg, uint32_t id, uint32_t permissions, const char *type, uint32_t version, const struct spa_dict *props) {
+    (void)arg, (void)permissions, (void)version;
+    if (!props || !id) return;
+    if (strcmp(type, PW_TYPE_INTERFACE_Node) == 0) {
+        const char *class = spa_dict_lookup(props, PW_KEY_MEDIA_CLASS);
+        if (!class || strncmp(class, "Audio/", 6) != 0) return;
+        const char *name = spa_dict_lookup(props, PW_KEY_NODE_DESCRIPTION);
+        if (!name) name = spa_dict_lookup(props, PW_KEY_NODE_NAME);
+        for (uint32_t i = 0; name && i < OUTPUTS; i++) {
+            if (S.outputs[i].id) continue;
+            S.outputs[i].id = id;
+            snprintf(S.outputs[i].name, NAME_BYTES, "%s", name);
+            break;
+        }
+    } else if (strcmp(type, PW_TYPE_INTERFACE_Link) == 0) {
+        uint32_t from = 0, to = 0, own = S.stream ? pw_stream_get_node_id(S.stream) : SPA_ID_INVALID;
+        if (!spa_atou32(spa_dict_lookup(props, PW_KEY_LINK_OUTPUT_NODE), &from, 10) || from != own) return;
+        if (!spa_atou32(spa_dict_lookup(props, PW_KEY_LINK_INPUT_NODE), &to, 10)) return;
+        for (uint32_t i = 0; i < FEEDS; i++) {
+            if (S.feeds[i].link) continue;
+            S.feeds[i] = (Feed){ id, to };
+            break;
+        }
+    } else return;
+    tell_output();
+}
+
+static void on_global_gone(void *arg, uint32_t id) {
+    (void)arg;
+    bool any = false;
+    for (uint32_t i = 0; i < OUTPUTS; i++) if (id && S.outputs[i].id == id) { S.outputs[i].id = 0; any = true; }
+    for (uint32_t i = 0; i < FEEDS; i++) if (id && S.feeds[i].link == id) { S.feeds[i].link = 0; any = true; }
+    if (any) tell_output();
+}
+
+static const struct pw_registry_events REGISTRY = { PW_VERSION_REGISTRY_EVENTS, .global = on_global, .global_remove = on_global_gone };
+
+// The list goes with the connection to the server, or when the stream is closed.
+static void on_registry_gone(void *arg) {
+    (void)arg;
+    spa_hook_remove(&S.registry_hook);
+    spa_hook_remove(&S.registry_gone_hook);
+    S.registry = NULL;
+    // Whoever was on the list may be gone too, and nobody would say so any more.
+    memset(S.outputs, 0, sizeof(S.outputs));
+    memset(S.feeds, 0, sizeof(S.feeds));
+    tell_output();
+}
+
+static const struct pw_proxy_events REGISTRY_GONE = { PW_VERSION_PROXY_EVENTS, .destroy = on_registry_gone };
+
+// Puts the name of what the sound goes to into `name` and returns its length, or 0 while that is not known. It
+// waits for nobody: in the moment that the name changes it is not known either.
+uint64_t player_sound_output(uint8_t *name, uint64_t len) {
+    uint64_t words[NAME_WORDS], q = atomic_load_explicit(&S.name_seq, memory_order_acquire);
+    for (uint32_t i = 0; i < NAME_WORDS; i++) words[i] = atomic_load_explicit(&S.name[i], memory_order_relaxed);
+    atomic_thread_fence(memory_order_acquire);
+    if ((q & 1) || atomic_load_explicit(&S.name_seq, memory_order_relaxed) != q) return 0;
+    uint64_t n = strnlen((const char *)words, NAME_BYTES);
+    if (n > len) n = len;
+    memcpy(name, words, n);
+    return n;
+}
+
 void player_sound_close(void) {
     if (S.loop) {
         pw_thread_loop_lock(S.loop);
+        if (S.registry) pw_proxy_destroy((struct pw_proxy *)S.registry);
         if (S.stream) pw_stream_destroy(S.stream);
         pw_thread_loop_unlock(S.loop);
         pw_thread_loop_stop(S.loop);
@@ -237,6 +338,13 @@ uint64_t player_sound_open(uint64_t mute) {
                                      .position = { SPA_AUDIO_CHANNEL_FL, SPA_AUDIO_CHANNEL_FR })) };
         ok = S.stream && pw_stream_connect(S.stream, PW_DIRECTION_OUTPUT, PW_ID_ANY,
             PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS | PW_STREAM_FLAG_RT_PROCESS, params, 1) == 0;
+        // Without the list there is still sound, only without the name of what plays it.
+        struct pw_core *core = ok ? pw_stream_get_core(S.stream) : NULL;
+        S.registry = core ? pw_core_get_registry(core, PW_VERSION_REGISTRY, 0) : NULL;
+        if (S.registry) {
+            pw_registry_add_listener(S.registry, &S.registry_hook, &REGISTRY, NULL);
+            pw_proxy_add_listener((struct pw_proxy *)S.registry, &S.registry_gone_hook, &REGISTRY_GONE, NULL);
+        }
     }
     pw_thread_loop_unlock(S.loop);
     if (!ok) { fprintf(stderr, "player: no sound output, playing silent\n"); player_sound_close(); }

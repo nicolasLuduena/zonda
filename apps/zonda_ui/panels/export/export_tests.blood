@@ -1028,6 +1028,105 @@ test "the same thing is never made twice at once, and a file that is there is sa
     assert stage.tree().warnings == []
 }
 
+/// What the last request to export says.
+priv fn asked_to_start(s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> str {
+    let last = ""
+    for e in s.app.errands { if e.ask is .Call { route: "/v1/exports/start", body: .Some(body), .. } { last = body.clone() } }
+    last
+}
+
+test "exports go where the settings say and are as good, unless something else is chosen for this visit" {
+    let stage = open_stage(zonda_ui.LaunchConfig { locale: .Some("en"), deliverable: .Some("deliv-reel") }, .Some(make_mirror(PROJ_DIR, MIXED_PROJECT_JSON)?), PROJ_DIR, "Export Studio")?
+    let again = "[{\"key\": \"btn-open-export-drawer\"}, {\"t\": 0.2, \"key\": \"btn-export-details\"}]"
+    stage.play(again)?
+    assert stage.get("export-place-now")?.text == .Some("The project’s folder") && stage.tree().find("btn-export-place-own") is .None
+    assert stage.get("export-quality-social")?.selected
+    stage.play("[{\"key\": \"btn-start-export\"}]")?
+    assert asked_to_start(stage).contains("\"quality\":\"social\"") && !asked_to_start(stage).contains("output_dir")
+    stage.app.panels.export.starting.clear()
+    stage.app.on(zonda_ui.Msg.Escape, mut ui.Cmds.new<zonda_ui.Msg>())
+
+    stage.app.desk.preferences.default_export_dir = .Some("/data/out")
+    stage.app.desk.preferences.default_export_quality = "high"
+    stage.scene.invalidate()
+    stage.pass(0.1)
+    stage.play(again)?
+    assert stage.get("export-place-now")?.text == .Some("/data/out") && stage.get("export-quality-high")?.selected
+    stage.play("[{\"key\": \"btn-start-export\"}]")?
+    assert asked_to_start(stage).contains("\"output_dir\":\"/data/out\",\"quality\":\"high\"")
+    stage.app.panels.export.starting.clear()
+
+    // Something else, for now only.
+    stage.play("[{\"key\": \"btn-export-place\"}, {\"t\": 0.2, \"key\": \"export-quality-small\"}]")?
+    assert stage.app.errands.any(|e| e.ask is .PickFolder { tag, .. } && tag == TAG_PLACE)
+    stage.app.tell(.Some(.Export), .Picked { tag: TAG_PLACE, paths: ["/data/other"] })
+    stage.scene.invalidate()
+    stage.pass(0.1)
+    stage.play("[{\"key\": \"btn-start-export\"}]")?
+    assert asked_to_start(stage).contains("\"output_dir\":\"/data/other\",\"quality\":\"small\"")
+    stage.app.panels.export.starting.clear()
+    stage.play("[{\"key\": \"btn-export-place-own\"}, {\"t\": 0.2, \"key\": \"btn-start-export\"}]")?
+    assert !asked_to_start(stage).contains("output_dir")
+    assert stage.tree().warnings == []
+    stage.app.on(zonda_ui.Msg.Escape, mut ui.Cmds.new<zonda_ui.Msg>())
+    stage.scene.invalidate()
+    stage.pass(0.1)
+    stage.play(again)?
+    assert stage.get("export-place-now")?.text == .Some("/data/out") && stage.get("export-quality-high")?.selected
+    // PNG keeps everything, so there is nothing to choose.
+    assert !ExportProfile.Png.has_quality() && !ExportProfile.Webp.has_quality() && ExportProfile.Jpg.has_quality()
+}
+
+test "a file in another folder is shown only for a finished export that made it, and never through a link" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_export_elsewhere")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        std.sys.Fs.make_dir_all("$root/out")?
+        std.sys.Fs.make_dir_all("$root/p/exports")?
+        std.sys.write_text("$root/out/a.png", "x")?
+        std.sys.write_text("$root/p/exports/b.png", "x")?
+        std.sys.Fs.symlink("$root/out", "$root/link")?
+        std.sys.Fs.symlink("$root/out/a.png", "$root/out/l.png")?
+        let project = "$root/p"
+        assert reveal_export_output_headless(project, "$root/out/a.png", .Elsewhere) == .Ok("$root/out/a.png")
+        assert reveal_export_output_headless(project, "$root/out/a.png").is_err()
+        for bad in ["$root/link/a.png", "$root/out/l.png", "$root/out", "$root/out/none.png", "$root/out/../out/a.png", "out/a.png", "$root/p/exports/b.png"] { assert reveal_export_output_headless(project, bad, .Elsewhere).is_err() }
+
+        let s = State {}
+        assert !s.went_elsewhere(project, "$root/out/a.png")
+        s.jobs = [sample_job("1", project, "d", .Png, prog_running(0, 1), ["$root/out/a.png"])]
+        assert !s.went_elsewhere(project, "$root/out/a.png")
+        s.jobs = [sample_job("1", project, "d", .Png, prog_completed(1), ["$root/out/a.png", "$root/p/exports/b.png"])]
+        assert s.went_elsewhere(project, "$root/out/a.png") && !s.went_elsewhere(project, "$root/out/l.png") && !s.went_elsewhere(project, "$root/p/exports/b.png")
+    }
+}
+
+test "an export into another folder of the project itself is listed and shown like any other" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_export_renders")?
+        defer std.test.TempDir.close_quiet(move td)
+        let project = std.sys.Fs.resolve(td.path())?
+        let made = "$project/renders/hero.png"
+        std.sys.Fs.make_dir_all("$project/renders")?
+        std.sys.write_text(made, "x")?
+        std.sys.Fs.symlink(made, "$project/renders/link.png")?
+        let stage = open_stage(zonda_ui.LaunchConfig { locale: .Some("en"), deliverable: .Some("deliv-hero") }, .Some(make_mirror(project, MIXED_PROJECT_JSON)?), project, "Export Studio")?
+        stage.play("[{\"key\": \"btn-open-export-drawer\"}]")?
+        stage.app.panels.export.jobs = [sample_job("1", project, "deliv-hero", .Png, prog_completed(1), [made.clone()])]
+        stage.scene.invalidate()
+        stage.pass(0.1)
+        assert stage.get("export-job-output-path-0")?.text is .Some(shown) && shown.starts_with("/tmp/")
+        stage.app.errands.clear()
+        stage.play("[{\"key\": \"btn-reveal-export-output-0\"}]")?
+        assert stage.app.errands.any(|e| e.ask is .RevealExportPath { lies: .Elsewhere, .. })
+        assert reveal_export_output_headless(project, made, .Elsewhere) == .Ok(made.clone())
+        // What no finished export made, and links, stay refused.
+        assert !stage.app.panels.export.went_elsewhere(project, "$project/zonda.json")
+        assert reveal_export_output_headless(project, "$project/renders/link.png", .Elsewhere).is_err()
+    }
+}
+
 test "an answer about one kind of file leaves the other kinds of the same output on their way" {
     let stage = open_stage(zonda_ui.LaunchConfig { locale: .Some("en"), deliverable: .Some("deliv-hero") }, .Some(make_mirror(PROJ_DIR, MIXED_PROJECT_JSON)?), PROJ_DIR, "Export Studio")?
     stage.play("[{\"key\": \"btn-open-export-drawer\"}]")?

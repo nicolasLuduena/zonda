@@ -9,10 +9,11 @@ The canvas must show what Zonda's renderer draws, every refresh, without a trip 
 
 ## Decision
 
-The window owns the device and lends it. `ui` gains two calls for Linux windows (`vendor/blood/pkg/ui/window/linux_gpu.blood`):
+The window owns the device and lends it. `ui` gains three calls for Linux windows (`vendor/blood/pkg/ui/window/linux_gpu.blood`):
 
     window.lend_gpu() -> Option<ui.LentGpu>          // { id, device, queue }
     window.show_texture(slot, texture) -> bool       // a WGPUTexture, not a view
+    window.lent_adapter() -> u64                     // the WGPUAdapter of that device, or 0
 
 `show_texture` is all a slot needs: nothing has to be uploaded to it first.
 
@@ -21,6 +22,7 @@ The window owns the device and lends it. `ui` gains two calls for Linux windows 
 - **A lost device.** Ask `lend_gpu` before drawing each frame. Once the host knows that the device is gone, `lend_gpu` answers `.None`, uploads and `show_texture` answer `false`, and `present` answers 0 without submitting. The host does not make a new device: the app saves its state, closes the window and opens another, which has its own device.
 - **A bad image.** The host refuses it, answers `false` and keeps what the slot showed. That covers a texture that is too large, from another window, of the wrong kind or already destroyed. If the app destroys a texture while it is shown, the slot goes blank.
 - **Order.** The renderer submits to the lent queue before `present`; the texture is then in that frame. wgpu inserts the barriers. One texture is enough, and it can be drawn again at any time.
+- **Which card.** `window.lent_adapter()` is the `WGPUAdapter` the device came from, or 0. It only names the card (`render.adapter_of`), for the settings: wgpu-native v29 can't say that from the device.
 - **Lifetime.** The host's bind group keeps the texture alive, and wgpu keeps that alive for frames in flight. To resize, make a new texture, show it, and drop the old one at once.
 - **Format.** Any filterable 2D format, premultiplied and sRGB-encoded, as `srgb_blend = true` gives. `Bgra8Unorm` and `Rgba16Float` are both tested. The `*Srgb` formats are refused: sampling one decodes it, and the host's shader would decode it again.
 - **Large video.** The device takes at most 8,192 pixels a side. The media layer scales a larger video down while decoding, before the upload (8K, 7,680 wide, fits). The host only refuses it, as `zonda-render` does.
