@@ -1,0 +1,170 @@
+/// Photos on video tracks. Reading and decoding one takes longer than a refresh, so the host's worker does
+/// it before the photo comes on, and `Film` then brings it to the GPU some rows a refresh. Without a worker
+/// the renderer reads a photo when it draws it, as it does with those on overlay tracks.
+namespace player
+
+/// So many photos wait for the worker or the GPU at a time. A photo takes 4 bytes a pixel.
+const PHOTOS_AHEAD: u64 = 2
+/// How much of one goes to the GPU a refresh.
+const PHOTO_BYTES: u64 = 4_194_304
+/// Photos that are not on yet take so much of the GPU, or one of them more.
+const AHEAD_BYTES: u64 = 268_435_456
+
+/// A photo clip on a visible video track.
+@derive(Eq)
+struct FilmPhoto { clip: str, media: str, file: str, bytes: u64, start: i64, end: i64 }
+
+/// What the worker does for a film. The channels outlive a film: `round` is another one for every film and
+/// after every edit, and later ones are higher.
+pub enum PhotoJob {
+    /// Reads a photo that will be needed.
+    Read { round: u64, project_dir: str, media: str, file: str }
+    /// Lets go of one that is on the GPU. Freeing 48 MB of pixels takes half a refresh.
+    Free(render.ReadImage)
+}
+
+/// A photo that was read, or `.None` when its file can't be.
+pub struct Photo { round: u64, media: str, file: str, image: Option<render.ReadImage> }
+
+/// What a film has asked for and not drawn yet.
+struct PhotoDesk {
+    /// What was asked for in another round doesn't count.
+    round: u64 = 0
+    /// Somebody calls `trade_photos`.
+    helped: bool = false
+    jobs: Vec<PhotoJob> = []
+    /// With the worker, by `key`.
+    asked: Set<str> = Set.new()
+    /// Read, and the first of them partly on the GPU.
+    read: Vec<render.ImageUpload> = []
+    /// Not readable. The renderer tries once more when it draws them, and says why.
+    refused: Set<str> = Set.new()
+}
+
+fn PhotoDesk.key(media: str, file: str) -> str { "$media\n$file" }
+fn PhotoDesk.waiting(d: PhotoDesk) -> u64 { d.asked.len() + d.read.len() }
+
+/// Asks for everything anew, and takes no answer from before.
+fn PhotoDesk.start_over(mut d: PhotoDesk, round: u64) {
+    d.round = round
+    d.asked = Set.new()
+    d.refused = Set.new()
+}
+
+/// What the host's worker does until `jobs` is closed. Once a later round has begun, it reads nothing more
+/// for those before.
+pub fn read_photos(jobs: std.sync.Channel<PhotoJob>, photos: std.sync.Channel<Photo>) needs { std.sys.Fs } {
+    let waiting: Vec<PhotoJob> = []
+    let newest: u64 = 0
+    loop {
+        if waiting.is_empty() { waiting.push(try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }) }
+        while jobs.try_recv() is .Ok(next) { waiting.push(move next) }
+        if jobs.is_closed() { return }
+        for one in waiting { if one is .Read { round, .. } { newest = std.num.max(newest, round) } }
+        let .Ok(job) = try waiting.remove(0) else { continue }
+        if job is .Read { round, .. } && round < newest { continue }
+        if PhotoJob.work(move job) is .Some(photo) && photos.try_send(photo) is .Err(_) { return }
+    }
+}
+
+/// Leaves nothing for the worker to do but to end.
+pub fn stop_photo_jobs(jobs: std.sync.Channel<PhotoJob>) {
+    while jobs.try_recv() is .Ok(_) {}
+    std.sync.Channel.close(jobs)
+}
+
+fn PhotoJob.work(move job: PhotoJob) -> Option<Photo> needs { std.sys.Fs } {
+    let .Read { round, project_dir, media, file } = job else { return .None }
+    let image: Option<render.ReadImage> = try render.read_project_image(project_dir, media, file)
+    .Some(Photo { round, media, file, image })
+}
+
+/// Tells a film that `trade_photos` will be called, so that it leaves the photos of its first frame to the
+/// worker too.
+pub fn Film.expect_photos(mut f: Film) { f.photos.helped = !f.exact }
+
+/// Hands over to the worker what the film needs next, and takes what it has read. Call it before every
+/// `pump`, or never.
+pub fn Film.trade_photos(mut f: Film, jobs: std.sync.Channel<PhotoJob>, photos: std.sync.Channel<Photo>) {
+    f.expect_photos()
+    while photos.try_recv() is .Ok(photo) {
+        let key = PhotoDesk.key(photo.media, photo.file)
+        // Another film's, that was closed since, or from before an edit.
+        if photo.round != f.photos.round || !f.photos.asked.remove(key) { continue }
+        match move photo.image {
+            .Some(image) => f.photos.read.push(render.ImageUpload { read: image }),
+            .None => { let _ = f.photos.refused.insert(key); }
+        }
+    }
+    for job in move std.mem.replace(mut f.photos.jobs, []) { let _ = jobs.try_send(move job) }
+}
+
+/// Whether the worker still has to read this photo, or it isn't on the GPU yet.
+fn Film.awaits_photo(f: Film, img: zonda.doc.EvaluatedImageLayer) -> bool {
+    if !f.photos.helped || f.renderer.has_image(f.project_dir, img.media_id, img.asset_path) || f.photos.refused.contains(PhotoDesk.key(img.media_id, img.asset_path)) { return false }
+    for p in f.stills { if p.clip == img.layer_id { return true } }
+    false
+}
+
+/// Brings on the photos that are on at `t` and those that come next.
+fn Film.fill_photos(mut f: Film, t: i64) needs { render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe } {
+    let .Some(gpu) = f.gpu else { return }
+    if !f.photos.helped { return }
+    if !f.photos.read.is_empty() {
+        let (media, file) = (f.photos.read[0].read.media_id.clone(), f.photos.read[0].read.asset_path.clone())
+        // An edit may have taken it out of the film: then it only makes room.
+        let done: Result<bool, render.RenderError> = .Ok(true)
+        if f.stills.any(|p| p.media == media && p.file == file) { done = try f.renderer.upload_image_part(gpu.queue, mut f.photos.read[0], PHOTO_BYTES) }
+        if done is .Err(e) {
+            // Nothing is wrong with the photo then. It is read again for the next GPU.
+            if e is .DeviceLost { .. } { f.leave_gpu(); return }
+            let _ = f.photos.refused.insert(PhotoDesk.key(media, file))
+        }
+        if !(done is .Ok(false)) {
+            let gone: Option<render.ImageUpload> = try f.photos.read.remove(0)
+            if gone is .Some(up) {
+                up.drop()
+                f.photos.jobs.push(.Free(move up.read))
+            }
+        }
+    }
+    // By start, those that are on first. Of the next round too.
+    let wanted: Vec<(i64, u64)> = []
+    let now = t / f.duration
+    for round in now..now + 2 {
+        for i in 0..f.stills.len() {
+            let start = round * f.duration + f.stills[i].start
+            if round * f.duration + f.stills[i].end > t && start < t + AHEAD { wanted.push((start, i)) }
+        }
+    }
+    wanted.sort_by(|a, b| a.0.cmp(b.0))
+    // All that are on, and of those to come as many as there is room for, stay on the GPU.
+    let near: Vec<u64> = []
+    let held: Set<str> = Set.new()
+    let ahead: u64 = 0
+    for w in wanted {
+        let p = f.stills[w.1]
+        if w.0 > t && !held.contains(p.media) {
+            if ahead > 0 && ahead + p.bytes > AHEAD_BYTES { break }
+            ahead += p.bytes
+        }
+        near.push(w.1)
+        let _ = held.insert(p.media.clone())
+    }
+    f.renderer.hold_images(held)
+    for i in near {
+        if f.photos.waiting() >= PHOTOS_AHEAD { return }
+        let p = f.stills[i]
+        let key = PhotoDesk.key(p.media, p.file)
+        if f.photos.asked.contains(key) || f.photos.refused.contains(key) || f.renderer.has_image(f.project_dir, p.media, p.file) { continue }
+        if f.photos.read.any(|up| up.read.media_id == p.media && up.read.asset_path == p.file) { continue }
+        f.photos.jobs.push(.Read { round: f.photos.round, project_dir: f.project_dir.clone(), media: p.media.clone(), file: p.file.clone() })
+        let _ = f.photos.asked.insert(key)
+    }
+}
+
+/// Lets go of what is half on the GPU: it starts over on another one, which may also take what this one refused.
+fn Film.drop_photos(mut f: Film) needs { render.Wgpu } {
+    for up in move std.mem.replace(mut f.photos.read, []) { up.drop() }
+    f.photos.refused = Set.new()
+}

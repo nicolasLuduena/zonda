@@ -1,0 +1,78 @@
+/// An agent puts a photo between two videos with the clip commands that there are, looks at it, loses its file and finds it again.
+namespace zondad
+
+test "an agent puts a photo between videos, edits it, sees it, and relinks it when its file is gone" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, std.Unsafe
+    } {
+        let td = std.test.TempDir.with_prefix("zondad_photo_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = timed_project(td.path(), "photo")?
+        let project = zonda.doc.load_project_dir(folder)?
+        project.deliverables.insert("d", zonda.doc.Deliverable { id: "d", name: "D", composition_id: "c", format: .Mp4, width: 128, height: 96, copy_docs: [] })
+        let _ = zonda.doc.save_project_dir(folder, project)?
+        let d = desk_for(folder)?
+        assert described("{\"filter\":\"add_clip\"}")?.contains("a photo there has `source_in` 0")
+
+        let source = copy_fixture_to("a2_sample_quad.png", std.path.join(td.path(), "quad.png"))?
+        let lock = std.sync.Shared.new_mutex<u8>(0u8)
+        defer { std.sync.Shared.release_mutex<u8>(move lock) }
+        let facts = Facts { pid: 1, stopping: false }
+        let here = "\"project_dir\":${quoted(folder)}"
+        let _ = d.called_with("import_media", "{${here},\"source_path\":${quoted(source)},\"media_id\":\"photo\"}", .Owner, facts, lock)?
+
+        // Two videos of a second with two seconds between them, and there a photo of one second.
+        let at = "\"composition_id\":\"c\",\"track_id\":\"t\""
+        let photo = "{\"id\":\"p\",\"name\":\"P\",\"media_id\":\"photo\",\"timeline_in\":705600000,\"duration\":705600000,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,\"transform\":{\"x\":64.0,\"y\":48.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0}}"
+        let commands = [
+            "{\"type\":\"update_timeline\",\"composition_id\":\"c\",\"duration\":2822400000}"
+            "{\"type\":\"split_clip\",$at,\"clip_id\":\"clip-a\",\"split_at\":705600000,\"new_clip_id\":\"clip-b\"}"
+            "{\"type\":\"move_clip\",$at,\"clip_id\":\"clip-b\",\"new_timeline_in\":2116800000}"
+            "{\"type\":\"add_clip\",$at,\"clip\":$photo}"
+        ]
+        let (made, _) = d.called("dispatch_transaction", "{\"transaction\":{\"label\":\"Photo\",\"commands\":[${commands[0]},${commands[1]},${commands[2]},${commands[3]}]}}")?
+        assert !made.starts_with("refused")
+        // Longer than it was, then in two.
+        for edit in ["{\"type\":\"trim_clip\",$at,\"clip_id\":\"p\",\"timeline_in\":705600000,\"duration\":1411200000,\"source_in\":0}", "{\"type\":\"split_clip\",$at,\"clip_id\":\"p\",\"split_at\":1411200000,\"new_clip_id\":\"p2\"}"] {
+            let (edited, _) = d.called("dispatch_transaction", "{\"transaction\":{\"label\":\"Edit\",\"commands\":[$edit]}}")?
+            assert !edited.starts_with("refused")
+        }
+        let after = zonda.doc.load_project_dir(folder)?.to_json_pretty()?
+        let (fast, _) = d.called("dispatch_transaction", "{\"transaction\":{\"label\":\"Fast\",\"commands\":[{\"type\":\"update_clip\",$at,\"clip_id\":\"p\",\"playback_rate\":{\"num\":2,\"den\":1}}]}}")?
+        assert fast.starts_with("refused") && fast.contains("a photo on a video track must have playback_rate 1")
+        let _ = d.called("undo", "{}")?
+        let _ = d.called("redo", "{}")?
+        let clips = match (zonda.doc.load_project_dir(folder)?.compositions.lookup("c") ?? { assert false; return }).body { .Timed { timeline } => timeline.tracks[0].clips.clone(), _ => [] }
+        assert clips.len() == 4 && after.contains("\"p2\"")
+        for c in clips { if c.media_id == "photo" { assert c.source_in == zonda.time.ZERO && c.playback_rate.num() == 1 && c.playback_rate.den() == 1 && c.duration.value == 705600000 } }
+
+        // Pixel for pixel, in the middle of the canvas, in both parts. The videos have no file here, and nothing asks for them.
+        let want = render.decode_png_bytes(std.sys.Fs.read(source)?)?
+        let look = "{\"deliverable_id\":\"d\",\"ticks\":TICKS}"
+        for ticks in ["705600000", "1411200000", "2116799999"] {
+            let (seen, _) = d.called("render_frame", look.replace("TICKS", ticks))?
+            assert !seen.starts_with("refused")
+            let path = zonda.acp.parse_json_strict(seen)?.get_view("output_path") ?? { assert false; return }
+            let got = render.decode_png_bytes(std.sys.Fs.read(path.as_str() ?? "")?)?
+            for (x, y) in [(5u64, 5u64), (26, 5), (5, 26), (26, 26)] {
+                let a = (y * 32 + x) * 4
+                let b = ((y + 32) * 128 + x + 48) * 4
+                assert got.pixels[b..b + 3] == want.pixels[a..a + 3]
+            }
+        }
+
+        // The file goes away: that is told, no other picture is shown, and it can be linked again.
+        let photo_file = zonda.doc.resolve_smart_media_path(folder, zonda.doc.load_project_dir(folder)?.media.lookup("photo") ?? { assert false; return })?
+        std.sys.Fs.remove(photo_file)?
+        let (status, _) = d.called("media_status", "{}")?
+        assert status.contains("\"media_id\":\"photo\"")
+        assert d.called("render_frame", look.replace("TICKS", "1411200001"))?.0.starts_with("refused")
+        let (_, linked) = d.called_with("relink_media", "{${here},\"media_id\":\"photo\",\"new_source_path\":${quoted(source)}}", .Owner, facts, lock)?
+        assert linked is .Some(_) && !d.called("media_status", "{}")?.0.contains("\"media_id\":\"photo\"")
+        // Relinking refers to the file where it is, and pictures are drawn only from the project's own folder.
+        let (_, copied) = d.called("consolidate_media", "{\"media_id\":\"photo\"}")?
+        assert copied is .Some(_)
+        assert !d.called("render_frame", look.replace("TICKS", "1411200001"))?.0.starts_with("refused")
+    }
+}

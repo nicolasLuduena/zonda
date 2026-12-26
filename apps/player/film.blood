@@ -94,6 +94,8 @@ pub struct Film {
     exact: bool
     duration: i64 = 0
     clips: Vec<FilmClip> = []
+    stills: Vec<FilmPhoto> = []
+    photos: PhotoDesk = PhotoDesk {}
     sounds: Vec<FilmSound> = []
     lanes: Vec<FilmLane>
     grid: Grid = Grid {}
@@ -147,14 +149,15 @@ pub struct Film {
 /// Opens the composition and holds its first frame until `play`. The texture appears in `slot`.
 pub fn Film.open(project: zonda.doc.Project, project_dir: str, composition: str, slot: ui.ExternalSlot, sound: Sound, exact: bool) -> Film
     needs { Media, std.sys.Fs, std.sys.Stdio } fails { zonda.doc.DocError } {
-    let (duration, clips, sounds, lacks) = read_film(project, project_dir, composition, false)?
+    let (duration, clips, stills, sounds, lacks) = read_film(project, project_dir, composition, false)?
     let on = sound != .Off && Media.sound_open(if sound == .Muted { 1 } else { 0 }) == 1
     let lanes: Vec<FilmLane> = []
     for _ in 0..Media.film_lanes() { lanes.push(FilmLane {}) }
     let f = Film {
         composition: composition.clone()
         project_dir: project_dir.clone()
-        slot, exact, duration, clips, sounds, lacks, lanes, sound: on
+        slot, exact, duration, clips, stills, sounds, lacks, lanes, sound: on
+        photos: PhotoDesk { round: Media.film_round() }
         renderer: render.SceneRenderer.new()
         planes: no_planes()
     }
@@ -182,14 +185,16 @@ pub fn Film.close(mut f: Film, mut sh: ui.Window) needs { Media, ui.WindowHost, 
 /// Takes the project after an edit. What the edit did not touch goes on: lanes and sound start over only
 /// when their own clips changed.
 pub fn Film.edit(mut f: Film, project: zonda.doc.Project) needs { Media, std.sys.Fs, std.sys.Stdio } fails { zonda.doc.DocError } {
-    let (duration, clips, sounds, lacks) = read_film(project, f.project_dir, f.composition, false)?
+    let (duration, clips, stills, sounds, lacks) = read_film(project, f.project_dir, f.composition, false)?
     f.edited = true
-    let moved = duration != f.duration || clips != f.clips
+    let moved = duration != f.duration || clips != f.clips || stills != f.stills
     let heard = duration != f.duration || sounds != f.sounds
     let at = f.position()
     f.duration = duration
     f.lacks = lacks
     f.clips = clips
+    f.stills = stills
+    f.photos.start_over(Media.film_round())
     f.sounds = sounds
     if heard { f.send_sounds() }
     if moved {
@@ -211,10 +216,11 @@ fn Film.forget_failed(mut f: Film) needs { Media } {
 /// Looks again for files that were not there.
 fn Film.look_again(mut f: Film, project: zonda.doc.Project) needs { Media, std.sys.Fs, std.sys.Stdio } {
     f.again = false
+    f.photos.refused = Set.new()
     f.forget_failed()
     if !f.lacks { return }
     let read = try read_film(project, f.project_dir, f.composition, true)
-    let .Ok((_, clips, sounds, lacks)) = move read else { return }
+    let .Ok((_, clips, _, sounds, lacks)) = move read else { return }
     f.lacks = lacks
     if clips != f.clips {
         f.clips = clips
@@ -227,18 +233,24 @@ fn Film.look_again(mut f: Film, project: zonda.doc.Project) needs { Media, std.s
     }
 }
 
-/// The clips and sounds of the composition, in ticks and samples. The last is whether
+/// The clips, photos and sounds of the composition, in ticks and samples. The last is whether
 /// a file is missing; unless `quiet`, it says which.
-fn read_film(project: zonda.doc.Project, project_dir: str, composition: str, quiet: bool) -> (i64, Vec<FilmClip>, Vec<FilmSound>, bool) needs { std.sys.Fs, std.sys.Stdio } fails { zonda.doc.DocError } {
+fn read_film(project: zonda.doc.Project, project_dir: str, composition: str, quiet: bool) -> (i64, Vec<FilmClip>, Vec<FilmPhoto>, Vec<FilmSound>, bool) needs { std.sys.Fs, std.sys.Stdio } fails { zonda.doc.DocError } {
     let plan = zonda.doc.eval_audio_plan(project, composition)?
     let duration = plan.duration
     if duration.value <= 0 { fail .InvalidField { field: "timeline.duration", reason: "timeline duration must be strictly positive" } }
     let paths: Map<str, str> = Map.new()
     let clips: Vec<FilmClip> = []
+    let stills: Vec<FilmPhoto> = []
     if project.compositions.get_view(composition) is .Some(c) && c.body is .Timed { timeline } {
         for track in timeline.tracks {
             if !track.visible || !(track.kind is .Video) { continue }
             for clip in track.clips {
+                // A photo has no lane: no decoder may open its file.
+                if project.media.get_view(clip.media_id) is .Some(m) && m.kind is .Image {
+                    stills.push(FilmPhoto { clip: clip.id.clone(), media: m.id.clone(), file: m.asset_path.clone(), bytes: m.width.to_u64() * m.height.to_u64() * 4, start: clip.timeline_in.value, end: clip.timeline_in.value + clip.duration.value })
+                    continue
+                }
                 clips.push(FilmClip {
                     track: track.id.clone(), clip: clip.id.clone()
                     path: file_of(project, project_dir, clip.media_id, mut paths, quiet)
@@ -265,7 +277,7 @@ fn read_film(project: zonda.doc.Project, project_dir: str, composition: str, qui
     }
     let lacks = false
     for path in paths.values() { if path.is_empty() { lacks = true } }
-    (duration.value, clips, sounds, lacks)
+    (duration.value, clips, stills, sounds, lacks)
 }
 
 /// The file of a medium, or nothing when it can't be used: then the rest plays without it.
@@ -360,7 +372,7 @@ pub fn Film.fault(f: Film) -> Option<str> { f.fault.clone() }
 pub fn Film.is_settled(f: Film) -> bool { f.settled && f.wish is .None }
 
 /// Whether `pump` may have something to do.
-pub fn Film.is_busy(f: Film) -> bool { f.playing || !f.is_settled() || (f.edited || f.moved) && f.gpu is .Some(_) }
+pub fn Film.is_busy(f: Film) -> bool { f.playing || !f.is_settled() || (f.edited || f.moved || f.photos.waiting() > 0) && f.gpu is .Some(_) }
 
 /// Call once per refresh, before drawing the window, with the time that refresh will be on the screen.
 /// `project` is the one given last. Where the display reports its timing, that goes before `shown_ns` and
@@ -394,6 +406,7 @@ pub fn Film.pump(mut f: Film, project: zonda.doc.Project, view: FilmView, mut sh
         f.settled = false // until its last picture is there
     }
     f.fill_lanes(t)
+    f.fill_photos(t)
     let on = zonda.time.Ticks.new(t % f.duration)
     let why: Option<str> = .None
     let seen = try { zonda.doc.eval_with_policy(project, f.composition, on, .Built_in)?.frame } catch { e => { why = .Some(e.message()); empty_frame(project, f.composition) } }
@@ -517,6 +530,7 @@ fn Film.take_pictures(mut f: Film, move frame: zonda.doc.EvaluatedFrame, t: i64)
         match move layer {
             .Audio(_) => {},
             .Video(v) => if f.find_picture(mut v, t, mut r) { kept.push(.Video(move v)) },
+            .Image(img) => if f.awaits_photo(img) { r.ready = false; r.missing = true } else { kept.push(.Image(move img)) },
             .Filtered(l) => if f.find_source(mut l.source, t, mut r) { kept.push(.Filtered(move l)) },
             .Transition(l) => {
                 let from = f.find_source(mut l.from.source, t, mut r)
@@ -531,6 +545,7 @@ fn Film.take_pictures(mut f: Film, move frame: zonda.doc.EvaluatedFrame, t: i64)
 }
 
 fn Film.find_source(mut f: Film, mut s: zonda.doc.EvaluatedVisualSource, t: i64, mut r: FilmFrame) -> bool needs { Media, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe } {
+    if s is .Image(img) && f.awaits_photo(img) { r.ready = false; r.missing = true; return false }
     let .Video(v) = s.clone() else { return true }
     let found = f.find_picture(mut v, t, mut r)
     s = .Video(move v)
@@ -687,6 +702,7 @@ fn Film.meet_gpu(mut f: Film, project: zonda.doc.Project, sh: ui.Window) -> bool
 
 fn Film.leave_gpu(mut f: Film) needs { render.Wgpu, render.Memory } {
     if std.mem.replace(mut f.target, .None) is .Some(old) { old.close() }
+    f.drop_photos()
     f.renderer.release_gpu()
     f.gpu = .None
     f.shown = .None

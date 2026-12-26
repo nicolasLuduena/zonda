@@ -1,0 +1,116 @@
+/// Pictures on the GPU: how many stay, which go first, and how one gets there in parts.
+namespace render
+
+/// Writes picture `i`: 64 x 64 pixels of a colour of its own.
+priv fn picture_file(dir: str, i: u64) needs { std.sys.Fs } fails { std.sys.IoError, RenderError } {
+    std.sys.Fs.make_dir_all(std.path.join(dir, "assets"))?
+    let pixels: Vec<u8> = []
+    for _ in 0u64..64 * 64 { pixels.push((i * 20).to_u8()); pixels.push(90u8); pixels.push(40u8); pixels.push(255u8) }
+    std.sys.Fs.write(std.path.join(dir, "assets/p$i.png"), encode_png_bytes(RgbaImageBuffer.new(64, 64, move pixels)?)?)?
+}
+
+priv const ONE: u64 = 64 * 64 * 4
+
+priv fn frame_of(on: Vec<u64>) -> EvaluatedFrame {
+    let layers: Vec<EvaluatedLayer> = []
+    for i in on {
+        layers.push(.Image(EvaluatedImageLayer {
+            layer_id: "l$i", media_id: "m$i", asset_path: "assets/p$i.png", source_width: 64, source_height: 64, opacity: 1.0
+            transform: Transform2D { x: 32.0, y: 32.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 }
+        }))
+    }
+    EvaluatedFrame {
+        time: 0, composition_id: "c", page_id: .None, canvas_width: 64, canvas_height: 64, output_width: 64, output_height: 64
+        background: ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8), layers
+    }
+}
+
+test "pictures that are no longer drawn make room, the longest unused first" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("image_cache")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        for i in 0u64..12 { picture_file(dir, i)? }
+        let gpu = OffscreenGpu.new()?
+        let r = SceneRenderer.new()
+        let _ = r.ensure_device(gpu.device_key(), gpu.device())
+        r.gpu.image_budget = 4 * ONE
+        for i in 0u64..12 {
+            let got = gpu.render_frame_rgba(mut r, dir, frame_of([i]))?
+            assert got.pixels[0] == (i * 20).to_u8()
+            assert r.cached_image_bytes() <= 4 * ONE && r.cached_image_count() <= 4
+        }
+        for i in 0u64..12 { assert r.has_image(dir, "m$i", "assets/p$i.png") == (i >= 8) }
+        // Drawn again, 8 is the last that goes. One that made room is read anew.
+        let _ = gpu.render_frame_rgba(mut r, dir, frame_of([8]))?
+        let _ = gpu.render_frame_rgba(mut r, dir, frame_of([0]))?
+        let _ = gpu.render_frame_rgba(mut r, dir, frame_of([1]))?
+        assert r.has_image(dir, "m8", "assets/p8.png") && !r.has_image(dir, "m9", "assets/p9.png") && !r.has_image(dir, "m10", "assets/p10.png")
+
+        // What a frame draws, and what is held, stays beyond the budget, and goes after that.
+        let all = frame_of([2, 3, 4, 5, 6, 7])
+        for _ in 0..3 { let _ = gpu.render_frame_rgba(mut r, dir, all)? }
+        for i in 2u64..8 { assert r.has_image(dir, "m$i", "assets/p$i.png") }
+        let held: Set<str> = Set.new()
+        let _ = held.insert("m2")
+        r.hold_images(held)
+        for i in 8u64..12 { let _ = gpu.render_frame_rgba(mut r, dir, frame_of([i]))? }
+        assert r.has_image(dir, "m2", "assets/p2.png") && r.cached_image_bytes() <= 4 * ONE
+        r.hold_images(Set.new())
+        for i in 3u64..8 { let _ = gpu.render_frame_rgba(mut r, dir, frame_of([i]))? }
+        assert !r.has_image(dir, "m2", "assets/p2.png")
+        r.release_gpu()
+        gpu.close()
+    }
+}
+
+test "an export reads a picture again that made room, and stops when its file changed meanwhile" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("image_cache_export")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        for i in 0u64..6 { picture_file(dir, i)? }
+        let gpu = OffscreenGpu.new()?
+        let r = SceneRenderer.for_export()
+        let _ = r.ensure_device(gpu.device_key(), gpu.device())
+        r.gpu.image_budget = 2 * ONE
+        for i in [0u64, 1, 2, 3, 4, 5, 0] {
+            assert gpu.render_frame_rgba(mut r, dir, frame_of([i]))?.pixels[0] == (i * 20).to_u8()
+            assert r.cached_image_bytes() <= 2 * ONE
+        }
+        assert !r.has_image(dir, "m1", "assets/p1.png") && r.has_image(dir, "m0", "assets/p0.png")
+        let other = make_solid_png_bytes(48u32, 32u32, [40u8, 200u8, 40u8, 255u8])?
+        for i in [0u64, 1] { std.sys.Fs.write_atomic(std.path.join(dir, "assets/p$i.png"), other.view_of())? }
+        // The one that is still here stays as it was.
+        assert gpu.render_frame_rgba(mut r, dir, frame_of([0]))?.pixels[0] == 0
+        assert (try gpu.render_frame_rgba(mut r, dir, frame_of([1]))) is .Err(.InvalidField { .. })
+        r.release_gpu()
+        gpu.close()
+    }
+}
+
+test "a picture that is on the GPU is not uploaded twice, and one with too few pixels not at all" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("image_parts")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        picture_file(dir, 5)?
+        let gpu = OffscreenGpu.new()?
+        let r = SceneRenderer.new()
+        let _ = r.ensure_device(gpu.device_key(), gpu.device())
+        let up = ImageUpload { read: read_project_image(dir, "m5", "assets/p5.png")? }
+        assert !r.upload_image_part(gpu.queue(), mut up, ONE / 2)? && !r.has_image(dir, "m5", "assets/p5.png")
+        assert r.upload_image_part(gpu.queue(), mut up, ONE / 2)? && r.has_image(dir, "m5", "assets/p5.png")
+        let there = r.image_texture_handle("m5")
+        assert r.upload_image_part(gpu.queue(), mut up, ONE)? && up.texture == 0
+        assert there is .Some(_) && r.image_texture_handle("m5") == there
+        assert gpu.render_frame_rgba(mut r, dir, frame_of([5]))?.pixels[0] == 100
+
+        let short = ImageUpload { read: read_project_image(dir, "short", "assets/p5.png")? }
+        let _ = try short.read.image.pixels.pop()
+        assert (try r.upload_image_part(gpu.queue(), mut short, ONE)) is .Err(.InvalidBufferLength { .. })
+        assert short.texture == 0 && r.image_texture_handle("short") is .None
+        r.release_gpu()
+        gpu.close()
+    }
+}

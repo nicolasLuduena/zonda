@@ -1,0 +1,414 @@
+/// Photos on video tracks: drawn as `render-frame` draws them, never given to a decoder, and ready in time.
+namespace player
+
+/// Three seconds: a video, a photo, a video and a photo without gaps on one track, and on the second a photo
+/// and a video that take over from the first: photo to photo, photo to video and video to photo.
+fn photo_show(dir: str, shaders: [str; 3]) -> zonda.doc.Project needs { std.sys.Fs } fails { zonda.doc.DocError, zonda.time.TimeError, std.sys.IoError } {
+    let p = zonda.doc.Project.new("Photos", "2026-12-24T10:00:00Z")?
+    add_media(mut p, dir, "quads", "v1_bt709_quads.mp4", .Video, 128, 96)?
+    add_media(mut p, dir, "av", "p5_av_sample.mp4", .Video, 64, 64)?
+    add_media(mut p, dir, "photo", "a2_sample_quad.png", .Image, 32, 32)?
+    add_media(mut p, dir, "badge", "image_quad.jpg", .Image, 16, 6)?
+    let first = clip("p1", "photo", 500, 700, 0, 1, 1)?
+    first.transform = zonda.doc.Transform2D { x: 160.0f32, y: 90.0f32, scale_x: 2.5f32, scale_y: 2.5f32, rotation_deg: 0.0f32 }
+    let last = clip("p3", "photo", 2300, 700, 0, 1, 1)?
+    last.transform = zonda.doc.Transform2D { x: 100.0f32, y: 60.0f32, scale_x: 1.5f32, scale_y: 2.0f32, rotation_deg: 20.0f32 }
+    last.opacity = 0.6f32
+    let over = clip("p2", "badge", 1000, 400, 0, 1, 1)?
+    over.transform = zonda.doc.Transform2D { x: 160.0f32, y: 90.0f32, scale_x: 12.0f32, scale_y: 20.0f32, rotation_deg: 0.0f32 }
+    add_timed(mut p, "show", 320, 180, 3000, [
+        track("a", .Video, [clip("q1", "quads", 0, 500, 0, 1, 1)?, first, clip("q2", "quads", 1200, 700, 100, 1, 1)?, last])
+        track("b", .Video, [over, clip("v1", "av", 1700, 800, 0, 1, 1)?])
+    ])?
+    let fx = zonda.doc.AppliedShaderEffectsExt.default()
+    for e in zonda.data.builtin_effects() {
+        if e.version != "current" { continue }
+        fx.shaders.insert(e.id.clone(), zonda.doc.ShaderAsset {
+            id: e.id.clone(), name: e.id.clone(), kind: if e.kind == "filter" { .Filter } else { .Transition }
+            source: .Inline { wgsl: e.wgsl.clone() }, sha256: .None, params: []
+        })
+    }
+    let joins: Vec<zonda.doc.ClipTransitionBinding> = []
+    for (id, from_track, from, to_track, to, shader) in [("one", "a", "p1", "b", "p2", shaders[0].clone()), ("two", "b", "p2", "a", "q2", shaders[1].clone()), ("three", "b", "v1", "a", "p3", shaders[2].clone())] {
+        joins.push(zonda.doc.ClipTransitionBinding {
+            id: id.clone(), from_track_id: from_track.clone(), from_clip_id: from.clone(), to_track_id: to_track.clone(), to_clip_id: to.clone(), shader_id: shader.clone(), enabled: true, params: Map.new()
+        })
+    }
+    fx.transitions.insert("show", joins)
+    zonda.doc.write_shader_effects_ext(mut p, fx)?
+    p.validate()?
+    p
+}
+
+/// Does the worker's part, up to `most` photos.
+fn help(mut f: Film, jobs: std.sync.Channel<PhotoJob>, photos: std.sync.Channel<Photo>, most: u64) -> u64 needs { std.sys.Fs } {
+    f.trade_photos(jobs, photos)
+    let n: u64 = 0
+    while n < most && jobs.try_recv() is .Ok(job) {
+        if PhotoJob.work(move job) is .Some(photo) { let _ = photos.try_send(photo); n += 1 }
+    }
+    f.trade_photos(jobs, photos)
+    n
+}
+
+test "a photo on a video track and its transitions look as in render-frame, at every frame and at every edge" {
+    provide {
+        Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live
+    } {
+        // Each of the three pairs by a crossfade and by a wipe.
+        for shaders in [["crossfade", "wipe-horizontal", "wipe-horizontal"], ["wipe-horizontal", "crossfade", "crossfade"]] {
+            let td = std.r#test.TempDir.with_prefix("film_photos")?
+            defer std.r#test.TempDir.close_quiet(move td)
+            let dir = td.path().clone()
+            let p = photo_show(dir, shaders)?
+            let sh = window()
+            let reference = Reference.open(dir, p)?
+            let view = FilmView.whole(320, 180)
+            let f = Film.open(p, dir, "show", SLOT, .Off, true)?
+            assert f.clips.len() == 3 && f.stills.len() == 3 && f.sounds.len() == 3
+            assert f.pump(p, view, mut sh, START, HZ120)
+            f.play()
+            for i in 0u64..400 {
+                f.pump(p, view, mut sh, START + i * HZ120, HZ120)
+                assert f.fault() is .None
+                let want = reference.at(dir, p, "show", f.position(), view)?
+                let delta = render.compare_rgba_images(on_screen(mut f, sh)?, want)?.max_channel_delta
+                if delta > 0 { std.sys.Stdio.eprintln("at ${f.position()}: $delta"); assert false }
+            }
+            f.close(mut sh)
+
+            // As in a window, with a worker: gone to the first and last tick of every clip and transition.
+            let jobs = std.sync.Channel.new<PhotoJob>(0)
+            defer { std.sync.Channel.release(move jobs) }
+            let photos = std.sync.Channel.new<Photo>(0)
+            defer { std.sync.Channel.release(move photos) }
+            let w = Film.open(p, dir, "show", SLOT, .Off, false)?
+            for edge in [0i64, 500, 1000, 1200, 1400, 1700, 1900, 2300, 2500, 3000] {
+                for off in [-1i64, 0] {
+                    let at = zonda.time.Ticks.new(std.num.max(ms(edge).value + off, 0))
+                    w.seek(at)
+                    for _ in 0..600 {
+                        help(mut w, jobs, photos, 1)
+                        std.sys.Clock.sleep(std.time.millis(1))
+                        w.pump(p, view, mut sh, ui.WindowHost.now_ns(), HZ120)
+                        if w.is_settled() { break }
+                    }
+                    assert w.is_settled() && w.position() == at && w.fault() is .None
+                    // At the end the film shows the last moment before it.
+                    let want = reference.at(dir, p, "show", seen_at(at, w.duration()), view)?
+                    let delta = render.compare_rgba_images(on_screen(mut w, sh)?, want)?.max_channel_delta
+                    if delta > 0 { std.sys.Stdio.eprintln("gone to $at: $delta"); assert false }
+                }
+            }
+            w.close(mut sh)
+            reference.close()
+            sh.close()
+        }
+    }
+}
+
+test "a photo is on the GPU before it comes on, some rows a refresh, and is held back until it is" {
+    provide {
+        Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live
+    } {
+        let td = std.r#test.TempDir.with_prefix("film_ahead")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let p = zonda.doc.Project.new("Ahead", "2026-12-24T10:00:00Z")?
+        add_media(mut p, dir, "quads", "v1_bt709_quads.mp4", .Video, 128, 96)?
+        // 9 MB of pixels: three refreshes.
+        let pixels: Vec<u8> = Vec.filled(1500 * 1500 * 4, 200u8)
+        std.sys.Fs.write(std.path.join(dir, "assets/large.png"), render.encode_png_bytes(render.RgbaImageBuffer.new(1500, 1500, move pixels)?)?)?
+        let media = (p.media.lookup("quads") ?? { assert false; return }).clone()
+        for id in ["large", "gone"] {
+            media.id = id.clone()
+            media.kind = .Image
+            media.asset_path = "assets/$id.png"
+            media.width = 1500
+            media.height = 1500
+            p.media.insert(id.clone(), media.clone())
+        }
+        add_timed(mut p, "c", 128, 96, 9000, [track("v", .Video, [clip("q", "quads", 0, 500, 0, 1, 1)?, clip("p", "large", 1000, 500, 0, 1, 1)?, clip("late", "large", 4000, 500, 0, 1, 1)?, clip("x", "gone", 6000, 500, 0, 1, 1)?])])?
+        let sh = window()
+        let view = FilmView.whole(128, 96)
+        let jobs = std.sync.Channel.new<PhotoJob>(0)
+        defer { std.sync.Channel.release(move jobs) }
+        let photos = std.sync.Channel.new<Photo>(0)
+        defer { std.sync.Channel.release(move photos) }
+        let f = Film.open(p, dir, "c", SLOT, .Off, false)?
+        f.trade_photos(jobs, photos)
+        for _ in 0..200 { std.sys.Clock.sleep(std.time.millis(1)); f.pump(p, view, mut sh, ui.WindowHost.now_ns(), HZ120); if f.is_settled() { break } }
+        // The first frame is there, the photo not yet: something is still to do.
+        assert f.is_settled() && f.is_busy() && !f.renderer.has_image(dir, "large", "assets/large.png")
+        assert help(mut f, jobs, photos, 9) == 1
+        for left in [2u64, 1, 0] {
+            f.pump(p, view, mut sh, ui.WindowHost.now_ns(), HZ120)
+            assert f.renderer.has_image(dir, "large", "assets/large.png") == (left == 0)
+        }
+        assert !f.is_busy() && help(mut f, jobs, photos, 9) == 0
+
+        // Gone to one that can't be read: the old frame stays until that is known, then the film says why.
+        f.seek(ms(6200))
+        f.pump(p, view, mut sh, ui.WindowHost.now_ns(), HZ120)
+        assert !f.is_settled() && f.fault() is .None
+        assert help(mut f, jobs, photos, 9) == 1
+        f.pump(p, view, mut sh, ui.WindowHost.now_ns(), HZ120)
+        assert f.is_settled() && f.fault() is .Some(_) && !f.is_busy()
+        f.close(mut sh)
+        sh.close()
+    }
+}
+
+test "a film that ends with a photo stops on it, and shows it where it is pulled to" {
+    provide {
+        Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio
+    } {
+        let td = std.r#test.TempDir.with_prefix("film_photo_end")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let p = photo_show(dir, ["crossfade", "crossfade", "crossfade"])?
+        let sh = window()
+        let reference = Reference.open(dir, p)?
+        let view = FilmView.whole(320, 180)
+        let f = Film.open(p, dir, "show", SLOT, .Off, true)?
+        f.set_looping(false)
+        f.seek(ms(2900))
+        f.pump(p, view, mut sh, START, HZ120)
+        f.play()
+        for i in 0u64..30 { f.pump(p, view, mut sh, START + i * HZ120, HZ120) }
+        assert !f.is_playing() && f.is_settled() && !f.is_busy() && f.position() == ms(3000) && f.fault() is .None
+        let last = reference.at(dir, p, "show", seen_at(ms(3000), f.duration()), view)?
+        assert render.compare_rgba_images(on_screen(mut f, sh)?, last)?.max_channel_delta == 0
+
+        let to = zonda.doc.Transform2D { x: 220.0f32, y: 110.0f32, scale_x: 2.0f32, scale_y: 2.0f32, rotation_deg: 0.0f32 }
+        f.lay(.Some(LaidClip { track: "a", clip: "p3", transform: to }))
+        assert f.is_busy() && f.pump(p, view, mut sh, START + 31 * HZ120, HZ120)
+        let q = p.clone()
+        if q.compositions.lookup("show") is .Some(c) && c.body is .Timed { timeline } {
+            for track in mut timeline.tracks { for one in mut track.clips { if one.id == "p3" { one.transform = to } } }
+            c.body = .Timed { timeline }
+            q.compositions.insert("show", c)
+        }
+        let pulled = reference.at(dir, q, "show", seen_at(ms(3000), f.duration()), view)?
+        assert render.compare_rgba_images(pulled, last)?.max_channel_delta > 0
+        assert render.compare_rgba_images(on_screen(mut f, sh)?, pulled)?.max_channel_delta == 0
+        f.lay(.None)
+        f.pump(p, view, mut sh, START + 32 * HZ120, HZ120)
+        assert render.compare_rgba_images(on_screen(mut f, sh)?, last)?.max_channel_delta == 0
+        f.close(mut sh)
+        reference.close()
+        sh.close()
+    }
+}
+
+/// `count` photos of one size, one after the other for `each` ms, and nothing else.
+fn slides(dir: str, count: u64, side: u32, each: i64) -> zonda.doc.Project needs { std.sys.Fs } fails { zonda.doc.DocError, zonda.time.TimeError, std.sys.IoError, render.RenderError } {
+    let p = zonda.doc.Project.new("Slides", "2026-12-26T10:00:00Z")?
+    std.sys.Fs.make_dir_all(std.path.join(dir, "assets"))?
+    let clips: Vec<zonda.doc.Clip> = []
+    for i in 0u64..count {
+        let pixels: Vec<u8> = []
+        for _ in 0u64..side.to_u64() * side.to_u64() { pixels.push((40 + i * 15).to_u8()); pixels.push(90u8); pixels.push((240 - i * 15).to_u8()); pixels.push(255u8) }
+        let bytes = render.encode_png_bytes(render.RgbaImageBuffer.new(side, side, move pixels)?)?
+        std.sys.Fs.write(std.path.join(dir, "assets/s$i.png"), bytes)?
+        p.media.insert("s$i", zonda.doc.SmartMedia {
+            id: "s$i", kind: .Image, storage: .CopiedAsset, asset_path: "assets/s$i.png"
+            sha256: zonda.doc.sha256_bytes(bytes.view_of()), size_bytes: bytes.len(), width: side, height: side, duration: .None
+        })
+        clips.push(clip("c$i", "s$i", i.to_i64() * each, each, 0, 1, 1)?)
+    }
+    add_timed(mut p, "slides", 128, 96, count.to_i64() * each, [track("v", .Video, clips)])?
+    p.validate()?
+    p
+}
+
+test "a film of photos alone plays as in render-frame, with a worker and without" {
+    provide {
+        Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live
+    } {
+        let td = std.r#test.TempDir.with_prefix("film_slides")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let p = slides(dir, 3, 80, 100)?
+        let sh = window()
+        let reference = Reference.open(dir, p)?
+        let view = FilmView.whole(128, 96)
+        let jobs = std.sync.Channel.new<PhotoJob>(0)
+        defer { std.sync.Channel.release(move jobs) }
+        let photos = std.sync.Channel.new<Photo>(0)
+        defer { std.sync.Channel.release(move photos) }
+        for exact in [true, false] {
+            let f = Film.open(p, dir, "slides", SLOT, .Off, exact)?
+            assert f.clips.is_empty() && f.sounds.is_empty() && f.stills.len() == 3
+            f.set_looping(false)
+            f.expect_photos()
+            for _ in 0..600 {
+                if !exact { help(mut f, jobs, photos, 1); std.sys.Clock.sleep(std.time.millis(1)) }
+                f.pump(p, view, mut sh, if exact { START } else { ui.WindowHost.now_ns() }, HZ120)
+                if f.is_settled() { break }
+            }
+            assert f.is_settled() && f.position() == zonda.time.ZERO
+            f.play()
+            let seen: Set<i64> = Set.new()
+            let from = START
+            for i in 0u64..4000 {
+                if !exact { help(mut f, jobs, photos, 1); std.sys.Clock.sleep(std.time.millis(1)) }
+                f.pump(p, view, mut sh, if exact { from + i * HZ120 } else { ui.WindowHost.now_ns() }, HZ120)
+                assert f.fault() is .None
+                let at = seen_at(f.position(), f.duration())
+                let _ = seen.insert(at.value / ms(100).value)
+                let want = reference.at(dir, p, "slides", at, view)?
+                assert render.compare_rgba_images(on_screen(mut f, sh)?, want)?.max_channel_delta == 0
+                if !f.is_playing() && f.is_settled() { break }
+            }
+            assert !f.is_playing() && f.position() == ms(300) && seen.len() == 3
+            f.close(mut sh)
+        }
+        reference.close()
+        sh.close()
+    }
+}
+
+test "a long film of photos keeps only some on the GPU, and those of its next moments" {
+    provide {
+        Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live
+    } {
+        let td = std.r#test.TempDir.with_prefix("film_bounded")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        // 64 KB each on the GPU, with room for six. All that come on within two seconds are kept: four, and the one that is on.
+        let p = slides(dir, 12, 128, 500)?
+        let sh = window()
+        let view = FilmView.whole(128, 96)
+        let jobs = std.sync.Channel.new<PhotoJob>(0)
+        defer { std.sync.Channel.release(move jobs) }
+        let photos = std.sync.Channel.new<Photo>(0)
+        defer { std.sync.Channel.release(move photos) }
+        let f = Film.open(p, dir, "slides", SLOT, .Off, false)?
+        f.expect_photos()
+        f.pump(p, view, mut sh, ui.WindowHost.now_ns(), HZ120)
+        f.renderer.gpu.image_budget = 6 * 65_536
+        for i in 0i64..12 {
+            f.seek(ms(i * 500 + 100))
+            for _ in 0..600 {
+                help(mut f, jobs, photos, 1)
+                std.sys.Clock.sleep(std.time.millis(1))
+                f.pump(p, view, mut sh, ui.WindowHost.now_ns(), HZ120)
+                assert f.renderer.cached_image_bytes() <= 6 * 65_536
+                if f.is_settled() && !f.is_busy() { break }
+            }
+            assert f.is_settled() && !f.is_busy() && f.fault() is .None
+            for near in i..i + 4 { assert f.renderer.has_image(dir, "s${near % 12}", "assets/s${near % 12}.png") }
+        }
+        assert !f.renderer.has_image(dir, "s7", "assets/s7.png")
+        f.close(mut sh)
+        sh.close()
+    }
+}
+
+test "an answer from before an edit, or to another film, counts for nothing" {
+    provide {
+        Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live
+    } {
+        let td = std.r#test.TempDir.with_prefix("film_rounds")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let one = std.path.join(dir, "one")
+        let two = std.path.join(dir, "two")
+        let p = slides(one, 1, 32, 500)?
+        let q = slides(two, 1, 64, 500)?
+        let sh = window()
+        let view = FilmView.whole(128, 96)
+        let jobs = std.sync.Channel.new<PhotoJob>(0)
+        defer { std.sync.Channel.release(move jobs) }
+        let photos = std.sync.Channel.new<Photo>(0)
+        defer { std.sync.Channel.release(move photos) }
+        let f = Film.open(p, one, "slides", SLOT, .Off, false)?
+        f.expect_photos()
+        // Its first frame waits for the worker, not only the ones after it.
+        assert !f.pump(p, view, mut sh, ui.WindowHost.now_ns(), HZ120) && !f.is_settled() && f.photos.asked.len() == 1
+        f.trade_photos(jobs, photos)
+        let .Ok(old) = jobs.try_recv() else { assert false; return }
+        let _ = photos.try_send(Photo { round: f.photos.round, media: "s0", file: "assets/s0.png", image: .None })
+        f.edit(p)?
+        f.trade_photos(jobs, photos)
+        assert f.photos.refused.is_empty() && f.photos.read.is_empty()
+        f.pump(p, view, mut sh, ui.WindowHost.now_ns(), HZ120)
+        assert f.photos.asked.len() == 1
+        f.close(mut sh)
+
+        // The other project has a photo with the same id and file.
+        let g = Film.open(q, two, "slides", SLOT, .Off, false)?
+        g.expect_photos()
+        g.pump(q, view, mut sh, ui.WindowHost.now_ns(), HZ120)
+        if PhotoJob.work(move old) is .Some(photo) { let _ = photos.try_send(photo) } else { assert false }
+        g.trade_photos(jobs, photos)
+        assert g.photos.asked.len() == 1 && g.photos.read.is_empty()
+        help(mut g, jobs, photos, 9)
+        g.pump(q, view, mut sh, ui.WindowHost.now_ns(), HZ120)
+        assert g.is_settled() && g.fault() is .None && g.renderer.cached_image_bytes() == 64 * 64 * 4
+        g.close(mut sh)
+        sh.close()
+    }
+}
+
+test "a GPU that is lost while a photo goes to it says nothing about the photo" {
+    provide {
+        Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live
+    } {
+        let td = std.r#test.TempDir.with_prefix("film_photo_lost")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let p = slides(dir, 1, 64, 500)?
+        let sh = window()
+        let view = FilmView.whole(128, 96)
+        let jobs = std.sync.Channel.new<PhotoJob>(0)
+        defer { std.sync.Channel.release(move jobs) }
+        let photos = std.sync.Channel.new<Photo>(0)
+        defer { std.sync.Channel.release(move photos) }
+        let f = Film.open(p, dir, "slides", SLOT, .Off, false)?
+        f.expect_photos()
+        f.pump(p, view, mut sh, ui.WindowHost.now_ns(), HZ120)
+        help(mut f, jobs, photos, 9)
+        let _ = f.photos.refused.insert("another\nassets/another.png")
+        let .Some(gpu) = f.gpu else { assert false; return }
+        assert f.photos.read.len() == 1
+        render.Wgpu.destroy_device(gpu.device)
+        f.fill_photos(0)
+        assert f.gpu is .None && f.photos.refused.is_empty() && f.photos.read.is_empty()
+        f.close(mut sh)
+        sh.close()
+    }
+}
+
+test "the worker leaves what is no longer wanted, and ends with work left" {
+    provide { std.sys.SystemFs, std.sys.FsSys, std.tasks.PoolTasks } {
+        let jobs = std.sync.Channel.new<PhotoJob>(0)
+        defer { std.sync.Channel.release(move jobs) }
+        let photos = std.sync.Channel.new<Photo>(0)
+        defer { std.sync.Channel.release(move photos) }
+        for round in [1u64, 1, 2] { let _ = jobs.try_send(.Read { round, project_dir: "/nowhere", media: "m$round", file: "assets/x.png" }) }
+        scope {
+            let worker = fork { read_photos(jobs, photos) }
+            let first = try photos.recv()
+            assert first is .Ok(photo) && photo.round == 2 && photo.image is .None
+            stop_photo_jobs(jobs)
+            std.tasks.Task.join_ok(move worker)
+        }
+        assert photos.try_recv() is .Err(_)
+        // Closed with work in it: nothing of that is done.
+        let late = std.sync.Channel.new<PhotoJob>(0)
+        defer { std.sync.Channel.release(move late) }
+        let _ = late.try_send(.Read { round: 3, project_dir: "/nowhere", media: "m", file: "assets/x.png" })
+        std.sync.Channel.close(late)
+        read_photos(late, photos)
+        assert photos.try_recv() is .Err(_)
+    }
+}

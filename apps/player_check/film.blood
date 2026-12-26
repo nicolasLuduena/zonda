@@ -2,8 +2,18 @@
 /// same lines as the player, so that `tools/measure` can judge both.
 namespace player_check
 
+fn is_photo(path: str) -> bool { path.ends_with(".jpg") || path.ends_with(".png") }
+
+/// The folder that holds `assets/` with the first photo, which a project has to be in. Videos can lie anywhere.
+fn folder_of(spans: Vec<player.Span>) -> str {
+    for s in spans {
+        if is_photo(s.path) && (try s.path.find("/assets/")) is .Ok(at) { return "${s.path[..at]}" }
+    }
+    "/"
+}
+
 /// The clips on `layers` tracks. The lowest fills the frame, the others lie on it at half its size, half
-/// seen through. Each has its sound.
+/// seen through. Each has its sound, but for photos: files that end in .jpg or .png.
 fn as_project(spans: Vec<player.Span>, duration: zonda.time.Ticks, layers: u64) -> zonda.doc.Project fails { zonda.doc.DocError, zonda.time.TimeError } {
     let p = zonda.doc.Project.new("Spans", "2026-12-15T00:00:00Z")?
     let tracks: Vec<zonda.doc.Track> = []
@@ -20,8 +30,10 @@ fn as_project(spans: Vec<player.Span>, duration: zonda.time.Ticks, layers: u64) 
         tracks.push(zonda.doc.Track { id: "track-$n", name: "track", kind: .Video, visible: true, clips })
     }
     for i in 0..spans.len() {
+        let photo = is_photo(spans[i].path)
         p.media.insert("media-$i", zonda.doc.SmartMedia {
-            id: "media-$i", kind: .Video, storage: .PathReference, asset_path: spans[i].path.clone(), sha256: zonda.doc.sha256_bytes("")
+            id: "media-$i", kind: if photo { .Image } else { .Video }, storage: if photo { .CopiedAsset } else { .PathReference }
+            asset_path: if photo { "assets/${std.path.file_name(spans[i].path) ?? ""}" } else { spans[i].path.clone() }, sha256: zonda.doc.sha256_bytes("")
             size_bytes: 1, width: 1920, height: 1080, duration: .None
         })
     }
@@ -34,8 +46,27 @@ fn as_project(spans: Vec<player.Span>, duration: zonda.time.Ticks, layers: u64) 
     p
 }
 
-/// As `show`, for a film.
+/// As `show`, for a film, with a worker that reads its photos.
 fn show_film(o: Options, timeline: Timeline, sound: player.Sound, steps: Vec<Step>) -> u8
+    needs {
+        ui.WindowHost, player.Media, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks
+        ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } fails { zonda.doc.DocError, zonda.time.TimeError } {
+    let jobs = std.sync.Channel.new<player.PhotoJob>(0)
+    defer { std.sync.Channel.release(move jobs) }
+    let photos = std.sync.Channel.new<player.Photo>(0)
+    defer { std.sync.Channel.release(move photos) }
+    let code: Option<u8> = .None
+    scope {
+        let reader = fork { player.read_photos(jobs, photos) }
+        code = try run_film(o, timeline, sound, steps, jobs, photos)
+        std.sync.Channel.close(jobs)
+        std.tasks.Task.join_ok(move reader)
+    }
+    code ?? { fail .InvalidField { field: "spans", reason: "they make no film" } }
+}
+
+fn run_film(o: Options, timeline: Timeline, sound: player.Sound, steps: Vec<Step>, jobs: std.sync.Channel<player.PhotoJob>, photos: std.sync.Channel<player.Photo>) -> u8
     needs {
         ui.WindowHost, player.Media, std.sys.Stdio, std.sys.Fs, std.sys.Clock
         ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
@@ -44,7 +75,7 @@ fn show_film(o: Options, timeline: Timeline, sound: player.Sound, steps: Vec<Ste
     let sh = ui.Window.open(W, H, "player_check", ui.tokens.Theme.Dark, if o.offscreen { ui.SurfaceMode.Headless { scale: .Scale1x } } else { ui.SurfaceMode.Standard {} })
     if !sh.is_open() { std.sys.Stdio.eprintln("player_check: no window"); return 1 }
     defer sh.close()
-    let f = player.Film.open(project, "/", "film", SLOT, sound, false)?
+    let f = player.Film.open(project, folder_of(timeline.spans), "film", SLOT, sound, false)?
     defer f.close(mut sh)
     f.play()
     let app = App { length: timeline.duration.value }
@@ -90,6 +121,7 @@ fn show_film(o: Options, timeline: Timeline, sound: player.Sound, steps: Vec<Ste
         w.input(mut app, ui.Input.Tick { now_ns: t0 })
         let before = f.base
         let uploads = f.stats().uploads
+        f.trade_photos(jobs, photos)
         let drew = f.pump(project, player.FilmView.whole(W.to_u32(), (W * 9.0 / 16.0).to_u32()), mut sh, t0 + (if o.offscreen { 0 } else { REFRESH_NS * 2 }), REFRESH_NS)
         if f.fault() is .Some(why) { std.sys.Stdio.eprintln("player_check: $why"); return 1 }
         if o.log && drew && (!any || f.base != logged) {
@@ -111,7 +143,10 @@ fn show_film(o: Options, timeline: Timeline, sound: player.Sound, steps: Vec<Ste
         let t1 = ui.WindowHost.now_ns()
         let gpu_us = sh.present(mut w, kind, app.playing)
         if gpu_us == 0 || o.bench == 0 || f.started_ns is .None { continue }
-        let cut = if before is .Some(a) && f.base is .Some(b) { a.0 != b.0 } else { false }
+        // Also from a video to a photo or a gap, and back.
+        let was: Option<u64> = if before is .Some(a) { .Some(a.0) } else { .None }
+        let now: Option<u64> = if f.base is .Some(b) { .Some(b.0) } else { .None }
+        let cut = was != now
         // The film draws and uploads in one go: that is what counts as "upload" here.
         bench.frame(if o.offscreen { t0 } else { ui.WindowHost.now_ns() }, (t1 - t0) + gpu_us * 1000, if f.stats().uploads > uploads { t_drawn - t0 } else { 0 }, f.at, cut, f.stats().late)
         if bench.frames == WARMUP + o.bench { bench.report(f.stats().late, f.has_sound()); break }

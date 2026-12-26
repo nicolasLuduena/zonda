@@ -352,6 +352,12 @@ static void *lane_main(void *arg) {
 uint64_t player_lanes(void) { return LANES; }
 uint64_t player_film_lanes(void) { return MAX_LANES; }
 
+// Another number at every call, higher than all before it.
+uint64_t player_film_round(void) {
+    static _Atomic uint64_t last;
+    return ++last;
+}
+
 static void start(uint64_t i, const uint8_t *path, uint64_t len, int64_t from, int64_t until, bool film) {
     if (i >= MAX_LANES) return;
     Lane *l = &lanes[i];
