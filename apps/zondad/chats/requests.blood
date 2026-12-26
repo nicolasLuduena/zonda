@@ -134,7 +134,10 @@ fn open_chat_project(path: str) -> (str, zonda.doc.Project) needs { std.sys.Fs }
 
 /// The chat a request names, in the project it names.
 fn named_chat(body: [u8]) -> (str, str) needs { std.sys.Fs } fails { EditError } {
-    let asked = read_chat_body(body, ["project_dir", "thread_id"], [])?
+    chat_named_in(read_chat_body(body, ["project_dir", "thread_id"], [])?)?
+}
+
+fn chat_named_in(asked: std.json.Value) -> (str, str) needs { std.sys.Fs } fails { EditError } {
     let thread = text_of(asked, "thread_id")?
     let (project, _) = open_chat_project(text_of(asked, "project_dir")?)?
     let _ = try { zonda.chats.validate_thread_id(thread)? } catch { e => fail EditError.Chat(e) }
@@ -451,10 +454,24 @@ fn ChatDesk.change_config(d: ChatDesk, who: u64, body: [u8], settings: ChatSetti
 // ---- Closing ----
 
 fn ChatDesk.close(d: ChatDesk, body: [u8]) -> Reply needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { EditError } {
-    let (project, thread) = named_chat(body)?
+    let asked = read_chat_body(body, ["project_dir", "thread_id"], ["discard_empty"])?
+    let (project, thread) = chat_named_in(asked)?
     let closed = d.close_chat(project, thread)
+    if asked.get_view("discard_empty") is .Some(v) && (v.as_bool() ?? fail malformed("expected true or false for `discard_empty`")) {
+        let gone = try { d.discard_empty(project, thread)? } catch { e => fail EditError.Chat(e) }
+        if gone { closed = true }
+    }
     if !closed { let _ = try { zonda.chats.ChatStore.new(project)?.load_thread(thread)? } catch { e => fail EditError.Chat(e) } }
     Reply { status: 200, body: "{\"project_dir\":${quoted(project)},\"thread_id\":${quoted(thread)},\"closed\":${closed}}" }
+}
+
+/// Removes the chat's file unless anything was ever said in it. Answers whether it did.
+fn ChatDesk.discard_empty(d: ChatDesk, project: str, thread: str) -> bool needs { std.sys.Clock, std.sys.Fs } fails { zonda.acp.AcpError } {
+    d.hold_file(project, thread)
+    defer { d.let_go(project, thread) }
+    let store = zonda.chats.ChatStore.new(project)?
+    if !store.load_thread(thread)?.turns.is_empty() { return false }
+    store.delete_thread(thread)?
 }
 
 /// Ends the chat's turn, saves it and stops its agent. Answers `false` when the chat has none of
