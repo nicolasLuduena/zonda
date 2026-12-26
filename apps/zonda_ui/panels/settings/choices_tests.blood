@@ -29,7 +29,7 @@ priv fn options_said(id: str, reason: str = "null") -> str {
 
 fn answer_with_choices(mut app: zonda_ui.Shell, list: str, reason: str = "null") {
     app.tell(.Some(.Settings), .Answer { tag: app.panels.settings.services.list_tag(), result: .Ok(list.clone()) })
-    for id in ["elevenlabs", "openai", "local_whisper"] { app.tell(.Some(.Settings), .Answer { tag: "$TAG_OPTIONS$id", result: .Ok(options_said(id, reason)) }) }
+    for id in ["elevenlabs", "openai", "local_whisper"] { app.tell(.Some(.Settings), .Answer { tag: app.panels.settings.services.options_tag(id), result: .Ok(options_said(id, reason)) }) }
 }
 
 priv fn Bench.choices(tag: str = "en", w: f32 = 1440.0, h: f32 = 900.0) -> Bench fails { zonda.i18n.Error, zonda.doc.DocError } {
@@ -143,7 +143,7 @@ priv fn sample_said(option_id: str) -> str { "{\"service_id\":\"elevenlabs\",\"o
 
 test "a sample is asked for by the name of its voice, and stops with all that can end it" {
     let b = Bench.choices()?
-    for how in ["again", "other", "section", "search", "close", "disconnect", "daemon"] {
+    for how in ["again", "other", "section", "search", "close", "disconnect", "setup", "daemon"] {
         for plays in [false, true] {
             b = Bench.choices()?
             b.press("btn-service-sample-elevenlabs")?
@@ -164,6 +164,7 @@ test "a sample is asked for by the name of its voice, and stops with all that ca
                 "search" => { b.key("f", CTRL)?; b.write("theme")? }
                 "close" => b.key("Escape")?
                 "disconnect" => b.press("btn-service-disconnect-elevenlabs")?
+                "setup" => b.press("btn-service-edit-elevenlabs")?
                 _ => { b.s.app.take_in(.Disconnected { reason: "gone" }); b.rest() }
             }
             assert !b.s.app.panels.settings.has_sample() && !b.s.app.panels.settings.services.samples("elevenlabs", "v-1")
@@ -246,5 +247,60 @@ test "voices and models fit in both sizes of the window and in both languages" {
                 if name.starts_with("service-") || name.starts_with("btn-service") { assert e.rect[0] >= place[0] - 0.5 && e.rect[0] + e.rect[2] <= place[0] + place[2] + 0.5 }
             }
         }
+    }
+}
+
+test "what a service had to choose goes with it, and an answer from before is not taken for the new one's" {
+    let b = Bench.choices()?
+    // Asked for with the old key, and not answered yet.
+    b.s.app.tell(.Some(.Settings), .Answer { tag: b.s.app.panels.settings.services.list_tag(), result: .Ok(chosen_services()) })
+    b.s.app.settle()
+    let old = b.s.app.panels.settings.services.options_tag("elevenlabs")
+    assert b.reads().any(|one| one.0 == old)
+    b.press("btn-service-disconnect-elevenlabs")?
+    b.hear("${TAG_DISCONNECT}elevenlabs", .Ok("{\"services\":${some_services()}}"))
+    assert b.s.app.panels.settings.services.choosables("elevenlabs", "voice") is .None
+    b.hear(old, .Ok(options_said("elevenlabs")))
+    assert b.s.app.panels.settings.services.choosables("elevenlabs", "voice") is .None
+    b.press("btn-service-connect-elevenlabs")?
+    b.write(TEST_KEY)?
+    b.key("Enter")?
+    answer_connect(mut b.s.app, "elevenlabs", true, "null", some_services("connected", "null", true))
+    b.rest()
+    let new = b.s.app.panels.settings.services.options_tag("elevenlabs")
+    assert new != old && b.reads().any(|one| one.0 == new)
+    b.hear(old, .Ok(options_said("elevenlabs")))
+    assert b.s.app.panels.settings.services.choosables("elevenlabs", "voice") is .None
+    b.hear(new, .Ok(options_said("elevenlabs")))
+    assert b.s.app.panels.settings.services.choosables("elevenlabs", "voice") is .Some(_)
+    b.hear(old, .Ok("{\"service_id\":\"elevenlabs\",\"options\":[]}"))
+    assert b.s.app.panels.settings.services.choosables("elevenlabs", "voice") is .Some(_)
+}
+
+/// Opens the assistant's settings, where a change could not be kept, and selects a word of what is said about it.
+priv fn Bench.with_paid_words() -> Bench fails { zonda.i18n.Error, zonda.doc.DocError, probe.Refused } {
+    let b = Bench.choices()?
+    b.press("settings-section-assistant")?
+    b.press("settings-paid-switch")?
+    b.hear(b.changes()[0].0, .Err("no"))
+    let at = b.s.get(PAID_FAULT_TEXT)?.rect
+    let (x, y) = (at[0] + at[2] * 0.3, at[1] + at[3] * 0.5)
+    b.s.play("[{\"type\": \"tap\", \"x\": $x, \"y\": $y, \"hold\": 0.02}, {\"t\": 0.1, \"type\": \"tap\", \"x\": $x, \"y\": $y, \"hold\": 0.02}]")?
+    b.rest()
+    b
+}
+
+test "what is said of the switch for paid jobs can be selected, until Escape or until it is out of sight" {
+    for how in ["escape", "section", "search"] {
+        let b = Bench.with_paid_words()?
+        assert b.s.app.desk.text.selection is .Some(sel) && sel.owner == PAID_FAULT_TEXT && !sel.is_empty()
+        match how {
+            "escape" => b.key("Escape")?
+            "section" => b.press("settings-section-advanced")?
+            _ => { b.key("f", CTRL)?; b.write("theme")? }
+        }
+        b.rest()
+        assert b.s.app.desk.text.selection is .None && b.at() == .Some(if how == "section" { .Advanced } else { .Assistant })
+        if how == "escape" { b.key("Escape")?; assert b.at() is .None }
     }
 }
