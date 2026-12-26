@@ -164,13 +164,70 @@ test "the arguments of plugin tools are checked in Rust's order" {
         assert rpc(call_text("apply_caption_style", "{\"project_dir\":\"/p\",\"composition_id\":\"c\",\"track_id\":\"t\",\"preset_id\":\"x\",\"clip_ids\":\"bad\"}"), none)
             == refusal("argument `clip_ids` must be an array of strings")
         assert rpc(call_text("apply_shader_filter", "{\"project_dir\":\"/p\",\"shader_id\":\"x\"}"), none)
-            == refusal("missing required object argument `target`")
+            == refusal("missing required object argument `target`; ${SHADER_TARGET_SHAPE}")
         assert rpc(call_text("apply_shader_filter", "{\"project_dir\":\"/p\",\"shader_id\":\"x\",\"target\":3}"), none)
-            == refusal("argument `target` must be a JSON object")
+            == refusal("argument `target` must be a JSON object; ${SHADER_TARGET_SHAPE}")
         assert rpc(call_text("apply_clip_transition", "{\"project_dir\":\"/p\",\"shader_id\":\"x\",\"composition_id\":\"c\",\"from_track_id\":\"a\",\"from_clip_id\":\"b\",\"to_track_id\":\"d\",\"to_clip_id\":\"e\",\"params\":3}"), none)
-            == refusal("argument `params` must be a JSON object")
+            == refusal("argument `params` must be a JSON object; ${SHADER_PARAMS_SHAPE}")
         assert rpc(call_text("apply_platform_preset", "{\"project_dir\":\"/p\",\"composition_id\":\"c\",\"preset_id\":\"9:16\"}"), none)
             == "queued /p"
+    }
+}
+
+fn filter_call(target: str, params: str) -> str { call_text("apply_shader_filter", "{\"project_dir\":\"/p\",\"shader_id\":\"x\",\"target\":${target},\"params\":${params}}") }
+
+fn transition_call(params: str) -> str { call_text("apply_clip_transition", "{\"project_dir\":\"/p\",\"shader_id\":\"x\",\"composition_id\":\"c\",\"from_track_id\":\"a\",\"from_clip_id\":\"b\",\"to_track_id\":\"d\",\"to_clip_id\":\"e\",\"params\":${params}}") }
+
+test "a wrong shader target is refused by its field, with the kinds there are" {
+    provide { Machine } {
+        for kind in ["page_layer", "track_clip"] { assert SHADER_TARGET_SHAPE.contains("`${kind}`") }
+        for (target, problem) in [
+            ("{\"kind\":\"track_clip\",\"composition_id\":\"c\"}", "unknown field `kind`"),
+            ("{\"target_kind\":\"clip\",\"clip_id\":\"k\"}", "unknown `target_kind` `clip`"),
+            ("{\"target_kind\":\"composition\",\"composition_id\":\"c\"}", "`target_kind` `composition` is not supported, apply the filter to a layer or clip inside it"),
+            ("{\"target_kind\":\"deliverable\",\"deliverable_id\":\"d\"}", "`target_kind` `deliverable` is not supported, apply the filter to a layer or clip inside it"),
+            ("{\"target_kind\":\"track_clip\",\"composition_id\":\"c\",\"track_id\":\"t\"}", "missing field `clip_id`"),
+            ("{\"target_kind\":\"page_layer\",\"composition_id\":\"c\",\"page_id\":\"p\",\"layer_id\":\"l\",\"clip_id\":\"k\"}", "unknown field `clip_id`"),
+            ("{\"target_kind\":\"page_layer\",\"composition_id\":\"c\",\"page_id\":2,\"layer_id\":\"l\"}", "field `page_id` must be a string"),
+            ("{\"target_kind\":3}", "field `target_kind` must be a string"),
+            ("{\"target_kind\":\"page_layer\",\"target_kind\":\"page_layer\",\"composition_id\":\"c\",\"page_id\":\"p\",\"layer_id\":\"l\"}", "duplicate field `target_kind`"),
+            ("{}", "missing field `target_kind`"),
+        ] {
+            let answer = rpc(filter_call(target, "{}"), .Owner)
+            assert answer == refusal("invalid argument `target`: ${problem}; ${SHADER_TARGET_SHAPE}")
+            assert !answer.contains("zonda.json") && !answer.contains("plugin manifest")
+        }
+        for target in [
+            "{\"target_kind\":\"page_layer\",\"composition_id\":\"c\",\"page_id\":\"p\",\"layer_id\":\"l\"}",
+            "{\"clip_id\":\"k\",\"track_id\":\"t\",\"composition_id\":\"c\",\"target_kind\":\"track_clip\"}",
+        ] { assert rpc(filter_call(target, "{}"), .Owner) == "queued /p" }
+    }
+}
+
+test "wrong shader params are refused by their name, with the shapes there are" {
+    provide { Machine } {
+        let target = "{\"target_kind\":\"track_clip\",\"composition_id\":\"c\",\"track_id\":\"t\",\"clip_id\":\"k\"}"
+        for kind in ["float", "vec2", "vec3", "vec4", "color"] { assert SHADER_PARAMS_SHAPE.contains("{\"type\":\"${kind}\",\"value\":") }
+        for (params, problem) in [
+            ("{\"amount\":0.5}", "param `amount`: must be an object with `type` and `value`, not a bare value"),
+            ("{\"amount\":{\"type\":\"int\",\"value\":1}}", "param `amount`: unknown type `int`"),
+            ("{\"amount\":{\"type\":\"float\"}}", "param `amount`: missing field `value`"),
+            ("{\"amount\":{\"value\":1}}", "param `amount`: missing field `type`"),
+            ("{\"amount\":{\"type\":\"float\",\"value\":1,\"x\":1}}", "param `amount`: unknown field `x`"),
+            ("{\"amount\":{\"type\":\"vec2\",\"value\":[1]}}", "param `amount`: field `value` does not fit type `vec2` (expected array of length 2)"),
+            ("{\"ok\":{\"type\":\"float\",\"value\":1},\"tint\":{\"type\":\"color\",\"value\":{\"r\":1}}}", "param `tint`: field `value` does not fit type `color` (missing field `g`)"),
+        ] {
+            for message in [filter_call(target, params), transition_call(params)] {
+                let answer = rpc(message, .Owner)
+                assert answer == refusal("invalid argument `params`: ${problem}; ${SHADER_PARAMS_SHAPE}")
+                assert !answer.contains("zonda.json") && !answer.contains("plugin manifest")
+            }
+        }
+        for message in [filter_call(target, "[1]"), transition_call("[1]")] {
+            assert rpc(message, .Owner) == refusal("argument `params` must be a JSON object; ${SHADER_PARAMS_SHAPE}")
+        }
+        let good = "{\"a\":{\"type\":\"float\",\"value\":0.5},\"b\":{\"value\":[1,2],\"type\":\"vec2\"},\"c\":{\"type\":\"vec3\",\"value\":[1,2,3]},\"d\":{\"type\":\"vec4\",\"value\":[1,2,3,4]},\"e\":{\"type\":\"color\",\"value\":{\"r\":1,\"g\":0,\"b\":0,\"a\":1}}}"
+        for message in [filter_call(target, good), transition_call(good)] { assert rpc(message, .Owner) == "queued /p" }
     }
 }
 
