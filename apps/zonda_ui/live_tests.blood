@@ -17,13 +17,41 @@ priv fn daemon_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     .None
 }
 
+/// A new folder that no other test has. Tests that start together can read the same time from the clock.
+fn own_folder(name: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    first_free(std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "$name-${std.sys.Clock.now()}"))?
+}
+
+/// Makes the folder `path`, or the first of `path-1`, `path-2` and so on that isn't there yet.
+priv fn first_free(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (at, n) = (path.clone(), 0u64)
+    loop {
+        // Fails when it is there, so that only one test gets it.
+        let made = try std.sys.Fs.create_dir_mode(at, 0o700u32)
+        if made is .Ok(_) { return at }
+        if !std.sys.Fs.exists(at)? { made?; return at }
+        n += 1
+        at = "$path-$n"
+    }
+}
+
+test "tests that start at the same time don't share a folder" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live } {
+        let root = own_folder("zonda-own-folder")?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        assert [first_free("$root/a")?, first_free("$root/a")?, first_free("$root/a")?] == ["$root/a", "$root/a-1", "$root/a-2"]
+        assert std.sys.Fs.list(root)?.len() == 3
+        // What can't be made for another reason fails.
+        assert (try first_free("$root/none/a")).is_err()
+    }
+}
+
 fn Lab.open(name: str) -> Option<Lab> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
     let .Some(zondad) = daemon_bin() else {
         std.sys.Stdio.eprintln("skipped, no zondad: set ZONDA_DAEMON_BIN")
         return .None
     }
-    let root = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "zonda-ui-$name-${std.sys.Clock.now()}")
-    std.sys.Fs.make_dir_all(root)?
+    let root = own_folder("zonda-ui-$name")?
     .Some(Lab { root, zondad })
 }
 
