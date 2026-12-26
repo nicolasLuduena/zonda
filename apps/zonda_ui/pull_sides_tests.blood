@@ -1,0 +1,175 @@
+/// What is picked is pulled at its sides and corners: what the window draws meanwhile is what the daemon draws after
+/// it, on a page, of a text that wraps anew, and on a film that stands still. On a real daemon, as in
+/// `preview_tests.blood`.
+namespace zonda_ui
+
+/// The deck to pull, with a longer text that begins at the left of its box.
+fn save_deck_with_words(dir: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, zonda.doc.DocError, zonda.time.TimeError } {
+    save_deck_to_pull(dir)?
+    let p = zonda.doc.Project.from_json_str(std.sys.Fs.read_text("$dir/zonda.json")?)?
+    let .Some(deck) = p.compositions.lookup("comp-deck") else { return }
+    let .Static { pages } = deck.body else { return }
+    let style = zonda.doc.TextStyle { font_family: "Inter", font_size: 16.0f32, font_weight: 700, color: color_of(GOLD), alignment: .Left, max_width: .Some(180.0) }
+    for i in 0..pages[1].layers.len() {
+        if pages[1].layers[i].id != "words" { continue }
+        pages[1].layers[i].transform = put_at(150.0, 170.0)
+        pages[1].layers[i].content = .Text { text: "Pull my side and wrap me", language: "en", style: style.clone() }
+    }
+    p.compositions.insert("comp-deck", zonda.doc.Composition { id: "comp-deck", name: "Deck", body: .Static { pages } })
+    std.sys.write_text("$dir/zonda.json", p.to_json_pretty()?)?
+}
+
+/// The frame around what is picked: left, top, right and bottom.
+priv fn Eye.frame(e: Eye) -> [f32; 4] fails { Unmet } {
+    let ((l, t), (r, b)) = (e.point("canvas-selection-bounds", 0.0, 0.0)?, e.point("canvas-selection-bounds", 1.0, 1.0)?)
+    [l, t, r, b]
+}
+
+priv fn deck_layer(app: Shell, id: str) -> Option<zonda.doc.Layer> {
+    let .Some(m) = app.desk.mirror else { return .None }
+    let .Some(comp) = m.project.compositions.get_view("comp-deck") else { return .None }
+    let .Static { pages } = comp.body else { return .None }
+    for l in pages[1].layers { if l.id == id { return .Some(l.clone()) } }
+    .None
+}
+
+priv fn wraps_at(l: Option<zonda.doc.Layer>) -> Option<f32> { if l is .Some(one) && one.content is .Text { style, .. } { style.max_width } else { .None } }
+
+fn try_pull_sides(mut app: Shell, mut eye: Eye, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, player.Media, ui.LinuxGpu
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } fails { Unmet } {
+    // Its numbers stay then when it is let go, so that whole pictures can be compared.
+    app.desk.dev_mode = true
+    app.do_ask(.Layers, .SelectDeliverable(.Some("deliv-deck")))
+    app.do_ask(.Layers, .SelectComposition { id: .Some("comp-deck"), page_id: .Some("two") })
+    // Another page is open with nothing picked.
+    eye.frames(mut app, orders, news, jobs, answers)
+    let revision: u64 = 0
+    for (id, key, dx, dy) in [("words", "canvas-handle-right", -70.0f32, 9.0f32), ("words", "canvas-handle-left", 60.0, 0.0), ("words", "canvas-handle-right", 45.0, 0.0), ("words", "canvas-handle-bottom-right", 30.0, 8.0), ("box-two", "canvas-handle-right", 40.0, 7.0), ("box-two", "canvas-handle-top", 5.0, -20.0), ("box-two", "canvas-handle-top-left", -30.0, 5.0)] {
+        app.do_ask(.Layers, .SelectLayer(.Some(id.clone())))
+        eye.frames(mut app, orders, news, jobs, answers)
+        eye.frames(mut app, orders, news, jobs, answers)
+        let (before, was) = (eye.frame()?, deck_layer(app, id))
+        let at = eye.point(key, 0.5, 0.5)?
+        eye.down(mut app, at.0, at.1)
+        eye.refresh(mut app)
+        app.errands.clear()
+        for part in [0.5f32, 1.0] {
+            eye.scene.input(mut app, ui.Input.Move { x: at.0 + dx * part, y: at.1 + dy * part })
+            eye.refresh(mut app)
+            sure(app.panels.canvas.live.on && app.errands.is_empty() && revision_of(app) == revision, "the window draws $id, and asks nothing")?
+        }
+        let during = eye.frame()?
+        eye.scene.input(mut app, ui.Input.Up { x: at.0 + dx, y: at.1 + dy })
+        // The handle's own colour fades for a moment.
+        for _ in 0u64..40 { eye.refresh(mut app) }
+        let pulled = eye.canvas()?
+        revision += 1
+        eye.settle(mut app, pulled, revision, orders, news)?
+        sure(largest_step(eye.canvas()?, pulled) <= 2, "$id at $key: the window drew it as the daemon does")?
+        let (after, now) = (eye.frame()?, deck_layer(app, id))
+        for i in 0u64..4 { sure((after[i] - during[i]).abs() < 0.6, "$id at $key: the frame stays, side $i: ${after[i]}, and was ${during[i]}")? }
+        // What isn't pulled is where it was.
+        let still = if key.contains("right") { 0u64 } else if key.contains("left") { 2 } else { 3 }
+        sure((after[still] - before[still]).abs() < 0.6, "$id at $key: the other side stays: ${after[still]}, and was ${before[still]}")?
+        let (.Some(a), .Some(b)) = (was, now) else { fail Unmet { what: "$id is in the project" } }
+        if id == "words" && key != "canvas-handle-bottom-right" {
+            sure(wraps_at(.Some(a.clone())) != wraps_at(.Some(b.clone())) && a.transform.scale_x == b.transform.scale_x && a.transform.scale_y == b.transform.scale_y, "only its width is another one")?
+            sure((after[1] - before[1]).abs() < 0.6, "its first line stays")?
+        } else if key == "canvas-handle-right" { sure(a.transform.scale_y == b.transform.scale_y && b.transform.scale_x > a.transform.scale_x, "only wider")? }
+        else if key == "canvas-handle-top" { sure(a.transform.scale_x == b.transform.scale_x && b.transform.scale_y > a.transform.scale_y, "only higher")? }
+        else { sure((a.transform.scale_x / a.transform.scale_y - b.transform.scale_x / b.transform.scale_y).abs() < 1.0e-4, "the proportions stay")? }
+    }
+    // One step each to undo.
+    app.do_ask(.Layers, .SelectLayer(.Some("words")))
+    for _ in 0u64..7 { app.do_ask(.Layers, .Undo); eye.frames(mut app, orders, news, jobs, answers) }
+    sure(wraps_at(deck_layer(app, "words")) == .Some(180.0), "seven undos bring all of it back")?
+    // As narrow as it gets, and Escape.
+    let before = eye.frame()?
+    let revision = revision_of(app)
+    let at = eye.point("canvas-handle-right", 0.5, 0.5)?
+    eye.down(mut app, at.0, at.1)
+    eye.scene.input(mut app, ui.Input.Move { x: at.0 - 600.0, y: at.1 })
+    eye.refresh(mut app)
+    let least = eye.frame()?
+    sure(least[2] - least[0] > 20.0 && (least[0] - before[0]).abs() < 0.6, "it is as wide as its widest word")?
+    eye.scene.input(mut app, ui.Input.Key { key: .Escape })
+    eye.refresh(mut app)
+    eye.scene.input(mut app, ui.Input.Up { x: at.0, y: at.1 })
+    eye.frames(mut app, orders, news, jobs, answers)
+    let after = eye.frame()?
+    for i in 0u64..4 { sure((after[i] - before[i]).abs() < 0.6, "Escape puts it back")? }
+    sure(revision_of(app) == revision && app.panels.canvas.pending_layer_preview is .None, "and changes nothing")?
+    app.panels.canvas.close_live(mut eye.sh)
+}
+
+fn try_pull_clip_sides(mut app: Shell, mut eye: Eye, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, player.Media, ui.LinuxGpu
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } fails { Unmet } {
+    app.desk.dev_mode = true
+    app.do_ask(.Layers, .SelectDeliverable(.Some("deliv-reel")))
+    app.do_ask(.Layers, .SelectComposition { id: .Some("comp-reel"), page_id: .None })
+    eye.frames(mut app, orders, news, jobs, answers)
+    eye.frames(mut app, orders, news, jobs, answers)
+    app.do_ask(.Timeline, .SelectTimelineClip { track_id: "track-over", clip_id: "clip-pink" })
+    eye.frames(mut app, orders, news, jobs, answers)
+    let first = eye.pink()?
+    // Left, top, right and bottom go by so much.
+    for (key, dx, dy, by) in [("canvas-handle-right", 30.0f32, 12.0f32, [0i64, 0, 30, 0]), ("canvas-handle-bottom", 9.0, 20.0, [0, 0, 0, 20]), ("canvas-handle-left", 10.0, 0.0, [10, 0, 0, 0]), ("canvas-handle-bottom-right", 24.0, 24.0, [0, 0, 24, 24])] {
+        let revision = revision_of(app)
+        let at = eye.point(key, 0.5, 0.5)?
+        eye.down(mut app, at.0, at.1)
+        eye.refresh(mut app)
+        app.errands.clear()
+        eye.scene.input(mut app, ui.Input.Move { x: at.0 + dx, y: at.1 + dy })
+        eye.refresh(mut app)
+        sure(near_to(first, eye.pink()?, by), "the tile at $key is under the pointer")?
+        sure(app.errands.is_empty() && !app.panels.player.playing, "a move asks nothing and plays nothing")?
+        eye.scene.input(mut app, ui.Input.Up { x: at.0 + dx, y: at.1 + dy })
+        for _ in 0u64..40 { eye.refresh(mut app) }
+        let pulled = eye.canvas()?
+        eye.settle_film(mut app, pulled, revision + 1, orders, news)?
+        app.do_ask(.Timeline, .Undo)
+        eye.frames(mut app, orders, news, jobs, answers)
+        sure(near_to(first, eye.pink()?, [0, 0, 0, 0]), "one undo brings it back")?
+    }
+    let at = eye.point("canvas-handle-right", 0.5, 0.5)?
+    let revision = revision_of(app)
+    eye.down(mut app, at.0, at.1)
+    eye.scene.input(mut app, ui.Input.Move { x: at.0 + 30.0, y: at.1 })
+    eye.refresh(mut app)
+    // What plays can't be pulled, and has no handles.
+    eye.scene.input(mut app, ui.Input.Key { key: .Space })
+    eye.refresh(mut app)
+    eye.refresh(mut app)
+    sure(app.panels.player.playing && app.panels.canvas.pulled_clip() is .None && !eye.has("canvas-handle-right") && !eye.has("canvas-handle-top-left"), "Space plays, and gives up the pull")?
+    eye.scene.input(mut app, ui.Input.Up { x: at.0 + 30.0, y: at.1 })
+    eye.refresh(mut app)
+    sure(revision_of(app) == revision, "and nothing was changed")?
+}
+
+test "a layer and a text are pulled at their sides and corners as the daemon draws them, one step to undo each" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi
+    } {
+        assert run_story(.PullSides) == 0
+    }
+}
+
+test "a clip is pulled at its sides on a film that stands still, without a blink, and not while it plays" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi
+    } {
+        assert run_story(.PullClipSides) == 0
+    }
+}

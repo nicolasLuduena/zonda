@@ -127,7 +127,8 @@ test "compute_layer_bounds rejects f32 narrowing overflow" {
 
 test "handle metadata keys are distinct and stable" {
     let keys: Vec<str> = []
-    for h in ALL_SCALE_HANDLES {
+    for h in CORNER_HANDLES { keys.push(h.element_key()) }
+    for h in SIDE_HANDLES {
         keys.push(h.element_key())
     }
     assert keys == [
@@ -135,6 +136,10 @@ test "handle metadata keys are distinct and stable" {
         "canvas-handle-top-right",
         "canvas-handle-bottom-left",
         "canvas-handle-bottom-right",
+        "canvas-handle-left",
+        "canvas-handle-right",
+        "canvas-handle-top",
+        "canvas-handle-bottom",
     ]
 }
 
@@ -279,12 +284,10 @@ test "variable bound text layer hit test and corner scaling sync with rendered o
 
     let .Some(vp) = CanvasViewportTransform.fit([0.0, 0.0, 1200.0, 800.0], 1200u32, 800u32) else { assert false; return }
     let .Some(overlay) = compute_selected_layer_overlay(project, page, "layer-bound-text", .None, vp) else { assert false; return }
-    let br_slot_pt = overlay.handle_centers_slot_local[3].center
-
     let .Some(bound_bounds) = compute_layer_bounds(bound_size, layer.transform) else { assert false; return }
-    assert hit_test_scale_handle(bound_bounds, vp, br_slot_pt, DEFAULT_HANDLE_HIT_RADIUS) == .Some(.BottomRight)
+    let br_canvas = ScaleHandle.BottomRight.place(bound_bounds.corners)
+    assert vp.canvas_to_slot_local(br_canvas) == .Some(overlay.handle_centers_slot_local[3].center) && overlay.is_text
 
-    let br_canvas = bound_bounds.corners[ScaleHandle.BottomRight.corner_index()]
     assert manip.begin_scale_handle_drag(project, "comp-var-drag", page, "layer-bound-text", .BottomRight, br_canvas)
 
     let .Some(moved) = manip.pointer_move([
@@ -684,22 +687,15 @@ test "hit testing respects z-order, rotation, and skips locked and hidden layers
     assert hero_bounds.aabb == [60.0, 60.0, 100.0, 80.0]
 
     let .Some(vp) = CanvasViewportTransform.fit([40.0, 20.0, 640.0, 480.0], 320u32, 240u32) else { assert false; return }
+    let .Some(hero_frame) = compute_selected_layer_overlay(project, page, hero_layer.id, .None, vp) else { assert false; return }
     for idx in 0u64..4 {
-        let expected_handle = ALL_SCALE_HANDLES[idx]
         let .Some(local_corner) = vp.canvas_to_slot_local(hero_bounds.corners[idx]) else { assert false; return }
-        assert hit_test_scale_handle(
-            hero_bounds,
-            vp,
-            [local_corner[0] + 2.0, local_corner[1] - 2.0],
-            DEFAULT_HANDLE_HIT_RADIUS,
-        ) == .Some(expected_handle)
+        assert hero_frame.handle_centers_slot_local[idx] == HandleCenter { handle: CORNER_HANDLES[idx], center: local_corner }
     }
 
     let inf = std.f32.from_bits(std.f32.INF)
     assert hit_test_layer_at_canvas_point(project, page, [std.f32.NAN, 100.0]) is .None
     assert hit_test_layer_at_canvas_point(project, page, [110.0, inf]) is .None
-    assert hit_test_scale_handle(hero_bounds, vp, [std.f32.NAN, 0.0], DEFAULT_HANDLE_HIT_RADIUS) is .None
-    assert hit_test_scale_handle(hero_bounds, vp, [0.0, 0.0], 0.0) is .None
     assert compute_layer_bounds([0.0, 80.0], zonda.doc.Transform2D.identity()) is .None
     assert compute_layer_bounds([100.0, std.f32.NAN], zonda.doc.Transform2D.identity()) is .None
     let bad_t = zonda.doc.Transform2D { x: inf, y: 0.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 }
@@ -806,7 +802,8 @@ test "drag move and corner scale state machine emits single atomic tx and handle
         assert state.begin_scale_handle_drag(project, "comp-canvas", page, "layer-hero", handle, start_pt)
         let .Some(sdrag) = state.active_drag() else { assert false; return }
         assert sdrag.mode == .Scale(handle)
-        let .Some(preview) = state.pointer_move(end_pt) else { assert false; return }
+        // With Shift each axis goes with the pointer. The proportions have their own tests in `handle_tests.blood`.
+        let .Some(preview) = state.pointer_move_with_shift(end_pt, true) else { assert false; return }
         assert_approx(preview.scale_x, exp_sx, 1.0e-3)
         assert_approx(preview.scale_y, exp_sy, 1.0e-3)
         let .Some(new_bounds) = compute_layer_bounds([100.0, 80.0], preview) else { assert false; return }
@@ -824,12 +821,12 @@ test "drag move and corner scale state machine emits single atomic tx and handle
 
     // 6. Scale clamping to [MIN_LAYER_SCALE, MAX_LAYER_SCALE]
     assert state.begin_scale_handle_drag(project, "comp-canvas", page, "layer-hero", .BottomRight, [160.0, 140.0])
-    let .Some(collapsed) = state.pointer_move([-500.0, -500.0]) else { assert false; return }
+    let .Some(collapsed) = state.pointer_move_with_shift([-500.0, -500.0], true) else { assert false; return }
     assert_approx(collapsed.scale_x, MIN_LAYER_SCALE, 1.0e-5)
     assert_approx(collapsed.scale_y, MIN_LAYER_SCALE, 1.0e-5)
     assert std.f32.is_finite(collapsed.x) && std.f32.is_finite(collapsed.y)
 
-    let .Some(giant) = state.pointer_move([50_000.0, 50_000.0]) else { assert false; return }
+    let .Some(giant) = state.pointer_move_with_shift([50_000.0, 50_000.0], true) else { assert false; return }
     assert_approx(giant.scale_x, MAX_LAYER_SCALE, 1.0e-5)
     assert_approx(giant.scale_y, MAX_LAYER_SCALE, 1.0e-5)
     let _ = state.cancel_drag()

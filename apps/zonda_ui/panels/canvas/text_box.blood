@@ -1,0 +1,123 @@
+/// How large the box of the picked text is, at the width that it has and at any other: as it is drawn, for the side
+/// that isn't pulled has to stay in place. The renderer's own text engine shapes the text once, between frames, and
+/// from then on its lines can be broken anew without it. Without an engine, as in a window that isn't there, the box
+/// is estimated.
+namespace zonda_ui.panels.canvas
+
+struct PickedText {
+    text: ResolvedTextLayer
+    size: [f32; 2]
+    /// The least and the most that it may wrap at.
+    limits: (f32, f32)
+    shaped: Option<text.Wrapping> = .None
+}
+
+/// Which text of which state of the project was looked at.
+@derive(Eq)
+priv struct PickedFor { of: MeasuredFor, layer_id: Option<str> }
+
+struct TextShaper {
+    picked: Option<PickedText> = .None
+    priv for_: Option<PickedFor> = .None
+    priv engine: Option<text.TextEngine> = .None
+    priv fonts: text.FontCache = text.FontCache.new()
+}
+
+/// The box is as wide as the text wraps at, or as the widest line where that is more.
+priv fn estimated_box(of: ResolvedTextLayer, max_width: Option<f32>) -> Option<[f32; 2]> {
+    let .Some(size) = measure_text_natural_size_pure(of.text, zonda.doc.TextStyle { max_width, ..of.style.clone() }) else { return .None }
+    .Some([std.num.max(size[0], max_width ?? 0.0), size[1]])
+}
+
+fn PickedText.size_at(p: PickedText, max_width: f32) -> Option<[f32; 2]> {
+    if p.shaped is .Some(w) { w.size_at(.Some(max_width)) } else { estimated_box(p.text, .Some(max_width)) }
+}
+
+priv fn estimated_text(of: ResolvedTextLayer) -> Option<PickedText> {
+    let .Some(size) = estimated_box(of, of.style.max_width) else { return .None }
+    let least = if estimated_box(of, .Some(1.0)) is .Some(narrow) { narrow[0] } else { of.style.font_size }
+    .Some(PickedText { text: of.clone(), size, limits: (least, text.MAX_TEXT_TEXTURE_DIMENSION.to_f32() * 0.5) })
+}
+
+priv fn shaped_text(of: ResolvedTextLayer, move shaped: text.Wrapping) -> Option<PickedText> {
+    let .Some(size) = shaped.size_at(of.style.max_width) else { return .None }
+    let limits = (shaped.least_width(), shaped.most_width())
+    .Some(PickedText { text: of.clone(), size, limits, shaped: .Some(move shaped) })
+}
+
+priv fn is_same_box(a: ResolvedTextLayer, text: str, language: str, style: zonda.doc.TextStyle) -> bool {
+    a.text == text && a.language == language && zonda.doc.TextStyle { color: style.color, alignment: style.alignment, ..a.style.clone() } == style
+}
+
+/// A text layer with what it follows.
+priv fn resolved_text(project: zonda.doc.Project, composition_id: str, page: zonda.doc.Page, layer_id: str) -> Option<ResolvedTextLayer> {
+    let .Some(at) = page.layers.find_index(|l| l.id == layer_id) else { return .None }
+    if !(page.layers[at].content is .Text { .. }) { return .None }
+    let bound = bindings_by_layer(project, .Some(composition_id.clone()), page.id).get(layer_id) ?? []
+    resolve_text_layer_with_bindings(project, bound.view_of(), page.layers[at])
+}
+
+/// Shapes the text that is picked, when it is another one than before. A text that is pulled is not shaped anew, but
+/// let go when it is no longer the same: what it follows has changed.
+pub fn State.learn_text(mut s: State, desk: zonda_ui.Desk) needs { text.TextFfi, std.sys.Fs } {
+    let .Some(m) = desk.mirror else { return }
+    let .Some(active) = s.active_static else { return }
+    let layer_id = s.effective_selected_layer_id(desk)
+    let now = PickedFor { of: measured_for(desk, active.composition_id, active.page_id, false), layer_id: layer_id.clone() }
+    if s.shaper.for_ is .Some(was) && was == now { return }
+    let of: Option<ResolvedTextLayer> = if layer_id is .Some(id) && resolve_active_static_page(desk.mirror, s.active_static, desk.layout.selection.selected_deliverable_id) is .Some(page) { resolved_text(m.project, active.composition_id, page, id) } else { .None }
+    if s.manipulation.active_drag is .Some(drag) && drag.mode is .Wrap(_) {
+        if of is .Some(r) && s.shaper.picked is .Some(k) && is_same_box(k.text, r.text, r.language, r.style) { return }
+        s.cancel_active_drag()
+    }
+    s.shaper.for_ = .Some(move now)
+    let .Some(r) = move of else { s.shaper.picked = .None; return }
+    let engine = std.mem.replace(mut s.shaper.engine, .None) ?? text.TextEngine.new()
+    let fonts = s.shaper.fonts.load(m.project_dir, m.project)
+    engine.use_fonts(fonts, s.shaper.fonts)
+    engine.start_frame()
+    let shaped = try engine.shape_to_wrap(r.text, r.language, r.style)
+    s.shaper.engine = .Some(move engine)
+    let exact: Option<PickedText> = match move shaped { .Ok(w) => shaped_text(r, move w), .Err(_) => .None }
+    s.shaper.picked = if exact is .Some(_) { move exact } else { estimated_text(r) }
+}
+
+fn State.close_shaper(mut s: State) needs { text.TextFfi } {
+    if std.mem.replace(mut s.shaper.engine, .None) is .Some(held) { let e = move held; e.close() }
+    s.shaper = TextShaper {}
+}
+
+/// The box of a text that is about to be pulled.
+fn State.know_text(mut s: State, of: ResolvedTextLayer) -> Option<[f32; 2]> {
+    let is_known = if s.shaper.picked is .Some(k) { is_same_box(k.text, of.text, of.language, of.style) } else { false }
+    if !is_known { s.shaper.picked = estimated_text(of) }
+    if s.shaper.picked is .Some(k) { .Some(k.size) } else { .None }
+}
+
+/// The width and the box of a text whose side is pulled, or was and the project doesn't have it yet.
+fn State.wrap_shown(s: State, layer_id: str) -> Option<zonda.canvas_math.TextWrap> {
+    if s.manipulation.active_drag is .Some(drag) { return if drag.layer_id == layer_id { drag.preview_wrap } else { .None } }
+    let .Some(pending) = s.pending_layer_preview else { return .None }
+    if pending.layer_id == layer_id { pending.wrap } else { .None }
+}
+
+/// The box of the picked text as it is drawn now, if it is known.
+fn State.picked_box(s: State, project: zonda.doc.Project, composition_id: str, page: zonda.doc.Page, layer_id: str) -> Option<[f32; 2]> {
+    if s.wrap_shown(layer_id) is .Some(w) { return .Some(w.size) }
+    let .Some(k) = s.shaper.picked else { return .None }
+    let .Some(r) = resolved_text(project, composition_id, page, layer_id) else { return .None }
+    if is_same_box(k.text, r.text, r.language, r.style) { .Some(k.size) } else { .None }
+}
+
+/// The page with the text wrapped as it is shown.
+fn State.page_with_wrap(s: State, page: zonda.doc.Page, picked: Option<str>) -> zonda.doc.Page {
+    let .Some(id) = picked else { return page.clone() }
+    let .Some(wrap) = s.wrap_shown(id) else { return page.clone() }
+    let out = page.clone()
+    for i in 0..out.layers.len() {
+        if out.layers[i].id != id { continue }
+        let .Text { text, language, style } = out.layers[i].content.clone() else { continue }
+        out.layers[i].content = .Text { text, language, style: zonda.doc.TextStyle { max_width: .Some(wrap.max_width), ..style } }
+    }
+    out
+}
