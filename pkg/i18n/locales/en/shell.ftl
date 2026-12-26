@@ -955,7 +955,12 @@ inpaint-mask-err-prompt-too-long = Prompt exceeds the maximum allowed byte lengt
 inpaint-mask-err-invalid-request = Mask edit request failed validation bounds.
 
 # Signing in to an agent (redesign A1)
-chat-turn-signed-out = Not answered: nobody was signed in.
+chat-turn-signed-out = Not answered: the AI was signed out. Choose an AI under the message box, and ask again.
+chat-turn-signed-out-now = Not answered: you are signed out of { $ai }. Sign in to { $ai } below to go on.
+chat-turn-signed-out-other = Not answered: { $ai } was signed out. To use { $ai } again, choose it under the message box.
+chat-turn-signed-out-before = Not answered: { $ai } was signed out then.
+chat-problem-lost = Zonda was interrupted. Nothing is lost: please try again.
+problem-connection-lost = Zonda was interrupted. Please try again.
 
 # Workbench window: top bar, side panes and command bar (redesign F1)
 left-tab-project = Project

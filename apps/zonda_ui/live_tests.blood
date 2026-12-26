@@ -602,3 +602,54 @@ test "two windows never give their new chats the same id" {
         assert first != "" && first != first_chat_id(paths)
     }
 }
+
+/// Waits for the news that the daemon is there, for at most `ns`. Answers its process, or 0.
+priv fn next_connected(news: std.sync.Channel<News>, ns: u64) -> u32 needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + ns
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until { return 0u32 }
+        let got = news.recv_timeout(until - now)
+        let .Ok(one) = move got else { return 0u32 }
+        if move one is .Connected { pid, .. } { return pid }
+    }
+}
+
+/// Has the lab's daemon stop, as `zonda daemon stop` does.
+priv fn stop_daemon(lab: Lab) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let info = try zonda.client.DiscoveryInfo.read_from_dir(lab.at("runtime"))
+    let .Ok(at) = info else { return false }
+    let client = try zonda.client.DaemonClient.from_endpoint("127.0.0.1:${at.port}", at.token)
+    let .Ok(c) = client else { return false }
+    (try c.shutdown()) is .Ok(_)
+}
+
+test "a daemon that died comes back by itself, and one that was stopped stays stopped" {
+    provide {
+        std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+    } {
+        let .Some(lab) = Lab.open("comes-back")? else { return }
+        defer lab.close()
+        let orders = std.sync.Channel.new<Request>(0)
+        defer { std.sync.Channel.release(move orders) }
+        let news = std.sync.Channel.new<News>(0)
+        defer { std.sync.Channel.release(move news) }
+        let paths = lab.paths()
+        scope {
+            let side = fork { work(orders, news, paths, LaunchConfig {}) }
+            let first = next_connected(news, 20_000_000_000)
+            assert first != 0
+            let _ = try std.sys.Process.kill(first.to_u64(), 9)
+            let second = next_connected(news, 20_000_000_000)
+            assert second != 0 && second != first
+            assert stop_daemon(lab)
+            assert next_connected(news, 6_000_000_000) == 0
+            // Asked for something it is started again.
+            let _ = orders.send(Request { id: 1, order: .Call { route: "/v1/health", body: .None } })
+            assert next_connected(news, 20_000_000_000) != 0
+            std.sync.Channel.close(orders)
+            std.tasks.Task.join_ok(move side)
+        }
+    }
+}

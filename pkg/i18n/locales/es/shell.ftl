@@ -955,7 +955,12 @@ inpaint-mask-err-prompt-too-long = La instrucción supera la longitud máxima pe
 inpaint-mask-err-invalid-request = La solicitud de máscara no cumple los límites de validación.
 
 # Signing in to an agent (redesign A1)
-chat-turn-signed-out = Sin respuesta: nadie había iniciado sesión.
+chat-turn-signed-out = Sin respuesta: la sesión de la IA estaba cerrada. Elige una IA debajo del cuadro de mensaje y vuelve a pedirlo.
+chat-turn-signed-out-now = Sin respuesta: tu sesión de { $ai } está cerrada. Inicia sesión en { $ai } aquí abajo para seguir.
+chat-turn-signed-out-other = Sin respuesta: la sesión de { $ai } estaba cerrada. Para volver a usar { $ai }, elígelo debajo del cuadro de mensaje.
+chat-turn-signed-out-before = Sin respuesta: la sesión de { $ai } estaba cerrada en ese momento.
+chat-problem-lost = Zonda se interrumpió. No se ha perdido nada: inténtalo de nuevo.
+problem-connection-lost = Zonda se interrumpió. Inténtalo de nuevo.
 
 # Workbench window: top bar, side panes and command bar (redesign F1)
 left-tab-project = Proyecto

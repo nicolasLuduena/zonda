@@ -24,6 +24,9 @@ pub struct State {
     priv looks: Vec<zonda.chats.AgentProfileKind> = []
     /// When looking ends at the latest; 0 before a clock was seen.
     priv look_ends_ns: u64 = 0
+    priv looks_so_far: u64 = 0
+    /// The look found an AI that somebody is signed in to while another one was being chosen or connected.
+    priv was_put_off: bool = false
     run: Option<Run> = .None
     /// The person asked to pick one.
     is_picking: bool = false
@@ -102,17 +105,20 @@ pub fn State.shows_block(s: State, desk: zonda_ui.Desk) -> bool {
     s.in_use is .None && !s.is_looking && !s.is_skipped && (desk.is_connected() || s.signed_out is .Some(_))
 }
 
-priv fn look_tag(ai: zonda.chats.AgentProfileKind) -> str { "$TAG_LOOK:${zonda_ui.panels.chat.profile_as_str(ai)}" }
+/// Each look has tags of its own, so that a late answer to an earlier one isn't taken for this one's.
+fn State.look_tag(s: State, ai: zonda.chats.AgentProfileKind) -> str { "$TAG_LOOK:${s.looks_so_far}:${zonda_ui.panels.chat.profile_as_str(ai)}" }
 
 /// Looks at all four at once. They take seconds, and none has to wait for another.
 priv fn State.look(mut s: State, mut out: zonda_ui.Out) {
     s.is_looking = true
+    s.looks_so_far += 1
+    s.was_put_off = false
     s.look_ends_ns = 0
     s.looks = []
     for ai in AIS {
         s.learn(ai, .Checking, [])
         s.looks.push(ai)
-        out.call(look_tag(ai), "/v1/chats/agent-status", .Some(status_body(ai)))
+        out.call(s.look_tag(ai), "/v1/chats/agent-status", .Some(status_body(ai)))
     }
 }
 
@@ -121,7 +127,7 @@ fn State.end_look(mut s: State, ai: zonda.chats.AgentProfileKind, mut out: zonda
     if !s.looks.contains(ai) { return }
     s.looks = [one for one in s.looks if one != ai]
     if s.status_of(ai) is .Some(.Checking) { let _ = s.known.remove(zonda_ui.panels.chat.profile_as_str(ai)) }
-    out.ask(.CancelCall { tag: look_tag(ai) })
+    out.ask(.CancelCall { tag: s.look_tag(ai) })
 }
 
 /// Settles which AI is used without a question: the last one, then Claude, ChatGPT and Gemini, the first
@@ -134,7 +140,7 @@ priv fn State.conclude(mut s: State, is_late: bool, mut out: zonda_ui.Out) {
     for ai in AIS { if ai != .OpenCode && !wanted.contains(ai) { wanted.push(ai) } }
     for ai in wanted {
         match s.status_of(ai) {
-            .Some(.Ready) => { if s.run is .None && !s.is_picking { s.take_into_use(ai, mut out) } else { s.is_looking = false }; return }
+            .Some(.Ready) => { if s.run is .None && !s.is_picking { s.take_into_use(ai, mut out) } else { s.is_looking = false; s.was_put_off = true }; return }
             .Some(.Checking) if !is_late => return
             _ => {}
         }
@@ -143,6 +149,15 @@ priv fn State.conclude(mut s: State, is_late: bool, mut out: zonda_ui.Out) {
     if !is_late && s.status_of(.OpenCode) is .Some(.Checking) { return }
     s.is_looking = false
     s.come_up()
+}
+
+/// Nobody chose another AI after all, so the one that the look found is used.
+priv fn State.go_back(mut s: State, mut out: zonda_ui.Out) {
+    if !s.was_put_off || s.run is .Some(_) || s.is_picking { return }
+    s.was_put_off = false
+    if s.in_use is .Some(_) || s.signed_out is .Some(_) { return }
+    s.is_looking = true
+    s.conclude(true, mut out)
 }
 
 /// The block shows now without anybody having asked for it.
@@ -161,6 +176,7 @@ fn State.take_into_use(mut s: State, ai: zonda.chats.AgentProfileKind, mut out: 
     s.in_use = .Some(ai)
     if s.last != .Some(ai) { s.last = .Some(ai); s.is_dirty = true }
     s.is_looking = false
+    s.was_put_off = false
     s.is_picking = false
     s.is_skipped = false
     s.signed_out = .None
@@ -181,9 +197,9 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         .Connect(ai) => if desk.headless || s.is_picking || s.now_ns >= s.came_up_ns + TOO_SOON_NS { s.connect(ai, mut out) }
         .ConnectFromMenu(ai) => { out.ask(.Ai(.CloseMenu)); out.ask(.ShowTab(.Chat)); s.connect(ai, mut out) }
         .Choose => s.pick()
-        .Back => s.is_picking = false
+        .Back => { s.is_picking = false; s.go_back(mut out) }
         .Skip => { s.is_picking = false; s.is_skipped = true }
-        .Cancel => { s.end_run(mut out); s.conclude(false, mut out) }
+        .Cancel => { s.end_run(mut out); s.conclude(false, mut out); s.go_back(mut out) }
         .OpenAgain => { let id: Option<str> = if s.run is .Some(r) && r.method is .Some(m) { .Some(m.id.clone()) } else { .None }; s.sign_in(id, mut out) }
         .TryAgain => s.try_again(mut out)
         .ChooseAnother => { s.end_run(mut out); s.pick() }
@@ -232,7 +248,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
         }
         .Ai(wish) => s.hear_wish(wish, mut out)
         .Answer { tag, result } => {
-            if tag.starts_with("$TAG_LOOK:") { s.take_look("${tag[TAG_LOOK.len() + 1..]}", result, mut out) }
+            if tag.starts_with("$TAG_LOOK:") { s.take_look(tag, result, mut out) }
             else if s.waits_for(tag) is .Some(ai) { s.take_answer(ai, result, mut out) }
             else { s.hear_start(tag, result, desk, mut out) }
         }
@@ -277,9 +293,9 @@ priv fn read(ai: zonda.chats.AgentProfileKind, result: Result<str, str>) -> zond
     zonda_ui.panels.chat.AgentStatusReport { profile: ai, status: .Failed { reason: reason.clone() }, detail: reason }
 }
 
-priv fn State.take_look(mut s: State, name: str, result: Result<str, str>, mut out: zonda_ui.Out) {
-    let .Some(ai) = zonda_ui.panels.chat.profile_from_cli_arg(name) else { return }
-    if !s.looks.contains(ai) { return }
+priv fn State.take_look(mut s: State, tag: str, result: Result<str, str>, mut out: zonda_ui.Out) {
+    let .Some(at) = s.looks.find_index(|one| s.look_tag(one) == tag) else { return }
+    let ai = s.looks[at]
     s.looks = [one for one in s.looks if one != ai]
     // An answer that comes late must not undo what was found out since.
     if !(s.status_of(ai) is .Some(.Checking)) { return }
