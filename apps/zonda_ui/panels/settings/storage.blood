@@ -36,7 +36,7 @@ pub struct Preferences {
     live_reload_enabled: bool = true
 }
 
-@derive(Eq, Show, std.Json)
+@derive(Copy, Eq, Show, std.Json)
 pub struct StorageUse { temporary_bytes: u64, regenerable_bytes: u64, model_bytes: u64, is_partial: bool }
 
 @derive(std.Json)
@@ -45,12 +45,17 @@ priv struct Cleared { freed_bytes: u64, storage: StorageUse }
 @derive(Eq, Show)
 pub struct Storage {
     preferences: Preferences = Preferences {}
+    /// Whether the daemon has said what it goes by. Until then nothing can be changed.
+    is_known: bool = false
+    /// Whether what it says of that is still taken in: not once a change was sent after it was asked.
+    is_reading: bool = false
     used: Option<StorageUse> = .None
     /// Beside which setting it is said if the change on its way doesn't go.
     changing: Option<str> = .None
     is_clearing: bool = false
 }
 
+@derive(Copy)
 pub enum StorageMsg {
     PickFolder
     ResetFolder
@@ -63,8 +68,9 @@ pub enum StorageMsg {
 pub fn is_storage_text(owner: str) -> bool { owner.starts_with(STORAGE_TEXT) }
 
 /// Asks for all that the section shows.
-fn load_storage(desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+fn State.load_storage(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     if !desk.is_connected() { return }
+    s.storage.is_reading = true
     out.call(TAG_PREFERENCES, PREFERENCES_ROUTE)
     load_use(desk, mut out)
 }
@@ -76,7 +82,8 @@ priv fn load_use(desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
 
 priv fn State.change(mut s: State, at: str, body: str, mut out: zonda_ui.Out) {
     // One after the other, so that what is shown is what was answered last.
-    if s.storage.changing is .Some(_) { return }
+    if s.storage.changing is .Some(_) || !s.storage.is_known { return }
+    s.storage.is_reading = false
     s.storage.changing = .Some(at.clone())
     s.said = .None
     out.ask(.Patch { tag: TAG_CHANGE, route: PREFERENCES_ROUTE, body: body.clone() })
@@ -108,7 +115,7 @@ fn State.hear_storage(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, 
             true
         }
         // Nothing that was asked before is answered any more, or it was about another project.
-        .Connected | .ProjectChanged => { s.storage = Storage { preferences: s.storage.preferences.clone() }; if is_open { load_storage(desk, mut out) }; false }
+        .Connected | .ProjectChanged => { s.storage = Storage { preferences: s.storage.preferences.clone() }; if is_open { s.load_storage(desk, mut out) }; false }
         .Disconnected => { s.storage.changing = .None; s.storage.is_clearing = false; false }
         .Refused { tag, .. } => { if tag == TAG_CLEAR { s.storage.is_clearing = false }; false }
         .Answer { tag, result } => s.hear_answer(tag, result, desk, mut out)
@@ -119,6 +126,8 @@ fn State.hear_storage(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, 
 priv fn State.hear_answer(mut s: State, tag: str, result: Result<str, str>, desk: zonda_ui.Desk, mut out: zonda_ui.Out) -> bool {
     match tag {
         what if what == TAG_PREFERENCES => {
+            if !s.storage.is_reading { return true }
+            s.storage.is_known = true
             if preferences_in(result) is .Some(now) { s.take_preferences(now, mut out) }
             // It goes by the defaults then, as is said here.
             else { s.take_preferences(Preferences {}, mut out); s.say_at(AT_FOLDER, true, desk.say("settings-storage-unread")) }
@@ -138,7 +147,7 @@ priv fn State.hear_answer(mut s: State, tag: str, result: Result<str, str>, desk
             s.storage.is_clearing = false
             let read: Option<Cleared> = if result is .Ok(body) { try std.json.decode<Cleared>(body) } else { .None }
             if read is .Some(done) {
-                s.storage.used = .Some(done.storage.clone())
+                s.storage.used = .Some(done.storage)
                 let left = done.storage.temporary_bytes + done.storage.regenerable_bytes
                 let text = if done.freed_bytes > 0 { desk.say_about("settings-storage-freed", "size", size_said(desk, done.freed_bytes)) }
                     else { desk.say("settings-storage-freed-none") }
@@ -161,10 +170,10 @@ priv fn preferences_in(result: Result<str, str>) -> Option<Preferences> {
     read
 }
 
-/// The folder that the person chose for new projects, in what the daemon answers.
+/// Where new projects go by what the daemon answers: the folder that the person chose, or else the daemon's own.
 pub fn chosen_projects_folder(body: str) -> Option<str> {
     let .Some(p) = preferences_in(.Ok(body.clone())) else { return .None }
-    p.default_projects_dir.clone()
+    if p.default_projects_dir is .Some(dir) { .Some(dir.clone()) } else { p.projects_dir.clone() }
 }
 
 priv fn State.take_preferences(mut s: State, now: Preferences, mut out: zonda_ui.Out) {
