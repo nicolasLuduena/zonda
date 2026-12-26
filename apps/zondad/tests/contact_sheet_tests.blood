@@ -1,0 +1,209 @@
+/// `render_contact_sheet` as an agent calls it, and the layout of its grid.
+namespace zondad
+
+/// What `read_tool` says against `args` of `tool`, or `""`.
+fn tool_refused(tool: str, args: str) -> str needs { std.sys.Fs } {
+    try { let _ = read_tool("7", tool, ToolArgs.read(args)?, .Agent { project: "/p", room: 0 })?; "" } catch { Failure { message } => message }
+}
+
+fn sheet_ask(args: str) -> ContactSheetAsk fails { Failure } { contact_sheet_in(ToolArgs.read(args)?)? }
+
+test "both tools for looking at a film take their turn, change nothing and read their arguments strictly" {
+    provide { Machine } {
+        for tool in ["render_contact_sheet", "inspect_audio_mix"] {
+            assert tool_home(tool, "") is .Turn
+            let .Some(call) = read_tool("7", tool, ToolArgs.read("{\"deliverable_id\":\"d\"}")?, .Agent { project: "/p", room: 0 })? else { assert false; return }
+            assert !call.work.edits()
+            assert tool_refused(tool, "{}") == "missing required string argument `deliverable_id`"
+            assert tool_refused(tool, "{\"deliverable_id\":\"d\",\"extra\":1}") == "unexpected argument `extra`"
+            assert tool_refused(tool, "{\"deliverable_id\":3}") == "argument `deliverable_id` must be a string"
+            assert tool_refused(tool, "{\"deliverable_id\":\"d\",\"start_ticks\":1.5}") == "argument `start_ticks` must be an exact integer zonda-time tick (floats are rejected)"
+            assert tool_refused(tool, "{\"deliverable_id\":\"d\",\"end_ticks\":-1}") == "argument `end_ticks` cannot be negative"
+        }
+        assert tool_refused("inspect_audio_mix", "{\"deliverable_id\":\"d\",\"cols\":1}") == "unexpected argument `cols`"
+        let list = "argument `timestamps_ticks` must be an array of 1 to 25 exact integer zonda-time ticks"
+        let cases: Vec<(str, str)> = []
+        for bad in ["[]", "7", "[${"1,".repeat(25)}1]"] { cases.push(("\"timestamps_ticks\":${bad}", list.clone())) }
+        for (more, message) in [
+            ("\"cols\":0", "argument `cols` must be from 1 to 6"),
+            ("\"rows\":7", "argument `rows` must be from 1 to 6"),
+            ("\"cols\":4294967297", "argument `cols` must be from 1 to 6"),
+            ("\"cols\":\"3\"", "argument `cols` must be a non-negative integer"),
+            ("\"cols\":6,\"rows\":5", "`cols` times `rows` must be at most 25"),
+            ("\"max_width\":479", "argument `max_width` must be from 480 to 1568"),
+            ("\"max_width\":1569", "argument `max_width` must be from 480 to 1568"),
+            ("\"timestamps_ticks\":[1.5]", "argument `timestamps_ticks` must be an exact integer zonda-time tick (floats are rejected)"),
+            ("\"timestamps_ticks\":[-1]", "argument `timestamps_ticks` cannot be negative"),
+            ("\"timestamps_ticks\":[1],\"rows\":1", "specify either `timestamps_ticks` or `start_ticks`, `end_ticks` and `rows`, not both"),
+            ("\"timestamps_ticks\":[1],\"start_ticks\":0", "specify either `timestamps_ticks` or `start_ticks`, `end_ticks` and `rows`, not both"),
+            ("\"timestamps_ticks\":[1,2,3,4,5,6,7],\"cols\":1", "7 timestamps need more than 1 `cols`, since there are at most 6 rows"),
+        ] { cases.push((more.clone(), message.clone())) }
+        for (more, message) in cases { assert tool_refused("render_contact_sheet", "{\"deliverable_id\":\"d\",${more}}") == message }
+    }
+    let plain = sheet_ask("{\"deliverable_id\":\"d\",\"cols\":null,\"timestamps_ticks\":null}")?
+    assert plain.cols == 3 && plain.max_width == 1200 && plain.times is .Spread { start: .None, end: .None, rows: 3 }
+    for (count, cols) in [(1u64, 1u32), (2, 2), (4, 2), (5, 3), (25, 5)] {
+        assert sheet_ask("{\"deliverable_id\":\"d\",\"timestamps_ticks\":[${"0,".repeat(count - 1)}0]}")?.cols == cols
+    }
+}
+
+test "frames are spread from the first tick of a range to its last" {
+    assert spread_ticks(0, 101, 5) == [0i64, 25, 50, 75, 100]
+    assert spread_ticks(10, 20, 3) == [10i64, 14, 19]
+    assert spread_ticks(7, 9, 1) == [7i64]
+    assert spread_ticks(0, 1, 3) == [0i64, 0, 0]
+    // No overflow on the longest timeline.
+    let long = spread_ticks(0, std.i64.MAX, 25)
+    assert long[24] == std.i64.MAX - 1 && long[12] > std.i64.MAX / 2 - 25 && long[12] <= std.i64.MAX / 2
+    assert range_within(.None, .None, 100)? == (0, 100) && range_within(.Some(5), .Some(6), 100)? == (5, 6)
+    for (start, end) in [(5i64, 5i64), (6, 5), (0, 101), (100, 100)] { assert (try range_within(.Some(start), .Some(end), 100)).is_err() }
+}
+
+test "a grid stays within its limits for every shape of frame, and leaves room for the labels" {
+    for (w, h) in [(1080u32, 1920u32), (1920, 1080), (128, 96), (1, 1), (16_384, 1), (1, 16_384)] {
+        for (cols, rows) in [(1u32, 1u32), (3, 3), (6, 4), (4, 6), (1, 6)] {
+            for max_width in [MIN_SHEET_WIDTH, DEFAULT_SHEET_WIDTH, MAX_SHEET_WIDTH] {
+                let p = plan_sheet(cols, rows, w, h, max_width)
+                assert p.width <= max_width && p.height <= MAX_SHEET_HEIGHT && p.frame_w >= 1 && p.frame_h >= 1 && p.frame_w <= w && p.frame_h <= h
+                assert p.cell_w >= p.frame_w && p.cell_w >= LABEL_CHARS * GLYPH_ADVANCE * p.zoom
+            }
+        }
+    }
+    let reel = plan_sheet(3, 3, 1080, 1920, 1200)
+    assert reel.height > 2200 && (reel.frame_w.to_i64() * 1920 - reel.frame_h.to_i64() * 1080).abs() <= 1920
+}
+
+test "times are written as they are read" {
+    for (ms, label) in [(0i64, "0:00.000"), (1_005, "0:01.005"), (61_050, "1:01.050"), (3_600_000, "1:00:00.000"), (359_999_999, "99:59:59.999")] { assert time_label(ms) == label }
+    let sheet = Sheet.blank(16, 8)
+    sheet.write("1", 1, 0, 1)
+    let drawn: Vec<str> = []
+    for y in 0..7u64 { drawn.push(std.text.join([if sheet.pixels[(y * 16 + x) * 4] == LABEL_WHITE { "#" } else { "." } for x in 1..6u64], "")) }
+    assert drawn == ["..#..", ".##..", "..#..", "..#..", "..#..", "..#..", ".###."]
+    // What does not fit is cut off.
+    sheet.write("88", 12, 5, 3)
+}
+
+const SECOND: i64 = 705_600_000
+
+/// A project with the timed Deliverable `d` of 3 seconds and 96 x 64: a red, a green and a blue second, and
+/// when `captioned` a caption in the last two that leaves the canvas. `still` is a static Deliverable.
+fn colors_project(root: str, captioned: bool) -> str needs { std.sys.Fs } fails { EditError, render.RenderError, std.sys.IoError } {
+    let folder = init_project_in(root, "colors", NOW)?.folder
+    std.sys.Fs.make_dir_all("${folder}/assets")?
+    let media: Vec<str> = []
+    let clips: Vec<str> = []
+    for i in 0..3u64 {
+        let pixels: Vec<u8> = []
+        for _ in 0..96 * 64u64 { for c in 0..4u64 { pixels.push(if c == i || c == 3 { 255u8 } else { 0u8 }) } }
+        let png = render.encode_png_rgba8_bytes(render.RgbaImageBuffer.new(96, 64, move pixels)?)?
+        std.sys.Fs.write("${folder}/assets/m${i}.png", png)?
+        media.push("\"m${i}\":{\"id\":\"m${i}\",\"kind\":\"image\",\"storage\":\"copied_asset\",\"asset_path\":\"assets/m${i}.png\",\"sha256\":\"${zonda.doc.sha256_bytes(png)}\",\"size_bytes\":${png.len()},\"width\":96,\"height\":64}")
+        clips.push("{\"id\":\"k${i}\",\"name\":\"K\",\"media_id\":\"m${i}\",\"timeline_in\":${i.to_i64() * SECOND},\"duration\":${SECOND},\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,\"transform\":{\"x\":48.0,\"y\":32.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0}}")
+    }
+    let black = "{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0}"
+    let caption = "{\"id\":\"cap\",\"name\":\"Words that leave the canvas\",\"media_id\":\"tx\",\"timeline_in\":${SECOND},\"duration\":${2 * SECOND},\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,\"transform\":{\"x\":90.0,\"y\":60.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0}}"
+    let captions = if captioned { ",{\"id\":\"cc\",\"name\":\"CC\",\"kind\":\"caption\",\"visible\":true,\"clips\":[${caption}]}" } else { "" }
+    let transcript = "{\"id\":\"tx\",\"language\":\"en\",\"asset_path\":\"assets/transcripts/tx.json\",\"sha256\":\"${"a".repeat(64)}\",\"size_bytes\":512,\"word_count\":1,\"duration\":${2 * SECOND}}"
+    let timeline = "{\"width\":96,\"height\":64,\"background\":${black},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":${3 * SECOND},\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"kind\":\"video\",\"visible\":true,\"clips\":[${std.text.join(clips, ",")}]}${captions}]}"
+    let page = "{\"id\":\"p\",\"name\":\"P\",\"width\":96,\"height\":64,\"background\":${black},\"layers\":[]}"
+    let text = "{\"schema_version\":1,\"title\":\"Colors\",\"created_at\":\"${NOW}\",\"updated_at\":\"${NOW}\",\"media\":{${std.text.join(media, ",")}},\"transcripts\":{\"tx\":${transcript}},\"compositions\":{\"c\":{\"id\":\"c\",\"name\":\"C\",\"body\":{\"kind\":\"timed\",\"timeline\":${timeline}}},\"s\":{\"id\":\"s\",\"name\":\"S\",\"body\":{\"kind\":\"static\",\"pages\":[${page}]}}},\"deliverables\":{\"d\":{\"id\":\"d\",\"name\":\"D\",\"composition_id\":\"c\",\"format\":\"mp4\",\"width\":96,\"height\":64},\"still\":{\"id\":\"still\",\"name\":\"S\",\"composition_id\":\"s\",\"format\":\"png\",\"width\":96,\"height\":64}},\"ext\":{}}"
+    let project = try { zonda.doc.Project.from_json_bytes(std.bytes.of_str(text))? } catch { e => fail EditError.Doc(e) }
+    let _ = try { zonda.doc.save_project_dir(folder, project)? } catch { e => fail EditError.Doc(e) }
+    folder
+}
+
+test "a contact sheet shows the frames of a film in order, and tells what it shows" {
+    provide {
+        Machine, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi, std.Unsafe
+    } {
+        let td = std.test.TempDir.with_prefix("zondad_sheet_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = colors_project(td.path(), false)?
+        let before = std.sys.Fs.read("${folder}/zonda.json")?
+        let d = desk_for(folder)?
+        let (told, change) = d.called("render_contact_sheet", "{\"deliverable_id\":\"d\",\"cols\":3,\"rows\":1}")?
+        assert change is .None && !told.starts_with("refused")
+        let last = 3 * SECOND - 1
+        assert told.contains("\"cols\":3") && told.contains("\"rows\":1") && told.contains("\"timestamps_ticks\":[0,${last / 2},${last}]") && told.contains("\"timestamps_ms\":[0,1499,2999]")
+        assert told.contains("\"diagnostics\":[]") && told.contains("\"total_count\":0") && told.contains("\"truncated\":false") && told.contains("\"tile_width\":96") && told.contains("\"tile_height\":64")
+        let found = parse_json(told)?
+        let path = match found.get_view("output_path") { .Some(v) => v.as_str() ?? "", .None => "" }
+        assert path.starts_with("${std.sys.Fs.resolve(folder)?}/.zonda/cache/qa/qa-d-sheet-3x1-") && path.ends_with(".png")
+        let file = std.sys.Fs.read(path)?
+        assert told.contains("\"sha256\":\"${zonda.doc.sha256_bytes(file)}\"")
+        let grid = render.decode_png_bytes(file)?
+        let plan = plan_sheet(3, 1, 96, 64, DEFAULT_SHEET_WIDTH)
+        assert grid.width == plan.width && grid.height == plan.height && told.contains("\"width\":${grid.width}") && told.contains("\"height\":${grid.height}")
+        for i in 0..3u64 {
+            // The middle of the frame has its color, and there is a label over it.
+            let x = (SHEET_GAP + plan.cell_w / 2).to_u64() + i * (plan.cell_w + SHEET_GAP).to_u64()
+            let at = ((SHEET_GAP + plan.label_h + 32).to_u64() * grid.width.to_u64() + x) * 4
+            for c in 0..3u64 { assert grid.pixels[at + c] == if c == i { 255u8 } else { 0u8 } }
+            let lit: u64 = 0
+            for y in SHEET_GAP.to_u64()..(SHEET_GAP + plan.label_h).to_u64() {
+                for dx in 0..plan.cell_w.to_u64() / 2 { if grid.pixels[(y * grid.width.to_u64() + x - dx) * 4] == LABEL_WHITE { lit += 1 } }
+            }
+            assert lit > 100
+        }
+        // Times may be named, in any order and again, and there may be less of them than tiles.
+        let (exact, _) = d.called("render_contact_sheet", "{\"deliverable_id\":\"d\",\"timestamps_ticks\":[${2 * SECOND},0,0],\"max_width\":480}")?
+        assert exact.contains("\"timestamps_ticks\":[${2 * SECOND},0,0]") && exact.contains("\"cols\":2") && exact.contains("\"rows\":2")
+        assert std.sys.Fs.read("${folder}/zonda.json")? == before
+
+        for (args, why) in [
+            ("\"deliverable_id\":\"still\"", "only timed Deliverables"),
+            ("\"deliverable_id\":\"gone\"", "deliverable `gone` not found"),
+            ("\"deliverable_id\":\"../d\"", "deliverable_id"),
+            ("\"deliverable_id\":\"d\",\"end_ticks\":${3 * SECOND + 1}", "must be a part of"),
+            ("\"deliverable_id\":\"d\",\"start_ticks\":${SECOND},\"end_ticks\":${SECOND}", "must be a part of"),
+            ("\"deliverable_id\":\"d\",\"timestamps_ticks\":[0,${3 * SECOND}]", "out of range"),
+        ] {
+            let (said, _) = d.called("render_contact_sheet", "{${args}}")?
+            assert said.starts_with("refused") && said.contains(why)
+        }
+        let elsewhere = d.called("render_contact_sheet", "{\"deliverable_id\":\"d\",\"project_dir\":\"/tmp\"}")?.0
+        assert elsewhere.contains("scoped strictly to its bound Project")
+
+        // The cache must not lead out of the project.
+        let outside = std.path.join(td.path(), "outside")
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.Fs.rename("${folder}/.zonda/cache/qa", "${folder}/.zonda/cache/old")?
+        std.sys.Fs.symlink(outside, "${folder}/.zonda/cache/qa")?
+        assert d.called("render_contact_sheet", "{\"deliverable_id\":\"d\"}")?.0.starts_with("refused")
+        assert std.sys.Fs.list(outside)?.is_empty()
+    }
+}
+
+test "a finding that several frames have is told once, with their times" {
+    let all: Vec<SheetFinding> = []
+    assert !add_findings(mut all, ["{\"a\":1}", "{\"b\":1}"], 0)
+    assert !add_findings(mut all, ["{\"b\":1}"], 40)
+    assert all.len() == 2 && all[0].at_ms == [0i64] && all[1].json == "{\"b\":1}" && all[1].at_ms == [0i64, 40]
+    let many: Vec<str> = ["{\"n\":${i}}" for i in 0..MAX_SHEET_DIAGNOSTICS]
+    assert add_findings(mut all, many, 80) && all.len() == MAX_SHEET_DIAGNOSTICS
+    assert !add_findings(mut all, ["{\"b\":1}"], 120) && all[1].at_ms.len() == 3
+}
+
+test "layout findings of all the frames are in the answer, with the times they are seen at" {
+    provide {
+        Machine, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi, std.Unsafe
+    } {
+        let td = std.test.TempDir.with_prefix("zondad_sheet_found_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let d = desk_for(colors_project(td.path(), true)?)?
+        let (told, _) = d.called("render_contact_sheet", "{\"deliverable_id\":\"d\",\"timestamps_ticks\":[0,${SECOND},${2 * SECOND}]}")?
+        assert !told.starts_with("refused")
+        // The same as each frame has by itself.
+        assert d.called("inspect_layout_diagnostics", "{\"deliverable_id\":\"d\",\"ticks\":0}")?.0.contains("\"total_count\":0")
+        let alone = parse_json(d.called("inspect_layout_diagnostics", "{\"deliverable_id\":\"d\",\"ticks\":${SECOND}}")?.0)?
+        let findings = alone.get_view("diagnostics") ?? { assert false; return }
+        assert findings.len() > 0 && told.contains("\"total_count\":${2 * findings.len()}")
+        for i in 0..findings.len() {
+            let one = findings.at_view(i) ?? { assert false; return }
+            assert told.contains("{\"diagnostic\":${zonda.acp.encode_json_value_canonical(one)},\"timestamps_ms\":[1000,2000]}")
+        }
+    }
+}

@@ -1,0 +1,171 @@
+/// `inspect_mix` measures sounds whose levels are known.
+namespace mix
+
+/// Channel samples of a sine at `freq_hz`, the same in both channels.
+priv fn sine(freq_hz: f64, amplitude: f64, frames: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..frames {
+        let v = (std.f64.sin(2.0 * std.f64.PI * freq_hz * i.to_f64() / 48_000.0) * amplitude).to_f32()
+        out.push(v)
+        out.push(v)
+    }
+    out
+}
+
+priv fn near(found: Option<f64>, wanted: f64, tolerance: f64) -> bool {
+    let .Some(it) = found else { return false }
+    std.f64.abs(it - wanted) <= tolerance
+}
+
+/// A Project in `root` with the timed Composition `c` of `seconds` and a WAV file for each of `media`: its
+/// name, frequency, amplitude and length in seconds.
+priv fn sounding_project(root: str, seconds: i64, media: Vec<(str, f64, f64, f64)>) -> (str, zonda.doc.Project) needs { std.sys.Fs } fails { std.sys.IoError, zonda.doc.DocError } {
+    let (folder, _) = init_test_project(root, "Sounds", "2026-12-15T10:00:00Z")?
+    let entries: Vec<str> = []
+    for (name, freq, amplitude, length) in media {
+        let file = "$folder/assets/${name}.wav"
+        write_sine_wav(file, 48_000u32, 2u16, freq, amplitude, length)?
+        let bytes = std.sys.Fs.read(file)?
+        entries.push("\"$name\":{\"id\":\"$name\",\"kind\":\"audio\",\"storage\":\"copied_asset\",\"asset_path\":\"assets/${name}.wav\",\"sha256\":\"${zonda.doc.sha256_bytes(bytes)}\",\"size_bytes\":${bytes.len()},\"width\":0,\"height\":0}")
+    }
+    let timeline = "{\"width\":64,\"height\":64,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":${seconds * 705_600_000},\"tracks\":[]}"
+    let text = "{\"schema_version\":1,\"title\":\"T\",\"created_at\":\"2026-12-15T10:00:00Z\",\"updated_at\":\"2026-12-15T10:00:00Z\",\"media\":{${std.text.join(entries, ",")}},\"compositions\":{\"c\":{\"id\":\"c\",\"name\":\"C\",\"body\":{\"kind\":\"timed\",\"timeline\":$timeline}}},\"ext\":{}}"
+    (folder, zonda.doc.Project.from_json_bytes(std.bytes.of_str(text))?)
+}
+
+/// A clip that plays `media` from `at_ms` for `ms`, `source_ms` into it, at `num`/2 of its speed.
+priv fn playing(media: str, at_ms: i64, ms: i64, source_ms: i64, num: i64, gain: f32) -> zonda.doc.AudioClip fails { zonda.time.TimeError } {
+    zonda.doc.AudioClip {
+        id: "clip-$media-$at_ms", name: media.clone(), media_id: media.clone(),
+        timeline_in: zonda.time.Ticks.from_millis(at_ms)?, duration: zonda.time.Ticks.from_millis(ms)?, source_in: zonda.time.Ticks.from_millis(source_ms)?,
+        playback_rate: zonda.time.Rational.new(num, 2)?, gain,
+    }
+}
+
+priv fn track(id: str, gain: f32, muted: bool, clips: Vec<zonda.doc.AudioClip>) -> zonda.doc.AudioTrack {
+    zonda.doc.AudioTrack { id: id.clone(), name: "Track $id", gain, muted, clips: clips.clone() }
+}
+
+test "a sine of 1 kHz in both channels is as loud in LUFS as its peak in dBFS" {
+    // BS.1770 defines the scale so: 997 Hz at full scale in one channel is -3.01 LUFS.
+    for amplitude in [0.1f64, 0.5] {
+        let level = 20.0 * std.f64.log10(amplitude)
+        assert near(integrated_loudness(sine(997.0, amplitude, 96_000)), level, 0.05)
+    }
+    // K-weighting hears less of a low tone: at 60 Hz about 3 LU.
+    let low = integrated_loudness(sine(60.0, 0.1, 96_000)) ?? 0.0
+    assert low < -21.5 && low > -25.0
+    assert integrated_loudness(sine(997.0, 0.00001, 96_000)) is .None
+    assert integrated_loudness(sine(997.0, 0.5, 19_199)) is .None && integrated_loudness(sine(997.0, 0.5, 19_200)) is .Some(_)
+}
+
+test "quiet parts do not count towards the integrated loudness" {
+    let samples = sine(997.0, 0.1, 144_000)
+    for v in sine(997.0, 0.001, 144_000) { samples.push(v) }
+    // Without the relative gate it would be 3 LU less.
+    assert near(integrated_loudness(samples), -20.0, 0.35)
+}
+
+test "the true peak is found between the samples" {
+    // A quarter of the sample rate, 45 degrees off: every sample is 0.707 of the amplitude.
+    let samples: Vec<f32> = []
+    for i in 0..4_800u64 {
+        let v = (0.5 * std.f64.sin(std.f64.PI / 2.0 * i.to_f64() + std.f64.PI / 4.0)).to_f32()
+        samples.push(v)
+        samples.push(0.0f32)
+    }
+    let found = true_peak(samples)
+    assert found > 0.49 && found < 0.53
+    assert true_peak([]) == 0.0
+}
+
+test "runs of sound are joined over pauses, and only long pauses are silence" {
+    let peaks: Vec<f64> = []
+    for step in 0..200u64 { peaks.push(if (step >= 10 && step < 20) || (step >= 69 && step < 80) || step == 130 { 0.5 } else { 0.0005 }) }
+    // 49 steps apart, then 50, and 69 at the end.
+    let sounds = sounding_steps(peaks)
+    assert sounds == [(10u64, 80u64), (130u64, 131u64)]
+    assert silent_steps(sounds, 200) == [(80u64, 130u64), (131u64, 200u64)]
+    assert silent_steps([], 3) == [(0u64, 3u64)]
+    // Times are on the timeline, and the last step can end early.
+    assert shown_spans([(1u64, 2u64)], 48_000, 700) == [Span { start_ms: 1010, end_ms: 1015 }]
+}
+
+test "each track is measured with its gains, trims and mutes, and the mix as it is heard" {
+    provide { MixFfi, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda_inspect_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (folder, project) = sounding_project(tmp.join("p")?, 4, [("tone", 997.0, 0.5, 3.0), ("other", 440.0, 0.5, 4.0)])?
+        // -20 dBFS: 0.5 * 0.5 * 0.4. From 0.5 s to 1.5 s, and a muted clip later.
+        let muted_clip = playing("tone", 2500, 500, 0, 2, 1.0f32)?
+        muted_clip.muted = true
+        project.add_audio_track("c", track("voice", 0.5f32, false, [playing("tone", 500, 1000, 1000, 2, 0.4f32)?, muted_clip]))?
+        project.add_audio_track("c", track("music", 1.0f32, true, [playing("other", 0, 4000, 0, 2, 1.0f32)?]))?
+        let second = zonda.time.Ticks.from_seconds(1)?
+        let report = inspect_mix(folder, project, "c", zonda.time.ZERO, zonda.time.Ticks.from_seconds(4)?)?
+
+        assert report.frames == 192_000
+        assert near(report.peak_dbfs, -20.0, 0.02) && near(report.true_peak_dbfs, -20.0, 0.1) && std.f64.abs(report.peak - 0.1) < 0.0002
+        // 7 whole blocks, and on each side 3 that the sound fills in part: 10 LU * log10((7 + 2 * 1.5) / 13).
+        assert near(report.integrated_lufs, -21.14, 0.05) && report.clipped_frames == 0 && report.clipped_runs == 0
+        assert report.silence == [Span { start_ms: 0, end_ms: 500 }, Span { start_ms: 1500, end_ms: 4000 }] && report.silence_count == 2
+        let voice = report.tracks[0]
+        assert voice.track_id == "voice" && voice.name == "Track voice" && !voice.muted && !voice.is_video
+        assert near(voice.peak_dbfs, -20.0, 0.02) && near(voice.rms_dbfs, -23.01, 0.05) && voice.active == [Span { start_ms: 500, end_ms: 1500 }]
+        let music = report.tracks[1]
+        assert music.muted && music.rms_dbfs is .None && music.peak_dbfs is .None && music.active.is_empty() && music.active_count == 0
+
+        // A part of it, whose times are still those of the timeline.
+        let part = inspect_mix(folder, project, "c", second, zonda.time.Ticks.from_seconds(3)?)?
+        assert part.frames == 96_000 && part.tracks[0].active == [Span { start_ms: 1000, end_ms: 1500 }]
+        assert part.silence == [Span { start_ms: 1500, end_ms: 3000 }]
+        // Nothing sounds there.
+        let none = inspect_mix(folder, project, "c", zonda.time.Ticks.from_seconds(3)?, zonda.time.Ticks.from_seconds(4)?)?
+        assert none.integrated_lufs is .None && none.true_peak_dbfs is .None && none.peak_dbfs is .None && none.peak == 0.0
+        assert none.silence == [Span { start_ms: 3000, end_ms: 4000 }]
+
+        for (from, to) in [(-1i64, 5i64), (5, 5), (6, 5), (0, 4 * 705_600_000 + 1)] {
+            assert (try inspect_mix(folder, project, "c", zonda.time.Ticks.new(from), zonda.time.Ticks.new(to))).is_err()
+        }
+    }
+}
+
+test "a part of the timeline sounds exactly as it does in the whole mix" {
+    provide { MixFfi, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda_inspect_part_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (folder, project) = sounding_project(tmp.join("p")?, 2, [("tone", 440.0, 0.4, 6.0)])?
+        // At 1x and at 1.5x, from places that are not whole seconds.
+        project.add_audio_track("c", track("a", 1.0f32, false, [playing("tone", 100, 1700, 333, 2, 1.0f32)?]))?
+        project.add_audio_track("c", track("b", 1.0f32, false, [playing("tone", 250, 1500, 777, 3, 0.7f32)?]))?
+        let plan = zonda.doc.eval_audio_plan(project, "c")?
+        let whole: Vec<f64> = []
+        let part: Vec<f64> = []
+        let statuses: Map<str, SourceAudioProbeStatus> = Map.new()
+        for span in plan.spans {
+            add_span(folder, project, span, 0, 96_000, mut whole, mut statuses)?
+            add_span(folder, project, span, 30_001, 70_000, mut part, mut statuses)?
+        }
+        assert whole.len() == 192_000 && part.len() == 2 * 39_999
+        let same = true
+        for i in 0..part.len() { same = same && part[i] == whole[60_002 + i] }
+        assert same
+    }
+}
+
+test "clipping is counted before the limiter hides it" {
+    provide { MixFfi, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda_inspect_clip_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (folder, project) = sounding_project(tmp.join("p")?, 3, [("tone", 997.0, 0.8, 3.0)])?
+        // Alone it is at -1.9 dBFS; from 1 s to 1.5 s twice of it is at +4.1.
+        project.add_audio_track("c", track("a", 1.0f32, false, [playing("tone", 0, 3000, 0, 2, 1.0f32)?]))?
+        project.add_audio_track("c", track("b", 1.0f32, false, [playing("tone", 1000, 500, 1000, 2, 1.0f32)?]))?
+        let report = inspect_mix(folder, project, "c", zonda.time.ZERO, zonda.time.Ticks.from_seconds(3)?)?
+        assert near(report.unlimited_peak_dbfs, 4.08, 0.02) && report.peak <= 1.0 && report.peak > 0.99
+        assert report.clipped_at_ms == [1000u64] && report.clipped_runs == 1
+        // |1.6 sin| is over 0.98855 for 57.6 % of the time.
+        assert report.clipped_frames > 13_700 && report.clipped_frames < 13_950
+        for t in report.tracks { assert near(t.peak_dbfs, -1.94, 0.02) }
+    }
+}

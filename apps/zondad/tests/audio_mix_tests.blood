@@ -1,0 +1,99 @@
+/// `inspect_audio_mix` as an agent calls it. What it measures is tested in `mix`.
+namespace zondad
+
+/// 48 kHz stereo with a tone of 1 kHz in both channels, as a 16-bit WAV file.
+fn tone_wav(seconds: u64, amplitude: f64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let put = seconds * 48_000 * 4
+    out.push_str("RIFF")
+    push_little(mut out, 36 + put, 4)
+    out.push_str("WAVEfmt ")
+    for (value, bytes) in [(16u64, 4u64), (1, 2), (2, 2), (48_000, 4), (192_000, 4), (4, 2), (16, 2)] { push_little(mut out, value, bytes) }
+    out.push_str("data")
+    push_little(mut out, put, 4)
+    for i in 0..seconds * 48_000 {
+        let v = std.f64.round(std.f64.sin(2.0 * std.f64.PI * i.to_f64() / 48.0) * amplitude * 32_767.0).to_i64()
+        let sample = (if v < 0 { v + 65_536 } else { v }).to_u64()
+        push_little(mut out, sample, 2)
+        push_little(mut out, sample, 2)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn push_little(mut out: std.bytes.Bytes, value: u64, bytes: u64) { for i in 0..bytes { out.push_byte(((value >> (8 * i)) & 255).to_u8()) } }
+
+/// The project of `colors_project` with a tone at -20 dBFS from 1 s to 2 s, and a muted track.
+fn sounding_colors(root: str) -> str needs { std.sys.Fs } fails { EditError, render.RenderError, std.sys.IoError, zonda.doc.DocError } {
+    let folder = colors_project(root, false)?
+    let wav = tone_wav(2, 0.2)
+    std.sys.Fs.write("${folder}/assets/tone.wav", wav)?
+    let project = zonda.doc.load_project_dir(folder)?
+    project.media.insert("tone", zonda.doc.SmartMedia { id: "tone", kind: .Audio, storage: .CopiedAsset, asset_path: "assets/tone.wav", sha256: zonda.doc.sha256_bytes(wav), size_bytes: wav.len(), width: 0, height: 0 })
+    let one = zonda.time.Rational.new(1, 1) ?? fail zonda.doc.DocError.InvalidField { field: "rate", reason: "" }
+    let clip = zonda.doc.AudioClip {
+        id: "a", name: "A", media_id: "tone", timeline_in: zonda.time.Ticks.new(SECOND), duration: zonda.time.Ticks.new(SECOND),
+        source_in: zonda.time.Ticks.new(SECOND / 2), playback_rate: one, gain: 0.5f32,
+    }
+    let unheard = clip.clone()
+    unheard.id = "b"
+    project.add_audio_track("c", zonda.doc.AudioTrack { id: "voice", name: "Voice \"1\"", gain: 1.0f32, clips: [clip] })?
+    project.add_audio_track("c", zonda.doc.AudioTrack { id: "music", name: "Music", gain: 1.0f32, muted: true, clips: [unheard] })?
+    let _ = zonda.doc.save_project_dir(folder, project)?
+    folder
+}
+
+test "an agent measures the sound of a film without exporting it" {
+    provide {
+        Machine, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi, std.Unsafe
+    } {
+        let td = std.test.TempDir.with_prefix("zondad_audio_mix_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = sounding_colors(td.path())?
+        let before = std.sys.Fs.read("${folder}/zonda.json")?
+        let d = desk_for(folder)?
+        let (told, change) = d.called("inspect_audio_mix", "{\"deliverable_id\":\"d\"}")?
+        assert change is .None
+        for part in [
+            "\"start_ticks\":0", "\"end_ticks\":${3 * SECOND}", "\"duration_ms\":3000", "\"sample_rate\":48000", "\"channels\":2", "\"peak\":0.1,", "\"peak_dbfs\":-20.0,",
+            "\"clipping\":{\"count\":0,\"peak_dbfs\":-20.0,\"run_count\":0,\"threshold_dbfs\":-0.1,\"timestamps_ms\":[]}",
+            "\"silence_spans\":[{\"end_ms\":1000,\"start_ms\":0},{\"end_ms\":3000,\"start_ms\":2000}]", "\"silence_span_count\":2",
+            "{\"active_range_count\":0,\"active_ranges_ms\":[],\"kind\":\"video\",\"muted\":false,\"name\":\"T\",\"peak_dbfs\":null,\"rms_dbfs\":null,\"track_id\":\"t\"}",
+            "{\"active_range_count\":1,\"active_ranges_ms\":[{\"end_ms\":2000,\"start_ms\":1000}],\"kind\":\"audio\",\"muted\":false,\"name\":\"Voice \\\"1\\\"\",\"peak_dbfs\":-20.0,\"rms_dbfs\":-23.01,\"track_id\":\"voice\"}",
+            "{\"active_range_count\":0,\"active_ranges_ms\":[],\"kind\":\"audio\",\"muted\":true,\"name\":\"Music\",\"peak_dbfs\":null,\"rms_dbfs\":null,\"track_id\":\"music\"}",
+        ] { assert told.contains(part) }
+        // The second of sound, whose level in LUFS is that of its peak.
+        let second = parse_json(d.called("inspect_audio_mix", "{\"deliverable_id\":\"d\",\"start_ticks\":${SECOND},\"end_ticks\":${2 * SECOND}}")?.0)?
+        let lufs = match second.get_view("integrated_lufs") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+        assert std.f64.abs(lufs + 20.0) < 0.1
+        let (silent, _) = d.called("inspect_audio_mix", "{\"deliverable_id\":\"d\",\"end_ticks\":${SECOND}}")?
+        for part in ["\"integrated_lufs\":null", "\"true_peak_dbfs\":null", "\"peak_dbfs\":null", "\"peak\":0", "\"silence_spans\":[{\"end_ms\":1000,\"start_ms\":0}]"] { assert silent.contains(part) }
+
+        assert std.sys.Fs.read("${folder}/zonda.json")? == before && !std.sys.Fs.exists("${folder}/.zonda/cache/qa")?
+        for (args, why) in [
+            ("\"deliverable_id\":\"still\"", "only timed Deliverables"),
+            ("\"deliverable_id\":\"gone\"", "deliverable `gone` not found"),
+            ("\"deliverable_id\":\"../d\"", "deliverable_id"),
+            ("\"deliverable_id\":\"d\",\"end_ticks\":${3 * SECOND + 1}", "must be a part of"),
+        ] {
+            let (said, _) = d.called("inspect_audio_mix", "{${args}}")?
+            assert said.starts_with("refused") && said.contains(why)
+        }
+        assert d.called("inspect_audio_mix", "{\"deliverable_id\":\"d\",\"project_dir\":\"/tmp\"}")?.0.contains("scoped strictly to its bound Project")
+    }
+}
+
+test "only five minutes of a long film are measured at once" {
+    provide { Machine, mix.MixFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_audio_long_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = init_project_in(td.path(), "long", NOW)?.folder
+        let timeline = "{\"width\":64,\"height\":64,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":${7200 * SECOND},\"tracks\":[]}"
+        let text = "{\"schema_version\":1,\"title\":\"L\",\"created_at\":\"${NOW}\",\"updated_at\":\"${NOW}\",\"compositions\":{\"c\":{\"id\":\"c\",\"name\":\"C\",\"body\":{\"kind\":\"timed\",\"timeline\":${timeline}}}},\"deliverables\":{\"d\":{\"id\":\"d\",\"name\":\"D\",\"composition_id\":\"c\",\"format\":\"mp4\",\"width\":64,\"height\":64}},\"ext\":{}}"
+        let project = zonda.doc.Project.from_json_bytes(std.bytes.of_str(text))?
+        let why = try { let _ = audio_mix_answer(folder, project, "d", .None, .None)?; "" } catch { e => tool_error(e) }
+        assert why.contains("at most 300 seconds") && why.contains("`start_ticks` and `end_ticks`")
+        let last = audio_mix_answer(folder, project, "d", .Some(6900 * SECOND), .None)?
+        assert last.structured.contains("\"duration_ms\":300000") && last.structured.contains("\"silence_spans\":[{\"start_ms\":6900000,\"end_ms\":7200000}]")
+    }
+}

@@ -1,0 +1,281 @@
+/// `render_contact_sheet`: frames of a timed Deliverable side by side in one picture, for agents to look
+/// at motion and pacing.
+namespace zondad
+
+const MAX_SHEET_SIDE: u32 = 6
+const MAX_SHEET_TILES: u64 = 25
+const DEFAULT_SHEET_SIDE: u32 = 3
+const DEFAULT_SHEET_WIDTH: u32 = 1200
+const MIN_SHEET_WIDTH: u32 = 480
+/// What a preview shows at most (`pkg/picture/preview.blood`).
+const MAX_SHEET_WIDTH: u32 = 1568
+const MAX_SHEET_HEIGHT: u32 = 2400
+const MAX_SHEET_DIAGNOSTICS: u64 = 64
+const SHEET_GAP: u32 = 4
+const TICKS_PER_MS: i64 = zonda.time.TICKS_PER_SECOND / 1000
+
+/// Which frames a contact sheet shows.
+enum SheetTimes {
+    /// `rows` full rows of them, spread evenly from `start` up to `end`, in ticks.
+    Spread { start: Option<i64>, end: Option<i64>, rows: u32 },
+    /// These, in ticks.
+    Exact { ticks: Vec<i64> },
+}
+
+struct ContactSheetAsk { deliverable_id: str, times: SheetTimes, cols: u32, max_width: u32 }
+
+/// Reads what `render_contact_sheet` is asked for.
+fn contact_sheet_in(args: ToolArgs) -> ContactSheetAsk fails { Failure } {
+    let deliverable_id = args.needed("deliverable_id")?
+    let start = args.ticks("start_ticks")?
+    let end = args.ticks("end_ticks")?
+    let asked_cols = args.whole("cols", 1, MAX_SHEET_SIDE)?
+    let asked_rows = args.whole("rows", 1, MAX_SHEET_SIDE)?
+    let max_width = args.whole("max_width", MIN_SHEET_WIDTH, MAX_SHEET_WIDTH)? ?? DEFAULT_SHEET_WIDTH
+    if args.tick_list("timestamps_ticks", MAX_SHEET_TILES)? is .Some(ticks) {
+        if start.is_some() || end.is_some() || asked_rows.is_some() {
+            fail Failure { message: "specify either `timestamps_ticks` or `start_ticks`, `end_ticks` and `rows`, not both" }
+        }
+        let cols = asked_cols ?? about_square(ticks.len())
+        if sheet_rows(ticks.len(), cols) > MAX_SHEET_SIDE { fail Failure { message: "${ticks.len()} timestamps need more than ${cols} `cols`, since there are at most ${MAX_SHEET_SIDE} rows" } }
+        return ContactSheetAsk { deliverable_id, times: .Exact { ticks }, cols, max_width }
+    }
+    let cols = asked_cols ?? DEFAULT_SHEET_SIDE
+    let rows = asked_rows ?? DEFAULT_SHEET_SIDE
+    if cols.to_u64() * rows.to_u64() > MAX_SHEET_TILES { fail Failure { message: "`cols` times `rows` must be at most ${MAX_SHEET_TILES}" } }
+    ContactSheetAsk { deliverable_id, times: .Spread { start, end, rows }, cols, max_width }
+}
+
+/// The columns of the smallest square grid that holds `count` tiles.
+fn about_square(count: u64) -> u32 {
+    let side: u32 = 1
+    while side.to_u64() * side.to_u64() < count { side += 1 }
+    side
+}
+
+fn sheet_rows(count: u64, cols: u32) -> u32 { ((count + cols.to_u64() - 1) / cols.to_u64()).to_u32() }
+
+/// The Composition of a Deliverable, which must be timed, and its duration in ticks.
+fn timed_composition(project: zonda.doc.Project, deliverable_id: str) -> (str, i64) fails { EditError } {
+    let .Some(deliverable) = project.deliverables.get_view(deliverable_id) else { fail not_found("deliverable `${deliverable_id}` not found") }
+    let .Some(composition) = project.compositions.get_view(deliverable.composition_id) else { fail not_found("composition `${deliverable.composition_id}` not found") }
+    match composition.body {
+        .Timed { timeline } => (composition.id.clone(), timeline.duration.as_i64()),
+        .Static { .. } => fail turned_down("deliverable `${deliverable_id}` binds static composition `${composition.id}`; only timed Deliverables have a timeline"),
+    }
+}
+
+fn turned_down(reason: str) -> EditError { EditError.Chat(.HostRejected { reason: reason.clone() }) }
+
+/// The range from `start` up to `end` of a timeline of `duration` ticks, or all of it.
+fn range_within(start: Option<i64>, end: Option<i64>, duration: i64) -> (i64, i64) fails { EditError } {
+    let from = start ?? 0
+    let to = end ?? duration
+    if from < 0 || from >= to || to > duration { fail turned_down("range [${from}, ${to}) of `start_ticks` and `end_ticks` must be a part of [0, ${duration})") }
+    (from, to)
+}
+
+/// `count` ticks from `start` up to `end`, of which the first and the last are the ends of the range.
+fn spread_ticks(start: i64, end: i64, count: u64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let steps = std.num.max(count.to_i64() - 1, 1)
+    let whole = (end - 1 - start) / steps
+    let rest = (end - 1 - start) % steps
+    for i in 0..count.to_i64() { out.push(start + whole * i + rest * i / steps) }
+    out
+}
+
+/// Where everything in a contact sheet is, in pixels. The frame is in the middle of its cell, below the label.
+@derive(Copy, Eq, Show)
+struct SheetPlan { cols: u32, rows: u32, frame_w: u32, frame_h: u32, cell_w: u32, label_h: u32, zoom: u32, width: u32, height: u32 }
+
+fn plan_sheet(cols: u32, rows: u32, frame_w: u32, frame_h: u32, max_width: u32) -> SheetPlan {
+    let room_w = (max_width - SHEET_GAP * (cols + 1)) / cols
+    // The label's size follows from the room, not from the frame, so that it can be read next to a narrow one.
+    let zoom = std.num.clamp(room_w / (LABEL_CHARS * GLYPH_ADVANCE), 1, 3)
+    let label_w = LABEL_CHARS * GLYPH_ADVANCE * zoom
+    let label_h = (GLYPH_H + 4) * zoom
+    let room_h = (MAX_SHEET_HEIGHT - SHEET_GAP * (rows + 1)) / rows - label_h
+    // Fit into the room, never larger than it is.
+    let (w, h) = (frame_w.to_u64(), frame_h.to_u64())
+    let (num, den) = if w * room_h.to_u64() > h * room_w.to_u64() { (room_w.to_u64(), w) } else { (room_h.to_u64(), h) }
+    let small_w = if num >= den { frame_w } else { std.num.max(w * num / den, 1).to_u32() }
+    let small_h = if num >= den { frame_h } else { std.num.max(h * num / den, 1).to_u32() }
+    let cell_w = std.num.max(small_w, label_w)
+    SheetPlan {
+        cols, rows, frame_w: small_w, frame_h: small_h, cell_w, label_h, zoom,
+        width: SHEET_GAP + cols * (cell_w + SHEET_GAP), height: SHEET_GAP + rows * (small_h + label_h + SHEET_GAP),
+    }
+}
+
+// ---- Drawing ----
+
+const GLYPH_W: u32 = 5
+const GLYPH_H: u32 = 7
+const GLYPH_ADVANCE: u32 = 6
+/// `h:mm:ss.mmm` and a bit, which makes room for labels on films of up to 100 hours.
+const LABEL_CHARS: u32 = 12
+const SHEET_GRAY: u8 = 24
+const LABEL_WHITE: u8 = 255
+
+/// The rows of a character of a time, of which the lowest 5 bits are its pixels, from left to right.
+fn glyph(c: u8) -> [u8; 7] {
+    match c {
+        '0' => [0b01110u8, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
+        '1' => [0b00100u8, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        '2' => [0b01110u8, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111],
+        '3' => [0b11111u8, 0b00010, 0b00100, 0b00010, 0b00001, 0b10001, 0b01110],
+        '4' => [0b00010u8, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
+        '5' => [0b11111u8, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
+        '6' => [0b00110u8, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110],
+        '7' => [0b11111u8, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
+        '8' => [0b01110u8, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
+        '9' => [0b01110u8, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
+        ':' => [0b00000u8, 0b00100, 0b00100, 0b00000, 0b00100, 0b00100, 0b00000],
+        _ => [0b00000u8, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100],
+    }
+}
+
+/// `ms` as `m:ss.mmm`, or `h:mm:ss.mmm`.
+fn time_label(ms: i64) -> str {
+    let end = "${padded(ms / 1000 % 60, 2)}.${padded(ms % 1000, 3)}"
+    let minutes = ms / 60_000
+    if minutes < 60 { "${minutes}:${end}" } else { "${minutes / 60}:${padded(minutes % 60, 2)}:${end}" }
+}
+
+/// `n` with zeros before it, up to `digits` of them.
+fn padded(n: i64, digits: u64) -> str {
+    let out = "${n}"
+    while out.len() < digits { out = "0${out}" }
+    out
+}
+
+/// An opaque picture that tiles are put on.
+struct Sheet { width: u32, height: u32, pixels: Vec<u8> }
+
+fn Sheet.blank(width: u32, height: u32) -> Sheet {
+    let total = width.to_u64() * height.to_u64()
+    let pixels: Vec<u8> = Vec.with_capacity(total * 4)
+    for _ in 0..total { for v in [SHEET_GRAY, SHEET_GRAY, SHEET_GRAY, 255] { pixels.push(v) } }
+    Sheet { width, height, pixels }
+}
+
+/// Puts `picture` with its upper left corner at (`x`, `y`). The sheet shows through where it is not opaque.
+fn Sheet.put(mut s: Sheet, picture: zonda.picture.RgbaImageBuffer, x: u32, y: u32) {
+    for row in 0..std.num.min(picture.height, s.height.saturating_sub(y)).to_u64() {
+        for col in 0..std.num.min(picture.width, s.width.saturating_sub(x)).to_u64() {
+            let from = (row * picture.width.to_u64() + col) * 4
+            let to = ((y.to_u64() + row) * s.width.to_u64() + x.to_u64() + col) * 4
+            let alpha = picture.pixels[from + 3].to_u32()
+            for c in 0..3u64 {
+                let mixed = picture.pixels[from + c].to_u32() * alpha + s.pixels[to + c].to_u32() * (255 - alpha)
+                s.pixels[to + c] = ((mixed + 127) / 255).to_u8()
+            }
+        }
+    }
+}
+
+/// Writes `label` with its upper left corner at (`x`, `y`), each pixel `zoom` wide and high.
+fn Sheet.write(mut s: Sheet, label: str, x: u32, y: u32, zoom: u32) {
+    for at in 0..label.len() {
+        let rows = glyph(label.byte(at))
+        for dy in 0..GLYPH_H * zoom {
+            for dx in 0..GLYPH_W * zoom {
+                if (rows[(dy / zoom).to_u64()] >> (GLYPH_W - 1 - dx / zoom).to_u8()) & 1 == 0 { continue }
+                let px = x + at.to_u32() * GLYPH_ADVANCE * zoom + dx
+                if px >= s.width || y + dy >= s.height { continue }
+                let to = ((y + dy).to_u64() * s.width.to_u64() + px.to_u64()) * 4
+                for c in 0..3u64 { s.pixels[to + c] = LABEL_WHITE }
+            }
+        }
+    }
+}
+
+// ---- The tool ----
+
+/// A layout finding and the times of the frames that have it.
+struct SheetFinding { json: str, at_ms: Vec<i64> }
+
+/// Renders a contact sheet into the project's QA cache, and shows it as `render_frame` shows its picture.
+fn contact_sheet_answer(
+    folder: str,
+    project: zonda.doc.Project,
+    ask: ContactSheetAsk,
+) -> ToolAnswer needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Stdio, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, std.Unsafe } fails { EditError } {
+    let deliverable_id = validated_deliverable_id(ask.deliverable_id)?
+    let (composition_id, duration) = timed_composition(project, deliverable_id)?
+    let ticks = match ask.times {
+        .Exact { ticks } => ticks.clone(),
+        .Spread { start, end, rows } => {
+            let (from, to) = range_within(start, end, duration)?
+            spread_ticks(from, to, ask.cols.to_u64() * rows.to_u64())
+        }
+    }
+    // All of them first, so that a wrong time costs no drawing.
+    let targets: Vec<FrameTargetEval> = []
+    for tick in ticks {
+        let (_, target) = evaluate_target(project, deliverable_id, .Tick { ticks: tick })?
+        targets.push(move target)
+    }
+    let .Frame(first) = targets[0] else { fail turned_down("deliverable `${deliverable_id}` has no frames") }
+    let plan = plan_sheet(ask.cols, sheet_rows(ticks.len(), ask.cols), first.output_width, first.output_height, ask.max_width)
+
+    // Before the drawing, which a link in the place of the cache would make useless.
+    let _ = qa_folder(folder)?
+    let (fonts, cache) = load_project_fonts(folder, project)
+    let gpu = try { render.OffscreenGpu.new()? } catch { e => fail turned_down(e.message()) }
+    defer gpu.close()
+    let renderer = render.SceneRenderer.new()
+    defer {
+        renderer.release_gpu()
+        renderer.close_text_engine()
+    }
+    let _ = renderer.set_project_fonts(fonts, cache)
+    let sheet = Sheet.blank(plan.width, plan.height)
+    let findings: Vec<SheetFinding> = []
+    let total: u64 = 0
+    let truncated = false
+    let times_ms: Vec<i64> = []
+    for i in 0..targets.len() {
+        let ms = ticks[i] / TICKS_PER_MS
+        times_ms.push(ms)
+        let drawn = draw_target(mut gpu, mut renderer, folder, project, targets[i], .None)?
+        let small = try {
+            let whole = zonda.picture.RgbaImageBuffer.new(drawn.width, drawn.height, std.mem.replace(mut drawn.pixels, []))?
+            zonda.picture.scale_rgba(move whole, plan.frame_w, plan.frame_h)?
+        } catch { e => fail turned_down(e.message()) }
+        let x = SHEET_GAP + (i.to_u32() % plan.cols) * (plan.cell_w + SHEET_GAP)
+        let y = SHEET_GAP + (i.to_u32() / plan.cols) * (plan.frame_h + plan.label_h + SHEET_GAP)
+        sheet.write(time_label(ms), x + plan.zoom, y + 2 * plan.zoom, plan.zoom)
+        sheet.put(small, x + (plan.cell_w - plan.frame_w) / 2, y + plan.label_h)
+
+        let report = layout_diagnostics(project, composition_id, targets[i], fonts, cache)?
+        total += report.total_count
+        truncated = add_findings(mut findings, diagnostics_json(report), ms) || truncated || report.truncated
+    }
+
+    let Sheet { width, height, pixels } = move sheet
+    let image = try { render.RgbaImageBuffer.new(width, height, move pixels)? } catch { e => fail turned_down(e.message()) }
+    let png = try { render.encode_png_rgba8_bytes(image)? } catch { e => fail turned_down(e.message()) }
+    let file_name = fresh_qa_filename(deliverable_id, "sheet-${plan.cols}x${plan.rows}")?
+    let output_path = store_qa_png(folder, file_name, png)?
+    let (picture, preview) = inline_png(png, mut image)
+    let shown: Vec<str> = []
+    for f in findings { shown.push("{\"diagnostic\":${f.json},\"timestamps_ms\":${std.json.encode(f.at_ms)}}") }
+    ToolAnswer {
+        structured: "{\"project_dir\":${quoted(folder)},\"deliverable_id\":${quoted(deliverable_id)},\"composition_id\":${quoted(composition_id)},\"cols\":${plan.cols},\"rows\":${plan.rows},\"timestamps_ticks\":${std.json.encode(ticks)},\"timestamps_ms\":${std.json.encode(times_ms)},\"width\":${width},\"height\":${height},\"tile_width\":${plan.frame_w},\"tile_height\":${plan.frame_h},\"relative_path\":${quoted(".zonda/cache/qa/${file_name}")},\"output_path\":${quoted(output_path)},\"mime_type\":\"image/png\",\"png_bytes\":${png.len()},\"sha256\":\"${zonda.doc.sha256_bytes(png)}\",\"inline_image_omitted\":${picture.is_none()},${preview}\"diagnostics\":[${std.text.join(shown, ",")}],\"total_count\":${total},\"truncated\":${truncated}}",
+        image: picture,
+    }
+}
+
+/// Adds what was found in the frame at `ms`. Whether there was no room for some of it.
+fn add_findings(mut all: Vec<SheetFinding>, found: Vec<str>, ms: i64) -> bool {
+    let left_out = false
+    for json in found {
+        let at = for i in 0..all.len() { if all[i].json == json { break i } } else { all.len() }
+        if at < all.len() { all[at].at_ms.push(ms); continue }
+        if at >= MAX_SHEET_DIAGNOSTICS { left_out = true; continue }
+        all.push(SheetFinding { json: json.clone(), at_ms: [ms] })
+    }
+    left_out
+}
