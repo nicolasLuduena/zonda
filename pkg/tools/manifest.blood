@@ -45,8 +45,8 @@ pub const MAX_HTTP_POLL_ATTEMPTS: u32 = 600u32
 /// Default maximum JSON response size (bytes) read from an `HttpAsync` submit/poll endpoint (4 MiB).
 pub const DEFAULT_HTTP_MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024
 
-/// Hard upper bound on `max_response_bytes` for `HttpAsync` JSON responses (16 MiB).
-pub const MAX_HTTP_RESPONSE_BYTES: u64 = 16 * 1024 * 1024
+/// Hard upper bound on `max_response_bytes` for `HttpAsync` JSON responses (32 MiB).
+pub const MAX_HTTP_RESPONSE_BYTES: u64 = 32 * 1024 * 1024
 
 /// Default maximum downloaded media artifact size (bytes) for `HttpAsync` (64 MiB).
 pub const DEFAULT_HTTP_MAX_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024
@@ -93,7 +93,7 @@ pub fn is_supported_image_gen_extension(ext: str) -> bool {
     }
 }
 
-/// Supported audio container/codec file extensions for `MediaToolKind.AudioSynth` outputs.
+/// Supported audio container/codec file extensions for `MediaToolKind.AudioSynth` and `MediaToolKind.SoundEffect` outputs.
 pub fn audio_synth_output_extensions() -> Vec<str> {
     ["wav", "mp3", "flac", "m4a", "ogg"]
 }
@@ -132,6 +132,7 @@ pub enum MediaToolKind {
     ImageGen
     MatteSegment
     AudioSynth
+    SoundEffect
     VideoGen
     InpaintEdit
 }
@@ -142,6 +143,7 @@ pub fn MediaToolKind.as_str(k: MediaToolKind) -> str {
         .ImageGen => "image_gen",
         .MatteSegment => "matte_segment",
         .AudioSynth => "audio_synth",
+        .SoundEffect => "sound_effect",
         .VideoGen => "video_gen",
         .InpaintEdit => "inpaint_edit",
     }
@@ -153,6 +155,7 @@ pub fn MediaToolKind.from_str(s: str) -> Option<MediaToolKind> {
         "image_gen" => .Some(.ImageGen),
         "matte_segment" => .Some(.MatteSegment),
         "audio_synth" => .Some(.AudioSynth),
+        "sound_effect" => .Some(.SoundEffect),
         "video_gen" => .Some(.VideoGen),
         "inpaint_edit" => .Some(.InpaintEdit),
         _ => .None,
@@ -311,6 +314,8 @@ pub struct HttpResultSpec {
     pub response_mode: HttpResponseMode = .Json
     pub result_url_path: Option<str> = .None
     pub result_base64_path: Option<str> = .None
+    /// Where a JSON answer says when each character of a voiceover is said. The artifact counts without it too.
+    pub character_alignment: Option<CharacterAlignmentSpec> = .None
     pub output_extension: str
 }
 
@@ -437,6 +442,15 @@ pub fn HttpAsyncBackendConfig.validate(
         }
     }
 
+    if cfg.result.character_alignment is .Some(alignment) {
+        if cfg.result.response_mode == .RawBinary {
+            fail .InvalidField {
+                field: "media_tool.backend.result.character_alignment",
+                reason: "raw_binary has no JSON answer, so it cannot be combined with character_alignment",
+            }
+        }
+        alignment.validate()?
+    }
     if cfg.result.response_mode == .RawBinary {
         if cfg.poll.is_some() {
             fail .InvalidField {
@@ -651,6 +665,20 @@ pub fn MediaToolManifest.validate_with_policy(
                         reason: "AudioSynth Media Tools require an explicit backend (subprocess or http_async)",
                     }
                 },
+            }
+        },
+        .SoundEffect => {
+            if m.output_format != .BinaryArtifact {
+                fail .InvalidField { field: "media_tool.output_format", reason: "sound_effect media tools require binary_artifact output_format" }
+            }
+            let extension: Option<str> = match m.backend {
+                .Some(.HttpAsync(cfg)) => .Some(cfg.result.output_extension.clone()),
+                .Some(.Subprocess(cfg)) => cfg.output_extension.clone(),
+                .None => .None,
+            }
+            // Nothing else says what a file of sound is.
+            if !(extension is .Some(ext) && is_supported_audio_synth_extension(ext)) {
+                fail .InvalidField { field: "media_tool.backend.output_extension", reason: "sound_effect output_extension must be one of wav, mp3, flac, m4a, ogg" }
             }
         },
         .VideoGen => validate_video_gen_common_rules(m)?,
@@ -1699,6 +1727,10 @@ priv fn write_result_spec(res: HttpResultSpec, mut w: std.json.Writer) {
     if res.result_base64_path is .Some(p) {
         w.field_str("result_base64_path", p)
     }
+    if res.character_alignment is .Some(alignment) {
+        w.key("character_alignment")
+        write_character_alignment(alignment, mut w)
+    }
     w.field_str("output_extension", res.output_extension)
     w.end_object()
 }
@@ -2158,6 +2190,7 @@ priv fn read_result_spec(mut r: zonda.doc.JsonReader) -> HttpResultSpec fails { 
     let response_mode: HttpResponseMode = .Json
     let result_url_path: Option<str> = .None
     let result_base64_path: Option<str> = .None
+    let character_alignment: Option<CharacterAlignmentSpec> = .None
     let output_extension: Option<str> = .None
     let seen: Set<str> = Set.new()
 
@@ -2175,6 +2208,7 @@ priv fn read_result_spec(mut r: zonda.doc.JsonReader) -> HttpResultSpec fails { 
             },
             "result_url_path" => result_url_path = read_opt_str(mut r)?,
             "result_base64_path" => result_base64_path = read_opt_str(mut r)?,
+            "character_alignment" => character_alignment = if try_read_null(mut r)? { .None } else { .Some(read_character_alignment(mut r)?) },
             "output_extension" => output_extension = .Some(r.read_str()?),
             _ => fail zonda.doc.malformed(.Data, "unknown field `$key`"),
         }
@@ -2184,6 +2218,7 @@ priv fn read_result_spec(mut r: zonda.doc.JsonReader) -> HttpResultSpec fails { 
         response_mode,
         result_url_path,
         result_base64_path,
+        character_alignment,
         output_extension: ext,
     }
 }

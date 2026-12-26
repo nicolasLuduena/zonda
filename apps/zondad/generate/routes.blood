@@ -1,11 +1,13 @@
-/// Asking for a picture or a video: two routes for the user's programs, and for agents the tools
-/// `generate_image`, `video_gen`, and `image_gen` inside `run_media_tool`. All of them start a job
+/// Asking for a picture, a video or a sound effect: two routes for the user's programs, and for agents the tools
+/// `generate_image`, `video_gen`, `generate_sound_effect`, and `image_gen` inside `run_media_tool`. All of them start a job
 /// like any other ([[Front.start_job]]). It belongs to nobody's turn: the project can be edited
 /// while the tool runs, and only the commit at the end is an edit.
 namespace zondad
 
 pub const IMAGE_GEN_PATH: str = "/v1/media-jobs/image-gen"
 pub const VIDEO_GEN_PATH: str = "/v1/media-jobs/video-gen"
+
+const SOUND_TOOL: str = "generate_sound_effect"
 
 /// How long an agent's call waits for what its job makes. After that the agent gets the job itself.
 const JOB_WAIT_MS: u64 = 50_000
@@ -31,12 +33,13 @@ fn plan_typed_start(path: str, body: [u8], settings: PlanSettings) -> MediaPlan 
 // ---- Agents ----
 
 /// Whether `tool` is one of ours that starts a job. `media_tool` is the one inside `run_media_tool`.
-fn starts_job(tool: str, media_tool: str) -> bool { tool == "generate_image" || tool == "video_gen" || (tool == "run_media_tool" && (media_tool == "image_gen" || media_tool == "start_media_job")) || tool == MATTE_TOOL || tool == INPAINT_TOOL || tool == VOICE_TOOL }
+fn starts_job(tool: str, media_tool: str) -> bool { tool == "generate_image" || tool == "video_gen" || tool == SOUND_TOOL || (tool == "run_media_tool" && (media_tool == "image_gen" || media_tool == "start_media_job")) || tool == MATTE_TOOL || tool == INPAINT_TOOL || tool == VOICE_TOOL }
 
 /// Plans the job that an agent's call asks for. A failure is what the agent reads.
 fn plan_agent_job(id: str, tool: str, args: ToolArgs, caller: Caller, settings: PlanSettings) -> Sorted needs { std.sys.Fs } fails { Failure } {
     if tool == MATTE_TOOL || tool == INPAINT_TOOL { return plan_agent_mask_job(id, tool, args, caller, settings)? }
     if tool == VOICE_TOOL { return plan_agent_voice_job(id, args, caller, settings)? }
+    if tool == SOUND_TOOL { return plan_agent_sound(id, args, caller, settings)? }
     let asked = args.text("project_dir")?
     let video = tool == "video_gen"
     let allowed: Vec<str> = if video { video_request_fields() } else if tool == "run_media_tool" { ["tool_name", "args"] } else { image_request_fields() }
@@ -59,6 +62,24 @@ fn plan_agent_job(id: str, tool: str, args: ToolArgs, caller: Caller, settings: 
     }
     match move planned {
         .Ok(.Start(spec)) => .Job { id: id.clone(), project, spec, waits: !video },
+        .Ok(_) => fail Failure { message: "no job was planned" },
+        .Err(e) => fail Failure { message: job_refusal(e.message) },
+    }
+}
+
+/// The same for `generate_sound_effect`. The agent waits for the sound.
+fn plan_agent_sound(id: str, args: ToolArgs, caller: Caller, settings: PlanSettings) -> Sorted needs { std.sys.Fs } fails { Failure } {
+    let asked = args.text("project_dir")?
+    let allowed = sound_request_fields()
+    allowed.push("project_dir")
+    args.only(allowed)?
+    let project = canonical_if_there(caller.project(asked)?)
+    let fields = args.fields.clone()
+    let _ = fields.remove("project_dir")
+    let request = try { read_sound_request(fields)? } catch { e => fail Failure { message: "invalid generate_sound_effect arguments: ${json_detail(e)}" } }
+    try { request.validate()? } catch { e => fail Failure { message: e.message() } }
+    match try plan_sound(JobPlace { project_dir: project.clone() }, request, settings) {
+        .Ok(.Start(spec)) => .Job { id: id.clone(), project, spec, waits: true },
         .Ok(_) => fail Failure { message: "no job was planned" },
         .Err(e) => fail Failure { message: job_refusal(e.message) },
     }
@@ -118,6 +139,7 @@ fn Front.answer_waiting(mut f: Front, number: u64, outcome: JobOutcome) needs { 
         if agent.number != number { f.media.waiting.push(agent); continue }
         let reply = match outcome {
             .Succeeded { made: .Image(result), .. } => tool_answer(agent.id, as_value(result.to_json(), false)),
+            .Succeeded { made: .Sound(result), .. } => tool_answer(agent.id, as_value(result.to_json(), false)),
             .Succeeded { made: .Matte(result), .. } => tool_answer(agent.id, as_value(result.to_json_str(), false)),
             .Succeeded { .. } => tool_refusal(agent.id, "${HOST_REFUSED}transport error: the job made no picture"),
             .Failed { reason } => tool_refusal(agent.id, "${HOST_REFUSED}transport error: ${reason}"),

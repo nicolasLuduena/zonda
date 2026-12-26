@@ -1,0 +1,133 @@
+namespace mix
+
+/// Stereo samples: for each of `parts` that many milliseconds of a constant level on the left channel.
+fn levels(parts: Vec<(u64, f32)>) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for (ms, level) in parts {
+        for _ in 0..ms * 48 { out.push(level); out.push(0.0f32) }
+    }
+    out
+}
+
+/// What is measured in `parts`, heard `chunk` samples at a time.
+fn timing_of(parts: Vec<(u64, f32)>, chunk: u64 = 9_600) -> SpeechTiming {
+    let samples = levels(parts)
+    let scan = SilenceScan {}
+    let at: u64 = 0
+    while at < samples.len() {
+        let end = std.num.min<u64>(at + chunk, samples.len())
+        scan.hear(samples.view_of()[at..end])
+        at = end
+    }
+    scan.finish()
+}
+
+fn silent(start_ms: u64, end_ms: u64) -> SilenceSpan { SilenceSpan { start_ms, end_ms } }
+
+test "speech starts and ends with the first and last sound, and the pauses between are told" {
+    let parts: Vec<(u64, f32)> = [(200, 0.0f32), (300, 0.5f32), (150, 0.0f32), (100, -0.5f32), (149, 0.0f32), (50, 0.5f32), (400, 0.009f32)]
+    let expected = SpeechTiming { speech_start_ms: 200, speech_end_ms: 949, silence_spans: [silent(0, 200), silent(500, 650), silent(949, 1_349)] }
+    // However the recording is cut into pieces.
+    for chunk in [96u64, 9_600, 1_000_000] { assert timing_of(parts, chunk) == expected }
+}
+
+test "all silent, nothing, and all speech" {
+    assert timing_of([(1_000, 0.0f32)]) == SpeechTiming { silence_spans: [silent(0, 1_000)] }
+    assert timing_of([(100, 0.005f32)]) == SpeechTiming {} && timing_of([]) == SpeechTiming {}
+    assert timing_of([(1_000, 0.01f32)]) == SpeechTiming { speech_start_ms: 0, speech_end_ms: 1_000 }
+}
+
+test "one channel is enough, a part of a millisecond counts as sound, and what is no number is silence" {
+    let scan = SilenceScan {}
+    let quiet = levels([(200, 0.0f32)])
+    scan.hear(quiet)
+    scan.hear([0.0f32, 0.3])
+    scan.hear(quiet)
+    for bad in [std.f32.NAN, std.f32.INFINITY, -std.f32.INFINITY] { scan.hear([bad, 0.0f32]); scan.hear([0.0f32, bad]) }
+    assert scan.finish() == SpeechTiming { speech_start_ms: 200, speech_end_ms: 201, silence_spans: [silent(0, 200), silent(201, 400)] }
+}
+
+test "at most 128 silences are told, and the end of the speech all the same" {
+    let parts: Vec<(u64, f32)> = []
+    for _ in 0..MAX_SILENCE_SPANS + 10 { parts.push((150, 0.0f32)); parts.push((10, 0.5f32)) }
+    let timing = timing_of(parts)
+    assert timing.silence_spans.len() == MAX_SILENCE_SPANS && timing.silence_spans[MAX_SILENCE_SPANS - 1] == silent(127 * 160, 127 * 160 + 150)
+    assert timing.speech_end_ms == (MAX_SILENCE_SPANS + 10) * 160
+}
+
+/// Leaves `parts`, in milliseconds of silence and tone by turns, as an MP3 at `path`.
+fn write_mp3(path: str, parts: Vec<u64>) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let wav = "${path}.wav"
+    let total: u64 = 0
+    for ms in parts { total += ms }
+    let bytes = (total * 48 * 2).to_u32()
+    let buf: Vec<u8> = Vec.with_capacity(44 + bytes.to_u64())
+    push_ascii(mut buf, "RIFF")
+    push_u32_le(mut buf, 36 + bytes)
+    push_ascii(mut buf, "WAVEfmt ")
+    push_u32_le(mut buf, 16)
+    push_u16_le(mut buf, 1)
+    push_u16_le(mut buf, 1)
+    push_u32_le(mut buf, 48_000)
+    push_u32_le(mut buf, 96_000)
+    push_u16_le(mut buf, 2)
+    push_u16_le(mut buf, 16)
+    push_ascii(mut buf, "data")
+    push_u32_le(mut buf, bytes)
+    for p in 0..parts.len() {
+        for i in 0..parts[p] * 48 { push_u16_le(mut buf, if p % 2 == 1 && i / 60 % 2 == 0 { 12_000 } else { 0 }) }
+    }
+    std.sys.Fs.write(wav, buf)?
+    let made = std.sys.Process.run_status(std.sys.argv_command(["ffmpeg", "-v", "error", "-y", "-i", wav, "-c:a", "libmp3lame", "-b:a", "128k", path.clone()]))?
+    assert made.status is std.sys.Exit.Code { code: 0 }
+}
+
+fn is_near(a: u64, b: u64) -> bool { std.num.max<u64>(a, b) - std.num.min<u64>(a, b) <= 30 }
+
+test "an MP3 is measured, also when it is longer than a minute" {
+    provide { MixFfi, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda_mix_speech")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("speech.mp3")?
+        write_mp3(path, [400, 600, 500, 58_300, 600, 700, 300])?
+        let timing = measure_speech(path)?
+        assert is_near(timing.speech_start_ms, 400) && is_near(timing.speech_end_ms, 61_100)
+        assert timing.silence_spans.len() == 4
+        let spans: Vec<(u64, u64)> = [(0, 400), (1_000, 1_500), (59_800, 60_400), (61_100, 61_400)]
+        for i in 0..spans.len() { assert is_near(timing.silence_spans[i].start_ms, spans[i].0) && is_near(timing.silence_spans[i].end_ms, spans[i].1) }
+        assert timing == measure_speech(path)?
+        let broken = tmp.join("broken.mp3")?
+        std.sys.Fs.write(broken, std.bytes.of_str("no audio"))?
+        assert (try measure_speech(broken)).is_err() && (try measure_speech("../x.mp3")).is_err()
+    }
+}
+
+test "a recording may be exactly as long as the limit, and not one frame longer" {
+    provide { MixFfi, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda_mix_speech_limit")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("two.wav")?
+        write_sine_wav(path, 48_000, 1, 440.0, 0.5, 2.0)?
+        // Two seconds are exactly two pieces, so the end is only seen after the second.
+        let timing = measure_speech_within(path, 96_000)?
+        assert timing.speech_end_ms == 2_000 && timing == measure_speech(path)?
+        assert (try measure_speech_within(path, 95_999)) is .Err(.DecodeFailed { message }) && message.contains("too long")
+        assert MAX_SPEECH_FRAMES == 2 * 3_600 * 48_000
+    }
+}
+
+test "a recording is opened once and read on from there" {
+    provide { MixFfi, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda_mix_speech_once")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("long.wav")?
+        write_long_pcm_u8_wav(path, 150, 70)?
+        let expected = measure_speech(path)?
+        assert expected.speech_start_ms >= 69_990 && expected.speech_start_ms <= 70_001 && expected.speech_end_ms == 150_000
+        let handle = open_stream(path)?
+        defer MixFfi.stream_close(handle)
+        // Nobody can open it again.
+        std.sys.Fs.remove(path)?
+        assert measure_stream(handle, MAX_SPEECH_FRAMES)? == expected
+    }
+}

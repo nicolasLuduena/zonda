@@ -1416,6 +1416,186 @@ int32_t mix_decode_window_48k_stereo(
     return MIX_OK;
 }
 
+// Audio that is read once from start to end. It opens its file once and never seeks.
+typedef struct {
+    AVFormatContext *ictx;
+    AVCodecContext *dec;
+    AVPacket *pkt;
+    AVFrame *decoded;
+    MixResampler res;
+    int stream_idx;
+    AVRational time_base;
+    int64_t start_ticks;
+    int src_rate;
+    int src_channels;
+    int64_t cursor_48k;
+    // Decoded samples that nobody took yet: `pending.data[taken..pending.len]`.
+    MixPcmBuf pending;
+    size_t taken;
+    int bad_reads;
+    bool decoded_any;
+    bool saw_packet_error;
+    bool at_end;
+} MixStream;
+
+void mix_stream_close(uint64_t handle) {
+    if (handle == 0) return;
+    MixStream *s = (MixStream *)(uintptr_t)handle;
+    mix_buf_free_contents(&s->pending);
+    mix_resampler_free(&s->res);
+    av_frame_free(&s->decoded);
+    av_packet_free(&s->pkt);
+    avcodec_free_context(&s->dec);
+    avformat_close_input(&s->ictx);
+    free(s);
+}
+
+int32_t mix_stream_open(
+    const uint8_t *path_ptr,
+    size_t path_len,
+    uint64_t *out_handle,
+    uint8_t *err_buf,
+    size_t err_cap,
+    int32_t *out_errno
+) {
+    if (out_errno) *out_errno = 0;
+    if (!out_handle) return MIX_ERR_OPEN_FAILED;
+    *out_handle = 0;
+    if (has_forbidden_path_bytes_or_parent(path_ptr, path_len)) {
+        set_err((char *)err_buf, err_cap, "path traversal rejected");
+        return MIX_ERR_PATH_TRAVERSAL;
+    }
+    ensure_ffmpeg_init();
+    char *path = dup_path_slice(path_ptr, path_len);
+    if (!path) {
+        set_err((char *)err_buf, err_cap, "out of memory duplicating path");
+        return MIX_ERR_OPEN_FAILED;
+    }
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        if (out_errno) *out_errno = errno;
+        set_err((char *)err_buf, err_cap, strerror(errno));
+        free(path);
+        return MIX_ERR_IO;
+    }
+    if (!S_ISREG(st.st_mode) || st.st_size == 0) {
+        set_err((char *)err_buf, err_cap, "expected a non-empty regular audio media file");
+        free(path);
+        return MIX_ERR_OPEN_FAILED;
+    }
+    MixStream *s = (MixStream *)calloc(1, sizeof(MixStream));
+    if (!s) {
+        set_err((char *)err_buf, err_cap, "out of memory allocating audio stream");
+        free(path);
+        return MIX_ERR_DECODE_FAILED;
+    }
+    int rc = open_audio_input_and_decoder(
+        path, &s->ictx, &s->dec, &s->stream_idx, &s->time_base, &s->start_ticks,
+        &s->src_rate, &s->src_channels, (char *)err_buf, err_cap
+    );
+    free(path);
+    if (rc == MIX_OK) {
+        s->pkt = av_packet_alloc();
+        s->decoded = av_frame_alloc();
+        if (!s->pkt || !s->decoded) {
+            set_err((char *)err_buf, err_cap, "failed to allocate FFmpeg packet/frame");
+            rc = MIX_ERR_DECODE_FAILED;
+        }
+    }
+    if (rc != MIX_OK) {
+        mix_stream_close((uint64_t)(uintptr_t)s);
+        return rc;
+    }
+    *out_handle = (uint64_t)(uintptr_t)s;
+    return MIX_OK;
+}
+
+// Decodes what the decoder has into `pending`, which nobody has anything left in.
+static int stream_drain(MixStream *s, char *err_buf, size_t err_cap) {
+    bool has_cursor = true;
+    bool any = false;
+    int err_code = MIX_ERR_DECODE_FAILED;
+    enum DrainResult dr = drain_decoded_audio_frames(
+        s->dec, s->decoded, &s->res, s->src_channels, s->src_rate, s->time_base, s->start_ticks,
+        (uint64_t)s->cursor_48k, false, 0, false, &has_cursor, &s->cursor_48k,
+        (size_t)MIX_MAX_AUDIO_SAMPLES * MIX_TARGET_CHANNELS, &s->pending, &any, &err_code, err_buf, err_cap
+    );
+    if (any) s->decoded_any = true;
+    return dr == DRAIN_OK ? MIX_OK : err_code;
+}
+
+// Reads on until `pending` holds something, or the audio is over.
+static int stream_fill(MixStream *s, char *err_buf, size_t err_cap) {
+    s->pending.len = 0;
+    s->taken = 0;
+    while (s->pending.len == 0 && !s->at_end) {
+        int r = av_read_frame(s->ictx, s->pkt);
+        if (r == AVERROR_INVALIDDATA) {
+            s->saw_packet_error = true;
+            if (++s->bad_reads < MIX_MAX_CONSECUTIVE_INVALID_READS) continue;
+        }
+        if (r >= 0) {
+            s->bad_reads = 0;
+            int sret = 0;
+            bool is_ours = s->pkt->stream_index == s->stream_idx;
+            if (is_ours) sret = avcodec_send_packet(s->dec, s->pkt);
+            av_packet_unref(s->pkt);
+            if (sret < 0) s->saw_packet_error = true;
+            if (!is_ours || sret < 0) continue;
+            int rc = stream_drain(s, err_buf, err_cap);
+            if (rc != MIX_OK) return rc;
+            continue;
+        }
+        s->at_end = true;
+        uint64_t from = (uint64_t)s->cursor_48k;
+        (void)avcodec_send_packet(s->dec, NULL);
+        int rc = stream_drain(s, err_buf, err_cap);
+        if (rc != MIX_OK) return rc;
+        rc = flush_resampler_tail(
+            &s->res, from, false, 0, &s->cursor_48k,
+            (size_t)MIX_MAX_AUDIO_SAMPLES * MIX_TARGET_CHANNELS, &s->pending, err_buf, err_cap
+        );
+        if (rc != MIX_OK) return rc;
+        if (!s->decoded_any && s->saw_packet_error) {
+            set_err(err_buf, err_cap, "audio stream produced no decodable frames");
+            return MIX_ERR_DECODE_FAILED;
+        }
+    }
+    return MIX_OK;
+}
+
+// Puts the next samples into `dst`, as many as fit. Fewer than that only at the end of the audio.
+int32_t mix_stream_read(
+    uint64_t handle,
+    float *dst,
+    size_t dst_len,
+    uint64_t *out_samples,
+    uint8_t *err_buf,
+    size_t err_cap
+) {
+    if (out_samples) *out_samples = 0;
+    if (handle == 0 || !dst || !out_samples) {
+        set_err((char *)err_buf, err_cap, "no open audio stream");
+        return MIX_ERR_DECODE_FAILED;
+    }
+    MixStream *s = (MixStream *)(uintptr_t)handle;
+    size_t done = 0;
+    while (done < dst_len) {
+        if (s->taken == s->pending.len) {
+            int rc = stream_fill(s, (char *)err_buf, err_cap);
+            if (rc != MIX_OK) return rc;
+            if (s->pending.len == 0) break;
+        }
+        size_t n = s->pending.len - s->taken;
+        if (n > dst_len - done) n = dst_len - done;
+        memcpy(dst + done, s->pending.data + s->taken, n * sizeof(float));
+        s->taken += n;
+        done += n;
+    }
+    *out_samples = (uint64_t)done;
+    return MIX_OK;
+}
+
 uint64_t mix_pcm_buf_copy(uint64_t handle, float *dst, size_t dst_len) {
     if (handle == 0 || !dst || dst_len == 0) return 0;
     const MixPcmBuf *b = (const MixPcmBuf *)(uintptr_t)handle;
