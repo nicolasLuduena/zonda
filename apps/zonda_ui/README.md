@@ -149,7 +149,8 @@ A program that runs without a window looks for agents only with `--check-agents`
 | `palette` | the command bar's menu, over the window (Ctrl+K) |
 | `export` | over the window (Ctrl+E). Every export is a new file: the daemon picks the name. What a program says went wrong gets a sentence of its own in `words.blood` |
 | `time_travel` | the versions, over the right side (Ctrl+Shift+H), leaving the canvas in view |
-| `providers` | over the window (Ctrl+Shift+K); `view_chip` in the top bar |
+| `settings` | over the window (Ctrl+,), with a project and without one. A section is a case of `Section` in `model.blood`; what the search finds is in `entries` there, and the list of keys in `shortcuts` |
+| `providers` | `view_keys` and `view_jobs` in the settings, under Advanced (Ctrl+Shift+K); `view_chip` in the top bar |
 | `generate` | over the window (Ctrl+Shift+G, Ctrl+Shift+V) |
 
 ## Checking

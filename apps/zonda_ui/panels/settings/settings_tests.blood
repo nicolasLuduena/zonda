@@ -1,0 +1,270 @@
+/// The settings, over a project and on the screen that a person starts on.
+namespace zonda_ui.panels.settings
+
+priv struct Bench { s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg> }
+
+priv fn Bench.open(has_project: bool, tag: str = "en", w: f32 = 1440.0, h: f32 = 900.0) -> Bench fails { zonda.i18n.Error, zonda.doc.DocError } {
+    let b = Bench { s: probe.Stage.open(zonda_ui.Shell.new(zonda_ui.LaunchConfig {}, true)?, w, h) }
+    b.s.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: zonda_ui.panels.connect.a_picture(has_project)? })
+    b.s.app.desk.i18n.set_locale(tag)?
+    b.rest()
+    b
+}
+
+priv fn Bench.rest(mut b: Bench) { b.s.app.settle(); b.s.scene.invalidate(); b.s.pass(0.1) }
+priv fn Bench.press(mut b: Bench, key: str) fails { probe.Refused } { b.s.play("[{\"key\": \"$key\"}]")?; b.rest() }
+priv fn Bench.key(mut b: Bench, name: str, mods: str = "") fails { probe.Refused } { b.s.play("[{\"type\": \"key\", \"name\": \"$name\"$mods}]")?; b.rest() }
+priv fn Bench.write(mut b: Bench, text: str) fails { probe.Refused } { b.s.play("[{\"type\": \"type\", \"text\": \"$text\", \"every\": 0.01}]")?; b.rest() }
+priv fn Bench.has(mut b: Bench, key: str) -> bool { b.s.tree().find(key) is .Some(_) }
+priv fn Bench.label(mut b: Bench, key: str) -> str { if b.s.tree().find(key) is .Some(e) { e.label ?? e.text ?? "" } else { "" } }
+priv fn Bench.at(b: Bench) -> Option<Section> { if b.s.app.desk.overlay is .Some(.Settings(one)) { .Some(one) } else { .None } }
+priv const CTRL: str = ", \"ctrl\": true"
+
+priv fn Bench.names(mut b: Bench) -> Vec<str> { ["${e.name ?? ""}" for e in b.s.tree().elements] }
+
+/// The names of the rows that the search found, in their order.
+priv fn Bench.found(mut b: Bench) -> Vec<str> { ["${name["settings-result-".len()..]}" for name in b.names() if name.starts_with("settings-result-")] }
+
+test "Ctrl+, the gear and the command bar open the settings, with a project and without one, and Escape, the button and a press beside them close them" {
+    for has_project in [false, true] {
+        let b = Bench.open(has_project)?
+        assert !b.has("settings-sheet")
+        b.key(",", CTRL)?
+        assert b.at() == .Some(.Look) && b.s.get("settings-sheet")?.role == "dialog" && b.label("settings-sheet") == "Settings"
+        assert b.s.tree().warnings == []
+        // Open already, the same keys go to the search.
+        b.key(",", CTRL)?
+        b.write("theme")?
+        assert b.s.app.panels.settings.query == "theme"
+        b.key("Escape")?
+        assert b.at() is .None && !b.has("settings-sheet") && b.s.app.panels.settings == State {}
+
+        b.press("btn-open-settings")?
+        assert b.at() == .Some(.Look)
+        b.press("btn-settings-close")?
+        assert b.at() is .None
+
+        b.press("btn-open-settings")?
+        b.s.play("[{\"type\": \"tap\", \"x\": 20, \"y\": 450}]")?
+        assert b.at() is .None
+
+        for (words, section) in [("Settings", Section.Look), ("AI Assistant", .Assistant), ("Keyboard Shortcuts", .Shortcuts), ("Advanced", .Advanced), ("Look & Language", .Look)] {
+            b.key("k", CTRL)?
+            b.write(words)?
+            b.key("Enter")?
+            assert b.at() == .Some(section)
+            b.key("Escape")?
+            assert b.at() is .None
+        }
+    }
+}
+
+test "the keys open the settings from a text field, and not over the command bar" {
+    let b = Bench.open(true)?
+    b.press("chat-composer-input")?
+    b.write("a")?
+    b.key(",", CTRL)?
+    assert b.at() == .Some(.Look) && b.s.app.panels.chat.composer_input == "a"
+    b.key("Escape")?
+    b.key("k", CTRL)?
+    b.key(",", CTRL)?
+    assert b.s.app.desk.overlay == .Some(.Palette)
+}
+
+test "the list of sections goes with the arrow keys and with a press" {
+    let b = Bench.open(false)?
+    b.key(",", CTRL)?
+    b.press("settings-section-look")?
+    for section in [Section.Assistant, .Shortcuts, .Advanced, .Advanced] { b.key("Down")?; assert b.at() == .Some(section) && b.label("settings-content") == b.s.app.desk.say(section.title_key()) }
+    b.key("Up")?
+    assert b.at() == .Some(.Shortcuts) && b.s.get("settings-section-shortcuts")?.focused
+}
+
+test "what is searched for is found in both languages, and Enter goes there" {
+    let b = Bench.open(true)?
+    b.key(",", CTRL)?
+    b.key("f", CTRL)?
+    b.write("theme")?
+    assert b.has("settings-results") && b.found()[0] == "theme" && !b.has("settings-theme-dark")
+    // The other language, without its accents.
+    for (words, first) in [("Tema", "theme"), ("diagnostico", "diagnostics"), ("REDUCIR", "motion"), ("api", "keys"), ("rehacer", "shortcut-redo"), ("ctrl+b", "shortcut-left-pane"), ("shortcuts", "section-shortcuts")] {
+        b.key("f", CTRL)?
+        b.key("a", CTRL)?
+        b.write(words)?
+        assert b.found()[0] == first
+    }
+    b.key("a", CTRL)?
+    b.write("zzz")?
+    assert b.found().is_empty() && b.label("settings-no-results").contains("zzz")
+
+    b.key("a", CTRL)?
+    b.write("language")?
+    let all = b.found()
+    assert all.len() >= 2 && b.s.get("settings-result-${all[0]}")?.selected
+    b.key("Down")?
+    assert b.s.app.panels.settings.chosen == 1 && b.s.get("settings-result-${all[1]}")?.selected
+    b.key("Up")?
+    b.key("a", CTRL)?
+    b.write("diagnostics")?
+    b.key("Enter")?
+    assert b.at() == .Some(.Advanced) && !b.s.app.panels.settings.is_searching() && b.has("settings-section-advanced")
+    b.key("f", CTRL)?
+    b.write("undo")?
+    b.press("settings-result-shortcut-undo")?
+    assert b.at() == .Some(.Shortcuts)
+}
+
+test "what was picked in the search is scrolled into view" {
+    let b = Bench.open(true, "en", 860.0, 560.0)?
+    for (words, row) in [("Diagnostics", "settings-diagnostics"), ("whole timeline", "settings-shortcut-fit"), ("Developer Mode", "settings-dev"), ("custom media", "settings-tools"), ("theme", "settings-theme")] {
+        b.key(",", CTRL)?
+        b.key("f", CTRL)?
+        b.write(words)?
+        b.key("Enter")?
+        let _ = b.s.app.follow_settings(mut b.s.scene)
+        b.rest()
+        let place = b.s.get("settings-content")?.rect
+        let at = b.s.get(row)?.rect
+        assert at[1] >= place[1] - 0.5 && at[1] + at[3] <= place[1] + place[3] + 0.5
+        // Once is enough: whoever scrolls on isn't brought back.
+        assert !b.s.app.follow_settings(mut b.s.scene)
+        b.key("Escape")?
+    }
+}
+
+test "theme, language and motion change at once" {
+    let b = Bench.open(false)?
+    b.key(",", CTRL)?
+    b.press("settings-theme-light")?
+    assert b.s.app.desk.theme.look is .Light
+    b.press("settings-language-es")?
+    assert b.s.app.desk.i18n.resolved_locale() == "es" && b.label("settings-sheet") == "Ajustes" && b.label("settings-language-en") == "English" && b.label("settings-language-es") == "Español"
+    assert !b.s.app.desk.reduce_motion
+    b.press("settings-motion-switch")?
+    assert b.s.app.desk.reduce_motion
+    b.press("settings-motion-switch")?
+    assert !b.s.app.desk.reduce_motion
+    b.press("settings-theme-dark")?
+    assert b.s.app.desk.theme.look is .Dark
+}
+
+test "each shortcut has its name and its keys, in both languages" {
+    for (tag, undo, play) in [("en", "Undo", "Space"), ("es", "Deshacer", "Espacio")] {
+        let b = Bench.open(true, tag)?
+        b.s.app.show(.Settings(.Shortcuts))
+        b.rest()
+        for one in shortcuts() {
+            let row = b.s.get("settings-shortcut-${one.key}")?
+            assert row.label == .Some(b.s.app.desk.say(one.title_key())) && row.description == .Some(keys_said(b.s.app.desk, one.keys))
+        }
+        assert b.label("settings-shortcut-undo") == undo && b.s.get("settings-shortcut-undo")?.description == .Some("Ctrl+Z")
+        assert b.s.get("settings-shortcut-play")?.description == .Some(play.clone())
+    }
+}
+
+test "Developer Mode is turned on and off, and the folder of tools can be opened where there is one" {
+    let b = Bench.open(true)?
+    b.s.app.show(.Settings(.Advanced))
+    b.rest()
+    assert !b.s.app.desk.dev_mode && !b.s.get("settings-dev-switch")?.checked
+    b.press("settings-dev-switch")?
+    assert b.s.app.desk.dev_mode && b.has("dev-hud") && b.s.get("settings-dev-switch")?.checked
+    // The window turns it off once it has written down what is left.
+    b.press("settings-dev-switch")?
+    assert b.s.app.dev.pending_disable
+
+    assert b.s.get("btn-settings-open-tools")?.disabled && b.s.tree().json().contains("~/.config/zonda/plugins")
+    b.s.app.desk.config_dir = .Some("/config/zonda")
+    b.rest()
+    b.s.app.errands.clear()
+    b.press("btn-settings-open-tools")?
+    assert b.s.app.errands.len() == 1 && b.s.app.errands[0].ask is .OpenToolsFolder { .. }
+    b.s.app.tell(.Some(.Settings), .Answer { tag: TAG_TOOLS, result: .Err("not a folder") })
+    b.rest()
+    assert b.has("settings-tools-said") && b.s.tree().json().contains("not a folder")
+}
+
+test "what is copied for a problem has no key, no path, no project and no words of the daemon" {
+    let b = Bench.open(true)?
+    b.s.app.desk.config_dir = .Some("/home/somebody/.config/zonda")
+    b.s.app.desk.os_name = "Omarchy"
+    b.s.app.show(.Settings(.Advanced))
+    b.rest()
+    b.press("providers-secret-value-input")?
+    b.write("sk-very-secret")?
+    b.s.app.errands.clear()
+    b.press("btn-settings-copy-diagnostics")?
+    assert b.s.app.errands.len() == 1 && b.s.app.errands[0].ask is .WriteClipboard { .. }
+    let copied = if b.s.app.errands[0].ask is .WriteClipboard { text, .. } { text.clone() } else { "" }
+    assert copied == "zonda: ${zonda.proto.VERSION}\nos: Omarchy\ndaemon: connected\nlive_updates: true\ntheme: dark\nlocale: en\nreduce_motion: false\ndev_mode: ${b.s.app.desk.dev_mode}"
+    b.s.app.tell(.Some(.Settings), .Answer { tag: TAG_DIAGNOSTICS, result: .Ok("") })
+    b.rest()
+    assert b.has("settings-diagnostics-said")
+
+    b.s.app.desk.status = .Disconnected { reason: "can't read /home/somebody/x" }
+    let gone = diagnostics(b.s.app.desk)
+    assert gone.contains("daemon: disconnected") && !gone.contains("somebody") && !gone.contains("Launch") && !gone.contains("secret")
+}
+
+test "Escape lets go of selected words before it closes the settings" {
+    let b = Bench.open(false)?
+    b.s.app.show(.Settings(.Advanced))
+    b.rest()
+    let at = b.s.get("settings-tools-path")?.rect
+    let (x, y) = (at[0] + 30.0, at[1] + at[3] * 0.5)
+    b.s.play("[{\"type\": \"tap\", \"x\": $x, \"y\": $y, \"hold\": 0.02}, {\"t\": 0.1, \"type\": \"tap\", \"x\": $x, \"y\": $y, \"hold\": 0.02}]")?
+    b.rest()
+    assert b.s.app.desk.text.selection is .Some(_)
+    b.key("Escape")?
+    assert b.at() == .Some(.Advanced) && b.s.app.desk.text.selection is .None
+    b.key("Escape")?
+    assert b.at() is .None
+}
+
+test "everything fits in both sizes of the window and in both languages" {
+    for tag in ["en", "es"] {
+        for (w, h) in [(1440.0f32, 900.0f32), (860.0f32, 560.0f32)] {
+            for has_project in [false, true] {
+                let b = Bench.open(has_project, tag, w, h)?
+                assert b.has("btn-open-settings") && b.s.tree().warnings == []
+                for section in SECTIONS {
+                    b.s.app.show(.Settings(section))
+                    b.rest()
+                    let sheet = b.s.get("settings-sheet")?.rect
+                    assert sheet[0] >= 0.0 && sheet[1] >= 0.0 && sheet[0] + sheet[2] <= w.to_f64() && sheet[1] + sheet[3] <= h.to_f64()
+                    let place = b.s.get("settings-content")?.rect
+                    let tree = b.s.tree()
+                    assert tree.warnings == []
+                    for e in tree.elements {
+                        let name = e.name ?? ""
+                        if !name.starts_with("settings-") && !name.starts_with("btn-settings-") && !name.starts_with("providers-") || name == "settings-backdrop" { continue }
+                        assert e.rect[0] >= sheet[0] - 0.5 && e.rect[0] + e.rect[2] <= sheet[0] + sheet[2] + 0.5
+                    }
+                    assert place[0] + place[2] <= sheet[0] + sheet[2] + 0.5
+                }
+                // Nothing in the list of sections is cut off.
+                for section in SECTIONS { assert b.s.tree().elements.any(|e| e.text == .Some(b.s.app.desk.say(section.title_key()))) }
+            }
+        }
+    }
+}
+
+test "the folder of tools is made, and nothing but a folder is opened" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live } {
+        let dir = zonda_ui.own_folder("zonda-tools")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let made = tools_folder(.Some(dir.clone()))
+        assert made is .Ok(at) && at.ends_with("/plugins") && std.sys.Fs.exists("$dir/plugins")?
+        assert tools_folder(.Some(dir.clone())) == made
+        std.sys.Fs.remove_tree("$dir/plugins")?
+        std.sys.write_text("$dir/plugins", "x")?
+        assert tools_folder(.Some(dir.clone())).is_err() && tools_folder(.None).is_err()
+    }
+}
+
+test "the name of the system is read, and only what can be printed of it" {
+    assert os_name_in("ID=x\nPRETTY_NAME=\"Ubuntu 24.04 LTS\"\n") == .Some("Ubuntu 24.04 LTS")
+    assert os_name_in("PRETTY_NAME=\"a\tb\"") == .Some("ab") && os_name_in("PRETTY_NAME=\"\"") is .None && os_name_in("NAME=x") is .None
+    let long = "x".repeat(300)
+    assert os_name_in("PRETTY_NAME=$long") is .Some(name) && name.len() == 80
+}

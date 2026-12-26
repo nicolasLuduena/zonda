@@ -45,6 +45,8 @@ pub struct State {
     /// The file with the last AI was read, and it says something else by now.
     priv is_loaded: bool = false
     priv is_dirty: bool = false
+    /// The person signed out, so none is taken into use without a question until they pick one again.
+    is_left: bool = false
 }
 
 pub fn State.new() -> State { State {} }
@@ -57,6 +59,8 @@ pub enum Msg {
     Choose
     Back
     Skip
+    /// Stops using the AI that answers, also from the next start on. In its own program its user stays signed in.
+    SignOut
     Cancel
     OpenAgain
     TryAgain
@@ -98,8 +102,14 @@ pub fn State.now(s: State, desk: zonda_ui.Desk, chosen: zonda.chats.AgentProfile
     AiNow { who: s.signed_out ?? s.last ?? chosen, is_looking: s.is_looking }
 }
 
+/// The settings show who answers, and connect another.
+pub fn is_in_settings(desk: zonda_ui.Desk) -> bool { desk.overlay == .Some(.Settings(.Assistant)) }
+
+/// Whether the block shows in the chat, or on the screen that a person starts on. It is in one place at a time.
+pub fn State.shows_block(s: State, desk: zonda_ui.Desk) -> bool { !is_in_settings(desk) && s.has_block(desk) }
+
 /// Whether the block has something to say.
-pub fn State.shows_block(s: State, desk: zonda_ui.Desk) -> bool {
+fn State.has_block(s: State, desk: zonda_ui.Desk) -> bool {
     if !looks_for_ais(desk) { return s.is_picking }
     if s.run is .Some(_) || s.is_picking { return true }
     s.in_use is .None && !s.is_looking && !s.is_skipped && (desk.is_connected() || s.signed_out is .Some(_))
@@ -134,6 +144,12 @@ fn State.end_look(mut s: State, ai: zonda.chats.AgentProfileKind, mut out: zonda
 /// that somebody is signed in to. One that is still being looked at is waited for, unless `is_late`.
 priv fn State.conclude(mut s: State, is_late: bool, mut out: zonda_ui.Out) {
     if !s.is_looking { return }
+    if s.is_left {
+        if !is_late && !s.looks.is_empty() { return }
+        s.is_looking = false
+        s.come_up()
+        return
+    }
     let wanted: Vec<zonda.chats.AgentProfileKind> = []
     if s.last is .Some(ai) { wanted.push(ai) }
     // OpenCode works without an account, so finding it doesn't say that anybody wants it.
@@ -179,6 +195,7 @@ fn State.take_into_use(mut s: State, ai: zonda.chats.AgentProfileKind, mut out: 
     s.was_put_off = false
     s.is_picking = false
     s.is_skipped = false
+    s.is_left = false
     s.signed_out = .None
     out.ask(.Ai(.Use(ai)))
 }
@@ -199,6 +216,7 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         .Choose => s.pick()
         .Back => { s.is_picking = false; s.go_back(mut out) }
         .Skip => { s.is_picking = false; s.is_skipped = true }
+        .SignOut => if s.can_sign_out(desk) { s.sign_out(mut out) }
         .Cancel => { s.end_run(mut out); s.conclude(false, mut out); s.go_back(mut out) }
         .OpenAgain => { let id: Option<str> = if s.run is .Some(r) && r.method is .Some(m) { .Some(m.id.clone()) } else { .None }; s.sign_in(id, mut out) }
         .TryAgain => s.try_again(mut out)
@@ -222,6 +240,22 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         .AllProjects => out.ask(.OpenBar(.Projects))
     }
     s.keep_time(mut cmds)
+}
+
+/// Not while it is at work: what it does then would have nobody to answer to.
+pub fn State.can_sign_out(s: State, desk: zonda_ui.Desk) -> bool { looks_for_ais(desk) && s.in_use is .Some(_) && !desk.ai_works }
+
+priv fn State.sign_out(mut s: State, mut out: zonda_ui.Out) {
+    s.end_run(mut out)
+    s.in_use = .None
+    s.last = .None
+    s.signed_out = .None
+    s.is_left = true
+    s.is_dirty = true
+    s.is_picking = false
+    s.is_skipped = false
+    s.was_put_off = false
+    s.come_up()
 }
 
 /// Does the step that failed once more.
@@ -318,11 +352,11 @@ pub fn State.tend(mut s: State, now_ns: u64, desk: zonda_ui.Desk, mut out: zonda
     if !s.is_loaded && desk.config_dir is .Some(dir) {
         s.is_loaded = true
         if desk.launch.chat_profile is .Some(name) { s.last = zonda_ui.panels.chat.profile_from_cli_arg(name) }
-        else if s.last is .None { s.last = read_last(dir) }
+        else if s.last is .None && !s.is_left { s.last = read_last(dir); s.is_left = s.last is .None && has_left(dir) }
     }
     if s.is_dirty && desk.config_dir is .Some(dir) {
         s.is_dirty = false
-        if s.last is .Some(ai) { save_last(dir, ai) }
+        if s.last is .Some(ai) { save_last(dir, ai) } else if s.is_left { save_left(dir) }
     }
     if s.looks.is_empty() && !s.is_looking { return false }
     if s.look_ends_ns == 0 { s.look_ends_ns = now_ns + LOOK_NS; return false }

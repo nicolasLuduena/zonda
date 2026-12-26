@@ -1,0 +1,117 @@
+/// The settings: a sheet over the window with a list of sections and a search. Which section shows is part of
+/// `Desk.overlay`. What a setting says is where it belongs, on the desk or in its own panel; here is only what the
+/// sheet itself remembers.
+namespace zonda_ui.panels.settings
+
+priv const TAG_DIAGNOSTICS: str = "settings-diagnostics"
+priv const TAG_TOOLS: str = "settings-tools"
+
+/// How the names of the texts to read begin.
+priv const TEXT_OWNER: str = "settings-"
+
+/// What came of something, and beside which setting it is said.
+@derive(Eq, Show)
+pub struct Said { at: str, is_bad: bool, text: str }
+
+@derive(Eq, Show)
+pub struct State {
+    query: str = ""
+    /// Which of what was found is chosen.
+    chosen: u64 = 0
+    said: Option<Said> = .None
+    /// What was picked in the search, until the window has scrolled to it.
+    sought: Option<Entry> = .None
+}
+
+pub enum Msg {
+    Close
+    Go(Section)
+    /// The section above or below, from the list of them.
+    Step { down: bool }
+    Search(str)
+    FocusSearch
+    /// The row above or below in what was found.
+    Move { down: bool }
+    /// Goes to what is chosen, or to this.
+    OpenChosen
+    Open(str)
+    CopyDiagnostics
+    OpenTools
+    /// Somebody selects or copies some of a text.
+    Text(kit.TextAct)
+    Nothing
+}
+
+pub fn State.is_searching(s: State) -> bool { s.query.trim() != "" }
+
+/// Whether the text with this name is in this section.
+pub fn is_text_of(owner: str, section: Section) -> bool {
+    match section {
+        .Advanced => is_advanced_text(owner)
+        .Assistant => owner.starts_with(zonda_ui.panels.connect.TEXT_OWNER)
+        _ => false
+    }
+}
+
+/// Those texts are nowhere else.
+pub fn is_advanced_text(owner: str) -> bool { owner.starts_with(TEXT_OWNER) || owner.starts_with(zonda_ui.panels.providers.TEXT_OWNER) }
+
+pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut cmds: ui.Cmds<zonda_ui.Msg>) {
+    match msg {
+        .Close => out.ask(.Close)
+        .Go(section) => s.go(section, mut out, mut cmds)
+        .Step { down } => if desk.overlay is .Some(.Settings(now)) { s.go(now.next(down), mut out, mut cmds) }
+        .Search(text) => { s.query = text.clone(); s.chosen = 0 }
+        .FocusSearch => cmds.focus(search_id())
+        .Move { down } => {
+            let count = search(desk, s.query).len()
+            if down { if s.chosen + 1 < count { s.chosen += 1 } } else if s.chosen > 0 { s.chosen -= 1 }
+        }
+        .OpenChosen => {
+            let all = search(desk, s.query)
+            if s.chosen < all.len() { s.go_to(all[s.chosen], mut out, mut cmds) }
+        }
+        .Open(id) => for one in search(desk, s.query) { if one.id == id { s.go_to(one, mut out, mut cmds); break } }
+        .CopyDiagnostics => out.ask(.WriteClipboard { tag: TAG_DIAGNOSTICS, text: diagnostics(desk) })
+        .OpenTools => out.ask(.OpenToolsFolder { tag: TAG_TOOLS })
+        .Text(act) => out.answer_text(act)
+        .Nothing => {}
+    }
+}
+
+/// Shows a section, with the keyboard on its name in the list.
+priv fn State.go(mut s: State, section: Section, mut out: zonda_ui.Out, mut cmds: ui.Cmds<zonda_ui.Msg>) {
+    s.query = ""
+    s.chosen = 0
+    s.sought = .None
+    out.ask(.Show(.Settings(section)))
+    cmds.focus(section_id(section))
+}
+
+/// Shows its section, and in it the setting itself.
+priv fn State.go_to(mut s: State, one: Entry, mut out: zonda_ui.Out, mut cmds: ui.Cmds<zonda_ui.Msg>) {
+    s.go(one.section, mut out, mut cmds)
+    s.sought = .Some(one.clone())
+}
+
+pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut _out: zonda_ui.Out) {
+    match event {
+        .OverlayChanged { .. } => {
+            // Picking a setting goes to its section, which is another overlay.
+            let sought = std.mem.replace(mut s.sought, .None)
+            s = State { sought: if desk.overlay is .Some(.Settings(_)) { move sought } else { .None } }
+        }
+        // It was said in the other language.
+        .LocaleChanged => s.said = .None
+        .Answer { tag, result } => {
+            let is_copy = tag == TAG_DIAGNOSTICS
+            if !is_copy && tag != TAG_TOOLS { return }
+            let at = if is_copy { "diagnostics" } else { "tools" }
+            s.said = match result {
+                .Ok(_) => if is_copy { .Some(Said { at, is_bad: false, text: desk.say("settings-diagnostics-copied") }) } else { .None }
+                .Err(why) => .Some(Said { at, is_bad: true, text: desk.say_about("settings-$at-failed", "reason", why) })
+            }
+        }
+        _ => {}
+    }
+}

@@ -19,6 +19,9 @@ pub enum Msg {
     /// Opens it, or closes it when it is open.
     Toggle(Overlay)
     Show(Overlay)
+    /// Opens the settings, or puts the keyboard into their search field when they are open already.
+    OpenSettings
+    SetReduceMotion(bool)
     /// Somebody selects or copies some of the message above the chat pane.
     Text(kit.TextAct)
     ToggleMask
@@ -110,6 +113,7 @@ impl ui.App<Msg> for Shell {
     fn on(mut s: Self, msg: Msg, mut cmds: ui.Cmds<Msg>) {
         if s.dev.enabled { s.record_msg(msg) }
         let was_palette = s.desk.overlay == .Some(.Palette)
+        let was_settings = s.desk.overlay is .Some(.Settings(_))
         let pick = s.picked()
         s.tab_chosen = false
         // Nobody did anything: a tip stays while something is waited for.
@@ -119,6 +123,8 @@ impl ui.App<Msg> for Shell {
             .SetLook(look) => s.desk.theme = kit.theme_of(look)
             .Toggle(one) => s.toggle(one)
             .Show(one) => s.show(one)
+            .OpenSettings => s.open_settings(mut cmds)
+            .SetReduceMotion(yes) => s.desk.reduce_motion = yes
             .ToggleMask => if s.desk.overlay is .None {
                 if s.desk.over_canvas == .Some(.Mask) {
                     s.cancel_inpaint_mask_overlay()
@@ -171,6 +177,8 @@ impl ui.App<Msg> for Shell {
             zonda_ui.panels.palette.on_close(mut s.panels.palette, mut s.out, mut cmds)
             s.settle()
         }
+        // After the command bar, which lets go of the keyboard when it closes.
+        if !was_settings && s.desk.overlay is .Some(.Settings(_)) { cmds.focus(zonda_ui.panels.settings.search_id()) }
         s.mind_selection()
     }
 }
@@ -346,6 +354,13 @@ priv fn Shell.toggle(mut s: Shell, one: Overlay) {
     s.show(one)
 }
 
+/// Not over the command bar, which has the keys to itself.
+priv fn Shell.open_settings(mut s: Shell, mut cmds: ui.Cmds<Msg>) {
+    if s.desk.overlay is .Some(.Settings(_)) { cmds.focus(zonda_ui.panels.settings.search_id()); return }
+    if s.desk.has_blocking_modal() && !s.desk.has_open_drawer() { return }
+    s.show(.Settings(.Look))
+}
+
 /// The command bar with the versions, the projects or the messages in it.
 priv fn Shell.open_bar(mut s: Shell, scope: zonda_ui.panels.palette.Scope) {
     if s.desk.overlay == .Some(.Palette) && s.panels.palette.scope() == .Some(scope) { s.set_overlay(.None); return }
@@ -361,12 +376,18 @@ priv fn Shell.open_bar(mut s: Shell, scope: zonda_ui.panels.palette.Scope) {
 priv fn Shell.escape(mut s: Shell, mut cmds: ui.Cmds<Msg>) {
     if s.end_drag(mut cmds) { return }
     if s.desk.overlay is .Some(one) {
+        // Where there is something to read and copy, what is selected of it goes first.
+        if one is .Settings(at) && s.desk.text.selection is .Some(sel) && zonda_ui.panels.settings.is_text_of(sel.owner, at) {
+            let was_seen = !sel.is_empty()
+            s.desk.text.selection = .None
+            if was_seen { return }
+        }
         // The panel closes it, for some have something to forget first.
         s.say_to(match one {
             .Palette => .Palette(.Escape)
             .Export => .Export(.Close)
             .TimeTravel => .TimeTravel(.Close)
-            .Providers => .Providers(.Close)
+            .Settings(_) => .Settings(.Close)
             .ImageGen | .VideoGen => .Generate(.Close)
         }, mut cmds)
         return
@@ -664,13 +685,14 @@ fn Shell.do_ask(mut s: Shell, from: PanelId, move ask: Ask) {
         .SelectTimelineClip { track_id, clip_id } => s.panels.timeline.select_timeline_clip_from_tree(s.desk, track_id, clip_id)
         .SetLocale(tag) => s.set_locale(tag)
         .SetLook(look) => s.desk.theme = kit.theme_of(look)
+        .SetReduceMotion(yes) => s.desk.reduce_motion = yes
         .SelectText(act) => act.change(mut s.desk.text.selection)
         .Say(text) => s.desk.notice = if text == "" { .None } else { .Some(Notice { text: text.clone() }) }
         .SayRefused { project_dir, keeps_draft } => s.show_refused(project_dir, keeps_draft)
         .ToggleDevMode => s.toggle_dev_mode()
         .MarkBugInTrace => s.request_bookmark()
         .CopyTracePath => s.dev.pending_copy_trace = true
-        .Call { .. } | .CancelCall { .. } | .Edit { .. } | .Undo | .Redo | .NewProject { .. } | .OpenProject { .. } | .PickFolder { .. } | .PickFiles { .. } | .ReadClipboard { .. } | .WriteClipboard { .. } | .RevealExportPath { .. } => {
+        .Call { .. } | .CancelCall { .. } | .Edit { .. } | .Undo | .Redo | .NewProject { .. } | .OpenProject { .. } | .PickFolder { .. } | .PickFiles { .. } | .ReadClipboard { .. } | .WriteClipboard { .. } | .RevealExportPath { .. } | .OpenToolsFolder { .. } => {
             if ask is .Call { route, body, .. } && zonda_ui.dev.strip_query(route) == "/v1/secrets/set" {
                 if body is .Some(raw) {
                     let parsed = try std.json.Value.parse(raw)
@@ -717,6 +739,7 @@ priv fn Shell.mind_selection(mut s: Shell) {
     let is_there = if owner.starts_with(zonda_ui.panels.inspector.TEXT_OWNER) {
         s.desk.mirror is .Some(_) && s.desk.layout.selection.active_chat_tab == .Inspector && owner.starts_with(zonda_ui.panels.inspector.text_owner(s.desk))
     } else if owner.starts_with(HUD_TEXTS) { s.dev.enabled && !s.dev.pending_disable && s.dev.hud_visible && !s.dev.hud_collapsed }
+    else if zonda_ui.panels.settings.is_advanced_text(owner) { s.desk.overlay == .Some(.Settings(.Advanced)) && !s.panels.settings.is_searching() }
     else if owner.starts_with(FILM_TEXTS) { s.desk.dev_mode && !s.dev.pending_disable && s.desk.shows_film() }
     else { true }
     if !is_there { s.desk.text.selection = .None }
@@ -903,6 +926,12 @@ priv fn Shell.run_host(mut s: Shell, move errand: Errand, orders: std.sync.Chann
         s.settle()
         return true
     }
+    if errand.ask is .OpenToolsFolder { tag } {
+        let result = zonda_ui.panels.settings.open_tools_folder(s.desk.config_dir, s.desk.headless)
+        s.tell(.Some(errand.from), .Answer { tag: tag.clone(), result: move result })
+        s.settle()
+        return true
+    }
     s.run(move errand, orders, sh)
 }
 
@@ -945,6 +974,12 @@ priv fn Shell.run(mut s: Shell, move errand: Errand, orders: std.sync.Channel<Re
             if !s.desk.is_open(project_dir) { return false }
             let result = zonda_ui.panels.export.reveal_export_output_headless(project_dir, raw_path)
             s.tell(.Some(from), .RevealResult { project_dir: project_dir.clone(), path: raw_path.clone(), result: move result })
+            s.settle()
+            return true
+        }
+        .OpenToolsFolder { tag } => {
+            let result = zonda_ui.panels.settings.tools_folder(s.desk.config_dir)
+            s.tell(.Some(from), .Answer { tag: tag.clone(), result: move result })
             s.settle()
             return true
         }
@@ -1176,6 +1211,7 @@ priv fn panel_id_name(id: PanelId) -> str {
         .Generate => "generate"
         .Connect => "connect"
         .Brand => "brand"
+        .Settings => "settings"
     }
 }
 
@@ -1202,6 +1238,7 @@ priv fn panel_msg_panel(p: PanelMsg) -> str {
         .Generate(_) => "generate"
         .Connect(_) => "connect"
         .Brand(_) => "brand"
+        .Settings(_) => "settings"
     }
 }
 
@@ -1218,6 +1255,8 @@ priv fn shell_msg_name(msg: Msg) -> str {
         .SetLook(_) => "SetLook"
         .Toggle(_) => "Toggle"
         .Show(_) => "Show"
+        .OpenSettings => "OpenSettings"
+        .SetReduceMotion(_) => "SetReduceMotion"
         .ToggleMask => "ToggleMask"
         .Escape => "Escape"
         .Bar(_) => "Bar"
@@ -1268,6 +1307,7 @@ priv fn ask_variant(ask: Ask) -> str {
         .WriteClipboard { .. } => "WriteClipboard"
         .SelectText(_) => "SelectText"
         .RevealExportPath { .. } => "RevealExportPath"
+        .OpenToolsFolder { .. } => "OpenToolsFolder"
         .Show(_) => "Show"
         .CoverCanvas(_) => "CoverCanvas"
         .UncoverCanvas(_) => "UncoverCanvas"
@@ -1289,6 +1329,7 @@ priv fn ask_variant(ask: Ask) -> str {
         .SelectTimelineClip { .. } => "SelectTimelineClip"
         .SetLocale(_) => "SetLocale"
         .SetLook(_) => "SetLook"
+        .SetReduceMotion(_) => "SetReduceMotion"
         .Say(_) => "Say"
         .SayRefused { .. } => "SayRefused"
         .ToggleDevMode => "ToggleDevMode"
