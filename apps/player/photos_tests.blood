@@ -95,7 +95,8 @@ test "a photo on a video track and its transitions look as in render-frame, at e
                         if w.is_settled() { break }
                     }
                     assert w.is_settled() && w.position() == at && w.fault() is .None
-                    let want = reference.at(dir, p, "show", at, view)?
+                    // At the end the film shows the last moment before it.
+                    let want = reference.at(dir, p, "show", seen_at(at, w.duration()), view)?
                     let delta = render.compare_rgba_images(on_screen(mut w, sh)?, want)?.max_channel_delta
                     if delta > 0 { std.sys.Stdio.eprintln("gone to $at: $delta"); assert false }
                 }
@@ -156,6 +157,49 @@ test "a photo is on the GPU before it comes on, some rows a refresh, and is held
         f.pump(p, view, mut sh, ui.WindowHost.now_ns(), HZ120)
         assert f.is_settled() && f.fault() is .Some(_) && !f.is_busy()
         f.close(mut sh)
+        sh.close()
+    }
+}
+
+test "a film that ends with a photo stops on it, and shows it where it is pulled to" {
+    provide {
+        Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio
+    } {
+        let td = std.r#test.TempDir.with_prefix("film_photo_end")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let p = photo_show(dir, ["crossfade", "crossfade", "crossfade"])?
+        let sh = window()
+        let reference = Reference.open(dir, p)?
+        let view = FilmView.whole(320, 180)
+        let f = Film.open(p, dir, "show", SLOT, .Off, true)?
+        f.set_looping(false)
+        f.seek(ms(2900))
+        f.pump(p, view, mut sh, START, HZ120)
+        f.play()
+        for i in 0u64..30 { f.pump(p, view, mut sh, START + i * HZ120, HZ120) }
+        assert !f.is_playing() && f.is_settled() && !f.is_busy() && f.position() == ms(3000) && f.fault() is .None
+        let last = reference.at(dir, p, "show", seen_at(ms(3000), f.duration()), view)?
+        assert render.compare_rgba_images(on_screen(mut f, sh)?, last)?.max_channel_delta == 0
+
+        let to = zonda.doc.Transform2D { x: 220.0f32, y: 110.0f32, scale_x: 2.0f32, scale_y: 2.0f32, rotation_deg: 0.0f32 }
+        f.lay(.Some(LaidClip { track: "a", clip: "p3", transform: to }))
+        assert f.is_busy() && f.pump(p, view, mut sh, START + 31 * HZ120, HZ120)
+        let q = p.clone()
+        if q.compositions.lookup("show") is .Some(c) && c.body is .Timed { timeline } {
+            for track in mut timeline.tracks { for one in mut track.clips { if one.id == "p3" { one.transform = to } } }
+            c.body = .Timed { timeline }
+            q.compositions.insert("show", c)
+        }
+        let pulled = reference.at(dir, q, "show", seen_at(ms(3000), f.duration()), view)?
+        assert render.compare_rgba_images(pulled, last)?.max_channel_delta > 0
+        assert render.compare_rgba_images(on_screen(mut f, sh)?, pulled)?.max_channel_delta == 0
+        f.lay(.None)
+        f.pump(p, view, mut sh, START + 32 * HZ120, HZ120)
+        assert render.compare_rgba_images(on_screen(mut f, sh)?, last)?.max_channel_delta == 0
+        f.close(mut sh)
+        reference.close()
         sh.close()
     }
 }
