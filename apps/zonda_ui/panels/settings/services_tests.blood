@@ -46,13 +46,21 @@ priv fn Bench.asked_at(mut b: Bench, route: str) -> Vec<str> {
 /// Nothing that can be read in the window, by people or by tools, nor what the program says of itself, has the key.
 priv fn Bench.hides_key(mut b: Bench) -> bool { !b.s.tree().json().contains("very-secret") && !std.text.show(b.s.app.panels.settings.services).contains("very-secret") }
 
+/// What the field of the key shows in place of it, or nothing when it is empty.
+priv fn Bench.dots(mut b: Bench) -> str {
+    for e in b.s.tree().elements { if e.text is .Some(text) && text.contains("•") { return text.clone() } }
+    ""
+}
+
+priv fn Bench.typed(b: Bench) -> str { b.s.app.panels.settings.services.key.as_str() }
+
 test "a service is connected with a key that is never shown, and disconnected again" {
     let b = Bench.services()?
     assert b.label("service-elevenlabs") == "ElevenLabs" && !b.has("service-elevenlabs-status") && !b.has("settings-services-count") && !b.has("service-key")
     b.press("btn-service-connect-elevenlabs")?
     assert b.s.get("service-key")?.focused && b.s.get("btn-service-try")?.disabled && !b.has("btn-service-connect-elevenlabs") && b.has("btn-service-connect-openai")
     b.write(TEST_KEY)?
-    assert b.s.app.panels.settings.services.key.as_str() == TEST_KEY && b.hides_key() && b.s.tree().json().contains(zonda_ui.panels.providers.MASKED_SECRET_DISPLAY)
+    assert b.s.app.panels.settings.services.key.as_str() == TEST_KEY && b.hides_key() && b.dots() == "•".repeat(TEST_KEY.len())
     b.press("btn-service-try")?
     assert b.asked_at("/v1/services/connect") == ["{\"service_id\":\"elevenlabs\",\"api_key\":\"$TEST_KEY\"}"]
     // While it is tried nothing can be changed, and it isn't asked twice.
@@ -138,6 +146,87 @@ test "a key is pasted in the place of what was there, and taken back letter by l
     b.s.app.errands.clear()
     b.key("z", CTRL)?
     assert b.s.app.errands.is_empty()
+}
+
+test "the field shows a dot for each character, and no more than fit" {
+    for (tag, w) in [("en", 1440.0f32), ("es", 1440.0), ("es", 640.0)] {
+        let b = Bench.services(tag, w)?
+        b.press("btn-service-connect-elevenlabs")?
+        assert b.dots() == "" && b.s.get("btn-service-key-clear")?.disabled
+        for (text, shown) in [("s", "•"), ("k-", "•••"), ("ñ", "••••")] {
+            b.write(text)?
+            assert b.dots() == shown
+        }
+        b.key("Backspace")?
+        assert b.dots() == "•••" && b.typed() == "sk-"
+        // What fits is all there. Tests measure dots wider than the window draws them.
+        for n in [12u64, 400, 401] {
+            b.s.app.tell(.Some(.Settings), .Clipboard { tag: TAG_PASTE_KEY, text: "k".repeat(n) })
+            b.rest()
+            let shown = b.dots()
+            assert b.typed().len() == n && shown.contains("••••••••")
+            if n > 12 { assert shown.starts_with("…") } else { assert shown == "•".repeat(n) }
+            let field = b.s.get("service-key")?.rect
+            for e in b.s.tree().elements { if e.text == .Some(shown.clone()) { assert e.rect[0] >= field[0] && e.rect[0] + e.rect[2] <= field[0] + field[2] } }
+            let paste = b.s.get("btn-service-key-paste")?.rect
+            let clear = b.s.get("btn-service-key-clear")?.rect
+            let card = b.s.get("service-elevenlabs")?.rect
+            assert field[0] + field[2] <= paste[0] && paste[0] + paste[2] <= clear[0] && clear[0] + clear[2] <= card[0] + card[2]
+        }
+        assert b.s.tree().warnings == []
+    }
+}
+
+test "all of a key is picked, and then replaced or taken away at once" {
+    let b = Bench.services()?
+    b.press("btn-service-connect-elevenlabs")?
+    b.key("a", CTRL)?
+    assert !b.s.app.panels.settings.services.key.is_picked()
+    for (key, left) in [("Backspace", ""), ("Delete", ""), ("x", "x")] {
+        b.s.app.panels.settings.services.key.put("")
+        b.write(TEST_KEY)?
+        b.key("a", CTRL)?
+        assert b.s.app.panels.settings.services.key.is_picked() && b.typed() == TEST_KEY && b.hides_key()
+        if key == "x" { b.write("x")? } else { b.key(key)? }
+        assert b.typed() == left && !b.s.app.panels.settings.services.key.is_picked()
+    }
+    // A press or an arrow only lets go of it, and Delete alone has nothing to take away.
+    for way in ["press", "End"] {
+        b.key("a", CTRL)?
+        if way == "press" { b.press("service-key")? } else { b.key(way)? }
+        b.key("Delete")?
+        assert b.typed() == "x"
+    }
+    b.key("Backspace")?
+    assert b.typed() == ""
+}
+
+test "the buttons paste and clear, and give the keyboard back to the field" {
+    let b = Bench.services()?
+    b.press("btn-service-connect-elevenlabs")?
+    b.s.app.errands.clear()
+    b.press("btn-service-key-paste")?
+    assert b.s.app.errands.len() == 1 && b.s.app.errands[0].ask is .ReadClipboard { tag } && tag == TAG_PASTE_KEY
+    assert b.s.get("service-key")?.focused
+    b.s.app.tell(.Some(.Settings), .Clipboard { tag: TAG_PASTE_KEY, text: "$TEST_KEY\n" })
+    b.rest()
+    assert b.typed() == TEST_KEY && b.hides_key() && !b.s.get("btn-service-key-clear")?.disabled
+    // Nothing that can be pasted takes nothing away.
+    b.s.app.tell(.Some(.Settings), .Clipboard { tag: TAG_PASTE_KEY, text: "\r\n" })
+    assert b.typed() == TEST_KEY
+    b.press("btn-service-key-clear")?
+    assert b.typed() == "" && b.dots() == "" && b.s.get("service-key")?.focused && b.s.get("btn-service-key-clear")?.disabled
+    b.write("ab")?
+    assert b.typed() == "ab"
+    // Ctrl, Super, and Shift with either.
+    for mods in [ui.Mods { cmd: true }, ui.Mods { ctrl: true }, ui.Mods { cmd: true, shift: true }, ui.Mods { ctrl: true, shift: true }] {
+        b.s.app.errands.clear()
+        b.s.scene.input(mut b.s.app, ui.Input.Key { key: .Char { ch: 'v' }, mods })
+        assert b.s.app.errands.any(|one| one.ask is .ReadClipboard { .. }) && b.at() == .Some(.Services)
+    }
+    // Nothing changes while it is tried.
+    b.press("btn-service-try")?
+    assert b.s.get("btn-service-key-paste")?.disabled && b.s.get("btn-service-key-clear")?.disabled
 }
 
 test "a kept key is tried again without typing it, and only a page of the service is opened" {
