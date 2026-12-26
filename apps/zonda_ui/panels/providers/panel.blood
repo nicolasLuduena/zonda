@@ -11,6 +11,8 @@ priv const TAG_PASTE_SECRET: str = "providers-paste-secret"
 
 pub struct State {
     drawer: ProvidersDrawerState = ProvidersDrawerState.new()
+    /// The search of the settings stands where the keys were.
+    is_covered: bool = false
     jobs: MediaJobsState = MediaJobsState.new()
     /// Guards against duplicate `/v1/media-jobs/list` fetches when `.ProjectChanged` and `.Connected` fire back-to-back.
     jobs_list_in_flight: bool = false
@@ -33,9 +35,7 @@ pub enum Msg {
     ToggleDrawer
     SwitchOverlay(zonda_ui.Overlay)
     KeyInput(str)
-    SecretAppend(str)
-    SecretBackspace
-    SecretPaste
+    Secret(zonda_ui.SecretEdit)
     SaveSecret
     DeleteSecret(str)
     CancelJob(str)
@@ -46,10 +46,16 @@ pub enum Msg {
 
 fn text_msg(move act: kit.TextAct) -> Msg { .Text(move act) }
 
+/// Hears whether the search of the settings covers its section. What was typed there isn't kept unseen.
+pub fn State.cover(mut s: State, is_covered: bool) {
+    s.is_covered = is_covered
+    if is_covered { s.drawer.clear_value_input() }
+}
+
 /// Whether the section of the settings that has the keys and the jobs is on screen.
 priv fn is_shown(desk: zonda_ui.Desk) -> bool { desk.overlay == .Some(.Settings(.Advanced)) }
 
-pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut _cmds: ui.Cmds<zonda_ui.Msg>) {
+pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut cmds: ui.Cmds<zonda_ui.Msg>) {
     match msg {
         .Text(act) => out.answer_text(act)
         .Close => {
@@ -73,9 +79,15 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
             out.ask(.Show(target))
         }
         .KeyInput(text) => s.drawer.set_key_input(text)
-        .SecretAppend(chunk) => s.drawer.append_value_input(chunk)
-        .SecretBackspace => s.drawer.backspace_value_input()
-        .SecretPaste => out.ask(.ReadClipboard { tag: TAG_PASTE_SECRET })
+        .Secret(edit) => {
+            // The button that was pressed gives the keyboard back.
+            if edit is .Paste | .Clear { cmds.focus(zonda_ui.panels.settings.saved_key_id()) }
+            match edit {
+                .Paste => out.ask(.ReadClipboard { tag: TAG_PASTE_SECRET })
+                .Save => trigger_save_secret(mut s, desk, mut out)
+                _ => s.drawer.value_input.change(edit)
+            }
+        }
         .SaveSecret => trigger_save_secret(mut s, desk, mut out)
         .DeleteSecret(key) => trigger_delete_secret(mut s, key, desk, mut out)
         .CancelJob(job_id) => trigger_cancel_job(mut s, job_id, desk, mut out)
@@ -86,6 +98,8 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
 pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     match event {
         .OverlayChanged { was, now } => {
+            // The search ends with it.
+            s.is_covered = false
             if was == .Some(.Settings(.Advanced)) && now != .Some(.Settings(.Advanced)) {
                 s.drawer.close()
             } else if now == .Some(.Settings(.Advanced)) && was != .Some(.Settings(.Advanced)) {
@@ -126,8 +140,8 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             }
         }
         .Clipboard { tag, text } => {
-            if tag == TAG_PASTE_SECRET && is_shown(desk) {
-                s.drawer.paste_value_input(text)
+            if tag == TAG_PASTE_SECRET && is_shown(desk) && !s.is_covered {
+                s.drawer.value_input.paste(text)
             }
         }
         .Live { event: .MediaJobEvent { project_dir, job_json, .. } } => {
