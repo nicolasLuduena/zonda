@@ -213,17 +213,19 @@ priv fn view_text(mut v: ui.View<Msg>, s: State, width: f32, desk: zonda_ui.Desk
     let .Some(doc) = s.box.shared else { return }
     let .Some(owner) = s.box.pane else { return }
     let text = s.box.text()
-    let layout = kit.lay_out_text(text, std.num.max<f32>(width - 2.0 * kit.EDITOR_PAD, 1.0), s.box_widths, |part| v.measure_text(part, kit.font_body()))
     // A small window keeps room for the conversation.
-    let most = std.num.min<f32>(MOST_ROWS * kit.TEXT_ROW_H, v.height() * 0.3)
-    let h = std.num.clamp<f32>(layout.height(), LEAST_ROWS * kit.TEXT_ROW_H, std.num.max<f32>(most, LEAST_ROWS * kit.TEXT_ROW_H)) + 2.0 * kit.EDITOR_PAD
-    let face = kit.EditorFace { placeholder: desk.say("chat-composer-placeholder"), caret: s.box_focused, upstream: s.box.upstream, scroll: s.box.scroll, follow_caret: s.box.follow_caret }
-    kit.editor_doc(mut v, "chat-composer-input", desk.say("chat-composer-placeholder"), text, doc, owner, width, s.box_widths, face, kit.TextAreaSpec { height: h, bare: true }, desk.theme, |ev, seen| box_input(ev, seen, s.box))
+    let most = std.num.max<f32>(std.num.min<f32>(MOST_ROWS * kit.TEXT_ROW_H, v.height() * 0.3), LEAST_ROWS * kit.TEXT_ROW_H)
+    let face = kit.EditorFace { placeholder: desk.say("chat-composer-placeholder"), caret: s.box_focused, upstream: s.box.upstream, scroll: s.box.scroll, follow_caret: s.box.follow_caret, composing: s.box.composing.clone(), composing_caret: s.box.composing_caret }
+    kit.editor_doc(mut v, "chat-composer-input", desk.say("chat-composer-placeholder"), text, doc, owner, width, s.box_widths, face, kit.TextAreaSpec { height: LEAST_ROWS * kit.TEXT_ROW_H + 2.0 * kit.EDITOR_PAD, grows_to: .Some(most + 2.0 * kit.EDITOR_PAD), bare: true }, desk.theme, |ev, seen| box_input(ev, seen, s.box))
 }
 
-/// As in any text of several lines, but Enter sends. Shift+Enter begins a new line.
+/// As in any text of several lines, but Enter sends. Shift+Enter begins a new line. While an input method composes, Enter
+/// is its own: it takes what is composed, which is not in the text yet.
 priv fn box_input(ev: ui.InputEvent, seen: kit.EditorView, box: zonda_ui.panels.copy_docs.MultiLineEdit) -> ui.Reply<Msg> {
-    if ev.kind is .Key { key: .Enter, .. } && !ev.mods.shift { return .Send(Msg.SubmitComposer) }
+    if ev.kind is .Key { key: .Enter, .. } {
+        if box.composing != "" { return .Take }
+        if !ev.mods.shift { return .Send(Msg.SubmitComposer) }
+    }
     match zonda_ui.panels.copy_docs.read_input(ev, seen, box) { .Some(act) => .Send(Msg.Box { act, seen: seen.scroll }), .None => .Pass }
 }
 
@@ -231,17 +233,9 @@ priv fn box_input(ev: ui.InputEvent, seen: kit.EditorView, box: zonda_ui.panels.
 @derive(Copy, Eq)
 priv enum Control { Agent, Skills, Attach, Mode }
 
-/// The AI in use, Skills, Attach and the permission mode, over as many lines as they need, and Send at the right.
-priv fn view_controls(mut v: ui.View<Msg>, s: State, width: f32, desk: zonda_ui.Desk) {
-    let config = s.pane.active_session_config()
-    let mode_option: Option<zonda.acp.SessionConfigOption> = if config is .Some(cfg) { cfg.mode_option() } else { .None }
-    let policy = pane_active_fallback_policy(s.pane)
-    let (mode, _) = mode_picker_display(desk, mode_option, policy)
+/// What stands on which line, with the words of each no wider than `most`.
+priv fn lines_of_controls(mut v: ui.View<Msg>, s: State, mode: str, room: f32, most: f32, desk: zonda_ui.Desk) -> Vec<Vec<Control>> {
     let font = kit.sans(kit.TYPE_UI_PT, ui.FACE_REGULAR)
-    let action = desk.say(if pane_is_turn_running(s.pane) || s.is_sending() { "chat-cancel" } else { "chat-send" })
-    let room = std.num.max<f32>(80.0, width - 6.0 - std.f32.ceil(v.measure_text(action, kit.sans(kit.TYPE_UI_PT, ui.FACE_SEMIBOLD))) - 24.0)
-    let most = room - 24.0
-
     let lines: Vec<Vec<Control>> = [[]]
     let used: f32 = 0.0
     for one in [Control.Agent, Control.Skills, Control.Attach, Control.Mode] {
@@ -249,13 +243,28 @@ priv fn view_controls(mut v: ui.View<Msg>, s: State, width: f32, desk: zonda_ui.
             .Agent => ai_button_label(desk)
             .Skills => if s.picked_skill is .Some(skill) { "${skill.name}  ×" } else { desk.say("skills-panel-heading") }
             .Attach => desk.say("chat-attach-button")
-            .Mode => mode_name(mode, desk)
+            .Mode => mode.clone()
         }
-        let w = std.num.min<f32>(std.f32.ceil(v.measure_text(words, font)) + 24.0, room)
+        let w = std.num.min<f32>(std.f32.ceil(v.measure_text(words, font)), most) + 24.0
         if used > 0.0 && used + 2.0 + w > room { lines.push([]); used = 0.0 }
         used += w + 2.0
         lines[lines.len() - 1].push(one)
     }
+    lines
+}
+
+/// The AI in use, Skills, Attach and the permission mode, over as many lines as they need, and Send at the right.
+priv fn view_controls(mut v: ui.View<Msg>, s: State, width: f32, desk: zonda_ui.Desk) {
+    let config = s.pane.active_session_config()
+    let mode_option: Option<zonda.acp.SessionConfigOption> = if config is .Some(cfg) { cfg.mode_option() } else { .None }
+    let policy = pane_active_fallback_policy(s.pane)
+    let (mode, _) = mode_picker_display(desk, mode_option, policy)
+    let action = desk.say(if pane_is_turn_running(s.pane) || s.is_sending() { "chat-cancel" } else { "chat-send" })
+    let room = std.num.max<f32>(80.0, width - 6.0 - std.f32.ceil(v.measure_text(action, kit.sans(kit.TYPE_UI_PT, ui.FACE_SEMIBOLD))) - 24.0)
+    let most = room - 24.0
+    let lines = lines_of_controls(mut v, s, mode_name(mode, desk), room, most, desk)
+    // Beyond two lines the longest words are cut, as they are where one alone is too long.
+    if lines.len() > 2 { most = std.f32.floor((room - 2.0) / 2.0) - 24.0; lines = lines_of_controls(mut v, s, mode_name(mode, desk), room, most, desk) }
 
     v.row("chat-composer-controls", ui.Box { w: .Fill, h: .Hug, align: .End, justify: .SpaceBetween, gap: 6.0 }) { mut v =>
         probe.name(mut v, "chat-composer-controls")

@@ -131,6 +131,12 @@ pub struct State {
     pub undo_in_flight: bool = false
     pub launch_applied: bool = false
     pub bootstrapped_for: Option<str> = .None
+    /// The question of an AI that is on screen, and since when. A new one can't be answered yet: see `mind_question`.
+    question: Option<str> = .None
+    question_since_ns: u64 = 0
+    is_question_new: bool = false
+    /// The request that somebody has just gone back to.
+    went_back: Option<WentBack> = .None
     /// Requests that wait for an AI, and drafts of other projects.
     waiting: Waiting = Waiting {}
 }
@@ -138,6 +144,10 @@ pub struct State {
 /// Whether the last frame had the end of the conversation in `place` in sight, and how far it was scrolled, unless it was
 /// about to be scrolled there.
 priv struct SeenEnd { place: str, at_end: bool, y: Option<f32> }
+
+/// Somebody asked for the project before or after a request. `revision` is what it was before that, and once it `is_there`
+/// what it is since: with the next change there is nothing to say about it any more.
+priv struct WentBack { turn_id: str, side: TurnSide, revision: u64, is_there: bool = false, is_done: bool = false }
 
 pub enum Msg {
     Nothing
@@ -254,6 +264,7 @@ priv fn chat_body_memo_rev(s: State, desk: zonda_ui.Desk, avail_w: f32, view_h: 
     h = (h ^ ((desk.now_s + desk.zone.ahead(desk.now_s)) / 86_400).cast_unsigned()) * 0x1000_0000_01B3u64
     if s.heard_turn { h = mix_str_hash(h, "${desk.pointed_at}") }
     if desk.ai_works { h = mix_str_hash(h, "works") }
+    if s.went_back is .Some(back) && back.is_done { h = mix_str_hash(h, "back to ${back.turn_id} ${back.side}") }
     if desk.project_dir() is .Some(dir) {
         h = mix_str_hash(h, dir)
     }
@@ -859,7 +870,11 @@ priv fn choose_category_option(
 priv fn ask_for(mut s: State, text: str, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     if zonda.doc.is_blank(text) { return }
     if must_wait(s, desk) { s.hold(text, .None, [], desk, mut out); return }
-    if pane_is_turn_running(s.pane) || s.is_sending() || desk.mirror is .None { write_draft(mut s, text); return }
+    if pane_is_turn_running(s.pane) || s.is_sending() || desk.mirror is .None {
+        // It goes as soon as the AI is free, where that can be told.
+        if desk.mirror is .Some(_) && desk.ai.is_ready && desk.is_connected() { s.hold(text, .None, [], desk, mut out) } else { write_draft(mut s, text) }
+        return
+    }
     s.composer_ui.close_all()
     s.close_list(mut out)
     send_message(mut s, desk, mut out, s.shown_chat(), text, .None, [])
@@ -871,10 +886,23 @@ fn State.set_draft(mut s: State, text: str) {
     if s.box.text() != text { s.box.set_text(text) }
 }
 
-/// Adds this to what stands in the message box.
+/// Adds this to what stands in the message box, as one step that can be undone. Whoever is writing there stays where
+/// they are.
 fn write_draft(mut s: State, text: str) {
     if zonda.doc.is_blank(text) { return }
-    s.set_draft(if zonda.doc.is_blank(s.composer_input) { text.clone() } else { "${s.composer_input} $text" })
+    if s.box.text() != s.composer_input { s.box.set_text(s.composer_input.clone()) }
+    if zonda.doc.is_blank(s.composer_input) {
+        s.box.select_all()
+        let _ = s.box.replace_selected_text(text)
+    } else {
+        let (at, scroll, follow) = (s.box.selection, s.box.scroll, s.box.follow_caret)
+        s.box.set_text_selection(s.box.len(), s.box.len())
+        let _ = s.box.replace_selected_text(" $text")
+        s.box.set_text_selection(at.anchor, at.caret)
+        s.box.scroll = scroll
+        s.box.follow_caret = follow
+    }
+    s.composer_input = s.box.text()
 }
 
 /// Puts what was not sent back into the message box, after what stands there. If that has a skill of its own, the name of
@@ -887,7 +915,7 @@ fn State.take_back(mut s: State, written: str, skill: Option<PickedSkill>) {
 
 /// What a key, a click or the clipboard does to the text of the message box.
 priv fn edit_box(mut s: State, act: zonda_ui.panels.copy_docs.EditorAct, seen: f32, mut out: zonda_ui.Out) {
-    if act is .Focus(on) { s.box_focused = on; out.ask(.Typing(on)); return }
+    if act is .Focus(on) { s.box_focused = on; s.box.composing = ""; out.ask(.Typing(on)); return }
     if s.box.text() != s.composer_input { s.box.set_text(s.composer_input.clone()) }
     s.box.scroll = seen
     if act is .Paste { out.ask(.ReadClipboard { tag: TAG_PASTE_BOX }); return }
@@ -932,6 +960,7 @@ fn send_message(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out, chat: 
     let is_there = if is_shown { s.pane.active_thread_val is .Some(_) } else { pane_threads(s.pane).any(|t| t.id == id) }
     let profile = pane_active_profile(s.pane)
     let pending = PendingChatPrompt { project_dir: dir.clone(), thread_id: .Some(id.clone()), profile, prompt: asked_words(skill, text), written: "${text.trim()}", skill: skill.clone(), attachments, workspace_context, staged: move staged }
+    s.went_back = .None
     if is_shown { s.show_end() }
     if is_there { send_prompt(mut s, desk, mut out, dir, id, move pending); return }
     let start_body = chat_start_request_body(dir, profile, .Some(id), .None)
@@ -1084,6 +1113,7 @@ priv fn trigger_undo_turn(mut s: State, thread_id: str, turn_id: str, desk: zond
     s.comparing_turn = .None
     s.pane.set_chat_error(.None)
     s.undo_in_flight = true
+    s.ask_back(turn_id, .Before, desk)
     let body = "{\"project_dir\":${zonda_ui.json_text(dir)},\"thread_id\":${zonda_ui.json_text(thread_id)},\"turn_id\":${zonda_ui.json_text(turn_id)}}"
     out.call_project_edit(desk, TAG_UNDO_TURN, "/v1/chats/undo-turn", .Some(move body))
 }
@@ -1097,7 +1127,24 @@ priv fn go_to_after(mut s: State, thread_id: str, turn_id: str, desk: zonda_ui.D
     s.comparing_turn = .None
     s.pane.set_chat_error(.None)
     s.undo_in_flight = true
+    s.ask_back(turn_id, .After, desk)
     out.call_project_edit(desk, TAG_AFTER_TURN, "/v1/projects/snapshots/restore", .Some("{\"project_dir\":${zonda_ui.json_text(dir)},\"snapshot_id\":${zonda_ui.json_text(link.post_snapshot_id)}}"))
+}
+
+priv fn State.ask_back(mut s: State, turn_id: str, side: TurnSide, desk: zonda_ui.Desk) {
+    s.went_back = .Some(WentBack { turn_id: turn_id.clone(), side, revision: if desk.mirror is .Some(m) { m.revision } else { 0 } })
+}
+
+/// Forgets that somebody went back, once the project is another one than they went back to.
+fn State.mind_going_back(mut s: State, desk: zonda_ui.Desk) {
+    let .Some(back) = std.mem.replace(mut s.went_back, .None) else { return }
+    let .Some(m) = desk.mirror else { return }
+    if m.revision != back.revision {
+        if back.is_there { return }
+        back.revision = m.revision
+        back.is_there = true
+    }
+    s.went_back = .Some(move back)
 }
 
 /// Shows on the canvas what the project was before or after a request, for as long as its button is pointed at: see
@@ -1146,7 +1193,7 @@ fn on_msg(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
             if s.naming is .Some(n) {
                 // Clicking away keeps the name. A field that never had the keyboard can't lose it.
                 if yes { s.naming = .Some(Naming { thread_id: n.thread_id.clone(), in_list: n.in_list, text: n.text.clone(), typing: true }) }
-                else if n.typing { s.confirm_rename(desk, mut out) }
+                else if n.typing { s.confirm_rename(desk, mut out); out.ask(.Typing(false)) }
             } else if !yes { out.ask(.Typing(false)) }
         }
         .ConfirmRename => s.confirm_rename(desk, mut out)
@@ -1156,9 +1203,11 @@ fn on_msg(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         .GoToAfter { thread_id, turn_id } => go_to_after(mut s, thread_id, turn_id, desk, mut out)
         .Box { act, seen } => edit_box(mut s, act, seen, mut out)
         .PickSkill(skill) => {
+            // Without a project there is no message for it to go into.
+            if desk.mirror is .None { return }
             s.picked_skill = .Some(skill.clone())
             s.composer_ui.close_all()
-            if desk.mirror is .Some(_) { cmds.focus(composer_input_id()) }
+            cmds.focus(composer_input_id())
         }
         .DropSkill => s.picked_skill = .None
         .Typing(yes) => out.ask(.Typing(yes))
@@ -1242,6 +1291,7 @@ fn on_msg(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         .RestorePendingAttachments(pending) => s.pane.restore_pending_attachments(pending.clone())
         .SetDropHovered(hovered) => s.pane.set_drop_hovered(hovered)
         .AnswerPermission { thread_id, request_id, option_id } => {
+            if s.is_question_new { return }
             if s.pane.take_permission(thread_id, request_id) is .Some(_) {
                 if desk.project_dir() is .Some(dir) {
                     let opt_json = match option_id {
@@ -1376,6 +1426,7 @@ fn hear_event(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out:
             s.list_search = ""
             s.naming = .None
             s.pointed_name = .None
+            s.went_back = .None
             s.starting = .None
             s.bootstrapped_for = .None
             if !was_applied {
@@ -1466,6 +1517,7 @@ fn hear_event(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out:
                 s.pane.clear_agent_status_if_in_flight(profile)
             } else if tag == TAG_UNDO_TURN || tag == TAG_AFTER_TURN {
                 s.undo_in_flight = false
+                s.went_back = .None
             }
         }
         _ => {}
@@ -1841,6 +1893,7 @@ priv fn handle_answer(
     }
     if tag == TAG_UNDO_TURN || tag == TAG_AFTER_TURN {
         s.undo_in_flight = false
+        if result is .Ok(_) { if s.went_back is .Some(back) { s.went_back = .Some(WentBack { is_done: true, ..back.clone() }) } } else { s.went_back = .None }
         if result is .Err(reason) {
             let msg = desk.say_about("turn-receipt-undo-failed", "reason", reason)
             s.pane.set_chat_error(.Some(msg.clone()))
