@@ -123,7 +123,28 @@ static int marks_are_whole(void) {
     return 0;
 }
 
+static uint64_t heard_from(char *name) {
+    memset(name, 0, NAME_BYTES);
+    return player_sound_output((uint8_t *)name, NAME_BYTES);
+}
+
+static int names_the_output_only_while_it_is_known(void) {
+    char name[NAME_BYTES];
+    memset(&S, 0, sizeof(S));
+    CHECK(heard_from(name) == 0);
+    struct spa_dict_item items[] = { { PW_KEY_MEDIA_CLASS, "Audio/Sink" }, { PW_KEY_NODE_DESCRIPTION, "Speaker" } };
+    struct spa_dict props = { 0, 2, items };
+    on_global(NULL, 7, 0, PW_TYPE_INTERFACE_Node, 0, &props);
+    CHECK(heard_from(name) == 0); // it is there, but the sound doesn't go to it
+    S.feeds[0] = (Feed){ 9, 7 };
+    tell_output();
+    CHECK(heard_from(name) == 7 && strcmp(name, "Speaker") == 0);
+    on_registry_gone(NULL); // the server went away
+    CHECK(heard_from(name) == 0 && !S.outputs[0].id && !S.feeds[0].link);
+    return 0;
+}
+
 int main(void) {
     return fades_out_before_the_next_cue() | plays_and_skips_no_further_than_its_cue() | never_reads_back() |
-        turns_down_without_a_step() | starts_as_loud_as_asked() | counts_long_times() | marks_are_whole();
+        turns_down_without_a_step() | starts_as_loud_as_asked() | counts_long_times() | names_the_output_only_while_it_is_known() | marks_are_whole();
 }

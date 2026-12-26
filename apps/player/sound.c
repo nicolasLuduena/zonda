@@ -285,6 +285,10 @@ static void on_registry_gone(void *arg) {
     spa_hook_remove(&S.registry_hook);
     spa_hook_remove(&S.registry_gone_hook);
     S.registry = NULL;
+    // Whoever was on the list may be gone too, and nobody would say so any more.
+    memset(S.outputs, 0, sizeof(S.outputs));
+    memset(S.feeds, 0, sizeof(S.feeds));
+    tell_output();
 }
 
 static const struct pw_proxy_events REGISTRY_GONE = { PW_VERSION_PROXY_EVENTS, .destroy = on_registry_gone };

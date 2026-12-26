@@ -9,10 +9,11 @@ The canvas must show what Zonda's renderer draws, every refresh, without a trip 
 
 ## Decision
 
-The window owns the device and lends it. `ui` gains two calls for Linux windows (`vendor/blood/pkg/ui/window/linux_gpu.blood`):
+The window owns the device and lends it. `ui` gains three calls for Linux windows (`vendor/blood/pkg/ui/window/linux_gpu.blood`):
 
     window.lend_gpu() -> Option<ui.LentGpu>          // { id, device, queue }
     window.show_texture(slot, texture) -> bool       // a WGPUTexture, not a view
+    window.lent_adapter() -> u64                     // the WGPUAdapter of that device, or 0
 
 `show_texture` is all a slot needs: nothing has to be uploaded to it first.
 
