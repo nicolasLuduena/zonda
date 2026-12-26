@@ -1,0 +1,206 @@
+/// The color tables (3D LUTs) of the built-in filter `cube-lut`: `.cube` files in a project's `assets/`, read with
+/// strict bounds, as they come from anywhere, and kept on the GPU as storage buffers that `cube_lut.wgsl` reads.
+///
+/// The bounds are those of Bloodshot's `bs_install_luts` (`src/linux/fx_banks.c`), and `color.CubeLut` parses the text.
+namespace render
+
+/// The largest `.cube` file that is read. A table of 65 colors a side takes about 7.5 MB with six decimals.
+pub const MAX_LUT_FILE_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+pub const MIN_LUT_SIDE: u64 = 2u64
+pub const MAX_LUT_SIDE: u64 = 65u64
+/// The largest number a table may hold, that of a half float.
+pub const MAX_LUT_VALUE: f32 = 65504.0
+pub const MIN_LUT_DOMAIN: f32 = 0.0000001
+/// How many tables are on the GPU at most, and so how many different ones a frame may use. 16 of the largest take 71 MB.
+pub const MAX_CACHED_LUTS: u64 = 16u64
+
+/// A checked 3D color table.
+pub struct LutTable {
+    /// Colors along an edge.
+    side: u64
+    /// The lowest and the highest color of the domain.
+    low: color.Rgb
+    high: color.Rgb
+    /// Red runs fastest, then green, then blue.
+    colors: Vec<color.Rgb>
+}
+
+priv fn bad_lut(reason: str) -> RenderError { RenderError.InvalidLut { reason: reason.clone() } }
+
+priv fn within_lut_range(c: color.Rgb) -> bool {
+    // False for NaN too.
+    std.f32.abs(c.r) <= MAX_LUT_VALUE && std.f32.abs(c.g) <= MAX_LUT_VALUE && std.f32.abs(c.b) <= MAX_LUT_VALUE
+}
+
+/// Parses the text of a `.cube` file with one 3D table.
+pub fn parse_lut(text: str) -> LutTable fails { RenderError } {
+    if text.len() > MAX_LUT_FILE_BYTES { fail RenderError.AssetTooLarge { actual: text.len(), max: MAX_LUT_FILE_BYTES } }
+    let (side, low, high, colors) = try { color.CubeLut.parse_3d(text, MAX_LUT_SIDE)? } catch {
+        e => fail bad_lut("line ${e.line}: ${e.kind}")
+    }
+    if side < MIN_LUT_SIDE || side > MAX_LUT_SIDE || colors.len() != side * side * side {
+        fail bad_lut("a table has 2 to 65 colors a side")
+    }
+    if !within_lut_range(low) || !within_lut_range(high) { fail bad_lut("the domain is out of range") }
+    if !(high.r - low.r >= MIN_LUT_DOMAIN && high.g - low.g >= MIN_LUT_DOMAIN && high.b - low.b >= MIN_LUT_DOMAIN) {
+        fail bad_lut("the domain is empty")
+    }
+    for c in colors { if !within_lut_range(c) { fail bad_lut("a color is out of range") } }
+    LutTable { side, low, high, colors: move colors }
+}
+
+/// Reads and checks a `.cube` file of the project. It must be a regular file in `assets/`, also behind any links.
+pub fn read_project_lut(project_dir: str, asset_path: str) -> LutTable needs { std.sys.Fs } fails { RenderError } {
+    try { zonda.doc.validate_relative_lut_path(asset_path)? } catch {
+        _ => fail RenderError.PathTraversal { path: asset_path.clone() }
+    }
+    let file = resolve_project_asset_path(project_dir, asset_path)?
+    let bytes = read_regular_file_bounded(file, .ReadNonBlockNoFollow, MAX_LUT_FILE_BYTES, bad_lut("not a regular file"))?
+    let text = try { std.text.from_utf8_slice(bytes)? } catch { _ => fail bad_lut("the file is not UTF-8 text") }
+    parse_lut(text)?
+}
+
+/// The table as `Cube` in `cube_lut.wgsl` lays it out.
+priv fn LutTable.packed(t: LutTable) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(8u64 + t.colors.len() * 4u64)
+    push_f32x4(mut out, t.low.r, t.low.g, t.low.b, t.side.to_f32())
+    push_f32x4(mut out, 1.0 / (t.high.r - t.low.r), 1.0 / (t.high.g - t.low.g), 1.0 / (t.high.b - t.low.b), 0.0)
+    for c in t.colors { push_f32x4(mut out, c.r, c.g, c.b, 1.0) }
+    out
+}
+
+priv struct CachedLut {
+    /// The state of the file when it was last looked at, also when it could not be read then.
+    stamp: Option<FileStamp>
+    used: u64
+    buffer: u64
+    bind_group: u64
+}
+
+priv fn CachedLut.drop(l: CachedLut) needs { Wgpu } {
+    if l.bind_group != 0u64 { Wgpu.drop_bind_group(l.bind_group) }
+    if l.buffer != 0u64 { Wgpu.drop_buffer(l.buffer) }
+}
+
+/// The tables on the GPU, by the path of their file. The one not used for longest makes room for a new one.
+struct LutCache {
+    bgl: u64 = 0u64
+    uses: u64 = 0u64
+    luts: Map<str, CachedLut>
+}
+
+fn LutCache.new() -> LutCache { LutCache { luts: Map.new() } }
+
+fn LutCache.on_device_init(mut c: LutCache, mut gpu: GpuState) needs { Wgpu, Memory } {
+    let entry = BindGroupLayoutEntry {
+        binding: 0u32, visibility: STAGE_FRAGMENT,
+        buffer: BufferLayout { kind: BUF_BIND_READ_ONLY_STORAGE },
+    }
+    c.bgl = Wgpu.bind_group_layout(gpu.device, BindGroupLayoutDesc { count: 1u64, entries: gpu.scratch.put_bgl_entry(entry) })
+    gpu.scratch.reset()
+}
+
+fn LutCache.release(mut c: LutCache) needs { Wgpu } {
+    let paths: Vec<str> = []
+    for p in c.luts.keys_view() { paths.push(p.clone()) }
+    for p in paths { if c.luts.remove(p) is .Some(l) { l.drop() } }
+    if c.bgl != 0u64 { Wgpu.drop_bind_group_layout(c.bgl); c.bgl = 0u64 }
+}
+
+/// Puts the tables of `asset_paths` on the GPU, all that the frame uses, and reads those again whose file changed.
+/// A table whose file is gone or broken since stays as it was, like a picture.
+fn LutCache.prepare(
+    mut c: LutCache,
+    mut gpu: GpuState,
+    queue: u64,
+    project_dir: str,
+    asset_paths: Set<str>,
+    keep_first: bool,
+) needs { Wgpu, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError } {
+    if asset_paths.len() > MAX_CACHED_LUTS {
+        fail RenderError.ShaderComplexityExceeded { reason: "a frame uses ${asset_paths.len()} color tables (max ${MAX_CACHED_LUTS})" }
+    }
+    // Those already here first, so that making room for the others does not take them.
+    c.uses += 1u64
+    for asset_path in asset_paths.items_view() {
+        let path = std.path.join(project_dir, asset_path)
+        if c.luts.remove(path) is .Some(l) { l.used = c.uses; c.luts.insert(path, move l) }
+    }
+    for asset_path in asset_paths.items_view() {
+        let path = std.path.join(project_dir, asset_path)
+        let known = c.luts.get_view(path) is .Some(_)
+        if known && keep_first { continue }
+        // Before the text, so that a file that is replaced meanwhile is read again.
+        let stamp = FileStamp.read(path)
+        if c.luts.get_view(path) is .Some(l) && l.stamp == stamp { continue }
+        if keep_first && gpu.first_stamps.lookup(path) is .Some(first) && first != stamp {
+            fail RenderError.InvalidField { field: "lut", reason: "`${asset_path}` changed during the export" }
+        }
+        match (try c.load(mut gpu, queue, project_dir, asset_path, stamp)) {
+            .Ok(made) => {
+                if c.luts.remove(path) is .Some(old) { old.drop() }
+                c.make_room()
+                if keep_first { gpu.first_stamps.insert(path.clone(), stamp) }
+                c.luts.insert(path, move made)
+            },
+            .Err(err) => {
+                let .Some(old) = c.luts.remove(path) else { fail err }
+                std.sys.Stdio.eprintln("render: still using the last colors of `${path}`: ${err.message()}")
+                old.stamp = stamp
+                c.luts.insert(path, move old)
+            },
+        }
+    }
+}
+
+priv fn LutCache.load(
+    c: LutCache,
+    mut gpu: GpuState,
+    queue: u64,
+    project_dir: str,
+    asset_path: str,
+    stamp: Option<FileStamp>,
+) -> CachedLut needs { Wgpu, std.Unsafe, std.sys.Fs } fails { RenderError } {
+    let words = read_project_lut(project_dir, asset_path)?.packed()
+    let size = words.len() * 4u64
+    if size > gpu.max_buffer_size { fail RenderError.InvalidBufferLength { expected: gpu.max_buffer_size, actual: size } }
+    let buffer = Wgpu.buffer(gpu.device, BufferDesc { usage: BUF_STORAGE | BUF_COPY_DST, size })
+    Wgpu.write_buffer_f32(queue, buffer, 0u64, words.view_of(), size)
+    let entry = BindGroupEntry { binding: 0u32, buffer, offset: 0u64, size }
+    let bind_group = Wgpu.bind_group(gpu.device, BindGroupDesc { layout: c.bgl, count: 1u64, entries: gpu.scratch.put(entry) })
+    gpu.scratch.reset()
+    CachedLut { stamp, used: c.uses, buffer, bind_group }
+}
+
+/// Drops the tables used longest ago until one more fits. Those of this frame are never among them, as a frame has
+/// at most as many as fit.
+priv fn LutCache.make_room(mut c: LutCache) needs { Wgpu } {
+    while c.luts.len() >= MAX_CACHED_LUTS {
+        let oldest: Option<(u64, str)> = .None
+        for p in c.luts.keys_view() {
+            let .Some(l) = c.luts.get_view(p) else { continue }
+            if oldest is .Some(o) && o.0 <= l.used { continue }
+            oldest = .Some((l.used, p.clone()))
+        }
+        let .Some(gone) = oldest else { return }
+        if c.luts.remove(gone.1) is .Some(old) { old.drop() }
+    }
+}
+
+fn LutCache.bind_group(c: LutCache, project_dir: str, asset_path: str) -> u64 fails { RenderError } {
+    let .Some(l) = c.luts.get_view(std.path.join(project_dir, asset_path)) else {
+        fail RenderError.MissingPreparedShaderEffect { key: "lut[${asset_path}]" }
+    }
+    l.bind_group
+}
+
+/// Whether the file of a table that was used last is another one since.
+fn LutCache.files_changed(c: LutCache) -> bool needs { std.sys.Fs } {
+    for p in c.luts.keys_view() {
+        if c.luts.get_view(p) is .Some(l) && l.used == c.uses && l.stamp != FileStamp.read(p) { return true }
+    }
+    false
+}
+
+/// How many color tables are on the GPU.
+pub fn SceneRenderer.cached_lut_count(r: SceneRenderer) -> u64 { r.effects_slot.luts.luts.len() }

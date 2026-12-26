@@ -123,14 +123,16 @@ test "discovers builtin wgsl effects and emits pure commands without mutating pr
         let project = build_fx_test_project()?
         let before_json = project.to_json_pretty()?
 
-        // 1. Built-in discovery loads all 4 starter shaders with zero warnings and exact digests.
+        // 1. Built-in discovery loads all 6 starter shaders with zero warnings and exact digests.
         let reg = PluginRegistry.discover(.Some(cfg_dir), .Some(proj_dir))?
         assert reg.warnings().is_empty()
-        assert reg.shader_effects().len() == 4u64
+        assert reg.shader_effects().len() == 6u64
 
-        let expected: [(str, str); 4] = [
+        let expected: [(str, str); 6] = [
             (SHADER_FILTER_COLOR_GRADE_ID, zonda.doc.BUILTIN_COLOR_GRADE_SHA256),
             (SHADER_FILTER_VIGNETTE_ID, zonda.doc.BUILTIN_VIGNETTE_SHA256),
+            (SHADER_FILTER_CUBE_LUT_ID, zonda.doc.BUILTIN_CUBE_LUT_SHA256),
+            (SHADER_FILTER_AGX_TONE_MAP_ID, zonda.doc.BUILTIN_AGX_TONE_MAP_SHA256),
             (SHADER_TRANSITION_CROSSFADE_ID, zonda.doc.BUILTIN_CROSSFADE_SHA256),
             (SHADER_TRANSITION_WIPE_HORIZONTAL_ID, zonda.doc.BUILTIN_WIPE_HORIZONTAL_SHA256),
         ]
@@ -229,7 +231,7 @@ test "discovers builtin wgsl effects and emits pure commands without mutating pr
     }
 }
 
-test "custom shader packs on disk are ignored and only six builtin digests validate" {
+test "custom shader packs on disk are ignored and only eight builtin digests validate" {
     provide { std.sys.SystemFs } {
         let dir = std.r#test.TempDir.new_in("/tmp", "zpresets-no-custom")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -247,13 +249,13 @@ test "custom shader packs on disk are ignored and only six builtin digests valid
 
         let reg = PluginRegistry.discover(.None, .Some(proj_dir))?
         assert reg.shader_effect("red-boost") is .None
-        assert reg.shader_effects().len() == 4u64
+        assert reg.shader_effects().len() == 6u64
         assert reg.warnings().is_empty()
 
-        // All 6 built-in texts (4 current + 2 legacy 0.2.0/0.3.0) validate with matching kind,
+        // All 8 built-in texts (6 current + 2 legacy 0.2.0/0.3.0) validate with matching kind,
         // and fail with mismatched kind.
         let all_builtin = zonda.data.builtin_effects()
-        assert all_builtin.len() == 6u64
+        assert all_builtin.len() == 8u64
         for eff in all_builtin {
             let kind: zonda.doc.ShaderKind = if eff.kind == "filter" { .Filter } else { .Transition }
             let wrong_kind: zonda.doc.ShaderKind = if eff.kind == "filter" { .Transition } else { .Filter }
@@ -428,4 +430,35 @@ test "shader filter and transition validation errors match rust semantics" {
         },
     )
     assert r_conflict is .Err(PluginError.Doc(zonda.doc.DocError.InvalidField { field: "ext.zonda.shader_effects.transitions", .. }))
+}
+
+test "cube-lut is applied with its color table and agx-tone-map with its sliders" {
+    let reg = PluginRegistry.builtin()?
+    let project = build_fx_test_project()?
+    let target = ShaderFilterTarget.PageLayer { composition_id: "comp-static", page_id: "p1", layer_id: "l1" }
+
+    let made = reg.build_apply_shader_filter_transaction(SHADER_FILTER_CUBE_LUT_ID, project, ApplyShaderFilterOptions {
+        target: target.clone(), lut: .Some("assets/luts/look.cube"),
+    })?
+    assert made.commands.len() == 1u64
+    let .SetProjectExt { value: .Some(value), .. } = made.commands[0] else { assert false; return }
+    assert value.contains("\"lut\":\"assets/luts/look.cube\"")
+
+    // None at all, one out of the assets, and one for a filter that takes none.
+    assert (try reg.build_apply_shader_filter_transaction(SHADER_FILTER_CUBE_LUT_ID, project, ApplyShaderFilterOptions { target: target.clone() })).is_err()
+    let outside = try reg.build_apply_shader_filter_transaction(SHADER_FILTER_CUBE_LUT_ID, project, ApplyShaderFilterOptions {
+        target: target.clone(), lut: .Some("assets/../look.cube"),
+    })
+    assert outside is .Err(PluginError.Doc(zonda.doc.DocError.PathTraversal { .. }))
+    let other = try reg.build_apply_shader_filter_transaction(SHADER_FILTER_AGX_TONE_MAP_ID, project, ApplyShaderFilterOptions {
+        target: target.clone(), lut: .Some("assets/luts/look.cube"),
+    })
+    assert other.is_err()
+
+    let params: Map<str, zonda.doc.ShaderParamValue> = Map.new()
+    params.insert("exposure", .Float(1.5f32))
+    let agx = reg.build_apply_shader_filter_transaction(SHADER_FILTER_AGX_TONE_MAP_ID, project, ApplyShaderFilterOptions { target: target.clone(), params: params.clone() })?
+    assert agx.commands.len() == 1u64
+    params.insert("exposure", .Float(10.5f32))
+    assert (try reg.build_apply_shader_filter_transaction(SHADER_FILTER_AGX_TONE_MAP_ID, project, ApplyShaderFilterOptions { target: target.clone(), params })).is_err()
 }

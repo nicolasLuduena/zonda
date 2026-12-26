@@ -1,0 +1,127 @@
+/// The built-in `agx-tone-map`, compared with values worked out in double precision from the published curve and
+/// matrices, and checked for what a view transform must do.
+namespace render
+
+priv fn ax_params(strength: f32, exposure: f32, contrast: f32, shoulder: f32) -> [[f32; 4]; 4] {
+    let p = zero_effect_params()
+    p[0] = [strength, exposure, contrast, shoulder]
+    p
+}
+
+/// Draws `colors` as a row of pixels through the filter.
+priv fn ax_draw(mut gpu: OffscreenGpu, mut renderer: SceneRenderer, dir: str, colors: Vec<[u8; 3]>, params: [[f32; 4]; 4]) -> Vec<[u8; 3]>
+    needs { Wgpu, Memory, WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError, std.sys.IoError } {
+    let px: Vec<u8> = []
+    for c in colors { px.push(c[0]); px.push(c[1]); px.push(c[2]); px.push(255u8) }
+    let w = colors.len().to_u32()
+    std.sys.Fs.write("$dir/assets/row$w.png", encode_png_bytes(RgbaImageBuffer.new(w, 1u32, move px)?)?)?
+    let frame = EvaluatedFrame {
+        time: 0, composition_id: "c", page_id: .None,
+        canvas_width: w, canvas_height: 1u32, output_width: w, output_height: 1u32,
+        background: ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8),
+        layers: [.Filtered(EvaluatedFilteredLayer {
+            source: .Some(.Image(EvaluatedImageLayer {
+                layer_id: "l", media_id: "row$w", asset_path: "assets/row$w.png", source_width: w, source_height: 1u32,
+                transform: Transform2D { x: w.to_f32() / 2.0, y: 0.5, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 },
+                opacity: 1.0,
+            })),
+            filters: [EvaluatedShaderPass.builtin("f", "agx-tone-map", .AgxToneMap, params)],
+        })],
+    }
+    let img = gpu.render_frame_rgba(mut renderer, dir, frame)?
+    let out: Vec<[u8; 3]> = []
+    for i in 0..colors.len() { out.push([img.pixels[i * 4], img.pixels[i * 4 + 1], img.pixels[i * 4 + 2]]) }
+    out
+}
+
+priv fn ax_apart(a: [u8; 3], b: [u8; 3]) -> i32 {
+    let most = 0i32
+    for k in 0..3u64 { most = std.num.max(most, std.num.max(a[k].to_i32() - b[k].to_i32(), b[k].to_i32() - a[k].to_i32())) }
+    most
+}
+
+test "agx-tone-map has the published colors, keeps greys grey and rolls highlights off" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let dir = temp_test_dir("agx")?
+        std.sys.Fs.make_dir_all("$dir/assets")?
+        let gpu = OffscreenGpu.new()?
+        let renderer = SceneRenderer.new()
+
+        // Color, exposure, contrast, shoulder, and what comes out. Middle grey stays where it is.
+        let known: Vec<([u8; 3], [f32; 3], [u8; 3])> = [
+            ([118u8, 118u8, 118u8], [0.0f32, 1.0f32, 0.0f32], [118u8, 118u8, 118u8]),
+            ([255u8, 255u8, 255u8], [0.0f32, 1.0f32, 0.0f32], [197u8, 197u8, 197u8]),
+            ([255u8, 0u8, 0u8], [0.0f32, 1.0f32, 0.0f32], [219u8, 57u8, 34u8]),
+            ([0u8, 255u8, 0u8], [0.0f32, 1.0f32, 0.0f32], [110u8, 197u8, 81u8]),
+            ([0u8, 0u8, 255u8], [0.0f32, 1.0f32, 0.0f32], [30u8, 84u8, 211u8]),
+            ([200u8, 120u8, 60u8], [0.0f32, 1.0f32, 0.0f32], [184u8, 117u8, 65u8]),
+            ([40u8, 90u8, 180u8], [2.0f32, 1.0f32, 0.0f32], [132u8, 169u8, 223u8]),
+            ([250u8, 220u8, 30u8], [-2.0f32, 1.0f32, 0.0f32], [134u8, 112u8, 0u8]),
+            ([180u8, 60u8, 140u8], [1.0f32, 1.5f32, 0.0f32], [232u8, 122u8, 192u8]),
+            ([230u8, 240u8, 255u8], [4.0f32, 1.0f32, 1.0f32], [232u8, 232u8, 232u8]),
+            ([255u8, 20u8, 20u8], [6.0f32, 1.0f32, 0.0f32], [255u8, 240u8, 236u8]),
+            ([255u8, 255u8, 255u8], [10.0f32, 1.0f32, 0.0f32], [255u8, 255u8, 255u8]),
+        ]
+        for (from, how, want) in known {
+            let got = ax_draw(mut gpu, mut renderer, dir, [from], ax_params(1.0, how[0], how[1], how[2]))?[0]
+            assert ax_apart(got, want) <= 2i32
+        }
+
+        let greys: Vec<[u8; 3]> = []
+        for i in 0..256u32 { greys.push([i.to_u8(), i.to_u8(), i.to_u8()]) }
+        let before: Vec<[u8; 3]> = []
+        for stops in [-10.0f32, -4.0f32, -2.0f32, 0.0f32, 2.0f32, 4.0f32, 10.0f32] {
+            let out = ax_draw(mut gpu, mut renderer, dir, greys, ax_params(1.0, stops, 1.0, 0.0))?
+            for i in 0..256u64 {
+                assert ax_apart(out[i], [out[i][1], out[i][1], out[i][1]]) <= 1i32
+                // Lighter comes out no darker, and so does more light.
+                if i > 0 { assert out[i][1] >= out[i - 1][1] }
+                if !before.is_empty() { assert out[i][1] >= before[i][1] }
+            }
+            if !before.is_empty() { assert out[200][1] > before[200][1] }
+            if stops == 2.0 {
+                // Two stops over white is not cut off yet, and rises the slower the lighter it gets.
+                assert out[255][1] < 255u8
+                assert out[255][1] - out[192][1] < out[128][1] - out[64][1]
+            }
+            before = move out
+        }
+
+        // No strength is no change, half is half way, and the shoulder holds the brightest back.
+        let colors: Vec<[u8; 3]> = []
+        for i in 0..216u32 { colors.push([(i % 6u32 * 51u32).to_u8(), (i / 6u32 % 6u32 * 51u32).to_u8(), (i / 36u32 * 51u32).to_u8()]) }
+        assert ax_draw(mut gpu, mut renderer, dir, colors, ax_params(0.0, 10.0, 2.0, 1.0))? == colors
+        let whole = ax_draw(mut gpu, mut renderer, dir, colors, ax_params(1.0, 1.0, 1.0, 0.0))?
+        let half = ax_draw(mut gpu, mut renderer, dir, colors, ax_params(0.5, 1.0, 1.0, 0.0))?
+        for i in 0..colors.len() {
+            for k in 0..3u64 {
+                let off = half[i][k].to_i32() * 2i32 - whole[i][k].to_i32() - colors[i][k].to_i32()
+                assert off >= -2i32 && off <= 2i32
+            }
+        }
+        let open = ax_draw(mut gpu, mut renderer, dir, colors, ax_params(1.0, 4.0, 1.0, 0.0))?
+        let held = ax_draw(mut gpu, mut renderer, dir, colors, ax_params(1.0, 4.0, 1.0, 1.0))?
+        assert held[215][1] < open[215][1]
+
+        // At the ends of the sliders every color is still one: a NaN would come out black, and light ones do not.
+        for stops in [-10.0f32, 10.0f32] {
+            for contrast in [0.5f32, 2.0f32] {
+                for shoulder in [0.0f32, 1.0f32] {
+                    let out = ax_draw(mut gpu, mut renderer, dir, colors, ax_params(1.0, stops, contrast, shoulder))?
+                    assert ax_apart(out[0], [out[0][1], out[0][1], out[0][1]]) <= 1i32
+                    if stops > 0.0 { for i in 1..colors.len() { assert std.num.max(out[i][0], std.num.max(out[i][1], out[i][2])) > 100u8 } }
+                }
+            }
+        }
+        renderer.release_gpu()
+        gpu.close()
+        rm_tree(dir)
+    }
+}
+
+test "the texts of cube-lut and agx-tone-map that projects get are those that the renderer has" {
+    for eff in [BuiltinEffect.CubeLut, BuiltinEffect.AgxToneMap] {
+        assert zonda.data.builtin_effect_wgsl_by_digest(eff.sha256(), "filter") == .Some(eff.wgsl()?)
+        assert BuiltinEffect.from_name(eff.name(), .Filter) == .Some(eff)
+    }
+}

@@ -366,7 +366,14 @@ priv fn close_fd_quiet(move fd: std.os.Fd) needs { std.sys.Fs } {
 
 /// Reads a bounded regular image file (`<= 25 MiB`) from disk without blocking on FIFOs.
 pub fn read_image_file_bounded(path: str) -> Vec<u8> needs { std.sys.Fs } fails { RenderError } {
-    let fd = try { std.sys.Fs.open(path, .ReadNonBlock)? } catch { e => fail RenderError.Io { path: path.clone(), message: e.kind.message() } }
+    let not_regular = RenderError.ImageDecode { message: "expected regular image file at ${path}" }
+    read_regular_file_bounded(path, .ReadNonBlock, MAX_COPY_IMPORT_BYTES, move not_regular)?
+}
+
+/// Reads a regular file of at most `max` bytes without waiting for a named pipe, and fails with `not_regular` for
+/// anything else than a file.
+fn read_regular_file_bounded(path: str, mode: std.sys.OpenHow, max: u64, move not_regular: RenderError) -> Vec<u8> needs { std.sys.Fs } fails { RenderError } {
+    let fd = try { std.sys.Fs.open(path, mode)? } catch { e => fail RenderError.Io { path: path.clone(), message: e.kind.message() } }
     let st = match (try std.sys.Fs.stat_fd(fd)) {
         .Ok(v) => v,
         .Err(e) => {
@@ -376,11 +383,11 @@ pub fn read_image_file_bounded(path: str) -> Vec<u8> needs { std.sys.Fs } fails 
     }
     if !(st.kind is .File) {
         close_fd_quiet(move fd)
-        fail RenderError.ImageDecode { message: "expected regular image file at ${path}" }
+        fail not_regular
     }
-    if st.len > MAX_COPY_IMPORT_BYTES {
+    if st.len > max {
         close_fd_quiet(move fd)
-        fail RenderError.AssetTooLarge { actual: st.len, max: MAX_COPY_IMPORT_BYTES }
+        fail RenderError.AssetTooLarge { actual: st.len, max: max }
     }
     let buf = std.bytes.Bytes.with_capacity(st.len)
     loop {
@@ -392,9 +399,9 @@ pub fn read_image_file_bounded(path: str) -> Vec<u8> needs { std.sys.Fs } fails 
             },
         }
         if n == 0u64 { break }
-        if buf.len() > MAX_COPY_IMPORT_BYTES {
+        if buf.len() > max {
             close_fd_quiet(move fd)
-            fail RenderError.AssetTooLarge { actual: buf.len(), max: MAX_COPY_IMPORT_BYTES }
+            fail RenderError.AssetTooLarge { actual: buf.len(), max: max }
         }
     }
     close_fd_quiet(move fd)
