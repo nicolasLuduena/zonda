@@ -46,6 +46,8 @@ pub enum TimelineCacheError {
     Render(zonda.picture.PictureError)
     Io { path: str, reason: str }
     InvalidParam { field: str, reason: str }
+    /// Whoever asked said to stop.
+    Stopped
 }
 
 pub fn TimelineCacheError.message(e: TimelineCacheError) -> str {
@@ -55,6 +57,7 @@ pub fn TimelineCacheError.message(e: TimelineCacheError) -> str {
         .Render(r) => "image encode/decode error: ${r.message()}",
         .Io { path, reason } => "I/O error at `$path`: $reason",
         .InvalidParam { field, reason } => "invalid cache parameter `$field`: $reason",
+        .Stopped => "nobody waits for it now",
     }
 }
 
@@ -173,7 +176,7 @@ priv fn plan_push_clip(
     }
 }
 
-/// Collects content-addressed cache keys for every video, overlay, and audio clip in
+/// Collects content-addressed cache keys for every video and overlay clip in
 /// `composition_id`, deduplicating identical `(media, source range)` jobs.
 pub fn collect_composition_cache_plan(
     project_dir: str,
@@ -212,23 +215,6 @@ pub fn collect_composition_cache_plan(
                 ),
                 .Caption => {}
             }
-        }
-    }
-
-    for audio_track in project.audio_tracks_for(composition_id) {
-        for clip in audio_track.clips {
-            let source_dur = scaled_source_duration(clip.duration, clip.playback_rate)
-            plan_push_clip(
-                mut plan,
-                mut seen,
-                project_dir,
-                project,
-                clip.id,
-                clip.media_id,
-                .AudioWaveform,
-                clip.source_in,
-                source_dur,
-            )
         }
     }
 
@@ -1122,6 +1108,66 @@ fn load_or_generate_waveform_peaks_for_media(
     let json_bytes = std.bytes.of_str(json)
     let cache_path = write_file_atomic_in_dir(waveforms_dir, file_name, json_bytes.view_of())?
     CachedWaveform { cache_path, peaks, from_cache: false }
+}
+
+/// So much of a sound is decoded at once, for a whole hour of it would fill the memory.
+const WAVEFORM_PART_FRAMES: u64 = 60 * 48_000
+
+/// How far a long sound was read, and how loud it is up to there. `of` says which one.
+struct Heard { of: str = "", frames: u64 = 0, peaks: Vec<f32> = [] }
+
+/// How loud the range is in each of `bin_count` parts of it. A long one is decoded a part at a time.
+fn peaks_of_source(
+    source_path: str,
+    source_in: zonda.time.Ticks,
+    source_duration: zonda.time.Ticks,
+    bin_count: u64,
+    part: u64,
+    mut heard: Heard,
+    stop: || -> bool,
+) -> Vec<f32> needs { mix.MixFfi } fails { TimelineCacheError } {
+    let range: Option<(u64, u64)> = try {
+        let end = source_in.checked_add(source_duration)?
+        (mix.ticks_to_sample_floor(source_in, mix.TARGET_AUDIO_SAMPLE_RATE)?, mix.ticks_to_sample_ceil(end, mix.TARGET_AUDIO_SAMPLE_RATE)?)
+    }
+    let (start, end) = match range { .Some(both) => both, .None => fail TimelineCacheError.InvalidParam { field: "source_range", reason: "waveform range is out of bounds" } }
+    if end - start <= part {
+        let pcm = decode_audio_window(source_path, source_in, source_duration)?
+        return compute_waveform_peaks(pcm.samples.view_of(), bin_count)
+    }
+    if heard.peaks.len() != bin_count { heard.peaks = Vec.filled(bin_count, 0.0f32); heard.frames = 0 }
+    let at = start + heard.frames
+    while at < end {
+        if stop() { fail TimelineCacheError.Stopped }
+        let to = std.num.min(at + part, end)
+        let got = try mix.decode_audio_window_48k_stereo(source_path, at, .Some(to))
+        let pcm = match got {
+            .Ok(one) => one
+            // Some files end before they say, and what was heard until there is still right.
+            .Err(err) => { if at == start { fail TimelineCacheError.Media(err.message()) }; break }
+        }
+        if pcm.samples.is_empty() { break }
+        add_peaks(mut heard.peaks, pcm.samples.view_of(), at - start, end - start)
+        at = to
+        heard.frames = at - start
+    }
+    let peaks = heard.peaks.clone()
+    for one in mut peaks { one = std.f32.round(one * 10_000.0f32) / 10_000.0f32 }
+    peaks
+}
+
+/// Raises `peaks`, which stand for `frames` frames in all, to what `samples` have from frame `first` on.
+priv fn add_peaks(mut peaks: Vec<f32>, samples: [f32], first: u64, frames: u64) {
+    let bins = peaks.len()
+    for i in 0..samples.len / 2 {
+        // The bin whose first frame, as `compute_waveform_peaks` rounds it, is the last at or before this one.
+        let bin = std.num.min(((first + i + 1) * bins - 1) / frames, bins - 1)
+        for sample in [samples[i * 2], samples[i * 2 + 1]] {
+            if !std.f32.is_finite(sample) { continue }
+            let loud = std.f32.clamp(std.f32.abs(sample), 0.0f32, 1.0f32)
+            if loud > peaks[bin] { peaks[bin] = loud }
+        }
+    }
 }
 
 priv fn decode_audio_window(

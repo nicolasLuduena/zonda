@@ -1,0 +1,497 @@
+/// The wave of a sound clip, drawn sharp at every zoom. How loud a sound is, is kept per sound and not per
+/// clip, so a clip that is trimmed, split, moved or sped up needs nothing read anew. There are two degrees:
+/// - The whole sound, 50 values a second and at most 360,000. It is read once, 60 s at a time, and kept in
+///   the project's cache with one byte per value: 360 KB for two hours, and never more.
+/// - Pieces of 4 s with 6,000 values a second, for what one looks at closely. They are read when they come
+///   in sight, and only the last few are kept, in memory.
+/// A thread of its own reads, so that a long sound keeps no picture waiting.
+namespace zonda_ui.panels.timeline
+
+priv const PER_SECOND: u64 = 50
+priv const MOST_VALUES: u64 = 360_000
+/// One of the next coarser level stands for so many.
+priv const STEP: u64 = 8
+priv const PIECE_FRAMES: u64 = 4 * 48_000
+priv const PIECE_VALUES: u64 = PIECE_FRAMES / FINE_FRAMES
+/// The frames that one value of a piece stands for.
+priv const FINE_FRAMES: u64 = 8
+priv const MOST_PIECES: u64 = 64
+/// So many are asked for at once, for one that looks at a wide window full of short clips.
+priv const MOST_WANTED: u64 = 48
+/// Where nothing of a sound is known yet, so few pieces are read before it.
+priv const FEW_PIECES: u64 = 8
+priv const TICKS_PER_FRAME: i64 = 14_700
+priv const WAVE_FILE: str = "zonda-wave 1"
+/// A test, or a picture of the window made without one, waits so long for the sounds of a project.
+priv const HEADLESS_WAIT_NS: u64 = 5_000_000_000
+
+/// What the window asks for. `round` counts the projects that were open.
+pub enum WaveJob {
+    /// Another project is open, or none. Nothing of the one before is read any more.
+    Open { round: u64 }
+    /// How loud all of a sound is.
+    Whole { round: u64, project_dir: str, media: zonda.doc.SmartMedia, length: zonda.time.Ticks }
+    /// These pieces, and none that was asked for before.
+    Near { round: u64, project_dir: str, pieces: Vec<WavePiece> }
+}
+
+pub struct WavePiece { media: zonda.doc.SmartMedia, at: u64 }
+
+pub enum WaveNews {
+    /// The values from `from` on. Without `done` more come.
+    Whole { round: u64, of: str, from: u64, values: Vec<u8>, done: bool }
+    /// Empty where nothing could be read.
+    Near { round: u64, of: str, at: u64, values: Vec<u8> }
+}
+
+priv fn values_of(length: zonda.time.Ticks) -> u64 {
+    let frames = std.num.max(length.value, 1) / TICKS_PER_FRAME
+    std.num.clamp(frames.to_u64() * PER_SECOND / 48_000, 1, MOST_VALUES)
+}
+
+priv fn as_byte(loud: f32) -> u8 { std.f32.round(std.f32.clamp(loud, 0.0, 1.0) * 255.0).to_u8() }
+
+// ---- Reading
+
+priv struct Reading { round: u64, project_dir: str, media: zonda.doc.SmartMedia, length: zonda.time.Ticks, path: str = "", heard: Heard = Heard {}, sent: u64 = 0 }
+
+/// How much of it is still to be read.
+priv fn Reading.left(r: Reading) -> u64 { (r.length.value / TICKS_PER_FRAME).to_u64().saturating_sub(r.heard.frames) }
+
+/// Reads what is asked for until `jobs` is closed, and stops within a minute of sound, which takes a quarter
+/// of a second.
+pub fn wave_work(jobs: std.sync.Channel<WaveJob>, news: std.sync.Channel<WaveNews>) needs { std.sys.Fs, mix.MixFfi } {
+    let round: u64 = 0
+    let wholes: Vec<Reading> = []
+    let near: Vec<WavePiece> = []
+    let near_dir = ""
+    loop {
+        let next: Option<WaveJob> = .None
+        if wholes.is_empty() && near.is_empty() {
+            next = .Some(try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return })
+        } else if jobs.try_recv() is .Ok(one) { next = .Some(move one) }
+        if std.mem.replace(mut next, .None) is .Some(job) {
+            match move job {
+                .Open { round: now } => { round = now; wholes.clear(); near.clear() }
+                .Whole { round: of, project_dir, media, length } => { if of == round { wholes.push(Reading { round, project_dir, media, length }) } }
+                .Near { round: of, project_dir, pieces } => { if of == round { near = move pieces; near.reverse(); near_dir = project_dir } }
+            }
+            continue
+        }
+        if jobs.is_closed() { return }
+        // What is looked at goes before what will be.
+        if near.pop() is .Some(piece) {
+            let values = try { read_piece(near_dir, piece)? } catch { _ => [] }
+            if news.try_send(.Near { round, of: piece.media.sha256.clone(), at: piece.at, values }) is .Err(_) { return }
+            continue
+        }
+        // The one with the least to do goes first, so that no short sound waits for a long one.
+        let which: u64 = 0
+        for i in 1..wholes.len() { if wholes[i].left() < wholes[which].left() { which = i } }
+        let one = wholes.swap_remove(which)
+        let got = try read_on(mut one)
+        let (values, done) = match move got { .Ok(both) => both, .Err(_) => ([], true) }
+        let from = one.sent
+        one.sent += values.len()
+        if news.try_send(.Whole { round, of: one.media.sha256.clone(), from, values, done }) is .Err(_) { return }
+        if !done { wholes.push(move one) }
+    }
+}
+
+/// Leaves nothing for the thread to do but to end.
+pub fn stop_wave_jobs(jobs: std.sync.Channel<WaveJob>) {
+    while jobs.try_recv() is .Ok(_) {}
+    std.sync.Channel.close(jobs)
+}
+
+/// One part more of a sound: the values that are new, and whether these are the last.
+priv fn read_on(mut r: Reading) -> (Vec<u8>, bool) needs { std.sys.Fs, mix.MixFfi } fails { TimelineCacheError } {
+    let count = values_of(r.length)
+    let frames = std.num.max(r.length.value / TICKS_PER_FRAME, 1).to_u64()
+    let dir = ensure_project_cache_subdir(r.project_dir, WAVEFORMS_DIR_NAME)?
+    let name = "wave_${safe_sha_prefix(r.media.sha256)?}.bin"
+    let head = "$WAVE_FILE ${r.media.sha256} ${r.length.value} $count\n"
+    if r.path == "" {
+        if read_wave_file(dir, name, head, count) is .Some(values) { return (values, true) }
+        r.path = resolve_media_path(r.project_dir, r.media)?
+    }
+    let asked = false
+    // Always in two parts or more: what is read in one is spread over the whole length, also where the sound
+    // of a video ends before its pictures.
+    let part = std.num.min(WAVEFORM_PART_FRAMES, std.num.max(frames / 2, 1))
+    let got = try peaks_of_source(r.path, zonda.time.ZERO, r.length, count, part, mut r.heard) { std.mem.replace(mut asked, true) }
+    let new: Vec<u8> = []
+    match move got {
+        .Ok(peaks) => {
+            let all: Vec<u8> = Vec.with_capacity(count)
+            for one in peaks { all.push(as_byte(one)) }
+            let bytes = std.bytes.of_str(head)
+            for one in all { bytes.push_byte(one) }
+            // Without the file it is read again another time.
+            let _ = try write_file_atomic_in_dir(dir, name, bytes.view_of())
+            for i in r.sent..count { new.push(all[i]) }
+            (new, true)
+        }
+        .Err(.Stopped) => {
+            for i in r.sent..std.num.min(r.heard.frames * count / frames, count) { new.push(as_byte(r.heard.peaks[i])) }
+            (new, false)
+        }
+        .Err(e) => fail e
+    }
+}
+
+/// The values in the file, if it is of this sound and whole.
+priv fn read_wave_file(dir: str, name: str, head: str, count: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let .Ok(.Some(path)) = try zonda.doc.verify_existing_child_within_root(dir, name) else { return .None }
+    if !path_is_file(path) { return .None }
+    let .Ok(bytes) = try zonda.doc.read_bounded_file(path, zonda.doc.ParseLimits { max_bytes: head.len() + count, max_depth: 1 }) else { return .None }
+    if bytes.len() != head.len() + count { return .None }
+    for i in 0..head.len() { if bytes[i] != head.byte(i) { return .None } }
+    let values: Vec<u8> = Vec.with_capacity(count)
+    for i in head.len()..bytes.len() { values.push(bytes[i]) }
+    .Some(values)
+}
+
+priv fn read_piece(project_dir: str, piece: WavePiece) -> Vec<u8> needs { std.sys.Fs, mix.MixFfi } fails { TimelineCacheError } {
+    let path = resolve_media_path(project_dir, piece.media)?
+    let from = piece.at * PIECE_FRAMES
+    let pcm = try { mix.decode_audio_window_48k_stereo(path, from, .Some(from + PIECE_FRAMES))? } catch { e => fail TimelineCacheError.Media(e.message()) }
+    let loud: Vec<f32> = Vec.filled(PIECE_VALUES, 0.0f32)
+    add_peaks(mut loud, pcm.samples.view_of(), 0, PIECE_FRAMES)
+    let values: Vec<u8> = Vec.with_capacity(PIECE_VALUES)
+    for one in loud { values.push(as_byte(one)) }
+    values
+}
+
+// ---- What is known
+
+priv struct Piece { at: u64, values: Vec<u8>, seen: u64 }
+
+priv struct Sound {
+    media: zonda.doc.SmartMedia
+    length: zonda.time.Ticks
+    /// Each level is the loudest of every [[STEP]] of the one before it.
+    levels: Vec<Vec<u8>>
+    /// So many of the first level are there.
+    known: u64 = 0
+    done: bool = false
+    pieces: Vec<Piece> = []
+}
+
+/// The sounds of the open project, as far as they were read.
+pub struct Waves {
+    priv round: u64 = 0
+    priv project_dir: str = ""
+    priv sounds: Vec<Sound> = []
+    /// Which of them a medium is.
+    priv of_media: Map<str, u64> = Map.new()
+    /// The pieces that were asked for last: which sound, and which piece of it.
+    priv wanted: Vec<(u64, u64)> = []
+    priv turn: u64 = 0
+    /// Device pixels per point, and how far right of the window's edge the rail starts.
+    priv scale: f32 = 1.0
+    priv waited_ns: u64 = 0
+}
+
+priv fn Sound.new(media: zonda.doc.SmartMedia, length: zonda.time.Ticks) -> Sound {
+    let levels: Vec<Vec<u8>> = []
+    let count = values_of(length)
+    loop {
+        levels.push(Vec.filled(count, 0u8))
+        if count <= STEP { break }
+        count = (count + STEP - 1) / STEP
+    }
+    Sound { media: media.clone(), length, levels }
+}
+
+priv fn Sound.learn(mut s: Sound, from: u64, values: [u8]) {
+    let (a, b) = (from, std.num.min(from + values.len, s.levels[0].len()))
+    if a >= b { return }
+    for i in a..b { s.levels[0][i] = values[i - a] }
+    s.known = std.num.max(s.known, b)
+    for level in 1..s.levels.len() {
+        let below = s.levels[level - 1].len()
+        a = a / STEP
+        b = (b + STEP - 1) / STEP
+        for i in a..b {
+            let most: u8 = 0
+            for j in i * STEP..std.num.min((i + 1) * STEP, below) { most = std.num.max(most, s.levels[level - 1][j]) }
+            s.levels[level][i] = most
+        }
+    }
+}
+
+/// The loudest value from `a` up to `b`, with few steps however far apart they are.
+priv fn Sound.loudest(s: Sound, from: u64, to: u64) -> u8 {
+    let (a, b) = (from, to)
+    let most: u8 = 0
+    let level: u64 = 0
+    while a < b {
+        let values = s.levels[level].view_of()
+        if b - a < STEP * 2 || level + 1 >= s.levels.len() {
+            for i in a..b { most = std.num.max(most, values[i]) }
+            return most
+        }
+        while a % STEP != 0 { most = std.num.max(most, values[a]); a += 1 }
+        while b % STEP != 0 { b -= 1; most = std.num.max(most, values[b]) }
+        a = a / STEP
+        b = b / STEP
+        level += 1
+    }
+    most
+}
+
+/// The loudest from one frame of the sound to another. Nothing where that is not known yet.
+priv fn Sound.loud(s: Sound, from: f64, to: f64, near: bool) -> Option<u8> {
+    let start = std.num.max(from, 0.0)
+    let end = std.num.max(to, start)
+    if near && s.loud_near(start, end) is .Some(loud) { return .Some(loud) }
+    let count = s.levels[0].len()
+    let per = count.to_f64() / std.num.max(s.length.value / TICKS_PER_FRAME, 1).to_f64()
+    let a = (start * per + 0.0001).to_u64()
+    // Behind the end of a sound nothing is heard.
+    if a >= count { return .Some(0) }
+    let b = std.num.clamp(std.f64.ceil(end * per - 0.0001).to_u64(), a + 1, count)
+    if b > s.known && !s.done { return .None }
+    .Some(s.loudest(a, b))
+}
+
+priv fn Sound.loud_near(s: Sound, from: f64, to: f64) -> Option<u8> {
+    let a = (from / FINE_FRAMES.to_f64() + 0.0001).to_u64()
+    let b = std.num.max(std.f64.ceil(to / FINE_FRAMES.to_f64() - 0.0001).to_u64(), a + 1)
+    let most: u8 = 0
+    for at in a / PIECE_VALUES..(b - 1) / PIECE_VALUES + 1 {
+        let which: Option<u64> = .None
+        for i in 0..s.pieces.len() { if s.pieces[i].at == at { which = .Some(i); break } }
+        let .Some(i) = which else { return .None }
+        let values = s.pieces[i].values.view_of()
+        if values.len == 0 { return .None }
+        let first = at * PIECE_VALUES
+        for j in std.num.max(a, first) - first..std.num.min(b - first, PIECE_VALUES) { most = std.num.max(most, values[j]) }
+    }
+    .Some(most)
+}
+
+/// The bars of a wave, in device pixels: how wide one is, and how far the next is from it.
+priv fn bars(scale: f32) -> (f32, f32) {
+    let wide = std.num.max(std.f32.round(scale * 2.0), 1.0)
+    (wide, wide + std.num.max(std.f32.round(scale), 1.0))
+}
+
+/// The frames of a sound that go by in one bar.
+priv fn frames_per_bar(part: Part, rail_w: f32, scale: f32, rate: f64) -> f64 {
+    let (_, next) = bars(scale)
+    part.span.to_f64() / std.num.max(rail_w * scale, 1.0).to_f64() * next.to_f64() * rate / TICKS_PER_FRAME.to_f64()
+}
+
+priv fn rate_of(r: zonda.time.Rational) -> f64 { r.num().to_f64() / r.den().to_f64() }
+
+/// A bar for less than three values of the whole sound looks at the pieces.
+priv fn Sound.is_near(s: Sound, per_bar: f64) -> bool {
+    let frames = std.num.max(s.length.value / TICKS_PER_FRAME, 1).to_f64()
+    per_bar < 3.0 * frames / s.levels[0].len().to_f64()
+}
+
+// ---- Between two frames of the window
+
+/// Asks for what the timeline shows, and takes in what came. Says whether something looks different now.
+pub fn State.pump_waves(mut s: State, desk: zonda_ui.Desk, scale: f32, jobs: std.sync.Channel<WaveJob>, news: std.sync.Channel<WaveNews>) -> bool needs { std.sys.Clock } {
+    let changed = s.waves.scale != scale && scale > 0.0
+    if changed { s.waves.scale = scale }
+    s.ask_for_waves(desk, jobs)
+    changed = s.waves.take_in(news) || changed
+    if !desk.headless { return changed }
+    let begun = std.sys.Clock.now()
+    loop {
+        s.ask_for_waves(desk, jobs)
+        let spent = s.waves.waited_ns + (std.sys.Clock.now() - begun)
+        if !s.waves.is_waiting() || spent >= HEADLESS_WAIT_NS { break }
+        let .Ok(one) = news.recv_timeout(HEADLESS_WAIT_NS - spent) else { break }
+        s.waves.hear(move one)
+        changed = true
+    }
+    if s.waves.is_waiting() { s.waves.waited_ns += std.sys.Clock.now() - begun }
+    changed
+}
+
+priv fn Waves.is_waiting(w: Waves) -> bool {
+    if !w.wanted.is_empty() { return true }
+    for one in w.sounds { if !one.done { return true } }
+    false
+}
+
+priv fn Waves.take_in(mut w: Waves, news: std.sync.Channel<WaveNews>) -> bool {
+    let any = false
+    while news.try_recv() is .Ok(one) { w.hear(move one); any = true }
+    any
+}
+
+priv fn Waves.hear(mut w: Waves, move one: WaveNews) {
+    match move one {
+        .Whole { round, of, from, values, done } => {
+            if round != w.round { return }
+            for sound in mut w.sounds {
+                if sound.media.sha256 != of || sound.done { continue }
+                sound.learn(from, values.view_of())
+                sound.done = done
+            }
+        }
+        .Near { round, of, at, values } => {
+            if round != w.round { return }
+            w.turn += 1
+            for i in 0..w.sounds.len() {
+                if w.sounds[i].media.sha256 != of { continue }
+                let left: Vec<(u64, u64)> = []
+                for ask in w.wanted { if ask != (i, at) { left.push(ask) } }
+                w.wanted = left
+                w.sounds[i].pieces.push(Piece { at, values: values.clone(), seen: w.turn })
+            }
+            w.forget_old()
+        }
+    }
+}
+
+/// Keeps no more than [[MOST_PIECES]], those that were in sight last.
+priv fn Waves.forget_old(mut w: Waves) {
+    loop {
+        let count: u64 = 0
+        let oldest: Option<(u64, u64, u64)> = .None
+        for i in 0..w.sounds.len() {
+            for j in 0..w.sounds[i].pieces.len() {
+                count += 1
+                let seen = w.sounds[i].pieces[j].seen
+                if oldest is .Some((_, _, old)) && old <= seen { continue }
+                oldest = .Some((i, j, seen))
+            }
+        }
+        if count <= MOST_PIECES { return }
+        let .Some((i, j, _)) = oldest else { return }
+        let _ = w.sounds[i].pieces.swap_remove(j)
+    }
+}
+
+priv fn State.ask_for_waves(mut s: State, desk: zonda_ui.Desk, jobs: std.sync.Channel<WaveJob>) {
+    let dir = if desk.mirror is .Some(m) { m.project_dir.clone() } else { "" }
+    if dir != s.waves.project_dir {
+        s.waves = Waves { round: s.waves.round + 1, project_dir: dir, scale: s.waves.scale }
+        let _ = jobs.try_send(.Open { round: s.waves.round })
+    }
+    let .Some(m) = desk.shown() else { return }
+    let .Some(comp_id) = desk.shown_composition_id() else { return }
+    let .Some(tracks) = m.project.audio_tracks.get_view(comp_id) else { return }
+    let .Some(timeline) = get_timed_timeline(m.project, comp_id) else { return }
+    let part = s.part(timeline.duration)
+    let (_, pane_w) = zonda_ui.panels.player.canvas_pane(desk, desk.layout.viewport_width())
+    let rail_w = rail_width(pane_w)
+    s.waves.turn += 1
+    let wanted: Vec<(u64, u64)> = []
+    for track in tracks {
+        for clip in track.clips {
+            let rate = rate_of(clip.playback_rate)
+            let .Some(which) = s.waves.sound_for(m.project, clip, jobs) else { continue }
+            let from = std.num.max(clip.timeline_in.value, part.from)
+            let to = std.num.min(clip.timeline_in.value + clip.duration.value, part.from + part.span)
+            if from >= to { continue }
+            let sound = s.waves.sounds[which]
+            let per_bar = frames_per_bar(part, rail_w, s.waves.scale, rate)
+            let first = clip.source_in.value.to_f64() + (from - clip.timeline_in.value).to_f64() * rate
+            let last = std.num.min(first + (to - from).to_f64() * rate, sound.length.value.to_f64())
+            let ticks = PIECE_FRAMES.to_f64() * TICKS_PER_FRAME.to_f64()
+            let a = (first / ticks).to_u64()
+            // The bar at the edge begins or ends out of sight.
+            let b = ((last + per_bar * TICKS_PER_FRAME.to_f64()) / ticks).to_u64()
+            let soon = !sound.done && sound.loud(first / TICKS_PER_FRAME.to_f64(), last / TICKS_PER_FRAME.to_f64(), false) is .None && b - a < FEW_PIECES
+            if last <= first || !sound.is_near(per_bar) && !soon { continue }
+            for at in a..b + 1 {
+                if at.to_f64() * ticks >= sound.length.value.to_f64() { break }
+                if s.waves.see(which, at) || wanted.contains((which, at)) || wanted.len() >= MOST_WANTED { continue }
+                wanted.push((which, at))
+            }
+        }
+    }
+    if wanted == s.waves.wanted { return }
+    s.waves.wanted = wanted.clone()
+    let pieces: Vec<WavePiece> = []
+    for (which, at) in wanted { pieces.push(WavePiece { media: s.waves.sounds[which].media.clone(), at }) }
+    let _ = jobs.try_send(.Near { round: s.waves.round, project_dir: s.waves.project_dir.clone(), pieces })
+}
+
+/// Whether this piece is there. It is in sight.
+priv fn Waves.see(mut w: Waves, which: u64, at: u64) -> bool {
+    let now = w.turn
+    for one in mut w.sounds[which].pieces { if one.at == at { one.seen = now; return true } }
+    false
+}
+
+/// The sound of a clip. One that is new is asked for.
+priv fn Waves.sound_for(mut w: Waves, project: zonda.doc.Project, clip: zonda.doc.AudioClip, jobs: std.sync.Channel<WaveJob>) -> Option<u64> {
+    let .Some(media) = project.media.get_view(clip.media_id) else { return .None }
+    if !(media.kind is .Audio | .Video) { return .None }
+    // Of some files nobody knows how long they are, so it is as long as it is used.
+    let used = clip.source_in.value + scaled_source_duration(clip.duration, clip.playback_rate).value
+    let length = media.duration ?? zonda.time.Ticks.new(used)
+    let known = w.of_media.lookup(clip.media_id)
+    if known is .Some(which) {
+        let one = w.sounds[which]
+        if one.media.sha256 == media.sha256 && one.length >= length { return known }
+    }
+    let _ = jobs.try_send(.Whole { round: w.round, project_dir: w.project_dir.clone(), media: media.to_owned(), length })
+    let which = known ?? w.sounds.len()
+    let sound = Sound.new(media.to_owned(), length)
+    if which < w.sounds.len() { w.sounds[which] = move sound } else { w.sounds.push(move sound) }
+    w.of_media.insert(clip.media_id.clone(), which)
+    .Some(which)
+}
+
+// ---- Drawing
+
+/// Reads on the lane's tint in both looks.
+priv const WAVE_INK: ui.Color = ui.Color { r: 199.0 / 255.0, g: 88.0 / 255.0, b: 125.0 / 255.0, a: 220.0 / 255.0 }
+/// Where nothing is known yet.
+priv const WAVE_WAITS: ui.Color = ui.Color { r: 199.0 / 255.0, g: 88.0 / 255.0, b: 125.0 / 255.0, a: 0.4 }
+
+/// The part of a clip's wave that is in sight, `w` by `h` points and `x` along the rail, as bars on whole
+/// device pixels. They count from the start of the clip, so moving along changes none of them.
+priv fn view_wave(mut v: ui.View<Msg>, s: State, clip: TimelineClipView, look: Look, x: f32, w: f32, h: f32) {
+    let .Some(which) = s.waves.of_media.lookup(clip.media_id) else { return }
+    let sound = s.waves.sounds[which]
+    let key = "timeline-clip-media-${clip.clip_id}"
+    v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+        probe.name(mut v, key)
+        v.decorative()
+        let scale = s.waves.scale.to_f64()
+        let (wide, next) = bars(s.waves.scale)
+        let rate = rate_of(clip.playback_rate)
+        let near = sound.is_near(frames_per_bar(look.part, look.rail_w, s.waves.scale, rate))
+        let per_px = look.part.span.to_f64() / (look.rail_w.to_f64() * scale)
+        let edge = (look.rail_x + x).to_f64() * scale
+        let start = std.f64.floor((look.rail_x.to_f64() + look.part.place(clip.timeline_in.value) * look.rail_w.to_f64()) * scale + 0.001)
+        let end = edge + w.to_f64() * scale
+        // Not in the middle between two pixels, where rounding would choose.
+        let middle = h * 0.5 + 0.125 / s.waves.scale
+        let room = std.num.max(h * s.waves.scale * 0.5 - s.waves.scale, 1.0)
+        let least = std.num.max(std.f32.round(s.waves.scale * 0.5), 1.0)
+        let length = clip.duration.value.to_f64()
+        let k = std.f64.floor(std.num.max(edge - start, 0.0) / next.to_f64())
+        let waits: Option<f32> = .None
+        loop {
+            let at = start + k * next.to_f64()
+            if at >= end { break }
+            let left = ((at - edge) / scale).to_f32()
+            let from = k * next.to_f64() * per_px
+            let to = std.num.min(from + next.to_f64() * per_px, length)
+            k += 1.0
+            let frame = |ticks: f64| -> f64 { (clip.source_in.value.to_f64() + ticks * rate) / TICKS_PER_FRAME.to_f64() }
+            let .Some(loud) = sound.loud(frame(from), frame(to), near) else { if waits is .None { waits = .Some(left) }; continue }
+            if std.mem.replace(mut waits, .None) is .Some(since) { waiting_line(mut v, since, left, middle, s.waves.scale) }
+            let half = std.num.max(std.f32.round(loud.to_f32() / 255.0 * room), least) / s.waves.scale
+            v.paint_rect(ui.PaintRect { at: ui.Rect.new(left, middle - half, wide / s.waves.scale, half * 2.0), fill: WAVE_INK })
+        }
+        if waits is .Some(since) { waiting_line(mut v, since, w, middle, s.waves.scale) }
+    }
+}
+
+priv fn waiting_line(mut v: ui.View<Msg>, from: f32, to: f32, middle: f32, scale: f32) {
+    let half = std.num.max(std.f32.round(scale * 0.5), 1.0) / scale
+    v.paint_rect(ui.PaintRect { at: ui.Rect.new(from, middle - half, to - from, half * 2.0), fill: WAVE_WAITS })
+}
