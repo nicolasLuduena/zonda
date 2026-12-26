@@ -1,0 +1,317 @@
+/// What the tools tell an agent instead of a whole diff or a whole document: the kinds and IDs of
+/// what changed, and what there is in a project.
+namespace zondad
+
+// ---- Commits ----
+
+/// The most changes that a summary names. `op_count` counts them all.
+const MAX_OPS_IN_SUMMARY: u64 = 20
+
+/// A committed diff without the values in it, which are whole timelines and shader sources.
+fn diff_summary(diff: zonda.proto.DocumentDiff) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("base_revision", diff.base_revision)
+    w.field_u64("revision", diff.revision)
+    w.field_str("label", diff.label)
+    w.field_u64("op_count", diff.ops.len())
+    w.key("ops_summary")
+    w.begin_array()
+    let told: u64 = 0
+    for op in diff.ops {
+        if told == MAX_OPS_IN_SUMMARY { break }
+        told += 1
+        w.begin_object()
+        w.field_str("op", op.op_tag())
+        write_op_ids(op, mut w)
+        w.end_object()
+    }
+    w.end_array()
+    if told < diff.ops.len() { w.field_u64("ops_omitted", diff.ops.len() - told) }
+    w.end_object()
+    w.finish()
+}
+
+/// The IDs of what `op` changed.
+fn write_op_ids(op: zonda.proto.DiffOp, mut w: std.json.Writer) {
+    match op {
+        .CompositionCreated { composition } => w.field_str("composition_id", composition.id),
+        .CompositionRemoved { composition_id } | .CompositionResized { composition_id, .. }
+        | .TimelineRippleApplied { composition_id, .. } | .TimelineUpdated { composition_id, .. } => w.field_str("composition_id", composition_id),
+        .DeliverableCreated { deliverable } => w.field_str("deliverable_id", deliverable.id),
+        .DeliverableRemoved { deliverable_id } | .DeliverableRenamed { deliverable_id, .. }
+        | .DeliverableUpdated { deliverable_id, .. } => w.field_str("deliverable_id", deliverable_id),
+        .PageAdded { composition_id, page, .. } => write_ids(mut w, composition_id, "page_id", page.id),
+        .PageRenamed { composition_id, page_id, .. } | .PageRemoved { composition_id, page_id, .. }
+        | .PageReordered { composition_id, page_id, .. } | .PageBackgroundUpdated { composition_id, page_id, .. } => write_ids(mut w, composition_id, "page_id", page_id),
+        .LayerAdded { composition_id, page_id, layer, .. } => {
+            write_ids(mut w, composition_id, "page_id", page_id)
+            w.field_str("layer_id", layer.id)
+        }
+        .LayerVariableBound { composition_id, page_id, layer_id, old_variable_id, new_variable_id, .. } => {
+            write_ids(mut w, composition_id, "page_id", page_id)
+            w.field_str("layer_id", layer_id)
+            if new_variable_id is .Some(id) { w.field_str("variable_id", id.raw) } else if old_variable_id is .Some(id) { w.field_str("variable_id", id.raw) }
+        }
+        .LayerRemoved { composition_id, page_id, layer_id, .. } | .LayerTransformed { composition_id, page_id, layer_id, .. }
+        | .LayerReordered { composition_id, page_id, layer_id, .. } | .LayerVisibilityChanged { composition_id, page_id, layer_id, .. }
+        | .LayerLockChanged { composition_id, page_id, layer_id, .. } | .LayerUpdated { composition_id, page_id, layer_id, .. } => {
+            write_ids(mut w, composition_id, "page_id", page_id)
+            w.field_str("layer_id", layer_id)
+        }
+        .CopyDocCreated { deliverable_id, copy_doc, .. } => {
+            w.field_str("deliverable_id", deliverable_id)
+            w.field_str("copy_doc_id", copy_doc.id)
+            w.field_str("path", copy_doc.path)
+        }
+        .CopyDocRemoved { deliverable_id, copy_doc_id, path } => {
+            w.field_str("deliverable_id", deliverable_id)
+            w.field_str("copy_doc_id", copy_doc_id)
+            w.field_str("path", path)
+        }
+        .CopyDocUpdated { path, .. } => w.field_str("path", path),
+        .ProjectExtUpdated { r#namespace: name, old_value, new_value } => {
+            w.field_str("namespace", name)
+            if name == zonda.doc.SHADER_EFFECTS_EXT_NAMESPACE { write_changed_bindings(shader_effects_in(old_value), shader_effects_in(new_value), mut w) }
+        }
+        .VariableDefined { variable } => w.field_str("variable_id", variable.id.raw),
+        .VariableRemoved { variable_id } | .VariableUpdated { variable_id, .. } => w.field_str("variable_id", variable_id.raw),
+        .TranscriptRegistered { transcript } => w.field_str("transcript_id", transcript.id),
+        .TranscriptRemoved { transcript_id } => w.field_str("transcript_id", transcript_id),
+        .TranscriptDocsUpdated { updates } => {
+            w.key("transcript_ids")
+            w.begin_array()
+            for id in first_of(zonda.doc.sorted_keys(updates), MAX_OPS_IN_SUMMARY) { w.str(id) }
+            w.end_array()
+        }
+        .TranscriptCutApplied { composition_id, transcript_id, .. } => write_ids(mut w, composition_id, "transcript_id", transcript_id),
+        .TrackAdded { composition_id, track, .. } => write_ids(mut w, composition_id, "track_id", track.id),
+        .AudioTrackAdded { composition_id, track, .. } | .AudioTrackRemoved { composition_id, track, .. } => write_ids(mut w, composition_id, "track_id", track.id),
+        .TrackRemoved { composition_id, track_id, .. } | .TrackReordered { composition_id, track_id, .. }
+        | .TrackVisibilityChanged { composition_id, track_id, .. } | .AudioTrackUpdated { composition_id, track_id, .. } => write_ids(mut w, composition_id, "track_id", track_id),
+        .ClipSplit { composition_id, track_id, clip_id, right_clip, .. } => {
+            write_ids(mut w, composition_id, "track_id", track_id)
+            w.field_str("clip_id", clip_id)
+            w.field_str("new_clip_id", right_clip.id)
+        }
+        .ClipSplitReverted { composition_id, track_id, clip_id, right_clip_id, .. } => {
+            write_ids(mut w, composition_id, "track_id", track_id)
+            w.field_str("clip_id", clip_id)
+            w.field_str("removed_clip_id", right_clip_id)
+        }
+        .ClipMoved { composition_id, from_track_id, to_track_id, clip_id, .. } => {
+            write_ids(mut w, composition_id, "track_id", to_track_id)
+            if from_track_id != to_track_id { w.field_str("from_track_id", from_track_id) }
+            w.field_str("clip_id", clip_id)
+        }
+        .ClipAdded { composition_id, track_id, clip, .. } | .ClipRemoved { composition_id, track_id, clip, .. } => {
+            write_ids(mut w, composition_id, "track_id", track_id)
+            w.field_str("clip_id", clip.id)
+        }
+        .AudioClipAdded { composition_id, track_id, clip, .. } | .AudioClipRemoved { composition_id, track_id, clip, .. } => {
+            write_ids(mut w, composition_id, "track_id", track_id)
+            w.field_str("clip_id", clip.id)
+        }
+        .ClipTrimmed { composition_id, track_id, clip_id, .. } | .ClipUpdated { composition_id, track_id, clip_id, .. }
+        | .AudioClipUpdated { composition_id, track_id, clip_id, .. } => {
+            write_ids(mut w, composition_id, "track_id", track_id)
+            w.field_str("clip_id", clip_id)
+        }
+        .SmartMediaAdded { media } => w.field_str("media_id", media.id),
+        .SmartMediaRemoved { media_id } => w.field_str("media_id", media_id),
+        .SmartMediaUpdated { new_media, .. } => w.field_str("media_id", new_media.id),
+        .TimedShapeAdded { composition_id, shape_layer, .. } | .TimedShapeRemoved { composition_id, shape_layer, .. } => write_ids(mut w, composition_id, "shape_id", shape_layer.id),
+        .TimedShapeUpdated { composition_id, shape_id, .. } => write_ids(mut w, composition_id, "shape_id", shape_id),
+        .DocumentReplaced { .. } | .ProjectTitleUpdated { .. } | .Raw { .. } => (),
+    }
+}
+
+/// The ID of a composition and of something in it.
+fn write_ids(mut w: std.json.Writer, composition_id: str, name: str, id: str) {
+    w.field_str("composition_id", composition_id)
+    w.field_str(name, id)
+}
+
+fn first_of(all: Vec<str>, most: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for one in all { if out.len() < most { out.push(one.clone()) } }
+    out
+}
+
+/// The shader effects of an ext value. Those that can't be read count as none.
+fn shader_effects_in(raw: Option<str>) -> zonda.doc.AppliedShaderEffectsExt {
+    let .Some(text) = raw else { return zonda.doc.AppliedShaderEffectsExt.default() }
+    let read = try zonda.doc.decode_shader_effects_ext_from_str(text)
+    match move read { .Ok(ext) => ext, .Err(_) => zonda.doc.AppliedShaderEffectsExt.default() }
+}
+
+/// Where a filter or transition is, as the names and values that tell it, and what it is set to.
+struct PlacedBinding { place: Vec<(str, str)>, settings: str }
+
+fn placed_bindings(ext: zonda.doc.AppliedShaderEffectsExt) -> Vec<PlacedBinding> {
+    let out: Vec<PlacedBinding> = []
+    place_filters(ext.layer_filters, "page_id", "layer_id", mut out)
+    place_filters(ext.clip_filters, "track_id", "clip_id", mut out)
+    for composition in zonda.doc.sorted_keys(ext.transitions) {
+        for t in ext.transitions.lookup(composition) ?? [] {
+            out.push(PlacedBinding {
+                place: [
+                    ("composition_id", composition.clone()), ("from_track_id", t.from_track_id.clone()), ("from_clip_id", t.from_clip_id.clone()),
+                    ("to_track_id", t.to_track_id.clone()), ("to_clip_id", t.to_clip_id.clone()), ("transition_id", t.id.clone()), ("shader_id", t.shader_id.clone()),
+                ],
+                settings: "${t.enabled} ${params_text(t.params)}",
+            })
+        }
+    }
+    out
+}
+
+fn place_filters(all: Map<str, Map<str, Map<str, Vec<zonda.doc.ShaderFilterBinding>>>>, outer: str, inner: str, mut out: Vec<PlacedBinding>) {
+    for composition in zonda.doc.sorted_keys(all) {
+        let .Some(outers) = all.get_view(composition) else { continue }
+        for outer_id in zonda.doc.sorted_keys(outers) {
+            let .Some(inners) = outers.get_view(outer_id) else { continue }
+            for inner_id in zonda.doc.sorted_keys(inners) {
+                for b in inners.lookup(inner_id) ?? [] {
+                    out.push(PlacedBinding {
+                        place: [
+                            ("composition_id", composition.clone()), (outer.clone(), outer_id.clone()), (inner.clone(), inner_id.clone()),
+                            ("binding_id", b.id.clone()), ("shader_id", b.shader_id.clone()),
+                        ],
+                        settings: "${b.enabled} ${params_text(b.params)}",
+                    })
+                }
+            }
+        }
+    }
+}
+
+fn params_text(params: Map<str, zonda.doc.ShaderParamValue>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    for name in zonda.doc.sorted_keys(params) {
+        let .Some(value) = params.get_view(name) else { continue }
+        w.key(name)
+        zonda.doc.write_shader_param_value(value, mut w)
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Writes the filters and transitions that are new or set otherwise as `bindings`, and those that
+/// are gone as `removed_bindings`.
+fn write_changed_bindings(old: zonda.doc.AppliedShaderEffectsExt, new: zonda.doc.AppliedShaderEffectsExt, mut w: std.json.Writer) {
+    let before = placed_bindings(old)
+    let after = placed_bindings(new)
+    let set: Vec<Vec<(str, str)>> = []
+    for b in after { if !before.any(|o| -> bool { o.place == b.place && o.settings == b.settings }) { set.push(b.place.clone()) } }
+    let gone: Vec<Vec<(str, str)>> = []
+    for b in before { if !after.any(|o| -> bool { o.place == b.place }) { gone.push(b.place.clone()) } }
+    write_places("bindings", set, mut w)
+    write_places("removed_bindings", gone, mut w)
+}
+
+/// Writes the first of `places` as `name`, or nothing when there are none.
+fn write_places(name: str, places: Vec<Vec<(str, str)>>, mut w: std.json.Writer) {
+    if places.is_empty() { return }
+    w.key(name)
+    w.begin_array()
+    let told: u64 = 0
+    for place in places {
+        if told == MAX_OPS_IN_SUMMARY { break }
+        told += 1
+        w.begin_object()
+        for (field, value) in place { w.field_str(field, value) }
+        w.end_object()
+    }
+    w.end_array()
+}
+
+// ---- Projects ----
+
+/// How much of a project's document an answer holds.
+enum ProjectView {
+    /// All of it.
+    Full,
+    /// Its header, and the parts called `names`: [[SUMMARY_SECTION]] or of [[PROJECT_SECTIONS]].
+    Sections { names: Vec<str> },
+}
+
+/// The section that is not a part of the document but tells what there is in all of them.
+const SUMMARY_SECTION: str = "summary"
+
+/// The parts of a document, and what each is when the document leaves it out.
+const PROJECT_SECTIONS: [(str, str); 9] = [
+    ("media", "{}"), ("transcripts", "{}"), ("variables", "{}"), ("variable_bindings", "[]"), ("compositions", "{}"),
+    ("audio_tracks", "{}"), ("timed_shapes", "{}"), ("deliverables", "{}"), ("ext", "{}"),
+]
+
+/// The most entries of each kind that a summary lists. Its `count` counts them all.
+const MAX_LISTED: u64 = 50
+
+/// The fields of an answer that show `project`.
+fn project_fields(project: zonda.doc.Project, view: ProjectView) -> str fails { EditError } {
+    let text = project_text(project)?
+    let .Sections { names } = view else { return "\"project\":${text}" }
+    let r = zonda.doc.JsonReader.new(text)
+    let parts = try { r.read_raw_map()? } catch { e => fail EditError.Doc(e) }
+    let shown: Vec<str> = []
+    for name in ["schema_version", "title", "created_at", "updated_at"] { shown.push("\"${name}\":${parts.get_cloned(name) ?? "null"}") }
+    for (name, empty) in PROJECT_SECTIONS { if names.contains(name) { shown.push("\"${name}\":${parts.get_cloned(name) ?? empty.clone()}") } }
+    let summary = if names.contains(SUMMARY_SECTION) { ",\"summary\":${project_summary(project)}" } else { "" }
+    "\"sections\":${std.json.encode(names)},\"project\":{${std.text.join(shown, ",")}}${summary}"
+}
+
+/// What there is in `project`, by ID.
+fn project_summary(project: zonda.doc.Project) -> str {
+    let compositions: Vec<str> = []
+    for id in listed(project.compositions) {
+        let .Some(c) = project.compositions.get_view(id) else { continue }
+        let about = "{\"id\":${quoted(id)},\"name\":${quoted(c.name)}"
+        compositions.push(match c.body {
+            .Static { pages } => {
+                let layers: u64 = 0
+                for page in pages { layers += page.layers.len() }
+                "${about},\"kind\":\"static\",\"page_count\":${pages.len()},\"layer_count\":${layers}}"
+            }
+            .Timed { timeline } => {
+                let clips: u64 = 0
+                for track in timeline.tracks { clips += track.clips.len() }
+                "${about},\"kind\":\"timed\",\"width\":${timeline.width},\"height\":${timeline.height},\"duration\":${timeline.duration.as_i64()},\"track_count\":${timeline.tracks.len()},\"clip_count\":${clips},\"audio_track_count\":${project.audio_tracks_for(id).len()},\"timed_shape_count\":${(project.timed_shapes.lookup(id) ?? []).len()}}"
+            }
+        })
+    }
+    let deliverables: Vec<str> = []
+    for id in listed(project.deliverables) {
+        let .Some(it) = project.deliverables.get_view(id) else { continue }
+        deliverables.push("{\"id\":${quoted(id)},\"name\":${quoted(it.name)},\"composition_id\":${quoted(it.composition_id)},\"width\":${it.width},\"height\":${it.height}}")
+    }
+    let variables: Vec<str> = []
+    for id in listed(project.variables) {
+        let .Some(it) = project.variables.get_view(id) else { continue }
+        variables.push("{\"id\":${quoted(id)},\"type\":${quoted(it.value_type().as_str())}}")
+    }
+    let media: Vec<str> = []
+    for id in listed(project.media) {
+        let .Some(it) = project.media.get_view(id) else { continue }
+        media.push("{\"id\":${quoted(id)},\"kind\":${quoted(it.kind.as_str())}}")
+    }
+    let transcripts: Vec<str> = []
+    for id in listed(project.transcripts) { transcripts.push("{\"id\":${quoted(id)}}") }
+    let ext: Vec<str> = []
+    for name in listed(project.ext) { ext.push("{\"namespace\":${quoted(name)},\"bytes\":${(project.ext.lookup(name) ?? "").len()}}") }
+    let parts: Vec<str> = [
+        counted("compositions", project.compositions.len(), compositions),
+        counted("deliverables", project.deliverables.len(), deliverables),
+        counted("variables", project.variables.len(), variables),
+        counted("media", project.media.len(), media),
+        counted("transcripts", project.transcripts.len(), transcripts),
+        counted("ext", project.ext.len(), ext),
+    ]
+    "{${std.text.join(parts, ",")},\"variable_binding_count\":${project.variable_bindings.len()}}"
+}
+
+/// The first IDs of a part of the document.
+fn listed<V>(all: Map<str, V>) -> Vec<str> { first_of(zonda.doc.sorted_keys(all), MAX_LISTED) }
+
+fn counted(name: str, count: u64, items: Vec<str>) -> str { "\"${name}\":{\"count\":${count},\"items\":[${std.text.join(items, ",")}]}" }
