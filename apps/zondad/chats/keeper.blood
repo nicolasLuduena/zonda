@@ -160,10 +160,11 @@ fn ChatDesk.agent(
 const AGENT_GONE: str = "ACP session closed before turn completion"
 
 /// The agent, if it can still be used, and the attachments it was given along with the prompt.
-linear struct Begun { slot: SessionSlot, outcome: Result<Vec<zonda.acp.ChatAttachmentRecord>, zonda.acp.AcpError> }
+/// `with_recap` when it was also given a recap, which `slot` says is due until it has taken the turn.
+linear struct Begun { slot: SessionSlot, with_recap: bool = false, outcome: Result<Vec<zonda.acp.ChatAttachmentRecord>, zonda.acp.AcpError> }
 
 fn ChatDesk.run_turn(d: ChatDesk, key: RoomKey, move slot: SessionSlot, move start: TurnStart) -> SessionSlot needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
-    let Begun { slot: left, outcome } = d.begin_prompt(key, move slot, start)
+    let Begun { slot: left, with_recap, outcome } = d.begin_prompt(key, move slot, start)
     // A turn that waits for its user to sign in is kept, with what they wrote.
     let refused: Option<zonda.acp.AcpError> = if outcome is .Err(e) && e is .AuthRequired { .. } { .Some(e.clone()) } else { .None }
     let records = match move outcome {
@@ -186,7 +187,17 @@ fn ChatDesk.run_turn(d: ChatDesk, key: RoomKey, move slot: SessionSlot, move sta
     } else {
         let SessionSlot { session, record } = move kept
         let .Some(agent) = move session else { return SessionSlot.empty() }
-        let end = d.follow(key, start.turn_id, mut agent, start.file_bytes, !records.is_empty())
+        let end = d.follow(key, start.turn_id, mut agent, mut record, with_recap, start.file_bytes, !records.is_empty())
+        if with_recap {
+            match end.stop_reason {
+                .EndTurn | .MaxTokens => d.note_recap(key, mut record, false),
+                // The agent leaves a prompt that it refuses out of its session, and all after it.
+                .Refusal => d.note_recap(key, mut record, true),
+                // What it said before it asked its user to sign in was no work yet.
+                .Error if end.error == .Some(SIGNED_OUT) && !d.has_steps(key) => d.note_recap(key, mut record, true),
+                .Cancelled | .Error => (),
+            }
+        }
         let _ = d.take_agent_title(key, mut agent)
         kept = SessionSlot { session: .Some(move agent), record }
         end
@@ -246,12 +257,6 @@ fn ChatDesk.begin_prompt(d: ChatDesk, key: RoomKey, move slot: SessionSlot, star
             if recap is .None { session.start_prompt_blocks_with_context(blocks, .Some(start.context.clone()))? }
             records
         }
-        if sent is .Ok(_) && recap is .Some(_) && record is .Some(due) {
-            let told = due.clone()
-            told.needs_recap = false
-            record = .Some(told)
-            d.save_session(key, record)
-        }
         if sent is .Err(.SessionClosed) && !is_retry {
             is_retry = true
             afresh = true
@@ -262,7 +267,34 @@ fn ChatDesk.begin_prompt(d: ChatDesk, key: RoomKey, move slot: SessionSlot, star
             session.close()
             return Begun { slot: SessionSlot.empty(), outcome: move sent }
         }
-        return Begun { slot: SessionSlot { session: .Some(move session), record }, outcome: move sent }
+        return Begun { slot: SessionSlot { session: .Some(move session), record }, with_recap: recap is .Some(_), outcome: move sent }
+    }
+}
+
+/// Writes down whether the session in `record` still needs a recap, when that has changed.
+fn ChatDesk.note_recap(d: ChatDesk, key: RoomKey, mut record: Option<zonda.chats.AgentSession>, is_due: bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let .Some(session) = record else { return }
+    if session.needs_recap == is_due { return }
+    let noted = session.clone()
+    noted.needs_recap = is_due
+    record = .Some(noted)
+    d.save_session(key, record)
+}
+
+/// Whether the agent has taken a step in the room's live turn.
+fn ChatDesk.has_steps(d: ChatDesk, key: RoomKey) -> bool {
+    let live = d.chats.with { mut c => c.raw_turn(key.id) }
+    let .Some((turn, _)) = live else { return false }
+    !turn.steps.is_empty()
+}
+
+/// Whether an agent that streams `item` works on the prompt it was given. It may tell of settings
+/// before it has looked at the prompt.
+fn shows_work(item: zonda.acp.TurnItem) -> bool {
+    match item {
+        .Permission(_) | .Event(.ToolCall(_)) | .Event(.ToolCallUpdate(_)) => true,
+        .Event(.MessageChunk { text }) | .Event(.ThoughtChunk { text }) => !text.is_empty(),
+        _ => false,
     }
 }
 
@@ -305,8 +337,9 @@ fn ChatDesk.put_back(d: ChatDesk, key: RoomKey, before: zonda.chats.ChatThread) 
 }
 
 /// Passes on what the agent streams until its turn ends, saves it now and then, and carries out
-/// the orders that come meanwhile.
-fn ChatDesk.follow(d: ChatDesk, key: RoomKey, turn_id: str, mut agent: zonda.acp.AcpSession, file_bytes: u64, has_attachments: bool) -> TurnEnd needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+/// the orders that come meanwhile. The recap that came `with_recap` is no longer due once the agent
+/// shows that it works on the turn: until then it may still refuse the prompt.
+priv fn ChatDesk.follow(d: ChatDesk, key: RoomKey, turn_id: str, mut agent: zonda.acp.AcpSession, mut record: Option<zonda.chats.AgentSession>, with_recap: bool, file_bytes: u64, has_attachments: bool) -> TurnEnd needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let pause = progress_pause_ms(file_bytes) * 1_000_000
     let next_save = std.sys.Clock.now() + pause
     // The attachments are not in the file yet.
@@ -354,6 +387,7 @@ fn ChatDesk.follow(d: ChatDesk, key: RoomKey, turn_id: str, mut agent: zonda.acp
             .Ok(.Item(item)) => item,
             .Err(e) => return TurnEnd.broken(e, zonda.secrets.now_rfc3339()),
         }
+        if with_recap && shows_work(item) { d.note_recap(key, mut record, false) }
         match item {
             .Permission(request) => if d.ask(key, turn_id, mut agent, request) is .Some(error) { return TurnEnd.failed(error, zonda.secrets.now_rfc3339()) },
             .Event(.TurnCompleted { stop_reason }) => return TurnEnd.stopped(stop_reason, zonda.secrets.now_rfc3339()),
