@@ -41,39 +41,50 @@ namespace http
 priv const SERVE_READ: u64 = 4096;
 
 /// A buffered HTTP response body. `Text` holds a zero-alloc immortal literal or owned UTF-8
-/// string; `Bytes` holds arbitrary binary bytes without UTF-8 encoding.
+/// string; `Bytes` holds arbitrary binary bytes without UTF-8 encoding; `SizedEmpty(n)` carries
+/// only a declared byte length for `BodyMode.HeadOnly` responses (such as `HEAD`), holds zero
+/// buffered bytes, and must not be serialized as a full response body when `n > 0` (serializers
+/// fail closed with `500 Internal Server Error` and `Content-Length: 0`). Because the payload is
+/// absent, representation-rewriting helpers such as [[Response.into_json_error]] fall back to the
+/// canonical status message when given `SizedEmpty`.
 @derive(std.Eq, std.Show)
 pub enum Body {
     Empty,
     Text(str),
     Bytes(Vec<u8>),
+    SizedEmpty(u64),
 }
 
-/// Byte length of `b`.
+/// Byte length of `b` (for `SizedEmpty(n)`, the declared byte length `n`, even though
+/// [[Body.as_bytes]] returns an empty slice).
 pub fn Body.len(b: Body) -> u64 {
     match b {
         .Empty => 0,
         .Text(s) => s.len(),
         .Bytes(v) => v.len(),
+        .SizedEmpty(n) => n,
     }
 }
 
-/// Whether `b` contains zero bytes.
+/// Whether `b`'s declared byte length ([[Body.len]]) is zero.
 pub fn Body.is_empty(b: Body) -> bool {
     b.len() == 0
 }
 
-/// Borrows `b`'s bytes without allocating or encoding.
+/// Borrows `b`'s buffered bytes without allocating or encoding (`b""` for `SizedEmpty`).
 pub fn Body.as_bytes(b: Body) -> [u8] {
     match b {
-        .Empty => b"",
+        .Empty | .SizedEmpty(_) => b"",
         .Text(s) => { let bytes: [u8] = s; bytes },
         .Bytes(v) => v.view_of(),
     }
 }
 
-/// One answer: its status, its `Content-Type` (`text/plain; charset=utf-8` when empty), extra
-/// header lines (`"Location: /\r\n"`, empty for none), and its body.
+/// One answer: its status, its `Content-Type` (defaulting to `text/plain; charset=utf-8` when
+/// empty for a non-`Body.Empty` body on a status with a representation; no default is synthesized
+/// for `Body.Empty` or bodyless statuses, invalid values are never preserved, and explicit valid
+/// values are preserved except empty or OWS-only values on `304 Not Modified`), extra header
+/// lines (`"Location: /\r\n"`, empty for none), and its body.
 pub struct Response {
     pub status: u16,
     pub content_type: str,
@@ -275,9 +286,11 @@ pub fn Response.status(status: u16) -> Response {
         409 => "Conflict\n",
         410 => "Gone\n",
         411 => "Length Required\n",
+        412 => "Precondition Failed\n",
         413 => "Content Too Large\n",
         414 => "URI Too Long\n",
         415 => "Unsupported Media Type\n",
+        416 => "Range Not Satisfiable\n",
         417 => "Expectation Failed\n",
         422 => "Unprocessable Content\n",
         429 => "Too Many Requests\n",
@@ -1168,26 +1181,56 @@ pub fn param_bool(text: str, miss: u16) -> bool fails { Answered } {
 @derive(Eq, Show, Copy)
 pub enum BodyMode { Full, HeadOnly }
 
+/// Whether `status` and `body` take the default `text/plain; charset=utf-8` `Content-Type` when
+/// no explicit value is supplied.
+@inline
+priv fn needs_default_content_type(status: u16, body: Body) -> bool {
+    has_representation(status) && !(body is .Empty)
+}
+
 /// Appends `a`'s status line, `date`, its own header lines (`"Server: blood\r\n"`), its
-/// `Content-Type` (plain text when the one it names could not stand on a header line), `Connection: close` when `close`, `Content-Length`, then its body. Frames a
+/// `Content-Type` (defaulting to plain text when empty or invalid on a header line for a
+/// non-`Body.Empty` body on a status with a representation; no default is synthesized for
+/// `Body.Empty` or bodyless statuses, while explicit valid values are preserved except empty or
+/// OWS-only values on `304 Not Modified`, which are omitted so cached media-type metadata is
+/// preserved),
+/// `Connection: close` when `close`, `Content-Length`, then its body. Frames a
 /// response exactly as `http.begin_response`/`http.begin_body_sized`/`http.end_response` do
 /// (exact-width `Content-Length: <n>` matching [[PreparedReply]] and [[write_bytes_response]]), so a
 /// table's answers and a hand-written reply are byte for byte the same. A line of a header block
 /// that is not whole (`write_header_lines`) is dropped alone, never sent. `BodyMode.HeadOnly`
-/// (the answer to a `HEAD`) keeps the `Content-Length` of the body it would have sent and sends
-/// none (RFC 9110 §9.3.2). A `1xx`, `204` or `304` answer has neither: no `Content-Length` and no
-/// body (RFC 9110 §6.4.1, §15.3.5, §15.4.5).
+/// (the answer to a `HEAD`) keeps the `Content-Length` of the body it would have sent (including
+/// the declared length of [[Body.SizedEmpty]]) and sends none (RFC 9110 §9.3.2). Passing a
+/// non-zero `Body.SizedEmpty(n)` under `BodyMode.Full` for a status with a representation fails
+/// closed with `500 Internal Server Error` and `Content-Length: 0` before writing any bytes of `a`
+/// (preserving any earlier bytes in `tx`). A `1xx`, `204` or `304` answer has neither: no
+/// `Content-Length` and no body (RFC 9110 §6.4.1, §15.3.5, §15.4.5).
 pub fn write_response(mut tx: std.bytes.Bytes, move a: Response, date: [u8], close: bool, body: BodyMode) {
     let Response { status: raw_status, content_type, headers, body: payload } = move a
     let status: u16 = valid_status(raw_status)
     let send_body: bool = body is BodyMode.Full
+    let has_repr: bool = has_representation(status)
+    let mismatch: bool = send_body && has_repr && (match payload {
+        .SizedEmpty(n) => n > 0u64,
+        _ => false,
+    })
+    if mismatch {
+        write_internal_error_empty(mut tx, date, close)
+        return
+    }
+    let default_ct = needs_default_content_type(status, payload)
+    let declared_len: u64 = payload.len()
     let raw_body: [u8] = payload.as_bytes()
-    let body_bytes: u64 = if send_body && has_representation(status) { raw_body.len() } else { 0 }
+    let body_bytes: u64 = if send_body && has_repr { raw_body.len() } else { 0 }
     tx.reserve(160 + date.len + headers.len + content_type.len + body_bytes)
     tx_put_status_line_valid(mut tx, status)
     append_date(mut tx, date)
     if headers.len > 0 { write_header_lines(mut tx, headers) }
-    if content_type.len == 0 || content_type == "text/plain; charset=utf-8" {
+    if content_type.len == 0 {
+        if default_ct {
+            tx.push_str("Content-Type: text/plain; charset=utf-8\r\n")
+        }
+    } else if content_type == "text/plain; charset=utf-8" {
         tx.push_str("Content-Type: text/plain; charset=utf-8\r\n")
     } else if content_type == "text/plain" {
         tx.push_str("Content-Type: text/plain\r\n")
@@ -1196,13 +1239,23 @@ pub fn write_response(mut tx: std.bytes.Bytes, move a: Response, date: [u8], clo
     } else if content_type == "application/octet-stream" {
         tx.push_str("Content-Type: application/octet-stream\r\n")
     } else if http.field_value_end(content_type, 0, content_type.len) == content_type.len {
-        tx.push_str("Content-Type: ")
-        tx.push_str(content_type)
-        tx.push_str("\r\n")
-    } else {
+        let emit_ct: bool = if status == 304u16 {
+            let v0: u64 = 0
+            let v1: u64 = 0
+            trim_ows(content_type, 0, content_type.len, mut v0, mut v1)
+            v0 < v1
+        } else {
+            true
+        }
+        if emit_ct {
+            tx.push_str("Content-Type: ")
+            tx.push_str(content_type)
+            tx.push_str("\r\n")
+        }
+    } else if default_ct {
         tx.push_str("Content-Type: text/plain; charset=utf-8\r\n")
     }
-    finish_known_response(mut tx, status, close, raw_body, send_body)
+    finish_known_response_len(mut tx, status, close, raw_body, declared_len, send_body)
 }
 
 /// `routes` as an OpenAPI 3.1 document: one path per pattern, one operation per method, with its
@@ -1273,7 +1326,8 @@ pub const http.LOOPBACK: u32 = 2130706433;
 pub const http.ANY_ADDR: u32 = 0;
 
 /// Serve a raw handler over a borrowed listener, including a listener from
-/// `listen_reuseport`. Every exit releases all accepted sockets and the poller.
+/// `listen_reuseport`. Runs until the task scope around it is cancelled. Every exit releases all accepted
+/// sockets and the poller.
 pub fn serve_handler<H: Handler + ?Discard>(listener: std.os.Fd, mut handler: H, config: Config, max_conns: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     std.sys.Net.set_nonblocking(listener, true)?
@@ -1283,7 +1337,7 @@ pub fn serve_handler<H: Handler + ?Discard>(listener: std.os.Fd, mut handler: H,
     defer reactor.close_sockets(sockets)
     let date = DateCache.new()
     let ms = std.sys.Clock.now() / 1_000_000
-    while true {
+    while !std.tasks.scope_cancelled() {
         reactor.wait(ms)?
         let now = date.now()
         reactor.dispatch_with_sockets(sockets, mut handler, now)?
@@ -1300,13 +1354,17 @@ pub fn listen(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoEr
 /// Listens on `addr:port`, `addr` an IPv4 address in host byte order: `ANY_ADDR` takes every
 /// interface, so a server behind a proxy or in a container is reachable from outside this machine.
 pub fn listen_on(addr: u32, port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
-    std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(addr), port), std.sys.ListenOptions {})?
+    std.sys.Net.listen(
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(addr), port),
+        std.sys.ListenOptions { backlog: SHARD_BACKLOG },
+    )?
 }
 
 /// The most connections `ServeOptions` holds open by default; one accepted past it is closed at once.
 priv const MAX_CONNS: u64 = 10000
 
-/// Backlog used by `listen_reuseport` and `listen_shards`.
+/// Backlog used by `listen`, `listen_on`, `listen_reuseport`, `listen_shards`,
+/// and `BoundServer.bind_unix`.
 priv const SHARD_BACKLOG: i32 = 1024
 
 /// Opens a `SO_REUSEPORT` TCP listener on `127.0.0.1:port`.
@@ -1372,7 +1430,7 @@ priv fn close_fd_vec(move fds: Vec<std.os.Fd>) needs { std.sys.Net } {
 pub fn listen_shards(addr: u32, port: u16, shards: u64) -> ListenerShards needs { std.sys.Net } fails { std.sys.IoError } {
     let count: u64 = if shards == 0 { 1 } else { shards }
     let l0: std.os.Fd = if count == 1 {
-        std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(addr), port), std.sys.ListenOptions { backlog: SHARD_BACKLOG })?
+        listen_on(addr, port)?
     } else {
         listen_reuseport_on(addr, port)?
     }
@@ -1433,7 +1491,7 @@ priv const NO_FD_SIGNAL_POLL_MS: u64 = 50
 /// interface; ignored by `serve_on*`), the connection limits (`config`), how many connections are
 /// held open (`max_conns`, `0` for [[MAX_CONNS]]), how often `on_tick` runs (`tick_ms`: `None` or
 /// `Some(0)` disables periodic idle wakeups and runs `on_tick` once per reactor wakeup), and how
-/// long a drain may take.
+/// long a drain may take. When the task scope around a server is cancelled, it ends without a drain.
 @derive(Copy)
 pub struct ServeOptions {
     pub addr: u32 = LOOPBACK,
@@ -1897,7 +1955,7 @@ pub fn SignalCycle.end(mut c: SignalCycle, mut r: Reactor, mut t: SocketTranspor
 pub fn serve_on_signals_handler<H: Handler + ?Discard, T: TickHook + ?Discard>(listener: std.os.Fd, mut handler: H, signals: std.sys.SignalWatcher, options: ServeOptions, mut tick: T) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError } {
     let (cycle, reactor, transport) = SignalCycle.open(listener, signals, options)?
     defer { cycle.close(mut reactor); reactor.close_sockets(transport) }
-    while !reactor.is_drained() {
+    while keeps_serving(reactor) {
         let now: Now = cycle.begin(mut reactor, mut transport, signals)?
         Reactor.dispatch_with_sockets(mut reactor, transport, mut handler, now)?
         let action: TickAction = match cycle.due(reactor, now.ms) {

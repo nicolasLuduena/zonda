@@ -9,7 +9,7 @@ priv fn fts_prepare_query(mut p: Pager, mut q: Query, s: Schema, mut env: Scope,
     let si: u64 = 0
     while si < q.sources.len() {
         let src = q.sources[si]
-        if src.sql.len == 0 && (src.in_main || lookup_cte(env, src.name) is .None) &&
+        if src.sql.len == 0 && src.tvf_kind is .None && (src.in_main || lookup_cte(env, src.name) is .None) &&
             s.table_index(src.name) is .None {
             if s.fts_index(src.name) is .Some(fi) {
                 fts_srcs.push((si, fi))
@@ -25,6 +25,7 @@ priv fn fts_prepare_query(mut p: Pager, mut q: Query, s: Schema, mut env: Scope,
     if fts_srcs.len() == 0 { return [] }
     let describe = (env.pass is .Describe) || env.describe_only
     let plan_retained: u64 = 0
+    let used_nondet = false
     if fts_query_has_match(q) {
         let src_cols: Vec<Option<FtsSrcCols>> = Vec.with_capacity(q.sources.len())
         let ci: u64 = 0
@@ -36,19 +37,20 @@ priv fn fts_prepare_query(mut p: Pager, mut q: Query, s: Schema, mut env: Scope,
         let lit_cache: Vec<(u32, u32, u64)> = []
         let budget_limit: u64 = if env.retained >= MAX_RETAINED { 0u64 } else { MAX_RETAINED - env.retained }
         if q.filter is .Some(fe) {
-            fts_collect_and_matches(mut q, s, fts_srcs.view_of(), src_cols.view_of(), .None, describe, fe, 0, mut plans, mut queries, mut lit_cache, mut plan_retained, budget_limit)?
+            fts_collect_and_matches(mut q, s, fts_srcs.view_of(), src_cols.view_of(), .None, describe, fe, 0, mut plans, mut queries, mut lit_cache, mut plan_retained, budget_limit, mut used_nondet)?
         }
         let fi_i: u64 = 0
         while fi_i < fts_srcs.len() {
             let pair = fts_srcs[fi_i]
             if q.sources[pair.0].on is .Some(oe) {
-                fts_collect_and_matches(mut q, s, fts_srcs.view_of(), src_cols.view_of(), .Some(pair.0), describe, oe, 0, mut plans, mut queries, mut lit_cache, mut plan_retained, budget_limit)?
+                fts_collect_and_matches(mut q, s, fts_srcs.view_of(), src_cols.view_of(), .Some(pair.0), describe, oe, 0, mut plans, mut queries, mut lit_cache, mut plan_retained, budget_limit, mut used_nondet)?
             }
             fi_i += 1
         }
         if plans.len() > 0 { plans[0].queries = move queries }
     }
     if describe { return plans }
+    if used_nondet { env.used_nondet = true }
     // Determine which declared FTS5 columns are actually referenced so JOIN queries
     // that only read `f.rowid` skip reading the external content table.
     let pi: u64 = 0
@@ -176,7 +178,7 @@ priv fn fts_prepare_query(mut p: Pager, mut q: Query, s: Schema, mut env: Scope,
 /// letting unresolved aliases like `WHERE alias MATCH ?` reach `NotFound`.
 priv fn fts_reject_unlowered_pre(q: Query, s: Schema, env: Scope) fails { Error } {
     let has_fts = for src in q.sources {
-        if src.sql.len == 0 && (src.in_main || lookup_cte(env, src.name) is .None) &&
+        if src.sql.len == 0 && src.tvf_kind is .None && (src.in_main || lookup_cte(env, src.name) is .None) &&
             s.table_index(src.name) is .None && s.fts_index(src.name) is .Some {
             break true
         }
@@ -194,7 +196,7 @@ priv fn fts_reject_unlowered_pre(q: Query, s: Schema, env: Scope) fails { Error 
             .None => .None,
         }
         for src in q.sources {
-            if src.sql.len != 0 || (!src.in_main && lookup_cte(env, src.name) is .Some) || s.table_index(src.name) is .Some { continue }
+            if src.sql.len != 0 || !(src.tvf_kind is .None) || (!src.in_main && lookup_cte(env, src.name) is .Some) || s.table_index(src.name) is .Some { continue }
             let .Some(fi) = s.fts_index(src.name) else { continue }
             if qual is .Some(qs) && !qualifier_matches(src, qs) { continue }
             let ft = s.fts[fi]
@@ -704,7 +706,6 @@ priv fn fts_has_i64(sorted: [i64], target: i64) -> bool {
 
 priv fn fts_cmp_by_id(a: (i64, Vec<OwnedVal>), b: (i64, Vec<OwnedVal>)) -> std.Ordering { a.0.cmp(b.0) }
 
-/// Materialize one FTS5 virtual table source for `source_data`.
 priv fn fts_preds_bounds(preds: [FtsRowidPred]) -> Option<(i64, i64)> {
     let lo = std.i64.MIN
     let hi = std.i64.MAX
@@ -745,6 +746,7 @@ priv fn fts_preds_bounds(preds: [FtsRowidPred]) -> Option<(i64, i64)> {
     if lo > hi { .None } else { .Some((lo, hi)) }
 }
 
+/// Materialize one FTS5 virtual table source for `source_data`.
 priv fn fts_source_relation(mut p: Pager, s: Schema, env: Scope, fi: u64, src_idx: u64) -> Relation needs { std.sys.Fs } fails { Error } {
     let ft = s.fts[fi]
     let rel = fts_describe_rel(ft)
@@ -776,6 +778,7 @@ priv fn fts_source_relation(mut p: Pager, s: Schema, env: Scope, fi: u64, src_id
                     .None => sh.docsize,
                 }
                 let is_normal = ft.content is .Normal
+                let decoded: Vec<OwnedVal> = []
                 let c = open_cursor(p, scan_spec, .Current, .Asc)
                 let at = if lo == std.i64.MIN {
                     first(mut p, scan_spec, mut c)?
@@ -793,10 +796,7 @@ priv fn fts_source_relation(mut p: Pager, s: Schema, env: Scope, fi: u64, src_id
                         vals.push(.Int(rid))
                         if is_normal && any_col {
                             let data = payload_at(mut p, scan_spec, c, pos)?
-                            load_payload(mut p, .Current, data, mut d.bytes)?
-                            let decoded: Vec<OwnedVal> = Vec.with_capacity(ncols + 1)
-                            decode_owned(d.bytes.view_of(), ncols + 2, mut decoded)?
-                            if decoded.len() < ncols + 1 { fail Error.Corrupt }
+                            fts_decode_content_payload(mut p, data, ncols, mut d, mut decoded)?
                             let ci: u64 = 0
                             while ci < ncols {
                                 vals.push(decoded[ci + 1].clone())
@@ -891,15 +891,13 @@ priv fn fts_source_relation(mut p: Pager, s: Schema, env: Scope, fi: u64, src_id
         let sh = fts_open_shadows_read(p, s, ft)?
         let .Some(cs) = sh.content else { fail Error.Corrupt }
         let d = decode_new()
+        let decoded: Vec<OwnedVal> = []
         let path: Vec<Step> = []
         for rid in ids {
             let vals: Vec<OwnedVal> = Vec.with_capacity(ncols + 1)
             vals.push(.Int(rid))
             if tr_rowid_path(mut p, cs, rid, mut path)? is .Some(data) {
-                load_payload(mut p, .Current, data, mut d.bytes)?
-                let decoded: Vec<OwnedVal> = Vec.with_capacity(ncols + 1)
-                decode_owned(d.bytes.view_of(), ncols + 2, mut decoded)?
-                if decoded.len() < ncols + 1 { fail Error.Corrupt }
+                fts_decode_content_payload(mut p, data, ncols, mut d, mut decoded)?
                 let ci: u64 = 0
                 while ci < ncols {
                     vals.push(if fp.need_cols[ci] { decoded[ci + 1].clone() } else { .Null })

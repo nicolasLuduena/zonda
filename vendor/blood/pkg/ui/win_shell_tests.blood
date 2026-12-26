@@ -151,6 +151,61 @@ test "d3d12_win.c and text_win.c uphold minimum-power adapter selection, bounded
     }
 }
 
+test "Windows D3D12 swapchain paces VSync with a frame-latency waitable handle across create, resize, present, and poll" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let hdr: str = std.sys.Fs.read_text("pkg/ui/win/ui_win.h")?
+        let gpu: str = std.sys.Fs.read_text("pkg/ui/win/d3d12_win.c")?
+        let sh: str = std.sys.Fs.read_text("pkg/ui/win/shell_win.c")?
+        let sw: str = std.sys.Fs.read_text("pkg/ui/win/smoke_win.c")?
+        let ssw: str = std.sys.Fs.read_text("pkg/ui/win/smoke_shell_win.c")?
+
+        assert hdr.contains("void    *ui_gpu_frame_latency_handle(const UiGpu *g);")
+        assert hdr.contains("void     ui_gpu_note_frame_latency_ready(UiGpu *g);")
+
+        for row in [
+            "DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT",
+            "IDXGISwapChain3_SetMaximumFrameLatency(g->swapchain, SWAPCHAIN_MAX_LATENCY)",
+            "IDXGISwapChain3_GetFrameLatencyWaitableObject(g->swapchain)",
+            "scd.Flags = 0u;",
+            "bool                        swapchain_waitable;",
+            "bool                        frame_latency_ready;",
+            "HANDLE                      frame_waitable;",
+            "UINT sc_flags = g->swapchain_waitable ? (UINT)DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT : 0u;",
+            "DXGI_FORMAT_B8G8R8A8_UNORM, sc_flags",
+            "CloseHandle(g->frame_waitable);",
+            "release_swapchain(g);",
+            "if (!use_offscreen) {\n        wait_frame_latency(g, FRAME_LATENCY_WAIT_MS);\n    }",
+            "if (SUCCEEDED(phr)) {\n            g->frame_latency_ready = false;\n        }",
+        ] {
+            assert gpu.contains(row)
+        }
+        assert !gpu.contains("DXGI_FORMAT_B8G8R8A8_UNORM, 0u")
+
+        let poll_ix = sh.find("static uint64_t poll_internal(") ?? 0
+        let poll_end = sh.find("uint64_t blood_ui_poll(") ?? 0
+        assert poll_ix > 0 && poll_end > poll_ix
+        let poll_fn: str = sh[poll_ix..poll_end].clone()
+        for row in [
+            "ui_gpu_frame_latency_handle(s->gpu)",
+            "FRAME_LATENCY_POLL_CAP_MS",
+            "WAIT_OBJECT_0 + frame_idx",
+            "ui_gpu_note_frame_latency_ready(s->gpu)",
+            "frame_ready_woke",
+        ] {
+            assert poll_fn.contains(row)
+        }
+        let note_ix = poll_fn.find("ui_gpu_note_frame_latency_ready(s->gpu)") ?? 0
+        let wait_ix = poll_fn.find("MsgWaitForMultipleObjectsEx(") ?? 0
+        let after_wait: str = poll_fn[wait_ix..poll_fn.len].clone()
+        let pump_rel = after_wait.find("pump_win_messages();") ?? 0
+        assert wait_ix > 0 && pump_rel > 0 && note_ix > wait_ix && note_ix < wait_ix + pump_rel
+
+        assert sw.contains("ui_gpu_frame_latency_handle(g)")
+        assert sw.contains("ui_gpu_note_frame_latency_ready(g)")
+        assert ssw.contains("anim_pace_ok")
+    }
+}
+
 test "every C file in pkg/ui/win compiles cleanly under clang -std=c23 -Wall -Wextra -Wshadow -Werror on Windows" {
     if std.os.target_os() != 2u8 { return }
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemProcess } {

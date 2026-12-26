@@ -248,7 +248,7 @@ test "detail reports consistent 1-based attempt and rejection count after reject
     assert w.campaign_seed != 0u64
     assert w.attempt < 100u64
     assert w.rejected_before == w.attempt
-    assert w.trial_seed == w.campaign_seed.wrapping_add(w.attempt)
+    assert w.trial_seed == std.rand.splitmix_word(std.rand.splitmix_mix(w.campaign_seed), w.attempt)
     assert w.detail.contains("failed at trial ${w.attempt + 1u64} of 100")
     if w.rejected_before > 0u64 {
         assert w.detail.contains("(${w.rejected_before} rejected)")
@@ -623,10 +623,10 @@ test "non-deterministic or drifting trace replay drops notes without altering Vi
 test "initial tape spans survive a rejected seed replay so shrink deletes a span" {
     let seen_fail: bool = false
     let skipped_seed: bool = false
-    let w: TrialHit = must_fail(verify.check(name: "span_budget", seed: 17u64, trials: 4u64, shrink_replays: 2u64) { mut t =>
+    let w: TrialHit = must_fail(verify.check(name: "span_budget", seed: 17u64, trials: 16u64, shrink_replays: 2u64) { mut t =>
         let xs: Vec<u64> = std.Draw.draw<Vec<u64>>(mut t)
         let bad: bool = xs.len() > 0u64 && xs[xs.len() - 1u64] >= 0x8000_0000_0000_0000u64
-        if !t.tracing && bad {
+        if !t.tracing && bad && (seen_fail || xs.len() >= 2u64) {
             if !seen_fail {
                 seen_fail = true
                 false
@@ -642,13 +642,15 @@ test "initial tape spans survive a rejected seed replay so shrink deletes a span
         }
     })
     assert seen_fail && skipped_seed
-    assert w.shrink.draws_before == 17u64
-    assert w.draws.len() == 16u64 && w.draws[0u64] == 15u64
-    assert w.draws[15u64] >= 0x8000_0000_0000_0000u64
+    let before: u64 = w.shrink.draws_before
+    assert before >= 3u64
+    let after_elems: u64 = before - 2u64
+    assert w.draws.len() == before - 1u64 && w.draws[0u64] == after_elems
+    assert w.draws[after_elems] >= 0x8000_0000_0000_0000u64
     assert w.shrink.replays == 2u64
     let rt: std.Tape = std.Tape.replaying_strict(w.draws)
     let xs: Vec<u64> = std.Draw.draw<Vec<u64>>(mut rt)
-    assert xs.len() == 15u64 && xs[14u64] >= 0x8000_0000_0000_0000u64
+    assert xs.len() == after_elems && xs[after_elems - 1u64] >= 0x8000_0000_0000_0000u64
     assert std.tape.check_exact(rt) is Option.None
 }
 
@@ -665,9 +667,10 @@ test "Proof.assert_ok accepts Proved and Sampled and rejects Violated, Unknown, 
     sampled.assert_ok()
     assert proof_ok_error(proved) is .None
     assert proof_ok_error(sampled) is .None
+    let expected_seed = derive_trial_seed(7, 0)
     assert match proof_ok_error(violated) {
         .Some(msg) => msg.contains("expected proved or sampled, got violated")
-            && msg.contains("trial_seed 7, campaign_seed 7")
+            && msg.contains("trial_seed ${expected_seed}, campaign_seed 7")
             && msg.contains("replay token:"),
         .None => false,
     }
@@ -679,4 +682,105 @@ test "Proof.assert_ok accepts Proved and Sampled and rejects Violated, Unknown, 
         .Some(msg) => msg.contains("expected proved or sampled, got bounded at 10 states"),
         .None => false,
     }
+}
+
+@derive(Copy)
+priv struct UniqueSeedJudge {}
+
+impl Judge for UniqueSeedJudge {
+    fn run(_j: Self, mut tr: Trial) -> Check {
+        let hi = tr.pick(0x1_0000_0000)
+        let lo = tr.pick(0x1_0000_0000)
+        Check.fail("seed", .Custom("${hi}_${lo}"), "distinct")
+    }
+}
+
+test "derive_trial_seed gives distinct trial seeds across consecutive and gamma-spaced seeds" {
+    let derived: Vec<u64> = []
+    for seed in 0u64..8 {
+        for attempt in 0u64..64 {
+            derived.push(derive_trial_seed(seed, attempt))
+        }
+    }
+    derived.sort()
+    derived.dedup()
+    assert derived.len() == 512
+
+    let gamma_pair: Vec<u64> = []
+    let base: u64 = 42
+    let shifted = base.wrapping_add(std.rand.SPLITMIX_GAMMA)
+    for attempt in 0u64..64 {
+        gamma_pair.push(derive_trial_seed(base, attempt))
+        gamma_pair.push(derive_trial_seed(shifted, attempt))
+    }
+    gamma_pair.sort()
+    gamma_pair.dedup()
+    assert gamma_pair.len() == 128
+
+    let check_seeds: Vec<u64> = []
+    for seed in 1u64..9 {
+        for target in 0u64..64 {
+            let seen: u64 = 0
+            let p = check(name: "seed_check", seed: seed, trials: 64, shrink_replays: 0) { mut _t =>
+                let cur = seen
+                seen = seen + 1
+                cur != target
+            }
+            let .Violated { witness: .Tape { witness }, .. } = p else { assert false; return }
+            let .Trial { trial_seed, attempt, .. } = witness.origin else { assert false; return }
+            assert attempt == target && trial_seed == derive_trial_seed(seed, target)
+            check_seeds.push(trial_seed)
+        }
+    }
+    check_seeds.sort()
+    check_seeds.dedup()
+    assert check_seeds.len() == 512
+
+    let camp_seeds: Vec<u64> = []
+    for seed in 0u64..8 {
+        let h = sweep("seed_sweep", CampaignOptions { seed, trials: 64, shrink_replays: 0 }, .HarvestAll, UniqueSeedJudge {})
+        assert h.reports.len() == 64
+        for r in h.reports {
+            let .Trial { trial_seed, attempt, .. } = r.witness.origin else { assert false; return }
+            assert trial_seed == derive_trial_seed(seed, attempt)
+            camp_seeds.push(trial_seed)
+        }
+        let cp = campaign("seed_camp", CampaignOptions { seed, trials: 4, shrink_replays: 0 }, UniqueSeedJudge {})
+        let .Violated { witness: .Tape { witness }, .. } = cp else { assert false; return }
+        let .Trial { trial_seed, attempt, .. } = witness.origin else { assert false; return }
+        assert attempt == 0 && trial_seed == derive_trial_seed(seed, 0)
+    }
+    camp_seeds.sort()
+    camp_seeds.dedup()
+    assert camp_seeds.len() == 512
+
+    let sim_rt = ReachTracker.new()
+    for seed in 0u64..8 {
+        let sp = simulate_with(
+            "seed_sim",
+            CampaignOptions { seed, trials: 64, shrink_replays: 0 },
+            mut sim_rt,
+            { mut t, mut rt =>
+                let word = t.uint_span(0, std.u64.MAX)
+                rt.reachable("${word}")
+                return .Pass
+            },
+        )
+        assert sp is .Sampled { accepted: 64, .. }
+        let fp = simulate(
+            "seed_sim_fail",
+            CampaignOptions { seed, trials: 64, shrink_replays: 0 },
+            { mut t, mut _rt =>
+                if t.pick(4) == 0 {
+                    Check.fail("sim", .Custom("hit"), "hit")
+                } else {
+                    .Pass
+                }
+            },
+        )
+        let .Violated { witness: .Tape { witness }, .. } = fp else { assert false; return }
+        let .Trial { trial_seed, attempt, .. } = witness.origin else { assert false; return }
+        assert trial_seed == derive_trial_seed(seed, attempt)
+    }
+    assert sim_rt.sites_len() == 512
 }

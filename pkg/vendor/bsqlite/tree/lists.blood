@@ -75,28 +75,40 @@ priv fn nb_take_run(page: [u8], id: PageId, g: Geometry, n: Node, from: u32, to:
     nb.bytes.push_bytes(bytes[content..u])
     nb.cells.reserve((to - from).to_u64())
     if n.kind is .TableLeaf {
-        let max_loc = if u >= 35 { u - 35 } else { 0u64 }
-        for k in from..to {
-            let at = n.first.to_u64() + 2 * k.to_u64()
-            if at + 2 > u { fail Error.Corrupt }
+        let first = n.first.to_u64()
+        if first > u || to.to_u64() > (u - first) >> 1 { fail .Corrupt }
+        // Wrapping bias: for pos in content..=u, shift + pos == base + (pos - content) <= 0xffff_ffff.
+        // valid_geometry ensures u >= MIN_USABLE_SIZE (480), so fast_short_leaf_cell's
+        // 1..=127 total always fits inside max_local (u - 35) with off + 4 <= u.
+        let max_local = u - 35
+        let shift = base - content
+        let start_len = nb.cells.len()
+        let at = first + (from.to_u64() << 1)
+        let at_end = first + (to.to_u64() << 1)
+        while at < at_end {
             let off = std.bytes.load_u16_be(bytes, at).to_u64()
+            at += 2
             if off < content || off >= u { fail Error.Corrupt }
-            let (total, p1) = page_varint(bytes, off)
-            let (rowid, body) = if p1 != 0 && total != 0 && total <= max_loc { page_varint(bytes, p1) } else { (0u64, 0u64) }
-            if body != 0 && body + total <= u {
-                let stop = body + total
-                let end = if off + 4 > stop { off + 4 } else { stop }
-                if end <= u {
-                    let link: Option<PageId> = if k == from && left is .Some { left } else { .None }
-                    nb.cells.push(LocalCell { begin: (base + off - content).to_u32(), end: (base + stop - content).to_u32(), left: link, rowid: .Some(rowid.to_i64()) })
-                    continue
+            let (total, rowid, body) = (0u64, 0u64, 0u64)
+            let stop = if fast_short_leaf_cell(bytes, u, off, mut total, mut rowid, mut body) {
+                body + total
+            } else {
+                let (cell_total, rowid_at) = page_varint(bytes, off)
+                if rowid_at == 0 || cell_total == 0 || u - off < 4 { fail .Corrupt }
+                let (cell_rowid, cell_body) = page_varint(bytes, rowid_at)
+                if cell_body == 0 { fail .Corrupt }
+                rowid = cell_rowid
+                if cell_total <= max_local {
+                    if cell_total > u - cell_body { fail .Corrupt }
+                    cell_body + cell_total
+                } else {
+                    let (payload_stop, _) = node_payload(bytes, id, g, .Table, cell_body, cell_total)?
+                    payload_stop
                 }
             }
-            let (cell, data) = node_cell(bytes, id, g, n.kind, off.to_u32())?
-            let (start, stop) = tr_body(bytes, cell, data)?
-            let link = if k == from && left is .Some { left } else { cell.left }
-            nb.cells.push(LocalCell { begin: (base + start - content).to_u32(), end: (base + stop - content).to_u32(), left: link, rowid: cell.rowid })
+            nb.cells.push(LocalCell { begin: (shift + off).to_u32(), end: (shift + stop).to_u32(), left: .None, rowid: .Some(rowid.to_i64()) })
         }
+        if left is .Some { nb.cells[start_len].left = left }
         return
     }
     let is_ix_branch = n.kind is .IndexBranch

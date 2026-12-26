@@ -18,6 +18,7 @@ priv struct TreeSpec {
 priv struct Rules {
     priv primary: TreeId, priv secondaries: Vec<TreeId>,
     priv required: Vec<bool>, priv checks: Vec<Query>,
+    priv defaults: Vec<DefaultExpr> = [],
     priv strict: Vec<StrictClass> = [],
     priv primary_index: Option<u64> = .None,
     priv has_references: bool = false,
@@ -27,19 +28,31 @@ priv struct Catalog {
     priv trees: Vec<TreeSpec>, priv tables: Vec<Rules>,
     priv objects: Option<SqlObjects> = .None,
 }
+/// Secondary-index coverage certificate. `Exact` was already proved on the
+/// committed snapshot for its `schema_epoch`; `Pending` was proved only inside
+/// the current uncommitted write transaction and is dropped on full rollback.
 @derive(Copy, Eq)
-priv enum Coverage { Unknown, Exact(Epoch, Epoch) }
+priv enum Coverage { Unknown, Exact(Epoch, Epoch), Pending(Epoch, Epoch) }
 priv enum ClassCounts { Collecting(Vec<u16>), Ready(Vec<u16>), Unavailable }
 priv struct Classes {
     priv table: TableId, priv column: ColumnId, priv state: ClassCounts,
 }
 priv const CLASS_DELTA_CAP: u64 = 4
-/// Packed inline histogram increments `(class_idx << 16) | slot` recorded against
-/// `Evidence.committed` before materializing a cloned `Vec<Classes>`.
-/// Invariant: every entry points at a `ClassCounts.Ready` class of length `CLASS_BUCKETS`
-/// whose index fits in `u16` and whose cumulative bucket count (committed + prior delta
-/// entries) stays strictly below `65536`, so `.Delta` never alters any class's
-/// `.Ready`/`.Unavailable` status.
+priv const CLASS_DELTA_SLOT_MASK: u32 = 0x3FFFu32
+priv const CLASS_DELTA_SUB: u32 = 0x4000u32
+@derive(Copy, Eq)
+priv enum ClassDeltaDir { Add, Sub }
+/// Packed inline signed histogram deltas `(class_idx << 16) | sign_bit | slot` recorded
+/// against `Evidence.committed` before materializing a cloned `Vec<Classes>`.
+/// Bit 14 (`CLASS_DELTA_SUB`) encodes `-1` when set and `+1` when clear; bits 0..13 hold
+/// the 14-bit bucket slot (`CLASS_BUCKETS == 16_384`).
+/// Invariants:
+/// - Every entry points at a `ClassCounts.Ready` class of length `CLASS_BUCKETS` whose
+///   index fits in `u16`.
+/// - Opposite-sign entries for the same `(class_idx, slot)` cancel on record, so all
+///   pending entries for a bucket share one sign.
+/// - Every cumulative bucket count (`committed + net`) stays in `0..=65535`, so `.Delta`
+///   never alters any class's `.Ready`/`.Unavailable` status and applies order-independently.
 @derive(Copy)
 priv struct ClassDelta {
     priv entries: [u32; 4] = [0u32; 4],
@@ -686,24 +699,27 @@ priv fn packed_rows(page: [u8], leaf: LocalLeaf, mut pass: LayoutPass, mut r: Re
 /// normally completes entirely in the proof window. Only an overflow fetch
 /// needs a detached suffix of the leaf's cell area.
 priv fn proof_walk(mut p: Pager, mut a: Admission, spec: TreeSpec, mut sink: AdmitSink) needs { std.sys.Fs } fails { Error } {
-    proof_walk_in(mut p, mut a, spec, mut sink, false)?
+    let _ = proof_walk_in(mut p, mut a, spec, mut sink, false)?
 }
 
-priv fn proof_walk_live(mut p: Pager, mut a: Admission, spec: TreeSpec) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn proof_walk_live(
+    mut p: Pager, mut a: Admission, spec: TreeSpec,
+) -> Option<u64> needs { std.sys.Fs } fails { Error } {
     let sink = admit_sink()
     for i in 0..spec.slots.len() {
         if spec.slots[i] is .NullAlias { sink.alias = .Some(i) }
     }
     try {
-        proof_walk_in(mut p, mut a, spec, mut sink, true)?
-        true
+        .Some(proof_walk_in(mut p, mut a, spec, mut sink, true)?)
     } catch {
-        Error.Corrupt => false
+        Error.Corrupt => .None
         e => fail e
     }
 }
 
-priv fn proof_walk_in(mut p: Pager, mut a: Admission, spec: TreeSpec, mut sink: AdmitSink, live: bool) needs { std.sys.Fs } fails { Error } {
+priv fn proof_walk_in(
+    mut p: Pager, mut a: Admission, spec: TreeSpec, mut sink: AdmitSink, live: bool,
+) -> u64 needs { std.sys.Fs } fails { Error } {
     let g = p.pool.geometry
     let path: Vec<ProofBranch> = []
     let layout = LayoutScratch { occupied: [], starts: [], ends: [] }
@@ -712,6 +728,7 @@ priv fn proof_walk_in(mut p: Pager, mut a: Admission, spec: TreeSpec, mut sink: 
     let r = record_proof()
     let leaf = LocalLeaf { rowid: 0, body: 0, total: 0 }
     let leaf_depth: Option<u64> = .None
+    let entries: u64 = 0
     let id = spec.root
     let edge = OwnerEdge.Root(spec.id)
     loop {
@@ -753,6 +770,7 @@ priv fn proof_walk_in(mut p: Pager, mut a: Admission, spec: TreeSpec, mut sink: 
             // order, after the page borrow ends. Save only that suffix.
             cells.push(NodeRecord { left: c.left, rowid: c.rowid, payload })
         }
+        if !(h.kind is .TableBranch) { entries += h.count.to_u64() }
         if h.right is .Some(right) {
             let local = std.bytes.Bytes.new()
             if h.kind is .IndexBranch { local.push_bytes(page[base..g.usable]) }
@@ -778,7 +796,7 @@ priv fn proof_walk_in(mut p: Pager, mut a: Admission, spec: TreeSpec, mut sink: 
         // Ascend past exhausted rightmost children. Consume exactly the
         // divider whose left subtree just finished, then visit its right.
         loop {
-            if path.len() == 0 { return }
+            if path.len() == 0 { return entries }
             let top = path.len() - 1
             let j = path[top].next
             if j == path[top].cells.len() {
@@ -861,7 +879,7 @@ priv fn strict_default(c: StrictClass, d: MissingValue, dflt: Dflt) -> MissingVa
         .Text(_) => 13
         .Blob(_) => 12
         .CurrentDate | .CurrentTime | .CurrentTimestamp => 13
-        .Unsupported => return .Unknown
+        .Expr(_) | .Unsupported => return .Unknown
     }
     if strict_admits(c, ty) { d } else { .Unknown }
 }
@@ -876,7 +894,7 @@ priv fn missing_value(d: Dflt) -> MissingValue {
         .CurrentDate => .Bytes(10)
         .CurrentTime => .Bytes(8)
         .CurrentTimestamp => .Bytes(19)
-        .Unsupported => .Unknown
+        .Expr(_) | .Unsupported => .Unknown
     }
 }
 
@@ -1012,12 +1030,67 @@ priv fn ready_bound(classes: [Classes], table: TableId, column: ColumnId, x: i64
     .None
 }
 
-priv fn class_delta_count(d: ClassDelta, key: u32) -> u64 {
-    let n = 0u64
-    for k in 0..d.len.to_u64() {
-        if d.entries[k] == key { n += 1u64 }
+@inline
+priv fn class_delta_len(d: ClassDelta) -> u64 {
+    let n = d.len.to_u64()
+    if n > CLASS_DELTA_CAP { CLASS_DELTA_CAP } else { n }
+}
+
+@inline
+priv fn class_delta_entry(ci: u64, slot: u64, dir: ClassDeltaDir) -> u32 {
+    let base = (ci.to_u32() << 16u32) | (slot.to_u32() & CLASS_DELTA_SLOT_MASK)
+    match dir {
+        .Add => base,
+        .Sub => base | CLASS_DELTA_SUB,
     }
-    n
+}
+
+/// Signed net delta for `(ci, slot)` across `d.entries[0..d.len]`.
+@inline
+priv fn class_delta_net(d: ClassDelta, ci: u64, slot: u64) -> i64 {
+    let add_key = class_delta_entry(ci, slot, .Add)
+    let sub_key = class_delta_entry(ci, slot, .Sub)
+    let n = class_delta_len(d)
+    let net = 0i64
+    for k in 0u64..n {
+        let e = d.entries[k]
+        if e == add_key { net += 1i64 }
+        else if e == sub_key { net -= 1i64 }
+    }
+    net
+}
+
+/// Record one `+1` (`.Add`) or `-1` (`.Sub`) delta for `(idx, slot)` into `next`,
+/// cancelling an opposite-sign pending entry when present. Returns `false` if `state` is
+/// not `.Ready` of length `CLASS_BUCKETS`, the bucket would saturate/underflow, `idx`
+/// exceeds `u16`, or `next` is full with no matching opposite-sign entry.
+@inline
+priv fn class_delta_record(mut next: ClassDelta, state: ClassCounts, idx: u64, slot: u64, dir: ClassDeltaDir) -> bool {
+    if idx >= 65536u64 || slot >= CLASS_BUCKETS { return false }
+    let n = next.len.to_u64()
+    if n > CLASS_DELTA_CAP { return false }
+    let .Ready(counts) = state else { return false }
+    if counts.len() != CLASS_BUCKETS { return false }
+    let cur = counts[slot].to_i64() + class_delta_net(next, idx, slot)
+    match dir {
+        .Add => if cur >= 65535i64 { return false },
+        .Sub => if cur <= 0i64 { return false },
+    }
+    let entry = class_delta_entry(idx, slot, dir)
+    let opp = entry ^ CLASS_DELTA_SUB
+    for k in 0u64..n {
+        if next.entries[k] == opp {
+            let last = n - 1u64
+            next.entries[k] = next.entries[last]
+            next.entries[last] = 0u32
+            next.len = last.to_u8()
+            return true
+        }
+    }
+    if n >= CLASS_DELTA_CAP { return false }
+    next.entries[n] = entry
+    next.len = (n + 1u64).to_u8()
+    true
 }
 
 /// Increment `slot` while `state` is `.Ready` and below `u16.MAX`, retiring `state`
@@ -1036,22 +1109,50 @@ priv fn class_counts_bump(mut state: ClassCounts, slot: u64) {
     }
 }
 
+/// Decrement `slot` while `state` is `.Ready` and non-zero, retiring to `.Unavailable` otherwise.
+@inline(always) @overflow(wrap)
+priv fn class_counts_dec(mut state: ClassCounts, slot: u64) {
+    let held = move state
+    state = .Unavailable
+    match move held {
+        .Ready(counts) => {
+            if counts.len() == CLASS_BUCKETS && slot < CLASS_BUCKETS && counts[slot] != 0u16 {
+                counts[slot] -= 1u16
+                state = .Ready(move counts)
+            }
+        }
+        _ => (),
+    }
+}
+
+@inline
+priv fn class_counts_apply_delta(mut state: ClassCounts, entry: u32) {
+    let slot = (entry & CLASS_DELTA_SLOT_MASK).to_u64()
+    if (entry & CLASS_DELTA_SUB) != 0u32 {
+        class_counts_dec(mut state, slot)
+    } else {
+        class_counts_bump(mut state, slot)
+    }
+}
+
 priv fn apply_class_delta_one(mut state: ClassCounts, ci: u64, d: ClassDelta) {
     if ci >= 65536u64 || d.len == 0u8 { return }
     let ci32 = ci.to_u32()
-    for k in 0..d.len.to_u64() {
+    let n = class_delta_len(d)
+    for k in 0u64..n {
         let entry = d.entries[k]
         if (entry >> 16u32) != ci32 { continue }
-        class_counts_bump(mut state, (entry & 0xFFFFu32).to_u64())
+        class_counts_apply_delta(mut state, entry)
     }
 }
 
 priv fn apply_class_deltas(mut committed: Vec<Classes>, d: ClassDelta) {
-    for k in 0..d.len.to_u64() {
+    let n = class_delta_len(d)
+    for k in 0u64..n {
         let entry = d.entries[k]
         let ci = (entry >> 16u32).to_u64()
         if ci >= committed.len() { continue }
-        class_counts_bump(mut committed[ci].state, (entry & 0xFFFFu32).to_u64())
+        class_counts_apply_delta(mut committed[ci].state, entry)
     }
 }
 
@@ -1066,8 +1167,10 @@ priv fn class_bound(facts: Evidence, table: TableId, column: ColumnId, x: i64) -
                 ci += 1u64
                 if c.table != table || c.column != column { continue }
                 if c.state is .Ready(counts) && counts.len() == CLASS_BUCKETS {
-                    let extra = if idx < 65536u64 { class_delta_count(d, (idx.to_u32() << 16u32) | slot.to_u32()) } else { 0u64 }
-                    return .Some(counts[slot].to_u64() + extra)
+                    let net = if idx < 65536u64 { class_delta_net(d, idx, slot) } else { 0i64 }
+                    let total = counts[slot].to_i64() + net
+                    if total < 0i64 || total > 65535i64 { return .None }
+                    return .Some(total.to_u64())
                 }
                 return .None
             }
@@ -1108,6 +1211,7 @@ priv fn same_dflt(a: Dflt, b: Dflt) -> bool {
     if a is .Real(x) { return b is .Real(y) && x == y }
     if a is .Text(x) { return b is .Text(y) && x == y }
     if a is .Blob(x) { return b is .Blob(y) && x == y }
+    if a is .Expr(x) { return b is .Expr(y) && x == y }
     false
 }
 
@@ -1335,7 +1439,7 @@ priv fn bind_catalog_with_key(rows: [Vec<OwnedVal>], format: u32, mut defs: Vec<
             fts.push(move ft)
             continue
         }
-        let def = try { write_table_with_key(sql, hash_key)? } catch { e => fail catalog_error(e) }
+        let def = try { write_table_with_key_mode(sql, hash_key, .DeferUnsupported)? } catch { e => fail catalog_error(e) }
         if !name_eq(name, def.table.name) || admit_lookup_owner(defs.view_of(), def_idx, use_idx, name) is .Some { fail Error.Corrupt }
         if admit_has_fts_name(fts.view_of(), fts_set, use_idx, name) { fail Error.Corrupt }
         def.table.sql = move sql

@@ -34,7 +34,8 @@ pub enum BreakKind {
 /// `Open`/`Close`, `Link`/`EndLink`, and `Image`/`EndImage` are always emitted in balanced pairs.
 /// On `Autolink`, `safe` matches the HTML renderer's URL policy: always `true` for `Email` and
 /// `Www` (where callers prepend `mailto:` or `http://`), and checked via the safe-scheme
-/// allowlist for `Uri` and `Address`.
+/// allowlist for `Uri` and `Address`. Angle-bracket `Uri` autolinks have character references
+/// decoded without backslash unescaping; bare GFM autolinks are kept verbatim.
 @derive(Copy)
 pub enum Inline {
     Text { text: [u8] }
@@ -59,6 +60,7 @@ priv enum Tok {
     Code { st: u64, en: u64 }
     Html { st: u64, en: u64 }
     AutoUri { st: u64, en: u64 }
+    AutoUriPool { st: u64, en: u64 }
     AutoEmail { st: u64, en: u64 }
     AutoAddr { st: u64, en: u64 }
     AutoWww { st: u64, en: u64 }
@@ -77,6 +79,47 @@ priv fn tok_autolink(span: AutoHit) -> Tok {
         2u64 => .AutoAddr { st: span.st, en },
         _ => .AutoWww { st: span.st, en },
     }
+}
+
+/// Decodes CommonMark §2.5 character references (without backslash unescaping) in `raw` into
+/// `pool`, starting at `first`. Returns `.None` when no valid reference occurs so callers keep
+/// the source span.
+@cold
+priv fn decode_angle_uri(raw: [u8], first: u64, mut pool: Out) -> Option<Span> {
+    let n = raw.len()
+    let start: Option<u64> = .None
+    let seg = 0
+    let amp = first
+    while amp < n {
+        let (next, packed) = entity_lookup(raw, amp)
+        if next != 0 {
+            if start is .None { start = .Some(out_len(pool)) }
+            if amp > seg { out_bytes(mut pool, raw[seg..amp]) }
+            entity_push(mut pool, packed)
+            seg = next
+            amp = std.bytes.find_byte(raw, next, n, '&')
+        } else {
+            amp = std.bytes.find_byte(raw, amp + 1, n, '&')
+        }
+    }
+    let .Some(s0) = start else { return .None }
+    if seg < n { out_bytes(mut pool, raw[seg..n]) }
+    .Some(Span { start: s0, end: out_len(pool) })
+}
+
+/// Builds a token for a `<...>` autolink. Only `Uri` autolinks can contain `;` (so only they
+/// can hold character references); spans without a valid reference stay zero-copy.
+@inline(always)
+priv fn angle_autolink_token(sb: [u8], span: AutoHit, mut pool: Out) -> Tok {
+    let en = auto_end(span)
+    if auto_kind(span) is .Uri {
+        let amp = std.bytes.find_byte(sb, span.st, en, '&')
+        if amp < en && decode_angle_uri(sb[span.st..en], amp - span.st, mut pool) is .Some(sp) {
+            return .AutoUriPool { st: sp.start, en: sp.end }
+        }
+        return .AutoUri { st: span.st, en }
+    }
+    tok_autolink(span)
 }
 
 /// Intrusive linked-list node for opening/closing tags collected on a delimiter run.
@@ -360,7 +403,7 @@ priv fn inl_parse_rest_ex(sb: [u8], from: u64, first_hit: u64, initial: AutoHit,
             let aspan = angle_at(sb, i, sc.flavor)
             if auto_is_some(aspan) {
                 tr_flush(mut tr, mut sc.toks)
-                sc.toks.push(tok_autolink(aspan))
+                sc.toks.push(angle_autolink_token(sb, aspan, mut sc.pool))
                 i = auto_end(aspan) + 1
             } else if raw_inline_end(sb, i, mut raw) is .Some(end) {
                 tr_flush(mut tr, mut sc.toks)
@@ -405,6 +448,10 @@ priv fn parse_inlines_with(mut inl: InlScratch, mut scratch: Out, text: [u8], em
             .Html { st, en } => emit(.Html { text: text[st..en] }),
             .AutoUri { st, en } => {
                 let url = text[st..en]
+                emit(.Autolink { kind: .Uri, text: url, safe: safe_url_bytes(url) })
+            }
+            .AutoUriPool { st, en } => {
+                let url = out_view_range(inl.pool, st, en)
                 emit(.Autolink { kind: .Uri, text: url, safe: safe_url_bytes(url) })
             }
             .AutoEmail { st, en } => emit(.Autolink { kind: .Email, text: text[st..en], safe: true }),

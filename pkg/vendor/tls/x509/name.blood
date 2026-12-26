@@ -554,9 +554,39 @@ priv fn x509_ip_within(name: [u8], base: [u8]) -> bool {
 /// no leading zeros), an IPv6 literal (RFC 4291 §2.2, with or without `[` `]`), or a DNS name,
 /// lowercased, one trailing dot dropped, each label 1 to 63 bytes of letters, digits, `-` and
 /// `_`, 253 bytes at most in all. A host whose last label is all digits is an IPv4 address or
-/// nothing, so `192.0.2` and `192.0.2.07` are refused, not read as names. A U-label must arrive
-/// as its A-label: a byte over 0x7f is refused, and so is a wildcard.
+/// nothing, so `192.0.2` and `192.0.2.07` are refused, not read as names. Other numeric IPv4
+/// spellings, including hex components, are also refused. A U-label must arrive as its A-label:
+/// a byte over 0x7f is refused, and so is a wildcard.
 pub fn ServerName.parse(host: str) -> ServerName fails { BadServerName } { x509_host(host)? }
+
+/// Whether `host` has the shape of IPv4 numbers-and-dots notation: one to four nonempty
+/// components, with at most one trailing dot. Each component is decimal digits or `0x`/`0X`
+/// followed by hex digits, possibly none (some resolvers read bare `0x` as zero). Includes
+/// canonical quads and out-of-range numbers; this classifies ambiguous names, not valid addresses.
+pub fn looks_like_ipv4(host: [u8]) -> bool {
+    if host.len == 0 { return false }
+    let labels: u64 = 0
+    let at: u64 = 0
+    while at < host.len {
+        let dot: u64 = std.bytes.find_byte(host, at, host.len, X509_DOT)
+        if !x509_ipv4_component(host[at..dot]) { return false }
+        labels += 1
+        if labels > 4 { return false }
+        at = if dot < host.len { dot + 1 } else { dot }
+    }
+    true
+}
+
+priv fn x509_ipv4_component(label: [u8]) -> bool {
+    if label.len == 0 { return false }
+    let hex: bool = label.len >= 2 && label[0] == '0' && (label[1] == 'x' || label[1] == 'X')
+    let from: u64 = if hex { 2 } else { 0 }
+    let radix: u8 = if hex { 16 } else { 10 }
+    for i in from..label.len {
+        if std.num.digit_value(label[i]) >= radix { return false }
+    }
+    true
+}
 
 /// `ServerName.parse` over the host's bytes.
 priv fn x509_host(host: [u8]) -> ServerName fails { BadServerName } {
@@ -609,15 +639,7 @@ priv fn x509_host_label_ok(label: [u8]) -> bool {
 
 /// The DNS name `host[0..end]` as `ServerName.Dns` holds it.
 priv fn x509_dns_host(host: [u8], end: u64) -> ServerName fails { BadServerName } {
-    if end == 0 || end > 253 { fail BadServerName {} }
-    let start: u64 = 0
-    for i in 0..end {
-        if host[i] == X509_DOT {
-            if !x509_host_label_ok(host[start..i]) { fail BadServerName {} }
-            start = i + 1
-        }
-    }
-    if !x509_host_label_ok(host[start..end]) { fail BadServerName {} }
+    if end == 0 || end > 253 || x509_host_labels(host[0..end], 0) == 0 { fail BadServerName {} }
     let name: str = ""
     for i in 0..end {
         let c: u8 = host[i]
@@ -629,9 +651,10 @@ priv fn x509_dns_host(host: [u8], end: u64) -> ServerName fails { BadServerName 
 }
 
 /// Counts valid host labels (`x509_host_label_ok`) in `name[from..]`, or returns 0 when any
-/// label is invalid or the final label is all ASCII digits (an IPv4 literal, never a DNS name).
+/// label is invalid, the final label is all ASCII digits, or the whole name looks like IPv4.
+/// A wildcard pattern's suffix (`from == 2`) may itself look numeric.
 priv fn x509_host_labels(name: [u8], from: u64) -> u64 {
-    if from >= name.len { return 0 }
+    if from >= name.len || (from == 0 && looks_like_ipv4(name)) { return 0 }
     let labels: u64 = 0
     let start: u64 = from
     for i in from..name.len {
@@ -655,7 +678,8 @@ priv fn x509_host_labels(name: [u8], from: u64) -> u64 {
 /// label, where it stands for exactly one label, which is not empty: `*.example.test` covers
 /// `x.example.test`, never `example.test` or `x.y.example.test`. A pattern with `*` anywhere else,
 /// with fewer than two labels after `*.` (`*.test`), with an empty label (a trailing dot is one), or whose
-/// wildcard would stand for a label that begins `xn--`, covers nothing.
+/// wildcard would stand for a label that begins `xn--`, covers nothing. A numeric IPv4 spelling
+/// is never a DNS reference, even when it matches a wildcard's suffix.
 pub fn dns_name_matches(pattern: [u8], host: [u8]) -> bool {
     if pattern.len == 0 || pattern.len > 253 || host.len == 0 || host.len > 253 { return false }
     let wild: bool = pattern.len >= 2 && pattern[0] == X509_STAR && pattern[1] == X509_DOT
@@ -666,7 +690,7 @@ pub fn dns_name_matches(pattern: [u8], host: [u8]) -> bool {
     // The wildcard is the host's first label, and the rest of the host the rest of the pattern.
     let dot: u64 = std.bytes.find_byte(host, 0, host.len, X509_DOT)
     if labels < 2 || dot == 0 || dot == host.len { return false }
-    if !x509_host_label_ok(host[0..dot]) { return false }
+    if !x509_host_label_ok(host[0..dot]) || looks_like_ipv4(host) { return false }
     let a_label: str = "xn--"
     if dot >= a_label.len && x509_same_name(host[0..a_label.len], 0, a_label) { return false }
     x509_same_name(host, dot + 1, pattern[2..pattern.len])

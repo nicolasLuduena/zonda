@@ -1011,6 +1011,68 @@ priv fn win_spec_same_order(q: Query, wi_a: u64, wi_b: u64) -> bool {
     true
 }
 
+/// Order-preserving sort entry for up to three non-null integer partition and
+/// order keys. `position` is the row's prior index in `perm`, so every entry is
+/// distinct and `sort_unstable` preserves the prior order of tied rows in `perm` without a
+/// capturing comparator closure or a `prev_pos` lookup.
+@derive(Copy, Eq, Ord)
+priv struct WinSortCache.IntKey {
+    priv first: u64,
+    priv second: u64,
+    priv third: u64,
+    priv position: u32,
+    priv row: u32,
+}
+
+priv const WINDOW_INT_SORT_KEY_LIMIT: u64 = 3
+
+/// Sorts `perm` stably when every partition and order key is `.Int` and
+/// `part_count + order_slice.len() <= WINDOW_INT_SORT_KEY_LIMIT`. Returns
+/// `false` without modifying `perm` or allocating when any key is not `.Int`,
+/// or when the scratch buffer would exceed `MAX_RETAINED` (so callers fall
+/// back to the smaller `prev_pos` sort without tightening `ResourceLimit`).
+@inline(never)
+priv fn sort_window_int_keys(
+    mut perm: Vec<u32>,
+    part_keys: [OwnedVal], part_count: u64,
+    order_keys: [OwnedVal], order_slice: [OrderKey],
+    mut retained: u64,
+) -> bool {
+    let order_count = order_slice.len()
+    if part_count > WINDOW_INT_SORT_KEY_LIMIT || order_count > WINDOW_INT_SORT_KEY_LIMIT - part_count {
+        return false
+    }
+    let count = perm.len()
+    let key_bytes = std.mem.size_of<WinSortCache.IntKey>()
+    if count > MAX_RETAINED / key_bytes { return false }
+    let scratch_bytes = count * key_bytes
+    if (try charge(mut retained, scratch_bytes)) is .Err { return false }
+    defer { retained -= scratch_bytes }
+    for value in part_keys { if !(value is .Int) { return false } }
+    for value in order_keys { if !(value is .Int) { return false } }
+    let entries: Vec<WinSortCache.IntKey> = Vec.with_capacity(count)
+    for position in 0..count {
+        let row = perm[position]
+        let row_index = row.to_u64()
+        let packed: [u64; 3] = [0, 0, 0]
+        for k in 0..part_count {
+            let .Int(value) = part_keys[row_index * part_count + k] else { return false }
+            packed[k] = encode_int_sort_key(value, false)
+        }
+        for k in 0..order_count {
+            let .Int(value) = order_keys[row_index * order_count + k] else { return false }
+            packed[part_count + k] = encode_int_sort_key(value, order_slice[k].desc)
+        }
+        entries.push(WinSortCache.IntKey {
+            first: packed[0], second: packed[1], third: packed[2],
+            position: position.to_u32(), row,
+        })
+    }
+    entries.sort_unstable()
+    for position in 0..count { perm[position] = entries[position].row }
+    true
+}
+
 priv fn eval_one_window(
     q: Query, t: TableRef, win: WinBuf, wi: u64, nw: u64, keep_for_next: bool,
     mut perm: Vec<u32>, mut sc: WinSortCache, mut out: Vec<OwnedVal>, mut retained: u64, mut tmp: std.bytes.Bytes,
@@ -1139,7 +1201,7 @@ priv fn eval_one_window(
                 }
                 check_pos += 1
             }
-            if !already_sorted {
+            if !already_sorted && !sort_window_int_keys(mut perm, pk_v, np, ok_v, ord_slice, mut retained) {
                 charge(mut retained, n * 4)?
                 let prev_pos: Vec<u32> = Vec.filled(n, 0u32)
                 for pos in 0..n { prev_pos[perm[pos].to_u64()] = pos.to_u32() }

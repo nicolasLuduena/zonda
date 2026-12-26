@@ -82,13 +82,13 @@ priv fn eval_mock_width(cfg: MockHostCfg, text: [u8], size_pt: f32, face: u8) ->
 }
 
 priv layer MockMeasureHost(cfg_box: u64): ui.engine.MeasureTextHost {
-    fn measure(handle: u64, text: [u8], size_pt: f32, face: u8) -> f32 {
+    fn measure(handle: u64, text: [u8], size_pt: f32, face: u32) -> f32 {
         let cfg = std.hot.box_take<MockHostCfg>(cfg_box)
         cfg.calls = cfg.calls + 1u64
         cfg.last_handle = handle
-        cfg.last_face = face
+        cfg.last_face = face.to_u8()
         cfg.last_size_pt = size_pt
-        let w = eval_mock_width(cfg, text, size_pt, face)
+        let w = eval_mock_width(cfg, text, size_pt, face.to_u8())
         std.hot.box_put<MockHostCfg>(cfg_box, cfg)
         w
     }
@@ -717,6 +717,11 @@ test "staged dispatch draft reuses warm cache, rejects stale missed draft, and h
         // Dispatch Noop -> stages draft hitting warm cache -> step reuses draft (only +1 draw total).
         ui.dispatch_with(mut w, mut app, .Noop, basic_app_draw, basic_app_on)
         assert w.staged && read_counter(draws) == 3u64
+        // A pointer event can hit test the displayed text before the next step.
+        let before = std.perf.heap_allocs()
+        w.keep_text_widths()
+        assert w.slab.v.measure_text("hello", ui.Font.body()) == 50.0
+        assert std.perf.heap_allocs() == before
         let _ = w.step_host_text_measured_with(app, mut sh, ht, basic_app_draw)
         assert read_counter(draws) == 3u64 && read_cfg(cfg_box).calls == 2u64
 
@@ -1433,5 +1438,26 @@ test "a spring towards a measured width never starts from the first pass's guess
         w.invalidate()
         let _ = w.step_host_text_measured_with(app, mut sh, ht, underline_app_draw)
         assert node_width(w, line) == 50.0 && w.wants_frame_now()
+    }
+}
+
+test "tracking distinguishes pending and warm widths even when the face and text match" {
+    let cfg = std.hot.box_new<MockHostCfg>(MockHostCfg { per_byte: 5.0 })
+    defer std.hot.box_drop<MockHostCfg>(cfg)
+    let c = ui.engine.TextMeasureCache.empty()
+    c.sync_host(ui.engine.HostText { handle: 3u64, fallback_adv: 7.8, fontset_rev: 0u64 })
+    provide { MockMeasureHost(cfg) } {
+        let (normal, _) = c.lookup_or_queue("abcd", 13.0, 1.0, 0u8)
+        let (tight, _) = c.lookup_or_queue("abcd", 13.0, 1.0, 0u8, 1065u32)
+        assert tight < normal
+        let digits = ui.Font { tabular_digits: true }
+        let (first, _) = c.lookup_or_queue("abcd", 13.0, 1.0, 0u8, digits.feature_bits())
+        assert first == normal
+        assert digits.run_style() == digits.measure_key()
+        let wide = ui.Font { size_pt: 16.0, letter_spacing: 2.5 }
+        assert wide.feature_bits() == 384u32
+        assert c.resolve_pending() == 3u64
+        let (_, missed) = c.lookup_or_queue("abcd", 13.0, 1.0, 0u8, 1065u32)
+        assert !missed
     }
 }

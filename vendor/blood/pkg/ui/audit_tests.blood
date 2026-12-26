@@ -402,17 +402,17 @@ priv fn has_layout_rule_at(fs: Vec<ui.LayoutFinding>, want: ui.LayoutRule, node:
     false
 }
 
-test "rect_finite rejects non-finite coordinates and rect_intersect clamps disjoint rects" {
+test "finite_rect rejects non-finite coordinates and rect_intersect clamps disjoint rects" {
     let zero: f32 = 0.0
     let nan: f32 = zero / zero
     let inf: f32 = 1.0 / zero
     let ninf: f32 = -1.0 / zero
-    assert rect_finite(ui.Rect.new(0.0, 0.0, 0.0, 0.0))
-    assert rect_finite(ui.Rect.new(-12.5, 4.0, 100.0, 50.0))
-    assert !rect_finite(ui.Rect.new(nan, 0.0, 10.0, 10.0))
-    assert !rect_finite(ui.Rect.new(0.0, nan, 10.0, 10.0))
-    assert !rect_finite(ui.Rect.new(0.0, 0.0, inf, 10.0))
-    assert !rect_finite(ui.Rect.new(0.0, 0.0, 10.0, ninf))
+    assert ui.engine.finite_rect(ui.Rect.new(0.0, 0.0, 0.0, 0.0))
+    assert ui.engine.finite_rect(ui.Rect.new(-12.5, 4.0, 100.0, 50.0))
+    assert !ui.engine.finite_rect(ui.Rect.new(nan, 0.0, 10.0, 10.0))
+    assert !ui.engine.finite_rect(ui.Rect.new(0.0, nan, 10.0, 10.0))
+    assert !ui.engine.finite_rect(ui.Rect.new(0.0, 0.0, inf, 10.0))
+    assert !ui.engine.finite_rect(ui.Rect.new(0.0, 0.0, 10.0, ninf))
     let a = ui.Rect.new(10.0, 20.0, 40.0, 30.0)
     let b = ui.Rect.new(25.0, 10.0, 50.0, 25.0)
     assert rect_intersect(a, b) == ui.Rect.new(25.0, 20.0, 25.0, 15.0)
@@ -424,7 +424,7 @@ test "rect_finite rejects non-finite coordinates and rect_intersect clamps disjo
     assert rect_intersect(a, far) == ui.Rect.new(80.0, 90.0, 0.0, 0.0)
     let z = ui.Rect.new(10.0, 20.0, 0.0, 0.0)
     assert ll_visible_rect(z, ui.Rect.zero()) == z
-    assert !rect_finite(ll_visible_rect(ui.Rect.new(nan, 1.0, 2.0, 3.0), ui.Rect.zero()))
+    assert !ui.engine.finite_rect(ll_visible_rect(ui.Rect.new(nan, 1.0, 2.0, 3.0), ui.Rect.zero()))
 }
 
 test "ll_inherited_marks propagates disabled and decorative bits down subtrees for lint_layout" {
@@ -505,4 +505,194 @@ test "audit_item_visible treats empty nonzero pane clip as hidden while keeping 
     let out_left: Vec<ui.AuditWarning> = []
     ui.audit_frame_panes(fb, [], [], items.view_of(), p_left.view_of(), [], [], [], [], [], item_pane.view_of(), cfg, mut out_left)
     assert !has_sibling_overlap(out_left)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_audit_zero_alloc(
+    clips: [ui.engine.ClipRect],
+    items: [ui.AuditItem],
+    panes: [ui.AuditPane],
+    owners: [i32],
+    config: ui.AuditConfig,
+) {
+    assert ui.AuditKind.slug(.ClipViolation) == "clip_violation"
+    assert ui.AuditKind.slug(.UnscrolledTopFade) == "unscrolled_top_fade"
+    assert ui.AuditKind.slug(.UnscrolledBottomFade) == "unscrolled_bottom_fade"
+    assert ui.AuditKind.slug(.ZeroSizeDraw) == "zero_size_draw"
+    assert ui.AuditKind.slug(.TextOverflow) == "text_overflow"
+    assert ui.AuditKind.slug(.OffscreenSelection) == "offscreen_selection"
+    assert ui.AuditKind.slug(.SiblingOverlap) == "sibling_overlap"
+    assert ui.AuditKind.slug(.NonFiniteDraw) == "non_finite_draw"
+    assert ui.AuditKind.slug(.DuplicateRef) == "duplicate_ref"
+
+    let raw_rect = std.simd.f32x4.from_array([10.0, 20.0, 30.0, 40.0])
+    let expected_rect = ui.Rect.new(10.0, 20.0, 30.0, 40.0)
+    assert audit_rect4(raw_rect) == expected_rect
+    assert audit_resolve_clip(raw_rect, false, 99, clips) == .Some(expected_rect)
+    assert audit_resolve_clip(raw_rect, true, 0, clips) == .Some(ui.Rect.new(5.0, 10.0, 50.0, 60.0))
+    assert audit_resolve_clip(raw_rect, true, 1, clips) is .None
+
+    let packed_slot = std.simd.f32x4.from_array([std.f32.from_bits(3), 0.0, 0.0, 0.0])
+    let packed_none = std.simd.f32x4.from_array([
+        std.f32.from_bits(ui.engine.NO_CLIP), 0.0, 0.0, 0.0
+    ])
+    assert audit_clip_lane0_u64(packed_slot) == 3
+    assert audit_clip_lane0_u64(packed_none) == ui.engine.NO_CLIP.to_u64()
+
+    let viewport = config.viewport
+    assert audit_clip_is_full(ui.Rect.zero(), viewport)
+    assert audit_clip_is_full(viewport, viewport)
+    assert audit_clip_is_full(ui.Rect.new(0.25, -0.25, 199.5, 200.5), viewport)
+    assert !audit_clip_is_full(ui.Rect.new(10.0, 10.0, 100.0, 100.0), viewport)
+
+    assert !audit_violates(ui.Rect.new(0.0, 0.0, 200.25, 200.0), viewport, 0.5)
+    assert audit_violates(ui.Rect.new(-1.0, 0.0, 10.0, 10.0), viewport, 0.5)
+    assert audit_violates(ui.Rect.new(0.0, 0.0, 201.0, 10.0), viewport, 0.5)
+    assert audit_violates(ui.Rect.new(std.f32.NAN, 0.0, 10.0, 10.0), viewport, 0.5)
+    assert !audit_violates(ui.Rect.new(500.0, 500.0, 10.0, 10.0), ui.Rect.zero(), 0.5)
+
+    assert audit_owner_pane(0, owners, panes.len()) == .Some(0)
+    assert audit_owner_pane(3, owners, panes.len()) is .None
+    assert audit_owner_pane(4, owners, panes.len()) is .None
+    assert audit_owner_pane(99, owners, panes.len()) is .None
+
+    assert audit_span_in_bounds(100, 50, 0)
+    assert audit_span_in_bounds(4, 6, 10)
+    assert !audit_span_in_bounds(4, 7, 10)
+    assert !audit_span_in_bounds(std.u32.MAX, std.u32.MAX, 10)
+    assert audit_span_in_bounds(std.u32.MAX, std.u32.MAX, std.u64.MAX)
+
+    let clear = ui.Color.clear()
+    let white = ui.Color.srgb(255, 255, 255, 1.0)
+    let hidden_quad = ui.engine.quad(
+        expected_rect, viewport, ui.engine.QUAD_RECT, 0, 0.0, 0.0, clear, clear, 0.0, 0.0, 0.0, 1.0
+    )
+    let filled_quad = ui.engine.quad(
+        expected_rect, viewport, ui.engine.QUAD_RECT, 0, 0.0, 0.0, white, clear, 0.0, 0.0, 0.0, 1.0
+    )
+    let rim_quad = ui.engine.quad(
+        expected_rect, viewport, ui.engine.QUAD_RECT, 0, 0.0, 1.0, clear, white, 0.0, 0.0, 0.0, 1.0
+    )
+    let zero_f32: f32 = 0.0
+    let half_f32: f32 = 0.5
+    let frost_border = std.simd.f16x4.from_array([
+        zero_f32.to_f16(), zero_f32.to_f16(), zero_f32.to_f16(), half_f32.to_f16()
+    ])
+    let frosted_quad = ui.engine.QuadInst {
+        flags: ui.engine.QUAD_FROST, border: frost_border, ..hidden_quad
+    }
+    let unfrosted_quad = ui.engine.QuadInst { border: frost_border, ..hidden_quad }
+    let shadow_quad = ui.engine.quad(
+        expected_rect, viewport, ui.engine.QUAD_RECT, 0, 0.0, 0.0, clear, clear, 10.0, 2.0, 0.5, 1.0
+    )
+    let glass_shadow = ui.engine.QuadInst { kind: ui.engine.QUAD_GLASS, ..shadow_quad }
+    let vibrancy_quad = ui.engine.QuadInst { kind: ui.engine.QUAD_VIBRANCY, ..filled_quad }
+    let material_quad = ui.engine.QuadInst {
+        kind: ui.engine.QUAD_MATERIAL_BASE + 1, ..hidden_quad
+    }
+    let invalid_material = ui.engine.QuadInst {
+        kind: ui.engine.QUAD_MATERIAL_BASE + ui.engine.MAX_MATERIALS + 1, ..hidden_quad
+    }
+    assert !audit_quad_visible(hidden_quad)
+    assert audit_quad_visible(filled_quad)
+    assert audit_quad_visible(rim_quad)
+    assert audit_quad_visible(frosted_quad)
+    assert !audit_quad_visible(unfrosted_quad)
+    assert audit_quad_visible(shadow_quad)
+    assert !audit_quad_visible(glass_shadow)
+    assert !audit_quad_visible(vibrancy_quad)
+    assert audit_quad_visible(material_quad)
+    assert !audit_quad_visible(invalid_material)
+
+    let valid_stroke = ui.engine.stroke_inst(
+        0.0, 0.0, 5.0, 0.0, 10.0, 0.0,
+        1.0, 10.0, 0.0, 1.0, 0.0, 0.0,
+        255, ui.engine.STROKE_LINE, ui.CAP_ROUND, white, 1.0, ui.engine.NO_CLIP,
+    )
+    let bad_control = ui.engine.StrokeInst {
+        ctrl: std.simd.f32x4.from_array([std.f32.NAN, 0.0, 5.0, 0.0]), ..valid_stroke
+    }
+    let bad_end = ui.engine.StrokeInst {
+        end_w: std.simd.f32x4.from_array([10.0, 0.0, std.f32.INFINITY, 10.0]), ..valid_stroke
+    }
+    let bad_arc = ui.engine.stroke_inst(
+        0.0, 0.0, 5.0, 0.0, 10.0, 0.0,
+        1.0, 10.0, std.f32.NAN, 1.0, 0.0, 0.0,
+        255, ui.engine.STROKE_LINE, 0, white, 1.0, ui.engine.NO_CLIP,
+    )
+    let bad_ink = ui.engine.stroke_inst(
+        0.0, 0.0, 5.0, 0.0, 10.0, 0.0,
+        1.0, 10.0, 0.0, 1.0, 0.0, 0.0,
+        255, ui.engine.STROKE_LINE, 0,
+        ui.Color { r: std.f32.INFINITY, g: 0.0, b: 0.0, a: 1.0 }, 1.0, ui.engine.NO_CLIP,
+    )
+    assert audit_stroke_finite(valid_stroke)
+    assert !audit_stroke_finite(bad_control)
+    assert !audit_stroke_finite(bad_end)
+    assert !audit_stroke_finite(bad_arc)
+    assert !audit_stroke_finite(bad_ink)
+
+    assert audit_is_ancestor(items, "card", "card")
+    assert audit_is_ancestor(items, "card", "card:body")
+    assert !audit_is_ancestor(items, "card:button", "card:body")
+    assert !audit_is_ancestor(items, "card", "loop:first")
+    assert !audit_is_ancestor(items, "", "card")
+    assert !audit_is_ancestor(items, "card", "")
+    assert !audit_is_ancestor(items, "missing", "unknown")
+
+    assert audit_selection_limit(items[0], 0, panes, owners, config) == panes[0].crisp
+    assert audit_selection_limit(items[1], 1, panes, owners, config) == panes[1].clip
+    assert audit_selection_limit(items[2], 2, panes, owners, config) == viewport
+    assert audit_selection_limit(items[3], 3, panes, owners, config) == viewport
+    assert audit_selection_limit(items[4], 0, panes, owners, config) == viewport
+
+    assert audit_item_visible(items[0], 0, panes, owners) == ui.Rect.new(10.0, 20.0, 40.0, 30.0)
+    assert audit_item_visible(items[2], 2, panes, owners) == ui.Rect.zero()
+    assert audit_item_visible(items[3], 3, panes, owners) == items[3].rect
+    assert audit_item_visible(items[4], 0, panes, owners) == items[4].rect
+    assert audit_item_visible(items[0], 5, panes, owners) == items[0].rect
+}
+
+test "audit helpers perform zero heap allocations" {
+    let clips: [ui.engine.ClipRect; 1] = [
+        ui.engine.clip_rect(ui.Rect.new(5.0, 10.0, 50.0, 60.0)),
+    ]
+    let items: Vec<ui.AuditItem> = [
+        ui.AuditItem { ref_id: "card", rect: ui.Rect.new(10.0, 20.0, 80.0, 30.0), selected: true },
+        ui.AuditItem {
+            ref_id: "card:body"
+            parent_ref: "card"
+            rect: ui.Rect.new(12.0, 22.0, 70.0, 26.0)
+            interactive: false
+        },
+        ui.AuditItem {
+            ref_id: "card:button"
+            parent_ref: "card:body"
+            rect: ui.Rect.new(15.0, 25.0, 40.0, 20.0)
+        },
+        ui.AuditItem {
+            ref_id: "loop:first"
+            parent_ref: "loop:second"
+            rect: ui.Rect.new(10.0, 60.0, 20.0, 20.0)
+        },
+        ui.AuditItem {
+            ref_id: "loop:second"
+            parent_ref: "loop:first"
+            rect: ui.Rect.new(40.0, 60.0, 20.0, 20.0)
+            layer: 1
+        },
+    ]
+    let panes: [ui.AuditPane; 4] = [
+        ui.AuditPane {
+            id: 1
+            clip: ui.Rect.new(0.0, 0.0, 50.0, 100.0)
+            crisp: ui.Rect.new(0.0, 8.0, 50.0, 84.0)
+        },
+        ui.AuditPane { id: 2, clip: ui.Rect.new(0.0, 0.0, 120.0, 120.0) },
+        ui.AuditPane { id: 3, clip: ui.engine.empty_clip() },
+        ui.AuditPane { id: 4, clip: ui.Rect.zero() },
+    ]
+    let owners: [i32; 6] = [0, 1, 2, ui.NO_AUDIT_PANE, 9, 3]
+    let config = ui.AuditConfig { viewport: ui.Rect.new(0.0, 0.0, 200.0, 200.0) }
+    exercise_audit_zero_alloc(clips, items.view_of(), panes, owners, config)
 }

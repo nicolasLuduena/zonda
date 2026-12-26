@@ -47,6 +47,7 @@ priv fn writer_catalog_with_key(p: Pager, rows: [Vec<OwnedVal>], hash_key: std.c
         rules[i].required = move required
         rules[i].strict = move strict
         rules[i].checks = ss_check_exprs(table, checks.view_of(), mut retained)?
+        rules[i].defaults = ss_default_exprs(table, .DeferUnsupported, mut retained)?
         tables.push(move table)
     }
     let schema = Schema { tables, indexes, views: [], fts, hash_key }
@@ -391,12 +392,6 @@ priv enum KpKey {
 
 @inline(always)
 @overflow(wrap)
-priv fn kp_int_width(s: u64) -> u64 {
-    (0x0088_6432_10u64 >> (s << 2u64)) & 0xfu64
-}
-
-@inline(always)
-@overflow(wrap)
 priv fn kp_text_key(rk: [u8]) -> KpTextKey {
     let rlen = rk.len()
     let is_4_7 = rlen >= 4u64 && rlen < 8u64
@@ -526,7 +521,7 @@ priv fn kp_slot_search(bytes: [u8], pg: KpPage, key: KpKey,
                 let s0 = (w >> 16u32) & 0xffu32
                 let s1 = (w >> 24u32).to_u8()
                 if s0 > 9u32 || ((0x37eu32 >> s0) & 1u32) == 0u32 || s1 == 10u8 || s1 == 11u8 { break }
-                let w0 = kp_int_width(s0.to_u64())
+                let w0 = serial_width_1b(s0.to_u8())
                 if 3u64 + w0 + fast_serial_len(s1) != total || total > u - (off + 1u64) { break }
                 let li = page_int_inline(bytes, off + 4u64, s0.to_u8(), w0)
                 let is_eq = li == ri
@@ -573,7 +568,7 @@ priv fn kp_slot_search(bytes: [u8], pg: KpPage, key: KpKey,
             }
             .Int1(ri) => {
                 if !kp_is_int(s0) { break }
-                let w0 = kp_int_width(s0)
+                let w0 = serial_width_1b(s0.to_u8())
                 if w0 > rem || !kp_tail_fast(bytes, body, hlen, hlen + w0, total) { break }
                 let li = page_int_inline(bytes, voff, s0.to_u8(), w0)
                 is_eq = li == ri
@@ -582,7 +577,7 @@ priv fn kp_slot_search(bytes: [u8], pg: KpPage, key: KpKey,
             .TextInt2(_, ri1) => {
                 let s1 = bytes[body + 2u64].to_u64()
                 if !kp_is_int(s1) { break }
-                let w1 = kp_int_width(s1)
+                let w1 = serial_width_1b(s1.to_u8())
                 let w0 = if (tk.is_4_7 || tk.is_8_16) && s0 == tk.r_st { tk.rlen } else {
                     if s0 >= 0x80u64 || !kp_is_text(s0) { break }
                     (s0 - 13u64) >> 1u64
@@ -600,8 +595,8 @@ priv fn kp_slot_search(bytes: [u8], pg: KpPage, key: KpKey,
             .IntInt2(ri0, ri1) => {
                 let s1 = bytes[body + 2u64].to_u64()
                 if !kp_is_int(s0) || !kp_is_int(s1) { break }
-                let w0 = kp_int_width(s0)
-                let w1 = kp_int_width(s1)
+                let w0 = serial_width_1b(s0.to_u8())
+                let w1 = serial_width_1b(s1.to_u8())
                 if w0 + w1 > rem || !kp_tail_ok2(bytes, body, hlen, w0 + w1, total) { break }
                 let li0 = page_int_inline(bytes, voff, s0.to_u8(), w0)
                 if li0 != ri0 {
@@ -686,6 +681,16 @@ priv fn kp_cmp_term(left: [u8], lt: u64, lo: u64, right: [u8], rt: u64, ro: u64,
     if lt != 0 && lt <= 9 && lt != 7 && rt != 0 && rt <= 9 && rt != 7 {
         let li = page_int(left, lo, lt.to_u8())
         return if li < ri { KP_LESS } else if li > ri { KP_GREATER } else { KP_EQ }
+    }
+    if lt == 7 && rt == 7 {
+        let lf = std.f64.from_bits(std.bytes.load_u64_be(left, lo))
+        let rf = std.f64.from_bits(std.bytes.load_u64_be(right, ro))
+        let lnan = std.f64.is_nan(lf)
+        let rnan = std.f64.is_nan(rf)
+        if lnan || rnan {
+            return if lnan && rnan { KP_EQ } else if lnan { KP_LESS } else { KP_GREATER }
+        }
+        return if lf < rf { KP_LESS } else if lf > rf { KP_GREATER } else { KP_EQ }
     }
     if lt == 0 && rt == 0 { return KP_EQ }
     if lt >= 12 && rt >= 12 && ((lt & 1) == 0) && ((rt & 1) == 0) {
@@ -872,8 +877,8 @@ priv fn compare_record(spec: TreeSpec, left: [u8], right: [u8], terms: u32, mut 
     compare_split(spec, left, right, terms, mut tmp.left, mut tmp.right)?
 }
 
-/// Scalar fast path for 1-term or 2-term sequential `compare_split` with 1-byte headers,
-/// avoiding `KeyProbe` stack-array initialization on one-shot comparisons.
+/// Scalar fast path for sequential `compare_split` (1..=KP_MAX_TERMS) with 1-byte headers
+/// and 1-byte serials, avoiding `KeyProbe` stack-array initialization on one-shot comparisons.
 @inline
 priv fn kp_compare_fast(spec: TreeSpec, left: [u8], right: [u8], terms: u32) -> i8 {
     let ln = left.len
@@ -922,13 +927,44 @@ priv fn kp_compare_fast(spec: TreeSpec, left: [u8], right: [u8], terms: u32) -> 
         let c1 = kp_cmp_term(left, ls1, lo1, right, rs1, ro1, ri1, kp_coll_tag(t1.coll))
         return if (t1.direction is .Desc) && c1 != KP_FALLBACK { -c1 } else { c1 }
     }
+    let lim = terms.to_u64()
+    if lim >= 3 && lim <= KP_MAX_TERMS {
+        if spec.slots.len() < lim || lh < 1 + lim || rh < 1 + lim { return KP_FALLBACK }
+        let lo = lh
+        let ro = rh
+        for i in 0..lim {
+            let term = spec.order[i]
+            if term.field.to_u64() != i { return KP_FALLBACK }
+            let ls = left[1 + i].to_u64()
+            let rs = right[1 + i].to_u64()
+            if ls >= 0x80 || rs >= 0x80 { return KP_FALLBACK }
+            let lw = kp_serial_width(ls)
+            let rw = kp_serial_width(rs)
+            if lw > ln - lo || rw > rn - ro { return KP_FALLBACK }
+            let ri = if kp_is_int(rs) { page_int(right, ro, rs.to_u8()) } else { 0i64 }
+            let c = kp_cmp_term(left, ls, lo, right, rs, ro, ri, kp_coll_tag(term.coll))
+            if c == KP_FALLBACK { return KP_FALLBACK }
+            lo += lw
+            ro += rw
+            if c != KP_EQ {
+                if !kp_tail_short(left, 0, lh, 2 + i, lo, ln) || !kp_tail_short(right, 0, rh, 2 + i, ro, rn) {
+                    return KP_FALLBACK
+                }
+                return if term.direction is .Desc { -c } else { c }
+            }
+        }
+        if !kp_tail_short(left, 0, lh, 1 + lim, lo, ln) || !kp_tail_short(right, 0, rh, 1 + lim, ro, rn) {
+            return KP_FALLBACK
+        }
+        return KP_EQ
+    }
     KP_FALLBACK
 }
 
 /// compare_record over split header scratch, so a caller can compare
 /// against bytes it holds in another field of the same work area.
 priv fn compare_split(spec: TreeSpec, left: [u8], right: [u8], terms: u32, mut lrec: Rec, mut rrec: Rec) -> Ordering fails { Error } {
-    if terms == 1 || terms == 2 {
+    if terms >= 1 && terms <= KP_MAX_TERMS.to_u32() {
         let fast = kp_compare_fast(spec, left, right, terms)
         if fast != KP_FALLBACK { return kp_i8_ord(fast) }
     }

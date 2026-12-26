@@ -348,3 +348,395 @@ test "scrolling in previously culled bindings uses the new visible slots with no
     assert width(sh.core.fb, 0) == 5.0 && width(sh.core.fb, 5) == 10.0
     assert std.perf.heap_allocs() == before
 }
+
+test "FrameBuffers.is_live_valid tracks empty, encoded, and retired binding tables" {
+    let empty = ui.engine.FrameBuffers.empty()
+    assert !empty.is_live_valid()
+
+    let scene = ui.Scene.open<u64>(16, 300.0, 40.0)
+    scene.prefer(.Instant)
+    let window = ui.Window.headless(.Dark)
+    let _ = scene.step_with(Model {}, mut window, ui.OutlineText {}, model_draw)
+    assert window.core.fb.is_live_valid()
+
+    window.core.fb.retire_live()
+    assert !window.core.fb.is_live_valid()
+}
+
+namespace ui.engine
+
+priv const LIVE_PROBE_WIDTH: f32 = 300.0
+priv const LIVE_PROBE_HEIGHT: f32 = 40.0
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_live_box_zero_alloc(
+    mut builder: ui.View<u64>,
+    mut decl: Decl,
+    mut shown: Shown,
+    mut frame: FrameBuffers,
+) {
+    assert live_group(.Row(.Start))
+    assert live_group(.Col(.Center))
+    assert live_group(.Stack)
+    assert !live_group(.Grid { at: 0, cols: 2 })
+    assert !live_group(.Scroll)
+    assert !live_group(.List(0))
+    assert !live_group(.Text)
+    assert !live_group(.Button)
+    assert !live_group(.Spacer)
+    assert !live_group(.Icon)
+    assert !live_group(.Surface(0))
+
+    // View.paint_group: closed view, open Row/Col/Stack, non-live Scroll, and after a closed child.
+    builder.begin()
+    assert builder.paint_group() is .None
+    builder.row("root", ui.Box {}) { mut row_view =>
+        assert row_view.paint_group() == .Some(0)
+        row_view.col("column", ui.Box {}) { mut column_view =>
+            assert column_view.paint_group() == .Some(1)
+            column_view.stack("layer", ui.Box {}) { mut stack_view =>
+                assert stack_view.paint_group() == .Some(2)
+                stack_view.scroll("pane", ui.Box {}) { mut scroll_view =>
+                    assert scroll_view.paint_group() is .None
+                }
+                assert stack_view.paint_group() is .None
+            }
+            assert column_view.paint_group() is .None
+        }
+        assert row_view.paint_group() is .None
+    }
+    assert builder.paint_group() is .None
+    builder.finish_build()
+
+    let tinted = ui.Color { r: 1.0, g: 0.0, b: 0.5, a: 0.5 }
+    let solid = ui.Color { r: 0.25, g: 0.5, b: 1.0, a: 1.0 }
+
+    // live_bindings_ok: valid set, then each rejection guard in isolation.
+    assert decl.live_boxes.len() == 2
+    assert live_bindings_ok(decl, shown)
+    decl.live_boxes[1].node = 2
+    assert !live_bindings_ok(decl, shown)
+    decl.live_boxes[1].node = 4
+    assert !live_bindings_ok(decl, shown)
+    decl.live_boxes[1].node = 3
+
+    let saved_last_id = shown.id[3]
+    shown.id.truncate(3)
+    assert !live_bindings_ok(decl, shown)
+    shown.id.push(saved_last_id)
+
+    let saved_exiting = shown.exiting_from
+    shown.exiting_from = 3
+    assert !live_bindings_ok(decl, shown)
+    shown.exiting_from = saved_exiting
+
+    shown.id[3] = ui.key("other")
+    assert !live_bindings_ok(decl, shown)
+    shown.id[3] = saved_last_id
+
+    let saved_kind = shown.kind[3]
+    shown.kind[3] = .Stack
+    assert !live_bindings_ok(decl, shown)
+    decl.kind[3] = .Scroll
+    shown.kind[3] = .Scroll
+    assert !live_bindings_ok(decl, shown)
+    decl.kind[3] = saved_kind
+    shown.kind[3] = saved_kind
+
+    shown.style[3].vibrancy = true
+    assert !live_bindings_ok(decl, shown)
+    shown.style[3].vibrancy = false
+
+    shown.style[3].gradient = .Some(ui.Gradient { from: tinted, to: solid })
+    assert !live_bindings_ok(decl, shown)
+    shown.style[3].gradient = .None
+
+    shown.style[3].glass = .Pill
+    assert !live_bindings_ok(decl, shown)
+    shown.style[3].glass = .Flat
+
+    shown.style[3].frost = 0.25
+    assert !live_bindings_ok(decl, shown)
+    shown.style[3].frost = 0.0
+
+    let saved_presented = shown.presented[3]
+    shown.presented[3] = ui.Rect.new(0.0, 0.0, 10.0, -1.0)
+    assert !live_bindings_ok(decl, shown)
+    // A finite 150k capsule passes paint bounds, but its 75k radius exceeds PAINT_HALF_MAX.
+    shown.presented[3] = ui.Rect.new(0.0, 0.0, 150_000.0, 150_000.0)
+    assert !live_bindings_ok(decl, shown)
+    shown.presented[3] = saved_presented
+
+    let saved_clip = shown.clip[3]
+    shown.clip[3] = ui.Rect.new(std.f32.NAN, 0.0, 10.0, 10.0)
+    assert !live_bindings_ok(decl, shown)
+    shown.clip[3] = saved_clip
+
+    let saved_alpha = shown.alpha[3]
+    shown.alpha[3] = -0.1
+    assert !live_bindings_ok(decl, shown)
+    shown.alpha[3] = 1.5
+    assert !live_bindings_ok(decl, shown)
+    shown.alpha[3] = std.f32.NAN
+    assert !live_bindings_ok(decl, shown)
+    shown.alpha[3] = saved_alpha
+    assert live_bindings_ok(decl, shown)
+
+    let first_binding = decl.live_boxes[0]
+    let second_binding = decl.live_boxes[1]
+    decl.live_boxes.clear()
+    // An empty binding list is valid without inspecting any rows.
+    assert live_bindings_ok(decl, shown)
+
+    // same_instance checks QUAD_RECT and every field of QuadInst.
+    let base_quad = frame.quads[2]
+    let glass_quad = QuadInst { kind: QUAD_GLASS, ..base_quad }
+    let changed_lanes = std.simd.f32x4.splat(99.0)
+    let changed_half_lanes = half4(9.0, 0.0, 0.0, 0.0)
+    assert same_instance(base_quad, base_quad)
+    assert !same_instance(glass_quad, glass_quad)
+    assert !same_instance(base_quad, glass_quad)
+    let flagged_quad = QuadInst { flags: base_quad.flags ^ QUAD_OVERLAY, ..base_quad }
+    assert !same_instance(base_quad, flagged_quad)
+    assert !same_instance(base_quad, QuadInst { rect: changed_lanes, ..base_quad })
+    assert !same_instance(base_quad, QuadInst { clip: changed_lanes, ..base_quad })
+    assert !same_instance(base_quad, QuadInst { radii: changed_half_lanes, ..base_quad })
+    assert !same_instance(base_quad, QuadInst { border: changed_half_lanes, ..base_quad })
+    assert !same_instance(base_quad, QuadInst { fill: changed_half_lanes, ..base_quad })
+    assert !same_instance(base_quad, QuadInst { second_ink: changed_half_lanes, ..base_quad })
+    assert !same_instance(base_quad, QuadInst { shadow: changed_half_lanes, ..base_quad })
+
+    // fits_axis covers negative/NaN rejection and both subtraction-order branches.
+    assert !fits_axis(-1.0, 5.0, 10.0)
+    assert !fits_axis(1.0, -1.0, 10.0)
+    assert !fits_axis(std.f32.NAN, 1.0, 10.0)
+    assert !fits_axis(1.0, std.f32.NAN, 10.0)
+    assert fits_axis(60.0, 40.0, 100.0)
+    assert !fits_axis(100.0, 0.000001, 100.0)
+    assert fits_axis(20.0, 80.0, 100.0)
+    assert !fits_axis(0.000001, 100.0, 100.0)
+
+    // accepts_live covers full rect, bad color, x/y overhang, and offset overflow to infinity.
+    let fill_target = frame.live_targets[0]
+    let mask_target = frame.live_targets[1]
+    assert accepts_live(fill_target, ui.LiveBox { fill: tinted })
+    assert !accepts_live(
+        mask_target, ui.LiveBox { fill: ui.Color { r: 70_000.0, g: 0.0, b: 0.0, a: 1.0 } },
+    )
+    let tinted_sample = ui.LiveBox { fill: tinted, rect: .Some(ui.Rect.new(6.0, 4.0, 16.0, 30.0)) }
+    assert accepts_live(fill_target, tinted_sample)
+    assert !accepts_live(
+        fill_target,
+        ui.LiveBox { fill: tinted, rect: .Some(ui.Rect.new(90.0, 0.0, 11.0, 10.0)) },
+    )
+    assert !accepts_live(
+        fill_target,
+        ui.LiveBox { fill: tinted, rect: .Some(ui.Rect.new(0.0, 30.0, 10.0, 11.0)) },
+    )
+    let huge_target = LiveTarget { at: ui.Rect.new(3.0e38, 0.0, 3.0e38, 10.0), ..mask_target }
+    assert !accepts_live(
+        huge_target,
+        ui.LiveBox { fill: solid, rect: .Some(ui.Rect.new(1.0e38, 0.0, 1.0e38, 5.0)) },
+    )
+
+    // live_quad keeps non-capsule radii, recomputes capsule radii, and hides zero-extent boxes.
+    let rounded_fill = LiveTarget {
+        expected: QuadInst { radii: half4(2.0, 3.0, 4.0, 5.0), ..fill_target.expected }
+        ..fill_target
+    }
+    let patched = live_quad(rounded_fill, tinted_sample)
+    let patched_rect = std.simd.f32x4.to_array(patched.rect)
+    assert patched_rect[0] == 86.0
+    assert patched_rect[1] == 4.0
+    assert patched_rect[2] == 16.0
+    assert patched_rect[3] == 30.0
+    let patched_clip = std.simd.f32x4.to_array(patched.clip)
+    assert patched_clip[0] == 0.0
+    assert patched_clip[1] == 0.0
+    assert patched_clip[2] == LIVE_PROBE_WIDTH
+    assert patched_clip[3] == LIVE_PROBE_HEIGHT
+    let patched_fill = std.simd.f16x4.to_array(patched.fill)
+    assert patched_fill[0].to_f32() == 0.25
+    assert patched_fill[1].to_f32() == 0.0
+    assert patched_fill[2].to_f32() == 0.125
+    assert patched_fill[3].to_f32() == 0.25
+    let patched_radii = std.simd.f16x4.to_array(patched.radii)
+    assert patched_radii[0].to_f32() == 2.0
+    assert patched_radii[1].to_f32() == 3.0
+    assert patched_radii[2].to_f32() == 4.0
+    assert patched_radii[3].to_f32() == 5.0
+    assert patched.flags == fill_target.flags
+
+    let clip_slot: u32 = 7
+    let indexed_flags = QUAD_CLIP_INDEX | QUAD_OVERLAY | (clip_slot << 16)
+    let indexed_target = LiveTarget { flags: indexed_flags, ..mask_target }
+    let shrunk = live_quad(
+        indexed_target,
+        ui.LiveBox { fill: solid, rect: .Some(ui.Rect.new(4.0, 2.0, 8.0, 12.0)) },
+    )
+    let shrunk_rect = std.simd.f32x4.to_array(shrunk.rect)
+    assert shrunk_rect[0] == 184.0
+    assert shrunk_rect[1] == 2.0
+    assert shrunk_rect[2] == 8.0
+    assert shrunk_rect[3] == 12.0
+    let shrunk_clip = std.simd.f32x4.to_array(shrunk.clip)
+    assert shrunk_clip[0] == 0.0
+    assert shrunk_clip[1] == 0.0
+    assert shrunk_clip[2] == LIVE_PROBE_WIDTH
+    assert shrunk_clip[3] == LIVE_PROBE_HEIGHT
+    let shrunk_fill = std.simd.f16x4.to_array(shrunk.fill)
+    assert shrunk_fill[0].to_f32() == 0.25
+    assert shrunk_fill[1].to_f32() == 0.5
+    assert shrunk_fill[2].to_f32() == 1.0
+    assert shrunk_fill[3].to_f32() == 1.0
+    let shrunk_radii = std.simd.f16x4.to_array(shrunk.radii)
+    assert shrunk_radii[0].to_f32() == 4.0
+    assert shrunk_radii[1].to_f32() == 4.0
+    assert shrunk_radii[2].to_f32() == 4.0
+    assert shrunk_radii[3].to_f32() == 4.0
+    assert shrunk.flags == indexed_flags
+
+    let hidden_width = live_quad(
+        indexed_target,
+        ui.LiveBox { fill: solid, rect: .Some(ui.Rect.new(4.0, 2.0, 0.0, 12.0)) },
+    )
+    let hidden_width_rect = std.simd.f32x4.to_array(hidden_width.rect)
+    assert hidden_width_rect[0] == 184.0
+    assert hidden_width_rect[1] == 2.0
+    assert hidden_width_rect[2] == 0.0
+    assert hidden_width_rect[3] == 12.0
+    let hidden_width_clip = std.simd.f32x4.to_array(hidden_width.clip)
+    assert hidden_width_clip[0] == -1.0
+    assert hidden_width_clip[1] == -1.0
+    assert hidden_width_clip[2] == 0.0
+    assert hidden_width_clip[3] == 0.0
+    let hidden_width_radii = std.simd.f16x4.to_array(hidden_width.radii)
+    assert hidden_width_radii[0].to_f32() == 0.0
+    assert hidden_width_radii[1].to_f32() == 0.0
+    assert hidden_width_radii[2].to_f32() == 0.0
+    assert hidden_width_radii[3].to_f32() == 0.0
+    assert hidden_width.flags == QUAD_OVERLAY
+
+    let hidden_height = live_quad(
+        indexed_target,
+        ui.LiveBox { fill: solid, rect: .Some(ui.Rect.new(4.0, 2.0, 8.0, 0.0)) },
+    )
+    let hidden_height_clip = std.simd.f32x4.to_array(hidden_height.clip)
+    assert hidden_height_clip[0] == -1.0
+    assert hidden_height_clip[1] == -1.0
+    assert hidden_height_clip[2] == 0.0
+    assert hidden_height_clip[3] == 0.0
+    assert hidden_height.flags == QUAD_OVERLAY
+
+    let restored = live_quad(indexed_target, ui.LiveBox { fill: solid })
+    let restored_rect = std.simd.f32x4.to_array(restored.rect)
+    assert restored_rect[0] == 180.0
+    assert restored_rect[1] == 0.0
+    assert restored_rect[2] == 100.0
+    assert restored_rect[3] == 40.0
+    let restored_clip = std.simd.f32x4.to_array(restored.clip)
+    assert restored_clip[0] == 0.0
+    assert restored_clip[1] == 0.0
+    assert restored_clip[2] == LIVE_PROBE_WIDTH
+    assert restored_clip[3] == LIVE_PROBE_HEIGHT
+    let restored_radii = std.simd.f16x4.to_array(restored.radii)
+    assert restored_radii[0].to_f32() == 20.0
+    assert restored_radii[1].to_f32() == 20.0
+    assert restored_radii[2].to_f32() == 20.0
+    assert restored_radii[3].to_f32() == 20.0
+    assert restored.flags == indexed_flags
+
+    // apply_live: valid update, retryable short/bad batches, and stale-instance retirement.
+    assert frame.apply_live([ui.live_box_tests.sample(16.0), ui.live_box_tests.sample(8.0)])
+    assert ui.live_box_tests.width(frame, 1) == 16.0
+    assert ui.live_box_tests.width(frame, 2) == 8.0
+    assert ui.live_box_tests.channel(frame, 1, 0) == 0.125
+    assert ui.live_box_tests.channel(frame, 1, 1) == 0.25
+    assert ui.live_box_tests.channel(frame, 1, 2) == 0.5
+    assert ui.live_box_tests.channel(frame, 1, 3) == 0.5
+    assert ui.live_box_tests.channel(frame, 2, 0) == 0.25
+    assert ui.live_box_tests.channel(frame, 2, 1) == 0.5
+    assert ui.live_box_tests.channel(frame, 2, 2) == 1.0
+    assert ui.live_box_tests.channel(frame, 2, 3) == 1.0
+    assert same_instance(frame.quads[1], frame.live_targets[0].expected)
+    assert same_instance(frame.quads[2], frame.live_targets[1].expected)
+
+    assert !frame.apply_live([ui.live_box_tests.sample(12.0)])
+    assert frame.live_valid
+    assert ui.live_box_tests.width(frame, 1) == 16.0
+    assert !frame.apply_live([ui.live_box_tests.sample(12.0), ui.live_box_tests.sample(120.0)])
+    assert frame.live_valid
+    assert ui.live_box_tests.width(frame, 1) == 16.0
+
+    let saved_quad = frame.quads[2]
+    frame.quads[2].flags = saved_quad.flags ^ QUAD_OVERLAY
+    assert !frame.apply_live([ui.live_box_tests.sample(-1.0), ui.live_box_tests.sample(8.0)])
+    assert !frame.live_valid
+    assert frame.live_targets.is_empty()
+    assert ui.live_box_tests.width(frame, 1) == 16.0
+    assert !frame.apply_live([])
+
+    // record_live captures the trailing quad for plain, Capsule, and Circle styles.
+    frame.quads.truncate(2)
+    record_live(mut frame, first_binding, shown)
+    assert frame.live_targets.len() == 1
+    let recorded_fill = frame.live_targets[0]
+    assert recorded_fill.slot == 0
+    assert recorded_fill.quad == 1
+    assert recorded_fill.at == shown.presented[2]
+    assert recorded_fill.alpha == shown.alpha[2]
+    assert recorded_fill.clip == shown.clip[2]
+    assert recorded_fill.flags == frame.quads[1].flags
+    assert !recorded_fill.capsule
+    assert same_instance(recorded_fill.expected, frame.quads[1])
+
+    frame.quads.push(saved_quad)
+    record_live(mut frame, second_binding, shown)
+    assert frame.live_targets.len() == 2
+    let recorded_mask = frame.live_targets[1]
+    assert recorded_mask.slot == 1
+    assert recorded_mask.quad == 2
+    assert recorded_mask.at == shown.presented[3]
+    assert recorded_mask.alpha == shown.alpha[3]
+    assert recorded_mask.clip == shown.clip[3]
+    assert recorded_mask.flags == saved_quad.flags
+    assert recorded_mask.capsule
+    assert same_instance(recorded_mask.expected, saved_quad)
+
+    // Missing quad index (q >= quads.len()) retires the table.
+    frame.live_valid = true
+    frame.quads.truncate(2)
+    assert !frame.apply_live([ui.live_box_tests.sample(4.0), ui.live_box_tests.sample(4.0)])
+    assert !frame.live_valid
+    assert frame.live_targets.is_empty()
+
+    // A valid empty binding table accepts an empty batch without modifying quads.
+    frame.live_valid = true
+    assert frame.apply_live([])
+    assert frame.live_valid
+    assert frame.live_targets.is_empty()
+    assert frame.quads.len() == 2
+
+    // Dirty both live_valid and live_targets (with a Circle target) before calling retire_live.
+    frame.quads.push(saved_quad)
+    shown.style[3].corners = .Circle
+    record_live(mut frame, second_binding, shown)
+    assert frame.live_targets.len() == 1
+    assert frame.live_targets[0].capsule
+    frame.retire_live()
+    assert !frame.live_valid
+    assert frame.live_targets.is_empty()
+}
+
+test "live box operations perform zero heap allocations" {
+    let scene = ui.Scene.open<u64>(16, LIVE_PROBE_WIDTH, LIVE_PROBE_HEIGHT)
+    scene.prefer(.Instant)
+    let window = ui.Window.headless(.Dark)
+    let _ = scene.step_with(
+        ui.live_box_tests.Model {}, mut window, ui.OutlineText {}, ui.live_box_tests.model_draw,
+    )
+    let builder = ui.View.new<u64>(8, LIVE_PROBE_WIDTH, LIVE_PROBE_HEIGHT)
+    exercise_live_box_zero_alloc(
+        mut builder, mut scene.slab.v.decl, mut scene.slab.shown, mut window.core.fb,
+    )
+}

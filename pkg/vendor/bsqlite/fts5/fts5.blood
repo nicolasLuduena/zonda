@@ -152,15 +152,21 @@ priv struct FtsRawPosting {
     poslist: Vec<u8>,
 }
 
+/// One posting per distinct (term, rowid). The previous posting's end
+/// is this posting's start in the append-only position buffer. Both
+/// indices fit in u32: a batch plus one document is below 2^32 bytes.
+@derive(Copy)
 priv struct FtsPosting {
-    rowid: i64,
-    delete: bool,
-    poslist: Vec<u8>,
+    priv rowid: i64,
+    priv term: u32,
+    priv end: u32,
 }
 
-priv struct FtsTermPostings {
-    term: Vec<u8>,
-    entries: Vec<FtsPosting>,
+priv struct FtsTerms {
+    priv ids: std.SecureMap<Vec<u8>, u8>,
+    priv posts: Vec<FtsPosting> = [],
+    priv positions: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv delete: bool = false,
 }
 
 priv struct FtsTokenHit {
@@ -169,8 +175,9 @@ priv struct FtsTokenHit {
     positions: Vec<u64>,
 }
 
+@derive(Copy)
 priv struct FtsDocTok {
-    term: Vec<u8>,
+    term: u32,
     col: u32,
     pos: u32,
 }
@@ -480,20 +487,23 @@ priv fn fts_push_utf8_trunc(mut out: Vec<u8>, cp: u32) {
     }
 }
 
-priv fn fts_emit_tok(move tok: Vec<u8>, porter: bool, mut out: Vec<Vec<u8>>, mut retained: u64) fails { Error } {
-    if porter { fts_porter_stem(mut tok) }
-    charge(mut retained, 32 + tok.len())?
-    if retained > MAX_RETAINED { fail Error.ResourceLimit }
-    out.push(move tok)
-}
-
 /// Tokenize UTF-8 bytes using SQLite `unicode61` (`remove_diacritics` 0/1/2)
 /// with optional `porter` stemming. Each emitted token is prefixed with `0x30`
 /// ('0') and truncated to 32,768 payload bytes before stemming.
 priv fn fts_tokenize_with(cfg: FtsTokenizer, bytes: [u8], mut out: Vec<Vec<u8>>, mut retained: u64) fails { Error } {
-    let strip_marks = cfg.remove_diacritics != 0u8
-    let cur: Vec<u8> = [FTS_TERM_PREFIX]
+    let cur: Vec<u8> = []
     let i: u64 = 0
+    while fts_next_token(cfg, bytes, mut i, mut cur, mut retained)? {
+        out.push(move cur)
+        cur = []
+    }
+}
+
+// The indexer reuses one buffer across tokens; query tokens keep their own.
+priv fn fts_next_token(cfg: FtsTokenizer, bytes: [u8], mut i: u64, mut cur: Vec<u8>, mut retained: u64) -> bool fails { Error } {
+    let strip_marks = cfg.remove_diacritics != 0u8
+    cur.clear()
+    cur.push(FTS_TERM_PREFIX)
     while i < bytes.len {
         let b0 = bytes[i]
         if b0 < 0x80u8 {
@@ -502,8 +512,8 @@ priv fn fts_tokenize_with(cfg: FtsTokenizer, bytes: [u8], mut out: Vec<Vec<u8>>,
             } else if b0 >= 'A' && b0 <= 'Z' {
                 if cur.len() <= FTS_MAX_TOKEN_BYTES { cur.push(b0 + 32u8) }
             } else if cur.len() > 1 {
-                fts_emit_tok(move cur, cfg.porter, mut out, mut retained)?
-                cur = [FTS_TERM_PREFIX]
+                i += 1
+                break
             }
             i += 1
         } else {
@@ -511,17 +521,17 @@ priv fn fts_tokenize_with(cfg: FtsTokenizer, bytes: [u8], mut out: Vec<Vec<u8>>,
             i = next
             if fts_is_diacritic(cp) && (strip_marks || cur.len() == 1) { continue }
             if fts_is_sep(cp) {
-                if cur.len() > 1 {
-                    fts_emit_tok(move cur, cfg.porter, mut out, mut retained)?
-                    cur = [FTS_TERM_PREFIX]
-                }
+                if cur.len() > 1 { break }
             } else {
                 let folded = fts_fold_cp_mode(cp, cfg.remove_diacritics)
                 fts_push_utf8_trunc(mut cur, folded)
             }
         }
     }
-    if cur.len() > 1 { fts_emit_tok(move cur, cfg.porter, mut out, mut retained)? }
+    if cur.len() == 1 { return false }
+    if cfg.porter { fts_porter_stem(mut cur) }
+    charge(mut retained, 32 + cur.len())?
+    true
 }
 
 // ---- DDL parsing & shadow names -----------------------------------------------
@@ -1016,15 +1026,23 @@ priv fn fts_add_content_row(mut p: Pager, spec: TreeSpec, rowid: i64, vals: [Own
     change_cell(mut p, spec, .Add(.Rowid(rowid), rec.view_of()), mut tmp)?
 }
 
+/// Load and decode a `<t>_content` row payload into `decoded`, checking that at
+/// least `ncols` content columns follow the leading `id` slot.
+priv fn fts_decode_content_payload(mut p: Pager, data: Payload, ncols: u64, mut d: Decode, mut decoded: Vec<OwnedVal>) needs { std.sys.Fs } fails { Error } {
+    decoded.clear()
+    load_payload(mut p, .Current, data, mut d.bytes)?
+    decoded.reserve(ncols + 1)
+    decode_owned(d.bytes.view_of(), ncols + 2, mut decoded)?
+    if decoded.len() < ncols + 1 { fail Error.Corrupt }
+}
+
 priv fn fts_get_content_row(mut p: Pager, spec: TreeSpec, rowid: i64, ncols: u64, mut d: Decode) -> Option<Vec<OwnedVal>> needs { std.sys.Fs } fails { Error } {
     let c = open_cursor(p, spec, .Current, .Asc)
     let .Some(pos) = seek(mut p, spec, mut c, .Rowid(rowid), .Lower, mut d)? else { return .None }
     if place_rowid(mut p, spec, c, pos)? != rowid { return .None }
     let data = payload_at(mut p, spec, c, pos)?
-    load_payload(mut p, .Current, data, mut d.bytes)?
-    let decoded: Vec<OwnedVal> = Vec.with_capacity(ncols + 1)
-    decode_owned(d.bytes.view_of(), ncols + 2, mut decoded)?
-    if decoded.len() < ncols + 1 { fail Error.Corrupt }
+    let decoded: Vec<OwnedVal> = []
+    fts_decode_content_payload(mut p, data, ncols, mut d, mut decoded)?
     let cols: Vec<OwnedVal> = Vec.with_capacity(ncols)
     let ci: u64 = 0
     while ci < ncols {

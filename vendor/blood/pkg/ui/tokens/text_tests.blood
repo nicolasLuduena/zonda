@@ -1186,3 +1186,390 @@ test "str_width_range_with saturates at std.u64.MAX across SIMD ASCII runs and p
         assert ui.tokens.str_width_range_with("\t─", 0u64, 4u64, m, std.u64.MAX - 2u64) == std.u64.MAX - 1u64
     }
 }
+
+test "is_hidden_or_control flags control, separator, bidi, and invisible format scalars without rejecting out-of-range values" {
+    let flagged: [u32; 28] = [
+        0x00, 0x09, 0x0A, 0x1F,
+        0x7F, 0x80, 0x85, 0x9F,
+        0x00AD, 0x061C, 0x180E,
+        0x200B, 0x200C, 0x200D, 0x200E, 0x200F,
+        0x2028, 0x2029, 0x202A, 0x202E,
+        0x2060, 0x2064, 0x2066, 0x2069,
+        0xFEFF, 0xFFF9, 0xFFFB, 0xE007F,
+    ]
+    for codepoint in flagged {
+        assert ui.tokens.is_hidden_or_control(codepoint)
+    }
+    for codepoint in 0x206Au32..=0x206F {
+        assert ui.tokens.is_hidden_or_control(codepoint)
+    }
+    assert ui.tokens.is_hidden_or_control(0xE0000)
+
+    let allowed: [u32; 17] = [
+        0x20, 0x41, 0x7E, 0xA0,
+        0x00E9, 0x200A, 0x2010, 0x2027,
+        0x202F, 0x205F, 0x2065, 0x2070,
+        0x4E2D, 0xFFF8, 0xFFFC, 0x1F680,
+        0xE0080,
+    ]
+    for codepoint in allowed {
+        assert !ui.tokens.is_hidden_or_control(codepoint)
+    }
+
+    assert !ui.tokens.is_hidden_or_control(0xD800)
+    assert !ui.tokens.is_hidden_or_control(0xDFFF)
+    assert !ui.tokens.is_hidden_or_control(0x11_0000)
+}
+
+namespace ui.tokens
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_bidi_class_zero_alloc() {
+    let class_cases: [(u32, u8); 60] = [
+        (0x41, BIDI_L), (0x35, BIDI_EN), (0x20, BIDI_WS), (0x2B, BIDI_ES),
+        (0x24, BIDI_ET), (0x2C, BIDI_CS), (0x00, BIDI_BN), (0x21, BIDI_ON),
+        (0x00A0, BIDI_CS), (0x00AD, BIDI_BN), (0x00A3, BIDI_ET), (0x00B0, BIDI_ET),
+        (0x00B2, BIDI_EN), (0x00E9, BIDI_L), (0x00D7, BIDI_ON), (0x0301, BIDI_NSM),
+        (0x05B0, BIDI_NSM), (0x05D0, BIDI_R), (0x0600, BIDI_AN), (0x0663, BIDI_AN),
+        (0x06F2, BIDI_EN), (0x066A, BIDI_ET), (0x060C, BIDI_CS), (0x064E, BIDI_NSM),
+        (0x0606, BIDI_ON), (0x0628, BIDI_AL), (0x0711, BIDI_NSM), (0x07F6, BIDI_ON),
+        (0x0890, BIDI_AN), (0x0710, BIDI_AL), (0x07CA, BIDI_R), (0x180B, BIDI_NSM),
+        (0x2003, BIDI_WS), (0x200B, BIDI_BN), (0x200E, BIDI_L), (0x200F, BIDI_R),
+        (0x2066, BIDI_ON), (0x202F, BIDI_CS), (0x20AC, BIDI_ET), (0x207A, BIDI_ES),
+        (0x2070, BIDI_EN), (0x2014, BIDI_ON), (0x2212, BIDI_ES), (0x3000, BIDI_WS),
+        (0x20D0, BIDI_NSM), (0xFB1E, BIDI_NSM), (0xFB29, BIDI_ES), (0xFD3E, BIDI_ON),
+        (0xFB2A, BIDI_R), (0xFB50, BIDI_AL), (0xFE70, BIDI_AL), (0xFEFF, BIDI_BN),
+        (0xFE0F, BIDI_NSM), (0x10800, BIDI_R), (0x1EE00, BIDI_AL), (0x1F600, BIDI_ON),
+        (0xFFFD, BIDI_ON), (0xE0001, BIDI_BN), (0xE0100, BIDI_NSM), (0x4E2D, BIDI_L),
+    ]
+    for (codepoint, expected) in class_cases {
+        assert bidi_class(codepoint) == expected
+    }
+
+    assert is_strong_class(BIDI_L)
+    assert is_strong_class(BIDI_R)
+    assert is_strong_class(BIDI_AL)
+    assert !is_strong_class(BIDI_EN)
+    assert !is_strong_class(BIDI_AN)
+    assert !is_strong_class(BIDI_ON)
+    assert !is_strong_class(BIDI_BN)
+    assert !is_strong_class(BIDI_NONE)
+
+    assert is_an_prepend(0x0600)
+    assert is_an_prepend(0x0605)
+    assert is_an_prepend(0x06DD)
+    assert is_an_prepend(0x0890)
+    assert is_an_prepend(0x0891)
+    assert is_an_prepend(0x08E2)
+    assert !is_an_prepend(0x05FF)
+    assert !is_an_prepend(0x0606)
+    assert !is_an_prepend(0x0660)
+    assert !is_an_prepend(0x0892)
+    assert !is_an_prepend(0x08E3)
+
+    let level_zero = BidiRun { start: 0, len: 2, level: 0 }
+    let level_one = BidiRun { start: 2, len: 3, level: 1 }
+    let level_two = BidiRun { start: 5, len: 1, level: 2 }
+    assert !level_zero.is_rtl()
+    assert level_one.is_rtl()
+    assert !level_two.is_rtl()
+
+    assert !bidi_is_isolate_formatter(0x2065)
+    assert bidi_is_isolate_formatter(0x2066)
+    assert bidi_is_isolate_formatter(0x2069)
+    assert !bidi_is_isolate_formatter(0x206A)
+
+    assert bidi_pack_class(BIDI_L, false) == BIDI_L
+    assert bidi_pack_class(BIDI_L | BIDI_ORIG_L1_RESET, false) == BIDI_L
+    assert bidi_pack_class(BIDI_ON, true) == (BIDI_ON | BIDI_ORIG_L1_RESET)
+    assert bidi_pack_class(BIDI_WS, false) == (BIDI_WS | BIDI_ORIG_L1_RESET)
+    assert bidi_pack_class(BIDI_BN, false) == (BIDI_BN | BIDI_ORIG_L1_RESET)
+
+    let empty_cluster = BidiCluster.new()
+    assert empty_cluster.finish() == (BIDI_BN | BIDI_ORIG_L1_RESET)
+
+    let boundary_cluster = BidiCluster.new()
+    boundary_cluster.push(0x200B)
+    boundary_cluster.push(0xFEFF)
+    assert boundary_cluster.finish() == (BIDI_BN | BIDI_ORIG_L1_RESET)
+
+    let mark_cluster = BidiCluster.new()
+    mark_cluster.push(0x0301)
+    assert mark_cluster.finish() == BIDI_NSM
+
+    let isolate_cluster = BidiCluster.new()
+    isolate_cluster.push(0x2066)
+    assert isolate_cluster.finish() == (BIDI_ON | BIDI_ORIG_L1_RESET)
+    isolate_cluster.push(0x0301)
+    assert isolate_cluster.finish() == BIDI_ON
+
+    let space_cluster = BidiCluster.new()
+    space_cluster.push(0x20)
+    space_cluster.push(0x0301)
+    assert space_cluster.finish() == BIDI_ON
+
+    let separator_cluster = BidiCluster.new()
+    separator_cluster.push(0x2B)
+    separator_cluster.push(0x0301)
+    assert separator_cluster.finish() == BIDI_ON
+
+    let common_cluster = BidiCluster.new()
+    common_cluster.push(0x2C)
+    common_cluster.push(0x1F3FB)
+    assert common_cluster.finish() == BIDI_ON
+
+    // Chained AN Prepend scalars promote to a following strong class.
+    let prepend_cluster = BidiCluster.new()
+    prepend_cluster.push(0x0600)
+    prepend_cluster.push(0x0601)
+    prepend_cluster.push(0x0628)
+    prepend_cluster.push(0x064E)
+    assert prepend_cluster.finish() == BIDI_AL
+
+    // A non-Prepend AN digit ends promotion before a later strong scalar.
+    let digit_cluster = BidiCluster.new()
+    digit_cluster.push(0x0600)
+    digit_cluster.push(0x0660)
+    digit_cluster.push(0x41)
+    assert digit_cluster.finish() == BIDI_AN
+
+    let number_cluster = BidiCluster.new()
+    number_cluster.push(0x31)
+    number_cluster.push(0x41)
+    assert number_cluster.finish() == BIDI_EN
+}
+
+test "bidi classification, packing, and cluster reduction perform zero heap allocations" {
+    exercise_bidi_class_zero_alloc()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_bidi_reorder_zero_alloc(
+    mut levels: Vec<u8>,
+    mut runs: Vec<BidiRun>,
+    mut items: Vec<u32>,
+    mut parallel: ParallelLevels<u32>,
+) {
+    // Empty level slices return the validated carried strong class without mutating storage.
+    assert bidi_resolve_implicit_from(mut levels, false, BIDI_AL) == BIDI_AL
+    assert bidi_resolve_implicit_from(mut levels, true, BIDI_ON) == BIDI_R
+    assert levels.is_empty()
+    // Resolving an empty line in place is a no-op.
+    bidi_resolve_implicit_in_place(mut levels, false)
+    assert levels.is_empty()
+
+    // LTR line covering W1, W4 (ES across BN), W5 (both directions), W6, W7, N1/N2, I1, and L1.
+    let ltr_input: [u8; 15] = [
+        bidi_pack_class(BIDI_L, false), bidi_pack_class(BIDI_EN, false),
+        bidi_pack_class(BIDI_ON, false), bidi_pack_class(BIDI_R, false),
+        bidi_pack_class(BIDI_NSM, false), bidi_pack_class(BIDI_ET, false),
+        bidi_pack_class(BIDI_EN, false), bidi_pack_class(BIDI_ES, false),
+        bidi_pack_class(BIDI_BN, false), bidi_pack_class(BIDI_EN, false),
+        bidi_pack_class(BIDI_ET, false), bidi_pack_class(BIDI_ES, false),
+        bidi_pack_class(BIDI_R, false), bidi_pack_class(BIDI_WS, false),
+        bidi_pack_class(BIDI_ON, true),
+    ]
+    for packed in ltr_input { levels.push(packed) }
+    bidi_resolve_implicit_in_place(mut levels, false)
+    let ltr_expected: [u8; 15] = [0, 0, 0, 1, 1, 2, 2, 2, 2, 2, 2, 1, 1, 0, 0]
+    assert levels.len() == ltr_expected.len()
+    for position in 0..ltr_expected.len() {
+        assert levels[position] == ltr_expected[position]
+    }
+
+    // RTL in-place resolution sets sos/eos to R so a neutral between L and R resolves to R.
+    levels.clear()
+    levels.push(bidi_pack_class(BIDI_L, false))
+    levels.push(bidi_pack_class(BIDI_ON, false))
+    levels.push(bidi_pack_class(BIDI_R, false))
+    bidi_resolve_implicit_in_place(mut levels, true)
+    assert levels[0] == 2
+    assert levels[1] == 1
+    assert levels[2] == 1
+
+    // RTL line carrying AL: W2 turns EN into AN, W4 joins AN CS AN, W3 maps AL to R, I2/L1 finish.
+    levels.clear()
+    let rtl_input: [u8; 9] = [
+        bidi_pack_class(BIDI_EN, false), bidi_pack_class(BIDI_CS, false),
+        bidi_pack_class(BIDI_EN, false), bidi_pack_class(BIDI_ET, false),
+        bidi_pack_class(BIDI_AL, false), bidi_pack_class(BIDI_L, false),
+        bidi_pack_class(BIDI_ON, false), bidi_pack_class(BIDI_L, false),
+        bidi_pack_class(BIDI_WS, false),
+    ]
+    for packed in rtl_input { levels.push(packed) }
+    assert bidi_resolve_implicit_from(mut levels, true, BIDI_AL) == BIDI_L
+    let rtl_expected: [u8; 9] = [2, 2, 2, 1, 1, 2, 2, 2, 1]
+    assert levels.len() == rtl_expected.len()
+    for position in 0..rtl_expected.len() {
+        assert levels[position] == rtl_expected[position]
+    }
+
+    // Without a new strong scalar, the carried AL class is returned unchanged.
+    levels.clear()
+    levels.push(bidi_pack_class(BIDI_EN, false))
+    levels.push(bidi_pack_class(BIDI_BN, false))
+    levels.push(bidi_pack_class(BIDI_CS, false))
+    levels.push(bidi_pack_class(BIDI_AN, false))
+    assert bidi_resolve_implicit_from(mut levels, true, BIDI_AL) == BIDI_AL
+    assert levels[0] == 2
+    assert levels[1] == 2
+    assert levels[2] == 2
+    assert levels[3] == 2
+
+    // A line-initial NSM after BN takes sos (L) and replaces the carried AL class.
+    levels.clear()
+    levels.push(bidi_pack_class(BIDI_BN, false))
+    levels.push(bidi_pack_class(BIDI_NSM, false))
+    levels.push(bidi_pack_class(BIDI_EN, false))
+    assert bidi_resolve_implicit_from(mut levels, false, BIDI_AL) == BIDI_L
+    assert levels[0] == 0
+    assert levels[1] == 0
+    assert levels[2] == 0
+
+    // Reversing an empty vector is a no-op.
+    reverse_range(mut items, 0, 0)
+    assert items.is_empty()
+    let seed_items: [u32; 5] = [10, 20, 30, 40, 50]
+    for value in seed_items { items.push(value) }
+    // Inverted, singleton, and out-of-bounds ranges leave items untouched.
+    reverse_range(mut items, 3, 2)
+    reverse_range(mut items, 1, 2)
+    reverse_range(mut items, 1, 6)
+    assert items[0] == 10
+    assert items[1] == 20
+    assert items[2] == 30
+    assert items[3] == 40
+    assert items[4] == 50
+    reverse_range(mut items, 1, 4)
+    assert items[0] == 10
+    assert items[1] == 40
+    assert items[2] == 30
+    assert items[3] == 20
+    assert items[4] == 50
+    reverse_range(mut items, 1, 5)
+    assert items[0] == 10
+    assert items[1] == 50
+    assert items[2] == 20
+    assert items[3] == 30
+    assert items[4] == 40
+
+    // Empty and singleton run lists are no-ops for L2 reordering.
+    assert BidiL2.l2_len(runs) == 0
+    bidi_reorder_l2(mut runs)
+    assert runs.is_empty()
+    runs.push(BidiRun { start: 0, len: 1, level: 1 })
+    bidi_reorder_runs_in_place(mut runs)
+    assert runs.len() == 1
+    assert runs[0] == BidiRun { start: 0, len: 1, level: 1 }
+
+    // All-even runs have no odd level, so bidi_reorder_l2 leaves their order intact.
+    runs.clear()
+    runs.push(BidiRun { start: 0, len: 1, level: 0 })
+    runs.push(BidiRun { start: 1, len: 1, level: 2 })
+    runs.push(BidiRun { start: 2, len: 1, level: 0 })
+    bidi_reorder_l2(mut runs)
+    assert runs[0].start == 0
+    assert runs[1].start == 1
+    assert runs[2].start == 2
+    assert BidiL2.l2_len(runs) == 3
+    assert BidiL2.l2_level(runs, 1) == 2
+    BidiL2.l2_reverse(mut runs, 0, 3)
+    assert runs[0].start == 2
+    assert runs[1].start == 1
+    assert runs[2].start == 0
+
+    // Mixed levels 0, 1, 2, 2, 1 reverse level 2 first and then levels >= 1.
+    runs.clear()
+    runs.push(BidiRun { start: 0, len: 1, level: 0 })
+    runs.push(BidiRun { start: 1, len: 1, level: 1 })
+    runs.push(BidiRun { start: 2, len: 1, level: 2 })
+    runs.push(BidiRun { start: 3, len: 1, level: 2 })
+    runs.push(BidiRun { start: 4, len: 1, level: 1 })
+    bidi_reorder_runs_in_place(mut runs)
+    assert runs[0] == BidiRun { start: 0, len: 1, level: 0 }
+    assert runs[1] == BidiRun { start: 4, len: 1, level: 1 }
+    assert runs[2] == BidiRun { start: 2, len: 1, level: 2 }
+    assert runs[3] == BidiRun { start: 3, len: 1, level: 2 }
+    assert runs[4] == BidiRun { start: 1, len: 1, level: 1 }
+    bidi_reorder_l2(mut runs)
+    assert runs[0].start == 0
+    assert runs[1].start == 1
+    assert runs[2].start == 2
+    assert runs[3].start == 3
+    assert runs[4].start == 4
+
+    // Direct BidiL2 calls and L2 traversal on ParallelLevels keep flanking items untouched.
+    assert BidiL2.l2_len(parallel) == 0
+    let parallel_seed: [u32; 5] = [100, 1, 2, 3, 200]
+    for value in parallel_seed { parallel.items.push(value) }
+    parallel.levels.push(1)
+    parallel.levels.push(2)
+    parallel.levels.push(2)
+    assert BidiL2.l2_len(parallel) == 3
+    assert BidiL2.l2_level(parallel, 0) == 1
+    assert BidiL2.l2_level(parallel, 1) == 2
+    BidiL2.l2_reverse(mut parallel, 0, 2)
+    assert parallel.items[0] == 100
+    assert parallel.items[1] == 2
+    assert parallel.items[2] == 1
+    assert parallel.items[3] == 3
+    assert parallel.items[4] == 200
+    assert parallel.levels[0] == 2
+    assert parallel.levels[1] == 1
+    assert parallel.levels[2] == 2
+    BidiL2.l2_reverse(mut parallel, 0, 2)
+    bidi_reorder_l2(mut parallel)
+    assert parallel.items[0] == 100
+    assert parallel.items[1] == 2
+    assert parallel.items[2] == 3
+    assert parallel.items[3] == 1
+    assert parallel.items[4] == 200
+    assert parallel.levels[0] == 2
+    assert parallel.levels[1] == 2
+    assert parallel.levels[2] == 1
+
+    // bidi_reorder_by_levels guards (n <= 1, base > len, n > len - base) and active slice reorder.
+    items.clear()
+    for value in seed_items { items.push(value) }
+    levels.clear()
+    levels.push(1)
+    bidi_reorder_by_levels(mut items, 1, mut levels)
+    assert items[1] == 20
+    assert levels[0] == 1
+    levels.push(2)
+    levels.push(2)
+    bidi_reorder_by_levels(mut items, 6, mut levels)
+    assert items[1] == 20
+    assert levels[0] == 1
+    bidi_reorder_by_levels(mut items, 3, mut levels)
+    assert items[1] == 20
+    assert items[2] == 30
+    assert items[3] == 40
+    assert items[4] == 50
+    assert levels[0] == 1
+    assert levels[1] == 2
+    assert levels[2] == 2
+    bidi_reorder_by_levels(mut items, 1, mut levels)
+    assert items.len() == 5
+    assert items[0] == 10
+    assert items[1] == 30
+    assert items[2] == 40
+    assert items[3] == 20
+    assert items[4] == 50
+    assert levels.len() == 3
+    assert levels[0] == 2
+    assert levels[1] == 2
+    assert levels[2] == 1
+}
+
+test "bidi implicit resolution and L2 reordering perform zero heap allocations" {
+    let levels = Vec.with_capacity<u8>(24)
+    let runs = Vec.with_capacity<BidiRun>(8)
+    let items = Vec.with_capacity<u32>(8)
+    let parallel = ParallelLevels<u32> {
+        items: Vec.with_capacity(8)
+        base: 1
+        levels: Vec.with_capacity(8)
+    }
+    exercise_bidi_reorder_zero_alloc(mut levels, mut runs, mut items, mut parallel)
+}

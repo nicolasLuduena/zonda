@@ -48,7 +48,7 @@ priv enum IndexSet { All, Selected([TreeId]) }
 /// query.filter the WHERE clause, both bound to the table. indexes is the
 /// compiled set of secondaries an UPDATE can touch (empty for DELETE).
 priv struct Mutation {
-    priv target: ChangeTarget, priv policy: Option<ConflictPolicy>, priv targets: Vec<Target>,
+    priv target: ChangeTarget, priv policy: Option<ConflictPolicy>, priv alias: Option<str> = .None, priv targets: Vec<Target>,
     priv query: Query, priv returning: Option<Query>, priv indexes: Vec<TreeId>, priv mentioned: Vec<str> = [],
     priv deferred: bool = false,
     priv validated: bool = false,
@@ -141,6 +141,7 @@ priv struct StatementWork {
     priv key_buf: Encoded, priv val_buf: Encoded, priv view_rows: u64 = 0,
     priv nested_total: u64 = 0, priv last_rowid: i64 = 0, priv has_insert: bool = false,
     priv record_last: bool = true,
+    priv fts: FtsPending = FtsPending {},
 }
 @derive(Copy, Eq)
 priv enum Decision { Apply, Skip }
@@ -322,18 +323,30 @@ priv fn writable_ref(t: Table) -> TableRef {
     TableRef { cols: t.cols.view_of(), without_rowid: t.without_rowid, rowid_alias: t.rowid_alias, root: 2, generated: .Some(t.generated.view_of()) }
 }
 
-/// Bind a statement-local expression arena against one table.
-priv fn bind_write(mut q: Query, t: Table) fails { Error } {
-    if q.agg_args.len() != 0 || has_win_syntax(q) || q.subqueries.len() != 0 { fail Error.Unsupported }
-    q.sources.push(Source { name: t.name.clone(), alias: .None, sql: "", join: .First, on: .None, using_cols: [] })
+@derive(Copy, Eq)
+priv enum WriteScope { MainTable, NoMain }
+
+@derive(Copy, Eq)
+priv enum WriteSubqueries { Reject, Resolved }
+
+/// Bind a mutation query's expression arena against one target `t`.
+/// `MainTable` enables `main.`-qualified references (`is_main_table: true`);
+/// `NoMain` leaves `is_main_table: false` (used by `RETURNING` and by
+/// distinctly aliased view `UPDATE` statements).
+priv fn bind_write_with(mut q: Query, t: Table, alias: Option<str>, scope: WriteScope, subs: WriteSubqueries) fails { Error } {
+    if q.agg_args.len() != 0 || has_win_syntax(q) || (subs is .Reject && q.subqueries.len() != 0) { fail .Unsupported }
+    q.sources.push(Source { name: t.name.clone(), alias: alias.clone(), sql: "", is_main_table: scope is .MainTable, join: .First, on: .None, using_cols: [] })
     bind_query(mut q, writable_ref(t))?
 }
 
+/// Bind a statement-local expression arena against one `main` mutation target.
+priv fn bind_write(mut q: Query, t: Table, alias: Option<str>) fails { Error } {
+    bind_write_with(mut q, t, alias, .MainTable, .Reject)?
+}
+
 /// Bind a mutation query after its subqueries have been resolved to literals.
-priv fn bind_write_resolved(mut q: Query, t: Table) fails { Error } {
-    if q.agg_args.len() != 0 || has_win_syntax(q) { fail Error.Unsupported }
-    q.sources.push(Source { name: t.name.clone(), alias: .None, sql: "", join: .First, on: .None, using_cols: [] })
-    bind_query(mut q, writable_ref(t))?
+priv fn bind_write_resolved(mut q: Query, t: Table, alias: Option<str>) fails { Error } {
+    bind_write_with(mut q, t, alias, .MainTable, .Resolved)?
 }
 
 priv fn returning_query(mut p: Parser, t: Table) -> Option<Query> fails { Error } {
@@ -343,7 +356,7 @@ priv fn returning_query(mut p: Parser, t: Table) -> Option<Query> fails { Error 
     }
     let q: Query = empty_query()
     parse_projection(mut p, mut q)?
-    bind_write(mut q, t)?
+    bind_write_with(mut q, t, .None, .NoMain, .Reject)?
     end_statement(p)?
     .Some(q)
 }
@@ -439,6 +452,7 @@ priv fn assignments(mut p: Parser, table: Table, mut q: Query, mut targets: Vec<
     p.expect("SET")?
     loop {
         let column: str = p.ident()?
+        if p.punct('.') { fail Error.Sql { at: p.peek().off } }
         let target = target_column(table, column)?
         if target is .Column(c) && table.cols[c.raw].generated { fail Error.Sql { at: 0 } }
         mentioned.push(move column)
@@ -467,6 +481,11 @@ priv fn compile_change(sql: [u8], cat: Catalog, update: bool, slots: Option<Slot
     let name: str = main_name(mut p)?
     let dest = resolve_target(cat, name)?
     if dest is .Virtual && update { fail Error.Unsupported }
+    let alias: Option<str> = if update && p.consume("AS") {
+        let tok: Token = p.peek()
+        if ddl_word_in(p.b, tok, DDL_NAME_WORDS) { fail Error.Sql { at: tok.off } }
+        .Some(p.ident()?)
+    } else { .None }
     let table = target_meta(cat, views, dest)?
     let q: Query = empty_query()
     let targets: Vec<Target> = []
@@ -477,7 +496,14 @@ priv fn compile_change(sql: [u8], cat: Catalog, update: bool, slots: Option<Slot
     q.projected = q.exprs.len()
     if p.consume("WHERE") { q.filter = .Some(parse_expr(mut p, mut q, 0)?) }
     let deferred: bool = q.subqueries.len() != 0 && (dest is .Table(_) || dest is .Virtual(_))
-    if !deferred { bind_write(mut q, table)? }
+    // Keep distinctly aliased view UPDATEs at `is_main_table: false` until
+    // materialized-view WHERE resolution and pre-binding operand folding land.
+    let scope: WriteScope = if dest is .View(_) && alias is .Some(a) && !name_eq(a, table.name) {
+        .NoMain
+    } else {
+        .MainTable
+    }
+    if !deferred { bind_write_with(mut q, table, alias, scope, .Reject)? }
     let operand: Option<u64> = if !deferred && slots is .None && dest is .Table { ss_operand(p, q) } else { .None }
     let returning = returning_query(mut p, table)?
     if dest is .Virtual && returning is .Some { fail Error.Unsupported }
@@ -493,7 +519,7 @@ priv fn compile_change(sql: [u8], cat: Catalog, update: bool, slots: Option<Slot
         .None => if slots is .None { ss_key(SS_CHANGE, b) } else { std.bytes.Bytes.new() }
     }
     let change = Mutation {
-        target: dest, policy, targets, query: q, returning, indexes, mentioned, deferred,
+        target: dest, policy, alias, targets, query: q, returning, indexes, mentioned, deferred,
     }
     let body: ProgramBody = if update { .Update(change) } else { .Delete(change) }
     Program { epoch: cat.epoch, key, holes, parameter_count: 0, body }
@@ -687,7 +713,7 @@ priv fn compile_session(sql: str, cat: Catalog, params: [OwnedVal], views: [View
 priv fn ss_query_bytes(q: Query) -> u64 {
     let n = q.exprs.len() * 64 + q.lits.len() + q.cols.len() * 48 +
         q.windows.len() * 128 + q.window_defs.len() * 48 +
-        q.win_parts.len() * 4 + q.win_orders.len() * 24
+        q.win_parts.len() * 4 + q.win_orders.len() * 24 + q.dup_coll_exprs.len() * 4
     for c in q.cols { n += c.label.len }
     n
 }
@@ -698,6 +724,7 @@ priv fn ss_program_bytes(prog: Program) -> u64 {
         .Select(q) => n += ss_query_bytes(q)
         .Update(m) | .Delete(m) => {
             n += ss_query_bytes(m.query) + m.targets.len() * 8 + m.indexes.len() * 4
+            if m.alias is .Some(a) { n += a.len }
             for name in m.mentioned { n += name.len + 32 }
             if m.returning is .Some(r) { n += ss_query_bytes(r) }
         }

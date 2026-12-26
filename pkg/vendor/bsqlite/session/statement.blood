@@ -53,6 +53,7 @@ pub linear struct Statement {
     priv rb_kind: DrainBufKind = .Int2,
     priv rb_has_keys: bool = false,
     priv eager_done: bool = false,
+    priv meta_rebound: bool = false,
     priv rb_start_rem: u64 = 0,
     priv rb_start_last: Option<i64> = .None,
     priv rb_start_leaf: Option<CursorLeaf> = .None,
@@ -86,7 +87,7 @@ priv struct StatementFamily {
 priv struct SchemaStamp { priv layout: Epoch, priv semantics: Epoch }
 
 // Keep the large immutable programs in place across handle claims. Match
-// the tag directly and borrow only the selected payload (#296). A read the
+// the tag directly and borrow only the selected payload. A read the
 // frame can serve is bound once as a `Select`; others rebind per execution.
 priv enum PreparedBody {
     Single(FastSelect), Point(Box<FastPoint>), Select(Box<SelectPlan>), Join(Vec<JoinPlan>), Data(Box<Program>), Command(Control), Schema(Box<SchemaEdit>),
@@ -505,6 +506,9 @@ priv fn target_uses_clock(cat: Catalog, target: ChangeTarget) -> bool {
     for chk in cat.tables[tid.raw].checks {
         if query_uses_clock(chk) { return true }
     }
+    for def in cat.tables[tid.raw].defaults {
+        if def.state is .Ready(dq) && query_uses_clock(dq.view()) { return true }
+    }
     if cat.objects is .Some(objects) {
         for rule in objects.triggers {
             if name_eq(rule.owner, t.name) { return true }
@@ -723,7 +727,7 @@ priv fn prepare_sql_checked(mut s: Session, text: str, form: ReadForm) -> Prepar
         page_access = true
         writes = true
         uses_clock = true
-        // #231: the schema plan owns its replacement SQL, not a slice of text.
+        // The schema plan owns its replacement SQL, not a slice of text.
         let text_ddl = text[0..extent.end].clone()
         let edit = try { schema_edit(cat, s.layout, text_ddl)? } catch {
             e => { if e is .Constraint { s.pager.err_ext = EXT_CONSTRAINT_UNIQUE }; fail e }
@@ -732,7 +736,7 @@ priv fn prepare_sql_checked(mut s: Session, text: str, form: ReadForm) -> Prepar
             if rule.reference_default && s.rules.foreign_keys {
                 let message = "sqlite_fail('Cannot add a REFERENCES column with non-NULL default value', 1)"
                 columns.push(result_column(message, .None, .Binary, 0))
-            } else if rule.clock_default && !alter_table_empty(mut s.pager, cat, rule.table)? {
+            } else if rule.non_constant_default && !alter_table_empty(mut s.pager, cat, rule.table)? {
                 let message = "sqlite_fail('Cannot add a column with non-constant default', 1)"
                 columns.push(result_column(message, .None, .Binary, 0))
             } else if rule.stored_added && !alter_table_empty(mut s.pager, cat, rule.table)? {
@@ -745,7 +749,7 @@ priv fn prepare_sql_checked(mut s: Session, text: str, form: ReadForm) -> Prepar
         let op = parse_control(sql)?
         if params.count != 0 { fail Error.Usage }
         page_access = ss_reads_pages(op, sql, first)
-        uses_clock = op is .Reindex | .Schema | .Vacuum
+        uses_clock = op is .Reindex | .Schema | .Vacuum | .Commit | .Release | .Pragma(.ForeignKeyCheck | .ForeignKeyCheckTable | .IntegrityCheck)
         if op is .Pragma(request) {
             if request is .ForeignKeyCheck | .ForeignKeyCheckTable | .ForeignKeyList {
                 prepare_foreign_report(mut s, request)?

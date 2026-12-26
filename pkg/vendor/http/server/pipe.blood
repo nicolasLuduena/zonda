@@ -444,7 +444,7 @@ priv fn pipe_op_claim(slot: std.sync.Mutex<Option<PipeInner>>, reactor_id: u64) 
             inn.reactor_id = Option.Some(reactor_id)
             let prev: Option<ClientReactorState> = std.mem.replace<Option<ClientReactorState>>(
                 mut inn.core,
-                Option.Some(client_state_open_shared(inn.config.client, EGRESS_TOKEN_BIT)),
+                Option.Some(client_state_open_shared_retaining_stale(inn.config.client, EGRESS_TOKEN_BIT)),
             )
             match move prev {
                 .Some(old) => client_state_shutdown_no_poll(move old),
@@ -683,14 +683,76 @@ priv fn pipe_op_step(
                         has_body: wants_body,
                     })
                 },
-                ReactorEvent.OpenFailed { slot: eslot, gen: egen, err, .. } => {
+                ReactorEvent.OpenFailed { slot: eslot, gen: egen, err, retryable_stale } => {
                     let tkey: u64 = pipe_ticket_key(eslot, egen)
+                    let stale_opt: Option<PreparedOpen> = client_state_take_stale_open(mut core, eslot, egen)
                     if inn.ticket_to_idx.remove(tkey) is .Some(idx) {
+                        let mut_err: ClientError = move err
+                        let mut_step_ns: u64 = now_ns
+                        if retryable_stale {
+                            if move stale_opt is .Some(stale_prep) {
+                                let retry_method: Method = stale_prep.method
+                                let retry_connect_dl: Option<u64> = stale_prep.connect_dl
+                                let retry_total_dl: Option<u64> = stale_prep.total_dl
+                                let before_ns: u64 = std.num.max<u64>(now_ns, std.sys.Clock.now())
+                                mut_step_ns = before_ns
+                                if reactor_expired_open_phase(before_ns, retry_connect_dl, retry_total_dl) is .Some(phase) {
+                                    stale_prep.zeroize()
+                                    client_error_zeroize(move mut_err)
+                                    mut_err = reactor_timeout_err(retry_method, "", phase)
+                                } else {
+                                    let anchored_connect_dl: Option<u64> = reactor_clamp_deadline(
+                                        reactor_deadline_ms(before_ns, stale_prep.timeout.connect_ms),
+                                        retry_connect_dl,
+                                    )
+                                    match (try prepared_open_refresh_addrs(move stale_prep)) {
+                                        .Ok(refreshed) => {
+                                            let after_ns: u64 = std.num.max<u64>(before_ns, std.sys.Clock.now())
+                                            mut_step_ns = after_ns
+                                            if reactor_expired_open_phase(after_ns, anchored_connect_dl, retry_total_dl) is .Some(phase) {
+                                                refreshed.zeroize()
+                                                client_error_zeroize(move mut_err)
+                                                mut_err = reactor_timeout_err(retry_method, "", phase)
+                                            } else {
+                                                refreshed.connect_dl = anchored_connect_dl
+                                                let ticket2: ReactorTicket = client_state_submit_open_with_poll(mut core, mut poll, move refreshed, after_ns)
+                                                if ticket2.gen != 0u32 {
+                                                    pipe_put_phase(mut inn, mut core, mut poll, idx, PipePhase.Opening { ticket: ticket2 }, after_ns)
+                                                    let _ = inn.ticket_to_idx.put(pipe_ticket_key(ticket2.slot, ticket2.gen), idx)
+                                                    client_error_zeroize(move mut_err)
+                                                    continue
+                                                }
+                                            }
+                                        },
+                                        .Err(refresh_err) => {
+                                            let after_ns: u64 = std.num.max<u64>(before_ns, std.sys.Clock.now())
+                                            mut_step_ns = after_ns
+                                            client_error_zeroize(move mut_err)
+                                            if reactor_expired_open_phase(after_ns, anchored_connect_dl, retry_total_dl) is .Some(phase) {
+                                                client_error_zeroize(move refresh_err)
+                                                mut_err = reactor_timeout_err(retry_method, "", phase)
+                                            } else {
+                                                mut_err = move refresh_err
+                                            }
+                                        },
+                                    }
+                                }
+                            }
+                        } else if move stale_opt is .Some(unused_prep) {
+                            unused_prep.zeroize()
+                        }
                         let pm: PipeMeta = inn.metas[idx]
                         let _ = inn.conn_to_idx.remove(pm.conn.raw())
-                        pipe_put_phase(mut inn, mut core, mut poll, idx, PipePhase.Empty, now_ns)
+                        pipe_put_phase(mut inn, mut core, mut poll, idx, PipePhase.Empty, mut_step_ns)
                         inn.free.push(idx)
-                        out.push(PipeAction.OpenFailed { conn: pm.conn, meta: pm.meta, status: pipe_error_status(err), head_only: pm.head_only })
+                        let st: u16 = pipe_error_status(mut_err)
+                        client_error_zeroize(move mut_err)
+                        out.push(PipeAction.OpenFailed { conn: pm.conn, meta: pm.meta, status: st, head_only: pm.head_only })
+                    } else {
+                        if move stale_opt is .Some(orphan_prep) {
+                            orphan_prep.zeroize()
+                        }
+                        client_error_zeroize(move err)
                     }
                 },
                 ReactorEvent.ReadDone { slot: eslot, gen: egen, chunk } => {

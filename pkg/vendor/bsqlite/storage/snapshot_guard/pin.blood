@@ -3,9 +3,12 @@ namespace bsqlite;
 
 /// Sample nBackfill under the slot lock BEFORE the final header check: a newer
 /// checkpointer may already have skipped pages whose frames lie past our end.
-priv fn guard_pin_sample(fd: std.os.Fd, writable: bool, maps: [ShmMap], mut before: std.bytes.Bytes, mut after: std.bytes.Bytes, keep: Option<u32>) -> SlotPin needs { std.sys.Fs } fails { Error } {
+priv fn guard_pin_sample(
+    fd: std.os.Fd, writable: bool, maps: [ShmMap], mut before: std.bytes.Bytes,
+    mut after: std.bytes.Bytes, keep: Option<u32>, name: Option<str>,
+) -> SlotPin needs { std.sys.Fs } fails { Error } {
     let idx = guard_read_index(fd, maps, mut before)?
-    let mark: GuardMark = match guard_take_slot(fd, maps, before.view_of(), idx.published.end, writable, keep)? {
+    let mark: GuardMark = match guard_take_slot(fd, maps, before.view_of(), idx.published.end, writable, keep, name)? {
         .Taken(m) => m,
         .Miss => fail Error.Busy,
         .Lost => return .Lost,
@@ -13,11 +16,16 @@ priv fn guard_pin_sample(fd: std.os.Fd, writable: bool, maps: [ShmMap], mut befo
     let done = try {
         let backfill: u32 = guard_word(fd, maps, GUARD_SHM_BACKFILL, mut after)?
         let attempted: u32 = guard_word(fd, maps, GUARD_SHM_ATTEMPTED, mut after)?
-        let confirmed = guard_read_index(fd, maps, mut after)?
-        if !before.view_range(0, 48).eq(after.view_range(0, 48)) ||
-            le32(after.view_of(), GUARD_SHM_MARKS + mark.slot * 4)? != mark.frame ||
-            mark.frame < backfill || idx.backfill > backfill || backfill > confirmed.backfill ||
-            backfill > attempted || attempted > idx.published.end { fail Error.Busy }
+        guard_read_prefix(fd, maps, mut after)?
+        let av = after.view_of()
+        // `after[0..48]` matching the already-validated `before[0..48]` proves
+        // all header fields and the checksum are identical, so only the
+        // post-header words and slot mark need re-checking.
+        if !before.view_of()[0..48].eq(av[0..48]) { fail .Busy }
+        let confirmed_backfill = inspect_index_tail(av, idx.published.end)?
+        if std.bytes.load_u32_le(av, GUARD_SHM_MARKS + mark.slot * 4) != mark.frame ||
+            mark.frame < backfill || idx.backfill > backfill || backfill > confirmed_backfill ||
+            backfill > attempted || attempted > idx.published.end { fail .Busy }
         let slot: ReadSlot = if mark.slot == 0 { .Zero } else { .Positive(mark.slot.to_u32(), mark.frame) }
         LivePin { published: idx.published, slot, backfill, attempted }
     }
@@ -46,8 +54,7 @@ priv fn attach_recover_shm(mut p: Pager, shm: FileRef, size: u64, owns_locks: bo
         }
     }
     let prepared = try {
-        guard_same_shm(p.files, shm)?
-        guard_verify_names(p.files)?
+        guard_verify_names(p.files, input_links(p.lease.access))?
         guard_recover(mut p, shm, size)?
         true
     }
@@ -64,8 +71,9 @@ priv fn attach_recover_shm(mut p: Pager, shm: FileRef, size: u64, owns_locks: bo
         guard_unlock_raw(raw, GUARD_SQLITE_SHM_DMS, 1)
         fail Error.Busy
     }
+    check_name(p.files.shm_name, shm, .Single)?
     let pin = match fd_io(raw, |fd: std.os.Fd| -> Result<LivePin, Error> {
-        try pin_live(fd, .ReadWrite)
+        try pin_live(fd, .ReadWrite, .Some(p.files.shm_name.clone()))
     }) {
         .Ok(value) => value,
         .Err(e) => fail e,
@@ -117,7 +125,8 @@ priv fn attach_index(mut p: Pager) needs { std.sys.Fs } fails { Error } {
         return
     }
     if p.files.shm is .Some { fail Error.Busy }
-    let shm_made = try { guard_create_shm(p.files.shm_name, shared_writer)? } catch {
+    let create_mode: ShmCreate = if shared_writer { .Required } else { .Optional }
+    let shm_made = try { guard_create_shm(p.files.shm_name, create_mode)? } catch {
         Error.Io => {
             if shared_writer && p.files.wal is .None {
                 // A failed shared-writer open on a missing WAL identity leaves
@@ -136,25 +145,30 @@ priv fn attach_index(mut p: Pager) needs { std.sys.Fs } fails { Error } {
         },
         e => fail e,
     }
-    let .Some(made) = shm_made else {
-        if shared_writer { fail Error.Busy }
-        return
+    let (shm, created) = match shm_made {
+        .Created(file) => (file, true),
+        .Adopted(file) => (file, false),
+        .Unavailable => {
+            if shared_writer { fail Error.Busy }
+            return
+        }
     }
-    if (try guard_shm_distinct(p.files, made.0.id)) is .Err(e) {
-        let slot: Option<FileRef> = .Some(made.0)
+    if (try guard_shm_distinct(p.files, shm.id)) is .Err(e) {
+        let slot: Option<FileRef> = .Some(shm)
         close_slot(mut slot)
         fail e
     }
-    p.files.shm = .Some(made.0)
-    p.files.made_shm = made.1
+    p.files.shm = .Some(shm)
+    p.files.made_shm = created
     p.files.shm_rw = true
-    if made.1 { p.shm_needs_sole_owner = .Some(made.0.id) }
-    let shm = made.0
+    if created { p.shm_needs_sole_owner = .Some(shm.id) }
     let raw = shm.raw
     let span: u64 = GUARD_SQLITE_SHM_DMS - GUARD_WAL_WRITE_LOCK
-    match guard_join_shm_dms(p.files, raw, .FileId(shm.id))? {
+    match guard_join_shm_dms(p.files, raw, .FileId(shm.id), input_links(p.lease.access))? {
         .FirstOwner => guard_attach_first_index(mut p, shm, main, size, span)?,
         .Live(pin) => {
+            // A peer initialized the index first, so treat it as adopted.
+            p.files.made_shm = false
             p.lease.guard = .Live(pin)
             p.read_lock_held = true
             p.shm_needs_sole_owner = .None
@@ -171,28 +185,51 @@ priv fn guard_main_alone(raw: i32) -> bool needs { std.sys.Fs } fails { Error } 
     true
 }
 
-/// Claim a missing index name exclusively so this lease knows it made it, or
-/// open the one a racing opener made. Any refusal to create or open it for
-/// writing means no index here, and no file is left behind.
-priv fn guard_create_shm(name: str, strict: bool) -> Option<(FileRef, bool)> needs { std.sys.Fs } fails { Error } {
-    let made: Option<FileRef> = try { .Some(create_exclusive_file(name, true)?) } catch {
-        Error.Busy => .None,
-        Error.Io => if strict { fail Error.Io } else { return .None },
-        e => fail e,
-    }
-    if made is .Some(held) { return .Some((held, true)) }
-    let .Some(st) = regular_stat(name)? else { fail Error.Busy }
-    let held: FileRef = try { guard_open_existing(name, .ReadWrite, st)? } catch {
-        Error.Io => if strict { fail Error.Io } else { return .None },
-        e => fail e,
-    }
-    .Some((held, false))
+/// Whether a caller requires a writable WAL index or may fall back to Watch.
+@derive(Copy, Eq)
+priv enum ShmCreate { Optional, Required }
+
+/// Outcome of creating or opening an unlocked WAL index file.
+@derive(Copy)
+priv enum ShmOpen {
+    /// Created by this call and still empty when reopened read-write.
+    Created(FileRef),
+    /// Created by a peer, or created here and already populated before reopen.
+    Adopted(FileRef),
+    /// An optional reader could not create or open the index for writing.
+    Unavailable,
 }
 
-priv fn guard_same_shm(f: Files, shm: FileRef) -> std.sys.Stat needs { std.sys.Fs } fails { Error } {
-    let got = guard_verify_slot(shm.raw, f.shm_name)?
-    if got.file_id() != .Some(shm.id) { fail Error.Busy }
-    got
+/// Claim a missing index name exclusively so this lease knows it made it, or
+/// open the one a racing opener made. Never unlinks a created name: once
+/// visible, a peer holding a shared main lock may already have opened and
+/// populated the same inode, so that case is returned as Adopted to join via
+/// the DMS lock. A reader may continue without an index only when its
+/// subsequent namespace check still finds the name absent.
+priv fn guard_create_shm(
+    name: str, mode: ShmCreate,
+) -> ShmOpen needs { std.sys.Fs } fails { Error } {
+    match move (try std.sys.Fs.open(name, .CreateNew)) {
+        .Ok(fd) => return match finish_claimed_file(name, move fd, .Single)? {
+            .Empty(file) => .Created(file),
+            .Populated(file) => .Adopted(file),
+        },
+        .Err(e) => {
+            if !(e.kind is .Exists) {
+                if mode is .Optional { return .Unavailable }
+                fail io_to_err(e)
+            }
+        }
+    }
+    let .Some(st) = regular_stat(name)? else { fail Error.Busy }
+    let access: Access = if mode is .Required { .SharedWriter } else { .Reader }
+    let (held, writable) = guard_open_shm(name, st, access)?
+    if !writable {
+        let slot: Option<FileRef> = .Some(held)
+        close_slot(mut slot)
+        return .Unavailable
+    }
+    .Adopted(held)
 }
 
 priv fn guard_unlock(raw: i32, start: u64, len: u64) needs { std.sys.Fs } fails { Error } {
@@ -234,7 +271,7 @@ priv fn guard_truncate(raw: i32, len: u64) needs { std.sys.Fs } fails { Error } 
         try std.sys.Fs.truncate(fd, len)
     }) {
         .Ok(_) => (),
-        .Err(_) => fail Error.Io,
+        .Err(e) => fail io_to_err(e),
     }
 }
 
@@ -244,6 +281,7 @@ priv fn guard_truncate(raw: i32, len: u64) needs { std.sys.Fs } fails { Error } 
 /// fails here exactly as the unlocked scan would have refused it.
 priv fn guard_recover(mut p: Pager, shm: FileRef, size: u64) needs { std.sys.Fs } fails { Error } {
     guard_shm_distinct(p.files, shm.id)?
+    check_name(p.files.shm_name, shm, .Single)?
     let raw = shm.raw
     guard_truncate(raw, 0)?
     let part = std.bytes.Bytes.zeroed(GUARD_SHM_REGION)
@@ -354,14 +392,14 @@ priv fn guard_retire(f: Files) needs { std.sys.Fs } fails { Error } {
     let .Some(main) = f.main else { return }
     if !guard_try_slot(shm.raw, .RangeExclusive { start: GUARD_WAL_WRITE_LOCK, len: GUARD_SQLITE_SHM_DMS - GUARD_WAL_WRITE_LOCK + 1 })? { return }
     // A main this process cannot write keeps its index.
-    let fd: std.os.Fd = try { std.sys.Fs.open(f.path, .ReadWrite)? } catch { e => fail Error.Io }
+    let fd: std.os.Fd = try { std.sys.Fs.open(f.path, .ReadWrite)? } catch { e => fail io_to_err(e) }
     defer std.sys.close_quiet(move fd)
-    let got = verify_locked_path(f.path, fd)?
+    let got = verify_locked_path(f.path, fd, .AllowAliases)?
     if got.file_id() != .Some(main.id) { return }
     guard_unlock(main.raw, GUARD_LOCK_START, GUARD_LOCK_LEN)?
     if !guard_try_lock(fd, .RangeExclusive { start: GUARD_LOCK_START, len: GUARD_LOCK_LEN })? { return }
-    check_name(f.shm_name, shm)?
-    try { std.sys.Fs.remove(f.shm_name)? } catch { e => fail Error.Io }
+    check_name(f.shm_name, shm, .Single)?
+    try { std.sys.Fs.remove(f.shm_name)? } catch { e => fail io_to_err(e) }
 }
 
 // ---- Live index map: header reads without descriptor I/O ---------------------
@@ -372,13 +410,17 @@ priv fn guard_retire(f: Files) needs { std.sys.Fs } fails { Error } {
 /// SQLite and [[std.SharedReadMap]], a hostile external truncation raises `SIGBUS`.
 /// A writable index descriptor maps once, read-write over whole regions: reads
 /// go through that map too, and the pager reaches it through the weak [[ShmRw]]
-/// handle it is given. Otherwise the view is read-only.
-pub linear struct ShmMap { priv id: std.sys.FileId, priv map: std.SharedReadMap, priv rw: std.SharedReadWriteMap }
+/// handle it is given. Otherwise the view is read-only. The private variants
+/// keep a borrowed map from exposing the writable mapping's handle.
+pub linear enum ShmMap {
+    priv ReadOnly { id: std.sys.FileId, map: std.SharedReadMap },
+    priv ReadWrite { id: std.sys.FileId, map: std.SharedReadWriteMap },
+}
 
 /// The pager's weak reference to the writable map [[ShmMap]] owns: a closed map
 /// stops pinning, so a stale handle only sends the caller back to descriptor I/O.
 @derive(Copy)
-priv struct ShmRw { pub id: std.sys.FileId, pub handle: std.SharedRwHandle }
+priv struct ShmRw { priv id: std.sys.FileId, priv handle: std.SharedRwHandle }
 
 /// Map the index a live pin holds. Under the shared DMS nobody truncates or
 /// rebuilds it, so the mapped prefix stays backed for the whole pin.
@@ -387,18 +429,21 @@ priv fn shm_map_open(mut p: Pager) -> Option<ShmMap> needs { std.sys.Fs } {
     if !(p.lease.guard is .Live) || p.phase is .Poisoned { return .None }
     let .Some(shm) = p.files.shm else { return .None }
     if shm.raw < 0 { return .None }
+    // A new writable mapping is optional; a moved or unlinked pinned lease
+    // can keep using its descriptor without granting a new mapping.
+    if p.files.shm_rw && (try check_name(p.files.shm_name, shm, .Single)) is .Err(_) { return .None }
     let fd = std.os.from_raw(shm.raw)
     defer { let _ = std.os.into_raw(move fd) }
     let rw = if p.files.shm_rw { shm_rw_map(fd) } else { std.SharedReadWriteMap.empty() }
     if rw.is_live() {
         p.io.shm_rw = .Some(ShmRw { id: shm.id, handle: rw.handle() })
-        return .Some(ShmMap { id: shm.id, map: std.SharedReadMap.empty(), rw })
+        return .Some(.ReadWrite { id: shm.id, map: move rw })
     }
     let _ = (try std.SharedReadWriteMap.close(move rw)).ok()
     match move (try std.sys.Fs.mmap_shm_ro_fd(fd)) {
         .Ok(m) => {
             if m.is_live() && m.len() >= GUARD_SHM_PREFIX {
-                return .Some(ShmMap { id: shm.id, map: m, rw: std.SharedReadWriteMap.empty() })
+                return .Some(.ReadOnly { id: shm.id, map: move m })
             }
             let _ = (try std.SharedReadMap.close(move m)).ok()
             .None
@@ -408,11 +453,32 @@ priv fn shm_map_open(mut p: Pager) -> Option<ShmMap> needs { std.sys.Fs } {
 }
 
 /// The mapped length: the writable map when there is one, else the read-only one.
-fn ShmMap.len(m: ShmMap) -> u64 { if m.rw.is_live() { m.rw.len() } else { m.map.len() } }
+pub fn ShmMap.len(m: ShmMap) -> u64 {
+    match m {
+        .ReadOnly { map, .. } => map.len(),
+        .ReadWrite { map, .. } => map.len(),
+    }
+}
 
-/// The index word at `at`, one acquire load through whichever map [[ShmMap]] holds.
-fn ShmMap.load_u32_le(m: ShmMap, at: u64) -> u32 {
-    if m.rw.is_live() { m.rw.load_u32_le(at) } else { m.map.load_u32_le(at) }
+/// Reads the little-endian index word at byte `at`, or `0` outside the map. At an aligned address
+/// this uses one acquire atomic word load; otherwise four acquire atomic byte loads may tear
+/// under concurrent modification.
+pub fn ShmMap.load_u32_le(m: ShmMap, at: u64) -> u32 {
+    match m {
+        .ReadOnly { map, .. } => map.load_u32_le(at),
+        .ReadWrite { map, .. } => map.load_u32_le(at),
+    }
+}
+
+/// Copies `dst.len()` bytes at `at` from `m` into `dst` via the owner-side
+/// `copy_out` (ascending acquire loads, no pin), returning `dst.len()` or `0`
+/// when outside the map.
+@inline
+priv fn shm_map_copy_out(m: ShmMap, at: u64, mut dst: [u8]) -> u64 {
+    match m {
+        .ReadOnly { map, .. } => map.copy_out(at, mut dst),
+        .ReadWrite { map, .. } => map.copy_out(at, mut dst),
+    }
 }
 
 /// A read-write map of the index's whole regions, or the empty map when the
@@ -429,9 +495,10 @@ priv fn shm_rw_map(fd: std.os.Fd) -> std.SharedReadWriteMap needs { std.sys.Fs }
 }
 
 pub fn ShmMap.close(move m: ShmMap) {
-    let ShmMap { map, rw, .. } = move m
-    let _ = (try std.SharedReadMap.close(move map)).ok()
-    let _ = (try std.SharedReadWriteMap.close(move rw)).ok()
+    match move m {
+        .ReadOnly { map, .. } => { let _ = (try std.SharedReadMap.close(move map)).ok() },
+        .ReadWrite { map, .. } => { let _ = (try std.SharedReadWriteMap.close(move map)).ok() },
+    }
 }
 
 /// An empty map list, for a caller with no live view of the index.
@@ -445,16 +512,18 @@ priv fn drop_shm_maps(move maps: Vec<ShmMap>) {
 priv fn shm_map_fits(maps: [ShmMap], p: Pager) -> bool {
     if maps.len == 0 || !(p.lease.guard is .Live) || p.phase is .Poisoned { return false }
     let .Some(shm) = p.files.shm else { return false }
-    maps[0].id == shm.id
+    match maps[0] {
+        .ReadOnly { id, .. } | .ReadWrite { id, .. } => id == shm.id,
+    }
 }
 
 /// Whether a writable map reaches the index region the committed log ends in.
 /// A log grown past it is remapped (sync_shm_map), so later commits publish
 /// through the map instead of the descriptor.
 priv fn shm_map_covers(maps: [ShmMap], p: Pager) -> bool {
-    if maps.len == 0 || !maps[0].rw.is_live() { return true }
+    if maps.len() == 0 || !(maps[0] is .ReadWrite { .. }) { return true }
     let .Wal(log) = p.snap.base else { return true }
-    (shm_region(log.committed.frames.to_u64()) + 1) * GUARD_SHM_REGION <= maps[0].rw.len()
+    (shm_region(log.committed.frames.to_u64()) + 1) * GUARD_SHM_REGION <= maps[0].len()
 }
 
 // ---- WAL concurrency: busy waits, transaction locks and index publication ---
@@ -473,6 +542,7 @@ priv fn guard_wait_for_slot(mut p: Pager, raw: i32, mode: std.os.FlockMode, dead
     let wait = GUARD_WAIT_MIN_NS
     loop {
         if guard_try_slot(raw, mode)? { return true }
+        if deadline == 0 { return false }
         let now = std.perf.now_ns()
         if now >= deadline { return false }
         let nap = std.num.min(deadline - now, wait)
@@ -503,9 +573,9 @@ priv fn verify_writer_names(p: Pager) needs { std.sys.Fs } fails { Error } {
     if descriptor_pinned_wal(p) { return }
     // A peer that opened before the first WAL existed sees the new -wal name
     // here; refresh_pager_in adopts it on the next statement boundary.
-    guard_verify_names_mode(p.files, true)?
+    guard_verify_names_mode(p.files, true, .Single)?
     let .Some(shm) = p.files.shm else { fail Error.Busy }
-    check_name(p.files.shm_name, shm)?
+    check_name(p.files.shm_name, shm, .Single)?
 }
 
 /// Sample the published header through an already-pinned writable map.
@@ -543,7 +613,7 @@ priv fn sample_published(mut p: Pager) -> Option<Published> needs { std.sys.Fs }
 priv fn sample_published_mapped(mut p: Pager, maps: [ShmMap]) -> Option<Published> needs { std.sys.Fs } fails { Error } {
     if !(p.lease.guard is .Live) { return .None }
     if shm_map_fits(maps, p) {
-        if maps[0].rw.is_live() {
+        if maps[0] is .ReadWrite { .. } {
             if p.files.shm is .Some(shm) {
                 match move rw_pin(p, shm) {
                     .Some(pin) => {
@@ -626,7 +696,7 @@ priv fn repin_live_in(mut p: Pager, deadline: u64, maps: [ShmMap]) needs { std.s
     let backoff = GUARD_WAIT_MIN_NS
     loop {
         let fd = std.os.from_raw(raw)
-        let got = try guard_pin_live_keep(fd, rights, keep, live, mut p.io.index, mut p.io.confirm)
+        let got = try guard_pin_live_keep(fd, rights, keep, live, mut p.io.index, mut p.io.confirm, .None)
         let _ = std.os.into_raw(move fd)
         match got {
             .Ok(.Pinned(pin)) => {

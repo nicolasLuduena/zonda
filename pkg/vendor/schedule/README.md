@@ -1,6 +1,6 @@
 # schedule
 
-Pure-Blood, zero-allocation, composable retry and repeat schedules with an inline fixed-capacity AST, epoch-stamped state bound into `Driver`, saturating `u64` nanosecond math, deterministic jitter, and no capabilities or FFI (`caps: []`).
+Pure-Blood, zero-allocation, composable retry and repeat schedules with an inline fixed-capacity AST, epoch-stamped state bound into `Driver`, saturating `u64` nanosecond math, deterministic jitter, and no FFI. Only the runners need a capability, `std.sys.Clock`, so the package declares `caps: [.Clock]`.
 
 ## Files
 

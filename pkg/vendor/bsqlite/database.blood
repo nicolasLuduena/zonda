@@ -31,9 +31,8 @@ pub fn Database.open_with_key(path: str, key: std.crypto.SipKey) -> Database nee
     db
 }
 
-/// Open a read-only database. Delegates to `Database.open_with_key` with the
-/// all-zero `SipKey` until the `P3c` caller migration switches `open*` to
-/// `needs { std.sys.Fs, std.sys.Random }`.
+/// Open a read-only database. Uses an all-zero hash key; for untrusted data, call
+/// `Database.open_with_key` with `std.crypto.SipKey.random()`.
 pub fn Database.open(path: str) -> Database needs { std.sys.Fs } fails { Error } {
     Database.open_with_key(path, default_hash_key())?
 }
@@ -52,17 +51,17 @@ priv fn ensure_parent_dir(path: str, flavor: std.path.PathFlavor) -> str needs {
             if st.kind is .Symlink {
                 let target = try {
                     std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(parent))?
-                } catch { std.sys.IoError { .. } => fail Error.Io }
+                } catch { e => fail io_to_err(e) }
                 if target.kind is .Dir { return parent }
                 fail Error.Io
             }
             fail Error.Io
         }
-        .Err(std.sys.IoError { kind, .. }) => {
-            if !(kind is .NotFound) { fail Error.Io }
+        .Err(e) => {
+            if !(e.kind is .NotFound) { fail io_to_err(e) }
         }
     }
-    try { std.sys.Fs.make_dir_all(parent)? } catch { std.sys.IoError { .. } => fail Error.Io }
+    try { std.sys.Fs.make_dir_all(parent)? } catch { e => fail io_to_err(e) }
     parent
 }
 
@@ -83,9 +82,8 @@ pub fn Database.open_writer_with_key(path: str, scratch: str, key: std.crypto.Si
 
 /// Acquire and prove once, before accepting SQL. Empty scratch selects
 /// the database parent. A missing database stays virtual until publication.
-/// Delegates to `Database.open_writer_with_key` with the all-zero `SipKey`
-/// until the `P3c` caller migration switches `open*` to
-/// `needs { std.sys.Fs, std.sys.Random }`.
+/// Uses an all-zero hash key; for untrusted data, call `Database.open_writer_with_key`
+/// with `std.crypto.SipKey.random()`.
 pub fn Database.open_writer(path: str, scratch: str) -> Database needs { std.sys.Fs } fails { Error } {
     Database.open_writer_with_key(path, scratch, default_hash_key())?
 }
@@ -112,9 +110,8 @@ pub fn Database.open_writer_trusted_with_key(path: str, scratch: str, key: std.c
 /// `PRAGMA integrity_check` checks live B-trees and secondary index contents,
 /// not full freelist or page ownership (`prove_free`); use standard
 /// `Database.open_writer` (full writer admission) when full freelist and
-/// page-ownership verification is required. Delegates to
-/// `Database.open_writer_trusted_with_key` with the all-zero `SipKey` until the
-/// `P3c` caller migration switches `open*` to `needs { std.sys.Fs, std.sys.Random }`.
+/// page-ownership verification is required. Uses an all-zero hash key;
+/// `Database.open_writer_trusted_with_key` takes your own.
 pub fn Database.open_writer_trusted(path: str, scratch: str) -> Database needs { std.sys.Fs } fails { Error } {
     Database.open_writer_trusted_with_key(path, scratch, default_hash_key())?
 }
@@ -138,9 +135,8 @@ pub fn Database.open_rw_with_key(path: str, key: std.crypto.SipKey) -> Database 
 
 /// Open (or create lazily on first commit) a writable database using its parent
 /// directory for any temporary spill files, creating missing parent directories
-/// automatically. Delegates to `Database.open_rw_with_key` with the all-zero
-/// `SipKey` until the `P3c` caller migration switches `open*` to
-/// `needs { std.sys.Fs, std.sys.Random }`.
+/// automatically. Uses an all-zero hash key; for untrusted data, call
+/// `Database.open_rw_with_key` with `std.crypto.SipKey.random()`.
 pub fn Database.open_rw(path: str) -> Database needs { std.sys.Fs } fails { Error } {
     Database.open_rw_with_key(path, default_hash_key())?
 }
@@ -158,18 +154,21 @@ pub fn Database.open_rw_trusted_with_key(path: str, key: std.crypto.SipKey) -> D
 /// while opening via `Database.open_writer_trusted`, skipping the full-database
 /// B-tree and freelist admission walk and treating secondary indexes as
 /// consistent with their tables. Strictly for caller-vouched local databases;
-/// never use on untrusted or attacker-controlled files. Delegates to
-/// `Database.open_rw_trusted_with_key` with the all-zero `SipKey` until the
-/// `P3c` caller migration switches `open*` to `needs { std.sys.Fs, std.sys.Random }`.
+/// never use on untrusted or attacker-controlled files. Uses an all-zero hash key;
+/// `Database.open_rw_trusted_with_key` takes your own.
 pub fn Database.open_rw_trusted(path: str) -> Database needs { std.sys.Fs } fails { Error } {
     Database.open_rw_trusted_with_key(path, default_hash_key())?
 }
 
-pub fn Database.close(move db: Database) needs { std.sys.Fs } {
+priv fn close_database_with(move db: Database, mode: WalClose) needs { std.sys.Fs } {
     let Database { session, family, shm, .. } = move db
     retire_family(move family)
     drop_shm_maps(move shm)
-    close_session(move session)
+    close_session_with(move session, mode)
+}
+
+pub fn Database.close(move db: Database) needs { std.sys.Fs } {
+    close_database_with(move db, .Checkpoint)
 }
 
 /// Keep the index map in step with the pager's pin: drop a view of any other
@@ -245,7 +244,8 @@ pub fn Database.set_busy_timeout(mut db: Database, timeout: std.time.Duration) {
     db.session.pager.busy_timeout_ms = clamp_busy_timeout(timeout.ns / 1_000_000)
 }
 
-/// The API boundary. A named DELETE writer proves its names at every call.
+/// A named DELETE writer checks names at entry, except for private edits
+/// under the transaction's exclusive main lock (step_idle).
 /// A descriptor-pinned read looks up none (check_read_lease): a shared
 /// writer's names are proved when it takes the write lock and again at
 /// COMMIT, and an EXCLUSIVE WAL lease's before each write or command. A
@@ -262,6 +262,7 @@ priv fn db_synthetic_busy(db: Database) -> bool {
 
 @inline
 priv fn db_check_lease(db: Database) needs { std.sys.Fs } fails { Error } {
+    if windows_wal_statement_pinned(db.session.pager) { return }
     if writer_access(db.session.pager.lease.access) { check_read_lease(db.session.pager)? }
     else { watch_lease(db.session.pager)? }
 }
@@ -298,6 +299,7 @@ priv fn step_idle(mut db: Database, plan: PreparedSql) needs { std.sys.Fs } fail
         }
         if !catalog_current(db.session) { db.session.pager.err_primary = ABI_BUSY; fail Error.Busy }
     }
+    if writes && plan.body is .Data && plan.columns.len() == 0 && pinned_rollback_edit(db.session.pager) { return }
     db_check_lease(db)?
     if writes && !db.session.pager.tx_write_lock && !(db.session.pager.lease.scope is .PrivateVolume) {
         // An automatic write takes its uncontended write lock here, and that
@@ -322,7 +324,7 @@ pub fn Database.exec(mut db: Database, sql: str) -> Outcome needs { std.sys.Fs }
     // A script may switch journal modes before a later statement fails.
     defer sync_shm_map(mut db)
     let done = run_statements(mut db.session, sql, false, mut out)?
-    check_lease(db.session.pager)?
+    if !windows_wal_statement_pinned(db.session.pager) { check_lease(db.session.pager)? }
     let res = done
     res.changes = db.session.pager.sql.changes
     res.total_changes = db.session.pager.sql.total_changes
@@ -668,6 +670,7 @@ priv fn direct_read(mut p: Pager, schema: Schema, d: DirectRead, values: [OwnedV
 
 priv fn typed_query(mut db: Database, sql: str, params: [OwnedVal], mut rel: Relation, mut out: Output) -> Outcome needs { std.sys.Fs } fails { Error } {
     ensure_fresh_session_in(mut db.session, db.shm.view_linear())?
+    fts_flush(mut db.session)?
     if db.session.pager.files.shm is .Some && db.shm.is_empty_linear() && db.shm_tried is .None { sync_shm_map(mut db) }
     fresh_catalog(mut db.session)?
     let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
@@ -692,9 +695,42 @@ priv fn typed_query(mut db: Database, sql: str, params: [OwnedVal], mut rel: Rel
     result
 }
 
-/// Bind ? and ?NNN as typed values. Arity mismatches are errors, including an
-/// extra argument. One argument reused in an inner SELECT has the same index.
+@inline
+priv fn sql_starts_with_pragma(sql: str) -> bool {
+    let first = lex_at(sql, 0)
+    tok_is(sql, first, "PRAGMA")
+}
+
+priv fn pragma_query_params(mut db: Database, sql: str, params: [OwnedVal]) -> RowSet needs { std.sys.Fs } fails { Error } {
+    if params.len != 0 {
+        clear_pager_err(mut db.session.pager)
+        fail Error.Usage
+    }
+    returning_params_with_cap(mut db, sql, params, MAX_RETAINED)?
+}
+
+priv fn write_rowset_tsv(rs: RowSet, header: bool, fd: i32) -> Outcome needs { std.sys.Fs } fails { Error } {
+    let out = Output.memory()
+    if header && rs.rows.len() > 0 && rs.columns.len() > 0 {
+        for k in 0..rs.columns.len() {
+            if k > 0 { put_byte(mut out, '\t')? }
+            put_bytes(mut out, rs.columns[k].name)?
+        }
+        put_byte(mut out, '\n')?
+    }
+    for row in rs.rows { render_row_vals(row, mut out)? }
+    out.publish(fd)?
+    rs.outcome
+}
+
+/// Execute a single `SELECT`, `VALUES`, `WITH ... SELECT`, or `PRAGMA` statement
+/// with `?`, `?NNN`, and named parameter bindings (`PRAGMA` takes zero bindings).
+/// Arity mismatches are errors, including an extra argument. One argument reused
+/// in an inner `SELECT` has the same index.
 pub fn Database.query_params(mut db: Database, sql: str, params: [OwnedVal]) -> RowSet needs { std.sys.Fs } fails { Error } {
+    if sql_starts_with_pragma(sql) {
+        return pragma_query_params(mut db, sql, params)?
+    }
     errdefer signal_poison(mut db)
     clear_pager_err(mut db.session.pager)
     db_check_active_entry(mut db)?
@@ -715,13 +751,20 @@ pub fn Database.query_params(mut db: Database, sql: str, params: [OwnedVal]) -> 
     RowSet { columns: cols, rows, outcome }
 }
 
+/// Execute a single parameterless `SELECT`, `VALUES`, `WITH ... SELECT`, or `PRAGMA` statement.
 pub fn Database.query(mut db: Database, sql: str) -> RowSet needs { std.sys.Fs } fails { Error } {
     db.query_params(sql, [])?
 }
 
-/// Publishes raw TSV only after the bound query and final snapshot check succeed.
-/// The descriptor belongs to the caller and remains open, even on failure.
+/// Publishes raw TSV only after the bound query (`SELECT`/`VALUES`/`WITH`/`PRAGMA`) and final
+/// snapshot check succeed. The descriptor belongs to the caller and remains open, even on failure.
 pub fn Database.write_tsv_params(mut db: Database, sql: str, params: [OwnedVal], header: bool, fd: i32) -> Outcome needs { std.sys.Fs } fails { Error } {
+    if sql_starts_with_pragma(sql) {
+        clear_pager_err(mut db.session.pager)
+        if fd < 0 { fail Error.Usage }
+        let rs = pragma_query_params(mut db, sql, params)?
+        return write_rowset_tsv(rs, header, fd)?
+    }
     errdefer signal_poison(mut db)
     clear_pager_err(mut db.session.pager)
     db_check_active_entry(mut db)?
@@ -735,6 +778,7 @@ pub fn Database.write_tsv_params(mut db: Database, sql: str, params: [OwnedVal],
         }
     }
     ensure_fresh_session_in(mut db.session, db.shm.view_linear())?
+    fts_flush(mut db.session)?
     if db.session.pager.files.shm is .Some && db.shm.is_empty_linear() && db.shm_tried is .None { sync_shm_map(mut db) }
     fresh_catalog(mut db.session)?
     let .Some(cat) = db.session.catalog else { fail Error.Corrupt }

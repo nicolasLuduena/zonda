@@ -52,46 +52,35 @@ priv const MENU_INVALID_FLAGS_MASK: u8 = ~(MENU_FLAG_ENABLED | MENU_FLAG_CHECKED
 // --- Scalar validation & shortcut helpers ---
 
 @inline
-priv fn mn_is_disallowed_scalar(cp: u32) -> bool {
-    cp <= 0x1Fu32
-        || cp == 0x7Fu32
-        || (cp >= 0x80u32 && cp <= 0x9Fu32)
-        || cp == 0x00ADu32
-        || cp == 0x061Cu32
-        || cp == 0x180Eu32
-        || (cp >= 0x200Bu32 && cp <= 0x200Du32)
-        || cp == 0x200Eu32
-        || cp == 0x200Fu32
-        || cp == 0x2028u32
-        || cp == 0x2029u32
-        || (cp >= 0x202Au32 && cp <= 0x202Eu32)
-        || (cp >= 0x2060u32 && cp <= 0x2064u32)
-        || (cp >= 0x2066u32 && cp <= 0x2069u32)
-        || cp == 0xFEFFu32
-        || (cp >= 0xFFF9u32 && cp <= 0xFFFBu32)
-        || (cp >= 0xE0000u32 && cp <= 0xE007Fu32)
+priv fn menu_is_valid_char_scalar(cp: u32) -> bool {
+    cp <= 0x10_FFFFu32
+        && !(cp >= 0xD800u32 && cp <= 0xDFFFu32)
+        && !ui.tokens.is_hidden_or_control(cp)
 }
 
 @inline
-priv fn mn_normalize_char_code(cp: u32) -> u32 {
-    if cp == 0u32
-        || (cp >= 0xD800u32 && cp <= 0xDFFFu32)
-        || cp > 0x10_FFFFu32
-        || mn_is_disallowed_scalar(cp)
-    {
-        return 0u32
-    }
+priv fn menu_is_valid_key_code(cp: u32) -> bool {
+    cp == ui.tokens.KEY_TAB
+        || cp == ui.tokens.KEY_ENTER
+        || cp == ui.tokens.KEY_ESCAPE
+        || cp == ui.tokens.KEY_BACKSPACE
+        || menu_is_valid_char_scalar(cp)
+}
+
+@inline
+priv fn menu_normalize_char_code(cp: u32) -> u32 {
+    if !menu_is_valid_char_scalar(cp) { return 0u32 }
     if cp >= 0x41u32 && cp <= 0x5Au32 { cp + 32u32 } else { cp }
 }
 
 @inline
-priv fn mn_single_scalar_chord(ch: str, mods: ui.Mods) -> ui.KeyChord {
+priv fn menu_single_scalar_chord(ch: str, mods: ui.Mods) -> ui.KeyChord {
     let n: u64 = ch.len()
     if n == 0u64 { return ui.KeyChord { key_code: 0u32, mods: 0u16 } }
     let d: std.text.Decoded = std.text.decode_char(ch, 0u64)
     if d.len != n { return ui.KeyChord { key_code: 0u32, mods: 0u16 } }
     let cp: u32 = d.c
-    let norm: u32 = mn_normalize_char_code(cp)
+    let norm: u32 = menu_normalize_char_code(cp)
     if norm == 0u32 { return ui.KeyChord { key_code: 0u32, mods: 0u16 } }
     ui.KeyChord { key_code: norm, mods: ui.mods_to_bits(mods) }
 }
@@ -102,26 +91,23 @@ priv fn mn_single_scalar_chord(ch: str, mods: ui.Mods) -> ui.KeyChord {
 /// ASCII uppercase letters `'A'..='Z'` are folded to lowercase so `ui.cmd("S") == ui.cmd("s")`.
 /// Returns `KeyChord { key_code: 0, mods: 0 }` (ignored by `Menu.key`) when `ch` is empty,
 /// spans more than one scalar, or is a control, bidi, or invisible format character.
-@budget(max_heap_allocs: 0)
 pub fn cmd(ch: str) -> ui.KeyChord {
-    mn_single_scalar_chord(ch, ui.Mods { cmd: true })
+    menu_single_scalar_chord(ch, ui.Mods { cmd: true })
 }
 
 /// Builds a primary-modifier plus `Shift` shortcut for the single printable scalar `ch`.
 ///
 /// `cmd` maps to `Command` on macOS and `Ctrl` on Linux/Windows (matching `ui.engine.mac_mods`).
 /// ASCII uppercase letters are folded to lowercase; invalid inputs return `key_code == 0`.
-@budget(max_heap_allocs: 0)
 pub fn cmd_shift(ch: str) -> ui.KeyChord {
-    mn_single_scalar_chord(ch, ui.Mods { cmd: true, shift: true })
+    menu_single_scalar_chord(ch, ui.Mods { cmd: true, shift: true })
 }
 
 /// Builds an `Option`/`Alt` shortcut for the single printable scalar `ch`.
 ///
 /// ASCII uppercase letters are folded to lowercase; invalid inputs return `key_code == 0`.
-@budget(max_heap_allocs: 0)
 pub fn alt(ch: str) -> ui.KeyChord {
-    mn_single_scalar_chord(ch, ui.Mods { opt: true })
+    menu_single_scalar_chord(ch, ui.Mods { opt: true })
 }
 
 /// Builds a shortcut chord from a `ui.KeyIn` and `ui.Mods`, returning `KeyChord { key_code: 0,
@@ -131,11 +117,10 @@ pub fn alt(ch: str) -> ui.KeyChord {
 ///
 /// ASCII uppercase letters in `KeyIn.Char` are folded to lowercase. `mods.cmd` maps to `Command`
 /// on macOS and `Ctrl` on Linux/Windows (matching `ui.engine.mac_mods`).
-@budget(max_heap_allocs: 0)
 pub fn keys(key: ui.KeyIn, mods: ui.Mods) -> ui.KeyChord {
     match key {
         ui.KeyIn.Char { ch } => {
-            let norm: u32 = mn_normalize_char_code(ch)
+            let norm: u32 = menu_normalize_char_code(ch)
             if norm == 0u32 {
                 ui.KeyChord { key_code: 0u32, mods: 0u16 }
             } else {
@@ -152,7 +137,7 @@ pub fn keys(key: ui.KeyIn, mods: ui.Mods) -> ui.KeyChord {
 /// controls, and invisible format/spoofing characters (soft hyphen, Mongolian vowel separator,
 /// zero-width/invisible operators, BOM, interlinear annotations, and tag characters), then
 /// truncates at a valid UTF-8 scalar boundary to at most `MAX_MENU_LABEL_BYTES`.
-priv fn mn_sanitize_label(label: str) -> str {
+priv fn menu_sanitize_label(label: str) -> str {
     let n: u64 = label.len()
     if n == 0u64 { return "" }
     if n <= ui.MAX_MENU_LABEL_BYTES {
@@ -178,7 +163,7 @@ priv fn mn_sanitize_label(label: str) -> str {
         let step: u64 = d.len
         if step == 0u64 { break }
         let cp: u32 = d.c
-        if !mn_is_disallowed_scalar(cp) {
+        if !ui.tokens.is_hidden_or_control(cp) {
             if step > ui.MAX_MENU_LABEL_BYTES - written { break }
             out.push_char(d.c)
             written += step
@@ -225,12 +210,6 @@ pub struct Menu<Msg> {
     priv overflowed: bool
 }
 
-@inline
-priv fn mn_item_count<Msg>(m: ui.Menu<Msg>) -> u64 {
-    let n: u64 = m.msgs.len()
-    if n == 0u64 { 0u64 } else { n - 1u64 }
-}
-
 /// Creates an empty `Menu` whose first item receives command ID `1`.
 pub fn Menu.new<Msg>() -> ui.Menu<Msg> {
     ui.Menu.with_base_id<Msg>(1u32)
@@ -273,15 +252,17 @@ pub fn Menu.node_count<Msg>(m: ui.Menu<Msg>) -> u64 {
 }
 
 /// Returns the number of `Item` entries added to `m` (regardless of whether `take` removed them).
+@inline
 pub fn Menu.item_count<Msg>(m: ui.Menu<Msg>) -> u64 {
-    mn_item_count(m)
+    let n: u64 = m.msgs.len()
+    if n == 0u64 { 0u64 } else { n - 1u64 }
 }
 
 /// Returns the next command ID that `Menu.item` will assign, or `.None` once the node capacity
 /// (`MAX_MENU_NODES`, accounting for reserved `SubmenuEnd` markers) is full or the ID range has
 /// reached `std.u32.MAX`.
 pub fn Menu.next_id<Msg>(m: ui.Menu<Msg>) -> Option<u32> {
-    let count: u64 = mn_item_count(m)
+    let count: u64 = m.item_count()
     if m.nodes.len() + m.reserved_ends >= ui.MAX_MENU_NODES
         || count > (std.u32.MAX - m.base_id).to_u64()
     {
@@ -297,7 +278,6 @@ pub fn Menu.overflowed<Msg>(m: ui.Menu<Msg>) -> bool {
 }
 
 /// Borrows the built pre-order node slice without copying.
-@budget(max_heap_allocs: 0)
 pub fn Menu.nodes<Msg>(m: ui.Menu<Msg>) -> [ui.MenuNode] {
     m.nodes.view_of()
 }
@@ -314,8 +294,8 @@ pub fn Menu.item<Msg>(mut m: ui.Menu<Msg>, label: str, move msg: Msg) {
         m.last_item = .None
         return
     }
-    let count: u64 = mn_item_count(m)
-    let clean: str = mn_sanitize_label(label)
+    let count: u64 = m.item_count()
+    let clean: str = menu_sanitize_label(label)
     let idx: u64 = m.nodes.len()
     m.nodes.push(ui.MenuNode.Item {
         id
@@ -333,7 +313,7 @@ pub fn Menu.item<Msg>(mut m: ui.Menu<Msg>, label: str, move msg: Msg) {
     m.last_item = .Some(idx)
 }
 
-priv fn mn_edit_last<Msg>(
+priv fn Menu.edit_last<Msg>(
     mut m: ui.Menu<Msg>,
     edit: |Option<ui.KeyChord>, bool, bool| -> (Option<ui.KeyChord>, bool, bool),
 ) {
@@ -361,31 +341,27 @@ priv fn mn_edit_last<Msg>(
 
 /// Sets or clears the shortcut chord on the immediately preceding item.
 ///
-/// When `chord.key_code == 0`, the item's shortcut is cleared to `.None`. Modifier bits outside
-/// `0x000F` (`MOD_SHIFT | MOD_ALT | MOD_CTRL | MOD_SUPER`) are masked off.
+/// When `chord.key_code` is not a valid menu key code (`KEY_TAB`, `KEY_ENTER`, `KEY_ESCAPE`,
+/// `KEY_BACKSPACE`, or a valid non-zero Unicode scalar outside surrogates and disallowed
+/// control/bidi/invisible format scalars), the item's shortcut is cleared to `.None`. Modifier
+/// bits outside `0x000F` (`MOD_SHIFT | MOD_ALT | MOD_CTRL | MOD_SUPER`) are masked off.
 pub fn Menu.key<Msg>(mut m: ui.Menu<Msg>, chord: ui.KeyChord) {
-    let next_chord: Option<ui.KeyChord> = if chord.key_code == 0u32 {
-        .None
-    } else {
+    let next_chord: Option<ui.KeyChord> = if menu_is_valid_key_code(chord.key_code) {
         .Some(ui.KeyChord { key_code: chord.key_code, mods: chord.mods & MENU_MODS_MASK })
+    } else {
+        .None
     }
-    mn_edit_last<Msg>(mut m, |_chord: Option<ui.KeyChord>, enabled: bool, checked: bool| -> (Option<ui.KeyChord>, bool, bool) {
-        (next_chord, enabled, checked)
-    })
+    m.edit_last { _chord, enabled, checked => (next_chord, enabled, checked) }
 }
 
 /// Sets whether the immediately preceding item is enabled.
 pub fn Menu.enabled<Msg>(mut m: ui.Menu<Msg>, on: bool) {
-    mn_edit_last<Msg>(mut m, |chord: Option<ui.KeyChord>, _enabled: bool, checked: bool| -> (Option<ui.KeyChord>, bool, bool) {
-        (chord, on, checked)
-    })
+    m.edit_last { chord, _enabled, checked => (chord, on, checked) }
 }
 
 /// Sets whether the immediately preceding item is checked.
 pub fn Menu.checked<Msg>(mut m: ui.Menu<Msg>, on: bool) {
-    mn_edit_last<Msg>(mut m, |chord: Option<ui.KeyChord>, enabled: bool, _checked: bool| -> (Option<ui.KeyChord>, bool, bool) {
-        (chord, enabled, on)
-    })
+    m.edit_last { chord, enabled, _checked => (chord, enabled, on) }
 }
 
 /// Appends a separator line and clears the active modifier target.
@@ -409,7 +385,7 @@ pub fn Menu.menu<Msg>(mut m: ui.Menu<Msg>, label: str, body: |mut ui.Menu<Msg>| 
         m.overflowed = true
         return
     }
-    let clean: str = mn_sanitize_label(label)
+    let clean: str = menu_sanitize_label(label)
     m.nodes.push(ui.MenuNode.SubmenuStart { label: move clean })
     m.depth += 1u8
     m.reserved_ends += 1u64
@@ -428,7 +404,7 @@ pub fn Menu.menu<Msg>(mut m: ui.Menu<Msg>, label: str, body: |mut ui.Menu<Msg>| 
 /// heap allocations (even when `m.msgs` is at exact capacity) without requiring `Msg: std.Storable`.
 pub fn Menu.take<Msg>(mut m: ui.Menu<Msg>, id: u32) -> Option<Msg> {
     if id < m.base_id { return .None }
-    let count: u64 = mn_item_count(m)
+    let count: u64 = m.item_count()
     let idx: u64 = (id - m.base_id).to_u64()
     if idx >= count { return .None }
     if m.msgs[idx] is .None { return .None }
@@ -448,7 +424,7 @@ pub fn Menu.take<Msg>(mut m: ui.Menu<Msg>, id: u32) -> Option<Msg> {
 /// payload message.
 pub fn Menu.is_enabled<Msg>(m: ui.Menu<Msg>, id: u32) -> bool {
     if id < m.base_id { return false }
-    if (id - m.base_id).to_u64() >= mn_item_count(m) { return false }
+    if (id - m.base_id).to_u64() >= m.item_count() { return false }
     let nodes: [ui.MenuNode] = m.nodes.view_of()
     let i: u64 = 0u64
     while i < nodes.len() {
@@ -482,13 +458,18 @@ pub fn Menu.encode<Msg>(m: ui.Menu<Msg>, mut out: std.bytes.Bytes) {
                 let flags: u8 = 0u8
                 if enabled { flags = flags | ui.MENU_FLAG_ENABLED }
                 if checked { flags = flags | ui.MENU_FLAG_CHECKED }
-                if chord is .Some(c) && c.key_code != 0u32 { flags = flags | ui.MENU_FLAG_HAS_KEY }
+                let valid_chord: Option<ui.KeyChord> = if chord is .Some(c) && menu_is_valid_key_code(c.key_code) {
+                    .Some(c)
+                } else {
+                    .None
+                }
+                if valid_chord is .Some(_) { flags = flags | ui.MENU_FLAG_HAS_KEY }
                 out.push_byte(ui.MENU_TAG_ITEM)
                 out.push_byte(flags)
                 out.push_u32_le(id)
                 out.push_u16_le(label.len().to_u16())
                 out.push_str(label)
-                if chord is .Some(c) && c.key_code != 0u32 {
+                if valid_chord is .Some(c) {
                     out.push_u32_le(c.key_code)
                     out.push_u16_le(c.mods & MENU_MODS_MASK)
                 }
@@ -551,7 +532,7 @@ pub enum MenuDecodeError {
     TooManyNodes { pub max: u64 }
 }
 
-priv fn mn_contains_id(ids: [u32], target: u32) -> bool {
+priv fn menu_contains_id(ids: [u32], target: u32) -> bool {
     let i: u64 = 0u64
     while i < ids.len() {
         if ids[i] == target { return true }
@@ -560,7 +541,7 @@ priv fn mn_contains_id(ids: [u32], target: u32) -> bool {
     false
 }
 
-priv fn mn_decode_label(bytes: [u8], at: u64, len: u64) -> str fails { ui.MenuDecodeError } {
+priv fn menu_decode_label(bytes: [u8], at: u64, len: u64) -> str fails { ui.MenuDecodeError } {
     if len == 0u64 { return "" }
     let label: str = try {
         std.text.from_utf8_slice(bytes[at..at + len])?
@@ -578,7 +559,7 @@ priv fn mn_decode_label(bytes: [u8], at: u64, len: u64) -> str fails { ui.MenuDe
             let d: std.text.Decoded = std.text.decode_char(label, i)
             if d.len == 0u64 { fail .InvalidUtf8 }
             let cp: u32 = d.c
-            if mn_is_disallowed_scalar(cp) { fail .InvalidLabel { at } }
+            if ui.tokens.is_hidden_or_control(cp) { fail .InvalidLabel { at } }
             i += d.len
         }
     }
@@ -608,14 +589,14 @@ pub fn decode_menu(bytes: [u8]) -> Vec<ui.MenuNode> fails { ui.MenuDecodeError }
             if (flags & MENU_INVALID_FLAGS_MASK) != 0u8 { fail .InvalidFlags { flags } }
             let id: u32 = std.bytes.load_u32_le(bytes, pos + 1u64)
             if id == 0u32 { fail .ZeroItemId }
-            if mn_contains_id(seen_ids.view_of(), id) { fail .DuplicateItemId { id } }
+            if menu_contains_id(seen_ids.view_of(), id) { fail .DuplicateItemId { id } }
             let label_len: u64 = std.bytes.load_u16_le(bytes, pos + 5u64).to_u64()
             pos += 7u64
             if label_len > ui.MAX_MENU_LABEL_BYTES {
                 fail .LabelTooLong { have: label_len, max: ui.MAX_MENU_LABEL_BYTES }
             }
             if n - pos < label_len { fail .Truncated { at: pos } }
-            let label: str = mn_decode_label(bytes, pos, label_len)?
+            let label: str = menu_decode_label(bytes, pos, label_len)?
             pos += label_len
             let enabled: bool = (flags & ui.MENU_FLAG_ENABLED) != 0u8
             let checked: bool = (flags & ui.MENU_FLAG_CHECKED) != 0u8
@@ -625,7 +606,7 @@ pub fn decode_menu(bytes: [u8]) -> Vec<ui.MenuNode> fails { ui.MenuDecodeError }
                 let key_code: u32 = std.bytes.load_u32_le(bytes, pos)
                 let mods: u16 = std.bytes.load_u16_le(bytes, pos + 4u64)
                 pos += 6u64
-                if key_code == 0u32 || (mods & MENU_INVALID_MODS_MASK) != 0u16 {
+                if !menu_is_valid_key_code(key_code) || (mods & MENU_INVALID_MODS_MASK) != 0u16 {
                     fail .InvalidKeyChord
                 }
                 .Some(ui.KeyChord { key_code, mods })
@@ -645,7 +626,7 @@ pub fn decode_menu(bytes: [u8]) -> Vec<ui.MenuNode> fails { ui.MenuDecodeError }
                 fail .LabelTooLong { have: label_len, max: ui.MAX_MENU_LABEL_BYTES }
             }
             if n - pos < label_len { fail .Truncated { at: pos } }
-            let label: str = mn_decode_label(bytes, pos, label_len)?
+            let label: str = menu_decode_label(bytes, pos, label_len)?
             pos += label_len
             depth += 1u8
             nodes.push(ui.MenuNode.SubmenuStart { label: move label })

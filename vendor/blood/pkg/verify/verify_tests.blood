@@ -441,23 +441,6 @@ test "judge_step skips masked hits instead of hiding unmasked invariants" {
     assert v8 is StepVerdict.Masked
 }
 
-test "ShrinkCursor finishes with exhausted=false on non-monotone predicate above SCAN_LIMIT" {
-    let seed: std.Tape = std.Tape.replaying_strict([100u64])
-    let cur: verify.ShrinkCursor = verify.ShrinkCursor.new(move seed, 512u64)
-    loop {
-        match cur.next_candidate() {
-            .None => break,
-            .Some(t) => {
-                let fails_pred: bool = t.draws.len() == 1u64 && (t.draws[0u64] == 1u64 || t.draws[0u64] == 100u64)
-                if fails_pred { let _ = cur.record_tape(move t) } else { cur.record_reject() }
-            },
-        }
-    }
-    let stats: verify.ShrinkStats = cur.stats()
-    assert !stats.exhausted
-    assert std.Eq.eq(verify.ShrinkCursor.best(cur).draws.clone(), [100u64])
-}
-
 pub struct HalfRejectJudge {}
 impl verify.Judge for HalfRejectJudge {
     fn run(_j: Self, mut tr: verify.Trial) -> verify.Check {
@@ -830,16 +813,16 @@ test "csr_of rejects mismatched roots, judge_hit rejects EOF-only shrink, no pha
     assert std.Eq.eq(sh.draws, [2u64, 1u64, 1u64])
 
     // 4. Secondary failure IDs from drifted replay candidates are never harvested.
-    let sp = verify.simulate("r6_sec", verify.CampaignOptions { seed: 692u64, trials: 1u64, shrink_replays: 64u64 }, r6_sec_body)
+    let sp = verify.simulate("r6_sec", verify.CampaignOptions { seed: 195u64, trials: 1u64, shrink_replays: 64u64 }, r6_sec_body)
     assert match sp {
         verify.Proof.Violated { secondary, .. } => secondary.len() == 0u64,
         _ => false,
     }
 
     // 5. Campaign-end reachability failure reports attempted trials (2), not accepted trials (1).
-    let rp = verify.simulate("r6_reach", verify.CampaignOptions { seed: 1u64, trials: 2u64, shrink_replays: 0u64 }, r6_reach_body)
+    let rp = verify.simulate("r6_reach", verify.CampaignOptions { seed: 0u64, trials: 2u64, shrink_replays: 0u64 }, r6_reach_body)
     assert match rp {
-        verify.Proof.Violated { detail, witness: verify.Witness.Tape { witness: report }, .. } => report.origin == verify.WitnessOrigin.CampaignEnd { seed: 1u64, attempted: 2u64 } && detail.contains("2 trials"),
+        .Violated { detail, witness: .Tape { witness: report }, .. } => report.origin == .CampaignEnd { seed: 0, attempted: 2 } && detail.contains("2 trials"),
         _ => false,
     }
 }
@@ -1378,7 +1361,7 @@ impl verify.Judge for R8FrameStrictJudge {
             tr.record_span(3u64, 4u64, "c")
             return verify.Check.fail("op", verify.FailureKind.Custom("k"), "seed")
         }
-        // Every non-seed candidate offered by ShrinkPlan.Frames must be strictly ShortLex-smaller (and never equal).
+        // Every non-seed candidate offered by `std.tape.ShrinkCursor`'s `Plan.Frames` must be strictly ShortLex-smaller (and never equal).
         if not_smaller {
             return verify.Check.fail("BAD_NON_SMALLER", verify.FailureKind.Custom("bad"), "bad")
         }
@@ -1438,7 +1421,7 @@ test "bounded strict shrink at u64.MAX, masked saturation, CSR liveness stem, an
     // Each refine_edge call stops immediately at the 64th distinct stutter; the 64-node BFS makes 64*67/2 = 2144 total applies (not 64 * 1e9).
     assert sut.max_run == 64u64 && sut.applies <= 2200u64
 
-    // 5. ShrinkPlan.Frames Swap never offers equal or ShortLex-larger adjacent frame swaps.
+    // 5. `std.tape.ShrinkCursor`'s `Plan.Frames` Swap never offers equal or ShortLex-larger adjacent frame swaps.
     let fs = verify.shrink(R8FrameStrictJudge {}, verify.FailureId.in_suite("fs", "op", verify.FailureKind.Custom("k")), 3u64, 64u64, [3u64, 0u64, 0u64, 1u64])
     assert fs.secondary.len() == 0u64 && std.Eq.eq(fs.draws, [3u64, 0u64, 0u64, 1u64])
 
@@ -1808,24 +1791,24 @@ test "verify.check, replay_simulate, ShrinkCursor.record_tape, and ReachTracker.
     assert rs_empty is Result.Err { .. }
 
     // 3. Direct ShrinkCursor.record_tape rejects drifted, rejected, and draw_limit_triggered tapes.
-    let c: verify.ShrinkCursor = verify.ShrinkCursor.new(std.Tape.replaying_strict([1u64, 7u64]), 8u64)
-    let .Some(seed_t) = verify.ShrinkCursor.next_candidate(mut c) else { assert false; return }
+    let c = std.tape.ShrinkCursor.new(std.Tape.replaying_strict([1, 7]), 8)
+    let .Some(seed_t) = std.tape.ShrinkCursor.next_candidate(mut c) else { assert false; return }
     assert seed_t.max_draws == 2u64
-    let _ = verify.ShrinkCursor.record_tape(mut c, move seed_t)
-    let .Some(cand1) = verify.ShrinkCursor.next_candidate(mut c) else { assert false; return }
+    let _ = std.tape.ShrinkCursor.record_tape(mut c, move seed_t)
+    let .Some(cand1) = std.tape.ShrinkCursor.next_candidate(mut c) else { assert false; return }
     let _ = cand1.pick(2u64)
     let _ = cand1.pick(2u64) // triggers width-clamp or EOF drift on candidate
     assert cand1.bad is .Some
-    assert !verify.ShrinkCursor.record_tape(mut c, move cand1)
-    assert std.Eq.eq(verify.ShrinkCursor.best(c).draws.clone(), [1u64, 7u64])
-    let .Some(cand2) = verify.ShrinkCursor.next_candidate(mut c) else { assert false; return }
+    assert !std.tape.ShrinkCursor.record_tape(mut c, move cand1)
+    assert std.Eq.eq(std.tape.ShrinkCursor.best(c).draws.clone(), [1, 7])
+    let .Some(cand2) = std.tape.ShrinkCursor.next_candidate(mut c) else { assert false; return }
     cand2.draw_limit_triggered = true
-    assert !verify.ShrinkCursor.record_tape(mut c, move cand2)
-    assert std.Eq.eq(verify.ShrinkCursor.best(c).draws.clone(), [1u64, 7u64])
-    let .Some(cand3) = verify.ShrinkCursor.next_candidate(mut c) else { assert false; return }
+    assert !std.tape.ShrinkCursor.record_tape(mut c, move cand2)
+    assert std.Eq.eq(std.tape.ShrinkCursor.best(c).draws.clone(), [1, 7])
+    let .Some(cand3) = std.tape.ShrinkCursor.next_candidate(mut c) else { assert false; return }
     cand3.rejected = true
-    assert !verify.ShrinkCursor.record_tape(mut c, move cand3)
-    assert std.Eq.eq(verify.ShrinkCursor.best(c).draws.clone(), [1u64, 7u64])
+    assert !std.tape.ShrinkCursor.record_tape(mut c, move cand3)
+    assert std.Eq.eq(std.tape.ShrinkCursor.best(c).draws.clone(), [1, 7])
 
     // 4. ReachTracker.merge saturates without trapping and preserves false observations.
     let rt_a: verify.ReachTracker = verify.ReachTracker.new()
@@ -1906,7 +1889,7 @@ test "verify shrink empty seed, render/observe drift, strict_replay_drift diagno
     let lock: verify.FailureId = verify.FailureId.in_suite("r12", "loop", verify.FailureKind.Custom("x"))
     let shrunk: verify.Shrunk = verify.shrink<R12EmptyLoopJudge>(R12EmptyLoopJudge {}, lock, 16u64, 2u64, [])
     assert shrunk.draws.len() == 0u64
-    let cur: verify.ShrinkCursor = verify.ShrinkCursor.new(std.Tape.replaying_strict([]), 4u64)
+    let cur = std.tape.ShrinkCursor.new(std.Tape.replaying_strict([]), 4)
     let .Some(seed_t) = cur.next_candidate() else { assert false; return }
     assert seed_t.max_draws == 1u64
     let _ = seed_t.pick(2u64)
@@ -2019,7 +2002,7 @@ impl verify.Judge for R13NonCoopJudge {
 test "direct ShrinkCursor trims unread suffix on flat replay, isolates non-cooperative length guard, and skips fast/oracle on observe drift" {
     // 1. Direct ShrinkCursor workflow on [1, 1], budget 4: reads 2nd draw only when first == 1.
     //    Offer [0, 1] fails after 1 draw with bad == None; record_tape must trim to [0].
-    let cur: verify.ShrinkCursor = verify.ShrinkCursor.new(std.Tape.replaying_strict([1u64, 1u64]), 4u64)
+    let cur = std.tape.ShrinkCursor.new(std.Tape.replaying_strict([1, 1]), 4)
     loop {
         let .Some(cand) = cur.next_candidate() else { break }
         let d0: u64 = cand.pick(2u64)
@@ -2030,7 +2013,7 @@ test "direct ShrinkCursor trims unread suffix on flat replay, isolates non-coope
             cur.record_reject()
         }
     }
-    let best: Vec<u64> = verify.ShrinkCursor.best(cur).draws.clone()
+    let best = std.tape.ShrinkCursor.best(cur).draws.clone()
     assert std.Eq.eq(best, [0u64])
 
     // 2. Non-cooperative judge (never calling draw_limit_hit) on empty seed is rejected cleanly

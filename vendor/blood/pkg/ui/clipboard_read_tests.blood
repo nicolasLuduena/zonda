@@ -1,0 +1,232 @@
+/// Tests for `host_clipboard_read` sizing, safety bound, and bounded length-change retries.
+namespace ui.engine
+
+@derive(Copy, Eq)
+priv enum FakeStep {
+    /// Reports `len` on a size probe or fills `out[0..len]` with `fill` (plus `'<'` and `'>'`
+    /// boundary markers when `len >= 2`) and returns `len` when `len <= out.len()`.
+    Pattern { len: u64, fill: u8 }
+    /// Returns `reported` without writing any bytes (simulates empty, grown, or bogus host reply).
+    ReportOnly { reported: u64 }
+    /// Writes `['o', 'k', 0xFF, '!']` (4 bytes) when `out.len() >= 4`, else reports `4`.
+    InvalidUtf8
+}
+
+priv struct FakeClipboardState {
+    priv steps: Vec<FakeStep>
+    priv calls: u64
+    priv last_host: u64
+    priv last_capacity: u64
+}
+
+priv service ClipboardReadHost.TestControl {
+    fn set_steps(move steps: Vec<FakeStep>)
+    fn calls() -> u64
+    fn last_host() -> u64
+    fn last_capacity() -> u64
+}
+
+priv layer ClipboardReadHost.Test: ClipboardReadHost, ClipboardReadHost.TestControl {
+    let state: std.sync.Shared<std.sync.Mutex<FakeClipboardState>> =
+        std.sync.Shared.new_mutex<FakeClipboardState>(FakeClipboardState {
+            steps: [],
+            calls: 0u64,
+            last_host: 0u64,
+            last_capacity: 0u64,
+        })
+
+    fn set_steps(move steps: Vec<FakeStep>) {
+        std.sync.Shared.with_mutex<FakeClipboardState, ()>(state) { mut data =>
+            data.steps = move steps
+            data.calls = 0u64
+            data.last_host = 0u64
+            data.last_capacity = 0u64
+        }
+    }
+
+    fn calls() -> u64 {
+        std.sync.Shared.with_mutex<FakeClipboardState, u64>(state) { mut data => data.calls }
+    }
+
+    fn last_host() -> u64 {
+        std.sync.Shared.with_mutex<FakeClipboardState, u64>(state) { mut data => data.last_host }
+    }
+
+    fn last_capacity() -> u64 {
+        std.sync.Shared.with_mutex<FakeClipboardState, u64>(state) { mut data =>
+            data.last_capacity
+        }
+    }
+
+    fn read(host: u64, mut out: [u8]) -> u64 {
+        let capacity = out.len()
+        let step = std.sync.Shared.with_mutex<FakeClipboardState, FakeStep>(state) { mut data =>
+            let index = data.calls
+            data.calls = index + 1u64
+            data.last_host = host
+            data.last_capacity = capacity
+            if index < data.steps.len() {
+                data.steps[index]
+            } else {
+                .ReportOnly { reported: 0u64 }
+            }
+        }
+        match step {
+            .Pattern { len, fill } => {
+                if capacity == 0u64 { return len }
+                if len > capacity { return 0u64 }
+                let index: u64 = 0u64
+                while index < len {
+                    out[index] = fill
+                    index += 1u64
+                }
+                if len >= 2u64 {
+                    out[0u64] = 60u8
+                    out[len - 1u64] = 62u8
+                }
+                len
+            }
+            .ReportOnly { reported } => reported
+            .InvalidUtf8 => {
+                if capacity == 0u64 { return 4u64 }
+                if capacity < 4u64 { return 0u64 }
+                out[0u64] = 111u8
+                out[1u64] = 107u8
+                out[2u64] = 0xFFu8
+                out[3u64] = 33u8
+                4u64
+            }
+        }
+    }
+}
+
+priv fn expected_pattern(len: u64, fill: str) -> str {
+    let out = std.text.with_capacity(len)
+    out.push("<")
+    out.push(std.text.repeat(fill, len - 2u64))
+    out.push(">")
+    out
+}
+
+test "clipboard read accepts payloads across and above the 1 MiB field undo limit" {
+    let sizes: [u64; 4] = [1_048_575u64, 1_048_576u64, 1_048_577u64, 1_400_000u64]
+    assert ui.FIELD_HISTORY_BYTES == 1_048_576u64
+    provide { ClipboardReadHost.Test } {
+        for size in sizes {
+            let step = FakeStep.Pattern { len: size, fill: 97u8 }
+            ClipboardReadHost.TestControl.set_steps([step, step])
+            let got = read_clipboard_text(7u64)
+            assert ClipboardReadHost.TestControl.calls() == 2u64
+            assert ClipboardReadHost.TestControl.last_host() == 7u64
+            assert ClipboardReadHost.TestControl.last_capacity() == size
+            let .Some(text) = got else {
+                assert false
+                return
+            }
+            assert text.len() == size
+            assert text == expected_pattern(size, "a")
+        }
+    }
+}
+
+test "clipboard read rejects zero host, empty clipboard, and lengths past the 64 MiB guard" {
+    provide { ClipboardReadHost.Test } {
+        assert read_clipboard_text(0u64) is .None
+        assert ClipboardReadHost.TestControl.calls() == 0u64
+
+        ClipboardReadHost.TestControl.set_steps([.ReportOnly { reported: 0u64 }])
+        assert read_clipboard_text(7u64) is .None
+        assert ClipboardReadHost.TestControl.calls() == 1u64
+
+        assert MAX_CLIPBOARD_TEXT_BYTES == 67_108_864u64
+        let over = MAX_CLIPBOARD_TEXT_BYTES + 1u64
+        ClipboardReadHost.TestControl.set_steps([.ReportOnly { reported: over }])
+        assert read_clipboard_text(7u64) is .None
+        assert ClipboardReadHost.TestControl.calls() == 1u64
+        assert ClipboardReadHost.TestControl.last_capacity() == 0u64
+
+        ClipboardReadHost.TestControl.set_steps([
+            .ReportOnly { reported: 0xffff_ffff_ffff_ffffu64 },
+        ])
+        assert read_clipboard_text(7u64) is .None
+        assert ClipboardReadHost.TestControl.calls() == 1u64
+    }
+}
+
+test "clipboard read retries when the length changes between probe and copy" {
+    provide { ClipboardReadHost.Test } {
+        // Grew between probe and copy: native host returns 0 on the short buffer, then succeeds.
+        ClipboardReadHost.TestControl.set_steps([
+            .ReportOnly { reported: 5u64 },
+            .ReportOnly { reported: 0u64 },
+            .Pattern { len: 11u64, fill: 98u8 },
+            .Pattern { len: 11u64, fill: 98u8 },
+        ])
+        assert read_clipboard_text(7u64) == .Some(expected_pattern(11u64, "b"))
+        assert ClipboardReadHost.TestControl.calls() == 4u64
+
+        // Shrank between probe and copy: returns the new shorter payload on the next attempt.
+        ClipboardReadHost.TestControl.set_steps([
+            .ReportOnly { reported: 11u64 },
+            .Pattern { len: 3u64, fill: 99u8 },
+            .Pattern { len: 3u64, fill: 99u8 },
+            .Pattern { len: 3u64, fill: 99u8 },
+        ])
+        assert read_clipboard_text(7u64) == .Some("<c>")
+        assert ClipboardReadHost.TestControl.calls() == 4u64
+
+        // Cleared between probe and copy: stops right after the empty re-probe.
+        ClipboardReadHost.TestControl.set_steps([
+            .ReportOnly { reported: 5u64 },
+            .ReportOnly { reported: 0u64 },
+            .ReportOnly { reported: 0u64 },
+        ])
+        assert read_clipboard_text(7u64) is .None
+        assert ClipboardReadHost.TestControl.calls() == 3u64
+
+        // Host reports more bytes than requested: treated as mismatch and bounded to 3 attempts.
+        ClipboardReadHost.TestControl.set_steps([
+            .ReportOnly { reported: 4u64 },
+            .ReportOnly { reported: 9u64 },
+            .ReportOnly { reported: 4u64 },
+            .ReportOnly { reported: 2u64 },
+            .ReportOnly { reported: 4u64 },
+            .ReportOnly { reported: 0u64 },
+            .Pattern { len: 4u64, fill: 100u8 },
+            .Pattern { len: 4u64, fill: 100u8 },
+        ])
+        assert read_clipboard_text(7u64) is .None
+        assert ClipboardReadHost.TestControl.calls() == 6u64
+
+        // Invalid UTF-8 is decoded lossily without failing the read.
+        ClipboardReadHost.TestControl.set_steps([.InvalidUtf8, .InvalidUtf8])
+        assert read_clipboard_text(7u64) == .Some("ok\u{FFFD}!")
+        assert ClipboardReadHost.TestControl.calls() == 2u64
+    }
+}
+
+test "pasting above 1 MiB into TextField succeeds while a failed host paste preserves state" {
+    let field = ui.TextField {}
+    field.set("keep")
+    let select_all = HostEvent { kind: EV_KEY, mods: 1u32, a: 'a', b: 0, t_ns: 1u64 }
+    let paste_key = HostEvent { kind: EV_KEY, mods: 1u32, a: 'v', b: 0, t_ns: 2u64 }
+    assert field.key(select_all) is .Handled
+    provide { ui.WindowHost } {
+        assert host_clipboard_read(0u64) is .None
+        assert host_clipboard_read(42u64) is .None
+        assert field.handle(42u64, paste_key) is .Handled
+    }
+    assert field.value == "keep"
+    assert field.selected() == "keep"
+
+    let large = std.text.repeat("x", ui.FIELD_HISTORY_BYTES + 1u64)
+    assert field.paste(large) is .Changed
+    assert field.value.len() == ui.FIELD_HISTORY_BYTES + 1u64
+    // A further edit drops the oversized pre-edit snapshot instead of retaining it in undo.
+    assert field.paste("y") is .Changed
+    assert field.value.len() == ui.FIELD_HISTORY_BYTES + 2u64
+    let undo_key = HostEvent { kind: EV_KEY, mods: 1u32, a: 'z', b: 0, t_ns: 3u64 }
+    assert field.key(undo_key) is .Handled
+    assert field.value.len() == ui.FIELD_HISTORY_BYTES + 2u64
+    assert field.value.ends_with("y")
+}

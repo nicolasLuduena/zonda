@@ -52,6 +52,7 @@ priv fn fallback_default(c: ColSpec) -> OwnedVal {
             fmt_real(f, mut b)
             ss_text(b.to_str() ?? "")
         }
+        .Expr(e) => ss_text(e),
         .Unsupported => .Null,
     }
 }
@@ -64,7 +65,7 @@ priv fn default_value(c: ColSpec) -> OwnedVal {
 
 
 priv fn table_def_for_with_key(t: Table, hash_key: std.crypto.SipKey) -> Option<WriteDef> {
-    try { .Some(write_table_with_key(t.sql, hash_key)?) } catch {
+    try { .Some(write_table_with_key_mode(t.sql, hash_key, .DeferUnsupported)?) } catch {
         Error.Io => .None,
         Error.Truncated => .None,
         Error.Corrupt => .None,
@@ -142,7 +143,7 @@ priv fn view_type_overrides(cat: Catalog, view: CommonTable, count: u64) -> Vec<
     }
     if q.arms.len() != 0 || q.sources.len() != 1 { return [] }
     let src = q.sources[0]
-    if src.sql.len != 0 { return [] }
+    if src.sql.len != 0 || !(src.tvf_kind is .None) { return [] }
     let .Some(ti) = cat.schema.table_index(src.name) else { return [] }
     let tcols = cat.schema.tables[ti].cols.view_of()
     let out: Vec<str> = Vec.with_capacity(count)
@@ -493,7 +494,7 @@ priv fn introspection_report(mut s: Session, op: PragmaOp, labels: bool, mut out
             let a = Admission { claims: Claims { count: 0 } }
             let run = try {
                 if !(current_head(s.pager).extent is .Virtual) && page_count(s.pager) > 0 &&
-                    !proof_walk_live(mut s.pager, mut a, schema_tree())? {
+                    proof_walk_live(mut s.pager, mut a, schema_tree())? is .None {
                     clean = false
                     report_row(mut r, [ss_text("corruption in table sqlite_schema")])?
                 }
@@ -506,7 +507,7 @@ priv fn introspection_report(mut s: Session, op: PragmaOp, labels: bool, mut out
                         for k in cluster.terms { if k.coll is .Unknown { fail Error.Unsupported } }
                     }
                     let primary = cat.trees[cat.tables[ti].primary.raw]
-                    if !proof_walk_live(mut s.pager, mut a, primary)? {
+                    if proof_walk_live(mut s.pager, mut a, primary)? is .None {
                         clean = false
                         report_row(mut r, [ss_text("corruption in table ${t.name}")])?
                         continue
@@ -520,13 +521,13 @@ priv fn introspection_report(mut s: Session, op: PragmaOp, labels: bool, mut out
                         }
                         for k in ix_def.layout.keys { if k.coll is .Unknown { fail Error.Unsupported } }
                         let ix_name = ix_def.name
-                        if !proof_walk_live(mut s.pager, mut a, spec)? {
+                        let .Some(ix_entries) = proof_walk_live(mut s.pager, mut a, spec)? else {
                             clean = false
                             report_row(mut r, [ss_text("corruption in index $ix_name")])?
                             continue
                         }
                         let ok = try {
-                            mu_certify(mut s.pager, cat, tid, spec, mut tw)?
+                            mu_certify_verified(mut s.pager, cat, tid, spec, ix_entries, mut tw)?
                             true
                         } catch {
                             Error.Corrupt => false

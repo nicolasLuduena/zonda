@@ -430,6 +430,8 @@ struct GlyphVOut {
     // How far right of and below the pixel grid the glyph sits, 0..1 pixels: zero for text at rest.
     @location(5) @interpolate(flat) frac: vec2<f32>,
     @location(6) @interpolate(flat) size: vec2<f32>,
+    // The glyph's width in the atlas, which TextRun.zoom doesn't change.
+    @location(7) @interpolate(flat) uv_w: f32,
 }
 
 // Corner vid of the two triangles (0,0) (1,0) (0,1) and (1,0) (1,1) (0,1) covering a unit square.
@@ -458,6 +460,7 @@ fn glyph_vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) 
     out.clip_ix = g.clip_ix;
     out.frac = frac;
     out.size = sz;
+    out.uv_w = uvs.x;
     return out;
 }
 
@@ -493,7 +496,7 @@ fn txb_text_coverage(cov: f32, luminance: f32, pol: u32) -> f32 {
 // widths to its right in the atlas (raster in text_linux.c).
 fn glyph_plane(in: GlyphVOut, plane: f32) -> f32 {
     let texel = 1.0 / vec2<f32>(textureDimensions(atlas));
-    let uv = in.uv + vec2<f32>(plane * in.size.x * texel.x, 0.0);
+    let uv = in.uv + vec2<f32>(plane * in.uv_w, 0.0);
     let cov = textureSampleLevel(atlas, atlas_samp, uv, 0.0).r;
     if (in.frac.x <= 0.0 && in.frac.y <= 0.0) { return cov; }
     // The glyph is frac of a pixel right of and below this pixel grid, so each pixel takes its

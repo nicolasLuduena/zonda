@@ -437,10 +437,10 @@ priv fn pull_index_plan(mut p: Pager, schema: Schema, plan: SelectPlan, ix: Inde
 
 /// Fast borrowed-leaf point read: zero 4 KiB page copy on local hits, and
 /// zero Rec vector churn on single-column non-default local projections.
-priv fn pull_point(mut p: Pager, q: Query, args: RowArgs, t: TableRef, key: i64, mut c: ReadCursor, mut cells: Vec<OwnedVal>, sql: SqlState) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn pull_point(mut p: Pager, q: Query, args: RowArgs, t: TableRef, key: i64, mut c: ReadCursor, mut cells: Vec<OwnedVal>, sql: SqlState, require_present: bool) -> bool needs { std.sys.Fs } fails { Error } {
     let allow_fast = p.fast_paths
     match seek_local_rowid(mut p, t.root, key)? {
-        .Missing => false,
+        .Missing => if require_present { fail Error.Corrupt } else { false },
         .Local(payload) => {
             if allow_fast && q.filter is .None && c.skip == 0 && q.cols.len() == 1 {
                 let kind = q.exprs[q.cols[0].expr.raw].kind
@@ -750,7 +750,18 @@ priv fn pull_next_live(mut p: Pager, schema: Schema, q: Query, values: [OwnedVal
             .Index => pull_index(mut p, schema, q, args, t, mut c, mut cells, live)?,
             .Point(key) => {
                 c.resume = .End
-                pull_point(mut p, q, args, t, key, mut c, mut cells, live)?
+                pull_point(mut p, q, args, t, key, mut c, mut cells, live, false)?
+            }
+            .Rowids => {
+                if c.at >= c.rowids.len() {
+                    c.resume = .End
+                    return .Done
+                }
+                let key = c.rowids[c.at]
+                c.at += 1
+                let forced = q.sources.len() > 0 && q.sources[0].hint is .Force
+                if !forced && (key < c.walk.range.lo || key > c.walk.range.hi) { false }
+                else { pull_point(mut p, q, args, t, key, mut c, mut cells, live, c.mutation == .Some(p.mutation))? }
             }
             .Ordered => pull_ordered(mut p, q, args, t, mut c, mut cells, live)?,
         }

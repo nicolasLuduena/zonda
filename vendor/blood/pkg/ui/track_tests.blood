@@ -320,3 +320,358 @@ test "bounded_spring clamps extreme bounce below MAX_SETTLE and normalizes bad t
     let (_, nsettle) = ui.motion.bounded_spring(ui.motion.SWIFT.enter, 0.0, 0.0, 1.0, std.f32.NAN)
     assert dseg.target == 1.0 && zsettle == dsettle && nsettle == dsettle
 }
+
+namespace ui.motion
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_track_algebra_zero_alloc() {
+    assert finite_or(3.5, 9.0) == 3.5
+    assert finite_or(std.f32.NAN, 9.0) == 9.0
+    assert finite_or(std.f32.INFINITY, 9.0) == 9.0
+    assert finite_or(std.f32.NEG_INFINITY, -2.0) == -2.0
+
+    assert clamp_scale(0) == 0
+    assert clamp_scale(1000) == 1000
+    assert clamp_scale(CLOCK_MAX_SCALE_MILLI) == CLOCK_MAX_SCALE_MILLI
+    assert clamp_scale(999_999) == CLOCK_MAX_SCALE_MILLI
+
+    assert clamp_range(5.0, 2.0, 8.0) == 5.0
+    assert clamp_range(1.0, 2.0, 8.0) == 2.0
+    assert clamp_range(9.0, 2.0, 8.0) == 8.0
+    assert clamp_range(1.0, 8.0, 2.0) == 2.0
+    assert clamp_range(9.0, 8.0, 2.0) == 8.0
+    assert clamp_range(10.0, std.f32.NAN, 6.0) == 6.0
+    assert clamp_range(4.0, std.f32.NAN, 6.0) == 4.0
+    assert clamp_range(1.0, 3.0, std.f32.INFINITY) == 3.0
+    assert clamp_range(7.0, 3.0, std.f32.INFINITY) == 7.0
+    assert clamp_range(7.0, std.f32.NAN, std.f32.NAN) == 7.0
+
+    let swift = SWIFT.enter
+    let reflow = REFLOW.enter
+    let fallback: Option<Spring> = .Some(reflow)
+    let clamped = Curve.Clamp { min: 2.0, max: 8.0 }
+    assert fallback_curve(fallback) == .Spring(reflow)
+    assert fallback_curve(.None) == .Snap
+
+    assert Curve.resolve(.Spring(swift), .Instant, .Geometry, fallback) == .Snap
+    assert Curve.resolve(clamped, .Instant, .Geometry, fallback) == clamped
+    assert Curve.resolve(.Spring(swift), .Reduced, .Fade, fallback) == .Spring(swift)
+    assert Curve.resolve(.Rate(120.0), .Reduced, .Scroll, fallback) == .Rate(120.0)
+    assert Curve.resolve(.Inherit, .Reduced, .Reveal, fallback) == .Spring(reflow)
+    assert Curve.resolve(.Inherit, .Reduced, .Fade, .None) == .Snap
+    assert Curve.resolve(.Spring(swift), .Reduced, .Geometry, fallback) == .Snap
+    assert Curve.resolve(clamped, .Reduced, .Geometry, fallback) == clamped
+    assert Curve.resolve(.Inherit, .Full, .Geometry, fallback) == .Spring(reflow)
+    assert Curve.resolve(.Inherit, .Full, .Geometry, .None) == .Snap
+    assert Curve.resolve(.Snap, .Full, .Geometry, fallback) == .Snap
+
+    let symmetric = Pair.both(.Rate(50.0))
+    assert symmetric.curve(.Enter) == .Rate(50.0)
+    assert symmetric.curve(.Exit) == .Rate(50.0)
+    let token_pair = Pair.from_token(SWIFT)
+    assert token_pair.curve(.Enter) == .Spring(SWIFT.enter)
+    assert token_pair.curve(.Exit) == .Spring(SWIFT.exit)
+
+    let clock = Clock.new(100)
+    assert clock.now_ns() == 100
+    assert !clock.is_paused()
+    assert clock.scale_milli() == 1000
+    assert !clock.is_frozen()
+    assert clock.advance(5000) == 100
+    assert clock.advance(5250) == 350
+    assert clock.advance(4000) == 350
+    clock.pause()
+    assert clock.is_paused()
+    assert clock.is_frozen()
+    assert clock.advance(6000) == 350
+    assert clock.step(50) == 400
+    clock.resume()
+    assert !clock.is_paused()
+    assert !clock.is_frozen()
+    assert clock.advance(6100) == 500
+    clock.toggle()
+    assert clock.is_paused()
+    clock.toggle()
+    assert !clock.is_paused()
+    clock.set_scale(0)
+    assert clock.scale_milli() == 0
+    assert clock.is_frozen()
+    assert clock.advance(7000) == 500
+    clock.set_scale(999_999)
+    assert clock.scale_milli() == CLOCK_MAX_SCALE_MILLI
+    assert clock.advance(std.u64.MAX) == std.u64.MAX
+    assert clock.step(10) == std.u64.MAX
+
+    let fractional = Clock.new(0)
+    fractional.set_scale(500)
+    assert fractional.advance(0) == 0
+    assert fractional.advance(1) == 0
+    assert fractional.frac_rem == 500
+    assert fractional.advance(2) == 1
+    assert fractional.frac_rem == 0
+    assert fractional.advance(3) == 1
+    assert fractional.frac_rem == 500
+    assert clock_saturate(mut fractional) == std.u64.MAX
+    assert fractional.now_ns() == std.u64.MAX
+    assert fractional.frac_rem == 0
+
+    let carry_clock = Clock.new(0)
+    carry_clock.set_scale(2000)
+    assert carry_clock.advance(0) == 0
+    let near_overflow = (std.u64.MAX / 2000) * 1000 + 999
+    assert carry_clock.advance(near_overflow) == std.u64.MAX
+    let tail_clock = Clock.new(std.u64.MAX - 5)
+    assert tail_clock.advance(0) == std.u64.MAX - 5
+    assert tail_clock.advance(10) == std.u64.MAX
+
+    let scope_alpha = Scope.new("alpha")
+    let scope_beta = Scope.new("beta")
+    let nested = scope_alpha.child("nested")
+    let zero_scope = Scope { bits: 0 }
+    assert scope_alpha != scope_beta
+    assert nested != scope_alpha
+    assert zero_scope.child("nested") == Scope.new("nested")
+    assert scope_alpha.qualify(ui.NO_KEY) == ui.NO_KEY
+    let raw_id = ui.key("item")
+    let scoped_id = scope_alpha.qualify(raw_id)
+    assert scoped_id != ui.NO_KEY
+    assert scoped_id != raw_id
+    assert scoped_id != scope_beta.qualify(raw_id)
+    assert scope_alpha.key("item") == scoped_id
+
+    let motion = Motion {
+        curve: .Spring(swift)
+        presence: Pair { exit: .Snap }
+        snap_over: 100.0
+    }
+    assert motion.resolve(.Full, .Geometry, .Enter, 50.0, fallback) == .Spring(swift)
+    assert motion.resolve(.Full, .Geometry, .Enter, -150.0, fallback) == .Snap
+    assert motion.resolve(.Full, .Geometry, .Exit, 10.0, fallback) == .Snap
+    assert motion.resolve(.Full, .Fade, .Enter, 500.0, fallback) == .Spring(swift)
+    let clamped_motion = Motion { curve: clamped, snap_over: 10.0 }
+    assert clamped_motion.resolve(.Full, .Geometry, .Enter, 200.0, .None) == clamped
+
+    let inactive = sticky_clamp(StickyOptions {
+        top_y: 4.0, bottom_y: 200.0, header_height: 30.0, fade_distance: 8.0, min_remaining: 10.0
+    })
+    assert !inactive.active
+    assert inactive.offset_y == 0.0
+    assert inactive.shadow_alpha == 0.0
+    let invalid = sticky_clamp(StickyOptions { top_y: std.f32.NAN, bottom_y: 200.0 })
+    assert !invalid.active
+    assert invalid.offset_y == 0.0
+    assert invalid.shadow_alpha == 0.0
+    let partial = sticky_clamp(StickyOptions {
+        top_y: -4.0, bottom_y: 200.0, header_height: 30.0, fade_distance: 8.0, min_remaining: 10.0
+    })
+    assert partial.active
+    assert partial.offset_y == 0.0
+    assert partial.shadow_alpha == 0.5
+    let pushed = sticky_clamp(StickyOptions {
+        top_y: -40.0, bottom_y: 20.0, header_height: 30.0, fade_distance: 0.0, min_remaining: 10.0
+    })
+    assert pushed.active
+    assert pushed.offset_y == -10.0
+    assert pushed.shadow_alpha == 1.0
+
+    assert rate_step(0.0, 100.0, 200.0, 0.25) == 50.0
+    assert rate_step(100.0, 0.0, 200.0, 0.25) == 50.0
+    assert rate_step(90.0, 100.0, 200.0, 0.5) == 100.0
+    assert rate_step(10.0, 100.0, 200.0, 0.0) == 10.0
+    assert rate_step(10.0, 100.0, 200.0, std.f32.INFINITY) == 100.0
+    assert rate_step(10.0, 100.0, 0.0, 0.25) == 100.0
+    assert rate_step(10.0, std.f32.NAN, 200.0, 0.25) == 10.0
+    assert rate_step(std.f32.NAN, 42.0, 200.0, 0.25) == 42.0
+}
+
+test "motion algebra, clock, scope, sticky, and rate helpers perform zero heap allocations" {
+    exercise_track_algebra_zero_alloc()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_track_state_zero_alloc() {
+    let (normal_segment, normal_settle) = bounded_spring(
+        SWIFT.enter, 0.0, 0.0, 1.0, DEFAULT_TOLERANCE
+    )
+    assert normal_segment.target == 1.0
+    assert normal_segment.x0 == 0.0
+    assert normal_segment.v0 == 0.0
+    assert normal_segment.form is .Critical
+    assert normal_settle > 0.0
+    assert normal_settle < MAX_SETTLE
+
+    let (zero_tolerance_segment, zero_tolerance_settle) = bounded_spring(
+        SWIFT.enter, 0.0, 0.0, 1.0, 0.0
+    )
+    assert zero_tolerance_segment.target == 1.0
+    assert zero_tolerance_segment.x0 == 0.0
+    assert zero_tolerance_segment.v0 == 0.0
+    assert zero_tolerance_segment.form is .Critical
+    assert zero_tolerance_settle == normal_settle
+    let (nan_tolerance_segment, nan_tolerance_settle) = bounded_spring(
+        SWIFT.enter, 0.0, 0.0, 1.0, std.f32.NAN
+    )
+    assert nan_tolerance_segment.target == 1.0
+    assert nan_tolerance_segment.x0 == 0.0
+    assert nan_tolerance_segment.v0 == 0.0
+    assert nan_tolerance_segment.form is .Critical
+    assert nan_tolerance_settle == normal_settle
+
+    let (long_segment, long_settle) = bounded_spring(
+        Spring { duration: 1.0, bounce: 0.999 }, 0.0, 0.0, 100.0, 0.01
+    )
+    assert long_segment.target == 100.0
+    assert long_segment.x0 == 0.0
+    assert long_segment.v0 == 0.0
+    assert long_segment.form is .Critical
+    assert long_settle > 0.0
+    assert long_settle < MAX_SETTLE
+
+    let (short_segment, short_settle) = bounded_spring(
+        Spring { duration: 0.1, bounce: 0.999 }, 0.0, 0.0, 100.0, 0.01
+    )
+    assert short_segment.target == 100.0
+    assert short_segment.x0 == 0.0
+    assert short_segment.v0 == 0.0
+    assert short_segment.form is .Critical
+    assert short_settle > 0.0
+    assert short_settle < MAX_SETTLE
+
+    let (tiny_segment, tiny_settle) = bounded_spring(
+        Spring { duration: 0.001, bounce: 0.999 }, 0.0, 0.0, 100.0, 0.01
+    )
+    assert tiny_segment.target == 100.0
+    assert tiny_segment.x0 == 0.0
+    assert tiny_segment.v0 == 0.0
+    assert tiny_segment.form is .Critical
+    assert tiny_settle > 0.0
+    assert tiny_settle < MAX_SETTLE
+
+    let track = Track.rest(std.f32.NAN)
+    assert track.target() == 0.0
+    assert track.end_ns() == 0
+    assert !track.is_active(0)
+    track.rebase(1_000)
+    assert track.end_ns() == 0
+    let rest_pose = track.sample(0)
+    assert rest_pose.x == 0.0
+    assert rest_pose.v == 0.0
+
+    track.snap(10.0)
+    track.snap(std.f32.NAN)
+    assert track.target() == 10.0
+    track.retarget(std.f32.NAN, .Snap, 100)
+    assert track.target() == 10.0
+    track.retarget(25.0, .Snap, 100)
+    assert track.target() == 25.0
+    track.retarget(99.0, .Clamp { min: 0.0, max: 40.0 }, 100)
+    assert track.target() == 40.0
+    track.start_from(Pose { x: 5.0, v: 0.0 }, 12.0, .Inherit, 100)
+    assert track.target() == 12.0
+    track.start_from(Pose { x: std.f32.NAN, v: std.f32.NAN }, 12.0, .Spring(SWIFT.enter), 100)
+    assert !track.is_active(100)
+    track.start_from(Pose { x: 0.0, v: 0.0 }, std.f32.INFINITY, .Snap, 100)
+    assert track.target() == 12.0
+
+    track.snap(0.0)
+    track.retarget(100.0, .Spring(REFLOW.enter), 0, 0.01)
+    let spring_end = track.end_ns()
+    assert spring_end > 0
+    assert track.is_active(0)
+    assert track.target() == 100.0
+    let start_pose = track.sample(0)
+    assert start_pose.x == 0.0
+    assert start_pose.v == 0.0
+    let mid_pose = track.sample(80_000_000)
+    assert mid_pose.x > 10.0
+    assert mid_pose.x < 90.0
+    assert mid_pose.v > 0.0
+    let end_pose = track.sample(spring_end)
+    assert end_pose.x == 100.0
+    assert end_pose.v == 0.0
+    assert !track.is_active(spring_end)
+
+    track.shift(20.0, .Spring(REFLOW.enter), 80_000_000, 0.01)
+    let shifted_pose = track.sample(80_000_000)
+    assert shifted_pose.x == mid_pose.x + 20.0
+    assert shifted_pose.v == mid_pose.v
+    assert track.target() == 100.0
+    track.shift(std.f32.NAN, .Spring(REFLOW.enter), 80_000_000)
+    let after_nan_shift = track.sample(80_000_000)
+    assert after_nan_shift.x == shifted_pose.x
+    assert after_nan_shift.v == shifted_pose.v
+    let huge = Track.rest(3.0e38)
+    huge.shift(3.0e38, .Spring(REFLOW.enter), 0)
+    assert !huge.is_active(0)
+    assert huge.target() == 3.0e38
+
+    let aimed = Track.rest(0.0)
+    aimed.aim(100.0, SWIFT, .Full, 0)
+    let rise_end = aimed.end_ns()
+    assert rise_end > 0
+    assert aimed.target() == 100.0
+    aimed.aim(100.0, SWIFT, .Full, 10_000_000)
+    assert aimed.end_ns() == rise_end
+    aimed.aim(std.f32.NAN, SWIFT, .Full, 10_000_000)
+    assert aimed.end_ns() == rise_end
+    aimed.aim(100.0, SWIFT, .Reduced, 10_000_000)
+    assert !aimed.is_active(10_000_000)
+    assert aimed.end_ns() == 0
+    aimed.aim(0.0, SWIFT, .Full, 0)
+    let fall_end = aimed.end_ns()
+    assert fall_end > 0
+    assert fall_end < rise_end
+    assert aimed.target() == 0.0
+    aimed.rebase(1_000_000_000)
+    assert aimed.end_ns() == fall_end + 1_000_000_000
+    aimed.rebase(2_000_000_000)
+    assert aimed.end_ns() == fall_end + 1_000_000_000
+
+    let ramp = Track.rest(0.0)
+    ramp.retarget(200.0, .Rate(400.0), 0)
+    assert ramp.target() == 200.0
+    assert ramp.end_ns() == 500_000_000
+    ramp.rebase(1_000_000_000)
+    assert ramp.end_ns() == 1_500_000_000
+    ramp.rebase(2_000_000_000)
+    assert ramp.end_ns() == 1_500_000_000
+    let before_ramp = ramp.sample(999_999_999)
+    assert before_ramp.x == 0.0
+    assert before_ramp.v == 0.0
+    let mid_ramp = ramp.sample(1_250_000_000)
+    assert mid_ramp.x == 100.0
+    assert mid_ramp.v == 0.0
+    let after_ramp = ramp.sample(1_500_000_000)
+    assert after_ramp.x == 200.0
+    assert after_ramp.v == 0.0
+
+    ramp.start_from(Pose { x: 200.0, v: 0.0 }, 0.0, .Rate(400.0), 0)
+    let down_ramp = ramp.sample(250_000_000)
+    assert down_ramp.x == 100.0
+    assert down_ramp.v == 0.0
+    ramp.start_from(Pose { x: 5.0, v: 0.0 }, 5.0, .Rate(400.0), 0)
+    assert !ramp.is_active(0)
+    ramp.start_from(Pose { x: 0.0, v: 0.0 }, 50.0, .Rate(0.0), 0)
+    assert !ramp.is_active(0)
+    assert ramp.target() == 50.0
+    ramp.start_from(Pose { x: 0.0, v: 0.0 }, 1.0e20, .Rate(1.0), 0)
+    assert ramp.end_ns() == std.u64.MAX
+    assert !ramp.is_active(std.u64.MAX)
+    let saturated_pose = ramp.sample(1_000_000_000)
+    assert saturated_pose.x == 1.0
+    assert saturated_pose.v == 0.0
+    ramp.start_from(Pose { x: 0.0, v: 0.0 }, 10.0, .Rate(1.0), std.u64.MAX)
+    assert ramp.end_ns() == 0
+    assert ramp.target() == 10.0
+
+    let invalid_ramp = Track {
+        state: .Linear { from: 0.0, to: 9.0, rate: 0.0, start_ns: 0, end_ns: 100 }
+    }
+    let invalid_pose = invalid_ramp.sample(50)
+    assert invalid_pose.x == 9.0
+    assert invalid_pose.v == 0.0
+}
+
+test "bounded spring and track state operations perform zero heap allocations" {
+    exercise_track_state_zero_alloc()
+}

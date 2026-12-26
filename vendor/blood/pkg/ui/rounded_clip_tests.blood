@@ -1,4 +1,4 @@
-/// Regression tests for Wave B1: 32-byte rounded-rect `ClipRect` ABI, conservative nested clip
+/// Regression tests for the 32-byte rounded-rect `ClipRect` ABI, conservative nested clip
 /// intersection, rounded-clip pointer hit-testing, `build-shaders.sh --check`, iOS flag masking,
 /// `tools/ui-preview/build.sh` companion-package staging, and live headless Metal clipping.
 namespace ui.rounded_clip_tests
@@ -59,7 +59,8 @@ test "rounded_clip_abi_nested_hit_and_metal" {
 
         // 2. build-shaders.sh --check, ui-preview/build.sh companion packages, iOS flag mask.
         let sh_check = run_cmd(["sh", "pkg/ui/build-shaders.sh", "--check"])?
-        assert sh_check.status is std.sys.Exit.Code { code: 0 }
+        assert sh_check.status is .Code { code: 0 }
+        assert sh_check.stdout.contains("shader-parity: ok")
         let preview_sh: str = std.sys.Fs.read_text("tools/ui-preview/build.sh")?
         for pkg in ["pkg/ui/tokens", "pkg/ui/authority", "pkg/ui/doc", "pkg/ui/handoff", "pkg/ui/render_plan"] {
             assert preview_sh.contains(pkg)
@@ -939,4 +940,216 @@ test "bordered scroll endpoints and sticky list rows inset by border_w" {
     let pinb = (wl.slab.v.decl.find(rows.child("pin")) ?? 0u32).to_u64()
     assert wl.slab.laid.target[pinb].y == 0.0
     assert wl.slab.laid.target[r1b].y == 26.0
+}
+
+test "build-shaders.sh reports FAILED on stderr when a check fails" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ui_shader_parity_fail")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let fail_script = r##"set -eu
+d="$1/ui"
+mkdir -p "$d/linux" "$d/mac" "$d/win"
+cp pkg/ui/build-shaders.sh "$d/build-shaders.sh"
+cp pkg/ui/linux/shaders.wgsl.inc "$d/linux/shaders.wgsl.inc"
+cp pkg/ui/mac/shaders.metal.inc "$d/mac/shaders.metal.inc"
+cp pkg/ui/mac/ui_types.metal.inc "$d/mac/ui_types.metal.inc"
+cp pkg/ui/win/shaders.hlsl "$d/win/shaders.hlsl"
+: > "$d/ui_clips.h"
+echo 'exit 0' > "$d/mac/build-metallib.sh"
+echo 'exit 0' > "$d/win/build-dxil.sh"
+exec sh "$d/build-shaders.sh" --check
+"##
+        let failed = run_cmd(["sh", "-c", fail_script, "sh", dir])?
+        assert !(failed.status is .Code { code: 0 })
+        assert !failed.stdout.contains("shader-parity: ok")
+        assert failed.stderr.contains("shader-parity: FAILED")
+    }
+}
+
+test "build-metallib.sh --check falls back to sha256sum and errors without a hash tool" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ui_metallib_hash")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let hash_script = r##"set -eu
+bin="$1/bin-$2"
+mkdir -p "$bin"
+sh_bin=$(command -v sh)
+for t in cat cmp dirname sed printf; do
+    p=$(command -v "$t" || true)
+    case "$p" in /*) ln -sf "$p" "$bin/$t" ;; esac
+done
+if [ "$2" = "sha256sum" ]; then
+    s=$(command -v sha256sum || true)
+    case "$s" in /*) ln -sf "$s" "$bin/sha256sum" ;; *) echo SKIP; exit 0 ;; esac
+fi
+PATH="$bin" exec "$sh_bin" pkg/ui/mac/build-metallib.sh --check
+"##
+        let missing = run_cmd(["sh", "-c", hash_script.clone(), "sh", dir.clone(), "none"])?
+        assert !(missing.status is .Code { code: 0 })
+        assert missing.stderr.contains("need shasum or sha256sum")
+        assert !missing.stderr.contains("Stale Metal library")
+
+        let fallback = run_cmd(["sh", "-c", hash_script, "sh", dir, "sha256sum"])?
+        assert fallback.status is .Code { code: 0 }
+    }
+}
+
+namespace ui.engine
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_clip_index_zero_alloc(
+    mut index: ClipIndex,
+    mut tiny_index: ClipIndex,
+    mut clips: Vec<ClipRect>,
+    mut tiny_clips: Vec<ClipRect>,
+    mut full_clips: Vec<ClipRect>,
+) {
+    let base = clip_rect_rounded(ui.Rect.new(0.0, 0.0, 10.0, 20.0), 1.0, 2.0, 3.0, 4.0)
+    let negative_zero = clip_rect_rounded(ui.Rect.new(-0.0, 0.0, 10.0, 20.0), 1.0, 2.0, 3.0, 4.0)
+    let other_radii = clip_rect_rounded(ui.Rect.new(0.0, 0.0, 10.0, 20.0), 1.0, 2.0, 3.0, 5.0)
+    // Both clips hash to slot CLIP_INDEX_SLOTS - 1 (32767) to force wrap-around linear probing.
+    let wrap_first = clip_rect_rounded(ui.Rect.new(6179.0, 0.0, 10.0, 20.0), 1.0, 2.0, 3.0, 4.0)
+    let wrap_second = clip_rect_rounded(ui.Rect.new(27549.0, 0.0, 10.0, 20.0), 1.0, 2.0, 3.0, 4.0)
+
+    assert same_f32x4_bits(base.rect, base.rect)
+    assert !same_f32x4_bits(base.rect, negative_zero.rect)
+    assert !same_f32x4_bits(base.rect, std.simd.f32x4.from_array([0.0, 1.0, 10.0, 20.0]))
+    assert !same_f32x4_bits(base.rect, std.simd.f32x4.from_array([0.0, 0.0, 11.0, 20.0]))
+    assert !same_f32x4_bits(base.rect, std.simd.f32x4.from_array([0.0, 0.0, 10.0, 21.0]))
+    let nan_first = std.f32.from_bits(0x7FC0_0001)
+    let nan_second = std.f32.from_bits(0x7FC0_0002)
+    let nan_first_lanes = std.simd.f32x4.from_array([nan_first, 0.0, 0.0, 0.0])
+    let nan_second_lanes = std.simd.f32x4.from_array([nan_second, 0.0, 0.0, 0.0])
+    assert same_f32x4_bits(nan_first_lanes, nan_first_lanes)
+    assert !same_f32x4_bits(nan_first_lanes, nan_second_lanes)
+
+    assert same_clip_bits(base, base)
+    assert !same_clip_bits(base, negative_zero)
+    assert !same_clip_bits(base, other_radii)
+
+    let base_hash = clip_hash(base)
+    assert clip_hash(base) == base_hash
+    assert clip_hash(negative_zero) != base_hash
+    assert clip_hash(other_radii) != base_hash
+    let index_mask = CLIP_INDEX_SLOTS - 1
+    let clip_slot_mask: u64 = 0xFFFF_FFFF
+    let base_slot = base_hash & index_mask
+    let other_slot = clip_hash(other_radii) & index_mask
+    assert (clip_hash(wrap_first) & index_mask) == index_mask
+    assert (clip_hash(wrap_second) & index_mask) == index_mask
+
+    // Exercise file-local ClipIndex.probe transitively: miss, hit, wrap-around miss, and
+    // wrap-around hit.
+    assert index.intern(mut clips, wrap_first) == 0
+    assert (index.slots[index_mask] >> 32) == 1
+    assert (index.slots[index_mask] & clip_slot_mask) == 0
+    assert index.intern(mut clips, wrap_first) == 0
+    assert index.intern(mut clips, wrap_second) == 1
+    assert (index.slots[0] >> 32) == 1
+    assert (index.slots[0] & clip_slot_mask) == 1
+    assert index.intern(mut clips, wrap_second) == 1
+    assert index.intern(mut clips, base) == 2
+    assert index.intern(mut clips, negative_zero) == 3
+    assert clips.len() == 4
+
+    // ClipIndex.probe skips out-of-range current-generation slots and stops at steps > mask.
+    let tiny_tag = tiny_index.gen.to_u64() << 32
+    tiny_index.slots[0] = tiny_tag | 99
+    tiny_index.slots[1] = tiny_tag | 99
+    assert tiny_index.intern(mut tiny_clips, base) == 0
+    assert tiny_index.intern(mut tiny_clips, base) == 0
+    assert tiny_index.intern(mut tiny_clips, negative_zero) == 1
+    assert tiny_index.intern(mut tiny_clips, negative_zero) == 1
+    assert tiny_clips.len() == 2
+
+    // Normal reset bumps generation without sweeping prior-generation slots.
+    index.reset()
+    assert index.gen == 2
+    assert (index.slots[index_mask] >> 32) == 1
+    clips.clear()
+
+    // Seeding an empty clip table is a no-op and leaves the stale slot untouched.
+    let before_empty_seed = index.slots[base_slot]
+    index.seed(clips, 0)
+    assert index.slots[base_slot] == before_empty_seed
+
+    // Seed keeps the first duplicate slot and probes past collisions over stale-generation entries.
+    clips.push(base)
+    clips.push(base)
+    clips.push(negative_zero)
+    clips.push(wrap_first)
+    clips.push(wrap_second)
+    for position in 0..clips.len() {
+        index.seed(clips, position)
+    }
+    assert (index.slots[base_slot] >> 32) == 2
+    assert (index.slots[base_slot] & clip_slot_mask) == 0
+    // Seeding past the end of the clip table is a no-op.
+    let before_past_end_seed = index.slots[other_slot]
+    index.seed(clips, clips.len())
+    assert index.slots[other_slot] == before_past_end_seed
+    assert index.intern(mut clips, base) == 0
+    assert index.intern(mut clips, negative_zero) == 2
+    assert index.intern(mut clips, wrap_first) == 3
+    assert index.intern(mut clips, wrap_second) == 4
+    assert clips.len() == 5
+
+    // Unsized index handles seed, reset (including wrap), and linear-scan intern without slots.
+    let unsized = ClipIndex {}
+    // Seeding an unsized index is a no-op and does not allocate slots.
+    unsized.seed(clips, 0)
+    assert unsized.slots.is_empty()
+    assert unsized.gen == 0
+    unsized.reset()
+    assert unsized.gen == 1
+    unsized.gen = std.u32.MAX
+    unsized.reset()
+    assert unsized.gen == 1
+    assert unsized.slots.is_empty()
+    assert unsized.intern(mut clips, negative_zero) == 2
+    assert unsized.intern(mut clips, other_radii) == 5
+    assert clips.len() == 6
+
+    // Wrapping reset at u32 MAX clears every dirty slot and restarts generation at 1.
+    index.gen = std.u32.MAX
+    assert index.intern(mut clips, wrap_first) == 6
+    assert index.intern(mut clips, wrap_second) == 7
+    assert index.slots[index_mask] != 0
+    assert index.slots[0] != 0
+    assert index.slots[base_slot] != 0
+    index.reset()
+    assert index.gen == 1
+    let nonzero: u64 = 0
+    for slot in index.slots {
+        if slot != 0 { nonzero += 1 }
+    }
+    assert nonzero == 0
+    assert index.intern(mut clips, wrap_first) == 8
+    assert clips.len() == 9
+
+    // Both unsized and sized intern still find existing entries and fail closed at MAX_CLIPS.
+    full_clips[0] = base
+    assert unsized.intern(mut full_clips, base) == 0
+    assert unsized.intern(mut full_clips, other_radii) == MAX_CLIPS.to_u32()
+    assert full_clips.len() == MAX_CLIPS
+    index.reset()
+    assert index.gen == 2
+    index.seed(full_clips, 0)
+    assert index.intern(mut full_clips, base) == 0
+    assert index.intern(mut full_clips, other_radii) == MAX_CLIPS.to_u32()
+    assert (index.slots[other_slot] >> 32) != 2
+    assert full_clips.len() == MAX_CLIPS
+}
+
+test "clip index operations perform zero heap allocations" {
+    let index = ClipIndex.new()
+    let tiny_index = ClipIndex { slots: Vec.filled(2, 0), gen: 1 }
+    let clips = Vec.with_capacity<ClipRect>(16)
+    let tiny_clips = Vec.with_capacity<ClipRect>(4)
+    let full_clips = Vec.filled(MAX_CLIPS, clip_rect(ui.Rect.zero()))
+    exercise_clip_index_zero_alloc(
+        mut index, mut tiny_index, mut clips, mut tiny_clips, mut full_clips,
+    )
 }

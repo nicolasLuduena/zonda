@@ -121,14 +121,30 @@ priv fn tr_flush_right(mut p: Pager, edge: RightEdge, image: std.bytes.Bytes) ne
     bk_write(mut p, edge.page, .Existing, image.view_of())?
 }
 
-/// Cold path of `tr_append_now` for page-1 or fragmented rightmost leaves.
-priv fn tr_append_now_slow(mut p: Pager, edge: RightEdge, id: i64, payload: [u8], usable: u64, count: u32,
-                      mut image: std.bytes.Bytes, mut tmp: TreeWork) -> Option<RightEdge> needs { std.sys.Fs } fails { Error } {
+/// Cold path of `tr_append_now_in_place` for page-1 or fragmented rightmost leaves.
+@cold
+priv fn tr_append_now_slow(mut p: Pager, mut edge: RightEdge, id: i64, payload: [u8], usable: u64, count: u32,
+                      mut image: std.bytes.Bytes, mut tmp: TreeWork) -> bool needs { std.sys.Fs } fails { Error } {
+    if image.len() < usable {
+        let tk = match edge.ticket {
+            .Some(t) => if tr_ticket_live(p, t, edge.page) { t } else { fetch(mut p, edge.page, .Current, .Seek)? }
+            .None => fetch(mut p, edge.page, .Current, .Seek)?
+        }
+        let pv = page_view(p, tk)?
+        if pv.len() < usable { fail .Corrupt }
+        image.clear()
+        image.push_bytes(pv[0..usable])
+    }
     cell_body(.TableLeaf, .Some(id), payload, .None, usable, mut tmp.cell)?
-    if !ne_insert_image(mut image, 0, usable, .TableLeaf, edge.count.to_u64(), tmp.cell.view_of())? { return .None }
+    if !ne_insert_image(mut image, 0, usable, .TableLeaf, edge.count.to_u64(), tmp.cell.view_of())? { return false }
     errdefer { p.phase = .Poisoned }
     bk_write(mut p, edge.page, .Existing, image.view_of())?
-    .Some(RightEdge { page: edge.page, initial: count, count, last: .Some(id), revision: p.mutation, ticket: .None })
+    edge.initial = count
+    edge.count = count
+    edge.last = .Some(id)
+    edge.revision = p.mutation
+    edge.ticket = .None
+    true
 }
 
 /// Append one local cell at the right edge and install the leaf at once.
@@ -143,68 +159,78 @@ priv fn tr_stamp_private(mut p: Pager, id: PageId) -> Epoch fails { Error } {
     stamp
 }
 
+/// Cold slab-edit path when `at` cannot be patched directly in a claimed
+/// private slot; reuses `ticket` via `writable_known` when pinned.
 @cold
-priv fn tr_edit_slow(mut p: Pager, at: PageId, t: Ticket, op: SlabOp, data: [u8]) -> Ticket needs { std.sys.Fs } fails { Error } {
+priv fn tr_edit_slow(mut p: Pager, at: PageId, ticket: Option<Ticket>, op: SlabOp, data: [u8]) -> Ticket needs { std.sys.Fs } fails { Error } {
     tr_maybe_materialize(mut p)?
     let permit = permit_page(p, at, .Existing)?
-    let w = writable_known(mut p, move permit, t)?
-    edit_slab_page(mut p, move w, at, op, data)?
+    let before_heads = p.edits.heads.count
+    let count_changes = at.raw != 1 && p.edits.levels.len() == 1 && (op is .Append | .Remove | .InsertGap)
+    let w = match ticket {
+        .Some(t) => writable_known(mut p, move permit, t)?,
+        .None => writable(mut p, move permit)?,
+    }
+    let wv = w.version
+    let out = edit_slab_page(mut p, move w, at, op, data)?
+    if count_changes && p.edits.heads.count == before_heads + 1 {
+        set_proven_changed(mut p, at, wv)
+    }
+    out
 }
 
 @overflow(wrap)
-priv fn tr_append_now(mut p: Pager, edge: RightEdge, id: i64, payload: [u8], mut image: std.bytes.Bytes, mut tmp: TreeWork) -> Option<RightEdge> needs { std.sys.Fs } fails { Error } {
-    if edge.revision != p.mutation || (edge.last is .Some(k) && id <= k) { fail Error.Corrupt }
+priv fn tr_append_now_in_place(mut p: Pager, mut edge: RightEdge, id: i64, payload: [u8], mut image: std.bytes.Bytes, mut tmp: TreeWork) -> bool needs { std.sys.Fs } fails { Error } {
+    if edge.revision != p.mutation || (edge.last is .Some(k) && id <= k) { fail .Corrupt }
     let usable = p.pool.geometry.usable
-    let total = payload.len
-    let have_full = image.len() >= usable
-    if usable < 35 || usable > MAX_PAGE_SIZE || edge.count > 32768u32 || total == 0 || total > 2_147_483_647 || total > usable - 35 || (!have_full && image.len() != 8) { fail Error.Corrupt }
-    let nbyte = std.num.max(4u64, varint_len(total) + varint_len(id.to_u64()) + total)
+    let total = payload.len()
+    let ilen = image.len()
+    let have_full = ilen >= usable
+    if usable < 35 || usable > MAX_PAGE_SIZE || edge.count > 32768 || total == 0 || total > usable - 35 || (!have_full && ilen != 8) { fail .Corrupt }
+    let cell_len = cell_src_len(.Leaf(id), payload)
+    let nbyte = std.num.max(4, cell_len)
     let gap = 8 + 2 * edge.count.to_u64()
-    let (raw_top, fb_head, frags) = {
-        let iv = image.view_of()
-        (std.bytes.load_u16_be(iv, 5).to_u64(), std.bytes.load_u16_be(iv, 1), iv[7])
-    }
-    let top = if raw_top != 0 { raw_top } else if usable == MAX_PAGE_SIZE { MAX_PAGE_SIZE } else { fail Error.Corrupt }
-    if top > usable { fail Error.Corrupt }
+    // 8-byte leaf header: bytes 1..=2 = freeblock head, 5..=6 = content top, 7 = fragmented bytes.
+    let hdr8 = std.bytes.load_u64_be(image.view_of(), 0)
+    let raw_top = (hdr8 >> 8) & 0xffff
+    let top = if raw_top != 0 { raw_top } else if usable == MAX_PAGE_SIZE { MAX_PAGE_SIZE } else { fail .Corrupt }
+    if top > usable { fail .Corrupt }
     let count = edge.count + 1
-    if edge.page.raw != 1 && fb_head == 0 && frags == 0 {
-        if nbyte > top || gap + 2 > top - nbyte { return .None }
+    if edge.page.raw != 1 && (hdr8 & 0x00ff_ff00_0000_00ff) == 0 {
+        if nbyte > top || gap + 2 > top - nbyte { return false }
         let at = top - nbyte
         errdefer { p.phase = .Poisoned }
-        let fast_s = match edge.ticket { .Some(t) => private_known_slot(p, edge.page, t), .None => -1i64 }
-        let next_t = if fast_s >= 0i64 {
-            let .Some(t) = edge.ticket else { fail Error.Corrupt }
-            let sidx = fast_s.to_u64()
-            let stamp = tr_stamp_private(mut p, edge.page)?
-            slab_append_leaf(mut p.pool.slabs[sidx], 0u64, 0u64, usable, at, gap, count.to_u64(), id, payload)?
-            commit_private_slot(mut p, sidx, t, stamp)?
-        } else {
-            tr_maybe_materialize(mut p)?
-            let permit = permit_page(p, edge.page, .Existing)?
-            let w = match edge.ticket {
-                .Some(t) => writable_known(mut p, move permit, t)?
-                .None => writable(mut p, move permit)?
+        let count_u64 = count.to_u64()
+        let next_t = if edge.ticket is .Some(t) {
+            let fast_s = private_known_slot(p, edge.page, t)
+            if fast_s >= 0 {
+                let sidx = fast_s.to_u64()
+                let stamp = tr_stamp_private(mut p, edge.page)?
+                slab_append_leaf_sized(mut p.pool.slabs[sidx], 0, 0, usable, at, gap, count_u64, id, payload, cell_len, nbyte)?
+                commit_private_slot(mut p, sidx, t, stamp)?
+            } else {
+                tr_edit_slow(mut p, edge.page, .Some(t), .Append(at, gap, count_u64, id), payload)?
             }
-            edit_slab_page(mut p, move w, edge.page, .Append(at, gap, count.to_u64(), id), payload)?
+        } else {
+            tr_edit_slow(mut p, edge.page, .None, .Append(at, gap, count_u64, id), payload)?
         }
-        let ilen = image.len()
-        let iv = image.slice_mut(0u64, ilen)
-        if have_full { std.bytes.store_u16_be_slice(mut iv, gap, at.to_u16()) }
-        std.bytes.store_u16_be_slice(mut iv, 3u64, count.to_u16())
-        std.bytes.store_u16_be_slice(mut iv, 5u64, (if at == MAX_PAGE_SIZE { 0u64 } else { at }).to_u16())
-        return .Some(RightEdge { page: edge.page, initial: count, count, last: .Some(id), revision: next_t.content, ticket: .Some(next_t) })
+        let hdr = ((count_u64 << 16) | at).to_u32()
+        if have_full { image.put_u16_be(gap, at.to_u16()) }
+        image.put_u32_be(3, hdr)
+        edge.initial = count
+        edge.count = count
+        edge.last = .Some(id)
+        edge.revision = next_t.content
+        edge.ticket = .Some(next_t)
+        return true
     }
-    if !have_full {
-        let tk = match edge.ticket {
-            .Some(t) => if tr_ticket_live(p, t, edge.page) { t } else { fetch(mut p, edge.page, .Current, .Seek)? }
-            .None => fetch(mut p, edge.page, .Current, .Seek)?
-        }
-        let pv = page_view(p, tk)?
-        if pv.len < usable { fail Error.Corrupt }
-        image.clear()
-        image.push_bytes(pv[0..usable])
-    }
-    tr_append_now_slow(mut p, edge, id, payload, usable, count, mut image, mut tmp)?
+    tr_append_now_slow(mut p, mut edge, id, payload, usable, count, mut image, mut tmp)?
+}
+
+@inline
+priv fn tr_append_now(mut p: Pager, edge: RightEdge, id: i64, payload: [u8], mut image: std.bytes.Bytes, mut tmp: TreeWork) -> Option<RightEdge> needs { std.sys.Fs } fails { Error } {
+    let cur = edge
+    if tr_append_now_in_place(mut p, mut cur, id, payload, mut image, mut tmp)? { .Some(cur) } else { .None }
 }
 
 /// Only local cells reach this path. On a full rightmost child the old
@@ -739,10 +765,7 @@ priv fn tr_remove_slab_next(mut p: Pager, at: PageId, t: Ticket, n: Node, slot: 
             return commit_private_slot(mut p, sidx, t, stamp)?
         }
     }
-    tr_maybe_materialize(mut p)?
-    let permit = permit_page(p, at, .Existing)?
-    let w = writable_known(mut p, move permit, t)?
-    edit_slab_page(mut p, move w, at, .Remove(n, slot, fp), b"")?
+    tr_edit_slow(mut p, at, .Some(t), .Remove(n, slot, fp), b"")?
 }
 
 /// Apply a `.Fallback` defragmentation edit: full repack directly into `tmp.out.bytes`
@@ -896,7 +919,7 @@ priv fn tr_local_leaf_next(mut p: Pager, spec: TreeSpec, at: PageId, t: Ticket, 
                     slab_insert_gap(mut p.pool.slabs[sidx], 0u64, low, usable, pos, 8u64, count, slot.to_u64(), cell_len, .Leaf(rowid), payload)?
                     out_ticket = .Some(commit_private_slot(mut p, sidx, t, stamp)?)
                 } else {
-                    out_ticket = .Some(tr_edit_slow(mut p, at, t, .InsertGap(pos, 8, count, slot.to_u64(), cell_len, .Leaf(rowid)), payload)?)
+                    out_ticket = .Some(tr_edit_slow(mut p, at, .Some(t), .InsertGap(pos, 8, count, slot.to_u64(), cell_len, .Leaf(rowid)), payload)?)
                 }
                 return true
             }
@@ -955,7 +978,7 @@ priv fn tr_local_index_add_next(mut p: Pager, spec: TreeSpec, at: PageId, t: Tic
                 slab_insert_gap(mut p.pool.slabs[sidx], 0u64, low, usable, pos, 8u64, count, slot.to_u64(), cell_len, .Index, payload)?
                 out_ticket = .Some(commit_private_slot(mut p, sidx, t, stamp)?)
             } else {
-                out_ticket = .Some(tr_edit_slow(mut p, at, t, .InsertGap(pos, 8, count, slot.to_u64(), cell_len, .Index), payload)?)
+                out_ticket = .Some(tr_edit_slow(mut p, at, .Some(t), .InsertGap(pos, 8, count, slot.to_u64(), cell_len, .Index), payload)?)
             }
             return true
         }
@@ -1003,18 +1026,29 @@ priv fn tr_local_leaf_swap(mut p: Pager, spec: TreeSpec, at: PageId, t: Ticket, 
             let sidx = fs.to_u64()
             let stamp = tr_stamp_private(mut p, at)?
             if same {
-                let nbyte = std.num.max(4u64, cell_len)
-                if usable > p.pool.slabs[sidx].len() || low >= usable || begin < low || nbyte > usable || begin > usable - nbyte { fail Error.Corrupt }
+                // slab_check_swap_into and the usable <= page.len check above
+                // already proved begin >= low + 8 and begin + cell_len <= usable <= slab.len().
                 slab_write_cell(mut p.pool.slabs[sidx], 0u64, begin, .Leaf(rowid), payload, cell_len)
             } else {
-                let io = SlabBytes { bytes: std.mem.replace(mut p.pool.slabs[sidx], std.bytes.Bytes.new()), base: 0u64 }
-                let ran = try slab_apply(mut io, low, usable, .Local(n, .Swap(slot), begin, false, fp, .Leaf(rowid)), payload)
-                let _ = std.mem.replace(mut p.pool.slabs[sidx], move io.bytes)
-                if ran is .Err(e) { fail e }
+                let nbyte = std.num.max(4u64, cell_len)
+                let count = n.count.to_u64()
+                if !free_plan_ok(fp, low, usable, p.pool.slabs[sidx].len(), 0u64) { fail Error.Corrupt }
+                let left = count - 1
+                let pos = if count != 1 && fp.alloc_kind != plan_alloc_tag(.Walk) {
+                    slab_free_and_alloc(mut p.pool.slabs[sidx], 0u64, low, usable, 8u64, left, nbyte, fp)?
+                } else {
+                    slab_apply_free(mut p.pool.slabs[sidx], 0u64, low, fp)
+                    if count == 1 { slab_reset_empty(mut p.pool.slabs[sidx], 0u64, low, usable) }
+                    slab_alloc_proved(mut p.pool.slabs[sidx], 0u64, low, usable, 8u64, left, nbyte)?
+                }
+                if pos < low + 8 || nbyte > usable || pos > usable - nbyte { fail Error.Corrupt }
+                slab_write_cell(mut p.pool.slabs[sidx], 0u64, pos, .Leaf(rowid), payload, cell_len)
+                p.pool.slabs[sidx].put_u16_be(ne_slot(low, 8u64, slot.to_u64()), pos.to_u16())
+                if count == 1 { p.pool.slabs[sidx].put_u16_be(low + 3, 1u16) }
             }
             out_ticket = .Some(commit_private_slot(mut p, sidx, t, stamp)?)
         } else {
-            out_ticket = .Some(tr_edit_slow(mut p, at, t, .Local(n, .Swap(slot), begin, same, fp, .Leaf(rowid)), payload)?)
+            out_ticket = .Some(tr_edit_slow(mut p, at, .Some(t), .Local(n, .Swap(slot), begin, same, fp, .Leaf(rowid)), payload)?)
         }
         return true
     }

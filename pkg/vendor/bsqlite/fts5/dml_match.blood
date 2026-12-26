@@ -22,7 +22,7 @@ priv fn fts_val_text_bytes(v: OwnedVal) -> Vec<u8> {
 }
 
 priv fn fts_cmp_doc_tok(a: FtsDocTok, b: FtsDocTok) -> std.Ordering {
-    match std.slice.cmp<u8>(a.term.view_of(), b.term.view_of()) {
+    match a.term.cmp(b.term) {
         .Equal => match a.col.cmp(b.col) {
             .Equal => a.pos.cmp(b.pos),
             ord => ord,
@@ -31,64 +31,67 @@ priv fn fts_cmp_doc_tok(a: FtsDocTok, b: FtsDocTok) -> std.Ordering {
     }
 }
 
-priv fn fts_build_doc_terms(tok_cfg: FtsTokenizer, rowid: i64, vals: [OwnedVal], ncols: u64, is_delete: bool, mut lens: Vec<u64>) -> Vec<FtsTermPostings> fails { Error } {
+priv fn fts_index_column(cfg: FtsTokenizer, raw: [u8], col: u32, mut terms: FtsTerms, mut occs: Vec<FtsDocTok>, mut retained: u64, mut bytes: u64) fails { Error } {
+    let tok: Vec<u8> = []
+    let at: u64 = 0
+    let pos: u32 = 0
+    while fts_next_token(cfg, raw, mut at, mut tok, mut retained)? {
+        charge(mut retained, 40)?
+        let id = match terms.ids.index_of_slice_opt(tok.view_of()) {
+            .Some(i) => i,
+            .None => {
+                bytes += 12 + tok.len()
+                terms.ids.put(tok.clone(), 0u8)
+            }
+        }
+        occs.push(FtsDocTok { term: id.to_u32(), col, pos })
+        pos += 1
+    }
+}
+
+priv fn fts_build_doc_terms(tok_cfg: FtsTokenizer, rowid: i64, vals: [OwnedVal], ncols: u64, mut terms: FtsTerms, mut lens: Vec<u64>) -> u64 fails { Error } {
     let occs: Vec<FtsDocTok> = []
     let retained: u64 = 0
-    let ci: u64 = 0
-    while ci < ncols {
-        let raw = if ci < vals.len { fts_val_text_bytes(vals[ci]) } else { [] }
-        let toks: Vec<Vec<u8>> = []
-        if raw.len() > 0 { fts_tokenize_with(tok_cfg, raw.view_of(), mut toks, mut retained)? }
-        lens.push(toks.len())
-        let pi: u64 = 0
-        for tok in move toks {
-            charge(mut retained, 40)?
-            if retained > MAX_RETAINED { fail Error.ResourceLimit }
-            occs.push(FtsDocTok { term: tok, col: ci.to_u32(), pos: pi.to_u32() })
-            pi += 1
+    // Even a tokenless document changes the averages and must be flushed.
+    let bytes: u64 = 1
+    for ci in 0..ncols {
+        let start = occs.len()
+        if ci < vals.len {
+            match vals[ci] {
+                .Text(raw) | .Blob(raw) => fts_index_column(tok_cfg, raw.view_of(), ci.to_u32(), mut terms, mut occs, mut retained, mut bytes)?,
+                .Null => (),
+                _ => fts_index_column(tok_cfg, fts_val_text_bytes(vals[ci]), ci.to_u32(), mut terms, mut occs, mut retained, mut bytes)?,
+            }
         }
-        ci += 1
+        lens.push(occs.len() - start)
     }
-    if occs.len() == 0 { return [] }
-    occs.sort_by(fts_cmp_doc_tok)
-    let out: Vec<FtsTermPostings> = []
+    occs.sort_unstable_by(fts_cmp_doc_tok)
     let i: u64 = 0
     while i < occs.len() {
-        let j = i + 1
-        while j < occs.len() && (std.slice.cmp<u8>(occs[j].term.view_of(), occs[i].term.view_of()) is .Equal) {
-            j += 1
-        }
-        let poslist: Vec<u8> = if is_delete {
-            []
-        } else {
-            let pb = std.bytes.Bytes.new()
-            let cur_col: u32 = 0
-            let cur_pos: u32 = 0
-            let k = i
-            while k < j {
-                let c = occs[k].col
-                let ps = occs[k].pos
-                if c != cur_col {
-                    pb.push_byte(1u8)
-                    put_varint(mut pb, c.to_u64())
-                    cur_col = c
-                    cur_pos = 0
+        let term = occs[i].term
+        let start = terms.positions.len()
+        let col: u32 = 0
+        let pos: u32 = 0
+        while i < occs.len() && occs[i].term == term {
+            let hit = occs[i]
+            if !terms.delete {
+                if hit.col != col {
+                    col = hit.col
+                    terms.positions.push_byte(1u8)
+                    put_varint(mut terms.positions, col.to_u64())
+                    pos = 0
                 }
-                put_varint(mut pb, (ps - cur_pos).to_u64() + 2u64)
-                cur_pos = ps
-                k += 1
+                put_varint(mut terms.positions, (hit.pos - pos).to_u64() + 2u64)
+                pos = hit.pos
             }
-            pb.into_vec()
+            i += 1
         }
-        charge(mut retained, 64 + occs[i].term.len() + poslist.len())?
-        if retained > MAX_RETAINED { fail Error.ResourceLimit }
-        out.push(FtsTermPostings {
-            term: occs[i].term.clone(),
-            entries: [FtsPosting { rowid, delete: is_delete, poslist }],
-        })
-        i = j
+        let len = terms.positions.len() - start
+        charge(mut retained, 64 + terms.ids.keys_view()[term.to_u64()].len() + len)?
+        terms.posts.push(FtsPosting { term, rowid, end: terms.positions.len().to_u32() })
+        bytes += 4 + len
     }
-    out
+    bytes
 }
 
 priv fn fts_next_rowid_spec(mut p: Pager, spec: TreeSpec) -> i64 needs { std.sys.Fs } fails { Error } {
@@ -125,58 +128,89 @@ priv fn fts_advance_facts(cat: Catalog, sh: FtsShadows, before_rev: Epoch, after
     }
 }
 
+priv fn fts_insert_row(
+    mut p: Pager, ft: FtsTable, sh: FtsShadows, row: WriteRow, automatic: bool,
+    mut avg: FtsAvg, mut terms: FtsTerms, mut tmp: TreeWork,
+) -> (i64, u64) needs { std.sys.Fs } fails { Error } {
+    let ncols = ft.cols.len()
+    let id = if automatic { fts_next_rowid(mut p, sh)? } else { row.id }
+    if fts_rowid_exists(mut p, sh.docsize, id, mut tmp.decode)? {
+        fail Error.Constraint
+    }
+    if sh.content is .Some(cs) && fts_rowid_exists(mut p, cs, id, mut tmp.decode)? {
+        fail Error.Constraint
+    }
+    let lens: Vec<u64> = Vec.with_capacity(ncols)
+    let bytes = fts_build_doc_terms(ft.tokenizer, id, row.vals.view_of(), ncols, mut terms, mut lens)?
+    if avg.n_row >= std.i64.MAX.to_u64() { fail Error.Full }
+    avg.n_row += 1
+    let ci: u64 = 0
+    while ci < ncols {
+        if avg.sums[ci] > std.u64.MAX - lens[ci] { fail Error.Corrupt }
+        avg.sums[ci] += lens[ci]
+        ci += 1
+    }
+    let sz_buf = std.bytes.Bytes.new()
+    for l in lens { put_varint(mut sz_buf, l) }
+    if ft.content is .ContentlessDelete {
+        let st = fts_read_struct(mut p, sh, mut tmp.decode)?
+        if !st.is_v2 || st.origin_cntr == 0 { fail Error.Corrupt }
+        if st.origin_cntr > std.i64.MAX.to_u64() { fail Error.Full }
+        fts_add_docsize_cd(mut p, sh.docsize, id, sz_buf.view_of(), st.origin_cntr.to_i64(), mut tmp)?
+    } else {
+        if sh.content is .Some(cs) {
+            fts_add_content_row(mut p, cs, id, row.vals.view_of(), ncols, mut tmp)?
+        }
+        fts_add_blob(mut p, sh.docsize, id, sz_buf.view_of(), mut tmp)?
+    }
+    (id, bytes)
+}
+
 /// Apply one `INSERT` (normal row insert, `'delete'`, or `'pgsz'` command) to an
 /// FTS5 virtual table. Returns the rowid for counter updates (`0` for commands).
 priv fn fts_apply_insert(
     mut p: Pager,
     cat: Catalog,
-    ft: FtsTable,
+    fi: u64,
+    mut pending: FtsPending,
     row: WriteRow,
     automatic: bool,
     mut facts: Evidence,
     mut tmp: TreeWork,
 ) -> i64 needs { std.sys.Fs } fails { Error } {
-    let sh = fts_open_shadows_cat(cat, ft)?
-    let cfg = fts_read_config(mut p, sh, mut tmp.decode)?
+    let ft = cat.schema.fts[fi]
     let ncols = ft.cols.len()
     let cmd = if ncols < row.vals.len() { row.vals[ncols].clone() } else { OwnedVal.Null }
+    if pending.batch && cmd is .Null {
+        if pending.prior.setup is .None {
+            let sh = fts_open_shadows_cat(cat, ft)?
+            let cfg = fts_read_config(mut p, sh, mut tmp.decode)?
+            pending.prior.slot = fi
+            pending.prior.avg = fts_read_avg(mut p, sh, ncols, mut tmp.decode)?
+            pending.prior.setup = .Some(Box.new(FtsSetup { sh, cfg }))
+            pending.prior.terms.ids = std.SecureMap.with_key<Vec<u8>, u8>(p.hash_key)
+        }
+        let .Some(ctx_box) = pending.prior.setup else { fail .Corrupt }
+        let ctx = ctx_box.view()
+        let before = p.mutation
+        let (id, bytes) = fts_insert_row(mut p, ft, ctx.sh, row, automatic, mut pending.prior.avg, mut pending.prior.terms, mut tmp)?
+        fts_advance_facts(cat, ctx.sh, before, p.mutation, mut facts)
+        pending.prior.bytes += bytes
+        if pending.prior.bytes >= FTS_BATCH_BYTES {
+            fts_spill(mut p, cat, mut pending, mut facts, mut tmp)?
+        }
+        return id
+    }
+    let sh = fts_open_shadows_cat(cat, ft)?
+    let cfg = fts_read_config(mut p, sh, mut tmp.decode)?
     let before_rev = p.mutation
-
     let rid: i64 = match cmd {
         .Null => {
-            let id = if automatic { fts_next_rowid(mut p, sh)? } else { row.id }
-            if fts_rowid_exists(mut p, sh.docsize, id, mut tmp.decode)? {
-                fail Error.Constraint
-            }
-            if sh.content is .Some(cs) && fts_rowid_exists(mut p, cs, id, mut tmp.decode)? {
-                fail Error.Constraint
-            }
-            let lens: Vec<u64> = Vec.with_capacity(ncols)
-            let terms = fts_build_doc_terms(ft.tokenizer, id, row.vals.view_of(), ncols, false, mut lens)?
             let avg = fts_read_avg(mut p, sh, ncols, mut tmp.decode)?
-            if avg.n_row >= std.i64.MAX.to_u64() { fail Error.Full }
-            avg.n_row += 1
-            let ci: u64 = 0
-            while ci < ncols {
-                if avg.sums[ci] > std.u64.MAX - lens[ci] { fail Error.Corrupt }
-                avg.sums[ci] += lens[ci]
-                ci += 1
-            }
-            let sz_buf = std.bytes.Bytes.new()
-            for l in lens { put_varint(mut sz_buf, l) }
-            if ft.content is .ContentlessDelete {
-                let st = fts_read_struct(mut p, sh, mut tmp.decode)?
-                if !st.is_v2 || st.origin_cntr == 0 { fail Error.Corrupt }
-                if st.origin_cntr > std.i64.MAX.to_u64() { fail Error.Full }
-                fts_add_docsize_cd(mut p, sh.docsize, id, sz_buf.view_of(), st.origin_cntr.to_i64(), mut tmp)?
-            } else {
-                if sh.content is .Some(cs) {
-                    fts_add_content_row(mut p, cs, id, row.vals.view_of(), ncols, mut tmp)?
-                }
-                fts_add_blob(mut p, sh.docsize, id, sz_buf.view_of(), mut tmp)?
-            }
+            let terms = FtsTerms { ids: std.SecureMap.with_key<Vec<u8>, u8>(p.hash_key) }
+            let (id, _) = fts_insert_row(mut p, ft, sh, row, automatic, mut avg, mut terms, mut tmp)?
             fts_write_avg(mut p, sh, avg, mut tmp)?
-            fts_append_terms(mut p, sh, cfg, terms.view_of(), mut tmp)?
+            fts_append_terms(mut p, sh, cfg, terms, mut tmp)?
             id
         }
         .Text(cb) => {
@@ -198,7 +232,8 @@ priv fn fts_apply_insert(
                         fail Error.Corrupt
                     }
                     let lens: Vec<u64> = Vec.with_capacity(ncols)
-                    let terms = fts_build_doc_terms(ft.tokenizer, id, row.vals.view_of(), ncols, true, mut lens)?
+                    let terms = FtsTerms { ids: std.SecureMap.with_key<Vec<u8>, u8>(p.hash_key), delete: true }
+                    let _ = fts_build_doc_terms(ft.tokenizer, id, row.vals.view_of(), ncols, mut terms, mut lens)?
                     let avg = fts_read_avg(mut p, sh, ncols, mut tmp.decode)?
                     if avg.n_row < 1 { fail Error.Corrupt }
                     let ci: u64 = 0
@@ -210,7 +245,7 @@ priv fn fts_apply_insert(
                     avg.n_row -= 1
                     fts_del_rowid(mut p, sh.docsize, id, mut tmp)?
                     fts_write_avg(mut p, sh, avg, mut tmp)?
-                    fts_append_terms(mut p, sh, cfg, terms.view_of(), mut tmp)?
+                    fts_append_terms(mut p, sh, cfg, terms, mut tmp)?
                 }
                 0i64
             } else {
@@ -272,7 +307,8 @@ priv fn fts_apply_delete(
                 return false
             }
             let lens: Vec<u64> = Vec.with_capacity(ncols)
-            let terms = fts_build_doc_terms(ft.tokenizer, id, vals.view_of(), ncols, true, mut lens)?
+            let terms = FtsTerms { ids: std.SecureMap.with_key<Vec<u8>, u8>(p.hash_key), delete: true }
+            let _ = fts_build_doc_terms(ft.tokenizer, id, vals.view_of(), ncols, mut terms, mut lens)?
             let avg = fts_read_avg(mut p, sh, ncols, mut tmp.decode)?
             if avg.n_row < 1 { fail Error.Corrupt }
             let ci: u64 = 0
@@ -285,7 +321,7 @@ priv fn fts_apply_delete(
             fts_del_rowid(mut p, sh.docsize, id, mut tmp)?
             fts_del_rowid(mut p, cs, id, mut tmp)?
             fts_write_avg(mut p, sh, avg, mut tmp)?
-            fts_append_terms(mut p, sh, cfg, terms.view_of(), mut tmp)?
+            fts_append_terms(mut p, sh, cfg, terms, mut tmp)?
         }
         _ => fail Error.Sql { at: 0 },
     }
@@ -679,7 +715,7 @@ priv fn fts_is_magic_rowid(name: str) -> bool {
 }
 
 priv fn fts_visible_col_names(mut p: Pager, s: Schema, mut env: Scope, src: Source, depth: u64) -> Option<FtsSrcCols> needs { std.sys.Fs } {
-    if src.sql.len == 0 && (src.in_main || lookup_cte(env, src.name) is .None) {
+    if src.sql.len == 0 && src.tvf_kind is .None && (src.in_main || lookup_cte(env, src.name) is .None) {
         if name_eq(src.name, "sqlite_schema") || name_eq(src.name, "sqlite_master") {
             let names: Vec<str> = []
             for c in schema_columns() {
@@ -702,10 +738,15 @@ priv fn fts_visible_col_names(mut p: Pager, s: Schema, mut env: Scope, src: Sour
     }
     if describe_source_cols(mut p, s, mut env, src, depth) is .Some((cols, _)) {
         let names: Vec<str> = []
+        let has_rowid: bool = false
         for c in cols {
-            if c.visibility is .Visible { names.push(c.name.clone()) }
+            if c.visibility is .Rowid {
+                has_rowid = true
+            } else {
+                names.push(c.name.clone())
+            }
         }
-        return .Some(FtsSrcCols { names: move names, has_rowid: false, is_fts: false })
+        return .Some(FtsSrcCols { names: move names, has_rowid, is_fts: false })
     }
     .None
 }
@@ -731,7 +772,7 @@ priv fn fts_inner_has_col(q: Query, src_cols: [Option<FtsSrcCols>], name: str, q
     false
 }
 
-priv fn fts_expr_has_bad_rhs(q: Query, src_cols: [Option<FtsSrcCols>], e: ExprId, depth: u32, mut used_outer: bool) -> bool {
+priv fn fts_expr_has_bad_rhs(q: Query, src_cols: [Option<FtsSrcCols>], e: ExprId, depth: u32, mut used_outer: bool, mut min_non_trig: u32, mut min_outer_depth: u32, mut outer_refs: Vec<(u32, u32)>, mut outer_track: Vec<OuterTrackSite>) -> bool fails { Error } {
     if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return true }
     let node = q.exprs[e.raw]
     if (node.hint & EXPR_HINT_SCALAR_SUB) != 0 || find_sub_by_target(q, e) is .Some { return true }
@@ -741,26 +782,41 @@ priv fn fts_expr_has_bad_rhs(q: Query, src_cols: [Option<FtsSrcCols>], e: ExprId
             let name = span_str(q.lits.view_of(), span)
             let trig_qual = is_trigger_qual(q, node.qualifier, node.in_main)
             if fts_inner_has_col(q, src_cols, name, node.qualifier, !trig_qual) { return true }
-            if outer_matches_name(q, name, node.qualifier, node.in_main) {
+            if outer_match_depth(q, name, node.qualifier, node.in_main)? is .Some(m) {
+                if trig_qual && !m.from_trigger {
+                    if m.implicit_rowid || (is_rowid_alias(name) && fts_inner_has_col(q, src_cols, name, node.qualifier, true)) {
+                        fail Error.Ambiguous
+                    }
+                    if fts_inner_has_col(q, src_cols, name, node.qualifier, true) { return true }
+                }
                 used_outer = true
+                if !m.from_trigger && m.depth < min_non_trig { min_non_trig = m.depth }
+                if m.depth < min_outer_depth { min_outer_depth = m.depth }
+                if m.parent_col != std.u32.MAX { outer_refs.push((m.depth, m.parent_col)) }
+                if q.sites.len() > 0 && m.track_table is .Some(ti) {
+                    outer_track.push(OuterTrackSite { expr: e.raw, table: ti, col: m.track_col, aliased: m.track_aliased })
+                }
                 return false
             }
 
+            if trig_qual && is_rowid_alias(name) && fts_inner_has_col(q, src_cols, name, node.qualifier, true) {
+                fail Error.Ambiguous
+            }
             if node.qualifier is .None && !node.in_main && (node.hint & EXPR_HINT_QUOTED) == 0 &&
                 (name_eq(name, "true") || name_eq(name, "false")) { return false }
             true
         }
-        .Neg(a) | .Not(a) | .Alias(a) | .Positive(a) => fts_expr_has_bad_rhs(q, src_cols, a, depth + 1, mut used_outer),
-        .Bin(bn) => fts_expr_has_bad_rhs(q, src_cols, bn.lhs, depth + 1, mut used_outer) ||
-            fts_expr_has_bad_rhs(q, src_cols, bn.rhs, depth + 1, mut used_outer),
-        .And(a, b) | .Or(a, b) => fts_expr_has_bad_rhs(q, src_cols, a, depth + 1, mut used_outer) ||
-            fts_expr_has_bad_rhs(q, src_cols, b, depth + 1, mut used_outer),
-        .IsNull(ba) => fts_expr_has_bad_rhs(q, src_cols, ba.operand, depth + 1, mut used_outer),
+        .Neg(a) | .Not(a) | .Alias(a) | .Positive(a) => fts_expr_has_bad_rhs(q, src_cols, a, depth + 1, mut used_outer, mut min_non_trig, mut min_outer_depth, mut outer_refs, mut outer_track)?,
+        .Bin(bn) => fts_expr_has_bad_rhs(q, src_cols, bn.lhs, depth + 1, mut used_outer, mut min_non_trig, mut min_outer_depth, mut outer_refs, mut outer_track)? ||
+            fts_expr_has_bad_rhs(q, src_cols, bn.rhs, depth + 1, mut used_outer, mut min_non_trig, mut min_outer_depth, mut outer_refs, mut outer_track)?,
+        .And(a, b) | .Or(a, b) => fts_expr_has_bad_rhs(q, src_cols, a, depth + 1, mut used_outer, mut min_non_trig, mut min_outer_depth, mut outer_refs, mut outer_track)? ||
+            fts_expr_has_bad_rhs(q, src_cols, b, depth + 1, mut used_outer, mut min_non_trig, mut min_outer_depth, mut outer_refs, mut outer_track)?,
+        .IsNull(ba) => fts_expr_has_bad_rhs(q, src_cols, ba.operand, depth + 1, mut used_outer, mut min_non_trig, mut min_outer_depth, mut outer_refs, mut outer_track)?,
         .Call(c) => {
             if c.func is .Core(.FtsMatch) { return true }
             let k: u64 = 0
             while k < c.count.to_u64() {
-                if fts_expr_has_bad_rhs(q, src_cols, q.args[c.first.to_u64() + k], depth + 1, mut used_outer) { return true }
+                if fts_expr_has_bad_rhs(q, src_cols, q.args[c.first.to_u64() + k], depth + 1, mut used_outer, mut min_non_trig, mut min_outer_depth, mut outer_refs, mut outer_track)? { return true }
                 k += 1
             }
             false
@@ -768,7 +824,6 @@ priv fn fts_expr_has_bad_rhs(q: Query, src_cols: [Option<FtsSrcCols>], e: ExprId
         _ => true,
     }
 }
-
 priv fn fts_intern_query_bytes(
     bytes: [u8],
     lit_key: Option<(u32, u32)>,
@@ -831,14 +886,19 @@ priv fn fts_eval_rhs(
     src_cols: [Option<FtsSrcCols>],
     rhs: ExprId,
     mut used_outer: bool,
+    mut min_non_trig: u32,
+    mut min_outer_depth: u32,
+    mut outer_refs: Vec<(u32, u32)>,
+    mut outer_track: Vec<OuterTrackSite>,
     mut queries: Vec<Vec<u8>>,
     mut lit_cache: Vec<(u32, u32, u64)>,
     mut retained: u64,
     limit: u64,
+    mut used_nondet: bool,
 ) -> u64 fails { Error } {
     if rhs.raw.to_u64() >= q.exprs.len() { fail Error.Corrupt }
     let rhs_uses_outer: bool = false
-    if fts_expr_has_bad_rhs(q, src_cols, rhs, 0, mut rhs_uses_outer) { fail Error.Unsupported }
+    if fts_expr_has_bad_rhs(q, src_cols, rhs, 0, mut rhs_uses_outer, mut min_non_trig, mut min_outer_depth, mut outer_refs, mut outer_track)? { fail Error.Unsupported }
     if rhs_uses_outer { used_outer = true }
     let node = q.exprs[rhs.raw]
     if node.kind is .Lit(lv) {
@@ -852,13 +912,12 @@ priv fn fts_eval_rhs(
         let outer_charge: u64 = 0
         defer { retained -= outer_charge }
         if rhs_uses_outer {
-            if q.outer is .Some(o) {
-                let ob: u64 = outer_scope_bytes(o)
-                if ob > limit || retained > limit - ob { fail Error.ResourceLimit }
-                retained += ob
-                outer_charge = ob
-                eq.outer = .Some(o.clone())
-            }
+            let ob: u64 = outer_pair_bytes(q.outer, q.outer_extra.view_of())
+            if ob > limit || retained > limit - ob { fail Error.ResourceLimit }
+            retained += ob
+            outer_charge = ob
+            eq.outer = q.outer.clone()
+            eq.outer_extra = q.outer_extra.clone()
         }
         eq.sql = q.sql
         // Replace unrelated nodes outside `rhs` so `bind_query` doesn't trip on table columns.
@@ -895,7 +954,9 @@ priv fn fts_eval_rhs(
         eq.projected = eq.exprs.len()
         let empty_t = TableRef { cols: [], rowid_alias: .None, root: 0 }
         bind_query(mut eq, empty_t)?
+        if !used_nondet && query_exprs_nondet(eq) { used_nondet = true }
         eq.outer = .None
+        eq.outer_extra = []
         retained -= outer_charge
         outer_charge = 0
         let tmp = std.bytes.Bytes.new()
@@ -921,17 +982,18 @@ priv fn fts_collect_and_matches(
     mut lit_cache: Vec<(u32, u32, u64)>,
     mut retained: u64,
     limit: u64,
+    mut used_nondet: bool,
 ) fails { Error } {
     if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return }
     let node = q.exprs[e.raw]
     match node.kind {
         .And(a, b) => {
-            fts_collect_and_matches(mut q, s, fts_srcs, src_cols, owner_src, describe, a, depth + 1, mut plans, mut queries, mut lit_cache, mut retained, limit)?
-            fts_collect_and_matches(mut q, s, fts_srcs, src_cols, owner_src, describe, b, depth + 1, mut plans, mut queries, mut lit_cache, mut retained, limit)?
+            fts_collect_and_matches(mut q, s, fts_srcs, src_cols, owner_src, describe, a, depth + 1, mut plans, mut queries, mut lit_cache, mut retained, limit, mut used_nondet)?
+            fts_collect_and_matches(mut q, s, fts_srcs, src_cols, owner_src, describe, b, depth + 1, mut plans, mut queries, mut lit_cache, mut retained, limit, mut used_nondet)?
             return
         }
         .Alias(inner) => {
-            fts_collect_and_matches(mut q, s, fts_srcs, src_cols, owner_src, describe, inner, depth + 1, mut plans, mut queries, mut lit_cache, mut retained, limit)?
+            fts_collect_and_matches(mut q, s, fts_srcs, src_cols, owner_src, describe, inner, depth + 1, mut plans, mut queries, mut lit_cache, mut retained, limit, mut used_nondet)?
             return
         }
         .Call(c) => {
@@ -1005,10 +1067,14 @@ priv fn fts_collect_and_matches(
             let chosen_si = fts_srcs[chosen].0
             if owner_src is .Some(want_si) && chosen_si != want_si { return }
             let used_outer = false
+            let min_non_trig: u32 = std.u32.MAX
+            let min_outer_depth: u32 = std.u32.MAX
+            let orefs: Vec<(u32, u32)> = []
+            let otrack: Vec<OuterTrackSite> = []
             if describe {
-                if fts_expr_has_bad_rhs(q, src_cols, rhs, 0, mut used_outer) { fail Error.Unsupported }
+                if fts_expr_has_bad_rhs(q, src_cols, rhs, 0, mut used_outer, mut min_non_trig, mut min_outer_depth, mut orefs, mut otrack)? { fail Error.Unsupported }
             } else {
-                let qidx = fts_eval_rhs(q, src_cols, rhs, mut used_outer, mut queries, mut lit_cache, mut retained, limit)?
+                let qidx = fts_eval_rhs(q, src_cols, rhs, mut used_outer, mut min_non_trig, mut min_outer_depth, mut orefs, mut otrack, mut queries, mut lit_cache, mut retained, limit, mut used_nondet)?
                 let dup = for existing in plans[chosen].constraints {
                     let same_col = match (existing.col_filter, hit_col) {
                         (.None, .None) => true,
@@ -1021,7 +1087,13 @@ priv fn fts_collect_and_matches(
                     plans[chosen].constraints.push(FtsConstraint { col_filter: hit_col, query_idx: qidx })
                 }
             }
-            if used_outer { q.uses_outer = true }
+            if used_outer {
+                q.uses_outer = true
+                if min_non_trig < q.min_non_trig_depth { q.min_non_trig_depth = min_non_trig }
+                if min_outer_depth < q.min_outer_depth { q.min_outer_depth = min_outer_depth }
+                for r in orefs { q.outer_refs.push(r) }
+                for ot in otrack { q.outer_track.push(ot) }
+            }
             fts_neutralize_expr(mut q, lhs, 0)
             fts_neutralize_expr(mut q, rhs, 0)
             if owner_src is .None && (q.sources[chosen_si].join is .Left) {

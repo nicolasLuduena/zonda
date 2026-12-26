@@ -1098,3 +1098,90 @@ test "out-of-range strict replay draw skips Model.step on index 0" {
     assert trap_spec.try_linearizable(move calls, name: "trap_oor", replay: tok)
         is verify.Proof.Unknown { reason: verify.UnknownReason.DriftedReplay, .. }
 }
+
+test "max_configs is shared across independent keys, frontier, shrink, and coupled roots" {
+    let key0: Vec<verify.Call<Add>> = [
+        call<Add>(0, 0, 1, 0, Add { got: 0 }),
+        call<Add>(0, 2, 3, 0, Add { got: 1 }),
+        call<Add>(0, 4, 5, 0, Add { got: 2 }),
+    ]
+    let key1: Vec<verify.Call<Add>> = [
+        call<Add>(1, 10, 11, 1, Add { got: 0 }),
+        call<Add>(1, 12, 13, 1, Add { got: 1 }),
+        call<Add>(1, 14, 15, 1, Add { got: 2 }),
+    ]
+    assert ctr_spec().try_linearizable(key0.clone(), name: "k0", max_configs: 4)
+        is .Proved { stats: .Linear { configs: 3, .. } }
+    assert ctr_spec().try_linearizable(key1.clone(), name: "k1", max_configs: 4)
+        is .Proved { stats: .Linear { configs: 3, .. } }
+    let both = key0
+    for c in key1 { both.push(c) }
+    let both_tight = ctr_spec().try_linearizable(both.clone(), name: "both_tight", max_configs: 4)
+    assert both_tight is .Unknown { reason: .BudgetExceeded, detail }
+        && detail == "both_tight: searches exhausted the shared 4 budget before deciding"
+    assert ctr_spec().try_linearizable(both, name: "both_ok", max_configs: 6)
+        is .Proved { stats: .Linear { calls: 6, configs: 6, keys: 2 } }
+
+    // Violating history: tight shared max_configs still returns Violated and stops shrinking early.
+    let bad = adds(12, .Some(6))
+    let tight = ctr_spec().try_linearizable(bad.clone(), name: "shr_tight", max_configs: 20, shrink_replays: 64)
+    let .Violated { witness: .Tape { witness: tw }, .. } = tight else { assert false; return }
+    assert tw.shrink.stopped && tw.shrink.replays < 64
+
+    let full = ctr_spec().try_linearizable(bad, name: "shr_full", max_configs: 100_000, shrink_replays: 64)
+    let .Violated { witness: .Tape { witness: fw }, .. } = full else { assert false; return }
+    assert !fw.shrink.stopped && fw.origin is .Trial { steps: .Some(2), .. }
+
+    // Coupled multi-root components share the root budget (4 roots and 3 configs each).
+    let comp_a: Vec<verify.Call<RegOp>> = [
+        call<RegOp>(0, 0, 10, 0, .Read { v: 10 }),
+        call<RegOp>(0, 0, 10, 1, .Read { v: 10 }),
+    ]
+    let comp_b: Vec<verify.Call<RegOp>> = [
+        call<RegOp>(1, 20, 30, 2, .Read { v: 10 }),
+        call<RegOp>(1, 20, 30, 3, .Read { v: 10 }),
+    ]
+    assert lin_proved<RegOp>(multi_init_spec().try_linearizable(comp_a.clone(), name: "ca", max_configs: 4, shrink_replays: 0))
+    assert lin_proved<RegOp>(multi_init_spec().try_linearizable(comp_b.clone(), name: "cb", max_configs: 4, shrink_replays: 0))
+    let coupled_both = comp_a
+    for c in comp_b { coupled_both.push(c) }
+    // 6 covers 3 + 3 entered configs, so only the shared 4 + 4 = 8 root budget rejects it.
+    assert multi_init_spec().try_linearizable(coupled_both.clone(), name: "cab_tight", max_configs: 6, shrink_replays: 0)
+        is .Unknown { reason: .BudgetExceeded, .. }
+    assert lin_proved<RegOp>(multi_init_spec().try_linearizable(coupled_both, name: "cab_ok", max_configs: 8, shrink_replays: 0))
+}
+
+test "shrink_history refunds unstarted offers and keeps mid-replay exhaustion charged" {
+    // Two same-client calls on one key with tied return_t: 1 config proves the violation,
+    // 0 configs are spent in frontier, and 1 config replays the seed.
+    let two_bad: Vec<verify.Call<Add>> = [
+        call<Add>(0, 0, 1, 0, Add { got: 0 }),
+        call<Add>(0, 0, 1, 0, Add { got: 0 }),
+    ]
+    let p1 = ctr_spec().try_linearizable(two_bad.clone(), name: "exact_1", max_configs: 1, shrink_replays: 64)
+    let .Violated { witness: .Tape { witness: w1 }, .. } = p1 else { assert false; return }
+    assert w1.shrink.replays == 0 && w1.shrink.stopped
+
+    let p2 = ctr_spec().try_linearizable(two_bad.clone(), name: "exact_2", max_configs: 2, shrink_replays: 64)
+    let .Violated { witness: .Tape { witness: w2 }, .. } = p2 else { assert false; return }
+    assert w2.shrink.replays == 1 && w2.shrink.stopped
+
+    let p0 = ctr_spec().try_linearizable(two_bad, name: "exact_0_budget", max_configs: 1, shrink_replays: 0)
+    let .Violated { witness: .Tape { witness: w0 }, .. } = p0 else { assert false; return }
+    assert w0.shrink.replays == 0 && w0.shrink.stopped
+
+    // Three same-client calls with tied return_t: 2 configs prove the violation, 0 in frontier,
+    // so max_configs: 3 starts the seed replay and hits .Over on its second config (stays charged).
+    let three_bad: Vec<verify.Call<Add>> = [
+        call<Add>(0, 0, 1, 0, Add { got: 0 }),
+        call<Add>(0, 0, 1, 0, Add { got: 1 }),
+        call<Add>(0, 0, 1, 0, Add { got: 1 }),
+    ]
+    let p_pre = ctr_spec().try_linearizable(three_bad.clone(), name: "over_pre", max_configs: 2, shrink_replays: 64)
+    let .Violated { witness: .Tape { witness: w_pre }, .. } = p_pre else { assert false; return }
+    assert w_pre.shrink.replays == 0 && w_pre.shrink.stopped
+
+    let p_mid = ctr_spec().try_linearizable(three_bad, name: "over_mid", max_configs: 3, shrink_replays: 64)
+    let .Violated { witness: .Tape { witness: w_mid }, .. } = p_mid else { assert false; return }
+    assert w_mid.shrink.replays == 1 && w_mid.shrink.stopped
+}

@@ -7,7 +7,7 @@ namespace bsqlite
 priv struct ScanSpec { priv table: Option<u64>, priv index: Option<IndexPlan>, priv root: u32 }
 
 @derive(Copy)
-priv enum ScanResume { Singleton, Ordered, Point(i64), Index, End, Stored, Flat }
+priv enum ScanResume { Singleton, Ordered, Point(i64), Rowids, Index, End, Stored, Flat }
 
 /// Where an ordered scan's current leaf bytes live. Pooled frames and
 /// read-ahead window slices stay borrowed across steps under `active_serial`
@@ -44,6 +44,7 @@ priv struct ReadCursor {
     priv use_bound_lits: bool = false,
     priv tmp: std.bytes.Bytes = std.bytes.Bytes.new(),
     priv rows: Vec<OutRow> = [],
+    priv rowids: Vec<i64> = [],
     priv order_rows: OrderRows = OrderRows {},
     priv skip: u64 = 0,
     priv remaining: u64 = std.u64.MAX,
@@ -156,6 +157,7 @@ priv fn read_cursor(p: Pager, schema: Schema, move q: Query, move rel: Relation)
         }
         return PendingRead { columns: [], query: .None, cursor: move c }
     }
+    if rel.rowids.len() > 0 { c.rowids = move rel.rowids }
     start_cursor(p, schema, rel.storage.view_of(), q, q.filter, [], mut c)?
     if c.resume is .Index && src.index is .Some(ix) {
         strip_cursor_index_eq(schema, src, rel.storage.view_of(), ix, mut q)?
@@ -195,6 +197,7 @@ priv fn open_scan(p: Pager, schema: Schema, cols: [ColSpec], q: Query, narrow: O
     let forced = q.sources[0].hint is .Force
     if range.lo > range.hi { c.resume = .End }
     else if !forced && range.lo == range.hi { c.resume = .Point(range.lo) }
+    else if c.rowids.len() > 0 { c.at = 0; c.resume = .Rowids }
     else if src.index is .Some(plan) && (forced || q.row_order is .None) {
         let active = if plan_has_params(plan) {
             c.bound_lits.clear()
@@ -621,6 +624,7 @@ priv fn start_frame(p: Pager, schema: Schema, plan: SelectPlan, values: [OwnedVa
     c.schema_epoch = .None
     c.use_bound_lits = false
     c.bound_lits.clear()
+    if c.rowids.len() > 0 { c.rowids.clear() }
     c.fast = if p.fast_paths { plan.range } else { FastRange {} }
     start_cursor(p, schema, plan.storage.view_of(), plan.query, plan.narrow, values, mut c)?
 }
@@ -641,6 +645,7 @@ priv fn stop_frame(mut c: ReadCursor) {
     c.slots.clear()
     c.target.clear()
     c.rows.clear()
+    c.rowids.clear()
     c.order_rows.vals.clear()
     c.order_rows.arena.clear()
     c.order_rows.slots.clear()

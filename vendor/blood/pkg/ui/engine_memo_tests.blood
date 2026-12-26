@@ -595,7 +595,7 @@ test "edit_field request draws preserve warmed adjacent memos across accepted an
         w.input_with(mut app, .Focus(id), warm_editor_draw, warm_editor_on)
         let _ = w.step_host_with(app, mut sh, warm_editor_draw)
 
-        // Accepted edit_field must keep the warmed adjacent memo intact (no extra regular build or probes).
+        // Accepted edit_field skips the trailing begin_memo once v.reply is set and keeps the warmed adjacent memo intact (no extra regular build or probes).
         let c_before = read_memo_counts(cbox)
         let ok_change = ui.FieldChange {
             operation: .Type
@@ -607,7 +607,7 @@ test "edit_field request draws preserve warmed adjacent memos across accepted an
         let _ = w.step_host_with(app, mut sh, warm_editor_draw)
         assert app.field.value == "A"
         let c_after_ok = read_memo_counts(cbox)
-        assert c_after_ok.request == c_before.request + 1
+        assert c_after_ok.request == c_before.request && w.last_probe_nodes == 2u64
         assert c_after_ok.regular == c_before.regular
         assert w.slab.v.memo.entries.len() == 1 && w.slab.laid.all_probes() == 1 && w.slab.laid.probes[1] == 1
 
@@ -624,6 +624,7 @@ test "edit_field request draws preserve warmed adjacent memos across accepted an
         let alloc_delta = std.perf.heap_allocs() - alloc_before
         assert app.field.value == "AB" && w.slab.laid.all_probes() == 1 && w.slab.laid.probes[1] == 1
         assert read_memo_counts(cbox).regular == c_before.regular
+        assert read_memo_counts(cbox).request == c_before.request
         assert alloc_delta < 16u64
 
         // Rejected edit_field (stale basis) also must not evict the warmed adjacent memo on the next rebuild.
@@ -634,11 +635,13 @@ test "edit_field request draws preserve warmed adjacent memos across accepted an
             basis: .Some(999u64)
         }
         assert !w.edit_field_with(mut app, id, bad_change, warm_editor_draw, warm_editor_on)
+        assert w.last_probe_nodes == 3u64
         w.pending = .Rebuild(.Msg)
         let _ = w.step_host_with(app, mut sh, warm_editor_draw)
         assert app.field.value == "AB" && w.slab.laid.all_probes() <= 1 && w.slab.laid.all_probes() == w.slab.laid.probes[1]
         assert w.slab.v.memo.entries.len() == 1
-        assert read_memo_counts(cbox).regular == c_before.regular
+        // The unanswered probe enters begin_memo without evicting the warmed memo, opens items, and prunes its 1,040-child body.
+        assert read_memo_counts(cbox).request == c_after_ok.request + 1 && read_memo_counts(cbox).regular == c_before.regular
 
         // Normal omission eviction and hot reset still behave as before.
         app.show_memo = false
@@ -1457,14 +1460,18 @@ test "cold memo capture reserves node, extra, and message buffers in one shot" {
 const LONG_MEMO_KEY: str = "settings.channels.region"
 const PREFIX_MEMO_KEY: str = "settings.channel.list.row.prefix.0123456789"
 
-fn scoped_piece(mut v: ui.View<u64>, stamp: u64) {
-    v.memo("channels", stamp, |mut v| {
-        v.col("rows", ui.Box { gap: 1.0 }, |mut v| {
-            v.text("title", if stamp == 0 { "Before" } else { "After" }, ui.StyleId.none())
-            v.button("open", "Open", stamp)
-            v.key(.Home, ui.Mods {}, stamp)
-        })
+priv fn assert_memo_hit(mut _v: ui.View<u64>, _d: u64) { assert false }
+
+priv fn memo_scoped_body(mut v: ui.View<u64>, stamp: u64) {
+    v.col("rows", ui.Box { gap: 1.0 }, |mut v| {
+        v.text("title", if stamp == 0 { "Before" } else { "After" }, ui.StyleId.none())
+        v.button("open", "Open", stamp)
+        v.key(.Home, ui.Mods {}, stamp)
     })
+}
+
+fn scoped_piece(mut v: ui.View<u64>, stamp: u64) {
+    v.memo("channels", stamp, memo_scoped_body)
 }
 
 test "View.memo replays with zero warm allocations and preserves nodes, keys, and messages" {
@@ -1475,7 +1482,7 @@ test "View.memo replays with zero warm allocations and preserves nodes, keys, an
     v.finish_build()
     v.begin()
     let before = std.perf.heap_allocs()
-    v.memo("channels", 0, |mut _v| { assert false })
+    v.memo("channels", 0u64, assert_memo_hit)
     assert std.perf.heap_allocs() == before
     assert v.decl.len() == 3 && v.decl.keys.len() == 1 && v.msgs.len() == 2
     assert v.decl.text_len[1] == 6 && v.msgs[0] == 0 && v.msgs[1] == 0
@@ -1487,19 +1494,21 @@ test "View.memo replays with zero warm allocations and preserves nodes, keys, an
     v.finish_build()
     v.begin()
     let warm = std.perf.heap_allocs()
-    v.memo("channels", 1, |mut _v| { assert false })
+    v.memo("channels", 1u64, assert_memo_hit)
     assert std.perf.heap_allocs() == warm
     assert v.decl.len() == 3 && v.decl.text_len[1] == 5 && v.msgs[1] == 1
     assert v.memo.entries.len() == 1
 }
 
-fn long_memo_piece(mut v: ui.View<u64>, stamp: u64) {
-    v.memo(LONG_MEMO_KEY, stamp, |mut v| {
-        v.col("rows", ui.Box { gap: 1.0 }, |mut v| {
-            v.text("title", if stamp == 0 { "Before" } else { "After" }, ui.StyleId.none())
-            v.button("open", "Open", stamp)
-        })
+priv fn memo_long_body(mut v: ui.View<u64>, stamp: u64) {
+    v.col("rows", ui.Box { gap: 1.0 }, |mut v| {
+        v.text("title", if stamp == 0 { "Before" } else { "After" }, ui.StyleId.none())
+        v.button("open", "Open", stamp)
     })
+}
+
+fn long_memo_piece(mut v: ui.View<u64>, stamp: u64) {
+    v.memo(LONG_MEMO_KEY, stamp, memo_long_body)
 }
 
 test "View.memo_bytes shares the exact cache entry with identical UTF-8 strings and replays with zero warm allocations" {
@@ -1519,7 +1528,7 @@ test "View.memo_bytes shares the exact cache entry with identical UTF-8 strings 
     v.finish_build()
     v.begin()
     let warm = std.perf.heap_allocs()
-    v.memo_bytes(sub, 0, |mut v| { v.text("miss", "MISS", ui.StyleId.none()) })
+    v.memo_bytes(sub, 0u64, memo_miss_body)
     assert std.perf.heap_allocs() == warm
     assert v.decl.len() == 3 && v.decl.text_len[1] == 6 && v.msgs.len() == 1 && v.msgs[0] == 0
     v.finish_build()
@@ -1536,20 +1545,45 @@ test "View.memo_bytes shares the exact cache entry with identical UTF-8 strings 
     // Bytes-cold entry hits from the identical UTF-8 string key.
     let sb = ui.View.new<u64>(16, 300.0, 200.0)
     let sraw: [u8] = "abcd"
-    sb.memo_bytes(sraw, 0, |mut v| { v.text("t", "Bytes", ui.StyleId.none()) })
+    sb.memo_bytes(sraw, 0u64, memo_bytes_body)
     assert sb.decl.text_len[0] == 5 && sb.memo.entries.len() == 1
     sb.finish_build()
     sb.begin()
     let s_before = std.perf.heap_allocs()
-    sb.memo("abcd", 0, |mut _v| { assert false })
+    sb.memo("abcd", 0u64, assert_memo_hit)
     assert std.perf.heap_allocs() == s_before
     assert sb.decl.text_len[0] == 5 && sb.memo.entries.len() == 1
 }
 
+priv fn memo_miss_body(mut v: ui.View<u64>, _d: u64) {
+    v.text("miss", "MISS", ui.StyleId.none())
+}
+
+priv fn memo_bytes_body(mut v: ui.View<u64>, _d: u64) {
+    v.text("t", "Bytes", ui.StyleId.none())
+}
+
+priv fn memo_bytes_b1_body(mut v: ui.View<u64>, _d: u64) {
+    v.button("b1", "Go", 202)
+}
+
+priv fn memo_bytes_bm_body(mut v: ui.View<u64>, _d: u64) {
+    v.button("bm", "Go", 0)
+}
+
+priv fn memo_prefixed_go_1_body(mut v: ui.View<u64>, _d: u64) {
+    v.button("r1", "Go", 1)
+}
+
+priv fn memo_prefixed_go_2_body(mut v: ui.View<u64>, _d: u64) {
+    v.button("r1", "Go", 2)
+}
+
 fn prefixed_piece(mut v: ui.View<u64>, prefix: str, ix: u64, key: str, msg: u64) {
-    v.memo_prefixed(prefix, ix, 0, |mut v| {
+    if v.begin_memo_prefixed(prefix, ix, 0) is .Some(g) {
         v.button(key, "Go", msg)
-    })
+        v.end_memo(move g)
+    }
 }
 
 @derive(Copy)
@@ -1561,30 +1595,45 @@ priv fn maybe_memo_boom(should_fail: bool) -> u64 fails { MemoFailBoom } {
 }
 
 priv fn draw_memo_fallible(mut v: ui.View<u64>, stamp: u64, should_fail: bool) fails { MemoFailBoom } {
-    v.memo("fail_str", stamp, |mut v| {
+    if v.begin_memo("fail_str", stamp) is .Some(g) {
+        let completed = false
+        defer {
+            if completed { v.end_memo(move g) } else { v.abort_memo(move g) }
+        }
         v.text("before", "Before", ui.StyleId.none())
         let _ = maybe_memo_boom(should_fail)?
         v.text("after", "After", ui.StyleId.none())
-    })
+        completed = true
+    }
 }
 
 priv fn draw_memo_bytes_fallible(mut v: ui.View<u64>, key: [u8], stamp: u64, should_fail: bool) fails { MemoFailBoom } {
-    v.memo_bytes(key, stamp, |mut v| {
+    if v.begin_memo_bytes(key, stamp) is .Some(g) {
+        let completed = false
+        defer {
+            if completed { v.end_memo(move g) } else { v.abort_memo(move g) }
+        }
         v.text("before", "Before", ui.StyleId.none())
         let _ = maybe_memo_boom(should_fail)?
         v.text("after", "After", ui.StyleId.none())
-    })
+        completed = true
+    }
 }
 
 priv fn draw_memo_prefixed_fallible(mut v: ui.View<u64>, stamp: u64, should_fail: bool) fails { MemoFailBoom } {
-    v.memo_prefixed("fail_rows", 1, stamp, |mut v| {
+    if v.begin_memo_prefixed("fail_rows", 1, stamp) is .Some(g) {
+        let completed = false
+        defer {
+            if completed { v.end_memo(move g) } else { v.abort_memo(move g) }
+        }
         v.text("before", "Before", ui.StyleId.none())
         let _ = maybe_memo_boom(should_fail)?
         v.text("after", "After", ui.StyleId.none())
-    })
+        completed = true
+    }
 }
 
-test "aborts View.memo, memo_bytes, and memo_prefixed recordings when body fails via ?" {
+test "aborts begin_memo, begin_memo_bytes, and begin_memo_prefixed recordings when aborted via ?" {
     let v = ui.View.new<u64>(16, 300.0, 200.0)
     let failed = false
     try {
@@ -1606,7 +1655,7 @@ test "aborts View.memo, memo_bytes, and memo_prefixed recordings when body fails
     assert v.memo.entries.len() == 1 && v.memo.entries[0].ready && v.decl.len() == 2
     v.finish_build()
     v.begin()
-    v.memo("fail_str", 1, |mut _v| { assert false })
+    v.memo("fail_str", 1u64, assert_memo_hit)
     assert v.decl.len() == 2
     v.finish_build()
 
@@ -1633,7 +1682,7 @@ test "aborts View.memo, memo_bytes, and memo_prefixed recordings when body fails
     assert vb.memo.entries.len() == 1 && vb.memo.entries[0].ready && vb.decl.len() == 2
     vb.finish_build()
     vb.begin()
-    vb.memo_bytes(bkey, 1, |mut _v| { assert false })
+    vb.memo_bytes(bkey, 1u64, assert_memo_hit)
     assert vb.decl.len() == 2
     vb.finish_build()
 
@@ -1658,7 +1707,7 @@ test "aborts View.memo, memo_bytes, and memo_prefixed recordings when body fails
     assert vp.memo.entries.len() == 1 && vp.memo.entries[0].ready && vp.decl.len() == 2
     vp.finish_build()
     vp.begin()
-    vp.memo_prefixed("fail_rows", 1, 1, |mut _v| { assert false })
+    vp.memo_prefixed("fail_rows", 1u64, 1u64, assert_memo_hit)
     assert vp.decl.len() == 2
 }
 
@@ -1699,36 +1748,36 @@ test "View.memo_prefixed replays with zero warm allocations and stays disjoint f
     raw.push(0u8)
     for i in 0..8u64 { raw.push(((1u64 >> (i * 8u64)) & 0xFFu64).to_u8()) }
     let bytes_key: [u8] = raw.view_of()
-    mixed.memo_bytes(bytes_key, 0, |mut v| { v.button("b1", "Go", 202) })
+    mixed.memo_bytes(bytes_key, 0u64, memo_bytes_b1_body)
     assert mixed.decl.len() == 2 && mixed.msgs.len() == 2 && mixed.msgs[0] == 201 && mixed.msgs[1] == 202
     assert mixed.memo.entries.len() == 2
     mixed.finish_build()
     mixed.begin()
     let m_before = std.perf.heap_allocs()
     prefixed_piece(mut mixed, PREFIX_MEMO_KEY, 1, "pm", 0)
-    mixed.memo_bytes(bytes_key, 0, |mut v| { v.button("bm", "Go", 0) })
+    mixed.memo_bytes(bytes_key, 0u64, memo_bytes_bm_body)
     assert std.perf.heap_allocs() == m_before
     assert mixed.decl.len() == 2 && mixed.msgs.len() == 2 && mixed.msgs[0] == 201 && mixed.msgs[1] == 202
     assert mixed.memo.entries.len() == 2
 
     // Stamp invalidation on a prefixed key.
     let inv = ui.View.new<u64>(16, 300.0, 200.0)
-    inv.memo_prefixed(PREFIX_MEMO_KEY, 1, 0, |mut v| { v.button("r1", "Go", 1) })
+    inv.memo_prefixed(PREFIX_MEMO_KEY, 1, 0u64, memo_prefixed_go_1_body)
     assert inv.msgs[0] == 1
     inv.finish_build()
     inv.begin()
-    inv.memo_prefixed(PREFIX_MEMO_KEY, 1, 0, |mut _v| { assert false })
+    inv.memo_prefixed(PREFIX_MEMO_KEY, 1, 0u64, assert_memo_hit)
     assert inv.msgs[0] == 1
     inv.finish_build()
     inv.begin()
-    inv.memo_prefixed(PREFIX_MEMO_KEY, 1, 1, |mut v| { v.button("r1", "Go", 2) })
+    inv.memo_prefixed(PREFIX_MEMO_KEY, 1, 1u64, memo_prefixed_go_2_body)
     assert inv.msgs[0] == 2 && inv.memo.entries.len() == 1
 }
 
 fn static_canvas_piece(mut v: ui.View<u64>, stamp: u64) -> bool {
     let ran = false
     let st = v.style(ui.Style { radius: 2.0 })
-    v.memo("static_canvas", stamp, |mut v| {
+    if v.begin_memo("static_canvas", stamp) is .Some(g) {
         ran = true
         v.button("b", "Go", stamp)
         v.canvas_static("c0", ui.Size { w: 20.0, h: 12.0 }, |mut c| {
@@ -1744,7 +1793,8 @@ fn static_canvas_piece(mut v: ui.View<u64>, stamp: u64) -> bool {
                 c.line(ui.canvas.Pt.new(1.0, 4.0), ui.canvas.Pt.new(9.0, 4.0), ui.canvas.StrokeStyle.plain(ink))
             }
         })
-    })
+        v.end_memo(move g)
+    }
     ran
 }
 
@@ -1809,7 +1859,7 @@ test "static canvases paint at t_ns zero and capture and replay inside memos wit
 
 fn mixed_overlay_piece(mut v: ui.View<u64>, stamp: u64) -> bool {
     let ran = false
-    v.memo("mixed_overlay", stamp, |mut v| {
+    if v.begin_memo("mixed_overlay", stamp) is .Some(g) {
         ran = true
         v.canvas_static("m", ui.Size { w: 24.0, h: 12.0 }, |mut c| {
             if c.t_ns == 0u64 {
@@ -1820,7 +1870,8 @@ fn mixed_overlay_piece(mut v: ui.View<u64>, stamp: u64) -> bool {
             }
         })
         v.button("b", "Go", stamp)
-    })
+        v.end_memo(move g)
+    }
     ran
 }
 
@@ -1911,7 +1962,7 @@ fn overlay_parent_piece(mut v: ui.View<u64>, overlay: bool, stamp: u64) -> bool 
     let ran = false
     let st = v.style(ui.Style { overlay })
     v.col("box", ui.Box { style: st, w: ui.Sizing.Fixed { pt: 50.0 }, h: ui.Sizing.Fixed { pt: 50.0 } }, |mut v| {
-        v.memo("overlay_memo", stamp, |mut v| {
+        if v.begin_memo("overlay_memo", stamp) is .Some(g) {
             ran = true
             v.canvas_static("c", ui.Size { w: 20.0, h: 20.0 }, |mut c| {
                 if c.t_ns == 0u64 {
@@ -1920,7 +1971,8 @@ fn overlay_parent_piece(mut v: ui.View<u64>, overlay: bool, stamp: u64) -> bool 
                 }
             })
             v.button("b", "Go", stamp)
-        })
+            v.end_memo(move g)
+        }
     })
     ran
 }
@@ -1942,7 +1994,10 @@ test "toggling a memo parent to overlay with the same stamp invalidates and flip
     let st = v.style(ui.Style { overlay: true })
     let hit_ran = false
     v.col("box", ui.Box { style: st, w: ui.Sizing.Fixed { pt: 50.0 }, h: ui.Sizing.Fixed { pt: 50.0 } }, |mut v| {
-        v.memo("overlay_memo", 9, |mut _v| { hit_ran = true })
+        if v.begin_memo("overlay_memo", 9) is .Some(g) {
+            hit_ran = true
+            v.end_memo(move g)
+        }
     })
     assert !hit_ran && v.memo.entries[0].ready
     assert v.decl.canvases.len() == 1 && v.decl.canvases[0].overlay && v.decl.canvases[0].pure
@@ -1956,3 +2011,325 @@ test "toggling a memo parent to overlay with the same stamp invalidates and flip
     v.finish_build()
 }
 
+@derive(Copy)
+priv struct SpringScopeErr {}
+
+priv fn scope_body_fail_retarget(mut v: ui.View<u64>) fails { SpringScopeErr } {
+    v.scope("s", |move m: u64| -> u64 { m }, |mut child| {
+        let _ = child.spring("inner", 99.0, ui.motion.SETTLE)
+        let _ = child.spring("temp", 50.0, ui.motion.SETTLE)
+        fail SpringScopeErr {}
+    })
+}
+
+priv fn scope_wrap_fail_retarget(mut v: ui.View<u64>) fails { SpringScopeErr } {
+    v.scope("s", |move _m: u64| -> u64 { fail SpringScopeErr {} }, |mut child| {
+        let _ = child.spring("inner", 99.0, ui.motion.SETTLE)
+        let _ = child.spring("temp", 50.0, ui.motion.SETTLE)
+        child.button("btn", "Go", 1u64)
+    })
+}
+
+priv fn nested_outer_unwind(mut v: ui.View<u64>) fails { SpringScopeErr } {
+    v.scope("o", |move m: u64| -> u64 { m }, |mut outer| {
+        outer.scope("i", |move m: u64| -> u64 { m }, |mut inner| {
+            let _ = inner.spring("deep", 99.0, ui.motion.SETTLE)
+            let _ = inner.spring("in_new", 30.0, ui.motion.SETTLE)
+        })
+        fail SpringScopeErr {}
+    })
+}
+
+priv fn inner_scope_unwind(mut v: ui.View<u64>) fails { SpringScopeErr } {
+    v.scope("i", |move m: u64| -> u64 { m }, |mut inner| {
+        let _ = inner.spring("deep", 99.0, ui.motion.SETTLE)
+        let _ = inner.spring("bad", 70.0, ui.motion.SETTLE)
+        fail SpringScopeErr {}
+    })
+}
+
+priv fn nested_inner_unwind(mut v: ui.View<u64>) {
+    v.scope("o", |move m: u64| -> u64 { m }, |mut outer| {
+        let caught = try {
+            inner_scope_unwind(mut outer)?
+            false
+        } catch {
+            SpringScopeErr {} => true
+        }
+        assert caught
+        let _ = outer.spring("out_ok", 40.0, ui.motion.SETTLE)
+    })
+}
+
+priv fn scope_probe_fail(mut v: ui.View<u64>) fails { SpringScopeErr } {
+    v.scope("p", |move m: u64| -> u64 { m }, |mut child| {
+        let _ = child.spring("probe_tmp", 5.0, ui.motion.SETTLE)
+        fail SpringScopeErr {}
+    })
+}
+
+test "caught View.scope body unwind drops new springs and restores retargeted ones" {
+    let v = ui.View.new<u64>(32, 300.0, 200.0)
+    v.now_ns = 0u64
+    v.begin()
+    let _ = v.spring("keep", 10.0, ui.motion.SETTLE)
+    v.scope("s", |move m: u64| -> u64 { m }, |mut child| {
+        let _ = child.spring("inner", 20.0, ui.motion.SETTLE)
+    })
+    v.finish_build()
+    v.springs.commit(0u64)
+    assert v.springs.items.len() == 2u64
+    let keep_id = ui.key("keep")
+    let inner_id = ui.key("s").child("inner")
+    assert v.springs.items[0].id == keep_id && v.springs.items[1].id == inner_id
+    assert v.springs.items[1].seen == 1u64
+    assert v.springs.items[1].track.sample(0u64).x == 20.0
+
+    v.begin()
+    v.now_ns = 16_000_000u64
+    let _ = v.spring("keep", 10.0, ui.motion.SETTLE)
+    let next_before = v.springs.next
+    let caught = try {
+        scope_body_fail_retarget(mut v)?
+        false
+    } catch {
+        SpringScopeErr {} => true
+    }
+    assert caught
+    assert v.springs.items.len() == 2u64
+    assert v.springs.items[0].id == keep_id && v.springs.items[0].seen == v.springs.draw
+    assert v.springs.items[1].id == inner_id
+    assert v.springs.items[1].seen == 1u64 && v.springs.items[1].seen != v.springs.draw
+    assert v.springs.items[1].track.sample(5_000_000_000u64).x == 20.0
+    assert v.springs.items[1].before is .None
+    assert v.springs.next == next_before
+    assert v.springs.scope_depth == 0u64 && v.springs.rollback.len() == 0u64
+
+    // Re-entering the same scope retargets the restored spring cleanly instead of staying locked at 99.
+    v.scope("s", |move m: u64| -> u64 { m }, |mut child| {
+        let _ = child.spring("inner", 40.0, ui.motion.SETTLE)
+    })
+    assert v.springs.items.len() == 2u64 && v.springs.items[1].seen == v.springs.draw
+    assert v.springs.items[1].before is .Some(_)
+    assert v.springs.items[1].track.sample(5_000_000_000u64).x == 40.0
+    v.finish_build()
+    v.springs.commit(16_000_000u64)
+    assert v.springs.items.len() == 2u64
+
+    // A later draw that omits the scope prunes the rolled-back spring and keeps only the outer one.
+    v.begin()
+    v.now_ns = 32_000_000u64
+    let _ = v.spring("keep", 10.0, ui.motion.SETTLE)
+    v.finish_build()
+    v.springs.commit(32_000_000u64)
+    assert v.springs.items.len() == 1u64 && v.springs.items[0].id == keep_id
+}
+
+test "caught View.scope wrap unwind after body restores springs and drops scope additions" {
+    let v = ui.View.new<u64>(32, 300.0, 200.0)
+    v.now_ns = 0u64
+    v.begin()
+    let _ = v.spring("keep", 10.0, ui.motion.SETTLE)
+    v.scope("s", |move m: u64| -> u64 { m }, |mut child| {
+        let _ = child.spring("inner", 20.0, ui.motion.SETTLE)
+    })
+    v.finish_build()
+    v.springs.commit(0u64)
+    assert v.springs.items.len() == 2u64
+
+    v.begin()
+    v.now_ns = 16_000_000u64
+    let _ = v.spring("keep", 10.0, ui.motion.SETTLE)
+    let next_before = v.springs.next
+    let caught = try {
+        scope_wrap_fail_retarget(mut v)?
+        false
+    } catch {
+        SpringScopeErr {} => true
+    }
+    assert caught
+    assert v.springs.items.len() == 2u64
+    assert v.springs.items[1].id == ui.key("s").child("inner")
+    assert v.springs.items[1].seen == 1u64 && v.springs.items[1].seen != v.springs.draw
+    assert v.springs.items[1].track.sample(5_000_000_000u64).x == 20.0
+    assert v.springs.items[1].before is .None
+    assert v.springs.next == next_before
+    assert v.springs.scope_depth == 0u64 && v.springs.rollback.len() == 0u64
+    v.finish_build()
+    v.springs.commit(16_000_000u64)
+    assert v.springs.items.len() == 1u64 && v.springs.items[0].id == ui.key("keep")
+}
+
+test "nested View.scope unwinds roll back only the unwound scope" {
+    // Inner commits a retarget and addition, then the outer scope unwinds.
+    let v = ui.View.new<u64>(32, 300.0, 200.0)
+    v.now_ns = 0u64
+    v.begin()
+    v.scope("o", |move m: u64| -> u64 { m }, |mut outer| {
+        outer.scope("i", |move m: u64| -> u64 { m }, |mut inner| {
+            let _ = inner.spring("deep", 20.0, ui.motion.SETTLE)
+        })
+    })
+    v.finish_build()
+    v.springs.commit(0u64)
+    assert v.springs.items.len() == 1u64
+    let deep_id = ui.key("o").child("i").child("deep")
+    assert v.springs.items[0].id == deep_id && v.springs.items[0].seen == 1u64
+
+    v.begin()
+    v.now_ns = 16_000_000u64
+    let caught = try {
+        nested_outer_unwind(mut v)?
+        false
+    } catch {
+        SpringScopeErr {} => true
+    }
+    assert caught
+    assert v.springs.items.len() == 1u64 && v.springs.items[0].id == deep_id
+    assert v.springs.items[0].seen == 1u64 && v.springs.items[0].seen != v.springs.draw
+    assert v.springs.items[0].track.sample(5_000_000_000u64).x == 20.0
+    assert v.springs.items[0].before is .None
+    assert v.springs.next == 0u64
+    assert v.springs.scope_depth == 0u64 && v.springs.rollback.len() == 0u64
+    v.finish_build()
+    v.springs.commit(16_000_000u64)
+    assert v.springs.items.len() == 0u64
+
+    // Inner unwinds (caught inside outer), then outer commits its own addition.
+    let vn = ui.View.new<u64>(32, 300.0, 200.0)
+    vn.now_ns = 0u64
+    vn.begin()
+    vn.scope("o", |move m: u64| -> u64 { m }, |mut outer| {
+        outer.scope("i", |move m: u64| -> u64 { m }, |mut inner| {
+            let _ = inner.spring("deep", 20.0, ui.motion.SETTLE)
+        })
+    })
+    vn.finish_build()
+    vn.springs.commit(0u64)
+    assert vn.springs.items.len() == 1u64
+
+    vn.begin()
+    vn.now_ns = 16_000_000u64
+    nested_inner_unwind(mut vn)
+    assert vn.springs.items.len() == 2u64
+    let out_id = ui.key("o").child("out_ok")
+    assert vn.springs.items[0].id == deep_id && vn.springs.items[0].seen == 1u64
+    assert vn.springs.items[0].track.sample(5_000_000_000u64).x == 20.0
+    assert vn.springs.items[1].id == out_id && vn.springs.items[1].seen == vn.springs.draw
+    assert vn.springs.scope_depth == 0u64 && vn.springs.rollback.len() == 0u64
+    vn.finish_build()
+    vn.springs.commit(16_000_000u64)
+    assert vn.springs.items.len() == 1u64 && vn.springs.items[0].id == out_id
+}
+
+test "probing View.scope unwind drops its additions and restores next" {
+    let v = ui.View.new<u64>(32, 300.0, 200.0)
+    v.begin()
+    let _ = v.spring("keep", 10.0, ui.motion.SETTLE)
+    v.finish_build()
+    v.springs.commit(0u64)
+    assert v.springs.items.len() == 1u64
+
+    v.begin()
+    v.springs.probing = true
+    let _ = v.spring("keep", 10.0, ui.motion.SETTLE)
+    assert v.springs.next == 1u64
+    let caught = try {
+        scope_probe_fail(mut v)?
+        false
+    } catch {
+        SpringScopeErr {} => true
+    }
+    assert caught
+    assert v.springs.items.len() == 1u64 && v.springs.items[0].id == ui.key("keep")
+    assert v.springs.next == 1u64
+    assert v.springs.scope_depth == 0u64 && v.springs.rollback.len() == 0u64
+    v.springs.probing = false
+    v.finish_build()
+}
+
+test "committed scopes leave SpringBook commit and undo working normally" {
+    let v = ui.View.new<u64>(32, 300.0, 200.0)
+    v.now_ns = 0u64
+    v.begin()
+    let _ = v.spring("keep", 10.0, ui.motion.SETTLE)
+    v.scope("first", |move m: u64| -> u64 { m }, |mut child| {
+        let _ = child.spring("a", 20.0, ui.motion.SETTLE)
+    })
+    v.finish_build()
+    v.springs.commit(0u64)
+    assert v.springs.items.len() == 2u64
+    assert v.springs.scope_depth == 0u64 && v.springs.rollback.len() == 0u64
+
+    v.begin()
+    v.now_ns = 16_000_000u64
+    let _ = v.spring("keep", 10.0, ui.motion.SETTLE)
+    v.scope("second", |move m: u64| -> u64 { m }, |mut child| {
+        let _ = child.spring("b", 30.0, ui.motion.SETTLE)
+    })
+    v.finish_build()
+    v.springs.commit(16_000_000u64)
+    assert v.springs.items.len() == 2u64
+    assert v.springs.scope_depth == 0u64 && v.springs.rollback.len() == 0u64
+    assert v.springs.items[0].id == ui.key("keep")
+    assert v.springs.items[1].id == ui.key("second").child("b")
+
+    v.begin()
+    v.now_ns = 32_000_000u64
+    let _ = v.spring("keep", 80.0, ui.motion.SETTLE)
+    v.finish_build()
+    v.springs.undo()
+    assert v.springs.items.len() == 2u64 && v.springs.items[0].id == ui.key("keep")
+    assert v.springs.items[0].track.sample(5_000_000_000u64).x == 10.0
+}
+
+test "memo follows inherited direction without a change to the content stamp" {
+    let v = ui.View.new<u64>(16, 300.0, 200.0)
+    for frame in 0u64..4 {
+        v.begin()
+        let dir = if frame == 1 || frame == 2 { ui.Direction.RightToLeft } else { ui.Direction.Inherit }
+        let root = v.open_col("page", ui.Box { style: v.style(ui.Style { direction: dir }) })
+        let built = piece(mut v, 0)
+        assert built == (frame != 2)
+        assert v.decl.style_of(2).direction == dir
+        v.end(move root)
+        v.finish_build()
+    }
+}
+
+priv fn reply_draw(frame: u64, mut v: ui.View<u64>) {
+    let reply = v.open_col("reply", ui.Box {})
+    v.text("intro", "Introduction", ui.StyleId.none())
+    let hit = false
+    if v.begin_memo("message", frame / 2u64) is .Some(record) {
+        v.text("title", "Settings", ui.StyleId.none())
+        v.describe_heading()
+        v.row("row", ui.Box {}) { mut v =>
+            v.text("body", if frame < 2u64 { "One" } else { "One more" }, ui.StyleId.none())
+            v.text_box("section", "Section", .Hug, .Hug, ui.StyleId.none())
+            v.describe_heading()
+            v.text("end", "Conclusion", ui.StyleId.none())
+            v.describe_heading()
+        }
+        v.end_memo(move record)
+    } else { hit = true }
+    v.end(move reply)
+    assert hit == (frame % 2u64 == 1u64)
+}
+
+test "memoized headings keep their roles on replay and after appending a word" {
+    let w = ui.Scene.open<u64>(16, 480.0, 320.0)
+    let shell = ui.FakeShell {}
+    let reply = ui.key("reply")
+    let row = reply.child("row")
+    for frame in 0..4u64 {
+        w.pending = .Rebuild(.Msg)
+        let _ = w.step_with(frame, mut shell, ui.OutlineText {}, reply_draw)
+        assert w.a11y.speak(reply.child("intro")) == "Introduction, text"
+        assert w.a11y.speak(row.child("body")) == if frame < 2u64 { "One, text" } else { "One more, text" }
+        for id in [reply.child("title"), row.child("section"), row.child("end")] {
+            let .Some(node) = w.a11y.node(id) else { assert false; return }
+            assert node.role is .Heading
+        }
+    }
+}

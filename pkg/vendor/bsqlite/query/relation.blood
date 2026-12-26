@@ -1,5 +1,20 @@
 namespace bsqlite
 
+@derive(Copy, Eq)
+priv enum SavedCteKind { Pending, Described, ReadyOuter }
+
+priv struct SavedCte {
+    priv kind: SavedCteKind,
+    priv table_rel: Relation,
+    priv charged: u64 = 0,
+    priv had_outer: bool = false,
+    priv used_outer: bool,
+    priv min_non_trig_depth: u32,
+    priv min_outer_depth: u32,
+}
+
+priv enum TempDescEntry { Off, Uncached(bool), Cached(SavedCte) }
+
 /// Scope slots hold one materialization per CTE. Multiple references bind
 /// distinct source numbers and can borrow the same rows.
 priv struct Scope {
@@ -19,10 +34,28 @@ priv struct Scope {
     /// Avoid caching `Described` CTE metadata inside speculative probes that
     /// truncate `fragments`.
     priv no_cte_cache: bool = false,
+    /// CTE bindings with `id.raw < cte_cache_floor` skip `.Described` caching and
+    /// `.ReadyOuter` reuse/caching in `materialize_cte` so per-row probes and
+    /// executions never pollute outer CTEs while keeping inner CTE diamonds bounded.
+    priv cte_cache_floor: u64 = 0,
+    /// Scope-local `.Described` / per-row `.ReadyOuter` cache entries (restored on exit).
+    priv temp_desc: Vec<TempDescEntry> = [],
     /// Enclosing DML target row visible inside nested subqueries, derived
     /// tables, and CTEs (cleared when entering persisted views).
     priv outer: Option<OuterScope> = .None,
+    priv outer_extra: Vec<OuterScope> = [],
     priv used_outer: bool = false,
+    priv used_nondet: bool = false,
+    /// Speculative describe/probe work counter for the current execution (reset at most once
+    /// per outer correlated row while `total_spec_work` remains strictly monotonic).
+    priv spec_work: u64 = 0,
+    /// Strictly monotonic query-wide speculative describe/probe work counter.
+    priv total_spec_work: u64 = 0,
+    /// Strictly monotonic query-wide correlated per-row subquery execution counter.
+    priv correlated_execs: u64 = 0,
+    priv min_non_trig_depth: u32 = std.u32.MAX,
+    priv min_outer_depth: u32 = std.u32.MAX,
+    priv outer_refs: Vec<(u32, u32)> = [],
     priv fragments: Vec<ReadFragment> = [],
     priv tracking: bool = false,
     priv resolved: Vec<BoundUse> = [],
@@ -74,37 +107,171 @@ priv fn child_result(mut p: Pager, s: Schema, mut env: Scope, depth: u64, move q
     rel
 }
 
+/// Query-wide monotonic cap on correlated per-row subquery executions.
+priv const MAX_CORRELATED_EXECS: u64 = 1_000_000
+
+/// Query-wide monotonic cap on speculative describe/probe work when extended by
+/// per-row correlated executions.
+priv const MAX_TOTAL_SPEC_WORK: u64 = 65_536
+
+/// Per-query speculative describe/probe budget (re-granted per outer correlated row
+/// up to `MAX_TOTAL_SPEC_WORK`).
+priv const MAX_SPEC_WORK: u64 = 512
+
+/// Saved `Scope` fields rolled back around a speculative describe/probe call.
+priv struct SpecScopeSnapshot {
+    priv describe_only: bool,
+    priv no_values_merge: bool,
+    priv cte_cache_floor: u64,
+    priv used_outer: bool,
+    priv used_nondet: bool,
+    priv min_non_trig_depth: u32,
+    priv min_outer_depth: u32,
+    priv outer_refs_len: u64,
+    priv tracking: bool,
+    priv fragments_len: u64,
+    priv resolved_len: u64,
+    priv tables_len: u64,
+    priv bindings_len: u64,
+    priv visible: Option<CteId>,
+    priv view_stack_len: u64,
+    priv retained: u64,
+    priv statements: u64,
+}
+
+priv fn save_spec_scope(env: Scope) -> SpecScopeSnapshot {
+    SpecScopeSnapshot {
+        describe_only: env.describe_only,
+        no_values_merge: env.no_values_merge,
+        cte_cache_floor: env.cte_cache_floor,
+        used_outer: env.used_outer,
+        used_nondet: env.used_nondet,
+        min_non_trig_depth: env.min_non_trig_depth,
+        min_outer_depth: env.min_outer_depth,
+        outer_refs_len: env.outer_refs.len(),
+        tracking: env.tracking,
+        fragments_len: env.fragments.len(),
+        resolved_len: env.resolved.len(),
+        tables_len: env.tables.len(),
+        bindings_len: env.bindings.len(),
+        visible: env.visible,
+        view_stack_len: env.view_stack.len(),
+        retained: env.retained,
+        statements: env.statements,
+    }
+}
+
+priv fn restore_spec_scope(mut env: Scope, snap: SpecScopeSnapshot) {
+    env.describe_only = snap.describe_only
+    env.no_values_merge = snap.no_values_merge
+    env.cte_cache_floor = snap.cte_cache_floor
+    env.used_outer = snap.used_outer
+    env.used_nondet = snap.used_nondet
+    env.min_non_trig_depth = snap.min_non_trig_depth
+    env.min_outer_depth = snap.min_outer_depth
+    truncate_outer_refs(mut env, snap.outer_refs_len)
+    env.tracking = snap.tracking
+    env.fragments.truncate(snap.fragments_len)
+    env.resolved.truncate(snap.resolved_len)
+    env.view_stack.truncate(snap.view_stack_len)
+    env.visible = snap.visible
+    env.bindings.truncate(snap.bindings_len)
+    env.tables.truncate(snap.tables_len)
+    let used_stmts: u64 = if env.statements > snap.statements { env.statements - snap.statements } else { 0 }
+    charge_spec_work(mut env, used_stmts)
+    env.retained = snap.retained
+    env.statements = snap.statements
+}
+
+priv fn charge_spec_work(mut env: Scope, delta: u64) {
+    env.spec_work = if delta > std.u64.MAX - env.spec_work { std.u64.MAX } else { env.spec_work + delta }
+    env.total_spec_work = if delta > std.u64.MAX - env.total_spec_work { std.u64.MAX } else { env.total_spec_work + delta }
+}
+
+priv fn spec_work_exhausted(env: Scope) -> bool {
+    env.spec_work >= MAX_SPEC_WORK || env.total_spec_work >= MAX_TOTAL_SPEC_WORK
+}
+
+priv fn push_outer_ref(mut env: Scope, pair: (u32, u32)) fails { Error } {
+    for existing in env.outer_refs {
+        if existing.0 == pair.0 && existing.1 == pair.1 { return }
+    }
+    charge(mut env.retained, 8u64)?
+    env.outer_refs.push(pair)
+}
+
+priv fn truncate_outer_refs(mut env: Scope, target_len: u64) {
+    let cur = env.outer_refs.len()
+    if cur > target_len {
+        let drop_bytes: u64 = (cur - target_len) * 8u64
+        env.retained = if drop_bytes > env.retained { 0u64 } else { env.retained - drop_bytes }
+        env.outer_refs.truncate(target_len)
+    }
+}
+
+/// Pre-attempt `Scope` slice rolled back when a subquery is deferred to per-row or empty-IN.
+@derive(Copy)
+priv struct NestedScopeSnap {
+    priv statements: u64,
+    priv fragments_len: u64,
+    priv resolved_len: u64,
+    priv used_outer: bool,
+    priv used_nondet: bool,
+    priv min_non_trig_depth: u32,
+    priv min_outer_depth: u32,
+    priv outer_refs_len: u64,
+}
+
+priv fn save_nested_scope(env: Scope) -> NestedScopeSnap {
+    NestedScopeSnap {
+        statements: env.statements,
+        fragments_len: env.fragments.len(),
+        resolved_len: env.resolved.len(),
+        used_outer: env.used_outer,
+        used_nondet: env.used_nondet,
+        min_non_trig_depth: env.min_non_trig_depth,
+        min_outer_depth: env.min_outer_depth,
+        outer_refs_len: env.outer_refs.len(),
+    }
+}
+
+priv fn defer_nested_sub(mut env: Scope, mut q: Query, i: u64, target: ExprId, snap: NestedScopeSnap, empty_in: bool) fails { Error } {
+    let used_stmts: u64 = if env.statements > snap.statements { env.statements - snap.statements } else { 0 }
+    let was_exhausted: bool = used_stmts > 0 && spec_work_exhausted(env)
+    charge_spec_work(mut env, used_stmts)
+    env.statements = snap.statements
+    env.fragments.truncate(snap.fragments_len)
+    env.resolved.truncate(snap.resolved_len)
+    env.used_outer = snap.used_outer
+    env.used_nondet = snap.used_nondet
+    env.min_non_trig_depth = snap.min_non_trig_depth
+    env.min_outer_depth = snap.min_outer_depth
+    truncate_outer_refs(mut env, snap.outer_refs_len)
+    if was_exhausted { fail Error.ResourceLimit }
+    if empty_in {
+        q.subqueries[i].empty_in = true
+        q.has_empty_in_sub = true
+    } else {
+        q.subqueries[i].per_row = true
+        q.has_per_row_sub = true
+    }
+    q.exprs[target.raw].kind = ExprKind.Lit(Val.Null)
+    q.exprs[target.raw].json_lit = .None
+}
+
 /// Describe a derived, CTE, or view source's output columns without executing
 /// rows, committing pending CTEs, or recording prepared fragments/token sites.
 priv fn describe_source_cols(mut p: Pager, s: Schema, mut env: Scope, src: Source, depth: u64) -> Option<(Vec<ColSpec>, bool)> needs { std.sys.Fs } {
-    let saved_desc: bool = env.describe_only
-    let saved_nvm: bool = env.no_values_merge
-    let saved_ncc: bool = env.no_cte_cache
-    let saved_used: bool = env.used_outer
-    let saved_track: bool = env.tracking
-    let saved_frag: u64 = env.fragments.len()
-    let saved_tbls: u64 = env.tables.len()
-    let saved_binds: u64 = env.bindings.len()
-    let saved_vis = env.visible
-    let saved_views: u64 = env.view_stack.len()
-    let saved_ret: u64 = env.retained
-    let saved_stmts: u64 = env.statements
+    if spec_work_exhausted(env) { return .None }
+    charge_spec_work(mut env, 1)
+    let snap = save_spec_scope(env)
     env.describe_only = true
-    env.no_cte_cache = true
+    let saved_temp_desc: Vec<TempDescEntry> = enter_temp_desc(mut env)
+    env.cte_cache_floor = std.num.max(snap.cte_cache_floor, env.bindings.len())
     env.tracking = false
     defer {
-        env.describe_only = saved_desc
-        env.no_values_merge = saved_nvm
-        env.no_cte_cache = saved_ncc
-        env.used_outer = saved_used
-        env.tracking = saved_track
-        env.fragments.truncate(saved_frag)
-        env.view_stack.truncate(saved_views)
-        env.visible = saved_vis
-        env.bindings.truncate(saved_binds)
-        env.tables.truncate(saved_tbls)
-        env.retained = saved_ret
-        env.statements = saved_stmts
+        restore_temp_desc(mut env, saved_temp_desc)
+        restore_spec_scope(mut env, snap)
     }
     let res = try { source_data(mut p, s, mut env, src, std.u64.MAX, depth)? }
     let .Ok((sid, is_main)) = res else { return .None }
@@ -124,6 +291,7 @@ priv fn subquery_value(v: OwnedVal, mut lits: Vec<u8>) -> Val fails { Error } {
 priv fn bind_result(mut q: Query, target: ExprId, kind: SubqueryKind, rel: Relation) fails { Error } {
     if kind is .Exists {
         q.exprs[target.raw].kind = ExprKind.Lit(truth_int(rel.rows.len() > 0))
+        q.exprs[target.raw].json_lit = .None
         return
     }
     if rel.cols.len() != 1 { fail Error.Unsupported }
@@ -131,6 +299,7 @@ priv fn bind_result(mut q: Query, target: ExprId, kind: SubqueryKind, rel: Relat
     if kind is .ScalarValue {
         let v: Val = if rel.rows.len() == 0 { Val.Null } else { subquery_value(rel.rows[0].vals[0], mut q.lits)? }
         q.exprs[target.raw].kind = ExprKind.Lit(v)
+        q.exprs[target.raw].json_lit = if rel.rows.len() > 0 && rel.rows[0].col0_json && (v is .LitText) { .Tvf } else { .None }
         q.exprs[target.raw].affinity = aff
         q.exprs[target.raw].hint |= EXPR_HINT_SCALAR_SUB
         return
@@ -150,33 +319,172 @@ priv fn parse_subquery(sub: Subquery, mut env: Scope) -> Query fails { Error } {
 
 /// Uncorrelated SELECTs are independently bound. An unresolved outer name
 /// cannot silently attach to an unrelated local column.
+priv fn outer_shadowed_by_parent(mut p: Pager, q: Query, probe: ExprId, s: Schema, mut env: Scope, depth: u64) -> bool needs { std.sys.Fs } {
+    if env.outer is .Some(o) && !o.require_qualifier && parent_shadows_outer(mut p, q, probe, s, mut env, depth, -1) {
+        return true
+    }
+    for ei in 0..env.outer_extra.len() {
+        if !env.outer_extra[ei].require_qualifier && parent_shadows_outer(mut p, q, probe, s, mut env, depth, ei.to_i64()) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn apply_saved_cte(mut env: Scope, bi: u64, move sv: SavedCte) {
+    if bi >= env.bindings.len() { return }
+    if !(env.bindings[bi].state is .Described | .ReadyOuter) { return }
+    let tbl: u64 = env.bindings[bi].table
+    env.tables[tbl] = move sv.table_rel
+    env.retained -= sv.charged
+    env.bindings[bi].used_outer = sv.used_outer
+    env.bindings[bi].min_non_trig_depth = sv.min_non_trig_depth
+    env.bindings[bi].min_outer_depth = sv.min_outer_depth
+    let st = std.mem.replace(mut env.bindings[bi].state, .Resolving)
+    match move st {
+        .Described(body) | .ReadyOuter(body) => {
+            env.bindings[bi].state = match sv.kind {
+                .Pending => .Pending(move body),
+                .Described => .Described(move body),
+                .ReadyOuter => .ReadyOuter(move body),
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn revert_pending_cte(mut env: Scope, bi: u64) {
+    if bi < env.bindings.len() && env.bindings[bi].state is .Described {
+        let st = std.mem.replace(mut env.bindings[bi].state, .Resolving)
+        if st is .Described(body) {
+            env.bindings[bi].state = .Pending(move body)
+            env.bindings[bi].used_outer = false
+            env.bindings[bi].min_non_trig_depth = std.u32.MAX
+            env.bindings[bi].min_outer_depth = std.u32.MAX
+            env.tables[env.bindings[bi].table] = relation()
+        }
+    }
+}
+
+priv fn restore_spec_pending(mut env: Scope, ids: [(u64, bool)]) {
+    for (bi, was_pending) in ids {
+        if bi < env.temp_desc.len() && env.temp_desc[bi] is .Cached {
+            let entry = std.mem.replace(mut env.temp_desc[bi], .Off)
+            if entry is .Cached(sv) {
+                env.temp_desc[bi] = .Uncached(sv.had_outer)
+                apply_saved_cte(mut env, bi, move sv)
+            }
+        } else if was_pending {
+            revert_pending_cte(mut env, bi)
+        }
+    }
+}
+
+priv fn enter_temp_desc(mut env: Scope) -> Vec<TempDescEntry> {
+    let n: u64 = env.bindings.len()
+    let mask: Vec<TempDescEntry> = Vec.with_capacity(n)
+    for bi in 0..n {
+        let prior_outer: bool = temp_desc_had_outer(env, bi)
+        let e: TempDescEntry = match env.bindings[bi].state {
+            .Pending | .Described | .ReadyOuter => .Uncached(prior_outer),
+            _ => .Off,
+        }
+        mask.push(e)
+    }
+    std.mem.replace(mut env.temp_desc, move mask)
+}
+
+priv fn restore_temp_desc(mut env: Scope, move saved: Vec<TempDescEntry>) {
+    let cur: Vec<TempDescEntry> = std.mem.replace(mut env.temp_desc, move saved)
+    for bi in 0..cur.len() {
+        if cur[bi] is .Cached {
+            let entry = std.mem.replace(mut cur[bi], .Off)
+            if entry is .Cached(sv) { apply_saved_cte(mut env, bi, move sv) }
+        }
+    }
+}
+
 priv fn prepare_nested(mut p: Pager, mut q: Query, s: Schema, mut env: Scope, depth: u64) needs { std.sys.Fs } fails { Error } {
     prepare_nested_mode(mut p, mut q, s, mut env, depth, false)?
 }
 
 priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scope, depth: u64, parent_exists: bool) needs { std.sys.Fs } fails { Error } {
     for i in 0..q.subqueries.len() {
+        let pre_snap = save_nested_scope(env)
         let target: ExprId = q.subqueries[i].target
         let kind: SubqueryKind = q.subqueries[i].kind
         let child: Query = parse_subquery(q.subqueries[i], mut env)?
         let probe: ExprId = q.subqueries[i].probe
         let is_plain_sub: bool = q.subqueries[i].row_count == 0 && q.subqueries[i].row_pair == 0
         let in_empty_in: bool = is_plain_sub && sub_only_in_empty_row_in(q, target)
-        let lifted: Option<Correlation> = if in_empty_in { .None } else { decorrelate(mut q, probe, kind, s, mut child) }
+        if in_empty_in && q.sources.len() >= 1 && q.arms.len() == 0 && !q.subqueries[i].empty_in && !q.subqueries[i].per_row {
+            defer_nested_sub(mut env, mut q, i, target, pre_snap, true)?
+            continue
+        }
+        // Compute before decorrelate because decorrelate clears child.bad_limit on ScalarValue/Exists.
+        // Single-row subqueries (ScalarValue/Exists) clamp non-zero bad_limit via clamp_single_row.
+        let can_per_row_base: bool = !in_empty_in && is_plain_sub &&
+            q.arms.len() == 0 && q.sources.len() >= 1 && !q.subqueries[i].per_row &&
+            q.group_by.len() == 0 && q.having is .None && q.agg_args.len() == 0 && !has_win_syntax(q) &&
+            !q.defer_key_err &&
+            !(kind is .Membership && child.distinct) &&
+            !(child.limit == .Some(0) || child.bad_limit_zero || (kind is .Membership && child.bad_limit is .Some))
+        let saved_lits_d: u64 = q.lits.len()
+        let saved_sites_d: u64 = q.sites.len()
+        let saved_probe_d: ExprNode = q.exprs[probe.raw]
+        let saved_child_d: Option<Query> = if !in_empty_in && references_outer(q, child) { .Some(child.clone()) } else { .None }
+        let lifted: Option<Correlation> = if in_empty_in { .None } else { decorrelate(mut p, mut q, probe, kind, s, mut env, depth, mut child) }
+        let per_row_proj_ok: bool = false
+        let checked_proj: bool = lifted is .Some(c) && child.exprs[c.inner.raw].qualifier is .None && can_per_row_base
+        let unqual_proj: bool = checked_proj && sub_only_in_projection(mut p, q, target, false, s, mut env, depth)
+        let extra_outer: bool = !unqual_proj && lifted is .Some &&
+            has_unqualified_outer_ref_mode(mut p, q, probe, mut child, s, mut env, depth, .None, true)?
+        if unqual_proj || extra_outer {
+            if unqual_proj || (can_per_row_base && !checked_proj && sub_only_in_projection(mut p, q, target, false, s, mut env, depth)) {
+                if saved_child_d is .Some(orig_child) {
+                    q.lits.truncate(saved_lits_d)
+                    q.sites.truncate(saved_sites_d)
+                    q.exprs[probe.raw] = saved_probe_d
+                    child = move orig_child
+                    lifted = .None
+                    per_row_proj_ok = true
+                } else { fail Error.Unsupported }
+            } else { fail Error.Unsupported }
+        }
         if lifted is .Some && env.outer is .Some { fail Error.Unsupported }
-        if lifted is .Some && has_unqualified_outer_ref(mut p, q, probe, mut child, s, mut env, depth, .None)? { fail Error.Unsupported }
-        let outer: bool = lifted is .None && !in_empty_in && lift_projection(mut p, mut q, probe, mut child, s, mut env, depth)?
-        if !in_empty_in && child_has_outer_truth_ref(q, probe, child, s, mut env)? { fail Error.Unsupported }
+        let can_per_row_shape: bool = lifted is .None && can_per_row_base &&
+            (per_row_proj_ok || sub_only_in_projection(mut p, q, target, false, s, mut env, depth))
+        let child_has_tvf: bool = for cs in child.sources { if !(cs.tvf_kind is .None) { break true } } else { false }
+        let skip_tvf_lift: bool = can_per_row_shape && child.sources.len() == 1 && !(child.sources[0].tvf_kind is .None)
+        let route_truth_per_row: bool = can_per_row_shape && (skip_tvf_lift || child_has_tvf)
+        let outer: bool = lifted is .None && !in_empty_in && !skip_tvf_lift && lift_projection(mut p, mut q, probe, mut child, s, mut env, depth)?
+        let outer_truth: bool = !in_empty_in && child_has_outer_truth_ref(q, probe, child, s, mut env)?
+        if outer_truth && !route_truth_per_row { fail Error.Unsupported }
         let has_outer_ref: bool = lifted is .None && !outer && references_outer(q, child)
         let outer_ref_safe: bool = has_outer_ref && !child_has_bad_ref(q, child, s, env)
         if lifted is .None && !(kind is .Membership) { clamp_single_row(mut child) }
         let outer_charge: u64 = 0
         defer { env.retained -= outer_charge }
-        let copy_outer: bool = lifted is .None && child.outer is .None && env.outer is .Some(o) &&
-            (!has_outer_ref || (o.require_qualifier && trigger_outer_covers_parent_refs(q, child, o)))
-        if copy_outer && charge_clone_outer(mut env.retained, env.outer, depth)? is .Some((oc, ob)) {
-            child.outer = .Some(move oc)
+        let trig_covers: bool = if has_outer_ref {
+            if env.outer is .Some(o) && o.require_qualifier && trigger_outer_covers_parent_refs(q, child, o) {
+                true
+            } else {
+                for o in env.outer_extra {
+                    if o.require_qualifier && trigger_outer_covers_parent_refs(q, child, o) { break true }
+                } else { false }
+            }
+        } else { false }
+        let copy_outer: bool = lifted is .None && child.outer is .None && (!has_outer_ref || trig_covers)
+        if copy_outer {
+            let (co, ce, ob) = charge_clone_outer_pair(mut env.retained, env.outer, env.outer_extra.view_of(), depth)?
+            child.outer = move co
+            child.outer_extra = move ce
             outer_charge = ob
+        }
+        let allow_per_row: bool = !outer && can_per_row_shape
+        if allow_per_row && ((has_outer_ref && !trig_covers) || (outer_truth && route_truth_per_row)) {
+            defer_nested_sub(mut env, mut q, i, target, pre_snap, false)?
+            continue
         }
         let unresolved_outer: bool = has_outer_ref && child.outer is .None
         let skip_exec: bool = in_empty_in || unresolved_outer
@@ -187,8 +495,8 @@ priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scop
             }
         }
         if !skip_exec && parent_exists && q.arms.len() == 0 && q.group_by.len() == 0 &&
-            q.having is .None && !q.distinct && q.agg_args.len() == 0 && !has_win(q) && q.value_rows.len() <= 1 &&
-            sub_only_in_projection(q, target) {
+            q.having is .None && !(q.distinct && q.has_offset && q.limit != .Some(0)) && q.agg_args.len() == 0 && !has_win(q) && q.value_rows.len() <= 1 &&
+            sub_only_in_projection(mut p, q, target, true, s, mut env, depth) {
             skip_exec = true
         }
         if !skip_exec && outer && kind is .Membership &&
@@ -196,42 +504,78 @@ priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scop
             (child.bad_limit is .None || (!env.describe_only && !(env.pass is .Describe))) {
             fail Error.Unsupported
         }
-        let exists_only: bool = kind is .Exists && lifted is .None && !outer
+        let exists_only: bool = kind is .Exists && !outer
+        let key_proj: KeyProj = match lifted {
+            .Some(c) if c.kind is .Exists | .SelfIn => .Replace(c.inner),
+            .Some(c) => .Append(c.inner),
+            .None => .None,
+        }
         let can_defer_err: bool = lifted is .None && !outer && !in_empty_in && !unresolved_outer &&
-            !(env.pass is .Describe) && is_plain_sub && (sub_in_row_test(q, target) || q.defer_key_err)
+            !(env.pass is .Describe) && (
+                (is_plain_sub && (sub_in_row_test(q, target) || sub_in_tvf_arg(q, target) || q.defer_key_err)) ||
+                (!is_plain_sub && sub_in_tvf_arg(q, target))
+            )
         let after_with: bool = q.subqueries[i].after_with
         let had_ctes: bool = child.ctes.len() > 0
         let saved_desc: bool = env.describe_only
+        let saved_orefs: u64 = env.outer_refs.len()
         let saved_nvm: bool = env.no_values_merge
+        let saved_floor: u64 = env.cte_cache_floor
         let saved_stmts: u64 = env.statements
         let saved_frag: u64 = env.fragments.len()
-        if skip_exec { env.describe_only = true }
+        let spec_desc: bool = allow_per_row && !has_outer_ref && ((env.pass is .Describe) || env.describe_only)
+        let spec_pending: Vec<(u64, bool)> = []
+        if skip_exec || spec_desc { env.describe_only = true }
+        if spec_desc && !env.no_cte_cache && !env.tracking {
+            for bi in 0..env.bindings.len() {
+                let was_pending: bool = bi >= saved_floor && env.bindings[bi].state is .Pending
+                let in_temp: bool = bi < env.temp_desc.len() && env.temp_desc[bi] is .Uncached(_)
+                if was_pending || in_temp {
+                    spec_pending.push((bi, was_pending))
+                }
+            }
+        }
         if after_with { env.no_values_merge = true }
         let rel: Relation = relation()
         let sink = Output.memory()
-        let run_res = try { run_query(mut p, mut child, s, mut env, Run { destination: .Typed, depth, exists_only }, mut rel, mut sink)? }
+        let run_res = try { run_query(mut p, mut child, s, mut env, Run { destination: .Typed, depth, exists_only, key_proj }, mut rel, mut sink)? }
         child.outer = .None
+        child.outer_extra = []
         env.retained -= outer_charge
         outer_charge = 0
         env.describe_only = saved_desc
+        if !saved_desc { truncate_outer_refs(mut env, saved_orefs) }
         env.no_values_merge = saved_nvm
+        env.cte_cache_floor = saved_floor
         match run_res {
             .Ok(sub_out) => {
                 if sub_out.used_outer {
-                    q.uses_outer = true
-                    if env.outer is .Some(o) && !o.require_qualifier {
-                        let oc: OuterScope = o.clone()
-                        if parent_shadows_outer(mut p, q, probe, s, mut env, depth, oc) {
+                    if sub_out.used_non_trig_outer {
+                        if outer_shadowed_by_parent(mut p, q, probe, s, mut env, depth) {
+                            restore_spec_pending(mut env, spec_pending.view_of())
+                            if allow_per_row {
+                                defer_nested_sub(mut env, mut q, i, target, pre_snap, false)?
+                                continue
+                            }
                             fail Error.Unsupported
                         }
+                        if child.min_non_trig_depth < q.min_non_trig_depth { q.min_non_trig_depth = child.min_non_trig_depth }
                     }
+                    q.uses_outer = true
+                    if child.min_outer_depth < q.min_outer_depth { q.min_outer_depth = child.min_outer_depth }
                 }
             }
             .Err(Error.NotFound) => {
+                restore_spec_pending(mut env, spec_pending.view_of())
+                if allow_per_row && !has_outer_ref {
+                    defer_nested_sub(mut env, mut q, i, target, pre_snap, false)?
+                    continue
+                }
                 if outer_ref_safe { fail Error.Unsupported }
                 fail Error.NotFound
             }
             .Err(err) => {
+                restore_spec_pending(mut env, spec_pending.view_of())
                 if outer && kind is .Membership && !saved_desc && !(env.pass is .Describe) &&
                     is_deferrable_sub_err(err) {
                     fail Error.Unsupported
@@ -241,42 +585,98 @@ priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scop
                 // Re-run with `describe_only` when the error happened before `describe` or
                 // skipped `leave_ctes` syntax checks on unused CTEs so compile-time errors
                 // still fail eagerly and output width/affinity are preserved.
-                if can_defer_err && !saved_desc && is_deferrable_sub_err(err) {
-                    if rel.cols.len() == 0 || (had_ctes && !(env.pass is .Execute)) {
-                        let saved_track: bool = env.tracking
-                        let err_stmts: u64 = env.statements
-                        env.describe_only = true
-                        if after_with { env.no_values_merge = true }
-                        env.tracking = false
-                        env.statements = saved_stmts
-                        let drel: Relation = relation()
-                        let dsink = Output.memory()
-                        let dres = try {
-                            let dchild: Query = parse_subquery(q.subqueries[i], mut env)?
-                            let d_charge: u64 = 0
-                            defer { env.retained -= d_charge }
-                            if dchild.outer is .None && charge_clone_outer(mut env.retained, env.outer, depth)? is .Some((oc, ob)) {
-                                dchild.outer = .Some(move oc)
-                                d_charge = ob
-                            }
-                            run_query(mut p, mut dchild, s, mut env, Run { destination: .Typed, depth, exists_only }, mut drel, mut dsink)?
+                let try_per_row_desc: bool = allow_per_row && !has_outer_ref && !(env.pass is .Describe)
+                let need_defer_desc: bool = can_defer_err && (rel.cols.len() == 0 || (had_ctes && !(env.pass is .Execute)))
+                if !saved_desc && is_deferrable_sub_err(err) && (need_defer_desc || try_per_row_desc) {
+                    if spec_work_exhausted(env) { fail Error.ResourceLimit }
+                    let saved_track: bool = env.tracking
+                    let saved_orefs_d: u64 = env.outer_refs.len()
+                    let saved_used_d: bool = env.used_outer
+                    let saved_nondet_d: bool = env.used_nondet
+                    let saved_min_nt_d: u32 = env.min_non_trig_depth
+                    let saved_min_d_d: u32 = env.min_outer_depth
+                    let err_stmts: u64 = env.statements
+                    env.describe_only = true
+                    let saved_td_err: Option<Vec<TempDescEntry>> = if try_per_row_desc { .Some(enter_temp_desc(mut env)) } else { .None }
+                    if try_per_row_desc { env.cte_cache_floor = std.num.max(saved_floor, env.bindings.len()) }
+                    env.tracking = false
+                    env.statements = saved_stmts
+                    if after_with { env.no_values_merge = true }
+                    let drel: Relation = relation()
+                    let dsink = Output.memory()
+                    let dres = try {
+                        let dchild: Query = parse_subquery(q.subqueries[i], mut env)?
+                        let d_charge: u64 = 0
+                        defer { env.retained -= d_charge }
+                        if dchild.outer is .None {
+                            let (co, ce, ob) = charge_clone_outer_pair(mut env.retained, env.outer, env.outer_extra.view_of(), depth)?
+                            dchild.outer = move co
+                            dchild.outer_extra = move ce
+                            d_charge = ob
                         }
-                        env.describe_only = saved_desc
-                        env.no_values_merge = saved_nvm
-                        env.tracking = saved_track
-                        env.fragments.truncate(saved_frag)
-                        env.statements = err_stmts
+                        run_query(mut p, mut dchild, s, mut env, Run { destination: .Typed, depth, exists_only }, mut drel, mut dsink)?
+                    }
+                    if saved_td_err is .Some(st) { restore_temp_desc(mut env, move st) }
+                    env.describe_only = saved_desc
+                    env.no_values_merge = saved_nvm
+                    env.cte_cache_floor = saved_floor
+                    env.tracking = saved_track
+                    let retry_shadowed: bool = try_per_row_desc && match dres {
+                        .Ok(sub_out) => sub_out.used_outer && sub_out.used_non_trig_outer &&
+                            outer_shadowed_by_parent(mut p, q, probe, s, mut env, depth),
+                        _ => false,
+                    }
+                    // Account for the describe retry's statement delta before restoring err_stmts (or deferring).
+                    let retry_stmts: u64 = if env.statements > saved_stmts { env.statements - saved_stmts } else { 0 }
+                    charge_spec_work(mut env, retry_stmts)
+                    env.statements = err_stmts
+                    if ((dres is .Err(Error.NotFound)) && try_per_row_desc) || retry_shadowed {
+                        defer_nested_sub(mut env, mut q, i, target, pre_snap, false)?
+                        continue
+                    }
+                    env.fragments.truncate(saved_frag)
+                    truncate_outer_refs(mut env, saved_orefs_d)
+                    env.used_outer = saved_used_d
+                    env.used_nondet = saved_nondet_d
+                    env.min_non_trig_depth = saved_min_nt_d
+                    env.min_outer_depth = saved_min_d_d
+                    if need_defer_desc {
                         if dres is .Ok {
                             rel = move drel
                         } else if dres is .Err(derr) {
                             fail derr
                         }
                     }
-                    if rel.cols.len() > 0 {
-                        if !(kind is .Exists) && rel.cols.len() != 1 { fail Error.Unsupported }
-                        bind_deferred_err(mut q, target, probe, kind, rel_in_aff(rel, 0), err)
+                }
+                if can_defer_err && !saved_desc && is_deferrable_sub_err(err) && rel.cols.len() > 0 {
+                    let sub_meta = q.subqueries[i]
+                    if sub_meta.row_pair == 1 {
+                        let sid: u32 = q.sets.len().to_u32()
+                        q.sets.push(empty_row_membership(0, rel.cols.len().to_u32()))
+                        q.exprs[target.raw].kind = ExprKind.SetTest(SetTest { probe, id: sid, kind: TestKind.DeferredErr(err) })
+                        q.exprs[target.raw].json_lit = .None
+                        continue
+                    } else if sub_meta.row_pair == 2 {
+                        let lhs_target: u64 = sub_meta.row_first.to_u64()
+                        let .SetTest(lhs_st) = q.exprs[lhs_target].kind else { fail Error.Corrupt }
+                        let k: u64 = q.sets[lhs_st.id].width.to_u64()
+                        if rel.cols.len() != k { fail Error.Sql { at: sub_meta.row_at.to_u64() } }
+                        let ferr: Error = if sub_meta.row_op == 0 { err } else { match lhs_st.kind { .DeferredErr(le) => le, _ => err } }
+                        bind_deferred_err(mut q, target, probe, kind, .None, ferr)
+                        continue
+                    } else if sub_meta.row_count >= 2 {
+                        if rel.cols.len() != sub_meta.row_count.to_u64() { fail Error.Sql { at: sub_meta.row_at.to_u64() } }
+                        let sid: u32 = q.sets.len().to_u32()
+                        let m = empty_row_membership(sub_meta.row_first, sub_meta.row_count)
+                        m.deferred_args = sub_arg_count(sub_meta).to_u32()
+                        q.sets.push(move m)
+                        q.exprs[target.raw].kind = ExprKind.SetTest(SetTest { probe, id: sid, kind: TestKind.DeferredErr(err) })
+                        q.exprs[target.raw].json_lit = .None
                         continue
                     }
+                    if !(kind is .Exists) && rel.cols.len() != 1 { fail Error.Unsupported }
+                    bind_deferred_err(mut q, target, probe, kind, rel_in_aff(rel, 0), err)
+                    continue
                 }
                 fail err
             }
@@ -490,6 +890,9 @@ priv fn read_storage<D: StorageRows>(mut p: Pager, table: Table, rowid: bool, lo
 }
 
 priv fn source_data(mut p: Pager, s: Schema, mut env: Scope, src: Source, src_idx: u64, depth: u64) -> (u64, bool) needs { std.sys.Fs } fails { Error } {
+    if !(src.tvf_kind is .None) {
+        return (store_table(mut env, j_tvf_describe_rel())?, false)
+    }
     let saved_nvm: bool = env.no_values_merge
     defer { env.no_values_merge = saved_nvm }
     if src.sql.len > 0 {
@@ -500,71 +903,18 @@ priv fn source_data(mut p: Pager, s: Schema, mut env: Scope, src: Source, src_id
             c
         } else { child_query(mut env, src.sql, src.base)? }
         if src.after_with { env.no_values_merge = true }
-        let outer_charge: u64 = 0
-        defer { env.retained -= outer_charge }
-        if child.outer is .None && charge_clone_outer(mut env.retained, env.outer, depth)? is .Some((oc, ob)) {
-            child.outer = .Some(move oc)
-            outer_charge = ob
-        }
-        let rel: Relation = child_result(mut p, s, mut env, depth, move child)?
-        env.retained -= outer_charge
-        outer_charge = 0
+        let rel: Relation = eval_derived_with_outer(mut p, s, mut env, move child, depth)?
         relation_names(mut rel.cols, env.hash_key)
         return (store_table(mut env, move rel)?, false)
     }
     if !src.in_main {
         if lookup_cte(env, src.name) is .Some(id) {
-            if env.describe_only {
-                let can_cache: bool = !env.no_cte_cache && !env.tracking
-                if env.bindings[id.raw].state is .Ready || (can_cache && env.bindings[id.raw].state is .Described) {
-                    if env.bindings[id.raw].used_outer { env.used_outer = true }
-                    return (env.bindings[id.raw].table, false)
-                }
-                let table: u64 = env.bindings[id.raw].table
-                let body = enter_cte(mut env.bindings[id.raw])?
-                let caller = env.visible
-                let saved_used: bool = env.used_outer
-                env.visible = .Some(body.head)
-                env.used_outer = false
-                let res = try {
-                    let child = child_query(mut env, body.sql, body.base)?
-                    let outer_charge: u64 = 0
-                    defer { env.retained -= outer_charge }
-                    if child.outer is .None && charge_clone_outer(mut env.retained, env.outer, depth)? is .Some((oc, ob)) {
-                        child.outer = .Some(move oc)
-                        outer_charge = ob
-                    }
-                    child_result(mut p, s, mut env, depth, move child)?
-                }
-                let cte_used: bool = env.used_outer
-                env.visible = caller
-                env.used_outer = saved_used || cte_used
-                match move res {
-                    .Ok(rel) => {
-                        let nres = try { name_relation(mut rel, body.columns.view_of(), env.hash_key)? }
-                        if nres is .Err(e) {
-                            env.bindings[id.raw].used_outer = false
-                            env.bindings[id.raw].state = .Pending(move body)
-                            fail e
-                        }
-                        if can_cache {
-                            env.tables[table] = move rel
-                            env.bindings[id.raw].used_outer = cte_used
-                            env.bindings[id.raw].state = .Described(move body)
-                            return (table, false)
-                        }
-                        env.bindings[id.raw].used_outer = false
-                        env.bindings[id.raw].state = .Pending(move body)
-                        return (store_table(mut env, move rel)?, false)
-                    }
-                    .Err(e) => {
-                        env.bindings[id.raw].used_outer = false
-                        env.bindings[id.raw].state = .Pending(move body)
-                        fail e
-                    }
-                }
+            let tid: u64 = if env.describe_only {
+                describe_cte(mut p, s, mut env, id, depth)?
+            } else {
+                materialize_cte(mut p, s, mut env, id, depth)?
             }
-            return (materialize_cte(mut p, s, mut env, id, depth)?, false)
+            return (tid, false)
         }
     }
     if s.table_index(src.name) is .Some(index) {
@@ -587,8 +937,10 @@ priv fn source_data(mut p: Pager, s: Schema, mut env: Scope, src: Source, src_id
         for active in env.view_stack { if active == vi { fail Error.Unsupported } }
         // A persisted SELECT cannot capture a caller's WITH binding.
         let caller = env.visible
-        let saved_outer = move env.outer
-        env.outer = .None
+        let saved_outer = std.mem.replace(mut env.outer, .None)
+        let saved_outer_extra = std.mem.replace(mut env.outer_extra, [])
+        // Isolate outer_refs because a persisted view restarts lexical depth at 0.
+        let saved_outer_refs = std.mem.replace(mut env.outer_refs, [])
         let saved_views: u64 = env.view_stack.len()
         env.visible = .None
         env.no_values_merge = true
@@ -598,7 +950,10 @@ priv fn source_data(mut p: Pager, s: Schema, mut env: Scope, src: Source, src_id
             child_result(mut p, s, mut env, depth, move child)?
         }
         env.view_stack.truncate(saved_views)
+        truncate_outer_refs(mut env, 0)
+        env.outer_refs = move saved_outer_refs
         env.outer = move saved_outer
+        env.outer_extra = move saved_outer_extra
         env.visible = caller
         let rel: Relation = match move res { .Ok(r) => r, .Err(e) => fail e }
         name_relation(mut rel, view.columns.view_of(), env.hash_key)?
@@ -616,7 +971,7 @@ priv fn source_data(mut p: Pager, s: Schema, mut env: Scope, src: Source, src_id
 priv fn using_column(cols: [ColSpec], name: str, start: u64, end: u64) -> u32 fails { Error } {
     let result: Option<u32> = .None
     for i in start..end {
-        if cols[i].visibility is .Visible && name_eq(cols[i].name, name) {
+        if cols[i].visibility is .Visible | .Hidden && name_eq(cols[i].name, name) {
             if result is .Some { fail Error.Ambiguous }
             result = .Some(i.to_u32())
         }
@@ -638,7 +993,7 @@ priv fn lower_using(mut q: Query, tracking: bool, i: u64, start: u64, mut cols: 
             remember_join(mut q, left)
             remember_join(mut q, right)
         }
-        cols[right].visibility = .Merged
+        cols[right].visibility = if cols[right].visibility is .Hidden | .MergedHidden { .MergedHidden } else { .Merged }
         let lhs: ExprId = push_node(mut q, ExprKind.Col(left))
         let rhs: ExprId = push_node(mut q, ExprKind.Col(right))
         let eq: ExprId = push_node(mut q, ExprKind.Bin(ExprBin { op: CMP_EQ, lhs, rhs }))
@@ -647,15 +1002,115 @@ priv fn lower_using(mut q: Query, tracking: bool, i: u64, start: u64, mut cols: 
     }
 }
 
+priv fn tvf_hidden_needs(q: Query, bindings: [CteBinding]) -> (bool, bool) {
+    let need_j = false
+    let need_r = false
+    for src in q.sources {
+        for uc in src.using_cols {
+            if name_eq(uc, "json") { need_j = true }
+            if name_eq(uc, "root") { need_r = true }
+        }
+    }
+    for node in q.exprs {
+        if node.kind is .Name(sp) {
+            let nm = span_str(q.lits.view_of(), sp)
+            if name_eq(nm, "json") { need_j = true }
+            if name_eq(nm, "root") { need_r = true }
+        }
+    }
+    for sub in q.subqueries {
+        if !need_j && sql_contains_ident_ci(sub.sql, "json") { need_j = true }
+        if !need_r && sql_contains_ident_ci(sub.sql, "root") { need_r = true }
+    }
+    for b in bindings {
+        match b.state {
+            .Pending(body) | .Described(body) | .ReadyOuter(body) => {
+                if !need_j && sql_contains_ident_ci(body.sql, "json") { need_j = true }
+                if !need_r && sql_contains_ident_ci(body.sql, "root") { need_r = true }
+            }
+            _ => (),
+        }
+    }
+    (need_j, need_r)
+}
+
+/// Evaluates the leading (`sources[0]`) TVF source after `bind_query` has bound all
+/// names, validated arguments, and indexed sets. Later (`i >= 1`) TVF sources open
+/// lazily on first visit in `join_next` (caching non-lateral results in `Acc.tvf_cache`)
+/// so empty prefixes or falsy outer/ON guards never invoke them.
+/// Returns `false` when Pass 1 or Pass 2 statement-constant guards prove the query emits no
+/// joined rows (leaving shared source tables untouched; the caller substitutes empty scratch tables).
+priv fn eval_eager_tvfs(mut q: Query, t: TableRef, mut env: Scope, ids: [u64]) -> bool fails { Error } {
+    if q.arms.len() > 0 || q.sources.len() == 0 { return true }
+    let has_any_tvf: bool = for src in q.sources { if !(src.tvf_kind is .None) { break true } } else { false }
+    if !has_any_tvf { return true }
+    let empty_tuple = Tuple { values: [], bytes: std.bytes.Bytes.new(), key: std.bytes.Bytes.new(), sql: q.sql }
+    let tmp = std.bytes.Bytes.new()
+    // Pass 1: hoist 0-column pure scalar + Pass-1 row-list constants (WHERE then INNER JOIN ON
+    // in forward order, never LEFT JOIN ON) before scanning any prefix.
+    if q.filter is .Some(fe) && !eval_tvf_const_guards(q, t, fe, empty_tuple, mut tmp)? {
+        return false
+    }
+    for i in 0..q.sources.len() {
+        if q.sources[i].join is .Inner {
+            if q.sources[i].on is .Some(oe) && !eval_tvf_const_guards(q, t, oe, empty_tuple, mut tmp)? {
+                return false
+            }
+        }
+    }
+    // Pass 2: top-level `=`/`IS` RowListCmp 0-column components (INNER JOIN ON in reverse
+    // source order, then WHERE; conjuncts reverse, components forward; never LEFT JOIN ON).
+    // Like Pass 1, SQLite `where.c` hoists deterministic 0-column components independently of
+    // skipped nondeterministic, parameter, or subquery terms, so `pass2: true` ignores `pass2_skip`.
+    let pass2_skip = false
+    let no_pins: PinnedGuardState = new_pinned_guards(q, 0)
+    let ri: u64 = q.sources.len()
+    while ri > 0 {
+        ri -= 1
+        if q.sources[ri].join is .Inner {
+            if q.sources[ri].on is .Some(oe) && !eval_tvf_row_guards(mut q, t, 0, true, oe, empty_tuple, mut pass2_skip, mut no_pins, mut tmp)? {
+                return false
+            }
+        }
+    }
+    if q.filter is .Some(fe) && !eval_tvf_row_guards(mut q, t, 0, true, fe, empty_tuple, mut pass2_skip, mut no_pins, mut tmp)? {
+        return false
+    }
+    let src0 = q.sources[0]
+    if (src0.tvf_kind is .None) || src0.tvf_args.len() == 0 { return true }
+    let rv = RowView { table: t, payload: b"", types: [], offsets: [], values: [], aggs: [], rowid: 0, sql: q.sql }
+    let avals: Vec<OwnedVal> = Vec.with_capacity(src0.tvf_args.len())
+    for ae in src0.tvf_args {
+        tmp.clear()
+        let v = eval_expr(q, rv, ae, mut tmp)?
+        let buf = rv.buf(q, tmp)
+        avals.push(owned_of(v, buf))
+    }
+    let budget: u64 = if env.retained >= MAX_RETAINED { 0u64 } else { MAX_RETAINED - env.retained }
+    let r = j_tvf_eval(src0.tvf_kind, avals.view_of(), src0.tvf_need_json, src0.tvf_need_root, budget)?
+    charge(mut env.retained, r.retained)?
+    env.tables[ids[0]] = move r
+    true
+}
+
 priv fn prepare_sources(mut p: Pager, mut q: Query, s: Schema, mut env: Scope, depth: u64, exists_only: bool, mut cols: Vec<ColSpec>, mut ids: Vec<u64>) needs { std.sys.Fs } fails { Error } {
     for i in 0..q.sources.len() {
         let id: u64 = if q.arms.len() > 0 {
             compound_source(mut p, mut q, s, mut env, depth, exists_only)?
+        } else if !(q.sources[i].tvf_kind is .None) {
+            let (need_j, need_r) = tvf_hidden_needs(q, env.bindings.view_of())
+            q.sources[i].tvf_need_json = need_j
+            q.sources[i].tvf_need_root = need_r
+            q.sources[i].tvf_lateral = false
+            q.sources[i].is_main_table = false
+            store_table(mut env, j_tvf_describe_rel())?
         } else {
             let (sid, is_main) = source_data(mut p, s, mut env, q.sources[i], i, depth)?
             q.sources[i].is_main_table = is_main
             sid
         }
+        // Only base tables have a scan pending here. Materialization replaces the relation.
+        q.sources[i].is_base_table = env.tables[id].outer is .Some(_)
         if q.arms.len() == 0 {
             for has_ep in env.tables[id].in_agg_ep {
                 if has_ep { fail Error.Unsupported }
@@ -671,6 +1126,7 @@ priv fn prepare_sources(mut p: Pager, mut q: Query, s: Schema, mut env: Scope, d
             if q.arms.len() == 0 {
                 copy_col.decl = c.decl.clone()
                 copy_col.integer_pk = c.integer_pk
+                copy_col.is_json_tvf_val = c.is_json_tvf_val
             }
             copy_col.has_coll = c.has_coll
             if c.generated_virtual {

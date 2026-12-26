@@ -112,13 +112,23 @@ priv fn node_payload(page: [u8], owner: PageId, g: Geometry, kind: PayloadKind, 
 @derive(Copy)
 priv struct LayoutPass { priv node: Node, priv next: u64, priv remaining: u64, priv max_local: u64, priv top: u64 }
 
-@cold
+@cold @overflow(wrap)
 priv fn layout_init_bitmap(mut tmp: LayoutScratch, u: u64) {
     if u > MAX_PAGE_SIZE { return }
-    let words: u64 = (u + 63u64) >> 6u64
+    let words = (u + 63) >> 6
+    if tmp.occupied.len() >= words {
+        tmp.occupied.truncate(words)
+        let bits = tmp.occupied.slice_mut(0, words)
+        bits.fill(0)
+        return
+    }
+    if tmp.occupied.cap() < words {
+        tmp.occupied = Vec.filled(words, 0)
+        return
+    }
     tmp.occupied.clear()
     tmp.occupied.reserve(words)
-    while tmp.occupied.len() < words { tmp.occupied.push(0u64) }
+    while tmp.occupied.len() < words { tmp.occupied.push(0) }
 }
 
 priv fn check_node(page: [u8], id: PageId, g: Geometry, spec: TreeSpec, mut tmp: LayoutScratch) -> Node fails { Error } {
@@ -133,6 +143,7 @@ priv fn check_node(page: [u8], id: PageId, g: Geometry, spec: TreeSpec, mut tmp:
     pass.node
 }
 
+@overflow(wrap)
 priv fn begin_layout(page: [u8], id: PageId, g: Geometry, spec: TreeSpec, mut tmp: LayoutScratch) -> LayoutPass fails { Error } {
     if !valid_geometry(g) { fail Error.Corrupt }
     let _ = page_id(g, id.raw.to_u64(), MAX_DB_PAGES)?
@@ -143,19 +154,19 @@ priv fn begin_layout(page: [u8], id: PageId, g: Geometry, spec: TreeSpec, mut tm
     let node = tr_head(bytes, id, g, spec)?
     let frag = bytes[h + 7].to_u64()
     let content = node.content.to_u64()
-    tmp.occupied.clear()
     tmp.starts.clear()
     tmp.ends.clear()
 
-    let block: u64 = be16(bytes, h + 1)?.to_u64()
-    if block != 0u64 { layout_init_bitmap(mut tmp, u) }
-    let blocked: u64 = 0
+    let block = std.bytes.load_u16_be(bytes, h + 1).to_u64()
+    if block != 0 { layout_init_bitmap(mut tmp, u) } else { tmp.occupied.clear() }
+    let blocked = 0u64
     while block != 0 {
         // A cell always precedes the first freeblock (freeSpace absorbs a
         // block at the content start; defragmentPage rejects one).
         if block <= content || block + 4 > u { fail Error.Corrupt }
-        let next: u64 = be16(bytes, block)?.to_u64()
-        let size: u64 = be16(bytes, block + 2)?.to_u64()
+        let hdr = std.bytes.load_u32_be(bytes, block)
+        let next = (hdr >> 16).to_u64()
+        let size = (hdr & 0xffff).to_u64()
         if size < 4 || size > u - block { fail Error.Corrupt }
         if next != 0 && next < block + size { fail Error.Corrupt }
         node_mark_span(mut tmp.occupied, block, block + size, u)?
@@ -237,7 +248,7 @@ priv fn page_varint_slow(page: [u8], at: u64) -> (u64, u64) {
 
 /// (value, next) of a varint inside the page; next is 0 past its end.
 /// Fast-paths 1..3-byte varints (values < 2,097,152) inline and keeps the loop cold.
-@inline
+@inline @overflow(wrap)
 priv fn page_varint(page: [u8], at: u64) -> (u64, u64) {
     if at < page.len {
         let b0 = page[at]
@@ -258,7 +269,7 @@ priv fn page_varint(page: [u8], at: u64) -> (u64, u64) {
 /// layout_next for the common leaf cell, without building a LocalCell or
 /// Payload. `page` is exactly the usable page. Any other shape returns false
 /// with the pass untouched; layout_next then checks that cell and reports it.
-@inline
+@inline @overflow(wrap)
 priv fn layout_local(page: [u8], mut tmp: LayoutScratch, mut pass: LayoutPass, mut out: LocalLeaf) -> bool fails { Error } {
     let h = pass.node
     let u = page.len

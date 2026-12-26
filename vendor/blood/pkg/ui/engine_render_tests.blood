@@ -44,7 +44,7 @@ test "encoding chains external color and glyphs into the glass backdrop and refu
     sh.core.gpu.plan.passes[2] = .Resolve(pass(1))
     sh.core.gpu.plan.passes.push(.Present(pass(2)))
     let .Ok(first) = (try sh.core.gpu.submit()) else { assert false; return }
-    assert first.serial == 1 && sh.core.gpu.complete(first)
+    assert sh.core.gpu.complete(first) && !sh.core.gpu.complete(first)
     assert sh.core.gpu.retire_external(tex) && sh.core.gpu.reclaim_external() == .Some(tex)
 }
 
@@ -78,8 +78,10 @@ test "resized external scenes hold both exact fences in either completion order,
     let sh = ui.Window.headless(.Dark)
     let app = Surface { slot: ui.ExternalSlot { raw: ui.MAX_EXTERNAL } }
     let _ = w.step_with(app, mut sh, ui.OutlineText {}, surface_draw)
-    assert sh.core.gpu.error == .Some(.StaleTexture)
-    assert (try sh.core.gpu.submit()) is .Err(.StaleTexture)
+    assert sh.core.gpu.error is .None
+    assert sh.core.gpu.plan.passes[2] == .Glyphs { color: pass(0), atlas: pass(1) }
+    let .Some(initial) = sh.core.begin_frame() else { assert false; return }
+    assert sh.core.gpu.complete(initial)
     let other_leases = ui.render_plan.LeaseTracker.new(0, 1, 0)
     let .Ok(foreign) = (try ui.render_plan.submit(
         mut other_leases,
@@ -94,19 +96,17 @@ fn external_image(slot: ui.ExternalSlot) -> ui.engine.ImageInst {
     ui.engine.image_inst(ui.Rect.zero(), ui.Rect.zero(), ui.ImageId.external(slot), 0, 1.0)
 }
 
-test "a direct FrameBuffers flush plans each frame's own external textures and a failed auto-plan never wedges the next" {
+test "a direct FrameBuffers flush skips empty slots and samples a later binding" {
     let sh = ui.Window.headless(.Dark)
     let slot = ui.ExternalSlot { raw: 3 }
-    // Frame 1: a renderer wrote FrameBuffers directly with no external texture.
+    sh.core.fb.images.push(external_image(ui.ExternalSlot { raw: 1 }))
+    sh.core.fb.images.push(external_image(slot))
     let .Some(plain) = sh.core.begin_frame() else { assert false; return }
     assert sh.core.gpu.plan.passes.len() == 2
+    assert sh.core.gpu.plan.passes[1] == .Present(pass(0))
     sh.core.gpu.settle(plain, 0, 0)
     assert sh.core.gpu.plan.passes.len() == 0
-    // An auto-plan naming an unbound slot fails and is dropped, not reused.
-    sh.core.fb.images.push(external_image(slot))
-    assert sh.core.begin_frame() is .None && sh.core.gpu.error == .Some(.StaleTexture)
-    assert sh.core.gpu.plan.passes.len() == 0
-    // Frame 2: the external slot is bound and sampled, then replaced in flight.
+
     let .Some(tex) = sh.core.gpu.bind_external(slot) else { assert false; return }
     let .Some(frame) = sh.core.begin_frame() else { assert false; return }
     assert sh.core.gpu.error is .None
@@ -140,6 +140,49 @@ test "dropped frames settle at once, so more than FLIGHTS of them neither exhaus
     assert sh.core.gpu.reclaim_external() == .Some(tex) && sh.core.gpu.reclaim_external() is .None
 }
 
+test "replace_image and release_image cannot change an external slot between planning and flush" {
+    provide { ui.WindowHost } {
+        if ui.host_capabilities().is_empty() { return }
+        let sh = ui.Window.open(64.0, 64.0, "external slot", .Dark, .Headless {})
+        defer sh.close()
+        assert sh.is_open()
+        let slot = ui.ExternalSlot { raw: 1 }
+        let id = ui.ImageId.external(slot)
+        let rect = ui.Rect.new(0.0, 0.0, 64.0, 64.0)
+        sh.core.fb.images.push(ui.engine.image_inst(rect, rect, id, 0, 1.0))
+        sh.core.plan_frame()
+
+        let green = b"\x00\xff\x00\xff"
+        let image = sh.upload_image(green, 1, 1)
+        assert !image.is_none()
+        assert sh.replace_image(image, green, 1, 1) == image
+        sh.release_image(image)
+        assert sh.replace_image(id, green, 1, 1).is_none()
+        let _ = sh.flush_offscreen(b"", .Paint, false)
+        assert sh.core.gpu.error is .None
+        let size = sh.pixel_size().byte_len()
+        assert size > 0
+        let pixels = Vec.filled<u8>(size, 0)
+        assert sh.read_pixels(mut pixels) == size
+        assert pixels[1] < 255
+
+        if sh.has_cap(ui.CAP_EXTERNAL_TEX) {
+            assert sh.upload_external(slot, green, 1, 1, .Rgba8)
+        } else if std.os.target_os() == 0 {
+            let raw = id.raw.to_u64()
+            assert ui.WindowHost.image(sh.host_handle(), raw, green, 1, 1) == raw
+            assert sh.replace_slot(slot, true)
+        } else { return }
+        assert (try sh.core.gpu.submit()) is .Err(.StaleTexture)
+        sh.core.plan_frame()
+        sh.release_image(id)
+        let _ = sh.flush_offscreen(b"", .Paint, false)
+        assert sh.core.gpu.error is .None
+        assert sh.read_pixels(mut pixels) == size
+        assert pixels[1] == 255
+    }
+}
+
 test "Metal offscreen flush binds a texture, refuses the pre-resize plan and completes the replacement" {
     if std.os.target_os() != 1u8 { return }
     provide { ui.WindowHost } {
@@ -148,7 +191,15 @@ test "Metal offscreen flush binds a texture, refuses the pre-resize plan and com
         let sh = ui.Window.open(300.0, 160.0, "external lease", .Dark, .Headless {})
         defer sh.close()
         assert sh.is_open()
+        let first = w.step_with(app, mut sh, ui.OutlineText {}, surface_draw)
+        assert sh.has_pending_submit()
+        let _ = sh.flush(w.slab.v.decl.bytes.view_of(), first, false)
+        assert !sh.has_pending_submit() && sh.core.gpu.error is .None
+
         assert sh.upload_external(app.slot, b"\x18\x60\x41\xff", 1, 1, .Rgba8)
+        assert sh.flush_offscreen(w.slab.v.decl.bytes.view_of(), first, false) == 0
+        assert sh.core.gpu.error == .Some(.StaleTexture)
+        w.pending = .Paint
         let kind = w.step_with(app, mut sh, ui.OutlineText {}, surface_draw)
         let _ = sh.flush_offscreen(w.slab.v.decl.bytes.view_of(), kind, false)
         assert sh.core.gpu.error is .None && ui.WindowHost.gpu_fence(sh.host_handle(), 0) == 0

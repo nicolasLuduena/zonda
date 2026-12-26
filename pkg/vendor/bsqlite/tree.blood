@@ -1,3 +1,6 @@
+// Kernel: serial_int maps sign-folded i64 values to SQLite serial types via leading_zeros() and a packed 8-byte lane table.
+// Reference: pkg/bsqlite/tree_tests.blood#ref_serial_int
+// Test: pkg/bsqlite/tree_tests.blood#serial_int and tr_int_width match SQLite integer serial boundaries
 namespace bsqlite;
 
 // The one tree editor's typed coordinates, cursor and mutation entry. A cursor
@@ -48,11 +51,15 @@ priv struct PendingDivider { priv depth: u32, priv slot: CellId, priv span: std.
 priv const LC_SLOTS: u64 = 256
 priv const LC_MASK: u32 = 255
 priv const LC_NO_FREE: u32 = 0xffff_ffff
+priv const LC_HAS_FB: u32 = 0x8000_0000
+priv const LC_FREE_MASK: u32 = 0x7fff_ffff
+priv const LC_FB_LANES: u64 = 16
 priv const RT_MAX_KEYS: u32 = 512
 
 /// Compact 32-byte cached frame slot and optional exact free-byte count
-/// (`LC_NO_FREE` when unknown). Valid while `gen == TreeWork.lc_gen` and the
-/// frame at `slot` still carries `(incarnation, content, page)`.
+/// (`LC_NO_FREE` when unknown; bit 31 `LC_HAS_FB` marks a valid `LC_FB_LANES`-wide
+/// slice in `TreeWork.lc_fb` when `free_bytes != LC_NO_FREE`). Valid while
+/// `gen == TreeWork.lc_gen` and the frame at `slot` still carries `(incarnation, content, page)`.
 @derive(Copy)
 priv struct LeafCache {
     priv page: u32, priv gen: u32, priv slot: u32, priv free_bytes: u32, priv incarnation: u64, priv content: u64,
@@ -95,7 +102,7 @@ priv struct TreeWork {
     priv decode: Decode, priv check: LayoutScratch, priv out: Encoded, priv cell: std.bytes.Bytes,
     priv group: Neighborhood, priv gather: Neighborhood, priv next: Neighborhood, priv path: Vec<Step>,
     priv divider: std.bytes.Bytes, priv pending_replace: Option<PendingDivider>,
-    priv lc_entries: Vec<LeafCache>, priv lc_gen: u32, priv lc_snap: Epoch, priv lc_lease: Epoch,
+    priv lc_entries: Vec<LeafCache>, priv lc_fb: Vec<u16>, priv lc_gen: u32, priv lc_snap: Epoch, priv lc_lease: Epoch,
     priv lc_schema: Epoch, priv lc_levels: u64, priv lc_mutation: Epoch,
     priv rt_root: u32, priv rt_slot: u32, priv rt_gen: u32, priv rt_right: u32,
     priv rt_inc: u64, priv rt_content: u64, priv rt_keys: Vec<i64>, priv rt_kids: Vec<u32>,
@@ -134,7 +141,7 @@ priv fn tree_work() -> TreeWork {
         decode: decode_new(), check: layout_new(), out: encoded_new(), cell: std.bytes.Bytes.new(),
         group: neighborhood_new(), gather: neighborhood_new(), next: neighborhood_new(),
         path: [], divider: std.bytes.Bytes.new(), pending_replace: .None,
-        lc_entries: [], lc_gen: 0, lc_snap: Epoch { raw: 0 }, lc_lease: Epoch { raw: 0 },
+        lc_entries: [], lc_fb: [], lc_gen: 0, lc_snap: Epoch { raw: 0 }, lc_lease: Epoch { raw: 0 },
         lc_schema: Epoch { raw: 0 }, lc_levels: 0, lc_mutation: Epoch { raw: 0 },
         rt_root: 0, rt_slot: 0, rt_gen: 0, rt_right: 0,
         rt_inc: 0, rt_content: 0, rt_keys: [], rt_kids: [],
@@ -198,27 +205,20 @@ priv fn push_be32(mut out: std.bytes.Bytes, v: u32) {
 }
 
 /// The narrowest serial type for an integer, with the constants 8 and 9 for 0 and 1.
-@inline(always)
+@inline(always) @overflow(wrap)
 priv fn serial_int(i: i64) -> u64 {
-    if i == 0 { 8 }
-    else if i == 1 { 9 }
-    else if i >= -128 && i <= 127 { 1 }
-    else if i >= -32768 && i <= 32767 { 2 }
-    else if i >= -8_388_608 && i <= 8_388_607 { 3 }
-    else if i >= -2_147_483_648 && i <= 2_147_483_647 { 4 }
-    else if i >= -140_737_488_355_328 && i <= 140_737_488_355_327 { 5 }
-    else { 6 }
+    let u = i.to_u64()
+    if u <= 1 { return 8 + u }
+    // Fold negatives with bitwise NOT so bit 63 is 0 and leading_zeros() is in 1..=64.
+    // Byte lanes 0..=7 map (lz - 1) / 8 (8..=1 needed bytes) to serial 6,6,5,5,4,3,2,1.
+    let mag = (i ^ (i >> 63)).to_u64()
+    let sh = (mag.leading_zeros() - 1) & 0x38
+    (0x0102_0304_0505_0606u64 >> sh) & 0xff
 }
 
 @inline(always)
 priv fn tr_int_width(t: u64) -> u64 {
-    if t == 1 { 1 }
-    else if t == 2 { 2 }
-    else if t == 3 { 3 }
-    else if t == 4 { 4 }
-    else if t == 5 { 6 }
-    else if t == 6 { 8 }
-    else { 0 }
+    if t <= 6 { serial_width_1b(t.to_u8()) } else { 0 }
 }
 
 @inline

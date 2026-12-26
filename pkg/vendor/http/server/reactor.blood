@@ -431,13 +431,37 @@ pub fn Reactor.open(config: Config, listener: i32, max_conns: u64) -> Reactor ne
     open_reactor_with_poller(config, listener, max_conns, move poll)?
 }
 
+/// Result of probing the active [[std.sys.Poll]] layer before entering `io_uring`.
+priv enum PollProbe {
+    System
+    Custom(std.sys.Poller)
+}
+
+/// Opens one [[std.sys.Poller]] to check whether the active [[std.sys.Poll]] layer is kernel-backed.
+/// Closes a system queue immediately; returns a non-system queue so callers adopt it via
+/// [[open_reactor_with_poller]] without opening a mock queue twice.
+priv fn probe_poll() -> PollProbe needs { std.sys.Poll } fails { std.sys.IoError } {
+    let probe = std.sys.Poll.open()?
+    if probe.is_system() {
+        std.sys.Poll.close(mut probe)?
+        .System
+    } else {
+        .Custom(move probe)
+    }
+}
+
+/// Allocates a process-unique, non-zero reactor id shared by `Poll` and `io_uring` reactors.
+priv fn next_reactor_id() -> u64 {
+    let raw_id = std.sync.next_unique_id()
+    if raw_id == 0u64 { std.sync.next_unique_id() } else { raw_id }
+}
+
 /// Like [[Reactor.open]], adopting an already-opened `poll` queue and closing it if registering
 /// `listener` fails (so probing the active [[std.sys.Poll]] layer never opens a mock queue twice).
 priv fn open_reactor_with_poller(cfg: Config, listener: i32, max_conns: u64, move poll: std.sys.Poller) -> Reactor needs { std.sys.Poll } fails { std.sys.IoError } {
     try { register_listener(mut poll, listener)? }
         catch { err => { std.sys.Poll.close(mut poll) ?? (); fail err } }
-    let raw_id: u64 = std.sync.next_unique_id()
-    let id: u64 = if raw_id == 0u64 { std.sync.next_unique_id() } else { raw_id }
+    let id = next_reactor_id()
     Reactor { cfg, poll, listener, slots: Vec.new(), free: Vec.new(), closed: Vec.new(), timers: TimerWheel.new(), ready: Vec.with_capacity(std.sys.POLL_BATCH), open: 0, max_conns, accept_paused: Option.None, listen_armed: true, failed: 0, rx_pool: Vec.with_capacity(16), tx_spare: std.bytes.Bytes.new(), id }
 }
 
@@ -501,6 +525,40 @@ priv fn disarm_listener(mut r: Reactor) needs { std.sys.Poll } {
     let ok: bool = try { deregister_listener(mut r.poll, r.listener)?; true }
         catch { std.sys.IoError { .. } => false }
     if ok { r.listen_armed = false }
+}
+
+/// Clears the stored listener descriptor before its owner closes it during drain.
+priv fn Reactor.detach_listener(mut r: Reactor) {
+    // Prevent a later deregister retry from targeting a reused descriptor number.
+    r.listen_armed = false
+    r.listener = -1
+}
+
+/// Closes `listener` if still held, consuming the linear `Option<std.os.Fd>` wrapper.
+priv fn drop_owned_listener(move listener: Option<std.os.Fd>) needs { std.sys.Net } {
+    match move listener {
+        .Some(fd) => std.sys.Net.close_quiet(move fd),
+        .None => (),
+    }
+}
+
+/// Closes `listener` in place if still held, leaving `.None` for teardown.
+priv fn close_owned_listener(mut listener: Option<std.os.Fd>) needs { std.sys.Net } {
+    let taken = std.mem.replace(mut listener, .None)
+    drop_owned_listener(move taken)
+}
+
+/// Detaches and closes an owned listener once `r` has disarmed it for drain.
+priv fn close_reactor_listener(
+    mut r: Reactor,
+    mut listener: Option<std.os.Fd>,
+) needs { std.sys.Net } {
+    // Keep the descriptor open while still armed so finish_turn can retry deregistration
+    // instead of stranding a level-triggered watch on a shared OFD or virtual poller.
+    if r.is_draining() && !r.listen_armed && listener is .Some {
+        r.detach_listener()
+        close_owned_listener(mut listener)
+    }
 }
 
 /// Attempts one listener registration with bounded backoff on transient failures.
@@ -685,8 +743,11 @@ pub fn Reactor.wait_capped(mut r: Reactor, now_ms: u64, max_wait_ms: u64) needs 
 }
 
 /// Starts a drain from `now_ms` that is over `drain_ms` later: the listener stops being watched,
-/// each idle keep-alive connection is released at once and each writing one is told to close once
-/// its answers are out. Asking twice keeps the deadline of the first ask.
+/// each idle keep-alive connection (at least one answered request, nothing buffered) is released
+/// at once, and each writing one is told to close once its answers are out. A newly accepted
+/// connection with no answered request stays open up to `drain_ms` (and its own `idle_ms` or TLS
+/// handshake deadline) for its first request, answered with `Connection: close`; `drain_ms == 0`
+/// closes all connections at once. Asking twice keeps the deadline of the first ask.
 pub fn Reactor.begin_drain<T: Transport>(mut r: Reactor, mut t: T, now_ms: u64, drain_ms: u64) needs { std.sys.Poll } {
     provide { NoSocketTransport } { begin_drain_core(mut r, mut t, now_ms, drain_ms) }
 }
@@ -711,14 +772,9 @@ priv fn begin_drain_core<T: Transport>(mut r: Reactor, mut t: T, now_ms: u64, dr
                 let kind: u8 = r.slot_kind[s]
                 let tls_empty: bool = !SocketTransportOps.interest(fd, std.sys.Interest.empty()).contains(.Writable)
                 if kind == KIND_SSE {
-                    let tx_empty: bool = r.slots[s].conn.tx.len() <= r.slots[s].conn.sent && tls_empty
-                    let (is_pull, close_after): (bool, bool) = match get_sse_slot(r, s) {
-                        .Some(ss) => (ss.is_pull, ss.close_after_flush),
-                        .None => (false, false),
-                    }
-                    let keep_for_pull: bool = drain_ms > 0 && is_pull && !close_after
-                    if drain_ms == 0 || (tx_empty && !keep_for_pull) {
-                        let reason: StreamCloseReason = if drain_ms > 0 && close_after { StreamCloseReason.Closed } else { StreamCloseReason.Shutdown }
+                    let queue: StreamQueue = if r.slots[s].conn.tx.len() <= r.slots[s].conn.sent && tls_empty { .Empty } else { .Pending }
+                    let deadline: DrainDeadline = if drain_ms == 0 { .Expired } else { .Active }
+                    if stream_drain_close_reason(get_sse_slot(r, s), queue, deadline) is .Some(reason) {
                         release_with_reason(mut r, mut t, s, reason)
                     }
                 } else if kind == KIND_DETACH {
@@ -748,6 +804,10 @@ pub fn Reactor.id(r: Reactor) -> u64 { r.id }
 /// Whether a drain is under way and has nothing left to serve.
 pub fn Reactor.is_drained(r: Reactor) -> bool { r.phase is ReactorPhase.Draining && r.open == 0 }
 
+/// Whether a server takes another turn on `r`. It stops once its drain has ended or the task scope it runs
+/// in is cancelled; closing `r` then ends the connections still open.
+priv fn keeps_serving(r: Reactor) -> bool { !r.is_drained() && !std.tasks.scope_cancelled() }
+
 /// An owned handle that ends this reactor's wait from another thread, tagged `std.sys.WAKE_TOKEN`.
 pub fn Reactor.waker(mut r: Reactor) -> std.sys.Waker fails { std.sys.IoError } {
     r.poll.waker(std.sys.WAKE_TOKEN)?
@@ -764,10 +824,12 @@ pub fn Reactor.unwatch_signal_fd(mut r: Reactor, fd: std.os.BorrowedFd) needs { 
     std.sys.Poll.deregister_fd(mut r.poll, fd) ?? ()
 }
 
-/// Whether `c` waits for a request with nothing buffered: a keep-alive connection that answered
-/// everything and holds no partial request, so a drain can release it at once.
+/// Whether `c` has answered at least one request and waits in `Reading` with nothing buffered, so
+/// a drain can release it at once. A newly accepted connection with no answered request stays open
+/// up to `drain_ms` (and its own `idle_ms` or TLS handshake deadline) for its first request,
+/// answered with `Connection: close`, while `drain_ms == 0` closes it immediately.
 priv fn is_idle_keepalive(c: Conn) -> bool {
-    c.phase() is Phase.Reading { until_ms: _ } && c.rx.len() == c.at
+    c.req_state.count > 0 && c.phase() is .Reading && c.rx.len() == c.at
 }
 
 /// The one dispatch loop under [[Reactor.dispatch_with]] and
@@ -907,15 +969,11 @@ priv fn finish_turn<T: Transport>(mut r: Reactor, mut t: T, now: Now) needs { st
                 SlotState.Open { fd } => {
                     let kind: u8 = r.slot_kind[s]
                     if kind == KIND_SSE {
-                        let tx_empty: bool = r.slots[s].conn.tx.len() <= r.slots[s].conn.sent
+                        let tx_empty = r.slots[s].conn.tx.len() <= r.slots[s].conn.sent
                             && !SocketTransportOps.interest(fd, std.sys.Interest.empty()).contains(.Writable)
-                        let (is_pull, close_after): (bool, bool) = match get_sse_slot(r, s) {
-                            .Some(ss) => (ss.is_pull, ss.close_after_flush),
-                            .None => (false, false),
-                        }
-                        let keep_for_pull: bool = !expired && is_pull && !close_after
-                        if expired || (tx_empty && !keep_for_pull) {
-                            let reason: StreamCloseReason = if !expired && close_after { StreamCloseReason.Closed } else { StreamCloseReason.Shutdown }
+                        let queue: StreamQueue = if tx_empty { .Empty } else { .Pending }
+                        let deadline: DrainDeadline = if expired { .Expired } else { .Active }
+                        if stream_drain_close_reason(get_sse_slot(r, s), queue, deadline) is .Some(reason) {
                             release_with_reason(mut r, mut t, s, reason)
                         }
                     } else if kind == KIND_DETACH {
@@ -1237,7 +1295,7 @@ priv fn release_with_reason<T: Transport>(mut r: Reactor, mut t: T, slot: u64, r
         r.closed_streams.push(ClosedStream { id, reason })
         if get_sse_slot(r, slot) is .Some(ss) {
             if ss.pause_reads { mark_wipe_rx(mut r.slots[slot].conn) }
-            if reason is StreamCloseReason.Closed && ss.close_after_flush {
+            if reason is .Closed && !(ss.finish is .Open) {
                 clean_sse = true
             }
         }

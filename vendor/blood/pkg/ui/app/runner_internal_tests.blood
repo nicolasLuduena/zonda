@@ -121,6 +121,37 @@ priv fn add_headless(
     seq
 }
 
+priv fn add_window_slot(
+    mut r: ui.app.Runner<TWin, TMsg>,
+    id: TWin,
+    title: str,
+    spec: ui.app.WindowSpec,
+    move sh: ui.Window,
+) -> u64 {
+    let seq = r.next_win_seq
+    r.next_win_seq += 1u64
+    let sz = kind_initial_size(spec.kind)
+    let want_vis = kind_visible(spec.kind)
+    let lw = ui.app.WindowSlot<TWin, TMsg> {
+        id
+        seq
+        sh: move sh
+        session: ui.Session.open_in<TMsg>(seq, 32u64, sz.w, sz.h)
+        spec
+        pending_reveal: false
+        host_vis: if want_vis { .Visible } else { .Hidden }
+        opened_this_turn: true
+    }
+    let i: u64 = 0u64
+    while i < title.len() {
+        lw.title_bytes.push(title.byte(i))
+        i += 1u64
+    }
+    r.live.push(move lw)
+    r.had_any_window = true
+    seq
+}
+
 priv fn push_ev(mut r: ui.app.Runner<TWin, TMsg>, seq: u64, kind: u32, a: i32, t_ns: u64) {
     let idx = r.ev_n
     r.ev_buf.set(idx, ui.engine.HostEvent { kind, mods: 0u32, a, b: 0i32, t_ns })
@@ -262,6 +293,26 @@ test "Runner.send drains FIFO, schedules Cmds.after, and propagates Cmds.quit" {
     }
 }
 
+test "an empty external image lets the first frame reveal the window and the runner wait" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r.close()
+        let sh = ui.Window.open(160.0, 120.0, "unbound", .Dark, .Headless {})
+        if !sh.is_open() { sh.close(); return }
+        let _ = add_window_slot(mut r, .Main, "M", ui.app.WindowSpec.standard(160.0, 120.0), move sh)
+        r.live[0].pending_reveal = true
+        r.live[0].host_vis = .Hidden
+        assert r.begin_step() is .Draw { slot: 0 }
+        let image = ui.ImageId.external(ui.ExternalSlot { raw: 2 })
+        r.live[0].session.scene.draft.image("image", ui.Size { w: 60.0, h: 40.0 }, image)
+        assert r.after_step_draw() is .Done
+        assert r.live[0].sh.core.fb.images.len() == 1
+        assert !r.live[0].sh.has_pending_submit()
+        assert !r.live[0].pending_reveal && r.live[0].host_vis is .Visible
+        assert compute_wait_ms(r) > 0
+    }
+}
+
 test "diff_window_props updates title, theme, sidebar, and deferred reveal tracking" {
     provide { ui.WindowHost } {
         let r = ui.app.Runner.open_headless<TWin, TMsg>()
@@ -371,7 +422,7 @@ test "advance_route enforces ClosePolicy, QuitPolicy, seq routing, FD wakes, and
         r.live[0u64].session.dirty = false; r.live[0u64].session.scene.pending = .Idle; r.live[0u64].session.scene.staged = false
         r.live[1u64].session.dirty = false; r.live[1u64].session.scene.pending = .Idle; r.live[1u64].session.scene.staged = false
         assert compute_wait_ms(r) == ui.app.ACTIVE_WAIT_MS
-        close_live_slot(mut r, 1u64)
+        assert close_live_slot(mut r, 1u64)
         // One idle window left: full single-window idle sleep applies.
         assert compute_wait_ms(r) == ui.app.DEFAULT_IDLE_WAIT_MS
     }
@@ -540,7 +591,7 @@ test "R1 regressions: unwind restoration, reactive resize, wait clock, reveal, d
         r.live[0u64].session.dirty = false; r.live[0u64].session.scene.pending = .Idle
         r.live[1u64].session.dirty = false; r.live[1u64].session.scene.pending = .Idle
         assert compute_wait_ms(r) == 5u64 // not 0 from Main's 9 ms clock!
-        close_live_slot(mut r, 0u64)
+        assert close_live_slot(mut r, 0u64)
         assert r.now_ns() == 9_000_000u64
 
         // 6. Reactive FloatingPanel resize clamps to [ceil(min), 16384] and updates Scene viewport.
@@ -887,7 +938,7 @@ test "abort_turn preserves unread FD wakes, EV_COMMIT, and EV_QUIT without repla
         assert r.ev_n == 3u64 && r.carried_wakes.len() == 1u64
 
         // Close .Aux so its buffered EV_QUIT is skipped.
-        close_live_slot(mut r, 1u64)
+        assert close_live_slot(mut r, 1u64)
         r.reconcile_wakes()
         r.degraded_fd = false
         assert !r.fds[0u64].fired_last
@@ -1069,7 +1120,7 @@ test "abort_turn preserves unread FD wakes, EV_COMMIT, and EV_QUIT without repla
         assert r2.carried_wakes.len() == 1u64 && r2.ev_n == 1u64
 
         // Closing the primary window detaches id3b (watch .None) while .Aux survives at slot 0.
-        close_live_slot(mut r2, 0u64)
+        assert close_live_slot(mut r2, 0u64)
         assert r2.live[0u64].id == .Aux
         r2.reconcile_wakes()
         assert !r2.degraded_fd
@@ -1457,6 +1508,7 @@ test "Runner diff_window_props set_theme and multi-window poll_and_begin_route" 
             let sh_r0 = ui.Window.open(200.0, 120.0, "r0", ui.tokens.Theme.Dark, hmode)
             let sh_r1 = ui.Window.open(200.0, 120.0, "r1", ui.tokens.Theme.Dark, hmode)
             assert sh_r0.is_open() && sh_r1.is_open()
+            assert sh_r0.live_box == 0u64 && sh_r1.live_box == 0u64
             let h_r0 = sh_r0.host_handle()
             let h_r1 = sh_r1.host_handle()
             assert h_r0 != 0u64 && h_r1 != 0u64 && h_r0 != h_r1
@@ -2578,5 +2630,302 @@ test "zero-window Runner.next waits via WindowHost unless headless" {
         if t0 > 0u64 && t1 >= t0 {
             assert t1 - t0 < 500_000_000u64
         }
+    }
+}
+
+test "close_live_slot and Runner.close retain still-open slots on rejected close" {
+    provide { ui.WindowHost } {
+        let spec = ui.app.WindowSpec.standard(100.0, 80.0)
+        let r = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r.close()
+        let seq0 = add_headless(mut r, .Main, "M", spec, false)
+        let _ = add_headless(mut r, .Aux, "A", spec, false)
+        r.live[0u64].session.scene.now_ns = 7_000_000u64
+        r.fds.push(LiveFd { fd: 9i32, host_seq: seq0, watch: .None, fired_last: false })
+        assert close_live_slot(mut r, 0u64)
+        assert r.live.len() == 1u64 && r.live[0u64].id == .Aux
+        assert r.last_now_ns == 7_000_000u64
+        assert r.fds.len() == 1u64 && r.fds[0u64].host_seq == 0u64
+
+        // prune_closed_live_slots removes hostless (closed) slots in place.
+        let _ = add_headless(mut r, .Main, "M", spec, false)
+        prune_closed_live_slots(mut r)
+        assert r.live.is_empty()
+
+        // Runner.close drains a hostless window and closes an empty live pool.
+        let _ = add_headless(mut r, .Main, "M", spec, false)
+        r.close()
+        assert r.live.is_empty() && r.live_pool.box_id() == 0u64
+
+        // Real open handles are retained on a rejected close and prune preserves open-slot order.
+        let r2 = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r2.close()
+        let sh0 = ui.Window.open(120.0, 80.0, "ret-0", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
+        if sh0.is_open() {
+            let spec2 = ui.app.WindowSpec.standard(120.0, 80.0)
+            let seq_a = add_window_slot(mut r2, .Main, "M", spec2, move sh0)
+            let _ = add_headless(mut r2, .Aux, "A", spec2, false)
+            r2.live[0u64].session.scene.now_ns = 9_000_000u64
+            let prev_now = r2.last_now_ns
+            r2.fds.push(LiveFd { fd: 11i32, host_seq: seq_a, watch: .None, fired_last: false })
+            assert !finish_closed_live_slot(mut r2, 0u64)
+            assert r2.live.len() == 2u64 && r2.live[0u64].id == .Main && r2.live[0u64].sh.is_open()
+            assert r2.fds[0u64].host_seq == seq_a && r2.last_now_ns == prev_now
+
+            let sh1 = ui.Window.open(120.0, 80.0, "ret-1", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
+            let sh1_opened = sh1.is_open()
+            if sh1_opened {
+                let _ = add_window_slot(mut r2, .Third, "T", spec2, move sh1)
+                let _ = r2.live[0u64].session.scene.step_with(TThemeApp {}, mut r2.live[0u64].sh, ui.OutlineText {}, theme_app_draw)
+                let _ = r2.live[2u64].session.scene.step_with(TThemeApp {}, mut r2.live[2u64].sh, ui.OutlineText {}, theme_app_draw)
+                r2.set_idle_wait_ms(0u64)
+                assert r2.poll_and_begin_route() is .Done
+                assert r2.live_pool.box_id() != 0u64
+                prune_closed_live_slots(mut r2)
+                assert r2.live.len() == 2u64 && r2.live[0u64].id == .Main && r2.live[1u64].id == .Third
+                assert r2.live_pool.box_id() != 0u64
+                // Poll syncs open session clocks to the host clock; isolate the close-time retention check.
+                r2.live[0u64].session.scene.now_ns = 9_000_000u64
+                r2.live[1u64].session.scene.now_ns = 9_000_000u64
+                r2.last_now_ns = 0u64
+                assert close_live_slot(mut r2, 0u64)
+                assert r2.live.len() == 1u64 && r2.live[0u64].id == .Third && r2.live[0u64].sh.is_open()
+                assert r2.live_pool.box_id() != 0u64
+                assert close_live_slot(mut r2, 0u64)
+                assert r2.live.is_empty() && r2.live_pool.box_id() == 0u64
+            } else {
+                sh1.close()
+                assert close_live_slot(mut r2, 0u64)
+                assert !r2.live.is_empty() || !sh1_opened
+            }
+            assert r2.last_now_ns == 9_000_000u64
+            assert r2.fds[0u64].host_seq == 0u64
+            r2.close()
+            assert r2.live.is_empty() && r2.live_pool.box_id() == 0u64
+        } else {
+            sh0.close()
+        }
+    }
+}
+
+test "Shell on_close and on_change survive on_quit, every, at, fd, and frame" {
+    provide { ui.WindowHost } {
+        // Declare pass: app-wide declarations between window and on_close/on_change keep both attached.
+        let r = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r.close()
+        let _ = add_headless(mut r, .Main, "M", ui.app.WindowSpec.standard(100.0, 80.0), false)
+        r.sh.clear()
+        r.sh.window(.Main, "M", 100.0, 80.0)
+        r.sh.on_quit(.QuitReq)
+        r.sh.every("t", std.time.millis(100), .QuitReq)
+        r.sh.at("a", 5_000_000u64, .QuitReq)
+        r.sh.fd(42i32, TMsg.Fd { fd: 42i32 })
+        r.sh.frame()
+        r.sh.on_close(.CloseA)
+        r.sh.on_change { w => TMsg.Info { info: w } }
+        assert r.sh.items.len() == 1u64
+        let .Some(close_idx) = r.sh.items[0u64].close_msg else { assert false; return }
+        assert r.sh.msgs[close_idx] == .CloseA
+        assert r.sh.items[0u64].has_change
+        let .Some(quit_idx) = r.sh.quit_msg else { assert false; return }
+        assert r.sh.msgs[quit_idx] == .QuitReq
+        assert r.sh.everies.len() == 1u64 && r.sh.everies[0u64].interval_ns == 100_000_000u64
+        assert r.sh.ats.len() == 1u64 && r.sh.ats[0u64].deadline_ns == 5_000_000u64
+        assert r.sh.fd_len() == 1u64
+        assert r.sh.wakeup() is .Now
+
+        // Full Runner reconcile + EV_QUIT delivers the preserved on_close and keeps .Main open.
+        r.reconcile_windows()
+        assert r.sh.wakeup() is .Now
+        let seq = r.live[0u64].seq
+        push_ev(mut r, seq, ui.engine.EV_QUIT, 0i32, 1_000_000u64)
+        let p = advance_route(mut r)
+        assert p is .On { slot: .Some(0u64), msg: .CloseA }
+        assert r.is_open(.Main)
+        r.abort_turn()
+
+        // Probe pass: the same interleaved app-wide declarations preserve probe_win for on_change.
+        let info = ui.WindowInfo { w: 100.0, h: 80.0, scale: 1.0, focused: true }
+        r.sh.begin_change_probe(.Main, info)
+        r.sh.window(.Main, "M", 100.0, 80.0)
+        r.sh.on_quit(.QuitReq)
+        r.sh.every("t", std.time.millis(100), .QuitReq)
+        r.sh.at("a", 5_000_000u64, .QuitReq)
+        r.sh.fd(42i32, TMsg.Fd { fd: 42i32 })
+        r.sh.frame()
+        r.sh.on_close(.CloseA)
+        r.sh.on_change { w => TMsg.Info { info: w } }
+        let probe = r.sh.finish_probe()
+        let .Some(probe_msg) = probe else { assert false; return }
+        let .Info { info: probe_info } = probe_msg else { assert false; return }
+        assert probe_info == info
+
+        // An unrelated probe for .Aux is not answered by on_change attached to .Main.
+        r.sh.begin_change_probe(.Aux, info)
+        r.sh.window(.Main, "M", 100.0, 80.0)
+        r.sh.on_quit(.QuitReq)
+        r.sh.every("t", std.time.millis(100), .QuitReq)
+        r.sh.at("a", 5_000_000u64, .QuitReq)
+        r.sh.fd(42i32, TMsg.Fd { fd: 42i32 })
+        r.sh.frame()
+        r.sh.on_close(.CloseA)
+        r.sh.on_change { w => TMsg.Info { info: w } }
+        let unrelated = r.sh.finish_probe()
+        assert unrelated is .None
+    }
+}
+
+test "Shell second window switches on_close and on_change target across app-wide declarations" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r.close()
+        r.sh.clear()
+        r.sh.window(.Main, "M", 100.0, 80.0)
+        r.sh.on_quit(.QuitReq)
+        r.sh.on_close(.CloseA)
+        r.sh.on_change { _ => .CloseA }
+        r.sh.window(.Aux, "A", 100.0, 80.0)
+        r.sh.every("t", std.time.millis(100), .QuitReq)
+        r.sh.on_close(.B)
+        r.sh.on_change { _ => .B }
+        assert r.sh.items.len() == 2u64
+        assert r.sh.items[0u64].id == .Main && r.sh.items[1u64].id == .Aux
+        let .Some(main_close) = r.sh.items[0u64].close_msg else { assert false; return }
+        let .Some(aux_close) = r.sh.items[1u64].close_msg else { assert false; return }
+        assert r.sh.msgs[main_close] == .CloseA
+        assert r.sh.msgs[aux_close] == .B
+        assert r.sh.items[0u64].has_change && r.sh.items[1u64].has_change
+        assert r.sh.everies.len() == 1u64
+
+        // Probe for .Main is answered by the first on_change before .Aux becomes the target.
+        let info = ui.WindowInfo { w: 100.0, h: 80.0, scale: 1.0, focused: true }
+        r.sh.begin_change_probe(.Main, info)
+        r.sh.window(.Main, "M", 100.0, 80.0)
+        r.sh.on_quit(.QuitReq)
+        r.sh.on_close(.CloseA)
+        r.sh.on_change { _ => .CloseA }
+        r.sh.window(.Aux, "A", 100.0, 80.0)
+        r.sh.every("t", std.time.millis(100), .QuitReq)
+        r.sh.on_close(.B)
+        r.sh.on_change { _ => .B }
+        let main_probe = r.sh.finish_probe()
+        let .Some(main_msg) = main_probe else { assert false; return }
+        assert main_msg == .CloseA
+
+        // Probe for .Aux is answered by the last on_change after the second window declaration.
+        r.sh.begin_change_probe(.Aux, info)
+        r.sh.window(.Main, "M", 100.0, 80.0)
+        r.sh.on_quit(.QuitReq)
+        r.sh.on_close(.CloseA)
+        r.sh.on_change { _ => .CloseA }
+        r.sh.window(.Aux, "A", 100.0, 80.0)
+        r.sh.every("t", std.time.millis(100), .QuitReq)
+        r.sh.on_close(.B)
+        r.sh.on_change { _ => .B }
+        let aux_probe = r.sh.finish_probe()
+        let .Some(aux_msg) = aux_probe else { assert false; return }
+        assert aux_msg == .B
+    }
+}
+
+test "Shell on_close and on_change are ignored before window and across clear" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r.close()
+        r.sh.clear()
+        r.sh.on_quit(.QuitReq)
+        r.sh.on_close(.CloseA)
+        r.sh.on_change { _ => .CloseA }
+        let .Some(quit_idx) = r.sh.quit_msg else { assert false; return }
+        assert r.sh.msgs[quit_idx] == .QuitReq
+        r.sh.window(.Main, "M", 100.0, 80.0)
+        assert r.sh.items.len() == 1u64
+        assert r.sh.items[0u64].close_msg is .None
+        assert !r.sh.items[0u64].has_change
+
+        // An active probe is not answered by on_change declared before any window in the turn.
+        let info = ui.WindowInfo { w: 100.0, h: 80.0, scale: 1.0, focused: true }
+        r.sh.begin_change_probe(.Main, info)
+        r.sh.on_change { w => TMsg.Info { info: w } }
+        r.sh.on_quit(.QuitReq)
+        r.sh.window(.Main, "M", 100.0, 80.0)
+        let early = r.sh.finish_probe()
+        assert early is .None
+
+        // clear() drops the previous window target so later on_close/on_change attach to nothing.
+        r.sh.window(.Main, "M", 100.0, 80.0)
+        r.sh.on_close(.CloseA)
+        r.sh.on_change { _ => .CloseA }
+        r.sh.clear()
+        r.sh.on_close(.B)
+        r.sh.on_change { _ => .B }
+        r.sh.on_quit(.QuitReq)
+        r.sh.window(.Aux, "A", 100.0, 80.0)
+        assert r.sh.items.len() == 1u64 && r.sh.items[0u64].id == .Aux
+        assert r.sh.items[0u64].close_msg is .None
+        assert !r.sh.items[0u64].has_change
+    }
+}
+
+test "Runner clears applied_origin on rejection, height change, or removal so subsequent turns retry" {
+    let p_a = ui.app.Point.new(120.0, 240.0)
+    let p_b = ui.app.Point.new(930.0, -332.0)
+
+    // Windowless Window.headless slot (host_handle == 0): set_panel_origin always returns false.
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r.close()
+        let spec_a = ui.app.WindowSpec {
+            kind: .FloatingPanel {
+                size: ui.app.Size.new(300.0, 200.0)
+                origin: .Some(p_a)
+                visible: true
+            }
+        }
+        let spec_b = ui.app.WindowSpec {
+            kind: .FloatingPanel {
+                size: ui.app.Size.new(300.0, 200.0)
+                origin: .Some(p_b)
+                visible: true
+            }
+        }
+        let _ = add_headless(mut r, .Main, "Panel", spec_b, false)
+        let tb = std.bytes.of_str("Panel")
+
+        apply_panel_origin(mut r.live[0u64], p_b)
+        assert r.live[0u64].applied_origin is .None
+
+        // Unchanged origin short-circuits without calling set_panel_origin.
+        r.live[0u64].applied_origin = .Some(p_a)
+        diff_window_props(mut r.live[0u64], tb.view_of(), spec_a, true, false)
+        assert r.live[0u64].applied_origin == .Some(p_a)
+
+        // Rejected move to p_b clears applied_origin so requesting p_a again retries instead of skipping.
+        diff_window_props(mut r.live[0u64], tb.view_of(), spec_b, true, false)
+        assert r.live[0u64].applied_origin is .None
+        diff_window_props(mut r.live[0u64], tb.view_of(), spec_a, true, false)
+        assert r.live[0u64].applied_origin is .None
+
+        r.live[0u64].applied_origin = .Some(p_a)
+        let spec_tall = ui.app.WindowSpec {
+            kind: .FloatingPanel {
+                size: ui.app.Size.new(300.0, 260.0)
+                origin: .Some(p_a)
+                visible: true
+            }
+        }
+        diff_window_props(mut r.live[0u64], tb.view_of(), spec_tall, true, false)
+        assert r.live[0u64].applied_origin is .None
+
+        r.live[0u64].applied_origin = .Some(p_a)
+        let spec_none = ui.app.WindowSpec {
+            kind: .FloatingPanel {
+                size: ui.app.Size.new(300.0, 260.0)
+                origin: .None
+                visible: true
+            }
+        }
+        diff_window_props(mut r.live[0u64], tb.view_of(), spec_none, true, false)
+        assert r.live[0u64].applied_origin is .None
     }
 }

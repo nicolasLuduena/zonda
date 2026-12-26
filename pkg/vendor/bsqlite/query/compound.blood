@@ -245,10 +245,10 @@ priv fn match_compound_order(q: Query, schema: Schema, t: TableRef, wrapped_valu
                 }
             }
         } else if trig_qual && !wrapped_values {
-            if q.outer is .Some(o) && outer_col_slot(o, name) is .Some(want_slot) {
+            if outer_trigger_col_slot(q, key.qualifier, name) is .Some(want_slot) {
                 for k in 0..q.cols.len() {
                     let pn: ExprNode = q.exprs[q.cols[k].expr.raw]
-                    if pn.from_outer && pn.outer_col == want_slot {
+                    if pn.from_outer && pn.outer_col != NO_TRIGGER_OUTER_COL && pn.outer_col == want_slot {
                         matched = .Some(k.to_u32())
                         break
                     }
@@ -259,7 +259,7 @@ priv fn match_compound_order(q: Query, schema: Schema, t: TableRef, wrapped_valu
                         let n: u64 = if vr.len() < q.cols.len() { vr.len() } else { q.cols.len() }
                         for k in 0..n {
                             let pn: ExprNode = q.exprs[vr[k].raw]
-                            if pn.from_outer && pn.outer_col == want_slot {
+                            if pn.from_outer && pn.outer_col != NO_TRIGGER_OUTER_COL && pn.outer_col == want_slot {
                                 matched = .Some(k.to_u32())
                                 break
                             }
@@ -327,9 +327,11 @@ priv fn compound_source(mut p: Pager, mut q: Query, schema: Schema, mut env: Sco
     let keys: Vec<CompoundOrderKey> = if q.order.len() > 0 { compound_order_keys(q) } else { [] }
     let pending: u64 = keys.len()
     let saved_desc: bool = env.describe_only
+    let saved_orefs: u64 = env.outer_refs.len()
     let saved_nvm: bool = env.no_values_merge
     defer {
         env.describe_only = saved_desc
+        if !saved_desc { truncate_outer_refs(mut env, saved_orefs) }
         env.no_values_merge = saved_nvm
     }
     let unordered: bool = q.order.len() == 0 || (exists_only && q.offset == 0 && q.limit == .Some(1) && !compound_wraps_order(q))
@@ -371,17 +373,17 @@ priv fn compound_source(mut p: Pager, mut q: Query, schema: Schema, mut env: Sco
         let arm = q.arms[ai]
         if arm.after_with { env.no_values_merge = true }
         let child: Query = child_query(mut env, arm.sql, arm.base)?
+        if q.derived && ai == 0 { child.derived = true }
         let outer_charge: u64 = 0
         defer { env.retained -= outer_charge }
-        let copied: Option<(OuterScope, u64)> = if q.outer is .Some {
-            charge_clone_outer(mut env.retained, q.outer, depth)?
+        let (co, ce, ob) = if q.outer is .Some {
+            charge_clone_outer_pair(mut env.retained, q.outer, q.outer_extra.view_of(), depth)?
         } else {
-            charge_clone_outer(mut env.retained, env.outer, depth)?
+            charge_clone_outer_pair(mut env.retained, env.outer, env.outer_extra.view_of(), depth)?
         }
-        if copied is .Some((oc, ob)) {
-            child.outer = .Some(move oc)
-            outer_charge = ob
-        }
+        child.outer = move co
+        child.outer_extra = move ce
+        outer_charge = ob
         let arm_exists: bool = exists_only && (all_ua || short_one) && (q.offset == 0 || !child.distinct)
         let arm_desc: bool = env.describe_only
         let seen_total: u64 = result.rows.len() + result.skipped
@@ -408,11 +410,28 @@ priv fn compound_source(mut p: Pager, mut q: Query, schema: Schema, mut env: Sco
             rows.order_wrapped_values = ai > 0 && child.value_rows.len() > 1
         }
         let sink = Output.memory()
-        let arm_out = run_query(mut p, mut child, schema, mut env, Run { destination: .Typed, depth, exists_only: arm_exists }, mut rows, mut sink)?
+        let arm_out = if q.outer is .Some {
+            let qo = std.mem.replace(mut q.outer, .None)
+            let qoe = std.mem.replace(mut q.outer_extra, [])
+            let saved_o = std.mem.replace(mut env.outer, move qo)
+            let saved_oe = std.mem.replace(mut env.outer_extra, move qoe)
+            let arm_res = try { run_query(mut p, mut child, schema, mut env, Run { destination: .Typed, depth, exists_only: arm_exists }, mut rows, mut sink)? }
+            q.outer = std.mem.replace(mut env.outer, move saved_o)
+            q.outer_extra = std.mem.replace(mut env.outer_extra, move saved_oe)
+            match arm_res { .Ok(ao) => ao, .Err(ae) => fail ae }
+        } else {
+            run_query(mut p, mut child, schema, mut env, Run { destination: .Typed, depth, exists_only: arm_exists }, mut rows, mut sink)?
+        }
         child.outer = .None
+        child.outer_extra = []
         env.retained -= outer_charge
         outer_charge = 0
-        if arm_out.used_outer { q.uses_outer = true }
+        if !saved_desc { truncate_outer_refs(mut env, saved_orefs) }
+        if arm_out.used_outer {
+            q.uses_outer = true
+            if child.min_non_trig_depth < q.min_non_trig_depth { q.min_non_trig_depth = child.min_non_trig_depth }
+            if child.min_outer_depth < q.min_outer_depth { q.min_outer_depth = child.min_outer_depth }
+        }
         if pending > 0 {
             keys = std.mem.replace(mut rows.order_keys, [])
             pending = 0

@@ -59,6 +59,9 @@ pub struct SseDelivery {
 
 /// Shareable pub/sub fan-out registry for live SSE connections managed by a single [[Reactor]].
 pub shareable service SseHub default SseHub.None {
+    /// Whether an active hub is wired (`false` for [[SseHub.None]], letting server loops skip
+    /// attaching a reactor wake descriptor when no hub can publish).
+    fn is_active() -> bool { true }
     /// Subscribes `conn` to `topic` (idempotent if already subscribed). Returns `true` when
     /// subscribed or already subscribed, and `false` if rejected by the hub's topic limits
     /// (or under [[SseHub.None]]).
@@ -68,23 +71,38 @@ pub shareable service SseHub default SseHub.None {
     /// Removes `conn` from every topic and drops its pending queued deliveries.
     fn unsubscribe_all(conn: ConnId);
     /// Queues `frame` for every connection currently subscribed to `topic` (returning how many
-    /// subscribers accepted the frame without exceeding their pending cap).
+    /// subscribers accepted the frame without exceeding their pending cap). When at least one
+    /// frame is accepted (`> 0`), signals the owning reactor's attached [[OffloadWake]]; callers
+    /// must not hold a tracked mutex when a wake handle is attached (matching [[OffloadWake.signal]]).
     fn publish(topic: str, frame: SseFrame) -> u64;
     /// Queues `frame` directly for `conn`, returning `false` if `conn`'s pending queue is full.
+    /// When `frame` is accepted (`true`), signals the owning reactor's attached [[OffloadWake]];
+    /// callers must not hold a tracked mutex when a wake handle is attached (matching
+    /// [[OffloadWake.signal]]).
     fn push_to(conn: ConnId, frame: SseFrame) -> bool;
     /// Drains all currently queued deliveries in FIFO order.
     fn drain_pending() -> Vec<SseDelivery>;
     /// Returns the number of connections currently subscribed to `topic`.
     fn subscriber_count(topic: str) -> u64;
-    /// Claims exclusive consumer ownership of this hub for non-zero `reactor_id`. Returns `true`
-    /// if unclaimed or already owned by `reactor_id`, and `false` if another reactor owns it.
-    fn claim_reactor(_reactor_id: u64) -> bool { true }
-    /// Releases consumer ownership previously claimed by `reactor_id` (no-op if not owner).
+    /// Claims exclusive consumer ownership of this hub for non-zero `reactor_id` with its
+    /// [[OffloadWake]] handle. Returns `true` if unclaimed or already owned by `reactor_id`, and
+    /// `false` if `reactor_id` is `0` or another reactor owns it (always releasing `wake` on
+    /// rejection; [[SseHub.None]] and the default implementation release `wake` and return `true`).
+    /// Re-claiming as the current owner with [[OffloadWake.none]] keeps any already attached wake
+    /// handle; passing a non-empty handle installs or replaces it (releasing any previous one) and
+    /// signals it when live deliveries are already queued. Call without holding a tracked mutex.
+    fn claim_reactor(_reactor_id: u64, move wake: OffloadWake) -> bool {
+        wake.release()
+        true
+    }
+    /// Releases consumer ownership previously claimed by `reactor_id` and any attached
+    /// [[OffloadWake]] handle (no-op if not owner). Call without holding a tracked mutex.
     fn release_reactor(_reactor_id: u64) {}
 }
 
 /// Default no-op [[SseHub]] layer: ignores subscriptions/publishes and returns no deliveries.
 pub layer http.SseHub.None: SseHub {
+    @inline fn is_active() -> bool { false }
     @inline fn subscribe(_conn: ConnId, _topic: str) -> bool { false }
     @inline fn unsubscribe(_conn: ConnId, _topic: str) {}
     @inline fn unsubscribe_all(_conn: ConnId) {}
@@ -92,7 +110,6 @@ pub layer http.SseHub.None: SseHub {
     @inline fn push_to(_conn: ConnId, _frame: SseFrame) -> bool { false }
     @inline fn drain_pending() -> Vec<SseDelivery> { [] }
     @inline fn subscriber_count(_topic: str) -> u64 { 0u64 }
-    @inline fn claim_reactor(_reactor_id: u64) -> bool { true }
     @inline fn release_reactor(_reactor_id: u64) {}
 }
 
@@ -104,6 +121,7 @@ priv struct TopicSubs {
 
 priv struct SseHubState {
     priv owner_reactor: u64,
+    priv wake: OffloadWake,
     priv max_pending: u64,
     priv max_topics: u64,
     priv max_topics_per_conn: u64,
@@ -124,6 +142,7 @@ priv fn sse_hub_state_new(move topics: std.SecureMap<str, TopicSubs>, config: Ss
     let max_topics_per_conn: u64 = if config.max_topics_per_conn == 0u64 { DEFAULT_SSE_HUB_MAX_TOPICS_PER_CONN } else { config.max_topics_per_conn }
     SseHubState {
         owner_reactor: 0u64,
+        wake: OffloadWake.none(),
         max_pending,
         max_topics,
         max_topics_per_conn,
@@ -136,6 +155,16 @@ priv fn sse_hub_state_new(move topics: std.SecureMap<str, TopicSubs>, config: Ss
         dead_pending: 0u64,
         next_seq: 0u64,
     }
+}
+
+priv fn sse_hub_signal_and_release(move wake: OffloadWake) {
+    wake.signal()
+    wake.release()
+}
+
+priv fn sse_hub_close(move state: std.sync.Mutex<SseHubState>) {
+    let SseHubState { wake, .. } = std.sync.Mutex.into_inner<SseHubState>(move state)
+    wake.release()
 }
 
 priv fn sse_hub_enqueue(mut st: SseHubState, conn: ConnId, frame: SseFrame) -> bool {
@@ -313,28 +342,41 @@ priv fn sse_hub_unsubscribe_all(state: std.sync.Mutex<SseHubState>, conn: ConnId
 }
 
 priv fn sse_hub_publish(state: std.sync.Mutex<SseHubState>, topic: str, frame: SseFrame) -> u64 {
-    std.sync.Mutex.with<SseHubState, u64>(state, |mut st: SseHubState| -> u64 {
-        let ti: u64 = st.topics.index_of_str_opt(topic) ?? return 0u64
-        let live: u64 = st.topics.values_view()[ti].index.len()
-        let total: u64 = st.topics.values_view()[ti].conns.len()
-        // sse_hub_enqueue does not touch st.topics, so ti and total stay valid across iterations.
-        let sent: u64 = 0u64
-        for i in 0u64..total {
-            if live == total || st.topics.values_view()[ti].alive[i] != 0u8 {
-                let c: ConnId = st.topics.values_view()[ti].conns[i]
-                if sse_hub_enqueue(mut st, c, frame) {
-                    sent += 1u64
-                }
+    let (sent, wake) =
+        std.sync.Mutex.with<SseHubState, (u64, OffloadWake)>(state, { mut st: SseHubState =>
+            match st.topics.index_of_str_opt(topic) {
+                .None => (0, OffloadWake.none()),
+                .Some(ti) => {
+                    let live = st.topics.values_view()[ti].index.len()
+                    let total = st.topics.values_view()[ti].conns.len()
+                    // sse_hub_enqueue does not touch st.topics, so ti and total stay valid across iterations.
+                    let sent: u64 = 0
+                    for i in 0..total {
+                        if live == total || st.topics.values_view()[ti].alive[i] != 0 {
+                            let c = st.topics.values_view()[ti].conns[i]
+                            if sse_hub_enqueue(mut st, c, frame) {
+                                sent += 1
+                            }
+                        }
+                    }
+                    let notify = if sent > 0 { st.wake.share() } else { OffloadWake.none() }
+                    (sent, move notify)
+                },
             }
-        }
-        sent
-    })
+        })
+    sse_hub_signal_and_release(move wake)
+    sent
 }
 
 priv fn sse_hub_push_to(state: std.sync.Mutex<SseHubState>, conn: ConnId, frame: SseFrame) -> bool {
-    std.sync.Mutex.with<SseHubState, bool>(state, |mut st: SseHubState| -> bool {
-        sse_hub_enqueue(mut st, conn, frame)
-    })
+    let (ok, wake) =
+        std.sync.Mutex.with<SseHubState, (bool, OffloadWake)>(state, { mut st: SseHubState =>
+            let ok = sse_hub_enqueue(mut st, conn, frame)
+            let notify = if ok { st.wake.share() } else { OffloadWake.none() }
+            (ok, move notify)
+        })
+    sse_hub_signal_and_release(move wake)
+    ok
 }
 
 priv fn sse_hub_drain_pending(state: std.sync.Mutex<SseHubState>) -> Vec<SseDelivery> {
@@ -358,26 +400,47 @@ priv fn sse_hub_subscriber_count(state: std.sync.Mutex<SseHubState>, topic: str)
     })
 }
 
-priv fn sse_hub_claim_reactor(state: std.sync.Mutex<SseHubState>, reactor_id: u64) -> bool {
-    if reactor_id == 0u64 {
+priv fn sse_hub_claim_reactor(state: std.sync.Mutex<SseHubState>, reactor_id: u64, move wake: OffloadWake) -> bool {
+    if reactor_id == 0 {
+        wake.release()
         return false
     }
-    std.sync.Mutex.with<SseHubState, bool>(state, |mut st: SseHubState| -> bool {
-        if st.owner_reactor == 0u64 || st.owner_reactor == reactor_id {
-            st.owner_reactor = reactor_id
-            true
-        } else {
-            false
-        }
-    })
+    let incoming = move wake
+    let (ok, prev, notify) =
+        std.sync.Mutex.with<SseHubState, (bool, OffloadWake, OffloadWake)>(state, { mut st: SseHubState =>
+            if st.owner_reactor != 0 && st.owner_reactor != reactor_id {
+                (false, OffloadWake.none(), OffloadWake.none())
+            } else {
+                st.owner_reactor = reactor_id
+                if incoming is .None {
+                    (true, OffloadWake.none(), OffloadWake.none())
+                } else {
+                    let next = std.mem.replace<OffloadWake>(mut incoming, OffloadWake.none())
+                    let notify =
+                        if st.pending.len() > st.dead_pending { next.share() } else { OffloadWake.none() }
+                    let prev = std.mem.replace<OffloadWake>(mut st.wake, move next)
+                    (true, move prev, move notify)
+                }
+            }
+        })
+    // Release and signal wake handles strictly outside the mutex (lockdep invariant).
+    incoming.release()
+    prev.release()
+    sse_hub_signal_and_release(move notify)
+    ok
 }
 
 priv fn sse_hub_release_reactor(state: std.sync.Mutex<SseHubState>, reactor_id: u64) {
-    std.sync.Mutex.with<SseHubState, ()>(state, |mut st: SseHubState| {
-        if st.owner_reactor == reactor_id {
-            st.owner_reactor = 0u64
-        }
-    })
+    let prev =
+        std.sync.Mutex.with<SseHubState, OffloadWake>(state, { mut st: SseHubState =>
+            if reactor_id != 0 && st.owner_reactor == reactor_id {
+                st.owner_reactor = 0
+                std.mem.replace<OffloadWake>(mut st.wake, OffloadWake.none())
+            } else {
+                OffloadWake.none()
+            }
+        })
+    prev.release()
 }
 
 /// Bounded, HashDoS-resistant in-memory [[SseHub]] backed by a single mutex, a `std.SecureMap`
@@ -396,6 +459,7 @@ priv fn sse_hub_release_reactor(state: std.sync.Mutex<SseHubState>, reactor_id: 
 /// [[SseHub.MemoryWithKey]] with an explicit `std.crypto.SipKey`.
 pub layer http.SseHub.Memory(config: SseHubConfig): SseHub needs { std.sys.Random } fails { std.sys.IoError } {
     let state: std.sync.Mutex<SseHubState> = sse_hub_mutex_random(config)?
+    defer sse_hub_close(move state)
 
     fn subscribe(conn: ConnId, topic: str) -> bool { sse_hub_subscribe(state, conn, topic) }
     fn unsubscribe(conn: ConnId, topic: str) { sse_hub_unsubscribe(state, conn, topic) }
@@ -404,7 +468,7 @@ pub layer http.SseHub.Memory(config: SseHubConfig): SseHub needs { std.sys.Rando
     fn push_to(conn: ConnId, frame: SseFrame) -> bool { sse_hub_push_to(state, conn, frame) }
     fn drain_pending() -> Vec<SseDelivery> { sse_hub_drain_pending(state) }
     fn subscriber_count(topic: str) -> u64 { sse_hub_subscriber_count(state, topic) }
-    fn claim_reactor(reactor_id: u64) -> bool { sse_hub_claim_reactor(state, reactor_id) }
+    fn claim_reactor(reactor_id: u64, move wake: OffloadWake) -> bool { sse_hub_claim_reactor(state, reactor_id, move wake) }
     fn release_reactor(reactor_id: u64) { sse_hub_release_reactor(state, reactor_id) }
 }
 
@@ -413,6 +477,7 @@ pub layer http.SseHub.Memory(config: SseHubConfig): SseHub needs { std.sys.Rando
 /// tests or callers that manage their own key).
 pub layer http.SseHub.MemoryWithKey(key: std.crypto.SipKey, config: SseHubConfig): SseHub {
     let state: std.sync.Mutex<SseHubState> = sse_hub_mutex_with_key(key, config)
+    defer sse_hub_close(move state)
 
     fn subscribe(conn: ConnId, topic: str) -> bool { sse_hub_subscribe(state, conn, topic) }
     fn unsubscribe(conn: ConnId, topic: str) { sse_hub_unsubscribe(state, conn, topic) }
@@ -421,15 +486,16 @@ pub layer http.SseHub.MemoryWithKey(key: std.crypto.SipKey, config: SseHubConfig
     fn push_to(conn: ConnId, frame: SseFrame) -> bool { sse_hub_push_to(state, conn, frame) }
     fn drain_pending() -> Vec<SseDelivery> { sse_hub_drain_pending(state) }
     fn subscriber_count(topic: str) -> u64 { sse_hub_subscriber_count(state, topic) }
-    fn claim_reactor(reactor_id: u64) -> bool { sse_hub_claim_reactor(state, reactor_id) }
+    fn claim_reactor(reactor_id: u64, move wake: OffloadWake) -> bool { sse_hub_claim_reactor(state, reactor_id, move wake) }
     fn release_reactor(reactor_id: u64) { sse_hub_release_reactor(state, reactor_id) }
 }
 /// Drains all pending frames from [[SseHub]] into `r` through `t`, deduplicating and unsubscribing
 /// any connection whose push reports `Stale`, `Closed`, or `Overflow`. Retains the single-reactor
 /// claim on `r.id()` until the caller calls `SseHub.release_reactor(r.id())`; no-op if another
-/// reactor owns the hub (`!SseHub.claim_reactor(r.id())`).
+/// reactor owns the hub (`!SseHub.claim_reactor(r.id(), OffloadWake.none())`). Passing
+/// [[OffloadWake.none]] preserves any wake handle already attached for `r.id()`.
 pub fn flush_sse_hub<T: Transport>(mut r: Reactor, mut t: T, now_ms: u64) needs { SseHub, std.sys.Poll } {
-    if !SseHub.claim_reactor(r.id) {
+    if !SseHub.claim_reactor(r.id, OffloadWake.none()) {
         return
     }
     let deliveries: Vec<SseDelivery> = SseHub.drain_pending()
@@ -451,11 +517,12 @@ pub fn flush_sse_hub<T: Transport>(mut r: Reactor, mut t: T, now_ms: u64) needs 
     }
 }
 
-priv fn flush_sse_hub_core<T: Transport>(mut r: Reactor, mut t: T, now_ms: u64) needs { SseHub, std.sys.Poll, SocketTransportOps } {
-    if !SseHub.claim_reactor(r.id) {
+priv fn flush_sse_hub_with(reactor_id: u64, push: (ConnId, [u8]) -> SsePush) needs { SseHub } {
+    if !SseHub.claim_reactor(reactor_id, OffloadWake.none()) {
         return
     }
     let deliveries: Vec<SseDelivery> = SseHub.drain_pending()
+    if deliveries.is_empty() { return }
     let evicted: Set<u64> = Set.new()
     let buf: std.bytes.Bytes = std.bytes.Bytes.new()
     for d in move deliveries {
@@ -466,14 +533,21 @@ priv fn flush_sse_hub_core<T: Transport>(mut r: Reactor, mut t: T, now_ms: u64) 
         }
         buf.clear()
         http.sse_event(mut buf, frame.event, frame.id, frame.data)
-        match push_sse_raw_core(mut r, mut t, conn, buf.view_of(), now_ms) {
-            SsePush.Sent | SsePush.Queued => (),
-            SsePush.Stale | SsePush.Closed | SsePush.Overflow => {
+        match push(conn, buf.view_of()) {
+            .Sent | .Queued => ()
+            .Stale | .Closed | .Overflow => {
                 if evicted.insert(key) {
                     SseHub.unsubscribe_all(conn)
                 }
-            },
+            }
         }
+    }
+}
+
+priv fn flush_sse_hub_core<T: Transport>(mut r: Reactor, mut t: T, now_ms: u64) needs { SseHub, std.sys.Poll, SocketTransportOps } {
+    let rid = r.id
+    flush_sse_hub_with(rid) { conn, bytes =>
+        push_sse_raw_core(mut r, mut t, conn, bytes, now_ms)
     }
 }
 

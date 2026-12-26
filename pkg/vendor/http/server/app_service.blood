@@ -76,7 +76,9 @@ pub fn compile_stream_app() -> Router needs { StreamApp } fails { RouteConflict 
 /// Registers `endpoint` on `b` under `id` via [[RouterBuilder.add]], forwarding
 /// `endpoint.max_body` into the compiled route's [[PolicySummary]]. `route_kind` defaults to
 /// `RouteKind.Reply` (so `GET` implicitly answers and advertises `HEAD`); pass an explicit kind
-/// such as `RouteKind.Sse` or `RouteKind.Upgrade` inside [[StreamApp.routes]].
+/// such as `RouteKind.Sse` or `RouteKind.Upgrade` inside [[StreamApp.routes]]. `id` must be unique
+/// across the router, even for a different method or path; uniqueness is checked only by
+/// [[RouterBuilder.compile]], failing with [[RouteConflict.DuplicateRouteId]].
 pub fn RouterBuilder.add_endpoint(
     mut b: RouterBuilder,
     endpoint: Endpoint,
@@ -573,12 +575,27 @@ priv fn received_dispatch_mode(mut c: Conn, router: Router, id: ConnId, cfg: Con
                 let head_only: bool = head.method is Method.Head
                 if action is StreamAction.StartSse { config: scfg } {
                     let deferred: bool = ServiceDispatchOps.is_deferred_stream(id)
-                    if deferred && offloads {
-                        c.rx = std.mem.replace<std.bytes.Bytes>(mut pipelined, std.bytes.Bytes.new())
-                        c.at = 0
+                    if deferred && (offloads || (!close_now && !rx_mutated && head.minor >= 1)) {
+                        if offloads {
+                            c.rx = std.mem.replace<std.bytes.Bytes>(
+                                mut pipelined,
+                                std.bytes.Bytes.new(),
+                            )
+                            c.at = 0
+                        } else {
+                            c.at = std.num.min(next_at, c.rx.len())
+                        }
                         count_answered(mut c)
+                        if !offloads {
+                            if c.owed() { mark_wipe_rx(mut c) }
+                            shrink_oversized_rx(mut c)
+                        }
                         c.enter_upgraded()
-                        outcome = DriveResult.StartSse { config: scfg, rejected_head: false, pause_reads: true }
+                        outcome = .StartSse {
+                            config: scfg,
+                            rejected_head: false,
+                            pause_reads: true,
+                        }
                         break false
                     }
                     if !deferred && c.tx.len() == start { http.begin_event_stream(mut c.tx, 200, now.date) }
@@ -720,6 +737,10 @@ priv fn dispatch_service_core<T: Transport>(mut r: Reactor, mut t: T, router: Ro
         let kind: u8 = r.slot_kind[slot]
         if kind == KIND_SSE {
             sse_on_event(mut r, mut t, slot, ev, now.ms)
+            if r.slot_kind[slot] == KIND_HTTP && r.gens[slot] == gen {
+                let unconsumed = ServiceDispatchOps.deliver(mut r)
+                close_detached_via_transport(mut t, move unconsumed)
+            }
             continue
         }
         if kind == KIND_DETACH {
@@ -754,22 +775,25 @@ priv fn dispatch_service_core<T: Transport>(mut r: Reactor, mut t: T, router: Ro
     finish_turn(mut r, mut t, now)
 }
 
-priv fn serve_router_on(listener: std.os.Fd, router: Router, options: ServeOptions, on_tick: |u64| -> TickAction) needs { App, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
-    std.sys.Net.set_nonblocking(listener, true)?
-    let lraw: i32 = listener.borrow().raw_fd()
-    let max_conns: u64 = effective_max_conns(options.max_conns)
+priv fn serve_router_on(
+    lraw: i32,
+    has_native: bool,
+    mut owned: Option<std.os.Fd>,
+    router: Router,
+    options: ServeOptions,
+    on_tick: u64 -> TickAction,
+) needs { App, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let max_conns = effective_max_conns(options.max_conns)
     // On Linux, prefer io_uring only when both Net (native socket fd) and Poll (kernel-backed
     // Poller) are host-backed so virtual Net layers and mock Poll layers are never bypassed.
-    let r: Reactor = if std.os.linux() && std.sys.Net.native_fd(listener) is .Some {
-        let probe: std.sys.Poller = std.sys.Poll.open()?
-        if probe.is_system() {
-            std.sys.Poll.close(mut probe)?
-            if try_serve_router_uring(listener, router, options, on_tick)? == UringRunOutcome.Stopped {
-                return
+    let r: Reactor = if std.os.linux() && has_native {
+        match probe_poll()? {
+            .System => {
+                let ur = serve_router_uring_core(lraw, mut owned, router, options, on_tick)?
+                if ur == .Stopped { return }
+                Reactor.open(options.config, lraw, max_conns)?
             }
-            Reactor.open(options.config, lraw, max_conns)?
-        } else {
-            open_reactor_with_poller(options.config, lraw, max_conns, move probe)?
+            .Custom(probe) => open_reactor_with_poller(options.config, lraw, max_conns, move probe)?
         }
     } else {
         Reactor.open(options.config, lraw, max_conns)?
@@ -782,7 +806,7 @@ priv fn serve_router_on(listener: std.os.Fd, router: Router, options: ServeOptio
         .Some(iv) => sat_add_ms(std.sys.Clock.now() / 1_000_000, iv),
         .None => 0,
     }
-    while !r.is_drained() {
+    while keeps_serving(r) {
         let before_ms: u64 = std.sys.Clock.now() / 1_000_000
         let wait_cap: Option<u64> = next_wait_cap(r.is_draining(), eff_tick, before_ms, next_tick_ms)
         r.wait_until(before_ms, wait_cap)?
@@ -791,10 +815,15 @@ priv fn serve_router_on(listener: std.os.Fd, router: Router, options: ServeOptio
         if !r.is_draining() {
             if tick_due(eff_tick, cur.ms, next_tick_ms) is .Some(ms) {
                 match on_tick(ms) {
-                    TickAction.Stop => r.begin_drain_sockets(t, cur.ms, options.drain_ms),
-                    TickAction.Continue => next_tick_ms = next_tick_after(eff_tick, cur.ms, next_tick_ms),
+                    .Stop => {
+                        r.begin_drain_sockets(t, cur.ms, options.drain_ms)
+                        close_reactor_listener(mut r, mut owned)
+                    },
+                    .Continue => next_tick_ms = next_tick_after(eff_tick, cur.ms, next_tick_ms),
                 }
             }
+        } else {
+            close_reactor_listener(mut r, mut owned)
         }
     }
 }
@@ -806,13 +835,17 @@ pub fn serve(port: u16) needs { App, std.sys.Net, std.sys.Poll, std.sys.Clock } 
 }
 
 /// Listens on `options.addr:port` (default [[LOOPBACK]]; use [[ANY_ADDR]] for every interface)
-/// and serves the provided [[App]] through [[serve_on]], invoking `on_tick` per
-/// `options.tick_ms`. Compiles the app's [[Router]] before binding the socket.
+/// and serves the provided [[App]], invoking `on_tick` per `options.tick_ms` and closing the
+/// owned listener when graceful drain begins. Compiles [[Router]] before binding the socket.
 pub fn serve_with(port: u16, options: ServeOptions, on_tick: |u64| -> TickAction) needs { App, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, RouteConflict } {
-    let router: Router = compile_app()?
-    let listener: std.os.Fd = listen_on(options.addr, port)?
-    defer { std.sys.Net.close(move listener) ?? () }
-    serve_router_on(listener, router, options, on_tick)?
+    let router = compile_app()?
+    let listener = listen_on(options.addr, port)?
+    let lraw = listener.borrow().raw_fd()
+    let has_native = std.sys.Net.native_fd(listener) is .Some
+    let owned: Option<std.os.Fd> = .Some(move listener)
+    defer drop_owned_listener(move owned)
+    if owned is .Some(fd) { std.sys.Net.set_nonblocking(fd, true)? }
+    serve_router_on(lraw, has_native, mut owned, router, options, on_tick)?
 }
 
 /// Serves the provided [[App]] on caller-owned `listener` under `options`, invoking `on_tick` once
@@ -827,8 +860,12 @@ pub fn serve_with(port: u16, options: ServeOptions, on_tick: |u64| -> TickAction
 /// delegate `Poll.open` to [[std.sys.Poll.Live]] return a system queue and are treated as
 /// `Poll.Live`).
 pub fn serve_on(listener: std.os.Fd, options: ServeOptions, on_tick: |u64| -> TickAction) needs { App, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, RouteConflict } {
-    let router: Router = compile_app()?
-    serve_router_on(listener, router, options, on_tick)?
+    let router = compile_app()?
+    std.sys.Net.set_nonblocking(listener, true)?
+    let has_native = std.sys.Net.native_fd(listener) is .Some
+    let none: Option<std.os.Fd> = .None
+    defer drop_owned_listener(move none)
+    serve_router_on(listener.borrow().raw_fd(), has_native, mut none, router, options, on_tick)?
 }
 
 /// Serves like [[serve_on]], draining as soon as `signals` delivers a signal or `on_tick` returns
@@ -843,7 +880,7 @@ pub fn serve_on_signals(
     let router: Router = compile_app()?
     let (cycle, reactor, transport) = SignalCycle.open(listener, signals, options)?
     defer { cycle.close(mut reactor); reactor.close_sockets(transport) }
-    while !reactor.is_drained() {
+    while keeps_serving(reactor) {
         let now: Now = cycle.begin(mut reactor, mut transport, signals)?
         Reactor.dispatch_service_sockets(mut reactor, transport, router, now)?
         let action: TickAction = match cycle.due(reactor, now.ms) {

@@ -428,3 +428,143 @@ test "gradient honors explicit Style.border and clear fallback with zero warm al
     }
     assert std.perf.heap_allocs() == before
 }
+
+@derive(Copy)
+struct MaterialCase { slot: u32, w: f32 = 16.0, h: f32 = 12.0, clear_fill: bool = true, ok: bool = true }
+
+priv fn material_case_draw(c: MaterialCase, mut v: ui.View<u64>) {
+    let root = v.open_row("root", ui.Box.fill())
+    let fill = if c.clear_fill { ui.Color.clear() } else { ink() }
+    let accepted = v.paint_rect(ui.PaintRect { at: ui.Rect.new(2.0, 3.0, c.w, c.h), fill, material: c.slot })
+    v.end(move root)
+    assert accepted == c.ok
+}
+
+priv fn run_material_case(c: MaterialCase) -> (u64, u64) {
+    let w = ui.Scene.open<u64>(4, 64.0, 64.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(c, mut sh, ui.OutlineText {}, material_case_draw)
+    let fb = ui.engine.FrameBuffers.empty()
+    fb.ensure_for(w.slab.v.decl, w.slab.shown)
+    ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, .Dark, mut fb)
+    let n = fb.quads.len()
+    let last_kind = if n == 0u64 { 0u64 } else { fb.quads[n - 1u64].kind.to_u64() }
+    (n, last_kind)
+}
+
+test "PaintRect material slot encodes QUAD_MATERIAL_BASE + slot and rejects out-of-range slots" {
+    // Slot 0 with opaque fill emits QUAD_RECT; slot 0 with clear fill emits one fewer quad (culled).
+    let (base_n, base_kind) = run_material_case(MaterialCase { slot: 0u32, clear_fill: false })
+    assert base_n >= 1u64 && base_kind == ui.engine.QUAD_RECT.to_u64()
+    let (clear_n, _) = run_material_case(MaterialCase { slot: 0u32, clear_fill: true })
+    assert clear_n == base_n - 1u64
+
+    // Slots 1 and MAX_MATERIALS emit QUAD_MATERIAL_BASE + slot even with transparent fill.
+    let (n1, k1) = run_material_case(MaterialCase { slot: 1u32 })
+    assert n1 == base_n && k1 == (ui.engine.QUAD_MATERIAL_BASE + 1u32).to_u64()
+    let (nm, km) = run_material_case(MaterialCase { slot: ui.engine.MAX_MATERIALS })
+    assert nm == base_n && km == (ui.engine.QUAD_MATERIAL_BASE + ui.engine.MAX_MATERIALS).to_u64()
+
+    // Zero-size rect with material slot is accepted (memo edit) without emitting a quad.
+    let wz = ui.Scene.open<u64>(4, 64.0, 64.0)
+    wz.prefer(.Instant)
+    let shz = ui.FakeShell {}
+    let _ = wz.step_with(MaterialCase { slot: 1u32, w: 0.0 }, mut shz, ui.OutlineText {}, material_case_draw)
+    assert wz.slab.v.decl.paints.is_empty()
+
+    // Out-of-range slot is rejected by View.paint_rect and skipped if injected directly.
+    let wb = ui.Scene.open<u64>(4, 64.0, 64.0)
+    wb.prefer(.Instant)
+    let shb = ui.FakeShell {}
+    let _ = wb.step_with(MaterialCase { slot: ui.engine.MAX_MATERIALS + 1u32, ok: false }, mut shb, ui.OutlineText {}, material_case_draw)
+    assert wb.slab.v.decl.paints.is_empty()
+    wb.slab.v.decl.paints.push(ui.engine.PaintAt {
+        node: 0u32,
+        mark: ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 8.0, 8.0), fill: ui.Color.clear(), material: ui.engine.MAX_MATERIALS + 1u32 },
+    })
+    let fbb = ui.engine.FrameBuffers.empty()
+    fbb.ensure_for(wb.slab.v.decl, wb.slab.shown)
+    ui.engine.encode_gpu(wb.slab.v.decl, wb.slab.shown, .Dark, mut fbb)
+    assert fbb.quads.len() == base_n - 1u64
+
+    // Warm encode_gpu with a material PaintRect performs zero heap allocations.
+    let wm = ui.Scene.open<u64>(4, 64.0, 64.0)
+    wm.prefer(.Instant)
+    let shm = ui.FakeShell {}
+    let _ = wm.step_with(MaterialCase { slot: 2u32 }, mut shm, ui.OutlineText {}, material_case_draw)
+    let fbm = ui.engine.FrameBuffers.empty()
+    fbm.ensure_for(wm.slab.v.decl, wm.slab.shown)
+    let before = std.perf.heap_allocs()
+    for _i in 0u64..4u64 {
+        ui.engine.encode_gpu(wm.slab.v.decl, wm.slab.shown, .Dark, mut fbm)
+        assert fbm.quads.len() == base_n && fbm.quads[base_n - 1u64].kind == ui.engine.QUAD_MATERIAL_BASE + 2u32
+    }
+    assert std.perf.heap_allocs() == before
+}
+
+priv fn material_contrast_draw(mode: u8, mut v: ui.View<u64>) {
+    let bg_st = v.style(ui.Style { bg: .Some(ui.Color { r: 0.1, g: 0.1, b: 0.1, a: 1.0 }) })
+    let root = v.open_stack("root", ui.Box { w: .Fixed(80.0), h: .Fixed(32.0), style: bg_st })
+    if mode == 1u8 {
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 80.0, 32.0), fill: ui.Color.clear(), material: 1u32 })
+    }
+    let st = v.style(ui.Style { color: .Some(ui.Color { r: 0.11, g: 0.11, b: 0.11, a: 1.0 }) })
+    v.text("t", "Dim", st)
+    if mode == 2u8 {
+        let ov_st = v.style(ui.Style { overlay: true })
+        let ov = v.open_stack("ov", ui.Box { w: .Fixed(80.0), h: .Fixed(32.0), style: ov_st })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 80.0, 32.0), fill: ui.Color.clear(), material: 1u32 })
+        v.end(move ov)
+    }
+    v.end(move root)
+}
+
+priv fn count_low_contrast(mode: u8) -> u64 {
+    let w = ui.Scene.open<u64>(8, 80.0, 32.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(mode, mut sh, ui.OutlineText {}, material_contrast_draw)
+    let out: Vec<ui.LayoutFinding> = []
+    ui.lint_contrast(w, ui.ContrastConfig {}, mut out)
+    let n: u64 = 0u64
+    for f in out {
+        if f.rule == ui.LayoutRule.LowContrast { n += 1u64 }
+    }
+    w.close()
+    n
+}
+
+test "transparent PaintRect material is visible to audit_frame_panes and treated as unknown by lint_contrast" {
+    let vp = ui.Rect.new(0.0, 0.0, 64.0, 64.0)
+    let fb = ui.engine.FrameBuffers.new()
+    let extra: Vec<ui.engine.IconRun> = []
+    let advs: Vec<f32> = []
+    let items: Vec<ui.AuditItem> = []
+    let panes: Vec<ui.AuditPane> = []
+    let clear = ui.Color.clear()
+
+    // Clear QUAD_RECT overflowing the viewport is invisible and produces no ClipViolation.
+    fb.quads.push(ui.engine.quad(ui.Rect.new(50.0, 10.0, 40.0, 20.0), vp, ui.engine.QUAD_RECT, 0u32, 0.0, 0.0, clear, clear, 0.0, 0.0, 0.0, 1.0))
+    let out_clear: Vec<ui.AuditWarning> = []
+    let qp1: Vec<i32> = [ui.NO_AUDIT_PANE]
+    ui.audit_frame_panes(fb, extra.view_of(), advs.view_of(), items.view_of(), panes.view_of(), qp1.view_of(), [], [], [], [], [], ui.AuditConfig { viewport: vp }, mut out_clear)
+    assert out_clear.len() == 0u64
+
+    // Clear custom material quad (slot 1) counts as visible and flags ClipViolation.
+    assert !ui.engine.is_material_kind(ui.engine.QUAD_MATERIAL_BASE)
+    assert ui.engine.is_material_kind(ui.engine.QUAD_MATERIAL_BASE + 1u32)
+    assert ui.engine.is_material_kind(ui.engine.QUAD_MATERIAL_BASE + ui.engine.MAX_MATERIALS)
+    assert !ui.engine.is_material_kind(ui.engine.QUAD_MATERIAL_BASE + ui.engine.MAX_MATERIALS + 1u32)
+    fb.quads.push(ui.engine.quad(ui.Rect.new(50.0, 10.0, 40.0, 20.0), vp, ui.engine.QUAD_MATERIAL_BASE + 1u32, 0u32, 0.0, 0.0, clear, clear, 0.0, 0.0, 0.0, 1.0))
+    let out_mat: Vec<ui.AuditWarning> = []
+    let qp2: Vec<i32> = [ui.NO_AUDIT_PANE, ui.NO_AUDIT_PANE]
+    ui.audit_frame_panes(fb, extra.view_of(), advs.view_of(), items.view_of(), panes.view_of(), qp2.view_of(), [], [], [], [], [], ui.AuditConfig { viewport: vp }, mut out_mat)
+    assert out_mat.len() >= 1u64 && out_mat[0u64].kind == ui.AuditKind.ClipViolation
+
+    // Without a material, dim text over dark bg triggers LowContrast; a transparent material behind
+    // it sets unknown_bg, and an overlay material above it skips the check conservatively.
+    assert count_low_contrast(0u8) == 1u64
+    assert count_low_contrast(1u8) == 0u64
+    assert count_low_contrast(2u8) == 0u64
+}

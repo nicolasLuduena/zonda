@@ -1,24 +1,43 @@
 /// `bsqlite` subquery row-value test helpers, affinity comparison, and `eval_row_set`.
 namespace bsqlite
 
+priv fn parent_has_fts_col(parent: Query, name: str, s: Schema, env: Scope) -> bool {
+    for psrc in parent.sources {
+        if psrc.sql.len > 0 || !(psrc.tvf_kind is .None) || (!psrc.in_main && lookup_cte(env, psrc.name) is .Some) { continue }
+        for ft in s.fts {
+            if name_eq(ft.name, psrc.name) {
+                for fc in ft.cols {
+                    if name_eq(fc, name) { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Checks whether `child` may reference an enclosing `true`/`false` column or alias.
+/// Derived, CTE, and view sources rename `true`/`false` to `columnN` in `relation_names`,
+/// so only base tables, FTS5 tables, and projection aliases can expose them (zero speculative binds).
 priv fn child_has_outer_truth_ref(parent: Query, probe: ExprId, child: Query, s: Schema, mut env: Scope) -> bool fails { Error } {
     let has_alias_scope: bool = probe.raw.to_u64() >= parent.projected && !parent.exprs[probe.raw].no_alias && parent.cols.len() > 0
     if parent.sources.len() == 0 && !has_alias_scope { return false }
     let simple_single: bool = child.sources.len() <= 1 && child.arms.len() == 0 &&
         child.ctes.len() == 0 && child.value_rows.len() == 0
     let has_derived: bool = child.sources.len() == 1 && child.sources[0].sql.len > 0
+    let has_tvf: bool = child.sources.len() == 1 && !(child.sources[0].tvf_kind is .None)
     let has_cte_src: bool = child.sources.len() == 1 && !child.sources[0].in_main &&
-        child.sources[0].sql.len == 0 && lookup_cte(env, child.sources[0].name) is .Some
-    if simple_single && !has_derived && !has_cte_src && child.subqueries.len() == 0 {
+        child.sources[0].sql.len == 0 && !has_tvf && lookup_cte(env, child.sources[0].name) is .Some
+    if simple_single && !has_derived && !has_cte_src && !has_tvf && child.subqueries.len() == 0 {
         return false
     }
-    let p_true: bool = parent_has_column(parent, "true", s, env) || parent_has_alias(parent, probe, "true")
-    let p_false: bool = parent_has_column(parent, "false", s, env) || parent_has_alias(parent, probe, "false")
+    let p_true: bool = parent_has_column(parent, "true", s, env) || parent_has_fts_col(parent, "true", s, env) || parent_has_alias(parent, probe, "true")
+    let p_false: bool = parent_has_column(parent, "false", s, env) || parent_has_fts_col(parent, "false", s, env) || parent_has_alias(parent, probe, "false")
     let mask: OuterTruthCols = if p_true && p_false { .Both }
         else if p_true { .TrueOnly }
         else if p_false { .FalseOnly }
         else { return false }
-    query_uses_outer_truth(child, s, mut env, [], mask, 0, simple_single)?
+    let seen_ctes: Vec<u8> = Vec.filled(env.bindings.len(), 0u8)
+    query_uses_outer_truth(child, s, mut env, [], mask, 0, simple_single && !has_tvf, mut seen_ctes)?
 }
 
 /// Report `true` when `child` contains a reference that cannot resolve in either
@@ -43,12 +62,16 @@ priv fn child_has_bad_ref(parent: Query, child: Query, s: Schema, env: Scope) ->
                 }
                 break true
             } else { false }
-            if !matched_parent && !(env.outer is .Some(o) && !(o.require_qualifier && node.in_main) && name_eq(o.name, qname) && outer_has_name(o, name)) {
+            if !matched_parent && !env_outer_has_qual(env, qname, name, node.in_main) {
                 return true
             }
         } else if child.sources.len() == 0 && child.arms.len() == 0 {
             if i >= child.projected && !node.no_alias && !node.in_main && find_select_alias(child.cols.view_of(), name) is .Some { continue }
-            if parent_has_column(parent, name, s, env) { continue }
+            if parent_has_column(parent, name, s, env) || env_outer_has_unqual(env, name) { continue }
+            let in_parent_tvf: bool = for ps in parent.sources {
+                if !(ps.tvf_kind is .None) && j_tvf_has_col(name) { break true }
+            } else { false }
+            if in_parent_tvf { continue }
             if !node.in_main && (node.hint & EXPR_HINT_QUOTED) == 0 && is_truth_name(name) { continue }
             return true
         }
@@ -107,14 +130,27 @@ priv fn lift_projection(mut p: Pager, mut q: Query, probe: ExprId, mut child: Qu
         .Some(al) => .Some(al.clone()),
         .None => .None,
     }
-    if env.outer is .Some(o) && o.require_qualifier && node.qualifier is .Some(qs) && !node.in_main &&
-        name_eq(o.name, span_str(child.lits.view_of(), qs)) && outer_has_name(o, name) {
-        let shadowed: bool = for psrc in q.sources { if qualifier_matches(psrc, o.name) { break true } } else { false }
-        if shadowed {
-            if has_unqualified_outer_ref(mut p, q, probe, mut child, s, mut env, depth, .None)? { fail Error.Unsupported }
-            return false
+    if node.qualifier is .Some(qs) && !node.in_main {
+        let qn: str = span_str(child.lits.view_of(), qs)
+        let is_trig_hit: bool = if env.outer is .Some(o) && o.require_qualifier && name_eq(o.name, qn) && outer_has_name(o, name) {
+            true
+        } else {
+            for o in env.outer_extra {
+                if o.require_qualifier && name_eq(o.name, qn) && outer_has_name(o, name) { break true }
+            } else { false }
+        }
+        if is_trig_hit {
+            let shadowed: bool = for psrc in q.sources { if qualifier_matches(psrc, qn) { break true } } else { false }
+            if shadowed {
+                if has_unqualified_outer_ref(mut p, q, probe, mut child, s, mut env, depth, .None)? { fail Error.Unsupported }
+                return false
+            }
         }
     }
+    let saved_probe: ExprNode = q.exprs[probe.raw]
+    let saved_e: ExprNode = child.exprs[e.raw]
+    let saved_sites: u64 = q.sites.len()
+    let saved_lits: u64 = q.lits.len()
     let col: StrSpan = intern(mut q, name)
     q.exprs[probe.raw].kind = ExprKind.Name(col)
     q.exprs[probe.raw].in_main = node.in_main
@@ -126,11 +162,18 @@ priv fn lift_projection(mut p: Pager, mut q: Query, probe: ExprId, mut child: Qu
     }
     child.exprs[e.raw].kind = ExprKind.Lit(Val.Int(1))
     child.exprs[e.raw].qualifier = .None
+    if references_outer(q, child) {
+        q.exprs[probe.raw] = saved_probe
+        child.exprs[e.raw] = saved_e
+        q.sites.truncate(saved_sites)
+        q.lits.truncate(saved_lits)
+        return false
+    }
     let valid_ref: bool = match node.qualifier {
         .Some(qs) => {
             let qname: str = span_str(child.lits.view_of(), qs)
             let ok: bool = for psrc in q.sources { if qualifier_matches(psrc, qname) { break true } } else { false }
-            ok || (env.outer is .Some(o) && !(o.require_qualifier && node.in_main) && name_eq(o.name, qname) && outer_has_name(o, name))
+            ok || env_outer_has_qual(env, qname, name, node.in_main)
         }
         .None => true,
     }
@@ -165,8 +208,20 @@ priv fn row_test_args(set: Membership, kind: TestKind) -> u64 {
         .RowSubCmp(_, _) | .RowSubIn(_) | .RowScalar(_, _, _) => w,
         .RowSubBetween(_) => w * 2,
         .RowSubCase(arms) => arms.to_u64() * (w + 1) + 1,
+        .DeferredErr(_) => set.deferred_args.to_u64(),
         _ => 0,
     }
+}
+
+/// Return `(base, count, visit_probe)` when `x`'s set slot and `q.args` slice are in bounds.
+/// Sets `visit_probe = false` when `x.probe` duplicates `q.args[base]` (avoiding 2^N walks on nested rows).
+priv fn set_test_children(q: Query, x: SetTest) -> Option<(u64, u64, bool)> {
+    if x.id.to_u64() >= q.sets.len() { return .None }
+    let set: Membership = q.sets[x.id]
+    let n: u64 = row_test_args(set, x.kind)
+    let base: u64 = set.probe_first.to_u64()
+    if !expr_args_in_bounds(q.args.len(), base, n) { return .None }
+    .Some((base, n, !(n > 0 && q.args[base].raw == x.probe.raw)))
 }
 
 priv fn apply_expr_collate(mut f: ExprFacts, c: ExprCollate) {
@@ -327,20 +382,25 @@ priv fn expr_col_is_virtual(q: Query, kind: ExprKind, cols: [ColSpec]) -> Option
 }
 
 @derive(Copy, Eq)
-priv enum ExprWalk { MayFail, MayFailParam, UsesRow, ParamOrSub, ColRef }
+priv enum ExprWalk { MayFail, MayFailParam, GuardMayFail, UsesRow, ParamOrSub, ParamOrSubRow, HasSub, HasSubRaw, SafePrefix, ColRef }
 
 priv fn expr_walk_step(q: Query, e: ExprId, mode: ExprWalk, depth: u32, cols: [ColSpec], was_operand: [bool]) -> bool {
     match mode {
         .MayFail => expr_may_fail_mode(q, e, cols, depth, false),
         .MayFailParam => expr_may_fail_mode(q, e, cols, depth, true),
+        .GuardMayFail => guard_expr_may_fail(q, e, cols, depth),
         .UsesRow => expr_uses_row(q, e, depth, was_operand),
-        .ParamOrSub => expr_has_param_or_sub(q, e, depth),
+        .ParamOrSub => expr_has_param_or_sub_mode(q, e, false, depth),
+        .ParamOrSubRow => expr_has_param_or_sub_mode(q, e, true, depth),
+        .HasSub => expr_has_sub(q, e, depth),
+        .HasSubRaw => is_sub_bearing(expr_eval_class(q, e, false, false, depth)),
+        .SafePrefix => !expr_eval_safe_prefix(q, e, depth),
         .ColRef => expr_has_col_ref(q, e, depth),
     }
 }
 
 priv fn expr_any_std_child(q: Query, kind: ExprKind, mode: ExprWalk, depth: u32, cols: [ColSpec], was_operand: [bool]) -> bool {
-    let check_bounds: bool = mode is .ParamOrSub
+    let check_bounds: bool = mode is .GuardMayFail | .ParamOrSub | .ParamOrSubRow | .HasSub | .HasSubRaw | .SafePrefix
     let (first, count): (u32, u32) = match kind {
         .Alias(x) | .Positive(x) | .Neg(x) | .Not(x) => return expr_walk_step(q, x, mode, depth, cols, was_operand),
         .IsNull(x) => return expr_walk_step(q, x.operand, mode, depth, cols, was_operand),
@@ -390,7 +450,7 @@ priv fn child_proj_may_fail(child: Query, s: Schema) -> bool {
     for sub in child.subqueries {
         if sub.target.raw.to_u64() < child.projected { return true }
     }
-    if child.sources.len() == 1 && child.sources[0].sql.len == 0 {
+    if child.sources.len() == 1 && child.sources[0].sql.len == 0 && child.sources[0].tvf_kind is .None {
         if s.table_index(child.sources[0].name) is .Some(ti) {
             let cols: [ColSpec] = s.tables[ti].cols.view_of()
             for c in child.cols {
@@ -799,23 +859,9 @@ priv fn eval_row_set(q: Query, row: RowView, set: Membership, lookup: SetTest, m
         }
         .RowScalar(op, swapped, _) => {
             let kv: Val = eval_expr(q, row, lookup.probe, mut tmp)?
-            let hit_row: Option<u64> = .None
-            if !(kv is .Null) {
-                let kmark: u64 = tmp.len()
-                let pos: Option<u64> = match kv {
-                    .AggText { off, len } | .JsonText { off, len } => lookup_tmp_bytes(set, off.to_u64(), len.to_u64(), true, kmark, mut tmp),
-                    .AggBlob { off, len } => lookup_tmp_bytes(set, off.to_u64(), len.to_u64(), false, kmark, mut tmp),
-                    _ => {
-                        set_key_append(kv, set.probe_mode, set.coll, Buf { row: row.payload, lits: q.lits.view_of(), agg: b"" }, mut tmp)
-                        (try set.index.index_of_slice(tmp.view_range(kmark, tmp.len()))).ok()
-                    }
-                }
-                tmp.truncate(kmark)
-                if pos is .Some(i) {
-                    let at: u64 = set.index.values_view()[i]
-                    if at >= SET_ERR_BIT { tmp.truncate(mark); fail set.errs[at - SET_ERR_BIT] }
-                    if w > 0 && at < set.payload.len() / w { hit_row = .Some(at) }
-                }
+            let hit_row: Option<u64> = match try lookup_row_scalar(set, kv, row.payload, q.lits.view_of(), mut tmp) {
+                .Ok(r) => r,
+                .Err(err) => { tmp.truncate(mark); fail err }
             }
             let res: Val = match hit_row {
                 .Some(at) => cmp_row_vals_vs_exprs(q, row, op, swapped, w, set.payload.view_of()[at * w..(at + 1) * w], set.cols_aff.view_of(), .None, base, .Side, mut tmp)?,

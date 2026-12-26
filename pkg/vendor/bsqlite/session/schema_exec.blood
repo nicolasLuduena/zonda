@@ -76,6 +76,7 @@ priv fn schema_edit(cat: Catalog, layout: Epoch, sql: str) -> SchemaEdit fails {
             let def = write_table_with_key(sql, cat.schema.hash_key)?
             let retained = 0u64
             let _ = ss_check_exprs(def.table, def.checks.view_of(), mut retained)?
+            let _ = ss_default_exprs(def.table, .Strict, mut retained)?
             let fi = cat.schema.fts_index(name)
             if (vi is .Some || fi is .Some) && !optional { fail Error.Sql { at: 0 } }
             let named = if ti is .Some { ti } else if vi is .Some { vi } else { fi }
@@ -212,7 +213,7 @@ priv fn apply_schema_edit(mut s: Session, edit: SchemaEdit) -> bool needs { std.
                 }
             }
             ss_drop_rows(mut s.pager, cat, names.view_of(), mut s.tree)?
-            for tree in trees { ss_drop_tree(mut s.pager, cat.trees[tree.raw], mut s.work, mut s.tree)? }
+            for tree in trees { ss_drop_tree(mut s.pager, cat.trees[tree.raw], mut s.tree)? }
         }
     }
     ss_bump_cookie(mut s.pager)?
@@ -256,12 +257,17 @@ priv fn open_write_boundary(mut s: Session) -> WriteBoundary needs { std.sys.Fs 
 }
 
 priv fn begin_statement(mut s: Session) -> WriteBoundary needs { std.sys.Fs } fails { Error } {
-    open_write_boundary_mode(mut s, true)?
+    let boundary = open_write_boundary_mode(mut s, true)?
+    // A parked shadow-table scan can resume without starting a new read.
+    // Keep its interleaved writes eager, including on the C cursor paths.
+    s.work.fts.batch = s.active_readers == 0 && s.catalog is .Some(cat) && cat.schema.fts.len() != 0
+    boundary
 }
 
 /// Never try to recover an uncertain editor or publisher. A local rollback
 /// retains its mark, so the *empty* level must also be released.
 priv fn cancel_statement(mut s: Session, boundary: WriteBoundary) needs { std.sys.Fs } fails { Error } {
+    fts_finish_statement(mut s.work.fts, false)
     if !(s.pager.phase is .Editing) { return }
     match boundary {
         .Automatic => abort_session(mut s)?,
@@ -368,6 +374,7 @@ priv fn accept_statement(mut s: Session, boundary: WriteBoundary) needs { std.sy
         }
         .Script => (),
     }
+    fts_finish_statement(mut s.work.fts, true)
 }
 
 /// A real change invalidates idle bindings even if rolled back later.
@@ -393,7 +400,8 @@ priv fn change_schema(mut s: Session, sql: str) needs { std.sys.Fs } fails { Err
 }
 
 priv fn run_schema_edit(mut s: Session, edit: SchemaEdit) needs { std.sys.Fs } fails { Error } {
-    if s.pager.real_clock { stamp_sql_clock(mut s.pager) }
+    fts_flush(mut s)?
+    stamp_sql_clock(mut s.pager)
     if edit is .Delta(delta) { execute_delta(mut s, delta.clone())?; return }
     let keep = !s.trusted && (edit is .CreateTable(_) || edit is .CreateIndex(_))
     let boundary = begin_statement(mut s)?
@@ -597,6 +605,7 @@ priv fn ss_execute(mut s: Session, sql: str, header: bool, mut out: Output, scan
     }
     stamp_sql_clock(mut s.pager)
     if is_read(b, t) {
+        fts_flush(mut s)?
         let done = read_statement(mut s, sql, header, mut out)?
         finish_read_rules(mut s, done)
         if !(done.plan is .NoTable) { ss_page_access(mut s) }
@@ -751,7 +760,7 @@ priv fn open_session(path: str, sql: str, scratch: str, access: ScriptAccess) ->
 /// An earlier scratch failure takes precedence over a later SQL error of
 /// the same statement. Never retry an unsuccessful I/O operation.
 priv fn staged_outcome(result: Result<Outcome, Error>, mut out: Output) -> Outcome needs { std.sys.Fs } fails { Error } {
-    if result is .Err(e) && (e is .Io | .BrokenPipe) { fail e }
+    if result is .Err(e) && (e is .Io | .Full | .BrokenPipe) { fail e }
     out.flush_ready()?
     match result {
         .Ok(done) => done,
@@ -784,6 +793,7 @@ priv fn run_statements(mut s: Session, sql: str, header: bool, mut out: Output) 
 
 /// Run a script with a bounded in-memory result. Each autocommit publishes
 /// separately. An error discards the entire result and any uncommitted work.
+/// SQL dates use the same fixed clock as `execute_script_in`.
 pub fn execute_script(path: str, sql: str, header: bool, fd: i32) -> Outcome needs { std.sys.Fs } fails { Error } {
     execute_script_in(path, sql, header, fd, "")?
 }
@@ -799,12 +809,10 @@ priv fn open_script(path: str, sql: str, scratch: str) -> Option<Session> needs 
     .Some(move s)
 }
 
-/// With a scratch directory, spill large results into an unlinked file.
-/// The descriptor belongs to the caller, even when publication fails.
-pub fn execute_script_in(path: str, sql: str, header: bool, fd: i32, scratch: str) -> Outcome needs { std.sys.Fs } fails { Error } {
+priv fn execute_script_with(path: str, sql: str, header: bool, fd: i32, scratch: str, mode: WalClose) -> Outcome needs { std.sys.Fs } fails { Error } {
     if fd < 0 { fail Error.Usage }
     let .Some(s) = open_script(path, sql, scratch)? else { return ss_none() }
-    defer close_session(move s)
+    defer close_session_with(move s, mode)
     let out = Output.staged(scratch)
     defer out.release()
     let res = run_statements(mut s, sql, header, mut out)?
@@ -814,12 +822,21 @@ pub fn execute_script_in(path: str, sql: str, header: bool, fd: i32, scratch: st
     res
 }
 
+/// With a scratch directory, spill large results into an unlinked file.
+/// The descriptor belongs to the caller, even when publication fails.
+/// SQL dates use the same fixed clock as a `Database` that has not set its own.
+pub fn execute_script_in(path: str, sql: str, header: bool, fd: i32, scratch: str) -> Outcome needs { std.sys.Fs } fails { Error } {
+    execute_script_with(path, sql, header, fd, scratch, .Checkpoint)?
+}
+
 /// `execute_script_in` publishing to `std.sys.Stdio` instead of a descriptor. A result
 /// under FLUSH_AT never touches `scratch`: it goes from memory straight to stdout. A
-/// reader that hung up fails `BrokenPipe`.
-pub fn execute_script_stdio(path: str, sql: str, header: bool, scratch: str) -> Outcome needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+/// reader that hung up fails `BrokenPipe`. SQL dates use the UTC time the script starts,
+/// read once from `std.sys.Clock`.
+pub fn execute_script_stdio(path: str, sql: str, header: bool, scratch: str) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Error } {
     let .Some(s) = open_script(path, sql, scratch)? else { return ss_none() }
     defer close_session(move s)
+    s.pager.clock_wall_ns = .Some(std.sys.Clock.wall().ns)
     let out = Output.staged(scratch)
     defer out.release()
     let res = run_statements(mut s, sql, header, mut out)?

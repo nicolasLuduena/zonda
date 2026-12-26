@@ -150,7 +150,11 @@ pub enum Outcome {
     Sse { head: ResponseHead, config: SseConfig = SseConfig {}, flight: FlightId = FlightId {} },
     /// Reverse-proxy splice from `upstream` on the owning ingress reactor's poller when
     /// [[http.PipeLane.Live]] is provided (or `501` through `on_send` under default
-    /// [[PipeLane.None]], and `503` when `max_in_flight` is saturated).
+    /// [[PipeLane.None]], and `503` when `max_in_flight` is saturated). Only clean inline
+    /// HTTP/1.1 replies keep a persistent connection alive; worker-returned pipes (which clear
+    /// paused reads), `on_send` rewrites of a bodyless `204`/`205`/`304` to a status with a
+    /// representation for non-HEAD requests, handlers that change `req.rx` length, truncated replies, and HTTP/1.0
+    /// replies close.
     Pipe { upstream: ClientRequest, flight: FlightId = FlightId {} },
     /// `101 Switching Protocols` upgrade hand-off delivering the detached connection to
     /// [[Exchange.on_upgrade]]. Rejected with `501` when returned by a [[WorkerHandler]].
@@ -185,6 +189,7 @@ pub service Exchange {
     }
 
     /// Transforms one upstream chunk for an active [[Outcome.Pipe]] `flight`.
+    /// Output may span multiple downstream frames; the next read waits for queue space.
     /// Defaults to pass-through (appending `chunk` to `out` and finishing on `done`).
     /// `chunk` is always consumed on return; returning [[PullStep.Wait]] behaves like
     /// [[PullStep.More]] because upstream backpressure is governed by the downstream queue cap.
@@ -290,9 +295,15 @@ priv fn exchange_extract_head(res: Response) -> ResponseHead {
 }
 
 /// Writes validated [[ClientHeaders]] directly into `tx`, preserving RFC 9110 `obs-text` bytes,
-/// suppressing forbidden framing headers, and emitting at most the first `Content-Type` so wire
-/// output matches `ResponseHead.content_type()`. Returns whether a `Content-Type` line was emitted.
-priv fn exchange_push_head_bytes(mut tx: std.bytes.Bytes, headers: ClientHeaders, allow_upgrade_headers: bool) -> bool {
+/// suppressing forbidden framing headers, and emitting at most one `Content-Type` (the first,
+/// matching `ResponseHead.content_type()`, or the first non-empty, non-OWS, valid value when
+/// `omit_empty_ct` is set). Returns whether a `Content-Type` line was emitted.
+priv fn exchange_push_head_bytes(
+    mut tx: std.bytes.Bytes,
+    headers: ClientHeaders,
+    allow_upgrade_headers: bool,
+    omit_empty_ct: bool,
+) -> bool {
     let entries: [ClientHeader] = headers.entries()
     let saw_ct: bool = false
     for i in 0u64..entries.len() {
@@ -315,6 +326,14 @@ priv fn exchange_push_head_bytes(mut tx: std.bytes.Bytes, headers: ClientHeaders
         if is_ct {
             if saw_ct {
                 continue
+            }
+            if omit_empty_ct {
+                let v0: u64 = 0u64
+                let v1: u64 = 0u64
+                trim_ows(val, 0u64, val.len(), mut v0, mut v1)
+                if v0 == v1 || http.field_value_end(val, 0u64, val.len()) != val.len() {
+                    continue
+                }
             }
             saw_ct = true
         }
@@ -342,7 +361,13 @@ priv fn exchange_head_closes(headers: ClientHeaders) -> bool {
 
 /// Runs [[Exchange.on_send]] over the head of `res` and serializes the whole reply into `tx`, saying
 /// `Connection: close` when `close` is set or the hook asked for it. An interim status writes nothing
-/// unless `allow_interim`.
+/// unless `allow_interim`. Under `head_only`, preserves the declared `Content-Length` of
+/// [[Body.SizedEmpty]]; when `!head_only` for a final status with a representation, a non-zero
+/// `Body.SizedEmpty` fails closed with `500 Internal Server Error` and `Content-Length: 0` before
+/// writing any bytes of `res`. When the final post-hook status is `304 Not Modified`, empty,
+/// OWS-only, or invalid `Content-Type` values are omitted, matching [[write_response]]. For
+/// `Body.Empty` and bodyless statuses (`1xx`, `204`, `205`), no default
+/// `text/plain; charset=utf-8` is synthesized when `Content-Type` is absent.
 priv fn exchange_write_reply(
     meta: RequestMeta,
     move res: Response,
@@ -360,34 +385,51 @@ priv fn exchange_write_reply(
     let status: u16 = valid_status(raw_status)
     let interim: bool = status < 200u16
     if !interim || allow_interim {
-        let raw_body: [u8] = body.as_bytes()
+        let send_body: bool = !head_only
+        let has_repr: bool = has_representation(status)
         let closes: bool = !interim && (close || exchange_head_closes(headers))
-        let body_bytes: u64 = if !head_only && has_representation(status) { raw_body.len() } else { 0u64 }
-        tx.reserve(160u64 + date.len() + body_bytes)
-        tx_put_status_line_valid(mut tx, status)
-        append_date(mut tx, date)
-        let saw_ct: bool = exchange_push_head_bytes(mut tx, headers, false)
-        if !saw_ct && has_representation(status) {
-            tx.push_str("Content-Type: text/plain; charset=utf-8\r\n")
+        let mismatch: bool = send_body && has_repr && (match body {
+            Body.SizedEmpty(n) => n > 0u64,
+            _ => false,
+        })
+        if mismatch {
+            write_internal_error_empty(mut tx, date, closes)
+        } else {
+            let default_ct = needs_default_content_type(status, body)
+            let declared_len: u64 = body.len()
+            let raw_body: [u8] = body.as_bytes()
+            let body_bytes: u64 = if send_body && has_repr { raw_body.len() } else { 0u64 }
+            tx.reserve(160u64 + date.len() + body_bytes)
+            tx_put_status_line_valid(mut tx, status)
+            append_date(mut tx, date)
+            let saw_ct: bool = exchange_push_head_bytes(mut tx, headers, false, status == 304u16)
+            if !saw_ct && default_ct {
+                tx.push_str("Content-Type: text/plain; charset=utf-8\r\n")
+            }
+            finish_known_response_len(mut tx, status, closes, raw_body, declared_len, send_body)
         }
-        finish_known_response(mut tx, status, closes, raw_body, !head_only)
     }
     client_headers_zeroize(mut headers)
 }
 
+@derive(Copy)
+priv enum PipeEnd { Close, KeepAlive }
+
+/// Writes a head with no message body, adding `Connection: close` when `end` is `.Close`.
 priv fn exchange_write_bodyless_head(
     mut tx: std.bytes.Bytes,
     status: u16,
     date: [u8],
     minor: u8,
     headers: ClientHeaders,
+    end: PipeEnd,
 ) {
     let rw: ResponseWriter = http.begin_response_minor(mut tx, status, date, minor)
-    let _ = exchange_push_head_bytes(mut tx, headers, false)
-    if status == 205u16 {
-        append_length(mut tx, 0u64)
+    let _ = exchange_push_head_bytes(mut tx, headers, false, status == 304)
+    if status == 205 {
+        append_length(mut tx, 0)
     }
-    if status >= 200u16 {
+    if status >= 200 && end is .Close {
         tx.push_str("Connection: close\r\n")
     }
     http.finish_headers(mut tx, move rw)
@@ -406,11 +448,11 @@ priv fn exchange_write_sse_head(
     let status: u16 = valid_status(head.status)
     if has_representation(status) {
         let rw: ResponseWriter = http.begin_response_minor(mut tx, status, date, minor)
-        let _ = exchange_push_head_bytes(mut tx, head.headers, false)
+        let _ = exchange_push_head_bytes(mut tx, head.headers, false, false)
         let sw: SseWriter = SseWriter.from_response(mut tx, move rw)
         sw.finish()
     } else {
-        exchange_write_bodyless_head(mut tx, status, date, minor, head.headers)
+        exchange_write_bodyless_head(mut tx, status, date, minor, head.headers, .Close)
     }
     client_headers_zeroize(mut head.headers)
     status
@@ -429,14 +471,14 @@ priv fn exchange_write_pull_head(
     let status: u16 = valid_status(head.status)
     if has_representation(status) {
         let rw: ResponseWriter = http.begin_response_minor(mut tx, status, date, minor)
-        let _ = exchange_push_head_bytes(mut tx, head.headers, false)
+        let _ = exchange_push_head_bytes(mut tx, head.headers, false, false)
         if minor >= 1u8 {
             tx.push_str("Connection: close\r\n")
         }
         let cw: ChunkWriter = http.begin_chunks(mut tx, move rw)
         abort_chunks(move cw)
     } else {
-        exchange_write_bodyless_head(mut tx, status, date, minor, head.headers)
+        exchange_write_bodyless_head(mut tx, status, date, minor, head.headers, .Close)
     }
     client_headers_zeroize(mut head.headers)
     status
@@ -472,6 +514,34 @@ priv struct ActivePull {
     priv just_waited: bool = false,
 }
 
+priv struct ActivePipe {
+    priv id: ConnId,
+    priv pending: Option<PipeOutput> = .None,
+    priv end: PipeEnd = .Close,
+}
+
+/// A single transform can expand beyond the queue budget. Keep its original buffer
+/// until every slice has been accepted, without requesting another upstream read.
+priv struct PipeOutput {
+    priv bytes: std.bytes.Bytes,
+    priv offset: u64 = 0,
+    priv chunked: bool,
+    priv finish: bool,
+    priv end: PipeEnd = .Close,
+}
+
+priv fn ActivePipe.discard(mut pipe: ActivePipe) {
+    if pipe.pending.take() is .Some(output) {
+        output.bytes.zeroize()
+    }
+}
+
+priv fn ExchangeState.remove_pipe(mut st: ExchangeState, raw_id: u64) -> bool {
+    let .Some(pipe) = st.pipes.remove(raw_id) else { return false }
+    pipe.discard()
+    true
+}
+
 priv struct ActiveWorker {
     priv id: ConnId,
     priv meta: RequestMeta,
@@ -490,7 +560,7 @@ priv struct ExchangeState {
     // Keyed by ConnId.raw() for in-flight BodyPlan.Worker requests awaiting completion on WorkerLane.
     priv workers: Map<u64, ActiveWorker>,
     // Keyed by ConnId.raw() for in-flight Outcome.Pipe exchanges routed through PipeLane.
-    priv pipes: Map<u64, ConnId>,
+    priv pipes: Map<u64, ActivePipe>,
     // Keyed by ConnId.slot (one pending 101 upgrade per slot; prevents unbounded growth on rejected/failed upgrades).
     priv upgrades: Map<u32, ActiveExchange>,
 }
@@ -537,7 +607,11 @@ priv fn exchange_session_new_tls() -> ExchangeSession {
 /// Releases the correlation maps held by `s`.
 pub fn ExchangeSession.close(move s: ExchangeSession) {
     let ExchangeSession { state, is_tls: _ } = move s
-    let _ = std.sync.Mutex.into_inner<ExchangeState>(move state)
+    let st = std.sync.Mutex.into_inner<ExchangeState>(move state)
+    let pipes = st.pipes.values_view_mut()
+    for pipe in mut pipes {
+        pipe.discard()
+    }
 }
 
 priv layer ExchangeDispatchOps(session: ExchangeSession, reactor_id: u64): ServiceDispatchOps needs { Exchange, SseHub, WorkerLane, PipeLane } {
@@ -686,7 +760,7 @@ priv layer ExchangeDispatchOps(session: ExchangeSession, reactor_id: u64): Servi
                 }
                 Exchange.on_send(meta, mut head)
                 let rw: ResponseWriter = http.begin_response_minor(mut tx, head.status, date, minor)
-                let _ = exchange_push_head_bytes(mut tx, head.headers, true)
+                let _ = exchange_push_head_bytes(mut tx, head.headers, true, head.status == 304u16)
                 client_headers_zeroize(mut head.headers)
                 http.finish_headers(mut tx, move rw)
                 std.sync.Mutex.with<ExchangeState, ()>(session.state, |mut st: ExchangeState| {
@@ -779,7 +853,7 @@ priv layer ExchangeDispatchOps(session: ExchangeSession, reactor_id: u64): Servi
                         let raw_id: u64 = id.raw()
                         std.sync.Mutex.with<ExchangeState, ()>(session.state, |mut st: ExchangeState| {
                             let _ = st.streams.put(raw_id, ActiveExchange { meta, flight })
-                            let _ = st.pipes.put(raw_id, id)
+                            st.pipes.insert(raw_id, ActivePipe { id })
                         })
                         return StreamAction.StartSse { config: exchange_pull_stream_config() }
                     }
@@ -800,49 +874,56 @@ priv layer ExchangeDispatchOps(session: ExchangeSession, reactor_id: u64): Servi
     }
 
     fn deliver(mut r: Reactor) -> Vec<DetachedConn> {
-        if r.closed_streams.len() > 0 {
-            let closed: Vec<ClosedStream> = r.take_closed_streams()
-            for ev in closed {
-                SseHub.unsubscribe_all(ev.id)
-                let (entry, was_pipe): (Option<ActiveExchange>, bool) = std.sync.Mutex.with<ExchangeState, (Option<ActiveExchange>, bool)>(session.state, |mut st: ExchangeState| -> (Option<ActiveExchange>, bool) {
-                    let raw_id: u64 = ev.id.raw()
-                    let _ = st.pulls.remove(raw_id)
-                    let _ = st.workers.remove(raw_id)
-                    let had_pipe: bool = st.pipes.remove(raw_id) is .Some(_)
-                    (st.streams.remove(raw_id), had_pipe)
-                })
-                if was_pipe {
-                    PipeLane.cancel(reactor_id, ev.id)
-                }
-                if entry is .Some(act) {
-                    Exchange.on_close(act.meta, ev.reason)
-                }
-            }
-        }
-        let unconsumed: Vec<DetachedConn> = Vec.new_linear<DetachedConn>()
-        if r.detached.len() > 0 {
-            let detached: Vec<DetachedConn> = r.take_detached()
-            for value in move detached {
-                let cid: ConnId = value.id()
-                let entry: Option<ActiveExchange> = std.sync.Mutex.with<ExchangeState, Option<ActiveExchange>>(session.state, |mut st: ExchangeState| -> Option<ActiveExchange> {
-                    let same_conn: bool = match st.upgrades.get_view(cid.slot) {
-                        .Some(act) => act.meta.conn_id == cid,
-                        .None => false,
-                    }
-                    if same_conn { st.upgrades.remove(cid.slot) } else { Option.None }
-                })
-                match entry {
-                    .Some(act) => {
-                        if Exchange.on_upgrade(act.meta, act.flight, move value) is .Some(leftover) {
-                            unconsumed.push(move leftover)
-                        }
-                    },
-                    .None => unconsumed.push(move value),
-                }
-            }
-        }
-        move unconsumed
+        let closed = if r.closed_streams.len() > 0 { r.take_closed_streams() } else { Vec.new() }
+        let detached = if r.detached.len() > 0 { r.take_detached() } else { Vec.new() }
+        exchange_deliver_events(session, reactor_id, move closed, move detached)
     }
+}
+
+/// Delivers closed-stream and upgrade-detach notifications for either the `Poll` or `io_uring`
+/// reactor, returning any unmatched or declined [[DetachedConn]] handles for the caller to close.
+priv fn exchange_deliver_events(
+    session: ExchangeSession,
+    reactor_id: u64,
+    move closed: Vec<ClosedStream>,
+    move detached: Vec<DetachedConn>,
+) -> Vec<DetachedConn> needs { Exchange, SseHub, PipeLane } {
+    for ev in closed {
+        SseHub.unsubscribe_all(ev.id)
+        let (entry, was_pipe): (Option<ActiveExchange>, bool) = std.sync.Mutex.with<ExchangeState, (Option<ActiveExchange>, bool)>(session.state, { mut st: ExchangeState =>
+            let raw_id: u64 = ev.id.raw()
+            let _ = st.pulls.remove(raw_id)
+            let _ = st.workers.remove(raw_id)
+            let had_pipe = st.remove_pipe(raw_id)
+            (st.streams.remove(raw_id), had_pipe)
+        })
+        if was_pipe {
+            PipeLane.cancel(reactor_id, ev.id)
+        }
+        if entry is .Some(act) {
+            Exchange.on_close(act.meta, ev.reason)
+        }
+    }
+    let unconsumed: Vec<DetachedConn> = Vec.new()
+    for value in move detached {
+        let cid: ConnId = value.id()
+        let entry: Option<ActiveExchange> = std.sync.Mutex.with<ExchangeState, Option<ActiveExchange>>(session.state, { mut st: ExchangeState =>
+            let same_conn: bool = match st.upgrades.get_view(cid.slot) {
+                .Some(act) => act.meta.conn_id == cid
+                .None => false
+            }
+            if same_conn { st.upgrades.remove(cid.slot) } else { .None }
+        })
+        match entry {
+            .Some(act) => {
+                if Exchange.on_upgrade(act.meta, act.flight, move value) is .Some(leftover) {
+                    unconsumed.push(move leftover)
+                }
+            }
+            .None => unconsumed.push(move value)
+        }
+    }
+    move unconsumed
 }
 
 priv fn deliver_exchange_sockets(mut r: Reactor) needs { ServiceDispatchOps, SocketTransportOps } {
@@ -875,16 +956,115 @@ priv fn exchange_encode_pull_frame(mut frame: std.bytes.Bytes, bytes: [u8], chun
     }
 }
 
+@derive(Copy, std.Eq)
+priv enum DrainState { Serving, Draining }
+
+/// Whether entering graceful drain should flush pending [[SseHub]] deliveries first (shared by
+/// [[server_begin_drain]] and [[uring_exchange_begin_drain]]).
+@derive(Copy, std.Eq)
+priv enum DrainFlush {
+    FlushFirst
+    AlreadyFlushed
+}
+
+@derive(Copy, std.Eq)
+priv enum ReplyKeep { Allow, Close }
+
+/// End-of-stream disposition for shared pull and worker pushes (excludes `Poll`-only pipe `.Keep`).
+@derive(Copy, std.Eq)
+priv enum StreamEnd { Open, Close }
+
+/// Backend-neutral stream operation executed through one effect-polymorphic closure by either the
+/// `Poll` [[Reactor]] (`needs { Poll, SocketTransportOps }`) or the Linux `io_uring` reactor
+/// (`needs { Net }`), because both backends need a single `mut` capture of their reactor state.
+///
+/// Each variant fixes its [[StreamReply]] variant (enforced by the `expect_stream_*` decoders,
+/// which trap on a mismatched adapter reply):
+/// - `IsAlive`, `IsPaused`, `UpdateConfig`, `Close` -> [[StreamReply.Flag]]
+/// - `Queued` -> [[StreamReply.Queued]]
+/// - `PushPull`, `PushHead`, `FinishWorkerKeepalive` -> [[StreamReply.Push]]
+@derive(Copy)
+priv enum StreamOp {
+    IsAlive(ConnId)
+    IsPaused(ConnId)
+    Queued(ConnId)
+    UpdateConfig { id: ConnId, config: SseConfig, role: StreamRole }
+    PushPull { id: ConnId, finish: StreamEnd }
+    PushHead { id: ConnId, finish: StreamEnd }
+    FinishWorkerKeepalive(ConnId)
+    Close { id: ConnId, reason: StreamCloseReason }
+}
+
+@derive(Copy)
+priv enum StreamReply {
+    Flag(bool)
+    Queued(Option<u64>)
+    Push(SsePush)
+}
+
+/// Unwraps [[StreamReply.Flag]]; traps if a [[StreamOp]] adapter returned a mismatched variant.
+priv fn expect_stream_flag(reply: StreamReply) -> bool {
+    match reply {
+        .Flag(v) => v
+        .Queued(_) | .Push(_) => {
+            assert false
+            false
+        }
+    }
+}
+
+/// Unwraps [[StreamReply.Queued]]; traps if a [[StreamOp]] adapter returned a mismatched variant.
+priv fn expect_stream_queued(reply: StreamReply) -> Option<u64> {
+    match reply {
+        .Queued(v) => v
+        .Flag(_) | .Push(_) => {
+            assert false
+            .None
+        }
+    }
+}
+
+/// Unwraps [[StreamReply.Push]]; traps if a [[StreamOp]] adapter returned a mismatched variant.
+priv fn expect_stream_push(reply: StreamReply) -> SsePush {
+    match reply {
+        .Push(v) => v
+        .Flag(_) | .Queued(_) => {
+            assert false
+            .Closed
+        }
+    }
+}
+
+priv fn reactor_stream_op<T: Transport>(
+    mut r: Reactor,
+    mut t: T,
+    op: StreamOp,
+    bytes: [u8],
+    now_ms: u64,
+) -> StreamReply needs { std.sys.Poll, SocketTransportOps } {
+    match op {
+        .IsAlive(id) => .Flag(r.is_stream_alive(id))
+        .IsPaused(id) => .Flag(is_stream_paused(r, id))
+        .Queued(id) => .Queued(r.stream_queued(id))
+        .UpdateConfig { id, config, role } => .Flag(reactor_update_stream_config(mut r, mut t, id, config, role is .Pull, now_ms))
+        .PushPull { id, finish } => {
+            let sf: StreamFinish = match finish { .Open => .Open, .Close => .Close }
+            .Push(push_stream_raw_core(mut r, mut t, id, bytes, now_ms, true, sf))
+        }
+        .PushHead { id, finish } => .Push(push_stream_head_core(mut r, mut t, id, bytes, now_ms, finish is .Close))
+        .FinishWorkerKeepalive(id) => .Push(finish_worker_keepalive_core(mut r, mut t, id, bytes, now_ms))
+        .Close { id, reason } => .Flag(close_stream_reason_core(mut r, mut t, id, reason))
+    }
+}
+
 /// Resumes suspended [[Outcome.Pull]] streams whose queued outbound bytes sit below
 /// `EXCHANGE_PULL_HIGH_WATER`. Returns `true` if at least one stream hit the per-turn step budget
 /// while still drained (so the caller should poll again with timeout `0`).
-priv fn pump_exchange_pulls_core<T: Transport>(
-    mut r: Reactor,
-    mut t: T,
+priv fn pump_exchange_pulls_with(
     session: ExchangeSession,
-    now_ms: u64,
-) -> bool needs { Exchange, ServiceDispatchOps, std.sys.Poll, SocketTransportOps } {
-    let active: Vec<ActivePull> = std.sync.Mutex.with<ExchangeState, Vec<ActivePull>>(session.state, |mut st: ExchangeState| -> Vec<ActivePull> {
+    host: (StreamOp, [u8]) -> StreamReply,
+) -> bool needs { Exchange } {
+    let active: Vec<ActivePull> = std.sync.Mutex.with<ExchangeState, Vec<ActivePull>>(session.state, { mut st: ExchangeState =>
         let out: Vec<ActivePull> = Vec.with_capacity(st.pulls.len())
         let clear_ids: Vec<u64> = []
         for p in st.pulls.values_view() {
@@ -913,12 +1093,12 @@ priv fn pump_exchange_pulls_core<T: Transport>(
     let has_more: bool = false
     for act in active {
         let raw_id: u64 = act.id.raw()
-        let queued: u64 = match r.stream_queued(act.id) {
-            .Some(q) => q,
+        let queued: u64 = match expect_stream_queued(host(.Queued(act.id), b"")) {
+            .Some(q) => q
             .None => {
                 exchange_remove_pull(session, raw_id)
                 continue
-            },
+            }
         }
         if queued >= EXCHANGE_PULL_HIGH_WATER {
             continue
@@ -929,81 +1109,91 @@ priv fn pump_exchange_pulls_core<T: Transport>(
         for _step in 0u64..EXCHANGE_PULL_TURN_STEPS {
             chunk.clear()
             match Exchange.pull(act.meta, act.flight, mut chunk) {
-                PullStep.More => {
+                .More => {
                     if chunk.len() > 0u64 {
                         empty_pulls = 0u64
                         exchange_encode_pull_frame(mut frame, chunk.view_of(), act.chunked, false)
-                        match push_pull_raw_core(mut r, mut t, act.id, frame.view_of(), now_ms, false) {
-                            SsePush.Sent => queued = 0u64,
-                            SsePush.Queued => {
-                                queued = r.stream_queued(act.id) ?? EXCHANGE_PULL_MAX_QUEUE_BYTES
+                        match expect_stream_push(host(.PushPull { id: act.id, finish: .Open }, frame.view_of())) {
+                            .Sent => queued = 0u64
+                            .Queued => {
+                                queued = expect_stream_queued(host(.Queued(act.id), b"")) ?? EXCHANGE_PULL_MAX_QUEUE_BYTES
                                 stopped = true
                                 break
-                            },
-                            SsePush.Overflow | SsePush.Stale | SsePush.Closed => {
+                            }
+                            .Overflow | .Stale | .Closed => {
                                 exchange_remove_pull(session, raw_id)
                                 removed = true
                                 stopped = true
                                 break
-                            },
+                            }
                         }
                     } else {
                         empty_pulls += 1u64
                         if empty_pulls >= EXCHANGE_MAX_EMPTY_PULLS {
                             exchange_remove_pull(session, raw_id)
-                            let _ = close_stream_reason_core(mut r, mut t, act.id, StreamCloseReason.Overflow)
+                            let _ = expect_stream_flag(host(.Close { id: act.id, reason: .Overflow }, b""))
                             removed = true
                             stopped = true
                             break
                         }
                     }
-                },
-                PullStep.Wait => {
+                }
+                .Wait => {
                     if chunk.len() > 0u64 {
                         empty_pulls = 0u64
                         exchange_encode_pull_frame(mut frame, chunk.view_of(), act.chunked, false)
-                        match push_pull_raw_core(mut r, mut t, act.id, frame.view_of(), now_ms, false) {
-                            SsePush.Sent | SsePush.Queued => (),
-                            SsePush.Overflow | SsePush.Stale | SsePush.Closed => {
+                        match expect_stream_push(host(.PushPull { id: act.id, finish: .Open }, frame.view_of())) {
+                            .Sent | .Queued => ()
+                            .Overflow | .Stale | .Closed => {
                                 exchange_remove_pull(session, raw_id)
                                 removed = true
-                            },
+                            }
                         }
                     }
                     stopped = true
                     break
-                },
-                PullStep.Done => {
+                }
+                .Done => {
                     exchange_encode_pull_frame(mut frame, chunk.view_of(), act.chunked, true)
                     exchange_remove_pull(session, raw_id)
-                    let _ = push_pull_raw_core(mut r, mut t, act.id, frame.view_of(), now_ms, true)
+                    let _ = expect_stream_push(host(.PushPull { id: act.id, finish: .Close }, frame.view_of()))
                     removed = true
                     stopped = true
                     break
-                },
-                PullStep.Abort => {
+                }
+                .Abort => {
                     exchange_remove_pull(session, raw_id)
-                    let _ = close_stream_reason_core(mut r, mut t, act.id, StreamCloseReason.IoError)
+                    let _ = expect_stream_flag(host(.Close { id: act.id, reason: .IoError }, b""))
                     removed = true
                     stopped = true
                     break
-                },
+                }
             }
         }
         if !removed && empty_pulls != act.empty_pulls {
-            std.sync.Mutex.with<ExchangeState, ()>(session.state, |mut st: ExchangeState| {
+            std.sync.Mutex.with<ExchangeState, ()>(session.state, { mut st: ExchangeState =>
                 if st.pulls.remove(raw_id) is .Some(prev) {
                     let _ = st.pulls.put(raw_id, ActivePull { id: prev.id, meta: prev.meta, flight: prev.flight, chunked: prev.chunked, empty_pulls, just_waited: prev.just_waited })
                 }
             })
         }
-        if !stopped && queued < EXCHANGE_PULL_HIGH_WATER && r.is_stream_alive(act.id) {
+        if !stopped && queued < EXCHANGE_PULL_HIGH_WATER && expect_stream_flag(host(.IsAlive(act.id), b"")) {
             has_more = true
         }
     }
-    if has_more {
-        r.pending_work = true
+    has_more
+}
+
+priv fn pump_exchange_pulls_core<T: Transport>(
+    mut r: Reactor,
+    mut t: T,
+    session: ExchangeSession,
+    now_ms: u64,
+) -> bool needs { Exchange, ServiceDispatchOps, std.sys.Poll, SocketTransportOps } {
+    let has_more = pump_exchange_pulls_with(session) { op, bytes =>
+        reactor_stream_op(mut r, mut t, op, bytes, now_ms)
     }
+    if has_more { r.pending_work = true }
     if r.closed_streams.len() > 0u64 || r.detached.len() > 0u64 {
         let unconsumed: Vec<DetachedConn> = ServiceDispatchOps.deliver(mut r)
         close_detached_via_transport(mut t, move unconsumed)
@@ -1016,194 +1206,202 @@ priv fn pump_exchange_pulls_sockets(mut r: Reactor, session: ExchangeSession, no
     pump_exchange_pulls_core(mut r, mut none, session, now_ms)
 }
 
-/// Pushes `res` as the only reply for `act`. With `allow_keep`, a connection whose reads are paused
-/// returns to keep-alive, unless the reactor is draining or [[Exchange.on_send]] asks to close. Every
-/// other reply says `Connection: close` and ends the stream once flushed, and an interim status left
-/// by the hook closes it unanswered with [[StreamCloseReason.IoError]].
-priv fn exchange_push_worker_reply<T: Transport>(
-    mut r: Reactor,
-    mut t: T,
+/// Pushes `res` as the only reply for `act`. With `ReplyKeep.Allow`, a connection whose reads are
+/// paused returns to keep-alive, unless the reactor is draining or [[Exchange.on_send]] asks to
+/// close. Every other reply says `Connection: close` and ends the stream once flushed, and an
+/// interim status left by the hook closes it unanswered with [[StreamCloseReason.IoError]].
+priv fn exchange_push_worker_reply(
+    drain_state: DrainState,
     session: ExchangeSession,
     act: ActiveWorker,
-    allow_keep: bool,
+    keep: ReplyKeep,
     move res: Response,
     now: Now,
     mut buf: std.bytes.Bytes,
-) needs { Exchange, SseHub, std.sys.Poll, SocketTransportOps } {
-    let can_keep: bool = allow_keep && !r.is_draining() && is_stream_paused(r, act.id)
+    host: (StreamOp, [u8]) -> StreamReply,
+) needs { Exchange, SseHub } {
+    let can_keep = keep is .Allow && drain_state is .Serving && expect_stream_flag(host(.IsPaused(act.id), b""))
     buf.clear()
     exchange_write_reply(act.meta, move res, now.date, !can_keep, act.head_only, false, mut buf)
     if buf.len() == 0u64 {
-        let _ = close_stream_reason_core(mut r, mut t, act.id, StreamCloseReason.IoError)
+        let _ = expect_stream_flag(host(.Close { id: act.id, reason: .IoError }, b""))
         return
     }
-    let keep_now: bool = can_keep && !answer_closes(buf, 0u64, act.head_only) && !answer_is_101(buf, 0u64)
+    let keep_now = can_keep && !answer_closes(buf, 0u64, act.head_only) && !answer_is_101(buf, 0u64)
     if !keep_now {
-        let _ = push_pull_raw_core(mut r, mut t, act.id, buf.view_of(), now.ms, true)
+        let _ = expect_stream_push(host(.PushPull { id: act.id, finish: .Close }, buf.view_of()))
         return
     }
     // The next request reuses this [[ConnId]], so no subscription of this one may outlive its reply.
     SseHub.unsubscribe_all(act.id)
-    if finish_worker_keepalive_core(mut r, mut t, act.id, buf.view_of(), now.ms) is SsePush.Overflow {
-        // `ServiceDispatchOps.deliver` reports the closed stream.
+    if expect_stream_push(host(.FinishWorkerKeepalive(act.id), buf.view_of())) is .Overflow {
+        // Closed-stream delivery reports the overflow.
         return
     }
     // The slot is no longer a stream, so no closed-stream notice will report the end of this request.
     let raw_id: u64 = act.id.raw()
-    let entry: Option<ActiveExchange> = std.sync.Mutex.with<ExchangeState, Option<ActiveExchange>>(session.state, |mut st: ExchangeState| -> Option<ActiveExchange> {
+    let entry: Option<ActiveExchange> = std.sync.Mutex.with<ExchangeState, Option<ActiveExchange>>(session.state, { mut st: ExchangeState =>
         st.streams.remove(raw_id)
     })
     if entry is .Some(done) {
-        Exchange.on_close(done.meta, StreamCloseReason.Closed)
+        Exchange.on_close(done.meta, .Closed)
     }
 }
 
 /// Ends `act`'s response at its `head` when no body may follow: an interim `status` closes the
 /// stream unanswered, while `HEAD` and statuses without a representation finish once `head` flushes.
 /// Either way the connection leaves [[SseHub]] at once. Returns `false` when the body may stream.
-priv fn exchange_finish_worker_head<T: Transport>(
-    mut r: Reactor,
-    mut t: T,
+priv fn exchange_finish_worker_head(
     act: ActiveWorker,
     status: u16,
     head: [u8],
-    now_ms: u64,
-) -> bool needs { SseHub, std.sys.Poll, SocketTransportOps } {
+    host: (StreamOp, [u8]) -> StreamReply,
+) -> bool needs { SseHub } {
     if !act.head_only && has_representation(status) { return false }
     SseHub.unsubscribe_all(act.id)
     if status < 200u16 {
-        let _ = close_stream_reason_core(mut r, mut t, act.id, StreamCloseReason.IoError)
+        let _ = expect_stream_flag(host(.Close { id: act.id, reason: .IoError }, b""))
         return true
     }
     // Neither the lane's reply limit nor a small SSE queue cap may reject a head with no body.
-    if reactor_update_stream_config(mut r, mut t, act.id, exchange_pull_stream_config(), true, now_ms) {
-        let _ = push_stream_head_core(mut r, mut t, act.id, head, now_ms, true)
+    if expect_stream_flag(host(.UpdateConfig { id: act.id, config: exchange_pull_stream_config(), role: .Pull }, b"")) {
+        let _ = expect_stream_push(host(.PushHead { id: act.id, finish: .Close }, head))
     }
     true
 }
 
 /// Pushes a synthesized worker rejection (`501`/`503`) under the pull stream queue cap so a
 /// small [[WorkerConfig.max_response_bytes]] cannot drop it unanswered.
-priv fn exchange_push_worker_rejection<T: Transport>(
-    mut r: Reactor,
-    mut t: T,
+priv fn exchange_push_worker_rejection(
+    drain_state: DrainState,
     session: ExchangeSession,
     act: ActiveWorker,
     status: u16,
     now: Now,
     mut buf: std.bytes.Bytes,
-) needs { Exchange, SseHub, std.sys.Poll, SocketTransportOps } {
-    if reactor_update_stream_config(mut r, mut t, act.id, exchange_pull_stream_config(), true, now.ms) {
-        exchange_push_worker_reply(mut r, mut t, session, act, false, Response.status(status), now, mut buf)
+    host: (StreamOp, [u8]) -> StreamReply,
+) needs { Exchange, SseHub } {
+    if expect_stream_flag(host(.UpdateConfig { id: act.id, config: exchange_pull_stream_config(), role: .Pull }, b"")) {
+        exchange_push_worker_reply(drain_state, session, act, .Close, Response.status(status), now, mut buf, host)
     }
 }
 
 /// Applies one worker [[Outcome]] to its live stream `act`, whose `st.streams` entry is already open.
 /// Every path closes the stream, returns the connection to keep-alive, or leaves it owned by the SSE,
 /// pull or pipe lane, so [[Exchange.on_close]] fires once.
-priv fn exchange_apply_worker_outcome<T: Transport>(
-    mut r: Reactor,
-    mut t: T,
+priv fn exchange_apply_worker_outcome(
+    reactor_id: u64,
+    drain_state: DrainState,
     session: ExchangeSession,
     act: ActiveWorker,
     move out: Outcome,
     now: Now,
     mut buf: std.bytes.Bytes,
-) needs { Exchange, SseHub, PipeLane, std.sys.Poll, SocketTransportOps } {
+    host: (StreamOp, [u8]) -> StreamReply,
+) -> bool needs { Exchange, SseHub, PipeLane } {
     let conn: ConnId = act.id
     let meta: RequestMeta = act.meta
     let raw_id: u64 = conn.raw()
     match move out {
-        Outcome.Reply(answer) => exchange_push_worker_reply(mut r, mut t, session, act, true, move answer, now, mut buf),
-        Outcome.Sse { head, config, flight } => {
+        .Reply(answer) => {
+            exchange_push_worker_reply(drain_state, session, act, .Allow, move answer, now, mut buf, host)
+            false
+        }
+        .Sse { head, config, flight } => {
             buf.clear()
             let status: u16 = exchange_write_sse_head(meta, move head, now.date, act.minor, mut buf)
-            if exchange_finish_worker_head(mut r, mut t, act, status, buf.view_of(), now.ms) { return }
-            std.sync.Mutex.with<ExchangeState, ()>(session.state, |mut st: ExchangeState| {
+            if exchange_finish_worker_head(act, status, buf.view_of(), host) { return false }
+            std.sync.Mutex.with<ExchangeState, ()>(session.state, { mut st: ExchangeState =>
                 let _ = st.streams.put(raw_id, ActiveExchange { meta, flight })
             })
-            if reactor_update_stream_config(mut r, mut t, conn, config, false, now.ms) {
-                let _ = push_stream_head_core(mut r, mut t, conn, buf.view_of(), now.ms, false)
+            if expect_stream_flag(host(.UpdateConfig { id: conn, config, role: .Sse }, b"")) {
+                let _ = expect_stream_push(host(.PushHead { id: conn, finish: .Open }, buf.view_of()))
             }
-        },
-        Outcome.Pull { head, flight } => {
+            false
+        }
+        .Pull { head, flight } => {
             buf.clear()
             let status: u16 = exchange_write_pull_head(meta, move head, now.date, act.minor, mut buf)
-            if exchange_finish_worker_head(mut r, mut t, act, status, buf.view_of(), now.ms) { return }
-            if !reactor_update_stream_config(mut r, mut t, conn, exchange_pull_stream_config(), true, now.ms) { return }
-            match push_stream_head_core(mut r, mut t, conn, buf.view_of(), now.ms, false) {
-                SsePush.Sent | SsePush.Queued => (),
-                SsePush.Overflow | SsePush.Stale | SsePush.Closed => return,
+            if exchange_finish_worker_head(act, status, buf.view_of(), host) { return false }
+            if !expect_stream_flag(host(.UpdateConfig { id: conn, config: exchange_pull_stream_config(), role: .Pull }, b"")) { return false }
+            match expect_stream_push(host(.PushHead { id: conn, finish: .Open }, buf.view_of())) {
+                .Sent | .Queued => ()
+                .Overflow | .Stale | .Closed => return false
             }
             let chunked: bool = act.minor >= 1u8
-            std.sync.Mutex.with<ExchangeState, ()>(session.state, |mut st: ExchangeState| {
+            std.sync.Mutex.with<ExchangeState, ()>(session.state, { mut st: ExchangeState =>
                 let _ = st.streams.put(raw_id, ActiveExchange { meta, flight })
                 let _ = st.pulls.put(raw_id, ActivePull { id: conn, meta, flight, chunked })
             })
             // Pulls are pumped before workers, so poll again at once for the first chunk.
-            r.pending_work = true
-        },
-        Outcome.Pipe { upstream, flight } => {
+            true
+        }
+        .Pipe { upstream, flight } => {
             if !PipeLane.is_active() {
                 client_request_zeroize(mut upstream)
-                exchange_push_worker_rejection(mut r, mut t, session, act, 501u16, now, mut buf)
-                return
+                exchange_push_worker_rejection(drain_state, session, act, 501u16, now, mut buf, host)
+                return false
             }
-            if !PipeLane.enqueue(r.id, conn, meta, move upstream, flight, act.head_only, act.minor) {
+            if !PipeLane.enqueue(reactor_id, conn, meta, move upstream, flight, act.head_only, act.minor) {
                 // Drop the stream entry first so the closed-stream notice cannot repeat this
                 // `on_close` with a different reason.
-                std.sync.Mutex.with<ExchangeState, ()>(session.state, |mut st: ExchangeState| {
+                std.sync.Mutex.with<ExchangeState, ()>(session.state, { mut st: ExchangeState =>
                     let _ = st.streams.remove(raw_id)
                 })
-                exchange_push_worker_rejection(mut r, mut t, session, act, 503u16, now, mut buf)
-                Exchange.on_close(meta, StreamCloseReason.Overflow)
-                return
+                exchange_push_worker_rejection(drain_state, session, act, 503u16, now, mut buf, host)
+                Exchange.on_close(meta, .Overflow)
+                return false
             }
-            if !reactor_update_stream_config(mut r, mut t, conn, exchange_pull_stream_config(), true, now.ms) {
-                PipeLane.cancel(r.id, conn)
-                return
+            if !expect_stream_flag(host(.UpdateConfig { id: conn, config: exchange_pull_stream_config(), role: .Pull }, b"")) {
+                PipeLane.cancel(reactor_id, conn)
+                return false
             }
-            std.sync.Mutex.with<ExchangeState, ()>(session.state, |mut st: ExchangeState| {
+            std.sync.Mutex.with<ExchangeState, ()>(session.state, { mut st: ExchangeState =>
                 let _ = st.streams.put(raw_id, ActiveExchange { meta, flight })
-                let _ = st.pipes.put(raw_id, conn)
+                st.pipes.insert(raw_id, ActivePipe { id: conn })
             })
-        },
-        Outcome.Upgrade { head, flight: _ } => {
+            false
+        }
+        .Upgrade { head, flight: _ } => {
             client_headers_zeroize(mut head.headers)
-            exchange_push_worker_rejection(mut r, mut t, session, act, 501u16, now, mut buf)
-        },
-        Outcome.Abort => {
-            let _ = close_stream_reason_core(mut r, mut t, conn, StreamCloseReason.Closed)
-        },
+            exchange_push_worker_rejection(drain_state, session, act, 501u16, now, mut buf, host)
+            false
+        }
+        .Abort => {
+            let _ = expect_stream_flag(host(.Close { id: conn, reason: .Closed }, b""))
+            false
+        }
     }
 }
 
 /// Harvests completed [[BodyPlan.Worker]] outcomes from [[WorkerLane]] and applies each one on the
 /// reactor thread with [[exchange_apply_worker_outcome]]. An outcome whose client disconnected is
 /// wiped unsent, along with any [[SseHub]] subscription its worker made after the disconnect.
-priv fn pump_exchange_workers_core<T: Transport>(
-    mut r: Reactor,
-    mut t: T,
+priv fn pump_exchange_workers_with(
+    reactor_id: u64,
+    drain_state: DrainState,
     session: ExchangeSession,
     now: Now,
-) needs { Exchange, SseHub, WorkerLane, PipeLane, ServiceDispatchOps, std.sys.Poll, SocketTransportOps } {
+    host: (StreamOp, [u8]) -> StreamReply,
+) -> bool needs { Exchange, SseHub, WorkerLane, PipeLane } {
     let was_closed: bool = WorkerLane.is_closed()
     let done: Vec<OffloadResult<Outcome>> = Vec.new()
-    let count: u64 = WorkerLane.drain_into(r.id, mut done)
+    let count: u64 = WorkerLane.drain_into(reactor_id, mut done)
     if count == 0u64 && !was_closed && !WorkerLane.is_closed() {
-        return
+        return false
     }
     let buf: std.bytes.Bytes = std.bytes.Bytes.new()
     defer { if buf.cap() > 0u64 { buf.zeroize() } }
     let drained_closed: bool = was_closed
+    let needs_poll = false
     loop {
         for item in move done {
             let OffloadResult { conn, value: outcome } = move item
             let raw_id: u64 = conn.raw()
-            let entry: Option<ActiveWorker> = std.sync.Mutex.with<ExchangeState, Option<ActiveWorker>>(session.state, |mut st: ExchangeState| -> Option<ActiveWorker> {
+            let entry: Option<ActiveWorker> = std.sync.Mutex.with<ExchangeState, Option<ActiveWorker>>(session.state, { mut st: ExchangeState =>
                 match st.workers.get_view(raw_id) {
-                    .Some(act) if act.id == conn => st.workers.remove(raw_id),
-                    _ => Option.None,
+                    .Some(act) if act.id == conn => st.workers.remove(raw_id)
+                    _ => .None
                 }
             })
             let .Some(act) = entry else {
@@ -1211,24 +1409,26 @@ priv fn pump_exchange_workers_core<T: Transport>(
                 worker_zeroize_outcome(move outcome)
                 continue
             }
-            if !r.is_stream_alive(conn) {
+            if !expect_stream_flag(host(.IsAlive(conn), b"")) {
                 SseHub.unsubscribe_all(conn)
                 worker_zeroize_outcome(move outcome)
                 continue
             }
-            exchange_apply_worker_outcome(mut r, mut t, session, act, move outcome, now, mut buf)
+            if exchange_apply_worker_outcome(reactor_id, drain_state, session, act, move outcome, now, mut buf, host) {
+                needs_poll = true
+            }
         }
         if drained_closed || !WorkerLane.is_closed() {
             break
         }
         drained_closed = true
         done = Vec.new()
-        if WorkerLane.drain_into(r.id, mut done) == 0u64 {
+        if WorkerLane.drain_into(reactor_id, mut done) == 0u64 {
             break
         }
     }
     if drained_closed {
-        let stranded: Vec<ConnId> = std.sync.Mutex.with<ExchangeState, Vec<ConnId>>(session.state, |mut st: ExchangeState| -> Vec<ConnId> {
+        let stranded: Vec<ConnId> = std.sync.Mutex.with<ExchangeState, Vec<ConnId>>(session.state, { mut st: ExchangeState =>
             let ids: Vec<ConnId> = Vec.with_capacity(st.workers.len())
             let keys: Vec<u64> = Vec.with_capacity(st.workers.len())
             for act in st.workers.values_view() {
@@ -1241,9 +1441,24 @@ priv fn pump_exchange_workers_core<T: Transport>(
             ids
         })
         for cid in stranded {
-            let _ = close_stream_reason_core(mut r, mut t, cid, StreamCloseReason.Shutdown)
+            let _ = expect_stream_flag(host(.Close { id: cid, reason: .Shutdown }, b""))
         }
     }
+    needs_poll
+}
+
+priv fn pump_exchange_workers_core<T: Transport>(
+    mut r: Reactor,
+    mut t: T,
+    session: ExchangeSession,
+    now: Now,
+) needs { Exchange, SseHub, WorkerLane, PipeLane, ServiceDispatchOps, std.sys.Poll, SocketTransportOps } {
+    let rid = r.id
+    let drain_state: DrainState = if r.is_draining() { .Draining } else { .Serving }
+    let needs_poll = pump_exchange_workers_with(rid, drain_state, session, now) { op, bytes =>
+        reactor_stream_op(mut r, mut t, op, bytes, now.ms)
+    }
+    if needs_poll { r.pending_work = true }
     if r.closed_streams.len() > 0u64 || r.detached.len() > 0u64 {
         let unconsumed: Vec<DetachedConn> = ServiceDispatchOps.deliver(mut r)
         close_detached_via_transport(mut t, move unconsumed)
@@ -1257,8 +1472,56 @@ priv fn pump_exchange_workers_sockets(mut r: Reactor, session: ExchangeSession, 
 
 priv fn exchange_remove_pipe(session: ExchangeSession, raw_id: u64) {
     std.sync.Mutex.with<ExchangeState, ()>(session.state, |mut st: ExchangeState| {
-        let _ = st.pipes.remove(raw_id)
+        let _ = st.remove_pipe(raw_id)
     })
+}
+
+@derive(Copy)
+priv enum PipeProgress { Refill, Repoll, Stop }
+
+priv fn Reactor.can_refill(r: Reactor, id: ConnId) -> bool {
+    r.stream_queued(id) is .Some(q) && q < EXCHANGE_PULL_HIGH_WATER
+}
+
+/// Only the last slice may terminate the stream. When a slice leaves more to send,
+/// move the buffer into the session; otherwise the caller can reuse or wipe it.
+priv fn PipeOutput.push<T: Transport>(
+    mut output: PipeOutput,
+    mut r: Reactor,
+    mut t: T,
+    session: ExchangeSession,
+    id: ConnId,
+    now_ms: u64,
+    now_ns: u64,
+    mut frame: std.bytes.Bytes,
+) -> PipeProgress needs { PipeLane, std.sys.Poll, SocketTransportOps } {
+    let end = output.offset + std.num.min(PIPE_MAX_READ_CHUNK_BYTES, output.bytes.len() - output.offset)
+    let last = end == output.bytes.len()
+    let finish = last && output.finish
+    exchange_encode_pull_frame(mut frame, output.bytes.view_range(output.offset, end), output.chunked, finish)
+    if finish && output.end is .KeepAlive && !r.is_draining() && is_stream_paused(r, id) {
+        exchange_remove_pipe(session, id.raw())
+        let _ = push_pull_keep_core(mut r, mut t, id, frame.view_of(), now_ms)
+        return .Stop
+    }
+    let status = push_pull_raw_core(mut r, mut t, id, frame.view_of(), now_ms, finish)
+    if finish || !(status is .Sent | .Queued) {
+        exchange_remove_pipe(session, id.raw())
+        if !output.finish { PipeLane.finish_conn(r.id, mut r.poll, id, true, now_ns) }
+        return .Stop
+    }
+    if last { return if r.can_refill(id) { .Refill } else { .Stop } }
+    std.sync.Mutex.with(session.state) { mut st =>
+        let pending = PipeOutput {
+            bytes: std.mem.take(mut output.bytes),
+            offset: end,
+            chunked: output.chunked,
+            finish: output.finish,
+            end: output.end,
+        }
+        st.pipes.insert(id.raw(), ActivePipe { id, pending: .Some(move pending), end: output.end })
+    }
+    if status is .Sent { .Repoll } else { .Stop }
 }
 
 priv fn pipe_cap_wait_ms(reactor_id: u64, now_ns: u64, base: Option<u64>) -> Option<u64> needs { PipeLane } {
@@ -1321,6 +1584,12 @@ priv fn pump_exchange_pipes_core<T: Transport>(
         if frame.cap() > 0u64 { frame.zeroize() }
     }
     for act in move actions {
+        defer {
+            if buf.cap() > PIPE_MAX_READ_CHUNK_BYTES {
+                buf.zeroize()
+                buf = std.bytes.Bytes.new()
+            }
+        }
         match move act {
             PipeAction.OpenedHead { conn, meta, status: raw_st, headers, head_only, minor, has_body } => {
                 if !r.is_stream_alive(conn) {
@@ -1344,25 +1613,57 @@ priv fn pump_exchange_pipes_core<T: Transport>(
                     let _ = close_stream_reason_core(mut r, mut t, conn, StreamCloseReason.IoError)
                     continue
                 }
+                let keep = minor >= 1
+                    && !r.is_draining()
+                    && is_stream_paused(r, conn)
+                    && !exchange_head_closes(h_out)
                 if !has_representation(status) || !has_body || head_only {
-                    exchange_write_bodyless_head(mut buf, status, now.date, minor, h_out)
+                    let end: PipeEnd = if keep && (!has_representation(status) || head_only) {
+                        .KeepAlive
+                    } else {
+                        .Close
+                    }
+                    exchange_write_bodyless_head(mut buf, status, now.date, minor, h_out, end)
                     client_headers_zeroize(mut h_out)
                     exchange_remove_pipe(session, conn.raw())
                     if has_body { PipeLane.finish_conn(rid, mut r.poll, conn, true, now_ns) }
-                    let _ = push_pull_raw_core(mut r, mut t, conn, buf.view_of(), now.ms, true)
+                    if end is .KeepAlive {
+                        let _ = push_pull_keep_core(mut r, mut t, conn, buf.view_of(), now.ms)
+                    } else {
+                        let _ = push_pull_raw_core(
+                            mut r, mut t, conn, buf.view_of(), now.ms, true,
+                        )
+                    }
                     continue
                 }
+                let end: PipeEnd = if keep { .KeepAlive } else { .Close }
+                if end is .Close && is_stream_paused(r, conn) {
+                    let pcfg = exchange_pull_stream_config()
+                    if !reactor_update_stream_config(mut r, mut t, conn, pcfg, true, now.ms) {
+                        client_headers_zeroize(mut h_out)
+                        exchange_remove_pipe(session, conn.raw())
+                        PipeLane.finish_conn(rid, mut r.poll, conn, true, now_ns)
+                        continue
+                    }
+                }
                 let rw: ResponseWriter = http.begin_response_minor(mut buf, status, now.date, minor)
-                let _ = exchange_push_head_bytes(mut buf, h_out, false)
+                let _ = exchange_push_head_bytes(mut buf, h_out, false, false)
                 client_headers_zeroize(mut h_out)
-                if minor >= 1u8 {
+                if minor >= 1 && end is .Close {
                     buf.push_str("Connection: close\r\n")
                 }
                 let cw: ChunkWriter = http.begin_chunks(mut buf, move rw)
                 abort_chunks(move cw)
                 match push_pull_raw_core(mut r, mut t, conn, buf.view_of(), now.ms, false) {
-                    SsePush.Sent | SsePush.Queued => (),
-                    SsePush.Overflow | SsePush.Stale | SsePush.Closed => {
+                    .Sent | .Queued => {
+                        if end is .KeepAlive {
+                            let raw_id = conn.raw()
+                            std.sync.Mutex.with(session.state) { mut st =>
+                                st.pipes.insert(raw_id, ActivePipe { id: conn, end: .KeepAlive })
+                            }
+                        }
+                    },
+                    .Overflow | .Stale | .Closed => {
                         exchange_remove_pipe(session, conn.raw())
                         PipeLane.finish_conn(rid, mut r.poll, conn, true, now_ns)
                     },
@@ -1390,35 +1691,30 @@ priv fn pump_exchange_pipes_core<T: Transport>(
                 buf.clear()
                 let step: PullStep = Exchange.pipe_chunk(meta, flight, chunk.view_of(), done, mut buf)
                 std.crypto.Wipe.wipe_in_place(mut chunk)
-                let chunked: bool = minor >= 1u8
-                match step {
-                    PullStep.Abort => {
-                        exchange_remove_pipe(session, raw_id)
-                        if !done { PipeLane.finish_conn(rid, mut r.poll, conn, true, now_ns) }
-                        let _ = close_stream_reason_core(mut r, mut t, conn, StreamCloseReason.IoError)
-                    },
-                    PullStep.Done => {
-                        exchange_encode_pull_frame(mut frame, buf.view_of(), chunked, true)
-                        exchange_remove_pipe(session, raw_id)
-                        if !done { PipeLane.finish_conn(rid, mut r.poll, conn, true, now_ns) }
-                        let _ = push_pull_raw_core(mut r, mut t, conn, frame.view_of(), now.ms, true)
-                    },
-                    PullStep.More | PullStep.Wait => {
-                        if done {
-                            exchange_encode_pull_frame(mut frame, buf.view_of(), chunked, true)
-                            exchange_remove_pipe(session, raw_id)
-                            let _ = push_pull_raw_core(mut r, mut t, conn, frame.view_of(), now.ms, true)
-                        } else if buf.len() > 0u64 {
-                            exchange_encode_pull_frame(mut frame, buf.view_of(), chunked, false)
-                            match push_pull_raw_core(mut r, mut t, conn, frame.view_of(), now.ms, false) {
-                                SsePush.Sent | SsePush.Queued => (),
-                                SsePush.Overflow | SsePush.Stale | SsePush.Closed => {
-                                    exchange_remove_pipe(session, raw_id)
-                                    PipeLane.finish_conn(rid, mut r.poll, conn, true, now_ns)
-                                },
-                            }
+                if !done && step is .Done | .Abort {
+                    PipeLane.finish_conn(rid, mut r.poll, conn, true, now_ns)
+                }
+                if step is .Abort {
+                    exchange_remove_pipe(session, raw_id)
+                    let _ = close_stream_reason_core(mut r, mut t, conn, .IoError)
+                    continue
+                }
+                let finish = done || step is .Done
+                if finish || !buf.is_empty() {
+                    let end = std.sync.Mutex.with(session.state) { st =>
+                        match st.pipes.get_view(raw_id) {
+                            .Some(pipe) => pipe.end,
+                            .None => PipeEnd.Close,
                         }
-                    },
+                    }
+                    let output = PipeOutput {
+                        bytes: std.mem.take(mut buf),
+                        chunked: minor >= 1,
+                        finish,
+                        end,
+                    }
+                    let _ = output.push(mut r, mut t, session, conn, now.ms, now_ns, mut frame)
+                    buf = move output.bytes
                 }
             },
             PipeAction.Abort { conn } => {
@@ -1428,18 +1724,28 @@ priv fn pump_exchange_pipes_core<T: Transport>(
         }
     }
 
-    // Backpressure refill: only request another upstream chunk when downstream queue < high water.
-    let active_ids: Vec<ConnId> = std.sync.Mutex.with<ExchangeState, Vec<ConnId>>(session.state, |mut st: ExchangeState| -> Vec<ConnId> {
-        let out: Vec<ConnId> = Vec.with_capacity(st.pipes.len())
-        for cid in st.pipes.values_view() {
-            out.push(cid)
-        }
-        out
-    })
     let ready_conns: Vec<ConnId> = []
-    for cid in active_ids {
-        if r.stream_queued(cid) is .Some(q) && q < EXCHANGE_PULL_HIGH_WATER {
-            ready_conns.push(cid)
+    let pending: Vec<(ConnId, PipeOutput)> = []
+    std.sync.Mutex.with(session.state) { mut st =>
+        let pipes = st.pipes.values_view_mut()
+        for pipe in mut pipes {
+            if r.can_refill(pipe.id) {
+                if pipe.pending.take() is .Some(output) {
+                    pending.push((pipe.id, move output))
+                } else {
+                    ready_conns.push(pipe.id)
+                }
+            }
+        }
+    }
+    let more_output = false
+    for (id, output) in move pending {
+        let progress = output.push(mut r, mut t, session, id, now.ms, now_ns, mut frame)
+        output.bytes.zeroize()
+        match progress {
+            .Refill => ready_conns.push(id),
+            .Repoll => more_output = true,
+            .Stop => (),
         }
     }
     let aborts: Vec<ConnId> = []
@@ -1453,7 +1759,7 @@ priv fn pump_exchange_pipes_core<T: Transport>(
         let unconsumed: Vec<DetachedConn> = ServiceDispatchOps.deliver(mut r)
         close_detached_via_transport(mut t, move unconsumed)
     }
-    let more: bool = more_step || more_refill
+    let more: bool = more_step || more_refill || more_output
     if more {
         r.pending_work = true
     }
@@ -1465,10 +1771,21 @@ priv fn pump_exchange_pipes_sockets(mut r: Reactor, session: ExchangeSession, no
     pump_exchange_pipes_core(mut r, mut none, session, now, now_ns)
 }
 
-priv fn claim_sse_hub(reactor_id: u64) needs { SseHub } fails { std.sys.IoError } {
-    if !SseHub.claim_reactor(reactor_id) {
+priv fn claim_sse_hub(reactor_id: u64, move wake: OffloadWake) needs { SseHub } fails { std.sys.IoError } {
+    if !SseHub.claim_reactor(reactor_id, move wake) {
         fail std.sys.io(std.sys.IoKind.Invalid, "SseHub is already bound to another Reactor")
     }
+}
+
+/// Claims [[SseHub]] for `r`, attaching `r`'s [[std.sys.Waker]] only when [[SseHub.is_active]] is
+/// `true` so [[SseHub.None]] avoids opening a wake descriptor.
+priv fn claim_sse_hub_reactor(mut r: Reactor) needs { SseHub } fails { std.sys.IoError } {
+    let wake = if SseHub.is_active() {
+        OffloadWake.from_waker(r.waker()?)
+    } else {
+        OffloadWake.none()
+    }
+    claim_sse_hub(r.id, move wake)?
 }
 
 priv fn claim_worker_lane(reactor_id: u64, move wake: OffloadWake) -> bool needs { WorkerLane } fails { std.sys.IoError } {
@@ -1488,7 +1805,8 @@ priv fn claim_worker_lane(reactor_id: u64, move wake: OffloadWake) -> bool needs
 /// is closed through `t`.
 ///
 /// Claims single-reactor ownership of [[SseHub]] for `r.id()` (failing with `IoKind.Invalid` if
-/// another reactor already owns it) and retains that claim until the caller calls
+/// another reactor already owns it), passing [[OffloadWake.none]] to preserve any [[OffloadWake]]
+/// handle the caller already attached, and retains that claim until the caller calls
 /// `SseHub.release_reactor(r.id())` ([[serve_exchange_on]] releases automatically on exit).
 /// When [[WorkerLane]] is active, also claims ownership of the lane for `r.id()` (using
 /// [[OffloadWake.none]] unless the caller already attached a reactor [[std.sys.Waker]]), rejecting
@@ -1503,7 +1821,7 @@ priv fn claim_worker_lane(reactor_id: u64, move wake: OffloadWake) -> bool needs
 /// [[Reactor.release_pipe_lane]] before closing `r` ([[serve_exchange_on]] and [[BoundServer]]
 /// release automatically on exit).
 pub fn Reactor.dispatch_exchange<T: Transport>(mut r: Reactor, mut t: T, router: Router, session: ExchangeSession, now: Now) needs { Exchange, SseHub, WorkerLane, PipeLane, std.sys.Poll } fails { std.sys.IoError } {
-    claim_sse_hub(r.id)?
+    claim_sse_hub(r.id, OffloadWake.none())?
     let rid: u64 = r.id
     try {
         let _ = claim_worker_lane(rid, OffloadWake.none())?
@@ -1529,7 +1847,7 @@ pub fn Reactor.dispatch_exchange<T: Transport>(mut r: Reactor, mut t: T, router:
 
 /// Like [[Reactor.dispatch_exchange]], using [[SocketTransport]].
 pub fn Reactor.dispatch_exchange_sockets(mut r: Reactor, t: SocketTransport, router: Router, session: ExchangeSession, now: Now) needs { Exchange, SseHub, WorkerLane, PipeLane, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
-    claim_sse_hub(r.id)?
+    claim_sse_hub(r.id, OffloadWake.none())?
     let rid: u64 = r.id
     let none: NoTransport = NoTransport {}
     try {
@@ -1561,21 +1879,46 @@ pub fn Reactor.release_pipe_lane(mut r: Reactor) needs { PipeLane } {
     PipeLane.release_reactor(r.id, mut r.poll)
 }
 
-priv fn serve_exchange_router_on(listener: std.os.Fd, router: Router, options: ServeOptions) needs { Exchange, Ticker, SseHub, WorkerLane, PipeLane, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
-    let session: ExchangeSession = ExchangeSession.new()
+priv fn serve_exchange_router_on(
+    lraw: i32,
+    mut owned: Option<std.os.Fd>,
+    move router: Router,
+    options: ServeOptions,
+) needs {
+    Exchange, Ticker, SseHub, WorkerLane, PipeLane, std.sys.Net, std.sys.Poll, std.sys.Clock
+} fails { std.sys.IoError } {
+    let session = ExchangeSession.new()
     defer session.close()
-    serve_exchange_session_on(listener, router, session, options)?
+    serve_exchange_session_on(lraw, mut owned, move router, session, options)?
 }
 
-priv fn serve_exchange_session_on(listener: std.os.Fd, router: Router, session: ExchangeSession, options: ServeOptions) needs { Exchange, Ticker, SseHub, WorkerLane, PipeLane, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
-    std.sys.Net.set_nonblocking(listener, true)?
-    let lraw: i32 = listener.borrow().raw_fd()
+priv fn serve_exchange_session_on(
+    lraw: i32,
+    mut owned: Option<std.os.Fd>,
+    move router: Router,
+    session: ExchangeSession,
+    options: ServeOptions,
+) needs {
+    Exchange, Ticker, SseHub, WorkerLane, PipeLane, std.sys.Net, std.sys.Poll, std.sys.Clock
+} fails { std.sys.IoError } {
     let max_conns: u64 = effective_max_conns(options.max_conns)
-    let r: Reactor = Reactor.open(options.config, lraw, max_conns)?
+    // On Linux, prefer io_uring when PipeLane is inactive and both Net and Poll are host-backed.
+    let r: Reactor = if std.os.linux() && !PipeLane.is_active() && http.uring.is_native_fd(lraw) {
+        match probe_poll()? {
+            .System => {
+                let ur = serve_exchange_uring_plain(lraw, mut owned, mut router, session, options)?
+                if ur == .Stopped { return }
+                Reactor.open(options.config, lraw, max_conns)?
+            }
+            .Custom(probe) => open_reactor_with_poller(options.config, lraw, max_conns, move probe)?
+        }
+    } else {
+        Reactor.open(options.config, lraw, max_conns)?
+    }
     let rid: u64 = r.id
     let t: SocketTransport = SocketTransport { listener: lraw }
     try {
-        claim_sse_hub(rid)?
+        claim_sse_hub_reactor(mut r)?
     } catch {
         err => {
             r.close_sockets(t)
@@ -1604,7 +1947,7 @@ priv fn serve_exchange_session_on(listener: std.os.Fd, router: Router, session: 
         let attached_pipes: bool = claim_pipe_lane(rid)?
         defer { if attached_pipes { PipeLane.release_reactor(rid, mut r.poll) } }
         let pulls_more: bool = false
-        while !r.is_drained() {
+        while keeps_serving(r) {
             let before_ns: u64 = std.sys.Clock.now()
             let before_ms: u64 = before_ns / 1_000_000u64
             let base_cap: Option<u64> = pipe_cap_wait_ms(rid, before_ns, next_wait_cap(r.is_draining(), eff_tick, before_ms, next_tick_ms))
@@ -1621,19 +1964,22 @@ priv fn serve_exchange_session_on(listener: std.os.Fd, router: Router, session: 
             if !r.is_draining() {
                 if tick_due(eff_tick, cur.ms, next_tick_ms) is .Some(ms) {
                     match Ticker.on_tick(ms) {
-                        TickAction.Stop => {
+                        .Stop => {
                             flush_sse_hub_sockets(mut r, t, cur.ms)
                             deliver_exchange_sockets(mut r)
                             r.begin_drain_sockets(t, cur.ms, options.drain_ms)
+                            close_reactor_listener(mut r, mut owned)
                             deliver_exchange_sockets(mut r)
                         },
-                        TickAction.Continue => {
+                        .Continue => {
                             next_tick_ms = next_tick_after(eff_tick, cur.ms, next_tick_ms)
                             flush_sse_hub_sockets(mut r, t, cur.ms)
                             deliver_exchange_sockets(mut r)
                         },
                     }
                 }
+            } else {
+                close_reactor_listener(mut r, mut owned)
             }
         }
     }
@@ -1642,18 +1988,30 @@ priv fn serve_exchange_session_on(listener: std.os.Fd, router: Router, session: 
 /// Serves the provided [[Exchange]] on caller-owned `listener` under `options`, driving [[Ticker]]
 /// (default [[Ticker.None]]) and flushing [[SseHub]] (default [[SseHub.None]]) each reactor turn.
 /// `listener` remains owned by the caller (never closed here).
+///
+/// On Linux, when [[PipeLane.is_active]] is `false`, [[std.sys.Net.native_fd]] returns `Some`, and
+/// [[std.sys.Poll.open]] returns a kernel-backed queue ([[std.sys.Poller.is_system]]), this runs on
+/// the `io_uring` reactor and falls back to the `Poll` [[Reactor]] if `io_uring` is unavailable.
 pub fn serve_exchange_on(listener: std.os.Fd, options: ServeOptions) needs { Exchange, Ticker, SseHub, WorkerLane, PipeLane, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, RouteConflict } {
-    let router: Router = compile_exchange()?
-    serve_exchange_router_on(listener, router, options)?
+    let router = compile_exchange()?
+    std.sys.Net.set_nonblocking(listener, true)?
+    let none: Option<std.os.Fd> = .None
+    defer drop_owned_listener(move none)
+    serve_exchange_router_on(listener.borrow().raw_fd(), mut none, move router, options)?
 }
 
 /// Compiles [[Exchange.routes]], then listens on `options.addr:port` (default [[ServeOptions]]) and
-/// serves via [[serve_exchange_on]].
+/// serves it (using the same Linux `io_uring` routing as [[serve_exchange_on]]). On graceful drain,
+/// stops accepting new connections and closes the owned listener once any outstanding accept
+/// operation is retired.
 pub fn serve_exchange(port: u16, options: ServeOptions = ServeOptions {}) needs { Exchange, Ticker, SseHub, WorkerLane, PipeLane, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, RouteConflict } {
-    let router: Router = compile_exchange()?
-    let listener: std.os.Fd = listen_on(options.addr, port)?
-    defer { std.sys.Net.close_quiet(move listener) }
-    serve_exchange_router_on(listener, router, options)?
+    let router = compile_exchange()?
+    let listener = listen_on(options.addr, port)?
+    let lraw = listener.borrow().raw_fd()
+    let owned: Option<std.os.Fd> = .Some(move listener)
+    defer drop_owned_listener(move owned)
+    if owned is .Some(fd) { std.sys.Net.set_nonblocking(fd, true)? }
+    serve_exchange_router_on(lraw, mut owned, move router, options)?
 }
 
 /// Dispatches `req` through the full in-memory HTTP/1.1 [[Conn]] pipeline against [[Exchange]],

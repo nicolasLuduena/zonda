@@ -20,8 +20,11 @@
 #import <AppKit/NSAccessibilityElement.h>
 #import <AppKit/NSCursor.h>
 #import <AppKit/NSEvent.h>
+#import <AppKit/NSMenuItem.h>
+#import <AppKit/NSUserInterfaceValidation.h>
 #import <AppKit/NSView.h>
 #import <AppKit/NSWindow.h>
+#import <Carbon/Carbon.h>
 #import <objc/runtime.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreVideo/CoreVideo.h>
@@ -330,6 +333,7 @@ extern void ui_metal_test_set_offscreen_size(UiMetal *, uint32_t pw, uint32_t ph
 extern bool ui_metal_test_atlas_state(UiMetal *, uint32_t *out_usage, uint32_t *out_storage, bool *out_needs_clear, uint64_t *out_nonzero);
 extern bool ui_metal_test_cached_frame_probe(UiMetal *, double *out_trunc_w);
 extern uint32_t ui_metal_test_size_milli(float size_pt);
+extern bool ui_metal_test_mono_postscript_name(UiMetal *m, float size_pt, char *out, size_t out_cap);
 extern bool ui_metal_test_tabular_colon(UiMetal *m, float size_pt, float *colon_center, float *zero_center);
 extern uint32_t ui_metal_test_overlay_state(UiMetal *m);
 
@@ -381,7 +385,7 @@ static bool verify_shader_startup(void) {
     // Replaying the last submission with the source-compiled shader must match
     // the embedded library. Then an actual edit must change the replay.
     ok = ok && ui_metal_reload_shaders_from_source(m, ui_shaders_msl, sizeof(ui_shaders_msl) - 1, diag, sizeof(diag)) &&
-        ui_metal_test_pipeline_count(m) == 8 &&
+        ui_metal_test_pipeline_count(m) == 9 &&
         ui_metal_read_pixels(m, &after[0][0][0], sizeof(after)) == sizeof(after) &&
         memcmp(before, after, sizeof(before)) == 0;
     NSString *green = [NSString stringWithFormat:@"#define quad_fs old_quad_fs\n%s\n#undef quad_fs\n"
@@ -899,6 +903,25 @@ static bool verify_exact_size(void) {
            ui_metal_test_size_milli(-1.0f) == 0u;
 }
 
+static bool verify_system_mono(void) {
+    UiMetal *m = ui_metal_create(NULL, 64, 32, 1, true);
+    if (!m) return false;
+    char name[128] = { 0 };
+    bool named = ui_metal_test_mono_postscript_name(m, 14.0f, name, sizeof(name));
+    const uint8_t narrow[] = "iiii", wide[] = "WWWW";
+    const uint8_t modifiers[] = "\xE2\x87\xA7\xE2\x8F\x8E";
+    float wi = ui_metal_measure_text(m, narrow, sizeof(narrow) - 1u, 14.0f, 4u, NULL, 0);
+    float ww = ui_metal_measure_text(m, wide, sizeof(wide) - 1u, 14.0f, 4u, NULL, 0);
+    float wm = ui_metal_measure_text(m, modifiers, sizeof(modifiers) - 1u, 14.0f, 4u, NULL, 0);
+    bool sf_mono = named && (strcmp(name, ".AppleSystemUIFontMonospaced-Regular") == 0 || strcmp(name, "SFMono-Regular") == 0);
+    bool ok = sf_mono &&
+              isfinite(wi) && wi > 0.0f && fabsf(wi - ww) <= 0.01f &&
+              isfinite(wm) && wm > 0.0f && fabsf(wm * 2.0f - wi) <= 0.01f;
+    if (!ok) fprintf(stderr, "system_mono failed: name=%s iiii=%f WWWW=%f modifiers=%f\n", name, wi, ww, wm);
+    ui_metal_destroy(m);
+    return ok;
+}
+
 static bool verify_tabular_colon(void) {
     UiMetal *m = ui_metal_create(NULL, 64, 64, 1, true);
     if (!m) return false;
@@ -1298,6 +1321,148 @@ static bool verify_instance_growth(void) {
     free(ss);
     ui_metal_destroy(m);
     return ok && front > 10 && front == back;
+}
+
+// Color emoji in TextRun render through the BGRA8 color-glyph atlas and dedicated oversized BGRA8
+// textures with their own hues regardless of TextRun.rgba RGB, scale opacity with TextRun.rgba[3],
+// and hit glyph_map with zero new uploads on steady frames and recolors.
+static bool verify_color_emoji(void) {
+    enum { W = 320, H = 140, PW = W * 2, PH = H * 2, N = PW * PH * 4 };
+    uint8_t *px_white = (uint8_t *)calloc(N, 1u);
+    uint8_t *px_orange = (uint8_t *)calloc(N, 1u);
+    uint8_t *px_green = (uint8_t *)calloc(N, 1u);
+    uint8_t *px_half = (uint8_t *)calloc(N, 1u);
+    UiMetal *m = ui_metal_create(NULL, W, H, 2.0f, true);
+    bool ok = px_white && px_orange && px_green && px_half && m;
+    if (!ok) goto done;
+
+    static const char s[] = "orange 😀 👍🏽 🇫🇷 🍎 text";
+    const uint32_t slen = (uint32_t)(sizeof(s) - 1u);
+    TextRun tr = run(10.0f, 16.0f, 300.0f, 32.0f, 0u, slen, 15u, 0u);
+
+    // 1. White text: builds PIPE_GLYPH + PIPE_GLYPH_COLOR (plus startup PIPE_QUAD = 3).
+    ok = ui_metal_render(m, NULL, 0, &tr, 1, (const uint8_t *)s, slen, NULL, 0, NULL, 0, false, 0) > 0 &&
+         ui_metal_read_pixels(m, px_white, N) == N &&
+         ui_metal_test_pipeline_count(m) == 3;
+    uint64_t up1 = ui_metal_test_glyph_uploads(m);
+    ok = ok && up1 >= 14u;
+
+    // 2. Second identical frame hits glyph_map with 0 new uploads.
+    ok = ok &&
+         ui_metal_render(m, NULL, 0, &tr, 1, (const uint8_t *)s, slen, NULL, 0, NULL, 0, false, 0) > 0 &&
+         ui_metal_test_glyph_uploads(m) == up1;
+
+    // 3. Recolor the run to orange (#ff8800) and green (#00dc40): 0 new uploads, ASCII changes hue, emoji stay intact.
+    tr.rgba[0] = 255u; tr.rgba[1] = 136u; tr.rgba[2] = 0u; tr.rgba[3] = 255u;
+    ok = ok &&
+         ui_metal_render(m, NULL, 0, &tr, 1, (const uint8_t *)s, slen, NULL, 0, NULL, 0, false, 0) > 0 &&
+         ui_metal_read_pixels(m, px_orange, N) == N &&
+         ui_metal_test_glyph_uploads(m) == up1;
+
+    tr.rgba[0] = 0u; tr.rgba[1] = 220u; tr.rgba[2] = 64u; tr.rgba[3] = 255u;
+    ok = ok &&
+         ui_metal_render(m, NULL, 0, &tr, 1, (const uint8_t *)s, slen, NULL, 0, NULL, 0, false, 0) > 0 &&
+         ui_metal_read_pixels(m, px_green, N) == N &&
+         ui_metal_test_glyph_uploads(m) == up1;
+
+    // 4. Half-opacity run (rgba[3] = 128): 0 new uploads, scales emoji alpha linearly.
+    tr.rgba[0] = 255u; tr.rgba[1] = 136u; tr.rgba[2] = 0u; tr.rgba[3] = 128u;
+    ok = ok &&
+         ui_metal_render(m, NULL, 0, &tr, 1, (const uint8_t *)s, slen, NULL, 0, NULL, 0, false, 0) > 0 &&
+         ui_metal_read_pixels(m, px_half, N) == N &&
+         ui_metal_test_glyph_uploads(m) == up1;
+
+    if (ok) {
+        // Pixel X bands at 2x: [16, 116) = "orange", [122, 318) = "😀 👍🏽 🇫🇷 🍎", [322, 420) = "text".
+        size_t white_l = 0, orange_l = 0, green_l = 0;
+        size_t white_r = 0, orange_r = 0, green_r = 0;
+        size_t high_chroma = 0, yellow_px = 0, blue_px = 0, red_px = 0;
+        size_t opaque_emoji = 0, half_chroma = 0;
+        bool emoji_rgb_invariant = true;
+        bool emoji_alpha_scaled = true;
+
+        for (uint32_t y = 20u; y < 104u; y++) {
+            for (uint32_t x = 16u; x < 420u; x++) {
+                const uint8_t *pw = px_white + ((size_t)y * PW + x) * 4u;
+                const uint8_t *po = px_orange + ((size_t)y * PW + x) * 4u;
+                const uint8_t *pg = px_green + ((size_t)y * PW + x) * 4u;
+                const uint8_t *ph = px_half + ((size_t)y * PW + x) * 4u;
+                if (x < 116u || x >= 322u) {
+                    bool left = x < 116u;
+                    if (pw[3] > 80u && abs((int)pw[2] - (int)pw[1]) <= 2 && abs((int)pw[1] - (int)pw[0]) <= 2) {
+                        if (left) white_l++; else white_r++;
+                    }
+                    if (po[2] > 140u && po[1] > 50u && po[0] < 16u) {
+                        if (left) orange_l++; else orange_r++;
+                    }
+                    if (pg[1] > 140u && pg[2] < 24u && pg[0] < 110u) {
+                        if (left) green_l++; else green_r++;
+                    }
+                } else if (x >= 122u && x < 318u) {
+                    if (memcmp(pw, po, 4u) != 0 || memcmp(pw, pg, 4u) != 0) emoji_rgb_invariant = false;
+                    int b = pw[0], g = pw[1], r = pw[2], a = pw[3];
+                    int hi = r > g ? (r > b ? r : b) : (g > b ? g : b);
+                    int lo = r < g ? (r < b ? r : b) : (g < b ? g : b);
+                    if (a > 128 && hi - lo > 40) high_chroma++;
+                    if (a > 180 && r > 180 && g > 140 && b < 90) yellow_px++;
+                    if (a > 180 && b > 130 && b > r + 40) blue_px++;
+                    if (a > 180 && r > 160 && r > g + 50 && r > b + 50) red_px++;
+                    if (a == 255) {
+                        opaque_emoji++;
+                        if (ph[3] < 127u || ph[3] > 129u) emoji_alpha_scaled = false;
+                    }
+                    if (abs((int)ph[3] * 255 - a * 128) > 510) emoji_alpha_scaled = false;
+                    int hhi = ph[2] > ph[1] ? (ph[2] > ph[0] ? ph[2] : ph[0]) : (ph[1] > ph[0] ? ph[1] : ph[0]);
+                    int hlo = ph[2] < ph[1] ? (ph[2] < ph[0] ? ph[2] : ph[0]) : (ph[1] < ph[0] ? ph[1] : ph[0]);
+                    if (ph[3] > 64u && hhi - hlo > 25) half_chroma++;
+                }
+            }
+        }
+        if (!(white_l > 80u && orange_l > 80u && green_l > 80u &&
+              white_r > 40u && orange_r > 40u && green_r > 40u &&
+              emoji_rgb_invariant && high_chroma > 300u &&
+              yellow_px > 40u && blue_px > 25u && red_px > 40u &&
+              opaque_emoji > 200u && emoji_alpha_scaled && half_chroma > 200u)) {
+            fprintf(stderr,
+                "verify_color_emoji failed: wl=%zu/%zu/%zu wr=%zu/%zu/%zu inv=%d chroma=%zu y=%zu b=%zu r=%zu op=%zu ascale=%d hchroma=%zu\n",
+                white_l, orange_l, green_l, white_r, orange_r, green_r,
+                emoji_rgb_invariant, high_chroma, yellow_px, blue_px, red_px,
+                opaque_emoji, emoji_alpha_scaled, half_chroma);
+            ok = false;
+        }
+    }
+
+    // 5. Oversized color emoji (>124 px at 2x) exercises the dedicated BGRA8 large_glyph_tex path.
+    if (ok) {
+        static const char flag_s[] = "🇫🇷";
+        TextRun big = run(12.0f, 8.0f, 240.0f, 124.0f, 0u, (uint32_t)(sizeof(flag_s) - 1u), 96u, 0u);
+        big.rgba[0] = 0u; big.rgba[1] = 220u; big.rgba[2] = 64u; big.rgba[3] = 255u;
+        ok = ui_metal_render(m, NULL, 0, &big, 1, (const uint8_t *)flag_s, sizeof(flag_s) - 1u, NULL, 0, NULL, 0, false, 0) > 0 &&
+             ui_metal_read_pixels(m, px_green, N) == N &&
+             ui_metal_test_large_glyph_count(m) == 1u;
+        uint64_t up_big = ui_metal_test_glyph_uploads(m);
+        ok = ok && up_big == up1 + 1u &&
+             ui_metal_render(m, NULL, 0, &big, 1, (const uint8_t *)flag_s, sizeof(flag_s) - 1u, NULL, 0, NULL, 0, false, 0) > 0 &&
+             ui_metal_test_glyph_uploads(m) == up_big;
+        size_t big_blue = 0, big_red = 0;
+        for (size_t i = 0; ok && i < (size_t)N; i += 4u) {
+            int b = px_green[i], g = px_green[i + 1u], r = px_green[i + 2u], a = px_green[i + 3u];
+            if (a > 200 && b > 140 && b > r + 40) big_blue++;
+            if (a > 200 && r > 160 && r > g + 50 && r > b + 50) big_red++;
+        }
+        if (ok && !(big_blue > 500u && big_red > 500u)) {
+            fprintf(stderr, "verify_color_emoji oversized failed: blue=%zu red=%zu\n", big_blue, big_red);
+            ok = false;
+        }
+    }
+
+done:
+    ui_metal_destroy(m);
+    free(px_half);
+    free(px_green);
+    free(px_orange);
+    free(px_white);
+    return ok;
 }
 
 static void count_post_pass(
@@ -2965,9 +3130,33 @@ static void *poster_thread(void *raw) {
 @interface SmokeFakeWindow : NSObject
 @property (nonatomic, assign) BOOL inLiveResize;
 @property (nonatomic, assign) NSWindowStyleMask styleMask;
+#ifdef UI_METAL_TEST
+@property (nonatomic, strong) NSToolbar *toolbar;
+@property (nonatomic, assign) NSRect frame;
+@property (nonatomic, assign) CGFloat toolbarFrameDelta;
+@property (nonatomic, assign) BOOL rejectNilToolbar;
+@property (nonatomic, assign) uint32_t setFrameCount;
+@property (nonatomic, assign) BOOL lastSetFrameDisplay;
+#endif
 @end
 
 @implementation SmokeFakeWindow
+#ifdef UI_METAL_TEST
+- (void)setToolbar:(NSToolbar *)toolbar {
+    if (!toolbar && self.rejectNilToolbar) return;
+    if ((_toolbar != nil) != (toolbar != nil) && self.toolbarFrameDelta != 0.0) {
+        CGFloat d = toolbar ? self.toolbarFrameDelta : -self.toolbarFrameDelta;
+        _frame.origin.y -= d;
+        _frame.size.height += d;
+    }
+    _toolbar = toolbar;
+}
+- (void)setFrame:(NSRect)frame display:(BOOL)flag {
+    _frame = frame;
+    self.setFrameCount++;
+    self.lastSetFrameDisplay = flag;
+}
+#endif
 @end
 
 #ifdef UI_METAL_TEST
@@ -2982,6 +3171,253 @@ extern bool ui_shell_test_icon_ready_wake(void);
 extern bool ui_shell_test_ime_repeat(void);
 extern bool ui_shell_test_modal_present_no_glyph_budget(void);
 #endif
+
+#ifdef UI_METAL_TEST
+@interface SmokeFakeToolbar : NSObject
+@property (nonatomic, copy) NSString *identifier;
+@property (nonatomic, weak) id delegate;
+@property (nonatomic, copy) NSArray *items;
+@end
+
+@implementation SmokeFakeToolbar
+@end
+
+// Exercises UiWinDelegate's empty unified-toolbar detach/restore across full screen without WindowServer.
+static bool verify_fullscreen_toolbar_delegate(void) {
+    @autoreleasepool {
+        Class cls = NSClassFromString(@"UiWinDelegate");
+        if (!cls) return false;
+        id<SmokeUiWinDelegate> del = [[cls alloc] init];
+        if (![del respondsToSelector:@selector(windowWillEnterFullScreen:)]) return false;
+        if (![del respondsToSelector:@selector(windowDidExitFullScreen:)]) return false;
+
+        static const char title[] = "FsTb";
+        uint64_t h = blood_ui_open(64u, 64u, (const uint8_t *)title, sizeof(title) - 1,
+            UI_WINDOW_STANDARD | UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_UNIFIED_TOOLBAR);
+        if (h == 0uLL) return false;
+        bool ok = true;
+
+        SmokeFakeWindow *win = [[SmokeFakeWindow alloc] init];
+        NSRect base = NSMakeRect(100.0, 200.0, 800.0, 600.0);
+        win.frame = base;
+        win.toolbarFrameDelta = 24.0;
+        SmokeFakeToolbar *tb = [[SmokeFakeToolbar alloc] init];
+        tb.identifier = @"blood.unified";
+        tb.items = @[];
+        win.toolbar = (NSToolbar *)(id)tb;
+        win.frame = base;
+        win.setFrameCount = 0u;
+
+        NSNotification *enterNote = [NSNotification notificationWithName:NSWindowWillEnterFullScreenNotification object:win];
+        NSNotification *exitNote = [NSNotification notificationWithName:NSWindowDidExitFullScreenNotification object:win];
+        del.shellHandle = h;
+
+        // 1. Mismatched or unattached window is ignored.
+        [del windowWillEnterFullScreen:enterNote];
+        ok = ok && (id)win.toolbar == tb;
+
+        ui_shell_test_set_cursor_view(h, (__bridge void *)win, NULL, NULL);
+        SmokeFakeWindow *other = [[SmokeFakeWindow alloc] init];
+        other.toolbar = (NSToolbar *)(id)tb;
+        NSNotification *otherNote = [NSNotification notificationWithName:NSWindowWillEnterFullScreenNotification object:other];
+        [del windowWillEnterFullScreen:otherNote];
+        ok = ok && (id)other.toolbar == tb && (id)win.toolbar == tb;
+
+        // 2. Non-unified window, custom identifier, delegate-backed, or non-empty toolbars stay attached.
+        tb.identifier = @"custom.toolbar";
+        [del windowWillEnterFullScreen:enterNote];
+        ok = ok && (id)win.toolbar == tb;
+        tb.identifier = @"blood.unified";
+        NSObject *tbDel = [[NSObject alloc] init];
+        tb.delegate = tbDel;
+        [del windowWillEnterFullScreen:enterNote];
+        ok = ok && (id)win.toolbar == tb;
+        tb.delegate = nil;
+        tb.items = @[@"item"];
+        [del windowWillEnterFullScreen:enterNote];
+        ok = ok && (id)win.toolbar == tb;
+        tb.items = @[];
+
+        // 3. Enter full screen detaches empty blood.unified toolbar and preserves frame; repeat is idempotent.
+        win.setFrameCount = 0u;
+        [del windowWillEnterFullScreen:enterNote];
+        ok = ok && win.toolbar == nil && NSEqualRects(win.frame, base) && win.setFrameCount == 1u && !win.lastSetFrameDisplay;
+        [del windowWillEnterFullScreen:enterNote];
+        ok = ok && win.toolbar == nil;
+
+        // 4. Failed exit while still fullscreen keeps toolbar detached; exit while flag still set also keeps it detached.
+        win.styleMask = NSWindowStyleMaskFullScreen;
+        [del windowDidFailToExitFullScreen:(NSWindow *)(id)win];
+        ok = ok && win.toolbar == nil;
+        [del windowDidExitFullScreen:exitNote];
+        ok = ok && win.toolbar == nil;
+
+        // 5. Exit full screen restores the exact toolbar and preserves frame; repeat is idempotent.
+        win.styleMask = 0;
+        win.setFrameCount = 0u;
+        [del windowDidExitFullScreen:exitNote];
+        ok = ok && (id)win.toolbar == tb && NSEqualRects(win.frame, base) && win.setFrameCount == 1u && !win.lastSetFrameDisplay;
+        [del windowDidExitFullScreen:exitNote];
+        ok = ok && (id)win.toolbar == tb && win.setFrameCount == 1u;
+
+        // 6. Failed enter restores toolbar BEFORE notifying observers, and an observer may close synchronously.
+        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+        __block BOOL restoredBeforeNotify = NO;
+        __block uint32_t failCount = 0u;
+        id obs = [nc addObserverForName:@UI_MAC_WINDOW_DID_FAIL_TO_ENTER_FULLSCREEN_NOTIFICATION
+                                 object:win
+                                  queue:nil
+                             usingBlock:^(NSNotification *note) {
+            (void)note;
+            failCount++;
+            restoredBeforeNotify = ((id)win.toolbar == tb && NSEqualRects(win.frame, base));
+        }];
+        [del windowWillEnterFullScreen:enterNote];
+        ok = ok && win.toolbar == nil;
+        [del windowDidFailToEnterFullScreen:(NSWindow *)(id)win];
+        ok = ok && failCount == 1u && restoredBeforeNotify && (id)win.toolbar == tb;
+        [nc removeObserver:obs];
+
+        uint64_t hClose = blood_ui_open(64u, 64u, (const uint8_t *)title, sizeof(title) - 1,
+            UI_WINDOW_STANDARD | UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_UNIFIED_TOOLBAR);
+        ok = ok && hClose != 0uLL;
+        if (hClose != 0uLL) {
+            SmokeFakeWindow *cw = [[SmokeFakeWindow alloc] init];
+            cw.frame = base;
+            cw.toolbar = (NSToolbar *)(id)tb;
+            ui_shell_test_set_cursor_view(hClose, (__bridge void *)cw, NULL, NULL);
+            del.shellHandle = hClose;
+            __block BOOL closeSawRestored = NO;
+            __block uint64_t pendingClose = hClose;
+            id cobs = [nc addObserverForName:@UI_MAC_WINDOW_DID_FAIL_TO_ENTER_FULLSCREEN_NOTIFICATION
+                                      object:cw
+                                       queue:nil
+                                  usingBlock:^(NSNotification *note) {
+                (void)note;
+                closeSawRestored = ((id)cw.toolbar == tb);
+                uint64_t target = pendingClose;
+                pendingClose = 0uLL;
+                ui_shell_test_set_cursor_view(target, NULL, NULL, NULL);
+                blood_ui_close(target);
+            }];
+            [del windowWillEnterFullScreen:[NSNotification notificationWithName:NSWindowWillEnterFullScreenNotification object:cw]];
+            ok = ok && cw.toolbar == nil;
+            [del windowDidFailToEnterFullScreen:(NSWindow *)(id)cw];
+            [nc removeObserver:cobs];
+            ok = ok && closeSawRestored && pendingClose == 0uLL && (id)cw.toolbar == tb
+                && blood_ui_post_event(hClose, 1u, 0, 0, 0) == 0uLL;
+            del.shellHandle = h;
+        }
+
+        // 7. External toolbar installed while in full screen is not clobbered and stashed toolbar is dropped.
+        SmokeFakeToolbar *replacement = [[SmokeFakeToolbar alloc] init];
+        replacement.identifier = @"external";
+        [del windowWillEnterFullScreen:enterNote];
+        ok = ok && win.toolbar == nil;
+        win.toolbar = (NSToolbar *)(id)replacement;
+        [del windowDidExitFullScreen:exitNote];
+        ok = ok && (id)win.toolbar == replacement;
+        win.toolbar = nil;
+        [del windowDidExitFullScreen:exitNote];
+        ok = ok && win.toolbar == nil;
+        win.toolbar = (NSToolbar *)(id)tb;
+        win.frame = base;
+
+        // 8. Non-unified shell ignores even an empty blood.unified toolbar.
+        uint64_t hPlain = blood_ui_open(64u, 64u, (const uint8_t *)title, sizeof(title) - 1,
+            UI_WINDOW_STANDARD | UI_WINDOW_HEADLESS_DAEMON);
+        ok = ok && hPlain != 0uLL;
+        if (hPlain != 0uLL) {
+            ui_shell_test_set_cursor_view(hPlain, (__bridge void *)other, NULL, NULL);
+            del.shellHandle = hPlain;
+            [del windowWillEnterFullScreen:otherNote];
+            ok = ok && (id)other.toolbar == tb;
+            ui_shell_test_set_cursor_view(hPlain, NULL, NULL, NULL);
+            blood_ui_close(hPlain);
+        }
+
+        // 8b. Rejected detach (toolbar stayed non-nil) does not retain a stale stashed toolbar.
+        del.shellHandle = h;
+        win.rejectNilToolbar = YES;
+        [del windowWillEnterFullScreen:enterNote];
+        ok = ok && (id)win.toolbar == tb;
+        win.rejectNilToolbar = NO;
+        win.toolbar = nil;
+        [del windowDidExitFullScreen:exitNote];
+        ok = ok && win.toolbar == nil;
+        win.toolbar = (NSToolbar *)(id)tb;
+
+        // 8c. Floating panel with UI_WINDOW_UNIFIED_TOOLBAR ignores empty blood.unified toolbar.
+        uint64_t hPanel = blood_ui_open(64u, 64u, (const uint8_t *)title, sizeof(title) - 1,
+            UI_WINDOW_FLOATING_PANEL | UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_UNIFIED_TOOLBAR);
+        ok = ok && hPanel != 0uLL;
+        if (hPanel != 0uLL) {
+            ui_shell_test_set_cursor_view(hPanel, (__bridge void *)other, NULL, NULL);
+            del.shellHandle = hPanel;
+            [del windowWillEnterFullScreen:otherNote];
+            ok = ok && (id)other.toolbar == tb;
+            ui_shell_test_set_cursor_view(hPanel, NULL, NULL, NULL);
+            blood_ui_close(hPanel);
+        }
+
+        // 8d. Becoming key mid-enter does not restore early; background tab / direct fullscreen syncs on becomeKey and didEnter;
+        //     zero toolbarFrameDelta skips setFrame:display:.
+        NSNotification *didEnterNote = [NSNotification notificationWithName:NSWindowDidEnterFullScreenNotification object:win];
+        NSNotification *keyNote = [NSNotification notificationWithName:NSWindowDidBecomeKeyNotification object:win];
+        win.toolbarFrameDelta = 0.0;
+        win.setFrameCount = 0u;
+        win.styleMask = 0;
+        del.shellHandle = h;
+        [del windowWillEnterFullScreen:enterNote];
+        ok = ok && win.toolbar == nil && win.setFrameCount == 0u;
+        // Mid-enter (before NSWindowStyleMaskFullScreen is set): didBecomeKey must keep toolbar stashed.
+        [del windowDidBecomeKey:keyNote];
+        ok = ok && win.toolbar == nil;
+        // Complete enter, then simulate exiting full screen from another tab (didExit skipped on this tab).
+        win.styleMask = NSWindowStyleMaskFullScreen;
+        [del windowDidEnterFullScreen:didEnterNote];
+        ok = ok && win.toolbar == nil;
+        win.styleMask = 0;
+        [del windowDidBecomeKey:keyNote];
+        ok = ok && (id)win.toolbar == tb && win.setFrameCount == 0u;
+        // Background tab enters full screen via another tab (willEnter skipped): becomeKey stashes.
+        win.styleMask = NSWindowStyleMaskFullScreen;
+        [del windowDidBecomeKey:keyNote];
+        ok = ok && win.toolbar == nil;
+        win.styleMask = 0;
+        [del windowDidExitFullScreen:exitNote];
+        ok = ok && (id)win.toolbar == tb;
+        // Direct restore into full screen (didEnter without prior willEnter): didEnter stashes.
+        win.styleMask = NSWindowStyleMaskFullScreen;
+        [del windowDidEnterFullScreen:didEnterNote];
+        ok = ok && win.toolbar == nil;
+        win.styleMask = 0;
+        [del windowDidExitFullScreen:exitNote];
+        ok = ok && (id)win.toolbar == tb;
+        win.toolbarFrameDelta = 24.0;
+
+        // 9. Closing while in full screen releases the stashed toolbar without restoring or leaking.
+        __weak SmokeFakeToolbar *weakTb = nil;
+        @autoreleasepool {
+            SmokeFakeToolbar *ephemeral = [[SmokeFakeToolbar alloc] init];
+            ephemeral.identifier = @"blood.unified";
+            ephemeral.items = @[];
+            weakTb = ephemeral;
+            other.toolbar = nil;
+            win.toolbar = (NSToolbar *)(id)ephemeral;
+            del.shellHandle = h;
+            [del windowWillEnterFullScreen:enterNote];
+            ok = ok && win.toolbar == nil;
+            del.shellHandle = 0uLL;
+            ui_shell_test_set_cursor_view(h, NULL, NULL, NULL);
+            blood_ui_close(h);
+        }
+        ok = ok && win.toolbar == nil && weakTb == nil;
+        return ok;
+    }
+}
+#endif
+
 
 // Exercises UiWinDelegate's failed full-screen transition callbacks without touching WindowServer.
 static bool verify_fullscreen_fail_delegate(void) {
@@ -3090,6 +3526,9 @@ static bool verify_fullscreen_fail_delegate(void) {
         if (h != 0uLL) blood_ui_close(h);
         [nc removeObserver:enter_obs];
         [nc removeObserver:exit_obs];
+#ifdef UI_METAL_TEST
+        ok = ok && verify_fullscreen_toolbar_delegate();
+#endif
         return ok;
     }
 }
@@ -3212,6 +3651,10 @@ static bool verify_scroll_phase_encoding(void) {
 }
 @end
 
+@interface NSView (SmokeCursorMetalHandle)
+@property (nonatomic, assign) uint64_t shellHandle;
+@end
+
 #ifdef UI_METAL_TEST
 typedef struct {
     __unsafe_unretained SmokeFakeCursorWindow *win;
@@ -3243,10 +3686,6 @@ static void smoke_mv_add_cursor_rect(id self, SEL _cmd, NSRect rect, NSCursor *c
 static void smoke_mv_discard_cursor_rects(id self, SEL _cmd) {
     (void)self; (void)_cmd;
 }
-
-@interface NSView (SmokeCursorMetalHandle)
-@property (nonatomic, assign) uint64_t shellHandle;
-@end
 
 static Class smoke_cursor_metal_view_class(void) {
     static Class sub = Nil;
@@ -3715,6 +4154,95 @@ static bool verify_pointer_cursor_and_a11y_rects(void) {
     }
 }
 
+// Exercises UiMetalView's standard Edit menu responder actions and validation without AppKit windows.
+static bool verify_edit_menu_actions(void) {
+    @autoreleasepool {
+        Class mvCls = NSClassFromString(@"UiMetalView");
+        if (!mvCls) return false;
+        static const char title[] = "Edit";
+        uint64_t h = blood_ui_open(128u, 64u, (const uint8_t *)title, sizeof(title) - 1,
+            UI_WINDOW_STANDARD | UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_SCALE_1X);
+        if (!h) return false;
+        bool ok = true;
+        // Switch headless shell out of scripted mode so blood_ui_poll drains queued inbox events.
+        HostEvent ev[16];
+        memset(ev, 0, sizeof(ev));
+        if (blood_ui_post_event(h, 1uLL, 0uLL, 0, 0) != 1uLL) ok = false;
+        if (blood_ui_poll(h, 0uLL, ev, 16uLL) != 1uLL) ok = false;
+
+        NSView *root = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 128, 64)];
+        NSView *mv = [[mvCls alloc] initWithFrame:NSMakeRect(0, 0, 128, 64)];
+        NSView *sib = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 64, 32)];
+        mv.shellHandle = h;
+        [root addSubview:mv];
+        [root addSubview:sib];
+
+        const struct {
+            SEL sel;
+            uint32_t mods;
+            int32_t ch;
+            int32_t kc;
+        } cases[] = {
+            { @selector(undo:),      UI_MOD_CMD,                'z', kVK_ANSI_Z },
+            { @selector(redo:),      UI_MOD_CMD | UI_MOD_SHIFT, 'z', kVK_ANSI_Z },
+            { @selector(cut:),       UI_MOD_CMD,                'x', kVK_ANSI_X },
+            { @selector(copy:),      UI_MOD_CMD,                'c', kVK_ANSI_C },
+            { @selector(paste:),     UI_MOD_CMD,                'v', kVK_ANSI_V },
+            { @selector(selectAll:), UI_MOD_CMD,                'a', kVK_ANSI_A },
+        };
+        const size_t ncases = sizeof(cases) / sizeof(cases[0]);
+        id<NSUserInterfaceValidations> val = [mv conformsToProtocol:@protocol(NSUserInterfaceValidations)]
+            ? (id<NSUserInterfaceValidations>)mv : nil;
+        ok = ok && val != nil;
+
+        for (size_t i = 0; i < ncases && ok; i++) {
+            NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:@"" action:cases[i].sel keyEquivalent:@""];
+            ok = [mv respondsToSelector:cases[i].sel]
+                && [val validateUserInterfaceItem:item]
+                && [mv tryToPerform:cases[i].sel with:item]
+                && ![sib tryToPerform:cases[i].sel with:item];
+        }
+        if (ok) {
+            id nil_item = nil;
+            NSMenuItem *null_act = [[NSMenuItem alloc] initWithTitle:@"" action:NULL keyEquivalent:@""];
+            NSMenuItem *unknown = [[NSMenuItem alloc] initWithTitle:@"" action:@selector(performClose:) keyEquivalent:@""];
+            NSMenuItem *inherited = [[NSMenuItem alloc] initWithTitle:@"" action:@selector(print:) keyEquivalent:@""];
+            ok = ![val validateUserInterfaceItem:nil_item]
+                && ![val validateUserInterfaceItem:null_act]
+                && ![val validateUserInterfaceItem:unknown]
+                && [val validateUserInterfaceItem:inherited];
+        }
+        if (ok) {
+            uint64_t n = blood_ui_poll(h, 0uLL, ev, 16uLL);
+            ok = (n == (uint64_t)ncases);
+            for (size_t i = 0; i < ncases && ok; i++) {
+                ok = ev[i].kind == 7u
+                    && ev[i].mods == cases[i].mods
+                    && ev[i].a == cases[i].ch
+                    && ev[i].b == cases[i].kc
+                    && ev[i].t_ns > 0uLL;
+            }
+        }
+        // Detached and closed handles disable validation and drop dispatches without queuing.
+        mv.shellHandle = 0uLL;
+        for (size_t i = 0; i < ncases && ok; i++) {
+            NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:@"" action:cases[i].sel keyEquivalent:@""];
+            if ([val validateUserInterfaceItem:item]) ok = false;
+            [mv tryToPerform:cases[i].sel with:item];
+        }
+        if (ok && blood_ui_poll(h, 0uLL, ev, 16uLL) != 0uLL) ok = false;
+
+        mv.shellHandle = h;
+        (void)blood_ui_close(h);
+        for (size_t i = 0; i < ncases && ok; i++) {
+            NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:@"" action:cases[i].sel keyEquivalent:@""];
+            if ([val validateUserInterfaceItem:item]) ok = false;
+            [mv tryToPerform:cases[i].sel with:item];
+        }
+        return ok;
+    }
+}
+
 // Exercises custom headless inbox override, cross-thread blood_ui_post_event coalescing,
 // blood_mac_nswindow (NULL when headless), UI_WINDOW_START_HIDDEN, and blood_mac_set_post_pass.
 static bool verify_hooks_headless(const char *png, int frames_arg) {
@@ -3886,6 +4414,7 @@ static bool verify_hooks_headless(const char *png, int frames_arg) {
     ok = ok && verify_fullscreen_fail_delegate();
     ok = ok && verify_scroll_phase_encoding();
     ok = ok && verify_pointer_cursor_and_a11y_rects();
+    ok = ok && verify_edit_menu_actions();
 
     // Custom material slot registration, rendering, and clearing + document vs panel ui_scale clamp.
     uint64_t hmat = blood_ui_open(64u, 64u, (const uint8_t *)htitle, sizeof(htitle) - 1,
@@ -4124,7 +4653,8 @@ int main(int argc, char **argv) {
         @autoreleasepool {
             bool shaders = verify_shader_startup() && verify_shader_fixes();
             bool growth = verify_instance_growth();
-            printf("metallib_reload=%s instance_growth=%s\n", shaders ? "ok" : "FAILED", growth ? "ok" : "FAILED");
+            bool system_mono = verify_system_mono();
+            printf("metallib_reload=%s instance_growth=%s system_mono=%s\n", shaders ? "ok" : "FAILED", growth ? "ok" : "FAILED", system_mono ? "ok" : "FAILED");
             bool labels = verify_label_changes();
             bool fonts_mt = verify_font_concurrency();
             bool trace = verify_metal_trace();
@@ -4140,15 +4670,17 @@ int main(int argc, char **argv) {
             bool icon_wake = ui_shell_test_icon_ready_wake();
             bool ime_repeat = ui_shell_test_ime_repeat();
             bool modal_budget = ui_shell_test_modal_present_no_glyph_budget();
+            bool color_emoji = verify_color_emoji();
             printf("label_changes=%s font_concurrency=%s\n", labels ? "ok" : "FAILED", fonts_mt ? "ok" : "FAILED");
-            printf("metal_trace=%s sym_scale=%s icon_clip=%s img_replay=%s atlas_clear=%s overlay_lifecycle=%s ov_alloc=%d frac_clip=%s async_wakes=%s glyph_budget=%s icon_wake=%s ime_repeat=%s modal_budget=%s\n",
+            printf("metal_trace=%s sym_scale=%s icon_clip=%s img_replay=%s atlas_clear=%s overlay_lifecycle=%s ov_alloc=%d frac_clip=%s async_wakes=%s glyph_budget=%s icon_wake=%s ime_repeat=%s modal_budget=%s color_emoji=%s\n",
                    trace ? "ok" : "FAILED", sym_scale ? "ok" : "FAILED",
                    icon_clip ? "ok" : "FAILED", img_replay ? "ok" : "FAILED",
                    atlas_clear ? "ok" : "FAILED", overlay ? "ok" : "FAILED", ov_alloc,
                    frac_clip ? "ok" : "FAILED", async_wakes ? "ok" : "FAILED",
                    glyph_budget ? "ok" : "FAILED", icon_wake ? "ok" : "FAILED",
-                   ime_repeat ? "ok" : "FAILED", modal_budget ? "ok" : "FAILED");
-            return shaders && growth && labels && fonts_mt && trace && sym_scale && icon_clip && img_replay && atlas_clear && glyph_budget && overlay && frac_clip && async_wakes && icon_wake && ime_repeat && modal_budget ? 0 : 1;
+                   ime_repeat ? "ok" : "FAILED", modal_budget ? "ok" : "FAILED",
+                   color_emoji ? "ok" : "FAILED");
+            return shaders && growth && system_mono && labels && fonts_mt && trace && sym_scale && icon_clip && img_replay && atlas_clear && glyph_budget && overlay && frac_clip && async_wakes && icon_wake && ime_repeat && modal_budget && color_emoji ? 0 : 1;
         }
     }
 #endif

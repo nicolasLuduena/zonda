@@ -17,13 +17,28 @@ priv enum Dflt {
     CurrentDate,
     CurrentTime,
     CurrentTimestamp,
-    /// A default this reader cannot evaluate (`DEFAULT (a + 1)`); reading a short row
-    /// for the column fails `Unsupported` instead of inventing a value.
+    /// A parenthesized default expression (`DEFAULT (unixepoch())`, `DEFAULT (1 + 2)`),
+    /// evaluated once per inserted row. Short-row reads still fail `Unsupported`
+    /// (SQLite forbids adding non-constant defaults to non-empty tables; constant
+    /// expression forms such as `DEFAULT (CAST(...))` on non-empty ALTER are not folded yet).
+    Expr(str),
+    /// A default this reader cannot evaluate; reading a short row for the column
+    /// fails `Unsupported` instead of inventing a value.
     Unsupported,
 }
 
+@inline
+priv fn dflt_short_unsupported(d: Dflt) -> bool {
+    d is .Expr(_) | .Unsupported
+}
+
+@inline
+priv fn dflt_is_dynamic(d: Dflt) -> bool {
+    d is .CurrentDate | .CurrentTime | .CurrentTimestamp | .Expr(_) | .Unsupported
+}
+
 @derive(Copy, Eq)
-priv enum Visibility { Visible, Merged, Rowid }
+priv enum Visibility { Visible, Merged, Rowid, Hidden, MergedHidden }
 
 /// One column definition parsed out of `CREATE TABLE`.
 pub struct ColSpec {
@@ -50,6 +65,8 @@ pub struct ColSpec {
     pub generated_virtual: bool,
     /// True for an INTEGER PRIMARY KEY AUTOINCREMENT column.
     pub autoincrement: bool = false,
+    /// True for the `value` column of `json_each`/`json_tree` (containers carry JSON subtype when `atom` at +2 is NULL).
+    priv is_json_tvf_val: bool = false,
 }
 
 priv fn is_constraint_start(b: [u8], t: Token) -> bool {
@@ -355,74 +372,111 @@ priv fn parse_column_def(b: [u8], from: u64, to: u64, mut desc: bool) -> Option<
     })
 }
 
-priv fn default_token(b: [u8], t: Token, sign: u8) -> Dflt {
-    if t.kind == TK_QUOTED || t.kind == TK_STR { return if sign == '-' { Dflt.Unsupported } else { Dflt.Text(span_text(b, t)) } }
-    if t.kind == TK_NUM {
-        if sign == '-' && neg_int_min(b, t) is .Some { return Dflt.Int(std.i64.MIN) }
-        let .Some(v) = literal_number(b, t) else { return Dflt.Unsupported }
-        if v is .Int(i) {
-            if sign != '-' { return Dflt.Int(i) }
-            if i == std.i64.MIN { return Dflt.Unsupported }
-            return Dflt.Int(0 - i)
-        }
-        if v is .Real(f) { return Dflt.Real(if sign == '-' { -f } else { f }) }
+/// Single negation rule for direct and parenthesized `DEFAULT` constants.
+/// Returns `.Unsupported` for unnegated hex `2^63` (returned directly for a
+/// bare `DEFAULT -0x8000000000000000`; only an enclosing `DEFAULT (...)` falls
+/// through to `.Expr` and `expr_int_min_lit` for `.Sql`), folds unnegated
+/// decimal `2^63` to `std.i64.MIN`, and promotes an already-negated
+/// `std.i64.MIN` to `REAL`.
+priv fn negate_default(value: Dflt, int_min: Option<IntMinLit>) -> Dflt {
+    match int_min {
+        .Some(.Hex) => return .Unsupported,
+        .Some(.Dec) => return .Int(std.i64.MIN),
+        .None => (),
     }
-    if t.kind == TK_IDENT {
-        if tok_is(b, t, "NULL") { return Dflt.Null }
-        if sign == '-' { return Dflt.Unsupported }
-        if tok_is(b, t, "TRUE") { return Dflt.Int(1) }
-        if tok_is(b, t, "FALSE") { return Dflt.Int(0) }
-        if tok_is(b, t, "CURRENT_DATE") { return Dflt.CurrentDate }
-        if tok_is(b, t, "CURRENT_TIME") { return Dflt.CurrentTime }
-        if tok_is(b, t, "CURRENT_TIMESTAMP") { return Dflt.CurrentTimestamp }
+    match value {
+        .Int(n) => if n == std.i64.MIN { .Real(9223372036854775808.0) } else { .Int(0 - n) },
+        .Real(f) => .Real(-f),
+        .Null => .Null,
+        _ => .Unsupported,
     }
-    Dflt.Unsupported
 }
 
-/// Parses the constant after DEFAULT: NULL, a signed INTEGER or REAL, a string, an
-/// x'..' blob, or a parenthesized version of one of those. Returns the value and the
-/// offset just past it.
-priv fn parse_default(b: [u8], at: u64, to: u64, depth: u64) -> (Dflt, u64) {
-    if depth >= 32 { return (Dflt.Unsupported, to) }
+priv fn default_token(b: [u8], t: Token, sign: u8, depth: u64) -> (Dflt, Option<IntMinLit>) {
+    if t.kind == TK_STR { return (if sign == '-' { .Unsupported } else { .Text(span_text(b, t)) }, .None) }
+    if t.kind == TK_QUOTED { return (if depth == 0 && sign == 0 { .Text(span_text(b, t)) } else { .Unsupported }, .None) }
+    if t.kind == TK_NUM {
+        let .Some((v, int_min)) = literal_number_int_min(b, t) else { return (.Unsupported, .None) }
+        let unsigned: Dflt = match v {
+            .Int(i) => .Int(i),
+            .Real(f) => .Real(f),
+            _ => return (.Unsupported, .None),
+        }
+        return if sign == '-' { (negate_default(unsigned, int_min), .None) } else { (unsigned, int_min) }
+    }
+    if t.kind == TK_IDENT {
+        if tok_is(b, t, "NULL") { return (.Null, .None) }
+        if sign == '-' { return (.Unsupported, .None) }
+        if tok_is(b, t, "TRUE") { return (.Int(1), .None) }
+        if tok_is(b, t, "FALSE") { return (.Int(0), .None) }
+        if tok_is(b, t, "CURRENT_DATE") { return (.CurrentDate, .None) }
+        if tok_is(b, t, "CURRENT_TIME") { return (.CurrentTime, .None) }
+        if tok_is(b, t, "CURRENT_TIMESTAMP") { return (.CurrentTimestamp, .None) }
+    }
+    (.Unsupported, .None)
+}
+
+/// Parsed `DEFAULT` value with its end offset and `Option<IntMinLit>` when a
+/// non-negated literal has magnitude `2^63`, consumed by `negate_default`.
+priv struct ParsedDefault {
+    priv value: Dflt,
+    priv next: u64,
+    priv int_min: Option<IntMinLit> = .None,
+}
+
+priv fn parse_default_inner(b: [u8], at: u64, to: u64, depth: u64) -> ParsedDefault {
+    if depth >= 32 { return ParsedDefault { value: .Unsupported, next: to } }
     let t: Token = lex_at(b, at)
-    if t.kind == TK_END || tok_after(t) > to { return (Dflt.Unsupported, at) }
-    if t.kind == TK_BLOB { return (Dflt.Blob(span_text(b, t)), tok_after(t)) }
+    if t.kind == TK_END || tok_after(t) > to { return ParsedDefault { value: .Unsupported, next: at } }
+    if t.kind == TK_BLOB { return ParsedDefault { value: .Blob(span_text(b, t)), next: tok_after(t) } }
     let sign: u8 = 0
     let lit_tok: Token = t
     let next: u64 = tok_after(t)
     if t.kind == TK_PUNCT && (b[t.off] == '-' || b[t.off] == '+') {
         sign = b[t.off]
         lit_tok = lex_at(b, next)
-        if lit_tok.kind == TK_END || tok_after(lit_tok) > to { return (Dflt.Unsupported, next) }
+        if lit_tok.kind == TK_END || tok_after(lit_tok) > to { return ParsedDefault { value: .Unsupported, next } }
         next = tok_after(lit_tok)
     }
     if lit_tok.kind == TK_PUNCT && b[lit_tok.off] == '(' {
+        // SQLite syntax rejects an unparenthesized sign before `(` (e.g. `DEFAULT -(1)`).
+        if depth == 0 && sign != 0 { return ParsedDefault { value: .Unsupported, next } }
         let close: u64 = find_close_paren(b, lit_tok.off)
-        if close >= to { return (Dflt.Unsupported, close) }
-        let inner: (Dflt, u64) = parse_default(b, lit_tok.off + 1, close, depth + 1)
-        // exactly one constant inside the parens
-        let after: Token = lex_at(b, inner.1)
-        if after.kind != TK_END && tok_after(after) <= close { return (Dflt.Unsupported, close + 1) }
-        if sign == '-' {
-            if inner.0 is .Int(n) {
-                if n == std.i64.MIN { return (Dflt.Real(9223372036854775808.0), close + 1) }
-                return (Dflt.Int(0 - n), close + 1)
+        if close >= to { return ParsedDefault { value: .Unsupported, next: close } }
+        let inner: ParsedDefault = parse_default_inner(b, lit_tok.off + 1, close, depth + 1)
+        let after: Token = lex_at(b, inner.next)
+        let single_const: bool = !(inner.value is .Unsupported | .Expr(_)) && (after.kind == TK_END || tok_after(after) > close)
+        if single_const {
+            if sign == '-' {
+                return ParsedDefault { value: negate_default(inner.value, inner.int_min), next: close + 1 }
             }
-            if inner.0 is .Real(f) { return (Dflt.Real(0.0 - f), close + 1) }
-            if inner.0 is .Null { return (Dflt.Null, close + 1) }
-            return (Dflt.Unsupported, close + 1)
+            return ParsedDefault { value: move inner.value, next: close + 1, int_min: inner.int_min }
         }
-        return (inner.0, close + 1)
+        if depth == 0 {
+            let expr: str = raw_text(b, Token { kind: TK_IDENT, off: lit_tok.off + 1, len: close - lit_tok.off - 1 }).trim()
+            if expr.len() == 0 { return ParsedDefault { value: .Unsupported, next: close + 1 } }
+            return ParsedDefault { value: .Expr(expr), next: close + 1 }
+        }
+        return ParsedDefault { value: .Unsupported, next: close + 1 }
     }
-    let value = default_token(b, lit_tok, sign)
+    let (value, int_min) = default_token(b, lit_tok, sign, depth)
     // An unparenthesized bare default is a string, not a column
     // reference; SQL clock keywords already resolved in `default_token`.
     if value is .Unsupported && depth == 0 && sign == 0 && lit_tok.kind == TK_IDENT &&
         !ddl_word_in(b, lit_tok, DDL_NAME_WORDS) &&
         (!ddl_word_in(b, lit_tok, DDL_TYPE_WORDS) || tok_is(b, lit_tok, "INDEXED")) {
-        return (.Text(raw_text(b, lit_tok)), next)
+        return ParsedDefault { value: .Text(raw_text(b, lit_tok)), next }
     }
-    (value, next)
+    ParsedDefault { value, next, int_min }
+}
+
+/// Parses the value after DEFAULT: NULL, a signed INTEGER or REAL, a string, an
+/// x'..' blob, a parenthesized constant, or a parenthesized SQL expression
+/// (`Dflt.Expr`). Returns the value and the offset just past it. Top-level
+/// callers pass `depth = 0`.
+priv fn parse_default(b: [u8], at: u64, to: u64, depth: u64) -> (Dflt, u64) {
+    let parsed = parse_default_inner(b, at, to, depth)
+    (parsed.value, parsed.next)
 }
 
 priv fn decl_eq_integer(decl: str) -> bool {
@@ -523,7 +577,7 @@ priv fn ensure_table_def(sql: str, count: u64, ti: u64, mut defs: Vec<CachedDef>
         for _ in 0..count { defs.push(.Unparsed) }
     }
     if defs[ti] is .Unparsed {
-        defs[ti] = if (try write_table_with_key(sql, hash_key)) is .Ok(def) { .Ready(move def) } else { .Failed }
+        defs[ti] = if (try write_table_with_key_mode(sql, hash_key, .DeferUnsupported)) is .Ok(def) { .Ready(move def) } else { .Failed }
     }
 }
 
@@ -860,7 +914,7 @@ priv fn load_schema_with(mut p: Pager, mut defs: Vec<CachedDef>, hash_key: std.c
                 let cluster: Option<ClusterKey> = .None
                 if without_rowid && cols.len() != 0 {
                     let fmt: u32 = header(p).schema_format
-                    if (try write_table_with_key(sql, hash_key)) is .Ok(def) {
+                    if (try write_table_with_key_mode(sql, hash_key, .DeferUnsupported)) is .Ok(def) {
                         let terms: Vec<IndexKey> = def.primary.clone()
                         normalize_desc(mut terms, fmt)
                         cluster = .Some(ClusterKey { terms: move terms, number: def.primary_index, ordered: true })

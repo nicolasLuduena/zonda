@@ -175,6 +175,11 @@ test "pointer-clicked button keeps logical and a11y focus without ring or stuck 
         let .Some(a_after) = body_fill_of(sh.core.fb, a_rect) else { assert false; return }
         assert same_rgba(a_after, a_rest)
 
+        // Android sends Escape for system Back.
+        w.escape_keeps_pointer_focus = true
+        w.input_with(mut app, .Key { key: .Escape }, demo_app_draw, demo_app_on)
+        assert w.eph.pointer_focus && !w.focus_visible()
+
         // Click unstyled button: returns to exact rest fill (not stuck pressed/selected).
         let (px, py) = center_of(p_rect)
         w.input_with(mut app, .Down { x: px, y: py }, demo_app_draw, demo_app_on)
@@ -597,3 +602,224 @@ test "Light-theme idle caret with hover_color and no color uses dark theme-deriv
     assert fi_fill[0u64].to_f32() < 0.05 && fi_fill[1u64].to_f32() < 0.05 && fi_fill[2u64].to_f32() < 0.05 && approx(fi_fill[3u64].to_f32(), 0.95)
 }
 
+test "unhandled Escape reveals pointer focus unless escape_keeps_pointer_focus is set" {
+    let app = DemoApp {}
+    let scene = ui.Scene.open<Msg>(64, 320.0, 260.0)
+    scene.prefer(.Instant)
+    let shell = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = scene.step_with(app, mut shell, text, demo_app_draw)
+    assert !scene.escape_keeps_pointer_focus
+
+    let button_id = ui.key("root").child("a")
+    let .Some(index) = scene.slab.shown.find(button_id) else {
+        assert false
+        return
+    }
+    let rect = scene.slab.shown.presented[index]
+    let (x, y) = center_of(rect)
+
+    // Default false: unhandled Escape clears pointer focus and paints the ring.
+    scene.input_with(mut app, .Down { x, y }, demo_app_draw, demo_app_on)
+    scene.input_with(mut app, .Up { x, y }, demo_app_draw, demo_app_on)
+    let _ = scene.step_with(app, mut shell, text, demo_app_draw)
+    assert scene.eph.focus == button_id
+    assert scene.eph.pointer_focus
+    assert !scene.focus_visible()
+
+    scene.input_with(mut app, .Key { key: .Escape }, demo_app_draw, demo_app_on)
+    assert !scene.key_handled
+    assert scene.eph.focus == button_id
+    assert !scene.eph.pointer_focus
+    assert scene.focus_visible()
+    assert scene.step_with(app, mut shell, text, demo_app_draw) is .Paint
+    assert scene.slab.shown.focus_visible
+    assert has_ring_for(shell.core.fb, rect)
+
+    // Enabled: Escape keeps pointer focus hidden, while another unhandled key reveals it.
+    scene.escape_keeps_pointer_focus = true
+    scene.input_with(mut app, .Down { x, y }, demo_app_draw, demo_app_on)
+    scene.input_with(mut app, .Up { x, y }, demo_app_draw, demo_app_on)
+    let _ = scene.step_with(app, mut shell, text, demo_app_draw)
+    assert scene.eph.pointer_focus
+    assert !scene.slab.shown.focus_visible
+
+    scene.input_with(mut app, .Key { key: .Escape }, demo_app_draw, demo_app_on)
+    assert !scene.key_handled
+    assert scene.eph.focus == button_id
+    assert scene.eph.pointer_focus
+    assert !scene.focus_visible()
+    assert scene.step_with(app, mut shell, text, demo_app_draw) is .Idle
+    assert !scene.slab.shown.focus_visible
+    assert !has_ring_for(shell.core.fb, rect)
+
+    scene.input_with(mut app, .Key { key: .Left }, demo_app_draw, demo_app_on)
+    assert !scene.key_handled
+    assert scene.eph.focus == button_id
+    assert !scene.eph.pointer_focus
+    assert scene.focus_visible()
+    assert scene.step_with(app, mut shell, text, demo_app_draw) is .Paint
+    assert scene.slab.shown.focus_visible
+    assert has_ring_for(shell.core.fb, rect)
+}
+
+@derive(Copy)
+priv enum KeyInputMessage {
+    Click
+    Key
+}
+
+@derive(Copy)
+priv struct KeyInputApp {
+    priv reply: ui.Reply<KeyInputMessage>
+    priv handled: u64 = 0
+}
+
+priv fn key_input_app_draw(state: KeyInputApp, mut v: ui.View<KeyInputMessage>) {
+    v.col("root", ui.Box { style: v.style(ui.Style { pad: ui.Insets.all(8.0) }) }) { v =>
+        let button_id = v.scope_id().child("action")
+        v.button_box(
+            "action",
+            "Action",
+            .Fixed(120.0),
+            .Fixed(30.0),
+            v.style(ui.Style {
+                bg: .Some(ui.Theme.dark().surface)
+                radius: 4.0
+                focus_for: button_id
+            }),
+            .Click,
+        )
+        // Key events reach on_input only on the focused node itself, not on ancestors.
+        v.on_input { move event => if event.kind is .Key { state.reply } else { .Pass } }
+    }
+}
+
+priv fn key_input_app_on(
+    mut state: KeyInputApp,
+    move message: KeyInputMessage,
+    move commands: ui.Cmds<KeyInputMessage>,
+) -> ui.Cmds<KeyInputMessage> {
+    match message {
+        .Click => {}
+        .Key => state.handled += 1
+    }
+    commands
+}
+
+priv fn pointer_focus_action(
+    mut scene: ui.Scene<KeyInputMessage>,
+    mut app: KeyInputApp,
+    mut shell: ui.Window,
+    text: ui.OutlineText,
+    button_id: ui.Id,
+    rect: ui.Rect,
+) {
+    let (x, y) = center_of(rect)
+    scene.input_with(mut app, .Down { x, y }, key_input_app_draw, key_input_app_on)
+    scene.input_with(mut app, .Up { x, y }, key_input_app_draw, key_input_app_on)
+    let _ = scene.step_with(app, mut shell, text, key_input_app_draw)
+    assert scene.eph.focus == button_id
+    assert scene.eph.pointer_focus
+    assert !scene.focus_visible()
+    assert !scene.slab.shown.focus_visible
+}
+
+test "on_input key handling respects escape_keeps_pointer_focus and repaints on Take" {
+    let app = KeyInputApp { reply: .Send(.Key) }
+    let scene = ui.Scene.open<KeyInputMessage>(16, 200.0, 100.0)
+    scene.prefer(.Instant)
+    let shell = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = scene.step_with(app, mut shell, text, key_input_app_draw)
+    assert !scene.escape_keeps_pointer_focus
+
+    let button_id = ui.key("root").child("action")
+    let .Some(index) = scene.slab.shown.find(button_id) else {
+        assert false
+        return
+    }
+    let rect = scene.slab.shown.presented[index]
+
+    // Default false: Escape consumed with Send reveals focus.
+    pointer_focus_action(mut scene, mut app, mut shell, text, button_id, rect)
+    scene.input_with(mut app, .Key { key: .Escape }, key_input_app_draw, key_input_app_on)
+    assert scene.key_handled
+    assert app.handled == 1
+    assert !scene.eph.pointer_focus
+    assert scene.focus_visible()
+    let _ = scene.step_with(app, mut shell, text, key_input_app_draw)
+    assert scene.slab.shown.focus_visible
+    assert has_ring_for(shell.core.fb, rect)
+
+    // Default false: Escape consumed with Take emits no message yet still schedules a Paint.
+    app.reply = .Take
+    pointer_focus_action(mut scene, mut app, mut shell, text, button_id, rect)
+    scene.input_with(mut app, .Key { key: .Escape }, key_input_app_draw, key_input_app_on)
+    assert scene.key_handled
+    assert app.handled == 1
+    assert !scene.eph.pointer_focus
+    assert scene.focus_visible()
+    assert scene.step_with(app, mut shell, text, key_input_app_draw) is .Paint
+    assert scene.slab.shown.focus_visible
+    assert has_ring_for(shell.core.fb, rect)
+
+    // Default false: Escape ignored with Pass falls through to input_begin and reveals focus.
+    app.reply = .Pass
+    pointer_focus_action(mut scene, mut app, mut shell, text, button_id, rect)
+    scene.input_with(mut app, .Key { key: .Escape }, key_input_app_draw, key_input_app_on)
+    assert !scene.key_handled
+    assert app.handled == 1
+    assert !scene.eph.pointer_focus
+    assert scene.focus_visible()
+    assert scene.step_with(app, mut shell, text, key_input_app_draw) is .Paint
+    assert scene.slab.shown.focus_visible
+    assert has_ring_for(shell.core.fb, rect)
+
+    // Enabled: Escape consumed with Send or Take keeps pointer focus hidden.
+    scene.escape_keeps_pointer_focus = true
+    app.reply = .Send(.Key)
+    pointer_focus_action(mut scene, mut app, mut shell, text, button_id, rect)
+    scene.input_with(mut app, .Key { key: .Escape }, key_input_app_draw, key_input_app_on)
+    assert scene.key_handled
+    assert app.handled == 2
+    assert scene.eph.focus == button_id
+    assert scene.eph.pointer_focus
+    assert !scene.focus_visible()
+    let _ = scene.step_with(app, mut shell, text, key_input_app_draw)
+    assert !scene.slab.shown.focus_visible
+    assert !has_ring_for(shell.core.fb, rect)
+
+    app.reply = .Take
+    scene.input_with(mut app, .Key { key: .Escape }, key_input_app_draw, key_input_app_on)
+    assert scene.key_handled
+    assert app.handled == 2
+    assert scene.eph.pointer_focus
+    assert !scene.focus_visible()
+    assert scene.step_with(app, mut shell, text, key_input_app_draw) is .Idle
+    assert !scene.slab.shown.focus_visible
+    assert !has_ring_for(shell.core.fb, rect)
+
+    // Enabled + Pass: Escape falls through to input_begin and still keeps pointer focus hidden.
+    app.reply = .Pass
+    scene.input_with(mut app, .Key { key: .Escape }, key_input_app_draw, key_input_app_on)
+    assert !scene.key_handled
+    assert app.handled == 2
+    assert scene.eph.pointer_focus
+    assert !scene.focus_visible()
+    assert scene.step_with(app, mut shell, text, key_input_app_draw) is .Idle
+    assert !scene.slab.shown.focus_visible
+    assert !has_ring_for(shell.core.fb, rect)
+
+    // Enabled: a consumed non-Escape key still clears pointer focus and reveals the ring.
+    app.reply = .Send(.Key)
+    scene.input_with(mut app, .Key { key: .Left }, key_input_app_draw, key_input_app_on)
+    assert scene.key_handled
+    assert app.handled == 3
+    assert scene.eph.focus == button_id
+    assert !scene.eph.pointer_focus
+    assert scene.focus_visible()
+    let _ = scene.step_with(app, mut shell, text, key_input_app_draw)
+    assert scene.slab.shown.focus_visible
+    assert has_ring_for(shell.core.fb, rect)
+}

@@ -202,50 +202,146 @@ priv fn same_locator(primary: TreeSpec, a: WriteRow, b: WriteRow) -> bool fails 
     mu_bytes(x.view_of(), y.view_of())
 }
 
-/// Walk the authoritative child primary. The absence of a matching
-/// secondary entry is *not* evidence of absence here. For self-references
-/// the affected record will either be gone or have its new locator when
-/// the jobs run; compare that new image to the disappearing parent key.
-priv fn collect_actions(mut p: Pager, cat: Catalog, event: EventFrame, rule: ReferenceRule, facts: Evidence,
-                   mut jobs: ScopedRows) needs { std.sys.Fs } fails { Error } {
+priv fn fk_term_seek_val(tref: TableRef, parent: Table, old: WriteRow, key: ParentKey, col: ColumnId, coll: Collation) -> Option<OwnedVal> {
+    if coll is .Unknown || col.raw.to_u64() >= tref.cols.len || tref.cols[col.raw].generated_virtual {
+        return .None
+    }
+    let caff = column_affinity(tref, col.raw)
+    for pair in key.pairs {
+        if pair.child != col || pair.coll != coll { continue }
+        let pv = parent_value(parent, old, pair.parent)
+        let ok_aff = (pv is .Text && caff is .Text && pair.affinity is .Text) ||
+            (pv is .Int && caff is .Integer && pair.affinity is .Integer)
+        if ok_aff { return .Some(move pv) }
+    }
+    .None
+}
+
+priv fn fk_spec_prefix_vals(spec: TreeSpec, tref: TableRef, parent: Table, old: WriteRow, key: ParentKey) -> Vec<OwnedVal> {
+    let vals: Vec<OwnedVal> = []
+    for idx in 0..spec.order.len() {
+        let term = spec.order[idx]
+        if term.field.to_u64() != idx || term.coll is .Unknown { break }
+        if idx >= spec.slots.len() { break }
+        let .Column(col) = spec.slots[idx] else { break }
+        if is_rowid_col(tref, col.raw) { break }
+        let .Some(pv) = fk_term_seek_val(tref, parent, old, key, col, term.coll) else { break }
+        vals.push(move pv)
+    }
+    vals
+}
+
+/// Queue incoming foreign-key actions for `old` on `rule.owner`. Prefers an
+/// authoritative `WITHOUT ROWID` child primary-key prefix first, else a
+/// non-partial child secondary index certified once via `mu_certify_index`
+/// (preserving fail-closed `Error.Corrupt` on missing/corrupt index entries),
+/// falling back to a full child-primary scan only when no eligible index exists.
+priv fn collect_actions(mut p: Pager, cat: Catalog, event: EventFrame, rule: ReferenceRule, mut facts: Evidence,
+                   mut tmp: TreeWork, mut jobs: ScopedRows) needs { std.sys.Fs } fails { Error } {
     let .Some(old) = event.old else { return }
     let .Some(key) = rule.resolved else { return }
     if table_object(cat, key.table)? != event.target { return }
     let t = cat.schema.tables[rule.owner.raw]
     let parent = cat.schema.tables[key.table.raw]
     if event.new is .Some(next) && same_parent(parent, key, old, next) { return }
-    let id = rule_key(cat, rule)?
-    let primary = cat.trees[cat.tables[rule.owner.raw].primary.raw]
-    let d = decode_new()
-    if facts.trusted && key.pairs.len() > 0 {
+    if key.pairs.len() > 0 {
         for pair in key.pairs {
             if parent_value(parent, old, pair.parent) is .Null { return }
         }
-        let p0 = key.pairs[0]
-        let pv = parent_value(parent, old, p0.parent)
-        let caff = column_affinity(writable_ref(t), p0.child.raw)
-        let ok_aff = (pv is .Text && caff is .Text && p0.affinity is .Text) ||
-            (pv is .Int && caff is .Integer && p0.affinity is .Integer)
-        if ok_aff {
-            for tree in cat.tables[rule.owner.raw].secondaries {
-                let ix = cat.trees[tree.raw]
-                if ix.partial is .Some || ix.slots.len() == 0 || ix.order.len() == 0 { continue }
-                if ix.order[0].field != 0 || ix.order[0].coll is .Unknown { continue }
-                if ix.slots[0] != .Column(p0.child) || ix.order[0].coll != p0.coll { continue }
-                let ordered = mu_index_rowid_ordered(primary, ix)
-                // An external sort cannot spill above an already-spilled jobs spool.
-                if !ordered && jobs.spool.span is .Some { continue }
-                if mu_trusted_has_mixed_affinity(mut p, ix, pv, mut d)? { continue }
-                let self_next = rule.owner == key.table && match event.new {
-                    .Some(next) => matches_parent(cat, rule, key, old, next),
-                    .None => false,
+    }
+    let id = rule_key(cat, rule)?
+    let primary = cat.trees[cat.tables[rule.owner.raw].primary.raw]
+    let d = decode_new()
+    let tref = writable_ref(t)
+    let self_next = rule.owner == key.table && match event.new {
+        .Some(next) => matches_parent(cat, rule, key, old, next),
+        .None => false,
+    }
+
+    // 1. Authoritative WITHOUT ROWID clustered primary-key prefix seek.
+    if t.without_rowid && key.pairs.len() > 0 {
+        let pk_vals = fk_spec_prefix_vals(primary, tref, parent, old, key)
+        if pk_vals.len() > 0 && !mu_tree_prefix_has_mixed_affinity(mut p, primary, pk_vals.view_of(), mut d)? {
+            let nterms = pk_vals.len().to_u32()
+            let prefix = std.bytes.Bytes.new()
+            put_record(pk_vals.view_of(), 0, [], mut prefix)?
+            let defaults = ss_defaults_at(t, p.sql.now_ns)?
+            let old_loc = std.bytes.Bytes.new()
+            let cur_loc = std.bytes.Bytes.new()
+            if self_next { mu_locator(primary, old, mut old_loc)? }
+            let self_queued = false
+            let pc = open_cursor(p, primary, .Current, .Asc)
+            let pat = seek(mut p, primary, mut pc, .Record(prefix.view_of(), nterms), .Lower, mut d)?
+            while pat is .Some(pos) {
+                let data = payload_at(mut p, primary, pc, pos)?
+                load_payload(mut p, .Current, data, mut d.bytes)?
+                let ord = compare_split(primary, d.bytes.view_of(), prefix.view_of(), nterms, mut d.left, mut d.right)?
+                if ord is .Greater { break }
+                if ord is .Less { fail Error.Corrupt }
+                let child = mu_decode(primary, t, defaults.view_of(), 0, mut d)?
+                if rule.owner == key.table && same_locator(primary, old, child)? {
+                    if self_next && !self_queued {
+                        if event.new is .Some(next) {
+                            queue_action(mut p.work, mut jobs, id, child_locator(primary, next)?)?
+                        }
+                        self_queued = true
+                    }
+                } else {
+                    if self_next && !self_queued {
+                        mu_locator(primary, child, mut cur_loc)?
+                        if compare_record(primary, cur_loc.view_of(), old_loc.view_of(), primary.order.len().to_u32(), mut d)? is .Greater {
+                            if event.new is .Some(next) {
+                                queue_action(mut p.work, mut jobs, id, child_locator(primary, next)?)?
+                            }
+                            self_queued = true
+                        }
+                    }
+                    if matches_parent(cat, rule, key, old, child) {
+                        queue_action(mut p.work, mut jobs, id, child_locator(primary, child)?)?
+                    }
                 }
+                pat = advance(mut p, primary, mut pc, mut d)?
+            }
+            if self_next && !self_queued {
+                if event.new is .Some(next) {
+                    queue_action(mut p.work, mut jobs, id, child_locator(primary, next)?)?
+                }
+            }
+            return
+        }
+    }
+
+    // 2. Child secondary-index prefix seek (certified once when !facts.trusted).
+    if key.pairs.len() > 0 {
+        let best_tree: Option<TreeId> = .None
+        let best_vals: Vec<OwnedVal> = []
+        let best_len = 0u64
+        for tree in cat.tables[rule.owner.raw].secondaries {
+            let ix = cat.trees[tree.raw]
+            if ix.partial is .Some || ix.slots.len() == 0 || ix.order.len() == 0 { continue }
+            let vals = fk_spec_prefix_vals(ix, tref, parent, old, key)
+            if vals.len() == 0 { continue }
+            let ordered = vals.len() == 1 && mu_index_rowid_ordered(primary, ix)
+            if !ordered && jobs.spool.span is .Some { continue }
+            if vals.len() > best_len {
+                best_len = vals.len()
+                best_tree = .Some(tree)
+                best_vals = move vals
+            }
+        }
+        if best_tree is .Some(tree) {
+            let ix = cat.trees[tree.raw]
+            if !facts.trusted && !mu_coverage_exact(cat, p, facts, ix) {
+                mu_certify_index(mut p, cat, rule.owner, ix, mut facts, mut tmp)?
+            }
+            if !mu_tree_prefix_has_mixed_affinity(mut p, ix, best_vals.view_of(), mut d)? {
+                let ordered = best_vals.len() == 1 && mu_index_rowid_ordered(primary, ix)
                 let self_queued = false
-                let vals: Vec<OwnedVal> = [move pv]
+                let nterms = best_vals.len().to_u32()
                 let prefix = std.bytes.Bytes.new()
-                put_record(vals.view_of(), 0, [], mut prefix)?
+                put_record(best_vals.view_of(), 0, [], mut prefix)?
                 let ic = open_cursor(p, ix, .Current, .Asc)
-                let iat = seek(mut p, ix, mut ic, .Record(prefix.view_of(), 1), .Lower, mut d)?
+                let iat = seek(mut p, ix, mut ic, .Record(prefix.view_of(), nterms), .Lower, mut d)?
                 let ebuf = std.bytes.Bytes.new()
                 let sort_floor = p.work.spool_top
                 let sorter = sort_new(.BuildKeys)
@@ -254,7 +350,7 @@ priv fn collect_actions(mut p: Pager, cat: Catalog, event: EventFrame, rule: Ref
                 while iat is .Some(pos) {
                     let data = payload_at(mut p, ix, ic, pos)?
                     load_payload(mut p, .Current, data, mut ebuf)?
-                    let ord = compare_record(ix, ebuf.view_of(), prefix.view_of(), 1, mut d)?
+                    let ord = compare_record(ix, ebuf.view_of(), prefix.view_of(), nterms, mut d)?
                     if ord is .Greater { break }
                     if ord is .Less { fail Error.Corrupt }
                     let child = mu_resolve(mut p, primary, t, ix, ebuf.view_of(), mut d)?
@@ -289,8 +385,6 @@ priv fn collect_actions(mut p: Pager, cat: Catalog, event: EventFrame, rule: Ref
                         }
                     }
                 } else {
-                    // Match primary-scan order by sorting on each child's original primary locator,
-                    // placing a self-referencing replacement at `old`'s locator (tagged `.Replace`).
                     if self_next {
                         mu_locator(primary, old, mut kbuf)?
                         sort_add(mut p.work, mut sorter, cat, primary.id, .Replace, sorted_count, kbuf.view_of())?
@@ -401,13 +495,25 @@ priv fn action_event(mut p: Pager, cat: Catalog, event: EventFrame, job: ActionJ
     let next = child.clone()
     let assigned: Vec<Target> = []
     let mentioned: Vec<str> = []
+    let rules = cat.tables[rule.owner.raw]
     let defaults = ss_defaults_at(t, p.sql.now_ns)?
+    let dtmp = std.bytes.Bytes.new()
     let bytes = 0u64
+    let default_bytes: u64 = 0
+    if action == .SetDefault && rules.defaults.len() != 0 {
+        for i in 0..next.vals.len() {
+            if t.cols[i].generated { continue }
+            let overwritten = for pair in key.pairs {
+                if pair.child.raw.to_u64() == i { break true }
+            } else { false }
+            if !overwritten { charge_buffered(mut default_bytes, next.vals[i])? }
+        }
+    }
     for pair in key.pairs {
         let col = pair.child
         if t.cols[col.raw].generated { fail Error.Sql { at: 0 } }
         let operand: OwnedVal = if action == .SetNull { .Null }
-            else if action == .SetDefault { defaults[col.raw].clone() }
+            else if action == .SetDefault { eval_col_default(t, rules, defaults.view_of(), col.raw.to_u64(), live_sql(p), mut dtmp, mut default_bytes)? }
             else {
                 let .Some(parent) = event.new else { fail Error.Corrupt }
                 parent_value(cat.schema.tables[key.table.raw], parent, pair.parent)
@@ -419,6 +525,6 @@ priv fn action_event(mut p: Pager, cat: Catalog, event: EventFrame, job: ActionJ
     }
     let gtmp = std.bytes.Bytes.new()
     compute_generated_row(t, mut next, mut gtmp, live_sql(p))?
-    if p.stepped { write_budget(cat, cat.tables[rule.owner.raw], next, .All)? }
+    if p.stepped || rules.defaults.len() != 0 { write_budget(cat, rules, next, .All)? }
     .Some(EventFrame { target, verb: .Update, assigned, mentioned, old: .Some(move child), new: .Some(move next), caller: .None })
 }

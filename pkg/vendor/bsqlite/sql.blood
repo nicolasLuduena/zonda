@@ -15,6 +15,7 @@ priv const BIN_OR: u8 = 21
 
 /// The pseudo-column index that names the rowid in a folded comparison.
 priv const ROWID_COL: u32 = 0xffff_ffff
+priv const NO_TRIGGER_OUTER_COL: u32 = 0xffff_fffe
 
 priv const CMP_IS: u8 = 16
 priv const CMP_IS_NOT: u8 = 17
@@ -29,6 +30,11 @@ priv const OP_ARROW: u8 = 22
 priv const OP_ARROW2: u8 = 23
 priv const MAX_EXPR_DEPTH: u32 = 96
 priv const MAX_STORED_READ_TOKENS: u64 = 8_192
+// Portability ceilings matching compat/sqlite3_shim.c (SQLITE_LIMIT_FUNCTION_ARG,
+// SQLITE_LIMIT_COLUMN) and tested 127-limit SQLite builds; upstream SQLite raised
+// the default SQLITE_MAX_FUNCTION_ARG from 127 to 1000 in 3.48.0.
+priv const MAX_CALL_ARGS: u64 = 127
+priv const MAX_CALL_ORDER_TERMS: u64 = 2_000
 
 /// A typed handle into a query's expression arena.
 @derive(Copy, std.Eq, std.Show)
@@ -36,7 +42,9 @@ pub struct ExprId { priv raw: u32 }
 
 priv fn expr_id(raw: u64) -> ExprId { ExprId { raw: raw.to_u32() } }
 
-priv const EXPR_HINT_HEX: u8 = 1
+/// Marks an unnegated `2^63` `.Lit` node (disambiguated by `Val`: `.Int(std.i64.MIN)`
+/// is hex `0x8000000000000000`; `.Real(_)` is decimal `9223372036854775808`).
+priv const EXPR_HINT_INT_MIN_LIT: u8 = 1
 priv const EXPR_HINT_STRIP_DECL_COLL: u8 = 2
 priv const EXPR_HINT_QUOTED: u8 = 4
 priv const EXPR_HINT_BET_TRUE: u8 = 8
@@ -45,19 +53,29 @@ priv const EXPR_HINT_EMPTY_IN_SUB: u8 = 32
 priv const EXPR_HINT_SCALAR_SUB: u8 = 64
 priv const EXPR_HINT_LIFTED_IN: u8 = 128
 
+/// JSON subtype provenance for a materialized `.Lit` node:
+/// - `Tvf`: TVF `.value` column or a scalar subquery preserving its subtype.
+/// - `Fn`: pinned non-deterministic guard evaluating to `JsonText` with subtype capability.
+/// - `FnPlain`: pinned guard with subtype capability that yielded a non-JSON value on this row.
+@derive(Copy, Eq)
+priv enum JsonLit { None, Tvf, Fn, FnPlain }
+
 /// One expression node; `Col` holds a resolved table column index.
 @derive(Copy)
 priv struct ExprNode {
     priv kind: ExprKind,
     priv qualifier: Option<StrSpan> = .None,
+    /// Trigger `NEW`/`OLD` slot (or `ROWID_COL`), or `NO_TRIGGER_OUTER_COL`.
+    /// Kept right after `qualifier` so `ExprNode` stays 72 bytes (`48 + 12 + 4 + 8`).
+    priv outer_col: u32 = NO_TRIGGER_OUTER_COL,
     priv in_main: bool = false,
     priv no_alias: bool = false,
     priv from_outer: bool = false,
-    priv outer_col: u32 = 0,
     priv hint: u8 = 0,
+    priv json_lit: JsonLit = .None,
+    priv affinity: Affinity = .None,
     priv register_coll: Option<Collation> = .None,
     priv collate: Option<Collation> = .None,
-    priv affinity: Affinity = .None,
 }
 
 /// The expression forms this engine evaluates.
@@ -176,15 +194,24 @@ priv enum JoinKind { First, Inner, Left }
 @derive(Copy, Eq, Show)
 priv enum NullPlacement { Native, First, Last }
 
+@derive(Copy, Eq)
+priv enum TvfKind { None, JsonEach, JsonTree }
+
 priv enum IndexHint { Auto, Table, Force(str) }
 
 priv struct Source {
+    priv tvf_kind: TvfKind = .None,
+    priv tvf_args: Vec<ExprId> = [],
+    priv tvf_lateral: bool = false,
+    priv tvf_need_json: bool = false,
+    priv tvf_need_root: bool = false,
     priv base: Option<u64> = .None,
     priv uses: Vec<SlotUse> = [],
     priv values: Vec<OwnedVal> = [],
     priv hint: IndexHint = .Auto,
     priv in_main: bool = false,
     priv is_main_table: bool = false,
+    priv is_base_table: bool = false,
     priv after_with: bool = false,
     priv cross: bool = false,
     priv name: str,
@@ -215,6 +242,8 @@ priv struct Subquery {
     priv row_pair: u8 = 0,
     priv row_arms: u32 = 0,
     priv row_at: u32 = 0,
+    priv per_row: bool = false,
+    priv empty_in: bool = false,
 }
 
 /// Computed bottom-up in expression order. A parent cannot refer to a later node.
@@ -272,15 +301,44 @@ priv struct OuterScope {
     priv vals: Vec<OwnedVal>,
     priv rowid: i64,
     priv without_rowid: bool,
+    priv rowid_null: bool = false,
+    priv depth: u32 = 0,
     priv rowid_alias: Option<u32> = .None,
     priv require_qualifier: bool = false,
+    priv from_main: bool = true,
+    priv parent_cols: Vec<u32> = [],
+    priv track_table: Option<u32> = .None,
+    priv track_aliased: bool = false,
+    priv track_cols: Vec<u32> = [],
+}
+
+@derive(Copy)
+priv struct OuterTrackSite {
+    priv expr: u32,
+    priv table: u32,
+    priv col: Option<u32>,
+    priv aliased: bool,
 }
 
 pub struct Query {
     priv outer: Option<OuterScope> = .None,
+    priv outer_extra: Vec<OuterScope> = [],
     pub uses_outer: bool = false,
+    priv min_non_trig_depth: u32 = std.u32.MAX,
+    priv min_outer_depth: u32 = std.u32.MAX,
+    priv has_per_row_sub: bool = false,
+    /// True for derived-table and CTE bodies whose bare/qualified column
+    /// projections keep their written names (e.g. `rowid`/`oid`/`_rowid_`)
+    /// rather than renaming to an INTEGER PRIMARY KEY column.
+    priv derived: bool = false,
+    priv has_empty_in_sub: bool = false,
+    priv outer_refs: Vec<(u32, u32)> = [],
+    priv per_row_need_cols: Vec<bool> = [],
+    priv outer_track: Vec<OuterTrackSite> = [],
     priv sites: Vec<TokenSite> = [],
     priv operands: Vec<Operand> = [],
+    priv syntax_ints: Vec<u32> = [],
+    priv dup_coll_exprs: Vec<u32> = [],
     priv bounds: Vec<LimitPlan> = [],
     pub stepped: bool = false,
     priv exprs: Vec<ExprNode>,
@@ -311,6 +369,7 @@ pub struct Query {
     pub bad_limit: Option<u64> = .None,
     pub bad_limit_zero: bool = false,
     pub has_limit: bool = false,
+    pub has_offset: bool = false,
     pub skip_proj: u64 = 0,
     priv union_one: UnionOne = .Bare,
     pub distinct: bool,
@@ -327,6 +386,9 @@ pub struct Query {
     /// straight from its overflow chain when it does not fit the leaf page.
     pub need_cmp: u64,
     pub resident: Vec<bool>,
+    /// Physical slots whose only non-streamed uses are direct `length(col)` calls,
+    /// so overflowing BLOB payloads can stay unread and answer from the header.
+    priv blob_len_only: Vec<bool> = [],
     pub need: u64,
     pub has_agg: bool,
     pub has_ordered_agg: bool = false,
@@ -336,7 +398,7 @@ pub struct Query {
 }
 
 @derive(Copy, Eq)
-priv enum SyntaxUse { Direct, SchemaExpr, StoredRead, Track }
+priv enum SyntaxUse { Direct, SchemaExpr, StoredRead, StoredDefault, Track }
 
 /// The parse cursor: tokens over the source bytes plus the current position.
 struct Parser {
@@ -449,26 +511,62 @@ priv fn is_hex_token(b: [u8], t: Token) -> bool {
     t.kind == TK_NUM && t.len > 2 && b[t.off] == '0' && std.text.ascii_upper(b[t.off + 1]) == 'X'
 }
 
-priv fn is_negated_hex_min(q: Query, e: ExprId) -> bool {
+/// Spelling kind of an unnegated `2^63` numeric literal, shared by expression
+/// parsing and `DEFAULT` constant folding so unary `-` across parentheses and
+/// unary `+` rejects hex `0x8000000000000000` and folds decimal
+/// `9223372036854775808` to `INTEGER` (`std.i64.MIN`) without altering floats
+/// or already-negated values.
+@derive(Copy, Eq)
+priv enum IntMinLit { Hex, Dec }
+
+/// Calls `literal_number` once on unsigned `TK_NUM` token `t` and classifies
+/// whether it represents `2^63`: `.Some(.Hex)` for `.Int(std.i64.MIN)` (only
+/// reachable from hex because `TK_NUM` carries no sign), or `.Some(.Dec)` when
+/// a `.Real(9223372036854775808.0)` candidate matches exact decimal spelling
+/// in `neg_int_min`.
+priv fn literal_number_int_min(b: [u8], t: Token) -> Option<(Val, Option<IntMinLit>)> {
+    let .Some(value) = literal_number(b, t) else { return .None }
+    let int_min: Option<IntMinLit> = match value {
+        .Int(i) if i == std.i64.MIN => .Some(.Hex),
+        .Real(f) if f == 9223372036854775808.0 && neg_int_min(b, t) is .Some(_) => .Some(.Dec),
+        _ => .None,
+    }
+    .Some((value, int_min))
+}
+
+priv fn expr_int_min_lit(q: Query, e: ExprId) -> Option<IntMinLit> {
     let cur: ExprId = e
     let steps: u32 = 0
     while steps < MAX_EXPR_DEPTH {
         let node: ExprNode = q.exprs[cur.raw]
-        if node.collate is .Some { return false }
+        if node.collate is .Some(_) { return .None }
         match node.kind {
             .Positive(inner) => cur = inner,
-            .Lit(v) => return (node.hint & EXPR_HINT_HEX) != 0 && v is .Int(i) && i == std.i64.MIN,
-            _ => return false,
+            .Lit(v) => {
+                if (node.hint & EXPR_HINT_INT_MIN_LIT) == 0 { return .None }
+                return match v {
+                    .Int(i) if i == std.i64.MIN => .Some(.Hex),
+                    .Real(_) => .Some(.Dec),
+                    _ => .None,
+                }
+            }
+            _ => return .None,
         }
         steps += 1
     }
-    false
+    .None
 }
 
 priv fn parse_number(mut q: Query, b: [u8], t: Token) -> ExprId fails { Error } {
-    let .Some(value) = literal_number(b, t) else { fail Error.Sql { at: t.off } }
+    let .Some((value, int_min)) = literal_number_int_min(b, t) else { fail .Sql { at: t.off } }
     let id: ExprId = push_node(mut q, ExprKind.Lit(value))
-    if is_hex_token(b, t) { q.exprs[id.raw].hint |= EXPR_HINT_HEX }
+    if int_min is .Some(_) { q.exprs[id.raw].hint |= EXPR_HINT_INT_MIN_LIT }
+    if value is .Int(i) && i >= 0 && i <= 2_147_483_647 {
+        let has_us: bool = for bi in t.off..(t.off + t.len) {
+            if b[bi] == '_' { break true }
+        } else { false }
+        if !has_us { q.syntax_ints.push(id.raw) }
+    }
     id
 }
 
@@ -606,11 +704,22 @@ priv fn aggregate_of(name: str) -> Option<Aggregate> {
     .None
 }
 
-priv fn parse_agg_order_by(mut p: Parser, mut q: Query) fails { Error } {
+/// Parses a trailing `ORDER BY` inside a function call, rejecting nested
+/// aggregates/windows recorded in `q.agg_args` and `q.windows` by the live
+/// parser (grammar-only `parse_stored_call` emits `.Lit(.Null)` and does not
+/// record entries there) and, when `max_terms` is `.Some`, rejecting more
+/// than `limit` terms with `.Sql`. Zero-argument calls pass `.None` because
+/// SQLite discards their `ORDER BY` clause before enforcing `SQLITE_LIMIT_COLUMN`.
+priv fn parse_agg_order_by(mut p: Parser, mut q: Query, max_terms: Option<u64>) fails { Error } {
     p.pos += 2
     let aggs_before: u64 = q.agg_args.len()
     let wins_before: u64 = q.windows.len()
+    let terms: u64 = 0
     loop {
+        if max_terms is .Some(limit) {
+            if terms >= limit { fail .Sql { at: p.peek().off } }
+        }
+        terms += 1
         let _ = parse_expr(mut p, mut q, 0)?
         if p.word("DESC") || p.word("ASC") { p.pos += 1 }
         if p.consume("NULLS") {
@@ -634,7 +743,11 @@ priv fn parse_aggregate(mut p: Parser, mut q: Query, func: Aggregate, require_se
         let first: ExprId = parse_expr(mut p, mut q, 0)?
         if !distinct && p.punct(',') && (func is .Min | .Max) {
             let args: Vec<ExprId> = [first]
-            while p.punct(',') { p.pos += 1; args.push(parse_expr(mut p, mut q, 0)?) }
+            while p.punct(',') {
+                if args.len() >= MAX_CALL_ARGS { fail .ResourceLimit }
+                p.pos += 1
+                args.push(parse_expr(mut p, mut q, 0)?)
+            }
             p.expect_punct(')')?
             if is_over_clause(p) { fail Error.Sql { at: p.peek().off } }
             return scalar_call(mut q, if func is .Min { .Least } else { .Greatest }, move args)
@@ -649,7 +762,8 @@ priv fn parse_aggregate(mut p: Parser, mut q: Query, func: Aggregate, require_se
     if require_sep && separator is .None { fail Error.Sql { at: p.peek().off } }
     let has_order: bool = false
     if !has_star && p.word("ORDER") && p.word_at(1, "BY") {
-        parse_agg_order_by(mut p, mut q)?
+        let order_limit: Option<u64> = if arg is .Some(_) { .Some(MAX_CALL_ORDER_TERMS) } else { .None }
+        parse_agg_order_by(mut p, mut q, order_limit)?
         has_order = true
     }
     p.expect_punct(')')?

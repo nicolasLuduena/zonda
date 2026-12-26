@@ -153,13 +153,10 @@ priv const URI_LOW: [u8; 16] = [0xb8, 0xfc, 0xf8, 0xf8, 0xfc, 0xf8, 0xfc, 0xfc, 
 priv const TARGET_LOW: [u8; 16] = [0xf8, 0xfc, 0xfc, 0xfc, 0xfc, 0xfc, 0xfc, 0xfc, 0xfc, 0xfc, 0xfc, 0xfc, 0xfc, 0xfc, 0xfc, 0x7c]
 priv const TCHAR_HIGH: [u8; 16] = [0x00, 0x00, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
 
-/// 16-entry nibble stop-tables for [[std.bytes.find_stop_nibble]]: HTML text specials
-/// (`&`, `<`, `>`, `"`, `'`).
-priv const HTML_STOP_LOW: [u8; 16] = [0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x02, 0x00]
-priv const HTML_STOP_HIGH: [u8; 16] = [0x00, 0x00, 0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
-
 /// 16-entry nibble allow-table for RFC 3986 `reg-name` bytes excluding `%` (paired with `TCHAR_HIGH`).
-priv const REG_NAME_LOW: [u8; 16] = [0xa8, 0xfc, 0xf8, 0xf8, 0xfc, 0xf8, 0xfc, 0xfc, 0xfc, 0xfc, 0xf4, 0x5c, 0x54, 0x5c, 0xd4, 0x70]
+/// `,` is intentionally excluded across HTTP/1.1, HTTP/2, and HTTP/3 (diverging from RFC 3986
+/// `sub-delims`) to avoid ambiguity with comma-joined `Host` headers.
+priv const REG_NAME_LOW: [u8; 16] = [0xa8, 0xfc, 0xf8, 0xf8, 0xfc, 0xf8, 0xfc, 0xfc, 0xfc, 0xfc, 0xf4, 0x5c, 0x50, 0x5c, 0xd4, 0x70]
 /// Pre-expanded 32-byte nibble LUTs avoiding runtime `repeat_lut16_to_32` calls in SIMD loops.
 priv const TCHAR_LOW32: [u8; 32] = std.bytes.repeat_lut16_to_32(TCHAR_LOW)
 priv const TCHAR_HIGH32: [u8; 32] = std.bytes.repeat_lut16_to_32(TCHAR_HIGH)
@@ -270,31 +267,6 @@ priv fn scan_field_value_inner(d: [u8], from: u64, to: u64) -> u64 {
     while at < to {
         let b: u8 = d[at]
         if (b < 32u8 && b != 9u8) || b == 127u8 { return at }
-        at += 1u64
-    }
-    to
-}
-
-/// Inline SIMD scanner for the first byte disallowed in an HTTP field value OR non-ASCII (`>= 0x80`).
-@inline(always)
-@overflow(wrap)
-priv fn scan_field_value_ascii(d: [u8], from: u64, to: u64) -> u64 {
-    let at: u64 = from
-    while to - at >= 32u64 {
-        let v: simd<u8, 32> = std.simd.u8x32.load(d, at)
-        let m: u32 = (((v < 32u8) & (v != 9u8)) | (v >= 127u8)).bitmask()
-        if m != 0u32 { return at + m.trailing_zeros().to_u64() }
-        at += 32u64
-    }
-    if to - at >= 16u64 {
-        let v: simd<u8, 16> = std.simd.u8x16.load(d, at)
-        let m: u32 = (((v < 32u8) & (v != 9u8)) | (v >= 127u8)).bitmask() & 0xffffu32
-        if m != 0u32 { return at + m.trailing_zeros().to_u64() }
-        at += 16u64
-    }
-    while at < to {
-        let b: u8 = d[at]
-        if (b < 32u8 && b != 9u8) || b >= 127u8 { return at }
         at += 1u64
     }
     to
@@ -422,19 +394,15 @@ priv fn http.header_line_ok(line: str) -> bool {
 /// `query` becomes the offset of the first `?` before that byte, or the returned offset when
 /// there is none.
 priv fn target_end(rx: [u8], from: u64, to: u64, mut query: u64) -> u64 requires from <= to && to <= rx.len ensures { r => r >= from && r <= to } {
-    let end: u64 = first_stopped_at(rx, to, from, http.ScanStop.Target)
+    let end = first_stopped_at(rx, to, from, .Target)
     query = std.bytes.find_byte(rx, from, end, 63u8)
     end
 }
 
-/// The byte class that ends a scan `http.first_stopped_at` runs: an HTML text special, a byte an
-/// HTTP field value may not hold, a byte outside the RFC 9110 `tchar` set, or a byte outside the
-/// visible ASCII a request target holds, or a byte a raw URI path or query may not hold.
+/// The byte class that ends a scan `first_stopped_at` runs: a byte outside the visible ASCII a
+/// request target holds, or a byte a raw URI path or query may not hold.
 @derive(Copy)
-pub enum http.ScanStop {
-    HtmlText,
-    FieldValue,
-    Token,
+priv enum ScanStop {
     Target,
     Uri,
 }
@@ -442,13 +410,10 @@ pub enum http.ScanStop {
 /// The offset of the first `kind` byte of `d` at or after `from`, or `n`, using the shared SIMD
 /// nibble-table scanners in `std.bytes`.
 @inline(always)
-priv fn first_stopped_at(d: [u8], n: u64, from: u64, kind: http.ScanStop) -> u64 requires from <= n && n <= d.len {
+priv fn first_stopped_at(d: [u8], n: u64, from: u64, kind: ScanStop) -> u64 requires from <= n && n <= d.len() {
     match kind {
-        http.ScanStop.HtmlText => std.bytes.find_stop_nibble(d, from, n, HTML_STOP_LOW, HTML_STOP_HIGH),
-        http.ScanStop.FieldValue => scan_field_value_inner(d, from, n),
-        http.ScanStop.Token => scan_nibble_not_32(d, from, n, TCHAR_LOW32, TCHAR_HIGH32, TCHAR_LOW, TCHAR_HIGH),
-        http.ScanStop.Target => scan_nibble_not_32(d, from, n, TARGET_LOW32, TCHAR_HIGH32, TARGET_LOW, TCHAR_HIGH),
-        http.ScanStop.Uri => scan_nibble_not_32(d, from, n, URI_LOW32, TCHAR_HIGH32, URI_LOW, TCHAR_HIGH),
+        .Target => scan_nibble_not_32(d, from, n, TARGET_LOW32, TCHAR_HIGH32, TARGET_LOW, TCHAR_HIGH),
+        .Uri => scan_nibble_not_32(d, from, n, URI_LOW32, TCHAR_HIGH32, URI_LOW, TCHAR_HIGH),
     }
 }
 
@@ -513,12 +478,30 @@ priv fn trim_ows(rx: [u8], from: u64, to: u64, mut v0: u64, mut v1: u64) require
 @derive(Copy)
 priv struct ConnTokens { priv close: bool, priv keep_alive: bool, priv upgrade: bool }
 
+/// What a `Connection` scan does with a token naming `Host`, `Content-Length` or
+/// `Transfer-Encoding`. Removing a named framing field before forwarding would change where the
+/// message ends, so requests and raw forwarding use `Refuse`. `Allow` is for a client that frames
+/// the body from the real fields. [[Outcome.Pipe]] reads replies through that client, then drops the
+/// hop-by-hop and framing fields and frames the body again.
+@derive(Copy)
+priv enum FramingNames { Refuse, Allow }
+
 /// Scans comma-separated `Connection` tokens in `rx[from..to]` into `tokens`, returning the
-/// offset of the first non-`tchar` byte inside a token or `to` when every token is valid.
-/// Every token is scanned even after an invalid byte so callers reading already-parsed headers
-/// still observe a later `close` or `upgrade`.
+/// offset of the first non-`tchar` byte inside a token, the first token naming a framing field, or
+/// `to` when every token is valid. Every token is scanned even after an invalid one so callers
+/// reading already-parsed headers still observe a later `close` or `upgrade`.
+@inline
+priv fn scan_connection_tokens(rx: [u8], from: u64, to: u64, mut tokens: ConnTokens) -> u64
+    requires from <= to && to <= rx.len()
+    ensures { r => r >= from && r <= to } {
+    scan_connection_list(rx, from, to, .Refuse, mut tokens)
+}
+
+/// [[scan_connection_tokens]] under an explicit [[FramingNames]] policy.
 @overflow(wrap)
-priv fn scan_connection_tokens(rx: [u8], from: u64, to: u64, mut tokens: ConnTokens) -> u64 requires from <= to && to <= rx.len ensures { r => r >= from && r <= to } {
+priv fn scan_connection_list(rx: [u8], from: u64, to: u64, framing: FramingNames, mut tokens: ConnTokens) -> u64
+    requires from <= to && to <= rx.len()
+    ensures { r => r >= from && r <= to } {
     let bad: u64 = to
     let pos: u64 = from
     while pos < to {
@@ -541,11 +524,11 @@ priv fn scan_connection_tokens(rx: [u8], from: u64, to: u64, mut tokens: ConnTok
                 let te: u64 = scan_nibble_not_32(rx, t0, t1, TCHAR_LOW32, TCHAR_HIGH32, TCHAR_LOW, TCHAR_HIGH)
                 if te < t1 {
                     bad = te
-                } else if (len == 4u64 && is_hdr_host(rx, t0))
+                } else if framing is .Refuse && ((len == 4 && is_hdr_host(rx, t0))
                     || (len == 14u64 && is_hdr_content_length(rx, t0))
                     || (len == 17u64 && (std.bytes.load_u64_le(rx, t0) | 0x2020_2020_2020_2020u64) == 0x7265_6673_6e61_7274u64
                         && (std.bytes.load_u64_le(rx, t0 + 8u64) | 0x2020_2020_2020_2000u64) == 0x6e69_646f_636e_652du64
-                        && (rx[t0 + 16u64] | 0x20u8) == 103u8) {
+                        && (rx[t0 + 16] | 0x20) == 103)) {
                     bad = t0
                 }
             }
@@ -811,6 +794,17 @@ priv struct HeadNotes {
     priv upgrade_header: bool = false,
 }
 
+/// One RFC 9110 §7.8 upgrade protocol: `protocol-name ["/" protocol-version]`, both tokens.
+priv fn upgrade_protocol_ok(s: [u8], from: u64, to: u64) -> bool requires from <= to && to <= s.len() {
+    if from >= to { return false }
+    let slash: u64 = std.bytes.find_byte(s, from, to, 47)
+    let name_end: u64 = if slash < to { slash } else { to }
+    if name_end == from || http.token_end(s, from, name_end) != name_end { return false }
+    if slash >= to { return true }
+    let version: u64 = slash + 1
+    version < to && http.token_end(s, version, to) == to
+}
+
 /// RFC 9110 §7.8 `Upgrade = 1#protocol`, each `protocol-name ["/" protocol-version]` a token.
 @cold
 priv fn upgrade_value_ok(rx: [u8], from: u64, to: u64) -> bool requires from <= to && to <= rx.len {
@@ -819,82 +813,26 @@ priv fn upgrade_value_ok(rx: [u8], from: u64, to: u64) -> bool requires from <= 
         let comma: u64 = std.bytes.find_byte(rx, at, to, 44)
         let a: u64 = 0; let b: u64 = 0
         trim_ows(rx, at, comma, mut a, mut b)
-        if a >= b { return false }
-        let slash: u64 = std.bytes.find_byte(rx, a, b, 47)
-        let name_end: u64 = if slash < b { slash } else { b }
-        let ne: u64 = http.token_end(rx, a, name_end)
-        if ne == a || ne != name_end { return false }
-        if slash < b {
-            let vs: u64 = slash + 1
-            if vs >= b || http.token_end(rx, vs, b) != b { return false }
-        }
+        if !upgrade_protocol_ok(rx, a, b) { return false }
         if comma >= to { break true }
         continue(comma + 1)
     }
 }
 
 /// Strict dotted-quad IPv4 check (no leading zeros), zero allocation.
+@inline
 priv fn http_ipv4_ok(s: [u8], from: u64, to: u64) -> bool requires from <= to && to <= s.len {
-    let at: u64 = from
-    let parts: u64 = 0
-    while parts < 4 {
-        let end: u64 = if parts < 3 { std.bytes.find_byte(s, at, to, 46) } else { to }
-        if end <= at || end - at > 3 || (parts < 3 && end == to) { return false }
-        if end - at > 1 && s[at] == 48 { return false }
-        let acc: u64 = 0
-        for i: u64 in at..end {
-            let b: u8 = s[i]
-            if !std.text.is_ascii_digit(b) { return false }
-            acc = acc * 10 + (b - 48).to_u64()
-        }
-        if acc > 255 { return false }
-        parts = parts + 1
-        at = if parts < 4 { end + 1 } else { end }
-    }
-    at == to
+    (try std.sys.Ipv4Addr.parse_bytes(s[from..to])) is .Ok { .. }
 }
 
 /// Strict RFC 4291 IPv6 literal check over `s[from..to]` (contents inside `[...]`), zero allocation.
 @cold
 priv fn ipv6_literal_ok(s: [u8], from: u64, to: u64) -> bool requires from <= to && to <= s.len {
-    if from >= to { return false }
-    let count: u64 = 0
-    let has_gap: bool = false
-    let at: u64 = from
-    if to >= from + 2 && s[from] == 58 && s[from + 1] == 58 {
-        has_gap = true
-        at = from + 2
-    }
-    while at < to {
-        if count == 8 { return false }
-        let end: u64 = std.bytes.find_byte(s, at, to, 58)
-        if std.bytes.find_byte(s, at, end, 46) < end {
-            if end != to || count > 6 || !http_ipv4_ok(s, at, end) { return false }
-            count = count + 2
-            at = end
-        } else {
-            if end == at || end - at > 4 { return false }
-            for i: u64 in at..end {
-                if std.enc.HEX_VALUES[s[i].to_u64()] >= 16u8 { return false }
-            }
-            count = count + 1
-            at = end
-            if at < to {
-                at = at + 1
-                if at == to { return false }
-                if s[at] == 58 {
-                    if has_gap { return false }
-                    has_gap = true
-                    at = at + 1
-                }
-            }
-        }
-    }
-    if has_gap { count <= 7 } else { count == 8 }
+    (try std.sys.Ipv6Addr.parse_bytes(s[from..to])) is .Ok { .. }
 }
 
-/// Returns `to` if `s[from..to]` is a valid RFC 3986 `reg-name` (unreserved / pct-encoded / sub-delims),
-/// or the index of the first invalid byte.
+/// Returns `to` if `s[from..to]` is a valid RFC 3986 `reg-name` (unreserved / pct-encoded /
+/// sub-delims, excluding `,`), or the index of the first invalid byte.
 @inline(always)
 @overflow(wrap)
 priv fn reg_name_bad_at(s: [u8], from: u64, to: u64) -> u64 requires from <= to && to <= s.len {
@@ -912,8 +850,8 @@ priv fn reg_name_bad_at(s: [u8], from: u64, to: u64) -> u64 requires from <= to 
 }
 
 /// Validates a non-empty HTTP `Host` value as `uri-host [ ":" port ]` (RFC 9110 §7.2): a
-/// strict RFC 4291 bracketed IPv6 literal or an RFC 3986 `reg-name`, optionally followed by
-/// `:port` in `1..=65535`.
+/// strict RFC 4291 bracketed IPv6 literal or an RFC 3986 `reg-name` (excluding `,`), optionally
+/// followed by `:port` in `1..=65535`.
 @cold
 priv fn check_host_slow(rx: [u8], v0: u64, v1: u64) fails { http.Rejected } requires v0 <= v1 && v1 <= rx.len {
     // RFC 9112 §3.2: Host carries the request's authority, so an empty value routes nowhere.
@@ -946,13 +884,36 @@ priv fn check_host_slow(rx: [u8], v0: u64, v1: u64) fails { http.Rejected } requ
     }
 }
 
-/// Validates a non-empty `Host` `reg-name` inline; `:` and `[` are absent from `REG_NAME_LOW`,
-/// so empty values, bracketed IPv6 literals, `:port`, and invalid bytes fall through to
-/// [[check_host_slow]].
+/// Validates a non-empty `Host` `reg-name` inline via [[reg_name_bad_at]] (valid `%HH` stays
+/// inline; `:`, `[`, `%`, and `,` are absent from `REG_NAME_LOW`, so empty values, bracketed
+/// IPv6 literals, `:port`, malformed `%`, `,`, and other invalid bytes fall through to
+/// [[check_host_slow]]).
 @inline(always)
 priv fn check_host_value(rx: [u8], v0: u64, v1: u64) fails { http.Rejected } requires v0 <= v1 && v1 <= rx.len {
     if v0 < v1 && reg_name_bad_at(rx, v0, v1) >= v1 { return }
     check_host_slow(rx, v0, v1)?
+}
+
+/// Returns `true` if `value` is a valid non-empty HTTP `Host` / authority value
+/// (`uri-host [ ":" port ]`, RFC 9110 §7.2): a strict RFC 4291 bracketed IPv6 literal or
+/// RFC 3986 `reg-name` (excluding `,`), optionally followed by `:port` in `1..=65535`.
+@inline
+pub fn http.is_valid_host(value: [u8]) -> bool {
+    (try check_host_value(value, 0u64, value.len())) is .Ok { .. }
+}
+
+/// Returns `true` if `value` is a valid RFC 3986 §3.2.1 `userinfo`
+/// (`*(unreserved / pct-encoded / sub-delims / ":")`, excluding `,` to match [[is_valid_host]]).
+pub fn http.is_valid_userinfo(value: [u8]) -> bool {
+    let n: u64 = value.len()
+    let at: u64 = 0u64
+    while at < n {
+        let bad: u64 = reg_name_bad_at(value, at, n)
+        if bad >= n { return true }
+        if value[bad] != 58u8 { return false }
+        at = bad + 1u64
+    }
+    true
 }
 
 /// RFC 3986 §§3.3–3.4: pchar plus '/' and '?'. Leave escapes encoded: splitting
@@ -960,7 +921,7 @@ priv fn check_host_value(rx: [u8], v0: u64, v1: u64) fails { http.Rejected } req
 priv fn uri_bytes_ok(s: [u8], from: u64, to: u64) -> bool {
     let at = from
     loop {
-        at = first_stopped_at(s, to, at, http.ScanStop.Uri)
+        at = first_stopped_at(s, to, at, .Uri)
         if at >= to { return true }
         if s[at] != '%' { return false }
         if to - at < 3 || std.enc.HEX_VALUES[s[at + 1].to_u64()] >= 16
@@ -975,7 +936,7 @@ priv fn uri_bytes_ok(s: [u8], from: u64, to: u64) -> bool {
 priv fn query_bytes_ok(s: [u8], from: u64, to: u64) -> bool {
     let at: u64 = from
     loop {
-        at = first_stopped_at(s, to, at, http.ScanStop.Uri)
+        at = first_stopped_at(s, to, at, .Uri)
         if at >= to { return true }
         let b: u8 = s[at]
         if b == '[' || b == ']' {
@@ -1356,8 +1317,8 @@ priv fn walk_head(rx: [u8], limit: u64, mut end: u64, max_headers: u64) -> http.
                             if win_ok && v0 < v1 {
                                 // `win_ok` implies `win_base + 5 <= pos + 5 <= v0 < v1 <= line_cr <= win_base + 31`,
                                 // so `5 <= rsh <= 30` and `1 <= rlen <= 26 < 32`, and `REG_NAME_LOW` excludes
-                                // `:`, `[`, and `%`, so ports, IPv6, percent-escapes, and invalid bytes fall
-                                // through to `check_host_slow`.
+                                // `:`, `[`, `%`, and `,`, so ports, IPv6, percent-escapes, comma-joined
+                                // values, and invalid bytes fall through to `check_host_slow`.
                                 let rhit: simd<u8, 32> = std.simd.u8x32.swizzle(rlo32, win_lo_idx) & win_hi
                                 let rsh: u32 = (v0 - win_base).to_u32()
                                 let rlen: u32 = (v1 - v0).to_u32()

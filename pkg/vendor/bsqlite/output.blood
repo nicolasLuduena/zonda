@@ -51,41 +51,41 @@ fn Spill.open(dir: str) -> Spill needs { std.sys.Fs } fails { Error } {
         let w = try {
             std.sys.Fs.open_mode_os(std.path.OsPath.from_str(name), .CreateNew, 384)?
         } catch {
-            std.sys.IoError { kind, .. } => {
-                if kind is .Exists { continue }
-                fail Error.Io
+            e => {
+                if e.kind is .Exists { continue }
+                fail io_to_err(e)
             }
         }
         errdefer std.sys.close_quiet(move w)
         let created = try {
-            verify_locked_path(name, w)?
+            verify_locked_path(name, w, .AllowAliases)?
         } catch {
             e => {
                 let made = try { std.sys.Fs.stat_fd(w)? } catch { _ => fail e }
-                cleanup_created_file(name, .Some(made))
+                cleanup_created_file(name, .Some(made), .AllowAliases)
                 fail e
             }
         }
         let r = try { std.sys.Fs.open(name, .Read)? } catch {
-            _ => {
-                cleanup_created_file(name, .Some(created))
-                fail Error.Io
+            e => {
+                cleanup_created_file(name, .Some(created), .AllowAliases)
+                fail io_to_err(e)
             }
         }
         errdefer std.sys.close_quiet(move r)
         let reader = try {
-            verify_locked_path(name, r)?
+            verify_locked_path(name, r, .AllowAliases)?
         } catch {
             e => {
-                cleanup_created_file(name, .Some(created))
+                cleanup_created_file(name, .Some(created), .AllowAliases)
                 fail e
             }
         }
         if !same_regular_file(created, reader) {
-            cleanup_created_file(name, .Some(created))
+            cleanup_created_file(name, .Some(created), .AllowAliases)
             fail Error.Io
         }
-        try { std.sys.Fs.remove(name)? } catch { e => fail Error.Io }
+        try { std.sys.Fs.remove(name)? } catch { e => fail io_to_err(e) }
         return Spill { reader: std.os.into_raw(move r), writer: std.os.into_raw(move w) }
     }
     fail Error.Io
@@ -103,9 +103,9 @@ priv fn write_sink(sink: i32, bytes: [u8]) needs { std.sys.Fs } fails { Error } 
     let fd = std.os.from_raw(sink)
     defer { let _ = std.os.into_raw(move fd) }
     try { std.sys.Fs.write_all(fd, bytes)? } catch {
-        std.sys.IoError { kind, .. } => {
-            if kind is .BrokenPipe { fail Error.BrokenPipe }
-            fail Error.Io
+        e => {
+            if e.kind is .BrokenPipe { fail Error.BrokenPipe }
+            fail io_to_err(e)
         }
     }
 }
@@ -321,12 +321,13 @@ priv fn Output.write_run_stdio(mut out: Output, copies: u64) needs { std.sys.Std
     }
 }
 
-/// Standard output as a sink: a hung-up reader is `BrokenPipe`, any other failure `Io`.
+/// Standard output as a sink: a hung-up reader is `BrokenPipe`, a full disk
+/// or quota is `Full`, any other failure `Io`.
 priv fn write_stdio(bytes: [u8]) needs { std.sys.Stdio } fails { Error } {
     try { std.sys.Stdio.write_out(bytes)? } catch {
-        std.sys.IoError { kind, .. } => {
-            if kind is .BrokenPipe { fail Error.BrokenPipe }
-            fail Error.Io
+        e => {
+            if e.kind is .BrokenPipe { fail Error.BrokenPipe }
+            fail io_to_err(e)
         }
     }
 }
@@ -346,10 +347,10 @@ priv fn Output.seal_spill(mut out: Output, file: Spill) -> std.bytes.Bytes needs
     tail.push_bytes(out.buf.view_of())
     out.spill = .None
     errdefer std.sys.close_quiet(std.os.from_raw(file.reader))
-    try { std.sys.Fs.close(std.os.from_raw(file.writer))? } catch { e => fail Error.Io }
+    try { std.sys.Fs.close(std.os.from_raw(file.writer))? } catch { e => fail io_to_err(e) }
     let reader = std.os.from_raw(file.reader)
     defer { let _ = std.os.into_raw(move reader) }
-    let st = try { std.sys.Fs.stat_fd(reader)? } catch { e => fail Error.Io }
+    let st = try { std.sys.Fs.stat_fd(reader)? } catch { e => fail io_to_err(e) }
     if !(st.kind is .File) || st.len != out.spilled { fail Error.Io }
     tail
 }

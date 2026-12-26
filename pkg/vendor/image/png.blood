@@ -169,7 +169,7 @@ priv fn png_emit_row(
     row: [u8],
     width: u32,
     layout: PngLayout,
-    palette: [u32],
+    palette: [u32; 256],
     mut rgba: [u8],
     at: u64,
     step: u64,
@@ -271,17 +271,18 @@ priv fn png_emit_row(
     if color == 3 {
         let out = at
         if depth == 8 {
+            if step == 4 {
+                if !png_emit_pal8_checked(row, width.to_u64(), palette, palette.len(), mut rgba, at) { fail .Malformed }
+                return
+            }
             for x in 0..width.to_u64() {
-                let index = row[x].to_u32()
-                if index.to_u64() >= palette.len() { fail Error.Malformed }
-                std.bytes.store_u32_le_slice(mut rgba, out, palette[index.to_u64()])
+                std.bytes.store_u32_le_slice(mut rgba, out, palette[row[x].to_u64()])
                 out += step
             }
             return
         }
         for x in 0..width.to_u64() {
             let index = png_packed_sample(row, x, depth)
-            if index.to_u64() >= palette.len() { fail Error.Malformed }
             std.bytes.store_u32_le_slice(mut rgba, out, palette[index.to_u64()])
             out += step
         }
@@ -310,7 +311,7 @@ priv fn png_decode_pass(
     pass: PngPass,
     image_width: u32,
     layout: PngLayout,
-    palette: [u32],
+    palette: [u32; 256],
     mut rgba: [u8],
 ) fails { Error } {
     if pass.w == 0 || pass.h == 0 { return }
@@ -318,12 +319,6 @@ priv fn png_decode_pass(
     let row_bytes = png_row_bytes(pass.w, channels, depth)
     let bpp = (channels * depth + 7).to_u64() / 8
     let stride = row_bytes + 1
-    let pal256 = [0u32; 256]
-    let plen = palette.len()
-    let use_pal256 = depth == 8u32 && color == 3u8 && pass.dx == 1u32 && plen > 0u64 && plen <= 256u64
-    if use_pal256 {
-        for pi in 0..plen { pal256[pi] = palette[pi] }
-    }
     let row_at = at
     let h64 = pass.h.to_u64()
     let y: u64 = 0u64
@@ -345,11 +340,7 @@ priv fn png_decode_pass(
                     let row: [u8] = raw[ra + 1u64..ra + 1u64 + row_bytes]
                     let out_y = pass.y0 + (y + k).to_u32() * pass.dy
                     let pixel_at = (out_y.to_u64() * image_width.to_u64() + pass.x0.to_u64()) * 4u64
-                    if use_pal256 {
-                        if !png_emit_pal8_checked(row, pass.w.to_u64(), pal256, plen, mut rgba, pixel_at) { fail Error.Malformed }
-                    } else {
-                        png_emit_row(row, pass.w, layout, palette, mut rgba, pixel_at, pass.dx.to_u64() * 4u64)?
-                    }
+                    png_emit_row(row, pass.w, layout, palette, mut rgba, pixel_at, pass.dx.to_u64() * 4)?
                 }
                 row_at += stride * 8u64
                 y += 8u64
@@ -432,8 +423,6 @@ priv fn png_decode_pass(
             let _ = std.slice.copy_bytes(mut rgba[pixel_at..pixel_at + row_bytes], row)
         } else if depth == 8 && color == 2 && pass.dx == 1 && transparent_rgb is .None {
             expand_rgb(row, mut rgba, pixel_at, false)
-        } else if use_pal256 {
-            if !png_emit_pal8_checked(row, pass.w.to_u64(), pal256, plen, mut rgba, pixel_at) { fail Error.Malformed }
         } else {
             png_emit_row(row, pass.w, layout, palette, mut rgba, pixel_at, pass.dx.to_u64() * 4)?
         }
@@ -499,7 +488,7 @@ priv fn png_finish_direct_into(mut raw: Vec<u8>, base: u64, header: Header, rgb:
         }
         let work_len = std.num.max<u64>(expected, rgba_bytes)
         {
-            let b = std.buf.slice_mut<u8>(mut raw.items, base, base + work_len)
+            let b = raw.slice_mut(base, base + work_len)
             if w >= 9u64 && h >= 1u64 {
                 let y: u64 = 0u64
                 while y < h {
@@ -553,7 +542,7 @@ priv fn png_finish_direct_into(mut raw: Vec<u8>, base: u64, header: Header, rgb:
         return
     }
     {
-        let b = std.buf.slice_mut<u8>(mut raw.items, base, base + expected)
+        let b = raw.slice_mut(base, base + expected)
         let y: u64 = 0u64
         while y < h {
             let dst = y * row
@@ -730,18 +719,16 @@ priv fn png_decode_frame_into(data: [u8], header: Header, frame: PngFrame, caps:
         return
     }
     let inflated = png.inflate_rows(zbytes, expected, caps.max_chunks)?
-    let palette_packed: [u32; 256] = [0; 256]
-    let palette_entries: u64 = 0
-    if frame.palette is .Some(palette) {
-        palette_entries = palette.len / 3
-        for i in 0..palette_entries {
+    // PNG 3 §13.1: indices outside PLTE display as opaque black, even with tRNS.
+    let colors = [rgba_word(0, 0, 0, 255); 256]
+    if color == 3 && frame.palette is .Some(palette) && palette_count is .Some(entries) {
+        for i in 0..entries.to_u64() {
             let at = palette.payload + i * 3
-            let alpha: u8 = if color == 3 && frame.transparency is .Some(key) && i < key.len { data[key.payload + i] } else { 255 }
-            palette_packed[i] = rgba_word(data[at], data[at + 1], data[at + 2], alpha)
+            let alpha = if frame.transparency is .Some(key) && i < key.len { data[key.payload + i] } else { 255 }
+            colors[i] = rgba_word(data[at], data[at + 1], data[at + 2], alpha)
         }
     }
     let layout = PngLayout { depth, color, channels, conversion, transparent_gray, transparent_rgb }
-    let colors = palette_packed[0..palette_entries]
     let raw_len = inflated.len()
     let raw_slice = inflated.view_of_mut()
     let raw_at: u64 = 0

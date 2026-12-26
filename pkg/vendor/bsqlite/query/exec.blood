@@ -22,6 +22,8 @@ priv struct Acc {
     priv seen: u64 = 0,
     priv visible: u64 = 0,
     priv stopped: bool = false,
+    priv tvf_retained: u64 = 0,
+    priv tvf_cache: Vec<Option<Relation>> = [],
     priv header: bool,
 }
 
@@ -194,7 +196,7 @@ priv fn push_proj(mut p: Pager, q: Query, row: RowView, e: ExprId, tail: RowTail
             if slot < row.types.len {
                 let start: u64 = row.offsets[slot]
                 let width: u64 = serial_len(row.types[slot])?
-                if start + width > tail.avail && (slot >= q.resident.len() || !q.resident[slot]) {
+                if start + width > tail.avail && !slot_loaded(q, slot, row.types[slot]) {
                     push_span(mut p, row.buf(q, tmp), tail, mut reader, mut num, row.types[slot], start, width, col.affinity, mut out)?
                     return
                 }
@@ -247,7 +249,7 @@ priv fn load_row(mut p: Pager, page: [u8], cell: TableCell, q: Query, mut rec: R
     rec.body = record_prefix(rowbuf.view_of(), cell.total, q.need, mut rec.types, mut rec.offs)?
     for slot in 0..rec.types.len() {
         if slot >= q.need_cmp { break }
-        if !q.resident[slot] { continue }
+        if !slot_loaded(q, slot, rec.types[slot]) { continue }
         let start: u64 = rec.offs[slot]
         let width: u64 = serial_len(rec.types[slot])?
         let end: u64 = start + width
@@ -706,6 +708,7 @@ pub struct Outcome {
     pub total_changes: i64 = 0,
     pub last_insert_rowid: i64 = 0,
     pub used_outer: bool = false,
+    pub used_non_trig_outer: bool = false,
     /// Whether a script call executed at least one statement (false for empty,
     /// whitespace-, comment-, or `;`-only scripts).
     pub ran: bool = false,
@@ -756,50 +759,100 @@ priv fn probe_budget(p: Pager) -> u64 {
     std.num.max(INDEX_PROBE_CAP, std.num.min(131_072u64, page_count(p)))
 }
 
-/// Returns `(limit, reverse)` when `ix` enforces the full `WHERE` predicate and
-/// orders matching rowids by `q`'s single `ORDER BY` term (matching collation,
-/// native NULL placement, and stored non-rowid column) within `base_cap`, with
-/// only infallible projections so evicted rows cannot hide evaluation errors.
-priv fn trim_index_order(q: Query, t: TableRef, ix: IndexPlan, base_cap: u64) -> Option<(u64, bool)> {
-    if !(ix.tail is .Rowid) || !ix.all_stripped || has_second_phase(ix) { return .None }
+priv fn plan_index_keys(s: Schema, q: Query, ix: IndexPlan) -> Option<[IndexKey]> from { s } {
+    match ix.tail {
+        .Clustered(ti) => {
+            if ti < s.tables.len() {
+                if s.tables[ti].cluster is .Some(cluster) && cluster.ordered {
+                    return .Some(cluster.terms.view_of())
+                }
+            }
+            .None
+        }
+        .Primary(i) => {
+            if i < s.indexes.len() && s.indexes[i].predicate.len == 0 {
+                return .Some(s.indexes[i].layout.keys.view_of())
+            }
+            .None
+        }
+        .Rowid => {
+            let src = q.sources[0]
+            for db_ix in s.indexes {
+                if db_ix.root != ix.root || db_ix.predicate.len != 0 || !name_eq(db_ix.table, src.name) { continue }
+                if src.hint is .Force(hname) && !name_eq(db_ix.name, hname) { continue }
+                return .Some(db_ix.layout.keys.view_of())
+            }
+            .None
+        }
+    }
+}
+
+/// Returns `(limit_plus_offset, reverse)` when `keys` starting at
+/// `plan_ord_start(access)` orders `q`'s `ORDER BY` terms within `base_cap`
+/// and every projection is infallible.
+priv fn match_keys_order_limit(q: Query, t: TableRef, keys: [IndexKey], access: IndexAccess, base_cap: u64) -> Option<(u64, bool)> {
     if q.row_order is .Some || q.group_by.len() != 0 || q.distinct || q.has_agg || has_win(q) || q.stream { return .None }
     if q.having is .Some || q.bad_limit is .Some || q.defer_key_err || q.defer_filter is .Some { return .None }
     if q.arms.len() > 0 || q.sources.len() != 1 || q.value_rows.len() > 0 { return .None }
-    if q.offset != 0 || q.order.len() != 1 || has_clock_defaults(q, t) { return .None }
+    if q.order.len() == 0 || has_clock_defaults(q, t) { return .None }
     let .Some(lim) = q.limit else { return .None }
-    if lim == 0 || lim > base_cap { return .None }
-    let .Some(ok_key) = ix.ord_key else { return .None }
-    if ok_key.coll is .Unknown { return .None }
-    let ok_ord = q.order[0]
-    if ok_ord.is_ord || !(ok_ord.nulls is .Native) { return .None }
-    let .Col(oc) = q.exprs[ok_ord.expr.raw].kind else { return .None }
-    if oc != ok_key.column || is_rowid_col(t, oc) || !fast_col_safe(t, oc) { return .None }
-    if expr_coll(q, ok_ord.expr) != ok_key.coll { return .None }
+    if lim == 0 || q.offset > base_cap || lim > base_cap - q.offset { return .None }
+    let cap = lim + q.offset
+    let ord_start = plan_ord_start(access)
+    if ord_start > keys.len || q.order.len() > keys.len - ord_start { return .None }
+    let rev = false
+    for i in 0..q.order.len() {
+        let ok_key = keys[ord_start + i]
+        if ok_key.coll is .Unknown { return .None }
+        let ok_ord = q.order[i]
+        if ok_ord.is_ord || !(ok_ord.nulls is .Native) { return .None }
+        let .Col(oc) = q.exprs[ok_ord.expr.raw].kind else { return .None }
+        if oc != ok_key.column || is_rowid_col(t, oc) || !fast_col_safe(t, oc) { return .None }
+        if expr_coll(q, ok_ord.expr) != ok_key.coll { return .None }
+        let term_rev = ok_ord.desc != ok_key.desc
+        if i == 0 { rev = term_rev }
+        else if term_rev != rev { return .None }
+    }
     for col in q.cols {
         if !fast_proj_safe(q, t, col.expr) { return .None }
     }
-    .Some((lim, ok_ord.desc != ok_key.desc))
+    .Some((cap, rev))
+}
+
+/// Returns `(limit_plus_offset, reverse)` when `ix` enforces the full `WHERE`
+/// predicate and orders matching entries by `q`'s `ORDER BY` terms (matching
+/// collation, direction parity, native NULL placement, and stored non-rowid
+/// columns) within `base_cap`, with only infallible projections so skipped
+/// rows cannot hide evaluation errors.
+priv fn trim_index_order(s: Schema, q: Query, t: TableRef, ix: IndexPlan, base_cap: u64) -> Option<(u64, bool)> {
+    if !ix.all_stripped || has_second_phase(ix) { return .None }
+    let .Some(keys) = plan_index_keys(s, q, ix) else { return .None }
+    match_keys_order_limit(q, t, keys, ix.access, base_cap)
 }
 
 @derive(Copy)
 priv enum PhysicalIndex { Done(Plan), Fallback(RowRange) }
 
-/// Run the rowid-bound, point-seek, and optional index-probe prefix of
-/// `scan_physical`, honoring `INDEXED BY`. Returns `.Fallback(range)` only when
-/// no index applies or an unforced, untrimmed probe reaches `probe_budget` with
-/// `acc` and `out` untouched.
-priv fn scan_physical_probe(mut p: Pager, q: Query, t: TableRef, index: Option<IndexPlan>, mut acc: Acc, mut out: Output) -> PhysicalIndex needs { std.sys.Fs } fails { Error } {
+priv enum IndexProbeResult {
+    Empty(RowRange),
+    Point(i64),
+    Rowids { ids: Vec<i64>, plan: Plan, trimmed: bool, cap: u64 },
+    Fallback(RowRange),
+}
+
+/// Probe rowid bounds and any chosen secondary index without fetching table
+/// rows. Returns `.Fallback(range)` only when no index applies or an unforced,
+/// untrimmed probe reaches `probe_budget`. Every sorted probe rejects duplicate
+/// rowids with `Error.Corrupt` so a corrupt index cannot emit a row twice.
+priv fn probe_physical_index(mut p: Pager, q: Query, t: TableRef, s: Schema, index: Option<IndexPlan>) -> IndexProbeResult needs { std.sys.Fs } fails { Error } {
     let range = RowRange {}
     if q.filter is .Some(fe) { narrow_rows(q, t, fe, mut range) }
-    if range.lo > range.hi { return .Done(Plan.RowidRange(range)) }
+    if range.lo > range.hi { return .Empty(range) }
     let forced = q.sources[0].hint is .Force
-    if !forced && range.lo == range.hi {
-        let b = scan_buffers(p)
-        return .Done(scan_point(mut p, q, t, range.lo, mut b, mut acc, mut out)?)
-    }
+    if !forced && range.lo == range.hi { return .Point(range.lo) }
     if index is .Some(ix) {
         let base_cap: u64 = if forced { MAX_INDEX_IDS } else { probe_budget(p) }
-        let (trimmed, rev_scan, cap): (bool, bool, u64) = match trim_index_order(q, t, ix, base_cap) {
+        let (trimmed, rev_scan, cap): (bool, bool, u64) = match trim_index_order(s, q, t, ix, base_cap) {
             .Some(tr) => (true, tr.1, tr.0),
             .None => (false, false, base_cap),
         }
@@ -810,29 +863,46 @@ priv fn scan_physical_probe(mut p: Pager, q: Query, t: TableRef, index: Option<I
             index_rowids(mut p, ix, q.lits.view_of(), cap, mut ids)?
         }
         if trimmed || ids.len() < cap {
-            // Preserve the old table walk's order once past the disk budget.
-            // Equal rowids in one index range would emit a row twice; trimmed
-            // scans also sort and deduplicate before `finish` re-sorts winners.
+            // Preserve the old table walk's order once past the disk budget,
+            // and honor `q.row_order` or trimmed scans. Reject duplicate rowids
+            // on every sorted probe regardless of length.
             let expanded = !forced && ids.len() >= INDEX_PROBE_CAP
             if trimmed || expanded || q.row_order is .Some {
                 let n = ids.len()
                 if n > 1 {
                     let sorted = ids.slice_mut(0, n)
                     sorted.sort_i64()
-                    if trimmed || expanded {
-                        for i in 1..n { if sorted[i] == sorted[i - 1] { fail Error.Corrupt } }
-                    }
+                    for i in 1..n { if sorted[i] == sorted[i - 1] { fail Error.Corrupt } }
                     if !trimmed && (q.row_order ?? false) { ids.reverse() }
                 }
             }
-            let b = scan_buffers(p)
-            scan_rowids(mut p, ids.view_of(), q, t, true, mut b, mut acc, mut out)?
-            if trimmed && ids.len() == cap && acc.seen < ids.len() { fail Error.Corrupt }
-            return .Done(index_plan(ix))
+            return .Rowids { ids, plan: index_plan(ix), trimmed, cap }
         }
         if forced { fail Error.ResourceLimit }
     }
     .Fallback(range)
+}
+
+/// Run the rowid-bound, point-seek, and optional index-probe prefix of
+/// `scan_physical`, honoring `INDEXED BY`. Returns `.Fallback(range)` only when
+/// no index applies or an unforced, untrimmed probe reaches `probe_budget` with
+/// `acc` and `out` untouched.
+priv fn scan_physical_probe(mut p: Pager, q: Query, t: TableRef, s: Schema, index: Option<IndexPlan>, mut acc: Acc, mut out: Output) -> PhysicalIndex needs { std.sys.Fs } fails { Error } {
+    let probed = probe_physical_index(mut p, q, t, s, index)?
+    match move probed {
+        .Empty(range) => .Done(Plan.RowidRange(range)),
+        .Point(key) => {
+            let b = scan_buffers(p)
+            .Done(scan_point(mut p, q, t, key, mut b, mut acc, mut out)?)
+        }
+        .Rowids { ids, plan, trimmed, cap } => {
+            let b = scan_buffers(p)
+            scan_rowids(mut p, ids.view_of(), q, t, true, mut b, mut acc, mut out)?
+            if trimmed && ids.len() == cap && acc.seen < ids.len() { fail Error.Corrupt }
+            .Done(plan)
+        }
+        .Fallback(range) => .Fallback(range),
+    }
 }
 
 priv fn scan_physical_table(mut p: Pager, q: Query, t: TableRef, range: RowRange, mut acc: Acc, mut out: Output) -> Plan needs { std.sys.Fs } fails { Error } {
@@ -841,8 +911,8 @@ priv fn scan_physical_table(mut p: Pager, q: Query, t: TableRef, range: RowRange
     Plan.TableScan
 }
 
-priv fn scan_physical(mut p: Pager, q: Query, t: TableRef, index: Option<IndexPlan>, mut acc: Acc, mut out: Output) -> Plan needs { std.sys.Fs } fails { Error } {
-    match scan_physical_probe(mut p, q, t, index, mut acc, mut out)? {
+priv fn scan_physical(mut p: Pager, q: Query, t: TableRef, s: Schema, index: Option<IndexPlan>, mut acc: Acc, mut out: Output) -> Plan needs { std.sys.Fs } fails { Error } {
+    match scan_physical_probe(mut p, q, t, s, index, mut acc, mut out)? {
         .Done(plan) => plan,
         .Fallback(range) => scan_physical_table(mut p, q, t, range, mut acc, mut out)?,
     }
@@ -979,6 +1049,95 @@ priv fn count_index_cells(mut p: Pager, root: u32) -> u64 needs { std.sys.Fs } f
     total
 }
 
+@derive(Copy)
+priv enum CountDrain.Stop {
+    Done,
+    Pending(u32),
+    Fail(Error),
+}
+
+@derive(Copy)
+priv struct CountDrain {
+    priv next: u64,
+    priv requests: u64,
+    priv added: u64,
+    priv stop: CountDrain.Stop,
+}
+
+@derive(Copy)
+priv enum LeafCountSlow {
+    Leaf(u16),
+    Other,
+    Corrupt,
+}
+
+/// Fallback for a resident child whose usable page prefix missed
+/// `page_leaf_count_fast` (non-zero freeblock, non-leaf page, or corrupt header).
+@inline(never)
+priv fn count_leaf_header_slow(page: [u8]) -> LeafCountSlow {
+    match (try page_layout(page, 0)) {
+        .Ok(lh) => if lh.kind == PAGE_LEAF_TABLE { .Leaf(lh.count.to_u16()) } else { .Other },
+        .Err(_) => .Corrupt,
+    }
+}
+
+/// Drain consecutive warm, resident table leaf children of one interior page
+/// (passed as its usable prefix `page`) without mutating `p`. Freeblock-free
+/// leaves resolve inline via `page_leaf_count_fast`; leaves with freeblocks stay
+/// inside the loop through `count_leaf_header_slow` so fragmented tables do not
+/// bounce to `count_fetch`.
+@inline @overflow(wrap)
+priv fn count_drain_resident_leaves(p: Pager, page: [u8], gen: u64,
+                                   frame: CountFrame, remaining: u64,
+                                   max_requests: u64) -> CountDrain {
+    let usable_len = page.len()
+    let layout = frame.layout
+    // Guard loop-invariant preconditions once on entry: LLVM cannot deduce them
+    // from the stored PageLayout across the call boundary, so without this guard
+    // it re-checks them and spills their bounds on every child iteration.
+    if gen == 0 || p.memo.pages.len() == 0 || usable_len < 12 ||
+       usable_len > p.pool.geometry.size || frame.hdr > usable_len - 12 ||
+       layout.first > usable_len || layout.count > (usable_len - layout.first) >> 1 {
+        return CountDrain { next: frame.next, requests: 0, added: 0, stop: .Done }
+    }
+    let budget = std.num.min(remaining, max_requests)
+    let idx = frame.next
+    let requests = 0u64
+    let added = 0u64
+    let stop: CountDrain.Stop = .Done
+    while idx <= layout.count {
+        let .Some(child) = page_interior_child(layout, page, frame.hdr, idx) else {
+            stop = .Fail(.Corrupt); break
+        }
+        if child < 2 || child == frame.pgno { stop = .Fail(.Corrupt); break }
+        let .Some(ct) = memo_frame(p, child, gen) else { stop = .Pending(child); break }
+        let .Some(cf) = p.pool.frames[ct.slot.raw] else { stop = .Pending(child); break }
+        if !(cf.heat is .Referenced | .Branch) { stop = .Pending(child); break }
+        if requests == budget {
+            stop = .Fail(if requests == remaining { .Corrupt } else { .ResourceLimit })
+            break
+        }
+        let count = if cf.layout is .Table(epoch, s) && epoch == ct.content {
+            if s.header.kind != PAGE_LEAF_TABLE { stop = .Pending(child); break }
+            s.header.count
+        } else {
+            let slab = slot_bytes(p.pool, ct.slot)
+            match page_leaf_count_fast(slab, usable_len) {
+                .Some(c) => c,
+                .None => match count_leaf_header_slow(slab[0..usable_len]) {
+                    .Leaf(c) => c.to_u64(),
+                    .Other => { stop = .Pending(child); break },
+                    .Corrupt => { requests += 1; stop = .Fail(.Corrupt); break },
+                },
+            }
+        }
+        requests += 1
+        added += count
+        idx += 1
+    }
+    CountDrain { next: idx, requests, added, stop }
+}
+
 /// Counts every row of a table b-tree on pooled pages without decoding a cell.
 /// Uses a bounded depth-first stack (at most `MAX_BTREE_DEPTH` frames) reused
 /// across calls, preserving page-budget, depth and child-pointer checks.
@@ -1038,70 +1197,33 @@ priv fn count_cells(mut p: Pager, root: u32) -> u64 needs { std.sys.Fs } fails {
                 }
                 frame_seq = fill_seq
             }
-            let pending_child: u32 = 0
+            let stop: CountDrain.Stop = .Done
             let batch_reqs: u64 = 0
-            let batch_err: Option<Error> = .None
             let max_reqs = std.u64.MAX - p.requests
             if gen != 0 {
-                // Hoist one slice of the parent frame and drain warm resident
-                // leaf children without mutating `p` or re-checking `ft`.
                 let page = slot_bytes(p.pool, ft.slot)[0..u]
-                let f_pgno = frame.pgno
-                let f_hdr = frame.hdr
-                let f_layout = frame.layout
-                let f_count = f_layout.count
-                let idx = frame.next
-                while idx <= f_count {
-                    let child_res: Result<u32, Error> = try {
-                        if idx == f_count { page_right_child(page, f_hdr)? }
-                        else { interior_table_child(page, f_layout.cell(page, idx)?)? }
-                    }
-                    let child = match child_res {
-                        .Ok(c) => c,
-                        .Err(e) => { batch_err = .Some(e); break },
-                    }
-                    if child < 2 || child == f_pgno { batch_err = .Some(Error.Corrupt); break }
-                    let .Some(ct) = memo_frame(p, child, gen) else { pending_child = child; break }
-                    let .Some(cf) = p.pool.frames[ct.slot.raw] else { pending_child = child; break }
-                    if !(cf.heat is .Referenced | .Branch) { pending_child = child; break }
-                    if remaining == 0 { batch_err = .Some(Error.Corrupt); break }
-                    if batch_reqs == max_reqs { batch_err = .Some(Error.ResourceLimit); break }
-                    let ch_res: Result<PageLayout, Error> = if cf.layout is .Table(epoch, s) && epoch == ct.content {
-                        Result.Ok(s.header)
-                    } else {
-                        try page_layout(slot_bytes(p.pool, ct.slot)[0..u], 0)
-                    }
-                    let ch = match ch_res {
-                        .Ok(lh) => lh,
-                        .Err(e) => { batch_reqs += 1; batch_err = .Some(e); break },
-                    }
-                    if ch.kind != PAGE_LEAF_TABLE { pending_child = child; break }
-                    remaining -= 1
-                    queued -= 1
-                    batch_reqs += 1
-                    total += ch.count
-                    idx += 1
-                }
-                frame.next = idx
+                let d = count_drain_resident_leaves(p, page, gen, frame, remaining, max_reqs)
+                remaining -= d.requests
+                queued -= d.requests
+                batch_reqs = d.requests
+                total += d.added
+                frame.next = d.next
+                stop = d.stop
             }
             if batch_reqs != 0 { p.requests += batch_reqs }
-            if batch_err is .Some(e) { fail e }
+            if stop is .Fail(e) { fail e }
             let idx = frame.next
             if idx > frame.layout.count {
                 let _ = (try stack.pop()).ok()
                 frame_seq = std.u64.MAX
                 continue
             }
-            let child: u32 = if pending_child != 0 {
-                pending_child
+            let child = if stop is .Pending(c) {
+                c
             } else {
                 let page = slot_bytes(p.pool, ft.slot)[0..u]
-                let c: u32 = if idx == frame.layout.count {
-                    page_right_child(page, frame.hdr)?
-                } else {
-                    interior_table_child(page, frame.layout.cell(page, idx)?)?
-                }
-                if c < 2 || c == frame.pgno { fail Error.Corrupt }
+                let .Some(c) = page_interior_child(frame.layout, page, frame.hdr, idx) else { fail .Corrupt }
+                if c < 2 || c == frame.pgno { fail .Corrupt }
                 c
             }
             stack[top_idx].next = idx + 1

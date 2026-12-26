@@ -62,6 +62,7 @@ priv fn tr_maybe_materialize(mut p: Pager) needs { std.sys.Fs } fails { Error } 
 priv fn tr_lc_sync_slow(p: Pager, mut tmp: TreeWork) {
     if tmp.lc_gen == std.u32.MAX {
         tmp.lc_entries.clear()
+        tmp.lc_fb.clear()
         tmp.lc_gen = 1
     } else {
         tmp.lc_gen += 1
@@ -118,7 +119,7 @@ priv fn tr_lc_slot(mut p: Pager, id: PageId, mut tmp: TreeWork, mut out_free: u3
                     if f.incarnation.raw == e.incarnation && f.content.raw == e.content && f.tag.page.raw == id.raw {
                         count_request(mut p)?
                         if frame_needs_touch(f.heat, .Seek) { touch_frame_slow(mut p.pool, FrameId { raw: sraw }, .Seek) }
-                        out_free = e.free_bytes
+                        out_free = if e.free_bytes == LC_NO_FREE { LC_NO_FREE } else { e.free_bytes & LC_FREE_MASK }
                         return sraw
                     }
                 }
@@ -133,7 +134,7 @@ priv fn tr_lc_slot(mut p: Pager, id: PageId, mut tmp: TreeWork, mut out_free: u3
 priv fn tr_lc_update(mut tmp: TreeWork, leaf: PageId, ticket: Ticket, free_valid: bool, free_bytes: u32, mutation: Epoch) {
     if tmp.lc_entries.len() == LC_SLOTS && tmp.lc_gen != 0 {
         let idx = (leaf.raw & LC_MASK).to_u64()
-        let fb = if free_valid { free_bytes } else { LC_NO_FREE }
+        let fb = if free_valid { free_bytes & LC_FREE_MASK } else { LC_NO_FREE }
         tmp.lc_entries[idx] = LeafCache {
             page: leaf.raw, gen: tmp.lc_gen, slot: ticket.slot.raw,
             free_bytes: fb, incarnation: ticket.incarnation.raw, content: ticket.content.raw,
@@ -156,6 +157,55 @@ priv fn tr_lc_drop(mut tmp: TreeWork, leaf: PageId, mutation: Epoch) {
         if leaf.raw == tmp.ir_root { tmp.ir_gen = 0 }
         tmp.lc_mutation = mutation
     }
+}
+
+/// Return the read-only 16-lane freeblock-offset hint slice for `leaf` when its
+/// `LeafCache` entry matches the current generation and carries `LC_HAS_FB`, else empty.
+/// Caller must have just validated `leaf`'s frame `(incarnation, content)` via `tr_lc_slot`.
+@inline(always)
+priv fn tr_lc_fb_view(tmp: TreeWork, leaf: PageId) -> [u16] {
+    let idx = (leaf.raw & LC_MASK).to_u64()
+    if tmp.lc_gen != 0u32 && tmp.lc_entries.len() == LC_SLOTS && tmp.lc_fb.len() == LC_SLOTS * LC_FB_LANES {
+        let e = tmp.lc_entries[idx]
+        if e.gen == tmp.lc_gen && e.page == leaf.raw && (e.free_bytes & LC_HAS_FB) != 0u32 && e.free_bytes != LC_NO_FREE {
+            let base = idx * LC_FB_LANES
+            return tmp.lc_fb.view_of()[base..base + LC_FB_LANES]
+        }
+    }
+    tmp.lc_fb.view_of()[0u64..0u64]
+}
+
+/// Copy pre-remove 16-lane hints from a cold full walk, advance them past `fp`
+/// via `fb_hint16_after_remove`, and tag `lc_entries[idx].free_bytes` with `LC_HAS_FB`.
+@cold
+priv fn tr_lc_fb_seed(mut tmp: TreeWork, leaf: PageId, seed: [u16; 16], usable: u64, fp: FreePlan) {
+    if tmp.lc_entries.len() != LC_SLOTS || tmp.lc_gen == 0u32 { return }
+    let idx = (leaf.raw & LC_MASK).to_u64()
+    let e = tmp.lc_entries[idx]
+    if e.gen != tmp.lc_gen || e.page != leaf.raw || e.free_bytes == LC_NO_FREE { return }
+    if tmp.lc_fb.len() == 0u64 { tmp.lc_fb = Vec.filled(LC_SLOTS * LC_FB_LANES, 0u16) }
+    let base = idx * LC_FB_LANES
+    for b in 0u64..LC_FB_LANES { tmp.lc_fb[base + b] = seed[b] }
+    let slice = tmp.lc_fb.slice_mut(base, base + LC_FB_LANES)
+    fb_hint16_after_remove(mut slice, usable, fp)
+    tmp.lc_entries[idx].free_bytes = e.free_bytes | LC_HAS_FB
+}
+
+/// Update `leaf`'s already-valid 16-lane freeblock-offset hints in place after
+/// `slab_remove` applied `fp` (only touching lanes in the affected offset range).
+/// Caller must have observed `LC_HAS_FB` on `leaf` immediately before `tr_lc_update` cleared it.
+@inline @overflow(wrap)
+priv fn tr_lc_fb_apply(mut tmp: TreeWork, leaf: PageId, usable: u64, count: u64, fp: FreePlan, link: u32) {
+    if count <= 1u64 || tmp.lc_entries.len() != LC_SLOTS || tmp.lc_gen == 0u32 ||
+       tmp.lc_fb.len() != LC_SLOTS * LC_FB_LANES { return }
+    let idx = (leaf.raw & LC_MASK).to_u64()
+    let e = tmp.lc_entries[idx]
+    if e.gen != tmp.lc_gen || e.page != leaf.raw || e.free_bytes == LC_NO_FREE { return }
+    let base = idx * LC_FB_LANES
+    let slice = tmp.lc_fb.slice_mut(base, base + LC_FB_LANES)
+    if link != 0u32 { fb_hint16_record(mut slice, usable, link.to_u64()) }
+    fb_hint16_after_remove(mut slice, usable, fp)
+    tmp.lc_entries[idx].free_bytes = e.free_bytes | LC_HAS_FB
 }
 
 /// Construct a `Ticket` from an already-validated live frame slot.
@@ -289,7 +339,7 @@ priv fn tr_ir_fill_leaf1(p: Pager, id: PageId, slot: u32, g: Geometry, n: Node, 
         let s0 = bytes[body + 1].to_u64()
         if !is_text {
             if s0 == 0 || s0 > 9 || s0 == 7 { break false }
-            let w0 = (0x0088_6432_10u64 >> (s0 << 2)) & 0xf
+            let w0 = serial_width_1b(s0.to_u8())
             if w0 > total - hlen || !kp_tail_fast(bytes, body, hlen, hlen + w0, total) { break false }
             let key = page_int_inline(bytes, body + hlen, s0.to_u8(), w0)
             if k != 0 && ((desc && key >= prev) || (!desc && key <= prev)) { break false }

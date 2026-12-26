@@ -2,23 +2,42 @@
 namespace bsqlite
 
 
-priv fn build_lookup_rows_with_key(k: JoinKey, rel: Relation, keep: [u64], use_keep: bool, hash_key: std.crypto.SipKey, mut retained: u64) -> Lookup fails { Error } {
-    let index: Lookup = Lookup { key: k, positions: std.SecureMap.with_key<Vec<u8>, u64>(hash_key), runs: [], has_real: false }
+priv fn build_lookup_rows_with_keys(keys: [JoinKey], rel: Relation, keep: [u64], use_keep: bool, hash_key: std.crypto.SipKey, mut retained: u64) -> Lookup fails { Error } {
+    let owned_keys: Vec<JoinKey> = Vec.with_capacity(keys.len)
+    for k in keys { owned_keys.push(k) }
+    let key_has_real: Vec<bool> = Vec.filled(keys.len, false)
+    let index: Lookup = Lookup {
+        keys: owned_keys, positions: std.SecureMap.with_key<Vec<u8>, u64>(hash_key),
+        runs: [], key_has_real,
+    }
     let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    let scratch = std.bytes.Bytes.new()
+    let max_key_seen: u64 = 0
     let count: u64 = if use_keep { keep.len } else { rel.rows.len() }
     for pos in 0..count {
         let at: u64 = if use_keep { keep[pos] } else { pos }
-        let v: OwnedVal = rel.rows[at].vals[k.right]
-        if v is .Null { continue }
-        if v is .Real { index.has_real = true }
-        let data: [u8] = match v { .Text(s) => s.view_of(), .Blob(b) => b.view_of(), _ => b"" }
-        join_bytes(k, owned_ref(v, 0, .Row), Buf { row: data, lits: b"", agg: b"" }, mut bytes)
-        charge(mut retained, 16)?
+        let has_null: bool = for ki in 0..keys.len {
+            if owned_is_null(rel.rows[at].vals[keys[ki].right]) { break true }
+        } else { false }
+        if has_null { continue }
+        let headroom: u64 = if retained >= MAX_RETAINED { 0u64 } else { MAX_RETAINED - retained }
+        let new_cap: u64 = if headroom > 112u64 { headroom - 112u64 } else { 0u64 }
+        let key_cap: u64 = std.num.max(max_key_seen, new_cap)
+        bytes.clear()
+        for ki in 0..keys.len {
+            let k: JoinKey = keys[ki]
+            let v: OwnedVal = rel.rows[at].vals[k.right]
+            if v is .Real(_) { index.key_has_real[ki] = true }
+            let data: [u8] = match v { .Text(s) => s.view_of(), .Blob(b) => b.view_of(), _ => b"" }
+            append_join_bytes_capped(k, owned_ref(v, 0, .Row), Buf { row: data, lits: b"", agg: b"" }, key_cap, mut scratch, mut bytes)?
+        }
         if (try index.positions.index_of_slice(bytes.view_of())).ok() is .Some(slot) {
+            charge(mut retained, 16)?
             let id: u64 = index.positions.values_view()[slot]
             index.runs[id].push(at)
         } else {
-            charge(mut retained, bytes.len() + 96)?
+            charge(mut retained, bytes.len() + 112u64)?
+            if bytes.len() > max_key_seen { max_key_seen = bytes.len() }
             index.positions.insert(own_bytes(bytes.view_of()), index.runs.len())
             index.runs.push([at])
         }
@@ -26,9 +45,9 @@ priv fn build_lookup_rows_with_key(k: JoinKey, rel: Relation, keep: [u64], use_k
     index
 }
 
-
 priv fn build_lookup_with_key(k: JoinKey, rel: Relation, hash_key: std.crypto.SipKey, mut retained: u64) -> Lookup fails { Error } {
-    build_lookup_rows_with_key(k, rel, [], false, hash_key, mut retained)?
+    let ks: Vec<JoinKey> = [k]
+    build_lookup_rows_with_keys(ks.view_of(), rel, [], false, hash_key, mut retained)?
 }
 
 @derive(Copy)
@@ -38,23 +57,55 @@ priv enum ProbeOn {
     Strip(ExprId),
 }
 
-priv fn probe_residual(q: Query, on: ProbeOn, skip: ExprId, stripped: bool) -> Residual {
+priv fn probe_residual_many(q: Query, on: ProbeOn, skipped: [ExprId]) -> Residual {
     match on {
         .None => .None
         .KeepAll => .All
-        .Strip(root) => if stripped { strip_on(q, root, skip) } else { .All }
+        .Strip(root) => strip_on_many(q, root, skipped)
     }
 }
 
-priv fn build_probe_with_key(q: Query, k: JoinKey, rel: Relation, keep: [u64], use_keep: bool, on: ProbeOn, hash_key: std.crypto.SipKey, mut retained: u64) -> (JoinStep, bool) fails { Error } {
-    if build_int_lookup_rows_with_key(k, rel, keep, use_keep, hash_key, mut retained) is .Some(ilookup) {
-        let stripped: bool = k.can_strip
-        let res: Residual = probe_residual(q, on, k.matched, stripped)
-        return (JoinStep.ProbeInt(move ilookup, move res), stripped)
+priv fn collect_stripped_on_exprs(keys: [JoinKey], on_flags: [bool], stripped_idxs: [u64]) -> Vec<ExprId> {
+    let out: Vec<ExprId> = Vec.with_capacity(stripped_idxs.len)
+    for j in stripped_idxs {
+        if on_flags.len == 0 || on_flags[j] {
+            out.push(keys[j].matched)
+        }
     }
-    let lookup: Lookup = build_lookup_rows_with_key(k, rel, keep, use_keep, hash_key, mut retained)?
-    let stripped: bool = k.can_strip && !k.numeric && !lookup.has_real
-    let res: Residual = probe_residual(q, on, k.matched, stripped)
+    out
+}
+
+priv fn build_probe_with_keys(q: Query, keys: [JoinKey], on_flags: [bool], rel: Relation, keep: [u64], use_keep: bool, on: ProbeOn, hash_key: std.crypto.SipKey, mut retained: u64) -> (JoinStep, Vec<u64>) fails { Error } {
+    if keys.len == 1 {
+        let k: JoinKey = keys[0]
+        if build_int_lookup_rows_with_key(k, rel, keep, use_keep, hash_key, mut retained) is .Some(ilookup) {
+            let stripped: Vec<u64> = if k.can_strip { [0u64] } else { [] }
+            let on_exprs: Vec<ExprId> = collect_stripped_on_exprs(keys, on_flags, stripped.view_of())
+            let res: Residual = probe_residual_many(q, on, on_exprs.view_of())
+            return (JoinStep.ProbeInt(move ilookup, move res), stripped)
+        }
+    } else if keys.len == 2 {
+        let k0: JoinKey = keys[0]
+        let k1: JoinKey = keys[1]
+        if build_int2_lookup_rows(k0, k1, rel, keep, use_keep, hash_key, mut retained) is .Some(ilookup2) {
+            let stripped: Vec<u64> = []
+            if k0.can_strip { stripped.push(0u64) }
+            if k1.can_strip { stripped.push(1u64) }
+            let on_exprs: Vec<ExprId> = collect_stripped_on_exprs(keys, on_flags, stripped.view_of())
+            let res: Residual = probe_residual_many(q, on, on_exprs.view_of())
+            return (JoinStep.ProbeInt2(move ilookup2, move res), stripped)
+        }
+    }
+    let lookup: Lookup = build_lookup_rows_with_keys(keys, rel, keep, use_keep, hash_key, mut retained)?
+    let stripped: Vec<u64> = []
+    for j in 0..keys.len {
+        let k: JoinKey = keys[j]
+        if k.can_strip && k.mode is .Direct && !lookup.key_has_real[j] {
+            stripped.push(j)
+        }
+    }
+    let on_exprs: Vec<ExprId> = collect_stripped_on_exprs(keys, on_flags, stripped.view_of())
+    let res: Residual = probe_residual_many(q, on, on_exprs.view_of())
     (JoinStep.Probe(move lookup, move res), stripped)
 }
 
@@ -62,10 +113,14 @@ priv struct Tuple {
     priv values: Vec<Val>,
     priv bytes: std.bytes.Bytes,
     priv key: std.bytes.Bytes,
+    priv key_peak: u64 = 0,
     priv steps: u64 = 0,
     priv sql: SqlState = SqlState {},
     priv fast: bool = false,
     priv skip_filter: bool = false,
+    priv tvf_guard_end: u64 = 0,
+    priv guard_skipped: bool = false,
+    priv pending_inner_res: Residual = .None,
     priv memo_gen: u64 = 0,
     priv usable: u64 = 0,
     priv max_pg: u64 = 0,
@@ -937,9 +992,10 @@ priv fn lend_join_val(v: OwnedVal, mut data: std.bytes.Bytes) -> Val fails { Err
 }
 
 @inline
-priv fn probe_int_val(v: Val, numeric: bool, tuple: Tuple) -> Option<i64> {
+priv fn probe_int_val(key: JoinKey, tuple: Tuple) -> Option<i64> {
+    let v = tuple.values[key.left]
     if v is .Int(n) { return .Some(n) }
-    int_probe_key(v, numeric, Buf { row: tuple.bytes.view_of(), lits: b"", agg: b"" })
+    int_probe_key(v, key.mode is .Number, Buf { row: tuple.bytes.view_of(), lits: b"", agg: b"" })
 }
 
 @inline
@@ -991,22 +1047,36 @@ priv fn emit_join_row(mut p: Pager, q: Query, t: TableRef, tuple: Tuple, mut acc
     emit(mut p, q, tuple_view(tuple, t, []), no_tail(), mut acc, mut out)?
 }
 
-priv fn join_try_loaded(mut p: Pager, q: Query, t: TableRef, schema: Schema, env: Scope, ids: [u64], scans: [SourceScan], steps: [StepPlan], k: u64, res: Residual, mut tuple: Tuple, mut probes: Vec<ProbeState>, mut acc: Acc, mut out: Output) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn join_try_loaded(mut p: Pager, mut q: Query, t: TableRef, schema: Schema, env: Scope, ids: [u64], scans: [SourceScan], steps: [StepPlan], k: u64, res: Residual, mut tuple: Tuple, mut probes: Vec<ProbeState>, mut acc: Acc, mut out: Output) -> bool needs { std.sys.Fs } fails { Error } {
     let sp: StepPlan = steps[k]
+    // For a guarded intermediate INNER JOIN step, defer its ON residual into `join_next(..., k + 1)`
+    // so Pass 3 evaluates level-`k` WHERE before level-`k` INNER ON (and Pass 3b in reverse order),
+    // pinning passing nondeterministic ON terms once before the final residual check.
+    // LEFT JOINs stay here so match detection and NULL-padding are untouched.
+    if !(res is .None) && k >= 1 && k < tuple.tvf_guard_end && k + 1 < steps.len &&
+        sp.source == k && steps[k + 1].source == k + 1 &&
+        q.sources[sp.source].join is .Inner &&
+        sp.on_filters.len() == 0 && sp.post_filters.len() == 0 {
+        let saved_res: Residual = tuple.pending_inner_res
+        tuple.pending_inner_res = res
+        defer { tuple.pending_inner_res = saved_res }
+        join_next(mut p, mut q, t, schema, env, ids, scans, steps, k + 1, mut tuple, mut probes, mut acc, mut out)?
+        return true
+    }
     let accept: bool = eval_residual(q, t, sp.source, res, tuple, mut acc.tmp)? &&
         eval_filters(q, t, sp.on_filters.view_of(), tuple, mut acc.tmp)?
     if accept && eval_filters(q, t, sp.post_filters.view_of(), tuple, mut acc.tmp)? {
         if k + 1 == steps.len {
             emit_join_row(mut p, q, t, tuple, mut acc, mut out)?
         } else {
-            join_next(mut p, q, t, schema, env, ids, scans, steps, k + 1, mut tuple, mut probes, mut acc, mut out)?
+            join_next(mut p, mut q, t, schema, env, ids, scans, steps, k + 1, mut tuple, mut probes, mut acc, mut out)?
         }
     }
     accept
 }
 
 @inline
-priv fn join_try_row(mut p: Pager, q: Query, t: TableRef, schema: Schema, env: Scope, ids: [u64], scans: [SourceScan], steps: [StepPlan], k: u64, rel: Relation, at: u64, bytes: u64, res: Residual, mut tuple: Tuple, mut probes: Vec<ProbeState>, mut acc: Acc, mut out: Output) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn join_try_row(mut p: Pager, mut q: Query, t: TableRef, schema: Schema, env: Scope, ids: [u64], scans: [SourceScan], steps: [StepPlan], k: u64, rel: Relation, at: u64, bytes: u64, res: Residual, mut tuple: Tuple, mut probes: Vec<ProbeState>, mut acc: Acc, mut out: Output) -> bool needs { std.sys.Fs } fails { Error } {
     join_step(mut tuple)?
     let sp: StepPlan = steps[k]
     let vals: [OwnedVal] = rel.rows[at].vals.view_of()
@@ -1014,14 +1084,14 @@ priv fn join_try_row(mut p: Pager, q: Query, t: TableRef, schema: Schema, env: S
         for j in 0..sp.packed_locals.len() {
             tuple.values[sp.start + sp.packed_locals[j].to_u64()] = lend_join_val(vals[j], mut tuple.bytes)?
         }
-        let accept: bool = join_try_loaded(mut p, q, t, schema, env, ids, scans, steps, k, res, mut tuple, mut probes, mut acc, mut out)?
+        let accept: bool = join_try_loaded(mut p, mut q, t, schema, env, ids, scans, steps, k, res, mut tuple, mut probes, mut acc, mut out)?
         clear_packed_tuple(sp.packed_locals.view_of(), sp.start, bytes, mut tuple)
         return accept
     }
     for j in 0..sp.width {
         tuple.values[sp.start + j] = lend_join_val(vals[j], mut tuple.bytes)?
     }
-    let accept: bool = join_try_loaded(mut p, q, t, schema, env, ids, scans, steps, k, res, mut tuple, mut probes, mut acc, mut out)?
+    let accept: bool = join_try_loaded(mut p, mut q, t, schema, env, ids, scans, steps, k, res, mut tuple, mut probes, mut acc, mut out)?
     for j in 0..sp.width { tuple.values[sp.start + j] = Val.Null }
     tuple.bytes.truncate(bytes)
     accept

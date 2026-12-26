@@ -153,6 +153,21 @@ priv fn adjacent(g: Geometry, t: Tag, back: bool, k: u64) -> Option<Tag> {
     .Some(Tag { page: PageId { raw: pg.to_u32() }, version: v })
 }
 
+/// A replacement owner may truncate the same WAL instead of rewriting it.
+/// Check identity before reporting a short read or exposing a successful fill.
+priv fn finish_fill_read(mut p: Pager, read: Result<(), Error>, len: u64) needs { std.sys.Fs } fails { Error } {
+    if read is .Err(e) {
+        if p.snap.base is .Wal && e is .Truncated | .Io { check_read_lease(p)? }
+        fail e
+    }
+    p.bytes_read += len
+    if private_edit_pinned(p) {
+        if p.phase is .Editing | .Armed { return }
+        if is_rollback_dynamic(p) && !(p.main_lock is .None) { return }
+    }
+    check_read_lease(p)?
+}
+
 priv fn read_run(mut p: Pager, tag: Tag, at: VisibilityAt, ahead: Lookahead) -> ProofRun needs { std.sys.Fs } fails { Error } {
     p.io.proof_run = .None
     let g = p.pool.geometry
@@ -180,9 +195,8 @@ priv fn read_run(mut p: Pager, tag: Tag, at: VisibilityAt, ahead: Lookahead) -> 
     if stored.file is .None && p.pool.memory_dirty_count != 0 { flush_memory(mut p)? }
     let stamp = tick(mut p.clock)?
     if len > std.u64.MAX - p.bytes_read { fail Error.ResourceLimit }
-    read_stored(p.memory, stored, len, mut p.io.read)?
-    p.bytes_read += len
-    if !(p.lease.guard is .Private && (p.phase is .Editing | .Armed || (is_rollback_dynamic(p) && !(p.main_lock is .None)))) { check_read_lease(p)? }
+    let read = try read_stored(p.memory, stored, len, mut p.io.read)
+    finish_fill_read(mut p, read, len)?
     ProofRun { first, offset: stored.offset, stride: stride.to_u32(), count: count.to_u32(), stamp }
 }
 
@@ -219,11 +233,9 @@ priv fn read_stored(memory: MemoryBase, at: Stored, len: u64, mut dst: std.bytes
 priv fn fill_single_into(mut p: Pager, slot: FrameId, tag: Tag, at: Stored, hint: ReadHint) -> Ticket needs { std.sys.Fs } fails { Error } {
     if at.file is .None && p.pool.memory_dirty_count != 0 { flush_memory(mut p)? }
     let size = p.pool.geometry.size
-    try { read_stored(p.memory, at, size, mut p.pool.slabs[slot.raw])? } catch {
-        e => { p.pool.slabs[slot.raw].resize(size, 0); fail e }
-    }
-    p.bytes_read += size
-    if !(p.lease.guard is .Private && (p.phase is .Editing | .Armed || (is_rollback_dynamic(p) && !(p.main_lock is .None)))) { check_read_lease(p)? }
+    let read = try read_stored(p.memory, at, size, mut p.pool.slabs[slot.raw])
+    if read is .Err { p.pool.slabs[slot.raw].resize(size, 0) }
+    finish_fill_read(mut p, read, size)?
     if !(hint is .Branch) { p.pool.prior = .Last(tag.page) }
     let stamp = tick(mut p.clock)?
     let hit = assign_frame(mut p.pool, slot, tag, stamp)?
@@ -574,11 +586,18 @@ priv fn patch_page(mut p: Pager, move w: WriteTicket, patch: Patch) fails { Erro
             }
         }
     }
-    f.layout = .Unchecked
-    f.layout_local = false
-    f.content = stamp
-    p.pool.frames[frame.slot.raw] = .Some(f)
+    p.pool.frames[frame.slot.raw] = .Some(stamped_unchecked_frame(f, stamp))
     p.mutation = stamp
+}
+
+/// Rebuilds a frame header at `stamp` with `.Unchecked` layout so callers do
+/// not copy the dead `LayoutProof` payload bytes back into `pool.frames`.
+@inline(always)
+priv fn stamped_unchecked_frame(f: Frame, stamp: Epoch) -> Frame {
+    Frame {
+        tag: f.tag, incarnation: f.incarnation, content: stamp, heat: f.heat,
+        layout: .Unchecked, memory_dirty: f.memory_dirty, layout_local: false,
+    }
 }
 
 /// Check whether ticket t still names id's live top-level private frame;
@@ -606,14 +625,10 @@ priv fn private_known_slot(p: Pager, id: PageId, t: Ticket) -> i64 {
 /// finalize the frame header after an in-place edit on a claimed private slot.
 @inline(always)
 priv fn commit_private_slot(mut p: Pager, sidx: u64, t: Ticket, stamp: Epoch) -> Ticket fails { Error } {
-    if sidx >= p.pool.frames.len() { fail Error.Corrupt }
-    let .Some(f0) = p.pool.frames[sidx] else { fail Error.Corrupt }
+    if sidx >= p.pool.frames.len() { fail .Corrupt }
+    let .Some(f0) = p.pool.frames[sidx] else { fail .Corrupt }
+    p.pool.frames[sidx] = .Some(stamped_unchecked_frame(f0, stamp))
     if t.tag.version is .Private(v) { clear_proven_changed(mut p.work, v) }
-    let f = f0
-    f.layout = .Unchecked
-    f.layout_local = false
-    f.content = stamp
-    p.pool.frames[sidx] = .Some(f)
     p.mutation = stamp
     Ticket { slot: t.slot, tag: t.tag, incarnation: t.incarnation, content: stamp }
 }
@@ -650,10 +665,7 @@ priv fn edit_slab_page(mut p: Pager, move w: WriteTicket, id: PageId, op: SlabOp
             if ran is .Err(e) { fail e }
         }
     }
-    f.layout = .Unchecked
-    f.layout_local = false
-    f.content = stamp
-    p.pool.frames[frame.slot.raw] = .Some(f)
+    p.pool.frames[frame.slot.raw] = .Some(stamped_unchecked_frame(f, stamp))
     p.mutation = stamp
     Ticket { slot: frame.slot, tag: frame.tag, incarnation: frame.incarnation, content: stamp }
 }
