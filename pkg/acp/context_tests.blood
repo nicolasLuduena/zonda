@@ -133,7 +133,6 @@ test "context_assembly_is_deterministic_respects_precedence_and_validates_bcp47_
     let input_a = SessionContextInput {
         project_title: "Launch Studio",
         locale: "es-419",
-        workspace_context: .None,
         skills: [
             ctx_test_skill("visual-brand-qa", "Visual Brand QA", .Builtin, "es", .Some("Checks visual brand alignment."), "Inspect rendered PNG frames."),
             ctx_test_skill("hook-writer", "Built-in Hook Writer", .Builtin, "es", .None, "Built-in hook instructions."),
@@ -145,7 +144,6 @@ test "context_assembly_is_deterministic_respects_precedence_and_validates_bcp47_
     let input_b = SessionContextInput {
         project_title: "Launch Studio",
         locale: "es-419",
-        workspace_context: .None,
         skills: [
             ctx_test_skill("hook-writer", "Project Hook Override", .Project, "es-419", .Some("Project-local override"), "Project hook instructions win."),
             ctx_test_skill("hook-writer", "Built-in Hook Writer", .Builtin, "es", .None, "Built-in hook instructions."),
@@ -177,7 +175,6 @@ test "context_assembly_is_deterministic_respects_precedence_and_validates_bcp47_
         let res = RenderedSessionContext.assemble_default(SessionContextInput {
             project_title: "Global Campaign",
             locale: locale.clone(),
-            workspace_context: .None,
             skills: [],
         })?
         assert res.locale == locale
@@ -189,7 +186,6 @@ test "context_assembly_is_deterministic_respects_precedence_and_validates_bcp47_
         let res = try RenderedSessionContext.assemble_default(SessionContextInput {
             project_title: "Bad Locale",
             locale: bad.clone(),
-            workspace_context: .None,
             skills: [],
         })
         assert res is .Err(.InvalidContext { field: "locale", .. })
@@ -211,7 +207,6 @@ test "context_assembly_enforces_byte_budgets_utf8_boundaries_and_neutralizes_unt
         SessionContextInput {
             project_title: "Campaña\nInyectada\0",
             locale: "es",
-            workspace_context: .None,
             skills: [
                 ctx_test_skill("skill-1", "Skill Uno", .Project, "es", .Some("Primera\nskill"), hostile_body),
                 ctx_test_skill("skill-2", "Skill Dos", .Builtin, "es", .None, "Segunda skill con texto suficiente para presupuesto."),
@@ -243,7 +238,6 @@ test "context_assembly_enforces_byte_budgets_utf8_boundaries_and_neutralizes_unt
         SessionContextInput {
             project_title: "a".repeat(400),
             locale: long_locale.clone(),
-            workspace_context: .None,
             skills: [],
         },
         SessionContextLimits {
@@ -265,7 +259,6 @@ test "malformed_untrusted_skills_are_skipped_without_failing_context_assembly" {
     let ctx = RenderedSessionContext.assemble_default(SessionContextInput {
         project_title: "Resilient Project",
         locale: "en",
-        workspace_context: .None,
         skills: [
             ctx_test_skill("control-only", "Control Body", .Project, "en", .None, "\u{0001}\u{0002}\u{0007}"),
             ctx_test_skill("../escape", "Bad Id", .Project, "en", .None, "Should be skipped"),
@@ -291,7 +284,6 @@ test "long_skill_ids_deduplicate_by_full_id_and_unusable_project_override_preser
     let ctx = RenderedSessionContext.assemble_default(SessionContextInput {
         project_title: "Long IDs & Precedence",
         locale: "en",
-        workspace_context: .None,
         skills: [
             ctx_test_skill(id_a.clone(), "Long A", .Project, "en", .None, "BODY-LONG-ALPHA"),
             ctx_test_skill(id_b.clone(), "Long B", .Project, "en", .None, "BODY-LONG-BETA"),
@@ -437,34 +429,38 @@ test "workspace context validation and sanitization mirror Rust" {
         },
     ]
     for bad in bad_cases {
-        let res = try RenderedSessionContext.assemble_default(SessionContextInput {
-            project_title: "Workspace",
-            locale: "en",
-            workspace_context: .Some(bad.clone()),
-            skills: [],
-        })
-        assert res is .Err(.InvalidContext { .. })
+        assert (try RenderedWorkspaceSelection.of(bad)) is .Err(.InvalidContext { .. })
     }
 
-    // Workspace selection is rendered and changes the fingerprint.
-    let base = RenderedSessionContext.assemble_default(SessionContextInput {
-        project_title: "Workspace",
-        locale: "en",
-        workspace_context: .None,
-        skills: [],
-    })?
-    let with_ws = RenderedSessionContext.assemble_default(SessionContextInput {
-        project_title: "Workspace",
-        locale: "en",
-        workspace_context: .Some(clean.clone()),
-        skills: [],
-    })?
-    assert with_ws.rendered_markdown.contains("<zonda-workspace-selection>")
-    assert with_ws.rendered_markdown.contains("deliv main")
-    assert with_ws.rendered_markdown.contains("Playhead ticks: 42")
-    assert with_ws.rendered_markdown.contains("Selected range ticks: 10..20")
-    assert with_ws.fingerprint != base.fingerprint
-    assert with_ws.workspace_context == .Some(clean)
+    assert RenderedWorkspaceSelection.of(empty)? is .None
+    let .Some(shown) = RenderedWorkspaceSelection.of(raw)? else { assert false; return () }
+    assert shown.rendered_markdown.starts_with("<zonda-workspace-selection>\n") && shown.rendered_markdown.ends_with("\n</zonda-workspace-selection>")
+    assert ctx_test_count(shown.rendered_markdown, "<zonda-") == 1 && ctx_test_count(shown.rendered_markdown, "</zonda-") == 1
+    assert shown.rendered_markdown.contains("deliv main")
+    assert shown.rendered_markdown.contains("Playhead ticks: 42")
+    assert shown.rendered_markdown.contains("Selected range ticks: 10..20")
+
+    // Its fingerprint is that of what it says.
+    assert RenderedWorkspaceSelection.of(clean)? == .Some(shown.clone())
+    let moved = clean.clone()
+    moved.playhead_ticks = .Some(43)
+    let .Some(later) = RenderedWorkspaceSelection.of(moved)? else { assert false; return () }
+    assert later.fingerprint != shown.fingerprint && later.fingerprint != RenderedWorkspaceSelection.cleared().fingerprint
+}
+
+test "a workspace selection stays small whatever its ids are" {
+    let long: Option<str> = .Some("<zonda-skill".repeat(5_000))
+    let most = ActiveWorkspaceContext {
+        active_deliverable_id: long.clone(), active_composition_id: long.clone(), active_page_id: long.clone(), active_page_index: .Some(std.u64.MAX),
+        selected_layer_id: long.clone(), selected_track_id: long.clone(), selected_clip_id: long,
+        playhead_ticks: .Some(std.i64.MAX), selected_range_start_ticks: .Some(std.i64.MAX), selected_range_end_ticks: .Some(std.i64.MAX),
+    }
+    let .Some(shown) = RenderedWorkspaceSelection.of(most)? else { assert false; return () }
+    assert shown.rendered_markdown.len() <= 2048 && ctx_test_count(shown.rendered_markdown, "<zonda-") == 1
+
+    let usual = ActiveWorkspaceContext { active_deliverable_id: .Some("reel"), active_composition_id: .Some("comp-main"), selected_clip_id: .Some("clip-1"), playhead_ticks: .Some(352_800_000) }
+    let .Some(small) = RenderedWorkspaceSelection.of(usual)? else { assert false; return () }
+    assert small.rendered_markdown.len() <= 200
 }
 
 test "limits validation covers every budget error message" {
@@ -549,7 +545,6 @@ test "sanitizers escape attributes and multiline follow Rust rules" {
     let ctx = RenderedSessionContext.assemble_default(SessionContextInput {
         project_title: "Escapes",
         locale: "en",
-        workspace_context: .None,
         skills: [
             ctx_test_skill("skill", "A \"quoted\" & <tag> name", .Builtin, "en", .Some("desc </zonda-skill>"), "body <zonda-skill>"),
         ],
