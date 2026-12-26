@@ -1,0 +1,184 @@
+/// Rotating an item: the angle from the pointer, what it snaps to, where the button stands, and the one change.
+namespace zonda.canvas_math
+
+priv fn put(rotation_deg: f32, scale_x: f32 = 1.0, scale_y: f32 = 1.0) -> zonda.doc.Transform2D {
+    zonda.doc.Transform2D { x: 160.0, y: 120.0, scale_x, scale_y, rotation_deg }
+}
+
+/// The place `far` from the centre of `put`, `deg` clockwise from straight down.
+priv fn around(deg: f64, far: f64 = 100.0) -> [f32; 2] {
+    let (sin_t, cos_t) = exact_sin_cos_deg(deg)
+    [(160.0 - far * sin_t).to_f32(), (120.0 + far * cos_t).to_f32()]
+}
+
+priv fn turned(start: zonda.doc.Transform2D, from: f64, to: f64, steps: bool = false) -> f32 {
+    if compute_rotated_transform(start, around(from), around(to), steps) is .Some(t) { t.rotation_deg } else { std.f32.NAN }
+}
+
+priv fn page_with(place: zonda.doc.Transform2D, locked: bool = false) -> (zonda.doc.Project, zonda.doc.Page) fails { zonda.doc.DocError } {
+    let project = seed_manipulation_project()?
+    let page = first_page(project, "comp-canvas")?
+    page.layers[0].transform = place
+    page.layers[0].locked = locked
+    project.compositions.insert("comp-canvas", zonda.doc.Composition { id: "comp-canvas", name: "Canvas Stage", body: .Static { pages: [page.clone()] } })
+    (project, page)
+}
+
+priv fn grab(mut state: CanvasManipulationState, project: zonda.doc.Project, page: zonda.doc.Page, at: [f32; 2]) -> bool {
+    state.begin_rotate_drag_with_text(project, "comp-canvas", page, "layer-hero", at, no_external_text_measurer)
+}
+
+test "an item is rotated as far as the pointer goes around its centre, and nothing else of it changes" {
+    for (start, from, to, wanted) in [
+        (0.0f32, 0.0f64, 37.0f64, 37.0f32), (0.0, 0.0, -37.0, -37.0), (20.0, 20.0, 57.5, 57.5), (20.0, 300.0, 317.25, 37.25)
+        (170.0, 0.0, 30.0, -160.0), (-170.0, 0.0, -30.0, 160.0), (0.0, 0.0, 200.0, -160.0), (725.0, 0.0, 30.0, 35.0)
+    ] { assert_approx(turned(put(start), from, to), wanted, 1.0e-3) }
+    // Neither how large it is nor on which side it is flipped has a say in it.
+    for (sx, sy) in [(2.5f32, 0.4f32), (-1.0, 1.0), (1.0, -3.0), (-0.5, -0.5)] {
+        let start = put(20.0, sx, sy)
+        let .Some(t) = compute_rotated_transform(start, around(80.0), around(105.0, 7.0), false) else { assert false; return }
+        assert_approx(t.rotation_deg, 45.0, 1.0e-3)
+        assert t == zonda.doc.Transform2D { rotation_deg: t.rotation_deg, ..start }
+    }
+}
+
+test "a rotated item keeps its centre, where the renderer turns it, and its corners go around that" {
+    for (sx, sy) in [(1.2f32, 1.0f32), (-1.2, 1.0)] {
+        let .Some(t) = compute_rotated_transform(put(10.0, sx, sy), around(0.0), around(50.0), false) else { assert false; return }
+        let .Some(b) = compute_layer_bounds([100.0, 80.0], t) else { assert false; return }
+        assert_approx((b.corners[0][0] + b.corners[3][0]) * 0.5, 160.0, 1.0e-3)
+        assert_approx((b.corners[0][1] + b.corners[3][1]) * 0.5, 120.0, 1.0e-3)
+        let (sin_t, cos_t) = exact_sin_cos_deg(60.0)
+        assert_approx(b.corners[3][0], (160.0 + 60.0 * cos_t - 40.0 * sin_t).to_f32(), 0.01)
+        assert_approx(b.corners[3][1], (120.0 + 60.0 * sin_t + 40.0 * cos_t).to_f32(), 0.01)
+    }
+}
+
+test "Shift keeps to whole steps of 15 degrees, whatever the angle was before" {
+    for (start, to, wanted) in [(0.0f32, 7.0f64, 0.0f32), (0.0, 8.0, 15.0), (0.0, 38.0, 45.0), (0.0, -52.0, -45.0), (7.0, 2.0, 15.0), (7.0, -1.0, 0.0), (0.0, 173.0, 180.0), (0.0, -173.0, 180.0), (52.3, 41.0, 90.0)] {
+        assert turned(put(start), 0.0, to, true) == wanted
+    }
+}
+
+test "without Shift an item is drawn to a quarter turn only when it is near" {
+    for quarter in [0.0f64, 90.0, 180.0, -90.0] {
+        for off in [-2.9f64, -1.0, 2.9] { assert turned(put(40.0), 0.0, quarter + off - 40.0) == quarter.to_f32() }
+        for off in [-3.2f64, 3.2, 15.0] { assert_approx(turned(put(40.0), 0.0, quarter + off - 40.0), normalize_deg(quarter + off).to_f32(), 1.0e-3) }
+    }
+}
+
+test "back where it began the item is exactly as it was, also at an odd angle" {
+    for start in [0.0f32, 1.7, 47.3, 370.0, -180.0] {
+        for steps in [false, true] {
+            assert compute_rotated_transform(put(start), around(33.0), around(33.0), steps) == .Some(put(start))
+        }
+        // A press that slips.
+        assert compute_rotated_transform(put(start), around(33.0), around(33.4), false) == .Some(put(start))
+        assert compute_turned_transform(put(start), 360.0) == .Some(put(start))
+    }
+}
+
+test "a pointer at the centre, and places that are no numbers, rotate nothing" {
+    let inf = std.f32.from_bits(std.f32.INF)
+    for (from, to) in [(around(0.0), [160.0f32, 120.0f32]), ([160.0f32, 120.0f32], around(0.0)), (around(0.0), [std.f32.NAN, 1.0f32]), (around(0.0), [1.0f32, inf])] {
+        assert compute_rotated_transform(put(0.0), from, to, false) is .None
+    }
+    assert compute_rotated_transform(put(std.f32.NAN), around(0.0), around(20.0), false) is .None
+    assert compute_turned_transform(put(0.0), inf) is .None
+}
+
+test "an angle has one name, between -180 and 180" {
+    for (deg, wanted) in [(0.0f64, 0.0f64), (-0.0, 0.0), (360.0, 0.0), (180.0, 180.0), (-180.0, 180.0), (181.0, -179.0), (-540.0, 180.0), (725.0, 5.0)] { assert normalize_deg(deg) == wanted }
+}
+
+test "a rotation is one transaction, and none when it is let go where it began or cancelled" {
+    let (project, page) = page_with(put(12.0))?
+    let state = CanvasManipulationState.new()
+    assert grab(mut state, project, page, around(12.0)) && state.is_dragging()
+    assert state.pointer_move(around(40.0)) is .Some(_) && state.pointer_move(around(70.0)) is .Some(_)
+    assert state.active_drag() is .Some(d) && d.mode == .Rotate && d.moved
+    match state.pointer_up("Rotate layer") {
+        .Commit { layer_id, transform, transaction } => {
+            assert layer_id == "layer-hero" && transaction.label == "Rotate layer" && transaction.commands.len() == 1
+            assert_approx(transform.rotation_deg, 70.0, 1.0e-3)
+            assert transaction.commands[0] == zonda.proto.Command.TransformLayer { composition_id: "comp-canvas", page_id: "page-1", layer_id: "layer-hero", transform }
+        }
+        _ => assert false
+    }
+    // There and back, all the way around, and not moved at all.
+    let ways: Vec<Vec<[f32; 2]>> = [[around(90.0), around(12.0)], [around(132.0), around(252.0), around(372.0)], []]
+    for way in ways {
+        assert grab(mut state, project, page, around(12.0))
+        for at in way { assert state.pointer_move(at) is .Some(_) }
+        assert state.pointer_up("Rotate layer") == .NoOp
+    }
+    assert grab(mut state, project, page, around(12.0)) && state.pointer_move(around(80.0)) is .Some(_)
+    assert state.cancel_drag() == .Cancelled && state.preview_transform_for("layer-hero") is .None && state.pointer_up("Rotate layer") == .NoOp
+}
+
+test "the keyboard rotates by exact steps, and only what is being rotated" {
+    let (project, page) = page_with(put(89.0))?
+    let state = CanvasManipulationState.new()
+    assert state.turn_by(1.0) is .None
+    assert grab(mut state, project, page, around(0.0))
+    // No snap: 91 is beside a quarter turn, and 106 is no whole step.
+    for (by, wanted) in [(1.0f32, 90.0f32), (1.0, 91.0), (15.0, 106.0), (-1.0, 105.0), (90.0, -165.0)] { assert state.turn_by(by) is .Some(t) && t.rotation_deg == wanted }
+    assert state.cancel_drag() == .Cancelled
+    assert state.pointer_down(project, "comp-canvas", page, [160.0, 120.0]) == .Some("layer-hero") && state.turn_by(1.0) is .None
+}
+
+test "what is locked can't be rotated" {
+    let (project, page) = page_with(put(0.0), true)?
+    let state = CanvasManipulationState.new()
+    assert !grab(mut state, project, page, around(0.0)) && !state.is_dragging()
+}
+
+/// The frame of the hero, 100 by 80 pixels, in a slot of 640 by 480 where a pixel is two points.
+priv fn frame_of(place: zonda.doc.Transform2D) -> SelectedLayerOverlay fails { zonda.doc.DocError } {
+    let (project, page) = page_with(place)?
+    let .Some(vp) = CanvasViewportTransform.fit([40.0, 20.0, 640.0, 480.0], 320u32, 240u32) else { fail .InvalidField { field: "slot", reason: "no room" } }
+    let .Some(o) = compute_selected_layer_overlay(project, page, "layer-hero", .None, vp) else { fail .InvalidField { field: "hero", reason: "no frame" } }
+    o
+}
+
+test "the button stands below the frame, and at another side where there is no room" {
+    let slot: [f32; 2] = [640.0, 480.0]
+    // The middle of the button is 12 and half of its 24 away from the edge.
+    let .Some((spot, at)) = frame_of(put(0.0))?.rotate_place(slot, 24.0, 12.0, .None) else { assert false; return }
+    assert spot == RotateSpot { side: .Bottom } && at == [320.0, 344.0]
+    for (x, y, sx, sy, side, inside) in [
+        (160.0f32, 195.0f32, 1.0f32, 1.0f32, FrameSide.Top, false), (60.0, 120.0, 1.0, 2.9, .Right, false), (260.0, 120.0, 1.0, 2.9, .Left, false)
+        // It fills the page.
+        (160.0, 120.0, 3.2, 3.0, .Bottom, true)
+        // Much larger than the page, with only its lower edge in it.
+        (160.0, -200.0, 8.0, 8.0, .Bottom, false)
+    ] {
+        let place = zonda.doc.Transform2D { x, y, scale_x: sx, scale_y: sy, rotation_deg: 0.0 }
+        let .Some((got, c)) = frame_of(place)?.rotate_place(slot, 24.0, 12.0, .None) else { assert false; return }
+        assert got == RotateSpot { side, inside }
+        assert c[0] >= 12.0 && c[1] >= 12.0 && c[0] <= 628.0 && c[1] <= 468.0
+    }
+}
+
+test "the button goes around with the item, stays at its side while it is held, and never leaves the canvas" {
+    let slot: [f32; 2] = [640.0, 480.0]
+    // At its own lower edge, which is on the left after a quarter turn.
+    let .Some((spot, at)) = frame_of(put(90.0))?.rotate_place(slot, 24.0, 12.0, .None) else { assert false; return }
+    assert spot.side == .Bottom
+    assert_approx(at[0], 320.0 - 104.0, 1.0e-3)
+    assert_approx(at[1], 240.0, 1.0e-3)
+    let held: Option<RotateSpot> = .Some(RotateSpot { side: .Right })
+    for deg in 0..24 {
+        for (sx, sy) in [(1.0f32, 1.0f32), (3.2, 3.0), (20.0, 0.05), (0.05, 20.0), (40.0, 40.0)] {
+            let o = frame_of(put((deg * 15).to_f32(), sx, sy))?
+            for kept in [Option<RotateSpot>.None, held] {
+                let .Some((s, c)) = o.rotate_place(slot, 24.0, 12.0, kept) else { assert false; return }
+                assert c[0] >= 12.0 && c[1] >= 12.0 && c[0] <= 628.0 && c[1] <= 468.0
+                if kept is .Some(k) { assert s == k }
+            }
+        }
+    }
+    // Nothing to rotate where nothing of it is seen.
+    let gone = frame_of(zonda.doc.Transform2D { x: 900.0, ..put(0.0) })?
+    assert gone.rotate_place(slot, 24.0, 12.0, .None) is .None && gone.rotate_place(slot, 24.0, 12.0, held) is .Some(_)
+}

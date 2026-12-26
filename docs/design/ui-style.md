@@ -43,7 +43,7 @@ Every panel in `apps/zonda_ui` is made of the pieces of `apps/kit`, and no panel
 ## Shape and room
 
 - **A corner inside another is the outer one minus the room between them** (`kit.inner_corner`), and never less than 4. So what stands 8 inside a pane's corner has 8, and what stands in a box inside a pane has 4: Send in the message box, a button in a banner. Say `in_box: true` for those.
-- Nothing is a pill. Only what is truly round is round: Play, sliders, switches, scroll bars, dots.
+- Nothing is a pill. Only what is truly round is round: Play, the button that rotates on the canvas, sliders, switches, scroll bars, dots.
 - Panes have no border. The gap between them is the splitter; it shows only under the pointer or the keyboard.
 - Only what floats over the panes has a shadow (`kit.float_style`). A menu has no scrim; a dialog has one.
 - No box that only groups. Use room: 4 between related controls, 8 inside a group, 12 to 16 between groups.
