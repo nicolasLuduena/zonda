@@ -468,20 +468,16 @@ priv fn exact_scaled_ticks(delta: zonda.time.Ticks, rate: zonda.time.Rational) -
     }
 }
 
-/// Checks `a_lo + b_lo` and `a_hi + b_hi + carry` as exact 128-bit unsigned integers,
-/// returning `.None` on 128-bit overflow.
-priv fn wide_checked_add(a: std.u64.Wide, b: std.u64.Wide) -> Option<std.u64.Wide> {
-    let lo = a.lo.wrapping_add(b.lo)
-    let carry: u64 = if lo < a.lo { 1u64 } else { 0u64 }
-    let hi1 = a.hi.wrapping_add(b.hi)
-    if hi1 < a.hi { return .None }
-    let hi = hi1.wrapping_add(carry)
-    if hi < hi1 { return .None }
-    .Some(std.u64.Wide { hi, lo })
-}
+@derive(Copy)
+priv enum SourceLength { Ends(zonda.time.Ticks), Endless, Unknown }
 
-priv fn wide_gt(a: std.u64.Wide, b: std.u64.Wide) -> bool {
-    a.hi > b.hi || (a.hi == b.hi && a.lo > b.lo)
+/// How long what a clip shows is. A picture has no end, nor does a transcript that doesn't say.
+priv fn source_length(project: zonda.doc.Project, kind: zonda.doc.TrackKind, clip: zonda.doc.Clip) -> SourceLength {
+    match kind {
+        .Video => if project.media.get_view(clip.media_id) is .Some(media) && media.duration is .Some(long) { .Ends(long) } else { .Unknown }
+        .Caption => if project.transcripts.get_view(clip.media_id) is .Some(words) { if words.duration > zonda.time.ZERO { .Ends(words.duration) } else { .Endless } } else { .Unknown }
+        .Overlay => .Endless
+    }
 }
 
 priv fn source_bounds_fit(
@@ -505,26 +501,12 @@ priv fn source_bounds_fit(
         return false
     }
 
-    if track_kind == .Video {
-        let .Some(media) = project.media.get_view(clip.media_id) else {
-            return false
-        }
-        let .Some(media_dur) = media.duration else {
-            return false
-        }
-        if media_dur.as_i64() < 0i64 || source_out.as_i64() > media_dur.as_i64() {
-            return false
-        }
-        let den = clip.playback_rate.den().to_u64()
-        let num = clip.playback_rate.num().to_u64()
-        let src_term = std.u64.mul_wide(new_source_in.as_i64().to_u64(), den)
-        let dur_term = std.u64.mul_wide(new_duration.as_i64().to_u64(), num)
-        let .Some(lhs) = wide_checked_add(src_term, dur_term) else {
-            return false
-        }
-        let rhs = std.u64.mul_wide(media_dur.as_i64().to_u64(), den)
-        if wide_gt(lhs, rhs) {
-            return false
+    match source_length(project, track_kind, clip) {
+        .Unknown => return false
+        .Endless => {}
+        .Ends(long) => {
+            let fits = try zonda.doc.source_fits(new_source_in, new_duration, clip.playback_rate, long)
+            if !(fits is .Ok(true)) { return false }
         }
     }
     true
@@ -1089,8 +1071,7 @@ priv fn film_ticks(source: i64, rate: zonda.time.Rational) -> i64 {
 priv fn source_limits(project: zonda.doc.Project, kind: zonda.doc.TrackKind, clip: zonda.doc.Clip) -> (i64, i64) {
     let start = clip.timeline_in.value
     let first = start.saturating_sub(film_ticks(clip.source_in.value, clip.playback_rate))
-    if kind != .Video { return (first, std.i64.MAX) }
-    let there = if project.media.get_view(clip.media_id) is .Some(media) && media.duration is .Some(long) { long.value } else { 0 }
+    let there = match source_length(project, kind, clip) { .Endless => return (first, std.i64.MAX), .Ends(long) => long.value, .Unknown => 0i64 }
     let longest = film_ticks(there.saturating_sub(clip.source_in.value), clip.playback_rate)
     (first, start.saturating_add(std.num.max(longest, clip.duration.value)))
 }
