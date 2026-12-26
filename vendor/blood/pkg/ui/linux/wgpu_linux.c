@@ -1979,8 +1979,6 @@ typedef struct {
     hb_buffer_t      *buf;
     MeasureFaceFile   sys_faces[UI_FACE_USER];
     MeasureFaceFile   fallback;
-    MeasureFaceFile   symbols;
-    bool              symbols_sought;
     UiEmoji           emoji;
     MeasureRegFace    reg_faces[MEASURE_REG_CAP];
     MeasureSizedFont  fonts[MEASURE_FONT_CAP];
@@ -2085,16 +2083,6 @@ static bool ui_measure_ensure_init_locked(void) {
     return true;
 }
 
-static const MeasureFaceFile *ui_measure_symbols_locked(void) {
-    MeasureFaceFile *ff = &g_measure.symbols;
-    if (!g_measure.symbols_sought) {
-        g_measure.symbols_sought = true;
-        ff->set = ui_symbol_font(ff->path, sizeof(ff->path), &ff->face_ix);
-        ff->path_hash = ui_measure_fnv1a((const uint8_t *)ff->path, strlen(ff->path));
-    }
-    return ff;
-}
-
 static MeasureSizedFont *ui_measure_get_sized_locked(const MeasureFaceFile *ff, uint32_t px_q4) {
     if (!ff || !ff->set) return NULL;
     uint32_t free_ix = MEASURE_FONT_CAP;
@@ -2151,6 +2139,16 @@ static MeasureSizedFont *ui_measure_get_sized_locked(const MeasureFaceFile *ff, 
     slot->last_use = ++g_measure.clock;
     slot->used = true;
     return slot;
+}
+
+static MeasureSizedFont *ui_measure_symbol_locked(uint32_t cp, uint32_t px_q4) {
+    int face = ui_symbol_face(cp);
+    if (face < 0) return NULL;
+    UiSymbolFile file = ui_symbol_file(face);
+    MeasureFaceFile ff = { .face_ix = file.index, .set = true };
+    snprintf(ff.path, sizeof(ff.path), "%s", file.path);
+    ff.path_hash = ui_measure_fnv1a((const uint8_t *)ff.path, strlen(ff.path));
+    return ui_measure_get_sized_locked(&ff, px_q4);
 }
 
 #if UI_LINUX_HAS_WGPU
@@ -2308,19 +2306,30 @@ float ui_text_measure(
     double w_px = 0.0;
     // The same way as shape() in text_linux.c.
     bool any_emoji = ui_emoji_any(text, (uint32_t)text_len);
-    uint32_t from = 0u, to = 0u;
+    uint32_t from = 0u, to = 0u, lost_in = UINT32_MAX, resume = 0u;
     for (unsigned int i = 0; i < count; i++) {
         uint32_t at = info[i].cluster, span = 0u;
         if (at >= from && at < to) continue;
         const UiEmojiSeq *seq = any_emoji && ui_emoji_starts(text, (uint32_t)text_len, at) ? ui_emoji_at(&g_measure.emoji, g_measure.ft, text, (uint32_t)text_len, at, false, &span) : NULL;
+        uint32_t lost = at;
         if (info[i].codepoint == 0u && !seq) {
-            uint32_t cp = ui_utf8_scalar_at(text, (uint32_t)text_len, at);
+            bool again = lost_in == at;
+            lost = ui_missing_at(f->ft, info, count, i, text, (uint32_t)text_len, again ? resume : at);
+            if (lost == UINT32_MAX && again) continue;
+            if (lost == UINT32_MAX) lost = at;
+            lost_in = at;
+            if (lost != at && any_emoji) seq = ui_emoji_at(&g_measure.emoji, g_measure.ft, text, (uint32_t)text_len, lost, false, &span);
+            resume = lost + (seq ? span : 1u);
+        }
+        if (info[i].codepoint == 0u && !seq) {
+            uint32_t cp = ui_utf8_scalar_at(text, (uint32_t)text_len, lost);
             MeasureSizedFont *other = fb && fb->used ? fb : NULL;
             FT_UInt fg = other ? FT_Get_Char_Index(other->ft, cp) : 0u;
             if (fg == 0u && ui_emoji_may_be(cp)) {
-                other = ui_measure_get_sized_locked(ui_measure_symbols_locked(), px_q4);
+                other = ui_measure_symbol_locked(cp, px_q4);
                 fg = other ? FT_Get_Char_Index(other->ft, cp) : 0u;
-                if (fg == 0u) seq = ui_emoji_at(&g_measure.emoji, g_measure.ft, text, (uint32_t)text_len, at, true, &span);
+                if (fg == 0u) seq = ui_emoji_at(&g_measure.emoji, g_measure.ft, text, (uint32_t)text_len, lost, true, &span);
+                if (seq) resume = lost + span;
             }
             if (fg != 0u && FT_Load_Glyph(other->ft, fg, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) == 0) {
                 w_px += (double)other->ft->glyph->advance.x / 64.0;
@@ -2328,8 +2337,10 @@ float ui_text_measure(
             }
         }
         if (seq) {
-            from = at;
-            to = at + span;
+            if (lost == at) {
+                from = at;
+                to = at + span;
+            }
             for (uint32_t k = 0; k < seq->count; k++) w_px += (double)(seq->glyphs[k].adv * (float)px_q4 * 0.25f);
             continue;
         }
