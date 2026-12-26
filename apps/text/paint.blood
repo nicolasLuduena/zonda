@@ -1,0 +1,510 @@
+/// Draws the emojis of the bundled font, whose pictures are layers of outlines filled with a colour or
+/// a gradient (COLR version 1). HarfBuzz reads the font and says what to paint; here it is painted, with
+/// the rasterizer that letters use.
+///
+/// Only the bundled font comes here. The fonts of a Project are untrusted and never painted: how much
+/// work a picture may be isn't limited.
+namespace text
+
+// What to paint. HarfBuzz hands it over one call at a time, and the calls only write it down.
+
+const MOVE_IN: u32 = 0
+const MOVE_OUT: u32 = 1
+const CLIP_GLYPH: u32 = 2
+const CLIP_BOX: u32 = 3
+const CLIP_OUT: u32 = 4
+const SOLID: u32 = 5
+const LINEAR: u32 = 6
+const RADIAL: u32 = 7
+/// One colour of the gradient before it.
+const STOP: u32 = 8
+const GROUP_IN: u32 = 9
+const GROUP_OUT: u32 = 10
+/// What the bundled font doesn't use: sweep gradients and pictures within pictures.
+const UNKNOWN: u32 = 11
+
+/// `id` is a glyph, a colour or how a group is laid over what is below, and `v` the numbers of the call.
+@repr(C) @derive(Copy)
+struct PaintOp { kind: u32, id: u32 = 0, v: [f32; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0] }
+const PAINT_OP: u64 = 32
+
+@repr(C) @derive(Copy)
+struct ColorStop { offset: f32 = 0.0, foreground: i32 = 0, color: u32 = 0 }
+
+fn note(sheet: u64, op: PaintOp) needs { std.Unsafe } {
+    let s = std.ffi.Ptr.from_raw<Sheet>(sheet).read()
+    if s.len < s.room { std.ffi.MutPtr.from_raw<PaintOp>(sheet + SHEET + s.len * PAINT_OP).write(op) }
+    std.ffi.MutPtr.from_raw<Sheet>(sheet).write(Sheet { len: s.len + 1, room: s.room })
+}
+
+/// Every gradient of the bundled font goes on with its last colour, so how it goes on isn't asked.
+fn note_stops(sheet: u64, line: u64) needs { std.Unsafe, HarfBuzz } {
+    let start: u32 = 0
+    loop {
+        let stops = [ColorStop {}; 16]
+        let count: [u32; 1] = [16u32]
+        let all = HarfBuzz.stops(line, start, mut count, mut stops)
+        for i in 0..count[0].to_u64() { note(sheet, PaintOp { kind: STOP, id: stops[i].color, v: [stops[i].offset, 0.0, 0.0, 0.0, 0.0, 0.0] }) }
+        start += count[0]
+        if count[0] == 0 || start >= all { return }
+    }
+}
+
+@c_fn("zonda_text_paint_move_in")
+pub fn paint_move_in(_calls: u64, sheet: u64, xx: f32, yx: f32, xy: f32, yy: f32, dx: f32, dy: f32, _user: u64) { provide { std.Unsafe } { note(sheet, PaintOp { kind: MOVE_IN, v: [xx, yx, xy, yy, dx, dy] }) } }
+@c_fn("zonda_text_paint_move_out")
+pub fn paint_move_out(_calls: u64, sheet: u64, _user: u64) { provide { std.Unsafe } { note(sheet, PaintOp { kind: MOVE_OUT }) } }
+@c_fn("zonda_text_paint_clip_glyph")
+pub fn paint_clip_glyph(_calls: u64, sheet: u64, glyph: u32, _font: u64, _user: u64) { provide { std.Unsafe } { note(sheet, PaintOp { kind: CLIP_GLYPH, id: glyph }) } }
+@c_fn("zonda_text_paint_clip_box")
+pub fn paint_clip_box(_calls: u64, sheet: u64, x0: f32, y0: f32, x1: f32, y1: f32, _user: u64) { provide { std.Unsafe } { note(sheet, PaintOp { kind: CLIP_BOX, v: [x0, y0, x1, y1, 0.0, 0.0] }) } }
+@c_fn("zonda_text_paint_clip_out")
+pub fn paint_clip_out(_calls: u64, sheet: u64, _user: u64) { provide { std.Unsafe } { note(sheet, PaintOp { kind: CLIP_OUT }) } }
+@c_fn("zonda_text_paint_solid")
+pub fn paint_solid(_calls: u64, sheet: u64, _foreground: i32, color: u32, _user: u64) { provide { std.Unsafe } { note(sheet, PaintOp { kind: SOLID, id: color }) } }
+@c_fn("zonda_text_paint_linear")
+pub fn paint_linear(_calls: u64, sheet: u64, line: u64, x0: f32, y0: f32, x1: f32, y1: f32, x2: f32, y2: f32, _user: u64) {
+    provide { std.Unsafe, HarfBuzz } { note(sheet, PaintOp { kind: LINEAR, v: [x0, y0, x1, y1, x2, y2] }); note_stops(sheet, line) }
+}
+@c_fn("zonda_text_paint_radial")
+pub fn paint_radial(_calls: u64, sheet: u64, line: u64, x0: f32, y0: f32, r0: f32, x1: f32, y1: f32, r1: f32, _user: u64) {
+    provide { std.Unsafe, HarfBuzz } { note(sheet, PaintOp { kind: RADIAL, v: [x0, y0, r0, x1, y1, r1] }); note_stops(sheet, line) }
+}
+@c_fn("zonda_text_paint_sweep")
+pub fn paint_sweep(_calls: u64, sheet: u64, _line: u64, _x: f32, _y: f32, _from: f32, _to: f32, _user: u64) { provide { std.Unsafe } { note(sheet, PaintOp { kind: UNKNOWN }) } }
+@c_fn("zonda_text_paint_group_in")
+pub fn paint_group_in(_calls: u64, sheet: u64, _user: u64) { provide { std.Unsafe } { note(sheet, PaintOp { kind: GROUP_IN }) } }
+@c_fn("zonda_text_paint_group_out")
+pub fn paint_group_out(_calls: u64, sheet: u64, mode: u32, _user: u64) { provide { std.Unsafe } { note(sheet, PaintOp { kind: GROUP_OUT, id: mode }) } }
+
+fn new_painter() -> u64 needs { HarfBuzz, Pens } {
+    let p = HarfBuzz.painter()
+    HarfBuzz.on_move_in(p, Pens.paint_move_in().raw(), 0, 0)
+    HarfBuzz.on_move_out(p, Pens.paint_move_out().raw(), 0, 0)
+    HarfBuzz.on_clip_glyph(p, Pens.paint_clip_glyph().raw(), 0, 0)
+    HarfBuzz.on_clip_box(p, Pens.paint_clip_box().raw(), 0, 0)
+    HarfBuzz.on_clip_out(p, Pens.paint_clip_out().raw(), 0, 0)
+    HarfBuzz.on_solid(p, Pens.paint_solid().raw(), 0, 0)
+    HarfBuzz.on_linear(p, Pens.paint_linear().raw(), 0, 0)
+    HarfBuzz.on_radial(p, Pens.paint_radial().raw(), 0, 0)
+    HarfBuzz.on_sweep(p, Pens.paint_sweep().raw(), 0, 0)
+    HarfBuzz.on_group_in(p, Pens.paint_group_in().raw(), 0, 0)
+    HarfBuzz.on_group_out(p, Pens.paint_group_out().raw(), 0, 0)
+    p
+}
+
+/// What to paint for `glyph`, in font units. Empty when it has no picture.
+fn paint_ops(font: u64, painter: u64, glyph: u32) -> Vec<PaintOp> needs { HarfBuzz, Memory, std.Unsafe } {
+    let out: Vec<PaintOp> = []
+    let room: u64 = 2048
+    loop {
+        let sheet = Memory.alloc(SHEET + room * PAINT_OP)
+        if sheet == 0 { return out }
+        std.ffi.MutPtr.from_raw<Sheet>(sheet).write(Sheet { len: 0, room })
+        // Palette 0. No picture of the bundled font takes the colour of the text.
+        let has_picture = HarfBuzz.paint(font, glyph, painter, sheet, 0, 0xff) != 0
+        let len = std.ffi.Ptr.from_raw<Sheet>(sheet).read().len
+        if has_picture && len <= room {
+            for i in 0..len { out.push(std.ffi.Ptr.from_raw<PaintOp>(sheet + SHEET + i * PAINT_OP).read()) }
+        }
+        Memory.free(sheet)
+        if !has_picture || len <= room { return out }
+        room = len
+    }
+}
+
+/// `x' = xx x + xy y + dx`, `y' = yx x + yy y + dy`.
+@derive(Copy)
+struct Matrix { xx: f32, yx: f32, xy: f32, yy: f32, dx: f32, dy: f32 }
+fn Matrix.at(m: Matrix, x: f32, y: f32) -> Point { Point { x: m.xx * x + m.xy * y + m.dx, y: m.yx * x + m.yy * y + m.dy } }
+/// First `b`, then `a`.
+fn Matrix.after(a: Matrix, b: Matrix) -> Matrix {
+    let d = a.at(b.dx, b.dy)
+    Matrix {
+        xx: a.xx * b.xx + a.xy * b.yx, yx: a.yx * b.xx + a.yy * b.yx
+        xy: a.xx * b.xy + a.xy * b.yy, yy: a.yx * b.xy + a.yy * b.yy
+        dx: d.x, dy: d.y
+    }
+}
+fn Matrix.back(m: Matrix) -> Option<Matrix> {
+    let det = m.xx * m.yy - m.xy * m.yx
+    if !(std.f32.abs(det) > 1.0e-12) { return .None }
+    let i = Matrix { xx: m.yy / det, yx: -m.yx / det, xy: -m.xy / det, yy: m.xx / det, dx: 0.0, dy: 0.0 }
+    let d = i.at(m.dx, m.dy)
+    i.dx = -d.x
+    i.dy = -d.y
+    .Some(i)
+}
+
+fn moved(steps: [Step], m: Matrix) -> Vec<Step> {
+    let out: Vec<Step> = Vec.with_capacity<Step>(steps.len())
+    for step in steps {
+        out.push(match step {
+            .Move(p) => Step.Move(m.at(p.x, p.y)),
+            .Line(p) => Step.Line(m.at(p.x, p.y)),
+            .Quad { c, to } => Step.Quad { c: m.at(c.x, c.y), to: m.at(to.x, to.y) },
+            .Cubic { a, b, to } => Step.Cubic { a: m.at(a.x, a.y), b: m.at(b.x, b.y), to: m.at(to.x, to.y) },
+            .Close => Step.Close,
+        })
+    }
+    out
+}
+
+/// Where may be painted: the pixels `x0..x1` and `y0..y1` of the picture, rows from the top, by how much
+/// of each. Without `cover`, all of each.
+struct Clip { x0: i64, y0: i64, x1: i64, y1: i64, cover: Vec<u8> = [] }
+fn Clip.is_empty(c: Clip) -> bool { c.x1 <= c.x0 || c.y1 <= c.y0 }
+
+/// Only what is in both.
+fn Clip.within(move c: Clip, outer: Clip) -> Clip {
+    let x0 = std.num.max(c.x0, outer.x0)
+    let y0 = std.num.max(c.y0, outer.y0)
+    let x1 = std.num.min(c.x1, outer.x1)
+    let y1 = std.num.min(c.y1, outer.y1)
+    if x1 <= x0 || y1 <= y0 { return Clip { x0, y0, x1: x0, y1: y0 } }
+    let whole = outer.cover.is_empty()
+    if whole && c.cover.is_empty() { return Clip { x0, y0, x1, y1 } }
+    if whole && x0 == c.x0 && y0 == c.y0 && x1 == c.x1 && y1 == c.y1 { return c }
+    let cover: Vec<u8> = Vec.with_capacity<u8>(((x1 - x0) * (y1 - y0)).to_u64())
+    let y = y0
+    while y < y1 {
+        let x = x0
+        while x < x1 { cover.push(share(c.at(x, y), outer.at(x, y))); x += 1 }
+        y += 1
+    }
+    Clip { x0, y0, x1, y1, cover }
+}
+fn Clip.at(c: Clip, x: i64, y: i64) -> u8 { if c.cover.is_empty() { 255 } else { c.cover[((y - c.y0) * (c.x1 - c.x0) + x - c.x0).to_u64()] } }
+
+/// Red, green, blue and alpha of a colour of the font, which HarfBuzz packs the other way round.
+fn unpack(color: u32) -> [u8; 4] { [((color >> 8) & 255).to_u8(), ((color >> 16) & 255).to_u8(), (color >> 24).to_u8(), (color & 255).to_u8()] }
+
+// While it is painted, a pixel is one number: red in the lowest byte, then green, blue and alpha, with the
+// alpha multiplied in. No colour is ever more than its alpha, so sums stay within their bytes.
+
+fn pack(c: [u8; 4]) -> u32 { c[0].to_u32() | c[1].to_u32() << 8 | c[2].to_u32() << 16 | c[3].to_u32() << 24 }
+fn premultiplied(c: [u8; 4]) -> u32 { pack([share(c[0], c[3]), share(c[1], c[3]), share(c[2], c[3]), c[3]]) }
+/// Each part of a pixel times `by / 255`, rounded: `share` for two parts at a time.
+@overflow(wrap)
+fn part_of(px: u32, by: u32) -> u32 {
+    let low = (px & 0xff00ff) * by + 0x800080
+    let high = ((px >> 8) & 0xff00ff) * by + 0x800080
+    (((low + ((low >> 8) & 0xff00ff)) >> 8) & 0xff00ff) | ((high + ((high >> 8) & 0xff00ff)) & 0xff00ff00)
+}
+@overflow(wrap)
+fn over(above: u32, below: u32) -> u32 { above + part_of(below, 255 - (above >> 24)) }
+
+const RAMP: u64 = 256
+/// The pixels of a gradient, from its first stop to its last. As in the SVGs the font is made from,
+/// colour and alpha change apart from each other.
+struct Ramp { first: f32, span: f32, colors: Vec<u32> }
+
+fn ramp(stops: [PaintOp]) -> Ramp {
+    let sorted: Vec<PaintOp> = []
+    for s in stops {
+        let i = sorted.len()
+        sorted.push(s)
+        while i > 0 && sorted[i - 1].v[0] > s.v[0] { sorted.swap(i, i - 1); i -= 1 }
+    }
+    let first = sorted[0].v[0]
+    let span = sorted[sorted.len() - 1].v[0] - first
+    let colors: Vec<u32> = Vec.with_capacity<u32>(RAMP)
+    let k: u64 = 0
+    for i in 0..RAMP {
+        let t = first + span * i.to_f32() / (RAMP - 1).to_f32()
+        while k + 1 < sorted.len() && sorted[k + 1].v[0] <= t { k += 1 }
+        let a = unpack(sorted[k].id)
+        let c = a
+        if k + 1 < sorted.len() {
+            let b = unpack(sorted[k + 1].id)
+            let part = std.f32.min(std.f32.max((t - sorted[k].v[0]) / (sorted[k + 1].v[0] - sorted[k].v[0]), 0.0), 1.0)
+            for j in 0u64..4 { c[j] = (a[j].to_f32() + (b[j].to_f32() - a[j].to_f32()) * part + 0.5).to_u8() }
+        }
+        colors.push(premultiplied(c))
+    }
+    Ramp { first, span, colors }
+}
+fn Ramp.at(r: Ramp, t: f32) -> u32 {
+    if !(r.span > 0.0) { return r.colors[if t < r.first { 0 } else { RAMP - 1 }] }
+    let at = (t - r.first) / r.span * (RAMP - 1).to_f32() + 0.5
+    r.colors[if at >= (RAMP - 1).to_f32() { RAMP - 1 } else if at > 0.0 { at.to_u64() } else { 0 }]
+}
+
+// How a group goes over what is below it: the numbers of `hb_paint_composite_mode_t` that the font uses.
+const SRC_OVER: u32 = 3
+const SRC_IN: u32 = 5
+const SOFT_LIGHT: u32 = 20
+
+/// `soft-light` of W3C's Compositing and Blending, for one channel.
+fn soft_light(below: f32, above: f32) -> f32 {
+    if above <= 0.5 { return below - (1.0 - 2.0 * above) * below * (1.0 - below) }
+    let d = if below <= 0.25 { ((16.0 * below - 12.0) * below + 4.0) * below } else { std.f32.sqrt(below) }
+    below + (2.0 * above - 1.0) * (d - below)
+}
+
+/// Lays the picture `above` over `below`. False when it doesn't know how and just lays it on top.
+fn lay_group(mut below: Vec<u32>, above: [u32], mode: u32) -> bool {
+    let i: u64 = 0
+    while i < above.len() {
+        let c = above[i]
+        let under = below[i]
+        below[i] = if mode == SRC_IN { part_of(c, under >> 24) }
+            else if mode == SOFT_LIGHT && c >> 24 != 0 && under >> 24 != 0 { soft_light_over(c, under) }
+            else { over(c, under) }
+        i += 1
+    }
+    mode == SRC_OVER || mode == SRC_IN || mode == SOFT_LIGHT
+}
+
+fn soft_light_over(above: u32, below: u32) -> u32 {
+    let sa = (above >> 24).to_f32() / 255.0
+    let ba = (below >> 24).to_f32() / 255.0
+    let alpha = (above >> 24) + (part_of(below, 255 - (above >> 24)) >> 24)
+    let out = alpha << 24
+    for shift in [0u32, 8, 16] {
+        let s = ((above >> shift) & 255).to_f32() / 255.0
+        let b = ((below >> shift) & 255).to_f32() / 255.0
+        let mixed = s * (1.0 - ba) + b * (1.0 - sa) + sa * ba * soft_light(std.f32.min(b / ba, 1.0), std.f32.min(s / sa, 1.0))
+        out |= std.num.min(float_channel_to_u8(mixed).to_u32(), alpha) << shift
+    }
+    out
+}
+
+/// A picture being painted, `w` by `h` pixels, whose top left corner is `left` right of and `top` above
+/// the glyph's origin.
+struct Canvas { left: i64, top: i64, w: i64, h: i64, layers: Vec<Vec<u32>> }
+
+/// The middle of the pixel in the units of the gradient, and how far each pixel to the right is.
+@derive(Copy)
+struct Ray { x: f32, y: f32, dx: f32, dy: f32 }
+fn Canvas.ray(c: Canvas, back: Matrix, x: i64, y: i64) -> Ray {
+    let p = back.at((c.left + x).to_f32() + 0.5, (c.top - y).to_f32() - 0.5)
+    Ray { x: p.x, y: p.y, dx: back.xx, dy: back.yx }
+}
+
+/// Lays `color` over a row of pixels, where `cover` says. Empty, it is everywhere.
+fn fill_row(mut row: [u32], cover: [u8], color: u32) {
+    let i: u64 = 0
+    if cover.is_empty() { while i < row.len() { row[i] = over(color, row[i]); i += 1 }; return }
+    while i < row.len() && i < cover.len() {
+        let by = cover[i]
+        if by == 255 { row[i] = over(color, row[i]) } else if by != 0 { row[i] = over(part_of(color, by.to_u32()), row[i]) }
+        i += 1
+    }
+}
+
+fn Canvas.fill(mut c: Canvas, clip: Clip, color: u32) {
+    if clip.is_empty() { return }
+    let layer = c.layers.len() - 1
+    let wide = (clip.x1 - clip.x0).to_u64()
+    for y in clip.y0..clip.y1 {
+        let at = (y * c.w + clip.x0).to_u64()
+        let from = (y - clip.y0).to_u64() * wide
+        fill_row(mut c.layers[layer].items.slice_mut(at, at + wide), if clip.cover.is_empty() { clip.cover.view_of() } else { clip.cover.view_of()[from..from + wide] }, color)
+    }
+}
+
+/// Fills with the gradient `op`. `back` leads from pixels to its units.
+fn Canvas.shade(mut c: Canvas, clip: Clip, op: PaintOp, ramp: Ramp, back: Matrix) {
+    let v = op.v
+    let layer = c.layers.len() - 1
+    // Linear: how far along the line at a right angle to p0p2, the third point.
+    let ax = v[2] - v[0]
+    let ay = v[3] - v[1]
+    let bx = v[4] - v[0]
+    let by = v[5] - v[1]
+    let cross = ax * by - ay * bx
+    // Radial: from the circle at (x0, y0, r0) to the one at (x1, y1, r1).
+    let cx = v[3] - v[0]
+    let cy = v[4] - v[1]
+    let cr = v[5] - v[2]
+    let square = cx * cx + cy * cy - cr * cr
+    if op.kind == LINEAR && cross == 0.0 { return }
+    let i: u64 = 0
+    let y = clip.y0
+    while y < clip.y1 {
+        let ray = c.ray(back, clip.x0, y)
+        let at = (y * c.w + clip.x0).to_u64()
+        let x = clip.x0
+        while x < clip.x1 {
+            let cover: u8 = if clip.cover.is_empty() { 255 } else { clip.cover[i] }
+            if cover != 0 {
+                let along = (x - clip.x0).to_f32()
+                let px = ray.x + ray.dx * along - v[0]
+                let py = ray.y + ray.dy * along - v[1]
+                let t: Option<f32> = if op.kind == LINEAR { .Some((px * by - py * bx) / cross) } else { circle_at(px, py, [cx, cy, cr], v[2], square) }
+                if t is .Some(t) { c.layers[layer][at] = over(part_of(ramp.at(t), cover.to_u32()), c.layers[layer][at]) }
+            }
+            i += 1
+            at += 1
+            x += 1
+        }
+        y += 1
+    }
+}
+
+/// Which of the circles between two goes through a point, the last one if there are more. `d` is how the
+/// second differs from the first in place and radius, `r0` the first's radius, `square` `d·d` with the
+/// radius counted against.
+fn circle_at(px: f32, py: f32, d: [f32; 3], r0: f32, square: f32) -> Option<f32> {
+    let b = px * d[0] + py * d[1] + r0 * d[2]
+    let c = px * px + py * py - r0 * r0
+    if std.f32.abs(square) < 1.0e-6 {
+        if b == 0.0 { return .None }
+        let t = c / (2.0 * b)
+        return if r0 + t * d[2] >= 0.0 { .Some(t) } else { .None }
+    }
+    let root = b * b - square * c
+    if root < 0.0 { return .None }
+    let s = std.f32.sqrt(root)
+    let one = (b + s) / square
+    let two = (b - s) / square
+    let far = std.f32.max(one, two)
+    let near = std.f32.min(one, two)
+    if r0 + far * d[2] >= 0.0 { .Some(far) } else if r0 + near * d[2] >= 0.0 { .Some(near) } else { .None }
+}
+
+/// A picture in colour, and whether everything in it could be painted.
+struct Painted { mask: Option<Mask>, whole: bool }
+
+/// Paints `glyph` of the bundled emoji font, `scale` pixels to a font unit.
+fn paint(font: u64, pen: u64, painter: u64, glyph: u32, scale: f32, max_dim: u32) -> Painted needs { HarfBuzz, Memory, std.Unsafe } fails { TextError } {
+    let ops = paint_ops(font, painter, glyph)
+    let whole = true
+    let c = Canvas { left: 0, top: 0, w: 0, h: 0, layers: [] }
+    let places: Vec<Matrix> = [Matrix { xx: scale, yx: 0.0, xy: 0.0, yy: scale, dx: 0.0, dy: 0.0 }]
+    let clips: Vec<Clip> = []
+    let i: u64 = 0
+    while i < ops.len() {
+        let op = ops[i]
+        i += 1
+        let place = places[places.len() - 1]
+        if op.kind == MOVE_IN { places.push(place.after(Matrix { xx: op.v[0], yx: op.v[1], xy: op.v[2], yy: op.v[3], dx: op.v[4], dy: op.v[5] })); continue }
+        if op.kind == MOVE_OUT { let _ = try places.pop(); continue }
+        if c.layers.is_empty() {
+            // The font says for each picture which box it fills, before anything else.
+            if op.kind != CLIP_BOX { return Painted { mask: .None, whole: false } }
+            let b = box_of(place, op.v)
+            if !(b.x1 - b.x0 <= max_dim.to_f32() && b.y1 - b.y0 <= max_dim.to_f32()) { fail too_much("emoji exceeds maximum raster dimension (${max_dim})") }
+            let left = std.f32.floor(b.x0).to_i64()
+            let top = std.f32.ceil(b.y1).to_i64()
+            let w = std.f32.ceil(b.x1).to_i64() - left
+            let h = top - std.f32.floor(b.y0).to_i64()
+            if w <= 0 || h <= 0 { return Painted { mask: .None, whole } }
+            c = Canvas { left, top, w, h, layers: [Vec.filled((w * h).to_u64(), 0u32)] }
+            clips.push(Clip { x0: 0, y0: 0, x1: w, y1: h })
+            continue
+        }
+        if op.kind == CLIP_OUT { if clips.len() > 1 { let _ = try clips.pop() }; continue }
+        if op.kind == CLIP_BOX {
+            let b = box_of(place, op.v)
+            let next = Clip { x0: std.f32.floor(b.x0).to_i64() - c.left, y0: c.top - std.f32.ceil(b.y1).to_i64(), x1: std.f32.ceil(b.x1).to_i64() - c.left, y1: c.top - std.f32.floor(b.y0).to_i64() }
+            let inner = next.within(clips[clips.len() - 1])
+            clips.push(move inner)
+        } else if op.kind == CLIP_GLYPH {
+            let next = Clip { x0: 0, y0: 0, x1: 0, y1: 0 }
+            if !clips[clips.len() - 1].is_empty() && outline(font, pen, op.id, 1.0) is .Some(steps) && !steps.is_empty() {
+                let m = rasterize(moved(steps.view_of(), place).view_of())
+                let x0 = m.left.to_i64() - c.left
+                let y0 = c.top - m.top.to_i64()
+                if m.w > 0 && m.h > 0 { next = Clip { x0, y0, x1: x0 + m.w.to_i64(), y1: y0 + m.h.to_i64(), cover: std.mem.take(mut m.alpha) } }
+            }
+            let inner = next.within(clips[clips.len() - 1])
+            clips.push(move inner)
+        } else if op.kind == SOLID { c.fill(clips[clips.len() - 1], premultiplied(unpack(op.id))) }
+        else if op.kind == LINEAR || op.kind == RADIAL {
+            let from = i
+            while i < ops.len() && ops[i].kind == STOP { i += 1 }
+            if i > from && !clips[clips.len() - 1].is_empty() && place.back() is .Some(back) {
+                c.shade(clips[clips.len() - 1], op, ramp(ops.view_of()[from..i]), back)
+            }
+        } else if op.kind == GROUP_IN { c.layers.push(Vec.filled((c.w * c.h).to_u64(), 0u32)) }
+        else if op.kind == GROUP_OUT {
+            if c.layers.len() > 1 && (try c.layers.pop()) is .Ok(above) {
+                let last = c.layers.len() - 1
+                whole = lay_group(mut c.layers[last], above.view_of(), op.id) && whole
+            }
+        } else { whole = false }
+    }
+    Painted { mask: if c.layers.is_empty() { .None } else { c.trimmed() }, whole }
+}
+
+/// `[x0, y0, x1, y1]` where `m` puts it.
+fn box_of(m: Matrix, v: [f32; 6]) -> Box {
+    bounds([Step.Move(m.at(v[0], v[1])), .Line(m.at(v[2], v[1])), .Line(m.at(v[2], v[3])), .Line(m.at(v[0], v[3]))])
+}
+
+/// The part of the picture that isn't empty.
+fn Canvas.trimmed(c: Canvas) -> Option<Mask> {
+    let px = c.layers[0].view_of()
+    let ink = Bounds {}
+    for y in 0..c.h {
+        for x in 0..c.w { if px[(y * c.w + x).to_u64()] >> 24 != 0 { ink.add(x, y, x + 1, y + 1) } }
+    }
+    let .Some(b) = ink.box else { return .None }
+    let size = ((b[2] - b[0]) * (b[3] - b[1])).to_u64()
+    let alpha: Vec<u8> = Vec.with_capacity<u8>(size)
+    let color: Vec<u8> = Vec.with_capacity<u8>(size * 3)
+    for y in b[1]..b[3] {
+        for x in b[0]..b[2] {
+            let p = px[(y * c.w + x).to_u64()]
+            let a = p >> 24
+            alpha.push(a.to_u8())
+            for shift in [0u32, 8, 16] { color.push(if a == 0 { 0 } else { std.num.min((((p >> shift) & 255) * 255 + a / 2) / a, 255).to_u8() }) }
+        }
+    }
+    .Some(Mask { left: (c.left + b[0]).to_i32(), top: (c.top - b[1]).to_i32(), w: (b[2] - b[0]).to_u32(), h: (b[3] - b[1]).to_u32(), alpha, color })
+}
+
+// Painted pictures are kept from one text to the next: a caption is drawn again for every frame of a
+// film, and painting an emoji takes far longer than a letter.
+
+/// Memory for the pictures an engine keeps (32 MiB): about 60 of 300 pixels, or 2,000 of 50.
+const MAX_KEPT_PICTURES: u64 = 33554432
+
+fn picture_bytes(m: Option<Mask>) -> u64 { 64 + (if m is .Some(p) { p.alpha.len() + p.color.len() } else { 0 }) }
+
+/// Pictures by glyph and size, and when each was last wanted.
+struct Pictures { kept: Map<u64, Option<Mask>>, used: Map<u64, u64>, bytes: u64 = 0, clock: u64 = 0, limit: u64 = MAX_KEPT_PICTURES, painted: u64 = 0 }
+fn Pictures.new() -> Pictures { Pictures { kept: Map.new<u64, Option<Mask>>(), used: Map.new<u64, u64>() } }
+fn Pictures.clear(mut p: Pictures) { p = Pictures.new() }
+fn Pictures.touch(mut p: Pictures, key: u64) { p.clock += 1; p.used.insert(key, p.clock) }
+
+/// Keeps a picture, in place of those that weren't wanted for the longest time.
+fn Pictures.keep(mut p: Pictures, key: u64, move mask: Option<Mask>) {
+    let size = picture_bytes(mask)
+    if size > p.limit { return }
+    while p.bytes + size > p.limit {
+        let oldest: u64 = 0
+        let when = std.u64.MAX
+        for k in p.used.keys_view() { let at = p.used.lookup(k) ?? 0; if at < when { when = at; oldest = k } }
+        let _ = p.used.remove(oldest)
+        if p.kept.remove(oldest) is .Some(gone) { p.bytes -= picture_bytes(gone) } else { break }
+    }
+    p.bytes += size
+    p.touch(key)
+    p.kept.insert(key, move mask)
+}
+
+/// The picture of a glyph of the emoji font at a size, or `.None` when it draws nothing.
+fn TextEngine.picture(mut e: TextEngine, instance: u64, glyph: u32, size: f32, max_dim: u32) -> Option<Mask> needs { TextFfi } fails { TextError } {
+    let key = (glyph.to_u64() << 32) | size.to_bits().to_u64()
+    if e.pictures.kept.contains(key) {
+        e.pictures.touch(key)
+        return e.pictures.kept.get_cloned(key) ?? .None
+    }
+    let handle = e.fonts.instances[instance].handle
+    let upem = e.fonts.list[e.fonts.instances[instance].font].upem
+    let done = paint(handle, e.fonts.pen, e.fonts.painter, glyph, size / upem, max_dim)?
+    e.pictures.painted += 1
+    e.pictures.keep(key, done.mask.clone())
+    done.mask
+}
+
+test "a pixel's parts are rounded as each on its own" {
+    for a in 0u32..256 { for by in 0u32..256 {
+        let one = share(a.to_u8(), by.to_u8()).to_u32()
+        assert part_of(a | a << 8 | a << 16 | a << 24, by) == one | one << 8 | one << 16 | one << 24
+    } }
+    assert over(pack([10, 20, 30, 128]), pack([255, 255, 255, 255])) == pack([137, 147, 157, 255])
+}
