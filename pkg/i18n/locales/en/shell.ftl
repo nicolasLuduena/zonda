@@ -221,6 +221,7 @@ platform-preset-apply-tooltip = Make it { $name } ({ $width } × { $height })
 brand-kit-apply-failed = Could not apply Brand Kit: { $reason }
 platform-preset-apply-failed = Could not change the size: { $reason }
 plugins-fetch-failed = Could not load plugins: { $reason }
+file-watch-limited = The system lets Zonda watch no more folders. Changed media still show up by themselves. After you change plugins or skills, reload them by hand.
 
 # Time Travel Snapshot Drawer & Command Palette integration (U5d)
 cmd-category-history = Versions
