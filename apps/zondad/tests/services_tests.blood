@@ -1,0 +1,329 @@
+// Connecting services, with the provider of `jobs_https_tests.blood` in the place of theirs.
+namespace zondad
+
+const SERVICE_KEY: str = "fake-service-key-FAKE7777"
+const OLD_KEY: str = "fake-older-key-FAKE8888"
+
+/// The bundled services, whose keys are tried at `p`, which answers `status`.
+fn services_at(p: Provider, status: str) -> Vec<zonda.tools.ServiceRecipe> {
+    let out: Vec<zonda.tools.ServiceRecipe> = []
+    for r in zonda.tools.bundled_service_recipes() {
+        let one = r.clone()
+        if one.verify is .Some(probe) { let near = probe.clone(); near.url = "${p.base}/status/${status}"; near.timeout_ms = 1_500; one.verify = .Some(near) }
+        out.push(one)
+    }
+    out
+}
+
+fn ask_services(method: http.Method, path: str, body: str, dir: str, recipes: Vec<zonda.tools.ServiceRecipe>) -> ServicesAnswer needs { std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
+    let lock = std.sync.Shared.new_mutex<u8>(0u8)
+    defer { std.sync.Shared.release_mutex<u8>(move lock) }
+    let facts = Facts { pid: 1, stopping: false, default_config_dir: .Some(dir.clone()), config_dir: dir.clone() }
+    if method is .Get && path == "/v1/services" { return ServicesAnswer { reply: answer_service_list(secret_req(method, path, "", body), facts, recipes) } }
+    answer_services(secret_req(method, path, "", body), facts, recipes, zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests(), lock)
+}
+
+fn connect_body(id: str, key: str) -> str { "{\"service_id\":\"${id}\",\"api_key\":\"${key}\"}" }
+
+fn status_of(reply: Reply, id: str) -> ServiceStatus fails { Failure, std.json.Bad } {
+    for s in std.json.decode<ServicesResponse>(reply.body)?.services { if s.id == id { return s.clone() } }
+    fail Failure { message: "no ${id} in ${reply.body}" }
+}
+
+/// Every file in `dir` but the secret store, as one text.
+fn other_files(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let all = ""
+    for entry in std.sys.Fs.list(dir)? { if entry.name != "secrets.json" { all.push("${entry.name}\n${std.sys.Fs.read_text(std.path.join(dir, entry.name))?}\n") } }
+    all
+}
+
+test "a service is connected once it takes the key, its tools are there at once, and gone at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, zonda.https_client.HttpsFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_services_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let (child, p) = start_provider(td.path(), JOB_SECRET)?
+        defer { std.sys.IoChild.abort(move child) }
+        let dir = std.path.join(td.path(), "own/zonda")
+        let good = services_at(p, "200")
+        let project = job_project(td.path(), "project")?
+        let strict = zonda.tools.HttpEndpointPolicy.strict()
+        let cache = std.sync.Shared.new_mutex<PluginCache>(PluginCache.new(false))
+        defer { std.sync.Shared.release_mutex<PluginCache>(move cache) }
+
+        let first = ask_services(.Get, "/v1/services", "", dir, good)
+        assert first.reply.status == 200 && !first.changed_tools && !first.changed_secrets
+        let before = status_of(first.reply, "openai")?
+        assert before.status == "not_connected" && !before.has_key && before.needs_key && before.key_url == .Some("https://platform.openai.com/api-keys") && before.capabilities == ["images", "voiceover"]
+        assert (try get_or_load_plugins(cache, dir, .Some(project.clone()))) is .Ok(r) && !r.media_tools().any(|t| t.tool.id.starts_with("zonda.service."))
+        assert (try resolve_audio_synth_tool(.None, dir, project, strict)) is .Err(_)
+
+        // What stands around a pasted key is no part of it.
+        let connected = ask_services(.Post, "/v1/services/connect", connect_body("openai", "  ${SERVICE_KEY}\\n"), dir, good)
+        assert connected.reply.status == 200 && connected.changed_tools && connected.changed_secrets
+        let said = std.json.decode<ConnectServiceResponse>(connected.reply.body)?
+        assert said.connected && said.reason is .None && status_of(connected.reply, "openai")?.status == "connected" && status_of(connected.reply, "openai")?.has_key
+        assert std.sys.Fs.read_text(p.log)?.contains("Bearer ${SERVICE_KEY}\"")
+        assert mode_of(std.path.join(dir, SERVICES_FILE_NAME))? == 0o600u32 && mode_of(std.path.join(dir, "secrets.json"))? == 0o600u32
+        assert !connected.reply.body.contains(SERVICE_KEY) && !other_files(dir)?.contains("fake-")
+
+        forget_all_plugins(cache)
+        let tools = (get_or_load_plugins(cache, dir, .Some(project.clone())) ?? fail Failure { message: "no plugins" }).media_tools()
+        assert tools.any(|t| t.tool.id == "zonda.service.openai.images") && tools.any(|t| t.tool.id == "zonda.service.openai.voiceover")
+        assert (try resolve_audio_synth_tool(.None, dir, project, strict)) is .Ok(t) && t.id == "zonda.service.openai.voiceover"
+        assert (try image_tool(.None, installed_media_tools(dir, project, strict))) is .Ok(t) && t.id == "zonda.service.openai.images"
+
+        let second = ask_services(.Post, "/v1/services/connect", connect_body("elevenlabs", OLD_KEY), dir, good)
+        assert status_of(second.reply, "elevenlabs")?.status == "connected" && status_of(second.reply, "openai")?.status == "connected"
+        assert find_media_tool("zonda.service.elevenlabs.voiceover", dir, project, strict) is .Some(_)
+
+        // The key stays unless it is to go too, and is enough to connect again.
+        let kept = ask_services(.Post, "/v1/services/disconnect", "{\"service_id\":\"openai\"}", dir, good)
+        assert kept.changed_tools && !kept.changed_secrets && status_of(kept.reply, "openai")?.status == "not_connected" && status_of(kept.reply, "openai")?.has_key
+        forget_all_plugins(cache)
+        assert (try get_or_load_plugins(cache, dir, .Some(project.clone()))) is .Ok(r) && !r.media_tools().any(|t| t.tool.id.starts_with("zonda.service.openai"))
+        assert find_media_tool("zonda.service.openai.images", dir, project, strict) is .None
+        let again = ask_services(.Post, "/v1/services/connect", "{\"service_id\":\"openai\"}", dir, good)
+        assert again.changed_tools && !again.changed_secrets && status_of(again.reply, "openai")?.status == "connected"
+        let gone = ask_services(.Post, "/v1/services/disconnect", "{\"service_id\":\"openai\",\"remove_secret\":true}", dir, good)
+        assert gone.changed_secrets && !status_of(gone.reply, "openai")?.has_key
+        assert !std.sys.Fs.read_text(std.path.join(dir, "secrets.json"))?.contains(SERVICE_KEY)
+        assert std.json.decode<ConnectServiceResponse>(ask_services(.Post, "/v1/services/connect", "{\"service_id\":\"openai\"}", dir, good).reply.body)?.reason == .Some("missing_key")
+
+        // Somebody took the key away in another place.
+        let store = zonda.secrets.UserSecretStore.load_from_config_dir(dir)?
+        assert store.delete_secret("elevenlabs_api_key")?
+        let _ = store.save_atomic(dir)?
+        let broken = status_of(ask_services(.Get, "/v1/services", "", dir, good).reply, "elevenlabs")?
+        assert broken.status == "error" && broken.reason == .Some("missing_key")
+    }
+}
+
+test "a key that a service refuses changes nothing, and nobody hears it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, zonda.https_client.HttpsFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_services_bad_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let (child, p) = start_provider(td.path(), JOB_SECRET)?
+        defer { std.sys.IoChild.abort(move child) }
+        let dir = std.path.join(td.path(), "own")
+        assert ask_services(.Post, "/v1/services/connect", connect_body("openai", OLD_KEY), dir, services_at(p, "200")).changed_secrets
+        let before = (std.sys.Fs.read_text(std.path.join(dir, "secrets.json"))?, std.sys.Fs.read_text(std.path.join(dir, SERVICES_FILE_NAME))?)
+        for (status, reason) in [
+            ("401", "invalid_key"), ("403", "invalid_key"), ("402", "quota_or_rate_limited"), ("429", "quota_or_rate_limited"),
+            ("500", "unreachable"), ("302", "unreachable"), ("204", "unreachable"), ("../hang", "unreachable"),
+        ] {
+            for id in ["openai", "elevenlabs"] {
+                let recipes = services_at(p, status)
+                if status == "../hang" { for r in mut recipes { if r.verify is .Some(probe) { let slow = probe.clone(); slow.url = "${p.base}/hang"; slow.timeout_ms = 200; r.verify = .Some(slow) } } }
+                let refused = ask_services(.Post, "/v1/services/connect", connect_body(id, SERVICE_KEY), dir, recipes)
+                let said = std.json.decode<ConnectServiceResponse>(refused.reply.body)?
+                assert refused.reply.status == 200 && !said.connected && said.reason == .Some(reason.clone()) && !refused.changed_tools && !refused.changed_secrets
+                assert !refused.reply.body.contains("fake-") && !refused.reply.body.contains("no: ")
+            }
+        }
+        // It takes the key, but says more than the probe reads.
+        for id in ["openai", "elevenlabs"] {
+            let recipes = services_at(p, "200")
+            for r in mut recipes { if r.verify is .Some(probe) { let short = probe.clone(); short.max_response_bytes = 8; r.verify = .Some(short) } }
+            let refused = ask_services(.Post, "/v1/services/connect", connect_body(id, SERVICE_KEY), dir, recipes)
+            let said = std.json.decode<ConnectServiceResponse>(refused.reply.body)?
+            assert refused.reply.status == 200 && !said.connected && said.reason == .Some("unreachable") && !refused.changed_tools && !refused.changed_secrets
+            assert !refused.reply.body.contains("fake-") && !other_files(dir)?.contains("fake-") && !std.sys.Fs.read_text(std.path.join(dir, "secrets.json"))?.contains(SERVICE_KEY)
+        }
+        // Nobody is there at all, and an address that is not a service's.
+        for url in ["http://127.0.0.1:1/v1", "https://10.0.0.1/v1", "https://169.254.169.254/v1"] {
+            let recipes = services_at(p, "200")
+            for r in mut recipes { if r.verify is .Some(probe) { let far = probe.clone(); far.url = url.clone(); r.verify = .Some(far) } }
+            assert std.json.decode<ConnectServiceResponse>(ask_services(.Post, "/v1/services/connect", connect_body("openai", SERVICE_KEY), dir, recipes).reply.body)?.reason == .Some("unreachable")
+        }
+        // A key that can't be written into a header is no key.
+        assert std.json.decode<ConnectServiceResponse>(ask_services(.Post, "/v1/services/connect", connect_body("openai", "a\\r\\nX-Own: b"), dir, services_at(p, "200")).reply.body)?.reason == .Some("invalid_key")
+        assert before == (std.sys.Fs.read_text(std.path.join(dir, "secrets.json"))?, std.sys.Fs.read_text(std.path.join(dir, SERVICES_FILE_NAME))?)
+        // Nobody followed the redirect.
+        assert !std.sys.Fs.read_text(p.log)?.contains("/raw")
+    }
+}
+
+fn has_line_with(path: str, words: str) -> bool needs { std.sys.Fs } {
+    let read: Option<str> = try std.sys.Fs.read_text(path)
+    read is .Some(text) && text.contains(words)
+}
+
+struct ListedMeanwhile { list: Reply, is_asked: bool, is_still_asked: bool }
+
+/// Asks for the list as the general worker does, once `p` has been asked about a key and before it answers.
+fn list_meanwhile(p: Provider, dir: str, recipes: Vec<zonda.tools.ServiceRecipe>) -> ListedMeanwhile needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, zonda.https_client.HttpsFfi } {
+    let install_lock = std.sync.Channel.new<()>(1)
+    defer { std.sync.Channel.release(move install_lock) }
+    let lock = std.sync.Shared.new_mutex<u8>(0u8)
+    defer { std.sync.Shared.release_mutex<u8>(move lock) }
+    let cache = std.sync.Shared.new_mutex<PluginCache>(PluginCache.new(false))
+    defer { std.sync.Shared.release_mutex<PluginCache>(move cache) }
+    let ended = std.sync.Channel.new<bool>(1)
+    defer { std.sync.Channel.release(move ended) }
+    scope {
+        let slow = fork { let _ = ended.send(ask_services(.Post, "/v1/services/connect", connect_body("openai", SERVICE_KEY), dir, recipes).changed_tools) }
+        let until = std.sys.Clock.now() + 4_000_000_000
+        let is_asked = false
+        while !is_asked && std.sys.Clock.now() < until { is_asked = has_line_with(p.log, "/hang") }
+        // As the general worker answers it.
+        let facts = Facts { pid: 1, stopping: false, default_config_dir: .Some(dir.clone()), config_dir: dir.clone() }
+        let list = answer_with_cache("services", secret_req(.Get, "/v1/services", "", ""), facts, install_lock, lock, cache)
+        let is_still_asked = ended.try_recv() is .Err(_)
+        std.tasks.Task.join_ok(move slow)
+        ListedMeanwhile { list, is_asked, is_still_asked }
+    }
+}
+
+test "the services are listed while one of them still thinks about a key" {
+    provide { Machine, std.tasks.PoolTasks, zonda.https_client.HttpsFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_services_slow_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let (child, p) = start_provider(td.path(), JOB_SECRET)?
+        defer { std.sys.IoChild.abort(move child) }
+        let dir = std.path.join(td.path(), "own")
+        let recipes = services_at(p, "200")
+        for r in mut recipes { if r.verify is .Some(probe) { let slow = probe.clone(); slow.url = "${p.base}/hang"; slow.timeout_ms = 5_000; r.verify = .Some(slow) } }
+        let got = list_meanwhile(p, dir, recipes)
+        assert got.is_asked && got.is_still_asked && status_of(got.list, "openai")?.status == "not_connected"
+    }
+}
+
+test "a request that is wrong is refused without quoting it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, zonda.https_client.HttpsFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_services_ask_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = std.path.join(td.path(), "own")
+        let recipes = zonda.tools.bundled_service_recipes()
+        for (path, body) in [
+            ("connect", "{\"service_id\":\"fake-x\",\"api_key\":\"fake-y\"}"), ("connect", "{\"api_key\":\"fake-y\"}"), ("connect", "{\"service_id\":\"openai\",\"fake-z\":1}"),
+            ("connect", "{\"service_id\":\"openai\",\"api_key\":[\"fake-y\"]}"), ("connect", "{\"service_id\":\"openai\",\"api_key\":\"fake-y\",\"api_key\":\"fake-y\"}"), ("connect", "fake-"),
+            ("connect", "{\"service_id\":\"openai\",\"remove_secret\":true}"), ("disconnect", "{\"service_id\":\"openai\",\"api_key\":\"fake-y\"}"), ("disconnect", "{\"service_id\":\"openai\",\"remove_secret\":\"fake-y\"}"),
+        ] {
+            let refused = ask_services(.Post, "/v1/services/${path}", body, dir, recipes)
+            assert refused.reply.status == 400 && !refused.reply.body.contains("fake-") && !refused.changed_tools && !refused.changed_secrets
+        }
+        assert ask_services(.Get, "/v1/services/connect", "", dir, recipes).reply.status == 405
+        assert !std.sys.Fs.exists(dir)?
+
+        // The state of the services never lies in a project.
+        let project = job_project(td.path(), "project")?
+        let inside = ask_services(.Post, "/v1/services/connect", connect_body("openai", SERVICE_KEY), std.path.join(project, "config"), recipes)
+        assert inside.reply.status == 400 && !std.sys.Fs.exists(std.path.join(project, "config"))?
+    }
+}
+
+test "a file of services that is a link, open to others or broken is refused, and connects nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, zonda.https_client.HttpsFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_services_file_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = std.path.join(td.path(), "own")
+        std.sys.Fs.create_dir_mode(dir, 0o700u32)?
+        let file = std.path.join(dir, SERVICES_FILE_NAME)
+        let recipes = zonda.tools.bundled_service_recipes()
+        let good = "{\"schema_version\":1,\"active\":[\"elevenlabs\",\"later\"]}"
+        for (text, mode, is_good) in [
+            (good.clone(), 0o600u32, true), (good.clone(), 0o644u32, false), ("{\"schema_version\":2,\"active\":[]}", 0o600u32, false), ("{\"schema_version\":1,\"active\":[],\"key\":\"x\"}", 0o600u32, false), ("{", 0o600u32, false),
+        ] {
+            put_text(file, text)?
+            set_mode(file, mode)?
+            assert (ask_services(.Get, "/v1/services", "", dir, recipes).reply.status == 200) == is_good
+            assert active_service_tools(dir).len() == (if is_good { 1u64 } else { 0 })
+            if !is_good { assert ask_services(.Post, "/v1/services/disconnect", "{\"service_id\":\"elevenlabs\"}", dir, recipes).reply.status >= 400 && std.sys.Fs.read_text(file)? == text }
+        }
+        // One of a later version stays when another is changed.
+        put_text(file, good)?
+        set_mode(file, 0o600u32)?
+        assert ask_services(.Post, "/v1/services/disconnect", "{\"service_id\":\"elevenlabs\"}", dir, recipes).reply.status == 200
+        assert load_active_services(dir)?.active == ["later"]
+
+        let elsewhere = std.path.join(td.path(), "elsewhere")
+        put_text(elsewhere, good)?
+        set_mode(elsewhere, 0o600u32)?
+        std.sys.Fs.remove(file)?
+        std.sys.Fs.symlink(elsewhere, file)?
+        assert active_service_tools(dir).is_empty() && ask_services(.Get, "/v1/services", "", dir, recipes).reply.status >= 400
+        assert ask_services(.Post, "/v1/services/disconnect", "{\"service_id\":\"elevenlabs\"}", dir, recipes).reply.status >= 400
+        assert std.sys.Fs.read_text(elsewhere)? == good
+    }
+}
+
+test "Local Whisper needs its program and a model, which is then used without being asked for" {
+    provide { std.sys.Host, std.tasks.PoolTasks, zonda.https_client.HttpsFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_services_local_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = std.path.join(td.path(), "own")
+        std.sys.Fs.create_dir_mode(dir, 0o700u32)?
+        let recipes = zonda.tools.bundled_service_recipes()
+        for r in mut recipes { if r.local is .Some(local) { let none = local.clone(); none.binary = "zonda-no-such-program"; r.local = .Some(none) } }
+        let body = "{\"service_id\":\"local_whisper\"}"
+        let none = ask_services(.Post, "/v1/services/connect", body, dir, recipes)
+        assert std.json.decode<ConnectServiceResponse>(none.reply.body)?.reason == .Some("missing_binary") && !none.changed_tools
+        // Any program that is there stands in for it.
+        for r in mut recipes { if r.local is .Some(local) { let sh = local.clone(); sh.binary = "sh"; r.local = .Some(sh) } }
+        assert std.json.decode<ConnectServiceResponse>(ask_services(.Post, "/v1/services/connect", body, dir, recipes).reply.body)?.reason == .Some("missing_model")
+        let models = std.path.join(dir, MODELS_DIR_NAME)
+        std.sys.Fs.make_dir_all(models)?
+        for name in ["readme.bin", "ggml-empty.bin.part"] { put_text(std.path.join(models, name), "x")? }
+        put_text(std.path.join(models, "ggml-a.bin"), "")?
+        assert status_of(ask_services(.Get, "/v1/services", "", dir, recipes).reply, "local_whisper")?.reason == .Some("missing_model")
+        put_text(std.path.join(models, "ggml-base.bin"), "model")?
+        let project = job_project(td.path(), "project")?
+        let id = zonda.tools.BUILTIN_WHISPER_TOOL_ID
+        assert find_transcript_tool(id, dir, project) is .Some(t) && t.default_model_path is .None
+        let ready = ask_services(.Post, "/v1/services/connect", body, dir, recipes)
+        assert ready.changed_tools && !ready.changed_secrets && status_of(ready.reply, "local_whisper")?.status == "connected"
+        assert find_transcript_tool(id, dir, project) is .Some(t) && t.default_model_path is .Some(m) && m.ends_with("/models/ggml-base.bin")
+        assert find_media_tool(id, dir, project, zonda.tools.HttpEndpointPolicy.strict()) is .Some(t) && t.default_model_path is .Some(_)
+        assert ask_services(.Post, "/v1/services/disconnect", body, dir, recipes).changed_tools
+        assert find_transcript_tool(id, dir, project) is .Some(t) && t.default_model_path is .None
+    }
+}
+
+test "the user's own tool with the id of a service's wins over it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, zonda.https_client.HttpsFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_services_own_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = std.path.join(td.path(), "own")
+        std.sys.Fs.make_dir_all(std.path.join(dir, "plugins"))?
+        ActiveServices { schema_version: SERVICES_SCHEMA_VERSION, active: ["elevenlabs"] }.save(dir)?
+        let given = active_service_tools(dir)
+        assert given.len() == 1
+        let own = given[0].tool.clone()
+        own.name = "My own"
+        put_text(std.path.join(dir, "plugins/mine.json"), own.to_json_str())?
+        let project = job_project(td.path(), "project")?
+        let policy = zonda.tools.HttpEndpointPolicy.strict()
+        assert find_media_tool(own.id, dir, project, policy) is .Some(t) && t.name == "My own"
+        assert discover_plugins_registry(dir, .Some(project), false)?.media_tools().any(|t| t.tool.id == own.id && t.tool.name == "My own")
+    }
+}
+
+test "the bundled services ask for what their providers describe, and choose a voice when nobody does" {
+    provide { std.sys.Host } {
+        let store = zonda.secrets.UserSecretStore.new()
+        let _ = store.set_secret("elevenlabs_api_key", SERVICE_KEY)?
+        let _ = store.set_secret("openai_api_key", SERVICE_KEY)?
+        let seen: Vec<str> = []
+        for r in zonda.tools.bundled_service_recipes() {
+            for tool in r.tools {
+                let .Some(.HttpAsync(cfg)) = tool.backend else { continue }
+                for voice in ["", "own-voice"] {
+                    let params = text_params([("text", "Hello"), ("prompt", "A cat"), ("voice_id", voice.clone())])
+                    params.insert("speed", std.json.Value.Number { value: std.json.Number { text: "1.0" } })
+                    let spec = MediaJobSpec { project_dir: "/p", config_dir: "/c", tool: tool.clone(), params }
+                    let secrets: Vec<str> = []
+                    let asked = submit_request(spec, cfg, store, "", mut secrets, zonda.https_client.TlsConfig.system()) ?? fail Failure { message: "no request for ${tool.id}" }
+                    assert asked.headers.any(|h| h.value.contains(SERVICE_KEY)) && secrets.contains(SERVICE_KEY)
+                    let body = std.text.from_utf8(asked.body ?? [])?
+                    assert !body.contains(SERVICE_KEY) && !asked.url.contains("{")
+                    seen.push("${asked.url} ${body}")
+                }
+            }
+        }
+        assert seen.len() == 6
+        assert seen[0].starts_with("https://api.elevenlabs.io/v1/text-to-speech/WQP7cQUF5aAS6Axh5yaa?output_format=mp3_44100_128 ") && seen[1].contains("/text-to-speech/own-voice?")
+        assert seen[0].contains("\"text\":\"Hello\"") && seen[0].contains("\"speed\":1")
+        assert seen[2].starts_with("https://api.openai.com/v1/images/generations ") && seen[2].contains("A cat")
+        assert seen[4].contains("\"voice\":\"marin\"") && seen[5].contains("\"voice\":\"own-voice\"") && seen[4].contains("\"input\":\"Hello\"")
+    }
+}

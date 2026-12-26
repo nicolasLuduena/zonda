@@ -26,6 +26,8 @@ fn run(mut f: Front, signals: std.sys.SignalWatcher, folder: str, me: Discovery,
     defer { std.sync.Channel.release(move agent_update_jobs) }
     let agent_sign_in_jobs = std.sync.Channel.new<Job>(0)
     defer { std.sync.Channel.release(move agent_sign_in_jobs) }
+    let service_jobs = std.sync.Channel.new<Job>(0)
+    defer { std.sync.Channel.release(move service_jobs) }
     let agent_cells = std.Vec.zeroed_atomic_u64(AGENT_CELLS)
     let secret_jobs = std.sync.Channel.new<SecretRefreshJob>(0)
     defer { std.sync.Channel.release(move secret_jobs) }
@@ -95,13 +97,16 @@ fn run(mut f: Front, signals: std.sys.SignalWatcher, folder: str, me: Discovery,
                 }
             })
         }
-        for n in 0..3u64 {
+        for n in 0..4u64 {
             workers.push_linear(fork {
                 let pc = plugin_cache.share()
                 defer { std.sync.Shared.release_mutex<PluginCache>(move pc) }
+                let lk = secrets_lock.share()
+                defer { std.sync.Shared.release_mutex<u8>(move lk) }
                 match n {
                     0 => work_secrets(secret_jobs, done, waker),
                     1 => follow_media(live_media, done, waker),
+                    2 => work_services(service_jobs, done, lk, pc, waker),
                     _ => follow_plugins(live_plugins, done, waker, pc, config_dir),
                 }
             })
@@ -124,7 +129,7 @@ fn run(mut f: Front, signals: std.sys.SignalWatcher, folder: str, me: Discovery,
             workers.push_linear(fork { work_media_jobs(media_queue, done, commit_lock, cancels, own.clone(), waker) })
         }
         workers.push_linear(fork { work_exports(export_jobs, done, waker, export_cancel) })
-        f.turn(signals, folder, me, jobs, agent_status_jobs, agent_install_jobs, agent_update_jobs, agent_sign_in_jobs, agent_cells, secret_jobs, edit_jobs, transcript_jobs, transcript_stop, tool_jobs, media_queue, cancels, export_jobs, export_cancel, chat_jobs, live_media, live_plugins, done)
+        f.turn(signals, folder, me, jobs, agent_status_jobs, agent_install_jobs, agent_update_jobs, agent_sign_in_jobs, service_jobs, agent_cells, secret_jobs, edit_jobs, transcript_jobs, transcript_stop, tool_jobs, media_queue, cancels, export_jobs, export_cancel, chat_jobs, live_media, live_plugins, done)
         // A worker may be asking us for something, and nobody answers any more.
         f.hang_up_all()
         // An agent that is only starting cannot be told to stop. The system ends it with us.
@@ -145,6 +150,7 @@ fn run(mut f: Front, signals: std.sys.SignalWatcher, folder: str, me: Discovery,
         std.sync.Channel.close(agent_install_jobs)
         std.sync.Channel.close(agent_update_jobs)
         std.sync.Channel.close(agent_sign_in_jobs)
+        std.sync.Channel.close(service_jobs)
         std.sync.Channel.close(secret_jobs)
         std.sync.Channel.close(media_queue)
         for w in move workers { std.tasks.Task.join_ok(move w) }
@@ -210,6 +216,32 @@ fn work(
     }
 }
 
+/// Connects and disconnects services. A slow one keeps nobody else waiting, and only one is changed at a time.
+fn work_services(
+    jobs: std.sync.Channel<Job>,
+    done: std.sync.Channel<Done>,
+    secrets_lock: view std.sync.Shared<std.sync.Mutex<u8>>,
+    plugin_cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
+    waker: std.sys.Waker,
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
+    loop {
+        let job = jobs.recv() ?? return
+        let .Answer { who, request, facts, .. } = move job else { continue }
+        let cfg_dir = facts.chat_config_dir.clone()
+        let answered = answer_services(request, facts, zonda.tools.bundled_service_recipes(), endpoint_policy(), secrets_lock)
+        if answered.changed_tools {
+            // Before anybody hears of it and asks.
+            forget_all_plugins(plugin_cache)
+            let _ = done.send(Done.Tools_changed)
+        }
+        let eager_secrets: Vec<str> = if !answered.changed_secrets { [] } else {
+            match resolve_user_secrets_checked(cfg_dir) { .Loaded { secrets } => secrets, .TransientError { .. } => [] }
+        }
+        let _ = done.send(Done.Answered { who, reply: answered.reply, refreshes_secrets: answered.changed_secrets, eager_secrets })
+        waker.wake()
+    }
+}
+
 /// Dedicated unstarvable worker for `secrets.json` cache refreshes.
 fn work_secrets(
     secret_jobs: std.sync.Channel<SecretRefreshJob>,
@@ -234,6 +266,7 @@ fn Front.turn(
     agent_install_jobs: std.sync.Channel<Job>,
     agent_update_jobs: std.sync.Channel<Job>,
     agent_sign_in_jobs: std.sync.Channel<Job>,
+    service_jobs: std.sync.Channel<Job>,
     agent_cells: Vec<std.sync.Atomic<u64>>,
     secret_jobs: std.sync.Channel<SecretRefreshJob>,
     edit_jobs: std.sync.Channel<EditJob>,
@@ -284,6 +317,8 @@ fn Front.turn(
         mark_agent_cells(agent_cells, std.mem.take(mut f.sign_ins.marks))
         let given_sign_ins = std.mem.take(mut f.agent_sign_in_jobs)
         for job in move given_sign_ins { let _ = agent_sign_in_jobs.send(move job) }
+        let given_services = std.mem.take(mut f.service_jobs)
+        for job in move given_services { let _ = service_jobs.send(move job) }
         let given_secrets = std.mem.take(mut f.secret_jobs)
         for job in move given_secrets { let _ = secret_jobs.send(move job) }
         let given_media = std.mem.take(mut f.media.queue)

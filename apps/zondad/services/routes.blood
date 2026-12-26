@@ -1,0 +1,178 @@
+/// `/v1/services`: which services there are, and connecting and disconnecting them. No answer here holds a key,
+/// nor anything that a service said.
+namespace zondad
+
+fn services() -> Group { Group { name: "services", paths: ["/v1/services", "/v1/services/connect", "/v1/services/disconnect"] } }
+
+@derive(Eq, Show, std.Json)
+struct ServiceStatus {
+    id: str
+    name: str
+    capabilities: Vec<str>
+    /// `not_connected`, `connected` or `error`.
+    status: str
+    /// What stands in the way ([[ServiceTrouble]]), also before a local service is connected.
+    reason: Option<str>
+    needs_key: bool
+    has_key: bool
+    /// The page where people get a key.
+    key_url: Option<str>
+}
+
+@derive(Eq, Show, std.Json)
+struct ServicesResponse { services: Vec<ServiceStatus> }
+
+/// `reason` says why the service was not connected.
+@derive(Eq, Show, std.Json)
+struct ConnectServiceResponse { connected: bool, reason: Option<str>, services: Vec<ServiceStatus> }
+
+/// It never derives `Show`, because of `api_key`.
+struct ServiceRequest { service_id: str, api_key: Option<str>, remove_secret: bool, config_dir: Option<str> }
+
+/// The answer, and what else has to hear of it.
+struct ServicesAnswer { reply: Reply, changed_tools: bool = false, changed_secrets: bool = false }
+
+/// Which services there are. It asks none of them, so it takes no time.
+fn answer_service_list(request: Request, facts: Facts, recipes: Vec<zonda.tools.ServiceRecipe>) -> Reply needs { std.sys.Env, std.sys.Fs } {
+    if request.path != "/v1/services" || !(request.method is .Get) { return Reply.error(405, "method not allowed") }
+    let asked = try { only_parameter(request.query, "config_dir")? } catch { Failure { message } => return Reply.error(400, message) }
+    try {
+        let dir = zonda.secrets.resolve_secrets_config_dir(facts.default_config_dir, asked)?
+        Reply { status: 200, body: std.json.encode(ServicesResponse { services: service_list(recipes, dir)? }) }
+    } catch { e => Reply.error(e.http_status(), e.message()) }
+}
+
+/// Connects or disconnects one.
+fn answer_services(request: Request, facts: Facts, recipes: Vec<zonda.tools.ServiceRecipe>, policy: zonda.tools.HttpEndpointPolicy, secrets_lock: view std.sync.Shared<std.sync.Mutex<u8>>) -> ServicesAnswer needs { std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
+    let changes: ServicesAnswer = ServicesAnswer { reply: Reply.error(405, "method not allowed") }
+    let done = try {
+        match (request.path, request.method) {
+            ("/v1/services/connect", .Post) => connect_service(decode_service_request(request.body.view_of(), true)?, facts, recipes, policy, secrets_lock, mut changes)?,
+            ("/v1/services/disconnect", .Post) => disconnect_service(decode_service_request(request.body.view_of(), false)?, facts, recipes, secrets_lock, mut changes)?,
+            _ => {}
+        }
+    }
+    // What was changed before it failed is changed all the same.
+    if done is .Err(e) { changes.reply = Reply.error(e.http_status(), e.message()) }
+    changes
+}
+
+fn service_list(recipes: Vec<zonda.tools.ServiceRecipe>, config_dir: str) -> Vec<ServiceStatus> needs { std.sys.Env, std.sys.Fs } fails { zonda.secrets.SecretError } {
+    let active = load_active_services(config_dir)?.active
+    let store = zonda.secrets.UserSecretStore.load_from_config_dir(config_dir)?
+    let out: Vec<ServiceStatus> = []
+    for r in recipes {
+        let is_active = active.contains(r.id)
+        let has_key = r.key is .Some(key) && store.has_secret(key.secret)
+        let trouble: Option<ServiceTrouble> = match r.local {
+            .Some(local) => try_local_service(local, config_dir)
+            .None => if is_active && !has_key { .Some(.MissingKey) } else { .None }
+        }
+        out.push(ServiceStatus {
+            id: r.id.clone(), name: r.name.clone(), capabilities: r.capabilities.clone(),
+            status: if !is_active { "not_connected" } else if trouble is .Some(_) { "error" } else { "connected" },
+            reason: match trouble { .Some(t) => .Some(t.as_str()), .None => .None },
+            needs_key: r.key is .Some(_), has_key,
+            key_url: match r.key { .Some(key) => .Some(key.url.clone()), .None => .None },
+        })
+    }
+    out
+}
+
+fn recipe_named(recipes: Vec<zonda.tools.ServiceRecipe>, id: str) -> zonda.tools.ServiceRecipe fails { zonda.secrets.SecretError } {
+    for r in recipes { if r.id == id { return r.clone() } }
+    fail .InvalidRequest { reason: "there is no such service" }
+}
+
+/// Tries the key, and only if the service takes it keeps it and turns the service on. Without a key in the
+/// request, the one that is kept already is tried.
+fn connect_service(asked: ServiceRequest, facts: Facts, recipes: Vec<zonda.tools.ServiceRecipe>, policy: zonda.tools.HttpEndpointPolicy, secrets_lock: view std.sync.Shared<std.sync.Mutex<u8>>, mut changes: ServicesAnswer) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } fails { zonda.secrets.SecretError } {
+    let recipe = recipe_named(recipes, asked.service_id)?
+    let dir = zonda.secrets.resolve_secrets_config_dir(facts.default_config_dir, asked.config_dir)?
+    // Nobody waits for a service only to hear that the file can't be read.
+    let state = load_active_services(dir)?
+    let given = (asked.api_key ?? "").trim()
+    let trouble: Option<ServiceTrouble> = match (recipe.key, recipe.verify, recipe.local) {
+        (.Some(key), .Some(probe), _) => {
+            let store = zonda.secrets.UserSecretStore.load_from_config_dir(dir)?
+            if given == "" && !store.has_secret(key.secret) { .Some(.MissingKey) } else {
+                if given != "" {
+                    // Only this one, in memory.
+                    store = zonda.secrets.UserSecretStore.new()
+                    let _ = store.set_secret(key.secret, given)?
+                }
+                try_service_key(probe, store, policy)
+            }
+        }
+        (_, _, .Some(local)) => try_local_service(local, dir)
+        _ => fail .InvalidRequest { reason: "the service cannot be connected" }
+    }
+    if trouble is .None {
+        if given != "" && recipe.key is .Some(key) {
+            keep_secret(secrets_lock, dir, key.secret, .Some(given))?
+            changes.changed_secrets = true
+        }
+        state.set(recipe.id, true)
+        state.save(dir)?
+        changes.changed_tools = true
+    }
+    changes.reply = Reply { status: 200, body: std.json.encode(ConnectServiceResponse {
+        connected: trouble is .None, reason: match trouble { .Some(t) => .Some(t.as_str()), .None => .None }, services: service_list(recipes, dir)?,
+    }) }
+}
+
+fn disconnect_service(asked: ServiceRequest, facts: Facts, recipes: Vec<zonda.tools.ServiceRecipe>, secrets_lock: view std.sync.Shared<std.sync.Mutex<u8>>, mut changes: ServicesAnswer) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { zonda.secrets.SecretError } {
+    let recipe = recipe_named(recipes, asked.service_id)?
+    let dir = zonda.secrets.resolve_secrets_config_dir(facts.default_config_dir, asked.config_dir)?
+    let state = load_active_services(dir)?
+    if state.active.contains(recipe.id) {
+        state.set(recipe.id, false)
+        state.save(dir)?
+        changes.changed_tools = true
+    }
+    if asked.remove_secret && recipe.key is .Some(key) {
+        keep_secret(secrets_lock, dir, key.secret, .None)?
+        changes.changed_secrets = true
+    }
+    changes.reply = Reply { status: 200, body: std.json.encode(ServicesResponse { services: service_list(recipes, dir)? }) }
+}
+
+/// Keeps `value` under `key`, or forgets what is there when there is none, while nobody else changes the store.
+fn keep_secret(secrets_lock: view std.sync.Shared<std.sync.Mutex<u8>>, dir: str, key: str, value: Option<str>) needs { std.sys.Clock, std.sys.Fs } fails { zonda.secrets.SecretError } {
+    let done = std.sync.Shared.with_mutex<u8, Result<(), zonda.secrets.SecretError>>(secrets_lock, |mut _guard: u8| -> Result<(), zonda.secrets.SecretError> {
+        try {
+            let store = zonda.secrets.UserSecretStore.load_from_config_dir(dir)?
+            match value {
+                .Some(v) => { let _ = store.set_secret(key, v)? }
+                .None => if !store.delete_secret(key)? { return .Ok(()) }
+            }
+            let _ = store.save_atomic(dir)?
+        }
+    })
+    match done { .Ok(_) => {}, .Err(e) => fail e }
+}
+
+/// Reads a request strictly. What is wrong with it is told without quoting it.
+fn decode_service_request(body: [u8], connects: bool) -> ServiceRequest fails { zonda.secrets.SecretError } {
+    let r = req_json_reader(body)?
+    req_begin_object(mut r)?
+    let id: Option<str> = .None
+    let asked = ServiceRequest { service_id: "", api_key: .None, remove_secret: false, config_dir: .None }
+    let seen: Set<str> = Set.new()
+    let first = true
+    while req_next_key(mut r, first)? is .Some(field) {
+        first = false
+        if !seen.insert(field.clone()) { fail .MalformedJson { detail: "duplicate field in service request" } }
+        match field {
+            "service_id" => id = .Some(req_read_str(mut r)?),
+            "api_key" if connects => asked.api_key = req_read_opt_str(mut r)?,
+            "remove_secret" if !connects => asked.remove_secret = try { r.read_bool()? } catch { _ => fail .MalformedJson { detail: "invalid request JSON syntax or type" } },
+            "config_dir" => asked.config_dir = req_read_opt_str(mut r)?,
+            _ => fail .MalformedJson { detail: "unknown field in service request" },
+        }
+    }
+    req_expect_eof(mut r)?
+    let .Some(found) = id else { fail .MalformedJson { detail: "missing field `service_id`" } }
+    asked.service_id = found
+    asked
+}
