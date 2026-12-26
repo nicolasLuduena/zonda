@@ -1071,3 +1071,95 @@ test "e4_diff_replay_rejects_corrupt_history_for_all_12_ops" {
         assert cand.to_json_pretty()? == before
     }
 }
+
+// =========================================================================
+// Media records that follow their files (`refresh.blood`)
+// =========================================================================
+
+priv fn told_anew(media: zonda.doc.SmartMedia, digit: str, seconds: Option<i64>) -> zonda.doc.SmartMedia {
+    let next = media.clone()
+    next.sha256 = ""
+    for _ in 0..64u64 { next.sha256.push(digit) }
+    next.size_bytes += 7
+    if seconds is .Some(n) { next.duration = .Some(e4_ticks(n)) }
+    next
+}
+
+test "refreshed media follow their files without a step to undo, and history before and after still works" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_refresh_media")?
+        defer std.test.TempDir.close_quiet(move td)
+        let project = zonda.doc.Project.new("Refresh", "2026-12-15T10:00:00Z")?
+        let first = e4_video_media("clip", "/mnt/a/clip.mp4", .PathReference, 10)
+        project.media.insert("clip", first.clone())
+        let dir = e4_seed_project_dir(td.path(), "refresh", project)?
+        let store = ProjectStore.open(dir)?
+
+        // One step to undo, and one to do again.
+        let moved = e4_video_media("clip", "/mnt/b/clip.mp4", .PathReference, 10)
+        let sound = e4_audio_media("bgm", "assets/bgm.wav", .CopiedAsset, .Some(e4_ticks(12)))
+        let _ = store.commit(zonda.proto.Transaction.single("Relink", zonda.proto.Command.UpdateSmartMedia { media: moved.clone() })?, "2026-12-15T10:01:00Z")?
+        let _ = store.commit(zonda.proto.Transaction.single("Add", zonda.proto.Command.AddSmartMedia { media: sound.clone() })?, "2026-12-15T10:02:00Z")?
+        let _ = store.undo()?
+        assert store.undo_len() == 1 && store.redo_len() == 1
+
+        let now = told_anew(moved, "a", .Some(8))
+        let .Some(diff) = store.refresh_media([now.clone()])? else { assert false; return }
+        assert diff.base_revision == 3 && diff.revision == 4 && diff.kind == .Commit
+        assert diff.ops == [zonda.proto.DiffOp.SmartMediaUpdated { old_media: moved.clone(), new_media: now.clone() }]
+        assert store.undo_len() == 1 && store.redo_len() == 1
+
+        // It is on disk, and what says nothing new is no change.
+        let again = ProjectStore.open(dir)?
+        assert again.revision() == 4 && again.project().media.lookup("clip") == .Some(now.clone())
+        assert again.refresh_media([now.clone()])? is .None
+        assert again.revision() == 4
+
+        // The steps around it still go both ways.
+        let _ = again.redo()?
+        assert again.project().media.lookup("bgm") == .Some(sound)
+        let _ = again.undo()?
+        let _ = again.undo()?
+        assert again.project().media.lookup("clip") == .Some(first.clone())
+        // The file that `now` tells of isn't this one.
+        assert again.refresh_media([now])? is .None
+        let _ = again.redo()?
+        assert again.project().media.lookup("clip") == .Some(moved)
+    }
+}
+
+test "a restore of the whole document can be undone after media were refreshed" {
+    let project = zonda.doc.Project.new("Restore", "2026-12-15T10:00:00Z")?
+    let old = e4_video_media("clip", "/mnt/a/clip.mp4", .PathReference, 10)
+    project.media.insert("clip", old.clone())
+    let bus = CommandBus.new(project.clone())?
+    let other = project.clone()
+    other.title = "Another"
+    let _ = bus.commit(zonda.proto.Transaction.single("Restore", zonda.proto.Command.RestoreDocument { document: other, copy_docs: Map.new() })?, "2026-12-15T10:01:00Z")?
+    assert bus.refresh_media([told_anew(old, "b", .None)])? is .Some(_)
+    let _ = bus.undo()?
+    assert bus.project().title == "Restore"
+}
+
+test "a file that got shorter than its clips keeps the length they were cut against" {
+    let project = zonda.doc.Project.new("Shorter", "2026-12-15T10:00:00Z")?
+    let old = e4_video_media("clip", "/mnt/a/clip.mp4", .PathReference, 10)
+    let free = e4_video_media("free", "/mnt/a/free.mp4", .PathReference, 10)
+    project.media.insert("clip", old.clone())
+    project.media.insert("free", free.clone())
+    let shot = zonda.doc.Clip {
+        id: "shot", name: "Shot", media_id: "clip", timeline_in: zonda.time.ZERO, duration: e4_ticks(9), source_in: zonda.time.ZERO
+        playback_rate: zonda.time.Rational.new(1, 1)?, opacity: 1.0f32, transform: zonda.doc.Transform2D.identity()
+    }
+    let track = zonda.doc.Track { id: "v1", name: "Video", kind: .Video, visible: true, clips: [move shot] }
+    let timeline = zonda.doc.Timeline { width: 1920, height: 1080, frame_rate: zonda.time.FrameRate.new(30, 1)?, duration: e4_ticks(9), background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255), tracks: [move track] }
+    project.compositions.insert("cut", zonda.doc.Composition { id: "cut", name: "Cut", body: .Timed { timeline } })
+    let bus = CommandBus.new(project)?
+    let .Some(diff) = bus.refresh_media([told_anew(old, "c", .Some(2)), told_anew(free, "d", .Some(2))])? else { assert false; return }
+    assert diff.ops.len() == 2
+    let now = bus.project()
+    let .Some(clip) = now.media.lookup("clip") else { assert false; return }
+    let .Some(loose) = now.media.lookup("free") else { assert false; return }
+    assert clip.sha256.starts_with("cc") && clip.duration == .Some(e4_ticks(10))
+    assert loose.sha256.starts_with("dd") && loose.duration == .Some(e4_ticks(2))
+}

@@ -1105,3 +1105,133 @@ test "the daemon takes every step that adds a file, to a page and to a reel" {
         }
     }
 }
+
+/// What the daemon tells within `ms`, or nothing.
+priv fn heard_within(mut ws: zonda.client.WsStream, ms: u64) -> Option<zonda.client.WsEvent>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { zonda.client.ClientError } {
+    try { ws.next_event(ms)? } catch {
+        zonda.client.ClientError.Timeout { .. } => .None
+        e => fail e
+    }
+}
+
+/// Takes in what the daemon tells until `enough` holds of the mirror, or some seconds are over.
+priv fn follow_until(mut ws: zonda.client.WsStream, client: zonda.client.DaemonClient, mut mirror: zonda.client.ReadOnlyMirror, mut heard: Vec<str>, enough: fn(zonda.client.ReadOnlyMirror) -> bool) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { zonda.client.ClientError } {
+    for _ in 0..12 {
+        if enough(mirror) { return true }
+        if heard_within(mut ws, 500)? is .Some(event) {
+            heard.push(zonda_ui.ws_event_name(event))
+            let _ = mirror.reconcile_ws_event(client, event)?
+        }
+    }
+    enough(mirror)
+}
+
+priv fn is_wide(m: zonda.client.ReadOnlyMirror) -> bool {
+    let read: Option<zonda.doc.Project> = try { zonda.doc.Project.from_json_str(m.project_json)? }
+    if move read is .Some(p) && p.media.get_view("media-copied") is .Some(one) { one.width == 7 && one.height == 3 } else { false }
+}
+
+priv fn is_gone(m: zonda.client.ReadOnlyMirror) -> bool { m.missing_media_json.contains("media-copied") }
+
+priv fn is_back(m: zonda.client.ReadOnlyMirror) -> bool { !m.missing_media_json.contains("media-copied") }
+
+test "a file that another program replaces, removes and puts back reaches the window by itself, and Zonda's own writes don't" {
+    provide {
+        std.os.Libc, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+    } {
+        let .Some(lab) = MediaLab.open("outside")? else { return }
+        defer lab.close()
+        let fix = prepare_smart_media_project(lab, lab.at("ZondaProjects/Outside"), "o")?
+        let client = zonda.client.DaemonClient.connect_or_spawn(lab.paths())?
+        let mirror = zonda.client.ReadOnlyMirror.baseline(client, fix.project_dir)?
+        let ws = client.connect_ws(.Some(fix.project_dir.clone()))?
+        defer ws.close()
+        assert heard_within(mut ws, 3000)? is .Some(.Hello { .. })
+        std.sys.Clock.sleep(std.time.millis(700)) // the daemon begins to listen
+
+        // What Zonda copies into the project is one edit, with no echo of the file it wrote.
+        let _ = client.call("/v1/projects/media/import", .Some(build_import_media_body(fix.project_dir, fix.import_image)?))?
+        let heard: Vec<str> = []
+        for _ in 0..4 { if heard_within(mut ws, 500)? is .Some(event) { heard.push(zonda_ui.ws_event_name(event)); let _ = mirror.reconcile_ws_event(client, event)? } }
+        assert heard == ["diff"] && mirror.revision == 1
+
+        let project = zonda.doc.Project.from_json_str(mirror.project_json)?
+        let .Some(copied) = project.media.get_view("media-copied") else { assert false; return }
+        let file = std.path.join(fix.project_dir, copied.asset_path)
+        let pixels: Vec<u8> = []
+        for _ in 0u64..21 { pixels.push(9u8); pixels.push(200u8); pixels.push(30u8); pixels.push(255u8) }
+        let png = zonda.picture.encode_png_bytes(zonda.picture.RgbaImageBuffer { width: 7, height: 3, pixels })?
+
+        // Saved in two steps, as many programs do it: one change comes of it, with the whole file.
+        heard.clear()
+        std.sys.Fs.write(file, png.slice(0, 20))?
+        std.sys.Clock.sleep(std.time.millis(60))
+        std.sys.Fs.write(file, png)?
+        let from = std.sys.Clock.now()
+        assert follow_until(mut ws, client, mut mirror, mut heard, is_wide)?
+        assert (std.sys.Clock.now() - from) < 2_500_000_000
+        assert heard == ["diff"] && mirror.revision == 2
+        assert std.sys.Fs.read(file)? == png
+
+        std.sys.Fs.remove(file)?
+        assert follow_until(mut ws, client, mut mirror, mut heard, is_gone)?
+        std.sys.Fs.write(file, png)?
+        assert follow_until(mut ws, client, mut mirror, mut heard, is_back)?
+        assert mirror.revision == 2 && is_wide(mirror)
+        assert heard_within(mut ws, 1500)? is .None
+
+        // A font of the project: the window has the new one's family instead of the old one's.
+        let source = lab.at("incoming-o/words.ttf")
+        std.sys.Fs.write(source, std.sys.Fs.read(fixture_path("fonts/zonda-fixture-block.ttf")?)?)?
+        let _ = client.call("/v1/projects/media/import", .Some(build_import_media_body(fix.project_dir, source)?))?
+        assert follow_until(mut ws, client, mut mirror, mut heard, |m| m.revision == 3)?
+        let with_font = zonda.doc.Project.from_json_str(mirror.project_json)?
+        let fonts = ProjectFontsState.new()
+        assert fonts.sync(fix.project_dir, with_font, mirror.missing_media_json)
+        assert fonts.families().contains("Zonda Fixture Block")
+        let records = font_records(with_font)
+        assert records.len() == 1
+        std.sys.Clock.sleep(std.time.millis(500))
+        std.sys.Fs.write(std.path.join(fix.project_dir, records[0].asset_path), std.sys.Fs.read(fixture_path("fonts/zonda-fixture-slow.ttf")?)?)?
+        assert follow_until(mut ws, client, mut mirror, mut heard, |m| m.revision == 4)?
+        assert fonts.sync(fix.project_dir, zonda.doc.Project.from_json_str(mirror.project_json)?, mirror.missing_media_json)
+        assert fonts.families().contains("Zonda Fixture Slow") && !fonts.families().contains("Zonda Fixture Block")
+
+        // A skill that comes is told of once.
+        let skills = std.path.join(fix.project_dir, "plugins/skills")
+        std.sys.Fs.make_dir_all(skills)?
+        std.sys.write_text(std.path.join(skills, "checks.md"), "---\nid: checks\nname: Checks\ndescription: Before launch.\n---\n\nCheck.\n")?
+        assert heard_within(mut ws, 4000)? is .Some(.PluginsChanged { project_dir }) && project_dir == fix.project_dir
+        let listed = client.call(zonda_ui.panels.skills.build_list_skills_route(.Some(fix.project_dir.clone()), .None)?)?
+        assert listed.contains("\"checks\"")
+        assert heard_within(mut ws, 1500)? is .None
+    }
+}
+
+test "a project's font goes with its file and comes back with it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("fonts_gone")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let bytes = std.sys.Fs.read(fixture_path("fonts/zonda-fixture-block.ttf")?)?
+        std.sys.Fs.make_dir_all(std.path.join(dir, "assets"))?
+        let file = std.path.join(dir, "assets/block.ttf")
+        std.sys.Fs.write(file, bytes)?
+        let p = zonda.doc.Project.new("Fonts", "2026-12-26T00:00:00Z")?
+        p.media.insert("f", zonda.doc.SmartMedia {
+            id: "f", kind: .Font, storage: .CopiedAsset, asset_path: "assets/block.ttf"
+            sha256: zonda.doc.sha256_bytes(bytes.view_of()), size_bytes: bytes.len(), width: 0, height: 0, duration: .None
+        })
+        let fonts = ProjectFontsState.new()
+        assert fonts.sync(dir, p, "[]")
+        let with = fonts.families().len()
+        std.sys.Fs.remove(file)?
+        assert !fonts.sync(dir, p, "[]") // nobody said anything yet
+        assert fonts.sync(dir, p, "f is missing") && fonts.families().len() == with - 1
+        std.sys.Fs.write(file, bytes)?
+        assert fonts.sync(dir, p, "[]") && fonts.families().len() == with
+    }
+}

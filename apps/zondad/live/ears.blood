@@ -1,0 +1,134 @@
+/// Files that change while a project is open: two tasks beside the
+/// event loop listen to the file system, one for the media and fonts of the open projects (`media.blood`), one
+/// for the plugins and skills they use (`plugins.blood`). What they hear only makes them look. What counts is
+/// what is on disk by then, so a missed or a needless notice does no harm, and neither do Zonda's own writes.
+namespace zondad
+
+/// How long a task waits for news of the file system before it looks at its orders.
+const HEAR_MS: u64 = 250
+/// The same while it waits for a file to come to rest.
+const HEAR_SOON_MS: u64 = 50
+/// A file is read once it has been left alone for this long: whoever writes it in steps is then done.
+const REST_MS: u64 = 300
+/// How often the folders themselves are looked at: one may have come, gone, or be another one by now.
+const LOOK_MS: u64 = 1_000
+/// How often a system that refused to be listened to is asked again.
+const RETRY_MS: u64 = 30_000
+
+/// What the event loop tells the two tasks.
+enum LiveOrder {
+    /// The projects that somebody has open, all of them. `""` stands for a window without one.
+    Follow { projects: Vec<str> },
+    /// The media of `project` may be other ones now.
+    Look { project: str },
+}
+
+/// A folder that is listened to, and which one it was. One that may be read from now on is listened to anew.
+@derive(Eq)
+struct Root { path: str, dev: u64, inode: u64, mode: u16 }
+
+fn Root.at(path: str) -> Option<Root> needs { std.sys.Fs } {
+    let there = try std.sys.Fs.stat(path)
+    let .Ok(stat) = there else { return .None }
+    if stat.kind is .Dir { .Some(Root { path: path.clone(), dev: stat.dev, inode: stat.inode, mode: stat.mode }) } else { .None }
+}
+
+/// Listens to a set of folders. Symlinks are not followed, neither to a folder nor inside one.
+linear struct Ears {
+    /// Only the folders' own entries, not what lies in folders inside them.
+    flat: bool,
+    ear: Option<watch.Watch> = .None,
+    roots: Vec<Root> = [],
+    /// The system listens to no more folders, so changes may go unnoticed.
+    deaf: bool = false,
+    retry_at: u64 = 0,
+}
+
+/// What was heard: the paths that changed, and whether there may be more than those.
+struct Noises { paths: Vec<str> = [], unsure: bool = false }
+
+/// Listens to exactly those of `wanted` that are folders. Answers whether anything is new about them; what
+/// happened there in the meantime was not heard.
+fn Ears.aim(mut e: Ears, wanted: Vec<str>, now: u64) -> bool needs { std.sys.Fs } {
+    let roots: Vec<Root> = []
+    for path in wanted { if Root.at(path) is .Some(root) && !roots.contains(root) { roots.push(root) } }
+    if roots == e.roots && !(e.deaf && now >= e.retry_at) { return false }
+    e.roots = move roots
+    // A folder that goes away right now looks like a refusal, but not twice.
+    e.deaf = !e.open() && !e.open()
+    if e.deaf { e.retry_at = now + RETRY_MS }
+    true
+}
+
+/// Listens to all of `roots`. Answers `false` when the system has no room for that. A folder that we may not
+/// read has nothing to say to us, neither one of `roots` nor one inside them, so it is no reason to complain.
+fn Ears.open(mut e: Ears) -> bool needs { std.sys.Fs } {
+    e.shut()
+    if e.roots.is_empty() { return true }
+    let .Some(ear) = new_ear(e.flat) else { return false }
+    let all = true
+    let readable: Vec<str> = []
+    for root in e.roots {
+        if (try std.sys.Fs.list(root.path)) is .Err(_) { continue }
+        readable.push(root.path.clone())
+        if ear.attach(root.path) is .None { all = false }
+    }
+    if ear.watch_errors() > 0 { all = false }
+    e.wear(.Some(move ear))
+    all || has_room(readable)
+}
+
+fn new_ear(flat: bool) -> Option<watch.Watch> needs { std.sys.Fs } {
+    let rules: Vec<str> = if flat { ["/*/"] } else { [] }
+    (try watch.Watch.open(watch.Config { ignore: rules, coalesce_ms: HEAR_SOON_MS, gitignore: false })).ok()
+}
+
+/// Whether the system would let us listen to one more folder. `watch` counts its failures but not their
+/// reasons, and a folder that we may not read is one too. A new ear always needs a new place, also for a
+/// folder that another one listens to. So it gets one unless the limit is what stood in the way.
+fn has_room(folders: Vec<str>) -> bool needs { std.sys.Fs } {
+    if folders.is_empty() { return true }
+    let .Some(ear) = new_ear(true) else { return false }
+    let got = false
+    for folder in folders { if ear.attach(folder) is .Some(_) { got = true; break } }
+    watch.Watch.close(move ear)
+    got
+}
+
+/// Waits at most `wait_ms` for news.
+fn Ears.hear(mut e: Ears, wait_ms: u64) -> Noises needs { std.os.Libc, std.sys.Clock, std.sys.Fs } {
+    let heard = Noises {}
+    let .Some(ear) = std.mem.take(mut e.ear) else { std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64())); return heard }
+    let events: Vec<watch.Event> = []
+    let missed: Vec<watch.Overflow> = []
+    let got = try ear.next_batch(mut events, wait_ms)
+    heard.unsure = ear.take_overflow(mut missed) > 0
+    e.wear(.Some(move ear))
+    if got is .Err(_) {
+        // It hears nothing any more. The next look starts over.
+        e.shut()
+        e.roots = []
+        heard.unsure = true
+    }
+    for event in events { heard.paths.push(event.path.clone()) }
+    heard
+}
+
+fn Ears.shut(mut e: Ears) needs { std.sys.Fs } { e.wear(.None) }
+
+fn Ears.wear(mut e: Ears, move ear: Option<watch.Watch>) needs { std.sys.Fs } {
+    if move std.mem.replace(mut e.ear, move ear) is .Some(old) { watch.Watch.close(move old) }
+}
+
+/// Stops listening, for good.
+fn Ears.close(move e: Ears) needs { std.sys.Fs } {
+    e.shut()
+    let Ears { ear, .. } = move e
+    if move ear is .Some(left) { watch.Watch.close(move left) }
+}
+
+@derive(std.Json)
+struct FileWatchLimited { r#type: str, project_dir: str }
+
+/// Tells who has `project` open that changed files may go unnoticed.
+fn limit_event(project: str) -> str { std.json.encode(FileWatchLimited { r#type: "file_watch_limited", project_dir: project.clone() }) }

@@ -2,7 +2,7 @@ namespace zonda.client
 
 /// WebSocket event streamed from `zondad` (`/v1/ws`), with the 11 variants of
 /// `WsServerMessage` / `WsEvent` in `crates/zondad/src/protocol.rs` and `crates/zonda-ui/src/daemon.rs`,
-/// and `ChatTitleUpdated`.
+/// `ChatTitleUpdated`, and the three about files that change while a project is open.
 @derive(Eq, Show)
 pub enum WsEvent {
     Hello {
@@ -68,6 +68,20 @@ pub enum WsEvent {
         title: Option<str>
         title_source: Option<str>
     }
+    /// Files of these media went away or came back. Files with other content come as a `Diff`.
+    MediaFilesChanged {
+        project_dir: str
+        media_ids: Vec<str>
+    }
+    /// Plugins or skills that the project uses were added, changed or removed on disk. `project_dir` is empty
+    /// for a window without a project.
+    PluginsChanged {
+        project_dir: str
+    }
+    /// The system listens to no more folders: changed plugins and skills may go unnoticed until they are reloaded by hand.
+    FileWatchLimited {
+        project_dir: str
+    }
 }
 
 /// Strictly parses a `zondad` WebSocket text frame into a [`WsEvent`].
@@ -127,6 +141,15 @@ pub fn parse_ws_event(text: str, max_bytes: u64 = MAX_RESPONSE_BYTES) -> WsEvent
     }
     if ev_type == "chat_title_updated" {
         return parse_ws_chat_title(cur)?
+    }
+    if ev_type == "media_files_changed" {
+        return parse_ws_media_files(cur)?
+    }
+    if ev_type == "plugins_changed" {
+        return WsEvent.PluginsChanged { project_dir: parse_ws_only_project(cur, ev_type)? }
+    }
+    if ev_type == "file_watch_limited" {
+        return WsEvent.FileWatchLimited { project_dir: parse_ws_only_project(cur, ev_type)? }
     }
     fail ClientError.MalformedJson { detail: "unknown WS event type" }
 }
@@ -474,6 +497,54 @@ priv fn parse_ws_projects_list_updated(cur: std.json.Cursor) -> WsEvent fails { 
         }
     }
     WsEvent.ProjectsListUpdated
+}
+
+/// The project of an event `name` that says nothing else.
+priv fn parse_ws_only_project(cur: std.json.Cursor, name: str) -> str fails { ClientError } {
+    let project_dir: Option<str> = .None
+    let iter: std.json.Cursor = cur
+    loop {
+        let next_f: Option<std.json.Field> = try { iter.next_field()? } catch { std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "malformed $name" } }
+        let .Some(f) = next_f else { break }
+        if f.key_eq("project_dir") {
+            let v: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "$name.project_dir" } }
+            project_dir = .Some(v)
+        } else if !f.key_eq("type") {
+            fail ClientError.MalformedJson { detail: "unknown field in $name" }
+        }
+    }
+    let .Some(dir) = project_dir else { fail ClientError.MalformedJson { detail: "$name missing project_dir" } }
+    dir
+}
+
+priv fn parse_ws_media_files(cur: std.json.Cursor) -> WsEvent fails { ClientError } {
+    let project_dir: Option<str> = .None
+    let media_ids: Option<Vec<str>> = .None
+    let iter: std.json.Cursor = cur
+    loop {
+        let next_f: Option<std.json.Field> = try { iter.next_field()? } catch { std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "malformed media_files_changed" } }
+        let .Some(f) = next_f else { break }
+        if f.key_eq("project_dir") {
+            let v: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "media_files_changed.project_dir" } }
+            project_dir = .Some(v)
+        } else if f.key_eq("media_ids") {
+            let ids: Vec<str> = []
+            let list: std.json.Cursor = f.value
+            loop {
+                let next: Option<str> = try {
+                    match list.next_elem()? { .Some(one) => Option<str>.Some(one.as_str()?), .None => Option<str>.None }
+                } catch { std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "media_files_changed.media_ids" } }
+                let .Some(id) = next else { break }
+                ids.push(id)
+            }
+            media_ids = .Some(move ids)
+        } else if !f.key_eq("type") {
+            fail ClientError.MalformedJson { detail: "unknown field in media_files_changed" }
+        }
+    }
+    let .Some(pd) = project_dir else { fail ClientError.MalformedJson { detail: "media_files_changed missing project_dir" } }
+    let .Some(ids) = media_ids else { fail ClientError.MalformedJson { detail: "media_files_changed missing media_ids" } }
+    WsEvent.MediaFilesChanged { project_dir: pd, media_ids: ids }
 }
 
 priv fn parse_ws_turn_receipt(cur: std.json.Cursor) -> WsEvent fails { ClientError } {

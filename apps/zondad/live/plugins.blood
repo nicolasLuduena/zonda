@@ -1,0 +1,125 @@
+/// The plugins and skills that the open projects use: those of the settings folder and the projects' own. When
+/// something in their folders changes, the daemon forgets what it has read of them, and the lists are asked for
+/// again.
+namespace zondad
+
+/// Somebody who never stops writing there doesn't keep the lists from changing for longer than this.
+const NEWS_WAITS_MS: u64 = 5_000
+
+/// The plugins of one project, or those of the settings folder when `dir` is `""`.
+struct LivePlugins {
+    dir: str,
+    folders: Vec<str> = [],
+    /// The folders that were there.
+    seen: Option<Vec<Root>> = .None,
+    /// When the first and the last change came that nobody was told of yet.
+    first: u64 = 0,
+    last: u64 = 0,
+    changed: bool = false,
+    told_deaf: bool = false,
+    /// Its folders have been listened to before.
+    heard: bool = false,
+}
+
+@derive(std.Json)
+struct PluginsChanged { r#type: str, project_dir: str }
+
+/// Listens until `orders` is closed.
+fn follow_plugins(
+    orders: std.sync.Channel<LiveOrder>,
+    done: std.sync.Channel<Done>,
+    waker: std.sys.Waker,
+    cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
+    config_dir: str,
+) needs { std.os.Libc, std.sys.Clock, std.sys.Fs } {
+    let ears = Ears { flat: false }
+    defer { Ears.close(move ears) }
+    let projects: Vec<LivePlugins> = []
+    let look_at: u64 = 0
+    loop {
+        let .Some(given) = take_orders(orders, projects.is_empty()) else { return }
+        for order in given {
+            let .Follow { projects: open } = order else { continue }
+            look_at = 0
+            let kept: Vec<LivePlugins> = []
+            for p in projects { if open.contains(p.dir) { kept.push(p.clone()) } }
+            for dir in open { if !kept.any(|p| p.dir == dir) { kept.push(LivePlugins { dir: dir.clone() }) } }
+            projects = move kept
+        }
+        let now = std.sys.Clock.now() / 1_000_000
+        if now >= look_at {
+            look_at = now + LOOK_MS
+            let wanted: Vec<str> = []
+            for p in mut projects { p.look(cache, config_dir, now) }
+            for p in projects {
+                for folder in p.folders { if !wanted.contains(folder) { wanted.push(folder.clone()) } }
+            }
+            wanted.sort()
+            let anew = ears.aim(wanted, now)
+            for p in mut projects {
+                // What changed while nobody listened was not heard, so it may have.
+                if anew && p.heard && !p.folders.is_empty() { p.note(now) }
+                p.heard = true
+            }
+        }
+        if projects.is_empty() { continue }
+        let heard = ears.hear(if projects.any(|p| p.changed) { HEAR_SOON_MS } else { HEAR_MS })
+        now = std.sys.Clock.now() / 1_000_000
+        for p in mut projects {
+            if ears.deaf && !p.told_deaf { let _ = done.send(Done.Told { project: p.dir.clone(), event: limit_event(p.dir) }); waker.wake() }
+            p.told_deaf = ears.deaf
+            if p.concerns(heard) { p.note(now) }
+        }
+        let told: Vec<str> = []
+        for p in mut projects {
+            if !p.changed || (now - p.last < REST_MS && now - p.first < NEWS_WAITS_MS) { continue }
+            p.changed = false
+            told.push(p.dir.clone())
+        }
+        if told.is_empty() { continue }
+        // Before anybody hears of it and asks.
+        forget_all_plugins(cache)
+        for dir in told { let _ = done.send(Done.Told { project: dir.clone(), event: std.json.encode(PluginsChanged { r#type: "plugins_changed", project_dir: dir.clone() }) }) }
+        waker.wake()
+    }
+}
+
+/// Whether what was heard is about its folders.
+fn LivePlugins.concerns(p: LivePlugins, heard: Noises) -> bool {
+    if heard.unsure { return true }
+    for path in heard.paths { for folder in p.folders { if lies_in(path, folder) { return true } } }
+    false
+}
+
+fn LivePlugins.note(mut p: LivePlugins, now: u64) {
+    if !p.changed { p.first = now }
+    p.changed = true
+    p.last = now
+}
+
+/// Sees which plugin folders there are. One that came, went or was put in another's place is a change too.
+fn LivePlugins.look(mut p: LivePlugins, cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>, config_dir: str, now: u64) needs { std.sys.Fs } {
+    let project: Option<str> = if p.dir == "" { .None } else { .Some(p.dir.clone()) }
+    let config = resolve_plugin_config_dir(cache, project, .None, config_dir) ?? config_dir.clone()
+    p.folders = plugin_folders(config, project)
+    let roots: Vec<Root> = []
+    for folder in p.folders { if Root.at(folder) is .Some(root) { roots.push(root) } }
+    if p.seen is .Some(before) && before != roots { p.note(now) }
+    p.seen = .Some(move roots)
+}
+
+/// The folders that `PluginRegistry.discover` reads (`pkg/plugins/registry.blood`), as far as they are there. One
+/// that leads out of where it belongs is not read there, nor listened to here.
+fn plugin_folders(config_dir: str, project: Option<str>) -> Vec<str> needs { std.sys.Fs } {
+    let folders: Vec<str> = []
+    let homes: Vec<(str, str)> = []
+    if config_dir != "" { homes.push((config_dir.clone(), zonda.plugins.PLUGINS_DIR_NAME)); homes.push((config_dir.clone(), zonda.plugins.SKILLS_DIR_NAME)) }
+    // The project's own skills lie among its plugins.
+    if project is .Some(dir) { homes.push((dir.clone(), zonda.plugins.PLUGINS_DIR_NAME)) }
+    for (home, name) in homes {
+        let real = zonda.doc.canonicalize_existing(home) ?? continue
+        let found = zonda.doc.verify_existing_child_within_root(real, name) ?? continue
+        if found is .Some(folder) && !folders.contains(folder) { folders.push(folder) }
+    }
+    folders
+}

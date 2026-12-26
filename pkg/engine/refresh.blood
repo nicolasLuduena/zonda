@@ -1,0 +1,58 @@
+// What the files of media hold can change while the project is open, by a hand that isn't Zonda's. The records
+// then follow the files. That is no edit: there is nothing to undo, because the old content is gone.
+namespace zonda.engine
+
+const REFRESH_LABEL: str = "Media files changed"
+
+/// Takes in what the files of `records` hold now: checksum, size, dimensions and duration. The undo and redo
+/// stacks stay as they are. A record whose file is another one by now, or that says nothing new, is passed
+/// over, and so is one that the project refuses. `.None` when nothing is left to change.
+pub fn CommandBus.refresh_media(
+    mut bus: CommandBus,
+    records: Vec<zonda.doc.SmartMedia>,
+) -> Option<zonda.proto.DocumentDiff> fails { EngineError } {
+    let candidate = bus.project.clone()
+    let ops: Vec<zonda.proto.DiffOp> = []
+    for record in records {
+        let .Some(old) = candidate.media.lookup(record.id) else { continue }
+        if old == record || !same_file_record(old, record) { continue }
+        let taken = record.clone()
+        if !takes(mut candidate, taken) {
+            // The new file is shorter than what a clip plays of the old one. The cut stays as it is, and so does
+            // the length it was made against: past the end of the file there is nothing to see or hear.
+            taken.duration = old.duration
+            if !takes(mut candidate, taken) { candidate.media.insert(old.id.clone(), move old); continue }
+        }
+        if taken == old { continue }
+        ops.push(.SmartMediaUpdated { old_media: move old, new_media: move taken })
+    }
+    if ops.is_empty() { return .None }
+    let next_revision = try { bus.revision.checked_add(1)? } catch { std.Overflow { .. } => fail .RevisionOverflow }
+    let diff = zonda.proto.DocumentDiff { base_revision: bus.revision, revision: next_revision, kind: .Commit, label: REFRESH_LABEL, ops: move ops }
+    try { diff.validate()? } catch { e => fail .Proto(e) }
+    bus.project = move candidate
+    bus.revision = next_revision
+    .Some(move diff)
+}
+
+/// Whether the project is valid with `media`, which is in it from now on.
+priv fn takes(mut project: zonda.doc.Project, media: zonda.doc.SmartMedia) -> bool {
+    project.media.insert(media.id.clone(), media.clone())
+    let checked = try { project.validate()? }
+    checked is .Ok(_)
+}
+
+/// Whether two records are of the same file, whatever it holds.
+pub fn same_file_record(a: zonda.doc.SmartMedia, b: zonda.doc.SmartMedia) -> bool {
+    a.id == b.id && a.kind == b.kind && a.storage == b.storage && a.asset_path == b.asset_path
+}
+
+fn same_media_files(a: Map<str, zonda.doc.SmartMedia>, b: Map<str, zonda.doc.SmartMedia>) -> bool {
+    if a.len() != b.len() { return false }
+    for id in a.keys_view() {
+        let .Some(x) = a.get_view(id) else { return false }
+        let .Some(y) = b.get_view(id) else { return false }
+        if !same_file_record(x, y) { return false }
+    }
+    true
+}
