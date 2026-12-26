@@ -87,7 +87,7 @@ test "what is searched for is found in both languages, and Enter goes there" {
     b.write("theme")?
     assert b.has("settings-results") && b.found()[0] == "theme" && !b.has("settings-theme-dark")
     // The other language, without its accents.
-    for (words, first) in [("Tema", "theme"), ("diagnostico", "diagnostics"), ("REDUCIR", "motion"), ("api", "keys"), ("rehacer", "shortcut-redo"), ("ctrl+b", "shortcut-left-pane"), ("shortcuts", "section-shortcuts")] {
+    for (words, first) in [("Tema", "theme"), ("diagnostico", "diagnostics"), ("REDUCIR", "motion"), ("api", "keys"), ("rehacer", "shortcut-redo"), ("ctrl+b", "shortcut-left-pane"), ("shortcuts", "section-shortcuts"), ("espacio", "shortcut-play"), ("supr", "shortcut-delete")] {
         b.key("f", CTRL)?
         b.key("a", CTRL)?
         b.write(words)?
@@ -181,7 +181,7 @@ test "Developer Mode is turned on and off, and the folder of tools can be opened
     assert b.s.app.errands.len() == 1 && b.s.app.errands[0].ask is .OpenToolsFolder { .. }
     b.s.app.tell(.Some(.Settings), .Answer { tag: TAG_TOOLS, result: .Err("not a folder") })
     b.rest()
-    assert b.has("settings-tools-said") && b.s.tree().json().contains("not a folder")
+    assert b.has("settings-tools-said") && !b.s.tree().json().contains("not a folder")
 }
 
 test "what is copied for a problem has no key, no path, no project and no words of the daemon" {
@@ -256,9 +256,17 @@ test "the folder of tools is made, and nothing but a folder is opened" {
         let made = tools_folder(.Some(dir.clone()))
         assert made is .Ok(at) && at.ends_with("/plugins") && std.sys.Fs.exists("$dir/plugins")?
         assert tools_folder(.Some(dir.clone())) == made
+        assert mode_of("$dir/plugins")? == 0o700u16
+        // One that others could look into is closed to them.
+        std.sys.Fs.remove_tree("$dir/plugins")?
+        std.sys.Fs.create_dir_mode("$dir/plugins", 0o755u32)?
+        assert tools_folder(.Some(dir.clone())).is_ok() && mode_of("$dir/plugins")? == 0o700u16
+        // The folder of the settings is made too.
+        assert tools_folder(.Some("$dir/new/zonda")).is_ok() && mode_of("$dir/new/zonda")? == 0o700u16 && mode_of("$dir/new/zonda/plugins")? == 0o700u16
         std.sys.Fs.remove_tree("$dir/plugins")?
         std.sys.write_text("$dir/plugins", "x")?
-        assert tools_folder(.Some(dir.clone())).is_err() && tools_folder(.None).is_err()
+        assert tools_folder(.Some(dir.clone())) == .Err(WHY_FILE)
+        for none in [Option<str>.None, .Some(""), .Some("config"), .Some("/tmp/../etc")] { assert tools_folder(none) == .Err(WHY_NONE) }
     }
 }
 
@@ -267,4 +275,60 @@ test "the name of the system is read, and only what can be printed of it" {
     assert os_name_in("PRETTY_NAME=\"a\tb\"") == .Some("ab") && os_name_in("PRETTY_NAME=\"\"") is .None && os_name_in("NAME=x") is .None
     let long = "x".repeat(300)
     assert os_name_in("PRETTY_NAME=$long") is .Some(name) && name.len() == 80
+}
+
+priv fn mode_of(path: str) -> u16 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.lstat(path)?.mode & 0o777u16 }
+
+test "the folder of tools is never a link, nor in one" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live } {
+        let root = zonda_ui.own_folder("zonda-tools-link")?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.make_dir_all("$root/config")?
+        std.sys.Fs.create_dir_mode("$root/elsewhere", 0o755u32)?
+        for to in ["$root/elsewhere", "$root/gone", "$root/config"] {
+            std.sys.Fs.symlink(to, "$root/config/plugins")?
+            assert tools_folder(.Some("$root/config")) == .Err(WHY_LINK)
+            std.sys.Fs.remove("$root/config/plugins")?
+        }
+        // Nothing was made or changed behind the link.
+        assert !std.sys.Fs.exists("$root/gone")? && mode_of("$root/elsewhere")? == 0o755u16
+        std.sys.Fs.symlink("$root/elsewhere", "$root/linked")?
+        assert tools_folder(.Some("$root/linked")) == .Err(WHY_LINK) && std.sys.Fs.list("$root/elsewhere")?.is_empty()
+    }
+}
+
+test "why the folder or the clipboard said no is told in the person's language" {
+    for tag in ["en", "es"] {
+        let b = Bench.open(false, tag)?
+        let said: Vec<str> = []
+        for raw in [WHY_NONE, WHY_LINK, WHY_FILE, WHY_CLOSED, "failed to launch xdg-open: not found", "clipboard write failed"] {
+            let words = why_not(b.s.app.desk, raw)
+            assert !words.contains("settings-why") && !words.contains("xdg-open") && !words.contains("write failed") && !said.contains(words)
+            said.push(words)
+        }
+        b.s.app.show(.Settings(.Advanced))
+        b.s.app.tell(.Some(.Settings), .Answer { tag: TAG_DIAGNOSTICS, result: .Err("clipboard write failed") })
+        b.rest()
+        assert b.has("settings-diagnostics-said") && !b.s.tree().json().contains("write failed")
+    }
+    let (en, es) = (Bench.open(false, "en")?, Bench.open(false, "es")?)
+    for raw in [WHY_NONE, WHY_LINK, WHY_FILE, WHY_CLOSED, "xdg-open", "?"] { assert why_not(en.s.app.desk, raw) != why_not(es.s.app.desk, raw) }
+}
+
+test "the arrow keys go from the row that has the keyboard, not from the open section" {
+    let b = Bench.open(false)?
+    b.key(",", CTRL)?
+    b.press("settings-section-look")?
+    b.key("Tab")?
+    b.key("Tab")?
+    assert b.at() == .Some(.Look) && b.s.get("settings-section-shortcuts")?.focused
+    b.key("Down")?
+    assert b.at() == .Some(.Advanced) && b.s.get("settings-section-advanced")?.focused
+}
+
+test "the space key is found under its name in either language" {
+    for tag in ["en", "es"] {
+        let b = Bench.open(false, tag)?
+        for (words, id) in [("space", "shortcut-play"), ("espacio", "shortcut-play"), ("supr", "shortcut-delete"), ("inicio", "shortcut-ends")] { assert search(b.s.app.desk, words).any(|one| one.id == id) }
+    }
 }

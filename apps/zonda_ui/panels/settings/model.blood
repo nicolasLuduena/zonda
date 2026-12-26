@@ -46,10 +46,15 @@ pub fn shortcuts() -> Vec<Shortcut> {
 
 pub fn Shortcut.title_key(s: Shortcut) -> str { "settings-shortcut-${s.key}" }
 
-/// What stands on a key: most have the same word in every language.
+/// The message with the word on a key, for those that have another one in another language.
+fn cap_key(name: str) -> Option<str> {
+    match name { "Space" | "Left" | "Right" | "Home" | "End" | "Delete" => .Some("settings-key-${std.text.lower(name)}"), _ => .None }
+}
+
+/// What stands on a key.
 fn cap(desk: zonda_ui.Desk, name: str) -> str {
+    if cap_key(name) is .Some(key) { return desk.say(key) }
     match name {
-        "Space" | "Left" | "Right" | "Home" | "End" | "Delete" => desk.say("settings-key-${std.text.lower(name)}")
         "Plus" => "+"
         "Minus" => "−"
         _ => name.clone()
@@ -99,6 +104,7 @@ pub fn search(desk: zonda_ui.Desk, query: str) -> Vec<Entry> {
         for tag in desk.i18n.available_locales() {
             title = "$title ${desk.i18n.lookup_exact_locale(tag, one.title) ?? ""}"
             if one.more is .Some(key) { more = "$more ${desk.i18n.lookup_exact_locale(tag, key) ?? ""}" }
+            for name in one.keys.split(" ") { if cap_key(name) is .Some(key) { more = "$more ${desk.i18n.lookup_exact_locale(tag, key) ?? ""}" } }
         }
         title = folded(title)
         let all = "$title ${folded(more)}"
@@ -143,19 +149,61 @@ fn os_name_in(text: str) -> Option<str> {
     .None
 }
 
-/// Where the media tools of one's own are, for every project.
-pub fn tools_path(config_dir: Option<str>) -> str { if config_dir is .Some(dir) { std.path.join(dir, "plugins") } else { "~/.config/zonda/plugins" } }
+priv const TOOLS_DIR_NAME: str = "plugins"
 
-/// That folder with every link in its path followed. It is made when there is none.
+/// Where the media tools of one's own are, for every project.
+pub fn tools_path(config_dir: Option<str>) -> str { if config_dir is .Some(dir) { std.path.join(dir, TOOLS_DIR_NAME) } else { "~/.config/zonda/plugins" } }
+
+priv const FOLDER_MODE: u32 = 0o700
+
+/// That folder, which nobody else can look into. It is made when there is none. Neither it nor the folder of the
+/// settings may be a link, for what is in it is run: a link could put it anywhere. An error is a word for `why_not`.
 pub fn tools_folder(config_dir: Option<str>) -> Result<str, str> needs { std.sys.Fs } {
-    if config_dir is .None { return .Err("no config folder") }
-    let path = tools_path(config_dir)
-    let made = try std.sys.Fs.make_dir_all(path)
-    if made is .Err(e) { return .Err("${e.kind}") }
-    let found = try std.sys.Fs.resolve(path)
-    let real = match move found { .Ok(p) => p, .Err(e) => return .Err("${e.kind}") }
-    let what = try std.sys.Fs.stat(real)
-    match what { .Ok(st) => if st.kind is .Dir { .Ok(real) } else { .Err("not a folder") }, .Err(e) => .Err("${e.kind}") }
+    let .Some(dir) = config_dir else { return .Err(WHY_NONE) }
+    if !dir.starts_with("/") || (try zonda.doc.validate_no_traversal_str(dir)).is_err() { return .Err(WHY_NONE) }
+    if own_folder_at(dir) is .Err(why) { return .Err(why) }
+    if own_folder_at(std.path.join(dir, TOOLS_DIR_NAME)) is .Err(why) { return .Err(why) }
+    try {
+        let root = std.sys.Fs.resolve(dir)?
+        let .Some(real) = zonda.doc.verify_existing_child_within_root(root, TOOLS_DIR_NAME)? else { return .Err(WHY_CLOSED) }
+        // Not even another place inside the folder of the settings.
+        if real != std.path.join(root, TOOLS_DIR_NAME) { return .Err(WHY_LINK) }
+        let fd = std.sys.Fs.open(real, .Read)?
+        defer { std.sys.Fs.close_quiet(move fd) }
+        if !(std.sys.Fs.stat_fd(fd)?.kind is .Dir) { return .Err(WHY_FILE) }
+        std.sys.set_file_mode(fd, FOLDER_MODE)?
+        .Ok(real)
+    } catch { _ => .Err(WHY_CLOSED) }
+}
+
+/// Makes the folder `path` when there is none, and refuses what is there instead of one.
+priv fn own_folder_at(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let there = try std.sys.Fs.lstat(path)
+    if there is .Err(e) {
+        if !(e.kind is .NotFound) { return .Err(WHY_CLOSED) }
+        let above: Option<str> = try std.path.parent(path)
+        if above is .Some(parent) && (try std.sys.Fs.make_dir_all(parent)).is_err() { return .Err(WHY_CLOSED) }
+        // Another window may have made it in between.
+        let made = try std.sys.Fs.create_dir_mode(path, FOLDER_MODE)
+        if made is .Err(e) && !(e.kind is .Exists) { return .Err(WHY_CLOSED) }
+    }
+    let now = try std.sys.Fs.lstat(path)
+    match now {
+        .Ok(st) => match st.kind { .Dir => .Ok(()), .Symlink => .Err(WHY_LINK), _ => .Err(WHY_FILE) }
+        .Err(_) => .Err(WHY_CLOSED)
+    }
+}
+
+priv const WHY_NONE: str = "none"
+priv const WHY_LINK: str = "link"
+priv const WHY_FILE: str = "file"
+priv const WHY_CLOSED: str = "closed"
+
+/// Why it didn't go, in the person's own language. What isn't known here is said without its words, which are English.
+fn why_not(desk: zonda_ui.Desk, raw: str) -> str {
+    if raw.contains("xdg-open") { return desk.say("r5-export-why-folder") }
+    let is_known = [WHY_NONE, WHY_LINK, WHY_FILE, WHY_CLOSED].any(|why| why == raw)
+    desk.say(if is_known { "settings-why-$raw" } else { "settings-why-other" })
 }
 
 /// Shows it in the system's file browser, unless there is no window.
