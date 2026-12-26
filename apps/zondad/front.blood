@@ -389,8 +389,8 @@ fn Front.rewatch(mut f: Front, i: u64) needs { std.sys.Poll } {
     f.clients[i].watching = want
 }
 
-fn Front.client_ready(mut f: Front, i: u64, e: std.sys.PollEvent) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
-    if e.readable || e.hangup || e.error { f.read_client(i) }
+fn Front.client_ready(mut f: Front, i: u64, e: std.sys.PollEvent, chats: std.sync.Mutex<Chats>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    if e.readable || e.hangup || e.error { f.read_client(i, chats) }
     if e.writable && f.clients[i].fd >= 0 { f.flush(i) }
     if f.clients[i].stage is .Listening {
         f.pump(i)
@@ -399,7 +399,7 @@ fn Front.client_ready(mut f: Front, i: u64, e: std.sys.PollEvent) needs { std.sy
     f.settle(i)
 }
 
-fn Front.read_client(mut f: Front, i: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+fn Front.read_client(mut f: Front, i: u64, chats: std.sync.Mutex<Chats>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
     let fd = f.clients[i].fd
     match f.clients[i].stage {
         .Asking | .Leaving => {
@@ -408,7 +408,7 @@ fn Front.read_client(mut f: Front, i: u64) needs { std.sys.Clock, std.sys.Fs, st
                 .Blocked => return,
                 .Ended | .Failed => { f.clients[i].conn.hung_up(); return }
             }
-            f.advance(i)
+            f.advance(i, chats)
         }
         .Waiting | .Listening => {
             let heard = std.bytes.Bytes.new()
@@ -423,7 +423,7 @@ fn Front.read_client(mut f: Front, i: u64) needs { std.sys.Clock, std.sys.Fs, st
 }
 
 /// Looks at what has arrived of client `i`'s request, and acts on it once it is whole.
-fn Front.advance(mut f: Front, i: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+fn Front.advance(mut f: Front, i: u64, chats: std.sync.Mutex<Chats>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
     if f.clients[i].stage is .Asking && !f.clients[i].conn.head_checked() {
         let end = std.bytes.find(f.clients[i].conn.rx.view_of(), 0, f.clients[i].conn.rx.len(), b"\r\n\r\n") + 4
         if end <= f.clients[i].conn.rx.len() {
@@ -445,7 +445,7 @@ fn Front.advance(mut f: Front, i: u64) needs { std.sys.Clock, std.sys.Fs, std.sy
     http.received_with(mut f.clients[i].conn, mut taker, LIMITS, f.now)
     let Taker { request, .. } = move taker
     match move request {
-        .Some(request) => f.dispatch(i, move request),
+        .Some(request) => f.dispatch(i, move request, chats),
         .None => {
             if !(f.clients[i].stage is .Asking) || !(f.clients[i].conn.phase() is .Writing { keep: false, .. }) { return }
             f.clients[i].stage = .Leaving
@@ -551,7 +551,7 @@ fn Front.facts(f: Front) -> Facts {
     }
 }
 
-fn Front.dispatch(mut f: Front, i: u64, move request: Request) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+fn Front.dispatch(mut f: Front, i: u64, move request: Request, chats: std.sync.Mutex<Chats>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
     // From here on the connection is bytes we queue ourselves: the answer may come much later.
     f.clients[i].conn.enter_upgraded()
     f.clients[i].conn.tx.clear()
@@ -571,8 +571,8 @@ fn Front.dispatch(mut f: Front, i: u64, move request: Request) needs { std.sys.C
             }
             // Reloading plugins or skills for a project settles the folder its later jobs use.
             if plugin_folder_in(request, f.default_config_dir) is .Some((dir, config_dir)) { f.media.folders.remember(dir, config_dir) }
-            if paid_answer_in(request) is .Some(asked) { f.answer_paid(i, asked); return }
-            f.stop_paid(request)
+            if paid_answer_in(request) is .Some(asked) { f.answer_paid(i, asked, chats); return }
+            f.stop_paid(request, chats)
             if group == "chats" || group == "chat_session_settings" {
                 f.clients[i].chats = true
                 f.chat_jobs.push(.Ask { who: f.name(i), request: move request, facts: f.facts() })
@@ -607,6 +607,7 @@ fn Front.finished(
     mut f: Front,
     move done: Done,
     cancel: std.sync.Shared<std.sync.Atomic<u8>>,
+    chats: std.sync.Mutex<Chats>,
 ) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
     match move done {
         .Answered { who, reply, refreshes_secrets, eager_secrets, changes_preferences } => {
@@ -648,7 +649,7 @@ fn Front.finished(
         .Job_ended { number, caller, outcome, voice_outcome } => f.job_ended(number, outcome, caller, voice_outcome),
         .Edited { done: ended } => f.edited(move ended),
         .Heard { project, work, plan, heard } => f.heard(project, move work, move plan, move heard),
-        .Sorted { who, request, sorted } => f.sorted(who, move request, move sorted, cancel),
+        .Sorted { who, request, sorted } => f.sorted(who, move request, move sorted, cancel, chats),
         .ExportStart { who, plan } => f.export_started(who, move plan, cancel),
         .ExportList { who, project_dir } => f.export_list(who, project_dir),
         .ExportGet { who, project_dir, job_id } => f.export_get(who, project_dir, job_id),

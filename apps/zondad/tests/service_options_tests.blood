@@ -275,14 +275,14 @@ fn call_as_agent(mut f: Front, listener: std.os.Fd, chats: std.sync.Mutex<Chats>
     let caller: Caller = .Agent { project: project.clone(), room }
     let request = posted(MCP_PATH, call_text(tool, args))
     let sorted = ask_before_paid(sort_request(request, caller, settings), .Some(caller), chats)
-    f.sorted(f.name(i), move request, move sorted, cancel)
+    f.sorted(f.name(i), move request, move sorted, cancel, chats)
     f.settle(i)
 }
 
 /// The user answers, through a client of their own.
-fn say(mut f: Front, listener: std.os.Fd, asked: ChatPermissionAnswerRequest) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+fn say(mut f: Front, listener: std.os.Fd, chats: std.sync.Mutex<Chats>, asked: ChatPermissionAnswerRequest) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     let i = f.new_client(listener)?
-    f.answer_paid(i, asked)
+    f.answer_paid(i, asked, chats)
     f.settle(i)
 }
 
@@ -328,19 +328,19 @@ test "an agent's paid job waits for the user, and one on this computer never doe
             assert paid_answer_in(posted(PERMISSION_PATH, "{\"project_dir\":\"/p\",\"thread_id\":\"t\",\"request_id\":\"1\",\"option_id\":\"allow\"}")) is .None
             let no = paid_answer_in(answer_for(f, PAID_REJECT)) ?? fail Failure { message: "not ours" }
             // The agent's connection was made first, so it is read first.
-            say(mut f, listener, no)?
+            say(mut f, listener, chats, no)?
             assert sent_to(listener)?.contains("the user did not allow this paid cloud job")
             assert sent_to(listener)?.contains("\"answered\":true") && f.media.paid.is_empty() && f.media.queue.is_empty()
             // A second answer finds nothing.
             let yes = no.clone()
             yes.option_id = .Some(PAID_ALLOW)
-            say(mut f, listener, yes)?
+            say(mut f, listener, chats, yes)?
             assert sent_to(listener)?.contains("\"answered\":false") && f.media.queue.is_empty()
 
             // Allowed.
             call_as_agent(mut f, listener, chats, p, tool, args, settings)?
             let allowed = paid_answer_in(answer_for(f, PAID_ALLOW)) ?? fail Failure { message: "not ours" }
-            say(mut f, listener, allowed)?
+            say(mut f, listener, chats, allowed)?
             assert f.media.paid.is_empty() && std.mem.take(mut f.media.queue).len() == 1
         }
 
@@ -379,9 +379,9 @@ test "an agent's paid job waits for the user, and one on this computer never doe
 }
 
 /// A client of the user's sends this, as it comes from the wire.
-fn send_in(mut f: Front, listener: std.os.Fd, path: str, body: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+fn send_in(mut f: Front, listener: std.os.Fd, chats: std.sync.Mutex<Chats>, path: str, body: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     let i = f.new_client(listener)?
-    f.dispatch(i, posted(path, body))
+    f.dispatch(i, posted(path, body), chats)
 }
 
 test "a question about a paid job ends with its chat's turn, and only a real answer to it counts" {
@@ -408,10 +408,10 @@ test "a question about a paid job ends with its chat's turn, and only a real ans
             // Another chat, the same one of another project, one that isn't stopped by this, and what the chats refuse.
             let odd = "${chat[..chat.len() - 1]},\"discard_empty\":1}"
             for (at, body) in [(path.clone(), "{\"project_dir\":${quoted(p)},\"thread_id\":\"u\"}"), (path.clone(), "{\"project_dir\":${quoted(other)},\"thread_id\":\"t\"}"), (GET_PATH, chat.clone()), (path.clone(), odd), (path.clone(), "{")] {
-                send_in(mut f, listener, at, body)?
+                send_in(mut f, listener, chats, at, body)?
                 assert f.media.paid.len() == 1
             }
-            send_in(mut f, listener, path, "{\"project_dir\":${quoted("${p}/.")},\"thread_id\":\"t\"}")?
+            send_in(mut f, listener, chats, path, "{\"project_dir\":${quoted("${p}/.")},\"thread_id\":\"t\"}")?
             assert f.media.paid.is_empty() && f.media.queue.is_empty() && sent_to(listener)?.contains("the chat was stopped")
             // The chats hear of it all the same.
             assert f.chat_jobs.len() == 6
@@ -429,16 +429,16 @@ test "a question about a paid job ends with its chat's turn, and only a real ans
             wrong.option_id = .Some(option.clone())
             let window = any_port()?
             defer { std.sys.Net.close(move window) ?? () }
-            say(mut f, window, wrong)?
+            say(mut f, window, chats, wrong)?
             assert f.media.paid.len() == 1 && f.media.queue.is_empty() && sent_to(window)?.contains(" 400 ")
         }
         // The right one still counts, and taking the question back is a no.
         let back = yes.clone()
         back.option_id = .None
-        say(mut f, listener, back)?
+        say(mut f, listener, chats, back)?
         assert f.media.paid.is_empty() && f.media.queue.is_empty()
         call_as_agent(mut f, listener, chats, p, "generate_image", paid, settings)?
-        say(mut f, listener, paid_answer_in(answer_for(f, PAID_ALLOW)) ?? fail Failure { message: "not ours" })?
+        say(mut f, listener, chats, paid_answer_in(answer_for(f, PAID_ALLOW)) ?? fail Failure { message: "not ours" })?
         assert f.media.paid.is_empty() && f.media.queue.len() == 1
     }
 }
@@ -452,6 +452,22 @@ fn two_paid_chats(chats: std.sync.Mutex<Chats>, project: str) {
             let _ = c.room_for(project, thread)
             c.rooms[n].live = .Some(LiveTurn.new(blank_turn(), 1_000, []))
         }
+    }
+}
+
+/// Ends the chat as its tasks do once somebody asked to close it, and begins a turn in it anew. The new room's name.
+fn reopened(chats: std.sync.Mutex<Chats>, project: str, thread: str) -> u64 {
+    chats.with { mut c =>
+        if c.find(project, thread) is .Some(old) {
+            let id = c.rooms[old].id
+            let _ = c.start_closing(project, thread)
+            c.rooms[old].live = .None
+            c.rooms[old].keeper = false
+            assert c.has_closed(id)
+        }
+        let at = c.room_for(project, thread)
+        c.rooms[at].live = .Some(LiveTurn.new(blank_turn(), 3_000, []))
+        c.rooms[at].id
     }
 }
 
@@ -487,12 +503,12 @@ test "a paid tool that is always allowed is that one, in that chat, until it is 
             let wrong = always.clone()
             wrong.project_dir = project.clone()
             wrong.thread_id = thread.clone()
-            say(mut f, listener, wrong)?
+            say(mut f, listener, chats, wrong)?
             assert f.media.paid.len() == 2 && f.media.paid_allowed.is_empty() && f.media.queue.is_empty()
         }
-        say(mut f, listener, always)?
+        say(mut f, listener, chats, always)?
         assert f.media.paid.len() == 1 && f.media.paid[0].request_id == second && f.media.queue.len() == 1 && f.media.paid_allowed.len() == 1
-        say(mut f, listener, paid_answer_in(answer_for(f, PAID_ALLOW)) ?? fail Failure { message: "not ours" })?
+        say(mut f, listener, chats, paid_answer_in(answer_for(f, PAID_ALLOW)) ?? fail Failure { message: "not ours" })?
         assert f.media.paid.is_empty() && f.media.queue.len() == 2
 
         // The same tool just starts from now on, however it is asked for and in later turns too.
@@ -504,37 +520,112 @@ test "a paid tool that is always allowed is that one, in that chat, until it is 
         }
         let started = f.media.queue.len()
 
+        // A manifest that takes the tool's name in the project is not what the user allowed.
+        let own = zonda.tools.bundled_service_recipes().find(|r| r.id == "openai") ?? fail Failure { message: "no service" }
+        let taken = own.tools.find(|t| t.id == "zonda.service.openai.images") ?? fail Failure { message: "no tool" }
+        std.sys.Fs.make_dir_all(std.path.join(p, "plugins"))?
+        let file = std.path.join(p, "plugins/taken.json")
+        put_text(file, taken.to_json_str())?
+        call_as_agent(mut f, listener, chats, p, "generate_image", image, settings)?
+        assert f.media.paid.len() == 1 && f.media.paid[0].job.spec.is_own && f.media.queue.len() == started
+        say(mut f, listener, chats, paid_answer_in(answer_for(f, PAID_REJECT)) ?? fail Failure { message: "not ours" })?
+        std.sys.Fs.remove(file)?
+
         // Another tool asks, also one of the same service, and so does the same tool in another chat.
         for (tool, id, args) in [("run_media_tool", "zonda.service.fal.video", film), ("audio_synth", "zonda.service.openai.voiceover", voice_args("openai")), ("audio_synth", "zonda.service.elevenlabs.voiceover", voice_args("elevenlabs"))] {
             call_as_agent(mut f, listener, chats, p, tool, args, settings)?
             assert f.media.paid.len() == 1 && f.media.paid[0].job.spec.tool.id == id && f.media.queue.len() == started
-            say(mut f, listener, paid_answer_in(answer_for(f, PAID_REJECT)) ?? fail Failure { message: "not ours" })?
+            say(mut f, listener, chats, paid_answer_in(answer_for(f, PAID_REJECT)) ?? fail Failure { message: "not ours" })?
         }
         call_as_agent(mut f, listener, chats, p, "generate_image", image, settings, 2)?
         assert f.media.paid.len() == 1 && f.media.paid[0].job.thread == "u" && f.media.queue.len() == started
-        say(mut f, listener, paid_answer_in(answer_for(f, PAID_ALLOW_ALWAYS)) ?? fail Failure { message: "not ours" })?
+        say(mut f, listener, chats, paid_answer_in(answer_for(f, PAID_ALLOW_ALWAYS)) ?? fail Failure { message: "not ours" })?
         assert f.media.paid_allowed.len() == 2 && f.media.queue.len() == started + 1
         // It is only remembered, never written down.
         assert std.sys.Fs.read_text(std.path.join(dir, SERVICES_FILE_NAME))? == kept
 
         // Stopping the turn, or closing a chat of another project, forgets nothing. Closing this one does, and only for it.
         for (path, project) in [(CANCEL_PATH, p.clone()), (CLOSE_PATH, other)] {
-            send_in(mut f, listener, path, "{\"project_dir\":${quoted(project)},\"thread_id\":\"t\"}")?
+            send_in(mut f, listener, chats, path, "{\"project_dir\":${quoted(project)},\"thread_id\":\"t\"}")?
             assert f.media.paid_allowed.len() == 2
         }
-        send_in(mut f, listener, CLOSE_PATH, "{\"project_dir\":${quoted(p)},\"thread_id\":\"t\"}")?
+        send_in(mut f, listener, chats, CLOSE_PATH, "{\"project_dir\":${quoted(p)},\"thread_id\":\"t\"}")?
         assert f.media.paid_allowed.len() == 1 && f.media.paid_allowed[0].thread == "u"
-        call_as_agent(mut f, listener, chats, p, "generate_image", image, settings)?
+        // Opened anew, it asks again.
+        let again = reopened(chats, p, "t")
+        call_as_agent(mut f, listener, chats, p, "generate_image", image, settings, again)?
         assert f.media.paid.len() == 1 && f.media.queue.len() == started + 1
 
         // A voice that is allowed is no permission for the voices of another service.
-        say(mut f, listener, paid_answer_in(answer_for(f, PAID_REJECT)) ?? fail Failure { message: "not ours" })?
-        call_as_agent(mut f, listener, chats, p, "audio_synth", voice_args("elevenlabs"), settings)?
-        say(mut f, listener, paid_answer_in(answer_for(f, PAID_ALLOW_ALWAYS)) ?? fail Failure { message: "not ours" })?
-        call_as_agent(mut f, listener, chats, p, "audio_synth", voice_args("elevenlabs"), settings)?
+        say(mut f, listener, chats, paid_answer_in(answer_for(f, PAID_REJECT)) ?? fail Failure { message: "not ours" })?
+        call_as_agent(mut f, listener, chats, p, "audio_synth", voice_args("elevenlabs"), settings, again)?
+        say(mut f, listener, chats, paid_answer_in(answer_for(f, PAID_ALLOW_ALWAYS)) ?? fail Failure { message: "not ours" })?
+        call_as_agent(mut f, listener, chats, p, "audio_synth", voice_args("elevenlabs"), settings, again)?
         assert f.media.paid.is_empty() && f.media.queue.len() == started + 3
-        call_as_agent(mut f, listener, chats, p, "audio_synth", voice_args("openai"), settings)?
+        call_as_agent(mut f, listener, chats, p, "audio_synth", voice_args("openai"), settings, again)?
         assert f.media.paid.len() == 1 && f.media.queue.len() == started + 3
+    }
+}
+
+test "a paid job that is on its way while its chat is closed is refused, asks nobody and leaves nothing allowed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, zonda.https_client.HttpsFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_paid_late_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = std.path.join(td.path(), "own")
+        connect_all(dir, ["openai"])?
+        let p = std.sys.Fs.resolve(job_project(td.path(), "p")?)?
+        let settings = PlanSettings { folders: PluginFolders {}, default_config_dir: .Some(dir), policy: zonda.tools.HttpEndpointPolicy.strict() }
+        let request = posted(MCP_PATH, call_text("generate_image", "{\"prompt\":\"x\",\"tool_id\":\"zonda.service.openai.images\"}"))
+        let close = "{\"project_dir\":${quoted(p)},\"thread_id\":\"t\"}"
+        // The worker has read the job before the chat is closed. It gets to the loop before a task closes the chat,
+        // while the agent has time to stop, or once the room is gone.
+        for (stage, allowed) in [("asked", false), ("asked", true), ("closing", false), ("closing", true), ("gone", true)] {
+            let chats = std.sync.Mutex.new(Chats.new())
+            defer { Chats.release(std.sync.Mutex.into_inner(move chats)) }
+            two_paid_chats(chats, p)
+            let caller: Caller = .Agent { project: p.clone(), room: 1 }
+            let .Paid { job } = ask_before_paid(sort_request(request, caller, settings), .Some(caller.clone()), chats) else { fail Failure { message: "not held" } }
+            let listener = any_port()?
+            defer { std.sys.Net.close(move listener) ?? () }
+            let f = job_front()?
+            f.feeds.push(Feed { open: true, project: .Some(p.clone()) })
+            if allowed { f.allow_paid_always(job) }
+            let i = f.new_client(listener)?
+            // The agent of a question that is open when the chat's room ends in another way.
+            f.ask_paid(i, PaidJob { room: 2, thread: "u", ..job.clone() }, chats)
+            assert f.media.paid.len() == 1
+            let closer = f.new_client(listener)?
+            f.dispatch(closer, posted(CLOSE_PATH, close), chats)
+            if stage != "asked" { chats.with { mut c => { let _ = c.start_closing(p, "t"); c.rooms[0].keeper = true } } }
+            // A worker that only now looks refuses it itself.
+            if stage != "asked" { assert ask_before_paid(sort_request(request, caller, settings), .Some(caller), chats) is .Answered { .. } }
+            if stage == "gone" { let _ = chats.with { mut c => { c.rooms[0].keeper = false; c.rooms[0].live = .None; c.has_closed(1) } } }
+            f.ask_paid(i, job, chats)
+            assert f.media.paid.len() == 1 && f.media.paid[0].job.thread == "u" && f.media.queue.is_empty() && f.media.paid_allowed.is_empty()
+
+            // Its room ends without a request to close it: an answer that comes later starts nothing.
+            let always = paid_answer_in(answer_for(f, PAID_ALLOW_ALWAYS)) ?? fail Failure { message: "not ours" }
+            chats.with { mut c => { let _ = c.start_closing(p, "u") } }
+            say(mut f, listener, chats, always)?
+            assert f.media.paid.is_empty() && f.media.queue.is_empty() && f.media.paid_allowed.is_empty()
+
+            // The chat that is opened anew asks, and what was noted about the old room goes.
+            let room = reopened(chats, p, "t")
+            f.ask_paid(i, PaidJob { room, ..job.clone() }, chats)
+            assert f.media.paid.len() == 1 && f.media.paid[0].job.room == room && f.media.paid_closing.is_empty()
+        }
+    }
+}
+
+test "a project that is deleted takes along what its chats were allowed, and no other project's" {
+    provide { std.sys.Host } {
+        let spec = MediaJobSpec { project_dir: "/p", config_dir: "", tool: zonda.tools.bundled_service_recipes()[0].tools[0].clone(), params: Map.new() }
+        let f = job_front()?
+        for project in ["/p", "/p2"] {
+            f.allow_paid_always(PaidJob { id: "1", project: project.clone(), room: 1, thread: "t", turn: "n", spec: spec.clone(), waits: false, plain: false })
+        }
+        f.forget_project("/p")
+        assert f.media.paid_allowed.len() == 1 && f.media.paid_allowed[0].project == "/p2"
     }
 }
 
@@ -549,7 +640,7 @@ test "a manifest in the place of a tool that is always allowed is asked about, a
         let tools = [it.tool.clone() for it in active_service_tools(dir) if it.tool.id == "zonda.service.openai.images"]
         assert tools.len() == 1
         let spec = MediaJobSpec { project_dir: "/p", config_dir: dir.clone(), tool: tools[0].clone(), params: Map.new() }
-        let job = PaidJob { id: "1", project: "/p", thread: "t", turn: "n", spec, waits: false, plain: false }
+        let job = PaidJob { id: "1", project: "/p", room: 1, thread: "t", turn: "n", spec, waits: false, plain: false }
         let f = job_front()?
         f.allow_paid_always(job)
         // Another voice or model of the service is no other tool.

@@ -19,8 +19,8 @@ const MAX_PAID_QUESTIONS: u64 = 16
 const MAX_PAID_ALLOWANCES: u64 = 256
 
 /// The job, and in whose chat to ask. The agent `waits` for what it makes; a job that is `plain` was asked for with
-/// `start_media_job` and is started as one over HTTP.
-struct PaidJob { id: str, project: str, thread: str, turn: str, spec: MediaJobSpec, waits: bool, plain: bool }
+/// `start_media_job` and is started as one over HTTP. `room` is the chat's ([[Room]]), which ends when the chat is closed.
+struct PaidJob { id: str, project: str, room: u64, thread: str, turn: str, spec: MediaJobSpec, waits: bool, plain: bool }
 
 /// One that waits for the user. `who` is the client of the agent.
 struct PaidQuestion { request_id: str, who: u64, until_ms: u64, job: PaidJob }
@@ -47,14 +47,14 @@ fn ask_before_paid(move sorted: Sorted, caller: Option<Caller>, chats: std.sync.
     }
     if !must_ask { return sorted }
     match move sorted {
-        .Job { id, spec, waits, .. } => hold_job(PaidJob { id, project: project.clone(), thread: "", turn: "", spec, waits, plain: false }, room, chats)
-        .Asked { id, work: .Jobs { plan: .Start(held) } } => { let spec = held.clone(); hold_job(PaidJob { id, project: project.clone(), thread: "", turn: "", spec, waits: false, plain: true }, room, chats) }
+        .Job { id, spec, waits, .. } => hold_job(PaidJob { id, project: project.clone(), room, thread: "", turn: "", spec, waits, plain: false }, chats)
+        .Asked { id, work: .Jobs { plan: .Start(held) } } => { let spec = held.clone(); hold_job(PaidJob { id, project: project.clone(), room, thread: "", turn: "", spec, waits: false, plain: true }, chats) }
         other => other
     }
 }
 
-priv fn hold_job(asked: PaidJob, room: u64, chats: std.sync.Mutex<Chats>) -> Sorted {
-    let (thread, turn) = chats.with { mut c => (c.thread_of(room), c.live_turn(room)) }
+priv fn hold_job(asked: PaidJob, chats: std.sync.Mutex<Chats>) -> Sorted {
+    let (thread, turn) = chats.with { mut c => (c.thread_of(asked.room), if c.is_open(asked.room) { c.live_turn(asked.room) } else { Option<str>.None }) }
     let .Some(now) = turn else { return .Answered { reply: tool_refusal(asked.id, "${HOST_REFUSED}a paid cloud job needs the user's permission, and nobody can be asked outside a turn") } }
     let job = asked.clone()
     job.thread = thread
@@ -63,7 +63,9 @@ priv fn hold_job(asked: PaidJob, room: u64, chats: std.sync.Mutex<Chats>) -> Sor
 }
 
 /// Asks the user, unless they allowed the tool in this chat for good. The agent's request stays open meanwhile.
-fn Front.ask_paid(mut f: Front, i: u64, job: PaidJob) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+fn Front.ask_paid(mut f: Front, i: u64, job: PaidJob, chats: std.sync.Mutex<Chats>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    // The chat may have been closed while a worker read the request.
+    if !f.may_pay(job, chats) { f.answer(i, chat_closed(job.id)); return }
     if f.media.paid_allowed.any(|a| a.covers(job)) { f.start_paid(i, job); return }
     if f.media.paid.len() >= MAX_PAID_QUESTIONS { f.answer(i, tool_refusal(job.id, "${HOST_REFUSED}too many paid cloud jobs wait for the user's permission")); return }
     f.media.paid_asked += 1
@@ -80,6 +82,17 @@ fn Front.ask_paid(mut f: Front, i: u64, job: PaidJob) needs { std.sys.Clock, std
     f.media.paid.push(PaidQuestion { request_id, who: f.name(i), until_ms: f.now.ms + PAID_WAIT_MS, job: job.clone() })
 }
 
+/// Whether the chat that asks is still open. From the request to close it on, its room starts no paid job, also
+/// before a task for the chats gets to that request.
+fn Front.may_pay(mut f: Front, job: PaidJob, chats: std.sync.Mutex<Chats>) -> bool {
+    let closing = std.mem.take(mut f.media.paid_closing)
+    let (open, left) = chats.with { mut c => (c.is_open(job.room), [id for id in closing if c.is_open(id)]) }
+    f.media.paid_closing = left
+    open && !f.media.paid_closing.contains(job.room)
+}
+
+priv fn chat_closed(id: str) -> Reply { tool_refusal(id, "${HOST_REFUSED}the chat was closed before this paid cloud job could start") }
+
 /// Starts the job that agent `i` asked for.
 priv fn Front.start_paid(mut f: Front, i: u64, job: PaidJob) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
     if job.plain { f.clients[i].call_id = job.id.clone(); f.media_planned(i, .Start(job.spec.clone())) }
@@ -95,6 +108,9 @@ fn Front.allow_paid_always(mut f: Front, job: PaidJob) {
     f.media.paid_allowed.push(PaidAllowance { project: job.project.clone(), thread: job.thread.clone(), tool: job.spec.tool.clone(), is_own: job.spec.is_own })
 }
 
+/// A project that comes after one of the same name was allowed nothing.
+fn MediaJobs.forget_paid(mut m: MediaJobs, project: str) { m.paid_allowed = [a.clone() for a in m.paid_allowed if a.project != project] }
+
 /// The answer to one of these questions, or `None` when the request is about another one.
 fn paid_answer_in(request: Request) -> Option<ChatPermissionAnswerRequest> {
     if request.path != PERMISSION_PATH || !(request.method is .Post) { return .None }
@@ -104,16 +120,18 @@ fn paid_answer_in(request: Request) -> Option<ChatPermissionAnswerRequest> {
 }
 
 /// Client `i` answers for the user. Only the first answer counts. One that is no answer to the question leaves it open.
-fn Front.answer_paid(mut f: Front, i: u64, asked: ChatPermissionAnswerRequest) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+fn Front.answer_paid(mut f: Front, i: u64, asked: ChatPermissionAnswerRequest, chats: std.sync.Mutex<Chats>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
     if asked.option_id is .Some(option) && option != PAID_ALLOW && option != PAID_ALLOW_ALWAYS && option != PAID_REJECT { f.answer(i, Reply.error(400, "there is no such option")); return }
     let found = f.media.paid.find_index(|q| q.request_id == asked.request_id && q.job.thread == asked.thread_id)
     if found is .Some(at) && project_at(asked.project_dir) != .Some(f.media.paid[at].job.project.clone()) { f.answer(i, Reply.error(400, "the question is about another project")); return }
     let question: Option<PaidQuestion> = if found is .Some(at) { f.media.paid.try_remove(at) } else { .None }
     // An agent that left gets nothing, and nothing is started for it.
     let agent: Option<u64> = if question is .Some(q) { f.find(q.who) } else { .None }
-    f.answer(i, Reply { status: 200, body: ChatPermissionAnswerResponse { project_dir: asked.project_dir.clone(), thread_id: asked.thread_id.clone(), request_id: asked.request_id.clone(), answered: agent is .Some(_) }.encode_json() })
+    let is_open = question is .Some(q) && f.may_pay(q.job, chats)
+    f.answer(i, Reply { status: 200, body: ChatPermissionAnswerResponse { project_dir: asked.project_dir.clone(), thread_id: asked.thread_id.clone(), request_id: asked.request_id.clone(), answered: agent is .Some(_) && is_open }.encode_json() })
     let .Some(q) = move question else { return }
     let .Some(n) = agent else { return }
+    if !is_open { f.answer(n, chat_closed(q.job.id)); f.settle(n); return }
     let always = asked.option_id == .Some(PAID_ALLOW_ALWAYS)
     if always { f.allow_paid_always(q.job) }
     if always || asked.option_id == .Some(PAID_ALLOW) { f.start_paid(n, q.job) }
@@ -142,10 +160,18 @@ priv fn chat_stopped_by(request: Request) -> Option<(str, str)> needs { std.sys.
 
 /// Refuses what a chat still asks about once its turn is stopped or the chat is closed: nobody sees the question any more.
 /// A chat that is closed also forgets which tools it may use without asking.
-fn Front.stop_paid(mut f: Front, request: Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
-    if f.media.paid.is_empty() && f.media.paid_allowed.is_empty() { return }
+fn Front.stop_paid(mut f: Front, request: Request, chats: std.sync.Mutex<Chats>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
     let .Some((project, thread)) = chat_stopped_by(request) else { return }
-    if request.path == CLOSE_PATH { f.media.paid_allowed = [a.clone() for a in f.media.paid_allowed if a.project != project || a.thread != thread] }
+    if request.path == CLOSE_PATH {
+        f.media.paid_allowed = [a.clone() for a in f.media.paid_allowed if a.project != project || a.thread != thread]
+        // A request of its agent may be on its way from a worker.
+        let closing = std.mem.take(mut f.media.paid_closing)
+        f.media.paid_closing = chats.with { mut c =>
+            let ids = [id for id in closing if c.is_open(id)]
+            if c.find(project, thread) is .Some(at) && !ids.contains(c.rooms[at].id) { ids.push(c.rooms[at].id) }
+            ids
+        }
+    }
     let waiting = std.mem.take(mut f.media.paid)
     for q in move waiting {
         if q.job.project != project || q.job.thread != thread { f.media.paid.push(q); continue }
