@@ -420,6 +420,45 @@ test "run_media_tool_subprocess handles output_prefix, output_path, oversized fi
     }
 }
 
+// A bare name must never mean a program in the working folder. The system reads the real `PATH`, so this
+// test starts itself again with a relative entry in it, in a folder that brings such a program.
+test "a tool that is not installed is not replaced by a program in the working folder" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("ZONDA_PLANTED_FOLDER") is .Some(folder) {
+            let tool = zonda.tools.MediaToolManifest {
+                schema_version: zonda.tools.PLUGIN_MANIFEST_SCHEMA_VERSION, id: "mock.planted", name: "Planted", version: "0.1.0",
+                kind: .Transcribe, args_template: [], output_format: .WhisperJson,
+                backend: .Some(.Subprocess(zonda.tools.SubprocessBackendConfig {
+                    binary: "zonda-planted-tool", args_template: ["{audio_path}"], env: Map.new(), timeout_ms: 5_000, max_output_bytes: 4096, output_extension: .None,
+                })),
+            }
+            let res = try run_media_tool_subprocess(tool, "${folder}/a.wav", "en", .None)
+            assert res is .Err(.Io { path: "zonda-planted-tool", kind: "NotFound", .. })
+            // With a slash it is a file that the tool's author chose, and one on an absolute entry is found.
+            assert locate_tool_binary("bin/zonda-planted-tool", "/usr/bin")? == "bin/zonda-planted-tool"
+            assert locate_tool_binary("zonda-planted-tool", "bin:${folder}/bin")? == "${folder}/bin/zonda-planted-tool"
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("zonda-rt-planted-")?
+        defer tmp.close_quiet()
+        std.sys.Fs.make_dir_all(tmp.join("bin")?)?
+        let planted = tmp.join("bin/zonda-planted-tool")?
+        std.sys.write_text(planted, "#!/bin/sh\n: > '${tmp.path()}/ran'\n")?
+        let chmod = std.sys.command("chmod")
+        chmod.args = ["+x", planted]
+        let _ = std.sys.Process.run_status(chmod)?
+
+        let again = std.sys.command(std.sys.Fs.resolve("/proc/self/exe")?)
+        let args = std.text.from_utf8_lossy(std.sys.Fs.read("/proc/self/cmdline")?).split("\0")
+        // The last argument ends in a NUL too, so the last piece is empty.
+        again.args = args.slice(1, args.len() - 1)
+        again.cwd = tmp.path()
+        again.env = .Some(["PATH=bin:/usr/bin:/bin", "ZONDA_PLANTED_FOLDER=${tmp.path()}"])
+        assert std.sys.Process.run_status(again)?.status is .Code { code: 0 }
+        assert !std.sys.Fs.exists(tmp.join("ran")?)?
+    }
+}
+
 test "allocate_temp_audio_wav_path sanitizes stems and read_bounded_output_file rejects non-files" {
     assert sanitize_single_segment_stem("hello/world\\..\\a") == "hello_world____a"
     assert sanitize_single_segment_stem("   ") == "audio"

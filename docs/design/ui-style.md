@@ -1,6 +1,6 @@
 # Zonda UI style
 
-How Zonda's window looks, and why. The design itself is `docs/design/workbench-spec.md`; this is what to follow when building a panel. The values live in `apps/kit/theme.blood`, and `apps/kit_gallery` shows every piece in both looks.
+How Zonda's window looks, and why. The design itself is `docs/design/workbench-spec.md`; this is what to follow when building a panel. The values live in `apps/kit/theme.blood`, and `apps/kit_gallery` shows every piece in every state: `tools/blood build kit_gallery.main -o out/kit_gallery`, then `out/kit_gallery --look light`.
 
 The idea: a quiet workbench. The picture is the only loud thing on screen, panes float around it on a plain stage, and words say what things do.
 
@@ -12,11 +12,11 @@ Take colours only from `desk.theme`. Every token is opaque, has one job, and exi
 |---|---|
 | `bg_canvas` | The stage: what the panes float on |
 | `bg_surface` | A pane, a menu, a dialog |
-| `bg_surface_raised` | A button, the chosen tab |
+| `bg_surface_raised` | A button, a code block |
 | `bg_surface_hover` | Whatever the pointer is over |
 | `bg_input` | What you type into |
 | `accent`, `accent_ink` | The one main action, and letters on it; where the keyboard is |
-| `accent_soft` | Behind the chosen row |
+| `accent_soft` | Behind what is chosen: a row, a tab, a chip, a button that stays on |
 | `text_primary`, `text_secondary`, `text_muted` | Content; what matters less; hints and headings |
 | `text_disabled` | Words on what can't be used now: 3 to 1 or more |
 | `status_ok`, `status_warn`, `status_error` | Done; needs a look; failed or can't be undone. Each has a `_soft` for behind a message |
@@ -26,13 +26,44 @@ Take colours only from `desk.theme`. Every token is opaque, has one job, and exi
 - Never write a colour in a panel. The exception is what the document holds: page colours, swatches, safe zones.
 - Don't check only the dark look.
 
+## Values
+
+No panel writes a corner, a gap, a letter size or a height as a number: it takes the name from `kit`.
+
+| | Values |
+|---|---|
+| Corners | `RADIUS_PANE` 16: panes, menus, dialogs, drawers, the command bar. `RADIUS_CONTROL` 8: what is pressed, typed into or chosen, and boxes inside a pane. `RADIUS_SMALL` 4: small marks, and controls inside such a box |
+| Gaps and padding | `SPACE_HAIR` 2, `SPACE_XS` 4, `SPACE_SM` 8, `SPACE_MD` 12, `SPACE_LG` 16, `SPACE_XL` 24 |
+| Between panes, and to the window's edge | `SPACE_GAP` 8, from `pkg/layout` |
+| Letters | `TYPE_TINY_PT` 11, `TYPE_SMALL_PT` 12, `TYPE_UI_PT` and `TYPE_BODY_PT` 13, `TYPE_NAME_PT` and `TYPE_BAR_PT` 15, `TYPE_TITLE_PT` 18 |
+| Heights | `CONTROL_SM` 24 in rows, `CONTROL_MD` 28, `CONTROL_LG` 32 for fields, tabs, rows and the end of a form. `ROW_TWO_LINES` 48 |
+| Icons | `ICON_ARROW` 12 beside words, `ICON_ROW` 14 in a row and a button 24 high, `ICON_BUTTON` 16 in a larger button, `ICON_MAIN` 18 for a Play 32 high |
+| Lines | `OUTLINE_W` 2, `HAIRLINE_W` 1 |
+
 ## Shape and room
 
-- Panes and whatever floats: `RADIUS_PANE` (16). What is pressed, typed into or chosen: `RADIUS_CONTROL` (10). Marks inside a control: `RADIUS_SMALL` (6). The command bar, Export and tabs are pills.
-- Panes have no border and stand 10 apart. The gap is the splitter; it shows only under the pointer or the keyboard.
+- **A corner inside another is the outer one minus the room between them** (`kit.inner_corner`), and never less than 4. So what stands 8 inside a pane's corner has 8, and what stands in a box inside a pane has 4: Send in the message box, a button in a banner. Say `in_box: true` for those.
+- Nothing is a pill. Only what is truly round is round: Play, sliders, switches, scroll bars, dots.
+- Panes have no border. The gap between them is the splitter; it shows only under the pointer or the keyboard.
 - Only what floats over the panes has a shadow (`kit.float_style`). A menu has no scrim; a dialog has one.
 - No box that only groups. Use room: 4 between related controls, 8 inside a group, 12 to 16 between groups.
-- Controls are 28 to 32 high, small ones inside a row 24.
+- A heading, a field and a row keep 8 free before their words, so that words below each other start on one line.
+- A piece knows how wide it is: `kit.button_width`, `chip_width`, `badge_width`, and `ButtonSize.pad`. Don't add its padding by hand.
+
+## States
+
+Every piece says its state in the same way (`apps/kit/states.blood`), in both looks:
+
+| State | Look |
+|---|---|
+| At rest | Its own fill, or none |
+| Pointed at | `bg_surface_hover`; what throws something away `status_error_soft`; a field gets an edge instead, for its fill says that one types there |
+| Pressed | The fill as at rest, and an outline of 2 in `accent` |
+| On the keyboard | The same as pressed: `ui` has one set of colours for both. The outline takes no room, so nothing moves |
+| Chosen | `accent_soft` behind `text_primary`, also under the pointer |
+| Off | Words in `text_disabled`. A row, a tab and a quiet button have no fill, the others that of a button |
+
+What is filled with a strong colour (the main button, Play) draws back from the outline, which would not be seen on it. What it stands on is seen between the two.
 
 ## Letters
 
@@ -48,12 +79,15 @@ Side panes are narrow and Spanish is longer than English. Use `line` for what ma
 | `kit.button_secondary` | Other actions that need to be seen |
 | `kit.button_quiet` | Actions beside a heading or in a row |
 | `kit.button_danger` | What can't be undone |
+| `kit.icon_button` | A button with an icon, where a word has no room or everyone knows the icon |
 | `kit.tab_bar` | Tabs of a pane |
-| `kit.list_row` | Anything chosen from a list |
+| `kit.section_heading` | What the things below it are, how many, and an action at the end |
+| `kit.list_row`, `kit.row` | Anything chosen from a list; `row` for one that holds something else than words |
+| `kit.chip`, `kit.badge` | A small choice that is on or off; a word about a state, which can't be pressed |
 | `kit.popover`, `kit.menu` | What opens beside a control |
 | `kit.drawer`, `kit.dialog` | What needs the whole attention |
 
-- Words, not icons. An arrow for "opens" or "folds", play and close may be icons, each with a label and a tooltip.
+- Words, not icons (`kit.Icon` has all there are). An arrow for "opens" or "folds", play and close may be icons, each with a label and a tooltip.
 - Every control has a label (`probe.note .Label`), can be reached and used with the keyboard, and shows that it has the focus.
 - Something chosen is marked by its fill, not by a stripe or an outline.
 - Something that can't be used now stays in place, with its words in `text_disabled` and `v.describe(ui.DISABLED, "")`. Don't fade it with `opacity`: its words get too faint.

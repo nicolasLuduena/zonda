@@ -12,6 +12,7 @@ tools/heavy harness/soak/run soak out/zondad --minutes 10 --cli out/zonda
 changes by another program. It compares what was answered, what two followers heard and what is on disk.
 Then another program changes the files 60 times at any moment, and followers must hear of every such change.
 A new project whose `.gitignore` is a pipe must be refused at once, and a killed daemon must lose nothing.
+Agents and media tools must get no file that the daemon has open, not even one that it was started with.
 
 `soak` lets 18 clients edit two projects at once, over HTTP and as an agent, and for each `--cli` one more per
 project, in a process per edit. Every answered edit is written down with its revisions. In the end these must

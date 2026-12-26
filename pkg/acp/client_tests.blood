@@ -252,6 +252,46 @@ test "find_program_in_path_list_searches_explicit_override_path" {
     }
 }
 
+/// Starts this test program again with the project's folder in `variable`, where `bin` has a program of each
+/// of these names, and says whether the test passed there and none of them ran. The system would find them,
+/// as `PATH` has a relative entry. It reads the real `PATH`, hence the second start.
+fn runs_nothing_planted(names: [str], variable: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("zonda-planted")?
+    defer tmp.close_quiet()
+    std.sys.Fs.make_dir_all(tmp.join("bin")?)?
+    for name in names {
+        let planted = "${tmp.path()}/bin/$name"
+        std.sys.write_text(planted, "#!/bin/sh\n: > '${tmp.path()}/ran'\n")?
+        let chmod = std.sys.command("chmod")
+        chmod.args = ["+x", planted]
+        let _ = std.sys.Process.run_status(chmod)?
+    }
+    let again = std.sys.command(std.sys.Fs.resolve("/proc/self/exe")?)
+    let args = std.text.from_utf8_lossy(std.sys.Fs.read("/proc/self/cmdline")?).split("\0")
+    // The last argument ends in a NUL too, so the last piece is empty.
+    again.args = args.slice(1, args.len() - 1)
+    again.env = .Some(["PATH=bin:/usr/bin:/bin", "$variable=${tmp.path()}"])
+    let passed = std.sys.Process.run_status(again)?.status is .Code { code: 0 }
+    passed && !std.sys.Fs.exists(tmp.join("ran")?)?
+}
+
+test "an agent that is not installed is not replaced by a program that the project brings" {
+    provide { std.sys.Host } {
+        // A backslash is a letter like any other here, and does not make a name a path.
+        let names = ["zonda-planted-agent", "zonda\\planted-agent"]
+        if std.sys.Env.var("ZONDA_PLANTED_PROJECT") is .Some(project) {
+            for name in names {
+                match (try AcpSession.spawn(AgentProfile.custom(.Codex, name, []), project, [])) {
+                    .Ok(session) => { session.close(); assert false }
+                    .Err(e) => assert e is .Io { path, kind: "NotFound", .. } && path == name,
+                }
+            }
+            return
+        }
+        assert runs_nothing_planted(names, "ZONDA_PLANTED_PROJECT")?
+    }
+}
+
 /// A clock that is fast, for what takes long.
 priv layer HurriedClock: std.sys.Clock needs { std.sys.Clock } {
     fn now() -> u64 { std.sys.Clock.now() * 5 }

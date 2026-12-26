@@ -13,7 +13,7 @@ The frame (top bar with the command bar, three panes, shortcuts, language, the c
 | `facts.blood` | What is worked out from the whole project, once each time it changes; which rows of a long list to build |
 | `times.blood` | When something happened, in words and in the person's own time |
 | `bridge.blood` | The thread that talks to `zondad` |
-| `widgets.blood`, `signs.blood` | Small pieces that `apps/kit` lacks, and the small signs with their buttons |
+| `widgets.blood`, `signs.blood` | Small pieces that `apps/kit` lacks, and the buttons in rows that have one of its icons |
 | `pictures.blood` | The thread that makes the small pictures of outputs and files, kept until what they show changes or the window gives them back. A file without a picture (`Nothing`) can be used like any other; only one whose content can't be read (`Unreadable`) can't |
 | `launch.blood`, `main.blood` | Command line, window, headless run |
 

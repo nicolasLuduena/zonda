@@ -71,7 +71,7 @@ int32_t export_bgra8_unpremultiply_to_rgba8(
 }
 
 static int64_t read_proc_status_kb(const char *field_prefix) {
-    FILE *f = fopen("/proc/self/status", "r");
+    FILE *f = fopen("/proc/self/status", "re");
     if (!f) return -1;
     char line[256];
     size_t plen = strlen(field_prefix);

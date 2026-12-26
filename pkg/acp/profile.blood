@@ -355,12 +355,14 @@ pub fn AgentProfile.validate(p: AgentProfile) fails { AcpError } {
 /// Prefers executable regular files (matching POSIX `execvp`), falling back to the first
 /// regular file so callers still get `PermissionDenied` rather than `NotFound` when only a
 /// non-executable entry matches.
+/// Entries that are not absolute are skipped, unlike there: they mean a place in the working folder,
+/// which may be a downloaded project that brings a program of this name.
 pub fn find_program_in_path_list(name: str, path_var: str) -> Option<str> needs { std.sys.Fs } {
     if name.is_empty() || path_var.is_empty() { return .None }
     let dirs = std.path.split_paths(path_var)
     let first_regular: Option<str> = .None
     for dir in dirs {
-        if dir.is_empty() { continue }
+        if !std.path.is_abs_in(std.path.host_flavor(), dir) { continue }
         let candidate = std.path.join(dir, name)
         if profile_is_executable_file(candidate) {
             return .Some(candidate)
@@ -372,11 +374,25 @@ pub fn find_program_in_path_list(name: str, path_var: str) -> Option<str> needs 
     first_regular
 }
 
-/// Looks up a bare program name on `PATH`, the way the OS would when spawning it.
+/// Looks up a bare program name on `PATH`: see [[find_program_in_path_list]].
 pub fn find_program_on_path(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     if name.is_empty() { return .None }
     let .Some(path_var) = std.sys.Env.var("PATH") else { return .None }
     find_program_in_path_list(name, path_var)
+}
+
+/// The file to start for `profile`: a path as it is, a bare name from the absolute entries of `PATH`.
+/// A bare name is never left to `posix_spawnp`: it searches the daemon's own `PATH` even when
+/// `profile.env` has another one, and takes a relative entry for a place in the working folder, where a
+/// downloaded project may bring a program of this name.
+fn resolve_spawn_program(profile: AgentProfile) -> str needs { std.sys.Env, std.sys.Fs } fails { AcpError } {
+    let name = profile.program
+    if name.contains("/") || (std.path.host_flavor() is .Windows && name.contains("\\")) { return name.clone() }
+    let path = profile.env.lookup("PATH") ?? std.sys.Env.var("PATH") ?? ""
+    match find_program_in_path_list(name, path) {
+        .Some(found) => found,
+        .None => fail io_error_to_acp(name, std.sys.io(.NotFound, name)),
+    }
 }
 
 /// Locates the deterministic `zonda-mock-acp` binary (`apps/mock_acp`) via `ZONDA_MOCK_ACP_BIN`,
@@ -419,16 +435,7 @@ pub fn find_mock_acp_binary() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Pr
             }
         }
     }
-    if std.sys.Env.var("PATH") is .Some(path_var) {
-        for dir in std.path.split_paths(path_var) {
-            // An empty or relative entry means a place in the working folder.
-            if !std.path.is_abs_in(std.path.host_flavor(), dir) { continue }
-            let candidate = std.path.join(dir, exe_name)
-            if profile_is_regular_file(candidate) {
-                return candidate
-            }
-        }
-    }
+    if find_program_on_path(exe_name) is .Some(found) { return found }
     fail AcpError.MockBinaryNotFound
 }
 

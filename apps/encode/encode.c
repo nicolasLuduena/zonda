@@ -662,7 +662,7 @@ static int verify_export_parent_unchanged(
 static int create_staged_temp_file_c(
     const char *temp_path, char *err_buf, size_t err_cap, int32_t *out_errno
 ) {
-    int fd = open(temp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    int fd = open(temp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) {
         int e = errno;
         *out_errno = e;
