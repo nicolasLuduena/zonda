@@ -9,13 +9,13 @@ pub const MIN_LAYER_SCALE: f32 = 0.05
 /// Maximum allowed absolute layer scale factor along either axis during interactive scaling.
 pub const MAX_LAYER_SCALE: f32 = 64.0
 
-/// Default pointer hit radius (in logical points) around a selected Layer's corner scale handles.
+/// Default pointer hit radius (in logical points) around a selected Layer's scale handles.
 pub const DEFAULT_HANDLE_HIT_RADIUS: f32 = 12.0
 
 /// Minimum transform delta required on pointer release to commit a `TransformLayer` Transaction.
 pub const DRAG_COMMIT_EPSILON: f32 = 1.0e-3
 
-/// Visual square size (in logical points) of each rendered corner scale handle.
+/// Visual square size (in logical points) of each rendered scale handle.
 pub const SELECTION_HANDLE_SIZE: f32 = 10.0
 
 /// The angles that `Shift` keeps to while something is rotated, in degrees.
@@ -51,60 +51,93 @@ pub fn text_overflow_badge_key(layer_id: str) -> str {
     "$TEXT_SAFE_MARGIN_BADGE_KEY_PREFIX$layer_id"
 }
 
-/// Corner scale handle of a selected `Layer` bounding box.
+/// What a selected `Layer` is pulled at to be made larger or smaller. The names are those of the frame, which goes
+/// around with a rotated item and stays as it is around a mirrored one.
 @derive(Copy, Eq, Hash, Show)
 pub enum ScaleHandle {
     TopLeft
     TopRight
     BottomLeft
     BottomRight
+    Left
+    Right
+    Top
+    Bottom
 }
 
-/// Canonical corner ordering matching `LayerBounds.corners`.
-pub const ALL_SCALE_HANDLES: [ScaleHandle; 4] = [
-    .TopLeft,
-    .TopRight,
-    .BottomLeft,
-    .BottomRight,
-]
+/// The corners, in the order of `LayerBounds.corners`.
+pub const CORNER_HANDLES: [ScaleHandle; 4] = [.TopLeft, .TopRight, .BottomLeft, .BottomRight]
+pub const SIDE_HANDLES: [ScaleHandle; 4] = [.Left, .Right, .Top, .Bottom]
 
-/// Index into `LayerBounds.corners`.
-pub fn ScaleHandle.corner_index(h: ScaleHandle) -> u64 {
-    match h {
-        .TopLeft => 0u64,
-        .TopRight => 1u64,
-        .BottomLeft => 2u64,
-        .BottomRight => 3u64,
-    }
-}
-
-/// Signed local-axis direction `(+1/-1, +1/-1)` from layer center to this corner.
+/// Where it is, seen from the middle of the frame: -1, 0 or 1 along each of the item's own axes.
 pub fn ScaleHandle.axis_signs(h: ScaleHandle) -> (f64, f64) {
     match h {
         .TopLeft => (-1.0, -1.0),
         .TopRight => (1.0, -1.0),
         .BottomLeft => (-1.0, 1.0),
         .BottomRight => (1.0, 1.0),
+        .Left => (-1.0, 0.0),
+        .Right => (1.0, 0.0),
+        .Top => (0.0, -1.0),
+        .Bottom => (0.0, 1.0),
     }
 }
 
-/// Stable element key for this corner handle.
+pub fn ScaleHandle.is_corner(h: ScaleHandle) -> bool {
+    let (x, y) = h.axis_signs()
+    x != 0.0 && y != 0.0
+}
+
+/// Its place at a frame with these corners, in the order of `LayerBounds.corners`.
+pub fn ScaleHandle.place(h: ScaleHandle, corners: [[f32; 2]; 4]) -> [f32; 2] {
+    let (a, b) = match h {
+        .TopLeft => (0u64, 0u64),
+        .TopRight => (1u64, 1u64),
+        .BottomLeft => (2u64, 2u64),
+        .BottomRight => (3u64, 3u64),
+        .Left => (0u64, 2u64),
+        .Right => (1u64, 3u64),
+        .Top => (0u64, 1u64),
+        .Bottom => (2u64, 3u64),
+    }
+    if a == b { return corners[a] }
+    [corners[a][0] * 0.5 + corners[b][0] * 0.5, corners[a][1] * 0.5 + corners[b][1] * 0.5]
+}
+
+/// Whether going towards `arrow` on the screen, one of the four directions, takes this handle of an item at `deg`
+/// away from the middle (1), back to it (-1), or neither (0).
+pub fn ScaleHandle.goes_out(h: ScaleHandle, deg: f32, arrow: (f64, f64)) -> f32 {
+    let (sx, sy) = h.axis_signs()
+    let (sin_t, cos_t) = exact_sin_cos_deg(deg.to_f64())
+    let along = (sx * cos_t - sy * sin_t) * arrow.0 + (sx * sin_t + sy * cos_t) * arrow.1
+    if along >= 0.5 { 1.0 } else if along <= -0.5 { -1.0 } else { 0.0 }
+}
+
+/// Stable element key for this handle.
 pub fn ScaleHandle.element_key(h: ScaleHandle) -> str {
     match h {
         .TopLeft => "canvas-handle-top-left",
         .TopRight => "canvas-handle-top-right",
         .BottomLeft => "canvas-handle-bottom-left",
         .BottomRight => "canvas-handle-bottom-right",
+        .Left => "canvas-handle-left",
+        .Right => "canvas-handle-right",
+        .Top => "canvas-handle-top",
+        .Bottom => "canvas-handle-bottom",
     }
 }
 
-/// Fluent `.ftl` key for this corner handle's accessible label.
-pub fn ScaleHandle.label_key(h: ScaleHandle) -> str {
+/// Fluent `.ftl` key for this handle's accessible label. A side of a text does something else than other sides.
+pub fn ScaleHandle.label_key(h: ScaleHandle, is_text: bool = false) -> str {
     match h {
         .TopLeft => "canvas-handle-top-left-label",
         .TopRight => "canvas-handle-top-right-label",
         .BottomLeft => "canvas-handle-bottom-left-label",
         .BottomRight => "canvas-handle-bottom-right-label",
+        .Left => if is_text { "canvas-handle-text-left-label" } else { "canvas-handle-left-label" }
+        .Right => if is_text { "canvas-handle-text-right-label" } else { "canvas-handle-right-label" }
+        .Top => "canvas-handle-top-label",
+        .Bottom => "canvas-handle-bottom-label",
     }
 }
 
@@ -113,6 +146,8 @@ pub fn ScaleHandle.label_key(h: ScaleHandle) -> str {
 pub enum DragMode {
     Move
     Scale(ScaleHandle)
+    /// A side of a text: its words wrap at another width, and no scale changes.
+    Wrap(ScaleHandle)
     /// Around the centre of the item, which is where the renderer turns it.
     Rotate
 }
@@ -127,7 +162,7 @@ pub struct LayerBounds {
     pub corners: [[f32; 2]; 4]
 }
 
-/// Live in-flight drag gesture state (Move, Corner Scale or Rotate) kept locally in the UI without
+/// Live in-flight drag gesture state (Move, Scale, Wrap or Rotate) kept locally in the UI without
 /// committing intermediate daemon Transactions.
 @derive(Eq, Show)
 pub struct ActiveLayerDrag {
@@ -139,8 +174,19 @@ pub struct ActiveLayerDrag {
     pub start_canvas_point: [f32; 2]
     pub start_transform: zonda.doc.Transform2D
     pub preview_transform: zonda.doc.Transform2D
+    /// What the text wraps at now, when that is another width than before, and how large its box is then.
+    pub preview_wrap: Option<TextWrap> = .None
+    /// The text that is pulled, as it was.
+    pub text: Option<zonda.doc.LayerKind> = .None
     pub moved: bool
 }
+
+/// A text wrapped at `max_width`, and the box it has then, in its own pixels.
+@derive(Copy, Eq, Show)
+pub struct TextWrap { pub max_width: f32, pub size: [f32; 2] }
+
+/// How large the box is now, in the item's own pixels.
+pub fn ActiveLayerDrag.size(d: ActiveLayerDrag) -> [f32; 2] { if d.preview_wrap is .Some(w) { w.size } else { d.natural_size } }
 
 /// Result produced when an interactive canvas drag gesture ends or cancels.
 @derive(Eq, Show)
@@ -148,6 +194,7 @@ pub enum DragCommitOutcome {
     Commit {
         layer_id: str
         transform: zonda.doc.Transform2D
+        wrap: Option<TextWrap>
         transaction: zonda.proto.Transaction
     }
     NoOp
@@ -162,7 +209,7 @@ pub struct CanvasManipulationState {
     pub active_drag: Option<ActiveLayerDrag> = .None
 }
 
-/// One corner scale handle and its center position in slot-local logical points.
+/// One scale handle and its center position in slot-local logical points.
 @derive(Copy, Eq, Show)
 pub struct HandleCenter {
     pub handle: ScaleHandle
@@ -179,6 +226,9 @@ pub struct SelectedLayerOverlay {
     pub bounds_slot_local: [f32; 4]
     pub oriented_rect_slot_local: [f32; 4]
     pub handle_centers_slot_local: [HandleCenter; 4]
+    pub is_text: bool
+    /// How wide it is in its own pixels.
+    pub natural_width: f32
 }
 
 priv struct ResolvedTextLayer {
@@ -254,7 +304,8 @@ pub fn CanvasManipulationState.sync_with_page(mut s: CanvasManipulationState, pa
     if s.active_drag is .Some(drag) {
         let valid = drag.page_id == page.id && for layer in page.layers {
             if layer.id == drag.layer_id {
-                break layer.visible && !layer.locked
+                // Another text has another size, and letting go would write the old one over it.
+                break layer.visible && !layer.locked && (drag.text is .None || drag.text == .Some(layer.content.clone()))
             }
         } else {
             false
@@ -337,7 +388,8 @@ pub fn CanvasManipulationState.pointer_down(
     s.pointer_down_with_text(project, composition_id, page, canvas_point, no_external_text_measurer)
 }
 
-/// Begins an interactive corner-handle scale gesture for `layer_id` using a custom text measurer.
+/// Begins to pull `layer_id` at `handle`, using a custom text measurer. The left and the right side of a text wrap
+/// it (`wrap_to`), and it has no other sides: its box is as high as its words.
 pub fn CanvasManipulationState.begin_scale_handle_drag_with_text(
     mut s: CanvasManipulationState,
     project: zonda.doc.Project,
@@ -366,13 +418,17 @@ pub fn CanvasManipulationState.begin_scale_handle_drag_with_text(
     ) else {
         return false
     }
+    let text: Option<zonda.doc.LayerKind> = if layer.content is .Text { .. } { .Some(layer.content.clone()) } else { .None }
+    let wraps = text is .Some(_) && !handle.is_corner()
+    if wraps && !(handle is .Left | .Right) { return false }
 
     s.selected_layer_id = .Some(layer.id.clone())
     s.active_drag = .Some(ActiveLayerDrag {
         composition_id: composition_id.clone(),
         page_id: page.id.clone(),
         layer_id: layer.id.clone(),
-        mode: .Scale(handle),
+        mode: if wraps { .Wrap(handle) } else { .Scale(handle) },
+        text: move text,
         natural_size,
         start_canvas_point: canvas_point,
         start_transform: layer.transform,
@@ -382,7 +438,7 @@ pub fn CanvasManipulationState.begin_scale_handle_drag_with_text(
     true
 }
 
-/// Begins an interactive corner-handle scale gesture for `layer_id`, strictly rejecting
+/// Begins to pull `layer_id` at `handle`, strictly rejecting
 /// missing, hidden, locked, or invalid Layers.
 pub fn CanvasManipulationState.begin_scale_handle_drag(
     mut s: CanvasManipulationState,
@@ -436,6 +492,7 @@ priv fn CanvasManipulationState.show_preview(mut s: CanvasManipulationState, nex
     let .Some(drag) = s.active_drag else { return }
     let updated = drag.clone()
     updated.preview_transform = next
+    updated.preview_wrap = .None
     updated.moved = transform_exceeds_epsilon(drag.start_transform, next)
     s.active_drag = .Some(move updated)
 }
@@ -446,14 +503,15 @@ pub fn CanvasManipulationState.pointer_move(
     mut s: CanvasManipulationState,
     canvas_point: [f32; 2],
 ) -> Option<zonda.doc.Transform2D> {
-    s.pointer_move_with_steps(canvas_point, false)
+    s.pointer_move_with_shift(canvas_point, false)
 }
 
-/// The same. With `steps`, which is `Shift`, a rotation keeps to whole `ROTATE_STEP_DEG`.
-pub fn CanvasManipulationState.pointer_move_with_steps(
+/// The same. `shift` is whether that key is held: a rotation keeps to whole `ROTATE_STEP_DEG` then, and a corner lets
+/// the proportions go. What wraps a text is `wrap_to`.
+pub fn CanvasManipulationState.pointer_move_with_shift(
     mut s: CanvasManipulationState,
     canvas_point: [f32; 2],
-    steps: bool,
+    shift: bool,
 ) -> Option<zonda.doc.Transform2D> {
     if !std.f32.is_finite(canvas_point[0]) || !std.f32.is_finite(canvas_point[1]) {
         return .None
@@ -465,36 +523,54 @@ pub fn CanvasManipulationState.pointer_move_with_steps(
     ]
     let next_opt = match drag.mode {
         .Move => compute_moved_transform(drag.start_transform, delta),
-        .Scale(handle) => compute_scaled_transform(drag.start_transform, drag.natural_size, handle, delta),
-        .Rotate => compute_rotated_transform(drag.start_transform, drag.start_canvas_point, canvas_point, steps),
+        .Scale(handle) => compute_scaled_transform(drag.start_transform, drag.natural_size, handle, delta, shift),
+        .Wrap(_) => Option<zonda.doc.Transform2D>.None,
+        .Rotate => compute_rotated_transform(drag.start_transform, drag.start_canvas_point, canvas_point, shift),
     }
     let .Some(next) = next_opt else { return .None }
     s.show_preview(next)
     .Some(next)
 }
 
-/// Completes the active drag gesture, emitting exactly one atomic `TransformLayer`
+/// Wraps the text that is pulled at its side, for the pointer at `canvas_point`. `limits` are the least and the most
+/// that its `max_width` may be, and `size_at` says how large its box is with one.
+pub fn CanvasManipulationState.wrap_to(
+    mut s: CanvasManipulationState,
+    canvas_point: [f32; 2],
+    limits: (f32, f32),
+    size_at: |f32| -> Option<[f32; 2]>,
+) -> Option<zonda.doc.Transform2D> {
+    let .Some(drag) = s.active_drag else { return .None }
+    let .Wrap(handle) = drag.mode else { return .None }
+    let delta = [canvas_point[0] - drag.start_canvas_point[0], canvas_point[1] - drag.start_canvas_point[1]]
+    let .Some((next, wrap)) = compute_wrapped_text(drag.start_transform, drag.natural_size, handle, delta, limits, size_at) else { return .None }
+    let updated = drag.clone()
+    updated.preview_transform = next
+    updated.moved = wrap is .Some(_)
+    updated.preview_wrap = wrap
+    s.active_drag = .Some(move updated)
+    .Some(next)
+}
+
+/// Completes the active drag gesture, emitting exactly one atomic `TransformLayer` (or, for a wrapped text, `UpdateLayer`)
 /// `Transaction` if and only if the final transform differs from the pre-drag transform
 /// beyond `DRAG_COMMIT_EPSILON`.
 pub fn CanvasManipulationState.pointer_up(mut s: CanvasManipulationState, tx_label: str) -> DragCommitOutcome {
     let .Some(drag) = std.mem.replace(mut s.active_drag, .None) else {
         return .NoOp
     }
-    if !transform_exceeds_epsilon(drag.start_transform, drag.preview_transform) {
-        return .NoOp
+    let made: Option<zonda.proto.Transaction> = if drag.preview_wrap is .Some(wrap) {
+        build_wrap_text_transaction(drag, wrap.max_width, tx_label)
+    } else if transform_exceeds_epsilon(drag.start_transform, drag.preview_transform) {
+        build_transform_layer_transaction(drag.composition_id, drag.page_id, drag.layer_id, drag.preview_transform, tx_label)
+    } else {
+        .None
     }
-    let .Some(transaction) = build_transform_layer_transaction(
-        drag.composition_id,
-        drag.page_id,
-        drag.layer_id,
-        drag.preview_transform,
-        tx_label,
-    ) else {
-        return .NoOp
-    }
+    let .Some(transaction) = move made else { return .NoOp }
     .Commit {
         layer_id: drag.layer_id,
         transform: drag.preview_transform,
+        wrap: drag.preview_wrap,
         transaction: move transaction,
     }
 }
@@ -614,6 +690,8 @@ pub fn compute_selected_layer_overlay_with_size_and_text(
             HandleCenter { handle: .BottomLeft, center: p_bl },
             HandleCenter { handle: .BottomRight, center: p_br },
         ],
+        is_text: layer.content is .Text { .. },
+        natural_width: natural_size[0],
     })
 }
 
@@ -1094,49 +1172,6 @@ pub fn hit_test_layer_at_canvas_point_in_composition_with_text(
     .None
 }
 
-/// Hit-tests the four corner scale handles of `bounds` in slot-local logical points, returning
-/// the closest handle within `hit_radius_logical`.
-pub fn hit_test_scale_handle(
-    bounds: LayerBounds,
-    viewport: CanvasViewportTransform,
-    pointer_slot_local: [f32; 2],
-    hit_radius_logical: f32,
-) -> Option<ScaleHandle> {
-    let px = pointer_slot_local[0]
-    let py = pointer_slot_local[1]
-    if !std.f32.is_finite(px)
-        || !std.f32.is_finite(py)
-        || !std.f32.is_finite(hit_radius_logical)
-        || hit_radius_logical <= 0.0 {
-        return .None
-    }
-    let radius_sq = hit_radius_logical.to_f64() * hit_radius_logical.to_f64()
-    let best: Option<(ScaleHandle, f64)> = .None
-
-    for i in 0u64..4 {
-        let handle = ALL_SCALE_HANDLES[i]
-        let corner = bounds.corners[i]
-        let .Some(c) = viewport.canvas_to_slot_local(corner) else { continue }
-        let dx = px.to_f64() - c[0].to_f64()
-        let dy = py.to_f64() - c[1].to_f64()
-        let dist_sq = dx * dx + dy * dy
-        if dist_sq <= radius_sq {
-            let take = match best {
-                .None => true,
-                .Some((_, prev)) => dist_sq < prev,
-            }
-            if take {
-                best = .Some((handle, dist_sq))
-            }
-        }
-    }
-
-    match best {
-        .Some((handle, _)) => .Some(handle),
-        .None => .None,
-    }
-}
-
 /// Builds a validated single-command atomic `Command.TransformLayer` `Transaction`.
 pub fn build_transform_layer_transaction(
     composition_id: str,
@@ -1161,29 +1196,41 @@ pub fn build_transform_layer_transaction(
     }
 }
 
-/// Produces a preview copy of `scene` with `layer_id`'s `Transform2D` overridden without
+/// Where the text is now and what it wraps at, in one command, so that both are one step to undo.
+priv fn build_wrap_text_transaction(drag: ActiveLayerDrag, max_width: f32, tx_label: str) -> Option<zonda.proto.Transaction> {
+    let .Some(.Text { text, language, style }) = drag.text else { return .None }
+    let content = zonda.doc.LayerKind.Text { text: text.clone(), language: language.clone(), style: zonda.doc.TextStyle { max_width: .Some(max_width), ..style.clone() } }
+    let made = try zonda.proto.Transaction.single(tx_label, .UpdateLayer {
+        composition_id: drag.composition_id.clone(), page_id: drag.page_id.clone(), layer_id: drag.layer_id.clone()
+        transform: .Some(drag.preview_transform), content: .Some(move content)
+    })
+    match move made { .Ok(tx) => .Some(move tx), .Err(_) => .None }
+}
+
+/// Produces a preview copy of `scene` with `layer_id`'s `Transform2D` overridden, and a text wrapped at `max_width`, without
 /// mutating the daemon or the read-only `Project` mirror.
 pub fn apply_preview_transform_to_scene(
     scene: zonda.doc.EvaluatedScene,
     layer_id: str,
     transform: zonda.doc.Transform2D,
+    max_width: Option<f32> = .None,
 ) -> zonda.doc.EvaluatedScene {
     let out = scene.clone()
     if (try transform.validate()) is .Err(_) {
         return out
     }
     for i in 0..out.layers.len() {
-        if with_preview_transform(out.layers[i], layer_id, transform) is .Some(moved) { out.layers[i] = moved }
+        if with_preview_transform(out.layers[i], layer_id, transform, max_width) is .Some(moved) { out.layers[i] = moved }
     }
     // A layer that cuts another one out moves the cut along.
     for i in 0..out.matte_sources.len() {
-        if with_preview_transform(out.matte_sources[i].layer, layer_id, transform) is .Some(moved) { out.matte_sources[i].layer = moved }
+        if with_preview_transform(out.matte_sources[i].layer, layer_id, transform, max_width) is .Some(moved) { out.matte_sources[i].layer = moved }
     }
     out
 }
 
 /// The layer at another place, if it is the one with that id.
-priv fn with_preview_transform(layer: zonda.doc.EvaluatedLayer, layer_id: str, transform: zonda.doc.Transform2D) -> Option<zonda.doc.EvaluatedLayer> {
+priv fn with_preview_transform(layer: zonda.doc.EvaluatedLayer, layer_id: str, transform: zonda.doc.Transform2D, max_width: Option<f32>) -> Option<zonda.doc.EvaluatedLayer> {
     match layer {
         .Image(img) if img.layer_id == layer_id => {
             let updated = img.clone()
@@ -1193,6 +1240,7 @@ priv fn with_preview_transform(layer: zonda.doc.EvaluatedLayer, layer_id: str, t
         .Text(txt) if txt.layer_id == layer_id => {
             let updated = txt.clone()
             updated.transform = transform
+            if max_width is .Some(_) { updated.style.max_width = max_width }
             return .Some(.Text(move updated))
         }
         .Shape(shape) if shape.layer_id == layer_id => {
@@ -1210,6 +1258,7 @@ priv fn with_preview_transform(layer: zonda.doc.EvaluatedLayer, layer_id: str, t
                 .Text(txt) if txt.layer_id == layer_id => {
                     let u = txt.clone()
                     u.transform = transform
+                    if max_width is .Some(_) { u.style.max_width = max_width }
                     .Some(.Text(move u))
                 }
                 .Shape(shape) if shape.layer_id == layer_id => {
@@ -1252,66 +1301,121 @@ pub fn compute_moved_transform(
     .Some(next)
 }
 
-/// Computes a corner-scaled `Transform2D` with the opposite corner anchored in layer-local space,
-/// supporting arbitrary layer rotation and scale clamping to `[MIN_LAYER_SCALE, MAX_LAYER_SCALE]`.
+/// `start` pulled at `handle` by `delta_canvas`. The opposite corner or side stays where it is, also of a rotated item.
+/// A side changes one scale and leaves the other exactly as it was. A corner keeps the proportions that `start` has,
+/// at the limits too, unless `free`. No scale leaves `[MIN_LAYER_SCALE, MAX_LAYER_SCALE]`, but one that was outside
+/// of it before is not forced back.
 pub fn compute_scaled_transform(
     start: zonda.doc.Transform2D,
     natural_size: [f32; 2],
     handle: ScaleHandle,
     delta_canvas: [f32; 2],
+    free: bool = false,
 ) -> Option<zonda.doc.Transform2D> {
-    let nw_f32 = natural_size[0]
-    let nh_f32 = natural_size[1]
-    let dx_f32 = delta_canvas[0]
-    let dy_f32 = delta_canvas[1]
-    if !std.f32.is_finite(nw_f32)
-        || !std.f32.is_finite(nh_f32)
-        || nw_f32 <= 0.0
-        || nh_f32 <= 0.0
-        || !std.f32.is_finite(dx_f32)
-        || !std.f32.is_finite(dy_f32) {
-        return .None
-    }
-    if (try start.validate()) is .Err(_) { return .None }
-
-    let nw = nw_f32.to_f64()
-    let nh = nh_f32.to_f64()
+    if !is_size(natural_size) || (try start.validate()) is .Err(_) { return .None }
+    let .Some((dlx, dly)) = local_delta(start, delta_canvas) else { return .None }
+    let (nw, nh) = (natural_size[0].to_f64(), natural_size[1].to_f64())
     let (sx_sign, sy_sign) = handle.axis_signs()
-    let orig_sign_x: f64 = if start.scale_x < 0.0 { -1.0 } else { 1.0 }
-    let orig_sign_y: f64 = if start.scale_y < 0.0 { -1.0 } else { 1.0 }
+    let (sx0, sy0) = (std.f32.abs(start.scale_x).to_f64(), std.f32.abs(start.scale_y).to_f64())
+    let (w0, h0) = (nw * sx0, nh * sy0)
+    let (raw_w, raw_h) = (w0 + sx_sign * dlx, h0 + sy_sign * dly)
 
-    let hw0 = 0.5 * nw * std.f32.abs(start.scale_x).to_f64()
-    let hh0 = 0.5 * nh * std.f32.abs(start.scale_y).to_f64()
-
-    let (sin_t, cos_t) = exact_sin_cos_deg(start.rotation_deg.to_f64())
-    // Project canvas drag delta into the layer's rotated local frame (-rotation_deg)
-    let dlx = dx_f32.to_f64() * cos_t + dy_f32.to_f64() * sin_t
-    let dly = -dx_f32.to_f64() * sin_t + dy_f32.to_f64() * cos_t
-
-    let raw_w = 2.0 * hw0 + sx_sign * dlx
-    let raw_h = 2.0 * hh0 + sy_sign * dly
-
-    let new_abs_sx = std.f64.clamp(raw_w / nw, MIN_LAYER_SCALE.to_f64(), MAX_LAYER_SCALE.to_f64())
-    let new_abs_sy = std.f64.clamp(raw_h / nh, MIN_LAYER_SCALE.to_f64(), MAX_LAYER_SCALE.to_f64())
-
-    let hw1 = 0.5 * nw * new_abs_sx
-    let hh1 = 0.5 * nh * new_abs_sy
-
-    // Keep the opposite corner anchored in layer-local space, then rotate shift back to canvas space
-    let shift_lx = sx_sign * (hw1 - hw0)
-    let shift_ly = sy_sign * (hh1 - hh0)
-    let new_x = start.x.to_f64() + (shift_lx * cos_t - shift_ly * sin_t)
-    let new_y = start.y.to_f64() + (shift_lx * sin_t + shift_ly * cos_t)
-
+    let (sx1, sy1) = if handle.is_corner() && !free {
+        let diagonal = w0 * w0 + h0 * h0
+        if diagonal <= 0.0 { return .None }
+        // As far as the pointer is along the diagonal.
+        let by = std.f64.clamp((raw_w * w0 + raw_h * h0) / diagonal, least_factor(sx0, sy0), most_factor(sx0, sy0))
+        (sx0 * by, sy0 * by)
+    } else {
+        (if sx_sign == 0.0 { sx0 } else { clamp_scale(raw_w / nw, sx0) }, if sy_sign == 0.0 { sy0 } else { clamp_scale(raw_h / nh, sy0) })
+    }
+    let (new_x, new_y) = shifted(start, sx_sign * 0.5 * nw * (sx1 - sx0), sy_sign * 0.5 * nh * (sy1 - sy0))
     let next = zonda.doc.Transform2D {
-        x: new_x.to_f32(),
-        y: new_y.to_f32(),
-        scale_x: (orig_sign_x * new_abs_sx).to_f32(),
-        scale_y: (orig_sign_y * new_abs_sy).to_f32(),
+        x: new_x,
+        y: new_y,
+        scale_x: if sx1 == sx0 { start.scale_x } else { with_sign(sx1, start.scale_x) },
+        scale_y: if sy1 == sy0 { start.scale_y } else { with_sign(sy1, start.scale_y) },
         rotation_deg: start.rotation_deg,
     }
     if (try next.validate()) is .Err(_) { return .None }
     .Some(next)
+}
+
+priv fn is_size(size: [f32; 2]) -> bool { std.f32.is_finite(size[0]) && std.f32.is_finite(size[1]) && size[0] > 0.0 && size[1] > 0.0 }
+
+/// A way on the canvas, along the item's own axes.
+priv fn local_delta(t: zonda.doc.Transform2D, delta_canvas: [f32; 2]) -> Option<(f64, f64)> {
+    if !std.f32.is_finite(delta_canvas[0]) || !std.f32.is_finite(delta_canvas[1]) { return .None }
+    let (sin_t, cos_t) = exact_sin_cos_deg(t.rotation_deg.to_f64())
+    let (dx, dy) = (delta_canvas[0].to_f64(), delta_canvas[1].to_f64())
+    .Some((dx * cos_t + dy * sin_t, -dx * sin_t + dy * cos_t))
+}
+
+/// The middle of `t` after it went so far along the item's own axes.
+priv fn shifted(t: zonda.doc.Transform2D, lx: f64, ly: f64) -> (f32, f32) {
+    let (sin_t, cos_t) = exact_sin_cos_deg(t.rotation_deg.to_f64())
+    ((t.x.to_f64() + (lx * cos_t - ly * sin_t)).to_f32(), (t.y.to_f64() + (lx * sin_t + ly * cos_t)).to_f32())
+}
+
+priv fn with_sign(scale: f64, like: f32) -> f32 { if like < 0.0 { -scale.to_f32() } else { scale.to_f32() } }
+
+priv fn clamp_scale(scale: f64, was: f64) -> f64 {
+    std.f64.clamp(scale, std.num.min(MIN_LAYER_SCALE.to_f64(), was), std.num.max(MAX_LAYER_SCALE.to_f64(), was))
+}
+
+/// How much smaller both scales may get together, and how much larger. A scale of 0 stays that whatever it is taken by.
+priv fn least_factor(sx: f64, sy: f64) -> f64 {
+    let least = 0.0f64
+    for scale in [sx, sy] { if scale > 0.0 { least = std.num.max(least, MIN_LAYER_SCALE.to_f64() / scale) } }
+    std.num.min(least, 1.0)
+}
+
+priv fn most_factor(sx: f64, sy: f64) -> f64 {
+    let most = POS_INF_F64
+    for scale in [sx, sy] { if scale > 0.0 { most = std.num.min(most, MAX_LAYER_SCALE.to_f64() / scale) } }
+    std.num.max(most, 1.0)
+}
+
+/// A text of `size` pulled at its left or right side, and what it wraps at then, or nothing where that is no change.
+/// The other side and the edge where its first line is stay in place. `size_at` says how large its box is with a
+/// `max_width`: it can be wider than that, as white space at the end of a line sticks out.
+pub fn compute_wrapped_text(
+    start: zonda.doc.Transform2D,
+    size: [f32; 2],
+    handle: ScaleHandle,
+    delta_canvas: [f32; 2],
+    limits: (f32, f32),
+    size_at: |f32| -> Option<[f32; 2]>,
+) -> Option<(zonda.doc.Transform2D, Option<TextWrap>)> {
+    if !(handle is .Left | .Right) || !is_size(size) || start.scale_x == 0.0 || (try start.validate()) is .Err(_) { return .None }
+    let .Some((dlx, _)) = local_delta(start, delta_canvas) else { return .None }
+    let (sx_sign, _) = handle.axis_signs()
+    let (sx, sy) = (std.f32.abs(start.scale_x).to_f64(), start.scale_y.to_f64())
+    let wider = sx_sign * dlx / sx
+    if std.f64.abs(wider * sx) <= DRAG_COMMIT_EPSILON.to_f64() { return .Some((start, .None)) }
+    let max_width = std.num.max(std.num.min((size[0].to_f64() + wider).to_f32(), limits.1), limits.0)
+    if !std.f32.is_finite(max_width) || max_width <= 0.0 { return .None }
+    let .Some(box) = size_at(max_width) else { return .None }
+    if !is_size(box) { return .None }
+    // Pulled against its limit, where it was already.
+    if box == size { return .Some((start, .None)) }
+    // The first line of a text that stands on its head is at the lower edge.
+    let (x, y) = shifted(start, sx_sign * 0.5 * (box[0].to_f64() - size[0].to_f64()) * sx, 0.5 * (box[1].to_f64() - size[1].to_f64()) * sy)
+    let next = zonda.doc.Transform2D { x, y, ..start }
+    if (try next.validate()) is .Err(_) { return .None }
+    .Some((next, .Some(TextWrap { max_width, size: box })))
+}
+
+/// The way on the canvas that makes an item `by` pixels larger at `handle`: the side that is pulled, or at a corner
+/// the longer of its two.
+pub fn ScaleHandle.nudge(h: ScaleHandle, t: zonda.doc.Transform2D, size: [f32; 2], by: f32) -> [f32; 2] {
+    let (sx, sy) = h.axis_signs()
+    let (w, h_px) = (size[0].to_f64() * std.f32.abs(t.scale_x).to_f64(), size[1].to_f64() * std.f32.abs(t.scale_y).to_f64())
+    let longer = std.num.max(w, h_px)
+    let step = by.to_f64()
+    let (lx, ly) = if h.is_corner() && longer > 0.0 { (sx * w * step / longer, sy * h_px * step / longer) } else { (sx * step, sy * step) }
+    let (sin_t, cos_t) = exact_sin_cos_deg(t.rotation_deg.to_f64())
+    [(lx * cos_t - ly * sin_t).to_f32(), (lx * sin_t + ly * cos_t).to_f32()]
 }
 
 /// `deg` as the same angle in `(-180, 180]`.
@@ -1368,6 +1472,37 @@ pub enum FrameSide { Bottom, Top, Right, Left }
 /// Where the button for rotating stands at the frame: outside of it, or inside where the item fills the canvas.
 @derive(Copy, Eq, Hash, Show)
 pub struct RotateSpot { pub side: FrameSide, pub inside: bool = false }
+
+/// An edge on the screen has to be this long, in points, for the handle in its middle to be told from the corners.
+pub const LEAST_SIDE_EDGE: f32 = 32.0
+
+/// What the item can be pulled at. The corners are always there. A side is left out where its edge is too short, where
+/// the opposite one is too near, and where the button that rotates (`button`, its middle and how wide it is) lies on
+/// it. `held` is under the pointer and stays.
+pub fn SelectedLayerOverlay.handles(o: SelectedLayerOverlay, button: Option<([f32; 2], f32)>, held: Option<ScaleHandle>) -> Vec<HandleCenter> {
+    let all: Vec<HandleCenter> = []
+    let corners: [[f32; 2]; 4] = [[0.0, 0.0]; 4]
+    for i in 0u64..4 {
+        all.push(o.handle_centers_slot_local[i])
+        corners[i] = o.handle_centers_slot_local[i].center
+    }
+    let (w, h) = (o.oriented_rect_slot_local[2], o.oriented_rect_slot_local[3])
+    for handle in SIDE_HANDLES {
+        let across = handle is .Left | .Right
+        if o.is_text && !across { continue }
+        let center = handle.place(corners)
+        let (edge, between) = if across { (h, w) } else { (w, h) }
+        let is_free = if button is .Some((at, wide)) { std.f32.hypot(center[0] - at[0], center[1] - at[1]) >= (wide + SELECTION_HANDLE_SIZE * 1.5) * 0.5 } else { true }
+        if held == .Some(handle) || edge >= LEAST_SIDE_EDGE && between >= SELECTION_HANDLE_SIZE * 2.0 && is_free { all.push(HandleCenter { handle, center }) }
+    }
+    all
+}
+
+/// How wide the place is where a press takes hold of a handle: more than what is seen of it, but not so much that
+/// neighbours share it, or that nothing is left between them to move the item at.
+pub fn SelectedLayerOverlay.handle_reach(o: SelectedLayerOverlay) -> f32 {
+    std.f32.clamp(std.num.min(o.oriented_rect_slot_local[2], o.oriented_rect_slot_local[3]) * 0.5, SELECTION_HANDLE_SIZE, DEFAULT_HANDLE_HIT_RADIUS * 2.0)
+}
 
 /// The middle of the frame, in slot-local points.
 pub fn SelectedLayerOverlay.center(o: SelectedLayerOverlay) -> [f32; 2] {

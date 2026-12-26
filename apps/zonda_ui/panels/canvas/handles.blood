@@ -1,4 +1,4 @@
-/// Canvas direct-manipulation shell handlers, selection bounds, corner scale handles,
+/// Canvas direct-manipulation shell handlers, selection bounds, the handles at its corners and sides,
 /// and coordinate readout overlay (U4).
 /// Ported from the 7 canvas transform/drag functions and overlay view in `crates/zonda-ui/src/shell.rs`.
 namespace zonda_ui.panels.canvas
@@ -17,6 +17,31 @@ pub struct PendingLayerPreview {
     pub page_id: str
     pub layer_id: str
     pub transform: zonda.doc.Transform2D
+    /// What a text wraps at, when its side was pulled.
+    pub wrap: Option<zonda.canvas_math.TextWrap> = .None
+}
+
+/// The handle that is held. Places are in points of the window.
+@derive(Copy)
+struct HeldHandle { handle: zonda.canvas_math.ScaleHandle, from: [f32; 2], at: [f32; 2] }
+
+/// What is done with a handle. `shift` says whether that key is held.
+@derive(Copy)
+pub enum HandleAct {
+    /// `slot` is how large the canvas's place is.
+    Press { at: [f32; 2], slot: [f32; 2] }
+    Move { at: [f32; 2], shift: bool }
+    /// `Shift` was pressed or let go.
+    Shift(bool)
+    Release { at: [f32; 2], shift: bool }
+    Cancel
+    /// An arrow key: so many pixels of the canvas away from the middle.
+    Nudge(f32)
+}
+
+/// Where in a drag this is.
+pub fn HandleAct.kind(act: HandleAct) -> Option<ui.DragKind> {
+    match act { .Press { .. } => .Some(.Start), .Move { .. } => .Some(.Move), .Release { .. } => .Some(.End), .Cancel => .Some(.Cancel), .Shift(_) | .Nudge(_) => .None }
 }
 
 priv fn canvas_panel_text_measurer(
@@ -76,10 +101,11 @@ pub fn State.effective_selected_layer_transform(s: State, layer_id: str) -> Opti
 
 /// Applies an in-flight preview transform to `active_static.scene` without mutating the daemon
 /// or the read-only `Project` mirror.
-pub fn State.apply_live_canvas_preview(mut s: State, layer_id: str, transform: zonda.doc.Transform2D) {
+pub fn State.apply_live_canvas_preview(mut s: State, layer_id: str, transform: zonda.doc.Transform2D, wrap: Option<zonda.canvas_math.TextWrap> = .None) {
     let .Some(base) = s.base_static_scene else { return }
     let .Some(active) = s.active_static else { return }
-    let updated_scene = zonda.canvas_math.apply_preview_transform_to_scene(base, layer_id, transform)
+    let max_width: Option<f32> = if wrap is .Some(w) { .Some(w.max_width) } else { .None }
+    let updated_scene = zonda.canvas_math.apply_preview_transform_to_scene(base, layer_id, transform, max_width)
     let next = active.clone()
     next.scene = move updated_scene
     s.active_static = .Some(move next)
@@ -97,7 +123,8 @@ pub fn State.restore_committed_canvas_scene(mut s: State) {
 /// Cancels any in-flight canvas drag (e.g. on Escape) and restores the committed scene.
 pub fn State.cancel_active_drag(mut s: State) {
     s.film_press = FilmPress {}
-    s.rotate.held = .None
+    s.handle_held = .None
+    s.rotate_held = .None
     if s.manipulation.is_dragging() {
         let _ = s.manipulation.cancel_drag()
         s.restore_committed_canvas_scene()
@@ -123,8 +150,8 @@ priv fn sync_manipulation_selection_from_desk(
     }
 }
 
-/// Handles pointer drag gestures directly on `canvas-gpu-viewport` (click-select, drag-move,
-/// or corner scale when pointer lands within `DEFAULT_HANDLE_HIT_RADIUS` of a selected handle).
+/// Handles pointer drag gestures directly on `canvas-gpu-viewport` (click-select and drag-move). The handles lie over
+/// it and take their own presses.
 /// Ported from `ShellState::handle_canvas_viewport_drag` in `crates/zonda-ui/src/shell.rs`.
 pub fn State.handle_canvas_viewport_drag(
     mut s: State,
@@ -156,68 +183,10 @@ pub fn State.handle_canvas_viewport_drag(
 
             sync_manipulation_selection_from_desk(mut s, desk, page)
 
-            // If a Layer is already selected and pointer lands within a corner scale handle,
-            // arm a scale drag; otherwise perform full Z-order hit-testing.
-            let hit_handle: Option<(str, zonda.canvas_math.ScaleHandle)> = match s.manipulation.selected_layer_id() {
-                .Some(sel_id) => {
-                    let found_layer: Option<zonda.doc.Layer> = for l in page.layers {
-                        if l.id == sel_id { break .Some(l.clone()) }
-                    } else {
-                        .None
-                    }
-                    match move found_layer {
-                        .Some(layer) if layer.visible && !layer.locked => {
-                            let nat_opt = zonda.canvas_math.layer_natural_size_for_page_with_text(
-                                m.project,
-                                .Some(comp_id.clone()),
-                                page.id,
-                                layer,
-                                canvas_panel_text_measurer,
-                            )
-                            match nat_opt {
-                                .Some(nat) => match zonda.canvas_math.compute_layer_bounds(nat, layer.transform) {
-                                    .Some(bounds) => match zonda.canvas_math.hit_test_scale_handle(
-                                        bounds,
-                                        vp,
-                                        local_start,
-                                        zonda.canvas_math.DEFAULT_HANDLE_HIT_RADIUS,
-                                    ) {
-                                        .Some(handle) => .Some((sel_id, handle)),
-                                        .None => .None,
-                                    }
-                                    .None => .None,
-                                }
-                                .None => .None,
-                            }
-                        }
-                        _ => .None,
-                    }
-                }
-                .None => .None,
-            }
-
-            match hit_handle {
-                .Some((sel_id, handle)) => {
-                    let _ = s.manipulation.begin_scale_handle_drag_with_text(
-                        m.project,
-                        comp_id,
-                        page,
-                        sel_id,
-                        handle,
-                        canvas_pt,
-                        canvas_panel_text_measurer,
-                    )
-                }
-                .None => {
-                    let _ = s.manipulation.pointer_down_with_text(
-                        m.project,
-                        comp_id,
-                        page,
-                        canvas_pt,
-                        canvas_panel_text_measurer,
-                    )
-                }
-            }
+            let known: Option<(ResolvedTextLayer, [f32; 2])> = if s.shaper.picked is .Some(k) { .Some((k.text.clone(), k.size)) } else { .None }
+            let _ = s.manipulation.pointer_down_with_text(m.project, comp_id, page, canvas_pt, { text, language, style =>
+                if known is .Some((of, size)) && is_same_box(of, text, language, style) { .Some(size) } else { canvas_panel_text_measurer(text, language, style) }
+            })
             if s.active_static is .Some(_) { out.ask(.SelectLayer(s.manipulation.selected_layer_id.clone())); return }
             // Whoever presses something else picks it. All other presses on a film play it, unless they pull.
             let hit = s.manipulation.selected_layer_id.clone()
@@ -245,105 +214,88 @@ pub fn State.handle_canvas_viewport_drag(
     }
 }
 
-/// Handles drag gestures on one of the four corner scale handle widgets.
-/// Ported from `ShellState::handle_canvas_scale_handle_drag` in `crates/zonda-ui/src/shell.rs`.
-pub fn State.handle_canvas_scale_handle_drag(
-    mut s: State,
-    handle: zonda.canvas_math.ScaleHandle,
-    ev: ui.DragEvent,
-    slot_w: f32,
-    slot_h: f32,
-    desk: zonda_ui.Desk,
-    mut out: zonda_ui.Out,
-) {
-    if std.f32.is_finite(slot_w)
-        && std.f32.is_finite(slot_h)
-        && slot_w > 0.0
-        && slot_h > 0.0 {
-        if ev.kind == .Start {
-            let (ox, oy): (f32, f32) = match s.viewport_rect {
-                .Some(prev) => (prev[0], prev[1]),
-                .None => (0.0f32, 0.0f32),
-            }
-            s.viewport_rect = .Some([ox, oy, slot_w, slot_h])
-        } else if s.viewport_rect is .None {
-            s.viewport_rect = .Some([0.0, 0.0, slot_w, slot_h])
-        }
-    }
-    s.handle_canvas_scale_handle_drag_phase(handle, ev.kind, [ev.dx, ev.dy], desk, mut out)
+/// How large the canvas's place is now. Its corner is known from the last press on it, and no pull depends on that.
+fn State.note_slot(mut s: State, slot: [f32; 2]) {
+    if !std.f32.is_finite(slot[0]) || !std.f32.is_finite(slot[1]) || slot[0] <= 0.0 || slot[1] <= 0.0 { return }
+    let was = s.viewport_rect ?? [0.0, 0.0, 0.0, 0.0]
+    s.viewport_rect = .Some([was[0], was[1], slot[0], slot[1]])
 }
 
-/// Phase-level corner scale handle drag handler.
-/// Ported from `ShellState::handle_canvas_scale_handle_drag_phase` in `crates/zonda-ui/src/shell.rs`.
-pub fn State.handle_canvas_scale_handle_drag_phase(
-    mut s: State,
-    handle: zonda.canvas_math.ScaleHandle,
-    kind: ui.DragKind,
-    delta_logical: [f32; 2],
-    desk: zonda_ui.Desk,
-    mut out: zonda_ui.Out,
-) {
-    if desk.over_canvas == .Some(.Compare) { return }
-    match kind {
-        .Start => {
-            if s.pending_layer_preview is .Some(_) { return }
-            let .Some(m) = desk.mirror else { return }
-            let .Some((comp_id, page)) = s.open_page(desk) else { return }
+/// The open page and the layer on it that is picked, when that can be pulled or rotated now.
+fn State.what_to_pull(mut s: State, desk: zonda_ui.Desk) -> Option<(str, zonda.doc.Page, str)> {
+    if s.film_plays || desk.overlay is .Some(_) || desk.over_canvas is .Some(_) || s.pending_layer_preview is .Some(_) || s.manipulation.is_dragging() { return .None }
+    let .Some((comp_id, page)) = s.open_page(desk) else { return .None }
+    sync_manipulation_selection_from_desk(mut s, desk, page)
+    let .Some(id) = s.manipulation.selected_layer_id() else { return .None }
+    .Some((comp_id, page, id))
+}
 
-            sync_manipulation_selection_from_desk(mut s, desk, page)
+/// Takes hold of `handle` of what is picked.
+fn State.begin_handle(mut s: State, handle: zonda.canvas_math.ScaleHandle, desk: zonda_ui.Desk) -> bool {
+    let .Some(m) = desk.mirror else { return false }
+    let .Some((comp_id, page, id)) = s.what_to_pull(desk) else { return false }
+    let known: Option<[f32; 2]> = if resolved_text(m.project, comp_id, page, id) is .Some(of) { s.know_text(of) } else { .None }
+    s.film_press = FilmPress {}
+    // Only the way from there counts.
+    s.manipulation.begin_scale_handle_drag_with_text(m.project, comp_id, page, id, handle, [0.0, 0.0], { _, _, _ => known })
+}
 
-            let .Some(sel_id) = s.manipulation.selected_layer_id() else { return }
-            let layer_opt: Option<zonda.doc.Layer> = for l in page.layers {
-                if l.id == sel_id { break .Some(l.clone()) }
-            } else {
-                .None
-            }
-            let .Some(layer) = move layer_opt else { return }
-            let .Some(nat) = zonda.canvas_math.layer_natural_size_for_page_with_text(
-                m.project,
-                .Some(comp_id.clone()),
-                page.id,
-                layer,
-                canvas_panel_text_measurer,
-            ) else { return }
-            let .Some(bounds) = zonda.canvas_math.compute_layer_bounds(nat, layer.transform) else { return }
-            let corner_pt = bounds.corners[handle.corner_index()]
-            let _ = s.manipulation.begin_scale_handle_drag_with_text(
-                m.project,
-                comp_id,
-                page,
-                sel_id,
-                handle,
-                corner_pt,
-                canvas_panel_text_measurer,
-            )
+fn State.pull_handle(mut s: State, handle: zonda.canvas_math.ScaleHandle, act: HandleAct, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    match act {
+        .Press { at, slot } => {
+            s.note_slot(slot)
+            if s.begin_handle(handle, desk) { s.handle_held = .Some(HeldHandle { handle, from: at, at }) }
         }
-        .Move => {
-            s.apply_canvas_drag_delta(delta_logical)
+        .Move { at, shift } => s.follow_handle(at, shift)
+        .Shift(shift) => if s.handle_held is .Some(h) { s.follow_handle(h.at, shift) }
+        .Release { at, shift } => {
+            if s.handle_held is .None { return }
+            s.follow_handle(at, shift)
+            s.handle_held = .None
+            s.keep_canvas_drag(desk, mut out)
         }
-        .End => {
-            s.finish_canvas_drag(delta_logical, false, desk, mut out)
-        }
-        .Cancel => {
-            s.finish_canvas_drag(delta_logical, true, desk, mut out)
-        }
+        .Cancel => if s.handle_held is .Some(_) { s.cancel_active_drag() }
+        .Nudge(by) => s.key_step(.Pull { handle, by }, desk, mut out)
     }
+}
+
+priv fn State.follow_handle(mut s: State, at: [f32; 2], shift: bool) {
+    let .Some(h) = s.handle_held else { return }
+    s.handle_held = .Some(HeldHandle { at, ..h })
+    s.apply_canvas_drag_delta([at[0] - h.from[0], at[1] - h.from[1]], shift)
+}
+
+/// What is held belongs to what was picked. A press on the canvas itself picks what it pulls.
+pub fn State.let_go_of_other(mut s: State, desk: zonda_ui.Desk) {
+    if s.handle_held is .None && s.rotate_held is .None { return }
+    if s.manipulation.active_drag is .Some(drag) && s.picked_on_page(desk) != .Some(drag.layer_id.clone()) { s.cancel_active_drag() }
+}
+
+/// Nothing is held any more when what it pulled or rotated is gone: a lock, a removal or another page ends that too.
+fn State.check_held(mut s: State) {
+    let mode: Option<zonda.canvas_math.DragMode> = if s.manipulation.active_drag is .Some(drag) { .Some(drag.mode) } else { .None }
+    if mode != .Some(.Rotate) { s.rotate_held = .None }
+    if !(mode is .Some(.Scale(_)) | .Some(.Wrap(_))) { s.handle_held = .None }
 }
 
 /// Projects a logical viewport drag delta into canvas space and updates the live scene preview.
 /// Ported from `ShellState::apply_canvas_drag_delta` in `crates/zonda-ui/src/shell.rs`.
-/// `steps` is for a rotation: it keeps to whole steps while `Shift` is held.
-pub fn State.apply_canvas_drag_delta(mut s: State, delta_logical: [f32; 2], steps: bool = false) {
+/// `shift` is whether that key is held: a rotation keeps to whole steps then, and a corner lets the proportions go.
+pub fn State.apply_canvas_drag_delta(mut s: State, delta_logical: [f32; 2], shift: bool = false) {
     let .Some(vp) = s.static_viewport_transform() else { return }
     let .Some(delta_canvas) = vp.viewport_delta_to_canvas(delta_logical) else { return }
-    let .Some(drag) = s.manipulation.active_drag() else { return }
-    let next_pt = [
-        drag.start_canvas_point[0] + delta_canvas[0],
-        drag.start_canvas_point[1] + delta_canvas[1],
-    ]
-    if s.manipulation.pointer_move_with_steps(next_pt, steps) is .Some(preview) {
-        s.apply_live_canvas_preview(drag.layer_id, preview)
-    }
+    let .Some(drag) = s.manipulation.active_drag else { return }
+    s.pull_to([drag.start_canvas_point[0] + delta_canvas[0], drag.start_canvas_point[1] + delta_canvas[1]], shift)
+}
+
+/// The pointer is at `at` on the canvas.
+fn State.pull_to(mut s: State, at: [f32; 2], shift: bool) {
+    let (id, mode) = if s.manipulation.active_drag is .Some(drag) { (drag.layer_id.clone(), drag.mode) } else { return }
+    let next: Option<zonda.doc.Transform2D> = if mode is .Wrap(_) {
+        let .Some(picked) = s.shaper.picked else { return }
+        s.manipulation.wrap_to(at, picked.limits, { max_width => picked.size_at(max_width) })
+    } else { s.manipulation.pointer_move_with_shift(at, shift) }
+    if next is .Some(preview) { s.apply_live_canvas_preview(id, preview, s.wrap_shown(id)) }
 }
 
 /// Finishes or cancels an active canvas drag, committing at most ONE atomic `TransformLayer`
@@ -374,11 +326,12 @@ fn State.keep_canvas_drag(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.O
     let tx_label_key = match drag.mode {
         .Move => "canvas-tx-move-layer",
         .Scale(_) => "canvas-tx-scale-layer",
+        .Wrap(_) => "canvas-tx-wrap-text",
         .Rotate => "canvas-tx-rotate-layer",
     }
     let tx_label = desk.say(tx_label_key)
     match s.manipulation.pointer_up(tx_label) {
-        .Commit { layer_id, transform, transaction } => {
+        .Commit { layer_id, transform, wrap, transaction } => {
             let json_res = try transaction.to_json_pretty()
             match move json_res {
                 .Ok(tx_json) => {
@@ -387,9 +340,10 @@ fn State.keep_canvas_drag(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.O
                         page_id,
                         layer_id: layer_id.clone(),
                         transform,
+                        wrap,
                     })
-                    s.apply_live_canvas_preview(layer_id, transform)
-                    s.rotate.asked += 1
+                    s.apply_live_canvas_preview(layer_id, transform, wrap)
+                    s.keys.asked += 1
                     out.ask(.Edit { tag: TAG_TRANSFORM_LAYER, transaction: move tx_json })
                 }
                 .Err(_) => {
@@ -403,7 +357,7 @@ fn State.keep_canvas_drag(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.O
     }
 }
 
-/// Renders the active selected Layer's bounding frame, 4 draggable corner scale handles,
+/// Renders the active selected Layer's bounding frame, the handles at its corners and sides,
 /// the button that rotates it and, `with_numbers`, its place and scale inside `viewport-layer`.
 pub fn view_selection_overlay(
     mut v: ui.View<Msg>,
@@ -451,36 +405,8 @@ pub fn view_selection_overlay(
         probe.note(mut v, .Label, bounds_label)
     }
 
-    // 2. Four corner scale handles (`canvas-handle-*`)
-    let half_handle = zonda.canvas_math.SELECTION_HANDLE_SIZE * 0.5
-    let handle_size = zonda.canvas_math.SELECTION_HANDLE_SIZE
-    for hc in overlay.handle_centers_slot_local {
-        let handle = hc.handle
-        let hx = hc.center[0] - half_handle
-        let hy = hc.center[1] - half_handle
-        let handle_key = handle.element_key()
-        let handle_label = desk.say(handle.label_key())
-        let handle_style = v.style(ui.Style {
-            bg: .Some(t.text_primary)
-            hover_bg: .Some(t.accent)
-            pressed_bg: .Some(t.accent)
-            border_w: FRAME_W
-            border: .Some(t.accent)
-            corners: .Sharp
-        })
-        view_positioned_overlay_box(mut v, handle_key, hx, hy, handle_size, handle_size) { mut v =>
-            v.rect(handle_key, ui.Box {
-                w: .Fixed { pt: handle_size }
-                h: .Fixed { pt: handle_size }
-                style: handle_style
-            })
-            v.on_drag({ ev => .Some(Msg.ScaleHandleDrag { handle, ev, slot_w, slot_h }) })
-            probe.name(mut v, handle_key)
-            probe.note(mut v, .Label, handle_label)
-        }
-    }
-
-    // 3. The round button that rotates it.
+    // 2. The handles at the corners and sides (`canvas-handle-*`), and 3. the round button that rotates it.
+    view_handles(mut v, s, desk, overlay, slot_w, slot_h)
     view_rotate(mut v, s, desk, overlay, slot_w, slot_h)
 
     if !with_numbers { return }
@@ -493,7 +419,9 @@ pub fn view_selection_overlay(
     readout_args.text("y", "${overlay.transform.y.round().to_i64()}")
     readout_args.text("scaleX", "${(overlay.transform.scale_x * 100.0).round().to_i64()}")
     readout_args.text("scaleY", "${(overlay.transform.scale_y * 100.0).round().to_i64()}")
-    let readout_text = desk.say_with(if film { "canvas-clip-readout" } else { "canvas-selection-readout" }, readout_args)
+    let wrapped: Option<zonda.canvas_math.TextWrap> = if s.manipulation.active_drag is .Some(drag) && drag.mode is .Wrap(_) { drag.preview_wrap } else { .None }
+    if wrapped is .Some(w) { readout_args.text("width", "${w.max_width.round().to_i64()}") }
+    let readout_text = desk.say_with(if wrapped is .Some(_) { "canvas-text-width-readout" } else if film { "canvas-clip-readout" } else { "canvas-selection-readout" }, readout_args)
     let max_readout_w = std.num.max(slot_w - 28.0, 120.0)
     let font = kit.numbers(kit.TYPE_TINY_PT)
 
@@ -513,6 +441,65 @@ pub fn view_selection_overlay(
         }
     }
 }
+
+/// The squares, and around each the place where a press takes hold of it.
+priv fn view_handles(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, overlay: zonda.canvas_math.SelectedLayerOverlay, slot_w: f32, slot_h: f32) {
+    let t = desk.theme
+    let held: Option<zonda.canvas_math.ScaleHandle> = if s.handle_held is .Some(h) { .Some(h.handle) } else { .None }
+    let button: Option<([f32; 2], f32)> = if s.rotate_button(overlay, [slot_w, slot_h]) is .Some((_, at)) { .Some((at, ROTATE_SIDE)) } else { .None }
+    let reach = overlay.handle_reach()
+    let deg = overlay.transform.rotation_deg
+    let place = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+    let scales = "${percent(overlay.transform.scale_x)} × ${percent(overlay.transform.scale_y)}"
+    let text_w = "${(overlay.natural_width).round().to_i64()} px"
+    for hc in overlay.handles(button, held) {
+        let handle = hc.handle
+        let key = handle.element_key()
+        let is_held = held == .Some(handle)
+        let wraps = overlay.is_text && !handle.is_corner()
+        // On the keyboard it looks as if it was pressed, like all else.
+        let look = v.style(ui.Style {
+            bg: .Some(if is_held { t.accent } else { t.text_primary })
+            hover_bg: .Some(t.accent)
+            pressed_bg: .Some(t.accent)
+            border_w: FRAME_W
+            border: .Some(t.accent)
+            inherit_hover: true
+            corners: .Sharp
+        })
+        view_positioned_overlay_box(mut v, key, hc.center[0] - reach * 0.5, hc.center[1] - reach * 0.5, reach, reach) { mut v =>
+            v.row(key, ui.Box { w: .Fixed { pt: reach }, h: .Fixed { pt: reach }, align: .Center, justify: .Center, style: place }) { mut v =>
+                probe.name(mut v, key)
+                probe.note(mut v, .Role, "slider")
+                probe.note(mut v, .Label, desk.say(handle.label_key(overlay.is_text)))
+                probe.note(mut v, .Help, desk.say(if handle.is_corner() { "canvas-handle-corner-tooltip" } else if wraps { "canvas-handle-text-tooltip" } else { "canvas-handle-side-tooltip" }))
+                probe.note(mut v, .Description, if wraps { text_w } else { scales })
+                for (arrow, dx, dy) in [(ui.KeyIn.Left, -1.0f64, 0.0f64), (ui.KeyIn.Right, 1.0f64, 0.0f64), (ui.KeyIn.Up, 0.0f64, -1.0f64), (ui.KeyIn.Down, 0.0f64, 1.0f64)] {
+                    let out = handle.goes_out(deg, (dx, dy))
+                    // One that goes along the side does nothing, and nothing else with it either.
+                    v.on_key(arrow, ui.Mods {}, if out == 0.0 { Msg.Nothing } else { Msg.Handle { handle, act: .Nudge(out * KEY_PULL) } })
+                    v.on_key(arrow, ui.Mods { shift: true }, if out == 0.0 { Msg.Nothing } else { Msg.Handle { handle, act: .Nudge(out * KEY_PULL_MORE) } })
+                }
+                v.rect("square", ui.Box { w: .Fixed { pt: zonda.canvas_math.SELECTION_HANDLE_SIZE }, h: .Fixed { pt: zonda.canvas_math.SELECTION_HANDLE_SIZE }, style: look })
+            }
+            // `on_drag` doesn't say whether Shift is held.
+            v.on_input { move ev =>
+                let at = [ev.rect.x + ev.x, ev.rect.y + ev.y]
+                let shift = ev.mods.shift
+                match ev.kind {
+                    .Down { button: .Left, .. } => .Send(Msg.Handle { handle, act: .Press { at, slot: [slot_w, slot_h] } })
+                    .Move if is_held => .Send(Msg.Handle { handle, act: .Move { at, shift } })
+                    .Mods if is_held => .Send(Msg.Handle { handle, act: .Shift(shift) })
+                    .Up { button: .Left } if is_held => .Send(Msg.Handle { handle, act: .Release { at, shift } })
+                    .Cancel if is_held => .Send(Msg.Handle { handle, act: .Cancel })
+                    _ => .Pass
+                }
+            }
+        }
+    }
+}
+
+priv fn percent(scale: f32) -> str { "${(scale * 100.0).round().to_i64()}%" }
 
 @inline
 priv fn view_positioned_overlay_box(
