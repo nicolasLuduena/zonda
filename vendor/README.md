@@ -23,6 +23,12 @@ of that is in `apps/kit/kit_tests.blood`. And in `step.blood` and `routing/ephem
 control that Tab or a screen reader went to (`tabbed`, `tabbed_press`) before a shortcut of the window with `View.key` gets
 it, as Space is for playing. Upstream asks the shortcuts first, and a view can't know what has the focus.
 The test is in `apps/zonda_ui/panels/player/panel_tests.blood`.
+Emojis: `pkg/ui/linux/emoji_linux.h` (new) finds them in a text and gets their pictures from the system's
+colour font. `text_linux.c` draws them, `ui_text_measure` in `wgpu_linux.c` measures them the same way, and
+`glyph_fs` in `shaders.wgsl.inc` colours them. Upstream has none on Linux: its only other font is DejaVu Sans
+or Noto Sans, and its glyph atlas has one channel. A picture lies in that same atlas as four planes side by
+side, so it takes no more memory. Symbols such as ✓ and ⚠, which Noto Sans lacks, come as letters from the
+font that Fontconfig names for them. The test is `apps/gpu_route/emoji_test.c`.
 `pkg/ui/linux/third_party` also gained:
 
 - `webgpu/webgpu.h` (BSD-3-Clause, © WebGPU-Native developers) and `webgpu/wgpu.h`
