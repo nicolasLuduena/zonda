@@ -3,11 +3,12 @@
 # and other heavy runs) across all worktrees and workers on this machine, regardless of
 # ZONDA_BLOOD_CACHE or XDG_RUNTIME_DIR.
 #
-# Uses `flock -o` so the lock FD is closed before execing COMMAND; background children spawned by
-# COMMAND do not keep holding the lock after COMMAND exits. Note that if `heavy` (`flock`) itself
-# is killed directly with SIGTERM/SIGKILL, the kernel releases the lock immediately, but `flock`
-# does not forward the signal to its child — the child keeps running unlocked unless the whole
-# process group is signalled or the child PID is stopped directly.
+# The lock is held by this process (`flock -o`, or this shell for a slot pool), never by COMMAND: its
+# FD is closed before execing COMMAND, so background children spawned by COMMAND do not keep holding
+# the lock after COMMAND exits. Note that if `heavy` itself is killed directly with SIGTERM/SIGKILL,
+# the kernel releases the lock immediately, but `heavy` does not forward the signal to its child —
+# the child keeps running unlocked unless the whole process group is signalled or the child PID is
+# stopped directly.
 set -euo pipefail
 [ $# -gt 0 ] || { echo "usage: heavy COMMAND [ARG...]" >&2; exit 2; }
 
@@ -59,6 +60,34 @@ set_default_blood_jobs() {
     export BLOOD_JOBS="$jobs"
 }
 
+# Exit status we ask `flock` to use for "somebody else holds it", apart from its own error codes.
+LOCK_BUSY=200
+
+# Takes slot file $1 with `flock` options $2.., leaving the lock on $SLOT_FD. Returns 1 if the slot is
+# busy; any other failure (unwritable lock dir, no locks on this file system, ...) ends the script
+# with the diagnostic, because retrying would never succeed.
+try_slot() {
+    local slot=$1 rc=0
+    shift
+    if ! exec {SLOT_FD}>>"$slot"; then
+        echo "heavy: cannot open lock file $slot" >&2
+        exit 66 # as `flock` does
+    fi
+    flock -E "$LOCK_BUSY" "$@" "$SLOT_FD" || rc=$?
+    [ "$rc" -ne 0 ] || return 0
+    exec {SLOT_FD}>&-
+    [ "$rc" -eq "$LOCK_BUSY" ] && return 1
+    echo "heavy: cannot lock $slot (flock exit status $rc)" >&2
+    exit "$rc"
+}
+
+# Runs COMMAND under the lock on $SLOT_FD, which only this shell keeps open.
+run_in_slot() {
+    local rc=0
+    (exec {SLOT_FD}>&-; exec "$@") || rc=$?
+    exit "$rc"
+}
+
 acquire_slot() {
     local prefix=$1 slots=$2
     shift 2
@@ -66,17 +95,16 @@ acquire_slot() {
         exec flock -o "${prefix}-1.lock" "$@"
     fi
     local start=$(( $$ % slots ))
-    local i idx slot
+    local i
     while true; do
         for ((i = 0; i < slots; i++)); do
-            idx=$(( (start + i) % slots + 1 ))
-            slot="${prefix}-${idx}.lock"
-            if flock -n "$slot" true 2>/dev/null; then
-                exec flock -o "$slot" "$@"
+            if try_slot "${prefix}-$(( (start + i) % slots + 1 )).lock" -n; then
+                run_in_slot "$@"
             fi
         done
-        idx=$(( start + 1 ))
-        flock -w 0.25 "${prefix}-${idx}.lock" true 2>/dev/null || true
+        if try_slot "${prefix}-$(( start + 1 )).lock" -w 0.25; then
+            run_in_slot "$@"
+        fi
         start=$(( (start + 1) % slots ))
     done
 }
@@ -84,10 +112,11 @@ acquire_slot() {
 # Route commands to bounded lock pools and cap default BLOOD_JOBS per slot so concurrent agents
 # cannot thrash the machine's CPU/RAM while still allowing bounded parallelism.
 # - `blood test` on `pkg/ui` (1,300+ tests): 1 exclusive slot (-ui.lock)
-# - `blood build`, other `blood test`, `ci-test`: N slots (default 2, ZONDA_HEAVY_BLOOD_SLOTS)
+# - `blood build`, other `blood test`: N slots (default 2, ZONDA_HEAVY_BLOOD_SLOTS)
 # - `blood check`, `blood lint`: separate M slots (default 2, ZONDA_HEAVY_CHECK_SLOTS) so quick
 #   checks never stall behind long builds/tests
-# - everything else: 1 exclusive slot (-cargo.lock)
+# - everything else: 1 exclusive slot (-cargo.lock). That includes `ci-test`, whose timing tests must
+#   not overlap another `ci-test`
 BLOOD_SLOTS=$(parse_slots ZONDA_HEAVY_BLOOD_SLOTS "${ZONDA_HEAVY_BLOOD_SLOTS:-2}")
 CHECK_SLOTS=$(parse_slots ZONDA_HEAVY_CHECK_SLOTS "${ZONDA_HEAVY_CHECK_SLOTS:-2}")
 
@@ -112,7 +141,7 @@ case "$cmd_str" in
                 ;;
         esac
         ;;
-    *"blood build"* | *"ci-test"*)
+    *"blood build"*)
         set_default_blood_jobs "$BLOOD_SLOTS"
         acquire_slot "${LOCK_BASE}-blood" "$BLOOD_SLOTS" "$@"
         ;;
