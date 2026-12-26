@@ -5,6 +5,7 @@ namespace zonda_ui.panels.time_travel
 priv const TAG_LIST: str = "time-travel-list"
 priv const TAG_CREATE: str = "time-travel-create"
 priv const TAG_RESTORE: str = "time-travel-restore"
+priv const TAG_ASKS: str = "time-travel-asks"
 
 /// State held privately by the Time Travel drawer panel.
 pub struct State {
@@ -19,7 +20,19 @@ pub struct State {
     pub restore_in_flight: bool = false
     pub pending_restore_id: Option<str> = .None
     pub fetched_for: Option<str> = .None
+    /// What was asked for in each turn of every chat of the project, by its `turn_name`.
+    pub asked: Map<str, str> = Map.new()
+    /// `asked` is new since the shell last handed it on.
+    pub asked_anew: bool = false
+    /// The turn that runs in each chat of the project, and those that are known to be over.
+    running: Map<str, str> = Map.new()
+    over: Map<str, bool> = Map.new()
+    /// Which part of the list is on the screen, in points: see `State.see`.
+    seen: Option<(f32, f32)> = .None
 }
+
+/// Whether the AI works on the project, in any of its chats.
+pub fn State.is_ai_working(s: State) -> bool { s.running.len() > 0 }
 
 pub fn State.close_drawer(mut s: State) {
     s.visible_limit = INITIAL_DRAWER_VISIBLE_SNAPSHOTS
@@ -51,9 +64,16 @@ pub fn State.insert_newest_snapshot(mut s: State, move snapshot: TimeTravelSnaps
 pub fn State.visible_snapshots(s: State) -> Vec<TimeTravelSnapshot> {
     let out: Vec<TimeTravelSnapshot> = []
     for snap in s.snapshots {
-        if s.filter.matches(snap.kind) { out.push(snap.clone()) }
+        if s.filter.matches(snap.made_by()) { out.push(snap.clone()) }
     }
     out
+}
+
+/// Where in `snapshots` those are that pass the filter.
+fn State.matching(s: State) -> Vec<u64> {
+    let at: Vec<u64> = []
+    for i in 0..s.snapshots.len() { if s.filter.matches(s.snapshots[i].made_by()) { at.push(i) } }
+    at
 }
 
 /// Expands the rendered drawer window by `INITIAL_DRAWER_VISIBLE_SNAPSHOTS` rows.
@@ -68,21 +88,19 @@ pub fn State.show_more(mut s: State) {
 
 /// Returns how many snapshots match the current filter beyond `visible_limit`.
 pub fn State.remaining_hidden_count(s: State) -> u64 {
-    let matching: u64 = 0
-    for snap in s.snapshots {
-        if s.filter.matches(snap.kind) { matching += 1 }
-    }
+    let matching = s.matching().len()
     if matching > s.visible_limit { matching - s.visible_limit } else { 0 }
 }
 
-/// Returns `(total, named, auto)` snapshot counts across all loaded entries.
+/// How many there are: of everybody, of the person, and of their AI.
 pub fn State.counts(s: State) -> (u64, u64, u64) {
     let named: u64 = 0
     let auto: u64 = 0
     for snap in s.snapshots {
-        match snap.kind {
-            .Named => named += 1
-            .Auto => auto += 1
+        match snap.made_by() {
+            .Person => named += 1
+            .Ai => auto += 1
+            .Zonda => {}
         }
     }
     (s.snapshots.len(), named, auto)
@@ -118,6 +136,10 @@ pub fn State.clear_for_project_switch(mut s: State) {
     s.restore_in_flight = false
     s.pending_restore_id = .None
     s.fetched_for = .None
+    s.asked.clear()
+    s.asked_anew = true
+    s.running.clear()
+    s.over.clear()
 }
 
 pub enum Msg {
@@ -125,8 +147,12 @@ pub enum Msg {
     LabelChanged(str)
     Create
     Filter(SnapshotFilter)
-    Select(str)
     Restore(str)
+    /// The pointer or the keyboard is on a version, or left it.
+    Point(str)
+    Leave
+    /// Shows this version beside how it is now.
+    Compare(str)
     ShowMore
     Undo
     Redo
@@ -157,6 +183,58 @@ priv fn request_list(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     out.call_project(desk, TAG_LIST, "/v1/projects/snapshots/list", .Some(list_request_body(dir)))
 }
 
+/// Asks what was asked for in each turn, and which chats are at work.
+priv fn request_asks(desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if !desk.is_connected() { return }
+    if desk.project_dir() is .Some(dir) { out.call_project(desk, TAG_ASKS, "/v1/chats/list", .Some("{\"project_dir\":${zonda_ui.json_text(dir)},\"asks\":true}")) }
+}
+
+/// The versions are about to be looked at, here or in the command bar. Somebody else may have made some.
+fn look_again(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if !s.list_in_flight { request_list(mut s, desk, mut out) }
+    request_asks(desk, mut out)
+}
+
+/// Reads the texts and the running turns out of a list of chats. One that can't be read changes nothing.
+priv fn State.take_asks(mut s: State, body: str) {
+    let read = try {
+        let asked: Map<str, str> = Map.new()
+        let running: Map<str, str> = Map.new()
+        let whole = std.json.Cursor.new(body)
+        if whole.get_field("asks")? is .Some(turns) { loop { let .Some(f) = turns.next_field()? else { break }; asked.insert(f.key_str()?, f.value.as_str()?) } }
+        if whole.get_field("running")? is .Some(chats) { loop { let .Some(f) = chats.next_field()? else { break }; running.insert(f.key_str()?, f.value.as_str()?) } }
+        (move asked, move running)
+    }
+    let .Ok((asked, running)) = move read else { return }
+    s.asked = move asked
+    s.asked_anew = true
+    s.running.clear()
+    for chat in running.keys() {
+        let .Some(turn) = running.get_cloned(chat) else { continue }
+        // The end of the turn can overtake the list.
+        if !s.over.contains(turn_name(chat, turn)) { s.running.insert(chat.clone(), turn) }
+    }
+}
+
+priv fn State.turn_over(mut s: State, chat: str, turn: str) {
+    let _ = s.over.insert(turn_name(chat, turn), true)
+    if s.running.get_view(chat) is .Some(now) && now == turn { let _ = s.running.remove(chat) }
+}
+
+/// The list shows from `y` on, `h` points of it. Says whether that needs other rows than before.
+fn State.see(mut s: State, now: Option<(f32, f32)>) -> bool {
+    if s.seen == now { return false }
+    let before = s.rows_seen(s.snapshots.len())
+    s.seen = now
+    before != s.rows_seen(s.snapshots.len())
+}
+
+/// A version takes this much of the list, with the gap below it.
+const ROW_STEP: f32 = 50.0
+
+/// The rows to build out of `count`.
+fn State.rows_seen(s: State, count: u64) -> (u64, u64) { zonda_ui.rows_on_screen(s.seen, count, ROW_STEP) }
+
 priv fn fail_with(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out, template_key: str, reason: str) {
     let localized = localize_client_error_reason(desk.i18n, reason)
     let msg = desk.say_about(template_key, "reason", localized)
@@ -174,7 +252,9 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         .LabelChanged(text) => s.label_input = text.clone()
         .Create => trigger_create(mut s, desk, mut out)
         .Filter(filter) => s.set_filter(filter)
-        .Select(id) => s.select_snapshot(id)
+        .Point(id) => if s.find(id) is .Some(one) { out.ask(.Preview { label: s.words(one, desk).title, change: .Snapshot(id.clone()) }); out.ask(.Pointed) }
+        .Leave => out.ask(.EndPreview)
+        .Compare(id) => compare_with_now(mut s, id, desk, mut out)
         .Restore(id) => trigger_restore(mut s, id, desk, mut out)
         .ShowMore => s.show_more()
         .Undo => {
@@ -195,13 +275,30 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
     }
 }
 
+/// The version with this id.
+pub fn State.find(s: State, snapshot_id: str) -> Option<TimeTravelSnapshot> {
+    for one in s.snapshots { if one.snapshot_id == snapshot_id { return .Some(one.clone()) } }
+    .None
+}
+
+pub fn State.words(s: State, one: TimeTravelSnapshot, desk: zonda_ui.Desk) -> VersionWords { version_words(one.label, one.made_by(), one.created_at, s.asked, desk) }
+
+/// The comparison of a chat turn, with this version as what was there before and the project as after.
+priv fn compare_with_now(mut s: State, snapshot_id: str, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let .Some(m) = desk.mirror else { return }
+    let .Some(one) = s.find(snapshot_id) else { return }
+    s.close_drawer()
+    out.ask(.Close)
+    let words = s.words(one, desk)
+    out.ask(.CompareTurn { thread_id: "", turn_id: snapshot_id.clone(), says: "${words.title} · ${words.when}", link: zonda.chats.TurnSnapshotLink { pre_snapshot_id: snapshot_id.clone(), post_snapshot_id: "", pre_revision: one.revision, post_revision: m.revision } })
+}
+
 priv fn trigger_create(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     let .Some(m) = desk.mirror else { return }
     let raw = s.label_input.clone()
     let label = if raw.trim().is_empty() && !has_control_char(raw) {
-        let args = zonda.i18n.Args.new()
-        args.text("rev", "${m.revision}")
-        desk.say_with("time-travel-default-label", args)
+        // The label stays as it is, so it says the date and not "today".
+        desk.say_about("time-travel-default-label", "when", if desk.headless { display_snapshot_timestamp("", true) } else { zonda_ui.date_words(desk.now_s, desk) })
     } else if checkpoint_label_error_key(raw) is .Some(err_key) {
         let reason = desk.say(err_key)
         let msg = desk.say_about("time-travel-invalid-label", "reason", reason)
@@ -217,7 +314,7 @@ priv fn trigger_create(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out)
 }
 
 priv fn trigger_restore(mut s: State, snapshot_id: str, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
-    if s.restore_in_flight { return }
+    if s.restore_in_flight || desk.ai_works { return }
     let .Some(dir) = desk.project_dir() else {
         fail_with(mut s, desk, mut out, "time-travel-restore-failed", "time-travel-err-no-active-project")
         return
@@ -238,26 +335,30 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
     match event {
         .ProjectChanged => {
             s.clear_for_project_switch()
-            request_list(mut s, desk, mut out)
+            look_again(mut s, desk, mut out)
         }
         .Connected => {
             if desk.project_dir() is .Some(dir) && s.fetched_for != .Some(dir) && !s.list_in_flight {
-                request_list(mut s, desk, mut out)
+                look_again(mut s, desk, mut out)
             }
         }
         .Disconnected => {
+            s.running.clear()
             s.list_in_flight = false
             s.restore_in_flight = false
             s.pending_restore_id = .None
             s.fetched_for = .None
         }
-        .EventsMissed => {
-            request_list(mut s, desk, mut out)
-        }
-        .Live { event: ws_ev } => {
-            if ws_ev is .TurnReceiptUpdated { .. } {
-                request_list(mut s, desk, mut out)
+        .EventsMissed => look_again(mut s, desk, mut out)
+        .OverlayChanged { now: .Some(.TimeTravel), .. } | .OverlayChanged { now: .Some(.Palette), .. } => look_again(mut s, desk, mut out)
+        .OverlayChanged { .. } => s.seen = .None
+        .Live { event: ws_ev } => match ws_ev {
+            .TurnReceiptUpdated { thread_id, turn_id, .. } => { s.turn_over(thread_id, turn_id); look_again(mut s, desk, mut out) }
+            .AgentEvent { thread_id, turn_id, event_json, .. } => {
+                if event_json.contains("\"event\":\"turn_completed\"") || event_json.contains("\"event\":\"turn_failed\"") { s.turn_over(thread_id, turn_id) }
+                else if !s.over.contains(turn_name(thread_id, turn_id)) { let _ = s.running.insert(thread_id.clone(), turn_id.clone()) }
             }
+            _ => {}
         }
         .Refused { tag, .. } => {
             if tag == TAG_LIST { s.list_in_flight = false }
@@ -280,6 +381,9 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
                     }
                     .Err(reason) => fail_with(mut s, desk, mut out, "time-travel-fetch-failed", reason)
                 }
+            } else if tag == TAG_ASKS {
+                // Without the texts the versions still say when and by whom.
+                if result is .Ok(body) { s.take_asks(body) }
             } else if tag == TAG_CREATE {
                 match result {
                     .Ok(body) => match parse_snapshot_create_response(body) {
@@ -302,10 +406,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
                 let snap_id = std.mem.replace(mut s.pending_restore_id, .None) ?? ""
                 match result {
                     .Ok(_) => {
-                        let label = snap_id.clone()
-                        for snap in s.snapshots {
-                            if snap.snapshot_id == snap_id { label = snap.label.clone(); break }
-                        }
+                        let label = if s.find(snap_id) is .Some(one) { s.words(one, desk).title } else { snap_id.clone() }
                         s.set_notice(.Some(desk.say_about("time-travel-restored-notice", "label", label)))
                         out.ask(.Say(""))
                         // Re-open the active project so `bridge.blood` synchronously refreshes

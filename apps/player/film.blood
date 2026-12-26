@@ -38,6 +38,12 @@ fn same_guides(a: Option<render.GuideOverlayConfig>, b: Option<render.GuideOverl
     true
 }
 
+/// The moment whose picture is seen while a film of `duration` stands at `at`. At its end, and beyond it,
+/// nothing is on any more: what is seen there is the last moment before it.
+pub fn seen_at(at: zonda.time.Ticks, duration: zonda.time.Ticks) -> zonda.time.Ticks {
+    zonda.time.Ticks.new(std.num.clamp(at.value, 0, std.num.max(duration.value - 1, 0)))
+}
+
 /// What a film did since it was opened.
 @derive(Copy, Eq, Show)
 pub struct FilmStats {
@@ -94,6 +100,10 @@ pub struct Film {
     sound: bool
     deaf: bool = false
     playing: bool = false
+    /// At its end it goes on from the start. Otherwise it stops there, on its last frame.
+    loops: bool = true
+    /// It stands there: `at` is the last moment before the end, and the place is the end.
+    rests: bool = false
     cue: u64 = 0
     /// The place of the cue, on the clock that keeps counting. The time never reads less.
     floor: i64 = 0
@@ -102,8 +112,6 @@ pub struct Film {
     started_ns: Option<u64> = .None
     /// The time shown last, on the clock that keeps counting.
     at: i64 = 0
-    /// Held at the very end of the timeline, where nothing is on any more.
-    ended: bool = false
     /// Whether everything on at `at` was decoded since the last seek. Until then the old frame stays.
     settled: bool = false
     /// A place to go to when that is so.
@@ -121,6 +129,9 @@ pub struct Film {
     again: bool = false
     /// The project's texts, shapes or fonts may have changed since.
     edited: bool = true
+    /// A clip that is pulled, and whether that is news.
+    laid: Option<LaidClip> = .None
+    moved: bool = false
     /// The lowest video of that frame, as its clip's number and its picture's time, for a check. And when
     /// the frame was to be on the screen.
     base: Option<(u64, i64)> = .None
@@ -278,7 +289,8 @@ fn Film.send_sounds(f: Film) needs { Media } {
 pub fn Film.play(mut f: Film) needs { Media } {
     if !f.playing { f.grid.rested() }
     if f.fault is .Some(_) { f.again = true }
-    if f.ended { f.go(f.at) } // the end is the start of the next round
+    // The end is the start of the next round.
+    if f.rests { f.go((f.at / f.duration + 1) * f.duration) }
     f.playing = true
 }
 
@@ -288,6 +300,9 @@ pub fn Film.pause(mut f: Film) needs { Media } {
     f.playing = false
     f.cue_at(f.at)
 }
+
+/// Whether it goes round and round, from now on.
+pub fn Film.set_looping(mut f: Film, loops: bool) { f.loops = loops }
 
 pub fn Film.is_playing(f: Film) -> bool { f.playing }
 
@@ -301,15 +316,14 @@ pub fn Film.seek(mut f: Film, to: zonda.time.Ticks) needs { Media } {
 }
 
 fn Film.goto(mut f: Film, to: zonda.time.Ticks) needs { Media } {
-    let t = std.num.clamp(to.value, 0, f.duration)
-    f.go(f.at / f.duration * f.duration + t)
-    f.ended = t == f.duration
+    f.go(f.at / f.duration * f.duration + seen_at(to, zonda.time.Ticks.new(f.duration)).value)
+    f.rests = to.value >= f.duration
 }
 
 /// Moves to `t`, on the clock that keeps counting. Lanes that wait at the start of a later clip stay.
 fn Film.go(mut f: Film, t: i64) needs { Media } {
     f.settled = false
-    f.ended = false
+    f.rests = false
     f.went_ns = 0
     for i in 0..f.lanes.len() {
         let l = f.lanes[i]
@@ -332,7 +346,7 @@ fn Film.cue_at(mut f: Film, t: i64) needs { Media } {
 /// The place on the timeline that is on the screen, or will be after a seek.
 pub fn Film.position(f: Film) -> zonda.time.Ticks {
     if f.wish is .Some(to) { return zonda.time.Ticks.new(std.num.clamp(to.value, 0, f.duration)) }
-    zonda.time.Ticks.new(if f.ended { f.duration } else { f.at % f.duration })
+    zonda.time.Ticks.new(if f.rests { f.duration } else { f.at % f.duration })
 }
 
 pub fn Film.duration(f: Film) -> zonda.time.Ticks { zonda.time.Ticks.new(f.duration) }
@@ -346,7 +360,7 @@ pub fn Film.fault(f: Film) -> Option<str> { f.fault.clone() }
 pub fn Film.is_settled(f: Film) -> bool { f.settled && f.wish is .None }
 
 /// Whether `pump` may have something to do.
-pub fn Film.is_busy(f: Film) -> bool { f.playing || !f.is_settled() || f.edited && f.gpu is .Some(_) }
+pub fn Film.is_busy(f: Film) -> bool { f.playing || !f.is_settled() || (f.edited || f.moved) && f.gpu is .Some(_) }
 
 /// Call once per refresh, before drawing the window, with the time that refresh will be on the screen.
 /// `project` is the one given last. Where the display reports its timing, that goes before `shown_ns` and
@@ -371,15 +385,24 @@ pub fn Film.pump(mut f: Film, project: zonda.doc.Project, view: FilmView, mut sh
     }
     // Aim at the middle of the refresh: at an edge, a picture could land on either side of it.
     let t = std.num.max(f.clock(if f.exact { shown } else { shown + refresh / 2 }), f.at)
+    if f.playing && !f.loops && f.started_ns is .Some(_) && t / f.duration > f.floor / f.duration {
+        // As `seen_at` has it.
+        t = (f.floor / f.duration + 1) * f.duration - 1
+        f.playing = false
+        f.cue_at(t)
+        f.rests = true
+        f.settled = false // until its last picture is there
+    }
     f.fill_lanes(t)
-    let on = zonda.time.Ticks.new(if f.ended && f.started_ns is .None { f.duration } else { t % f.duration })
+    let on = zonda.time.Ticks.new(t % f.duration)
     let why: Option<str> = .None
     let seen = try { zonda.doc.eval_with_policy(project, f.composition, on, .Built_in)?.frame } catch { e => { why = .Some(e.message()); empty_frame(project, f.composition) } }
+    if f.laid is .Some(l) { lay_in(mut seen, l) }
     let frame = f.take_pictures(move seen, t)
     if why is .None { why = frame.unread.clone() }
     f.at = t
     if f.started_ns is .Some(_) {
-        f.ended = false
+        f.rests = false
         if !frame.ready { f.stats.late += 1 }
         if frame.uploaded == 0 { f.stats.skips += 1 }
     } else if f.playing && frame.ready && f.wish is .None && (f.exact || f.settled && frame.uploaded == 0 && (!f.edited || f.gpu is .None)) {
@@ -389,6 +412,7 @@ pub fn Film.pump(mut f: Film, project: zonda.doc.Project, view: FilmView, mut sh
     f.stats.uploads += frame.uploaded
     if !frame.ready && (!f.settled || frame.missing) { return false }
     f.settled = true
+    f.moved = false
     let same = if f.shown is .Some(old) { old == frame.seen } else { false }
     if same && f.known == why && frame.uploaded == 0 && same_view && same_gpu && !f.edited { return false }
     f.base = frame.base
@@ -432,6 +456,40 @@ struct FilmFrame {
     /// the timeline.
     base: Option<(u64, i64)> = .None
     on: i64
+}
+
+/// A clip that lies elsewhere than the project says, while somebody pulls at it.
+@derive(Eq)
+pub struct LaidClip { track: str, clip: str, transform: zonda.doc.Transform2D }
+
+/// Shows `one` there from the next `pump` on, in the frame that stands or runs, and any other as the project has it.
+pub fn Film.lay(mut f: Film, move one: Option<LaidClip>) {
+    if one == f.laid { return }
+    f.laid = move one
+    f.moved = true
+}
+
+/// An image has no track of its own any more here. The ids of the clips of a composition differ.
+fn lay_source(mut s: zonda.doc.EvaluatedVisualSource, l: LaidClip) {
+    match s.clone() {
+        .Video(v) => if v.track_id == l.track && v.clip_id == l.clip { v.transform = l.transform; s = .Video(move v) }
+        .Image(i) => if i.layer_id == l.clip { i.transform = l.transform; s = .Image(move i) }
+        _ => {}
+    }
+}
+
+fn lay_in(mut frame: zonda.doc.EvaluatedFrame, l: LaidClip) {
+    let laid: Vec<zonda.doc.EvaluatedLayer> = []
+    for layer in move std.mem.replace(mut frame.layers, []) {
+        laid.push(match move layer {
+            .Video(v) => { if v.track_id == l.track && v.clip_id == l.clip { v.transform = l.transform }; .Video(move v) }
+            .Image(i) => { if i.layer_id == l.clip { i.transform = l.transform }; .Image(move i) }
+            .Filtered(one) => { lay_source(mut one.source, l); .Filtered(move one) }
+            .Transition(one) => { lay_source(mut one.from.source, l); lay_source(mut one.to.source, l); .Transition(move one) }
+            other => move other
+        })
+    }
+    frame.layers = laid
 }
 
 /// The canvas of the composition with nothing on it.
@@ -660,6 +718,13 @@ fn Film.draw(mut f: Film, project: zonda.doc.Project, move seen: zonda.doc.Evalu
     drew
 }
 
+/// The pixels of the texture that the composition has. What sticks out of it isn't seen, as in an export.
+fn cut_to(rect: [f32; 4], width: u32, height: u32) -> [u32; 4] {
+    let (x0, y0) = (std.f32.clamp(std.f32.round(rect[0]), 0.0, width.to_f32()), std.f32.clamp(std.f32.round(rect[1]), 0.0, height.to_f32()))
+    let (x1, y1) = (std.f32.clamp(std.f32.round(rect[0] + rect[2]), x0, width.to_f32()), std.f32.clamp(std.f32.round(rect[1] + rect[3]), y0, height.to_f32()))
+    [x0.to_u32(), y0.to_u32(), (x1 - x0).to_u32(), (y1 - y0).to_u32()]
+}
+
 /// False: it could not, `fault` says why, and the texture on the screen is still the last one.
 fn Film.paint(mut f: Film, frame: render.EvaluatedFrame, view: FilmView, mut sh: ui.Window) -> bool
     needs { ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } {
@@ -671,6 +736,7 @@ fn Film.paint(mut f: Film, frame: render.EvaluatedFrame, view: FilmView, mut sh:
         let target = made ?? f.target ?? render.RenderTarget { texture: 0, view: 0, width: 0, height: 0, format: 0 }
         let params = render.ViewportDrawParams.full_target(view.width, view.height, render.FORMAT_BGRA8_UNORM, true)
         params.rect = view.rect
+        params.scissor = cut_to(view.rect, view.width, view.height)
         f.renderer.render_frame_to_target(gpu.queue, target, f.project_dir, frame, params, view.guides)?
         if made is .Some(new) && !sh.show_texture(f.slot, new.texture) { fail render.RenderError.InvalidField { field: "texture", reason: "the window doesn't show it" } }
     }

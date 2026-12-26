@@ -37,11 +37,13 @@ enum JobQueue {
     General
     AgentStatus
     AgentInstall
+    AgentSignIn
 }
 
 fn queue_for_blood_request(group: str, path: str) -> JobQueue {
     if group == "chat_settings" {
         if path == "/v1/chats/agent-install" { return .AgentInstall }
+        if path == "/v1/chats/agent-sign-in" { return .AgentSignIn }
         return .AgentStatus
     }
     .General
@@ -127,6 +129,8 @@ enum Job {
     /// Where `path` really is, so that two names of a project share a queue and a feed.
     Resolve { who: u64, path: str },
     Answer { who: u64, group: str, request: Request, facts: Facts },
+    /// Sign the user in to an agent, for as long as `ticket` is the newest for `slot`, the agent.
+    Sign_in { who: u64, request: Request, facts: Facts, slot: u64, ticket: u64 },
     /// Drop what the plugin cache has of a project that is gone.
     Forget_plugins { project: str },
     /// Best-effort, throttled background check for newer managed ACP adapter releases.
@@ -198,6 +202,8 @@ struct Client {
     call_id: str = "",
     /// Whether a task that works on chats has it (`chats/host.blood`).
     chats: bool = false,
+    /// The ticket of the sign-in it waits for, or 0 ([[SignIns]]).
+    sign_in: u64 = 0,
     /// While `Listening`: its feed, and the next event it gets.
     feed: u64 = 0,
     at: u64 = 0,
@@ -226,6 +232,12 @@ struct Front {
     agent_status_jobs: Vec<Job> = [],
     /// Slow `/v1/chats/agent-install` jobs isolated onto a dedicated serialized worker.
     agent_install_jobs: Vec<Job> = [],
+    /// Background updates of installed agents, which no install or check waits for.
+    agent_update_jobs: Vec<Job> = [],
+    agent_sign_in_jobs: Vec<Job> = [],
+    sign_ins: SignIns = SignIns {},
+    /// This program's file, for agents to be started through (`chats/guard.blood`).
+    guard: str = "",
     /// Secret-store refresh jobs isolated onto their own dedicated worker channel.
     secret_jobs: Vec<SecretRefreshJob> = [],
     /// Transcriptions whose audio the main loop has listened to after this round.
@@ -486,7 +498,7 @@ fn Front.free(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
 fn Front.lost(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
     match f.clients[i].stage {
         .Listening => { f.unsubscribe(i); f.free(i) }
-        .Waiting => { f.tell_chats_it_left(i); f.unsubscribe(i); f.free(i) }
+        .Waiting => { f.sign_ins.drop_ticket(f.clients[i].sign_in); f.tell_chats_it_left(i); f.unsubscribe(i); f.free(i) }
         _ => (),
     }
 }
@@ -508,6 +520,7 @@ fn Front.facts(f: Front) -> Facts {
         config_dir: f.default_config_dir.clone() ?? "",
         chat_config_dir: f.config_dir.clone(),
         agents_dir: f.agents_dir.clone(),
+        guard: f.guard.clone(),
         projects_dir: f.projects_dir.clone(),
         ws_subscribers: ws_subscribed_projects(f.feeds),
     }
@@ -539,11 +552,12 @@ fn Front.dispatch(mut f: Front, i: u64, move request: Request) needs { std.sys.N
                 return
             }
             if group == "chat_settings" && request.path == "/v1/chats/agent-status"
-                && f.chat_turns.len() == 0
+                && f.chat_turns.len() == 0 && !f.sign_ins.any()
                 && f.agents_dir is .Some(dir) {
-                f.agent_install_jobs.push(Job.Check_agent_updates { agents_dir: dir.clone() })
+                f.agent_update_jobs.push(Job.Check_agent_updates { agents_dir: dir.clone() })
             }
             let queue = queue_for_blood_request(group, request.path)
+            if queue is .AgentSignIn { f.sign_in(i, move request); return }
             let job = Job.Answer {
                 who: f.name(i),
                 group,
@@ -553,7 +567,7 @@ fn Front.dispatch(mut f: Front, i: u64, move request: Request) needs { std.sys.N
             match queue {
                 .General => f.jobs.push(move job),
                 .AgentStatus => f.agent_status_jobs.push(move job),
-                .AgentInstall => f.agent_install_jobs.push(move job),
+                .AgentInstall | .AgentSignIn => f.agent_install_jobs.push(move job),
             }
         }
     }
@@ -577,6 +591,7 @@ fn Front.finished(
                 return
             }
             let .Some(i) = f.find(who) else { if reply.stops { f.stopping = true }; return }
+            f.sign_ins.drop_ticket(f.clients[i].sign_in)
             f.answer(i, reply)
             f.settle(i)
         }

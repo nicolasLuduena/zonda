@@ -1,0 +1,111 @@
+/// A file on its way from the list. Over the canvas it is its own picture, as large as it will be and cut off
+/// where the page ends, so nobody has to be asked while it moves. It stays there after it was let go until the
+/// project's picture has it (`KeptPicture`). Everywhere else it is a small card at the pointer.
+namespace zonda_ui.panels.media
+
+priv const CARD_W: f32 = 84.0
+/// Over the timeline a line shows the moment at which the file would begin.
+priv const MOMENT_W: f32 = 2.0
+/// No picture for a drag has a longer side than this many pixels.
+priv const MOST_PIXELS: f32 = 2048.0
+
+/// A file whose own picture lies on the canvas. `at` is its middle, in pixels of the page or reel.
+@derive(Eq, Show)
+pub struct Laid { id: str, at: (f32, f32) }
+
+/// What lies on the canvas when the file `id` is at `spot`: nothing for what can't be seen, such as a sound.
+fn laid_at(desk: zonda_ui.Desk, id: str, spot: Option<Spot>) -> Option<Laid> {
+    let .Some(there) = spot else { return .None }
+    let .Some(at) = there.at else { return .None }
+    let .Some(m) = desk.mirror else { return .None }
+    let .Some(media) = m.project.media.get_view(id) else { return .None }
+    if media.kind is .Image | .Video { .Some(Laid { id: id.clone(), at }) } else { .None }
+}
+
+/// The file that lies on the canvas now: the one that is dragged over it, or the one just let go there.
+fn State.laid(s: State, desk: zonda_ui.Desk) -> Option<Laid> {
+    if s.drag is .Some(d) { if laid_at(desk, d.id, d.spot) is .Some(one) { return .Some(one) } }
+    desk.laid_file()
+}
+
+/// The file that is dragged and how many pixels its picture needs on the canvas, or none when it has no picture.
+pub fn State.wants_sharp(s: State, desk: zonda_ui.Desk, density: f32) -> Option<(zonda_ui.FileWish, u32, u32)> {
+    let .Some(d) = s.drag else { return .None }
+    let .Some(lies) = desk.places.lies else { return .None }
+    let .Some(m) = desk.mirror else { return .None }
+    let .Some(media) = m.project.media.get_view(d.id) else { return .None }
+    if !(media.kind is .Image | .Video) || media.width == 0 || media.height == 0 { return .None }
+    let seat = seat_of(media, lies.canvas_width, lies.canvas_height, .None)
+    let (w, h) = (media.width.to_f32(), media.height.to_f32())
+    let shown = seat.scale_x * lies.fitted_rect[2] / std.num.max(lies.canvas_width, 1u32).to_f32() * density
+    let k = std.num.min(std.num.min(shown, 1.0), MOST_PIXELS / std.num.max(w, h))
+    .Some((file_wish(media, ""), std.num.max(std.f32.ceil(w * k), 1.0).to_u32(), std.num.max(std.f32.ceil(h * k), 1.0).to_u32()))
+}
+
+/// Over the window and below its dialogs. The pointer goes through it.
+pub fn view_dragged(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
+    if s.laid(desk) is .Some(one) {
+        if s.listed.media.find_index(|m| m.id == one.id) is .Some(at) { on_canvas(mut v, desk, s.listed.media[at], one.at) }
+        return
+    }
+    let .Some(d) = s.drag else { return }
+    if d.spot is .Some(there) && there.time is .Some(time) { moment(mut v, desk, time) }
+    let .Some(at) = s.listed.files.find_index(|one| one.id == d.id) else { return }
+    let (w, h) = (CARD_W, std.f32.round(CARD_W * zonda_ui.FILE_H / zonda_ui.FILE_W))
+    let (x, y) = (std.num.max(d.x + 10.0, 0.0), std.num.max(d.y + 10.0, 0.0))
+    v.col("place", over_window(mut v, x, y)) { mut v =>
+        v.col("card", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: v.style(ui.Style { blocks_input: false, opacity: if d.spot is .Some(_) { 1.0 } else { 0.6 } }) }) { mut v =>
+            probe.name(mut v, "media-dragged")
+            picture(mut v, desk, s.listed.files[at], true, w, h)
+        }
+    }
+}
+
+priv fn over_window(mut v: ui.View<Msg>, x: f32, y: f32) -> ui.Box {
+    ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: false, clip_children: true, pad: ui.Insets { left: x, top: y } }) }
+}
+
+priv fn on_canvas(mut v: ui.View<Msg>, desk: zonda_ui.Desk, media: zonda.doc.SmartMedia, at: (f32, f32)) {
+    let .Some(slot) = desk.places.canvas else { return }
+    let .Some(lies) = desk.places.lies else { return }
+    let seat = seat_of(media, lies.canvas_width, lies.canvas_height, .Some(at))
+    let (w, h) = (std.num.max(media.width, 1u32).to_f32() * seat.scale_x, std.num.max(media.height, 1u32).to_f32() * seat.scale_y)
+    let .Some(own) = lies.canvas_rect_to_slot_local([at.0 - w / 2.0, at.1 - h / 2.0, w, h]) else { return }
+    let .Some(page) = lies.canvas_rect_to_slot_local([0.0, 0.0, lies.canvas_width.to_f32(), lies.canvas_height.to_f32()]) else { return }
+    // What of the page is seen.
+    let (x0, y0) = (std.num.max(page[0], 0.0), std.num.max(page[1], 0.0))
+    let (x1, y1) = (std.num.min(page[0] + page[2], slot.w), std.num.min(page[1] + page[3], slot.h))
+    let (right, bottom) = (own[0] + own[2] - x0, own[1] + own[3] - y0)
+    if x1 <= x0 || y1 <= y0 || right <= 0.0 || bottom <= 0.0 { return }
+    v.col("place", over_window(mut v, slot.x + x0, slot.y + y0)) { mut v =>
+        v.decorative()
+        v.col("page", ui.Box { w: .Fixed { pt: x1 - x0 }, h: .Fixed { pt: y1 - y0 }, style: v.style(ui.Style { blocks_input: false, clip_children: true }) }) { mut v =>
+            // Pushed to the end of a box that ends where the file does, it may begin left of the page or above it.
+            v.row("across", ui.Box { w: .Fixed { pt: right }, h: .Fixed { pt: std.num.max(bottom, own[3]) }, justify: .End }) { mut v =>
+                v.col("down", ui.Box { w: .Fixed { pt: own[2] }, h: .Fixed { pt: bottom }, justify: .End }) { mut v =>
+                    let image = desk.shots.sharpest(media.id)
+                    // Without a picture it is a plain box in the file's shape.
+                    let look = ui.Style { blocks_input: false, bg: if image is .None { .Some(desk.theme.bg_surface_hover) } else { .None } }
+                    v.col("file", ui.Box { w: .Fixed { pt: own[2] }, h: .Fixed { pt: own[3] }, style: v.style(look) }) { mut v =>
+                        probe.name(mut v, "media-on-canvas")
+                        if image is .Some(there) { v.image("image", ui.Size { w: own[2], h: own[3] }, there) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn moment(mut v: ui.View<Msg>, desk: zonda_ui.Desk, time: zonda.time.Ticks) {
+    let .Some(pane) = desk.places.timeline else { return }
+    let .Some(ruler) = desk.places.ruler else { return }
+    let .Some(part) = desk.places.part else { return }
+    // A frame that begins just before what the ruler shows is at its edge.
+    let x = ruler.x + ruler.w * std.num.clamp(part.place(time.value), 0.0, 1.0).to_f32()
+    v.col("moment-place", over_window(mut v, std.num.max(x - MOMENT_W / 2.0, 0.0), ruler.y)) { mut v =>
+        v.decorative()
+        // From the ruler down: above it are the buttons of the film.
+        v.rect("line", ui.Box { w: .Fixed { pt: MOMENT_W }, h: .Fixed { pt: std.num.max(pane.y + pane.h - ruler.y, 0.0) }, style: v.style(ui.Style { blocks_input: false, bg: .Some(desk.theme.accent) }) })
+        probe.name(mut v, "media-moment")
+    }
+}

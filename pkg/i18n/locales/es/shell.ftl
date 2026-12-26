@@ -32,17 +32,11 @@ switcher-open-failed = No se pudo abrir el proyecto: { $reason }
 switcher-create-failed = No se pudo crear el proyecto: { $reason }
 
 # Escenario de espacio de trabajo (shell U1)
-stage-empty-title = Empieza un proyecto
-stage-empty-subtitle = Ponle nombre a un proyecto nuevo en la barra lateral o abre una carpeta existente.
 stage-project-path-label = RUTA DEL ESPACIO
 stage-mirror-heading = ESPEJO DE SOLO LECTURA
 stage-deliverables-count = { $count ->
-    [one] 1 entregable
-   *[other] { $count } entregables
-}
-stage-compositions-count = { $count ->
-    [one] 1 composición
-   *[other] { $count } composiciones
+    [one] 1 salida
+   *[other] { $count } salidas
 }
 stage-ws-live = WS Activo
 stage-ws-syncing = Sincronizando…
@@ -54,26 +48,26 @@ layout-mode-chat-first-tooltip = Chat al centro, vista previa a la derecha
 layout-mode-editor-first = Editor primero
 layout-mode-editor-first-tooltip = Vista previa y línea de tiempo al centro, chat a la derecha
 
-splitter-left-center-label = Redimensionar panel de Recursos y panel central
+splitter-left-center-label = Redimensionar el panel izquierdo
 splitter-left-center-tooltip = Arrastra para redimensionar. Doble clic para restablecer.
-splitter-center-right-label = Redimensionar panel central y panel derecho
+splitter-center-right-label = Redimensionar el panel derecho
 splitter-center-right-tooltip = Arrastra para redimensionar. Doble clic para restablecer.
 
 # Ranuras de paneles redimensionables (contenedores U2a para U3–U5)
-pane-resources-title = RECURSOS
+pane-resources-title = Proyecto, medios y marca
 pane-resources-subtitle = Entregables, capas, medios, preajustes y habilidades del proyecto
 pane-chat-copy-title = Chat y textos
 pane-chat-copy-subtitle = Turnos del asistente ACP, documentos de texto y flujo creativo
-pane-chat-inspector-title = Chat e inspector
+pane-chat-inspector-title = Chat y edición
 pane-chat-inspector-subtitle = Hilo compacto del asistente e inspector de propiedades
 pane-canvas-compact-title = Lienzo y vista previa
 pane-canvas-compact-subtitle = Visor en vivo con línea compacta y diapositivas
-pane-canvas-studio-title = Lienzo y línea de tiempo
+pane-canvas-studio-title = Lienzo
 pane-canvas-studio-subtitle = Visor principal de 120Hz y línea de tiempo multipista
 pane-canvas-mode-compact = Compacto
 pane-canvas-mode-expanded = Estudio
 pane-viewport-ready-title = Nada que previsualizar
-pane-viewport-ready-subtitle = Crea o selecciona un entregable para verlo aquí.
+pane-viewport-ready-subtitle = Crea o selecciona una salida para verla aquí.
 pane-timeline-compact-heading = LÍNEA COMPACTA / DIAPOSITIVAS
 pane-timeline-multitrack-heading = LÍNEA DE TIEMPO MULTIPISTA
 timeline-track-video = Vídeo
@@ -90,9 +84,9 @@ resource-slot-ready-hint = Ranura del espacio lista para los recursos del proyec
 
 # Pestañas de Chat e Inspector (U5a–U5e)
 chat-tab-chat = Chat
-chat-tab-copy = Textos
+chat-tab-copy = Texto
 chat-tab-transcript = Transcripción
-chat-tab-inspector = Inspector
+chat-tab-inspector = Editar
 chat-slot-ready-hint = Selecciona un proyecto o envía una orden ACP para aplicar transacciones no destructivas.
 chat-composer-placeholder = Pide a Zonda editar, ajustar o subtitular…
 
@@ -100,10 +94,10 @@ chat-composer-placeholder = Pide a Zonda editar, ajustar o subtitular…
 locale-display-name = Español
 
 # Paleta de comandos (U2b)
-palette-dialog-label = Paleta de comandos
-palette-search-placeholder = Escribe un comando o busca proyectos…
-palette-no-results = No se encontraron comandos
-palette-footer-hints = ↑↓ Navegar · ↵ Ejecutar · Esc Cerrar
+palette-dialog-label = Barra de comandos
+palette-search-placeholder = Busca o pide un cambio
+palette-no-results = No se encontró nada
+palette-footer-hints = ↑↓ Elegir · Enter Ejecutar · Esc Cerrar
 palette-hint-esc = ESC
 palette-disabled-badge = No disponible
 palette-active-project-badge = Activo
@@ -117,7 +111,7 @@ cmd-category-project = Proyecto
 cmd-category-edit = Edición
 cmd-category-locale = Idioma
 cmd-project-create-title = Nuevo proyecto
-cmd-project-switch-title = Cambiar proyecto
+cmd-project-switch-title = Cambiar de proyecto
 cmd-project-switch-item = Cambiar proyecto: { $title }
 cmd-edit-undo-title = Deshacer
 cmd-edit-redo-title = Rehacer
@@ -130,7 +124,7 @@ palette-commands-failed = No se pudieron cargar los comandos: { $reason }
 palette-command-unsupported = El comando «{ $id }» no es compatible con esta versión de Zonda.
 
 # Visor GPU de lienzo estático y tira de diapositivas multipágina (U4a)
-pane-canvas-static-title = Lienzo y diapositivas
+pane-canvas-static-title = Lienzo y páginas
 pane-canvas-static-subtitle = Visor GPU estático de 120Hz y tira multipágina
 viewport-static-badge = Estática · t = 0
 viewport-gpu-aria-label = Vista previa de la composición
@@ -155,7 +149,7 @@ tx-dispatch-failed = No se pudo aplicar la edición: { $reason }
 edit-refused-other-project = No se aplicó: «{ $project }» ya no era el proyecto abierto. Abre «{ $project }» e inténtalo de nuevo.
 
 # Reproducción de vídeo a 120Hz, transporte y telemetría HUD (U4c)
-pane-canvas-video-title = Visor de vídeo y transporte
+pane-canvas-video-title = Lienzo y línea de tiempo
 pane-canvas-video-subtitle = Reproducción YUV420P a 120Hz y telemetría sin reconstrucción
 viewport-video-aria-label = Vista previa del vídeo
 viewport-video-fps-badge = { $fps } cps · YUV420P
@@ -176,9 +170,9 @@ video-playhead-track-label = Progreso del cabezal en la línea de tiempo
 timeline-track-overlay = Superposición
 timeline-action-split = Dividir
 timeline-action-split-tooltip = Dividir el clip seleccionado en el instante exacto del cabezal
-timeline-action-trim-in = Recortar ini.
+timeline-action-trim-in = Recortar el inicio
 timeline-action-trim-in-tooltip = Recortar el inicio del clip en ticks exactos
-timeline-action-trim-out = Recortar fin
+timeline-action-trim-out = Recortar el final
 timeline-action-trim-out-tooltip = Recortar el final del clip en ticks exactos
 timeline-action-move-left = Mover ←
 timeline-action-move-left-tooltip = Desplazar el clip seleccionado hacia la izquierda
@@ -200,11 +194,11 @@ deliverable-switch-tooltip = Cambiar a { $name }
 
 # Kits de marca y preajustes de plataforma (U3d)
 cmd-category-brand-kit = Kit de marca
-cmd-category-platform-preset = Preajuste
+cmd-category-platform-preset = Tamaño
 cmd-brand-kit-apply-title = Aplicar kit de marca
 cmd-brand-kit-apply-item = Aplicar kit de marca: { $name }
-cmd-platform-preset-apply-title = Aplicar preajuste de plataforma
-cmd-platform-preset-apply-item = Aplicar preajuste: { $name }
+cmd-platform-preset-apply-title = Cambiar el tamaño
+cmd-platform-preset-apply-item = Cambiar el tamaño a { $name }
 cmd-arg-brand-kit-id = ID de kit de marca
 cmd-arg-brand-kit-name = Nombre del kit de marca
 cmd-arg-preset-id = ID de preajuste
@@ -213,65 +207,62 @@ cmd-arg-preset-dimensions = Dimensiones del lienzo
 cmd-arg-composition-id = ID de composición
 
 brand-presets-brand-kits-heading = Kits de marca
-brand-presets-platform-presets-heading = Preajustes de plataforma
+brand-presets-platform-presets-heading = Tamaños
 brand-presets-active-badge = Activo
 brand-presets-reload = Recargar
-brand-presets-reload-tooltip = Recargar preajustes de marca
-brand-presets-no-project = Abre un proyecto para aplicar kits de marca y preajustes.
-brand-presets-no-composition = Añade una composición para aplicar preajustes.
+brand-presets-reload-tooltip = Volver a leer la lista de tamaños
+brand-presets-no-project = Abre un proyecto para elegir su tamaño.
+brand-presets-no-composition = Aún no hay nada a lo que dar tamaño. Pídele a tu IA una publicación, una historia o un vídeo.
 brand-presets-empty-kits = No se encontraron kits de marca.
-brand-presets-empty-presets = No se encontraron preajustes de plataforma.
+brand-presets-empty-presets = No se encontraron tamaños.
 brand-presets-dimensions-label = { $width } × { $height }
 brand-kit-apply-tooltip = Aplicar { $name }
-platform-preset-apply-tooltip = Redimensionar a { $name } ({ $width } × { $height })
+platform-preset-apply-tooltip = Pasar a { $name } ({ $width } × { $height })
 brand-kit-apply-failed = No se pudo aplicar el kit de marca: { $reason }
-platform-preset-apply-failed = No se pudo aplicar el preajuste de plataforma: { $reason }
+platform-preset-apply-failed = No se pudo cambiar el tamaño: { $reason }
 plugins-fetch-failed = No se pudieron cargar los complementos: { $reason }
 
 # Panel de instantáneas de viaje en el tiempo y paleta de comandos (U5d)
-cmd-category-history = Historial
-cmd-snapshot-open-title = Viaje en el tiempo: Abrir instantáneas
-cmd-snapshot-create-title = Viaje en el tiempo: Crear instantánea
-cmd-snapshot-restore-title = Viaje en el tiempo: Restaurar instantánea
-cmd-snapshot-restore-item = Restaurar instantánea: { $label }
-cmd-arg-snapshot-label = Nombre del punto de control
-cmd-arg-snapshot-id = ID de instantánea
-time-travel-trigger-tooltip = Instantáneas, deshacer y rehacer ({ $shortcut })
-time-travel-drawer-title = Instantáneas
-time-travel-drawer-subtitle = Puntos nombrados y turnos IA automáticos en .zonda/history.db
+cmd-category-history = Versiones
+cmd-snapshot-open-title = Todas las versiones
+cmd-snapshot-create-title = Guardar una versión
+cmd-snapshot-restore-title = Volver a una versión
+cmd-arg-snapshot-label = Nombre de la versión
+cmd-arg-snapshot-id = ID de la versión
+time-travel-trigger-tooltip = Versiones guardadas ({ $shortcut } para todas)
+time-travel-drawer-title = Versiones
 time-travel-close-label = Cerrar
-time-travel-label-placeholder = Nombre del punto de control…
-time-travel-create-btn = Guardar punto
-time-travel-default-label = Punto de control Rev { $rev }
+time-travel-label-placeholder = Nombre de esta versión…
+time-travel-create-btn = Guardar
+time-travel-default-label = Versión del { $when }
 time-travel-filter-all = Todas ({ $count })
-time-travel-filter-named = Nombradas ({ $count })
-time-travel-filter-auto = Auto IA ({ $count })
-time-travel-kind-named = Nombrada
-time-travel-kind-auto = Auto IA
-time-travel-restore-btn = Restaurar
-time-travel-restore-tooltip = Restaurar el proyecto a esta instantánea
-time-travel-empty = Aún no hay instantáneas. Guarda un punto de control o ejecuta un turno del agente.
-time-travel-created-notice = Punto de control guardado: { $label }
-time-travel-restored-notice = Instantánea restaurada: { $label }
-time-travel-fetch-failed = No se pudieron cargar las instantáneas: { $reason }
-time-travel-create-failed = No se pudo crear el punto de control: { $reason }
-time-travel-restore-failed = No se pudo restaurar la instantánea: { $reason }
-time-travel-invalid-label = Nombre de punto de control no válido: { $reason }
-time-travel-err-label-control = El nombre del punto de control no puede contener caracteres de control.
-time-travel-err-label-empty = El nombre del punto de control no puede estar vacío.
-time-travel-err-label-too-long = El nombre del punto de control supera los 256 bytes.
+time-travel-filter-named = Tuyas ({ $count })
+time-travel-filter-auto = Tu IA ({ $count })
+time-travel-kind-named = Tú
+time-travel-kind-auto = Tu IA
+time-travel-restore-tooltip = Volver a esta versión. Puedes deshacerlo.
+time-travel-empty = Aún no hay versiones. Guarda una, o pídele un cambio a tu IA.
+time-travel-created-notice = Guardada: { $label }
+time-travel-restored-notice = Volviste a: { $label }
+time-travel-fetch-failed = No se pudieron cargar las versiones: { $reason }
+time-travel-create-failed = No se pudo guardar esta versión: { $reason }
+time-travel-restore-failed = No se pudo volver: { $reason }
+time-travel-invalid-label = Este nombre no sirve: { $reason }
+time-travel-err-label-control = Tiene caracteres que no se pueden mostrar.
+time-travel-err-label-empty = Está vacío.
+time-travel-err-label-too-long = Es demasiado largo.
 time-travel-err-no-active-project = No hay ningún proyecto activo seleccionado.
-time-travel-err-agent-running = Espera a que termine o cancela el turno activo del agente antes de restaurar una instantánea.
-time-travel-err-unsaved-copy-doc = Guarda o revierte tus cambios sin guardar en el documento de copy antes de restaurar una instantánea.
-time-travel-err-id-bounds = El ID de la instantánea debe estar completo y dentro del límite de longitud.
-time-travel-err-id-traversal = El ID de la instantánea no puede contener rutas relativas.
-time-travel-err-id-charset = El ID de la instantánea contiene caracteres no válidos.
+time-travel-err-agent-running = Tu IA está trabajando. Espera a que termine, o detenla primero.
+time-travel-err-unsaved-copy-doc = El texto que acompaña la publicación tiene cambios sin guardar. Guárdalos o descártalos primero.
+time-travel-err-id-bounds = Esta versión no tiene un ID válido.
+time-travel-err-id-traversal = Esta versión tiene un ID que apunta fuera del proyecto.
+time-travel-err-id-charset = Esta versión tiene un ID con caracteres no permitidos.
 time-travel-show-more = Mostrar más ({ $count } restantes)
-copy-doc-empty-hint = Aún no hay documentos de texto adjuntos en este proyecto.
+copy-doc-empty-hint = Aún no hay texto. Pulsa Nuevo para escribir uno, o pídeselo a tu IA.
 
 # Guías de zonas seguras en el visor (U4e)
 cmd-category-view = Vista
-cmd-view-toggle-safe-zones-title = Alternar guías de zonas seguras
+cmd-view-toggle-safe-zones-title = Mostrar u ocultar zonas seguras
 viewport-safe-zones-toggle = Zonas seguras
 viewport-safe-zones-toggle-tooltip = Mostrar guías de zona segura de acción (90%) y de título (80%)
 viewport-safe-zones-toggle-aria = Alternar guías de zonas seguras
@@ -284,36 +275,37 @@ export-open-button = Exportar
 export-open-tooltip = Exportar (Mod+E)
 export-drawer-title = Exportar
 export-drawer-close = Cerrar
-export-deliverables-heading = Entregables
-export-select-all = Seleccionar todo
-export-no-deliverables = Añade un entregable a este proyecto antes de exportar.
-export-no-project = Abre o crea un proyecto para configurar y ejecutar exportaciones.
-export-profile-heading = Formato
+export-deliverables-heading = ¿Qué quieres guardar?
+export-select-all = Elegir todo
+export-no-deliverables = Aún no hay nada que exportar. Haz primero una página o un vídeo.
+export-no-project = Abre o crea primero un proyecto.
+export-profile-heading = Tipo de archivo
 export-profile-mp4-label = MP4
-export-profile-mp4-desc = Vídeo temporal · H.264 + AAC 48kHz
+export-profile-mp4-desc = Se ve en todas partes. Imagen H.264, sonido AAC a 48 kHz.
 export-profile-png-label = PNG
-export-profile-png-desc = Ráster RGBA sin pérdida
+export-profile-png-desc = Colores exactos y texto nítido. Admite transparencia. Archivos más grandes.
 export-profile-jpg-label = JPG
-export-profile-jpg-desc = Imagen comprimida de alta calidad
+export-profile-jpg-desc = Archivos pequeños para fotos, aceptados en todas partes.
 export-profile-webp-label = WebP
-export-profile-webp-desc = Ráster web compacto
+export-profile-webp-desc = Los archivos más pequeños, para sitios web.
 export-profile-pdf-label = PDF
 export-profile-pdf-desc = PDF multipágina para impresión
-export-start-button = Iniciar exportación
-export-start-selected-button = Exportar { $count } entregables
-export-jobs-heading = Trabajos
-export-jobs-empty = Aún no se han ejecutado trabajos de exportación.
-export-state-queued = En cola
-export-state-running = Exportando
-export-state-completed = Completado
-export-state-failed = Error
+export-start-button = Elige algo que exportar
+export-start-selected-button = Exportar { $count } cosas
+export-jobs-heading = Tus archivos
+export-jobs-empty = Lo que exportes aparece aquí.
+export-state-queued = Esperando
+export-state-running = En marcha
+export-state-completed = Listo
+export-state-failed = No funcionó
 export-state-cancelled = Cancelado
-export-job-progress-frames = { $current } / { $total } fotogramas · { $percent }%
+export-job-progress-frames = { $percent }% · fotograma { $current } de { $total }
+export-job-progress-images = { $percent }% · imagen { $current } de { $total }
 export-cancel-button = Cancelar
-export-reveal-button = Mostrar
-export-reveal-ready = Archivo listo en { $path }
-export-reveal-failed = No se pudo mostrar la salida: { $reason }
-export-action-failed = Error de exportación: { $reason }
+export-reveal-button = Mostrar en la carpeta
+export-reveal-ready = Tu archivo es { $path } en la carpeta del proyecto
+export-reveal-failed = No se pudo abrir la carpeta: { $reason }
+export-action-failed = La exportación no funcionó. { $reason }
 
 # Selección, arrastre y escala interactiva de capas en el lienzo (U4b)
 canvas-selection-bounds-label = Límites de la capa seleccionada
@@ -324,24 +316,14 @@ canvas-handle-bottom-right-label = Escalar esquina inferior derecha
 canvas-tx-move-layer = Mover capa
 canvas-tx-scale-layer = Escalar capa
 canvas-selection-readout = Capa { $name } · X { $x } · Y { $y } · Escala { $scaleX }% × { $scaleY }%
+canvas-clip-bounds-label = Clip seleccionado
+canvas-clip-readout = { $name } · X { $x } · Y { $y } · Escala { $scaleX }% × { $scaleY }%
+canvas-tx-move-clip = Mover clip en la imagen
+canvas-tx-scale-clip = Cambiar tamaño del clip
 
 # Gestión de entregables en la barra lateral izquierda (U3a)
-deliverables-create-name-placeholder = Nombre del nuevo entregable…
-deliverables-create-static = + Estática
-deliverables-create-static-tooltip = Nuevo entregable estático: una imagen o un conjunto de páginas
-deliverables-create-timed = + Temporal
-deliverables-create-timed-tooltip = Nuevo entregable temporal: un vídeo con línea de tiempo
 deliverables-rename-button = Renombrar
-deliverables-rename-tooltip = Renombrar entregable { $name }
 deliverables-rename-placeholder = Nuevo nombre…
-deliverables-rename-confirm = Guardar
-deliverables-rename-cancel = Cancelar
-deliverables-empty-hint = Aún no hay entregables. Crea un entregable estático o temporal arriba.
-deliverables-default-page-name = Página 1
-deliverables-default-static-name = Entregable estático { $index }
-deliverables-default-timed-name = Entregable temporal { $index }
-deliverables-tx-create-static = Crear entregable estático
-deliverables-tx-create-timed = Crear entregable temporal
 deliverables-tx-rename = Renombrar entregable
 deliverables-active-indicator = { $name } · { $kind }
 deliverables-active-none = Sin entregable activo
@@ -351,38 +333,14 @@ deliverables-err-unchanged-name = El entregable { $id } ya tiene ese nombre.
 deliverables-err-protocol = No se pudo construir una transacción de protocolo válida: { $reason }
 
 # Panel de Chat ACP del Estudio (U5a)
-chat-agent-claude-code = Claude Code
-chat-agent-gemini-cli = Gemini CLI
-chat-agent-codex = Codex
-chat-agent-opencode = OpenCode
 chat-agent-mock = Agente simulado
 chat-agent-label = Agente
-chat-agent-status-checking = Conectando…
-chat-agent-status-ready = Listo
-chat-agent-status-not-installed = No instalado
-chat-agent-status-failed = Sin respuesta
-chat-agent-status-not-installed-help = Zonda no encontró { $program }, necesario para usar { $agent }.
-chat-agent-status-failed-help = { $agent } no se inició. { $reason }
-chat-agent-status-timeout = La comprobación tardó demasiado.
-chat-agent-recheck = Comprobar de nuevo
-chat-agent-recheck-tooltip = Intentar conectar con este agente otra vez
-chat-agent-status-installable-help = Zonda necesita { $package } para hablar con { $agent }. Instalar lo descarga desde npm en la carpeta propia de Zonda.
-chat-agent-status-installing = Instalando…
-chat-agent-status-installing-help = Descargando desde npm. Puede tardar unos minutos.
-chat-agent-status-npm-missing = Requiere Node.js
-chat-agent-status-npm-missing-help = Zonda instala { $agent } con npm, que viene con Node.js. Instala Node.js y vuelve a intentarlo.
-chat-agent-status-install-failed = Instalación fallida
-chat-agent-status-install-failed-help = No se pudo instalar { $agent }. { $reason }
-chat-agent-install-timeout = La instalación tardó demasiado.
-chat-agent-install = Instalar
-chat-agent-install-tooltip = Descargar este agente en la carpeta de Zonda
-chat-active-agent-badge = Agente: { $agent }
 chat-skills-label = Habilidades
-chat-threads-heading = HILOS
-chat-new-thread = + Nuevo hilo
-chat-new-thread-tooltip = Iniciar un hilo nuevo
-chat-thread-untitled = Hilo sin título
-chat-empty-thread = Describe lo que quieres crear o cambiar.
+chat-threads-heading = Conversaciones anteriores
+chat-new-thread = Nueva
+chat-new-thread-tooltip = Empezar una conversación nueva
+chat-thread-untitled = Conversación nueva
+chat-empty-thread = Di qué quieres cambiar. Puedes deshacer todo lo que haga la IA.
 chat-turn-you-label = Tú
 chat-turn-assistant-label = Asistente
 chat-turn-status-running = Trabajando…
@@ -390,7 +348,7 @@ chat-turn-status-completed = Listo
 chat-turn-status-max-tokens = Incompleto
 chat-turn-status-refusal = Rechazado
 chat-turn-status-cancelled = Cancelado
-chat-turn-status-failed = Error
+chat-turn-status-failed = No funcionó
 chat-step-status-pending = Pendiente
 chat-step-status-in-progress = En curso
 chat-step-status-completed = Listo
@@ -409,34 +367,34 @@ chat-preview-loading = Cargando vista previa…
 chat-preview-unavailable = Vista previa no disponible
 chat-preview-dimensions = { $width } × { $height }
 chat-send = Enviar
-chat-send-tooltip = Enviar al agente
+chat-send-tooltip = Enviar (Intro)
 chat-cancel = Cancelar
-chat-cancel-tooltip = Detener al agente
+chat-cancel-tooltip = Detener a la IA
 chat-action-failed = Error en el chat: { $reason }
-chat-turn-interrupted = Zonda se detuvo antes de que terminara este turno.
+chat-turn-interrupted = Zonda se cerró antes de que tu IA terminara esto.
 chat-unreadable-notice = { $count ->
-    [one] No se pudo cargar 1 hilo: { $names }. Su archivo no se modificó.
-   *[other] No se pudieron cargar { $count } hilos: { $names }. Sus archivos no se modificaron.
+    [one] No se pudo cargar 1 conversación: { $names }. Su archivo no se modificó.
+   *[other] No se pudieron cargar { $count } conversaciones: { $names }. Sus archivos no se modificaron.
 }
 chat-permission-question = ¿Permitir que { $agent } haga esto?
 chat-permission-unnamed-action = Usar una herramienta que no describió.
-chat-permission-allow-once = Permitir
-chat-permission-allow-once-tooltip = Deja que el agente lo haga esta vez
+chat-permission-allow-once = Permitir una vez
+chat-permission-allow-once-tooltip = Deja que la IA lo haga esta vez
 chat-permission-allow-always = Permitir siempre
-chat-permission-allow-always-tooltip = Deja que el agente haga esto y cosas similares sin volver a preguntar
+chat-permission-allow-always-tooltip = Deja que la IA haga esto y cosas similares sin volver a preguntar
 chat-permission-reject-once = Denegar
-chat-permission-reject-once-tooltip = No deja que el agente lo haga
+chat-permission-reject-once-tooltip = No deja que la IA lo haga
 chat-permission-reject-always = Denegar siempre
-chat-permission-reject-always-tooltip = No deja que el agente lo haga ni que vuelva a pedirlo
-chat-permission-other-thread = Un agente espera tu aprobación en otro hilo.
-chat-permission-review-button = Revisar solicitud
+chat-permission-reject-always-tooltip = No deja que la IA lo haga ni que vuelva a pedirlo
+chat-permission-other-thread = { $agent } espera tu respuesta en “{ $name }”.
+chat-permission-review-button = Mostrar
 
 # Árbol jerárquico de capas en la barra lateral izquierda (U3b)
 layers-kind-image = Imagen
 layers-kind-text = Texto
 layers-kind-image-label = Capa de imagen
 layers-kind-text-label = Capa de texto
-layers-empty-no-composition = Aún no hay composición.
+layers-empty-no-composition = Aquí aparecerá de qué está hecha tu salida.
 layers-empty-page = Aún no hay capas en esta página.
 layers-empty-timed = Aún no hay pistas en esta composición temporal.
 layers-timed-readonly-hint = Edita los clips en la línea de tiempo.
@@ -457,9 +415,9 @@ layers-lock-lock-tooltip = Bloquear capa { $name }
 layers-lock-unlock-tooltip = Desbloquear capa { $name }
 layers-locked-badge = Bloqueada
 layers-move-up-label = Subir capa
-layers-move-up-tooltip = Subir { $name } en el orden de apilamiento
+layers-move-up-tooltip = Trae { $name } un lugar hacia delante, Alt+Arriba
 layers-move-down-label = Bajar capa
-layers-move-down-tooltip = Bajar { $name } en el orden de apilamiento
+layers-move-down-tooltip = Lleva { $name } un lugar hacia atrás, Alt+Abajo
 layers-tx-toggle-visibility = Alternar visibilidad de capa
 layers-tx-toggle-lock = Alternar bloqueo de capa
 layers-tx-reorder = Reordenar capa
@@ -471,12 +429,12 @@ layers-err-layer-locked = La capa { $id } está bloqueada y no puede reordenarse
 layers-err-reorder-bounds = La capa { $id } ya está en el límite de apilamiento.
 layers-err-protocol = No se pudo construir una transacción de capa válida: { $reason }
 # Editor Markdown de documentos de texto y guías sociales (U5b)
-copy-doc-editor-heading = Documento de texto
-copy-doc-deliverable-label = Entregable: { $name }
-copy-doc-no-deliverable = Añade un entregable a este proyecto para adjuntar y editar textos.
+copy-doc-editor-heading = Texto de la publicación
+copy-doc-deliverable-label = Se publica con { $name }
+copy-doc-no-deliverable = Aún no hay nada que publicar. El texto acompaña a una publicación, una historia o un vídeo.
 copy-doc-new-btn = Nuevo
-copy-doc-new-tooltip = Nuevo documento de texto para este entregable
-copy-doc-default-title = Documento de texto { $index }
+copy-doc-new-tooltip = Escribir otro texto para esto
+copy-doc-default-title = Texto { $index }
 copy-doc-save-btn = Guardar
 copy-doc-save-tooltip = Guardar (Mod+S). Se puede deshacer.
 copy-doc-revert-btn = Descartar
@@ -487,7 +445,7 @@ copy-doc-dirty-badge = Sin guardar
 copy-doc-saved-badge = Guardado
 copy-doc-saved-notice = Guardado en { $path }
 copy-doc-template-inserted-notice = Plantilla insertada: { $name }
-copy-doc-external-update-notice = Este documento cambió en el disco. Recarga para verlo y descartar tu borrador.
+copy-doc-external-update-notice = Este texto cambió en otro lugar. Recarga para verlo y descartar tu borrador.
 copy-doc-reload-external-btn = Recargar
 copy-doc-recoverable-heading = Borradores sin guardar por recuperar
 copy-doc-recoverable-hint = Copia el texto para conservarlo o descártalo. Un borrador de otro proyecto vuelve cuando abres ese proyecto.
@@ -496,8 +454,8 @@ copy-doc-recoverable-copy-btn = Copiar texto
 copy-doc-recoverable-discard-btn = Descartar borrador
 copy-doc-recoverable-copy-failed = No se pudo copiar el borrador. Inténtalo de nuevo o selecciona el texto y cópialo.
 copy-doc-save-refused-other-project = No se guardó: «{ $project }» ya no era el proyecto abierto. Tu texto se conserva allí como borrador sin guardar. Abre «{ $project }» para guardarlo.
-copy-doc-editor-placeholder = Escribe textos Markdown, ganchos, subtítulos o guiones…
-copy-doc-editor-aria-label = Editor Markdown de documentos de texto
+copy-doc-editor-placeholder = Escribe las palabras que lo acompañan…
+copy-doc-editor-aria-label = Texto de la publicación
 copy-doc-guides-heading = Límites de caracteres
 copy-doc-char-counter = { $count } / { $limit } caracteres
 copy-doc-status-ok = En rango
@@ -514,18 +472,18 @@ copy-doc-cta-missing = Sin llamada a la acción
 copy-doc-templates-heading = Plantillas
 copy-doc-templates-empty = Aún no hay plantillas.
 copy-doc-template-insert-tooltip = Insertar { $name }
-copy-doc-tx-update = Actualizar documento de texto
-copy-doc-tx-create = Crear documento de texto
+copy-doc-tx-update = Editar texto de la publicación
+copy-doc-tx-create = Nuevo texto de la publicación
 copy-doc-template-failed = No se pudo insertar la plantilla de texto: { $reason }
-copy-doc-err-no-active-doc = No hay ningún documento de texto adjunto seleccionado.
-copy-doc-err-content-too-large = El documento supera el tamaño máximo de 512 KiB.
-copy-doc-err-content-nul = El documento no puede contener bytes NUL.
-copy-doc-err-invalid-content = El contenido del documento de texto no es válido.
-copy-doc-err-invalid-tx = No se pudo preparar la transacción del documento de texto.
-copy-doc-err-invalid-deliverable = El identificador del entregable activo no es válido.
-copy-doc-err-deliverable-not-found = No se encontró el entregable activo en este proyecto.
-copy-doc-err-invalid-language = La etiqueta de idioma del documento de texto no es válida.
-copy-doc-err-path-allocation-failed = No se pudo asignar una ruta única docs/*.md para el documento.
+copy-doc-err-no-active-doc = Elige primero un texto.
+copy-doc-err-content-too-large = El texto es demasiado largo (más de 512 KiB).
+copy-doc-err-content-nul = El texto tiene caracteres que no se pueden guardar.
+copy-doc-err-invalid-content = El texto no se puede guardar así.
+copy-doc-err-invalid-tx = No se pudo guardar el texto.
+copy-doc-err-invalid-deliverable = El texto pertenece a algo con un nombre no válido.
+copy-doc-err-deliverable-not-found = Aquello a lo que pertenece este texto ya no está en el proyecto.
+copy-doc-err-invalid-language = El idioma del texto no es válido.
+copy-doc-err-path-allocation-failed = No se encontró un nombre de archivo libre en docs/ para el texto.
 copy-guide-name-tiktok = Texto TikTok
 copy-guide-name-instagram-reels = Instagram Reels
 copy-guide-name-youtube-shorts = YouTube Shorts
@@ -592,21 +550,21 @@ media-err-not-absolute = La ruta del medio debe ser una ruta local absoluta.
 media-err-path-traversal = La ruta del medio no puede contener segmentos relativos de subida.
 
 # Panel de habilidades configurables en la barra lateral y recarga de complementos (U3e)
-cmd-category-plugins = Módulos
-cmd-plugins-reload-title = Recargar complementos y habilidades
+cmd-category-plugins = Complementos
+cmd-plugins-reload-title = Buscar complementos y habilidades nuevos
 skills-panel-heading = Habilidades
 skills-reload-btn = Recargar
 skills-reloading-btn = Recargando…
 skills-reload-tooltip = Recargar habilidades desde el disco
-skills-scope-global = Global
-skills-scope-project = Proyecto
+skills-scope-global = Todos los proyectos
+skills-scope-project = Este proyecto
 skills-scope-global-tooltip = Guardar estos ajustes para todos los proyectos
 skills-scope-project-tooltip = Guardar estos ajustes solo para este proyecto
 skills-source-builtin = Integrada
-skills-source-global = Global
-skills-source-project = Override de proyecto
-skills-toggle-enabled = Activa
-skills-toggle-disabled = Inactiva
+skills-source-global = Tuya
+skills-source-project = Propia de este proyecto
+skills-toggle-enabled = Activada
+skills-toggle-disabled = Desactivada
 skills-toggle-pending = Guardando…
 skills-toggle-disable-tooltip = Desactivar habilidad { $name }
 skills-toggle-enable-tooltip = Activar habilidad { $name }
@@ -633,77 +591,71 @@ transcript-word-count = { $count ->
     [one] { $count } palabra
    *[other] { $count } palabras
 }
-transcript-lang-badge = Idioma: { $lang }
-transcript-playhead-label = Cabezal
+transcript-lang-badge = En { $lang }
+transcript-playhead-label = Ahora
 transcript-selector-label = Transcripciones
-transcript-empty-static-title = Aquí no hay línea de tiempo
-transcript-empty-static-body = Las transcripciones pertenecen a entregables temporales. Cambia a uno para ver sus palabras.
-transcript-empty-none-title = Sin transcripción cargada
-transcript-empty-none-body = Transcribe esta composición para ver aquí sus palabras.
-transcript-selection-hint = Haz clic en una palabra para buscar. Usa Rango para marcar varias y luego Cortar.
+transcript-empty-static-title = Las imágenes fijas no tienen palabras
+transcript-empty-static-body = Abre un vídeo para ver lo que se dice en él.
+transcript-empty-none-title = Aún no hay palabras
+transcript-empty-none-body = Pide a la IA que transcriba este vídeo. Después podrás cortarlo por sus palabras.
+transcript-selection-hint = Pulsa una palabra para ir ahí y elegirla
 transcript-selection-summary = { $count ->
-    [one] Selección #{ $start } ({ $count } palabra · { $from }–{ $to })
-   *[other] Selección #{ $start }–#{ $end } ({ $count } palabras · { $from }–{ $to })
+    [one] 1 palabra, { $time }: «{ $words }»
+   *[other] { $count } palabras, { $time }: «{ $words }»
 }
-transcript-extend-span-btn = Rango
-transcript-extend-span-armed = Fin…
-transcript-extend-span-tooltip = Luego haz clic en otra palabra para seleccionar todo lo que hay entre ambas.
-transcript-mode-delete = Eliminar
-transcript-mode-keep = Conservar
-transcript-btn-cut = Cortar
+transcript-btn-cut = Cortar estas palabras
 transcript-btn-cut-pending = Cortando…
-transcript-btn-cut-tooltip = Corta las palabras seleccionadas de la línea de tiempo. Se puede deshacer.
-transcript-btn-clear = Limpiar
-transcript-btn-undo = Deshacer
-transcript-btn-undo-tooltip = Deshacer el último cambio
 transcript-word-seek-tooltip = Ir a { $time }
 transcript-truncated-notice = Mostrando las primeras { $shown } de { $total } palabras
-transcript-cut-tx-label = Corte de transcripción ({ $transcript }: #{ $start }–#{ $end })
-transcript-cut-applied-notice = Corte aplicado. Deshacer lo revierte.
-transcript-cut-failed = Falló el corte de transcripción: { $reason }
-transcript-err-comp-not-found = No se encontró la composición { $id } en el proyecto.
-transcript-err-comp-not-timed = La composición { $id } es estática y no tiene línea de tiempo.
-transcript-err-not-found = No se encontró la transcripción { $id } en el proyecto.
-transcript-err-doc-not-loaded = El documento de transcripción { $id } aún no está cargado.
-transcript-err-no-selection = Selecciona al menos una palabra antes de cortar.
-transcript-err-word-out-of-range = La palabra #{ $index } está fuera de rango ({ $count } palabras disponibles).
-transcript-err-cannot-delete-all = No se pueden eliminar las { $count } palabras; debe quedar al menos una.
-transcript-err-no-removable-ranges = El rango conservado ya cubre toda la línea de tiempo; no hay nada que cortar.
-transcript-err-exceeds-duration = El rango de transcripción supera la duración de la línea de tiempo.
-transcript-err-shared-across-compositions = La transcripción { $transcript } también se usa en la composición { $other }.
-transcript-err-protocol = No se pudo construir una transacción de corte válida: { $reason }
-transcript-err-stale-project = El proyecto activo cambió antes de poder enviar el corte de transcripción.
+transcript-cut-tx-label = Cortar { $count ->
+    [one] 1 palabra
+   *[other] { $count } palabras
+}
+transcript-cut-applied-notice = Cortado. Deshacer recupera las palabras.
+transcript-cut-failed = No se pudieron cortar las palabras: { $reason }
+transcript-err-comp-not-found = { $id } ya no está en este proyecto.
+transcript-err-comp-not-timed = { $id } es una imagen fija, así que no hay nada que cortar.
+transcript-err-not-found = La transcripción { $id } ya no está en este proyecto.
+transcript-err-doc-not-loaded = Las palabras de { $id } aún se están cargando.
+transcript-err-no-selection = Elige primero al menos una palabra.
+transcript-err-word-out-of-range = La palabra { $index } no existe: hay { $count }.
+transcript-err-cannot-delete-all = No puedes cortar las { $count } palabras. Deja al menos una.
+transcript-err-no-removable-ranges = Estas palabras ocupan todo el vídeo, así que no hay nada que cortar.
+transcript-err-exceeds-duration = Las palabras siguen después de que acabe el vídeo.
+transcript-err-shared-across-compositions = La transcripción { $transcript } también se usa en { $other }, y un corte la estropearía.
+transcript-err-protocol = No se pudo hacer el corte: { $reason }
+transcript-err-stale-project = Se abrió otro proyecto antes de hacer el corte.
 
 # Top bar history entry and dismissible error banner
-history-open-button = Historial
+history-open-button = Versiones
 error-banner-dismiss = Descartar
 
 # Issue #111 controles del compositor de chat, adjuntos, medios/copia de documentos y búsqueda en transcripción
-chat-attach-button = + Adjuntar
+chat-attach-button = Adjuntar
 chat-attach-tooltip = Adjuntar archivos o medios del proyecto
 chat-attach-browse = Examinar archivos…
-chat-attach-project-media = Medios inteligentes del proyecto
-chat-attach-project-docs = Documentos de texto del proyecto
-chat-attach-empty-project = Este proyecto aún no tiene medios inteligentes ni documentos de texto.
-chat-attach-search-placeholder = Buscar medios inteligentes y documentos de texto…
-chat-attach-chip-copy-doc = Documento de texto
+chat-attach-project-media = Imágenes, vídeos y sonidos
+chat-attach-project-docs = Textos
+chat-attach-empty-project = Este proyecto aún no tiene imágenes, vídeos, sonidos ni textos.
+chat-attach-search-placeholder = Buscar en este proyecto…
+chat-attach-chip-copy-doc = Texto
 chat-attach-remove-tooltip = Quitar adjunto
 chat-attach-drop-hint = Suelta archivos aquí para adjuntar
 chat-recap-notice = { $agent } no puede volver a abrir este chat. Tu próximo mensaje incluirá un resumen.
 chat-model-label = Modelo
-chat-model-tooltip = Elige el modelo para este hilo
+chat-model-tooltip = Elegir el modelo de esta conversación
 chat-effort-label = Esfuerzo
 chat-effort-tooltip = Elige cuánto razonamiento dedica el modelo
 chat-mode-label = Modo
-chat-mode-tooltip = Elige cómo pide permiso el agente antes de actuar
-chat-mode-fallback-ask = Preguntar primero
+chat-mode-tooltip = Elige si la IA pregunta antes de hacer algo
+chat-mode-fallback-ask = Preguntar
 chat-mode-fallback-auto-approve = Aprobar automáticamente
 media-browse-button = Examinar…
 copy-doc-preview-btn = Vista previa
 copy-doc-edit-btn = Editar
-copy-doc-preview-tooltip = Mostrar el Markdown renderizado
-copy-doc-edit-tooltip = Editar el código Markdown
-copy-doc-preview-aria-label = Vista previa de Markdown
+copy-doc-preview-tooltip = Verlo como se lee
+copy-doc-edit-tooltip = Volver a escribir
+copy-doc-preview-aria-label = Cómo se lee el texto
 transcript-find-label = Buscar en la transcripción
 transcript-find-placeholder = Buscar palabras…
 transcript-find-previous = Coincidencia anterior
@@ -722,34 +674,34 @@ updater-installed-label = Reiniciar para v{ $version }
 updater-error-button = Error al actualizar
 updater-error-tooltip = { $reason } — Haz clic para reintentar
 updater-export-in-progress = Espera a que terminen las exportaciones activas antes de reiniciar para actualizar.
-updater-unsaved-copy-doc = Guarda o descarta los cambios sin guardar de tu documento de copy antes de reiniciar para actualizar.
+updater-unsaved-copy-doc = Guarda o descarta lo que cambiaste en el texto y reinicia para actualizar.
 
 # W0-6 Inspector contextual y W0-7 Zoom / Paneo del lienzo
-inspector-layer-locked-hint = Desbloquea esta capa para editar su transformación, opacidad o tipografía.
+inspector-layer-locked-hint = Desbloquea esta capa para cambiarla.
 inspector-reset-btn = Restablecer
-inspector-transform-heading = Transformación
-inspector-pos-x-label = Posición X
-inspector-pos-y-label = Posición Y
-inspector-scale-label = Escala
-inspector-rotation-label = Rotación
+inspector-transform-heading = Posición y tamaño
+inspector-pos-x-label = Horizontal
+inspector-pos-y-label = Vertical
+inspector-scale-label = Tamaño
+inspector-rotation-label = Giro
 inspector-opacity-label = Opacidad
 inspector-text-heading = Tipografía
-inspector-font-family-label = Familia tipográfica
-inspector-font-size-label = Tamaño de fuente
-inspector-color-label = Color de texto
+inspector-font-family-label = Letra
+inspector-font-size-label = Tamaño del texto
+inspector-color-label = Color
 inspector-language-label = Idioma
 inspector-media-heading = Medio de origen
-inspector-media-id-label = ID de medio
-inspector-dimensions-label = Dimensiones
+inspector-media-id-label = Imagen
+inspector-dimensions-label = Tamaño
 inspector-timing-heading = Tiempos
-inspector-clip-in-label = Entrada en línea de tiempo
-inspector-clip-duration-label = Duración
-inspector-clip-source-in-label = Entrada de origen
+inspector-clip-in-label = Empieza en
+inspector-clip-duration-label = Dura
+inspector-clip-source-in-label = Empieza en el archivo en
 inspector-clip-rate-label = Velocidad
-inspector-audio-readonly-hint = Las propiedades del clip de audio son de solo lectura aquí; usa la línea de tiempo o el chat para ajustarlo.
-inspector-page-label = Diapositiva
+inspector-audio-readonly-hint = El sonido se cambia en la línea de tiempo, o pidiéndoselo a tu IA.
+inspector-page-label = Página
 inspector-background-label = Fondo
-inspector-select-layer-hint = Selecciona una capa en el lienzo o en el árbol de Capas para editar su transformación y opacidad.
+inspector-select-layer-hint = Elige algo en el lienzo para cambiarlo.
 inspector-fps-label = Fotogramas por segundo
 inspector-tx-transform-layer = Actualizar transformación de capa
 inspector-tx-layer-opacity = Actualizar opacidad de capa
@@ -762,12 +714,12 @@ viewport-zoom-reset-tooltip = Restablecer el zoom y paneo del lienzo para ajusta
 turn-receipt-rev = Rev. { $from } → { $to }
 turn-receipt-compare = Comparar
 turn-receipt-compare-active = Comparando
-turn-receipt-compare-tooltip = Comparar antes y después en el visor
-turn-receipt-undo = Deshacer turno
-turn-receipt-undo-tooltip = Restaurar el proyecto a la instantánea capturada antes de este turno
+turn-receipt-compare-tooltip = Ver el antes y el después lado a lado
+turn-receipt-undo = Antes
+turn-receipt-undo-tooltip = Volver a como estaba antes de este pedido
 turn-receipt-summary-deliverables = { $count ->
-    [one] 1 entregable
-   *[other] { $count } entregables
+    [one] 1 salida
+   *[other] { $count } salidas
 }
 turn-receipt-summary-layers = { $count ->
     [one] 1 capa
@@ -782,28 +734,28 @@ turn-receipt-summary-variables = { $count ->
    *[other] { $count } variables
 }
 turn-receipt-summary-copy-docs = { $count ->
-    [one] 1 documento de texto
-   *[other] { $count } documentos de texto
+    [one] 1 texto
+   *[other] { $count } textos
 }
 turn-receipt-summary-generic = Proyecto actualizado
-turn-receipt-undo-success = Turno deshecho y restaurada la Rev. { $rev }
-turn-receipt-undo-failed = No se pudo deshacer el turno: { $reason }
-turn-receipt-err-no-snapshot = Este turno no tiene una instantánea previa para restaurar.
+turn-receipt-undo-success = Como estaba antes de este pedido
+turn-receipt-undo-failed = No se pudo volver atrás: { $reason }
+turn-receipt-err-no-snapshot = No se guardó ninguna versión de antes de este pedido.
 viewport-compare-before = Antes
 viewport-compare-after = Después
 viewport-compare-split = Dividido
 viewport-compare-toggle-btn = Antes / Después
 viewport-compare-toggle-tooltip = Alternar entre las vistas Dividido, Antes y Después (B)
 viewport-compare-exit-btn = Salir
-viewport-compare-loading = Renderizando instantánea de comparación…
-viewport-compare-error = No se pudo renderizar la instantánea de comparación: { $reason }
+viewport-compare-loading = Dibujando las dos versiones…
+viewport-compare-error = No se pudo comparar: { $reason }
 
 # Marcos de margen seguro de texto y avisos de desbordamiento (B2 / #143)
 canvas-text-safe-margin-label = Margen seguro de texto
 canvas-text-overflow-warning-label = Aviso de desbordamiento de texto
 canvas-text-overflow-badge = Desborde +{ $dx }×{ $dy } px
-inspector-text-overflow-badge = Desbordamiento de texto
-inspector-text-overflow-detail = Supera el cuadro o margen seguro por +{ $dx } × +{ $dy } px
+inspector-text-overflow-badge = El texto no entra
+inspector-text-overflow-detail = Sobresale { $dx } × { $dy } px
 
 # A1 Configuración de Servidores MCP externos
 cmd-category-settings = Configuración
@@ -838,7 +790,7 @@ layers-kind-shape-label = Capa de forma
 layers-toolbar-add-shape = + Forma
 layers-tx-insert-shape = Insertar capa de forma
 inspector-shape-heading = Forma
-inspector-shape-geometry-label = Geometría
+inspector-shape-geometry-label = Forma
 inspector-shape-geom-rect = Rectángulo
 inspector-shape-geom-ellipse = Elipse
 inspector-shape-geom-line = Línea
@@ -846,14 +798,14 @@ inspector-shape-fill-label = Relleno
 inspector-shape-fill-none = Ninguno
 inspector-shape-fill-solid = Sólido
 inspector-shape-fill-gradient = Degradado
-inspector-shape-gradient-angle-label = Ángulo de degradado
-inspector-shape-var-bound-label = Variable vinculada
-inspector-shape-stroke-label = Trazo
-inspector-shape-stroke-none = Sin trazo
+inspector-shape-gradient-angle-label = Dirección
+inspector-shape-var-bound-label = Color de marca
+inspector-shape-stroke-label = Contorno
+inspector-shape-stroke-none = Sin contorno
 inspector-shape-stroke-clear = Quitar
 inspector-shape-stroke-add = Añadir
-inspector-shape-stroke-width-label = Grosor de trazo
-inspector-shape-corner-radius-label = Radio de esquina
+inspector-shape-stroke-width-label = Grosor del contorno
+inspector-shape-corner-radius-label = Esquinas redondas
 inspector-tx-shape-fill = Actualizar relleno de forma
 inspector-tx-shape-stroke = Actualizar trazo de forma
 inspector-tx-shape-corner-radius = Actualizar radio de esquina de forma
@@ -862,10 +814,10 @@ cmd-shape-insert-rounded-rect-title = Insertar forma de tarjeta redondeada
 cmd-shape-insert-ellipse-title = Insertar forma de elipse
 cmd-shape-insert-line-title = Insertar forma de línea
 
-providers-open-button = Proveedores y Claves
-providers-drawer-title = Proveedores y Claves API
+providers-open-button = Servicios de IA
+providers-drawer-title = Servicios de IA
 providers-drawer-close = Cerrar
-providers-keys-heading = Claves de usuario guardadas
+providers-keys-heading = Claves guardadas
 providers-keys-empty = Aún no hay claves API guardadas. Las claves permanecen en tu configuración personal y nunca entran al proyecto.
 providers-key-name-label = Nombre de la clave
 providers-key-value-label = Valor secreto
@@ -894,7 +846,7 @@ media-jobs-action-failed = Error en el trabajo multimedia: { $reason }
 cmd-category-layer = Capa
 cmd-layer-remove-background-title = Quitar fondo
 inspector-remove-background-button = Quitar fondo
-matte-segment-setup-hint = Configura un complemento Media Tool matte_segment para habilitar la eliminación de fondo.
+matte-segment-setup-hint = Añade un complemento que quite fondos para usarlo.
 matte-segment-running-hint = Quitando el fondo…
 matte-segment-select-image-hint = Selecciona una capa de imagen para quitar su fondo.
 matte-segment-replace-layer-label = Reemplazar activo de capa
@@ -913,33 +865,33 @@ image-gen-aspect-ratio-label = Relación de aspecto
 image-gen-place-on-page-label = Colocar en la página activa
 image-gen-submit-button = Generar imagen
 image-gen-setup-hint-title = Ningún generador de imágenes configurado
-image-gen-setup-hint-body = Agrega un manifiesto de generador de imágenes local o con tu propia clave en tu carpeta de complementos y guarda tu clave API en Proveedores y Claves.
-image-gen-open-providers-button = Abrir Proveedores y Claves
+image-gen-setup-hint-body = Agrega un generador de imágenes a tu carpeta de complementos y guarda su clave en Servicios de IA.
+image-gen-open-providers-button = Abrir Servicios de IA
 image-gen-started-notice = Generación de imagen iniciada. Sigue el progreso en Trabajos Multimedia.
 image-gen-err-empty-prompt = Escribe un prompt antes de generar una imagen.
 image-gen-err-prompt-too-long = El prompt supera la longitud máxima permitida.
 image-gen-err-negative-prompt-too-long = El prompt negativo supera la longitud máxima permitida.
 image-gen-err-invalid-request = Revisa el prompt, la relación de aspecto y el destino antes de generar.
 image-gen-err-no-tool = Configura un generador de imágenes antes de generar una imagen.
-image-gen-palette-subtitle-ready = Genera una imagen rasterizada con una herramienta configurada
-image-gen-palette-subtitle-setup = Configura un generador local o BYOK en Proveedores y Claves
+image-gen-palette-subtitle-ready = Describe una imagen y la IA la crea
+image-gen-palette-subtitle-setup = Configura una en Servicios de IA
 
 # Locución y TTS con IA (audio_synth)
 cmd-category-media = Medios
 cmd-audio-synth-generate-title = Generar locución
 copy-doc-generate-voiceover-btn = Generar locución
-copy-doc-generate-voiceover-tooltip = Sintetizar audio de locución desde este documento
+copy-doc-generate-voiceover-tooltip = Convertir este texto en voz, como sonido para un vídeo
 audio-synth-completed-notice = Locución generada en { $path }.
 audio-synth-failed-notice = Error al generar la locución: { $reason }
-copy-doc-err-invalid-voiceover-request = Los parámetros de locución no son válidos para este documento.
+copy-doc-err-invalid-voiceover-request = Este texto no se puede convertir en voz así.
 
-# Generación de video con IA (video_gen)
-cmd-media-generate-video-title = Generar video
-video-gen-trigger-button = Generar video
-video-gen-drawer-title = Generar video
+# Generación de vídeo con IA (video_gen)
+cmd-media-generate-video-title = Generar vídeo
+video-gen-trigger-button = Generar vídeo
+video-gen-drawer-title = Generar vídeo
 video-gen-drawer-close = Cerrar
 video-gen-prompt-label = Descripción
-video-gen-prompt-placeholder = Describe el clip de video que quieres generar…
+video-gen-prompt-placeholder = Describe el clip de vídeo que quieres generar…
 video-gen-aspect-ratio-label = Relación de aspecto
 video-gen-aspect-ratio-placeholder = 16:9
 video-gen-duration-label = Duración (s)
@@ -954,35 +906,532 @@ video-gen-track-id-label = ID de pista destino (opcional)
 video-gen-track-id-placeholder = pista-v1
 video-gen-timeline-start-label = Posición inicial (ticks): { $ticks }
 video-gen-place-on-timeline-label = Colocar en la línea de tiempo
-video-gen-submit-button = Generar video
-video-gen-jobs-heading = Trabajos de generación de video
-video-gen-jobs-empty = Todavía no hay trabajos de generación de video en este proyecto.
-video-gen-err-empty-prompt = Escribe una descripción antes de generar un video.
+video-gen-submit-button = Generar vídeo
+video-gen-jobs-heading = Trabajos de generación de vídeo
+video-gen-jobs-empty = Todavía no hay trabajos de generación de vídeo en este proyecto.
+video-gen-err-empty-prompt = Escribe una descripción antes de generar un vídeo.
 video-gen-err-prompt-too-long = La descripción supera el límite máximo de 4096 bytes.
 video-gen-err-invalid-aspect-ratio = La relación de aspecto debe usar formato W:H positivo (por ejemplo 16:9).
 video-gen-err-invalid-duration = La duración debe ser un número entero de segundos entre 1 y 60.
 video-gen-err-invalid-seed = La semilla debe ser un número entero no negativo.
 video-gen-err-negative-start-ticks = La posición inicial en la línea de tiempo no puede ser negativa.
-video-gen-err-no-timed-deliverable = Selecciona o crea un entregable de video antes de colocar un clip en la línea de tiempo.
+video-gen-err-no-timed-deliverable = Selecciona o crea un entregable de vídeo antes de colocar un clip en la línea de tiempo.
 video-gen-err-invalid-field = Uno o más identificadores opcionales no son válidos.
-video-gen-started-notice = Trabajo de generación de video { $jobId } iniciado.
+video-gen-started-notice = Trabajo de generación de vídeo { $jobId } iniciado.
 
 # Borrado Mágico y Relleno Generativo (inpaint_edit) Modo de máscara
-inpaint-mask-overlay-title = Modo de máscara
+inpaint-mask-overlay-title = Marca lo que debe cambiar
 inpaint-mask-tool-rect = Caja
 inpaint-mask-tool-brush = Pincel
-inpaint-mask-clear = Limpiar
-inpaint-mask-erase = Borrar
-inpaint-mask-fill = Rellenar
+inpaint-mask-clear = Empezar de nuevo
+inpaint-mask-erase = Quitarlo
+inpaint-mask-fill = Sustituirlo
 inpaint-mask-cancel = Cancelar
-inpaint-mask-prompt-placeholder = Instrucción opcional (vacío para Borrado Mágico)
-inpaint-mask-hint = Arrastra sobre la imagen para marcar la región. Pulsa Escape para cancelar sin editar.
-palette-cmd-inpaint-mask-overlay = Máscara de Borrado Mágico / Relleno Generativo
-inpaint-mask-err-no-selected-layer = Selecciona una capa de imagen desbloqueada antes de abrir el modo de máscara.
-inpaint-mask-err-layer-not-found = No se encontró la capa de imagen en la página activa.
-inpaint-mask-err-not-image-layer = El modo de máscara solo admite capas de imagen.
-inpaint-mask-err-layer-locked = Desbloquea esta capa de imagen antes de ejecutar Borrado Mágico o Relleno Generativo.
-inpaint-mask-err-layer-hidden = Haz visible esta capa de imagen antes de ejecutar Borrado Mágico o Relleno Generativo.
-inpaint-mask-err-empty-mask = Dibuja al menos una región de caja o pincel antes de enviar.
-inpaint-mask-err-prompt-too-long = La instrucción supera la longitud máxima permitida.
-inpaint-mask-err-invalid-request = La solicitud de máscara no cumple los límites de validación.
+inpaint-mask-prompt-placeholder = ¿Qué debe haber en su lugar?
+inpaint-mask-hint = Arrastra sobre lo que sobra. Luego quítalo o di qué va en su lugar.
+palette-cmd-inpaint-mask-overlay = Borrar o cambiar parte de una imagen
+inpaint-mask-err-no-selected-layer = Elige primero una imagen que no esté bloqueada.
+inpaint-mask-err-layer-not-found = Esa imagen ya no está en esta página.
+inpaint-mask-err-not-image-layer = Esto solo funciona con imágenes.
+inpaint-mask-err-layer-locked = La imagen está bloqueada. Desbloquéala primero.
+inpaint-mask-err-layer-hidden = La imagen está oculta. Muéstrala primero.
+inpaint-mask-err-empty-mask = Marca primero algo en la imagen.
+inpaint-mask-err-prompt-too-long = Ese texto es demasiado largo.
+inpaint-mask-err-invalid-request = No se puede hacer tal como está marcado. Empieza de nuevo y márcalo otra vez.
+
+# Signing in to an agent (redesign A1)
+chat-turn-signed-out = Sin respuesta: la sesión de la IA estaba cerrada. Elige una IA debajo del cuadro de mensaje y vuelve a pedirlo.
+chat-turn-signed-out-now = Sin respuesta: tu sesión de { $ai } está cerrada. Inicia sesión en { $ai } aquí abajo para seguir.
+chat-turn-signed-out-other = Sin respuesta: la sesión de { $ai } estaba cerrada. Para volver a usar { $ai }, elígelo debajo del cuadro de mensaje.
+chat-turn-signed-out-before = Sin respuesta: la sesión de { $ai } estaba cerrada en ese momento.
+chat-problem-lost = Zonda se interrumpió. No se ha perdido nada: inténtalo de nuevo.
+problem-connection-lost = Zonda se interrumpió. Inténtalo de nuevo.
+
+# Workbench window: top bar, side panes and command bar (redesign F1)
+left-tab-project = Proyecto
+left-tab-media = Medios
+left-tab-brand = Marca
+left-heading-outputs = Salidas
+left-pane-hide = Ocultar el panel izquierdo
+left-pane-show = Mostrar el panel izquierdo
+switcher-open-tooltip = Cambiar de proyecto, empezar uno o abrir una carpeta
+stage-empty-button = Crear o abrir proyecto
+skills-open-tooltip = Lo que la IA sabe hacer
+palette-scope-versions = Versiones
+palette-scope-projects = Proyectos
+palette-scope-messages = Mensajes
+palette-placeholder-projects = Busca un proyecto o ponle nombre a uno nuevo
+palette-placeholder-filter = Filtrar
+palette-token-scope-tooltip = Buscar en todo
+palette-token-pick-tooltip = Los comandos actúan primero sobre esto. Pulsa para soltarlo.
+palette-group-go-to = Ir a
+palette-group-go-back = Volver a una versión
+palette-group-start = Empezar o abrir
+palette-group-ask = Pedir a tu IA
+palette-group-asked = Lo que ya pediste
+palette-group-chats = Otros chats
+palette-go-versions = Volver a como estaba
+palette-go-projects = Cambiar, empezar o abrir uno
+palette-go-messages = Lo que pediste
+palette-new-project-named = Nuevo proyecto «{ $name }»
+palette-new-project-hint = Escribe antes su nombre, o ponlo después
+palette-open-folder-hint = Elígela o escribe aquí su ruta
+palette-write-again = Escribirlo otra vez
+palette-picked-clip = Clip
+palette-layer-hide = Ocultar
+palette-layer-show = Mostrar
+palette-layer-lock = Bloquear
+palette-layer-unlock = Desbloquear
+palette-layer-forward = Traer adelante
+palette-layer-backward = Enviar atrás
+palette-clip-earlier = Mover antes
+palette-clip-later = Mover después
+palette-clip-remove = Quitar y cerrar el hueco
+cmd-look-light = Cambiar al aspecto claro
+cmd-look-dark = Cambiar al aspecto oscuro
+
+# R3: the left pane, Project and Media.
+outputs-new = Nueva
+outputs-new-tooltip = Crear algo nuevo
+outputs-empty = ¿Qué quieres hacer? Aparecerá aquí.
+outputs-new-carousel = Carrusel
+outputs-new-poster = Póster
+outputs-new-reel = Reel vertical
+outputs-new-wide = Vídeo horizontal
+outputs-about-carousel = Páginas para deslizar
+outputs-about-poster = Una sola imagen
+outputs-about-reel = Vídeo vertical
+outputs-about-wide = Para YouTube y la web
+outputs-tx-new-carousel = Nuevo carrusel
+outputs-tx-new-poster = Nuevo póster
+outputs-tx-new-reel = Nuevo reel
+outputs-tx-new-wide = Nuevo vídeo horizontal
+outputs-page-word = Página
+outputs-kind-carousel = Carrusel
+outputs-kind-poster = Póster
+outputs-kind-reel = Reel
+outputs-kind-video = Vídeo
+outputs-long-carousel = { $count ->
+    [one] Carrusel, 1 página
+   *[other] Carrusel, { $count } páginas
+}
+outputs-long-reel = { $count ->
+    [one] Reel, 1 segundo
+   *[other] Reel, { $count } segundos
+}
+outputs-long-video = { $count ->
+    [one] Vídeo, 1 segundo
+   *[other] Vídeo, { $count } segundos
+}
+outputs-more = Qué hacer con { $name }
+outputs-more-tooltip = Renombrar, duplicar o eliminar
+outputs-rename-help = Intro guarda el nombre nuevo; Escape deja el anterior
+outputs-duplicate = Duplicar
+outputs-delete = Eliminar
+outputs-copy-name = { $name } (copia)
+outputs-tx-duplicate = Duplicar { $name }
+outputs-tx-delete = Eliminar { $name }
+layers-caption-words = { $count ->
+    [one] { $count } palabra
+   *[other] { $count } palabras
+}
+media-heading = En este proyecto
+media-import-short = Importar
+media-working = Un momento…
+media-more = Más formas de obtener archivos
+media-generate-picture = Generar una imagen…
+media-generate-video = Generar un vídeo…
+media-set-up-video = Configurar la generación de vídeo…
+media-type-path = Escribir la ruta de un archivo…
+media-type-folder = Escribir la carpeta de los que faltan…
+media-empty = Las imágenes, los vídeos, los sonidos y las fuentes que importes aparecen aquí, listos para usarlos en tus salidas. Tus archivos quedan como están.
+media-empty-import = Importar archivos…
+media-cant-find-why = Se movieron, se renombraron o se borraron. Elige la carpeta donde están ahora.
+media-find-button = Buscarlos…
+media-find-folder-title = Carpeta con los archivos que faltan
+media-find-one-title = ¿Dónde está ahora este archivo?
+media-picture-coming = Su imagen está en camino
+media-tx-add = Añadir { $name }
+media-add-failed = No se pudo añadir: { $reason }
+media-cant-no-output = Crea primero una salida
+media-cant-reading = Leyéndolo…
+media-cant-unreadable = No se puede leer
+media-cant-needs-reel = Va en un reel
+media-cant-needs-text = Elige un texto
+media-cant-text-locked = Texto bloqueado
+media-cant-font-bound = La marca la define
+media-cant-refused = No se pudo añadir
+media-cant-find = { $count ->
+    [one] No se encuentra 1 archivo
+   *[other] No se encuentran { $count } archivos
+}
+media-import-many-notice = { $count ->
+    [one] Se importó 1 archivo
+   *[other] Se importaron { $count } archivos
+}
+
+# Chat (redesign R1)
+chat-list-tooltip = Conversaciones anteriores
+chat-list-search = Buscar conversaciones
+chat-list-none = Ninguna conversación tiene esas palabras en su nombre.
+chat-list-empty = Todavía no hay conversaciones.
+chat-list-more = { $count ->
+    [one] 1 más. Búscala para encontrarla.
+   *[other] { $count } más. Búscalas para encontrarlas.
+}
+chat-list-requests = { $count ->
+    [one] 1 pedido
+   *[other] { $count } pedidos
+}
+chat-list-nothing-sent = Todavía sin pedidos
+chat-list-waits = Espera tu respuesta
+chat-rename = Renombrar
+chat-rename-tooltip = Renombrar esta conversación (F2)
+chat-rename-hint = Nombre automático
+chat-rename-failed = No se pudo renombrar la conversación: { $reason }
+cmd-chat-rename = Renombrar esta conversación
+time-day-today = Hoy
+time-day-yesterday = Ayer
+time-day-date = { $day } de { $month }
+time-day-date-year = { $day } de { $month } de { $year }
+chat-sending = Enviando…
+chat-steps-failed = { $count ->
+    [one] 1 falló
+   *[other] { $count } fallaron
+}
+chat-steps-show = Mostrar lo que hizo la IA
+chat-steps-hide = Ocultar lo que hizo la IA
+chat-turn-before = Antes
+chat-turn-before-tooltip = Volver a como estaba antes de este pedido
+chat-turn-after = Después
+chat-turn-after-tooltip = Volver a como quedó después de este pedido
+chat-turn-after-now = Así está ahora
+chat-skill-drop = Quitar esta habilidad del mensaje
+skills-pick-tooltip = Usarla en tu próximo mensaje
+
+# R5: el reproductor, la línea de tiempo, la transcripción, la máscara y la exportación
+r5-player-play = Reproducir
+r5-player-play-tip = Reproducir (Espacio)
+r5-player-pause = Pausar
+r5-player-pause-tip = Pausar (Espacio)
+r5-player-start = Ir al inicio
+r5-player-start-tip = Ir al inicio (Inicio)
+r5-player-back = Un fotograma atrás
+r5-player-back-tip = Un fotograma atrás (←)
+r5-player-forward = Un fotograma adelante
+r5-player-forward-tip = Un fotograma adelante (→)
+r5-player-loop = Repetir
+r5-player-loop-tip = Volver a empezar al final (L)
+r5-player-mute = Quitar el sonido
+r5-player-mute-tip = Quitar el sonido (M)
+r5-player-unmute = Activar el sonido
+r5-player-unmute-tip = Activar el sonido (M)
+r5-player-volume = Volumen
+r5-player-volume-tip = Volumen: { $percent } %
+r5-player-volume-wheel = Volumen: { $percent } %. Gira la rueda para cambiarlo
+r5-player-now = Dónde estás
+r5-player-now-of = Dónde estás. El vídeo entero dura { $whole }
+r5-player-whole = Duración total
+r5-pane = Reproductor y línea de tiempo
+r5-timeline-hint = Pulsa un clip para dividirlo, recortarlo o moverlo
+r5-timeline-empty = Los clips que añadas aparecen aquí
+r5-timeline-ruler = Lugar en el vídeo
+r5-timeline-ruler-tip = Pulsa o arrastra para ir ahí. Gira la rueda para ampliar.
+r5-zoom-out = Alejar
+r5-zoom-out-tip = Ver más del vídeo (-)
+r5-zoom-fit = Todo
+r5-zoom-fit-tip = Ver el vídeo entero (0)
+r5-zoom-in = Acercar
+r5-zoom-in-tip = Verlo de más cerca (+)
+r5-overview = Qué parte ves
+r5-overview-tip = Arrastra para ver otra parte (Re Pág, Av Pág)
+r5-clip-split = Dividir
+r5-clip-split-tip = Hacer dos clips aquí, en el cabezal (S)
+r5-clip-trim-start = Recortar inicio
+r5-clip-trim-start-tip = Quitar lo que hay antes del cabezal, o un poco si está en otro lugar ([)
+r5-clip-trim-end = Recortar final
+r5-clip-trim-end-tip = Quitar lo que hay después del cabezal, o un poco si está en otro lugar (])
+r5-clip-earlier = Antes
+r5-clip-earlier-tip = Moverlo un poco antes (,)
+r5-clip-later = Después
+r5-clip-later-tip = Moverlo un poco después (.)
+r5-clip-remove = Quitar
+r5-clip-remove-tip = Quitarlo y cerrar el hueco (Supr)
+r5-clip-sound-note = Aquí aún no se puede cortar el sonido
+r5-clip-tip = { $name }. Empieza en { $start }, dura { $duration }. Arrástralo para moverlo, o sus extremos para recortarlo.
+r5-drag-start = Empieza en { $at }, dura { $long }
+r5-drag-end = Termina en { $at }, dura { $long }
+r5-drag-end-short = Termina en { $at }
+r5-drag-move = Empieza en { $at }
+r5-crowd-captions = { $count ->
+    [one] 1 subtítulo
+   *[other] { $count } subtítulos
+}
+r5-crowd-clips = { $count ->
+    [one] 1 clip
+   *[other] { $count } clips
+}
+r5-crowd-tip = Pulsa para acercarte
+r5-transcript-pick-hint = Mayús+clic elige hasta ahí. Esc las suelta
+r5-transcript-keep = Dejar solo estas
+r5-transcript-cut-tip = Quita { $time } del vídeo. Puedes deshacerlo.
+r5-transcript-keep-tip = Quita los otros { $time } del vídeo. Puedes deshacerlo.
+r5-seconds = { $whole },{ $tenth } s
+r5-find-tip = Buscar una palabra (Ctrl+F)
+r5-find-none = No está
+r5-find-count = { $current } de { $total }
+r5-mask-rect-tip = Arrastra un recuadro encima
+r5-mask-brush-tip = Pinta encima
+r5-mask-clear-tip = Quitar todas las marcas
+r5-mask-erase-tip = Quitar de la imagen lo que está marcado (Intro)
+r5-mask-fill-tip = Poner en su lugar lo que has escrito (Intro)
+r5-mask-cancel-tip = Dejar la imagen como está (Esc)
+r5-export-video = Vídeo, { $long }
+r5-export-pictures = { $count ->
+    [one] 1 imagen
+   *[other] { $count } imágenes
+}
+r5-export-for-reels = para Reels, Stories y TikTok
+r5-export-for-stories = para Stories
+r5-export-for-youtube = para YouTube y pantallas
+r5-export-for-screens = para pantallas
+r5-export-for-posts = para publicaciones de Instagram
+r5-export-start-video = Exportar el vídeo
+r5-export-start-pictures = { $count ->
+    [one] Exportar la imagen
+   *[other] Exportar { $count } imágenes
+}
+r5-export-under-way = Ya se está haciendo, mira abajo
+r5-export-beside = Se crea un archivo nuevo. Los que ya tienes se quedan como están.
+r5-export-copy-why = Copiar los detalles
+r5-export-why-busy = Ya se están exportando muchas cosas. Espera a que termine alguna.
+r5-export-why-full = No queda espacio en el disco. Libera un poco y prueba otra vez.
+r5-export-why-closed = No se puede guardar en la carpeta del proyecto. Mira que no esté bloqueada.
+r5-export-why-missing = Falta un archivo que se usa aquí. Devuélvelo a su sitio o elige otro.
+r5-export-why-unreadable = No se puede leer una imagen, un vídeo o un sonido que se usa aquí. Elige otro.
+r5-export-why-graphics = La tarjeta gráfica no ha podido. Cierra otros programas y prueba otra vez.
+r5-export-why-other = Prueba otra vez. Si sigue pasando, copia los detalles y pide ayuda.
+r5-export-why-gone = el archivo ya no está ahí.
+r5-export-why-folder = no se ha encontrado un programa que muestre carpetas.
+r5-export-why-elsewhere = el archivo no está en la carpeta del proyecto.
+
+# R2: conectar una IA, peticiones en espera y la pantalla inicial
+ai-name-claude = Claude
+ai-name-chatgpt = ChatGPT
+ai-name-gemini = Gemini
+ai-name-opencode = OpenCode
+ai-account-claude = Tu cuenta de Claude
+ai-account-chatgpt = Tu cuenta de ChatGPT
+ai-account-gemini = Tu cuenta de Google
+ai-account-opencode = Gratis y sin cuenta
+ai-connect-claude = Conecta tu cuenta de Claude
+ai-connect-chatgpt = Conecta tu cuenta de ChatGPT
+ai-connect-gemini = Conecta tu cuenta de Google
+ai-connect-opencode = Conéctala, no necesita cuenta
+ai-in-use = En uso
+ai-connected = Conectada
+ai-on-this-computer = En este equipo
+ai-menu-heading = Quién responde
+ai-menu-tooltip = Elige qué IA responde
+ai-menu-none = Conectar IA
+connect-pick-title = ¿Qué IA usas?
+connect-pick-title-waiting = ¿Qué IA debe hacerlo?
+connect-pick-about = Zonda funciona con la cuenta que ya tienes.
+connect-pick-about-long = Zonda funciona con la cuenta que ya tienes. Dile qué quieres hacer y lo hace aquí.
+connect-skip = Omitir por ahora
+connect-back = Volver
+connect-title = Conectando { $name }
+connect-title-done = Todo listo
+connect-title-not-ready = Aún no se puede usar { $name }
+connect-title-not-signed-in = Aún no has iniciado sesión en { $name }
+connect-step-ready = Preparar { $name }
+connect-step-ready-about = Solo hace falta una vez
+connect-step-sign-in = Iniciar sesión
+connect-step-sign-in-browser = Se abre una página en tu navegador. Termina allí y esto sigue solo.
+connect-step-sign-in-terminal = Abre una terminal, ejecuta este comando e inicia sesión allí. Esto sigue solo.
+connect-step-sign-in-elsewhere = Inicia sesión en { $name } desde su propio programa. Esto sigue solo.
+connect-step-sign-in-key = Configura tu clave de API en { $name }; Zonda nunca te la pide. Esto sigue solo.
+connect-step-connected = Conexión con { $name } lista
+connect-open-again = Abrir la página otra vez
+connect-cancel = Cancelar
+connect-copy = Copiar
+connect-copied = Copiado
+connect-other-ways = Otra forma de iniciar sesión
+connect-try-again = Reintentar
+connect-choose-another = Elegir otra
+connect-details = Detalles
+connect-problem-offline = Este equipo no está conectado a internet.
+connect-problem-download = La descarga se detuvo antes de terminar.
+connect-problem-node = Hace falta Node.js. Instálalo desde nodejs.org y vuelve a intentarlo.
+connect-problem-start = { $name } se cerró antes de responder.
+connect-problem-late = Nadie terminó de iniciar sesión, así que Zonda dejó de esperar.
+connect-problem-refused = No se pudo iniciar sesión.
+connect-problem-lost = Zonda se interrumpió. No se ha perdido nada.
+connect-signed-out-title = Se cerró la sesión de { $name }
+connect-signed-out-about = Inicia sesión para seguir donde lo dejaste.
+connect-sign-in = Iniciar sesión
+connect-use-another = Usar otra IA
+chat-waiting-about = Espera aquí hasta que haya una IA conectada.
+chat-waiting-next = Se envía en cuanto la IA esté libre.
+chat-waiting-remove = Quitar
+start-title = ¿Qué quieres hacer?
+start-bar-placeholder = Describe lo que quieres hacer
+start-carousel = Carrusel
+start-carousel-about = Páginas para deslizar
+start-poster = Póster
+start-poster-about = Una imagen fija
+start-reel = Reel
+start-reel-about = Vídeo vertical
+start-wide = Vídeo horizontal
+start-wide-about = Para YouTube y la web
+start-using = Usando { $name }. Escribe lo que quieres en la barra de arriba y lo hace.
+start-change = Cambiar
+start-no-ai = No hay ninguna IA conectada. Puedes hacerlo todo a mano.
+start-connect-one = Conectar una
+start-open-folder = Abrir una carpeta
+start-continue = Continuar { $name }
+palette-ask-make = Házmelo
+
+# R4: Editar, Marca y Versiones
+edit-place = Posición
+edit-words = Texto
+edit-bold = Negrita
+edit-regular = Normal
+edit-align-left = Izquierda
+edit-align-center = Centro
+edit-align-right = Derecha
+edit-effects-heading = Efectos
+edit-effect-grade = Película cálida
+edit-effect-vignette = Bordes oscuros
+edit-captions-heading = Estilo de subtítulos
+edit-captions-karaoke = Karaoke
+edit-captions-highlight = Palabra resaltada
+edit-captions-pop = Pop
+edit-duplicate = Duplicar
+edit-delete = Eliminar
+edit-copy-of = Copia de { $name }
+edit-tx-text = Cambiar estilo de texto
+edit-tx-words = Cambiar texto
+edit-tx-effect-off = Quitar efecto
+edit-more = Posición y más
+edit-more-open = Abierto
+edit-more-closed = Plegado
+edit-font-of-brand = Marca
+edit-larger = Más grande
+edit-smaller = Más pequeño
+edit-use-color = Usar el color { $name }
+edit-use-font = Usar la letra { $name }
+edit-to-left = Alinear a la izquierda
+edit-to-center = Alinear al centro
+edit-to-right = Alinear a la derecha
+edit-center-on-page = Centrar en la página
+edit-effect-add = Poner efecto: { $name }
+edit-effect-remove = Quitar efecto: { $name }
+edit-captions-use = Subtítulos: { $name }
+# What becomes of words that somebody else changed, or that could not be saved.
+words-changed-meanwhile = Este texto cambió mientras escribías. Se guardará el tuyo.
+words-kept-over-other = Este texto cambió mientras escribías. Se guardó el tuyo.
+words-kept-over-other-left = El texto cambió mientras escribías. Se guardó el tuyo. Deshacer trae de vuelta el otro.
+words-take-other = Usar el otro texto
+words-not-saved = No se pudo guardar este texto. Sigue aquí.
+words-try-again = Intentar de nuevo
+words-not-saved-left = No se pudo guardar tu texto. Vuelve cuando selecciones otra vez su capa.
+words-voice-not-saved-left = No se pudo guardar la voz de tu marca. Sigue en Marca.
+versions-before-ask = Antes de “{ $ask }”
+versions-after-ask = “{ $ask }”
+versions-before-ai = Antes de un cambio de tu IA
+versions-after-ai = Un cambio de tu IA
+versions-kept = Guardada automáticamente
+versions-by-zonda = Zonda
+versions-before-going-back = Antes de volver a { $name }
+versions-before-going-back-earlier = Antes de volver a una versión anterior
+# When something happened. The versions and the chat both say it like this.
+time-just-now = Ahora mismo
+time-minutes-ago = { $count ->
+    [one] Hace 1 minuto
+   *[other] Hace { $count } minutos
+}
+time-today = Hoy, { $time }
+time-yesterday = Ayer, { $time }
+time-date = { $day } de { $month }, { $time }
+time-date-year = { $day } de { $month } de { $year }, { $time }
+time-month-1 = enero
+time-month-2 = febrero
+time-month-3 = marzo
+time-month-4 = abril
+time-month-5 = mayo
+time-month-6 = junio
+time-month-7 = julio
+time-month-8 = agosto
+time-month-9 = septiembre
+time-month-10 = octubre
+time-month-11 = noviembre
+time-month-12 = diciembre
+versions-go-back-to = Volver a { $name }
+versions-compare = Comparar
+versions-compare-tooltip = Verla lado a lado con cómo está ahora
+preview-says = Vista previa: { $name }
+brand-colors = Colores
+brand-fonts = Tipografías
+brand-logo = Logo
+brand-voice = Voz
+brand-add = Añadir
+brand-edit = Editar
+brand-remove = Quitar
+brand-remove-named = Quitar { $name }
+brand-everywhere = Lo cambia en todos los sitios donde se usa.
+brand-mix-hue = Tono
+brand-mix-strength = Intensidad
+brand-mix-light = Brillo
+brand-empty = Este proyecto aún no tiene colores ni tipografías propios. Toma los que ya usa y, si después cambias uno, cambiará en todas partes.
+brand-empty-design = Este proyecto aún no tiene colores ni tipografías propios. Añade un color, o pon algo en una página para tomarlos de ahí.
+brand-take = Usar los del diseño
+brand-color-primary = Principal
+brand-color-accent = Acento
+brand-color-secondary = Secundario
+brand-color-text = Texto
+brand-color-surface = Superficie
+brand-color-background = Fondo
+brand-color-numbered = Color { $number }
+brand-font-heading = Títulos
+brand-font-text = Texto
+brand-font-mono = Ancho fijo
+brand-font-numbered = Tipografía { $number }
+brand-logo-choose = Elegir
+brand-logo-replace = Cambiar
+brand-logo-add = Añadir el logo a esta página
+brand-logo-reel = Abre una página para añadirle el logo. Todavía no puede ir en un reel.
+brand-logo-none = Elige una de las imágenes del proyecto y la tendrás siempre a mano aquí.
+brand-logo-no-pictures = Este proyecto aún no tiene imágenes.
+brand-logo-import = Ir a Medios
+brand-voice-hint = Cómo habla tu marca. Tu IA lee esto.
+brand-voice-placeholder = Cercana y breve.
+brand-tx-use = Usar un color o tipografía de la marca
+brand-tx-change = Cambiar la marca
+brand-hex-wrong = Eso no es un color. Escribe seis cifras, como #2F6FED.
+brand-hex-not-saved = No se pudo guardar este color. Pulsa Intro para intentarlo de nuevo.
+brand-hex-kept-over = Este color cambió mientras escribías. Se guardó el tuyo. Deshacer trae de vuelta el otro.
+# Tipografías, nombres, qué hace quitar y un logo que ya no está.
+brand-name = Nombre
+brand-name-not-saved = No se pudo guardar este nombre. Pulsa Intro para intentarlo de nuevo.
+brand-rename = Cambiar un nombre de la marca
+brand-uses-none = Todavía no se usa en ningún sitio.
+brand-uses = { $count ->
+    [one] Se usa en 1 sitio. Sin él conserva su aspecto y ya no cambia con la marca.
+   *[other] Se usa en { $count } sitios. Sin él conservan su aspecto y ya no cambian con la marca.
+}
+brand-uses-many = Se usa en { $count } sitios. Son demasiados para quitarlo de una vez: cambia antes algunos de ellos.
+brand-logo-gone = No se encuentra la imagen del logo. Vuelve a localizar el archivo en Medios, o pulsa Cambiar para elegir otra.
+brand-logo-find = Buscarla en Medios
+# The sizes that Zonda brings itself. Those of plugins keep their own names.
+size-name-9-16 = Vídeo vertical (9:16)
+size-name-4-5 = Publicación vertical (4:5)
+size-name-1-1 = Publicación cuadrada (1:1)
+size-name-16-9 = Vídeo horizontal (16:9)
+
+# R1: la conversación, segunda ronda
+chat-permission-question-in = ¿Permitir que { $agent } haga esto en “{ $name }”?
+chat-went-before = Se deshicieron este pedido y todo lo que vino después. Con Ctrl+Z vuelve.
+chat-went-after = Se deshizo todo lo que vino después de este pedido. Con Ctrl+Z vuelve.
+skills-off = Desactivada
+skills-off-tooltip = Esta habilidad está desactivada. Actívala para usarla.

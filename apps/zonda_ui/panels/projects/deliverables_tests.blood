@@ -167,7 +167,7 @@ test "sequential_ids_skip_gaps_and_existing_entries" {
         },
     )
 
-    let created = build_create_deliverable_transaction(project, .Timed, "Cut 3", "Page 1", "Create timed")?
+    let created = build_create_deliverable_transaction(project, .Reel, "Cut 3", "Page 1", "Create timed")?
     assert created.deliverable_id == "deliv-3"
     assert created.composition_id == "comp-2"
 }
@@ -180,7 +180,7 @@ test "unicode_deliverable_names_and_page_fallback_sanitize_cleanly" {
     let project = zonda.doc.Project.new("Estudio", "2026-12-16T00:00:00Z")?
     let created = build_create_deliverable_transaction(
         project,
-        .Static,
+        .Poster,
         "  Campaña Verano 2026  ",
         "   ",
         "Crear entregable",
@@ -318,111 +318,56 @@ test "deliverables_model_list_resolution_create_and_rename_contracts" {
     assert resolve_active_deliverable_id(project, .Some("deliv-1")) is .None
     assert list_project_deliverables(project, .None).is_empty()
 
-    // 2. Build atomic static Deliverable creation transaction on empty Project
-    assert DeliverableCompositionKind.Static.default_export_format() == .Png
-    assert DeliverableCompositionKind.Timed.default_export_format() == .Mp4
-
-    let created_static = build_create_deliverable_transaction(
-        project,
-        .Static,
-        "  Launch Poster  ",
-        "Page 1",
-        "Create static deliverable",
-    )?
-    assert created_static.deliverable_id == "deliv-1"
-    assert created_static.composition_id == "comp-1"
-    assert created_static.transaction.commands.len() == 2
-    created_static.transaction.validate()?
-
-    let static_comp = match created_static.transaction.commands[0] {
-        .CreateComposition { composition } => composition.clone()
-        _ => { assert false; return }
+    // 2. Each kind makes one composition and the deliverable that shows it, also in an empty project.
+    let made: Vec<CreatedDeliverableTx> = []
+    for what in NEW_OUTPUTS {
+        let one = build_create_deliverable_transaction(project, what, "  ${what.name()}  ", "Page", "New ${what.name()}")?
+        one.transaction.validate()?
+        let n = made.len() + 1
+        assert one.deliverable_id == "deliv-$n" && one.composition_id == "comp-$n" && one.transaction.commands.len() == 2
+        if one.transaction.commands[0] is .CreateComposition { composition } && one.transaction.commands[1] is .CreateDeliverable { deliverable } {
+            assert composition.name == what.name() && deliverable.name == what.name() && deliverable.composition_id == composition.id
+            let (w, h) = what.dimensions()
+            assert deliverable.width == w && deliverable.height == h
+            match composition.body {
+                .Static { pages } => {
+                    assert deliverable.format == .Png && pages.len() == what.pages()
+                    for i in 0..pages.len() { assert pages[i].name == "Page ${i + 1}" && pages[i].width == w && pages[i].height == h }
+                }
+                .Timed { timeline } => {
+                    assert deliverable.format == .Mp4 && timeline.width == w && timeline.height == h
+                    assert timeline.duration == zonda.time.Ticks.from_seconds(NEW_FILM_SECS)?
+                    timeline.frame_rate.validate()?
+                }
+            }
+            project.compositions.insert(composition.id.clone(), composition.clone())
+            project.deliverables.insert(deliverable.id.clone(), deliverable.clone())
+        } else { assert false }
+        made.push(move one)
     }
-    let static_deliv = match created_static.transaction.commands[1] {
-        .CreateDeliverable { deliverable } => deliverable.clone()
-        _ => { assert false; return }
-    }
-    assert static_comp.id == "comp-1" && static_comp.name == "Launch Poster"
-    match static_comp.body {
-        .Static { pages } => {
-            assert pages.len() == 1
-            assert pages[0].name == "Page 1"
-            assert pages[0].width == DEFAULT_STATIC_WIDTH
-            assert pages[0].height == DEFAULT_STATIC_HEIGHT
-        }
-        .Timed { .. } => assert false
-    }
-    assert static_deliv.id == "deliv-1"
-    assert static_deliv.name == "Launch Poster"
-    assert static_deliv.composition_id == "comp-1"
-    assert static_deliv.format == .Png
-    assert static_deliv.width == DEFAULT_STATIC_WIDTH
-    assert static_deliv.height == DEFAULT_STATIC_HEIGHT
+    project.validate()?
 
-    project.compositions.insert(static_comp.id.clone(), move static_comp)
-    project.deliverables.insert(static_deliv.id.clone(), move static_deliv)
-
-    // 3. Build atomic timed Deliverable creation transaction -> skips deliv-1/comp-1 cleanly
-    let created_timed = build_create_deliverable_transaction(
-        project,
-        .Timed,
-        "Teaser Cut",
-        "Page 1",
-        "Create timed deliverable",
-    )?
-    assert created_timed.deliverable_id == "deliv-2"
-    assert created_timed.composition_id == "comp-2"
-    assert created_timed.transaction.commands.len() == 2
-    created_timed.transaction.validate()?
-
-    let timed_comp = match created_timed.transaction.commands[0] {
-        .CreateComposition { composition } => composition.clone()
-        _ => { assert false; return }
-    }
-    let timed_deliv = match created_timed.transaction.commands[1] {
-        .CreateDeliverable { deliverable } => deliverable.clone()
-        _ => { assert false; return }
-    }
-    assert timed_comp.id == "comp-2" && timed_comp.name == "Teaser Cut"
-    match timed_comp.body {
-        .Timed { timeline } => {
-            assert timeline.width == DEFAULT_TIMED_WIDTH
-            assert timeline.height == DEFAULT_TIMED_HEIGHT
-            assert timeline.duration == zonda.time.Ticks.from_seconds(DEFAULT_TIMED_DURATION_SECS)?
-            timeline.frame_rate.validate()?
-        }
-        .Static { .. } => assert false
-    }
-    assert timed_deliv.id == "deliv-2"
-    assert timed_deliv.name == "Teaser Cut"
-    assert timed_deliv.composition_id == "comp-2"
-    assert timed_deliv.format == .Mp4
-    assert timed_deliv.width == DEFAULT_TIMED_WIDTH
-    assert timed_deliv.height == DEFAULT_TIMED_HEIGHT
-
-    project.compositions.insert(timed_comp.id.clone(), move timed_comp)
-    project.deliverables.insert(timed_deliv.id.clone(), move timed_deliv)
-
-    // 4. Listing & active Deliverable resolution
+    // 3. Listing & active Deliverable resolution
     assert resolve_active_deliverable_id(project, .None) == .Some("deliv-1")
     assert resolve_active_deliverable_id(project, .Some("deliv-missing")) == .Some("deliv-1")
     assert resolve_active_deliverable_id(project, .Some("deliv-2")) == .Some("deliv-2")
-
+    let en = zonda.i18n.bundled()?
     let items = list_project_deliverables(project, .Some("deliv-2"))
-    assert items.len() == 2
-    assert items[0].id == "deliv-1" && items[0].name == "Launch Poster" && items[0].kind == .Static
-    assert items[0].kind.badge_key() == "deliverable-kind-static" && !items[0].is_active
-    assert items[1].id == "deliv-2" && items[1].name == "Teaser Cut" && items[1].kind == .Timed
-    assert items[1].kind.badge_key() == "deliverable-kind-timed" && items[1].is_active
+    let said: Vec<str> = []
+    for item in items { said.push("${item.words(en)}/${item.words(en, false)}") }
+    assert said == ["Carousel, 3 pages/Carousel", "Poster/Poster", "Reel, 10 seconds/Reel", "Video, 10 seconds/Video"]
+    assert !items[0].is_active && items[1].is_active && items[0].kind == .Static && items[2].kind == .Timed
+    assert items[2].width == 1080u32 && items[2].height == 1920u32
 
     // 5. Rename Transaction builder contract & adversarial rejections
+    if project.deliverables.get_view("deliv-1") is .Some(d) { project.deliverables.insert("deliv-1", zonda.doc.Deliverable { name: "Launch Poster", ..d.to_owned() }) }
     let rename_tx = build_rename_deliverable_transaction(project, "deliv-1", "  Hero Poster Final  ", "Rename deliverable")?
     assert rename_tx.commands.len() == 1
     assert rename_tx.commands[0] == zonda.proto.Command.RenameDeliverable { deliverable_id: "deliv-1", name: "Hero Poster Final" }
 
     let nul_name = std.text.from_utf8_lossy([66u8, 97u8, 100u8, 0u8, 78u8, 97u8, 109u8, 101u8])
     for bad_name in ["", "   ", "\t\n", nul_name] {
-        assert (try build_create_deliverable_transaction(project, .Static, bad_name, "Page 1", "Create")) == .Err(.InvalidName)
+        assert (try build_create_deliverable_transaction(project, .Poster, bad_name, "Page 1", "Create")) == .Err(.InvalidName)
         assert (try build_rename_deliverable_transaction(project, "deliv-1", bad_name, "Rename")) == .Err(.InvalidName)
     }
 
@@ -527,19 +472,12 @@ test "fluent_deliverables_sidebar_keys_localized_in_en_es_and_bcp47_fallback" {
         "resource-section-deliverables",
         "deliverable-kind-static",
         "deliverable-kind-timed",
-        "deliverables-create-name-placeholder",
-        "deliverables-create-static",
-        "deliverables-create-static-tooltip",
-        "deliverables-create-timed",
-        "deliverables-create-timed-tooltip",
         "deliverables-rename-button",
         "deliverables-rename-placeholder",
-        "deliverables-rename-confirm",
-        "deliverables-rename-cancel",
-        "deliverables-empty-hint",
-        "deliverables-default-page-name",
-        "deliverables-tx-create-static",
-        "deliverables-tx-create-timed",
+        "outputs-new", "outputs-new-tooltip", "outputs-empty", "outputs-new-carousel", "outputs-new-poster", "outputs-new-reel", "outputs-new-wide"
+        "outputs-about-carousel", "outputs-about-poster", "outputs-about-reel", "outputs-about-wide"
+        "outputs-tx-new-carousel", "outputs-tx-new-poster", "outputs-tx-new-reel", "outputs-tx-new-wide"
+        "outputs-page-word", "outputs-kind-carousel", "outputs-kind-poster", "outputs-kind-video", "outputs-more-tooltip", "outputs-rename-help", "outputs-duplicate", "outputs-delete"
         "deliverables-tx-rename",
         "deliverables-active-none",
     ]
@@ -552,17 +490,20 @@ test "fluent_deliverables_sidebar_keys_localized_in_en_es_and_bcp47_fallback" {
         en_vals.push((key.clone(), move val))
     }
 
-    let idx_args = zonda.i18n.Args.new()
-    idx_args.number("index", 3)
-    let en_default_static = catalog.format_key("deliverables-default-static-name", idx_args)
-    let en_default_timed = catalog.format_key("deliverables-default-timed-name", idx_args)
-    assert en_default_static.contains("3") && en_default_static != "deliverables-default-static-name"
-    assert en_default_timed.contains("3") && en_default_timed != "deliverables-default-timed-name"
-
     let name_args = zonda.i18n.Args.new()
     name_args.text("name", "Carousel Deck")
-    let en_rename_tip = catalog.format_key("deliverables-rename-tooltip", name_args)
-    assert en_rename_tip.contains("Carousel Deck") && en_rename_tip != "deliverables-rename-tooltip"
+    let named: Vec<str> = ["outputs-more", "outputs-copy-name", "outputs-tx-duplicate", "outputs-tx-delete"]
+    let en_named: Vec<str> = []
+    for key in named { en_named.push(catalog.format_key(key, name_args)) }
+    let counted: Vec<str> = []
+    for n in [1i64, 3] {
+        let count_args = zonda.i18n.Args.new()
+        count_args.number("count", n)
+        counted.push(catalog.format_key("outputs-long-carousel", count_args))
+        counted.push(catalog.format_key("outputs-long-reel", count_args))
+        counted.push(catalog.format_key("outputs-long-video", count_args))
+    }
+    assert counted == ["Carousel, 1 page", "Reel, 1 second", "Video, 1 second", "Carousel, 3 pages", "Reel, 3 seconds", "Video, 3 seconds"]
 
     let active_args = zonda.i18n.Args.new()
     active_args.text("name", "Carousel Deck")
@@ -579,13 +520,10 @@ test "fluent_deliverables_sidebar_keys_localized_in_en_es_and_bcp47_fallback" {
         assert en_val != es_val
     }
 
-    let es_default_static = catalog.format_key("deliverables-default-static-name", idx_args)
-    let es_default_timed = catalog.format_key("deliverables-default-timed-name", idx_args)
-    assert es_default_static.contains("3") && es_default_static != en_default_static
-    assert es_default_timed.contains("3") && es_default_timed != en_default_timed
-
-    let es_rename_tip = catalog.format_key("deliverables-rename-tooltip", name_args)
-    assert es_rename_tip.contains("Carousel Deck") && es_rename_tip != en_rename_tip
+    for i in 0..named.len() {
+        let es_said = catalog.format_key(named[i], name_args)
+        assert en_named[i].contains("Carousel Deck") && es_said.contains("Carousel Deck") && es_said != en_named[i]
+    }
 
     let es_active_args = zonda.i18n.Args.new()
     es_active_args.text("name", "Carousel Deck")
@@ -595,118 +533,181 @@ test "fluent_deliverables_sidebar_keys_localized_in_en_es_and_bcp47_fallback" {
 
     // Generic BCP-47 fallback: regional Spanish -> es; unsupported locale -> en
     assert catalog.set_locale("es-AR")? == "es"
-    assert catalog.format_key("deliverables-create-static", none) == catalog.lookup_for("es", "deliverables-create-static", none)
+    assert catalog.format_key("outputs-new", none) == catalog.lookup_for("es", "outputs-new", none)
     assert catalog.set_locale("ja-JP")? == "en"
-    assert catalog.format_key("deliverables-create-static", none) == catalog.lookup_for("en", "deliverables-create-static", none)
+    assert catalog.format_key("outputs-new", none) == catalog.lookup_for("en", "outputs-new", none)
 }
 
 // ---------------------------------------------------------------------------
 // 4. Offline Stage UI & handler tests for U1 Projects & Deliverables panel
 // ---------------------------------------------------------------------------
 
-test "stage_empty_project_shows_deliverables_empty_state_and_default_name_create" {
+/// The transactions that wait to be sent, one for each edit.
+priv fn edits(s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> Vec<zonda.proto.Transaction> {
+    let all: Vec<zonda.proto.Transaction> = []
+    for e in s.app.errands {
+        if e.ask is .Edit { transaction, .. } { let one = try zonda.proto.Transaction.from_json_str(transaction); if move one is .Ok(tx) { all.push(move tx) } }
+    }
+    all
+}
+
+priv fn key_of(name: str) -> str { "[{\"type\": \"key\", \"name\": \"$name\"}]" }
+
+/// What the last edit would make of the open project, by the name of the output that is new.
+priv fn made_by_last(s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> str {
+    let all = edits(s)
+    if all.is_empty() { return "" }
+    for c in all[all.len() - 1].commands { if c is .CreateDeliverable { deliverable } { return "${deliverable.name} ${deliverable.width}x${deliverable.height}" } }
+    ""
+}
+
+test "an empty project offers all that can be made, and New asks which" {
     let empty = zonda.doc.Project.new("Empty Studio", "2026-12-16T00:00:00Z")?
     let s = make_stage_with_project(empty, "/projects/EmptyStudio", "en")?
-    let t = s.tree()
-    assert t.warnings == []
-    assert t.find("deliverables-sidebar-panel") is .Some(_)
-    assert t.find("deliverables-empty-state") is .Some(_)
+    assert s.tree().warnings == []
+    assert s.tree().find("deliverables-empty-state") is .Some(_)
     assert s.app.desk.deliverable_id() is .None
 
-    // Clicking Static with blank input uses localized default name `Static Deliverable 1`
-    s.play("[{\"key\": \"btn-deliverable-create-static\"}]")?
-    assert s.app.errands.len() == 1
-    assert s.app.errands[0].ask is .Edit { tag: "deliverables-create", .. }
-    if s.app.errands[0].ask is .Edit { transaction: tx_json, .. } {
-        let tx = zonda.proto.Transaction.from_json_str(tx_json)?
-        assert tx.commands.len() == 2
-        if tx.commands[1] is .CreateDeliverable { deliverable } {
-            assert deliverable.id == "deliv-1"
-            assert deliverable.name == "Static Deliverable 1"
-            assert deliverable.format == .Png
-        } else {
-            assert false
-        }
-    }
+    s.play("[{\"key\": \"btn-output-first-poster\"}]")?
+    assert made_by_last(s) == "Poster 1080x1080"
     assert s.app.panels.projects.deliverables.pending_select_deliverable_id == .Some("deliv-1")
 
-    // Failed dispatch clears pending_select cleanly.
+    // A refusal leaves nothing to be selected later.
     let out = zonda_ui.Out.new()
     hear(mut s.app.panels.projects, .Answer { tag: TAG_CREATE_DELIVERABLE, result: .Err("boom") }, s.app.desk, mut out)
     assert s.app.panels.projects.deliverables.pending_select_deliverable_id is .None
+
+    // New makes nothing before something is picked in its menu.
+    s.app.errands.clear()
+    s.play("[{\"key\": \"btn-output-new\"}]")?
+    s.pass(0.1)
+    assert edits(s).is_empty() && s.get("output-menu")?.role == "menu"
+    assert s.tree().warnings == []
+    s.play("[{\"key\": \"btn-output-new-reel\"}]")?
+    assert made_by_last(s) == "Reel 1080x1920" && s.app.panels.projects.menu is .None
 }
 
-test "stage_deliverables_switch_create_rename_cancel_escape_and_error_flows" {
-    let proj = make_two_comp_project()?
-    let s = make_stage_with_project(proj, "/projects/Studio", "en")?
-    let t = s.tree()
-    assert t.warnings == []
-    assert t.find("deliverables-empty-state") is .None
-    assert t.find("deliverable-item-deliv-a") is .Some(a) && a.selected
-    assert t.find("deliverable-item-deliv-b") is .Some(b) && !b.selected
-    assert s.app.desk.deliverable_id() == .Some("deliv-a")
+test "the menus work from the keyboard, and Escape or a click beside them closes them" {
+    let s = make_stage_with_project(make_two_comp_project()?, "/projects/Studio")?
+    s.play("[{\"key\": \"btn-output-new\"}]")?
+    // Enter does nothing until a row is reached.
+    s.play(key_of("Enter"))?
+    assert edits(s).is_empty()
+    if s.app.panels.projects.menu is .None { s.play("[{\"key\": \"btn-output-new\"}]")? }
+    for _ in 0u64..3 { s.play(key_of("Down"))? }
+    s.play(key_of("Up"))?
+    s.play(key_of("Enter"))?
+    assert made_by_last(s) == "Poster 1080x1080" && s.app.panels.projects.menu is .None
 
-    // Select deliv-b clears manual composition/layer/mask overlay and updates active selection.
+    s.play("[{\"key\": \"btn-deliverable-more-deliv-a\"}]")?
+    assert s.tree().find("btn-deliverable-duplicate-deliv-a") is .Some(_)
+    s.play(key_of("Escape"))?
+    assert s.app.panels.projects.menu is .None && s.app.desk.deliverable_id() == .Some("deliv-a")
+    // The menu of a row that isn't chosen leaves the choice as it is.
+    s.play("[{\"key\": \"btn-deliverable-more-deliv-b\"}]")?
+    assert s.app.panels.projects.menu is .Some(m) && m.of == .Some("deliv-b")
+    assert s.app.desk.deliverable_id() == .Some("deliv-a")
+    // Whatever opens over the window takes its place.
+    s.play("[{\"type\": \"key\", \"name\": \"k\", \"ctrl\": true}]")?
+    assert s.app.panels.projects.menu is .None && s.app.desk.overlay == .Some(.Palette)
+}
+
+test "an output is renamed in place, and only a name that can be one is sent" {
+    let s = make_stage_with_project(make_two_comp_project()?, "/projects/Studio", "en")?
+    assert s.tree().warnings == [] && s.tree().find("deliverables-empty-state") is .None
+    assert s.get("deliverable-item-deliv-a")?.selected && !s.get("deliverable-item-deliv-b")?.selected
+    assert s.get("deliverable-kind-badge-deliv-a")?.text == .Some("Carousel, 2 pages") && s.get("deliverable-kind-badge-deliv-b")?.text == .Some("Video, 10 seconds")
+
+    // Selecting another output forgets what was picked in the last one.
     s.app.desk.composition_id = .Some("comp-1")
     s.app.desk.page_id = .Some("page-2")
     s.app.desk.layout.selection.selected_layer_id = .Some("layer-1")
     s.app.desk.over_canvas = .Some(.Mask)
     s.play("[{\"key\": \"deliverable-item-deliv-b\"}]")?
-    assert s.app.desk.layout.selection.selected_deliverable_id == .Some("deliv-b")
-    assert s.app.desk.composition_id is .None
-    assert s.app.desk.page_id is .None
-    assert s.app.desk.layout.selection.selected_layer_id is .None
-    assert s.app.desk.over_canvas is .None
-    assert s.get("deliverable-item-deliv-b")?.selected
-    assert !s.get("deliverable-item-deliv-a")?.selected
-    assert s.app.desk.deliverable_id() == .Some("deliv-b")
+    assert s.app.desk.layout.selection.selected_deliverable_id == .Some("deliv-b") && s.app.desk.deliverable_id() == .Some("deliv-b")
+    assert s.app.desk.composition_id is .None && s.app.desk.page_id is .None
+    assert s.app.desk.layout.selection.selected_layer_id is .None && s.app.desk.over_canvas is .None
+    assert s.get("deliverable-item-deliv-b")?.selected && !s.get("deliverable-item-deliv-a")?.selected
 
-    // Begin rename on deliv-a -> opens inline rename toolbar, focuses input, Escape cancels.
-    s.play("[{\"key\": \"btn-deliverable-rename-deliv-a\"}]")?
+    // F2 on the row that has the keyboard, a double click, and the menu all open the field, with the name in it.
+    s.play(key_of("F2"))?
+    assert s.app.panels.projects.deliverables.renaming_id() == .Some("deliv-b") && s.app.panels.projects.rename_input == "Beta"
+    assert s.get("deliverable-rename-input-deliv-b")?.focused && s.app.desk.typing
+    s.play(key_of("Escape"))?
+    assert s.app.panels.projects.deliverables.renaming_id() is .None && s.tree().find("deliverable-rename-input-deliv-b") is .None
+    s.play("[{\"key\": \"deliverable-item-deliv-a\", \"hold\": 0.02}, {\"t\": 0.1, \"key\": \"deliverable-item-deliv-a\", \"hold\": 0.02}]")?
     assert s.app.panels.projects.deliverables.renaming_id() == .Some("deliv-a")
-    assert s.tree().find("deliverable-rename-input-deliv-a") is .Some(_)
-    assert s.tree().find("btn-deliverable-rename-confirm-deliv-a") is .Some(_)
-    assert s.tree().find("btn-deliverable-rename-cancel-deliv-a") is .Some(_)
-    s.play("[{\"type\": \"key\", \"name\": \"Escape\"}]")?
+    // The same name is no change.
+    s.play(key_of("Enter"))?
+    assert s.app.panels.projects.deliverables.renaming_id() is .None && edits(s).is_empty() && s.app.desk.notice is .None
+
+    let field = zonda_ui.open_name_field(mut s, "deliv-a")?
+    s.app.panels.projects.rename_input = "  "
+    s.play(key_of("Enter"))?
+    assert s.app.desk.notice is .Some(n) && n.text != "" && s.app.panels.projects.deliverables.renaming_id() == .Some("deliv-a")
+    s.play("[{\"key\": \"$field\"}, {\"t\": 0.05, \"type\": \"type\", \"text\": \"Alpha v2\", \"every\": 0.012}, {\"t\": 0.4, \"type\": \"key\", \"name\": \"Enter\"}]")?
     assert s.app.panels.projects.deliverables.renaming_id() is .None
-    assert s.tree().find("deliverable-rename-input-deliv-a") is .None
+    let sent = edits(s)
+    assert sent.len() == 1 && sent[0].commands[0] is .RenameDeliverable { deliverable_id: "deliv-a", name } && name.contains("Alpha v2")
 
-    // Confirm with empty name -> shows localized error notice, keeps inline toolbar open.
-    s.play("[{\"key\": \"btn-deliverable-rename-deliv-a\"}, {\"t\": 0.1, \"key\": \"btn-deliverable-rename-confirm-deliv-a\"}]")?
-    assert s.app.desk.notice is .Some(n) && n.text != ""
-    assert s.app.panels.projects.deliverables.renaming_id() == .Some("deliv-a")
-
-    // Confirm with unchanged name ("Alpha") -> silently cancels rename with no tx.
-    s.app.desk.notice = .None
-    s.app.errands.clear()
-    s.play("[{\"key\": \"deliverable-rename-input-deliv-a\"}, {\"t\": 0.05, \"type\": \"type\", \"text\": \"Alpha\"}, {\"t\": 0.25, \"key\": \"btn-deliverable-rename-confirm-deliv-a\"}]")?
+    // Going on with another output keeps what was typed.
+    let _ = zonda_ui.open_name_field(mut s, "deliv-a")?
+    s.app.panels.projects.rename_input = "Third"
+    s.play("[{\"key\": \"deliverable-item-deliv-b\"}]")?
+    let more = edits(s)
+    assert more.len() == 2 && more[1].commands == [zonda.proto.Command.RenameDeliverable { deliverable_id: "deliv-a", name: "Third" }]
     assert s.app.panels.projects.deliverables.renaming_id() is .None
-    assert s.app.errands.is_empty()
-    assert s.app.desk.notice is .None
 
-    // Confirm with valid new name -> dispatches RenameDeliverable tx and closes inline toolbar.
-    s.play("[{\"key\": \"btn-deliverable-rename-deliv-a\"}, {\"t\": 0.08, \"type\": \"type\", \"text\": \"Alpha v2\", \"every\": 0.012}, {\"t\": 0.30, \"key\": \"btn-deliverable-rename-confirm-deliv-a\"}]")?
-    assert s.app.panels.projects.deliverables.renaming_id() is .None
-    assert s.app.errands.len() == 1
-    if s.app.errands[0].ask is .Edit { tag: "deliverables-rename", transaction: tx_json } {
-        let tx = zonda.proto.Transaction.from_json_str(tx_json)?
-        assert tx.commands == [zonda.proto.Command.RenameDeliverable { deliverable_id: "deliv-a", name: "Alpha v2" }]
-    } else {
-        assert false
-    }
-
-    // Switching projects resets inputs and rename state.
-    s.app.panels.projects.create_input = "Draft Name"
-    s.app.panels.projects.deliverables.begin_rename("deliv-a")
-    s.app.panels.projects.rename_input = "Halfway"
+    // Another project starts afresh.
+    let _ = zonda_ui.open_name_field(mut s, "deliv-a")?
     let other = zonda.doc.Project.new("Other", "2026-12-16T00:00:00Z")?
     let other_json = other.to_json_pretty()?
     let other_m = zonda_ui.Mirror { project_dir: "/projects/Other", revision: 0, project: move other, project_json: move other_json }
-    let other_pic = zonda_ui.Picture { recent: [], mirror: .Some(move other_m), ws_live: true, commands_json: "", enabled_commands: [] }
-    s.app.take_in(.Opened(move other_pic))
-    assert s.app.panels.projects.create_input == ""
-    assert s.app.panels.projects.rename_input == ""
-    assert s.app.panels.projects.deliverables.renaming_id() is .None
+    s.app.take_in(.Opened(zonda_ui.Picture { recent: [], mirror: .Some(move other_m), ws_live: true, commands_json: "", enabled_commands: [] }))
+    assert s.app.panels.projects.rename_input == "" && s.app.panels.projects.deliverables.renaming_id() is .None
+}
+
+test "what can be done with an output shows when its row is pointed at or has the keyboard" {
+    let s = make_stage_with_project(make_two_comp_project()?, "/projects/Studio")?
+    s.play("[{\"key\": \"deliverable-item-deliv-b\"}]")?
+    s.scene.input(mut s.app, .Move { x: 700.0, y: 500.0 })
+    zonda_ui.look(mut s)
+    assert s.app.panels.projects.focused == .Some("deliv-b")
+    s.play(key_of("Tab"))?
+    zonda_ui.look(mut s)
+    assert s.get("btn-deliverable-more-deliv-b")?.focused && s.app.panels.projects.focused == .Some("deliv-b")
+    s.play(key_of("Enter"))?
+    assert s.app.panels.projects.menu is .Some(m) && m.of == .Some("deliv-b")
+}
+
+test "a duplicate has all of the output in it, and a delete leaves nothing behind that no one shows" {
+    let p = make_two_comp_project()?
+    let track = zonda.doc.AudioTrack { id: "music", name: "Music", gain: 1.0f32, clips: [] }
+    p.audio_tracks.insert("comp-2", [move track])
+    if p.deliverables.get_view("deliv-b") is .Some(d) {
+        p.deliverables.insert("deliv-b", zonda.doc.Deliverable { copy_docs: [zonda.doc.CopyDoc { id: "post", title: "Post", path: "docs/post.md" }], ..d.to_owned() })
+    }
+    let texts: Map<str, str> = Map.new()
+    assert (try build_duplicate_deliverable_transaction(p, texts, "deliv-b", "Beta copy", "Duplicate")) is .Err(.Protocol { .. })
+    texts.insert("docs/post.md", "Words")
+    let before = p.to_json_pretty()?
+    let made = build_duplicate_deliverable_transaction(p, texts, "deliv-b", "Beta copy", "Duplicate")?
+    assert p.to_json_pretty()? == before
+    assert made.deliverable_id == "deliv-1" && made.composition_id == "comp-3"
+    let kinds: Vec<str> = []
+    for c in made.transaction.commands { kinds.push(c.tag_name()) }
+    assert kinds == ["create_composition", "create_deliverable", "add_audio_track", "create_copy_doc"]
+    if made.transaction.commands[3] is .CreateCopyDoc { deliverable_id, copy_doc, content } {
+        assert deliverable_id == "deliv-1" && copy_doc.path == "docs/deliv-1-post.md" && copy_doc.title == "Post" && content == "Words"
+    } else { assert false }
+
+    let gone = build_delete_deliverable_transaction(p, "deliv-b", "Delete")?
+    assert gone.commands == [zonda.proto.Command.RemoveDeliverable { deliverable_id: "deliv-b" }, .RemoveComposition { composition_id: "comp-2" }]
+    // A composition that another output shows stays.
+    if p.deliverables.get_view("deliv-b") is .Some(d) { p.deliverables.insert("deliv-c", zonda.doc.Deliverable { id: "deliv-c", ..d.to_owned() }) }
+    assert build_delete_deliverable_transaction(p, "deliv-b", "Delete")?.commands.len() == 1
+    assert (try build_delete_deliverable_transaction(p, "deliv-x", "Delete")) is .Err(.DeliverableNotFound { .. })
+    assert free_output_name(p, "Beta") == "Beta 2" && free_output_name(p, "Gamma") == "Gamma"
 }
 
 test "opening a project selects its first deliverable, and a composition without one can still be picked" {
@@ -738,4 +739,95 @@ test "opening a project selects its first deliverable, and a composition without
     let mirror = zonda_ui.Mirror { project_dir: "/projects/Other", revision: 0, project: move other, project_json: move other_json }
     s.app.take_in(.Opened(zonda_ui.Picture { recent: [], mirror: .Some(move mirror), ws_live: true, commands_json: "", enabled_commands: [] }))
     assert s.app.desk.layout.selection.selected_deliverable_id == .Some("deliv-b")
+}
+
+test "going away from a new name keeps it, and Escape gives it up wherever the keyboard is" {
+    let s = make_stage_with_project(make_two_comp_project()?, "/projects/Studio", "en")?
+    let field = zonda_ui.open_name_field(mut s, "deliv-a")?
+    s.play("[{\"key\": \"$field\"}, {\"t\": 0.05, \"type\": \"type\", \"text\": \" new\", \"every\": 0.012}]")?
+    let typed = s.app.panels.projects.rename_input.clone()
+    assert typed != "Alpha" && typed.contains("new")
+    // A press beside the page takes the keyboard away.
+    let canvas = s.get("canvas-gpu-viewport")?.rect
+    let (x, y) = ((canvas[0] + 5.0).to_f32(), (canvas[1] + 5.0).to_f32())
+    s.scene.input(mut s.app, .Move { x, y })
+    s.scene.input(mut s.app, .Down { x, y })
+    s.scene.input(mut s.app, .Up { x, y })
+    s.pass(0.1)
+    assert s.app.panels.projects.deliverables.renaming_id() is .None
+    let all = edits(s)
+    assert all.len() == 1 && all[0].commands == [zonda.proto.Command.RenameDeliverable { deliverable_id: "deliv-a", name: "${typed.trim()}" }]
+    s.app.errands.clear()
+
+    // An empty name, or the one that it has, changes nothing.
+    for name in ["  ", "\u{00A0}\u{3000}", "Alpha"] {
+        let _ = zonda_ui.open_name_field(mut s, "deliv-a")?
+        s.app.panels.projects.rename_input = name.clone()
+        s.scene.input(mut s.app, .Down { x, y })
+        s.scene.input(mut s.app, .Up { x, y })
+        s.pass(0.1)
+        assert s.app.panels.projects.deliverables.renaming_id() is .None && edits(s) == []
+        assert s.app.desk.notice is .None
+    }
+
+    // The field is still there, but nothing has the keyboard.
+    let _ = zonda_ui.open_name_field(mut s, "deliv-a")?
+    s.app.panels.projects.rename_input = "Third"
+    s.app.panels.projects.rename_typing = false
+    s.app.desk.typing = false
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+    s.app.on(zonda_ui.Msg.Escape, mut cmds)
+    assert s.app.panels.projects.deliverables.renaming_id() is .None && edits(s) == []
+}
+
+test "a duplicate takes along its effects, the look of its captions and the platform that it is for" {
+    let p = make_two_comp_project()?
+    let box = zonda.doc.Layer {
+        id: "box", name: "Box", visible: true, opacity: 1.0f32, transform: zonda.doc.Transform2D.identity()
+        content: .Shape(zonda.doc.ShapeLayer { geometry: .Rect { width: 80.0f32, height: 60.0f32, corner_radius: 0.0f32 }, fill: .Solid(zonda.doc.ColorRgba.from_u8(1u8, 2u8, 3u8, 255u8)) })
+    }
+    if p.compositions.lookup("comp-1") is .Some(c) && c.body is .Static { pages } {
+        let all = pages.clone()
+        all[0].layers.push(move box)
+        p.compositions.insert("comp-1", zonda.doc.Composition { body: .Static { pages: move all }, ..c.clone() })
+    }
+    let ext = zonda.doc.AppliedShaderEffectsExt.default()
+    ext.shaders.insert("own", zonda.doc.ShaderAsset { id: "own", name: "Own", kind: .Filter, source: .Inline { wgsl: "fn fs_filter() {}" }, sha256: .None, params: [] })
+    let layers: Map<str, Vec<zonda.doc.ShaderFilterBinding>> = Map.new()
+    layers.insert("box", [zonda.doc.ShaderFilterBinding { id: "f", shader_id: "own", enabled: true, params: Map.new() }])
+    let pages: Map<str, Map<str, Vec<zonda.doc.ShaderFilterBinding>>> = Map.new()
+    pages.insert("page-1", move layers)
+    ext.layer_filters.insert("comp-1", move pages)
+    zonda.doc.write_shader_effects_ext(mut p, ext)?
+    p.ext.insert("zonda.platform_preset.comp-1", "{\"name\":\"Square\"}")
+
+    let none: Map<str, str> = Map.new()
+    let made = build_duplicate_deliverable_transaction(p, none, "deliv-a", "Alpha copy", "Duplicate")?
+    // What the project has once the step is done.
+    let q = p.clone()
+    let sets: u64 = 0
+    for c in made.transaction.commands {
+        if c is .CreateComposition { composition } { q.compositions.insert(composition.id.clone(), composition.clone()) }
+        if c is .SetProjectExt { r#namespace: key, value: .Some(json) } { q.ext.insert(key.clone(), json.clone()); sets += 1 }
+    }
+    assert sets == 2 && made.composition_id == "comp-3"
+    let .Some(effects) = zonda.doc.read_shader_effects_ext(q)? else { assert false; return }
+    assert effects.layer_filters.get_cloned("comp-3") is .Some(copy) && effects.layer_filters.get_cloned("comp-1") == .Some(copy)
+    assert q.ext.lookup("zonda.platform_preset.comp-3") == .Some("{\"name\":\"Square\"}")
+    // An older project still speaks of compositions that are gone, one of them by the id that the copy gets.
+    let old = p.clone()
+    let stale = ext.clone()
+    if ext.layer_filters.get_cloned("comp-1") is .Some(one) { stale.layer_filters.insert("gone", one) }
+    let cut = zonda.doc.ClipTransitionBinding { id: "t", from_track_id: "v", from_clip_id: "a", to_track_id: "v", to_clip_id: "b", shader_id: "cut", enabled: true, params: Map.new() }
+    stale.shaders.insert("cut", zonda.doc.ShaderAsset { id: "cut", name: "Cut", kind: .Transition, source: .Inline { wgsl: "fn fs_transition() {}" }, sha256: .None, params: [] })
+    stale.transitions.insert("comp-3", [move cut])
+    old.ext.insert(zonda.doc.SHADER_EFFECTS_EXT_NAMESPACE.clone(), stale.to_ext_value()?)
+    let bus = zonda.engine.CommandBus.new(move old)?
+    let _ = bus.commit(build_duplicate_deliverable_transaction(bus.project(), none, "deliv-a", "Alpha copy", "Duplicate")?.transaction, "2026-12-25T00:00:00Z")?
+    let .Some(cleaned) = zonda.doc.read_shader_effects_ext(bus.project())? else { assert false; return }
+    assert cleaned.layer_filters.get_cloned("comp-3") == ext.layer_filters.get_cloned("comp-1")
+    assert cleaned.layer_filters.len() == 2 && cleaned.transitions.is_empty()
+    // An output with nothing of its own there changes none of it.
+    let plain = build_duplicate_deliverable_transaction(p, none, "deliv-b", "Beta copy", "Duplicate")?
+    assert !plain.transaction.commands.any(|c| c is .SetProjectExt { .. })
 }

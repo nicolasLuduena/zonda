@@ -3,6 +3,9 @@ namespace zonda.acp
 /// Client handshake and RPC timeout (10 seconds), matching Rust `HANDSHAKE_TIMEOUT`.
 pub const HANDSHAKE_TIMEOUT_NS: u64 = 10_000_000_000
 
+/// The JSON-RPC error with which an agent says that its user has to sign in.
+pub const AUTH_REQUIRED_CODE: i64 = -32000
+
 /// How much of the agent's stderr is kept to explain a failed startup.
 pub const STDERR_TAIL_BYTES: u64 = 4096
 
@@ -15,6 +18,12 @@ pub const STARTUP_DETAIL_MAX_CHARS: u64 = 400
 
 /// Maximum buffered streaming items per active turn (matching Rust's `mpsc::channel(256)`).
 pub const MAX_QUEUED_ITEMS: u64 = 256
+
+/// How many bytes of answers an agent may leave unread before the session ends.
+const MAX_WAITING_REPLY_BYTES: u64 = 262_144
+
+/// The longest method name repeated in the answer to a request that we do not know.
+const MAX_NAMED_METHOD_BYTES: u64 = 256
 
 /// How many bytes of streaming items are buffered before further ones are dropped. That is four
 /// times what a chat file can hold; images take no room, as their data is not kept.
@@ -64,7 +73,7 @@ pub const STDOUT_POLL_SLICE_NS: u64 = 10_000_000
 pub const STDERR_DRAIN_MAX_CHUNKS: u64 = 16
 
 /// Zonda client version reported during ACP `initialize` handshake.
-pub const ACP_CLIENT_VERSION: str = "0.3.0"
+pub const ACP_CLIENT_VERSION: str = zonda.proto.VERSION
 
 /// Appends `chunk` onto `tail` while keeping at most the trailing `STDERR_TAIL_BYTES` bytes.
 pub fn append_stderr_tail(mut tail: std.bytes.Bytes, chunk: [u8]) {
@@ -79,6 +88,14 @@ pub fn append_stderr_tail(mut tail: std.bytes.Bytes, chunk: [u8]) {
     if tail.len() > STDERR_TAIL_BYTES {
         tail.consume(tail.len() - STDERR_TAIL_BYTES)
     }
+}
+
+/// A full tail without what is left of its first word: nothing that is looked for as a whole, such as
+/// a secret, is found in half a word.
+fn whole_words(tail: [u8]) -> [u8] {
+    if tail.len < STDERR_TAIL_BYTES { return tail }
+    for i in 0..tail.len { if tail[i] == ' ' || tail[i] == '\n' || tail[i] == '\t' { return tail[i..] } }
+    tail
 }
 
 /// Reduces raw stderr bytes to a short single-line excerpt safe to show a person: the last
@@ -278,16 +295,16 @@ pub fn extract_rpc_error(resp: std.json.Value) -> Option<AcpError> {
     }
 }
 
-/// Parses a JSON-RPC `error` object into `AcpError.RpcError`.
+/// Parses a JSON-RPC `error` object into `AcpError.RpcError`, or `AcpError.AuthRequired` when the
+/// agent itself gave the code that ACP keeps for that.
 pub fn parse_rpc_error(err_val: std.json.Value) -> AcpError {
-    let code: i64 = match err_val.get_view("code") {
-        .Some(cv) => cv.as_i64() ?? -32000,
-        .None => -32000,
-    }
+    let given: Option<i64> = if err_val.get_view("code") is .Some(cv) { cv.as_i64() } else { .None }
+    let code: i64 = given ?? AUTH_REQUIRED_CODE
     let message = match err_val.get_view("message") {
         .Some(mv) => mv.as_str() ?? "unknown ACP error",
         .None => "unknown ACP error",
     }
+    if given == .Some(AUTH_REQUIRED_CODE) { return AcpError.AuthRequired { reason: message } }
     AcpError.RpcError { code, message }
 }
 

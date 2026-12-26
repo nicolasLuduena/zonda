@@ -22,7 +22,9 @@ pub struct Mirror {
     project_json: str = ""
     /// The text of each copy doc by its path in the project.
     copy_docs: Map<str, str> = Map.new()
-    transcript_docs: Map<str, str> = Map.new()
+    /// The text of each transcript by its path. `.None`: left out, which says nothing about whether the
+    /// project has any. Only the mirror of a preview leaves them out.
+    transcript_docs: Option<Map<str, str>> = .Some(Map.new())
     missing_media: u64 = 0
     missing_media_json: str = "[]"
 }
@@ -51,11 +53,17 @@ pub struct Desk {
     theme: kit.Theme
     /// What texts to read need: the window's font widths, and what is selected in one of them.
     text: kit.TextTools = kit.TextTools.new()
-    /// The panes, and what is selected: deliverable, layer, resource section and chat tab.
+    /// The families of the open project's font files that could be read.
+    font_families: Vec<str> = []
+    /// The panes, and what is selected: deliverable, layer, and the tab of each side pane.
     layout: zonda.layout.WorkspaceLayout
     launch: LaunchConfig
     /// Resolved configuration directory (for per-app durable draft recovery journal).
     config_dir: Option<str> = .None
+    /// The time of day, in seconds since 1970. 0 while there is no window.
+    now_s: i64 = 0
+    /// How the clocks go where the person is: see `times.blood`.
+    zone: Zone = Zone {}
     /// Random, so that no two windows give new things the same id.
     window_id: str = ""
     /// There is no window; `probe` drives.
@@ -65,6 +73,18 @@ pub struct Desk {
     ws_live: bool = false
     recent: Vec<Recent> = []
     mirror: Option<Mirror> = .None
+    /// How often the daemon gave the project: what is worked out from it stays good while this is the same.
+    loaded: u64 = 0
+    /// What was worked out from `mirror`: see `facts.blood`.
+    facts: ProjectFacts = ProjectFacts {}
+    /// What the canvas shows instead for now. Pictures read `shown()`; what edits reads `mirror`.
+    preview: Preview = Preview {}
+    /// The control that knows of the pointer or the keyboard on it: see `while_pointed`.
+    pointed_at: ui.Id = ui.Id.none()
+    /// The last preview's picture, while the change that it showed is being made.
+    kept_picture: Option<KeptPicture> = .None
+    /// The small pictures of the outputs and of the files. See `pictures.blood`.
+    shots: Shots = Shots {}
     /// The daemon's list of commands (`GET /v1/commands`), as it came.
     commands_json: str = ""
     /// The ids of those that can run now.
@@ -75,22 +95,38 @@ pub struct Desk {
     /// the player. The shell copies both here whenever they may have changed.
     selected_timeline_clip: Option<zonda_ui.panels.timeline.SelectedTimelineClip> = .None
     playhead: zonda.time.Ticks = zonda.time.ZERO
+    /// The AI that answers, from the connect panel. The shell keeps it up to date.
+    ai: zonda_ui.panels.connect.AiNow = zonda_ui.panels.connect.AiNow {}
+    /// How far the long list in the left pane is scrolled beyond its own top, and how high the pane is that
+    /// shows it. `.None` before there was a frame.
+    seen: Option<(f32, f32)> = .None
+    places: Places = Places {}
     notice: Option<Notice> = .None
     overlay: Option<Overlay> = .None
     over_canvas: Option<OverCanvas> = .None
     /// A text field that is always there has the keyboard, so letters are no shortcuts now.
     typing: bool = false
-    switcher_open: bool = true
+    /// The AI is changing the project, in one of its chats. Going back to a version waits until it is done.
+    ai_works: bool = false
     /// Dev Mode is on (trace, F12 bookmarks, and live performance HUD).
     dev_mode: bool = false
+}
+
+/// Where something can be let go: the canvas, the ruler of a reel, and the pane that has it. As of the last frame.
+pub struct Places { left: Option<ui.Rect> = .None, canvas: Option<ui.Rect> = .None, ruler: Option<ui.Rect> = .None, timeline: Option<ui.Rect> = .None
+    /// The part of the strip below the canvas that has the pages.
+    pages: Option<ui.Rect> = .None
+    /// How the canvas lies in its place.
+    lies: Option<zonda.canvas_math.CanvasViewportTransform> = .None
+    /// Which part of the film the ruler shows.
+    part: Option<zonda_ui.panels.timeline.Part> = .None
 }
 
 pub fn Desk.new(launch: LaunchConfig, headless: bool) -> Desk fails { zonda.i18n.Error } {
     let i18n = bundled_catalog()?
     let layout = zonda.layout.WorkspaceLayout.new(WINDOW_W)
-    if launch.layout is .Some(mode) { layout.set_mode(mode) }
     layout.selection.selected_deliverable_id = launch.deliverable.clone()
-    Desk { i18n, theme: kit.theme(), layout, launch: launch.clone(), config_dir: launch.config_dir.clone(), headless, composition_id: launch.composition.clone(), page_id: launch.page.clone() }
+    Desk { i18n, theme: kit.theme_of(launch.look ?? .Dark), layout, launch: launch.clone(), config_dir: launch.config_dir.clone(), headless, composition_id: launch.composition.clone(), page_id: launch.page.clone() }
 }
 
 /// The message with this key in the chosen language.
@@ -132,6 +168,11 @@ pub fn first_key<V>(m: Map<str, V>) -> Option<str> {
 /// The deliverable being worked on: the selected one while it exists, else the first.
 pub fn Desk.deliverable_id(d: Desk) -> Option<str> {
     let .Some(m) = d.mirror else { return .None }
+    deliverable_in(m, d)
+}
+
+/// The same in `m`, the open project or that of a preview.
+pub fn deliverable_in(m: Mirror, d: Desk) -> Option<str> {
     if d.layout.selection.selected_deliverable_id is .Some(id) && m.project.deliverables.contains(id) { return .Some(id.clone()) }
     first_key(m.project.deliverables)
 }
@@ -156,15 +197,22 @@ pub fn Desk.active_composition_id(d: Desk) -> Option<str> {
 /// Whether this composition runs in time. One that doesn't exist counts as still.
 pub fn Desk.is_timed(d: Desk, composition_id: str) -> bool {
     let .Some(m) = d.mirror else { return false }
-    m.project.compositions.get_view(composition_id) is .Some(c) && c.body is .Timed { .. }
+    is_film(m, composition_id)
 }
 
+fn is_film(m: Mirror, composition_id: str) -> bool { m.project.compositions.get_view(composition_id) is .Some(c) && c.body is .Timed { .. } }
+
 /// What a panel wants done.
+@derive(Eq, Show)
 pub enum Ask {
     /// One request to the daemon: GET without a body, else POST. `.Answer` or `.Refused` comes back
     /// under `tag`. With a `project_dir` it is refused once another project is open, so an answer
     /// or an edit never lands in the wrong one. Set `edits: true` only for mutating calls.
     Call { tag: str, route: str, body: Option<str>, project_dir: Option<str>, edits: bool = false }
+    /// Hangs up on the panel's own `Call` with this tag. No answer to it comes any more.
+    CancelCall { tag: str }
+    /// From the connect panel to the chat, and from anybody else to the connect panel.
+    Ai(zonda_ui.panels.connect.Wish)
     /// A transaction on the open project, as JSON for `POST /v1/projects/tx`. After it the mirror is
     /// up to date before `.Answer` comes.
     Edit { tag: str, transaction: str }
@@ -189,24 +237,36 @@ pub enum Ask {
     CoverCanvas(OverCanvas)
     /// Closes this if it is what lies over the canvas, and nothing else.
     UncoverCanvas(OverCanvas)
-    /// Shows the canvas before and after this chat turn.
-    CompareTurn { thread_id: str, turn_id: str, link: zonda.chats.TurnSnapshotLink }
+    /// Shows on the canvas what `change` would make of the project, which stays as it is. The last one
+    /// wins. It ends with `EndPreview`, an edit, another project or selection, play, a lost daemon, or when
+    /// the place in the window that it was asked from is there no more.
+    Preview { label: str, change: zonda.client.PreviewChange }
+    EndPreview
+    /// A control heard that it is pointed at, whether there is something to show or not. See `Out.point`.
+    Pointed
+    /// Shows the canvas before and after this chat turn. `says` is what is compared, in words.
+    CompareTurn { thread_id: str, turn_id: str, link: zonda.chats.TurnSnapshotLink, says: str = "" }
     /// Pauses and puts the playhead here, in ticks. `settled` is false while it is still being pulled.
     Seek { ticks: i64, settled: bool }
     /// The player shows this time, in ticks. `settled` is false while the playhead is still being pulled.
     PlayheadAt { ticks: i64, settled: bool }
+    /// Opens the command bar with only this in it.
+    OpenBar(zonda_ui.panels.palette.Scope)
     /// Closes whatever lies over the window or the canvas.
     Close
     /// A text field of the panel got the keyboard, or lost it.
     Typing(bool)
     ShowTab(zonda.layout.ChatPaneTab)
+    /// Brings this panel up, wherever it is, and opens the left pane when it is there.
     ShowSection(zonda.layout.ResourceSection)
     SelectDeliverable(Option<str>)
     SelectComposition { id: Option<str>, page_id: Option<str> }
     SelectLayer(Option<str>)
+    /// Nothing is picked any more: no layer, and no clip.
+    LetGo
     SelectTimelineClip { track_id: str, clip_id: str }
-    SetMode(zonda.layout.WorkspaceMode)
     SetLocale(str)
+    SetLook(kit.Look)
     /// Shows a message above the chat pane. An empty one removes it.
     Say(str)
     /// Says that an edit was refused because `project_dir` is no longer open, and whether its text
@@ -220,7 +280,7 @@ pub enum Ask {
     CopyTracePath
 }
 
-/// What a panel hears. `Answer`, `Refused`, `Picked`, `Clipboard` and `RevealResult` go only to the panel that asked.
+/// What a panel hears. `Answer`, `Refused`, `PreviewRefused`, `Picked`, `Clipboard` and `RevealResult` go only to the panel that asked.
 pub enum Event {
     /// Another project is open, or none. Forget everything about the last one.
     ProjectChanged
@@ -231,6 +291,8 @@ pub enum Event {
     Connected
     /// `ok` holds the reply's body, `err` what went wrong in words.
     Answer { tag: str, result: Result<str, str> }
+    /// There is nothing to see for this `Ask.Preview`: the daemon would refuse the change, or it can't be drawn.
+    PreviewRefused { label: str, reason: str }
     /// The project that this was asked for is no longer the open one. The daemon never got it.
     Refused { tag: str, project_dir: str }
     Picked { tag: str, paths: Vec<str> }
@@ -244,13 +306,15 @@ pub enum Event {
     /// The active deliverable, composition, or page selection changed, or what lies over the canvas.
     SelectionChanged
     /// For the compare panel only: the canvas is given to this chat turn.
-    CompareTurn { thread_id: str, turn_id: str, link: zonda.chats.TurnSnapshotLink }
+    CompareTurn { thread_id: str, turn_id: str, link: zonda.chats.TurnSnapshotLink, says: str = "" }
     /// For the compare panel only, from `Ask.PlayheadAt`.
     PlayheadAt { ticks: i64, settled: bool }
     /// UTF-8 text read from the native system clipboard in response to `Ask.ReadClipboard`.
     Clipboard { tag: str, text: str }
     /// Result of `Ask.RevealExportPath`: `Ok(display_rel_path)` or `Err(reason)`.
     RevealResult { project_dir: str, path: str, result: Result<str, str> }
+    /// See `Ask.Ai`.
+    Ai(zonda_ui.panels.connect.Wish)
 }
 
 /// Where a panel leaves what it asks. The frame reads it as soon as the panel returns.

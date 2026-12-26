@@ -98,6 +98,8 @@ pub struct State {
 /// Something done to the text in the editor.
 pub enum EditorAct {
     Insert(str)
+    /// An input method shows what it is making. Empty: it is done, or gave up.
+    Compose { text: str, caret: u64 }
     Backspace { word: bool }
     Delete { word: bool }
     MoveHorizontal { dir: HorizontalMove, mode: SelectMode }
@@ -111,12 +113,13 @@ pub enum EditorAct {
     Focus(bool)
     SetSelection { anchor: u64, caret: u64 }
     SelectAll
-    CollapseSelection
     Copy
     Cut
     Paste
     Undo
     Redo
+    /// Ctrl+S.
+    Finish
 }
 
 pub enum Msg {
@@ -527,31 +530,38 @@ priv fn trigger_generate_voiceover(mut s: State, desk: zonda_ui.Desk, mut out: z
 }
 
 priv fn edit(mut s: State, act: EditorAct, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
-    let changed = match act {
-        .Insert(chunk) => s.buf.replace_selected_text(chunk)
-        .Backspace { word } => s.buf.backspace(word)
-        .Delete { word } => s.buf.delete_forward(word)
-        .Undo => s.buf.undo()
-        .Redo => s.buf.redo()
+    if act is .Paste { ask_for_paste(mut s, desk, mut out); return }
+    if s.buf.act(act, TAG_COPY_EDITOR, mut out) { apply_buf_to_editor(mut s) }
+}
+
+/// Does it to the text, and says whether that changed it. What needs more than the text, such as pasting,
+/// is the caller's.
+pub fn MultiLineEdit.act(mut b: MultiLineEdit, act: EditorAct, copy_tag: str, mut out: zonda_ui.Out) -> bool {
+    // Whatever else is done ends the composing. What came of it is inserted.
+    b.composing = ""
+    match act {
+        .Compose { text, caret } => { b.composing = text.clone(); b.composing_caret = caret; b.follow_caret = true; false }
+        .Insert(chunk) => b.replace_selected_text(chunk)
+        .Backspace { word } => b.backspace(word)
+        .Delete { word } => b.delete_forward(word)
+        .Undo => b.undo()
+        .Redo => b.redo()
         .Copy | .Cut => {
-            let sel = s.buf.selected_text()
-            if !sel.is_empty() { out.ask(.WriteClipboard { tag: TAG_COPY_EDITOR, text: move sel }) }
-            act is .Cut && s.buf.has_selection() && s.buf.replace_selected_text("")
+            let sel = b.selected_text()
+            if !sel.is_empty() { out.ask(.WriteClipboard { tag: copy_tag.clone(), text: move sel }) }
+            act is .Cut && b.has_selection() && b.replace_selected_text("")
         }
-        .Paste => { ask_for_paste(mut s, desk, mut out); false }
-        .MoveHorizontal { dir, mode } => { s.buf.move_horizontal(dir, mode); false }
-        .MoveParagraph { down, mode } => { s.buf.move_paragraph(down, mode); false }
-        .Place { at, column, mode } => { s.buf.place(at, column, mode); false }
-        .Press { at, clicks, shift } => { s.buf.press(at, clicks, shift); false }
-        .Drag(at) => { s.buf.drag(at); false }
-        .Release => { s.buf.release(); false }
-        .Scroll(y) => { s.buf.scroll_to(y); false }
-        .SetSelection { anchor, caret } => { s.buf.set_text_selection(anchor, caret); false }
-        .SelectAll => { s.buf.select_all(); false }
-        .CollapseSelection => { let _ = s.buf.collapse_selection(); false }
-        .Focus(_) => false
+        .MoveHorizontal { dir, mode } => { b.move_horizontal(dir, mode); false }
+        .MoveParagraph { down, mode } => { b.move_paragraph(down, mode); false }
+        .Place { at, column, mode } => { b.place(at, column, mode); false }
+        .Press { at, clicks, shift } => { b.press(at, clicks, shift); false }
+        .Drag(at) => { b.drag(at); false }
+        .Release => { b.release(); false }
+        .Scroll(y) => { b.scroll_to(y); false }
+        .SetSelection { anchor, caret } => { b.set_text_selection(anchor, caret); false }
+        .SelectAll => { b.select_all(); false }
+        .Focus(_) | .Paste | .Finish => false
     }
-    if changed { apply_buf_to_editor(mut s) }
 }
 
 priv fn ask_for_paste(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
@@ -573,8 +583,8 @@ priv fn ask_for_paste(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) 
 pub fn State.look_after_editor(mut s: State, desk: zonda_ui.Desk, sh: ui.Window) -> bool needs { ui.WindowHost } {
     if desk.layout.selection.active_chat_tab != .CopyDoc || s.editor.is_preview_open() { s.editor_focused = false }
     if !s.buf.is_unmeasured() { return false }
-    if !(sh.measure_text("x", kit.TYPE_BODY_PT, ui.FACE_REGULAR, "") > 0.0) { return false }
-    s.buf.learn_widths(mut s.widths, MAX_MEASURED_AT_ONCE, |part| sh.measure_text(part, kit.TYPE_BODY_PT, ui.FACE_REGULAR, ""))
+    if !(sh.measure_text("x", kit.TYPE_BODY_PT, kit.FACE_TEXT, "") > 0.0) { return false }
+    s.buf.learn_widths(mut s.widths, MAX_MEASURED_AT_ONCE, |part| sh.measure_text(part, kit.TYPE_BODY_PT, kit.FACE_TEXT, ""))
 }
 
 pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut _cmds: ui.Cmds<zonda_ui.Msg>) {
@@ -603,7 +613,7 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
             }
         }
         .Editor { act, seen } => {
-            if act is .Focus(on) { s.editor_focused = on; return }
+            if act is .Focus(on) { s.editor_focused = on; s.buf.composing = ""; out.ask(.Typing(on)); return }
             if s.editor.active_copy_doc_id() is .None { return }
             if seen is .Some(y) { s.buf.scroll = y }
             edit(mut s, act, desk, mut out)

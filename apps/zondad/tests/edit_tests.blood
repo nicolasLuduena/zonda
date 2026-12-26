@@ -255,6 +255,49 @@ test "a snapshot is kept, listed, and restored natively in Blood" {
     }
 }
 
+/// Goes back to snapshot `id`.
+fn goes_to(mut d: Desk, folder: str, id: str) -> bool needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio,
+    media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, std.Unsafe
+} fails { EditError } {
+    d.told("/v1/projects/snapshots/restore", "{\"project_dir\":${quoted(folder)},\"snapshot_id\":${quoted(id)}}")?.0.status == 200
+}
+
+test "going back keeps what was there, so it can be had again after the daemon ended" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi,
+        render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles,
+        frames.FramesFfi, std.Unsafe
+    } {
+        let td = std.test.TempDir.with_prefix("zondad_edit_back_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = timed_project(td.path(), "back")?
+        let d = desk_for(folder)?
+        let _ = d.told("/v1/projects/snapshots/create", "{\"project_dir\":${quoted(folder)},\"label\":\"first\"}")?
+        let first = zonda.snapshots.list_snapshots(folder)?[0].snapshot_id.clone()
+        // Nothing would be lost yet.
+        assert goes_to(mut d, folder, first)?
+        assert zonda.snapshots.list_snapshots(folder)?.len() == 1
+
+        let _ = d.told("/v1/projects/tx", "{\"project_dir\":${quoted(folder)},\"transaction\":${SPLIT}}")?
+        assert goes_to(mut d, folder, first)?
+        let kept = zonda.snapshots.list_snapshots(folder)?
+        assert kept.len() == 2 && kept[0].label == "Before going back to first" && kept[0].by == .Zonda && kept[1].by == .Person
+        // The present state is the first version, and the later one is kept: nothing new to keep, either way.
+        assert goes_to(mut d, folder, first)?
+        assert goes_to(mut d, folder, kept[0].snapshot_id)?
+        assert zonda.snapshots.list_snapshots(folder)?.len() == 2
+
+        // Another daemon, without the undo history of this one.
+        let other = desk_for(folder)?
+        assert goes_to(mut other, folder, first)?
+        assert goes_to(mut other, folder, kept[0].snapshot_id)?
+        let (after, _) = other.told("/v1/projects/snapshot", "{\"project_dir\":${quoted(folder)}}")?
+        assert after.body.contains("\"clip-b\"") && zonda.snapshots.list_snapshots(folder)?.len() == 2
+    }
+}
+
 /// The words of transcript `tr` as the session has them, or `""`.
 fn heard(mut d: Desk) -> str needs {
     std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio,

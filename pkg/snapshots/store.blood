@@ -62,6 +62,13 @@ priv const UPGRADE_TABLES_SQL: str = "CREATE TABLE IF NOT EXISTS snapshot_copy_d
                     PRIMARY KEY (snapshot_id, transcript_id)
                 ) STRICT;";
 
+/// Who made each snapshot. A table of its own, so that a Zonda from before it still reads and writes the
+/// same history, and deletes from it along with the snapshot.
+priv const AUTHORS_SQL: str = "CREATE TABLE IF NOT EXISTS snapshot_authors (
+                    snapshot_id TEXT PRIMARY KEY NOT NULL REFERENCES snapshots(snapshot_id) ON DELETE CASCADE,
+                    made_by TEXT NOT NULL
+                ) STRICT;"
+
 /// Compresses `raw` bytes using RFC 1952 gzip at level 9 (matching `flate2::Compression::best()`).
 pub fn compress_gzip(raw: [u8]) -> Vec<u8> {
     std.compress.gzip.compress_level(raw, 9u8)
@@ -511,6 +518,7 @@ priv fn try_open_or_init_once(db_path: str) -> bsqlite.Database needs { std.sys.
         }
     }
 
+    db_exec(mut db, AUTHORS_SQL)?
     db_exec(mut db, "COMMIT")?
     move db
 }
@@ -643,6 +651,7 @@ priv fn parse_metadata_row(rs: bsqlite.RowSet, row: u64) -> SnapshotMetadata fai
     }
 
     SnapshotMetadata {
+        by: SnapshotBy.guess(kind, label),
         snapshot_id,
         label,
         kind,
@@ -652,6 +661,23 @@ priv fn parse_metadata_row(rs: bsqlite.RowSet, row: u64) -> SnapshotMetadata fai
         compressed_bytes,
         payload_sha256,
     }
+}
+
+/// Who made the snapshots, or only `one` of them, as far as it was written down.
+priv fn read_authors(mut db: bsqlite.Database, one: Option<str>) -> Map<str, SnapshotBy> needs { std.sys.Fs } fails { SnapshotError } {
+    let authors: Map<str, SnapshotBy> = Map.new()
+    if !table_exists(mut db, "snapshot_authors")? { return authors }
+    let rs = match one {
+        .Some(id) => {
+            let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(id)]
+            db_query_params(mut db, "SELECT snapshot_id, made_by FROM snapshot_authors WHERE snapshot_id = ?1", p.view_of())?
+        }
+        .None => db_query(mut db, "SELECT snapshot_id, made_by FROM snapshot_authors")?
+    }
+    for r in 0..rs.len() {
+        if SnapshotBy.parse(cell_str(rs, r, 1)?) is .Some(by) { authors.insert(cell_str(rs, r, 0)?, by) }
+    }
+    authors
 }
 
 priv struct EncodedEntry {
@@ -675,6 +701,7 @@ priv fn insert_snapshot_tx(
     encoded_docs: Vec<EncodedEntry>,
     encoded_transcripts: Vec<EncodedEntry>,
     max_snapshots: u64,
+    by: SnapshotBy,
 ) -> str needs { std.sys.Fs } fails { SnapshotError } {
     errdefer rollback_if_open(mut db)
 
@@ -726,6 +753,9 @@ priv fn insert_snapshot_tx(
         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         snap_params.view_of(),
     )?
+
+    let author: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(snapshot_id), bsqlite.OwnedVal.text(by.as_str())]
+    let _ = db_exec_params(mut db, "INSERT INTO snapshot_authors (snapshot_id, made_by) VALUES (?1, ?2)", author.view_of())?
 
     for d in encoded_docs {
         let p: Vec<bsqlite.OwnedVal> = [
@@ -939,6 +969,8 @@ pub fn create_snapshot_with_options(
     let uncompressed_i64 = uncompressed_len.to_i64()
     let compressed_i64 = compressed_len.to_i64()
 
+    let by = options.by ?? SnapshotBy.guess(kind, label)
+
     // Retry the full open_or_init + insert transaction on SQLITE_BUSY up to busy_timeout_ms (M1),
     // and trigger rollback-journal recovery after closing on any non-busy write failure (M2).
     let wait = LockWait { left_ms: options.busy_timeout_ms }
@@ -958,6 +990,7 @@ pub fn create_snapshot_with_options(
             encoded_docs,
             encoded_transcripts,
             options.max_snapshots,
+            by,
         )
         bsqlite.Database.close(move db)
         match tx_res {
@@ -986,6 +1019,7 @@ pub fn create_snapshot_with_options(
         uncompressed_bytes: uncompressed_len,
         compressed_bytes: compressed_len,
         payload_sha256,
+        by,
     }
 }
 
@@ -1060,8 +1094,11 @@ pub fn list_snapshots_with_timeout(
     )?
 
     let results: Vec<SnapshotMetadata> = Vec.with_capacity(rs.len())
+    let authors = read_authors(mut db, .None)?
     for r in 0..rs.len() {
-        results.push(parse_metadata_row(rs, r)?)
+        let one = parse_metadata_row(rs, r)?
+        if authors.get_cloned(one.snapshot_id) is .Some(by) { one.by = by }
+        results.push(one)
     }
     results
 }
@@ -1107,7 +1144,9 @@ pub fn get_snapshot_with_timeout(
     if rs.len() == 0 {
         fail SnapshotError.SnapshotNotFound { snapshot_id: snapshot_id.clone() }
     }
-    parse_metadata_row(rs, 0)?
+    let meta = parse_metadata_row(rs, 0)?
+    if read_authors(mut db, .Some(snapshot_id.clone()))?.get_cloned(snapshot_id) is .Some(by) { meta.by = by }
+    meta
 }
 
 priv struct DocRowHeader {
@@ -1588,6 +1627,7 @@ pub fn load_snapshot_with_options(
     }
 
     let meta = parse_metadata_row(header_rs, 0)?
+    if read_authors(mut db, .Some(snapshot_id.clone()))?.get_cloned(snapshot_id) is .Some(by) { meta.by = by }
     let compression = cell_str(header_rs, 0, 8)?
     let blob_len_i64 = cell_i64(header_rs, 0, 9)?
 

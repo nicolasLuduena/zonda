@@ -307,17 +307,6 @@ test "strips: filmstrip_tiles_crop_the_frame_instead_of_stretching_it" {
     }
 }
 
-test "strips: render_waveform_rgba_produces_expected_dimensions_and_non_empty_bars" {
-    let peaks: Vec<f32> = [0.2f32, 0.8f32, 0.5f32, 1.0f32]
-    let rgba = render_waveform_rgba(peaks.view_of(), 64u32, 20u32, [16u8, 185u8, 129u8], [100u8, 100u8, 110u8])
-    assert rgba.len() == 64u64 * 20u64 * 4u64
-    let non_zero_alpha = 0u64
-    for i in 0..(64u64 * 20u64) {
-        if rgba[i * 4u64 + 3u64] > 0u8 { non_zero_alpha += 1u64 }
-    }
-    assert non_zero_alpha > 64u64
-}
-
 // --- Acceptance filmstrip orientation test ---
 
 test "strips: filmstrip_tiles_show_clips_in_display_orientation" {
@@ -609,24 +598,25 @@ test "strips: background_cache_worker_reuses_content_keys_across_edits_and_uses_
             defer std.tasks.Task.join_ok(move task)
             defer std.sync.Channel.close(jobs)
 
-            assert sync_missing_jobs(mut worker, jobs, results, mut resident_keys, canonical, project) == 3u64
-            assert cache_worker_stats(worker).completed_jobs == 3u64
+            // The video and the overlay. The sound has its own thread: see `wave_tests.blood`.
+            assert sync_missing_jobs(mut worker, jobs, results, mut resident_keys, canonical, project) == 2u64
+            assert cache_worker_stats(worker).completed_jobs == 2u64
             assert cache_worker_stats(worker).failed_jobs == 0u64
 
             // Unrelated edit reuses every resident content key with zero work.
             project.title = "Campaign Studio v2"
             assert sync_missing_jobs(mut worker, jobs, results, mut resident_keys, canonical, project) == 0u64
-            assert cache_worker_stats(worker).completed_jobs == 3u64
+            assert cache_worker_stats(worker).completed_jobs == 2u64
 
             // Trimming overlay clip (still image) is range-independent.
             set_clip_duration(mut project, 1u64, 0u64, zonda.time.Ticks.from_millis(500i64)?)
             assert sync_missing_jobs(mut worker, jobs, results, mut resident_keys, canonical, project) == 0u64
-            assert cache_worker_stats(worker).completed_jobs == 3u64
+            assert cache_worker_stats(worker).completed_jobs == 2u64
 
             // Trimming only the video clip submits exactly one new job.
             set_clip_duration(mut project, 0u64, 0u64, zonda.time.Ticks.from_millis(600i64)?)
             assert sync_missing_jobs(mut worker, jobs, results, mut resident_keys, canonical, project) == 1u64
-            assert cache_worker_stats(worker).completed_jobs == 4u64
+            assert cache_worker_stats(worker).completed_jobs == 3u64
             worker.stop()
         }
     }
@@ -913,6 +903,35 @@ priv fn make_hour_stage() -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg>
     stage
 }
 
+test "the name of the picked clip is found without building the whole timeline" {
+    provide { std.sys.Clock.Live } {
+        let s = make_hour_stage()?
+        let .Some(m) = s.app.desk.mirror else { assert false; return }
+        let .Some(comp_id) = s.app.desk.active_composition_id() else { assert false; return }
+        s.app.desk.selected_timeline_clip = .Some(SelectedTimelineClip { track_id: "track-v-0", clip_id: "clip-v-0-0", is_audio: false })
+        let whole: u64 = 0
+        let t0 = std.sys.Clock.now()
+        for _i in 0u64..50 { if build_timeline_snapshot(m.project, comp_id) is .Some(all) { whole += all.lanes.len() } }
+        let t1 = std.sys.Clock.now()
+        for _i in 0u64..50 { if zonda_ui.panels.palette.pick_name(s.app.desk) is .Some(_) { whole += 1 } }
+        let t2 = std.sys.Clock.now()
+        assert whole > 50 && zonda_ui.panels.palette.pick_name(s.app.desk) != .Some(s.app.desk.say("palette-picked-clip"))
+        assert (t2 - t1) * 3 < t1 - t0
+    }
+}
+
+/// `ui` draws the window before each turn of a wheel, only to ask one node about it.
+test "a wheel over the lanes draws little more than what it asks" {
+    let s = make_hour_stage()?
+    assert s.scene.slab.v.decl.len() > 1000
+    let at = s.get("timeline-tracks-container")?.rect
+    // It scrolls the lanes, so nothing is drawn anew after the question.
+    s.scene.input(mut s.app, ui.Input.Wheel { x: (at[0] + at[2] * 0.5).to_f32(), y: (at[1] + at[3] * 0.5).to_f32(), dy: 20.0 })
+    let drawn = s.scene.draft.decl.len()
+    assert drawn > 0
+    assert drawn < 30
+}
+
 test "strips: benchmark 1-hour project scroll refresh under 8 ms" {
     provide {
         ui.WindowHost, ui.LinuxDesktop, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemStdio
@@ -953,6 +972,19 @@ test "strips: benchmark 1-hour project scroll refresh under 8 ms" {
             )
             s.app.panels.timeline.strip_images.insert(owned_key, image_id)
         }
+        // And the whole sound is known, loud and soft by turns, so that every bar is drawn.
+        s.app.desk.headless = false
+        let wave_jobs = std.sync.Channel.new<WaveJob>(0)
+        defer std.sync.Channel.release(move wave_jobs)
+        let wave_news = std.sync.Channel.new<WaveNews>(0)
+        defer std.sync.Channel.release(move wave_news)
+        let _ = s.app.panels.timeline.pump_waves(s.app.desk, wave_jobs, wave_news)
+        let heard: Vec<u8> = []
+        for i in 0u64..180_000 { heard.push((i / 37 * 91 % 256).to_u8()) }
+        let of = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let _ = wave_news.try_send(.Whole { round: 1, of: of.clone(), length: s.app.panels.timeline.waves.sounds[0].length, from: 0, values: move heard, done: true })
+        let _ = s.app.panels.timeline.pump_waves(s.app.desk, wave_jobs, wave_news)
+        assert !s.app.panels.timeline.waves.is_waiting()
         s.scene.invalidate()
 
         assert s.tree().find("timeline-tracks-container") is .Some(_)
@@ -979,6 +1011,7 @@ test "strips: benchmark 1-hour project scroll refresh under 8 ms" {
             s.scene.input(mut s.app, ui.Input.Wheel { x: px, y: py, dy: 20.0 })
             let _ = s.scene.step(s.app, mut fake, ui.OutlineText {})
             let _ = s.app.panels.timeline.pump_strip_cache(mut win, s.app.desk, jobs, results)
+            let _ = s.app.panels.timeline.pump_waves(s.app.desk, wave_jobs, wave_news)
             let dt = std.sys.Clock.now() - t0
             total_ns += dt
             if dt > max_ns { max_ns = dt }
@@ -1016,7 +1049,7 @@ test "strips: Shell.pump builds cached strips, uploads GPU images, and renders m
             stage.app.panels.timeline.release_strip_images(mut sh)
             sh.close()
         }
-        let orders = std.sync.Channel.new<zonda_ui.Request>(16)
+        let orders = std.sync.Channel.new<zonda_ui.Request>(0)
         defer std.sync.Channel.release(move orders)
         let news = std.sync.Channel.new<zonda_ui.News>(16)
         defer std.sync.Channel.release(move news)
@@ -1051,35 +1084,29 @@ test "strips: Shell.pump builds cached strips, uploads GPU images, and renders m
             assert changed
             while orders.try_recv() is .Ok(_) {}
             let deadline = std.sys.Clock.now().saturating_add(5_000_000_000u64)
-            while stage.app.panels.timeline.strip_images.len() < 3u64 && std.sys.Clock.now() < deadline {
+            while stage.app.panels.timeline.strip_images.len() < 2u64 && std.sys.Clock.now() < deadline {
                 std.sys.Clock.sleep(std.time.millis(2))
                 let _ = stage.app.pump_with_timeline_cache(orders, news, jobs, results, mut sh)
                 while orders.try_recv() is .Ok(_) {}
             }
-            assert stage.app.panels.timeline.strip_pixels.len() == 3u64
-            assert stage.app.panels.timeline.strip_images.len() == 3u64
+            assert stage.app.panels.timeline.strip_pixels.len() == 2u64
+            assert stage.app.panels.timeline.strip_images.len() == 2u64
 
             let thumbs = std.path.join(canonical, ".zonda/cache/thumbnails")
-            let waveforms = std.path.join(canonical, ".zonda/cache/waveforms")
             let thumb_files: u64 = 0u64
             for name in std.sys.Fs.list(thumbs)? {
                 if name.name.ends_with(".png") { thumb_files += 1u64 }
             }
-            let wave_files: u64 = 0u64
-            for name in std.sys.Fs.list(waveforms)? {
-                if name.name.ends_with(".json") { wave_files += 1u64 }
-            }
             assert thumb_files == 2u64
-            assert wave_files == 1u64
 
             stage.scene.invalidate()
             stage.pass(0.02)
             let tree = stage.tree()
-            for key in ["timeline-clip-media-clip-v1", "timeline-clip-media-clip-ov1", "timeline-clip-media-clip-a1"] {
+            for key in ["timeline-clip-media-clip-v1", "timeline-clip-media-clip-ov1"] {
                 assert tree.find(key) is .Some(_)
             }
-            assert std.f64.abs(stage.get("timeline-clip-media-clip-v1")?.opacity - 0.62f64) < 0.01f64
-            assert std.f64.abs(stage.get("timeline-clip-media-clip-a1")?.opacity - 0.92f64) < 0.01f64
+            // Pictures are seen as they are: the name on them has a ground of its own.
+            assert std.f64.abs(stage.get("timeline-clip-media-clip-v1")?.opacity - 1.0f64) < 0.01f64
             stage.app.panels.timeline.stop_strip_cache_worker()
         }
     }
@@ -1122,5 +1149,69 @@ test "strips: stop_strip_jobs drains pending backlog so worker exits without dec
             completed += 1u64
         }
         assert completed < 10u64
+    }
+}
+
+priv fn put_words(mut b: Vec<u8>, words: str) { for i in 0..words.len() { b.push(words.byte(i)) } }
+
+/// The lowest byte first, as a WAV file has it.
+priv fn put_number(mut b: Vec<u8>, v: u64, size: u64) { for i in 0..size { b.push((v >> (8 * i) & 255).to_u8()) } }
+
+/// A sound of `secs` seconds, 8000 samples a second: silent but for a loud part from `from` to `to`.
+fn save_sound(path: str, secs: u64, from: u64, to: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n = secs * 8000
+    let b: Vec<u8> = Vec.with_capacity(n + 44)
+    put_words(mut b, "RIFF"); put_number(mut b, n + 36, 4)
+    put_words(mut b, "WAVEfmt "); for (v, size) in [(16u64, 4u64), (1, 2), (1, 2), (8000, 4), (8000, 4), (1, 2), (8, 2)] { put_number(mut b, v, size) }
+    put_words(mut b, "data"); put_number(mut b, n, 4)
+    for i in 0..n { b.push(if i >= from * 8000 && i < to * 8000 { if i / 10 % 2 == 0 { 28u8 } else { 228u8 } } else { 128u8 }) }
+    std.sys.Fs.write(path, b)?
+}
+
+test "strips: a sound of more than ten minutes has a waveform" {
+    provide { mix.MixFfi, std.sys.SystemFs, std.sys.Env.Snapshot } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda_long_sound")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.Fs.make_dir_all(std.path.join(tmp.path(), "assets"))?
+        let dir = zonda.doc.canonicalize_existing(tmp.path())?
+        // Loud in the last of eleven minutes.
+        save_sound("$dir/assets/long.wav", 660, 600, 660)?
+        let bytes = std.sys.Fs.read("$dir/assets/long.wav")?
+        let length = zonda.time.Ticks.from_seconds(660)?
+        let project = zonda.doc.Project.new("Long", "2026-12-16T00:00:00Z")?
+        project.media.insert("m", zonda.doc.SmartMedia { id: "m", kind: .Audio, storage: .CopiedAsset, asset_path: "assets/long.wav", sha256: zonda.doc.sha256_bytes(bytes.view_of()), size_bytes: bytes.len(), width: 0, height: 0, duration: .Some(length) })
+        let wave = load_or_generate_waveform_peaks(dir, project, "m", zonda.time.ZERO, length, 22)?
+        assert wave.peaks.len() == 22
+        for i in 0u64..19 { assert wave.peaks[i] < 0.05f32 }
+        assert wave.peaks[20] > 0.6f32 && wave.peaks[21] > 0.6f32
+    }
+}
+
+test "strips: a sound that is read in parts looks the same as one that is read at once" {
+    provide { mix.MixFfi, std.sys.SystemFs, std.sys.Env.Snapshot } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda_sound_parts")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "short.wav")
+        save_sound(path, 9, 2, 5)?
+        let length = zonda.time.Ticks.from_seconds(9)?
+        for bins in [7u64, 28, 48] {
+            let whole = peaks_of_source(path, zonda.time.ZERO, length, bins, WAVEFORM_PART_FRAMES, mut Heard {}) { false }?
+            let parts = peaks_of_source(path, zonda.time.ZERO, length, bins, 70_001, mut Heard {}) { false }?
+            for i in 0..bins { assert std.f32.abs(whole[i] - parts[i]) <= 0.02f32 }
+        }
+        // Nobody waits for it any more.
+        assert (try peaks_of_source(path, zonda.time.ZERO, length, 28, 70_001, mut Heard {}) { true }) is .Err(.Stopped)
+        // Stopped after each part and called again, it goes on where it was, and no part is read twice.
+        let whole = peaks_of_source(path, zonda.time.ZERO, length, 28, 70_001, mut Heard {}) { false }?
+        let heard = Heard {}
+        let (calls, parts) = (0u64, 0u64)
+        loop {
+            calls += 1
+            let first = true
+            let got = try peaks_of_source(path, zonda.time.ZERO, length, 28, 70_001, mut heard) { if first { first = false; parts += 1; false } else { true } }
+            if move got is .Ok(peaks) { assert peaks == whole; break }
+            if calls > 20 { break }
+        }
+        assert calls == 7 && parts == 7
     }
 }

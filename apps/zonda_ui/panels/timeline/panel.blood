@@ -20,6 +20,13 @@ pub struct State {
     pub pending_select_clip: Option<(str, str)> = .None
     pub active_composition_id: Option<str> = .None
     pub clip_drag: Option<ClipDragPreview> = .None
+    /// The playhead is being pulled along the ruler.
+    pub scrubbing: bool = false
+    /// The part of the film that is seen: see `scale.blood`. No span: all of it.
+    pub zoom_from: i64 = 0
+    pub zoom_span: i64 = 0
+    /// Where the playhead was when the seen part was last made to fit it.
+    pub playhead_seen: Option<zonda.time.Ticks> = .None
     /// Something can generate a video. The shell says so, as `ShellState::has_configured_video_gen_trigger()`.
     pub video_gen_trigger_enabled: bool = false
     pub last_error: Option<str> = .None
@@ -43,6 +50,10 @@ pub struct State {
     pub strip_worker_enabled: bool = false
     /// Last synchronized `(project_dir, composition_id, revision)` stamp.
     pub strip_sync_stamp: str = ""
+    /// The project whose clips the worker is asked for.
+    strip_project: str = ""
+    /// How loud the sounds are: see `wave.blood`.
+    pub waves: Waves = Waves {}
 }
 
 /// Enables background strip cache planning and channel submission for this panel.
@@ -94,6 +105,18 @@ pub fn State.sync_timeline_media_cache(mut s: State, move plan: CompositionCache
         s.strip_in_flight.insert(job.key.clone())
         s.strip_submit_queue.push(move job)
     }
+}
+
+/// Once another project is open, or none, nothing more is read for the last one.
+priv fn State.tell_worker_of_project(mut s: State, now: str, jobs_tx: std.sync.Channel<TimelineCacheJob>) {
+    if now == s.strip_project { return }
+    let was = std.mem.replace(mut s.strip_project, now.clone())
+    if was == "" { return }
+    s.strip_submit_queue.clear()
+    // What is dropped can be asked for again, should the same project come back.
+    s.strip_in_flight = Set.new()
+    s.strip_sync_stamp = ""
+    let _ = jobs_tx.try_send(opened_job(now))
 }
 
 priv fn State.submit_pending_strip_jobs(mut s: State, jobs_tx: std.sync.Channel<TimelineCacheJob>) {
@@ -232,6 +255,7 @@ pub fn State.pump_strip_cache(
     results_rx: std.sync.Channel<TimelineCacheResult>,
 ) -> bool needs { ui.WindowHost, std.sys.Clock } {
     s.enable_strip_cache_worker()
+    s.tell_worker_of_project(desk.project_dir() ?? "", jobs_tx)
     s.refresh_timeline_media_cache_plan(desk)
     s.submit_pending_strip_jobs(jobs_tx)
     if desk.headless && TimelineCacheWorker.pending_count(s.strip_worker) > 0u64 {
@@ -255,6 +279,7 @@ pub fn State.has_pending_strip_cache(s: State) -> bool {
     TimelineCacheWorker.pending_count(s.strip_worker) > 0u64
         || !s.strip_submit_queue.is_empty()
         || !s.strip_upload_pending.is_empty()
+        || s.waves.is_waiting()
 }
 
 /// Releases every uploaded strip GPU texture and clears the in-memory pixel cache.
@@ -287,15 +312,29 @@ impl std.Show for State {
 pub enum Msg {
     SelectClip { track_id: str, clip_id: str, is_audio: bool }
     SelectClipFromTree { track_id: str, clip_id: str }
-    Scrub { fraction: f32, settle: bool }
+    /// The playhead is pulled along the ruler: `kind` says where in the drag this is.
+    Scrub { fraction: f32, kind: ui.DragKind }
     Split
     TrimIn
     TrimOut
     Move(i64)
     RippleDelete
     OpenVideoGen
-    ClipDrag { track_id: str, clip_id: str, is_audio: bool, event: ui.DragEvent, rail_w: f32 }
-    CancelClipDrag
+    ClipDrag { track_id: str, clip_id: str, is_audio: bool, event: ui.DragEvent, rail_w: f32, ends: [bool; 2] }
+    /// Closer above 1, further away below it, around `place` on the rail, else around the playhead.
+    Zoom { factor: f64, place: Option<f64> }
+    /// All of the film.
+    Fit
+    /// Moves along by so much of what is seen.
+    MovePart(f64)
+    /// Shows what lies around this part of the whole film.
+    ShowAround { place: f32, kind: ui.DragKind }
+    /// Comes close to this stretch.
+    ShowRange { from: i64, to: i64 }
+    /// Ends the drag of a clip without an edit, or that of the playhead where it is.
+    CancelDrag
+    /// Nothing is picked any more.
+    LetGo
     Nothing
 }
 
@@ -323,18 +362,49 @@ pub fn State.select_timeline_clip_from_tree(mut s: State, desk: zonda_ui.Desk, t
     s.select_timeline_clip(track_id, clip_id, is_audio)
 }
 
+/// Whether a clip or the playhead is being dragged.
+pub fn State.is_dragging(s: State) -> bool { s.clip_drag is .Some(_) || s.scrubbing }
+
+/// Whether the open project has this clip. One that only a preview shows can't be worked on.
+priv fn is_open_clip(desk: zonda_ui.Desk, track_id: str, clip_id: str, is_audio: bool) -> bool {
+    let .Some(m) = desk.mirror else { return false }
+    let .Some(id) = desk.active_composition_id() else { return false }
+    resolve_selected_clip(m.project, id, .Some(SelectedTimelineClip { track_id: track_id.clone(), clip_id: clip_id.clone(), is_audio })) is .Some(_)
+}
+
+/// What can be done to this clip of the open project where the playhead is. The timeline's buttons and the
+/// command bar both ask here.
+pub fn clip_edits(desk: zonda_ui.Desk, selected: Option<SelectedTimelineClip>) -> TimelineEditAvailability {
+    let .Some(m) = desk.mirror else { return TimelineEditAvailability {} }
+    let .Some(id) = desk.active_composition_id() else { return TimelineEditAvailability {} }
+    compute_edit_availability(m.project, id, resolve_selected_clip(m.project, id, selected), desk.playhead)
+}
+
+/// How long the film is that the timeline shows.
+priv fn shown_duration(desk: zonda_ui.Desk) -> Option<zonda.time.Ticks> { if zonda_ui.panels.player.shown_film(desk) is .Some(f) { .Some(f.duration) } else { .None } }
+
+/// Shows the playhead where it is now: see `State.keep_in_view`.
+pub fn State.follow_playhead(mut s: State, desk: zonda_ui.Desk) -> bool {
+    let .Some(open) = zonda_ui.panels.player.timed_composition(desk) else { return false }
+    s.keep_in_view(desk.playhead, open.duration)
+}
+
 pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut _cmds: ui.Cmds<zonda_ui.Msg>) {
     match msg {
-        .SelectClip { track_id, clip_id, is_audio } => {
+        .SelectClip { track_id, clip_id, is_audio } => if is_open_clip(desk, track_id, clip_id, is_audio) {
             s.select_timeline_clip(track_id, clip_id, is_audio)
         }
         .SelectClipFromTree { track_id, clip_id } => {
             s.select_timeline_clip_from_tree(desk, track_id, clip_id)
         }
         // The playhead is the player's.
-        .Scrub { fraction, settle } => {
-            if desk.mirror is .Some(m) && desk.active_composition_id() is .Some(comp_id) && get_timed_timeline(m.project, comp_id) is .Some(timeline) {
-                out.ask(.Seek { ticks: normalized_to_ticks(fraction, timeline.duration).as_i64(), settled: settle })
+        .Scrub { fraction, kind } => {
+            if kind is .Start { s.scrubbing = true }
+            // A drag that has ended goes on sending until the button is up.
+            if !s.scrubbing { return }
+            if kind is .End | .Cancel { s.scrubbing = false }
+            if !(kind is .Cancel) && desk.mirror is .Some(m) && desk.active_composition_id() is .Some(comp_id) && get_timed_timeline(m.project, comp_id) is .Some(timeline) {
+                out.ask(.Seek { ticks: s.part(timeline.duration).moment(fraction).value, settled: kind is .End })
             }
         }
         .Split => trigger_timeline_split(mut s, desk, mut out)
@@ -343,11 +413,28 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         .Move(direction) => trigger_timeline_move(mut s, direction, desk, mut out)
         .RippleDelete => trigger_timeline_ripple_delete(mut s, desk, mut out)
         .OpenVideoGen => out.ask(.Show(.VideoGen))
-        .ClipDrag { track_id, clip_id, is_audio, event, rail_w } => {
-            handle_clip_drag(mut s, track_id, clip_id, is_audio, event, rail_w, desk, mut out)
+        .ClipDrag { track_id, clip_id, is_audio, event, rail_w, ends } => {
+            handle_clip_drag(mut s, track_id, clip_id, is_audio, event, rail_w, ends, desk, mut out)
         }
-        .CancelClipDrag => {
+        .CancelDrag => {
             s.clip_drag = .None
+            if s.scrubbing { s.scrubbing = false; out.ask(.Seek { ticks: desk.playhead.as_i64(), settled: true }) }
+        }
+        .LetGo => out.ask(.LetGo)
+        .Zoom { factor, place } => if shown_duration(desk) is .Some(all) {
+            let p = s.part(all)
+            let head = p.place(desk.playhead.value)
+            s.zoom_by(factor, place ?? (if head >= 0.0 && head <= 1.0 { head } else { 0.5 }), all)
+        }
+        .Fit => { s.zoom_from = 0; s.zoom_span = 0 }
+        .MovePart(by) => if shown_duration(desk) is .Some(all) { s.move_part(by, all) }
+        .ShowAround { place, kind } => if !(kind is .Cancel) && shown_duration(desk) is .Some(all) {
+            let p = s.part(all)
+            s.show_part(normalized_to_ticks(place, all).value - p.span / 2, p.span, all)
+        }
+        .ShowRange { from, to } => if shown_duration(desk) is .Some(all) {
+            let room = std.num.max((to - from) / 10, 1)
+            s.show_part(from - room, to - from + 2 * room, all)
         }
         .Nothing => {}
     }
@@ -356,18 +443,24 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
 pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut _out: zonda_ui.Out) {
     match event {
         .ProjectChanged => {
+            s.zoom_from = 0
+            s.zoom_span = 0
             s.selected_clip = .None
             s.pending_select_clip = .None
             s.clip_drag = .None
+            s.scrubbing = false
             s.last_error = .None
             reconcile_with_desk(mut s, desk)
         }
         .SelectionChanged => {
             let next_comp = desk.active_composition_id()
             if s.active_composition_id != next_comp {
+                s.zoom_from = 0
+                s.zoom_span = 0
                 s.selected_clip = .None
                 s.pending_select_clip = .None
                 s.clip_drag = .None
+                s.scrubbing = false
             }
             reconcile_with_desk(mut s, desk)
         }
@@ -445,7 +538,8 @@ priv fn reconcile_with_desk(mut s: State, desk: zonda_ui.Desk) {
             clip_id: pending_clip,
             is_audio: false,
         }
-        s.selected_clip = resolve_selected_clip(m.project, comp_id, .Some(move candidate))
+        let made = resolve_selected_clip(m.project, comp_id, .Some(move candidate))
+        s.selected_clip = if made is .Some(_) { move made } else { resolve_selected_clip(m.project, comp_id, s.selected_clip) }
     } else {
         s.selected_clip = resolve_selected_clip(m.project, comp_id, s.selected_clip)
     }
@@ -536,6 +630,7 @@ priv fn handle_clip_drag(
     is_audio: bool,
     event: ui.DragEvent,
     rail_w: f32,
+    ends: [bool; 2],
     desk: zonda_ui.Desk,
     mut out: zonda_ui.Out,
 ) {
@@ -545,6 +640,7 @@ priv fn handle_clip_drag(
 
     match event.kind {
         .Start => {
+            if !is_open_clip(desk, track_id, clip_id, is_audio) { return }
             s.select_timeline_clip(track_id, clip_id, is_audio)
             if is_audio {
                 s.clip_drag = .None
@@ -552,6 +648,8 @@ priv fn handle_clip_drag(
             }
             let local_x = event.start_x - event.rect.x
             let kind = classify_clip_drag_kind(local_x, event.rect.w)
+            // An end that is out of sight can't be pulled.
+            if kind is .TrimIn && !ends[0] || kind is .TrimOut && !ends[1] { kind = .Move }
             s.clip_drag = start_clip_drag(m.project, comp_id, track_id, clip_id, kind, rail_w)
         }
         .Move => {

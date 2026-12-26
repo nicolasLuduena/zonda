@@ -1,0 +1,122 @@
+/// How large the texts of the open page are, and by how much they don't fit. Measuring all of them is slow
+/// on a full page, so it is done between frames, when the page or the preview is another one. A frame that
+/// comes before that, or a window that can't measure, does it in the frame.
+namespace zonda_ui.panels.canvas
+
+/// Which page of which state of the project was measured. `preview` is 0 for the project itself.
+@derive(Eq, Show)
+priv struct MeasuredFor { loaded: u64, preview: u64, composition_id: str, page_id: str }
+
+priv struct MeasuredPage { for_: MeasuredFor, texts: Map<str, EvaluatedTextMeasurement> }
+
+priv struct NaturalSize { text: str, style: zonda.doc.TextStyle, size: [f32; 2] }
+
+pub struct TextSizes {
+    priv own: Option<MeasuredPage> = .None
+    priv shown: Option<MeasuredPage> = .None
+    /// By the layer: only a text that changed is measured again.
+    priv natural: Map<str, NaturalSize> = Map.new()
+    /// How wide a word is at `WORD_PT`, in regular and in bold. Letters grow evenly with their size, so
+    /// another size of a long text needs nothing measured.
+    priv regular: Map<str, f32> = Map.new()
+    priv bold: Map<str, f32> = Map.new()
+}
+
+priv const WORD_PT: f32 = 100.0
+/// More words than this are forgotten, all at once.
+priv const MOST_WORDS: u64 = 50_000
+
+/// Nothing measured yet.
+pub fn TextSizes.new() -> TextSizes { TextSizes {} }
+
+priv fn measured_for(desk: zonda_ui.Desk, composition_id: str, page_id: str, of_preview: bool) -> MeasuredFor {
+    MeasuredFor { loaded: desk.loaded, preview: if of_preview { desk.preview.number } else { 0 }, composition_id: composition_id.clone(), page_id: page_id.clone() }
+}
+
+/// Between two frames: measures the open page, and what a preview shows of it.
+pub fn State.learn_sizes(mut s: State, desk: zonda_ui.Desk, sh: ui.Window) needs { ui.WindowHost } {
+    let .Some(m) = desk.mirror else { return }
+    if s.active_static is .Some(active) && resolve_active_static_page(desk.mirror, s.active_static, desk.layout.selection.selected_deliverable_id) is .Some(page) {
+        let for_ = measured_for(desk, active.composition_id, page.id, false)
+        if !(s.sizes.own is .Some(known) && known.for_ == for_) {
+            if !can_measure(sh) { return }
+            let was = std.mem.replace(mut s.sizes.natural, Map.new())
+            let now: Map<str, NaturalSize> = Map.new()
+            let texts = measure_page(m.project, active.composition_id, page, was, mut now, mut s.sizes.regular, mut s.sizes.bold, sh)
+            s.sizes.natural = move now
+            s.sizes.own = .Some(MeasuredPage { for_, texts })
+        }
+    }
+    if !desk.is_previewing() || desk.preview.number == 0 { return }
+    let .Some(p) = desk.shown() else { return }
+    let .Some(resolved) = resolve_active_static_composition(p.project, desk.layout.selection.selected_deliverable_id, shown_composition(desk)) else { return }
+    if resolved.pages.is_empty() { return }
+    let page = resolved.pages[shown_page_index(s, desk, resolved.pages.view_of())]
+    let for_ = measured_for(desk, resolved.id, page.id, true)
+    if s.sizes.shown is .Some(known) && known.for_ == for_ || !can_measure(sh) { return }
+    // The sizes of the project's own texts stay, for the next preview.
+    let others: Map<str, NaturalSize> = Map.new()
+    let texts = measure_page(p.project, resolved.id, page, s.sizes.natural, mut others, mut s.sizes.regular, mut s.sizes.bold, sh)
+    s.sizes.shown = .Some(MeasuredPage { for_, texts })
+}
+
+priv fn can_measure(sh: ui.Window) -> bool needs { ui.WindowHost } { sh.measure_text("M", 16.0, ui.FACE_REGULAR, "") > 0.0 }
+
+/// `known`: sizes from before. `now` gets those of this page.
+priv fn measure_page(project: zonda.doc.Project, composition_id: str, page: zonda.doc.Page, known: Map<str, NaturalSize>, mut now: Map<str, NaturalSize>, mut regular: Map<str, f32>, mut bold: Map<str, f32>, sh: ui.Window) -> Map<str, EvaluatedTextMeasurement> needs { ui.WindowHost } {
+    let texts: Map<str, EvaluatedTextMeasurement> = Map.new()
+    let bindings = bindings_by_layer(project, .Some(composition_id.clone()), page.id)
+    for layer in page.layers {
+        if !(layer.content is .Text { .. }) { continue }
+        let bound = bindings.get(layer.id) ?? []
+        let .Some(text) = resolve_text_layer_with_bindings(project, bound.view_of(), layer) else { continue }
+        let size: Option<[f32; 2]> = if known.get_view(layer.id) is .Some(k) && takes_as_much(k, text) { .Some(k.size) } else if text.style.font_weight >= 600u16 { size_of(text, mut bold, ui.FACE_BOLD, sh) } else { size_of(text, mut regular, ui.FACE_REGULAR, sh) }
+        let .Some(natural) = size else { continue }
+        if evaluate_sized(text, natural, page, layer.id, layer.transform, .None) is .Some(one) { texts.insert(layer.id.clone(), one) }
+        now.insert(layer.id.clone(), NaturalSize { text: text.text.clone(), style: text.style.clone(), size: natural })
+    }
+    texts
+}
+
+/// Another color or another side to start from takes the same room.
+priv fn takes_as_much(k: NaturalSize, text: ResolvedTextLayer) -> bool {
+    k.text == text.text && zonda.doc.TextStyle { color: text.style.color, alignment: text.style.alignment, ..k.style.clone() } == text.style
+}
+
+/// Each word is measured once, however often it comes.
+priv fn size_of(text: ResolvedTextLayer, mut words: Map<str, f32>, face: u8, sh: ui.Window) -> Option<[f32; 2]> needs { ui.WindowHost } {
+    if words.len() > MOST_WORDS { words.clear() }
+    let style = text.style
+    let by = style.font_size / WORD_PT
+    measure_text_wrapped(text.text, style, { span =>
+        let known = words.get(span) ?? -1.0f32
+        if known < 0.0 {
+            known = sh.measure_text(span, WORD_PT, face, "")
+            if !std.f32.is_finite(known) || known <= 0.0 { known = measure_span_fallback(span, WORD_PT, style.font_weight) }
+            words.insert("$span", known)
+        }
+        known * by
+    })
+}
+
+/// The texts of `page`, which is the preview's or the project's own. `moved`: a layer that is being dragged.
+fn State.texts_on(s: State, mut v: ui.View<Msg>, desk: zonda_ui.Desk, project: zonda.doc.Project, composition_id: str, page: zonda.doc.Page, of_preview: bool, moved: Option<(str, zonda.doc.Transform2D)>, daemon: Option<[LayerTextOverflow]>) -> Map<str, EvaluatedTextMeasurement> {
+    let for_ = measured_for(desk, composition_id, page.id, of_preview)
+    let texts: Option<Map<str, EvaluatedTextMeasurement>> = if of_preview {
+        if s.sizes.shown is .Some(m) && m.for_ == for_ { .Some(m.texts.clone()) } else { .None }
+    } else if s.sizes.own is .Some(m) && m.for_ == for_ { .Some(m.texts.clone()) } else { .None }
+    let .Some(all) = move texts else { return measure_page_text_layers_in_view(mut v, project, .Some(composition_id.clone()), page, moved, daemon) }
+    if daemon is .Some(_) {
+        for layer in page.layers {
+            if all.get_cloned(layer.id) is .Some(one) { all.insert(layer.id.clone(), EvaluatedTextMeasurement { overflow: lookup_daemon_overflow(daemon, layer.id), ..one }) }
+        }
+    }
+    if moved is .Some((id, to)) {
+        let _ = all.remove(id)
+        for layer in page.layers {
+            if layer.id != id { continue }
+            if evaluate_in_view(mut v, project, bindings_by_layer(project, .Some(composition_id.clone()), page.id), page, layer, to, daemon) is .Some(one) { all.insert(id.clone(), one) }
+        }
+    }
+    all
+}
