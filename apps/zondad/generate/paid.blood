@@ -1,0 +1,98 @@
+/// Asking the user before an agent's job goes to a service that costs money ("Ask before paid cloud jobs" in the
+/// settings). The question stands in the agent's own chat, like the ones that agents ask. It is Zonda's and not the
+/// agent's, so an agent that may do everything by itself still waits here. The user's own programs, the window among
+/// them, start what they like, and a tool on this computer never asks.
+namespace zondad
+
+/// How the name of such a question begins. The names of agents' questions are made by their session and never do.
+pub const PAID_REQUEST_PREFIX: str = "zonda-paid-"
+const PAID_ALLOW: str = "allow"
+const PAID_REJECT: str = "reject"
+/// How long an agent waits for the answer.
+const PAID_WAIT_MS: u64 = 300_000
+const MAX_PAID_QUESTIONS: u64 = 16
+
+/// The job, and in whose chat to ask. The agent `waits` for what it makes; a job that is `plain` was asked for with
+/// `start_media_job` and is started as one over HTTP.
+struct PaidJob { id: str, project: str, thread: str, turn: str, spec: MediaJobSpec, waits: bool, plain: bool }
+
+/// One that waits for the user. `who` is the client of the agent.
+struct PaidQuestion { request_id: str, who: u64, until_ms: u64, job: PaidJob }
+
+/// Whether the job goes to a service on the internet, which may charge for it.
+fn is_paid(spec: MediaJobSpec) -> bool { spec.tool.effective_backend() is .HttpAsync(_) }
+
+/// Holds back a job that the user has to allow first. Without a turn there is no chat to ask in.
+fn ask_before_paid(move sorted: Sorted, caller: Option<Caller>, chats: std.sync.Mutex<Chats>) -> Sorted needs { std.sys.Fs } {
+    let .Some(.Agent { project, room }) = caller else { return sorted }
+    let must_ask = match sorted {
+        .Job { spec, .. } | .Asked { work: .Jobs { plan: .Start(spec) }, .. } => is_paid(spec) && asks_before_paid_jobs(spec.config_dir)
+        _ => false
+    }
+    if !must_ask { return sorted }
+    match move sorted {
+        .Job { id, spec, waits, .. } => hold_job(PaidJob { id, project: project.clone(), thread: "", turn: "", spec, waits, plain: false }, room, chats)
+        .Asked { id, work: .Jobs { plan: .Start(held) } } => { let spec = held.clone(); hold_job(PaidJob { id, project: project.clone(), thread: "", turn: "", spec, waits: false, plain: true }, room, chats) }
+        other => other
+    }
+}
+
+priv fn hold_job(asked: PaidJob, room: u64, chats: std.sync.Mutex<Chats>) -> Sorted {
+    let (thread, turn) = chats.with { mut c => (c.thread_of(room), c.live_turn(room)) }
+    let .Some(now) = turn else { return .Answered { reply: tool_refusal(asked.id, "${HOST_REFUSED}a paid cloud job needs the user's permission, and nobody can be asked outside a turn") } }
+    let job = asked.clone()
+    job.thread = thread
+    job.turn = now
+    .Paid { job }
+}
+
+/// Asks the user. The agent's request stays open meanwhile.
+fn Front.ask_paid(mut f: Front, i: u64, job: PaidJob) needs { std.sys.Net, std.sys.Poll } {
+    if f.media.paid.len() >= MAX_PAID_QUESTIONS { f.answer(i, tool_refusal(job.id, "${HOST_REFUSED}too many paid cloud jobs wait for the user's permission")); return }
+    f.media.paid_asked += 1
+    let request_id = "${PAID_REQUEST_PREFIX}${f.now.ms}-${f.media.paid_asked}"
+    let request = zonda.acp.PermissionRequest {
+        request_id: request_id.clone(), tool_call_id: request_id.clone(), title: .Some(job.spec.tool.name.clone()),
+        options: [
+            zonda.acp.PermissionOption { option_id: PAID_ALLOW, name: "Allow", kind: .AllowOnce }
+            zonda.acp.PermissionOption { option_id: PAID_REJECT, name: "Deny", kind: .RejectOnce }
+        ]
+    }
+    f.show_event(job.project, PermissionRequestEvent { project_dir: job.project.clone(), thread_id: job.thread.clone(), turn_id: job.turn.clone(), request }.encode_json())
+    f.media.paid.push(PaidQuestion { request_id, who: f.name(i), until_ms: f.now.ms + PAID_WAIT_MS, job: job.clone() })
+}
+
+/// The answer to one of these questions, or `None` when the request is about another one.
+fn paid_answer_in(request: Request) -> Option<ChatPermissionAnswerRequest> {
+    if request.path != PERMISSION_PATH || !(request.method is .Post) { return .None }
+    let read = try ChatPermissionAnswerRequest.decode_bytes(request.body.view_of())
+    let .Ok(asked) = move read else { return .None }
+    if asked.request_id.starts_with(PAID_REQUEST_PREFIX) { .Some(asked) } else { .None }
+}
+
+/// Client `i` answers for the user. Only the first answer counts.
+fn Front.answer_paid(mut f: Front, i: u64, asked: ChatPermissionAnswerRequest) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let found = f.media.paid.find_index(|q| q.request_id == asked.request_id && q.job.thread == asked.thread_id)
+    let question: Option<PaidQuestion> = if found is .Some(at) { f.media.paid.try_remove(at) } else { .None }
+    // An agent that left gets nothing, and nothing is started for it.
+    let agent: Option<u64> = if question is .Some(q) { f.find(q.who) } else { .None }
+    f.answer(i, Reply { status: 200, body: ChatPermissionAnswerResponse { project_dir: asked.project_dir.clone(), thread_id: asked.thread_id.clone(), request_id: asked.request_id.clone(), answered: agent is .Some(_) }.encode_json() })
+    let .Some(q) = move question else { return }
+    let .Some(n) = agent else { return }
+    let PaidJob { id, spec, waits, plain, .. } = q.job
+    if asked.option_id != .Some(PAID_ALLOW) { f.answer(n, tool_refusal(id, "${HOST_REFUSED}the user did not allow this paid cloud job")) }
+    else if plain { f.clients[n].call_id = id; f.media_planned(n, .Start(spec)) }
+    else { f.start_agent_job(n, id, spec, waits) }
+    f.settle(n)
+}
+
+/// Forgets the questions of agents that left, and refuses the jobs that nobody allowed in time.
+fn Front.end_paid(mut f: Front) needs { std.sys.Net, std.sys.Poll } {
+    let waiting = std.mem.take(mut f.media.paid)
+    for q in move waiting {
+        let .Some(i) = f.find(q.who) else { continue }
+        if f.now.ms < q.until_ms { f.media.paid.push(q); continue }
+        f.answer(i, tool_refusal(q.job.id, "${HOST_REFUSED}the user did not answer whether this paid cloud job may start"))
+        f.settle(i)
+    }
+}

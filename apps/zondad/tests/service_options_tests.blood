@@ -1,0 +1,368 @@
+// What can be chosen of a service, the samples of its voices, and what follows from a choice.
+namespace zondad
+
+/// The bundled services, with ElevenLabs' list of voices at `path` of `p`.
+fn voices_at(p: Provider, path: str) -> Vec<zonda.tools.ServiceRecipe> {
+    let out = services_at(p, "200")
+    for r in mut out {
+        let options = r.options.clone()
+        for one in mut options {
+            if one.list_options is .Some(list) { let near = list.clone(); near.url = "${p.base}/${path}"; near.timeout_ms = 1_000; near.max_response_bytes = 60_000; one.list_options = .Some(near) }
+        }
+        r.options = options
+    }
+    out
+}
+
+fn ask_reads(path: str, query: str, dir: str, recipes: Vec<zonda.tools.ServiceRecipe>, options: view std.sync.Shared<std.sync.Mutex<OptionsCache>>) -> Reply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
+    let facts = Facts { pid: 1, stopping: false, default_config_dir: .Some(dir.clone()), config_dir: dir.clone() }
+    answer_service_reads(secret_req(.Get, path, query, ""), facts, recipes, zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests(), options)
+}
+
+fn patch(path: str, body: str, dir: str, recipes: Vec<zonda.tools.ServiceRecipe>, options: view std.sync.Shared<std.sync.Mutex<OptionsCache>>) -> ServicesAnswer needs { std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
+    let lock = std.sync.Shared.new_mutex<u8>(0u8)
+    defer { std.sync.Shared.release_mutex<u8>(move lock) }
+    let facts = Facts { pid: 1, stopping: false, default_config_dir: .Some(dir.clone()), config_dir: dir.clone() }
+    answer_services(secret_req(.Patch, "/v1/services/${path}", "", body), facts, recipes, zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests(), lock, options)
+}
+
+/// Turns the services on, with a key for each.
+fn connect_all(dir: str, ids: Vec<str>) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, zonda.secrets.SecretError } {
+    if !(std.sys.Fs.exists(dir)?) { std.sys.Fs.create_dir_mode(dir, 0o700u32)? }
+    let store = zonda.secrets.UserSecretStore.load_from_config_dir(dir)?
+    for name in ["elevenlabs_api_key", "openai_api_key"] { let _ = store.set_secret(name, SERVICE_KEY)? }
+    let _ = store.save_atomic(dir)?
+    ActiveServices { schema_version: SERVICES_SCHEMA_VERSION, active: ids.clone() }.save(dir)?
+}
+
+fn voices_in(reply: Reply) -> OptionsStatus fails { Failure, std.json.Bad } {
+    for one in std.json.decode<OptionsResponse>(reply.body)?.options { if one.kind is .Voice { return one.clone() } }
+    fail Failure { message: "no voices in ${reply.body}" }
+}
+
+test "the voices of a service are listed as it names them, without its key and without addresses" {
+    provide { std.sys.Host, std.tasks.PoolTasks, zonda.https_client.HttpsFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_options_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let (child, p) = start_provider(td.path(), JOB_SECRET)?
+        defer { std.sys.IoChild.abort(move child) }
+        let options = std.sync.Shared.new_mutex<OptionsCache>(OptionsCache.new())
+        defer { std.sync.Shared.release_mutex<OptionsCache>(move options) }
+        let dir = std.path.join(td.path(), "own")
+        let at = "/v1/services/elevenlabs/options"
+        connect_all(dir, [])?
+        // A service that nobody connected is asked nothing.
+        assert voices_in(ask_reads(at, "", dir, voices_at(p, "voices"), options))?.items.is_empty() && std.sys.Fs.read_text(p.log)? == ""
+        connect_all(dir, ["elevenlabs", "openai"])?
+
+        let good = ask_reads(at, "", dir, voices_at(p, "voices"), options)
+        let voices = voices_in(good)?
+        assert good.status == 200 && voices.reason is .None && !good.body.contains("fake-") && !good.body.contains("http") && !good.body.contains("10.0.0.1")
+        assert [v.id.clone() for v in voices.items] == ["v-good", "v-private", "v-meta", "v-plain", "v-file", "v-key", "v-big", "v-away", "v-text", "v-gone", "v-mute"]
+        assert voices.items[0].label.starts_with("Ann ") && !voices.items[0].label.contains("\u{202e}") && !voices.items[0].label.contains("\n") && voices.items[0].description == "Warm"
+        assert [v.id.clone() for v in voices.items if v.has_preview] == ["v-good", "v-big", "v-away", "v-text", "v-gone"]
+        assert std.sys.Fs.read_text(p.log)?.contains("\"key\": \"${SERVICE_KEY}\"")
+
+        // It is remembered, for this key only.
+        let _ = ask_reads(at, "", dir, voices_at(p, "voices"), options)
+        assert std.sys.Fs.read_text(p.log)?.split("GET /voices").len() == 2
+        let store = zonda.secrets.UserSecretStore.load_from_config_dir(dir)?
+        let _ = store.set_secret("elevenlabs_api_key", OLD_KEY)?
+        let _ = store.save_atomic(dir)?
+        assert voices_in(ask_reads(at, "", dir, voices_at(p, "status/401"), options))? == OptionsStatus { kind: .Voice, capability: "voiceover", items: [], reason: .Some("invalid_key") }
+
+        // What is known without asking is always there.
+        let openai = voices_in(ask_reads("/v1/services/openai/options", "", dir, voices_at(p, "voices"), options))?
+        assert openai.reason is .None && openai.items.any(|v| v.id == "nova" && v.label == "Nova") && openai.items.all(|v| !v.has_preview)
+        for (path, query, status) in [(at.clone(), "url=http://x", 400u16), (at, "config_dir=a&config_dir=b", 400), ("/v1/services/nobody/options", "", 400)] {
+            assert ask_reads(path, query, dir, voices_at(p, "voices"), options).status == status
+        }
+    }
+}
+
+test "a list that is too long is cut, and one that can't be read leaves what is known" {
+    provide { std.sys.Host, std.tasks.PoolTasks, zonda.https_client.HttpsFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_options_bad_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let (child, p) = start_provider(td.path(), JOB_SECRET)?
+        defer { std.sys.IoChild.abort(move child) }
+        let dir = std.path.join(td.path(), "own")
+        connect_all(dir, ["elevenlabs"])?
+        let at = "/v1/services/elevenlabs/options"
+        for (path, count, reason) in [
+            ("voicesmany", 100u64, ""), ("voicesbig", 0, "unreachable"), ("voicesodd", 0, "unreachable"), ("garbage", 0, "unreachable"), ("deep", 0, "unreachable"),
+            ("away", 0, "unreachable"), ("status/429", 0, "quota_or_rate_limited"), ("hang", 0, "unreachable"),
+        ] {
+            let options = std.sync.Shared.new_mutex<OptionsCache>(OptionsCache.new())
+            defer { std.sync.Shared.release_mutex<OptionsCache>(move options) }
+            let reply = ask_reads(at, "", dir, voices_at(p, path), options)
+            let voices = voices_in(reply)?
+            assert reply.status == 200 && voices.items.len() == count && (voices.reason ?? "") == reason && !reply.body.contains("fake-")
+            // The models are known without asking.
+            assert std.json.decode<OptionsResponse>(reply.body)?.options.any(|o| o.kind is .Model && o.items.len() == 2)
+        }
+        // No recipe gets more than 200 out of a service, whatever it says.
+        let spec = voices_at(p, "voicesmany")[0].choice(.Voice) ?? fail Failure { message: "no voices" }
+        let list = spec.list_options ?? fail Failure { message: "no list" }
+        list.max_items = 5_000
+        let many = "{\"voices\":[${std.text.join(["{\"voice_id\":\"v${i}\"}" for i in 0..300u64], ",")}]}"
+        assert read_options(list, std.bytes.of_str(many), [], zonda.tools.HttpEndpointPolicy.strict()) is .Some(all) && all.len() == 200
+    }
+}
+
+test "a sample is only fetched from where the service's own list says" {
+    provide { std.sys.Host, std.tasks.PoolTasks, zonda.https_client.HttpsFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_options_sample_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let (child, p) = start_provider(td.path(), JOB_SECRET)?
+        defer { std.sys.IoChild.abort(move child) }
+        let options = std.sync.Shared.new_mutex<OptionsCache>(OptionsCache.new())
+        defer { std.sync.Shared.release_mutex<OptionsCache>(move options) }
+        let dir = std.path.join(td.path(), "own")
+        let recipes = voices_at(p, "voices")
+        connect_all(dir, ["elevenlabs", "openai"])?
+        let at = "/v1/services/elevenlabs/preview"
+        let good = ask_reads(at, "option_id=v-good", dir, recipes, options)
+        let heard = std.json.decode<PreviewResponse>(good.body)?
+        assert good.status == 200 && heard.mime_type == "audio/mpeg" && heard.audio_base64.starts_with("SUQz") && heard.option_id == "v-good"
+        // The key goes to the service, and not to where its samples are.
+        for line in std.sys.Fs.read_text(p.log)?.split("\n") { if line.contains("/sample") { assert !line.contains("fake-") } }
+
+        for id in ["v-none", "", "..%2Fv", "http%3A%2F%2F127.0.0.1%2Fsample", "v-private", "v-meta", "v-plain", "v-file", "v-key", "v-mute"] {
+            assert ask_reads(at, "option_id=${id}", dir, recipes, options).status == 404
+        }
+        for id in ["v-big", "v-away", "v-text", "v-gone"] {
+            let refused = ask_reads(at, "option_id=${id}", dir, recipes, options)
+            assert refused.status == 502 && !refused.body.contains("http")
+        }
+        let asked = std.sys.Fs.read_text(p.log)?
+        assert !asked.contains("sample?k=") && asked.split("GET /sample\"").len() == 2
+        for query in ["", "url=${p.base}/sample", "option_id=v-good&url=${p.base}/sample", "option_id=v-good&option_id=v-big", "preview_url=x"] { assert ask_reads(at, query, dir, recipes, options).status == 400 }
+        assert ask_reads("/v1/services/openai/preview", "option_id=nova", dir, recipes, options).status == 404
+        assert ask_reads("/v1/services/local_whisper/preview", "option_id=fast", dir, recipes, options).status == 404
+        connect_all(dir, [])?
+        assert ask_reads(at, "option_id=v-good", dir, recipes, options).status == 404
+    }
+}
+
+/// What `tool` is asked for when a job names no voice.
+fn sent_by(tool: zonda.tools.MediaToolManifest) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Failure, zonda.secrets.SecretError } {
+    let store = zonda.secrets.UserSecretStore.new()
+    for name in ["elevenlabs_api_key", "openai_api_key"] { let _ = store.set_secret(name, SERVICE_KEY)? }
+    let .Some(.HttpAsync(cfg)) = tool.backend else { fail Failure { message: "${tool.id} is no HTTP tool" } }
+    let spec = MediaJobSpec { project_dir: "/p", config_dir: "/c", tool: tool.clone(), params: text_params([("text", "Hello"), ("prompt", "A cat"), ("voice_id", ""), ("speed", "1.0")]) }
+    let secrets: Vec<str> = []
+    let asked = submit_request(spec, cfg, store, "", mut secrets, zonda.https_client.TlsConfig.system()) ?? fail Failure { message: "no request for ${tool.id}" }
+    "${asked.url} ${std.text.from_utf8_lossy((asked.body ?? []).view_of())}"
+}
+
+test "what is chosen is kept, and every job that names nothing else uses it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, zonda.https_client.HttpsFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_options_defaults_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let (child, p) = start_provider(td.path(), JOB_SECRET)?
+        defer { std.sys.IoChild.abort(move child) }
+        let options = std.sync.Shared.new_mutex<OptionsCache>(OptionsCache.new())
+        defer { std.sync.Shared.release_mutex<OptionsCache>(move options) }
+        let dir = std.path.join(td.path(), "own")
+        let recipes = voices_at(p, "voices")
+        let project = job_project(td.path(), "project")?
+        let strict = zonda.tools.HttpEndpointPolicy.strict()
+        connect_all(dir, ["elevenlabs", "openai"])?
+        let first = status_of(answer_service_list(secret_req(.Get, "/v1/services", "", ""), Facts { pid: 1, stopping: false, default_config_dir: .Some(dir.clone()), config_dir: dir.clone() }, recipes), "elevenlabs")?
+        assert first.voice == .Some(ChosenOption { id: "WQP7cQUF5aAS6Axh5yaa", label: "" }) && first.model == .Some(ChosenOption { id: "eleven_multilingual_v2", label: "Multilingual v2" }) && first.default_for == ["voiceover"]
+
+        // Nobody listed that voice yet.
+        assert patch("elevenlabs/defaults", "{\"voice_id\":\"v-good\"}", dir, recipes, options).reply.status == 400
+        let _ = ask_reads("/v1/services/elevenlabs/options", "", dir, recipes, options)
+        let kept = patch("elevenlabs/defaults", "{\"voice_id\":\"v-good\",\"model_id\":\"eleven_flash_v2_5\"}", dir, recipes, options)
+        assert kept.reply.status == 200 && kept.changed_tools && !kept.changed_secrets
+        let now = status_of(kept.reply, "elevenlabs")?
+        assert now.voice is .Some(v) && v.id == "v-good" && v.label.starts_with("Ann") && now.model is .Some(m) && m.id == "eleven_flash_v2_5"
+        assert mode_of(std.path.join(dir, SERVICES_FILE_NAME))? == 0o600u32 && !other_files(dir)?.contains("fake-")
+        assert !patch("elevenlabs/defaults", "{\"voice_id\":\"v-good\"}", dir, recipes, options).changed_tools
+
+        // Copy Docs, Generate and agents: with the tool's name and without.
+        let named = find_media_tool("zonda.service.elevenlabs.voiceover", dir, project, strict) ?? fail Failure { message: "no tool" }
+        let unnamed = resolve_audio_synth_tool(.None, dir, project, strict) ?? fail Failure { message: "no voice" }
+        assert named == unnamed && sent_by(named)?.contains("/text-to-speech/v-good?") && sent_by(named)?.contains("\"eleven_flash_v2_5\"")
+        assert !sent_by(named)?.contains("voice_id}")
+
+        // Another service speaks from now on.
+        let other = patch("openai/defaults", "{\"voice_id\":\"nova\",\"model_id\":\"gpt-image-2.6-sunburst\",\"is_default_for_capability\":{\"voiceover\":true}}", dir, recipes, options)
+        assert status_of(other.reply, "openai")?.default_for == ["images", "voiceover"] && status_of(other.reply, "elevenlabs")?.default_for.is_empty()
+        let speaks = resolve_audio_synth_tool(.None, dir, project, strict) ?? fail Failure { message: "no voice" }
+        assert speaks.id == "zonda.service.openai.voiceover" && sent_by(speaks)?.contains("\"voice\":\"nova\"") && sent_by(speaks)?.contains("gpt-4o-mini-tts")
+        let draws = image_tool(.None, installed_media_tools(dir, project, strict)) ?? fail Failure { message: "no pictures" }
+        assert sent_by(draws)?.contains("gpt-image-2.6-sunburst")
+        let listed = plugins_response_json(discover_plugins_registry(dir, .Some(project.clone()), false)?)
+        assert listed.split("\"is_default\":true").len() == 2
+
+        // Until it is switched off, or the service is gone.
+        let back = patch("openai/defaults", "{\"is_default_for_capability\":{\"voiceover\":false},\"voice_id\":null}", dir, recipes, options)
+        assert status_of(back.reply, "elevenlabs")?.default_for == ["voiceover"] && status_of(back.reply, "openai")?.voice == .Some(ChosenOption { id: "marin", label: "Marin" })
+        assert patch("openai/defaults", "{\"is_default_for_capability\":{\"voiceover\":true}}", dir, recipes, options).changed_tools
+        assert ask_services(.Post, "/v1/services/disconnect", "{\"service_id\":\"openai\"}", dir, recipes).changed_tools
+        assert (try resolve_audio_synth_tool(.None, dir, project, strict)) is .Ok(t) && t.id == "zonda.service.elevenlabs.voiceover"
+
+        let before = std.sys.Fs.read_text(std.path.join(dir, SERVICES_FILE_NAME))?
+        for (path, body) in [
+            ("elevenlabs/defaults", "{\"voice_id\":\"fake-v\"}"), ("elevenlabs/defaults", "{\"voice_id\":\"../fake-v\"}"), ("elevenlabs/defaults", "{\"model_id\":\"fake-m\"}"), ("elevenlabs/defaults", "{\"preview_url\":\"fake-u\"}"),
+            ("elevenlabs/defaults", "{\"is_default_for_capability\":{\"images\":true}}"), ("elevenlabs/defaults", "{\"voice_id\":null,\"voice_id\":null}"), ("elevenlabs/defaults", "fake-"), ("openai/defaults", "{\"voice_id\":\"nova\"}"),
+            ("fake-x/defaults", "{}"), ("local_whisper/defaults", "{\"voice_id\":\"nova\"}"), ("settings", "{}"), ("settings", "{\"ask_before_paid_cloud_jobs\":\"fake-\"}"), ("settings", "{\"ask_before_paid_cloud_jobs\":true,\"fake-\":1}"),
+        ] {
+            let refused = patch(path, body, dir, recipes, options)
+            assert refused.reply.status == 400 && !refused.reply.body.contains("fake-") && !refused.changed_tools
+        }
+        assert before == std.sys.Fs.read_text(std.path.join(dir, SERVICES_FILE_NAME))?
+    }
+}
+
+test "a file from before there was anything to choose means what it did" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("zondad_options_old_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let file = std.path.join(td.path(), SERVICES_FILE_NAME)
+        put_text(file, "{\"schema_version\":1,\"active\":[\"elevenlabs\",\"openai\"]}")?
+        set_mode(file, 0o600u32)?
+        let old = load_active_services(td.path())?
+        assert old.ask_before_paid_cloud_jobs && old.defaults.is_empty() && old.capability_defaults.is_empty()
+        for it in active_service_tools(td.path()) { assert !it.is_default && zonda.tools.bundled_service_recipes().any(|r| r.tools.contains(it.tool)) }
+        old.save(td.path())?
+        assert load_active_services(td.path())? == old
+        // Whoever wrote into the file by hand can't get anything into a request.
+        put_text(file, "{\"schema_version\":1,\"active\":[\"elevenlabs\"],\"defaults\":{\"elevenlabs\":{\"voice_id\":\"../../user\",\"model_id\":\"{text}\"}}}")?
+        set_mode(file, 0o600u32)?
+        assert active_service_tools(td.path())[0].tool == zonda.tools.bundled_service_recipes()[0].tools[0]
+        // One that can't be read is no permission to spend.
+        put_text(file, "{")?
+        assert asks_before_paid_jobs(td.path())
+    }
+}
+
+test "the size of Local Whisper is one that is on this computer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, zonda.https_client.HttpsFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_options_size_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let options = std.sync.Shared.new_mutex<OptionsCache>(OptionsCache.new())
+        defer { std.sync.Shared.release_mutex<OptionsCache>(move options) }
+        let dir = std.path.join(td.path(), "own")
+        connect_all(dir, ["local_whisper"])?
+        let models = std.path.join(dir, MODELS_DIR_NAME)
+        std.sys.Fs.make_dir_all(models)?
+        for name in ["ggml-base.bin", "ggml-large-v3-turbo-q5_0.bin", "ggml-smaller.bin"] { put_text(std.path.join(models, name), "model")? }
+        let recipes = zonda.tools.bundled_service_recipes()
+        let sizes = std.json.decode<OptionsResponse>(ask_reads("/v1/services/local_whisper/options", "", dir, recipes, options).body)?.options[0].items.clone()
+        assert [s.id.clone() for s in sizes if s.installed == .Some(true)] == ["fast", "accurate"] && sizes[0].bytes == .Some(5) && sizes[1].bytes == .Some(488636416)
+        assert patch("local_whisper/defaults", "{\"model_id\":\"balanced\"}", dir, recipes, options).reply.status == 400
+        let kept = patch("local_whisper/defaults", "{\"model_id\":\"accurate\"}", dir, recipes, options)
+        assert kept.changed_tools && status_of(kept.reply, "local_whisper")?.model is .Some(m) && m.id == "accurate"
+        let project = job_project(td.path(), "project")?
+        let id = zonda.tools.BUILTIN_WHISPER_TOOL_ID
+        assert find_transcript_tool(id, dir, project) is .Some(t) && t.default_model_path is .Some(path) && path.ends_with("/ggml-large-v3-turbo-q5_0.bin")
+        // Somebody took the file away: another one does the work, and it is said which.
+        std.sys.Fs.remove(std.path.join(models, "ggml-large-v3-turbo-q5_0.bin"))?
+        assert find_transcript_tool(id, dir, project) is .Some(t) && t.default_model_path is .Some(path) && path.ends_with("/ggml-base.bin")
+        assert chosen_model(recipes[2], load_active_services(dir)?, dir) is .Some(m) && m.id == "fast"
+    }
+}
+
+/// Lets the agent of room 1 ask for a job, as a tool worker and the event loop do it.
+fn call_as_agent(mut f: Front, listener: std.os.Fd, chats: std.sync.Mutex<Chats>, project: str, tool: str, args: str, settings: PlanSettings) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let i = f.new_client(listener)?
+    let cancel = std.sync.Shared.new_atomic<u8>(0u8)
+    defer std.sync.Shared.release_atomic<u8>(move cancel)
+    let caller: Caller = .Agent { project: project.clone(), room: 1 }
+    let request = posted(MCP_PATH, call_text(tool, args))
+    let sorted = ask_before_paid(sort_request(request, caller, settings), .Some(caller), chats)
+    f.sorted(f.name(i), move request, move sorted, cancel)
+    f.settle(i)
+}
+
+/// The user answers, through a client of their own.
+fn say(mut f: Front, listener: std.os.Fd, asked: ChatPermissionAnswerRequest) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let i = f.new_client(listener)?
+    f.answer_paid(i, asked)
+    f.settle(i)
+}
+
+fn answer_for(f: Front, option: str) -> Request {
+    let q = f.media.paid[0]
+    posted(PERMISSION_PATH, "{\"project_dir\":${quoted(q.job.project)},\"thread_id\":${quoted(q.job.thread)},\"request_id\":${quoted(q.request_id)},\"option_id\":${quoted(option)}}")
+}
+
+test "an agent's paid job waits for the user, and one on this computer never does" {
+    provide { std.sys.Host, std.tasks.PoolTasks, zonda.https_client.HttpsFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_paid_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let options = std.sync.Shared.new_mutex<OptionsCache>(OptionsCache.new())
+        defer { std.sync.Shared.release_mutex<OptionsCache>(move options) }
+        let dir = std.path.join(td.path(), "own")
+        connect_all(dir, ["openai"])?
+        let p = std.sys.Fs.resolve(job_project(td.path(), "p")?)?
+        std.sys.Fs.make_dir_all(std.path.join(p, "plugins"))?
+        put_text(std.path.join(p, "plugins/near.json"), tool_named("near.image", .ImageGen).to_json_str())?
+        let settings = PlanSettings { folders: PluginFolders {}, default_config_dir: .Some(dir.clone()), policy: zonda.tools.HttpEndpointPolicy.strict() }
+        let chats = std.sync.Mutex.new(Chats.new())
+        defer { Chats.release(std.sync.Mutex.into_inner(move chats)) }
+        let paid = "{\"prompt\":\"x\",\"tool_id\":\"zonda.service.openai.images\"}"
+        let plain = start_args("{\"tool_id\":\"zonda.service.openai.images\",\"params\":{\"prompt\":\"x\"}}")
+        let listener = any_port()?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let f = job_front()?
+
+        // Without a turn there is nobody to ask.
+        let _ = chats.with { mut c => c.room_for(p, "t") }
+        call_as_agent(mut f, listener, chats, p, "generate_image", paid, settings)?
+        assert sent_to(listener)?.contains("nobody can be asked") && f.media.queue.is_empty() && f.media.paid.is_empty()
+        chats.with { mut c => c.rooms[0].live = .Some(LiveTurn.new(blank_turn(), 1_000, [])) }
+
+        for (tool, args) in [("generate_image", paid.clone()), ("run_media_tool", plain)] {
+            let listener = any_port()?
+            defer { std.sys.Net.close(move listener) ?? () }
+            let f = job_front()?
+            f.feeds.push(Feed { open: true, project: .Some(p.clone()) })
+            // Refused.
+            call_as_agent(mut f, listener, chats, p, tool, args, settings)?
+            assert f.media.paid.len() == 1 && f.media.queue.is_empty() && f.media.paid[0].request_id.starts_with(PAID_REQUEST_PREFIX)
+            assert paid_answer_in(posted(PERMISSION_PATH, "{\"project_dir\":\"/p\",\"thread_id\":\"t\",\"request_id\":\"1\",\"option_id\":\"allow\"}")) is .None
+            let no = paid_answer_in(answer_for(f, PAID_REJECT)) ?? fail Failure { message: "not ours" }
+            // The agent's connection was made first, so it is read first.
+            say(mut f, listener, no)?
+            assert sent_to(listener)?.contains("the user did not allow this paid cloud job")
+            assert sent_to(listener)?.contains("\"answered\":true") && f.media.paid.is_empty() && f.media.queue.is_empty()
+            // A second answer finds nothing.
+            let yes = no.clone()
+            yes.option_id = .Some(PAID_ALLOW)
+            say(mut f, listener, yes)?
+            assert sent_to(listener)?.contains("\"answered\":false") && f.media.queue.is_empty()
+
+            // Allowed.
+            call_as_agent(mut f, listener, chats, p, tool, args, settings)?
+            let allowed = paid_answer_in(answer_for(f, PAID_ALLOW)) ?? fail Failure { message: "not ours" }
+            say(mut f, listener, allowed)?
+            assert f.media.paid.is_empty() && std.mem.take(mut f.media.queue).len() == 1
+        }
+
+        // Nobody answers.
+        f.feeds.push(Feed { open: true, project: .Some(p.clone()) })
+        call_as_agent(mut f, listener, chats, p, "generate_image", paid, settings)?
+        f.end_paid()
+        assert f.media.paid.len() == 1
+        f.now.ms += PAID_WAIT_MS
+        f.end_paid()
+        assert f.media.paid.is_empty() && f.media.queue.is_empty() && sent_to(listener)?.contains("did not answer")
+
+        // One on this computer, and the user's own programs, just start.
+        call_as_agent(mut f, listener, chats, p, "generate_image", "{\"prompt\":\"x\",\"tool_id\":\"near.image\"}", settings)?
+        assert f.media.paid.is_empty() && f.media.queue.len() == 1
+        assert ask_before_paid(sort_request(posted(MCP_PATH, call_text("generate_image", "{\"project_dir\":${quoted(p)},${paid[1..]}")), .Owner, settings), .Some(.Owner), chats) is .Job { .. }
+
+        // Switched off, nobody asks.
+        let off = patch("settings", "{\"ask_before_paid_cloud_jobs\":false}", dir, zonda.tools.bundled_service_recipes(), options)
+        assert off.reply.status == 200 && off.reply.body.contains("\"ask_before_paid_cloud_jobs\":false") && !asks_before_paid_jobs(dir)
+        call_as_agent(mut f, listener, chats, p, "generate_image", paid, settings)?
+        assert f.media.paid.is_empty() && f.media.queue.len() == 2
+        assert patch("settings", "{\"ask_before_paid_cloud_jobs\":true}", dir, zonda.tools.bundled_service_recipes(), options).reply.status == 200 && asks_before_paid_jobs(dir)
+    }
+}

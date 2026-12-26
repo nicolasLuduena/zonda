@@ -1,0 +1,250 @@
+/// What can be chosen of a service, and samples of its voices. A service is asked for its list only as its recipe says
+/// (`list_options`); nothing here knows one service from another.
+///
+/// The address of a sample comes from that list and stays in the daemon. Whoever wants to hear one names the voice, so
+/// nobody can make the daemon fetch an address of their own.
+namespace zondad
+
+/// How long a list is good before the service is asked again. An older one is used when the service doesn't answer.
+const OPTIONS_FRESH_NS: u64 = 300_000_000_000
+const MAX_OPTION_LISTS: u64 = 32
+const MAX_OPTION_LABEL_BYTES: u64 = 80
+const MAX_OPTION_DESCRIPTION_BYTES: u64 = 200
+const MAX_PREVIEW_BYTES: u64 = 2 * 1024 * 1024
+const PREVIEW_TIMEOUT_MS: u64 = 15_000
+
+/// One thing to choose, as a service listed it.
+@derive(Eq)
+struct ListedOption { id: str, label: str, description: str, preview_url: Option<str> }
+
+/// What a service said that there is, and to which key: another key may have other voices.
+struct OptionsList { config_dir: str, service_id: str, kind: zonda.tools.ServiceOptionKind, key_digest: Vec<u8>, at_ns: u64, items: Vec<ListedOption> }
+
+/// The lists that were read lately. Nobody holds it while a service is asked.
+pub struct OptionsCache { priv lists: Vec<OptionsList> = [] }
+
+pub fn OptionsCache.new() -> OptionsCache { OptionsCache {} }
+
+fn remembered(cache: view std.sync.Shared<std.sync.Mutex<OptionsCache>>, config_dir: str, service_id: str, kind: zonda.tools.ServiceOptionKind) -> Option<OptionsList> {
+    std.sync.Shared.with_mutex<OptionsCache, Option<OptionsList>>(cache, |mut c: OptionsCache| -> Option<OptionsList> {
+        for one in c.lists { if one.config_dir == config_dir && one.service_id == service_id && one.kind == kind { return .Some(one.clone()) } }
+        .None
+    })
+}
+
+fn remember(cache: view std.sync.Shared<std.sync.Mutex<OptionsCache>>, list: OptionsList) {
+    std.sync.Shared.with_mutex<OptionsCache, ()>(cache, |mut c: OptionsCache| -> () {
+        let rest: Vec<OptionsList> = [one.clone() for one in c.lists if !(one.config_dir == list.config_dir && one.service_id == list.service_id && one.kind == list.kind)]
+        if rest.len() >= MAX_OPTION_LISTS { let _ = rest.try_remove(0) }
+        rest.push(list.clone())
+        c.lists = rest
+    })
+}
+
+/// What was found, and why the service itself could not say it now.
+struct FoundOptions { items: Vec<ListedOption>, trouble: Option<ServiceTrouble> }
+
+/// The service's own list: the one that is remembered while it is fresh, or else a new one, or else the old one.
+fn listed_options(recipe: zonda.tools.ServiceRecipe, choice: zonda.tools.ServiceOptions, config_dir: str, policy: zonda.tools.HttpEndpointPolicy, cache: view std.sync.Shared<std.sync.Mutex<OptionsCache>>) -> FoundOptions needs { std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
+    let none: Vec<ListedOption> = []
+    let .Some(spec) = choice.list_options else { return FoundOptions { items: none, trouble: .None } }
+    let .Some(key) = recipe.key else { return FoundOptions { items: none, trouble: .Some(.MissingKey) } }
+    let store = zonda.secrets.UserSecretStore.load_from_config_dir(config_dir) ?? return FoundOptions { items: none, trouble: .Some(.MissingKey) }
+    if !store.has_secret(key.secret) { return FoundOptions { items: none, trouble: .Some(.MissingKey) } }
+    let used: Vec<str> = []
+    let headers = zonda.https_client.resolve_headers(spec.headers, store, |_name: str| -> Option<str> { .None }, mut used) ?? return FoundOptions { items: none, trouble: .Some(.InvalidKey) }
+    used.sort()
+    let digest = std.crypto.sha256(std.bytes.of_str(std.text.join(used, "\n")))
+    let key_digest: Vec<u8> = []
+    for b in digest { key_digest.push(b) }
+
+    let old: Option<OptionsList> = .None
+    if remembered(cache, config_dir, recipe.id, choice.kind) is .Some(kept) && kept.key_digest == key_digest {
+        if std.sys.Clock.now() - kept.at_ns < OPTIONS_FRESH_NS { return FoundOptions { items: kept.items, trouble: .None } }
+        old = .Some(kept)
+    }
+    let asked = try fetch_options(spec, headers, used, policy)
+    match move asked {
+        .Ok(items) => {
+            remember(cache, OptionsList { config_dir: config_dir.clone(), service_id: recipe.id.clone(), kind: choice.kind, key_digest, at_ns: std.sys.Clock.now(), items: items.clone() })
+            FoundOptions { items, trouble: .None }
+        }
+        .Err(NoOptions { trouble }) => FoundOptions { items: if old is .Some(kept) { kept.items } else { none }, trouble: .Some(trouble) }
+    }
+}
+
+priv struct NoOptions { trouble: ServiceTrouble }
+
+/// Asks the service. An answer that is too long, or not what the recipe describes, is no answer.
+fn fetch_options(spec: zonda.tools.ListOptionsSpec, headers: Vec<zonda.https_client.HttpHeader>, used: Vec<str>, policy: zonda.tools.HttpEndpointPolicy) -> Vec<ListedOption> needs { std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } fails { NoOptions } {
+    let tls = trusted_roots() ?? fail NoOptions { trouble: .Unreachable }
+    let sent = try zonda.https_client.send_http_request_raw(zonda.https_client.HttpRequest {
+        url: spec.url.clone(), headers: headers.clone(), timeout_ms: std.num.min(spec.timeout_ms, zonda.tools.MAX_OPTIONS_TIMEOUT_MS),
+        max_response_bytes: std.num.min(spec.max_response_bytes, zonda.tools.MAX_OPTIONS_RESPONSE_BYTES), policy, tls, redactions: used.clone(),
+    }, .None)
+    let .Ok(.Response(r)) = move sent else { fail NoOptions { trouble: .Unreachable } }
+    if r.status != 200u16 { fail NoOptions { trouble: trouble_of_status(r.status) } }
+    read_options(spec, r.body.view_of(), used, policy) ?? fail NoOptions { trouble: .Unreachable }
+}
+
+/// Reads as many as the recipe allows. What can't be an id is left out; a sample at an address that isn't public is no sample.
+fn read_options(spec: zonda.tools.ListOptionsSpec, body: [u8], secrets: Vec<str>, policy: zonda.tools.HttpEndpointPolicy) -> Option<Vec<ListedOption>> {
+    let parsed = try zonda.https_client.parse_bounded_json(body)
+    let .Ok(root) = move parsed else { return .None }
+    let .Some(.List { items }) = zonda.https_client.extract_json_value(root, spec.items_path) else { return .None }
+    let most = std.num.min(spec.max_items, zonda.tools.MAX_LISTED_OPTIONS)
+    let out: Vec<ListedOption> = []
+    let seen: Set<str> = Set.new()
+    for n in 0..items.len() {
+        let item = items[n].clone()
+        if out.len() >= most { break }
+        let .Some(id) = text_at(item, .Some(spec.id_field.clone())) else { continue }
+        if !zonda.tools.is_plain_option_id(id) || secrets.any(|s| s == "" || id.contains(s)) || !seen.insert(id.clone()) { continue }
+        let label = plain_words(text_at(item, .Some(spec.label_field.clone())) ?? "", secrets, MAX_OPTION_LABEL_BYTES)
+        let preview: Option<str> = .None
+        if text_at(item, spec.preview_url_field) is .Some(url) {
+            let checked = try zonda.tools.validate_http_download_url(url, policy)
+            if checked is .Ok(_) && !secrets.any(|s| url.contains(s)) { preview = .Some(url) }
+        }
+        out.push(ListedOption { label: if label == "" { id.clone() } else { label }, id, description: plain_words(text_at(item, spec.description_field) ?? "", secrets, MAX_OPTION_DESCRIPTION_BYTES), preview_url: preview })
+    }
+    .Some(out)
+}
+
+priv fn text_at(item: std.json.Value, path: Option<str>) -> Option<str> {
+    let .Some(at) = path else { return .None }
+    let .Some(.Str { value }) = zonda.https_client.extract_json_value(item, at) else { return .None }
+    .Some(value)
+}
+
+/// What a service wrote, as one line that can be shown: without secrets, without what can't be seen or turns the text around,
+/// and not longer than `most` bytes.
+fn plain_words(text: str, secrets: Vec<str>, most: u64) -> str {
+    let out = ""
+    let has_gap = false
+    for ch in zonda.redact.scrub_string(text, secrets).chars() {
+        let hidden = ch < 0x20 || (ch >= 0x7f && ch <= 0x9f) || (ch >= 0x200b && ch <= 0x200f) || (ch >= 0x2028 && ch <= 0x202e) || (ch >= 0x2060 && ch <= 0x206f) || ch == 0xfeff
+        if hidden || zonda.doc.is_unicode_whitespace(ch) { has_gap = true; continue }
+        let next = ""
+        if has_gap && out != "" { next.push(" ") }
+        next.push_char(ch)
+        if out.len() + next.len() > most { break }
+        out.push(next)
+        has_gap = false
+    }
+    out
+}
+
+// ---- Answers ----
+
+/// One thing to choose, as the UI hears of it. Where its sample is stays here.
+@derive(Eq, Show, std.Json)
+struct OptionStatus {
+    id: str
+    label: str
+    description: str
+    has_preview: bool
+    /// Whether a model is on this computer, and how large it is there or would be.
+    installed: Option<bool>
+    bytes: Option<u64>
+}
+
+/// `reason` says why the service's own list is not the newest, or missing.
+@derive(Eq, Show, std.Json)
+struct OptionsStatus { kind: zonda.tools.ServiceOptionKind, capability: str, items: Vec<OptionStatus>, reason: Option<str> }
+
+@derive(Eq, Show, std.Json)
+struct OptionsResponse { service_id: str, options: Vec<OptionsStatus> }
+
+@derive(std.Json)
+struct PreviewResponse { service_id: str, option_id: str, mime_type: str, audio_base64: str }
+
+/// `/v1/services/<id>/<what>`.
+struct ServicePath { id: str, what: str }
+
+fn service_path(path: str) -> Option<ServicePath> {
+    let parts = path.split("/")
+    if parts.len() != 5 || !path.starts_with("/v1/services/") || parts[3] == "" { return .None }
+    .Some(ServicePath { id: parts[3].clone(), what: parts[4].clone() })
+}
+
+/// The parameters of a query, each at most once and none but `allowed`.
+fn query_fields(query: str, allowed: Vec<str>) -> Map<str, str> fails { Failure } {
+    let out: Map<str, str> = Map.new()
+    for pair in query.split("&") {
+        if pair == "" { continue }
+        let eq = std.bytes.find_byte(pair, 0, pair.len(), '=')
+        let key = decode_form_component(pair[0..eq])?
+        if !allowed.contains(key) { fail Failure { message: "unknown field in service request" } }
+        if out.contains(key) { fail Failure { message: "duplicate field in service request" } }
+        let _ = out.insert(key, if eq < pair.len() { decode_form_component(pair[eq + 1..pair.len()])? } else { "" })
+    }
+    out
+}
+
+/// What there is to choose of a service, or a sample of one of its voices. Either may wait for the service.
+fn answer_service_reads(request: Request, facts: Facts, recipes: Vec<zonda.tools.ServiceRecipe>, policy: zonda.tools.HttpEndpointPolicy, cache: view std.sync.Shared<std.sync.Mutex<OptionsCache>>) -> Reply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
+    let .Some(at) = service_path(request.path) else { return Reply.error(404, "not found") }
+    if !(request.method is .Get) { return Reply.error(405, "method not allowed") }
+    let fields = try { query_fields(request.query, if at.what == "preview" { ["option_id", "config_dir"] } else { ["config_dir"] })? } catch { Failure { message } => return Reply.error(400, message) }
+    try {
+        let recipe = recipe_named(recipes, at.id)?
+        let dir = zonda.secrets.resolve_secrets_config_dir(facts.default_config_dir, fields.get_cloned("config_dir"))?
+        let is_active = load_active_services(dir)?.active.contains(recipe.id)
+        if at.what == "options" { return Reply { status: 200, body: std.json.encode(OptionsResponse { service_id: recipe.id.clone(), options: options_of(recipe, dir, is_active, policy, cache) }) } }
+        let .Some(id) = fields.get_cloned("option_id") else { return Reply.error(400, "missing field `option_id`") }
+        if !is_active { return Reply.error(404, "the service is not connected") }
+        sample_of(recipe, id, dir, policy, cache)
+    } catch { e => Reply.error(e.http_status(), e.message()) }
+}
+
+fn options_of(recipe: zonda.tools.ServiceRecipe, config_dir: str, is_active: bool, policy: zonda.tools.HttpEndpointPolicy, cache: view std.sync.Shared<std.sync.Mutex<OptionsCache>>) -> Vec<OptionsStatus> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
+    let out: Vec<OptionsStatus> = []
+    for choice in recipe.options {
+        let items: Vec<OptionStatus> = []
+        let models: Vec<LocalModel> = if recipe.local is .Some(local) { local_models(local, config_dir) } else { [] }
+        for one in choice.known {
+            let there: Option<LocalModel> = if recipe.local is .Some(local) && one.model is .Some(stem) { model_of_size(local, models, stem) } else { .None }
+            items.push(OptionStatus {
+                id: one.id.clone(), label: one.label.clone(), description: one.description.clone() ?? "", has_preview: false,
+                installed: if recipe.local is .Some(_) { .Some(there is .Some(_)) } else { .None }, bytes: if there is .Some(m) { .Some(m.bytes) } else { one.bytes },
+            })
+        }
+        // A service that nobody connected is not asked anything.
+        let found = if is_active { listed_options(recipe, choice, config_dir, policy, cache) } else { FoundOptions { items: [], trouble: .None } }
+        for one in found.items {
+            if items.any(|i| i.id == one.id) { continue }
+            items.push(OptionStatus { id: one.id.clone(), label: one.label.clone(), description: one.description.clone(), has_preview: one.preview_url is .Some(_), installed: .None, bytes: .None })
+        }
+        out.push(OptionsStatus { kind: choice.kind, capability: choice.capability.clone(), items, reason: match found.trouble { .Some(t) => .Some(t.as_str()), .None => .None } })
+    }
+    out
+}
+
+/// Fetches the sample of a voice from where the service's own list says that it is. The key does not go there.
+fn sample_of(recipe: zonda.tools.ServiceRecipe, option_id: str, config_dir: str, policy: zonda.tools.HttpEndpointPolicy, cache: view std.sync.Shared<std.sync.Mutex<OptionsCache>>) -> Reply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
+    let unknown = Reply.error(404, "there is no sample of that")
+    let .Some(voices) = recipe.choice(.Voice) else { return unknown }
+    let url = ""
+    for one in listed_options(recipe, voices, config_dir, policy, cache).items { if one.id == option_id { url = one.preview_url.clone() ?? "" } }
+    if url == "" { return unknown }
+    let failed = Reply.error(502, "the sample can't be had")
+    let tls = trusted_roots() ?? return failed
+    let sent = try zonda.https_client.send_http_request_raw(zonda.https_client.HttpRequest {
+        url, url_mode: .PresignedDownload, timeout_ms: PREVIEW_TIMEOUT_MS, max_response_bytes: MAX_PREVIEW_BYTES, policy, tls,
+    }, .None)
+    let .Ok(.Response(r)) = move sent else { return failed }
+    // Not a redirect either: nobody checked where that leads.
+    if r.status != 200u16 { return failed }
+    let .Some(mime_type) = audio_type(r.body.view_of()) else { return failed }
+    Reply { status: 200, body: std.json.encode(PreviewResponse { service_id: recipe.id.clone(), option_id: option_id.clone(), mime_type, audio_base64: zonda.acp.base64_encode(r.body) }) }
+}
+
+/// What kind of sound it is, by how it begins. `None`: it is none that we play.
+fn audio_type(bytes: [u8]) -> Option<str> {
+    if std.bytes.starts_with(bytes, b"ID3") { return .Some("audio/mpeg") }
+    if bytes.len() > 2 && bytes[0] == 0xffu8 && (bytes[1] & 0xe0u8) == 0xe0u8 { return .Some("audio/mpeg") }
+    if bytes.len() > 12 && std.bytes.starts_with(bytes, b"RIFF") && std.bytes.starts_with(bytes[8..bytes.len()], b"WAVE") { return .Some("audio/wav") }
+    if std.bytes.starts_with(bytes, b"OggS") { return .Some("audio/ogg") }
+    .None
+}

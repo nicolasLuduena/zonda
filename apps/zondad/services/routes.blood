@@ -1,8 +1,12 @@
-/// `/v1/services`: which services there are, and connecting and disconnecting them. No answer here holds a key,
-/// nor anything that a service said.
+/// `/v1/services`: which services there are, connecting and disconnecting them, and what the user chose of each. No
+/// answer here holds a key, nor anything that a service said but the names of its voices and models.
 namespace zondad
 
-fn services() -> Group { Group { name: "services", paths: ["/v1/services", "/v1/services/connect", "/v1/services/disconnect"] } }
+fn services() -> Group { Group { name: "services", paths: ["/v1/services", "/v1/services/*"] } }
+
+/// What is chosen of a service. Without a label it has no name that anybody knows.
+@derive(Eq, Show, std.Json)
+struct ChosenOption { id: str, label: str }
 
 @derive(Eq, Show, std.Json)
 struct ServiceStatus {
@@ -17,10 +21,14 @@ struct ServiceStatus {
     has_key: bool
     /// The page where people get a key.
     key_url: Option<str>
+    voice: Option<ChosenOption> = .None
+    model: Option<ChosenOption> = .None
+    /// Which of its capabilities it does when nobody names a service.
+    default_for: Vec<str> = []
 }
 
 @derive(Eq, Show, std.Json)
-struct ServicesResponse { services: Vec<ServiceStatus> }
+struct ServicesResponse { services: Vec<ServiceStatus>, ask_before_paid_cloud_jobs: bool = true }
 
 /// `reason` says why the service was not connected.
 @derive(Eq, Show, std.Json)
@@ -38,18 +46,27 @@ fn answer_service_list(request: Request, facts: Facts, recipes: Vec<zonda.tools.
     let asked = try { only_parameter(request.query, "config_dir")? } catch { Failure { message } => return Reply.error(400, message) }
     try {
         let dir = zonda.secrets.resolve_secrets_config_dir(facts.default_config_dir, asked)?
-        Reply { status: 200, body: std.json.encode(ServicesResponse { services: service_list(recipes, dir)? }) }
+        services_reply(recipes, dir)?
     } catch { e => Reply.error(e.http_status(), e.message()) }
 }
 
-/// Connects or disconnects one.
-fn answer_services(request: Request, facts: Facts, recipes: Vec<zonda.tools.ServiceRecipe>, policy: zonda.tools.HttpEndpointPolicy, secrets_lock: view std.sync.Shared<std.sync.Mutex<u8>>) -> ServicesAnswer needs { std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
+fn services_reply(recipes: Vec<zonda.tools.ServiceRecipe>, dir: str) -> Reply needs { std.sys.Env, std.sys.Fs } fails { zonda.secrets.SecretError } {
+    Reply { status: 200, body: std.json.encode(ServicesResponse { services: service_list(recipes, dir)?, ask_before_paid_cloud_jobs: load_active_services(dir)?.ask_before_paid_cloud_jobs }) }
+}
+
+/// Connects or disconnects one, or keeps what was chosen.
+fn answer_services(request: Request, facts: Facts, recipes: Vec<zonda.tools.ServiceRecipe>, policy: zonda.tools.HttpEndpointPolicy, secrets_lock: view std.sync.Shared<std.sync.Mutex<u8>>, options: view std.sync.Shared<std.sync.Mutex<OptionsCache>>) -> ServicesAnswer needs { std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
     let changes: ServicesAnswer = ServicesAnswer { reply: Reply.error(405, "method not allowed") }
     let done = try {
         match (request.path, request.method) {
             ("/v1/services/connect", .Post) => connect_service(decode_service_request(request.body.view_of(), true)?, facts, recipes, policy, secrets_lock, mut changes)?,
             ("/v1/services/disconnect", .Post) => disconnect_service(decode_service_request(request.body.view_of(), false)?, facts, recipes, secrets_lock, mut changes)?,
-            _ => {}
+            ("/v1/services/settings", .Patch) => change_service_settings(request.body.view_of(), facts, recipes, mut changes)?,
+            ("/v1/services/connect", _) | ("/v1/services/disconnect", _) | ("/v1/services/settings", _) => {}
+            _ => match service_path(request.path) {
+                .Some(at) if at.what == "defaults" => if request.method is .Patch { change_service_defaults(at.id, request.body.view_of(), facts, recipes, options, mut changes)? },
+                _ => changes.reply = Reply.error(404, "not found"),
+            },
         }
     }
     // What was changed before it failed is changed all the same.
@@ -58,7 +75,8 @@ fn answer_services(request: Request, facts: Facts, recipes: Vec<zonda.tools.Serv
 }
 
 fn service_list(recipes: Vec<zonda.tools.ServiceRecipe>, config_dir: str) -> Vec<ServiceStatus> needs { std.sys.Env, std.sys.Fs } fails { zonda.secrets.SecretError } {
-    let active = load_active_services(config_dir)?.active
+    let state = load_active_services(config_dir)?
+    let active = state.active.clone()
     let store = zonda.secrets.UserSecretStore.load_from_config_dir(config_dir)?
     let out: Vec<ServiceStatus> = []
     for r in recipes {
@@ -74,6 +92,8 @@ fn service_list(recipes: Vec<zonda.tools.ServiceRecipe>, config_dir: str) -> Vec
             reason: match trouble { .Some(t) => .Some(t.as_str()), .None => .None },
             needs_key: r.key is .Some(_), has_key,
             key_url: match r.key { .Some(key) => .Some(key.url.clone()), .None => .None },
+            voice: chosen_voice(r, state), model: chosen_model(r, state, config_dir),
+            default_for: [c.clone() for c in r.capabilities if is_active && state.does(c, recipes) == .Some(r.id.clone())],
         })
     }
     out
@@ -134,7 +154,7 @@ fn disconnect_service(asked: ServiceRequest, facts: Facts, recipes: Vec<zonda.to
         keep_secret(secrets_lock, dir, key.secret, .None)?
         changes.changed_secrets = true
     }
-    changes.reply = Reply { status: 200, body: std.json.encode(ServicesResponse { services: service_list(recipes, dir)? }) }
+    changes.reply = services_reply(recipes, dir)?
 }
 
 /// Keeps `value` under `key`, or forgets what is there when there is none, while nobody else changes the store.

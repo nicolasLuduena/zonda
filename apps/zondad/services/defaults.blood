@@ -1,0 +1,173 @@
+/// What the user chose of the services: a voice and a model of each, which service does what, and whether agents ask
+/// before they spend money.
+namespace zondad
+
+fn label_of(known: Vec<zonda.tools.ServiceOption>, id: str) -> str { for one in known { if one.id == id { return one.label.clone() } }; "" }
+
+/// The voice that speaks: the chosen one, or else the recipe's.
+fn chosen_voice(recipe: zonda.tools.ServiceRecipe, state: ActiveServices) -> Option<ChosenOption> {
+    let .Some(voices) = recipe.choice(.Voice) else { return .None }
+    let chosen = state.chosen(recipe.id)
+    if chosen.voice_id is .Some(id) {
+        let label = label_of(voices.known, id)
+        return .Some(ChosenOption { id, label: if label == "" { chosen.voice_name ?? "" } else { label } })
+    }
+    for tool in recipe.tools {
+        if zonda.tools.tool_kind_of(voices.capability) != .Some(tool.kind) { continue }
+        if tool.backend is .Some(.HttpAsync(cfg)) && cfg.submit.default_voice_id is .Some(id) { return .Some(ChosenOption { id: id.clone(), label: label_of(voices.known, id) }) }
+    }
+    .None
+}
+
+/// The model that does the work. Of a local service it is the size whose file is really used.
+fn chosen_model(recipe: zonda.tools.ServiceRecipe, state: ActiveServices, config_dir: str) -> Option<ChosenOption> needs { std.sys.Fs } {
+    let .Some(models) = recipe.choice(.Model) else { return .None }
+    let chosen = state.chosen(recipe.id)
+    if recipe.local is .Some(local) {
+        let there = local_models(local, config_dir)
+        let used = local_model(local, config_dir, model_stem(recipe, chosen)) ?? return .None
+        for one in models.known {
+            if one.model is .Some(stem) && model_of_size(local, there, stem) is .Some(file) && file.path == used { return .Some(ChosenOption { id: one.id.clone(), label: one.label.clone() }) }
+        }
+        return .None
+    }
+    if chosen.model_id is .Some(id) { return .Some(ChosenOption { id, label: label_of(models.known, id) }) }
+    let .Some(field) = models.body_field else { return .None }
+    for tool in recipe.tools {
+        if zonda.tools.tool_kind_of(models.capability) != .Some(tool.kind) { continue }
+        if zonda.tools.model_of(tool, field) is .Some(id) { return .Some(ChosenOption { id, label: label_of(models.known, id) }) }
+    }
+    .None
+}
+
+/// A change that `null` takes back and a missing field leaves as it is.
+enum Wish { Keep, Reset, Set(str) }
+
+struct DefaultsRequest { voice_id: Wish, model_id: Wish, is_default: Map<str, bool>, config_dir: Option<str> }
+
+priv fn wrong_request(detail: str) -> zonda.secrets.SecretError { .MalformedJson { detail: detail.clone() } }
+
+priv fn refused_choice(reason: str) -> zonda.secrets.SecretError { .InvalidRequest { reason: reason.clone() } }
+
+priv fn req_read_bool(mut r: zonda.doc.JsonReader) -> bool fails { zonda.secrets.SecretError } {
+    try { r.read_bool()? } catch { _ => fail wrong_request("invalid request JSON syntax or type") }
+}
+
+priv fn req_read_wish(mut r: zonda.doc.JsonReader) -> Wish fails { zonda.secrets.SecretError } {
+    match req_read_opt_str(mut r)? { .Some(id) => .Set(id), .None => .Reset }
+}
+
+/// Reads it strictly. What is wrong with it is told without quoting it.
+fn decode_defaults_request(body: [u8]) -> DefaultsRequest fails { zonda.secrets.SecretError } {
+    let r = req_json_reader(body)?
+    req_begin_object(mut r)?
+    let asked = DefaultsRequest { voice_id: .Keep, model_id: .Keep, is_default: Map.new(), config_dir: .None }
+    let seen: Set<str> = Set.new()
+    let first = true
+    while req_next_key(mut r, first)? is .Some(field) {
+        first = false
+        if !seen.insert(field.clone()) { fail wrong_request("duplicate field in service request") }
+        match field {
+            "voice_id" => asked.voice_id = req_read_wish(mut r)?,
+            "model_id" => asked.model_id = req_read_wish(mut r)?,
+            "is_default_for_capability" => {
+                req_begin_object(mut r)?
+                let first_one = true
+                while req_next_key(mut r, first_one)? is .Some(what) {
+                    first_one = false
+                    if asked.is_default.contains(what) { fail wrong_request("duplicate field in service request") }
+                    let _ = asked.is_default.insert(what, req_read_bool(mut r)?)
+                }
+            }
+            "config_dir" => asked.config_dir = req_read_opt_str(mut r)?,
+            _ => fail wrong_request("unknown field in service request"),
+        }
+    }
+    req_expect_eof(mut r)?
+    asked
+}
+
+/// Keeps what was chosen of service `id`. It asks nobody: a voice must be one that the service listed before.
+fn change_service_defaults(id: str, body: [u8], facts: Facts, recipes: Vec<zonda.tools.ServiceRecipe>, options: view std.sync.Shared<std.sync.Mutex<OptionsCache>>, mut changes: ServicesAnswer) needs { std.sys.Env, std.sys.Fs } fails { zonda.secrets.SecretError } {
+    let asked = decode_defaults_request(body)?
+    let recipe = recipe_named(recipes, id)?
+    let dir = zonda.secrets.resolve_secrets_config_dir(facts.default_config_dir, asked.config_dir)?
+    let state = load_active_services(dir)?
+    if !state.active.contains(recipe.id) { fail refused_choice("the service is not connected") }
+    let chosen = state.chosen(recipe.id)
+    match asked.voice_id {
+        .Keep => {}
+        .Reset => { chosen.voice_id = .None; chosen.voice_name = .None }
+        .Set(voice) => {
+            let .Some(voices) = recipe.choice(.Voice) else { fail refused_choice("the service has no voices") }
+            let name = label_of(voices.known, voice)
+            if name == "" && remembered(options, dir, recipe.id, .Voice) is .Some(list) { for one in list.items { if one.id == voice { name = one.label.clone() } } }
+            let is_standard = chosen_voice(recipe, ActiveServices { schema_version: SERVICES_SCHEMA_VERSION, active: [] }) is .Some(own) && own.id == voice
+            let is_kept = chosen.voice_id == .Some(voice.clone())
+            if !zonda.tools.is_plain_voice_id(voice) || (name == "" && !is_standard && !is_kept) { fail refused_choice("the service has no such voice") }
+            if !(is_kept && name == "") {
+                chosen.voice_id = .Some(voice)
+                chosen.voice_name = if name == "" { .None } else { .Some(name) }
+            }
+        }
+    }
+    match asked.model_id {
+        .Keep => {}
+        .Reset => chosen.model_id = .None
+        .Set(model) => {
+            let .Some(models) = recipe.choice(.Model) else { fail refused_choice("the service has no models") }
+            let is_there = label_of(models.known, model) != ""
+            if !is_there && remembered(options, dir, recipe.id, .Model) is .Some(list) { is_there = list.items.any(|one| one.id == model) }
+            if !is_there { fail refused_choice("the service has no such model") }
+            if recipe.local is .Some(local) {
+                let stem = model_stem(recipe, ServiceDefaults { model_id: .Some(model.clone()) }) ?? ""
+                if model_of_size(local, local_models(local, dir), stem) is .None { fail refused_choice("that model is not on this computer") }
+            }
+            chosen.model_id = .Some(model)
+        }
+    }
+    for what in zonda.doc.sorted_keys(asked.is_default) {
+        if !recipe.capabilities.contains(what) { fail refused_choice("the service can't do that") }
+        if asked.is_default.get_cloned(what) ?? false { let _ = state.capability_defaults.insert(what.clone(), recipe.id.clone()); continue }
+        if state.does(what, recipes) != .Some(recipe.id.clone()) { continue }
+        // Another one does it from now on, when there is one.
+        let rest = state.clone()
+        rest.set(recipe.id, false)
+        let _ = rest.capability_defaults.remove(what)
+        if rest.does(what, recipes) is .Some(next) { let _ = state.capability_defaults.insert(what.clone(), next) } else { let _ = state.capability_defaults.remove(what) }
+    }
+    if chosen == (ServiceDefaults {}) { let _ = state.defaults.remove(recipe.id) } else { let _ = state.defaults.insert(recipe.id.clone(), chosen) }
+    if state != load_active_services(dir)? {
+        state.save(dir)?
+        changes.changed_tools = true
+    }
+    changes.reply = services_reply(recipes, dir)?
+}
+
+/// Keeps whether an agent asks before it starts a job that costs money.
+fn change_service_settings(body: [u8], facts: Facts, recipes: Vec<zonda.tools.ServiceRecipe>, mut changes: ServicesAnswer) needs { std.sys.Env, std.sys.Fs } fails { zonda.secrets.SecretError } {
+    let r = req_json_reader(body)?
+    req_begin_object(mut r)?
+    let ask: Option<bool> = .None
+    let config_dir: Option<str> = .None
+    let seen: Set<str> = Set.new()
+    let first = true
+    while req_next_key(mut r, first)? is .Some(field) {
+        first = false
+        if !seen.insert(field.clone()) { fail wrong_request("duplicate field in service request") }
+        match field {
+            "ask_before_paid_cloud_jobs" => ask = .Some(req_read_bool(mut r)?),
+            "config_dir" => config_dir = req_read_opt_str(mut r)?,
+            _ => fail wrong_request("unknown field in service request"),
+        }
+    }
+    req_expect_eof(mut r)?
+    let .Some(asks) = ask else { fail wrong_request("missing field `ask_before_paid_cloud_jobs`") }
+    let dir = zonda.secrets.resolve_secrets_config_dir(facts.default_config_dir, config_dir)?
+    let state = load_active_services(dir)?
+    if state.ask_before_paid_cloud_jobs != asks {
+        state.ask_before_paid_cloud_jobs = asks
+        state.save(dir)?
+    }
+    changes.reply = services_reply(recipes, dir)?
+}
