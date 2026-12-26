@@ -1,13 +1,24 @@
 namespace zonda.open_files
 
 // `sh` opens the files and becomes this test again, which then is a program that was started with them.
-test "a program gets no file that we were started with, only its three streams" {
-    provide { std.sys.Host, std.os.Libc } {
+test "a program gets no file that we were started with, only its three streams, whichever way they are found" {
+    provide { std.sys.Host, std.os.Libc, OpenFilesSys } {
         let list = std.sys.command("/bin/sh")
         list.args = ["-c", "ls -l /proc/$$$$/fd | grep -o '[0-9]* ->.*' | grep inherited; echo end"]
-        if std.sys.Env.var("ZONDA_INHERITED") is .Some(_) {
+        if std.sys.Env.var("ZONDA_INHERITED") is .Some(way) {
             assert std.sys.Process.run_status(list)?.stdout.contains("/inherited")
-            keep_from_programs()
+            match way {
+                // A system before Linux 5.11 can't, and says so.
+                "range" => if !mark_range() { return },
+                "listed" => assert mark_listed("/proc/self/fd"),
+                "each" => {
+                    assert !mark_listed("/nonexistent/zonda")
+                    // The soft limit is lower than the higher file by now.
+                    assert most_files() == 2_000
+                    mark_each()
+                }
+                _ => keep_from_programs(),
+            }
             assert std.sys.Process.run_status(list)?.stdout == "end\n"
             // They stay open here, so nothing that was passed on purpose is lost.
             assert std.sys.Fs.exists("/proc/self/fd/7")? && std.sys.Fs.exists("/proc/self/fd/1500")?
@@ -18,10 +29,11 @@ test "a program gets no file that we were started with, only its three streams" 
         let again = std.sys.command("/bin/bash")
         let args = std.text.from_utf8_lossy(std.sys.Fs.read("/proc/self/cmdline")?).split("\0")
         // The last argument ends in a NUL too, so the last piece is empty.
-        again.args = ["-c", "ulimit -n 2000 && exec 7> '${tmp.path()}/inherited' 1500>&7 \"$$@\"", "again", std.sys.Fs.resolve("/proc/self/exe")?]
+        again.args = ["-c", "ulimit -n 2000 && exec 7> '${tmp.path()}/inherited' 1500>&7 && ulimit -Sn 1200 && exec \"$$@\"", "again", std.sys.Fs.resolve("/proc/self/exe")?]
         for a in args.slice(1, args.len() - 1) { again.args.push(a.clone()) }
-        again.env = .Some(["PATH=/usr/bin:/bin", "ZONDA_INHERITED=1"])
-        let ended = std.sys.Process.run_status(again)?
-        assert ended.status is .Code { code: 0 }
+        for way in ["all", "range", "listed", "each"] {
+            again.env = .Some(["PATH=/usr/bin:/bin", "ZONDA_INHERITED=$way"])
+            assert std.sys.Process.run_status(again)?.status is .Code { code: 0 }
+        }
     }
 }
