@@ -653,3 +653,47 @@ test "a daemon that died comes back by itself, and one that was stopped stays st
         }
     }
 }
+
+test "a daemon that is stopped while it is busy is gone for the others at once, and leaves the next one's file alone" {
+    provide {
+        std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+    } {
+        let .Some(lab) = Lab.open("busy-stop")? else { return }
+        defer lab.close()
+        save_project(lab.at("ZondaProjects/Launch"), "Launch")?
+        let dir = std.sys.Fs.resolve(lab.at("ZondaProjects/Launch"))?
+        let orders = std.sync.Channel.new<Request>(0)
+        defer { std.sync.Channel.release(move orders) }
+        let news = std.sync.Channel.new<News>(0)
+        defer { std.sync.Channel.release(move news) }
+        let paths = lab.paths()
+        let launch = LaunchConfig { project: .Some(dir.clone()) }
+        let file = lab.at("runtime/daemon.json")
+        let pid: u64 = 0
+        scope {
+            let side = fork { work(orders, news, paths, launch) }
+            pid = next_connected(news, 20_000_000_000).to_u64()
+            // Its agent does not go when it is told to, so the daemon has to wait for it.
+            send_chat(orders, 1, dir, "start", "one", "trap '' TERM; $QUICK_AGENT; sleep 20", ",\"profile\":\"mock\"")
+            send_chat(orders, 2, dir, "prompt", "one", "trap '' TERM; $QUICK_AGENT; sleep 20", ",\"prompt\":\"Go\"")
+            let ends = [next_done(news).1, next_done(news).1]
+            assert ends == ["done", "done"]
+            let _ = try std.sys.Process.kill(pid, 15)
+            let is_gone = false
+            while !is_gone { let got = news.recv_timeout(10_000_000_000); let .Ok(one) = move got else { break }; is_gone = one is .Disconnected { .. } }
+            assert is_gone && !(std.sys.Fs.exists(file) ?? true)
+            assert (std.sys.Fs.read_text("/proc/$pid/cmdline") ?? "") != ""
+            std.sync.Channel.close(orders)
+            std.tasks.Task.join_ok(move side)
+        }
+        let next = "{\"pid\":1,\"port\":1,\"token\":\"${"ab".repeat(32)}\",\"protocol_version\":1}"
+        std.sys.write_text(file, next)?
+        let until = std.sys.Clock.now() + 15_000_000_000u64
+        // It is a child of this test, so its number outlives it; what it was started with doesn't.
+        let command = "/proc/$pid/cmdline"
+        while (std.sys.Fs.read_text(command) ?? "") != "" && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(20)) }
+        assert (std.sys.Fs.read_text(command) ?? "") == ""
+        assert std.sys.Fs.read_text(file)? == next
+    }
+}
