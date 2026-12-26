@@ -115,6 +115,19 @@ pub fn CommandBus.from_parts_with_assets(
     }
 }
 
+/// A copy without the undo and redo entries. A commit on it takes the same steps and ends in the same
+/// project or error, for no check of a new change reads the older ones.
+fn CommandBus.without_history(bus: CommandBus) -> CommandBus {
+    CommandBus {
+        project: bus.project.clone(),
+        copy_docs: bus.copy_docs.clone(),
+        transcript_docs: bus.transcript_docs.clone(),
+        revision: bus.revision,
+        undo_stack: [],
+        redo_stack: [],
+    }
+}
+
 pub fn CommandBus.project(bus: CommandBus) -> zonda.doc.Project { bus.project.clone() }
 
 /// Every Copy Doc's content by its `docs/...md` path.
@@ -194,10 +207,19 @@ pub fn CommandBus.commit(
     let forward_ops: Vec<zonda.proto.DiffOp> = Vec.with_capacity(tx.commands.len())
     let rev_inverses: Vec<zonda.proto.DiffOp> = Vec.with_capacity(tx.commands.len())
 
+    // An older project can still speak of a composition that is gone. A new one by that id doesn't take it over.
+    for cmd in tx.commands {
+        if cmd is .CreateComposition { composition } && !bus.project.compositions.contains(composition.id) {
+            forget_composition_ext(mut candidate, composition.id, mut forward_ops, mut rev_inverses)?
+        }
+    }
     for cmd in tx.commands {
         let (fwd, inv) = apply_command(mut candidate, mut candidate_copy_docs, mut candidate_transcript_docs, cmd)?
         forward_ops.push(move fwd)
         rev_inverses.push(move inv)
+        if cmd is .RemoveComposition { composition_id } {
+            forget_composition_ext(mut candidate, composition_id, mut forward_ops, mut rev_inverses)?
+        }
     }
 
     let inverse_ops: Vec<zonda.proto.DiffOp> = Vec.with_capacity(rev_inverses.len())
@@ -256,6 +278,21 @@ pub fn CommandBus.commit(
         bus.undo_stack = bus.undo_stack.slice(overflow, bus.undo_stack.len())
     }
     diff
+}
+
+/// Takes out what the extensions of `project` say about composition `composition_id`. Those are steps of their own,
+/// so an undo brings all of it back, and histories from before replay as they did.
+priv fn forget_composition_ext(
+    mut project: zonda.doc.Project,
+    composition_id: str,
+    mut forward_ops: Vec<zonda.proto.DiffOp>,
+    mut rev_inverses: Vec<zonda.proto.DiffOp>,
+) fails { EngineError } {
+    for (ns, value) in zonda.proto.ext_without_composition(project, composition_id) {
+        let (fwd, inv) = apply_pages_command(mut project, .SetProjectExt { r#namespace: ns.clone(), value: value.clone() })?
+        forward_ops.push(move fwd)
+        rev_inverses.push(move inv)
+    }
 }
 
 priv fn replaces_document(ops: Vec<zonda.proto.DiffOp>) -> bool {

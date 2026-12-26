@@ -1,0 +1,367 @@
+/// Brand: the project's colors, fonts, logo and voice. With a layer picked, pointing at a color or a font shows
+/// it on that layer and pressing uses it. "Edit" changes it everywhere, and shows that first.
+///
+/// Brand kits (#214) get their rows above the colors.
+namespace zonda_ui.panels.brand
+
+priv const TAG_EDIT: str = "brand-edit"
+/// For the clipboard.
+priv const TAG_VOICE: str = "brand-voice"
+priv const TAG_KEEP_VOICE: str = "brand-keep-voice"
+priv const TAG_HEX: str = "brand-hex"
+priv const TAG_NAME: str = "brand-name"
+
+pub struct State {
+    /// The color, the font or the logo whose choices are unfolded.
+    pub open: Option<str> = .None
+    /// The open color as its sliders have it, for a gray keeps no hue.
+    pub mix: Option<Hsv> = .None
+    pub pulling: bool = false
+    /// What is being typed as the open color's number.
+    pub hex: Option<str> = .None
+    /// It is no color, though the person was done with it, or could not be saved.
+    pub hex_wrong: bool = false
+    pub hex_failed: bool = false
+    /// The numbers on their way into the project, by their color, the oldest first.
+    hex_sent: Vec<(str, str, bool)> = []
+    /// The color when the person began to type.
+    hex_was: Option<zonda.doc.ColorRgba> = .None
+    pub pen: zonda_ui.panels.copy_docs.Writing = zonda_ui.panels.copy_docs.Writing.new()
+    /// The project that the box is about, and its state when the box was filled last.
+    pen_dir: str = ""
+    pen_for: Option<(str, u64, u64)> = .None
+    /// Voices on their way into a project, the oldest first, and those that could not be saved after Brand was
+    /// left. They come back into the box with their project.
+    sent: Vec<SentVoice> = []
+    kept_back: Vec<SentVoice> = []
+    /// The logo's file and its picture, and whether that could be read.
+    logo_key: str = ""
+    logo_image: ui.ImageId = ui.ImageId.none()
+    logo_w: f32 = 0.0
+    logo_h: f32 = 0.0
+    /// The key of the file that `logo_image` is of.
+    logo_shows: str = ""
+    logo_unreadable: bool = false
+    /// What is being typed as the open color's or font's name, and whether that could not be saved.
+    pub name: Option<str> = .None
+    pub name_failed: bool = false
+    /// The names on their way into the project, by their variable, the oldest first.
+    names_sent: Vec<(str, str)> = []
+    /// What the screen shows of the colors, up to the open one and after it: from where in that list, and how high.
+    seen: Option<(f32, f32)> = .None
+    seen_after: Option<(f32, f32)> = .None
+}
+
+@derive(Eq, Show)
+struct SentVoice { dir: str, text: str, over_other: bool = false }
+
+@derive(Copy, Eq, Show)
+pub enum Part { Hue, Strength, Light }
+
+pub enum Msg {
+    Point(Make)
+    Leave
+    Press(Make)
+    Open(Option<str>)
+    Pull { id: str, part: Part, turn: zonda_ui.Slide }
+    Hex { id: str, text: str }
+    HexDone(str)
+    Name(str)
+    NameDone(str)
+    Typing(bool)
+    Write { act: zonda_ui.panels.copy_docs.EditorAct, seen: f32 }
+    /// Escape: what is being typed or pulled stays as it was.
+    Drop
+    /// The voice that somebody else wrote meanwhile, instead of one's own.
+    TakeOther
+    /// Save the voice again.
+    TryAgain
+    Import
+    Nothing
+}
+
+pub fn State.is_pulling(s: State) -> bool { s.pulling }
+
+pub fn State.is_writing(s: State) -> bool { s.pen.focused || s.hex is .Some(_) || s.name is .Some(_) }
+
+pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut _cmds: ui.Cmds<zonda_ui.Msg>) {
+    match msg {
+        .Point(what) => if !s.pulling && !s.is_typing_value() { out.point(make(what, desk)) } else { out.ask(.Pointed) }
+        .Leave => if !s.pulling && !s.is_typing_value() { out.ask(.EndPreview) }
+        .Press(what) => press(mut s, what, desk, mut out)
+        .Open(id) => { keep_name(mut s, desk, mut out); keep_hex(mut s, desk, mut out); s.open = id.clone(); s.drop_fields(); s.mix = .None; s.meet(desk); out.ask(.EndPreview) }
+        .Pull { id, part, turn } => pull(mut s, id, part, turn, desk, mut out)
+        .Hex { id, text } => {
+            if s.hex is .None { s.hex_was = color_now(id, desk) }
+            s.hex = .Some(text.clone())
+            s.hex_wrong = false
+            s.hex_failed = false
+            out.show(if parse_hex(text) is .Some(color) { make(.SetColor { id: id.clone(), color }, desk) } else { .None })
+        }
+        .HexDone(id) => {
+            out.ask(.Typing(false))
+            if s.open == .Some(id.clone()) { keep_hex(mut s, desk, mut out) }
+        }
+        .Name(text) => { s.name = .Some(text.clone()); s.name_failed = false }
+        .NameDone(id) => {
+            out.ask(.Typing(false))
+            if s.open == .Some(id.clone()) { keep_name(mut s, desk, mut out) }
+        }
+        .Typing(yes) => out.ask(.Typing(yes))
+        .Write { act, seen } => {
+            match s.pen.act(act, seen, TAG_VOICE, mut out) {
+                .Nothing => {}
+                .Changed => s.pen.wrote()
+                .Finished => keep_voice(mut s, desk, mut out)
+            }
+        }
+        .Drop => {
+            s.pulling = false
+            s.drop_fields()
+            s.mix = .None
+            if s.pen.words is .Written { s.pen.drop_words() }
+            s.pen.focused = false
+            s.meet(desk)
+            mind(mut s, desk, mut out)
+            out.ask(.EndPreview)
+        }
+        .TakeOther => {
+            // One's own goes into the project first, so that Undo has it.
+            keep_voice(mut s, desk, mut out)
+            s.pen.take_theirs()
+            keep_voice(mut s, desk, mut out)
+        }
+        .TryAgain => { out.ask(.Say("")); keep_voice(mut s, desk, mut out) }
+        .Import => out.ask(.ShowSection(.Media))
+        .Nothing => {}
+    }
+}
+
+priv fn press(mut s: State, what: Make, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if what is .AddLogo && s.lacks_logo(desk) { out.ask(.EndPreview); return }
+    let .Some(choice) = make(what, desk) else { out.ask(.EndPreview); return }
+    // What is new opens at once, to be named and changed.
+    if what is .AddColor | .AddFont && desk.mirror is .Some(m) {
+        keep_name(mut s, desk, mut out)
+        keep_hex(mut s, desk, mut out)
+        s.drop_fields()
+        s.mix = .None
+        s.open = .Some(if what is .AddColor { free_color(m.project, desk).0 } else { free_font(m.project, desk).0 })
+    }
+    if what is .SetColor { color, .. } { s.mix = .Some(Hsv.of(color)) }
+    if what is .Remove(_) | .SetLogo(_) { s.open = .None }
+    out.ask(choice.keep())
+}
+
+priv fn pull(mut s: State, id: str, part: Part, turn: zonda_ui.Slide, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let now = s.mixed(id, desk)
+    match turn {
+        .From(value) | .To(value) => {
+            // Once Escape let go of it, the rest of that pull is nobody's.
+            if turn is .To(_) && !s.pulling { return }
+            s.pulling = true
+            s.mix = .Some(now.with(part, value))
+            out.show(make(.SetColor { id: id.clone(), color: now.with(part, value).color() }, desk))
+        }
+        .Done(value) | .Step(value) => {
+            if turn is .Done(_) && !s.pulling { return }
+            s.pulling = false
+            s.mix = .Some(now.with(part, value))
+            if make(.SetColor { id: id.clone(), color: now.with(part, value).color() }, desk) is .Some(choice) { out.ask(choice.keep()) } else { out.ask(.EndPreview) }
+        }
+        .Drop => { s.pulling = false; s.mix = .None; s.meet(desk); out.ask(.EndPreview) }
+    }
+}
+
+priv fn Hsv.with(x: Hsv, part: Part, value: f32) -> Hsv {
+    match part { .Hue => Hsv { h: value, ..x }, .Strength => Hsv { s: value, ..x }, .Light => Hsv { v: value, ..x } }
+}
+
+/// The open color as the sliders have it.
+pub fn State.mixed(s: State, id: str, desk: zonda_ui.Desk) -> Hsv {
+    if s.mix is .Some(mix) && s.open == .Some(id.clone()) { return mix }
+    if desk.mirror is .Some(m) && m.project.variables.get_view(id) is .Some(v) && v.value is .Color(c) { return Hsv.of(c) }
+    Hsv { h: 0.0, s: 0.0, v: 0.0 }
+}
+
+/// The project has another color now than the sliders say, after Undo for one. It wins.
+priv fn State.meet(mut s: State, desk: zonda_ui.Desk) {
+    if s.pulling { return }
+    let .Some(id) = s.open else { return }
+    let .Some(m) = desk.mirror else { return }
+    let .Some(v) = m.project.variables.get_view(id) else { s.mix = .None; return }
+    let .Color(c) = v.value else { return }
+    if s.mix is .Some(mix) && zonda_ui.panels.inspector.format_hex_rgba(mix.color()) == zonda_ui.panels.inspector.format_hex_rgba(c) { return }
+    s.mix = .Some(Hsv.of(c))
+}
+
+pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    match event {
+        .ProjectChanged => {
+            s.open = .None
+            s.mix = .None
+            s.drop_fields()
+            s.pulling = false
+        }
+        .Synced { .. } => s.meet(desk)
+        .Answer { tag, result } => answered(mut s, tag, result is .Ok(_), desk, mut out)
+        .Refused { tag, .. } => answered(mut s, tag, false, desk, mut out)
+        .Clipboard { tag, text } => if tag == TAG_VOICE && s.pen.paste(text) is .Changed { s.pen.wrote() }
+        _ => {}
+    }
+    mind(mut s, desk, mut out)
+}
+
+priv fn answered(mut s: State, tag: str, ok: bool, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if tag == TAG_KEEP_VOICE {
+        let .Some(one) = s.sent.try_remove(0) else { return }
+        // A later voice replaces this one, whatever became of it.
+        if s.sent.any(|later| later.dir == one.dir) { return }
+        let is_here = is_here(desk) && s.pen_dir == one.dir
+        if s.pen_dir == one.dir { s.pen.answered(ok) }
+        if is_here { return }
+        if !ok && s.pen_dir != one.dir { hold_back(mut s, move one, desk, mut out) }
+        else if !ok { out.ask(.Say(desk.say("words-voice-not-saved-left"))) }
+        else if one.over_other { out.ask(.Say(desk.say("words-kept-over-other-left"))) }
+        return
+    }
+    if tag == TAG_HEX && s.hex_sent.try_remove(0) is .Some((id, text, over_other)) {
+        if ok && over_other { out.ask(.Say(desk.say("brand-hex-kept-over"))) }
+        // The number stays, for the person to try again.
+        if !ok && s.open == .Some(id) && s.hex is .None { s.hex = .Some(text); s.hex_failed = true }
+    }
+    if tag == TAG_NAME && s.names_sent.try_remove(0) is .Some((id, text)) && !ok && s.open == .Some(id) && s.name is .None { s.name = .Some(text); s.name_failed = true }
+    if tag == TAG_HEX || tag == TAG_EDIT { s.meet(desk) }
+}
+
+/// Keeps the number that was typed for the open color, when it is one.
+priv fn keep_hex(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let .Some(typed) = s.hex.clone() else { return }
+    let .Some(id) = s.open.clone() else { s.hex = .None; return }
+    let .Some(color) = parse_hex(typed) else { s.hex_wrong = true; out.ask(.EndPreview); return }
+    s.hex = .None
+    s.hex_wrong = false
+    s.hex_failed = false
+    let .Some(choice) = make(.SetColor { id: id.clone(), color }, desk) else { out.ask(.EndPreview); return }
+    s.mix = .Some(Hsv.of(color))
+    let now = color_now(id, desk)
+    s.hex_sent.push((id, typed, now is .Some(_) && now != s.hex_was))
+    out.ask(.Edit { tag: TAG_HEX.clone(), transaction: choice.transaction.clone() })
+}
+
+priv fn State.drop_fields(mut s: State) { s.hex = .None; s.hex_wrong = false; s.hex_failed = false; s.name = .None; s.name_failed = false }
+
+/// Somebody types a color's number, which shows on the canvas. The pointer changes nothing meanwhile.
+priv fn State.is_typing_value(s: State) -> bool { s.hex is .Some(_) }
+
+/// Keeps the name that was typed for what is open.
+priv fn keep_name(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let .Some(typed) = std.mem.replace(mut s.name, .None) else { return }
+    s.name_failed = false
+    let .Some(id) = s.open.clone() else { return }
+    let .Some(choice) = make(.Rename { id: id.clone(), name: typed.clone() }, desk) else { return }
+    s.names_sent.push((id, typed))
+    out.ask(.Edit { tag: TAG_NAME.clone(), transaction: choice.transaction.clone() })
+}
+
+/// Where the lists of colors are in the window. Says whether other rows have to be built.
+pub fn State.see(mut s: State, first: Option<(f32, f32)>, after: Option<(f32, f32)>) -> bool {
+    if s.seen == first && s.seen_after == after { return false }
+    let most: u64 = 1_000_000
+    let before = (zonda_ui.rows_on_screen(s.seen, most, ROW_STEP), zonda_ui.rows_on_screen(s.seen_after, most, ROW_STEP))
+    s.seen = first
+    s.seen_after = after
+    before != (zonda_ui.rows_on_screen(s.seen, most, ROW_STEP), zonda_ui.rows_on_screen(s.seen_after, most, ROW_STEP))
+}
+
+priv fn color_now(id: str, desk: zonda_ui.Desk) -> Option<zonda.doc.ColorRgba> {
+    if desk.mirror is .Some(m) && m.project.variables.get_view(id) is .Some(v) && v.value is .Color(c) { .Some(c) } else { .None }
+}
+
+priv fn keep_voice(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if !(s.pen.words is .Written) { return }
+    let over_other = s.pen.theirs is .Some(_)
+    let before = s.pen.expected()
+    let .Some(text) = s.pen.send() else { return }
+    if !desk.is_open(s.pen_dir) { s.pen.answered(false); return }
+    // What the project says is old while another voice is on its way.
+    let first = !s.sent.any(|one| one.dir == s.pen_dir)
+    let choice = if first && make(.SetVoice(text.clone()), desk) is .Some(one) { Option<zonda_ui.Choice>.Some(one) } else { put_voice(text, before, desk) }
+    // Nothing but spaces where there is nothing: that is what the project has.
+    let .Some(choice) = choice else { s.pen.answered(true); s.pen_for = .None; return }
+    s.sent.push(SentVoice { dir: s.pen_dir.clone(), text, over_other })
+    out.ask(.Edit { tag: TAG_KEEP_VOICE.clone(), transaction: choice.transaction.clone() })
+}
+
+priv fn hold_back(mut s: State, move one: SentVoice, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    s.kept_back.retain(|k| k.dir != one.dir)
+    s.kept_back.push(move one)
+    out.ask(.Say(desk.say("words-voice-not-saved-left")))
+}
+
+/// Before the project is left, or the window closes: what was typed goes into it first.
+pub fn State.finish_writing(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    s.pen.focused = false
+    keep_name(mut s, desk, mut out)
+    keep_hex(mut s, desk, mut out)
+    keep_voice(mut s, desk, mut out)
+}
+
+/// Whether Brand is on the screen.
+priv fn is_here(desk: zonda_ui.Desk) -> bool { desk.layout.is_left_open() && desk.layout.selection.left_tab == .Brand }
+
+/// Keeps the box's words those of the project, and what was typed when Brand is left, in whatever way. The
+/// shell calls it after everything that happens.
+pub fn mind(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let .Some(m) = desk.mirror else { return }
+    if !is_here(desk) && (s.pen.focused || s.hex is .Some(_) || s.name is .Some(_) || s.pen.words is .Written && !s.pen.failed) {
+        s.finish_writing(desk, mut out)
+        s.drop_fields()
+    }
+    let now: Option<(str, u64, u64)> = .Some((m.project_dir.clone(), m.revision, desk.loaded))
+    if now == s.pen_for { return }
+    s.pen_for = now
+    if s.pen_dir == m.project_dir { s.pen.meet(voice_of(m.project)); return }
+    if s.pen.words is .Written { hold_back(mut s, SentVoice { dir: s.pen_dir.clone(), text: s.pen.text() }, desk, mut out) }
+    s.pen_dir = m.project_dir.clone()
+    s.pen.start(voice_of(m.project))
+    for i in 0..s.kept_back.len() {
+        if s.kept_back[i].dir != m.project_dir { continue }
+        if s.kept_back.try_remove(i) is .Some(mine) { s.pen.set_text(mine.text); s.pen.words = .Written; s.pen.failed = true }
+        break
+    }
+}
+
+/// Between two frames: whether to draw anew.
+pub fn State.tend(mut s: State, desk: zonda_ui.Desk, sh: ui.Window) -> bool needs { ui.WindowHost } { s.pen.learn(room_in(desk.layout.resolved_widths()), sh) }
+
+/// The logo's file to read, when Brand shows and it is another one than before.
+pub fn State.next_logo(mut s: State, desk: zonda_ui.Desk) -> Option<LogoJob> {
+    if !is_here(desk) { return .None }
+    let .Some(m) = desk.mirror else { return .None }
+    let media = desk.facts.logo.clone()
+    let key = if media is .Some(one) { "${m.project_dir}\n${one.asset_path}\n${one.sha256}\n${desk.facts.logo_gone}" } else { "" }
+    if key == s.logo_key { return .None }
+    s.logo_key = key.clone()
+    s.logo_unreadable = false
+    let .Some(one) = move media else { return .None }
+    if desk.facts.logo_gone { return .None }
+    .Some(LogoJob { key, project_dir: m.project_dir.clone(), media: move one })
+}
+
+/// Takes in what was read. Says whether to draw anew: false when it is of a logo before this one.
+pub fn State.take_logo(mut s: State, move answer: LogoAnswer, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
+    if answer.key != s.logo_key { return false }
+    if !s.logo_image.is_none() { sh.release_image(s.logo_image); s.logo_image = ui.ImageId.none() }
+    s.logo_unreadable = answer.picture is .None
+    s.logo_shows = answer.key.clone()
+    if move answer.picture is .Some(picture) {
+        s.logo_w = picture.width.to_f32()
+        s.logo_h = picture.height.to_f32()
+        s.logo_image = sh.replace_image(ui.ImageId.none(), picture.pixels.view_of(), picture.width.to_u64(), picture.height.to_u64())
+    }
+    true
+}
+
+/// The logo is named, and its picture can't be shown or put on a page.
+pub fn State.lacks_logo(s: State, desk: zonda_ui.Desk) -> bool { desk.facts.logo_gone || s.logo_unreadable }

@@ -1,0 +1,401 @@
+/// Previews together with the frame: a press on an empty track, and the command bar over the canvas.
+namespace zonda_ui
+
+/// A press and its release at one place.
+fn Eye.click(mut e: Eye, mut app: Shell, x: f32, y: f32) needs { ui.WindowHost, ui.LinuxDesktop } {
+    e.scene.input(mut app, ui.Input.Move { x, y })
+    e.scene.input(mut app, ui.Input.Down { x, y })
+    e.scene.input(mut app, ui.Input.Up { x, y })
+}
+
+/// A press on an empty track while a preview shows, or just after it, ends the preview and lets go of nothing.
+fn try_rest(mut app: Shell, mut eye: Eye, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, player.Media, ui.LinuxGpu
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } fails { Unmet } {
+    app.do_ask(.Layers, .SelectDeliverable(.Some("deliv-reel")))
+    eye.frames(mut app, orders, news, jobs, answers)
+    // The clip has the first fifth of the reel, and in the preview its second half.
+    app.do_ask(.Layers, .Edit { tag: "short", transaction: clip_at(0, SECOND / 5)? })
+    eye.frames(mut app, orders, news, jobs, answers)
+    let (cx, cy) = eye.point("timeline-clip-clip-1", 0.5, 0.5)?
+    eye.click(mut app, cx, cy)
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(app.panels.timeline.selected_clip is .Some(_), "the clip is picked")?
+    let shifted = clip_at(SECOND / 2, SECOND / 2)?
+    for late in [false, true] {
+        app.do_ask(.Layers, ask_for("Shifted", shifted))
+        eye.frames(mut app, orders, news, jobs, answers)
+        sure(app.desk.is_previewing(), "the preview is there")?
+        // Nothing is here, neither in the reel nor in the preview.
+        let (x, y) = eye.point("timeline-lane-video-rail", 0.35, 0.5)?
+        if late { app.do_ask(.Layers, .EndPreview) }
+        eye.click(mut app, x, y)
+        sure(!app.desk.is_previewing() && !app.previews.is_waiting(), "the press ends the preview")?
+        sure(app.panels.timeline.selected_clip is .Some(_) && app.desk.selected_timeline_clip is .Some(_), "the press lets go of nothing")?
+        eye.frames(mut app, orders, news, jobs, answers)
+    }
+    // The same with a press on the picture, which plays the film when no preview is on it.
+    for late in [false, true] {
+        app.do_ask(.Layers, ask_for("Shifted", shifted))
+        eye.frames(mut app, orders, news, jobs, answers)
+        let (x, y) = eye.point("canvas-gpu-viewport", 0.5, 0.5)?
+        if late { app.do_ask(.Layers, .EndPreview) }
+        eye.click(mut app, x, y)
+        sure(!app.desk.is_previewing() && !app.previews.is_waiting() && !app.panels.player.is_playing(), "a press on the picture only ends the preview")?
+        eye.frames(mut app, orders, news, jobs, answers)
+    }
+    let (px, py) = eye.point("canvas-gpu-viewport", 0.5, 0.5)?
+    eye.click(mut app, px, py)
+    sure(app.panels.player.is_playing(), "the next press plays")?
+    eye.click(mut app, px, py)
+    sure(!app.panels.player.is_playing(), "and the one after it pauses")?
+    eye.frames(mut app, orders, news, jobs, answers)
+    let (x, y) = eye.point("timeline-lane-video-rail", 0.35, 0.5)?
+    eye.click(mut app, x, y)
+    sure(app.panels.timeline.selected_clip is .None && app.desk.selected_timeline_clip is .None, "the next press lets go")?
+
+    // The bar that says which part is seen was drawn from the preview too: a drag on it moves nothing.
+    app.panels.timeline.show_part(0, SECOND / 2, zonda.time.Ticks.new(SECOND))
+    app.do_ask(.Layers, ask_for("Shifted", shifted))
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(app.desk.is_previewing(), "the preview is there again")?
+    let (ox, oy) = eye.point("timeline-overview", 0.9, 0.5)?
+    let part = app.panels.timeline.part(zonda.time.Ticks.new(SECOND))
+    eye.scene.input(mut app, ui.Input.Move { x: ox, y: oy })
+    eye.scene.input(mut app, ui.Input.Down { x: ox, y: oy })
+    eye.scene.input(mut app, ui.Input.Move { x: ox + 20.0, y: oy })
+    eye.scene.input(mut app, ui.Input.Up { x: ox + 20.0, y: oy })
+    sure(!app.desk.is_previewing() && app.panels.timeline.part(zonda.time.Ticks.new(SECOND)) == part, "a drag below the lanes only ends the preview")?
+    eye.frames(mut app, orders, news, jobs, answers)
+    eye.click(mut app, ox, oy)
+    sure(app.panels.timeline.part(zonda.time.Ticks.new(SECOND)) != part, "the next one shows another part")?
+    app.panels.timeline.show_part(0, SECOND, zonda.time.Ticks.new(SECOND))
+    eye.frames(mut app, orders, news, jobs, answers)
+
+    // While the playhead is dragged no preview begins.
+    let (rx, ry) = eye.point("video-playhead-track", 0.5, 0.5)?
+    eye.scene.input(mut app, ui.Input.Down { x: rx, y: ry })
+    sure(app.panels.timeline.is_dragging(), "the playhead is dragged")?
+    app.do_ask(.Layers, ask_for("Shifted", shifted))
+    sure(!app.previews.is_waiting(), "no preview begins during a drag")?
+    eye.scene.input(mut app, ui.Input.Up { x: rx, y: ry })
+    app.do_ask(.Layers, ask_for("Shifted", shifted))
+    sure(app.previews.is_waiting(), "one begins after it")?
+}
+
+/// A row of the command bar shows its preview below the bar for as long as it is the chosen one.
+fn try_bar(mut app: Shell, mut eye: Eye, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, player.Media, ui.LinuxGpu
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } fails { Unmet } {
+    app.do_ask(.Layers, .SelectDeliverable(.Some("deliv-deck")))
+    app.do_ask(.Layers, .SelectComposition { id: .Some("comp-deck"), page_id: .Some("two") })
+    eye.frames(mut app, orders, news, jobs, answers)
+    let .Some(m) = app.desk.mirror else { fail Unmet { what: "a project is open" } }
+    let (revision, json) = (m.revision, m.project_json.clone())
+    let cmds = ui.Cmds.new<Msg>()
+    app.on(from_palette(.SetExtraItems { source: "test", items: [
+        zonda_ui.panels.palette.PaletteItem { id: "gild", title: "Zzgild one", category: "Test", action: .Undo, point: .Some(ask_for("Gild", paint("two", GOLD)?)) }
+        zonda_ui.panels.palette.PaletteItem { id: "plain", title: "Zzgild two", category: "Test", action: .Undo }
+    ] }), mut cmds)
+    app.on(Msg.Toggle(.Palette), mut cmds)
+    eye.frames(mut app, orders, news, jobs, answers)
+    let blue = eye.canvas()?
+    sure(eye.slot()[1] >= MENU_BOTTOM.to_f64(), "the canvas is below the bar")?
+    sure(count_of(blue, BLUE) > 5000 && !app.desk.is_previewing(), "the page as it is shows below the bar")?
+
+    app.on(from_palette(.QueryChanged("zzgild")), mut cmds)
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(app.desk.preview.label == "Gild" && app.desk.is_previewing(), "the chosen row shows its preview")?
+    sure(eye.has("preview-says"), "what is shown says that it is a preview, and of what")?
+    let gold = eye.canvas()?
+    sure(eye.slot()[1] >= MENU_BOTTOM.to_f64() && count_of(gold, GOLD) > 5000 && count_of(gold, BLUE) == 0, "the picture below the bar is the preview")?
+    sure(count_of(gold, GOLD) == count_of(blue, BLUE), "it stands where the page stood")?
+
+    app.on(from_palette(.MoveDown), mut cmds)
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(!app.desk.is_previewing() && eye.canvas()? == blue, "a row without one ends it")?
+    sure(!eye.has("preview-says"), "nothing says preview without one")?
+    app.on(from_palette(.MoveUp), mut cmds)
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(app.desk.is_previewing(), "back on the row it shows again")?
+    // Closed while the row is still the chosen one.
+    app.on(Msg.Toggle(.Palette), mut cmds)
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(app.desk.overlay is .None && !app.desk.is_previewing() && !app.previews.is_waiting(), "it ends with the bar")?
+    let .Some(now) = app.desk.mirror else { fail Unmet { what: "a project is open" } }
+    sure(now.revision == revision && now.project_json == json, "the project is as it was")?
+
+    // The project changes below the open bar: the row that is still the chosen one shows the new state.
+    app.on(Msg.Toggle(.Palette), mut cmds)
+    app.on(from_palette(.QueryChanged("zzgild")), mut cmds)
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(app.desk.is_previewing(), "the chosen row shows its preview again")?
+    app.do_ask(.Layers, .Edit { tag: "below", transaction: paint("one", GOLD)? })
+    eye.frames(mut app, orders, news, jobs, answers)
+    eye.frames(mut app, orders, news, jobs, answers)
+    let .Some(newer) = app.desk.mirror else { fail Unmet { what: "a project is open" } }
+    sure(newer.revision > revision, "the project changed")?
+    sure(app.desk.is_previewing() && page_color(app.desk.preview.mirror, "one") == page_color(app.desk.mirror, "one"), "the preview is of the changed project")?
+    // Without that row another one is chosen, and its preview goes.
+    app.on(from_palette(.ClearExtraItems { source: "test" }), mut cmds)
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(!app.desk.is_previewing() && !app.previews.is_waiting(), "it ends with its row")?
+}
+
+test "a press on an empty track ends a preview and keeps what is picked" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi
+    } {
+        assert run_story(.Rest) == 0
+    }
+}
+
+test "the canvas below the command bar shows the preview of the chosen row" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi
+    } {
+        assert run_story(.Bar) == 0
+    }
+}
+
+/// A picture that is gold all over, beside the deck.
+fn save_deck_with_picture(dir: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, zonda.doc.DocError, zonda.time.TimeError } {
+    save_reel_and_deck(dir)?
+    let pixels: Vec<u8> = []
+    for _ in 0u64..64 * 64 { for c in GOLD { pixels.push(c) }; pixels.push(255u8) }
+    let png = zonda.picture.encode_png_bytes(zonda.picture.RgbaImageBuffer { width: 64u32, height: 64u32, pixels: move pixels }) ?? []
+    std.sys.Fs.write("$dir/assets/gold.png", png)?
+    let p = zonda.doc.Project.from_json_str(std.sys.Fs.read_text("$dir/zonda.json")?)?
+    p.media.insert("m-gold", zonda.doc.SmartMedia {
+        id: "m-gold", kind: .Image, storage: .CopiedAsset, asset_path: "assets/gold.png", sha256: zonda.doc.sha256_bytes(png.view_of()), size_bytes: png.len(), width: 64, height: 64
+    })
+    std.sys.write_text("$dir/zonda.json", p.to_json_pretty()?)?
+}
+
+/// One turn of the window's own loop, which draws nothing that nobody said had changed.
+@inline
+fn Eye.turn(mut e: Eye, mut app: Shell, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, player.Media, ui.LinuxGpu
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } {
+    e.now += 16_000_000
+    let changed = app.pump(orders, news, mut e.sh)
+    changed = app.pump_previews(jobs, answers, mut e.sh) || changed
+    e.scene.input(mut app, ui.Input.Tick { now_ns: e.now })
+    if changed { e.scene.invalidate() }
+    let _ = app.refresh_window(mut e.scene, mut e.sh, e.now)
+}
+
+/// A preview that ends brings the page back with the next frame, and it stays when the picture of the preview is
+/// given back.
+fn try_leaving(mut app: Shell, mut eye: Eye, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, player.Media, ui.LinuxGpu
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } fails { Unmet } {
+    app.do_ask(.Layers, .SelectDeliverable(.Some("deliv-deck")))
+    app.desk.layout.selection.left_tab = .Media
+    eye.frames(mut app, orders, news, jobs, answers)
+    for _ in 0u64..5 { eye.turn(mut app, orders, news, jobs, answers) }
+    let before = eye.canvas()?
+    let (blue, green) = (paint("one", BLUE)?, paint("one", GREEN)?)
+    app.do_ask(.Layers, ask_for("Blue", blue))
+    for _ in 0u64..5 { eye.turn(mut app, orders, news, jobs, answers) }
+    sure(app.desk.is_previewing() && count_of(eye.canvas()?, BLUE) > 5000, "the preview shows")?
+    app.do_ask(.Layers, .EndPreview)
+    for _ in 0u64..3 { eye.turn(mut app, orders, news, jobs, answers) }
+    sure(!app.desk.is_previewing(), "it ends")?
+    sure(eye.canvas()? == before, "the page is back at once")?
+    std.sys.Clock.sleep(std.time.millis(1100))
+    for _ in 0u64..5 { eye.turn(mut app, orders, news, jobs, answers) }
+    sure(app.panels.canvas.preview_image.is_none(), "the picture was given back")?
+    sure(eye.canvas()? == before, "the page is still there without the picture of the preview")?
+
+    // From one choice to the one beside it the project doesn't flash up in between, even while the daemon is slow.
+    app.do_ask(.Layers, ask_for("Blue", blue))
+    for _ in 0u64..5 { eye.turn(mut app, orders, news, jobs, answers) }
+    sure(count_of(eye.canvas()?, BLUE) > 5000, "the first choice shows")?
+    app.do_ask(.Layers, .EndPreview)
+    app.do_ask(.Layers, ask_for("Green", green))
+    sure(app.desk.is_previewing() && app.desk.preview.label == "Blue", "the first choice stays until the second is there")?
+    for _ in 0u64..5 { eye.turn(mut app, orders, news, jobs, answers) }
+    sure(count_of(eye.canvas()?, GREEN) > 5000, "the second choice shows")?
+
+    // The place that a preview was asked from is gone, or something lies over it: nobody has to say so.
+    app.desk.layout.selection.left_tab = .Project
+    for _ in 0u64..3 { eye.turn(mut app, orders, news, jobs, answers) }
+    sure(!app.desk.is_previewing() && eye.canvas()? == before, "another tab ends it, and the page is back")?
+    app.do_ask(.Layers, ask_for("Green", green))
+    for _ in 0u64..5 { eye.turn(mut app, orders, news, jobs, answers) }
+    sure(app.desk.is_previewing(), "it shows again")?
+    app.do_ask(.Layers, .Show(.Export))
+    for _ in 0u64..3 { eye.turn(mut app, orders, news, jobs, answers) }
+    sure(!app.desk.is_previewing(), "so does what lies over the window")?
+}
+
+/// Opens `output` beside the files and drags the gold one to its middle. Returns where that is, and the canvas
+/// before. Nobody is asked for anything.
+@inline
+fn drag_gold(output: str, mut app: Shell, mut eye: Eye, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>) -> (f32, f32, Vec<u8>)
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, player.Media, ui.LinuxGpu
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } fails { Unmet } {
+    let before = eye.canvas()?
+    sure(count_of(before, GOLD) == 0, "$output as it is")?
+    let (x, y) = eye.point("media-item-m-gold", 0.5, 0.5)?
+    let (cx, cy) = eye.point("canvas-gpu-viewport", 0.5, 0.5)?
+    eye.scene.input(mut app, ui.Input.Move { x, y })
+    eye.scene.input(mut app, ui.Input.Down { x, y })
+    for i in 0u64..20 {
+        eye.scene.input(mut app, ui.Input.Move { x: cx - 38.0 + i.to_f32() * 2.0, y: cy })
+        eye.turn(mut app, orders, news, jobs, answers)
+        sure(count_of(eye.canvas()?, GOLD) > 1000, "the file is on the canvas in the frame of the move")?
+        sure(!app.desk.is_previewing() && !app.previews.is_waiting() && app.previews.wished_label() is .None && app.errands.is_empty(), "nobody was asked")?
+    }
+    (cx, cy, before)
+}
+
+/// The gold file has a picture, as the thread for those would have made it.
+priv fn learn_gold(mut app: Shell, mut eye: Eye) needs { ui.WindowHost } {
+    let pixels: Vec<u8> = []
+    for _ in 0u64..32 * 32 { for c in GOLD { pixels.push(c) }; pixels.push(255u8) }
+    app.desk.shots.learn("m-gold", "", 1, .Still(eye.sh.replace_image(ui.ImageId.none(), pixels, 32, 32)), .None)
+    eye.scene.invalidate()
+}
+
+/// How many requests `orders` has, how many of them are edits, and the number of the last edit. Takes them out.
+priv fn asked_in(orders: std.sync.Channel<Request>) -> (u64, u64, u64) {
+    let (all, edits, last) = (0u64, 0u64, 0u64)
+    while orders.try_recv() is .Ok(r) { all += 1; if r.order is .Edit { .. } { edits += 1; last = r.id } }
+    (all, edits, last)
+}
+
+/// A file that was let go stays on the canvas until the page, or the film that stands still, has it, and then lies
+/// just there. Is it refused, the page is back at once. One that is pressed comes, and doesn't go again.
+fn try_adding(output: str, mut app: Shell, mut eye: Eye, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, player.Media, ui.LinuxGpu
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } fails { Unmet } {
+    app.do_ask(.Layers, .SelectDeliverable(.Some(output.clone())))
+    app.desk.layout.selection.left_tab = .Media
+    eye.frames(mut app, orders, news, jobs, answers)
+    learn_gold(mut app, mut eye)
+    for _ in 0u64..5 { eye.turn(mut app, orders, news, jobs, answers) }
+    // From here on nothing waits for anything, as with a window.
+    app.desk.headless = false
+    // Nobody takes what is asked for here, so the answer can be made up.
+    let nobody = std.sync.Channel.new<Request>(0)
+    let refused = try drop_and_refuse(output, mut app, mut eye, nobody, news, jobs, answers)
+    std.sync.Channel.release(move nobody)
+    refused?
+
+    let .Some(m) = app.desk.mirror else { fail Unmet { what: "a project is open" } }
+    let revision = m.revision
+    let (mx, my, _) = drag_gold(output, mut app, mut eye, orders, news, jobs, answers)?
+    let whole = count_of(eye.canvas()?, GOLD)
+    // To a corner of the page, which cuts a good deal of it off.
+    let .Some(lies) = app.desk.places.lies else { fail Unmet { what: "the canvas has a place" } }
+    let (cx, cy) = (mx - lies.fitted_rect[2] / 2.0 + 12.0, my - lies.fitted_rect[3] / 2.0 + 9.0)
+    eye.scene.input(mut app, ui.Input.Move { x: cx, y: cy })
+    eye.turn(mut app, orders, news, jobs, answers)
+    let shown = eye.canvas()?
+    sure(count_of(shown, GOLD) > whole / 5 && count_of(shown, GOLD) < whole / 2, "the page cuts it off")?
+    eye.scene.input(mut app, ui.Input.Up { x: cx, y: cy })
+    let (turns, after) = (0u64, 0u64)
+    while after < 20 && turns < 2000 {
+        eye.turn(mut app, orders, news, jobs, answers)
+        // The rounding at its edges may be another, but nothing blinks.
+        sure(!app.desk.shows_preview_picture() && parts_apart(eye.canvas()?, shown) <= 5, "the canvas is the same, also in turn $turns")?
+        if app.desk.mirror is .Some(now) && now.revision > revision && app.desk.laid_file() is .None { after += 1 }
+        turns += 1
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    sure(after == 20 && !app.panels.player.is_playing(), "the project's own picture has the file")?
+
+    // The same by a press.
+    app.do_ask(.Layers, .Undo)
+    turns = 0
+    while turns < 2000 && count_of(eye.canvas()?, GOLD) > 0 { eye.turn(mut app, orders, news, jobs, answers); turns += 1; std.sys.Clock.sleep(std.time.millis(2)) }
+    let (x, y) = eye.point("media-item-m-gold", 0.5, 0.5)?
+    eye.click(mut app, x, y)
+    turns = 0
+    after = 0
+    while after < 20 && turns < 2000 {
+        eye.turn(mut app, orders, news, jobs, answers)
+        let there = count_of(eye.canvas()?, GOLD) > 1000
+        sure(there || after == 0, "a file that was pressed doesn't go again")?
+        if there { after += 1 }
+        turns += 1
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    sure(after == 20, "a file that was pressed is there")?
+}
+
+@inline
+priv fn drop_and_refuse(output: str, mut app: Shell, mut eye: Eye, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, player.Media, ui.LinuxGpu
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } fails { Unmet } {
+    let (cx, cy, before) = drag_gold(output, mut app, mut eye, orders, news, jobs, answers)?
+    sure(asked_in(orders).0 == 0, "the daemon was asked for nothing during the drag")?
+    eye.scene.input(mut app, ui.Input.Up { x: cx, y: cy })
+    for _ in 0u64..3 { eye.turn(mut app, orders, news, jobs, answers) }
+    sure(count_of(eye.canvas()?, GOLD) > 1000, "the file stays while the daemon works")?
+    let (_, edits, id) = asked_in(orders)
+    sure(edits == 1, "it is one step")?
+    app.take_in(.Done { id, outcome: .Err { key: "", reason: "no" } })
+    eye.turn(mut app, orders, news, jobs, answers)
+    sure(eye.canvas()? == before, "after a refusal the page is as it was")?
+}
+
+test "a preview that ends brings the page back with the next frame, and it stays" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi
+    } {
+        assert run_story(.Leaving) == 0
+    }
+}
+
+test "a dropped file stays on the canvas until the page has it, and a refused one goes at once" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi
+    } {
+        assert run_story(.Adding) == 0
+    }
+}
+
+test "a dropped file stays on the canvas until a film that stands still has it" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi
+    } {
+        assert run_story(.AddingToFilm) == 0
+    }
+}
+
+test "a daemon that takes too long is asked again, and one that says no isn't" {
+    assert why_none(.Timeout { phase: "headers" }) == .Outdated && why_none(.HttpStatus { status: 409u16, message: "moved on" }) == .Outdated
+    assert why_none(.HttpStatus { status: 422u16, message: "too large" }) is .Refused(why) && why.contains("too large")
+}

@@ -35,6 +35,18 @@ letters are accepted, with new reference pictures.
   are refused. Every other limit has the same value and message.
 - **The bundled fonts are part of the program** (`#embed` in `bundled_fonts.c`), read from
   `crates/zonda-render/fonts`.
+- **Emojis are painted in colour from a font of ours**, Noto Color Emoji 2.051 in its vector form
+  (COLRv1), so they are sharp at any size and the same on every computer. HarfBuzz reads it and says
+  what to paint (`hb_font_paint_glyph_or_fail`), `paint.blood` paints it with the rasterizer of the
+  letters. It has what this font uses and no more; a test paints all of its glyphs.
+  - `emoji.blood` says which characters are a picture (UTS #51, as in the chat). They are one in any
+    font, a Project's too. U+FE0E asks for the plain sign; where no font of the text has one, the
+    picture is drawn, not a box.
+  - **Only this font is painted.** A Project's fonts are untrusted, and only their outlines are drawn.
+  - It is opened for the first emoji. Other texts never touch it, and their bytes are as before.
+  - An emoji takes from its text's colour only how opaque it is. It has a shadow and no outline. Karaoke
+    lights it at once, and a line is as tall as without it.
+  - A `TextEngine` keeps up to 32 MiB of painted emojis, because captions are drawn again for each frame.
 - **No global state.** Rust keeps font bytes and a measuring engine in statics. Here whoever draws or
   measures owns a `TextEngine` and a `FontCache`.
 
@@ -65,6 +77,9 @@ Rust is copied.
 `tools/blood test apps/text` checks 119 of the written cases against stored answers, without the Rust
 toolchain.
 
+- **Emojis**, painted for the first time: 1 to 1.5 ms at 100 pixels, 3 ms for flags with a coat of arms, 4 to
+  10 ms at 300. Once kept, 0.1 ms and 1 ms. One in a word that grows is painted for each frame.
+
 ## Alternatives rejected
 
 - *FreeType for the outlines:* HarfBuzz already has them. It is only worth adding if hinting is wanted
@@ -73,6 +88,9 @@ toolchain.
 - *The Rust libraries behind a C interface:* equal to the pixel, but Cargo and 60 crates stay in the
   build for good. This is the way back if HarfBuzz fails us.
 - *The HarfBuzz of the system:* every update of a user's machine could wrap a text elsewhere.
+- *Emojis as bitmaps* (`NotoColorEmoji.ttf`): 136 pixels, too few for a post, and twice the size.
+- *Fetching the emoji font like HarfBuzz:* it is 5.0 MB, 3.7 MB in the repository, and changes about
+  once a year. Not worth a build that needs the network.
 - *The text of `ui`:* it breaks lines at spaces only, uses the fonts of the system and knows only the
   simplest scripts.
 
@@ -80,7 +98,8 @@ toolchain.
 
 - The tables and HarfBuzz must be updated together, and some texts will then wrap differently.
 - Reference pictures with text in a bundled font need replacing. Small letters look slightly softer.
-- The licences of HarfBuzz, `parley`, `zeno`, ICU4X's data and the Liberation fonts belong in the
+- Each program that draws text is 5.0 MB larger for the emoji font.
+- The licences of HarfBuzz, `parley`, `zeno`, ICU4X's data and the fonts belong in the
   third-party notices.
 - `bundled_fonts.c` has to point elsewhere when `crates/` goes away.
 - As in Rust, nothing limits the work of shaping a hostile font, only the number of characters and

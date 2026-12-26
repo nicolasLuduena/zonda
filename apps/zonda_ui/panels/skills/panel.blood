@@ -21,6 +21,8 @@ pub enum Msg {
     SetScope(SkillToggleScope)
     Reload
     Toggle(str)
+    /// Puts this skill into the next message.
+    Pick { id: str, name: str }
     /// Somebody selects or copies some of a banner.
     Text(kit.TextAct)
     Nothing
@@ -28,8 +30,9 @@ pub enum Msg {
 
 fn text_msg(move act: kit.TextAct) -> Msg { .Text(move act) }
 
-pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut _cmds: ui.Cmds<zonda_ui.Msg>) {
+pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut cmds: ui.Cmds<zonda_ui.Msg>) {
     match msg {
+        .Pick { id, name } => cmds.send(zonda_ui.from_chat(.PickSkill(zonda_ui.panels.chat.PickedSkill { id: id.clone(), name: name.clone() })))
         .Text(act) => out.answer_text(act)
         .SetScope(scope) => s.model.set_toggle_scope(scope, desk.mirror is .Some(_))
         .Reload => trigger_reload(mut s, desk, mut out)
@@ -358,8 +361,8 @@ priv fn extract_skills_ext(desk: zonda_ui.Desk) -> Option<str> {
 /// Renders the Left Sidebar Skills panel: persistence scope switch + manual Reload control
 /// on one toolbar line, optional error/notice/warnings callout banners, then each Skill with
 /// its localized name, provenance label (`Built-in` / `Global` / `Project override`), and
-/// enable/disable switch.
-pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
+/// enable/disable switch. All of it is at most `high`: the list scrolls in what the rest leaves.
+pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, high: f32 = 416.0) {
     let t = desk.theme
     let has_project = desk.mirror is .Some(_)
     let is_connected = desk.is_connected()
@@ -371,9 +374,12 @@ pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
         probe.name(mut v, "skills-panel")
         probe.note(mut v, .Label, heading_label)
 
-        toolbar_row(mut v, s, desk, has_project, is_connected, reloading)
+        v.row("skills-title", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("words", desk.say("skills-open-tooltip"), v.style(ui.Style { font: kit.font_ui_medium(), color: .Some(t.text_primary) }))
+            toolbar_quiet_button(mut v, "btn-reload-skills", desk.say(if reloading { "skills-reloading-btn" } else { "skills-reload-btn" }), desk.say("skills-reload-tooltip"), !is_connected || reloading, t, .Reload)
+        }
 
-        let room = zonda_ui.pane_widths(mut v, desk).left - 24.0
+        let room = std.num.max(zonda_ui.skills_popover_width(mut v, desk) - 24.0, 80.0)
         if s.model.error_message is .Some(err_msg) {
             zonda_ui.banner(mut v, "skills-error-banner", .Error, err_msg, room, desk, text_msg)
         } else if s.model.status_notice is .Some(notice) {
@@ -390,29 +396,32 @@ pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
         if s.model.skills.is_empty() {
             v.col("skills-empty", ui.Box { w: .Fill, h: .Hug }) { mut v =>
                 probe.name(mut v, "skills-empty")
-                let look = v.style(ui.Style { font: kit.sans(11.5, ui.FACE_REGULAR), color: .Some(t.text_muted) })
+                let look = v.style(ui.Style { font: kit.sans(12.0, ui.FACE_REGULAR), color: .Some(t.text_muted) })
                 v.text_box("text", desk.say("skills-empty"), .Fill, .Hug, look)
             }
+            toolbar_row(mut v, s, desk, has_project)
             return
         }
 
-        skills_list(mut v, s, desk, active_locale, is_connected, reloading)
+        let banners = (if s.model.error_message is .Some(_) || s.model.status_notice is .Some(_) { 1.0f32 } else { 0.0 }) + if s.model.warning_count > 0 { 1.0f32 } else { 0.0 }
+        // The title, the line and the switches below, with the gaps between them.
+        let list_h = std.num.clamp(high - 73.0 - banners * 44.0, 48.0, 310.0)
+        skills_list(mut v, s, desk, active_locale, is_connected, reloading, list_h)
+        zonda_ui.hairline(mut v, "line", t)
+        toolbar_row(mut v, s, desk, has_project)
     }
 }
 
-priv fn toolbar_row(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, has_project: bool, is_connected: bool, reloading: bool) {
+priv fn toolbar_row(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, has_project: bool) {
     let t = desk.theme
     let active_scope = s.model.toggle_scope
     let global_selected = active_scope == .Global
     let project_selected = active_scope == .Project && has_project
-    let can_reload = is_connected && !reloading
 
     let global_label = desk.say(SkillToggleScope.Global.label_key())
     let global_tip = desk.say(SkillToggleScope.Global.tooltip_key())
     let project_label = desk.say(SkillToggleScope.Project.label_key())
     let project_tip = desk.say(SkillToggleScope.Project.tooltip_key())
-    let reload_label = desk.say(if reloading { "skills-reloading-btn" } else { "skills-reload-btn" })
-    let reload_tip = desk.say("skills-reload-tooltip")
 
     v.row("skills-header", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
         probe.name(mut v, "skills-header")
@@ -421,19 +430,18 @@ priv fn toolbar_row(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, has_proj
             scope_button(mut v, "btn-skills-scope-global", global_label, global_tip, global_selected, false, t, .SetScope(.Global))
             scope_button(mut v, "btn-skills-scope-project", project_label, project_tip, project_selected, !has_project, t, .SetScope(.Project))
         }
-        toolbar_quiet_button(mut v, "btn-reload-skills", reload_label, reload_tip, !can_reload, t, .Reload)
     }
 }
 
 priv fn scope_button(mut v: ui.View<Msg>, key: str, label: str, tooltip: str, selected: bool, disabled: bool, t: kit.Theme, move msg: Msg) {
-    let font = kit.sans(12.5, if selected { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
-    let color = if selected { t.accent_amber } else if disabled { t.text_muted } else { t.text_secondary }
+    let font = kit.sans(13.0, if selected { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+    let color = if disabled { t.text_disabled } else if selected { t.accent } else { t.text_secondary }
     let bg = if selected { t.bg_surface_raised } else { ui.Color.clear() }
     let pad = ui.Insets.xy(12.0, 0.0)
     let flags: u8 = if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }
     if disabled {
         let _ = move msg
-        let st = v.style(ui.Style { bg: .Some(bg), corners: .Sharp, pad })
+        let st = v.style(ui.Style { bg: .Some(bg), radius: kit.RADIUS_CONTROL, pad })
         v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
             probe.name(mut v, key)
             probe.note(mut v, .Role, "button")
@@ -453,11 +461,11 @@ priv fn scope_button(mut v: ui.View<Msg>, key: str, label: str, tooltip: str, se
 }
 
 priv fn toolbar_quiet_button(mut v: ui.View<Msg>, key: str, label: str, tooltip: str, disabled: bool, t: kit.Theme, move msg: Msg) {
-    let font = kit.sans(12.5, ui.FACE_REGULAR)
+    let font = kit.sans(13.0, ui.FACE_REGULAR)
     let pad = ui.Insets.xy(12.0, 0.0)
     if disabled {
         let _ = move msg
-        let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), corners: .Sharp, pad })
+        let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), radius: kit.RADIUS_CONTROL, pad })
         v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
             probe.name(mut v, key)
             probe.note(mut v, .Role, "button")
@@ -465,7 +473,7 @@ priv fn toolbar_quiet_button(mut v: ui.View<Msg>, key: str, label: str, tooltip:
             probe.note(mut v, .Help, tooltip)
             probe.note(mut v, .Description, tooltip)
             v.describe(ui.DISABLED, "")
-            let words = v.style(ui.Style { font, color: .Some(t.text_muted) })
+            let words = v.style(ui.Style { font, color: .Some(t.text_disabled) })
             zonda_ui.unbroken(mut v, "label", label, font, words)
         }
         return
@@ -476,18 +484,18 @@ priv fn toolbar_quiet_button(mut v: ui.View<Msg>, key: str, label: str, tooltip:
     probe.note(mut v, .Description, tooltip)
 }
 
-priv fn skills_list(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, active_locale: str, is_connected: bool, reloading: bool) {
+priv fn skills_list(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, active_locale: str, is_connected: bool, reloading: bool, list_h: f32) {
     let enabled_label = desk.say("skills-toggle-enabled")
     let disabled_label = desk.say("skills-toggle-disabled")
     let pending_label = desk.say("skills-toggle-pending")
 
     let ids: Vec<str> = [sk.id.clone() for sk in s.model.skills]
     let segments = allocate_unique_skill_key_segments(ids)
-    let room = std.num.max(zonda_ui.pane_widths(mut v, desk).left - 24.0, 80.0)
+    let room = std.num.max(zonda_ui.skills_popover_width(mut v, desk) - 24.0, 80.0)
 
-    v.col("skills-list-scroll-area", ui.Box { w: .Fill, h: .Hug, max_h: 360.0 }) { mut v =>
+    v.col("skills-list-scroll-area", ui.Box { w: .Fill, h: .Hug, max_h: list_h }) { mut v =>
         probe.name(mut v, "skills-list-scroll-area")
-        v.scroll("skills-list", ui.Box { w: .Fill, h: .Hug, max_h: 360.0, gap: 8.0 }) { mut v =>
+        v.scroll("skills-list", ui.Box { w: .Fill, h: .Hug, max_h: list_h, gap: 8.0 }) { mut v =>
             probe.name(mut v, "skills-list")
             for i in 0..s.model.skills.len() {
                 let skill = s.model.skills[i]
@@ -520,47 +528,53 @@ priv fn skill_row(
     let toggle_tip = desk.say_about(if skill.enabled { "skills-toggle-disable-tooltip" } else { "skills-toggle-enable-tooltip" }, "name", display_name)
     let provenance_label = desk.say(skill.source.badge_key())
 
-    let toggle_font = kit.sans(11.5, ui.FACE_REGULAR)
-    let toggle_w = std.f32.ceil(v.measure_text(toggle_text, toggle_font)) + 8.0 + 36.0
+    let toggle_font = kit.sans(12.0, ui.FACE_REGULAR)
+    let toggle_w = if is_pending { std.f32.ceil(v.measure_text(toggle_text, toggle_font)) + 44.0 } else { 36.0 }
     let title_room = std.num.max(panel_room - toggle_w - 24.0, 40.0)
 
     let item_key = skill_item_element_key(seg)
     let source_key = skill_source_badge_element_key(seg)
     let toggle_key = skill_toggle_element_key(seg)
 
-    v.row(item_key, ui.Box { w: .Fill, h: .Hug, min_h: 38.75, gap: 8.0, align: .Center, justify: .SpaceBetween, style: v.style(ui.Style { pad: ui.Insets.xy(8.0, 4.0) }) }) { mut v =>
+    v.row(item_key, ui.Box { w: .Fill, h: .Hug, min_h: 38.75, gap: 8.0, align: .Center, justify: .SpaceBetween, style: v.style(ui.Style { pad: ui.Insets { right: 4.0 } }) }) { mut v =>
         probe.name(mut v, item_key)
         probe.note(mut v, .Role, "listitem")
         probe.note(mut v, .Label, display_name)
 
-        v.col("title-block", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-            v.row("skill-title-row-$seg", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
-                probe.name(mut v, "skill-title-row-$seg")
-                let name_font = kit.sans(12.0, ui.FACE_MEDIUM)
-                let shown_name = zonda_ui.cut(mut v, display_name, name_font, title_room)
-                let name_look = v.style(ui.Style { font: name_font, color: .Some(if skill.enabled { t.text_primary } else { t.text_muted }) })
-                v.text_box("skill-name-$seg", shown_name, .Fill, .Hug, name_look)
-                probe.name(mut v, "skill-name-$seg")
-                if shown_name != display_name { probe.note(mut v, .Label, display_name) }
+        // Pressing its name puts it into the message. The switch says whether the AI may use it by itself.
+        // One that is off can't be used, and without a project there is no message: then this only says what it does.
+        let can_pick = skill.enabled && desk.mirror is .Some(_)
+        let look = if can_pick { zonda_ui.pressable(ui.Color.clear(), t.bg_surface_hover, t, ui.Insets.xy(6.0, 4.0)) } else { ui.Style { border_w: 2.0, border: .Some(ui.Color.clear()), pad: ui.Insets.xy(6.0, 4.0) } }
+        v.col("skill-pick-$seg", ui.Box { w: .Fill, h: .Hug, gap: 1.0, style: v.style(look) }) { mut v =>
+            if can_pick { v.on_click(Msg.Pick { id: skill.id.clone(), name: display_name.clone() }) } else { v.describe(ui.DISABLED, "") }
+            probe.name(mut v, "skill-pick-$seg")
+            probe.note(mut v, .Role, "button")
+            probe.note(mut v, .Label, display_name)
+            let about = skill.localized_description(active_locale)
+            let tip = if can_pick { "${desk.say("skills-pick-tooltip")}." } else if !skill.enabled { desk.say("skills-off-tooltip") } else { "" }
+            probe.note(mut v, .Help, if about is .Some(all) { "${"$tip $all".trim()}" } else { tip })
+            let name_font = kit.font_ui_medium()
+            zonda_ui.line(mut v, "skill-name-$seg", display_name, name_font, if skill.enabled { t.text_primary } else { t.text_muted }, title_room)
+            probe.name(mut v, "skill-name-$seg")
+            if about is .Some(said) {
+                // About two lines; the tip has all of it.
+                let font = kit.font_small()
+                let short = zonda_ui.cut(mut v, said, font, title_room * 1.8)
+                v.text_box("skill-about-$seg", short, .Fill, .Hug, v.style(ui.Style { font: kit.font_small(), color: .Some(t.text_secondary) }))
+                probe.name(mut v, "skill-about-$seg")
             }
-            v.row("skill-meta-row-$seg", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                probe.name(mut v, "skill-meta-row-$seg")
-                v.rect("skill-toggle-dot-$seg", ui.Box { w: .Fixed { pt: 0.0 }, h: .Fixed { pt: 0.0 } })
-                probe.name(mut v, "skill-toggle-dot-$seg")
-                v.decorative()
-                v.row(source_key, ui.Box { w: .Hug, h: .Hug, align: .Center }) { mut v =>
-                    probe.name(mut v, source_key)
-                    zonda_ui.line(mut v, "text", provenance_label, kit.sans(11.0, ui.FACE_REGULAR), t.text_muted, title_room)
-                }
+            v.row(source_key, ui.Box { w: .Hug, h: .Hug, align: .Center }) { mut v =>
+                probe.name(mut v, source_key)
+                zonda_ui.line(mut v, "text", if skill.enabled { provenance_label } else { "${desk.say("skills-off")} · $provenance_label" }, kit.font_small(), t.text_muted, title_room)
             }
         }
 
-        skill_switch(mut v, toggle_key, skill.enabled, can_toggle, toggle_text, toggle_tip, t, Msg.Toggle(skill.id.clone()))
+        skill_switch(mut v, toggle_key, skill.enabled, can_toggle, toggle_text, toggle_tip, is_pending, t, Msg.Toggle(skill.id.clone()))
     }
 }
 
 /// Direction C flat capsule switch matching `Switch::new(...).label(...).flat()`:
-/// state label on the left, 8pt gap, 36x16 `.Capsule` track with 21x14 `.Capsule` thumb on the right.
+/// the label on the left while it is being changed, 8pt gap, 36x16 `.Capsule` track with 21x14 `.Capsule` thumb on the right.
 priv fn skill_switch(
     mut v: ui.View<Msg>,
     key: str,
@@ -568,29 +582,30 @@ priv fn skill_switch(
     enabled: bool,
     label: str,
     tooltip: str,
+    is_pending: bool,
     t: kit.Theme,
     move msg: Msg,
 ) {
     let track_bg = if !enabled {
         t.bg_input
     } else if checked {
-        t.accent_amber
+        t.accent
     } else {
         t.border_subtle
     }
     let knob_bg = if !enabled {
-        t.text_muted
+        t.text_disabled
     } else if checked {
-        t.accent_amber_ink
+        t.accent_ink
     } else {
         t.text_secondary
     }
-    let font = kit.sans(11.5, ui.FACE_REGULAR)
+    let font = kit.sans(12.0, ui.FACE_REGULAR)
 
     let outer_look = if enabled {
         zonda_ui.pressable(ui.Color.clear(), ui.Color.clear(), t, ui.Insets.all(0.0))
     } else {
-        ui.Style { corners: .Sharp }
+        ui.Style { radius: kit.RADIUS_CONTROL }
     }
 
     v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 16.0 }, gap: 8.0, align: .Center, style: v.style(outer_look) }) { mut v =>
@@ -602,8 +617,9 @@ priv fn skill_switch(
         let flags: u8 = (if checked { ui.CHECKED } else { 0u8 }) | (if !enabled { ui.DISABLED } else { 0u8 })
         if flags != 0u8 { v.describe(flags, "") }
 
-        let words = v.style(ui.Style { font, color: .Some(t.text_muted) })
-        zonda_ui.unbroken(mut v, "label", label, font, words)
+        let words = v.style(ui.Style { font, color: .Some(if enabled { t.text_muted } else { t.text_disabled }) })
+        // How the switch stands says the rest.
+        if is_pending { zonda_ui.unbroken(mut v, "label", label, font, words) }
         let track_st = v.style(ui.Style { bg: .Some(track_bg), corners: .Capsule, pad: ui.Insets.all(1.0) })
         v.row("track", ui.Box { w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 16.0 }, align: .Center, justify: if checked { .End } else { .Start }, style: track_st }) { mut v =>
             v.decorative()

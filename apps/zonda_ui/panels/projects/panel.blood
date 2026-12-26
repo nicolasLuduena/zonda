@@ -1,39 +1,48 @@
-/// Projects (U1): the menu at the top of the resources pane, and below it the list of deliverables.
+/// The project's outputs (deliverables), in the left pane. The list of projects is a scope of the
+/// command bar: see `panels/palette/bar_items.blood`.
 /// Ported from `crates/zonda-ui/src/deliverables.rs`, `deliverables_view.rs`, and the Projects
 /// switcher / deliverables handlers in `shell.rs`.
 namespace zonda_ui.panels.projects
 
-/// How many recent projects the menu lists.
-priv const LISTED: u64 = 6
 priv const TAG_CREATE_DELIVERABLE: str = "deliverables-create"
 priv const TAG_RENAME_DELIVERABLE: str = "deliverables-rename"
+priv const TAG_DELETE_DELIVERABLE: str = "deliverables-delete"
+
+/// The menu that is open: that of New, or with `of` that of one output. `at` is what it hangs from, and
+/// `on` the row that the arrow keys are at.
+pub struct OutputMenu { of: Option<str>, at: ui.Rect, on: Option<u64> = .None }
+
+/// What can be done with one output, in the order of its menu.
+@derive(Copy, Eq, Show)
+pub enum OutputAct { Rename, Duplicate, Delete }
+
+pub const OUTPUT_ACTS: [OutputAct; 3] = [.Rename, .Duplicate, .Delete]
 
 /// Only what nobody else has to know. The list of projects and which one is open is in the `Desk`.
 pub struct State {
-    pub name: str = ""
-    pub folder: str = ""
     pub deliverables: DeliverablesPanelState = DeliverablesPanelState.new()
-    pub create_input: str = ""
     pub rename_input: str = ""
     /// The field for a new name has the keyboard.
     pub rename_typing: bool = false
-}
-
-pub fn State.new(launch: zonda_ui.LaunchConfig) -> State {
-    State { name: launch.new_project_name.clone() ?? "", folder: launch.open_folder_path.clone() ?? "" }
+    pub menu: Option<OutputMenu> = .None
+    /// The output whose row or button has the keyboard.
+    focused: Option<str> = .None
+    /// The same for the pointer.
+    pointed: Option<str> = .None
 }
 
 pub enum Msg {
-    Name(str)
-    Folder(str)
-    Create
-    OpenTyped
-    Open(str)
-    /// One of the fields got the keyboard, or lost it.
-    Typing(bool)
+    /// The field for a new name got the keyboard, or lost it.
     RenameTyping(bool)
-    CreateInput(str)
-    CreateDeliverable(DeliverableCompositionKind)
+    OpenMenu { of: Option<str>, at: ui.Rect }
+    CloseMenu
+    /// An arrow key in the menu, down or up.
+    StepMenu { down: bool }
+    /// The row of the menu with this number, or the one that the arrow keys are at.
+    PickMenu(Option<u64>)
+    CreateDeliverable(NewOutput)
+    Duplicate(str)
+    Delete(str)
     SelectDeliverable(str)
     BeginRename(str)
     RenameInput(str)
@@ -44,29 +53,28 @@ pub enum Msg {
 
 pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut cmds: ui.Cmds<zonda_ui.Msg>) {
     match msg {
-        .Name(text) => s.name = text.clone()
-        .Folder(text) => s.folder = text.clone()
-        .Create => {
-            out.ask(.NewProject { name: s.name.clone(), untitled: desk.say("switcher-default-project-name") })
-            s.name = ""
-        }
-        // Without a path the system's dialog asks for one; its answer comes back to `hear`.
-        .OpenTyped => match s.folder.trim() {
-            "" => out.ask(.PickFolder { tag: "folder", title: desk.say("switcher-open-folder") })
-            path => out.ask(.OpenProject { path: path.clone() })
-        }
-        .Open(path) => out.ask(.OpenProject { path: path.clone() })
-        .Typing(yes) => out.ask(.Typing(yes))
-        .RenameTyping(yes) => { s.rename_typing = yes; out.ask(.Typing(yes)) }
-        .CreateInput(text) => s.create_input = text.clone()
-        .CreateDeliverable(kind) => trigger_create_deliverable(mut s, kind, desk, mut out)
-        .SelectDeliverable(id) => select_deliverable(id, desk, mut out)
-        .BeginRename(id) => begin_rename_deliverable(mut s, id, mut cmds)
+        .OpenMenu { of, at } => { save_open_name(mut s, desk, mut out); s.menu = .Some(OutputMenu { of: of.clone(), at }) }
+        .CloseMenu => s.menu = .None
+        .StepMenu { down } => step_menu(mut s, down)
+        .PickMenu(at) => pick_in_menu(mut s, at, desk, mut out, mut cmds)
+        .Duplicate(id) => duplicate_deliverable(mut s, id, desk, mut out)
+        .Delete(id) => delete_deliverable(id, desk, mut out)
+        // Going elsewhere keeps the new name. Escape is what gives it up.
+        .RenameTyping(yes) => { s.rename_typing = yes; out.ask(.Typing(yes)); if !yes { save_open_name(mut s, desk, mut out) } }
+        .CreateDeliverable(what) => trigger_create_deliverable(mut s, what, desk, mut out)
+        .SelectDeliverable(id) => { save_open_name(mut s, desk, mut out); select_deliverable(id, desk, mut out) }
+        .BeginRename(id) => { save_open_name(mut s, desk, mut out); begin_rename_deliverable(mut s, id, desk, mut cmds) }
         .RenameInput(text) => s.rename_input = text.clone()
         .ConfirmRename => confirm_rename_deliverable(mut s, desk, mut out)
         .CancelRename => cancel_rename_deliverable(mut s)
         .Nothing => {}
     }
+    s.forget_typing(mut out)
+}
+
+/// Gives a new name up, for its field is no longer to be seen.
+fn State.leave(mut s: State, mut out: zonda_ui.Out) {
+    cancel_rename_deliverable(mut s)
     s.forget_typing(mut out)
 }
 
@@ -77,19 +85,20 @@ priv fn State.forget_typing(mut s: State, mut out: zonda_ui.Out) {
 
 pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     match event {
-        .Picked { tag: "folder", paths } => if !paths.is_empty() { out.ask(.OpenProject { path: paths[0].clone() }) }
-        // The dialog could not be shown. A project that didn't open is the frame's to report.
-        .Answer { tag: "folder", result: .Err(reason) } => out.ask(.Say(desk.say_about("switcher-open-failed", "reason", reason)))
         .Answer { tag, result: .Err(_) } if tag == TAG_CREATE_DELIVERABLE => s.deliverables.clear_pending_select()
         .Refused { tag, .. } if tag == TAG_CREATE_DELIVERABLE => s.deliverables.clear_pending_select()
         .ProjectChanged => {
             s.deliverables.reset()
-            s.create_input = ""
             s.rename_input = ""
+            s.menu = .None
+            s.focused = .None
+            s.pointed = .None
             reconcile_deliverables(mut s, desk, mut out)
         }
         .Connected | .Synced { .. } => reconcile_deliverables(mut s, desk, mut out)
         .SelectionChanged => yield_to_picked_composition(desk, mut out)
+        // Whatever opens over the window takes the menu's place.
+        .OverlayChanged { now: .Some(_), .. } => s.menu = .None
         .Disconnected => s.deliverables.clear_pending_select()
         _ => {}
     }
@@ -110,6 +119,7 @@ priv fn reconcile_deliverables(mut s: State, desk: zonda_ui.Desk, mut out: zonda
         prev_selected,
         desk.composition_id,
     )
+    if s.menu is .Some(open) && open.of is .Some(id) && !m.project.deliverables.contains(id) { s.menu = .None }
     if was_renaming && s.deliverables.renaming_id() is .None {
         s.rename_input = ""
     }
@@ -142,63 +152,85 @@ priv fn select_deliverable(deliverable_id: str, desk: zonda_ui.Desk, mut out: zo
     }
 }
 
-priv fn trigger_create_deliverable(
-    mut s: State,
-    kind: DeliverableCompositionKind,
-    desk: zonda_ui.Desk,
-    mut out: zonda_ui.Out,
-) {
-    let .Some(m) = desk.mirror else { return }
-    let raw_input = "${s.create_input.trim()}"
-    let name = if raw_input == "" {
-        let next_idx = m.project.deliverables.len() + 1
-        let args = zonda.i18n.Args.new()
-        args.number("index", next_idx.cast_signed())
-        desk.say_with(kind.default_name_key(), args)
-    } else {
-        raw_input
-    }
-    let default_page_name = desk.say("deliverables-default-page-name")
-    let tx_label = desk.say(kind.create_tx_label_key())
-
-    let built = try build_create_deliverable_transaction(
-        m.project,
-        kind,
-        name,
-        default_page_name,
-        tx_label,
-    )
+/// Sends `built`, or says why there is nothing to send. An output that it makes is selected once it is there.
+priv fn send_new(mut s: State, move built: Result<CreatedDeliverableTx, DeliverableActionError>, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     match move built {
-        .Ok(created) => {
-            let encoded = try created.transaction.to_json_pretty()
-            match move encoded {
-                .Ok(tx_json) => {
-                    s.create_input = ""
-                    s.deliverables.set_pending_select(created.deliverable_id)
-                    out.ask(.Edit { tag: TAG_CREATE_DELIVERABLE, transaction: move tx_json })
-                }
-                .Err(err) => {
-                    let reason = localize_deliverable_action_error(
-                        desk.i18n,
-                        DeliverableActionError.Protocol { reason: err.message() },
-                    )
-                    out.ask(.Say(desk.say_about("tx-dispatch-failed", "reason", reason)))
-                }
-            }
-        }
-        .Err(err) => {
-            let reason = localize_deliverable_action_error(desk.i18n, err)
-            out.ask(.Say(desk.say_about("tx-dispatch-failed", "reason", reason)))
-        }
+        .Ok(made) => if send(made.transaction, TAG_CREATE_DELIVERABLE, desk, mut out) { s.deliverables.set_pending_select(made.deliverable_id) }
+        .Err(err) => refuse(err, desk, mut out)
     }
 }
 
-priv fn begin_rename_deliverable(
-    mut s: State,
-    deliverable_id: str,
-    mut cmds: ui.Cmds<zonda_ui.Msg>,
-) {
-    s.rename_input = ""
+priv fn send(transaction: zonda.proto.Transaction, tag: str, desk: zonda_ui.Desk, mut out: zonda_ui.Out) -> bool {
+    let encoded = try transaction.to_json_pretty()
+    match move encoded {
+        .Ok(json) => { out.ask(.Edit { tag: tag.clone(), transaction: move json }); true }
+        .Err(err) => { refuse(.Protocol { reason: err.message() }, desk, mut out); false }
+    }
+}
+
+priv fn refuse(err: DeliverableActionError, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    out.ask(.Say(desk.say_about("tx-dispatch-failed", "reason", localize_deliverable_action_error(desk.i18n, err))))
+}
+
+priv fn trigger_create_deliverable(mut s: State, what: NewOutput, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let .Some(m) = desk.mirror else { return }
+    let name = free_output_name(m.project, desk.say("outputs-new-${what.name()}"))
+    let built = try build_create_deliverable_transaction(m.project, what, name, desk.say("outputs-page-word"), desk.say("outputs-tx-new-${what.name()}"))
+    send_new(mut s, move built, desk, mut out)
+}
+
+priv fn duplicate_deliverable(mut s: State, id: str, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let .Some(m) = desk.mirror else { return }
+    let .Some(one) = m.project.deliverables.get_view(id) else { return }
+    let name = free_output_name(m.project, desk.say_about("outputs-copy-name", "name", one.name))
+    let built = try build_duplicate_deliverable_transaction(m.project, m.copy_docs, id, name, desk.say_about("outputs-tx-duplicate", "name", one.name))
+    send_new(mut s, move built, desk, mut out)
+}
+
+priv fn delete_deliverable(id: str, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let .Some(m) = desk.mirror else { return }
+    let .Some(one) = m.project.deliverables.get_view(id) else { return }
+    let built = try build_delete_deliverable_transaction(m.project, id, desk.say_about("outputs-tx-delete", "name", one.name))
+    match move built {
+        .Ok(tx) => { let _ = send(tx, TAG_DELETE_DELIVERABLE, desk, mut out) }
+        .Err(err) => refuse(err, desk, mut out)
+    }
+}
+
+/// How many rows the open menu has.
+priv fn OutputMenu.rows(m: OutputMenu) -> u64 { if m.of is .Some(_) { OUTPUT_ACTS.len() } else { NEW_OUTPUTS.len() } }
+
+priv fn step_menu(mut s: State, down: bool) {
+    let .Some(open) = s.menu else { return }
+    let n = open.rows()
+    let on = match open.on { .None => if down { 0 } else { n - 1 }, .Some(at) => if down { (at + 1) % n } else { (at + n - 1) % n } }
+    s.menu = .Some(OutputMenu { on: .Some(on), ..open.clone() })
+}
+
+priv fn pick_in_menu(mut s: State, at: Option<u64>, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut cmds: ui.Cmds<zonda_ui.Msg>) {
+    let .Some(open) = std.mem.take(mut s.menu) else { return }
+    let .Some(i) = (if at is .Some(_) { at } else { open.on }) else { return }
+    if i >= open.rows() { return }
+    let .Some(id) = open.of else { trigger_create_deliverable(mut s, NEW_OUTPUTS[i], desk, mut out); return }
+    match OUTPUT_ACTS[i] {
+        .Rename => begin_rename_deliverable(mut s, id, desk, mut cmds)
+        .Duplicate => duplicate_deliverable(mut s, id, desk, mut out)
+        .Delete => delete_deliverable(id, desk, mut out)
+    }
+}
+
+/// A name that is being typed is kept when somebody goes on with something else, unless it can't be one.
+priv fn save_open_name(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if s.deliverables.renaming_id() is .None { return }
+    if trim_unicode(s.rename_input) != "" { confirm_rename_deliverable(mut s, desk, mut out) }
+    cancel_rename_deliverable(mut s)
+}
+
+/// The name of now is there to be changed.
+priv fn begin_rename_deliverable(mut s: State, deliverable_id: str, desk: zonda_ui.Desk, mut cmds: ui.Cmds<zonda_ui.Msg>) {
+    let .Some(m) = desk.mirror else { return }
+    let .Some(one) = m.project.deliverables.get_view(deliverable_id) else { return }
+    s.rename_input = one.name.clone()
     s.deliverables.begin_rename(deliverable_id)
     cmds.focus(rename_input_id(deliverable_id))
 }
@@ -220,95 +252,9 @@ priv fn confirm_rename_deliverable(mut s: State, desk: zonda_ui.Desk, mut out: z
         tx_label,
     )
     match move built {
-        .Ok(tx) => {
-            let encoded = try tx.to_json_pretty()
-            match move encoded {
-                .Ok(tx_json) => {
-                    s.deliverables.cancel_rename()
-                    s.rename_input = ""
-                    out.ask(.Edit { tag: TAG_RENAME_DELIVERABLE, transaction: move tx_json })
-                }
-                .Err(err) => {
-                    let reason = localize_deliverable_action_error(
-                        desk.i18n,
-                        DeliverableActionError.Protocol { reason: err.message() },
-                    )
-                    out.ask(.Say(desk.say_about("tx-dispatch-failed", "reason", reason)))
-                }
-            }
-        }
+        .Ok(tx) => if send(tx, TAG_RENAME_DELIVERABLE, desk, mut out) { cancel_rename_deliverable(mut s) }
         .Err(.UnchangedName { .. }) => cancel_rename_deliverable(mut s)
-        .Err(err) => {
-            let reason = localize_deliverable_action_error(desk.i18n, err)
-            out.ask(.Say(desk.say_about("tx-dispatch-failed", "reason", reason)))
-        }
-    }
-}
-
-/// The menu.
-pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
-    v.col("projects-switcher-panel", ui.Box { w: .Fill, h: .Hug }) { mut v =>
-        probe.name(mut v, "projects-switcher-panel")
-        // The line below takes the eighth point of the lower edge.
-        v.col("in", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: v.style(ui.Style { pad: ui.Insets { top: 10.0, bottom: 7.0 } }) }) { mut v =>
-            v.col("switcher-actions", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0) }) }) { mut v =>
-                probe.name(mut v, "switcher-actions")
-                new_project(mut v, s, desk)
-                open_folder(mut v, s, desk)
-            }
-            recent(mut v, desk)
-        }
-        zonda_ui.hairline(mut v, "line", desk.theme)
-    }
-}
-
-priv fn new_project(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
-    v.col("new-project-card", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
-        probe.name(mut v, "new-project-card")
-        let hint = desk.say("switcher-new-project-placeholder")
-        zonda_ui.quiet_field(mut v, zonda_ui.QuietField { box_key: "new-project-input-box", key: "new-project-name-input", hint, value: s.name.clone() }, desk.theme, .Create, .Nothing, .Typing(true), .Typing(false)) { move text => Msg.Name(move text) }
-        // Amber marks the one next thing to do. With a project open that is no longer this.
-        let kind: zonda_ui.WideButton = if desk.mirror is .None { .Next } else { .Strong }
-        zonda_ui.wide_button(mut v, "btn-new-project", desk.say("switcher-new-project"), kind, desk.theme, .Create)
-    }
-}
-
-priv fn open_folder(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
-    v.col("open-folder-card", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
-        probe.name(mut v, "open-folder-card")
-        let hint = desk.say("switcher-open-folder-placeholder")
-        zonda_ui.quiet_field(mut v, zonda_ui.QuietField { box_key: "open-folder-input-box", key: "open-folder-path-input", hint, value: s.folder.clone(), mono: true }, desk.theme, .OpenTyped, .Nothing, .Typing(true), .Typing(false)) { move text => Msg.Folder(move text) }
-        zonda_ui.wide_button(mut v, "btn-open-folder", desk.say("switcher-open-folder"), .Plain, desk.theme, .OpenTyped)
-    }
-}
-
-priv fn recent(mut v: ui.View<Msg>, desk: zonda_ui.Desk) {
-    let t = desk.theme
-    v.col("recent-projects-list", ui.Box { w: .Fill, h: .Hug }) { mut v =>
-        probe.name(mut v, "recent-projects-list")
-        let head = v.style(ui.Style { font: kit.sans(11.0, ui.FACE_SEMIBOLD), color: .Some(t.text_muted), pad: ui.Insets { left: 12.0, right: 12.0, bottom: 4.0 } })
-        v.text("heading", desk.say("switcher-recent-heading"), head)
-        if desk.recent.is_empty() {
-            let look = v.style(ui.Style { font: kit.sans(11.5, ui.FACE_REGULAR), color: .Some(t.text_muted), pad: ui.Insets.xy(12.0, 0.0) })
-            v.text_box("recent-projects-empty", desk.say("switcher-recent-empty"), .Fill, .Hug, look)
-            probe.name(mut v, "recent-projects-empty")
-        }
-        for i in 0..std.num.min(desk.recent.len(), LISTED) { recent_row(mut v, i, desk.recent[i], desk) }
-    }
-}
-
-priv fn recent_row(mut v: ui.View<Msg>, i: u64, one: zonda_ui.Recent, desk: zonda_ui.Desk) {
-    let t = desk.theme
-    let active = desk.is_open(one.path)
-    v.col("recent-project-$i", ui.Box { w: .Fill, h: .Hug, gap: 1.0, style: v.style(zonda_ui.pressable(if active { t.bg_surface_raised } else { t.bg_surface }, t.bg_surface_hover, t, ui.Insets.xy(12.0, 5.0))) }) { mut v =>
-        v.on_click(Msg.Open(one.path.clone()))
-        probe.name(mut v, "recent-project-$i")
-        probe.note(mut v, .Role, "button")
-        probe.note(mut v, .Label, one.title)
-        v.describe(if active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
-        let room = zonda_ui.pane_widths(mut v, desk).left - 24.0
-        zonda_ui.line(mut v, "title", one.title, kit.sans(12.0, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }), t.text_primary, room)
-        zonda_ui.line(mut v, "path", shown_path(one.path, desk.headless), kit.mono_tabular(10.0), t.text_muted, room)
+        .Err(err) => refuse(err, desk, mut out)
     }
 }
 
@@ -335,13 +281,7 @@ priv fn active_deliverable_item(desk: zonda_ui.Desk) -> Option<DeliverableListIt
         return .None
     }
     let .Some(deliv) = m.project.deliverables.get_view(resolved_id) else { return .None }
-    let kind: DeliverableCompositionKind = if desk.is_timed(deliv.composition_id) { .Timed } else { .Static }
-    .Some(DeliverableListItem {
-        id: resolved_id.clone()
-        name: deliv.name.clone()
-        kind
-        is_active: true
-    })
+    .Some(item_of(m.project, resolved_id, deliv, true))
 }
 
 test "display_project_path_and_active_deliverable_item" {

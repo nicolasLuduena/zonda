@@ -191,7 +191,8 @@ pub fn ReadOnlyMirror.reconcile_ws_event_with(
             | .MediaJobEvent { .. }
             | .SwitchProjectRequested { .. }
             | .ProjectsListUpdated
-            | .TurnReceiptUpdated { .. } => .None,
+            | .TurnReceiptUpdated { .. }
+            | .ChatTitleUpdated { .. } => .None,
         .Diff { project_dir, base_revision, revision, diff_json } => {
             if project_dir != m.project_dir {
                 return .None
@@ -440,20 +441,7 @@ pub fn parse_project_snapshot(resp_json: str) -> ProjectSnapshot fails { ClientE
             if !(ck is .Object) {
                 fail ClientError.MalformedJson { detail: "snapshot copy_docs must be a JSON object" }
             }
-            let cd_iter: std.json.Cursor = f.value
-            loop {
-                let cnf: Option<std.json.Field> = try { cd_iter.next_field()? } catch {
-                    std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "snapshot invalid copy_docs" },
-                }
-                let .Some(cf) = cnf else { break }
-                let k: str = try { cf.key_str()? } catch {
-                    std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "snapshot invalid copy_docs key" },
-                }
-                let v: str = try { cf.value.as_str()? } catch {
-                    std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "snapshot invalid copy_docs value" },
-                }
-                copy_docs.insert(move k, move v)
-            }
+            copy_docs = parse_copy_docs(f.value)?
         } else if f.key_eq("missing_media") {
             let mk: std.json.Kind = try { f.value.kind()? } catch {
                 std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "snapshot invalid missing_media" },
@@ -487,6 +475,88 @@ pub fn parse_project_snapshot(resp_json: str) -> ProjectSnapshot fails { ClientE
         copy_docs,
         missing_media_json,
     }
+}
+
+/// The texts of a project's Copy Docs by their paths, from the object `cur` is at.
+priv fn parse_copy_docs(cur: std.json.Cursor) -> Map<str, str> fails { ClientError } {
+    let docs: Map<str, str> = Map.new()
+    let iter: std.json.Cursor = cur
+    loop {
+        let nf: Option<std.json.Field> = try { iter.next_field()? } catch {
+            std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "snapshot invalid copy_docs" },
+        }
+        let .Some(f) = nf else { break }
+        let k: str = try { f.key_str()? } catch {
+            std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "snapshot invalid copy_docs key" },
+        }
+        let v: str = try { f.value.as_str()? } catch {
+            std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "snapshot invalid copy_docs value" },
+        }
+        docs.insert(move k, move v)
+    }
+    docs
+}
+
+/// What a preview shows: the project after a transaction, given as JSON for `/v1/projects/tx`, or
+/// as the version with this snapshot id has it.
+@derive(Eq, Show)
+pub enum PreviewChange {
+    Transaction(str)
+    Snapshot(str)
+}
+
+/// The answer of `POST /v1/projects/preview`. `revision` is the one the project still has.
+@derive(Eq, Show)
+pub struct ProjectPreview {
+    pub project_dir: str
+    pub revision: u64
+    pub project_json: str
+    pub copy_docs: Map<str, str>
+}
+
+/// Asks what `change` would make of the project at `revision`. The project stays as it is.
+pub fn fetch_project_preview(
+    client: DaemonClient,
+    project_dir: str,
+    revision: u64,
+    change: PreviewChange,
+) -> ProjectPreview needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClientError } {
+    validate_no_traversal(project_dir)?
+    let what = match change {
+        .Transaction(json) => "\"transaction\":$json",
+        .Snapshot(id) => "\"snapshot_id\":${std.json.encode(id)}",
+    }
+    let resp_json = client.call("/v1/projects/preview", .Some("{\"project_dir\":${std.json.encode(project_dir)},\"revision\":$revision,$what}"))?
+    let preview = parse_project_preview(resp_json)?
+    if preview.revision != revision { fail ClientError.MalformedJson { detail: "preview of another revision" } }
+    preview
+}
+
+/// Strictly parses the answer of `POST /v1/projects/preview`.
+pub fn parse_project_preview(resp_json: str) -> ProjectPreview fails { ClientError } {
+    validate_json_depth(resp_json, DEFAULT_MAX_PROTO_JSON_DEPTH)?
+    let project_dir: Option<str> = .None
+    let revision: Option<u64> = .None
+    let project_json: Option<str> = .None
+    let copy_docs: Map<str, str> = Map.new()
+    try {
+        let iter = std.json.Cursor.new(resp_json)
+        while iter.next_field()? is .Some(f) {
+            if f.key_eq("project_dir") { project_dir = .Some(f.value.as_str()?) }
+            else if f.key_eq("revision") { revision = .Some(f.value.as_u64()?) }
+            else if f.key_eq("project") && f.value.kind()? is .Object { project_json = .Some(std.text.from_utf8_slice(f.value.raw()?)?) }
+            else if f.key_eq("copy_docs") && f.value.kind()? is .Object { copy_docs = parse_copy_docs(f.value)? }
+            else { fail ClientError.MalformedJson { detail: "unknown or invalid field in project preview" } }
+        }
+    } catch {
+        std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "malformed project preview" },
+        std.Malformed { at } => fail ClientError.InvalidUtf8 { at },
+        e => fail e,
+    }
+    let .Some(pd) = project_dir else { fail ClientError.MalformedJson { detail: "preview missing project_dir" } }
+    let .Some(rv) = revision else { fail ClientError.MalformedJson { detail: "preview missing revision" } }
+    let .Some(pj) = project_json else { fail ClientError.MalformedJson { detail: "preview missing project" } }
+    ProjectPreview { project_dir: pd, revision: rv, project_json: pj, copy_docs }
 }
 
 /// Strictly parses a `TranscriptDocResponse` JSON payload (`deny_unknown_fields`).

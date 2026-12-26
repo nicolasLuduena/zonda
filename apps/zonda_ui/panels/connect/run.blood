@@ -1,0 +1,205 @@
+/// One AI being connected: it is got ready, somebody signs in, and it is connected. Each step starts the
+/// next, and an answer that belongs to an earlier call counts for nothing.
+namespace zonda_ui.panels.connect
+
+/// How long "All set" stands there.
+priv const DONE_MS: u64 = 1000
+/// How often a sign-in somewhere else is looked for.
+priv const LOOK_AGAIN_MS: u64 = 4000
+/// How often a run looks at the clock.
+priv const TICK_MS: u64 = 250
+
+@derive(Copy, Eq, Show)
+pub enum Step { Prepare, SignIn, Done }
+
+/// What went wrong with a step: the message, and what the agent said.
+@derive(Eq, Show)
+pub struct Problem { key: str, details: str = "" }
+
+pub struct Run {
+    ai: zonda.chats.AgentProfileKind
+    step: Step
+    /// Getting it ready was needed, so its line shows.
+    was_prepared: bool = false
+    /// An install was tried already.
+    was_installed: bool = false
+    /// It waits for the answer to a look at all the AIs that is still out.
+    waits_for_look: bool = false
+    /// The call that is out, so that it can be ended. Its answer comes under this tag.
+    call: Option<str> = .None
+    methods: Vec<zonda_ui.panels.chat.AgentAuthMethod> = []
+    /// How the person signs in.
+    method: Option<zonda_ui.panels.chat.AgentAuthMethod> = .None
+    problem: Option<Problem> = .None
+    shows_ways: bool = false
+    shows_details: bool = false
+    was_copied: bool = false
+    /// Since the last thing that has to be waited for.
+    waited_ms: u64 = 0
+}
+
+pub fn Run.is_over(r: Run) -> bool { r.step is .Done || r.problem is .Some(_) }
+
+/// The person signs in somewhere else, and Zonda looks every now and then whether they did.
+fn Run.is_elsewhere(r: Run) -> bool { r.step is .SignIn && r.method is .Some(m) && !(m.kind is .Browser) }
+
+fn Run.fail_with(mut r: Run, key: str, details: str) {
+    r.call = .None
+    r.waits_for_look = false
+    r.problem = .Some(Problem { key: if is_offline(details) { "connect-problem-offline" } else { key.clone() }, details: clean(details) })
+}
+
+fn status_body(ai: zonda.chats.AgentProfileKind) -> str { "{\"profile\":${zonda_ui.json_text(zonda_ui.panels.chat.profile_as_str(ai))}}" }
+
+/// Starts to connect this AI, or uses it at once when it can be used already.
+fn State.connect(mut s: State, ai: zonda.chats.AgentProfileKind, mut out: zonda_ui.Out) {
+    s.end_run(mut out)
+    s.is_picking = false
+    if s.status_of(ai) is .Some(.Ready) { s.take_into_use(ai, mut out); return }
+    let run = Run { ai, step: .Prepare }
+    match s.status_of(ai) {
+        .Some(.SignedOut) => {
+            run.methods = s.methods_of(ai)
+            s.run = .Some(move run)
+            s.sign_in(.None, mut out)
+            return
+        }
+        .Some(.Checking) => { run.was_prepared = true; run.waits_for_look = true; s.run = .Some(move run) }
+        .Some(.NotInstalled { .. }) | .Some(.NpmMissing) | .Some(.InstallFailed { .. }) => { run.was_prepared = true; s.run = .Some(move run); s.install(mut out) }
+        _ => { run.was_prepared = true; s.run = .Some(move run); s.check(mut out) }
+    }
+}
+
+priv fn State.call(mut s: State, route: str, body: str, mut out: zonda_ui.Out) {
+    let .Some(run) = s.run.clone() else { return }
+    s.serial += 1
+    let tag = "$TAG_RUN:${s.serial}"
+    run.call = .Some(tag.clone())
+    run.waited_ms = 0
+    run.problem = .None
+    run.shows_details = false
+    s.run = .Some(move run)
+    out.call(tag, route, .Some(body.clone()))
+}
+
+fn State.check(mut s: State, mut out: zonda_ui.Out) {
+    let .Some(run) = s.run.clone() else { return }
+    s.call("/v1/chats/agent-status", status_body(run.ai), mut out)
+}
+
+priv fn State.install(mut s: State, mut out: zonda_ui.Out) {
+    let .Some(run) = s.run.clone() else { return }
+    run.was_installed = true
+    let ai = run.ai
+    s.run = .Some(move run)
+    s.call("/v1/chats/agent-install", status_body(ai), mut out)
+}
+
+/// Goes on to signing in, the way that `method_id` names or else the best one there is: in the browser
+/// where that works.
+fn State.sign_in(mut s: State, method_id: Option<str>, mut out: zonda_ui.Out) {
+    let .Some(run) = s.run.clone() else { return }
+    if run.call is .Some(tag) { out.ask(.CancelCall { tag: tag.clone() }) }
+    run.call = .None
+    run.step = .SignIn
+    run.problem = .None
+    run.shows_ways = false
+    run.shows_details = false
+    run.was_copied = false
+    run.waited_ms = 0
+    let chosen: Option<zonda_ui.panels.chat.AgentAuthMethod> = .None
+    for m in run.methods {
+        let fits = if method_id is .Some(id) { m.id == id } else { m.kind is .Browser }
+        if fits { chosen = .Some(m.clone()); break }
+    }
+    if chosen is .None && !run.methods.is_empty() { chosen = .Some(run.methods[0].clone()) }
+    run.method = chosen.clone()
+    let ai = run.ai
+    s.run = .Some(move run)
+    if chosen is .Some(m) && !(m.kind is .Browser) { return }
+    let id: Option<str> = if chosen is .Some(m) { .Some(m.id.clone()) } else { .None }
+    s.call("/v1/chats/agent-sign-in", zonda_ui.panels.chat.agent_sign_in_request_body(ai, id, .None), mut out)
+}
+
+/// Ends what is going on, with the call that is out.
+fn State.end_run(mut s: State, mut out: zonda_ui.Out) {
+    let .Some(run) = std.mem.replace(mut s.run, .None) else { return }
+    if run.call is .Some(tag) { out.ask(.CancelCall { tag: tag.clone() }) }
+    if run.waits_for_look { s.end_look(run.ai, mut out) }
+}
+
+/// Goes on with what is known now of the AI that is being connected. `report` is what the daemon said
+/// about it.
+fn State.advance(mut s: State, report: zonda_ui.panels.chat.AgentStatusReport, mut out: zonda_ui.Out) {
+    let detail = report.detail.clone()
+    let .Some(run) = s.run.clone() else { return }
+    let ai = run.ai
+    run.call = .None
+    run.waits_for_look = false
+    let status = s.status_of(ai) ?? .Failed { reason: "" }
+    match status {
+        .Ready => {
+            run.step = .Done
+            run.problem = .None
+            run.waited_ms = 0
+            s.run = .Some(move run)
+            s.take_into_use(ai, mut out)
+            return
+        }
+        .SignedOut => {
+            let methods = s.methods_of(ai)
+            if !methods.is_empty() { run.methods = move methods }
+            if !(run.step is .SignIn) { s.run = .Some(move run); s.sign_in(.None, mut out); return }
+            let is_browser = run.method is .None || run.method is .Some(m) && m.kind is .Browser
+            if is_browser {
+                // An agent that can't open the browser here says so by asking for something else.
+                let turned: Option<str> = .None
+                if run.method is .Some(now) {
+                    for m in run.methods { if m.id == now.id && !(m.kind is .Browser) { turned = .Some(m.id.clone()) } }
+                } else if !run.methods.any(|m| m.kind is .Browser) && !run.methods.is_empty() {
+                    // No way was known, so none was named, and this one has none in the browser.
+                    turned = .Some(run.methods[0].id.clone())
+                }
+                if turned is .Some(_) { s.run = .Some(move run); s.sign_in(turned, mut out); return }
+                run.fail_with(if report.timed_out { "connect-problem-late" } else { "connect-problem-refused" }, detail)
+            }
+            // Somewhere else nobody has signed in yet: it is looked again in a while.
+            run.waited_ms = 0
+        }
+        .NotInstalled { .. } => {
+            if run.was_installed { run.step = .Prepare; run.fail_with("connect-problem-start", detail) }
+            else { run.step = .Prepare; run.was_prepared = true; s.run = .Some(move run); s.install(mut out); return }
+        }
+        .NpmMissing => { run.step = .Prepare; run.fail_with("connect-problem-node", detail) }
+        .InstallFailed { reason } => { run.step = .Prepare; run.fail_with("connect-problem-download", reason) }
+        .Failed { reason } => {
+            if run.is_elsewhere() { run.waited_ms = 0 } else { run.fail_with(if run.step is .SignIn { "connect-problem-refused" } else { "connect-problem-start" }, reason) }
+        }
+        .Checking | .Installing => {}
+    }
+    s.run = .Some(move run)
+}
+
+/// Asks to be woken while there is something to wait for. Only one message is on its way at a time.
+fn State.keep_time(mut s: State, mut cmds: ui.Cmds<zonda_ui.Msg>) {
+    let waits = s.run is .Some(run) && run.problem is .None
+    if !waits || s.is_ticking { return }
+    s.is_ticking = true
+    cmds.after(std.time.millis(TICK_MS.cast_signed()), zonda_ui.from_connect(.Tick))
+}
+
+fn State.tick(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut cmds: ui.Cmds<zonda_ui.Msg>) {
+    s.is_ticking = false
+    let .Some(run) = s.run.clone() else { return }
+    run.waited_ms += TICK_MS
+    let is_done = run.step is .Done && run.waited_ms >= DONE_MS
+    let looks_again = run.is_elsewhere() && run.call is .None && run.problem is .None && run.waited_ms >= LOOK_AGAIN_MS
+    s.run = .Some(move run)
+    if is_done {
+        s.run = .None
+        // The next thing to do is to say what to make, unless they are busy with something else.
+        let is_free = desk.mirror is .Some(_) && desk.overlay is .None && desk.over_canvas is .None && !desk.typing && desk.layout.selection.active_chat_tab == .Chat
+        if is_free { cmds.focus(zonda_ui.panels.chat.composer_input_id()) }
+    }
+    if looks_again { s.check(mut out) }
+}

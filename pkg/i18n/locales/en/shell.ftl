@@ -32,17 +32,11 @@ switcher-open-failed = Could not open project: { $reason }
 switcher-create-failed = Could not create project: { $reason }
 
 # Workspace stage (U1 shell readiness)
-stage-empty-title = Start a project
-stage-empty-subtitle = Name a new project in the sidebar, or open an existing folder.
 stage-project-path-label = WORKSPACE PATH
 stage-mirror-heading = READ-ONLY MIRROR
 stage-deliverables-count = { $count ->
-    [one] 1 deliverable
-   *[other] { $count } deliverables
-}
-stage-compositions-count = { $count ->
-    [one] 1 composition
-   *[other] { $count } compositions
+    [one] 1 output
+   *[other] { $count } outputs
 }
 stage-ws-live = WS Live
 stage-ws-syncing = Syncing…
@@ -54,26 +48,26 @@ layout-mode-chat-first-tooltip = Chat in the center, preview on the right
 layout-mode-editor-first = Editor-First
 layout-mode-editor-first-tooltip = Preview and timeline in the center, chat on the right
 
-splitter-left-center-label = Resize Resources and Center pane
+splitter-left-center-label = Resize the left pane
 splitter-left-center-tooltip = Drag to resize. Double-click to reset.
-splitter-center-right-label = Resize Center and Right pane
+splitter-center-right-label = Resize the right pane
 splitter-center-right-tooltip = Drag to resize. Double-click to reset.
 
 # Resizable workspace pane slots (U2a containers for U3–U5)
-pane-resources-title = RESOURCES
+pane-resources-title = Project, media and brand
 pane-resources-subtitle = Project deliverables, layers, media, presets, and skills
 pane-chat-copy-title = Chat & Copy
 pane-chat-copy-subtitle = ACP assistant turns, copy docs, and creative workflow
-pane-chat-inspector-title = Chat & Inspector
+pane-chat-inspector-title = Chat and edit
 pane-chat-inspector-subtitle = Compact assistant thread and property inspector
 pane-canvas-compact-title = Canvas & Preview
 pane-canvas-compact-subtitle = Live composition viewport with compact timeline & slide strip
-pane-canvas-studio-title = Canvas & Multi-Track Timeline
+pane-canvas-studio-title = Canvas
 pane-canvas-studio-subtitle = Primary 120Hz viewport and multi-track timeline stage
 pane-canvas-mode-compact = Compact
 pane-canvas-mode-expanded = Studio
 pane-viewport-ready-title = Nothing to preview
-pane-viewport-ready-subtitle = Create or select a deliverable to see it here.
+pane-viewport-ready-subtitle = Create or select an output to see it here.
 pane-timeline-compact-heading = COMPACT TIMELINE / SLIDE STRIP
 pane-timeline-multitrack-heading = MULTI-TRACK TIMELINE
 timeline-track-video = Video
@@ -90,9 +84,9 @@ resource-slot-ready-hint = Workspace slot ready for project resources.
 
 # Chat & Inspector sub-tabs (U5a–U5e)
 chat-tab-chat = Chat
-chat-tab-copy = Copy Doc
+chat-tab-copy = Caption
 chat-tab-transcript = Transcript
-chat-tab-inspector = Inspector
+chat-tab-inspector = Edit
 chat-slot-ready-hint = Select a project or send an ACP prompt to drive non-destructive transactions.
 chat-composer-placeholder = Ask Zonda to edit, arrange, or caption…
 
@@ -100,10 +94,10 @@ chat-composer-placeholder = Ask Zonda to edit, arrange, or caption…
 locale-display-name = English
 
 # Command Palette (U2b)
-palette-dialog-label = Command Palette
-palette-search-placeholder = Type a command or search projects…
-palette-no-results = No matching commands
-palette-footer-hints = ↑↓ Navigate · ↵ Run · Esc Close
+palette-dialog-label = Command bar
+palette-search-placeholder = Search, or ask for a change
+palette-no-results = Nothing found
+palette-footer-hints = ↑↓ Choose · Enter Run · Esc Close
 palette-hint-esc = ESC
 palette-disabled-badge = Unavailable
 palette-active-project-badge = Active
@@ -115,13 +109,13 @@ palette-results-count = { $count ->
 # Registered commands (first-use scope)
 cmd-category-project = Project
 cmd-category-edit = Edit
-cmd-category-locale = Locale
+cmd-category-locale = Language
 cmd-project-create-title = New Project
-cmd-project-switch-title = Switch Project
+cmd-project-switch-title = Switch project
 cmd-project-switch-item = Switch Project: { $title }
 cmd-edit-undo-title = Undo
 cmd-edit-redo-title = Redo
-cmd-locale-switch-title = Switch Locale: { $name } ({ $tag })
+cmd-locale-switch-title = Switch language: { $name } ({ $tag })
 cmd-arg-project-name = Project name
 cmd-arg-project-path = Project path
 palette-undo-failed = Could not undo: { $reason }
@@ -130,7 +124,7 @@ palette-commands-failed = Could not load commands: { $reason }
 palette-command-unsupported = Command "{ $id }" is not supported by this version of Zonda.
 
 # Static GPU Canvas Viewport & Multi-Page Slide Strip (U4a)
-pane-canvas-static-title = Canvas & Slide Strip
+pane-canvas-static-title = Canvas and pages
 pane-canvas-static-subtitle = Static 120Hz GPU viewport and multi-page slide strip
 viewport-static-badge = Static · t = 0
 viewport-gpu-aria-label = Composition preview
@@ -155,7 +149,7 @@ tx-dispatch-failed = Could not apply edit: { $reason }
 edit-refused-other-project = Not applied: “{ $project }” was no longer the open project. Open “{ $project }” and try again.
 
 # 120Hz In-Process Video Playback, Transport & HUD Telemetry (U4c)
-pane-canvas-video-title = Video Viewport & Transport
+pane-canvas-video-title = Canvas and timeline
 pane-canvas-video-subtitle = 120Hz in-process YUV420P playback and zero-rebuild telemetry
 viewport-video-aria-label = Video preview
 viewport-video-fps-badge = { $fps } fps · YUV420P
@@ -176,9 +170,9 @@ video-playhead-track-label = Timeline playhead progress
 timeline-track-overlay = Overlay
 timeline-action-split = Split
 timeline-action-split-tooltip = Split selected clip at exact playhead tick
-timeline-action-trim-in = Trim In
+timeline-action-trim-in = Trim the start
 timeline-action-trim-in-tooltip = Trim selected clip start in exact timeline ticks
-timeline-action-trim-out = Trim Out
+timeline-action-trim-out = Trim the end
 timeline-action-trim-out-tooltip = Trim selected clip end in exact timeline ticks
 timeline-action-move-left = Move ←
 timeline-action-move-left-tooltip = Nudge selected clip earlier on the track
@@ -200,11 +194,11 @@ deliverable-switch-tooltip = Switch to { $name }
 
 # Brand Kits & Platform Presets (U3d)
 cmd-category-brand-kit = Brand Kit
-cmd-category-platform-preset = Preset
+cmd-category-platform-preset = Size
 cmd-brand-kit-apply-title = Apply Brand Kit
 cmd-brand-kit-apply-item = Apply Brand Kit: { $name }
-cmd-platform-preset-apply-title = Apply Platform Preset
-cmd-platform-preset-apply-item = Apply Platform Preset: { $name }
+cmd-platform-preset-apply-title = Change the size
+cmd-platform-preset-apply-item = Change the size to { $name }
 cmd-arg-brand-kit-id = Brand Kit ID
 cmd-arg-brand-kit-name = Brand Kit name
 cmd-arg-preset-id = Platform Preset ID
@@ -213,65 +207,62 @@ cmd-arg-preset-dimensions = Canvas dimensions
 cmd-arg-composition-id = Composition ID
 
 brand-presets-brand-kits-heading = Brand kits
-brand-presets-platform-presets-heading = Platform presets
+brand-presets-platform-presets-heading = Sizes
 brand-presets-active-badge = Active
 brand-presets-reload = Reload
-brand-presets-reload-tooltip = Reload brand presets
-brand-presets-no-project = Open a project to apply Brand Kits and Platform Presets.
-brand-presets-no-composition = Add a composition to apply Platform Presets.
+brand-presets-reload-tooltip = Read the list of sizes again
+brand-presets-no-project = Open a project to choose its size.
+brand-presets-no-composition = Nothing to size yet. Ask your AI for a post, a story or a video.
 brand-presets-empty-kits = No brand kits found.
-brand-presets-empty-presets = No platform presets found.
+brand-presets-empty-presets = No sizes found.
 brand-presets-dimensions-label = { $width } × { $height }
 brand-kit-apply-tooltip = Apply { $name }
-platform-preset-apply-tooltip = Resize to { $name } ({ $width } × { $height })
+platform-preset-apply-tooltip = Make it { $name } ({ $width } × { $height })
 brand-kit-apply-failed = Could not apply Brand Kit: { $reason }
-platform-preset-apply-failed = Could not apply Platform Preset: { $reason }
+platform-preset-apply-failed = Could not change the size: { $reason }
 plugins-fetch-failed = Could not load plugins: { $reason }
 
 # Time Travel Snapshot Drawer & Command Palette integration (U5d)
-cmd-category-history = History
-cmd-snapshot-open-title = Time Travel: Open Snapshots
-cmd-snapshot-create-title = Time Travel: Create Snapshot
-cmd-snapshot-restore-title = Time Travel: Restore Snapshot
-cmd-snapshot-restore-item = Restore Snapshot: { $label }
-cmd-arg-snapshot-label = Checkpoint label
-cmd-arg-snapshot-id = Snapshot ID
-time-travel-trigger-tooltip = Snapshots, undo and redo ({ $shortcut })
-time-travel-drawer-title = Snapshots
-time-travel-drawer-subtitle = Named checkpoints & auto AI-turn .zonda/history.db snapshots
+cmd-category-history = Versions
+cmd-snapshot-open-title = All versions
+cmd-snapshot-create-title = Save a version
+cmd-snapshot-restore-title = Go back to a version
+cmd-arg-snapshot-label = Name of the version
+cmd-arg-snapshot-id = ID of the version
+time-travel-trigger-tooltip = Saved versions ({ $shortcut } for all)
+time-travel-drawer-title = Versions
 time-travel-close-label = Close
-time-travel-label-placeholder = Checkpoint name…
-time-travel-create-btn = Save checkpoint
-time-travel-default-label = Checkpoint Rev { $rev }
+time-travel-label-placeholder = Name this version…
+time-travel-create-btn = Save
+time-travel-default-label = Version of { $when }
 time-travel-filter-all = All ({ $count })
-time-travel-filter-named = Named ({ $count })
-time-travel-filter-auto = Auto AI ({ $count })
-time-travel-kind-named = Named
-time-travel-kind-auto = Auto AI
-time-travel-restore-btn = Restore
-time-travel-restore-tooltip = Restore the project to this snapshot
-time-travel-empty = No snapshots yet. Save a checkpoint, or run an agent turn.
-time-travel-created-notice = Saved checkpoint: { $label }
-time-travel-restored-notice = Restored snapshot: { $label }
-time-travel-fetch-failed = Could not load snapshots: { $reason }
-time-travel-create-failed = Could not create checkpoint: { $reason }
-time-travel-restore-failed = Could not restore snapshot: { $reason }
-time-travel-invalid-label = Invalid checkpoint name: { $reason }
-time-travel-err-label-control = Checkpoint name cannot contain control characters.
-time-travel-err-label-empty = Checkpoint name cannot be empty.
-time-travel-err-label-too-long = Checkpoint name exceeds 256 bytes.
+time-travel-filter-named = Yours ({ $count })
+time-travel-filter-auto = Your AI ({ $count })
+time-travel-kind-named = You
+time-travel-kind-auto = Your AI
+time-travel-restore-tooltip = Go back to this version. You can undo it.
+time-travel-empty = No versions yet. Save one, or ask your AI for a change.
+time-travel-created-notice = Saved: { $label }
+time-travel-restored-notice = You are back at: { $label }
+time-travel-fetch-failed = Could not load the versions: { $reason }
+time-travel-create-failed = Could not save this version: { $reason }
+time-travel-restore-failed = Could not go back: { $reason }
+time-travel-invalid-label = This name does not work: { $reason }
+time-travel-err-label-control = It has characters that cannot be shown.
+time-travel-err-label-empty = It is empty.
+time-travel-err-label-too-long = It is too long.
 time-travel-err-no-active-project = No active project selected.
-time-travel-err-agent-running = Wait for the active agent turn to finish or cancel it before restoring a snapshot.
-time-travel-err-unsaved-copy-doc = Save or revert your unsaved Copy Doc edits before restoring a snapshot.
-time-travel-err-id-bounds = Snapshot ID must be non-empty and within length bounds.
-time-travel-err-id-traversal = Snapshot ID cannot contain path traversal segments.
-time-travel-err-id-charset = Snapshot ID contains invalid characters.
+time-travel-err-agent-running = Your AI is working. Wait for it to finish, or stop it first.
+time-travel-err-unsaved-copy-doc = The text posted with this has changes that are not saved. Save or revert them first.
+time-travel-err-id-bounds = This version has no valid ID.
+time-travel-err-id-traversal = This version has an ID that points outside the project.
+time-travel-err-id-charset = This version has an ID with characters that are not allowed.
 time-travel-show-more = Show more ({ $count } remaining)
-copy-doc-empty-hint = No Copy Docs attached to this project yet.
+copy-doc-empty-hint = No caption yet. Press New to write one, or ask your AI.
 
 # Viewport Safe-Zone Overlay Guides (U4e)
 cmd-category-view = View
-cmd-view-toggle-safe-zones-title = Toggle Safe-Zone Guides
+cmd-view-toggle-safe-zones-title = Show or hide safe zones
 viewport-safe-zones-toggle = Safe Zones
 viewport-safe-zones-toggle-tooltip = Show action-safe (90%) and title-safe (80%) guides
 viewport-safe-zones-toggle-aria = Toggle safe-zone overlay guides
@@ -284,36 +275,37 @@ export-open-button = Export
 export-open-tooltip = Export (Mod+E)
 export-drawer-title = Export
 export-drawer-close = Close
-export-deliverables-heading = Deliverables
-export-select-all = Select All
-export-no-deliverables = Add a deliverable to this project before exporting.
-export-no-project = Open or create a project to configure and run exports.
-export-profile-heading = Format
+export-deliverables-heading = What do you want to save?
+export-select-all = Pick all
+export-no-deliverables = There is nothing to export yet. Make a page or a video first.
+export-no-project = Open or make a project first.
+export-profile-heading = File type
 export-profile-mp4-label = MP4
-export-profile-mp4-desc = Timed video · H.264 + AAC 48kHz
+export-profile-mp4-desc = Plays everywhere. H.264 picture, AAC sound at 48 kHz.
 export-profile-png-label = PNG
-export-profile-png-desc = Lossless RGBA raster
+export-profile-png-desc = Exact colours and sharp text. Can be see-through. Larger files.
 export-profile-jpg-label = JPG
-export-profile-jpg-desc = Compressed high-quality photo
+export-profile-jpg-desc = Small files for photos, accepted everywhere.
 export-profile-webp-label = WebP
-export-profile-webp-desc = Compact web raster
+export-profile-webp-desc = Smallest files, for websites.
 export-profile-pdf-label = PDF
 export-profile-pdf-desc = Multi-page vector/print PDF
-export-start-button = Start Export
-export-start-selected-button = Export { $count } Deliverables
-export-jobs-heading = Jobs
-export-jobs-empty = No export jobs run yet.
-export-state-queued = Queued
-export-state-running = Exporting
-export-state-completed = Completed
-export-state-failed = Failed
+export-start-button = Pick something to export
+export-start-selected-button = Export { $count } things
+export-jobs-heading = Your files
+export-jobs-empty = What you export shows here.
+export-state-queued = Waiting
+export-state-running = Working
+export-state-completed = Done
+export-state-failed = Didn’t work
 export-state-cancelled = Cancelled
-export-job-progress-frames = { $current } / { $total } frames · { $percent }%
+export-job-progress-frames = { $percent }% · frame { $current } of { $total }
+export-job-progress-images = { $percent }% · image { $current } of { $total }
 export-cancel-button = Cancel
-export-reveal-button = Reveal
-export-reveal-ready = Output ready at { $path }
-export-reveal-failed = Could not reveal output: { $reason }
-export-action-failed = Export failed: { $reason }
+export-reveal-button = Show in folder
+export-reveal-ready = Your file is { $path } in the project’s folder
+export-reveal-failed = The folder could not be opened: { $reason }
+export-action-failed = The export did not work. { $reason }
 
 # Interactive Canvas Layer Selection, Move & Scale (U4b)
 canvas-selection-bounds-label = Selected layer bounds
@@ -324,24 +316,14 @@ canvas-handle-bottom-right-label = Scale bottom-right corner
 canvas-tx-move-layer = Move layer
 canvas-tx-scale-layer = Scale layer
 canvas-selection-readout = Layer { $name } · X { $x } · Y { $y } · Scale { $scaleX }% × { $scaleY }%
+canvas-clip-bounds-label = Selected clip
+canvas-clip-readout = { $name } · X { $x } · Y { $y } · Scale { $scaleX }% × { $scaleY }%
+canvas-tx-move-clip = Move clip on the picture
+canvas-tx-scale-clip = Resize clip
 
 # Left Sidebar Deliverables management (U3a)
-deliverables-create-name-placeholder = New deliverable name…
-deliverables-create-static = + Static
-deliverables-create-static-tooltip = New static Deliverable: an image or a set of pages
-deliverables-create-timed = + Timed
-deliverables-create-timed-tooltip = New timed Deliverable: a video with a timeline
 deliverables-rename-button = Rename
-deliverables-rename-tooltip = Rename deliverable { $name }
 deliverables-rename-placeholder = New name…
-deliverables-rename-confirm = Save
-deliverables-rename-cancel = Cancel
-deliverables-empty-hint = No deliverables yet. Create a static or timed deliverable above.
-deliverables-default-page-name = Page 1
-deliverables-default-static-name = Static Deliverable { $index }
-deliverables-default-timed-name = Timed Deliverable { $index }
-deliverables-tx-create-static = Create static deliverable
-deliverables-tx-create-timed = Create timed deliverable
 deliverables-tx-rename = Rename deliverable
 deliverables-active-indicator = { $name } · { $kind }
 deliverables-active-none = No active deliverable
@@ -351,38 +333,14 @@ deliverables-err-unchanged-name = Deliverable { $id } already has that name.
 deliverables-err-protocol = Could not construct valid protocol transaction: { $reason }
 
 # Studio ACP Chat Pane (U5a)
-chat-agent-claude-code = Claude Code
-chat-agent-gemini-cli = Gemini CLI
-chat-agent-codex = Codex
-chat-agent-opencode = OpenCode
 chat-agent-mock = Mock Agent
 chat-agent-label = Agent
-chat-agent-status-checking = Connecting…
-chat-agent-status-ready = Ready
-chat-agent-status-not-installed = Not installed
-chat-agent-status-failed = Not responding
-chat-agent-status-not-installed-help = Zonda could not find { $program }, which it needs to run { $agent }.
-chat-agent-status-failed-help = { $agent } did not start. { $reason }
-chat-agent-status-timeout = The check took too long.
-chat-agent-recheck = Check again
-chat-agent-recheck-tooltip = Try to reach this agent again
-chat-agent-status-installable-help = Zonda needs { $package } to talk to { $agent }. Install downloads it from npm into Zonda's own folder.
-chat-agent-status-installing = Installing…
-chat-agent-status-installing-help = Downloading from npm. This can take a few minutes.
-chat-agent-status-npm-missing = Needs Node.js
-chat-agent-status-npm-missing-help = Zonda installs { $agent } with npm, which comes with Node.js. Install Node.js, then try again.
-chat-agent-status-install-failed = Install failed
-chat-agent-status-install-failed-help = { $agent } could not be installed. { $reason }
-chat-agent-install-timeout = The install took too long.
-chat-agent-install = Install
-chat-agent-install-tooltip = Download this agent into Zonda's folder
-chat-active-agent-badge = Agent: { $agent }
 chat-skills-label = Skills
-chat-threads-heading = THREADS
-chat-new-thread = + New Thread
-chat-new-thread-tooltip = Start a new thread
-chat-thread-untitled = Untitled Thread
-chat-empty-thread = Describe what you want to make or change.
+chat-threads-heading = Past conversations
+chat-new-thread = New
+chat-new-thread-tooltip = Start a new conversation
+chat-thread-untitled = New conversation
+chat-empty-thread = Say what you want changed. You can undo anything the AI does.
 chat-turn-you-label = You
 chat-turn-assistant-label = Assistant
 chat-turn-status-running = Working…
@@ -390,7 +348,7 @@ chat-turn-status-completed = Done
 chat-turn-status-max-tokens = Cut short
 chat-turn-status-refusal = Declined
 chat-turn-status-cancelled = Cancelled
-chat-turn-status-failed = Failed
+chat-turn-status-failed = That didn't work
 chat-step-status-pending = Pending
 chat-step-status-in-progress = Running
 chat-step-status-completed = Done
@@ -409,34 +367,34 @@ chat-preview-loading = Loading preview…
 chat-preview-unavailable = Preview unavailable
 chat-preview-dimensions = { $width } × { $height }
 chat-send = Send
-chat-send-tooltip = Send to the agent
+chat-send-tooltip = Send (Enter)
 chat-cancel = Cancel
-chat-cancel-tooltip = Stop the agent
+chat-cancel-tooltip = Stop the AI
 chat-action-failed = Chat request failed: { $reason }
-chat-turn-interrupted = Zonda stopped before this turn finished.
+chat-turn-interrupted = Zonda was closed before your AI had finished this.
 chat-unreadable-notice = { $count ->
-    [one] 1 thread could not be loaded: { $names }. Its file was left as it is.
-   *[other] { $count } threads could not be loaded: { $names }. Their files were left as they are.
+    [one] 1 conversation could not be loaded: { $names }. Its file was left as it is.
+   *[other] { $count } conversations could not be loaded: { $names }. Their files were left as they are.
 }
 chat-permission-question = Allow { $agent } to do this?
 chat-permission-unnamed-action = Use a tool it did not describe.
-chat-permission-allow-once = Allow
-chat-permission-allow-once-tooltip = Let the agent do this once
+chat-permission-allow-once = Allow once
+chat-permission-allow-once-tooltip = Let the AI do this one time
 chat-permission-allow-always = Always allow
-chat-permission-allow-always-tooltip = Let the agent do this and similar things without asking again
+chat-permission-allow-always-tooltip = Let the AI do this and similar things without asking again
 chat-permission-reject-once = Deny
-chat-permission-reject-once-tooltip = Do not let the agent do this
+chat-permission-reject-once-tooltip = Do not let the AI do this
 chat-permission-reject-always = Always deny
-chat-permission-reject-always-tooltip = Do not let the agent do this, and stop it asking again
-chat-permission-other-thread = An agent is waiting for your approval in another thread.
-chat-permission-review-button = Review request
+chat-permission-reject-always-tooltip = Do not let the AI do this, and stop it asking again
+chat-permission-other-thread = { $agent } is waiting for your answer in “{ $name }”.
+chat-permission-review-button = Show it
 
 # Left Sidebar Hierarchical Layer Tree (U3b)
 layers-kind-image = Image
 layers-kind-text = Text
 layers-kind-image-label = Image layer
 layers-kind-text-label = Text layer
-layers-empty-no-composition = No composition yet.
+layers-empty-no-composition = What your output is made of shows up here.
 layers-empty-page = No layers on this page yet.
 layers-empty-timed = No tracks in this timed composition yet.
 layers-timed-readonly-hint = Edit clips in the Timeline.
@@ -457,9 +415,9 @@ layers-lock-lock-tooltip = Lock layer { $name }
 layers-lock-unlock-tooltip = Unlock layer { $name }
 layers-locked-badge = Locked
 layers-move-up-label = Move layer up
-layers-move-up-tooltip = Move { $name } forward in stacking order
+layers-move-up-tooltip = Move { $name } to the front by one, Alt+Up
 layers-move-down-label = Move layer down
-layers-move-down-tooltip = Move { $name } backward in stacking order
+layers-move-down-tooltip = Move { $name } to the back by one, Alt+Down
 layers-tx-toggle-visibility = Toggle layer visibility
 layers-tx-toggle-lock = Toggle layer lock
 layers-tx-reorder = Reorder layer
@@ -471,12 +429,12 @@ layers-err-layer-locked = Layer { $id } is locked and cannot be reordered.
 layers-err-reorder-bounds = Layer { $id } is already at the stacking boundary.
 layers-err-protocol = Could not construct valid layer transaction: { $reason }
 # Studio Markdown Copy Doc Editor & Social Copy Helper Guides (U5b)
-copy-doc-editor-heading = Copy Doc
-copy-doc-deliverable-label = Deliverable: { $name }
-copy-doc-no-deliverable = Add a deliverable to this project to attach and edit Copy Docs.
+copy-doc-editor-heading = Caption
+copy-doc-deliverable-label = Posted with { $name }
+copy-doc-no-deliverable = Nothing to post yet. The caption goes with a post, a story or a video.
 copy-doc-new-btn = New
-copy-doc-new-tooltip = New Copy Doc for this Deliverable
-copy-doc-default-title = Copy Doc { $index }
+copy-doc-new-tooltip = Write another caption for this
+copy-doc-default-title = Caption { $index }
 copy-doc-save-btn = Save
 copy-doc-save-tooltip = Save (Mod+S). You can undo it.
 copy-doc-revert-btn = Revert
@@ -487,7 +445,7 @@ copy-doc-dirty-badge = Unsaved
 copy-doc-saved-badge = Saved
 copy-doc-saved-notice = Saved { $path }
 copy-doc-template-inserted-notice = Inserted template: { $name }
-copy-doc-external-update-notice = This doc changed on disk. Reload to see it and discard your draft.
+copy-doc-external-update-notice = This text was changed somewhere else. Reload to see it and discard your draft.
 copy-doc-reload-external-btn = Reload
 copy-doc-recoverable-heading = Unsaved drafts to recover
 copy-doc-recoverable-hint = Copy the text to keep it, or discard it. A draft from another project comes back when you open that project.
@@ -496,8 +454,8 @@ copy-doc-recoverable-copy-btn = Copy text
 copy-doc-recoverable-discard-btn = Discard draft
 copy-doc-recoverable-copy-failed = Could not copy the draft. Try again, or select the text and copy it.
 copy-doc-save-refused-other-project = Not saved: “{ $project }” was no longer the open project. Your text is kept as an unsaved draft there. Open “{ $project }” to save it.
-copy-doc-editor-placeholder = Write Markdown copy, hooks, captions, or scripts…
-copy-doc-editor-aria-label = Markdown Copy Doc editor
+copy-doc-editor-placeholder = Write the words that go with it…
+copy-doc-editor-aria-label = Caption
 copy-doc-guides-heading = Character limits
 copy-doc-char-counter = { $count } / { $limit } chars
 copy-doc-status-ok = Within limit
@@ -514,18 +472,18 @@ copy-doc-cta-missing = No call to action
 copy-doc-templates-heading = Templates
 copy-doc-templates-empty = No templates yet.
 copy-doc-template-insert-tooltip = Insert { $name }
-copy-doc-tx-update = Update Copy Doc
-copy-doc-tx-create = Create Copy Doc
+copy-doc-tx-update = Edit caption
+copy-doc-tx-create = New caption
 copy-doc-template-failed = Could not insert copy template: { $reason }
-copy-doc-err-no-active-doc = No attached Copy Doc is selected.
-copy-doc-err-content-too-large = Copy Doc exceeds the 512 KiB maximum size.
-copy-doc-err-content-nul = Copy Doc content cannot contain NUL bytes.
-copy-doc-err-invalid-content = Copy Doc content is invalid.
-copy-doc-err-invalid-tx = Could not prepare the Copy Doc transaction.
-copy-doc-err-invalid-deliverable = Active deliverable identifier is invalid.
-copy-doc-err-deliverable-not-found = Active deliverable was not found in this project.
-copy-doc-err-invalid-language = Copy Doc language tag is invalid.
-copy-doc-err-path-allocation-failed = Could not allocate a unique docs/*.md Copy Doc path.
+copy-doc-err-no-active-doc = Choose a caption first.
+copy-doc-err-content-too-large = The caption is too long (over 512 KiB).
+copy-doc-err-content-nul = The caption has characters that cannot be saved.
+copy-doc-err-invalid-content = The caption cannot be saved as it is.
+copy-doc-err-invalid-tx = The caption could not be saved.
+copy-doc-err-invalid-deliverable = The caption belongs to something with an invalid name.
+copy-doc-err-deliverable-not-found = What this caption belongs to is not in the project any more.
+copy-doc-err-invalid-language = The language of the caption is not valid.
+copy-doc-err-path-allocation-failed = No free file name was found in docs/ for the caption.
 copy-guide-name-tiktok = TikTok Caption
 copy-guide-name-instagram-reels = Instagram Reels
 copy-guide-name-youtube-shorts = YouTube Shorts
@@ -593,20 +551,20 @@ media-err-path-traversal = Media path cannot contain parent traversal segments.
 
 # Left Sidebar Configurable Skills Panel & Reload Plugins/Skills (U3e)
 cmd-category-plugins = Plugins
-cmd-plugins-reload-title = Reload Plugins/Skills
+cmd-plugins-reload-title = Look for new plugins and skills
 skills-panel-heading = Skills
 skills-reload-btn = Reload
 skills-reloading-btn = Reloading…
 skills-reload-tooltip = Reload skills from disk
-skills-scope-global = Global
-skills-scope-project = Project
+skills-scope-global = All projects
+skills-scope-project = This project
 skills-scope-global-tooltip = Save these switches for all projects
 skills-scope-project-tooltip = Save these switches for this project only
 skills-source-builtin = Built-in
-skills-source-global = Global
-skills-source-project = Project override
-skills-toggle-enabled = Enabled
-skills-toggle-disabled = Disabled
+skills-source-global = Yours
+skills-source-project = This project’s own
+skills-toggle-enabled = On
+skills-toggle-disabled = Off
 skills-toggle-pending = Saving…
 skills-toggle-disable-tooltip = Disable skill { $name }
 skills-toggle-enable-tooltip = Enable skill { $name }
@@ -633,77 +591,71 @@ transcript-word-count = { $count ->
     [one] { $count } word
    *[other] { $count } words
 }
-transcript-lang-badge = Lang: { $lang }
-transcript-playhead-label = Playhead
+transcript-lang-badge = In { $lang }
+transcript-playhead-label = Now
 transcript-selector-label = Transcripts
-transcript-empty-static-title = No timeline here
-transcript-empty-static-body = Transcripts belong to timed Deliverables. Switch to one to see its words.
-transcript-empty-none-title = No transcript loaded
-transcript-empty-none-body = Transcribe this composition to see its words here.
-transcript-selection-hint = Click a word to seek. Use Span to mark a range, then Cut.
+transcript-empty-static-title = Stills have no words to cut
+transcript-empty-static-body = Open a video to see what is said in it.
+transcript-empty-none-title = No words yet
+transcript-empty-none-body = Ask the AI to transcribe this video. Then you can cut it by its words.
+transcript-selection-hint = Press a word to go there and pick it
 transcript-selection-summary = { $count ->
-    [one] Selected #{ $start } ({ $count } word · { $from }–{ $to })
-   *[other] Selected #{ $start }–#{ $end } ({ $count } words · { $from }–{ $to })
+    [one] 1 word, { $time }: “{ $words }”
+   *[other] { $count } words, { $time }: “{ $words }”
 }
-transcript-extend-span-btn = Span
-transcript-extend-span-armed = Pick end…
-transcript-extend-span-tooltip = Then click another word to select everything between.
-transcript-mode-delete = Delete
-transcript-mode-keep = Keep
-transcript-btn-cut = Cut
+transcript-btn-cut = Cut these words
 transcript-btn-cut-pending = Cutting…
-transcript-btn-cut-tooltip = Cut the selected words from the timeline. Can be undone.
-transcript-btn-clear = Clear
-transcript-btn-undo = Undo
-transcript-btn-undo-tooltip = Undo the last change
-transcript-word-seek-tooltip = Jump to { $time }
+transcript-word-seek-tooltip = Go to { $time }
 transcript-truncated-notice = Showing first { $shown } of { $total } words
-transcript-cut-tx-label = Transcript cut ({ $transcript }: #{ $start }–#{ $end })
-transcript-cut-applied-notice = Cut applied. Undo reverses it.
-transcript-cut-failed = Transcript cut failed: { $reason }
-transcript-err-comp-not-found = Composition { $id } was not found in the project.
-transcript-err-comp-not-timed = Composition { $id } is static and has no timeline.
-transcript-err-not-found = Transcript { $id } was not found in the project.
-transcript-err-doc-not-loaded = Transcript document { $id } is not loaded yet.
-transcript-err-no-selection = Select at least one word before cutting.
-transcript-err-word-out-of-range = Word #{ $index } is out of range ({ $count } words available).
-transcript-err-cannot-delete-all = Cannot delete all { $count } words; at least one word must remain.
-transcript-err-no-removable-ranges = Kept word span already covers the entire timeline; nothing to cut.
-transcript-err-exceeds-duration = Transcript span exceeds the composition timeline duration.
-transcript-err-shared-across-compositions = Transcript { $transcript } is also used by composition { $other }.
-transcript-err-protocol = Could not construct valid transcript cut transaction: { $reason }
-transcript-err-stale-project = Active project changed before transcript cut could be dispatched.
+transcript-cut-tx-label = Cut { $count ->
+    [one] 1 word
+   *[other] { $count } words
+}
+transcript-cut-applied-notice = Cut. Undo brings the words back.
+transcript-cut-failed = The words could not be cut: { $reason }
+transcript-err-comp-not-found = { $id } is not in this project any more.
+transcript-err-comp-not-timed = { $id } is a still, so there is nothing to cut.
+transcript-err-not-found = The transcript { $id } is not in this project any more.
+transcript-err-doc-not-loaded = The words of { $id } are still loading.
+transcript-err-no-selection = Pick at least one word first.
+transcript-err-word-out-of-range = Word { $index } does not exist: there are { $count }.
+transcript-err-cannot-delete-all = You can’t cut all { $count } words. Leave at least one.
+transcript-err-no-removable-ranges = These words fill the whole film, so there is nothing to cut.
+transcript-err-exceeds-duration = The words go on after the film ends.
+transcript-err-shared-across-compositions = The transcript { $transcript } is also used in { $other }, which a cut would break.
+transcript-err-protocol = The cut could not be made: { $reason }
+transcript-err-stale-project = Another project was opened before the cut was made.
 
 # Top bar history entry and dismissible error banner
-history-open-button = History
+history-open-button = Versions
 error-banner-dismiss = Dismiss
 
 # Issue #111 chat composer, attachments, media/copy-doc controls, and transcript find
-chat-attach-button = + Attach
+chat-attach-button = Attach
 chat-attach-tooltip = Attach files or project media
 chat-attach-browse = Browse files…
-chat-attach-project-media = Project Smart Media
-chat-attach-project-docs = Project Copy Docs
-chat-attach-empty-project = This project has no Smart Media or Copy Docs yet.
-chat-attach-search-placeholder = Search Smart Media and Copy Docs…
-chat-attach-chip-copy-doc = Copy Doc
+chat-attach-project-media = Pictures, videos and sounds
+chat-attach-project-docs = Captions
+chat-attach-empty-project = This project has no pictures, videos, sounds or captions yet.
+chat-attach-search-placeholder = Search this project…
+chat-attach-chip-copy-doc = Caption
 chat-attach-remove-tooltip = Remove attachment
 chat-attach-drop-hint = Drop files here to attach
 chat-recap-notice = { $agent } can't reopen this chat. Your next message will include a summary of it.
 chat-model-label = Model
-chat-model-tooltip = Choose the model for this thread
+chat-model-tooltip = Choose the model for this conversation
 chat-effort-label = Effort
 chat-effort-tooltip = Choose how much thought the model spends
 chat-mode-label = Mode
-chat-mode-tooltip = Choose how the agent asks before acting
+chat-mode-tooltip = Choose whether the AI asks before it does something
 chat-mode-fallback-ask = Ask first
 chat-mode-fallback-auto-approve = Auto-approve
 media-browse-button = Browse…
 copy-doc-preview-btn = Preview
 copy-doc-edit-btn = Edit
-copy-doc-preview-tooltip = Show the rendered Markdown
-copy-doc-edit-tooltip = Edit the Markdown source
-copy-doc-preview-aria-label = Markdown preview
+copy-doc-preview-tooltip = See it the way it reads
+copy-doc-edit-tooltip = Go back to writing
+copy-doc-preview-aria-label = How the caption reads
 transcript-find-label = Find in transcript
 transcript-find-placeholder = Find words…
 transcript-find-previous = Previous match
@@ -722,34 +674,34 @@ updater-installed-label = Restart for v{ $version }
 updater-error-button = Update failed
 updater-error-tooltip = { $reason } — Click to retry
 updater-export-in-progress = Wait for active exports to finish before restarting for an update.
-updater-unsaved-copy-doc = Save or discard your unsaved Copy Doc edits before restarting for an update.
+updater-unsaved-copy-doc = Save or discard what you changed in the caption, then restart to update.
 
 # W0-6 Selection-driven Inspector & W0-7 Canvas Zoom / Pan
-inspector-layer-locked-hint = Unlock this layer to edit its transform, opacity, or typography.
+inspector-layer-locked-hint = Unlock this layer to change it.
 inspector-reset-btn = Reset
-inspector-transform-heading = Transform
-inspector-pos-x-label = Position X
-inspector-pos-y-label = Position Y
-inspector-scale-label = Scale
-inspector-rotation-label = Rotation
+inspector-transform-heading = Position and size
+inspector-pos-x-label = Across
+inspector-pos-y-label = Down
+inspector-scale-label = Size
+inspector-rotation-label = Turn
 inspector-opacity-label = Opacity
 inspector-text-heading = Typography
-inspector-font-family-label = Font family
-inspector-font-size-label = Font size
-inspector-color-label = Text color
+inspector-font-family-label = Font
+inspector-font-size-label = Text size
+inspector-color-label = Color
 inspector-language-label = Language
 inspector-media-heading = Source media
-inspector-media-id-label = Media ID
-inspector-dimensions-label = Dimensions
+inspector-media-id-label = Picture
+inspector-dimensions-label = Size
 inspector-timing-heading = Timing
-inspector-clip-in-label = Timeline in
-inspector-clip-duration-label = Duration
-inspector-clip-source-in-label = Source in
+inspector-clip-in-label = Starts at
+inspector-clip-duration-label = Lasts
+inspector-clip-source-in-label = Starts in the file at
 inspector-clip-rate-label = Speed
-inspector-audio-readonly-hint = Audio clip properties are read-only in this preview; use the timeline or chat to adjust audio.
-inspector-page-label = Slide
+inspector-audio-readonly-hint = Sound is changed on the timeline, or by asking your AI.
+inspector-page-label = Page
 inspector-background-label = Background
-inspector-select-layer-hint = Select a layer on the canvas or in the Layers tree to edit its transform and opacity.
+inspector-select-layer-hint = Pick something on the canvas to change it.
 inspector-fps-label = Frame rate
 inspector-tx-transform-layer = Update layer transform
 inspector-tx-layer-opacity = Update layer opacity
@@ -762,12 +714,12 @@ viewport-zoom-reset-tooltip = Reset canvas zoom and pan to fit (Mod+0)
 turn-receipt-rev = Rev { $from } → { $to }
 turn-receipt-compare = Compare
 turn-receipt-compare-active = Comparing
-turn-receipt-compare-tooltip = Compare before and after in the viewport
-turn-receipt-undo = Undo turn
-turn-receipt-undo-tooltip = Restore the project to the snapshot captured before this turn
+turn-receipt-compare-tooltip = See before and after side by side
+turn-receipt-undo = Before
+turn-receipt-undo-tooltip = Go back to how it was before this request
 turn-receipt-summary-deliverables = { $count ->
-    [one] 1 deliverable
-   *[other] { $count } deliverables
+    [one] 1 output
+   *[other] { $count } outputs
 }
 turn-receipt-summary-layers = { $count ->
     [one] 1 layer
@@ -782,28 +734,28 @@ turn-receipt-summary-variables = { $count ->
    *[other] { $count } variables
 }
 turn-receipt-summary-copy-docs = { $count ->
-    [one] 1 copy doc
-   *[other] { $count } copy docs
+    [one] 1 caption
+   *[other] { $count } captions
 }
 turn-receipt-summary-generic = Project updated
-turn-receipt-undo-success = Undid turn and restored Rev { $rev }
-turn-receipt-undo-failed = Could not undo turn: { $reason }
-turn-receipt-err-no-snapshot = This turn has no pre-turn snapshot to restore.
+turn-receipt-undo-success = Back to how it was before this request
+turn-receipt-undo-failed = Could not go back: { $reason }
+turn-receipt-err-no-snapshot = No version was kept from before this request.
 viewport-compare-before = Before
 viewport-compare-after = After
 viewport-compare-split = Split
 viewport-compare-toggle-btn = Before / After
 viewport-compare-toggle-tooltip = Cycle Split, Before, and After comparison views (B)
 viewport-compare-exit-btn = Exit compare
-viewport-compare-loading = Rendering comparison snapshot…
-viewport-compare-error = Could not render comparison snapshot: { $reason }
+viewport-compare-loading = Drawing both versions…
+viewport-compare-error = Could not compare: { $reason }
 
 # Dynamic scaling text safe-margin & overflow warning overlays (B2 / #143)
 canvas-text-safe-margin-label = Text safe margin
 canvas-text-overflow-warning-label = Text overflow warning
 canvas-text-overflow-badge = Overflow +{ $dx }×{ $dy } px
-inspector-text-overflow-badge = Text overflow
-inspector-text-overflow-detail = Exceeds box or safe margin by +{ $dx } × +{ $dy } px
+inspector-text-overflow-badge = Text does not fit
+inspector-text-overflow-detail = Sticks out by { $dx } × { $dy } px
 
 # A1 External MCP Servers Settings
 cmd-category-settings = Settings
@@ -838,7 +790,7 @@ layers-kind-shape-label = Shape layer
 layers-toolbar-add-shape = + Shape
 layers-tx-insert-shape = Insert shape layer
 inspector-shape-heading = Shape
-inspector-shape-geometry-label = Geometry
+inspector-shape-geometry-label = Shape
 inspector-shape-geom-rect = Rectangle
 inspector-shape-geom-ellipse = Ellipse
 inspector-shape-geom-line = Line
@@ -846,14 +798,14 @@ inspector-shape-fill-label = Fill
 inspector-shape-fill-none = None
 inspector-shape-fill-solid = Solid
 inspector-shape-fill-gradient = Gradient
-inspector-shape-gradient-angle-label = Gradient angle
-inspector-shape-var-bound-label = Bound variable
-inspector-shape-stroke-label = Stroke
+inspector-shape-gradient-angle-label = Direction
+inspector-shape-var-bound-label = Brand color
+inspector-shape-stroke-label = Outline
 inspector-shape-stroke-none = Off
 inspector-shape-stroke-clear = Clear
 inspector-shape-stroke-add = Add
-inspector-shape-stroke-width-label = Stroke width
-inspector-shape-corner-radius-label = Corner radius
+inspector-shape-stroke-width-label = Outline width
+inspector-shape-corner-radius-label = Round corners
 inspector-tx-shape-fill = Update shape fill
 inspector-tx-shape-stroke = Update shape stroke
 inspector-tx-shape-corner-radius = Update shape corner radius
@@ -862,10 +814,10 @@ cmd-shape-insert-rounded-rect-title = Insert Rounded Card Shape
 cmd-shape-insert-ellipse-title = Insert Ellipse Shape
 cmd-shape-insert-line-title = Insert Line Shape
 
-providers-open-button = Providers & Keys
-providers-drawer-title = Providers & API Keys
+providers-open-button = AI services
+providers-drawer-title = AI services
 providers-drawer-close = Close
-providers-keys-heading = Stored user keys
+providers-keys-heading = Saved keys
 providers-keys-empty = No API keys saved yet. Keys stay in your user config folder and never enter project files.
 providers-key-name-label = Key Name
 providers-key-value-label = Secret Value
@@ -894,7 +846,7 @@ media-jobs-action-failed = Media job action failed: { $reason }
 cmd-category-layer = Layer
 cmd-layer-remove-background-title = Remove Background
 inspector-remove-background-button = Remove Background
-matte-segment-setup-hint = Configure a matte_segment Media Tool plugin to enable background removal.
+matte-segment-setup-hint = Add a plugin that removes backgrounds to use this.
 matte-segment-running-hint = Removing background…
 matte-segment-select-image-hint = Select an Image layer to remove its background.
 matte-segment-replace-layer-label = Replace Layer Asset
@@ -913,25 +865,25 @@ image-gen-aspect-ratio-label = Aspect ratio
 image-gen-place-on-page-label = Place on active page
 image-gen-submit-button = Generate Image
 image-gen-setup-hint-title = No image generator configured
-image-gen-setup-hint-body = Add a local or bring-your-own-key image generator manifest in your plugins folder, then save your API key in Providers & Keys.
-image-gen-open-providers-button = Open Providers & Keys
+image-gen-setup-hint-body = Add an image generator to your plugins folder, then save its key in AI services.
+image-gen-open-providers-button = Open AI services
 image-gen-started-notice = Image generation started. Watch progress in Media Jobs.
 image-gen-err-empty-prompt = Enter a prompt before generating an image.
 image-gen-err-prompt-too-long = Prompt exceeds the maximum supported length.
 image-gen-err-negative-prompt-too-long = Negative prompt exceeds the maximum supported length.
 image-gen-err-invalid-request = Check your prompt, aspect ratio, and target selection before generating.
 image-gen-err-no-tool = Configure an image generator before generating an image.
-image-gen-palette-subtitle-ready = Generate a raster image with a configured Media Tool
-image-gen-palette-subtitle-setup = Configure a BYOK or local image generator in Providers & Keys
+image-gen-palette-subtitle-ready = Describe a picture and AI makes it
+image-gen-palette-subtitle-setup = Set one up in AI services
 
 # AI Voiceover & TTS (audio_synth)
 cmd-category-media = Media
 cmd-audio-synth-generate-title = Generate Voiceover
 copy-doc-generate-voiceover-btn = Generate Voiceover
-copy-doc-generate-voiceover-tooltip = Synthesize voiceover audio from this Copy Doc
+copy-doc-generate-voiceover-tooltip = Have this text read aloud, as sound for a video
 audio-synth-completed-notice = Generated voiceover at { $path }.
 audio-synth-failed-notice = Voiceover synthesis failed: { $reason }
-copy-doc-err-invalid-voiceover-request = Voiceover parameters are invalid for this Copy Doc.
+copy-doc-err-invalid-voiceover-request = This text cannot be read aloud as it is.
 
 # AI Video Generation (video_gen) UI
 cmd-media-generate-video-title = Generate Video
@@ -968,21 +920,515 @@ video-gen-err-invalid-field = One or more optional identifiers are invalid.
 video-gen-started-notice = Video generation job { $jobId } started.
 
 # AI Image Inpaint & Magic Erase (inpaint_edit) Mask Overlay Mode
-inpaint-mask-overlay-title = Mask Overlay Mode
+inpaint-mask-overlay-title = Mark what should change
 inpaint-mask-tool-rect = Box
 inpaint-mask-tool-brush = Brush
-inpaint-mask-clear = Clear
-inpaint-mask-erase = Erase
-inpaint-mask-fill = Fill
+inpaint-mask-clear = Start over
+inpaint-mask-erase = Remove it
+inpaint-mask-fill = Replace it
 inpaint-mask-cancel = Cancel
-inpaint-mask-prompt-placeholder = Optional fill prompt (leave empty for Magic Erase)
-inpaint-mask-hint = Drag over the image to mask a region. Press Escape to cancel without editing.
-palette-cmd-inpaint-mask-overlay = Magic Erase / Generative Fill Mask Overlay
-inpaint-mask-err-no-selected-layer = Select an unlocked Image Layer before opening Mask Overlay Mode.
-inpaint-mask-err-layer-not-found = Target Image Layer was not found on the active page.
-inpaint-mask-err-not-image-layer = Mask Overlay Mode only supports Image Layers.
-inpaint-mask-err-layer-locked = Unlock this Image Layer before running Magic Erase or Generative Fill.
-inpaint-mask-err-layer-hidden = Make this Image Layer visible before running Magic Erase or Generative Fill.
-inpaint-mask-err-empty-mask = Draw at least one box or brush mask region before submitting.
-inpaint-mask-err-prompt-too-long = Prompt exceeds the maximum allowed byte length.
-inpaint-mask-err-invalid-request = Mask edit request failed validation bounds.
+inpaint-mask-prompt-placeholder = What should be there instead?
+inpaint-mask-hint = Drag over what should go. Then remove it, or say what comes in its place.
+palette-cmd-inpaint-mask-overlay = Erase or replace part of a picture
+inpaint-mask-err-no-selected-layer = Pick a picture that isn’t locked first.
+inpaint-mask-err-layer-not-found = That picture is not on this page any more.
+inpaint-mask-err-not-image-layer = This works on pictures only.
+inpaint-mask-err-layer-locked = The picture is locked. Unlock it first.
+inpaint-mask-err-layer-hidden = The picture is hidden. Show it first.
+inpaint-mask-err-empty-mask = Mark something on the picture first.
+inpaint-mask-err-prompt-too-long = That text is too long.
+inpaint-mask-err-invalid-request = This can’t be done as marked. Start over and mark it again.
+
+# Signing in to an agent (redesign A1)
+chat-turn-signed-out = Not answered: the AI was signed out. Choose an AI under the message box, and ask again.
+chat-turn-signed-out-now = Not answered: you are signed out of { $ai }. Sign in to { $ai } below to go on.
+chat-turn-signed-out-other = Not answered: { $ai } was signed out. To use { $ai } again, choose it under the message box.
+chat-turn-signed-out-before = Not answered: { $ai } was signed out then.
+chat-problem-lost = Zonda was interrupted. Nothing is lost: please try again.
+problem-connection-lost = Zonda was interrupted. Please try again.
+
+# Workbench window: top bar, side panes and command bar (redesign F1)
+left-tab-project = Project
+left-tab-media = Media
+left-tab-brand = Brand
+left-heading-outputs = Outputs
+left-pane-hide = Hide the left pane
+left-pane-show = Show the left pane
+switcher-open-tooltip = Switch project, start one, or open a folder
+stage-empty-button = New or open project
+skills-open-tooltip = What the AI knows how to do
+palette-scope-versions = Versions
+palette-scope-projects = Projects
+palette-scope-messages = Messages
+palette-placeholder-projects = Find a project, or name a new one
+palette-placeholder-filter = Filter
+palette-token-scope-tooltip = Search everything
+palette-token-pick-tooltip = Commands act on this first. Press to let it go.
+palette-group-go-to = Go to
+palette-group-go-back = Go back to a version
+palette-group-start = Start or open
+palette-group-ask = Ask your AI
+palette-group-asked = You asked before
+palette-group-chats = Other chats
+palette-go-versions = Go back to how it was
+palette-go-projects = Switch, start or open one
+palette-go-messages = What you asked for
+palette-new-project-named = New project “{ $name }”
+palette-new-project-hint = Type its name first, or name it later
+palette-open-folder-hint = Choose it, or type its path here
+palette-write-again = Write it again
+palette-picked-clip = Clip
+palette-layer-hide = Hide
+palette-layer-show = Show
+palette-layer-lock = Lock
+palette-layer-unlock = Unlock
+palette-layer-forward = Bring forward
+palette-layer-backward = Send backward
+palette-clip-earlier = Move earlier
+palette-clip-later = Move later
+palette-clip-remove = Remove and close the gap
+cmd-look-light = Switch to the light look
+cmd-look-dark = Switch to the dark look
+
+# R3: the left pane, Project and Media.
+outputs-new = New
+outputs-new-tooltip = Make something new
+outputs-empty = What do you want to make? It will be listed here.
+outputs-new-carousel = Carousel
+outputs-new-poster = Poster
+outputs-new-reel = Reel
+outputs-new-wide = Wide video
+outputs-about-carousel = Pages people swipe
+outputs-about-poster = One still image
+outputs-about-reel = Vertical video
+outputs-about-wide = For YouTube and web
+outputs-tx-new-carousel = New carousel
+outputs-tx-new-poster = New poster
+outputs-tx-new-reel = New reel
+outputs-tx-new-wide = New wide video
+outputs-page-word = Page
+outputs-kind-carousel = Carousel
+outputs-kind-poster = Poster
+outputs-kind-reel = Reel
+outputs-kind-video = Video
+outputs-long-carousel = { $count ->
+    [one] Carousel, 1 page
+   *[other] Carousel, { $count } pages
+}
+outputs-long-reel = { $count ->
+    [one] Reel, 1 second
+   *[other] Reel, { $count } seconds
+}
+outputs-long-video = { $count ->
+    [one] Video, 1 second
+   *[other] Video, { $count } seconds
+}
+outputs-more = What to do with { $name }
+outputs-more-tooltip = Rename, duplicate or delete
+outputs-rename-help = Enter keeps the new name, Escape the old one
+outputs-duplicate = Duplicate
+outputs-delete = Delete
+outputs-copy-name = { $name } copy
+outputs-tx-duplicate = Duplicate { $name }
+outputs-tx-delete = Delete { $name }
+layers-caption-words = { $count ->
+    [one] { $count } word
+   *[other] { $count } words
+}
+media-heading = In this project
+media-import-short = Import
+media-working = Working…
+media-more = More ways to get media
+media-generate-picture = Generate a picture…
+media-generate-video = Generate a video…
+media-set-up-video = Set up video generation…
+media-type-path = Type the path of a file…
+media-type-folder = Type the folder of missing files…
+media-empty = Pictures, videos, sounds and fonts that you import show up here, ready to go into your outputs. Your own files stay as they are.
+media-empty-import = Import files…
+media-cant-find-why = They were moved, renamed or deleted. Choose the folder they are in now.
+media-find-button = Find them…
+media-find-folder-title = Folder with the missing files
+media-find-one-title = Where is this file now?
+media-picture-coming = Its picture is on its way
+media-tx-add = Add { $name }
+media-add-failed = This could not be added: { $reason }
+media-cant-no-output = Make an output first
+media-cant-reading = Reading it…
+media-cant-unreadable = Can't be read
+media-cant-needs-reel = Goes in a reel
+media-cant-needs-text = Pick a text first
+media-cant-text-locked = The text is locked
+media-cant-font-bound = Brand sets the font
+media-cant-refused = Couldn't be added
+media-cant-find = { $count ->
+    [one] 1 file can't be found
+   *[other] { $count } files can't be found
+}
+media-import-many-notice = { $count ->
+    [one] Imported 1 file
+   *[other] Imported { $count } files
+}
+
+# Chat (redesign R1)
+chat-list-tooltip = Past conversations
+chat-list-search = Search conversations
+chat-list-none = No conversation has these words in its name.
+chat-list-empty = No conversations yet.
+chat-list-more = { $count ->
+    [one] 1 more. Search to find it.
+   *[other] { $count } more. Search to find them.
+}
+chat-list-requests = { $count ->
+    [one] 1 request
+   *[other] { $count } requests
+}
+chat-list-nothing-sent = Nothing sent yet
+chat-list-waits = Waiting for your answer
+chat-rename = Rename
+chat-rename-tooltip = Rename this conversation (F2)
+chat-rename-hint = Automatic name
+chat-rename-failed = Could not rename the conversation: { $reason }
+cmd-chat-rename = Rename this conversation
+time-day-today = Today
+time-day-yesterday = Yesterday
+time-day-date = { $month } { $day }
+time-day-date-year = { $month } { $day }, { $year }
+chat-sending = Sending…
+chat-steps-failed = { $count } failed
+chat-steps-show = Show what the AI did
+chat-steps-hide = Hide what the AI did
+chat-turn-before = Before
+chat-turn-before-tooltip = Go back to how it was before this request
+chat-turn-after = After
+chat-turn-after-tooltip = Go back to how it was after this request
+chat-turn-after-now = This is how it is now
+chat-skill-drop = Take this skill out of the message
+skills-pick-tooltip = Use it in your next message
+
+# R5: the player, the timeline, the transcript, the mask and export
+r5-player-play = Play
+r5-player-play-tip = Play (Space)
+r5-player-pause = Pause
+r5-player-pause-tip = Pause (Space)
+r5-player-start = Go to the start
+r5-player-start-tip = Go to the start (Home)
+r5-player-back = One frame back
+r5-player-back-tip = One frame back (←)
+r5-player-forward = One frame forward
+r5-player-forward-tip = One frame forward (→)
+r5-player-loop = Repeat
+r5-player-loop-tip = Start again at the end (L)
+r5-player-mute = Sound off
+r5-player-mute-tip = Turn the sound off (M)
+r5-player-unmute = Sound on
+r5-player-unmute-tip = Turn the sound on (M)
+r5-player-volume = Volume
+r5-player-volume-tip = Volume: { $percent }%
+r5-player-volume-wheel = Volume: { $percent }%. Turn the wheel to change it
+r5-player-now = Where you are
+r5-player-now-of = Where you are. The whole film is { $whole } long
+r5-player-whole = Whole length
+r5-pane = Player and timeline
+r5-timeline-hint = Press a clip to split, trim or move it
+r5-timeline-empty = Clips that you add show here
+r5-timeline-ruler = Place in the film
+r5-timeline-ruler-tip = Press or drag to go there. Turn the wheel to zoom.
+r5-zoom-out = Zoom out
+r5-zoom-out-tip = See more of the film (-)
+r5-zoom-fit = Fit
+r5-zoom-fit-tip = See the whole film (0)
+r5-zoom-in = Zoom in
+r5-zoom-in-tip = See it closer (+)
+r5-overview = What part you see
+r5-overview-tip = Drag to see another part (Page Up, Page Down)
+r5-clip-split = Split
+r5-clip-split-tip = Make two clips here, at the playhead (S)
+r5-clip-trim-start = Trim start
+r5-clip-trim-start-tip = Take off what comes before the playhead, or a little when it is elsewhere ([)
+r5-clip-trim-end = Trim end
+r5-clip-trim-end-tip = Take off what comes after the playhead, or a little when it is elsewhere (])
+r5-clip-earlier = Earlier
+r5-clip-earlier-tip = Move it a little earlier (,)
+r5-clip-later = Later
+r5-clip-later-tip = Move it a little later (.)
+r5-clip-remove = Remove
+r5-clip-remove-tip = Remove it and close the gap (Delete)
+r5-clip-sound-note = Sound can’t be cut here yet
+r5-clip-tip = { $name }. Starts at { $start }, { $duration } long. Drag it to move it, or its ends to trim it.
+r5-drag-start = Starts at { $at }, { $long } long
+r5-drag-end = Ends at { $at }, { $long } long
+r5-drag-end-short = Ends at { $at }
+r5-drag-move = Starts at { $at }
+r5-crowd-captions = { $count ->
+    [one] 1 caption
+   *[other] { $count } captions
+}
+r5-crowd-clips = { $count ->
+    [one] 1 clip
+   *[other] { $count } clips
+}
+r5-crowd-tip = Press to come closer
+r5-transcript-pick-hint = Shift+click picks up to there. Esc lets go
+r5-transcript-keep = Keep only these
+r5-transcript-cut-tip = Takes { $time } out of the film. You can undo it.
+r5-transcript-keep-tip = Takes the other { $time } out of the film. You can undo it.
+r5-seconds = { $whole }.{ $tenth } s
+r5-find-tip = Find a word (Ctrl+F)
+r5-find-none = Not found
+r5-find-count = { $current } of { $total }
+r5-mask-rect-tip = Drag a box over it
+r5-mask-brush-tip = Paint over it
+r5-mask-clear-tip = Take all marks away
+r5-mask-erase-tip = Take what is marked out of the picture (Enter)
+r5-mask-fill-tip = Put what you wrote in its place (Enter)
+r5-mask-cancel-tip = Leave the picture as it is (Esc)
+r5-export-video = Video, { $long }
+r5-export-pictures = { $count ->
+    [one] 1 picture
+   *[other] { $count } pictures
+}
+r5-export-for-reels = for Reels, Stories and TikTok
+r5-export-for-stories = for Stories
+r5-export-for-youtube = for YouTube and screens
+r5-export-for-screens = for screens
+r5-export-for-posts = for Instagram posts
+r5-export-start-video = Export the video
+r5-export-start-pictures = { $count ->
+    [one] Export the picture
+   *[other] Export { $count } pictures
+}
+r5-export-under-way = It is being made, see below
+r5-export-beside = This makes a new file. The ones you have stay as they are.
+r5-export-copy-why = Copy the details
+r5-export-why-busy = A lot is being exported already. Wait until some of it is done.
+r5-export-why-full = There is no room left on the disk. Make some and try again.
+r5-export-why-closed = Files can’t be saved in the project’s folder. Check that it isn’t locked.
+r5-export-why-missing = A file that is used here can’t be found. Put it back or choose another one.
+r5-export-why-unreadable = A picture, video or sound that is used here can’t be read. Choose another one.
+r5-export-why-graphics = The graphics card couldn’t do it. Close other programs and try again.
+r5-export-why-other = Try again. If it keeps happening, copy the details and ask for help.
+r5-export-why-gone = the file isn’t there any more.
+r5-export-why-folder = no program that shows folders was found.
+r5-export-why-elsewhere = the file isn’t in the project’s own folder.
+
+# R2: connecting an AI, requests that wait, and the start screen
+ai-name-claude = Claude
+ai-name-chatgpt = ChatGPT
+ai-name-gemini = Gemini
+ai-name-opencode = OpenCode
+ai-account-claude = Your Claude account
+ai-account-chatgpt = Your ChatGPT account
+ai-account-gemini = Your Google account
+ai-account-opencode = Free, no account needed
+ai-connect-claude = Connect your Claude account
+ai-connect-chatgpt = Connect your ChatGPT account
+ai-connect-gemini = Connect your Google account
+ai-connect-opencode = Connect it, no account needed
+ai-in-use = In use
+ai-connected = Connected
+ai-on-this-computer = On this computer
+ai-menu-heading = Who answers
+ai-menu-tooltip = Choose which AI answers
+ai-menu-none = Connect an AI
+connect-pick-title = Which AI do you use?
+connect-pick-title-waiting = Which AI should do this?
+connect-pick-about = Zonda works with the account you already have.
+connect-pick-about-long = Zonda works with the account you already have. Tell it what to make, and it does the work here.
+connect-skip = Skip for now
+connect-back = Back
+connect-title = Connecting { $name }
+connect-title-done = All set
+connect-title-not-ready = { $name } isn’t ready yet
+connect-title-not-signed-in = You aren’t signed in to { $name } yet
+connect-step-ready = Get { $name } ready
+connect-step-ready-about = Only needed once
+connect-step-sign-in = Sign in
+connect-step-sign-in-browser = A page opens in your browser. Finish there and this carries on by itself.
+connect-step-sign-in-terminal = Open a terminal, run this command and sign in there. This carries on by itself.
+connect-step-sign-in-elsewhere = Sign in to { $name } in its own program. This carries on by itself.
+connect-step-sign-in-key = Set up your API key in { $name } itself; Zonda never asks for it. This carries on by itself.
+connect-step-connected = { $name } is connected
+connect-open-again = Open the page again
+connect-cancel = Cancel
+connect-copy = Copy
+connect-copied = Copied
+connect-other-ways = Another way to sign in
+connect-try-again = Try again
+connect-choose-another = Choose another
+connect-details = Details
+connect-problem-offline = This computer isn’t connected to the internet.
+connect-problem-download = The download stopped before it finished.
+connect-problem-node = This needs Node.js. Install it from nodejs.org, then try again.
+connect-problem-start = { $name } stopped before it answered.
+connect-problem-late = Nobody finished signing in, so Zonda stopped waiting.
+connect-problem-refused = The sign-in didn’t go through.
+connect-problem-lost = Zonda was interrupted. Nothing is lost.
+connect-signed-out-title = { $name } signed out
+connect-signed-out-about = Sign in to carry on where you left off.
+connect-sign-in = Sign in
+connect-use-another = Use another AI
+chat-waiting-about = Waits here until an AI is connected.
+chat-waiting-next = Sent as soon as the AI is free.
+chat-waiting-remove = Remove
+start-title = What are you making?
+start-bar-placeholder = Describe what you want to make
+start-carousel = Carousel
+start-carousel-about = Pages people swipe
+start-poster = Poster
+start-poster-about = One still image
+start-reel = Reel
+start-reel-about = Vertical video
+start-wide = Wide video
+start-wide-about = For YouTube and web
+start-using = Using { $name }. Type what you want in the bar above and it makes it.
+start-change = Change
+start-no-ai = No AI connected. You can make everything by hand.
+start-connect-one = Connect one
+start-open-folder = Open a folder
+start-continue = Continue { $name }
+palette-ask-make = Make it for me
+
+# R4: Edit, Brand and Versions
+edit-place = Position
+edit-words = Text
+edit-bold = Bold
+edit-regular = Regular
+edit-align-left = Left
+edit-align-center = Center
+edit-align-right = Right
+edit-effects-heading = Effects
+edit-effect-grade = Warm film
+edit-effect-vignette = Dark edges
+edit-captions-heading = Caption style
+edit-captions-karaoke = Karaoke
+edit-captions-highlight = Highlighted word
+edit-captions-pop = Pop
+edit-duplicate = Duplicate
+edit-delete = Delete
+edit-copy-of = { $name } copy
+edit-tx-text = Update text style
+edit-tx-words = Update text
+edit-tx-effect-off = Remove effect
+edit-more = Position and more
+edit-more-open = Open
+edit-more-closed = Folded
+edit-font-of-brand = Brand
+edit-larger = Larger
+edit-smaller = Smaller
+edit-use-color = Use the color { $name }
+edit-use-font = Use the font { $name }
+edit-to-left = Align left
+edit-to-center = Align center
+edit-to-right = Align right
+edit-center-on-page = Center on page
+edit-effect-add = Add effect: { $name }
+edit-effect-remove = Remove effect: { $name }
+edit-captions-use = Captions: { $name }
+# What becomes of words that somebody else changed, or that could not be saved.
+words-changed-meanwhile = This text was changed while you were writing. Yours will be kept.
+words-kept-over-other = This text was changed while you were writing. Yours was kept.
+words-kept-over-other-left = The text was changed while you were writing. Yours was kept. Undo brings the other one back.
+words-take-other = Use the other text
+words-not-saved = This text could not be saved. It is still here.
+words-try-again = Try again
+words-not-saved-left = Your text could not be saved. It comes back when you select its layer again.
+words-voice-not-saved-left = Your brand’s voice could not be saved. It is still in Brand.
+versions-before-ask = Before “{ $ask }”
+versions-after-ask = “{ $ask }”
+versions-before-ai = Before a change by your AI
+versions-after-ai = A change by your AI
+versions-kept = Saved automatically
+versions-by-zonda = Zonda
+versions-before-going-back = Before going back to { $name }
+versions-before-going-back-earlier = Before going back to an earlier version
+# When something happened. The versions and the chat both say it like this.
+time-just-now = Just now
+time-minutes-ago = { $count ->
+    [one] 1 minute ago
+   *[other] { $count } minutes ago
+}
+time-today = Today, { $time }
+time-yesterday = Yesterday, { $time }
+time-date = { $month } { $day }, { $time }
+time-date-year = { $month } { $day }, { $year }, { $time }
+time-month-1 = January
+time-month-2 = February
+time-month-3 = March
+time-month-4 = April
+time-month-5 = May
+time-month-6 = June
+time-month-7 = July
+time-month-8 = August
+time-month-9 = September
+time-month-10 = October
+time-month-11 = November
+time-month-12 = December
+versions-go-back-to = Go back to { $name }
+versions-compare = Compare
+versions-compare-tooltip = See it side by side with how it is now
+preview-says = Preview: { $name }
+brand-colors = Colors
+brand-fonts = Fonts
+brand-logo = Logo
+brand-voice = Voice
+brand-add = Add
+brand-edit = Edit
+brand-remove = Remove
+brand-remove-named = Remove { $name }
+brand-everywhere = Changes it everywhere it is used.
+brand-mix-hue = Hue
+brand-mix-strength = Strength
+brand-mix-light = Brightness
+brand-empty = This project has no colors or fonts of its own yet. Take those it is made with, and changing one later changes it everywhere.
+brand-empty-design = This project has no colors or fonts of its own yet. Add a color, or put something on a page to take them from.
+brand-take = Take them from the design
+brand-color-primary = Primary
+brand-color-accent = Accent
+brand-color-secondary = Secondary
+brand-color-text = Text
+brand-color-surface = Surface
+brand-color-background = Background
+brand-color-numbered = Color { $number }
+brand-font-heading = Headings
+brand-font-text = Text
+brand-font-mono = Fixed width
+brand-font-numbered = Font { $number }
+brand-logo-choose = Choose
+brand-logo-replace = Replace
+brand-logo-add = Add the logo to this page
+brand-logo-reel = Open a page to add the logo to it. It can’t go into a reel yet.
+brand-logo-none = Choose one of the project’s pictures, and it is always at hand here.
+brand-logo-no-pictures = This project has no pictures yet.
+brand-logo-import = Go to Media
+brand-voice-hint = How your brand talks. Your AI reads this.
+brand-voice-placeholder = Friendly and short.
+brand-tx-use = Use a brand color or font
+brand-tx-change = Change the brand
+brand-hex-wrong = That is not a color. Type six digits, such as #2F6FED.
+brand-hex-not-saved = This color could not be saved. Press Enter to try again.
+brand-hex-kept-over = This color was changed while you were typing. Yours was kept. Undo brings the other one back.
+# Fonts, names, what removing does, and a logo that is gone.
+brand-name = Name
+brand-name-not-saved = This name could not be saved. Press Enter to try again.
+brand-rename = Rename in the brand
+brand-uses-none = Not used anywhere yet.
+brand-uses = { $count ->
+    [one] Used in 1 place. Without it that keeps its look, and no longer changes with the brand.
+   *[other] Used in { $count } places. Without it they keep their look, and no longer change with the brand.
+}
+brand-uses-many = Used in { $count } places. That is too many to take it out at once: give some of them another one first.
+brand-logo-gone = The logo’s picture can’t be found. Find the file again in Media, or press Replace for another one.
+brand-logo-find = Find it in Media
+# The sizes that Zonda brings itself. Those of plugins keep their own names.
+size-name-9-16 = Vertical Video (9:16)
+size-name-4-5 = Feed Portrait (4:5)
+size-name-1-1 = Square Feed (1:1)
+size-name-16-9 = Widescreen (16:9)
+
+# R1: the conversation, second round
+chat-permission-question-in = Allow { $agent } to do this in “{ $name }”?
+chat-went-before = This request and everything after it were undone. Ctrl+Z brings them back.
+chat-went-after = Everything after this request was undone. Ctrl+Z brings it back.
+skills-off = Off
+skills-off-tooltip = This skill is off. Switch it on to use it.

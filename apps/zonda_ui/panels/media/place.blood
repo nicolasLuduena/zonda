@@ -1,0 +1,233 @@
+/// What adding a file to the open output changes: pressing a file and dropping it both ask `placing`. What is
+/// seen during a drag asks `seat_of`, as `placing` does, so it lies where the file will.
+namespace zonda_ui.panels.media
+
+/// Where a file goes. Without a place of its own a picture goes in the middle, and in a reel all goes to the playhead.
+@derive(Copy, Eq, Show)
+pub struct Spot { at: Option<(f32, f32)> = .None, time: Option<zonda.time.Ticks> = .None }
+
+/// What the project itself doesn't say about a file.
+pub struct Known {
+    missing: bool = false
+    /// Whether a video has sound. `.None`: nobody has looked yet.
+    sound: Option<bool> = .None
+    /// What is in it can't be read. That there is no picture of it doesn't say so.
+    unreadable: bool = false
+    /// The name that a font has for itself.
+    family: str = ""
+}
+
+/// Why a file can't be added now.
+@derive(Eq, Show)
+pub enum CantPlace {
+    NoOutput
+    Missing
+    Reading
+    Unreadable
+    /// It runs in time, and the open output doesn't.
+    NeedsReel
+    NeedsText
+    TextLocked
+    /// A variable of the brand says which font the text has.
+    FontBound
+    /// The document's own rules.
+    Refused { reason: str }
+}
+
+/// The words for it, short enough for a tile.
+pub fn CantPlace.key(c: CantPlace) -> str {
+    match c {
+        .NoOutput => "media-cant-no-output"
+        .Missing => "media-missing-item-badge"
+        .Reading => "media-cant-reading"
+        .Unreadable => "media-cant-unreadable"
+        .NeedsReel => "media-cant-needs-reel"
+        .NeedsText => "media-cant-needs-text"
+        .TextLocked => "media-cant-text-locked"
+        .FontBound => "media-cant-font-bound"
+        .Refused { .. } => "media-cant-refused"
+    }
+}
+
+/// How long a picture stays in a reel.
+priv const STILL_TICKS: i64 = zonda.time.TICKS_PER_SECOND * 3
+/// Less room than this at the end of a reel is none.
+priv const LEAST_TICKS: i64 = zonda.time.TICKS_PER_SECOND / 2
+
+/// The file's name without its ending, as people call it.
+pub fn plain_name(media: zonda.doc.SmartMedia) -> str {
+    let name = path_file_name(media.asset_path) ?? media.id.clone()
+    if zonda.doc.is_blank(name) { return media.id.clone() }
+    let bytes = std.bytes.of_str(name)
+    for i in 1..bytes.len() {
+        if bytes[bytes.len() - i] != 46u8 { continue }
+        let stem = "${name[..bytes.len() - i]}"
+        // What has nothing else before its ending is called by all of it.
+        return if zonda.doc.is_blank(stem) { name } else { stem }
+    }
+    name
+}
+
+/// Why adding it now would do nothing, without working out what it would do.
+pub fn reason_against(desk: zonda_ui.Desk, media: zonda.doc.SmartMedia, known: Known) -> Option<CantPlace> {
+    if known.missing { return .Some(.Missing) }
+    let .Some(m) = desk.mirror else { return .Some(.NoOutput) }
+    let .Some(comp_id) = desk.active_composition_id() else { return .Some(.NoOutput) }
+    let .Some(comp) = m.project.compositions.get_view(comp_id) else { return .Some(.NoOutput) }
+    match comp.body {
+        .Static { pages } => {
+            if pages.is_empty() { return .Some(.NoOutput) }
+            match media.kind {
+                .Image => if known.unreadable { .Some(.Unreadable) } else { .None }
+                .Video | .Audio => .Some(.NeedsReel)
+                .Font => if (try font_on_picked_text(m.project, desk, comp_id, pages[open_page(desk, pages.view_of())], known)) is .Err(c) { .Some(c) } else { .None }
+            }
+        }
+        .Timed { .. } => {
+            if media.kind == .Font { return .Some(.NeedsText) }
+            if known.unreadable || media.kind != .Image && !(media.duration is .Some(d) && d > zonda.time.ZERO) { return .Some(.Unreadable) }
+            if media.kind == .Video && known.sound is .None { return .Some(.Reading) }
+            .None
+        }
+    }
+}
+
+priv fn open_page(desk: zonda_ui.Desk, pages: [zonda.doc.Page]) -> u64 { pages.find_index(|p| desk.page_id == .Some(p.id.clone())) ?? 0 }
+
+/// One undoable step that adds `media` to the output that is open, or gives the picked text this font.
+pub fn placing(desk: zonda_ui.Desk, media: zonda.doc.SmartMedia, known: Known, spot: Spot) -> zonda.proto.Transaction fails { CantPlace } {
+    if reason_against(desk, media, known) is .Some(why) { fail why }
+    let commands = additions(desk, media, known, spot)?
+    try { zonda.proto.Transaction.new(desk.say_about("media-tx-add", "name", plain_name(media)), move commands)? } catch { err => fail CantPlace.Refused { reason: err.message() } }
+}
+
+/// For what `reason_against` has nothing against.
+priv fn additions(desk: zonda_ui.Desk, media: zonda.doc.SmartMedia, known: Known, spot: Spot) -> Vec<zonda.proto.Command> fails { CantPlace } {
+    let .Some(m) = desk.mirror else { fail .NoOutput }
+    let .Some(comp_id) = desk.active_composition_id() else { fail .NoOutput }
+    let .Some(comp) = m.project.compositions.get_view(comp_id) else { fail .NoOutput }
+    match comp.body {
+        .Static { pages } => {
+            let page = pages[open_page(desk, pages.view_of())]
+            if media.kind == .Font { return font_on_picked_text(m.project, desk, comp_id, page, known)? }
+            [.AddLayer { composition_id: comp_id, page_id: page.id.clone(), layer: picture_layer(page, media, spot) }]
+        }
+        .Timed { timeline } => in_reel(m.project, desk, comp_id, timeline, media, known, spot)?
+    }
+}
+
+/// A name that nobody has: `base`, or else `base-2` and so on.
+priv fn free_id(base: str, taken: Set<str>) -> str {
+    if !taken.contains(base) { return base.clone() }
+    let n: u64 = 2
+    while taken.contains("$base-$n") { n += 1 }
+    "$base-$n"
+}
+
+// ---- On a page
+
+priv fn picture_layer(page: zonda.doc.Page, media: zonda.doc.SmartMedia, spot: Spot) -> zonda.doc.Layer {
+    let taken: Set<str> = Set.new()
+    for l in page.layers { let _ = taken.insert(l.id.clone()) }
+    zonda.doc.Layer {
+        id: free_id("layer-${media.id}", taken), name: plain_name(media), visible: true, opacity: 1.0f32
+        transform: seat_of(media, page.width, page.height, spot.at)
+        content: .Image { media_id: media.id.clone() }
+    }
+}
+
+/// Where a picture or a video lies on a page or a reel of this size, with its middle at `at`, or in the middle of
+/// it. A video is as large as it can be and still be seen whole. A picture keeps its own size if there is room.
+pub fn seat_of(media: zonda.doc.SmartMedia, width: u32, height: u32, at: Option<(f32, f32)>) -> zonda.doc.Transform2D {
+    let (x, y) = at ?? (width.to_f32() / 2.0, height.to_f32() / 2.0)
+    let fits = fitting(media, width, height)
+    let scale = if media.kind == .Video { fits } else { std.num.min(fits, 1.0) }
+    zonda.doc.Transform2D { x, y, scale_x: scale, scale_y: scale, rotation_deg: 0.0f32 }
+}
+
+/// How much larger it has to be to fill one side of `width` by `height` and still be seen whole.
+priv fn fitting(media: zonda.doc.SmartMedia, width: u32, height: u32) -> f32 {
+    std.num.min(width.to_f32() / std.num.max(media.width, 1u32).to_f32(), height.to_f32() / std.num.max(media.height, 1u32).to_f32())
+}
+
+priv fn font_on_picked_text(project: zonda.doc.Project, desk: zonda_ui.Desk, comp_id: str, page: zonda.doc.Page, known: Known) -> Vec<zonda.proto.Command> fails { CantPlace } {
+    let .Some(picked) = desk.layout.selection.selected_layer_id else { fail .NeedsText }
+    let .Some(at) = page.layers.find_index(|l| l.id == picked) else { fail .NeedsText }
+    let layer = page.layers[at]
+    let .Text { text, language, style } = layer.content else { fail .NeedsText }
+    if layer.locked { fail .TextLocked }
+    if known.family == "" { fail .Unreadable }
+    for b in project.variable_bindings {
+        if b.composition_id == comp_id && b.page_id == page.id && b.layer_id == layer.id && b.property == .TextFontFamily { fail .FontBound }
+    }
+    [.UpdateLayer {
+        composition_id: comp_id.clone(), page_id: page.id.clone(), layer_id: layer.id.clone()
+        content: .Some(.Text { text: text.clone(), language: language.clone(), style: zonda.doc.TextStyle { font_family: known.family.clone(), ..style.clone() } })
+    }]
+}
+
+// ---- In a reel
+
+priv fn in_reel(project: zonda.doc.Project, desk: zonda_ui.Desk, comp_id: str, timeline: zonda.doc.Timeline, media: zonda.doc.SmartMedia, known: Known, spot: Spot) -> Vec<zonda.proto.Command> fails { CantPlace } {
+    let start = spot.time ?? (if desk.playhead > timeline.duration { timeline.duration } else { desk.playhead })
+    let whole = if media.kind == .Image { zonda.time.Ticks.new(STILL_TICKS) } else {
+        let .Some(length) = media.duration else { fail .Unreadable }
+        length
+    }
+    // A video makes the reel longer when it has to. Other files end with it, unless there is nothing left.
+    let left = timeline.duration.value - start.value
+    let duration = if media.kind != .Video && left >= LEAST_TICKS && left < whole.value { zonda.time.Ticks.new(left) } else { whole }
+    let range = try { zonda.time.TimeRange.from_start_duration(start, duration)? } catch { err => fail CantPlace.Refused { reason: err.message() } }
+    let commands: Vec<zonda.proto.Command> = []
+    if range.end > timeline.duration { commands.push(.UpdateTimeline { composition_id: comp_id.clone(), duration: .Some(range.end) }) }
+
+    let sounds = project.audio_tracks_for(comp_id)
+    // Tracks and clips of both kinds share their names.
+    let tracks: Set<str> = Set.new()
+    let clips: Set<str> = Set.new()
+    for t in timeline.tracks { let _ = tracks.insert(t.id.clone()); for c in t.clips { let _ = clips.insert(c.id.clone()) } }
+    for t in sounds { let _ = tracks.insert(t.id.clone()); for c in t.clips { let _ = clips.insert(c.id.clone()) } }
+
+    let one = try { zonda.time.Rational.new(1, 1)? } catch { err => fail CantPlace.Refused { reason: err.message() } }
+    let name = plain_name(media)
+    if media.kind != .Audio {
+        let kind: zonda.doc.TrackKind = if media.kind == .Video { .Video } else { .Overlay }
+        let id = free_id("clip-${media.id}", clips)
+        let _ = clips.insert(id.clone())
+        let clip = zonda.doc.Clip {
+            id, name: name.clone(), media_id: media.id.clone(), timeline_in: start, duration, source_in: zonda.time.ZERO, playback_rate: one, opacity: 1.0f32
+            transform: seat_of(media, timeline.width, timeline.height, spot.at)
+        }
+        let free: Option<str> = .None
+        // A new track goes above those of its kind, and below the captions.
+        let above: u64 = 0
+        for i in 0..timeline.tracks.len() {
+            let t = timeline.tracks[i]
+            if t.kind == .Video || t.kind == kind { above = i + 1 }
+            if free is .None && t.kind == kind && t.visible && t.clips.all(|c| leaves_free(try c.timeline_range(), range)) { free = .Some(t.id.clone()) }
+        }
+        match free {
+            .Some(track_id) => commands.push(.AddClip { composition_id: comp_id.clone(), track_id, clip })
+            .None => {
+                let id = free_id(if kind == .Video { "track-video" } else { "track-overlay" }, tracks)
+                let _ = tracks.insert(id.clone())
+                let title = desk.say(if kind == .Video { "timeline-track-video" } else { "timeline-track-overlay" })
+                commands.push(.AddTrack { composition_id: comp_id.clone(), track: zonda.doc.Track { id, name: title, kind, visible: true, clips: [clip] }, index: .Some(above) })
+            }
+        }
+    }
+    if media.kind == .Image || media.kind == .Video && known.sound != .Some(true) { return commands }
+    let sound = zonda.doc.AudioClip {
+        id: free_id("aclip-${media.id}", clips), name, media_id: media.id.clone(), timeline_in: start, duration, source_in: zonda.time.ZERO, playback_rate: one, gain: 1.0f32
+    }
+    for t in sounds {
+        if t.muted || !t.clips.all(|c| leaves_free(try c.timeline_range(), range)) { continue }
+        commands.push(.AddAudioClip { composition_id: comp_id.clone(), track_id: t.id.clone(), clip: move sound })
+        return commands
+    }
+    let track = zonda.doc.AudioTrack { id: free_id("track-audio", tracks), name: desk.say("timeline-track-audio"), gain: 1.0f32, clips: [move sound] }
+    commands.push(.AddAudioTrack { composition_id: comp_id.clone(), track: move track })
+    commands
+}
+
+priv fn leaves_free(taken: Result<zonda.time.TimeRange, zonda.doc.DocError>, range: zonda.time.TimeRange) -> bool { taken is .Ok(t) && !t.intersects(range) }
