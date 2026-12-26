@@ -1941,6 +1941,7 @@ UI_LINUX_DEP_LIB("freetype");
 #include FT_FREETYPE_H
 #include <hb.h>
 #include <hb-ft.h>
+#include "emoji_linux.h"
 
 #define MEASURE_PATH_CAP  1024u
 #define MEASURE_FONT_CAP  64u
@@ -1978,6 +1979,9 @@ typedef struct {
     hb_buffer_t      *buf;
     MeasureFaceFile   sys_faces[UI_FACE_USER];
     MeasureFaceFile   fallback;
+    MeasureFaceFile   symbols;
+    bool              symbols_sought;
+    UiEmoji           emoji;
     MeasureRegFace    reg_faces[MEASURE_REG_CAP];
     MeasureSizedFont  fonts[MEASURE_FONT_CAP];
     uint64_t          clock;
@@ -2079,6 +2083,16 @@ static bool ui_measure_ensure_init_locked(void) {
         return false;
     }
     return true;
+}
+
+static const MeasureFaceFile *ui_measure_symbols_locked(void) {
+    MeasureFaceFile *ff = &g_measure.symbols;
+    if (!g_measure.symbols_sought) {
+        g_measure.symbols_sought = true;
+        ff->set = ui_symbol_font(ff->path, sizeof(ff->path), &ff->face_ix);
+        ff->path_hash = ui_measure_fnv1a((const uint8_t *)ff->path, strlen(ff->path));
+    }
+    return ff;
 }
 
 static MeasureSizedFont *ui_measure_get_sized_locked(const MeasureFaceFile *ff, uint32_t px_q4) {
@@ -2292,13 +2306,32 @@ float ui_text_measure(
     const hb_glyph_info_t *info = hb_buffer_get_glyph_infos(g_measure.buf, &count);
     const hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(g_measure.buf, &count);
     double w_px = 0.0;
+    // The same way as shape() in text_linux.c.
+    bool any_emoji = ui_emoji_any(text, (uint32_t)text_len);
+    uint32_t from = 0u, to = 0u;
     for (unsigned int i = 0; i < count; i++) {
-        if (info[i].codepoint == 0u && fb && fb->used) {
-            FT_UInt fg = FT_Get_Char_Index(fb->ft, ui_utf8_scalar_at(text, (uint32_t)text_len, info[i].cluster));
-            if (fg != 0u && FT_Load_Glyph(fb->ft, fg, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) == 0) {
-                w_px += (double)fb->ft->glyph->advance.x / 64.0;
+        uint32_t at = info[i].cluster, span = 0u;
+        if (at >= from && at < to) continue;
+        const UiEmojiSeq *seq = any_emoji ? ui_emoji_at(&g_measure.emoji, g_measure.ft, text, (uint32_t)text_len, at, false, &span) : NULL;
+        if (info[i].codepoint == 0u && !seq) {
+            uint32_t cp = ui_utf8_scalar_at(text, (uint32_t)text_len, at);
+            MeasureSizedFont *other = fb && fb->used ? fb : NULL;
+            FT_UInt fg = other ? FT_Get_Char_Index(other->ft, cp) : 0u;
+            if (fg == 0u && ui_emoji_may_be(cp)) {
+                other = ui_measure_get_sized_locked(ui_measure_symbols_locked(), px_q4);
+                fg = other ? FT_Get_Char_Index(other->ft, cp) : 0u;
+                if (fg == 0u) seq = ui_emoji_at(&g_measure.emoji, g_measure.ft, text, (uint32_t)text_len, at, true, &span);
+            }
+            if (fg != 0u && FT_Load_Glyph(other->ft, fg, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) == 0) {
+                w_px += (double)other->ft->glyph->advance.x / 64.0;
                 continue;
             }
+        }
+        if (seq) {
+            from = at;
+            to = at + span;
+            for (uint32_t k = 0; k < seq->count; k++) w_px += (double)(seq->glyphs[k].adv * (float)px_q4 * 0.25f);
+            continue;
         }
         w_px += (double)pos[i].x_advance / 64.0;
     }
