@@ -28,7 +28,7 @@ Take colours only from `desk.theme`. Every token is opaque, has one job, and exi
 
 ## Values
 
-No panel writes a corner, a gap, a letter size or a height as a number: it takes the name from `kit`.
+Every panel in `apps/zonda_ui` is made of the pieces of `apps/kit`, and no panel writes a corner, a gap, a padding, a letter size or a height as a number: it takes the name from `kit`. `apps/zonda_ui/style_tests.blood` reads the code of the window and fails with the file and the line where one does. What has a reason to be a number is in that test's one list, with the reason: pictures and the canvas, the lanes and the ruler of the timeline, how much of a long list is seen, and what the project itself holds. Before adding to it, look for a value below that fits.
 
 | | Values |
 |---|---|
@@ -48,6 +48,7 @@ No panel writes a corner, a gap, a letter size or a height as a number: it takes
 - Only what floats over the panes has a shadow (`kit.float_style`). A menu has no scrim; a dialog has one.
 - No box that only groups. Use room: 4 between related controls, 8 inside a group, 12 to 16 between groups.
 - A heading, a field and a row keep 8 free before their words, so that words below each other start on one line.
+- In a pane, `zonda_ui.PANE_PAD` is the 8 at its edge, `zonda_ui.WORDS_IN` the 8 before words that stand in no piece, and `zonda_ui.pane_room` what is left between the edges.
 - A piece knows how wide it is: `kit.button_width`, `chip_width`, `badge_width`, and `ButtonSize.pad`. Don't add its padding by hand.
 
 ## States
@@ -79,10 +80,12 @@ Side panes are narrow and Spanish is longer than English. Use `line` for what ma
 | `kit.button_secondary` | Other actions that need to be seen |
 | `kit.button_quiet` | Actions beside a heading or in a row |
 | `kit.button_danger` | What can't be undone |
-| `kit.icon_button` | A button with an icon, where a word has no room or everyone knows the icon |
+| `kit.icon_button` | A button with an icon, where a word has no room or everyone knows the icon . `in_row` for one in a row, and `is_seen: false` while nobody is there |
 | `kit.tab_bar` | Tabs of a pane |
 | `kit.section_heading` | What the things below it are, how many, and an action at the end |
 | `kit.list_row`, `kit.row` | Anything chosen from a list; `row` for one that holds something else than words |
+| `kit.row_style`, `button_style`, `bare_style` | The look of a box that a panel has to fill itself: a row that is dragged or has buttons of its own, a button that holds more than words, a picture or a slider that is pressed |
+| `kit.text_field` with `zonda_ui.field_keys`, or `zonda_ui.line_field` | One line to type, with Enter and with Ctrl+Z kept from the project |
 | `kit.chip`, `kit.badge` | A small choice that is on or off; a word about a state, which can't be pressed |
 | `kit.popover`, `kit.menu` | What opens beside a control |
 | `kit.drawer`, `kit.dialog` | What needs the whole attention |
