@@ -75,8 +75,51 @@ test "a recipe that is wrong is refused" {
         ("\"id\":\"openai\"", "\"id\":\"elevenlabs\""),
         ("[\"captions\"]", "[\"transcribe\"]"),
         ("\"builtin_tool\":\"whisper\"", "\"builtin_tool\":\"none\""),
+        ("https://api.elevenlabs.io/v2/voices", "http://api.elevenlabs.io/v2/voices"),
+        ("https://api.elevenlabs.io/v2/voices", "https://169.254.169.254/v2/voices"),
+        ("\"max_items\":100", "\"max_items\":201"),
+        ("\"max_items\":100", "\"max_items\":0"),
+        ("\"max_items\":100", "\"follow\":true"),
+        ("\"max_response_bytes\":2097152", "\"max_response_bytes\":4194305"),
+        ("\"items_path\":\"voices\"", "\"items_path\":\"voices..x\""),
+        ("\"preview_url_field\":\"preview_url\"", "\"preview_url_field\":\"\""),
+        ("\"body_field\":\"model_id\"", "\"body_field\":\"text_id\""),
+        ("\"body_field\":\"model_id\",", ""),
+        ("\"id\":\"nova\"", "\"id\":\"alloy\""),
+        ("\"id\":\"nova\"", "\"id\":\"no/va\""),
+        ("\"id\":\"eleven_flash_v2_5\"", "\"id\":\"a..b\""),
+        ("\"model\":\"base\",", ""),
+        ("\"model\":\"base\"", "\"model\":\"../base\""),
+        ("\"kind\":\"model\",\"capability\":\"voiceover\"", "\"kind\":\"voice\",\"capability\":\"voiceover\""),
+        ("\"kind\":\"model\",\"capability\":\"images\"", "\"kind\":\"model\",\"capability\":\"captions\""),
     ] {
         assert good.contains(from)
         assert (try parse_service_recipes(good.replace(from, to), HttpEndpointPolicy.strict())) is .Err(_)
+    }
+}
+
+test "what is chosen is what the tool asks for, and nothing else of it changes" {
+    let recipes = bundled_service_recipes()
+    let eleven = recipes[0]
+    let voices = eleven.choice(.Voice) ?? fail ToolError.InvalidField { field: "voice", reason: "none" }
+    let models = eleven.choice(.Model) ?? fail ToolError.InvalidField { field: "model", reason: "none" }
+    let tool = eleven.tools[0]
+    let mine = tool.with_choice(voices, "own-voice").with_choice(models, "eleven_flash_v2_5")
+    let .Some(.HttpAsync(cfg)) = mine.backend else { assert false; return }
+    assert cfg.submit.default_voice_id == .Some("own-voice") && model_of(mine, "model_id") == .Some("eleven_flash_v2_5")
+    mine.validate_with_policy(HttpEndpointPolicy.strict())?
+    assert mine.with_choice(models, model_of(tool, "model_id") ?? "").with_choice(voices, "WQP7cQUF5aAS6Axh5yaa") == tool
+    // Nothing that could be more than a name gets into a request.
+    for bad in ["", "a/b", "../x", "{text}", "a b", "$${secret:openai_api_key}", "a\"b"] {
+        assert tool.with_choice(voices, bad) == tool && tool.with_choice(models, bad) == tool
+    }
+    // OpenAI's model is that of the pictures, not of the voice.
+    let openai = recipes[1]
+    let picture = openai.choice(.Model) ?? fail ToolError.InvalidField { field: "model", reason: "none" }
+    for t in openai.tools {
+        let now = t.with_choice(picture, "gpt-image-2.6-sunburst")
+        assert (now == t) == (t.kind == .AudioSynth)
+        // What is used when nobody chooses is among the choices.
+        if t.kind == .ImageGen { let now_used = model_of(t, "model") ?? ""; assert picture.known.any(|o| o.id == now_used) }
     }
 }
