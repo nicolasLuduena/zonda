@@ -32,7 +32,7 @@ test "a staged file is moved into assets, and one that is not to be moved stays"
         assert std.sys.Fs.read(beside)? == bytes
 
         // Moved, by an absolute path and by one from the project.
-        for (name, source) in [("hero.png", "${cache}/hero.png"), ("card.png", ".zonda/cache/agent/card.png")] {
+        for (name, source) in [("hero.png", "${cache}/hero.png"), ("card.png", ".zonda/cache/agent/card.png"), ("d.png", ".zonda/cache/./d.png"), ("e.png", ".zonda//cache//agent/./e.png")] {
             let staged = copy_fixture_to("a2_sample_quad.png", if source.starts_with("/") { source.clone() } else { "${folder}/${source}" })?
             let (said, change) = d.called("import_media", import_args(source, MOVE))?
             assert change is .Some(_) && said.contains("\"staged_source_removed\":true") && said.contains("\"storage\":\"copied_asset\"")
@@ -70,7 +70,7 @@ test "only a staged file is moved: any other is refused and stays as it is" {
         let root = std.sys.Fs.resolve(td.path())?
         let folder = init_project("${root}/p", "Unstaged", STAGE_NOW)?.folder
         let cache = "${folder}/.zonda/cache"
-        for dir in ["${cache}/real", "${folder}/.zonda/cache-old", "${root}/theirs"] { std.sys.Fs.make_dir_all(dir)? }
+        for dir in ["${cache}/real", "${cache}/pictures.png", "${folder}/.zonda/cache-old", "${root}/theirs"] { std.sys.Fs.make_dir_all(dir)? }
         let quad = std.sys.Fs.read(media_fixture("a2_sample_quad.png")?)?
         let files = [
             "${folder}/keep.png", "${folder}/.zonda/history.db", "${folder}/.zonda/token", "${folder}/.zonda/cache-old/a.png",
@@ -82,6 +82,8 @@ test "only a staged file is moved: any other is refused and stays as it is" {
         std.sys.Fs.symlink("${root}/theirs", "${cache}/theirs")?
         std.sys.Fs.symlink("${cache}/real", "${cache}/alias")?
         std.sys.Fs.symlink(cache, "${folder}/shortcut")?
+        // These lead back into the project, so what comes after them looks like a plain path.
+        for link in ["${folder}/loop", "${cache}/back", "${root}/link_to_p"] { std.sys.Fs.symlink(folder, link)? }
         assert media_open.Watch.mkfifo(std.bytes.of_str("${cache}/pipe.png")) == 0
 
         let d = desk_for(folder)?
@@ -92,7 +94,9 @@ test "only a staged file is moved: any other is refused and stays as it is" {
         let sources = [
             "keep.png", "${folder}/keep.png", ".zonda/history.db", ".zonda/token", "zonda.json", ".zonda/cache-old/a.png",
             ".zonda/cache", ".zonda/cache/real", ".zonda/cache/out.png", ".zonda/cache/in.png", ".zonda/cache/theirs/a.png",
-            ".zonda/cache/alias/a.png", "shortcut/real/a.png", ".zonda/cache/pipe.png", ".zonda/cache/none.png",
+            ".zonda/cache/alias/a.png", "shortcut/real/a.png", ".zonda/cache/pictures.png",
+            "loop/.zonda/cache/real/a.png", "${folder}/loop/.zonda/cache/real/a.png", ".zonda/cache/back/.zonda/cache/real/a.png",
+            "${root}/link_to_p/.zonda/cache/real/a.png", "loop/loop/.zonda/cache/./real//a.png", ".zonda/cache/pipe.png", ".zonda/cache/none.png",
             ".zonda/cache/../history.db", ".zonda/cache/../../keep.png", "${cache}/../../../theirs/a.png", "../theirs/a.png",
             "${root}/theirs/a.png", " ",
         ]
@@ -114,6 +118,10 @@ test "only a staged file is moved: any other is refused and stays as it is" {
         // Without the flag too, an agent gets nothing from outside its project.
         for source in ["${root}/theirs/a.png", "../theirs/a.png", ".zonda/cache/theirs/a.png", ".zonda/cache/out.png"] {
             assert d.called("import_media", import_args(source, ""))?.1 is .None
+        }
+
+        for source in ["loop/.zonda/cache/real/a.png", ".zonda/cache/back/.zonda/cache/real/a.png", "${root}/link_to_p/.zonda/cache/real/a.png"] {
+            assert d.called("import_media", import_args(source, MOVE))?.0.contains("with no symlink on the way")
         }
 
         for file in files { assert std.sys.Fs.read(file)? == quad }
@@ -156,5 +164,66 @@ test "a staged file stays when its import fails, when media refers to it, and wh
         std.sys.write_text(again, "newer")?
         assert !found.discard() && std.sys.Fs.read_text(again)? == "newer"
         assert staged_source(folder, again, Map.new<str, zonda.doc.SmartMedia>())?.discard() && !std.sys.Fs.exists(again)?
+    }
+}
+
+/// Lets the folder at `path` be changed, or not.
+fn folder_mode(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+}
+
+test "an import stands when its staged file cannot be removed" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, std.Unsafe
+    } {
+        let td = std.test.TempDir.with_prefix("zondad_staged_locked_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = init_project(std.path.join(td.path(), "p"), "Locked", STAGE_NOW)?.folder
+        let locked = "${folder}/.zonda/cache/locked"
+        std.sys.Fs.make_dir_all(locked)?
+        let staged = copy_fixture_to("a2_sample_quad.png", "${locked}/a.png")?
+        let d = desk_for(folder)?
+        folder_mode(locked, 0o555)?
+        let answer = try d.called("import_media", import_args(staged, "$MOVE,\"media_id\":\"a\""))
+        folder_mode(locked, 0o755)?
+        let (said, change) = answer?
+        assert change is .Some(_) && said.contains("\"staged_source_removed\":false")
+        assert zonda.doc.load_project_dir(folder)?.media.contains("a")
+        assert std.sys.Fs.read("${folder}/assets/a.png")? == std.sys.Fs.read(staged)?
+    }
+}
+
+test "an agent relinks to a relative path in its project, and to nothing outside it" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, std.Unsafe
+    } {
+        let td = std.test.TempDir.with_prefix("zondad_relink_inside_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let folder = init_project("${root}/p", "Relink", STAGE_NOW)?.folder
+        // The same picture everywhere, so only its place can be what is refused.
+        std.sys.Fs.make_dir_all("${root}/theirs")?
+        for path in ["${root}/theirs/a.png", "${folder}/a.png"] { let _ = copy_fixture_to("a2_sample_quad.png", path)? }
+        std.sys.Fs.symlink("${root}/theirs/a.png", "${folder}/out.png")?
+        std.sys.Fs.symlink("${root}/theirs", "${folder}/theirs")?
+        std.sys.Fs.symlink("${folder}/a.png", "${folder}/in.png")?
+        let d = desk_for(folder)?
+        assert d.called("import_media", import_args("a.png", ",\"media_id\":\"a\""))?.1 is .Some(_)
+        let before = std.sys.Fs.read("${folder}/zonda.json")?
+        for (path, why) in [
+            ("../theirs/a.png", "path traversal"), ("${folder}/../theirs/a.png", "path traversal"),
+            ("${root}/theirs/a.png", "outside its bound Project directory"), ("/etc/passwd", "outside its bound Project directory"),
+            ("out.png", "outside its bound Project directory"), ("theirs/a.png", "outside its bound Project directory"),
+            ("in.png", "path traversal"),
+        ] {
+            let (said, change) = d.called("relink_media", "{\"media_id\":\"a\",\"new_source_path\":${quoted(path)}}")?
+            assert change is .None && said.contains(why)
+        }
+        assert std.sys.Fs.read("${folder}/zonda.json")? == before
+        assert d.called("relink_media", "{\"media_id\":\"a\",\"new_source_path\":\"a.png\"}")?.1 is .Some(_)
     }
 }
