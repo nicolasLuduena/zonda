@@ -351,3 +351,27 @@ test "the bundled services ask for what their providers describe, and choose a v
         assert seen[4].contains("\"voice\":\"marin\"") && seen[5].contains("\"voice\":\"own-voice\"") && seen[4].contains("\"input\":\"Hello\"")
     }
 }
+
+const OPENAI_IMAGES: str = "zonda.service.openai.images"
+
+test "what was read of plugins before a service came or went is never kept after it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, zonda.https_client.HttpsFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_services_race_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = std.path.join(td.path(), "own")
+        connect_all(dir, ["openai"])?
+        let cache = std.sync.Shared.new_mutex<PluginCache>(PluginCache.new(false))
+        defer { std.sync.Shared.release_mutex<PluginCache>(move cache) }
+        for connects in [false, true] {
+            let start_gen = plugin_cache_generation(cache)
+            let old = discover_plugins_registry(dir, .None, false)?
+            assert (old.media_tool(OPENAI_IMAGES) is .Some(_)) == !connects
+            if connects { connect_all(dir, ["openai"])? } else {
+                assert ask_services(.Post, "/v1/services/disconnect", "{\"service_id\":\"openai\"}", dir, zonda.tools.bundled_service_recipes()).changed_tools
+            }
+            forget_all_plugins(cache)
+            assert !publish_reloaded_plugins(cache, plugin_config_cache_key(dir), .None, old, start_gen)
+            assert ((get_or_load_plugins(cache, dir, .None) ?? fail Failure { message: "no plugins" }).media_tool(OPENAI_IMAGES) is .Some(_)) == connects
+        }
+    }
+}

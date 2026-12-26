@@ -78,6 +78,11 @@ priv fn plugin_cache_lookup(
     )
 }
 
+/// How often views were thrown away. What was read of plugins before this went up must not be kept.
+fn plugin_cache_generation(cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>) -> u64 {
+    std.sync.Shared.with_mutex<PluginCache, u64>(cache, |mut c: PluginCache| -> u64 { c.generation })
+}
+
 priv fn plugin_cache_evict_one(mut c: PluginCache) {
     if c.entries.len() < MAX_CACHED_PLUGIN_VIEWS { return () }
     let keys = c.entries.keys_view()
@@ -118,7 +123,11 @@ pub fn discover_plugins_registry(
         if it.is_default { registry.set_default_media_tool(it.tool.id) }
     }
     // They are shown, and copied into reports.
-    registry.hush_warnings(zonda.redact.load_scrubbed_user_secrets(cfg_dir))
+    match zonda.redact.load_scrubbed_user_secrets_checked(cfg_dir) {
+        .Loaded { secrets } => registry.hush_warnings(secrets),
+        // Nobody can tell which part of them is a key.
+        .TransientError { .. } => registry.withhold_warnings(),
+    }
     registry
 }
 
@@ -176,7 +185,8 @@ pub fn get_or_load_plugins(
     try { discover_plugins_registry(cfg_dir, project_dir, allow_loopback)? } catch { e => fail EditError.Plugin(e) }
 }
 
-/// `reload_plugins`: discovers fresh, bumps the generation and invalidates the affected views.
+/// `reload_plugins`: discovers fresh, bumps the generation and replaces the affected views. It discovers again when
+/// something was thrown away meanwhile.
 pub fn reload_plugins_registry(
     cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
     cfg_dir: str,
@@ -185,19 +195,38 @@ pub fn reload_plugins_registry(
     plugin_cache_record_project_config(cache, project_dir, cfg_dir)
     let cfg_key = plugin_config_cache_key(cfg_dir)
     let allow_loopback = plugin_cache_allow_loopback(cache)
-    let discovered = try {
-        discover_plugins_registry(cfg_dir, project_dir, allow_loopback)?
-    } catch {
-        e => fail EditError.Plugin(e),
+    let attempt: u64 = 1
+    loop {
+        let start_gen = plugin_cache_generation(cache)
+        let discovered = try {
+            discover_plugins_registry(cfg_dir, project_dir, allow_loopback)?
+        } catch {
+            e => fail EditError.Plugin(e),
+        }
+        if publish_reloaded_plugins(cache, cfg_key, project_dir, discovered, start_gen) || attempt == MAX_PLUGIN_LOAD_ATTEMPTS { return discovered }
+        attempt += 1
     }
+}
 
-    std.sync.Shared.with_mutex<PluginCache, ()>(cache, |mut c: PluginCache| {
+/// Puts a `discovered` view in the place of the affected ones. When views were thrown away since `start_gen`, it may
+/// be older than that: then the affected ones only go, and the answer is `false`.
+fn publish_reloaded_plugins(
+    cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
+    cfg_key: str,
+    project_dir: Option<str>,
+    discovered: zonda.plugins.PluginRegistry,
+    start_gen: u64,
+) -> bool {
+    std.sync.Shared.with_mutex<PluginCache, bool>(cache, |mut c: PluginCache| -> bool {
+        let is_current = c.generation == start_gen
         c.generation = c.generation.saturating_add(1)
         match project_dir {
             .Some(proj) => {
                 let _ = c.entries.remove(plugin_global_view_key(cfg_key.clone()))
                 let key = plugin_project_view_key(cfg_key.clone(), proj.clone())
-                if !c.entries.contains(key) { plugin_cache_evict_one(mut c) }
+                let _ = c.entries.remove(key)
+                if !is_current { return false }
+                plugin_cache_evict_one(mut c)
                 c.entries.insert(key, PluginView {
                     cfg_key: cfg_key.clone(),
                     project: .Some(proj.clone()),
@@ -212,8 +241,9 @@ pub fn reload_plugins_registry(
                     if view.cfg_key == cfg_key { victims.push(k.clone()) }
                 }
                 for k in victims { let _ = c.entries.remove(k) }
+                if !is_current { return false }
                 let key = plugin_global_view_key(cfg_key.clone())
-                if !c.entries.contains(key) { plugin_cache_evict_one(mut c) }
+                plugin_cache_evict_one(mut c)
                 c.entries.insert(key, PluginView {
                     cfg_key: cfg_key.clone(),
                     project: .None,
@@ -221,8 +251,22 @@ pub fn reload_plugins_registry(
                 })
             },
         }
+        true
     })
-    discovered
+}
+
+/// The view as it is now, for somebody whose `initial_registry` is from before views were thrown away. Where it can't
+/// be read, that one has to do, without its warnings: they may quote what is a secret now.
+priv fn plugins_read_again(
+    cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
+    cfg_dir: str,
+    project_dir: Option<str>,
+    initial_registry: zonda.plugins.PluginRegistry,
+) -> zonda.plugins.PluginRegistry needs { std.sys.Fs } {
+    if (try get_or_load_plugins(cache, cfg_dir, project_dir)) is .Ok(now) { return now }
+    let old = initial_registry.clone()
+    old.withhold_warnings()
+    old
 }
 
 /// Drops the views and the config dir of a project that is gone.
@@ -333,7 +377,8 @@ pub fn load_plugins_response(
     refresh_project_skill_state(registry, canonical)
 }
 
-/// `handle_toggle_skill`'s global branch: save state and update every cached view for the config.
+/// `handle_toggle_skill`'s global branch: save state and update every cached view for the config. `start_gen` is the
+/// [[plugin_cache_generation]] from before `initial_registry` was read.
 pub fn toggle_global_skill(
     cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
     skills_state_lock: view std.sync.Shared<std.sync.Mutex<u8>>,
@@ -342,6 +387,7 @@ pub fn toggle_global_skill(
     enabled: bool,
     project_dir: Option<str>,
     initial_registry: zonda.plugins.PluginRegistry,
+    start_gen: u64,
 ) -> zonda.plugins.PluginRegistry needs { std.sys.Fs } fails { EditError } {
     let outcome = std.sync.Shared.with_mutex<u8, Result<zonda.plugins.PluginRegistry, EditError>>(
         skills_state_lock,
@@ -365,9 +411,12 @@ pub fn toggle_global_skill(
 
                 let cfg_key = plugin_config_cache_key(cfg_dir)
                 let project_key = project_dir.clone()
-                let updated = std.sync.Shared.with_mutex<PluginCache, zonda.plugins.PluginRegistry>(
+                let kept = std.sync.Shared.with_mutex<PluginCache, Option<zonda.plugins.PluginRegistry>>(
                     cache,
-                    |mut c: PluginCache| -> zonda.plugins.PluginRegistry {
+                    |mut c: PluginCache| -> Option<zonda.plugins.PluginRegistry> {
+                        let is_current = c.generation == start_gen
+                        // A view that somebody is making may have the skill as it was.
+                        c.generation = c.generation.saturating_add(1)
                         let keys = c.entries.keys_view()
                         let matching: Vec<str> = []
                         for k in keys {
@@ -388,8 +437,9 @@ pub fn toggle_global_skill(
                             .None => plugin_global_view_key(cfg_key.clone()),
                         }
                         match c.entries.get_view(key.clone()) {
-                            .Some(view) => view.registry.clone(),
+                            .Some(view) => .Some(view.registry.clone()),
                             .None => {
+                                if !is_current { return .None }
                                 let reg = initial_registry.clone()
                                 reg.apply_global_disable_state(state)
                                 plugin_cache_evict_one(mut c)
@@ -398,11 +448,19 @@ pub fn toggle_global_skill(
                                     project: project_key.clone(),
                                     registry: reg.clone(),
                                 })
-                                reg
+                                .Some(reg)
                             },
                         }
                     },
                 )
+                let updated = match move kept {
+                    .Some(reg) => reg,
+                    .None => {
+                        let reg = plugins_read_again(cache, cfg_dir, project_dir, initial_registry)
+                        reg.apply_global_disable_state(state)
+                        reg
+                    },
+                }
                 refresh_project_skill_state(updated, project_dir)
             }
         },
@@ -413,19 +471,20 @@ pub fn toggle_global_skill(
     }
 }
 
-/// Updates the cached view after a project-scope toggle.
+/// Updates the cached view after a project-scope toggle. `start_gen` is as for [[toggle_global_skill]].
 pub fn update_cached_project_skill_state(
     cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
     cfg_dir: str,
     project_dir: str,
     project_ext: Option<zonda.skills.ProjectSkillsExt>,
     initial_registry: zonda.plugins.PluginRegistry,
+    start_gen: u64,
 ) -> zonda.plugins.PluginRegistry needs { std.sys.Fs } {
     let cfg_key = plugin_config_cache_key(cfg_dir)
     let key = plugin_project_view_key(cfg_key, project_dir)
-    std.sync.Shared.with_mutex<PluginCache, zonda.plugins.PluginRegistry>(
+    let kept = std.sync.Shared.with_mutex<PluginCache, Option<zonda.plugins.PluginRegistry>>(
         cache,
-        |mut c: PluginCache| -> zonda.plugins.PluginRegistry {
+        |mut c: PluginCache| -> Option<zonda.plugins.PluginRegistry> {
             match c.entries.get_view(key) {
                 .Some(view) => {
                     let reg = view.registry.clone()
@@ -434,9 +493,10 @@ pub fn update_cached_project_skill_state(
                     let proj: Option<str> = match view.project { .Some(p) => .Some(p.clone()), .None => .None }
                     let next = PluginView { cfg_key: cfg, project: proj, registry: reg.clone() }
                     c.entries.insert(key, move next)
-                    reg
+                    .Some(reg)
                 },
                 .None => {
+                    if c.generation != start_gen { return .None }
                     let reg = initial_registry.clone()
                     reg.apply_project_disable_state(project_ext)
                     plugin_cache_evict_one(mut c)
@@ -445,9 +505,13 @@ pub fn update_cached_project_skill_state(
                         project: .Some(project_dir.clone()),
                         registry: reg.clone(),
                     })
-                    reg
+                    .Some(reg)
                 },
             }
         },
     )
+    if move kept is .Some(reg) { return reg }
+    let reg = plugins_read_again(cache, cfg_dir, .Some(project_dir.clone()), initial_registry)
+    reg.apply_project_disable_state(project_ext)
+    reg
 }
