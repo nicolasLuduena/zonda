@@ -4,18 +4,22 @@ namespace zonda_ui.panels.brand
 const VOICE_H: f32 = 112.0
 const LOGO_H: f32 = 88.0
 
+/// How wide everything in Brand is.
+fn room_in(widths: zonda.layout.ResolvedPaneWidths) -> f32 { std.num.max(widths.left - 24.0, 80.0f32) }
+
 pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
     let .Some(m) = desk.mirror else { return }
     let t = desk.theme
     let project = m.project
-    let w = std.num.max(zonda_ui.pane_widths(mut v, desk).left - 24.0, 80.0f32)
-    let colors = colors_of(project)
-    let fonts = fonts_of(project)
+    let w = room_in(zonda_ui.pane_widths(mut v, desk))
+    let colors = desk.facts.colors
+    let fonts = desk.facts.fonts
     let (takes_color, takes_font) = takes(desk)
+    let follows = followed(desk)
     v.col("slot-brand", ui.Box { w: .Fill, h: .Hug, gap: 18.0 }) { mut v =>
         probe.name(mut v, "slot-brand")
         if colors.is_empty() && fonts.is_empty() {
-            let any = has_design(project)
+            let any = desk.facts.has_design
             v.col("brand-empty", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
                 probe.name(mut v, "brand-empty")
                 small(mut v, "words", desk.say(if any { "brand-empty" } else { "brand-empty-design" }), t)
@@ -23,27 +27,23 @@ pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
             }
         }
         part(mut v, "brand-colors", desk.say("brand-colors"), .Some((desk.say("brand-add"), "brand-color-add", .Press(.AddColor))), t) { mut v =>
-            for one in colors {
-                let key = key_of(one.id)
-                let is_open = s.open == .Some(one.id.clone())
-                color_line(mut v, one, key, is_open, takes_color, w, desk)
-                if is_open { color_editor(mut v, s, one, key, w, desk) }
+            let open: Option<u64> = .None
+            for i in 0..colors.len() { if s.open == .Some(colors[i].id.clone()) { open = .Some(i) } }
+            // Only the rows on the screen are built. The editor's height is its own, so the rows after it are
+            // a list of their own.
+            let first = if open is .Some(i) { i + 1 } else { colors.len() }
+            color_rows(mut v, "first", colors.view_of(), 0, first, s.seen, s, takes_color, follows, w, desk)
+            if open is .Some(i) {
+                color_editor(mut v, s, colors[i], key_of(colors[i].id), w, desk)
+                color_rows(mut v, "after", colors.view_of(), first, colors.len(), s.seen_after, s, takes_color, follows, w, desk)
             }
         }
-        if !fonts.is_empty() {
-            part(mut v, "brand-fonts", desk.say("brand-fonts"), .None, t) { mut v =>
-                for one in fonts {
-                    let key = key_of(one.id)
-                    let is_open = s.open == .Some(one.id.clone())
-                    font_line(mut v, one, key, is_open, takes_font, w, desk)
-                    if is_open {
-                        for family in zonda_ui.panels.inspector.font_families(project, desk) {
-                            let to = Make.SetFont { id: one.id.clone(), family: family.clone() }
-                            let item = zonda_ui.Item { key: "brand-font-$key-${key_of(family)}", label: family.clone(), chosen: family == one.family }
-                            zonda_ui.choice_row(mut v, item, "", w, true, desk, .Press(to.clone()), .Point(to), .Leave)
-                        }
-                    }
-                }
+        part(mut v, "brand-fonts", desk.say("brand-fonts"), .Some((desk.say("brand-add"), "brand-font-add", .Press(.AddFont))), t) { mut v =>
+            for one in fonts {
+                let key = key_of(one.id)
+                let is_open = s.open == .Some(one.id.clone())
+                font_line(mut v, one, key, is_open, takes_font, follows.contains(one.id), w, desk)
+                if is_open { font_editor(mut v, s, one, key, w, desk) }
             }
         }
         logo(mut v, s, project, w, desk)
@@ -53,6 +53,32 @@ pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
             zonda_ui.panels.copy_docs.writing_box(mut v, s.pen, spec, t, |act, seen| Msg.Write { act: act.clone(), seen })
             zonda_ui.panels.copy_docs.writing_note(mut v, s.pen, "brand-voice", desk, .TakeOther, .TryAgain)
         }
+    }
+}
+
+/// A color's line, with the gap below it.
+const ROW_STEP: f32 = 34.0
+
+/// The pane that Brand scrolls in.
+pub fn pane_id() -> ui.Id { ui.key("window").child("page").child("workspace-body").child(zonda.layout.PaneSlot.Resources.element_key()).child("pane-resources-scroll") }
+
+/// Where these rows are in the window, for `State.see`.
+pub fn rows_id(name: str) -> ui.Id {
+    pane_id().child("slot-resources-sections").child("resource-slot-brand-body").child("brand").child("slot-brand").child("brand-colors").child(name)
+}
+
+/// The colors `from..to`, of which the screen shows `seen`.
+priv fn color_rows(mut v: ui.View<Msg>, name: str, all: [BrandColor], from: u64, to: u64, seen: Option<(f32, f32)>, s: State, takes: bool, follows: Vec<str>, w: f32, desk: zonda_ui.Desk) {
+    if from == to { return }
+    v.col(name, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        let count = to - from
+        let (first, end) = zonda_ui.rows_on_screen(seen, count, ROW_STEP)
+        if first > 0 { v.spacer("above", .Fill, .Fixed { pt: first.to_f32() * ROW_STEP }) }
+        for i in first..end {
+            let one = all[from + i]
+            color_line(mut v, one, key_of(one.id), s.open == .Some(one.id.clone()), takes, follows.contains(one.id), w, desk)
+        }
+        if end < count { v.spacer("below", .Fill, .Fixed { pt: (count - end).to_f32() * ROW_STEP }) }
     }
 }
 
@@ -81,14 +107,13 @@ priv fn quiet(mut v: ui.View<Msg>, key: str, word: str, says: str, on: bool, t: 
 }
 
 /// Pressing a color uses it on the picked layer. With nothing to use it on, it opens to be changed.
-priv fn color_line(mut v: ui.View<Msg>, one: BrandColor, key: str, is_open: bool, takes: bool, w: f32, desk: zonda_ui.Desk) {
+priv fn color_line(mut v: ui.View<Msg>, one: BrandColor, key: str, is_open: bool, takes: bool, chosen: bool, w: f32, desk: zonda_ui.Desk) {
     let t = desk.theme
     let name = zonda_ui.panels.inspector.variable_name(one.id, desk)
     let edit = desk.say("brand-edit")
     let toggle = Msg.Open(if is_open { .None } else { .Some(one.id.clone()) })
     let edit_w = std.f32.ceil(v.measure_text(edit, kit.sans(12.0, ui.FACE_MEDIUM))) + 16.0
-    let chosen = is_followed(one.id, desk)
-    v.row("line-$key", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 2.0 }) { mut v =>
+    v.row("line-$key", ui.Box { w: .Fill, h: .Fixed { pt: ROW_STEP }, align: .Center, gap: 2.0 }) { mut v =>
         let back = if chosen { t.accent_soft } else { ui.Color.clear() }
         let look = zonda_ui.pressable(back, t.bg_surface_hover, t, ui.Insets.xy(6.0, 0.0))
         v.row("brand-color-$key", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, gap: 10.0, style: v.style(look) }) { mut v =>
@@ -114,6 +139,7 @@ priv fn color_editor(mut v: ui.View<Msg>, s: State, one: BrandColor, key: str, w
     let inner = w - 12.0
     v.col("brand-color-editor", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: v.style(ui.Style { pad: ui.Insets { left: 6.0, right: 6.0, top: 4.0, bottom: 10.0 } }) }) { mut v =>
         probe.name(mut v, "brand-color-editor")
+        name_field(mut v, s, one.id, desk)
         small(mut v, "everywhere", desk.say("brand-everywhere"), t)
         let mix = s.mixed(one.id, desk)
         for (part, name, value, high, step) in [(Part.Hue, "hue", mix.h, 360.0f32, 1.0f32), (Part.Strength, "strength", mix.s, 1.0f32, 0.01f32), (Part.Light, "light", mix.v, 1.0f32, 0.01f32)] {
@@ -144,21 +170,66 @@ priv fn color_editor(mut v: ui.View<Msg>, s: State, one: BrandColor, key: str, w
             v.text_box("brand-hex-note", desk.say(if s.hex_wrong { "brand-hex-wrong" } else { "brand-hex-not-saved" }), .Fill, .Hug, v.style(ui.Style { font: kit.font_small(), color: .Some(t.status_error) }))
             probe.name(mut v, "brand-hex-note")
         }
-        let gone = Make.Remove(one.id.clone())
+        removal(mut v, one.id, "brand-color-remove-$key", desk)
+    }
+}
+
+/// Another name for a color or a font. While nothing is typed it says the one it has.
+priv fn name_field(mut v: ui.View<Msg>, s: State, id: str, desk: zonda_ui.Desk) {
+    let t = desk.theme
+    let now = zonda_ui.panels.inspector.variable_name(id, desk)
+    let field = zonda_ui.QuietField { box_key: "brand-name-box", key: "brand-name", hint: desk.say("brand-name"), value: if s.name is .Some(typed) { typed.clone() } else { now } }
+    zonda_ui.quiet_field(mut v, field, t, .NameDone(id.clone()), .Nothing, .Typing(true), .NameDone(id.clone())) { move text => .Name(text) }
+    if s.name_failed {
+        v.text_box("brand-name-note", desk.say("brand-name-not-saved"), .Fill, .Hug, v.style(ui.Style { font: kit.font_small(), color: .Some(t.status_error) }))
+        probe.name(mut v, "brand-name-note")
+    }
+}
+
+/// The button that takes a color or a font out of the brand, and what that does to the design.
+priv fn removal(mut v: ui.View<Msg>, id: str, key: str, desk: zonda_ui.Desk) {
+    let t = desk.theme
+    let gone = Make.Remove(id.clone())
+    let args = zonda.i18n.Args.new()
+    let uses = desk.facts.uses.get(id) ?? 0u64
+    args.number("count", uses.cast_signed())
+    // Each of them needs a command of the one change.
+    let many = uses >= zonda.proto.DEFAULT_MAX_COMMANDS_PER_TX
+    let says = if uses == 0 { desk.say("brand-uses-none") } else { desk.say_with(if many { "brand-uses-many" } else { "brand-uses" }, args) }
+    v.col("removal", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+        small(mut v, "brand-uses", says, t)
+        probe.name(mut v, "brand-uses")
+        if many { return }
         v.row("end", ui.Box { w: .Fill, h: .Hug, justify: .End }) { mut v =>
-            quiet(mut v, "brand-color-remove-$key", desk.say("brand-remove"), desk.say_about("brand-remove-named", "name", zonda_ui.panels.inspector.variable_name(one.id, desk)), false, t, .Press(gone.clone()))
+            quiet(mut v, key, desk.say("brand-remove"), desk.say_about("brand-remove-named", "name", zonda_ui.panels.inspector.variable_name(id, desk)), false, t, .Press(gone.clone()))
             zonda_ui.while_pointed(mut v, desk, .Point(gone), .Leave)
         }
     }
 }
 
-priv fn font_line(mut v: ui.View<Msg>, one: BrandFont, key: str, is_open: bool, takes: bool, w: f32, desk: zonda_ui.Desk) {
+/// The font's name, the families it can be, and a way to take it out.
+priv fn font_editor(mut v: ui.View<Msg>, s: State, one: BrandFont, key: str, w: f32, desk: zonda_ui.Desk) {
+    v.col("brand-font-editor", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: v.style(ui.Style { pad: ui.Insets { left: 6.0, right: 6.0, top: 4.0, bottom: 10.0 } }) }) { mut v =>
+        probe.name(mut v, "brand-font-editor")
+        name_field(mut v, s, one.id, desk)
+        small(mut v, "everywhere", desk.say("brand-everywhere"), desk.theme)
+        v.col("families", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            for family in desk.facts.families {
+                let to = Make.SetFont { id: one.id.clone(), family: family.clone() }
+                let item = zonda_ui.Item { key: "brand-font-$key-${key_of(family)}", label: family.clone(), chosen: family == one.family }
+                zonda_ui.choice_row(mut v, item, "", w - 12.0, true, desk, .Press(to.clone()), .Point(to), .Leave)
+            }
+        }
+        removal(mut v, one.id, "brand-font-remove-$key", desk)
+    }
+}
+
+priv fn font_line(mut v: ui.View<Msg>, one: BrandFont, key: str, is_open: bool, takes: bool, chosen: bool, w: f32, desk: zonda_ui.Desk) {
     let t = desk.theme
     let role = zonda_ui.panels.inspector.variable_name(one.id, desk)
     let edit = desk.say("brand-edit")
     let toggle = Msg.Open(if is_open { .None } else { .Some(one.id.clone()) })
     let edit_w = std.f32.ceil(v.measure_text(edit, kit.sans(12.0, ui.FACE_MEDIUM))) + 16.0
-    let chosen = is_followed(one.id, desk)
     let room = std.num.max(w - edit_w - 16.0, 32.0f32)
     v.row("line-$key", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 2.0 }) { mut v =>
         let look = zonda_ui.pressable(if chosen { t.accent_soft } else { ui.Color.clear() }, t.bg_surface_hover, t, ui.Insets.xy(6.0, 4.0))
@@ -178,11 +249,19 @@ priv fn font_line(mut v: ui.View<Msg>, one: BrandFont, key: str, is_open: bool, 
 
 priv fn logo(mut v: ui.View<Msg>, s: State, project: zonda.doc.Project, w: f32, desk: zonda_ui.Desk) {
     let t = desk.theme
-    let now = logo_of(project)
+    let now = desk.facts.logo
+    let lacks = s.lacks_logo(desk)
     let is_open = s.open == .Some(LOGO)
-    let word = desk.say(if now is .Some(_) { "brand-logo-replace" } else { "brand-logo-choose" })
+    let word = desk.say(if now is .Some(_) || lacks { "brand-logo-replace" } else { "brand-logo-choose" })
     part(mut v, "brand-logo", desk.say("brand-logo"), .Some((word, "brand-logo-change", .Open(if is_open { .None } else { .Some(LOGO) }))), t) { mut v =>
-        if now is .Some(media) {
+        if lacks {
+            // Nothing to press here puts it on a page: that would be an empty frame.
+            v.col("brand-logo-gone", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                probe.name(mut v, "brand-logo-gone")
+                small(mut v, "words", desk.say("brand-logo-gone"), t)
+                zonda_ui.wide_button(mut v, "brand-logo-find", desk.say("brand-logo-find"), .Plain, t, .Import)
+            }
+        } else if now is .Some(media) {
             let on_page = zonda_ui.panels.inspector.resolve_active_static_page_info(desk) is .Some(_)
             let look = zonda_ui.pressable(t.bg_surface_raised, if on_page { t.bg_surface_hover } else { t.bg_surface_raised }, t, ui.Insets.xy(8.0, 8.0))
             v.row("brand-logo-use", ui.Box { w: .Fill, h: .Fixed { pt: LOGO_H }, align: .Center, justify: .Center, style: v.style(look) }) { mut v =>
@@ -191,7 +270,7 @@ priv fn logo(mut v: ui.View<Msg>, s: State, project: zonda.doc.Project, w: f32, 
                 probe.note(mut v, .Role, "button")
                 probe.note(mut v, .Label, desk.say("brand-logo-add"))
                 probe.note(mut v, .Help, desk.say(if on_page { "brand-logo-add" } else { "brand-logo-reel" }))
-                if s.logo_image.is_none() || s.logo_w <= 0.0 { zonda_ui.line(mut v, "file", media.id, kit.font_small(), t.text_secondary, w - 20.0); return }
+                if s.logo_image.is_none() || s.logo_w <= 0.0 || s.logo_shows != s.logo_key { zonda_ui.line(mut v, "file", zonda_ui.panels.media.path_file_name(media.asset_path) ?? media.id.clone(), kit.font_small(), t.text_secondary, w - 20.0); return }
                 let by = std.num.min((w - 20.0) / s.logo_w, (LOGO_H - 20.0) / s.logo_h)
                 v.image("picture", ui.Size { w: std.f32.round(s.logo_w * by), h: std.f32.round(s.logo_h * by) }, s.logo_image)
                 v.decorative()

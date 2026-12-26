@@ -11,6 +11,10 @@ priv const NAME_GAP: f32 = 6.0
 /// Distance from the panel's left edge to the column every page, track, layer and clip name starts in.
 priv const NAME_X: f32 = ROW_INSET + TOGGLE_W + NAME_GAP
 
+/// How far one layer's row is from the next, the gap included.
+priv const ROW_STEP: f32 = 28.0 + 24.0 + ROW_GAP
+priv const ROW_GAP: f32 = 4.0
+
 /// Ensures every emitted element key within a single Layers tree render pass is unique,
 /// preserving exact canonical keys for non-colliding IDs and appending `-dup-{n}` only on collision.
 pub struct KeyDisambiguator {
@@ -112,6 +116,33 @@ pub fn claim_track_keys(mut keys: KeyDisambiguator, track_id: str) -> TrackRende
     }
 }
 
+/// Where the rows of a page are in the window, for `State.see`.
+pub fn rows_id(page_id: str) -> ui.Id {
+    let group = layer_page_group_key(page_id)
+    zonda_ui.panels.brand.pane_id().child("slot-resources-sections").child("resource-slot-layers-body").child("layers").child("layers-sidebar-panel").child("layers-tree-list").child(group).child("$group-children")
+}
+
+/// Whether only the rows on the screen are built. Not where two layers would get the same name for a row:
+/// which of them gets the plain one depends on all that come before.
+fn builds_some(project: zonda.doc.Project, composition_id: str) -> bool {
+    let .Some(composition) = project.compositions.get_view(composition_id) else { return false }
+    let .Static { pages } = composition.body else { return false }
+    let count: u64 = 0
+    for page in pages { count += page.layers.len() }
+    if count <= zonda_ui.ROWS_AT_FIRST { return false }
+    let names: Set<str> = Set.new()
+    for page in pages {
+        for layer in page.layers {
+            let name = layer_item_key(page.id, layer.id)
+            if name.ends_with("-card") || name.ends_with("-kind") || name.ends_with("-controls") || !names.insert(move name) { return false }
+        }
+    }
+    true
+}
+
+/// The compositions with so many layers that only the rows on the screen are built.
+pub fn long_ones(project: zonda.doc.Project) -> Vec<str> { [id.clone() for id in zonda.doc.sorted_keys(project.compositions) if builds_some(project, id)] }
+
 /// Renders the interactive Left Sidebar hierarchical Layers tree panel for the active Composition
 /// (collapsible Page/Track containers, front-to-back stacking order, move up/down reorder,
 /// visibility toggle, lock toggle, and bidirectional selection sync).
@@ -170,8 +201,10 @@ pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
                     if pages.is_empty() {
                         view_empty_line(mut v, "layers-empty-state", desk.say("layers-empty-page"), 0.0, t)
                     } else {
+                        let some = desk.facts.long_layers.contains(tree.composition_id)
                         for page in pages {
-                            view_static_page_group(mut v, desk, page, mut keys, panel_room)
+                            let rows = if some { zonda_ui.rows_on_screen(s.seen.get_cloned(page.page_id), page.layers.len(), ROW_STEP) } else { (0u64, page.layers.len()) }
+                            view_static_page_group(mut v, desk, page, rows, mut keys, panel_room)
                         }
                     }
                 }
@@ -216,6 +249,7 @@ priv fn view_static_page_group(
     mut v: ui.View<Msg>,
     desk: zonda_ui.Desk,
     page: LayerPageGroup,
+    rows: (u64, u64),
     mut keys: KeyDisambiguator,
     panel_room: f32,
 ) {
@@ -277,15 +311,16 @@ priv fn view_static_page_group(
         }
 
         if !page.is_collapsed {
-            v.col(rk.children, ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: v.style(ui.Style { pad: ui.Insets { top: 4.0 } }) }) { mut v =>
+            v.col(rk.children, ui.Box { w: .Fill, h: .Hug, gap: ROW_GAP, style: v.style(ui.Style { pad: ui.Insets { top: 4.0 } }) }) { mut v =>
                 probe.name(mut v, rk.children)
-                let visible_entries = page.visible_layers()
-                if visible_entries.is_empty() {
+                if page.layers.is_empty() {
                     view_empty_line(mut v, rk.empty, desk.say("layers-empty-page"), NAME_X, t)
                 } else {
-                    for entry in visible_entries {
-                        view_layer_entry_card(mut v, desk, entry, mut keys, panel_room)
-                    }
+                    // What isn't built keeps its place. The column adds one gap itself.
+                    let (first, end) = rows
+                    if first > 0 { v.spacer("above", .Fill, .Fixed { pt: first.to_f32() * ROW_STEP - ROW_GAP }) }
+                    for i in first..end { view_layer_entry_card(mut v, desk, page.layers[i], mut keys, panel_room) }
+                    if end < page.layers.len() { v.spacer("below", .Fill, .Fixed { pt: (page.layers.len() - end).to_f32() * ROW_STEP - ROW_GAP }) }
                 }
             }
         }

@@ -217,6 +217,171 @@ fn try_meanwhile(mut app: Shell, mut eye: Eye, dir: str, paths: zonda.client.Dae
     sure(saved.contains("Last words"), "the words are in the project that they were written for")?
 }
 
+/// The brand's own list: fonts and names, taking something out that is used, a logo that is gone, and more
+/// colors than the screen has room for.
+fn try_kit(mut app: Shell, mut eye: Eye, dir: str, paths: zonda.client.DaemonPaths, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.os.Libc, player.Media, ui.LinuxGpu
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } fails { Unmet } {
+    eye.frames(mut app, orders, news, jobs, answers)
+    on_deck(mut app)
+    asks(mut app, .Layers, .ShowTab(.Inspector))
+    asks(mut app, .Layers, .SelectLayer(.Some("words")))
+    eye.frames(mut app, orders, news, jobs, answers)
+    let cmds = ui.Cmds.new<Msg>()
+    let daemon = daemon_of(paths)?
+
+    // The letters have the family of a brand font, and don't follow it: only the family is chosen, and the
+    // brand's can be pressed.
+    app.on(from_brand(.Press(.SetFont { id: "font.heading", family: "Liberation Sans" })), mut cmds)
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(is_chosen(eye, "edit-font-liberation-sans") && !is_chosen(eye, "edit-font-brand-font.heading"), "letters that don't follow a brand font are not said to")?
+    app.on(from_brand(.Press(.UseFont("font.heading"))), mut cmds)
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(!is_chosen(eye, "edit-font-liberation-sans") && is_chosen(eye, "edit-font-brand-font.heading"), "letters that follow one are")?
+    app.on(from_inspector(.Keep { on: .Layer(zonda_ui.panels.inspector.LayerRef { composition_id: "comp-deck", page_id: "one", layer_id: "words" }), change: .Font("Liberation Sans") }), mut cmds)
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(is_chosen(eye, "edit-font-liberation-sans"), "and they can stop, with the same family")?
+
+    // A font is added, and opens. It gets another name.
+    app.on(from_brand(.Press(.AddFont)), mut cmds)
+    for _ in 0u64..2 { eye.frames(mut app, orders, news, jobs, answers) }
+    sure(app.desk.facts.fonts.len() == 2 && eye.has("brand-font-editor"), "a font can be added, and is open then")?
+    app.on(from_brand(.Name("Captions")), mut cmds)
+    app.on(from_brand(.NameDone("font.text")), mut cmds)
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(zonda_ui.panels.inspector.variable_name("font.text", app.desk) == "Captions", "a font can be renamed")?
+    asks(mut app, .Layers, .Undo)
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(zonda_ui.panels.inspector.variable_name("font.text", app.desk) == "Text", "one undo brings the old name back")?
+
+    // So does a color, also when Brand is left without Enter.
+    app.on(from_brand(.Open(.Some("color.primary"))), mut cmds)
+    app.on(from_brand(.Name("Night sky")), mut cmds)
+    app.on(Msg.LeftTab(.Project), mut cmds)
+    for _ in 0u64..2 { eye.frames(mut app, orders, news, jobs, answers) }
+    app.on(Msg.LeftTab(.Brand), mut cmds)
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(zonda_ui.panels.inspector.variable_name("color.primary", app.desk) == "Night sky", "a color can be renamed")?
+
+    // A color that is used is taken out: what followed it looks as before, and one undo brings both back.
+    app.on(from_brand(.Press(.UseColor("color.primary"))), mut cmds)
+    asks(mut app, .Layers, .SelectLayer(.None))
+    eye.frames(mut app, orders, news, jobs, answers)
+    let red = eye.canvas()?
+    sure(count_of(red, RED) > count_of(red, WHITE) / 100, "the letters are red")?
+    app.on(from_brand(.Open(.Some("color.primary"))), mut cmds)
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(eye.has("brand-uses"), "the color says where it is used")?
+    let before = held(app.desk.mirror)?
+    hover_on("brand-color-remove-color.primary", mut app, mut eye)?
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(app.desk.is_previewing() && eye.canvas()? == red, "pointing at Remove shows that nothing changes its look")?
+    app.on(from_brand(.Press(.Remove("color.primary"))), mut cmds)
+    eye.scene.input(mut app, ui.Input.Move { x: 2.0, y: 2.0 })
+    for _ in 0u64..2 { eye.frames(mut app, orders, news, jobs, answers) }
+    sure(eye.canvas()? == red && app.desk.facts.colors.len() == 1, "without the color the letters are still red")?
+    asks(mut app, .Layers, .Undo)
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(held(app.desk.mirror)? == before, "one undo brings the color back, and what follows it")?
+
+    // The logo's picture is gone: that is said, and nothing broken can be put on the page.
+    elsewhere(daemon, dir, change_of(.DefineVariable { variable: zonda.doc.Variable { id: zonda.doc.VariableId.from_unchecked("asset.logo"), value: .String("nowhere") } })?)?
+    for _ in 0u64..200 { eye.frames(mut app, orders, news, jobs, answers); if eye.has("brand-logo-gone") { break } }
+    sure(eye.has("brand-logo-gone") && eye.has("brand-logo-find") && !eye.has("brand-logo-use"), "a logo that is gone says so")?
+    let revision = revision_of(app)
+    app.on(from_brand(.Press(.AddLogo)), mut cmds)
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(revision_of(app) == revision, "and adds nothing")?
+
+    // 300 colors: only those on the screen have a row, also after scrolling to the end.
+    for half in 0u64..2 {
+        let many: Vec<zonda.proto.Command> = []
+        for i in 100 + half * 150..250 + half * 150 { many.push(.DefineVariable { variable: zonda.doc.Variable { id: zonda.doc.VariableId.from_unchecked("color.z$i"), value: .Color(zonda.doc.ColorRgba.from_u8((i % 256).to_u8(), 40, 90, 255)) } }) }
+        elsewhere(daemon, dir, change_all(move many)?)?
+    }
+    for _ in 0u64..200 { eye.frames(mut app, orders, news, jobs, answers); if app.desk.facts.colors.len() > 300 { break } }
+    app.on(from_brand(.Open(.None)), mut cmds)
+    for _ in 0u64..2 { eye.frames(mut app, orders, news, jobs, answers) }
+    sure(eye.has("brand-color-color.z100") && !eye.has("brand-color-color.z399"), "the first colors have rows, the last have none yet")?
+    let (x, y) = eye.point("brand-color-color.z100", 0.5, 0.5)?
+    let rows_until = 34.0f32 * 250.0
+    eye.scene.input(mut app, ui.Input.Wheel { x, y, dy: rows_until, precise: true })
+    for _ in 0u64..8 { eye.frames(mut app, orders, news, jobs, answers) }
+    sure(eye.has("brand-color-color.z399") && !eye.has("brand-color-color.z100"), "after scrolling the last ones have")?
+
+    // The same for 200 more layers. The words come last by then.
+    let layers: Vec<zonda.proto.Command> = []
+    let .Some(m) = app.desk.mirror else { fail Unmet { what: "a project is open" } }
+    let .Some(words) = zonda_ui.panels.inspector.find_static_layer(m.project, zonda_ui.panels.inspector.LayerRef { composition_id: "comp-deck", page_id: "one", layer_id: "words" }) else { fail Unmet { what: "the words are there" } }
+    for i in 100u64..300 {
+        layers.push(.AddLayer { composition_id: "comp-deck", page_id: "one", layer: zonda.doc.Layer { id: "more-$i", name: "More $i", ..words.clone() } })
+    }
+    elsewhere(daemon, dir, change_all(move layers)?)?
+    app.on(Msg.LeftTab(.Project), mut cmds)
+    for _ in 0u64..200 { eye.frames(mut app, orders, news, jobs, answers); if !app.desk.facts.long_layers.is_empty() { break } }
+    // The pane is still scrolled as Brand was.
+    eye.scene.input(mut app, ui.Input.Wheel { x, y, dy: -99999.0, precise: true })
+    for _ in 0u64..8 { eye.frames(mut app, orders, news, jobs, answers) }
+    sure(eye.has("layer-item-one-more-299") && !eye.has("layer-item-one-words"), "the first layers have rows, the last have none yet")?
+    let from = eye.point("layer-item-one-more-299", 0.5, 0.5)?
+    let second = eye.point("layer-item-one-more-298", 0.5, 0.5)?
+    let step = second.1 - from.1
+    eye.scene.input(mut app, ui.Input.Wheel { x: from.0, y: from.1, dy: step * 100.0, precise: true })
+    for _ in 0u64..8 { eye.frames(mut app, orders, news, jobs, answers) }
+    let later = eye.point("layer-item-one-more-199", 0.5, 0.5)?
+    sure(std.f32.abs(later.1 - from.1) < 1.0 && !eye.has("layer-item-one-more-299"), "a row is where it would be with all of them there")?
+    eye.scene.input(mut app, ui.Input.Wheel { x: from.0, y: from.1, dy: step * 300.0, precise: true })
+    for _ in 0u64..8 { eye.frames(mut app, orders, news, jobs, answers) }
+    sure(eye.has("layer-item-one-words"), "after scrolling to the end the last ones have rows")?
+
+    // Which texts don't fit is worked out between the frames, and says the same as a frame that does it itself.
+    app.on(from_inspector(.Keep { on: .Layer(zonda_ui.panels.inspector.LayerRef { composition_id: "comp-deck", page_id: "one", layer_id: "words" }), change: .FontSize(400.0) }), mut cmds)
+    for _ in 0u64..2 { eye.frames(mut app, orders, news, jobs, answers) }
+    let said = texts_that_stick_out(eye)
+    app.panels.canvas.sizes = zonda_ui.panels.canvas.TextSizes.new()
+    eye.scene.invalidate()
+    let kind = eye.scene.step_host(app, mut eye.sh)
+    let _ = eye.sh.present(mut eye.scene, kind, false)
+    sure(!said.is_empty() && texts_that_stick_out(eye) == said, "the texts that stick out are the same either way: $said")?
+}
+
+priv fn texts_that_stick_out(eye: Eye) -> Vec<str> {
+    [(e.text ?? "").clone() for e in probe.Tree.of_scene(eye.scene).elements if (e.name ?? "").starts_with(zonda_ui.panels.canvas.TEXT_SAFE_MARGIN_BADGE_KEY_PREFIX)]
+}
+
+priv fn is_chosen(eye: Eye, key: str) -> bool {
+    if probe.Tree.of_scene(eye.scene).find(key) is .Some(node) { node.selected } else { false }
+}
+
+/// Going back to a version waits while the AI works on the project, and says why.
+fn try_waits(mut app: Shell, mut eye: Eye, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, player.Media, ui.LinuxGpu
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } fails { Unmet } {
+    eye.frames(mut app, orders, news, jobs, answers)
+    on_deck(mut app)
+    let cmds = ui.Cmds.new<Msg>()
+    app.on(Msg.Show(.TimeTravel), mut cmds)
+    app.on(from_time_travel(.LabelChanged("first")), mut cmds)
+    app.on(from_time_travel(.Create), mut cmds)
+    for _ in 0u64..2 { eye.frames(mut app, orders, news, jobs, answers) }
+    let revision = revision_of(app)
+    for works in [true, false] {
+        app.panels.time_travel.running.clear()
+        if works { app.panels.time_travel.running.insert("thread", "turn") }
+        app.settle()
+        eye.frames(mut app, orders, news, jobs, answers)
+        sure(eye.has("time-travel-waits") == works, "Versions says that it waits while the AI works, and only then")?
+        let (x, y) = eye.point("time-travel-restore-0", 0.5, 0.5)?
+        for input in [ui.Input.Move { x, y }, ui.Input.Down { x, y }, ui.Input.Up { x, y }] { eye.scene.input(mut app, input) }
+        for _ in 0u64..2 { eye.frames(mut app, orders, news, jobs, answers) }
+        sure((revision_of(app) == revision) == works, "going back works only when the AI does nothing")?
+    }
+}
+
 test "a preview ends with its drawer, its pane, its selection and its row, and typing with its field" {
     provide {
         ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio
@@ -236,5 +401,27 @@ test "words written while somebody else changes them are kept, and so are theirs
         frames.FramesFfi
     } {
         assert run_story(.Meanwhile) == 0
+    }
+}
+
+test "the brand's fonts, names, logo and long lists do what they say" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi
+    } {
+        assert run_story(.Kit) == 0
+    }
+}
+
+test "going back to a version waits for the AI" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi
+    } {
+        assert run_story(.Waits) == 0
     }
 }

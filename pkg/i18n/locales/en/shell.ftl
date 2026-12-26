@@ -1238,6 +1238,23 @@ brand-tx-change = Change the brand
 brand-hex-wrong = That is not a color. Type six digits, such as #2F6FED.
 brand-hex-not-saved = This color could not be saved. Press Enter to try again.
 brand-hex-kept-over = This color was changed while you were typing. Yours was kept. Undo brings the other one back.
+# Fonts, names, what removing does, and a logo that is gone.
+brand-name = Name
+brand-name-not-saved = This name could not be saved. Press Enter to try again.
+brand-rename = Rename in the brand
+brand-uses-none = Not used anywhere yet.
+brand-uses = { $count ->
+    [one] Used in 1 place. Without it that keeps its look, and no longer changes with the brand.
+   *[other] Used in { $count } places. Without it they keep their look, and no longer change with the brand.
+}
+brand-uses-many = Used in { $count } places. That is too many to take it out at once: give some of them another one first.
+brand-logo-gone = The logo’s picture can’t be found. Find the file again in Media, or press Replace for another one.
+brand-logo-find = Find it in Media
+# The sizes that Zonda brings itself. Those of plugins keep their own names.
+size-name-9-16 = Vertical Video (9:16)
+size-name-4-5 = Feed Portrait (4:5)
+size-name-1-1 = Square Feed (1:1)
+size-name-16-9 = Widescreen (16:9)
 
 # R1: the conversation, second round
 chat-permission-question-in = Allow { $agent } to do this in “{ $name }”?

@@ -1,0 +1,58 @@
+/// The logo's picture. A thread of its own reads the file, for one from a camera takes longer than a frame.
+namespace zonda_ui.panels.brand
+
+/// `key` says which file in which state.
+pub struct LogoJob { pub key: str, pub project_dir: str, pub media: zonda.doc.SmartMedia }
+
+/// None when the file isn't there, or holds no picture that can be read.
+pub struct LogoAnswer { pub key: str, pub picture: Option<zonda.picture.RgbaImageBuffer> }
+
+/// Runs until `jobs` is closed. Of several that wait only the newest is read.
+pub fn work_logos(jobs: std.sync.Channel<LogoJob>, answers: std.sync.Channel<LogoAnswer>) needs { std.sys.Fs } {
+    loop {
+        let job = jobs.recv() ?? break
+        while jobs.try_recv() is .Ok(newer) { job = move newer }
+        let picture = read_logo(job.project_dir, job.media)
+        if answers.send(LogoAnswer { key: job.key.clone(), picture: move picture }) is .Err(_) { break }
+    }
+}
+
+const LOGO_SIDE: u64 = 256
+const MOST_LOGO_SIDE: u64 = 16384
+
+/// The picture, no larger than it is shown. Only files inside the project are read.
+priv fn read_logo(project_dir: str, media: zonda.doc.SmartMedia) -> Option<zonda.picture.RgbaImageBuffer> needs { std.sys.Fs } {
+    if media.storage is .PathReference { return .None }
+    let .Ok(path) = (try render.resolve_project_asset_path(project_dir, media.asset_path)) else { return .None }
+    let .Ok(bytes) = (try zonda.picture.read_image_file_bounded(path)) else { return .None }
+    let .Ok(full) = (try zonda.picture.decode_image_bytes_bounded(bytes.view_of())) else { return .None }
+    .Some(smaller(full))
+}
+
+/// Each pixel the mean of those that it stands for.
+priv fn smaller(full: zonda.picture.RgbaImageBuffer) -> zonda.picture.RgbaImageBuffer {
+    let (w, h) = (full.width.to_u64(), full.height.to_u64())
+    let side = std.num.max(w, h)
+    if side <= LOGO_SIDE || side > MOST_LOGO_SIDE { return full.clone() }
+    let nw = std.num.max(w * LOGO_SIDE / side, 1u64)
+    let nh = std.num.max(h * LOGO_SIDE / side, 1u64)
+    let pixels: Vec<u8> = Vec.with_capacity(nw * nh * 4)
+    for y in 0u64..nh {
+        let (y0, y1) = (y * h / nh, std.num.max((y + 1) * h / nh, y * h / nh + 1))
+        for x in 0u64..nw {
+            let (x0, x1) = (x * w / nw, std.num.max((x + 1) * w / nw, x * w / nw + 1))
+            let sum: [u64; 4] = [0, 0, 0, 0]
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    let at = (sy * w + sx) * 4
+                    let a = full.pixels[at + 3].to_u64()
+                    for c in 0u64..3 { sum[c] += full.pixels[at + c].to_u64() * a }
+                    sum[3] += a
+                }
+            }
+            for c in 0u64..3 { pixels.push(if sum[3] == 0 { 0u8 } else { (sum[c] / sum[3]).to_u8() }) }
+            pixels.push((sum[3] / ((y1 - y0) * (x1 - x0))).to_u8())
+        }
+    }
+    match (try zonda.picture.RgbaImageBuffer.new(nw.to_u32(), nh.to_u32(), move pixels)) { .Ok(small) => small, .Err(_) => full.clone() }
+}
