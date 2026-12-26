@@ -300,6 +300,11 @@ test "what is wrong with a plugin is told without a key that somebody wrote in i
             ("kind.json", tool.replace("\"image_gen\"", "\"$key\"")),
             ("kept.json", tool.replace("{\"schema_version\"", "{\"$kept\":1,\"schema_version\"")),
             ("ticks.json", tool.replace("{\"schema_version\"", "{\"a`$key`b\":1,\"schema_version\"")),
+            ("tick-space.json", tool.replace("{\"schema_version\"", "{\"a` $key\":1,\"schema_version\"")),
+            ("tick-first.json", tool.replace("{\"schema_version\"", "{\"` $key\":1,\"schema_version\"")),
+            ("tick-colon.json", tool.replace("{\"schema_version\"", "{\"a`:$key\":1,\"schema_version\"")),
+            ("tick-pair.json", tool.replace("{\"schema_version\"", "{\"a` $key `b\":1,\"schema_version\"")),
+            ("tick-own.json", tool.replace("{\"schema_version\"", "{\"a` $key `:\":1,\"schema_version\"")),
             ("half.json", "{\"schema_version\":1,\"api_key\":\"$key"),
             ("typo.json", tool.replace("{\"schema_version\"", "{\"colour\":1,\"schema_version\"")),
             ("$kept.json", "nothing"),
@@ -308,13 +313,15 @@ test "what is wrong with a plugin is told without a key that somebody wrote in i
         std.sys.write_text(std.path.join(cfg, "skills/one.md"), "---\nname: One\n$key\n---\nx")?
         std.sys.write_text(std.path.join(cfg, "skills/two.md"), "---\nname: Two\n$key: x\n---\nx")?
 
+        std.sys.write_text(std.path.join(cfg, "skills/three.md"), "---\nname: Three\nkey` $key: x\n---\nx")?
+
         let cache = std.sync.Shared.new_mutex<PluginCache>(PluginCache.new(false))
         defer { std.sync.Shared.release_mutex<PluginCache>(move cache) }
         for reload in [false, true] {
             let registry = load_plugins_response(cache, .None, .None, reload, cfg)?
             let all = registry.warnings()
-            for name in ["name.json", "twice.json", "kind.json", "kept.json", "ticks.json", "half.json", "typo.json", "one.md", "two.md"] { assert all.any(|one| one.path.ends_with(name)) }
-            assert all.len() == 10
+            for name in ["name.json", "twice.json", "kind.json", "kept.json", "ticks.json", "half.json", "typo.json", "one.md", "two.md", "three.md", "tick-space.json", "tick-first.json", "tick-colon.json", "tick-pair.json", "tick-own.json"] { assert all.any(|one| one.path.ends_with(name)) }
+            assert all.len() == 16
             for kind in [Option<str>.None, .Some("skills")] {
                 let told = plugins_payload_for_kind(registry, kind)?
                 assert told.contains("\"warnings\":[{") && !told.contains(key) && !told.contains("A1b2C3d4") && !told.contains(kept)
@@ -322,5 +329,58 @@ test "what is wrong with a plugin is told without a key that somebody wrote in i
             // What was only misspelled is still named.
             assert all.any(|one| one.path.ends_with("typo.json") && one.message.contains("`colour`"))
         }
+    }
+}
+
+test "a key that is saved after a warning was kept is out of it from then on" {
+    provide { Machine, std.tasks.PoolTasks } {
+        let td = std.test.TempDir.with_prefix("zondad_plugins_later_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let cfg = std.path.join(td.path(), "cfg")
+        std.sys.Fs.make_dir_all(std.path.join(cfg, "plugins"))?
+        set_mode(cfg, 0o700u32)?
+        // It looks like the name of a field, so only the store knows that it is a key.
+        let key = "correcthorsebattery"
+        std.sys.write_text(std.path.join(cfg, "plugins/own.json"), tool_named("own.tool", .ImageGen).to_json_str().replace("{\"schema_version\"", "{\"$key\":1,\"schema_version\""))?
+
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let waker = poller.waker(token(KIND_WAKE, 0, 0))?
+        defer { std.sys.Waker.release(move waker) }
+        let jobs = std.sync.Channel.new<Job>(0)
+        defer { std.sync.Channel.release(move jobs) }
+        let done = std.sync.Channel.new<Done>(0)
+        defer { std.sync.Channel.release(move done) }
+        let install_lock = std.sync.Channel.new<()>(1)
+        defer { std.sync.Channel.release(move install_lock) }
+        let _ = install_lock.send(())
+        let mask_turns = std.sync.Channel.new<()>(1)
+        defer { std.sync.Channel.release(move mask_turns) }
+        let secrets_lock = std.sync.Shared.new_mutex<u8>(0u8)
+        defer { std.sync.Shared.release_mutex<u8>(move secrets_lock) }
+        let cache = std.sync.Shared.new_mutex<PluginCache>(PluginCache.new(false))
+        defer { std.sync.Shared.release_mutex<PluginCache>(move cache) }
+
+        let told: Vec<str> = []
+        scope {
+            let worker = fork {
+                let lk = secrets_lock.share()
+                defer { std.sync.Shared.release_mutex<u8>(move lk) }
+                let pc = cache.share()
+                defer { std.sync.Shared.release_mutex<PluginCache>(move pc) }
+                work(jobs, done, install_lock, lk, mask_turns, pc, waker)
+            }
+            let facts = Facts { pid: 77, stopping: false, default_config_dir: .Some(cfg.clone()), config_dir: cfg.clone(), chat_config_dir: .Some(cfg.clone()), agents_dir: .None }
+            for step in ["GET", "SET", "GET"] {
+                let (group, request) = if step == "SET" { ("secrets", post_request("/v1/secrets/set", "{\"key\":\"OWN_KEY\",\"value\":\"$key\"}")) } else { ("plugins", asked(.Get, "/v1/plugins")) }
+                let _ = jobs.send(Job.Answer { who: 1, group: group.clone(), request: move request, facts: facts.clone() })
+                if (try done.recv()) is .Ok(.Answered { reply, .. }) { told.push("${reply.status} ${reply.body}") }
+            }
+            std.sync.Channel.close(jobs)
+            std.tasks.Task.join_ok(move worker)
+        }
+        assert told.len() == 3 && told[0].starts_with("200") && told[0].contains("`$key`")
+        assert told[1].starts_with("200") && told[2].starts_with("200")
+        assert told[2].contains("own.json") && !told[2].contains(key)
     }
 }

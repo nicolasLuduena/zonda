@@ -23,6 +23,8 @@ pub fn plugins_states() -> Vec<State> {
 /// The section hears it, though its button or switch is off.
 priv fn Bench.send_all_the_same(mut b: Bench, move msg: PluginsMsg) { b.s.app.on(plugins_msg(move msg), mut ui.Cmds.new<zonda_ui.Msg>()); b.rest() }
 
+priv fn Bench.toggle_tag(b: Bench) -> str { b.s.app.panels.settings.plugins.toggle_tag("own-one") }
+
 priv fn Bench.answer_skills(mut b: Bench, text: str) { b.answer("$TAG_SKILLS${b.s.app.panels.settings.plugins.now}", .Ok(text.clone())) }
 priv fn Bench.answer_warnings(mut b: Bench, text: str) { b.answer("$TAG_WARNINGS${b.s.app.panels.settings.plugins.looks}", .Ok(text.clone())) }
 
@@ -71,7 +73,7 @@ test "a skill is turned off for every project, one at a time, and an older list 
     assert b.is_off(SWITCH) && b.is_off("settings-plugins-skill-cutting-switch")
     b.send_all_the_same(.Toggle("cutting"))
     assert b.asked().is_empty()
-    b.answer("${TAG_SKILL}own-one", .Ok(some_skills(true)))
+    b.answer(b.toggle_tag(), .Ok(some_skills(true)))
     assert !b.s.get(SWITCH)?.checked && !b.is_off(SWITCH)
     // The others hear of it.
     assert b.s.app.errands.any(|e| e.ask is .TellPluginsChanged) || b.asked().len() == 2
@@ -80,7 +82,7 @@ test "a skill is turned off for every project, one at a time, and an older list 
 
     // It couldn't be kept.
     b.press(SWITCH)?
-    b.answer("${TAG_SKILL}own-one", .Err("disk full"))
+    b.answer(b.toggle_tag(), .Err("disk full"))
     assert !b.s.get(SWITCH)?.checked && b.has("settings-plugins-skills-said") && !b.s.tree().json().contains("disk full")
 }
 
@@ -148,16 +150,18 @@ test "the folders are read again when somebody asks for it" {
     b.press("btn-settings-plugins-check")?
     let asked = b.asked()
     assert asked.len() == 1 && asked[0].0 == "POST" && asked[0].1 == "/v1/plugins/reload" && b.is_off("btn-settings-plugins-check")
-    b.answer(TAG_CHECK, .Ok(warned([])))
+    b.answer(b.s.app.panels.settings.plugins.check_tag(), .Ok(warned([])))
     assert b.has("settings-plugins-warnings-none") && !b.is_off("btn-settings-plugins-check")
     b.press("btn-settings-plugins-check")?
-    b.answer(TAG_CHECK, .Err("no"))
+    b.answer(b.s.app.panels.settings.plugins.check_tag(), .Err("no"))
     assert b.has("settings-plugins-unread") && !b.has("settings-plugins-warnings-none")
 }
 
 /// Selects a word of what is told about the file.
-priv fn Bench.select_warning(mut b: Bench) fails { probe.Refused } {
-    let at = b.s.get("${WARNING_TEXT}0-path")?.rect
+priv fn Bench.select_warning(mut b: Bench) fails { probe.Refused } { b.select_word_of("${WARNING_TEXT}0-path")? }
+
+priv fn Bench.select_word_of(mut b: Bench, key: str) fails { probe.Refused } {
+    let at = b.s.get(key)?.rect
     let (x, y) = (at[0] + 30.0, at[1] + at[3] * 0.5)
     b.s.play("[{\"type\": \"tap\", \"x\": $x, \"y\": $y, \"hold\": 0.02}, {\"t\": 0.1, \"type\": \"tap\", \"x\": $x, \"y\": $y, \"hold\": 0.02}]")?
     b.rest()
@@ -241,4 +245,91 @@ test "what was picked in the search is scrolled to once the skills above it are 
     let place = b.s.get("settings-content")?.rect
     let at = b.s.get("settings-plugins-warnings")?.rect
     assert at[1] >= place[1] - 0.5 && at[1] + at[3] <= place[1] + place[3] + 0.5
+}
+
+/// The names of the requests to the daemon since the last time.
+priv fn Bench.tags(mut b: Bench) -> Vec<str> {
+    let all: Vec<str> = []
+    for e in b.s.app.errands { if e.from == .Settings && e.ask is .Call { tag, .. } { all.push(tag.clone()) } }
+    b.s.app.errands.clear()
+    all
+}
+
+test "an answer to what was asked before the settings closed isn't taken when they are open again" {
+    let b = at_storage(true, "en", 1440.0, 900.0, .Plugins)?
+    let before = [tag.clone() for tag in b.tags() if tag.starts_with(TAG_SKILLS) || tag.starts_with(TAG_WARNINGS)]
+    assert before.len() == 2
+    b.key("Escape")?
+    b.s.app.show(.Settings(.Plugins))
+    b.rest()
+    let after = b.tags()
+    for tag in before { assert !after.contains(tag) }
+    b.answer(before[0], .Ok(some_skills()))
+    b.answer(before[1], .Ok(warned([a_warning("old.json", "io_error")])))
+    assert !b.has(SWITCH) && !b.has("${WARNING_TEXT}0")
+    b.answer_skills(some_skills())
+    b.answer_warnings(warned([]))
+    assert b.has(SWITCH) && b.has("settings-plugins-warnings-none")
+}
+
+test "what another project was waiting for doesn't end what this one waits for" {
+    for how in ["answer", "refused"] {
+        let b = at_plugins()?
+        b.press("btn-settings-plugins-check")?
+        let old = b.s.app.panels.settings.plugins.check_tag()
+        b.s.app.tell(.None, .ProjectChanged)
+        b.rest()
+        b.press("btn-settings-plugins-check")?
+        let now = b.s.app.panels.settings.plugins.check_tag()
+        assert old != now
+        if how == "answer" { b.answer(old, .Ok(warned([a_warning("old.json", "io_error")]))) }
+        else { b.s.app.tell(.Some(.Settings), .Refused { tag: old, project_dir: "/old" }); b.rest() }
+        assert b.is_off("btn-settings-plugins-check") && !b.has("${WARNING_TEXT}0")
+        b.s.app.tell(.Some(.Settings), .Refused { tag: now, project_dir: "/new" })
+        b.rest()
+        assert !b.is_off("btn-settings-plugins-check")
+    }
+    // The same skill, turned off before and after.
+    let b = at_plugins()?
+    b.press(SWITCH)?
+    let old = b.toggle_tag()
+    b.s.app.tell(.None, .ProjectChanged)
+    b.answer_skills(some_skills())
+    b.press(SWITCH)?
+    assert b.toggle_tag() != old
+    b.answer(old, .Err("gone"))
+    assert b.is_off(SWITCH) && !b.has("settings-plugins-skills-said") && b.s.app.panels.settings.plugins.toggling == .Some("own-one")
+    b.answer(b.toggle_tag(), .Ok(some_skills(true)))
+    assert !b.is_off(SWITCH) && !b.s.get(SWITCH)?.checked
+}
+
+test "what is selected of a line that goes away is let go, and Escape closes the settings" {
+    for line in [PLUGINS_UNREAD, SKILLS_FAILED, "settings-plugins-skills-said", "settings-plugins-folder-said", "settings-plugins-skills-folder-said"] {
+        let b = at_plugins()?
+        b.s.app.desk.config_dir = .Some("/config/zonda")
+        match line {
+            what if what == PLUGINS_UNREAD => b.answer("$TAG_WARNINGS${b.s.app.panels.settings.plugins.looks}", .Err("no"))
+            what if what == SKILLS_FAILED => b.answer("$TAG_SKILLS${b.s.app.panels.settings.plugins.now}", .Err("no"))
+            "settings-plugins-skills-said" => { b.press(SWITCH)?; b.answer(b.toggle_tag(), .Err("no")) }
+            "settings-plugins-folder-said" => b.answer(TAG_PLUGINS_FOLDER, .Err(WHY_LINK))
+            _ => b.answer(TAG_SKILLS_FOLDER, .Err(WHY_LINK))
+        }
+        assert b.has(line)
+        b.select_word_of(line)?
+        // It stays as long as the line does.
+        b.rest()
+        assert b.s.app.desk.text.selection is .Some(sel) && sel.owner == line
+        match line {
+            what if what == PLUGINS_UNREAD => b.answer_warnings(warned([]))
+            what if what == SKILLS_FAILED => b.answer_skills(some_skills())
+            "settings-plugins-skills-said" => b.send_all_the_same(.Toggle("own-one"))
+            "settings-plugins-folder-said" => b.send_all_the_same(.OpenFolder(.Plugins))
+            _ => b.send_all_the_same(.OpenFolder(.Skills))
+        }
+        // The shell looks after selections with every news, as an answer is in a window.
+        b.s.app.take_in(.RecentChanged(b.s.app.desk.recent.clone()))
+        assert !b.has(line) && b.s.app.desk.text.selection is .None
+        b.key("Escape")?
+        assert b.at() is .None
+    }
 }

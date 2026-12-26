@@ -5,15 +5,17 @@ namespace zonda_ui.panels.settings
 /// Which request it was comes after these.
 priv const TAG_SKILLS: str = "settings-plugins-skills:"
 priv const TAG_WARNINGS: str = "settings-plugins-warnings:"
-/// The name of the skill comes after it.
+/// The number and the name of the skill come after it.
 priv const TAG_SKILL: str = "settings-plugins-skill:"
-priv const TAG_CHECK: str = "settings-plugins-check"
+priv const TAG_CHECK: str = "settings-plugins-check:"
 priv const TAG_PLUGINS_FOLDER: str = "settings-plugins-folder"
 priv const TAG_SKILLS_FOLDER: str = "settings-plugins-skills-folder"
 
 /// How the names of the texts to read begin in this section, and those of the warnings among them.
 const PLUGINS_TEXT: str = "settings-plugins-"
 const WARNING_TEXT: str = "settings-plugins-warning-"
+const PLUGINS_UNREAD: str = "settings-plugins-unread"
+const SKILLS_FAILED: str = "settings-plugins-skills-failed"
 
 /// Where what came of something is said.
 const AT_SKILLS: str = "plugins-skills"
@@ -52,6 +54,11 @@ pub struct Plugins {
 
 /// Whether both lists were answered, or can't be had.
 fn Plugins.is_all_here(p: Plugins) -> bool { (p.is_known || p.has_failed) && (p.warnings is .Some(_) || p.cannot_warn) }
+
+/// The names of the requests on their way. Each has its number, for the same may be asked again after another project
+/// was opened, before the first is answered.
+fn Plugins.check_tag(p: Plugins) -> str { "$TAG_CHECK${p.looks}" }
+fn Plugins.toggle_tag(p: Plugins, id: str) -> str { "$TAG_SKILL${p.now}:$id" }
 
 pub enum PluginsMsg {
     Toggle(str)
@@ -107,7 +114,7 @@ fn State.on_plugins(mut s: State, msg: PluginsMsg, desk: zonda_ui.Desk, mut out:
                 if body is .Ok(text) {
                     s.plugins.toggling = .Some(id.clone())
                     s.plugins.now += 1
-                    out.call("$TAG_SKILL$id", "/v1/skills/toggle", .Some(text))
+                    out.call(s.plugins.toggle_tag(id), "/v1/skills/toggle", .Some(text))
                 } else { s.say_at(AT_SKILLS, true, desk.say("settings-storage-unsaved")) }
                 return
             }
@@ -118,7 +125,7 @@ fn State.on_plugins(mut s: State, msg: PluginsMsg, desk: zonda_ui.Desk, mut out:
             let .Ok(text) = body else { s.plugins.cannot_warn = true; return }
             s.plugins.is_checking = true
             s.plugins.looks += 1
-            call(desk, mut out, TAG_CHECK, "/v1/plugins/reload", .Some(text))
+            call(desk, mut out, s.plugins.check_tag(), "/v1/plugins/reload", .Some(text))
         }
     }
 }
@@ -135,7 +142,7 @@ fn State.hear_plugins(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, 
         }
         .Disconnected => { s.plugins.toggling = .None; s.plugins.is_checking = false; s.plugins.now += 1; s.plugins.looks += 1 }
         .EventsMissed | .PluginsChanged => s.load_plugins(desk, mut out)
-        .Refused { tag, .. } => { if tag == TAG_CHECK { s.plugins.is_checking = false } }
+        .Refused { tag, .. } => { if tag == s.plugins.check_tag() { s.plugins.is_checking = false } }
         .Answer { tag, result } => return s.hear_plugins_answer(tag, result, desk, mut out)
         _ => {}
     }
@@ -145,9 +152,9 @@ fn State.hear_plugins(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, 
 priv fn State.hear_plugins_answer(mut s: State, tag: str, result: Result<str, str>, desk: zonda_ui.Desk, mut out: zonda_ui.Out) -> bool {
     if tag == TAG_PLUGINS_FOLDER || tag == TAG_SKILLS_FOLDER {
         if result is .Err(why) { s.say_at(if tag == TAG_SKILLS_FOLDER { AT_SKILLS_FOLDER } else { AT_PLUGINS_FOLDER }, true, desk.say_about("settings-tools-failed", "reason", why_not(desk, why))) }
-    } else if tag == TAG_CHECK {
+    } else if tag.starts_with(TAG_CHECK) {
         // Somebody who went to another project or lost the daemon doesn't wait for it any more.
-        if !s.plugins.is_checking { return true }
+        if !s.plugins.is_checking || tag != s.plugins.check_tag() { return true }
         s.plugins.is_checking = false
         s.take_warnings(warnings_in(result), desk, mut out)
         s.plugins.cannot_warn = s.plugins.warnings is .None
@@ -162,7 +169,7 @@ priv fn State.hear_plugins_answer(mut s: State, tag: str, result: Result<str, st
         s.plugins.has_failed = read is .None
         if move read is .Some(all) { s.take_skills(move all) }
     } else if tag.starts_with(TAG_SKILL) {
-        if s.plugins.toggling != .Some("${tag[TAG_SKILL.len()..]}") {
+        if !(s.plugins.toggling is .Some(id) && tag == s.plugins.toggle_tag(id)) {
             // It was changed all the same, though nobody here waits for it.
             if result is .Ok(_) { out.ask(.TellPluginsChanged) }
             return true
