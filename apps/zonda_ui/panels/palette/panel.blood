@@ -20,6 +20,11 @@ pub struct State {
     pointed: str = ""
     /// The name of what is picked, from when the rows were made.
     picked: Option<str> = .None
+    /// The sizes that an output can have, from the panel that knows them.
+    sizes: Vec<zonda_ui.panels.presets.PlatformPresetItem> = []
+    /// What was asked for in each turn of the project's chats, by its `turn_name`: the list of versions finds
+    /// that out.
+    asked: Map<str, str> = Map.new()
 }
 
 /// The scope that shows, while the menu is open.
@@ -64,9 +69,10 @@ pub enum Msg {
     /// The wheel goes through the rows: one for a notch, or one for its height on a trackpad.
     Wheel { dy: f32, precise: bool }
     ConfirmSelected
-    ClickItem(u64)
+    /// A row is named by its id, for the rows can move between two frames.
+    ClickItem(str)
     /// The pointer is over this row, or the keyboard on it.
-    Point(u64)
+    Point(str)
     /// Takes the token before the text away: out of the scope, or nothing picked any more.
     LeaveToken
     /// Clears what was typed, and with nothing typed closes the bar.
@@ -146,7 +152,25 @@ pub fn build_items(s: State, desk: zonda_ui.Desk) -> Vec<PaletteItem> {
         items.push(move it)
     }
     for it in place_items(desk) { items.push(it.clone()) }
+    s.say_versions(mut items, desk)
+    for i in 0..items.len() { if items[i].enabled && items[i].point is .None { items[i].point = point_of(items[i].action, s.sizes.view_of(), desk) } }
     items
+}
+
+/// The versions by what changed, when and by whom, as the list of them says it.
+priv fn State.say_versions(s: State, mut items: Vec<PaletteItem>, desk: zonda_ui.Desk) {
+    let place: Map<str, u64> = Map.new()
+    for i in 0..s.snapshots.len() { place.insert(s.snapshots[i].snapshot_id.clone(), i) }
+    for i in 0..items.len() {
+        let .RestoreTimeTravelSnapshot { snapshot_id, .. } = items[i].action else { continue }
+        let .Some(at) = place.get_cloned(snapshot_id) else { continue }
+        let one = s.snapshots[at]
+        let words = zonda_ui.panels.time_travel.version_words(one.label, one.made_by(), one.created_at, s.asked, desk)
+        items[i].title = words.title.clone()
+        items[i].subtitle = .Some(if desk.ai_works { desk.say("time-travel-err-agent-running") } else { "${words.when} · ${words.by}" })
+        items[i].enabled = items[i].enabled && !desk.ai_works
+        items[i].action = .RestoreTimeTravelSnapshot { snapshot_id: snapshot_id.clone(), label: words.title }
+    }
 }
 
 priv fn is_clip_picked(desk: zonda_ui.Desk) -> bool { picked_clip(desk) is .Some(_) }
@@ -229,16 +253,16 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         .ConfirmSelected => {
             if s.palette.confirm_selected() is .Some(action) {
                 out.ask(.Close)
-                execute_action(move action, desk, mut out, mut cmds)
+                execute_action(move action, s.sizes.view_of(), desk, mut out, mut cmds)
             }
         }
-        .ClickItem(idx) => {
-            if s.palette.confirm_index(idx) is .Some(action) {
+        .ClickItem(id) => {
+            if s.palette.confirm(id) is .Some(action) {
                 out.ask(.Close)
-                execute_action(move action, desk, mut out, mut cmds)
+                execute_action(move action, s.sizes.view_of(), desk, mut out, mut cmds)
             }
         }
-        .Point(idx) => s.palette.point(idx)
+        .Point(id) => s.palette.point(id)
         .LeaveToken => {
             if s.palette.scope() is .Some(_) { s.palette.leave_scope() }
             else if s.picked is .Some(_) { out.ask(.LetGo) }
@@ -333,7 +357,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
     }
 }
 
-priv fn execute_action(move action: PaletteAction, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut cmds: ui.Cmds<zonda_ui.Msg>) {
+priv fn execute_action(move action: PaletteAction, sizes: [zonda_ui.panels.presets.PlatformPresetItem], desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut cmds: ui.Cmds<zonda_ui.Msg>) {
     match move action {
         .CreateProject { suggested_name } => {
             let name = suggested_name ?? ""
@@ -345,13 +369,15 @@ priv fn execute_action(move action: PaletteAction, desk: zonda_ui.Desk, mut out:
         .OpenTimeTravel => out.ask(.Show(.TimeTravel))
         .CreateTimeTravelSnapshot => out.ask(.Show(.TimeTravel))
         .RestoreTimeTravelSnapshot { snapshot_id, label: _ } => {
-            if desk.project_dir() is .Some(dir) {
+            if desk.project_dir() is .Some(dir) && !desk.ai_works {
                 let body = "{\"project_dir\":${zonda_ui.json_text(dir)},\"snapshot_id\":${zonda_ui.json_text(snapshot_id)}}"
                 out.call_project_edit(desk, "palette-restore-snapshot", "/v1/projects/snapshots/restore", .Some(body))
             }
         }
         .SwitchLocale { tag } => out.ask(.SetLocale(tag))
+        .Make(choice) => out.ask(choice.keep())
         .ApplyPlatformPreset { preset_id } => {
+            if size_of(preset_id, sizes, desk) is .Some(choice) { out.ask(choice.keep()); return }
             if desk.project_dir() is .Some(dir) && desk.active_composition_id() is .Some(comp_id) {
                 let cfg_part = if desk.launch.config_dir is .Some(cfg) {
                     ",\"config_dir\":${zonda_ui.json_text(cfg)}"

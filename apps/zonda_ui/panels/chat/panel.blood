@@ -488,6 +488,9 @@ fn State.shown_chat(s: State) -> Option<str> {
     if s.pane.active_thread_val is .Some(t) { .Some(t.id.clone()) } else { s.pane.preferred_thread_id() }
 }
 
+/// Whether the AI works on the chat on screen, or is about to.
+pub fn State.is_turn_running(s: State) -> bool { pane_is_turn_running(s.pane) || s.is_sending() }
+
 /// Whether a message of the chat on screen is on its way.
 fn State.is_sending(s: State) -> bool {
     let shown = s.shown_chat()
@@ -876,31 +879,8 @@ priv fn edit_box(mut s: State, act: zonda_ui.panels.copy_docs.EditorAct, seen: f
     if act is .Focus(on) { s.box_focused = on; out.ask(.Typing(on)); return }
     if s.box.text() != s.composer_input { s.box.set_text(s.composer_input.clone()) }
     s.box.scroll = seen
-    match act {
-        .Insert(text) => { let _ = s.box.replace_selected_text(text) }
-        .Backspace { word } => { let _ = s.box.backspace(word) }
-        .Delete { word } => { let _ = s.box.delete_forward(word) }
-        .Undo => { let _ = s.box.undo() }
-        .Redo => { let _ = s.box.redo() }
-        .Copy | .Cut => {
-            let words = s.box.selected_text()
-            if words.is_empty() { return }
-            out.ask(.WriteClipboard { tag: TAG_COPY_BOX, text: move words })
-            if act is .Cut { let _ = s.box.replace_selected_text("") }
-        }
-        .Paste => out.ask(.ReadClipboard { tag: TAG_PASTE_BOX })
-        .MoveHorizontal { dir, mode } => s.box.move_horizontal(dir, mode)
-        .MoveParagraph { down, mode } => s.box.move_paragraph(down, mode)
-        .Place { at, column, mode } => s.box.place(at, column, mode)
-        .Press { at, clicks, shift } => s.box.press(at, clicks, shift)
-        .Drag(at) => s.box.drag(at)
-        .Release => s.box.release()
-        .Scroll(y) => s.box.scroll_to(y)
-        .SetSelection { anchor, caret } => s.box.set_text_selection(anchor, caret)
-        .SelectAll => s.box.select_all()
-        .Focus(_) => {}
-    }
-    s.composer_input = s.box.text()
+    if act is .Paste { out.ask(.ReadClipboard { tag: TAG_PASTE_BOX }); return }
+    if s.box.act(act, TAG_COPY_BOX, mut out) { s.composer_input = s.box.text() }
 }
 
 /// Whether the message box holds something to send: words, files or a skill.
@@ -1041,6 +1021,17 @@ priv fn turn_snapshot_link(s: State, thread_id: str, turn_id: str) -> Option<zon
         for t in th.turns { if t.turn_id == turn_id { return t.snapshot_link.clone() } }
     }
     .None
+}
+
+/// What was asked for in this turn of the chat on screen, and when.
+priv fn turn_words(s: State, turn_id: str, desk: zonda_ui.Desk) -> str {
+    let .Some(thread) = s.pane.active_thread_val else { return "" }
+    for t in thread.turns {
+        if t.turn_id != turn_id { continue }
+        let what = if zonda.doc.is_blank(t.prompt) { desk.say("versions-after-ai") } else { desk.say_about("versions-after-ask", "ask", zonda_ui.panels.time_travel.one_line(t.prompt)) }
+        return if t.started_at == "" { what } else { "$what · ${zonda_ui.panels.time_travel.when_words(t.started_at, desk)}" }
+    }
+    ""
 }
 
 priv fn trigger_undo_turn(mut s: State, thread_id: str, turn_id: str, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
@@ -1253,7 +1244,7 @@ fn on_msg(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
                 out.ask(.UncoverCanvas(.Compare))
             } else if turn_snapshot_link(s, thread_id, turn_id) is .Some(link) {
                 s.comparing_turn = .Some((thread_id.clone(), turn_id.clone()))
-                out.ask(.CompareTurn { thread_id: thread_id.clone(), turn_id: turn_id.clone(), link })
+                out.ask(.CompareTurn { thread_id: thread_id.clone(), turn_id: turn_id.clone(), link, says: turn_words(s, turn_id, desk) })
             }
         }
         .UndoTurn { thread_id, turn_id } => trigger_undo_turn(mut s, thread_id, turn_id, desk, mut out)

@@ -1,0 +1,459 @@
+/// Every change that Edit, Brand and the command bar offer for what is picked. `make` is the one place that
+/// turns a change into a transaction, for pointing at it as well as for pressing it.
+namespace zonda_ui.panels.inspector
+
+/// What a change is made to.
+@derive(Eq, Show)
+pub enum Picked {
+    Layer(LayerRef)
+    Clip { composition_id: str, track_id: str, clip_id: str }
+}
+
+@derive(Eq, Show)
+pub enum Change {
+    Place(zonda.doc.Transform2D)
+    Opacity(f32)
+    Words(str)
+    FontSize(f32)
+    Font(str)
+    Weight(u16)
+    Align(zonda.doc.TextAlignment)
+    TextColor(zonda.doc.ColorRgba)
+    Fill(zonda.doc.ShapeFill)
+    Stroke(zonda.proto.ShapeStrokeUpdate)
+    Radius(f32)
+    /// A color or a font of the brand, by its variable: the layer follows it from then on.
+    BrandColor(str)
+    BrandFont(str)
+    Effect { id: str, on: bool }
+    /// A caption style for the whole track that the clip is on.
+    Captions(str)
+    Duplicate
+    Delete
+    Shown(bool)
+    Locked(bool)
+}
+
+/// The built-in effects for a layer or a clip, and the words for each.
+pub const EFFECTS: [(str, str); 2] = [("color-grade", "edit-effect-grade"), ("vignette", "edit-effect-vignette")]
+
+/// The layer or the clip that is picked in the open project.
+pub fn picked(desk: zonda_ui.Desk) -> Option<Picked> {
+    if resolve_selected_static_layer(desk) is .Some(sel) {
+        return .Some(.Layer(LayerRef { composition_id: sel.composition_id, page_id: sel.page.id.clone(), layer_id: sel.layer.id.clone() }))
+    }
+    let .Some(m) = desk.mirror else { return .None }
+    let .Some(comp_id) = desk.active_composition_id() else { return .None }
+    let .Some(clip) = resolve_selected_clip(m.project, comp_id, desk.selected_timeline_clip) else { return .None }
+    if clip.is_audio { return .None }
+    .Some(.Clip { composition_id: comp_id, track_id: clip.track_id, clip_id: clip.clip_id })
+}
+
+/// `change` as a transaction on the open project. None when it changes nothing, does not fit what is picked,
+/// or would be refused.
+pub fn make(change: Change, on: Picked, desk: zonda_ui.Desk) -> Option<zonda_ui.Choice> {
+    let .Some(m) = desk.mirror else { return .None }
+    let tx = match on {
+        .Layer(at) => {
+            let .Some(layer) = find_static_layer(m.project, at) else { return .None }
+            if layer.locked && !(change is .Shown(_) | .Locked(_)) { return .None }
+            change_layer(change, at, layer, m.project, desk)
+        }
+        .Clip { composition_id, track_id, clip_id } => change_clip(change, composition_id, track_id, clip_id, m.project, desk)
+    }
+    zonda_ui.Choice.of("inspector-edit", in_words(change, desk), tx)
+}
+
+/// What the canvas says that it shows.
+priv fn in_words(change: Change, desk: zonda_ui.Desk) -> str {
+    match change {
+        .Place(_) => desk.say("edit-place")
+        .Opacity(o) => "${desk.say("inspector-opacity-label")} ${percent(o)}"
+        .Words(_) => desk.say("edit-words")
+        .FontSize(pt) => "${desk.say("inspector-font-size-label")} ${format_rounded_i64(pt)}"
+        .Font(family) => family.clone()
+        .Weight(w) => desk.say(if w >= BOLD { "edit-bold" } else { "edit-regular" })
+        .Align(a) => desk.say(align_key(a))
+        .TextColor(c) => format_hex_rgba(c)
+        .Fill(f) => if f is .Solid(c) { format_hex_rgba(c) } else { desk.say(if f is .None { "inspector-shape-fill-none" } else { "inspector-shape-fill-gradient" }) }
+        .Stroke(_) => desk.say("inspector-shape-stroke-label")
+        .Radius(_) => desk.say("inspector-shape-corner-radius-label")
+        .BrandColor(id) | .BrandFont(id) => variable_name(id, desk)
+        .Effect { id, .. } => effect_name(id, desk)
+        .Captions(id) => caption_style_name(id, desk)
+        .Duplicate => desk.say("edit-duplicate")
+        .Delete => desk.say("edit-delete")
+        .Shown(yes) => desk.say(if yes { "layers-visibility-show" } else { "layers-visibility-hide" })
+        .Locked(yes) => desk.say(if yes { "layers-lock-lock" } else { "layers-lock-unlock" })
+    }
+}
+
+pub fn effect_name(id: str, desk: zonda_ui.Desk) -> str {
+    for (one, key) in EFFECTS { if one == id { return desk.say(key) } }
+    id.clone()
+}
+
+/// The built-in styles in the window's words, others by their own name.
+pub fn caption_style_name(id: str, desk: zonda_ui.Desk) -> str {
+    match id {
+        "karaoke" => desk.say("edit-captions-karaoke")
+        "word-highlight" => desk.say("edit-captions-highlight")
+        "pop" => desk.say("edit-captions-pop")
+        _ => id.clone()
+    }
+}
+
+/// The name of a project variable: a plain word for the parts that every brand has, whatever a kit called
+/// them, then its own name, then the last part of its id.
+pub fn variable_name(id: str, desk: zonda_ui.Desk) -> str {
+    let known = match id {
+        "color.primary" => "brand-color-primary", "color.accent" => "brand-color-accent", "color.secondary" => "brand-color-secondary"
+        "color.text" => "brand-color-text", "color.surface" => "brand-color-surface", "color.background" => "brand-color-background"
+        "font.heading" => "brand-font-heading", "font.text" | "font.body" => "brand-font-text", "font.mono" => "brand-font-mono"
+        _ => ""
+    }
+    if known != "" { return desk.say(known) }
+    if desk.mirror is .Some(m) && m.project.variables.get_view(id) is .Some(v) && v.name is .Some(name) && name.trim() != "" { return name.clone() }
+    short_id(id)
+}
+
+/// `color.accent` is called `accent`.
+pub fn short_id(id: str) -> str {
+    let at = id.len()
+    while at > 0 && id.byte(at - 1) != '.' { at -= 1 }
+    if at < id.len() { "${id[at..id.len()]}" } else { id.clone() }
+}
+
+pub const BOLD: u16 = 600
+pub const WEIGHT_BOLD: u16 = 700
+pub const WEIGHT_REGULAR: u16 = 400
+
+/// What the three buttons for the alignment stand for. Text starts at the left here.
+pub fn align_key(a: zonda.doc.TextAlignment) -> str {
+    match a { .Start | .Left => "edit-align-left", .Center => "edit-align-center", .End | .Right => "edit-align-right" }
+}
+
+pub fn percent(part: f32) -> str { "${std.f32.round(part * 100.0).to_i64()}%" }
+
+/// The text as it is on the page: its own style with the brand's color, font and size in it.
+pub fn shown_text_style(project: zonda.doc.Project, at: LayerRef, style: zonda.doc.TextStyle) -> zonda.doc.TextStyle {
+    let now = style.clone()
+    if bound(project, at, .TextColor) is .Some(.Color(c)) { now.color = c }
+    if bound(project, at, .TextFontFamily) is .Some(.Font(f)) { now.font_family = f.clone() }
+    if bound(project, at, .TextFontSize) is .Some(.Scalar(pt)) { now.font_size = pt }
+    now
+}
+
+priv fn bound(project: zonda.doc.Project, at: LayerRef, property: zonda.doc.LayerProperty) -> Option<zonda.doc.VariableValue> {
+    let .Some(id) = project.layer_binding(at.composition_id, at.page_id, at.layer_id, property) else { return .None }
+    let .Some(v) = project.variables.get_view(id.as_str()) else { return .None }
+    .Some(v.value.clone())
+}
+
+/// The words as they are on the page.
+pub fn shown_words(project: zonda.doc.Project, at: LayerRef, text: str) -> str {
+    if bound(project, at, .TextContent) is .Some(.String(words)) { words } else { text.clone() }
+}
+
+pub fn shown_opacity(project: zonda.doc.Project, at: LayerRef, opacity: f32) -> f32 {
+    if bound(project, at, .Opacity) is .Some(.Scalar(o)) { o } else { opacity }
+}
+
+priv fn change_layer(change: Change, at: LayerRef, layer: zonda.doc.Layer, project: zonda.doc.Project, desk: zonda_ui.Desk) -> Option<zonda.proto.Transaction> {
+    match change {
+        .Place(to) => if to == layer.transform { .None } else { build_inspector_transform_tx(at, to, desk.say("inspector-tx-transform-layer")) }
+        .Opacity(o) => {
+            if percent(o) == percent(shown_opacity(project, at, layer.opacity)) { return .None }
+            by_hand(build_inspector_layer_opacity_tx(at, o, desk.say("inspector-tx-layer-opacity")), at, .Opacity, project)
+        }
+        .Words(_) | .FontSize(_) | .Font(_) | .Weight(_) | .Align(_) | .TextColor(_) => change_text(change, at, layer, project, desk)
+        .Fill(fill) => {
+            let .Shape(shape) = layer.content else { return .None }
+            if shape.geometry is .Line { .. } { return .None }
+            let is_bound = project.layer_binding(at.composition_id, at.page_id, at.layer_id, .ShapeFillColor) is .Some(_)
+            if fill == shape.fill && !is_bound { return .None }
+            let tx = build_inspector_shape_fill_tx(at.composition_id, at.page_id, at.layer_id, fill, desk.say("inspector-tx-shape-fill"))
+            by_hand(tx, at, .ShapeFillColor, project)
+        }
+        .Stroke(stroke) => {
+            let .Shape(shape) = layer.content else { return .None }
+            let is_bound = project.layer_binding(at.composition_id, at.page_id, at.layer_id, .ShapeStrokeColor) is .Some(_)
+            let same = match stroke { .Clear => shape.stroke is .None, .Set { stroke: next } => shape.stroke == .Some(next) }
+            if same && !is_bound { return .None }
+            let tx = build_inspector_shape_stroke_tx(at.composition_id, at.page_id, at.layer_id, stroke, desk.say("inspector-tx-shape-stroke"))
+            // Another width keeps the brand's color.
+            if is_bound && stroke is .Set { stroke: next } && shape.stroke is .Some(was) && next.color == was.color { return if next.width == was.width { .None } else { move tx } }
+            by_hand(move tx, at, .ShapeStrokeColor, project)
+        }
+        .Radius(r) => {
+            let .Shape(shape) = layer.content else { return .None }
+            let .Rect { corner_radius, .. } = shape.geometry else { return .None }
+            if r == corner_radius { return .None }
+            build_inspector_shape_corner_radius_tx(at.composition_id, at.page_id, at.layer_id, r, desk.say("inspector-tx-shape-corner-radius"))
+        }
+        .BrandColor(id) => use_brand_color(id, at, layer, project, desk)
+        .BrandFont(id) => {
+            if !(layer.content is .Text { .. }) { return .None }
+            if !(project.variables.get_view(id) is .Some(v) && v.value is .Font(_)) { return .None }
+            follow(id, at, .TextFontFamily, [], project, desk)
+        }
+        .Effect { id, on } => change_effect(id, on, .PageLayer { composition_id: at.composition_id.clone(), page_id: at.page_id.clone(), layer_id: at.layer_id.clone() }, project, desk)
+        .Captions(_) => .None
+        .Duplicate => duplicate(at, layer, project, desk)
+        .Delete => one(desk.say("edit-delete"), .RemoveLayer { composition_id: at.composition_id.clone(), page_id: at.page_id.clone(), layer_id: at.layer_id.clone() })
+        .Shown(yes) => if yes == layer.visible { .None } else { build_toggle_layer_visibility_tx(project, at, desk.say("layers-tx-toggle-visibility")) }
+        .Locked(yes) => if yes == layer.locked { .None } else { build_toggle_layer_lock_tx(project, at, desk.say("layers-tx-toggle-lock")) }
+    }
+}
+
+priv fn one(label: str, move command: zonda.proto.Command) -> Option<zonda.proto.Transaction> {
+    match (try zonda.proto.Transaction.single(label, move command)) { .Ok(tx) => .Some(move tx), .Err(_) => .None }
+}
+
+priv fn several(label: str, move commands: Vec<zonda.proto.Command>) -> Option<zonda.proto.Transaction> {
+    match (try zonda.proto.Transaction.new(label, move commands)) { .Ok(tx) => .Some(move tx), .Err(_) => .None }
+}
+
+priv fn binding(at: LayerRef, property: zonda.doc.LayerProperty, move variable_id: Option<zonda.doc.VariableId>) -> zonda.proto.Command {
+    .BindLayerVariable { composition_id: at.composition_id.clone(), page_id: at.page_id.clone(), layer_id: at.layer_id.clone(), property, variable_id }
+}
+
+/// What is set by hand follows the brand no more, or nothing would be seen of it.
+priv fn by_hand(move tx: Option<zonda.proto.Transaction>, at: LayerRef, property: zonda.doc.LayerProperty, project: zonda.doc.Project) -> Option<zonda.proto.Transaction> {
+    if project.layer_binding(at.composition_id, at.page_id, at.layer_id, property) is .None { return move tx }
+    let .Some(made) = tx else { return .None }
+    let commands = made.commands.clone()
+    commands.push(binding(at, property, .None))
+    several(made.label, move commands)
+}
+
+/// Binds `property` to a variable, after `first`.
+priv fn follow(id: str, at: LayerRef, property: zonda.doc.LayerProperty, move first: Vec<zonda.proto.Command>, project: zonda.doc.Project, desk: zonda_ui.Desk) -> Option<zonda.proto.Transaction> {
+    if project.layer_binding(at.composition_id, at.page_id, at.layer_id, property) is .Some(now) && now.as_str() == id && first.is_empty() { return .None }
+    let .Ok(variable_id) = (try zonda.doc.VariableId.new(id)) else { return .None }
+    let commands = move first
+    commands.push(binding(at, property, .Some(variable_id)))
+    several(desk.say("brand-tx-use"), move commands)
+}
+
+priv fn use_brand_color(id: str, at: LayerRef, layer: zonda.doc.Layer, project: zonda.doc.Project, desk: zonda_ui.Desk) -> Option<zonda.proto.Transaction> {
+    let .Some(v) = project.variables.get_view(id) else { return .None }
+    let .Color(color) = v.value else { return .None }
+    match layer.content {
+        .Text { .. } => follow(id, at, .TextColor, [], project, desk)
+        .Image { .. } => .None
+        .Shape(shape) => {
+            let is_line = shape.geometry is .Line { .. }
+            // A color can only be bound to what has one.
+            let first: Vec<zonda.proto.Command> = []
+            let fill: Option<zonda.doc.ShapeFill> = if is_line || shape.fill is .Solid(_) { .None } else { .Some(.Solid(color)) }
+            let stroke: Option<zonda.proto.ShapeStrokeUpdate> = if is_line && shape.stroke is .None { .Some(.Set { stroke: zonda.doc.ShapeStroke { color, width: 2.0 } }) } else { .None }
+            if fill is .Some(_) || stroke is .Some(_) {
+                first.push(.UpdateShapeLayer { composition_id: at.composition_id.clone(), page_id: at.page_id.clone(), layer_id: at.layer_id.clone(), fill, stroke })
+            }
+            follow(id, at, if is_line { .ShapeStrokeColor } else { .ShapeFillColor }, move first, project, desk)
+        }
+    }
+}
+
+priv fn change_text(change: Change, at: LayerRef, layer: zonda.doc.Layer, project: zonda.doc.Project, desk: zonda_ui.Desk) -> Option<zonda.proto.Transaction> {
+    let .Text { text, language, style } = layer.content else { return .None }
+    let words = text.clone()
+    let next = style.clone()
+    let property: Option<zonda.doc.LayerProperty> = .None
+    let label = desk.say("edit-tx-text")
+    match change {
+        .Words(now) => { words = now.clone(); property = .Some(.TextContent); label = desk.say("edit-tx-words") }
+        .FontSize(pt) => {
+            let .Some(size) = font_size_for(pt, shown_text_style(project, at, style).font_size) else { return .None }
+            next.font_size = size
+            property = .Some(.TextFontSize)
+            label = desk.say("inspector-tx-text-font-size")
+        }
+        .Font(family) => { next.font_family = family.clone(); property = .Some(.TextFontFamily) }
+        .Weight(w) => next.font_weight = w
+        .Align(a) => {
+            if align_key(a) == align_key(style.alignment) { return .None }
+            next.alignment = a
+        }
+        .TextColor(c) => { next.color = c; property = .Some(.TextColor) }
+        _ => return .None
+    }
+    let is_bound = property is .Some(p) && project.layer_binding(at.composition_id, at.page_id, at.layer_id, p) is .Some(_)
+    if words == text && next == style && !is_bound { return .None }
+    let content = zonda.doc.LayerKind.Text { text: words, language: language.clone(), style: next }
+    let tx = one(label, .UpdateLayer { composition_id: at.composition_id.clone(), page_id: at.page_id.clone(), layer_id: at.layer_id.clone(), content: .Some(move content) })
+    if property is .Some(p) { by_hand(move tx, at, p, project) } else { move tx }
+}
+
+/// A copy right above the layer, a little to the side, with the same ties to the brand.
+priv fn duplicate(at: LayerRef, layer: zonda.doc.Layer, project: zonda.doc.Project, desk: zonda_ui.Desk) -> Option<zonda.proto.Transaction> {
+    let .Some(comp) = project.compositions.get_view(at.composition_id) else { return .None }
+    let .Static { pages } = comp.body else { return .None }
+    let ids: Set<str> = Set.new()
+    let index: Option<u64> = .None
+    for page in pages {
+        if page.id != at.page_id { continue }
+        for i in 0u64..page.layers.len() {
+            let _ = ids.insert(page.layers[i].id.clone())
+            if page.layers[i].id == at.layer_id { index = .Some(i + 1) }
+        }
+    }
+    let .Some(above) = index else { return .None }
+    let id = "${at.layer_id}-copy"
+    let n: u64 = 2
+    while ids.contains(id) { id = "${at.layer_id}-copy-$n"; n += 1 }
+    let copy = layer.clone()
+    copy.id = id.clone()
+    copy.name = desk.say_about("edit-copy-of", "name", layer.name)
+    copy.transform.x += COPY_ASIDE
+    copy.transform.y += COPY_ASIDE
+    let to = LayerRef { composition_id: at.composition_id.clone(), page_id: at.page_id.clone(), layer_id: move id }
+    let commands: Vec<zonda.proto.Command> = [.AddLayer { composition_id: at.composition_id.clone(), page_id: at.page_id.clone(), layer: move copy, index: .Some(above) }]
+    for b in project.variable_bindings {
+        if b.composition_id == at.composition_id && b.page_id == at.page_id && b.layer_id == at.layer_id { commands.push(binding(to, b.property, .Some(b.variable_id.clone()))) }
+    }
+    several(desk.say("edit-duplicate"), move commands)
+}
+
+const COPY_ASIDE: f32 = 24.0
+
+priv fn change_clip(change: Change, composition_id: str, track_id: str, clip_id: str, project: zonda.doc.Project, desk: zonda_ui.Desk) -> Option<zonda.proto.Transaction> {
+    match change {
+        .Opacity(o) => if clip_opacity(project, composition_id, track_id, clip_id) is .Some(now) && percent(o) == percent(now) { .None } else { build_inspector_clip_opacity_tx(composition_id, track_id, clip_id, o, desk.say("inspector-tx-clip-opacity")) }
+        .Effect { id, on } => change_effect(id, on, .TrackClip { composition_id: composition_id.clone(), track_id: track_id.clone(), clip_id: clip_id.clone() }, project, desk)
+        .Captions(id) => {
+            if caption_style_of(project, composition_id, track_id) == .Some(id.clone()) { return .None }
+            for style in caption_styles() {
+                if style.id != id { continue }
+                let options = zonda.caption_styles.ApplyCaptionStyleOptions { composition_id: composition_id.clone(), track_id: track_id.clone() }
+                return match (try style.build_apply_transaction(zonda.caption_styles.BUILTIN_CAPTION_STYLES_PLUGIN_ID, project, options)) { .Ok(tx) => .Some(move tx), .Err(_) => .None }
+            }
+            .None
+        }
+        .Delete => zonda_ui.panels.timeline.build_ripple_delete_clip_transaction(project, zonda_ui.panels.timeline.TimelineClipRef { composition_id: composition_id.clone(), track_id: track_id.clone(), clip_id: clip_id.clone() }, desk.say("edit-delete"))
+        _ => .None
+    }
+}
+
+priv fn clip_opacity(project: zonda.doc.Project, composition_id: str, track_id: str, clip_id: str) -> Option<f32> {
+    let .Some(clip) = resolve_selected_clip(project, composition_id, .Some(zonda_ui.panels.timeline.SelectedTimelineClip { track_id: track_id.clone(), clip_id: clip_id.clone(), is_audio: false })) else { return .None }
+    .Some(clip.opacity)
+}
+
+pub fn caption_styles() -> Vec<zonda.caption_styles.CaptionStylePreset> { zonda.caption_styles.builtin_caption_styles_manifest().caption_styles }
+
+/// The style that the captions of this track have.
+pub fn caption_style_of(project: zonda.doc.Project, composition_id: str, track_id: str) -> Option<str> {
+    let .Ok(.Some(ext)) = (try zonda.doc.read_caption_styles_ext(project)) else { return .None }
+    let .Some(tracks) = ext.tracks.get_view(composition_id) else { return .None }
+    let .Some(track) = tracks.get_view(track_id) else { return .None }
+    let .Some(style) = track.track_style else { return .None }
+    style.preset_id.clone()
+}
+
+/// The effects that are on this layer or clip, by the id of their shader.
+pub fn effects_on(project: zonda.doc.Project, on: Picked) -> Vec<str> {
+    let ids: Vec<str> = []
+    let .Ok(.Some(ext)) = (try zonda.doc.read_shader_effects_ext(project)) else { return ids }
+    let (all, a, b, c) = match on {
+        .Layer(at) => (ext.layer_filters, at.composition_id.clone(), at.page_id.clone(), at.layer_id.clone())
+        .Clip { composition_id, track_id, clip_id } => (ext.clip_filters, composition_id.clone(), track_id.clone(), clip_id.clone())
+    }
+    if all.get_view(a) is .Some(in_comp) && in_comp.get_view(b) is .Some(in_page) && in_page.get_view(c) is .Some(filters) {
+        for f in filters.view_of() { if f.enabled { ids.push(f.shader_id.clone()) } }
+    }
+    ids
+}
+
+priv fn change_effect(id: str, on: bool, target: zonda.presets.ShaderFilterTarget, project: zonda.doc.Project, desk: zonda_ui.Desk) -> Option<zonda.proto.Transaction> {
+    let at: Picked = match target {
+        .PageLayer { composition_id, page_id, layer_id } => .Layer(LayerRef { composition_id: composition_id.clone(), page_id: page_id.clone(), layer_id: layer_id.clone() })
+        .TrackClip { composition_id, track_id, clip_id } => .Clip { composition_id: composition_id.clone(), track_id: track_id.clone(), clip_id: clip_id.clone() }
+    }
+    if effects_on(project, at).contains(id) == on { return .None }
+    if on {
+        let .Ok(registry) = (try zonda.presets.PluginRegistry.builtin()) else { return .None }
+        let made = try registry.build_apply_shader_filter_transaction(id, project, zonda.presets.ApplyShaderFilterOptions { target: target.clone() })
+        return match move made { .Ok(tx) => .Some(move tx), .Err(_) => .None }
+    }
+    take_effect_off(id, at, project, desk)
+}
+
+priv fn take_effect_off(id: str, on: Picked, project: zonda.doc.Project, desk: zonda_ui.Desk) -> Option<zonda.proto.Transaction> {
+    let .Ok(.Some(now)) = (try zonda.doc.read_shader_effects_ext(project)) else { return .None }
+    let ext = now.clone()
+    match on {
+        .Layer(at) => drop_filter(mut ext.layer_filters, [at.composition_id.clone(), at.page_id.clone(), at.layer_id.clone()], id)
+        .Clip { composition_id, track_id, clip_id } => drop_filter(mut ext.clip_filters, [composition_id.clone(), track_id.clone(), clip_id.clone()], id)
+    }
+    let after = project.clone()
+    if (try zonda.doc.write_shader_effects_ext(mut after, ext)) is .Err(_) { return .None }
+    one(desk.say("edit-tx-effect-off"), .SetProjectExt { r#namespace: zonda.doc.SHADER_EFFECTS_EXT_NAMESPACE.clone(), value: after.ext.lookup(zonda.doc.SHADER_EFFECTS_EXT_NAMESPACE) })
+}
+
+priv fn drop_filter(mut all: Map<str, Map<str, Map<str, Vec<zonda.doc.ShaderFilterBinding>>>>, at: [str; 3], id: str) {
+    let (a, b, c) = (at[0].clone(), at[1].clone(), at[2].clone())
+    let .Some(in_comp) = all.remove(a) else { return }
+    if in_comp.remove(b) is .Some(in_page) {
+        if in_page.remove(c) is .Some(filters) {
+            let rest: Vec<zonda.doc.ShaderFilterBinding> = []
+            for f in filters { if f.shader_id != id { rest.push(f.clone()) } }
+            if !rest.is_empty() { in_page.insert(c.clone(), move rest) }
+        }
+        if !in_page.is_empty() { in_comp.insert(b.clone(), move in_page) }
+    }
+    if !in_comp.is_empty() { all.insert(a.clone(), move in_comp) }
+}
+
+// ---- Numbers that are pulled
+
+/// A number of what is picked, with a slider of its own.
+@derive(Copy, Eq, Show)
+pub enum Dial { Size, Opacity, X, Y, Scale, Rotation, StrokeWidth, Radius, Angle }
+
+/// `value` for this number, as a change of what is picked now.
+pub fn dial_change(dial: Dial, value: f32, on: Picked, desk: zonda_ui.Desk) -> Option<Change> {
+    if dial is .Opacity { return .Some(.Opacity(std.f32.clamp(value, 0.0f32, 1.0f32))) }
+    let .Layer(at) = on else { return .None }
+    let .Some(m) = desk.mirror else { return .None }
+    let .Some(layer) = find_static_layer(m.project, at) else { return .None }
+    let place = layer.transform
+    match dial {
+        .Size => .Some(.FontSize(value))
+        .Opacity => .None
+        .X => .Some(.Place(zonda.doc.Transform2D { x: value, ..place }))
+        .Y => .Some(.Place(zonda.doc.Transform2D { y: value, ..place }))
+        .Rotation => .Some(.Place(zonda.doc.Transform2D { rotation_deg: normalize_rotation_deg(value), ..place }))
+        .Scale => .Some(.Place(scaled(place, value)))
+        .Radius => .Some(.Radius(value))
+        .StrokeWidth => {
+            let .Shape(shape) = layer.content else { return .None }
+            let .Some(stroke) = shape.stroke else { return .None }
+            .Some(.Stroke(.Set { stroke: zonda.doc.ShapeStroke { color: stroke.color, width: value } }))
+        }
+        .Angle => {
+            let .Shape(shape) = layer.content else { return .None }
+            let .LinearGradient { stops, .. } = shape.fill else { return .None }
+            .Some(.Fill(.LinearGradient { angle_deg: rem_euclid_360(value), stops: stops.clone() }))
+        }
+    }
+}
+
+/// As wide as `to` says. The sides keep how long they are to each other.
+pub fn scaled(place: zonda.doc.Transform2D, to: f32) -> zonda.doc.Transform2D {
+    let by = if place.scale_x > 0.0 { std.f32.clamp(to, MIN_SCALE, MAX_SCALE) / place.scale_x } else { 1.0f32 }
+    zonda.doc.Transform2D { scale_x: place.scale_x * by, scale_y: place.scale_y * by, ..place }
+}
+
+/// Where the middle of the page is for this layer.
+pub fn center_on_page(at: LayerRef, desk: zonda_ui.Desk) -> Option<Change> {
+    let .Some(m) = desk.mirror else { return .None }
+    let .Some(comp) = m.project.compositions.get_view(at.composition_id) else { return .None }
+    let .Static { pages } = comp.body else { return .None }
+    let .Some(layer) = find_static_layer(m.project, at) else { return .None }
+    for page in pages {
+        if page.id == at.page_id { return .Some(.Place(zonda.doc.Transform2D { x: page.width.to_f32() / 2.0, y: page.height.to_f32() / 2.0, ..layer.transform })) }
+    }
+    .None
+}

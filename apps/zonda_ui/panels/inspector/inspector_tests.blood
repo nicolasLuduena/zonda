@@ -175,13 +175,14 @@ priv const RICH_PROJECT_JSON: str = """
 }
 """
 
-priv fn make_stage(locale: str, with_matte_tool: bool) -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg>
+/// `tall`: all of Edit fits without scrolling.
+priv fn make_stage(locale: str, with_matte_tool: bool, tall: bool = false) -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg>
     fails { zonda.i18n.Error, zonda.doc.DocError }
 {
     let s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg> = probe.Stage.open(
         zonda_ui.Shell.new(zonda_ui.LaunchConfig { locale: .Some(locale.clone()) }, true)?,
         zonda_ui.WINDOW_W,
-        zonda_ui.WINDOW_H,
+        if tall { 1600.0 } else { zonda_ui.WINDOW_H },
     )
     let proj = zonda.doc.Project.from_json_str(RICH_PROJECT_JSON)?
     let m = zonda_ui.Mirror {
@@ -375,23 +376,10 @@ test "inspector tx builders clamp, round, reject non-finite values and invalid i
     }
 
     // Text font size: reject non-finite, clamp to [MIN_FONT_SIZE, MAX_FONT_SIZE] and round
-    let st = make_text_style(28.0f32, .Some(300.0f32))
-    assert build_inspector_text_font_size_tx(target, "Hi", "en", st, std.f32.NAN, "Font") is .None
-    let .Some(fs_lo) = build_inspector_text_font_size_tx(target, "Hi", "en", st, 2.0f32, "Font") else { assert false; return }
-    match fs_lo.commands[0] {
-        .UpdateLayer { content: .Some(.Text { text, language, style }), .. } => {
-            assert text == "Hi" && language == "en"
-            assert std.f32.abs(style.font_size - MIN_FONT_SIZE) < 1e-6f32
-        }
-        _ => assert false
-    }
-    let .Some(fs_hi) = build_inspector_text_font_size_tx(target, "Hi", "en", st, 999.0f32, "Font") else { assert false; return }
-    match fs_hi.commands[0] {
-        .UpdateLayer { content: .Some(.Text { style, .. }), .. } => {
-            assert std.f32.abs(style.font_size - MAX_FONT_SIZE) < 1e-6f32
-        }
-        _ => assert false
-    }
+    assert font_size_for(std.f32.NAN, 28.0) is .None
+    assert font_size_for(2.0, 28.0) == .Some(MIN_FONT_SIZE)
+    assert font_size_for(999.0, 28.0) == .Some(MAX_FONT_SIZE)
+    assert font_size_for(31.4, 28.0) == .Some(31.0f32)
 }
 
 test "evaluate_remove_background_action and matte request validation" {
@@ -539,11 +527,11 @@ test "active context inspector renders static and timed summaries with project c
     assert t.find("active-project-card") is .Some(_)
     assert s.get("active-project-title")?.text == .Some("Inspector Studio")
     assert s.get("active-project-path-box")?.text == .Some("InspectorStudio/zonda.json")
-    assert s.get("active-mirror-stats")?.text == .Some("2 deliverables · 2 compositions")
+    assert s.get("active-mirror-stats")?.text == .Some("2 outputs")
 
     // Switch to Spanish
     s.play(zonda_ui.TO_SPANISH)?
-    assert s.get("active-mirror-stats")?.text == .Some("2 entregables · 2 composiciones")
+    assert s.get("active-mirror-stats")?.text == .Some("2 salidas")
 
     // Switch to timed deliverable
     s.app.desk.layout.selection.selected_deliverable_id = .Some("b-reel")
@@ -554,8 +542,13 @@ test "active context inspector renders static and timed summaries with project c
 }
 
 test "text layer inspector script edits emit exact Rust-parity Transaction JSON for every control" {
-    let s = make_stage("en", false)?
+    let s = make_stage("en", false, true)?
     s.app.desk.layout.selection.selected_layer_id = .Some("layer-text")
+    s.scene.invalidate()
+    s.pass(0.1)
+    // Position and the rest are folded away until somebody wants them.
+    assert s.tree().find("inspector-transform-group") is .None
+    s.play("[{\"key\": \"inspector-more\"}]")?
     s.scene.invalidate()
     s.pass(0.1)
 
@@ -760,16 +753,17 @@ test "overflowing text layer shows localized overflow warning badge in EN and ES
 
     assert s.tree().find(INSPECTOR_TEXT_OVERFLOW_BADGE_KEY) is .Some(_)
     let en_txt = text_inside(s.tree(), INSPECTOR_TEXT_OVERFLOW_BADGE_KEY)
-    assert en_txt.contains("Text overflow") && en_txt.contains("Exceeds box or safe margin")
+    assert en_txt.contains("Text does not fit") && en_txt.contains("Sticks out by ")
 
     s.play(zonda_ui.TO_SPANISH)?
     let es_txt = text_inside(s.tree(), INSPECTOR_TEXT_OVERFLOW_BADGE_KEY)
-    assert es_txt.contains("Desbordamiento de texto") && es_txt.contains("Supera el cuadro o margen seguro")
+    assert es_txt.contains("El texto no entra") && es_txt.contains("Sobresale ")
 }
 
 test "locked layer shows hint, disables transform/opacity/font controls, and blocks edits" {
-    let s = make_stage("en", false)?
+    let s = make_stage("en", false, true)?
     s.app.desk.layout.selection.selected_layer_id = .Some("layer-locked-text")
+    s.app.panels.inspector.more = true
     s.scene.invalidate()
     s.pass(0.1)
 
@@ -867,6 +861,7 @@ test "project switch clears selected layer and inspector transient state" {
     s.app.desk.layout.selection.selected_layer_id = .Some("layer-text")
     s.app.panels.inspector.matte_start_in_flight = true
     s.app.panels.inspector.preview_transform = .Some(("layer-text", zonda.doc.Transform2D { x: 99.0f32, ..zonda.doc.Transform2D.identity() }))
+    s.app.panels.inspector.more = true
     s.scene.invalidate()
     s.pass(0.1)
     assert text_inside(s.tree(), "inspector-pos-x-value") == "99 px"

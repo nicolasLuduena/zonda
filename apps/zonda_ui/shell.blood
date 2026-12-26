@@ -50,8 +50,8 @@ pub enum Msg {
 priv struct Awaited { id: u64, from: PanelId, tag: str, edits: bool, is_copy_doc_save: bool = false }
 
 /// The panels with text fields in the left pane, and in the right one.
-priv const LEFT_FIELDS: [PanelId; 3] = [.Projects, .Layers, .Media]
-priv const RIGHT_FIELDS: [PanelId; 3] = [.Chat, .CopyDocs, .Transcript]
+priv const LEFT_FIELDS: [PanelId; 4] = [.Projects, .Layers, .Media, .Brand]
+priv const RIGHT_FIELDS: [PanelId; 4] = [.Chat, .CopyDocs, .Transcript, .Inspector]
 
 /// An ask that needs the world outside, waiting for the next `pump`.
 priv struct Errand { from: PanelId, ask: Ask }
@@ -66,6 +66,8 @@ pub struct Shell {
     priv tab_back: Option<zonda.layout.ChatPaneTab> = .None
     /// The panel whose text field last got the keyboard.
     priv typing_in: Option<PanelId> = .None
+    /// The text field that has the keyboard: see `Shell.note_scene`.
+    priv typing_at: ui.Id = ui.Id.none()
     /// This message chose a tab itself.
     priv tab_chosen: bool = false
     /// The look that the window itself was told of.
@@ -152,6 +154,7 @@ impl ui.App<Msg> for Shell {
         if !was_palette && is_palette {
             s.panels.palette.set_extra_items("messages", zonda_ui.panels.palette.message_items(s.panels.chat, s.desk))
             s.panels.palette.set_extra_items("chat", zonda_ui.panels.palette.chat_items(s.panels.chat, s.panels.skills, s.desk))
+            if s.panels.presets.catalog is .Some(known) { s.panels.palette.sizes = known.platform_presets.clone() }
             s.out.speak_for(.Palette)
             zonda_ui.panels.palette.on_open(mut s.panels.palette, s.desk, mut s.out, mut cmds)
             s.settle()
@@ -307,12 +310,17 @@ priv fn Shell.escape(mut s: Shell, mut cmds: ui.Cmds<Msg>) {
     if chat_popover(s) { s.say_to(.Chat(.CloseComposerOverlays), mut cmds); return }
     if s.panels.chat.shows_list() && !s.panels.chat.is_naming() && s.desk.mirror is .Some(_) && s.desk.layout.selection.active_chat_tab == .Chat { s.say_to(.Chat(.CloseList), mut cmds); return }
     if s.panels.transcript.find_open && s.desk.mirror is .Some(_) && s.desk.layout.selection.active_chat_tab == .Transcript { s.say_to(.Transcript(.CloseFind), mut cmds); return }
+    if !s.desk.typing && s.desk.is_previewing() { s.end_preview(); return }
     if s.desk.over_canvas is .Some(_) { s.close_top(); return }
     if s.desk.typing {
         // Leaving a new name unsaid means keeping the old one.
         if s.panels.projects.rename_typing { s.say_to(.Projects(.CancelRename), mut cmds) }
         if s.panels.chat.is_naming() { s.say_to(.Chat(.CancelRename), mut cmds) }
+        // The same for words that are not kept yet.
+        if s.panels.inspector.is_writing() { s.say_to(.Inspector(.DropWords), mut cmds) }
+        if s.panels.brand.is_writing() { s.say_to(.Brand(.Drop), mut cmds) }
         s.desk.typing = false
+        s.end_preview()
         cmds.focus(ui.Id.none())
         return
     }
@@ -331,6 +339,8 @@ priv fn Shell.end_drag(mut s: Shell, mut cmds: ui.Cmds<Msg>) -> bool {
     if s.desk.text.selection is .Some(sel) && sel.is_held { s.desk.text.selection = .None; return true }
     if s.panels.timeline.is_dragging() { s.say_to(.Timeline(.CancelDrag), mut cmds); return true }
     if s.panels.canvas.manipulation.is_dragging() { s.say_to(.Canvas(.CancelDrag), mut cmds); return true }
+    if s.panels.inspector.is_pulling() { s.say_to(.Inspector(.DropPull), mut cmds); return true }
+    if s.panels.brand.is_pulling() { s.say_to(.Brand(.Drop), mut cmds); return true }
     if s.panels.compare.drag_from is .Some(_) { s.panels.compare.drag_from = .None; return true }
     s.panels.mask.cancel_drag()
 }
@@ -432,6 +442,7 @@ fn Shell.on_splitter(mut s: Shell, handle: zonda.layout.SplitterHandle, event: k
 /// done too, a few rounds at most, so that two of them can't keep each other busy for ever.
 fn Shell.settle(mut s: Shell) {
     for _ in 0u64..8 {
+        s.mind_writing()
         let asks = s.out.take()
         if asks.is_empty() { break }
         for (from, ask) in move asks { s.do_ask(from, move ask) }
@@ -441,7 +452,47 @@ fn Shell.settle(mut s: Shell) {
     s.desk.playhead = s.panels.player.position()
     s.panels.timeline.video_gen_trigger_enabled = s.can_make_videos()
     s.learn_ai()
+    s.tell_bar_of_versions()
     s.keep_preview()
+}
+
+/// What the versions came from, and whether the AI is at work, for whoever says or offers it.
+priv fn Shell.tell_bar_of_versions(mut s: Shell) {
+    let works = s.panels.chat.is_turn_running() || s.panels.time_travel.is_ai_working()
+    let anew = std.mem.replace(mut s.panels.time_travel.asked_anew, false)
+    if works == s.desk.ai_works && !anew { return }
+    s.desk.ai_works = works
+    if anew { s.panels.palette.asked = s.panels.time_travel.asked.clone() }
+    if s.desk.overlay != .Some(.Palette) { return }
+    s.out.speak_for(.Palette)
+    s.panels.palette.refresh(s.desk, mut s.out)
+}
+
+/// What was written in a box is kept when its layer or its tab is left, whoever left it.
+priv fn Shell.mind_writing(mut s: Shell) {
+    s.out.speak_for(.Inspector)
+    zonda_ui.panels.inspector.mind_words(mut s.panels.inspector, s.desk, mut s.out)
+    s.out.speak_for(.Brand)
+    zonda_ui.panels.brand.mind(mut s.panels.brand, s.desk, mut s.out)
+}
+
+/// The box lost the keyboard, or is about to go: what was written is kept now.
+fn Shell.finish_writing(mut s: Shell) {
+    s.out.speak_for(.Inspector)
+    s.panels.inspector.finish_writing(s.desk, mut s.out)
+    s.out.speak_for(.Brand)
+    s.panels.brand.finish_writing(s.desk, mut s.out)
+}
+
+/// The window closes: what was written still goes to the daemon.
+fn Shell.send_last_words(mut s: Shell, orders: std.sync.Channel<Request>) {
+    s.finish_writing()
+    s.settle()
+    let open = s.desk.project_dir()
+    if open is .None { return }
+    for errand in move std.mem.replace(mut s.errands, []) {
+        if errand.ask is .Edit { tag, transaction } { s.order(orders, errand.from, tag, open, true, .Edit { transaction: transaction.clone() }) }
+    }
 }
 
 /// Everybody sees on the desk which AI answers.
@@ -461,12 +512,13 @@ fn Shell.do_ask(mut s: Shell, from: PanelId, move ask: Ask) {
         .Show(one) => s.show(one)
         .CoverCanvas(one) => if one == .Mask { s.enter_inpaint_mask_overlay() } else { s.cover(.Some(one)) }
         .UncoverCanvas(one) => s.uncover(one)
-        .CompareTurn { thread_id, turn_id, link } => {
+        .CompareTurn { thread_id, turn_id, link, says } => {
             s.cover(.Some(.Compare))
-            s.tell(.Some(.Compare), .CompareTurn { thread_id: thread_id.clone(), turn_id: turn_id.clone(), link: link.clone() })
+            s.tell(.Some(.Compare), .CompareTurn { thread_id: thread_id.clone(), turn_id: turn_id.clone(), link: link.clone(), says: says.clone() })
         }
         .Preview { label, change } => s.start_preview(from, label, change)
-        .EndPreview => s.end_preview()
+        .EndPreview => s.leave_preview()
+        .Pointed => s.hear_pointing()
         .Seek { ticks, settled } => {
             s.end_preview()
             s.out.speak_for(.Player)
@@ -478,7 +530,7 @@ fn Shell.do_ask(mut s: Shell, from: PanelId, move ask: Ask) {
             s.learn_ai()
             s.tell(.Some(if from == .Connect { .Chat } else { .Connect }), .Ai(wish.clone()))
         }
-        .Typing(yes) => { s.desk.typing = yes; if yes { s.typing_in = .Some(from) } }
+        .Typing(yes) => { s.desk.typing = yes; s.typing_at = ui.Id.none(); if yes { s.typing_in = .Some(from) } }
         .Close => s.close_top()
         .ShowTab(tab) => s.choose_tab(tab)
         .ShowSection(section) => s.show_section(section)
@@ -528,6 +580,11 @@ fn Shell.do_ask(mut s: Shell, from: PanelId, move ask: Ask) {
                         }
                     }
                 }
+            }
+            // What was written goes into the project that it was written for.
+            if ask is .OpenProject { .. } | .NewProject { .. } {
+                s.finish_writing()
+                for (whose, one) in move s.out.take() { s.do_ask(whose, move one) }
             }
             s.push_errand(from, move ask)
         }
@@ -605,6 +662,10 @@ priv fn Shell.pump_begin(mut s: Shell, news: std.sync.Channel<News>) -> bool nee
     let now = std.sys.Clock.now()
     if s.dev.enabled { s.dev.observe_clock(now) }
     s.panels.copy_docs.tick_clock(now)
+    if !s.desk.headless {
+        s.desk.now_s = std.sys.Clock.wall().ns / 1_000_000_000
+        if s.desk.zone.steps.is_empty() { s.desk.zone = Zone.here(s.desk.now_s) }
+    }
     let changed = s.panels.copy_docs.load_journal_if_needed(s.desk)
     s.out.speak_for(.Connect)
     changed = s.panels.connect.tend(now, s.desk, mut s.out) || changed
@@ -625,12 +686,15 @@ priv fn Shell.pump_end(mut s: Shell, mut sh: ui.Window, changed: bool) -> bool n
     s.panels.chat.tick_clock(std.sys.Clock.wall().ns / 1_000_000_000)
     let chat_img_changed = s.panels.chat.pump_previews(mut sh, s.desk)
     let widths_changed = s.desk.text.fonts.learn { text, pt, face => sh.measure_text(text, pt, face, "") }
+    if fonts_changed || s.desk.font_families.is_empty() { s.desk.font_families = s.panels.media.fonts.families() }
+    let words_changed = s.panels.inspector.pen.learn(sh)
+    let brand_changed = s.panels.brand.tend(s.desk, mut sh)
     let editor_changed = s.panels.copy_docs.look_after_editor(s.desk, sh)
     let journal_changed = s.panels.copy_docs.flush_journal_if_dirty(s.desk, false)
     let now = std.sys.Clock.now()
     let _ = s.rest_previews(now, mut sh)
     s.retry_preview(now)
-    dialog_changed || widths_changed || editor_changed || img_changed || fonts_changed || compare_img_changed || chat_img_changed || journal_changed || dev_changed || changed
+    dialog_changed || widths_changed || words_changed || brand_changed || editor_changed || img_changed || fonts_changed || compare_img_changed || chat_img_changed || journal_changed || dev_changed || changed
 }
 
 /// Lets the player do its part of a refresh: `now_ns` is the time of it, `size` the window's in points.
@@ -896,6 +960,7 @@ priv fn Shell.done(mut s: Shell, id: u64, move outcome: Outcome) {
 /// The reasons that the daemon gives, and the message for each. Others are shown as they come.
 priv fn in_words(d: Desk, reason: str) -> str {
     let bare = reason.trim()
+    if bare.contains("prompt turn is already in progress") { return d.say("time-travel-err-agent-running") }
     for prefix in ["mirror diff application error:", "mirror diff apply failed:"] {
         if bare.starts_with(prefix) { bare = bare[prefix.len()..].trim(); break }
     }
@@ -950,6 +1015,7 @@ priv fn panel_id_name(id: PanelId) -> str {
         .Providers => "providers"
         .Generate => "generate"
         .Connect => "connect"
+        .Brand => "brand"
     }
 }
 
@@ -975,6 +1041,7 @@ priv fn panel_msg_panel(p: PanelMsg) -> str {
         .Providers(_) => "providers"
         .Generate(_) => "generate"
         .Connect(_) => "connect"
+        .Brand(_) => "brand"
     }
 }
 
@@ -1046,6 +1113,7 @@ priv fn ask_variant(ask: Ask) -> str {
         .UncoverCanvas(_) => "UncoverCanvas"
         .Preview { .. } => "Preview"
         .EndPreview => "EndPreview"
+        .Pointed => "Pointed"
         .CompareTurn { .. } => "CompareTurn"
         .Seek { .. } => "Seek"
         .PlayheadAt { .. } => "PlayheadAt"

@@ -1,0 +1,240 @@
+/// What a preview, and what somebody writes, comes to when the place that it belongs to goes away, or when
+/// somebody else changes the project in the meantime. On a real daemon, as in `preview_tests.blood`.
+namespace zonda_ui
+
+/// Points at `key`, and does not press it.
+priv fn hover_on(key: str, mut app: Shell, mut eye: Eye) needs { ui.WindowHost, ui.LinuxDesktop } fails { Unmet } {
+    let (x, y) = eye.point(key, 0.5, 0.5)?
+    eye.scene.input(mut app, ui.Input.Move { x, y })
+}
+
+/// Somebody else than this window changes the project.
+priv fn elsewhere(daemon: zonda.client.DaemonClient, dir: str, transaction: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Unmet } {
+    let _ = told(daemon, "/v1/projects/tx", .Some("{\"project_dir\":${json_text(dir)},\"transaction\":$transaction}"))?
+}
+
+priv fn says(text: str) -> str fails { Unmet } {
+    let style = zonda.doc.TextStyle { font_family: "Liberation Sans", font_size: 40.0, font_weight: 400, color: color_of(WHITE), alignment: .Left, max_width: .Some(200.0f32) }
+    change_of(.UpdateLayer { composition_id: "comp-deck", page_id: "one", layer_id: "words", content: .Some(.Text { text: text.clone(), language: "en", style: move style }) })?
+}
+
+/// A preview ends with the place and the control that it came from.
+fn try_gone(mut app: Shell, mut eye: Eye, dir: str, paths: zonda.client.DaemonPaths, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.os.Libc, player.Media, ui.LinuxGpu
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } fails { Unmet } {
+    eye.frames(mut app, orders, news, jobs, answers)
+    on_deck(mut app)
+    asks(mut app, .Layers, .ShowTab(.Inspector))
+    asks(mut app, .Layers, .SelectLayer(.Some("words")))
+    eye.frames(mut app, orders, news, jobs, answers)
+    let cmds = ui.Cmds.new<Msg>()
+    let daemon = daemon_of(paths)?
+    let plain = eye.canvas()?
+
+    // Many moves over one control ask once.
+    hover_on("inspector-layer-vis-btn", mut app, mut eye)?
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(app.desk.is_previewing() && eye.canvas()? != plain, "pointing at Hide shows it")?
+    let asked = app.previews.asked()
+    let (x, y) = eye.point("inspector-layer-vis-btn", 0.4, 0.5)?
+    for i in 0u64..6 { eye.scene.input(mut app, ui.Input.Move { x: x + i.to_f32(), y }); eye.frames(mut app, orders, news, jobs, answers) }
+    sure(app.previews.asked() == asked && app.desk.is_previewing(), "moving on the same control asks for nothing new")?
+
+    // Escape ends what shows, and nothing else. It stays ended while the pointer rests there.
+    app.on(Msg.Escape, mut cmds)
+    eye.scene.input(mut app, ui.Input.Move { x: x + 2.0, y })
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(!app.desk.is_previewing(), "Escape ends the preview")?
+    sure(app.picked() == .Some("words"), "Escape leaves the layer picked")?
+    sure(eye.canvas()? == plain, "after Escape the canvas shows the project")?
+    app.on(Msg.Escape, mut cmds)
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(app.picked() is .None && !app.desk.is_previewing(), "Escape once more lets go of the layer")?
+    // Without the frame around what is picked.
+    let unpicked = eye.canvas()?
+
+    // The layer is let go of while its button shows something.
+    asks(mut app, .Layers, .SelectLayer(.Some("words")))
+    eye.frames(mut app, orders, news, jobs, answers)
+    eye.scene.input(mut app, ui.Input.Move { x: 2.0, y: 2.0 })
+    eye.frames(mut app, orders, news, jobs, answers)
+    hover_on("inspector-layer-vis-btn", mut app, mut eye)?
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(app.desk.is_previewing(), "pointing at Hide shows it again")?
+    asks(mut app, .Layers, .LetGo)
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(!app.desk.is_previewing() && eye.canvas()? == unpicked, "a preview ends with the selection")?
+
+    // The command bar opens over it. What the bar shows from then on is its own.
+    asks(mut app, .Layers, .SelectLayer(.Some("words")))
+    eye.frames(mut app, orders, news, jobs, answers)
+    eye.scene.input(mut app, ui.Input.Move { x: 2.0, y: 2.0 })
+    eye.frames(mut app, orders, news, jobs, answers)
+    hover_on("inspector-layer-vis-btn", mut app, mut eye)?
+    eye.frames(mut app, orders, news, jobs, answers)
+    let label = app.desk.preview.label.clone()
+    sure(app.desk.is_previewing(), "pointing at Hide shows it a third time")?
+    app.on(Msg.Toggle(.Export), mut cmds)
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(!app.desk.is_previewing(), "`$label` ends when a drawer opens over it")?
+    asks(mut app, .Layers, .Close)
+    eye.frames(mut app, orders, news, jobs, answers)
+
+    // Versions closes while one of them shows.
+    let _ = told(daemon, "/v1/projects/snapshots/create", .Some("{\"project_dir\":${json_text(dir)},\"label\":\"first\"}"))?
+    asks(mut app, .Layers, .Edit { tag: "gold", transaction: paint("one", GOLD)? })
+    eye.frames(mut app, orders, news, jobs, answers)
+    let gold = eye.canvas()?
+    app.on(Msg.Show(.TimeTravel), mut cmds)
+    eye.frames(mut app, orders, news, jobs, answers)
+    hover_on("time-travel-row-0", mut app, mut eye)?
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(app.desk.is_previewing(), "pointing at a version shows it")?
+    app.on(Msg.Escape, mut cmds)
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(app.desk.overlay is .None && !app.desk.is_previewing(), "closing Versions ends what it showed")?
+    eye.scene.input(mut app, ui.Input.Move { x: 2.0, y: 2.0 })
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(eye.canvas()? == gold, "and the canvas shows the project")?
+
+    // A color of the brand is typed, and the pane folds away. The color is kept, and is no preview any more.
+    asks(mut app, .Layers, .SelectLayer(.None))
+    app.on(from_brand(.Open(.Some("color.primary"))), mut cmds)
+    app.on(from_brand(.Hex { id: "color.primary", text: "#00DD22" }), mut cmds)
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(app.desk.preview.label != "" || app.desk.is_previewing(), "a typed color shows")?
+    app.on(Msg.LeftPane { open: false, window_w: WINDOW_W }, mut cmds)
+    for _ in 0u64..2 { eye.frames(mut app, orders, news, jobs, answers) }
+    sure(!app.desk.is_previewing(), "folding the pane ends the preview")?
+    let .Some(m) = app.desk.mirror else { fail Unmet { what: "a project is open" } }
+    sure(zonda_ui.panels.brand.colors_of(m.project)[0].color == zonda.doc.ColorRgba.from_u8(0, 221, 34, 255), "and the color is kept")?
+    app.on(Msg.LeftPane { open: true, window_w: WINDOW_W }, mut cmds)
+    eye.frames(mut app, orders, news, jobs, answers)
+
+    // Somebody else takes the row away that is pointed at.
+    asks(mut app, .Layers, .SelectLayer(.Some("words")))
+    eye.frames(mut app, orders, news, jobs, answers)
+    hover_on("brand-color-color.accent", mut app, mut eye)?
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(app.desk.is_previewing(), "pointing at a color of the brand shows it")?
+    elsewhere(daemon, dir, change_of(.DeleteVariable { variable_id: zonda.doc.VariableId.from_unchecked("color.accent") })?)?
+    for _ in 0u64..200 { eye.frames(mut app, orders, news, jobs, answers); if !eye.has("brand-color-color.accent") { break } }
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(!eye.has("brand-color-color.accent") && !app.desk.is_previewing() && !app.previews.is_waiting(), "a preview ends with its row")?
+
+    // The box that is written in goes away with its layer. The letters are shortcuts again.
+    let (wx, wy) = eye.point("edit-words-field", 0.5, 0.5)?
+    for input in [ui.Input.Move { x: wx, y: wy }, ui.Input.Down { x: wx, y: wy }, ui.Input.Up { x: wx, y: wy }] { eye.scene.input(mut app, input) }
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(app.desk.typing, "a box that is pressed has the keyboard")?
+    elsewhere(daemon, dir, change_of(.RemoveLayer { composition_id: "comp-deck", page_id: "one", layer_id: "words" })?)?
+    for _ in 0u64..200 { eye.frames(mut app, orders, news, jobs, answers); if !eye.has("edit-words-field") { break } }
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(!eye.has("edit-words-field") && !app.desk.typing, "nobody types into a box that is gone")?
+}
+
+/// Nobody's words are lost: not those of the person who writes, and not those that came in the meantime.
+fn try_meanwhile(mut app: Shell, mut eye: Eye, dir: str, paths: zonda.client.DaemonPaths, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.os.Libc, player.Media, ui.LinuxGpu
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } fails { Unmet } {
+    eye.frames(mut app, orders, news, jobs, answers)
+    on_deck(mut app)
+    asks(mut app, .Layers, .ShowTab(.Inspector))
+    asks(mut app, .Layers, .SelectLayer(.Some("words")))
+    eye.frames(mut app, orders, news, jobs, answers)
+    let cmds = ui.Cmds.new<Msg>()
+    let daemon = daemon_of(paths)?
+    let write = [zonda_ui.panels.copy_docs.EditorAct.Focus(true), .SelectAll, .Insert("Mine")]
+
+    // Somebody else writes the same text in the meantime. Mine is kept, and theirs is one press away.
+    for act in write { app.on(from_inspector(.Write { act: act.clone(), seen: 0.0 }), mut cmds) }
+    eye.frames(mut app, orders, news, jobs, answers)
+    elsewhere(daemon, dir, says("Theirs")?)?
+    for _ in 0u64..200 { eye.frames(mut app, orders, news, jobs, answers); if words_of(app.desk.mirror) == "Theirs" { break } }
+    sure(words_of(app.desk.mirror) == "Theirs" && app.panels.inspector.pen.text() == "Mine", "what is being written stays in the box")?
+    sure(eye.has("edit-words-note"), "a line says that the text changed")?
+    let revision = revision_of(app)
+    app.on(from_inspector(.Write { act: .Focus(false), seen: 0.0 }), mut cmds)
+    for _ in 0u64..2 { eye.frames(mut app, orders, news, jobs, answers) }
+    sure(words_of(app.desk.mirror) == "Mine" && revision_of(app) == revision + 1, "mine is kept, as one step")?
+    sure(eye.has("edit-words-take-other"), "theirs can still be taken")?
+    let (x, y) = eye.point("edit-words-take-other", 0.5, 0.5)?
+    for input in [ui.Input.Move { x, y }, ui.Input.Down { x, y }, ui.Input.Up { x, y }] { eye.scene.input(mut app, input) }
+    for _ in 0u64..2 { eye.frames(mut app, orders, news, jobs, answers) }
+    sure(words_of(app.desk.mirror) == "Theirs" && app.panels.inspector.pen.text() == "Theirs" && !eye.has("edit-words-note"), "taking theirs puts it into the project")?
+    asks(mut app, .Layers, .Undo)
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(words_of(app.desk.mirror) == "Mine", "one undo brings mine back")?
+
+    // Going to another tab says so too, for the line under the box is gone.
+    for act in write { app.on(from_inspector(.Write { act: act.clone(), seen: 0.0 }), mut cmds) }
+    app.on(from_inspector(.Write { act: .Insert(" again"), seen: 0.0 }), mut cmds)
+    eye.frames(mut app, orders, news, jobs, answers)
+    elsewhere(daemon, dir, says("Theirs")?)?
+    for _ in 0u64..200 { eye.frames(mut app, orders, news, jobs, answers); if words_of(app.desk.mirror) == "Theirs" { break } }
+    app.on(Msg.Tab(.Transcript), mut cmds)
+    for _ in 0u64..2 { eye.frames(mut app, orders, news, jobs, answers) }
+    sure(words_of(app.desk.mirror) == "Mine again", "leaving the tab keeps mine")?
+    sure(app.desk.notice is .Some(n) && n.text == app.desk.say("words-kept-over-other-left"), "and says what happened to theirs")?
+
+    // The layer cannot take the words any more: they stay, and say so.
+    asks(mut app, .Layers, .ShowTab(.Inspector))
+    eye.frames(mut app, orders, news, jobs, answers)
+    for act in write { app.on(from_inspector(.Write { act: act.clone(), seen: 0.0 }), mut cmds) }
+    eye.frames(mut app, orders, news, jobs, answers)
+    app.out.speak_for(.Inspector)
+    app.panels.inspector.finish_writing(app.desk, mut app.out)
+    let _ = app.out.take()
+    app.tell(.Some(.Inspector), .Refused { tag: "inspector-keep-words", project_dir: dir.clone() })
+    app.settle()
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(app.panels.inspector.pen.text() == "Mine" && eye.has("edit-words-again"), "words that were refused stay in the box, with a way to try again")?
+    app.on(from_inspector(.TryAgain), mut cmds)
+    for _ in 0u64..2 { eye.frames(mut app, orders, news, jobs, answers) }
+    sure(words_of(app.desk.mirror) == "Mine" && !eye.has("edit-words-note"), "trying again keeps them")?
+
+    // Folding the pane keeps the voice; spaces alone are none.
+    app.on(from_brand(.Write { act: .Focus(true), seen: 0.0 }), mut cmds)
+    app.on(from_brand(.Write { act: .SelectAll, seen: 0.0 }), mut cmds)
+    app.on(from_brand(.Write { act: .Insert("Dry."), seen: 0.0 }), mut cmds)
+    app.on(Msg.LeftPane { open: false, window_w: WINDOW_W }, mut cmds)
+    for _ in 0u64..2 { eye.frames(mut app, orders, news, jobs, answers) }
+    let .Some(m) = app.desk.mirror else { fail Unmet { what: "a project is open" } }
+    sure(zonda_ui.panels.brand.voice_of(m.project) == "Dry.", "folding the pane keeps the voice")?
+
+    // Another project is opened straight from the box.
+    app.on(from_inspector(.Write { act: .Focus(true), seen: 0.0 }), mut cmds)
+    app.on(from_inspector(.Write { act: .SelectAll, seen: 0.0 }), mut cmds)
+    app.on(from_inspector(.Write { act: .Insert("Last words"), seen: 0.0 }), mut cmds)
+    asks(mut app, .Projects, .NewProject { name: "Next", untitled: "Untitled" })
+    for _ in 0u64..3 { eye.frames(mut app, orders, news, jobs, answers) }
+    sure(!app.desk.is_open(dir), "the other project is open")?
+    let saved = try { std.sys.Fs.read_text("$dir/zonda.json")? } catch { _ => "" }
+    sure(saved.contains("Last words"), "the words are in the project that they were written for")?
+}
+
+test "a preview ends with its drawer, its pane, its selection and its row, and typing with its field" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi
+    } {
+        assert run_story(.Gone) == 0
+    }
+}
+
+test "words written while somebody else changes them are kept, and so are theirs" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi
+    } {
+        assert run_story(.Meanwhile) == 0
+    }
+}

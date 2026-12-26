@@ -45,8 +45,24 @@ struct PreviewAnswer { number: u64, made: Result<PreviewMade, NoPreview> }
 /// panel that asked and to no other.
 enum Taken { Late, Shown, Outdated, Refused { to: PanelId, event: Event } }
 
+/// Where in the window a preview was asked for. It belongs there: when any of this is another, the place is
+/// gone or something lies over it, so the preview ends. No panel has to see to that.
+@derive(Eq, Show)
+struct PreviewPlace {
+    overlay: Option<Overlay>
+    over: Option<OverCanvas>
+    /// The tab of the left pane, while that is open.
+    left: Option<zonda.layout.LeftTab>
+    right: zonda.layout.ChatPaneTab
+    picked: Option<str>
+}
+
+/// What pointing at a control depends on. While it is the same, so is what the control would do.
+@derive(Eq, Show)
+struct PointedFor { place: PreviewPlace, look: PreviewLook, loaded: u64, at: zonda.time.Ticks }
+
 /// Who wants which preview now.
-priv struct Wished { from: PanelId, label: str, ask: PreviewAsk, over: Option<OverCanvas>, shown: bool = false
+priv struct Wished { from: PanelId, label: str, ask: PreviewAsk, place: PreviewPlace, shown: bool = false
     /// The daemon had another state, or was busy. It is asked again at `retry_at`, after `tries` times.
     missed: bool = false, retry_at: Option<u64> = .None, tries: u64 = 0
 }
@@ -59,14 +75,21 @@ struct Previews {
     /// The thread has not heard of the wish yet.
     priv unsent: bool = false
     priv waiting: bool = false
-    /// How often the project was loaded, for `PreviewAsk.loaded`.
-    priv loads: u64 = 0
     /// Since when the picture of the last preview is not needed.
     priv idle_since: Option<u64> = .None
     /// The frame on the screen shows a preview, or did when the pointer went down.
     priv drawn: bool = false
     /// The drag that goes on began in such a frame, so none of it counts.
     priv pressed: bool = false
+    /// What was left since the last frame: see `Shell.leave_preview`.
+    priv left: Preview = Preview {}
+    /// The wish is for what the pointer or the keyboard is on, and ends with that.
+    priv by_pointing: bool = false
+    /// A control heard of the pointer or the keyboard since the last frame, and when that was so.
+    priv heard: bool = false
+    priv heard_for: Option<PointedFor> = .None
+    /// What had the keyboard at the last frame.
+    priv focused: ui.Id = ui.Id.none()
 }
 
 /// So long after the last preview its picture stays on the GPU, for the next one to use its texture.
@@ -78,6 +101,9 @@ const MOST_RETRIES: u64 = 3
 /// How many answers one pump takes in at most, so that a panel which answers every refusal with a new
 /// wish can't hold the window.
 priv const MOST_ANSWERS: u64 = 8
+
+/// How many wishes and ends there were.
+fn Previews.asked(p: Previews) -> u64 { p.number }
 
 /// Whether a picture is on its way.
 fn Previews.is_waiting(p: Previews) -> bool { p.waiting }
@@ -104,16 +130,65 @@ priv fn Shell.look(s: Shell) -> PreviewLook {
     PreviewLook { deliverable: s.desk.layout.selection.selected_deliverable_id.clone(), composition: s.desk.active_composition_id(), page_id, page_index }
 }
 
+priv fn Shell.place(s: Shell) -> PreviewPlace {
+    let l = s.desk.layout
+    PreviewPlace { overlay: s.desk.overlay, over: s.desk.over_canvas, left: if l.is_left_open() { .Some(l.selection.left_tab) } else { .None }, right: l.selection.active_chat_tab, picked: s.picked() }
+}
+
+priv fn Shell.pointed_for(s: Shell) -> PointedFor { PointedFor { place: s.place(), look: s.look(), loaded: s.desk.loaded, at: s.panels.player.position() } }
+
+/// Does `Ask.Pointed`: a control heard that somebody points at it. It needs to hear it only once: see
+/// `Shell.note_scene`.
+fn Shell.hear_pointing(mut s: Shell) {
+    s.previews.heard = true
+    s.previews.heard_for = .Some(s.pointed_for())
+    s.previews.by_pointing = s.previews.wished is .Some(_)
+}
+
+/// Before each frame: what the pointer is `over`, and what has the keyboard. From this the window knows
+/// which control is pointed at, so `while_pointed` tells its panel once and not for every pixel, and a
+/// preview ends when its control is no longer there. It also knows from this that a text field went away.
+/// Says whether the window has to be drawn anew.
+fn Shell.note_scene(mut s: Shell, over: ui.Id, focused: ui.Id) -> bool {
+    let changed = false
+    if s.previews.heard {
+        s.previews.heard = false
+        // It was the keyboard that came to a control, or else the pointer.
+        let at = if focused != s.previews.focused && !focused.is_none() { focused } else { over }
+        if s.desk.pointed_at != at { s.desk.pointed_at = at; changed = true }
+    } else if !s.desk.pointed_at.is_none() && s.desk.pointed_at != over && s.desk.pointed_at != focused {
+        s.desk.pointed_at = ui.Id.none()
+        if s.previews.by_pointing { s.end_preview() }
+        changed = true
+    }
+    s.previews.focused = focused
+    if !s.desk.typing { s.typing_at = ui.Id.none() }
+    else if s.typing_at.is_none() { s.typing_at = focused }
+    else if s.typing_at != focused { s.desk.typing = false; s.typing_at = ui.Id.none(); s.finish_writing(); changed = true }
+    changed
+}
+
+/// What `w` shows of the long lists, for those build only that. Called with `Shell.note_scene`.
+fn Shell.note_lists(mut s: Shell, w: ui.Scene<Msg>) -> bool {
+    if s.desk.overlay != .Some(.TimeTravel) { return false }
+    let id = zonda_ui.panels.time_travel.list_id()
+    let .Some(place) = w.rect_of(id) else { return false }
+    s.panels.time_travel.see(.Some((w.scroll_of(id), place.h)))
+}
+
 /// Does `Ask.Preview`. The last preview stays on the screen until this one is there, so that going down
 /// a list doesn't flicker. Nothing happens while the film plays or something is being dragged or masked:
 /// those need the canvas for the real project.
 fn Shell.start_preview(mut s: Shell, from: PanelId, label: str, change: zonda.client.PreviewChange) {
     let .Some(m) = s.desk.mirror else { return }
     if !s.desk.is_connected() || s.panels.player.playing || s.panels.canvas.manipulation.is_dragging() || s.panels.timeline.is_dragging() || s.desk.over_canvas == .Some(.Mask) { return }
-    let ask = PreviewAsk { project_dir: m.project_dir.clone(), revision: m.revision, loaded: s.previews.loads, change: change.clone(), look: s.look(), at: s.panels.player.position() }
+    let ask = PreviewAsk { project_dir: m.project_dir.clone(), revision: m.revision, loaded: s.desk.loaded, change: change.clone(), look: s.look(), at: s.panels.player.position() }
     let same = if s.previews.wished is .Some(w) { w.ask == ask && w.label == label && !w.missed } else { false }
-    if same { return }
-    s.wish_preview(Wished { from, label: label.clone(), ask: move ask, over: s.desk.over_canvas })
+    if same { s.previews.by_pointing = false; return }
+    s.wish_preview(Wished { from, label: label.clone(), ask: move ask, place: s.place() })
+    s.previews.by_pointing = false
+    let left = std.mem.replace(mut s.previews.left, Preview {})
+    if !s.desk.is_previewing() && left.mirror is .Some(was) && was.project_dir == m.project_dir && was.revision == m.revision { s.desk.preview = move left }
 }
 
 priv fn Shell.wish_preview(mut s: Shell, move wished: Wished) {
@@ -123,30 +198,44 @@ priv fn Shell.wish_preview(mut s: Shell, move wished: Wished) {
     s.previews.waiting = true
 }
 
-/// Does `Ask.EndPreview`: the project is back on the canvas with the next frame.
+/// Does `Ask.EndPreview`: the project is back on the canvas with the next frame. From one choice to the one
+/// beside it the pointer leaves the first before it is on the second. The last picture then stays until the
+/// new one is there, or the project would flash up in between.
+fn Shell.leave_preview(mut s: Shell) {
+    let was = std.mem.replace(mut s.desk.preview, Preview {})
+    let kept = if was.mirror is .Some(_) { move was } else { std.mem.replace(mut s.previews.left, Preview {}) }
+    s.end_preview()
+    s.previews.heard = false
+    s.previews.left = move kept
+}
+
+/// The project is back on the canvas with the next frame.
 fn Shell.end_preview(mut s: Shell) {
-    s.previews = Previews { number: s.previews.number + 1, loads: s.previews.loads, idle_since: s.previews.idle_since, drawn: s.previews.drawn, pressed: s.previews.pressed }
+    let p = s.previews
+    s.previews = Previews { number: p.number + 1, idle_since: p.idle_since, drawn: p.drawn, pressed: p.pressed, heard: p.heard, heard_for: p.heard_for.clone(), focused: p.focused }
     s.desk.preview = Preview {}
 }
 
 /// The project came from the daemon, whether it changed or not.
-fn Shell.project_loaded(mut s: Shell) { s.previews.loads += 1 }
+fn Shell.project_loaded(mut s: Shell) { s.desk.loaded += 1 }
 
-/// Ends the preview when what it was made for is no longer so: another project or selection, no daemon, or
-/// a film that plays. Another state of the same project ends what is on the screen too, but a wish that was
+/// Ends the preview when what it was made for is no longer so: another project or selection, no daemon, a
+/// film that plays, or another place in the window (`PreviewPlace`). Another state of the same project ends what is on the screen too, but a wish that was
 /// not granted yet is made anew for it. So is one for another moment of the film.
 fn Shell.keep_preview(mut s: Shell) {
+    // A control that the pointer rests on may do something else now, so it wants to hear of it again.
+    if s.previews.heard_for is .Some(was) && s.pointed_for() != was { s.previews.heard_for = .None; s.previews.heard = false; s.desk.pointed_at = ui.Id.none() }
     let .Some(w) = s.previews.wished else { return }
     let .Some(m) = s.desk.mirror else { s.end_preview(); return }
-    let holds = s.desk.is_connected() && !s.panels.player.playing && s.desk.over_canvas == w.over
+    let holds = s.desk.is_connected() && !s.panels.player.playing && s.place() == w.place
         && m.project_dir == w.ask.project_dir && s.look() == w.ask.look
-    let same_state = m.revision == w.ask.revision && s.previews.loads == w.ask.loaded
+    let same_state = m.revision == w.ask.revision && s.desk.loaded == w.ask.loaded
     if !holds || !same_state && w.shown { s.end_preview(); return }
     let at = s.panels.player.position()
     if same_state && at == w.ask.at { return }
     let anew = Wished {
-        from: w.from, label: w.label.clone(), over: w.over
-        ask: PreviewAsk { revision: m.revision, loaded: s.previews.loads, at, project_dir: w.ask.project_dir.clone(), change: w.ask.change.clone(), look: w.ask.look.clone() }
+        from: w.from, label: w.label.clone(), place: w.place.clone()
+        ask: PreviewAsk { revision: m.revision, loaded: s.desk.loaded, at, project_dir: w.ask.project_dir.clone(), change: w.ask.change.clone(), look: w.ask.look.clone() }
     }
     // What is still on the screen, of this wish or the one before it, was made for the old state.
     if !same_state { s.desk.preview = Preview {} }
@@ -223,6 +312,7 @@ fn Shell.is_press_on_preview(mut s: Shell, m: PanelMsg) -> bool {
 /// Between two frames: sends the newest wish and takes in what is ready. Without a window it waits for the
 /// answer, as for every action. Says whether the window has to be drawn anew.
 fn Shell.pump_previews(mut s: Shell, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
+    s.previews.left = Preview {}
     let changed = s.trade_previews(jobs, answers, mut sh)
     // The next frame is built from this. Until then a press lands in the one before it.
     s.previews.drawn = s.desk.is_previewing()
