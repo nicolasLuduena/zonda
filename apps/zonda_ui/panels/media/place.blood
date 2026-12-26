@@ -184,16 +184,18 @@ priv fn in_reel(project: zonda.doc.Project, desk: zonda_ui.Desk, comp_id: str, t
     }
     // A video makes the reel longer when it has to. Other files end with it, unless there is nothing left.
     let left = timeline.duration.value - start.value
+    // Where a photo was let go. A track that is there no more, or only in a preview, counts as none.
+    let onto: Option<zonda.doc.Track> = if spot.lane is .Some(.Track(on)) { video_track(timeline, on) } else { .None }
     // A photo that others follow on its track is as long as it always is, for they make room.
-    let followed = spot.lane is .Some(.Track(on)) && timeline.tracks.any(|t| t.id == on && t.clips.any(|c| c.timeline_in >= start))
+    let followed = onto is .Some(t) && t.clips.any(|c| c.timeline_in >= start)
     let duration = if media.kind != .Video && !followed && left >= LEAST_TICKS && left < whole.value { zonda.time.Ticks.new(left) } else { whole }
     let range = try { zonda.time.TimeRange.from_start_duration(start, duration)? } catch { err => fail CantPlace.Refused { reason: err.message() } }
     let commands: Vec<zonda.proto.Command> = []
     let sounds = project.audio_tracks_for(comp_id)
     let moves: Vec<zonda.proto.Command> = []
     let end = range.end
-    if spot.lane is .Some(.Track(on)) {
-        let (made, last) = making_room(comp_id, timeline, sounds, on, range)?
+    if onto is .Some(track) {
+        let (made, last) = making_room(comp_id, track, sounds, range)?
         moves = move made
         if last > end { end = last }
     }
@@ -216,7 +218,7 @@ priv fn in_reel(project: zonda.doc.Project, desk: zonda_ui.Desk, comp_id: str, t
             id, name: name.clone(), media_id: media.id.clone(), timeline_in: start, duration, source_in: zonda.time.ZERO, playback_rate: one, opacity: 1.0f32
             transform: seat_of(media, timeline.width, timeline.height, spot.at)
         }
-        let free: Option<str> = if spot.lane is .Some(.Track(on)) { .Some(on.clone()) } else { .None }
+        let free: Option<str> = if onto is .Some(t) { .Some(t.id.clone()) } else { .None }
         // A new track goes above those of its kind, and below the captions.
         let above: u64 = 0
         for i in 0..timeline.tracks.len() {
@@ -274,23 +276,29 @@ pub fn landing(clips: [zonda.doc.Clip], at: zonda.time.Ticks, near: i64) -> zond
     best
 }
 
+/// The video track with this id.
+fn video_track(timeline: zonda.doc.Timeline, id: str) -> Option<zonda.doc.Track> {
+    for t in timeline.tracks { if t.id == id && t.kind is .Video { return .Some(t.clone()) } }
+    .None
+}
+
 /// What moves the clips behind `range` on this track on, as far as they are in its way, and where the last one ends
 /// then. The sound of a moved video goes along, and so does what follows that on its own track.
-priv fn making_room(comp_id: str, timeline: zonda.doc.Timeline, sounds: Vec<zonda.doc.AudioTrack>, track_id: str, range: zonda.time.TimeRange) -> (Vec<zonda.proto.Command>, zonda.time.Ticks) fails { CantPlace } {
+priv fn making_room(comp_id: str, track: zonda.doc.Track, sounds: Vec<zonda.doc.AudioTrack>, range: zonda.time.TimeRange) -> (Vec<zonda.proto.Command>, zonda.time.Ticks) fails { CantPlace } {
     let commands: Vec<zonda.proto.Command> = []
-    let last: i64 = 0
-    let .Some(track) = timeline.tracks.find(|t| t.id == track_id) else { fail CantPlace.Refused { reason: "track '$track_id' is gone" } }
+    let last = zonda.time.ZERO
     let behind = [c.clone() for c in track.clips if c.timeline_in >= range.start]
     let first = std.i64.MAX
     for c in behind { first = std.num.min(first, c.timeline_in.value) }
     if first >= range.end.value { return (commands, zonda.time.ZERO) }
-    let by = range.end.value - first
+    let by = zonda.time.Ticks.new(range.end.value - first)
     // The last one first, so that none is ever on top of another.
     behind.sort_by(|a, b| b.timeline_in.value.cmp(a.timeline_in.value))
     for c in behind {
-        let to = c.timeline_in.value.saturating_add(by)
-        last = std.num.max(last, to.saturating_add(c.duration.value))
-        commands.push(.MoveClip { composition_id: comp_id.clone(), track_id: track_id.clone(), clip_id: c.id.clone(), target_track_id: .None, new_timeline_in: zonda.time.Ticks.new(to) })
+        let to = later(c.timeline_in, by)?
+        let end = later(to, c.duration)?
+        if end > last { last = end }
+        commands.push(.MoveClip { composition_id: comp_id.clone(), track_id: track.id.clone(), clip_id: c.id.clone(), target_track_id: .None, new_timeline_in: to })
     }
     for t in sounds {
         let from = std.i64.MAX
@@ -300,17 +308,26 @@ priv fn making_room(comp_id: str, timeline: zonda.doc.Timeline, sounds: Vec<zond
         let along = [a.clone() for a in t.clips if a.timeline_in.value >= from]
         along.sort_by(|a, b| b.timeline_in.value.cmp(a.timeline_in.value))
         for a in along {
-            let to = a.timeline_in.value.saturating_add(by)
-            last = std.num.max(last, to.saturating_add(a.duration.value))
-            commands.push(.UpdateAudioClip { composition_id: comp_id.clone(), track_id: t.id.clone(), clip_id: a.id.clone(), timeline_in: .Some(zonda.time.Ticks.new(to)) })
+            let to = later(a.timeline_in, by)?
+            let end = later(to, a.duration)?
+            if end > last { last = end }
+            commands.push(.UpdateAudioClip { composition_id: comp_id.clone(), track_id: t.id.clone(), clip_id: a.id.clone(), timeline_in: .Some(to) })
         }
     }
-    (commands, zonda.time.Ticks.new(last))
+    (commands, last)
 }
+
+priv fn later(at: zonda.time.Ticks, by: zonda.time.Ticks) -> zonda.time.Ticks fails { CantPlace } { try { at.checked_add(by)? } catch { err => fail CantPlace.Refused { reason: err.message() } } }
 
 /// Whether `sound` runs with this clip: from the same file, at the same speed and in time with it.
 priv fn is_sound_of(sound: zonda.doc.AudioClip, clip: zonda.doc.Clip) -> bool {
-    sound.media_id == clip.media_id && sound.playback_rate == clip.playback_rate && sound.timeline_in.value - sound.source_in.value == clip.timeline_in.value - clip.source_in.value
+    if sound.media_id != clip.media_id || sound.playback_rate != clip.playback_rate { return false }
+    // What lies between their starts in the film, at this speed, is what lies between them in the file.
+    let film = sound.timeline_in.value - clip.timeline_in.value
+    let file = sound.source_in.value - clip.source_in.value
+    let a = std.u64.mul_wide(film.unsigned_abs(), clip.playback_rate.num().unsigned_abs())
+    let b = std.u64.mul_wide(file.unsigned_abs(), clip.playback_rate.den().unsigned_abs())
+    (film < 0) == (file < 0) && a.hi == b.hi && a.lo == b.lo
 }
 
 priv fn leaves_free(taken: Result<zonda.time.TimeRange, zonda.doc.DocError>, range: zonda.time.TimeRange) -> bool { taken is .Ok(t) && !t.intersects(range) }

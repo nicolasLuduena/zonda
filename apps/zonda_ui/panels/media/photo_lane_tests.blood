@@ -139,6 +139,74 @@ test "where a photo lands: at the nearer end of a clip, at an end close by, and 
     }
 }
 
+test "the sound of a clip is known at any speed, wherever it starts" {
+    let .Some(comp) = zonda.doc.Project.from_json_str(reel_with(|mut _t| {})?)?.compositions.lookup("comp-reel") else { assert false; return }
+    let .Timed { timeline } = comp.body else { assert false; return }
+    // The clip begins ten seconds into the film and six into its file. The sound begins that many tenths later in both.
+    for (num, den, film, file, runs_along) in [
+        (1i64, 1i64, 5i64, 5i64, true), (1, 1, 5, 10, false)
+        (2, 1, 0, 0, true), (2, 1, 5, 10, true), (2, 1, -5, -10, true), (2, 1, 5, 5, false), (2, 1, 5, -10, false), (2, 1, 0, 5, false)
+        (3, 2, 10, 15, true), (3, 2, -10, -15, true), (3, 2, 10, 10, false), (1, 2, 10, 5, true), (1, 2, 5, 10, false)
+    ] {
+        let rate = zonda.time.Rational.new(num, den)?
+        let clip = zonda.doc.Clip { timeline_in: tenths(100), source_in: tenths(60), playback_rate: rate, ..timeline.tracks[0].clips[0].clone() }
+        let sound = zonda.doc.AudioClip { id: "a", name: "Sound", media_id: clip.media_id.clone(), timeline_in: tenths(100 + film), duration: tenths(10), source_in: tenths(60 + file), playback_rate: rate, gain: 1.0f32 }
+        assert is_sound_of(sound, clip) == runs_along
+        assert !is_sound_of(zonda.doc.AudioClip { media_id: "m-song", ..sound.clone() }, clip)
+    }
+}
+
+test "of a video at twice its speed the sound that starts later goes along, and one that isn't in time stays" {
+    for (file, goes) in [(10i64, true), (5, false)] {
+        let project = zonda.doc.Project.from_json_str(reel_with(|mut t| {
+            t.tracks[0].clips = [zonda.doc.Clip { duration: tenths(10), playback_rate: zonda.time.Rational.new(2, 1) ?? t.tracks[0].clips[0].playback_rate, ..t.tracks[0].clips[0].clone() }]
+        })?)?
+        let sounds = project.audio_tracks_for("comp-reel")
+        sounds[0].clips = [zonda.doc.AudioClip { timeline_in: tenths(5), duration: tenths(5), source_in: tenths(file), ..sounds[0].clips[0].clone() }]
+        project.audio_tracks.insert("comp-reel", move sounds)
+        let s = media_window("b-reel", "[]", project.to_json_pretty()?)?
+        let at = put(placed(s, "m-badge", Known {}, Spot { time: .Some(zonda.time.ZERO), lane: .Some(.Track("track-v1")) })?)
+        let to: Option<i64> = if goes { .Some(tenths(35).value) } else { .None }
+        assert at.lookup("clip-v1") == .Some(tenths(30).value) && at.lookup("a-clip-v1") == to
+    }
+}
+
+test "a video track that only a preview has takes no photo, and nobody is told of it in English" {
+    let s = media_window("b-reel", "[]", reel_with(|mut _t| {})?)?
+    let .Some(shown) = s.app.desk.mirror.clone() else { assert false; return }
+    shown.project = zonda.doc.Project.from_json_str(reel_with(|mut t| t.tracks[0].id = "only-seen")?)?
+    s.app.desk.preview = zonda_ui.Preview { label: "shown", mirror: .Some(move shown) }
+    // The window learns where its lanes are from the frame before.
+    s.scene.invalidate()
+    s.pass(0.05)
+    zonda_ui.look(mut s)
+    let rail = s.get("timeline-lane-video-rail")?.rect
+    let (x, y) = ((rail[0] + rail[2] * 0.6).to_f32(), (rail[1] + rail[3] / 2.0).to_f32())
+    let .Some((_, seen)) = video_lane(s.app.desk, "comp-reel", x, y) else { assert false; return }
+    assert seen == .Track("only-seen")
+    let .Some(spot) = spot_at(s.app.desk, "m-badge", x, y) else { assert false; return }
+    assert spot.lane == .Some(.Empty)
+    // Nor is there anything to say when the track went away after that.
+    for lane in [VideoLane.Empty, VideoLane.Track("only-seen")] {
+        let commands = placed(s, "m-badge", Known {}, Spot { time: spot.time, lane: .Some(lane.clone()) })?
+        assert put(commands).is_empty()
+        let .AddTrack { track, .. } = commands[commands.len() - 1] else { assert false; return }
+        assert track.kind == .Video && track.id != "only-seen"
+    }
+}
+
+test "clips that would go on past the end of time are refused, not put on top of each other" {
+    let s = media_window("b-reel", "[]", reel_with(|mut _t| {})?)?
+    let .Some(m) = s.app.desk.mirror else { assert false; return }
+    let .Some(comp) = m.project.compositions.lookup("comp-reel") else { assert false; return }
+    let .Timed { timeline } = comp.body else { assert false; return }
+    let track = timeline.tracks[0].clone()
+    let far = zonda.time.Ticks.new(std.i64.MAX - SECOND)
+    track.clips[1] = zonda.doc.Clip { timeline_in: far, ..track.clips[1].clone() }
+    let range = zonda.time.TimeRange.from_start_duration(zonda.time.ZERO, tenths(30))?
+    assert (try making_room("comp-reel", track, [], range)) is .Err(.Refused { .. })
+}
+
 test "a photo of the video track whose file is gone is told, and is looked for by pressing it" {
     let json = reel_with(|mut t| { t.tracks[0].clips[1] = zonda.doc.Clip { media_id: "m-badge", source_in: zonda.time.ZERO, ..t.tracks[0].clips[1].clone() } })?
     let gone = "[{\"media_id\":\"m-badge\",\"kind\":\"image\",\"storage\":\"copied_asset\",\"last_known_sha256\":\"${"b".repeat(64)}\",\"expected_path\":\"$DIR/assets/badge.png\",\"last_known_size_bytes\":512,\"reason\":\"not_found\"}]"
