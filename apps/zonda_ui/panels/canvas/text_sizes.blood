@@ -99,28 +99,37 @@ priv fn size_of(text: ResolvedTextLayer, mut words: Map<str, f32>, face: u8, sh:
     })
 }
 
-/// The texts of `page`, which is the preview's or the project's own. `moved`: a layer that is being dragged.
-fn State.texts_on(s: State, mut v: ui.View<Msg>, desk: zonda_ui.Desk, project: zonda.doc.Project, composition_id: str, page: zonda.doc.Page, of_preview: bool, moved: Option<(str, zonda.doc.Transform2D)>, daemon: Option<[LayerTextOverflow]>) -> Map<str, EvaluatedTextMeasurement> {
+/// Whether `layer_id` is drawn as the project doesn't have it yet: it is being pulled, or its change isn't answered.
+priv fn State.is_ahead(s: State, layer_id: str) -> bool {
+    if s.manipulation.active_drag is .Some(drag) && drag.moved && drag.layer_id == layer_id { return true }
+    s.pending_layer_preview is .Some(p) && p.layer_id == layer_id
+}
+
+/// The texts of `page`, which is the preview's or the project's own. `moved`: a layer that is being dragged, or was.
+/// `picked`: the text whose box is known exactly, as the daemon measures it.
+fn State.texts_on(s: State, mut v: ui.View<Msg>, desk: zonda_ui.Desk, project: zonda.doc.Project, composition_id: str, page: zonda.doc.Page, of_preview: bool, moved: Option<(str, zonda.doc.Transform2D)>, picked: Option<TextBox>, daemon: Option<[LayerTextOverflow]>) -> Map<str, EvaluatedTextMeasurement> {
     let for_ = measured_for(desk, composition_id, page.id, of_preview)
-    let texts: Option<Map<str, EvaluatedTextMeasurement>> = if of_preview {
+    let known: Option<Map<str, EvaluatedTextMeasurement>> = if of_preview {
         if s.sizes.shown is .Some(m) && m.for_ == for_ { .Some(m.texts.clone()) } else { .None }
     } else if s.sizes.own is .Some(m) && m.for_ == for_ { .Some(m.texts.clone()) } else { .None }
-    let all = if move texts is .Some(known) {
-        if daemon is .Some(_) {
-            for layer in page.layers {
-                if known.get_cloned(layer.id) is .Some(one) { known.insert(layer.id.clone(), EvaluatedTextMeasurement { overflow: lookup_daemon_overflow(daemon, layer.id), ..one }) }
-            }
+    let is_known = known is .Some(_)
+    let all = move known ?? Map.new()
+    // Looked up once, by the first text that has to be measured here.
+    let bindings: Option<Map<str, Vec<zonda.doc.LayerVariableBinding>>> = .None
+    for layer in page.layers {
+        if !(layer.content is .Text { .. }) { continue }
+        let to: Option<zonda.doc.Transform2D> = if moved is .Some((id, at)) && id == layer.id { .Some(at) } else { .None }
+        // The daemon's picture is still of the place and the width from before.
+        let said: Option<[LayerTextOverflow]> = if to is .Some(_) && s.is_ahead(layer.id) { .None } else { daemon }
+        let one: Option<EvaluatedTextMeasurement> = if picked is .Some(k) && k.layer_id == layer.id { evaluate_sized(k.text, k.size, page, layer.id, to ?? layer.transform, said) }
+        else if is_known && to is .None {
+            if said is .None { continue }
+            if all.get_cloned(layer.id) is .Some(was) { .Some(EvaluatedTextMeasurement { overflow: lookup_daemon_overflow(said, layer.id), ..was }) } else { .None }
+        } else {
+            if bindings is .None { bindings = .Some(bindings_by_layer(project, .Some(composition_id.clone()), page.id)) }
+            if bindings is .Some(b) { evaluate_in_view(mut v, project, b, page, layer, to ?? layer.transform, said) } else { .None }
         }
-        move known
-    } else { measure_page_text_layers_in_view(mut v, project, .Some(composition_id.clone()), page, moved, daemon) }
-    if moved is .Some((id, to)) {
-        // The daemon's picture is still of the place and the width from before a change that it hasn't answered.
-        let said: Option<[LayerTextOverflow]> = if s.pending_layer_preview is .Some(p) && p.layer_id == id { .None } else { daemon }
-        let _ = all.remove(id)
-        for layer in page.layers {
-            if layer.id != id { continue }
-            if evaluate_in_view(mut v, project, bindings_by_layer(project, .Some(composition_id.clone()), page.id), page, layer, to, said) is .Some(one) { all.insert(id.clone(), one) }
-        }
+        if one is .Some(m) { all.insert(layer.id.clone(), m) } else { let _ = all.remove(layer.id) }
     }
     all
 }
