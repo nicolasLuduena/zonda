@@ -204,21 +204,34 @@ priv fn rename(id: str, name: str, project: zonda.doc.Project, desk: zonda_ui.De
     zonda_ui.Choice.of_all("brand-edit", label, label, [.SetVariable { variable_id, value: v.value.clone(), ext: .Some(move ext) }])
 }
 
-/// How many things follow each variable.
-pub fn uses_of(project: zonda.doc.Project) -> Map<str, u64> {
-    let uses: Map<str, u64> = Map.new()
-    for b in project.variable_bindings { uses.insert(b.variable_id.raw.clone(), (uses.get(b.variable_id.raw) ?? 0u64) + 1) }
+/// How many things follow a variable, and how many commands `as_they_look` needs for them at most.
+@derive(Copy, Eq, Show)
+pub struct Uses { pub places: u64 = 0, pub commands: u64 = 0 }
+
+pub fn uses_of(project: zonda.doc.Project) -> Map<str, Uses> {
+    let uses: Map<str, Uses> = Map.new()
+    let locked: Set<str> = Set.new()
     for composition_id in zonda.doc.sorted_keys(project.compositions) {
         for one in project.timed_shapes_for(composition_id) {
-            if one.fill_variable is .Some(f) { uses.insert(f.clone(), (uses.get(f) ?? 0u64) + 1) }
-            if one.stroke_variable is .Some(f) { uses.insert(f.clone(), (uses.get(f) ?? 0u64) + 1) }
+            if one.fill_variable is .Some(f) { count(mut uses, f, one.locked) }
+            if one.stroke_variable is .Some(f) { count(mut uses, f, one.locked) }
         }
+        let .Some(comp) = project.compositions.get_view(composition_id) else { continue }
+        let .Static { pages } = comp.body else { continue }
+        for page in pages { for layer in page.layers { if layer.locked { let _ = locked.insert("$composition_id\n${page.id}\n${layer.id}") } } }
     }
+    for b in project.variable_bindings { count(mut uses, b.variable_id.raw, !locked.is_empty() && locked.contains("${b.composition_id}\n${b.page_id}\n${b.layer_id}")) }
     uses
 }
 
-/// Gives everything that follows a variable the value for its own, so that it looks the same without it. A
-/// locked layer takes no change, and goes back to what it had before.
+/// What is locked is unlocked for it, and locked again.
+priv fn count(mut uses: Map<str, Uses>, id: str, locked: bool) {
+    let so_far = uses.get(id) ?? Uses {}
+    uses.insert(id.clone(), Uses { places: so_far.places + 1, commands: so_far.commands + (if locked { 3u64 } else { 1 }) })
+}
+
+/// Gives everything that follows a variable the value for its own, so that it looks the same without it.
+/// What is locked keeps its look too, and is locked again after it.
 priv fn as_they_look(id: str, project: zonda.doc.Project) -> Vec<zonda.proto.Command> {
     let commands: Vec<zonda.proto.Command> = []
     let .Some(v) = project.variables.get_view(id) else { return commands }
@@ -226,7 +239,7 @@ priv fn as_they_look(id: str, project: zonda.doc.Project) -> Vec<zonda.proto.Com
         if b.variable_id.raw != id { continue }
         let at = zonda_ui.panels.inspector.LayerRef { composition_id: b.composition_id.clone(), page_id: b.page_id.clone(), layer_id: b.layer_id.clone() }
         let .Some(layer) = zonda_ui.panels.inspector.find_static_layer(project, at) else { continue }
-        if layer.locked { continue }
+        let change: Option<zonda.proto.Command> = .None
         match layer.content {
             .Text { text, language, style } => {
                 let next = style.clone()
@@ -235,24 +248,30 @@ priv fn as_they_look(id: str, project: zonda.doc.Project) -> Vec<zonda.proto.Com
                     (.TextFontFamily, .Font(f)) => next.font_family = f.clone()
                     _ => continue
                 }
-                if next != style { commands.push(.UpdateLayer { composition_id: at.composition_id.clone(), page_id: at.page_id.clone(), layer_id: at.layer_id.clone(), content: .Some(.Text { text: text.clone(), language: language.clone(), style: next }) }) }
+                if next != style { change = .Some(.UpdateLayer { composition_id: at.composition_id.clone(), page_id: at.page_id.clone(), layer_id: at.layer_id.clone(), content: .Some(.Text { text: text.clone(), language: language.clone(), style: next }) }) }
             }
             .Shape(shape) => {
                 let .Color(c) = v.value else { continue }
                 let fill: Option<zonda.doc.ShapeFill> = if b.property == .ShapeFillColor && shape.fill != .Solid(c) { .Some(.Solid(c)) } else { .None }
                 let stroke: Option<zonda.proto.ShapeStrokeUpdate> = if b.property == .ShapeStrokeColor && shape.stroke is .Some(st) && st.color != c { .Some(.Set { stroke: zonda.doc.ShapeStroke { color: c, width: st.width } }) } else { .None }
-                if fill is .Some(_) || stroke is .Some(_) { commands.push(.UpdateShapeLayer { composition_id: at.composition_id.clone(), page_id: at.page_id.clone(), layer_id: at.layer_id.clone(), fill, stroke }) }
+                if fill is .Some(_) || stroke is .Some(_) { change = .Some(.UpdateShapeLayer { composition_id: at.composition_id.clone(), page_id: at.page_id.clone(), layer_id: at.layer_id.clone(), fill, stroke }) }
             }
             .Image { .. } => {}
         }
+        let .Some(change) = change else { continue }
+        if layer.locked { commands.push(.SetLayerLock { composition_id: at.composition_id.clone(), page_id: at.page_id.clone(), layer_id: at.layer_id.clone(), locked: false }) }
+        commands.push(change)
+        if layer.locked { commands.push(.SetLayerLock { composition_id: at.composition_id, page_id: at.page_id, layer_id: at.layer_id, locked: true }) }
     }
     let .Color(c) = v.value else { return commands }
     for composition_id in zonda.doc.sorted_keys(project.compositions) {
         for one in project.timed_shapes_for(composition_id) {
-            if one.locked { continue }
             let fill: Option<zonda.doc.ShapeFill> = if one.fill_variable is .Some(f) && f == id && one.shape.fill != .Solid(c) { .Some(.Solid(c)) } else { .None }
             let stroke: Option<zonda.proto.ShapeStrokeUpdate> = if one.stroke_variable is .Some(f) && f == id && one.shape.stroke is .Some(st) && st.color != c { .Some(.Set { stroke: zonda.doc.ShapeStroke { color: c, width: st.width } }) } else { .None }
-            if fill is .Some(_) || stroke is .Some(_) { commands.push(.UpdateTimedShape { composition_id: composition_id.clone(), shape_id: one.id.clone(), fill, stroke }) }
+            if fill is .None && stroke is .None { continue }
+            if one.locked { commands.push(.SetTimedShapeLock { composition_id: composition_id.clone(), shape_id: one.id.clone(), locked: false }) }
+            commands.push(.UpdateTimedShape { composition_id: composition_id.clone(), shape_id: one.id.clone(), fill, stroke })
+            if one.locked { commands.push(.SetTimedShapeLock { composition_id: composition_id.clone(), shape_id: one.id.clone(), locked: true }) }
         }
     }
     commands
