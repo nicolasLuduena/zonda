@@ -23,14 +23,14 @@ enum LiveOrder {
     Look { project: str },
 }
 
-/// A folder that is listened to, and which one it was.
+/// A folder that is listened to, and which one it was. One that may be read from now on is listened to anew.
 @derive(Eq)
-struct Root { path: str, dev: u64, inode: u64 }
+struct Root { path: str, dev: u64, inode: u64, mode: u16 }
 
 fn Root.at(path: str) -> Option<Root> needs { std.sys.Fs } {
     let there = try std.sys.Fs.stat(path)
     let .Ok(stat) = there else { return .None }
-    if stat.kind is .Dir { .Some(Root { path: path.clone(), dev: stat.dev, inode: stat.inode }) } else { .None }
+    if stat.kind is .Dir { .Some(Root { path: path.clone(), dev: stat.dev, inode: stat.inode, mode: stat.mode }) } else { .None }
 }
 
 /// Listens to a set of folders. Symlinks are not followed, neither to a folder nor inside one.
@@ -60,21 +60,39 @@ fn Ears.aim(mut e: Ears, wanted: Vec<str>, now: u64) -> bool needs { std.sys.Fs 
     true
 }
 
-/// Whether the system lets us listen to all of `roots`.
+/// Listens to all of `roots`. Answers `false` when the system has no room for that. A folder that we may not
+/// read has nothing to say to us, neither one of `roots` nor one inside them, so it is no reason to complain.
 fn Ears.open(mut e: Ears) -> bool needs { std.sys.Fs } {
     e.shut()
     if e.roots.is_empty() { return true }
-    let rules: Vec<str> = if e.flat { ["/*/"] } else { [] }
-    let opened = try watch.Watch.open(watch.Config { ignore: rules, coalesce_ms: HEAR_SOON_MS, gitignore: false })
-    let .Ok(ear) = move opened else { return false }
+    let .Some(ear) = new_ear(e.flat) else { return false }
     let all = true
+    let readable: Vec<str> = []
     for root in e.roots {
-        // One that can't be read has nothing to say to us either.
-        if ear.attach(root.path) is .None && (try std.sys.Fs.list(root.path)) is .Ok(_) { all = false }
+        if (try std.sys.Fs.list(root.path)) is .Err(_) { continue }
+        readable.push(root.path.clone())
+        if ear.attach(root.path) is .None { all = false }
     }
     if ear.watch_errors() > 0 { all = false }
     e.wear(.Some(move ear))
-    all
+    all || has_room(readable)
+}
+
+fn new_ear(flat: bool) -> Option<watch.Watch> needs { std.sys.Fs } {
+    let rules: Vec<str> = if flat { ["/*/"] } else { [] }
+    (try watch.Watch.open(watch.Config { ignore: rules, coalesce_ms: HEAR_SOON_MS, gitignore: false })).ok()
+}
+
+/// Whether the system would let us listen to one more folder. `watch` counts its failures but not their
+/// reasons, and a folder that we may not read is one too. A new ear always needs a new place, also for a
+/// folder that another one listens to. So it gets one unless the limit is what stood in the way.
+fn has_room(folders: Vec<str>) -> bool needs { std.sys.Fs } {
+    if folders.is_empty() { return true }
+    let .Some(ear) = new_ear(true) else { return false }
+    let got = false
+    for folder in folders { if ear.attach(folder) is .Some(_) { got = true; break } }
+    watch.Watch.close(move ear)
+    got
 }
 
 /// Waits at most `wait_ms` for news.

@@ -7,8 +7,9 @@ namespace zondad
 struct LiveFile {
     media: zonda.doc.SmartMedia,
     path: str,
-    /// Its state on disk when it was looked at last, and since when it has been in that state.
-    stamp: Option<zonda.picture.FileStamp>,
+    /// Its state on disk when it was looked at last, and since when it has been in that state. Of a symlink it
+    /// is the state of the symlink.
+    stamp: Option<std.sys.Stat>,
     since: u64,
     judged: Option<Judged>,
     missing: Option<zonda.doc.MissingMediaReason>,
@@ -16,7 +17,7 @@ struct LiveFile {
 
 /// The last time that a file and its record were compared: the state of the file, the checksum that the record
 /// had, and the one that it was to get.
-struct Judged { stamp: Option<zonda.picture.FileStamp>, had: str, gets: str }
+struct Judged { stamp: Option<std.sys.Stat>, had: str, gets: str }
 
 struct LiveProject { dir: str, files: Vec<LiveFile> = [], told_deaf: bool = false }
 
@@ -85,18 +86,32 @@ fn take_orders(orders: std.sync.Channel<LiveOrder>, idle: bool) -> Option<Vec<Li
     }
 }
 
-/// The folders that the files lie in. A file that belongs to the project doesn't lead out of it.
+/// The folders that the files lie in, except those that a symlink leads to: in the project's `assets` none
+/// may be on the way, and elsewhere the folder itself may not be one.
 fn media_folders(projects: Vec<LiveProject>) -> Vec<str> needs { std.sys.Fs } {
     let folders: Vec<str> = []
     for p in projects {
         for f in p.files {
-            let real = std.sys.Fs.resolve(std.path.parent(f.path) ?? continue) ?? continue
-            if !(f.media.storage is .PathReference) && !lies_in(real, p.dir) { continue }
-            if !folders.contains(real) { folders.push(real) }
+            let folder = std.path.parent(f.path) ?? continue
+            if folders.contains(folder) { continue }
+            let there = if f.media.storage is .PathReference { Root.at(folder) is .Some(_) } else { is_plain_path(p.dir, f.media.asset_path) }
+            if there { folders.push(move folder) }
         }
     }
     folders.sort()
     folders
+}
+
+/// Whether each folder on the way from `dir` to `asset_path` is a real one.
+fn is_plain_path(dir: str, asset_path: str) -> bool needs { std.sys.Fs } {
+    if (try zonda.doc.validate_relative_asset_path(asset_path)) is .Err(_) { return false }
+    let parts = asset_path.split("/")
+    let at = dir.clone()
+    for i in 0..parts.len() - 1 {
+        at = std.path.join(at, parts[i])
+        if Root.at(at) is .None { return false }
+    }
+    true
 }
 
 fn lies_in(path: str, folder: str) -> bool { path == folder || path.starts_with("${folder}/") }
@@ -125,7 +140,7 @@ fn LiveProject.reread(mut p: LiveProject, now: u64) needs { std.sys.Fs } {
             files.push(move known)
             continue
         }
-        let stamp = zonda.picture.FileStamp.read(path)
+        let stamp = (try std.sys.Fs.stat(path)).ok()
         let missing = why_missing(p.dir, media)
         // Whoever added it has just read it.
         let same = match stamp { .Some(s) => s.len == media.size_bytes, .None => true }
@@ -165,7 +180,7 @@ fn base_name(path: str) -> str {
 }
 
 fn LiveFile.restat(mut f: LiveFile, now: u64) needs { std.sys.Fs } {
-    let stamp = zonda.picture.FileStamp.read(f.path)
+    let stamp = (try std.sys.Fs.stat(f.path)).ok()
     if stamp == f.stamp { return }
     f.stamp = stamp
     f.since = now
@@ -215,9 +230,13 @@ fn Desk.take_files(mut d: Desk, found: FilesFound) -> Option<Change> needs { std
     let revision = s.store.revision()
     if kept is .Ok(_) && (made is .Ok(_) || s.seen == before) { d.session = .Some(move s) }
     let diff = match move made { .Ok(diff) => move diff, .Err(e) => fail EditError.Engine(move e) }
-    if diff is .Some(d2) { let (_, change) = Change.of(d.project, d2)?; return .Some(change) }
-    if found.moved.is_empty() { return .None }
     let event = std.json.encode(MediaFilesChanged { r#type: "media_files_changed", project_dir: d.project.clone(), media_ids: found.moved.clone() })
+    if diff is .Some(d2) {
+        let (_, change) = Change.of(d.project, d2)?
+        if !found.moved.is_empty() { change.broadcast.push(move event) }
+        return .Some(change)
+    }
+    if found.moved.is_empty() { return .None }
     .Some(Change { project: d.project.clone(), base: revision, revision, event })
 }
 

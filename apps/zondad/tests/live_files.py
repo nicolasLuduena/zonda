@@ -6,7 +6,7 @@
 Once as usual, and once with a system that lets it listen to no folder (`unshare`, so nobody else's
 limit changes). Then it must say so, still see changed media, and reload plugins when it is asked to.
 """
-import json, os, pathlib, struct, subprocess, sys, tempfile, time, zlib
+import hashlib, json, os, pathlib, struct, subprocess, sys, tempfile, time, zlib
 
 sys.dont_write_bytecode = True
 from live_jobs import Daemon, Listener, check, wait_for
@@ -43,6 +43,23 @@ def usual(d, listener, project, picture, root):
     wait_for("the picture to be back", 5, lambda: b"media_files_changed" in listener.heard[at:])
     check(settled() and listener.heard.count(b'"type":"diff"') == 2, "it may go and come back without an edit", listener.heard)
 
+    fonts = pathlib.Path(__file__).resolve().parents[3] / "tests" / "fixtures" / "fonts"
+    (root / "words.ttf").write_bytes((fonts / "zonda-fixture-block.ttf").read_bytes())
+    d.post("/v1/projects/media/import", {"project_dir": str(project), "source_path": str(root / "words.ttf")})
+    font = lambda: next(m for m in json.loads((project / "zonda.json").read_text())["media"].values() if m["kind"] == "font")
+    settled()
+    new = (fonts / "zonda-fixture-slow.ttf").read_bytes()
+    at = len(listener.heard)
+    (project / font()["asset_path"]).write_bytes(new)
+    wait_for("the new font", 5, lambda: font()["sha256"] == hashlib.sha256(new).hexdigest())
+    settled()
+    check(listener.heard[at:].count(b'"type":"diff"') == 1, "a font that is replaced is one change", listener.heard[at:])
+
+    # What we may not read is no reason to speak of a limit.
+    locked = project / "plugins" / "locked"
+    locked.mkdir(parents=True)
+    locked.chmod(0)
+    time.sleep(2)
     for folder in (project / "plugins" / "skills", root / "config" / "skills"):
         at = len(listener.heard)
         folder.mkdir(parents=True, exist_ok=True)
@@ -52,6 +69,7 @@ def usual(d, listener, project, picture, root):
         check(listener.heard[at:].count(b"plugins_changed") == 1, f"a skill in {folder.parent.name} is told of once", listener.heard[at:])
     check(b"file_watch_limited" not in listener.heard, "nothing is said about a limit")
     process_idle(d)
+    locked.chmod(0o700)
 
 
 def process_idle(d):

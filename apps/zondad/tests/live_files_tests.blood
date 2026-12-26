@@ -147,6 +147,21 @@ test "what a symlink leads to is neither listened to nor taken in" {
         assert p.files.len() == 2 && p.files.all(|f| f.missing == .Some(.UnsafePath))
         // Only the folder of the file that the person chose there.
         assert media_folders([p]) == [outside.clone()]
+        // Not a folder that is a symlink itself, wherever it leads.
+        std.sys.Fs.make_dir_all(std.path.join(dir, "other"))?
+        std.sys.Fs.symlink(std.path.join(dir, "other"), std.path.join(dir, "assets/sub"))?
+        std.sys.Fs.symlink(outside, std.path.join(root, "way"))?
+        std.sys.Fs.make_dir_all(std.path.join(dir, "assets/own"))?
+        save_with(dir, [dot_record("in", "assets/sub/a.png", red, 8), dot_record("out", "${root}/way/real.png", red, 8), dot_record("own", "assets/own/a.png", red, 8)])?
+        let linked = LiveProject.of(dir, 0)
+        assert linked.files.len() == 3 && media_folders([linked]) == [std.path.join(dir, "assets/own")]
+        // Of a symlink only the symlink itself is looked at.
+        let behind = LiveFile { media: dot_record("out", "${outside}/b.png", red, 8), path: std.path.join(outside, "b.png"), stamp: .None, since: 0, judged: .None, missing: .None }
+        behind.restat(1)
+        assert behind.stamp is .Some(s) && s.kind is .Symlink
+        std.sys.Fs.write(std.path.join(outside, "real.png"), dot(60, 8)?)?
+        behind.restat(2)
+        assert behind.since == 1
         // The plugins of this project lead out of it, and it has no other ones.
         assert plugin_folders(std.path.join(root, "config"), .Some(dir)) == []
 
@@ -247,8 +262,10 @@ test "a project takes in what its files hold now, as a change without a step to 
         let desk = Desk { project: dir.clone(), session: .None }
 
         let now = dot_record("a", "assets/a.png", dark, 4)
-        let .Some(change) = desk.take_files(FilesFound { records: [now.clone()], moved: ["a"] })? else { assert false; return }
+        let .Some(change) = desk.take_files(FilesFound { records: [now.clone()], moved: ["b"] })? else { assert false; return }
         assert change.project == dir && change.base == 0 && change.revision == 1 && change.event.starts_with("{\"type\":\"diff\"") && touches_media(change.event)
+        // One file has other content and another one went away at the same time: both are told.
+        assert !change.everywhere && change.broadcast == ["{\"type\":\"media_files_changed\",\"project_dir\":${quoted(dir)},\"media_ids\":[\"b\"]}"]
         assert zonda.doc.load_project_dir(dir)?.media.lookup("a") == .Some(now.clone())
         let .Some(s) = desk.session else { assert false; return }
         assert !s.store.can_undo()
@@ -259,5 +276,45 @@ test "a project takes in what its files hold now, as a change without a step to 
         assert !touches_media(moved.event)
         assert desk.take_files(FilesFound {})? is .None
         let Desk { session: _, .. } = move desk
+    }
+}
+
+priv fn chmod(mode: str, path: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let change = std.sys.command("chmod")
+    change.args = [mode.clone(), path.clone()]
+    let _ = std.sys.Process.run_status(change)?
+}
+
+test "a folder that we may not read is no sign of a limit, and is listened to once we may" {
+    provide { Machine, std.os.Libc } {
+        let td = std.test.TempDir.with_prefix("zondad_live_locked_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let (open, locked) = (std.path.join(root, "open"), std.path.join(root, "locked"))
+        let inner = std.path.join(open, "inner")
+        for folder in [locked.clone(), inner.clone(), std.path.join(open, "fine")] { std.sys.Fs.make_dir_all(folder)? }
+        chmod("000", locked)?
+        chmod("000", inner)?
+        defer { let _ = try chmod("700", locked); let _ = try chmod("700", inner) }
+        if (try std.sys.Fs.list(locked)) is .Ok(_) { return } // root may read everything
+        for flat in [true, false] {
+            let ears = Ears { flat }
+            defer { Ears.close(move ears) }
+            let wanted: Vec<str> = [open.clone(), locked.clone()]
+            assert ears.aim(wanted, 0) && !ears.deaf
+            // Nothing starts over later either.
+            assert !ears.aim(wanted, RETRY_MS * 2)
+            std.sys.write_text(std.path.join(open, "a-$flat"), "a")?
+            assert ears.hear(2_000).paths.contains(std.path.join(open, "a-$flat"))
+            chmod("700", locked)?
+            assert ears.aim(wanted, RETRY_MS * 2) && !ears.deaf
+            std.sys.write_text(std.path.join(locked, "b-$flat"), "b")?
+            assert ears.hear(2_000).paths.contains(std.path.join(locked, "b-$flat"))
+            chmod("000", locked)?
+        }
+        // Alone it is no sign either.
+        let alone = Ears { flat: false }
+        defer { Ears.close(move alone) }
+        assert alone.aim([locked.clone()], 0) && !alone.deaf
     }
 }
