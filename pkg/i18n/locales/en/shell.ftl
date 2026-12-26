@@ -317,22 +317,8 @@ canvas-tx-scale-layer = Scale layer
 canvas-selection-readout = Layer { $name } · X { $x } · Y { $y } · Scale { $scaleX }% × { $scaleY }%
 
 # Left Sidebar Deliverables management (U3a)
-deliverables-create-name-placeholder = New deliverable name…
-deliverables-create-static = + Static
-deliverables-create-static-tooltip = New static Deliverable: an image or a set of pages
-deliverables-create-timed = + Timed
-deliverables-create-timed-tooltip = New timed Deliverable: a video with a timeline
 deliverables-rename-button = Rename
-deliverables-rename-tooltip = Rename deliverable { $name }
 deliverables-rename-placeholder = New name…
-deliverables-rename-confirm = Save
-deliverables-rename-cancel = Cancel
-deliverables-empty-hint = No deliverables yet. Create a static or timed deliverable above.
-deliverables-default-page-name = Page 1
-deliverables-default-static-name = Static Deliverable { $index }
-deliverables-default-timed-name = Timed Deliverable { $index }
-deliverables-tx-create-static = Create static deliverable
-deliverables-tx-create-timed = Create timed deliverable
 deliverables-tx-rename = Rename deliverable
 deliverables-active-indicator = { $name } · { $kind }
 deliverables-active-none = No active deliverable
@@ -403,7 +389,7 @@ layers-kind-image = Image
 layers-kind-text = Text
 layers-kind-image-label = Image layer
 layers-kind-text-label = Text layer
-layers-empty-no-composition = No composition yet.
+layers-empty-no-composition = What your output is made of shows up here.
 layers-empty-page = No layers on this page yet.
 layers-empty-timed = No tracks in this timed composition yet.
 layers-timed-readonly-hint = Edit clips in the Timeline.
@@ -424,9 +410,9 @@ layers-lock-lock-tooltip = Lock layer { $name }
 layers-lock-unlock-tooltip = Unlock layer { $name }
 layers-locked-badge = Locked
 layers-move-up-label = Move layer up
-layers-move-up-tooltip = Move { $name } forward in stacking order
+layers-move-up-tooltip = Move { $name } to the front by one, Alt+Up
 layers-move-down-label = Move layer down
-layers-move-down-tooltip = Move { $name } backward in stacking order
+layers-move-down-tooltip = Move { $name } to the back by one, Alt+Down
 layers-tx-toggle-visibility = Toggle layer visibility
 layers-tx-toggle-lock = Toggle layer lock
 layers-tx-reorder = Reorder layer
@@ -999,6 +985,86 @@ palette-clip-remove = Remove and close the gap
 cmd-look-light = Switch to the light look
 cmd-look-dark = Switch to the dark look
 
+# R3: the left pane, Project and Media.
+outputs-new = New
+outputs-new-tooltip = Make something new
+outputs-empty = What do you want to make? It will be listed here.
+outputs-new-carousel = Carousel
+outputs-new-poster = Poster
+outputs-new-reel = Reel
+outputs-new-wide = Wide video
+outputs-about-carousel = Pages people swipe
+outputs-about-poster = One still image
+outputs-about-reel = Vertical video
+outputs-about-wide = For YouTube and web
+outputs-tx-new-carousel = New carousel
+outputs-tx-new-poster = New poster
+outputs-tx-new-reel = New reel
+outputs-tx-new-wide = New wide video
+outputs-page-word = Page
+outputs-kind-carousel = Carousel
+outputs-kind-poster = Poster
+outputs-kind-reel = Reel
+outputs-kind-video = Video
+outputs-long-carousel = { $count ->
+    [one] Carousel, 1 page
+   *[other] Carousel, { $count } pages
+}
+outputs-long-reel = { $count ->
+    [one] Reel, 1 second
+   *[other] Reel, { $count } seconds
+}
+outputs-long-video = { $count ->
+    [one] Video, 1 second
+   *[other] Video, { $count } seconds
+}
+outputs-more = What to do with { $name }
+outputs-more-tooltip = Rename, duplicate or delete
+outputs-rename-help = Enter keeps the new name, Escape the old one
+outputs-duplicate = Duplicate
+outputs-delete = Delete
+outputs-copy-name = { $name } copy
+outputs-tx-duplicate = Duplicate { $name }
+outputs-tx-delete = Delete { $name }
+layers-caption-words = { $count ->
+    [one] { $count } word
+   *[other] { $count } words
+}
+media-heading = In this project
+media-import-short = Import
+media-working = Working…
+media-more = More ways to get media
+media-generate-picture = Generate a picture…
+media-generate-video = Generate a video…
+media-set-up-video = Set up video generation…
+media-type-path = Type the path of a file…
+media-type-folder = Type the folder of missing files…
+media-empty = Pictures, videos, sounds and fonts that you import show up here, ready to go into your outputs. Your own files stay as they are.
+media-empty-import = Import files…
+media-cant-find-why = They were moved, renamed or deleted. Choose the folder they are in now.
+media-find-button = Find them…
+media-find-folder-title = Folder with the missing files
+media-find-one-title = Where is this file now?
+media-picture-coming = Its picture is on its way
+media-tx-add = Add { $name }
+media-add-failed = This could not be added: { $reason }
+media-cant-no-output = Make an output first
+media-cant-reading = Reading it…
+media-cant-unreadable = Can't be read
+media-cant-needs-reel = Goes in a reel
+media-cant-needs-text = Pick a text first
+media-cant-text-locked = The text is locked
+media-cant-font-bound = Brand sets the font
+media-cant-refused = Couldn't be added
+media-cant-find = { $count ->
+    [one] 1 file can't be found
+   *[other] { $count } files can't be found
+}
+media-import-many-notice = { $count ->
+    [one] Imported 1 file
+   *[other] Imported { $count } files
+}
+
 # R5: the player, the timeline, the transcript, the mask and export
 r5-player-play = Play
 r5-player-play-tip = Play (Space)
@@ -1174,7 +1240,6 @@ start-reel = Reel
 start-reel-about = Vertical video
 start-wide = Wide video
 start-wide-about = For YouTube and web
-start-page-name = Page { $number }
 start-using = Using { $name }. Type what you want in the bar above and it makes it.
 start-change = Change
 start-no-ai = No AI connected. You can make everything by hand.

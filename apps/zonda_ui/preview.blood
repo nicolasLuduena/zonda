@@ -11,6 +11,12 @@ namespace zonda_ui
 /// `number` is another for each preview.
 pub struct Preview { label: str = "", mirror: Option<Mirror> = .None, number: u64 = 0 }
 
+/// The picture of a preview whose change is being made for real. It stays on the canvas until the project's
+/// own new picture is there, and is no preview any more: nothing says so, and a press works as ever.
+/// `revision` is that of the project before the change, `from` and `tag` name who asked for it. With a `file` it is
+/// no preview's picture but that of a file which was let go on the canvas, and lies over the project's own.
+struct KeptPicture { project_dir: str, revision: u64, look: PreviewLook, over: Option<OverCanvas>, from: PanelId, tag: str, file: Option<zonda_ui.panels.media.Laid> = .None }
+
 /// What the canvas was looking at: a preview shows the same place, as far as it still exists.
 @derive(Eq, Show)
 pub struct PreviewLook {
@@ -37,7 +43,8 @@ struct PreviewMade {
     picture: Option<zonda.picture.RgbaImageBuffer>
 }
 
-/// Why there is none. `Outdated`: the project moved on, which is nobody's fault and nothing to report.
+/// Why there is none. `Outdated`: the project moved on, or the daemon was too busy, which is nobody's fault and
+/// nothing to report.
 @derive(Eq, Show)
 enum NoPreview { Outdated, Refused(str) }
 
@@ -94,6 +101,8 @@ struct Previews {
     priv is_warm: bool = false
     /// What had the keyboard at the last frame.
     priv focused: ui.Id = ui.Id.none()
+    /// The canvas shows something else than when the window was told to draw last. See `take_stale`.
+    priv stale: bool = false
 }
 
 /// So long after the last preview its picture stays on the GPU, for the next one to use its texture.
@@ -131,6 +140,23 @@ pub fn Desk.shows_film(d: Desk) -> bool {
 }
 
 pub fn Desk.is_previewing(d: Desk) -> bool { d.preview.mirror is .Some(_) }
+
+/// Whether the picture on the canvas is the one that was made for a preview.
+pub fn Desk.shows_preview_picture(d: Desk) -> bool { d.is_previewing() || d.kept_picture is .Some(k) && k.file is .None }
+
+/// The file that was let go on the canvas and isn't in the project's picture yet.
+pub fn Desk.laid_file(d: Desk) -> Option<zonda_ui.panels.media.Laid> { if d.kept_picture is .Some(k) { k.file.clone() } else { .None } }
+
+/// Every change of what the canvas shows instead of the project goes through here, so that the window
+/// hears of it wherever it came from.
+priv fn Shell.set_preview(mut s: Shell, move now: Preview) {
+    if s.desk.is_previewing() || now.mirror is .Some(_) { s.previews.stale = true }
+    s.desk.preview = move now
+}
+
+/// Whether the window has to be drawn anew for a preview or a kept picture that came or went. Ask right
+/// before drawing, after all that can change them.
+fn Shell.take_stale(mut s: Shell) -> bool { std.mem.replace(mut s.previews.stale, false) }
 
 priv fn Shell.look(s: Shell) -> PreviewLook {
     let (page_id, page_index) = if s.panels.canvas.active_static is .Some(a) { (Option<str>.Some(a.page_id.clone()), a.page_index) } else { (Option<str>.None, 0u64) }
@@ -181,20 +207,7 @@ fn Shell.note_lists(mut s: Shell, w: ui.Scene<Msg>) -> bool {
         let pane = zonda_ui.panels.brand.pane_id()
         s.panels.brand.see(seen_of(w, pane, zonda_ui.panels.brand.rows_id("first")), seen_of(w, pane, zonda_ui.panels.brand.rows_id("after")))
     } else { false }
-    let layers = s.note_layers(w)
-    s.note_versions(w) || brand || layers
-}
-
-priv fn Shell.note_layers(mut s: Shell, w: ui.Scene<Msg>) -> bool {
-    if s.desk.facts.long_layers.is_empty() || !s.desk.layout.is_left_open() || s.desk.layout.selection.left_tab != .Project { return false }
-    let .Some(id) = s.desk.active_composition_id() else { return false }
-    if !s.desk.facts.long_layers.contains(id) { return false }
-    let .Some(m) = s.desk.mirror else { return false }
-    let .Some(composition) = m.project.compositions.get_view(id) else { return false }
-    let .Static { pages } = composition.body else { return false }
-    let changed = false
-    for page in pages { changed = s.panels.layers.see(page.id, seen_of(w, zonda_ui.panels.brand.pane_id(), zonda_ui.panels.layers.rows_id(page.id))) || changed }
-    changed
+    s.note_versions(w) || brand
 }
 
 /// From where in `list` the pane that it scrolls in shows it, and how high that is.
@@ -221,7 +234,7 @@ fn Shell.start_preview(mut s: Shell, from: PanelId, label: str, change: zonda.cl
     s.wish_preview(Wished { from, label: label.clone(), ask: move ask, place: s.place() })
     s.previews.by_pointing = false
     let left = std.mem.replace(mut s.previews.left, Preview {})
-    if !s.desk.is_previewing() && left.mirror is .Some(was) && was.project_dir == m.project_dir && was.revision == m.revision { s.desk.preview = move left }
+    if !s.desk.is_previewing() && left.mirror is .Some(was) && was.project_dir == m.project_dir && was.revision == m.revision { s.set_preview(move left) }
 }
 
 priv fn Shell.wish_preview(mut s: Shell, move wished: Wished) {
@@ -235,6 +248,7 @@ priv fn Shell.wish_preview(mut s: Shell, move wished: Wished) {
 /// beside it the pointer leaves the first before it is on the second. The last picture then stays until the
 /// new one is there, or the project would flash up in between.
 fn Shell.leave_preview(mut s: Shell) {
+    if s.desk.is_previewing() { s.previews.stale = true }
     let was = std.mem.replace(mut s.desk.preview, Preview {})
     let kept = if was.mirror is .Some(_) { move was } else { std.mem.replace(mut s.previews.left, Preview {}) }
     s.end_preview()
@@ -245,8 +259,49 @@ fn Shell.leave_preview(mut s: Shell) {
 /// The project is back on the canvas with the next frame.
 fn Shell.end_preview(mut s: Shell) {
     let p = s.previews
-    s.previews = Previews { number: p.number + 1, idle_since: p.idle_since, drawn: p.drawn, pressed: p.pressed, heard: p.heard, heard_for: p.heard_for.clone(), focused: p.focused, is_warm: p.is_warm }
-    s.desk.preview = Preview {}
+    s.previews = Previews { number: p.number + 1, idle_since: p.idle_since, drawn: p.drawn, pressed: p.pressed, heard: p.heard, heard_for: p.heard_for.clone(), focused: p.focused, is_warm: p.is_warm, stale: p.stale }
+    s.set_preview(Preview {})
+}
+
+/// Ends the preview because `ask` changes the project. Is that the change which it shows, its picture stays
+/// until the real one is there. So does the picture of a file that was let go on the canvas.
+fn Shell.end_preview_for(mut s: Shell, from: PanelId, ask: Ask) {
+    let kept: Option<KeptPicture> = .None
+    if ask is .Edit { tag, transaction } && s.desk.is_previewing() && s.previews.wished is .Some(w)
+        && w.shown && w.ask.change == .Transaction(transaction.clone()) {
+        kept = .Some(KeptPicture { project_dir: w.ask.project_dir.clone(), revision: w.ask.revision, look: w.ask.look.clone(), over: w.place.over, from, tag: tag.clone() })
+    }
+    let file: Option<zonda_ui.panels.media.Laid> = if from == .Media { std.mem.take(mut s.panels.media.let_go) } else { .None }
+    if file is .Some(_) && ask is .Edit { tag, .. } && s.desk.mirror is .Some(m) {
+        kept = .Some(KeptPicture { project_dir: m.project_dir.clone(), revision: m.revision, look: s.look(), over: s.desk.over_canvas, from, tag: tag.clone(), file: move file })
+    }
+    s.end_preview()
+    s.drop_kept()
+    s.desk.kept_picture = move kept
+}
+
+fn Shell.drop_kept(mut s: Shell) {
+    if std.mem.replace(mut s.desk.kept_picture, .None) is .Some(_) { s.previews.stale = true }
+}
+
+/// Lets the kept picture go once the project's own is there, or won't come, or when the canvas looks at
+/// something else.
+fn Shell.tend_kept(mut s: Shell) {
+    let .Some(k) = s.desk.kept_picture else { return }
+    let .Some(m) = s.desk.mirror else { s.drop_kept(); return }
+    let playing = s.panels.player.playing
+    let holds = s.desk.is_connected() && !(playing && k.file is .None) && s.desk.over_canvas == k.over && m.project_dir == k.project_dir && s.look() == k.look
+    if !holds { s.drop_kept(); return }
+    if m.revision == k.revision { return }
+    // A film that plays is never done with drawing.
+    let there = if s.desk.shows_film() { if playing { s.panels.player.has(m.revision) } else { s.panels.player.has_drawn(m.revision) } } else { s.panels.canvas.has_drawn(s.desk) }
+    if there { s.drop_kept() }
+}
+
+/// The change that a picture is kept for was answered. The project came before that, if it changed at all.
+fn Shell.kept_answered(mut s: Shell, from: PanelId, tag: str, done: bool) {
+    if s.desk.kept_picture is .Some(k) && k.from == from && k.tag == tag
+        && (!done || s.desk.mirror is .Some(m) && m.revision == k.revision) { s.drop_kept() }
 }
 
 /// The project came from the daemon, whether it changed or not.
@@ -271,7 +326,7 @@ fn Shell.keep_preview(mut s: Shell) {
         ask: PreviewAsk { revision: m.revision, loaded: s.desk.loaded, at, project_dir: w.ask.project_dir.clone(), change: w.ask.change.clone(), look: w.ask.look.clone() }
     }
     // What is still on the screen, of this wish or the one before it, was made for the old state.
-    if !same_state { s.desk.preview = Preview {} }
+    if !same_state { s.set_preview(Preview {}) }
     s.wish_preview(move anew)
 }
 
@@ -292,7 +347,7 @@ fn Shell.retry_preview(mut s: Shell, now_ns: u64) {
 /// Gives the picture's texture back some time after the last preview, not between two in a row. Says
 /// whether it did.
 fn Shell.rest_previews(mut s: Shell, now_ns: u64, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
-    if s.desk.is_previewing() || s.previews.waiting || s.panels.canvas.preview_image.is_none() { s.previews.idle_since = .None; return false }
+    if s.desk.shows_preview_picture() || s.previews.waiting || s.panels.canvas.preview_image.is_none() { s.previews.idle_since = .None; return false }
     let .Some(since) = s.previews.idle_since else { s.previews.idle_since = .Some(now_ns); return false }
     if now_ns < since + PICTURE_REST_NS { return false }
     s.previews.idle_since = .None
@@ -423,14 +478,15 @@ fn Shell.fit_preview(mut s: Shell, move answer: PreviewAnswer, mut sh: ui.Window
                 missing_media: m.missing_media, missing_media_json: m.missing_media_json.clone()
             }
             s.panels.canvas.take_preview_picture(move picture, mut sh)
-            s.desk.preview = Preview { label, mirror: .Some(move mirror), number: answer.number }
+            s.drop_kept()
+            s.set_preview(Preview { label, mirror: .Some(move mirror), number: answer.number })
             if s.previews.wished is .Some(now) { s.previews.wished = .Some(Wished { shown: true, ..now.clone() }) }
             .Shown
         }
         // The wish stays. `keep_preview` makes it anew when the project of now is there, and `retry_preview`
         // asks again if none comes.
         .Err(.Outdated) => {
-            s.desk.preview = Preview {}
+            s.set_preview(Preview {})
             if s.previews.wished is .Some(now) { s.previews.wished = .Some(Wished { missed: true, retry_at: .None, ..now.clone() }) }
             .Outdated
         }
@@ -482,7 +538,7 @@ fn KeptPreviews.keep(mut k: KeptPreviews, ask: PreviewAsk, made: PreviewMade) {
 
 priv struct PreviewFault { why: str }
 
-priv struct Previewer {
+struct Previewer {
     paths: zonda.client.DaemonPaths
     url: Option<str>
     gpu: Option<render.OffscreenGpu> = .None
@@ -510,8 +566,7 @@ fn work_previews(jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<P
             if jobs.try_recv() is .Ok(newer) { next = .Some(move newer); continue }
             match move fetched {
                 .Ok(p) => w.finish(ask, move p)
-                // Each conflict says that the daemon has another state of the project than the window.
-                .Err(e) => .Err(if e is .HttpStatus { status, .. } && status == 409 { NoPreview.Outdated } else { NoPreview.Refused(e.message()) })
+                .Err(e) => .Err(why_none(e))
             }
         }
         if answers.send(PreviewAnswer { number: job.number, made: move made }) is .Err(_) { break }
@@ -520,7 +575,16 @@ fn work_previews(jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<P
     w.renderer.close_text_engine()
 }
 
-priv fn Previewer.leave_gpu(mut w: Previewer) needs { render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe } {
+/// What a request that failed says. Each conflict says that the daemon has another state of the project than the
+/// window, and one that took too long says nothing about the change. Both are asked again.
+fn why_none(e: zonda.client.ClientError) -> NoPreview {
+    match e {
+        .HttpStatus { status: 409u16, .. } | .Timeout { .. } => .Outdated
+        _ => .Refused(e.message())
+    }
+}
+
+fn Previewer.leave_gpu(mut w: Previewer) needs { render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe } {
     w.renderer.release_gpu()
     w.films.clear()
     if std.mem.take(mut w.gpu) is .Some(gpu) { gpu.close() }
@@ -565,7 +629,7 @@ priv fn Previewer.finish(mut w: Previewer, ask: PreviewAsk, move p: zonda.client
 }
 
 /// Draws what the canvas would show of `project`.
-priv fn Previewer.picture(mut w: Previewer, project: zonda.doc.Project, ask: PreviewAsk) -> Option<zonda.picture.RgbaImageBuffer>
+fn Previewer.picture(mut w: Previewer, project: zonda.doc.Project, ask: PreviewAsk) -> Option<zonda.picture.RgbaImageBuffer>
     needs { std.sys.Fs, std.sys.Stdio, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, std.Unsafe } fails { PreviewFault } {
     let .Some(id) = zonda_ui.panels.canvas.composition_in(project, ask.look.deliverable, ask.look.composition) else { return .None }
     let .Some(composition) = project.compositions.get_view(id) else { return .None }

@@ -1,0 +1,98 @@
+/// What the layer list and the canvas tell each other about the pointer: the canvas draws a line around the
+/// layer whose row is pointed at, and the list marks the row of the layer that is pointed at here.
+namespace zonda_ui.panels.canvas
+
+priv const POINTED_KEY: str = "canvas-pointed-bounds"
+
+/// Where the layer or clip that the list points at lies in the slot. Also one that is hidden or locked: the
+/// line then says where it is.
+priv fn pointed_bounds(pointed: Option<zonda_ui.panels.layers.Pointed>, desk: zonda_ui.Desk, comp_id: str, page: Option<zonda.doc.Page>, vp: zonda.canvas_math.CanvasViewportTransform) -> Option<[f32; 4]> {
+    if desk.is_previewing() || desk.over_canvas is .Some(_) { return .None }
+    let .Some(m) = desk.mirror else { return .None }
+    let .Some(one) = pointed else { return .None }
+    let size: Option<[f32; 2]> = .None
+    let transform = zonda.doc.Transform2D { x: 0.0, y: 0.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 }
+    match one {
+        .Layer(id) => {
+            // The picked one has its own frame.
+            if desk.layout.selection.selected_layer_id == .Some(id.clone()) { return .None }
+            let .Some(p) = page else { return .None }
+            let .Some(at) = p.layers.find_index(|l| l.id == id) else { return .None }
+            transform = p.layers[at].transform
+            size = zonda.canvas_math.layer_natural_size_for_page_with_text(m.project, .Some(comp_id.clone()), p.id, p.layers[at], canvas_panel_text_measurer)
+        }
+        .Clip { track_id, clip_id } => {
+            let .Some(comp) = m.project.compositions.get_view(comp_id) else { return .None }
+            let .Timed { timeline } = comp.body else { return .None }
+            for track in timeline.tracks {
+                if track.id != track_id || track.kind == .Caption { continue }
+                for c in track.clips {
+                    if c.id != clip_id { continue }
+                    transform = c.transform
+                    if m.project.media.get_view(c.media_id) is .Some(media) && media.width > 0u32 { size = .Some([media.width.to_f32(), media.height.to_f32()]) }
+                }
+            }
+        }
+    }
+    let .Some(natural) = size else { return .None }
+    let .Some(bounds) = zonda.canvas_math.compute_layer_bounds(natural, transform) else { return .None }
+    vp.canvas_rect_to_slot_local(bounds.aabb)
+}
+
+priv fn view_pointed(mut v: ui.View<Msg>, r: [f32; 4], t: kit.Theme) {
+    let (w, h) = (std.num.max(r[2], 2.0), std.num.max(r[3], 2.0))
+    view_positioned_overlay_box(mut v, POINTED_KEY, r[0], r[1], w, h) { mut v =>
+        v.rect(POINTED_KEY, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: v.style(ui.Style { border_w: 1.5, border: .Some(t.accent), corners: .Sharp }) })
+        probe.name(mut v, POINTED_KEY)
+    }
+}
+
+/// The canvas as a node of the window: that of a page, or that of a reel.
+pub fn viewport_id(timed: bool) -> ui.Id {
+    ui.key("window").child("page").child("workspace-body").child(zonda.layout.PaneSlot.Canvas.element_key())
+        .child("stage").child("slot-canvas-viewport").child("fill").child("canvas")
+        .child(if timed { "video-viewport" } else { "static-viewport" }).child("slot-canvas-viewport-surface").child("pad").child("viewport-layer").child("canvas-gpu-viewport")
+}
+
+/// Looks up what the pointer is at, once it moved. `over` is where the canvas lies, while the pointer is on it.
+/// Says whether that is another layer than before.
+pub fn State.follow_pointer(mut s: State, desk: zonda_ui.Desk, over: Option<ui.Rect>, x: f32, y: f32) -> bool {
+    let from: Option<(f32, f32)> = if over is .Some(_) { .Some((x, y)) } else { .None }
+    if from == s.pointed_from { return false }
+    s.pointed_from = from
+    let now: Option<str> = if over is .Some(r) { layer_under(s, desk, r, x - r.x, y - r.y) } else { .None }
+    if now == s.pointed_layer { return false }
+    s.pointed_layer = now
+    true
+}
+
+/// How the open page or reel lies in `slot`, where the last frame has the canvas.
+pub fn State.lies_in(s: State, desk: zonda_ui.Desk, slot: ui.Rect) -> Option<zonda.canvas_math.CanvasViewportTransform> {
+    let .Some(m) = desk.mirror else { return .None }
+    let .Some(comp_id) = desk.active_composition_id() else { return .None }
+    let .Some(comp) = m.project.compositions.get_view(comp_id) else { return .None }
+    match comp.body {
+        .Static { pages } => {
+            let .Some(active) = s.active_static else { return .None }
+            for p in pages { if p.id == active.page_id { return viewport_transform(s, slot.w, slot.h, p.width, p.height) } }
+            .None
+        }
+        .Timed { timeline } => viewport_transform(s, slot.w, slot.h, timeline.width, timeline.height)
+    }
+}
+
+/// The layer that a click here would pick on the page that is shown. `x` and `y` are in the canvas's slot.
+priv fn layer_under(s: State, desk: zonda_ui.Desk, slot: ui.Rect, x: f32, y: f32) -> Option<str> {
+    if desk.is_previewing() || desk.over_canvas is .Some(_) { return .None }
+    let .Some(m) = desk.mirror else { return .None }
+    let .Some(active) = s.active_static else { return .None }
+    let .Some(comp) = m.project.compositions.get_view(active.composition_id) else { return .None }
+    let .Static { pages } = comp.body else { return .None }
+    for p in pages {
+        if p.id != active.page_id { continue }
+        let .Some(place) = viewport_transform(s, slot.w, slot.h, p.width, p.height) else { return .None }
+        let .Some(at) = place.slot_local_to_canvas([x, y]) else { return .None }
+        return zonda.canvas_math.hit_test_layer_at_canvas_point_in_composition_with_text(m.project, .Some(active.composition_id.clone()), p, at, canvas_panel_text_measurer)
+    }
+    .None
+}

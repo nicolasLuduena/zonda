@@ -625,3 +625,99 @@ test "replay_pages_op_rejects_diverged_history_with_corrupt_history" {
         assert res is .Err(.CorruptHistory { .. })
     }
 }
+
+/// What a project's extensions say about compositions `a` and `b`: a filter, the look of captions, a platform.
+priv enum SpokenOf { Filters, Captions, Platform }
+
+priv fn say(mut project: zonda.doc.Project, what: SpokenOf, ids: Vec<str>) fails { zonda.doc.DocError } {
+    match what {
+        .Filters => {
+            let ext = zonda.doc.AppliedShaderEffectsExt.default()
+            ext.shaders.insert("own", zonda.doc.ShaderAsset { id: "own", name: "Own", kind: .Filter, source: .Inline { wgsl: "fn fs_filter() {}" }, sha256: .None, params: [] })
+            for id in ids {
+                let layers: Map<str, Vec<zonda.doc.ShaderFilterBinding>> = Map.new()
+                layers.insert("layer-title", [zonda.doc.ShaderFilterBinding { id: "f", shader_id: "own", enabled: true, params: Map.new() }])
+                let pages: Map<str, Map<str, Vec<zonda.doc.ShaderFilterBinding>>> = Map.new()
+                pages.insert("page-1", move layers)
+                ext.layer_filters.insert(id.clone(), move pages)
+            }
+            project.ext.insert(zonda.doc.SHADER_EFFECTS_EXT_NAMESPACE.clone(), ext.to_ext_value()?)
+        }
+        .Captions => {
+            let ext = zonda.doc.AppliedCaptionStylesExt.default()
+            for id in ids {
+                let tracks: Map<str, zonda.doc.CaptionTrackStyle> = Map.new()
+                tracks.insert("captions", zonda.doc.CaptionTrackStyle { track_style: .None, clip_styles: Map.new() })
+                ext.tracks.insert(id.clone(), move tracks)
+            }
+            project.ext.insert(zonda.doc.CAPTION_STYLE_EXT_NAMESPACE.clone(), ext.to_ext_value()?)
+        }
+        .Platform => for id in ids { project.ext.insert("${zonda.doc.PLATFORM_PRESET_EXT_NAMESPACE}.$id", "{\"name\":\"Square\"}") }
+    }
+}
+
+priv fn speaks_of(project: zonda.doc.Project, id: str) -> bool {
+    for key in project.ext.keys_view() {
+        if key.ends_with(".$id") { return true }
+        if project.ext.get_view(key) is .Some(value) && value.contains("\"$id\"") { return true }
+    }
+    false
+}
+
+test "what the extensions say about a composition goes with it, and comes back with one undo" {
+    let kinds: Vec<Vec<SpokenOf>> = [[.Filters], [.Captions], [.Platform], [.Filters, .Captions, .Platform]]
+    for both in [false, true] {
+        for kind in kinds {
+            let project = pages_test_static_project()?
+            project.compositions.insert("spare", make_simple_timed_comp("spare", "Spare", 64, 64))
+            for what in kind { say(mut project, what, if both { ["comp-1", "spare"] } else { ["comp-1"] })? }
+            let bus = CommandBus.new(move project)?
+            let before = bus.project().to_json_pretty()?
+            assert speaks_of(bus.project(), "comp-1")
+            let diff = bus.commit(zonda.proto.Transaction.single("Remove", .RemoveComposition { composition_id: "comp-1" })?, "2026-12-19T10:01:00Z")?
+            assert diff.ops[0] is .CompositionRemoved { .. }
+            assert !speaks_of(bus.project(), "comp-1") && speaks_of(bus.project(), "spare") == both
+            let after = bus.project().to_json_pretty()?
+            let _ = bus.undo()?
+            assert bus.project().to_json_pretty()? == before
+            let _ = bus.redo()?
+            assert bus.project().to_json_pretty()? == after
+        }
+    }
+}
+
+test "a new composition doesn't take over what an older project still says about one by its id" {
+    for what in [SpokenOf.Filters, SpokenOf.Captions, SpokenOf.Platform] {
+        let project = pages_test_static_project()?
+        say(mut project, what, ["comp-1", "comp-2"])?
+        let bus = CommandBus.new(move project)?
+        let before = bus.project().to_json_pretty()?
+        let create = zonda.proto.Command.CreateComposition { composition: make_simple_timed_comp("comp-2", "New", 64, 64) }
+        let _ = bus.commit(zonda.proto.Transaction.single("Create", create.clone())?, "2026-12-19T10:01:00Z")?
+        assert !speaks_of(bus.project(), "comp-2") && speaks_of(bus.project(), "comp-1")
+        let _ = bus.undo()?
+        assert bus.project().to_json_pretty()? == before
+        // What the same step says about it stays.
+        let own = zonda.proto.Command.SetProjectExt { r#namespace: "zonda.platform_preset.comp-2", value: .Some("{\"name\":\"Tall\"}") }
+        let _ = bus.commit(zonda.proto.Transaction.new("Create", [move own, move create])?, "2026-12-19T10:02:00Z")?
+        assert bus.project().ext.lookup("zonda.platform_preset.comp-2") == .Some("{\"name\":\"Tall\"}")
+    }
+}
+
+test "as many compositions as a step can hold go in one, each with what is said about it" {
+    let project = pages_test_static_project()?
+    let ids: Vec<str> = []
+    let commands: Vec<zonda.proto.Command> = []
+    for i in 0..zonda.proto.DEFAULT_MAX_COMMANDS_PER_TX {
+        ids.push("c-$i")
+        project.compositions.insert("c-$i", make_simple_timed_comp("c-$i", "C", 64, 64))
+        commands.push(.RemoveComposition { composition_id: "c-$i" })
+    }
+    say(mut project, .Platform, ids)?
+    let bus = CommandBus.new(move project)?
+    let before = bus.project().to_json_pretty()?
+    let _ = bus.commit(zonda.proto.Transaction.new("Remove all", move commands)?, "2026-12-19T10:01:00Z")?
+    assert bus.project().ext.is_empty() && bus.project().compositions.len() == 1
+    let _ = bus.undo()?
+    assert bus.project().to_json_pretty()? == before
+}

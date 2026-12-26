@@ -61,6 +61,9 @@ pub struct Shell {
     panels: Panels = Panels {}
     /// The splitter that is being dragged, and how wide its pane was at the start.
     dragging: Option<(zonda.layout.SplitterHandle, f32)> = .None
+    /// What has the keyboard and what the pointer is on, as of the last look. See `follow`.
+    priv focused: ui.Id = ui.Id.none()
+    priv over: ui.Id = ui.Id.none()
     tip: Tip = Tip {}
     /// The tab to go back to when what was picked on the canvas is let go.
     priv tab_back: Option<zonda.layout.ChatPaneTab> = .None
@@ -80,6 +83,7 @@ pub struct Shell {
     priv next_id: u64 = 1
     priv dialog: Option<(PanelId, str)> = .None
     previews: Previews = Previews {}
+    pictures: Pictures = Pictures {}
     /// Dev Mode: trace buffer, F12 bookmarks, frame telemetry, and HUD state.
     dev: zonda_ui.dev.State = zonda_ui.dev.State.new()
 }
@@ -139,7 +143,7 @@ impl ui.App<Msg> for Shell {
                 let is_timeline = dev_on && m is .Timeline(_)
                 // The panel must not measure on its own project what was pressed in that of a preview.
                 let only_ends = s.is_press_on_preview(m)
-                if only_ends || message_ends_preview(m) { s.end_preview() }
+                if only_ends || message_ends_preview(m) { s.end_preview(); s.drop_kept() }
                 if !only_ends { s.panels.on(m, s.desk, mut s.out, mut cmds) }
                 if is_player { s.record_player_state() }
                 else if is_timeline { s.record_player_spans() }
@@ -247,6 +251,51 @@ fn Shell.fit_width(mut s: Shell, w: f32) {
     s.settle()
 }
 
+priv fn transport_id() -> ui.Id { ui.key("window").child("page").child("workspace-body").child(zonda.layout.PaneSlot.Canvas.element_key()).child("slot-video-transport") }
+
+/// The nodes whose place `follow` wants to know.
+fn watched() -> Vec<ui.Id> {
+    [
+        ui.key("window").child("page").child("workspace-body").child("pane-slot-resources").child("pane-resources-scroll")
+        zonda_ui.panels.layers.list_id()
+        zonda_ui.panels.media.list_id()
+        zonda_ui.panels.canvas.viewport_id(false)
+        zonda_ui.panels.canvas.viewport_id(true)
+        transport_id()
+        transport_id().child("in").child("timeline").child("timeline-ruler-row").child("video-playhead-track")
+    ]
+}
+
+/// Looks at what the last frame has where, before the next one: which part of a list is seen, what has the
+/// keyboard, and what of the canvas the pointer is at. `under` is of the nodes in `watched`. Says whether
+/// something has to be drawn for it. A widget could hear the pointer by itself (`View.on_input`), but then
+/// every move over it draws the window.
+fn Shell.follow(mut s: Shell, under: probe.Under) -> bool {
+    let changed = s.follow_list(under.places[0], under.places[if s.desk.layout.selection.left_tab == .Media { 2 } else { 1 }])
+    if (under.over, under.focused) != (s.over, s.focused) {
+        s.over = under.over
+        s.focused = under.focused
+        changed = s.panels.layers.follow(s.desk, s.over, s.focused) || changed
+        changed = s.panels.projects.follow(s.desk, s.over, s.focused) || changed
+    }
+    let canvas = if under.places[3] is .Some(r) { Option<ui.Rect>.Some(r) } else { under.places[4] }
+    s.desk.places = Places { left: under.places[0], canvas, ruler: under.places[6], timeline: under.places[5], lies: if canvas is .Some(r) { s.panels.canvas.lies_in(s.desk, r) } else { .None } }
+    let on_page: Option<ui.Rect> = if under.over == zonda_ui.panels.canvas.viewport_id(false) { under.places[3] } else { .None }
+    changed = s.panels.canvas.follow_pointer(s.desk, on_page, under.x, under.y) || changed
+    changed
+}
+
+/// Remembers which part of the left pane's long list is seen. Says whether other rows have to be there now.
+priv fn Shell.follow_list(mut s: Shell, pane: Option<ui.Rect>, list: Option<ui.Rect>) -> bool {
+    let .Some(at) = list else { return false }
+    let .Some(from) = pane else { return false }
+    let now = (from.y - at.y, from.h)
+    let moved = sight_step(s.desk.seen) != sight_step(.Some(now))
+    s.desk.seen = .Some(now)
+    // Of a short list all rows are there already.
+    moved && (if s.desk.layout.selection.left_tab == .Media { s.panels.media.is_long() } else { s.panels.layers.is_long(s.desk) })
+}
+
 /// Nothing is picked any more.
 priv fn Shell.let_go(mut s: Shell) {
     s.do_ask(.Canvas, .SelectLayer(.None))
@@ -311,21 +360,32 @@ priv fn Shell.escape(mut s: Shell, mut cmds: ui.Cmds<Msg>) {
         }, mut cmds)
         return
     }
+    if s.panels.projects.menu is .Some(_) { s.say_to(.Projects(.CloseMenu), mut cmds); return }
+    if s.panels.media.menu is .Some(_) { s.say_to(.Media(.CloseMenu), mut cmds); return }
     if chat_popover(s) { s.say_to(.Chat(.CloseComposerOverlays), mut cmds); return }
     if s.panels.transcript.find_open && s.desk.mirror is .Some(_) && s.desk.layout.selection.active_chat_tab == .Transcript { s.say_to(.Transcript(.CloseFind), mut cmds); return }
     if !s.desk.typing && s.desk.is_previewing() { s.end_preview(); return }
     if s.desk.over_canvas is .Some(_) { s.close_top(); return }
+    // As long as its field is there, a new name is given up, whatever has the keyboard.
+    if s.panels.projects.deliverables.renaming_id() is .Some(_) {
+        let had_it = s.panels.projects.rename_typing
+        s.say_to(.Projects(.CancelRename), mut cmds)
+        if had_it { s.desk.typing = false; cmds.focus(ui.Id.none()) }
+        return
+    }
+    let path_shown = s.panels.media.path_for is .Some(_) && s.desk.layout.is_left_open() && s.desk.layout.selection.left_tab == .Media
     if s.desk.typing {
-        // Leaving a new name unsaid means keeping the old one.
-        if s.panels.projects.rename_typing { s.say_to(.Projects(.CancelRename), mut cmds) }
-        // The same for words that are not kept yet.
+        // Words that are not kept yet are given up.
         if s.panels.inspector.is_writing() { s.say_to(.Inspector(.DropWords), mut cmds) }
         if s.panels.brand.is_writing() { s.say_to(.Brand(.Drop), mut cmds) }
+        // The path goes with its own field only: whoever types elsewhere still wants it.
+        if path_shown && s.typing_in == .Some(.Media) { s.say_to(.Media(.ClosePath), mut cmds) }
         s.desk.typing = false
         s.end_preview()
         cmds.focus(ui.Id.none())
         return
     }
+    if path_shown { s.say_to(.Media(.ClosePath), mut cmds); return }
     if s.desk.text.selection is .Some(sel) {
         // A click alone leaves an empty one, which nobody sees.
         let was_seen = !sel.is_empty()
@@ -347,6 +407,8 @@ priv fn Shell.end_drag(mut s: Shell, mut cmds: ui.Cmds<Msg>) -> bool {
     if s.panels.canvas.manipulation.is_dragging() { s.say_to(.Canvas(.CancelDrag), mut cmds); return true }
     if s.panels.inspector.is_pulling() { s.say_to(.Inspector(.DropPull), mut cmds); return true }
     if s.panels.brand.is_pulling() { s.say_to(.Brand(.Drop), mut cmds); return true }
+    if s.panels.media.drag is .Some(_) { s.say_to(.Media(.CancelDrag), mut cmds); return true }
+    if s.panels.layers.drag is .Some(_) { s.say_to(.Layers(.CancelDrag), mut cmds); return true }
     if s.panels.compare.drag_from is .Some(_) { s.panels.compare.drag_from = .None; return true }
     s.panels.mask.cancel_drag()
 }
@@ -388,7 +450,7 @@ fn Shell.uncover(mut s: Shell, one: OverCanvas) { if s.desk.over_canvas == .Some
 /// Leaves this for the next `pump`. What changes the project ends a comparison at once.
 priv fn Shell.push_errand(mut s: Shell, from: PanelId, move ask: Ask) {
     if zonda_ui.panels.compare.ends_compare(ask) { s.uncover(.Compare) }
-    if ends_preview(ask) { s.end_preview() }
+    if ends_preview(ask) { s.end_preview_for(from, ask) }
     s.errands.push(Errand { from, ask: move ask })
 }
 
@@ -461,6 +523,7 @@ fn Shell.settle(mut s: Shell) {
     s.learn_ai()
     s.tell_bar_of_versions()
     s.keep_preview()
+    s.tend_kept()
 }
 
 /// What the versions came from, and whether the AI is at work, for whoever says or offers it.
@@ -528,6 +591,7 @@ fn Shell.do_ask(mut s: Shell, from: PanelId, move ask: Ask) {
         .Pointed => s.hear_pointing()
         .Seek { ticks, settled } => {
             s.end_preview()
+            s.drop_kept()
             s.out.speak_for(.Player)
             zonda_ui.panels.player.seek(mut s.panels.player, ticks, settled, s.desk, mut s.out)
             s.desk.playhead = s.panels.player.position()
@@ -699,10 +763,11 @@ priv fn Shell.pump_end(mut s: Shell, mut sh: ui.Window, changed: bool) -> bool n
     let editor_changed = s.panels.copy_docs.look_after_editor(s.desk, sh)
     let journal_changed = s.panels.copy_docs.flush_journal_if_dirty(s.desk, false)
     let now = std.sys.Clock.now()
-    let _ = s.rest_previews(now, mut sh)
+    s.tend_kept()
+    let rested = s.rest_previews(now, mut sh)
     s.retry_preview(now)
     s.keep_window()
-    dialog_changed || widths_changed || words_changed || fit_changed || brand_changed || editor_changed || img_changed || fonts_changed || compare_img_changed || chat_img_changed || journal_changed || dev_changed || changed
+    dialog_changed || widths_changed || words_changed || fit_changed || brand_changed || editor_changed || img_changed || fonts_changed || compare_img_changed || chat_img_changed || journal_changed || dev_changed || rested || changed
 }
 
 /// Lets the player do its part of a refresh: `now_ns` is the time of it, `size` the window's in points.
@@ -712,6 +777,7 @@ pub fn Shell.tend_player(mut s: Shell, mut sh: ui.Window, size: ui.Size, now_ns:
     let tended = zonda_ui.panels.player.tend(mut s.panels.player, s.desk, s.panels.canvas, s.panels.compare, mut sh, size, now_ns)
     s.desk.playhead = s.panels.player.position()
     if s.panels.timeline.follow_playhead(s.desk) { tended.redraw = true }
+    s.tend_kept()
     tended
 }
 
@@ -730,7 +796,7 @@ fn Shell.dress(mut s: Shell, mut sh: ui.Window) needs { ui.WindowHost, kit.FontF
 }
 
 /// Whether it is worth looking again soon.
-pub fn Shell.is_busy(s: Shell) -> bool { s.waits_for_answer() || s.dialog is .Some(_) || s.desk.status is .Connecting || s.previews.will_retry() || s.panels.timeline.has_pending_strip_cache() }
+pub fn Shell.is_busy(s: Shell) -> bool { s.waits_for_answer() || s.dialog is .Some(_) || s.desk.status is .Connecting || s.previews.will_retry() || s.pictures.is_waiting() || s.panels.timeline.has_pending_strip_cache() }
 
 /// Somebody waits for an answer that comes soon. The connect panel's calls take minutes, for a person has
 /// to sign in, and it looks after them itself.
@@ -957,6 +1023,7 @@ priv fn Shell.done(mut s: Shell, id: u64, move outcome: Outcome) {
     let at: u64 = 0
     while at < s.awaited.len() && s.awaited[at].id != id { at += 1 }
     let .Some(asked) = s.awaited.try_remove(at) else { return }
+    if asked.edits { s.kept_answered(asked.from, asked.tag, outcome is .Ok(_)) }
     match move outcome {
         .Ok(reply) => s.tell(.Some(asked.from), .Answer { tag: asked.tag, result: .Ok(reply) })
         .Err { key, reason } => {

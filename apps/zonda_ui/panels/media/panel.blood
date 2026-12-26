@@ -1,11 +1,16 @@
-/// Smart Media sidebar panel (U15): import, relink missing media, consolidate into project,
-/// browse files, and live Project font diagnostics.
+/// The Media tab of the left pane: the files of the project, how more of them get there, and what pressing
+/// and dragging one does. `place.blood` says what that changes.
 ///
 /// Ported from `crates/zonda-ui/src/media.rs`, `crates/zonda-ui/src/media_view.rs`, and the
 /// media handlers in `crates/zonda-ui/src/shell.rs`.
 namespace zonda_ui.panels.media
 
 priv const TAG_BROWSE_IMPORT: str = "media-browse-import"
+priv const TAG_FIND_FOLDER: str = "media-find-folder"
+priv const TAG_FIND_ONE: str = "media-find-one"
+priv const TAG_ADD: str = "media-add"
+/// So far the pointer moves before a press is a drag.
+priv const DRAG_FROM: f32 = 5.0
 priv const TAG_LIST_TOOLS: str = "media-list-media-tools"
 
 priv enum InFlightKind {
@@ -37,8 +42,51 @@ pub struct State {
     /// Font metadata returned directly by `POST /v1/projects/media/import` in this session.
     imported_fonts_by_sha: Map<str, zonda.doc.ImportedFont> = Map.new()
     shadowed_by_import_ids: Vec<str> = []
-    relink_typing: bool = false
+    pub menu: Option<MediaMenu> = .None
+    /// What the line to type a path in is open for.
+    pub path_for: Option<PathFor> = .None
+    /// That line has the keyboard.
+    typing: bool = false
+    /// Picked files that wait for the one before them, and how many of them are in the project.
+    pub to_import: Vec<str> = []
+    imported: u64 = 0
+    /// What went wrong with some of them, to be said once all are through.
+    import_errors: Vec<str> = []
+    /// The missing file that a dialog is open for.
+    finding: Option<str> = .None
+    /// The file that was added last, until the daemon has answered.
+    adding: Option<str> = .None
+    /// The daemon would not have this file in this state of the project. It may be tried again.
+    refused: Option<(str, u64, CantPlace)> = .None
+    pub drag: Option<MediaDrag> = .None
+    given_up: bool = false
+    /// The file that was just let go on the canvas, for `Shell.end_preview_for`, which keeps its picture there.
+    pub let_go: Option<Laid> = .None
+    /// The files of the open project as they are shown, made anew only when the project changes.
+    listed: Listed = Listed {}
+    /// Counts what changes `listed` or what is known of a font.
+    list_state: u64 = 0
 }
+
+/// `media` has the project's own words about each of `files`, so nobody has to copy them for a frame.
+pub struct Listed { files: Vec<SmartMediaListItem> = [], keys: Vec<MediaRowKeys> = [], media: Vec<zonda.doc.SmartMedia> = [] }
+
+/// Which files are in sight, of which state of the list. As long as it is the same, their pictures are.
+@derive(Copy, Eq)
+pub struct Sight { list: u64, first: u64, end: u64 }
+
+/// The menu beside Import. `on` is the row that the arrow keys are at.
+@derive(Copy)
+pub struct MediaMenu { at: ui.Rect, on: Option<u64> = .None }
+
+@derive(Copy, Eq, Show)
+pub enum MediaAct { Picture, Video, SetUpVideo, TypePath, TypeFolder, CopyLinked }
+
+@derive(Copy, Eq, Show)
+pub enum PathFor { Import, Relink }
+
+/// A file that is being dragged. `spot` is where letting go would put it, if anywhere.
+pub struct MediaDrag { id: str, x: f32, y: f32, spot: Option<Spot> }
 
 /// Messages produced by Smart Media sidebar controls.
 pub enum Msg {
@@ -47,13 +95,24 @@ pub enum Msg {
     BrowseImport
     Import
     Relink
+    /// Asks for the folder that has the missing files now.
+    FindMissing
+    /// Asks where this missing file is now.
+    FindOne(str)
     Consolidate
+    Add(str)
+    DragTile { id: str, ev: ui.DragEvent }
+    CancelDrag
+    OpenMenu(ui.Rect)
+    CloseMenu
+    StepMenu { down: bool }
+    /// The row of the menu with this number, or the one that the arrow keys are at.
+    PickMenu(Option<u64>)
+    ClosePath
     OpenImageGen
     OpenVideoGen
-    /// One of the fields got the keyboard, or lost it.
+    /// The line for a path got the keyboard, or lost it.
     Typing(bool)
-    /// The missing-media relink field got the keyboard, or lost it.
-    RelinkTyping(bool)
     /// Somebody selects or copies some of a banner.
     Text(kit.TextAct)
     Nothing
@@ -73,7 +132,20 @@ pub fn State.reset_media_panel_state(mut s: State) {
     s.imported_fonts_by_sha.clear()
     s.shadowed_by_import_ids.clear()
     s.fonts.clear()
+    s.menu = .None
+    s.path_for = .None
+    s.to_import.clear()
+    s.imported = 0
+    s.import_errors.clear()
+    s.finding = .None
+    s.adding = .None
+    s.refused = .None
+    s.let_go = .None
+    s.end_drag()
 }
+
+/// Ends the drag for good: the rest of the same press does nothing.
+priv fn State.end_drag(mut s: State) { if s.drag is .Some(_) { s.drag = .None; s.given_up = true } }
 
 /// Mirrors `ShellState::sync_media_busy`.
 pub fn State.sync_media_busy(mut s: State) {
@@ -88,7 +160,9 @@ pub fn State.has_configured_video_gen_trigger(s: State) -> bool {
 /// Loads or refreshes the active Project's fonts from disk; `true` when the loaded set changed.
 pub fn State.sync_fonts(mut s: State, desk: zonda_ui.Desk) -> bool needs { std.sys.Fs } {
     let .Some(m) = desk.mirror else { return false }
-    s.fonts.sync(m.project_dir, m.project)
+    let changed = s.fonts.sync(m.project_dir, m.project)
+    if changed { s.list_state += 1 }
+    changed
 }
 
 /// Resolves font metadata for `media` from the disk-loaded font cache, falling back to
@@ -173,6 +247,9 @@ pub fn trigger_import_media(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui
             } else {
                 s.pending_import_path = .None
             }
+            if used_typed { s.path_for = .None }
+            // One file, however many came before it.
+            s.imported = 0
             dispatch_media_command(
                 mut s
                 desk
@@ -217,6 +294,7 @@ pub fn trigger_relink_missing_media(mut s: State, desk: zonda_ui.Desk, mut out: 
             } else {
                 s.pending_relink_path = .None
             }
+            if used_typed { s.path_for = .None }
             dispatch_media_command(
                 mut s
                 desk
@@ -267,48 +345,243 @@ pub fn request_media_tools_refresh(mut s: State, desk: zonda_ui.Desk, mut out: z
 }
 
 /// Handles a panel message from Smart Media sidebar controls.
-pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut _cmds: ui.Cmds<zonda_ui.Msg>) {
+pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut cmds: ui.Cmds<zonda_ui.Msg>) {
     match msg {
         .Text(act) => out.answer_text(act)
         .ImportInputChanged(text) => s.import_input = text.clone()
         .RelinkInputChanged(text) => s.relink_input = text.clone()
-        .BrowseImport => {
-            out.ask(.PickFiles {
-                tag: TAG_BROWSE_IMPORT
-                title: desk.say("media-import-button")
-                extensions: []
-                many: false
-            })
+        // A run without a dialog says beforehand which file or folder it would be.
+        .BrowseImport => if desk.launch.media_import_path is .Some(_) { trigger_import_media(mut s, desk, mut out) } else {
+            out.ask(.PickFiles { tag: TAG_BROWSE_IMPORT, title: desk.say("media-import-button"), extensions: [], many: true })
         }
+        .FindMissing => if desk.launch.media_relink_path is .Some(_) { trigger_relink_missing_media(mut s, desk, mut out) } else {
+            out.ask(.PickFolder { tag: TAG_FIND_FOLDER, title: desk.say("media-find-folder-title") })
+        }
+        .FindOne(id) => {
+            s.finding = .Some(id.clone())
+            out.ask(.PickFiles { tag: TAG_FIND_ONE, title: desk.say("media-find-one-title"), extensions: [], many: false })
+        }
+        .Add(id) => add(mut s, id, Spot {}, desk, mut out)
+        .DragTile { id, ev } => drag_tile(mut s, id, ev, desk, mut out)
+        .CancelDrag => { s.drag = .None; s.given_up = true }
+        .OpenMenu(at) => s.menu = .Some(MediaMenu { at })
+        .CloseMenu => s.menu = .None
+        .StepMenu { down } => if s.menu is .Some(open) {
+            let acts = menu_acts(s, desk)
+            let n = acts.len()
+            let on = match open.on { .None => if down { 0 } else { n - 1 }, .Some(at) => if down { (at + 1) % n } else { (at + n - 1) % n } }
+            s.menu = .Some(MediaMenu { at: open.at, on: .Some(on) })
+        }
+        .PickMenu(at) => pick_in_menu(mut s, at, desk, mut out, mut cmds)
+        .ClosePath => { s.path_for = .None; s.import_input = ""; s.relink_input = "" }
         .Import => trigger_import_media(mut s, desk, mut out)
         .Relink => trigger_relink_missing_media(mut s, desk, mut out)
         .Consolidate => trigger_consolidate_media(mut s, desk, mut out)
         .OpenImageGen => out.ask(.Show(.ImageGen))
         .OpenVideoGen => out.ask(.Show(.VideoGen))
-        .Typing(yes) => out.ask(.Typing(yes))
-        .RelinkTyping(yes) => { s.relink_typing = yes; out.ask(.Typing(yes)) }
+        .Typing(yes) => { s.typing = yes; out.ask(.Typing(yes)) }
         .Nothing => {}
+    }
+    s.forget_typing(mut out)
+}
+
+// ---- Getting files
+
+/// Brings the picked files in, one after the other.
+priv fn import_next(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if s.model.busy() || s.requests_in_flight > 0 { return }
+    let .Some(m) = desk.mirror else { s.to_import.clear(); return }
+    while s.to_import.try_remove(0) is .Some(path) {
+        let checked: Result<str, MediaInputError> = validate_media_input_path(path)
+        let source = match checked {
+            .Ok(one) => one
+            .Err(why) => { s.import_errors.push(not_taken(desk, path, why)); continue }
+        }
+        let .Ok(body) = try build_import_media_body(m.project_dir, source) else { s.import_errors.push(not_taken(desk, path, .PathTraversal)); continue }
+        s.pending_import_path = .None
+        dispatch_media_command(mut s, desk, mut out, "media-import", "/v1/projects/media/import", body, .Import { project_dir: m.project_dir.clone() })
+        return
     }
 }
 
-/// When the missing-media banner disappears while its relink field still has focus, clear `desk.typing`.
-priv fn State.forget_relink_typing(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
-    let has_missing = match desk.mirror {
-        .Some(m) => !parse_missing_media_json(m.missing_media_json).is_empty(),
-        .None => false,
+priv fn not_taken(desk: zonda_ui.Desk, path: str, why: MediaInputError) -> str { "${path_file_name(path) ?? path}: ${desk.say(why.label_key())}" }
+
+/// After an answer: the next picked file, or what became of all of them.
+priv fn go_on_importing(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if s.requests_in_flight > 0 || s.to_import.is_empty() && s.import_errors.is_empty() { return }
+    if s.model.error() is .Some(e) { s.import_errors.push(e) }
+    import_next(mut s, desk, mut out)
+    s.say_import_errors()
+}
+
+/// Once all picked files are through, what went wrong with some of them.
+priv fn State.say_import_errors(mut s: State) {
+    if s.requests_in_flight > 0 || !s.to_import.is_empty() || s.import_errors.is_empty() { return }
+    s.model.set_error(.Some(std.text.join(s.import_errors, " ")))
+    s.import_errors.clear()
+}
+
+priv fn look_in_folder(mut s: State, folder: str, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    s.relink_input = folder.clone()
+    trigger_relink_missing_media(mut s, desk, mut out)
+    // Nobody typed it, so it doesn't come back to be changed.
+    s.pending_relink_path = .None
+    s.relink_input = ""
+}
+
+/// `path` is where the missing file `id` is now.
+priv fn found_one(mut s: State, id: str, path: str, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if s.model.busy() || s.requests_in_flight > 0 { return }
+    let .Some(m) = desk.mirror else { return }
+    let .Ok(body) = try build_relink_media_body(m.project_dir, .Some(id.clone()), .Some(path.clone()), .None, false) else { return }
+    dispatch_media_command(mut s, desk, mut out, "media-relink-file", "/v1/projects/media/relink", body, .Relink { project_dir: m.project_dir.clone(), candidate_path: path.clone(), is_single_file_retry: true })
+}
+
+/// What the menu beside Import has now.
+pub fn menu_acts(s: State, desk: zonda_ui.Desk) -> Vec<MediaAct> {
+    let acts: Vec<MediaAct> = [.Picture, if s.has_configured_video_gen_trigger() { .Video } else { .SetUpVideo }, .TypePath]
+    if desk.mirror is .Some(m) && m.missing_media > 0 { acts.push(.TypeFolder) }
+    acts.push(.CopyLinked)
+    acts
+}
+
+/// Whether it would do something.
+pub fn can_act(act: MediaAct, s: State, desk: zonda_ui.Desk) -> bool {
+    act != .CopyLinked || !s.model.busy() && desk.mirror is .Some(m) && count_linked_media(m.project) > 0
+}
+
+priv fn pick_in_menu(mut s: State, at: Option<u64>, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut cmds: ui.Cmds<zonda_ui.Msg>) {
+    let .Some(open) = s.menu else { return }
+    let .Some(i) = (if at is .Some(_) { at } else { open.on }) else { return }
+    let acts = menu_acts(s, desk)
+    if i >= acts.len() || !can_act(acts[i], s, desk) { return }
+    s.menu = .None
+    match acts[i] {
+        .Picture => out.ask(.Show(.ImageGen))
+        .Video => out.ask(.Show(.VideoGen))
+        .SetUpVideo => out.ask(.Show(.Providers))
+        .TypePath => { s.path_for = .Some(.Import); cmds.focus(path_field_id(.Import)) }
+        .TypeFolder => { s.path_for = .Some(.Relink); cmds.focus(path_field_id(.Relink)) }
+        .CopyLinked => trigger_consolidate_media(mut s, desk, mut out)
     }
-    if s.relink_typing && !has_missing {
-        s.relink_typing = false
-        out.ask(.Typing(false))
+}
+
+// ---- Adding them to the open output
+
+/// What there is to know about a file besides what the project says.
+pub fn State.known(s: State, desk: zonda_ui.Desk, media: zonda.doc.SmartMedia, missing: bool) -> Known {
+    let family = if media.kind == .Font && s.lookup_loaded_font(media) is .Some(f) && f.usage != .NotLoaded { f.family_name.clone() } else { "" }
+    Known { missing, sound: desk.shots.has_sound(media.id), unreadable: desk.shots.of_file(media.id) is .Some(.Unreadable), family }
+}
+
+/// The step that adding this file at `spot` is, as the daemon gets it, with its name.
+pub fn State.step_for(s: State, desk: zonda_ui.Desk, id: str, spot: Spot) -> (str, str) fails { CantPlace } {
+    let .Some(m) = desk.mirror else { fail .NoOutput }
+    let .Some(media) = m.project.media.lookup(id) else { fail .Missing }
+    let missing = m.missing_media > 0 && parse_missing_media_json(m.missing_media_json).any(|one| one.media_id == id)
+    let step = placing(desk, media, s.known(desk, media, missing), spot)?
+    let json = try { step.to_json_pretty()? } catch { err => fail CantPlace.Refused { reason: err.message() } }
+    (step.label.clone(), json)
+}
+
+priv fn add(mut s: State, id: str, spot: Spot, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let built = try s.step_for(desk, id, spot)
+    if built is .Err(.Refused { reason }) { s.refuse(id, reason, desk); return }
+    let .Ok((_, json)) = move built else { return }
+    dismiss_turn_compare_if_active(desk, mut out)
+    s.model.set_error(.None)
+    s.model.set_notice(.None)
+    s.refused = .None
+    s.adding = .Some(id.clone())
+    s.let_go = laid_at(desk, id, .Some(spot))
+    out.ask(.Edit { tag: TAG_ADD, transaction: json })
+}
+
+/// Says why this file was not added, on its tile until something else is tried and in full above the files.
+priv fn State.refuse(mut s: State, id: str, reason: str, desk: zonda_ui.Desk) {
+    s.model.set_error(.Some(desk.say_about("media-add-failed", "reason", reason)))
+    if desk.mirror is .Some(m) { s.refused = .Some((id.clone(), m.revision, .Refused { reason: reason.clone() })) }
+}
+
+/// Why this file can't be added, or was not when that was tried last.
+fn State.why_not(s: State, desk: zonda_ui.Desk, media: zonda.doc.SmartMedia, known: Known) -> Option<CantPlace> {
+    if s.refused is .Some((of, revision, why)) && of == media.id && desk.mirror is .Some(m) && m.revision == revision { return .Some(why.clone()) }
+    reason_against(desk, media, known)
+}
+
+/// The file follows the pointer in the window alone (`view_dragged`). The project hears of it once, when it is let go.
+priv fn drag_tile(mut s: State, id: str, ev: ui.DragEvent, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    match ev.kind {
+        .Start => { s.drag = .None; s.given_up = false }
+        .Cancel => s.drag = .None
+        .Move => {
+            if s.given_up { return }
+            if s.drag is .None {
+                if std.f32.abs(ev.x - ev.start_x) < DRAG_FROM && std.f32.abs(ev.y - ev.start_y) < DRAG_FROM { return }
+                // What can't go anywhere stays where it is.
+                if (try s.step_for(desk, id, Spot {})) is .Err(_) { return }
+            }
+            s.drag = .Some(MediaDrag { id: id.clone(), x: ev.x, y: ev.y, spot: spot_at(desk, ev.x, ev.y) })
+        }
+        .End => {
+            let ended = std.mem.take(mut s.drag)
+            if s.given_up { return }
+            // What can be dragged hears no click of the pointer, so a press that went nowhere is the click.
+            let .Some(d) = ended else { if ev.rect.contains(ev.x, ev.y) { press(mut s, id, desk, mut out) }; return }
+            if d.spot is .Some(there) { add(mut s, id, there, desk, mut out) }
+        }
     }
+}
+
+/// The pointer pressed this file: one that is missing is looked for, and any other is added.
+priv fn press(mut s: State, id: str, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if (try s.step_for(desk, id, Spot {})) is .Err(.Missing) { out.ask(.PickFiles { tag: TAG_FIND_ONE, title: desk.say("media-find-one-title"), extensions: [], many: false }); s.finding = .Some(id.clone()); return }
+    add(mut s, id, Spot {}, desk, mut out)
+}
+
+/// Where letting go at this point of the window puts something: on the canvas, or at a moment of the reel.
+fn spot_at(desk: zonda_ui.Desk, x: f32, y: f32) -> Option<Spot> {
+    if desk.places.canvas is .Some(r) && r.contains(x, y) && desk.places.lies is .Some(lies) {
+        let .Some(at) = lies.slot_local_to_canvas([x - r.x, y - r.y]) else { return .None }
+        if at[0] < 0.0 || at[1] < 0.0 || at[0] > lies.canvas_width.to_f32() || at[1] > lies.canvas_height.to_f32() { return .None }
+        return .Some(Spot { at: .Some((at[0].round(), at[1].round())) })
+    }
+    if desk.places.timeline is .Some(pane) && pane.contains(x, y) && desk.places.ruler is .Some(ruler) && ruler.w > 0.0 {
+        let .Some(m) = desk.mirror else { return .None }
+        let .Some(comp_id) = desk.active_composition_id() else { return .None }
+        let .Some(comp) = m.project.compositions.get_view(comp_id) else { return .None }
+        let .Timed { timeline } = comp.body else { return .None }
+        let raw = zonda_ui.panels.timeline.normalized_to_ticks(std.f32.clamp((x - ruler.x) / ruler.w, 0.0, 1.0), timeline.duration)
+        let on_frame = timeline.frame_rate.frame_to_ticks(timeline.frame_rate.ticks_to_frame_floor(raw) ?? 0) ?? raw
+        return .Some(Spot { time: .Some(on_frame) })
+    }
+    .None
+}
+
+/// A field that went away can't say any more that it lost the keyboard.
+priv fn State.forget_typing(mut s: State, mut out: zonda_ui.Out) {
+    if s.typing && s.path_for is .None { s.typing = false; out.ask(.Typing(false)) }
+}
+
+/// With nothing missing any more there is nothing to look for.
+priv fn State.close_done_path(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if s.path_for == .Some(.Relink) && !(desk.mirror is .Some(m) && m.missing_media > 0) { s.path_for = .None }
+    s.forget_typing(mut out)
 }
 
 /// Handles broadcasts and daemon/dialog answers delivered by the shell.
 pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    // Every event that a new `desk.mirror` can come with: opening the open project again is only told as missed events.
+    if event is .ProjectChanged | .Synced { .. } | .Connected | .Disconnected | .EventsMissed {
+        s.listed = Listed.of(desk)
+        s.list_state += 1
+        // It was dragged over a project that is another one now.
+        s.end_drag()
+    }
     match event {
         .ProjectChanged => {
             s.reset_media_panel_state()
-            s.forget_relink_typing(desk, mut out)
+            s.close_done_path(desk, mut out)
             s.has_image_gen_tools = false
             s.has_custom_video_gen_tool = false
             s.has_video_gen_job = false
@@ -317,7 +590,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
                 request_media_tools_refresh(mut s, desk, mut out)
             }
         }
-        .Synced { .. } => s.forget_relink_typing(desk, mut out)
+        .Synced { .. } => s.close_done_path(desk, mut out)
         .Connected => {
             let now = desk.project_dir()
             if s.active_project_dir != now {
@@ -327,7 +600,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
                 s.has_video_gen_job = false
                 s.active_project_dir = now
             }
-            s.forget_relink_typing(desk, mut out)
+            s.close_done_path(desk, mut out)
             if desk.mirror is .Some(_) && s.media_tools_pending_projects.is_empty() {
                 request_media_tools_refresh(mut s, desk, mut out)
             }
@@ -338,7 +611,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             s.pending_relink_path = .None
             s.in_flight.clear()
             s.model.reset()
-            s.forget_relink_typing(desk, mut out)
+            s.close_done_path(desk, mut out)
             s.has_image_gen_tools = false
             s.has_custom_video_gen_tool = false
             s.has_video_gen_job = false
@@ -350,12 +623,18 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             }
         }
         .Picked { tag, paths } if tag == TAG_BROWSE_IMPORT => {
-            if !paths.is_empty() {
-                s.model.set_error(.None)
-                s.model.set_notice(.None)
-                s.import_input = paths[0].clone()
-            }
+            if s.to_import.is_empty() { s.imported = 0 }
+            for i in 0..paths.len() { s.to_import.push(paths[i].clone()) }
+            import_next(mut s, desk, mut out)
+            s.say_import_errors()
         }
+        .Picked { tag, paths } if tag == TAG_FIND_FOLDER => if !paths.is_empty() { look_in_folder(mut s, paths[0], desk, mut out) }
+        .Picked { tag, paths } if tag == TAG_FIND_ONE => {
+            let wanted = std.mem.take(mut s.finding)
+            if wanted is .Some(id) && !paths.is_empty() { found_one(mut s, id, paths[0], desk, mut out) }
+        }
+        // Whatever opens over the window takes the menu's place.
+        .OverlayChanged { now: .Some(_), .. } => { s.menu = .None; s.end_drag() }
         .Live { event: .MediaJobEvent { project_dir, job_json, .. } } => {
             if !desk.is_open(project_dir) { return }
             let parsed = try zonda_ui.panels.providers.decode_media_job(job_json)
@@ -363,7 +642,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
                 s.has_video_gen_job = true
             }
         }
-        .Answer { tag, result } => on_answer(mut s, tag, result, desk, mut out)
+        .Answer { tag, result } => { on_answer(mut s, tag, result, desk, mut out); go_on_importing(mut s, desk, mut out) }
         .Refused { tag, .. } => on_refused(mut s, tag)
         _ => {}
     }
@@ -375,6 +654,8 @@ priv fn on_refused(mut s: State, tag: str) {
         return
     }
     let .Some(kind) = s.in_flight.remove(tag) else { return }
+    s.to_import.clear()
+    s.import_errors.clear()
     s.requests_in_flight = if s.requests_in_flight > 0 { s.requests_in_flight - 1 } else { 0 }
     match kind {
         .Import { .. } => s.pending_import_path = .None
@@ -391,7 +672,13 @@ priv fn on_answer(
     desk: zonda_ui.Desk,
     mut out: zonda_ui.Out,
 ) {
-    if tag == TAG_BROWSE_IMPORT {
+    if tag == TAG_ADD {
+        let id = std.mem.take(mut s.adding)
+        if result is .Err(reason) { s.refuse(id ?? "", reason, desk) }
+        return
+    }
+
+    if tag == TAG_BROWSE_IMPORT || tag == TAG_FIND_FOLDER || tag == TAG_FIND_ONE {
         // File picker launch/poll error; leave existing input intact.
         if result is .Err(reason) {
             let msg = desk.say_about("media-import-failed", "reason", reason)
@@ -461,6 +748,7 @@ priv fn on_answer(
                             if !desk.is_open(project_dir) || !desk.is_open(reply.project_dir) { return }
                             if reply.media_kind == .Font {
                                 if reply.font_family is .Some(fam) {
+                                    s.list_state += 1
                                     s.imported_fonts_by_sha.insert(
                                         reply.media_sha256.clone()
                                         zonda.doc.ImportedFont {
@@ -485,17 +773,18 @@ priv fn on_answer(
                             }
                             let args = zonda.i18n.Args.new()
                             args.text("name", display_name)
-                            s.model.set_notice(.Some(desk.say_with("media-import-success-notice", args)))
+                            s.imported += 1
+                            s.model.set_notice(.Some(if s.imported > 1 { count_words(desk, "media-import-many-notice", s.imported) } else { desk.say_with("media-import-success-notice", args) }))
                             sync_headless_mirror_if_needed(desk, mut out, reply.project_dir, reply.revision, .Some(reply.missing_media_count))
                         }
                         .Err(err) => {
-                            restore_if_empty(mut s.import_input, pending)
+                            s.restore_import(pending)
                             report_media_error(mut s, desk, mut out, project_dir, "media-import-failed", err.message())
                         }
                     }
                 }
                 .Err(reason) => {
-                    restore_if_empty(mut s.import_input, pending)
+                    s.restore_import(pending)
                     report_media_error(mut s, desk, mut out, project_dir, "media-import-failed", reason)
                 }
             }
@@ -522,13 +811,13 @@ priv fn on_answer(
                             sync_headless_mirror_if_needed(desk, mut out, reply.project_dir, reply.revision, .Some(reply.remaining_missing_count))
                         }
                         .Err(err) => {
-                            restore_if_empty(mut s.relink_input, pending)
+                            s.restore_relink(pending)
                             report_media_error(mut s, desk, mut out, project_dir, "media-relink-failed", err.message())
                         }
                     }
                 }
                 .Err(reason) => {
-                    restore_if_empty(mut s.relink_input, pending)
+                    s.restore_relink(pending)
                     report_media_error(mut s, desk, mut out, project_dir, "media-relink-failed", reason)
                 }
             }
@@ -564,6 +853,25 @@ priv fn on_answer(
             }
         }
     }
+}
+
+fn count_words(desk: zonda_ui.Desk, key: str, count: u64) -> str {
+    let args = zonda.i18n.Args.new()
+    args.number("count", count.cast_signed())
+    desk.say_with(key, args)
+}
+
+/// A typed path that didn't work is there again to be changed.
+priv fn State.restore_import(mut s: State, pending: Option<str>) {
+    if pending is .None { return }
+    restore_if_empty(mut s.import_input, pending)
+    s.path_for = .Some(.Import)
+}
+
+priv fn State.restore_relink(mut s: State, pending: Option<str>) {
+    if pending is .None { return }
+    restore_if_empty(mut s.relink_input, pending)
+    if s.path_for is .None { s.path_for = .Some(.Relink) }
 }
 
 priv fn restore_if_empty(mut field: str, pending: Option<str>) {
@@ -618,3 +926,4 @@ priv fn sync_headless_mirror_if_needed(
         out.ask(.OpenProject { path: project_dir.clone() })
     }
 }
+

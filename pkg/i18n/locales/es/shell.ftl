@@ -317,22 +317,8 @@ canvas-tx-scale-layer = Escalar capa
 canvas-selection-readout = Capa { $name } · X { $x } · Y { $y } · Escala { $scaleX }% × { $scaleY }%
 
 # Gestión de entregables en la barra lateral izquierda (U3a)
-deliverables-create-name-placeholder = Nombre del nuevo entregable…
-deliverables-create-static = + Estática
-deliverables-create-static-tooltip = Nuevo entregable estático: una imagen o un conjunto de páginas
-deliverables-create-timed = + Temporal
-deliverables-create-timed-tooltip = Nuevo entregable temporal: un vídeo con línea de tiempo
 deliverables-rename-button = Renombrar
-deliverables-rename-tooltip = Renombrar entregable { $name }
 deliverables-rename-placeholder = Nuevo nombre…
-deliverables-rename-confirm = Guardar
-deliverables-rename-cancel = Cancelar
-deliverables-empty-hint = Aún no hay entregables. Crea un entregable estático o temporal arriba.
-deliverables-default-page-name = Página 1
-deliverables-default-static-name = Entregable estático { $index }
-deliverables-default-timed-name = Entregable temporal { $index }
-deliverables-tx-create-static = Crear entregable estático
-deliverables-tx-create-timed = Crear entregable temporal
 deliverables-tx-rename = Renombrar entregable
 deliverables-active-indicator = { $name } · { $kind }
 deliverables-active-none = Sin entregable activo
@@ -403,7 +389,7 @@ layers-kind-image = Imagen
 layers-kind-text = Texto
 layers-kind-image-label = Capa de imagen
 layers-kind-text-label = Capa de texto
-layers-empty-no-composition = Aún no hay composición.
+layers-empty-no-composition = Aquí aparecerá de qué está hecha tu salida.
 layers-empty-page = Aún no hay capas en esta página.
 layers-empty-timed = Aún no hay pistas en esta composición temporal.
 layers-timed-readonly-hint = Edita los clips en la línea de tiempo.
@@ -424,9 +410,9 @@ layers-lock-lock-tooltip = Bloquear capa { $name }
 layers-lock-unlock-tooltip = Desbloquear capa { $name }
 layers-locked-badge = Bloqueada
 layers-move-up-label = Subir capa
-layers-move-up-tooltip = Subir { $name } en el orden de apilamiento
+layers-move-up-tooltip = Trae { $name } un lugar hacia delante, Alt+Arriba
 layers-move-down-label = Bajar capa
-layers-move-down-tooltip = Bajar { $name } en el orden de apilamiento
+layers-move-down-tooltip = Lleva { $name } un lugar hacia atrás, Alt+Abajo
 layers-tx-toggle-visibility = Alternar visibilidad de capa
 layers-tx-toggle-lock = Alternar bloqueo de capa
 layers-tx-reorder = Reordenar capa
@@ -894,13 +880,13 @@ audio-synth-completed-notice = Locución generada en { $path }.
 audio-synth-failed-notice = Error al generar la locución: { $reason }
 copy-doc-err-invalid-voiceover-request = Este texto no se puede convertir en voz así.
 
-# Generación de video con IA (video_gen)
-cmd-media-generate-video-title = Generar video
-video-gen-trigger-button = Generar video
-video-gen-drawer-title = Generar video
+# Generación de vídeo con IA (video_gen)
+cmd-media-generate-video-title = Generar vídeo
+video-gen-trigger-button = Generar vídeo
+video-gen-drawer-title = Generar vídeo
 video-gen-drawer-close = Cerrar
 video-gen-prompt-label = Descripción
-video-gen-prompt-placeholder = Describe el clip de video que quieres generar…
+video-gen-prompt-placeholder = Describe el clip de vídeo que quieres generar…
 video-gen-aspect-ratio-label = Relación de aspecto
 video-gen-aspect-ratio-placeholder = 16:9
 video-gen-duration-label = Duración (s)
@@ -915,18 +901,18 @@ video-gen-track-id-label = ID de pista destino (opcional)
 video-gen-track-id-placeholder = pista-v1
 video-gen-timeline-start-label = Posición inicial (ticks): { $ticks }
 video-gen-place-on-timeline-label = Colocar en la línea de tiempo
-video-gen-submit-button = Generar video
-video-gen-jobs-heading = Trabajos de generación de video
-video-gen-jobs-empty = Todavía no hay trabajos de generación de video en este proyecto.
-video-gen-err-empty-prompt = Escribe una descripción antes de generar un video.
+video-gen-submit-button = Generar vídeo
+video-gen-jobs-heading = Trabajos de generación de vídeo
+video-gen-jobs-empty = Todavía no hay trabajos de generación de vídeo en este proyecto.
+video-gen-err-empty-prompt = Escribe una descripción antes de generar un vídeo.
 video-gen-err-prompt-too-long = La descripción supera el límite máximo de 4096 bytes.
 video-gen-err-invalid-aspect-ratio = La relación de aspecto debe usar formato W:H positivo (por ejemplo 16:9).
 video-gen-err-invalid-duration = La duración debe ser un número entero de segundos entre 1 y 60.
 video-gen-err-invalid-seed = La semilla debe ser un número entero no negativo.
 video-gen-err-negative-start-ticks = La posición inicial en la línea de tiempo no puede ser negativa.
-video-gen-err-no-timed-deliverable = Selecciona o crea un entregable de video antes de colocar un clip en la línea de tiempo.
+video-gen-err-no-timed-deliverable = Selecciona o crea un entregable de vídeo antes de colocar un clip en la línea de tiempo.
 video-gen-err-invalid-field = Uno o más identificadores opcionales no son válidos.
-video-gen-started-notice = Trabajo de generación de video { $jobId } iniciado.
+video-gen-started-notice = Trabajo de generación de vídeo { $jobId } iniciado.
 
 # Borrado Mágico y Relleno Generativo (inpaint_edit) Modo de máscara
 inpaint-mask-overlay-title = Marca lo que debe cambiar
@@ -998,6 +984,86 @@ palette-clip-later = Mover después
 palette-clip-remove = Quitar y cerrar el hueco
 cmd-look-light = Cambiar al aspecto claro
 cmd-look-dark = Cambiar al aspecto oscuro
+
+# R3: the left pane, Project and Media.
+outputs-new = Nueva
+outputs-new-tooltip = Crear algo nuevo
+outputs-empty = ¿Qué quieres hacer? Aparecerá aquí.
+outputs-new-carousel = Carrusel
+outputs-new-poster = Póster
+outputs-new-reel = Reel vertical
+outputs-new-wide = Vídeo horizontal
+outputs-about-carousel = Páginas para deslizar
+outputs-about-poster = Una sola imagen
+outputs-about-reel = Vídeo vertical
+outputs-about-wide = Para YouTube y la web
+outputs-tx-new-carousel = Nuevo carrusel
+outputs-tx-new-poster = Nuevo póster
+outputs-tx-new-reel = Nuevo reel
+outputs-tx-new-wide = Nuevo vídeo horizontal
+outputs-page-word = Página
+outputs-kind-carousel = Carrusel
+outputs-kind-poster = Póster
+outputs-kind-reel = Reel
+outputs-kind-video = Vídeo
+outputs-long-carousel = { $count ->
+    [one] Carrusel, 1 página
+   *[other] Carrusel, { $count } páginas
+}
+outputs-long-reel = { $count ->
+    [one] Reel, 1 segundo
+   *[other] Reel, { $count } segundos
+}
+outputs-long-video = { $count ->
+    [one] Vídeo, 1 segundo
+   *[other] Vídeo, { $count } segundos
+}
+outputs-more = Qué hacer con { $name }
+outputs-more-tooltip = Renombrar, duplicar o eliminar
+outputs-rename-help = Intro guarda el nombre nuevo; Escape deja el anterior
+outputs-duplicate = Duplicar
+outputs-delete = Eliminar
+outputs-copy-name = { $name } (copia)
+outputs-tx-duplicate = Duplicar { $name }
+outputs-tx-delete = Eliminar { $name }
+layers-caption-words = { $count ->
+    [one] { $count } palabra
+   *[other] { $count } palabras
+}
+media-heading = En este proyecto
+media-import-short = Importar
+media-working = Un momento…
+media-more = Más formas de obtener archivos
+media-generate-picture = Generar una imagen…
+media-generate-video = Generar un vídeo…
+media-set-up-video = Configurar la generación de vídeo…
+media-type-path = Escribir la ruta de un archivo…
+media-type-folder = Escribir la carpeta de los que faltan…
+media-empty = Las imágenes, los vídeos, los sonidos y las fuentes que importes aparecen aquí, listos para usarlos en tus salidas. Tus archivos quedan como están.
+media-empty-import = Importar archivos…
+media-cant-find-why = Se movieron, se renombraron o se borraron. Elige la carpeta donde están ahora.
+media-find-button = Buscarlos…
+media-find-folder-title = Carpeta con los archivos que faltan
+media-find-one-title = ¿Dónde está ahora este archivo?
+media-picture-coming = Su imagen está en camino
+media-tx-add = Añadir { $name }
+media-add-failed = No se pudo añadir: { $reason }
+media-cant-no-output = Crea primero una salida
+media-cant-reading = Leyéndolo…
+media-cant-unreadable = No se puede leer
+media-cant-needs-reel = Va en un reel
+media-cant-needs-text = Elige un texto
+media-cant-text-locked = Texto bloqueado
+media-cant-font-bound = La marca la define
+media-cant-refused = No se pudo añadir
+media-cant-find = { $count ->
+    [one] No se encuentra 1 archivo
+   *[other] No se encuentran { $count } archivos
+}
+media-import-many-notice = { $count ->
+    [one] Se importó 1 archivo
+   *[other] Se importaron { $count } archivos
+}
 
 # R5: el reproductor, la línea de tiempo, la transcripción, la máscara y la exportación
 r5-player-play = Reproducir
@@ -1174,7 +1240,6 @@ start-reel = Reel
 start-reel-about = Video vertical
 start-wide = Video horizontal
 start-wide-about = Para YouTube y la web
-start-page-name = Página { $number }
 start-using = Usando { $name }. Escribe lo que quieres en la barra de arriba y lo hace.
 start-change = Cambiar
 start-no-ai = No hay ninguna IA conectada. Puedes hacerlo todo a mano.

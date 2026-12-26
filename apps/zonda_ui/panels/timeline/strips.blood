@@ -46,6 +46,8 @@ pub enum TimelineCacheError {
     Render(zonda.picture.PictureError)
     Io { path: str, reason: str }
     InvalidParam { field: str, reason: str }
+    /// Whoever asked said to stop.
+    Stopped
 }
 
 pub fn TimelineCacheError.message(e: TimelineCacheError) -> str {
@@ -55,6 +57,7 @@ pub fn TimelineCacheError.message(e: TimelineCacheError) -> str {
         .Render(r) => "image encode/decode error: ${r.message()}",
         .Io { path, reason } => "I/O error at `$path`: $reason",
         .InvalidParam { field, reason } => "invalid cache parameter `$field`: $reason",
+        .Stopped => "nobody waits for it now",
     }
 }
 
@@ -117,6 +120,18 @@ pub struct TimelineCacheContentKey {
 pub struct TimelineCacheJob {
     pub key: TimelineCacheContentKey
     pub media: zonda.doc.SmartMedia
+    /// Nothing is read for this one. It says that `key.project_dir` is the open project from now on, or that
+    /// none is when it is empty. What waits for another one is dropped, and a long sound of it goes no further.
+    pub opened: bool = false
+}
+
+/// See `TimelineCacheJob.opened`.
+fn opened_job(project_dir: str) -> TimelineCacheJob {
+    TimelineCacheJob {
+        key: TimelineCacheContentKey { project_dir: project_dir.clone(), media_id: "", media_sha256: "", kind: .OverlayImage, source_in: zonda.time.ZERO, source_duration: zonda.time.ZERO }
+        media: zonda.doc.SmartMedia { id: "", kind: .Image, storage: .CopiedAsset, asset_path: "", sha256: "", size_bytes: 0, width: 0, height: 0 }
+        opened: true
+    }
 }
 
 /// Completed RGBA8 visual strip produced by [`TimelineCacheWorker`].
@@ -338,11 +353,34 @@ pub fn cache_worker_work(
     jobs: std.sync.Channel<TimelineCacheJob>,
     results: std.sync.Channel<TimelineCacheResult>,
 ) needs { std.sys.Fs, frames.FramesFfi, mix.MixFfi } {
+    let waiting: Vec<TimelineCacheJob> = []
     loop {
-        let got = try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
-        let result = execute_cache_job(got)
+        if waiting.is_empty() {
+            let got = try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+            let _ = let_in(move got, mut waiting, results)
+            continue
+        }
+        if jobs.is_closed() { return }
+        let .Some(job) = waiting.try_remove(0) else { continue }
+        let left = false
+        let result = execute_cache_job(job) {
+            while jobs.try_recv() is .Ok(more) { if let_in(move more, mut waiting, results) != job.key.project_dir { left = true } }
+            left || jobs.is_closed()
+        }
         if results.try_send(move result) is .Err(_) { return }
     }
+}
+
+/// Puts `job` to those that wait, or drops of these what no open project needs. Returns the folder of the
+/// project that is open as far as `job` tells.
+priv fn let_in(move job: TimelineCacheJob, mut waiting: Vec<TimelineCacheJob>, results: std.sync.Channel<TimelineCacheResult>) -> str {
+    let here = job.key.project_dir.clone()
+    if !job.opened { waiting.push(move job); return here }
+    for old in move std.mem.replace(mut waiting, []) {
+        if old.key.project_dir == here { waiting.push(move old); continue }
+        let _ = results.try_send(TimelineCacheResult { key: old.key.clone(), width: 0u32, height: 0u32, rgba: [], from_disk_cache: false, failed: true })
+    }
+    here
 }
 
 /// Drops queued decode jobs and closes the job channel so `cache_worker_work` exits promptly
@@ -352,7 +390,8 @@ pub fn stop_strip_jobs(jobs: std.sync.Channel<TimelineCacheJob>) {
     std.sync.Channel.close(jobs)
 }
 
-priv fn execute_cache_job(job: TimelineCacheJob) -> TimelineCacheResult needs { std.sys.Fs, frames.FramesFfi, mix.MixFfi } {
+/// `stop` is asked now and then during what takes long.
+priv fn execute_cache_job(job: TimelineCacheJob, stop: || -> bool) -> TimelineCacheResult needs { std.sys.Fs, frames.FramesFfi, mix.MixFfi } {
     let key = job.key.clone()
     match key.kind {
         .VideoFilmstrip => {
@@ -417,7 +456,8 @@ priv fn execute_cache_job(job: TimelineCacheJob) -> TimelineCacheResult needs { 
                 key.source_in,
                 key.source_duration,
                 DEFAULT_WAVEFORM_BINS,
-            )
+                mut Heard {},
+            ) { _last => stop() }
             match res {
                 .Ok(wf) => {
                     let rgba = render_waveform_rgba(
@@ -1034,7 +1074,8 @@ priv fn load_or_generate_waveform_peaks(
         source_in,
         source_duration,
         bin_count,
-    )?
+        mut Heard {},
+    ) { _last => false }?
 }
 
 priv fn read_cached_waveform(
@@ -1067,12 +1108,18 @@ priv fn read_cached_waveform(
     .Some(CachedWaveform { cache_path: path.clone(), peaks: parsed.peaks, from_cache: true })
 }
 
+/// `stop` is asked between two parts of a long sound. When it says yes, nothing is made.
+///
+/// `stop` is asked before each part of a long sound, and with true before the file is written. Then it fails with
+/// `.Stopped`, and called again with the same `heard` it goes on where it was.
 fn load_or_generate_waveform_peaks_for_media(
     project_dir: str,
     media: zonda.doc.SmartMedia,
     source_in: zonda.time.Ticks,
     source_duration: zonda.time.Ticks,
     bin_count: u64,
+    mut heard: Heard,
+    stop: |bool| -> bool,
 ) -> CachedWaveform needs { std.sys.Fs, mix.MixFfi } fails { TimelineCacheError } {
     if bin_count == 0u64 || bin_count > MAX_WAVEFORM_BINS {
         fail TimelineCacheError.InvalidParam {
@@ -1107,8 +1154,10 @@ fn load_or_generate_waveform_peaks_for_media(
     }
 
     let source_path = resolve_media_path(project_dir, media)?
-    let pcm = decode_audio_window(source_path, source_in, source_duration)?
-    let peaks = compute_waveform_peaks(pcm.samples.view_of(), bin_count)
+    let of = std.path.join(waveforms_dir, file_name)
+    if heard.of != of { heard = Heard { of } }
+    let peaks = peaks_of_source(source_path, source_in, source_duration, bin_count, WAVEFORM_PART_FRAMES, mut heard) { stop(false) }?
+    if stop(true) { fail TimelineCacheError.Stopped }
     let payload = WaveformPeakCache {
         schema_version: WAVEFORM_CACHE_SCHEMA_VERSION,
         media_sha256: media.sha256.clone(),
@@ -1122,6 +1171,66 @@ fn load_or_generate_waveform_peaks_for_media(
     let json_bytes = std.bytes.of_str(json)
     let cache_path = write_file_atomic_in_dir(waveforms_dir, file_name, json_bytes.view_of())?
     CachedWaveform { cache_path, peaks, from_cache: false }
+}
+
+/// So much of a sound is decoded at once, for a whole hour of it would fill the memory.
+const WAVEFORM_PART_FRAMES: u64 = 60 * 48_000
+
+/// How far a long sound was read, and how loud it is up to there. `of` says which one.
+struct Heard { of: str = "", frames: u64 = 0, peaks: Vec<f32> = [] }
+
+/// How loud the range is in each of `bin_count` parts of it. A long one is decoded a part at a time.
+fn peaks_of_source(
+    source_path: str,
+    source_in: zonda.time.Ticks,
+    source_duration: zonda.time.Ticks,
+    bin_count: u64,
+    part: u64,
+    mut heard: Heard,
+    stop: || -> bool,
+) -> Vec<f32> needs { mix.MixFfi } fails { TimelineCacheError } {
+    let range: Option<(u64, u64)> = try {
+        let end = source_in.checked_add(source_duration)?
+        (mix.ticks_to_sample_floor(source_in, mix.TARGET_AUDIO_SAMPLE_RATE)?, mix.ticks_to_sample_ceil(end, mix.TARGET_AUDIO_SAMPLE_RATE)?)
+    }
+    let (start, end) = match range { .Some(both) => both, .None => fail TimelineCacheError.InvalidParam { field: "source_range", reason: "waveform range is out of bounds" } }
+    if end - start <= part {
+        let pcm = decode_audio_window(source_path, source_in, source_duration)?
+        return compute_waveform_peaks(pcm.samples.view_of(), bin_count)
+    }
+    if heard.peaks.len() != bin_count { heard.peaks = Vec.filled(bin_count, 0.0f32); heard.frames = 0 }
+    let at = start + heard.frames
+    while at < end {
+        if stop() { fail TimelineCacheError.Stopped }
+        let to = std.num.min(at + part, end)
+        let got = try mix.decode_audio_window_48k_stereo(source_path, at, .Some(to))
+        let pcm = match got {
+            .Ok(one) => one
+            // Some files end before they say, and what was heard until there is still right.
+            .Err(err) => { if at == start { fail TimelineCacheError.Media(err.message()) }; break }
+        }
+        if pcm.samples.is_empty() { break }
+        add_peaks(mut heard.peaks, pcm.samples.view_of(), at - start, end - start)
+        at = to
+        heard.frames = at - start
+    }
+    let peaks = heard.peaks.clone()
+    for one in mut peaks { one = std.f32.round(one * 10_000.0f32) / 10_000.0f32 }
+    peaks
+}
+
+/// Raises `peaks`, which stand for `frames` frames in all, to what `samples` have from frame `first` on.
+priv fn add_peaks(mut peaks: Vec<f32>, samples: [f32], first: u64, frames: u64) {
+    let bins = peaks.len()
+    for i in 0..samples.len / 2 {
+        // The bin whose first frame, as `compute_waveform_peaks` rounds it, is the last at or before this one.
+        let bin = std.num.min(((first + i + 1) * bins - 1) / frames, bins - 1)
+        for sample in [samples[i * 2], samples[i * 2 + 1]] {
+            if !std.f32.is_finite(sample) { continue }
+            let loud = std.f32.clamp(std.f32.abs(sample), 0.0f32, 1.0f32)
+            if loud > peaks[bin] { peaks[bin] = loud }
+        }
+    }
 }
 
 priv fn decode_audio_window(

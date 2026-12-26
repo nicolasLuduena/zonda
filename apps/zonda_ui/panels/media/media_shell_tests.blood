@@ -1,0 +1,662 @@
+/// The Media tab in the whole window: what pressing a file and dragging it do together with the canvas and the
+/// timeline, and how files get there.
+namespace zonda_ui.panels.media
+
+priv const DIR: str = "/projects/MediaStudio"
+
+/// A poster with a text and a picture, a reel of two seconds with one video, and a file of each kind.
+priv const POSTER_AND_REEL: str = """
+    {"schema_version":1,"title":"Media Studio","created_at":"2026-12-16T00:00:00Z","updated_at":"2026-12-16T00:00:00Z",
+     "media":{"m-badge":{"id":"m-badge","kind":"image","storage":"copied_asset","asset_path":"assets/badge.png","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","size_bytes":512,"width":64,"height":48},
+       "m-wide":{"id":"m-wide","kind":"image","storage":"copied_asset","asset_path":"assets/wide sky.png","sha256":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","size_bytes":512,"width":640,"height":100},
+       "m-video":{"id":"m-video","kind":"video","storage":"copied_asset","asset_path":"assets/reel.mp4","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","size_bytes":1024,"width":128,"height":96,"duration":1411200000},
+       "m-song":{"id":"m-song","kind":"audio","storage":"path_reference","asset_path":"/music/song.m4a","sha256":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","size_bytes":1024,"width":0,"height":0,"duration":7056000000}},
+     "compositions":{
+       "comp-poster":{"id":"comp-poster","name":"Poster","body":{"kind":"static","pages":[
+         {"id":"page-1","name":"Page 1","width":320,"height":240,"background":{"r":0.0,"g":0.0,"b":0.0,"a":1.0},"layers":[
+           {"id":"layer-m-badge","name":"Badge","visible":true,"locked":false,"opacity":1.0,"transform":{"x":160.0,"y":120.0,"scale_x":1.0,"scale_y":1.0,"rotation_deg":0.0},"content":{"kind":"image","media_id":"m-badge"}}]}]}},
+       "comp-reel":{"id":"comp-reel","name":"Reel","body":{"kind":"timed","timeline":{"width":128,"height":96,"background":{"r":0.0,"g":0.0,"b":0.0,"a":1.0},"frame_rate":{"num":30,"den":1},"duration":1411200000,"tracks":[
+         {"id":"track-v1","name":"Video 1","kind":"video","visible":true,"clips":[
+           {"id":"clip-v1","name":"Hero Shot","media_id":"m-video","timeline_in":0,"duration":705600000,"source_in":0,"playback_rate":{"num":1,"den":1},"opacity":1.0,"transform":{"x":64.0,"y":48.0,"scale_x":1.0,"scale_y":1.0,"rotation_deg":0.0}}]}]}}}},
+     "deliverables":{
+       "a-poster":{"id":"a-poster","name":"Poster","composition_id":"comp-poster","format":"png","width":320,"height":240},
+       "b-reel":{"id":"b-reel","name":"Reel","composition_id":"comp-reel","format":"mp4","width":128,"height":96}}}
+    """
+
+/// The song isn't where it was.
+priv const SONG_GONE: str = "[{\"media_id\":\"m-song\",\"kind\":\"audio\",\"storage\":\"path_reference\",\"last_known_sha256\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"expected_path\":\"/music/song.m4a\",\"last_known_size_bytes\":1024,\"reason\":\"not_found\"}]"
+
+priv fn picture_of(move project: zonda.doc.Project, revision: u64, missing: str) -> zonda_ui.Picture fails { zonda.doc.DocError } {
+    let json = project.to_json_pretty()?
+    zonda_ui.Picture {
+        recent: [zonda_ui.Recent { path: DIR, title: "Media Studio" }]
+        mirror: .Some(zonda_ui.Mirror { project_dir: DIR, revision, project: move project, project_json: move json, missing_media: parse_missing_media_json(missing).len(), missing_media_json: missing.clone() })
+        ws_live: true, commands_json: "", enabled_commands: []
+    }
+}
+
+/// The window with the Media tab open beside this output.
+priv fn media_window(output: str, missing: str = "[]", project_json: str = POSTER_AND_REEL) -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails { zonda.i18n.Error, zonda.doc.DocError, probe.Refused } {
+    let shell = zonda_ui.Shell.new(zonda_ui.LaunchConfig { deliverable: .Some(output.clone()), layout: .Some(.EditorFirst) }, true)?
+    let s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg> = probe.Stage.open(move shell, zonda_ui.WINDOW_W, zonda_ui.WINDOW_H)
+    s.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: picture_of(zonda.doc.Project.from_json_str(project_json)?, 1, missing)? })
+    s.scene.invalidate()
+    s.pass(0.1)
+    s.play("[{\"key\": \"left-tab-media\"}]")?
+    s.pass(0.1)
+    s.app.errands.clear()
+    s
+}
+
+/// Every edit that waits to be sent, as it is sent.
+priv fn sent(s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> Vec<str> {
+    let all: Vec<str> = []
+    for e in s.app.errands { if e.ask is .Edit { transaction, .. } { all.push(transaction.clone()) } }
+    all
+}
+
+/// Whether anything was asked of the daemon, or of the thread that makes previews with it.
+priv fn asked_nobody(s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> bool { s.app.errands.is_empty() && s.app.previews.wished is .None && !s.app.previews.is_waiting() }
+
+/// Where the dragged file's own picture lies on the canvas.
+priv fn laid(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> Option<[f64; 4]> { if s.tree().find("media-on-canvas") is .Some(e) { .Some(e.rect) } else { .None } }
+
+/// Presses the file and moves it to this place, with one frame after it.
+priv fn drag_to(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, key: str, x: f32, y: f32) fails { probe.Refused } {
+    let (fx, fy) = middle(mut s, key)?
+    s.scene.input(mut s.app, .Move { x: fx, y: fy })
+    zonda_ui.look(mut s)
+    s.scene.input(mut s.app, .Down { x: fx, y: fy })
+    s.scene.input(mut s.app, .Move { x, y })
+    s.pass(0.05)
+}
+
+priv fn middle(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, key: str) -> (f32, f32) fails { probe.Refused } {
+    let r = s.get(key)?.rect
+    ((r[0] + r[2] / 2.0).to_f32(), (r[1] + r[3] / 2.0).to_f32())
+}
+
+priv fn point(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, key: str) fails { probe.Refused } {
+    let (x, y) = middle(mut s, key)?
+    s.scene.input(mut s.app, .Move { x, y })
+    zonda_ui.look(mut s)
+}
+
+priv fn commands_of(json: str) -> Vec<zonda.proto.Command> fails { zonda.proto.ProtoError } { zonda.proto.Transaction.from_json_str(json)?.commands }
+
+/// What adding the file does where the window is now.
+priv fn placed(s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, id: str, known: Known, spot: Spot = Spot {}) -> Vec<zonda.proto.Command> fails { CantPlace } {
+    let .Some(m) = s.app.desk.mirror else { fail .NoOutput }
+    let .Some(media) = m.project.media.lookup(id) else { fail .Missing }
+    placing(s.app.desk, media, known, spot)?.commands
+}
+
+priv fn why_not(s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, id: str, known: Known = Known {}) -> Option<CantPlace> { if (try placed(s, id, known)) is .Err(c) { .Some(c) } else { .None } }
+
+test "pointing at a file and going to it with Tab only light it up, and a press adds it" {
+    let s = media_window("a-poster")?
+    point(mut s, "media-item-m-badge")?
+    s.pass(1.0)
+    zonda_ui.look(mut s)
+    assert asked_nobody(s) && s.get("media-item-m-badge")?.hover && s.get("media-item-m-badge")?.help is .None && s.app.tip.shown is .None
+    s.play("[{\"key\": \"media-item-m-badge\"}]")?
+    let all = sent(s)
+    assert all.len() == 1 && s.app.previews.wished is .None
+    let .AddLayer { composition_id, page_id, layer } = commands_of(all[0])?[0] else { assert false; return }
+    assert composition_id == "comp-poster" && page_id == "page-1"
+    // In the middle, as large as it is, under a name that no other layer has.
+    assert layer.id == "layer-m-badge-2" && layer.name == "badge" && layer.transform.x == 160.0 && layer.transform.y == 120.0 && layer.transform.scale_x == 1.0
+    // Adding it picks nothing.
+    assert s.app.desk.layout.selection.selected_layer_id is .None
+
+    let t = media_window("a-poster")?
+    t.scene.input(mut t.app, .Move { x: 700.0, y: 5.0 })
+    let found = false
+    for _ in 0u64..60 {
+        t.play("[{\"type\": \"key\", \"name\": \"Tab\"}]")?
+        zonda_ui.look(mut t)
+        if t.tree().elements.any(|e| e.focused && (e.name ?? "").starts_with("media-item-")) { found = true; break }
+    }
+    assert found && asked_nobody(t)
+    t.play("[{\"type\": \"key\", \"name\": \"Enter\"}]")?
+    assert sent(t).len() == 1
+}
+
+test "a file dropped on the page lands there, and one dropped elsewhere nowhere" {
+    let s = media_window("a-poster")?
+    let (x, y) = middle(mut s, "media-item-m-badge")?
+    let (cx, cy) = middle(mut s, "canvas-gpu-viewport")?
+    drag_to(mut s, "media-item-m-badge", x + 60.0, y)?
+    // Over the pane it goes nowhere yet, but is on its way.
+    assert s.tree().find("media-dragged") is .Some(_) && laid(mut s) is .None
+    s.scene.input(mut s.app, .Move { x: cx + 40.0, y: cy })
+    s.pass(0.05)
+    let .Some(seen) = laid(mut s) else { assert false; return }
+    assert s.tree().find("media-dragged") is .None && asked_nobody(s)
+    s.scene.input(mut s.app, .Up { x: cx + 40.0, y: cy })
+    s.pass(0.05)
+    let all = sent(s)
+    assert all.len() == 1 && s.app.panels.media.drag is .None
+    let .AddLayer { layer, .. } = commands_of(all[0])?[0] else { assert false; return }
+    assert layer.transform.x > 160.0 && std.f32.abs(layer.transform.y - 120.0) <= 1.0
+    // It stays where it was until the page has it.
+    assert laid(mut s) == .Some(seen)
+
+    let t = media_window("a-poster")?
+    // Let go over the pane: nothing, and it isn't a press either.
+    drag_to(mut t, "media-item-m-badge", cx, cy)?
+    t.scene.input(mut t.app, .Move { x, y: y + 30.0 })
+    t.scene.input(mut t.app, .Up { x, y: y + 30.0 })
+    t.pass(0.05)
+    assert asked_nobody(t) && laid(mut t) is .None
+
+    // Escape gives it up, wherever it is let go after that.
+    drag_to(mut t, "media-item-m-badge", cx, cy)?
+    assert laid(mut t) is .Some(_)
+    t.play("[{\"type\": \"key\", \"name\": \"Escape\"}]")?
+    t.pass(0.05)
+    assert t.app.panels.media.drag is .None && laid(mut t) is .None
+    t.scene.input(mut t.app, .Move { x: cx + 5.0, y: cy })
+    t.scene.input(mut t.app, .Up { x: cx + 5.0, y: cy })
+    t.pass(0.05)
+    assert asked_nobody(t)
+}
+
+test "a dragged file lies under the pointer in the same frame, as large as it will be, and nobody is asked" {
+    // A picture smaller than the page, one that is made to fit, and a video that fills the reel.
+    for (output, id, page_w, w, h) in [("a-poster", "m-badge", 320.0f32, 64.0f32, 48.0f32), ("a-poster", "m-wide", 320.0, 320.0, 50.0), ("b-reel", "m-wide", 128.0, 128.0, 20.0), ("b-reel", "m-video", 128.0, 128.0, 96.0)] {
+        let s = media_window(output)?
+        s.app.desk.shots.learn("m-video", "x", 1, .Nothing, .Some(false))
+        s.scene.invalidate()
+        s.pass(0.05)
+        let (cx, cy) = middle(mut s, "canvas-gpu-viewport")?
+        drag_to(mut s, "media-item-$id", cx, cy)?
+        let .Some(lies) = s.app.desk.places.lies else { assert false; return }
+        assert lies.canvas_width.to_f32() == page_w
+        let k = lies.fitted_rect[2] / page_w
+        let last = (0.0f32, 0.0f32)
+        for i in 0u64..100 {
+            let (x, y) = (cx - 50.0 + i.to_f32(), cy + (i % 7).to_f32())
+            s.scene.input(mut s.app, .Move { x, y })
+            s.pass(0.008)
+            let .Some(r) = laid(mut s) else { assert false; return }
+            // Its middle is on a whole pixel of the page, so at most half of one beside the pointer.
+            assert std.f64.abs(r[0] + r[2] / 2.0 - x.to_f64()) <= k.to_f64() / 2.0 + 0.6 && std.f64.abs(r[1] + r[3] / 2.0 - y.to_f64()) <= k.to_f64() / 2.0 + 0.6
+            assert std.f64.abs(r[2] - (w * k).to_f64()) < 0.6 && std.f64.abs(r[3] - (h * k).to_f64()) < 0.6
+            last = (x, y)
+        }
+        assert asked_nobody(s)
+        s.scene.input(mut s.app, .Up { x: last.0, y: last.1 })
+        s.pass(0.05)
+        assert s.app.errands.len() == 1 && sent(s).len() == 1 && s.app.previews.wished is .None
+
+        // What was seen is what is done.
+        let .Some(r) = laid(mut s) else { assert false; return }
+        let slot = s.get("canvas-gpu-viewport")?.rect
+        for c in commands_of(sent(s)[0])? {
+            let made: Option<zonda.doc.Transform2D> = match c { .AddLayer { layer, .. } => .Some(layer.transform), .AddClip { clip, .. } => .Some(clip.transform), .AddTrack { track, .. } => .Some(track.clips[0].transform), _ => .None }
+            let .Some(at) = made else { continue }
+            let .Some(there) = lies.canvas_to_slot_local([at.x, at.y]) else { assert false; return }
+            assert std.f64.abs(slot[0] + there[0].to_f64() - r[0] - r[2] / 2.0) < 0.6 && std.f64.abs(slot[1] + there[1].to_f64() - r[1] - r[3] / 2.0) < 0.6
+        }
+    }
+}
+
+test "a dragged file gets a sharper picture once, and shows the best that there is" {
+    provide { ui.WindowHost } {
+        let s = media_window("a-poster")?
+        let sh = ui.Window.open(zonda_ui.WINDOW_W, zonda_ui.WINDOW_H, "sharp", .Dark, .Headless { scale: .Scale1x })
+        defer { sh.close() }
+        let jobs = std.sync.Channel.new<zonda_ui.PictureJob>(0)
+        defer { std.sync.Channel.release(move jobs) }
+        let answers = std.sync.Channel.new<zonda_ui.PictureAnswer>(0)
+        defer { std.sync.Channel.release(move answers) }
+        s.app.desk.headless = false
+        let (cx, cy) = middle(mut s, "canvas-gpu-viewport")?
+        drag_to(mut s, "media-item-m-badge", cx, cy)?
+        for i in 0u64..50 {
+            s.scene.input(mut s.app, .Move { x: cx + i.to_f32(), y: cy })
+            zonda_ui.look(mut s)
+            let _ = s.app.pump_pictures(jobs, answers, mut sh)
+        }
+        let (sharp, stamp) = (0u64, "")
+        while jobs.try_recv() is .Ok(j) { if j is .Sharp { wish, w, h, .. } { sharp += 1; stamp = wish.stamp.clone(); assert w == 64u32 && h == 48u32 } }
+        assert sharp == 1 && s.app.desk.shots.sharpest("m-badge") is .None
+
+        let red = zonda.picture.RgbaImageBuffer { width: 2u32, height: 2u32, pixels: Vec.filled(16, 255u8) }
+        let _ = answers.send(zonda_ui.PictureAnswer.Sharp { project_dir: DIR, id: "m-badge", stamp: stamp.clone(), picture: red.clone() })
+        assert s.app.pump_pictures(jobs, answers, mut sh) && s.app.desk.shots.sharpest("m-badge") is .Some(_) && s.app.desk.shots.sharpest("m-wide") is .None
+        // Neither that of another state of the file nor that of another project.
+        let _ = answers.send(zonda_ui.PictureAnswer.Sharp { project_dir: DIR, id: "m-badge", stamp: "older", picture: red.clone() })
+        let _ = s.app.pump_pictures(jobs, answers, mut sh)
+        assert s.app.desk.shots.sharpest("m-badge") is .None
+        s.app.release_pictures(mut sh)
+    }
+}
+
+test "a file that was let go stays until the daemon refuses it" {
+    let s = media_window("a-poster")?
+    let (cx, cy) = middle(mut s, "canvas-gpu-viewport")?
+    drag_to(mut s, "media-item-m-badge", cx, cy)?
+    s.scene.input(mut s.app, .Up { x: cx, y: cy })
+    s.pass(0.5)
+    assert laid(mut s) is .Some(_) && !s.app.desk.shows_preview_picture() && !s.app.desk.is_previewing()
+    s.app.kept_answered(.Media, TAG_ADD, false)
+    assert s.app.take_stale()
+    s.scene.invalidate()
+    s.pass(0.05)
+    assert laid(mut s) is .None
+}
+
+test "a dragged font or sound is a small card everywhere, and over the timeline a line says when" {
+    let s = media_window("b-reel")?
+    let (cx, cy) = middle(mut s, "canvas-gpu-viewport")?
+    drag_to(mut s, "media-item-m-song", cx, cy)?
+    assert s.tree().find("media-dragged") is .Some(_) && laid(mut s) is .None && s.tree().find("media-moment") is .None
+    let ruler = s.get("video-playhead-track")?.rect
+    let (rx, ry) = ((ruler[0] + ruler[2] * 0.5).to_f32(), (ruler[1] + ruler[3] / 2.0).to_f32())
+    s.scene.input(mut s.app, .Move { x: rx, y: ry })
+    s.pass(0.05)
+    let line = s.get("media-moment")?.rect
+    // On a frame, of which there are 60.
+    assert std.f64.abs(line[0] + line[2] / 2.0 - rx.to_f64()) <= ruler[2] / 60.0 + 1.0 && line[1] == ruler[1] && asked_nobody(s)
+    // It is of a kind that is painted, which a spacer isn't.
+    let (t, d) = (s.tree(), s.scene.slab.v.decl)
+    let .Some(i) = t.elements.find_index(|e| e.name == .Some("media-moment")) else { assert false; return }
+    assert !(d.kind[i] is .Spacer) && d.style_of(i).bg == .Some(s.app.desk.theme.accent)
+}
+
+test "a drag keeps to 120 frames a second" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemStdio } {
+        // As many files as are all there at once.
+        let project = zonda.doc.Project.from_json_str(POSTER_AND_REEL)?
+        let .Some(one) = project.media.lookup("m-badge") else { assert false; return }
+        for i in 100u64..155 { project.media.insert("z$i", zonda.doc.SmartMedia { id: "z$i", asset_path: "assets/z$i.png", ..one.clone() }) }
+        let s = media_window("a-poster", "[]", project.to_json_pretty()?)?
+        let (cx, cy) = middle(mut s, "canvas-gpu-viewport")?
+        drag_to(mut s, "media-item-m-badge", cx, cy)?
+        let fake = ui.FakeShell {}
+        let took: Vec<u64> = []
+        for i in 0u64..120 {
+            let before = std.sys.Clock.now()
+            s.scene.input(mut s.app, .Move { x: cx - 60.0 + i.to_f32(), y: cy })
+            let _ = s.app.follow(probe.Under.of(s.scene, zonda_ui.watched()))
+            let _ = s.scene.step(s.app, mut fake, ui.OutlineText {})
+            took.push(std.sys.Clock.now() - before)
+        }
+        assert laid(mut s) is .Some(_) && asked_nobody(s)
+        std.Vec.sort(mut took)
+        std.sys.Stdio.eprintln("a frame of a drag: quarter ${took[30] / 1000}us, middle ${took[60] / 1000}us, slowest ${took[119] / 1000}us")
+        // Other tests run beside this one and take the processor away, so only the quicker frames say what one costs.
+        assert took[30] < 8_333_333
+    }
+}
+
+test "a file dropped on the timeline begins there, on a frame" {
+    let s = media_window("b-reel")?
+    let (x, y) = middle(mut s, "media-item-m-badge")?
+    let ruler = s.get("video-playhead-track")?.rect
+    let (rx, ry) = ((ruler[0] + ruler[2] * 0.26).to_f32(), (ruler[1] + ruler[3] / 2.0).to_f32())
+    s.scene.input(mut s.app, .Move { x, y })
+    zonda_ui.look(mut s)
+    s.scene.input(mut s.app, .Down { x, y })
+    s.scene.input(mut s.app, .Move { x: rx, y: ry })
+    s.scene.input(mut s.app, .Up { x: rx, y: ry })
+    s.pass(0.05)
+    let all = sent(s)
+    assert all.len() == 1
+    let .AddTrack { track, .. } = commands_of(all[0])?[0] else { assert false; return }
+    let start = track.clips[0].timeline_in.value
+    // A quarter of two seconds, and 30 frames a second.
+    assert start % (zonda.time.TICKS_PER_SECOND / 30) == 0 && start > zonda.time.TICKS_PER_SECOND * 4 / 10 && start < zonda.time.TICKS_PER_SECOND * 6 / 10
+}
+
+test "what can't be added says why and does nothing" {
+    let s = media_window("a-poster")?
+    let video = s.get("media-item-m-video")?
+    assert video.disabled && (video.description ?? "").contains(s.app.desk.say("media-cant-needs-reel"))
+    s.play("[{\"key\": \"media-item-m-video\"}]") ?? {}
+    assert asked_nobody(s)
+    // The tile itself has all of it.
+    assert s.get("media-row-meta-m-video")?.text == .Some(s.app.desk.say("media-cant-needs-reel"))
+    assert why_not(s, "m-song") == .Some(.NeedsReel) && why_not(s, "m-badge", Known { missing: true }) == .Some(.Missing) && why_not(s, "m-badge", Known { unreadable: true }) == .Some(.Unreadable)
+    assert why_not(s, "m-badge") is .None
+
+    let r = media_window("b-reel")?
+    // Whether the video has sound isn't known yet.
+    let unread = r.get("media-item-m-video")?
+    assert why_not(r, "m-video") == .Some(.Reading) && (unread.description ?? "").contains(r.app.desk.say("media-cant-reading"))
+    r.play("[{\"key\": \"media-item-m-video\"}]")?
+    assert asked_nobody(r)
+    r.app.desk.shots.learn("m-video", "x", 1, .Nothing, .Some(true))
+    r.scene.invalidate()
+    r.pass(0.05)
+    // There is no picture of it, which is no reason against it.
+    assert !r.get("media-item-m-video")?.disabled
+    assert why_not(r, "m-video", Known { sound: .Some(true) }) is .None
+}
+
+test "without an output files say that one has to be made first" {
+    let project = zonda.doc.Project.from_json_str(POSTER_AND_REEL)?
+    project.compositions.clear(); project.deliverables.clear()
+    let s = media_window("a-poster", "[]", project.to_json_pretty()?)?
+    assert why_not(s, "m-badge") == .Some(.NoOutput) && s.get("media-item-m-badge")?.disabled
+}
+
+test "a picture larger than the page is made to fit, and a font goes to the picked text" {
+    let s = media_window("a-poster")?
+    let .AddLayer { layer, .. } = placed(s, "m-wide", Known {})?[0] else { assert false; return }
+    assert layer.transform.scale_x == 0.5 && layer.transform.scale_y == 0.5 && layer.name == "wide sky"
+
+    let project = zonda.doc.Project.from_json_str(POSTER_AND_REEL)?
+    let .Some(font) = project.media.lookup("m-badge") else { assert false; return }
+    project.media.insert("m-font", zonda.doc.SmartMedia { id: "m-font", kind: .Font, asset_path: "assets/block.ttf", width: 0, height: 0, ..font.clone() })
+    if project.compositions.lookup("comp-poster") is .Some(c) && c.body is .Static { pages } {
+        let all = pages.clone()
+        let words = zonda.doc.Layer { id: "words", name: "Words", content: .Text { text: "Hello", language: "en", style: zonda.doc.TextStyle { font_family: "Inter", font_size: 24.0f32, font_weight: 400u16, color: zonda.doc.ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8), alignment: .Left } }, ..all[0].layers[0].clone() }
+        all[0].layers.push(words)
+        project.compositions.insert("comp-poster", zonda.doc.Composition { body: .Static { pages: move all }, ..c.clone() })
+    }
+    let t = media_window("a-poster", "[]", project.to_json_pretty()?)?
+    let known = Known { family: "Block" }
+    assert why_not(t, "m-font", known) == .Some(.NeedsText)
+    t.app.desk.layout.selection.selected_layer_id = .Some("layer-m-badge")
+    assert why_not(t, "m-font", known) == .Some(.NeedsText)
+    t.app.desk.layout.selection.selected_layer_id = .Some("words")
+    let .UpdateLayer { layer_id, content: .Some(.Text { text, style, .. }), .. } = placed(t, "m-font", known)?[0] else { assert false; return }
+    assert layer_id == "words" && text == "Hello" && style.font_family == "Block"
+}
+
+test "in a reel a video brings its sound and makes room, and a song ends with the reel" {
+    let s = media_window("b-reel")?
+    s.app.desk.playhead = zonda.time.Ticks.new(zonda.time.TICKS_PER_SECOND)
+    let video = placed(s, "m-video", Known { sound: .Some(true) })?
+    assert video.len() == 3
+    // From second 1 for two seconds, in a reel of two.
+    let .UpdateTimeline { duration: .Some(longer), .. } = video[0] else { assert false; return }
+    assert longer.value == zonda.time.TICKS_PER_SECOND * 3
+    let .AddClip { track_id, clip, .. } = video[1] else { assert false; return }
+    assert track_id == "track-v1" && clip.timeline_in.value == zonda.time.TICKS_PER_SECOND && clip.id == "clip-m-video"
+    let .AddAudioTrack { track, .. } = video[2] else { assert false; return }
+    assert track.clips[0].media_id == "m-video" && track.clips[0].duration == clip.duration
+    assert placed(s, "m-video", Known { sound: .Some(false) })?.len() == 2
+
+    // Where the first clip is there is no room on its track, so there is another above it.
+    s.app.desk.playhead = zonda.time.ZERO
+    let .AddTrack { track: above, index, .. } = placed(s, "m-video", Known { sound: .Some(false) })?[0] else { assert false; return }
+    assert above.kind == .Video && index == .Some(1) && above.id != "track-v1"
+
+    let song = placed(s, "m-song", Known {})?
+    let .AddAudioTrack { track: sounds, .. } = song[0] else { assert false; return }
+    assert song.len() == 1 && sounds.clips[0].duration.value == zonda.time.TICKS_PER_SECOND * 2
+    let still = placed(s, "m-badge", Known {})?
+    let .AddTrack { track: over, .. } = still[0] else { assert false; return }
+    assert over.kind == .Overlay && over.clips[0].duration.value == zonda.time.TICKS_PER_SECOND * 2
+}
+
+test "what the daemon won't have is said on the file until the project changes, and may be tried again" {
+    let s = media_window("a-poster")?
+    s.play("[{\"key\": \"media-item-m-badge\"}]")?
+    s.app.errands.clear()
+    s.app.tell(.Some(.Media), .Answer { tag: TAG_ADD, result: .Err("the page is full") })
+    s.scene.invalidate()
+    s.pass(0.05)
+    let badge = s.get("media-item-m-badge")?
+    assert !badge.disabled && (badge.description ?? "").contains("the page is full") && s.tree().find("media-panel-error") is .Some(_)
+    assert s.get("media-row-meta-m-badge")?.text == .Some(s.app.desk.say("media-cant-refused"))
+    s.play("[{\"key\": \"media-item-m-badge\"}]")?
+    s.pass(0.05)
+    assert sent(s).len() == 1 && s.get("media-row-meta-m-badge")?.text == .Some(s.app.desk.say("media-kind-image"))
+    s.app.tell(.Some(.Media), .Answer { tag: TAG_ADD, result: .Err("no") })
+    s.app.take_in(.Synced { ours: false, history: false, picture: picture_of(zonda.doc.Project.from_json_str(POSTER_AND_REEL)?, 2, "[]")? })
+    s.scene.invalidate()
+    s.pass(0.05)
+    assert s.get("media-row-meta-m-badge")?.text == .Some(s.app.desk.say("media-kind-image"))
+}
+
+test "a reason is never cut off, in the narrowest pane and in both languages" {
+    for locale in ["en", "es"] {
+        let all: Vec<CantPlace> = [.NoOutput, .Reading, .Unreadable, .NeedsReel, .NeedsText, .TextLocked, .FontBound, .Refused { reason: "" }]
+        for why in all {
+            let shell = zonda_ui.Shell.new(zonda_ui.LaunchConfig { deliverable: .Some("a-poster"), layout: .Some(.EditorFirst), locale: .Some(locale.clone()) }, true)?
+            let s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg> = probe.Stage.open(move shell, zonda_ui.WINDOW_W, zonda_ui.WINDOW_H)
+            s.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: picture_of(zonda.doc.Project.from_json_str(POSTER_AND_REEL)?, 1, "[]")? })
+            s.app.desk.layout.selection.left_tab = .Media
+            let _ = s.app.desk.layout.resize_splitter_from_start(.LeftCenter, zonda.layout.DEFAULT_LEFT_WIDTH, -200.0)
+            // On a tile that has no reason of its own.
+            s.app.panels.media.refused = .Some(("m-badge", 1, why.clone()))
+            s.scene.invalidate()
+            s.pass(0.1)
+            let (tile, line) = (s.get("media-item-m-badge")?.rect, s.get("media-row-meta-m-badge")?)
+            assert line.text == .Some(s.app.desk.say(why.key()))
+            assert line.rect[2] <= tile[2] - 12.0 && line.rect[1] + line.rect[3] <= tile[1] + tile[3] + 0.5
+        }
+    }
+}
+
+test "a missing file is looked for by pressing it, and all of them with the button" {
+    let s = media_window("b-reel", SONG_GONE)?
+    assert s.tree().find("missing-media-banner") is .Some(_) && s.tree().find("media-missing-badge-m-song") is .Some(_)
+    s.play("[{\"key\": \"media-item-m-song\"}]")?
+    assert s.app.panels.media.finding == .Some("m-song") && sent(s) == []
+    let out = zonda_ui.Out.new()
+    hear(mut s.app.panels.media, .Picked { tag: TAG_FIND_ONE, paths: ["/elsewhere/song.m4a"] }, s.app.desk, mut out)
+    let bodies: Vec<str> = []
+    for (_, a) in take_out(mut out) { if a is .Call { route, body: .Some(b), .. } { bodies.push("$route $b") } }
+    assert bodies.len() == 1 && bodies[0].starts_with("/v1/projects/media/relink") && bodies[0].contains("m-song") && bodies[0].contains("/elsewhere/song.m4a")
+
+    // Giving the dialog up changes nothing.
+    let other = media_window("b-reel", SONG_GONE)?
+    let none: Vec<str> = []
+    let quiet = zonda_ui.Out.new()
+    hear(mut other.app.panels.media, .Picked { tag: TAG_FIND_FOLDER, paths: none }, other.app.desk, mut quiet)
+    assert take_out(mut quiet).is_empty()
+    hear(mut other.app.panels.media, .Picked { tag: TAG_FIND_FOLDER, paths: ["/elsewhere"] }, other.app.desk, mut quiet)
+    assert take_out(mut quiet).any(|one| one.1 is .Call { route, body: .Some(b), .. } && route == "/v1/projects/media/relink" && b.contains("/elsewhere"))
+}
+
+test "several picked files come in one after the other, and one that fails doesn't stop the rest" {
+    let s = media_window("a-poster")?
+    let out = zonda_ui.Out.new()
+    hear(mut s.app.panels.media, .Picked { tag: TAG_BROWSE_IMPORT, paths: ["/a/one.png", "/a/two.png", "/a/three.png"] }, s.app.desk, mut out)
+    let asked: Vec<str> = []
+    for i in 0u64..3 {
+        let tag = ""
+        for (_, a) in take_out(mut out) { if a is .Call { tag: t, body: .Some(b), .. } { tag = t.clone(); asked.push(b.clone()) } }
+        assert asked.len() == i + 1 && s.app.panels.media.model.busy()
+        let answer: Result<str, str> = if i == 1 { .Err("not a picture") } else { .Ok("{\"project_dir\":\"$DIR\",\"media\":{\"id\":\"n$i\",\"kind\":\"image\",\"storage\":\"copied_asset\",\"asset_path\":\"assets/n$i.png\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"size_bytes\":1,\"width\":1,\"height\":1},\"missing_media\":[],\"base_revision\":$i,\"revision\":${i + 1}}") }
+        hear(mut s.app.panels.media, .Answer { tag, result: move answer }, s.app.desk, mut out)
+    }
+    assert asked[0].contains("/a/one.png") && asked[1].contains("/a/two.png") && asked[2].contains("/a/three.png")
+    assert !s.app.panels.media.model.busy() && s.app.panels.media.model.error() is .Some(said) && said.contains("not a picture")
+}
+
+test "the menu has the other ways, by mouse and keyboard, and Escape puts the path line away" {
+    let s = media_window("a-poster")?
+    s.play("[{\"key\": \"btn-media-more\"}]")?
+    s.pass(0.1)
+    let t = s.tree()
+    for key in ["btn-media-generate-image", "btn-media-set-up-video", "btn-media-type-path", "btn-media-consolidate-project"] { assert t.find(key) is .Some(_) }
+    // The song stays outside the project, so there is something to copy. Nothing is missing.
+    assert !s.get("btn-media-consolidate-project")?.disabled && t.find("btn-media-type-folder") is .None
+    s.play("[{\"key\": \"btn-media-type-path\"}]")?
+    s.pass(0.1)
+    s.play("[{\"type\": \"type\", \"text\": \"/a/b.png\"}]")?
+    s.pass(0.1)
+    assert s.app.panels.media.import_input == "/a/b.png" && s.app.desk.typing
+    s.play("[{\"type\": \"key\", \"name\": \"Escape\"}]")?
+    s.pass(0.1)
+    assert s.app.panels.media.path_for is .None && s.app.panels.media.import_input == "" && !s.app.desk.typing
+
+    s.play("[{\"key\": \"btn-media-more\"}, {\"t\": 0.1, \"type\": \"key\", \"name\": \"Down\"}, {\"t\": 0.15, \"type\": \"key\", \"name\": \"Enter\"}]")?
+    s.pass(0.1)
+    assert s.app.desk.overlay == .Some(.ImageGen) && s.app.panels.media.menu is .None
+}
+
+test "an empty project offers to import and to generate" {
+    let project = zonda.doc.Project.from_json_str(POSTER_AND_REEL)?
+    project.media.clear(); project.compositions.clear(); project.deliverables.clear()
+    let s = media_window("a-poster", "[]", project.to_json_pretty()?)?
+    let t = s.tree()
+    assert t.find("smart-media-empty-state") is .Some(_) && t.find("btn-media-first-import") is .Some(_) && t.find("smart-media-list") is .None
+    s.play("[{\"key\": \"btn-media-first-picture\"}]")?
+    assert s.app.desk.overlay == .Some(.ImageGen)
+}
+
+test "however news of the project comes, the files are those that it has now" {
+    let s = media_window("a-poster", SONG_GONE)?
+    assert s.tree().find("media-missing-badge-m-song") is .Some(_)
+    let newer = zonda.doc.Project.from_json_str(POSTER_AND_REEL)?
+    let .Some(badge) = newer.media.lookup("m-badge") else { assert false; return }
+    newer.media.insert("m-new", zonda.doc.SmartMedia { id: "m-new", asset_path: "assets/new.png", ..badge })
+    // The open project is opened once more.
+    s.app.take_in(.Opened(picture_of(newer.clone(), 2, "[]")?))
+    s.scene.invalidate()
+    s.pass(0.05)
+    assert s.tree().find("media-item-m-new") is .Some(_) && s.tree().find("media-missing-badge-m-song") is .None
+    newer.media.remove("m-new")
+    s.app.take_in(.Synced { ours: false, picture: picture_of(move newer, 3, SONG_GONE)? })
+    s.scene.invalidate()
+    s.pass(0.05)
+    assert s.tree().find("media-item-m-new") is .None && s.tree().find("media-missing-badge-m-song") is .Some(_)
+}
+
+test "of a thousand files only those near the visible part are there, each in its place" {
+    let project = zonda.doc.Project.from_json_str(POSTER_AND_REEL)?
+    let .Some(one) = project.media.lookup("m-badge") else { assert false; return }
+    project.media.clear(); project.compositions.clear(); project.deliverables.clear()
+    for i in 1000u64..2000 { project.media.insert("f$i", zonda.doc.SmartMedia { id: "f$i", asset_path: "assets/f$i.png", ..one.clone() }) }
+    let s = media_window("a-poster", "[]", project.to_json_pretty()?)?
+    let list = s.get("smart-media-list")?.rect
+    let first = s.get("media-item-f1000")?.rect
+    let row = s.get("media-item-f1002")?.rect[1] - first[1]
+    assert s.tree().find("media-item-f1500") is .None && list[3] >= row * 500.0
+    s.app.desk.seen = .Some(((row * 250.0).to_f32(), 700.0))
+    s.scene.invalidate()
+    s.pass(0.05)
+    assert s.tree().find("media-item-f1000") is .None
+    assert std.f64.abs(s.get("media-item-f1500")?.rect[1] - first[1] - 250.0 * row) < 0.5 && s.get("smart-media-list")?.rect == list
+}
+
+test "a project that changes, or something that opens, ends the drag of a file for good" {
+    for by in ["project", "overlay", "lost"] {
+        let s = media_window("a-poster")?
+        let (x, y) = middle(mut s, "media-item-m-badge")?
+        let (cx, cy) = middle(mut s, "canvas-gpu-viewport")?
+        s.scene.input(mut s.app, .Move { x, y })
+        zonda_ui.look(mut s)
+        s.scene.input(mut s.app, .Down { x, y })
+        s.scene.input(mut s.app, .Move { x: cx, y: cy })
+        s.pass(0.05)
+        assert s.app.panels.media.drag is .Some(_) && laid(mut s) is .Some(_)
+        match by {
+            "project" => s.app.take_in(.Synced { ours: false, history: false, picture: picture_of(zonda.doc.Project.from_json_str(POSTER_AND_REEL)?, 2, "[]")? })
+            "overlay" => s.play("[{\"type\": \"key\", \"name\": \"k\", \"ctrl\": true}]")?
+            _ => { s.app.tell(.Some(.Media), .Disconnected); s.app.settle() }
+        }
+        s.scene.invalidate()
+        s.pass(0.05)
+        assert s.app.panels.media.drag is .None
+        assert laid(mut s) is .None && s.tree().find("media-dragged") is .None
+        s.scene.input(mut s.app, .Move { x: cx + 9.0, y: cy })
+        s.scene.input(mut s.app, .Up { x: cx + 9.0, y: cy })
+        s.pass(0.05)
+        assert s.app.panels.media.drag is .None && sent(s) == []
+    }
+}
+
+test "Escape closes the line for a path, but not while something else has the keyboard" {
+    let s = media_window("a-poster")?
+    s.app.panels.media.path_for = .Some(.Import)
+    s.scene.invalidate()
+    s.pass(0.05)
+    s.play("[{\"key\": \"media-import-path-input\"}, {\"t\": 0.05, \"type\": \"type\", \"text\": \"/a/one.png\", \"every\": 0.012}]")?
+    assert s.app.panels.media.import_input == "/a/one.png"
+    s.play("[{\"key\": \"chat-composer-input\"}]")?
+    assert s.app.desk.typing
+    s.play("[{\"type\": \"key\", \"name\": \"Escape\"}]")?
+    s.pass(0.05)
+    assert s.app.panels.media.path_for == .Some(.Import) && s.app.panels.media.import_input == "/a/one.png" && !s.app.desk.typing
+    // Now nothing has it, and the line is what is left to close.
+    s.play("[{\"type\": \"key\", \"name\": \"Escape\"}]")?
+    s.pass(0.05)
+    assert s.app.panels.media.path_for is .None && s.tree().find("media-import-path-input") is .None
+}
+
+/// What the daemon says after it brought in one file.
+priv fn brought_in(n: u64) -> str { "{\"project_dir\":\"$DIR\",\"media\":{\"id\":\"n$n\",\"kind\":\"image\",\"storage\":\"copied_asset\",\"asset_path\":\"assets/n$n.png\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"size_bytes\":1,\"width\":1,\"height\":1},\"missing_media\":[],\"base_revision\":$n,\"revision\":${n + 1}}" }
+
+/// The tag of the call that waits, if there is one.
+priv fn called(mut out: zonda_ui.Out) -> Option<str> {
+    let tag: Option<str> = .None
+    for (_, a) in take_out(mut out) { if a is .Call { tag: t, .. } { tag = .Some(t.clone()) } }
+    tag
+}
+
+test "each file whose path is typed is one file" {
+    let s = media_window("a-poster")?
+    let out = zonda_ui.Out.new()
+    for i in 0u64..2 {
+        s.app.panels.media.import_input = "/a/n$i.png"
+        trigger_import_media(mut s.app.panels.media, s.app.desk, mut out)
+        let .Some(tag) = called(mut out) else { assert false; return }
+        hear(mut s.app.panels.media, .Answer { tag, result: .Ok(brought_in(i)) }, s.app.desk, mut out)
+        assert s.app.panels.media.model.notice() is .Some(said) && said.contains("n$i.png")
+    }
+}
+
+test "a picked path that can't be one is named with its reason, also when it is the only one" {
+    let s = media_window("a-poster")?
+    let out = zonda_ui.Out.new()
+    hear(mut s.app.panels.media, .Picked { tag: TAG_BROWSE_IMPORT, paths: ["/a/../bad.png"] }, s.app.desk, mut out)
+    assert called(mut out) is .None && !s.app.panels.media.model.busy()
+    assert s.app.panels.media.model.error() is .Some(said) && said.contains("bad.png")
+    hear(mut s.app.panels.media, .Picked { tag: TAG_BROWSE_IMPORT, paths: ["/a/../bad.png", "/a/n0.png"] }, s.app.desk, mut out)
+    let .Some(tag) = called(mut out) else { assert false; return }
+    hear(mut s.app.panels.media, .Answer { tag, result: .Ok(brought_in(0)) }, s.app.desk, mut out)
+    assert s.app.panels.media.model.error() is .Some(said) && said.contains("bad.png")
+}
+
+test "a file with nothing before its ending can be added, under all of its name" {
+    let project = zonda.doc.Project.from_json_str(POSTER_AND_REEL)?
+    let .Some(badge) = project.media.lookup("m-badge") else { assert false; return }
+    project.media.insert("m-badge", zonda.doc.SmartMedia { asset_path: "assets/ .png", ..badge })
+    let s = media_window("a-poster", "[]", project.to_json_pretty()?)?
+    let .AddLayer { layer, .. } = placed(s, "m-badge", Known {})?[0] else { assert false; return }
+    assert layer.name == " .png"
+}
+
+test "tools that read the window hear all of a name, and where a missing file was" {
+    let s = media_window("b-reel", SONG_GONE)?
+    let song = s.get("media-item-m-song")?
+    assert (song.description ?? "").contains("song.m4a") && song.help is .None
+    let project = zonda.doc.Project.from_json_str(POSTER_AND_REEL)?
+    let .Some(badge) = project.media.lookup("m-badge") else { assert false; return }
+    let name = "a name that is a good deal longer than any tile is wide.png"
+    project.media.insert("m-badge", zonda.doc.SmartMedia { asset_path: "assets/$name", ..badge })
+    let t = media_window("a-poster", "[]", project.to_json_pretty()?)?
+    assert t.get("media-item-m-badge")?.label == .Some(name)
+}
+
+test "of files that stay in sight nothing is asked twice" {
+    let s = media_window("a-poster")?
+    let now = s.app.panels.media.sight(s.app.desk)
+    assert s.app.panels.media.sight(s.app.desk) == now && now.end == 4
+    s.app.take_in(.Synced { ours: false, history: false, picture: picture_of(zonda.doc.Project.from_json_str(POSTER_AND_REEL)?, 2, "[]")? })
+    assert s.app.panels.media.sight(s.app.desk) != now
+}
+
+test "a file whose picture is on its way says so, quietly" {
+    let s = media_window("a-poster")?
+    assert s.tree().find("media-picture-coming-m-badge") is .None
+    s.app.desk.shots.learn("m-badge", "x", 1, .Waiting, .None)
+    s.scene.invalidate()
+    s.pass(0.05)
+    assert s.get("media-picture-coming-m-badge")?.rect[2] > 0.0
+    let words = s.app.desk.say("media-picture-coming")
+    assert (s.get("media-item-m-badge")?.description ?? "").contains(words) && !s.get("media-item-m-badge")?.disabled
+    s.app.desk.shots.learn("m-badge", "x", 2, .Nothing, .None)
+    s.scene.invalidate()
+    s.pass(0.05)
+    assert s.tree().find("media-picture-coming-m-badge") is .None && !(s.get("media-item-m-badge")?.description ?? "").contains(words)
+}
