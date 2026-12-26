@@ -24,12 +24,21 @@ struct HeldRotate {
     spot: zonda.canvas_math.RotateSpot
 }
 
+/// What the arrow keys were pressed for while a change was on its way.
+@derive(Eq, Show)
+struct QueuedTurn {
+    composition_id: str
+    page_id: str
+    layer_id: str
+    degrees: f32
+}
+
 struct Rotating {
     held: Option<HeldRotate> = .None
     /// How many changes of a place are asked for and not answered. Until then the project has an older angle.
     asked: u64 = 0
-    /// What the arrow keys rotate by when the last change is answered, in degrees.
-    waits: f32 = 0.0
+    /// What is rotated when the last change is answered, if it is still picked then.
+    waits: Option<QueuedTurn> = .None
 }
 
 /// What is done with the button. Places are in points of the window, and `steps` says whether `Shift` is held.
@@ -75,7 +84,7 @@ fn State.rotate(mut s: State, act: RotateAct, desk: zonda_ui.Desk, mut out: zond
 
 /// Takes hold of what is picked, `arm` pixels of the canvas away from its middle.
 priv fn State.begin_rotate(mut s: State, arm: [f32; 2], desk: zonda_ui.Desk) -> bool {
-    if desk.over_canvas is .Some(_) || s.pending_layer_preview is .Some(_) || s.manipulation.is_dragging() { return false }
+    if s.film_plays || desk.overlay is .Some(_) || desk.over_canvas is .Some(_) || s.pending_layer_preview is .Some(_) || s.manipulation.is_dragging() { return false }
     let .Some(m) = desk.mirror else { return false }
     let .Some((comp_id, page)) = s.open_page(desk) else { return false }
     sync_manipulation_selection_from_desk(mut s, desk, page)
@@ -92,11 +101,29 @@ priv fn State.follow_rotate(mut s: State, at: [f32; 2], steps: bool) {
     s.apply_canvas_drag_delta([at[0] - h.from[0], at[1] - h.from[1]], steps)
 }
 
+/// The button is no longer held when what it rotated is gone: a lock, a removal or another page ends that too.
+fn State.check_rotate_held(mut s: State) { if !s.is_rotating() { s.rotate.held = .None } }
+
+priv fn State.is_rotating(s: State) -> bool { s.rotate.held is .Some(_) && s.manipulation.active_drag is .Some(d) && d.mode == .Rotate }
+
+/// What is picked now, for `degrees`. Nothing while nothing may be rotated.
+priv fn State.queued_turn(s: State, degrees: f32, desk: zonda_ui.Desk) -> Option<QueuedTurn> {
+    if s.film_plays || desk.overlay is .Some(_) { return .None }
+    let .Some((composition_id, page)) = s.open_page(desk) else { return .None }
+    let .Some(layer_id) = s.picked_on_page(desk) else { return .None }
+    .Some(QueuedTurn { composition_id, page_id: page.id.clone(), layer_id, degrees })
+}
+
 /// One change for each press of a key. Those that come while the last one is on its way are made together after it,
 /// so that a key that is held neither loses a step nor starts from an old angle.
 priv fn State.turn(mut s: State, degrees: f32, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     if s.manipulation.is_dragging() { return }
-    if s.rotate.asked > 0 || s.pending_layer_preview is .Some(_) { s.rotate.waits += degrees; return }
+    if s.rotate.asked > 0 || s.pending_layer_preview is .Some(_) {
+        let .Some(next) = s.queued_turn(degrees, desk) else { s.rotate.waits = .None; return }
+        if s.rotate.waits is .Some(q) && q == (QueuedTurn { degrees: q.degrees, ..next.clone() }) { next.degrees += q.degrees }
+        s.rotate.waits = .Some(move next)
+        return
+    }
     // The keyboard has no place on the canvas: any will do.
     if !s.begin_rotate([1.0, 0.0], desk) { return }
     let _ = s.manipulation.turn_by(degrees)
@@ -106,16 +133,19 @@ priv fn State.turn(mut s: State, degrees: f32, desk: zonda_ui.Desk, mut out: zon
 /// A change of a place was answered. The project is up to date by then.
 fn State.transform_answered(mut s: State, went: bool, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     if s.rotate.asked > 0 { s.rotate.asked -= 1 }
-    if !went { s.rotate.waits = 0.0 }
-    if s.rotate.asked > 0 || s.rotate.waits == 0.0 { return }
-    s.turn(std.mem.replace(mut s.rotate.waits, 0.0), desk, mut out)
+    if !went { s.rotate.waits = .None }
+    if s.rotate.asked > 0 { return }
+    let .Some(q) = std.mem.replace(mut s.rotate.waits, .None) else { return }
+    // Something else may be picked by now.
+    if s.queued_turn(q.degrees, desk) != .Some(q.clone()) { return }
+    s.turn(q.degrees, desk, mut out)
 }
 
 /// The button, and beside it the angle while it is held. It goes along with a layer that is pulled, so that nothing
 /// comes and goes when that is let go.
 fn view_rotate(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, overlay: zonda.canvas_math.SelectedLayerOverlay, slot_w: f32, slot_h: f32) {
-    let is_held = s.rotate.held is .Some(_)
-    let kept: Option<zonda.canvas_math.RotateSpot> = if s.rotate.held is .Some(h) { .Some(h.spot) } else { .None }
+    let is_held = s.is_rotating()
+    let kept: Option<zonda.canvas_math.RotateSpot> = if is_held && s.rotate.held is .Some(h) { .Some(h.spot) } else { .None }
     let .Some((spot, center)) = overlay.rotate_place([slot_w, slot_h], ROTATE_SIDE, ROTATE_AWAY, kept) else { return }
     let t = desk.theme
     let angle = "${zonda_ui.panels.inspector.format_rounded_i64(zonda.canvas_math.normalize_deg(overlay.transform.rotation_deg.to_f64()).to_f32())}°"
@@ -147,7 +177,7 @@ fn view_rotate(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, overlay: zond
             let at = [ev.rect.x + ev.x, ev.rect.y + ev.y]
             let steps = ev.mods.shift
             match ev.kind {
-                .Down { button: .Left, .. } => .Send(Msg.Rotate(.Press { arm: [left + ev.x - middle[0], top + ev.y - middle[1]], at, steps, spot, slot: [slot_w, slot_h] }))
+                .Down { button: .Left, .. } => .Send(Msg.Rotate(.Press { arm: overlay.rotate_arm(spot, [left + ev.x - middle[0], top + ev.y - middle[1]], ROTATE_SIDE), at, steps, spot, slot: [slot_w, slot_h] }))
                 .Move if is_held => .Send(Msg.Rotate(.Move { at, steps }))
                 .Mods if is_held => .Send(Msg.Rotate(.Steps(steps)))
                 .Up { button: .Left } if is_held => .Send(Msg.Rotate(.Release { at, steps }))
@@ -164,7 +194,7 @@ fn view_rotate(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, overlay: zond
     let (before, after) = (left - kit.SPACE_SM - w, left + ROTATE_SIDE + kit.SPACE_SM)
     let is_left = center[0] < middle[0] - 1.0
     let beside = if (is_left && before >= 0.0) || after + w > slot_w { std.num.max(before, 0.0) } else { after }
-    let back = v.style(ui.Style { bg: .Some(t.bg_surface_raised), radius: kit.RADIUS_CONTROL })
+    let back = v.style(ui.Style { bg: .Some(t.bg_surface_raised), radius: kit.RADIUS_CONTROL, border_w: kit.HAIRLINE_W, border: .Some(t.border_strong) })
     view_positioned_overlay_box(mut v, ROTATE_ANGLE_KEY, beside, top, w, ROTATE_SIDE) { mut v =>
         v.row(ROTATE_ANGLE_KEY, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: ROTATE_SIDE }, align: .Center, justify: .Center, style: back }) { mut v =>
             probe.name(mut v, ROTATE_ANGLE_KEY)
