@@ -7,6 +7,7 @@ pub const TAG_GET: str = "chat-get"
 pub const TAG_START: str = "chat-start"
 pub const TAG_REFRESH: str = "chat-refresh"
 pub const TAG_CANCEL: str = "chat-cancel"
+priv const TAG_DISCARD: str = "chat-discard"
 pub const TAG_PERMISSION: str = "chat-permission"
 pub const TAG_SKILLS: str = "chat-skills"
 pub const TAG_AGENT_CHECK: str = "chat-agent-check"
@@ -43,6 +44,8 @@ pub struct PendingChatPrompt {
     is_cancelled: bool = false
     /// Its project was left meanwhile, and with it the new chat that it would have started.
     has_left: bool = false
+    /// The person pressed Cancel while it was on its way, and no turn was found to be cancelled yet.
+    wants_cancel: bool = false
 }
 
 pub struct State {
@@ -89,6 +92,8 @@ pub struct State {
     pub undo_in_flight: bool = false
     pub launch_applied: bool = false
     pub bootstrapped_for: Option<str> = .None
+    /// Which AI refused a turn because nobody was signed in to it, by chat and turn.
+    refused_by: Map<str, zonda.chats.AgentProfileKind> = Map.new()
     /// Requests that wait for an AI, and drafts of other projects.
     waiting: Waiting = Waiting {}
 }
@@ -151,7 +156,7 @@ pub enum Msg {
     ToggleAttachPopover
     ToggleAttachPopoverAt(ui.Rect)
     /// Sent by the command bar: asks this without touching what is being written.
-    AskFor(str)
+    AskFor { text: str, project_dir: Option<str> }
     /// Puts this into the message box, after what is there.
     WriteDraft(str)
     ToggleSkills
@@ -192,6 +197,8 @@ priv fn chat_body_memo_rev(s: State, desk: zonda_ui.Desk, avail_w: f32, view_h: 
     }
     let cmp_active: u64 = if desk.over_canvas == .Some(.Compare) { 1u64 } else { 0u64 }
     h = (h ^ cmp_active) * 0x1000_0000_01B3u64
+    // What a turn that was refused says to do depends on the AI in use.
+    if !s.refused_by.is_empty() { h = mix_str_hash(h, "${profile_as_str(desk.ai.who)} ${desk.ai.is_ready}") }
     let look_tag: u64 = match desk.theme.look { .Dark => 1u64, .Light => 2u64 }
     h = (h ^ look_tag) * 0x1000_0000_01B3u64
     h = (h ^ desk.text.fonts.revision) * 0x1000_0000_01B3u64
@@ -516,6 +523,20 @@ priv fn State.call_off(mut s: State) {
     }
 }
 
+/// Whether another message is for the new chat that this one was to start.
+priv fn State.is_awaited(s: State, pending: PendingChatPrompt) -> bool {
+    s.sending.any(|p| p.project_dir == pending.project_dir && p.thread_id == pending.thread_id && !p.is_cancelled)
+        || s.waiting.requests.any(|r| r.project_dir == .Some(pending.project_dir.clone()) && (r.thread_id is .None || r.thread_id == pending.thread_id))
+}
+
+/// Has the daemon forget a chat that was made for a message which was called off. Nobody saw it. A daemon
+/// that can't do that keeps an empty chat, which is no reason to say anything.
+priv fn State.discard(mut s: State, project_dir: str, thread_id: str, mut out: zonda_ui.Out) {
+    s.give_up_id(.Some(thread_id.clone()))
+    let body = "{\"project_dir\":${zonda_ui.json_text(project_dir)},\"thread_id\":${zonda_ui.json_text(thread_id)},\"discard_empty\":true}"
+    out.call(TAG_DISCARD, "/v1/chats/close", .Some(move body))
+}
+
 /// Asks the daemon to cancel the running turn on the active thread (mutating non-`/tx` POST).
 priv fn request_cancel(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     if s.pane.active_thread_val is .None { s.call_off(); return }
@@ -524,6 +545,13 @@ priv fn request_cancel(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out)
     let thread_id = active.id.clone()
     s.pane.set_cancel_requested(true)
     s.pane.clear_permissions(thread_id, .None)
+    // It may overtake its message, which goes another way to the daemon. Then the daemon finds nothing to
+    // cancel, and is told again once it has the message.
+    for one in mut s.sending { if !one.is_lost && s.waiting.here == .Some(one.project_dir.clone()) && one.thread_id == .Some(thread_id.clone()) { one.wants_cancel = true } }
+    send_cancel(desk, mut out, dir, thread_id)
+}
+
+priv fn send_cancel(desk: zonda_ui.Desk, mut out: zonda_ui.Out, dir: str, thread_id: str) {
     let body = "{\"project_dir\":${zonda_ui.json_text(dir)},\"thread_id\":${zonda_ui.json_text(thread_id)}}"
     out.call_project_edit(desk, TAG_CANCEL, "/v1/chats/cancel", .Some(move body))
 }
@@ -759,8 +787,10 @@ priv fn choose_category_option(
 
 /// Sends `text` as a message of its own; the draft and its attachments stay. What can't be sent now is
 /// added to the draft, so that it isn't lost.
-priv fn ask_for(mut s: State, text: str, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+priv fn ask_for(mut s: State, text: str, project_dir: Option<str>, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     if zonda.doc.is_blank(text) { return }
+    // Another project was opened since: it belongs to the draft of its own.
+    if project_dir is .Some(dir) && !desk.is_open(dir) { s.waiting.lay_down(dir, text, []); return }
     if must_wait(s, desk) { s.hold(text, [], desk, mut out); return }
     if pane_is_turn_running(s.pane) || s.is_sending() || desk.mirror is .None { write_draft(mut s, text); return }
     s.composer_ui.close_all()
@@ -867,8 +897,15 @@ fn come_back(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out, move pend
     request_refresh(mut s, desk, mut out)
     write_draft(mut s, pending.prompt)
     s.pane.restore_pending_attachments(pending.staged)
-    s.pane.set_cancel_requested(false)
-    if reason != "" { s.pane.set_chat_error(.Some(desk.say_about("chat-action-failed", "reason", reason))) }
+    // A newer message of this chat may be on its way or answered, and Cancel was pressed for that one.
+    if !s.is_sending() && !pane_is_turn_running(s.pane) { s.pane.set_cancel_requested(false) }
+    if reason != "" { s.pane.set_chat_error(.Some(what_failed(desk, reason))) }
+}
+
+/// What the pane says when something went wrong.
+priv fn what_failed(desk: zonda_ui.Desk, reason: str) -> str {
+    if zonda.client.is_connection_trouble(reason) { return desk.say("chat-problem-lost") }
+    desk.say_about("chat-action-failed", "reason", reason)
 }
 
 priv fn request_start_thread(s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
@@ -1067,7 +1104,7 @@ fn on_msg(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
         .ToggleModePickerAt(rect) => toggle_overlay_at(mut s, .ModePicker, .Some(rect))
         .ToggleAttachPopover => toggle_overlay_at(mut s, .AttachPopover, .None)
         .ToggleAttachPopoverAt(rect) => toggle_overlay_at(mut s, .AttachPopover, .Some(rect))
-        .AskFor(text) => ask_for(mut s, text, desk, mut out)
+        .AskFor { text, project_dir } => ask_for(mut s, text, project_dir, desk, mut out)
         .WriteDraft(text) => write_draft(mut s, text)
         .ToggleAi => toggle_overlay_at(mut s, .Ai, .None)
         .ToggleAiAt(rect) => toggle_overlay_at(mut s, .Ai, .Some(rect))
@@ -1145,11 +1182,7 @@ fn hear_event(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out:
             bootstrap_chat(mut s, desk, mut out)
         }
         .Disconnected => {
-            let reason: Option<str> = match desk.status {
-                .Disconnected { reason } => .Some(reason.clone()),
-                _ => .None,
-            }
-            s.pane.mark_disconnected(reason)
+            s.pane.mark_disconnected(.Some(INTERRUPTED_TURN_ERROR))
             s.preview_cache.clear_in_flight()
             s.preview_jobs.clear()
             s.refresh_pending = .None
@@ -1325,7 +1358,7 @@ priv fn handle_answer(
                 }
                 .Err(reason) => {
                     if profile == .Mock {
-                        s.pane.set_chat_error(.Some(desk.say_about("chat-action-failed", "reason", reason)))
+                        s.pane.set_chat_error(.Some(what_failed(desk, reason)))
                     } else {
                         s.pane.set_agent_status(profile, .Failed { reason })
                     }
@@ -1333,7 +1366,7 @@ priv fn handle_answer(
             }
             .Err(reason) => {
                 if profile == .Mock {
-                    s.pane.set_chat_error(.Some(desk.say_about("chat-action-failed", "reason", reason)))
+                    s.pane.set_chat_error(.Some(what_failed(desk, reason)))
                 } else {
                     s.pane.set_agent_status(profile, .Failed { reason: reason.clone() })
                 }
@@ -1387,7 +1420,7 @@ priv fn handle_answer(
             out.call_project_edit(desk, config_tag_for(pending.profile), "/v1/chats/config", .Some(move body))
         } else if result is .Err(reason) {
             if is_taken(reason) { s.give_up_id(.Some(pending.thread_id)) }
-            s.pane.set_chat_error(.Some(desk.say_about("chat-action-failed", "reason", reason)))
+            s.pane.set_chat_error(.Some(what_failed(desk, reason)))
         }
         return
     }
@@ -1410,9 +1443,9 @@ priv fn handle_answer(
                         request_refresh(mut s, desk, mut out)
                     }
                 }
-                .Err(reason) => s.pane.set_chat_error(.Some(desk.say_about("chat-action-failed", "reason", reason)))
+                .Err(reason) => s.pane.set_chat_error(.Some(what_failed(desk, reason)))
             }
-            .Err(reason) => s.pane.set_chat_error(.Some(desk.say_about("chat-action-failed", "reason", reason)))
+            .Err(reason) => s.pane.set_chat_error(.Some(what_failed(desk, reason)))
         }
         return
     }
@@ -1426,6 +1459,7 @@ priv fn handle_answer(
                     .Ok(snap) => {
                         let tid = snap.thread.id.clone()
                         s.own_chats.push(tid.clone())
+                        if pending.is_cancelled && !s.is_awaited(pending) { s.discard(pending.project_dir, tid, mut out); return }
                         if is_open {
                             s.pane.list_thread(snap.thread)
                             let shown = s.shown_chat()
@@ -1466,6 +1500,7 @@ priv fn handle_answer(
                 match decoded {
                     .Ok(ack) => {
                         pending.thread_id = .Some(ack.thread_id.clone())
+                        if pending.wants_cancel { send_cancel(desk, mut out, ack.project_dir, ack.thread_id) }
                         s.waiting.is_taken(pending, ack.turn_id)
                         if desk.is_open(ack.project_dir) {
                             if s.shown_chat() == .Some(ack.thread_id.clone()) {
@@ -1484,7 +1519,7 @@ priv fn handle_answer(
     }
     if tag == TAG_PERMISSION {
         if result is .Err(reason) {
-            s.pane.set_chat_error(.Some(desk.say_about("chat-action-failed", "reason", reason)))
+            s.pane.set_chat_error(.Some(what_failed(desk, reason)))
         }
         return
     }
@@ -1554,11 +1589,11 @@ priv fn handle_answer(
                     }
                     .Err(bad) => {
                         let reason = "invalid chat thread JSON (expected ${bad.expected})"
-                        s.pane.set_chat_error(.Some(desk.say_about("chat-action-failed", "reason", reason)))
+                        s.pane.set_chat_error(.Some(what_failed(desk, reason)))
                     }
                 }
             }
-            .Err(reason) => s.pane.set_chat_error(.Some(desk.say_about("chat-action-failed", "reason", reason))),
+            .Err(reason) => s.pane.set_chat_error(.Some(what_failed(desk, reason))),
         }
         return
     }
@@ -1589,7 +1624,7 @@ priv fn handle_answer(
                         let is_open = s.pane.active_thread() is .Some(a) && a.id == refreshed_id
                         if is_open {
                             let reason = "invalid chat thread JSON (expected ${bad.expected})"
-                            s.pane.set_chat_error(.Some(desk.say_about("chat-action-failed", "reason", reason)))
+                            s.pane.set_chat_error(.Some(what_failed(desk, reason)))
                         }
                     }
                 }
@@ -1597,7 +1632,7 @@ priv fn handle_answer(
             .Err(reason) => {
                 let is_open = s.pane.active_thread() is .Some(a) && a.id == refreshed_id
                 if is_open {
-                    s.pane.set_chat_error(.Some(desk.say_about("chat-action-failed", "reason", reason)))
+                    s.pane.set_chat_error(.Some(what_failed(desk, reason)))
                 }
             }
         }
@@ -1609,6 +1644,12 @@ priv fn handle_answer(
                 let decoded = try decode_chat_cancel_response(body)
                 match decoded {
                     .Ok(resp) => {
+                        let was_early = false
+                        for one in mut s.sending {
+                            if one.is_lost || !one.wants_cancel || one.thread_id != .Some(resp.thread_id.clone()) { continue }
+                            if resp.cancelled { one.wants_cancel = false } else { was_early = true }
+                        }
+                        if was_early { return }
                         if !resp.cancelled && s.pane.active_thread() is .Some(active) && active.id == resp.thread_id {
                             // Nothing was running, whatever the pane shows.
                             s.pane.set_cancel_requested(false)
@@ -1618,13 +1659,13 @@ priv fn handle_answer(
                     .Err(bad) => {
                         s.pane.set_cancel_requested(false)
                         let reason = "invalid chat cancel JSON (expected ${bad.expected})"
-                        s.pane.set_chat_error(.Some(desk.say_about("chat-action-failed", "reason", reason)))
+                        s.pane.set_chat_error(.Some(what_failed(desk, reason)))
                     }
                 }
             }
             .Err(reason) => {
                 s.pane.set_cancel_requested(false)
-                s.pane.set_chat_error(.Some(desk.say_about("chat-action-failed", "reason", reason)))
+                s.pane.set_chat_error(.Some(what_failed(desk, reason)))
             }
         }
         return
