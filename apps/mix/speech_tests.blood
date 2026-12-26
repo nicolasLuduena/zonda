@@ -43,7 +43,7 @@ test "one channel is enough, a part of a millisecond counts as sound, and what i
     scan.hear(quiet)
     scan.hear([0.0f32, 0.3])
     scan.hear(quiet)
-    scan.hear([std.f32.NAN, 0.0])
+    for bad in [std.f32.NAN, std.f32.INFINITY, -std.f32.INFINITY] { scan.hear([bad, 0.0f32]); scan.hear([0.0f32, bad]) }
     assert scan.finish() == SpeechTiming { speech_start_ms: 200, speech_end_ms: 201, silence_spans: [silent(0, 200), silent(201, 400)] }
 }
 
@@ -84,12 +84,11 @@ fn write_mp3(path: str, parts: Vec<u64>) needs { std.sys.Fs, std.sys.Process } f
 
 fn is_near(a: u64, b: u64) -> bool { std.num.max<u64>(a, b) - std.num.min<u64>(a, b) <= 30 }
 
-test "an MP3 is measured, also over the minute at which the next part is decoded" {
+test "an MP3 is measured, also when it is longer than a minute" {
     provide { MixFfi, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.with_prefix("zonda_mix_speech")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = tmp.join("speech.mp3")?
-        // The second pause goes over the end of the first minute.
         write_mp3(path, [400, 600, 500, 58_300, 600, 700, 300])?
         let timing = measure_speech(path)?
         assert is_near(timing.speech_start_ms, 400) && is_near(timing.speech_end_ms, 61_100)
@@ -100,5 +99,35 @@ test "an MP3 is measured, also over the minute at which the next part is decoded
         let broken = tmp.join("broken.mp3")?
         std.sys.Fs.write(broken, std.bytes.of_str("no audio"))?
         assert (try measure_speech(broken)).is_err() && (try measure_speech("../x.mp3")).is_err()
+    }
+}
+
+test "a recording may be exactly as long as the limit, and not one frame longer" {
+    provide { MixFfi, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda_mix_speech_limit")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("two.wav")?
+        write_sine_wav(path, 48_000, 1, 440.0, 0.5, 2.0)?
+        // Two seconds are exactly two pieces, so the end is only seen after the second.
+        let timing = measure_speech_within(path, 96_000)?
+        assert timing.speech_end_ms == 2_000 && timing == measure_speech(path)?
+        assert (try measure_speech_within(path, 95_999)) is .Err(.DecodeFailed { message }) && message.contains("too long")
+        assert MAX_SPEECH_FRAMES == 2 * 3_600 * 48_000
+    }
+}
+
+test "a recording is opened once and read on from there" {
+    provide { MixFfi, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda_mix_speech_once")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("long.wav")?
+        write_long_pcm_u8_wav(path, 150, 70)?
+        let expected = measure_speech(path)?
+        assert expected.speech_start_ms >= 69_990 && expected.speech_start_ms <= 70_001 && expected.speech_end_ms == 150_000
+        let handle = open_stream(path)?
+        defer MixFfi.stream_close(handle)
+        // Nobody can open it again.
+        std.sys.Fs.remove(path)?
+        assert measure_stream(handle, MAX_SPEECH_FRAMES)? == expected
     }
 }

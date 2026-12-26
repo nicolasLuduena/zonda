@@ -53,8 +53,9 @@ pub fn CharacterAlignmentSpec.validate(spec: CharacterAlignmentSpec) fails { Too
 
 /// The words of `alignment`, the value at one of `spec.paths`, or `None` when it is no good
 /// alignment: absent lists, lists that differ in length, or times that are not finite, negative or
-/// end before they start.
-pub fn CharacterAlignmentSpec.words(spec: CharacterAlignmentSpec, alignment: std.json.Value) -> Option<Vec<WordTimestamp>> {
+/// end before they start, also after the last word that is told. A word that has any part of one of
+/// `secrets` is `[REDACTED]`, however the secret is spread over words.
+pub fn CharacterAlignmentSpec.words(spec: CharacterAlignmentSpec, alignment: std.json.Value, secrets: Vec<str>) -> Option<Vec<WordTimestamp>> {
     let .Some(characters) = alignment.get_view(spec.characters_field) else { return .None }
     let .Some(starts) = alignment.get_view(spec.start_seconds_field) else { return .None }
     let .Some(ends) = alignment.get_view(spec.end_seconds_field) else { return .None }
@@ -62,29 +63,68 @@ pub fn CharacterAlignmentSpec.words(spec: CharacterAlignmentSpec, alignment: std
     let count = characters.len()
     if starts.len() != count || ends.len() != count || count > MAX_ALIGNED_CHARACTERS { return .None }
 
-    let words: Vec<WordTimestamp> = []
-    let word = WordTimestamp { word: "", start_ms: 0, end_ms: 0 }
+    // All that is said, without what is between the words, and where in it each word is.
+    let said = ""
+    let words: Vec<PlacedWord> = []
+    let is_in_word = false
     for i in 0..count {
-        let .Some(said) = characters.at_view(i) else { return .None }
-        let .Some(text) = said.as_str() else { return .None }
+        let .Some(character) = characters.at_view(i) else { return .None }
+        let .Some(text) = character.as_str() else { return .None }
         let .Some(start_ms) = aligned_ms(starts, i) else { return .None }
         let .Some(end_ms) = aligned_ms(ends, i) else { return .None }
         if end_ms < start_ms || text.len() > MAX_ALIGNED_CHARACTER_BYTES { return .None }
         for c in text.chars() {
-            let is_gap = zonda.doc.is_unicode_whitespace(c) || zonda.doc.is_control(c)
-            if word.word != "" && (is_gap || word.word.len() + 4 > MAX_TIMED_WORD_BYTES) {
-                words.push(word.clone())
-                if words.len() == MAX_WORD_TIMESTAMPS { return .Some(words) }
-                word.word = ""
+            if is_gap(c) { is_in_word = false; continue }
+            if is_hidden(c) { continue }
+            let from = said.len()
+            said.push_char(c)
+            if is_in_word && said.len() - words[words.len() - 1].from > MAX_TIMED_WORD_BYTES { is_in_word = false }
+            if !is_in_word {
+                // The rest is still checked, and searched for the end of a secret.
+                if words.len() == MAX_WORD_TIMESTAMPS { continue }
+                words.push(PlacedWord { from, to: from, start_ms, end_ms })
+                is_in_word = true
             }
-            if is_gap { continue }
-            if word.word == "" { word = WordTimestamp { word: "", start_ms, end_ms } }
-            word.word.push_char(c)
-            word.end_ms = std.num.max<u64>(word.end_ms, end_ms)
+            let last = words.len() - 1
+            words[last].to = said.len()
+            words[last].end_ms = std.num.max<u64>(words[last].end_ms, end_ms)
         }
     }
-    if word.word != "" { words.push(word) }
-    .Some(words)
+    let hidden = secret_places(said, secrets)
+    .Some([WordTimestamp {
+        word: if hidden.any(|h| h.0 < w.to && h.1 > w.from) { zonda.redact.REDACTED_VALUE.clone() } else { "${said[w.from..w.to]}" },
+        start_ms: w.start_ms, end_ms: w.end_ms,
+    } for w in words])
+}
+
+/// A word as the bytes `from..to` of all that is said.
+@derive(Copy)
+struct PlacedWord { from: u64, to: u64, start_ms: u64, end_ms: u64 }
+
+fn is_gap(c: u32) -> bool { zonda.doc.is_unicode_whitespace(c) || zonda.doc.is_control(c) }
+
+/// Whether `c` shows nothing, and may turn or hide what is around it: directions, joiners and marks of no width.
+fn is_hidden(c: u32) -> bool {
+    c == 0x061C || (c >= 0x200B && c <= 0x200F) || (c >= 0x202A && c <= 0x202E) || (c >= 0x2060 && c <= 0x206F) || c == 0xFEFF
+}
+
+/// Where `said` has one of `secrets`, whatever is between its letters. Secrets may overlap.
+fn secret_places(said: str, secrets: Vec<str>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for secret in secrets {
+        let needle = ""
+        for c in secret.chars() { if !is_gap(c) && !is_hidden(c) { needle.push_char(c) } }
+        if needle == "" { continue }
+        let at: u64 = 0
+        while (try said.find_from(needle, at)) is .Ok(found) {
+            let end = found + needle.len()
+            // A secret may begin again before it ends.
+            if at > 0 && out[out.len() - 1].1 >= found { out[out.len() - 1].1 = end } else { out.push((found, end)) }
+            at = found + 1
+            while !said.is_char_boundary(at) { at += 1 }
+        }
+    }
+    out
 }
 
 /// The time at `i` of a list of seconds, to the nearest millisecond.

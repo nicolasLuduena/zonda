@@ -1,5 +1,6 @@
 /// Where a recording is silent: when its speech starts and ends, and the pauses. It looks at the
-/// samples alone, so it does the same for every voice, and it decodes a minute at a time.
+/// samples alone, so it does the same for every voice, and it reads the
+/// recording once from start to end.
 namespace mix
 
 /// Quieter than this, on both channels, is silence: -40 dBFS.
@@ -11,10 +12,11 @@ pub const MIN_SILENCE_MS: u64 = 150
 /// Most silences that are told, from the start of the recording.
 pub const MAX_SILENCE_SPANS: u64 = 128
 
-const SPEECH_WINDOW_FRAMES: u64 = 48_000 * 60
-
 /// Two hours. A longer recording is not measured.
-const MAX_SPEECH_WINDOWS: u64 = 120
+const MAX_SPEECH_FRAMES: u64 = 48_000 * 60 * 120
+
+/// How much is decoded at a time: a second.
+const SPEECH_CHUNK_FRAMES: u64 = 48_000
 
 @derive(Copy, Eq, Show)
 pub struct SilenceSpan {
@@ -41,7 +43,7 @@ struct SilenceScan {
 /// Goes on with `samples`, pairs of left and right.
 fn SilenceScan.hear(mut scan: SilenceScan, samples: [f32]) {
     for i in 0..samples.len() / 2 {
-        if std.f32.abs(samples[2 * i]) >= SILENCE_LEVEL || std.f32.abs(samples[2 * i + 1]) >= SILENCE_LEVEL {
+        if is_loud(samples[2 * i]) || is_loud(samples[2 * i + 1]) {
             if scan.at > scan.loud_until { scan.keep_silence() }
             if scan.loud_until == 0 { scan.timing.speech_start_ms = scan.at / FRAMES_PER_MS }
             scan.loud_until = scan.at + 1
@@ -49,6 +51,9 @@ fn SilenceScan.hear(mut scan: SilenceScan, samples: [f32]) {
         scan.at += 1
     }
 }
+
+/// A sample that is no finite number is a fault, not a sound.
+fn is_loud(sample: f32) -> bool { std.f32.is_finite(sample) && std.f32.abs(sample) >= SILENCE_LEVEL }
 
 const FRAMES_PER_MS: u64 = 48
 
@@ -68,13 +73,37 @@ fn SilenceScan.finish(mut scan: SilenceScan) -> SpeechTiming {
 }
 
 /// Measures the best audio stream of the file at `path`.
-pub fn measure_speech(path: str) -> SpeechTiming needs { MixFfi } fails { MixError } {
+pub fn measure_speech(path: str) -> SpeechTiming needs { MixFfi } fails { MixError } { measure_speech_within(path, MAX_SPEECH_FRAMES)? }
+
+/// [[measure_speech]] of a recording that has at most `max_frames`.
+fn measure_speech_within(path: str, max_frames: u64) -> SpeechTiming needs { MixFfi } fails { MixError } {
+    let handle = open_stream(path)?
+    defer MixFfi.stream_close(handle)
+    measure_stream(handle, max_frames)?
+}
+
+/// Opens the file at `path`, which `MixFfi.stream_close` lets go of.
+fn open_stream(path: str) -> u64 needs { MixFfi } fails { MixError } {
+    validate_path(path)?
+    let handle: u64 = 0
+    let err_buf = alloc_zero_bytes(512)
+    let err_no: i32 = 0
+    let name = std.bytes.of_str(path)
+    let rc = MixFfi.stream_open(name.view_of(), mut handle, mut err_buf.items.slice_mut(0, 512), mut err_no)
+    if rc != MIX_OK { fail map_c_error(rc, path, err_buf.view_of(), err_no) }
+    handle
+}
+
+fn measure_stream(handle: u64, max_frames: u64) -> SpeechTiming needs { MixFfi } fails { MixError } {
     let scan = SilenceScan {}
-    for i in 0..MAX_SPEECH_WINDOWS {
-        let from = i * SPEECH_WINDOW_FRAMES
-        let heard = decode_audio_window_48k_stereo(path, from, .Some(from + SPEECH_WINDOW_FRAMES))?
-        scan.hear(heard.samples)
-        if heard.frame_count() < SPEECH_WINDOW_FRAMES { return scan.finish() }
+    let chunk = alloc_zero_f32s(SPEECH_CHUNK_FRAMES * 2)
+    let err_buf = alloc_zero_bytes(512)
+    loop {
+        let count: u64 = 0
+        let rc = MixFfi.stream_read(handle, mut chunk.items.slice_mut(0, SPEECH_CHUNK_FRAMES * 2), mut count, mut err_buf.items.slice_mut(0, 512))
+        if rc != MIX_OK { fail map_c_error(rc, "", err_buf.view_of(), 0) }
+        if scan.at + count / 2 > max_frames { fail MixError.DecodeFailed { message: "audio is too long to measure its speech" } }
+        scan.hear(chunk.view_of()[0..count])
+        if count < SPEECH_CHUNK_FRAMES * 2 { return scan.finish() }
     }
-    fail MixError.DecodeFailed { message: "audio is too long to measure its speech" }
 }

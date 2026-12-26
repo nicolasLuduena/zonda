@@ -26,6 +26,7 @@ class H(http.server.BaseHTTPRequestHandler):
         if voice == 'absent': del said['alignment'], said['normalized_alignment']
         if voice == 'nan': said['alignment']['character_start_times_seconds'][0] = -1; del said['normalized_alignment']
         if voice == 'echo': said['alignment'] = aligned('key ' + key)
+        if voice == 'spread': said['alignment'] = aligned('so ' + open(sys.argv[3]).read() + ' end')
         if voice == 'mute': del said['audio_base64']
         self.say(200, json.dumps(said).encode())
     def say(self, status, body):
@@ -54,6 +55,10 @@ with wave.open(sys.argv[1] + '.wav', 'wb') as w:
 subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', sys.argv[1] + '.wav', '-c:a', 'libmp3lame', '-b:a', '128k', sys.argv[1]], check=True)
 "#
 
+/// A secret with a space, which is deleted, and one that is longer than a word may be, which is saved. The provider says both.
+const DELETED_KEY: str = "Bearer super-secret-token-999"
+fn long_key() -> str { "sk-${std.text.repeat("0123456789abcdef", 18)}" }
+
 struct VoiceProvider { base: str, asked: str, audio: str, config: str, root: str }
 
 fn start_voice_provider(root: str) -> (std.sys.IoChild, VoiceProvider) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, zonda.secrets.SecretError } {
@@ -61,7 +66,10 @@ fn start_voice_provider(root: str) -> (std.sys.IoChild, VoiceProvider) needs { s
     std.sys.Fs.create_dir_mode(config, 0o700u32)?
     let secrets = zonda.secrets.UserSecretStore.load_from_config_dir(config)?
     for name in ["elevenlabs_api_key", "openai_api_key"] { let _ = secrets.set_secret(name, TIMED_VOICE_KEY)? }
+    let _ = secrets.set_secret("long_key", long_key())?
     let _ = secrets.save_atomic(config)?
+    let spoken = std.path.join(root, "spoken")
+    put_text(spoken, "${DELETED_KEY} ${long_key()}")?
     let audio = std.path.join(root, "voice.mp3")
     let asked = std.path.join(root, "asked")
     let maker = std.path.join(root, "maker.py")
@@ -72,7 +80,7 @@ fn start_voice_provider(root: str) -> (std.sys.IoChild, VoiceProvider) needs { s
     make.args = [maker, audio.clone()]
     assert std.sys.Process.run_status(make)?.status is .Code { code: 0 }
     let cmd = std.sys.command(PYTHON)
-    cmd.args = [script, audio.clone(), asked.clone()]
+    cmd.args = [script, audio.clone(), asked.clone(), spoken]
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true })?
     let said = std.bytes.Bytes.new()
     let until = std.sys.Clock.now() + 20_000_000_000
@@ -81,9 +89,8 @@ fn start_voice_provider(root: str) -> (std.sys.IoChild, VoiceProvider) needs { s
     (move child, VoiceProvider { base: "http://127.0.0.1:${port}", asked, audio, config, root: root.clone() })
 }
 
-/// Has the bundled service at `service` say "Hi, Zoë!" with `voice`. Only the provider's address is another.
-fn speak(p: VoiceProvider, service: u64, voice: str) -> (JobOutcome, Option<VoiceOutcome>, str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks, media_import.MediaImportFfi, mix.MixFfi, zonda.https_client.HttpsFfi } fails { std.sys.IoError, zonda.doc.DocError } {
-    let project = seeded_voice_project(p.root, "${service}-${voice}")?
+/// The bundled tool for voiceovers of the service at `service`. Only the provider's address is another.
+fn voice_tool_of(p: VoiceProvider, service: u64) -> zonda.tools.MediaToolManifest {
     let tools = zonda.tools.bundled_service_recipes()[service].tools.clone()
     let tool = tools[tools.len() - 1].clone()
     set_backend(mut tool, |cfg: zonda.tools.HttpAsyncBackendConfig| {
@@ -91,26 +98,36 @@ fn speak(p: VoiceProvider, service: u64, voice: str) -> (JobOutcome, Option<Voic
         c.submit.url = c.submit.url.replace("https://api.elevenlabs.io", p.base).replace("https://api.openai.com", p.base)
         c
     })
+    tool
+}
+
+/// Has the bundled service at `service` say "Hi, Zoë!" with `voice`.
+fn speak(p: VoiceProvider, service: u64, voice: str) -> (JobOutcome, Option<VoiceOutcome>, str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks, media_import.MediaImportFfi, mix.MixFfi, zonda.https_client.HttpsFfi } fails { std.sys.IoError, zonda.doc.DocError } {
+    let project = seeded_voice_project(p.root, "${service}-${voice}")?
     let params = text_params([("text", "Hi, Zoë!"), ("language", "en"), ("voice_id", voice.clone())])
     params.insert("speed", clean_f32_json_value(1.0f32))
     let spec = MediaJobSpec {
-        number: 1, caller: 1, project_dir: project.clone(), config_dir: p.config.clone(), tool, params, policy: zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests(),
+        number: 1, caller: 1, project_dir: project.clone(), config_dir: p.config.clone(), tool: voice_tool_of(p, service), params, known_secrets: [DELETED_KEY], policy: zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests(),
         voice: .Some(VoiceSynthJobSpec { request: AudioSynthRequest { text: .Some("Hi, Zoë!"), language: "en", voice_id: .Some(voice.clone()) } }),
     }
+    let (outcome, told) = run_spoken(spec, voice != "mute")?
+    (outcome, told, project)
+}
+
+/// Runs `spec` with a stand-in for our front door, which is asked for a change when `commits`.
+fn run_spoken(spec: MediaJobSpec, commits: bool) -> (JobOutcome, Option<VoiceOutcome>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks, media_import.MediaImportFfi, mix.MixFfi, zonda.https_client.HttpsFfi } fails { std.sys.IoError } {
     let lock = std.sync.Channel.new<()>(1)
     defer { std.sync.Channel.release(move lock) }
     let _ = lock.send(())
     let listener = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 }, std.sys.ListenOptions {})?
     defer { std.sys.Net.close(move listener) ?? () }
     let port = std.sys.Net.local_port(listener)?
-    let commits = voice != "mute"
-    let (outcome, told) = scope {
+    scope {
         let door = fork { if commits { stand_in(listener, "200 OK", "{\"base_revision\":1,\"revision\":2,\"diff\":{\"ops\":[]}}") } else { "" } }
         let pair = run_media_job_full(spec, OwnDoor { port, addr: std.sys.SocketAddr.localhost(port), token: std.text.repeat("ab", 32) }, lock, || false, |_v: f32| ())
         let _ = std.tasks.Task.join_ok(move door)
         pair
     }
-    (outcome, told, project)
 }
 
 fn is_about(a: u64, b: u64) -> bool { std.num.max<u64>(a, b) - std.num.min<u64>(a, b) <= 30 }
@@ -129,6 +146,7 @@ test "a voiceover tells when its speech is, and its words when the service says 
             (0, "null", normal.clone()), (0, "short", normal),
             (0, "none", []), (0, "absent", []), (0, "nan", []),
             (0, "echo", [timed_word("key", 400, 700), timed_word("[REDACTED]", 800, 2_700)]),
+            (0, "spread", [timed_word("so", 400, 600), timed_word("[REDACTED]", 700, 1_300), timed_word("[REDACTED]", 1_400, 3_600), timed_word("[REDACTED]", 3_700, 29_300), timed_word("[REDACTED]", 29_300, 32_800), timed_word("end", 32_900, 33_200)]),
             (1, "marin", []),
         ]
         for (service, voice, words) in cases {
@@ -149,5 +167,49 @@ test "a voiceover tells when its speech is, and its words when the service says 
         assert failed is .Failed { .. } && count_files(std.path.join(project, "assets")) == 0
         let asked = std.sys.Fs.read_text(p.asked)?
         assert asked.starts_with("/v1/text-to-speech/good/with-timestamps?output_format=mp3_44100_128\n") && asked.contains("\n/v1/audio/speech\n")
+    }
+}
+
+test "an agent that calls audio_synth is told when things are said" {
+    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi, mix.MixFfi, zonda.https_client.HttpsFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_voice_timing_mcp_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let (child, p) = start_voice_provider(std.sys.Fs.resolve(td.path())?)?
+        defer { std.sys.IoChild.abort(move child) }
+        std.sys.Fs.make_dir_all(std.path.join(p.config, "plugins"))?
+        put_text(std.path.join(p.config, "plugins/voice.json"), voice_tool_of(p, 0).to_json_str())?
+        let project = seeded_voice_project(p.root, "agent")?
+        let settings = PlanSettings { folders: PluginFolders {}, default_config_dir: .Some(p.config.clone()), policy: zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests() }
+
+        let listener = any_port()?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let f = job_front()?
+        let i = f.new_client(listener)?
+        let cancel = std.sync.Shared.new_atomic<u8>(0u8)
+        defer std.sync.Shared.release_atomic<u8>(move cancel)
+        let request = posted(MCP_PATH, call_text("audio_synth", "{\"text\":\"Hi, Zoë!\",\"language\":\"en\",\"voice_id\":\"good\"}"))
+        let sorted = sort_request(request, .Agent { project: project.clone(), room: 0 }, settings)
+        let who = f.name(i)
+        f.sorted(who, move request, move sorted, cancel)
+        // The user's own tool may cost nothing, so nobody is asked first.
+        assert f.media.queue.len() == 1
+        let spec = f.media.queue[0].clone()
+        assert spec.known_secrets.contains("${JOB_SECRET}\n")
+        let (outcome, voice) = run_spoken(spec, true)?
+        f.job_ended(spec.number, outcome, spec.caller, voice)
+
+        let answer = sent_to(listener)?
+        let at = std.bytes.find(std.bytes.of_str(answer), 0, answer.len(), b"\r\n\r\n") + 4
+        let envelope = std.json.Cursor.new(std.bytes.of_str("${answer[at..]}"))
+        assert answer.starts_with("HTTP/1.1 200 ") && envelope.field("id")?.as_u64()? == 7 && envelope.field("jsonrpc")?.as_str()? == "2.0"
+        let result = envelope.field("result")?
+        let content = result.field("structuredContent")?
+        let r = decode_test_audio_synth_result(content.raw()?)?
+        assert r.words == [timed_word("Hi,", 400, 700), timed_word("Zoë!", 800, 1_200)]
+        let .Some(timing) = r.timing else { assert false; return }
+        assert is_about(timing.speech_start_ms, 400) && is_about(timing.speech_end_ms, 2_200) && timing.silence_spans.len() == 3
+        // Agents that read only text are told the same.
+        let text = result.field("content")?.raw()?
+        for name in ["speech_start_ms", "speech_end_ms", "silence_spans", "words"] { assert (std.text.from_utf8_slice(text) ?? "").contains(name) }
     }
 }

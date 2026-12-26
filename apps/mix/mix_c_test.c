@@ -255,6 +255,60 @@ static int test_fixtures(const char *fixture_dir) {
     return 0;
 }
 
+// Reads `path` as a stream in pieces of `piece` samples and checks that it gives what one decode of the
+// whole file does.
+static int check_stream(const char *path, size_t piece) {
+    uint8_t err[512];
+    int32_t err_no = 0;
+    uint64_t h = 0, sc = 0, stream = 0;
+    CHECK(mix_decode_window_48k_stereo((const uint8_t *)path, strlen(path), 0, 0, 0, &h, &sc, err, sizeof(err), &err_no) == MIX_OK);
+    float *whole = (float *)malloc(((size_t)sc + 1) * sizeof(float));
+    float *got = (float *)malloc(piece * sizeof(float));
+    CHECK(whole && got);
+    CHECK(mix_pcm_buf_copy(h, whole, (size_t)sc) == sc);
+    mix_pcm_buf_free(h);
+    CHECK(mix_stream_open((const uint8_t *)path, strlen(path), &stream, err, sizeof(err), &err_no) == MIX_OK);
+    uint64_t at = 0, n = 0;
+    do {
+        CHECK(mix_stream_read(stream, got, piece, &n, err, sizeof(err)) == MIX_OK);
+        CHECK(at + n <= sc && memcmp(whole + at, got, (size_t)n * sizeof(float)) == 0);
+        at += n;
+    } while (n == piece);
+    CHECK(at == sc && at > 0);
+    CHECK(mix_stream_read(stream, got, piece, &n, err, sizeof(err)) == MIX_OK && n == 0);
+    mix_stream_close(stream);
+    free(whole);
+    free(got);
+    return 0;
+}
+
+static int test_stream(const char *tmp_dir, const char *fixture_dir) {
+    char wav[512], mp3[512], junk[512], video[512];
+    snprintf(wav, sizeof(wav), "%s/stream_44k.wav", tmp_dir);
+    snprintf(mp3, sizeof(mp3), "%s/media_cover.mp3", fixture_dir);
+    snprintf(junk, sizeof(junk), "%s/stream_junk.mp3", tmp_dir);
+    snprintf(video, sizeof(video), "%s/v1_bt709_quads.mp4", fixture_dir);
+    CHECK(write_sine_wav(wav, 44100, 1, 440.0, 0.5, 2.5) == 0);
+    const size_t pieces[] = { 2U, 1000U, 96000U, 1000000U };
+    for (size_t i = 0; i < sizeof(pieces) / sizeof(pieces[0]); i++) {
+        CHECK(check_stream(wav, pieces[i]) == 0);
+        CHECK(check_stream(mp3, pieces[i]) == 0);
+    }
+    uint8_t err[512];
+    int32_t err_no = 0;
+    uint64_t stream = 1, n = 1;
+    float two[2];
+    FILE *f = fopen(junk, "wb");
+    CHECK(f && fwrite("no audio", 1, 8, f) == 8 && fclose(f) == 0);
+    CHECK(mix_stream_open((const uint8_t *)junk, strlen(junk), &stream, err, sizeof(err), &err_no) != MIX_OK && stream == 0);
+    CHECK(mix_stream_open((const uint8_t *)video, strlen(video), &stream, err, sizeof(err), &err_no) == MIX_ERR_NO_AUDIO_STREAM && stream == 0);
+    CHECK(mix_stream_open((const uint8_t *)"../x", 4, &stream, err, sizeof(err), &err_no) == MIX_ERR_PATH_TRAVERSAL);
+    CHECK(mix_stream_open((const uint8_t *)tmp_dir, strlen(tmp_dir), &stream, err, sizeof(err), &err_no) == MIX_ERR_OPEN_FAILED);
+    CHECK(mix_stream_read(0, two, 2, &n, err, sizeof(err)) == MIX_ERR_DECODE_FAILED && n == 0);
+    mix_stream_close(0);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 3) {
         fprintf(stderr, "usage: %s <tmp_dir> <fixtures_dir>\n", argv[0]);
@@ -263,7 +317,8 @@ int main(int argc, char **argv) {
     int rc = test_time_math()
         | test_adversarial_inputs(argv[1])
         | test_valid_wav_and_windowed_decode(argv[1])
-        | test_fixtures(argv[2]);
+        | test_fixtures(argv[2])
+        | test_stream(argv[1], argv[2]);
     if (rc == 0) {
         printf("mix_c_test: PASS\n");
     }
