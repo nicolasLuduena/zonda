@@ -322,9 +322,10 @@ static SizedFont *get_font(UiText *t, uint32_t slot, uint16_t size_milli) {
     return get_font_px(t, slot, q4 < 24.0f ? 24u : (q4 > 65535.0f ? 65535u : (uint32_t)q4));
 }
 
-// With 'emoji' the glyph is a picture of the emoji font for letters of f's size. It takes four times
-// its width in the atlas: its red, green, blue and alpha next to each other (glyph_fs).
-static const GlyphEntry *raster(UiText *t, SizedFont *f, bool emoji, uint32_t gid, uint32_t subbin) {
+static const GlyphEntry *raster_new(UiText *t, SizedFont *f, bool emoji, uint32_t gid, uint32_t subbin, uint64_t key, uint32_t ix);
+
+// With 'emoji' the glyph is a picture of the emoji font for letters of f's size.
+static inline __attribute__((always_inline)) const GlyphEntry *raster(UiText *t, SizedFont *f, bool emoji, uint32_t gid, uint32_t subbin) {
     // slot and size 25 bits | glyph 24 | subpixel bin 2.
     uint32_t font = emoji ? (EMOJI_SLOT << 16) | (f->key & 0xFFFFu) : f->key;
     uint64_t key = ((uint64_t)font << 26) | ((uint64_t)(gid & 0xFFFFFFu) << 2) | (uint64_t)(subbin & 3u);
@@ -337,6 +338,13 @@ static const GlyphEntry *raster(UiText *t, SizedFont *f, bool emoji, uint32_t gi
     }
     // 64 occupied probes is a saturated map, not a missing glyph: start over on the next frame.
     if (ix == GLYPH_CAP) { t->atlas_full = true; return NULL; }
+    return raster_new(t, f, emoji, gid, subbin, key, ix);
+}
+
+// Puts a glyph in the atlas and in slot ix of the map. Apart from raster, which runs for each letter
+// of each frame. A picture takes four times its width: its red, green, blue and alpha next to each
+// other (glyph_fs).
+static __attribute__((noinline)) const GlyphEntry *raster_new(UiText *t, SizedFont *f, bool emoji, uint32_t gid, uint32_t subbin, uint64_t key, uint32_t ix) {
     GlyphEntry *e = &t->glyphs[ix];
 
     UiEmojiPic pic = { 0 };
@@ -418,13 +426,18 @@ static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, 
         uint32_t at = info[i].cluster;
         // The rest of an emoji's own characters.
         if (at >= from && at < to) continue;
-        uint32_t span = 0;
-        const UiEmojiSeq *seq = any_emoji ? ui_emoji_at(&t->emoji, t->ft, s, len, at, false, &span) : NULL;
         Shaped g = {
             .gid = info[i].codepoint, .cluster = info[i].cluster,
             .adv = (float)pos[i].x_advance / 64.0f,
             .dx = (float)pos[i].x_offset / 64.0f, .dy = (float)pos[i].y_offset / 64.0f,
         };
+        if (!any_emoji && g.gid != 0u) {
+            t->shaped[n++] = g;
+            w += g.adv;
+            continue;
+        }
+        uint32_t span = 0;
+        const UiEmojiSeq *seq = any_emoji && ui_emoji_starts(s, len, at) ? ui_emoji_at(&t->emoji, t->ft, s, len, at, false, &span) : NULL;
         if (g.gid == 0 && !seq) {
             uint32_t cp = ui_utf8_scalar_at(s, len, at);
             SizedFont *other = fb;
@@ -468,7 +481,7 @@ typedef struct {
     float       shift_x, shift_y, loose;
 } Emit;
 
-static void emit_glyph(UiText *t, Emit *em, SizedFont *f, bool emoji, uint32_t gid, float gx, float base_px, float dy) {
+static inline __attribute__((always_inline)) void emit(UiText *t, Emit *em, SizedFont *f, bool emoji, uint32_t gid, float gx, float base_px, float dy) {
     if (em->n >= em->cap || !isfinite(gx) || !isfinite(base_px) || !isfinite(dy)) return;
     // A picture is on whole pixels: between them it would be blurred.
     float fl = floorf(emoji ? gx + 0.5f : gx);
@@ -496,13 +509,23 @@ static void emit_glyph(UiText *t, Emit *em, SizedFont *f, bool emoji, uint32_t g
     g->clip_ix = emoji ? em->clip_ix | (3u << 30) : em->clip_ix;
 }
 
+// Apart, so that letters don't pay for the pictures.
+static void emit_glyph(UiText *t, Emit *em, SizedFont *f, uint32_t gid, float gx, float base_px, float dy) {
+    emit(t, em, f, false, gid, gx, base_px, dy);
+}
+
+static void emit_picture(UiText *t, Emit *em, SizedFont *f, uint32_t gid, float gx, float base_px, float dy) {
+    emit(t, em, f, true, gid, gx, base_px, dy);
+}
+
 // Shaped glyphs [i0, i1) from pen x_px on the baseline base_px.
 static void emit_range(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, uint32_t i0, uint32_t i1, float x_px, float base_px) {
     float pen = x_px;
     for (uint32_t i = i0; i < i1; i++) {
         const Shaped *g = &t->shaped[i];
         SizedFont *own = g->from == FROM_FALLBACK ? fb : g->from == FROM_SYMBOLS ? get_font_px(t, SYMBOL_SLOT, f->key & 0xFFFFu) : f;
-        if (own) emit_glyph(t, em, own, g->from == FROM_EMOJI, g->gid, pen + g->dx, base_px, g->dy);
+        if (g->from == FROM_EMOJI) emit_picture(t, em, f, g->gid, pen + g->dx, base_px, g->dy);
+        else if (own) emit_glyph(t, em, own, g->gid, pen + g->dx, base_px, g->dy);
         pen += g->adv;
     }
 }
@@ -535,7 +558,7 @@ static void emit_line(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const ui
     if (keep < n && ell) {
         float pen = ox;
         for (uint32_t i = 0; i < keep; i++) pen += t->shaped[i].adv;
-        emit_glyph(t, em, f, false, ell, pen, base, 0.0f);
+        emit_glyph(t, em, f, ell, pen, base, 0.0f);
     }
 }
 

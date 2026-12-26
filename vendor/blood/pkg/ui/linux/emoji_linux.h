@@ -89,6 +89,13 @@ static inline bool ui_emoji_any(const uint8_t *s, uint32_t len) {
     return false;
 }
 
+// Whether one may start at s[at], from its first byte: most letters are told apart by this alone.
+static inline bool ui_emoji_starts(const uint8_t *s, uint32_t len, uint32_t at) {
+    uint8_t b = s[at];
+    if (b >= 0x80u) return b >= 0xE2u || b == 0xC2u;
+    return b <= '9' && at + 3u < len && s[at + 1u] >= 0xE2u;
+}
+
 // The font that has the symbols people write (check marks, stars, warning signs) as letters.
 static inline bool ui_symbol_font(char *path, size_t cap, int *index) {
     static const uint32_t wanted[] = { 0x2713, 0x2714, 0x2717, 0x2605, 0x2606, 0x26A0, 0x2764, 0x25B6, 0x25CF, 0x2610 };

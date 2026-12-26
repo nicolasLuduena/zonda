@@ -2312,7 +2312,7 @@ float ui_text_measure(
     for (unsigned int i = 0; i < count; i++) {
         uint32_t at = info[i].cluster, span = 0u;
         if (at >= from && at < to) continue;
-        const UiEmojiSeq *seq = any_emoji ? ui_emoji_at(&g_measure.emoji, g_measure.ft, text, (uint32_t)text_len, at, false, &span) : NULL;
+        const UiEmojiSeq *seq = any_emoji && ui_emoji_starts(text, (uint32_t)text_len, at) ? ui_emoji_at(&g_measure.emoji, g_measure.ft, text, (uint32_t)text_len, at, false, &span) : NULL;
         if (info[i].codepoint == 0u && !seq) {
             uint32_t cp = ui_utf8_scalar_at(text, (uint32_t)text_len, at);
             MeasureSizedFont *other = fb && fb->used ? fb : NULL;
