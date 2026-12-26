@@ -13,7 +13,7 @@ The frame (top bar with the command bar, three panes, shortcuts, language, the c
 | `facts.blood` | What is worked out from the whole project, once each time it changes; which rows of a long list to build |
 | `times.blood` | When something happened, in words and in the person's own time |
 | `bridge.blood` | The thread that talks to `zondad` |
-| `widgets.blood`, `signs.blood` | Small pieces that `apps/kit` lacks, and the buttons in rows that have one of its icons |
+| `widgets.blood` | Small pieces that `apps/kit` lacks |
 | `pictures.blood` | The thread that makes the small pictures of outputs and files, kept until what they show changes or the window gives them back. A file without a picture (`Nothing`) can be used like any other; only one whose content can't be read (`Unreadable`) can't |
 | `launch.blood`, `main.blood` | Command line, window, headless run |
 
@@ -87,8 +87,8 @@ Good to know:
 - Text that someone may want to copy, such as an answer or an error, uses `kit.selectable_text` or `kit.selectable_markdown`; an error uses `zonda_ui.banner`. Give the panel a `Text(kit.TextAct)` message and pass it on with `out.answer_text`. There is one selection in the window, in `desk.text`, and Escape forgets it before it lets go of a clip or layer.
 - Drawers use `kit.drawer`. Its close message must `out.ask(.Close)`.
 - `ui` gives the wheel only to the topmost `on_input` under the pointer. A row in a list that listens to the wheel has to send it on itself.
-- After a text field of your own, call `keep_undo_keys`, or Ctrl+Z also undoes the project. `quiet_field` does it for you.
-- Also call `tell_typing` after every text field outside of the drawers and the palette: a plain Space plays a reel, `/` opens the command bar, and a plain B is a shortcut while the canvas compares a chat turn. `quiet_field` does this too. When the field goes away or loses the keyboard in any other way, `Shell.note_scene` sees that, and `desk.typing` ends by itself.
+- After a text field of your own, call `keep_undo_keys`, or Ctrl+Z also undoes the project. `line_field` and `field_keys` do it for you.
+- Also call `tell_typing` after every text field outside of the drawers and the palette: a plain Space plays a reel, `/` opens the command bar, and a plain B is a shortcut while the canvas compares a chat turn. They do this too. When the field goes away or loses the keyboard in any other way, `Shell.note_scene` sees that, and `desk.typing` ends by itself.
 - **Nobody's words are lost.** For a box with a few lines use `copy_docs.Writing`: it keeps the words when they can't be saved, and shows the other text to take when the project got one meanwhile. A panel with such a box has `finish_writing`, and `Shell.finish_writing` calls it before anything takes the box away: another tab, pane, pick or project, or closing the window.
 - Say when something happened with `when_words` or `date_words`, never with a revision number or in UTC.
 - Whatever changes the project ends that comparison by itself. For a change that isn't sent yet, such as typing in a copy doc, ask `.UncoverCanvas(.Compare)`. The player tells it the time with `.PlayheadAt`.
