@@ -629,9 +629,9 @@ error-banner-dismiss = Descartar
 chat-attach-button = Adjuntar
 chat-attach-tooltip = Adjuntar archivos o medios del proyecto
 chat-attach-browse = Examinar archivos…
-chat-attach-project-media = Imágenes, videos y sonidos
+chat-attach-project-media = Imágenes, vídeos y sonidos
 chat-attach-project-docs = Textos
-chat-attach-empty-project = Este proyecto aún no tiene imágenes, videos, sonidos ni textos.
+chat-attach-empty-project = Este proyecto aún no tiene imágenes, vídeos, sonidos ni textos.
 chat-attach-search-placeholder = Buscar en este proyecto…
 chat-attach-chip-copy-doc = Texto
 chat-attach-remove-tooltip = Quitar adjunto
@@ -1276,8 +1276,8 @@ start-carousel-about = Páginas para deslizar
 start-poster = Póster
 start-poster-about = Una imagen fija
 start-reel = Reel
-start-reel-about = Video vertical
-start-wide = Video horizontal
+start-reel-about = Vídeo vertical
+start-wide = Vídeo horizontal
 start-wide-about = Para YouTube y la web
 start-using = Usando { $name }. Escribe lo que quieres en la barra de arriba y lo hace.
 start-change = Cambiar
@@ -1419,10 +1419,10 @@ brand-uses-many = Se usa en { $count } sitios. Son demasiados para quitarlo de u
 brand-logo-gone = No se encuentra la imagen del logo. Vuelve a localizar el archivo en Medios, o pulsa Cambiar para elegir otra.
 brand-logo-find = Buscarla en Medios
 # The sizes that Zonda brings itself. Those of plugins keep their own names.
-size-name-9-16 = Video vertical (9:16)
+size-name-9-16 = Vídeo vertical (9:16)
 size-name-4-5 = Publicación vertical (4:5)
 size-name-1-1 = Publicación cuadrada (1:1)
-size-name-16-9 = Video horizontal (16:9)
+size-name-16-9 = Vídeo horizontal (16:9)
 
 # R1: la conversación, segunda ronda
 chat-permission-question-in = ¿Permitir que { $agent } haga esto en “{ $name }”?
