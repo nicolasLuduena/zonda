@@ -6,7 +6,8 @@ struct Receipt { link: zonda.snapshots.TurnSnapshotLink, summary: zonda.snapshot
 
 // ---- What a turn changes ----
 
-/// Remembers the project as it is before a tool may change it, unless that is known already.
+/// Remembers the project as it is before a tool may change it, unless that is known already, or the user wants
+/// no snapshots around the turns of an AI.
 /// Answers the running turn, or `""` when there is none, or it is not the one called `during`.
 fn ChatDesk.note_before(d: ChatDesk, room: u64, project: str, during: Option<str> = .None) -> str needs { std.sys.Clock, std.sys.Fs } {
     d.hold_file(project, changes_of(room))
@@ -15,7 +16,7 @@ fn ChatDesk.note_before(d: ChatDesk, room: u64, project: str, during: Option<str
     let .Some(turn) = live else { return "" }
     if during is .Some(wanted) && wanted != turn { return "" }
     let changes = d.chats.with { mut c => c.take_changes(room) }
-    if changes.before is .None && changes.snapshot == "" { changes.before = open_steady(project) }
+    if changes.before is .None && changes.snapshot == "" && preferences_or_default(d.config_dir).auto_checkpoint_ai_turns { changes.before = open_steady(project) }
     d.chats.with { mut c => c.keep_changes(room, move changes) }
     turn
 }
@@ -75,6 +76,7 @@ fn ChatDesk.receipt(d: ChatDesk, key: RoomKey, turn: str) -> Option<Receipt> nee
     defer { d.let_go(key.project, changes_of(key.id)) }
     let changes = d.chats.with { mut c => c.take_changes(key.id) }
     if changes.snapshot == "" { return .None }
+    defer { d.prune_checkpoints(key.project) }
     let .Some(now) = open_steady(key.project) else { return .None }
     match (try now.after_turn(AgentTurn { thread: key.thread.clone(), id: turn.clone(), before: changes.snapshot }, zonda.secrets.now_rfc3339())) {
         .Ok(.Some((link, summary))) => .Some(Receipt { link, summary }),
@@ -83,6 +85,16 @@ fn ChatDesk.receipt(d: ChatDesk, key: RoomKey, turn: str) -> Option<Receipt> nee
             std.sys.Stdio.eprintln("zondad error: failed to keep the project after a turn of thread `${key.thread}`: ${e.to_reply().body}")
             .None
         }
+    }
+}
+
+/// Lets the oldest snapshots go that nobody asked for, down to as many as the user wants. Those that somebody named
+/// always stay, and those that a running turn is compared with do until it is over. A failure is only for the log.
+fn ChatDesk.prune_checkpoints(d: ChatDesk, project: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let most = preferences_or_default(d.config_dir).max_auto_checkpoints.to_u64()
+    let in_use = d.chats.with { mut c => c.snapshots_in_use(project) }
+    if (try zonda.snapshots.prune_auto_snapshots(project, most, in_use)) is .Err(e) {
+        std.sys.Stdio.eprintln("zondad error: failed to remove old automatic snapshots: ${zonda.snapshots.error_message(e)}")
     }
 }
 

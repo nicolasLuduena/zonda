@@ -1,0 +1,98 @@
+/// Which graphics card draws, in the words of its driver, and whether there is one at all: without it a program
+/// draws everything on the processor, which is slow.
+namespace render
+
+/// `WGPUAdapterInfo`. Its texts belong to the driver until `free_adapter_info`.
+@repr(C)
+@derive(Copy)
+pub struct AdapterInfo {
+    next: u64 = 0
+    vendor: StringView = StringView {}
+    architecture: StringView = StringView {}
+    device: StringView = StringView {}
+    description: StringView = StringView {}
+    backend: u32 = 0
+    kind: u32 = 0
+    vendor_id: u32 = 0
+    device_id: u32 = 0
+    subgroup_min: u32 = 0
+    subgroup_max: u32 = 0
+}
+
+/// `WGPUAdapterType_CPU`.
+priv const KIND_CPU: u32 = 3
+priv const STATUS_SUCCESS: u32 = 1
+/// No name is longer than this many characters.
+priv const NAME_CHARS: u64 = 80
+
+@derive(Eq, Show)
+pub struct Adapter { pub name: str, pub is_software: bool }
+
+/// What the `WGPUAdapter` is. The driver knows that already, so nobody waits. (`wgpuDeviceGetAdapterInfo` ends the
+/// program: `wgpu-native` has not made it yet.)
+pub fn adapter_of(adapter: u64) -> Option<Adapter> needs { Wgpu, std.Unsafe } {
+    if adapter == 0 { return .None }
+    let info = AdapterInfo {}
+    if Wgpu.adapter_info(adapter, mut info) != STATUS_SUCCESS { return .None }
+    let name = plain_name(text_at(info.device))
+    let more = plain_name(text_at(info.description))
+    let found = Adapter { name: if name == "" { more.clone() } else { name.clone() }, is_software: info.kind == KIND_CPU || is_software_name(name) || is_software_name(more) }
+    Wgpu.free_adapter_info(move info)
+    .Some(found)
+}
+
+/// The programs that draw without a graphics card. Not every driver says that it is one.
+fn is_software_name(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    ["llvmpipe", "lavapipe", "softpipe", "swiftshader", "software rasterizer", "basic render"].any(|one| low.contains(one))
+}
+
+/// A name that another program gave, fit to be shown: one short line without signs that can't be seen.
+pub fn plain_name(raw: str) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in raw.chars() {
+        if n >= NAME_CHARS { break }
+        // Those of the C1 range, the marks that turn the direction of writing, and what stands for broken text.
+        if c < 32 || c >= 127 && c < 160 || c >= 0x200b && c <= 0x200f || c >= 0x2028 && c <= 0x202e || c >= 0x2060 && c <= 0x206f || c == 0xfeff || c == 0xfffd { continue }
+        out.push_char(std.text.Char(c))
+        n += 1
+    }
+    "${out.trim()}"
+}
+
+/// A copy of a text that the driver holds, of which no more is read than a name needs.
+priv fn text_at(view: StringView) -> str needs { std.Unsafe } {
+    let bytes: Vec<u8> = []
+    if view.data == 0 { return "" }
+    let from = std.ffi.Ptr.from_raw<u8>(view.data)
+    // Without a length it ends at its first 0.
+    for i in 0..std.num.min(view.len, NAME_CHARS * 4) {
+        let b = from.add(i).read()
+        if b == 0 { break }
+        bytes.push(b)
+    }
+    std.text.from_utf8_lossy(bytes)
+}
+
+test "a program that draws without a graphics card is known by its name" {
+    for name in ["llvmpipe (LLVM 21.1.6, 256 bits)", "SwiftShader Device (LLVM 10.0.0)", "Lavapipe", "Microsoft Basic Render Driver"] { assert is_software_name(name) }
+    for name in ["NVIDIA GeForce RTX 4070", "AMD Radeon RX 7800 XT (RADV NAVI32)", "Intel(R) Iris(R) Xe Graphics (TGL GT2)", ""] { assert !is_software_name(name) }
+}
+
+test "a name that another program gave is one short line" {
+    assert plain_name("  Built-in Audio\n\t\u{1b}[31m Análogo \u{202e}\u{fffd} ") == "Built-in Audio[31m Análogo"
+    let long = "x"
+    while long.len() < 300 { long = "$long$long" }
+    assert plain_name(long).len() == NAME_CHARS
+}
+
+test "the device that pictures are drawn with offscreen says what it is" {
+    provide { Wgpu, Memory, WgpuCallbacks, std.Unsafe } {
+        let made = try OffscreenGpu.new()
+        let .Ok(gpu) = move made else { return }
+        let .Some(found) = adapter_of(gpu.adapter) else { assert false; return }
+        assert found.name != "" && adapter_of(0) is .None
+        gpu.close()
+    }
+}

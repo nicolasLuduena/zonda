@@ -1032,6 +1032,51 @@ pub fn enforce_retention_cap(
     }
 }
 
+/// Keeps the newest `max_auto` automatic snapshots and deletes the older ones, except those in `in_use`. A snapshot
+/// that somebody named is never touched, however many there are.
+pub fn prune_auto_snapshots(
+    canonical_project_dir: str,
+    max_auto: u64,
+    in_use: [str],
+    busy_timeout_ms: i64 = SQLITE_BUSY_TIMEOUT_MS,
+) needs { std.sys.Fs, std.sys.Clock } fails { SnapshotError } {
+    let wait = LockWait { left_ms: busy_timeout_ms }
+    loop {
+        let (db_path, db) = open_or_init(canonical_project_dir, busy_timeout_ms, mut wait)?
+        let res = try {
+            errdefer rollback_if_open(mut db)
+            db_exec(mut db, "BEGIN IMMEDIATE")?
+            prune_auto_in(mut db, max_auto, in_use)?
+            db_exec(mut db, "COMMIT")?
+        }
+        bsqlite.Database.close(move db)
+        match res {
+            .Ok(_) => return,
+            .Err(e) => {
+                if is_busy_error(e) && wait.again() { continue }
+                if !is_busy_error(e) { recover_after_failed_write(db_path, busy_timeout_ms) }
+                fail refine_notadb(db_path, move e)
+            },
+        }
+    }
+}
+
+priv fn prune_auto_in(mut db: bsqlite.Database, max_auto: u64, in_use: [str]) needs { std.sys.Fs } fails { SnapshotError } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(std.num.min(max_auto, MAX_SNAPSHOTS).to_i64())]
+    let spared = ""
+    for id in in_use {
+        params.push(bsqlite.OwnedVal.text(id))
+        spared = "${spared} AND snapshot_id <> ?${params.len()}"
+    }
+    let _ = db_exec_params(
+        mut db,
+        "DELETE FROM snapshots WHERE kind = 'auto' AND seq NOT IN (
+            SELECT seq FROM snapshots WHERE kind = 'auto' ORDER BY seq DESC LIMIT ?1
+        )${spared}",
+        params.view_of(),
+    )?
+}
+
 /// Lists persisted snapshots in `.zonda/history.db`, ordered newest first (`ORDER BY seq DESC`).
 /// Returns an empty vector if `.zonda/history.db` does not yet exist without creating the file.
 pub fn list_snapshots(

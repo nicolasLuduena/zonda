@@ -1125,6 +1125,8 @@ uint64_t ui_gpu_lend(UiGpu *g, void **device, void **queue) {
     return g->id;
 }
 
+void *ui_gpu_adapter(UiGpu *g) { return g ? (void *)g->adapter : NULL; }
+
 static WGPUBindGroup app_group(UiGpu *g, WGPUTextureView view) {
     WGPUBindGroupEntry be[2] = { { .binding = 0, .textureView = view }, { .binding = 1, .sampler = g->linear } };
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
@@ -2229,6 +2231,8 @@ uint64_t ui_gpu_lend(UiGpu *g, void **device, void **queue) {
     (void)g; (void)device; (void)queue;
     return 0;
 }
+
+void *ui_gpu_adapter(UiGpu *g) { (void)g; return NULL; }
 
 bool ui_gpu_show_texture(UiGpu *g, uint32_t slot, struct WGPUTextureImpl *texture) {
     (void)g; (void)slot; (void)texture;

@@ -21,6 +21,36 @@ pub struct ExportStartPlan {
     pub plan: ExportPlan
     /// Nobody gave a name, so nobody expects a file to go: see `free_export_name`.
     pub beside: bool = false
+    /// The folder of the user's that it goes to, unless that is the project's `exports/`.
+    pub out_dir: Option<str> = .None
+    pub quality: ExportQuality = .Social
+}
+
+/// Why exports can't be written to `dir`: it has to be a folder that is there, by its real path. A link in it could
+/// lead somewhere else by the time a file is written.
+fn export_folder_fault(dir: str) -> Option<str> needs { std.sys.Fs } {
+    if !is_sound_folder(dir) { return .Some("must be an absolute path without `..`") }
+    if !is_folder(dir) { return .Some("is not a folder: ${dir}") }
+    let real: Option<str> = try std.sys.Fs.resolve(dir)
+    let plain = "${dir}"
+    while plain.len() > 1 && plain.ends_with("/") { plain = "${plain[..plain.len() - 1]}" }
+    if real != .Some(plain) { return .Some("goes through a link: ${dir}") }
+    .None
+}
+
+/// The plan for the folder and the quality that the request names. In a folder of the user's nothing is ever
+/// replaced, whatever name the file was given.
+fn ExportStartPlan.sent_to(move p: ExportStartPlan, out_dir: Option<str>, quality: Option<str>) -> ExportStartPlan needs { std.sys.Fs } fails { ExportFailure } {
+    if quality is .Some(name) {
+        let .Some(known) = ExportQuality.parse(name) else { fail ExportFailure.InvalidExportRequest { reason: "quality must be `high`, `social` or `small`" } }
+        p.quality = known
+    }
+    if out_dir is .Some(dir) {
+        if export_folder_fault(dir) is .Some(why) { fail ExportFailure.InvalidExportRequest { reason: "output_dir ${why}" } }
+        p.out_dir = .Some(dir.clone())
+        p.beside = true
+    }
+    p
 }
 
 /// `validate_output_name` of `crates/zondad/src/export.rs`.
@@ -208,6 +238,7 @@ pub fn free_export_name(
     base: str,
     format: zonda.doc.ExportFormat,
     page_count: u64,
+    out_dir: Option<str> = .None,
 ) -> str needs { std.sys.Fs } fails { zonda.doc.DocError } {
     let ending = ".${format.extension()}"
     let stem: str = if base.ends_with(ending) { "${base[..base.len() - ending.len()]}" } else { base.clone() }
@@ -216,10 +247,12 @@ pub fn free_export_name(
         let name: str = if n == 1u64 { base.clone() } else { "$stem-$n$rest" }
         let taken = for page in 0u64..page_count {
             let rel = zonda.doc.format_export_page_rel_path(name, format, page, page_count)?
-            let path = zonda.doc.resolve_project_export_path(project_dir, rel)?
+            let path = if out_dir is .Some(dir) {
+                try { render.resolve_explicit_export_target_path(dir, rel)? } catch { e => fail .InvalidField { field: "export.output_dir", reason: e.message() } }
+            } else { zonda.doc.resolve_project_export_path(project_dir, rel)? }
             if (try std.sys.Fs.lstat(path)).is_ok() { break true }
         } else { false }
         if !taken { return name }
     }
-    fail .InvalidField { field: "export.output_name", reason: "too many files of this name in exports/" }
+    fail .InvalidField { field: "export.output_name", reason: "too many files of this name" }
 }

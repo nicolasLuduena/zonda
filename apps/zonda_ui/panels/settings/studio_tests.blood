@@ -1,0 +1,140 @@
+/// Canvas & Playback and Export & Versions in the settings: what they show and what they ask for.
+namespace zonda_ui.panels.settings
+
+const STUDIO_SAID: str = "{\"default_projects_dir\":null,\"projects_dir\":\"/p\",\"smart_media_policy\":\"always_link\",\"smart_media_copy_threshold_mb\":100,\"live_reload_enabled\":true,\"default_photo_duration_ms\":2500,\"rotation_snap_deg\":30,\"snap_to_guides\":false,\"default_export_dir\":\"/home/somebody/Exports\",\"default_export_quality\":\"high\",\"auto_checkpoint_ai_turns\":false,\"max_auto_checkpoints\":12}"
+
+/// What the two sections can show, for whoever looks at how they are drawn.
+pub struct StudioLook { pub section: Section, pub state: State, pub graphics: Option<render.Adapter> = .None, pub sound: zonda_ui.panels.player.SoundNow = .Closed }
+
+pub fn studio_looks() -> Vec<StudioLook> {
+    let known = Storage { preferences: Preferences { default_export_dir: .Some("/home/somebody/Exports") }, is_known: true }
+    let card = render.Adapter { name: "Some Graphics 9000", is_software: false }
+    let none = render.Adapter { name: "llvmpipe (LLVM 21.1.0, 256 bits)", is_software: true }
+    let full = State { storage: known.clone() }
+    let all = [
+        StudioLook { section: .Playback, state: State {} }, StudioLook { section: .Exports, state: State {} }
+        StudioLook { section: .Playback, state: full.clone(), graphics: .Some(card.clone()), sound: .Open("Built-in Audio") }
+        StudioLook { section: .Playback, state: full.clone(), graphics: .Some(none), sound: .Refused }
+        StudioLook { section: .Playback, state: full.clone(), graphics: .Some(card), sound: .Open("") }
+    ]
+    for (section, at) in [(Section.Playback, AT_PHOTO), (.Playback, AT_STEPS), (.Playback, AT_SNAP), (.Exports, AT_EXPORT_FOLDER), (.Exports, AT_QUALITY), (.Exports, AT_CHECKPOINTS), (.Exports, AT_KEPT)] {
+        all.push(StudioLook { section, state: State { storage: known.clone(), said: .Some(Said { at: at.clone(), is_bad: true, text: "It went like this." }) } })
+    }
+    all
+}
+
+const PLAYBACK_KEYS: [str; 3] = ["settings-photo-length-1000", "settings-rotate-steps-5", "settings-snap-switch"]
+const EXPORT_KEYS: [str; 4] = ["btn-settings-export-folder-change", "settings-export-quality-small", "settings-checkpoints-switch", "settings-checkpoints-kept-5"]
+
+test "what is shown is what the daemon goes by, and nothing can be changed before it has said that" {
+    for section in [Section.Playback, .Exports] {
+        let b = at_storage(false, "en", 1440.0, 900.0, section)?
+        // How much room the caches take is no matter here.
+        assert b.asked() == [("GET", "/v1/settings/preferences", "")]
+        let keys = if section is .Playback { [k.clone() for k in PLAYBACK_KEYS] } else { [k.clone() for k in EXPORT_KEYS] }
+        for key in keys { assert b.has(key) && b.is_off(key) }
+        b.answer(TAG_PREFERENCES, .Ok(STUDIO_SAID))
+        for key in keys { assert !b.is_off(key) }
+        if section is .Playback {
+            // A length that isn't among the usual ones is one of the choices.
+            assert b.label("settings-photo-length-2500") == "2.5 s" && b.s.get("settings-photo-length-2500")?.selected && b.label("settings-photo-length-10000") == "10 s"
+            assert b.s.get("settings-rotate-steps-30")?.selected && !b.s.get("settings-snap-switch")?.checked
+        } else {
+            assert b.label("settings-exports-folder-path") == "/home/somebody/Exports" && !b.is_off("btn-settings-export-folder-reset")
+            assert b.s.get("settings-export-quality-high")?.selected && !b.s.get("settings-checkpoints-switch")?.checked && b.s.get("settings-checkpoints-kept-12")?.selected
+        }
+        // Everybody else goes by it too.
+        let desk = b.s.app.desk
+        assert desk.preferences.default_photo_duration_ms == 2500 && desk.preferences.rotation_snap_deg == 30 && desk.preferences.default_export_quality == "high"
+        b.s.app.take_in(.Disconnected { reason: "gone" })
+        b.rest()
+        for key in keys { assert b.is_off(key) }
+        assert b.has("settings-storage-offline")
+    }
+}
+
+test "each choice asks for its own change, and a late answer never undoes it" {
+    for (section, key, body) in [
+        (Section.Playback, "settings-photo-length-5000", "{\"default_photo_duration_ms\":5000}"), (.Playback, "settings-rotate-steps-45", "{\"rotation_snap_deg\":45}")
+        (.Playback, "settings-snap-switch", "{\"snap_to_guides\":true}"), (.Exports, "btn-settings-export-folder-reset", "{\"default_export_dir\":null}")
+        (.Exports, "settings-export-quality-small", "{\"default_export_quality\":\"small\"}"), (.Exports, "settings-checkpoints-switch", "{\"auto_checkpoint_ai_turns\":true}")
+        (.Exports, "settings-checkpoints-kept-50", "{\"max_auto_checkpoints\":50}")
+    ] {
+        let b = at_storage(false, "en", 1440.0, 900.0, section)?
+        b.answer(TAG_PREFERENCES, .Ok(STUDIO_SAID))
+        let _ = b.asked()
+        b.s.app.panels.settings.query = ""
+        b.press(key)?
+        assert b.asked() == [("PATCH", "/v1/settings/preferences", body.clone())]
+        b.answer(TAG_CHANGE, .Err("disk full"))
+        assert b.s.app.panels.settings.said is .Some(said) && said.is_bad && !said.text.contains("disk full") && b.s.app.desk.preferences.default_photo_duration_ms == 2500
+    }
+    let b = at_storage(false, "en", 1440.0, 900.0, .Playback)?
+    b.answer(TAG_PREFERENCES, .Ok(STUDIO_SAID))
+    // Asked again on the way to the other section and back, and changed before that is answered.
+    b.s.app.show(.Settings(.Exports))
+    b.s.app.show(.Settings(.Playback))
+    b.rest()
+    b.press("settings-photo-length-5000")?
+    b.answer(TAG_CHANGE, .Ok(STUDIO_SAID.replace("2500", "5000")))
+    b.answer(TAG_PREFERENCES, .Ok(STUDIO_SAID))
+    assert b.s.get("settings-photo-length-5000")?.selected && b.s.app.desk.preferences.default_photo_duration_ms == 5000
+}
+
+test "another folder for exports is picked in the system's window" {
+    let b = at_storage(false, "en", 1440.0, 900.0, .Exports)?
+    b.answer(TAG_PREFERENCES, .Ok(STUDIO_SAID))
+    let _ = b.asked()
+    b.press("btn-settings-export-folder-change")?
+    assert b.asked() == [("PICK", "", "")]
+    b.s.app.tell(.Some(.Settings), .Picked { tag: TAG_EXPORT_FOLDER, paths: ["/data/My \"out\""] })
+    b.rest()
+    assert b.asked() == [("PATCH", "/v1/settings/preferences", "{\"default_export_dir\":\"/data/My \\\"out\\\"\"}")]
+    b.answer(TAG_CHANGE, .Err("default_export_dir goes through a link"))
+    assert b.s.app.panels.settings.said is .Some(said) && said.text == b.s.app.desk.say("settings-export-folder-failed") && b.label("settings-exports-folder-path") == "/home/somebody/Exports"
+    b.press("btn-settings-export-folder-reset")?
+    b.answer(TAG_CHANGE, .Ok(STUDIO_SAID.replace("\"/home/somebody/Exports\"", "null")))
+    assert b.has("settings-export-folder-own") && b.is_off("btn-settings-export-folder-reset") && b.s.app.desk.preferences.default_export_dir is .None
+}
+
+test "the graphics card and the sound are said as they are, and their names can be copied" {
+    for look in studio_looks() {
+        if look.section != .Playback { continue }
+        let b = at_storage(false, "en", 1440.0, 900.0, .Playback)?
+        b.s.app.desk.graphics = look.graphics.clone()
+        b.s.app.desk.sound = look.sound.clone()
+        b.rest()
+        assert b.has("settings-playback-graphics-slow") == (look.graphics is .Some(card) && card.is_software)
+        match look.graphics {
+            .Some(card) => assert b.label("settings-playback-graphics-name") == card.name && b.label("settings-playback-graphics") == b.s.app.desk.say(if card.is_software { "settings-graphics-none" } else { "settings-graphics-in-use" })
+            .None => assert !b.has("settings-playback-graphics-name")
+        }
+        if look.sound is .Open(name) && name != "" { assert b.label("settings-playback-sound-name") == name } else { assert !b.has("settings-playback-sound-name") }
+        assert !b.s.tree().json().contains("settings-graphics-")
+    }
+}
+
+test "both sections fit in both sizes of the window and in both languages" {
+    for tag in ["en", "es"] {
+        for (w, h) in [(1440.0f32, 900.0f32), (860.0f32, 560.0f32)] {
+            for look in studio_looks() {
+                let b = at_storage(true, tag, w, h, look.section)?
+                b.s.app.panels.settings = look.state.clone()
+                if look.state.storage.is_known { b.s.app.panels.settings.storage.preferences.default_export_dir = .Some("/home/somebody/${"a-long-name/".repeat(20)}films") }
+                b.s.app.desk.graphics = if look.graphics is .Some(card) { .Some(render.Adapter { name: "A very long name of a card ".repeat(3), is_software: card.is_software }) } else { .None }
+                b.s.app.desk.sound = look.sound.clone()
+                b.rest()
+                let tree = b.s.tree()
+                assert tree.warnings == []
+                let place = b.s.get("settings-content")?.rect
+                for e in tree.elements {
+                    let name = e.name ?? ""
+                    if !(name.starts_with("settings-photo") || name.starts_with("settings-rotate") || name.starts_with("settings-snap") || name.starts_with("settings-playback") || name.starts_with("settings-export") || name.starts_with("settings-checkpoints") || name.starts_with("btn-settings-export")) { continue }
+                    assert e.rect[0] >= place[0] - 0.5 && e.rect[0] + e.rect[2] <= place[0] + place[2] + 0.5
+                }
+                // The choices are whole words, also in the longer language.
+                if look.section is .Exports { for name in QUALITIES { let words = b.s.app.desk.say("export-quality-$name"); assert tree.elements.any(|e| e.text == .Some(words.clone())) } }
+            }
+        }
+    }
+}

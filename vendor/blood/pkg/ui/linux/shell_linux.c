@@ -2343,6 +2343,12 @@ uint64_t blood_linux_lend_gpu(uint64_t host, void **device, void **queue) {
     BORROW_SHELL(s, host);
     return s && s->gpu ? ui_gpu_lend(s->gpu, device, queue) : 0;
 }
+uint64_t blood_linux_lent_adapter(uint64_t host, void **adapter) {
+    BORROW_SHELL(s, host);
+    if (!s || !s->gpu || !adapter) return 0;
+    *adapter = ui_gpu_adapter(s->gpu);
+    return *adapter != NULL;
+}
 uint64_t blood_linux_show_texture(uint64_t host, uint64_t slot, struct WGPUTextureImpl *texture) {
     BORROW_SHELL(s, host);
     if (!s || !s->gpu || !texture || slot == 0 || slot > UI_MAX_EXTERNAL) return 0;
@@ -2770,6 +2776,7 @@ uint64_t blood_linux_upload_external_yuv420(
     return 0u;
 }
 uint64_t blood_linux_lend_gpu(uint64_t host, void **device, void **queue) { (void)host; (void)device; (void)queue; return 0; }
+uint64_t blood_linux_lent_adapter(uint64_t host, void **adapter) { (void)host; (void)adapter; return 0; }
 uint64_t blood_linux_show_texture(uint64_t host, uint64_t slot, struct WGPUTextureImpl *texture) { (void)host; (void)slot; (void)texture; return 0; }
 // This backend has no external texture leases.
 uint64_t blood_ui_gpu_fence(uint64_t host, uint64_t token) { (void)host; (void)token; return 0u; }
