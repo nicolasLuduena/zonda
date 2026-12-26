@@ -1,0 +1,42 @@
+/// `inspect_audio_mix`: what the sound of a timed Deliverable measures, as JSON.
+namespace zondad
+
+fn audio_mix_answer(
+    folder: str,
+    project: zonda.doc.Project,
+    asked_id: str,
+    start: Option<i64>,
+    end: Option<i64>,
+) -> ToolAnswer needs { std.sys.Fs, mix.MixFfi } fails { EditError } {
+    let deliverable_id = validated_deliverable_id(asked_id)?
+    let (composition_id, duration) = timed_composition(project, deliverable_id)?
+    let (from, to) = range_within(start, end, duration)?
+    if to - from > mix.MAX_INSPECTED_SECONDS * zonda.time.TICKS_PER_SECOND {
+        fail turned_down("at most ${mix.MAX_INSPECTED_SECONDS} seconds can be inspected at once; ask for a part with `start_ticks` and `end_ticks`")
+    }
+    let report = try { mix.inspect_mix(folder, project, composition_id, zonda.time.Ticks.new(from), zonda.time.Ticks.new(to))? } catch {
+        mix.MixError.Doc(e) => fail EditError.Doc(e),
+        e => fail turned_down(e.message()),
+    }
+    let tracks: Vec<str> = []
+    for t in report.tracks {
+        tracks.push("{\"track_id\":${quoted(t.track_id)},\"name\":${quoted(t.name)},\"kind\":\"${if t.is_video { "video" } else { "audio" }}\",\"muted\":${t.muted},\"rms_dbfs\":${level(t.rms_dbfs)},\"peak_dbfs\":${level(t.peak_dbfs)},\"active_ranges_ms\":${spans_json(t.active)},\"active_range_count\":${t.active_count}}")
+    }
+    let clipping = "{\"threshold_dbfs\":${mix.CLIP_DBFS},\"peak_dbfs\":${level(report.unlimited_peak_dbfs)},\"count\":${report.clipped_frames},\"timestamps_ms\":${std.json.encode(report.clipped_at_ms)},\"run_count\":${report.clipped_runs}}"
+    ToolAnswer {
+        structured: "{\"project_dir\":${quoted(folder)},\"deliverable_id\":${quoted(deliverable_id)},\"composition_id\":${quoted(composition_id)},\"start_ticks\":${from},\"end_ticks\":${to},\"duration_ms\":${(to - from) / TICKS_PER_MS},\"sample_rate\":${mix.TARGET_AUDIO_SAMPLE_RATE},\"channels\":${mix.TARGET_AUDIO_CHANNELS},\"integrated_lufs\":${level(report.integrated_lufs)},\"true_peak_dbfs\":${level(report.true_peak_dbfs)},\"peak\":${std.json.encode(std.f64.round(report.peak * 10_000.0) / 10_000.0)},\"peak_dbfs\":${level(report.peak_dbfs)},\"clipping\":${clipping},\"silence_spans\":${spans_json(report.silence)},\"silence_span_count\":${report.silence_count},\"tracks\":[${std.text.join(tracks, ",")}]}",
+        typed: false,
+    }
+}
+
+/// A level to a hundredth, or `null`.
+fn level(db: Option<f64>) -> str {
+    let .Some(it) = db else { return "null" }
+    std.json.encode(std.f64.round(it * 100.0) / 100.0)
+}
+
+fn spans_json(spans: Vec<mix.Span>) -> str {
+    let out: Vec<str> = []
+    for s in spans { out.push("{\"start_ms\":${s.start_ms},\"end_ms\":${s.end_ms}}") }
+    "[${std.text.join(out, ",")}]"
+}
