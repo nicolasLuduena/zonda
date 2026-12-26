@@ -312,3 +312,67 @@ test "a color table gets from the project to the picture, also as JSON" {
         rm_tree(dir)
     }
 }
+
+test "an export stops when a color table that made room changed meanwhile" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let (dir, _) = lt_project("lut-export", 16u32)?
+        for i in 0..(MAX_CACHED_LUTS + 1) { lt_write(dir, "l$i.cube", lt_look(3, "# $i"))? }
+        let gpu = OffscreenGpu.new()?
+        let renderer = SceneRenderer.for_export()
+        let frame = lt_frame(lt_image([EvaluatedShaderPass.cube_lut("f", "assets/luts/l0.cube", 1.0, false)], 16u32), 16u32)
+        let first = gpu.render_frame_rgba(mut renderer, dir, frame)?
+        // While it is on the GPU it stays as it was.
+        lt_write(dir, "l0.cube", lt_identity(4))?
+        assert gpu.render_frame_rgba(mut renderer, dir, frame)?.pixels == first.pixels
+        for i in 1..(MAX_CACHED_LUTS + 1) {
+            let _ = gpu.render_frame_rgba(mut renderer, dir, lt_frame(lt_image([EvaluatedShaderPass.cube_lut("f", "assets/luts/l$i.cube", 1.0, false)], 16u32), 16u32))?
+        }
+        assert (try gpu.render_frame_rgba(mut renderer, dir, frame)) is .Err(.InvalidField { field: "lut", .. })
+        // One that did not change is read again.
+        let _ = gpu.render_frame_rgba(mut renderer, dir, lt_frame(lt_image([EvaluatedShaderPass.cube_lut("f", "assets/luts/l1.cube", 1.0, false)], 16u32), 16u32))?
+        renderer.release_gpu()
+        gpu.close()
+        rm_tree(dir)
+    }
+}
+
+test "cube-lut and agx-tone-map keep the alpha of a picture" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let (dir, _) = lt_project("lut-alpha", 2u32)?
+        // Lifts black, so that a color where there is no picture would show.
+        lt_write(dir, "lift.cube", "LUT_3D_SIZE 2\n${"0.9 0.6 0.3\n".repeat(8)}")?
+        let gpu = OffscreenGpu.new()?
+        let renderer = SceneRenderer.new()
+        let agx = zero_effect_params()
+        agx[0] = [1.0, 2.0, 1.0, 0.0]
+        for pass in [
+            EvaluatedShaderPass.cube_lut("f", "assets/luts/lift.cube", 1.0, false),
+            EvaluatedShaderPass.builtin("f", "agx-tone-map", .AgxToneMap, agx),
+        ] {
+            let solid: Vec<u8> = []
+            for alpha in [255u8, 128u8, 0u8] {
+                std.sys.Fs.write("$dir/assets/pic.png", make_solid_png_bytes(2u32, 2u32, [200u8, 120u8, 60u8, alpha])?)?
+                for back in [0u8, 255u8] {
+                    let frame = lt_frame(lt_image([clone_shader_pass(pass)], 2u32), 2u32)
+                    frame.background = ColorRgba.from_u8(back, back, back, 255u8)
+                    let got = gpu.render_frame_rgba(mut renderer, dir, frame)?.pixels
+                    if alpha == 255u8 { solid = got.clone() }
+                    for k in 0..3u64 {
+                        // The filtered color over the background, by the alpha of the picture.
+                        let a = alpha.to_i32()
+                        let want = (solid[k].to_i32() * a + back.to_i32() * (255i32 - a) + 127i32) / 255i32
+                        assert got[k].to_i32() - want <= 2i32 && want - got[k].to_i32() <= 2i32
+                        if alpha == 0u8 { assert got[k] == back }
+                    }
+                }
+                // On nothing, the alpha itself.
+                let bare = lt_frame(lt_image([clone_shader_pass(pass)], 2u32), 2u32)
+                bare.background = ColorRgba.from_u8(0u8, 0u8, 0u8, 0u8)
+                assert gpu.render_frame_rgba(mut renderer, dir, bare)?.pixels[3] == alpha
+            }
+        }
+        renderer.release_gpu()
+        gpu.close()
+        rm_tree(dir)
+    }
+}

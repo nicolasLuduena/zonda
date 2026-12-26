@@ -137,8 +137,11 @@ fn guarded_luminance(l: f32, lowest: f32) -> f32 {
 fn fs_filter(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
     let texel = textureSample(input_tex, input_sampler, uv);
     let strength = clamp(params.p0.x, 0.0, 1.0);
-    let exposed = sensor_exposure(srgb_to_linear(texel.rgb), params.p0.y, clamp(params.p0.w, 0.0, 1.0));
-    let mapped = linear_to_srgb(agx(exposed, params.p0.z));
+    // The ranges of the sliders. A project may hold any number, and a large one would overflow to black.
+    let stops = clamp(params.p0.y, -10.0, 10.0);
+    let contrast = clamp(params.p0.z, 0.5, 2.0);
+    let exposed = sensor_exposure(srgb_to_linear(texel.rgb), stops, clamp(params.p0.w, 0.0, 1.0));
+    let mapped = linear_to_srgb(agx(exposed, contrast));
     let rgb_srgb = clamp(mix(texel.rgb, mapped, strength), vec3<f32>(0.0), vec3<f32>(1.0));
     let alpha = clamp(texel.a * params.control.y, 0.0, 1.0);
     let out_rgb = select(srgb_to_linear(rgb_srgb), rgb_srgb, params.control.z > 0.5);
