@@ -2531,11 +2531,20 @@ static void check_x11(void) {
     assert(sc.kind == EV_SCROLL && sc.mods == UI_MOD_OPT && sc.b == 24 * 16);
     assert(mv.t_ns == sc.t_ns);
 
-    // Wheel release, unhandled horizontal buttons, and ignores_mouse emit nothing.
-    send_x11(&s, XCB_BUTTON_RELEASE, 4, 0, 100, 100);
-    send_x11(&s, XCB_BUTTON_RELEASE, 5, 0, 100, 100);
-    send_x11(&s, XCB_BUTTON_PRESS, 6, 0, 100, 100);
-    send_x11(&s, XCB_BUTTON_PRESS, 7, 0, 100, 100);
+    // The tilt wheel (buttons 6 and 7) scrolls sideways, also at its own point.
+    for (uint8_t tilt = 6; tilt <= 7; tilt++) {
+        push_point(&s, EV_MOVE, 0u, -1.0, -1.0);
+        (void)pop_ev(&s);
+        send_x11(&s, XCB_BUTTON_PRESS, tilt, 0, 250, 125);
+        mv = pop_ev(&s);
+        sc = pop_ev(&s);
+        assert(s.head == s.tail);
+        assert(mv.kind == EV_MOVE && mv.a == 100 * 16 && mv.b == 50 * 16);
+        assert(sc.kind == EV_SCROLL && sc.a == (tilt == 6 ? 24 * 16 : -24 * 16) && sc.b == 0);
+    }
+
+    // Wheel release and ignores_mouse emit nothing.
+    for (uint8_t wheel = 4; wheel <= 7; wheel++) send_x11(&s, XCB_BUTTON_RELEASE, wheel, 0, 100, 100);
     assert(s.head == s.tail);
     s.ignores_mouse = true;
     send_x11(&s, XCB_BUTTON_PRESS, 4, 0, 100, 100);
@@ -2630,6 +2639,7 @@ static void check_wayland(void) {
     // Enter without motion emits EV_MOVE divided by ui_scale only (not buffer scale), then axis.
     ptr_l.enter(&s, s.wl_ptr, 4, s.wl_surf, wl_fixed_from_int(100), wl_fixed_from_int(50));
     ptr_l.axis(&s, s.wl_ptr, 0, WL_POINTER_AXIS_VERTICAL_SCROLL, wl_fixed_from_int(10));
+    ptr_l.frame(&s, s.wl_ptr);
     HostEvent mv = pop_ev(&s);
     HostEvent sc = pop_ev(&s);
     assert(s.ptr_inside && s.head == s.tail);
@@ -2642,6 +2652,7 @@ static void check_wayland(void) {
     assert(left.kind == EV_MOVE && left.a == -16 && left.b == -16 && !s.ptr_inside);
     ptr_l.enter(&s, s.wl_ptr, 6, s.wl_surf, wl_fixed_from_int(250), wl_fixed_from_int(150));
     ptr_l.axis(&s, s.wl_ptr, 0, WL_POINTER_AXIS_VERTICAL_SCROLL, wl_fixed_from_int(-10));
+    ptr_l.frame(&s, s.wl_ptr);
     mv = pop_ev(&s);
     sc = pop_ev(&s);
     assert(s.ptr_inside && s.head == s.tail);
@@ -4078,9 +4089,11 @@ static void send_keymap(const char *bytes, size_t len, uint32_t size) {
 static void types(int32_t ch) {
     kbd_key(&s, NULL, 0, 0, 16, WL_KEYBOARD_KEY_STATE_PRESSED);
     kbd_key(&s, NULL, 0, 0, 16, WL_KEYBOARD_KEY_STATE_RELEASED);
-    assert(s.tail - s.head == 1u);
+    assert(s.tail - s.head == 2u);
     HostEvent ev = s.inbox[s.head++];
     assert(ev.kind == EV_TEXT && ev.b == ch);
+    ev = s.inbox[s.head++];
+    assert(ev.kind == UI_EV_KEY_UP && ev.a == ch);
 }
 
 static void accepted(const char *bytes, size_t len, int32_t ch) {
@@ -4173,6 +4186,12 @@ xcb_generic_event_t *xcb_poll_for_event(xcb_connection_t *) {
     pending = NULL;
     return ev;
 }
+static xcb_generic_event_t *queued;
+xcb_generic_event_t *xcb_poll_for_queued_event(xcb_connection_t *) {
+    xcb_generic_event_t *ev = queued;
+    queued = NULL;
+    return ev;
+}
 
 static LinuxShell s = { .mu = PTHREAD_MUTEX_INITIALIZER, .wake_fds = { -1, -1 } };
 static bool x11;
@@ -4202,9 +4221,10 @@ static void key(uint32_t code, bool repeat) {
         assert(ev);
         *ev = (xcb_key_press_event_t){ .response_type = press ? XCB_KEY_PRESS : XCB_KEY_RELEASE,
                                       .detail = (uint8_t)(code + 8u), .state = held, .time = now };
-        pending = (xcb_generic_event_t *)ev;
-        pump_x11(&s);
+        if (repeat && press) queued = (xcb_generic_event_t *)ev;
+        else pending = (xcb_generic_event_t *)ev;
     }
+    pump_x11(&s);
 }
 static void press(uint32_t code) { key(code, false); }
 
@@ -5187,7 +5207,7 @@ int main(void) {
     HostEvent down;
     assert(drain_inbox(&s, &down, 1uLL) == 1uLL && down.kind == EV_DOWN);
     ptr_l.leave(&s, s.wl_ptr, 6, s.wl_surf);
-    assert(!s.ptr_inside && !s.ptr_down && s.head == s.tail);
+    assert(!s.ptr_inside && s.ptr_buttons == 0u && s.head == s.tail);
 
     // Hiding the window need not wait for the compositor's leave.
     hover(&s);
@@ -6974,7 +6994,7 @@ int main(void) {
     }
 }
 
-test "X11 clears hover on LeaveNotify except while dragging button 1 or during a grab" {
+test "X11 clears hover on LeaveNotify except while dragging or during a grab" {
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         let x11 = std.sys.Fs.read_text("pkg/ui/linux/x11_linux.c")?
         let ox = x11.find("UI_LINUX_INTERNAL bool open_x11(") ?? 0
@@ -7058,8 +7078,11 @@ int main(void) {
     send_leave(&s, 99u, XCB_NOTIFY_MODE_UNGRAB, XCB_NOTIFY_DETAIL_NONLINEAR, XCB_MOD_MASK_SHIFT);
     expect_move(&s, MOD_SHIFT, -1, -1);
 
-    // Secondary buttons do not start a drag, so leave still clears hover.
+    // The other buttons drag too, so leave keeps hover until UNGRAB.
+    send_leave(&s, 99u, XCB_NOTIFY_MODE_NORMAL, XCB_NOTIFY_DETAIL_NONLINEAR, XCB_BUTTON_MASK_2);
     send_leave(&s, 99u, XCB_NOTIFY_MODE_NORMAL, XCB_NOTIFY_DETAIL_NONLINEAR, XCB_BUTTON_MASK_3);
+    assert(s.head == s.tail);
+    send_leave(&s, 99u, XCB_NOTIFY_MODE_UNGRAB, XCB_NOTIFY_DETAIL_NONLINEAR, XCB_BUTTON_MASK_3);
     expect_move(&s, 0u, -1, -1);
 
     // Grabs, inferior child crossings, unknown modes, foreign windows, and ignores_mouse drop.

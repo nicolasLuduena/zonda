@@ -1,9 +1,12 @@
 #!/bin/bash
 # warm-store WORKSPACE   (called by tools/blood before the first build in a new checkout)
-# Gives WORKSPACE, one of our three workspace folders, the build store `.blood` of another checkout of this
+# Gives WORKSPACE, one of our three workspace folders, the build store of another checkout of this
 # repository, so that its first build compiles only what differs instead of everything. It never fails and
-# changes no other checkout: without a store that can be taken over, Blood starts from nothing as before. Any
-# doubt about a store is a reason to leave it. Only an interrupt ends it with another status than 0.
+# changes no other checkout: without a store that can be taken over, Blood starts from nothing. Any doubt
+# about a store is a reason to leave it. Only an interrupt ends it with another status than 0.
+#
+# The store of the workspace /a/b is $ZONDA_BLOOD_CACHE/stores/a/b/.blood. Those of checkouts that are gone are
+# deleted here, since nothing else does it.
 #
 # The copy shares its blocks with the original (btrfs, XFS), which takes a second and no room. Where the file
 # system can't do that, nothing is copied: a store has several GB.
@@ -12,12 +15,22 @@ set -uo pipefail
 unset "${!GIT_@}"
 
 W=$(readlink -f "${1:?usage: warm-store WORKSPACE}") || exit 0
-[[ ! -e $W/.blood ]] || exit 0
+STORES=${ZONDA_BLOOD_CACHE:-$HOME/.cache/zonda}/stores
+MINE=$STORES$W/.blood
+[[ ! -e $MINE ]] || exit 0
+mkdir -p "${MINE%/.blood}" 2>/dev/null || exit 0
+STORES=$(readlink -f "$STORES") && MINE=$STORES$W/.blood || exit 0
 B=$(git -C "$W" rev-parse --show-toplevel 2>/dev/null) || exit 0
-GIT_DIR_=$(git -C "$W" rev-parse --absolute-git-dir 2>/dev/null) || exit 0
 B=$(readlink -f "$B")
 REL=${W#"$B"}
 [[ $W == "$B$REL" ]] || exit 0
+
+# Tests leave folders that can't be written to.
+wipe() { chmod -R u+rwX "$@" 2>/dev/null; rm -rf "$@" 2>/dev/null; }
+while IFS= read -r -d '' store; do
+    store=${store%/.blood}
+    [[ $store != "$STORES"/* || -e ${store#"$STORES"} ]] || wipe "$store"
+done < <(find "$STORES" -name .blood -type d -prune -print0 2>/dev/null)
 
 # Whether a Blood process of ours works somewhere in the checkout: a store in use changes while it is copied.
 [[ -d /proc/self/cwd ]] || exit 0
@@ -52,8 +65,8 @@ while IFS= read -r -d '' line; do
         "HEAD "*) head=${line#HEAD } ;;
         *) continue ;;
     esac
-    [[ -n $other && $other != "$B" && -d $other$REL/.blood ]] || continue
-    is_ours "$other$REL/.blood" || continue
+    [[ -n $other && $other != "$B" && -d $STORES$other$REL/.blood ]] || continue
+    is_ours "$STORES$other$REL/.blood" || continue
     is_ours "$other/tools" || continue
     [[ $(pin_of "$other") == "$PIN" ]] || continue
     is_used "$other" && continue
@@ -63,26 +76,25 @@ while IFS= read -r -d '' line; do
 done < <(git -C "$B" worktree list --porcelain -z 2>/dev/null)
 [[ -n $best ]] || exit 0
 
-# Tests leave folders that can't be written to.
-wipe() { chmod -R u+rwX "$@" 2>/dev/null; rm -rf "$@" 2>/dev/null; }
+theirs=$STORES$best$REL/.blood
 tmp=''
 trap 'trap "" INT TERM HUP; [[ -z $tmp ]] || wipe "$tmp"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
-tmp=$(mktemp -d "$GIT_DIR_/warm-store.XXXXXX" 2>/dev/null) || exit 0
+tmp=$(mktemp -d "${MINE%/.blood}/warm-store.XXXXXX" 2>/dev/null) || exit 0
 # A second early, because the clock of the file system ticks coarsely.
 began=$((EPOCHSECONDS - 1))
-cp -a --reflink=always "$best$REL/.blood" "$tmp/store" 2>/dev/null || exit 0
+cp -a --reflink=always "$theirs" "$tmp/store" 2>/dev/null || exit 0
 # Something wrote to it meanwhile, so the copy may not fit together; or something in it isn't a plain file or
 # folder of ours. The time of the last change (-newerct), unlike that of the content, can't be set back.
-bad=$(find "$best$REL/.blood" \( -newerct "@$began" -o ! -type f ! -type d -o ! -uid "$UID" -o -perm /022 \) \
+bad=$(find "$theirs" \( -newerct "@$began" -o ! -type f ! -type d -o ! -uid "$UID" -o -perm /022 \) \
     -print -quit 2>&1) && [[ -z $bad ]] || exit 0
 is_used "$best" && exit 0
 # What tests said over there doesn't count here.
-wipe "$tmp"/store/store-*/{test-runs,k2-runs,k2-verdicts} || exit 0
+wipe "$tmp"/store/{test-runs,k2-runs,k2-verdicts} || exit 0
 # Only a real rename, which is done whole or not at all, and never in the place of a `.blood` that another
 # command made meanwhile, not even an empty one. A `mv` without these options (coreutils before 9.5) refuses.
-mv --no-copy --update=none-fail -T "$tmp/store" "$W/.blood" 2>/dev/null \
+mv --no-copy --update=none-fail -T "$tmp/store" "$MINE" 2>/dev/null \
     && echo "blood: took over the build store of $best ($fewest files differ)" >&2
 exit 0

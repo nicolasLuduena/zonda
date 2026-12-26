@@ -430,7 +430,7 @@ struct GlyphVOut {
     // How far right of and below the pixel grid the glyph sits, 0..1 pixels: zero for text at rest.
     @location(5) @interpolate(flat) frac: vec2<f32>,
     @location(6) @interpolate(flat) size: vec2<f32>,
-    // The glyph's width in the atlas, which TextRun.zoom doesn't change.
+    // The glyph's width in the atlas, which a run's scale (ui_run_scale) doesn't change.
     @location(7) @interpolate(flat) uv_w: f32,
 }
 
