@@ -63,7 +63,7 @@ fn listed_options(recipe: zonda.tools.ServiceRecipe, choice: zonda.tools.Service
         if std.sys.Clock.now() - kept.at_ns < OPTIONS_FRESH_NS { return FoundOptions { items: kept.items, trouble: .None } }
         old = .Some(kept)
     }
-    let asked = try fetch_options(spec, headers, used, policy)
+    let asked = try fetch_options(spec, choice.kind, headers, used, policy)
     match move asked {
         .Ok(items) => {
             remember(cache, OptionsList { config_dir: config_dir.clone(), service_id: recipe.id.clone(), kind: choice.kind, key_digest, at_ns: std.sys.Clock.now(), items: items.clone() })
@@ -73,10 +73,11 @@ fn listed_options(recipe: zonda.tools.ServiceRecipe, choice: zonda.tools.Service
     }
 }
 
+@derive(Copy)
 priv struct NoOptions { trouble: ServiceTrouble }
 
 /// Asks the service. An answer that is too long, or not what the recipe describes, is no answer.
-fn fetch_options(spec: zonda.tools.ListOptionsSpec, headers: Vec<zonda.https_client.HttpHeader>, used: Vec<str>, policy: zonda.tools.HttpEndpointPolicy) -> Vec<ListedOption> needs { std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } fails { NoOptions } {
+fn fetch_options(spec: zonda.tools.ListOptionsSpec, kind: zonda.tools.ServiceOptionKind, headers: Vec<zonda.https_client.HttpHeader>, used: Vec<str>, policy: zonda.tools.HttpEndpointPolicy) -> Vec<ListedOption> needs { std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } fails { NoOptions } {
     let tls = trusted_roots() ?? fail NoOptions { trouble: .Unreachable }
     let sent = try zonda.https_client.send_http_request_raw(zonda.https_client.HttpRequest {
         url: spec.url.clone(), headers: headers.clone(), timeout_ms: std.num.min(spec.timeout_ms, zonda.tools.MAX_OPTIONS_TIMEOUT_MS),
@@ -84,11 +85,11 @@ fn fetch_options(spec: zonda.tools.ListOptionsSpec, headers: Vec<zonda.https_cli
     }, .None)
     let .Ok(.Response(r)) = move sent else { fail NoOptions { trouble: .Unreachable } }
     if r.status != 200u16 { fail NoOptions { trouble: trouble_of_status(r.status) } }
-    read_options(spec, r.body.view_of(), used, policy) ?? fail NoOptions { trouble: .Unreachable }
+    read_options(spec, kind, r.body.view_of(), used, policy) ?? fail NoOptions { trouble: .Unreachable }
 }
 
-/// Reads as many as the recipe allows. What can't be an id is left out; a sample at an address that isn't public is no sample.
-fn read_options(spec: zonda.tools.ListOptionsSpec, body: [u8], secrets: Vec<str>, policy: zonda.tools.HttpEndpointPolicy) -> Option<Vec<ListedOption>> {
+/// Reads as many as the recipe allows. What can't be an id, or not that of a voice, is left out; a sample at an address that isn't public is no sample.
+fn read_options(spec: zonda.tools.ListOptionsSpec, kind: zonda.tools.ServiceOptionKind, body: [u8], secrets: Vec<str>, policy: zonda.tools.HttpEndpointPolicy) -> Option<Vec<ListedOption>> {
     let parsed = try zonda.https_client.parse_bounded_json(body)
     let .Ok(root) = move parsed else { return .None }
     let .Some(.List { items }) = zonda.https_client.extract_json_value(root, spec.items_path) else { return .None }
@@ -99,7 +100,8 @@ fn read_options(spec: zonda.tools.ListOptionsSpec, body: [u8], secrets: Vec<str>
         let item = items[n].clone()
         if out.len() >= most { break }
         let .Some(id) = text_at(item, .Some(spec.id_field.clone())) else { continue }
-        if !zonda.tools.is_plain_option_id(id) || secrets.any(|s| s == "" || id.contains(s)) || !seen.insert(id.clone()) { continue }
+        let is_plain = if kind is .Voice { zonda.tools.is_plain_voice_id(id) } else { zonda.tools.is_plain_option_id(id) }
+        if !is_plain || secrets.any(|s| s == "" || id.contains(s)) || !seen.insert(id.clone()) { continue }
         let label = plain_words(text_at(item, .Some(spec.label_field.clone())) ?? "", secrets, MAX_OPTION_LABEL_BYTES)
         let preview: Option<str> = .None
         if text_at(item, spec.preview_url_field) is .Some(url) {

@@ -106,7 +106,7 @@ test "a list that is too long is cut, and one that can't be read leaves what is 
         let list = spec.list_options ?? fail Failure { message: "no list" }
         list.max_items = 5_000
         let many = "{\"voices\":[${std.text.join(["{\"voice_id\":\"v${i}\"}" for i in 0..300u64], ",")}]}"
-        assert read_options(list, std.bytes.of_str(many), [], zonda.tools.HttpEndpointPolicy.strict()) is .Some(all) && all.len() == 200
+        assert read_options(list, .Voice, std.bytes.of_str(many), [], zonda.tools.HttpEndpointPolicy.strict()) is .Some(all) && all.len() == 200
     }
 }
 
@@ -280,7 +280,7 @@ fn call_as_agent(mut f: Front, listener: std.os.Fd, chats: std.sync.Mutex<Chats>
 }
 
 /// The user answers, through a client of their own.
-fn say(mut f: Front, listener: std.os.Fd, asked: ChatPermissionAnswerRequest) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+fn say(mut f: Front, listener: std.os.Fd, asked: ChatPermissionAnswerRequest) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     let i = f.new_client(listener)?
     f.answer_paid(i, asked)
     f.settle(i)
@@ -364,5 +364,84 @@ test "an agent's paid job waits for the user, and one on this computer never doe
         call_as_agent(mut f, listener, chats, p, "generate_image", paid, settings)?
         assert f.media.paid.is_empty() && f.media.queue.len() == 2
         assert patch("settings", "{\"ask_before_paid_cloud_jobs\":true}", dir, zonda.tools.bundled_service_recipes(), options).reply.status == 200 && asks_before_paid_jobs(dir)
+    }
+}
+
+/// A client of the user's sends this, as it comes from the wire.
+fn send_in(mut f: Front, listener: std.os.Fd, path: str, body: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let i = f.new_client(listener)?
+    f.dispatch(i, posted(path, body))
+}
+
+test "a question about a paid job ends with its chat's turn, and only a real answer to it counts" {
+    provide { std.sys.Host, std.tasks.PoolTasks, zonda.https_client.HttpsFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_paid_stop_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = std.path.join(td.path(), "own")
+        connect_all(dir, ["openai"])?
+        let p = std.sys.Fs.resolve(job_project(td.path(), "p")?)?
+        let other = std.sys.Fs.resolve(job_project(td.path(), "other")?)?
+        let settings = PlanSettings { folders: PluginFolders {}, default_config_dir: .Some(dir.clone()), policy: zonda.tools.HttpEndpointPolicy.strict() }
+        let chats = std.sync.Mutex.new(Chats.new())
+        defer { Chats.release(std.sync.Mutex.into_inner(move chats)) }
+        let _ = chats.with { mut c => c.room_for(p, "t") }
+        chats.with { mut c => c.rooms[0].live = .Some(LiveTurn.new(blank_turn(), 1_000, [])) }
+        let paid = "{\"prompt\":\"x\",\"tool_id\":\"zonda.service.openai.images\"}"
+        let chat = "{\"project_dir\":${quoted(p)},\"thread_id\":\"t\"}"
+        for path in [CANCEL_PATH, CLOSE_PATH] {
+            let listener = any_port()?
+            defer { std.sys.Net.close(move listener) ?? () }
+            let f = job_front()?
+            f.feeds.push(Feed { open: true, project: .Some(p.clone()) })
+            call_as_agent(mut f, listener, chats, p, "generate_image", paid, settings)?
+            // Another chat, the same one of another project, one that isn't stopped by this, and what the chats refuse.
+            let odd = "${chat[..chat.len() - 1]},\"discard_empty\":1}"
+            for (at, body) in [(path.clone(), "{\"project_dir\":${quoted(p)},\"thread_id\":\"u\"}"), (path.clone(), "{\"project_dir\":${quoted(other)},\"thread_id\":\"t\"}"), (GET_PATH, chat.clone()), (path.clone(), odd), (path.clone(), "{")] {
+                send_in(mut f, listener, at, body)?
+                assert f.media.paid.len() == 1
+            }
+            send_in(mut f, listener, path, "{\"project_dir\":${quoted("${p}/.")},\"thread_id\":\"t\"}")?
+            assert f.media.paid.is_empty() && f.media.queue.is_empty() && sent_to(listener)?.contains("the chat was stopped")
+            // The chats hear of it all the same.
+            assert f.chat_jobs.len() == 6
+        }
+
+        let listener = any_port()?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let f = job_front()?
+        f.feeds.push(Feed { open: true, project: .Some(p.clone()) })
+        call_as_agent(mut f, listener, chats, p, "generate_image", paid, settings)?
+        let yes = paid_answer_in(answer_for(f, PAID_ALLOW)) ?? fail Failure { message: "not ours" }
+        for (project, option) in [(other.clone(), PAID_ALLOW), ("${p}/none", PAID_ALLOW), ("${p}/../p", PAID_ALLOW), (p.clone(), "allow_everything"), (p.clone(), "")] {
+            let wrong = yes.clone()
+            wrong.project_dir = project.clone()
+            wrong.option_id = .Some(option.clone())
+            let window = any_port()?
+            defer { std.sys.Net.close(move window) ?? () }
+            say(mut f, window, wrong)?
+            assert f.media.paid.len() == 1 && f.media.queue.is_empty() && sent_to(window)?.contains(" 400 ")
+        }
+        // The right one still counts, and taking the question back is a no.
+        let back = yes.clone()
+        back.option_id = .None
+        say(mut f, listener, back)?
+        assert f.media.paid.is_empty() && f.media.queue.is_empty()
+        call_as_agent(mut f, listener, chats, p, "generate_image", paid, settings)?
+        say(mut f, listener, paid_answer_in(answer_for(f, PAID_ALLOW)) ?? fail Failure { message: "not ours" })?
+        assert f.media.paid.is_empty() && f.media.queue.len() == 1
+    }
+}
+
+test "a voice is only listed under a name that can be chosen, and a model may have a dot in its" {
+    provide { std.sys.Host } {
+        let recipes = zonda.tools.bundled_service_recipes()
+        let own = recipes.find(|r| r.id == "elevenlabs") ?? fail Failure { message: "no service" }
+        let spec = (own.choice(.Voice) ?? fail Failure { message: "no voices" }).list_options ?? fail Failure { message: "no list" }
+        let body = "{\"voices\":[{\"voice_id\":\"v.1\",\"name\":\"Dot\"},{\"voice_id\":\"v-1\",\"name\":\"Ann\"}]}"
+        for (kind, ids) in [(zonda.tools.ServiceOptionKind.Voice, "v-1"), (.Model, "v.1 v-1")] {
+            let all = read_options(spec, kind, std.bytes.of_str(body), [], zonda.tools.HttpEndpointPolicy.strict()) ?? fail Failure { message: "nothing read" }
+            let named: Vec<str> = [one.id.clone() for one in all]
+            assert std.text.join(named, " ") == ids
+        }
     }
 }

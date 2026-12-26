@@ -70,9 +70,11 @@ fn paid_answer_in(request: Request) -> Option<ChatPermissionAnswerRequest> {
     if asked.request_id.starts_with(PAID_REQUEST_PREFIX) { .Some(asked) } else { .None }
 }
 
-/// Client `i` answers for the user. Only the first answer counts.
-fn Front.answer_paid(mut f: Front, i: u64, asked: ChatPermissionAnswerRequest) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+/// Client `i` answers for the user. Only the first answer counts. One that is no answer to the question leaves it open.
+fn Front.answer_paid(mut f: Front, i: u64, asked: ChatPermissionAnswerRequest) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    if asked.option_id is .Some(option) && option != PAID_ALLOW && option != PAID_REJECT { f.answer(i, Reply.error(400, "there is no such option")); return }
     let found = f.media.paid.find_index(|q| q.request_id == asked.request_id && q.job.thread == asked.thread_id)
+    if found is .Some(at) && project_at(asked.project_dir) != .Some(f.media.paid[at].job.project.clone()) { f.answer(i, Reply.error(400, "the question is about another project")); return }
     let question: Option<PaidQuestion> = if found is .Some(at) { f.media.paid.try_remove(at) } else { .None }
     // An agent that left gets nothing, and nothing is started for it.
     let agent: Option<u64> = if question is .Some(q) { f.find(q.who) } else { .None }
@@ -84,6 +86,38 @@ fn Front.answer_paid(mut f: Front, i: u64, asked: ChatPermissionAnswerRequest) n
     else if plain { f.clients[n].call_id = id; f.media_planned(n, .Start(spec)) }
     else { f.start_agent_job(n, id, spec, waits) }
     f.settle(n)
+}
+
+/// The folder itself, wherever links lead to it.
+priv fn project_at(path: str) -> Option<str> needs { std.sys.Fs } {
+    if (try zonda.doc.validate_no_traversal_str(path)) is .Err(_) { return .None }
+    try zonda.doc.canonicalize_existing(path)
+}
+
+/// The chat that `request` stops or closes, when it is one that the chats will accept.
+priv fn chat_stopped_by(request: Request) -> Option<(str, str)> needs { std.sys.Fs } {
+    if !(request.method is .Post) || request.path != CANCEL_PATH && request.path != CLOSE_PATH { return .None }
+    let read = try {
+        let asked = read_chat_body(request.body.view_of(), ["project_dir", "thread_id"], if request.path == CLOSE_PATH { ["discard_empty"] } else { [] })?
+        if asked.get_view("discard_empty") is .Some(v) && v.as_bool() is .None { fail malformed("discard_empty") }
+        (text_of(asked, "project_dir")?, text_of(asked, "thread_id")?)
+    }
+    let .Ok((folder, thread)) = move read else { return .None }
+    let .Some(project) = project_at(folder) else { return .None }
+    .Some((project, thread))
+}
+
+/// Refuses what a chat still asks about once its turn is stopped or the chat is closed: nobody sees the question any more.
+fn Front.stop_paid(mut f: Front, request: Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    if f.media.paid.is_empty() { return }
+    let .Some((project, thread)) = chat_stopped_by(request) else { return }
+    let waiting = std.mem.take(mut f.media.paid)
+    for q in move waiting {
+        if q.job.project != project || q.job.thread != thread { f.media.paid.push(q); continue }
+        let .Some(i) = f.find(q.who) else { continue }
+        f.answer(i, tool_refusal(q.job.id, "${HOST_REFUSED}the chat was stopped before the user allowed this paid cloud job"))
+        f.settle(i)
+    }
 }
 
 /// Forgets the questions of agents that left, and refuses the jobs that nobody allowed in time.
