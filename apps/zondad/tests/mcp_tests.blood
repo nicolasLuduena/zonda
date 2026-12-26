@@ -1173,6 +1173,69 @@ test "edits are answered with a summary, and with the diff when it is asked for"
     }
 }
 
+/// The `inputSchema` of `tool` in the answer to `tools/list`.
+fn listed_schema(tool: str) -> std.json.Value needs { Machine, std.test.Asserts } {
+    let listed = rpc("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}", .Owner)
+    assert listed.starts_with("200 ")
+    let answer = try { std.json.Value.parse(listed[4..])? } catch { std.json.Bad { .. } => .Null }
+    let tools = (answer.get("result") ?? std.json.Value.Null).get("tools") ?? std.json.Value.Null
+    for i in 0..tools.len() {
+        let entry = tools.at(i) ?? std.json.Value.Null
+        if ((entry.get("name") ?? std.json.Value.Null).as_str() ?? "") == tool { return entry.get("inputSchema") ?? std.json.Value.Null }
+    }
+    assert false
+    .Null
+}
+
+test "cube-lut is applied with the color table that tools/list describes" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi,
+        render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles,
+        frames.FramesFfi, std.Unsafe
+    } {
+        let schema = listed_schema("apply_shader_filter")
+        let lut = (schema.get("properties") ?? std.json.Value.Null).get("lut") ?? std.json.Value.Null
+        assert (lut.get("type") ?? std.json.Value.Null).as_str() == .Some("string")
+        let said = (lut.get("description") ?? std.json.Value.Null).as_str() ?? ""
+        assert said.contains("`.cube` 3D LUT") && said.contains("under `assets/`") && said.contains("`cube-lut`")
+        // Only one filter takes it, so it can't be required of all of them.
+        assert std.json.encode(schema.get("required") ?? std.json.Value.Null) == "[\"shader_id\",\"target\"]"
+        let path = ((lut.get("examples") ?? std.json.Value.Null).at(0) ?? std.json.Value.Null).as_str() ?? ""
+        assert path == "assets/luts/film.cube"
+
+        let td = std.test.TempDir.with_prefix("zondad_mcp_lut_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = timed_project(td.path(), "lut")?
+        let d = desk_for(folder)?
+        let config = std.path.join(td.path(), "config")
+        std.sys.Fs.make_dir_all(config)?
+        let lock = std.sync.Shared.new_mutex<u8>(0u8)
+        defer { std.sync.Shared.release_mutex<u8>(move lock) }
+        let facts = Facts { pid: 1, stopping: false, config_dir: config }
+        let agent = Caller.Agent { project: folder.clone(), room: 0 }
+        let target = "\"target\":{\"target_kind\":\"track_clip\",\"composition_id\":\"c\",\"track_id\":\"t\",\"clip_id\":\"clip-a\"}"
+
+        // None at all, one for a filter that takes none, one outside `assets/`, and one that is no `.cube` file.
+        for (wrong, why) in [
+            ("\"shader_id\":\"cube-lut\"", "needs a `.cube` file, and no other shader takes one"),
+            ("\"shader_id\":\"vignette\",\"lut\":\"${path}\"", "needs a `.cube` file, and no other shader takes one"),
+            ("\"shader_id\":\"cube-lut\",\"lut\":\"assets/../film.cube\"", "assets/../film.cube"),
+            ("\"shader_id\":\"cube-lut\",\"lut\":\"assets/film.png\"", "the color table must be a `.cube` file"),
+        ] {
+            let (refused, change) = d.called_with("apply_shader_filter", "{${wrong},${target}}", agent, facts, lock)?
+            assert refused.contains(why) && change is .None
+        }
+
+        let (applied, change) = d.called_with("apply_shader_filter", "{\"shader_id\":\"cube-lut\",\"binding_id\":\"b1\",\"lut\":\"${path}\",${target}}", agent, facts, lock)?
+        assert applied.starts_with("{\"base_revision\":0,") && applied.ends_with("\"revision\":1}")
+        assert applied.contains("\"binding_id\":\"b1\"") && applied.contains("\"shader_id\":\"cube-lut\"")
+        assert change is .Some(c) && c.revision == 1
+        let saved = zonda.doc.load_project_dir(folder)?.to_json_pretty()?
+        assert saved.contains("\"lut\": \"${path}\"")
+    }
+}
+
 test "only the filters and transitions that changed are named" {
     let clip = "\"clip_filters\":{\"c\":{\"t\":{\"a\":[{\"id\":\"f1\",\"shader_id\":\"s\"},{\"id\":\"f2\",\"shader_id\":\"s\"}]}}}"
     let transition = "\"transitions\":{\"c\":[{\"id\":\"x\",\"from_track_id\":\"t\",\"from_clip_id\":\"a\",\"to_track_id\":\"u\",\"to_clip_id\":\"b\",\"shader_id\":\"s\"}]}"
