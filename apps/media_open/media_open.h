@@ -6,9 +6,11 @@
 #include <libavutil/avstring.h>
 #include <libavutil/dict.h>
 #include <libavutil/error.h>
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 // The formats that Zonda opens, by FFmpeg's names: all that hold video, sound or a picture and keep it
 // in the one file. mov can name other files, but opens them only with its option enable_drefs, which is
@@ -74,11 +76,15 @@ static inline int media_open_as(AVFormatContext **out, const char *path, const A
 static inline int media_open(AVFormatContext **out, const char *path, char *err, size_t err_cap) {
     *out = NULL;
     struct stat st;
-    bool other = stat(path, &st) == 0 && !S_ISREG(st.st_mode); // FFmpeg reports a file that isn't there
+    bool there = stat(path, &st) == 0;
+    int lost = there && access(path, R_OK) == 0 ? 0 : errno;
+    bool other = there && !S_ISREG(st.st_mode);
     int r = other ? AVERROR(EINVAL) : media_open_as(out, path, NULL);
     // EINVAL is what FFmpeg returns for a format that is not on the list.
     const AVInputFormat *picture = r == AVERROR(EINVAL) && !other ? media_open_picture(path) : NULL;
     if (picture) r = media_open_as(out, path, picture);
+    // nope{1}.png is image2's to FFmpeg, whether it can be read or not.
+    if (r == AVERROR(EINVAL) && !other && (lost == ENOENT || lost == ENOTDIR || lost == EACCES)) r = AVERROR(lost);
     if (r >= 0 && av_match_name((*out)->iformat->name, "srt,ass")) r = AVERROR(EINVAL);
     if (r >= 0) r = avformat_find_stream_info(*out, NULL);
     if (r >= 0) return r;

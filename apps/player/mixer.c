@@ -3,6 +3,9 @@
 //
 // A film sounds as it exports: the sums below are those of apps/mix, sample for sample, and Blood works
 // out the clips' samples with that package's own functions (film.blood).
+//
+// When the sound of a clip can't be read, the thread goes on without it and leaves word of that for the UI
+// thread, in a small queue without locks. The realtime callback of sound.c has no part in it.
 #define _GNU_SOURCE
 #include "source.h"
 
@@ -14,6 +17,12 @@
 
 #define BLOCK 1024    // samples mixed at once
 #define SPENT 16384   // samples a voice keeps behind it at most
+#define NEWS 64       // that wait for the UI thread at most, a power of two. The rest wait with their clips
+#define LOOK_NS 1000000000uLL // between two looks at whether a file that is heard was replaced
+#define TRIFLE (SOUND_RATE / 10) // samples that a broken file may lack at the clip's end without a word
+
+// What is known of a clip's sound. film.blood reads these numbers.
+enum { UNKNOWN, FINE, REFUSED, DAMAGED, SILENT, GONE, LOCKED, UNREADABLE };
 
 // Plays from sample `start` to `end` of the timeline: sample `src` of its file and on, `num`/`den` as
 // fast, up to `src_end`.
@@ -22,13 +31,26 @@ typedef struct {
     int64_t start, end, src, src_end;
     uint64_t num, den;
     double gain;
+    uint64_t id;    // its turn among those that were added to the plan
+    bool may_be_silent; // a file without sound is fine: it is there for its pictures
+    // The thread's own: how the sound is, and what it said of that last.
+    int state, told;
+    // Up to which sample a file broke off that gave some before, and which file that was.
+    int64_t bad_to;
+    struct stat bad_file;
 } Clip;
 
-typedef struct { int64_t duration; uint64_t count, room; Clip *clips; } Plan;
+// `asked`: how many clips were to be added, also those that were not.
+typedef struct { uint64_t number; int64_t duration; uint64_t asked, count, room; Clip *clips; } Plan;
+
+typedef struct { uint64_t plan, clip; int state; } News;
 
 // A clip being heard: its file, and the samples read from it that are not used up.
 typedef struct {
     bool open, ended;
+    int state;                  // UNKNOWN while nothing is wrong
+    struct stat file;           // what was at the path when it was opened, or nothing
+    uint64_t looked_ns;
     Decoding d;
     AVFrame *frame;
     float *have;                // stereo
@@ -46,6 +68,10 @@ static struct {
     Plan *making;               // the UI thread's own
     Plan *next;                 // under mu: for the thread to take with the next cue
     int64_t from;               // under mu: the cue's first sample, on the clock that keeps counting
+    uint64_t plans;             // the UI thread's own: how many there were
+    News news[NEWS];
+    _Atomic uint64_t put, taken; // of `news`: by the thread, and by the UI thread
+    _Atomic bool owes;          // the thread found no room for some news. It says them when there is
 } M = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
 
 static bool stale(void) { return atomic_load(&M.quit) || atomic_load(&M.cue) != M.writing; }
@@ -75,6 +101,18 @@ static bool keep(void *to, float *stereo, int64_t frames) {
     return true;
 }
 
+// What an error of FFmpeg's means for whoever wants to hear the file.
+static int state_of(int error) {
+    switch (error) {
+    case AVERROR(ENOENT): case AVERROR(ENOTDIR): return GONE;
+    case AVERROR(EACCES): case AVERROR(EPERM): return LOCKED;
+    case AVERROR_STREAM_NOT_FOUND: return SILENT;
+    case AVERROR(EINVAL): case AVERROR(ERANGE): case AVERROR(ENOSYS): case AVERROR_INVALIDDATA: case AVERROR_EOF:
+    case AVERROR_DECODER_NOT_FOUND: case AVERROR_PATCHWELCOME: return REFUSED;
+    default: return UNREADABLE;
+    }
+}
+
 static void voice_close(Voice *v) {
     if (v->open) decoding_close(&v->d);
     av_frame_free(&v->frame);
@@ -82,23 +120,58 @@ static void voice_close(Voice *v) {
     *v = (Voice){ 0 };
 }
 
+// Whether something else than a plain file is at the path, which was resolved when the project was read: by
+// now a link there may lead out of the project. `*file` is what is there, or nothing.
+static bool strange(const char *path, struct stat *file) {
+    if (lstat(path, file) == 0) return !S_ISREG(file->st_mode);
+    *file = (struct stat){ 0 };
+    return false; // opening it says why
+}
+
 static void voice_open(Voice *v, const Clip *c, int64_t from) {
-    *v = (Voice){ .open = true, .first = from, .frame = av_frame_alloc() };
+    *v = (Voice){ .open = true, .first = from, .frame = av_frame_alloc(), .looked_ns = mono_ns() };
     // A clip starts as it exports. Where export never starts, there is time for what a low-rate MP3 needs:
     // its frames lean on data up to half a second back.
     v->d = (Decoding){ .early = from > c->src ? TICKS / 2 : 0, .from = from, .until = c->src_end, .sink = keep, .to = v, .src.gone = gone };
+    if (strange(c->path, &v->file)) { v->ended = true; v->state = REFUSED; return; }
     v->ended = !v->frame || !decoding_open(&v->d, c->path);
+    if (v->ended) v->state = v->frame ? state_of(v->d.src.error) : UNREADABLE;
+}
+
+// Whether somebody put another file at the path since the voice opened it, or wrote to it. One that is
+// only gone plays on: it is open.
+static bool voice_replaced(Voice *v, const Clip *c) {
+    uint64_t now = mono_ns();
+    if (now < v->looked_ns + LOOK_NS) return false;
+    v->looked_ns = now;
+    struct stat file;
+    return lstat(c->path, &file) == 0 && !same_file(&file, &v->file);
+}
+
+// What is wrong with a file that gave no more after `r`, though the clip goes on.
+static int voice_fault(const Voice *v, const Clip *c, Decoded r) {
+    int error = v->d.src.error;
+    if (v->d.any && c->src_end - (v->first + v->count) <= TRIFLE) return UNKNOWN;
+    if (error) return v->d.any && error == AVERROR_INVALIDDATA ? DAMAGED : state_of(error);
+    if (r == BROKEN) return DAMAGED;
+    if (v->d.any) return UNKNOWN;
+    // An empty track, as some cameras write, or one that says how long it is and has nothing to show for it.
+    return v->d.src.fed || (v->d.src.fmt && v->d.src.fmt->streams[v->d.src.stream]->duration > 0) ? DAMAGED : SILENT;
 }
 
 // Reads on until the voice has the samples before `until`, or its file has no more.
 static void voice_read(Voice *v, const Clip *c, int64_t until) {
     while (!v->ended && v->first + v->count < until && !stale()) {
-        Decoded r = v->d.at < v->d.until ? decoding_step(&v->d, v->frame) : BROKEN;
+        if (v->d.at >= v->d.until) { v->ended = true; return; }
+        Decoded r = decoding_step(&v->d, v->frame);
         if (r == MORE) continue;
         if (stale()) return;
-        if (r == MISSED && decoding_restart(&v->d, c->path)) continue;
+        struct stat file; // to start over may open it again
+        if (r == MISSED && !strange(c->path, &file) && decoding_restart(&v->d, c->path)) continue;
+        if (stale()) return;
         if (r == ENDED) decoding_flush(&v->d);
         v->ended = true;
+        v->state = voice_fault(v, c, r);
     }
 }
 
@@ -111,14 +184,51 @@ static void voice_spend(Voice *v, int64_t before) {
     v->count -= n;
 }
 
+// Leaves word for the UI thread. Never waits: false when there is no room.
+static bool put_news(News n) {
+    uint64_t put = atomic_load_explicit(&M.put, memory_order_relaxed);
+    if (put - atomic_load_explicit(&M.taken, memory_order_acquire) >= NEWS) return false;
+    M.news[put % NEWS] = n;
+    atomic_store_explicit(&M.put, put + 1, memory_order_release);
+    return true;
+}
+
+// Leaves word of a clip if there is any. False: there was no room.
+static bool clip_tell(const Plan *p, Clip *c) {
+    if (c->state != c->told && !put_news((News){ p->number, c->id, c->state })) return false;
+    c->told = c->state;
+    return true;
+}
+
+// Says what found no room before, as far as there is some now.
+static void tell_rest(const Plan *p) {
+    if (!atomic_load_explicit(&M.owes, memory_order_relaxed)) return;
+    for (uint64_t i = 0; i < p->count; i++) if (!clip_tell(p, &p->clips[i])) return;
+    atomic_store_explicit(&M.owes, false, memory_order_release);
+}
+
+// Says how the clip's sound is, once: again only when that changes.
+static void voice_tell(const Voice *v, const Plan *p, Clip *c) {
+    int64_t end = v->first + v->count;
+    if (stale() || (!v->ended && v->count == 0)) return;
+    // The file broke further on the last time: it is not known to be whole yet.
+    if (!same_file(&v->file, &c->bad_file)) c->bad_to = 0;
+    if (!v->state && c->state > FINE && !v->ended && end <= c->bad_to) return;
+    c->state = v->state && !(v->state == SILENT && c->may_be_silent) ? v->state : FINE;
+    if (c->state > FINE && v->d.any) { c->bad_to = end; c->bad_file = v->file; }
+    if (!clip_tell(p, c)) atomic_store_explicit(&M.owes, true, memory_order_relaxed); // ring_write() publishes it
+}
+
 // Adds what the clip plays from sample `lo` to `hi` of the timeline to `sum`, which starts at `lo`.
-static void voice_add(Voice *v, const Clip *c, int64_t lo, int64_t hi, double *sum) {
+static void voice_add(Voice *v, const Plan *p, Clip *c, int64_t lo, int64_t hi, double *sum) {
     unsigned __int128 off = (unsigned __int128)(uint64_t)(lo - c->start) * c->num;
     int64_t at = c->src + (int64_t)(off / c->den);
     uint64_t part = (uint64_t)(off % c->den), step = c->num / c->den, more = c->num % c->den;
+    if (v->open && voice_replaced(v, c)) voice_close(v);
     if (!v->open) voice_open(v, c, at);
     int64_t last = c->src + (int64_t)((unsigned __int128)(uint64_t)(hi - 1 - c->start) * c->num / c->den);
     voice_read(v, c, last + 2 < c->src_end ? last + 2 : c->src_end);
+    voice_tell(v, p, c);
     int64_t end = v->first + v->count;
     for (int64_t k = 0; k < hi - lo && at < end; k++) {
         const float *s = v->have + (at - v->first) * 2;
@@ -162,9 +272,9 @@ static int64_t mix(const Plan *p, Voice *voices, int64_t *turn, int64_t at, floa
     int64_t base = round_start(p, n), lo = at - base, left = round_start(p, n + 1) - at;
     int64_t hi = lo + (left < BLOCK ? left : BLOCK);
     for (uint64_t i = 0; i < p->count; i++) {
-        const Clip *c = &p->clips[i];
+        Clip *c = &p->clips[i];
         int64_t from = lo > c->start ? lo : c->start, to = hi < c->end ? hi : c->end;
-        if (from < to) voice_add(&voices[i], c, from, to, sum + (from - lo) * 2);
+        if (from < to) voice_add(&voices[i], p, c, from, to, sum + (from - lo) * 2);
         if (hi >= c->end) voice_close(&voices[i]);
     }
     for (int64_t i = 0; i < (hi - lo) * 2; i++) out[i] = limit(sum[i]);
@@ -172,8 +282,10 @@ static int64_t mix(const Plan *p, Voice *voices, int64_t *turn, int64_t at, floa
 }
 
 // Waits until the ring has room, or until something else is wanted: false.
-static bool room_for(uint32_t frames) {
+static bool room_for(const Plan *p, uint32_t frames) {
+    tell_rest(p);
     while (!stale() && ring_space() < frames) {
+        tell_rest(p);
         struct timespec t;
         clock_gettime(CLOCK_MONOTONIC, &t);
         t.tv_nsec += 20000000;
@@ -200,6 +312,7 @@ static void *mixer_main(void *arg) {
             free(voices);
             plan = M.next;
             M.next = NULL;
+            atomic_store(&M.owes, false);
             voices = plan ? calloc(plan->count + 1, sizeof(Voice)) : NULL;
         }
         M.writing = atomic_load(&M.cue);
@@ -209,7 +322,7 @@ static void *mixer_main(void *arg) {
         if (!plan || !voices) continue;
         ring_cue(M.writing);
         int64_t turn = -1;
-        while (room_for(BLOCK)) {
+        while (room_for(plan, BLOCK)) {
             int64_t n = mix(plan, voices, &turn, at, out);
             if (stale()) break;
             ring_write(out, (uint32_t)n);
@@ -218,17 +331,24 @@ static void *mixer_main(void *arg) {
     }
 }
 
-// Starts a list of clips for a timeline of `duration` ticks. player_mix_cue() puts it to use.
-void player_mix_plan(int64_t duration) {
+// Starts a list of clips for a timeline of `duration` ticks. player_mix_cue() puts it to use. Returns its
+// number, by which player_mix_news() names it.
+uint64_t player_mix_plan(int64_t duration) {
     plan_free(M.making);
     M.making = calloc(1, sizeof(Plan));
-    if (M.making) M.making->duration = duration;
+    M.plans++;
+    if (M.making) { M.making->number = M.plans; M.making->duration = duration; }
+    return M.plans;
 }
 
-// Adds the clip that plays from sample `start` to `end` of the timeline. See `Clip`.
-void player_mix_add(const uint8_t *path, uint64_t len, int64_t start, int64_t end, int64_t src, int64_t src_end, uint64_t num, uint64_t den, float gain) {
+// Adds the clip that plays from sample `start` to `end` of the timeline. See `Clip`. `was_bad`: the UI thread
+// still says that its sound can't be read, so it has to hear when that is over. Of any other it hears only
+// when something is wrong.
+void player_mix_add(const uint8_t *path, uint64_t len, int64_t start, int64_t end, int64_t src, int64_t src_end, uint64_t num, uint64_t den, float gain, uint64_t was_bad, uint64_t may_be_silent) {
     Plan *p = M.making;
-    if (!p || !path || den == 0 || start < 0 || end <= start || gain == 0.0f) return;
+    if (!p) return;
+    uint64_t id = p->asked++;
+    if (!path || den == 0 || start < 0 || end <= start || gain == 0.0f) return;
     if (p->count == p->room) {
         uint64_t room = p->room * 2 + 8;
         Clip *more = realloc(p->clips, room * sizeof(Clip));
@@ -237,8 +357,24 @@ void player_mix_add(const uint8_t *path, uint64_t len, int64_t start, int64_t en
         p->room = room;
     }
     char *own = strndup((const char *)path, len);
-    if (own) p->clips[p->count++] = (Clip){ own, start, end, src, src_end, num, den, (double)gain };
+    if (own) p->clips[p->count++] = (Clip){ own, start, end, src, src_end, num, den, (double)gain, .id = id, .may_be_silent = may_be_silent != 0, .state = was_bad ? UNKNOWN : FINE, .told = was_bad ? UNKNOWN : FINE };
 }
+
+// The next thing that the thread said of a clip's sound: the plan, the clip's turn in it, and its state from
+// the list above. 0: nothing new. For the UI thread, and never waits.
+uint64_t player_mix_news(uint64_t *plan, uint64_t *clip, uint64_t *state) {
+    uint64_t taken = atomic_load_explicit(&M.taken, memory_order_relaxed);
+    if (taken == atomic_load_explicit(&M.put, memory_order_acquire)) return 0;
+    const News *n = &M.news[taken % NEWS];
+    *plan = n->plan;
+    *clip = n->clip;
+    *state = (uint64_t)n->state;
+    atomic_store_explicit(&M.taken, taken + 1, memory_order_release);
+    return 1;
+}
+
+// 1: the thread has more to say than there was room for.
+uint64_t player_mix_owes(void) { return atomic_load_explicit(&M.owes, memory_order_acquire); }
 
 // Stops the sound, and mixes from sample `from` on, on the clock that keeps counting, for `cue`.
 void player_mix_cue(uint64_t cue, int64_t from) {
@@ -266,4 +402,7 @@ void player_mix_close(void) {
     atomic_store(&M.quit, false);
     atomic_store(&M.cue, 0);
     M.writing = 0;
+    atomic_store(&M.put, 0);
+    atomic_store(&M.taken, 0);
+    atomic_store(&M.owes, false);
 }
