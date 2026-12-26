@@ -388,3 +388,116 @@ test "of a line that is cut, the end that isn't shown is copied too, and the hig
     assert highlights.len() == 1u64
     assert std.f32.abs(highlights[0].x - 28.8) < 0.01 && highlights[0].right() <= 52.0
 }
+
+/// One line whose words change, cut to `letters` where that is less than all.
+priv struct Ticker { now: str, letters: u64 = 100, color: Option<ui.Color> = .None, tools: TextTools = TextTools.new(), copied: Vec<str> = [] }
+
+impl ui.App<ReaderMsg> for Ticker {
+    fn draw(s: Self, mut v: ui.View<ReaderMsg>) {
+        let t = theme()
+        v.col("page", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            for key in ["ticker", "still"] {
+                let text = s.tools.line_text(key, one_line(if key == "still" { SENTENCE } else { s.now }))
+                let shown = if key == "ticker" && text.len() > s.letters { "${text[..s.letters]}…" } else { text.clone() }
+                selectable_line(mut v, key, TextLine { text, shown, font: font_small(), color: s.color ?? t.text_primary, width: .Fill, name: .Some(key.clone()) }, key, s.tools, t, reader_text)
+            }
+        }
+        // Also in the draws that only ask one node about an event.
+        for i in 0..v.decl.len() { for k in 0..i { assert v.decl.id[i].is_none() || v.decl.id[i] != v.decl.id[k] } }
+    }
+    fn on(mut s: Self, msg: ReaderMsg, mut _cmds: ui.Cmds<ReaderMsg>) {
+        if msg is .Text(act) { act.change(mut s.tools.selection); if act is .Copy(text) { s.copied.push(text.clone()) } }
+    }
+}
+
+priv fn open_ticker(move app: Ticker) -> probe.Stage<Ticker, ReaderMsg> { probe.Stage.open(move app, 400.0, 300.0) }
+
+priv fn say(mut s: probe.Stage<Ticker, ReaderMsg>, now: str) { s.app.now = now.clone(); s.scene.invalidate(); s.pass(0.1) }
+
+/// Presses at the letter `from`, and lets go at `to`, both in letters from the left.
+priv fn pull(mut s: probe.Stage<Ticker, ReaderMsg>, from: f32, to: f32) fails { probe.Refused } {
+    s.play("[{\"type\": \"drag\", \"x\": ${from * 7.2}, \"y\": 8, \"dx\": ${(to - from) * 7.2}, \"dy\": 0, \"dur\": 0.1}]")?
+}
+
+priv fn tap_times(mut s: probe.Stage<Ticker, ReaderMsg>, at: f32, times: u64) fails { probe.Refused } {
+    let steps: Vec<str> = []
+    for i in 0u64..times { steps.push("{\"t\": ${i.to_f64() * 0.1}, \"type\": \"tap\", \"x\": ${at * 7.2}, \"y\": 8, \"hold\": 0.02}") }
+    s.play("[${std.text.join(steps, ", ")}]")?
+}
+
+priv fn ticker_copy(mut s: probe.Stage<Ticker, ReaderMsg>) -> str fails { probe.Refused } {
+    s.app.copied.clear()
+    s.play(COPY)?
+    if s.app.copied.is_empty() { "" } else { s.app.copied[0].clone() }
+}
+
+/// The highlight, from and to in points.
+priv fn lit(s: probe.Stage<Ticker, ReaderMsg>) -> Vec<(f32, f32)> {
+    let soft = theme().accent_soft
+    [(p.mark.at.x, p.mark.at.right()) for p in s.scene.slab.v.decl.paints if p.mark.fill == soft]
+}
+
+priv fn is_lit(s: probe.Stage<Ticker, ReaderMsg>, from: f32, to: f32) -> bool {
+    let all = lit(s)
+    all.len() == 1 && std.f32.abs(all[0].0 - from) < 0.1 && std.f32.abs(all[0].1 - to) < 1.0
+}
+
+test "three clicks on a line that changes select all that it says, also later" {
+    let s = open_ticker(Ticker { now: "PAUSED" })
+    tap_times(mut s, 1.0, 3u64)?
+    assert ticker_copy(mut s)? == "PAUSED" && is_lit(s, 0.0, 6.0 * 7.2)
+    for (now, letters) in [("PLAYING", 7.0f32), ("120 FPS · 1.25 ms / 2.40 ms · miss 0", 36.0), ("0", 1.0)] {
+        say(mut s, now)
+        assert s.get("ticker")?.text == .Some(now.clone())
+        assert ticker_copy(mut s)? == now && is_lit(s, 0.0, letters * 7.2)
+    }
+}
+
+test "a line stands still while a part of it is selected, also in the middle of the drag" {
+    let old = "0 FPS · 0.00 ms · miss 0"
+    let new = "120 FPS · 1.25 ms · miss 7"
+    let s = open_ticker(Ticker { now: old.clone() })
+    // From before "FPS" on, the line changes twice, and the hand goes on.
+    s.play("[{\"type\": \"down\", \"x\": 14.9, \"y\": 8}, {\"t\": 0.1, \"type\": \"move\", \"x\": 28.8, \"y\": 8}]")?
+    say(mut s, "60 FPS · 9.99 ms · miss 1")
+    say(mut s, new)
+    assert s.get("ticker")?.text == .Some(old.clone())
+    s.play("[{\"type\": \"move\", \"x\": 36, \"y\": 8}, {\"t\": 0.1, \"type\": \"up\", \"x\": 36, \"y\": 8}]")?
+    assert ticker_copy(mut s)? == "FPS" && is_lit(s, 2.0 * 7.2, 5.0 * 7.2)
+    say(mut s, "PLAYING")
+    assert s.get("ticker")?.text == .Some(old.clone()) && ticker_copy(mut s)? == "FPS"
+    // A press lets it go on. A word is a part too, of what it says by then.
+    tap_times(mut s, 3.0, 2u64)?
+    say(mut s, new)
+    assert s.get("ticker")?.text == .Some("PLAYING") && ticker_copy(mut s)? == "PLAYING"
+    // A press elsewhere lets it go on, and so does one click, which selects nothing.
+    s.play("[{\"type\": \"tap\", \"x\": 300, \"y\": 200}]")?
+    assert s.get("ticker")?.text == .Some(new.clone()) && lit(s).is_empty()
+    tap_times(mut s, 3.0, 1u64)?
+    say(mut s, "PAUSED")
+    assert s.get("ticker")?.text == .Some("PAUSED") && ticker_copy(mut s)? == ""
+}
+
+test "the dots of a line that is cut stand for all that is hidden, from either side" {
+    // "The qu…"
+    let s = open_ticker(Ticker { now: SENTENCE, letters: 6 })
+    for at in [6.1f32, 6.5, 6.9] {
+        pull(mut s, 4.05, at)?
+        assert ticker_copy(mut s)? == "quick brown fox" && is_lit(s, 4.0 * 7.2, 7.0 * 7.2)
+        pull(mut s, at, 4.05)?
+        assert ticker_copy(mut s)? == "quick brown fox" && is_lit(s, 4.0 * 7.2, 7.0 * 7.2)
+    }
+    // Before them it is only what one sees.
+    pull(mut s, 4.05, 5.9)?
+    assert ticker_copy(mut s)? == "qu" && is_lit(s, 4.0 * 7.2, 6.0 * 7.2)
+    // Two clicks on them take the last word, and the dots show it.
+    tap_times(mut s, 6.5, 2u64)?
+    assert ticker_copy(mut s)? == "fox" && is_lit(s, 6.0 * 7.2, 7.0 * 7.2)
+}
+
+test "line breaks in a line are spaces, and all of it is copied" {
+    let s = open_ticker(Ticker { now: "One\r\ntwo\nthree\rfour" })
+    assert s.get("ticker")?.text == .Some("One two three four")
+    tap_times(mut s, 10.0, 3u64)?
+    assert ticker_copy(mut s)? == "One two three four" && is_lit(s, 0.0, 18.0 * 7.2)
+}

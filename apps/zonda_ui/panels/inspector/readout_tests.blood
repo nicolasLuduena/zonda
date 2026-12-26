@@ -142,3 +142,121 @@ test "Tab goes from one control of the Inspector to the next, past its readouts"
     }
     for name in ["inspector-layer-vis-btn", "inspector-font-size-dec", "inspector-font-size-inc", "inspector-more", "inspector-transform-reset-btn", "inspector-rotation-inc"] { assert seen.contains(name) }
 }
+
+/// Selects all of the text that says `words`.
+priv fn choose(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, words: str) fails { probe.Refused } {
+    let at = bring(mut s, words)?.rect
+    clicks(mut s, at[0] + 2.0, at[1] + at[3] * 0.5, 3u64)?
+    assert copied(mut s)? == words
+}
+
+/// How many texts show that something in them is selected.
+priv fn highlights(s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> u64 {
+    let soft = s.app.desk.theme.accent_soft
+    let n: u64 = 0
+    for p in s.scene.slab.v.decl.paints { if p.mark.fill == soft { n += 1 } }
+    n
+}
+
+test "a clip that is deleted takes the selection of its name with it, and Escape lets go of the next clip at once" {
+    let s = make_shape_stage("en")?
+    s.app.desk.layout.selection.selected_deliverable_id = .Some("b-reel")
+    s.scene.invalidate()
+    s.pass(0.1)
+    pick_clip(mut s, "track-vid", "clip-intro", false)
+    let plain = highlights(s)
+    choose(mut s, "Opening Hook")?
+    assert highlights(s) == plain + 1
+    s.app.errands.clear()
+    s.play("[{\"type\": \"key\", \"name\": \"Delete\"}]")?
+    assert s.app.errands.any(|one| one.ask is .Edit { .. })
+    // The daemon answers with the project without the clip.
+    let project = zonda.doc.Project.from_json_str(SHAPE_AND_CLIP_PROJECT_JSON)?
+    let comp = project.compositions.get("comp-reel")?
+    if comp.body is .Timed { timeline } {
+        let now = comp.clone()
+        let left = timeline.clone()
+        for i in 0..left.tracks.len() { left.tracks[i].clips.retain(|c| c.id != "clip-intro") }
+        now.body = .Timed { timeline: left }
+        project.compositions.insert("comp-reel", now)
+    }
+    let json = project.to_json_pretty()?
+    let mirror = zonda_ui.Mirror { project_dir: SHAPE_PROJECT_DIR, revision: 2, can_undo: true, project: move project, project_json: move json }
+    s.app.take_in(.Synced { ours: true, history: false, picture: zonda_ui.Picture { recent: [], mirror: .Some(move mirror), ws_live: true, commands_json: "", enabled_commands: [] } })
+    s.scene.invalidate()
+    s.pass(0.1)
+    assert s.tree().find("inspector-clip-name") is .None && s.app.desk.text.selection is .None
+    // Nothing of it shows on another clip, and one Escape is enough.
+    s.app.do_ask(.Layers, .ShowTab(.Inspector))
+    pick_clip(mut s, "track-ov", "clip-badge", false)
+    assert s.get("inspector-clip-name")?.text == .Some("Logo Bug") && highlights(s) == plain
+    assert copied(mut s)? == ""
+    s.play("[{\"type\": \"key\", \"name\": \"Escape\"}]")?
+    assert s.app.desk.selected_timeline_clip is .None
+}
+
+test "what is selected is forgotten with the layer, the output, the page, the tab, the project and the language" {
+    let ways: Vec<(str, zonda_ui.Ask)> = [
+        ("layer", .SelectLayer(.Some("layer-text"))), ("no layer", .LetGo), ("output", .SelectDeliverable(.Some("b-reel")))
+        ("page", .SelectComposition { id: .Some("comp-still"), page_id: .Some("page-2") }), ("tab", .ShowTab(.Chat)), ("language", .SetLocale("es"))
+    ]
+    for (_name, ask) in ways {
+        let s = make_stage("en", false, true)?
+        pick(mut s, "layer-img")
+        choose(mut s, "Hero Photo")?
+        s.app.do_ask(.Layers, ask.clone())
+        assert s.app.desk.text.selection is .None
+    }
+    // The same place of another layer is another text, so nothing shows there even if nobody forgot it.
+    let s = make_stage("en", false, true)?
+    pick(mut s, "layer-img")
+    let before = highlights(s)
+    choose(mut s, "Hero Photo")?
+    pick(mut s, "layer-locked-img")
+    assert highlights(s) == before
+
+    // Somebody else's change, and another project.
+    let s = make_stage("en", false, true)?
+    choose(mut s, "Hero Poster")?
+    let project = zonda.doc.Project.from_json_str(RICH_PROJECT_JSON)?
+    s.app.take_in(.Opened(zonda_ui.Picture { recent: [], mirror: .Some(zonda_ui.Mirror { project_dir: "/projects/Other", revision: 1, can_undo: false, project: move project, project_json: RICH_PROJECT_JSON }), ws_live: true, commands_json: "", enabled_commands: [] }))
+    assert s.app.desk.text.selection is .None
+}
+
+test "a locked value can be read while it is selected, in both looks" {
+    for look in [kit.Look.Dark, kit.Look.Light] {
+        let s = make_stage("en", false, true)?
+        s.app.desk.theme = kit.theme_of(look)
+        pick(mut s, "layer-locked-text")
+        choose(mut s, "15°")?
+        let tree = s.tree()
+        let d = s.scene.slab.v.decl
+        let read: u64 = 0
+        for i in 0..d.len() {
+            if tree.elements[i].text != .Some("15°") { continue }
+            let .Some(ink) = d.style_of(i).color else { continue }
+            assert kit.contrast(ink, s.app.desk.theme.accent_soft) >= 4.5
+            read += 1
+        }
+        assert read == 1
+    }
+}
+
+test "the words of a locked layer are selected and copied, and can't be changed" {
+    for (w, h) in SIZES {
+        let s = make_stage("en", false, false, w, h)?
+        // Picked by a person, so that the box for its words is filled too.
+        s.app.do_ask(.Layers, .SelectLayer(.Some("layer-locked-text")))
+        s.app.settle()
+        s.scene.invalidate()
+        s.pass(0.1)
+        let at = s.get("edit-words-field")?.rect
+        clicks(mut s, at[0] + 4.0, at[1] + 6.0, 2u64)?
+        assert copied(mut s)? == "Locked"
+        clicks(mut s, at[0] + 4.0, at[1] + 6.0, 3u64)?
+        assert copied(mut s)? == "Locked text"
+        s.app.errands.clear()
+        s.play("[{\"type\": \"type\", \"text\": \"new\", \"every\": 0.02}]")?
+        assert s.app.errands.is_empty() && s.get("edit-words-field")?.label == .Some("Locked text")
+    }
+}
