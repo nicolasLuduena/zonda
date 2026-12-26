@@ -159,6 +159,30 @@ pub struct EvaluatedAudioPlan {
     pub spans: Vec<EvaluatedAudioSpan>
 }
 
+/// How one layer of a picture joins what is under it.
+@derive(Copy, Eq, Show)
+pub struct LayerCompositing {
+    /// The place of the layer in `layers`.
+    pub layer: u64
+    pub blend_mode: BlendMode = .Normal
+    pub matte: Option<EvaluatedMatte> = .None
+}
+
+/// A matte at this moment.
+@derive(Copy, Eq, Show)
+pub struct EvaluatedMatte {
+    pub mode: TrackMatteMode
+    /// The place of the source in `matte_sources`. None when no clip of the source track plays: it draws nothing.
+    pub source: Option<u64>
+}
+
+/// What a matte reads: a layer, and the matte that cuts that layer out itself.
+@derive(Eq, Show)
+pub struct EvaluatedMatteSource {
+    pub layer: EvaluatedLayer
+    pub matte: Option<EvaluatedMatte> = .None
+}
+
 /// Pure, deterministic evaluated scene produced for static Compositions at `t = 0`.
 @derive(Eq, Show)
 pub struct EvaluatedScene {
@@ -173,6 +197,11 @@ pub struct EvaluatedScene {
     pub background: ColorRgba
     /// Visible layers ordered back-to-front (painter's order).
     pub layers: Vec<EvaluatedLayer>
+    /// The layers that join what is under them in another way than `Normal`, or that a matte cuts out, in the order
+    /// of `layers`. Empty for most pictures.
+    pub compositing: Vec<LayerCompositing> = []
+    /// What the mattes of `compositing` read, visible or not.
+    pub matte_sources: Vec<EvaluatedMatteSource> = []
 }
 
 /// Pure, deterministic evaluated frame emitted by `eval` for both static (`t = 0` fast path)
@@ -189,6 +218,11 @@ pub struct EvaluatedFrame {
     pub background: ColorRgba
     /// Visible layers or active clips ordered back-to-front (painter's order).
     pub layers: Vec<EvaluatedLayer>
+    /// The layers that join what is under them in another way than `Normal`, or that a matte cuts out, in the order
+    /// of `layers`. Empty for most pictures.
+    pub compositing: Vec<LayerCompositing> = []
+    /// What the mattes of `compositing` read, visible or not.
+    pub matte_sources: Vec<EvaluatedMatteSource> = []
 }
 
 /// Plain field-by-field conversion from an `EvaluatedScene` to its `EvaluatedFrame` view.
@@ -203,33 +237,79 @@ pub fn EvaluatedFrame.from_scene(scene: EvaluatedScene) -> EvaluatedFrame {
         output_height: scene.output_height,
         background: scene.background,
         layers: scene.layers.clone(),
+        compositing: scene.compositing.clone(),
+        matte_sources: scene.matte_sources.clone(),
     }
 }
 
-/// Returns every active `EvaluatedVideoLayer` referenced by this frame, including video clips
-/// wrapped inside runtime `.wgsl` filters or participating in clip-to-clip transitions.
+/// Returns every active `EvaluatedVideoLayer` this frame needs a picture of, including video clips wrapped inside
+/// runtime `.wgsl` filters, participating in clip-to-clip transitions, or read only by a track matte. A clip that
+/// is drawn and also read by a matte is there once.
 pub fn EvaluatedFrame.video_layers(frame: EvaluatedFrame) -> Vec<EvaluatedVideoLayer> {
     let out: Vec<EvaluatedVideoLayer> = []
-    for layer in frame.layers {
-        match layer {
-            .Video(v) => out.push(v.clone()),
-            .Filtered(filtered) => {
-                if filtered.source is .Video(v) {
-                    out.push(v.clone())
-                }
-            },
-            .Transition(tr) => {
-                if tr.from.source is .Video(v) {
-                    out.push(v.clone())
-                }
-                if tr.to.source is .Video(v) {
-                    out.push(v.clone())
-                }
-            },
-            .Image(_) | .Text(_) | .Audio(_) | .Caption(_) | .Shape(_) => {},
+    for layer in frame.layers { push_videos_of(layer, mut out) }
+    for source in frame.matte_sources {
+        let read: Vec<EvaluatedVideoLayer> = []
+        push_videos_of(source.layer, mut read)
+        for v in read {
+            let known = false
+            for one in out { known = known || (one.track_id == v.track_id && one.clip_id == v.clip_id) }
+            if !known { out.push(v.clone()) }
         }
     }
     out
+}
+
+priv fn push_videos_of(layer: EvaluatedLayer, mut out: Vec<EvaluatedVideoLayer>) {
+    match layer {
+        .Video(v) => out.push(v.clone()),
+        .Filtered(filtered) => {
+            if filtered.source is .Video(v) {
+                out.push(v.clone())
+            }
+        },
+        .Transition(tr) => {
+            if tr.from.source is .Video(v) {
+                out.push(v.clone())
+            }
+            if tr.to.source is .Video(v) {
+                out.push(v.clone())
+            }
+        },
+        .Image(_) | .Text(_) | .Audio(_) | .Caption(_) | .Shape(_) => {},
+    }
+}
+
+/// Makes the mattes that read one of the sources in `gone` read nothing instead, as between two clips. The sources
+/// keep their places.
+pub fn EvaluatedFrame.drop_matte_sources(mut frame: EvaluatedFrame, gone: Set<u64>) {
+    for c in mut frame.compositing { c.matte = without_sources(c.matte, gone) }
+    for s in mut frame.matte_sources { s.matte = without_sources(s.matte, gone) }
+}
+
+priv fn without_sources(matte: Option<EvaluatedMatte>, gone: Set<u64>) -> Option<EvaluatedMatte> {
+    let .Some(m) = matte else { return .None }
+    if m.source is .Some(at) && gone.contains(at) { return .Some(EvaluatedMatte { mode: m.mode, source: .None }) }
+    matte
+}
+
+/// Drops the layers whose place in `keep` is false, and moves `compositing` along with those that stay.
+pub fn EvaluatedFrame.keep_layers(mut frame: EvaluatedFrame, keep: Vec<bool>) {
+    let places: Vec<Option<u64>> = []
+    let layers: Vec<EvaluatedLayer> = []
+    let i: u64 = 0
+    for layer in move std.mem.replace(mut frame.layers, []) {
+        let stays = i < keep.len() && keep[i]
+        places.push(if stays { .Some(layers.len()) } else { .None })
+        if stays { layers.push(move layer) }
+        i += 1
+    }
+    frame.layers = move layers
+    let compositing: Vec<LayerCompositing> = []
+    for c in frame.compositing {
+        if c.layer < places.len() && places[c.layer] is .Some(at) { compositing.push(LayerCompositing { layer: at, ..c }) }
+    }
+    frame.compositing = move compositing
 }
 
 /// Wraps a visual source with `filters` when non-empty, or unwraps it to a direct `EvaluatedLayer`.
@@ -395,6 +475,7 @@ pub fn write_scene_picture_json(scene: EvaluatedScene, mut w: std.json.Writer) {
         write_evaluated_layer_json(layer, mut w)
     }
     w.end_array()
+    write_compositing_json(scene.compositing, scene.matte_sources, mut w)
     w.end_object()
 }
 
@@ -420,6 +501,44 @@ pub fn write_frame_picture_json(frame: EvaluatedFrame, mut w: std.json.Writer) {
         write_evaluated_layer_json(layer, mut w)
     }
     w.end_array()
+    write_compositing_json(frame.compositing, frame.matte_sources, mut w)
+    w.end_object()
+}
+
+/// The two keys are left out when they are empty, so that pictures without mattes and blend modes stay the same bytes.
+priv fn write_compositing_json(compositing: Vec<LayerCompositing>, sources: Vec<EvaluatedMatteSource>, mut w: std.json.Writer) {
+    if !compositing.is_empty() {
+        w.key("compositing")
+        w.begin_array()
+        for c in compositing {
+            w.begin_object()
+            w.field_u64("layer", c.layer)
+            w.field_str("blend_mode", c.blend_mode.as_str())
+            write_evaluated_matte_json(c.matte, mut w)
+            w.end_object()
+        }
+        w.end_array()
+    }
+    if !sources.is_empty() {
+        w.key("matte_sources")
+        w.begin_array()
+        for one in sources {
+            w.begin_object()
+            w.key("layer")
+            write_evaluated_layer_json(one.layer, mut w)
+            write_evaluated_matte_json(one.matte, mut w)
+            w.end_object()
+        }
+        w.end_array()
+    }
+}
+
+priv fn write_evaluated_matte_json(matte: Option<EvaluatedMatte>, mut w: std.json.Writer) {
+    let .Some(m) = matte else { return }
+    w.key("matte")
+    w.begin_object()
+    w.field_str("mode", m.mode.as_str())
+    if m.source is .Some(at) { w.field_u64("source", at) }
     w.end_object()
 }
 

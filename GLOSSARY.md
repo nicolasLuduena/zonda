@@ -38,6 +38,14 @@ The temporal structure of a timed Composition expressed in exact rational/intege
 
 An addressable element inside a Composition (such as a geometric **Shape**, typography, shader effect, image/media element, or nested Composition) carrying transform, styling, blend, and—in timed Compositions—exact `zonda-time` timing properties.
 
+## Blend Mode
+
+How a **Layer** or **Clip** joins what is under it: normal, multiply, screen, overlay, add, difference, soft light, darken or lighten.
+
+## Track Matte
+
+What cuts a **Layer** or **Clip** out: the alpha or the BT.709 luma, plain or inverted, of its source, which is another Layer of the same Page or another **Track** of the same Timeline. A hidden source still cuts. _Avoid_: mask, for the picture that Magic Mask makes.
+
 ## Shape
 
 A flat parametric geometric **Layer** inside a Composition (such as a rectangle, rounded card, ellipse, or line) styled with solid or gradient fills, strokes, and corner radii, rendered resolution-independently without rasterizing source assets.

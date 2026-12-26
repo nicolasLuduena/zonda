@@ -1,0 +1,166 @@
+/// Setting blend modes and mattes by command, undoing it, and what the other edits do to them.
+namespace zonda.engine
+
+priv const CE_AT: str = "2026-12-26T11:00:00Z"
+
+priv const CE_PLACE: zonda.doc.Transform2D = zonda.doc.Transform2D { x: 10.0f32, y: 10.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 }
+
+priv fn ce_ms(ms: i64) -> zonda.time.Ticks { zonda.time.Ticks.new(ms * 705_600) }
+
+priv fn ce_layer(id: str) -> zonda.doc.Layer {
+    zonda.doc.Layer {
+        id: id.clone(), name: id.clone(), visible: true, opacity: 1.0f32, transform: CE_PLACE
+        content: .Shape(zonda.doc.ShapeLayer {
+            geometry: .Rect { width: 4.0f32, height: 4.0f32, corner_radius: 0.0f32 }, fill: .Solid(zonda.doc.ColorRgba.from_u8(9, 9, 9, 255)), stroke: .None
+        })
+    }
+}
+
+priv fn ce_clip(id: str) -> zonda.doc.Clip fails { zonda.time.TimeError } {
+    zonda.doc.Clip {
+        id: id.clone(), name: id.clone(), media_id: "photo", timeline_in: zonda.time.ZERO, duration: ce_ms(2_000), source_in: zonda.time.ZERO
+        playback_rate: zonda.time.Rational.new(1, 1)?, opacity: 1.0f32, transform: CE_PLACE
+    }
+}
+
+/// Page `p` of `still` with the layers a, b and c, and `film` with the tracks v (clip one), m (clip two) and n (none).
+priv fn ce_bus() -> CommandBus fails { EngineError, zonda.doc.DocError, zonda.time.TimeError } {
+    let p = zonda.doc.Project.new("Mattes", "2026-12-26T10:00:00Z")?
+    p.media.insert("photo", zonda.doc.SmartMedia {
+        id: "photo", kind: .Image, storage: .CopiedAsset, asset_path: "assets/photo.png", sha256: "a".repeat(64), size_bytes: 512, width: 20, height: 20, duration: .None
+    })
+    let black = zonda.doc.ColorRgba.from_u8(0, 0, 0, 255)
+    p.compositions.insert("still", zonda.doc.Composition { id: "still", name: "Still", body: .Static { pages: [zonda.doc.Page {
+        id: "p", name: "P", width: 20, height: 20, background: black, layers: [ce_layer("a"), ce_layer("b"), ce_layer("c")]
+    }] } })
+    let tracks: Vec<zonda.doc.Track> = []
+    for (id, clip) in [("v", "one"), ("m", "two"), ("n", "")] {
+        let clips: Vec<zonda.doc.Clip> = if clip.is_empty() { [] } else { [ce_clip(clip)?] }
+        tracks.push(zonda.doc.Track { id: id.clone(), name: id.clone(), kind: .Video, visible: true, clips })
+    }
+    p.compositions.insert("film", zonda.doc.Composition { id: "film", name: "Film", body: .Timed { timeline: zonda.doc.Timeline {
+        width: 20, height: 20, background: black, frame_rate: zonda.time.FrameRate.new(30, 1)?, duration: ce_ms(10_000), tracks
+    } } })
+    CommandBus.new(p)?
+}
+
+priv fn CommandBus.ce_do(mut bus: CommandBus, move cmd: zonda.proto.Command) fails { EngineError, zonda.proto.ProtoError } {
+    let _ = bus.commit(zonda.proto.Transaction.single("Edit", move cmd)?, CE_AT)?
+}
+
+priv fn CommandBus.ce_refuses(mut bus: CommandBus, move cmd: zonda.proto.Command) -> bool fails { EngineError, zonda.proto.ProtoError } {
+    try { bus.ce_do(move cmd)?; false } catch {
+        zonda.proto.ProtoError.InvalidField { .. } => true,
+        EngineError.Doc(.InvalidField { .. }) => true,
+        EngineError.Doc(.MissingReference { .. }) => true,
+        _ => ?,
+    }
+}
+
+priv fn ce_cut_layer(id: str, source: str) -> zonda.proto.Command {
+    .UpdateLayer {
+        composition_id: "still", page_id: "p", layer_id: id.clone(), blend_mode: .Some(.Screen)
+        track_matte: .Some(.Set { matte: zonda.doc.TrackMatte { mode: .Luma, source_id: source.clone() } })
+    }
+}
+
+priv fn ce_cut_clip(track: str, clip: str, source: str) -> zonda.proto.Command {
+    .UpdateClip {
+        composition_id: "film", track_id: track.clone(), clip_id: clip.clone(), blend_mode: .Some(.Overlay)
+        track_matte: .Some(.Set { matte: zonda.doc.TrackMatte { mode: .AlphaInverted, source_id: source.clone() } })
+    }
+}
+
+priv fn CommandBus.ce_layers(bus: CommandBus) -> Vec<zonda.doc.Layer> {
+    let .Some(comp) = bus.project().compositions.lookup("still") else { return [] }
+    match comp.body { .Static { pages } => pages[0].layers.clone(), _ => [] }
+}
+
+priv fn CommandBus.ce_tracks(bus: CommandBus) -> Vec<zonda.doc.Track> {
+    let .Some(comp) = bus.project().compositions.lookup("film") else { return [] }
+    match comp.body { .Timed { timeline } => timeline.tracks.clone(), _ => [] }
+}
+
+/// Undoes everything and does it again, and sees to it that both ends are the same documents as before.
+priv fn CommandBus.ce_there_and_back(mut bus: CommandBus, first: str) -> bool fails { EngineError, zonda.doc.DocError } {
+    let last = bus.project().to_json_pretty()?
+    let count: u64 = 0
+    while bus.can_undo() { let _ = bus.undo()?; count += 1 }
+    let same = bus.project().to_json_pretty()? == first
+    for _ in 0..count { let _ = bus.redo()? }
+    same && bus.project().to_json_pretty()? == last
+}
+
+test "blend mode and matte are set, changed one at a time, taken off, undone and redone" {
+    let bus = ce_bus()?
+    let first = bus.project().to_json_pretty()?
+    bus.ce_do(ce_cut_layer("a", "b"))?
+    assert bus.ce_layers()[0].blend_mode == .Screen
+    assert bus.ce_layers()[0].track_matte == .Some(zonda.doc.TrackMatte { mode: .Luma, source_id: "b" })
+    bus.ce_do(.UpdateLayer { composition_id: "still", page_id: "p", layer_id: "a", blend_mode: .Some(.Normal) })?
+    assert bus.ce_layers()[0].blend_mode == .Normal && bus.ce_layers()[0].track_matte is .Some(_)
+    bus.ce_do(.UpdateLayer { composition_id: "still", page_id: "p", layer_id: "a", track_matte: .Some(.Clear) })?
+    assert bus.ce_layers()[0] == ce_layer("a")
+    bus.ce_do(ce_cut_clip("v", "one", "m"))?
+    assert bus.ce_tracks()[0].clips[0].blend_mode == .Overlay && bus.ce_tracks()[0].clips[0].track_matte is .Some(_)
+    assert bus.ce_there_and_back(first)?
+}
+
+test "a self matte, a circle and a source that isn't there are refused and change nothing" {
+    let bus = ce_bus()?
+    bus.ce_do(ce_cut_layer("a", "b"))?
+    bus.ce_do(ce_cut_clip("v", "one", "m"))?
+    let before = bus.project().to_json_pretty()?
+    for cmd in [ce_cut_layer("a", "a"), ce_cut_layer("b", "a"), ce_cut_layer("a", "gone"), ce_cut_clip("v", "one", "v"), ce_cut_clip("m", "two", "v"), ce_cut_clip("v", "one", "gone")] {
+        assert bus.ce_refuses(cmd.clone())?
+        assert bus.project().to_json_pretty()? == before
+    }
+    // By the other ways in: a layer that comes with a matte, and a clip that moves onto the track that cuts it.
+    let looped = zonda.doc.Layer { track_matte: .Some(zonda.doc.TrackMatte { mode: .Alpha, source_id: "gone" }), ..ce_layer("d") }
+    assert bus.ce_refuses(.AddLayer { composition_id: "still", page_id: "p", layer: looped, index: .None })?
+    assert bus.ce_refuses(.MoveClip { composition_id: "film", track_id: "v", clip_id: "one", target_track_id: .Some("m"), new_timeline_in: ce_ms(5_000) })?
+    assert bus.project().to_json_pretty()? == before
+}
+
+test "the other edits of a layer or a clip leave its blend mode and matte alone" {
+    let bus = ce_bus()?
+    let first = bus.project().to_json_pretty()?
+    bus.ce_do(ce_cut_layer("a", "b"))?
+    bus.ce_do(.TransformLayer { composition_id: "still", page_id: "p", layer_id: "a", transform: zonda.doc.Transform2D { x: 3.0f32, ..CE_PLACE } })?
+    bus.ce_do(.SetLayerVisibility { composition_id: "still", page_id: "p", layer_id: "a", visible: false })?
+    bus.ce_do(.UpdateShapeLayer { composition_id: "still", page_id: "p", layer_id: "a", corner_radius: .Some(1.0f32) })?
+    bus.ce_do(.UpdateLayer { composition_id: "still", page_id: "p", layer_id: "a", name: .Some("Cut") })?
+    bus.ce_do(.ReorderLayer { composition_id: "still", page_id: "p", layer_id: "a", to_index: 2 })?
+    bus.ce_do(.SetLayerLock { composition_id: "still", page_id: "p", layer_id: "a", locked: true })?
+    let a = bus.ce_layers()[2].clone()
+    assert a.id == "a" && a.locked && a.blend_mode == .Screen && a.track_matte is .Some(_)
+
+    bus.ce_do(ce_cut_clip("v", "one", "m"))?
+    bus.ce_do(.TrimClip { composition_id: "film", track_id: "v", clip_id: "one", timeline_in: zonda.time.ZERO, duration: ce_ms(1_600), source_in: zonda.time.ZERO })?
+    bus.ce_do(.SplitClip { composition_id: "film", track_id: "v", clip_id: "one", split_at: ce_ms(800), new_clip_id: "half", new_clip_name: .None })?
+    bus.ce_do(.MoveClip { composition_id: "film", track_id: "v", clip_id: "half", target_track_id: .Some("n"), new_timeline_in: ce_ms(3_000) })?
+    bus.ce_do(.UpdateClip { composition_id: "film", track_id: "v", clip_id: "one", opacity: .Some(0.5f32) })?
+    for clip in [bus.ce_tracks()[0].clips[0].clone(), bus.ce_tracks()[2].clips[0].clone()] {
+        assert clip.blend_mode == .Overlay
+        assert clip.track_matte == .Some(zonda.doc.TrackMatte { mode: .AlphaInverted, source_id: "m" })
+    }
+    assert bus.ce_there_and_back(first)?
+}
+
+test "taking a source away takes the matte off what it cut, and undo brings both back" {
+    let bus = ce_bus()?
+    let first = bus.project().to_json_pretty()?
+    bus.ce_do(ce_cut_layer("a", "b"))?
+    bus.ce_do(ce_cut_layer("c", "b"))?
+    let cut = bus.project().to_json_pretty()?
+    bus.ce_do(.RemoveLayer { composition_id: "still", page_id: "p", layer_id: "b" })?
+    assert bus.ce_layers().len() == 2
+    for l in bus.ce_layers() { assert l.track_matte is .None && l.blend_mode == .Screen }
+    let _ = bus.undo()?
+    assert bus.project().to_json_pretty()? == cut
+    let _ = bus.redo()?
+    bus.ce_do(ce_cut_clip("v", "one", "m"))?
+    bus.ce_do(.RemoveTrack { composition_id: "film", track_id: "m" })?
+    assert bus.ce_tracks().len() == 2 && bus.ce_tracks()[0].clips[0].track_matte is .None && bus.ce_tracks()[0].clips[0].blend_mode == .Overlay
+    assert bus.ce_there_and_back(first)?
+}
