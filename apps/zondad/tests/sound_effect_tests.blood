@@ -91,7 +91,7 @@ test "a sound effect is asked for with the key of the voices, and comes into the
             let .Job { spec: planned, waits: true, .. } = sorted else { assert name == "not planned"; return }
             assert planned.tool.id == SFX_TOOL && !planned.is_own && planned.voice is .None && is_paid(planned)
             let spec = near_sound(planned, p)
-            let (outcome, asked) = run_with_stand_in(spec, "200 OK", "{\"revision\":2,\"diff\":{\"ops\":[]}}", || false)
+            let (outcome, asked) = run_with_stand_in(spec, "200 OK", "{\"revision\":2,\"diff\":{\"ops\":[]}}", || false)?
             let .Succeeded { asset_id, relative_path, made: .Sound(result) } = outcome else { assert name == "failed"; return }
             let sent = std.sys.Fs.read_text(p.asked)?
             let line = sent.trim().split("\n")
@@ -129,15 +129,12 @@ test "an answer that is no sound leaves nothing in the project, and the key is t
         for prompt in ["refused", "text", "empty", "large"] {
             let planned = plan_sound(JobPlace { project_dir: project.clone() }, SoundEffectRequest { prompt: prompt.clone() }, sound_settings(p.config))?
             let .Start(spec) = planned else { assert false; return }
-            let (outcome, _) = run_media_job_alone(near_sound(spec, p))?
+            let (outcome, _) = run_spoken(near_sound(spec, p), false)?
             assert outcome is .Failed { reason } && reason != "" && !reason.contains(SOUND_KEY)
             assert count_files(std.path.join(project, "assets")) == 0
         }
     }
 }
-
-/// Runs a job that must not get as far as a change to its project.
-fn run_media_job_alone(spec: MediaJobSpec) -> (JobOutcome, Option<VoiceOutcome>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks, media_import.MediaImportFfi, mix.MixFfi, zonda.https_client.HttpsFfi } fails { std.sys.IoError } { run_spoken(spec, false)? }
 
 test "what is wrong with a request for a sound effect is told before anything runs" {
     provide { std.sys.Host } {
@@ -152,7 +149,7 @@ test "what is wrong with a request for a sound effect is told before anything ru
         for (params, why) in [
             ("{}", "missing field `prompt`"), ("{\"prompt\":\" \\n\"}", "prompt cannot be empty"), ("{\"prompt\":\"a\\u0000\"}", "NUL"), ("{\"prompt\":7}", "invalid type"),
             ("{\"prompt\":\"${std.text.repeat("é", 1025)}\"}", "MAX_SOUND_EFFECT_PROMPT_BYTES"),
-            ("{\"prompt\":\"x\",\"duration_secs\":0.49}", range), ("{\"prompt\":\"x\",\"duration_secs\":22.01}", range), ("{\"prompt\":\"x\",\"duration_secs\":-1}", range), ("{\"prompt\":\"x\",\"duration_secs\":0}", range),
+            ("{\"prompt\":\"x\",\"duration_secs\":0.49}", range.clone()), ("{\"prompt\":\"x\",\"duration_secs\":22.01}", range.clone()), ("{\"prompt\":\"x\",\"duration_secs\":-1}", range.clone()), ("{\"prompt\":\"x\",\"duration_secs\":0}", range.clone()),
             ("{\"prompt\":\"x\",\"duration_secs\":1e999}", ""), ("{\"prompt\":\"x\",\"duration_secs\":\"3\"}", "invalid type"), ("{\"prompt\":\"x\",\"duration_secs\":NaN}", ""), ("{\"prompt\":\"x\",\"duration_secs\":Infinity}", ""),
             ("{\"prompt\":\"x\",\"output_path\":\"/x\"}", "output_path"), ("{\"prompt\":\"x\",\"voice_id\":\"v\"}", "voice_id"),
         ] {
@@ -172,10 +169,18 @@ test "what is wrong with a request for a sound effect is told before anything ru
         assert sound_refusal(project, "{\"prompt\":\"x\",\"tool_id\":\"zonda.service.elevenlabs.voiceover\"}", settings).contains("does not implement the sound_effect capability")
         assert sound_refusal(project, "{\"prompt\":\"x\",\"tool_id\":\"none\"}", settings).contains("media tool `none` not found")
         assert (try resolve_audio_synth_tool(.Some(SFX_TOOL), config, project, settings.policy)) is .Err(_)
-        assert resolve_audio_synth_tool(.None, config, project, settings.policy) ?? fail Failure { message: "no voice" } is t && t.id == "zonda.service.elevenlabs.voiceover"
+        let voice = resolve_audio_synth_tool(.None, config, project, settings.policy) ?? fail Failure { message: "no voice" }
+        assert voice.id == "zonda.service.elevenlabs.voiceover"
         connect_all(config, ["openai"])?
         assert sound_refusal(project, "{\"prompt\":\"x\"}", settings).contains("connect ElevenLabs")
     }
+}
+
+/// The tools that connected services give to `project`.
+fn brought(dir: str, project: str) -> Vec<str> needs { std.sys.Fs } {
+    let ids = Vec<str>.new()
+    for it in installed_media_tools(dir, project, zonda.tools.HttpEndpointPolicy.strict()) { if is_service_tool(it.tool.id) { ids.push(it.tool.id.clone()) } }
+    ids
 }
 
 test "one key connects voices and sound effects, and both go with it" {
@@ -187,17 +192,16 @@ test "one key connects voices and sound effects, and both go with it" {
         let dir = std.path.join(td.path(), "own")
         let project = job_project(td.path(), "p")?
         let recipes = services_at(p, "200")
-        let brought = || -> Vec<str> needs { std.sys.Fs } { [it.tool.id.clone() for it in installed_media_tools(dir, project, zonda.tools.HttpEndpointPolicy.strict()) if is_service_tool(it.tool.id)] }
-        assert brought().is_empty()
+        assert brought(dir, project).is_empty()
         let on = ask_services(.Post, "/v1/services/connect", connect_body("elevenlabs", SERVICE_KEY), dir, recipes)
         let status = status_of(on.reply, "elevenlabs")?
         assert status.status == "connected" && status.capabilities == ["voiceover", "sfx"] && status.default_for == ["voiceover", "sfx"]
-        assert brought() == ["zonda.service.elevenlabs.voiceover", SFX_TOOL]
+        assert brought(dir, project) == ["zonda.service.elevenlabs.voiceover", SFX_TOOL]
         // The list that agents and the window read has it as what it is.
         let listed = plugins_response_json(discover_plugins_registry(dir, .Some(project.clone()), false)?)
         assert listed.contains(SFX_TOOL) && listed.contains("\"kind\":\"sound_effect\"") && listed.split("\"kind\":\"audio_synth\"").len() == 2
         let _ = ask_services(.Post, "/v1/services/disconnect", "{\"service_id\":\"elevenlabs\",\"remove_secret\":true}", dir, recipes)
-        assert brought().is_empty()
+        assert brought(dir, project).is_empty()
     }
 }
 
