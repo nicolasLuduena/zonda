@@ -1,0 +1,324 @@
+/// The wave of a sound: that it is sharp and in the right place at every zoom, and how it is read and kept.
+namespace zonda_ui.panels.timeline
+
+priv const HEX: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+priv fn ticks(seconds: f64) -> zonda.time.Ticks { zonda.time.Ticks.new((seconds * SEC.to_f64()).round().to_i64()) }
+
+/// A clip of a sound: where it starts on a reel of ten seconds, how long it is, where in the sound it starts, how fast.
+@derive(Copy)
+priv struct Cut { at: f64, long: f64, from: f64, num: i64 = 1, den: i64 = 1 }
+
+/// A reel of ten seconds with that clip of a sound of twenty.
+priv fn stage_of(cut: Cut, look: str = "dark") -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails { zonda.i18n.Error, zonda.doc.DocError, zonda.time.TimeError } {
+    let p = zonda.doc.Project.new("Wave", "2026-12-15T00:00:00Z")?
+    p.media.insert("m", zonda.doc.SmartMedia { id: "m", kind: .Audio, storage: .CopiedAsset, asset_path: "assets/m.wav", sha256: HEX.clone(), size_bytes: 9, width: 0, height: 0, duration: .Some(secs(20)) })
+    p.compositions.insert("c", zonda.doc.Composition { id: "c", name: "Reel", body: .Timed { timeline: zonda.doc.Timeline {
+        width: 128, height: 96, background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255), frame_rate: zonda.time.FrameRate.new(30, 1)?, duration: secs(10), tracks: []
+    } } })
+    p.audio_tracks.insert("c", [zonda.doc.AudioTrack { id: "t", name: "Sound", gain: 1.0f32, muted: false, clips: [zonda.doc.AudioClip {
+        id: "one", name: "One", media_id: "m", timeline_in: ticks(cut.at), duration: ticks(cut.long), source_in: ticks(cut.from), playback_rate: zonda.time.Rational.new(cut.num, cut.den)?, gain: 1.0f32
+    }] }])
+    p.deliverables.insert("d", zonda.doc.Deliverable { id: "d", name: "Reel", composition_id: "c", format: .Mp4, width: 128, height: 96, copy_docs: [] })
+    let json = p.to_json_pretty()?
+    let shell = zonda_ui.Shell.new(zonda_ui.LaunchConfig { locale: .Some("en"), look: .Some(if look == "light" { .Light } else { .Dark }), layout: .Some(.EditorFirst), deliverable: .Some("d") }, true)?
+    let stage: probe.Stage<zonda_ui.Shell, zonda_ui.Msg> = probe.Stage.open(move shell, zonda_ui.WINDOW_W, zonda_ui.WINDOW_H)
+    let mirror = zonda_ui.Mirror { project_dir: "/projects/Wave", revision: 1, can_undo: false, can_redo: false, project: p, project_json: json }
+    stage.app.take_in(.Connected { pid: 1, port: 2, picture: zonda_ui.Picture { recent: [], mirror: .Some(move mirror), ws_live: true, commands_json: "", enabled_commands: [] } })
+    stage.app.errands.clear()
+    stage.app.desk.headless = false
+    stage
+}
+
+/// The sound of these tests: silence, and one loud stretch.
+priv const LOUD_FROM: f64 = 4.0
+priv const LOUD_TO: f64 = 4.05
+
+/// Does the thread's work without a file: as many values as are asked for.
+priv fn answer_waves(jobs: std.sync.Channel<WaveJob>, news: std.sync.Channel<WaveNews>) -> (u64, u64) {
+    let (wholes, pieces_read) = (0u64, 0u64)
+    while jobs.try_recv() is .Ok(job) {
+        match move job {
+            .Open { .. } => {}
+            .Whole { round, media, length, .. } => {
+                wholes += 1
+                let count = values_of(length)
+                let values: Vec<u8> = []
+                for i in 0..count {
+                    let (a, b) = (i.to_f64() / 50.0, (i + 1).to_f64() / 50.0)
+                    values.push(if b > LOUD_FROM + 0.0001 && a < LOUD_TO - 0.0001 { 255u8 } else { 0u8 })
+                }
+                let _ = news.try_send(.Whole { round, of: media.sha256.clone(), from: 0, values, done: true })
+            }
+            .Near { round, pieces, .. } => {
+                for piece in pieces {
+                    pieces_read += 1
+                    let values: Vec<u8> = []
+                    for i in 0..PIECE_VALUES {
+                        let a = piece.at.to_f64() * 4.0 + i.to_f64() / 6000.0
+                        values.push(if a > LOUD_FROM - 0.0001 && a < LOUD_TO - 0.0001 { 255u8 } else { 0u8 })
+                    }
+                    let _ = news.try_send(.Near { round, of: piece.media.sha256.clone(), at: piece.at, values })
+                }
+            }
+        }
+    }
+    (wholes, pieces_read)
+}
+
+/// The bars of the one clip, in device pixels from the window's edge: left, width, height.
+priv fn bars_of(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, scale: f64) -> Vec<(f64, f64, f64)> fails { probe.Refused } {
+    let node = s.get("timeline-clip-media-one")?.rect
+    let out: Vec<(f64, f64, f64)> = []
+    for p in s.scene.slab.v.decl.paints {
+        if p.mark.fill.a == WAVE_INK.a && p.mark.fill.r == WAVE_INK.r && p.mark.fill.g == WAVE_INK.g {
+            out.push(((node[0] + p.mark.at.x.to_f64()) * scale, p.mark.at.w.to_f64() * scale, p.mark.at.h.to_f64() * scale))
+        }
+    }
+    out
+}
+
+test "at every zoom and every scale the bars are whole pixels, and each one is as loud as its own moment" {
+    provide { std.sys.Clock.Live } {
+        let jobs = std.sync.Channel.new<WaveJob>(0)
+        defer { std.sync.Channel.release(move jobs) }
+        let news = std.sync.Channel.new<WaveNews>(0)
+        defer { std.sync.Channel.release(move news) }
+        // As it is, trimmed at its start, moved, faster and slower.
+        for cut in [Cut { at: 0.0, long: 10.0, from: 0.0 }, Cut { at: 2.0, long: 5.0, from: 3.0 }, Cut { at: 1.0, long: 6.0, from: 1.0, num: 2 }, Cut { at: 3.0, long: 6.0, from: 3.5, den: 2 }] {
+            let s = stage_of(cut)?
+            let rate = cut.num.to_f64() / cut.den.to_f64()
+            let loud_from = cut.at + (LOUD_FROM - cut.from) / rate
+            let loud_to = cut.at + (LOUD_TO - cut.from) / rate
+            for span in [10.0f64, 3.0, 0.4] {
+                for scale in [1.0f64, 1.25, 2.0] {
+                    s.app.panels.timeline.show_part(ticks(loud_from - span * 0.4).value, ticks(span).value, secs(10))
+                    let part = s.app.panels.timeline.part(secs(10))
+                    let _ = s.app.panels.timeline.fit_window(zonda_ui.WINDOW_W, scale.to_f32())
+                    for _i in 0u64..3 {
+                        let _ = s.app.panels.timeline.pump_waves(s.app.desk, jobs, news)
+                        let _ = answer_waves(jobs, news)
+                    }
+                    let _ = s.app.panels.timeline.pump_waves(s.app.desk, jobs, news)
+                    assert !s.app.panels.timeline.waves.is_waiting()
+                    s.scene.invalidate()
+                    s.pass(0.02)
+                    let node = s.get("timeline-clip-media-one")?.rect
+                    let bars = bars_of(mut s, scale)?
+                    let next = (scale * 2.0).round() + scale.round()
+                    // As many as there is room for, not a fixed number that is stretched.
+                    assert std.f64.abs(bars.len().to_f64() - node[2] * scale / next) <= 2.0
+                    // The rail in the window, from the place of the ruler.
+                    let rail = s.get("video-playhead-track")?.rect
+                    let per_px = part.span.to_f64() / SEC.to_f64() / (rail[2] * scale)
+                    let loud: u64 = 0
+                    for (left, wide, high) in bars {
+                        assert std.f64.abs(left - left.round()) < 0.02 && std.f64.abs(wide - (scale * 2.0).round()) < 0.02 && std.f64.abs(high / 2.0 - (high / 2.0).round()) < 0.02
+                        let a = part.from.to_f64() / SEC.to_f64() + (left - rail[0] * scale) * per_px
+                        let b = a + next * per_px
+                        // A value of the whole sound is 20 ms wide, one of a piece 0.17 ms.
+                        let slack = 1.1 * per_px + if per_px * next * rate < 0.06 { 0.0002 } else { 0.0201 / rate }
+                        if high > 10.0 * scale {
+                            loud += 1
+                            assert b > loud_from - slack && a < loud_to + slack
+                        } else { assert b < loud_from + slack || a > loud_to - slack }
+                    }
+                    assert loud > 0
+                }
+            }
+        }
+    }
+}
+
+test "a clip that is split, trimmed or moved needs nothing read anew, and moving along changes no bar" {
+    provide { std.sys.Clock.Live } {
+        let jobs = std.sync.Channel.new<WaveJob>(0)
+        defer { std.sync.Channel.release(move jobs) }
+        let news = std.sync.Channel.new<WaveNews>(0)
+        defer { std.sync.Channel.release(move news) }
+        let s = stage_of(Cut { at: 0.0, long: 10.0, from: 0.0 }, "light")?
+        let _ = s.app.panels.timeline.pump_waves(s.app.desk, jobs, news)
+        // The whole sound, and first of all the three pieces of it that are in sight.
+        assert answer_waves(jobs, news) == (1u64, 3u64)
+        let _ = s.app.panels.timeline.pump_waves(s.app.desk, jobs, news)
+        assert !s.app.panels.timeline.waves.is_waiting()
+        let .Some(m) = s.app.desk.mirror else { assert false; return }
+        let tracks = m.project.audio_tracks.lookup("c") ?? []
+        tracks[0].clips[0].duration = secs(4)
+        let second = tracks[0].clips[0].clone()
+        second.id = "two"; second.timeline_in = secs(5); second.source_in = secs(4)
+        tracks[0].clips.push(second)
+        m.project.audio_tracks.insert("c", tracks)
+        m.revision = 2
+        s.app.desk.mirror = .Some(m)
+        let _ = s.app.panels.timeline.pump_waves(s.app.desk, jobs, news)
+        assert answer_waves(jobs, news) == (0u64, 0u64)
+        s.scene.invalidate()
+        s.pass(0.02)
+        assert s.tree().find("timeline-clip-media-two") is .Some(_)
+
+        // The same bars at the same moments, half a screen further.
+        s.app.panels.timeline.show_part(0, 2 * SEC, secs(10))
+        for _i in 0u64..3 { let _ = s.app.panels.timeline.pump_waves(s.app.desk, jobs, news); let _ = answer_waves(jobs, news) }
+        s.scene.invalidate()
+        s.pass(0.02)
+        let before = bars_of(mut s, 1.0)?
+        let rail = s.get("video-playhead-track")?.rect[2]
+        s.app.panels.timeline.show_part((300.0 / rail * 2.0 * SEC.to_f64()).round().to_i64(), 2 * SEC, secs(10))
+        s.scene.invalidate()
+        s.pass(0.02)
+        let after = bars_of(mut s, 1.0)?
+        for (left, _, _) in after {
+            let found = false
+            for (old, _, _) in before { if std.f64.abs(old - 300.0 - left) < 0.02 { found = true } }
+            assert found || left + 300.0 >= before[before.len() - 1].0
+        }
+    }
+}
+
+test "the loudest value of any stretch is found from the coarser levels too" {
+    let s = Sound.new(zonda.doc.SmartMedia { id: "m", kind: .Audio, storage: .CopiedAsset, asset_path: "a", sha256: "", size_bytes: 1, width: 0, height: 0 }, secs(60))
+    let values: Vec<u8> = []
+    let seed: u64 = 12345
+    for _i in 0..values_of(secs(60)) { seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648; values.push(if seed % 41 == 0 { (seed / 41 % 256).to_u8() } else { 0u8 }) }
+    // It comes in parts of odd sizes.
+    s.learn(0, values.view_of()[..1003])
+    s.learn(1003, values.view_of()[1003..])
+    assert s.known == values.len()
+    for a in [0u64, 1, 7, 8, 63, 64, 1000, 2049] {
+        for long in [1u64, 2, 8, 15, 16, 17, 129, 900] {
+            let most: u8 = 0
+            for i in a..a + long { most = std.num.max(most, values[i]) }
+            assert s.loudest(a, a + long) == most
+        }
+    }
+    let all: u8 = 0
+    for v in values { all = std.num.max(all, v) }
+    assert s.loudest(0, values.len()) == all
+}
+
+test "what is kept of a sound stays small, however long it is" {
+    assert values_of(secs(7200)) == 360_000 && values_of(secs(36_000)) == 360_000 && values_of(zonda.time.ZERO) == 1
+    // Of the pieces only the last few.
+    let w = Waves {}
+    w.sounds.push(Sound.new(zonda.doc.SmartMedia { id: "m", kind: .Audio, storage: .CopiedAsset, asset_path: "a", sha256: "x", size_bytes: 1, width: 0, height: 0 }, secs(7200)))
+    for at in 0u64..200 { w.hear(.Near { round: 0, of: "x", at, values: [1u8] }) }
+    assert w.sounds[0].pieces.len() == MOST_PIECES
+    for p in w.sounds[0].pieces { assert p.at >= 200 - MOST_PIECES }
+    // What another project asked for is dropped.
+    w.round = 1
+    w.hear(.Near { round: 0, of: "x", at: 500, values: [1u8] })
+    for p in w.sounds[0].pieces { assert p.at != 500 }
+}
+
+/// Eleven minutes of sound in little room: silence with a click of 100 ms at the start of each minute.
+priv fn write_long_wav(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rate: u32 = 8_000
+    let frames: u32 = rate * 660
+    let wav: Vec<u8> = []
+    push_ascii(mut wav, "RIFF")
+    push_u32_le(mut wav, 36 + frames)
+    push_ascii(mut wav, "WAVEfmt ")
+    push_u32_le(mut wav, 16)
+    push_u16_le(mut wav, 1)
+    push_u16_le(mut wav, 1)
+    push_u32_le(mut wav, rate)
+    push_u32_le(mut wav, rate)
+    push_u16_le(mut wav, 1)
+    push_u16_le(mut wav, 8)
+    push_ascii(mut wav, "data")
+    push_u32_le(mut wav, frames)
+    for i in 0..frames.to_u64() { wav.push(if i % 480_000 < 800 { if i / 4 % 2 == 0 { 240u8 } else { 16u8 } } else { 128u8 }) }
+    std.sys.Fs.write(path, wav)?
+}
+
+test "a sound of over ten minutes is read in parts, kept in one small file, and left when its project closes" {
+    provide { mix.MixFfi, std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda_wave")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "Long")
+        std.sys.Fs.make_dir_all(std.path.join(dir, "assets"))?
+        let file = std.path.join(dir, "assets/long.wav")
+        write_long_wav(file)?
+        let folder = std.path.join(dir, ".zonda/cache/waveforms")
+        std.sys.Fs.make_dir_all(folder)?
+        // What an older version left there, and a file of the new kind that is cut off.
+        let old = std.path.join(folder, "peaks_bbbbbbbbbbbbbbbb_0_1_240.json")
+        std.sys.write_text(old, "{\"old\":1}")?
+        let kept = std.path.join(folder, "wave_bbbbbbbbbbbbbbbb.bin")
+        std.sys.write_text(kept, "$WAVE_FILE $HEX")?
+        let media = zonda.doc.SmartMedia { id: "m", kind: .Audio, storage: .CopiedAsset, asset_path: "assets/long.wav", sha256: HEX.clone(), size_bytes: 9, width: 0, height: 0 }
+        let jobs = std.sync.Channel.new<WaveJob>(0)
+        defer { std.sync.Channel.release(move jobs) }
+        let news = std.sync.Channel.new<WaveNews>(0)
+        defer { std.sync.Channel.release(move news) }
+        let first: Vec<u8> = []
+        scope {
+            let task = fork { wave_work(jobs, news) }
+            defer std.tasks.Task.join_ok(move task)
+            defer stop_wave_jobs(jobs)
+            let _ = jobs.try_send(.Open { round: 1 })
+            let _ = jobs.try_send(.Whole { round: 1, project_dir: dir.clone(), media: media.clone(), length: secs(660) })
+            let (parts, near_after) = (0u64, 0u64)
+            loop {
+                let .Ok(one) = news.recv_timeout(20_000_000_000) else { assert false; return }
+                match move one {
+                    .Whole { from, values, done, .. } => {
+                        assert from == first.len()
+                        parts += 1
+                        for v in values { first.push(v) }
+                        if done { break }
+                        if parts == 1 { let _ = jobs.try_send(.Near { round: 1, project_dir: dir.clone(), pieces: [WavePiece { media: media.clone(), at: 150 }] }) }
+                    }
+                    .Near { at, values, .. } => {
+                        near_after = parts
+                        assert at == 150 && values.len() == PIECE_VALUES && values[100] > 200 && values[1200] < 10
+                    }
+                }
+            }
+            // What is looked at doesn't wait for the rest.
+            assert near_after >= 1 && near_after <= 4
+            assert parts >= 11 && first.len() == values_of(secs(660))
+            for minute in 0u64..11 { assert first[minute * 3000 + 2] > 200 && first[minute * 3000 + 100] < 10 }
+            assert std.sys.Fs.stat(kept)?.len < 33_000 + 200 && std.sys.Fs.read_text(old)? == "{\"old\":1}"
+
+            // Another time the file is enough, also where the sound itself is gone.
+            std.sys.Fs.rename(file, "$file.away")?
+            let _ = jobs.try_send(.Whole { round: 1, project_dir: dir.clone(), media: media.clone(), length: secs(660) })
+            let .Ok(.Whole { values: again, done, .. }) = news.recv_timeout(20_000_000_000) else { assert false; return }
+            assert done && again == first
+            // Another sound with the same beginning of its number doesn't take it for its own.
+            let other = media.clone()
+            other.sha256 = "bbbbbbbbbbbbbbbbcccccccccccccccccccccccccccccccccccccccccccccccc"
+            let _ = jobs.try_send(.Whole { round: 1, project_dir: dir.clone(), media: other, length: secs(660) })
+            let .Ok(.Whole { values: none, done: over, .. }) = news.recv_timeout(20_000_000_000) else { assert false; return }
+            assert over && none.is_empty()
+            std.sys.Fs.rename("$file.away", file)?
+            std.sys.Fs.remove(kept)?
+
+            // The project closes after the first part: at most one more comes.
+            let _ = jobs.try_send(.Whole { round: 1, project_dir: dir.clone(), media: media.clone(), length: secs(660) })
+            let .Ok(_) = news.recv_timeout(20_000_000_000) else { assert false; return }
+            let _ = jobs.try_send(.Open { round: 2 })
+            let more: u64 = 0
+            while news.recv_timeout(1_500_000_000) is .Ok(_) { more += 1 }
+            assert more <= 1
+        }
+    }
+}
+
+/// The layout has its own width, which only some of what is done to a window tells it.
+test "a window tells the wave how wide it is and how fine its pixels are" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+    } {
+        let s = stage_of(Cut { at: 0.0, long: 10.0, from: 0.0 })?
+        let sh = ui.Window.open(1200.0, 800.0, "Wave", .Dark, .Headless { scale: .Retina2x })
+        assert sh.is_open()
+        defer sh.close()
+        assert s.app.tend_player(mut sh, ui.Size { w: 1200.0, h: 800.0 }, 0).redraw
+        assert s.app.panels.timeline.waves.scale == 2.0 && s.app.panels.timeline.waves.window_w == 1200.0
+        assert !s.app.panels.timeline.fit_window(1200.0, 2.0) && s.app.panels.timeline.fit_window(1200.0, 1.25) && !s.app.panels.timeline.fit_window(1200.0, 0.0)
+    }
+}

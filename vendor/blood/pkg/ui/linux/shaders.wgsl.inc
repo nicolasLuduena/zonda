@@ -822,13 +822,25 @@ fn external_clip(m: ImageInst, pt: vec2<f32>) -> f32 {
     return clip_coverage(clips[cslot], pt, 0.5 / max(u.scale, 1.0));
 }
 
-// A texture the app rendered itself: premultiplied, and still sRGB-encoded after sampling.
+// One texel of a texture the app rendered itself, which is premultiplied and sRGB-encoded, as light.
+fn app_texel(at: vec2<i32>) -> vec4<f32> {
+    let edge = vec2<i32>(textureDimensions(image_tex)) - 1;
+    let c = textureLoad(image_tex, clamp(at, vec2<i32>(0), edge), 0);
+    let rgb = clamp(c.rgb / max(c.a, 1e-4), vec3<f32>(0.0), vec3<f32>(1.0));
+    return vec4<f32>(srgb_decode(rgb) * c.a, c.a);
+}
+
+// Smoothed as the sampler smooths an image: decoded first and mixed then. The other way round, edges and
+// letters would change when the same picture comes once as a texture and once as an image.
 @fragment
 fn app_fs(in: ImageVOut) -> @location(0) vec4<f32> {
     let m = images[in.iid];
-    let c = textureSampleLevel(image_tex, image_samp, in.uv, 0.0);
-    let rgb = clamp(c.rgb / max(c.a, 1e-4), vec3<f32>(0.0), vec3<f32>(1.0));
-    return vec4<f32>(srgb_decode(rgb) * c.a, c.a) * f16x4(m.tint) * external_clip(m, in.pt);
+    let p = in.uv * vec2<f32>(textureDimensions(image_tex)) - 0.5;
+    let at = vec2<i32>(floor(p));
+    let f = fract(p);
+    let above = mix(app_texel(at), app_texel(at + vec2<i32>(1, 0)), f.x);
+    let below = mix(app_texel(at + vec2<i32>(0, 1)), app_texel(at + vec2<i32>(1, 1)), f.x);
+    return mix(above, below, f.y) * f16x4(m.tint) * external_clip(m, in.pt);
 }
 
 // A planar YUV 4:2:0 external slot, BT.709 limited range. The result is display-referred like an

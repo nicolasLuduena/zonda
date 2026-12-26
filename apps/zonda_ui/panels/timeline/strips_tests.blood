@@ -307,17 +307,6 @@ test "strips: filmstrip_tiles_crop_the_frame_instead_of_stretching_it" {
     }
 }
 
-test "strips: render_waveform_rgba_produces_expected_dimensions_and_non_empty_bars" {
-    let peaks: Vec<f32> = [0.2f32, 0.8f32, 0.5f32, 1.0f32]
-    let rgba = render_waveform_rgba(peaks.view_of(), 64u32, 20u32, [16u8, 185u8, 129u8], [100u8, 100u8, 110u8])
-    assert rgba.len() == 64u64 * 20u64 * 4u64
-    let non_zero_alpha = 0u64
-    for i in 0..(64u64 * 20u64) {
-        if rgba[i * 4u64 + 3u64] > 0u8 { non_zero_alpha += 1u64 }
-    }
-    assert non_zero_alpha > 64u64
-}
-
 // --- Acceptance filmstrip orientation test ---
 
 test "strips: filmstrip_tiles_show_clips_in_display_orientation" {
@@ -609,24 +598,25 @@ test "strips: background_cache_worker_reuses_content_keys_across_edits_and_uses_
             defer std.tasks.Task.join_ok(move task)
             defer std.sync.Channel.close(jobs)
 
-            assert sync_missing_jobs(mut worker, jobs, results, mut resident_keys, canonical, project) == 3u64
-            assert cache_worker_stats(worker).completed_jobs == 3u64
+            // The video and the overlay. The sound has its own thread: see `wave_tests.blood`.
+            assert sync_missing_jobs(mut worker, jobs, results, mut resident_keys, canonical, project) == 2u64
+            assert cache_worker_stats(worker).completed_jobs == 2u64
             assert cache_worker_stats(worker).failed_jobs == 0u64
 
             // Unrelated edit reuses every resident content key with zero work.
             project.title = "Campaign Studio v2"
             assert sync_missing_jobs(mut worker, jobs, results, mut resident_keys, canonical, project) == 0u64
-            assert cache_worker_stats(worker).completed_jobs == 3u64
+            assert cache_worker_stats(worker).completed_jobs == 2u64
 
             // Trimming overlay clip (still image) is range-independent.
             set_clip_duration(mut project, 1u64, 0u64, zonda.time.Ticks.from_millis(500i64)?)
             assert sync_missing_jobs(mut worker, jobs, results, mut resident_keys, canonical, project) == 0u64
-            assert cache_worker_stats(worker).completed_jobs == 3u64
+            assert cache_worker_stats(worker).completed_jobs == 2u64
 
             // Trimming only the video clip submits exactly one new job.
             set_clip_duration(mut project, 0u64, 0u64, zonda.time.Ticks.from_millis(600i64)?)
             assert sync_missing_jobs(mut worker, jobs, results, mut resident_keys, canonical, project) == 1u64
-            assert cache_worker_stats(worker).completed_jobs == 4u64
+            assert cache_worker_stats(worker).completed_jobs == 3u64
             worker.stop()
         }
     }
@@ -982,6 +972,19 @@ test "strips: benchmark 1-hour project scroll refresh under 8 ms" {
             )
             s.app.panels.timeline.strip_images.insert(owned_key, image_id)
         }
+        // And the whole sound is known, loud and soft by turns, so that every bar is drawn.
+        s.app.desk.headless = false
+        let wave_jobs = std.sync.Channel.new<WaveJob>(0)
+        defer std.sync.Channel.release(move wave_jobs)
+        let wave_news = std.sync.Channel.new<WaveNews>(0)
+        defer std.sync.Channel.release(move wave_news)
+        let _ = s.app.panels.timeline.pump_waves(s.app.desk, wave_jobs, wave_news)
+        let heard: Vec<u8> = []
+        for i in 0u64..180_000 { heard.push((i / 37 * 91 % 256).to_u8()) }
+        let of = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let _ = wave_news.try_send(.Whole { round: 1, of: of.clone(), from: 0, values: move heard, done: true })
+        let _ = s.app.panels.timeline.pump_waves(s.app.desk, wave_jobs, wave_news)
+        assert !s.app.panels.timeline.waves.is_waiting()
         s.scene.invalidate()
 
         assert s.tree().find("timeline-tracks-container") is .Some(_)
@@ -1008,6 +1011,7 @@ test "strips: benchmark 1-hour project scroll refresh under 8 ms" {
             s.scene.input(mut s.app, ui.Input.Wheel { x: px, y: py, dy: 20.0 })
             let _ = s.scene.step(s.app, mut fake, ui.OutlineText {})
             let _ = s.app.panels.timeline.pump_strip_cache(mut win, s.app.desk, jobs, results)
+            let _ = s.app.panels.timeline.pump_waves(s.app.desk, wave_jobs, wave_news)
             let dt = std.sys.Clock.now() - t0
             total_ns += dt
             if dt > max_ns { max_ns = dt }
@@ -1045,7 +1049,7 @@ test "strips: Shell.pump builds cached strips, uploads GPU images, and renders m
             stage.app.panels.timeline.release_strip_images(mut sh)
             sh.close()
         }
-        let orders = std.sync.Channel.new<zonda_ui.Request>(16)
+        let orders = std.sync.Channel.new<zonda_ui.Request>(0)
         defer std.sync.Channel.release(move orders)
         let news = std.sync.Channel.new<zonda_ui.News>(16)
         defer std.sync.Channel.release(move news)
@@ -1080,36 +1084,29 @@ test "strips: Shell.pump builds cached strips, uploads GPU images, and renders m
             assert changed
             while orders.try_recv() is .Ok(_) {}
             let deadline = std.sys.Clock.now().saturating_add(5_000_000_000u64)
-            while stage.app.panels.timeline.strip_images.len() < 3u64 && std.sys.Clock.now() < deadline {
+            while stage.app.panels.timeline.strip_images.len() < 2u64 && std.sys.Clock.now() < deadline {
                 std.sys.Clock.sleep(std.time.millis(2))
                 let _ = stage.app.pump_with_timeline_cache(orders, news, jobs, results, mut sh)
                 while orders.try_recv() is .Ok(_) {}
             }
-            assert stage.app.panels.timeline.strip_pixels.len() == 3u64
-            assert stage.app.panels.timeline.strip_images.len() == 3u64
+            assert stage.app.panels.timeline.strip_pixels.len() == 2u64
+            assert stage.app.panels.timeline.strip_images.len() == 2u64
 
             let thumbs = std.path.join(canonical, ".zonda/cache/thumbnails")
-            let waveforms = std.path.join(canonical, ".zonda/cache/waveforms")
             let thumb_files: u64 = 0u64
             for name in std.sys.Fs.list(thumbs)? {
                 if name.name.ends_with(".png") { thumb_files += 1u64 }
             }
-            let wave_files: u64 = 0u64
-            for name in std.sys.Fs.list(waveforms)? {
-                if name.name.ends_with(".json") { wave_files += 1u64 }
-            }
             assert thumb_files == 2u64
-            assert wave_files == 1u64
 
             stage.scene.invalidate()
             stage.pass(0.02)
             let tree = stage.tree()
-            for key in ["timeline-clip-media-clip-v1", "timeline-clip-media-clip-ov1", "timeline-clip-media-clip-a1"] {
+            for key in ["timeline-clip-media-clip-v1", "timeline-clip-media-clip-ov1"] {
                 assert tree.find(key) is .Some(_)
             }
             // Pictures are seen as they are: the name on them has a ground of its own.
             assert std.f64.abs(stage.get("timeline-clip-media-clip-v1")?.opacity - 1.0f64) < 0.01f64
-            assert std.f64.abs(stage.get("timeline-clip-media-clip-a1")?.opacity - 1.0f64) < 0.01f64
             stage.app.panels.timeline.stop_strip_cache_worker()
         }
     }
@@ -1216,38 +1213,5 @@ test "strips: a sound that is read in parts looks the same as one that is read a
             if calls > 20 { break }
         }
         assert calls == 7 && parts == 7
-    }
-}
-
-test "strips: a long sound stops when its project is closed, and writes nothing into it" {
-    provide { frames.FramesFfi, mix.MixFfi, std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live, std.tasks.PoolTasks } {
-        let tmp = std.r#test.TempDir.with_prefix("zonda_strip_close")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        std.sys.Fs.make_dir_all(std.path.join(tmp.path(), "assets"))?
-        let dir = zonda.doc.canonicalize_existing(tmp.path())?
-        save_sound("$dir/assets/hour.wav", 3600, 0, 60)?
-        let length = zonda.time.Ticks.from_seconds(3600)?
-        let sha = "a".repeat(64)
-        let media = zonda.doc.SmartMedia { id: "m", kind: .Audio, storage: .CopiedAsset, asset_path: "assets/hour.wav", sha256: sha.clone(), size_bytes: 28_800_044, width: 0, height: 0, duration: .Some(length) }
-        let jobs = std.sync.Channel.new<TimelineCacheJob>(0)
-        defer std.sync.Channel.release(move jobs)
-        let results = std.sync.Channel.new<TimelineCacheResult>(0)
-        defer std.sync.Channel.release(move results)
-        let failed: Vec<bool> = []
-        scope {
-            let task = fork { cache_worker_work(jobs, results) }
-            for at in [0i64, 1000] {
-                let key = TimelineCacheContentKey { project_dir: dir.clone(), media_id: "m", media_sha256: sha.clone(), kind: .AudioWaveform, source_in: zonda.time.Ticks.new(at), source_duration: length }
-                let _ = jobs.try_send(TimelineCacheJob { key, media: media.clone() })
-            }
-            std.sys.Clock.sleep(std.time.millis(60))
-            let _ = jobs.try_send(opened_job(""))
-            for _ in 0u64..2 { if results.recv_timeout(60_000_000_000) is .Ok(one) { failed.push(one.failed) } }
-            stop_strip_jobs(jobs)
-            std.tasks.Task.join_ok(move task)
-        }
-        assert failed == [true, true]
-        let kept = std.sys.Fs.list("$dir/.zonda/cache/waveforms") ?? []
-        assert kept.is_empty()
     }
 }
