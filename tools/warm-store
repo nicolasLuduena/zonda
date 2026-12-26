@@ -2,7 +2,8 @@
 # warm-store WORKSPACE   (called by tools/blood before the first build in a new checkout)
 # Gives WORKSPACE, one of our three workspace folders, the build store `.blood` of another checkout of this
 # repository, so that its first build compiles only what differs instead of everything. It never fails and
-# changes no other checkout: without a store that can be taken over, Blood starts from nothing as before.
+# changes no other checkout: without a store that can be taken over, Blood starts from nothing as before. Any
+# doubt about a store is a reason to leave it. Only an interrupt ends it with another status than 0.
 #
 # The copy shares its blocks with the original (btrfs, XFS), which takes a second and no room. Where the file
 # system can't do that, nothing is copied: a store has several GB.
@@ -25,34 +26,61 @@ is_used() {
     done < <(find /proc -maxdepth 2 -name exe -lname '*/blood' 2>/dev/null)
     return 1
 }
-# Another version of Blood can't use the store.
-version_of() { grep -o -m1 'blood-[0-9][0-9.]*' "$1/tools/blood" 2>/dev/null; }
+# Whether nobody else can put something in the place of folder $1: it and all above it are folders, not links,
+# of ours or root's, and others can't write to them (in one like /tmp they can't touch what is ours).
+is_ours() {
+    local path=$1 dirs=() bad
+    while [[ -n $path ]]; do dirs=("$path" "${dirs[@]}"); path=${path%/*}; done
+    bad=$(find / "${dirs[@]}" -maxdepth 0 \( ! -type d -o ! -uid 0 ! -uid "$UID" -o -perm /022 ! -perm -1000 \) 2>&1) \
+        && [[ -z $bad ]]
+}
+# The lines that say which Blood a checkout uses. Another one can't use the store.
+pin_of() {
+    [[ -f $1/tools/blood && -f $1/tools/fetch-toolchain ]] || return
+    grep -hE '^(T|VERSION|SHA)=' "$1/tools/blood" "$1/tools/fetch-toolchain" 2>/dev/null
+}
+PIN=$(pin_of "$B")
+[[ $PIN == T=*VERSION=*SHA=* ]] || exit 0
 
 # The one whose commit differs in the fewest files is the most use.
-best= fewest=
+best='' fewest=''
 while IFS= read -r -d '' line; do
-    [[ $line == "worktree "* ]] || continue
-    other=${line#worktree }
-    [[ $other != "$B" && -d $other$REL/.blood && ! -L $other$REL/.blood && -O $other$REL/.blood ]] || continue
-    [[ $(version_of "$other") == "$(version_of "$B")" ]] || continue
+    case $line in
+        "worktree "*) other=$(readlink -f "${line#worktree }") || other=''; continue ;;
+        "HEAD "*) head=${line#HEAD } ;;
+        *) continue ;;
+    esac
+    [[ -n $other && $other != "$B" && -d $other$REL/.blood ]] || continue
+    is_ours "$other$REL/.blood" || continue
+    is_ours "$other/tools" || continue
+    [[ $(pin_of "$other") == "$PIN" ]] || continue
     is_used "$other" && continue
-    n=$(git -C "$B" diff-tree -r --name-only HEAD "$(git -C "$other" rev-parse HEAD 2>/dev/null)" 2>/dev/null | wc -l) || continue
+    n=$(git -C "$B" diff-tree -r --name-only HEAD "$head" 2>/dev/null | wc -l) || continue
     [[ -z $fewest || $n -lt $fewest ]] || continue
     best=$other fewest=$n
 done < <(git -C "$B" worktree list --porcelain -z 2>/dev/null)
 [[ -n $best ]] || exit 0
 
+# Tests leave folders that can't be written to.
+wipe() { chmod -R u+rwX "$@" 2>/dev/null; rm -rf "$@" 2>/dev/null; }
+tmp=''
+trap 'trap "" INT TERM HUP; [[ -z $tmp ]] || wipe "$tmp"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 tmp=$(mktemp -d "$GIT_DIR_/warm-store.XXXXXX" 2>/dev/null) || exit 0
-trap 'rm -rf "$tmp"' EXIT
-trap 'exit 0' INT TERM HUP
-: >"$tmp/began"
+# A second early, because the clock of the file system ticks coarsely.
+began=$((EPOCHSECONDS - 1))
 cp -a --reflink=always "$best$REL/.blood" "$tmp/store" 2>/dev/null || exit 0
-# Something wrote to it meanwhile, so the copy may not fit together.
-[[ -z $(find "$best$REL/.blood" -newer "$tmp/began" -print -quit 2>/dev/null) ]] || exit 0
+# Something wrote to it meanwhile, so the copy may not fit together; or something in it isn't a plain file or
+# folder of ours. The time of the last change (-newerct), unlike that of the content, can't be set back.
+bad=$(find "$best$REL/.blood" \( -newerct "@$began" -o ! -type f ! -type d -o ! -uid "$UID" -o -perm /022 \) \
+    -print -quit 2>&1) && [[ -z $bad ]] || exit 0
 is_used "$best" && exit 0
 # What tests said over there doesn't count here.
-rm -rf "$tmp"/store/store-*/{test-runs,k2-runs,k2-verdicts}
-# Fails if another command made one here meanwhile, and then that one stays.
-mv -T "$tmp/store" "$W/.blood" 2>/dev/null \
+wipe "$tmp"/store/store-*/{test-runs,k2-runs,k2-verdicts} || exit 0
+# Only a real rename, which is done whole or not at all, and never in the place of a `.blood` that another
+# command made meanwhile, not even an empty one. A `mv` without these options (coreutils before 9.5) refuses.
+mv --no-copy --update=none-fail -T "$tmp/store" "$W/.blood" 2>/dev/null \
     && echo "blood: took over the build store of $best ($fewest files differ)" >&2
 exit 0
