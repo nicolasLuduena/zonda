@@ -115,7 +115,7 @@ A program that runs without a window looks for agents only with `--check-agents`
 | `brand` | left, Brand (`slot-brand`): the project's colors, fonts, logo and voice, which are its variables |
 | `presets` | right, Edit, while nothing is picked |
 | `inspector` | right, Edit |
-| `chat` | right, Chat: `view_header` (name, list of conversations, New), `view`, `view_composer` at the foot, `view_banner` below the tabs; `waits_for_answer` marks the tab |
+| `chat` | right, Chat: `view_header` (name, list of conversations, New), `view`, `view_composer` at the foot, `view_banner` below the tabs; `waits_for_answer` marks the tab. Text gets into the message box only through `set_draft`, or `write_draft`, which adds it as one step of undo. A question of the AI takes no press in its first half second (`mind_question`), and every answer shows all its words |
 | `connect` | `view_block`, between the conversation and the message box; `view_menu`, behind the AI's button (`btn-composer-ai`); `view_start`, the whole window while no project is open |
 | `skills` | over the message box (`skills-popover`), from the button `btn-composer-skills` |
 | `copy_docs` | right, Caption; `view_drafts` when no project is open |
