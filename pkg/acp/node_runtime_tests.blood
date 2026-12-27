@@ -1,0 +1,434 @@
+namespace zonda.acp
+
+priv const NODE_TEST_TIMEOUT_NS: u64 = 15_000_000_000
+
+priv fn build_fake_node_tar_gz(version: str, node_body: str, npm_body: str) -> Vec<u8> {
+    let top = "node-v${version}-linux-x64"
+    build_test_tar_gz([
+        tar_dir_entry("${top}/"),
+        tar_dir_entry("${top}/bin/"),
+        tar_dir_entry("${top}/lib/node_modules/npm/bin/"),
+        tar_file_entry("${top}/bin/node", 0o755u32, node_body),
+        tar_file_entry("${top}/lib/node_modules/npm/bin/npm-cli.js", 0o755u32, npm_body),
+        tar_symlink_entry("${top}/bin/npm", "../lib/node_modules/npm/bin/npm-cli.js"),
+    ])
+}
+
+priv fn build_fake_node_zip(version: str, node_body: str, npm_body: str) -> Vec<u8> {
+    let top = "node-v${version}-linux-x64"
+    build_test_zip([
+        TestZipEntry {
+            name: "${top}/bin/node",
+            data: std.bytes.of_str(node_body),
+            deflate: true,
+            unix_mode: 0o100755u32,
+        },
+        TestZipEntry {
+            name: "${top}/bin/npm",
+            data: std.bytes.of_str(npm_body),
+            deflate: true,
+            unix_mode: 0o100755u32,
+        },
+    ])
+}
+
+test "node runtime pinned v26.15.1 specs cover all 7 targets with valid 64-char sha256 digests" {
+    let specs = all_pinned_node_runtime_specs()
+    assert specs.len() == 7u64
+
+    let expected_targets = [
+        ("darwin-arm64", "https://nodejs.org/dist/v26.15.1/node-v26.15.1-darwin-arm64.tar.gz", "61736b6519adcc3142aba5a7cffe0763cd750f96b58a27ea4c95f109d9fe6515", false),
+        ("darwin-x64", "https://nodejs.org/dist/v26.15.1/node-v26.15.1-darwin-x64.tar.gz", "e03baed9ebdf74d98987bff133984d3546458ace517fe6669c6e995ff0c61a32", false),
+        ("linux-arm64", "https://nodejs.org/dist/v26.15.1/node-v26.15.1-linux-arm64.tar.gz", "445cbe20f8dd106dabd470c81bcb0f7758684dac81dc2b68dffcb8af6de927b5", false),
+        ("linux-x64", "https://nodejs.org/dist/v26.15.1/node-v26.15.1-linux-x64.tar.gz", "1866b4e5a0116e006cdffd40c32980429760613406df18fa5e8900efd0a662cd", false),
+        ("linux-x64-musl", "https://nodejs.org/dist/v26.15.1/node-v26.15.1-linux-x64-musl.tar.gz", "c73d3bc92ade871b5d7a1f325deb7ea411503b3b7094b71833f7562a5b7bf0dd", false),
+        ("win-arm64", "https://nodejs.org/dist/v26.15.1/node-v26.15.1-win-arm64.zip", "41319cc1ed09ff2ec785fcc23343867d03e9479c5ebed3546a7fa50fb220729a", true),
+        ("win-x64", "https://nodejs.org/dist/v26.15.1/node-v26.15.1-win-x64.zip", "d2547f11d5f9b9d227c73ae32ce7c47ea9acfdf1fe77421268909c5e0c37de1e", true),
+    ]
+    for item in expected_targets {
+        let .Some(spec) = node_runtime_spec_for_target(item.0) else {
+            assert false
+            continue
+        }
+        assert spec.version == PINNED_NODE_VERSION
+        assert spec.url == item.1
+        assert spec.sha256 == item.2
+        assert spec.sha256.len() == 64u64
+        assert spec.is_zip == item.3
+    }
+    assert node_runtime_spec_for_target("freebsd-x64") is .None
+    assert node_runtime_target_for("linux", "x86_64", false) == .Some("linux-x64")
+    assert node_runtime_target_for("linux", "x86_64", true) == .Some("linux-x64-musl")
+    assert node_runtime_target_for("linux", "aarch64", false) == .Some("linux-arm64")
+    assert node_runtime_target_for("macos", "aarch64", false) == .Some("darwin-arm64")
+    assert node_runtime_target_for("macos", "x86_64", false) == .Some("darwin-x64")
+    assert node_runtime_target_for("windows", "x86_64", false) == .Some("win-x64")
+    assert node_runtime_target_for("windows", "aarch64", false) == .Some("win-arm64")
+    assert node_runtime_target_for("wasm", "x86_64", false) is .None
+}
+
+test "node runtime prepend_path_env handles Unix and Windows separators without duplicating first entry" {
+    assert prepend_path_env_with_sep(.None, "/opt/node/bin", ":") == "/opt/node/bin"
+    assert prepend_path_env_with_sep(.Some(""), "/opt/node/bin", ":") == "/opt/node/bin"
+    assert prepend_path_env_with_sep(.Some("/usr/bin:/bin"), "/opt/node/bin", ":") == "/opt/node/bin:/usr/bin:/bin"
+    assert prepend_path_env_with_sep(.Some("/opt/node/bin:/usr/bin"), "/opt/node/bin", ":") == "/opt/node/bin:/usr/bin"
+    assert prepend_path_env_with_sep(.Some("/opt/node/bin"), "/opt/node/bin", ":") == "/opt/node/bin"
+    assert prepend_path_env_with_sep(.Some("/usr/bin:/opt/node/bin"), "/opt/node/bin", ":") == "/opt/node/bin:/usr/bin:/opt/node/bin"
+
+    // Windows semicolon separator.
+    assert prepend_path_env_with_sep(.Some("C:\\Windows\\System32"), "C:\\zonda\\node", ";") == "C:\\zonda\\node;C:\\Windows\\System32"
+    assert prepend_path_env_with_sep(.Some("C:\\zonda\\node;C:\\Windows"), "C:\\zonda\\node", ";") == "C:\\zonda\\node;C:\\Windows"
+
+    let host_joined = prepend_path_env(.Some("/usr/bin"), "/zonda/bin")
+    assert host_joined.starts_with("/zonda/bin")
+    assert prepend_path_env(.Some(host_joined.clone()), "/zonda/bin") == host_joined
+
+    // Case-insensitive override matching prevents duplicate Path + PATH on Windows.
+    let overrides: Map<str, str> = Map.new()
+    overrides.insert("PATH", "C:\\zonda\\node;C:\\Windows")
+    assert env_key_is_overridden("PATH", overrides, false)
+    assert !env_key_is_overridden("Path", overrides, false)
+    assert env_key_is_overridden("Path", overrides, true)
+    assert env_key_is_overridden("path", overrides, true)
+    assert !env_key_is_overridden("PATHEXT", overrides, true)
+}
+
+test "node runtime ensure_managed_node_with_spec downloads, verifies, smoke checks, promotes atomically, and reuses" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("node_rt_ok_")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let agents = std.path.join(root, "agents")
+
+        // Seed a stale version and an abandoned staging folder to verify cleanup on promotion.
+        let base_dir = std.path.join(std.path.join(agents, "runtime"), "node")
+        std.sys.Fs.make_dir_all(std.path.join(base_dir, "20.0.0/bin"))?
+        std.sys.Fs.make_dir_all(std.path.join(base_dir, ".staging-node-old-99"))?
+
+        // Fake node prints version on --version and executes script $1 otherwise (matching real
+        // `node <npm-cli.js> ...` invocation). Fake npm checks `node` is reachable on PATH!
+        let archive = build_fake_node_tar_gz(
+            PINNED_NODE_VERSION,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then printf 'v26.15.1\\n'; exit 0; fi\nscript=\"$1\"; shift; exec \"$$script\" \"$@\"\n",
+            "#!/bin/sh\nnode --version >/dev/null || exit 9\nprintf '11.0.0\\n'\n",
+        )
+        let spec = NodeRuntimeSpec {
+            version: PINNED_NODE_VERSION,
+            target: "linux-x64",
+            url: "https://nodejs.org/dist/v26.15.1/node-v26.15.1-linux-x64.tar.gz",
+            sha256: sha256_hex(archive.view_of()),
+            is_zip: false,
+        }
+
+        // Run with an empty PATH so the smoke check MUST rely on prepended staging bin_dir.
+        let empty_env = std.sys.EnvMap.from([("PATH", "")])?
+        provide { std.sys.Env.Fixed(move empty_env) } {
+            let fetch_calls = 0u64
+            let rt = ensure_managed_node_with_spec(
+                agents,
+                .None,
+                spec,
+                NODE_TEST_TIMEOUT_NS,
+                |_url, _max, _timeout| -> Result<Vec<u8>, AgentInstallError> {
+                    fetch_calls += 1u64
+                    .Ok(archive.clone())
+                },
+            )?
+            assert fetch_calls == 1u64
+            assert rt.version == PINNED_NODE_VERSION
+            assert rt.root == std.path.join(base_dir, PINNED_NODE_VERSION)
+            assert rt.bin_dir == std.path.join(rt.root, "bin")
+            assert std.sys.Fs.exists(rt.node_bin)?
+            assert std.sys.Fs.exists(rt.npm_bin)?
+
+            // Stale folders and staging directories must be cleaned up.
+            for entry in std.sys.Fs.list(base_dir)? {
+                assert entry.name == PINNED_NODE_VERSION
+            }
+
+            // Second call reuses promoted runtime without fetching.
+            let rt2 = ensure_managed_node_with_spec(
+                agents,
+                .None,
+                spec,
+                NODE_TEST_TIMEOUT_NS,
+                |_url, _max, _timeout| -> Result<Vec<u8>, AgentInstallError> {
+                    fetch_calls += 1u64
+                    .Err(AgentInstallError.DownloadFailed { url: "unexpected", detail: "should not fetch" })
+                },
+            )?
+            assert fetch_calls == 1u64
+            assert rt2 == rt
+            assert find_existing_managed_node(agents, .None) == .Some(rt)
+        }
+    }
+}
+
+test "node runtime ensure_managed_node_with_spec works with zip archives" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("node_rt_zip_")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let agents = std.path.join(root, "agents")
+
+        let archive = build_fake_node_zip(
+            PINNED_NODE_VERSION,
+            "#!/bin/sh\nprintf 'v26.15.1\\n'\n",
+            "#!/bin/sh\nprintf '11.0.0\\n'\n",
+        )
+        let spec = NodeRuntimeSpec {
+            version: PINNED_NODE_VERSION,
+            target: "linux-x64",
+            url: "https://example.invalid/node.zip",
+            sha256: sha256_hex(archive.view_of()),
+            is_zip: true,
+        }
+        let empty_env = std.sys.EnvMap.from([("PATH", "")])?
+        provide { std.sys.Env.Fixed(move empty_env) } {
+            let rt = ensure_managed_node_with_spec(
+                agents,
+                .None,
+                spec,
+                NODE_TEST_TIMEOUT_NS,
+                |_url, _max, _timeout| -> Result<Vec<u8>, AgentInstallError> { .Ok(archive.clone()) },
+            )?
+            assert rt.version == PINNED_NODE_VERSION
+            assert std.sys.Fs.exists(rt.node_bin)?
+            assert std.sys.Fs.exists(rt.npm_bin)?
+        }
+    }
+}
+
+test "node runtime rejects sha256 mismatch and rolls back failed smoke checks" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("node_rt_fail_")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let agents = std.path.join(root, "agents")
+
+        let good_archive = build_fake_node_tar_gz(
+            PINNED_NODE_VERSION,
+            "#!/bin/sh\nprintf 'v26.15.1\\n'\n",
+            "#!/bin/sh\nprintf '11.0.0\\n'\n",
+        )
+        let bad_sha_spec = NodeRuntimeSpec {
+            version: PINNED_NODE_VERSION,
+            target: "linux-x64",
+            url: "https://example.invalid/node.tar.gz",
+            sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+            is_zip: false,
+        }
+        let empty_env = std.sys.EnvMap.from([("PATH", "")])?
+        provide { std.sys.Env.Fixed(empty_env.clone()) } {
+            let err = try ensure_managed_node_with_spec(
+                agents,
+                .None,
+                bad_sha_spec,
+                NODE_TEST_TIMEOUT_NS,
+                |_url, _max, _timeout| -> Result<Vec<u8>, AgentInstallError> { .Ok(good_archive.clone()) },
+            )
+            assert err is .Err(.ArchiveFailed { .. })
+            assert find_existing_managed_node(agents, .None) is .None
+        }
+
+        // Smoke failure (npm --version exits 1) rolls back staging and leaves nothing promoted.
+        let broken_archive = build_fake_node_tar_gz(
+            PINNED_NODE_VERSION,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then printf 'v26.15.1\\n'; exit 0; fi\nscript=\"$1\"; shift; exec \"$$script\" \"$@\"\n",
+            "#!/bin/sh\nprintf 'broken npm\\n' >&2\nexit 1\n",
+        )
+        let broken_spec = NodeRuntimeSpec {
+            version: PINNED_NODE_VERSION,
+            target: "linux-x64",
+            url: "https://example.invalid/node-broken.tar.gz",
+            sha256: sha256_hex(broken_archive.view_of()),
+            is_zip: false,
+        }
+        provide { std.sys.Env.Fixed(move empty_env) } {
+            let err = try ensure_managed_node_with_spec(
+                agents,
+                .None,
+                broken_spec,
+                NODE_TEST_TIMEOUT_NS,
+                |_url, _max, _timeout| -> Result<Vec<u8>, AgentInstallError> { .Ok(broken_archive.clone()) },
+            )
+            assert err is .Err(.RuntimeFailed { .. })
+            assert find_existing_managed_node(agents, .None) is .None
+            let base_dir = std.path.join(std.path.join(agents, "runtime"), "node")
+            if std.sys.Fs.exists(base_dir)? {
+                assert std.sys.Fs.list(base_dir)?.is_empty()
+            }
+        }
+    }
+}
+
+test "node runtime lock serializes concurrent installs and times out cleanly when held" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("node_rt_lock_")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let agents = std.path.join(root, "agents")
+        std.sys.Fs.make_dir_all(agents)?
+
+        let lock_path = std.path.join(agents, ".runtime-lock-node")
+        let held_fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path), .ReadWriteCreateNoFollow, 0o600)?
+        defer std.sys.Fs.close_quiet(move held_fd)
+        std.sys.Fs.lock(held_fd, .ExclusiveNonBlocking)?
+
+        let spec = NodeRuntimeSpec {
+            version: PINNED_NODE_VERSION,
+            target: "linux-x64",
+            url: "https://example.invalid/node.tar.gz",
+            sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+            is_zip: false,
+        }
+        let empty_env = std.sys.EnvMap.from([("PATH", "")])?
+        provide { std.sys.Env.Fixed(move empty_env) } {
+            let res = try ensure_managed_node_with_spec(
+                agents,
+                .None,
+                spec,
+                150_000_000u64,
+                |_url, _max, _timeout| -> Result<Vec<u8>, AgentInstallError> {
+                    .Err(AgentInstallError.DownloadFailed { url: "never", detail: "should block on lock" })
+                },
+            )
+            assert res is .Err(.TimedOut { .. })
+        }
+    }
+}
+
+test "node runtime resolution honors ZONDA_NODE_BIN override and sibling runtime precedence" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("node_rt_prec_")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let agents = std.path.join(root, "agents")
+        let sibling_dir = std.path.join(root, "daemon_dir")
+        let sibling_node = std.path.join(sibling_dir, "runtime/node/bin/node")
+        let sibling_npm = std.path.join(sibling_dir, "runtime/node/bin/npm")
+        write_exec(sibling_node, "#!/bin/sh\nprintf 'v26.15.1\\n'\n")?
+        write_exec(sibling_npm, "#!/bin/sh\nprintf '11.0.0\\n'\n")?
+
+        let env_clean = std.sys.EnvMap.from([("PATH", "")])?
+        provide { std.sys.Env.Fixed(env_clean.clone()) } {
+            // Sibling runtime found without any managed install or download.
+            let .Some(sib) = find_existing_managed_node(agents, .Some(sibling_dir.clone())) else {
+                assert false
+                return ()
+            }
+            assert sib.node_bin == sibling_node
+            assert sib.npm_bin == sibling_npm
+            assert sib.bin_dir == std.path.join(sibling_dir, "runtime/node/bin")
+
+            // ensure_managed_node_with_spec uses sibling runtime and never calls fetch.
+            let dummy_spec = NodeRuntimeSpec {
+                version: PINNED_NODE_VERSION,
+                target: "linux-x64",
+                url: "https://example.invalid/unused.tar.gz",
+                sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+                is_zip: false,
+            }
+            let rt = ensure_managed_node_with_spec(
+                agents,
+                .Some(sibling_dir.clone()),
+                dummy_spec,
+                NODE_TEST_TIMEOUT_NS,
+                |_url, _max, _timeout| -> Result<Vec<u8>, AgentInstallError> {
+                    .Err(AgentInstallError.DownloadFailed { url: "never", detail: "sibling must win" })
+                },
+            )?
+            assert rt == sib
+        }
+
+        // ZONDA_NODE_BIN env override takes precedence over sibling runtime.
+        let override_dir = std.path.join(root, "custom_node/bin")
+        let override_node = std.path.join(override_dir, "node")
+        let override_npm = std.path.join(override_dir, "npm")
+        write_exec(override_node, "#!/bin/sh\nprintf 'v26.15.1\\n'\n")?
+        write_exec(override_npm, "#!/bin/sh\nprintf '11.0.0\\n'\n")?
+
+        let env_override = std.sys.EnvMap.from([(ZONDA_NODE_BIN_ENV, override_node.clone())])?
+        provide { std.sys.Env.Fixed(move env_override) } {
+            let .Some(ov) = find_existing_managed_node(agents, .Some(sibling_dir.clone())) else {
+                assert false
+                return ()
+            }
+            assert ov.node_bin == override_node
+            assert ov.npm_bin == override_npm
+            assert ov.bin_dir == override_dir
+            assert ov.root == std.path.join(root, "custom_node")
+        }
+
+        // Relative or traversal ZONDA_NODE_BIN is ignored safely and falls back to sibling.
+        let env_bad = std.sys.EnvMap.from([(ZONDA_NODE_BIN_ENV, "../relative/node")])?
+        provide { std.sys.Env.Fixed(move env_bad) } {
+            let .Some(fallback) = find_existing_managed_node(agents, .Some(sibling_dir)) else {
+                assert false
+                return ()
+            }
+            assert fallback.node_bin == sibling_node
+        }
+    }
+}
+
+test "node runtime Windows layout requires npm-cli.js and npm_command avoids .cmd shims" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("node_rt_win_")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        // Windows root with node.exe + npm.cmd ONLY (no npm-cli.js) must be rejected so we never
+        // attempt to spawn .cmd under Blood 0.0.23 WhichMode.BinaryOnly.
+        let win_root = std.path.join(root, "win-node")
+        let win_node = std.path.join(win_root, "node.exe")
+        let win_npm_cmd = std.path.join(win_root, "npm.cmd")
+        write_exec(win_node, "#!/bin/sh\nexit 0\n")?
+        write_exec(win_npm_cmd, "@echo off\n")?
+        assert inspect_node_runtime_root(win_root, PINNED_NODE_VERSION, true) is .None
+        assert resolve_node_bin_override_for(win_node, true) is .None
+
+        // Adding contained node_modules/npm/bin/npm-cli.js (even non-executable 0o644) succeeds
+        // and npm_command invokes [node.exe, npm-cli.js, ...args] directly without .cmd.
+        let win_cli = std.path.join(win_root, "node_modules/npm/bin/npm-cli.js")
+        std.sys.Fs.make_dir_all(std.path.join(win_root, "node_modules/npm/bin"))?
+        std.sys.Fs.write(win_cli, std.bytes.of_str("// npm cli\n"))?
+        let .Some(rt) = inspect_node_runtime_root(win_root, PINNED_NODE_VERSION, true) else {
+            assert false
+            return ()
+        }
+        assert rt.npm_cli_js == .Some(win_cli.clone())
+        let (prog, args) = rt.npm_command(["install", "pkg"])
+        assert prog == win_node
+        assert args == [win_cli.clone(), "install", "pkg"]
+
+        let .Some(ov_win) = resolve_node_bin_override_for(win_node, true) else {
+            assert false
+            return ()
+        }
+        assert ov_win.npm_cli_js == .Some(win_cli)
+        let (ov_prog, ov_args) = ov_win.npm_command(["--version"])
+        assert ov_prog == win_node
+        assert ov_args.len() == 2u64 && ov_args[1] == "--version"
+
+        // Unix ZONDA_NODE_BIN pointing to standalone node without npm or npm-cli.js is rejected.
+        let lonely_node = std.path.join(root, "lonely/bin/node")
+        write_exec(lonely_node, "#!/bin/sh\nexit 0\n")?
+        assert resolve_node_bin_override_for(lonely_node, false) is .None
+
+        // Adding ../lib/node_modules/npm/bin/npm-cli.js makes the Unix override valid and invokes
+        // via [node, npm-cli.js, ...].
+        let unix_cli = std.path.join(root, "lonely/lib/node_modules/npm/bin/npm-cli.js")
+        std.sys.Fs.make_dir_all(std.path.join(root, "lonely/lib/node_modules/npm/bin"))?
+        std.sys.Fs.write(unix_cli, std.bytes.of_str("// npm cli\n"))?
+        let .Some(ov_unix) = resolve_node_bin_override_for(lonely_node, false) else {
+            assert false
+            return ()
+        }
+        assert ov_unix.npm_cli_js == .Some(unix_cli.clone())
+        let (uprog, uargs) = ov_unix.npm_command(["view", "pkg"])
+        assert uprog == lonely_node
+        assert uargs == [unix_cli, "view", "pkg"]
+    }
+}

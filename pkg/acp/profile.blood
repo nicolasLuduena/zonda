@@ -123,10 +123,11 @@ pub fn AgentProfile.for_kind_in(
     AgentProfile.for_kind_with_preference(kind, agents_dir, .Auto)?
 }
 
-/// Probes a bare program's `--version` output on `PATH`. `.None` when missing, failing, or
-/// not reporting a parseable version.
+/// Probes a bare program's `--version` output on `PATH` and allowlisted user-bin directories.
+/// `.None` when missing, failing, or not reporting a parseable version.
 priv fn probe_path_program_version(program: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let .Some(path) = find_program_on_path(program) else { return .None }
+    let path_var = std.sys.Env.var("PATH") ?? ""
+    let .Some(path) = find_program_with_extra_dirs(program, path_var, standard_user_bin_dirs()) else { return .None }
     let cmd = std.sys.command(path)
     cmd.args = ["--version"]
     cmd.timeout_ns = 2_000_000_000u64
@@ -148,6 +149,16 @@ priv fn probe_path_program_version(program: str) -> Option<str> needs { std.sys.
     parse_version_output(stderr)
 }
 
+priv fn sibling_dir_from_self_path() -> Option<str> needs { std.sys.Process } {
+    match (try std.sys.Process.self_path()) {
+        .Ok(exe) => match (try std.path.parent(exe)) {
+            .Ok(parent) if !parent.is_empty() => .Some(parent),
+            _ => .None,
+        },
+        .Err(_) => .None,
+    }
+}
+
 /// Returns the default OS argv profile for a supported ACP agent harness. Under `.Auto`, the
 /// managed release under `agents_dir` wins only while it is at least as new as the `PATH` binary
 /// (or the `PATH` binary's version cannot be determined); `.PreferSystem` / `.PreferManaged`
@@ -155,6 +166,23 @@ priv fn probe_path_program_version(program: str) -> Option<str> needs { std.sys.
 pub fn AgentProfile.for_kind_with_preference(
     kind: AgentProfileKind,
     agents_dir: Option<str>,
+    preference: AgentBinaryPreference,
+) -> AgentProfile needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { AcpError } {
+    AgentProfile.for_kind_with_preference_and_sibling(
+        kind,
+        agents_dir,
+        sibling_dir_from_self_path(),
+        preference,
+    )?
+}
+
+/// As [`AgentProfile.for_kind_with_preference`], accepting an explicit `sibling_dir` used to locate
+/// a bundled Node.js runtime (`<sibling_dir>/runtime/node`) before falling back to the current
+/// executable's directory.
+pub fn AgentProfile.for_kind_with_preference_and_sibling(
+    kind: AgentProfileKind,
+    agents_dir: Option<str>,
+    sibling_dir: Option<str>,
     preference: AgentBinaryPreference,
 ) -> AgentProfile needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { AcpError } {
     if kind is .Mock {
@@ -175,6 +203,50 @@ pub fn AgentProfile.for_kind_with_preference(
         .Some(dir) => managed_agent_installed_version(dir, kind),
         .None => .None,
     }
+    let managed_launch: Option<(str, Vec<str>, Map<str, str>)> = .None
+    if agents_dir is .Some(dir) && managed_program is .Some(prog) && managed_agent_package(kind) is .Some(package) {
+        let meta = read_managed_metadata(dir, kind)
+        let is_native_binary = meta.installed_version == managed_version && meta.bin_rel_path.is_some()
+        if is_native_binary {
+            let launch_args = match meta.args {
+                .Some(persisted_args) => persisted_args.clone(),
+                .None => package.args.clone(),
+            }
+            managed_launch = .Some((prog.clone(), move launch_args, Map.new()))
+        } else {
+            let env: Map<str, str> = Map.new()
+            let eff_sibling: Option<str> = match sibling_dir {
+                .Some(s) if !s.is_empty() => .Some(s.clone()),
+                _ => sibling_dir_from_self_path(),
+            }
+            let managed_node = find_existing_managed_node(dir, eff_sibling)
+            if managed_node is .Some(rt) {
+                env.insert("PATH", prepend_path_env(std.sys.Env.var("PATH"), rt.bin_dir))
+            }
+            if managed_version is .Some(ver) {
+                let install_root = std.path.join(managed_kind_dir(dir, kind), ver)
+                let launch_node: Option<ManagedNodeRuntime> = match managed_node {
+                    .Some(rt) => .Some(rt.clone()),
+                    .None => fallback_windows_system_node(),
+                }
+                if resolve_managed_launch_for(
+                    install_root,
+                    kind,
+                    package,
+                    launch_node,
+                    std.os.target() is .Windows,
+                ) is .Some((lp, la)) {
+                    managed_launch = .Some((lp, move la, move env))
+                } else {
+                    // Managed adapter is not launchable on this host (e.g. Windows JS adapter
+                    // with no node.exe runtime); do not prefer it over a working PATH binary.
+                    managed_program = .None
+                }
+            } else {
+                managed_launch = .Some((prog.clone(), package.args.clone(), move env))
+            }
+        }
+    }
     let candidates = profile_launch_candidates(kind)
     if candidates.len() == 0 {
         fail AcpError.InvalidProfile {
@@ -182,9 +254,11 @@ pub fn AgentProfile.for_kind_with_preference(
             reason: "no launch command is known for this agent",
         }
     }
+    let path_var = std.sys.Env.var("PATH") ?? ""
+    let extra_dirs = standard_user_bin_dirs()
     let path_index: Option<u64> = .None
     for i in 0..candidates.len() {
-        if find_program_on_path(candidates[i].program).is_some() {
+        if find_program_with_extra_dirs(candidates[i].program, path_var, extra_dirs).is_some() {
             path_index = .Some(i)
             break
         }
@@ -218,15 +292,8 @@ pub fn AgentProfile.for_kind_with_preference(
         },
     }
     if prefer_managed {
-        let program = match managed_program {
-            .Some(p) => p,
-            .None => fail AcpError.InvalidProfile {
-                field: "kind",
-                reason: "no launch command is known for this agent",
-            },
-        }
-        let package = match managed_agent_package(kind) {
-            .Some(package) => package,
+        let (launch_program, launch_args, env) = match move managed_launch {
+            .Some(triple) => move triple,
             .None => fail AcpError.InvalidProfile {
                 field: "kind",
                 reason: "no launch command is known for this agent",
@@ -234,9 +301,9 @@ pub fn AgentProfile.for_kind_with_preference(
         }
         return AgentProfile {
             kind,
-            program,
-            args: package.args.clone(),
-            env: Map.new(),
+            program: launch_program,
+            args: move launch_args,
+            env,
             limits: AcpLimits.default(),
         }
     }
@@ -275,13 +342,36 @@ priv fn profile_launch_candidates(kind: AgentProfileKind) -> Vec<ProfileLaunchCa
     }
 }
 
+priv fn lookup_env_path_with_case(env: Map<str, str>, case_insensitive: bool) -> Option<str> {
+    if env.lookup("PATH") is .Some(v) {
+        return .Some(v)
+    }
+    if !case_insensitive {
+        return .None
+    }
+    for k in profile_sorted_map_keys(env) {
+        if profile_ascii_lower(k) == "path" {
+            if env.lookup(k) is .Some(v) {
+                return .Some(v)
+            }
+        }
+    }
+    .None
+}
+
+priv fn lookup_env_path(env: Map<str, str>) -> Option<str> {
+    lookup_env_path_with_case(env, std.os.target() is .Windows)
+}
+
 /// Resolves `program` to the executable that would be launched: a path is checked as given, a bare
-/// name is looked up on `PATH`. `.None` means the agent is not installed.
+/// name is looked up on `PATH` and allowlisted per-user bin directories. `.None` means the agent
+/// is not installed.
 pub fn AgentProfile.locate_program(p: AgentProfile) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     if profile_path_component_count(p.program) > 1 || std.path.is_abs_in(std.path.host_flavor(), p.program) {
         return if profile_is_regular_file(p.program) { .Some(p.program.clone()) } else { .None }
     }
-    find_program_on_path(p.program)
+    let path_var = lookup_env_path(p.env) ?? std.sys.Env.var("PATH") ?? ""
+    find_program_with_extra_dirs(p.program, path_var, standard_user_bin_dirs())
 }
 
 /// Validates program path, OS argv entries, environment variables, and resource limits.
@@ -351,28 +441,55 @@ pub fn AgentProfile.validate(p: AgentProfile) fails { AcpError } {
     }
 }
 
-/// Looks up a bare program name on an explicit `PATH`-formatted search string.
-/// Prefers executable regular files (matching POSIX `execvp`), falling back to the first
-/// regular file so callers still get `PermissionDenied` rather than `NotFound` when only a
-/// non-executable entry matches.
-/// Entries that are not absolute are skipped, unlike there: they mean a place in the working folder,
-/// which may be a downloaded project that brings a program of this name.
-pub fn find_program_in_path_list(name: str, path_var: str) -> Option<str> needs { std.sys.Fs } {
-    if name.is_empty() || path_var.is_empty() { return .None }
-    let dirs = std.path.split_paths(path_var)
+/// Fixed allowlist of standard per-user bin directories checked after `PATH` when discovering
+/// already-installed CLI agents (ADR-0007 Slice 3). Never includes cwd or project directories.
+pub fn standard_user_bin_dirs() -> Vec<str> needs { std.sys.Env } {
+    let dirs: Vec<str> = []
+    let flavor = std.path.host_flavor()
+    if std.os.target() is .Windows {
+        if std.sys.Env.var("USERPROFILE") is .Some(home) && !home.is_empty() && std.path.is_abs_in(flavor, home) {
+            dirs.push(std.path.join(std.path.join(home, ".local"), "bin"))
+        }
+        if std.sys.Env.var("APPDATA") is .Some(appdata) && !appdata.is_empty() && std.path.is_abs_in(flavor, appdata) {
+            dirs.push(std.path.join(appdata, "npm"))
+        }
+        return dirs
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() && std.path.is_abs_in(flavor, home) {
+        dirs.push(std.path.join(std.path.join(home, ".local"), "bin"))
+        dirs.push(std.path.join(std.path.join(home, ".bun"), "bin"))
+    }
+    dirs.push("/opt/homebrew/bin")
+    dirs.push("/usr/local/bin")
+    dirs
+}
+
+/// Looks up a bare program name across `path_var` followed by `extra_dirs`.
+/// Only absolute directory entries are searched (relative/empty entries are skipped).
+/// Prefers executable regular files, falling back to the first regular file.
+pub fn find_program_with_extra_dirs(name: str, path_var: str, extra_dirs: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    if name.is_empty() { return .None }
+    let dirs: Vec<str> = if path_var.is_empty() { [] } else { std.path.split_paths(path_var) }
+    for extra in extra_dirs {
+        if !extra.is_empty() {
+            dirs.push(extra.clone())
+        }
+    }
+    if dirs.is_empty() { return .None }
     let first_regular: Option<str> = .None
     let names: Vec<str> = if std.os.target() is .Windows {
         let lower = profile_ascii_lower(name)
         if lower.ends_with(".exe") || lower.ends_with(".cmd") || lower.ends_with(".bat") || lower.ends_with(".com") {
             [name.clone()]
         } else {
-            [name.clone(), "${name}.exe", "${name}.cmd", "${name}.bat"]
+            ["${name}.exe", "${name}.cmd", "${name}.bat", name.clone()]
         }
     } else {
         [name.clone()]
     }
+    let flavor = std.path.host_flavor()
     for dir in dirs {
-        if !std.path.is_abs_in(std.path.host_flavor(), dir) { continue }
+        if !std.path.is_abs_in(flavor, dir) { continue }
         for cand_name in names {
             let candidate = std.path.join(dir, cand_name)
             if profile_is_executable_file(candidate) {
@@ -386,6 +503,17 @@ pub fn find_program_in_path_list(name: str, path_var: str) -> Option<str> needs 
     first_regular
 }
 
+/// Looks up a bare program name on an explicit `PATH`-formatted search string.
+/// Prefers executable regular files (matching POSIX `execvp`), falling back to the first
+/// regular file so callers still get `PermissionDenied` rather than `NotFound` when only a
+/// non-executable entry matches.
+/// Entries that are not absolute are skipped, unlike there: they mean a place in the working folder,
+/// which may be a downloaded project that brings a program of this name.
+pub fn find_program_in_path_list(name: str, path_var: str) -> Option<str> needs { std.sys.Fs } {
+    if name.is_empty() || path_var.is_empty() { return .None }
+    find_program_with_extra_dirs(name, path_var, [])
+}
+
 /// Looks up a bare program name on `PATH`: see [[find_program_in_path_list]].
 pub fn find_program_on_path(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     if name.is_empty() { return .None }
@@ -393,15 +521,16 @@ pub fn find_program_on_path(name: str) -> Option<str> needs { std.sys.Env, std.s
     find_program_in_path_list(name, path_var)
 }
 
-/// The file to start for `profile`: a path as it is, a bare name from the absolute entries of `PATH`.
+/// The file to start for `profile`: a path as it is, a bare name from the absolute entries of `PATH`
+/// and allowlisted per-user bin directories.
 /// A bare name is never left to `posix_spawnp`: it searches the daemon's own `PATH` even when
 /// `profile.env` has another one, and takes a relative entry for a place in the working folder, where a
 /// downloaded project may bring a program of this name.
 fn resolve_spawn_program(profile: AgentProfile) -> str needs { std.sys.Env, std.sys.Fs } fails { AcpError } {
     let name = profile.program
     if name.contains("/") || (std.path.host_flavor() is .Windows && name.contains("\\")) { return name.clone() }
-    let path = profile.env.lookup("PATH") ?? std.sys.Env.var("PATH") ?? ""
-    match find_program_in_path_list(name, path) {
+    let path = lookup_env_path(profile.env) ?? std.sys.Env.var("PATH") ?? ""
+    match find_program_with_extra_dirs(name, path, standard_user_bin_dirs()) {
         .Some(found) => found,
         .None => fail io_error_to_acp(name, std.sys.io(.NotFound, name)),
     }

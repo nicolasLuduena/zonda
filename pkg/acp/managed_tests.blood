@@ -428,3 +428,439 @@ test "zero timeout returns TimedOut immediately without spawning npm" {
         assert managed_agent_program(agents, .Codex) is .None
     }
 }
+
+test "managed agent install, upgrade, and launch succeed with empty PATH via managed Node runtime" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("managed_rt_e2e_")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let agents = std.path.join(root, "agents")
+        let cwd = std.path.join(root, "project")
+        let ver_file = std.path.join(root, "registry-ver")
+        std.sys.Fs.make_dir_all(cwd)?
+        std.sys.Fs.write(ver_file, std.bytes.of_str("2.18.0"))?
+
+        // Fake node executable: answers --version and executes $1 (e.g. npm-cli.js) otherwise.
+        let fake_node_body = "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then printf 'v26.15.1\\n'; exit 0; fi\nscript=\"$1\"; shift; exec \"$$script\" \"$@\"\n"
+        // Fake npm executable: MUST invoke `node --version` via PATH (proving managed bin_dir is
+        // prepended to PATH) and installs a JS-style adapter that ALSO invokes `node --version`
+        // via PATH before speaking ACP JSON-RPC!
+        let fake_npm_body = r###"#!/bin/sh
+node --version >/dev/null 2>&1 || { echo "node missing from PATH" >&2; exit 42; }
+if [ "$1" = "--version" ]; then printf '11.0.0\n'; exit 0; fi
+IFS= read -r VER < '@VER_FILE@'
+case "$1" in
+  view|info|show)
+    printf '"%s"\n' "$VER"
+    exit 0
+    ;;
+  install)
+    /bin/mkdir -p node_modules/.bin
+    BIN="codex-acp"
+    case "$2" in
+      @google/gemini-cli*) BIN="gemini" ;;
+    esac
+    /bin/cat > "node_modules/.bin/$BIN" <<EOF
+#!/bin/sh
+node --version >/dev/null 2>&1 || { echo "adapter missing node on PATH" >&2; exit 43; }
+while IFS= read -r line; do
+  id=\${line#*\"id\":}
+  id=\${id%%[,\}]*}
+  case "\$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentInfo":{"name":"managed-js","version":"%s"},"agentCapabilities":{"promptCapabilities":{"image":true,"audio":false,"embeddedContext":true}}}}\n' "\$id" "$VER" ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-rt","configOptions":[]}}\n' "\$id" ;;
+  esac
+done
+EOF
+    /bin/chmod +x "node_modules/.bin/$BIN"
+    exit 0
+    ;;
+esac
+exit 1
+"###.replace("@VER_FILE@", ver_file)
+
+        let archive = build_fake_node_tar_gz(PINNED_NODE_VERSION, fake_node_body, fake_npm_body)
+        let spec = NodeRuntimeSpec {
+            version: PINNED_NODE_VERSION,
+            target: "linux-x64",
+            url: "https://example.invalid/node-v26.15.1.tar.gz",
+            sha256: sha256_hex(archive.view_of()),
+            is_zip: false,
+        }
+
+        // Completely empty PATH (zero system node or npm available).
+        let empty_env = std.sys.EnvMap.from([("PATH", "")])?
+        provide { std.sys.Env.Fixed(move empty_env) } {
+            let fetch_count = 0u64
+            let program = install_managed_agent_with_node_spec(
+                agents,
+                .Codex,
+                .None,
+                .None,
+                .Some(spec),
+                MANAGED_TEST_TIMEOUT_NS,
+                |_url, _max, _timeout| -> Result<Vec<u8>, AgentInstallError> {
+                    fetch_count += 1u64
+                    .Ok(archive.clone())
+                },
+            )?
+            assert fetch_count == 1u64
+            assert std.sys.Fs.exists(program)?
+            assert managed_agent_installed_version(agents, .Codex) == .Some("2.18.0")
+
+            // Profile selected for the managed agent injects managed node's bin_dir into PATH
+            // so launching the JS adapter succeeds even with empty parent PATH!
+            let profile = AgentProfile.for_kind_in(.Codex, .Some(agents.clone()))?
+            assert profile.program == program
+            let .Some(rt) = find_existing_managed_node(agents, .None) else {
+                assert false
+                return ()
+            }
+            assert profile.env.lookup("PATH") == .Some(rt.bin_dir.clone())
+
+            let session = AcpSession.spawn(profile, cwd, [])?
+            assert session.initialize_result().agent_version == .Some("2.18.0")
+            session.close()
+
+            // Installing a second agent via install_managed_agent_with_runtime reuses the
+            // already-bootstrapped managed Node runtime without fetching again.
+            let gemini_prog = install_managed_agent_with_runtime(
+                agents,
+                .GeminiCli,
+                .None,
+                .None,
+                MANAGED_TEST_TIMEOUT_NS,
+                |_url, _max, _timeout| -> Result<Vec<u8>, AgentInstallError> {
+                    .Err(AgentInstallError.DownloadFailed { url: "unexpected", detail: "should reuse node" })
+                },
+            )?
+            assert std.sys.Fs.exists(gemini_prog)?
+
+            // Upgrade via upgrade_managed_agent_with_runtime also works with empty PATH.
+            std.sys.Fs.write(ver_file, std.bytes.of_str("2.19.0"))?
+            let outcome = upgrade_managed_agent_with_runtime(
+                agents,
+                .Codex,
+                .None,
+                .None,
+                MANAGED_TEST_TIMEOUT_NS,
+                |_url, _max, _timeout| -> Result<Vec<u8>, AgentInstallError> {
+                    .Err(AgentInstallError.DownloadFailed { url: "unexpected", detail: "should reuse node" })
+                },
+            )
+            assert outcome is .Upgraded { previous_version: "2.18.0", version: "2.19.0", .. }
+        }
+    }
+}
+
+test "install_managed_binary_archive handles happy path, sha256 mismatch, and bad smoke rollback" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("managed_bin_arc_")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let agents = std.path.join(root, "agents")
+        let cwd = std.path.join(root, "proj")
+        std.sys.Fs.make_dir_all(cwd)?
+
+        let good_bin = r###"#!/bin/sh
+[ "$1" = "acp" ] || exit 2
+while IFS= read -r line; do
+  id=${line#*\"id\":}
+  id=${id%%[,\}]*}
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentInfo":{"name":"opencode-native","version":"2.6.7"},"agentCapabilities":{"promptCapabilities":{"image":true,"audio":false,"embeddedContext":true}}}}\n' "$id" ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-bin","configOptions":[]}}\n' "$id" ;;
+  esac
+done
+"###
+        let good_tgz = build_test_tar_gz([
+            tar_dir_entry("opencode-linux-x64/"),
+            tar_file_entry("opencode-linux-x64/opencode", 0o755u32, good_bin),
+        ])
+
+        // 1. SHA-256 mismatch fails closed before extracting or promoting.
+        let bad_sha = ManagedBinaryArtifact {
+            version: "2.6.7",
+            archive_url: "https://example.invalid/opencode.tar.gz",
+            sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+            cmd: "opencode",
+            args: ["acp"],
+            is_zip: false,
+            strip_components: 1u64,
+        }
+        let sha_err = install_refused(try install_managed_binary_archive(
+            agents,
+            .OpenCode,
+            bad_sha,
+            MANAGED_TEST_TIMEOUT_NS,
+            |_u, _m, _t| -> Result<Vec<u8>, AgentInstallError> { .Ok(good_tgz.clone()) },
+        ))
+        assert sha_err.kind() == "ArchiveFailed"
+        assert managed_agent_program(agents, .OpenCode) is .None
+
+        // 2. Bad smoke check rolls back staging and leaves nothing installed.
+        let broken_tgz = build_test_tar_gz([
+            tar_file_entry("opencode-linux-x64/opencode", 0o755u32, "#!/bin/sh\necho broken >&2\nexit 1\n"),
+        ])
+        let broken_art = ManagedBinaryArtifact {
+            version: "2.6.7",
+            archive_url: "https://example.invalid/opencode-broken.tar.gz",
+            sha256: sha256_hex(broken_tgz.view_of()),
+            cmd: "opencode",
+            args: ["acp"],
+            is_zip: false,
+            strip_components: 1u64,
+        }
+        let smoke_err = install_refused(try install_managed_binary_archive(
+            agents,
+            .OpenCode,
+            broken_art,
+            MANAGED_TEST_TIMEOUT_NS,
+            |_u, _m, _t| -> Result<Vec<u8>, AgentInstallError> { .Ok(broken_tgz.clone()) },
+        ))
+        assert smoke_err.kind() == "SmokeFailed"
+        assert managed_agent_program(agents, .OpenCode) is .None
+        for name in list_names(std.path.join(agents, "opencode"))? {
+            assert !name.starts_with(".staging")
+        }
+
+        // 3. Unsafe traversal cmd is rejected before fetching.
+        let evil_cmd = ManagedBinaryArtifact {
+            version: "2.6.7",
+            archive_url: "https://example.invalid/opencode.tar.gz",
+            sha256: sha256_hex(good_tgz.view_of()),
+            cmd: "../escape",
+            args: ["acp"],
+            is_zip: false,
+            strip_components: 1u64,
+        }
+        let cmd_err = install_refused(try install_managed_binary_archive(
+            agents,
+            .OpenCode,
+            evil_cmd,
+            MANAGED_TEST_TIMEOUT_NS,
+            |_u, _m, _t| -> Result<Vec<u8>, AgentInstallError> {
+                .Err(AgentInstallError.DownloadFailed { url: "never", detail: "should reject before fetch" })
+            },
+        ))
+        assert cmd_err.kind() == "ArchiveFailed"
+
+        // 4. Happy path promotes binary, updates metadata, resolves via AgentProfile, and launches!
+        let good_art = ManagedBinaryArtifact {
+            version: "2.6.7",
+            archive_url: "https://example.invalid/opencode.tar.gz",
+            sha256: sha256_hex(good_tgz.view_of()),
+            cmd: "opencode",
+            args: ["acp"],
+            is_zip: false,
+            strip_components: 1u64,
+        }
+        let installed = install_managed_binary_archive(
+            agents,
+            .OpenCode,
+            good_art,
+            MANAGED_TEST_TIMEOUT_NS,
+            |_u, _m, _t| -> Result<Vec<u8>, AgentInstallError> { .Ok(good_tgz.clone()) },
+        )?
+        assert std.sys.Fs.exists(installed)?
+        assert managed_agent_installed_version(agents, .OpenCode) == .Some("2.6.7")
+        assert managed_agent_program(agents, .OpenCode) == .Some(installed.clone())
+
+        let empty_env = std.sys.EnvMap.from([("PATH", "")])?
+        provide { std.sys.Env.Fixed(move empty_env) } {
+            let profile = AgentProfile.for_kind_in(.OpenCode, .Some(agents))?
+            assert profile.program == installed
+            assert profile.args == ["acp"]
+            let session = AcpSession.spawn(profile, cwd, [])?
+            assert session.initialize_result().agent_version == .Some("2.6.7")
+            session.close()
+        }
+    }
+}
+
+test "managed JS entrypoint resolution launches via node.exe on Windows without .cmd and rejects escapes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("managed_js_entry_")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let install_root = std.path.join(root, "install")
+        let win_node = std.path.join(root, "node/node.exe")
+        let win_cli = std.path.join(root, "node/node_modules/npm/bin/npm-cli.js")
+        write_exec(win_node, "#!/bin/sh\nexit 0\n")?
+        std.sys.Fs.make_dir_all(std.path.join(root, "node/node_modules/npm/bin"))?
+        std.sys.Fs.write(win_cli, std.bytes.of_str("// npm\n"))?
+        let rt = ManagedNodeRuntime {
+            root: std.path.join(root, "node"),
+            bin_dir: std.path.join(root, "node"),
+            node_bin: win_node.clone(),
+            npm_bin: std.path.join(root, "node/npm.cmd"),
+            npm_cli_js: .Some(win_cli),
+            version: PINNED_NODE_VERSION,
+        }
+
+        // 1. Object "bin" field (GeminiCli with ["--acp"]).
+        let .Some(gemini_pkg) = managed_agent_package(.GeminiCli) else { assert false; return () }
+        let gem_dir = std.path.join(install_root, "node_modules/@google/gemini-cli")
+        let gem_entry = std.path.join(gem_dir, "dist/index.js")
+        std.sys.Fs.make_dir_all(std.path.join(gem_dir, "dist"))?
+        std.sys.Fs.write(gem_entry, std.bytes.of_str("console.log('hi');\n"))?
+        std.sys.Fs.write(
+            std.path.join(gem_dir, "package.json"),
+            std.bytes.of_str("{\"name\":\"@google/gemini-cli\",\"bin\":{\"gemini\":\"./dist/index.js\"}}"),
+        )?
+        assert resolve_js_bin_entrypoint(install_root, gemini_pkg) == .Some(gem_entry.clone())
+        assert resolve_bin_path_for(install_root, .GeminiCli, gemini_pkg, "windows", "x86_64", false, false) == .Some(gem_entry.clone())
+        let .Some((prog, args)) = resolve_managed_launch_for(install_root, .GeminiCli, gemini_pkg, .Some(rt.clone()), true) else {
+            assert false
+            return ()
+        }
+        assert prog == win_node
+        assert args == [gem_entry, "--acp"]
+        assert resolve_managed_launch_for(install_root, .GeminiCli, gemini_pkg, .None, true).is_none()
+
+        // 2. String "bin" field (Codex with []).
+        let .Some(codex_pkg) = managed_agent_package(.Codex) else { assert false; return () }
+        let codex_dir = std.path.join(install_root, "node_modules/@agentclientprotocol/codex-acp")
+        let codex_entry = std.path.join(codex_dir, "dist/cli.js")
+        std.sys.Fs.make_dir_all(std.path.join(codex_dir, "dist"))?
+        std.sys.Fs.write(codex_entry, std.bytes.of_str("console.log('codex');\n"))?
+        std.sys.Fs.write(
+            std.path.join(codex_dir, "package.json"),
+            std.bytes.of_str("{\"name\":\"@agentclientprotocol/codex-acp\",\"bin\":\"dist/cli.js\"}"),
+        )?
+        let .Some((cprog, cargs)) = resolve_managed_launch_for(install_root, .Codex, codex_pkg, .Some(rt), true) else {
+            assert false
+            return ()
+        }
+        assert cprog == win_node
+        assert cargs == [codex_entry]
+
+        // 3. Traversal in package.json "bin" is rejected.
+        let .Some(claude_pkg) = managed_agent_package(.ClaudeCode) else { assert false; return () }
+        let claude_dir = std.path.join(install_root, "node_modules/@agentclientprotocol/claude-agent-acp")
+        std.sys.Fs.make_dir_all(claude_dir)?
+        std.sys.Fs.write(
+            std.path.join(claude_dir, "package.json"),
+            std.bytes.of_str("{\"name\":\"@agentclientprotocol/claude-agent-acp\",\"bin\":\"../../../outside.js\"}"),
+        )?
+        assert resolve_js_bin_entrypoint(install_root, claude_pkg) is .None
+    }
+}
+
+test "ZONDA_NODE_BIN override wins over ZONDA_AGENT_BINARY_PREFERENCE=system during npm resolution" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("node_override_pref_")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let agents = std.path.join(root, "agents")
+
+        let sys_bin = std.path.join(root, "sys-bin")
+        write_exec(std.path.join(sys_bin, "npm"), "#!/bin/sh\nexit 0\n")?
+
+        let ov_dir = std.path.join(root, "override-node/bin")
+        let ov_node = std.path.join(ov_dir, "node")
+        let ov_npm = std.path.join(ov_dir, "npm")
+        write_exec(ov_node, "#!/bin/sh\nexit 0\n")?
+        write_exec(ov_npm, "#!/bin/sh\nexit 0\n")?
+
+        let env = std.sys.EnvMap.from([
+            ("PATH", sys_bin),
+            (AGENT_BINARY_PREFERENCE_ENV, "system"),
+            (ZONDA_NODE_BIN_ENV, ov_node.clone()),
+        ])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let res = resolve_npm_with_runtime(
+                agents,
+                .None,
+                .None,
+                .None,
+                MANAGED_TEST_TIMEOUT_NS,
+                |_u, _m, _t| -> Result<Vec<u8>, AgentInstallError> {
+                    .Err(AgentInstallError.DownloadFailed { url: "never", detail: "should not fetch" })
+                },
+            )
+            let .Ok(resolved) = move res else {
+                assert false
+                return ()
+            }
+            assert resolved.program == ov_npm
+            assert resolved.extra_bin_dir == .Some(ov_dir)
+        }
+    }
+}
+
+test "native binary installs persist args and are skipped by npm auto-upgrades" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("managed_bin_args_")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let agents = std.path.join(root, "agents")
+
+        let native_bin = r###"#!/bin/sh
+[ "$1" = "acp" ] && [ "$2" = "--custom-flag" ] || exit 2
+while IFS= read -r line; do
+  id=${line#*\"id\":}
+  id=${id%%[,\}]*}
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentInfo":{"name":"opencode-native","version":"2.6.7"},"agentCapabilities":{"promptCapabilities":{"image":true,"audio":false,"embeddedContext":true}}}}\n' "$id" ;;
+  esac
+done
+"###
+        let tgz = build_test_tar_gz([
+            tar_dir_entry("opencode-linux-x64/"),
+            tar_file_entry("opencode-linux-x64/opencode", 0o755u32, native_bin),
+        ])
+        let art = ManagedBinaryArtifact {
+            version: "2.6.7",
+            archive_url: "https://example.invalid/opencode.tar.gz",
+            sha256: sha256_hex(tgz.view_of()),
+            cmd: "opencode",
+            args: ["acp", "--custom-flag"],
+            is_zip: false,
+            strip_components: 1u64,
+        }
+        let installed = install_managed_binary_archive(
+            agents,
+            .OpenCode,
+            art,
+            MANAGED_TEST_TIMEOUT_NS,
+            |_u, _m, _t| -> Result<Vec<u8>, AgentInstallError> { .Ok(tgz.clone()) },
+        )?
+
+        let meta = read_managed_metadata(agents, .OpenCode)
+        assert meta.bin_rel_path == .Some("opencode")
+        assert meta.args == .Some(["acp", "--custom-flag"])
+
+        let empty_env = std.sys.EnvMap.from([("PATH", "")])?
+        provide { std.sys.Env.Fixed(move empty_env) } {
+            let profile = AgentProfile.for_kind_with_preference_and_sibling(.OpenCode, .Some(agents.clone()), .None, .Auto)?
+            assert profile.program == installed
+            assert profile.args == ["acp", "--custom-flag"]
+
+            // Both upgrade_managed_agent and upgrade_managed_agent_with_runtime MUST skip native
+            // binary installs so npm updates never overwrite them.
+            let npm = providing_npm(tmp.path(), "opencode")?
+            let u1 = upgrade_managed_agent(agents, .OpenCode, .Some(npm.clone()), MANAGED_TEST_TIMEOUT_NS)
+            assert u1 is .Skipped { reason: "native binary adapter updates are not yet automatic" }
+
+            let u2 = upgrade_managed_agent_with_runtime(
+                agents,
+                .OpenCode,
+                .Some(npm),
+                .None,
+                MANAGED_TEST_TIMEOUT_NS,
+                |_u, _m, _t| -> Result<Vec<u8>, AgentInstallError> {
+                    .Err(AgentInstallError.DownloadFailed { url: "never", detail: "must skip before fetch" })
+                },
+            )
+            assert u2 is .Skipped { reason: "native binary adapter updates are not yet automatic" }
+            assert managed_agent_installed_version(agents, .OpenCode) == .Some("2.6.7")
+        }
+    }
+}

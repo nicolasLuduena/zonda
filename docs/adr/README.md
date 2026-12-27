@@ -12,6 +12,7 @@ This directory holds system-wide Architecture Decision Records for Zonda (single
 | [0004](0004-ffmpeg-packaging-and-licensing.md) | FFmpeg Packaging, CI Pinning, and H.264 Licensing Trade-Offs | Accepted | Uses `ffmpeg-next 9.1` isolated in `zonda-media`, pins/caches FFmpeg 9.x + `libclang` in CI, and gates public binary release on an explicit GPL vs. LGPL/OpenH264/HW-encoder choice. |
 | [0005](0005-byo-media-tools-secrets-and-external-mcp.md) | Generalized BYO Media Tools, User Secret Store, and External MCP Passthrough | Accepted | Extends ADR-0003 `MediaTool` to local CLIs + declarative HTTPS/async-poll BYOK manifests, adds user-scoped `0600` secrets + `${env:KEY}` refs, and forwards user External MCP Servers in ACP `session/new`. |
 | [0006](0006-ffmpeg-release-licensing.md) | Release Licensing — MIT Zonda with LGPL-Only Dynamic FFmpeg | Accepted | Licenses Zonda under MIT and ships all Linux, macOS, and Windows releases dynamically linked against LGPL-only FFmpeg (`h264_videotoolbox` / `h264_mf` + `libopenh264`, no GPL/nonfree), unlocking `FFMPEG_LICENCE_ADR`. |
+| [0007](0007-self-contained-acp-agent-runtime.md) | Self-Contained ACP Agent Runtime (Managed Node.js LTS + Native Binary Support) | Accepted | Eliminates the system Node.js/npm prerequisite via a Zonda-managed SHA-256-verified Node.js LTS runtime (with sibling-bundle hook and child `PATH` propagation), optional ACP Registry native binary installs, and allowlisted user-bin discovery. |
 
 ## Naming & format
 

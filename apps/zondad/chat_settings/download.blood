@@ -1,0 +1,411 @@
+/// Security-hardened HTTPS archive downloader for Zonda-managed ACP runtimes and native agent
+/// binaries (`docs/adr/0007-self-contained-acp-agent-runtime.md`).
+///
+/// Reuses `zonda.https_client` for strict TLS certificate/hostname verification, single-DNS
+/// SSRF validation with exact-IP socket pinning, no environment proxies, and bounded streaming,
+/// while enforcing an explicit host allowlist and manually validating every HTTP redirect hop.
+namespace zondad
+
+/// Hosts Zonda is permitted to download managed Node.js LTS runtimes and ACP native archives from.
+pub const TRUSTED_AGENT_DOWNLOAD_HOSTS: [str; 5] = [
+    "nodejs.org",
+    "cdn.agentclientprotocol.com",
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+]
+
+/// Maximum number of HTTP redirects followed for a single agent archive download.
+pub const MAX_DOWNLOAD_REDIRECTS: u64 = 3
+
+/// Configuration governing allowed hosts, loopback test access, TLS trust roots, and redirect
+/// depth for agent archive downloads.
+@derive(Eq, Show)
+pub struct AgentDownloadConfig {
+    pub allowed_hosts: Vec<str>
+    pub allow_loopback: bool = false
+    pub tls: zonda.https_client.TlsConfig = zonda.https_client.TlsConfig.system()
+    pub max_redirects: u64 = MAX_DOWNLOAD_REDIRECTS
+}
+
+/// Default production configuration: exact trusted hosts only, loopback forbidden, system TLS
+/// root certificates, and at most `MAX_DOWNLOAD_REDIRECTS` redirect hops.
+pub fn AgentDownloadConfig.production() -> AgentDownloadConfig {
+    let hosts: Vec<str> = Vec.with_capacity(5)
+    for host in TRUSTED_AGENT_DOWNLOAD_HOSTS {
+        hosts.push(host.clone())
+    }
+    AgentDownloadConfig {
+        allowed_hosts: hosts,
+        allow_loopback: false,
+        tls: zonda.https_client.TlsConfig.system(),
+        max_redirects: MAX_DOWNLOAD_REDIRECTS,
+    }
+}
+
+/// Returns `true` iff `host` is an exact (ASCII case-insensitive) match for one of
+/// `cfg.allowed_hosts`.
+pub fn AgentDownloadConfig.allows_host(cfg: AgentDownloadConfig, host: str) -> bool {
+    let lower = download_ascii_lower(host)
+    if lower.is_empty() {
+        return false
+    }
+    for allowed in cfg.allowed_hosts {
+        if lower == download_ascii_lower(allowed) {
+            return true
+        }
+    }
+    false
+}
+
+/// Downloads an archive from `url` using the production security policy
+/// (`AgentDownloadConfig.production()`), bounded by `max_bytes` and `timeout_ns`.
+pub fn download_agent_archive(
+    url: str,
+    max_bytes: u64,
+    timeout_ns: u64,
+) -> Vec<u8> needs { std.sys.Clock, zonda.https_client.HttpsFfi } fails { zonda.acp.AgentInstallError } {
+    download_agent_archive_with_config(url, max_bytes, timeout_ns, AgentDownloadConfig.production())?
+}
+
+/// Downloads an archive from `url` under explicit `cfg`, enforcing HTTPS-only, host allowlisting
+/// and SSRF checks on the initial URL and every redirect hop, bounded body size `max_bytes`, and
+/// wall-clock budget `timeout_ns`.
+pub fn download_agent_archive_with_config(
+    url: str,
+    max_bytes: u64,
+    timeout_ns: u64,
+    cfg: AgentDownloadConfig,
+) -> Vec<u8> needs { std.sys.Clock, zonda.https_client.HttpsFfi } fails { zonda.acp.AgentInstallError } {
+    if timeout_ns == 0u64 {
+        fail zonda.acp.AgentInstallError.TimedOut { seconds: 0u64 }
+    }
+
+    let deadline_ns = std.sys.Clock.now().saturating_add(timeout_ns)
+    let policy = download_endpoint_policy(cfg.allow_loopback)
+
+    let current_url = url.clone()
+    let current_parsed = validate_download_target_url(current_url, cfg)?
+    let visited: Vec<str> = [canonical_download_visit_key(current_parsed)]
+    let redirects_followed: u64 = 0u64
+
+    loop {
+        let hop_timeout_ms = remaining_download_timeout_ms(deadline_ns, timeout_ns)?
+
+        let req = zonda.https_client.HttpRequest {
+            url: current_url.clone(),
+            url_mode: .PresignedDownload,
+            method: .Get,
+            headers: [zonda.https_client.HttpHeader { name: "User-Agent", value: "Zonda" }],
+            body: .None,
+            timeout_ms: hop_timeout_ms,
+            max_response_bytes: max_bytes,
+            policy,
+            tls: cfg.tls.clone(),
+            redactions: [],
+        }
+
+        let outcome = try {
+            zonda.https_client.send_http_request_raw(req, .None)?
+        } catch {
+            err => fail map_download_https_error(current_url, move err, timeout_ns),
+        }
+
+        let resp = match move outcome {
+            .Response(r) => r,
+            .Cancelled => fail download_failed_error(
+                current_url,
+                "agent archive download was cancelled",
+            ),
+        }
+
+        if resp.status == 200u16 {
+            if resp.body.len() > max_bytes {
+                fail download_failed_error(
+                    current_url,
+                    "downloaded archive exceeds maximum allowed size (${resp.body.len()} bytes > $max_bytes bytes)",
+                )
+            }
+            return resp.body
+        }
+
+        if is_download_redirect_status(resp.status) {
+            if redirects_followed >= cfg.max_redirects {
+                fail download_failed_error(
+                    current_url,
+                    "too many HTTP redirects (maximum ${cfg.max_redirects})",
+                )
+            }
+
+            let raw_location = extract_download_redirect_location(current_url, resp.headers)?
+            let (next_url, next_parsed) = resolve_and_validate_download_redirect(
+                current_url,
+                current_parsed,
+                raw_location,
+                cfg,
+            )?
+
+            let visit_key = canonical_download_visit_key(next_parsed)
+            if download_vec_contains_str(visited, visit_key) {
+                fail download_failed_error(next_url, "HTTP redirect loop detected")
+            }
+            visited.push(visit_key)
+
+            redirects_followed += 1u64
+            current_url = next_url
+            current_parsed = next_parsed
+            continue
+        }
+
+        fail download_http_status_error(current_url, resp.status)
+    }
+}
+
+priv fn download_endpoint_policy(allow_loopback: bool) -> zonda.tools.HttpEndpointPolicy {
+    if allow_loopback {
+        zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
+    } else {
+        zonda.tools.HttpEndpointPolicy.strict()
+    }
+}
+
+/// Validates that `target_url` is a well-formed, strict `https://` URL without userinfo, passes
+/// SSRF policy (`strict` unless `cfg.allow_loopback`), and has a host matching `cfg.allowed_hosts`.
+priv fn validate_download_target_url(
+    target_url: str,
+    cfg: AgentDownloadConfig,
+) -> zonda.tools.ParsedHttpEndpointUrl fails { zonda.acp.AgentInstallError } {
+    let policy = download_endpoint_policy(cfg.allow_loopback)
+    let parsed = try {
+        zonda.tools.parse_validated_download_url(target_url, policy)?
+    } catch {
+        te => fail download_failed_error(target_url, te.message()),
+    }
+
+    // `allow_loopback_for_tests()` permits plain `http://` on loopback for other callers;
+    // agent archive downloads NEVER permit plain `http://`, even in loopback tests.
+    if !parsed.is_https {
+        fail download_failed_error(
+            target_url,
+            "plain http:// is forbidden; only https:// URLs are permitted for agent archive downloads",
+        )
+    }
+
+    if !cfg.allows_host(parsed.host) {
+        fail download_failed_error(
+            target_url,
+            "host `${parsed.host}` is not in the allowed agent download host list",
+        )
+    }
+
+    parsed
+}
+
+/// Resolves a redirect `Location` header value against `current_parsed` and validates the target
+/// against `cfg` (strict `https://`, SSRF policy, and `cfg.allowed_hosts`).
+priv fn resolve_and_validate_download_redirect(
+    current_url: str,
+    current_parsed: zonda.tools.ParsedHttpEndpointUrl,
+    raw_location: str,
+    cfg: AgentDownloadConfig,
+) -> (str, zonda.tools.ParsedHttpEndpointUrl) fails { zonda.acp.AgentInstallError } {
+    let loc = trim_download_ows(raw_location)
+    if loc.is_empty() {
+        fail download_failed_error(current_url, "HTTP redirect response has empty Location header")
+    }
+    for cp in loc.chars() {
+        if zonda.doc.is_control(cp) || zonda.doc.is_unicode_whitespace(cp) {
+            fail download_failed_error(
+                current_url,
+                "HTTP redirect Location contains control or whitespace characters",
+            )
+        }
+    }
+
+    let next_url = if loc.starts_with("/") {
+        if loc.starts_with("//") || loc.starts_with("/\\") {
+            fail download_failed_error(
+                current_url,
+                "protocol-relative or backslash-prefixed redirect Location is forbidden",
+            )
+        }
+        "https://${current_parsed.host_header}$loc"
+    } else {
+        let lower = download_ascii_lower(loc)
+        if lower.starts_with("http://") {
+            fail download_failed_error(
+                loc,
+                "plain http:// redirect downgrade is forbidden; only https:// is permitted",
+            )
+        }
+        if !lower.starts_with("https://") {
+            fail download_failed_error(
+                loc,
+                "redirect Location must be an absolute https:// URL or an origin-relative path starting with `/`",
+            )
+        }
+        loc.clone()
+    }
+
+    let next_parsed = validate_download_target_url(next_url, cfg)?
+    (next_url, next_parsed)
+}
+
+/// Extracts the single `Location` header (case-insensitive) from a redirect response.
+priv fn extract_download_redirect_location(
+    current_url: str,
+    headers: Vec<zonda.https_client.HttpHeader>,
+) -> str fails { zonda.acp.AgentInstallError } {
+    let found: Option<str> = .None
+    for h in headers {
+        if download_ascii_lower(h.name) == "location" {
+            if found is .Some(_) {
+                fail download_failed_error(
+                    current_url,
+                    "HTTP redirect response contains multiple Location headers",
+                )
+            }
+            found = .Some(h.value.clone())
+        }
+    }
+    let .Some(loc) = found else {
+        fail download_failed_error(
+            current_url,
+            "HTTP redirect response is missing a Location header",
+        )
+    }
+    loc
+}
+
+priv fn is_download_redirect_status(status: u16) -> bool {
+    status == 301u16
+        || status == 302u16
+        || status == 303u16
+        || status == 307u16
+        || status == 308u16
+}
+
+priv fn canonical_download_visit_key(parsed: zonda.tools.ParsedHttpEndpointUrl) -> str {
+    "https://${download_ascii_lower(parsed.host_header)}${parsed.path_and_query}"
+}
+
+priv fn remaining_download_timeout_ms(
+    deadline_ns: u64,
+    total_timeout_ns: u64,
+) -> u64 needs { std.sys.Clock } fails { zonda.acp.AgentInstallError } {
+    let now = std.sys.Clock.now()
+    if now >= deadline_ns {
+        fail zonda.acp.AgentInstallError.TimedOut {
+            seconds: total_timeout_ns / 1_000_000_000u64,
+        }
+    }
+    let remaining_ns = deadline_ns - now
+    (remaining_ns - 1u64) / 1_000_000u64 + 1u64
+}
+
+priv fn map_download_https_error(
+    url: str,
+    move err: zonda.https_client.HttpsError,
+    total_timeout_ns: u64,
+) -> zonda.acp.AgentInstallError {
+    match err {
+        .Timeout { .. } => zonda.acp.AgentInstallError.TimedOut {
+            seconds: total_timeout_ns / 1_000_000_000u64,
+        },
+        .PayloadTooLarge { actual, max } => download_failed_error(
+            url,
+            "downloaded archive exceeds maximum allowed size ($actual bytes > $max bytes)",
+        ),
+        .SsrfBlocked { reason } => download_failed_error(url, reason),
+        .TlsError { reason } => download_failed_error(url, "TLS verification failed: $reason"),
+        .InvalidRequest { reason } => download_failed_error(url, reason),
+        .Tool(te) => download_failed_error(url, te.message()),
+        .Transport { reason } => download_failed_error(url, reason),
+        .HttpStatus { status, message } => download_failed_error(url, "HTTP status $status: $message"),
+        other => download_failed_error(url, other.message()),
+    }
+}
+
+priv fn download_http_status_error(url: str, status: u16) -> zonda.acp.AgentInstallError {
+    download_failed_error(url, "unexpected HTTP status $status")
+}
+
+/// Strips query strings (`?...`) and fragments (`#...`) from `url` before recording it in errors
+/// or logs so ephemeral presigned query credentials cannot leak.
+pub fn sanitize_download_url_for_error(url: str) -> str {
+    let end = url.len()
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b == '?' || b == '#' {
+            end = i
+            break
+        }
+    }
+    "${url[0..end]}"
+}
+
+priv fn sanitize_download_detail_for_error(raw_url: str, safe_url: str, detail: str) -> str {
+    if raw_url.len() == safe_url.len() {
+        return detail.clone()
+    }
+    let cleaned = detail.replace(raw_url, safe_url)
+    let stripped = "${raw_url[safe_url.len()..raw_url.len()]}"
+    if stripped.len() > 1u64 {
+        cleaned.replace(stripped, "")
+    } else {
+        cleaned
+    }
+}
+
+priv fn download_failed_error(url: str, detail: str) -> zonda.acp.AgentInstallError {
+    let safe_url = sanitize_download_url_for_error(url)
+    let safe_detail = sanitize_download_detail_for_error(url, safe_url, detail)
+    zonda.acp.AgentInstallError.DownloadFailed {
+        url: safe_url,
+        detail: safe_detail,
+    }
+}
+
+priv fn download_vec_contains_str(items: Vec<str>, needle: str) -> bool {
+    for item in items {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn trim_download_ows(raw: str) -> str {
+    let start: u64 = 0
+    let end = raw.len()
+    while start < end {
+        let b = raw.byte(start)
+        if b == ' ' || b == '\t' {
+            start += 1
+        } else {
+            break
+        }
+    }
+    while end > start {
+        let b = raw.byte(end - 1)
+        if b == ' ' || b == '\t' {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    "${raw[start..end]}"
+}
+
+priv fn download_ascii_lower(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            buf.push_byte(b + 32u8)
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    try { buf.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}

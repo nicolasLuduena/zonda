@@ -1,0 +1,1617 @@
+namespace zonda.acp
+
+/// Default maximum compressed archive size accepted (320 MiB).
+pub const DEFAULT_MAX_ARCHIVE_BYTES: u64 = 320 * 1024 * 1024
+
+/// Default maximum cumulative uncompressed bytes extracted from one archive (1024 MiB).
+pub const DEFAULT_MAX_EXTRACTED_BYTES: u64 = 1024 * 1024 * 1024
+
+/// Default maximum number of archive entries extracted from one archive.
+pub const DEFAULT_MAX_ARCHIVE_ENTRIES: u64 = 65536
+
+/// Default maximum uncompressed size of any single extracted file (512 MiB).
+pub const DEFAULT_MAX_SINGLE_FILE_BYTES: u64 = 512 * 1024 * 1024
+
+/// Default maximum byte length of an archive entry path or link target.
+pub const DEFAULT_MAX_PATH_BYTES: u64 = 1024
+
+/// Maximum bytes buffered for a PAX extended header or GNU longname/longlink block.
+priv const MAX_TAR_META_ENTRY_BYTES: u64 = 64 * 1024
+
+/// Maximum cumulative bytes accepted across all PAX/GNU extended metadata headers in one tar archive.
+priv const MAX_TAR_META_TOTAL_BYTES: u64 = 16 * 1024 * 1024
+
+/// Chunk size used when streaming gzip decompression into the incremental tar extractor.
+priv const GZIP_STREAM_CHUNK_BYTES: u64 = 32 * 1024
+
+/// Resource and security bounds enforced during bounded archive extraction.
+@derive(Copy, Eq, Show)
+pub struct ArchiveLimits {
+    pub max_archive_bytes: u64 = DEFAULT_MAX_ARCHIVE_BYTES
+    pub max_extracted_bytes: u64 = DEFAULT_MAX_EXTRACTED_BYTES
+    pub max_entries: u64 = DEFAULT_MAX_ARCHIVE_ENTRIES
+    pub max_single_file_bytes: u64 = DEFAULT_MAX_SINGLE_FILE_BYTES
+    pub max_path_bytes: u64 = DEFAULT_MAX_PATH_BYTES
+}
+
+pub fn ArchiveLimits.default() -> ArchiveLimits {
+    ArchiveLimits {}
+}
+
+/// Options controlling bounded archive extraction.
+@derive(Eq, Show)
+pub struct ExtractOptions {
+    pub limits: ArchiveLimits = ArchiveLimits {}
+    pub strip_components: u64 = 0
+    pub expected_sha256: Option<str> = .None
+}
+
+pub fn ExtractOptions.default() -> ExtractOptions {
+    ExtractOptions {}
+}
+
+/// Summary counts returned after extracting an archive safely.
+@derive(Copy, Eq, Show)
+pub struct ExtractStats {
+    pub entries: u64 = 0
+    pub extracted_bytes: u64 = 0
+}
+
+/// Structured errors raised by bounded archive verification and extraction.
+@derive(Eq)
+pub enum ArchiveError {
+    ArchiveTooLarge { actual: u64, max: u64 }
+    Sha256Mismatch { expected: str, actual: str }
+    TooManyEntries { max: u64 }
+    ExtractedBytesExceeded { max: u64 }
+    FileTooLarge { path: str, actual: u64, max: u64 }
+    PathTooLong { actual: u64, max: u64 }
+    UnsafePath { path: str, reason: str }
+    UnsafeLink { path: str, target: str, reason: str }
+    UnsupportedEntry { path: str, reason: str }
+    CorruptArchive { reason: str }
+    Io { path: str, kind: str, reason: str }
+}
+
+pub fn ArchiveError.kind(e: ArchiveError) -> str {
+    match e {
+        .ArchiveTooLarge { .. } => "ArchiveTooLarge",
+        .Sha256Mismatch { .. } => "Sha256Mismatch",
+        .TooManyEntries { .. } => "TooManyEntries",
+        .ExtractedBytesExceeded { .. } => "ExtractedBytesExceeded",
+        .FileTooLarge { .. } => "FileTooLarge",
+        .PathTooLong { .. } => "PathTooLong",
+        .UnsafePath { .. } => "UnsafePath",
+        .UnsafeLink { .. } => "UnsafeLink",
+        .UnsupportedEntry { .. } => "UnsupportedEntry",
+        .CorruptArchive { .. } => "CorruptArchive",
+        .Io { .. } => "Io",
+    }
+}
+
+pub fn ArchiveError.message(e: ArchiveError) -> str {
+    match e {
+        .ArchiveTooLarge { actual, max } => "archive size ($actual bytes) exceeds limit ($max bytes)",
+        .Sha256Mismatch { expected, actual } => "SHA-256 digest mismatch (expected $expected, got $actual)",
+        .TooManyEntries { max } => "archive entry count exceeds limit ($max)",
+        .ExtractedBytesExceeded { max } => "extracted archive bytes exceed limit ($max bytes)",
+        .FileTooLarge { path, actual, max } => "archive entry `$path` ($actual bytes) exceeds single-file limit ($max bytes)",
+        .PathTooLong { actual, max } => "archive path length ($actual bytes) exceeds limit ($max bytes)",
+        .UnsafePath { path, reason } => "unsafe archive path `$path`: $reason",
+        .UnsafeLink { path, target, reason } => "unsafe archive link `$path` -> `$target`: $reason",
+        .UnsupportedEntry { path, reason } => "unsupported archive entry `$path`: $reason",
+        .CorruptArchive { reason } => "corrupt or malformed archive: $reason",
+        .Io { path, reason, .. } => "archive I/O error at `$path`: $reason",
+    }
+}
+
+impl std.Show for ArchiveError {
+    fn show(e: ArchiveError, mut s: str) {
+        s.push(e.message())
+    }
+}
+
+priv fn archive_io_error(path: str, err: std.sys.IoError) -> ArchiveError {
+    ArchiveError.Io {
+        path: if path.is_empty() { err.path.clone() } else { path.clone() },
+        kind: acp_io_kind_name(err.kind),
+        reason: err.kind.message(),
+    }
+}
+
+// ---- SHA-256 helpers ----
+
+priv fn hex_nibble_char(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+priv fn decode_hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 87u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 55u8) }
+    .None
+}
+
+priv fn decode_sha256_hex(hex: str) -> Option<[u8; 32]> {
+    if hex.len() != 64u64 { return .None }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        let .Some(hi) = decode_hex_nibble(hex.byte(i * 2u64)) else { return .None }
+        let .Some(lo) = decode_hex_nibble(hex.byte(i * 2u64 + 1u64)) else { return .None }
+        out[i] = (hi << 4u8) | lo
+    }
+    .Some(out)
+}
+
+/// Computes the lowercase 64-character hexadecimal SHA-256 digest of `data`.
+pub fn sha256_hex(data: [u8]) -> str {
+    let hasher = std.crypto.Sha256.new()
+    hasher.update(data)
+    let digest = hasher.finish()
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0u64..32u64 {
+        let b = digest[i]
+        out.push_byte(hex_nibble_char(b >> 4u8))
+        out.push_byte(hex_nibble_char(b & 0x0Fu8))
+    }
+    out.into_str_lossy()
+}
+
+/// Verifies `data` against `expected_hex` using constant-time digest comparison.
+/// Rejects any non-64-character or non-hexadecimal `expected_hex`.
+pub fn verify_sha256(data: [u8], expected_hex: str) -> bool {
+    let .Some(expected) = decode_sha256_hex(expected_hex) else { return false }
+    let hasher = std.crypto.Sha256.new()
+    hasher.update(data)
+    let actual = hasher.finish()
+    std.crypto.ct_eq(actual, expected)
+}
+
+priv fn sat_mul_u64(a: u64, b: u64) -> u64 {
+    if a == 0u64 || b == 0u64 { return 0u64 }
+    if std.u64.MAX / a < b { std.u64.MAX } else { a * b }
+}
+
+// ---- Path & symlink containment ----
+
+priv fn has_windows_drive_prefix(s: str) -> bool {
+    s.len() >= 2u64 && is_ascii_alpha(s.byte(0)) && s.byte(1) == 58u8
+}
+
+/// Validates an archive entry path and applies `strip_components`.
+/// Returns `.None` when the entry is cleanly stripped away (e.g. the stripped root directory).
+priv fn sanitize_archive_components(
+    raw: str,
+    max_path_bytes: u64,
+    strip_components: u64,
+) -> Option<Vec<str>> fails { ArchiveError } {
+    if raw.len() > max_path_bytes {
+        fail ArchiveError.PathTooLong { actual: raw.len(), max: max_path_bytes }
+    }
+    if raw.is_empty() {
+        fail ArchiveError.UnsafePath { path: raw.clone(), reason: "empty path" }
+    }
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b == 0u8 {
+            fail ArchiveError.UnsafePath { path: raw.clone(), reason: "NUL byte in path" }
+        }
+        if b == 92u8 {
+            fail ArchiveError.UnsafePath { path: raw.clone(), reason: "backslash in archive path" }
+        }
+    }
+    if raw.starts_with("/") {
+        fail ArchiveError.UnsafePath { path: raw.clone(), reason: "absolute path" }
+    }
+    if has_windows_drive_prefix(raw) {
+        fail ArchiveError.UnsafePath { path: raw.clone(), reason: "Windows drive prefix" }
+    }
+    let comps: Vec<str> = []
+    for part in raw.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." {
+            fail ArchiveError.UnsafePath { path: raw.clone(), reason: "parent traversal component `..`" }
+        }
+        if has_windows_drive_prefix(part) {
+            fail ArchiveError.UnsafePath { path: raw.clone(), reason: "Windows drive prefix in component" }
+        }
+        if part.contains(":") {
+            fail ArchiveError.UnsafePath { path: raw.clone(), reason: "colon in archive path component" }
+        }
+        comps.push(part.clone())
+    }
+    if comps.is_empty() {
+        return .None
+    }
+    if comps.len() <= strip_components {
+        return .None
+    }
+    let out: Vec<str> = []
+    for i in strip_components..comps.len() {
+        let c = comps[i]
+        if c.is_empty() || c == "." || c == ".." || has_windows_drive_prefix(c) {
+            fail ArchiveError.UnsafePath { path: raw.clone(), reason: "unsafe path component after stripping" }
+        }
+        out.push(c.clone())
+    }
+    .Some(move out)
+}
+
+/// Validates a relative symlink target relative to `link_comps` (the sanitized entry components
+/// inside `dest_dir`), ensuring the normalized target stays strictly inside `dest_dir`.
+priv fn validate_relative_symlink_target(
+    link_comps: Vec<str>,
+    target: str,
+    max_path_bytes: u64,
+) fails { ArchiveError } {
+    let link_rel = std.text.join(link_comps, "/")
+    if target.len() > max_path_bytes {
+        fail ArchiveError.UnsafeLink {
+            path: link_rel,
+            target: target.clone(),
+            reason: "symlink target exceeds max_path_bytes",
+        }
+    }
+    if target.is_empty() {
+        fail ArchiveError.UnsafeLink {
+            path: link_rel,
+            target: target.clone(),
+            reason: "empty symlink target",
+        }
+    }
+    for i in 0u64..target.len() {
+        let b = target.byte(i)
+        if b == 0u8 {
+            fail ArchiveError.UnsafeLink {
+                path: link_rel,
+                target: target.clone(),
+                reason: "NUL byte in symlink target",
+            }
+        }
+        if b == 92u8 {
+            fail ArchiveError.UnsafeLink {
+                path: link_rel,
+                target: target.clone(),
+                reason: "backslash in symlink target",
+            }
+        }
+    }
+    if target.starts_with("/") {
+        fail ArchiveError.UnsafeLink {
+            path: link_rel,
+            target: target.clone(),
+            reason: "absolute symlink target",
+        }
+    }
+    if has_windows_drive_prefix(target) {
+        fail ArchiveError.UnsafeLink {
+            path: link_rel,
+            target: target.clone(),
+            reason: "Windows drive prefix in symlink target",
+        }
+    }
+    // Start from the symlink's parent directory inside dest_dir.
+    let stack: Vec<str> = []
+    if link_comps.len() > 1u64 {
+        for i in 0u64..(link_comps.len() - 1u64) {
+            stack.push(link_comps[i].clone())
+        }
+    }
+    let seen_normal = false
+    for part in target.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." {
+            if seen_normal {
+                fail ArchiveError.UnsafeLink {
+                    path: link_rel,
+                    target: target.clone(),
+                    reason: "symlink target contains `..` after a path component",
+                }
+            }
+            if stack.is_empty() {
+                fail ArchiveError.UnsafeLink {
+                    path: link_rel,
+                    target: target.clone(),
+                    reason: "symlink target escapes extraction root",
+                }
+            }
+            let popped = try stack.pop()
+            if popped is .Err(_) {
+                fail ArchiveError.UnsafeLink {
+                    path: link_rel,
+                    target: target.clone(),
+                    reason: "symlink target escapes extraction root",
+                }
+            }
+            continue
+        }
+        if has_windows_drive_prefix(part) {
+            fail ArchiveError.UnsafeLink {
+                path: link_rel,
+                target: target.clone(),
+                reason: "Windows drive prefix in symlink target",
+            }
+        }
+        if part.contains(":") {
+            fail ArchiveError.UnsafeLink {
+                path: link_rel,
+                target: target.clone(),
+                reason: "colon in symlink target component",
+            }
+        }
+        seen_normal = true
+        stack.push(part.clone())
+    }
+    if stack.is_empty() {
+        fail ArchiveError.UnsafeLink {
+            path: link_rel,
+            target: target.clone(),
+            reason: "symlink target resolves to extraction root",
+        }
+    }
+}
+
+/// Ensures every directory component in `comps[..end_exclusive]` exists under `dest_dir` as a
+/// real directory (never traversing through a symbolic link).
+priv fn ensure_safe_dirs(
+    dest_dir: str,
+    comps: Vec<str>,
+    end_exclusive: u64,
+) -> str needs { std.sys.Fs } fails { ArchiveError } {
+    let cur = dest_dir.clone()
+    for i in 0u64..end_exclusive {
+        cur = std.path.join(cur, comps[i])
+        let st_res = try std.sys.Fs.lstat(cur)
+        match st_res {
+            .Ok(st) => {
+                if st.kind is .Dir {
+                    continue
+                }
+                if st.kind is .Symlink {
+                    fail ArchiveError.UnsafePath {
+                        path: std.text.join(comps, "/"),
+                        reason: "parent directory is a symbolic link",
+                    }
+                }
+                fail ArchiveError.UnsafePath {
+                    path: std.text.join(comps, "/"),
+                    reason: "parent path collides with non-directory",
+                }
+            },
+            .Err(e) => {
+                if e.kind is .NotFound {
+                    let mk = try std.sys.Fs.create_dir(cur)
+                    match mk {
+                        .Ok(_) => (),
+                        .Err(me) => fail archive_io_error(cur, me),
+                    }
+                } else {
+                    fail archive_io_error(cur, e)
+                }
+            },
+        }
+    }
+    cur
+}
+
+priv fn join_dest_path(dest_dir: str, comps: Vec<str>) -> str {
+    let cur = dest_dir.clone()
+    for i in 0u64..comps.len() {
+        cur = std.path.join(cur, comps[i])
+    }
+    cur
+}
+
+priv fn sanitized_file_mode(raw_mode: u32) -> u32 {
+    if (raw_mode & 0o111u32) != 0u32 { 0o755u32 } else { 0o644u32 }
+}
+
+/// Opens a new regular file at `dest_dir/comps` safely without following symlinks in any parent
+/// or final component. Returns the open `Fd` ready for writing.
+priv fn open_extracted_file(
+    dest_dir: str,
+    comps: Vec<str>,
+    perm: u32,
+) -> std.os.Fd needs { std.sys.Fs } fails { ArchiveError } {
+    let parent = ensure_safe_dirs(dest_dir, comps, comps.len() - 1u64)?
+    let out_path = std.path.join(parent, comps[comps.len() - 1u64])
+    let existing = try std.sys.Fs.lstat(out_path)
+    match existing {
+        .Ok(st) => {
+            if st.kind is .Symlink {
+                fail ArchiveError.UnsafePath {
+                    path: std.text.join(comps, "/"),
+                    reason: "refusing to overwrite symbolic link",
+                }
+            }
+            if st.kind is .Dir {
+                fail ArchiveError.UnsafePath {
+                    path: std.text.join(comps, "/"),
+                    reason: "file entry collides with directory",
+                }
+            }
+            let rm = try std.sys.Fs.remove(out_path)
+            match rm {
+                .Ok(_) => (),
+                .Err(e) => fail archive_io_error(out_path, e),
+            }
+        },
+        .Err(e) => {
+            if !(e.kind is .NotFound) {
+                fail archive_io_error(out_path, e)
+            }
+        },
+    }
+    let opened = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(out_path), .ReadWriteCreateNew, perm)
+    let fd = match move opened {
+        .Ok(fd) => move fd,
+        .Err(e) => fail archive_io_error(out_path, e),
+    }
+    if !(std.os.target() is .Windows) {
+        let chmod_res = try std.sys.set_file_mode(fd, perm)
+        match chmod_res {
+            .Ok(_) => (),
+            .Err(e) => {
+                std.sys.Fs.close_quiet(move fd)
+                fail archive_io_error(out_path, e)
+            },
+        }
+    }
+    fd
+}
+
+priv fn create_extracted_symlink(
+    dest_dir: str,
+    comps: Vec<str>,
+    target: str,
+    max_path_bytes: u64,
+) needs { std.sys.Fs } fails { ArchiveError } {
+    validate_relative_symlink_target(comps, target, max_path_bytes)?
+    if std.os.target() is .Windows {
+        fail ArchiveError.UnsupportedEntry {
+            path: std.text.join(comps, "/"),
+            reason: "symbolic links are not supported on Windows",
+        }
+    }
+    let parent = ensure_safe_dirs(dest_dir, comps, comps.len() - 1u64)?
+    let out_path = std.path.join(parent, comps[comps.len() - 1u64])
+    let existing = try std.sys.Fs.lstat(out_path)
+    match existing {
+        .Ok(st) => {
+            if st.kind is .Dir {
+                fail ArchiveError.UnsafePath {
+                    path: std.text.join(comps, "/"),
+                    reason: "symlink entry collides with directory",
+                }
+            }
+            let rm = try std.sys.Fs.remove(out_path)
+            match rm {
+                .Ok(_) => (),
+                .Err(e) => fail archive_io_error(out_path, e),
+            }
+        },
+        .Err(e) => {
+            if !(e.kind is .NotFound) {
+                fail archive_io_error(out_path, e)
+            }
+        },
+    }
+    let res = try std.sys.Fs.symlink(target, out_path)
+    match res {
+        .Ok(_) => (),
+        .Err(e) => fail archive_io_error(out_path, e),
+    }
+}
+
+priv fn create_extracted_hardlink(
+    dest_dir: str,
+    dest_canonical: str,
+    comps: Vec<str>,
+    raw_target: str,
+    options: ExtractOptions,
+) needs { std.sys.Fs } fails { ArchiveError } {
+    let link_rel = std.text.join(comps, "/")
+    let target_comps_opt = try sanitize_archive_components(
+        raw_target,
+        options.limits.max_path_bytes,
+        options.strip_components,
+    )
+    let target_comps = match move target_comps_opt {
+        .Ok(.Some(tc)) => tc,
+        .Ok(.None) => fail ArchiveError.UnsafeLink {
+            path: link_rel,
+            target: raw_target.clone(),
+            reason: "hardlink target resolves outside stripped extraction root",
+        },
+        .Err(_) => fail ArchiveError.UnsafeLink {
+            path: link_rel,
+            target: raw_target.clone(),
+            reason: "hardlink target failed path validation",
+        },
+    }
+    // Verify no parent component of target is a symlink.
+    let cur = dest_dir.clone()
+    for i in 0u64..(target_comps.len() - 1u64) {
+        cur = std.path.join(cur, target_comps[i])
+        let st_res = try std.sys.Fs.lstat(cur)
+        match st_res {
+            .Ok(st) => {
+                if !(st.kind is .Dir) {
+                    fail ArchiveError.UnsafeLink {
+                        path: link_rel,
+                        target: raw_target.clone(),
+                        reason: "hardlink target traverses non-directory or symlink",
+                    }
+                }
+            },
+            .Err(_) => fail ArchiveError.UnsafeLink {
+                path: link_rel,
+                target: raw_target.clone(),
+                reason: "hardlink target parent does not exist",
+            },
+        }
+    }
+    let target_path = join_dest_path(dest_dir, target_comps)
+    let target_lstat = try std.sys.Fs.lstat(target_path)
+    match target_lstat {
+        .Ok(st) => {
+            if !(st.kind is .File) {
+                fail ArchiveError.UnsafeLink {
+                    path: link_rel,
+                    target: raw_target.clone(),
+                    reason: "hardlink target must be an existing regular file",
+                }
+            }
+        },
+        .Err(_) => fail ArchiveError.UnsafeLink {
+            path: link_rel,
+            target: raw_target.clone(),
+            reason: "hardlink target does not exist",
+        },
+    }
+    let target_resolved = try std.sys.Fs.resolve(target_path)
+    match target_resolved {
+        .Ok(canon) => {
+            if !managed_path_starts_with(canon, dest_canonical) {
+                fail ArchiveError.UnsafeLink {
+                    path: link_rel,
+                    target: raw_target.clone(),
+                    reason: "hardlink target escapes extraction root",
+                }
+            }
+        },
+        .Err(_) => fail ArchiveError.UnsafeLink {
+            path: link_rel,
+            target: raw_target.clone(),
+            reason: "hardlink target could not be resolved",
+        },
+    }
+    let parent = ensure_safe_dirs(dest_dir, comps, comps.len() - 1u64)?
+    let out_path = std.path.join(parent, comps[comps.len() - 1u64])
+    let existing = try std.sys.Fs.lstat(out_path)
+    match existing {
+        .Ok(st) => {
+            if st.kind is .Dir || st.kind is .Symlink {
+                fail ArchiveError.UnsafePath {
+                    path: link_rel,
+                    reason: "hardlink entry collides with directory or symlink",
+                }
+            }
+            let rm = try std.sys.Fs.remove(out_path)
+            match rm {
+                .Ok(_) => (),
+                .Err(e) => fail archive_io_error(out_path, e),
+            }
+        },
+        .Err(e) => {
+            if !(e.kind is .NotFound) {
+                fail archive_io_error(out_path, e)
+            }
+        },
+    }
+    let linked = try std.sys.Fs.link_os(std.path.OsPath.from_str(target_path), std.path.OsPath.from_str(out_path))
+    match linked {
+        .Ok(_) => (),
+        .Err(e) => fail archive_io_error(out_path, e),
+    }
+}
+
+priv fn prepare_dest_dir(dest_dir: str) -> str needs { std.sys.Fs } fails { ArchiveError } {
+    let made = try std.sys.Fs.make_dir_all(dest_dir)
+    match made {
+        .Ok(_) => (),
+        .Err(e) => fail archive_io_error(dest_dir, e),
+    }
+    let resolved = try std.sys.Fs.resolve(dest_dir)
+    match resolved {
+        .Ok(canon) => canon,
+        .Err(e) => fail archive_io_error(dest_dir, e),
+    }
+}
+
+priv fn check_archive_preconditions(data: [u8], options: ExtractOptions) fails { ArchiveError } {
+    if data.len > options.limits.max_archive_bytes {
+        fail ArchiveError.ArchiveTooLarge {
+            actual: data.len,
+            max: options.limits.max_archive_bytes,
+        }
+    }
+    if options.expected_sha256 is .Some(expected) {
+        if !verify_sha256(data, expected) {
+            fail ArchiveError.Sha256Mismatch {
+                expected: expected.clone(),
+                actual: sha256_hex(data),
+            }
+        }
+    }
+}
+
+// ---- Incremental TAR extractor (USTAR + PAX + GNU LongName/LongLink) ----
+
+@derive(Copy, Eq)
+priv enum TarPhase {
+    Header
+    FileBody
+    MetaBody
+    SkipBody
+    Padding
+    Eof
+}
+
+@derive(Copy, Eq)
+priv enum TarMetaKind {
+    None
+    GnuLongName
+    GnuLongLink
+    PaxNext
+    PaxGlobal
+}
+
+priv struct TarPaxOverrides {
+    path: Option<str> = .None
+    linkpath: Option<str> = .None
+    size: Option<u64> = .None
+}
+
+priv struct TarExtractor {
+    dest_dir: str
+    dest_canonical: str
+    options: ExtractOptions
+    phase: TarPhase = .Header
+    header_buf: Vec<u8> = []
+    remaining_body: u64 = 0
+    remaining_pad: u64 = 0
+    active_fd: Option<std.os.Fd> = .None
+    active_path: str = ""
+    meta_kind: TarMetaKind = .None
+    meta_buf: Vec<u8> = []
+    gnu_long_name: Option<str> = .None
+    gnu_long_link: Option<str> = .None
+    pax_global: TarPaxOverrides = TarPaxOverrides {}
+    pax_next: TarPaxOverrides = TarPaxOverrides {}
+    zero_blocks: u64 = 0
+    trailing_zero_bytes: u64 = 0
+    meta_bytes_total: u64 = 0
+    entries: u64 = 0
+    extracted_bytes: u64 = 0
+}
+
+priv fn TarExtractor.destroy(move t: TarExtractor) needs { std.sys.Fs } {
+    let TarExtractor { active_fd, .. } = t
+    match move active_fd {
+        .Some(fd) => std.sys.Fs.close_quiet(move fd),
+        .None => (),
+    }
+}
+
+priv fn TarExtractor.close_active(mut t: TarExtractor) needs { std.sys.Fs } {
+    let fd_opt = std.mem.replace(mut t.active_fd, .None)
+    match move fd_opt {
+        .Some(fd) => std.sys.Fs.close_quiet(move fd),
+        .None => (),
+    }
+}
+
+priv fn TarExtractor.set_active(mut t: TarExtractor, move fd: std.os.Fd) needs { std.sys.Fs } {
+    let old = std.mem.replace(mut t.active_fd, .Some(move fd))
+    match move old {
+        .Some(prev) => std.sys.Fs.close_quiet(move prev),
+        .None => (),
+    }
+}
+
+priv fn tar_is_zero_block(block: [u8]) -> bool {
+    for i in 0u64..512u64 {
+        if block[i] != 0u8 { return false }
+    }
+    true
+}
+
+priv fn tar_parse_octal(field: [u8]) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < field.len && (field[i] == 32u8 || field[i] == 0u8) {
+        i += 1u64
+    }
+    if i == field.len { return .Some(0u64) }
+    let val: u64 = 0u64
+    let saw_digit = false
+    while i < field.len {
+        let b = field[i]
+        if b == 0u8 || b == 32u8 { break }
+        if b < 48u8 || b > 55u8 { return .None }
+        if val > (std.u64.MAX >> 3u64) { return .None }
+        val = (val << 3u64) | (b - 48u8).to_u64()
+        saw_digit = true
+        i += 1u64
+    }
+    if saw_digit { .Some(val) } else { .Some(0u64) }
+}
+
+priv fn tar_parse_size(field: [u8]) -> Option<u64> {
+    if field.len == 0u64 { return .None }
+    // GNU base-256 positive size extension (high bit set on first byte).
+    if (field[0] & 0x80u8) != 0u8 {
+        if (field[0] & 0x40u8) != 0u8 {
+            // Negative GNU base-256 size is invalid.
+            return .None
+        }
+        let val: u64 = (field[0] & 0x7Fu8).to_u64()
+        for i in 1u64..field.len {
+            if val > (std.u64.MAX >> 8u64) { return .None }
+            val = (val << 8u64) | field[i].to_u64()
+        }
+        return .Some(val)
+    }
+    tar_parse_octal(field)
+}
+
+priv fn tar_verify_checksum(block: [u8]) -> bool {
+    let .Some(expected) = tar_parse_octal(block[148u64..156u64]) else { return false }
+    let unsigned_sum: u64 = 0u64
+    let signed_sum: i64 = 0i64
+    for i in 0u64..512u64 {
+        let b: u8 = if i >= 148u64 && i < 156u64 { 32u8 } else { block[i] }
+        unsigned_sum += b.to_u64()
+        let sb: i64 = if b >= 128u8 { b.to_i64() - 256i64 } else { b.to_i64() }
+        signed_sum += sb
+    }
+    if unsigned_sum == expected { return true }
+    signed_sum >= 0i64 && signed_sum.to_u64() == expected
+}
+
+priv fn tar_cstr_utf8(field: [u8]) -> str fails { ArchiveError } {
+    let end: u64 = field.len
+    for i in 0u64..field.len {
+        if field[i] == 0u8 {
+            end = i
+            break
+        }
+    }
+    let text_res = try std.text.from_utf8_slice(field[0u64..end])
+    match text_res {
+        .Ok(s) => s,
+        .Err(_) => fail ArchiveError.CorruptArchive { reason: "invalid UTF-8 in tar header string" },
+    }
+}
+
+priv fn tar_trim_trailing_nul_utf8(bytes: [u8]) -> str fails { ArchiveError } {
+    let end: u64 = bytes.len
+    while end > 0u64 && bytes[end - 1u64] == 0u8 {
+        end -= 1u64
+    }
+    let text_res = try std.text.from_utf8_slice(bytes[0u64..end])
+    match text_res {
+        .Ok(s) => s,
+        .Err(_) => fail ArchiveError.CorruptArchive { reason: "invalid UTF-8 in tar extended header" },
+    }
+}
+
+/// Parses PAX extended header records (`<len> <key>=<value>\n`) into `dst`.
+priv fn tar_parse_pax_records(data: [u8], mut dst: TarPaxOverrides) fails { ArchiveError } {
+    let pos: u64 = 0u64
+    while pos < data.len {
+        let sp: u64 = pos
+        while sp < data.len && data[sp] != 32u8 {
+            sp += 1u64
+        }
+        if sp == pos || sp >= data.len {
+            fail ArchiveError.CorruptArchive { reason: "malformed PAX record length" }
+        }
+        let len_str_res = try std.text.from_utf8_slice(data[pos..sp])
+        let len_str = match len_str_res {
+            .Ok(s) => s,
+            .Err(_) => fail ArchiveError.CorruptArchive { reason: "non-UTF-8 PAX record length" },
+        }
+        let rec_len_opt: Option<u64> = try std.num.parse_u64(len_str)
+        let rec_len = match rec_len_opt {
+            .Some(n) => n,
+            .None => fail ArchiveError.CorruptArchive { reason: "invalid PAX record length" },
+        }
+        if rec_len <= (sp - pos + 1u64) || rec_len > data.len - pos {
+            fail ArchiveError.CorruptArchive { reason: "PAX record length out of bounds" }
+        }
+        let rec_end = pos + rec_len
+        if data[rec_end - 1u64] != 10u8 {
+            fail ArchiveError.CorruptArchive { reason: "PAX record missing trailing newline" }
+        }
+        let kv_start = sp + 1u64
+        let kv_end = rec_end - 1u64
+        let eq_pos = kv_end
+        for i in kv_start..kv_end {
+            if data[i] == 61u8 {
+                eq_pos = i
+                break
+            }
+        }
+        if eq_pos < kv_end {
+            let key_res = try std.text.from_utf8_slice(data[kv_start..eq_pos])
+            if key_res is .Ok(key) {
+                if key == "path" || key == "linkpath" || key == "size" {
+                    let val_res = try std.text.from_utf8_slice(data[eq_pos + 1u64..kv_end])
+                    let val = match val_res {
+                        .Ok(v) => v,
+                        .Err(_) => fail ArchiveError.CorruptArchive {
+                            reason: "non-UTF-8 PAX value for `$key`",
+                        },
+                    }
+                    if key == "path" {
+                        dst.path = .Some(val)
+                    } else if key == "linkpath" {
+                        dst.linkpath = .Some(val)
+                    } else if key == "size" {
+                        let sz_opt: Option<u64> = try std.num.parse_u64(val)
+                        match sz_opt {
+                            .Some(sz) => dst.size = .Some(sz),
+                            .None => fail ArchiveError.CorruptArchive { reason: "invalid PAX size value" },
+                        }
+                    }
+                }
+            }
+        }
+        pos = rec_end
+    }
+}
+
+priv fn TarExtractor.apply_meta_buffer(mut t: TarExtractor) fails { ArchiveError } {
+    let bytes = t.meta_buf.view_of()
+    match t.meta_kind {
+        .GnuLongName => {
+            let name = tar_trim_trailing_nul_utf8(bytes)?
+            if name.len() > t.options.limits.max_path_bytes {
+                fail ArchiveError.PathTooLong { actual: name.len(), max: t.options.limits.max_path_bytes }
+            }
+            t.gnu_long_name = .Some(name)
+        },
+        .GnuLongLink => {
+            let link = tar_trim_trailing_nul_utf8(bytes)?
+            if link.len() > t.options.limits.max_path_bytes {
+                fail ArchiveError.PathTooLong { actual: link.len(), max: t.options.limits.max_path_bytes }
+            }
+            t.gnu_long_link = .Some(link)
+        },
+        .PaxNext => tar_parse_pax_records(bytes, mut t.pax_next)?,
+        .PaxGlobal => tar_parse_pax_records(bytes, mut t.pax_global)?,
+        .None => (),
+    }
+    t.meta_buf.clear()
+    t.meta_kind = .None
+}
+
+priv fn TarExtractor.handle_header(mut t: TarExtractor, block: [u8]) needs { std.sys.Fs } fails { ArchiveError } {
+    if tar_is_zero_block(block) {
+        t.zero_blocks += 1u64
+        if t.zero_blocks >= 2u64 {
+            t.phase = .Eof
+        }
+        return ()
+    }
+    t.zero_blocks = 0u64
+    if !tar_verify_checksum(block) {
+        fail ArchiveError.CorruptArchive { reason: "tar header checksum mismatch" }
+    }
+    let typeflag = block[156u64]
+    let .Some(hdr_mode) = tar_parse_octal(block[100u64..108u64]) else {
+        fail ArchiveError.CorruptArchive { reason: "invalid tar mode field" }
+    }
+    let .Some(hdr_size) = tar_parse_size(block[124u64..136u64]) else {
+        fail ArchiveError.CorruptArchive { reason: "invalid tar size field" }
+    }
+    let pad = if hdr_size % 512u64 == 0u64 { 0u64 } else { 512u64 - (hdr_size % 512u64) }
+
+    // Extended metadata entries ('L', 'K', 'x', 'g').
+    if typeflag == 76u8 || typeflag == 75u8 || typeflag == 120u8 || typeflag == 103u8 {
+        t.entries += 1u64
+        if t.entries > t.options.limits.max_entries {
+            fail ArchiveError.TooManyEntries { max: t.options.limits.max_entries }
+        }
+        if hdr_size > MAX_TAR_META_ENTRY_BYTES {
+            fail ArchiveError.PathTooLong { actual: hdr_size, max: MAX_TAR_META_ENTRY_BYTES }
+        }
+        let max_meta_total = std.num.min<u64>(MAX_TAR_META_TOTAL_BYTES, t.options.limits.max_extracted_bytes)
+        if sat_add_u64(t.meta_bytes_total, hdr_size) > max_meta_total {
+            fail ArchiveError.ExtractedBytesExceeded { max: t.options.limits.max_extracted_bytes }
+        }
+        t.meta_bytes_total = sat_add_u64(t.meta_bytes_total, hdr_size)
+        t.meta_buf.clear()
+        t.meta_kind = match typeflag {
+            76u8 => .GnuLongName,
+            75u8 => .GnuLongLink,
+            120u8 => .PaxNext,
+            _ => .PaxGlobal,
+        }
+        t.remaining_body = hdr_size
+        t.remaining_pad = pad
+        if hdr_size == 0u64 {
+            t.apply_meta_buffer()?
+            t.phase = .Header
+        } else {
+            t.phase = .MetaBody
+        }
+        return ()
+    }
+
+    // Resolve effective path, linkname, and size from PAX > GNU > USTAR header.
+    let raw_name = tar_cstr_utf8(block[0u64..100u64])?
+    let is_ustar = block[257u64] == 117u8 && block[258u64] == 115u8 && block[259u64] == 116u8
+        && block[260u64] == 97u8 && block[261u64] == 114u8
+    let header_path = if is_ustar {
+        let prefix = tar_cstr_utf8(block[345u64..500u64])?
+        if prefix.is_empty() { raw_name } else { "${prefix}/${raw_name}" }
+    } else {
+        raw_name
+    }
+    let header_link = tar_cstr_utf8(block[157u64..257u64])?
+
+    let pax_next = std.mem.replace(mut t.pax_next, TarPaxOverrides {})
+    let gnu_name = std.mem.replace(mut t.gnu_long_name, .None)
+    let gnu_link = std.mem.replace(mut t.gnu_long_link, .None)
+
+    let eff_path = match pax_next.path {
+        .Some(p) => p,
+        .None => match gnu_name {
+            .Some(p) => p,
+            .None => match t.pax_global.path {
+                .Some(p) => p.clone(),
+                .None => header_path,
+            },
+        },
+    }
+    let eff_link = match pax_next.linkpath {
+        .Some(l) => l,
+        .None => match gnu_link {
+            .Some(l) => l,
+            .None => match t.pax_global.linkpath {
+                .Some(l) => l.clone(),
+                .None => header_link,
+            },
+        },
+    }
+    let eff_size = match pax_next.size {
+        .Some(s) => s,
+        .None => match t.pax_global.size {
+            .Some(s) => s,
+            .None => hdr_size,
+        },
+    }
+    let eff_pad = if eff_size % 512u64 == 0u64 { 0u64 } else { 512u64 - (eff_size % 512u64) }
+
+    // Enforce entry count limit before inspecting further.
+    t.entries += 1u64
+    if t.entries > t.options.limits.max_entries {
+        fail ArchiveError.TooManyEntries { max: t.options.limits.max_entries }
+    }
+
+    // Validate path BEFORE stripping components so traversal cannot hide behind strip_components.
+    let comps_opt = sanitize_archive_components(
+        eff_path,
+        t.options.limits.max_path_bytes,
+        t.options.strip_components,
+    )?
+
+    // Regular file ('0' or '\0').
+    if typeflag == 48u8 || typeflag == 0u8 {
+        if eff_size > t.options.limits.max_single_file_bytes {
+            fail ArchiveError.FileTooLarge {
+                path: eff_path,
+                actual: eff_size,
+                max: t.options.limits.max_single_file_bytes,
+            }
+        }
+        if sat_add_u64(t.extracted_bytes, eff_size) > t.options.limits.max_extracted_bytes {
+            fail ArchiveError.ExtractedBytesExceeded { max: t.options.limits.max_extracted_bytes }
+        }
+        match move comps_opt {
+            .None => {
+                // Stripped file: discard body while still counting against extracted limit.
+                t.extracted_bytes += eff_size
+                t.remaining_body = eff_size
+                t.remaining_pad = eff_pad
+                t.phase = if eff_size > 0u64 { .SkipBody } else if eff_pad > 0u64 { .Padding } else { .Header }
+            },
+            .Some(comps) => {
+                let perm = sanitized_file_mode((hdr_mode & 0o777u64).to_u32())
+                let fd = open_extracted_file(t.dest_dir, comps, perm)?
+                t.extracted_bytes += eff_size
+                if eff_size == 0u64 {
+                    std.sys.Fs.close_quiet(move fd)
+                    t.remaining_body = 0u64
+                    t.remaining_pad = eff_pad
+                    t.phase = if eff_pad > 0u64 { .Padding } else { .Header }
+                } else {
+                    t.active_path = join_dest_path(t.dest_dir, comps)
+                    t.set_active(move fd)
+                    t.remaining_body = eff_size
+                    t.remaining_pad = eff_pad
+                    t.phase = .FileBody
+                }
+            },
+        }
+        return ()
+    }
+
+    // Directory ('5').
+    if typeflag == 53u8 {
+        if eff_size != 0u64 {
+            fail ArchiveError.CorruptArchive { reason: "tar directory entry has non-zero size" }
+        }
+        if comps_opt is .Some(comps) {
+            let _ = ensure_safe_dirs(t.dest_dir, comps, comps.len())?
+        }
+        t.remaining_body = 0u64
+        t.remaining_pad = 0u64
+        t.phase = .Header
+        return ()
+    }
+
+    // Symbolic link ('2').
+    if typeflag == 50u8 {
+        if eff_size != 0u64 {
+            fail ArchiveError.CorruptArchive { reason: "tar symlink entry has non-zero size" }
+        }
+        if comps_opt is .Some(comps) {
+            create_extracted_symlink(t.dest_dir, comps, eff_link, t.options.limits.max_path_bytes)?
+        }
+        t.remaining_body = 0u64
+        t.remaining_pad = 0u64
+        t.phase = .Header
+        return ()
+    }
+
+    // Hard link ('1').
+    if typeflag == 49u8 {
+        if eff_size != 0u64 {
+            fail ArchiveError.CorruptArchive { reason: "tar hardlink entry has non-zero size" }
+        }
+        if comps_opt is .Some(comps) {
+            create_extracted_hardlink(t.dest_dir, t.dest_canonical, comps, eff_link, t.options)?
+        }
+        t.remaining_body = 0u64
+        t.remaining_pad = 0u64
+        t.phase = .Header
+        return ()
+    }
+
+    // Any other tar entry type (FIFOs, block/char devices, unknown extensions) is refused.
+    fail ArchiveError.UnsupportedEntry {
+        path: eff_path,
+        reason: "unsupported tar entry typeflag ($typeflag)",
+    }
+}
+
+priv fn TarExtractor.feed(mut t: TarExtractor, chunk: [u8]) needs { std.sys.Fs } fails { ArchiveError } {
+    let off: u64 = 0u64
+    let max_trailing_zeros = std.num.max<u64>(10240u64, std.num.min<u64>(65536u64, t.options.limits.max_extracted_bytes))
+    while off < chunk.len {
+        match t.phase {
+            .Eof => {
+                // Allow bounded standard tar trailing zero padding; reject zero-flood bombs.
+                for i in off..chunk.len {
+                    if chunk[i] != 0u8 {
+                        fail ArchiveError.CorruptArchive { reason: "unexpected non-zero data after tar EOF" }
+                    }
+                }
+                t.trailing_zero_bytes = sat_add_u64(t.trailing_zero_bytes, chunk.len - off)
+                if t.trailing_zero_bytes > max_trailing_zeros {
+                    fail ArchiveError.ExtractedBytesExceeded { max: t.options.limits.max_extracted_bytes }
+                }
+                off = chunk.len
+            },
+            .Header => {
+                let need = 512u64 - t.header_buf.len()
+                let avail = chunk.len - off
+                if t.header_buf.is_empty() && avail >= 512u64 {
+                    t.handle_header(chunk[off..off + 512u64])?
+                    off += 512u64
+                } else {
+                    let take = std.num.min<u64>(need, avail)
+                    for i in 0u64..take {
+                        t.header_buf.push(chunk[off + i])
+                    }
+                    off += take
+                    if t.header_buf.len() == 512u64 {
+                        let block = std.mem.replace(mut t.header_buf, [])
+                        t.handle_header(block.view_of())?
+                    }
+                }
+            },
+            .FileBody => {
+                let take = std.num.min<u64>(t.remaining_body, chunk.len - off)
+                if take > 0u64 {
+                    let fd_opt = std.mem.replace(mut t.active_fd, .None)
+                    match move fd_opt {
+                        .Some(fd) => {
+                            let wrote = try std.sys.Fs.write_all(fd, chunk[off..off + take])
+                            match wrote {
+                                .Ok(_) => t.set_active(move fd),
+                                .Err(e) => {
+                                    std.sys.Fs.close_quiet(move fd)
+                                    fail archive_io_error(t.active_path, e)
+                                },
+                            }
+                        },
+                        .None => fail ArchiveError.CorruptArchive { reason: "missing file handle during tar extraction" },
+                    }
+                    off += take
+                    t.remaining_body -= take
+                }
+                if t.remaining_body == 0u64 {
+                    t.close_active()
+                    t.phase = if t.remaining_pad > 0u64 { .Padding } else { .Header }
+                }
+            },
+            .MetaBody => {
+                let take = std.num.min<u64>(t.remaining_body, chunk.len - off)
+                for i in 0u64..take {
+                    t.meta_buf.push(chunk[off + i])
+                }
+                off += take
+                t.remaining_body -= take
+                if t.remaining_body == 0u64 {
+                    t.apply_meta_buffer()?
+                    t.phase = if t.remaining_pad > 0u64 { .Padding } else { .Header }
+                }
+            },
+            .SkipBody => {
+                let take = std.num.min<u64>(t.remaining_body, chunk.len - off)
+                off += take
+                t.remaining_body -= take
+                if t.remaining_body == 0u64 {
+                    t.phase = if t.remaining_pad > 0u64 { .Padding } else { .Header }
+                }
+            },
+            .Padding => {
+                let take = std.num.min<u64>(t.remaining_pad, chunk.len - off)
+                off += take
+                t.remaining_pad -= take
+                if t.remaining_pad == 0u64 {
+                    t.phase = .Header
+                }
+            },
+        }
+    }
+}
+
+priv fn TarExtractor.finish(mut t: TarExtractor) -> ExtractStats needs { std.sys.Fs } fails { ArchiveError } {
+    t.close_active()
+    match t.phase {
+        .Eof => ExtractStats { entries: t.entries, extracted_bytes: t.extracted_bytes },
+        .Header => {
+            if !t.header_buf.is_empty() {
+                fail ArchiveError.CorruptArchive { reason: "truncated tar header at EOF" }
+            }
+            if t.zero_blocks == 0u64 && t.entries == 0u64 {
+                fail ArchiveError.CorruptArchive { reason: "empty tar stream" }
+            }
+            ExtractStats { entries: t.entries, extracted_bytes: t.extracted_bytes }
+        },
+        _ => fail ArchiveError.CorruptArchive { reason: "truncated tar entry at EOF" },
+    }
+}
+
+priv fn map_gzip_error(err: std.compress.gzip.Error, max_extracted_bytes: u64) -> ArchiveError {
+    match err {
+        .OutputTooLarge => ArchiveError.ExtractedBytesExceeded { max: max_extracted_bytes },
+        .BadMagic => ArchiveError.CorruptArchive { reason: "invalid gzip magic header" },
+        .ChecksumMismatch => ArchiveError.CorruptArchive { reason: "gzip CRC32/ISIZE checksum mismatch" },
+        .Truncated => ArchiveError.CorruptArchive { reason: "truncated gzip stream" },
+        .Corrupt => ArchiveError.CorruptArchive { reason: "corrupt gzip deflate stream" },
+    }
+}
+
+/// Verifies (when `expected_sha256` is set) and extracts a `.tar.gz` archive into `dest_dir`
+/// under strict size, entry-count, path-traversal, and symlink-containment bounds.
+pub fn extract_tar_gz(
+    data: [u8],
+    dest_dir: str,
+    options: ExtractOptions,
+) -> ExtractStats needs { std.sys.Fs } fails { ArchiveError } {
+    check_archive_preconditions(data, options)?
+    if data.len < 18u64 {
+        fail ArchiveError.CorruptArchive { reason: "gzip archive is too short" }
+    }
+    let dest_canonical = prepare_dest_dir(dest_dir)?
+
+    // Upper bound on uncompressed tar stream bytes (file payloads + headers/padding) to stop
+    // decompression bombs even inside the gzip layer.
+    let max_meta_total = std.num.min<u64>(MAX_TAR_META_TOTAL_BYTES, options.limits.max_extracted_bytes)
+    let bounded_entries = std.num.min<u64>(
+        options.limits.max_entries,
+        sat_add_u64(options.limits.max_extracted_bytes / 512u64, 4096u64),
+    )
+    let tar_overhead = sat_add_u64(sat_add_u64(sat_mul_u64(bounded_entries, 1024u64), max_meta_total), 65536u64)
+    let max_tar_bytes = sat_add_u64(options.limits.max_extracted_bytes, tar_overhead)
+
+    let dec = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: max_tar_bytes })
+    let extractor = TarExtractor {
+        dest_dir: dest_dir.clone(),
+        dest_canonical,
+        options: options.clone(),
+    }
+    let out: Vec<u8> = Vec.with_capacity(GZIP_STREAM_CHUNK_BYTES)
+
+    let run_res: Result<ExtractStats, ArchiveError> = try {
+        let pos: u64 = 0u64
+        let total_decoded_bytes: u64 = 0u64
+        while pos < data.len {
+            let end = std.num.min<u64>(pos + GZIP_STREAM_CHUNK_BYTES, data.len)
+            let step_res = try dec.push_bounded(data[pos..end], GZIP_STREAM_CHUNK_BYTES, mut out)
+            let (taken, produced) = match step_res {
+                .Ok(pair) => pair,
+                .Err(ge) => fail map_gzip_error(ge, options.limits.max_extracted_bytes),
+            }
+            if taken == 0u64 && produced == 0u64 {
+                fail ArchiveError.CorruptArchive { reason: "gzip decoder made no progress" }
+            }
+            pos += taken
+            if produced > 0u64 {
+                total_decoded_bytes = sat_add_u64(total_decoded_bytes, produced)
+                if total_decoded_bytes > max_tar_bytes {
+                    fail ArchiveError.ExtractedBytesExceeded { max: options.limits.max_extracted_bytes }
+                }
+                extractor.feed(out.view_of())?
+                out.clear()
+            }
+            // Drain any buffered decompressed output before supplying the next input chunk.
+            loop {
+                let drain_res = try dec.push_bounded(b"", GZIP_STREAM_CHUNK_BYTES, mut out)
+                let (_, drained) = match drain_res {
+                    .Ok(pair) => pair,
+                    .Err(ge) => fail map_gzip_error(ge, options.limits.max_extracted_bytes),
+                }
+                if drained == 0u64 { break }
+                total_decoded_bytes = sat_add_u64(total_decoded_bytes, drained)
+                if total_decoded_bytes > max_tar_bytes {
+                    fail ArchiveError.ExtractedBytesExceeded { max: options.limits.max_extracted_bytes }
+                }
+                extractor.feed(out.view_of())?
+                out.clear()
+            }
+        }
+        while !dec.is_finished() {
+            let fin_res = try dec.finish_bounded(GZIP_STREAM_CHUNK_BYTES, mut out)
+            let made = match fin_res {
+                .Ok(n) => n,
+                .Err(ge) => fail map_gzip_error(ge, options.limits.max_extracted_bytes),
+            }
+            if made > 0u64 {
+                total_decoded_bytes = sat_add_u64(total_decoded_bytes, made)
+                if total_decoded_bytes > max_tar_bytes {
+                    fail ArchiveError.ExtractedBytesExceeded { max: options.limits.max_extracted_bytes }
+                }
+                extractor.feed(out.view_of())?
+                out.clear()
+            } else if !dec.is_finished() {
+                fail ArchiveError.CorruptArchive { reason: "gzip stream did not reach completion" }
+            }
+        }
+        extractor.finish()?
+    }
+    extractor.destroy()
+    match move run_res {
+        .Ok(stats) => stats,
+        .Err(err) => fail err,
+    }
+}
+
+// ---- Bounded ZIP extractor (EOCD + Central Directory + Local Header, Stored + Deflate) ----
+
+priv const ZIP_EOCD_SIG: u32 = 0x06054B50u32
+priv const ZIP_CD_SIG: u32 = 0x02014B50u32
+priv const ZIP_LOCAL_SIG: u32 = 0x04034B50u32
+priv const ZIP_METHOD_STORED: u16 = 0u16
+priv const ZIP_METHOD_DEFLATE: u16 = 8u16
+
+priv fn find_zip_eocd(data: [u8]) -> Option<u64> {
+    if data.len < 22u64 { return .None }
+    let min_pos = if data.len > (22u64 + 65535u64) { data.len - 22u64 - 65535u64 } else { 0u64 }
+    let pos = data.len - 22u64
+    loop {
+        if std.bytes.load_u32_le(data, pos) == ZIP_EOCD_SIG {
+            let comment_len = std.bytes.load_u16_le(data, pos + 20u64).to_u64()
+            if pos + 22u64 + comment_len == data.len {
+                return .Some(pos)
+            }
+        }
+        if pos == min_pos { break }
+        pos -= 1u64
+    }
+    .None
+}
+
+priv fn decode_zip_entry_payload(
+    comp_slice: [u8],
+    method: u16,
+    comp_size: u64,
+    uncomp_size: u64,
+    entry_cap: u64,
+    remaining_total: u64,
+    is_symlink: bool,
+    raw_name: str,
+    limits: ArchiveLimits,
+) -> Vec<u8> fails { ArchiveError } {
+    if method == ZIP_METHOD_STORED {
+        if comp_size != uncomp_size {
+            fail ArchiveError.CorruptArchive { reason: "ZIP stored entry compressed/uncompressed size mismatch" }
+        }
+        if comp_size > entry_cap {
+            if limits.max_single_file_bytes < remaining_total {
+                fail ArchiveError.FileTooLarge {
+                    path: raw_name.clone(),
+                    actual: comp_size,
+                    max: limits.max_single_file_bytes,
+                }
+            }
+            fail ArchiveError.ExtractedBytesExceeded { max: limits.max_extracted_bytes }
+        }
+        let buf: Vec<u8> = Vec.with_capacity(comp_size)
+        for i in 0u64..comp_size {
+            buf.push(comp_slice[i])
+        }
+        return buf
+    }
+    try {
+        std.compress.deflate.inflate_raw(comp_slice, entry_cap)?
+    } catch {
+        std.compress.deflate.Error.OutputTooLarge => {
+            if !is_symlink && limits.max_single_file_bytes < remaining_total {
+                fail ArchiveError.FileTooLarge {
+                    path: raw_name.clone(),
+                    actual: sat_add_u64(limits.max_single_file_bytes, 1u64),
+                    max: limits.max_single_file_bytes,
+                }
+            }
+            fail ArchiveError.ExtractedBytesExceeded { max: limits.max_extracted_bytes }
+        },
+        _ => fail ArchiveError.CorruptArchive { reason: "corrupt DEFLATE stream in ZIP entry" },
+    }
+}
+
+/// Verifies (when `expected_sha256` is set) and extracts a `.zip` archive into `dest_dir`
+/// under strict size, entry-count, path-traversal, CRC-32, and symlink-containment bounds.
+pub fn extract_zip(
+    data: [u8],
+    dest_dir: str,
+    options: ExtractOptions,
+) -> ExtractStats needs { std.sys.Fs } fails { ArchiveError } {
+    check_archive_preconditions(data, options)?
+    let .Some(eocd_pos) = find_zip_eocd(data) else {
+        fail ArchiveError.CorruptArchive { reason: "ZIP end-of-central-directory record not found" }
+    }
+    let disk_num = std.bytes.load_u16_le(data, eocd_pos + 4u64)
+    let cd_disk = std.bytes.load_u16_le(data, eocd_pos + 6u64)
+    let entries_disk = std.bytes.load_u16_le(data, eocd_pos + 8u64).to_u64()
+    let entries_total = std.bytes.load_u16_le(data, eocd_pos + 10u64).to_u64()
+    let cd_size = std.bytes.load_u32_le(data, eocd_pos + 12u64).to_u64()
+    let cd_offset = std.bytes.load_u32_le(data, eocd_pos + 16u64).to_u64()
+
+    if disk_num != 0u16 || cd_disk != 0u16 || entries_disk != entries_total {
+        fail ArchiveError.CorruptArchive { reason: "multi-disk ZIP archives are not supported" }
+    }
+    if entries_total == 0xFFFFu64 || cd_size == 0xFFFFFFFFu64 || cd_offset == 0xFFFFFFFFu64 {
+        fail ArchiveError.CorruptArchive { reason: "ZIP64 archives are not supported" }
+    }
+    if entries_total > options.limits.max_entries {
+        fail ArchiveError.TooManyEntries { max: options.limits.max_entries }
+    }
+    if cd_offset > eocd_pos || cd_size > (eocd_pos - cd_offset) {
+        fail ArchiveError.CorruptArchive { reason: "ZIP central directory extends past EOCD" }
+    }
+
+    let _dest_canonical = prepare_dest_dir(dest_dir)?
+    let cd_end = cd_offset + cd_size
+    let cursor = cd_offset
+    let entries: u64 = 0u64
+    let extracted_bytes: u64 = 0u64
+
+    while cursor < cd_end {
+        if cd_end - cursor < 46u64 {
+            fail ArchiveError.CorruptArchive { reason: "truncated ZIP central directory header" }
+        }
+        if std.bytes.load_u32_le(data, cursor) != ZIP_CD_SIG {
+            fail ArchiveError.CorruptArchive { reason: "invalid ZIP central directory signature" }
+        }
+        entries += 1u64
+        if entries > options.limits.max_entries {
+            fail ArchiveError.TooManyEntries { max: options.limits.max_entries }
+        }
+
+        let version_made_by = std.bytes.load_u16_le(data, cursor + 4u64)
+        let flags = std.bytes.load_u16_le(data, cursor + 8u64)
+        let method = std.bytes.load_u16_le(data, cursor + 10u64)
+        let expected_crc = std.bytes.load_u32_le(data, cursor + 16u64)
+        let comp_size = std.bytes.load_u32_le(data, cursor + 20u64).to_u64()
+        let uncomp_size = std.bytes.load_u32_le(data, cursor + 24u64).to_u64()
+        let name_len = std.bytes.load_u16_le(data, cursor + 28u64).to_u64()
+        let extra_len = std.bytes.load_u16_le(data, cursor + 30u64).to_u64()
+        let comment_len = std.bytes.load_u16_le(data, cursor + 32u64).to_u64()
+        let ext_attr = std.bytes.load_u32_le(data, cursor + 38u64)
+        let local_offset = std.bytes.load_u32_le(data, cursor + 42u64).to_u64()
+
+        let header_total = 46u64 + name_len + extra_len + comment_len
+        if header_total > cd_end - cursor {
+            fail ArchiveError.CorruptArchive { reason: "ZIP central directory entry overflows table" }
+        }
+        if name_len > options.limits.max_path_bytes {
+            fail ArchiveError.PathTooLong { actual: name_len, max: options.limits.max_path_bytes }
+        }
+        let cd_name_start = cursor + 46u64
+        let name_res = try std.text.from_utf8_slice(data[cd_name_start..cd_name_start + name_len])
+        let raw_name = match name_res {
+            .Ok(s) => s,
+            .Err(_) => fail ArchiveError.CorruptArchive { reason: "invalid UTF-8 in ZIP entry name" },
+        }
+        cursor += header_total
+
+        if (flags & 1u16) != 0u16 {
+            fail ArchiveError.UnsupportedEntry { path: raw_name, reason: "encrypted ZIP entry" }
+        }
+        if method != ZIP_METHOD_STORED && method != ZIP_METHOD_DEFLATE {
+            fail ArchiveError.UnsupportedEntry {
+                path: raw_name,
+                reason: "unsupported ZIP compression method ($method)",
+            }
+        }
+
+        // Validate path BEFORE stripping components.
+        let comps_opt = sanitize_archive_components(
+            raw_name,
+            options.limits.max_path_bytes,
+            options.strip_components,
+        )?
+
+        let creator_os = (version_made_by >> 8u16) & 0xFFu16
+        let has_unix_mode = creator_os == 3u16 || creator_os == 19u16
+        let unix_mode: u32 = if has_unix_mode { ext_attr >> 16u32 } else { 0u32 }
+        let unix_type: u32 = (unix_mode >> 12u32) & 0xFu32
+        let is_symlink = has_unix_mode && unix_type == 0xAu32
+        let is_dir = raw_name.ends_with("/") || (has_unix_mode && unix_type == 0x4u32)
+        if has_unix_mode && unix_type != 0u32 && unix_type != 0x8u32 && unix_type != 0x4u32 && unix_type != 0xAu32 {
+            fail ArchiveError.UnsupportedEntry {
+                path: raw_name,
+                reason: "unsupported Unix file type in ZIP entry",
+            }
+        }
+
+        // Verify local file header bounds and LFH-vs-CD consistency.
+        if local_offset > cd_offset || cd_offset - local_offset < 30u64 {
+            fail ArchiveError.CorruptArchive { reason: "ZIP local header offset out of bounds" }
+        }
+        if std.bytes.load_u32_le(data, local_offset) != ZIP_LOCAL_SIG {
+            fail ArchiveError.CorruptArchive { reason: "invalid ZIP local file header signature" }
+        }
+        let local_method = std.bytes.load_u16_le(data, local_offset + 8u64)
+        if local_method != method {
+            fail ArchiveError.CorruptArchive { reason: "ZIP local header compression method does not match central directory" }
+        }
+        let local_name_len = std.bytes.load_u16_le(data, local_offset + 26u64).to_u64()
+        let local_extra_len = std.bytes.load_u16_le(data, local_offset + 28u64).to_u64()
+        let data_start = sat_add_u64(sat_add_u64(local_offset, 30u64), sat_add_u64(local_name_len, local_extra_len))
+        if data_start > cd_offset || comp_size > cd_offset - data_start {
+            fail ArchiveError.CorruptArchive { reason: "ZIP compressed payload extends past central directory" }
+        }
+        if local_name_len != name_len {
+            fail ArchiveError.CorruptArchive { reason: "ZIP local header filename length does not match central directory" }
+        }
+        let lfh_name_start = local_offset + 30u64
+        for i in 0u64..name_len {
+            if data[cd_name_start + i] != data[lfh_name_start + i] {
+                fail ArchiveError.CorruptArchive { reason: "ZIP local header filename does not match central directory" }
+            }
+        }
+
+        if is_dir {
+            if comps_opt is .Some(comps) {
+                let _ = ensure_safe_dirs(dest_dir, comps, comps.len())?
+            }
+            continue
+        }
+
+        // Compute strict per-entry output cap before inflating (never trusting uncomp_size alone).
+        let remaining_total = if options.limits.max_extracted_bytes >= extracted_bytes {
+            options.limits.max_extracted_bytes - extracted_bytes
+        } else {
+            0u64
+        }
+        if uncomp_size > options.limits.max_single_file_bytes {
+            fail ArchiveError.FileTooLarge {
+                path: raw_name,
+                actual: uncomp_size,
+                max: options.limits.max_single_file_bytes,
+            }
+        }
+        if uncomp_size > remaining_total {
+            fail ArchiveError.ExtractedBytesExceeded { max: options.limits.max_extracted_bytes }
+        }
+        let entry_cap = if is_symlink {
+            std.num.min<u64>(options.limits.max_path_bytes, std.num.min<u64>(options.limits.max_single_file_bytes, remaining_total))
+        } else {
+            std.num.min<u64>(options.limits.max_single_file_bytes, remaining_total)
+        }
+
+        let comp_slice = data[data_start..data_start + comp_size]
+        let payload = decode_zip_entry_payload(
+            comp_slice,
+            method,
+            comp_size,
+            uncomp_size,
+            entry_cap,
+            remaining_total,
+            is_symlink,
+            raw_name,
+            options.limits,
+        )?
+
+        if payload.len() != uncomp_size {
+            fail ArchiveError.CorruptArchive { reason: "ZIP entry decompressed size does not match header" }
+        }
+        if std.hash.crc32(payload.view_of()) != expected_crc {
+            fail ArchiveError.CorruptArchive { reason: "ZIP entry CRC-32 mismatch" }
+        }
+        extracted_bytes += payload.len()
+
+        if comps_opt is .Some(comps) {
+            if is_symlink {
+                let target_res = try std.text.from_utf8_slice(payload.view_of())
+                let target = match target_res {
+                    .Ok(s) => s,
+                    .Err(_) => fail ArchiveError.CorruptArchive { reason: "non-UTF-8 symlink target in ZIP" },
+                }
+                create_extracted_symlink(dest_dir, comps, target, options.limits.max_path_bytes)?
+            } else {
+                let perm = if has_unix_mode {
+                    sanitized_file_mode(unix_mode & 0o777u32)
+                } else {
+                    0o644u32
+                }
+                let fd = open_extracted_file(dest_dir, comps, perm)?
+                let out_path = join_dest_path(dest_dir, comps)
+                let wrote = try std.sys.Fs.write_all(fd, payload.view_of())
+                std.sys.Fs.close_quiet(move fd)
+                match wrote {
+                    .Ok(_) => (),
+                    .Err(e) => fail archive_io_error(out_path, e),
+                }
+            }
+        }
+    }
+
+    if entries != entries_total {
+        fail ArchiveError.CorruptArchive { reason: "ZIP central directory entry count mismatch" }
+    }
+    ExtractStats { entries, extracted_bytes }
+}
+
+/// Extracts either a `.zip` (`is_zip == true`) or `.tar.gz` (`is_zip == false`) archive into
+/// `dest_dir` under `options`.
+pub fn extract_archive(
+    data: [u8],
+    dest_dir: str,
+    is_zip: bool,
+    options: ExtractOptions,
+) -> ExtractStats needs { std.sys.Fs } fails { ArchiveError } {
+    if is_zip {
+        extract_zip(data, dest_dir, options)?
+    } else {
+        extract_tar_gz(data, dest_dir, options)?
+    }
+}

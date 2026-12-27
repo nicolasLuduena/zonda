@@ -239,3 +239,96 @@ test "mcp configs use acp header array schema, reject unknown fields, and redact
     assert !stdio_shown.contains("secret")
 }
 
+test "find_program_with_extra_dirs discovers user-bin tools and ignores relative, empty, and missing dirs" {
+    provide { std.sys.MemFs, std.sys.SystemProcess } {
+        std.sys.Fs.make_dir_all("/home/alice/.local/bin")?
+        std.sys.Fs.make_dir_all("/home/alice/.bun/bin")?
+        std.sys.Fs.make_dir_all("/custom/path")?
+        std.sys.Fs.make_dir_all("relative-dir")?
+        std.sys.write_text("relative-dir/codex-acp", "")?
+
+        // Relative, empty, and non-existent extra dirs are ignored.
+        assert find_program_with_extra_dirs("codex-acp", "", ["", "relative-dir", "/no/such/dir"]).is_none()
+
+        // Discovers binary in extra_dirs when PATH is empty.
+        std.sys.write_text("/home/alice/.local/bin/codex-acp", "")?
+        assert find_program_with_extra_dirs("codex-acp", "", ["/no/such/dir", "/home/alice/.local/bin"])
+            == .Some("/home/alice/.local/bin/codex-acp")
+
+        // PATH takes precedence over extra_dirs when present in both.
+        std.sys.write_text("/custom/path/codex-acp", "")?
+        assert find_program_with_extra_dirs("codex-acp", "/custom/path", ["/home/alice/.local/bin"])
+            == .Some("/custom/path/codex-acp")
+
+        // Pure find_program_in_path_list / find_program_on_path NEVER inspect extra user-bin dirs.
+        let env_home_only = std.sys.EnvMap.from([("HOME", "/home/alice"), ("PATH", "")])?
+        provide { std.sys.Env.Fixed(env_home_only) } {
+            assert find_program_on_path("codex-acp").is_none()
+            assert find_program_in_path_list("codex-acp", "").is_none()
+
+            let dirs = standard_user_bin_dirs()
+            assert dirs.contains("/home/alice/.local/bin")
+            assert dirs.contains("/home/alice/.bun/bin")
+            assert dirs.contains("/opt/homebrew/bin")
+            assert dirs.contains("/usr/local/bin")
+
+            // AgentProfile.locate_program and for_kind_with_preference discover ~/.local/bin.
+            let prof = AgentProfile.for_kind_with_preference(.Codex, .None, .Auto)?
+            assert prof.program == "codex-acp"
+            assert prof.locate_program() == .Some("/home/alice/.local/bin/codex-acp")
+        }
+
+        // Relative HOME is never added to standard_user_bin_dirs.
+        let env_rel_home = std.sys.EnvMap.from([("HOME", "relative-home")])?
+        provide { std.sys.Env.Fixed(env_rel_home) } {
+            let dirs = standard_user_bin_dirs()
+            for d in dirs {
+                assert std.path.is_abs_in(std.path.host_flavor(), d)
+            }
+        }
+    }
+}
+
+test "for_kind_with_preference_and_sibling threads sibling_dir into managed Node PATH injection" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("profile_sibling_")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let agents = std.path.join(root, "agents")
+        let sibling_dir = std.path.join(root, "bundled_daemon")
+        let sibling_bin_dir = std.path.join(sibling_dir, "runtime/node/bin")
+        write_exec(std.path.join(sibling_bin_dir, "node"), "#!/bin/sh\nexit 0\n")?
+        write_exec(std.path.join(sibling_bin_dir, "npm"), "#!/bin/sh\nexit 0\n")?
+
+        let managed_bin = std.path.join(agents, "codex/1.0.0/node_modules/.bin/codex-acp")
+        write_exec(managed_bin, "#!/bin/sh\nexit 0\n")?
+        std.sys.Fs.write(
+            std.path.join(agents, "codex/metadata.json"),
+            std.bytes.of_str("{\"installed_version\":\"1.0.0\",\"available_version\":\"1.0.0\"}"),
+        )?
+
+        let empty_env = std.sys.EnvMap.from([("PATH", "")])?
+        provide { std.sys.Env.Fixed(move empty_env) } {
+            let prof = AgentProfile.for_kind_with_preference_and_sibling(
+                .Codex,
+                .Some(agents),
+                .Some(sibling_dir),
+                .Auto,
+            )?
+            assert prof.program == managed_bin
+            assert prof.env.lookup("PATH") == .Some(sibling_bin_dir)
+        }
+    }
+}
+
+test "lookup_env_path_with_case handles case-sensitive Unix and case-insensitive Windows PATH keys" {
+    let env: Map<str, str> = Map.new()
+    env.insert("Path", "C:\\custom\\bin")
+    assert lookup_env_path_with_case(env, false) is .None
+    assert lookup_env_path_with_case(env, true) == .Some("C:\\custom\\bin")
+
+    env.insert("PATH", "/usr/bin")
+    assert lookup_env_path_with_case(env, false) == .Some("/usr/bin")
+    assert lookup_env_path_with_case(env, true) == .Some("/usr/bin")
+}

@@ -1,0 +1,872 @@
+/// Unit and offline loopback-TLS adversarial tests for `chat_settings/download.blood`.
+namespace zondad
+
+test "agent_download host allowlist accepts exact trusted hosts case-insensitively and rejects lookalikes" {
+    let prod = AgentDownloadConfig.production()
+    assert prod.allows_host("nodejs.org")
+    assert prod.allows_host("NodeJS.ORG")
+    assert prod.allows_host("cdn.agentclientprotocol.com")
+    assert prod.allows_host("CDN.AgentClientProtocol.COM")
+    assert prod.allows_host("github.com")
+    assert prod.allows_host("GitHub.COM")
+    assert prod.allows_host("objects.githubusercontent.com")
+    assert prod.allows_host("release-assets.githubusercontent.com")
+
+    assert !prod.allows_host("")
+    assert !prod.allows_host("evil-nodejs.org")
+    assert !prod.allows_host("nodejs.org.evil.com")
+    assert !prod.allows_host("sub.nodejs.org")
+    assert !prod.allows_host("nodejs.org.")
+    assert !prod.allows_host("api.github.com")
+    assert !prod.allows_host("raw.githubusercontent.com")
+    assert !prod.allows_host("github.com.attacker.example")
+    assert !prod.allows_host("127.0.0.1")
+    assert !prod.allows_host("localhost")
+
+    assert prod.allowed_hosts.len() == 5
+    assert !prod.allow_loopback
+    assert prod.max_redirects == MAX_DOWNLOAD_REDIRECTS
+    assert prod.tls == zonda.https_client.TlsConfig.system()
+
+    // Valid trusted URLs (including mixed-case host and presigned query parameters).
+    let p_node = validate_download_target_url(
+        "https://NodeJS.ORG/dist/v24.14.0/node-v24.14.0-linux-x64.tar.xz",
+        prod,
+    )?
+    assert p_node.is_https
+    assert p_node.host == "NodeJS.ORG"
+
+    let p_gh = validate_download_target_url(
+        "https://release-assets.githubusercontent.com/github-production-release-asset/123/tool.tar.gz?X-Amz-Credential=abc&X-Amz-Signature=deadbeef&token=ephemeral",
+        prod,
+    )?
+    assert p_gh.is_https
+    assert p_gh.host == "release-assets.githubusercontent.com"
+
+    // Reject lookalikes, plain http, file scheme, userinfo, and SSRF loopback/private targets.
+    let bad_urls: Vec<str> = [
+        "https://evil-nodejs.org/node.tar.xz",
+        "https://nodejs.org.evil.com/node.tar.xz",
+        "https://sub.nodejs.org/node.tar.xz",
+        "http://nodejs.org/dist/v24.14.0/node.tar.xz",
+        "file:///etc/passwd",
+        "https://user@nodejs.org/dist/v24.14.0/node.tar.xz",
+        "https://user:pass@github.com/org/repo/releases/download/v1/a.tar.gz",
+        "https://nodejs.org@evil.example/a.tar.gz",
+        "https://127.0.0.1/node.tar.xz",
+        "https://localhost/node.tar.xz",
+        "https://[::1]/node.tar.xz",
+        "https://169.254.169.254/latest/meta-data",
+        "https://10.0.0.1/internal.tar.gz",
+    ]
+    for bad in bad_urls {
+        assert (try validate_download_target_url(bad, prod)).is_err()
+    }
+
+    // Even when `allow_loopback` is enabled for tests, plain `http://` and private/metadata IPs
+    // are still rejected.
+    let loopback_cfg = AgentDownloadConfig {
+        allowed_hosts: ["127.0.0.1", "localhost", "10.0.0.1", "169.254.169.254"],
+        allow_loopback: true,
+    }
+    assert (try validate_download_target_url("https://127.0.0.1:8443/archive.tar.gz", loopback_cfg)).is_ok()
+    assert (try validate_download_target_url("http://127.0.0.1:8443/archive.tar.gz", loopback_cfg)).is_err()
+    assert (try validate_download_target_url("http://localhost:8443/archive.tar.gz", loopback_cfg)).is_err()
+    assert (try validate_download_target_url("https://10.0.0.1/archive.tar.gz", loopback_cfg)).is_err()
+    assert (try validate_download_target_url("https://169.254.169.254/latest", loopback_cfg)).is_err()
+}
+
+test "agent_download redirect resolution and validation enforces allowlist and https" {
+    let prod = AgentDownloadConfig.production()
+
+    // 1. Relative redirect against origin.
+    let node_url = "https://nodejs.org/dist/latest/node.tar.xz"
+    let node_parsed = validate_download_target_url(node_url, prod)?
+    let (rel_url, rel_parsed) = resolve_and_validate_download_redirect(
+        node_url,
+        node_parsed,
+        "  /dist/v24.14.0/node-v24.14.0-linux-x64.tar.xz  ",
+        prod,
+    )?
+    assert rel_url == "https://nodejs.org/dist/v24.14.0/node-v24.14.0-linux-x64.tar.xz"
+    assert rel_parsed.host == "nodejs.org"
+
+    // 2. Relative redirect preserves non-default port for loopback tests.
+    let lb_cfg = AgentDownloadConfig {
+        allowed_hosts: ["127.0.0.1"],
+        allow_loopback: true,
+    }
+    let lb_url = "https://127.0.0.1:9443/start"
+    let lb_parsed = validate_download_target_url(lb_url, lb_cfg)?
+    let (lb_rel_url, lb_rel_parsed) = resolve_and_validate_download_redirect(
+        lb_url,
+        lb_parsed,
+        "/step2?part=1",
+        lb_cfg,
+    )?
+    assert lb_rel_url == "https://127.0.0.1:9443/step2?part=1"
+    assert lb_rel_parsed.port == 9443u16
+
+    // 3. Cross-host redirect to allowed host (github.com -> release-assets.githubusercontent.com).
+    let gh_url = "https://github.com/org/agent/releases/download/v1.0.0/agent.tar.gz"
+    let gh_parsed = validate_download_target_url(gh_url, prod)?
+    let (gh_next, gh_next_parsed) = resolve_and_validate_download_redirect(
+        gh_url,
+        gh_parsed,
+        "https://release-assets.githubusercontent.com/asset/agent.tar.gz?X-Amz-Signature=abc123",
+        prod,
+    )?
+    assert gh_next == "https://release-assets.githubusercontent.com/asset/agent.tar.gz?X-Amz-Signature=abc123"
+    assert gh_next_parsed.host == "release-assets.githubusercontent.com"
+
+    // 4. Reject untrusted host, lookalike host, http:// downgrade, protocol-relative, userinfo,
+    // non-origin-relative paths, and control characters.
+    let bad_locations: Vec<str> = [
+        "https://evil.example/agent.tar.gz",
+        "https://release-assets.githubusercontent.com.evil.example/agent.tar.gz",
+        "http://release-assets.githubusercontent.com/agent.tar.gz",
+        "HTTP://nodejs.org/dist/node.tar.xz",
+        "//evil.example/agent.tar.gz",
+        "//nodejs.org/dist/node.tar.xz",
+        "/\\evil.example/agent.tar.gz",
+        "relative/without/leading/slash.tar.gz",
+        "file:///etc/passwd",
+        "https://user@release-assets.githubusercontent.com/agent.tar.gz",
+        "",
+        "   ",
+        "/bad\r\nheader",
+    ]
+    for loc in bad_locations {
+        assert (try resolve_and_validate_download_redirect(gh_url, gh_parsed, loc, prod)).is_err()
+    }
+
+    // 5. Reject http:// downgrade on redirect even under loopback test policy.
+    assert (try resolve_and_validate_download_redirect(
+        lb_url,
+        lb_parsed,
+        "http://127.0.0.1:9443/plain",
+        lb_cfg,
+    )).is_err()
+
+    // 6. Case-insensitive Location header extraction, rejecting missing or duplicate Location.
+    let extracted = extract_download_redirect_location(
+        gh_url,
+        [
+            zonda.https_client.HttpHeader { name: "X-Other", value: "1" },
+            zonda.https_client.HttpHeader { name: "lOcAtIoN", value: "/ok" },
+        ],
+    )?
+    assert extracted == "/ok"
+    assert (try extract_download_redirect_location(gh_url, [])).is_err()
+    assert (try extract_download_redirect_location(
+        gh_url,
+        [
+            zonda.https_client.HttpHeader { name: "Location", value: "/a" },
+            zonda.https_client.HttpHeader { name: "location", value: "/b" },
+        ],
+    )).is_err()
+}
+
+test "agent_download zero timeout returns TimedOut immediately without network" {
+    provide { std.sys.Host, zonda.https_client.HttpsFfi } {
+        let res = try download_agent_archive(
+            "https://nodejs.org/dist/v24.14.0/node-v24.14.0-linux-x64.tar.xz",
+            1024,
+            0u64,
+        )
+        let .Err(err) = res else { assert false; return }
+        match err {
+            .TimedOut { seconds } => assert seconds == 0u64,
+            _ => assert false,
+        }
+
+        // Untrusted host fails closed before touching network even with non-zero timeout.
+        let bad_host = try download_agent_archive(
+            "https://evil.example/archive.tar.gz",
+            1024,
+            5_000_000_000u64,
+        )
+        let .Err(host_err) = bad_host else { assert false; return }
+        match host_err {
+            .DownloadFailed { url, detail } => {
+                assert url == "https://evil.example/archive.tar.gz"
+                assert detail.contains("not in the allowed agent download host list")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+priv struct DownloadTlsServer {
+    ca_pem: str
+    port_v4: u16
+    port_lh: u16
+    port_http: u16
+    log_path: str
+}
+
+priv fn download_tls_server_script() -> str {
+    r#"import json, os, socket, ssl, subprocess, sys, threading, time
+d = sys.argv[1]
+lh_ip = sys.argv[2]
+log_path = sys.argv[3]
+def run(cmd):
+    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+ca_key = os.path.join(d, 'ca.key')
+ca_crt = os.path.join(d, 'ca.crt')
+run(['openssl', 'ecparam', '-name', 'prime256v1', '-genkey', '-noout', '-out', ca_key])
+run(['openssl', 'req', '-x509', '-new', '-key', ca_key, '-sha256', '-days', '30',
+     '-subj', '/CN=ZondaDownloadTestCA', '-addext', 'basicConstraints=critical,CA:TRUE',
+     '-addext', 'keyUsage=critical,keyCertSign,cRLSign', '-out', ca_crt])
+leaf_key = os.path.join(d, 'leaf.key')
+leaf_csr = os.path.join(d, 'leaf.csr')
+leaf_crt = os.path.join(d, 'leaf.crt')
+leaf_ext = os.path.join(d, 'leaf.ext')
+run(['openssl', 'ecparam', '-name', 'prime256v1', '-genkey', '-noout', '-out', leaf_key])
+run(['openssl', 'req', '-new', '-key', leaf_key, '-subj', '/CN=localhost', '-out', leaf_csr])
+with open(leaf_ext, 'w') as f:
+    f.write('basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1,IP:::1\n')
+run(['openssl', 'x509', '-req', '-in', leaf_csr, '-CA', ca_crt, '-CAkey', ca_key,
+     '-CAcreateserial', '-out', leaf_crt, '-days', '30', '-sha256', '-extfile', leaf_ext])
+
+ports = {}
+log_lock = threading.Lock()
+def note(line):
+    with log_lock:
+        with open(log_path, 'a') as f:
+            f.write(line + '\n')
+
+def send_resp(conn, is_tls, status_line, headers, body):
+    head = status_line + '\r\n'
+    for k, v in headers:
+        head += f'{k}: {v}\r\n'
+    head += f'Content-Length: {len(body)}\r\n\r\n'
+    conn.sendall(head.encode('latin-1') + body)
+    if is_tls:
+        try:
+            conn.unwrap()
+        except Exception:
+            pass
+
+def handle(conn, raw_sock, is_tls):
+    try:
+        buf = b''
+        while b'\r\n\r\n' not in buf:
+            chunk = conn.recv(4096)
+            if not chunk:
+                return
+            buf += chunk
+        first = buf.split(b'\r\n', 1)[0].decode('latin-1')
+        parts = first.split(' ')
+        path = parts[1] if len(parts) > 1 else '/'
+        route = path.split('?', 1)[0]
+        note(('tls:' if is_tls else 'http:') + route)
+        if route == '/archive.bin':
+            send_resp(conn, is_tls, 'HTTP/1.1 200 OK', [('Content-Type', 'application/octet-stream')], b'ZONDA-ARCHIVE-PAYLOAD-1234')
+        elif route == '/exact-16':
+            send_resp(conn, is_tls, 'HTTP/1.1 200 OK', [], b'0123456789abcdef')
+        elif route == '/redir-rel':
+            send_resp(conn, is_tls, 'HTTP/1.1 302 Found', [('location', '/archive.bin')], b'')
+        elif route == '/hop-0':
+            send_resp(conn, is_tls, 'HTTP/1.1 301 Moved Permanently', [('Location', '/hop-1')], b'')
+        elif route == '/hop-1':
+            send_resp(conn, is_tls, 'HTTP/1.1 303 See Other', [('Location', '/hop-2')], b'')
+        elif route == '/hop-2':
+            send_resp(conn, is_tls, 'HTTP/1.1 308 Permanent Redirect', [('Location', '/archive.bin')], b'')
+        elif route == '/hop-tm-0':
+            send_resp(conn, is_tls, 'HTTP/1.1 302 Found', [('Location', '/hop-tm-1')], b'')
+        elif route == '/hop-tm-1':
+            send_resp(conn, is_tls, 'HTTP/1.1 307 Temporary Redirect', [('Location', '/hop-tm-2')], b'')
+        elif route == '/hop-tm-2':
+            send_resp(conn, is_tls, 'HTTP/1.1 302 Found', [('Location', '/hop-tm-3')], b'')
+        elif route == '/hop-tm-3':
+            send_resp(conn, is_tls, 'HTTP/1.1 302 Found', [('Location', '/never-reached')], b'')
+        elif route == '/never-reached':
+            send_resp(conn, is_tls, 'HTTP/1.1 200 OK', [], b'SHOULD-NOT-BE-FETCHED')
+        elif route == '/redir-cross-allowed':
+            target = f"https://localhost:{ports['lh']}/archive.bin?X-Amz-Signature=test"
+            send_resp(conn, is_tls, 'HTTP/1.1 302 Found', [('Location', target)], b'')
+        elif route == '/redir-untrusted':
+            send_resp(conn, is_tls, 'HTTP/1.1 302 Found', [('Location', 'https://evil.example/payload.tar.gz')], b'')
+        elif route == '/redir-presigned-fail':
+            target = f"https://localhost:{ports['lh']}/status-500?X-Amz-Signature=SUPER_SECRET_SIG&X-Amz-Security-Token=SECRET_TOK"
+            send_resp(conn, is_tls, 'HTTP/1.1 302 Found', [('Location', target)], b'')
+        elif route == '/redir-untrusted-presigned':
+            target = 'https://evil.example/payload.tar.gz?X-Amz-Signature=SUPER_SECRET_SIG&X-Amz-Security-Token=SECRET_TOK#SECRET_FRAG'
+            send_resp(conn, is_tls, 'HTTP/1.1 302 Found', [('Location', target)], b'')
+        elif route == '/redir-http-presigned':
+            target = f"http://127.0.0.1:{ports['http']}/archive.bin?X-Amz-Signature=SUPER_SECRET_SIG&X-Amz-Security-Token=SECRET_TOK"
+            send_resp(conn, is_tls, 'HTTP/1.1 302 Found', [('Location', target)], b'')
+        elif route == '/redir-http':
+            target = f"http://127.0.0.1:{ports['http']}/archive.bin"
+            send_resp(conn, is_tls, 'HTTP/1.1 302 Found', [('Location', target)], b'')
+        elif route == '/loop-a':
+            send_resp(conn, is_tls, 'HTTP/1.1 302 Found', [('Location', '/loop-b')], b'')
+        elif route == '/loop-b':
+            send_resp(conn, is_tls, 'HTTP/1.1 302 Found', [('Location', '/loop-a')], b'')
+        elif route == '/oversized':
+            body = b'A' * 4096
+            send_resp(conn, is_tls, 'HTTP/1.1 200 OK', [], body)
+        elif route == '/status-204':
+            send_resp(conn, is_tls, 'HTTP/1.1 204 No Content', [], b'')
+        elif route == '/status-404':
+            send_resp(conn, is_tls, 'HTTP/1.1 404 Not Found', [], b'missing')
+        elif route == '/status-500':
+            send_resp(conn, is_tls, 'HTTP/1.1 500 Internal Server Error', [], b'boom')
+        elif route == '/node-runtime.tar.gz':
+            p = os.path.join(d, 'node-runtime.tar.gz')
+            if os.path.isfile(p):
+                with open(p, 'rb') as f:
+                    data = f.read()
+                send_resp(conn, is_tls, 'HTTP/1.1 200 OK', [('Content-Type', 'application/gzip')], data)
+            else:
+                send_resp(conn, is_tls, 'HTTP/1.1 404 Not Found', [], b'missing')
+        elif route == '/slow':
+            time.sleep(1.5)
+            send_resp(conn, is_tls, 'HTTP/1.1 200 OK', [], b'late')
+        else:
+            send_resp(conn, is_tls, 'HTTP/1.1 404 Not Found', [], b'unknown')
+    except Exception:
+        pass
+    finally:
+        try:
+            raw_sock.close()
+        except Exception:
+            pass
+
+def start_srv(bind_ip, use_tls):
+    af = socket.AF_INET6 if ':' in bind_ip else socket.AF_INET
+    srv = socket.socket(af, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind((bind_ip, 0))
+    srv.listen(32)
+    port = srv.getsockname()[1]
+    ctx = None
+    if use_tls:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(leaf_crt, leaf_key)
+    def loop():
+        while True:
+            try:
+                raw, _ = srv.accept()
+            except OSError:
+                return
+            def worker(s):
+                try:
+                    if ctx is not None:
+                        tls = ctx.wrap_socket(s, server_side=True)
+                        handle(tls, s, True)
+                    else:
+                        handle(s, s, False)
+                except Exception:
+                    try:
+                        s.close()
+                    except Exception:
+                        pass
+            threading.Thread(target=worker, args=(raw,), daemon=True).start()
+    threading.Thread(target=loop, daemon=True).start()
+    return srv, port
+
+parent = os.getppid()
+def watch_parent():
+    while os.getppid() == parent:
+        time.sleep(0.25)
+    os._exit(0)
+threading.Thread(target=watch_parent, daemon=True).start()
+
+s_v4, p_v4 = start_srv('127.0.0.1', True)
+s_lh, p_lh = start_srv(lh_ip, True)
+s_http, p_http = start_srv('127.0.0.1', False)
+ports['v4'] = p_v4
+ports['lh'] = p_lh
+ports['http'] = p_http
+sys.stdout.write(json.dumps({'ca_crt': ca_crt, 'v4': str(p_v4), 'lh': str(p_lh), 'http': str(p_http)}) + '\n')
+sys.stdout.flush()
+sys.stdin.read()
+"#
+}
+
+priv fn start_download_tls_server(root: str) -> (std.sys.IoChild, DownloadTlsServer) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, zonda.https_client.HttpsFfi
+} fails { std.sys.IoError, zonda.https_client.HttpsError } {
+    let script_path = std.path.join(root, "download_tls_server.py")
+    let log_path = std.path.join(root, "requests.log")
+    std.sys.Fs.write_atomic(script_path, std.bytes.of_str(download_tls_server_script()))?
+    std.sys.Fs.write_atomic(log_path, [])?
+
+    let lh_ip = zonda.https_client.resolve_validated_ip(
+        "localhost",
+        443u16,
+        zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests(),
+    )?
+
+    let cmd = std.sys.command("python3")
+    cmd.args = [script_path, root.clone(), lh_ip.clone(), log_path.clone()]
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+    })?
+
+    let said = std.bytes.Bytes.new()
+    let until = std.sys.Clock.now().saturating_add(15_000_000_000u64)
+    while !std.bytes.ends_with(said.view_of(), b"\n") && std.sys.Clock.now() < until {
+        let _ = try child.read_stdout_within(mut said, 50_000_000u64)
+    }
+    let line = "${(said.to_str() ?? "").trim()}"
+    if line.is_empty() {
+        child.abort()
+        fail zonda.https_client.HttpsError.Transport { reason: "local TLS test server failed to report ports" }
+    }
+    let info_res = try zonda.https_client.parse_bounded_json(std.bytes.of_str(line).view_of())
+    let info = match info_res {
+        .Ok(v) => v,
+        .Err(e) => {
+            child.abort()
+            fail e
+        },
+    }
+    let .Some(ca_crt) = zonda.https_client.extract_json_string(info, "ca_crt") else {
+        child.abort()
+        fail zonda.https_client.HttpsError.Transport { reason: "missing ca_crt in TLS server output" }
+    }
+    let .Some(p_v4_s) = zonda.https_client.extract_json_string(info, "v4") else {
+        child.abort()
+        fail zonda.https_client.HttpsError.Transport { reason: "missing v4 port in TLS server output" }
+    }
+    let .Some(p_lh_s) = zonda.https_client.extract_json_string(info, "lh") else {
+        child.abort()
+        fail zonda.https_client.HttpsError.Transport { reason: "missing lh port in TLS server output" }
+    }
+    let .Some(p_http_s) = zonda.https_client.extract_json_string(info, "http") else {
+        child.abort()
+        fail zonda.https_client.HttpsError.Transport { reason: "missing http port in TLS server output" }
+    }
+    let ca_pem_opt: Option<str> = try std.sys.Fs.read_text(ca_crt)
+    let .Some(ca_pem) = ca_pem_opt else {
+        child.abort()
+        fail zonda.https_client.HttpsError.Transport { reason: "failed to read ephemeral CA certificate" }
+    }
+    let p_v4 = try { std.num.parse_u16(p_v4_s)? } catch { std.Malformed { .. } | std.Overflow => 0u16 }
+    let p_lh = try { std.num.parse_u16(p_lh_s)? } catch { std.Malformed { .. } | std.Overflow => 0u16 }
+    let p_http = try { std.num.parse_u16(p_http_s)? } catch { std.Malformed { .. } | std.Overflow => 0u16 }
+    (move child, DownloadTlsServer { ca_pem, port_v4: p_v4, port_lh: p_lh, port_http: p_http, log_path })
+}
+
+test "agent_download live loopback TLS covers 200 redirects bounds errors and timeouts" {
+    provide { std.sys.Host, std.tasks.PoolTasks, zonda.https_client.HttpsFfi } {
+        let td = zondad_test_temp_dir("zondad_agent_dl_")?
+        defer std.test.TempDir.close_quiet(move td)
+
+        let (child, srv) = start_download_tls_server(td.path())?
+        defer { std.sys.IoChild.abort(move child) }
+
+        let base = "https://127.0.0.1:${srv.port_v4}"
+        let tls = zonda.https_client.TlsConfig.with_custom_ca_pem(srv.ca_pem)
+        let cfg = AgentDownloadConfig {
+            allowed_hosts: ["127.0.0.1", "localhost"],
+            allow_loopback: true,
+            tls: tls.clone(),
+            max_redirects: MAX_DOWNLOAD_REDIRECTS,
+        }
+        let timeout_ns: u64 = 10_000_000_000
+
+        // 1. Direct 200 download.
+        let body = download_agent_archive_with_config("$base/archive.bin", 4096, timeout_ns, cfg)?
+        assert std.bytes.to_str(body.view_of())? == "ZONDA-ARCHIVE-PAYLOAD-1234"
+
+        // 2. Exact byte-limit boundary succeeds; 1 byte below fails closed.
+        let exact = download_agent_archive_with_config("$base/exact-16", 16, timeout_ns, cfg)?
+        assert exact.len() == 16
+        assert (try download_agent_archive_with_config("$base/exact-16", 15, timeout_ns, cfg)).is_err()
+
+        // 3. Relative 302 redirect (with lowercase `location` header).
+        let rel_body = download_agent_archive_with_config("$base/redir-rel", 4096, timeout_ns, cfg)?
+        assert std.bytes.to_str(rel_body.view_of())? == "ZONDA-ARCHIVE-PAYLOAD-1234"
+
+        // 4. Multi-hop redirect chain at exactly `max_redirects` (3 hops: 301 -> 303 -> 308 -> 200).
+        let chain_body = download_agent_archive_with_config("$base/hop-0", 4096, timeout_ns, cfg)?
+        assert std.bytes.to_str(chain_body.view_of())? == "ZONDA-ARCHIVE-PAYLOAD-1234"
+
+        // 5. Cross-host redirect to another allowed host (`127.0.0.1` -> `localhost` with presigned query).
+        let cross_body = download_agent_archive_with_config("$base/redir-cross-allowed", 4096, timeout_ns, cfg)?
+        assert std.bytes.to_str(cross_body.view_of())? == "ZONDA-ARCHIVE-PAYLOAD-1234"
+
+        // 6. Exceeding `max_redirects` (4 hops when max is 3, and 1 hop when max is 0) fails closed.
+        let too_many = try download_agent_archive_with_config("$base/hop-tm-0", 4096, timeout_ns, cfg)
+        let .Err(tm_err) = too_many else { assert false; return }
+        match tm_err {
+            .DownloadFailed { url, detail } => {
+                assert url == "$base/hop-tm-3"
+                assert detail.contains("too many HTTP redirects")
+            },
+            _ => assert false,
+        }
+        let no_redir_cfg = AgentDownloadConfig {
+            allowed_hosts: ["127.0.0.1"],
+            allow_loopback: true,
+            tls: tls.clone(),
+            max_redirects: 0u64,
+        }
+        assert (try download_agent_archive_with_config("$base/redir-rel", 4096, timeout_ns, no_redir_cfg)).is_err()
+
+        // 7. Redirect loop (`/loop-a` -> `/loop-b` -> `/loop-a`) fails closed immediately.
+        let looped = try download_agent_archive_with_config("$base/loop-a", 4096, timeout_ns, cfg)
+        let .Err(loop_err) = looped else { assert false; return }
+        match loop_err {
+            .DownloadFailed { url, detail } => {
+                assert url == "$base/loop-a"
+                assert detail.contains("redirect loop")
+            },
+            _ => assert false,
+        }
+
+        // 8. Redirect to untrusted host fails closed.
+        let untrusted = try download_agent_archive_with_config("$base/redir-untrusted", 4096, timeout_ns, cfg)
+        let .Err(untr_err) = untrusted else { assert false; return }
+        match untr_err {
+            .DownloadFailed { url, detail } => {
+                assert url == "https://evil.example/payload.tar.gz"
+                assert detail.contains("not in the allowed agent download host list")
+            },
+            _ => assert false,
+        }
+
+        // 9. Redirect `http://` downgrade fails closed even with `allow_loopback: true`.
+        let downgraded = try download_agent_archive_with_config("$base/redir-http", 4096, timeout_ns, cfg)
+        let .Err(down_err) = downgraded else { assert false; return }
+        match down_err {
+            .DownloadFailed { url, detail } => {
+                assert url == "http://127.0.0.1:${srv.port_http}/archive.bin"
+                assert detail.contains("http://")
+            },
+            _ => assert false,
+        }
+
+        // 10. Payload exceeding `max_bytes` fails closed.
+        let oversized = try download_agent_archive_with_config("$base/oversized", 1024, timeout_ns, cfg)
+        let .Err(over_err) = oversized else { assert false; return }
+        match over_err {
+            .DownloadFailed { url, detail } => {
+                assert url == "$base/oversized"
+                assert detail.contains("exceeds maximum allowed size")
+            },
+            _ => assert false,
+        }
+
+        // 11. Non-200 HTTP statuses (204, 404, 500) are rejected.
+        for path in ["/status-204", "/status-404", "/status-500"] {
+            let st_res = try download_agent_archive_with_config("$base$path", 4096, timeout_ns, cfg)
+            let .Err(st_err) = st_res else { assert false; return }
+            match st_err {
+                .DownloadFailed { url, detail } => {
+                    assert url == "$base$path"
+                    assert detail.contains("unexpected HTTP status")
+                },
+                _ => assert false,
+            }
+        }
+
+        // 12. Strict TLS verification rejects server signed by untrusted CA when using system roots.
+        let sys_tls_cfg = AgentDownloadConfig {
+            allowed_hosts: ["127.0.0.1"],
+            allow_loopback: true,
+            tls: zonda.https_client.TlsConfig.system(),
+            max_redirects: MAX_DOWNLOAD_REDIRECTS,
+        }
+        let bad_tls = try download_agent_archive_with_config("$base/archive.bin", 4096, timeout_ns, sys_tls_cfg)
+        let .Err(tls_err) = bad_tls else { assert false; return }
+        match tls_err {
+            .DownloadFailed { url, detail } => {
+                assert url == "$base/archive.bin"
+                assert detail.contains("TLS verification failed")
+            },
+            _ => assert false,
+        }
+
+        // 13. Slow server exceeds wall-clock budget and maps to `AgentInstallError.TimedOut`.
+        let timed_out = try download_agent_archive_with_config("$base/slow", 4096, 250_000_000u64, cfg)
+        let .Err(to_err) = timed_out else { assert false; return }
+        assert to_err is .TimedOut { .. }
+
+        // 14. Verify from server request log that blocked targets were never contacted.
+        let log_text = std.sys.Fs.read_text(srv.log_path)?
+        assert !log_text.contains("http:")
+        assert !log_text.contains("/never-reached")
+        let loop_a_hits: u64 = 0u64
+        for line in log_text.lines() {
+            if line == "tls:/loop-a" {
+                loop_a_hits += 1u64
+            }
+        }
+        assert loop_a_hits == 1u64
+    }
+}
+
+priv fn assert_no_download_secrets(text: str) {
+    assert !text.contains("SUPER_SECRET_SIG")
+    assert !text.contains("SECRET_TOK")
+    assert !text.contains("SECRET_FRAG")
+    assert !text.contains("?")
+    assert !text.contains("#")
+}
+
+priv fn assert_download_error_redacts_secrets(
+    err: zonda.acp.AgentInstallError,
+    expected_url: str,
+) {
+    let msg = err.message()
+    match err {
+        .DownloadFailed { url, detail } => {
+            assert url == expected_url
+            assert_no_download_secrets(url)
+            assert_no_download_secrets(detail)
+            assert_no_download_secrets(msg)
+        },
+        _ => assert false,
+    }
+}
+
+test "agent_download strips query strings and fragments from DownloadFailed errors on presigned failures" {
+    // 1. Direct helper checks for query strings, fragments, and combined forms.
+    assert sanitize_download_url_for_error("https://nodejs.org/dist/v24.14.0/node.tar.xz")
+        == "https://nodejs.org/dist/v24.14.0/node.tar.xz"
+    assert sanitize_download_url_for_error(
+        "https://release-assets.githubusercontent.com/asset.tar.gz?X-Amz-Signature=SUPER_SECRET_SIG&X-Amz-Security-Token=SECRET_TOK",
+    ) == "https://release-assets.githubusercontent.com/asset.tar.gz"
+    assert sanitize_download_url_for_error(
+        "https://release-assets.githubusercontent.com/asset.tar.gz#SECRET_FRAG?X-Amz-Signature=SUPER_SECRET_SIG",
+    ) == "https://release-assets.githubusercontent.com/asset.tar.gz"
+    assert sanitize_download_url_for_error(
+        "https://release-assets.githubusercontent.com/asset.tar.gz?token=SECRET_TOK#SECRET_FRAG",
+    ) == "https://release-assets.githubusercontent.com/asset.tar.gz"
+
+    provide { std.sys.Host, std.tasks.PoolTasks, zonda.https_client.HttpsFfi } {
+        // 2. Pre-network validation errors (untrusted host, plain http://) never leak query or fragment secrets.
+        let untrusted_direct = try download_agent_archive(
+            "https://evil.example/asset.tar.gz?X-Amz-Signature=SUPER_SECRET_SIG&X-Amz-Security-Token=SECRET_TOK#SECRET_FRAG",
+            1024,
+            5_000_000_000u64,
+        )
+        let .Err(untr_direct_err) = untrusted_direct else { assert false; return }
+        assert_download_error_redacts_secrets(untr_direct_err, "https://evil.example/asset.tar.gz")
+
+        let plain_http = try download_agent_archive(
+            "http://nodejs.org/dist/node.tar.xz?X-Amz-Signature=SUPER_SECRET_SIG&X-Amz-Security-Token=SECRET_TOK#SECRET_FRAG",
+            1024,
+            5_000_000_000u64,
+        )
+        let .Err(http_err) = plain_http else { assert false; return }
+        assert_download_error_redacts_secrets(http_err, "http://nodejs.org/dist/node.tar.xz")
+
+        // 3. Live loopback TLS failures on presigned redirect targets and direct presigned requests.
+        let td = zondad_test_temp_dir("zondad_agent_dl_redact_")?
+        defer std.test.TempDir.close_quiet(move td)
+
+        let (child, srv) = start_download_tls_server(td.path())?
+        defer { std.sys.IoChild.abort(move child) }
+
+        let base = "https://127.0.0.1:${srv.port_v4}"
+        let tls = zonda.https_client.TlsConfig.with_custom_ca_pem(srv.ca_pem)
+        let cfg = AgentDownloadConfig {
+            allowed_hosts: ["127.0.0.1", "localhost"],
+            allow_loopback: true,
+            tls,
+            max_redirects: MAX_DOWNLOAD_REDIRECTS,
+        }
+        let timeout_ns: u64 = 10_000_000_000
+
+        // 3a. Allowed presigned redirect hop returning HTTP 500.
+        let presigned_500 = try download_agent_archive_with_config(
+            "$base/redir-presigned-fail",
+            4096,
+            timeout_ns,
+            cfg,
+        )
+        let .Err(p500_err) = presigned_500 else { assert false; return }
+        assert_download_error_redacts_secrets(p500_err, "https://localhost:${srv.port_lh}/status-500")
+
+        // 3b. Untrusted redirect target carrying presigned query + fragment secrets.
+        let redir_untrusted = try download_agent_archive_with_config(
+            "$base/redir-untrusted-presigned",
+            4096,
+            timeout_ns,
+            cfg,
+        )
+        let .Err(ru_err) = redir_untrusted else { assert false; return }
+        assert_download_error_redacts_secrets(ru_err, "https://evil.example/payload.tar.gz")
+
+        // 3c. Plain http:// redirect downgrade carrying presigned query secrets.
+        let redir_http = try download_agent_archive_with_config(
+            "$base/redir-http-presigned",
+            4096,
+            timeout_ns,
+            cfg,
+        )
+        let .Err(rh_err) = redir_http else { assert false; return }
+        assert_download_error_redacts_secrets(rh_err, "http://127.0.0.1:${srv.port_http}/archive.bin")
+
+        // 3d. Direct presigned request failing TLS verification.
+        let sys_tls_cfg = AgentDownloadConfig {
+            allowed_hosts: ["127.0.0.1"],
+            allow_loopback: true,
+            tls: zonda.https_client.TlsConfig.system(),
+            max_redirects: MAX_DOWNLOAD_REDIRECTS,
+        }
+        let presigned_tls = try download_agent_archive_with_config(
+            "$base/archive.bin?X-Amz-Signature=SUPER_SECRET_SIG&X-Amz-Security-Token=SECRET_TOK#SECRET_FRAG",
+            4096,
+            timeout_ns,
+            sys_tls_cfg,
+        )
+        let .Err(ptls_err) = presigned_tls else { assert false; return }
+        assert_download_error_redacts_secrets(ptls_err, "$base/archive.bin")
+    }
+}
+
+test "chat_install_agent_with_node_spec bootstraps managed Node over TLS and launches installed agent via managed PATH" {
+    provide { Machine, std.tasks.PoolTasks } {
+        if std.os.target() is .Windows { return }
+        let td = zondad_test_temp_dir("zondad_managed_node_e2e_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let agents_dir = std.path.join(root, "agents")
+        let mock_agent = zonda.acp.find_mock_acp_binary()?
+        let marker_file = std.path.join(root, "managed-node-used.txt")
+
+        // Build a synthetic Node LTS `.tar.gz` whose `bin/node` marks usage and execs `mock_agent`,
+        // and whose `bin/npm` installs a `codex-acp` shim invoking `node` from PATH (no absolute path).
+        let archive_path = std.path.join(root, "node-runtime.tar.gz")
+        let build_script = std.path.join(root, "make_node_tar.py")
+        let py = "import io, os, sys, tarfile\n"
+        py.push("out_path, mock_agent, marker = sys.argv[1], sys.argv[2], sys.argv[3]\n")
+        py.push("node_sh = f'''#!/bin/sh\n")
+        py.push("if [ \"$$1\" = \"--version\" ]; then printf 'v26.15.1\\n'; exit 0; fi\n")
+        py.push("printf 'used\\n' >> \"{marker}\"\n")
+        py.push("exec \"{mock_agent}\"\n")
+        py.push("'''.encode('utf-8')\n")
+        py.push("npm_sh = '''#!/bin/sh\n")
+        py.push("if [ \"$$1\" = \"--version\" ]; then printf '11.0.0\\n'; exit 0; fi\n")
+        py.push("case \"$$1\" in view|info|show) printf '\"99.5.0\"\\n'; exit 0 ;; esac\n")
+        py.push("mkdir -p node_modules/.bin\n")
+        py.push("cat > node_modules/.bin/codex-acp <<'EOF'\n")
+        py.push("#!/bin/sh\n")
+        py.push("exec node \"$$@\"\n")
+        py.push("EOF\n")
+        py.push("chmod +x node_modules/.bin/codex-acp\n")
+        py.push("'''.encode('utf-8')\n")
+        py.push("with tarfile.open(out_path, 'w:gz') as tf:\n")
+        py.push("    for rel, data in [('node-v26.15.1-test/bin/node', node_sh), ('node-v26.15.1-test/bin/npm', npm_sh)]:\n")
+        py.push("        ti = tarfile.TarInfo(rel)\n")
+        py.push("        ti.size = len(data)\n")
+        py.push("        ti.mode = 0o755\n")
+        py.push("        tf.addfile(ti, io.BytesIO(data))\n")
+        std.sys.Fs.write_atomic(build_script, std.bytes.of_str(py))?
+        let mk = std.sys.command("python3")
+        mk.args = [build_script, archive_path.clone(), mock_agent, marker_file.clone()]
+        let mk_out = std.sys.run_bytes(mk, 4096)?
+        assert mk_out.status is std.sys.Exit.Code { code: 0 }
+
+        let archive_bytes = std.sys.Fs.read(archive_path)?
+        let real_sha = zonda.acp.sha256_hex(archive_bytes.view_of())
+
+        let (child, srv) = start_download_tls_server(root)?
+        defer { std.sys.IoChild.abort(move child) }
+
+        let url = "https://127.0.0.1:${srv.port_v4}/node-runtime.tar.gz"
+        let tls = zonda.https_client.TlsConfig.with_custom_ca_pem(srv.ca_pem)
+        let dl_cfg = AgentDownloadConfig {
+            allowed_hosts: ["127.0.0.1"],
+            allow_loopback: true,
+            tls,
+            max_redirects: MAX_DOWNLOAD_REDIRECTS,
+        }
+        let cfg = ChatSettingsConfig.new().with_agents_dir(agents_dir)
+
+        // 1. Wrong SHA-256 must fail closed and leave no managed Node runtime installed.
+        let bad_spec = zonda.acp.NodeRuntimeSpec {
+            version: "26.15.1",
+            target: "test",
+            url: url.clone(),
+            sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+            is_zip: false,
+        }
+        let bad = chat_install_agent_with_node_spec(
+            cfg,
+            "",
+            ChatAgentInstallRequest { profile: .Codex },
+            .Some(bad_spec),
+            dl_cfg,
+        )
+        assert bad.state == .InstallFailed
+        assert zonda.acp.find_existing_managed_node(agents_dir, .None).is_none()
+
+        // 2. Valid SHA-256 downloads Node over TLS, installs codex-acp via managed npm, and
+        // probes it to Ready using the managed Node bin_dir prepended to child PATH.
+        let good_spec = zonda.acp.NodeRuntimeSpec {
+            version: "26.15.1",
+            target: "test",
+            url,
+            sha256: real_sha,
+            is_zip: false,
+        }
+        let ok = chat_install_agent_with_node_spec(
+            cfg,
+            "",
+            ChatAgentInstallRequest { profile: .Codex },
+            .Some(good_spec),
+            dl_cfg,
+        )
+        assert ok.state == .Ready
+        assert ok.installed_version == .Some("99.5.0")
+        assert zonda.acp.find_existing_managed_node(agents_dir, .None).is_some()
+        assert std.sys.Fs.exists(marker_file)?
+    }
+}
+
+test "chat_install_agent and chat_agent_status propagate cfg.sibling_dir runtime on install and launch" {
+    provide { Machine, std.tasks.PoolTasks } {
+        if std.os.target() is .Windows { return }
+        let td = zondad_test_temp_dir("zondad_sibling_runtime_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let agents_dir = std.path.join(root, "agents")
+        let sibling_dir = std.path.join(root, "bundle")
+        let sibling_bin = std.path.join(std.path.join(std.path.join(sibling_dir, "runtime"), "node"), "bin")
+        std.sys.Fs.make_dir_all(sibling_bin)?
+        let mock_agent = zonda.acp.find_mock_acp_binary()?
+        let marker_file = std.path.join(root, "sibling-node-launched.txt")
+
+        let node_path = std.path.join(sibling_bin, "node")
+        let npm_path = std.path.join(sibling_bin, "npm")
+        let node_script = "#!/bin/sh\nif [ \"$$1\" = \"--version\" ]; then printf 'v26.15.1\\n'; exit 0; fi\nprintf 'sibling\\n' >> \"$marker_file\"\nexec \"$mock_agent\"\n"
+        let npm_script = "#!/bin/sh\nif [ \"$$1\" = \"--version\" ]; then printf '11.0.0\\n'; exit 0; fi\ncase \"$$1\" in view|info|show) printf '\"99.6.0\"\\n'; exit 0 ;; esac\nmkdir -p node_modules/.bin\ncat > node_modules/.bin/codex-acp <<'EOF'\n#!/bin/sh\nexec node \"$$@\"\nEOF\nchmod +x node_modules/.bin/codex-acp\n"
+        write_exec_script(node_path, node_script)?
+        write_exec_script(npm_path, npm_script)?
+
+        // Note: no network needed because bundled sibling runtime satisfies install AND launch.
+        let cfg = ChatSettingsConfig.new().with_agents_dir(agents_dir)
+        cfg.sibling_dir = .Some(sibling_dir.clone())
+        let installed = chat_install_agent_with_node_spec(
+            cfg,
+            "",
+            ChatAgentInstallRequest { profile: .Codex },
+            .None,
+            AgentDownloadConfig.production(),
+        )
+        assert installed.state == .Ready
+        assert installed.installed_version == .Some("99.6.0")
+        assert zonda.acp.find_existing_managed_node(agents_dir, .None).is_none()
+        assert std.sys.Fs.exists(marker_file)?
+
+        // Verify direct chat_agent_status and resolve_agent_profile_with_sibling also inject sibling bin_dir.
+        let resolved = resolve_agent_profile_with_sibling(.Codex, .None, .None, .Some(agents_dir), .Some(sibling_dir))?
+        let path_val = resolved.env.lookup("PATH") ?? ""
+        let expected_bin = std.sys.Fs.resolve(sibling_bin) ?? sibling_bin
+        assert path_val.starts_with(expected_bin)
+        let probed = chat_agent_status(cfg, "", ChatAgentStatusRequest { profile: .Codex })
+        assert probed.state == .Ready
+    }
+}
