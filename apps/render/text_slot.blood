@@ -23,8 +23,6 @@ pub fn TextSlotState.new() -> TextSlotState {
     }
 }
 
-pub fn TextSlotState.on_device_init(mut _s: TextSlotState, mut _gpu: GpuState) needs { Wgpu, Memory, std.Unsafe } {}
-
 /// Drops all GPU text/caption textures on device release while preserving configured `project_fonts`.
 pub fn TextSlotState.release(mut s: TextSlotState) needs { Wgpu, Memory } {
     s.cache.clear()
@@ -41,6 +39,13 @@ pub fn TextSlotState.close_engine(mut s: TextSlotState) needs { text.TextFfi } {
 priv fn TextSlotState.ensure_engine(mut s: TextSlotState) needs { text.TextFfi } {
     if s.engine.is_some() { return }
     s.engine = .Some(text.TextEngine.with_project_fonts(s.project_fonts, s.font_cache))
+}
+
+priv fn TextSlotState.take_engine(mut s: TextSlotState) -> text.TextEngine needs { text.TextFfi } {
+    match std.mem.take(mut s.engine) {
+        .Some(e) => move e,
+        .None => text.TextEngine.with_project_fonts(s.project_fonts, s.font_cache),
+    }
 }
 
 pub fn TextSlotState.cached_count(s: TextSlotState) -> u64 { s.cache.len() }
@@ -87,10 +92,7 @@ pub fn TextSlotState.shape_text(
     layer: EvaluatedTextLayer,
 ) -> text.TextLayoutMetrics needs { text.TextFfi } fails { RenderError } {
     let _ = validate_text_layer(layer)?
-    s.ensure_engine()
-    let .Some(e) = std.mem.take(mut s.engine) else {
-        fail RenderError.InvalidTextLayer { reason: "text engine unavailable" }
-    }
+    let e = s.take_engine()
     e.start_frame()
     let res = try e.shape_text_layer(layer.to_text_layer())
     s.engine = .Some(move e)
@@ -105,29 +107,11 @@ pub fn TextSlotState.shape_caption(
     layer: EvaluatedCaptionLayer,
 ) -> text.TextLayoutMetrics needs { text.TextFfi } fails { RenderError } {
     let doc_layer = layer.to_doc()
-    s.ensure_engine()
-    let .Some(e) = std.mem.take(mut s.engine) else {
-        fail RenderError.InvalidTextLayer { reason: "text engine unavailable" }
-    }
+    let e = s.take_engine()
     e.start_frame()
-    let res = try shape_caption_layer_with_engine(mut e, doc_layer)
+    let res = try shape_caption_layout_inner(mut e, doc_layer)
     s.engine = .Some(move e)
-    res?
-}
-
-pub fn TextSlotState.measure_caption(
-    mut s: TextSlotState,
-    layer: EvaluatedCaptionLayer,
-) -> zonda.doc.TextMeasurement needs { text.TextFfi } fails { RenderError } {
-    let doc_layer = layer.to_doc()
-    s.ensure_engine()
-    let .Some(e) = std.mem.take(mut s.engine) else {
-        fail RenderError.InvalidTextLayer { reason: "text engine unavailable" }
-    }
-    e.start_frame()
-    let res = try measure_caption_with_engine(mut e, doc_layer)
-    s.engine = .Some(move e)
-    res?
+    res?.metrics
 }
 
 /// Gives the texts of the next frame a new share of work.
@@ -175,9 +159,7 @@ pub fn TextSlotState.prepare_text(
     mut s: TextSlotState,
     mut gpu: GpuState,
     queue: u64,
-    _project_dir: str,
     layer: EvaluatedTextLayer,
-    _skip_unimplemented: bool,
 ) needs { Wgpu, Memory, WgpuCallbacks, text.TextFfi, std.Unsafe } fails { RenderError } {
     let _ = validate_text_layer(layer)?
     let key = TextCacheKey.from_layer(layer)
@@ -185,9 +167,7 @@ pub fn TextSlotState.prepare_text(
     s.ensure_engine()
     if s.reuse(key, name)? { return }
 
-    let .Some(e) = std.mem.take(mut s.engine) else {
-        fail RenderError.InvalidTextLayer { reason: "text engine unavailable" }
-    }
+    let e = s.take_engine()
     let max_dim = gpu.max_dim()
     let left = e.work_left()
     let rast_res = try e.rasterize_text_layer(layer.to_text_layer(), max_dim)
@@ -204,9 +184,7 @@ pub fn TextSlotState.prepare_caption(
     mut s: TextSlotState,
     mut gpu: GpuState,
     queue: u64,
-    _project_dir: str,
     layer: EvaluatedCaptionLayer,
-    _skip_unimplemented: bool,
 ) needs { Wgpu, Memory, WgpuCallbacks, text.TextFfi, std.Unsafe } fails { RenderError } {
     let doc_layer = layer.to_doc()
     let _ = validate_caption_layer(doc_layer)?
@@ -215,9 +193,7 @@ pub fn TextSlotState.prepare_caption(
     s.ensure_engine()
     if s.reuse(key, name)? { return }
 
-    let .Some(e) = std.mem.take(mut s.engine) else {
-        fail RenderError.InvalidTextLayer { reason: "text engine unavailable" }
-    }
+    let e = s.take_engine()
     let max_dim = gpu.max_dim()
     let left = e.work_left()
     let rast_res = try rasterize_caption_layer_with_engine(mut e, doc_layer, max_dim)
@@ -230,41 +206,6 @@ pub fn TextSlotState.prepare_caption(
     upload_rasterized_text_entry(mut s.cache, mut gpu, queue, move key, move rasterized, work, s.protected_keys)?
 }
 
-priv fn TextSlotState.prepare_nested_json_source(
-    mut s: TextSlotState,
-    mut gpu: GpuState,
-    queue: u64,
-    source_cursor: std.json.Cursor,
-) needs { Wgpu, Memory, WgpuCallbacks, text.TextFfi, std.Unsafe } fails { RenderError } {
-    let sk = match (try source_cursor.field("source_kind")) {
-        .Ok(c) => match (try c.as_str()) {
-            .Ok(v) => v,
-            .Err(_) => return,
-        },
-        .Err(_) => return,
-    }
-    if sk == "text" {
-        let tx = parse_text_layer_cursor(source_cursor)?
-        s.prepare_text(mut gpu, queue, "", tx, false)?
-    } else if sk == "caption" {
-        let cp = parse_caption_layer_cursor(source_cursor)?
-        s.prepare_caption(mut gpu, queue, "", cp, false)?
-    }
-}
-
-priv fn TextSlotState.prepare_visual_source_text(
-    mut s: TextSlotState,
-    mut gpu: GpuState,
-    queue: u64,
-    src: EvaluatedVisualSource,
-) needs { Wgpu, Memory, WgpuCallbacks, text.TextFfi, std.Unsafe } fails { RenderError } {
-    match src {
-        .Text(tx) => s.prepare_text(mut gpu, queue, "", tx, false)?,
-        .Caption(cp) => s.prepare_caption(mut gpu, queue, "", cp, false)?,
-        .Image(_) | .Video(_) | .Shape(_) => {},
-    }
-}
-
 /// Prepares all text and caption layers in `layers` (including nested `Filtered` and `Transition`
 /// structured sources and fallback JSON sources) without requiring a project directory on disk.
 pub fn TextSlotState.prepare_layers(
@@ -274,55 +215,50 @@ pub fn TextSlotState.prepare_layers(
     layers: Vec<EvaluatedLayer>,
 ) needs { Wgpu, Memory, WgpuCallbacks, text.TextFfi, std.Unsafe } fails { RenderError } {
     s.start_frame()
-    s.protected_keys = collect_text_keys(layers)?
-    for layer in layers {
-        match layer {
-            .Text(tx) => s.prepare_text(mut gpu, queue, "", tx, false)?,
-            .Caption(cp) => s.prepare_caption(mut gpu, queue, "", cp, false)?,
-            .Filtered(fl) => {
-                if fl.source is .Some(src) {
-                    s.prepare_visual_source_text(mut gpu, queue, src)?
-                } else if fl.raw_json != "" {
-                    let bytes = std.bytes.of_str(fl.raw_json)
-                    let root = std.json.Cursor.new(bytes.view_of())
-                    if (try root.opt_field("source")) is .Ok(.Some(src)) {
-                        s.prepare_nested_json_source(mut gpu, queue, src)?
-                    }
-                }
-            },
-            .Transition(tr) => {
-                let handled_from = false
-                if tr.from is .Some(fi) {
-                    s.prepare_visual_source_text(mut gpu, queue, fi.source)?
-                    handled_from = true
-                }
-                let handled_to = false
-                if tr.to is .Some(ti) {
-                    s.prepare_visual_source_text(mut gpu, queue, ti.source)?
-                    handled_to = true
-                }
-                if (!handled_from || !handled_to) && tr.raw_json != "" {
-                    let bytes = std.bytes.of_str(tr.raw_json)
-                    let root = std.json.Cursor.new(bytes.view_of())
-                    if !handled_from {
-                        if (try root.opt_field("from")) is .Ok(.Some(from_c)) {
-                            if (try from_c.opt_field("source")) is .Ok(.Some(src)) {
-                                s.prepare_nested_json_source(mut gpu, queue, src)?
-                            }
-                        }
-                    }
-                    if !handled_to {
-                        if (try root.opt_field("to")) is .Ok(.Some(to_c)) {
-                            if (try to_c.opt_field("source")) is .Ok(.Some(src)) {
-                                s.prepare_nested_json_source(mut gpu, queue, src)?
-                            }
-                        }
-                    }
-                }
-            },
-            .Image(_) | .Video(_) | .Shape(_) | .Audio(_) => {},
+    let items = collect_layer_text_items(layers)?
+    s.protected_keys = collect_text_keys_from_items(items)?
+    for item in items {
+        match item {
+            .Text(tx) => s.prepare_text(mut gpu, queue, tx)?,
+            .Caption(cp) => s.prepare_caption(mut gpu, queue, cp)?,
         }
     }
+}
+
+priv fn draw_cached_text_quad(
+    mut gpu: GpuState,
+    queue: u64,
+    pass: u64,
+    rgba_pipeline: u64,
+    cached: CachedTextTexture,
+    transform: Transform2D,
+    tint: [f32; 4],
+    opacity: f32,
+    canvas_width: u32,
+    canvas_height: u32,
+    params: ViewportDrawParams,
+    slot_opacity: f32,
+    srgb_flag: f32,
+) needs { Wgpu } {
+    let corners = compute_text_quad_ndc(
+        transform,
+        cached.layout_width,
+        cached.layout_height,
+        cached.offset_x,
+        cached.offset_y,
+        cached.width,
+        cached.height,
+        canvas_width,
+        canvas_height,
+        params,
+    )
+    let flags: [f32; 4] = [std.f32.clamp(opacity * slot_opacity, 0.0f32, 1.0f32), srgb_flag, 0.0f32, 0.0f32]
+    let offset = gpu.write_layer_uniform(queue, corners, tint, flags)
+    let offs: [u32; 1] = [offset]
+    Wgpu.set_pipeline(pass, rgba_pipeline)
+    Wgpu.set_bind_group(pass, 0u32, gpu.uniform_bind_group, 1u64, offs)
+    Wgpu.set_bind_group_static(pass, 1u32, cached.bind_group, 0u64, 0u64)
+    Wgpu.draw(pass, 6u32, 1u32, 0u32, 0u32)
 }
 
 pub fn TextSlotState.draw_text(
@@ -337,7 +273,6 @@ pub fn TextSlotState.draw_text(
     params: ViewportDrawParams,
     slot_opacity: f32,
     srgb_flag: f32,
-    _skip_unimplemented: bool,
 ) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
     let _ = validate_text_layer(layer)?
     let key = TextCacheKey.from_layer(layer)
@@ -345,30 +280,15 @@ pub fn TextSlotState.draw_text(
         fail RenderError.MissingPreparedText { layer_id: layer.layer_id.clone() }
     }
     let .Texture(cached) = entry else { return }
-    let corners = compute_text_quad_ndc(
-        layer.transform,
-        cached.layout_width,
-        cached.layout_height,
-        cached.offset_x,
-        cached.offset_y,
-        cached.width,
-        cached.height,
-        canvas_width,
-        canvas_height,
-        params,
-    )
     let tint: [f32; 4] = if cached.is_color {
         [1.0f32, 1.0f32, 1.0f32, 1.0f32]
     } else {
         [layer.style.color.r, layer.style.color.g, layer.style.color.b, layer.style.color.a]
     }
-    let flags: [f32; 4] = [std.f32.clamp(layer.opacity * slot_opacity, 0.0f32, 1.0f32), srgb_flag, 0.0f32, 0.0f32]
-    let offset = gpu.write_layer_uniform(queue, corners, tint, flags)
-    let offs: [u32; 1] = [offset]
-    Wgpu.set_pipeline(pass, rgba_pipeline)
-    Wgpu.set_bind_group(pass, 0u32, gpu.uniform_bind_group, 1u64, offs)
-    Wgpu.set_bind_group_static(pass, 1u32, cached.bind_group, 0u64, 0u64)
-    Wgpu.draw(pass, 6u32, 1u32, 0u32, 0u32)
+    draw_cached_text_quad(
+        mut gpu, queue, pass, rgba_pipeline, cached, layer.transform, tint, layer.opacity,
+        canvas_width, canvas_height, params, slot_opacity, srgb_flag,
+    )
 }
 
 pub fn TextSlotState.draw_caption(
@@ -383,7 +303,6 @@ pub fn TextSlotState.draw_caption(
     params: ViewportDrawParams,
     slot_opacity: f32,
     srgb_flag: f32,
-    _skip_unimplemented: bool,
 ) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
     let _ = validate_caption_layer(layer.to_doc())?
     let key = TextCacheKey.from_caption_layer(layer)
@@ -391,24 +310,8 @@ pub fn TextSlotState.draw_caption(
         fail RenderError.MissingPreparedText { layer_id: layer.track_id.clone() }
     }
     let .Texture(cached) = entry else { return }
-    let corners = compute_text_quad_ndc(
-        layer.transform,
-        cached.layout_width,
-        cached.layout_height,
-        cached.offset_x,
-        cached.offset_y,
-        cached.width,
-        cached.height,
-        canvas_width,
-        canvas_height,
-        params,
+    draw_cached_text_quad(
+        mut gpu, queue, pass, rgba_pipeline, cached, layer.transform, [1.0f32, 1.0f32, 1.0f32, 1.0f32],
+        layer.opacity, canvas_width, canvas_height, params, slot_opacity, srgb_flag,
     )
-    let tint: [f32; 4] = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
-    let flags: [f32; 4] = [std.f32.clamp(layer.opacity * slot_opacity, 0.0f32, 1.0f32), srgb_flag, 0.0f32, 0.0f32]
-    let offset = gpu.write_layer_uniform(queue, corners, tint, flags)
-    let offs: [u32; 1] = [offset]
-    Wgpu.set_pipeline(pass, rgba_pipeline)
-    Wgpu.set_bind_group(pass, 0u32, gpu.uniform_bind_group, 1u64, offs)
-    Wgpu.set_bind_group_static(pass, 1u32, cached.bind_group, 0u64, 0u64)
-    Wgpu.draw(pass, 6u32, 1u32, 0u32, 0u32)
 }

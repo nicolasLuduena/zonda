@@ -24,16 +24,6 @@ static const struct { const unsigned char *data; size_t size; } files[] = {
     {regular, sizeof regular}, {medium, sizeof medium}, {semibold, sizeof semibold}, {bold, sizeof bold},
 };
 
-uint64_t zonda_kit_font_ptr(uint32_t index) {
-    if (index >= sizeof files / sizeof files[0]) return 0uLL;
-    return (uint64_t)(uintptr_t)files[index].data;
-}
-
-uint64_t zonda_kit_font_size(uint32_t index) {
-    if (index >= sizeof files / sizeof files[0]) return 0uLL;
-    return (uint64_t)files[index].size;
-}
-
 uint64_t zonda_kit_register_font(uint64_t host, uint64_t face, uint32_t index, uint64_t weight) {
     if (index >= sizeof files / sizeof files[0]) return 0uLL;
     return blood_ui_font_bytes(host, face, files[index].data, (uint64_t)files[index].size, weight);

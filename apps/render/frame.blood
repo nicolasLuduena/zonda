@@ -71,22 +71,18 @@ pub struct Transform2D {
 
 pub fn Transform2D.identity() -> Transform2D { Transform2D {} }
 
+priv fn check_transform_finite(v: f32, field: str) fails { RenderError } {
+    if !std.f32.is_finite(v) {
+        fail RenderError.InvalidField { field: field.clone(), reason: "transform component must be finite" }
+    }
+}
+
 pub fn Transform2D.validate(t: Transform2D) fails { RenderError } {
-    if !std.f32.is_finite(t.x) {
-        fail RenderError.InvalidField { field: "transform.x", reason: "transform component must be finite" }
-    }
-    if !std.f32.is_finite(t.y) {
-        fail RenderError.InvalidField { field: "transform.y", reason: "transform component must be finite" }
-    }
-    if !std.f32.is_finite(t.scale_x) {
-        fail RenderError.InvalidField { field: "transform.scale_x", reason: "transform component must be finite" }
-    }
-    if !std.f32.is_finite(t.scale_y) {
-        fail RenderError.InvalidField { field: "transform.scale_y", reason: "transform component must be finite" }
-    }
-    if !std.f32.is_finite(t.rotation_deg) {
-        fail RenderError.InvalidField { field: "transform.rotation_deg", reason: "transform component must be finite" }
-    }
+    check_transform_finite(t.x, "transform.x")?
+    check_transform_finite(t.y, "transform.y")?
+    check_transform_finite(t.scale_x, "transform.scale_x")?
+    check_transform_finite(t.scale_y, "transform.scale_y")?
+    check_transform_finite(t.rotation_deg, "transform.rotation_deg")?
 }
 
 pub fn validate_identifier(id: str, field: str) fails { RenderError } {
@@ -398,22 +394,34 @@ fn clone_fill(f: ShapeFill) -> ShapeFill {
     }
 }
 
+fn clone_image_layer(v: EvaluatedImageLayer) -> EvaluatedImageLayer {
+    EvaluatedImageLayer {
+        layer_id: v.layer_id.clone(), media_id: v.media_id.clone(), asset_path: v.asset_path.clone(),
+        source_width: v.source_width, source_height: v.source_height, transform: v.transform, opacity: v.opacity,
+    }
+}
+
+fn clone_video_layer(v: EvaluatedVideoLayer) -> EvaluatedVideoLayer {
+    EvaluatedVideoLayer {
+        track_id: v.track_id.clone(), clip_id: v.clip_id.clone(), media_id: v.media_id.clone(),
+        storage: v.storage, asset_path: v.asset_path.clone(), source_time: v.source_time,
+        source_width: v.source_width, source_height: v.source_height, transform: v.transform, opacity: v.opacity,
+    }
+}
+
+fn clone_shape_layer(v: EvaluatedShapeLayer) -> EvaluatedShapeLayer {
+    EvaluatedShapeLayer {
+        layer_id: v.layer_id.clone(),
+        shape: ShapeLayer { geometry: v.shape.geometry, fill: clone_fill(v.shape.fill), stroke: v.shape.stroke },
+        transform: v.transform, opacity: v.opacity,
+    }
+}
+
 fn clone_layer(l: EvaluatedLayer) -> EvaluatedLayer {
     match l {
-        .Image(v) => .Image(EvaluatedImageLayer {
-            layer_id: v.layer_id.clone(), media_id: v.media_id.clone(), asset_path: v.asset_path.clone(),
-            source_width: v.source_width, source_height: v.source_height, transform: v.transform, opacity: v.opacity,
-        }),
-        .Video(v) => .Video(EvaluatedVideoLayer {
-            track_id: v.track_id.clone(), clip_id: v.clip_id.clone(), media_id: v.media_id.clone(),
-            storage: v.storage, asset_path: v.asset_path.clone(), source_time: v.source_time,
-            source_width: v.source_width, source_height: v.source_height, transform: v.transform, opacity: v.opacity,
-        }),
-        .Shape(v) => .Shape(EvaluatedShapeLayer {
-            layer_id: v.layer_id.clone(),
-            shape: ShapeLayer { geometry: v.shape.geometry, fill: clone_fill(v.shape.fill), stroke: v.shape.stroke },
-            transform: v.transform, opacity: v.opacity,
-        }),
+        .Image(v) => .Image(clone_image_layer(v)),
+        .Video(v) => .Video(clone_video_layer(v)),
+        .Shape(v) => .Shape(clone_shape_layer(v)),
         .Text(v) => .Text(clone_text_layer(v)),
         .Caption(v) => .Caption(clone_caption_layer(v)),
         .Audio(v) => .Audio(EvaluatedAudioLayer {
@@ -492,14 +500,8 @@ pub struct RgbaImageBuffer {
 }
 
 pub fn RgbaImageBuffer.new(width: u32, height: u32, move pixels: Vec<u8>) -> RgbaImageBuffer fails { RenderError } {
-    if width == 0u32 || height == 0u32 || width > MAX_CANVAS_DIMENSION || height > MAX_CANVAS_DIMENSION {
-        fail RenderError.InvalidDimensions { width, height }
-    }
-    let expected = width.to_u64() * height.to_u64() * 4u64
-    if pixels.len() != expected {
-        fail RenderError.InvalidBufferLength { expected, actual: pixels.len() }
-    }
-    RgbaImageBuffer { width, height, pixels: move pixels }
+    let pic = try { zonda.picture.RgbaImageBuffer.new(width, height, move pixels)? } catch { e => fail map_picture_error(e) }
+    RgbaImageBuffer { width: pic.width, height: pic.height, pixels: move pic.pixels }
 }
 
 @derive(Copy, Show)
@@ -509,29 +511,10 @@ pub struct ParityMetrics {
 }
 
 pub fn compare_rgba_images(a: RgbaImageBuffer, b: RgbaImageBuffer) -> ParityMetrics fails { RenderError } {
-    if a.width != b.width || a.height != b.height || a.pixels.len() != b.pixels.len() {
-        fail RenderError.ImageDimensionMismatch { left_w: a.width, left_h: a.height, right_w: b.width, right_h: b.height }
-    }
-    let max_delta: u8 = 0u8
-    let sum_sq: f64 = 0.0
-    let i: u64 = 0u64
-    let n = a.pixels.len()
-    while i < n {
-        let lhs = a.pixels[i]
-        let rhs = b.pixels[i]
-        let diff = if lhs >= rhs { lhs - rhs } else { rhs - lhs }
-        if diff > max_delta { max_delta = diff }
-        let d = diff.to_f64()
-        sum_sq += d * d
-        i += 1u64
-    }
-    let psnr_db = if sum_sq == 0.0 {
-        1.0 / 0.0
-    } else {
-        let mse = sum_sq / n.to_f64()
-        10.0 * std.f64.log10((255.0 * 255.0) / mse)
-    }
-    ParityMetrics { max_channel_delta: max_delta, psnr_db }
+    let pa = to_picture_buffer(a)?
+    let pb = to_picture_buffer(b)?
+    let m = try { zonda.picture.compare_rgba_images(pa, pb)? } catch { e => fail map_picture_error(e) }
+    ParityMetrics { max_channel_delta: m.max_channel_delta, psnr_db: m.psnr_db }
 }
 
 // --- F7 Picture JSON decoding (`blood/harness/pictures/src/scene_json.rs`) ---

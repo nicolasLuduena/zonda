@@ -232,10 +232,6 @@ pub fn TextGpuCache.new() -> TextGpuCache {
 
 pub fn TextGpuCache.len(c: TextGpuCache) -> u64 { c.entries.len() }
 
-pub fn TextGpuCache.contains(c: TextGpuCache, key: TextCacheKey) -> bool {
-    c.entries.contains(key)
-}
-
 pub fn TextGpuCache.clear(mut c: TextGpuCache) needs { Wgpu } {
     let keys: Vec<TextCacheKey> = []
     for k in c.entries.keys_view() { keys.push(k.clone()) }
@@ -278,8 +274,13 @@ priv fn push_text_key(mut keys: Set<TextCacheKey>, move key: TextCacheKey) fails
     }
 }
 
-priv fn collect_nested_visual_source_key(
-    mut keys: Set<TextCacheKey>,
+enum LayerTextItem {
+    Text(EvaluatedTextLayer),
+    Caption(EvaluatedCaptionLayer),
+}
+
+priv fn push_nested_json_text_item(
+    mut out: Vec<LayerTextItem>,
     source_cursor: std.json.Cursor,
 ) fails { RenderError } {
     let sk = match (try source_cursor.field("source_kind")) {
@@ -290,54 +291,51 @@ priv fn collect_nested_visual_source_key(
         .Err(_) => return,
     }
     if sk == "text" {
-        let tx = parse_text_layer_cursor(source_cursor)?
-        push_text_key(mut keys, TextCacheKey.from_layer(tx))?
+        out.push(.Text(parse_text_layer_cursor(source_cursor)?))
     } else if sk == "caption" {
-        let cp = parse_caption_layer_cursor(source_cursor)?
-        push_text_key(mut keys, TextCacheKey.from_caption_layer(cp))?
+        out.push(.Caption(parse_caption_layer_cursor(source_cursor)?))
     }
 }
 
-priv fn collect_visual_source_key(
-    mut keys: Set<TextCacheKey>,
+priv fn push_visual_source_text_item(
+    mut out: Vec<LayerTextItem>,
     src: EvaluatedVisualSource,
-) fails { RenderError } {
+) {
     match src {
-        .Text(tx) => push_text_key(mut keys, TextCacheKey.from_layer(tx))?,
-        .Caption(cp) => push_text_key(mut keys, TextCacheKey.from_caption_layer(cp))?,
+        .Text(tx) => out.push(.Text(clone_text_layer(tx))),
+        .Caption(cp) => out.push(.Caption(clone_caption_layer(cp))),
         .Image(_) | .Video(_) | .Shape(_) => {},
     }
 }
 
-/// Collects all distinct text & caption cache keys referenced by `layers` (including both
-/// structured sources and fallback JSON payloads inside `Filtered` and `Transition` layers)
-/// and enforces `MAX_TEXT_LAYERS_PER_SCENE`.
-pub fn collect_text_keys(layers: Vec<EvaluatedLayer>) -> Set<TextCacheKey> fails { RenderError } {
-    let keys: Set<TextCacheKey> = Set.new()
+/// Collects every text and caption layer referenced by `layers`, including nested sources
+/// inside `Filtered` and `Transition` layers (and fallback JSON payloads if present).
+fn collect_layer_text_items(layers: Vec<EvaluatedLayer>) -> Vec<LayerTextItem> fails { RenderError } {
+    let out: Vec<LayerTextItem> = []
     for layer in layers {
         match layer {
-            .Text(tx) => push_text_key(mut keys, TextCacheKey.from_layer(tx))?,
-            .Caption(cp) => push_text_key(mut keys, TextCacheKey.from_caption_layer(cp))?,
+            .Text(tx) => out.push(.Text(clone_text_layer(tx))),
+            .Caption(cp) => out.push(.Caption(clone_caption_layer(cp))),
             .Filtered(fl) => {
                 if fl.source is .Some(src) {
-                    collect_visual_source_key(mut keys, src)?
+                    push_visual_source_text_item(mut out, src)
                 } else if fl.raw_json != "" {
                     let bytes = std.bytes.of_str(fl.raw_json)
                     let root = std.json.Cursor.new(bytes.view_of())
                     if (try root.opt_field("source")) is .Ok(.Some(src)) {
-                        collect_nested_visual_source_key(mut keys, src)?
+                        push_nested_json_text_item(mut out, src)?
                     }
                 }
             },
             .Transition(tr) => {
                 let handled_from = false
                 if tr.from is .Some(fi) {
-                    collect_visual_source_key(mut keys, fi.source)?
+                    push_visual_source_text_item(mut out, fi.source)
                     handled_from = true
                 }
                 let handled_to = false
                 if tr.to is .Some(ti) {
-                    collect_visual_source_key(mut keys, ti.source)?
+                    push_visual_source_text_item(mut out, ti.source)
                     handled_to = true
                 }
                 if (!handled_from || !handled_to) && tr.raw_json != "" {
@@ -346,14 +344,14 @@ pub fn collect_text_keys(layers: Vec<EvaluatedLayer>) -> Set<TextCacheKey> fails
                     if !handled_from {
                         if (try root.opt_field("from")) is .Ok(.Some(from_c)) {
                             if (try from_c.opt_field("source")) is .Ok(.Some(src)) {
-                                collect_nested_visual_source_key(mut keys, src)?
+                                push_nested_json_text_item(mut out, src)?
                             }
                         }
                     }
                     if !handled_to {
                         if (try root.opt_field("to")) is .Ok(.Some(to_c)) {
                             if (try to_c.opt_field("source")) is .Ok(.Some(src)) {
-                                collect_nested_visual_source_key(mut keys, src)?
+                                push_nested_json_text_item(mut out, src)?
                             }
                         }
                     }
@@ -362,13 +360,31 @@ pub fn collect_text_keys(layers: Vec<EvaluatedLayer>) -> Set<TextCacheKey> fails
             .Image(_) | .Video(_) | .Shape(_) | .Audio(_) => {},
         }
     }
+    out
+}
+
+fn collect_text_keys_from_items(items: Vec<LayerTextItem>) -> Set<TextCacheKey> fails { RenderError } {
+    let keys: Set<TextCacheKey> = Set.new()
+    for item in items {
+        match item {
+            .Text(tx) => push_text_key(mut keys, TextCacheKey.from_layer(tx))?,
+            .Caption(cp) => push_text_key(mut keys, TextCacheKey.from_caption_layer(cp))?,
+        }
+    }
     keys
+}
+
+/// Collects all distinct text & caption cache keys referenced by `layers` (including both
+/// structured sources and fallback JSON payloads inside `Filtered` and `Transition` layers)
+/// and enforces `MAX_TEXT_LAYERS_PER_SCENE`.
+pub fn collect_text_keys(layers: Vec<EvaluatedLayer>) -> Set<TextCacheKey> fails { RenderError } {
+    collect_text_keys_from_items(collect_layer_text_items(layers)?)?
 }
 
 /// Uploads a CPU-rasterized text or caption texture to the GPU under OOM + validation error scopes
 /// and inserts it into `cache`, evicting unprotected entries when cache limits would be exceeded.
 /// `work` is what the text took to make.
-priv fn upload_rasterized_text_entry(
+fn upload_rasterized_text_entry(
     mut cache: TextGpuCache,
     mut gpu: GpuState,
     queue: u64,

@@ -50,12 +50,10 @@ class FakeRequest(dbus.service.Object):
         super().__init__(bus, path)
         self.path = path
         self.portal = portal
-        self.closed = False
         self.emitted = False
 
     @dbus.service.method(IFACE_REQUEST, in_signature="", out_signature="")
     def Close(self):
-        self.closed = True
         self.portal.closed_count += 1
         self.portal.last_closed_path = self.path
 
@@ -71,10 +69,9 @@ class FakeRequest(dbus.service.Object):
 
 
 class FakePortal(dbus.service.Object):
-    def __init__(self, bus, loop):
+    def __init__(self, bus):
         super().__init__(bus, PORTAL_PATH)
         self.bus = bus
-        self.loop = loop
         self.scenario = {"response": 0, "uris": ["file:///tmp/default.mp4"]}
         self.requests = {}
         self.pending_delayed = []
@@ -281,7 +278,7 @@ def main():
     loop = GLib.MainLoop()
     _bus_name = dbus.service.BusName(PORTAL_BUS, bus, do_not_queue=True)
     _ctrl_name = dbus.service.BusName(IFACE_CTRL, bus, do_not_queue=True)
-    portal = FakePortal(bus, loop)
+    portal = FakePortal(bus)
     _ctrl = Control(bus, portal, loop)
     sys.stdout.write("READY\n")
     sys.stdout.flush()
