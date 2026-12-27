@@ -135,7 +135,7 @@ test "a film is rendered by the program on the path, and without one the job say
             let .Start(spec) = plan_film(project, config, "{\"film\":\"logo\",\"params_json\":{\"title\":\"Hi\",\"api_key\":\"k-123\"}}") else { assert false; return }
             let made = try_spec(spec.clone(), "200 OK", "{\"revision\":2}", || false)?
             assert made.outcome is .Succeeded { .. } && made.assets == 1 && made.left == 0
-            assert calls_of(bin) == "[[\"render\",\"logo\",\"OUT\",\"--params-json\",\"PARAMS\"],\"{\\\"title\\\":\\\"Hi\\\",\\\"api_key\\\":\\\"k-123\\\"}\"]\n"
+            assert calls_of(bin) == "[[\"render\",\"logo\",\"OUT\",\"--params-json\",\"PARAMS\"],\"{\\\"api_key\\\":\\\"k-123\\\",\\\"title\\\":\\\"Hi\\\"}\"]\n"
             assert made.asked.contains("\"params_json\":{\"title\":\"Hi\"}") && !made.asked.contains("k-123")
 
             std.sys.Fs.remove(std.path.join(bin, "bloodshot"))?
@@ -176,6 +176,19 @@ fn start_film(door: OwnDoor, project: str, params: str) -> str needs { std.sys.C
     there(json_of(body)?.get("job")?.get("job_id")?.as_str())?
 }
 
+/// The front door of the daemon that says in `file` where it is, once it does.
+fn film_door(file: str) -> OwnDoor needs { std.sys.Clock, std.sys.Fs } fails { std.Malformed, std.NotFound } {
+    let found = ""
+    for _ in 0..200 {
+        found = std.sys.Fs.read_text(file) ?? ""
+        if found != "" { break }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    let known = std.json.Value.parse(found) ?? fail std.Malformed { at: 0 }
+    let port = there(known.get("port")?.as_i64())?.to_u16()
+    OwnDoor { port, addr: std.sys.SocketAddr.localhost(port), token: there(known.get("token")?.as_str())? }
+}
+
 /// Needs `zondad` from `ZONDA_DAEMON_BIN`. Without it the test says so and passes.
 test "the daemon renders a film into the project, with its provenance, and refuses names that are none" {
     provide { std.sys.Host } {
@@ -191,15 +204,7 @@ test "the daemon renders a film into the project, with its provenance, and refus
         cmd.env = .Some(["PATH=${bin}", "HOME=${root}"])
         let daemon = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
         defer { std.sys.IoChild.abort(move daemon) }
-        let found = ""
-        for _ in 0..200 {
-            found = std.sys.Fs.read_text("${root}/run/daemon.json") ?? ""
-            if found != "" { break }
-            std.sys.Clock.sleep(std.time.millis(50))
-        }
-        let known = std.json.Value.parse(found)?
-        let port = there(known.get("port")?.as_i64())?.to_u16()
-        let door = OwnDoor { port, addr: std.sys.SocketAddr.localhost(port), token: there(known.get("token")?.as_str())? }
+        let door = film_door("${root}/run/daemon.json")?
 
         for bad in bad_film_words() {
             for params in ["{\"film\":\"${bad}\"}", "{\"film\":\"a\",\"from\":\"${bad}\"}", "{\"film\":\"a\",\"to\":\"${bad}\"}"] {
@@ -213,7 +218,7 @@ test "the daemon renders a film into the project, with its provenance, and refus
         let ended = film_ended(door, project, id)?
         assert ended.get("state")?.as_str() == .Some("succeeded")
         let asset = there(ended.get("asset_id")?.as_str())?
-        assert calls_of(bin) == "[[\"render\",\"logo\",\"OUT\",\"--from\",\"f0\",\"--to\",\"f12\",\"--params-json\",\"PARAMS\"],\"{\\\"title\\\":\\\"Hi\\\",\\\"logo\\\":\\\"/home/me/logo.png\\\",\\\"token\\\":\\\"t-123\\\"}\"]\n"
+        assert calls_of(bin) == "[[\"render\",\"logo\",\"OUT\",\"--from\",\"f0\",\"--to\",\"f12\",\"--params-json\",\"PARAMS\"],\"{\\\"logo\\\":\\\"/home/me/logo.png\\\",\\\"title\\\":\\\"Hi\\\",\\\"token\\\":\\\"t-123\\\"}\"]\n"
 
         let held = zonda.doc.load_project_dir(project)?
         let media = there(held.media.lookup(asset))?
@@ -221,7 +226,7 @@ test "the daemon renders a film into the project, with its provenance, and refus
         assert std.sys.Fs.read(std.path.join(project, media.asset_path))? == std.sys.Fs.read(std.path.join(bin, "film.mp4"))?
         let entry = there(provenance_of(held)?.entries.lookup(asset))?
         assert entry.tool_id == BLOODSHOT && entry.relative_path == media.asset_path && entry.sanitized_params.len() == 4
-        for (key, value) in [("film", "\"logo\""), ("from", "\"f0\""), ("to", "\"f12\""), ("params_json", "{\"title\":\"Hi\",\"logo\":\"[REDACTED]\"}")] { assert there(entry.sanitized_params.lookup(key))?.encode() == value }
+        for (key, value) in [("film", "\"logo\""), ("from", "\"f0\""), ("to", "\"f12\""), ("params_json", "{\"logo\":\"[REDACTED]\",\"title\":\"Hi\"}")] { assert there(entry.sanitized_params.lookup(key))?.encode() == value }
         let written = std.sys.Fs.read_text(std.path.join(project, "zonda.json"))?
         assert !written.contains("t-123") && !written.contains("/home/me") && !written.contains(root)
         assert count_files(std.path.join(project, ".zonda/cache/media_jobs")) == 0
