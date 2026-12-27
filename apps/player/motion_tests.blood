@@ -1,0 +1,100 @@
+/// Moving clips, shapes and titles in the window: the same picture as `render-frame`, in time for the next refresh.
+namespace player
+
+fn moves(enter: zonda.doc.EdgeMove, hold: zonda.doc.HoldMove, leave: zonda.doc.EdgeMove) -> Option<zonda.doc.ItemMotion> {
+    .Some(zonda.doc.ItemMotion { enter: .Some(zonda.doc.EdgeMotion { kind: enter }), hold: .Some(zonda.doc.HoldMotion { kind: hold }), leave: .Some(zonda.doc.EdgeMotion { kind: leave }) })
+}
+
+fn give_motion(mut p: zonda.doc.Project, all: Vec<(zonda.doc.MotionItem, Option<zonda.doc.ItemMotion>)>) fails { zonda.doc.DocError } {
+    let ext = zonda.doc.AppliedMotionExt {}
+    for (item, motion) in all { ext.set("show", item, motion) }
+    let .Some(value) = ext.to_ext_value()? else { return }
+    p.ext.insert(zonda.doc.MOTION_EXT_NAMESPACE.clone(), value)
+    p.validate()?
+}
+
+test "what moves is shown as render-frame draws it, while it plays and where one goes to" {
+    provide {
+        Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio
+    } {
+        let td = std.r#test.TempDir.with_prefix("film_motion")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let p = show(dir)?
+        give_motion(mut p, [
+            (.clip("t1"), moves(.SlideLeft, .ZoomIn, .Zoom)), (.clip("q1"), moves(.Fade, .PanLeft, .Fade)), (.clip("a1"), moves(.Pop, .ZoomOut, .SlideTop)), (.clip("i1"), moves(.Pop, .PanRight, .Fade))
+            (.shape("bar"), moves(.SlideBottom, .ZoomOut, .SlideRight)), (.text("name"), moves(.Zoom, .ZoomIn, .SlideTop))
+        ])?
+        let sh = window()
+        let reference = Reference.open(dir, p)?
+        let view = FilmView.whole(320, 180)
+        let f = Film.open(p, dir, "show", SLOT, .Off, true)?
+        let worst: u8 = 0
+        assert f.pump(p, view, mut sh, START, HZ120)
+        f.play()
+        for i in 0u64..250 {
+            let _ = f.pump(p, view, mut sh, START + i * HZ120, HZ120)
+            worst = std.num.max(worst, render.compare_rgba_images(on_screen(mut f, sh)?, reference.at(dir, p, "show", f.position(), view)?)?.max_channel_delta)
+        }
+        assert worst == 0
+        f.pause()
+        for at in [350i64, 1199, 250, 600, 1040, 1599] {
+            f.seek(ms(at))
+            f.pump(p, view, mut sh, START, HZ120)
+            assert render.compare_rgba_images(on_screen(mut f, sh)?, reference.at(dir, p, "show", ms(at), view)?)?.max_channel_delta == 0
+        }
+        f.close(mut sh)
+        reference.close()
+        sh.close()
+    }
+}
+
+test "ten items that move are drawn in time for a screen of 120 Hz" {
+    provide {
+        Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio
+    } {
+        let td = std.r#test.TempDir.with_prefix("film_ten")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let p = zonda.doc.Project.new("Ten", "2026-12-27T10:00:00Z")?
+        add_media(mut p, dir, "photo", "a2_sample_quad.png", .Image, 32, 32)?
+        let all: Vec<(zonda.doc.MotionItem, Option<zonda.doc.ItemMotion>)> = []
+        let tracks: Vec<zonda.doc.Track> = []
+        for i in 0u64..4 {
+            let one = clip("p$i", "photo", 0, 3000, 0, 1, 1)?
+            one.transform = zonda.doc.Transform2D { x: 60.0f32 + 60.0f32 * i.to_f32(), y: 90.0f32, scale_x: 3.0f32, scale_y: 3.0f32, rotation_deg: 7.0f32 * i.to_f32() }
+            tracks.push(track("track$i", .Overlay, [one]))
+            all.push((.clip("p$i"), moves(.SlideLeft, .ZoomIn, .Zoom)))
+        }
+        add_timed(mut p, "show", 320, 180, 3000, tracks)?
+        for i in 0u64..3 {
+            p.add_timed_shape("show", box("box$i", ms(0), ms(3000)))?
+            p.add_timed_text("show", title("title$i", ms(0), ms(3000)))?
+            all.push((.shape("box$i"), moves(.Pop, .PanLeft, .SlideBottom)))
+            all.push((.text("title$i"), moves(.Zoom, .ZoomIn, .Fade)))
+        }
+        assert all.len() == 10
+        give_motion(mut p, all)?
+        let sh = window()
+        let f = Film.open(p, dir, "show", SLOT, .Off, true)?
+        let view = FilmView.whole(1280, 720)
+        let _ = f.pump(p, view, mut sh, START, HZ120)
+        f.play()
+        let took: Vec<u64> = []
+        let late = 0u64
+        for i in 0u64..360 {
+            let from = std.sys.Clock.now()
+            let _ = f.pump(p, view, mut sh, START + i * HZ120, HZ120)
+            let spent = std.sys.Clock.now() - from
+            if spent > HZ120 { late += 1 }
+            took.push(spent)
+        }
+        took.sort()
+        std.sys.Stdio.eprintln("ten moving items: half in ${took[180] / 1000} us, 99 of 100 in ${took[356] / 1000} us, the slowest ${took[359] / 1000} us, $late late")
+        assert took[356] < HZ120
+        f.close(mut sh)
+        sh.close()
+    }
+}
