@@ -407,6 +407,9 @@ pub fn decode_image_bytes_bounded(bytes: [u8]) -> RgbaImageBuffer fails { Render
     if bytes.is_empty() {
         fail RenderError.ImageDecode { message: "image payload is empty" }
     }
+    if bytes.len() > MAX_COPY_IMPORT_BYTES {
+        fail RenderError.AssetTooLarge { actual: bytes.len(), max: MAX_COPY_IMPORT_BYTES }
+    }
     let caps = image.Caps { max_pixels: MAX_IMAGE_DECODE_PIXELS }
     let header = try { image.inspect(bytes, caps)? } catch {
         image.Error.PixelLimit { w, h } => fail RenderError.InvalidDimensions { width: w, height: h },
@@ -527,6 +530,44 @@ test "is_cut_off_jpeg detects truncation and ignores embedded thumbnails" {
     assert is_cut_off_jpeg(cut)
     let png_sig: [u8; 4] = [0x89u8, 'P', 'N', 'G']
     assert !is_cut_off_jpeg(png_sig)
+}
+
+test "decode_image_bytes_bounded enforces PNG/JPEG/WebP/BMP allowlist and byte cap before header inspection" {
+    // Minimal valid 1x1 PPM is accepted by `zonda.picture`, but refused by `render` allowlist.
+    let ppm: [u8; 14] = b"P6\n1 1\n255\n\xff\x00\x00"
+    assert (try zonda.picture.decode_image_bytes_bounded(ppm)) is .Ok(_)
+    assert (try decode_image_bytes_bounded(ppm)) is .Err(RenderError.ImageDecode { .. })
+
+    // Minimal valid 1x1 GIF89a is refused by `render` allowlist.
+    let gif: [u8; 35] = [
+        'G', 'I', 'F', '8', '9', 'a',
+        0x01u8, 0x00u8, 0x01u8, 0x00u8, 0x80u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0xffu8, 0xffu8, 0xffu8,
+        0x2cu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8,
+        0x02u8, 0x02u8, 0x44u8, 0x01u8, 0x00u8, 0x3bu8,
+    ]
+    assert (try decode_image_bytes_bounded(gif)) is .Err(RenderError.ImageDecode { .. })
+
+    // Allowlisted PNG, JPEG, WebP, and BMP all decode cleanly.
+    let px = RgbaImageBuffer.new(1u32, 1u32, [10u8, 20u8, 30u8, 255u8])?
+    let png = encode_png_rgba8_bytes(px)?
+    let jpg = encode_jpg_bytes(px, DEFAULT_JPG_QUALITY)?
+    let webp = encode_webp_bytes(px)?
+    let bmp: [u8; 58] = [
+        'B', 'M', 58u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 54u8, 0u8, 0u8, 0u8,
+        40u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8,
+        1u8, 0u8, 24u8, 0u8, 0u8, 0u8, 0u8, 0u8, 4u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        30u8, 20u8, 10u8, 0u8,
+    ]
+    assert decode_image_bytes_bounded(png.view_of())?.pixels == [10u8, 20u8, 30u8, 255u8]
+    assert decode_image_bytes_bounded(jpg.view_of())?.width == 1u32
+    assert decode_image_bytes_bounded(webp.view_of())?.pixels == [10u8, 20u8, 30u8, 255u8]
+    assert decode_image_bytes_bounded(bmp)?.pixels == [10u8, 20u8, 30u8, 255u8]
+
+    // Oversized in-memory payload fails with AssetTooLarge before header inspection.
+    let oversized: Vec<u8> = Vec.filled(MAX_COPY_IMPORT_BYTES + 1u64, 0u8)
+    assert (try decode_image_bytes_bounded(oversized.view_of())) is .Err(RenderError.AssetTooLarge { .. })
 }
 
 /// Virtual Fs layer returning `FileKind.Other` (FIFO/socket/device) for a named leaf path so

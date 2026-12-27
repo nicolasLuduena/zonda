@@ -61,9 +61,12 @@ priv fn poll_handle_result(instance: u64, cell: u64, is_device: bool) -> u64 nee
         if tries >= 16u32 { let _ = Memory.sleep_us(1000u32) }
         tries += 1u32
     }
-    let out = read_handle_result(cell, is_device) ?? 0u64
-    Memory.free(cell)
-    out
+    if read_handle_result(cell, is_device) is .Some(handle) {
+        Memory.free(cell)
+        return handle
+    }
+    // Callback never fired; leak `cell` so a late callback on drop cannot write freed memory.
+    0u64
 }
 
 priv fn request_adapter_once(
@@ -242,8 +245,15 @@ priv fn copy_and_map_readback(
     let _ = Wgpu.map(readback_buf, 1u64, 0u64, readback_size, move CallbackInfo { callback: WgpuCallbacks.on_map().raw(), user1: cell })
     let _ = Wgpu.poll(device, 1u32, 0u64)
     let mres = std.ffi.Ptr.from_raw<MapResult>(cell).read()
+    if mres.done == 0u32 {
+        Wgpu.drop_buffer(readback_buf)
+        let _ = Wgpu.poll(device, 1u32, 0u64)
+        let after_drop = std.ffi.Ptr.from_raw<MapResult>(cell).read()
+        if after_drop.done != 0u32 { Memory.free(cell) }
+        fail RenderError.BufferMapFailed
+    }
     Memory.free(cell)
-    if mres.done == 0u32 || mres.status != 1u32 {
+    if mres.status != 1u32 {
         Wgpu.drop_buffer(readback_buf)
         fail RenderError.BufferMapFailed
     }

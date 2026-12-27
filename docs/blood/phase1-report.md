@@ -3,7 +3,7 @@
 **Baseline oracle:** Rust at `3b04b1d` (`crates/` and `tests/` unchanged)  
 **Measured against:** `blood-main` at `aca2feb` (Phase 1 Tickets 1–9 complete; Phase 2 core `doc` additions also present on `blood-main`)  
 **Reproduce all 6 checks:** `blood/tools/measure/gate [--project <project-dir>]`  
-**Try the app:** see [`blood/apps/timeline/README.md`](../apps/timeline/README.md)
+**Try the app:** see `apps/timeline/README.md` (removed; superseded by `apps/zonda_ui`)
 
 ## Verdict Summary
 
