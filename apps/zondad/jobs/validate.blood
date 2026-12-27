@@ -78,7 +78,7 @@ pub fn validate_generic_start(tool: zonda.tools.MediaToolManifest, params: Map<s
         }
         .HttpAsync(cfg) => validate_generic_extension(cfg.result.output_extension)?,
     }
-    if tool.kind is .VideoGen { validate_video_params(params)? }
+    if tool.kind is .VideoGen { validate_video_params(params, tool.renders_film())? }
 }
 
 fn validate_generic_extension(ext: str) fails { JobError } {
@@ -89,7 +89,9 @@ fn validate_generic_extension(ext: str) fails { JobError } {
     }
 }
 
-fn validate_video_params(params: Map<str, std.json.Value>) fails { JobError } {
+/// `film`: the tool renders a film that has to be named ([[zonda.tools.MediaToolManifest.renders_film]]).
+fn validate_video_params(params: Map<str, std.json.Value>, film: bool) fails { JobError } {
+    if film && !params.contains("film") { fail invalid_job("this video_gen tool renders a film by its name and requires the string parameter `film`") }
     for key in zonda.doc.sorted_keys(params) {
         let .Some(value) = params.lookup(key) else { continue }
         match key {
@@ -120,7 +122,86 @@ fn validate_video_params(params: Map<str, std.json.Value>) fails { JobError } {
                 }
                 if parsed is .None { fail invalid_job("video_gen seed must be a non-negative 64-bit integer") }
             }
+            "film" if film => {
+                let .Some(name) = value.as_str() else { fail invalid_job("video_gen film parameter must be a string") }
+                try { zonda.tools.validate_film_name(name)? } catch { e => fail JobError { status: 400, message: e.message() } }
+            }
+            "from" | "to" if film => {
+                let .Some(position) = value.as_str() else { fail invalid_job("video_gen ${key} parameter must be a string such as `f120`") }
+                try { zonda.tools.validate_film_position(position, key)? } catch { e => fail JobError { status: 400, message: e.message() } }
+            }
+            "params_json" if film => { let _ = read_film_params(value)? }
             _ => fail invalid_job("unsupported parameter for video_gen; use the typed video_gen endpoint for asset references and placement"),
         }
     }
+}
+
+/// How deep the parameters of a film may nest. The project keeps them, and [[sanitize_job_params]] cuts off
+/// what lies deeper than this.
+const MAX_FILM_PARAMS_DEPTH: u64 = 12
+
+/// The parameters of a film: the text that its program reads, and the object which that text holds.
+struct FilmParams { text: str, object: std.json.Value }
+
+/// Reads `params_json`, which is an object or the text of one.
+fn read_film_params(value: std.json.Value) -> FilmParams fails { JobError } {
+    let text = match value {
+        .Str { value: text } => text.clone(),
+        .Object { .. } => value.encode(),
+        _ => fail invalid_job("video_gen params_json must be a JSON object, or a string that holds one"),
+    }
+    if text.len() > MAX_JOB_TEXT_BYTES || zonda.doc.contains_nul(text) { fail invalid_job("video_gen params_json must be NUL-free and within ${MAX_JOB_TEXT_BYTES} bytes") }
+    // Checked before anything is made of it, since the text comes from outside.
+    try { zonda.doc.validate_json_depth(std.bytes.of_str(text), MAX_FILM_PARAMS_DEPTH)? } catch { _ => fail invalid_job("video_gen params_json must be JSON nested at most ${MAX_FILM_PARAMS_DEPTH} levels deep") }
+    let object = std.json.Value.parse(text) ?? fail invalid_job("video_gen params_json must be valid JSON")
+    if !(object is .Object { .. }) { fail invalid_job("video_gen params_json must hold a JSON object") }
+    FilmParams { text, object }
+}
+
+/// What the project keeps of the parameters of a film: `params_json` as an object, so that keys that name
+/// secrets are found in it, and without places on this computer.
+fn recorded_film_params(params: Map<str, std.json.Value>) -> Map<str, std.json.Value> fails { JobError } {
+    let out = params.clone()
+    if params.lookup("params_json") is .Some(value) { out.insert("params_json", without_host_paths(read_film_params(value)?.object)) }
+    out
+}
+
+fn without_host_paths(value: std.json.Value) -> std.json.Value {
+    match value {
+        .Str { value: text } if names_host_path(text) => .Str { value: "[REDACTED]" },
+        .List { items } => {
+            let kept = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { std.buf.push(mut kept, without_host_paths(items[i])) }
+            .List { items: kept }
+        }
+        .Object { keys, values } => {
+            let kept = std.json.object()
+            for i in 0..keys.len() { if !names_host_path(keys[i]) { kept.push(keys[i], without_host_paths(values[i])) } }
+            kept.finish()
+        }
+        _ => value.clone(),
+    }
+}
+
+/// Whether `text` holds an absolute path, one from the home folder, or one that leads out of its folder.
+/// Rather one text too many than a path that is kept.
+fn names_host_path(text: str) -> bool {
+    if text.is_empty() { return false }
+    if std.text.ascii_lower_str(text).contains("file:/") || text.contains("\\\\") || zonda.doc.has_forbidden_path_bytes_or_parent_segment(text) { return true }
+    for i in 0..text.len() {
+        if i + 1 == text.len() || (i > 0 && is_name_byte(text.byte(i - 1))) { continue }
+        let b = text.byte(i)
+        let next = text.byte(i + 1)
+        // `://` belongs to a web address.
+        if b == '/' && next != ' ' && !(next == '/' && i > 0 && text.byte(i - 1) == ':') { return true }
+        if b == '~' && next == '/' { return true }
+        let drive = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        if drive && next == ':' && i + 2 < text.len() && (text.byte(i + 2) == '\\' || text.byte(i + 2) == '/') { return true }
+    }
+    false
+}
+
+/// Whether what follows `b` still belongs to the same word, as the `/` in `16/9`.
+fn is_name_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '-' || b == '.' || b == '/' || b == '~' || b >= 0x80
 }
