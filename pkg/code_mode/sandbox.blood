@@ -1,0 +1,331 @@
+/// Pure sandboxed Lua 5.1 script runner for Code Mode (`caps: []`, zero host I/O).
+///
+/// Scripts have access ONLY to `search(query[, limit])` and `tools.<name>(args)`.
+/// Every resource cap (source size, steps, call depth, tables, memory, tool calls,
+/// print output bytes, and JSON result depth/bytes) is enforced explicitly.
+namespace zonda.code_mode
+
+/// Result of calling one bridged Zonda tool.
+@derive(Eq, Show)
+pub enum ToolOutcome {
+    Ok { json: str },
+    Err { message: str },
+}
+
+/// Abstract bridge through which a sandboxed script invokes approved Zonda tools.
+///
+/// The isolated helper process implements this over piped stdin/stdout; unit tests can
+/// supply an in-memory layer with zero OS capabilities.
+pub service ToolBridge {
+    fn invoke(tool: str, args_json: str) -> ToolOutcome
+}
+
+/// Final outcome of running a Code Mode script.
+@derive(Eq, Show)
+pub struct ScriptOutcome {
+    pub ok: bool,
+    pub value_json: str = "null",
+    pub error_kind: str = "",
+    pub message: str = "",
+    pub logs: Vec<str> = [],
+    pub truncated_logs: bool = false,
+    pub tool_calls: u64 = 0,
+}
+
+/// Scrubs all known secrets from a `ScriptOutcome` before it crosses back to MCP or chat.
+pub fn scrub_outcome(outcome: ScriptOutcome, secrets: Vec<str>) -> ScriptOutcome {
+    if secrets.is_empty() { return outcome.clone() }
+    let clean_logs: Vec<str> = []
+    for line in outcome.logs {
+        clean_logs.push(zonda.redact.scrub_string(line, secrets))
+    }
+    ScriptOutcome {
+        ok: outcome.ok,
+        value_json: zonda.redact.scrub_string(outcome.value_json, secrets),
+        error_kind: outcome.error_kind.clone(),
+        message: zonda.redact.scrub_string(outcome.message, secrets),
+        logs: move clean_logs,
+        truncated_logs: outcome.truncated_logs,
+        tool_calls: outcome.tool_calls,
+    }
+}
+
+/// Maximum `search(query)` calls permitted within a single script execution.
+pub const MAX_SEARCH_CALLS: u64 = 64
+
+priv struct RunState {
+    limits: SandboxLimits,
+    tool_calls: u64 = 0,
+    search_calls: u64 = 0,
+    catalog: Option<Vec<ToolEntry>> = .None,
+    logs: Vec<str> = [],
+    log_bytes: u64 = 0,
+    truncated_logs: bool = false,
+}
+
+priv const PRELUDE: str = r"
+local _search = __zonda_search
+local _call = __zonda_call
+__zonda_search = nil
+__zonda_call = nil
+search = function(query, limit)
+    if query == nil then query = '' end
+    return _search(query, limit)
+end
+tools = setmetatable({}, {
+    __index = function(_, name)
+        if type(name) ~= 'string' then
+            error('tool name must be a string')
+        end
+        return function(args)
+            return _call(name, args)
+        end
+    end,
+    __newindex = function()
+        error('tools table is read-only')
+    end,
+    __metatable = false,
+})
+"
+
+priv layer SandboxHost(state: std.sync.Shared<std.sync.Mutex<RunState>>): lua.Host needs { ToolBridge } {
+    fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+        if name == "__zonda_search" {
+            return handle_search(state, args)?
+        }
+        if name == "__zonda_call" {
+            return handle_tool_call(state, args)?
+        }
+        fail lua.Error.host("unknown host function `${name}`")
+    }
+
+    fn print(line: str) {
+        state.with { m =>
+            m.with { mut s =>
+                if s.truncated_logs { return }
+                let need = line.len() + 1
+                if s.log_bytes + need > s.limits.max_output_bytes {
+                    s.truncated_logs = true
+                    return
+                }
+                s.log_bytes += need
+                s.logs.push(line.clone())
+            }
+        }
+    }
+}
+
+priv fn handle_search(
+    state: view std.sync.Shared<std.sync.Mutex<RunState>>,
+    args: [lua.Value],
+) -> Vec<lua.Value> fails { lua.Error } {
+    let query = ""
+    if args.len() >= 1 && !lua.Value.is_nil(args[0]) {
+        let .Some(q) = lua.Value.to_str(args[0]) else {
+            fail lua.Error.host("search(query) expects a UTF-8 string query")
+        }
+        if q.len() > MAX_QUERY_BYTES {
+            fail lua.Error.host("search(query) exceeds maximum query length of ${MAX_QUERY_BYTES} bytes")
+        }
+        query = q
+    }
+    let limit = DEFAULT_SEARCH_LIMIT
+    if args.len() >= 2 && !lua.Value.is_nil(args[1]) {
+        let .Some(n) = lua.Value.as_i64(args[1]) else {
+            fail lua.Error.host("search(query, limit) expects an integer limit")
+        }
+        if n <= 0 {
+            fail lua.Error.host("search(query, limit) limit must be positive")
+        }
+        limit = n.to_u64()
+    }
+    let (matches, exceeded): (Vec<ToolEntry>, bool) = state.with { m =>
+        m.with { mut s =>
+            if s.search_calls >= MAX_SEARCH_CALLS {
+                (Vec.new<ToolEntry>(), true)
+            } else {
+                s.search_calls += 1
+                if s.catalog is .None {
+                    s.catalog = .Some(build_catalog())
+                }
+                let found: Vec<ToolEntry> = match s.catalog {
+                    .Some(cat) => search_catalog(cat, query, limit),
+                    .None => Vec.new<ToolEntry>(),
+                }
+                (found, false)
+            }
+        }
+    }
+    if exceeded {
+        fail lua.Error {
+            kind: .Limit,
+            message: "script exceeded maximum search calls (${MAX_SEARCH_CALLS})",
+        }
+    }
+    let rows: Vec<lua.Entry> = []
+    for i in 0..matches.len() {
+        let m = matches[i]
+        let req_entries: Vec<lua.Entry> = []
+        for j in 0..m.required.len() {
+            req_entries.push(lua.Entry {
+                key: lua.Value.from_i64((j + 1).to_i64()),
+                value: lua.Value.from_str(m.required[j]),
+            })
+        }
+        let schema_val = match json_to_lua(m.input_schema_json, 24, 32_768) {
+            .Ok(v) => v,
+            .Err(_) => lua.Value.Nil,
+        }
+        let row_entries: Vec<lua.Entry> = [
+            lua.Entry { key: lua.Value.from_str("name"), value: lua.Value.from_str(m.name) },
+            lua.Entry { key: lua.Value.from_str("description"), value: lua.Value.from_str(m.description) },
+            lua.Entry { key: lua.Value.from_str("signature"), value: lua.Value.from_str(m.signature) },
+            lua.Entry { key: lua.Value.from_str("mutating"), value: .Bool(m.mutating) },
+            lua.Entry { key: lua.Value.from_str("required"), value: .Table(move req_entries) },
+            lua.Entry { key: lua.Value.from_str("inputSchema"), value: move schema_val },
+        ]
+        rows.push(lua.Entry {
+            key: lua.Value.from_i64((i + 1).to_i64()),
+            value: .Table(move row_entries),
+        })
+    }
+    [.Table(move rows)]
+}
+
+priv fn handle_tool_call(
+    state: view std.sync.Shared<std.sync.Mutex<RunState>>,
+    args: [lua.Value],
+) -> Vec<lua.Value> needs { ToolBridge } fails { lua.Error } {
+    if args.len() < 1 {
+        fail lua.Error.host("tools.<name>(args) requires a tool name")
+    }
+    let .Some(tool) = lua.Value.to_str(args[0]) else {
+        fail lua.Error.host("tool name must be a UTF-8 string")
+    }
+    let (limits, exceeded) = state.with { m =>
+        m.with { mut s =>
+            if s.tool_calls >= s.limits.max_tool_calls {
+                (s.limits.clone(), true)
+            } else {
+                s.tool_calls += 1
+                (s.limits.clone(), false)
+            }
+        }
+    }
+    if exceeded {
+        // ErrorKind.Limit cannot be caught by Lua pcall/xpcall.
+        fail lua.Error {
+            kind: .Limit,
+            message: "script exceeded maximum tool calls (${limits.max_tool_calls})",
+        }
+    }
+    if !is_allowed_tool(tool) {
+        fail lua.Error.host("tool `${tool}` is not permitted in Code Mode")
+    }
+    let args_json = "{}"
+    if args.len() >= 2 && !lua.Value.is_nil(args[1]) {
+        if !(args[1] is .Table(_)) {
+            fail lua.Error.host("tools.${tool}(args) expects a table of arguments")
+        }
+        match lua_to_json(args[1].clone(), limits.max_value_depth, limits.max_result_bytes) {
+            .Ok(j) => args_json = j,
+            .Err(msg) => fail lua.Error.host("invalid arguments for tools.${tool}: ${msg}"),
+        }
+    }
+    match ToolBridge.invoke(tool, args_json) {
+        .Ok { json } => {
+            let max_in = limits.max_result_bytes * 4
+            let capped_in = if max_in > MAX_WIRE_LINE_BYTES { MAX_WIRE_LINE_BYTES } else { max_in }
+            match json_to_lua(json, limits.max_value_depth, capped_in) {
+                .Ok(val) => [move val],
+                .Err(msg) => fail lua.Error.host("failed to decode response from tools.${tool}: ${msg}"),
+            }
+        }
+        .Err { message } => fail lua.Error.host("tools.${tool} failed: ${message}"),
+    }
+}
+
+/// Executes `code` inside a fresh sandboxed Lua 5.1 VM with explicit limits and SipHash key.
+pub fn run_script(
+    code: str,
+    limits: SandboxLimits,
+    hash_key: std.crypto.SipKey,
+) -> ScriptOutcome needs { ToolBridge } {
+    let lim = limits.clamped()
+    if code.len() > lim.max_source_bytes {
+        return ScriptOutcome {
+            ok: false,
+            error_kind: "Limit",
+            message: "script source (${code.len()} bytes) exceeds limit of ${lim.max_source_bytes} bytes",
+        }
+    }
+    let lua_limits = lua.Limits {
+        max_steps: lim.max_steps,
+        max_depth: lim.max_depth,
+        max_tables: lim.max_tables,
+        max_mem_bytes: lim.max_mem_bytes,
+    }
+    let created = try lua.Vm.with_hash_key(hash_key, lua_limits)
+    let vm = match move created {
+        .Ok(v) => v,
+        .Err(e) => return ScriptOutcome { ok: false, error_kind: error_kind_str(e.kind), message: e.message },
+    }
+    let setup = try {
+        vm.register_fn("__zonda_search")?
+        vm.register_fn("__zonda_call")?
+        let _ = vm.eval(std.bytes.of_str(PRELUDE))?
+    }
+    if setup is .Err(e) {
+        return ScriptOutcome { ok: false, error_kind: error_kind_str(e.kind), message: e.message }
+    }
+    let state = std.sync.Shared.new_mutex<RunState>(RunState { limits: lim.clone() })
+    defer { std.sync.Shared.release_mutex<RunState>(move state) }
+    let shared_for_host = state.share()
+    defer { std.sync.Shared.release_mutex<RunState>(move shared_for_host) }
+    let ran = provide { SandboxHost(shared_for_host) } {
+        try vm.eval_with_host(std.bytes.of_str(code))
+    }
+    let (logs, truncated_logs, tool_calls) = state.with { m =>
+        m.with { mut s =>
+            (std.mem.take(mut s.logs), s.truncated_logs, s.tool_calls)
+        }
+    }
+    match move ran {
+        .Ok(val) => {
+            match lua_to_json(val, lim.max_value_depth, lim.max_result_bytes) {
+                .Ok(value_json) => ScriptOutcome {
+                    ok: true,
+                    value_json,
+                    logs: move logs,
+                    truncated_logs,
+                    tool_calls,
+                },
+                .Err(msg) => ScriptOutcome {
+                    ok: false,
+                    error_kind: "Limit",
+                    message: msg,
+                    logs: move logs,
+                    truncated_logs,
+                    tool_calls,
+                },
+            }
+        }
+        .Err(e) => ScriptOutcome {
+            ok: false,
+            error_kind: error_kind_str(e.kind),
+            message: e.message,
+            logs: move logs,
+            truncated_logs,
+            tool_calls,
+        },
+    }
+}
+
+priv fn error_kind_str(kind: lua.ErrorKind) -> str {
+    match kind {
+        .Syntax => "Syntax",
+        .Runtime => "Runtime",
+        .Limit => "Limit",
+        .Host => "Host",
+    }
+}
