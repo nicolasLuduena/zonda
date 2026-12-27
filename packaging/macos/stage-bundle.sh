@@ -1,0 +1,354 @@
+#!/usr/bin/env bash
+# Stage a self-contained macOS arm64 Zonda.app bundle from built binaries, rewriting all
+# non-system dylib dependencies into Contents/Frameworks/ and ad-hoc codesigning the result.
+#
+# Layout produced inside <stage-dir>/Zonda.app:
+#   Contents/Info.plist
+#   Contents/MacOS/{zonda-ui,zondad,zonda}
+#   Contents/Frameworks/*.dylib     (full transitive non-system closure, @rpath / @loader_path)
+#   Contents/Resources/doc/         (notices, font licences, optional LICENSE-FFMPEG.txt)
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+
+BIN_DIR="${REPO_ROOT}/out"
+STAGE_DIR="${REPO_ROOT}/out/bundle/macos/stage"
+VERSION=""
+EXPECTED_VERSION=""
+FFMPEG_LICENSE=""
+ARCHIVE=""
+DMG=""
+
+usage() {
+  cat <<'EOF'
+Usage: stage-bundle.sh [options]
+  --bin-dir <dir>           Dir with zonda_ui, zondad and zonda_cli (default: out)
+  --stage-dir <dir>         Destination staging directory (recreated cleanly)
+  --version <ver>           Bundle version for Info.plist (default: scripts/release-changeset.py version)
+  --expected-version <ver>  Fail unless staged binaries report this version via --version
+  --ffmpeg-license <file>   Optional FFmpeg license text to bundle as LICENSE-FFMPEG.txt
+  --archive <file>          Also pack Zonda.app into this .tar.zst or .zip archive
+  --dmg <file>              Also build a compressed .dmg containing Zonda.app
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --bin-dir) BIN_DIR="$2"; shift 2 ;;
+    --stage-dir) STAGE_DIR="$2"; shift 2 ;;
+    --version) VERSION="$2"; shift 2 ;;
+    --expected-version) EXPECTED_VERSION="$2"; shift 2 ;;
+    --ffmpeg-license) FFMPEG_LICENSE="$2"; shift 2 ;;
+    --archive) ARCHIVE="$2"; shift 2 ;;
+    --dmg) DMG="$2"; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "error: unknown argument: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+die() { echo "error: $*" >&2; exit 1; }
+
+for tool in otool install_name_tool codesign python3; do
+  command -v "${tool}" >/dev/null || die "${tool} not found"
+done
+if [[ "${ARCHIVE}" == *.tar.zst ]]; then
+  command -v zstd >/dev/null || die "zstd not found"
+fi
+if [[ -n "${DMG}" ]]; then
+  command -v hdiutil >/dev/null || die "hdiutil not found"
+fi
+
+if [[ -z "${VERSION}" ]]; then
+  VERSION="$(python3 "${REPO_ROOT}/scripts/release-changeset.py" version)"
+fi
+
+unset DYLD_LIBRARY_PATH DYLD_FALLBACK_LIBRARY_PATH
+
+rm -rf "${STAGE_DIR}"
+APP_DIR="${STAGE_DIR}/Zonda.app"
+MACOS_DIR="${APP_DIR}/Contents/MacOS"
+FW_DIR="${APP_DIR}/Contents/Frameworks"
+DOC_DIR="${APP_DIR}/Contents/Resources/doc"
+mkdir -p "${MACOS_DIR}" "${FW_DIR}" "${DOC_DIR}"
+
+# 1. Stage the three binaries under their installed names.
+for pair in "zonda-ui:zonda_ui" "zondad:zondad" "zonda:zonda_cli"; do
+  staged="${pair%%:*}"
+  built="${pair##*:}"
+  [[ -x "${BIN_DIR}/${built}" ]] || die "expected executable ${BIN_DIR}/${built}"
+  cp -f "${BIN_DIR}/${built}" "${MACOS_DIR}/${staged}"
+  chmod 0755 "${MACOS_DIR}/${staged}"
+done
+
+# 2. Write Contents/Info.plist.
+cat > "${APP_DIR}/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>en</string>
+  <key>CFBundleDisplayName</key>
+  <string>Zonda</string>
+  <key>CFBundleExecutable</key>
+  <string>zonda-ui</string>
+  <key>CFBundleIdentifier</key>
+  <string>com.zonda.studio</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>Zonda</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>${VERSION}</string>
+  <key>CFBundleVersion</key>
+  <string>${VERSION}</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>13.0</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+</dict>
+</plist>
+EOF
+
+# 3. Copy the full transitive closure of non-system dylibs and rewrite Mach-O install names.
+python3 - "${MACOS_DIR}" "${FW_DIR}" <<'PY'
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+macos_dir = Path(sys.argv[1])
+fw_dir = Path(sys.argv[2])
+
+SYSTEM_PREFIXES = ("/System/Library/", "/usr/lib/")
+SEARCH_DIRS = [
+    Path("/opt/homebrew/lib"),
+    Path("/usr/local/lib"),
+]
+
+
+def is_system_ref(ref: str) -> bool:
+    return ref.startswith(SYSTEM_PREFIXES)
+
+
+def otool_deps(binary: Path) -> list[str]:
+    out = subprocess.check_output(["otool", "-L", str(binary)], text=True)
+    deps: list[str] = []
+    for line in out.splitlines()[1:]:
+        line = line.strip()
+        if not line:
+            continue
+        ref = line.split(" (", 1)[0]
+        deps.append(ref)
+    return deps
+
+
+def otool_rpaths(binary: Path) -> list[str]:
+    out = subprocess.check_output(["otool", "-l", str(binary)], text=True)
+    rpaths: list[str] = []
+    lines = out.splitlines()
+    for i, line in enumerate(lines):
+        if line.strip() == "cmd LC_RPATH":
+            for j in range(i + 1, min(i + 6, len(lines))):
+                s = lines[j].strip()
+                if s.startswith("path "):
+                    rpaths.append(s.split(" ", 1)[1].split(" (offset", 1)[0])
+                    break
+    return rpaths
+
+
+def resolve_ref(ref: str, owner_src: Path, owner_rpaths: list[str]) -> Path:
+    if ref.startswith("/"):
+        p = Path(ref)
+        if p.exists():
+            return p.resolve()
+    elif ref.startswith("@loader_path/"):
+        rel = ref[len("@loader_path/"):]
+        cand = owner_src.parent / rel
+        if cand.exists():
+            return cand.resolve()
+    elif ref.startswith("@executable_path/"):
+        rel = ref[len("@executable_path/"):]
+        cand = owner_src.parent / rel
+        if cand.exists():
+            return cand.resolve()
+    elif ref.startswith("@rpath/"):
+        rel = ref[len("@rpath/"):]
+        for rp in owner_rpaths:
+            if rp.startswith("@loader_path"):
+                base = owner_src.parent / rp[len("@loader_path"):].lstrip("/")
+            elif rp.startswith("/"):
+                base = Path(rp)
+            else:
+                continue
+            cand = base / rel
+            if cand.exists():
+                return cand.resolve()
+        for d in SEARCH_DIRS:
+            cand = d / rel
+            if cand.exists():
+                return cand.resolve()
+            # Also search Homebrew Cellar opt libs if needed.
+            if d == Path("/opt/homebrew/lib") and Path("/opt/homebrew/opt").is_dir():
+                for opt_lib in Path("/opt/homebrew/opt").glob("*/lib/" + rel):
+                    if opt_lib.exists():
+                        return opt_lib.resolve()
+
+    base_name = Path(ref).name
+    for d in SEARCH_DIRS:
+        cand = d / base_name
+        if cand.exists():
+            return cand.resolve()
+    raise RuntimeError(f"cannot resolve non-system dylib reference {ref!r} from {owner_src}")
+
+
+# Map bundled dylib basename -> original resolved source path.
+bundled: dict[str, Path] = {}
+# Map staged file path -> original source path (for resolving @loader_path/@rpath during BFS).
+queue: list[tuple[Path, Path, bool]] = []
+
+for exe in sorted(macos_dir.iterdir()):
+    if exe.is_file():
+        queue.append((exe, exe, True))
+
+idx = 0
+while idx < len(queue):
+    staged_path, src_path, is_exe = queue[idx]
+    idx += 1
+    rpaths = otool_rpaths(src_path)
+    deps = otool_deps(staged_path)
+    # First entry of a dylib's otool -L is its own install ID; skip self-ID on dylibs.
+    start = 0 if is_exe else 1
+    for ref in deps[start:]:
+        if is_system_ref(ref):
+            continue
+        if ref.startswith("@executable_path/../Frameworks/") or ref.startswith("@loader_path/"):
+            # If already pointing inside Frameworks, still ensure file exists.
+            if ref.startswith("@executable_path/../Frameworks/"):
+                continue
+        resolved = resolve_ref(ref, src_path, rpaths)
+        target_name = Path(ref).name if not ref.startswith("@") else Path(ref).name
+        dest = fw_dir / target_name
+        if target_name not in bundled:
+            bundled[target_name] = resolved
+            shutil.copy2(resolved, dest)
+            os.chmod(dest, 0o755)
+            queue.append((dest, resolved, False))
+        elif bundled[target_name] != resolved:
+            # Same soname referenced via symlink vs real path is fine if identical content.
+            if bundled[target_name].resolve() != resolved.resolve():
+                raise RuntimeError(
+                    f"conflicting dylibs for {target_name}: {bundled[target_name]} vs {resolved}"
+                )
+
+if not any(name.startswith("libavcodec.") for name in bundled):
+    raise RuntimeError("expected FFmpeg dylibs (libavcodec.*.dylib) in Contents/Frameworks")
+
+# Rewrite install names & rpaths on every bundled dylib and executable.
+for name, src_path in sorted(bundled.items()):
+    dylib = fw_dir / name
+    subprocess.check_call(["install_name_tool", "-id", f"@rpath/{name}", str(dylib)])
+    for rp in otool_rpaths(dylib):
+        if rp.startswith(("/opt/homebrew", "/usr/local")):
+            subprocess.check_call(["install_name_tool", "-delete_rpath", rp, str(dylib)])
+    deps = otool_deps(dylib)
+    for ref in deps[1:]:
+        if is_system_ref(ref):
+            continue
+        dep_name = Path(ref).name
+        if dep_name in bundled:
+            new_ref = f"@loader_path/{dep_name}"
+            if ref != new_ref:
+                subprocess.check_call(["install_name_tool", "-change", ref, new_ref, str(dylib)])
+
+for exe in sorted(macos_dir.iterdir()):
+    if not exe.is_file():
+        continue
+    existing_rpaths = otool_rpaths(exe)
+    for rp in existing_rpaths:
+        if rp.startswith(("/opt/homebrew", "/usr/local")):
+            subprocess.check_call(["install_name_tool", "-delete_rpath", rp, str(exe)])
+    if "@executable_path/../Frameworks" not in existing_rpaths:
+        subprocess.check_call(
+            ["install_name_tool", "-add_rpath", "@executable_path/../Frameworks", str(exe)]
+        )
+    for ref in otool_deps(exe):
+        if is_system_ref(ref):
+            continue
+        dep_name = Path(ref).name
+        if dep_name in bundled:
+            new_ref = f"@executable_path/../Frameworks/{dep_name}"
+            if ref != new_ref:
+                subprocess.check_call(["install_name_tool", "-change", ref, new_ref, str(exe)])
+
+print(f"Bundled {len(bundled)} non-system dylibs into {fw_dir}")
+PY
+
+# 4. Verify zero Homebrew / /usr/local references remain anywhere in the app bundle.
+for f in "${MACOS_DIR}"/* "${FW_DIR}"/*.dylib; do
+  bad="$(otool -L "${f}" | tail -n +2 | grep -E '(/opt/homebrew|/usr/local)' || true)"
+  if [[ -n "${bad}" ]]; then
+    die "non-relocated dylib reference left in ${f}:\n${bad}"
+  fi
+done
+
+# 5. Bundle notices and licences.
+cp -f "${REPO_ROOT}/THIRD-PARTY-NOTICES.md" "${DOC_DIR}/THIRD-PARTY-NOTICES.md"
+for lic in "${REPO_ROOT}"/apps/text/fonts/LICENSE-*.txt; do
+  [[ -f "${lic}" ]] && cp -f "${lic}" "${DOC_DIR}/$(basename "${lic}")"
+done
+if [[ -n "${FFMPEG_LICENSE}" ]]; then
+  [[ -f "${FFMPEG_LICENSE}" ]] || die "FFmpeg license file not found: ${FFMPEG_LICENSE}"
+  cp -f "${FFMPEG_LICENSE}" "${DOC_DIR}/LICENSE-FFMPEG.txt"
+fi
+
+# 6. Ad-hoc codesign Frameworks first, then executables, then the app bundle.
+for dylib in "${FW_DIR}"/*.dylib; do
+  codesign --force --sign - "${dylib}"
+done
+for exe in "${MACOS_DIR}"/*; do
+  codesign --force --sign - "${exe}"
+done
+codesign --force --sign - "${APP_DIR}"
+
+# 7. Smoke-check all three binaries with DYLD_* unset.
+for pair in "zonda:zonda" "zondad:zondad" "zonda-ui:zonda-ui"; do
+  bin="${pair%%:*}"
+  prefix="${pair##*:}"
+  banner="$("${MACOS_DIR}/${bin}" --version)"
+  echo "Verified staged Contents/MacOS/${bin}: ${banner}"
+  if [[ -n "${EXPECTED_VERSION}" && "${banner}" != "${prefix} ${EXPECTED_VERSION}" ]]; then
+    die "${bin} --version mismatch: expected '${prefix} ${EXPECTED_VERSION}', got '${banner}'"
+  fi
+  "${MACOS_DIR}/${bin}" --help >/dev/null || die "Contents/MacOS/${bin} --help failed"
+done
+
+echo "Staged macOS arm64 bundle at ${APP_DIR} ($(find "${FW_DIR}" -name '*.dylib' | wc -l | tr -d ' ') dylibs)"
+
+# 8. Optional archive (.tar.zst or .zip).
+if [[ -n "${ARCHIVE}" ]]; then
+  mkdir -p "$(dirname "${ARCHIVE}")"
+  if [[ "${ARCHIVE}" == *.tar.zst ]]; then
+    COPYFILE_DISABLE=1 tar -cf - -C "${STAGE_DIR}" Zonda.app | zstd -q -19 -T0 -f -o "${ARCHIVE}"
+  elif [[ "${ARCHIVE}" == *.zip ]]; then
+    ditto -c -k --sequesterRsrc --keepParent "${APP_DIR}" "${ARCHIVE}"
+  else
+    die "unsupported archive extension for ${ARCHIVE} (expected .tar.zst or .zip)"
+  fi
+  echo "Packed ${ARCHIVE} ($(stat -f '%z' "${ARCHIVE}") bytes, sha256=$(shasum -a 256 "${ARCHIVE}" | awk '{print $1}'))"
+fi
+
+# 9. Optional DMG.
+if [[ -n "${DMG}" ]]; then
+  mkdir -p "$(dirname "${DMG}")"
+  DMG_SRC="$(mktemp -d "${TMPDIR:-/tmp}/zonda-dmg.XXXXXX")"
+  trap 'rm -rf "${DMG_SRC}"' EXIT
+  cp -R "${APP_DIR}" "${DMG_SRC}/Zonda.app"
+  ln -s /Applications "${DMG_SRC}/Applications"
+  hdiutil create -volname "Zonda" -srcfolder "${DMG_SRC}" -ov -format UDZO "${DMG}" >/dev/null
+  echo "Packed ${DMG} ($(stat -f '%z' "${DMG}") bytes, sha256=$(shasum -a 256 "${DMG}" | awk '{print $1}'))"
+fi

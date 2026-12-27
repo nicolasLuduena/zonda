@@ -443,6 +443,30 @@ def real_exe(path: Path) -> Path | None:
         return path
 
 
+def real_from_path(name: str) -> Path | None:
+    """Resolve `name` on PATH, unwrapping mise shims so changing HOME doesn't break it."""
+    found = shutil.which(name)
+    if not found:
+        return None
+    if os.name != "nt" and "/mise/shims/" in found:
+        mise = shutil.which("mise")
+        if not mise:
+            return None
+        try:
+            res = subprocess.run(
+                [mise, "which", name],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if res.returncode != 0 or not res.stdout.strip():
+                return None
+            found = res.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            return None
+    return real_exe(Path(found))
+
+
 def find_clang_and_linker(
     os_name: str, pure: bool
 ) -> tuple[Path, Path | None, dict[str, str]]:
@@ -594,9 +618,9 @@ def find_clang_and_linker(
         candidates.append(Path(env_cc))
     for name in ("clang", "clang-23", "clang-22", "clang-21", "clang-20", "clang-19"):
         candidates.append(Path(f"/usr/bin/{name}"))
-        w = shutil.which(name)
+        w = real_from_path(name)
         if w:
-            candidates.append(Path(w))
+            candidates.append(w)
 
     clang_path = None
     seen = set()
@@ -621,15 +645,42 @@ def find_clang_and_linker(
 
     lld_path = None
     for name in ("ld.lld", "ld.lld-23", "ld.lld-22", "ld.lld-21", "ld.lld-20", "ld.lld-19"):
-        for cand in (Path(f"/usr/bin/{name}"), Path(shutil.which(name) or "")):
-            resolved = real_exe(cand)
-            if resolved:
-                lld_path = resolved
+        for cand in (real_exe(Path(f"/usr/bin/{name}")), real_from_path(name)):
+            if cand:
+                lld_path = cand
                 break
         if lld_path:
             break
     if lld_path is None:
-        die("missing lld (ld.lld)")
+        rustc = shutil.which("rustc")
+        if rustc:
+            try:
+                res = subprocess.run(
+                    [rustc, "--print", "sysroot"],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                if res.returncode == 0 and res.stdout.strip():
+                    sysroot = Path(res.stdout.strip())
+                    rust_arch = (
+                        "aarch64"
+                        if platform.machine().lower() in ("aarch64", "arm64")
+                        else "x86_64"
+                    )
+                    cand = (
+                        sysroot
+                        / "lib"
+                        / "rustlib"
+                        / f"{rust_arch}-unknown-linux-gnu"
+                        / "bin"
+                        / "rust-lld"
+                    )
+                    lld_path = real_exe(cand)
+            except (OSError, subprocess.SubprocessError):
+                pass
+    if lld_path is None:
+        die("missing lld (ld.lld or rust-lld)")
     return clang_path, lld_path, extra_env
 
 

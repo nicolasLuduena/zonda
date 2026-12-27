@@ -12,14 +12,8 @@
 
 #include <libswscale/swscale.h>
 
-#ifdef __linux__
-uint64_t blood_linux_upload_external_yuv420(
-    uint64_t host, uint64_t slot, const uint8_t *const planes[3], const uint32_t strides[3], uint32_t w, uint32_t h);
-uint64_t blood_linux_next_shown_ns(uint64_t host, uint64_t *refresh_ns);
-#else
 uint64_t blood_ui_upload_external_yuv420(
     uint64_t host, uint64_t slot, const uint8_t *const planes[3], const uint32_t strides[3], uint32_t w, uint32_t h);
-#endif
 
 #define LANES 3       // that `Player` uses
 #define MAX_LANES 32  // that `Film` may use: a lane has no thread until it is started
@@ -509,23 +503,9 @@ void player_hash_pictures(void) { atomic_store_explicit(&hashing, true, memory_o
 
 static uint64_t upload(uint64_t host, uint64_t slot, const uint8_t *const planes[3], const uint32_t strides[3], uint32_t w, uint32_t h) {
     uint64_t t0 = zonda_mono_ns();
-#ifdef __linux__
-    if (!blood_linux_upload_external_yuv420(host, slot, planes, strides, w, h)) return 0;
-#else
     if (!blood_ui_upload_external_yuv420(host, slot, planes, strides, w, h)) return 0;
-#endif
     uint64_t took = zonda_mono_ns() - t0;
     return took ? took : 1;
-}
-
-uint64_t player_next_shown_ns(uint64_t host, uint64_t *refresh_ns) {
-#ifdef __linux__
-    return blood_linux_next_shown_ns(host, refresh_ns);
-#else
-    (void)host;
-    (void)refresh_ns;
-    return 0;
-#endif
 }
 
 // Uploads the picture taken last. Returns the time that took in ns, 0 when the window refused it.

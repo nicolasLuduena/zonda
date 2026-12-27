@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+"""Stage a self-contained Windows x64 Zonda release bundle and optional zip archive.
+
+Layout produced inside <stage-dir>:
+  bin/zonda-ui.exe, bin/zondad.exe, bin/zonda.exe
+  bin/avcodec-*.dll, avformat-*.dll, avutil-*.dll, swscale-*.dll, swresample-*.dll
+  bin/libcurl*.dll
+  share/doc/zonda-ui/  (THIRD-PARTY-NOTICES.md, font licences, optional LICENSE-FFMPEG.txt)
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import os
+import shutil
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+
+REQUIRED_DLL_PREFIXES = (
+    "avcodec-",
+    "avformat-",
+    "avutil-",
+    "swscale-",
+    "swresample-",
+    "libcurl",
+)
+
+PROGRAMS = (
+    ("zonda-ui.exe", "zonda_ui.exe", "zonda-ui"),
+    ("zondad.exe", "zondad.exe", "zondad"),
+    ("zonda.exe", "zonda_cli.exe", "zonda"),
+)
+
+
+def die(msg: str) -> None:
+    print(f"error: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def find_dlls(search_dirs: list[Path]) -> dict[str, Path]:
+    found: dict[str, Path] = {}
+    for prefix in REQUIRED_DLL_PREFIXES:
+        prefix_lower = prefix.lower()
+        match: Path | None = None
+        for d in search_dirs:
+            if not d.is_dir():
+                continue
+            candidates = sorted(
+                p
+                for p in d.iterdir()
+                if p.is_file()
+                and p.suffix.lower() == ".dll"
+                and p.name.lower().startswith(prefix_lower)
+            )
+            if candidates:
+                match = candidates[0]
+                break
+        if match is None:
+            dirs_desc = ", ".join(str(d) for d in search_dirs) or "(none)"
+            die(f"required DLL matching '{prefix}*.dll' not found in: {dirs_desc}")
+        found[match.name] = match
+    return found
+
+
+def smoke_check(stage_dir: Path, expected_version: str | None) -> None:
+    bin_dir = stage_dir / "bin"
+    # Minimal PATH containing only Windows system dirs so all bundled DLLs must resolve from bin/.
+    sys_root = os.environ.get("SystemRoot", r"C:\Windows")
+    minimal_env = {
+        "SystemRoot": sys_root,
+        "WINDIR": sys_root,
+        "PATH": f"{sys_root}\\System32;{sys_root}",
+        "TEMP": os.environ.get("TEMP", f"{sys_root}\\Temp"),
+        "TMP": os.environ.get("TMP", f"{sys_root}\\Temp"),
+    }
+
+    for staged_name, _, prefix in PROGRAMS:
+        exe = bin_dir / staged_name
+        res = subprocess.run(
+            [str(exe), "--version"],
+            env=minimal_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if res.returncode != 0:
+            die(
+                f"{staged_name} --version failed (exit {res.returncode}): "
+                f"stdout={res.stdout!r} stderr={res.stderr!r}"
+            )
+        banner = res.stdout.strip()
+        print(f"Verified staged bin/{staged_name}: {banner}")
+        if expected_version and banner != f"{prefix} {expected_version}":
+            die(
+                f"{staged_name} --version mismatch: expected "
+                f"'{prefix} {expected_version}', got '{banner}'"
+            )
+
+        help_res = subprocess.run(
+            [str(exe), "--help"],
+            env=minimal_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if help_res.returncode != 0:
+            die(f"{staged_name} --help failed (exit {help_res.returncode})")
+
+
+def pack_zip(stage_dir: Path, archive_path: Path) -> None:
+    archive_path.parent.mkdir(parents=True, exist_ok=True)
+    files = sorted(p for p in stage_dir.rglob("*") if p.is_file())
+    with zipfile.ZipFile(
+        archive_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9
+    ) as zf:
+        for f in files:
+            rel = f.relative_to(stage_dir).as_posix()
+            info = zipfile.ZipInfo(filename=rel, date_time=(2026, 1, 1, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = 0o644 << 16
+            if f.suffix.lower() in (".exe", ".dll"):
+                info.external_attr = 0o755 << 16
+            zf.writestr(info, f.read_bytes())
+
+
+def main(argv: list[str]) -> int:
+    repo_root = Path(__file__).resolve().parent.parent.parent
+    ap = argparse.ArgumentParser(
+        description="Stage a self-contained Windows x64 Zonda release bundle."
+    )
+    ap.add_argument(
+        "--bin-dir",
+        type=Path,
+        default=repo_root / "out",
+        help="Directory containing zonda_ui.exe, zondad.exe, zonda_cli.exe (default: out)",
+    )
+    ap.add_argument(
+        "--stage-dir",
+        type=Path,
+        default=repo_root / "out" / "bundle" / "windows" / "stage",
+        help="Destination staging directory (recreated cleanly)",
+    )
+    ap.add_argument(
+        "--dll-dir",
+        type=Path,
+        action="append",
+        default=[],
+        help="Directory containing FFmpeg and/or libcurl DLLs (repeatable)",
+    )
+    ap.add_argument(
+        "--ffmpeg-license",
+        type=Path,
+        default=None,
+        help="Optional FFmpeg license text to bundle as LICENSE-FFMPEG.txt",
+    )
+    ap.add_argument(
+        "--expected-version",
+        default=None,
+        help="Fail unless staged binaries report this version via --version",
+    )
+    ap.add_argument(
+        "--archive",
+        type=Path,
+        default=None,
+        help="Also pack staged bundle into this .zip archive",
+    )
+    ap.add_argument(
+        "--sha256-out",
+        type=Path,
+        default=None,
+        help="Optional file to write '<sha256>  <archive_name>'",
+    )
+    ap.add_argument(
+        "--no-smoke",
+        action="store_true",
+        help="Skip executing staged Windows binaries (for non-Windows dry runs)",
+    )
+    args = ap.parse_args(argv)
+
+    stage_dir: Path = args.stage_dir
+    if stage_dir.exists():
+        shutil.rmtree(stage_dir)
+    bin_out = stage_dir / "bin"
+    doc_out = stage_dir / "share" / "doc" / "zonda-ui"
+    bin_out.mkdir(parents=True, exist_ok=True)
+    doc_out.mkdir(parents=True, exist_ok=True)
+
+    # 1. Stage the three executables under their installed names.
+    for staged_name, built_name, _ in PROGRAMS:
+        src = args.bin_dir / built_name
+        if not src.is_file():
+            die(f"expected executable {src}")
+        shutil.copy2(src, bin_out / staged_name)
+
+    # 2. Stage FFmpeg + libcurl runtime DLLs beside the executables.
+    search_dirs: list[Path] = list(args.dll_dir)
+    for env_key in ("ZONDA_FFMPEG_BIN", "ZONDA_CURL_BIN"):
+        v = os.environ.get(env_key)
+        if v:
+            search_dirs.append(Path(v))
+    for p in os.environ.get("PATH", "").split(os.pathsep):
+        if p:
+            search_dirs.append(Path(p))
+
+    dlls = find_dlls(search_dirs)
+    for name, src in sorted(dlls.items()):
+        shutil.copy2(src, bin_out / name)
+
+    # 3. Stage third-party notices and font/FFmpeg licences.
+    notices = repo_root / "THIRD-PARTY-NOTICES.md"
+    if notices.is_file():
+        shutil.copy2(notices, doc_out / notices.name)
+    fonts_dir = repo_root / "apps" / "text" / "fonts"
+    if fonts_dir.is_dir():
+        for lic in sorted(fonts_dir.glob("LICENSE-*.txt")):
+            shutil.copy2(lic, doc_out / lic.name)
+    if args.ffmpeg_license is not None:
+        if not args.ffmpeg_license.is_file():
+            die(f"FFmpeg license file not found: {args.ffmpeg_license}")
+        shutil.copy2(args.ffmpeg_license, doc_out / "LICENSE-FFMPEG.txt")
+
+    # 4. Smoke-check all three binaries with minimal PATH on Windows.
+    if not args.no_smoke:
+        if os.name == "nt":
+            smoke_check(stage_dir, args.expected_version)
+        else:
+            print("warning: skipping Windows executable smoke-check on non-Windows host", file=sys.stderr)
+
+    print(
+        f"Staged Windows x64 bundle at {stage_dir} "
+        f"({len(dlls)} DLLs: {', '.join(sorted(dlls))})"
+    )
+
+    # 5. Optionally pack zip archive and compute SHA-256.
+    if args.archive is not None:
+        pack_zip(stage_dir, args.archive)
+        digest = sha256_file(args.archive)
+        size = args.archive.stat().st_size
+        print(f"Packed {args.archive} ({size} bytes, sha256={digest})")
+        if args.sha256_out is not None:
+            args.sha256_out.parent.mkdir(parents=True, exist_ok=True)
+            args.sha256_out.write_text(
+                f"{digest}  {args.archive.name}\n", encoding="utf-8"
+            )
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
