@@ -1,0 +1,141 @@
+/// The keyframes of a picked shape, as Edit offers them.
+namespace zonda_ui.panels.inspector
+
+/// `film_with` with the shape picked, which shows from 1 s to 3 s, the playhead at `at` tenths, and these keyframes.
+priv fn keyed_shape(at: i64, keyframes: zonda.doc.ShapeKeyframes, locked: bool = false, locale: str = "en") -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails { zonda.i18n.Error, zonda.doc.DocError, zonda.time.TimeError } {
+    let s = film_with((zonda_ui.panels.timeline.SHAPE_TRACK_ID, "one"), .None, locked, locale)?
+    let .Some(m) = s.app.desk.mirror else { return s }
+    let next = m.clone()
+    let shape = next.project.timed_shapes_for(FILM)[0].clone()
+    next.project.timed_shapes.insert(FILM.clone(), [zonda.doc.TimedShapeLayer { keyframes: keyframes.clone(), ..shape }])
+    next.project.validate()?
+    next.project_json = next.project.to_json_pretty()?
+    next.revision += 1
+    s.app.desk.mirror = .Some(move next)
+    s.app.do_ask(.Timeline, .Seek { ticks: ticks(at).value, settled: true })
+    s.app.settle()
+    s.app.errands.clear()
+    s.scene.invalidate()
+    s.pass(0.1)
+    s
+}
+
+priv fn key(tenths: i64, value: f32, interpolation: zonda.doc.Interpolation = .Linear) -> zonda.doc.Keyframe<f32> { zonda.doc.Keyframe { at: ticks(tenths), value, interpolation } }
+
+priv fn set(property: zonda.doc.ShapeProperty, tenths: i64, value: f32, interpolation: zonda.doc.Interpolation = .Linear) -> zonda.proto.Command {
+    .SetTimedShapeKeyframe { composition_id: FILM.clone(), shape_id: "one", property, at: ticks(tenths), value: .Number { value }, interpolation }
+}
+
+priv fn eased(property: zonda.doc.ShapeProperty, tenths: i64, way: zonda.doc.Interpolation) -> zonda.proto.Command {
+    .UpdateTimedShapeKeyframe { composition_id: FILM.clone(), shape_id: "one", property, at: ticks(tenths), interpolation: .Some(way) }
+}
+
+test "one press adds a keyframe where the playhead is, with the value that the shape has there" {
+    let s = keyed_shape(15, zonda.doc.ShapeKeyframes {})?
+    assert s.tree().find("edit-keyframe-position") is .None
+    tap_choice(mut s, "edit-keyframes")?
+    assert s.tree().warnings == [] && s.tree().find("edit-keyframes-hint") is .Some(_)
+    let each: Vec<(str, Vec<zonda.proto.Command>)> = [
+        ("position", [set(.X, 5, 320.0), set(.Y, 5, 180.0)]), ("size", [set(.ScaleX, 5, 1.0), set(.ScaleY, 5, 1.0)]), ("rotation", [set(.Rotation, 5, 0.0)])
+        ("opacity", [set(.Opacity, 5, 0.5)]), ("corner-radius", [set(.CornerRadius, 5, 0.0)])
+    ]
+    for (name, wanted) in each {
+        tap_choice(mut s, "edit-keyframe-$name")?
+        assert take_single_edit_tx(mut s)?.commands == wanted
+    }
+    tap_choice(mut s, "edit-keyframe-fill")?
+    assert take_single_edit_tx(mut s)?.commands[0] is .SetTimedShapeKeyframe { property: .FillColor, value: .Color { color }, .. } && color == zonda.doc.ColorRgba.from_u8(255, 0, 0, 255)
+    // It has no outline whose width could change, and no easing before there is a keyframe.
+    assert s.tree().find("edit-keyframe-stroke-width") is .None && s.tree().find("edit-ease") is .None
+}
+
+test "a keyframe at the playhead shows its value, which each control changes there and nowhere else" {
+    let keyframes = zonda.doc.ShapeKeyframes { x: [key(0, 100.0, .EaseIn), key(10, 300.0)], y: [key(0, 50.0, .EaseIn)], rotation: [key(0, 400.0, .EaseIn), key(10, 0.0)], opacity: [key(0, 0.2, .EaseIn), key(10, 1.0)] }
+    let s = keyed_shape(10, keyframes)?
+    // A shape with keyframes shows them at once.
+    assert s.tree().warnings == []
+    assert text_inside(s.tree(), "edit-key-x-value") == "100 px" && text_inside(s.tree(), "edit-key-rotation-value") == "400°" && text_inside(s.tree(), "inspector-clip-opacity-value") == "20%"
+    assert s.tree().find("edit-key-scale-x-row") is .None
+    for (name, wanted) in [
+        ("edit-key-x-inc", set(.X, 0, 100.0 + STEP_POS_PX, .EaseIn)), ("edit-key-y-dec", set(.Y, 0, 50.0 - STEP_POS_PX, .EaseIn))
+        ("edit-key-rotation-inc", set(.Rotation, 0, 400.0 + STEP_ROT_DEG, .EaseIn))
+    ] {
+        tap_choice(mut s, name)?
+        assert take_single_edit_tx(mut s)?.commands == [wanted.clone()]
+    }
+    // The opacity above them is that of the playhead too.
+    tap_choice(mut s, "inspector-clip-opacity-inc")?
+    assert take_single_edit_tx(mut s)?.commands[0] is .SetTimedShapeKeyframe { property: .Opacity, at, value: .Number { value }, interpolation: .EaseIn, .. } && at == ticks(0) && value > 0.2
+    // Taking it off takes both numbers of a place.
+    tap_choice(mut s, "edit-keyframe-position")?
+    assert take_single_edit_tx(mut s)?.commands == [.RemoveTimedShapeKeyframe { composition_id: FILM.clone(), shape_id: "one", property: .X, at: ticks(0) }, .RemoveTimedShapeKeyframe { composition_id: FILM.clone(), shape_id: "one", property: .Y, at: ticks(0) }]
+
+    // Between two keyframes there is none to change, and one that is added is where the shape is.
+    let between = keyed_shape(15, zonda.doc.ShapeKeyframes { x: [key(0, 100.0), key(10, 300.0)] })?
+    assert between.tree().find("edit-key-x-row") is .None && between.tree().find("edit-ease") is .None
+    tap_choice(mut between, "edit-keyframe-position")?
+    assert take_single_edit_tx(mut between)?.commands == [set(.X, 5, 200.0), set(.Y, 5, 180.0)]
+}
+
+test "one press eases all that starts at the playhead, a curve has its four numbers, and pointing plays it" {
+    let s = keyed_shape(10, zonda.doc.ShapeKeyframes { x: [key(0, 100.0), key(10, 300.0)], opacity: [key(0, 0.2), key(5, 1.0)] })?
+    assert s.get("edit-ease-linear")?.selected && s.tree().find("edit-ease-x1-row") is .None
+    for (name, way) in [("hold", zonda.doc.Interpolation.Hold), ("in", .EaseIn), ("out", .EaseOut), ("in-out", .EaseInOut), ("bezier", FIRST_CURVE)] {
+        tap_choice(mut s, "edit-ease-$name")?
+        assert take_single_edit_tx(mut s)?.commands == [eased(.X, 0, way), eased(.Opacity, 0, way)]
+    }
+    tap_choice(mut s, "edit-ease-linear")?
+    assert s.app.errands.is_empty()
+    s.play("[{\"type\": \"move\", \"key\": \"edit-ease-in\"}]")?
+    s.pass(0.05)
+    let .Some(w) = s.app.previews.wished else { assert false; return }
+    let .Some(part) = w.plays else { assert false; return }
+    assert part.from == ticks(10) && part.to.value - ticks(20).value <= 1 && w.label == "Ease in"
+
+    let curve = zonda.doc.Interpolation.CubicBezier { x1: 0.98, y1: 0.5, x2: 0.5, y2: 1.0 }
+    let bent = keyed_shape(10, zonda.doc.ShapeKeyframes { x: [key(0, 100.0, curve), key(10, 300.0)] })?
+    assert bent.get("edit-ease-bezier")?.selected && text_inside(bent.tree(), "edit-ease-y1-value") == "0.50"
+    // A time stays within the curve, a value may go past it.
+    tap_choice(mut bent, "edit-ease-x1-inc")?
+    assert take_single_edit_tx(mut bent)?.commands == [eased(.X, 0, .CubicBezier { x1: 1.0, y1: 0.5, x2: 0.5, y2: 1.0 })]
+    tap_choice(mut bent, "edit-ease-y2-inc")?
+    assert take_single_edit_tx(mut bent)?.commands == [eased(.X, 0, .CubicBezier { x1: 0.98, y1: 0.5, x2: 0.5, y2: 1.05 })]
+    // Keyframes that go on in different ways have none chosen.
+    let mixed = keyed_shape(10, zonda.doc.ShapeKeyframes { x: [key(0, 100.0, .Hold)], y: [key(0, 100.0)] })?
+    for name in ["linear", "hold", "bezier"] { assert !mixed.get("edit-ease-$name")?.selected }
+}
+
+test "a number of a keyframe is pulled with one change at the end" {
+    let s = keyed_shape(10, zonda.doc.ShapeKeyframes { scale_x: [key(0, 1.0, .EaseOut)] })?
+    s.play("[{\"type\": \"drag\", \"key\": \"edit-key-scale-x-slider\", \"dx\": 30, \"dur\": 0.1}]")?
+    assert take_single_edit_tx(mut s)?.commands[0] is .SetTimedShapeKeyframe { property: .ScaleX, value: .Number { value }, interpolation: .EaseOut, .. } && value != 1.0
+}
+
+test "with the playhead elsewhere there is nothing to change, a locked shape only shows its keyframes, and other things have none" {
+    let away = keyed_shape(5, zonda.doc.ShapeKeyframes { opacity: [key(0, 0.2), key(10, 1.0)] })?
+    assert away.tree().find("edit-keyframes-hint") is .Some(_) && away.tree().find("edit-keyframe-position") is .None
+    assert away.get("inspector-clip-opacity-inc")?.disabled && text_inside(away.tree(), "inspector-clip-opacity-value") == "20%"
+
+    let locked = keyed_shape(10, zonda.doc.ShapeKeyframes { opacity: [key(0, 0.2), key(10, 1.0)] }, true, "es")?
+    assert locked.tree().warnings == []
+    for name in ["edit-keyframe-opacity", "edit-ease-hold", "inspector-clip-opacity-inc"] { assert locked.get(name)?.disabled }
+    assert text_inside(locked.tree(), "inspector-clip-opacity-value") == "20%" && locked.get("edit-keyframe-opacity")?.label == .Some("Quitar el fotograma clave: Opacidad")
+    for name in ["edit-keyframe-position", "edit-ease-hold"] { locked.play("[{\"key\": \"$name\"}]")? }
+    assert locked.app.errands.is_empty()
+
+    for track in ["main", zonda_ui.panels.timeline.TEXT_TRACK_ID] {
+        let other = film_with((track.clone(), "one"))?
+        assert other.tree().find("edit-keyframes") is .None
+    }
+}
+
+test "the keyboard reaches every control of the keyframes" {
+    let s = keyed_shape(10, zonda.doc.ShapeKeyframes { x: [key(0, 100.0), key(10, 300.0)] })?
+    let seen: Vec<str> = []
+    for _ in 0u64..90 {
+        s.play("[{\"type\": \"key\", \"name\": \"Tab\"}]")?
+        s.pass(0.02)
+        if s.app.previews.wished is .Some(w) && !seen.contains(w.label) { seen.push(w.label.clone()) }
+    }
+    for label in ["Hold", "Ease in & out", "Cubic Bézier", "Add a keyframe: Turn", "Remove the keyframe: Position"] { assert seen.contains(label) }
+}

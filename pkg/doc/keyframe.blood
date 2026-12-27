@@ -152,6 +152,65 @@ pub fn color_at(track: Vec<Keyframe<ColorRgba>>, at: zonda.time.Ticks) -> Option
     })
 }
 
+/// What is left of the curve once `p` of the time is gone, stretched so that it is a whole one again. None: a curve that
+/// is already where it ends can't be stretched.
+priv fn Interpolation.rest(i: Interpolation, p: f64) -> Option<Interpolation> {
+    let third = 1.0f64 / 3.0
+    let (x1, y1, x2, y2) = match i {
+        .Linear | .Hold => return .Some(i)
+        .EaseIn => (third, 0.0f64, 2.0 * third, 0.0f64)
+        .EaseOut => (third, 1.0f64, 2.0 * third, 1.0f64)
+        .EaseInOut => return if p >= 0.5 { Interpolation.EaseOut.rest(2.0 * p - 1.0) } else { .None }
+        .CubicBezier { x1, y1, x2, y2 } => (x1.to_f64(), y1.to_f64(), x2.to_f64(), y2.to_f64())
+    }
+    let s = bezier_param(x1, x2, p)
+    let (x, y) = (bezier_axis(x1, x2, s), bezier_axis(y1, y2, s))
+    if 1.0 - x < 1.0e-9 || std.f64.abs(1.0 - y) < 1.0e-6 { return .None }
+    // Halving the sides of the curve's frame at `s` gives the frame of its last part.
+    let (bx, by) = (x2 + (1.0 - x2) * s, y2 + (1.0 - y2) * s)
+    let (ax, ay) = (x1 + (x2 - x1) * s, y1 + (y2 - y1) * s)
+    ax += (bx - ax) * s
+    ay += (by - ay) * s
+    let out = Interpolation.CubicBezier {
+        x1: std.f64.clamp((ax - x) / (1.0 - x), 0.0, 1.0).to_f32(), y1: ((ay - y) / (1.0 - y)).to_f32()
+        x2: std.f64.clamp((bx - x) / (1.0 - x), 0.0, 1.0).to_f32(), y2: ((by - y) / (1.0 - y)).to_f32()
+    }
+    if (try out.validate()) is .Ok(_) { .Some(out) } else { .None }
+}
+
+/// The track of what is left from `at` on, with its ticks counted from there. `value_at` says what the track is worth at a
+/// tick. It goes on as before, but for a curve that left the range of its property right at the cut.
+priv fn track_from<T: std.Clone>(track: Vec<Keyframe<T>>, at: zonda.time.Ticks, value_at: |zonda.time.Ticks| -> Option<T>) -> Vec<Keyframe<T>> {
+    let next: u64 = 0
+    while next < track.len() && track[next].at < at { next += 1 }
+    let out: Vec<Keyframe<T>> = []
+    if next > 0 && (next == track.len() || track[next].at > at) && value_at(at) is .Some(value) {
+        let last = track[next - 1]
+        if next == track.len() {
+            out.push(Keyframe { at: zonda.time.ZERO, value, interpolation: last.interpolation })
+        } else {
+            let (start, long) = (last.at.value, track[next].at.value - last.at.value)
+            let gone = (at.value - start).to_f64() / long.to_f64()
+            let middle = zonda.time.Ticks.new(start + long / 2)
+            // The first half of this one is an ease in, and the second an ease out.
+            if last.interpolation is .EaseInOut && gone < 0.5 && middle > at && track.len() - next + 2 <= MAX_KEYFRAMES_PER_TRACK && value_at(middle) is .Some(half) {
+                out.push(Keyframe { at: zonda.time.ZERO, value, interpolation: Interpolation.EaseIn.rest(2.0 * gone) ?? .Linear })
+                out.push(Keyframe { at: zonda.time.Ticks.new(middle.value - at.value), value: half, interpolation: .EaseOut })
+            } else {
+                out.push(Keyframe { at: zonda.time.ZERO, value, interpolation: last.interpolation.rest(gone) ?? .Linear })
+            }
+        }
+    }
+    for i in next..track.len() {
+        out.push(Keyframe { at: zonda.time.Ticks.new(track[i].at.value - at.value), value: track[i].value.clone(), interpolation: track[i].interpolation })
+    }
+    out
+}
+
+fn number_track_from(track: Vec<Keyframe<f32>>, at: zonda.time.Ticks, range: NumberRange) -> Vec<Keyframe<f32>> { track_from(track, at) { t => number_at(track, t, range) } }
+
+fn color_track_from(track: Vec<Keyframe<ColorRgba>>, at: zonda.time.Ticks) -> Vec<Keyframe<ColorRgba>> { track_from(track, at) { t => color_at(track, t) } }
+
 pub fn decode_number_track(mut r: JsonReader) -> Vec<Keyframe<f32>> fails { DocError } {
     let out: Vec<Keyframe<f32>> = []
     r.begin_array()?

@@ -1,0 +1,153 @@
+/// The diamonds on the bars of shapes: what a press, a pull and each key do.
+namespace zonda_ui.panels.timeline
+
+priv fn keyed_number(tenths: i64, value: f32, interpolation: zonda.doc.Interpolation = .Linear) -> zonda.doc.Keyframe<f32> { zonda.doc.Keyframe { at: tenth(tenths), value, interpolation } }
+
+/// The pill of `film`, from 0.1 s to 0.7 s, with keyframes at 0, 0.2 and 0.4 s of it, and one after its end.
+priv fn keyed_film(locked: bool = false) -> zonda.doc.Project fails { zonda.doc.DocError } {
+    let p = film(.None, locked)?
+    let shape = p.timed_shapes_for(REEL)[0].clone()
+    let keyframes = zonda.doc.ShapeKeyframes {
+        x: [keyed_number(0, 100.0, .EaseInOut), keyed_number(4, 500.0)]
+        opacity: [keyed_number(0, 0.0), keyed_number(2, 1.0), keyed_number(8, 0.5)]
+    }
+    p.timed_shapes.insert(REEL.clone(), [zonda.doc.TimedShapeLayer { keyframes, ..shape }])
+    p.validate()?
+    p
+}
+
+priv fn keyed_stage(locked: bool = false, locale: str = "en") -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails { zonda.i18n.Error, zonda.doc.DocError } { make_stage_with_json(keyed_film(locked)?.to_json_pretty()?, "/projects/CampaignStudio", locale, .Some("a-reel"))? }
+
+priv fn redrawn(mut stage: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) { stage.scene.invalidate(); stage.pass(0.1) }
+
+priv fn move_of(property: zonda.doc.ShapeProperty, at: i64, to: zonda.time.Ticks) -> zonda.proto.Command { .MoveTimedShapeKeyframe { composition_id: REEL.clone(), shape_id: PILL.clone(), property, at: tenth(at), to } }
+
+priv fn removal_of(property: zonda.doc.ShapeProperty, at: i64) -> zonda.proto.Command { .RemoveTimedShapeKeyframe { composition_id: REEL.clone(), shape_id: PILL.clone(), property, at: tenth(at) } }
+
+/// What the one transaction that was asked for does. Empty when it isn't one.
+priv fn only_change(mut stage: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> Vec<zonda.proto.Command> fails { zonda.proto.ProtoError } {
+    let made = take_edit_transactions(mut stage)?
+    if made.len() == 1 { made[0].commands.clone() } else { [] }
+}
+
+test "each tick with keyframes has one diamond on the bar, and none is after its end" {
+    let stage = keyed_stage()?
+    let tree = stage.tree()
+    assert tree.warnings == []
+    let bar = stage.get("timeline-shape-$PILL")?.rect
+    let last: f64 = -1.0
+    for i in 0u64..3 {
+        let one = stage.get(key_name(PILL, i))?.rect
+        assert one[0] >= bar[0] - 0.5 && one[0] + one[2] <= bar[0] + bar[2] + 0.5 && one[1] + one[3] <= bar[1] + bar[3] + 0.5 && one[0] > last
+        last = one[0]
+    }
+    assert tree.find(key_name(PILL, 3)) is .None
+    // Both properties that have one at the start are read out.
+    assert stage.get(key_name(PILL, 0))?.label == .Some("Keyframe at 00:00.10: Position, Opacity")
+    // A film without keyframes keeps its lanes as they were.
+    let plain = make_stage_with_json(film()?.to_json_pretty()?, "/projects/CampaignStudio", "en", .Some("a-reel"))?
+    assert plain.get("timeline-lane-shapes")?.rect[3] == 24.0 && stage.get("timeline-lane-shapes")?.rect[3] > 24.0
+}
+
+test "a press on a diamond picks it and its shape and goes there, and Delete takes all its keyframes and leaves the shape" {
+    let stage = keyed_stage()?
+    stage.play("[{\"key\": \"${key_name(PILL, 0)}\"}]")?
+    redrawn(mut stage)
+    assert stage.get(key_name(PILL, 0))?.selected && !stage.get(key_name(PILL, 1))?.selected && stage.get("timeline-shape-$PILL")?.selected
+    assert stage.app.desk.playhead == tenth(1) && take_edit_transactions(mut stage)?.is_empty()
+    stage.play("[{\"type\": \"key\", \"name\": \"Delete\"}]")?
+    let gone = take_edit_transactions(mut stage)?
+    assert gone.len() == 1 && gone[0].commands == [removal_of(.X, 0), removal_of(.Opacity, 0)]
+    // Its button does the same, and the one for the clip still removes the clip.
+    stage.play("[{\"key\": \"btn-timeline-keyframe-remove\"}]")?
+    assert only_change(mut stage)?.len() == 2
+    stage.play("[{\"key\": \"btn-timeline-ripple-delete\"}]")?
+    assert only_change(mut stage)? == [.RemoveTimedShape { composition_id: REEL.clone(), shape_id: PILL.clone() }]
+    // With the bar picked instead there is no diamond to remove.
+    stage.play("[{\"key\": \"timeline-shape-$PILL\"}]")?
+    redrawn(mut stage)
+    assert !stage.get(key_name(PILL, 0))?.selected && stage.tree().find("btn-timeline-keyframe-remove") is .None
+    stage.play("[{\"type\": \"key\", \"name\": \"Delete\"}]")?
+    assert only_change(mut stage)? == [.RemoveTimedShape { composition_id: REEL.clone(), shape_id: PILL.clone() }]
+}
+
+test "a diamond that is pulled moves by one change, stops at the ends of its shape, and Escape drops it" {
+    let stage = keyed_stage()?
+    let name = key_name(PILL, 0)
+    stage.play("[{\"type\": \"drag\", \"key\": \"$name\", \"dx\": 40, \"dur\": 0.08}]")?
+    let made = take_edit_transactions(mut stage)?
+    assert made.len() == 1 && made[0].commands.len() == 2
+    let .MoveTimedShapeKeyframe { property: .X, at, to, .. } = made[0].commands[0] else { assert false; return }
+    assert at == tenth(0) && to > at && to < tenth(6) && made[0].commands[1] == move_of(.Opacity, 0, to)
+    // The bar under it doesn't move, and the playhead is where the keyframe is now.
+    assert stage.app.desk.playhead == zonda.time.Ticks.new(tenth(1).value + to.value)
+    stage.play("[{\"type\": \"drag\", \"key\": \"${key_name(PILL, 2)}\", \"dx\": 2000, \"dur\": 0.08}]")?
+    assert only_change(mut stage)? == [move_of(.X, 4, tenth(6))]
+
+    let at_rest = stage.get(name)?.rect
+    let (x, y) = (at_rest[0] + at_rest[2] / 2.0, at_rest[1] + at_rest[3] / 2.0)
+    stage.play("[{\"type\": \"down\", \"x\": $x, \"y\": $y}, {\"t\": 0.05, \"type\": \"move\", \"x\": ${x + 30.0}, \"y\": $y}]")?
+    redrawn(mut stage)
+    assert stage.app.panels.timeline.is_dragging() && stage.get(name)?.rect[0] > at_rest[0] + 10.0 && stage.tree().find("timeline-drag-label") is .Some(_)
+    stage.play("[{\"type\": \"key\", \"name\": \"Escape\"}, {\"t\": 0.05, \"type\": \"up\", \"x\": ${x + 30.0}, \"y\": $y}]")?
+    redrawn(mut stage)
+    assert !stage.app.panels.timeline.is_dragging() && take_edit_transactions(mut stage)?.is_empty()
+}
+
+test "a keyframe goes nowhere where the same property has one, or outside of its shape" {
+    let shape = keyed_film()?.timed_shapes_for(REEL)[0].clone()
+    assert build_move_key_transaction(shape, REEL, tenth(0), tenth(2), "m") is .None
+    assert build_move_key_transaction(shape, REEL, tenth(0), tenth(7), "m") is .None
+    assert build_move_key_transaction(shape, REEL, tenth(0), tenth(0), "m") is .None
+    // The one of another property is no obstacle.
+    let .Some(tx) = build_move_key_transaction(shape, REEL, tenth(4), tenth(2), "m") else { assert false; return }
+    assert tx.commands == [move_of(.X, 4, tenth(2))]
+    assert key_tick(shape, tenth(1)) == .Some(tenth(0)) && key_tick(shape, tenth(7)) == .Some(tenth(6)) && key_tick(shape, tenth(8)) is .None && key_tick(shape, tenth(0)) is .None
+    // What is set between two keyframes goes on as the one before it did.
+    assert set_key(REEL, shape, .X, tenth(1), .Number { value: 3.0 }) is .SetTimedShapeKeyframe { interpolation: .EaseInOut, .. }
+}
+
+test "a diamond with the keyboard on it goes a frame to the side and is removed, whatever else is picked" {
+    let stage = keyed_stage()?
+    let .Some(timeline) = get_timed_timeline(keyed_film()?, REEL) else { assert false; return }
+    let frame = edit_step_ticks(timeline.frame_rate, 1)
+    stage.play("[{\"key\": \"${key_name(PILL, 1)}\"}]")?
+    redrawn(mut stage)
+    let _ = take_edit_transactions(mut stage)?
+    for (name, by) in [("Right", 1i64), ("Left", -1)] {
+        stage.play("[{\"key\": \"${key_name(PILL, 1)}\"}, {\"t\": 0.05, \"type\": \"key\", \"name\": \"$name\"}]")?
+        assert only_change(mut stage)? == [move_of(.Opacity, 2, zonda.time.Ticks.new(tenth(2).value + by * frame.value))]
+    }
+    stage.app.panels.timeline.picked_key = .None
+    stage.play("[{\"type\": \"key\", \"name\": \"Backspace\"}]")?
+    assert only_change(mut stage)? == [removal_of(.Opacity, 2)]
+}
+
+test "the diamonds of a locked shape can be gone to and not changed" {
+    let stage = keyed_stage(true, "es")?
+    let name = key_name(PILL, 1)
+    stage.play("[{\"key\": \"$name\"}]")?
+    redrawn(mut stage)
+    assert stage.get(name)?.selected
+    assert stage.app.desk.playhead == tenth(3) && stage.tree().warnings == []
+    assert stage.get("btn-timeline-keyframe-remove")?.disabled
+    assert stage.get(name)?.label == .Some("Fotograma clave en 00:00.30: Opacidad")
+    stage.play("[{\"type\": \"drag\", \"key\": \"$name\", \"dx\": 40, \"dur\": 0.08}, {\"t\": 0.3, \"type\": \"key\", \"name\": \"Delete\"}, {\"t\": 0.35, \"type\": \"key\", \"name\": \"Right\"}]")?
+    assert take_edit_transactions(mut stage)?.is_empty()
+}
+
+test "both halves of a shape with keyframes that is split look as it did" {
+    let p = keyed_film()?
+    let whole = p.timed_shapes_for(REEL)[0].clone()
+    let .Some((_, split)) = build_split_clip_transaction(p, REEL, SHAPE_TRACK_ID, PILL, tenth(3), "s") else { assert false; return }
+    // The first keeps its keyframes, those after its end too: made longer again, it goes on as before.
+    assert split.commands[0] == .UpdateTimedShape { composition_id: REEL.clone(), shape_id: PILL.clone(), duration: .Some(tenth(2)) }
+    let .AddTimedShape { shape_layer: rest, .. } = split.commands[1] else { assert false; return }
+    let _ = rest.validate_structure()?
+    assert rest.keyframes.opacity == [keyed_number(0, 1.0), keyed_number(6, 0.5)]
+    for i in 0i64..40 {
+        let t = zonda.time.Ticks.new(tenth(3).value + tenth(4).value * i / 40)
+        let (a, b) = (whole.at_tick(t)?, rest.at_tick(t)?)
+        assert std.f32.abs(a.transform.x - b.transform.x) < 0.01 && std.f32.abs(a.opacity - b.opacity) < 0.001
+    }
+}

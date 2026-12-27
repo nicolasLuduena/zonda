@@ -264,3 +264,42 @@ test "a track for what the shape doesn't have is refused" {
     let nan = kt_card(ShapeKeyframes { y: [kt_key(0, std.f32.from_bits(0x7fc0_0000u32), .Linear)] })
     assert (try nan.validate_structure()) is .Err(.InvalidField { field: "timed_shape.keyframes.y", .. })
 }
+
+test "a shape that is cut in two looks as it did, wherever the cut is" {
+    let near: fn(f32, f32) -> bool = { a, b => std.f32.abs(a - b) < 0.002f32 }
+    let whole = kt_card(kt_every_track())
+    for ms in [100i64, 250, 400, 450, 500, 900, 1_000, 1_500] {
+        let right = TimedShapeLayer { timeline_in: kt_ms(1_000 + ms), duration: kt_ms(2_000 - ms), keyframes: whole.keyframes_from(kt_ms(ms)), ..whole.clone() }
+        let _ = right.validate_structure()?
+        validate_shape_keyframes(right)?
+        for step in 0i64..40 {
+            let t = kt_ms(1_000 + ms + (2_000 - ms) * step / 40)
+            let (a, b) = (whole.at_tick(t)?, right.at_tick(t)?)
+            assert near(a.transform.x, b.transform.x) && near(a.transform.y, b.transform.y) && near(a.transform.rotation_deg, b.transform.rotation_deg)
+            assert near(a.transform.scale_x, b.transform.scale_x) && near(a.transform.scale_y, b.transform.scale_y) && near(a.opacity, b.opacity)
+            let (.Solid(c), .Solid(d)) = (a.shape.fill, b.shape.fill) else { assert false; return }
+            assert near(c.r, d.r) && near(c.g, d.g) && near(c.b, d.b) && near(c.a, d.a)
+            assert near(if a.shape.stroke is .Some(s) { s.width } else { 0.0f32 }, if b.shape.stroke is .Some(s) { s.width } else { 0.0f32 })
+        }
+    }
+    // On a keyframe the second half starts with it, and what is before the first one only shifts.
+    assert whole.keyframes_from(kt_ms(400)).x == [kt_key(0, 500.0f32, .Linear)]
+    let later = kt_card(ShapeKeyframes { x: [kt_key(500, 1.0f32, .EaseIn), kt_key(900, 2.0f32, .Linear)] })
+    assert later.keyframes_from(kt_ms(300)).x == [kt_key(200, 1.0f32, .EaseIn), kt_key(600, 2.0f32, .Linear)]
+    assert kt_card(ShapeKeyframes {}).keyframes_from(kt_ms(300)).is_empty()
+}
+
+test "every property that a shape can have keyframes for has a value at a tick, with keyframes or without" {
+    let (moving, still) = (kt_card(kt_every_track()), kt_card(ShapeKeyframes {}))
+    for property in SHAPE_PROPERTIES {
+        let keys = moving.keyframes.keys(property)
+        assert keys.len() == 2 && moving.keyframes.key_at(property, keys[1].at) == .Some(keys[1])
+        assert moving.property_at(property, keys[1].at) == .Some(keys[1].value)
+        assert still.property_at(property, kt_ms(0)) is .Some(_) && still.keyframes.keys(property).is_empty()
+    }
+    assert still.property_at(.Opacity, kt_ms(9)) == .Some(.Number { value: 0.8f32 })
+    // An outline that is 0 wide for now is still one.
+    assert moving.property_at(.StrokeWidth, kt_ms(0)) == .Some(.Number { value: 0.0f32 })
+    let line = TimedShapeLayer { shape: ShapeLayer { geometry: .Ellipse { width: 10.0f32, height: 10.0f32 }, fill: .Solid(ColorRgba.from_u8(1, 2, 3, 255)) }, fill_variable: .Some("accent"), ..still.clone() }
+    for property in [ShapeProperty.FillColor, .StrokeWidth, .CornerRadius] { assert line.property_at(property, kt_ms(0)) is .None }
+}
