@@ -1,0 +1,58 @@
+/// Shapes with keyframes in the window: the same picture as `render-frame`, at every refresh and wherever one goes to.
+namespace player
+
+priv fn keyed(at: i64, value: f32, interpolation: zonda.doc.Interpolation) -> zonda.doc.Keyframe<f32> { zonda.doc.Keyframe { at: ms(at), value, interpolation } }
+
+priv fn paint(at: i64, r: u8, g: u8, b: u8) -> zonda.doc.Keyframe<zonda.doc.ColorRgba> { zonda.doc.Keyframe { at: ms(at), value: zonda.doc.ColorRgba.from_u8(r, g, b, 255), interpolation: .EaseOut } }
+
+test "a shape with every kind of keyframe is shown as render-frame draws it, while it plays and where one goes to" {
+    provide {
+        Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio
+    } {
+        let td = std.r#test.TempDir.with_prefix("film_keyframes")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let p = show(dir)?
+        let bar = p.timed_shapes_for("show")[0].clone()
+        // It shows from 300 ms to 1200 ms. All nine tracks, and all six ways from one keyframe to the next.
+        let keyframes = zonda.doc.ShapeKeyframes {
+            x: [keyed(0, 20.0, .EaseInOut), keyed(600, 260.0, .Linear)]
+            y: [keyed(100, 130.0, .Hold), keyed(400, 60.0, .EaseIn), keyed(850, 120.0, .Linear)]
+            scale_x: [keyed(0, 0.2, .CubicBezier { x1: 0.34, y1: 1.56, x2: 0.64, y2: 1.0 }), keyed(500, 1.4, .Linear)]
+            scale_y: [keyed(0, 2.0, .EaseOut), keyed(500, 1.0, .Linear)]
+            rotation: [keyed(0, 0.0, .Linear), keyed(900, 400.0, .Linear)]
+            opacity: [keyed(0, 0.0, .Linear), keyed(200, 1.0, .Linear)]
+            fill_color: [paint(0, 240, 80, 40), paint(700, 20, 120, 250)]
+            stroke_width: [keyed(200, 0.0, .Linear), keyed(800, 6.0, .Linear)]
+            corner_radius: [keyed(0, 0.0, .Linear), keyed(900, 10.0, .Linear)]
+        }
+        let shape = zonda.doc.ShapeLayer { stroke: .Some(zonda.doc.ShapeStroke { color: zonda.doc.ColorRgba.from_u8(255, 255, 255, 255), width: 2.0f32 }), ..bar.shape }
+        p.timed_shapes.insert("show", [zonda.doc.TimedShapeLayer { keyframes, shape, ..bar }])
+        p.validate()?
+        // Its movement comes on top.
+        give_motion(mut p, [(.shape("bar"), moves(.Fade, .ZoomIn, .SlideRight))])?
+        let sh = window()
+        let reference = Reference.open(dir, p)?
+        let view = FilmView.whole(320, 180)
+        let f = Film.open(p, dir, "show", SLOT, .Off, true)?
+        let worst: u8 = 0
+        assert f.pump(p, view, mut sh, START, HZ120)
+        f.play()
+        for i in 0u64..160 {
+            let _ = f.pump(p, view, mut sh, START + i * HZ120, HZ120)
+            worst = std.num.max(worst, render.compare_rgba_images(on_screen(mut f, sh)?, reference.at(dir, p, "show", f.position(), view)?)?.max_channel_delta)
+        }
+        assert worst == 0
+        f.pause()
+        // Back and forth, on keyframes, between them, and at the shape's first and last tick.
+        for at in [700i64, 301, 1199, 300, 900, 555, 1100, 400] {
+            f.seek(ms(at))
+            f.pump(p, view, mut sh, START, HZ120)
+            assert render.compare_rgba_images(on_screen(mut f, sh)?, reference.at(dir, p, "show", ms(at), view)?)?.max_channel_delta == 0
+        }
+        f.close(mut sh)
+        reference.close()
+        sh.close()
+    }
+}

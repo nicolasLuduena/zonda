@@ -1,0 +1,200 @@
+/// Movement in Edit: how a clip, a shape or a text over a film comes in, what it does while it shows, and how it goes
+/// out. One press chooses, and pointing plays the choice on the canvas.
+namespace zonda_ui.panels.inspector
+
+/// What `−` stops at.
+priv const LEAST_SECONDS: f32 = 0.1
+/// As far as the slider goes, unless it is longer already.
+priv const SLIDER_SECONDS: f32 = 2.0
+priv const STEP_SECONDS: f32 = 0.1
+priv const STEP_STRENGTH: f32 = 0.01
+
+/// A move in or out plays with this much of the rest beside it.
+priv const REST_TICKS: i64 = zonda.time.TICKS_PER_SECOND * 2 / 5
+/// What an item does while it shows plays in this time at most, however long the item is.
+const LONGEST_PLAY_MS: i64 = 2500
+
+/// What can move of what is picked. None for a layer of a page, for sound and for captions.
+pub fn moving_item(project: zonda.doc.Project, on: Picked) -> Option<(str, zonda.doc.MotionItem)> {
+    match on {
+        .Layer(at) => if at.is_timed() { .Some((at.composition_id.clone(), .text(at.layer_id))) } else { .None }
+        .Film { .. } => .None
+        .Clip { composition_id, track_id, clip_id } => {
+            if track_id == zonda_ui.panels.timeline.SHAPE_TRACK_ID { return .Some((composition_id.clone(), .shape(clip_id))) }
+            let .Some(comp) = project.compositions.get_view(composition_id) else { return .None }
+            let .Timed { timeline } = comp.body else { return .None }
+            for track in timeline.tracks { if track.id == track_id { return if track.kind is .Caption { .None } else { .Some((composition_id.clone(), .clip(clip_id))) } } }
+            .None
+        }
+    }
+}
+
+/// The movement that it has now, which may be none of the three.
+pub fn movement_of(project: zonda.doc.Project, on: Picked) -> zonda.doc.ItemMotion {
+    let .Some((composition_id, item)) = moving_item(project, on) else { return zonda.doc.ItemMotion {} }
+    let .Ok(.Some(ext)) = (try zonda.doc.read_motion_ext(project)) else { return zonda.doc.ItemMotion {} }
+    ext.of(composition_id, item) ?? zonda.doc.ItemMotion {}
+}
+
+/// The movement with `change` in it. The other two parts stay, and so does how long or how strong the part was.
+priv fn moved(was: zonda.doc.ItemMotion, change: Change) -> zonda.doc.ItemMotion {
+    let next = was
+    match change {
+        .MoveIn(kind) => next.enter = with_kind(was.enter, kind)
+        .MoveOut(kind) => next.leave = with_kind(was.leave, kind)
+        .MoveWhile(.None) => next.hold = .None
+        .MoveWhile(.Some(kind)) => next.hold = .Some(if was.hold is .Some(hold) { zonda.doc.HoldMotion { kind, ..hold } } else { zonda.doc.HoldMotion { kind } })
+        .MoveNumber { dial, value } => match dial {
+            .MoveInLength => if was.enter is .Some(edge) { next.enter = .Some(zonda.doc.EdgeMotion { length: ticks_of(value), ..edge }) }
+            .MoveOutLength => if was.leave is .Some(edge) { next.leave = .Some(zonda.doc.EdgeMotion { length: ticks_of(value), ..edge }) }
+            .MoveStrength => if was.hold is .Some(hold) { next.hold = .Some(zonda.doc.HoldMotion { strength: hundredths(std.f32.clamp(value, zonda.doc.MIN_HOLD_STRENGTH, zonda.doc.MAX_HOLD_STRENGTH)), ..hold }) }
+            _ => {}
+        }
+        _ => {}
+    }
+    next
+}
+
+priv fn with_kind(was: Option<zonda.doc.EdgeMotion>, kind: Option<zonda.doc.EdgeMove>) -> Option<zonda.doc.EdgeMotion> {
+    let .Some(one) = kind else { return .None }
+    .Some(if was is .Some(edge) { zonda.doc.EdgeMotion { kind: one, ..edge } } else { zonda.doc.EdgeMotion { kind: one } })
+}
+
+priv fn hundredths(value: f32) -> f32 { std.f32.round(value * 100.0) / 100.0 }
+
+/// Whole hundredths of a second, so that what is pulled to 0.4 s is what 0.4 s is anywhere else.
+priv fn ticks_of(seconds: f32) -> zonda.time.Ticks {
+    let whole = std.f32.round(seconds * 100.0).to_i64() * (zonda.time.TICKS_PER_SECOND / 100)
+    zonda.time.Ticks.new(std.num.clamp(whole, zonda.time.TICKS_PER_SECOND / 100, zonda.doc.MAX_EDGE_LENGTH.value))
+}
+
+priv fn seconds_of(length: zonda.time.Ticks) -> f32 { (length.value.to_f64() / zonda.time.TICKS_PER_SECOND.to_f64()).to_f32() }
+
+/// `0.4 s`.
+priv fn format_length(seconds: f32) -> str {
+    let n = std.f32.round(std.num.max(seconds, 0.0f32) * 100.0).to_u64()
+    let rest = n % 100
+    "${n / 100}.${if rest % 10 == 0 { "${rest / 10}" } else if rest < 10 { "0$rest" } else { "$rest" }} s"
+}
+
+/// None when it changes nothing, or what is picked can't move.
+priv fn change_movement(change: Change, on: Picked, project: zonda.doc.Project, desk: zonda_ui.Desk) -> Option<zonda.proto.Transaction> {
+    let .Some((composition_id, item)) = moving_item(project, on) else { return .None }
+    let was = movement_of(project, on)
+    let next = moved(was, change)
+    if next == was { return .None }
+    one(desk.say("edit-tx-movement"), .SetMotion { composition_id, item, motion: if next.is_empty() { Option<zonda.doc.ItemMotion>.None } else { .Some(next) } })
+}
+
+/// When the item starts and how long it shows.
+priv fn shows_for(project: zonda.doc.Project, on: Picked) -> Option<(i64, i64)> {
+    match on {
+        .Layer(at) => if zonda_ui.panels.timeline.find_text(project, at.composition_id, at.layer_id) is .Some(text) { .Some((text.timeline_in.value, text.duration.value)) } else { .None }
+        .Film { .. } => .None
+        .Clip { composition_id, track_id, clip_id } => {
+            let clip = zonda_ui.panels.timeline.SelectedTimelineClip { track_id: track_id.clone(), clip_id: clip_id.clone(), is_audio: false }
+            if resolve_selected_clip(project, composition_id, .Some(clip)) is .Some(known) { .Some((known.timeline_in.value, known.duration.value)) } else { .None }
+        }
+    }
+}
+
+/// The part of the film in which `change` can be seen. None for one that moves nothing: the picture at the playhead
+/// shows what that leaves.
+priv fn played(change: Change, on: Picked, project: zonda.doc.Project) -> Option<zonda_ui.PlayedPart> {
+    let is_in = change is .MoveIn(.Some(_)) | .MoveNumber { dial: .MoveInLength, .. }
+    let is_out = change is .MoveOut(.Some(_)) | .MoveNumber { dial: .MoveOutLength, .. }
+    let is_while = change is .MoveWhile(.Some(_)) | .MoveNumber { dial: .MoveStrength, .. }
+    if !is_in && !is_out && !is_while { return .None }
+    let .Some((from, long)) = shows_for(project, on) else { return .None }
+    if long <= 0 { return .None }
+    let next = moved(movement_of(project, on), change)
+    let last = from + long - 1
+    let .Ok((enter, leave)) = (try next.edge_lengths(zonda.time.Ticks.new(long))) else { return .None }
+    let (start, end, still) = if is_in { (from, std.num.min(from + enter.value + REST_TICKS, last), from + enter.value / 2) }
+        else if is_out { (std.num.max(last - leave.value - REST_TICKS, from), last, last - leave.value / 2) }
+        // Where it is furthest from how it rests.
+        else { (from, last, if next.hold is .Some(hold) && hold.kind is .ZoomOut { from + enter.value } else { std.num.max(last - leave.value, from) }) }
+    let ms = std.num.max((end - start) / (zonda.time.TICKS_PER_SECOND / 1000), 1)
+    .Some(zonda_ui.PlayedPart {
+        from: zonda.time.Ticks.new(start), to: zonda.time.Ticks.new(end), still: zonda.time.Ticks.new(std.num.clamp(still, from, last))
+        lasts_ns: (if is_while { std.num.min(ms, LONGEST_PLAY_MS) } else { ms }).to_u64() * 1_000_000
+    })
+}
+
+// ---- What is seen
+
+priv fn in_key(kind: Option<zonda.doc.EdgeMove>) -> str {
+    let .Some(one) = kind else { return "edit-move-none" }
+    match one { .Fade => "edit-move-fade", .SlideLeft => "edit-move-from-left", .SlideRight => "edit-move-from-right", .SlideTop => "edit-move-from-top", .SlideBottom => "edit-move-from-bottom", .Zoom => "edit-move-zoom", .Pop => "edit-move-pop" }
+}
+
+priv fn out_key(kind: Option<zonda.doc.EdgeMove>) -> str {
+    match kind { .Some(.SlideLeft) => "edit-move-to-left", .Some(.SlideRight) => "edit-move-to-right", .Some(.SlideTop) => "edit-move-to-top", .Some(.SlideBottom) => "edit-move-to-bottom", other => in_key(other) }
+}
+
+priv fn while_key(kind: Option<zonda.doc.HoldMove>) -> str {
+    let .Some(one) = kind else { return "edit-move-none" }
+    match one { .ZoomIn => "edit-move-zoom-in", .ZoomOut => "edit-move-zoom-out", .PanLeft => "edit-move-pan-left", .PanRight => "edit-move-pan-right" }
+}
+
+/// `fade`, `slide-left`, or `none`, for the name of its button.
+priv fn slug(name: Option<str>) -> str { if name is .Some(one) { one.replace("_", "-") } else { "none" } }
+
+/// What the canvas says of a movement that it shows.
+priv fn movement_words(change: Change, desk: zonda_ui.Desk) -> str {
+    match change {
+        .MoveIn(kind) => "${desk.say("edit-move-in")}: ${desk.say(in_key(kind))}"
+        .MoveOut(kind) => "${desk.say("edit-move-out")}: ${desk.say(out_key(kind))}"
+        .MoveWhile(kind) => "${desk.say("edit-move-while")}: ${desk.say(while_key(kind))}"
+        .MoveNumber { dial: .MoveStrength, value } => "${desk.say("edit-strength")} ${percent(value)}"
+        .MoveNumber { value, .. } => "${desk.say("edit-move-length")} ${format_length(value)}"
+        _ => desk.say("edit-movement")
+    }
+}
+
+/// Whether the choices show: once they were opened or closed for this item, or else when it moves.
+priv fn State.shows_movement(s: State, on: Picked, now: zonda.doc.ItemMotion) -> bool { if s.movement is .Some((of, open)) && of == on { open } else { !now.is_empty() } }
+
+/// The line that opens it, and the three groups. Nothing for what can't move.
+fn movement(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, project: zonda.doc.Project, on: Picked, editable: bool, room: f32) {
+    if moving_item(project, on) is .None { return }
+    let now = movement_of(project, on)
+    let open = s.shows_movement(on, now)
+    fold(mut v, "edit-movement", desk.say("edit-movement"), open, .Movement { on: on.clone(), open: !open }, desk)
+    if !open { return }
+
+    let ins: Vec<(zonda_ui.Item, Change)> = [choice_of("edit-move-in", in_key(.None), .None, now.enter is .None, .MoveIn(.None), desk)]
+    for kind in zonda.doc.IN_MOVES { ins.push(choice_of("edit-move-in", in_key(.Some(kind)), .Some(kind.as_str()), now.enter is .Some(edge) && edge.kind == kind, .MoveIn(.Some(kind)), desk)) }
+    group(mut v, s, "edit-move-in", ins, if now.enter is .Some(edge) { .Some((Dial.MoveInLength, seconds_of(edge.length))) } else { .None }, on, editable, room, desk)
+
+    let whiles: Vec<(zonda_ui.Item, Change)> = [choice_of("edit-move-while", while_key(.None), .None, now.hold is .None, .MoveWhile(.None), desk)]
+    for kind in zonda.doc.HOLD_MOVES { whiles.push(choice_of("edit-move-while", while_key(.Some(kind)), .Some(kind.as_str()), now.hold is .Some(hold) && hold.kind == kind, .MoveWhile(.Some(kind)), desk)) }
+    group(mut v, s, "edit-move-while", whiles, if now.hold is .Some(hold) { .Some((Dial.MoveStrength, hold.strength)) } else { .None }, on, editable, room, desk)
+
+    let outs: Vec<(zonda_ui.Item, Change)> = [choice_of("edit-move-out", out_key(.None), .None, now.leave is .None, .MoveOut(.None), desk)]
+    for kind in zonda.doc.OUT_MOVES { outs.push(choice_of("edit-move-out", out_key(.Some(kind)), .Some(kind.as_str()), now.leave is .Some(edge) && edge.kind == kind, .MoveOut(.Some(kind)), desk)) }
+    group(mut v, s, "edit-move-out", outs, if now.leave is .Some(edge) { .Some((Dial.MoveOutLength, seconds_of(edge.length))) } else { .None }, on, editable, room, desk)
+}
+
+priv fn choice_of(part: str, label: str, name: Option<str>, chosen: bool, change: Change, desk: zonda_ui.Desk) -> (zonda_ui.Item, Change) {
+    (zonda_ui.Item { key: "$part-${slug(name)}", label: desk.say(label), chosen }, change.clone())
+}
+
+/// One part of a movement: its choices, and how long or how strong the chosen one is.
+priv fn group(mut v: ui.View<Msg>, s: State, key: str, choices: Vec<(zonda_ui.Item, Change)>, number: Option<(Dial, f32)>, on: Picked, editable: bool, room: f32, desk: zonda_ui.Desk) {
+    let items = [c.0.clone() for c in choices]
+    let changes = [c.1.clone() for c in choices]
+    v.col("$key-group", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_XS }) { mut v =>
+        kit.section_heading(mut v, "$key-heading", desk.say(key), "", desk.theme) { mut _v => }
+        zonda_ui.segments(mut v, key, items.view_of(), 3, room, editable, desk, |i, hand| hand_on(changes.view_of(), on, i, hand))
+        let .Some((dial, kept)) = number else { return }
+        let now = s.shown_value(dial, on, kept)
+        let strong = dial is .MoveStrength
+        let (low, most, by) = if strong { (zonda.doc.MIN_HOLD_STRENGTH, zonda.doc.MAX_HOLD_STRENGTH, STEP_STRENGTH) } else { (LEAST_SECONDS, seconds_of(zonda.doc.MAX_EDGE_LENGTH), STEP_SECONDS) }
+        number_row(mut v, NumberSpec {
+            key: if strong { "$key-strength" } else { "$key-length" }, label: desk.say(if strong { "edit-strength" } else { "edit-move-length" })
+            shown: if strong { percent(now) } else { format_length(now) }, dial, value: now, low, high: if strong { most } else { std.num.max(SLIDER_SECONDS, kept) }, step: by
+            less: .MoveNumber { dial, value: std.num.max(kept - by, std.num.min(low, kept)) }, more: .MoveNumber { dial, value: std.num.min(kept + by, most) }
+        }, on, editable, room, desk)
+    }
+}

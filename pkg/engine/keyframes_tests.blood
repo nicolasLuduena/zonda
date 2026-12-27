@@ -1,0 +1,251 @@
+/// Keyframes set by an agent or by the window. Every step can be undone, and one that is refused leaves everything as it was.
+namespace zonda.engine
+
+priv const KF_AT: str = "2026-12-27T10:00:00Z"
+
+/// A card with a stroke from 1 s to 3 s in the film of `tx_bus`, which has clips around it.
+priv fn kf_card() -> zonda.doc.TimedShapeLayer {
+    zonda.doc.TimedShapeLayer {
+        id: "card", name: "Card", timeline_in: tc_ms(1000), duration: tc_ms(2000), visible: true, opacity: 1.0f32, transform: tc_transform(300.0f32)
+        shape: zonda.doc.ShapeLayer {
+            geometry: .Rect { width: 100.0f32, height: 20.0f32, corner_radius: 0.0f32 }, fill: .Solid(zonda.doc.ColorRgba.from_u8(0, 0, 0, 255))
+            stroke: .Some(zonda.doc.ShapeStroke { color: zonda.doc.ColorRgba.from_u8(255, 255, 255, 255), width: 2.0f32 })
+        }
+    }
+}
+
+priv fn kf_bus_with(card: zonda.doc.TimedShapeLayer) -> CommandBus fails { EngineError, zonda.proto.ProtoError, zonda.doc.DocError, zonda.time.TimeError } {
+    let bus = tx_bus()?
+    let _ = bus.commit(tc_tx(.AddTimedShape { composition_id: TC_COMP, shape_layer: card.clone() })?, KF_AT)?
+    bus
+}
+
+priv fn kf_set(property: zonda.doc.ShapeProperty, at_ms: i64, value: f32) -> zonda.proto.Command {
+    .SetTimedShapeKeyframe { composition_id: TC_COMP, shape_id: "card", property, at: tc_ms(at_ms), value: .Number { value } }
+}
+
+priv fn kf_move(property: zonda.doc.ShapeProperty, at_ms: i64, to_ms: i64) -> zonda.proto.Command {
+    .MoveTimedShapeKeyframe { composition_id: TC_COMP, shape_id: "card", property, at: tc_ms(at_ms), to: tc_ms(to_ms) }
+}
+
+priv fn kf_remove(property: zonda.doc.ShapeProperty, at_ms: i64) -> zonda.proto.Command {
+    .RemoveTimedShapeKeyframe { composition_id: TC_COMP, shape_id: "card", property, at: tc_ms(at_ms) }
+}
+
+/// The card's keyframes now.
+priv fn kf_now(bus: CommandBus) -> zonda.doc.ShapeKeyframes {
+    let .Some(card) = timed_shape_of(bus.project(), TC_COMP, "card") else { return zonda.doc.ShapeKeyframes {} }
+    card.keyframes.clone()
+}
+
+/// The ticks, in ms, and values of a keyframe track of numbers.
+priv fn kf_track(track: Vec<zonda.doc.Keyframe<f32>>) -> Vec<(i64, f32)> { [(key.at.as_i64() / 705_600, key.value) for key in track] }
+
+/// Commits the command, takes it back and does it again. Its diff and the history are the same after a trip through JSON.
+priv fn kf_do(mut bus: CommandBus, command: zonda.proto.Command) needs { std.test.Asserts } fails { EngineError, zonda.proto.ProtoError, zonda.doc.DocError } {
+    let before = bus.project().to_json_pretty()?
+    let diff = bus.commit(tc_tx(command)?, KF_AT)?
+    assert zonda.proto.DocumentDiff.from_json_str(diff.to_json_pretty()?)? == diff
+    let after = bus.project().to_json_pretty()?
+    let _ = bus.undo()?
+    assert bus.project().to_json_pretty()? == before
+    let _ = bus.redo()?
+    assert bus.project().to_json_pretty()? == after
+
+    let kept = PersistedHistory.new(bus.revision(), bus.undo_stack(), bus.redo_stack())?.to_json_pretty()?
+    let read = PersistedHistory.from_json_bytes_with_limits(kept, zonda.doc.ParseLimits.default())?
+    assert read.undo_stack == bus.undo_stack()
+}
+
+/// Refuses the command and changes nothing at all.
+priv fn kf_refused(mut bus: CommandBus, command: zonda.proto.Command) -> str needs { std.test.Asserts } fails { zonda.proto.ProtoError, zonda.doc.DocError } {
+    let (before, revision, steps) = (bus.project().to_json_pretty()?, bus.revision(), bus.undo_len())
+    let made = try bus.commit(tc_tx(command)?, KF_AT)
+    assert bus.project().to_json_pretty()? == before && bus.revision() == revision && bus.undo_len() == steps
+    match made { .Ok(_) => "done", .Err(e) => "${e.kind()}: ${e.message()}" }
+}
+
+test "each property gets a keyframe, which can be changed, moved and taken away" {
+    let bus = kf_bus_with(kf_card())?
+    let plain = bus.project().to_json_pretty()?
+    for property in zonda.doc.SHAPE_PROPERTIES {
+        let first: zonda.doc.KeyframeValue = if property == .FillColor { .Color { color: zonda.doc.ColorRgba.from_u8(255, 0, 0, 255) } } else { .Number { value: 0.5f32 } }
+        let second: zonda.doc.KeyframeValue = if property == .FillColor { .Color { color: zonda.doc.ColorRgba.from_u8(0, 255, 0, 255) } } else { .Number { value: 0.75f32 } }
+        kf_do(mut bus, .SetTimedShapeKeyframe { composition_id: TC_COMP, shape_id: "card", property, at: tc_ms(500), value: first, interpolation: .EaseIn })?
+        assert kf_now(bus).key_at(property, tc_ms(500)) == .Some(zonda.doc.Keyframe { at: tc_ms(500), value: first, interpolation: .EaseIn })
+        // An update changes only what it says.
+        kf_do(mut bus, .UpdateTimedShapeKeyframe { composition_id: TC_COMP, shape_id: "card", property, at: tc_ms(500), value: .Some(second) })?
+        assert kf_now(bus).key_at(property, tc_ms(500)) == .Some(zonda.doc.Keyframe { at: tc_ms(500), value: second, interpolation: .EaseIn })
+        kf_do(mut bus, .UpdateTimedShapeKeyframe { composition_id: TC_COMP, shape_id: "card", property, at: tc_ms(500), interpolation: .Some(.Hold) })?
+        kf_do(mut bus, kf_move(property, 500, 2000))?
+        assert kf_now(bus).key_at(property, tc_ms(500)) is .None
+        assert kf_now(bus).key_at(property, tc_ms(2000)) == .Some(zonda.doc.Keyframe { at: tc_ms(2000), value: second, interpolation: .Hold })
+        // Setting one where there is one puts it in its place, whole.
+        kf_do(mut bus, .SetTimedShapeKeyframe { composition_id: TC_COMP, shape_id: "card", property, at: tc_ms(2000), value: first })?
+        assert kf_now(bus).key_at(property, tc_ms(2000)) == .Some(zonda.doc.Keyframe { at: tc_ms(2000), value: first, interpolation: .Linear })
+        kf_do(mut bus, kf_remove(property, 2000))?
+        assert kf_now(bus).is_empty()
+    }
+    // Nothing is left of them in the file.
+    assert bus.project().to_json_pretty()? == plain
+}
+
+test "keyframes stay in the order of their ticks however they come, and play from the start of the shape" {
+    let bus = kf_bus_with(kf_card())?
+    for (at, value) in [(1000i64, 100.0f32), (0, 0.0f32), (2000, 400.0f32), (500, 50.0f32)] { kf_do(mut bus, kf_set(.X, at, value))? }
+    assert kf_track(kf_now(bus).x) == [(0, 0.0f32), (500, 50.0f32), (1000, 100.0f32), (2000, 400.0f32)]
+    kf_do(mut bus, kf_move(.X, 0, 1500))?
+    assert kf_track(kf_now(bus).x) == [(500, 50.0f32), (1000, 100.0f32), (1500, 0.0f32), (2000, 400.0f32)]
+    kf_do(mut bus, kf_move(.X, 1500, 1500))?
+    kf_do(mut bus, kf_remove(.X, 1000))?
+    assert kf_track(kf_now(bus).x) == [(500, 50.0f32), (1500, 0.0f32), (2000, 400.0f32)]
+    let .Some(card) = timed_shape_of(bus.project(), TC_COMP, "card") else { assert false; return }
+    assert card.at_tick(tc_ms(2750))?.transform.x == 200.0f32
+}
+
+test "one transaction draws a whole animation, or nothing of it" {
+    let bus = kf_bus_with(kf_card())?
+    let before = bus.project().to_json_pretty()?
+    let good: Vec<zonda.proto.Command> = [kf_set(.X, 0, 0.0f32), kf_set(.X, 500, 90.0f32), kf_move(.X, 500, 700), kf_set(.Opacity, 0, 0.0f32), kf_remove(.X, 0)]
+    let bad: Vec<zonda.proto.Command> = good.clone()
+    bad.push(kf_remove(.Y, 0))
+    assert (try bus.commit(zonda.proto.Transaction.new("Come in", bad)?, KF_AT)) is .Err(.NotFound { kind: "keyframe", .. })
+    assert bus.project().to_json_pretty()? == before
+    let _ = bus.commit(zonda.proto.Transaction.new("Come in", good)?, KF_AT)?
+    assert kf_track(kf_now(bus).x) == [(700, 90.0f32)] && kf_track(kf_now(bus).opacity) == [(0, 0.0f32)]
+    let _ = bus.undo()?
+    assert bus.project().to_json_pretty()? == before
+}
+
+test "what a shape can't have is refused with a reason, and nothing changes" {
+    let bus = kf_bus_with(kf_card())?
+    let _ = bus.commit(tc_tx(kf_set(.X, 0, 1.0f32))?, KF_AT)?
+    let _ = bus.commit(tc_tx(kf_set(.X, 500, 2.0f32))?, KF_AT)?
+    let blue: zonda.doc.KeyframeValue = .Color { color: zonda.doc.ColorRgba.from_u8(0, 0, 255, 255) }
+    for (command, says) in [
+        (kf_set(.X, 2001, 1.0f32), "after the end of the shape"), (kf_move(.X, 0, 2001), "after the end of the shape")
+        (kf_move(.X, 0, 500), "DuplicateId: keyframe `x at 352800000` already exists"), (kf_move(.X, 250, 700), "NotFound: keyframe `x at 176400000`")
+        (kf_remove(.Y, 0), "NotFound: keyframe `y at 0`"), (kf_set(.CornerRadius, 0, 10.5f32), "corner_radius")
+        (zonda.proto.Command.UpdateTimedShapeKeyframe { composition_id: TC_COMP, shape_id: "card", property: .X, at: tc_ms(1), interpolation: .Some(.Hold) }, "NotFound: keyframe")
+        (zonda.proto.Command.SetTimedShapeKeyframe { composition_id: TC_COMP, shape_id: "nobody", property: .X, at: tc_ms(0), value: .Number { value: 1.0f32 } }, "NotFound: timed_shape `nobody`")
+        (zonda.proto.Command.SetTimedShapeKeyframe { composition_id: "nowhere", shape_id: "card", property: .X, at: tc_ms(0), value: .Number { value: 1.0f32 } }, "NotFound: composition `nowhere`")
+    ] {
+        let said = kf_refused(mut bus, command)?
+        if !said.contains(says) { let _ = dbg(said.clone()) }
+        assert said.contains(says)
+    }
+
+    let bare = kf_card()
+    bare.shape = zonda.doc.ShapeLayer { geometry: .Ellipse { width: 10.0f32, height: 10.0f32 }, fill: .None, stroke: .None }
+    let round = kf_bus_with(bare)?
+    assert kf_refused(mut round, kf_set(.StrokeWidth, 0, 1.0f32))?.contains("needs a stroke")
+    assert kf_refused(mut round, kf_set(.CornerRadius, 0, 1.0f32))?.contains("needs a rect")
+    assert kf_refused(mut round, .SetTimedShapeKeyframe { composition_id: TC_COMP, shape_id: "card", property: .FillColor, at: tc_ms(0), value: blue })?.contains("needs a solid fill")
+
+    let _ = bus.commit(tc_tx(.SetTimedShapeLock { composition_id: TC_COMP, shape_id: "card", locked: true })?, KF_AT)?
+    for command in [
+        kf_set(.X, 0, 5.0f32), kf_move(.X, 0, 100), kf_remove(.X, 0)
+        zonda.proto.Command.UpdateTimedShapeKeyframe { composition_id: TC_COMP, shape_id: "card", property: .X, at: tc_ms(0), interpolation: .Some(.Hold) }
+    ] { assert kf_refused(mut bus, command)?.starts_with("LayerLocked") }
+}
+
+test "a full keyframe track takes no more keyframes, but those in it can still be changed" {
+    let full = kf_card()
+    for n in 0..zonda.doc.MAX_KEYFRAMES_PER_TRACK { full.keyframes.x.push(zonda.doc.Keyframe { at: zonda.time.Ticks.new(n.cast_signed()), value: 1.0f32, interpolation: .Linear }) }
+    let bus = kf_bus_with(full)?
+    assert kf_refused(mut bus, kf_set(.X, 1000, 1.0f32))?.contains("track exceeds maximum allowed keyframes")
+    kf_do(mut bus, kf_set(.X, 0, 9.0f32))?
+    kf_do(mut bus, kf_move(.X, 0, 1000))?
+    kf_do(mut bus, kf_set(.Y, 1000, 1.0f32))?
+}
+
+test "trimming, moving, cutting and reworking a shape keep its keyframes, even those after its end" {
+    let bus = kf_bus_with(kf_card())?
+    for (at, value) in [(0i64, 0.0f32), (500, 50.0f32), (2000, 200.0f32)] { let _ = bus.commit(tc_tx(kf_set(.X, at, value))?, KF_AT)? }
+    let drawn = kf_now(bus)
+    kf_do(mut bus, .UpdateTimedShape { composition_id: TC_COMP, shape_id: "card", duration: .Some(tc_ms(1000)) })?
+    assert kf_now(bus) == drawn
+    // The one that the trim left behind can be changed where it is, or brought back, but none is put there.
+    kf_do(mut bus, .UpdateTimedShapeKeyframe { composition_id: TC_COMP, shape_id: "card", property: .X, at: tc_ms(2000), interpolation: .Some(.Hold) })?
+    assert kf_refused(mut bus, kf_set(.X, 1500, 1.0f32))?.contains("after the end of the shape")
+    kf_do(mut bus, kf_move(.X, 2000, 900))?
+    kf_do(mut bus, kf_move(.X, 900, 1000))?
+    let kept = kf_now(bus)
+    kf_do(mut bus, .UpdateTimedShape { composition_id: TC_COMP, shape_id: "card", timeline_in: .Some(tc_ms(1200)) })?
+    kf_do(mut bus, .RippleDelete { composition_id: TC_COMP, target: .Range { range: zonda.time.TimeRange.new(tc_ms(0), tc_ms(400))? } })?
+    kf_do(mut bus, .RippleDelete { composition_id: TC_COMP, target: .Range { range: zonda.time.TimeRange.new(tc_ms(1000), tc_ms(1200))? } })?
+    kf_do(mut bus, .SplitClip { composition_id: TC_COMP, track_id: "track-video", clip_id: "clip-v1", split_at: tc_ms(900), new_clip_id: "second" })?
+    let .Some(card) = timed_shape_of(bus.project(), TC_COMP, "card") else { assert false; return }
+    assert card.timeline_in == tc_ms(800) && card.duration == tc_ms(800) && card.keyframes == kept
+    // What the keyframes need can't be taken from under them.
+    let _ = bus.commit(tc_tx(kf_set(.StrokeWidth, 0, 4.0f32))?, KF_AT)?
+    assert kf_refused(mut bus, .UpdateTimedShape { composition_id: TC_COMP, shape_id: "card", stroke: .Some(.Clear) })?.contains("needs a stroke")
+    kf_do(mut bus, .RemoveTimedShape { composition_id: TC_COMP, shape_id: "card" })?
+}
+
+priv fn kf_key(at_ms: i64, value: f32) -> Option<zonda.doc.Keyframe<zonda.doc.KeyframeValue>> {
+    .Some(zonda.doc.Keyframe { at: tc_ms(at_ms), value: .Number { value }, interpolation: .Linear })
+}
+
+test "a history that doesn't fit the shape is refused" {
+    let bus = kf_bus_with(kf_card())?
+    let _ = bus.commit(tc_tx(kf_set(.X, 0, 1.0f32))?, KF_AT)?
+    let project = bus.project()
+    for (shape_id, old, new) in [
+        ("card", Option<zonda.doc.Keyframe<zonda.doc.KeyframeValue>>.None, kf_key(0, 2.0f32)), ("card", kf_key(0, 7.0f32), .None), ("card", kf_key(5, 1.0f32), kf_key(6, 1.0f32)), ("gone", .None, kf_key(9, 2.0f32))
+    ] {
+        let after = project.clone()
+        let op = zonda.proto.DiffOp.TimedShapeKeyframeChanged { composition_id: TC_COMP, shape_id: shape_id.clone(), property: .X, old_keyframe: old, new_keyframe: new }
+        assert (try replay_keyframe_op(mut after, op)) is .Err(.CorruptHistory { .. })
+        assert after.to_json_pretty()? == project.to_json_pretty()?
+    }
+
+    // One that is wrong by itself is told apart from one that doesn't fit.
+    let late = zonda.doc.Keyframe { at: zonda.time.Ticks.new(-1), value: zonda.doc.KeyframeValue.Number { value: 1.0f32 }, interpolation: .Linear }
+    for old in [Option<zonda.doc.Keyframe<zonda.doc.KeyframeValue>>.None, .Some(late)] {
+        let (after, copy_docs, transcript_docs) = (project.clone(), bus.copy_docs(), bus.transcript_docs())
+        let op = zonda.proto.DiffOp.TimedShapeKeyframeChanged { composition_id: TC_COMP, shape_id: "card", property: .X, old_keyframe: old, new_keyframe: .None }
+        assert (try apply_diff_op(mut after, mut copy_docs, mut transcript_docs, op)) is .Err(.Proto(_))
+        assert after.to_json_pretty()? == project.to_json_pretty()?
+    }
+
+    let _ = bus.commit(tc_tx(.SetTimedShapeLock { composition_id: TC_COMP, shape_id: "card", locked: true })?, KF_AT)?
+    let locked = bus.project()
+    let fits = zonda.proto.DiffOp.TimedShapeKeyframeChanged { composition_id: TC_COMP, shape_id: "card", property: .X, old_keyframe: kf_key(0, 1.0f32), new_keyframe: kf_key(0, 2.0f32) }
+    assert (try replay_keyframe_op(mut locked, fits)) is .Err(.CorruptHistory { reason: "cannot replay TimedShapeKeyframeChanged: timed shape is locked" })
+    assert locked.to_json_pretty()? == bus.project().to_json_pretty()?
+}
+
+/// A keyframe command for the shape "card" of the composition "comp-main", which the projects of the store tests have.
+priv fn kf_stored(type: str, rest: str) -> zonda.proto.Transaction fails { zonda.proto.ProtoError } {
+    tc_tx(zonda.proto.Command.from_json_str("{\"type\":\"$type\",\"composition_id\":\"comp-main\",\"shape_id\":\"card\",\"property\":$rest}")?)?
+}
+
+test "a refused keyframe leaves zonda.json as it is, and undo works after the project is opened again" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_keyframes")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = seed_store_project_dir(td.path(), "keyframes")?
+        let path = std.path.join(folder, zonda.doc.PROJECT_FILE_NAME)
+        let store = ProjectStore.open(folder)?
+        let card = zonda.doc.TimedShapeLayer { timeline_in: zonda.time.ZERO, duration: tc_ms(500), ..kf_card() }
+        let _ = store.commit(tc_tx(.AddTimedShape { composition_id: "comp-main", shape_layer: card })?, KF_AT)?
+        let plain = store.project().to_json_pretty()?
+        let _ = store.commit(kf_stored("set_timed_shape_keyframe", "\"x\",\"at\":100,\"value\":3")?, KF_AT)?
+        let written = std.sys.Fs.read_text(path)?
+        assert written.contains("\"keyframes\"")
+        for (type, rest) in [
+            ("set_timed_shape_keyframe", "\"x\",\"at\":999999999999,\"value\":1"), ("set_timed_shape_keyframe", "\"corner_radius\",\"at\":0,\"value\":99")
+            ("move_timed_shape_keyframe", "\"x\",\"at\":100,\"to\":999999999999"), ("remove_timed_shape_keyframe", "\"x\",\"at\":0")
+        ] {
+            assert (try store.commit(kf_stored(type, rest)?, KF_AT)) is .Err(_)
+            assert std.sys.Fs.read_text(path)? == written
+        }
+        let again = ProjectStore.open(folder)?
+        let _ = again.undo()?
+        assert again.project().to_json_pretty()? == plain
+        assert !std.sys.Fs.read_text(path)?.contains("\"keyframes\"")
+        let _ = again.redo()?
+        assert std.sys.Fs.read_text(path)? == written
+    }
+}

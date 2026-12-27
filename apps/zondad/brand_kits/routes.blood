@@ -1,3 +1,716 @@
+/// Declarative Brand Kit HTTP routes and shared daemon logic:
+/// - `POST /v1/plugins/brand-kits/apply` (atomic undoable Brand Kit application, materializing real
+///   built-in PNG logos and registering SmartMedia inside the same transaction)
+/// - `POST /v1/plugins/brand-kits/create` (project-scoped `plugins/` manifest authoring with
+///   overwrite protection, symlink/traversal checks, reload verification, and atomic rollback)
 namespace zondad
 
-pub fn brand_kits() -> Group { Group { name: "brand_kits", paths: ["/v1/plugins/brand-kits/apply"], feature: "applying brand kits" } }
+pub fn brand_kits() -> Group {
+    Group {
+        name: "brand_kits",
+        paths: [
+            "/v1/plugins/brand-kits/apply",
+            "/v1/plugins/brand-kits/create",
+        ],
+    }
+}
+
+struct ApplyBrandKitBody {
+    project_dir: str,
+    brand_kit_id: str,
+    config_dir: Option<str> = .None,
+}
+
+pub struct CreateBrandKitAsk {
+    pub project_dir: str,
+    pub id: str,
+    pub name: str,
+    pub version: str,
+    pub description: Option<str> = .None,
+    pub palette_json: str,
+    pub typography_json: Option<str> = .None,
+    pub font_sizes_json: Option<str> = .None,
+    pub logo_path: Option<str> = .None,
+    pub voice_notes: Option<str> = .None,
+    pub overwrite: bool = false,
+    pub config_dir: Option<str> = .None,
+}
+
+struct WrittenBrandKitManifest {
+    canonical_plugins_dir: str,
+    target_parent_dir: str,
+    target_file_name: str,
+    canonical_manifest_path: str,
+    relative_manifest_path: str,
+    pack_dir_owned: bool,
+    created_plugins_dir: bool,
+    created_pack_dir: bool,
+    previous_bytes: Option<Vec<u8>>,
+}
+
+/// Parses `POST /v1/plugins/brand-kits/apply` JSON body strictly (denying unknown & duplicate keys).
+pub fn read_apply_brand_kit_body(body: [u8]) -> ApplyBrandKitBody fails { EditError } {
+    let r = zonda.doc.JsonReader.new(bounded_text(body)?)
+    try {
+        r.begin_object()?
+        let project_dir: Option<str> = .None
+        let brand_kit_id: Option<str> = .None
+        let config_dir: Option<str> = .None
+        let seen: Vec<str> = []
+        let first = true
+        while r.next_key(first)? is .Some(key) {
+            first = false
+            if seen.contains(key) { fail plugin_duplicate_field(key) }
+            seen.push(key.clone())
+            match key {
+                "project_dir" => project_dir = .Some(r.read_str()?),
+                "brand_kit_id" => brand_kit_id = .Some(r.read_str()?),
+                "config_dir" => config_dir = read_optional_text(mut r)?,
+                _ => fail plugin_unknown_field(key, ["project_dir", "brand_kit_id", "config_dir"]),
+            }
+        }
+        r.expect_eof()?
+        let .Some(proj) = project_dir else { fail plugin_missing_field("project_dir") }
+        let .Some(bk) = brand_kit_id else { fail plugin_missing_field("brand_kit_id") }
+        ApplyBrandKitBody { project_dir: proj, brand_kit_id: bk, config_dir }
+    } catch {
+        e => fail plugin_request_bad(e),
+    }
+}
+
+/// Parses `POST /v1/plugins/brand-kits/create` JSON body strictly.
+pub fn read_create_brand_kit_body(body: [u8]) -> CreateBrandKitAsk fails { EditError } {
+    let r = zonda.doc.JsonReader.new(bounded_text(body)?)
+    try {
+        r.begin_object()?
+        let project_dir: Option<str> = .None
+        let id: Option<str> = .None
+        let name: Option<str> = .None
+        let version: Option<str> = .None
+        let description: Option<str> = .None
+        let palette_json: Option<str> = .None
+        let typography_json: Option<str> = .None
+        let font_sizes_json: Option<str> = .None
+        let logo_path: Option<str> = .None
+        let voice_notes: Option<str> = .None
+        let overwrite = false
+        let config_dir: Option<str> = .None
+        let seen: Vec<str> = []
+        let first = true
+        while r.next_key(first)? is .Some(key) {
+            first = false
+            if seen.contains(key) { fail plugin_duplicate_field(key) }
+            seen.push(key.clone())
+            match key {
+                "project_dir" => project_dir = .Some(r.read_str()?),
+                "id" => id = .Some(r.read_str()?),
+                "name" => name = .Some(r.read_str()?),
+                "version" => version = .Some(r.read_str()?),
+                "description" => description = read_optional_text(mut r)?,
+                "palette" => palette_json = .Some(r.read_raw_value()?),
+                "typography" => {
+                    if !zonda.doc.doc_json_try_null(mut r) {
+                        typography_json = .Some(r.read_raw_value()?)
+                    }
+                },
+                "font_sizes" => {
+                    if !zonda.doc.doc_json_try_null(mut r) {
+                        font_sizes_json = .Some(r.read_raw_value()?)
+                    }
+                },
+                "logo_path" => logo_path = read_optional_text(mut r)?,
+                "voice_notes" => voice_notes = read_optional_text(mut r)?,
+                "overwrite" => {
+                    if !zonda.doc.doc_json_try_null(mut r) {
+                        overwrite = r.read_bool()?
+                    }
+                },
+                "config_dir" => config_dir = read_optional_text(mut r)?,
+                _ => fail plugin_unknown_field(
+                    key,
+                    [
+                        "project_dir", "id", "name", "version", "description", "palette",
+                        "typography", "font_sizes", "logo_path", "voice_notes", "overwrite", "config_dir",
+                    ],
+                ),
+            }
+        }
+        r.expect_eof()?
+        let .Some(proj) = project_dir else { fail plugin_missing_field("project_dir") }
+        let .Some(kid) = id else { fail plugin_missing_field("id") }
+        let .Some(kname) = name else { fail plugin_missing_field("name") }
+        let .Some(kver) = version else { fail plugin_missing_field("version") }
+        let .Some(kpal) = palette_json else { fail plugin_missing_field("palette") }
+        CreateBrandKitAsk {
+            project_dir: proj,
+            id: kid,
+            name: kname,
+            version: kver,
+            description,
+            palette_json: kpal,
+            typography_json,
+            font_sizes_json,
+            logo_path,
+            voice_notes,
+            overwrite,
+            config_dir,
+        }
+    } catch {
+        e => fail plugin_request_bad(e),
+    }
+}
+
+/// Builds the single atomic `Transaction` applying `brand_kit_id` onto the currently open project,
+/// materializing any built-in Brand Kit PNG logo into `<project>/assets/` and registering its
+/// `SmartMedia` entry inside the same transaction so a single Undo reverts everything cleanly.
+pub fn build_apply_brand_kit_tx(
+    d: Desk,
+    brand_kit_id: str,
+    config_dir: Option<str>,
+    facts: Facts,
+    cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
+) -> zonda.proto.Transaction needs { std.sys.Fs } fails { EditError } {
+    let registry = style_registry_for(d, config_dir, facts, cache)?
+    let project = match d.session {
+        .Some(open) => open.store.project(),
+        .None => fail not_open(),
+    }
+    let .Some(resolved) = registry.brand_kit(brand_kit_id) else {
+        fail EditError.Plugin(.BrandKitNotFound { brand_kit_id: brand_kit_id.clone() })
+    }
+
+    // Validate Brand Kit commands (e.g. VariableTypeMismatch) BEFORE materializing any files on disk.
+    let kit_cmds = try {
+        resolved.brand_kit.apply_commands(resolved.plugin_id, project)?
+    } catch {
+        e => fail EditError.Plugin(e),
+    }
+
+    let commands: Vec<zonda.proto.Command> = []
+    let builtin_logo: Option<zonda.data.BuiltinBrandKitLogo> = .None
+    if resolved.brand_kit.logo_path is .Some(logo_path) {
+        if zonda.data.builtin_brand_kit_logo(logo_path) is .Some(logo) {
+            if !project_has_image_asset(project, logo.asset_path) {
+                let media_id = free_logo_media_id(project, logo.media_id)
+                let add_cmd = zonda.proto.Command.AddSmartMedia {
+                    media: zonda.doc.SmartMedia {
+                        id: media_id,
+                        kind: .Image,
+                        storage: .CopiedAsset,
+                        asset_path: logo.asset_path.clone(),
+                        sha256: logo.sha256.clone(),
+                        size_bytes: logo.size_bytes,
+                        width: logo.width,
+                        height: logo.height,
+                    },
+                }
+                try { add_cmd.validate()? } catch { e => fail EditError.Proto(e) }
+                commands.push(move add_cmd)
+            }
+            builtin_logo = .Some(logo)
+        }
+    }
+
+    for cmd in move kit_cmds {
+        commands.push(move cmd)
+    }
+
+    let label = "Apply Brand Kit ${resolved.brand_kit.id}"
+    let tx = try {
+        zonda.proto.Transaction.new(label, commands)?
+    } catch {
+        e => fail EditError.Proto(e),
+    }
+
+    // Only materialize the bundled PNG logo after the entire transaction has been validated.
+    if builtin_logo is .Some(logo) {
+        materialize_builtin_brand_logo(d.project, logo)?
+    }
+    tx
+}
+
+priv fn project_has_image_asset(project: zonda.doc.Project, asset_path: str) -> bool {
+    for id in zonda.doc.sorted_keys(project.media) {
+        if project.media.get_view(id) is .Some(m) && m.kind is .Image && m.asset_path == asset_path {
+            return true
+        }
+    }
+    false
+}
+
+priv fn free_logo_media_id(project: zonda.doc.Project, base: str) -> str {
+    if !project.media.contains(base) { return base.clone() }
+    let n: u64 = 2u64
+    while project.media.contains("${base}-${n}") { n += 1u64 }
+    "${base}-${n}"
+}
+
+/// Safely ensures `<project>/assets/<logo-file>` holds the real bundled PNG bytes without following
+/// symlinks or clobbering an existing user-provided file.
+priv fn materialize_builtin_brand_logo(
+    canonical_project: str,
+    logo: zonda.data.BuiltinBrandKitLogo,
+) needs { std.sys.Fs } fails { EditError } {
+    try {
+        zonda.plugins.validate_optional_brand_logo_within_root(canonical_project, logo.asset_path)?
+    } catch {
+        e => fail EditError.Plugin(e),
+    }
+    let parts = logo.asset_path.split("/")
+    if parts.len() != 2u64 || parts[0] != zonda.doc.ASSETS_DIR_NAME {
+        return ()
+    }
+    let file_name = parts[1]
+    let (assets_dir, _) = ensure_checked_non_symlink_subdir(canonical_project, zonda.doc.ASSETS_DIR_NAME)?
+    if check_existing_non_symlink_file(assets_dir, file_name)?.is_some() {
+        return ()
+    }
+    let .Some(bytes) = zonda.data.decode_builtin_base64(logo.png_base64) else {
+        fail EditError.Plugin(.InvalidField {
+            field: "brand_kit.logo_path",
+            reason: "built-in brand kit logo asset could not be decoded",
+        })
+    }
+    let _ = try { zonda.doc.write_atomic(assets_dir, file_name, bytes.view_of())? } catch { e => fail EditError.Doc(e) }
+    ()
+}
+
+/// Builds, validates, and serializes a `CreateBrandKitAsk` into a `BrandKitManifest` and its
+/// canonical JSON bytes (re-validated against `PluginParseLimits.default()`).
+priv fn build_and_validate_brand_kit_manifest(
+    ask: CreateBrandKitAsk,
+) -> (zonda.plugins.BrandKitManifest, Vec<u8>) fails { EditError } {
+    if !ask.palette_json.starts_with("{") {
+        fail EditError.Plugin(.InvalidField {
+            field: "brand_kit.palette",
+            reason: "palette must be a JSON object mapping token names to hex or RGBA colors",
+        })
+    }
+    let approx_bytes = ask.id.len()
+        .saturating_add(ask.name.len())
+        .saturating_add(ask.version.len())
+        .saturating_add(match ask.description { .Some(s) => s.len(), .None => 0u64 })
+        .saturating_add(ask.palette_json.len())
+        .saturating_add(match ask.typography_json { .Some(s) => s.len(), .None => 0u64 })
+        .saturating_add(match ask.font_sizes_json { .Some(s) => s.len(), .None => 0u64 })
+        .saturating_add(match ask.logo_path { .Some(s) => s.len(), .None => 0u64 })
+        .saturating_add(match ask.voice_notes { .Some(s) => s.len(), .None => 0u64 })
+    if approx_bytes > zonda.plugins.DEFAULT_MAX_PLUGIN_MANIFEST_BYTES {
+        fail EditError.Plugin(.ManifestTooLarge {
+            actual: approx_bytes,
+            max: zonda.plugins.DEFAULT_MAX_PLUGIN_MANIFEST_BYTES,
+        })
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("schema_version", zonda.presets.PLUGIN_MANIFEST_SCHEMA_VERSION.to_u64())
+    w.field_str("id", ask.id)
+    w.field_str("name", ask.name)
+    w.field_str("version", ask.version)
+    if ask.description is .Some(desc) { w.field_str("description", desc) }
+    w.key("palette")
+    try { w.raw(ask.palette_json)? } catch { _ => fail EditError.Plugin(.InvalidField { field: "brand_kit.palette", reason: "invalid palette JSON" }) }
+    if ask.typography_json is .Some(typo) {
+        if !typo.starts_with("{") {
+            fail EditError.Plugin(.InvalidField { field: "brand_kit.typography", reason: "typography must be a JSON object" })
+        }
+        w.key("typography")
+        try { w.raw(typo)? } catch { _ => fail EditError.Plugin(.InvalidField { field: "brand_kit.typography", reason: "invalid typography JSON" }) }
+    }
+    if ask.font_sizes_json is .Some(sizes) {
+        if !sizes.starts_with("{") {
+            fail EditError.Plugin(.InvalidField { field: "brand_kit.font_sizes", reason: "font_sizes must be a JSON object" })
+        }
+        w.key("font_sizes")
+        try { w.raw(sizes)? } catch { _ => fail EditError.Plugin(.InvalidField { field: "brand_kit.font_sizes", reason: "invalid font_sizes JSON" }) }
+    }
+    if ask.logo_path is .Some(logo) { w.field_str("logo_path", logo) }
+    if ask.voice_notes is .Some(notes) { w.field_str("voice_notes", notes) }
+    w.end_object()
+    let raw_str = w.finish()
+
+    let manifest = try {
+        zonda.plugins.BrandKitManifest.from_json_bytes(std.bytes.of_str(raw_str))?
+    } catch {
+        e => fail EditError.Plugin(e),
+    }
+
+    let cw = std.json.Writer.new()
+    zonda.plugins.write_brand_kit_manifest(manifest, mut cw)
+    let canonical_text = "${cw.finish()}\n"
+    let canonical_bytes = std.bytes.of_str(canonical_text)
+
+    // Re-validate canonical serialized bytes so serialization never exceeds limits or fails roundtrip.
+    let roundtrip = try {
+        zonda.plugins.BrandKitManifest.from_json_bytes(canonical_bytes.view_of())?
+    } catch {
+        e => fail EditError.Plugin(e),
+    }
+
+    (roundtrip, canonical_bytes)
+}
+
+/// Authors or updates a validated project-local declarative Brand Kit manifest strictly inside
+/// `<project>/plugins/`, reloads plugin discovery, verifies clean resolution, and rolls back
+/// atomically on any failure. Does NOT automatically apply the Brand Kit to the Project.
+pub fn create_brand_kit_in_desk(
+    mut d: Desk,
+    ask: CreateBrandKitAsk,
+    facts: Facts,
+    cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
+) -> str needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
+    let (manifest, manifest_bytes) = build_and_validate_brand_kit_manifest(ask)?
+    let pack_dir_name = try {
+        zonda.plugins.brand_kit_pack_dir_name(manifest.id)?
+    } catch {
+        e => fail EditError.Plugin(e),
+    }
+
+    // Verify target is a real non-symlink Zonda Project (`zonda.json` exists and parses).
+    let canonical_dir = validate_existing_project_dir_no_symlinks(ask.project_dir)?
+    d.open(canonical_dir)?
+    if check_existing_non_symlink_file(canonical_dir, zonda.doc.PROJECT_FILE_NAME)?.is_none() {
+        fail EditError.Doc(.PathTraversal { path: std.path.join(canonical_dir, zonda.doc.PROJECT_FILE_NAME) })
+    }
+
+    if manifest.logo_path is .Some(logo_path) {
+        try {
+            zonda.plugins.validate_optional_brand_logo_within_root(canonical_dir, logo_path)?
+        } catch {
+            e => fail EditError.Plugin(e),
+        }
+    }
+
+    let cfg_dir = resolve_plugin_config_dir(cache, .Some(canonical_dir.clone()), ask.config_dir, facts.config_dir)?
+
+    let written = write_project_local_brand_kit(
+        canonical_dir,
+        manifest.id,
+        pack_dir_name,
+        manifest_bytes.view_of(),
+        ask.overwrite,
+    )?
+    let overwritten = written.previous_bytes.is_some()
+    let relative_manifest_path = written.relative_manifest_path.clone()
+    let canonical_manifest_path = written.canonical_manifest_path.clone()
+
+    let reload_res = try reload_plugins_registry(cache, cfg_dir, .Some(canonical_dir.clone()))
+    let verify_err: Option<EditError> = match reload_res {
+        .Ok(registry) => {
+            let related_warn: Option<zonda.plugins.PluginWarning> = .None
+            for warn in registry.warnings() {
+                if warn.path == canonical_manifest_path
+                    || (written.pack_dir_owned && bk_path_within(warn.path, written.target_parent_dir))
+                {
+                    related_warn = .Some(warn.clone())
+                    break
+                }
+            }
+            if related_warn is .Some(warn) {
+                let reason = match warn.code {
+                    .PathTraversal => "plugin discovery rejected Brand Kit due to path traversal or symlink escape",
+                    .ManifestTooLarge => "plugin discovery rejected Brand Kit because manifest exceeds size limit",
+                    .NestingTooDeep => "plugin discovery rejected Brand Kit because JSON nesting exceeds depth limit",
+                    _ => "plugin discovery emitted a warning for the written Brand Kit manifest",
+                }
+                .Some(EditError.Plugin(.InvalidField { field: "brand_kit", reason }))
+            } else {
+                match registry.brand_kit(manifest.id) {
+                    .Some(resolved) if resolved.source == .ProjectLocal
+                        && resolved.manifest_path == .Some(canonical_manifest_path.clone()) => .None,
+                    _ => .Some(EditError.Plugin(.InvalidField {
+                        field: "brand_kit",
+                        reason: "written Brand Kit was not resolved as the active project-local manifest after plugin reload",
+                    })),
+                }
+            }
+        },
+        .Err(err) => .Some(err.clone()),
+    }
+
+    if verify_err is .Some(err) {
+        rollback_written_brand_kit(written)
+        let _ = try reload_plugins_registry(cache, cfg_dir, .Some(canonical_dir.clone()))
+        fail err
+    }
+
+    let .Ok(registry) = reload_res else {
+        rollback_written_brand_kit(written)
+        fail EditError.Plugin(.BrandKitNotFound { brand_kit_id: manifest.id })
+    }
+    let .Some(resolved) = registry.brand_kit(manifest.id) else {
+        rollback_written_brand_kit(written)
+        fail EditError.Plugin(.BrandKitNotFound { brand_kit_id: manifest.id })
+    }
+
+    let bw = std.json.Writer.new()
+    zonda.plugins.write_brand_kit_manifest(resolved.brand_kit, mut bw)
+    "{\"project_dir\":${quoted(canonical_dir)},\"brand_kit_id\":${quoted(resolved.brand_kit.id)},\"plugin_id\":${quoted(resolved.plugin_id)},\"name\":${quoted(resolved.brand_kit.name)},\"version\":${quoted(resolved.brand_kit.version)},\"source\":${quoted(resolved.source.as_str())},\"manifest_path\":${quoted(relative_manifest_path)},\"overwritten\":${overwritten},\"applied\":false,\"brand_kit\":${bw.finish()}}"
+}
+
+priv fn write_project_local_brand_kit(
+    canonical_dir: str,
+    brand_kit_id: str,
+    pack_dir_name: str,
+    manifest_bytes: [u8],
+    overwrite: bool,
+) -> WrittenBrandKitManifest needs { std.sys.Fs } fails { EditError } {
+    // Pre-check existing plugins/, deterministic <pack-dir>/, and any existing project-local
+    // manifest for `brand_kit_id` WITHOUT creating directories so rejected symlinks or
+    // overwrite=false conflicts leave disk completely untouched.
+    let existing_plugins_dir = check_existing_non_symlink_subdir(canonical_dir, zonda.plugins.PLUGINS_DIR_NAME)?
+    let existing_override_target: Option<(str, str, bool)> = .None
+
+    if existing_plugins_dir is .Some(canonical_plugins) {
+        if check_existing_non_symlink_subdir(canonical_plugins, pack_dir_name)? is .Some(canonical_pack) {
+            if check_existing_non_symlink_file(canonical_pack, zonda.plugins.BRAND_KIT_MANIFEST_FILE_NAME)?.is_some()
+                && !overwrite
+            {
+                fail EditError.Plugin(.InvalidField {
+                    field: "brand_kit.id",
+                    reason: "a project-local Brand Kit with this id already exists; pass overwrite=true to update it",
+                })
+            }
+        }
+
+        let existing_reg = try {
+            zonda.plugins.PluginRegistry.discover(.None, .Some(canonical_dir.clone()))?
+        } catch {
+            e => fail EditError.Plugin(e),
+        }
+        if existing_reg.brand_kit(brand_kit_id) is .Some(resolved) && resolved.source == .ProjectLocal {
+            if !overwrite {
+                fail EditError.Plugin(.InvalidField {
+                    field: "brand_kit.id",
+                    reason: "a project-local Brand Kit with this id already exists; pass overwrite=true to update it",
+                })
+            }
+            if resolved.manifest_path is .Some(existing_path) {
+                existing_override_target = .Some(verify_existing_manifest_within_plugins(canonical_plugins, existing_path)?)
+            }
+        }
+    }
+
+    let canonical_plugins_dir = ""
+    let target_parent_dir = ""
+    let target_file_name = ""
+    let pack_dir_owned = true
+    let created_plugins_dir = false
+    let created_pack_dir = false
+
+    if existing_plugins_dir is .Some(cp) && existing_override_target is .Some((pdir, fname, owned)) {
+        canonical_plugins_dir = cp
+        target_parent_dir = pdir
+        target_file_name = fname
+        pack_dir_owned = owned
+    } else {
+        let (p_dir, p_created) = ensure_checked_non_symlink_subdir(canonical_dir, zonda.plugins.PLUGINS_DIR_NAME)?
+        let pack_res = try ensure_checked_non_symlink_subdir(p_dir, pack_dir_name)
+        match pack_res {
+            .Ok((k_dir, k_created)) => {
+                canonical_plugins_dir = p_dir
+                target_parent_dir = k_dir
+                target_file_name = zonda.plugins.BRAND_KIT_MANIFEST_FILE_NAME.clone()
+                pack_dir_owned = true
+                created_plugins_dir = p_created
+                created_pack_dir = k_created
+            },
+            .Err(err) => {
+                if p_created { let _ = try std.sys.Fs.remove(p_dir) }
+                fail err
+            },
+        }
+    }
+
+    let write_res: Result<(str, Option<Vec<u8>>), EditError> = try {
+        let previous_bytes: Option<Vec<u8>> = .None
+        if check_existing_non_symlink_file(target_parent_dir, target_file_name)? is .Some(existing_file) {
+            if !overwrite {
+                fail EditError.Plugin(.InvalidField {
+                    field: "brand_kit.id",
+                    reason: "a project-local Brand Kit with this id already exists; pass overwrite=true to update it",
+                })
+            }
+            let prev = try {
+                zonda.plugins.read_bounded_regular_file(existing_file, zonda.plugins.DEFAULT_MAX_PLUGIN_MANIFEST_BYTES)?
+            } catch {
+                e => fail EditError.Plugin(e),
+            }
+            previous_bytes = .Some(move prev)
+        }
+        let written_path = try { zonda.doc.write_atomic(target_parent_dir, target_file_name, manifest_bytes)? } catch { e => fail EditError.Doc(e) }
+        let .Some(canonical_manifest_path) = check_existing_non_symlink_file(target_parent_dir, target_file_name)? else {
+            fail EditError.Doc(.PathTraversal { path: written_path })
+        }
+        (canonical_manifest_path, previous_bytes)
+    }
+
+    let (canonical_manifest_path, previous_bytes) = match move write_res {
+        .Ok(pair) => pair,
+        .Err(err) => {
+            if created_pack_dir { let _ = try std.sys.Fs.remove(target_parent_dir) }
+            if created_plugins_dir { let _ = try std.sys.Fs.remove(canonical_plugins_dir) }
+            fail err
+        },
+    }
+
+    let relative_manifest_path = format_project_relative_path(canonical_dir, canonical_manifest_path)?
+    WrittenBrandKitManifest {
+        canonical_plugins_dir,
+        target_parent_dir,
+        target_file_name,
+        canonical_manifest_path,
+        relative_manifest_path,
+        pack_dir_owned,
+        created_plugins_dir,
+        created_pack_dir,
+        previous_bytes,
+    }
+}
+
+priv fn rollback_written_brand_kit(written: WrittenBrandKitManifest) needs { std.sys.Fs } {
+    if written.previous_bytes is .Some(prev) {
+        let _ = try zonda.doc.write_atomic(written.target_parent_dir, written.target_file_name, prev.view_of())
+    } else {
+        let _ = try std.sys.Fs.remove(written.canonical_manifest_path)
+        if written.created_pack_dir {
+            let _ = try std.sys.Fs.remove(written.target_parent_dir)
+        }
+        if written.created_plugins_dir {
+            let _ = try std.sys.Fs.remove(written.canonical_plugins_dir)
+        }
+    }
+}
+
+priv fn check_existing_non_symlink_subdir(parent: str, child: str) -> Option<str> needs { std.sys.Fs } fails { EditError } {
+    let candidate = std.path.join(parent, child)
+    match (try std.sys.Fs.stat(candidate)) {
+        .Ok(st) => {
+            if st.kind is .Symlink || !(st.kind is .Dir) {
+                fail EditError.Doc(.PathTraversal { path: candidate })
+            }
+            let canonical = try { zonda.doc.canonicalize_existing(candidate)? } catch { e => fail EditError.Doc(e) }
+            if !bk_path_within(canonical, parent) {
+                fail EditError.Doc(.PathTraversal { path: canonical })
+            }
+            .Some(canonical)
+        },
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => .None,
+        .Err(std.sys.IoError { kind, .. }) => fail EditError.Doc(.Io { path: candidate, kind: kind.message(), detail: kind.message() }),
+    }
+}
+
+priv fn ensure_checked_non_symlink_subdir(parent: str, child: str) -> (str, bool) needs { std.sys.Fs } fails { EditError } {
+    if check_existing_non_symlink_subdir(parent, child)? is .Some(existing) {
+        return (existing, false)
+    }
+    let candidate = std.path.join(parent, child)
+    let created_now = try {
+        std.sys.Fs.create_dir(candidate)?
+        true
+    } catch {
+        std.sys.IoError { kind: .Exists, .. } => false,
+        std.sys.IoError { kind, .. } => fail EditError.Doc(.Io { path: candidate, kind: kind.message(), detail: kind.message() }),
+    }
+    let .Some(created) = check_existing_non_symlink_subdir(parent, child)? else {
+        fail EditError.Doc(.PathTraversal { path: candidate })
+    }
+    (created, created_now)
+}
+
+priv fn check_existing_non_symlink_file(parent: str, child: str) -> Option<str> needs { std.sys.Fs } fails { EditError } {
+    let candidate = std.path.join(parent, child)
+    match (try std.sys.Fs.stat(candidate)) {
+        .Ok(st) => {
+            if st.kind is .Symlink || !(st.kind is .File) {
+                fail EditError.Doc(.PathTraversal { path: candidate })
+            }
+            let canonical = try { zonda.doc.canonicalize_existing(candidate)? } catch { e => fail EditError.Doc(e) }
+            if !bk_path_within(canonical, parent) {
+                fail EditError.Doc(.PathTraversal { path: canonical })
+            }
+            .Some(canonical)
+        },
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => .None,
+        .Err(std.sys.IoError { kind, .. }) => fail EditError.Doc(.Io { path: candidate, kind: kind.message(), detail: kind.message() }),
+    }
+}
+
+priv fn verify_existing_manifest_within_plugins(
+    canonical_plugins_dir: str,
+    existing_manifest_path: str,
+) -> (str, str, bool) needs { std.sys.Fs } fails { EditError } {
+    if !bk_path_within(existing_manifest_path, canonical_plugins_dir) || existing_manifest_path == canonical_plugins_dir {
+        fail EditError.Doc(.PathTraversal { path: existing_manifest_path.clone() })
+    }
+    let rel = format_project_relative_path(canonical_plugins_dir, existing_manifest_path)?
+    let parts = rel.split("/")
+    if parts.is_empty() {
+        fail EditError.Doc(.PathTraversal { path: existing_manifest_path.clone() })
+    }
+    let parent = canonical_plugins_dir.clone()
+    for i in 0u64..(parts.len() - 1u64) {
+        let .Some(next) = check_existing_non_symlink_subdir(parent, parts[i])? else {
+            fail EditError.Doc(.PathTraversal { path: std.path.join(parent, parts[i]) })
+        }
+        parent = next
+    }
+    let file_name = parts[parts.len() - 1u64].clone()
+    if check_existing_non_symlink_file(parent, file_name)?.is_none() {
+        fail EditError.Doc(.PathTraversal { path: std.path.join(parent, file_name) })
+    }
+    (parent, file_name, parts.len() > 1u64)
+}
+
+priv fn format_project_relative_path(canonical_root: str, canonical_file: str) -> str fails { EditError } {
+    if !bk_path_within(canonical_file, canonical_root) || canonical_file == canonical_root {
+        fail EditError.Doc(.PathTraversal { path: canonical_file.clone() })
+    }
+    let end = canonical_root.len()
+    while end > 1u64 && canonical_root.byte(end - 1u64) == '/' { end -= 1u64 }
+    let start = if end == 1u64 && canonical_root.byte(0u64) == '/' { 1u64 } else { end + 1u64 }
+    "${canonical_file[start..]}"
+}
+
+priv fn bk_path_within(path: str, root: str) -> bool {
+    if root.is_empty() { return false }
+    let end = root.len()
+    while end > 1u64 && root.byte(end - 1u64) == '/' { end -= 1u64 }
+    let norm = "${root[..end]}"
+    if norm == "/" {
+        path.starts_with("/")
+    } else if path == norm {
+        true
+    } else {
+        path.starts_with("$norm/")
+    }
+}
+
+/// Handles `POST /v1/plugins/brand-kits/apply` and `POST /v1/plugins/brand-kits/create` on edit
+/// workers so project mutations serialize cleanly and broadcast live diffs.
+pub fn answer_brand_kits_in_desk(
+    mut d: Desk,
+    request: Request,
+    facts: Facts,
+    cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
+) -> (Reply, Option<Change>) needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
+    if !(request.method is .Post) {
+        return (Reply.error(405u16, "method not allowed"), .None)
+    }
+    let body = request.body.view_of()
+    match request.path {
+        "/v1/plugins/brand-kits/apply" => {
+            let asked = read_apply_brand_kit_body(body)?
+            d.open(asked.project_dir)?
+            let tx = build_apply_brand_kit_tx(d, asked.brand_kit_id, asked.config_dir, facts, cache)?
+            d.change(.Commit { tx })?
+        },
+        "/v1/plugins/brand-kits/create" => {
+            let asked = read_create_brand_kit_body(body)?
+            let json = create_brand_kit_in_desk(mut d, asked, facts, cache)?
+            (Reply { status: 200u16, body: json }, .None)
+        },
+        other => fail EditError.Refused { status: 500u16, message: "no answer for `${other}`" },
+    }
+}

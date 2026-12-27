@@ -225,7 +225,7 @@ priv fn show_with_previews(plan: probe.Plan, mut app: Shell, paths: zonda.client
 /// Before the window closes: writes down what is still to be written, falls silent, and gives back what the window holds.
 fn Shell.shut_down(mut s: Shell, mut sh: ui.Window) needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, player.Media, render.Wgpu, render.Memory, text.TextFfi } {
     s.dev.trace.flush()
-    s.panels.copy_docs.close_journal(s.desk)
+    if s.closing { s.panels.copy_docs.discard_journal_on_close(s.desk) } else { s.panels.copy_docs.close_journal(s.desk) }
     s.panels.chat.close_waiting(s.desk)
     player.stop_sample()
     s.panels.media.close_hover(mut sh)
@@ -237,6 +237,22 @@ fn Shell.shut_down(mut s: Shell, mut sh: ui.Window) needs { ui.WindowHost, std.s
     s.panels.chat.release_previews(mut sh)
     s.panels.timeline.release_strip_images(mut sh)
     s.release_pictures(mut sh)
+}
+
+/// Polls host events for one frame and checks whether the window should stay open.
+/// Returns `false` when the window should close (either confirmed discard, or a close request with
+/// no unprotected unsaved Copy Doc drafts).
+fn poll_or_ask_close(
+    mut sh: ui.Window,
+    wait: u64,
+    mut into: [ui.engine.HostEvent],
+    mut w: ui.Scene<Msg>,
+    mut app: Shell,
+) -> bool needs { ui.WindowHost, std.sys.Fs, std.sys.Clock } {
+    if !sh.poll_inputs(wait, mut into, mut w, mut app, ui.OutlineText {}) {
+        if app.closing || app.request_close(mut w) { return false }
+    }
+    !app.closing
 }
 
 /// Shows the app until it is closed, or does what `plan` says without a window. `pump` is what happens
@@ -274,7 +290,7 @@ priv fn show(plan: probe.Plan, mut app: Shell, pump: |mut Shell, mut ui.Window| 
         // While something plays, `present` waits for the display, unless it could not show anything.
         let wait = if w.wants_frame_now() || app.panels.player.is_playing() && shown { 0 } else if app.panels.player.is_playing() || app.panels.player.is_loading() || app.previews.is_waiting() { LOADING_MS } else if app.is_busy() { BUSY_MS } else { REST_MS }
         let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 64)
-        if !sh.poll_inputs(wait, mut into, mut w, mut app, ui.OutlineText {}) { break }
+        if !poll_or_ask_close(mut sh, wait, mut into, mut w, mut app) { break }
         app.dress(mut sh)
         if pump(mut app, mut sh) { w.invalidate() }
         if app.dev.pending_tree_path != "" {
