@@ -41,10 +41,13 @@ priv fn io_error(path: str, err: std.sys.IoError) -> DocError {
     }
 }
 
-/// Joins a directory and a normal child name with `/`.
+/// Joins a directory and a normal child name with the host path separator.
 priv fn join_path(dir: str, child: str) -> str {
-    if dir.ends_with("/") {
+    let is_win = std.os.target() is .Windows
+    if dir.ends_with("/") || (is_win && dir.ends_with("\\")) {
         "$dir$child"
+    } else if is_win {
+        "$dir\\$child"
     } else {
         "$dir/$child"
     }
@@ -55,17 +58,18 @@ priv fn path_starts_with(path: str, root: str) -> bool {
     if root == "" {
         return false
     }
-    let end = root.len()
-    while end > 1 && root.byte(end - 1) == '/' {
-        end -= 1
-    }
-    let normalized = "${root[..end]}"
+    let is_win = std.os.target() is .Windows
+    let p = if is_win { path.replace("\\", "/") } else { path.clone() }
+    let r = if is_win { root.replace("\\", "/") } else { root.clone() }
+    let normalized = std.path.trim_dir_in(.Posix, r)
     if normalized == "/" {
-        path.starts_with("/")
-    } else if path == normalized {
+        p.starts_with("/")
+    } else if p == normalized {
         true
+    } else if normalized.ends_with("/") {
+        p.starts_with(normalized)
     } else {
-        path.starts_with("$normalized/")
+        p.starts_with("$normalized/")
     }
 }
 
@@ -126,6 +130,9 @@ pub fn verify_existing_child_within_root(
     root_canonical: str,
     child_name: str,
 ) -> Option<str> needs { std.sys.Fs } fails { DocError } {
+    if root_canonical == "" {
+        fail .PathTraversal { path: child_name.clone() }
+    }
     let candidate = join_path(root_canonical, child_name)
     let _ = try { std.sys.Fs.stat(candidate)? } catch { err => {
         if err.kind is .NotFound { return .None }
@@ -152,7 +159,14 @@ pub fn verify_existing_child_within_root(
 /// Reads a file from disk while enforcing `limits.max_bytes` prior to full allocation
 /// via both descriptor metadata and a bounded read limit.
 pub fn read_bounded_file(path: str, limits: ParseLimits) -> Vec<u8> needs { std.sys.Fs } fails { DocError } {
-    let fd = try { std.sys.Fs.open(path, .Read)? } catch { err => fail io_error(path, err) }
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch { err => {
+        if std.os.target() is .Windows {
+            if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(st) && st.kind is .Dir {
+                fail DocError.Io { path: path.clone(), kind: "IsADirectory", detail: "is a directory" }
+            }
+        }
+        fail io_error(path, err)
+    }}
     defer std.sys.Fs.close_quiet(move fd)
     let stat = try { std.sys.Fs.stat_fd(fd)? } catch { err => fail io_error(path, err) }
     let max = limits.max_bytes

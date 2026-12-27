@@ -1,12 +1,10 @@
-// C23 FFmpeg probing, 16 kHz mono WAV extraction, SHA-256, and POSIX atomic staging for
+// C23 FFmpeg probing, 16 kHz mono WAV extraction, SHA-256, and atomic staging for
 // `media_import`, ported from `crates/zonda-media/src/{decode,audio,audio_extract,import}.rs`
 // and `crates/zonda-doc/src/media.rs`.
-#define _GNU_SOURCE
+#include "../platform_compat.h"
 
 #include <ctype.h>
-#include <dirent.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <limits.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -15,11 +13,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/ioctl.h>
-#include <sys/random.h>
-#include <sys/stat.h>
-#include <sys/types.h>
-#include <unistd.h>
 
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
@@ -96,9 +89,6 @@ enum M2AudioField {
     M2_AF_HAS_COVER_ART = 8,
     M2_AF_COUNT = 9,
 };
-
-// Linux `_IOW(0x94, 9, int)` = FICLONE ioctl for Btrfs/XFS CoW reflink.
-static const unsigned long M2_FICLONE = 0x40049409UL;
 
 static const uint32_t M2_WHISPER_SAMPLE_RATE = 16000;
 static const uint16_t M2_WHISPER_CHANNELS = 1;
@@ -179,55 +169,48 @@ static bool fault_stops(int32_t op) {
 }
 
 static int step_mkdir(const char *path) {
-    return fault_stops(M2_OP_MKDIR) ? -1 : mkdir(path, 0777);
+    return fault_stops(M2_OP_MKDIR) ? -1 : zonda_mkdir_utf8(path, 0777);
 }
 
-static int step_create(const char *path) {
-    if (fault_stops(M2_OP_CREATE)) return -1;
-    return open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0666);
+static zonda_fd_t step_create(const char *path) {
+    if (fault_stops(M2_OP_CREATE)) return ZONDA_INVALID_FD;
+    return zonda_create_excl_nofollow(path, false, 0666);
 }
 
-static ssize_t step_read(int fd, void *buf, size_t len) {
-    return fault_stops(M2_OP_READ) ? -1 : read(fd, buf, len);
+static int64_t step_read(zonda_fd_t fd, void *buf, size_t len) {
+    return fault_stops(M2_OP_READ) ? -1 : zonda_read_fd(fd, buf, len);
 }
 
-static int step_fsync(int fd) {
-    return fault_stops(M2_OP_FSYNC) ? -1 : fsync(fd);
+static int step_fsync(zonda_fd_t fd) {
+    return fault_stops(M2_OP_FSYNC) ? -1 : zonda_fsync(fd);
 }
 
-static int step_close(int fd) {
+static int step_close(zonda_fd_t fd) {
     bool stop = fault_stops(M2_OP_CLOSE);
     int e = errno;
-    int rc = close(fd);
+    int rc = zonda_close_fd(fd);
     if (!stop) return rc;
     errno = e;
     return -1;
 }
 
-static int step_reflink(int dst_fd, int src_fd) {
-    return fault_stops(M2_OP_REFLINK) ? -1 : ioctl(dst_fd, M2_FICLONE, src_fd);
+static int step_reflink(zonda_fd_t dst_fd, zonda_fd_t src_fd, const char *dst_path) {
+    return fault_stops(M2_OP_REFLINK) ? -1 : zonda_reflink(dst_fd, src_fd, dst_path);
 }
 
 static int step_link(const char *from, const char *to) {
-    return fault_stops(M2_OP_LINK) ? -1 : link(from, to);
+    return fault_stops(M2_OP_LINK) ? -1 : zonda_link_utf8(from, to);
 }
 
 static void step_unlink(const char *path) {
-    if (!fault_stops(M2_OP_UNLINK)) (void)unlink(path);
+    if (!fault_stops(M2_OP_UNLINK)) (void)zonda_unlink_utf8(path);
 }
 
 // Renames without replacing. A filesystem that has no such rename gets a plain one, after a look at
 // the target, as in Rust.
 static int step_rename_new(const char *from, const char *to) {
     if (fault_stops(M2_OP_RENAME)) return -1;
-    if (renameat2(AT_FDCWD, from, AT_FDCWD, to, RENAME_NOREPLACE) == 0) return 0;
-    if (errno != EINVAL && errno != ENOSYS && errno != EOPNOTSUPP) return -1;
-    struct stat st;
-    if (lstat(to, &st) == 0) {
-        errno = EEXIST;
-        return -1;
-    }
-    return rename(from, to);
+    return zonda_rename_noreplace(from, to);
 }
 
 static int64_t sat_add_i64(int64_t a, int64_t b) {
@@ -294,45 +277,16 @@ static bool has_forbidden_path_bytes_or_parent(const uint8_t *bytes, size_t len)
 }
 
 static bool path_is_within(const char *path, const char *root) {
-    size_t rlen = strlen(root);
-    if (rlen == 0) return false;
-    if (rlen == 1 && root[0] == '/') return path[0] == '/';
-    while (rlen > 1 && root[rlen - 1] == '/') rlen--;
-    if (strncmp(path, root, rlen) != 0) return false;
-    return path[rlen] == '\0' || path[rlen] == '/';
+    return zonda_path_is_within(path, root);
 }
 
 static char *path_join2(const char *a, const char *b) {
-    size_t alen = strlen(a);
-    size_t blen = strlen(b);
-    bool need_sep = (alen > 0 && a[alen - 1] != '/');
-    char *out = malloc(alen + (need_sep ? 1 : 0) + blen + 1);
-    if (!out) return NULL;
-    memcpy(out, a, alen);
-    size_t pos = alen;
-    if (need_sep) out[pos++] = '/';
-    memcpy(out + pos, b, blen);
-    out[pos + blen] = '\0';
-    return out;
+    return zonda_path_join2(a, b);
 }
 
 static char *path_parent(const char *p) {
-    size_t len = strlen(p);
-    while (len > 1 && p[len - 1] == '/') len--;
-    const char *slash = NULL;
-    for (size_t i = len; i > 0; i--) {
-        if (p[i - 1] == '/') {
-            slash = p + (i - 1);
-            break;
-        }
-    }
-    if (!slash) return strdup(".");
-    size_t plen = (slash == p) ? 1 : (size_t)(slash - p);
-    char *out = malloc(plen + 1);
-    if (!out) return NULL;
-    memcpy(out, p, plen);
-    out[plen] = '\0';
-    return out;
+    char *parent = zonda_path_parent(p);
+    return parent ? parent : zonda_strdup(".");
 }
 
 static int mkdir_p(const char *dir, int32_t *out_errno) {
@@ -340,33 +294,36 @@ static int mkdir_p(const char *dir, int32_t *out_errno) {
         if (out_errno) *out_errno = EINVAL;
         return -1;
     }
-    char *copy = strdup(dir);
+    char *copy = zonda_strdup(dir);
     if (!copy) {
         if (out_errno) *out_errno = ENOMEM;
         return -1;
     }
     size_t len = strlen(copy);
-    while (len > 1 && copy[len - 1] == '/') {
+    size_t rlen = zonda_path_root_len(copy);
+    while (len > rlen && zonda_is_sep(copy[len - 1])) {
         copy[--len] = '\0';
     }
-    for (size_t i = 1; i < len; i++) {
-        if (copy[i] == '/') {
+    size_t start = rlen > 0 ? rlen : 1;
+    for (size_t i = start; i < len; i++) {
+        if (zonda_is_sep(copy[i])) {
+            char saved = copy[i];
             copy[i] = '\0';
-            if (mkdir(copy, 0777) != 0 && errno != EEXIST) {
+            if (zonda_mkdir_utf8(copy, 0777) != 0 && errno != EEXIST) {
                 if (out_errno) *out_errno = errno;
                 free(copy);
                 return -1;
             }
-            copy[i] = '/';
+            copy[i] = saved;
         }
     }
-    if (mkdir(copy, 0777) != 0 && errno != EEXIST) {
+    if (zonda_mkdir_utf8(copy, 0777) != 0 && errno != EEXIST) {
         if (out_errno) *out_errno = errno;
         free(copy);
         return -1;
     }
-    struct stat st;
-    if (stat(copy, &st) != 0 || !S_ISDIR(st.st_mode)) {
+    zonda_file_id st;
+    if (zonda_stat_utf8(copy, &st) != 0 || !st.is_dir) {
         if (out_errno) *out_errno = (errno != 0) ? errno : ENOTDIR;
         free(copy);
         return -1;
@@ -377,8 +334,8 @@ static int mkdir_p(const char *dir, int32_t *out_errno) {
 
 static uint32_t rand_u32(void) {
     uint32_t v = 0;
-    if (getrandom(&v, sizeof(v), 0) != (ssize_t)sizeof(v)) {
-        v = (uint32_t)getpid() ^ 0x9e3779b9U;
+    if (zonda_random_bytes(&v, sizeof(v)) != 0) {
+        v = zonda_getpid() ^ 0x9e3779b9U;
     }
     return v;
 }
@@ -538,31 +495,32 @@ static void sha256_final_hex(Sha256Ctx *ctx, char out_hex[65]) {
 // M2_ERR_OPEN_FAILED on non-regular file (FIFO/dir/device), or M2_ERR_IO on stat/open error.
 static int open_regular_ro(
     const char *path,
-    int *out_fd,
-    struct stat *out_st,
+    zonda_fd_t *out_fd,
+    zonda_file_id *out_st,
     char *err_buf,
     size_t err_cap,
     int32_t *out_errno
 ) {
-    *out_fd = -1;
-    struct stat lst;
-    if (lstat(path, &lst) != 0) {
+    *out_fd = ZONDA_INVALID_FD;
+    zonda_file_id lst;
+    if (zonda_lstat_utf8(path, &lst) != 0) {
         int e = errno;
         if (out_errno) *out_errno = e;
         set_err(err_buf, err_cap, path);
         return M2_ERR_IO;
     }
-    if (S_ISLNK(lst.st_mode)) {
+    if (lst.is_symlink) {
         set_err(err_buf, err_cap, path);
         return M2_ERR_PATH_TRAVERSAL;
     }
-    if (!S_ISREG(lst.st_mode)) {
+    if (!lst.is_reg) {
         set_err(err_buf, err_cap, "media source must be a regular file");
         return M2_ERR_OPEN_FAILED;
     }
 
-    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0) {
+    zonda_file_id fst;
+    zonda_fd_t fd = zonda_open_ro_nofollow(path, &fst);
+    if (!zonda_fd_valid(fd)) {
         int e = errno;
         if (e == ELOOP) {
             set_err(err_buf, err_cap, path);
@@ -572,16 +530,8 @@ static int open_regular_ro(
         set_err(err_buf, err_cap, path);
         return M2_ERR_IO;
     }
-    struct stat fst;
-    if (fstat(fd, &fst) != 0) {
-        int e = errno;
-        close(fd);
-        if (out_errno) *out_errno = e;
-        set_err(err_buf, err_cap, path);
-        return M2_ERR_IO;
-    }
-    if (!S_ISREG(fst.st_mode)) {
-        close(fd);
+    if (!fst.is_reg) {
+        zonda_close_fd(fd);
         set_err(err_buf, err_cap, "media source must be a regular file");
         return M2_ERR_OPEN_FAILED;
     }
@@ -597,8 +547,8 @@ static int sha256_regular_path(
     size_t err_cap,
     int32_t *out_errno
 ) {
-    int fd = -1;
-    struct stat st;
+    zonda_fd_t fd = ZONDA_INVALID_FD;
+    zonda_file_id st;
     int rc = open_regular_ro(path, &fd, &st, err_buf, err_cap, out_errno);
     if (rc != M2_OK) return rc;
 
@@ -606,11 +556,11 @@ static int sha256_regular_path(
     sha256_init(&ctx);
     uint8_t buf[65536];
     for (;;) {
-        ssize_t n = read(fd, buf, sizeof(buf));
+        int64_t n = zonda_read_fd(fd, buf, sizeof(buf));
         if (n < 0) {
             if (errno == EINTR) continue;
             int e = errno;
-            close(fd);
+            zonda_close_fd(fd);
             if (out_errno) *out_errno = e;
             set_err(err_buf, err_cap, path);
             return M2_ERR_IO;
@@ -618,7 +568,7 @@ static int sha256_regular_path(
         if (n == 0) break;
         sha256_update(&ctx, buf, (size_t)n);
     }
-    close(fd);
+    zonda_close_fd(fd);
     sha256_final_hex(&ctx, out_hex);
     return M2_OK;
 }
@@ -629,16 +579,16 @@ static int sha256_asset(const char *path, char out_hex[65], char *err_buf, size_
     return rc == M2_ERR_IO ? M2_ERR_HASH_IO : rc;
 }
 
-static int write_all_fd(int fd, const uint8_t *data, size_t len, int32_t *out_errno) {
+static int write_all_fd(zonda_fd_t fd, const uint8_t *data, size_t len, int32_t *out_errno) {
     size_t off = 0;
     int32_t fault = m2_test_fault_point(M2_OP_WRITE);
     bool hit = g_fault.at != 0 && g_fault.count == g_fault.at;
     if (fault != 0 || (hit && g_fault.mode == M2_FAULT_CORRUPT)) {
         // A stopped write leaves half of its bytes; a corrupted one changes the first byte.
         uint8_t wrong = (uint8_t)(len > 0 ? data[0] ^ 0xFFU : 0U);
-        ssize_t n = 0;
-        if (fault != 0 && hit) n = write(fd, data, len / 2);
-        if (fault == 0 && len > 0) n = write(fd, &wrong, 1);
+        int64_t n = 0;
+        if (fault != 0 && hit) n = zonda_write_fd(fd, data, len / 2);
+        if (fault == 0 && len > 0) n = zonda_write_fd(fd, &wrong, 1);
         if (fault != 0 || n < 0) {
             if (out_errno) *out_errno = fault != 0 ? fault : errno;
             return -1;
@@ -657,7 +607,7 @@ static int write_all_fd(int fd, const uint8_t *data, size_t len, int32_t *out_er
                 chunk = (size_t)remaining;
             }
         }
-        ssize_t n = write(fd, data + off, chunk);
+        int64_t n = zonda_write_fd(fd, data + off, chunk);
         if (n < 0) {
             if (errno == EINTR) continue;
             if (out_errno) *out_errno = errno;
@@ -665,7 +615,7 @@ static int write_all_fd(int fd, const uint8_t *data, size_t len, int32_t *out_er
         }
         off += (size_t)n;
         if (g_test_fail_after_bytes >= 0) {
-            g_test_written_bytes += (int64_t)n;
+            g_test_written_bytes += n;
         }
     }
     return 0;
@@ -746,24 +696,24 @@ int32_t m2_inspect_source(
         set_err((char *)err_buf, err_cap, "out of memory");
         return M2_ERR_IO;
     }
-    int fd = -1;
-    struct stat st;
+    zonda_fd_t fd = ZONDA_INVALID_FD;
+    zonda_file_id st;
     int rc = open_regular_ro(path, &fd, &st, (char *)err_buf, err_cap, out_errno);
     if (rc != M2_OK) {
         free(path);
         return rc;
     }
-    if (out_size_bytes) *out_size_bytes = (st.st_size > 0) ? (uint64_t)st.st_size : 0ULL;
+    if (out_size_bytes) *out_size_bytes = (st.size > 0) ? (uint64_t)st.size : 0ULL;
 
     if (magic_buf && magic_cap > 0) {
         size_t want = magic_cap < 16 ? magic_cap : 16;
         size_t got = 0;
         while (got < want) {
-            ssize_t n = read(fd, magic_buf + got, want - got);
+            int64_t n = zonda_read_fd(fd, magic_buf + got, want - got);
             if (n < 0) {
                 if (errno == EINTR) continue;
                 int e = errno;
-                close(fd);
+                zonda_close_fd(fd);
                 if (out_errno) *out_errno = e;
                 set_err((char *)err_buf, err_cap, path);
                 free(path);
@@ -774,10 +724,10 @@ int32_t m2_inspect_source(
         }
         if (out_magic_len) *out_magic_len = (uint64_t)got;
     }
-    close(fd);
+    zonda_close_fd(fd);
 
     if (canon_buf && canon_cap > 0) {
-        char *canon = realpath(path, NULL);
+        char *canon = zonda_realpath_utf8(path);
         if (!canon) {
             int e = errno;
             if (out_errno) *out_errno = e;
@@ -824,16 +774,16 @@ int32_t m2_read_regular_bounded(
         set_err((char *)err_buf, err_cap, "out of memory");
         return M2_ERR_IO;
     }
-    int fd = -1;
-    struct stat st;
+    zonda_fd_t fd = ZONDA_INVALID_FD;
+    zonda_file_id st;
     int rc = open_regular_ro(path, &fd, &st, (char *)err_buf, err_cap, out_errno);
     if (rc != M2_OK) {
         free(path);
         return rc;
     }
-    uint64_t sz = (st.st_size > 0) ? (uint64_t)st.st_size : 0ULL;
+    uint64_t sz = (st.size > 0) ? (uint64_t)st.size : 0ULL;
     if (sz > max_bytes || sz > (uint64_t)out_cap) {
-        close(fd);
+        zonda_close_fd(fd);
         free(path);
         if (out_len) *out_len = sz;
         set_err((char *)err_buf, err_cap, "file exceeds maximum allowed size");
@@ -843,9 +793,9 @@ int32_t m2_read_regular_bounded(
     for (;;) {
         if (total >= out_cap) {
             uint8_t extra = 0;
-            ssize_t probe = read(fd, &extra, 1);
+            int64_t probe = zonda_read_fd(fd, &extra, 1);
             if (probe > 0) {
-                close(fd);
+                zonda_close_fd(fd);
                 free(path);
                 if (out_len) *out_len = (uint64_t)total + 1ULL;
                 set_err((char *)err_buf, err_cap, "file grew past maximum allowed size");
@@ -853,11 +803,11 @@ int32_t m2_read_regular_bounded(
             }
             break;
         }
-        ssize_t n = read(fd, out_buf + total, out_cap - total);
+        int64_t n = zonda_read_fd(fd, out_buf + total, out_cap - total);
         if (n < 0) {
             if (errno == EINTR) continue;
             int e = errno;
-            close(fd);
+            zonda_close_fd(fd);
             if (out_errno) *out_errno = e;
             set_err((char *)err_buf, err_cap, path);
             free(path);
@@ -866,14 +816,14 @@ int32_t m2_read_regular_bounded(
         if (n == 0) break;
         total += (size_t)n;
         if ((uint64_t)total > max_bytes) {
-            close(fd);
+            zonda_close_fd(fd);
             free(path);
             if (out_len) *out_len = (uint64_t)total;
             set_err((char *)err_buf, err_cap, "file exceeds maximum allowed size");
             return M2_ERR_AUDIO_LIMIT_EXCEEDED;
         }
     }
-    close(fd);
+    zonda_close_fd(fd);
     free(path);
     if (out_len) *out_len = (uint64_t)total;
     return M2_OK;
@@ -890,8 +840,8 @@ int32_t m2_is_same_filesystem(
         free(b);
         return 0;
     }
-    struct stat sa, sb;
-    int same = (stat(a, &sa) == 0 && stat(b, &sb) == 0 && sa.st_dev == sb.st_dev) ? 1 : 0;
+    zonda_file_id sa, sb;
+    int same = (zonda_stat_utf8(a, &sa) == 0 && zonda_stat_utf8(b, &sb) == 0 && sa.dev == sb.dev) ? 1 : 0;
     free(a);
     free(b);
     return same;
@@ -918,7 +868,7 @@ int32_t m2_canonicalize_dir(
         set_err((char *)err_buf, err_cap, "out of memory");
         return M2_ERR_IO;
     }
-    char *canon = realpath(path, NULL);
+    char *canon = zonda_realpath_utf8(path);
     if (!canon) {
         int e = errno;
         if (out_errno) *out_errno = e;
@@ -926,8 +876,8 @@ int32_t m2_canonicalize_dir(
         free(path);
         return M2_ERR_IO;
     }
-    struct stat st;
-    if (stat(canon, &st) != 0) {
+    zonda_file_id st;
+    if (zonda_stat_utf8(canon, &st) != 0) {
         int e = errno;
         if (out_errno) *out_errno = e;
         set_err((char *)err_buf, err_cap, canon);
@@ -935,7 +885,7 @@ int32_t m2_canonicalize_dir(
         free(path);
         return M2_ERR_IO;
     }
-    if (!S_ISDIR(st.st_mode)) {
+    if (!st.is_dir) {
         set_err((char *)err_buf, err_cap, canon);
         free(canon);
         free(path);
@@ -976,17 +926,17 @@ int32_t m2_inspect_entry(
         *out_errno = ENOMEM;
         return M2_ERR_IO;
     }
-    struct stat st;
-    if (lstat(path, &st) != 0) {
+    zonda_file_id st;
+    if (zonda_lstat_utf8(path, &st) != 0) {
         *out_errno = errno;
         free(path);
         return M2_ERR_IO;
     }
-    out_info[0] = S_ISREG(st.st_mode) ? 1 : S_ISDIR(st.st_mode) ? 2 : S_ISLNK(st.st_mode) ? 3 : 0;
-    out_info[1] = (int64_t)st.st_size;
+    out_info[0] = st.is_reg ? 1 : st.is_dir ? 2 : st.is_symlink ? 3 : 0;
+    out_info[1] = st.size;
     out_info[2] = 0;
-    if (!S_ISLNK(st.st_mode)) {
-        char *canon = realpath(path, NULL);
+    if (!st.is_symlink) {
+        char *canon = zonda_realpath_utf8(path);
         size_t len = canon ? strlen(canon) : 0;
         if (!canon) {
             out_info[2] = errno;
@@ -1027,7 +977,7 @@ int32_t m2_list_dir_bounded(
         *out_errno = ENOMEM;
         return M2_ERR_IO;
     }
-    DIR *dir = opendir(path);
+    zonda_dir_t *dir = zonda_dir_open_utf8(path);
     if (!dir) {
         *out_errno = errno;
         free(path);
@@ -1037,15 +987,15 @@ int32_t m2_list_dir_bounded(
     size_t count = 0;
     size_t bytes = 0;
     while (count < max_names) {
-        errno = 0;
-        const struct dirent *entry = readdir(dir);
-        if (!entry) {
-            *out_read_errno = errno;
+        int read_err = 0;
+        const char *d_name = zonda_dir_next_utf8(dir, &read_err);
+        if (!d_name) {
+            *out_read_errno = read_err;
             break;
         }
-        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) continue;
-        size_t len = strlen(entry->d_name) + 1;
-        char *name = bytes + len <= names_cap ? strdup(entry->d_name) : NULL;
+        if (strcmp(d_name, ".") == 0 || strcmp(d_name, "..") == 0) continue;
+        size_t len = strlen(d_name) + 1;
+        char *name = bytes + len <= names_cap ? zonda_strdup(d_name) : NULL;
         if (!name) {
             *out_read_errno = ENOMEM;
             break;
@@ -1053,7 +1003,7 @@ int32_t m2_list_dir_bounded(
         bytes += len;
         names[count++] = name;
     }
-    closedir(dir);
+    zonda_dir_close(dir);
     qsort(names, count, sizeof(*names), compare_names);
     size_t at = 0;
     for (size_t i = 0; i < count; i++) {
@@ -1068,7 +1018,7 @@ int32_t m2_list_dir_bounded(
     return M2_OK;
 }
 
-// Test / diagnostic POSIX helpers: lstat info, symlink, chmod, set_len.
+// Test / diagnostic file-identity helpers: lstat info, symlink, chmod, set_len.
 // out_info[0]=dev, [1]=ino, [2]=nlink, [3]=size, [4]=mtime_sec, [5]=mtime_nsec, [6]=is_symlink, [7]=is_file
 int32_t m2_lstat_info(
     const uint8_t *path_ptr, size_t path_len,
@@ -1077,20 +1027,20 @@ int32_t m2_lstat_info(
     if (!out_info || out_len < 8) return -1;
     char *path = dup_slice(path_ptr, path_len);
     if (!path) return -1;
-    struct stat st;
-    if (lstat(path, &st) != 0) {
+    zonda_file_id st;
+    if (zonda_lstat_utf8(path, &st) != 0) {
         free(path);
         return -1;
     }
     free(path);
-    out_info[0] = (int64_t)st.st_dev;
-    out_info[1] = (int64_t)st.st_ino;
-    out_info[2] = (int64_t)st.st_nlink;
-    out_info[3] = (int64_t)st.st_size;
-    out_info[4] = (int64_t)st.st_mtim.tv_sec;
-    out_info[5] = (int64_t)st.st_mtim.tv_nsec;
-    out_info[6] = S_ISLNK(st.st_mode) ? 1 : 0;
-    out_info[7] = S_ISREG(st.st_mode) ? 1 : 0;
+    out_info[0] = (int64_t)st.dev;
+    out_info[1] = (int64_t)st.ino;
+    out_info[2] = (int64_t)st.nlink;
+    out_info[3] = st.size;
+    out_info[4] = st.mtime_sec;
+    out_info[5] = st.mtime_nsec;
+    out_info[6] = st.is_symlink ? 1 : 0;
+    out_info[7] = st.is_reg ? 1 : 0;
     return 0;
 }
 
@@ -1105,7 +1055,7 @@ int32_t m2_symlink(
         free(linkp);
         return -1;
     }
-    int rc = symlink(target, linkp);
+    int rc = zonda_symlink_utf8(target, linkp);
     free(target);
     free(linkp);
     return rc;
@@ -1114,7 +1064,7 @@ int32_t m2_symlink(
 int32_t m2_chmod(const uint8_t *path_ptr, size_t path_len, uint32_t mode) {
     char *path = dup_slice(path_ptr, path_len);
     if (!path) return -1;
-    int rc = chmod(path, (mode_t)mode);
+    int rc = zonda_chmod_utf8(path, mode);
     free(path);
     return rc;
 }
@@ -1122,7 +1072,7 @@ int32_t m2_chmod(const uint8_t *path_ptr, size_t path_len, uint32_t mode) {
 int32_t m2_truncate(const uint8_t *path_ptr, size_t path_len, uint64_t new_len) {
     char *path = dup_slice(path_ptr, path_len);
     if (!path) return -1;
-    int rc = truncate(path, (off_t)new_len);
+    int rc = zonda_truncate_utf8(path, new_len);
     free(path);
     return rc;
 }
@@ -1192,15 +1142,15 @@ int32_t m2_probe_video(
     }
 
     // Check file exists, is regular, non-empty, and not a blocking FIFO.
-    int check_fd = -1;
-    struct stat st;
+    zonda_fd_t check_fd = ZONDA_INVALID_FD;
+    zonda_file_id st;
     int open_rc = open_regular_ro(path, &check_fd, &st, (char *)err_buf, err_cap, out_errno);
     if (open_rc != M2_OK) {
         free(path);
         return open_rc;
     }
-    close(check_fd);
-    if (st.st_size <= 0) {
+    zonda_close_fd(check_fd);
+    if (st.size <= 0) {
         free(path);
         set_err((char *)err_buf, err_cap, "expected a non-empty regular video file");
         return M2_ERR_OPEN_FAILED;
@@ -1396,15 +1346,15 @@ int32_t m2_probe_audio(
         return M2_ERR_IO;
     }
 
-    int check_fd = -1;
-    struct stat st;
+    zonda_fd_t check_fd = ZONDA_INVALID_FD;
+    zonda_file_id st;
     int open_rc = open_regular_ro(path, &check_fd, &st, (char *)err_buf, err_cap, out_errno);
     if (open_rc != M2_OK) {
         free(path);
         return open_rc;
     }
-    close(check_fd);
-    if (st.st_size <= 0) {
+    zonda_close_fd(check_fd);
+    if (st.size <= 0) {
         free(path);
         set_err((char *)err_buf, err_cap, "expected a non-empty regular audio media file");
         return M2_ERR_OPEN_FAILED;
@@ -1536,7 +1486,7 @@ int32_t m2_probe_audio(
 // ============================================================================
 
 typedef struct {
-    int fd;
+    zonda_fd_t fd;
     uint8_t buf[65536];
     size_t len;
 } BufferedFd;
@@ -1791,16 +1741,16 @@ int32_t m2_extract_audio_wav(
         return M2_ERR_IO;
     }
 
-    int check_fd = -1;
-    struct stat st;
+    zonda_fd_t check_fd = ZONDA_INVALID_FD;
+    zonda_file_id st;
     int rc = open_regular_ro(src_path, &check_fd, &st, (char *)err_buf, err_cap, out_errno);
     if (rc != M2_OK) {
         free(src_path);
         free(dst_path);
         return rc;
     }
-    close(check_fd);
-    if (st.st_size <= 0) {
+    zonda_close_fd(check_fd);
+    if (st.size <= 0) {
         free(src_path);
         free(dst_path);
         set_err((char *)err_buf, err_cap, "expected a non-empty regular media file");
@@ -1876,8 +1826,8 @@ int32_t m2_extract_audio_wav(
     snprintf(
         tmp_name,
         sizeof(tmp_name),
-        ".zonda-audio-%ld-%llu-%08x.wav.tmp",
-        (long)getpid(),
+        ".zonda-audio-%u-%llu-%08x.wav.tmp",
+        (unsigned)zonda_getpid(),
         (unsigned long long)seq,
         rand_u32()
     );
@@ -1892,8 +1842,8 @@ int32_t m2_extract_audio_wav(
         return M2_ERR_IO;
     }
 
-    int tmp_fd = open(temp_path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (tmp_fd < 0) {
+    zonda_fd_t tmp_fd = zonda_create_excl_nofollow(temp_path, true, 0600);
+    if (!zonda_fd_valid(tmp_fd)) {
         int e = errno;
         if (out_errno) *out_errno = e;
         set_err((char *)err_buf, err_cap, temp_path);
@@ -2002,7 +1952,7 @@ int32_t m2_extract_audio_wav(
         rc = M2_ERR_IO;
         goto cleanup;
     }
-    if (lseek(tmp_fd, 0, SEEK_SET) != 0) {
+    if (zonda_lseek_set(tmp_fd, 0) != 0) {
         if (out_errno) *out_errno = errno;
         set_err((char *)err_buf, err_cap, temp_path);
         rc = M2_ERR_IO;
@@ -2015,22 +1965,22 @@ int32_t m2_extract_audio_wav(
         rc = M2_ERR_IO;
         goto cleanup;
     }
-    if (fsync(tmp_fd) != 0) {
+    if (zonda_fsync(tmp_fd) != 0) {
         if (out_errno) *out_errno = errno;
         set_err((char *)err_buf, err_cap, temp_path);
         rc = M2_ERR_IO;
         goto cleanup;
     }
-    if (close(tmp_fd) != 0) {
-        tmp_fd = -1;
+    if (zonda_close_fd(tmp_fd) != 0) {
+        tmp_fd = ZONDA_INVALID_FD;
         if (out_errno) *out_errno = errno;
         set_err((char *)err_buf, err_cap, temp_path);
         rc = M2_ERR_IO;
         goto cleanup;
     }
-    tmp_fd = -1;
+    tmp_fd = ZONDA_INVALID_FD;
 
-    if (rename(temp_path, dst_path) != 0) {
+    if (zonda_rename_utf8(temp_path, dst_path) != 0) {
         if (out_errno) *out_errno = errno;
         set_err((char *)err_buf, err_cap, dst_path);
         rc = M2_ERR_IO;
@@ -2046,9 +1996,9 @@ cleanup:
     if (pkt) av_packet_free(&pkt);
     if (decoded) av_frame_free(&decoded);
     whisper_resampler_free(&res);
-    if (tmp_fd >= 0) close(tmp_fd);
+    if (zonda_fd_valid(tmp_fd)) zonda_close_fd(tmp_fd);
     if (temp_path) {
-        (void)unlink(temp_path);
+        (void)zonda_unlink_utf8(temp_path);
         free(temp_path);
     }
     avcodec_free_context(&dec);
@@ -2076,8 +2026,8 @@ static int verify_child_within_root(
         set_err(err_buf, err_cap, "out of memory");
         return M2_ERR_IO;
     }
-    struct stat lst;
-    if (lstat(candidate, &lst) != 0) {
+    zonda_file_id lst;
+    if (zonda_lstat_utf8(candidate, &lst) != 0) {
         int e = errno;
         free(candidate);
         if (e == ENOENT) return M2_OK;
@@ -2085,7 +2035,7 @@ static int verify_child_within_root(
         set_err(err_buf, err_cap, child_name);
         return M2_ERR_IO;
     }
-    char *canon = realpath(candidate, NULL);
+    char *canon = zonda_realpath_utf8(candidate);
     if (!canon) {
         int e = errno;
         set_err(err_buf, err_cap, candidate);
@@ -2116,8 +2066,8 @@ static int reject_symlink_child(
         set_err(err_buf, err_cap, "out of memory");
         return M2_ERR_IO;
     }
-    struct stat lst;
-    if (lstat(candidate, &lst) == 0 && S_ISLNK(lst.st_mode)) {
+    zonda_file_id lst;
+    if (zonda_lstat_utf8(candidate, &lst) == 0 && lst.is_symlink) {
         set_err(err_buf, err_cap, candidate);
         free(candidate);
         return M2_ERR_PATH_TRAVERSAL;
@@ -2142,8 +2092,8 @@ static int ensure_canonical_assets_dir(
     if (rc != M2_OK) return rc;
 
     if (existing) {
-        struct stat st;
-        if (stat(existing, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        zonda_file_id st;
+        if (zonda_stat_utf8(existing, &st) != 0 || !st.is_dir) {
             set_err(err_buf, err_cap, existing);
             free(existing);
             return M2_ERR_NOT_A_DIRECTORY;
@@ -2169,7 +2119,7 @@ static int ensure_canonical_assets_dir(
         free(assets_dir);
         return rc;
     }
-    char *canon = realpath(assets_dir, NULL);
+    char *canon = zonda_realpath_utf8(assets_dir);
     if (!canon) {
         int e = errno;
         if (out_errno) *out_errno = e;
@@ -2235,12 +2185,12 @@ static int resolve_destination_name(
     if (rc != M2_OK) return rc;
 
     if (!existing) {
-        *out_target = strdup(requested_name);
+        *out_target = zonda_strdup(requested_name);
         return *out_target ? M2_OK : M2_ERR_IO;
     }
 
-    struct stat st;
-    if (stat(existing, &st) != 0 || !S_ISREG(st.st_mode)) {
+    zonda_file_id st;
+    if (zonda_stat_utf8(existing, &st) != 0 || !st.is_reg) {
         free(existing);
         set_err(err_buf, err_cap, "existing asset path is not a regular file");
         return M2_ERR_INVALID_FIELD;
@@ -2251,7 +2201,7 @@ static int resolve_destination_name(
     if (rc != M2_OK) return rc;
 
     if (strcmp(existing_sha, sha256) == 0) {
-        *out_target = strdup(requested_name);
+        *out_target = zonda_strdup(requested_name);
         *out_already_present = true;
         return *out_target ? M2_OK : M2_ERR_IO;
     }
@@ -2286,8 +2236,8 @@ static int resolve_destination_name(
         return rc;
     }
     if (ex_dis) {
-        struct stat dst;
-        bool ok = (stat(ex_dis, &dst) == 0 && S_ISREG(dst.st_mode));
+        zonda_file_id dst;
+        bool ok = (zonda_stat_utf8(ex_dis, &dst) == 0 && dst.is_reg);
         char dis_sha[65];
         if (ok) {
             rc = sha256_asset(ex_dis, dis_sha, err_buf, err_cap, out_errno);
@@ -2318,9 +2268,9 @@ static char *make_unique_asset_temp(const char *canonical_assets, const char *ta
     snprintf(
         tname,
         cap,
-        ".%s.tmp.%ld.%llu.%08x",
+        ".%s.tmp.%u.%llu.%08x",
         target_name,
-        (long)getpid(),
+        (unsigned)zonda_getpid(),
         (unsigned long long)seq,
         rand_u32()
     );
@@ -2368,7 +2318,7 @@ static int publish_staged_no_replace(
     char *candidates[6] = { 0 };
     size_t count = 0;
 
-    candidates[count++] = strdup(initial_target);
+    candidates[count++] = zonda_strdup(initial_target);
     if (!explicit_name) {
         char prefix[9];
         if (strlen(expected_sha256) >= 8) {
@@ -2414,7 +2364,7 @@ static int publish_staged_no_replace(
             *out_created = true;
             step_unlink(tmp_path);
             free(dst_path);
-            *out_final_name = strdup(cand);
+            *out_final_name = zonda_strdup(cand);
             rc = *out_final_name ? M2_OK : M2_ERR_IO;
             goto done;
         }
@@ -2434,9 +2384,9 @@ static int publish_staged_no_replace(
                 goto done;
             }
             if (existing) {
-                struct stat est;
+                zonda_file_id est;
                 char esha[65] = { 0 };
-                bool is_file = stat(existing, &est) == 0 && S_ISREG(est.st_mode);
+                bool is_file = zonda_stat_utf8(existing, &est) == 0 && est.is_reg;
                 if (is_file) {
                     srx = sha256_asset(existing, esha, err_buf, err_cap, out_errno);
                     if (srx != M2_OK) {
@@ -2450,7 +2400,7 @@ static int publish_staged_no_replace(
                     step_unlink(tmp_path);
                     free(existing);
                     free(dst_path);
-                    *out_final_name = strdup(cand);
+                    *out_final_name = zonda_strdup(cand);
                     rc = *out_final_name ? M2_OK : M2_ERR_IO;
                     goto done;
                 }
@@ -2465,8 +2415,8 @@ static int publish_staged_no_replace(
             continue;
         }
         if (e == EOPNOTSUPP || e == EPERM || e == ENOSYS) {
-            struct stat est;
-            if (lstat(dst_path, &est) == 0) {
+            zonda_file_id est;
+            if (zonda_lstat_utf8(dst_path, &est) == 0) {
                 free(dst_path);
                 if (explicit_name) {
                     set_err(err_buf, err_cap, "asset name already in use with different content");
@@ -2478,7 +2428,7 @@ static int publish_staged_no_replace(
             if (step_rename_new(tmp_path, dst_path) == 0) {
                 *out_created = true;
                 free(dst_path);
-                *out_final_name = strdup(cand);
+                *out_final_name = zonda_strdup(cand);
                 rc = *out_final_name ? M2_OK : M2_ERR_IO;
                 goto done;
             }
@@ -2558,7 +2508,7 @@ static int stage_asset_common(
         return M2_ERR_IO;
     }
 
-    char *canonical_project = realpath(proj_path, NULL);
+    char *canonical_project = zonda_realpath_utf8(proj_path);
     if (!canonical_project) {
         if (out_errno) *out_errno = errno;
         set_err((char *)err_buf, err_cap, proj_path);
@@ -2568,8 +2518,8 @@ static int stage_asset_common(
         free(sha256);
         return M2_ERR_IO;
     }
-    struct stat pst;
-    if (stat(canonical_project, &pst) != 0 || !S_ISDIR(pst.st_mode)) {
+    zonda_file_id pst;
+    if (zonda_stat_utf8(canonical_project, &pst) != 0 || !pst.is_dir) {
         set_err((char *)err_buf, err_cap, canonical_project);
         free(canonical_project);
         free(proj_path);
@@ -2616,26 +2566,33 @@ static int stage_asset_common(
             set_err((char *)err_buf, err_cap, "out of memory");
             rc = M2_ERR_IO;
         } else {
-            int src_fd = -1;
-            struct stat sst;
+            zonda_fd_t src_fd = ZONDA_INVALID_FD;
+            zonda_file_id sst;
             rc = open_regular_ro(src_path, &src_fd, &sst, (char *)err_buf, err_cap, out_errno);
             if (rc == M2_OK) {
-                int dst_fd = step_create(tmp_path);
-                if (dst_fd < 0) {
-                    if (out_errno) *out_errno = errno;
-                    set_err((char *)err_buf, err_cap, tmp_path);
-                    close(src_fd);
-                    rc = M2_ERR_IO;
-                } else if (try_reflink) {
-                    if (step_reflink(dst_fd, src_fd) == 0) {
-                        if (step_fsync(dst_fd) != 0) {
+#if ZONDA_REFLINK_CREATES_DST
+                if (try_reflink) {
+                    if (step_reflink(ZONDA_INVALID_FD, src_fd, tmp_path) == 0) {
+                        zonda_fd_t cloned_fd = zonda_open_ro_nofollow(tmp_path, NULL);
+                        if (!zonda_fd_valid(cloned_fd)) {
                             if (out_errno) *out_errno = errno;
                             set_err((char *)err_buf, err_cap, tmp_path);
                             rc = M2_ERR_IO;
+                        } else {
+                            if (step_fsync(cloned_fd) != 0) {
+                                if (out_errno) *out_errno = errno;
+                                set_err((char *)err_buf, err_cap, tmp_path);
+                                rc = M2_ERR_IO;
+                            }
+                            if (step_close(cloned_fd) != 0 && rc == M2_OK) {
+                                if (out_errno) *out_errno = errno;
+                                set_err((char *)err_buf, err_cap, tmp_path);
+                                rc = M2_ERR_IO;
+                            }
                         }
                     } else {
                         int e = errno;
-                        if (e == EOPNOTSUPP || e == EXDEV || e == EINVAL || e == ENOSYS
+                        if (e == EOPNOTSUPP || e == ENOTSUP || e == EXDEV || e == EINVAL || e == ENOSYS
                             || e == ENOTTY || e == EBADF || e == EPERM || e == EACCES || e == EROFS)
                         {
                             rc = M2_REFLINK_UNSUPPORTED;
@@ -2645,46 +2602,79 @@ static int stage_asset_common(
                             rc = M2_ERR_IO;
                         }
                     }
-                    close(src_fd);
-                    if (step_close(dst_fd) != 0 && rc == M2_OK) {
-                        if (out_errno) *out_errno = errno;
-                        set_err((char *)err_buf, err_cap, tmp_path);
-                        rc = M2_ERR_IO;
-                    }
+                    zonda_close_fd(src_fd);
                     if (rc != M2_OK) {
                         step_unlink(tmp_path);
                     }
-                } else {
-                    uint8_t buf[65536];
-                    for (;;) {
-                        ssize_t n = step_read(src_fd, buf, sizeof(buf));
-                        if (n < 0) {
-                            if (errno == EINTR) continue;
-                            if (out_errno) *out_errno = errno;
-                            set_err((char *)err_buf, err_cap, src_path);
-                            rc = M2_ERR_IO;
-                            break;
+                } else
+#endif
+                {
+                    zonda_fd_t dst_fd = step_create(tmp_path);
+                    if (!zonda_fd_valid(dst_fd)) {
+                        if (out_errno) *out_errno = errno;
+                        set_err((char *)err_buf, err_cap, tmp_path);
+                        zonda_close_fd(src_fd);
+                        rc = M2_ERR_IO;
+                    } else if (try_reflink) {
+                        if (step_reflink(dst_fd, src_fd, tmp_path) == 0) {
+                            if (step_fsync(dst_fd) != 0) {
+                                if (out_errno) *out_errno = errno;
+                                set_err((char *)err_buf, err_cap, tmp_path);
+                                rc = M2_ERR_IO;
+                            }
+                        } else {
+                            int e = errno;
+                            if (e == EOPNOTSUPP || e == ENOTSUP || e == EXDEV || e == EINVAL || e == ENOSYS
+                                || e == ENOTTY || e == EBADF || e == EPERM || e == EACCES || e == EROFS)
+                            {
+                                rc = M2_REFLINK_UNSUPPORTED;
+                            } else {
+                                if (out_errno) *out_errno = e;
+                                set_err((char *)err_buf, err_cap, tmp_path);
+                                rc = M2_ERR_IO;
+                            }
                         }
-                        if (n == 0) break;
-                        if (write_all_fd(dst_fd, buf, (size_t)n, out_errno) != 0) {
+                        zonda_close_fd(src_fd);
+                        if (step_close(dst_fd) != 0 && rc == M2_OK) {
+                            if (out_errno) *out_errno = errno;
                             set_err((char *)err_buf, err_cap, tmp_path);
                             rc = M2_ERR_IO;
-                            break;
                         }
-                    }
-                    close(src_fd);
-                    if (rc == M2_OK && step_fsync(dst_fd) != 0) {
-                        if (out_errno) *out_errno = errno;
-                        set_err((char *)err_buf, err_cap, tmp_path);
-                        rc = M2_ERR_IO;
-                    }
-                    if (step_close(dst_fd) != 0 && rc == M2_OK) {
-                        if (out_errno) *out_errno = errno;
-                        set_err((char *)err_buf, err_cap, tmp_path);
-                        rc = M2_ERR_IO;
-                    }
-                    if (rc != M2_OK) {
-                        step_unlink(tmp_path);
+                        if (rc != M2_OK) {
+                            step_unlink(tmp_path);
+                        }
+                    } else {
+                        uint8_t buf[65536];
+                        for (;;) {
+                            int64_t n = step_read(src_fd, buf, sizeof(buf));
+                            if (n < 0) {
+                                if (errno == EINTR) continue;
+                                if (out_errno) *out_errno = errno;
+                                set_err((char *)err_buf, err_cap, src_path);
+                                rc = M2_ERR_IO;
+                                break;
+                            }
+                            if (n == 0) break;
+                            if (write_all_fd(dst_fd, buf, (size_t)n, out_errno) != 0) {
+                                set_err((char *)err_buf, err_cap, tmp_path);
+                                rc = M2_ERR_IO;
+                                break;
+                            }
+                        }
+                        zonda_close_fd(src_fd);
+                        if (rc == M2_OK && step_fsync(dst_fd) != 0) {
+                            if (out_errno) *out_errno = errno;
+                            set_err((char *)err_buf, err_cap, tmp_path);
+                            rc = M2_ERR_IO;
+                        }
+                        if (step_close(dst_fd) != 0 && rc == M2_OK) {
+                            if (out_errno) *out_errno = errno;
+                            set_err((char *)err_buf, err_cap, tmp_path);
+                            rc = M2_ERR_IO;
+                        }
+                        if (rc != M2_OK) {
+                            step_unlink(tmp_path);
+                        }
                     }
                 }
             }

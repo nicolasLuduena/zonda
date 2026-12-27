@@ -185,16 +185,23 @@ struct Worker {
     trace_secrets: Vec<str> = []
 }
 
+priv fn is_aborted(abort: Option<std.sync.Shared<std.sync.Atomic<u8>>>) -> bool {
+    if abort is .Some(flag) { zonda_ui.dev.is_active(flag) } else { false }
+}
+
 /// Runs until `orders` is closed, syncing daemon trace logging live against `dev_active` when supplied.
+/// When `abort` is set, in-flight daemon HTTP requests and shutdown waits stop promptly.
 fn work(
     orders: std.sync.Channel<Request>,
     news: std.sync.Channel<News>,
     paths: zonda.client.DaemonPaths,
     launch: LaunchConfig,
     move dev_active: Option<std.sync.Shared<std.sync.Atomic<u8>>> = .None,
+    move abort: Option<std.sync.Shared<std.sync.Atomic<u8>>> = .None,
 ) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     defer {
         if move dev_active is .Some(flag) { std.sync.Shared.release_atomic<u8>(move flag) }
+        if move abort is .Some(flag) { std.sync.Shared.release_atomic<u8>(move flag) }
     }
     let trace_path: str = if launch.trace_path is .Some(p) { p.clone() } else { "" }
     let trace_on = if dev_active is .Some(flag) { zonda_ui.dev.is_active(flag) } else { launch.dev_mode }
@@ -207,14 +214,21 @@ fn work(
     }
     let ws: Option<zonda.client.WsStream> = .None
     try {
-        w.connect()?
-        let first = launch.project ?? (if w.recent.is_empty() { "" } else { w.recent[0].path.clone() })
-        // As in Rust the window says nothing when this project can't be opened.
-        if first != "" { try { w.open("/v1/projects/open", open_body(first, w.paths))? } catch { err => log("$first can't be opened", err) } }
-        swap_stream(mut ws, w.stream())
-        tell(news, w.connected(ws is .Some(_)))
+        w.connect(|| !is_aborted(abort))?
+        if !is_aborted(abort) {
+            let first = launch.project ?? (if w.recent.is_empty() { "" } else { w.recent[0].path.clone() })
+            // As in Rust the window says nothing when this project can't be opened.
+            if first != "" { try { w.open("/v1/projects/open", open_body(first, w.paths), || !is_aborted(abort))? } catch { err => log("$first can't be opened", err) } }
+            if !is_aborted(abort) {
+                swap_stream(mut ws, w.stream())
+                tell(news, w.connected(ws is .Some(_)))
+            }
+        }
     } catch {
-        err => { log("no connection to the daemon", err); w.client = .None; tell(news, News.Disconnected { reason: err.message() }) }
+        err => {
+            if !is_aborted(abort) { log("no connection to the daemon", err); tell(news, News.Disconnected { reason: err.message() }) }
+            w.client = .None
+        }
     }
     let wanted = std.sync.Mutex.new<Vec<SideCall>>([])
     defer { let _ = std.sync.Mutex.into_inner(move wanted) }
@@ -228,11 +242,12 @@ fn work(
         let retry_at = std.sys.Clock.now() + IDLE_NS
         let back = Comeback.new(std.sys.Clock.now())
         loop {
+            if is_aborted(abort) { break }
             if dev_active is .Some(flag) { w.trace_enabled = zonda_ui.dev.is_active(flag) }
             while replies.try_recv() is .Ok(reply) {
                 let is_awaited = is_wanted(wanted, reply.id)
                 hang_up(wanted, reply.id)
-                w.end_call(mut running, move reply, is_awaited, mut ws, news)
+                w.end_call(mut running, move reply, is_awaited, mut ws, news, || !is_aborted(abort))
             }
             let next: Option<Request> = .None
             for i in 0..held.len() {
@@ -252,11 +267,12 @@ fn work(
                     if move got is .Ok(request) { next = .Some(move request) }
                 }
             }
+            if is_aborted(abort) { break }
             if move next is .Some(request) {
                 if request.order is .Cancel { id } { if !drop_held(mut held, id) { hang_up(wanted, id) }; continue }
                 let beside = turn_of(request.order)
                 if beside is .Some(turn) && !has_turn(running, turn) { held.push(move request); continue }
-                if !w.admits(request, mut ws, news) { continue }
+                if !w.admits(request, mut ws, news, || !is_aborted(abort)) { continue }
                 if beside is .Some(turn) && w.client is .Some(client) {
                     let id = request.id
                     let route = order_route(request.order)
@@ -269,27 +285,31 @@ fn work(
                     })
                     continue
                 }
-                w.serve(move request, mut ws, news)
+                w.serve(move request, mut ws, news, || !is_aborted(abort))
             }
-            else if ws is .Some(_) { w.listen(mut ws, news) }
+            else if ws is .Some(_) { w.listen(mut ws, news, || !is_aborted(abort)) }
             else if w.client is .Some(_) && std.sys.Clock.now() >= retry_at {
                 w.listen_again(mut ws, news, "no event stream")
                 retry_at = std.sys.Clock.now() + IDLE_NS
             }
-            else if w.client is .None && back.is_due(std.sys.Clock.now()) && w.may_come_back() { w.connect_again(mut ws, news) }
+            else if w.client is .None && back.is_due(std.sys.Clock.now()) && w.may_come_back() { w.connect_again(mut ws, news, || !is_aborted(abort)) }
         }
         // Nobody waits for a check, an install or a sign-in any more. What was sent to a chat still
-        // arrives, but a hanging agent does not keep the program.
-        for t in running { if t.turn is .Agent | .Look { hang_up(wanted, t.id) } }
-        let until = std.sys.Clock.now() + LAST_CALLS_NS
-        while (wanted.with { mut calls => !calls.is_empty() }) {
-            let now = std.sys.Clock.now()
-            if now >= until { break }
-            let got = replies.recv_timeout(until - now)
-            let .Ok(reply) = move got else { break }
-            hang_up(wanted, reply.id)
+        // arrives, unless this run was aborted (e.g. headless wait timeout).
+        if is_aborted(abort) {
+            wanted.with { mut calls => calls.clear() }
+        } else {
+            for t in running { if t.turn is .Agent | .Look { hang_up(wanted, t.id) } }
+            let until = std.sys.Clock.now().saturating_add(LAST_CALLS_NS)
+            while (wanted.with { mut calls => !calls.is_empty() }) {
+                let now = std.sys.Clock.now()
+                if now >= until { break }
+                let got = replies.recv_timeout(until - now)
+                let .Ok(reply) = move got else { break }
+                hang_up(wanted, reply.id)
+            }
+            wanted.with { mut calls => calls.clear() }
         }
-        wanted.with { mut calls => calls.clear() }
         for one in move running { let SideTask { task, .. } = move one; std.tasks.Task.cancel(move task) }
     }
     if move ws is .Some(old) { old.close() }
@@ -308,14 +328,18 @@ fn client_at(url: str, token: str) -> zonda.client.DaemonClient fails { zonda.cl
 }
 
 /// Finds or starts the daemon, and reads the list of projects.
-priv fn Worker.connect(mut w: Worker) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { zonda.client.ClientError } {
+priv fn Worker.connect(mut w: Worker, keep_going: || -> bool) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { zonda.client.ClientError } {
     if w.url is .Some(url) {
         let one = client_at(url, zonda.client.DiscoveryInfo.read_from_dir(w.paths.runtime_dir)?.token)?
-        let _ = one.health()?
+        let raw = one.call_while(.Get, "/v1/health", .None, keep_going)?
+        let _ = try { std.json.decode<zonda.client.HealthResponse>(raw)? } catch {
+            std.json.Bad { .. } => fail zonda.client.ClientError.MalformedJson { detail: "invalid /v1/health response" }
+        }
         w.client = .Some(one)
     } else {
         w.client = .Some(zonda.client.DaemonClient.connect_or_spawn(w.paths)?)
     }
+    if !keep_going() { return }
     w.refresh_trace_secrets()
     w.list_again()
 }
@@ -407,9 +431,10 @@ priv fn open_body(path: str, paths: zonda.client.DaemonPaths) -> str {
 }
 
 /// Asks for a project through `route` and makes it the open one.
-priv fn Worker.open(mut w: Worker, route: str, body: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { zonda.client.ClientError } {
+priv fn Worker.open(mut w: Worker, route: str, body: str, keep_going: || -> bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { zonda.client.ClientError } {
     let client = w.the_client()?
-    let text = client.call(route, .Some(body.clone()))?
+    let text = client.call_while(.Post, route, .Some(body.clone()), keep_going)?
+    if !keep_going() { return }
     let (dir, revision, project) = try { opened(text)? } catch { std.json.Bad { .. } => fail unreadable("project"), std.Malformed { .. } => fail unreadable("project") }
     let whole = try zonda.client.ReadOnlyMirror.baseline(client, dir)
     w.mirror = .Some(match move whole { .Ok(m) => m, .Err(_) => zonda.client.ReadOnlyMirror.from_parts(dir, revision, project) })
@@ -449,7 +474,7 @@ priv fn Worker.refresh(mut w: Worker) needs { std.sys.Net, std.sys.Poll, std.sys
 }
 
 /// Says how a call beside the worker ended, unless it was cancelled: then nobody waits to hear it.
-priv fn Worker.end_call(mut w: Worker, mut running: Vec<SideTask>, move reply: SideReply, is_awaited: bool, mut ws: Option<zonda.client.WsStream>, news: std.sync.Channel<News>)
+priv fn Worker.end_call(mut w: Worker, mut running: Vec<SideTask>, move reply: SideReply, is_awaited: bool, mut ws: Option<zonda.client.WsStream>, news: std.sync.Channel<News>, keep_going: || -> bool)
     needs { std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let SideReply { id, result } = move reply
     for i in 0..running.len() {
@@ -466,7 +491,7 @@ priv fn Worker.end_call(mut w: Worker, mut running: Vec<SideTask>, move reply: S
                 return
             }
         }
-        w.finish(id, method, route, "", started, move result, mut ws, news)
+        w.finish(id, method, route, "", started, move result, mut ws, news, keep_going)
         return
     }
 }
@@ -478,10 +503,11 @@ priv fn Worker.has_open(w: Worker, project_dir: str) -> bool { w.mirror is .Some
 priv fn Worker.may_come_back(w: Worker) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(std.path.join(w.paths.runtime_dir, "daemon.json")) ?? false }
 
 /// Finds or starts the daemon after it went away. Says nothing when that fails.
-priv fn Worker.connect_again(mut w: Worker, mut ws: Option<zonda.client.WsStream>, news: std.sync.Channel<News>)
+priv fn Worker.connect_again(mut w: Worker, mut ws: Option<zonda.client.WsStream>, news: std.sync.Channel<News>, keep_going: || -> bool)
     needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
-    let again = try w.connect()
+    let again = try w.connect(keep_going)
     let .Ok(_) = again else { return }
+    if !keep_going() { return }
     // What was open stays open, as fresh as it can be had.
     w.refresh()
     swap_stream(mut ws, w.stream())
@@ -489,10 +515,10 @@ priv fn Worker.connect_again(mut w: Worker, mut ws: Option<zonda.client.WsStream
 }
 
 /// Connects again if need be. Answers `false` when the request is refused, and says so.
-priv fn Worker.admits(mut w: Worker, r: Request, mut ws: Option<zonda.client.WsStream>, news: std.sync.Channel<News>) -> bool
+priv fn Worker.admits(mut w: Worker, r: Request, mut ws: Option<zonda.client.WsStream>, news: std.sync.Channel<News>, keep_going: || -> bool) -> bool
     needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     if w.client is .None {
-        w.connect_again(mut ws, news)
+        w.connect_again(mut ws, news, keep_going)
     }
     if r.project_dir is .Some(dir) && !w.has_open(dir) {
         tell(news, News.Done { id: r.id, outcome: .Refused { project_dir: dir.clone() } })
@@ -502,20 +528,20 @@ priv fn Worker.admits(mut w: Worker, r: Request, mut ws: Option<zonda.client.WsS
 }
 
 /// Does one request and says how it ended, after the news that it caused.
-priv fn Worker.serve(mut w: Worker, move r: Request, mut ws: Option<zonda.client.WsStream>, news: std.sync.Channel<News>)
+priv fn Worker.serve(mut w: Worker, move r: Request, mut ws: Option<zonda.client.WsStream>, news: std.sync.Channel<News>, keep_going: || -> bool)
     needs { std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let method = order_method(r.order)
     let route = order_route(r.order)
     let clean_route = zonda_ui.dev.strip_query(route)
     let key = banner_key(r.order)
     let started = std.sys.Clock.now()
-    let result = try w.carry_out(r, mut ws, news)
+    let result = try w.carry_out(r, mut ws, news, keep_going)
     if result is .Ok(_) && (clean_route == "/v1/secrets/set" || clean_route == "/v1/external-mcp/upsert") { w.refresh_trace_secrets() }
-    w.finish(r.id, method, clean_route, move key, started, move result, mut ws, news)
+    w.finish(r.id, method, clean_route, move key, started, move result, mut ws, news, keep_going)
 }
 
 /// Says how a request ended, once the daemon's end is known when it went wrong.
-priv fn Worker.finish(mut w: Worker, id: u64, method: str, route: str, move key: str, started: u64, move result: Result<str, zonda.client.ClientError>, mut ws: Option<zonda.client.WsStream>, news: std.sync.Channel<News>)
+priv fn Worker.finish(mut w: Worker, id: u64, method: str, route: str, move key: str, started: u64, move result: Result<str, zonda.client.ClientError>, mut ws: Option<zonda.client.WsStream>, news: std.sync.Channel<News>, keep_going: || -> bool)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
     let outcome = match move result {
         .Ok(reply) => {
@@ -523,7 +549,7 @@ priv fn Worker.finish(mut w: Worker, id: u64, method: str, route: str, move key:
             Outcome.Ok(reply)
         }
         .Err(err) => {
-            w.check_alive(mut ws, news, err)
+            if keep_going() { w.check_alive(mut ws, news, err) }
             w.log_daemon(method, route, false, started, err.message())
             Outcome.Err { key, reason: err.message() }
         }
@@ -539,7 +565,7 @@ priv fn order_method(order: Order) -> str {
     }
 }
 
-priv fn order_route(order: Order) -> str {
+fn order_route(order: Order) -> str {
     match order {
         .Call { route, .. } | .Patch { route, .. } => route.clone()
         .Edit { .. } => "/v1/projects/tx"
@@ -577,20 +603,20 @@ priv fn banner_key(order: Order) -> str {
     }
 }
 
-priv fn Worker.carry_out(mut w: Worker, r: Request, mut ws: Option<zonda.client.WsStream>, news: std.sync.Channel<News>) -> str
+priv fn Worker.carry_out(mut w: Worker, r: Request, mut ws: Option<zonda.client.WsStream>, news: std.sync.Channel<News>, keep_going: || -> bool) -> str
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { zonda.client.ClientError } {
     match r.order {
-        .Call { route, body } => w.the_client()?.call(route, body)?
-        .Patch { route, body } => w.the_client()?.call_method(.Patch, route, .Some(body.clone()))?
-        .Edit { transaction } => w.change("/v1/projects/tx", ",\"transaction\":$transaction", false, news, ws is .Some(_))?
-        .Undo => w.change("/v1/projects/undo", "", true, news, ws is .Some(_))?
-        .Redo => w.change("/v1/projects/redo", "", true, news, ws is .Some(_))?
-        .OpenProject { path } => w.switch("/v1/projects/open", open_body(path, w.paths), mut ws, news)?
+        .Call { route, body } => w.the_client()?.call_while(if body is .None { .Get } else { .Post }, route, body, keep_going)?
+        .Patch { route, body } => w.the_client()?.call_while(.Patch, route, .Some(body.clone()), keep_going)?
+        .Edit { transaction } => w.change("/v1/projects/tx", ",\"transaction\":$transaction", false, news, ws is .Some(_), keep_going)?
+        .Undo => w.change("/v1/projects/undo", "", true, news, ws is .Some(_), keep_going)?
+        .Redo => w.change("/v1/projects/redo", "", true, news, ws is .Some(_), keep_going)?
+        .OpenProject { path } => w.switch("/v1/projects/open", open_body(path, w.paths), mut ws, news, keep_going)?
         .NewProject { name, untitled } => {
             let folder = w.projects_folder()
             let called = if name.trim() != "" { "${name.trim()}" } else { w.free_name(untitled, folder) }
             let body = "{\"name\":${json_text(called)},\"config_dir\":${json_text(w.paths.config_dir)},\"projects_dir\":${json_text(folder)}}"
-            w.switch("/v1/projects/new", body, mut ws, news)?
+            w.switch("/v1/projects/new", body, mut ws, news, keep_going)?
         }
         // `work` did it.
         .Cancel { .. } => ""
@@ -624,9 +650,10 @@ priv fn Worker.free_name(mut w: Worker, base: str, folder: str) -> str needs { s
     }
 }
 
-priv fn Worker.switch(mut w: Worker, route: str, body: str, mut ws: Option<zonda.client.WsStream>, news: std.sync.Channel<News>) -> str
+priv fn Worker.switch(mut w: Worker, route: str, body: str, mut ws: Option<zonda.client.WsStream>, news: std.sync.Channel<News>, keep_going: || -> bool) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { zonda.client.ClientError } {
-    w.open(route, body)?
+    w.open(route, body, keep_going)?
+    if !keep_going() { return "" }
     swap_stream(mut ws, w.stream())
     tell(news, News.Opened(w.picture(ws is .Some(_))))
     if w.mirror is .Some(m) { m.project_dir.clone() } else { "" }
@@ -634,20 +661,20 @@ priv fn Worker.switch(mut w: Worker, route: str, body: str, mut ws: Option<zonda
 
 /// Changes the open project and brings the mirror up to date. The event about this change, which
 /// comes too, is then skipped.
-priv fn Worker.change(mut w: Worker, route: str, more: str, history: bool, news: std.sync.Channel<News>, ws_live: bool) -> str
+priv fn Worker.change(mut w: Worker, route: str, more: str, history: bool, news: std.sync.Channel<News>, ws_live: bool, keep_going: || -> bool) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { zonda.client.ClientError } {
     let client = w.the_client()?
     let .Some(m) = std.mem.replace(mut w.mirror, .None) else { fail zonda.client.ClientError.Transport { reason: "no active project" } }
-    let changed = try change_mirror(mut m, client, route, more)
+    let changed = try change_mirror(mut m, client, route, more, keep_going)
     w.mirror = .Some(move m)
     let reply = match move changed { .Ok(text) => text, .Err(e) => fail e }
     tell(news, News.Synced { ours: true, history, picture: w.picture(ws_live) })
     reply
 }
 
-priv fn change_mirror(mut m: zonda.client.ReadOnlyMirror, client: zonda.client.DaemonClient, route: str, more: str) -> str
+priv fn change_mirror(mut m: zonda.client.ReadOnlyMirror, client: zonda.client.DaemonClient, route: str, more: str, keep_going: || -> bool) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { zonda.client.ClientError } {
-    let reply = client.call(route, .Some("{\"project_dir\":${json_text(m.project_dir)}$more}"))?
+    let reply = client.call_while(.Post, route, .Some("{\"project_dir\":${json_text(m.project_dir)}$more}"), keep_going)?
     let _ = m.reconcile_tx_response(client, reply)?
     reply
 }
@@ -666,7 +693,7 @@ priv fn Worker.lose(mut w: Worker, mut ws: Option<zonda.client.WsStream>, news: 
 }
 
 /// Takes in one event of the daemon, if one comes soon.
-priv fn Worker.listen(mut w: Worker, mut ws: Option<zonda.client.WsStream>, news: std.sync.Channel<News>)
+priv fn Worker.listen(mut w: Worker, mut ws: Option<zonda.client.WsStream>, news: std.sync.Channel<News>, keep_going: || -> bool)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs } {
     let heard = try { next_event(mut ws)? } catch {
         zonda.client.ClientError.Timeout { .. } => return
@@ -676,7 +703,7 @@ priv fn Worker.listen(mut w: Worker, mut ws: Option<zonda.client.WsStream>, news
     w.log_ws_event(event)
     try {
         match event {
-            .SwitchProjectRequested { project_dir } => { let _ = w.switch("/v1/projects/open", open_body(project_dir, w.paths), mut ws, news)?; return }
+            .SwitchProjectRequested { project_dir } => { let _ = w.switch("/v1/projects/open", open_body(project_dir, w.paths), mut ws, news, keep_going)?; return }
             .ProjectsListUpdated => {
                 w.list()?
                 tell(news, News.RecentChanged(w.recent.clone()))

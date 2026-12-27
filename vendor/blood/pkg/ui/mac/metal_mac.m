@@ -461,6 +461,9 @@ struct UiMetal {
     // externals[slot - 1], retained the same way; ext_premul says its texels are premultiplied.
     id<MTLTexture>             externals[UI_MAX_EXTERNAL];
     bool                       ext_premul[UI_MAX_EXTERNAL];
+    // Reusable CPU staging buffer for BT.709 YUV420 -> BGRA8 conversion.
+    uint8_t                   *yuv_scratch;
+    size_t                     yuv_scratch_cap;
     uint32_t                   ring_ix;
     uint32_t                   encode_ri;
     bool                       encode_pending;
@@ -1144,6 +1147,17 @@ bool ui_metal_register_face(UiMetal *m, uint32_t face, const uint8_t *spec, uint
             CFRelease(name);
         }
     }
+    replace_face(m, (uint8_t)face, desc);
+    return desc != NULL;
+}
+
+bool ui_metal_register_face_bytes(UiMetal *m, uint32_t face, const uint8_t *bytes, uint64_t len, uint32_t weight) {
+    (void)weight;
+    if (!m || face < FACE_USER || face >= FACE_SLOTS || !bytes || len == 0uLL || len > (64uLL << 20)) return false;
+    CFDataRef data = CFDataCreate(NULL, bytes, (CFIndex)len);
+    if (!data) return false;
+    CTFontDescriptorRef desc = CTFontManagerCreateFontDescriptorFromData(data);
+    CFRelease(data);
     replace_face(m, (uint8_t)face, desc);
     return desc != NULL;
 }
@@ -2010,6 +2024,154 @@ bool ui_metal_upload_external(UiMetal *m, uint32_t slot, const uint8_t *px, uint
     invalidate_last_frame_for_image(m, UI_IMAGE_EXTERNAL | slot);
     m->externals[slot - 1] = tex;
     m->ext_premul[slot - 1] = false;
+    return true;
+}
+
+static inline uint8_t ui_mac_clamp_u8(int32_t v) {
+    if (v <= 0) return 0u;
+    if (v >= 255) return 255u;
+    return (uint8_t)v;
+}
+
+// Fast fixed-point BT.709 limited-range planar YUV 4:2:0 -> BGRA8 conversion (matching shaders.wgsl.inc).
+static void ui_mac_yuv420_bt709_to_bgra8(
+    const uint8_t *const planes[3], const uint32_t strides[3],
+    uint32_t w, uint32_t h, uint8_t *dst, uint32_t dst_stride
+) {
+    const uint8_t *py = planes[0];
+    const uint8_t *pu = planes[1];
+    const uint8_t *pv = planes[2];
+    const uint32_t sy = strides[0];
+    const uint32_t su = strides[1];
+    const uint32_t sv = strides[2];
+
+    for (uint32_t y = 0u; y < h; y += 2u) {
+        const uint32_t cy = y >> 1;
+        const uint8_t *y0 = py + (size_t)y * sy;
+        const uint8_t *y1 = (y + 1u < h) ? (py + (size_t)(y + 1u) * sy) : NULL;
+        const uint8_t *u_row = pu + (size_t)cy * su;
+        const uint8_t *v_row = pv + (size_t)cy * sv;
+        uint8_t *d0 = dst + (size_t)y * dst_stride;
+        uint8_t *d1 = y1 ? (dst + (size_t)(y + 1u) * dst_stride) : NULL;
+
+        uint32_t x = 0u;
+        for (; x + 1u < w; x += 2u) {
+            const uint32_t cx = x >> 1;
+            int32_t cb = (int32_t)u_row[cx] - 128;
+            int32_t cr = (int32_t)v_row[cx] - 128;
+            int32_t rv = 29372 * cr + 8192;
+            int32_t gv = -3494 * cb - 8732 * cr + 8192;
+            int32_t bv = 34610 * cb + 8192;
+
+            int32_t yy00 = 19078 * ((int32_t)y0[x] - 16);
+            d0[x * 4u + 0u] = ui_mac_clamp_u8((yy00 + bv) >> 14);
+            d0[x * 4u + 1u] = ui_mac_clamp_u8((yy00 + gv) >> 14);
+            d0[x * 4u + 2u] = ui_mac_clamp_u8((yy00 + rv) >> 14);
+            d0[x * 4u + 3u] = 255u;
+
+            int32_t yy01 = 19078 * ((int32_t)y0[x + 1u] - 16);
+            d0[(x + 1u) * 4u + 0u] = ui_mac_clamp_u8((yy01 + bv) >> 14);
+            d0[(x + 1u) * 4u + 1u] = ui_mac_clamp_u8((yy01 + gv) >> 14);
+            d0[(x + 1u) * 4u + 2u] = ui_mac_clamp_u8((yy01 + rv) >> 14);
+            d0[(x + 1u) * 4u + 3u] = 255u;
+
+            if (y1) {
+                int32_t yy10 = 19078 * ((int32_t)y1[x] - 16);
+                d1[x * 4u + 0u] = ui_mac_clamp_u8((yy10 + bv) >> 14);
+                d1[x * 4u + 1u] = ui_mac_clamp_u8((yy10 + gv) >> 14);
+                d1[x * 4u + 2u] = ui_mac_clamp_u8((yy10 + rv) >> 14);
+                d1[x * 4u + 3u] = 255u;
+
+                int32_t yy11 = 19078 * ((int32_t)y1[x + 1u] - 16);
+                d1[(x + 1u) * 4u + 0u] = ui_mac_clamp_u8((yy11 + bv) >> 14);
+                d1[(x + 1u) * 4u + 1u] = ui_mac_clamp_u8((yy11 + gv) >> 14);
+                d1[(x + 1u) * 4u + 2u] = ui_mac_clamp_u8((yy11 + rv) >> 14);
+                d1[(x + 1u) * 4u + 3u] = 255u;
+            }
+        }
+        if (x < w) {
+            const uint32_t cx = x >> 1;
+            int32_t cb = (int32_t)u_row[cx] - 128;
+            int32_t cr = (int32_t)v_row[cx] - 128;
+            int32_t rv = 29372 * cr + 8192;
+            int32_t gv = -3494 * cb - 8732 * cr + 8192;
+            int32_t bv = 34610 * cb + 8192;
+
+            int32_t yy00 = 19078 * ((int32_t)y0[x] - 16);
+            d0[x * 4u + 0u] = ui_mac_clamp_u8((yy00 + bv) >> 14);
+            d0[x * 4u + 1u] = ui_mac_clamp_u8((yy00 + gv) >> 14);
+            d0[x * 4u + 2u] = ui_mac_clamp_u8((yy00 + rv) >> 14);
+            d0[x * 4u + 3u] = 255u;
+
+            if (y1) {
+                int32_t yy10 = 19078 * ((int32_t)y1[x] - 16);
+                d1[x * 4u + 0u] = ui_mac_clamp_u8((yy10 + bv) >> 14);
+                d1[x * 4u + 1u] = ui_mac_clamp_u8((yy10 + gv) >> 14);
+                d1[x * 4u + 2u] = ui_mac_clamp_u8((yy10 + rv) >> 14);
+                d1[x * 4u + 3u] = 255u;
+            }
+        }
+    }
+}
+
+static id<MTLTexture> ui_metal_reuse_external_bgra8(UiMetal *m, uint32_t slot, uint32_t w, uint32_t h) {
+    MTLStorageMode mode = cpu_tex_storage_mode(m->device);
+    id<MTLTexture> tex = m->externals[slot - 1u];
+    if (tex != nil &&
+        tex.width == (NSUInteger)w &&
+        tex.height == (NSUInteger)h &&
+        tex.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB &&
+        tex.storageMode == mode &&
+        objc_getAssociatedObject(tex, &kExternalOwnerKey) == nil) {
+        return tex;
+    }
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB width:w height:h mipmapped:NO];
+    td.usage = MTLTextureUsageShaderRead;
+    td.storageMode = mode;
+    return [m->device newTextureWithDescriptor:td];
+}
+
+bool ui_metal_upload_external_premul(UiMetal *m, uint32_t slot, const uint8_t *px, uint64_t len, uint32_t w, uint32_t h, uint64_t row_bytes) {
+    if (!m || !m->device || slot == 0u || slot > UI_MAX_EXTERNAL || !px || w == 0u || h == 0u || w > 16384u || h > 16384u) return false;
+    uint64_t min_row = (uint64_t)w * 4u;
+    uint64_t total_stride = 0u, prev_rows = 0u, need = 0u;
+    if (row_bytes < min_row || row_bytes > (1uLL << 28) || (row_bytes & 3uLL) != 0uLL ||
+        __builtin_mul_overflow((uint64_t)h, row_bytes, &total_stride) ||
+        __builtin_mul_overflow((uint64_t)(h - 1u), row_bytes, &prev_rows) ||
+        __builtin_add_overflow(prev_rows, min_row, &need) ||
+        need > len) {
+        return false;
+    }
+    id<MTLTexture> tex = ui_metal_reuse_external_bgra8(m, slot, w, h);
+    if (!tex) return false;
+    [tex replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:px bytesPerRow:(NSUInteger)row_bytes];
+    invalidate_last_frame_for_image(m, UI_IMAGE_EXTERNAL | slot);
+    m->externals[slot - 1u] = tex;
+    m->ext_premul[slot - 1u] = true;
+    return true;
+}
+
+bool ui_metal_upload_external_yuv420(UiMetal *m, uint32_t slot, const uint8_t *const planes[3], const uint32_t strides[3], uint32_t w, uint32_t h) {
+    if (!m || !m->device || slot == 0u || slot > UI_MAX_EXTERNAL || w == 0u || h == 0u || w > 16384u || h > 16384u) return false;
+    uint32_t cw = (w + 1u) / 2u;
+    if (!planes || !strides || !planes[0] || !planes[1] || !planes[2] ||
+        strides[0] < w || strides[1] < cw || strides[2] < cw) return false;
+    uint64_t row_bytes = (uint64_t)w * 4u;
+    uint64_t total = 0u;
+    if (__builtin_mul_overflow(row_bytes, (uint64_t)h, &total) || total > (uint64_t)SIZE_MAX) return false;
+    if (m->yuv_scratch_cap < (size_t)total) {
+        uint8_t *next = (uint8_t *)realloc(m->yuv_scratch, (size_t)total);
+        if (!next) return false;
+        m->yuv_scratch = next;
+        m->yuv_scratch_cap = (size_t)total;
+    }
+    ui_mac_yuv420_bt709_to_bgra8(planes, strides, w, h, m->yuv_scratch, (uint32_t)row_bytes);
+    id<MTLTexture> tex = ui_metal_reuse_external_bgra8(m, slot, w, h);
+    if (!tex) return false;
+    [tex replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:m->yuv_scratch bytesPerRow:(NSUInteger)row_bytes];
+    invalidate_last_frame_for_image(m, UI_IMAGE_EXTERNAL | slot);
+    m->externals[slot - 1u] = tex;
+    m->ext_premul[slot - 1u] = true;
     return true;
 }
 
@@ -7053,6 +7215,9 @@ void ui_metal_destroy(UiMetal *m) {
     m->blur_tex_a = nil;
     m->blur_tex_b = nil;
     for (uint32_t i = 0; i < UI_MAX_EXTERNAL; i++) m->externals[i] = nil;
+    free(m->yuv_scratch);
+    m->yuv_scratch = NULL;
+    m->yuv_scratch_cap = 0u;
     m->overlay_layer = nil;
     m->overlay_dirty = false;
     m->overlay_allocated = false;

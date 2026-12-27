@@ -730,23 +730,6 @@ test "strict_json_decoders_and_stale_project_guards_reject_unknown_and_foreign_f
 // 5. Live `zondad` + `zonda-mock-media-tool` end-to-end roundtrip tests
 // =========================================================================
 
-priv fn find_bin(env_name: str, bin_name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    if env_name != "" && std.sys.Env.var(env_name) is .Some(bin) && bin != "" {
-        if std.sys.Fs.exists(bin) ?? false { return .Some(bin.clone()) }
-    }
-    let rels: Vec<str> = [
-        "out/$bin_name"
-        "../out/$bin_name"
-    ]
-    for near in rels {
-        if std.sys.Fs.exists(near) ?? false {
-            let full = try std.sys.Fs.resolve(near)
-            if full is .Ok(path) { return .Some(path.clone()) }
-        }
-    }
-    .None
-}
-
 priv fn find_fixture_quad_png() -> Option<str> needs { std.sys.Fs } {
     for rel in ["tests/fixtures/a2_sample_quad.png", "../tests/fixtures/a2_sample_quad.png"] {
         if std.sys.Fs.exists(rel) ?? false {
@@ -768,18 +751,10 @@ test "live_daemon_roundtrip_image_gen_video_gen_and_audio_synth" {
         assert (try video_gen_start_body("../escape", VideoGenRequest { prompt: "x" }, .None)) is .Err(_)
         assert (try audio_synth_body("../escape", AudioSynthRequest { text: .Some("x"), language: "en" }, .None)) is .Err(_)
 
-        let .Some(zondad) = find_bin("ZONDA_DAEMON_BIN", "zondad") else {
-            std.sys.Stdio.eprintln("skipped live generate daemon test, no zondad: set ZONDA_DAEMON_BIN")
-            return
-        }
-        let .Some(mock_bin) = find_bin("ZONDA_MOCK_MEDIA_TOOL_BIN", "zonda-mock-media-tool") else {
-            std.sys.Stdio.eprintln("skipped live generate daemon test, no zonda-mock-media-tool")
-            return
-        }
-        let .Some(quad_png) = find_fixture_quad_png() else {
-            std.sys.Stdio.eprintln("skipped live generate daemon test, no fixture a2_sample_quad.png")
-            return
-        }
+        let zondad = zonda_ui.require_live_daemon_bin()?
+        let mock_bin = zonda_ui.require_mock_media_tool_bin()?
+        let .Some(quad_png) = find_fixture_quad_png() else { assert false; return }
+        let quad_sha = zonda.doc.sha256_file(quad_png)?
 
         let root = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "zonda-u22-generate-${std.sys.Clock.now()}")
         let runtime_dir = std.path.join(root, "rt")
@@ -803,6 +778,7 @@ test "live_daemon_roundtrip_image_gen_video_gen_and_audio_synth" {
         std.sys.write_text(std.path.join(proj_dir, "plugins/mock-img/tool.json"), img_manifest)?
         std.sys.write_text(std.path.join(proj_dir, "plugins/mock-vid/tool.json"), vid_manifest)?
         std.sys.write_text(std.path.join(proj_dir, "plugins/mock-tts/tool.json"), tts_manifest)?
+        let canonical_proj = std.sys.Fs.resolve(proj_dir)?
 
         let paths = zonda.client.DaemonPaths {
             runtime_dir: runtime_dir.clone()
@@ -817,7 +793,7 @@ test "live_daemon_roundtrip_image_gen_video_gen_and_audio_synth" {
         }
 
         // 1. List Media Tools discovers all three plugin kinds.
-        let plugins_raw = client.call(plugins_route(.Some(proj_dir.clone()), .Some(config_dir.clone()))?)?
+        let plugins_raw = client.call(plugins_route(.Some(canonical_proj.clone()), .Some(config_dir.clone()))?)?
         let tools = parse_media_tools_from_plugins_json(plugins_raw)?
         let has_img = for t in tools { if t.id == "mock.ui.image" && t.kind == "image_gen" { break true } } else { false }
         let has_vid = for t in tools { if t.id == "mock.ui.video-fast" && t.kind == "video_gen" { break true } } else { false }
@@ -831,7 +807,7 @@ test "live_daemon_roundtrip_image_gen_video_gen_and_audio_synth" {
             aspect_ratio: .Some("1:1")
             placement: .Some(ImageGenPlacement { deliverable_id: "deliv-hero", page_index: 0u64, layer_name: .Some("Blood Generated Hero") })
         }
-        let img_raw = client.call("/v1/media-jobs/image-gen", .Some(image_gen_start_body(proj_dir, img_req, .Some(config_dir.clone()))?))?
+        let img_raw = client.call("/v1/media-jobs/image-gen", .Some(image_gen_start_body(canonical_proj, img_req, .Some(config_dir.clone()))?))?
         let (_, img_job) = decode_media_job_envelope(img_raw)?
         assert img_job.tool_id == "mock.ui.image" && img_job.tool_kind == "image_gen"
 
@@ -843,9 +819,56 @@ test "live_daemon_roundtrip_image_gen_video_gen_and_audio_synth" {
             duration_secs: .Some(2i32)
             seed: .Some(7u64)
         }
-        let vid_raw = client.call("/v1/media-jobs/video-gen", .Some(video_gen_start_body(proj_dir, vid_req, .Some(config_dir.clone()))?))?
+        let vid_raw = client.call("/v1/media-jobs/video-gen", .Some(video_gen_start_body(canonical_proj, vid_req, .Some(config_dir.clone()))?))?
         let (_, vid_job) = decode_media_job_envelope(vid_raw)?
         assert vid_job.tool_id == "mock.ui.video-fast" && vid_job.tool_kind == "video_gen"
+
+        // Wait for both asynchronous media jobs to finish and verify their committed artifacts.
+        let list_body = zonda_ui.panels.providers.media_jobs_list_body(canonical_proj)?
+        let deadline = std.sys.Clock.now() + 15_000_000_000u64
+        let img_done: Option<(str, str)> = .None
+        let vid_done: Option<(str, str)> = .None
+        while std.sys.Clock.now() < deadline && (img_done is .None || vid_done is .None) {
+            let jobs_raw = client.call("/v1/media-jobs/list", .Some(list_body.clone()))?
+            let (_, jobs) = zonda_ui.panels.providers.decode_media_jobs_list(jobs_raw)?
+            for j in jobs {
+                if j.job_id == img_job.job_id {
+                    match j.state {
+                        .Succeeded { asset_id, relative_path } => img_done = .Some((asset_id.clone(), relative_path.clone())),
+                        .Failed { reason } => { std.sys.Stdio.eprintln("image_gen job failed: $reason"); assert false; return },
+                        _ => {},
+                    }
+                } else if j.job_id == vid_job.job_id {
+                    match j.state {
+                        .Succeeded { asset_id, relative_path } => vid_done = .Some((asset_id.clone(), relative_path.clone())),
+                        .Failed { reason } => { std.sys.Stdio.eprintln("video_gen job failed: $reason"); assert false; return },
+                        _ => {},
+                    }
+                }
+            }
+            if img_done is .None || vid_done is .None { std.sys.Clock.sleep(std.time.millis(25)) }
+        }
+        let .Some((img_asset_id, img_rel_path)) = move img_done else { assert false; return }
+        let .Some((_, vid_rel_path)) = move vid_done else { assert false; return }
+        assert zonda.doc.sha256_file(std.path.join(canonical_proj, img_rel_path))? == quad_sha
+        assert std.sys.Fs.stat(std.path.join(canonical_proj, vid_rel_path))?.len > 0u64
+
+        // Verify the generated hero image layer was placed onto deliv-hero page 0.
+        let after_gen = zonda.doc.load_project_dir(canonical_proj)?
+        let .Some(comp_hero) = after_gen.compositions.get_view("comp-hero") else { assert false; return }
+        let placed = match comp_hero.body {
+            .Static { pages } => {
+                if pages.is_empty() { false } else {
+                    for layer in pages[0].layers {
+                        if layer.name == "Blood Generated Hero" && layer.content == (.Image { media_id: img_asset_id.clone() }) {
+                            break true
+                        }
+                    } else { false }
+                }
+            },
+            _ => false,
+        }
+        assert placed
 
         // 4. Synchronous audio_synth roundtrip and strict AudioSynthResponse decode.
         let vo_req = AudioSynthRequest {
@@ -856,10 +879,11 @@ test "live_daemon_roundtrip_image_gen_video_gen_and_audio_synth" {
             track_id: .Some("track-ui-blood")
             timeline_start_ticks: .Some(0i64)
         }
-        let vo_raw = client.call("/v1/media-tools/audio-synth", .Some(audio_synth_body(proj_dir, vo_req, .Some(config_dir.clone()))?))?
+        let vo_raw = client.call("/v1/media-tools/audio-synth", .Some(audio_synth_body(canonical_proj, vo_req, .Some(config_dir.clone()))?))?
         let vo_resp = decode_audio_synth_response(vo_raw)?
         assert vo_resp.result.duration_ticks == 282_240_000i64
         assert vo_resp.result.track_id == .Some("track-ui-blood")
+        assert std.sys.Fs.stat(std.path.join(canonical_proj, vo_resp.result.relative_path))?.len > 0u64
     }
 }
 
