@@ -188,7 +188,10 @@ test "agent_download zero timeout returns TimedOut immediately without network" 
         )
         let .Err(host_err) = bad_host else { assert false; return }
         match host_err {
-            .Io { kind, .. } => assert kind == "PermissionDenied",
+            .DownloadFailed { url, detail } => {
+                assert url == "https://evil.example/archive.tar.gz"
+                assert detail.contains("not in the allowed agent download host list")
+            },
             _ => assert false,
         }
     }
@@ -285,6 +288,15 @@ def handle(conn, raw_sock, is_tls):
             send_resp(conn, is_tls, 'HTTP/1.1 302 Found', [('Location', target)], b'')
         elif route == '/redir-untrusted':
             send_resp(conn, is_tls, 'HTTP/1.1 302 Found', [('Location', 'https://evil.example/payload.tar.gz')], b'')
+        elif route == '/redir-presigned-fail':
+            target = f"https://localhost:{ports['lh']}/status-500?X-Amz-Signature=SUPER_SECRET_SIG&X-Amz-Security-Token=SECRET_TOK"
+            send_resp(conn, is_tls, 'HTTP/1.1 302 Found', [('Location', target)], b'')
+        elif route == '/redir-untrusted-presigned':
+            target = 'https://evil.example/payload.tar.gz?X-Amz-Signature=SUPER_SECRET_SIG&X-Amz-Security-Token=SECRET_TOK#SECRET_FRAG'
+            send_resp(conn, is_tls, 'HTTP/1.1 302 Found', [('Location', target)], b'')
+        elif route == '/redir-http-presigned':
+            target = f"http://127.0.0.1:{ports['http']}/archive.bin?X-Amz-Signature=SUPER_SECRET_SIG&X-Amz-Security-Token=SECRET_TOK"
+            send_resp(conn, is_tls, 'HTTP/1.1 302 Found', [('Location', target)], b'')
         elif route == '/redir-http':
             target = f"http://127.0.0.1:{ports['http']}/archive.bin"
             send_resp(conn, is_tls, 'HTTP/1.1 302 Found', [('Location', target)], b'')
@@ -486,7 +498,10 @@ test "agent_download live loopback TLS covers 200 redirects bounds errors and ti
         let too_many = try download_agent_archive_with_config("$base/hop-tm-0", 4096, timeout_ns, cfg)
         let .Err(tm_err) = too_many else { assert false; return }
         match tm_err {
-            .Io { reason, .. } => assert reason.contains("too many HTTP redirects"),
+            .DownloadFailed { url, detail } => {
+                assert url == "$base/hop-tm-3"
+                assert detail.contains("too many HTTP redirects")
+            },
             _ => assert false,
         }
         let no_redir_cfg = AgentDownloadConfig {
@@ -501,7 +516,10 @@ test "agent_download live loopback TLS covers 200 redirects bounds errors and ti
         let looped = try download_agent_archive_with_config("$base/loop-a", 4096, timeout_ns, cfg)
         let .Err(loop_err) = looped else { assert false; return }
         match loop_err {
-            .Io { reason, .. } => assert reason.contains("redirect loop"),
+            .DownloadFailed { url, detail } => {
+                assert url == "$base/loop-a"
+                assert detail.contains("redirect loop")
+            },
             _ => assert false,
         }
 
@@ -509,7 +527,10 @@ test "agent_download live loopback TLS covers 200 redirects bounds errors and ti
         let untrusted = try download_agent_archive_with_config("$base/redir-untrusted", 4096, timeout_ns, cfg)
         let .Err(untr_err) = untrusted else { assert false; return }
         match untr_err {
-            .Io { kind, .. } => assert kind == "PermissionDenied",
+            .DownloadFailed { url, detail } => {
+                assert url == "https://evil.example/payload.tar.gz"
+                assert detail.contains("not in the allowed agent download host list")
+            },
             _ => assert false,
         }
 
@@ -517,9 +538,9 @@ test "agent_download live loopback TLS covers 200 redirects bounds errors and ti
         let downgraded = try download_agent_archive_with_config("$base/redir-http", 4096, timeout_ns, cfg)
         let .Err(down_err) = downgraded else { assert false; return }
         match down_err {
-            .Io { kind, reason, .. } => {
-                assert kind == "InvalidInput"
-                assert reason.contains("http://")
+            .DownloadFailed { url, detail } => {
+                assert url == "http://127.0.0.1:${srv.port_http}/archive.bin"
+                assert detail.contains("http://")
             },
             _ => assert false,
         }
@@ -528,9 +549,9 @@ test "agent_download live loopback TLS covers 200 redirects bounds errors and ti
         let oversized = try download_agent_archive_with_config("$base/oversized", 1024, timeout_ns, cfg)
         let .Err(over_err) = oversized else { assert false; return }
         match over_err {
-            .Io { kind, reason, .. } => {
-                assert kind == "InvalidData"
-                assert reason.contains("exceeds maximum allowed size")
+            .DownloadFailed { url, detail } => {
+                assert url == "$base/oversized"
+                assert detail.contains("exceeds maximum allowed size")
             },
             _ => assert false,
         }
@@ -539,7 +560,13 @@ test "agent_download live loopback TLS covers 200 redirects bounds errors and ti
         for path in ["/status-204", "/status-404", "/status-500"] {
             let st_res = try download_agent_archive_with_config("$base$path", 4096, timeout_ns, cfg)
             let .Err(st_err) = st_res else { assert false; return }
-            assert st_err is .Io { .. }
+            match st_err {
+                .DownloadFailed { url, detail } => {
+                    assert url == "$base$path"
+                    assert detail.contains("unexpected HTTP status")
+                },
+                _ => assert false,
+            }
         }
 
         // 12. Strict TLS verification rejects server signed by untrusted CA when using system roots.
@@ -552,9 +579,9 @@ test "agent_download live loopback TLS covers 200 redirects bounds errors and ti
         let bad_tls = try download_agent_archive_with_config("$base/archive.bin", 4096, timeout_ns, sys_tls_cfg)
         let .Err(tls_err) = bad_tls else { assert false; return }
         match tls_err {
-            .Io { kind, reason, .. } => {
-                assert kind == "PermissionDenied"
-                assert reason.contains("TLS")
+            .DownloadFailed { url, detail } => {
+                assert url == "$base/archive.bin"
+                assert detail.contains("TLS verification failed")
             },
             _ => assert false,
         }
@@ -575,6 +602,127 @@ test "agent_download live loopback TLS covers 200 redirects bounds errors and ti
             }
         }
         assert loop_a_hits == 1u64
+    }
+}
+
+priv fn assert_no_download_secrets(text: str) {
+    assert !text.contains("SUPER_SECRET_SIG")
+    assert !text.contains("SECRET_TOK")
+    assert !text.contains("SECRET_FRAG")
+    assert !text.contains("?")
+    assert !text.contains("#")
+}
+
+priv fn assert_download_error_redacts_secrets(
+    err: zonda.acp.AgentInstallError,
+    expected_url: str,
+) {
+    let msg = err.message()
+    match err {
+        .DownloadFailed { url, detail } => {
+            assert url == expected_url
+            assert_no_download_secrets(url)
+            assert_no_download_secrets(detail)
+            assert_no_download_secrets(msg)
+        },
+        _ => assert false,
+    }
+}
+
+test "agent_download strips query strings and fragments from DownloadFailed errors on presigned failures" {
+    // 1. Direct helper checks for query strings, fragments, and combined forms.
+    assert sanitize_download_url_for_error("https://nodejs.org/dist/v24.14.0/node.tar.xz")
+        == "https://nodejs.org/dist/v24.14.0/node.tar.xz"
+    assert sanitize_download_url_for_error(
+        "https://release-assets.githubusercontent.com/asset.tar.gz?X-Amz-Signature=SUPER_SECRET_SIG&X-Amz-Security-Token=SECRET_TOK",
+    ) == "https://release-assets.githubusercontent.com/asset.tar.gz"
+    assert sanitize_download_url_for_error(
+        "https://release-assets.githubusercontent.com/asset.tar.gz#SECRET_FRAG?X-Amz-Signature=SUPER_SECRET_SIG",
+    ) == "https://release-assets.githubusercontent.com/asset.tar.gz"
+    assert sanitize_download_url_for_error(
+        "https://release-assets.githubusercontent.com/asset.tar.gz?token=SECRET_TOK#SECRET_FRAG",
+    ) == "https://release-assets.githubusercontent.com/asset.tar.gz"
+
+    provide { std.sys.Host, std.tasks.PoolTasks, zonda.https_client.HttpsFfi } {
+        // 2. Pre-network validation errors (untrusted host, plain http://) never leak query or fragment secrets.
+        let untrusted_direct = try download_agent_archive(
+            "https://evil.example/asset.tar.gz?X-Amz-Signature=SUPER_SECRET_SIG&X-Amz-Security-Token=SECRET_TOK#SECRET_FRAG",
+            1024,
+            5_000_000_000u64,
+        )
+        let .Err(untr_direct_err) = untrusted_direct else { assert false; return }
+        assert_download_error_redacts_secrets(untr_direct_err, "https://evil.example/asset.tar.gz")
+
+        let plain_http = try download_agent_archive(
+            "http://nodejs.org/dist/node.tar.xz?X-Amz-Signature=SUPER_SECRET_SIG&X-Amz-Security-Token=SECRET_TOK#SECRET_FRAG",
+            1024,
+            5_000_000_000u64,
+        )
+        let .Err(http_err) = plain_http else { assert false; return }
+        assert_download_error_redacts_secrets(http_err, "http://nodejs.org/dist/node.tar.xz")
+
+        // 3. Live loopback TLS failures on presigned redirect targets and direct presigned requests.
+        let td = zondad_test_temp_dir("zondad_agent_dl_redact_")?
+        defer std.test.TempDir.close_quiet(move td)
+
+        let (child, srv) = start_download_tls_server(td.path())?
+        defer { std.sys.IoChild.abort(move child) }
+
+        let base = "https://127.0.0.1:${srv.port_v4}"
+        let tls = zonda.https_client.TlsConfig.with_custom_ca_pem(srv.ca_pem)
+        let cfg = AgentDownloadConfig {
+            allowed_hosts: ["127.0.0.1", "localhost"],
+            allow_loopback: true,
+            tls,
+            max_redirects: MAX_DOWNLOAD_REDIRECTS,
+        }
+        let timeout_ns: u64 = 10_000_000_000
+
+        // 3a. Allowed presigned redirect hop returning HTTP 500.
+        let presigned_500 = try download_agent_archive_with_config(
+            "$base/redir-presigned-fail",
+            4096,
+            timeout_ns,
+            cfg,
+        )
+        let .Err(p500_err) = presigned_500 else { assert false; return }
+        assert_download_error_redacts_secrets(p500_err, "https://localhost:${srv.port_lh}/status-500")
+
+        // 3b. Untrusted redirect target carrying presigned query + fragment secrets.
+        let redir_untrusted = try download_agent_archive_with_config(
+            "$base/redir-untrusted-presigned",
+            4096,
+            timeout_ns,
+            cfg,
+        )
+        let .Err(ru_err) = redir_untrusted else { assert false; return }
+        assert_download_error_redacts_secrets(ru_err, "https://evil.example/payload.tar.gz")
+
+        // 3c. Plain http:// redirect downgrade carrying presigned query secrets.
+        let redir_http = try download_agent_archive_with_config(
+            "$base/redir-http-presigned",
+            4096,
+            timeout_ns,
+            cfg,
+        )
+        let .Err(rh_err) = redir_http else { assert false; return }
+        assert_download_error_redacts_secrets(rh_err, "http://127.0.0.1:${srv.port_http}/archive.bin")
+
+        // 3d. Direct presigned request failing TLS verification.
+        let sys_tls_cfg = AgentDownloadConfig {
+            allowed_hosts: ["127.0.0.1"],
+            allow_loopback: true,
+            tls: zonda.https_client.TlsConfig.system(),
+            max_redirects: MAX_DOWNLOAD_REDIRECTS,
+        }
+        let presigned_tls = try download_agent_archive_with_config(
+            "$base/archive.bin?X-Amz-Signature=SUPER_SECRET_SIG&X-Amz-Security-Token=SECRET_TOK#SECRET_FRAG",
+            4096,
+            timeout_ns,
+            sys_tls_cfg,
+        )
+        let .Err(ptls_err) = presigned_tls else { assert false; return }
+        assert_download_error_redacts_secrets(ptls_err, "$base/archive.bin")
     }
 }
 
