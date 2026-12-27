@@ -2,7 +2,11 @@ namespace zondad
 
 /// Whether `path` climbs out of a folder with `..`.
 pub fn climbs(path: str) -> bool {
-    for part in path.split("/") { if part == ".." { return true } }
+    for part in path.split("/") {
+        for sub in part.split("\\") {
+            if sub == ".." { return true }
+        }
+    }
     false
 }
 
@@ -10,70 +14,136 @@ fn refuse_climbing(path: str) fails { Failure } {
     if climbs(path) { fail Failure { message: "path traversal or symlink escape rejected: ${path}" } }
 }
 
-/// The folder `daemon.json` goes in: the one asked for, `$XDG_RUNTIME_DIR/zonda`, or the
-/// configuration folder. `runtime_dir` and `config_dir` already hold the environment's choice.
+priv fn home_dir_env() -> Option<str> needs { std.sys.Env } {
+    match variable("HOME") {
+        .Some(h) => .Some(h),
+        .None => variable("USERPROFILE"),
+    }
+}
+
+/// The folder `daemon.json` goes in, mirroring `pkg/client/discovery.blood`:
+/// - Explicit `--runtime-dir` / `ZONDA_RUNTIME_DIR` first.
+/// - Linux: `$XDG_RUNTIME_DIR/zonda` -> config folder.
+/// - macOS: `$XDG_RUNTIME_DIR/zonda` if set -> config folder (`~/Library/Application Support/Zonda`).
+/// - Windows: `%LOCALAPPDATA%\Zonda` -> config folder (`%APPDATA%\Zonda` -> `%USERPROFILE%\.config\zonda`).
 pub fn runtime_folder(runtime_dir: str, config_dir: str) -> str needs { std.sys.Env } fails { Failure } {
-    let dir = if runtime_dir != "" { runtime_dir.clone() } else if variable("XDG_RUNTIME_DIR") is .Some(xdg) {
+    let dir = if runtime_dir != "" {
+        runtime_dir.clone()
+    } else if std.os.target() is .Windows {
+        if variable("LOCALAPPDATA") is .Some(local) {
+            std.path.join(local, "Zonda")
+        } else if config_dir != "" {
+            config_dir.clone()
+        } else if config_folder("") is .Some(cfg) {
+            cfg
+        } else {
+            fail Failure { message: "unable to determine default home directory; pass --runtime-dir / --config-dir / --projects-dir" }
+        }
+    } else if variable("XDG_RUNTIME_DIR") is .Some(xdg) {
         std.path.join(xdg, "zonda")
-    } else if config_dir != "" { config_dir.clone() } else if variable("XDG_CONFIG_HOME") is .Some(xdg) {
-        std.path.join(xdg, "zonda")
-    } else if variable("HOME") is .Some(home) { std.path.join(home, ".config/zonda") } else {
+    } else if config_dir != "" {
+        config_dir.clone()
+    } else if config_folder("") is .Some(cfg) {
+        cfg
+    } else {
         fail Failure { message: "unable to determine default home directory; pass --runtime-dir / --config-dir / --projects-dir" }
     }
     refuse_climbing(dir)?
     dir
 }
 
-/// Resolves the Zonda config directory (`--config-dir` / `ZONDA_CONFIG_DIR` ->
-/// `$XDG_CONFIG_HOME/zonda` -> `~/.config/zonda`), returning `.None` if unavailable or invalid.
+/// Resolves the Zonda config directory (`--config-dir` / `ZONDA_CONFIG_DIR` -> OS default),
+/// returning `.None` if unavailable or invalid.
 pub fn config_folder(config_dir: str) -> Option<str> needs { std.sys.Env } {
     let dir = if config_dir != "" {
         config_dir.clone()
-    } else if variable("XDG_CONFIG_HOME") is .Some(xdg) {
-        std.path.join(xdg, "zonda")
-    } else if variable("HOME") is .Some(home) {
-        std.path.join(home, ".config/zonda")
     } else {
-        return .None
+        match std.os.target() {
+            .Windows => {
+                if variable("APPDATA") is .Some(appdata) {
+                    std.path.join(appdata, "Zonda")
+                } else if home_dir_env() is .Some(home) {
+                    std.path.join(std.path.join(home, ".config"), "zonda")
+                } else {
+                    return .None
+                }
+            },
+            .MacOs => {
+                if variable("XDG_CONFIG_HOME") is .Some(xdg) {
+                    std.path.join(xdg, "zonda")
+                } else if home_dir_env() is .Some(home) {
+                    std.path.join(std.path.join(std.path.join(home, "Library"), "Application Support"), "Zonda")
+                } else {
+                    return .None
+                }
+            },
+            _ => {
+                if variable("XDG_CONFIG_HOME") is .Some(xdg) {
+                    std.path.join(xdg, "zonda")
+                } else if home_dir_env() is .Some(home) {
+                    std.path.join(std.path.join(home, ".config"), "zonda")
+                } else {
+                    return .None
+                }
+            },
+        }
     }
     if climbs(dir) { return .None }
     .Some(dir)
 }
 
-/// Resolves the folder Zonda installs agents into, matching `crates/zondad/src/discovery.rs`.
+/// Resolves the folder Zonda installs agents into.
 /// Explicit `--config-dir` / `ZONDA_CONFIG_DIR` keeps agents under `<config_dir>/agents`;
-/// otherwise `$XDG_DATA_HOME/zonda/agents` -> `~/.local/share/zonda/agents`.
+/// otherwise Linux `$XDG_DATA_HOME/zonda/agents` -> `~/.local/share/zonda/agents`,
+/// macOS `$XDG_DATA_HOME/zonda/agents` -> `~/Library/Application Support/Zonda/agents`,
+/// Windows `%LOCALAPPDATA%\Zonda\agents` -> `%USERPROFILE%\.local\share\zonda\agents`.
 pub fn agents_folder(config_dir: str) -> Option<str> needs { std.sys.Env } {
     if config_dir != "" {
         if climbs(config_dir) { return .None }
         return .Some(std.path.join(config_dir, "agents"))
     }
-    let dir = if variable("XDG_DATA_HOME") is .Some(xdg) {
-        std.path.join(xdg, "zonda/agents")
-    } else if variable("HOME") is .Some(home) {
-        std.path.join(home, ".local/share/zonda/agents")
-    } else {
-        return .None
+    let dir = match std.os.target() {
+        .Windows => {
+            if variable("LOCALAPPDATA") is .Some(local) {
+                std.path.join(std.path.join(local, "Zonda"), "agents")
+            } else if home_dir_env() is .Some(home) {
+                std.path.join(std.path.join(std.path.join(home, ".local"), "share"), std.path.join("zonda", "agents"))
+            } else {
+                return .None
+            }
+        },
+        .MacOs => {
+            if variable("XDG_DATA_HOME") is .Some(xdg) {
+                std.path.join(std.path.join(xdg, "zonda"), "agents")
+            } else if home_dir_env() is .Some(home) {
+                std.path.join(std.path.join(std.path.join(home, "Library"), "Application Support"), std.path.join("Zonda", "agents"))
+            } else {
+                return .None
+            }
+        },
+        _ => {
+            if variable("XDG_DATA_HOME") is .Some(xdg) {
+                std.path.join(xdg, "zonda/agents")
+            } else if home_dir_env() is .Some(home) {
+                std.path.join(home, ".local/share/zonda/agents")
+            } else {
+                return .None
+            }
+        },
     }
     if climbs(dir) { return .None }
     .Some(dir)
 }
 
-/// The default configuration folder (`--config-dir` / `ZONDA_CONFIG_DIR` -> `$XDG_CONFIG_HOME/zonda`
-/// -> `$HOME/.config/zonda` -> `$USERPROFILE/.config/zonda`), or `None` when no home directory is set.
+/// The default configuration folder (`--config-dir` / `ZONDA_CONFIG_DIR` -> OS default),
+/// or `None` when no home directory is set.
 pub fn default_config_folder(config_dir: str) -> Option<str> needs { std.sys.Env } {
     if config_dir != "" {
         .Some(config_dir.clone())
     } else if variable("ZONDA_CONFIG_DIR") is .Some(env_cfg) {
         .Some(env_cfg)
-    } else if variable("XDG_CONFIG_HOME") is .Some(xdg) {
-        .Some(std.path.join(xdg, "zonda"))
-    } else if variable("HOME") is .Some(home) {
-        .Some(std.path.join(home, ".config/zonda"))
-    } else if variable("USERPROFILE") is .Some(profile) {
-        .Some(std.path.join(profile, ".config/zonda"))
     } else {
-        .None
+        config_folder("")
     }
 }
 
@@ -100,12 +170,10 @@ pub fn resolve_effective_config_dir(
     fail .MissingHomeDir
 }
 
-/// Strips trailing `/` characters while preserving `"/"` so `lstat` never follows a symlinked
-/// directory path passed with a trailing slash.
+/// Strips trailing directory separators while preserving roots (`"/"`, `"C:\\"`, etc.) so `lstat`
+/// never follows a symlinked directory path passed with a trailing separator.
 fn trim_trailing_slashes(path: str) -> str {
-    let end = path.len()
-    while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
-    if end == path.len() { path.clone() } else { "${path[0..end]}" }
+    std.path.trim_dir_in(std.path.host_flavor(), path)
 }
 
 /// Makes `path` a folder only this user can open, creating it when it is missing, and answers
