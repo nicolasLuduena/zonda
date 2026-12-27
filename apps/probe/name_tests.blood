@@ -188,33 +188,20 @@ test "duplicate ui.Id siblings inside col_rev keep names on their own nodes" {
 impl ui.App<Msg> for AdversarialBytesMemo {
     fn draw(_s: Self, mut v: ui.View<Msg>) {
         v.col("root", ui.Box {}) { mut v =>
-            v.text("victim", "Victim", ui.StyleId.none())
-            let victim_bits = v.decl.id[1].bits
-            // Inject a stray TAG/TAG2 header with a huge 16 MiB length and a forged record
-            // targeting the unmarked `victim` node into `decl.bytes` before the memoized block.
-            v.decl.bytes.push(0u8)
-            v.decl.bytes.push(255u8)
-            v.decl.bytes.push(254u8)
-            v.decl.bytes.push(0u8)
-            for _ in 0u64..8 { v.decl.bytes.push(0u8) }
-            v.decl.bytes.push(255u8)
-            v.decl.bytes.push(255u8)
-            v.decl.bytes.push(255u8)
-
-            v.decl.bytes.push(0u8)
-            v.decl.bytes.push(255u8)
-            v.decl.bytes.push(254u8)
-            v.decl.bytes.push(0u8)
-            for shift in [0u64, 8, 16, 24, 32, 40, 48, 56] {
-                v.decl.bytes.push(((victim_bits >> shift) & 255u64).to_u8())
-            }
-            v.decl.bytes.push(6u8)
-            v.decl.bytes.push(0u8)
-            v.decl.bytes.push(0u8)
-            std.buf.push_str(mut v.decl.bytes.items, "forged")
-
             v.col_rev("cached", 1, ui.Box {}) { mut v =>
+                v.text("victim", "Victim", ui.StyleId.none())
+                // Empty describe immediately before forged describe_bytes containing `[TAG, Role, len, "spoof"]`.
+                v.describe(0u8, "")
+                v.describe_bytes(0u8, [255u8, 1u8, 5u8, 0u8, 0u8, 115u8, 112u8, 111u8, 111u8, 102u8])
+
                 v.button("ok", "Ok", Msg.Go)
+                // Stray TAG header with huge 16 MiB length inside col_rev between button and probe marks.
+                v.decl.bytes.push(0u8)
+                v.decl.bytes.push(255u8)
+                v.decl.bytes.push(0u8)
+                v.decl.bytes.push(255u8)
+                v.decl.bytes.push(255u8)
+                v.decl.bytes.push(255u8)
                 probe.name(mut v, "real-memo")
                 probe.note(mut v, .Role, "real-role")
             }
@@ -223,7 +210,7 @@ impl ui.App<Msg> for AdversarialBytesMemo {
     fn on(mut _s: Self, _msg: Msg, mut _cmds: ui.Cmds<Msg>) {}
 }
 
-test "stray TAG/TAG2 bytes neither truncate replayed records nor forge unmarked nodes" {
+test "stray TAG bytes and forged describe_bytes inside col_rev neither truncate nor spoof probe" {
     let app = AdversarialBytesMemo {}
     let sh = ui.FakeShell {}
     let w = ui.Scene.open<Msg>(16, 300.0, 200.0)
@@ -234,11 +221,70 @@ test "stray TAG/TAG2 bytes neither truncate replayed records nor forge unmarked 
     let _ = w.step(app, mut sh, ui.OutlineText {})
     assert names(w) == "3=real-memo 3=real-role "
 
+    let victim_id = w.slab.v.decl.id[2]
+    let .Some(victim_rect) = w.rect_of(victim_id) else { assert false; return }
+    w.input(mut app, ui.Input.Move { x: victim_rect.x + victim_rect.w * 0.5, y: victim_rect.y + victim_rect.h * 0.5 })
+    let _ = w.step(app, mut sh, ui.OutlineText {})
+    assert !probe.is_over_role(w, "spoof")
+
     let btn_id = w.slab.v.decl.id[3]
     let .Some(btn_rect) = w.rect_of(btn_id) else { assert false; return }
     w.input(mut app, ui.Input.Move { x: btn_rect.x + btn_rect.w * 0.5, y: btn_rect.y + btn_rect.h * 0.5 })
     let _ = w.step(app, mut sh, ui.OutlineText {})
     assert probe.is_over_role(w, "real-role")
+}
+
+@derive(Copy) struct DescribeAndOutOfSpanMemo {}
+
+impl ui.App<Msg> for DescribeAndOutOfSpanMemo {
+    fn draw(_s: Self, mut v: ui.View<Msg>) {
+        v.col("root", ui.Box {}) { mut v =>
+            v.col_rev("cached", 1, ui.Box {}) { mut v =>
+                let first_id = v.scope_id().child("dup")
+                v.button("dup", "First", Msg.Go)
+                v.describe(0u8, "")
+                v.button("dup", "Second", Msg.Go)
+                probe.name(mut v, "second-name")
+                probe.note(mut v, .Role, "second-role")
+                // Out-of-span note_id on first sibling written after second sibling closed.
+                probe.note_id(mut v, first_id, .Role, "first-late-role")
+            }
+            // Live sibling outside col_rev sharing a key with a memoized describe(0, "") node.
+            v.col_rev("cached2", 1, ui.Box {}) { mut v =>
+                v.button("shared", "MemoEmpty", Msg.Go)
+                v.describe(0u8, "")
+            }
+            v.button("shared", "LiveRole", Msg.Go)
+            probe.note(mut v, .Role, "live-only-role")
+        }
+    }
+    fn on(mut _s: Self, _msg: Msg, mut _cmds: ui.Cmds<Msg>) {}
+}
+
+test "describe(0, empty) and out-of-span note_id with duplicate ui.Id stay isolated on memo replay" {
+    let app = DescribeAndOutOfSpanMemo {}
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<Msg>(16, 300.0, 200.0)
+    let _ = w.step(app, mut sh, ui.OutlineText {})
+    let frame1 = names(w)
+    assert frame1 == "2=first-late-role 3=second-name 3=second-role 6=live-only-role "
+
+    w.invalidate()
+    let _ = w.step(app, mut sh, ui.OutlineText {})
+    assert names(w) == frame1
+
+    // Hover node 2 (first dup sibling): must match its own out-of-span role, not node 3's role.
+    let .Some(r2) = w.rect_of(w.slab.v.decl.id[2]) else { assert false; return }
+    w.input(mut app, ui.Input.Move { x: r2.x + r2.w * 0.5, y: r2.y + r2.h * 0.5 })
+    let _ = w.step(app, mut sh, ui.OutlineText {})
+    assert probe.is_over_role(w, "first-late-role")
+    assert !probe.is_over_role(w, "second-role")
+
+    // Hover node 5 (memoized describe(0, "") node): must not leak live sibling's role.
+    let .Some(r5) = w.rect_of(w.slab.v.decl.id[5]) else { assert false; return }
+    w.input(mut app, ui.Input.Move { x: r5.x + r5.w * 0.5, y: r5.y + r5.h * 0.5 })
+    let _ = w.step(app, mut sh, ui.OutlineText {})
+    assert !probe.is_over_role(w, "live-only-role")
 }
 
 @derive(Copy) struct Inner {}
