@@ -49,6 +49,8 @@ pub struct ChatPaneState {
     priv fallback_permission_policy: zonda.acp.FallbackPermissionPolicy = .Ask
     /// Questions agents are waiting on, oldest first.
     priv pending_permissions: Vec<ChatPermissionPrompt> = []
+    /// Those whose answer, or whose cancel, is on its way. They come back when it fails.
+    priv held_permissions: Vec<HeldPermission> = []
     priv id_counter: u64 = 0
     priv rev: u64 = 0
 }
@@ -453,7 +455,7 @@ fn ChatPaneState.push_permission_request(
         if prompt.thread_id == thread_id && prompt.request.request_id == request.request_id {
             break true
         }
-    } else { false }
+    } else { s.held_permissions.any(|h| h.prompt.thread_id == thread_id && h.prompt.request.request_id == request.request_id) }
     if known || s.pending_permissions.len() >= MAX_PENDING_PERMISSIONS {
         return false
     }
@@ -466,12 +468,52 @@ fn ChatPaneState.push_permission_request(
     true
 }
 
+/// Takes the questions of `thread_id`, or only this one, off the screen while the request `tag` is on its way.
+/// Says whether there was any.
+fn ChatPaneState.hold_permissions(mut s: ChatPaneState, thread_id: str, request_id: Option<str>, tag: str) -> bool {
+    let kept: Vec<ChatPermissionPrompt> = []
+    let found = false
+    for one in move std.mem.replace(mut s.pending_permissions, []) {
+        if one.thread_id == thread_id && (request_id is .None || request_id == .Some(one.request.request_id.clone())) {
+            s.held_permissions.push(HeldPermission { prompt: move one, tag: tag.clone() })
+            found = true
+        } else { kept.push(move one) }
+    }
+    s.pending_permissions = move kept
+    if found { s.bump_revision() }
+    found
+}
+
+/// The request `tag` failed, so what it took off the screen is asked again, before what came since. With
+/// `turned_down` the daemon knows of nobody who waits for the answer: then only what it said that of for the first time.
+fn ChatPaneState.give_back_permissions(mut s: ChatPaneState, tag: str, turned_down: bool = false) {
+    let kept: Vec<HeldPermission> = []
+    let back: Vec<ChatPermissionPrompt> = []
+    for one in move std.mem.replace(mut s.held_permissions, []) {
+        if one.tag != tag { kept.push(move one); continue }
+        if turned_down && one.prompt.was_turned_down { continue }
+        if turned_down { one.prompt.was_turned_down = true }
+        back.push(one.prompt.clone())
+    }
+    s.held_permissions = move kept
+    if back.is_empty() { return }
+    for one in move std.mem.replace(mut s.pending_permissions, []) { back.push(move one) }
+    s.pending_permissions = move back
+    s.bump_revision()
+}
+
+/// The request `tag` was carried out: its questions are over.
+fn ChatPaneState.let_go_of_permissions(mut s: ChatPaneState, tag: str) {
+    s.held_permissions = [h.clone() for h in s.held_permissions if h.tag != tag]
+}
+
 /// Removes a question once it has been answered, returning it.
 fn ChatPaneState.take_permission(
     mut s: ChatPaneState,
     thread_id: str,
     request_id: str,
 ) -> Option<ChatPermissionPrompt> {
+    s.held_permissions = [h.clone() for h in s.held_permissions if h.prompt.thread_id != thread_id || h.prompt.request.request_id != request_id]
     for i in 0..s.pending_permissions.len() {
         if s.pending_permissions[i].thread_id == thread_id
             && s.pending_permissions[i].request.request_id == request_id {
@@ -489,6 +531,7 @@ fn ChatPaneState.clear_permissions(
     thread_id: str,
     turn_id: Option<str>,
 ) {
+    s.held_permissions = [h.clone() for h in s.held_permissions if h.prompt.thread_id != thread_id || turn_id is .Some(turn) && h.prompt.turn_id != turn]
     let before = s.pending_permissions.len()
     let i: u64 = 0
     while i < s.pending_permissions.len() {
@@ -729,6 +772,7 @@ fn ChatPaneState.reset_for_project(mut s: ChatPaneState) {
     s.step_keys_val.clear()
     s.last_sequences = Map.new()
     s.pending_permissions.clear()
+    s.held_permissions.clear()
     s.staged_attachments_val.clear()
     s.drop_hovered_val = false
     s.fallback_permission_policy = .Ask
@@ -746,6 +790,7 @@ fn ChatPaneState.mark_disconnected(mut s: ChatPaneState, reason: Option<str>) {
     s.cancel_requested_val = false
     s.last_sequences = Map.new()
     s.pending_permissions.clear()
+    s.held_permissions.clear()
     s.clear_in_flight_agent_statuses()
     s.fail_running_turns(reason, false)
     s.bump_revision()
@@ -786,9 +831,10 @@ fn ChatPaneState.select_loaded_thread(mut s: ChatPaneState, move thread: zonda.c
     if !same_thread {
         s.expanded_steps = Map.new()
         s.cancel_requested_val = false
-        if !was_preferred_thread {
-            s.thread_session_config = .None
-        }
+    }
+    // What another conversation, or another AI, offers to choose from is not what this one does.
+    if !same_thread && !was_preferred_thread || s.selected_profile_val != thread.profile {
+        s.thread_session_config = .None
     }
     s.fallback_permission_policy = thread.preferences.fallback_permission_policy
     let thread_profile = thread.profile
@@ -860,6 +906,7 @@ fn ChatPaneState.refresh_active_thread(
 
 /// The end of a turn takes its questions away, but this client may have missed that.
 priv fn ChatPaneState.drop_questions_of_ended_turns(mut s: ChatPaneState, thread: zonda.chats.ChatThread) {
+    s.held_permissions = [h.clone() for h in s.held_permissions if h.prompt.thread_id != thread.id || thread.turns.any(|t| t.turn_id == h.prompt.turn_id && t.status == .Running)]
     let i: u64 = 0
     while i < s.pending_permissions.len() {
         let prompt = s.pending_permissions[i]

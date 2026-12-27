@@ -1804,3 +1804,14 @@ settings-plugins-why-link = { $file } leads out of its folder. Put the file or f
 settings-plugins-why-many = There are too many files in { $file }, so some were left out.
 settings-plugins-why-closed = { $file } can’t be opened. Check that you are allowed to read it.
 settings-plugins-why-other = { $file } can’t be used.
+
+# Going back, and an app that went away
+chat-going-before = Later requests and changes are undone too, also your own. Ctrl+Z brings them back.
+chat-going-after = Everything after this request is undone, also your own changes. Ctrl+Z brings it back.
+chat-going-back-yes = Go Back
+chat-turn-undone = { $summary } · Undone
+chat-permission-not-taken = Your answer didn’t arrive. If the AI still asks, answer again.
+chat-offline = Zonda isn’t connected, so nothing can be sent now. What you write stays here.
+chat-reconnect = Reconnect
+chat-reconnecting = Reconnecting…
+chat-send-offline = Reconnect first to send this

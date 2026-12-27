@@ -122,7 +122,13 @@ It reaches its AI once, or its text and files go back to the project and the cha
 | Cancel, or Remove | gone | not shown yet | while its chat is made: back into the message box, and the daemon forgets the empty chat (`discard_empty`). After that the daemon ends the turn; it is told again once it has the message, in case the cancel overtook it | the daemon ends the turn |
 | The window closes | is in the message box of its project next time | is in the message box of the next project | as when it waits | |
 
-Send while the daemon is away follows the same rule: without a connected AI, or behind others that wait, the request waits; with one in use it goes out, which brings the daemon back.
+While the daemon is away Send can't be pressed, and the text and the files stay in the message box. Reconnect above it, and Enter in it, ask the daemon for the list of chats, which brings it back. What the command bar asks for (`AskFor`) still goes out, or waits.
+
+A question of an AI leaves the screen while its answer, or a cancel, is on its way (`held_permissions`). It comes back when that fails. When the daemon says that nobody waited for the answer, it is asked once more, and then no more.
+
+#### Going back in a chat
+
+Before and After of a turn go back at once when nothing came after it. Otherwise the turn first says what else is undone (`going_back`). Until the project changes again, the turn then says what happened and the undone ones are marked. A text that isn't saved stops both (`desk.has_unsaved_copy`). `nothing_lost_tests.blood` checks this and the two paragraphs above.
 
 A daemon that died is looked for again by itself, after 1 s, 2 s, 4 s and so on up to every minute (`Comeback` in `bridge.blood`). One that was stopped removed its `daemon.json`, and stays stopped until something is asked of it.
 

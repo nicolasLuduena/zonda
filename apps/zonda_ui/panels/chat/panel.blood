@@ -22,6 +22,7 @@ pub const TAG_AFTER_TURN: str = "chat-after-turn"
 pub const TAG_RENAME: str = "chat-rename"
 pub const TAG_COPY_BOX: str = "chat-copy-box"
 pub const TAG_PASTE_BOX: str = "chat-paste-box"
+pub const TAG_RECONNECT: str = "chat-reconnect"
 
 pub struct PendingChatConfig {
     pub thread_id: str
@@ -136,6 +137,10 @@ pub struct State {
     pub turn_viewport_h: f32 = 520.0
     /// Prevents overlapping 1-click turn undo requests.
     pub undo_in_flight: bool = false
+    /// Going back to this turn would undo what came after it, so it is asked first.
+    going_back: Option<GoingBack> = .None
+    /// The person asked for the daemon that went away, and nobody knows yet whether it comes.
+    is_reconnecting: bool = false
     pub launch_applied: bool = false
     pub bootstrapped_for: Option<str> = .None
     /// The question of an AI that is on screen, and since when. A new one can't be answered yet: see `mind_question`.
@@ -156,10 +161,19 @@ priv struct SeenEnd { place: str, at_end: bool, y: Option<f32> }
 
 /// Somebody asked for the project before or after a request. `revision` is what it was before that, and once it `is_there`
 /// what it is since: with the next change there is nothing to say about it any more.
-priv struct WentBack { turn_id: str, side: TurnSide, revision: u64, is_there: bool = false, is_done: bool = false }
+priv struct WentBack { thread_id: str, turn_id: str, side: TurnSide, revision: u64, is_there: bool = false, is_done: bool = false }
+
+/// Where somebody asked to go back to, before they were told what that undoes.
+@derive(Eq, Show)
+priv struct GoingBack { thread_id: str, turn_id: str, side: TurnSide }
 
 pub enum Msg {
     Nothing
+    /// Goes back although later work is undone with it, or leaves everything as it is.
+    ConfirmGoingBack
+    KeepLaterWork
+    /// Looks for the daemon that went away.
+    Reconnect
     /// Opens the list of conversations, or closes it.
     ToggleList
     CloseList
@@ -273,7 +287,10 @@ priv fn chat_body_memo_rev(s: State, desk: zonda_ui.Desk, avail_w: f32, view_h: 
     h = (h ^ ((desk.now_s + desk.zone.ahead(desk.now_s)) / 86_400).cast_unsigned()) * 0x1000_0000_01B3u64
     if s.heard_turn { h = mix_str_hash(h, "${desk.pointed_at}") }
     if desk.ai_works { h = mix_str_hash(h, "works") }
-    if s.went_back is .Some(back) && back.is_done { h = mix_str_hash(h, "back to ${back.turn_id} ${back.side}") }
+    if s.went_back is .Some(back) && back.is_done { h = mix_str_hash(h, "back to ${back.thread_id} ${back.turn_id} ${back.side}") }
+    if s.going_back is .Some(asked) { h = mix_str_hash(h, "asks ${asked.thread_id} ${asked.turn_id} ${asked.side}") }
+    // Which version is the one of now changes with every edit.
+    if desk.mirror is .Some(m) { h = (h ^ m.revision) * 0x1000_0000_01B3u64 }
     if desk.project_dir() is .Some(dir) {
         h = mix_str_hash(h, dir)
     }
@@ -656,7 +673,7 @@ priv fn request_cancel(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out)
     let .Some(active) = s.pane.active_thread() else { return }
     let thread_id = active.id.clone()
     s.pane.set_cancel_requested(true)
-    s.pane.clear_permissions(thread_id, .None)
+    let _ = s.pane.hold_permissions(thread_id, .None, TAG_CANCEL)
     // It may overtake its message, which goes another way to the daemon. Then the daemon finds nothing to
     // cancel, and is told again once it has the message.
     for one in mut s.sending { if !one.is_lost && s.waiting.here == .Some(one.project_dir.clone()) && one.thread_id == .Some(thread_id.clone()) { one.wants_cancel = true } }
@@ -717,6 +734,26 @@ priv fn agent_check_tag_profile(tag: str) -> Option<zonda.chats.AgentProfileKind
         return profile_from_cli_arg("${tag[prefix.len()..]}")
     }
     .None
+}
+
+/// Asks what the AI of the conversation that was just opened offers to choose from, unless that is known.
+priv fn State.learn_choices(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    // Where one AI answers for the whole window it answers here too: see `State.after`.
+    let who = if desk.ai.is_ready && zonda_ui.panels.connect.looks_for_ais(desk) { desk.ai.who } else { s.pane.selected_profile() }
+    if s.pane.session_config.contains(profile_as_str(who)) { return }
+    request_chat_agent_check_for(mut s, who, desk, mut out, false)
+}
+
+/// Whether the daemon of the open project went away. Then nothing is sent, and what is written stays in the box.
+fn is_offline(desk: zonda_ui.Desk) -> bool { desk.mirror is .Some(_) && !desk.is_connected() }
+
+/// Any request brings the daemon back, and nothing else does once somebody stopped it. This one changes nothing.
+priv fn State.reconnect(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let .Some(dir) = desk.project_dir() else { return }
+    if s.is_reconnecting || desk.is_connected() { return }
+    s.is_reconnecting = true
+    s.pane.set_chat_error(.None)
+    out.call_project(desk, TAG_RECONNECT, "/v1/chats/list", .Some("{\"project_dir\":${zonda_ui.json_text(dir)}}"))
 }
 
 priv fn agent_install_tag_for(profile: zonda.chats.AgentProfileKind) -> str {
@@ -992,6 +1029,7 @@ fn send_message(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out, chat: 
     let profile = pane_active_profile(s.pane)
     let pending = PendingChatPrompt { project_dir: dir.clone(), thread_id: .Some(id.clone()), profile, prompt: asked_words(skill, text), written: "${text.trim()}", skill: skill.clone(), attachments, workspace_context, staged: move staged }
     s.went_back = .None
+    s.going_back = .None
     if is_shown { s.show_end() }
     if is_there { send_prompt(mut s, desk, mut out, dir, id, move pending); return }
     let start_body = chat_start_request_body(dir, profile, .Some(id), .None)
@@ -1130,57 +1168,54 @@ priv fn turn_words(s: State, turn_id: str, desk: zonda_ui.Desk) -> str {
     ""
 }
 
-priv fn trigger_undo_turn(mut s: State, thread_id: str, turn_id: str, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+/// Goes back to the project before or after a turn, as one step that can be undone. When that undoes later requests or
+/// edits too, it is asked first, unless they were `accepted`.
+priv fn go_back(mut s: State, to: GoingBack, accepted: bool, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let GoingBack { thread_id, turn_id, side } = to.clone()
+    s.going_back = .None
     if s.undo_in_flight { return }
     let .Some(dir) = desk.project_dir() else {
-        let reason = desk.say("time-travel-err-no-active-project")
-        let msg = desk.say_about("turn-receipt-undo-failed", "reason", reason)
-        s.pane.set_chat_error(.Some(msg.clone()))
-        out.ask(.Say(msg))
+        s.cannot_go_back(desk.say("time-travel-err-no-active-project"), desk, mut out)
         return
     }
-    let has_valid_link = match s.pane.active_thread() {
-        .Some(th) if th.id == thread_id => {
-            for t in th.turns {
-                if t.turn_id == turn_id {
-                    break t.snapshot_link is .Some(l) && is_valid_snapshot_link(l)
-                }
-            } else { false }
-        }
-        _ => false,
-    }
-    let guard = check_turn_undo_guard(s.is_turn_running() || desk.ai_works, false, has_valid_link)
-    if guard != .Allowed {
-        if localize_turn_undo_guard(desk, guard) is .Some(reason) {
-            let msg = desk.say_about("turn-receipt-undo-failed", "reason", reason)
-            s.pane.set_chat_error(.Some(msg.clone()))
-            out.ask(.Say(msg))
-        }
-        return
-    }
+    let link = turn_snapshot_link(s, thread_id, turn_id)
+    let guard = check_turn_undo_guard(s.is_turn_running() || desk.ai_works, desk.has_unsaved_copy, link is .Some(l) && is_valid_snapshot_link(l))
+    if localize_turn_undo_guard(desk, guard) is .Some(reason) { s.cannot_go_back(reason, desk, mut out); return }
+    let .Some(known) = link else { return }
+    if !accepted && s.has_later_work(thread_id, turn_id, known, desk) { s.going_back = .Some(to.clone()); return }
     s.comparing_turn = .None
     s.pane.set_chat_error(.None)
     s.undo_in_flight = true
-    s.ask_back(turn_id, .Before, desk)
-    let body = "{\"project_dir\":${zonda_ui.json_text(dir)},\"thread_id\":${zonda_ui.json_text(thread_id)},\"turn_id\":${zonda_ui.json_text(turn_id)}}"
-    out.call_project_edit(desk, TAG_UNDO_TURN, "/v1/chats/undo-turn", .Some(move body))
+    s.went_back = .Some(WentBack { thread_id: thread_id.clone(), turn_id: turn_id.clone(), side, revision: if desk.mirror is .Some(m) { m.revision } else { 0 } })
+    match side {
+        .Before => out.call_project_edit(desk, TAG_UNDO_TURN, "/v1/chats/undo-turn", .Some("{\"project_dir\":${zonda_ui.json_text(dir)},\"thread_id\":${zonda_ui.json_text(thread_id)},\"turn_id\":${zonda_ui.json_text(turn_id)}}"))
+        .After => out.call_project_edit(desk, TAG_AFTER_TURN, "/v1/projects/snapshots/restore", .Some("{\"project_dir\":${zonda_ui.json_text(dir)},\"snapshot_id\":${zonda_ui.json_text(known.post_snapshot_id)}}"))
+    }
 }
 
-/// Goes back to the project as this request left it, as one step that can be undone.
-priv fn go_to_after(mut s: State, thread_id: str, turn_id: str, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
-    if s.undo_in_flight || s.is_turn_running() || desk.ai_works { return }
-    let .Some(dir) = desk.project_dir() else { return }
-    let .Some(link) = turn_snapshot_link(s, thread_id, turn_id) else { return }
-    if !is_valid_snapshot_link(link) { return }
-    s.comparing_turn = .None
-    s.pane.set_chat_error(.None)
-    s.undo_in_flight = true
-    s.ask_back(turn_id, .After, desk)
-    out.call_project_edit(desk, TAG_AFTER_TURN, "/v1/projects/snapshots/restore", .Some("{\"project_dir\":${zonda_ui.json_text(dir)},\"snapshot_id\":${zonda_ui.json_text(link.post_snapshot_id)}}"))
+priv fn State.cannot_go_back(mut s: State, reason: str, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let msg = desk.say_about("turn-receipt-undo-failed", "reason", reason)
+    s.pane.set_chat_error(.Some(msg.clone()))
+    out.ask(.Say(msg))
 }
 
-priv fn State.ask_back(mut s: State, turn_id: str, side: TurnSide, desk: zonda_ui.Desk) {
-    s.went_back = .Some(WentBack { turn_id: turn_id.clone(), side, revision: if desk.mirror is .Some(m) { m.revision } else { 0 } })
+/// The side of this turn that the project was taken back to, while nothing has changed since.
+fn State.is_back_at(s: State, thread_id: str, turn_id: str) -> Option<TurnSide> {
+    if s.went_back is .Some(back) && back.is_done && back.thread_id == thread_id && back.turn_id == turn_id { .Some(back.side) } else { .None }
+}
+
+/// Whether there is something after this turn that going back to it undoes: a later request, or a change by hand.
+fn State.has_later_work(s: State, thread_id: str, turn_id: str, link: zonda.chats.TurnSnapshotLink, desk: zonda_ui.Desk) -> bool {
+    desk.mirror is .Some(m) && m.revision != link.post_revision && s.is_back_at(thread_id, turn_id) is .None
+}
+
+/// Whether what this turn of the open chat did was undone by going back, and nothing has changed since.
+fn State.is_undone(s: State, turn_idx: u64) -> bool {
+    let .Some(back) = s.went_back else { return false }
+    let .Some(open) = s.pane.active_thread_val else { return false }
+    if !back.is_done || back.thread_id != open.id { return false }
+    let .Some(at) = open.turns.find_index(|t| t.turn_id == back.turn_id) else { return false }
+    turn_idx > at || turn_idx == at && back.side == .Before
 }
 
 /// Forgets that somebody went back, once the project is another one than they went back to.
@@ -1252,7 +1287,10 @@ fn on_msg(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         .CancelRename => { s.naming = .None; s.forget_refused_name(); out.ask(.Typing(false)) }
         .PointTurn { turn_id, side } => point_turn(mut s, turn_id, side, desk, mut out)
         .LeaveTurn => { s.heard_turn = false; out.ask(.EndPreview) }
-        .GoToAfter { thread_id, turn_id } => go_to_after(mut s, thread_id, turn_id, desk, mut out)
+        .GoToAfter { thread_id, turn_id } => go_back(mut s, GoingBack { thread_id: thread_id.clone(), turn_id: turn_id.clone(), side: .After }, false, desk, mut out)
+        .ConfirmGoingBack => if s.going_back is .Some(asked) { let to = asked.clone(); go_back(mut s, to, true, desk, mut out) }
+        .KeepLaterWork => s.going_back = .None
+        .Reconnect => s.reconnect(desk, mut out)
         .Box { act, seen } => edit_box(mut s, act, seen, mut out)
         .PickSkill(skill) => {
             // Without a project there is no message for it to go into.
@@ -1344,14 +1382,16 @@ fn on_msg(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         .SetDropHovered(hovered) => s.pane.set_drop_hovered(hovered)
         .AnswerPermission { thread_id, request_id, option_id } => {
             if s.is_question_new { return }
-            if s.pane.take_permission(thread_id, request_id) is .Some(_) {
-                if desk.project_dir() is .Some(dir) {
+            if desk.project_dir() is .Some(dir) {
+                // It is asked again if the answer doesn't arrive.
+                let tag = s.new_message_tag(TAG_PERMISSION)
+                if s.pane.hold_permissions(thread_id, .Some(request_id.clone()), tag) {
                     let opt_json = match option_id {
                         .Some(id) => zonda_ui.json_text(id),
                         .None => "null",
                     }
                     let body = "{\"project_dir\":${zonda_ui.json_text(dir)},\"thread_id\":${zonda_ui.json_text(thread_id)},\"request_id\":${zonda_ui.json_text(request_id)},\"option_id\":${opt_json}}"
-                    out.call_project_edit(desk, TAG_PERMISSION, "/v1/chats/permission", .Some(move body))
+                    out.call_project_edit(desk, tag, "/v1/chats/permission", .Some(move body))
                 }
             }
         }
@@ -1375,7 +1415,7 @@ fn on_msg(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
                 out.ask(.CompareTurn { thread_id: thread_id.clone(), turn_id: turn_id.clone(), link, says: turn_words(s, turn_id, desk) })
             }
         }
-        .UndoTurn { thread_id, turn_id } => trigger_undo_turn(mut s, thread_id, turn_id, desk, mut out)
+        .UndoTurn { thread_id, turn_id } => go_back(mut s, GoingBack { thread_id: thread_id.clone(), turn_id: turn_id.clone(), side: .Before }, false, desk, mut out)
         .ScrollTurns { dy, view_h } => scroll_turns(mut s, dy, view_h)
         .ScrollStep { tool_call_id, y } => s.pane.scroll_step(tool_call_id, y)
         .BeginOptimisticTurn { thread_id, turn_id, turn_index, prompt, started_at, attachments } => {
@@ -1402,7 +1442,8 @@ fn on_msg(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
             }
         }
         .ComposerInput(txt) => s.set_draft(txt)
-        .SubmitComposer => if must_wait(s, desk) { s.hold_composer(desk, mut out) } else { submit_composer(mut s, desk, mut out) }
+        // What is written stays in the box until somebody is there to take it.
+        .SubmitComposer => if is_offline(desk) { s.reconnect(desk, mut out) } else if must_wait(s, desk) { s.hold_composer(desk, mut out) } else { submit_composer(mut s, desk, mut out) }
         .ToggleModelPicker => toggle_overlay_at(mut s, .ModelPicker, .None)
         .ToggleModelPickerAt(rect) => toggle_overlay_at(mut s, .ModelPicker, s.anchor_of_choice(rect))
         .ToggleEffortPicker => toggle_overlay_at(mut s, .EffortPicker, .None)
@@ -1474,6 +1515,8 @@ fn hear_event(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out:
             s.turn_just_sent = false
             s.turn_scroll_y = 0.0
             s.undo_in_flight = false
+            s.going_back = .None
+            s.is_reconnecting = false
             s.list_open = false
             s.list_search = ""
             s.naming = .None
@@ -1491,6 +1534,7 @@ fn hear_event(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out:
             bootstrap_chat(mut s, desk, mut out)
         }
         .Connected => {
+            s.is_reconnecting = false
             s.apply_launch(desk)
             bootstrap_chat(mut s, desk, mut out)
         }
@@ -1551,6 +1595,11 @@ fn hear_event(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out:
                 s.starting = .None
             } else if tag == TAG_CANCEL {
                 s.pane.set_cancel_requested(false)
+                s.pane.give_back_permissions(tag)
+            } else if tag.starts_with(TAG_PERMISSION) {
+                s.pane.give_back_permissions(tag)
+            } else if tag == TAG_RECONNECT {
+                s.is_reconnecting = false
             } else if tag.starts_with(TAG_PROMPT) {
                 if s.take_sent(tag) is .Some(refused) { come_back(mut s, desk, mut out, move refused, "") }
             } else if tag == TAG_CONFIG_START || config_tag_profile(tag).is_some() {
@@ -1865,9 +1914,32 @@ priv fn handle_answer(
         }
         return
     }
-    if tag == TAG_PERMISSION {
-        if result is .Err(reason) {
-            s.pane.set_chat_error(.Some(what_failed(desk, reason)))
+    if tag == TAG_RECONNECT {
+        s.is_reconnecting = false
+        if result is .Err(reason) { s.pane.set_chat_error(.Some(what_failed(desk, reason))) }
+        return
+    }
+    if tag.starts_with(TAG_PERMISSION) {
+        match result {
+            .Ok(body) => match (try decode_chat_permission_ack(body)) {
+                .Ok(ack) => {
+                    if ack.answered { s.pane.let_go_of_permissions(tag); return }
+                    // Nobody waited for it, as far as the daemon knows. The question stays while its turn runs.
+                    s.pane.give_back_permissions(tag, true)
+                    if desk.is_open(ack.project_dir) {
+                        s.pane.set_chat_error(.Some(desk.say("chat-permission-not-taken")))
+                        request_refresh(mut s, desk, mut out)
+                    }
+                }
+                .Err(bad) => {
+                    s.pane.give_back_permissions(tag)
+                    s.pane.set_chat_error(.Some(what_failed(desk, "invalid chat permission JSON (expected ${bad.expected})")))
+                }
+            }
+            .Err(reason) => {
+                s.pane.give_back_permissions(tag)
+                s.pane.set_chat_error(.Some(what_failed(desk, reason)))
+            }
         }
         return
     }
@@ -1922,6 +1994,8 @@ priv fn handle_answer(
                         s.pane.list_thread(snap.thread)
                         s.pane.apply_thread_snapshot(move snap.thread, snap.live_sequence, snap.continues_with)
                         if switched {
+                            s.going_back = .None
+                            s.learn_choices(desk, mut out)
                             s.show_end()
                             let i: u64 = 0
                             while i < s.unsent.len() {
@@ -1998,6 +2072,7 @@ priv fn handle_answer(
                             if one.is_lost || !one.wants_cancel || one.project_dir != resp.project_dir || one.thread_id != .Some(resp.thread_id.clone()) { continue }
                             if resp.cancelled { one.wants_cancel = false } else { was_early = true }
                         }
+                        if resp.cancelled { s.pane.let_go_of_permissions(tag) } else { s.pane.give_back_permissions(tag) }
                         if was_early { return }
                         if !resp.cancelled && desk.is_open(resp.project_dir) && s.pane.active_thread() is .Some(active) && active.id == resp.thread_id {
                             // Nothing was running, whatever the pane shows.
@@ -2007,6 +2082,7 @@ priv fn handle_answer(
                     }
                     .Err(bad) => {
                         s.pane.set_cancel_requested(false)
+                        s.pane.give_back_permissions(tag)
                         let reason = "invalid chat cancel JSON (expected ${bad.expected})"
                         s.pane.set_chat_error(.Some(what_failed(desk, reason)))
                     }
@@ -2014,6 +2090,7 @@ priv fn handle_answer(
             }
             .Err(reason) => {
                 s.pane.set_cancel_requested(false)
+                s.pane.give_back_permissions(tag)
                 s.pane.set_chat_error(.Some(what_failed(desk, reason)))
             }
         }
