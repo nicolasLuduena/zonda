@@ -26,6 +26,12 @@ pub enum Change {
     BrandColor(str)
     BrandFont(str)
     Effect { id: str, on: bool }
+    /// A number of a built-in filter that is on.
+    FilterNumber { dial: Dial, value: f32 }
+    Blend(zonda.doc.BlendMode)
+    /// The color table in this file of the project, or none.
+    Lut(Option<str>)
+    Matte(Option<zonda.doc.TrackMatte>)
     /// A caption style for the whole track that the clip is on.
     Captions(str)
     Duplicate
@@ -35,7 +41,10 @@ pub enum Change {
 }
 
 /// The built-in effects for a layer or a clip, and the words for each.
-pub const EFFECTS: [(str, str); 2] = [("color-grade", "edit-effect-grade"), ("vignette", "edit-effect-vignette")]
+pub const EFFECTS: [(str, str); 3] = [
+    (zonda.presets.SHADER_FILTER_COLOR_GRADE_ID, "edit-effect-grade"), (zonda.presets.SHADER_FILTER_VIGNETTE_ID, "edit-effect-vignette")
+    (zonda.presets.SHADER_FILTER_AGX_TONE_MAP_ID, "edit-effect-film")
+]
 
 /// The layer or the clip that is picked in the open project.
 pub fn picked(desk: zonda_ui.Desk) -> Option<Picked> {
@@ -57,9 +66,9 @@ pub fn make(change: Change, on: Picked, desk: zonda_ui.Desk) -> Option<zonda_ui.
         .Layer(at) => {
             let .Some(layer) = find_static_layer(m.project, at) else { return .None }
             if layer.locked && !(change is .Shown(_) | .Locked(_)) { return .None }
-            change_layer(change, at, layer, m.project, desk)
+            change_layer(change, on, at, layer, m.project, desk)
         }
-        .Clip { composition_id, track_id, clip_id } => change_clip(change, composition_id, track_id, clip_id, m.project, desk)
+        .Clip { composition_id, track_id, clip_id } => change_clip(change, on, composition_id, track_id, clip_id, m.project, desk)
     }
     zonda_ui.Choice.of("inspector-edit", in_words(change, desk), tx)
 }
@@ -80,6 +89,15 @@ priv fn in_words(change: Change, desk: zonda_ui.Desk) -> str {
         .Radius(_) => desk.say("inspector-shape-corner-radius-label")
         .BrandColor(id) | .BrandFont(id) => variable_name(id, desk)
         .Effect { id, .. } => effect_name(id, desk)
+        .FilterNumber { dial, value } => match dial {
+            .Exposure => "${desk.say("edit-film-exposure")} ${format_ev(value)}"
+            .Contrast => "${desk.say("edit-film-contrast")} ${format_times(value)}"
+            .Shoulder => "${desk.say("edit-film-shoulder")} ${percent(value)}"
+            _ => "${desk.say("edit-strength")} ${percent(value)}"
+        }
+        .Blend(mode) => desk.say(blend_key(mode))
+        .Lut(path) => if path is .Some(p) { zonda_ui.folder_name(p) } else { desk.say("edit-tx-lut-off") }
+        .Matte(matte) => if matte is .Some(m) { desk.say(matte_key(m.mode)) } else { desk.say("edit-tx-matte-off") }
         .Captions(id) => caption_style_name(id, desk)
         .Duplicate => desk.say("edit-duplicate")
         .Delete => desk.say("edit-delete")
@@ -170,7 +188,7 @@ pub fn shown_opacity(project: zonda.doc.Project, at: LayerRef, opacity: f32) -> 
     if bound(project, at, .Opacity) is .Some(.Scalar(o)) { o } else { opacity }
 }
 
-priv fn change_layer(change: Change, at: LayerRef, layer: zonda.doc.Layer, project: zonda.doc.Project, desk: zonda_ui.Desk) -> Option<zonda.proto.Transaction> {
+priv fn change_layer(change: Change, on: Picked, at: LayerRef, layer: zonda.doc.Layer, project: zonda.doc.Project, desk: zonda_ui.Desk) -> Option<zonda.proto.Transaction> {
     match change {
         .Place(to) => if to == layer.transform { .None } else { build_inspector_transform_tx(at, to, desk.say("inspector-tx-transform-layer")) }
         .Opacity(o) => {
@@ -208,7 +226,8 @@ priv fn change_layer(change: Change, at: LayerRef, layer: zonda.doc.Layer, proje
             if !(project.variables.get_view(id) is .Some(v) && v.value is .Font(_)) { return .None }
             follow(id, at, .TextFontFamily, [], project, desk)
         }
-        .Effect { id, on } => change_effect(id, on, .PageLayer { composition_id: at.composition_id.clone(), page_id: at.page_id.clone(), layer_id: at.layer_id.clone() }, project, desk)
+        .Effect { id, on: yes } => change_effect(id, yes, on, project, desk)
+        .FilterNumber { .. } | .Blend(_) | .Lut(_) | .Matte(_) => change_joined(change, on, project, desk)
         .Captions(_) => .None
         .Duplicate => duplicate(at, layer, project, desk)
         .Delete => one(desk.say("edit-delete"), .RemoveLayer { composition_id: at.composition_id.clone(), page_id: at.page_id.clone(), layer_id: at.layer_id.clone() })
@@ -340,10 +359,12 @@ priv fn duplicate(at: LayerRef, layer: zonda.doc.Layer, project: zonda.doc.Proje
 
 const COPY_ASIDE: f32 = 24.0
 
-priv fn change_clip(change: Change, composition_id: str, track_id: str, clip_id: str, project: zonda.doc.Project, desk: zonda_ui.Desk) -> Option<zonda.proto.Transaction> {
+priv fn change_clip(change: Change, on: Picked, composition_id: str, track_id: str, clip_id: str, project: zonda.doc.Project, desk: zonda_ui.Desk) -> Option<zonda.proto.Transaction> {
     match change {
         .Opacity(o) => if clip_opacity(project, composition_id, track_id, clip_id) is .Some(now) && percent(o) == percent(now) { .None } else { build_inspector_clip_opacity_tx(composition_id, track_id, clip_id, o, desk.say("inspector-tx-clip-opacity")) }
-        .Effect { id, on } => change_effect(id, on, .TrackClip { composition_id: composition_id.clone(), track_id: track_id.clone(), clip_id: clip_id.clone() }, project, desk)
+        // An effect works on a picture, which sound and captions have none of.
+        .Effect { id, on: yes } => if joined(project, on) is .None { .None } else { change_effect(id, yes, on, project, desk) }
+        .FilterNumber { .. } | .Blend(_) | .Lut(_) | .Matte(_) => change_joined(change, on, project, desk)
         .Captions(id) => {
             if caption_style_of(project, composition_id, track_id) == .Some(id.clone()) { return .None }
             for style in caption_styles() {
@@ -375,75 +396,32 @@ pub fn caption_style_of(project: zonda.doc.Project, composition_id: str, track_i
 }
 
 /// The effects that are on this layer or clip, by the id of their shader.
-pub fn effects_on(project: zonda.doc.Project, on: Picked) -> Vec<str> {
-    let ids: Vec<str> = []
-    let .Ok(.Some(ext)) = (try zonda.doc.read_shader_effects_ext(project)) else { return ids }
-    let (all, a, b, c) = match on {
-        .Layer(at) => (ext.layer_filters, at.composition_id.clone(), at.page_id.clone(), at.layer_id.clone())
-        .Clip { composition_id, track_id, clip_id } => (ext.clip_filters, composition_id.clone(), track_id.clone(), clip_id.clone())
-    }
-    if all.get_view(a) is .Some(in_comp) && in_comp.get_view(b) is .Some(in_page) && in_page.get_view(c) is .Some(filters) {
-        for f in filters.view_of() { if f.enabled { ids.push(f.shader_id.clone()) } }
-    }
-    ids
-}
+pub fn effects_on(project: zonda.doc.Project, on: Picked) -> Vec<str> { [f.shader_id.clone() for f in filters_on(project, on)] }
 
-priv fn change_effect(id: str, on: bool, target: zonda.presets.ShaderFilterTarget, project: zonda.doc.Project, desk: zonda_ui.Desk) -> Option<zonda.proto.Transaction> {
-    let at: Picked = match target {
-        .PageLayer { composition_id, page_id, layer_id } => .Layer(LayerRef { composition_id: composition_id.clone(), page_id: page_id.clone(), layer_id: layer_id.clone() })
-        .TrackClip { composition_id, track_id, clip_id } => .Clip { composition_id: composition_id.clone(), track_id: track_id.clone(), clip_id: clip_id.clone() }
-    }
-    if effects_on(project, at).contains(id) == on { return .None }
-    if on {
-        let .Ok(registry) = (try zonda.presets.PluginRegistry.builtin()) else { return .None }
-        let made = try registry.build_apply_shader_filter_transaction(id, project, zonda.presets.ApplyShaderFilterOptions { target: target.clone() })
-        return match move made { .Ok(tx) => .Some(move tx), .Err(_) => .None }
-    }
-    take_effect_off(id, at, project, desk)
-}
-
-priv fn take_effect_off(id: str, on: Picked, project: zonda.doc.Project, desk: zonda_ui.Desk) -> Option<zonda.proto.Transaction> {
-    let .Ok(.Some(now)) = (try zonda.doc.read_shader_effects_ext(project)) else { return .None }
-    let ext = now.clone()
-    match on {
-        .Layer(at) => drop_filter(mut ext.layer_filters, [at.composition_id.clone(), at.page_id.clone(), at.layer_id.clone()], id)
-        .Clip { composition_id, track_id, clip_id } => drop_filter(mut ext.clip_filters, [composition_id.clone(), track_id.clone(), clip_id.clone()], id)
-    }
-    let after = project.clone()
-    if (try zonda.doc.write_shader_effects_ext(mut after, ext)) is .Err(_) { return .None }
-    one(desk.say("edit-tx-effect-off"), .SetProjectExt { r#namespace: zonda.doc.SHADER_EFFECTS_EXT_NAMESPACE.clone(), value: after.ext.lookup(zonda.doc.SHADER_EFFECTS_EXT_NAMESPACE) })
-}
-
-priv fn drop_filter(mut all: Map<str, Map<str, Map<str, Vec<zonda.doc.ShaderFilterBinding>>>>, at: [str; 3], id: str) {
-    let (a, b, c) = (at[0].clone(), at[1].clone(), at[2].clone())
-    let .Some(in_comp) = all.remove(a) else { return }
-    if in_comp.remove(b) is .Some(in_page) {
-        if in_page.remove(c) is .Some(filters) {
-            let rest: Vec<zonda.doc.ShaderFilterBinding> = []
-            for f in filters { if f.shader_id != id { rest.push(f.clone()) } }
-            if !rest.is_empty() { in_page.insert(c.clone(), move rest) }
-        }
-        if !in_page.is_empty() { in_comp.insert(b.clone(), move in_page) }
-    }
-    if !in_comp.is_empty() { all.insert(a.clone(), move in_comp) }
+priv fn change_effect(id: str, yes: bool, on: Picked, project: zonda.doc.Project, desk: zonda_ui.Desk) -> Option<zonda.proto.Transaction> {
+    if effects_on(project, on).contains(id) == yes { return .None }
+    if yes { return apply_filter(id, on, .None, project, desk.say_about("edit-effect-add", "name", effect_name(id, desk))) }
+    let .Some(all) = every_filter(project, on) else { return .None }
+    with_filters(project, on, [f.clone() for f in all if f.shader_id != id], desk.say("edit-tx-effect-off"))
 }
 
 // ---- Numbers that are pulled
 
 /// A number of what is picked, with a slider of its own.
 @derive(Copy, Eq, Show)
-pub enum Dial { Size, Opacity, X, Y, Scale, Rotation, StrokeWidth, Radius, Angle }
+pub enum Dial { Size, Opacity, X, Y, Scale, Rotation, StrokeWidth, Radius, Angle, Exposure, Contrast, Shoulder, FilmStrength, LutStrength }
 
 /// `value` for this number, as a change of what is picked now.
 pub fn dial_change(dial: Dial, value: f32, on: Picked, desk: zonda_ui.Desk) -> Option<Change> {
     if dial is .Opacity { return .Some(.Opacity(std.f32.clamp(value, 0.0f32, 1.0f32))) }
+    if dial.knob() is .Some(_) { return .Some(.FilterNumber { dial, value }) }
     let .Layer(at) = on else { return .None }
     let .Some(m) = desk.mirror else { return .None }
     let .Some(layer) = find_static_layer(m.project, at) else { return .None }
     let place = layer.transform
     match dial {
         .Size => .Some(.FontSize(value))
-        .Opacity => .None
+        .Opacity | .Exposure | .Contrast | .Shoulder | .FilmStrength | .LutStrength => .None
         .X => .Some(.Place(zonda.doc.Transform2D { x: value, ..place }))
         .Y => .Some(.Place(zonda.doc.Transform2D { y: value, ..place }))
         .Rotation => .Some(.Place(zonda.doc.Transform2D { rotation_deg: normalize_rotation_deg(value), ..place }))

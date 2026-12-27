@@ -142,25 +142,26 @@ priv fn write_compositing_fields(blend_mode: BlendMode, track_matte: Option<Trac
     }
 }
 
+/// The layers of the page that are cut out, each with the one that cuts it.
+priv fn Page.matte_sources(p: Page) -> Vec<(str, Vec<str>)> {
+    let sources: Vec<(str, Vec<str>)> = []
+    for layer in p.layers { if layer.track_matte is .Some(m) { sources.push((layer.id.clone(), [m.source_id.clone()])) } }
+    sources
+}
+
 /// Every matte of the page names another of its layers, and no chain of them closes or gets too long.
 pub fn Page.validate_mattes(p: Page) fails { DocError } {
-    let sources: Vec<(str, Vec<str>)> = []
-    let ids: Set<str> = Set.new()
-    for layer in p.layers {
-        let _ = ids.insert(layer.id.clone())
-        if layer.track_matte is .Some(m) { sources.push((layer.id.clone(), [m.source_id.clone()])) }
-    }
+    let sources = p.matte_sources()
     if sources.is_empty() { return }
+    let ids: Set<str> = Set.new()
+    for layer in p.layers { let _ = ids.insert(layer.id.clone()) }
     validate_matte_graph(sources, ids, "layer", "layer.track_matte")?
 }
 
-/// Every matte of the timeline names another of its tracks. A track counts as cut by the sources of all its clips,
-/// also of clips that never play together, so that moving a clip in time can't close a circle.
-pub fn Timeline.validate_mattes(tl: Timeline) fails { DocError } {
+/// The tracks of the timeline with clips that are cut out, each with all the tracks that cut one of them.
+priv fn Timeline.matte_sources(tl: Timeline) -> Vec<(str, Vec<str>)> {
     let sources: Vec<(str, Vec<str>)> = []
-    let ids: Set<str> = Set.new()
     for track in tl.tracks {
-        let _ = ids.insert(track.id.clone())
         let from: Vec<str> = []
         let named: Set<str> = Set.new()
         for clip in track.clips {
@@ -168,7 +169,16 @@ pub fn Timeline.validate_mattes(tl: Timeline) fails { DocError } {
         }
         if !from.is_empty() { sources.push((track.id.clone(), move from)) }
     }
+    sources
+}
+
+/// Every matte of the timeline names another of its tracks. A track counts as cut by the sources of all its clips,
+/// also of clips that never play together, so that moving a clip in time can't close a circle.
+pub fn Timeline.validate_mattes(tl: Timeline) fails { DocError } {
+    let sources = tl.matte_sources()
     if sources.is_empty() { return }
+    let ids: Set<str> = Set.new()
+    for track in tl.tracks { let _ = ids.insert(track.id.clone()) }
     validate_matte_graph(sources, ids, "track", "clip.track_matte")?
 }
 
@@ -206,6 +216,47 @@ priv fn validate_matte_graph(sources: Vec<(str, Vec<str>)>, ids: Set<str>, kind:
         }
         open = move next
     }
+}
+
+/// The layers of a valid page that can cut `layer_id` out, in their order: not itself, none that it cuts out, also by
+/// way of others, and none that would make a chain too long.
+pub fn Page.matte_candidates(p: Page, layer_id: str) -> Vec<str> {
+    possible_matte_sources(p.matte_sources(), [l.id.clone() for l in p.layers], layer_id)
+}
+
+/// The same for the tracks of a valid timeline and a clip on `track_id`.
+pub fn Timeline.matte_candidates(tl: Timeline, track_id: str) -> Vec<str> {
+    possible_matte_sources(tl.matte_sources(), [t.id.clone() for t in tl.tracks], track_id)
+}
+
+priv fn possible_matte_sources(sources: Vec<(str, Vec<str>)>, ids: Vec<str>, target: str) -> Vec<str> {
+    // Round by round, what the target cuts out, what that cuts out, and so on: `above` rounds in all.
+    let behind: Set<str> = Set.new()
+    let _ = behind.insert(target.clone())
+    let last: Set<str> = Set.new()
+    let _ = last.insert(target.clone())
+    let above: u64 = 0
+    while above < MAX_MATTE_CHAIN {
+        let next: Set<str> = Set.new()
+        for (id, from) in sources {
+            if from.any(|s| last.contains(s)) { let _ = next.insert(id.clone()); let _ = behind.insert(id.clone()) }
+        }
+        if next.is_empty() { break }
+        above += 1
+        last = move next
+    }
+    // How many sources follow each other below each one that is cut out itself.
+    let below: Map<str, u64> = Map.new()
+    for _ in 0..MAX_MATTE_CHAIN {
+        for (id, from) in sources {
+            let most: u64 = 0
+            for source in from { most = std.num.max(most, below.lookup(source) ?? 0) }
+            below.insert(id.clone(), most + 1)
+        }
+    }
+    let out: Vec<str> = []
+    for id in ids { if !behind.contains(id) && above + 1 + (below.lookup(id) ?? 0) <= MAX_MATTE_CHAIN { out.push(id.clone()) } }
+    out
 }
 
 /// Whether a layer of the page is cut out by `source_id`.

@@ -39,6 +39,16 @@ pub struct State {
     fit: Option<Fit> = .None
     /// Whether what is seldom needed shows.
     pub more: bool = false
+    /// The list that is open.
+    pub picker: Option<Picker> = .None
+    looks: Option<Looks> = .None
+    /// What was picked when they were opened.
+    folds_for: str = ""
+    /// What the color table is for that is being chosen in the system's dialog.
+    lut_pick: Option<LutImport> = .None
+    /// Color tables that the daemon is copying, at most one for each project.
+    lut_sent: Vec<LutImport> = []
+    lut_count: u64 = 0
 }
 
 @derive(Eq, Show)
@@ -75,6 +85,10 @@ pub enum Msg {
     /// Escape: the number stays as it was.
     DropPull
     More(bool)
+    Looks { on: Picked, open: bool }
+    /// Opens this list, or closes the one that is open.
+    Pick(Option<Picker>)
+    ChooseLut(Picked)
     RemoveBackground { composition_id: str, page_id: str, layer_id: str }
     RemoveBackgroundSelected
     /// For a text to read.
@@ -100,6 +114,10 @@ pub fn State.clear_for_project_switch(mut s: State) {
     s.pen_for = .None
     s.pen.start("")
     s.waiting.clear()
+    s.picker = .None
+    s.looks = .None
+    // What the daemon copies goes on: its answer is known by its tag.
+    s.lut_pick = .None
 }
 
 priv fn State.clear_jobs(mut s: State) {
@@ -124,7 +142,12 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
     match msg {
         .Point { on, change } => if !s.is_pulling() && !(s.pen.words is .Written) { out.point(make(change, on, desk)) } else { out.ask(.Pointed) }
         .Leave => if !s.is_pulling() && !(s.pen.words is .Written) { out.ask(.EndPreview) }
-        .Keep { on, change } => keep(mut s, on, change, desk, mut out)
+        .Keep { on, change } => {
+            if change is .Blend(_) | .Matte(_) { s.picker = .None }
+            // What is taken off by hand leaves its place open.
+            if change is .Lut(_) | .Matte(_) { s.looks = .Some(Looks { on: on.clone(), open: true, active: true }) }
+            keep(mut s, on, change, desk, mut out)
+        }
         .Pull { on, dial, turn } => pull(mut s, on, dial, turn, desk, mut out)
         .Write { act, seen } => {
             let came = s.pen.act(act, seen, TAG_WORDS, mut out)
@@ -145,6 +168,9 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         .TryAgain => { out.ask(.Say("")); keep_words(mut s, desk, mut out) }
         .DropPull => { s.pulled = .None; out.ask(.EndPreview) }
         .More(yes) => s.more = yes
+        .Looks { on, open } => s.looks = .Some(Looks { on: on.clone(), open, active: desk.mirror is .Some(m) && has_looks(m.project, on) })
+        .Pick(which) => { s.picker = which; out.ask(.EndPreview) }
+        .ChooseLut(on) => choose_lut(mut s, on, desk, mut out)
         .RemoveBackground { composition_id, page_id, layer_id } =>
             trigger_remove_background(mut s, composition_id, page_id, layer_id, desk, mut out)
         .RemoveBackgroundSelected =>
@@ -179,7 +205,10 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             s.clear_jobs()
             s.preview_transform = .None
             s.pending_matte_dirs.clear()
+            s.lut_sent.clear()
         }
+        .Unpicked { tag } => if tag == TAG_PICK_LUT { s.lut_pick = .None }
+        .Picked { tag, paths } => if tag == TAG_PICK_LUT { lut_picked(mut s, paths, desk, mut out) }
         .EventsMissed => {
             if desk.is_connected() && desk.mirror is .Some(_) && !s.jobs_list_in_flight && desk.commands_json != "" {
                 request_media_jobs(mut s, desk, mut out)
@@ -208,7 +237,8 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
                 }
             } else if tag == TAG_LIST_JOBS {
                 s.jobs_list_in_flight = false
-            } else if tag == TAG_EDIT { arrived(mut s, desk, mut out) }
+            } else if tag.starts_with(TAG_IMPORT_LUT) { s.lut_sent.retain(|l| l.tag != tag) }
+            else if tag == TAG_EDIT { arrived(mut s, desk, mut out) }
             else if tag == TAG_KEEP_WORDS { words_answered(mut s, false, desk, mut out) }
         }
         _ => {}
@@ -472,6 +502,8 @@ priv fn handle_answer(
         return
     }
     if tag == TAG_EDIT { arrived(mut s, desk, mut out); return }
+    if tag == TAG_PICK_LUT { s.lut_pick = .None; if result is .Err(_) { out.ask(.Say(desk.say("edit-lut-why-other"))) }; return }
+    if tag.starts_with(TAG_IMPORT_LUT) { lut_answered(mut s, tag, result, desk, mut out); return }
     if tag == TAG_KEEP_WORDS { words_answered(mut s, result is .Ok(_), desk, mut out); return }
     if tag == TAG_MATTE_SEGMENT {
         if s.pending_matte_dirs.try_remove(0) is .Some(req_dir) {

@@ -73,7 +73,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
 - **`view`** draws. Texts come from `desk.say("key")`. Name each widget with `probe.name` (ADR 0006): tests and scripts find it by that name, so keep it when the look changes.
 - **`on`** gets the panel's own messages. To change anything outside the panel, it asks: `out.ask(.SelectLayer(..))`, `out.ask(.Edit { tag, transaction })`, `out.call_project(desk, tag, route, body)`.
 - **Every frame builds the view anew**, so a view never goes through the whole project, reads a file or measures a long text. Put what comes from the whole project into `ProjectFacts` (`desk.facts`), and build only the `rows_on_screen` of a list that can get long, with `Shell.note_lists` telling the panel what shows.
-- **`hear`** gets the answers under the same `tag` (`.Answer`, `.Refused`, `.Picked`), and what concerns everyone (`.ProjectChanged`, `.Synced`, `.Live`, …). Drop what belongs to the old project on `.ProjectChanged`, and what you wait for on `.Disconnected`.
+- **`hear`** gets the answers under the same `tag` (`.Answer`, `.Refused`, `.Picked`, or `.Unpicked` when nothing was chosen), and what concerns everyone (`.ProjectChanged`, `.Synced`, `.Live`, …). Drop what belongs to the old project on `.ProjectChanged`, and what you wait for on `.Disconnected`.
 
 Good to know:
 
