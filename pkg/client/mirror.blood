@@ -150,12 +150,6 @@ pub fn ReadOnlyMirror.consume_local_tx_echo(mut m: ReadOnlyMirror, ev: WsEvent) 
     true
 }
 
-/// Default no-op incremental diff applier used before `zonda.engine` supplies op application:
-/// returns `None` so every diff triggers a full authenticated snapshot resync.
-pub fn fallback_snapshot_only(_project_json: str, _diff_json: str) -> Option<str> {
-    .None
-}
-
 /// Reconciles an incoming [`WsEvent`] using the default snapshot-fallback behavior.
 ///
 /// Returns `Ok(None)` for events not affecting this project's mirror (`Hello`, unrelated projects,
@@ -165,7 +159,7 @@ pub fn ReadOnlyMirror.reconcile_ws_event(
     client: DaemonClient,
     ev: WsEvent,
 ) -> Option<MirrorSyncOutcome> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClientError } {
-    m.reconcile_ws_event_with(client, ev, fallback_snapshot_only)?
+    m.reconcile_ws_event_with(client, ev, |_pj: str, _dj: str| -> Option<str> { .None })?
 }
 
 /// Reconciles an incoming [`WsEvent`] with a caller-provided incremental diff applier
@@ -248,9 +242,7 @@ pub fn ReadOnlyMirror.reconcile_tx_response(
     client: DaemonClient,
     tx_response_json: str,
 ) -> MirrorSyncOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClientError } {
-    m.reconcile_tx_response_with(client, tx_response_json, |pj: str, dj: str| -> Option<str> {
-        fallback_snapshot_only(pj, dj)
-    })?
+    m.reconcile_tx_response_with(client, tx_response_json, |_pj: str, _dj: str| -> Option<str> { .None })?
 }
 
 /// Strictly parses a `TxResponse` JSON payload returned by `POST /v1/projects/tx`, `/undo`, or
@@ -749,61 +741,16 @@ priv fn fetch_transcript_docs_bounded(
     project_dir: str,
     project_json: str,
 ) -> Map<str, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClientError } {
-    let docs: Map<str, str> = Map.new()
-    let total_bytes: u64 = 0u64
-    let cur: std.json.Cursor = std.json.Cursor.new(project_json)
-    let tr_opt: Option<std.json.Cursor> = try { cur.get_field("transcripts")? } catch {
-        std.json.Bad { .. } => .None,
-    }
-    let .Some(tr_cur) = tr_opt else { return docs }
-    let tr_kind: std.json.Kind = try { tr_cur.kind()? } catch {
-        std.json.Bad { .. } => return docs,
-    }
-    if !(tr_kind is .Object) {
-        return docs
-    }
-
-    let iter: std.json.Cursor = tr_cur
-    loop {
-        if docs.len() >= MAX_MIRROR_TRANSCRIPT_DOCS {
-            break
-        }
-        let nf: Option<std.json.Field> = try { iter.next_field()? } catch {
-            std.json.Bad { .. } => break,
-        }
-        let .Some(f) = nf else { break }
-        let tid: str = try { f.key_str()? } catch { std.json.Bad { .. } => continue }
-        if (try docs.get(tid)) is .Ok(_) {
-            continue
-        }
-        if (try validate_identifier(tid, "transcript_id")) is .Err(_) {
-            continue
-        }
-        let asset_bytes: u64 = read_transcript_asset_size_bytes(f.value)
-        if saturating_add_u64(total_bytes, asset_bytes) > MAX_MIRROR_TRANSCRIPT_TOTAL_BYTES {
-            continue
-        }
-        let fetched: Result<Option<str>, ClientError> = try {
-            Result<Option<str>, ClientError>.Ok(fetch_single_transcript_doc(client, project_dir, tid)?)
-        } catch {
-            err => Result<Option<str>, ClientError>.Err(err),
-        }
-        match fetched {
-            .Ok(.Some(doc_json)) => {
-                if (try validate_transcript_doc_json(doc_json)) is .Err(_) {
-                    continue
-                }
-                let doc_bytes: u64 = if doc_json.len() > asset_bytes { doc_json.len() } else { asset_bytes }
-                if saturating_add_u64(total_bytes, doc_bytes) > MAX_MIRROR_TRANSCRIPT_TOTAL_BYTES {
-                    continue
-                }
-                total_bytes = saturating_add_u64(total_bytes, doc_bytes)
-                docs.insert(move tid, move doc_json)
-            },
-            .Ok(.None) => (),
-            .Err(ClientError.Transport { reason }) => fail ClientError.Transport { reason },
-            .Err(_) => (),
-        }
-    }
-    docs
+    fetch_transcript_docs_with(
+        project_json,
+        MAX_MIRROR_TRANSCRIPT_DOCS,
+        MAX_MIRROR_TRANSCRIPT_TOTAL_BYTES,
+        |tid: str| -> Result<Option<str>, ClientError> {
+            try {
+                Result<Option<str>, ClientError>.Ok(fetch_single_transcript_doc(client, project_dir, tid)?)
+            } catch {
+                err => Result<Option<str>, ClientError>.Err(err),
+            }
+        },
+    )?
 }

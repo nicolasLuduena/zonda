@@ -107,7 +107,7 @@ pub fn ExternalMcpServer.validate(s: ExternalMcpServer) fails { AcpError } {
             let seen_headers: Set<str> = Set.new()
             for k in sorted_string_keys(headers) {
                 let .Some(v) = headers.lookup(k) else { continue }
-                if trim_whitespace(k).is_empty() || ext_header_name_invalid(k) {
+                if trim_whitespace(k).is_empty() || header_name_invalid(k) {
                     fail AcpError.InvalidExternalMcp {
                         field: "headers",
                         reason: "HTTP header name is invalid",
@@ -231,16 +231,6 @@ pub fn ExternalMcpServer.redacted(s: ExternalMcpServer) -> RedactedExternalMcpSe
     }
 }
 
-/// Resolves `${env:VAR}` and `${secret:KEY}` references strictly in memory and returns an
-/// ACP wire [[McpServerConfig]] validated for `session/new`.
-pub fn ExternalMcpServer.resolve_to_mcp_config(
-    s: ExternalMcpServer,
-    lookup: |SecretRefKind, str| -> Option<str>,
-) -> McpServerConfig fails { AcpError } {
-    let (cfg, _) = s.resolve_to_mcp_config_with_secrets(lookup)?
-    cfg
-}
-
 /// Resolves `${env:VAR}` and `${secret:KEY}` references strictly in memory, returning both
 /// the validated [[McpServerConfig]] and the deduplicated sorted list of secret/credential values
 /// that must be scrubbed from persisted chat logs, events, answers, MCP outputs, and diagnostics.
@@ -296,7 +286,7 @@ pub fn ExternalMcpServer.resolve_to_mcp_config_with_secrets(
                 if had_refs {
                     collect_template_literal_secrets(raw_v, secret_key, mut sensitive)
                 }
-                collect_resolved_stdio_secret_material(k, resolved, secret_key, mut sensitive)
+                collect_resolved_stdio_secret_material(resolved, secret_key, mut sensitive)
                 resolved_env.insert(k.clone(), resolved)
             }
             .Stdio { command: command.clone(), args: args.clone(), env: resolved_env }
@@ -384,29 +374,7 @@ pub fn ExternalMcpRegistry.get(r: ExternalMcpRegistry, name: str) -> Option<Exte
 /// Validates and inserts or updates an External MCP Server (matching existing entries
 /// case-insensitively on `name`).
 pub fn ExternalMcpRegistry.upsert(mut r: ExternalMcpRegistry, move server: ExternalMcpServer) fails { AcpError } {
-    server.validate()?
-    for i in 0..r.servers.len() {
-        if ascii_eq_ignore_case(r.servers[i].name, server.name) {
-            r.servers[i] = move server
-            return ()
-        }
-    }
-    if r.servers.len() >= DEFAULT_MAX_EXTERNAL_MCP_SERVERS {
-        fail AcpError.TooManyExternalMcpServers {
-            actual: r.servers.len() + 1,
-            max: DEFAULT_MAX_EXTERNAL_MCP_SERVERS,
-        }
-    }
-    r.servers.push(move server)
-}
-
-/// Validates and inserts or updates an External MCP Server while preserving existing
-/// headers or environment variables when editing a server with the same transport kind.
-pub fn ExternalMcpRegistry.upsert_preserving_secrets(
-    mut r: ExternalMcpRegistry,
-    move server: ExternalMcpServer,
-) -> ExternalMcpServer fails { AcpError } {
-    r.upsert_editing(.None, move server, .PreserveExisting)?
+    let _ = r.upsert_editing(.None, move server, .ReplaceAll)?
 }
 
 /// Validates and inserts, updates, or safely renames an External MCP Server.
@@ -644,16 +612,6 @@ pub fn ExternalMcpRegistry.redacted_servers(r: ExternalMcpRegistry) -> Vec<Redac
     out
 }
 
-/// Resolves all enabled servers into validated wire [[McpServerConfig]] entries for ACP
-/// `session/new`, skipping disabled servers.
-pub fn ExternalMcpRegistry.resolve_enabled_servers(
-    r: ExternalMcpRegistry,
-    lookup: |SecretRefKind, str| -> Option<str>,
-) -> Vec<McpServerConfig> fails { AcpError } {
-    let (configs, _) = r.resolve_enabled_servers_with_secrets(lookup)?
-    configs
-}
-
 /// Resolves all enabled servers into validated wire [[McpServerConfig]] entries alongside
 /// every deduplicated sensitive/resolved string value that must be scrubbed from persisted
 /// chat logs, events, answers, MCP outputs, and diagnostics.
@@ -678,7 +636,7 @@ pub fn ExternalMcpRegistry.resolve_enabled_servers_with_secrets(
 // ---- URL, SSRF, Args, and Name Validation Helpers ----
 
 priv fn validate_external_http_url(url: str, allow_insecure_loopback: bool) fails { AcpError } {
-    if url.is_empty() || contains_rust_control(url) || contains_ascii_whitespace(url) || contains_unicode_whitespace(url) {
+    if url.is_empty() || contains_rust_control(url) || has_rust_whitespace(url) {
         fail AcpError.InvalidExternalMcp {
             field: "url",
             reason: "External MCP HTTP URL cannot be empty or contain whitespace/control characters",
@@ -771,7 +729,7 @@ priv fn validate_strict_authority_port_and_host(authority: str) fails { AcpError
                 fail AcpError.InvalidExternalMcp { field: "url", reason: "invalid port delimiter after IPv6 host" }
             }
             let port_str = "${remainder[1..]}"
-            if !is_strict_nonzero_port(port_str) {
+            if !parse_nonzero_port(port_str) {
                 fail AcpError.InvalidExternalMcp { field: "url", reason: "invalid port in MCP URL (must be 1..=65535 without leading zeros)" }
             }
         }
@@ -780,7 +738,7 @@ priv fn validate_strict_authority_port_and_host(authority: str) fails { AcpError
     let host = match find_byte(authority, ':') {
         .Some(colon) => {
             let port_str = "${authority[colon + 1..]}"
-            if !is_strict_nonzero_port(port_str) {
+            if !parse_nonzero_port(port_str) {
                 fail AcpError.InvalidExternalMcp { field: "url", reason: "invalid port in MCP URL (must be 1..=65535 without leading zeros)" }
             }
             "${authority[..colon]}"
@@ -796,17 +754,6 @@ priv fn validate_strict_authority_port_and_host(authority: str) fails { AcpError
     ()
 }
 
-priv fn is_strict_nonzero_port(raw: str) -> bool {
-    if raw.is_empty() || raw.len() > 5 || (raw.len() > 1 && raw.byte(0) == '0') { return false }
-    let n: u64 = 0
-    for i in 0..raw.len() {
-        let b = raw.byte(i)
-        if !is_ascii_digit(b) { return false }
-        n = n * 10u64 + (b - '0').to_u64()
-    }
-    n > 0u64 && n <= 65535u64
-}
-
 /// Rejects legacy/WHATWG non-canonical IPv4 host shorthands that bypass dotted-quad IPv4 checks,
 /// such as decimal integer (`2130706433`), hex (`0x7f000001`), octal (`0177.0.0.1`), or short
 /// dotted-numeric forms (`127.1`, `127.0.1`), while allowing canonical dotted-quad IPv4 (checked
@@ -816,14 +763,7 @@ priv fn is_noncanonical_numeric_ipv4_host(host: str) -> bool {
     if zonda.tools.parse_ipv4(host) is .Some(_) { return false }
     let labels = host.split(".")
     if labels.is_empty() { return false }
-    let last = labels[labels.len() - 1]
-    if is_numeric_ipv4_label(last) {
-        return true
-    }
-    let all_numeric = for lbl in labels {
-        if !is_numeric_ipv4_label(lbl) { break false }
-    } else { true }
-    all_numeric
+    is_numeric_ipv4_label(labels[labels.len() - 1])
 }
 
 priv fn is_numeric_ipv4_label(label: str) -> bool {
@@ -946,7 +886,7 @@ priv fn validate_external_mcp_name(name: str) fails { AcpError } {
         }
     }
     if name.contains("..") || name.contains("/") || name.contains("\\") || name.contains("\0")
-        || contains_rust_control(name) || contains_unicode_whitespace(name) {
+        || contains_rust_control(name) || has_rust_whitespace(name) {
         fail AcpError.InvalidExternalMcp {
             field: "name",
             reason: "server name contains forbidden whitespace, control, or path characters",
@@ -971,15 +911,6 @@ priv fn validate_external_mcp_name(name: str) fails { AcpError } {
     ()
 }
 
-priv fn ext_header_name_invalid(k: str) -> bool {
-    for ch in k.chars() {
-        if is_rust_control(ch) || is_ascii_whitespace_char(ch) || ch == 58u32 {
-            return true
-        }
-    }
-    false
-}
-
 // ---- Secret Reference Parsing & Resolution ----
 
 priv fn validate_secret_references(input: str, field: str) -> u64 fails { AcpError } {
@@ -987,9 +918,6 @@ priv fn validate_secret_references(input: str, field: str) -> u64 fails { AcpErr
     let ref_count: u64 = 0
     while find_sub_from(input, "$${", cursor) is .Some(start) {
         let body_start = start + 2
-        if body_start > input.len() {
-            fail AcpError.InvalidExternalMcp { field: field.clone(), reason: "unclosed secret reference" }
-        }
         let .Some(end) = find_byte_from_ext(input, '}', body_start) else {
             fail AcpError.InvalidExternalMcp { field: field.clone(), reason: "unclosed secret reference" }
         }
@@ -1104,7 +1032,7 @@ priv fn parse_secret_ref_body(body: str, field: str) -> (SecretRefKind, str) fai
     match scheme {
         "env" => {
             let b0 = key.byte(0)
-            let valid = ext_is_ascii_alpha(b0) || b0 == '_'
+            let valid = is_ascii_alpha(b0) || b0 == '_'
             if valid {
                 for i in 1..key.len() {
                     let b = key.byte(i)
@@ -1165,7 +1093,6 @@ priv fn collect_resolved_http_secret_material(resolved: str, mut sensitive: Map<
 /// credentials, auth-scheme tails, values under secret-like env keys, and non-trivial token-shaped
 /// custom-key literals, without over-scrubbing benign config words (`true`, `info`, `read`, `production`).
 priv fn collect_resolved_stdio_secret_material(
-    _key: str,
     resolved: str,
     secret_key: bool,
     mut sensitive: Map<str, bool>,
@@ -1299,7 +1226,7 @@ priv fn collect_uri_userinfo_credentials(value: str, mut sensitive: Map<str, boo
                 break
             }
         }
-        let valid_scheme = scheme_start < sep && ext_is_ascii_alpha(value.byte(scheme_start))
+        let valid_scheme = scheme_start < sep && is_ascii_alpha(value.byte(scheme_start))
         let after_scheme = sep + 3
         search_from = after_scheme
         if !valid_scheme { continue }
@@ -1340,10 +1267,6 @@ priv fn collect_uri_userinfo_credentials(value: str, mut sensitive: Map<str, boo
         }
     }
     found
-}
-
-priv fn ext_is_ascii_alpha(b: u8) -> bool {
-    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
 }
 
 priv fn find_byte_from_ext(s: str, ch: u8, from: u64) -> Option<u64> {

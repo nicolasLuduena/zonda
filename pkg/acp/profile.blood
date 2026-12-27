@@ -46,21 +46,6 @@ pub fn AgentProfileKind.encode_json(k: AgentProfileKind) -> str {
     std.json.encode(k.as_str())
 }
 
-pub fn AgentProfileKind.decode_json(text: str) -> AgentProfileKind fails { AcpError } {
-    let v = parse_json_strict(text)?
-    let .Some(s) = v.as_str() else {
-        fail AcpError.MalformedJson { class: "json Data", reason: "expected string for AgentProfileKind" }
-    }
-    match s {
-        "claude-code" => .ClaudeCode,
-        "gemini-cli" => .GeminiCli,
-        "codex" => .Codex,
-        "opencode" => .OpenCode,
-        "mock" => .Mock,
-        _ => fail AcpError.MalformedJson { class: "json Data", reason: "unknown AgentProfileKind `$s`" },
-    }
-}
-
 /// Configurable subprocess specification for launching an external ACP agent directly via OS argv.
 @derive(Eq)
 pub struct AgentProfile {
@@ -349,8 +334,8 @@ priv fn lookup_env_path_with_case(env: Map<str, str>, case_insensitive: bool) ->
     if !case_insensitive {
         return .None
     }
-    for k in profile_sorted_map_keys(env) {
-        if profile_ascii_lower(k) == "path" {
+    for k in sorted_string_keys(env) {
+        if std.text.ascii_lower_str(k) == "path" {
             if env.lookup(k) is .Some(v) {
                 return .Some(v)
             }
@@ -399,7 +384,7 @@ pub fn AgentProfile.validate(p: AgentProfile) fails { AcpError } {
         }
     }
 
-    for key in profile_sorted_map_keys(p.env) {
+    for key in sorted_string_keys(p.env) {
         if key.is_empty() || key.contains("=") || profile_has_nul(key) {
             fail AcpError.InvalidProfile {
                 field: "env",
@@ -478,7 +463,7 @@ pub fn find_program_with_extra_dirs(name: str, path_var: str, extra_dirs: Vec<st
     if dirs.is_empty() { return .None }
     let first_regular: Option<str> = .None
     let names: Vec<str> = if std.os.target() is .Windows {
-        let lower = profile_ascii_lower(name)
+        let lower = std.text.ascii_lower_str(name)
         if lower.ends_with(".exe") || lower.ends_with(".cmd") || lower.ends_with(".bat") || lower.ends_with(".com") {
             [name.clone()]
         } else {
@@ -532,7 +517,7 @@ fn resolve_spawn_program(profile: AgentProfile) -> str needs { std.sys.Env, std.
     let path = lookup_env_path(profile.env) ?? std.sys.Env.var("PATH") ?? ""
     match find_program_with_extra_dirs(name, path, standard_user_bin_dirs()) {
         .Some(found) => found,
-        .None => fail io_error_to_acp(name, std.sys.io(.NotFound, name)),
+        .None => fail acp_io_error(name, std.sys.io(.NotFound, name)),
     }
 }
 
@@ -617,28 +602,6 @@ priv fn profile_has_nul(s: str) -> bool {
     false
 }
 
-priv fn profile_ascii_lower(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if b >= 65u8 && b <= 90u8 {
-            out.push_byte(b + 32u8)
-        } else {
-            out.push_byte(b)
-        }
-    }
-    out.into_str_lossy()
-}
-
-priv fn profile_sorted_map_keys(m: Map<str, str>) -> Vec<str> {
-    let keys: Vec<str> = []
-    for k in m.keys_view() {
-        keys.push(k.clone())
-    }
-    keys.sort()
-    keys
-}
-
 /// Rough count of `std::path::Path::components` on Unix: root plus each non-empty, non-`.`
 /// component, with a leading `.` counted once for relative paths.
 priv fn profile_path_component_count(p: str) -> u64 {
@@ -646,12 +609,11 @@ priv fn profile_path_component_count(p: str) -> u64 {
     let flavor = std.path.host_flavor()
     let absolute = std.path.is_abs_in(flavor, p)
     let count: u64 = if absolute { 1 } else { 0 }
-    let count_first_dot = true
     let normalized = if flavor is .Windows { p.replace("\\", "/") } else { p.clone() }
     for part in normalized.split("/") {
         if part.is_empty() { continue }
         if part == "." {
-            if !absolute && count == 0 && count_first_dot {
+            if !absolute && count == 0 {
                 count += 1
             }
             continue
@@ -694,7 +656,7 @@ pub fn McpTransport.format_redacted(t: McpTransport) -> str {
             out.push_str("Http { url: ")
             out.push_str(std.json.encode(url))
             out.push_str(", headers: {")
-            let keys = profile_sorted_map_keys(headers)
+            let keys = sorted_string_keys(headers)
             for i in 0..keys.len() {
                 if i > 0 { out.push_str(", ") }
                 out.push_str(std.json.encode(keys[i]))
@@ -712,7 +674,7 @@ pub fn McpTransport.format_redacted(t: McpTransport) -> str {
                 out.push_str(std.json.encode(args[i]))
             }
             out.push_str("], env: {")
-            let keys = profile_sorted_map_keys(env)
+            let keys = sorted_string_keys(env)
             for i in 0..keys.len() {
                 if i > 0 { out.push_str(", ") }
                 out.push_str(std.json.encode(keys[i]))
@@ -753,7 +715,7 @@ pub fn McpServerConfig.push_json(cfg: McpServerConfig, mut out: std.bytes.Bytes)
             out.push_str(",\"type\":\"http\",\"url\":")
             out.push_str(std.json.encode(url))
             out.push_str(",\"headers\":[")
-            let keys = profile_sorted_map_keys(headers)
+            let keys = sorted_string_keys(headers)
             for i in 0..keys.len() {
                 if i > 0 { out.push_byte(',') }
                 let k = keys[i]
@@ -775,7 +737,7 @@ pub fn McpServerConfig.push_json(cfg: McpServerConfig, mut out: std.bytes.Bytes)
                 out.push_str(std.json.encode(args[i]))
             }
             out.push_str("],\"env\":{")
-            let keys = profile_sorted_map_keys(env)
+            let keys = sorted_string_keys(env)
             for i in 0..keys.len() {
                 if i > 0 { out.push_byte(',') }
                 let k = keys[i]
@@ -795,128 +757,18 @@ pub fn McpServerConfig.encode_json(cfg: McpServerConfig) -> str {
     out.into_str_lossy()
 }
 
-pub fn McpServerConfig.decode_json(text: str) -> McpServerConfig fails { AcpError } {
-    let v = parse_json_strict(text)?
-    McpServerConfig.from_json_value(v)?
-}
-
 pub fn McpServerConfig.from_json_value(v: std.json.Value) -> McpServerConfig fails { AcpError } {
-    if !v.is_object() {
+    let .Object { keys, .. } = v else {
         fail AcpError.MalformedJson { class: "json Data", reason: "expected object for McpServerConfig" }
     }
-    let .Object { keys, .. } = v else { fail AcpError.MalformedJson { class: "json Data", reason: "expected object" } }
     let .Some(name_v) = v.get_view("name") else {
         fail AcpError.MalformedJson { class: "json Data", reason: "missing field `name`" }
     }
     let .Some(name) = name_v.as_str() else {
         fail AcpError.MalformedJson { class: "json Data", reason: "expected string for `name`" }
     }
-    let .Some(type_v) = v.get_view("type") else {
-        fail AcpError.MalformedJson { class: "json Data", reason: "missing tag `type`" }
-    }
-    let .Some(kind) = type_v.as_str() else {
-        fail AcpError.MalformedJson { class: "json Data", reason: "expected string for `type`" }
-    }
-    match kind {
-        "http" => {
-            profile_check_known_keys(keys, ["name", "type", "url", "headers"])?
-            let .Some(url_v) = v.get_view("url") else {
-                fail AcpError.MalformedJson { class: "json Data", reason: "missing field `url`" }
-            }
-            let .Some(url) = url_v.as_str() else {
-                fail AcpError.MalformedJson { class: "json Data", reason: "expected string for `url`" }
-            }
-            let headers: Map<str, str> = Map.new()
-            if v.get_view("headers") is .Some(hv) {
-                if !hv.is_array() {
-                    fail AcpError.MalformedJson { class: "json Data", reason: "expected array for `headers`" }
-                }
-                let seen_lower: Set<str> = Set.new()
-                for i in 0..hv.len() {
-                    let .Some(entry) = hv.at_view(i) else { continue }
-                    if !entry.is_object() {
-                        fail AcpError.MalformedJson { class: "json Data", reason: "expected object for HTTP header" }
-                    }
-                    let .Object { keys: hkeys, .. } = entry else { fail AcpError.MalformedJson { class: "json Data", reason: "expected object" } }
-                    profile_check_known_keys(hkeys, ["name", "value"])?
-                    let .Some(hn_v) = entry.get_view("name") else {
-                        fail AcpError.MalformedJson { class: "json Data", reason: "missing header `name`" }
-                    }
-                    let .Some(hn) = hn_v.as_str() else {
-                        fail AcpError.MalformedJson { class: "json Data", reason: "expected string for header `name`" }
-                    }
-                    let .Some(val_v) = entry.get_view("value") else {
-                        fail AcpError.MalformedJson { class: "json Data", reason: "missing header `value`" }
-                    }
-                    let .Some(hval) = val_v.as_str() else {
-                        fail AcpError.MalformedJson { class: "json Data", reason: "expected string for header `value`" }
-                    }
-                    if !seen_lower.insert(profile_ascii_lower(hn)) {
-                        fail AcpError.MalformedJson {
-                            class: "json Data",
-                            reason: "duplicate HTTP header `$hn` in MCP server config",
-                        }
-                    }
-                    headers.insert(hn.clone(), hval.clone())
-                }
-            }
-            McpServerConfig { name: name.clone(), transport: .Http { url: url.clone(), headers } }
-        },
-        "stdio" => {
-            profile_check_known_keys(keys, ["name", "type", "command", "args", "env"])?
-            let .Some(cmd_v) = v.get_view("command") else {
-                fail AcpError.MalformedJson { class: "json Data", reason: "missing field `command`" }
-            }
-            let .Some(command) = cmd_v.as_str() else {
-                fail AcpError.MalformedJson { class: "json Data", reason: "expected string for `command`" }
-            }
-            let args: Vec<str> = []
-            if v.get_view("args") is .Some(av) {
-                if !av.is_array() {
-                    fail AcpError.MalformedJson { class: "json Data", reason: "expected array for `args`" }
-                }
-                for i in 0..av.len() {
-                    let .Some(item) = av.at_view(i) else { continue }
-                    let .Some(s) = item.as_str() else {
-                        fail AcpError.MalformedJson { class: "json Data", reason: "expected string in `args`" }
-                    }
-                    args.push(s.clone())
-                }
-            }
-            let env: Map<str, str> = Map.new()
-            if v.get_view("env") is .Some(ev) {
-                if !ev.is_object() {
-                    fail AcpError.MalformedJson { class: "json Data", reason: "expected object for `env`" }
-                }
-                let .Object { keys: ekeys, values: evals } = ev else { fail AcpError.MalformedJson { class: "json Data", reason: "expected object" } }
-                let n = std.num.min<u64>(ekeys.len(), evals.len())
-                for i in 0..n {
-                    let .Some(val_s) = evals.get(i).as_str() else {
-                        fail AcpError.MalformedJson { class: "json Data", reason: "expected string value in `env`" }
-                    }
-                    env.insert(ekeys.get(i).clone(), val_s.clone())
-                }
-            }
-            McpServerConfig { name: name.clone(), transport: .Stdio { command: command.clone(), args, env } }
-        },
-        _ => fail AcpError.MalformedJson { class: "json Data", reason: "unknown McpTransport `$kind`" },
-    }
-}
-
-priv fn profile_check_known_keys(keys: buf<str>, allowed: [str]) fails { AcpError } {
-    let seen: Set<str> = Set.new()
-    for i in 0..keys.len() {
-        let k = keys.get(i)
-        let ok = for j in 0..allowed.len {
-            if k == allowed[j] { break true }
-        } else { false }
-        if !ok {
-            fail AcpError.MalformedJson { class: "json Data", reason: "unknown field `$k`" }
-        }
-        if !seen.insert(k.clone()) {
-            fail AcpError.MalformedJson { class: "json Data", reason: "duplicate field `$k`" }
-        }
-    }
+    let transport = parse_mcp_transport_from_object(v, keys, true)?
+    McpServerConfig { name: name.clone(), transport }
 }
 
 /// Rust `std::io::ErrorKind` variant name for an `IoKind`.

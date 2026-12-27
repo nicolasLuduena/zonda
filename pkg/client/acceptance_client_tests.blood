@@ -633,43 +633,59 @@ test "live zondad: killing daemon is detected within 1s and reconnects cleanly" 
             paths.projects_dir,
         )?
 
-        let session: LiveSession = LiveSession.connect(paths, proj_dir)?
-        defer session.close(500u64)
-        let first_pid: u32 = session.client.pid()
-        let first_token: str = session.client.discovery().token
+        let client1: DaemonClient = DaemonClient.connect_or_spawn(paths)?
+        let mirror1: ReadOnlyMirror = ReadOnlyMirror.baseline(client1, proj_dir)?
+        let first_pid: u32 = client1.pid()
+        let first_token: str = client1.discovery().token
+        {
+            let ws1: WsStream = client1.connect_ws(.Some(mirror1.project_dir.clone()))?
+            defer ws1.abort()
 
-        let hello_ev: SessionEvent = session.poll(2_000u64)?
-        assert hello_ev is SessionEvent.Event(WsEvent.Hello { protocol_version: 1u32, .. })
+            let hello_ev: Option<WsEvent> = ws1.next_event(2_000u64)?
+            assert hello_ev is .Some(WsEvent.Hello { protocol_version: 1u32, .. })
 
-        // Kill zondad strictly by PID with SIGKILL and measure detection latency.
-        let t_kill: u64 = std.sys.Clock.now()
-        std.sys.Process.kill(first_pid.to_u64(), std.sys.SIGKILL)?
+            // Kill zondad strictly by PID with SIGKILL and measure detection latency.
+            let t_kill: u64 = std.sys.Clock.now()
+            std.sys.Process.kill(first_pid.to_u64(), std.sys.SIGKILL)?
 
-        let disc_ev: SessionEvent = session.poll(1_000u64)?
-        let detect_ms: u64 = (std.sys.Clock.now() - t_kill) / 1_000_000u64
-        assert disc_ev is SessionEvent.Disconnected { .. }
-        assert detect_ms < 1_000u64
+            let after_kill = try ws1.next_event(1_000u64)
+            let detect_ms: u64 = (std.sys.Clock.now() - t_kill) / 1_000_000u64
+            let disconnected: bool = match after_kill {
+                .Ok(.None) => true,
+                .Err(ClientError.Timeout { .. }) => false,
+                .Err(_) => true,
+                .Ok(.Some(_)) => false,
+            }
+            assert disconnected
+            assert !client1.is_alive(250u64)
+            assert detect_ms < 1_000u64
+        }
 
         // Reconnect cleanly: auto-spawns fresh zondad with new PID and fresh bearer token.
-        session.reconnect()?
-        let second_pid: u32 = session.client.pid()
-        let cleanup_client: DaemonClient = session.client.clone()
+        let client2: DaemonClient = DaemonClient.connect_or_spawn(paths)?
+        let second_pid: u32 = client2.pid()
+        let cleanup_client: DaemonClient = client2.clone()
         defer stop_daemon_by_pid(cleanup_client, second_pid)
+        let mirror2: ReadOnlyMirror = ReadOnlyMirror.baseline(client2, proj_dir)?
+        let ws2: WsStream = client2.connect_ws(.Some(mirror2.project_dir.clone()))?
+        defer ws2.close(500u64)
 
         assert second_pid != first_pid
-        assert !tokens_equal_ct(first_token, session.client.discovery().token)
+        assert !tokens_equal_ct(first_token, client2.discovery().token)
 
-        let hello2: SessionEvent = session.poll(2_000u64)?
-        assert hello2 is SessionEvent.Event(WsEvent.Hello { protocol_version: 1u32, .. })
+        let hello2: Option<WsEvent> = ws2.next_event(2_000u64)?
+        assert hello2 is .Some(WsEvent.Hello { protocol_version: 1u32, .. })
 
         // Confirm edits work cleanly on the reconnected daemon and mirror advances.
         let edit_body: str = build_random_edit_tx_body(proj_dir, 9u64, 1u64, 42u64)?
-        let tx_resp: str = session.client.call("/v1/projects/tx", .Some(edit_body))?
+        let tx_resp: str = client2.call("/v1/projects/tx", .Some(edit_body))?
         assert json_u64_field(tx_resp, "revision")? == 1u64
 
-        let upd: SessionEvent = session.poll(2_000u64)?
-        assert upd is SessionEvent.MirrorUpdated { .. }
-        assert session.mirror.revision == 1u64
+        let next_ev: Option<WsEvent> = ws2.next_event(2_000u64)?
+        let .Some(ev) = next_ev else { assert false; return }
+        let upd: Option<MirrorSyncOutcome> = mirror2.reconcile_ws_event(client2, ev)?
+        assert upd is .Some(_)
+        assert mirror2.revision == 1u64
     }
 }
 

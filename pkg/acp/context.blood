@@ -322,7 +322,7 @@ pub fn RenderedSessionContext.assemble(input: SessionContextInput, limits: Sessi
             || clean_id.contains("/")
             || clean_id.contains("\\")
             || has_rust_whitespace(clean_id)
-            || try_validate_bcp47_locale(skill.locale).is_err()
+            || (try validate_bcp47_locale(skill.locale)).is_err()
             || !body_usable
         if bad {
             omitted_skills = omitted_skills.saturating_add(1)
@@ -501,160 +501,21 @@ pub fn RenderedSessionContext.assemble(input: SessionContextInput, limits: Sessi
 
 /// Validates a generic RFC 5646 BCP-47 language tag with zero hardcoded two-language enums.
 pub fn validate_bcp47_locale(tag: str) fails { AcpError } {
-    let trimmed = trim_start_end_whitespace(tag)
+    let trimmed = trim_whitespace(tag)
     if trimmed.is_empty() {
-        fail invalid_locale("BCP-47 locale tag cannot be empty")
+        fail AcpError.InvalidContext { field: "locale", reason: "BCP-47 locale tag cannot be empty" }
     }
     if trimmed.len() > MAX_LOCALE_TAG_BYTES {
-        fail invalid_locale("BCP-47 locale tag exceeds maximum length")
+        fail AcpError.InvalidContext { field: "locale", reason: "BCP-47 locale tag exceeds maximum length" }
     }
-    for i in 0..trimmed.len() {
-        let b = trimmed.byte(i)
-        if !is_ascii_alnum(b) && b != '-' {
-            fail invalid_locale("BCP-47 locale tag must contain only ASCII alphanumerics and hyphens")
-        }
+    try {
+        zonda.doc.validate_bcp47_language_tag(trimmed)?
+    } catch {
+        zonda.doc.DocError.InvalidField { reason, .. } =>
+            fail AcpError.InvalidContext { field: "locale", reason },
+        other =>
+            fail AcpError.InvalidContext { field: "locale", reason: other.message() },
     }
-
-    let subtags = trimmed.split("-")
-    if subtags.is_empty() {
-        fail invalid_locale("BCP-47 locale tag missing primary language subtag")
-    }
-    let primary = subtags[0]
-
-    if ascii_eq_ignore_case(primary, "x") {
-        let count: u64 = 0
-        for i in 1..subtags.len() {
-            let sub = subtags[i]
-            if sub.is_empty() || sub.len() > 8 {
-                fail invalid_locale("invalid private-use BCP-47 subtag")
-            }
-            count = count.saturating_add(1)
-        }
-        if count == 0 {
-            fail invalid_locale("private-use BCP-47 tag requires at least one subtag")
-        }
-        return ()
-    }
-
-    let primary_ok = is_ascii_alpha_all(primary)
-        && ((primary.len() >= 2 && primary.len() <= 3) || (primary.len() >= 5 && primary.len() <= 8))
-    if !primary_ok {
-        fail invalid_locale(
-            "primary BCP-47 language subtag must be 2 to 3 (or 5 to 8) ASCII letters, or `x`",
-        )
-    }
-
-    let idx: u64 = 1
-    let n = subtags.len()
-
-    // Optional extlang subtags (up to 3 x 3ALPHA when primary is 2-3 letters).
-    if primary.len() <= 3 {
-        let extlang_count: u64 = 0
-        while idx < n {
-            let next = subtags[idx]
-            if next.len() == 3 && is_ascii_alpha_all(next) {
-                extlang_count = extlang_count.saturating_add(1)
-                if extlang_count > 3 {
-                    fail invalid_locale("BCP-47 tag exceeds 3 extended-language subtags")
-                }
-                idx += 1
-            } else {
-                break
-            }
-        }
-    }
-
-    // Optional script subtag (4ALPHA).
-    if idx < n {
-        let next = subtags[idx]
-        if next.len() == 4 && is_ascii_alpha_all(next) {
-            idx += 1
-        }
-    }
-
-    // Optional region subtag (2ALPHA or 3DIGIT).
-    if idx < n {
-        let next = subtags[idx]
-        if (next.len() == 2 && is_ascii_alpha_all(next)) || (next.len() == 3 && is_ascii_digit_all(next)) {
-            idx += 1
-        }
-    }
-
-    // Remaining variants, extension sequences, and private-use sequences.
-    let in_private = false
-    let private_has_subtag = false
-    let in_extension = false
-    let ext_has_subtag = false
-    let seen_singletons: Vec<u8> = []
-    let seen_variants: Vec<str> = []
-
-    while idx < n {
-        let sub = subtags[idx]
-        idx += 1
-        if sub.is_empty() || sub.len() > 8 {
-            fail invalid_locale("BCP-47 subtag must be 1 to 8 characters")
-        }
-        if in_private {
-            private_has_subtag = true
-            continue
-        }
-        if sub.len() == 1 {
-            if in_extension && !ext_has_subtag {
-                fail invalid_locale("BCP-47 extension singleton requires at least one subtag")
-            }
-            let singleton = ascii_lower_byte(sub.byte(0))
-            if singleton == 'x' {
-                in_private = true
-                private_has_subtag = false
-                in_extension = false
-                ext_has_subtag = false
-                continue
-            }
-            if !is_ascii_alnum(singleton) || seen_singletons.contains(singleton) {
-                fail invalid_locale("invalid or duplicate BCP-47 extension singleton")
-            }
-            seen_singletons.push(singleton)
-            in_extension = true
-            ext_has_subtag = false
-            continue
-        }
-
-        if in_extension {
-            if sub.len() < 2 {
-                fail invalid_locale("BCP-47 extension subtag must be 2 to 8 characters")
-            }
-            ext_has_subtag = true
-            continue
-        }
-
-        // Variant subtag: 5..=8 alphanum OR DIGIT + 3 alphanum (unique case-insensitively).
-        let is_variant = (sub.len() >= 5 && sub.len() <= 8)
-            || (sub.len() == 4 && is_ascii_digit(sub.byte(0)))
-        if !is_variant {
-            fail invalid_locale("invalid BCP-47 variant or subtag ordering")
-        }
-        let lower_variant = ascii_lower_str(sub)
-        if seen_variants.contains(lower_variant.clone()) {
-            fail invalid_locale("duplicate BCP-47 variant subtag")
-        }
-        seen_variants.push(lower_variant)
-    }
-
-    if in_extension && !ext_has_subtag {
-        fail invalid_locale("BCP-47 extension singleton cannot terminate a tag")
-    }
-    if in_private && !private_has_subtag {
-        fail invalid_locale("BCP-47 private-use singleton cannot terminate a tag")
-    }
-    ()
-}
-
-priv fn invalid_locale(reason: str) -> AcpError {
-    AcpError.InvalidContext { field: "locale", reason: reason.clone() }
-}
-
-priv fn try_validate_bcp47_locale(tag: str) -> Result<(), AcpError> {
-    try validate_bcp47_locale(tag)
 }
 
 priv fn validate_workspace_context(raw: ActiveWorkspaceContext) fails { AcpError } {
@@ -1026,14 +887,7 @@ pub fn sanitize_single_line_unbounded(raw: str) -> str {
         if ch == 0u32 {
             continue
         }
-        if ch == 13u32 || ch == 10u32 || ch == 9u32 || is_rust_control(ch) {
-            if !prev_space && !cleaned.is_empty() {
-                cleaned.push(" ")
-                prev_space = true
-            }
-            continue
-        }
-        if is_rust_whitespace(ch) {
+        if ch == 13u32 || ch == 10u32 || ch == 9u32 || is_rust_control(ch) || is_rust_whitespace(ch) {
             if !prev_space && !cleaned.is_empty() {
                 cleaned.push(" ")
                 prev_space = true
@@ -1244,16 +1098,6 @@ pub fn push_injected_skill_json(mut out: std.bytes.Bytes, skill: InjectedSkill) 
     out.push_byte('}')
 }
 
-/// Decodes a `ContextSkillSource` from its serde snake_case string.
-pub fn decode_context_skill_source(raw: str) -> Option<ContextSkillSource> {
-    match raw {
-        "builtin" => .Some(.Builtin),
-        "global" => .Some(.Global),
-        "project" => .Some(.Project),
-        _ => .None,
-    }
-}
-
 /// Sorted `Map<str, V>` keys in Rust `BTreeMap<String, _>` byte order.
 pub fn sorted_string_keys<V>(map: Map<str, V>) -> Vec<str> {
     let keys: Vec<str> = []
@@ -1283,24 +1127,6 @@ pub fn is_ascii_digit(b: u8) -> bool {
 
 pub fn is_ascii_alnum(b: u8) -> bool {
     is_ascii_alpha(b) || is_ascii_digit(b)
-}
-
-pub fn is_ascii_alpha_all(s: str) -> bool {
-    for i in 0..s.len() {
-        if !is_ascii_alpha(s.byte(i)) {
-            return false
-        }
-    }
-    s.len() > 0
-}
-
-pub fn is_ascii_digit_all(s: str) -> bool {
-    for i in 0..s.len() {
-        if !is_ascii_digit(s.byte(i)) {
-            return false
-        }
-    }
-    s.len() > 0
 }
 
 pub fn ascii_lower_byte(b: u8) -> u8 {
@@ -1378,20 +1204,4 @@ pub fn trim_whitespace(s: str) -> str {
         return ""
     }
     "${s[start..end]}"
-}
-
-pub fn trim_start_end_whitespace(s: str) -> str {
-    trim_whitespace(s)
-}
-
-/// Rust `str::trim_start()` (Unicode `White_Space`).
-pub fn trim_start_whitespace(s: str) -> str {
-    let pos = 0u64
-    for ch in s.chars() {
-        if !is_rust_whitespace(ch) {
-            return "${s[pos..]}"
-        }
-        pos = pos.saturating_add(utf8_len(ch))
-    }
-    ""
 }

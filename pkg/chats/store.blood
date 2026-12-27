@@ -1,49 +1,46 @@
 namespace zonda.chats
 
-/// Validates a chat thread identifier so it can never contain path separators, relative segments,
-/// leading dots/dashes, NUL bytes, or unsafe characters.
-pub fn validate_thread_id(thread_id: str) -> str fails { zonda.acp.AcpError } {
-    if thread_id.len() == 0u64 {
-        fail zonda.acp.AcpError.InvalidThreadId {
-            thread_id: thread_id.clone(),
-            reason: "thread ID cannot be empty",
-        }
+priv fn validate_safe_id(id: str, label: str, max_len: u64, length_reason: str) -> Option<str> {
+    if id.len() == 0u64 {
+        return .Some("$label cannot be empty")
     }
-    if thread_id.len() > zonda.acp.DEFAULT_MAX_THREAD_ID_BYTES {
-        fail zonda.acp.AcpError.InvalidThreadId {
-            thread_id: thread_id.clone(),
-            reason: "thread ID exceeds maximum allowed length (64 bytes)",
-        }
+    if id.len() > max_len {
+        return .Some("$label $length_reason")
     }
-    let bytes: [u8] = thread_id
+    let bytes: [u8] = id
     for i in 0..bytes.len {
         if bytes[i] == 0u8 {
-            fail zonda.acp.AcpError.InvalidThreadId {
-                thread_id: thread_id.clone(),
-                reason: "thread ID cannot contain NUL bytes",
-            }
+            return .Some("$label cannot contain NUL bytes")
         }
     }
-    if thread_id.contains("/") || thread_id.contains("\\") || thread_id.contains("..") {
-        fail zonda.acp.AcpError.InvalidThreadId {
-            thread_id: thread_id.clone(),
-            reason: "thread ID cannot contain path separators or traversal segments",
-        }
+    if id.contains("/") || id.contains("\\") || id.contains("..") {
+        return .Some("$label cannot contain path separators or traversal segments")
     }
     let first: u8 = bytes[0]
     if !is_ascii_alnum(first) {
-        fail zonda.acp.AcpError.InvalidThreadId {
-            thread_id: thread_id.clone(),
-            reason: "thread ID must start with an ASCII letter or digit",
-        }
+        return .Some("$label must start with an ASCII letter or digit")
     }
     for i in 1..bytes.len {
         let b: u8 = bytes[i]
         if !(is_ascii_alnum(b) || b == '-' || b == '_') {
-            fail zonda.acp.AcpError.InvalidThreadId {
-                thread_id: thread_id.clone(),
-                reason: "thread ID may contain only ASCII letters, digits, '-' and '_'",
-            }
+            return .Some("$label may contain only ASCII letters, digits, '-' and '_'")
+        }
+    }
+    .None
+}
+
+/// Validates a chat thread identifier so it can never contain path separators, relative segments,
+/// leading dots/dashes, NUL bytes, or unsafe characters.
+pub fn validate_thread_id(thread_id: str) -> str fails { zonda.acp.AcpError } {
+    if validate_safe_id(
+        thread_id,
+        "thread ID",
+        zonda.acp.DEFAULT_MAX_THREAD_ID_BYTES,
+        "exceeds maximum allowed length (64 bytes)",
+    ) is .Some(reason) {
+        fail zonda.acp.AcpError.InvalidThreadId {
+            thread_id: thread_id.clone(),
+            reason,
         }
     }
     thread_id.clone()
@@ -239,27 +236,30 @@ pub fn ChatStore.chats_dir(s: ChatStore) -> str {
     join_host_path(internals, CHATS_DIR_NAME)
 }
 
+priv fn ChatStore.existing_chats_dir_canonical(s: ChatStore) -> Option<str> needs { std.sys.Fs } fails { zonda.acp.AcpError } {
+    let .Some(internals) = verify_existing_child_within_root(s.canonical_project_dir, INTERNALS_DIR_NAME)? else {
+        return .None
+    }
+    if !is_dir(internals) {
+        fail zonda.acp.AcpError.NotADirectory { path: internals }
+    }
+    let .Some(chats_dir) = verify_existing_child_within_root(internals, CHATS_DIR_NAME)? else {
+        return .None
+    }
+    if !is_dir(chats_dir) {
+        fail zonda.acp.AcpError.NotADirectory { path: chats_dir }
+    }
+    .Some(chats_dir)
+}
+
 /// Validates `thread_id` and returns its canonical target file path under `.zonda/chats/`,
 /// verifying that neither `.zonda`, `.zonda/chats`, nor the thread file escapes the project
 /// root via symlinks.
 pub fn ChatStore.thread_path(s: ChatStore, thread_id: str) -> str needs { std.sys.Fs } fails { zonda.acp.AcpError } {
     let _ = validate_thread_id(thread_id)?
     let file_name: str = "${thread_id}.json"
-    let internals_opt: Option<str> = verify_existing_child_within_root(s.canonical_project_dir, INTERNALS_DIR_NAME)?
-    let internals: str = match internals_opt {
-        .Some(internals) => internals,
-        .None => return join_host_path(s.chats_dir(), file_name),
-    }
-    if !is_dir(internals) {
-        fail zonda.acp.AcpError.NotADirectory { path: internals }
-    }
-    let chats_opt: Option<str> = verify_existing_child_within_root(internals, CHATS_DIR_NAME)?
-    let chats_dir: str = match chats_opt {
-        .Some(chats_dir) => chats_dir,
-        .None => return join_host_path(s.chats_dir(), file_name),
-    }
-    if !is_dir(chats_dir) {
-        fail zonda.acp.AcpError.NotADirectory { path: chats_dir }
+    let .Some(chats_dir) = s.existing_chats_dir_canonical()? else {
+        return join_host_path(s.chats_dir(), file_name)
     }
     let existing_opt: Option<str> = verify_existing_child_within_root(chats_dir, file_name)?
     match existing_opt {
@@ -392,21 +392,8 @@ pub fn ChatStore.scan_threads(s: ChatStore) -> ChatThreadScan needs { std.sys.Fs
 /// [[ChatStore.scan_threads]] for someone who makes the entries, to take secrets out of a chat
 /// before a title is cut from it.
 pub fn ChatStore.scan_threads_with(s: ChatStore, entry_of: |ChatThread| -> ChatThreadSummary) -> ChatThreadScan needs { std.sys.Fs } fails { zonda.acp.AcpError } {
-    let internals_opt: Option<str> = verify_existing_child_within_root(s.canonical_project_dir, INTERNALS_DIR_NAME)?
-    let internals: str = match internals_opt {
-        .Some(internals) => internals,
-        .None => return ChatThreadScan.default(),
-    }
-    if !is_dir(internals) {
-        fail zonda.acp.AcpError.NotADirectory { path: internals }
-    }
-    let chats_opt: Option<str> = verify_existing_child_within_root(internals, CHATS_DIR_NAME)?
-    let chats_dir: str = match chats_opt {
-        .Some(chats_dir) => chats_dir,
-        .None => return ChatThreadScan.default(),
-    }
-    if !is_dir(chats_dir) {
-        fail zonda.acp.AcpError.NotADirectory { path: chats_dir }
+    let .Some(chats_dir) = s.existing_chats_dir_canonical()? else {
+        return ChatThreadScan.default()
     }
 
     let scan: ChatThreadScan = ChatThreadScan.default()
@@ -470,9 +457,8 @@ pub fn ChatStore.delete_thread(s: ChatStore, thread_id: str) -> bool needs { std
     }
 }
 
-priv fn ChatStore.ensure_chats_dir_canonical(s: ChatStore) -> str needs { std.sys.Fs } fails { zonda.acp.AcpError } {
-    let internals_opt: Option<str> = verify_existing_child_within_root(s.canonical_project_dir, INTERNALS_DIR_NAME)?
-    let internals: str = match internals_opt {
+priv fn ensure_child_dir_within_root(root_canonical: str, child_name: str) -> str needs { std.sys.Fs } fails { zonda.acp.AcpError } {
+    match verify_existing_child_within_root(root_canonical, child_name)? {
         .Some(dir) => {
             if !is_dir(dir) {
                 fail zonda.acp.AcpError.NotADirectory { path: dir }
@@ -480,39 +466,21 @@ priv fn ChatStore.ensure_chats_dir_canonical(s: ChatStore) -> str needs { std.sy
             dir
         },
         .None => {
-            let target: str = join_host_path(s.canonical_project_dir, INTERNALS_DIR_NAME)
+            let target: str = join_host_path(root_canonical, child_name)
             try { std.sys.Fs.create_dir_mode(target, 511u32)? } catch {
                 e => fail io_error_from(target, e),
             }
-            let verified: Option<str> = verify_existing_child_within_root(s.canonical_project_dir, INTERNALS_DIR_NAME)?
-            match verified {
+            match verify_existing_child_within_root(root_canonical, child_name)? {
                 .Some(dir) => dir,
                 .None => fail zonda.acp.AcpError.PathTraversal { path: target },
             }
         },
     }
+}
 
-    let chats_opt: Option<str> = verify_existing_child_within_root(internals, CHATS_DIR_NAME)?
-    let chats: str = match chats_opt {
-        .Some(dir) => {
-            if !is_dir(dir) {
-                fail zonda.acp.AcpError.NotADirectory { path: dir }
-            }
-            dir
-        },
-        .None => {
-            let target: str = join_host_path(internals, CHATS_DIR_NAME)
-            try { std.sys.Fs.create_dir_mode(target, 511u32)? } catch {
-                e => fail io_error_from(target, e),
-            }
-            let verified: Option<str> = verify_existing_child_within_root(internals, CHATS_DIR_NAME)?
-            match verified {
-                .Some(dir) => dir,
-                .None => fail zonda.acp.AcpError.PathTraversal { path: target },
-            }
-        },
-    }
-    chats
+priv fn ChatStore.ensure_chats_dir_canonical(s: ChatStore) -> str needs { std.sys.Fs } fails { zonda.acp.AcpError } {
+    let internals = ensure_child_dir_within_root(s.canonical_project_dir, INTERNALS_DIR_NAME)?
+    ensure_child_dir_within_root(internals, CHATS_DIR_NAME)?
 }
 priv fn validate_thread_snapshot_links(thread: ChatThread) fails { zonda.acp.AcpError } {
     for turn in thread.turns {
@@ -563,32 +531,7 @@ priv fn rejected_snapshot_link(field: str, reason: str, turn_id: str) -> zonda.a
 }
 
 priv fn snapshot_id_error(snapshot_id: str) -> Option<str> {
-    if snapshot_id.len() == 0u64 {
-        return .Some("snapshot_id cannot be empty")
-    }
-    if snapshot_id.len() > 64u64 {
-        return .Some("snapshot_id exceeds maximum length (64 bytes)")
-    }
-    let bytes: [u8] = snapshot_id
-    for i in 0..bytes.len {
-        if bytes[i] == 0u8 {
-            return .Some("snapshot_id cannot contain NUL bytes")
-        }
-    }
-    if snapshot_id.contains("/") || snapshot_id.contains("\\") || snapshot_id.contains("..") {
-        return .Some("snapshot_id cannot contain path separators or traversal segments")
-    }
-    let first: u8 = bytes[0]
-    if !is_ascii_alnum(first) {
-        return .Some("snapshot_id must start with an ASCII letter or digit")
-    }
-    for i in 1..bytes.len {
-        let b: u8 = bytes[i]
-        if !(is_ascii_alnum(b) || b == '-' || b == '_') {
-            return .Some("snapshot_id may contain only ASCII letters, digits, '-' and '_'")
-        }
-    }
-    .None
+    validate_safe_id(snapshot_id, "snapshot_id", 64u64, "exceeds maximum length (64 bytes)")
 }
 
 /// Rust's `std::str::Utf8Error` Display text for an invalid slice at `valid_up_to`.
@@ -601,9 +544,6 @@ priv fn utf8_error_reason(bytes: [u8], valid_up_to: u64) -> str {
     if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
         if remaining < 2u64 {
             return "incomplete utf-8 byte sequence from index $valid_up_to"
-        }
-        if !is_cont(bytes[valid_up_to + 1]) {
-            return "invalid utf-8 sequence of 1 bytes from index $valid_up_to"
         }
         return "invalid utf-8 sequence of 1 bytes from index $valid_up_to"
     }

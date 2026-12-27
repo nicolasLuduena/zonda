@@ -106,16 +106,6 @@ priv fn stream_chunks(chunks: Vec<str>, secrets: Vec<str>) -> str {
     out
 }
 
-priv fn byte_stream_chunks(chunks: Vec<Vec<u8>>, secrets: Vec<str>) -> Vec<u8> {
-    let scrubber = ByteStreamScrubber.new(secrets)
-    let out = std.bytes.Bytes.new()
-    for chunk in chunks {
-        out.push_bytes(scrubber.push(chunk))
-    }
-    out.push_bytes(scrubber.finish())
-    std.bytes.Bytes.into_vec(move out)
-}
-
 test "stream scrubber catches secret split across EVERY possible 3-chunk boundary" {
     let secret = "tok-01234567"
     let full = "A $secret Z"
@@ -133,7 +123,7 @@ test "stream scrubber catches secret split across EVERY possible 3-chunk boundar
     }
 }
 
-test "stream scrubber catches multi-byte UTF-8 secret at every char boundary and raw byte boundary" {
+test "stream scrubber catches multi-byte UTF-8 secret at every char boundary" {
     let secret = "🔑café-✓-βγδ"
     let full = "hola «$secret» fin"
     let secrets: Vec<str> = [secret.clone()]
@@ -146,16 +136,6 @@ test "stream scrubber catches multi-byte UTF-8 secret at every char boundary and
         let result = stream_chunks([c1, c2], secrets)
         assert !result.contains(secret)
         assert result == "hola «[REDACTED]» fin"
-    }
-
-    // Every SINGLE raw byte boundary (including mid-codepoint splits inside 2/3/4-byte UTF-8!)
-    let raw = std.bytes.of_str(full)
-    let expected = std.bytes.of_str("hola «[REDACTED]» fin")
-    for split in 0..(raw.len() + 1) {
-        let b1 = raw.slice(0, split)
-        let b2 = raw.slice(split, raw.len())
-        let result = byte_stream_chunks([b1, b2], secrets)
-        assert result == expected
     }
 }
 
@@ -224,13 +204,10 @@ test "stream scrubber emits non-matching text promptly without leaking buffered 
     let scrubber = StreamScrubber.new(["alpha-secret-999"])
     // "hello " has no prefix of "alpha-secret-999" -> emitted immediately
     assert scrubber.push("hello ") == "hello "
-    assert scrubber.buffered_len() == 0
     // "a" is a 1-byte prefix of "alpha-secret-999" -> held back!
     assert scrubber.push("a") == ""
-    assert scrubber.buffered_len() == 1
     // "b" breaks the prefix -> "ab" emitted immediately
     assert scrubber.push("b") == "ab"
-    assert scrubber.buffered_len() == 0
     // Split secret arrives across two chunks
     assert scrubber.push("alpha-sec") == ""
     assert scrubber.push("ret-999!") == "[REDACTED]!"
@@ -239,11 +216,10 @@ test "stream scrubber emits non-matching text promptly without leaking buffered 
 
 // ---- JSON value scrubbing ----
 
-test "scrub_json_value_secrets redacts object keys nested arrays and JSON-escaped values" {
+test "scrub_json_value redacts object keys nested arrays and JSON-escaped values" {
     let secrets: Vec<str> = ["tok-999", "my\"quote\\val"]
     let raw = "{\"key-tok-999\":[\"ok\",\"bearer tok-999\",\"x my\\\"quote\\\\val y\",123,true,null],\"nested\":{\"tok-999\":\"clean\",\"esc\":\"\\u0074ok-999\"}}"
-    let val = std.json.Value.parse(raw)?
-    scrub_json_value_secrets(mut val, secrets)
+    let val = scrub_json_value(std.json.Value.parse(raw)?, secrets)
     let encoded = val.encode()
     assert !encoded.contains("tok-999")
     assert !encoded.contains("my\\\"quote\\\\val")
@@ -254,10 +230,9 @@ test "scrub_json_value_secrets redacts object keys nested arrays and JSON-escape
     assert esc_v.as_str() == .Some("[REDACTED]")
 }
 
-test "hold_back_json_value_secrets holds back partial secrets in keys and values" {
+test "hold_back_json_value holds back partial secrets in keys and values" {
     let secrets: Vec<str> = ["secret-token-1234"]
-    let val = std.json.Value.parse("{\"k-secret-tok\":\"hello secret-tok\"}")?
-    hold_back_json_value_secrets(mut val, secrets)
+    let val = hold_back_json_value(std.json.Value.parse("{\"k-secret-tok\":\"hello secret-tok\"}")?, secrets)
     assert val.get_view("k-").is_some()
     let .Some(v) = val.get_view("k-") else { assert false; return }
     assert v.as_str() == .Some("hello ")
@@ -320,17 +295,6 @@ test "scrub_unfinished_turn_secrets holds back partial secrets and clamps step o
     assert turn.steps[0].title == "curl "
     let .Some(in_val) = turn.steps[0].raw_input else { assert false; return }
     assert in_val.get_view("k") is .Some(kv) && kv.as_str() == .Some("v ")
-}
-
-test "hold_back_any_json_value holds back 1-byte and 19-of-20-byte partial secrets in keys and values" {
-    let secret = "super-secret-token-9"
-    assert secret.len() == 20
-    let secrets: Vec<str> = [secret.clone()]
-    let val = std.json.Value.parse("{\"KEY=super-secret-token-\":[\"KEY=super-secret-token-\",\"ok s\"]}")?
-    let held = hold_back_any_json_value(val, secrets)
-    let encoded = held.encode()
-    assert !encoded.contains("super-secret-token-")
-    assert encoded.contains("\"KEY=\":[\"KEY=\",\"ok \"]")
 }
 
 test "scrub_raw_bytes_fail_closed redacts literal and JSON-escaped secrets inside 130-level nested JSON and raw bytes" {

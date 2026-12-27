@@ -51,8 +51,7 @@ pub fn sanitize_single_segment_stem(raw: str) -> str {
         if cp == '/' || cp == '\\' || cp == 0 || zonda.doc.is_control(cp) {
             out.push("_")
         } else {
-            let encoded = encode_char_utf8(cp)
-            out.push(encoded)
+            out.push_char(std.text.Char(cp))
         }
         count += 1
     }
@@ -80,9 +79,6 @@ pub fn ensure_checked_subdir(
             if !(st.kind is .Dir) {
                 fail .NotADirectory { path: existing }
             }
-            if !path_starts_with_dir(existing, canonical_parent) {
-                fail .PathTraversal { path: existing }
-            }
             existing
         },
         .None => {
@@ -93,7 +89,7 @@ pub fn ensure_checked_subdir(
             } catch {
                 de => fail .Doc(de),
             }
-            if !path_starts_with_dir(canonical, canonical_parent) {
+            if !zonda.doc.path_starts_with(canonical, canonical_parent) {
                 fail .PathTraversal { path: canonical }
             }
             canonical
@@ -138,9 +134,6 @@ pub fn allocate_temp_output_prefix(
     let json_path = "$prefix.json"
     if zonda.doc.has_forbidden_path_bytes_or_parent_segment(prefix) {
         fail .PathTraversal { path: prefix }
-    }
-    if zonda.doc.has_forbidden_path_bytes_or_parent_segment(json_path) {
-        fail .PathTraversal { path: json_path }
     }
     TempOutputFile { prefix: move prefix, json_path: move json_path }
 }
@@ -218,12 +211,7 @@ pub fn read_bounded_output_file(
 /// `path`, the daemon's `PATH`. The system would also look in the relative ones, so in the working
 /// folder, which may be a downloaded project that brings a program of this name.
 pub fn locate_tool_binary(binary: str, path: str) -> str needs { std.sys.Fs } fails { RunToolError } {
-    locate_tool_binary_in(std.path.host_flavor(), binary, path)?
-}
-
-/// Platform-flavor-parameterized binary lookup for `PATH` lists, using `std.path.split_paths_in`
-/// and `.exe`/`.cmd` resolution on Windows.
-pub fn locate_tool_binary_in(flavor: std.path.PathFlavor, binary: str, path: str) -> str needs { std.sys.Fs } fails { RunToolError } {
+    let flavor = std.path.host_flavor()
     if std.path.is_abs_in(flavor, binary) { return binary.clone() }
     let missing = run_io_error(binary, std.sys.io(.NotFound, binary))
     if binary.is_empty() || binary.contains("/") || (flavor is .Windows && binary.contains("\\")) { fail missing }
@@ -239,7 +227,7 @@ pub fn locate_tool_binary_in(flavor: std.path.PathFlavor, binary: str, path: str
             if !std.path.is_abs_in(.Windows, dir) { continue }
             for cand_name in candidates {
                 let candidate = std.path.join_in(.Windows, dir, cand_name)
-                if is_existing_regular_file_following(candidate) {
+                if is_following_tool_file(candidate, false) {
                     return candidate
                 }
             }
@@ -249,25 +237,18 @@ pub fn locate_tool_binary_in(flavor: std.path.PathFlavor, binary: str, path: str
     for dir in dirs {
         if !std.path.is_abs_in(.Posix, dir) { continue }
         let candidate = std.path.join_in(.Posix, dir, binary)
-        if is_posix_executable_following(candidate) {
+        if is_following_tool_file(candidate, true) {
             return candidate
         }
     }
     fail missing
 }
 
-priv fn is_existing_regular_file_following(path: str) -> bool needs { std.sys.Fs } {
+priv fn is_following_tool_file(path: str, require_exec: bool) -> bool needs { std.sys.Fs } {
     let resolved = try std.sys.Fs.resolve(path)
     let .Ok(real) = resolved else { return false }
     let st = try std.sys.Fs.stat(real)
-    st is .Ok(meta) && meta.kind is .File
-}
-
-priv fn is_posix_executable_following(path: str) -> bool needs { std.sys.Fs } {
-    let resolved = try std.sys.Fs.resolve(path)
-    let .Ok(real) = resolved else { return false }
-    let st = try std.sys.Fs.stat(real)
-    st is .Ok(meta) && meta.kind is .File && (meta.mode & 0o111u16) != 0u16
+    st is .Ok(meta) && meta.kind is .File && (!require_exec || (meta.mode & 0o111u16) != 0u16)
 }
 
 /// Like [[locate_tool_binary]], for a program that Zonda itself offers to start: it must be a plain file that may be
@@ -282,17 +263,6 @@ pub fn locate_plain_tool_binary(binary: str, path: str) -> str needs { std.sys.F
 }
 
 /// Executes a declarative `zonda.tools.MediaToolManifest` subprocess directly via OS argv
-/// without a secret store.
-pub fn run_media_tool_subprocess(
-    tool: zonda.tools.MediaToolManifest,
-    audio_wav_path: str,
-    language: str,
-    model_path: Option<str>,
-) -> Vec<u8> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random } fails { RunToolError } {
-    run_media_tool_subprocess_with_secrets(tool, audio_wav_path, language, model_path, .None)?
-}
-
-/// Executes a declarative `zonda.tools.MediaToolManifest` subprocess directly via OS argv
 /// (NEVER via a shell), snapshotting host env BEFORE spawning, validating the full manifest
 /// (including credential-leak rejection), resolving `${secret:...}`/`${env:...}` templates
 /// in `backend.env`, redacting secrets from error stderr, and cleaning up temporary output files.
@@ -304,27 +274,6 @@ pub fn run_media_tool_subprocess_with_secrets(
     secret_store: Option<zonda.secrets.UserSecretStore>,
 ) -> Vec<u8> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random } fails { RunToolError } {
     let host_env = snapshot_host_env()
-    run_media_tool_subprocess_with_env(
-        tool,
-        audio_wav_path,
-        language,
-        model_path,
-        secret_store,
-        host_env,
-    )?
-}
-
-/// Executes a declarative `zonda.tools.MediaToolManifest` subprocess using a pre-captured
-/// `host_env` snapshot (`snapshot_host_env()`). Requires only shareable services so it can be
-/// called directly inside structured `fork { ... }` tasks.
-pub fn run_media_tool_subprocess_with_env(
-    tool: zonda.tools.MediaToolManifest,
-    audio_wav_path: str,
-    language: str,
-    model_path: Option<str>,
-    secret_store: Option<zonda.secrets.UserSecretStore>,
-    host_env: Map<str, str>,
-) -> Vec<u8> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { RunToolError } {
     let sub_cfg = match tool.effective_backend() {
         .Subprocess(cfg) => cfg,
         .HttpAsync(_) => {
@@ -469,39 +418,4 @@ priv fn path_file_stem(path: str) -> Option<str> {
         }
     }
     .Some("${name[..dot]}")
-}
-
-priv fn path_starts_with_dir(path: str, root: str) -> bool {
-    if root == "" { return false }
-    let flavor = std.path.host_flavor()
-    let normalized = std.path.trim_dir_in(flavor, root)
-    if normalized == "/" {
-        path.starts_with("/")
-    } else if path == normalized {
-        true
-    } else if normalized.ends_with("/") || (flavor is .Windows && normalized.ends_with("\\")) {
-        path.starts_with(normalized)
-    } else {
-        path.starts_with("$normalized/") || (flavor is .Windows && path.starts_with("$normalized\\"))
-    }
-}
-
-priv fn encode_char_utf8(cp: u32) -> str {
-    let b = std.bytes.Bytes.with_capacity(4)
-    if cp < 0x80 {
-        b.push_byte(cp.to_u8())
-    } else if cp < 0x800 {
-        b.push_byte((0xC0 | (cp >> 6)).to_u8())
-        b.push_byte((0x80 | (cp & 0x3F)).to_u8())
-    } else if cp < 0x10000 {
-        b.push_byte((0xE0 | (cp >> 12)).to_u8())
-        b.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
-        b.push_byte((0x80 | (cp & 0x3F)).to_u8())
-    } else {
-        b.push_byte((0xF0 | (cp >> 18)).to_u8())
-        b.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
-        b.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
-        b.push_byte((0x80 | (cp & 0x3F)).to_u8())
-    }
-    std.text.from_utf8_lossy(b.view_of())
 }
