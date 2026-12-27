@@ -102,7 +102,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-for tool in otool install_name_tool codesign python3; do
+for tool in otool install_name_tool codesign iconutil sips python3; do
   command -v "${tool}" >/dev/null || die "${tool} not found"
 done
 if [[ "${ARCHIVE}" == *.tar.zst ]]; then
@@ -143,7 +143,31 @@ for pair in "zonda-ui:zonda_ui" "zondad:zondad" "zonda:zonda_cli"; do
   chmod 0755 "${MACOS_DIR}/${staged}"
 done
 
-# 2. Write Contents/Info.plist.
+# 2. Build Contents/Resources/Zonda.icns and write Contents/Info.plist.
+ICON_HICOLOR="${REPO_ROOT}/packaging/icons/hicolor"
+for sz in 16 32 64 128 256 512; do
+  [[ -f "${ICON_HICOLOR}/${sz}x${sz}/apps/zonda-ui.png" ]] \
+    || die "missing macOS icon source ${ICON_HICOLOR}/${sz}x${sz}/apps/zonda-ui.png"
+done
+ICONSET_TMP="$(mktemp -d "${TMPDIR:-/tmp}/zonda-iconset.XXXXXX")"
+CLEANUP_DIRS+=("${ICONSET_TMP}")
+ICONSET_DIR="${ICONSET_TMP}/Zonda.iconset"
+mkdir -p "${ICONSET_DIR}"
+cp -f "${ICON_HICOLOR}/16x16/apps/zonda-ui.png"   "${ICONSET_DIR}/icon_16x16.png"
+cp -f "${ICON_HICOLOR}/32x32/apps/zonda-ui.png"   "${ICONSET_DIR}/icon_16x16@2x.png"
+cp -f "${ICON_HICOLOR}/32x32/apps/zonda-ui.png"   "${ICONSET_DIR}/icon_32x32.png"
+cp -f "${ICON_HICOLOR}/64x64/apps/zonda-ui.png"   "${ICONSET_DIR}/icon_32x32@2x.png"
+cp -f "${ICON_HICOLOR}/128x128/apps/zonda-ui.png" "${ICONSET_DIR}/icon_128x128.png"
+cp -f "${ICON_HICOLOR}/256x256/apps/zonda-ui.png" "${ICONSET_DIR}/icon_128x128@2x.png"
+cp -f "${ICON_HICOLOR}/256x256/apps/zonda-ui.png" "${ICONSET_DIR}/icon_256x256.png"
+cp -f "${ICON_HICOLOR}/512x512/apps/zonda-ui.png" "${ICONSET_DIR}/icon_256x256@2x.png"
+cp -f "${ICON_HICOLOR}/512x512/apps/zonda-ui.png" "${ICONSET_DIR}/icon_512x512.png"
+sips -z 1024 1024 "${ICON_HICOLOR}/512x512/apps/zonda-ui.png" \
+  --out "${ICONSET_DIR}/icon_512x512@2x.png" >/dev/null
+ICNS_PATH="${APP_DIR}/Contents/Resources/Zonda.icns"
+iconutil -c icns -o "${ICNS_PATH}" "${ICONSET_DIR}"
+[[ -s "${ICNS_PATH}" ]] || die "failed to generate ${ICNS_PATH}"
+
 cat > "${APP_DIR}/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -155,6 +179,8 @@ cat > "${APP_DIR}/Contents/Info.plist" <<EOF
   <string>Zonda</string>
   <key>CFBundleExecutable</key>
   <string>zonda-ui</string>
+  <key>CFBundleIconFile</key>
+  <string>Zonda</string>
   <key>CFBundleIdentifier</key>
   <string>com.zonda.studio</string>
   <key>CFBundleInfoDictionaryVersion</key>
@@ -165,6 +191,17 @@ cat > "${APP_DIR}/Contents/Info.plist" <<EOF
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
   <string>${VERSION}</string>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key>
+      <string>com.zonda.studio</string>
+      <key>CFBundleURLSchemes</key>
+      <array>
+        <string>zonda</string>
+      </array>
+    </dict>
+  </array>
   <key>CFBundleVersion</key>
   <string>${VERSION}</string>
   <key>LSMinimumSystemVersion</key>
@@ -498,6 +535,14 @@ if [[ -n "${DMG}" ]]; then
   CLEANUP_DIRS+=("${DMG_SRC}")
   cp -R "${APP_DIR}" "${DMG_SRC}/Zonda.app"
   ln -s /Applications "${DMG_SRC}/Applications"
+  cp -f "${ICNS_PATH}" "${DMG_SRC}/.VolumeIcon.icns"
+  if command -v SetFile >/dev/null 2>&1; then
+    SetFile -a C "${DMG_SRC}"
+  elif [[ -x /usr/bin/SetFile ]]; then
+    /usr/bin/SetFile -a C "${DMG_SRC}"
+  elif command -v xcrun >/dev/null 2>&1 && xcrun --find SetFile >/dev/null 2>&1; then
+    xcrun SetFile -a C "${DMG_SRC}"
+  fi
   hdiutil create -volname "Zonda" -srcfolder "${DMG_SRC}" -ov -format UDZO "${DMG}" >/dev/null
   if [[ "${SIGN_IDENTITY}" != "-" ]]; then
     codesign --force --timestamp --sign "${SIGN_IDENTITY}" "${DMG}"

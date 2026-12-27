@@ -73,7 +73,7 @@ static unsigned __stdcall hover_wasapi_main(void *arg) {
     wfx.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
     wfx.Format.nChannels = 2;
     wfx.Format.nSamplesPerSec = SOUND_RATE;
-    wfx.Format.nBitsPerSample = 32;
+    wfx.Format.wBitsPerSample = 32;
     wfx.Format.nBlockAlign = (WORD)(2 * sizeof(float));
     wfx.Format.nAvgBytesPerSec = SOUND_RATE * 2 * sizeof(float);
     wfx.Format.cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
