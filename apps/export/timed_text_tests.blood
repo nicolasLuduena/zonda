@@ -1,0 +1,38 @@
+/// Titles over a film in an MP4: there when they should be, and as `render-frame` draws them.
+namespace export
+
+test "a title is exported from its first frame to its last, as render-frame draws it" {
+    provide {
+        NoopExportControl(), ExportFastFfi, frames.FramesFfi, mix.MixFfi, encode.EncodeFfi
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio
+    } {
+        let dir = std.r#test.TempDir.with_prefix("x0_titles")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (canon, proj) = make_test_project(std.path.join(dir.path(), "proj"), "Titles")?
+        proj.compositions.insert("film", zonda.doc.Composition { id: "film", name: "Film", body: .Timed { timeline: zonda.doc.Timeline {
+            width: 256, height: 144, background: zonda.doc.ColorRgba.from_u8(20, 40, 60, 255), frame_rate: zonda.time.FrameRate.new(30, 1)?, duration: zonda.time.Ticks.from_seconds(1)?, tracks: []
+        } } })
+        proj.add_timed_text("film", zonda.doc.TimedTextLayer {
+            id: "title", name: "Title", timeline_in: zonda.time.Ticks.new(10 * 23_520_000), duration: zonda.time.Ticks.new(10 * 23_520_000), visible: true, opacity: 1.0f32
+            transform: zonda.doc.Transform2D { x: 128.0f32, y: 72.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 }, text: "Zonda", language: "en"
+            style: zonda.doc.TextStyle { font_family: "Liberation Sans", font_size: 48.0f32, font_weight: 700, color: zonda.doc.ColorRgba.from_u8(255, 255, 255, 255), alignment: .Center }
+        })?
+        let _ = zonda.doc.save_project_dir(canon, proj)?
+        let gpu = render.OffscreenGpu.new()?
+        defer gpu.close()
+        let request = TimedMp4ExportRequest { project_dir: canon.clone(), project: proj.clone(), composition_id: "film", output_width: 256, output_height: 144, rel_out: "film.mp4" }
+        let .Completed(done) = run_timed_mp4_export(mut gpu, request)? else { assert false; return }
+        for (n, shows) in [(0i64, false), (9, false), (10, true), (15, true), (19, true), (20, false), (29, false)] {
+            let at = zonda.time.Ticks.new(n * 23_520_000)
+            let want = render_project_frame(mut gpu, FrameRenderRequest { project_dir: canon.clone(), project: proj.clone(), composition_id: .Some("film"), time: at })?
+            let got = frames.decode_frame_at(done.encode_report.output_path, at)?
+            let picture = render.RgbaImageBuffer.new(got.width, got.height, got.to_rgba8()?)?
+            let white: u64 = 0
+            for i in 0..picture.pixels.len() / 4 { if picture.pixels[i * 4] > 200 && picture.pixels[i * 4 + 1] > 200 { white += 1 } }
+            assert shows == (white > 300)
+            assert shows || white == 0
+            assert render.compare_rgba_images(want.image, picture)?.psnr_db > 30.0
+        }
+    }
+}

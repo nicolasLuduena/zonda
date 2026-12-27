@@ -784,6 +784,14 @@ priv fn generate_unique_ripple_clip_id(base_id: str, mut used_ids: Set<str>) -> 
     }
 }
 
+/// The clip that `generate_unique_ripple_clip_id` made `id` from, or None when it can't have made it.
+fn ripple_base_id(id: str) -> Option<str> {
+    let end = id.len()
+    while end > 0 && id.byte(end - 1) >= '0' && id.byte(end - 1) <= '9' { end -= 1 }
+    if end < 3 || id.byte(end - 1) != 'r' || id.byte(end - 2) != '-' { return .None }
+    .Some("${id[..end - 2]}")
+}
+
 /// Computes post-ripple clips for a single timeline track over `range`,
 /// matching `timeline.rs:compute_ripple_deleted_clips_for_range`.
 pub fn compute_ripple_deleted_clips_for_range(
@@ -1188,6 +1196,33 @@ pub fn compute_ripple_deleted_audio_clips_for_range(
     out
 }
 
+/// Where a span of the Timeline starts, and how long it is, once `removed_ranges` are gone. Of one that was inside them nothing is left.
+fn span_after_cut(start: zonda.time.Ticks, duration: zonda.time.Ticks, removed_ranges: Vec<zonda.time.TimeRange>) -> (zonda.time.Ticks, zonda.time.Ticks) fails { EngineError } {
+    let end = try {
+        start.checked_add(duration)?
+    } catch {
+        te => fail .Doc(.Time(te)),
+    }
+    let before_ticks = zonda.time.ZERO
+    let overlap_ticks = zonda.time.ZERO
+    for range in removed_ranges {
+        if range.start < start {
+            let before_end = if range.end < start { range.end } else { start }
+            let delta = try { before_end.checked_sub(range.start)? } catch { te => fail .Doc(.Time(te)) }
+            before_ticks = try { before_ticks.checked_add(delta)? } catch { te => fail .Doc(.Time(te)) }
+        }
+        let ov_start = if range.start > start { range.start } else { start }
+        let ov_end = if range.end < end { range.end } else { end }
+        if ov_end > ov_start {
+            let ov = try { ov_end.checked_sub(ov_start)? } catch { te => fail .Doc(.Time(te)) }
+            overlap_ticks = try { overlap_ticks.checked_add(ov)? } catch { te => fail .Doc(.Time(te)) }
+        }
+    }
+    let new_start = try { start.checked_sub(before_ticks)? } catch { te => fail .Doc(.Time(te)) }
+    let new_dur = try { duration.checked_sub(overlap_ticks)? } catch { te => fail .Doc(.Time(te)) }
+    (new_start, new_dur)
+}
+
 /// Computes timed shape ripple updates and removals across `removed_ranges`,
 /// matching `timeline.rs:compute_ripple_timed_shape_transitions`.
 pub fn compute_ripple_timed_shape_transitions(
@@ -1203,29 +1238,7 @@ pub fn compute_ripple_timed_shape_transitions(
 
     for idx in 0..shapes.len() {
         let shape = shapes[idx].clone()
-        let shape_start = shape.timeline_in
-        let shape_end = try {
-            shape_start.checked_add(shape.duration)?
-        } catch {
-            te => fail .Doc(.Time(te)),
-        }
-        let before_ticks = zonda.time.ZERO
-        let overlap_ticks = zonda.time.ZERO
-        for range in removed_ranges {
-            if range.start < shape_start {
-                let before_end = if range.end < shape_start { range.end } else { shape_start }
-                let delta = try { before_end.checked_sub(range.start)? } catch { te => fail .Doc(.Time(te)) }
-                before_ticks = try { before_ticks.checked_add(delta)? } catch { te => fail .Doc(.Time(te)) }
-            }
-            let ov_start = if range.start > shape_start { range.start } else { shape_start }
-            let ov_end = if range.end < shape_end { range.end } else { shape_end }
-            if ov_end > ov_start {
-                let ov = try { ov_end.checked_sub(ov_start)? } catch { te => fail .Doc(.Time(te)) }
-                overlap_ticks = try { overlap_ticks.checked_add(ov)? } catch { te => fail .Doc(.Time(te)) }
-            }
-        }
-        let new_start = try { shape_start.checked_sub(before_ticks)? } catch { te => fail .Doc(.Time(te)) }
-        let new_dur = try { shape.duration.checked_sub(overlap_ticks)? } catch { te => fail .Doc(.Time(te)) }
+        let (new_start, new_dur) = span_after_cut(shape.timeline_in, shape.duration, removed_ranges)?
         if new_dur <= zonda.time.ZERO {
             if shape.locked {
                 fail .LayerLocked { layer_id: shape.id.clone() }
@@ -1235,19 +1248,7 @@ pub fn compute_ripple_timed_shape_transitions(
             if shape.locked {
                 fail .LayerLocked { layer_id: shape.id.clone() }
             }
-            let updated = zonda.doc.TimedShapeLayer {
-                id: shape.id.clone(),
-                name: shape.name.clone(),
-                timeline_in: new_start,
-                duration: new_dur,
-                visible: shape.visible,
-                locked: shape.locked,
-                opacity: shape.opacity,
-                transform: shape.transform,
-                shape: shape.shape.clone(),
-                fill_variable: shape.fill_variable.clone(),
-                stroke_variable: shape.stroke_variable.clone(),
-            }
+            let updated = zonda.doc.TimedShapeLayer { timeline_in: new_start, duration: new_dur, ..shape.clone() }
             updates.push((idx, move shape, move updated))
         }
     }
@@ -1299,11 +1300,12 @@ pub fn apply_ripple_delete(
     let audio_tracks_snapshot = project.audio_tracks_for(composition_id)
     let timed_shapes_snapshot = project.timed_shapes_for(composition_id)
 
-    let (removed_range, track_transitions, audio_track_transitions, timed_shape_transitions): (
+    let (removed_range, track_transitions, audio_track_transitions, timed_shape_transitions, timed_text_transitions): (
         zonda.time.TimeRange,
         Vec<zonda.proto.TrackClipsTransition>,
         Vec<zonda.proto.AudioTrackClipsTransition>,
         Vec<zonda.proto.TimedShapeTransition>,
+        Vec<zonda.proto.TimedTextTransition>,
     ) = match target {
         .Clip { track_id, clip_id } => {
             let timeline = find_timeline(project, composition_id)?
@@ -1367,7 +1369,7 @@ pub fn apply_ripple_delete(
                     new_clips: move new_clips,
                 },
             ]
-            (removed_range, move transitions, [], [])
+            (removed_range, move transitions, [], [], [])
         },
         .Range { track_id, range } => {
             let removed_dur = try { range.end.checked_sub(range.start)? } catch { te => fail .Doc(.Time(te)) }
@@ -1454,6 +1456,10 @@ pub fn apply_ripple_delete(
                     computed_timed_shapes = .Some((move next_shapes, move shape_transitions))
                 }
             }
+            // Text stands over the whole film, so only what cuts the whole film moves it.
+            let film_cuts: Vec<zonda.time.TimeRange> = if track_id is .None { [range] } else { [] }
+            let (next_texts, text_transitions) = timed_texts_after_cut(project.timed_texts_for(composition_id), film_cuts)?
+            for text in next_texts { let _ = try { text.validate(timeline.duration, project.variables)? } catch { e => fail .Doc(e) } }
 
             // Apply all computed transitions only after every track and timed shape succeeded validation.
             let transitions: Vec<zonda.proto.TrackClipsTransition> = Vec.with_capacity(computed_tracks.len())
@@ -1512,7 +1518,9 @@ pub fn apply_ripple_delete(
                 .None => [],
             }
 
-            (range, move transitions, move audio_transitions, move shape_transitions)
+            if !text_transitions.is_empty() { store_timed_texts(mut project, composition_id, next_texts) }
+
+            (range, move transitions, move audio_transitions, move shape_transitions, move text_transitions)
         },
     }
 
@@ -1545,6 +1553,7 @@ pub fn apply_ripple_delete(
         track_transitions: move track_transitions,
         audio_track_transitions: move audio_track_transitions,
         timed_shape_transitions: move timed_shape_transitions,
+        timed_text_transitions: timed_text_transitions.clone(),
     }
     let inv = zonda.proto.DiffOp.TimelineRippleApplied {
         composition_id: composition_id.clone(),
@@ -1552,6 +1561,7 @@ pub fn apply_ripple_delete(
         track_transitions: move inverse_transitions,
         audio_track_transitions: move inverse_audio_transitions,
         timed_shape_transitions: move inverse_timed_shape_transitions,
+        timed_text_transitions: text_transitions_back(timed_text_transitions),
     }
     (move fwd, move inv)
 }
@@ -1823,6 +1833,7 @@ pub fn replay_timeline_ripple_applied(
     track_transitions: Vec<zonda.proto.TrackClipsTransition>,
     audio_track_transitions: Vec<zonda.proto.AudioTrackClipsTransition>,
     timed_shape_transitions: Vec<zonda.proto.TimedShapeTransition>,
+    timed_text_transitions: Vec<zonda.proto.TimedTextTransition>,
 ) fails { EngineError } {
     let timeline = try {
         find_timeline(project, composition_id)?
@@ -1890,6 +1901,14 @@ pub fn replay_timeline_ripple_applied(
         }
         .Some(move next_shapes)
     }
+    let staged_timed_texts: Option<Vec<zonda.doc.TimedTextLayer>> = if timed_text_transitions.is_empty() { .None } else {
+        .Some(try {
+            replay_timed_text_transitions(project, composition_id, timed_text_transitions, timeline.duration, false)?
+        } catch {
+            EngineError.Proto(_) => fail .CorruptHistory { reason: "timed texts diverged from undo history during ripple replay" },
+            e => fail e,
+        })
+    }
 
     let updated_tracks = timeline.tracks.clone()
     for i in 0..track_indices.len() {
@@ -1936,6 +1955,7 @@ pub fn replay_timeline_ripple_applied(
             project.timed_shapes.insert(composition_id.clone(), move next_shapes)
         }
     }
+    if staged_timed_texts is .Some(next_texts) { store_timed_texts(mut project, composition_id, next_texts) }
 }
 
 pub fn replace_clip_at(

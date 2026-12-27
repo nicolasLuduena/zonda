@@ -1,0 +1,163 @@
+/// Writing, reading and checking the commands that change the keyframes of timed shapes, as `command_json.blood` and
+/// `command_validate.blood` do the others.
+namespace zonda.proto
+
+fn write_keyframe_command(cmd: Command, mut w: std.json.Writer) {
+    w.field_str("type", cmd.tag_name())
+    match cmd {
+        .SetTimedShapeKeyframe { composition_id, shape_id, property, at, value, interpolation } => {
+            write_keyframe_place(composition_id, shape_id, property, at, mut w)
+            w.key("value")
+            zonda.doc.write_keyframe_value(value, mut w)
+            zonda.doc.write_interpolation_field(interpolation, mut w)
+        }
+        .UpdateTimedShapeKeyframe { composition_id, shape_id, property, at, value, interpolation } => {
+            write_keyframe_place(composition_id, shape_id, property, at, mut w)
+            if value is .Some(v) {
+                w.key("value")
+                zonda.doc.write_keyframe_value(v, mut w)
+            }
+            if interpolation is .Some(i) { zonda.doc.write_interpolation_field(i, mut w) }
+        }
+        .MoveTimedShapeKeyframe { composition_id, shape_id, property, at, to } => {
+            write_keyframe_place(composition_id, shape_id, property, at, mut w)
+            w.field_i64("to", to.as_i64())
+        }
+        .RemoveTimedShapeKeyframe { composition_id, shape_id, property, at } => write_keyframe_place(composition_id, shape_id, property, at, mut w)
+        _ => {}
+    }
+}
+
+priv fn write_keyframe_place(composition_id: str, shape_id: str, property: zonda.doc.ShapeProperty, at: zonda.time.Ticks, mut w: std.json.Writer) {
+    w.field_str("composition_id", composition_id)
+    w.field_str("shape_id", shape_id)
+    w.field_str("property", property.as_str())
+    w.field_i64("at", at.as_i64())
+}
+
+/// The names of the fields that every keyframe command has.
+priv fn place_and(more: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = ["type", "composition_id", "shape_id", "property", "at"]
+    for name in more { out.push(name.clone()) }
+    out
+}
+
+/// The fields by name: only the `known` ones, each once.
+fn fields_by_name(fields: Vec<(str, str)>, known: Vec<str>) -> Map<str, str> fails { ProtoError } {
+    let out: Map<str, str> = Map.new()
+    for (key, raw) in fields {
+        if !known.contains(key) { fail proto_malformed(.Data, "unknown field `$key`") }
+        if out.contains(key) { fail proto_malformed(.Data, "duplicate field `$key`") }
+        out.insert(key.clone(), raw.clone())
+    }
+    out
+}
+
+fn needed(fields: Map<str, str>, key: str) -> str fails { ProtoError } {
+    let .Some(raw) = fields.lookup(key) else { fail proto_malformed(.Data, "missing field `$key`") }
+    raw
+}
+
+/// Null is the same as nothing.
+priv fn optional(fields: Map<str, str>, key: str) -> Option<str> {
+    let .Some(raw) = fields.lookup(key) else { return .None }
+    if raw == "null" { .None } else { .Some(raw) }
+}
+
+priv struct KeyframePlace { composition_id: str, shape_id: str, property: zonda.doc.ShapeProperty, at: zonda.time.Ticks }
+
+priv fn keyframe_place(fields: Map<str, str>) -> KeyframePlace fails { ProtoError } {
+    KeyframePlace {
+        composition_id: parse_raw_str_c(needed(fields, "composition_id")?)?
+        shape_id: parse_raw_str_c(needed(fields, "shape_id")?)?
+        property: parse_raw_shape_property(needed(fields, "property")?)?
+        at: parse_raw_ticks_c(needed(fields, "at")?)?
+    }
+}
+
+fn parse_raw_shape_property(raw: str) -> zonda.doc.ShapeProperty fails { ProtoError } {
+    let name = parse_raw_str_c(raw)?
+    let .Some(property) = zonda.doc.ShapeProperty.parse(name) else {
+        let known = std.text.join([p.as_str() for p in zonda.doc.SHAPE_PROPERTIES], ", ")
+        fail proto_malformed(.Data, "unknown property `$name`, expected one of $known")
+    }
+    property
+}
+
+priv fn parse_raw_keyframe_value(raw: str, property: zonda.doc.ShapeProperty) -> zonda.doc.KeyframeValue fails { ProtoError } {
+    let r = zonda.doc.JsonReader.new(raw)
+    try {
+        let value = zonda.doc.decode_keyframe_value(mut r, property)?
+        r.expect_eof()?
+        value
+    } catch {
+        de => fail map_content_doc_err(de),
+    }
+}
+
+priv fn parse_raw_interpolation(raw: str) -> zonda.doc.Interpolation fails { ProtoError } {
+    let r = zonda.doc.JsonReader.new(raw)
+    try {
+        let interpolation = zonda.doc.decode_interpolation(mut r)?
+        r.expect_eof()?
+        interpolation
+    } catch {
+        de => fail map_content_doc_err(de),
+    }
+}
+
+fn decode_set_timed_shape_keyframe(fields: Vec<(str, str)>) -> Command fails { ProtoError } {
+    let all = fields_by_name(fields, place_and(["value", "interpolation"]))?
+    let place = keyframe_place(all)?
+    let value = parse_raw_keyframe_value(needed(all, "value")?, place.property)?
+    let interpolation: zonda.doc.Interpolation = if optional(all, "interpolation") is .Some(raw) { parse_raw_interpolation(raw)? } else { .Linear }
+    Command.SetTimedShapeKeyframe { composition_id: place.composition_id.clone(), shape_id: place.shape_id.clone(), property: place.property, at: place.at, value, interpolation }
+}
+
+fn decode_update_timed_shape_keyframe(fields: Vec<(str, str)>) -> Command fails { ProtoError } {
+    let all = fields_by_name(fields, place_and(["value", "interpolation"]))?
+    let place = keyframe_place(all)?
+    let value: Option<zonda.doc.KeyframeValue> = .None
+    if optional(all, "value") is .Some(raw) { value = .Some(parse_raw_keyframe_value(raw, place.property)?) }
+    let interpolation: Option<zonda.doc.Interpolation> = .None
+    if optional(all, "interpolation") is .Some(raw) { interpolation = .Some(parse_raw_interpolation(raw)?) }
+    Command.UpdateTimedShapeKeyframe { composition_id: place.composition_id.clone(), shape_id: place.shape_id.clone(), property: place.property, at: place.at, value, interpolation }
+}
+
+fn decode_move_timed_shape_keyframe(fields: Vec<(str, str)>) -> Command fails { ProtoError } {
+    let all = fields_by_name(fields, place_and(["to"]))?
+    let place = keyframe_place(all)?
+    Command.MoveTimedShapeKeyframe { composition_id: place.composition_id.clone(), shape_id: place.shape_id.clone(), property: place.property, at: place.at, to: parse_raw_ticks_c(needed(all, "to")?)? }
+}
+
+fn decode_remove_timed_shape_keyframe(fields: Vec<(str, str)>) -> Command fails { ProtoError } {
+    let place = keyframe_place(fields_by_name(fields, place_and([]))?)?
+    Command.RemoveTimedShapeKeyframe { composition_id: place.composition_id.clone(), shape_id: place.shape_id.clone(), property: place.property, at: place.at }
+}
+
+fn validate_keyframe_command(cmd: Command) fails { ProtoError } {
+    match cmd {
+        .SetTimedShapeKeyframe { composition_id, shape_id, property, at, value, interpolation } => {
+            validate_keyframe_place(composition_id, shape_id, at)?
+            try { value.validate(property, "command.value")?; interpolation.validate()? } catch { e => fail .Doc(e) }
+        }
+        .UpdateTimedShapeKeyframe { composition_id, shape_id, property, at, value, interpolation } => {
+            validate_keyframe_place(composition_id, shape_id, at)?
+            if value is .None && interpolation is .None { fail .InvalidField { field: "command", reason: "needs a `value` or an `interpolation` to change" } }
+            if value is .Some(v) { try { v.validate(property, "command.value")? } catch { e => fail .Doc(e) } }
+            if interpolation is .Some(i) { try { i.validate()? } catch { e => fail .Doc(e) } }
+        }
+        .MoveTimedShapeKeyframe { composition_id, shape_id, at, to, .. } => {
+            validate_keyframe_place(composition_id, shape_id, at)?
+            validate_non_negative_ticks(to, "command.to")?
+        }
+        .RemoveTimedShapeKeyframe { composition_id, shape_id, at, .. } => validate_keyframe_place(composition_id, shape_id, at)?
+        _ => {}
+    }
+}
+
+priv fn validate_keyframe_place(composition_id: str, shape_id: str, at: zonda.time.Ticks) fails { ProtoError } {
+    try { zonda.doc.validate_identifier(composition_id, "command.composition_id")? } catch { e => fail .Doc(e) }
+    try { zonda.doc.validate_identifier(shape_id, "command.shape_id")? } catch { e => fail .Doc(e) }
+    validate_non_negative_ticks(at, "command.at")?
+}

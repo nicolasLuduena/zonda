@@ -21,6 +21,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
 BIN_DIR="${REPO_ROOT}/out"
 RUNTIME_BIN=""
+FFMPEG_LICENSE=""
 SKIP_COMPILE=0
 KEEP_DIR=""
 COMPARE_DIR=""
@@ -34,6 +35,7 @@ Usage: verify-reproducible.sh [options]
   --compare-dir <dir>          Skip build/stage and compare existing <dir>/pass1 vs <dir>/pass2 trees directly
   --bin-dir <dir>              Prebuilt binary directory (with --skip-compile; default: out)
   --runtime <file>             Optional AppImage type2-runtime binary to also verify AppImage reproducibility
+  --ffmpeg-license <file>      Pass through to stage-bundle.sh
   --max-glibc <ver>            Pass through to stage-bundle.sh
   --source-date-epoch <epoch>  Fixed timestamp (default: SOURCE_DATE_EPOCH or git HEAD commit timestamp)
   --keep-dir <dir>             Keep both build outputs in this directory for inspection
@@ -46,6 +48,7 @@ while [[ $# -gt 0 ]]; do
     --compare-dir) COMPARE_DIR="$2"; shift 2 ;;
     --bin-dir) BIN_DIR="$2"; shift 2 ;;
     --runtime) RUNTIME_BIN="$2"; shift 2 ;;
+    --ffmpeg-license) FFMPEG_LICENSE="$2"; shift 2 ;;
     --max-glibc) MAX_GLIBC="$2"; shift 2 ;;
     --source-date-epoch) SOURCE_DATE_EPOCH_ARG="$2"; shift 2 ;;
     --keep-dir) KEEP_DIR="$2"; shift 2 ;;
@@ -106,6 +109,7 @@ stage_pass() {
     --archive "${pdir}/release/zonda-${VERSION}-linux-x64.tar.zst"
   )
   [[ -z "${MAX_GLIBC}" ]] || stage_args+=(--max-glibc "${MAX_GLIBC}")
+  [[ -z "${FFMPEG_LICENSE}" ]] || stage_args+=(--ffmpeg-license "${FFMPEG_LICENSE}")
   "${SCRIPT_DIR}/stage-bundle.sh" "${stage_args[@]}"
   if [[ -n "${RUNTIME_BIN}" ]]; then
     "${SCRIPT_DIR}/build-appimage.sh" \

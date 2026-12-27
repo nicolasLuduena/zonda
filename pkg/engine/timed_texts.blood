@@ -1,0 +1,200 @@
+/// Text over a Timeline: the commands that change it, their replay, and what a cut in the film does to it.
+namespace zonda.engine
+
+pub fn apply_timed_texts_command(mut project: zonda.doc.Project, cmd: zonda.proto.Command) -> (zonda.proto.DiffOp, zonda.proto.DiffOp) fails { EngineError } {
+    try { cmd.validate()? } catch { e => fail .Proto(e) }
+    match cmd {
+        .AddTimedText { composition_id, text_layer, index } => {
+            let texts = project.timed_texts_for(composition_id)
+            let at = index ?? texts.len()
+            if at > texts.len() { fail .IndexOutOfBounds { index: at, len: texts.len() } }
+            add_text(mut project, composition_id, at, text_layer)?
+            (
+                .TimedTextAdded { composition_id: composition_id.clone(), index: at, text_layer: text_layer.clone() },
+                .TimedTextRemoved { composition_id: composition_id.clone(), index: at, text_layer: text_layer.clone() }
+            )
+        }
+        .UpdateTimedText { composition_id, text_id, name, timeline_in, duration, visible, opacity, transform, text, language, style, text_variable, font_variable, color_variable } => {
+            let old = unlocked_text(project, composition_id, text_id)?.1
+            let new = old.clone()
+            if name is .Some(v) { new.name = v.clone() }
+            if timeline_in is .Some(v) { new.timeline_in = v }
+            if duration is .Some(v) { new.duration = v }
+            if visible is .Some(v) { new.visible = v }
+            if opacity is .Some(v) { new.opacity = v }
+            if transform is .Some(v) { new.transform = v }
+            if text is .Some(v) { new.text = v.clone() }
+            if language is .Some(v) { new.language = v.clone() }
+            if style is .Some(v) { new.style = v.clone() }
+            if text_variable is .Some(v) { new.text_variable = bound_id(v) }
+            if font_variable is .Some(v) { new.font_variable = bound_id(v) }
+            if color_variable is .Some(v) { new.color_variable = bound_id(v) }
+            change_text(mut project, composition_id, old, new)?
+        }
+        .RemoveTimedText { composition_id, text_id } => {
+            let (index, text_layer) = unlocked_text(project, composition_id, text_id)?
+            store_timed_texts(mut project, composition_id, without(project.timed_texts_for(composition_id), index))
+            (
+                .TimedTextRemoved { composition_id: composition_id.clone(), index, text_layer: text_layer.clone() },
+                .TimedTextAdded { composition_id: composition_id.clone(), index, text_layer }
+            )
+        }
+        .SetTimedTextLock { composition_id, text_id, locked } => {
+            let old = find_text(project, composition_id, text_id)?.1
+            change_text(mut project, composition_id, old, zonda.doc.TimedTextLayer { locked, ..old.clone() })?
+        }
+        .ReorderTimedText { composition_id, text_id, to_index } => {
+            let from_index = unlocked_text(project, composition_id, text_id)?.0
+            let texts = project.timed_texts_for(composition_id)
+            if to_index >= texts.len() { fail .IndexOutOfBounds { index: to_index, len: texts.len() } }
+            store_timed_texts(mut project, composition_id, moved(texts, from_index, to_index))
+            (
+                .TimedTextReordered { composition_id: composition_id.clone(), text_id: text_id.clone(), from_index, to_index },
+                .TimedTextReordered { composition_id: composition_id.clone(), text_id: text_id.clone(), from_index: to_index, to_index: from_index }
+            )
+        }
+        other => fail .Unsupported { reason: "command `${other.tag_name()}` is not a timed text command" }
+    }
+}
+
+/// Undo, redo and what other clients did. What is there must be what the history says was there.
+pub fn replay_timed_texts_op(mut project: zonda.doc.Project, op: zonda.proto.DiffOp) fails { EngineError } {
+    try { op.validate()? } catch { e => fail .Proto(e) }
+    match op {
+        .TimedTextAdded { composition_id, index, text_layer } => {
+            if index > project.timed_texts_for(composition_id).len() { fail diverged(op, "insertion index out of bounds") }
+            try { add_text(mut project, composition_id, index, text_layer)? } catch {
+                EngineError.NotFound { .. } => fail diverged(op, "timed composition not found")
+                EngineError.DuplicateId { .. } => fail diverged(op, "text id already exists")
+                e => fail e
+            }
+        }
+        .TimedTextUpdated { composition_id, text_id, old_text, new_text } => {
+            let (_, current) = try { find_text(project, composition_id, text_id)? } catch { _ => fail diverged(op, "timed text not found") }
+            if current != old_text { fail diverged(op, "current text state diverged") }
+            let _ = change_text(mut project, composition_id, old_text, new_text)?
+        }
+        .TimedTextRemoved { composition_id, index, text_layer } => {
+            let texts = project.timed_texts_for(composition_id)
+            if index >= texts.len() { fail diverged(op, "index out of bounds") }
+            if texts[index] != text_layer { fail diverged(op, "text at index diverged") }
+            store_timed_texts(mut project, composition_id, without(texts, index))
+        }
+        .TimedTextReordered { composition_id, text_id, from_index, to_index } => {
+            let texts = project.timed_texts_for(composition_id)
+            if from_index >= texts.len() || to_index >= texts.len() { fail diverged(op, "index out of bounds") }
+            if texts[from_index].id != text_id { fail diverged(op, "text at index diverged") }
+            store_timed_texts(mut project, composition_id, moved(texts, from_index, to_index))
+        }
+        other => fail .Unsupported { reason: "`${other.op_tag()}` is not a timed text diff operation" }
+    }
+}
+
+priv fn diverged(op: zonda.proto.DiffOp, why: str) -> EngineError { .CorruptHistory { reason: "cannot replay ${op.op_tag()}: $why" } }
+
+priv fn add_text(mut project: zonda.doc.Project, composition_id: str, index: u64, text: zonda.doc.TimedTextLayer) fails { EngineError } {
+    let duration = e4_timeline_duration(project, composition_id)?
+    let _ = try { text.validate(duration, project.variables)? } catch { e => fail .Doc(e) }
+    let texts = project.timed_texts_for(composition_id)
+    if texts.len() >= zonda.doc.MAX_TIMED_TEXTS_PER_COMPOSITION {
+        fail .Doc(.InvalidField { field: "timed_texts", reason: "composition exceeds maximum allowed timed text layers" })
+    }
+    if texts.any(|t| t.id == text.id) { fail .DuplicateId { kind: "timed_text", id: text.id.clone() } }
+    store_timed_texts(mut project, composition_id, with(texts, index, text))
+}
+
+/// Puts `new` where `old` stands. A text that ends after the film, or follows a variable that is not there, is refused.
+priv fn change_text(mut project: zonda.doc.Project, composition_id: str, old: zonda.doc.TimedTextLayer, new: zonda.doc.TimedTextLayer) -> (zonda.proto.DiffOp, zonda.proto.DiffOp) fails { EngineError } {
+    if new.id != old.id { fail .CorruptHistory { reason: "timed text `${old.id}` cannot become `${new.id}`" } }
+    let duration = e4_timeline_duration(project, composition_id)?
+    let _ = try { new.validate(duration, project.variables)? } catch { e => fail .Doc(e) }
+    let (index, _) = find_text(project, composition_id, old.id)?
+    let texts = project.timed_texts_for(composition_id)
+    texts[index] = new.clone()
+    store_timed_texts(mut project, composition_id, texts)
+    (
+        .TimedTextUpdated { composition_id: composition_id.clone(), text_id: old.id.clone(), old_text: old.clone(), new_text: new.clone() },
+        .TimedTextUpdated { composition_id: composition_id.clone(), text_id: old.id.clone(), old_text: new.clone(), new_text: old.clone() }
+    )
+}
+
+priv fn find_text(project: zonda.doc.Project, composition_id: str, text_id: str) -> (u64, zonda.doc.TimedTextLayer) fails { EngineError } {
+    let _ = e4_timeline_duration(project, composition_id)?
+    let texts = project.timed_texts_for(composition_id)
+    let .Some(at) = texts.find_index(|t| t.id == text_id) else { fail .NotFound { kind: "timed_text", id: text_id.clone() } }
+    (at, texts[at].clone())
+}
+
+priv fn unlocked_text(project: zonda.doc.Project, composition_id: str, text_id: str) -> (u64, zonda.doc.TimedTextLayer) fails { EngineError } {
+    let found = find_text(project, composition_id, text_id)?
+    if found.1.locked { fail .LayerLocked { layer_id: text_id.clone() } }
+    found
+}
+
+priv fn bound_id(to: zonda.proto.VariableBindingUpdate) -> Option<str> { match to { .Set { variable_id } => .Some(variable_id.as_str()), .Clear => .None } }
+
+priv fn without(texts: Vec<zonda.doc.TimedTextLayer>, index: u64) -> Vec<zonda.doc.TimedTextLayer> {
+    let out: Vec<zonda.doc.TimedTextLayer> = []
+    for i in 0..texts.len() { if i != index { out.push(texts[i].clone()) } }
+    out
+}
+
+priv fn with(texts: Vec<zonda.doc.TimedTextLayer>, index: u64, text: zonda.doc.TimedTextLayer) -> Vec<zonda.doc.TimedTextLayer> {
+    let out: Vec<zonda.doc.TimedTextLayer> = []
+    for i in 0..texts.len() {
+        if i == index { out.push(text.clone()) }
+        out.push(texts[i].clone())
+    }
+    if index >= texts.len() { out.push(text.clone()) }
+    out
+}
+
+priv fn moved(texts: Vec<zonda.doc.TimedTextLayer>, from: u64, to: u64) -> Vec<zonda.doc.TimedTextLayer> {
+    with(without(texts, from), to, texts[from])
+}
+
+/// A Composition without timed text has no key in `timed_texts`.
+fn store_timed_texts(mut project: zonda.doc.Project, composition_id: str, texts: Vec<zonda.doc.TimedTextLayer>) {
+    if texts.is_empty() { let _ = project.timed_texts.remove(composition_id) } else { project.timed_texts.insert(composition_id.clone(), texts.clone()) }
+}
+
+/// Timed text once `removed_ranges` of the film are gone, and what became of each. A locked text that a cut would touch ends the cut.
+fn timed_texts_after_cut(texts: Vec<zonda.doc.TimedTextLayer>, removed_ranges: Vec<zonda.time.TimeRange>) -> (Vec<zonda.doc.TimedTextLayer>, Vec<zonda.proto.TimedTextTransition>) fails { EngineError } {
+    let next: Vec<zonda.doc.TimedTextLayer> = []
+    let updates: Vec<zonda.proto.TimedTextTransition> = []
+    let removals: Vec<zonda.proto.TimedTextTransition> = []
+    for i in 0..texts.len() {
+        let old = texts[i].clone()
+        let (timeline_in, duration) = span_after_cut(old.timeline_in, old.duration, removed_ranges)?
+        if timeline_in == old.timeline_in && duration == old.duration { next.push(old); continue }
+        if old.locked { fail .LayerLocked { layer_id: old.id.clone() } }
+        if duration <= zonda.time.ZERO { removals.push(.Removed { index: i, text_layer: old }); continue }
+        let new = zonda.doc.TimedTextLayer { timeline_in, duration, ..old.clone() }
+        next.push(new.clone())
+        updates.push(.Updated { old_text: old, new_text: new })
+    }
+    // From the last to the first, so each index is still the right one when its turn comes.
+    let i = removals.len()
+    while i > 0 {
+        i -= 1
+        updates.push(removals[i].clone())
+    }
+    (next, updates)
+}
+
+/// What undoes `transitions`: each the other way round, and the last one first.
+fn text_transitions_back(transitions: Vec<zonda.proto.TimedTextTransition>) -> Vec<zonda.proto.TimedTextTransition> {
+    let back: Vec<zonda.proto.TimedTextTransition> = []
+    let i = transitions.len()
+    while i > 0 {
+        i -= 1
+        back.push(transitions[i].invert())
+    }
+    back
+}
+
+fn replay_timed_text_transitions(project: zonda.doc.Project, composition_id: str, transitions: Vec<zonda.proto.TimedTextTransition>, duration: zonda.time.Ticks, reverted: bool) -> Vec<zonda.doc.TimedTextLayer> fails { EngineError } {
+    let texts = try { zonda.proto.apply_timed_text_transitions(project.timed_texts_for(composition_id), transitions, reverted)? } catch { e => fail .Proto(e) }
+    for text in texts { let _ = try { text.validate(duration, project.variables)? } catch { e => fail .Doc(e) } }
+    texts
+}

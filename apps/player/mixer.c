@@ -6,11 +6,9 @@
 //
 // When the sound of a clip can't be read, the thread goes on without it and leaves word of that for the UI
 // thread, in a small queue without locks. The realtime callback of sound.c has no part in it.
-#define _GNU_SOURCE
 #include "source.h"
 
 #include <math.h>
-#include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,7 +35,7 @@ typedef struct {
     int state, told;
     // Up to which sample a file broke off that gave some before, and which file that was.
     int64_t bad_to;
-    struct stat bad_file;
+    zonda_file_id bad_file;
 } Clip;
 
 // `asked`: how many clips were to be added, also those that were not.
@@ -49,7 +47,7 @@ typedef struct { uint64_t plan, clip; int state; } News;
 typedef struct {
     bool open, ended;
     int state;                  // UNKNOWN while nothing is wrong
-    struct stat file;           // what was at the path when it was opened, or nothing
+    zonda_file_id file;         // what was at the path when it was opened, or nothing
     uint64_t looked_ns;
     Decoding d;
     AVFrame *frame;
@@ -58,10 +56,10 @@ typedef struct {
 } Voice;
 
 static struct {
-    pthread_t thread;
+    zonda_thread_t thread;
     bool started;
-    pthread_mutex_t mu;
-    pthread_cond_t cv;
+    zonda_mutex_t mu;
+    zonda_cond_t cv;
     _Atomic bool quit;
     _Atomic uint64_t cue;       // raised when what is mixed stops being wanted
     uint64_t writing;           // the thread's own: the cue it mixes for
@@ -72,7 +70,7 @@ static struct {
     News news[NEWS];
     _Atomic uint64_t put, taken; // of `news`: by the thread, and by the UI thread
     _Atomic bool owes;          // the thread found no room for some news. It says them when there is
-} M = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
+} M = { .mu = ZONDA_MUTEX_INIT, .cv = ZONDA_COND_INIT };
 
 static bool stale(void) { return atomic_load(&M.quit) || atomic_load(&M.cue) != M.writing; }
 static bool gone(const void *who, uint64_t job) { (void)who; (void)job; return stale(); }
@@ -122,14 +120,14 @@ static void voice_close(Voice *v) {
 
 // Whether something else than a plain file is at the path, which was resolved when the project was read: by
 // now a link there may lead out of the project. `*file` is what is there, or nothing.
-static bool strange(const char *path, struct stat *file) {
-    if (lstat(path, file) == 0) return !S_ISREG(file->st_mode);
-    *file = (struct stat){ 0 };
+static bool strange(const char *path, zonda_file_id *file) {
+    if (zonda_lstat_utf8(path, file) == 0) return !file->is_reg;
+    *file = (zonda_file_id){ 0 };
     return false; // opening it says why
 }
 
 static void voice_open(Voice *v, const Clip *c, int64_t from) {
-    *v = (Voice){ .open = true, .first = from, .frame = av_frame_alloc(), .looked_ns = mono_ns() };
+    *v = (Voice){ .open = true, .first = from, .frame = av_frame_alloc(), .looked_ns = zonda_mono_ns() };
     // A clip starts as it exports. Where export never starts, there is time for what a low-rate MP3 needs:
     // its frames lean on data up to half a second back.
     v->d = (Decoding){ .early = from > c->src ? TICKS / 2 : 0, .from = from, .until = c->src_end, .sink = keep, .to = v, .src.gone = gone };
@@ -141,11 +139,11 @@ static void voice_open(Voice *v, const Clip *c, int64_t from) {
 // Whether somebody put another file at the path since the voice opened it, or wrote to it. One that is
 // only gone plays on: it is open.
 static bool voice_replaced(Voice *v, const Clip *c) {
-    uint64_t now = mono_ns();
+    uint64_t now = zonda_mono_ns();
     if (now < v->looked_ns + LOOK_NS) return false;
     v->looked_ns = now;
-    struct stat file;
-    return lstat(c->path, &file) == 0 && !same_file(&file, &v->file);
+    zonda_file_id file;
+    return zonda_lstat_utf8(c->path, &file) == 0 && !same_file(&file, &v->file);
 }
 
 // What is wrong with a file that gave no more after `r`, though the clip goes on.
@@ -166,7 +164,7 @@ static void voice_read(Voice *v, const Clip *c, int64_t until) {
         Decoded r = decoding_step(&v->d, v->frame);
         if (r == MORE) continue;
         if (stale()) return;
-        struct stat file; // to start over may open it again
+        zonda_file_id file; // to start over may open it again
         if (r == MISSED && !strange(c->path, &file) && decoding_restart(&v->d, c->path)) continue;
         if (stale()) return;
         if (r == ENDED) decoding_flush(&v->d);
@@ -286,13 +284,10 @@ static bool room_for(const Plan *p, uint32_t frames) {
     tell_rest(p);
     while (!stale() && ring_space() < frames) {
         tell_rest(p);
-        struct timespec t;
-        clock_gettime(CLOCK_MONOTONIC, &t);
-        t.tv_nsec += 20000000;
-        if (t.tv_nsec >= 1000000000) { t.tv_nsec -= 1000000000; t.tv_sec++; }
-        pthread_mutex_lock(&M.mu);
-        if (!stale()) pthread_cond_clockwait(&M.cv, &M.mu, CLOCK_MONOTONIC, &t);
-        pthread_mutex_unlock(&M.mu);
+        uint64_t deadline = zonda_mono_ns() + 20000000ULL;
+        zonda_mutex_lock(&M.mu);
+        if (!stale()) (void)zonda_cond_timedwait_until_ns(&M.cv, &M.mu, deadline);
+        zonda_mutex_unlock(&M.mu);
     }
     return !stale();
 }
@@ -303,8 +298,8 @@ static void *mixer_main(void *arg) {
     Plan *plan = NULL;
     Voice *voices = NULL;
     for (;;) {
-        pthread_mutex_lock(&M.mu);
-        while (!stale()) pthread_cond_wait(&M.cv, &M.mu);
+        zonda_mutex_lock(&M.mu);
+        while (!stale()) zonda_cond_wait(&M.cv, &M.mu);
         bool quit = atomic_load(&M.quit);
         for (uint64_t i = 0; plan && i < plan->count; i++) voice_close(&voices[i]);
         if (M.next || quit) {
@@ -317,7 +312,7 @@ static void *mixer_main(void *arg) {
         }
         M.writing = atomic_load(&M.cue);
         int64_t at = M.from;
-        pthread_mutex_unlock(&M.mu);
+        zonda_mutex_unlock(&M.mu);
         if (quit) { plan_free(plan); free(voices); return NULL; }
         if (!plan || !voices) continue;
         ring_cue(M.writing);
@@ -356,7 +351,7 @@ void player_mix_add(const uint8_t *path, uint64_t len, int64_t start, int64_t en
         p->clips = more;
         p->room = room;
     }
-    char *own = strndup((const char *)path, len);
+    char *own = zonda_strndup((const char *)path, len);
     if (own) p->clips[p->count++] = (Clip){ own, start, end, src, src_end, num, den, (double)gain, .id = id, .may_be_silent = may_be_silent != 0, .state = was_bad ? UNKNOWN : FINE, .told = was_bad ? UNKNOWN : FINE };
 }
 
@@ -379,22 +374,22 @@ uint64_t player_mix_owes(void) { return atomic_load_explicit(&M.owes, memory_ord
 // Stops the sound, and mixes from sample `from` on, on the clock that keeps counting, for `cue`.
 void player_mix_cue(uint64_t cue, int64_t from) {
     ring_stop();
-    pthread_mutex_lock(&M.mu);
+    zonda_mutex_lock(&M.mu);
     if (M.making) { plan_free(M.next); M.next = M.making; M.making = NULL; }
     M.from = from;
     atomic_store(&M.cue, cue);
-    if (!M.started) M.started = pthread_create(&M.thread, NULL, mixer_main, NULL) == 0;
-    pthread_cond_signal(&M.cv);
-    pthread_mutex_unlock(&M.mu);
+    if (!M.started) M.started = zonda_thread_create(&M.thread, mixer_main, NULL) == 0;
+    zonda_cond_signal(&M.cv);
+    zonda_mutex_unlock(&M.mu);
 }
 
 // Stops the thread. A film can be opened again afterwards.
 void player_mix_close(void) {
-    pthread_mutex_lock(&M.mu);
+    zonda_mutex_lock(&M.mu);
     atomic_store(&M.quit, true);
-    pthread_cond_signal(&M.cv);
-    pthread_mutex_unlock(&M.mu);
-    if (M.started) pthread_join(M.thread, NULL);
+    zonda_cond_signal(&M.cv);
+    zonda_mutex_unlock(&M.mu);
+    if (M.started) zonda_thread_join(M.thread);
     M.started = false;
     plan_free(M.making);
     plan_free(M.next);

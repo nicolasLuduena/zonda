@@ -17,8 +17,9 @@ Run automatically by `packaging/linux/stage-bundle.sh` into `<stage>/share/doc/z
 - `FFMPEG-BUILD-INFO.txt` — machine-parseable FFmpeg version, effective license tier, flags, and licensing status.
 - Refuses any `--enable-nonfree` build or staged nonfree library (e.g. `libfdk-aac.so.*`) with exit 1,
   and fails closed if `--zonda-bin` inspection fails.
-- Reports any conflict with `docs/adr/0004-ffmpeg-packaging-and-licensing.md` (e.g., GPLv3+ CI FFmpeg without a
-  distinct follow-up maintainer ADR in `FFMPEG_LICENCE_ADR`) to the maintainer instead of silently deciding it.
+- Enforces `docs/adr/0006-ffmpeg-release-licensing.md` (MIT Zonda + LGPL-only dynamic FFmpeg, Option B of
+  ADR-0004): rejects GPL FFmpeg flags/codecs against `0006-ffmpeg-release-licensing.md` and reports any
+  pending maintainer decision if `FFMPEG_LICENCE_ADR` is unset.
 
 ### 2. Reproducible Packaging & Build Check (`packaging/linux/verify-reproducible.sh`)
 
