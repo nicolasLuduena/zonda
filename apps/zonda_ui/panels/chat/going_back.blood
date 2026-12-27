@@ -1,0 +1,89 @@
+/// Going back to the project before or after a turn: what stands in the way, what else is undone by it, and what is said
+/// once it happened.
+namespace zonda_ui.panels.chat
+
+/// Somebody asked for the project before or after a request. `revision` is what it was before that, and once it `is_there`
+/// what it is since: with the next change there is nothing to say about it any more.
+priv struct WentBack { thread_id: str, turn_id: str, side: TurnSide, revision: u64, is_there: bool = false, is_done: bool = false }
+
+/// Where somebody asked to go back to, before they were told what that undoes.
+@derive(Eq, Show)
+priv struct GoingBack { thread_id: str, turn_id: str, side: TurnSide }
+
+/// Goes back to the project before or after a turn, as one step that can be undone. When that undoes later requests or
+/// edits too, it is asked first, unless they were `accepted`.
+priv fn go_back(mut s: State, to: GoingBack, accepted: bool, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let GoingBack { thread_id, turn_id, side } = to.clone()
+    s.going_back = .None
+    if s.undo_in_flight { return }
+    let .Some(dir) = desk.project_dir() else {
+        s.cannot_go_back(desk.say("time-travel-err-no-active-project"), desk, mut out)
+        return
+    }
+    let link = turn_snapshot_link(s, thread_id, turn_id)
+    let guard = check_turn_undo_guard(s.is_turn_running() || desk.ai_works, desk.has_unsaved_copy, link is .Some(l) && is_valid_snapshot_link(l))
+    if localize_turn_undo_guard(desk, guard) is .Some(reason) { s.cannot_go_back(reason, desk, mut out); return }
+    let .Some(known) = link else { return }
+    if !accepted && s.has_later_work(thread_id, turn_id, known, desk) { s.going_back = .Some(to.clone()); return }
+    s.comparing_turn = .None
+    s.pane.set_chat_error(.None)
+    s.undo_in_flight = true
+    s.went_back = .Some(WentBack { thread_id: thread_id.clone(), turn_id: turn_id.clone(), side, revision: if desk.mirror is .Some(m) { m.revision } else { 0 } })
+    match side {
+        .Before => out.call_project_edit(desk, TAG_UNDO_TURN, "/v1/chats/undo-turn", .Some("{\"project_dir\":${zonda_ui.json_text(dir)},\"thread_id\":${zonda_ui.json_text(thread_id)},\"turn_id\":${zonda_ui.json_text(turn_id)}}"))
+        .After => out.call_project_edit(desk, TAG_AFTER_TURN, "/v1/projects/snapshots/restore", .Some("{\"project_dir\":${zonda_ui.json_text(dir)},\"snapshot_id\":${zonda_ui.json_text(known.post_snapshot_id)}}"))
+    }
+}
+
+/// Whether the open conversation asks if later work may be undone.
+pub fn State.asks_to_go_back(s: State) -> bool { !s.list_open && s.going_back is .Some(asked) && s.pane.active_thread_val is .Some(open) && open.id == asked.thread_id }
+
+priv fn State.cannot_go_back(mut s: State, reason: str, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let msg = desk.say_about("turn-receipt-undo-failed", "reason", reason)
+    s.pane.set_chat_error(.Some(msg.clone()))
+    out.ask(.Say(msg))
+}
+
+/// The side of this turn that the project was taken back to, while nothing has changed since.
+fn State.is_back_at(s: State, thread_id: str, turn_id: str) -> Option<TurnSide> {
+    if s.went_back is .Some(back) && back.is_done && back.thread_id == thread_id && back.turn_id == turn_id { .Some(back.side) } else { .None }
+}
+
+/// Whether there is something after this turn that going back to it undoes: a later request, or a change by hand.
+fn State.has_later_work(s: State, thread_id: str, turn_id: str, link: zonda.chats.TurnSnapshotLink, desk: zonda_ui.Desk) -> bool {
+    desk.mirror is .Some(m) && m.revision != link.post_revision && s.is_back_at(thread_id, turn_id) is .None
+}
+
+/// Whether what this turn of the open chat did was undone by going back, and nothing has changed since.
+fn State.is_undone(s: State, turn_idx: u64) -> bool {
+    let .Some(back) = s.went_back else { return false }
+    let .Some(open) = s.pane.active_thread_val else { return false }
+    if !back.is_done || back.thread_id != open.id { return false }
+    let .Some(at) = open.turns.find_index(|t| t.turn_id == back.turn_id) else { return false }
+    turn_idx > at || turn_idx == at && back.side == .Before
+}
+
+/// Forgets that somebody went back, once the project is another one than they went back to.
+fn State.mind_going_back(mut s: State, desk: zonda_ui.Desk) {
+    let .Some(back) = std.mem.replace(mut s.went_back, .None) else { return }
+    let .Some(m) = desk.mirror else { return }
+    if m.revision != back.revision {
+        if back.is_there { return }
+        back.revision = m.revision
+        back.is_there = true
+    }
+    s.went_back = .Some(move back)
+}
+
+/// Says what else is undone by going back, before it happens.
+priv fn view_going_back(mut v: ui.View<Msg>, s: State, turn_idx: u64, side: TurnSide, avail_w: f32, desk: zonda_ui.Desk) {
+    let key = "chat-turn-going-back-${turn_idx}"
+    let question = desk.say(match side { .Before => "chat-going-before", .After => "chat-going-after" })
+    kit.banner_box(mut v, key, .Warning, desk.theme) { mut v =>
+        kit.banner_message(mut v, key, question, turn_spot(mut v, s, key, avail_w + 2.0 * zonda_ui.WORDS_IN), desk.text, desk.theme, text_msg)
+        v.row("answers", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_SM }) { mut v =>
+            kit.button(mut v, "chat-turn-going-back-yes-${turn_idx}", desk.say("chat-going-back-yes"), kit.ButtonSpec { kind: .Primary, in_box: true }, desk.theme, Msg.ConfirmGoingBack)
+            kit.button(mut v, "chat-turn-going-back-no-${turn_idx}", desk.say("chat-cancel"), kit.ButtonSpec { kind: .Secondary, in_box: true }, desk.theme, Msg.KeepLaterWork)
+        }
+    }
+}

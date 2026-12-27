@@ -1807,3 +1807,14 @@ settings-plugins-why-link = { $file } lleva fuera de su carpeta. Pon ahí el arc
 settings-plugins-why-many = Hay demasiados archivos en { $file }, así que algunos quedaron afuera.
 settings-plugins-why-closed = No se puede abrir { $file }. Comprueba que tienes permiso para leerlo.
 settings-plugins-why-other = No se puede usar { $file }.
+
+# Going back, and an app that went away
+chat-going-before = También se deshacen los pedidos y cambios posteriores, incluso los tuyos. Con Ctrl+Z vuelven.
+chat-going-after = Se deshace todo lo que vino después de este pedido, incluso tus cambios. Con Ctrl+Z vuelve.
+chat-going-back-yes = Volver atrás
+chat-turn-undone = { $summary } · Deshecho
+chat-permission-not-taken = Tu respuesta no llegó. Si la IA sigue preguntando, responde otra vez.
+chat-offline = Zonda no está conectado, así que ahora no se puede enviar nada. Lo que escribas se queda aquí.
+chat-reconnect = Volver a conectar
+chat-reconnecting = Conectando…
+chat-send-offline = Vuelve a conectar para enviarlo
