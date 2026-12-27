@@ -13,7 +13,7 @@
 //  - truncated Content-Length -> refused
 //  - oversized response > max_response_bytes -> refused (PayloadTooLarge) without buffering full body
 //  - stalled/slowloris server exceeding timeout -> refused promptly (Timeout)
-//  - mid-flight cancellation via HttpsCancelFlag -> returns Cancelled promptly
+//  - mid-flight cancellation via `stopped` closure and `scope_token().cancel()` -> returns Cancelled promptly
 //  - HTTP 302 redirect -> NOT followed automatically
 //  - SSRF protection: loopback/private/link-local/CGNAT rejected under strict policy; exact resolved
 //    IP dialed when loopback test policy is explicitly enabled
@@ -289,69 +289,43 @@ priv fn start_live_tls_server() -> (std.sys.IoChild, LiveTlsHarness) needs {
         cleanup_dir_quiet(tmp_dir)
         fail .Transport { reason: "live TLS test server exited before reporting ports" }
     }
-    let info_res = try parse_bounded_json(std.bytes.of_str(line).view_of())
-    let info = match info_res {
-        .Ok(v) => v,
+    let info_res = try parse_live_tls_harness(line, tmp_dir, lh_ip)
+    let h = match info_res {
+        .Ok(h) => h,
         .Err(e) => {
             child.abort()
             cleanup_dir_quiet(tmp_dir)
             fail e
         },
     }
-    let .Some(ca_path) = extract_json_string(info, "ca_crt") else {
-        child.abort()
-        cleanup_dir_quiet(tmp_dir)
-        fail .Transport { reason: "missing ca_crt" }
-    }
-    let .Some(p_v4_s) = extract_json_string(info, "v4") else {
-        child.abort()
-        cleanup_dir_quiet(tmp_dir)
-        fail .Transport { reason: "missing v4" }
-    }
-    let .Some(p_lh_s) = extract_json_string(info, "lh") else {
-        child.abort()
-        cleanup_dir_quiet(tmp_dir)
-        fail .Transport { reason: "missing lh" }
-    }
-    let .Some(p_untr_s) = extract_json_string(info, "untr") else {
-        child.abort()
-        cleanup_dir_quiet(tmp_dir)
-        fail .Transport { reason: "missing untr" }
-    }
-    let .Some(p_exp_s) = extract_json_string(info, "exp") else {
-        child.abort()
-        cleanup_dir_quiet(tmp_dir)
-        fail .Transport { reason: "missing exp" }
-    }
-    let .Some(p_wrong_s) = extract_json_string(info, "wrong") else {
-        child.abort()
-        cleanup_dir_quiet(tmp_dir)
-        fail .Transport { reason: "missing wrong" }
-    }
-    let .Some(p_http_s) = extract_json_string(info, "http") else {
-        child.abort()
-        cleanup_dir_quiet(tmp_dir)
-        fail .Transport { reason: "missing http" }
-    }
+    (move child, h)
+}
 
+priv fn require_json_str(info: std.json.Value, key: str) -> str fails { HttpsError } {
+    let .Some(v) = extract_json_string(info, key) else {
+        fail .Transport { reason: "missing $key" }
+    }
+    v
+}
+
+priv fn parse_live_tls_harness(line: str, tmp_dir: str, lh_ip: str) -> LiveTlsHarness needs { std.sys.Fs } fails { HttpsError } {
+    let info = parse_bounded_json(std.bytes.of_str(line).view_of())?
+    let ca_path = require_json_str(info, "ca_crt")?
     let ca_pem_opt: Option<str> = try std.sys.Fs.read_text(ca_path)
     let .Some(ca_pem) = ca_pem_opt else {
-        child.abort()
-        cleanup_dir_quiet(tmp_dir)
         fail .Transport { reason: "failed to read test CA pem" }
     }
-    let h = LiveTlsHarness {
+    LiveTlsHarness {
         ca_pem,
-        localhost_ip: lh_ip,
-        port_valid_v4: parse_u16_or_zero(p_v4_s),
-        port_valid_localhost: parse_u16_or_zero(p_lh_s),
-        port_untrusted: parse_u16_or_zero(p_untr_s),
-        port_expired: parse_u16_or_zero(p_exp_s),
-        port_wrong_host: parse_u16_or_zero(p_wrong_s),
-        port_http_v4: parse_u16_or_zero(p_http_s),
-        tmp_dir,
+        localhost_ip: lh_ip.clone(),
+        port_valid_v4: parse_u16_or_zero(require_json_str(info, "v4")?),
+        port_valid_localhost: parse_u16_or_zero(require_json_str(info, "lh")?),
+        port_untrusted: parse_u16_or_zero(require_json_str(info, "untr")?),
+        port_expired: parse_u16_or_zero(require_json_str(info, "exp")?),
+        port_wrong_host: parse_u16_or_zero(require_json_str(info, "wrong")?),
+        port_http_v4: parse_u16_or_zero(require_json_str(info, "http")?),
+        tmp_dir: tmp_dir.clone(),
     }
-    (move child, h)
 }
 
 priv fn parse_u16_or_zero(s: str) -> u16 {
@@ -364,11 +338,15 @@ priv fn parse_u16_or_zero(s: str) -> u16 {
 
 priv fn find_header_ci(headers: Vec<HttpHeader>, name_lower: str) -> Option<str> {
     for h in headers {
-        if ascii_lower(h.name) == name_lower {
+        if std.text.ascii_lower_str(h.name) == name_lower {
             return .Some(h.value.clone())
         }
     }
     .None
+}
+
+priv fn send_test_bounded(req: HttpRequest) -> HttpTransferOutcome needs { HttpsFfi } fails { HttpsError } {
+    send_bounded_http_request_until(req, || false)?
 }
 
 test "live HTTPS TLS verification SSRF pinning bounds timeout cancel and secret redaction" {
@@ -391,7 +369,7 @@ test "live HTTPS TLS verification SSRF pinning bounds timeout cancel and secret 
             max_response_bytes: 4096,
             policy: loopback_policy,
             tls: custom_tls.clone(),
-        }, .None)?
+        })?
         match r_ok {
             .Response(resp) => {
                 assert resp.status == 200u16
@@ -404,31 +382,31 @@ test "live HTTPS TLS verification SSRF pinning bounds timeout cancel and secret 
         }
 
         // 2. Valid cert over `localhost` -> DNS resolved once, validated, pinned IP dialed, SNI+SAN verified!
-        let r_lh = send_bounded_http_request_with_tls(HttpRequest {
+        let r_lh = send_test_bounded(HttpRequest {
             url: "https://localhost:${h.port_valid_localhost}/ok",
             method: .Get,
             timeout_ms: 5000,
             max_response_bytes: 4096,
             policy: loopback_policy,
             tls: custom_tls.clone(),
-        }, .None)?
+        })?
         assert r_lh is .Body(_)
 
         // 2b. Direct IPv6 literal `[::1]` when localhost resolves to `::1`.
         if h.localhost_ip == "::1" {
-            let r_v6 = send_bounded_http_request_with_tls(HttpRequest {
+            let r_v6 = send_test_bounded(HttpRequest {
                 url: "https://[::1]:${h.port_valid_localhost}/ok",
                 method: .Get,
                 timeout_ms: 5000,
                 max_response_bytes: 4096,
                 policy: loopback_policy,
                 tls: custom_tls.clone(),
-            }, .None)?
+            })?
             assert r_v6 is .Body(_)
         }
 
         // 3. POST with JSON body auto-adds Content-Type: application/json and sends custom headers.
-        let r_post = send_bounded_http_request_with_tls(HttpRequest {
+        let r_post = send_test_bounded(HttpRequest {
             url: "https://127.0.0.1:${h.port_valid_v4}/echo",
             method: .Post,
             headers: [HttpHeader { name: "X-Custom", value: "alpha" }],
@@ -437,7 +415,7 @@ test "live HTTPS TLS verification SSRF pinning bounds timeout cancel and secret 
             max_response_bytes: 4096,
             policy: loopback_policy,
             tls: custom_tls.clone(),
-        }, .None)?
+        })?
         match r_post {
             .Body(bytes) => {
                 let j = parse_bounded_json(bytes.view_of())?
@@ -450,7 +428,7 @@ test "live HTTPS TLS verification SSRF pinning bounds timeout cancel and secret 
         }
 
         // 4. PUT sends exact body and method.
-        let r_put = send_bounded_http_request_with_tls(HttpRequest {
+        let r_put = send_test_bounded(HttpRequest {
             url: "https://127.0.0.1:${h.port_valid_v4}/echo",
             method: .Put,
             body: .Some(std.bytes.of_str("put-payload")),
@@ -458,7 +436,7 @@ test "live HTTPS TLS verification SSRF pinning bounds timeout cancel and secret 
             max_response_bytes: 4096,
             policy: loopback_policy,
             tls: custom_tls.clone(),
-        }, .None)?
+        })?
         match r_put {
             .Body(bytes) => {
                 let j = parse_bounded_json(bytes.view_of())?
@@ -474,7 +452,7 @@ test "live HTTPS TLS verification SSRF pinning bounds timeout cancel and secret 
             HttpHeader { name: "Authorization", value: "Bearer $secret_token" },
             HttpHeader { name: "X-Api-Key", value: "akey-secret-XYZ123" },
         ]
-        let r_untr = try send_bounded_http_request_with_tls(HttpRequest {
+        let r_untr = try send_test_bounded(HttpRequest {
             url: "https://127.0.0.1:${h.port_untrusted}/ok",
             method: .Get,
             headers: auth_headers.clone(),
@@ -483,7 +461,7 @@ test "live HTTPS TLS verification SSRF pinning bounds timeout cancel and secret 
             policy: loopback_policy,
             tls: custom_tls.clone(),
             redactions: [secret_token.clone(), "akey-secret-XYZ123"],
-        }, .None)
+        })
         match r_untr {
             .Err(err) => {
                 assert err is .TlsError { .. }
@@ -495,46 +473,46 @@ test "live HTTPS TLS verification SSRF pinning bounds timeout cancel and secret 
         }
 
         // 6. Default system CA store rejects our custom-CA-signed cert -> REFUSED with TlsError!
-        let r_sys_ca = try send_bounded_http_request(HttpRequest {
+        let r_sys_ca = try send_test_bounded(HttpRequest {
             url: "https://127.0.0.1:${h.port_valid_v4}/ok",
             method: .Get,
             timeout_ms: 5000,
             max_response_bytes: 4096,
             policy: loopback_policy,
-        }, .None)
+        })
         assert r_sys_ca is .Err(.TlsError { .. })
 
         // 7. Expired cert signed by trusted CA -> REFUSED with TlsError!
-        let r_exp = try send_bounded_http_request_with_tls(HttpRequest {
+        let r_exp = try send_test_bounded(HttpRequest {
             url: "https://127.0.0.1:${h.port_expired}/ok",
             method: .Get,
             timeout_ms: 5000,
             max_response_bytes: 4096,
             policy: loopback_policy,
             tls: custom_tls.clone(),
-        }, .None)
+        })
         assert r_exp is .Err(.TlsError { .. })
 
         // 8. Wrong hostname / SAN mismatch cert signed by trusted CA -> REFUSED with TlsError!
-        let r_wrong = try send_bounded_http_request_with_tls(HttpRequest {
+        let r_wrong = try send_test_bounded(HttpRequest {
             url: "https://127.0.0.1:${h.port_wrong_host}/ok",
             method: .Get,
             timeout_ms: 5000,
             max_response_bytes: 4096,
             policy: loopback_policy,
             tls: custom_tls.clone(),
-        }, .None)
+        })
         assert r_wrong is .Err(.TlsError { .. })
 
         // 9. Content-Length without TLS close_notify -> SUCCEEDS (parity with Rust).
-        let r_cl_nocn = send_bounded_http_request_with_tls(HttpRequest {
+        let r_cl_nocn = send_test_bounded(HttpRequest {
             url: "https://127.0.0.1:${h.port_valid_v4}/no-close-notify-cl",
             method: .Get,
             timeout_ms: 5000,
             max_response_bytes: 4096,
             policy: loopback_policy,
             tls: custom_tls.clone(),
-        }, .None)?
+        })?
         match r_cl_nocn {
             .Body(bytes) => {
                 assert std.bytes.to_str(bytes.view_of())? == "{\"ok\":true,\"source\":\"tls-no-close-notify\"}"
@@ -543,7 +521,7 @@ test "live HTTPS TLS verification SSRF pinning bounds timeout cancel and secret 
         }
 
         // 10. Close-delimited WITHOUT TLS close_notify -> REFUSED (prevents silent TLS truncation!).
-        let r_cd_nocn = try send_bounded_http_request_with_tls(HttpRequest {
+        let r_cd_nocn = try send_test_bounded(HttpRequest {
             url: "https://127.0.0.1:${h.port_valid_v4}/close-delimited-no-cn",
             url_mode: .PresignedDownload,
             method: .Get,
@@ -551,11 +529,11 @@ test "live HTTPS TLS verification SSRF pinning bounds timeout cancel and secret 
             max_response_bytes: 4096,
             policy: loopback_policy,
             tls: custom_tls.clone(),
-        }, .None)
+        })
         assert r_cd_nocn is .Err(_)
 
         // 11. Close-delimited WITH TLS close_notify + presigned query params -> SUCCEEDS.
-        let r_cd_cn = send_bounded_http_request_with_tls(HttpRequest {
+        let r_cd_cn = send_test_bounded(HttpRequest {
             url: "https://127.0.0.1:${h.port_valid_v4}/close-delimited-cn?X-Amz-Credential=AKIAIOSFODNN7EXAMPLE&X-Amz-Security-Token=tok123",
             url_mode: .PresignedDownload,
             method: .Get,
@@ -563,51 +541,51 @@ test "live HTTPS TLS verification SSRF pinning bounds timeout cancel and secret 
             max_response_bytes: 4096,
             policy: loopback_policy,
             tls: custom_tls.clone(),
-        }, .None)?
+        })?
         match r_cd_cn {
             .Body(bytes) => assert std.bytes.to_str(bytes.view_of())? == "complete-artifact",
             .Cancelled => assert false,
         }
 
         // 12. Chunked Transfer-Encoding over HTTPS -> SUCCEEDS.
-        let r_chunked = send_bounded_http_request_with_tls(HttpRequest {
+        let r_chunked = send_test_bounded(HttpRequest {
             url: "https://127.0.0.1:${h.port_valid_v4}/chunked",
             method: .Get,
             timeout_ms: 5000,
             max_response_bytes: 4096,
             policy: loopback_policy,
             tls: custom_tls.clone(),
-        }, .None)?
+        })?
         match r_chunked {
             .Body(bytes) => assert std.bytes.to_str(bytes.view_of())? == "hello world",
             .Cancelled => assert false,
         }
 
         // 13. Truncated Content-Length -> REFUSED!
-        let r_trunc = try send_bounded_http_request_with_tls(HttpRequest {
+        let r_trunc = try send_test_bounded(HttpRequest {
             url: "https://127.0.0.1:${h.port_valid_v4}/truncated-cl",
             method: .Get,
             timeout_ms: 5000,
             max_response_bytes: 4096,
             policy: loopback_policy,
             tls: custom_tls.clone(),
-        }, .None)
+        })
         assert r_trunc is .Err(_)
 
         // 14. Oversized response (256 KiB) with 1024-byte cap -> REFUSED with PayloadTooLarge!
-        let r_big = try send_bounded_http_request_with_tls(HttpRequest {
+        let r_big = try send_test_bounded(HttpRequest {
             url: "https://127.0.0.1:${h.port_valid_v4}/oversized",
             method: .Get,
             timeout_ms: 5000,
             max_response_bytes: 1024,
             policy: loopback_policy,
             tls: custom_tls.clone(),
-        }, .None)
+        })
         assert r_big is .Err(.PayloadTooLarge { actual: 1025, max: 1024 })
 
         // 15. Slowloris server exceeding timeout -> REFUSED promptly with Timeout + no secret leak!
         let t0 = std.sys.Clock.now()
-        let r_slow = try send_bounded_http_request_with_tls(HttpRequest {
+        let r_slow = try send_test_bounded(HttpRequest {
             url: "https://127.0.0.1:${h.port_valid_v4}/slow",
             method: .Get,
             headers: auth_headers.clone(),
@@ -616,7 +594,7 @@ test "live HTTPS TLS verification SSRF pinning bounds timeout cancel and secret 
             policy: loopback_policy,
             tls: custom_tls.clone(),
             redactions: [secret_token.clone(), "akey-secret-XYZ123"],
-        }, .None)
+        })
         let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
         match r_slow {
             .Err(err) => {
@@ -629,40 +607,19 @@ test "live HTTPS TLS verification SSRF pinning bounds timeout cancel and secret 
             .Ok(_) => assert false,
         }
 
-        // 16. Mid-flight cancellation via HttpsCancelFlag aborts slow request cleanly -> Cancelled!
-        let cancel_flag = HttpsCancelFlag.new()
-        let cancel_tok = cancel_flag.token()
+        // 16. Structured concurrency scope cancellation aborts slow request cleanly -> Cancelled!
         let slow_url = "https://127.0.0.1:${h.port_valid_v4}/slow"
-        let cancel_outcome: Result<HttpTransferOutcome, HttpsError> = scope {
-            let req_task = fork {
-                try send_bounded_http_request_with_tls(HttpRequest {
-                    url: slow_url.clone(),
-                    method: .Get,
-                    timeout_ms: 10_000,
-                    max_response_bytes: 4096,
-                    policy: loopback_policy,
-                    tls: custom_tls.clone(),
-                }, .Some(cancel_tok))
-            }
-            std.sys.Clock.sleep(std.time.millis(60))
-            cancel_flag.cancel()
-            req_task.join_ok()
-        }
-        cancel_flag.close()
-        assert cancel_outcome is .Ok(.Cancelled)
-
-        // 16b. Structured concurrency scope cancellation also aborts slow request cleanly -> Cancelled!
         let scope_cancel_outcome: Result<HttpTransferOutcome, HttpsError> = scope {
             let tok = std.tasks.scope_token()
             let req_task = fork {
-                try send_bounded_http_request_with_tls(HttpRequest {
+                try send_test_bounded(HttpRequest {
                     url: slow_url.clone(),
                     method: .Get,
                     timeout_ms: 10_000,
                     max_response_bytes: 4096,
                     policy: loopback_policy,
                     tls: custom_tls.clone(),
-                }, .None)
+                })
             }
             std.sys.Clock.sleep(std.time.millis(60))
             tok.cancel()
@@ -678,23 +635,23 @@ test "live HTTPS TLS verification SSRF pinning bounds timeout cancel and secret 
             max_response_bytes: 4096,
             policy: loopback_policy,
             tls: custom_tls.clone(),
-        }, .None)?
+        })?
         match r_redir_raw {
             .Response(resp) => assert resp.status == 302u16,
             .Cancelled => assert false,
         }
-        let r_redir_bounded = try send_bounded_http_request_with_tls(HttpRequest {
+        let r_redir_bounded = try send_test_bounded(HttpRequest {
             url: "https://127.0.0.1:${h.port_valid_v4}/redirect",
             method: .Get,
             timeout_ms: 5000,
             max_response_bytes: 4096,
             policy: loopback_policy,
             tls: custom_tls.clone(),
-        }, .None)
+        })
         assert r_redir_bounded is .Err(.HttpStatus { status: 302u16, .. })
 
         // 18. HTTP 401 server echoing back Authorization & X-Api-Key headers MUST have secrets redacted!
-        let r_401 = try send_bounded_http_request_with_tls(HttpRequest {
+        let r_401 = try send_test_bounded(HttpRequest {
             url: "https://127.0.0.1:${h.port_valid_v4}/echo-auth-error",
             method: .Get,
             headers: auth_headers.clone(),
@@ -704,7 +661,7 @@ test "live HTTPS TLS verification SSRF pinning bounds timeout cancel and secret 
             tls: custom_tls.clone(),
             // Deliberately pass empty caller redactions to prove sensitive header values are STILL scrubbed!
             redactions: [],
-        }, .None)
+        })
         match r_401 {
             .Err(.HttpStatus { status, message }) => {
                 assert status == 401u16
@@ -716,22 +673,22 @@ test "live HTTPS TLS verification SSRF pinning bounds timeout cancel and secret 
         }
 
         // 19. Plain HTTP loopback allowed ONLY under explicit loopback test policy; blocked under strict.
-        let r_http_ok = send_bounded_http_request(HttpRequest {
+        let r_http_ok = send_test_bounded(HttpRequest {
             url: "http://127.0.0.1:${h.port_http_v4}/ok",
             method: .Get,
             timeout_ms: 5000,
             max_response_bytes: 4096,
             policy: loopback_policy,
-        }, .None)?
+        })?
         assert r_http_ok is .Body(_)
 
-        let r_http_strict = try send_bounded_http_request(HttpRequest {
+        let r_http_strict = try send_test_bounded(HttpRequest {
             url: "http://127.0.0.1:${h.port_http_v4}/ok",
             method: .Get,
             timeout_ms: 5000,
             max_response_bytes: 4096,
             policy: strict_policy,
-        }, .None)
+        })
         assert r_http_strict is .Err(.SsrfBlocked { .. })
 
         // 20. SSRF blocking under strict policy: loopback, private, link-local, CGNAT, IPv6 loopback, DNS->loopback.
@@ -747,14 +704,14 @@ test "live HTTPS TLS verification SSRF pinning bounds timeout cancel and secret 
             "https://metadata.google.internal/computeMetadata/v1/",
         ]
         for bad_url in ssrf_urls {
-            let res = try send_bounded_http_request_with_tls(HttpRequest {
+            let res = try send_test_bounded(HttpRequest {
                 url: bad_url.clone(),
                 method: .Get,
                 timeout_ms: 5000,
                 max_response_bytes: 4096,
                 policy: strict_policy,
                 tls: custom_tls.clone(),
-            }, .None)
+            })
             assert res is .Err(.SsrfBlocked { .. })
         }
 
@@ -795,13 +752,13 @@ test "SSRF URL and DNS policy blocks private loopback link-local CGNAT and metad
             "http://93.184.216.34/plain-http-forbidden",
         ]
         for url in still_blocked {
-            let res = try send_bounded_http_request(HttpRequest {
+            let res = try send_test_bounded(HttpRequest {
                 url: url.clone(),
                 method: .Get,
                 timeout_ms: 1000,
                 max_response_bytes: 1024,
                 policy: loopback,
-            }, .None)
+            })
             assert res is .Err(_)
         }
     }
@@ -812,61 +769,47 @@ test "request validation rejects zero timeout framing headers and raw credential
         let loopback = zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
 
         // Zero timeout rejected before network access.
-        let r_zero = try send_bounded_http_request(HttpRequest {
+        let r_zero = try send_test_bounded(HttpRequest {
             url: "https://127.0.0.1:443/ok",
             method: .Get,
             timeout_ms: 0,
             max_response_bytes: 1024,
             policy: loopback,
-        }, .None)
+        })
         assert r_zero is .Err(.InvalidRequest { .. })
 
         // Manifest-supplied framing header rejected before network access.
-        let r_framing = try send_bounded_http_request(HttpRequest {
+        let r_framing = try send_test_bounded(HttpRequest {
             url: "https://127.0.0.1:443/ok",
             method: .Get,
             headers: [HttpHeader { name: "Host", value: "evil.example" }],
             timeout_ms: 1000,
             max_response_bytes: 1024,
             policy: loopback,
-        }, .None)
+        })
         assert r_framing is .Err(.InvalidRequest { .. })
 
         // Raw credential in ManifestEndpoint URL rejected before network access.
-        let r_cred = try send_bounded_http_request(HttpRequest {
+        let r_cred = try send_test_bounded(HttpRequest {
             url: "https://127.0.0.1:443/ok?api_key=sk-live-secret123456",
             url_mode: .ManifestEndpoint,
             method: .Get,
             timeout_ms: 1000,
             max_response_bytes: 1024,
             policy: loopback,
-        }, .None)
+        })
         assert r_cred is .Err(.Tool(_))
 
         // Empty custom CA PEM fails closed with TlsError (never silently falls back to system CA).
-        let r_empty_ca = try send_bounded_http_request_with_tls(HttpRequest {
+        let r_empty_ca = try send_test_bounded(HttpRequest {
             url: "https://127.0.0.1:443/ok",
             method: .Get,
             timeout_ms: 1000,
             max_response_bytes: 1024,
             policy: loopback,
             tls: TlsConfig.with_custom_ca_pem("   \n  "),
-        }, .None)
+        })
         assert r_empty_ca is .Err(.TlsError { .. })
-
-        // Closed/stale HttpsCancelFlag token fails closed as Cancelled (zero UAF).
-        let stale_flag = HttpsCancelFlag.new()
-        let stale_tok = stale_flag.token()
-        stale_flag.close()
-        assert stale_tok.is_cancelled()
-        let r_stale = send_bounded_http_request(HttpRequest {
-            url: "https://127.0.0.1:443/ok",
-            method: .Get,
-            timeout_ms: 1000,
-            max_response_bytes: 1024,
-            policy: loopback,
-        }, .Some(stale_tok))?
-        assert r_stale is .Cancelled
     }
 }
 

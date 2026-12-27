@@ -216,12 +216,12 @@ pub fn AcpSession.launch(
     let cwd_res = try std.sys.Fs.resolve(cwd)
     let canonical_cwd = match move cwd_res {
         .Ok(r) => r,
-        .Err(io_err) => fail io_error_to_acp(cwd, io_err),
+        .Err(io_err) => fail acp_io_error(cwd, io_err),
     }
     let stat_res = try std.sys.Fs.stat(canonical_cwd)
     let cwd_stat = match move stat_res {
         .Ok(st) => st,
-        .Err(io_err) => fail io_error_to_acp(cwd, io_err),
+        .Err(io_err) => fail acp_io_error(cwd, io_err),
     }
     if cwd_stat.kind != .Dir {
         fail AcpError.NotADirectory { path: canonical_cwd }
@@ -244,7 +244,7 @@ pub fn AcpSession.launch(
     })
     let spawned = match move spawn_res {
         .Ok(c) => c,
-        .Err(io_err) => fail io_error_to_acp(profile.program, io_err),
+        .Err(io_err) => fail acp_io_error(profile.program, io_err),
     }
     let child_pid = spawned.pid()
 
@@ -818,16 +818,6 @@ pub fn AcpSession.next_item_within(
     s.next_item_until(.Some(deadline))?
 }
 
-/// Blocks until the next streamed [`TurnItem`] arrives or the active turn finishes (`.None`).
-pub fn AcpSession.next_item(
-    mut s: AcpSession,
-) -> Option<TurnItem> needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
-    match s.next_item_until(.None)? {
-        .Item(item) => .Some(move item),
-        .Done | .TimedOut => .None,
-    }
-}
-
 /// Polls for the next streamed [`AgentEvent`] within `timeout_ns`. A caller that reads only
 /// events has nobody to ask, so any permission the agent requests meanwhile is declined as
 /// [`PermissionDecision.Cancelled`].
@@ -859,55 +849,8 @@ pub fn AcpSession.next_event_within(
     }
 }
 
-/// Blocks until the next streamed [`AgentEvent`] arrives or the active turn finishes (`.None`).
-/// Automatically declines any permission request as [`PermissionDecision.Cancelled`].
-pub fn AcpSession.next_event(
-    mut s: AcpSession,
-) -> Option<AgentEvent> needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
-    loop {
-        match s.next_item_until(.None)? {
-            .Item(.Event(ev)) => return .Some(move ev),
-            .Item(.Permission(req)) => {
-                // Best-effort decline when caller only reads events; mark closed on broken pipe.
-                let declined = try {
-                    s.answer_permission_internal(req.request_id, .Cancelled)?
-                    true
-                } catch {
-                    err => {
-                        if is_broken_pipe_acp(err) { s.closed = true }
-                        false
-                    },
-                }
-                let _ = declined
-            },
-            .Done | .TimedOut => return .None,
-        }
-    }
-}
-
-/// Consumes the full turn stream until [`AgentEvent.TurnCompleted`], returning all ordered
-/// events and the terminal [`StopReason`].
-pub fn AcpSession.collect_events(
-    mut s: AcpSession,
-) -> (Vec<AgentEvent>, StopReason) needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
-    let events: Vec<AgentEvent> = []
-    let stop_reason: Option<StopReason> = .None
-    while s.next_event()? is .Some(ev) {
-        if ev is .TurnCompleted { stop_reason: reason } {
-            stop_reason = .Some(reason)
-        }
-        events.push(move ev)
-    }
-    let .Some(reason) = stop_reason else {
-        fail AcpError.Protocol {
-            reason: "ACP turn stream ended before TurnCompleted",
-        }
-    }
-    (move events, reason)
-}
-
-/// Like [`AcpSession.collect_events`], failing with `AcpError.Protocol` if the turn does not
-/// complete within `timeout_ns`.
+/// Consumes the full turn stream until [`AgentEvent.TurnCompleted`], failing with
+/// `AcpError.Protocol` if the turn does not complete within `timeout_ns`.
 pub fn AcpSession.collect_events_within(
     mut s: AcpSession,
     timeout_ns: u64,
@@ -1693,7 +1636,7 @@ priv fn AcpSession.flush_outbox(mut s: AcpSession) needs { std.sys.Process } fai
             .Ok(0) => fail s.end_for(AcpError.Io { path: "<acp-stdin>", kind: "BrokenPipe", reason: "broken pipe" }),
             .Ok(n) => s.outbox_at += n,
             .Err(io_err) if io_err.kind == .WouldBlock => return,
-            .Err(io_err) => fail s.end_for(io_error_to_acp("<acp-stdin>", io_err)),
+            .Err(io_err) => fail s.end_for(acp_io_error("<acp-stdin>", io_err)),
         }
     }
     s.outbox.clear()
@@ -1822,7 +1765,7 @@ priv fn AcpSession.read_bounded_line_until(
                 }
                 continue
             },
-            .Err(io_err) => fail io_error_to_acp("<acp-stdout>", io_err),
+            .Err(io_err) => fail acp_io_error("<acp-stdout>", io_err),
         }
     }
 }

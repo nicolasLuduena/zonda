@@ -82,14 +82,6 @@ pub struct LoopbackEndpoint {
     pub port: u16
 }
 
-/// Constructs a loopback IPv4 endpoint from a non-zero port.
-pub fn LoopbackEndpoint.from_port(port: u16) -> LoopbackEndpoint fails { ClientError } {
-    if port == 0u16 {
-        fail ClientError.InvalidDiscovery { field: "port", reason: "port must be non-zero" }
-    }
-    LoopbackEndpoint { host: .Ipv4, port }
-}
-
 /// Formats the strict `Host` header value (`127.0.0.1:<port>`, `[::1]:<port>`, or `localhost:<port>`).
 pub fn LoopbackEndpoint.host_header(ep: LoopbackEndpoint) -> str {
     match ep.host {
@@ -174,30 +166,12 @@ priv fn parse_nonzero_port(port_str: str, original: str) -> u16 fails { ClientEr
 
 /// Rejects empty paths, NUL/CR/LF bytes, and any `..` parent-directory traversal component.
 pub fn validate_no_traversal(path: str) fails { ClientError } {
-    if path.is_empty() {
+    if path.contains("\r")
+        || path.contains("\n")
+        || zonda.doc.has_forbidden_path_bytes_or_parent_segment(path)
+    {
         fail ClientError.PathTraversal { path: path.clone() }
     }
-    let n: u64 = path.len()
-    let seg_start: u64 = 0u64
-    for i: u64 in 0u64..n {
-        let b: u8 = path.byte(i)
-        if b == 0u8 || b == 10u8 || b == 13u8 {
-            fail ClientError.PathTraversal { path: path.clone() }
-        }
-        if b == 47u8 || b == 92u8 {
-            if is_parent_segment(path, seg_start, i) {
-                fail ClientError.PathTraversal { path: path.clone() }
-            }
-            seg_start = i + 1u64
-        }
-    }
-    if is_parent_segment(path, seg_start, n) {
-        fail ClientError.PathTraversal { path: path.clone() }
-    }
-}
-
-priv fn is_parent_segment(path: str, start: u64, end: u64) -> bool {
-    end - start == 2u64 && path.byte(start) == 46u8 && path.byte(start + 1u64) == 46u8
 }
 
 /// Strips trailing path separators (`/` and `\`) and trailing `/.` segments while preserving
@@ -221,71 +195,18 @@ pub fn strip_trailing_dir_separators(path: str) -> str {
     "${path[0u64..end]}"
 }
 
-/// Matches Rust's `char::is_whitespace()` (Unicode `White_Space` property).
-/// Canonical table lives in `pkg/doc/validate.blood`; mirrored here so `zonda.client` keeps zero domain package dependencies.
-priv fn is_unicode_whitespace(cp: u32) -> bool {
-    (cp >= 0x0009u32 && cp <= 0x000Du32)
-        || cp == 0x0020u32
-        || cp == 0x0085u32
-        || cp == 0x00A0u32
-        || cp == 0x1680u32
-        || (cp >= 0x2000u32 && cp <= 0x200Au32)
-        || cp == 0x2028u32
-        || cp == 0x2029u32
-        || cp == 0x202Fu32
-        || cp == 0x205Fu32
-        || cp == 0x3000u32
-}
-
-priv fn is_blank(s: str) -> bool {
-    for cp in s.chars() {
-        if !is_unicode_whitespace(cp) { return false }
-    }
-    true
-}
-
 /// Validates a Zonda document/transcript identifier (matching `zonda_doc::validate_identifier`).
 ///
 /// Rejects empty/whitespace-only strings, NUL/control characters (ASCII C0/DEL and Unicode C1),
 /// path separators (`/` and `\`), and relative path segments (`.` and `..`).
 pub fn validate_identifier(id: str, field: str = "identifier") fails { ClientError } {
-    if is_blank(id) {
-        fail ClientError.InvalidIdentifier {
-            field: field.clone(),
-            reason: "identifier cannot be empty or whitespace",
-        }
-    }
-    if id == "." || id == ".." {
-        fail ClientError.InvalidIdentifier {
-            field: field.clone(),
-            reason: "identifier cannot contain path separators or relative segments",
-        }
-    }
-    let n: u64 = id.len()
-    for i: u64 in 0u64..n {
-        let b: u8 = id.byte(i)
-        if b < 32u8 || b == 127u8 {
-            fail ClientError.InvalidIdentifier {
-                field: field.clone(),
-                reason: "identifier cannot contain NUL or control characters",
-            }
-        }
-        // Reject Unicode C1 control characters U+0080..=U+009F (UTF-8: 0xC2 0x80..=0x9F).
-        if b == 0xC2u8 && i + 1u64 < n {
-            let next_b: u8 = id.byte(i + 1u64)
-            if next_b >= 0x80u8 && next_b <= 0x9Fu8 {
-                fail ClientError.InvalidIdentifier {
-                    field: field.clone(),
-                    reason: "identifier cannot contain NUL or control characters",
-                }
-            }
-        }
-        if b == 47u8 || b == 92u8 {
-            fail ClientError.InvalidIdentifier {
-                field: field.clone(),
-                reason: "identifier cannot contain path separators or relative segments",
-            }
-        }
+    try {
+        zonda.doc.validate_identifier(id, field)?
+    } catch {
+        zonda.doc.DocError.InvalidField { field: f, reason } =>
+            fail ClientError.InvalidIdentifier { field: f, reason },
+        other =>
+            fail ClientError.InvalidIdentifier { field: field.clone(), reason: other.message() },
     }
 }
 
@@ -370,31 +291,13 @@ pub fn redact_token(text: str, token: str) -> str {
 /// Validates JSON container (`{` / `[`) nesting depth in a single non-recursive linear pass,
 /// ignoring braces inside JSON string literals and handling backslash escapes.
 pub fn validate_json_depth(bytes: [u8], max_depth: u64) fails { ClientError } {
-    let depth: u64 = 0u64
-    let in_string: bool = false
-    let escaped: bool = false
-    for i: u64 in 0u64..bytes.len() {
-        let b: u8 = bytes[i]
-        if in_string {
-            if escaped {
-                escaped = false
-            } else if b == 92u8 {
-                escaped = true
-            } else if b == 34u8 {
-                in_string = false
-            }
-        } else if b == 34u8 {
-            in_string = true
-        } else if b == 123u8 || b == 91u8 {
-            depth += 1u64
-            if depth > max_depth {
-                fail ClientError.NestingTooDeep { max_depth }
-            }
-        } else if b == 125u8 || b == 93u8 {
-            if depth > 0u64 {
-                depth -= 1u64
-            }
-        }
+    try {
+        zonda.doc.validate_json_depth(bytes, max_depth)?
+    } catch {
+        zonda.doc.DocError.NestingTooDeep { max_depth: d } =>
+            fail ClientError.NestingTooDeep { max_depth: d },
+        other =>
+            fail ClientError.MalformedJson { detail: other.message() },
     }
 }
 

@@ -247,122 +247,6 @@ static char *dup_cstr_checked(const uint8_t *p, size_t len) {
     return s;
 }
 
-static bool is_ip_literal(const char *host) {
-    struct in_addr v4;
-    struct in6_addr v6;
-    return inet_pton(AF_INET, host, &v4) == 1 || inet_pton(AF_INET6, host, &v6) == 1;
-}
-
-// ---------------------------------------------------------------------------
-// Thread-safe generational ref-counted cancellation handle table
-// (Zero raw pointer exposure: immune to use-after-free, double-free, and forgery)
-// ---------------------------------------------------------------------------
-
-#define MAX_CANCEL_SLOTS 1024U
-
-typedef struct {
-    uint64_t generation; // Always >= 1 when active
-    uint32_t refs;
-    atomic_int cancelled;
-    bool active;
-} CancelSlot;
-
-static https_mutex_t g_cancel_mu = HTTPS_MUTEX_INIT;
-static CancelSlot g_cancel_slots[MAX_CANCEL_SLOTS];
-static uint64_t g_cancel_next_gen = 1;
-
-static uint64_t make_cancel_handle(uint32_t idx, uint64_t gen) {
-    return (gen << 16) | (uint64_t)(idx & 0xFFFFU);
-}
-
-static bool decode_cancel_handle(uint64_t handle, uint32_t *out_idx, uint64_t *out_gen) {
-    if (handle == 0) return false;
-    uint32_t idx = (uint32_t)(handle & 0xFFFFU);
-    uint64_t gen = handle >> 16;
-    if (idx >= MAX_CANCEL_SLOTS || gen == 0) return false;
-    *out_idx = idx;
-    *out_gen = gen;
-    return true;
-}
-
-uint64_t zonda_https_cancel_new(void) {
-    https_mutex_lock(&g_cancel_mu);
-    uint64_t handle = 0;
-    for (uint32_t i = 0; i < MAX_CANCEL_SLOTS; i++) {
-        if (!g_cancel_slots[i].active) {
-            uint64_t gen = g_cancel_next_gen++;
-            if (gen == 0 || gen > ((UINT64_MAX >> 16) - 1)) {
-                g_cancel_next_gen = 1;
-                gen = g_cancel_next_gen++;
-            }
-            g_cancel_slots[i].generation = gen;
-            g_cancel_slots[i].refs = 1;
-            atomic_store_explicit(&g_cancel_slots[i].cancelled, 0, memory_order_release);
-            g_cancel_slots[i].active = true;
-            handle = make_cancel_handle(i, gen);
-            break;
-        }
-    }
-    https_mutex_unlock(&g_cancel_mu);
-    return handle;
-}
-
-uint64_t zonda_https_cancel_retain(uint64_t handle) {
-    uint32_t idx = 0;
-    uint64_t gen = 0;
-    if (!decode_cancel_handle(handle, &idx, &gen)) return 0;
-    https_mutex_lock(&g_cancel_mu);
-    uint64_t out = 0;
-    if (g_cancel_slots[idx].active && g_cancel_slots[idx].generation == gen && g_cancel_slots[idx].refs < UINT32_MAX) {
-        g_cancel_slots[idx].refs++;
-        out = handle;
-    }
-    https_mutex_unlock(&g_cancel_mu);
-    return out;
-}
-
-void zonda_https_cancel_signal(uint64_t handle) {
-    uint32_t idx = 0;
-    uint64_t gen = 0;
-    if (!decode_cancel_handle(handle, &idx, &gen)) return;
-    https_mutex_lock(&g_cancel_mu);
-    if (g_cancel_slots[idx].active && g_cancel_slots[idx].generation == gen) {
-        atomic_store_explicit(&g_cancel_slots[idx].cancelled, 1, memory_order_release);
-    }
-    https_mutex_unlock(&g_cancel_mu);
-}
-
-int32_t zonda_https_cancel_is_set(uint64_t handle) {
-    uint32_t idx = 0;
-    uint64_t gen = 0;
-    if (!decode_cancel_handle(handle, &idx, &gen)) return 0;
-    https_mutex_lock(&g_cancel_mu);
-    int32_t set = 1; // Fail-closed: a stale/closed handle is treated as cancelled.
-    if (g_cancel_slots[idx].active && g_cancel_slots[idx].generation == gen) {
-        set = atomic_load_explicit(&g_cancel_slots[idx].cancelled, memory_order_acquire) != 0 ? 1 : 0;
-    }
-    https_mutex_unlock(&g_cancel_mu);
-    return set;
-}
-
-void zonda_https_cancel_release(uint64_t handle) {
-    uint32_t idx = 0;
-    uint64_t gen = 0;
-    if (!decode_cancel_handle(handle, &idx, &gen)) return;
-    https_mutex_lock(&g_cancel_mu);
-    if (g_cancel_slots[idx].active && g_cancel_slots[idx].generation == gen) {
-        if (g_cancel_slots[idx].refs > 1) {
-            g_cancel_slots[idx].refs--;
-        } else {
-            g_cancel_slots[idx].refs = 0;
-            g_cancel_slots[idx].active = false;
-            g_cancel_slots[idx].generation = 0;
-            atomic_store_explicit(&g_cancel_slots[idx].cancelled, 0, memory_order_release);
-        }
-    }
-    https_mutex_unlock(&g_cancel_mu);
-}
-
 // ---------------------------------------------------------------------------
 // Single-shot DNS resolution returning ALL resolved IPs for SSRF validation
 // ---------------------------------------------------------------------------
@@ -680,10 +564,8 @@ typedef struct {
     size_t header_cap;
     size_t header_bytes_total;
 
-    // Wall-clock deadline and cancellation.
+    // Wall-clock deadline.
     uint64_t deadline_ns;
-    uint64_t cancel_handle;
-    atomic_int *cancel_atomic;
 
     // Outcome flags set by callbacks.
     bool is_https;
@@ -691,7 +573,6 @@ typedef struct {
     bool body_overflow;
     bool header_overflow;
     bool timed_out;
-    bool cancelled;
     bool ssrf_socket_mismatch;
     bool dns_attempted;
     bool oom;
@@ -711,11 +592,6 @@ static void clear_captured_headers(HttpsReqCtx *ctx) {
 }
 
 static bool ctx_check_abort(HttpsReqCtx *ctx) {
-    if (ctx->cancelled) return true;
-    if (ctx->cancel_atomic && atomic_load_explicit(ctx->cancel_atomic, memory_order_acquire) != 0) {
-        ctx->cancelled = true;
-        return true;
-    }
     if (ctx->deadline_ns > 0) {
         uint64_t now = monotonic_now_ns();
         if (now >= ctx->deadline_ns) {
@@ -871,9 +747,6 @@ static size_t zonda_write_cb(char *ptr, size_t size, size_t nmemb, void *userdat
         if (new_cap > ctx->max_response_bytes) {
             new_cap = ctx->max_response_bytes;
         }
-        if (new_cap < needed) {
-            new_cap = needed;
-        }
         uint8_t *nb = realloc(ctx->resp_body, new_cap);
         if (!nb) {
             ctx->oom = true;
@@ -1002,9 +875,6 @@ static void destroy_ctx(HttpsReqCtx *ctx) {
     free(ctx->resp_body);
     clear_captured_headers(ctx);
     free(ctx->headers);
-    if (ctx->cancel_handle != 0) {
-        zonda_https_cancel_release(ctx->cancel_handle);
-    }
     free(ctx);
 }
 
@@ -1030,10 +900,6 @@ static bool is_tls_curl_code(CURLcode code) {
 }
 
 static int32_t classify_curl_result(HttpsReqCtx *ctx, CURLcode code, uint8_t *err_ptr, size_t err_cap) {
-    if (ctx->cancelled) {
-        set_err(err_ptr, err_cap, "HTTP request was cancelled");
-        return HTTPS_ERR_CANCELLED;
-    }
     if (ctx->ssrf_socket_mismatch) {
         set_err(err_ptr, err_cap, "outbound socket target did not match SSRF-validated IP address");
         return HTTPS_ERR_SSRF_BLOCKED;
@@ -1101,7 +967,6 @@ int32_t zonda_https_req_start(
     uint64_t max_response_bytes,
     const uint8_t *ca_pem_ptr,
     size_t ca_pem_len,
-    uint64_t cancel_handle,
     uint64_t *out_handle,
     uint8_t *err_ptr,
     size_t err_cap
@@ -1148,21 +1013,6 @@ int32_t zonda_https_req_start(
 
     ctx->is_https = (is_https != 0);
     ctx->max_response_bytes = (size_t)max_response_bytes;
-    if (cancel_handle != 0) {
-        uint64_t retained = zonda_https_cancel_retain(cancel_handle);
-        if (retained == 0) {
-            // Stale/closed cancel handle fails closed as cancelled.
-            free(host);
-            free(pinned_ip);
-            free(path_query);
-            destroy_ctx(ctx);
-            set_err(err_ptr, err_cap, "HTTP request was cancelled");
-            return HTTPS_ERR_CANCELLED;
-        }
-        uint32_t c_idx = (uint32_t)(retained & 0xFFFFU);
-        ctx->cancel_handle = retained;
-        ctx->cancel_atomic = &g_cancel_slots[c_idx].cancelled;
-    }
 
     // Parse and store the exact validated IP address.
     bool pinned_is_v6 = false;
@@ -1182,8 +1032,7 @@ int32_t zonda_https_req_start(
     ctx->pinned_port_net = htons(port);
 
     // If `host` itself is an IP literal, ensure it matches `pinned_ip` byte-for-byte.
-    bool host_is_literal = is_ip_literal(host);
-    if (host_is_literal) {
+    {
         uint8_t host_addr[16];
         int host_af = 0;
         if (inet_pton(AF_INET, host, host_addr) == 1) {
@@ -1191,14 +1040,16 @@ int32_t zonda_https_req_start(
         } else if (inet_pton(AF_INET6, host, host_addr) == 1) {
             host_af = AF_INET6;
         }
-        size_t cmp_len = (host_af == AF_INET) ? 4 : 16;
-        if (host_af != ctx->pinned_af || memcmp(host_addr, ctx->pinned_addr, cmp_len) != 0) {
-            free(host);
-            free(pinned_ip);
-            free(path_query);
-            destroy_ctx(ctx);
-            set_err(err_ptr, err_cap, "host IP literal does not match validated pinned IP");
-            return HTTPS_ERR_SSRF_BLOCKED;
+        if (host_af != 0) {
+            size_t cmp_len = (host_af == AF_INET) ? 4 : 16;
+            if (host_af != ctx->pinned_af || memcmp(host_addr, ctx->pinned_addr, cmp_len) != 0) {
+                free(host);
+                free(pinned_ip);
+                free(path_query);
+                destroy_ctx(ctx);
+                set_err(err_ptr, err_cap, "host IP literal does not match validated pinned IP");
+                return HTTPS_ERR_SSRF_BLOCKED;
+            }
         }
     }
 
@@ -1333,9 +1184,7 @@ int32_t zonda_https_req_start(
     SETOPT(CURLOPT_NETRC, (long)CURL_NETRC_IGNORED);
 
     // DNS pinning + anti-rebinding socket gate.
-    if (ctx->resolve_list) {
-        SETOPT(CURLOPT_RESOLVE, ctx->resolve_list);
-    }
+    SETOPT(CURLOPT_RESOLVE, ctx->resolve_list);
     SETOPT(CURLOPT_RESOLVER_START_FUNCTION, zonda_block_dns_resolver);
     SETOPT(CURLOPT_RESOLVER_START_DATA, ctx);
     SETOPT(CURLOPT_OPENSOCKETFUNCTION, zonda_pinned_opensocket);

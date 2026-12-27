@@ -86,45 +86,11 @@ pub fn parse_whisper_output_bytes(
             let out: Vec<zonda.doc.TranscriptWord> = Vec.with_capacity(raw.words.len())
             let idx: u64 = 0
             for word in raw.words {
-                let start = match (word.start_ticks, word.start_ms) {
-                    (.Some(ticks), .None) => zonda.time.Ticks.new(ticks),
-                    (.None, .Some(ms)) => {
-                        try { zonda.time.Ticks.from_millis(ms)? } catch {
-                            _ => fail .InvalidField {
-                                field: "whisper.words.start_ms",
-                                reason: "word start_ms overflowed zonda-time Ticks",
-                            },
-                        }
-                    },
-                    _ => fail .InvalidField {
-                        field: "whisper.words.start",
-                        reason: "each word must specify exactly one of start_ms or start_ticks",
-                    },
-                }
-                let end = match (word.end_ticks, word.end_ms) {
-                    (.Some(ticks), .None) => zonda.time.Ticks.new(ticks),
-                    (.None, .Some(ms)) => {
-                        try { zonda.time.Ticks.from_millis(ms)? } catch {
-                            _ => fail .InvalidField {
-                                field: "whisper.words.end_ms",
-                                reason: "word end_ms overflowed zonda-time Ticks",
-                            },
-                        }
-                    },
-                    _ => fail .InvalidField {
-                        field: "whisper.words.end",
-                        reason: "each word must specify exactly one of end_ms or end_ticks",
-                    },
-                }
-                if idx > 4_294_967_295u64 {
-                    fail .InvalidField {
-                        field: "whisper.words",
-                        reason: "word index overflow",
-                    }
-                }
+                let start = resolve_canonical_word_time(word.start_ticks, word.start_ms, "start")?
+                let end = resolve_canonical_word_time(word.end_ticks, word.end_ms, "end")?
                 out.push(zonda.doc.TranscriptWord {
                     index: idx.to_u32(),
-                    text: trim_unicode(word.text),
+                    text: zonda.doc.trim_unicode_whitespace(word.text),
                     start,
                     end,
                     confidence_bps: word.confidence_bps,
@@ -348,15 +314,15 @@ priv fn parse_raw_json_val(mut r: zonda.doc.JsonReader) -> RawJsonVal fails { Tr
     let b = r.src.byte(r.at)
     match b {
         'n' => {
-            consume_literal(mut r, "null")?
+            try { r.skip_any_value()? } catch { de => fail map_doc_json_error(de) }
             .Null
         },
         't' => {
-            consume_literal(mut r, "true")?
+            try { r.skip_any_value()? } catch { de => fail map_doc_json_error(de) }
             .Bool(true)
         },
         'f' => {
-            consume_literal(mut r, "false")?
+            try { r.skip_any_value()? } catch { de => fail map_doc_json_error(de) }
             .Bool(false)
         },
         '"' => {
@@ -393,72 +359,15 @@ priv fn parse_raw_json_val(mut r: zonda.doc.JsonReader) -> RawJsonVal fails { Tr
     }
 }
 
-priv fn consume_literal(mut r: zonda.doc.JsonReader, lit: str) fails { TranscribeError } {
-    let n = r.src.len()
-    for i in 0..lit.len() {
-        if r.at >= n {
-            fail .MalformedJson { class: .Eof, detail: "EOF while parsing literal" }
-        }
-        if r.src.byte(r.at) != lit.byte(i) {
-            fail .MalformedJson { class: .Syntax, detail: "expected `$lit` at byte ${r.at}" }
-        }
-        r.at += 1
-    }
-}
-
 priv fn parse_raw_json_number(mut r: zonda.doc.JsonReader) -> RawJsonVal fails { TranscribeError } {
-    let n = r.src.len()
-    let start = r.at
-    let neg = false
-    if r.src.byte(r.at) == '-' {
-        neg = true
-        r.at += 1
-        if r.at >= n { fail .MalformedJson { class: .Eof, detail: "EOF while parsing a number" } }
-    }
-    let first = r.src.byte(r.at)
-    if first == '0' {
-        r.at += 1
-    } else if first >= '1' && first <= '9' {
-        r.at += 1
-        while r.at < n && r.src.byte(r.at) >= '0' && r.src.byte(r.at) <= '9' { r.at += 1 }
-    } else {
-        fail .MalformedJson { class: .Syntax, detail: "invalid number at byte ${r.at}" }
-    }
-    let is_float = false
-    if r.at < n && r.src.byte(r.at) == '.' {
-        is_float = true
-        r.at += 1
-        if r.at >= n { fail .MalformedJson { class: .Eof, detail: "EOF while parsing a number" } }
-        let d = r.src.byte(r.at)
-        if !(d >= '0' && d <= '9') {
-            fail .MalformedJson { class: .Syntax, detail: "invalid decimal fraction at byte ${r.at}" }
-        }
-        while r.at < n && r.src.byte(r.at) >= '0' && r.src.byte(r.at) <= '9' { r.at += 1 }
-    }
-    if r.at < n && (r.src.byte(r.at) == 'e' || r.src.byte(r.at) == 'E') {
-        is_float = true
-        r.at += 1
-        if r.at >= n { fail .MalformedJson { class: .Eof, detail: "EOF while parsing a number" } }
-        let sign = r.src.byte(r.at)
-        if sign == '+' || sign == '-' {
-            r.at += 1
-            if r.at >= n { fail .MalformedJson { class: .Eof, detail: "EOF while parsing a number" } }
-        }
-        let d = r.src.byte(r.at)
-        if !(d >= '0' && d <= '9') {
-            fail .MalformedJson { class: .Syntax, detail: "invalid exponent at byte ${r.at}" }
-        }
-        while r.at < n && r.src.byte(r.at) >= '0' && r.src.byte(r.at) <= '9' { r.at += 1 }
-    }
-
-    let token = "${r.src[start..r.at]}"
-    if is_float {
+    let token = try { r.read_raw_value()? } catch { de => fail map_doc_json_error(de) }
+    if token.contains(".") || token.contains("e") || token.contains("E") {
         return .Float(parse_finite_f64(token)?)
     }
     if token == "-0" {
         return .Float(-0.0f64)
     }
-    if neg {
+    if token.starts_with("-") {
         let parsed: Option<i64> = try std.num.parse_i64(token)
         match parsed {
             .Some(v) => return .IntI64(v),
@@ -929,11 +838,11 @@ priv fn prob_to_bps(p: f64) -> Option<u16> {
 
 priv fn resolve_transcript_language(reported: Option<str>, requested: str) -> str {
     let .Some(raw) = reported else { return requested.clone() }
-    let trimmed = trim_unicode(raw)
+    let trimmed = zonda.doc.trim_unicode_whitespace(raw)
     if trimmed.is_empty() { return requested.clone() }
     if !trimmed.contains("-")
         && requested.contains("-")
-        && ascii_lower(trimmed) == zonda.tools.primary_language_subtag(requested)
+        && std.text.ascii_lower_str(trimmed) == zonda.tools.primary_language_subtag(requested)
     {
         return requested.clone()
     }
@@ -1006,7 +915,7 @@ priv fn assemble_whisper_cpp_words(
             let force_new_word = true
 
             for token in segment.tokens {
-                let trimmed = trim_unicode(token.text)
+                let trimmed = zonda.doc.trim_unicode_whitespace(token.text)
                 if !token.text.is_empty() && trimmed.is_empty() {
                     force_new_word = true
                     continue
@@ -1108,18 +1017,7 @@ priv fn assemble_whisper_cpp_words(
             if seg_emitted.is_empty() && !pending_leading.is_empty() {
                 let recovered = false
                 if segment.offsets is .Some(offsets) {
-                    let seg_start = try { zonda.time.Ticks.from_millis(offsets.from)? } catch {
-                        _ => fail .InvalidField {
-                            field: "whisper.transcription.offsets.from",
-                            reason: "segment offset overflowed zonda-time Ticks",
-                        },
-                    }
-                    let seg_end = try { zonda.time.Ticks.from_millis(offsets.to)? } catch {
-                        _ => fail .InvalidField {
-                            field: "whisper.transcription.offsets.to",
-                            reason: "segment offset overflowed zonda-time Ticks",
-                        },
-                    }
+                    let (seg_start, seg_end) = parse_segment_offsets(offsets)?
                     let min_start = if !assembled.is_empty() {
                         assembled[assembled.len() - 1].end
                     } else {
@@ -1163,22 +1061,11 @@ priv fn assemble_whisper_cpp_words(
             }
             for w in seg_emitted { assembled.push(w.clone()) }
         } else if segment.text is .Some(seg_text) && segment.offsets is .Some(offsets) {
-            let trimmed = trim_unicode(seg_text)
+            let trimmed = zonda.doc.trim_unicode_whitespace(seg_text)
             if is_whisper_control_token(trimmed) {
                 continue
             }
-            let start = try { zonda.time.Ticks.from_millis(offsets.from)? } catch {
-                _ => fail .InvalidField {
-                    field: "whisper.transcription.offsets.from",
-                    reason: "segment offset overflowed zonda-time Ticks",
-                },
-            }
-            let end = try { zonda.time.Ticks.from_millis(offsets.to)? } catch {
-                _ => fail .InvalidField {
-                    field: "whisper.transcription.offsets.to",
-                    reason: "segment offset overflowed zonda-time Ticks",
-                },
-            }
+            let (start, end) = parse_segment_offsets(offsets)?
             if start < zonda.time.ZERO || end < zonda.time.ZERO {
                 fail .InvalidField {
                     field: "whisper.transcription.offsets",
@@ -1210,12 +1097,6 @@ priv fn assemble_whisper_cpp_words(
     let out: Vec<zonda.doc.TranscriptWord> = Vec.with_capacity(assembled.len())
     let idx: u64 = 0
     for word in assembled {
-        if idx > 4_294_967_295u64 {
-            fail .InvalidField {
-                field: "whisper.transcription",
-                reason: "word index overflow",
-            }
-        }
         out.push(zonda.doc.TranscriptWord {
             index: idx.to_u32(),
             text: word.text.clone(),
@@ -1228,26 +1109,42 @@ priv fn assemble_whisper_cpp_words(
     out
 }
 
-/// Trims leading and trailing Unicode `White_Space` characters (matching Rust's `str::trim()`).
-priv fn trim_unicode(s: str) -> str {
-    let n = s.len()
-    let start: u64 = 0
-    while start < n {
-        let dec = std.text.decode_char(s, start)
-        if !std.text.is_whitespace(dec.c) { break }
-        start += dec.len
+priv fn resolve_canonical_word_time(
+    ticks_opt: Option<i64>,
+    ms_opt: Option<i64>,
+    label: str,
+) -> zonda.time.Ticks fails { TranscribeError } {
+    match (ticks_opt, ms_opt) {
+        (.Some(ticks), .None) => zonda.time.Ticks.new(ticks),
+        (.None, .Some(ms)) => {
+            try { zonda.time.Ticks.from_millis(ms)? } catch {
+                _ => fail .InvalidField {
+                    field: "whisper.words.${label}_ms",
+                    reason: "word ${label}_ms overflowed zonda-time Ticks",
+                },
+            }
+        },
+        _ => fail .InvalidField {
+            field: "whisper.words.${label}",
+            reason: "each word must specify exactly one of ${label}_ms or ${label}_ticks",
+        },
     }
-    if start >= n { return "" }
-    let end = start
-    let pos = start
-    while pos < n {
-        let dec = std.text.decode_char(s, pos)
-        pos += dec.len
-        if !std.text.is_whitespace(dec.c) {
-            end = pos
-        }
+}
+
+priv fn parse_segment_offsets(offsets: RawWhisperCppOffsets) -> (zonda.time.Ticks, zonda.time.Ticks) fails { TranscribeError } {
+    let start = try { zonda.time.Ticks.from_millis(offsets.from)? } catch {
+        _ => fail .InvalidField {
+            field: "whisper.transcription.offsets.from",
+            reason: "segment offset overflowed zonda-time Ticks",
+        },
     }
-    "${s[start..end]}"
+    let end = try { zonda.time.Ticks.from_millis(offsets.to)? } catch {
+        _ => fail .InvalidField {
+            field: "whisper.transcription.offsets.to",
+            reason: "segment offset overflowed zonda-time Ticks",
+        },
+    }
+    (start, end)
 }
 
 priv fn starts_with_unicode_ws(s: str) -> bool {
@@ -1265,19 +1162,6 @@ priv fn ends_with_unicode_ws(s: str) -> bool {
         pos += dec.len
     }
     last_ws
-}
-
-priv fn ascii_lower(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if b >= 'A' && b <= 'Z' {
-            out.push_byte(b + 32)
-        } else {
-            out.push_byte(b)
-        }
-    }
-    std.text.from_utf8_lossy(out.view_of())
 }
 
 priv fn check_json_depth(bytes: [u8], max_depth: u64) fails { TranscribeError } {
@@ -1309,48 +1193,17 @@ priv fn decode_utf8_strict(bytes: [u8]) -> str fails { TranscribeError } {
 
 /// Computes Rust's `std::str::Utf8Error::valid_up_to()` byte offset for invalid UTF-8 input.
 priv fn utf8_valid_up_to(bytes: [u8], hint: u64) -> u64 {
-    let n = bytes.len()
-    let i: u64 = 0
-    while i < n {
-        let b0 = bytes[i]
-        if b0 < 0x80 {
-            i += 1
-        } else if b0 >= 0xC2 && b0 <= 0xDF {
-            if i + 1 >= n || (bytes[i + 1] & 0xC0) != 0x80 { return i }
-            i += 2
-        } else if b0 == 0xE0 {
-            if i + 2 >= n || bytes[i + 1] < 0xA0 || bytes[i + 1] > 0xBF || (bytes[i + 2] & 0xC0) != 0x80 {
-                return i
-            }
-            i += 3
-        } else if (b0 >= 0xE1 && b0 <= 0xEC) || (b0 >= 0xEE && b0 <= 0xEF) {
-            if i + 2 >= n || (bytes[i + 1] & 0xC0) != 0x80 || (bytes[i + 2] & 0xC0) != 0x80 {
-                return i
-            }
-            i += 3
-        } else if b0 == 0xED {
-            if i + 2 >= n || bytes[i + 1] < 0x80 || bytes[i + 1] > 0x9F || (bytes[i + 2] & 0xC0) != 0x80 {
-                return i
-            }
-            i += 3
-        } else if b0 == 0xF0 {
-            if i + 3 >= n || bytes[i + 1] < 0x90 || bytes[i + 1] > 0xBF || (bytes[i + 2] & 0xC0) != 0x80 || (bytes[i + 3] & 0xC0) != 0x80 {
-                return i
-            }
-            i += 4
-        } else if b0 >= 0xF1 && b0 <= 0xF3 {
-            if i + 3 >= n || (bytes[i + 1] & 0xC0) != 0x80 || (bytes[i + 2] & 0xC0) != 0x80 || (bytes[i + 3] & 0xC0) != 0x80 {
-                return i
-            }
-            i += 4
-        } else if b0 == 0xF4 {
-            if i + 3 >= n || bytes[i + 1] < 0x80 || bytes[i + 1] > 0x8F || (bytes[i + 2] & 0xC0) != 0x80 || (bytes[i + 3] & 0xC0) != 0x80 {
-                return i
-            }
-            i += 4
-        } else {
-            return i
+    let i = if hint > 4 { hint - 4 } else { 0 }
+    while i < hint && i < bytes.len && (bytes[i] & 0xC0) == 0x80 { i += 1 }
+    while i < bytes.len {
+        let step = try std.bytes.utf8_step(bytes, i)
+        match step {
+            .Ok(width) => {
+                if width == 0 { return i }
+                i += width
+            },
+            .Err(_) => return i,
         }
     }
-    hint
+    i
 }

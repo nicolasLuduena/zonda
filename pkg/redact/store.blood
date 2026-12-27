@@ -82,10 +82,6 @@ priv fn path_within_root(path: str, root: str) -> bool {
     }
 }
 
-priv fn join_child(dir: str, child: str) -> str {
-    std.path.join_in(std.path.host_flavor(), dir, child)
-}
-
 /// Single linear non-recursive JSON container (`{` / `[`) nesting depth check,
 /// ignoring braces inside string literals.
 pub fn json_depth_within(bytes: [u8], max_depth: u64) -> bool {
@@ -139,52 +135,116 @@ priv fn read_fd_bounded(fd: std.os.Fd, max_bytes: u64) -> Option<Vec<u8>> needs 
     .Some(bytes)
 }
 
+priv enum ConfigJsonLoad {
+    Missing
+    Loaded { value: std.json.Value }
+    Failed { reason: str }
+}
+
+/// Safely loads and parses `<config_dir>/<file_name>`, enforcing traversal, symlink (both
+/// `config_dir` and target file), FIFO/non-regular-file, Unix `0600` mode (`mode & 0o077 == 0`),
+/// size (`<= max_bytes`), and JSON depth (`<= max_depth`) bounds.
+priv fn load_safe_config_json(
+    config_dir: str,
+    file_name: str,
+    max_bytes: u64,
+    max_depth: u64,
+) -> ConfigJsonLoad needs { std.sys.Fs } {
+    if has_traversal_or_nul(config_dir) {
+        return .Failed { reason: "invalid config_dir" }
+    }
+    let .Some(normalized_cfg) = normalize_symlink_check_path(config_dir) else {
+        return .Failed { reason: "empty config_dir" }
+    }
+
+    match (try std.sys.Fs.stat(normalized_cfg)) {
+        .Ok(meta) => {
+            if meta.kind is .Symlink {
+                return .Failed { reason: "config_dir is a symlink" }
+            }
+        },
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Missing,
+        .Err(_) => return .Failed { reason: "failed to stat config_dir" },
+    }
+
+    let canonical_cfg = match (try std.sys.Fs.resolve(normalized_cfg)) {
+        .Ok(c) => c,
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Missing,
+        .Err(_) => return .Failed { reason: "failed to resolve config_dir" },
+    }
+    match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(normalized_cfg))) {
+        .Ok(follow_cfg) => {
+            if !(follow_cfg.kind is .Dir) {
+                return .Failed { reason: "config_dir is not a directory" }
+            }
+        },
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Missing,
+        .Err(_) => return .Failed { reason: "failed to stat config_dir" },
+    }
+
+    let path = std.path.join_in(std.path.host_flavor(), canonical_cfg, file_name)
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(meta) => {
+            if meta.kind is .Symlink || !(meta.kind is .File) {
+                return .Failed { reason: "$file_name is not a regular file" }
+            }
+            if !(std.os.target() is .Windows) && meta.mode != 0u16 && (meta.mode & 0o077u16) != 0u16 {
+                return .Failed { reason: "$file_name has insecure permissions" }
+            }
+        },
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Missing,
+        .Err(_) => return .Failed { reason: "failed to stat $file_name" },
+    }
+
+    let canonical_file = match (try std.sys.Fs.resolve(path)) {
+        .Ok(c) => c,
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Missing,
+        .Err(_) => return .Failed { reason: "failed to resolve $file_name" },
+    }
+    if !path_within_root(canonical_file, canonical_cfg) {
+        return .Failed { reason: "$file_name escaped config_dir" }
+    }
+
+    // Open non-blocking and without following a final symlink so a TOCTOU swap to a symlink
+    // or a writerless FIFO can never hang or escape.
+    let fd = match (try std.sys.Fs.open(canonical_file, .ReadNonBlockNoFollow)) {
+        .Ok(f) => f,
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Missing,
+        .Err(_) => return .Failed { reason: "failed to open $file_name" },
+    }
+    let maybe_bytes = read_fd_bounded(fd, max_bytes)
+    std.sys.Fs.close_quiet(move fd)
+    let .Some(bytes) = maybe_bytes else {
+        return .Failed { reason: "failed to read $file_name within bounds" }
+    }
+
+    if !json_depth_within(bytes, max_depth) {
+        return .Failed { reason: "$file_name exceeded maximum JSON depth" }
+    }
+    let .Ok(text) = (try std.text.from_utf8(bytes)) else {
+        return .Failed { reason: "$file_name is not valid UTF-8" }
+    }
+    let .Ok(val) = (try std.json.Value.parse(text)) else {
+        return .Failed { reason: "$file_name is malformed JSON" }
+    }
+    .Loaded { value: val }
+}
+
 /// Reads an optional user-scoped secret store map (`<config_dir>/secrets.json`) when present,
 /// enforcing traversal, symlink (both `config_dir` and `secrets.json`), FIFO/non-regular-file,
 /// Unix `0600` mode (`mode & 0o077 == 0`), size (`<= 256 KiB`), and JSON depth (`<= 8`) bounds.
 ///
 /// Missing, unreadable, corrupt, or insecure files return an empty map (fail-safe).
 pub fn load_optional_user_secret_store(config_dir: str) -> Map<str, str> needs { std.sys.Fs } {
-    let empty: Map<str, str> = Map.new()
-    if has_traversal_or_nul(config_dir) { return empty }
-    let .Some(normalized_cfg) = normalize_symlink_check_path(config_dir) else { return empty }
-
-    let cfg_lstat = try std.sys.Fs.stat(normalized_cfg)
-    if cfg_lstat is .Ok(meta) && meta.kind is .Symlink {
-        return empty
+    match load_safe_config_json(
+        config_dir,
+        USER_SECRET_STORE_FILE_NAME,
+        MAX_USER_SECRET_STORE_BYTES,
+        MAX_USER_SECRET_STORE_JSON_DEPTH,
+    ) {
+        .Loaded { value } => extract_secret_map_from_value(value),
+        _ => Map.new(),
     }
-
-    let resolved_cfg_res = try std.sys.Fs.resolve(normalized_cfg)
-    let .Ok(canonical_cfg) = resolved_cfg_res else { return empty }
-    let follow_cfg_res = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(normalized_cfg))
-    let .Ok(follow_cfg) = follow_cfg_res else { return empty }
-    if !(follow_cfg.kind is .Dir) { return empty }
-
-    let path = join_child(canonical_cfg, USER_SECRET_STORE_FILE_NAME)
-    let file_lstat_res = try std.sys.Fs.stat(path)
-    let .Ok(meta) = file_lstat_res else { return empty }
-    if meta.kind is .Symlink || !(meta.kind is .File) { return empty }
-    if !(std.os.target() is .Windows) && meta.mode != 0u16 && (meta.mode & 0o077u16) != 0u16 { return empty }
-
-    let resolved_file_res = try std.sys.Fs.resolve(path)
-    let .Ok(canonical_file) = resolved_file_res else { return empty }
-    if !path_within_root(canonical_file, canonical_cfg) { return empty }
-
-    // Open non-blocking and without following a final symlink so a TOCTOU swap to a symlink
-    // or a writerless FIFO can never hang or escape.
-    let open_res = try std.sys.Fs.open(canonical_file, .ReadNonBlockNoFollow)
-    let .Ok(fd) = open_res else { return empty }
-    let maybe_bytes = read_fd_bounded(fd, MAX_USER_SECRET_STORE_BYTES)
-    std.sys.Fs.close_quiet(move fd)
-    let .Some(bytes) = maybe_bytes else { return empty }
-
-    if !json_depth_within(bytes, MAX_USER_SECRET_STORE_JSON_DEPTH) { return empty }
-    let text_res = try std.text.from_utf8(bytes)
-    let .Ok(text) = text_res else { return empty }
-    let val_res = try std.json.Value.parse(text)
-    let .Ok(val) = val_res else { return empty }
-
-    extract_secret_map_from_value(val)
 }
 
 priv fn extract_secret_entries(target: std.json.Value, mut out: Map<str, str>) {
@@ -264,91 +324,18 @@ pub enum SecretLoadOutcome {
 /// (`SecretLoadOutcome.Loaded { secrets: [] }`) from transient I/O, permission, symlink, FIFO,
 /// size, depth, or JSON parse failures (`SecretLoadOutcome.TransientError`).
 pub fn load_scrubbed_user_secrets_checked(config_dir: str) -> SecretLoadOutcome needs { std.sys.Fs } {
-    if has_traversal_or_nul(config_dir) {
-        return .TransientError { reason: "invalid config_dir" }
-    }
-    let .Some(normalized_cfg) = normalize_symlink_check_path(config_dir) else {
-        return .TransientError { reason: "empty config_dir" }
-    }
-
-    let cfg_lstat = try std.sys.Fs.stat(normalized_cfg)
-    match cfg_lstat {
-        .Ok(meta) => {
-            if meta.kind is .Symlink {
-                return .TransientError { reason: "config_dir is a symlink" }
-            }
+    match load_safe_config_json(
+        config_dir,
+        USER_SECRET_STORE_FILE_NAME,
+        MAX_USER_SECRET_STORE_BYTES,
+        MAX_USER_SECRET_STORE_JSON_DEPTH,
+    ) {
+        .Missing => .Loaded { secrets: [] },
+        .Loaded { value } => .Loaded {
+            secrets: extract_scrubbed_secrets(extract_secret_map_from_value(value)),
         },
-        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Loaded { secrets: [] },
-        .Err(_) => return .TransientError { reason: "failed to stat config_dir" },
+        .Failed { reason } => .TransientError { reason },
     }
-
-    let resolved_cfg_res = try std.sys.Fs.resolve(normalized_cfg)
-    let canonical_cfg = match resolved_cfg_res {
-        .Ok(c) => c,
-        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Loaded { secrets: [] },
-        .Err(_) => return .TransientError { reason: "failed to resolve config_dir" },
-    }
-    let follow_cfg_res = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(normalized_cfg))
-    match follow_cfg_res {
-        .Ok(follow_cfg) => {
-            if !(follow_cfg.kind is .Dir) {
-                return .TransientError { reason: "config_dir is not a directory" }
-            }
-        },
-        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Loaded { secrets: [] },
-        .Err(_) => return .TransientError { reason: "failed to stat config_dir" },
-    }
-
-    let path = join_child(canonical_cfg, USER_SECRET_STORE_FILE_NAME)
-    let file_lstat_res = try std.sys.Fs.stat(path)
-    match file_lstat_res {
-        .Ok(meta) => {
-            if meta.kind is .Symlink || !(meta.kind is .File) {
-                return .TransientError { reason: "secrets.json is not a regular file" }
-            }
-            if !(std.os.target() is .Windows) && meta.mode != 0u16 && (meta.mode & 0o077u16) != 0u16 {
-                return .TransientError { reason: "secrets.json has insecure permissions" }
-            }
-        },
-        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Loaded { secrets: [] },
-        .Err(_) => return .TransientError { reason: "failed to stat secrets.json" },
-    }
-
-    let resolved_file_res = try std.sys.Fs.resolve(path)
-    let canonical_file = match resolved_file_res {
-        .Ok(c) => c,
-        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Loaded { secrets: [] },
-        .Err(_) => return .TransientError { reason: "failed to resolve secrets.json" },
-    }
-    if !path_within_root(canonical_file, canonical_cfg) {
-        return .TransientError { reason: "secrets.json escaped config_dir" }
-    }
-
-    let open_res = try std.sys.Fs.open(canonical_file, .ReadNonBlockNoFollow)
-    let fd = match open_res {
-        .Ok(f) => f,
-        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Loaded { secrets: [] },
-        .Err(_) => return .TransientError { reason: "failed to open secrets.json" },
-    }
-    let maybe_bytes = read_fd_bounded(fd, MAX_USER_SECRET_STORE_BYTES)
-    std.sys.Fs.close_quiet(move fd)
-    let .Some(bytes) = maybe_bytes else {
-        return .TransientError { reason: "failed to read secrets.json within bounds" }
-    }
-
-    if !json_depth_within(bytes, MAX_USER_SECRET_STORE_JSON_DEPTH) {
-        return .TransientError { reason: "secrets.json exceeded maximum JSON depth" }
-    }
-    let text_res = try std.text.from_utf8(bytes)
-    let .Ok(text) = text_res else {
-        return .TransientError { reason: "secrets.json is not valid UTF-8" }
-    }
-    let val_res = try std.json.Value.parse(text)
-    let .Ok(val) = val_res else {
-        return .TransientError { reason: "secrets.json is malformed JSON" }
-    }
-
-    .Loaded { secrets: extract_scrubbed_secrets(extract_secret_map_from_value(val)) }
 }
 
 /// Loads `<config_dir>/secrets.json` safely and returns all scrubbable secret values
@@ -363,42 +350,15 @@ pub fn load_scrubbed_user_secrets(config_dir: str) -> Vec<str> needs { std.sys.F
 /// values from configured HTTP headers and stdio env vars (plus auth-scheme tails and JSON-escaped
 /// forms), sorted longest-first and deduplicated.
 pub fn load_scrubbed_external_mcp_secrets(config_dir: str) -> Vec<str> needs { std.sys.Fs } {
-    let empty: Vec<str> = []
-    if has_traversal_or_nul(config_dir) { return empty }
-    let .Some(normalized_cfg) = normalize_symlink_check_path(config_dir) else { return empty }
-
-    let cfg_lstat = try std.sys.Fs.stat(normalized_cfg)
-    if cfg_lstat is .Ok(meta) && meta.kind is .Symlink { return empty }
-
-    let resolved_cfg_res = try std.sys.Fs.resolve(normalized_cfg)
-    let .Ok(canonical_cfg) = resolved_cfg_res else { return empty }
-    let follow_cfg_res = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(normalized_cfg))
-    let .Ok(follow_cfg) = follow_cfg_res else { return empty }
-    if !(follow_cfg.kind is .Dir) { return empty }
-
-    let path = join_child(canonical_cfg, EXTERNAL_MCP_STORE_FILE_NAME)
-    let file_lstat_res = try std.sys.Fs.stat(path)
-    let .Ok(meta) = file_lstat_res else { return empty }
-    if meta.kind is .Symlink || !(meta.kind is .File) { return empty }
-    if !(std.os.target() is .Windows) && meta.mode != 0u16 && (meta.mode & 0o077u16) != 0u16 { return empty }
-
-    let resolved_file_res = try std.sys.Fs.resolve(path)
-    let .Ok(canonical_file) = resolved_file_res else { return empty }
-    if !path_within_root(canonical_file, canonical_cfg) { return empty }
-
-    let open_res = try std.sys.Fs.open(canonical_file, .ReadNonBlockNoFollow)
-    let .Ok(fd) = open_res else { return empty }
-    let maybe_bytes = read_fd_bounded(fd, MAX_USER_SECRET_STORE_BYTES)
-    std.sys.Fs.close_quiet(move fd)
-    let .Some(bytes) = maybe_bytes else { return empty }
-
-    if !json_depth_within(bytes, MAX_EXTERNAL_MCP_STORE_JSON_DEPTH) { return empty }
-    let text_res = try std.text.from_utf8(bytes)
-    let .Ok(text) = text_res else { return empty }
-    let val_res = try std.json.Value.parse(text)
-    let .Ok(val) = val_res else { return empty }
-
-    extract_external_mcp_secrets_from_value(val)
+    match load_safe_config_json(
+        config_dir,
+        EXTERNAL_MCP_STORE_FILE_NAME,
+        MAX_USER_SECRET_STORE_BYTES,
+        MAX_EXTERNAL_MCP_STORE_JSON_DEPTH,
+    ) {
+        .Loaded { value } => extract_external_mcp_secrets_from_value(value),
+        _ => [],
+    }
 }
 
 /// Extracts all scrubbable literal credential values from a parsed `external-mcp.json` document

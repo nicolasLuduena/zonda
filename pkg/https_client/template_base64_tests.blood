@@ -22,14 +22,6 @@ priv fn test_env(name: str) -> Option<str> {
     }
 }
 
-priv fn repeat_str(s: str, count: u64) -> str {
-    let out: str = ""
-    for _ in 0..count {
-        out.push(s)
-    }
-    out
-}
-
 // ── Base64 codec tests ──────────────────────────────────────────────────────
 
 test "decode_base64_bounded decodes standard vectors data-uri and whitespace" {
@@ -66,7 +58,7 @@ test "decode_base64_bounded enforces exact byte cap and rejects malformed inputs
     assert over_one is .Err(.PayloadTooLarge { max: 5, .. })
 
     // Upfront fast-reject on huge payload before decoding.
-    let huge_b64 = repeat_str("AAAA", 100)
+    let huge_b64 = std.text.repeat("AAAA", 100)
     let over_fast = try decode_base64_bounded(huge_b64, 16)
     assert over_fast is .Err(.PayloadTooLarge { max: 16, .. })
 
@@ -104,9 +96,10 @@ test "render_body_template preserves typed standalone params and omits missing o
         "{\"prompt\":\"{prompt}\",\"steps\":\"{steps}\",\"hd\":\"{hd}\",\"tags\":\"{tags}\",\"optional\":\"{missing_opt}\",\"note\":\"n={steps} ok={hd} unk={missing_opt}\",\"unclosed\":\"hello {open\"}"
     )
     let redactions: Vec<str> = []
-    let rendered = render_body_template_with_budget(
+    let rendered = render_body_template_with_budget_and_video_refs(
         tpl,
         params,
+        ResolvedVideoRefPaths {},
         store,
         empty_env,
         mut redactions,
@@ -133,9 +126,10 @@ test "render_body_template single pass preserves braces in secrets and params" {
         "{\"auth\":\"$${secret:BRACE_SECRET}\",\"combined\":\"p={prompt} s=$${secret:BRACE_SECRET} e=$${env:TEST_PROVIDER_KEY}\"}"
     )
     let redactions: Vec<str> = []
-    let rendered = render_body_template_with_budget(
+    let rendered = render_body_template_with_budget_and_video_refs(
         tpl,
         params,
+        ResolvedVideoRefPaths {},
         store,
         test_env,
         mut redactions,
@@ -151,9 +145,10 @@ test "render_body_template single pass preserves braces in secrets and params" {
 
     // Unclosed `${...` fails with InvalidSecretRequest.
     let bad_tpl = parse_json_val("{\"bad\":\"$${secret:BRACE_SECRET\"}")
-    let bad_res = try render_body_template_with_budget(
+    let bad_res = try render_body_template_with_budget_and_video_refs(
         bad_tpl,
         params,
+        ResolvedVideoRefPaths {},
         store,
         test_env,
         mut redactions,
@@ -167,12 +162,13 @@ test "render_body_template rejects oversized amplification and counts JSON-escap
 
     // 1. Amplified repetition exceeds MAX_HTTP_BODY_BYTES.
     let params: Map<str, std.json.Value> = Map.new()
-    params.insert("p", std.json.Value.Str { value: repeat_str("A", 4096) })
-    let amp_tpl = parse_json_val("{\"payload\":\"${repeat_str("{p}", 500)}\"}")
+    params.insert("p", std.json.Value.Str { value: std.text.repeat("A", 4096) })
+    let amp_tpl = parse_json_val("{\"payload\":\"${std.text.repeat("{p}", 500)}\"}")
     let redactions: Vec<str> = []
-    let err1 = try render_body_template_with_budget(
+    let err1 = try render_body_template_with_budget_and_video_refs(
         amp_tpl,
         params,
+        ResolvedVideoRefPaths {},
         store,
         empty_env,
         mut redactions,
@@ -182,10 +178,11 @@ test "render_body_template rejects oversized amplification and counts JSON-escap
 
     // 2. Standalone huge param exceeds budget before cloning.
     let big_params: Map<str, std.json.Value> = Map.new()
-    big_params.insert("big", std.json.Value.Str { value: repeat_str("B", MAX_HTTP_BODY_BYTES + 16) })
-    let err2 = try render_body_template_with_budget(
+    big_params.insert("big", std.json.Value.Str { value: std.text.repeat("B", MAX_HTTP_BODY_BYTES + 16) })
+    let err2 = try render_body_template_with_budget_and_video_refs(
         parse_json_val("{\"data\":\"{big}\"}"),
         big_params,
+        ResolvedVideoRefPaths {},
         store,
         empty_env,
         mut redactions,
@@ -195,14 +192,15 @@ test "render_body_template rejects oversized amplification and counts JSON-escap
 
     // 3. Control chars (`\x01` -> `\u0001`, 6 bytes in JSON) counted by escaped length.
     let ctrl_count = (MAX_HTTP_BODY_BYTES / 6) + 128
-    let ctrl_str = repeat_str("\x01", ctrl_count)
+    let ctrl_str = std.text.repeat("\x01", ctrl_count)
     assert ctrl_str.len() < MAX_HTTP_BODY_BYTES
     let ctrl_params: Map<str, std.json.Value> = Map.new()
     ctrl_params.insert("ctrl", std.json.Value.Str { value: ctrl_str })
 
-    let err_standalone = try render_body_template_with_budget(
+    let err_standalone = try render_body_template_with_budget_and_video_refs(
         parse_json_val("{\"data\":\"{ctrl}\"}"),
         ctrl_params,
+        ResolvedVideoRefPaths {},
         store,
         empty_env,
         mut redactions,
@@ -210,9 +208,10 @@ test "render_body_template rejects oversized amplification and counts JSON-escap
     )
     assert err_standalone is .Err(.InvalidRequest { .. })
 
-    let err_interp = try render_body_template_with_budget(
+    let err_interp = try render_body_template_with_budget_and_video_refs(
         parse_json_val("{\"data\":\"prefix-{ctrl}\"}"),
         ctrl_params,
+        ResolvedVideoRefPaths {},
         store,
         empty_env,
         mut redactions,
@@ -295,21 +294,16 @@ test "render_body_template handles video refs reserved keys and nesting depth ca
     assert extract_json_value(omitted_rendered, "out") == .None
     assert extract_json_string(omitted_rendered, "prompt") == .Some("pan left")
 
-    // validate_caller_media_job_params rejects reserved keys case-insensitively.
-    let spoof_params: Map<str, std.json.Value> = Map.new()
-    spoof_params.insert("OUTPUT_PATH", std.json.Value.Str { value: "/tmp/x" })
-    let spoof_res = try validate_caller_media_job_params(spoof_params)
-    assert spoof_res is .Err(.InvalidRequest { .. })
-
     // Nesting depth > 32 fails cleanly.
     let deep: str = ""
     for _ in 0..35 { deep.push("[") }
     deep.push("1")
     for _ in 0..35 { deep.push("]") }
     let deep_val = parse_json_val(deep)
-    let deep_res = try render_body_template_with_budget(
+    let deep_res = try render_body_template_with_budget_and_video_refs(
         deep_val,
         Map.new(),
+        ResolvedVideoRefPaths {},
         store,
         empty_env,
         mut redactions,

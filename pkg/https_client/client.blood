@@ -7,24 +7,19 @@
 //  3. Strict TLS certificate & hostname verification (system CA roots by default; isolated custom
 //     PEM CA bundle for tests).
 //  4. No redirects, no environment proxies, strict response body & header byte caps, monotonic
-//     wall-clock timeout, and immediate cancellation (via `HttpsCancelFlag`, `scope_cancelled()`,
-//     or a `stopped` closure).
+//     wall-clock timeout, and immediate cancellation (via `scope_cancelled()` or a `stopped`
+//     closure).
 //  5. Secret-safe diagnostics: every error message and HTTP non-2xx excerpt is redacted against
 //     caller `redactions` AND all sensitive request header values.
 namespace zonda.https_client
 
 const HTTPS_OK: i32 = 0
 const HTTPS_ERR_INVALID_ARG: i32 = 1
-const HTTPS_ERR_DNS: i32 = 2
 const HTTPS_ERR_DNS_EMPTY: i32 = 3
 const HTTPS_ERR_SSRF_BLOCKED: i32 = 4
 const HTTPS_ERR_TLS: i32 = 5
 const HTTPS_ERR_TIMEOUT: i32 = 6
 const HTTPS_ERR_PAYLOAD_TOO_LARGE: i32 = 7
-const HTTPS_ERR_CANCELLED: i32 = 8
-const HTTPS_ERR_CONNECT: i32 = 9
-const HTTPS_ERR_TRANSPORT: i32 = 10
-const HTTPS_ERR_OOM: i32 = 11
 const HTTPS_ERR_HEADERS_TOO_LARGE: i32 = 12
 
 const HTTPS_METHOD_GET: u32 = 0u32
@@ -59,12 +54,6 @@ pub shareable extern service HttpsFfi {
     ) -> i32 = "zonda_https_dns_poll"
     fn dns_destroy(handle: u64) = "zonda_https_dns_destroy"
 
-    fn cancel_new() -> u64 = "zonda_https_cancel_new"
-    fn cancel_retain(handle: u64) -> u64 = "zonda_https_cancel_retain"
-    fn cancel_signal(handle: u64) = "zonda_https_cancel_signal"
-    fn cancel_is_set(handle: u64) -> i32 = "zonda_https_cancel_is_set"
-    fn cancel_release(handle: u64) = "zonda_https_cancel_release"
-
     fn req_start(
         is_https: u32,
         host: [u8],
@@ -78,7 +67,6 @@ pub shareable extern service HttpsFfi {
         timeout_ms: u64,
         max_response_bytes: u64,
         ca_pem: [u8],
-        cancel_handle: u64,
         mut out_handle: u64,
         mut err_buf: [u8],
     ) -> i32 = "zonda_https_req_start"
@@ -177,50 +165,7 @@ pub fn TlsConfig.with_custom_ca_pem(pem: str) -> TlsConfig {
     TlsConfig { custom_ca_pem: .Some(pem.clone()) }
 }
 
-/// Non-owning, copyable cancellation token borrowed from an `HttpsCancelFlag`.
-/// Passed to `send_bounded_http_request*` / `send_http_request_raw` without transferring
-/// ownership of the linear `HttpsCancelFlag`.
-@derive(Copy, Eq)
-pub struct HttpsCancelToken {
-    priv handle: u64
-}
-
-/// Thread-safe, ref-counted cancellation handle shared between a caller and an in-flight HTTPS
-/// request. Linear: callers must end every handle (and every `share()`d clone) with `close()`.
-pub linear struct HttpsCancelFlag {
-    priv handle: u64
-}
-
-pub fn HttpsCancelFlag.new() -> HttpsCancelFlag needs { HttpsFfi } {
-    HttpsCancelFlag { handle: HttpsFfi.cancel_new() }
-}
-
-pub fn HttpsCancelFlag.share(f: HttpsCancelFlag) -> HttpsCancelFlag needs { HttpsFfi } {
-    HttpsCancelFlag { handle: HttpsFfi.cancel_retain(f.handle) }
-}
-
-pub fn HttpsCancelFlag.token(f: HttpsCancelFlag) -> HttpsCancelToken {
-    HttpsCancelToken { handle: f.handle }
-}
-
-pub fn HttpsCancelFlag.cancel(f: HttpsCancelFlag) needs { HttpsFfi } {
-    HttpsFfi.cancel_signal(f.handle)
-}
-
-pub fn HttpsCancelFlag.is_cancelled(f: HttpsCancelFlag) -> bool needs { HttpsFfi } {
-    HttpsFfi.cancel_is_set(f.handle) != 0
-}
-
-pub fn HttpsCancelFlag.close(move f: HttpsCancelFlag) needs { HttpsFfi } {
-    let HttpsCancelFlag { handle } = f
-    HttpsFfi.cancel_release(handle)
-}
-
-pub fn HttpsCancelToken.is_cancelled(t: HttpsCancelToken) -> bool needs { HttpsFfi } {
-    HttpsFfi.cancel_is_set(t.handle) != 0
-}
-
-/// Full request descriptor for `send_http_request_raw` and `send_bounded_http_request_with_tls`.
+/// Full request descriptor for `send_http_request_raw` and `send_bounded_http_request_until`.
 pub struct HttpRequest {
     pub url: str
     pub url_mode: HttpUrlMode = .ManifestEndpoint
@@ -266,7 +211,7 @@ pub fn resolve_headers(
 /// `Transfer-Encoding`, `Connection`), invalid header token names, and CR/LF/NUL bytes.
 pub fn validate_request_headers(headers: Vec<HttpHeader>) fails { HttpsError } {
     for h in headers {
-        let lower = ascii_lower(h.name)
+        let lower = std.text.ascii_lower_str(h.name)
         if lower == "host"
             || lower == "content-length"
             || lower == "transfer-encoding"
@@ -296,7 +241,7 @@ pub fn resolve_validated_ip(
     port: u16,
     policy: zonda.tools.HttpEndpointPolicy,
 ) -> str needs { HttpsFfi } fails { HttpsError } {
-    let found = lookup_validated(host, port, policy, DNS_TIMEOUT_MS, .None, || false)?
+    let found = lookup_validated(host, port, policy, DNS_TIMEOUT_MS, || false)?
     let .Some(dial) = found else { fail .Transport { reason: "DNS resolution was cancelled" } }
     dial.ip
 }
@@ -313,7 +258,6 @@ priv fn lookup_validated(
     port: u16,
     policy: zonda.tools.HttpEndpointPolicy,
     timeout_ms: u64,
-    cancel: Option<HttpsCancelToken>,
     stopped: || -> bool,
 ) -> Option<Dial> needs { HttpsFfi } fails { HttpsError } {
     let host_bytes = std.bytes.of_str(host)
@@ -333,7 +277,7 @@ priv fn lookup_validated(
     defer HttpsFfi.dns_destroy(lookup)
     let done: u32 = 0
     while rc == HTTPS_OK && done == 0u32 {
-        if is_cancelled_now(cancel) || stopped() {
+        if std.tasks.scope_cancelled() || stopped() {
             return .None
         }
         rc = HttpsFfi.dns_poll(
@@ -383,46 +327,15 @@ priv fn lookup_validated(
     .Some(Dial { ip: validated[0].clone(), left_ms })
 }
 
-/// Executes an outbound HTTP/HTTPS request using system CA roots and returns `Body(bytes)` on 2xx,
-/// `Cancelled` on cancellation, or fails with `HttpStatus` on non-2xx, matching Rust
-/// `send_bounded_http_request`.
-pub fn send_bounded_http_request(
-    req: HttpRequest,
-    cancel: Option<HttpsCancelToken>,
-) -> HttpTransferOutcome needs { HttpsFfi } fails { HttpsError } {
-    let sys_req = HttpRequest {
-        url: req.url.clone(),
-        url_mode: req.url_mode,
-        method: req.method,
-        headers: req.headers.clone(),
-        body: req.body.clone(),
-        timeout_ms: req.timeout_ms,
-        max_response_bytes: req.max_response_bytes,
-        policy: req.policy,
-        tls: TlsConfig.system(),
-        redactions: req.redactions.clone(),
-    }
-    send_bounded_http_request_with_tls(sys_req, cancel)?
-}
-
-/// Executes an outbound HTTP/HTTPS request with explicit `TlsConfig` (e.g. custom test CA bundle),
-/// returning `Body(bytes)` on 2xx, `Cancelled` on cancellation, or failing with `HttpStatus`
-/// (with a secret-redacted <=512-byte body excerpt) on non-2xx, matching Rust
-/// `send_bounded_http_request_with_tls`.
-pub fn send_bounded_http_request_with_tls(
-    req: HttpRequest,
-    cancel: Option<HttpsCancelToken>,
-) -> HttpTransferOutcome needs { HttpsFfi } fails { HttpsError } {
-    body_of_success(req, transfer(req, cancel, || false)?)?
-}
-
-/// The same request for callers that keep their own note of being cancelled: `stopped` is asked
-/// about every 20 ms, also while DNS is slow.
+/// Executes an outbound HTTP/HTTPS request with explicit `TlsConfig`, returning `Body(bytes)`
+/// on 2xx, `Cancelled` when cancelled (`scope_cancelled()` or `stopped()`), or failing with
+/// `HttpStatus` (with a secret-redacted <=512-byte body excerpt) on non-2xx.
+/// `stopped` is asked about every 20 ms, also while DNS is slow.
 pub fn send_bounded_http_request_until(
     req: HttpRequest,
     stopped: || -> bool,
 ) -> HttpTransferOutcome needs { HttpsFfi } fails { HttpsError } {
-    body_of_success(req, transfer(req, .None, stopped)?)?
+    body_of_success(req, transfer(req, stopped)?)?
 }
 
 /// Bounded GET request that keeps `zonda.tools` types encapsulated inside `zonda.https_client`.
@@ -492,26 +405,23 @@ priv fn error_excerpt(body: [u8], redactions: Vec<str>) -> str {
 /// the full `{ status, headers, body }` response (including non-2xx statuses).
 pub fn send_http_request_raw(
     req: HttpRequest,
-    cancel: Option<HttpsCancelToken>,
 ) -> HttpResponseOutcome needs { HttpsFfi } fails { HttpsError } {
-    transfer(req, cancel, || false)?
+    transfer(req, || false)?
 }
 
 priv fn transfer(
     req: HttpRequest,
-    cancel: Option<HttpsCancelToken>,
     stopped: || -> bool,
 ) -> HttpResponseOutcome needs { HttpsFfi } fails { HttpsError } {
     let all_redactions = collect_all_redactions(req.headers, req.redactions)
 
-    if is_cancelled_now(cancel) || stopped() {
+    if std.tasks.scope_cancelled() || stopped() {
         return .Cancelled
     }
     if req.timeout_ms == 0 {
         fail .InvalidRequest { reason: "HTTP request timeout_ms must be greater than zero" }
     }
 
-    // 1. Validate URL syntax, scheme, credentials, and static SSRF rules via `zonda.tools`.
     let parsed = match req.url_mode {
         .ManifestEndpoint => try {
             zonda.tools.parse_validated_http_endpoint_url(req.url, req.policy)?
@@ -525,22 +435,19 @@ priv fn transfer(
         },
     }
 
-    // 2. Validate request headers before touching the network.
     validate_request_headers(req.headers)?
 
-    // 3. Single DNS lookup -> SSRF-validate EVERY resolved IP -> select exact pinned IP.
     let looked_up = try {
-        lookup_validated(parsed.host, parsed.port, req.policy, req.timeout_ms, cancel, stopped)?
+        lookup_validated(parsed.host, parsed.port, req.policy, req.timeout_ms, stopped)?
     } catch {
         err => fail redact_https_error(move err, all_redactions),
     }
     let .Some(dial) = looked_up else { return .Cancelled }
 
-    if is_cancelled_now(cancel) || stopped() {
+    if std.tasks.scope_cancelled() || stopped() {
         return .Cancelled
     }
 
-    // 4. Encode validated request headers into NUL-separated lines for C.
     let headers_blob = encode_headers_blob(req.method, req.headers, req.body.is_some())
     let empty_body: Vec<u8> = []
     let (has_body, body_bytes) = match req.body {
@@ -556,10 +463,6 @@ priv fn transfer(
             std.bytes.of_str(pem)
         },
         .None => empty_ca,
-    }
-    let cancel_raw: u64 = match cancel {
-        .Some(f) => f.handle,
-        .None => 0u64,
     }
     let method_code: u32 = match req.method {
         .Get => HTTPS_METHOD_GET,
@@ -586,25 +489,19 @@ priv fn transfer(
         dial.left_ms,
         req.max_response_bytes,
         ca_bytes.view_of(),
-        cancel_raw,
         mut req_handle,
         mut err_buf.items.slice_mut(0, ERR_BUF_CAP),
     )
     if start_rc != HTTPS_OK {
-        if start_rc == HTTPS_ERR_CANCELLED {
-            return .Cancelled
-        }
         let msg = c_err_string(err_buf.view_of())
         fail map_c_error(start_rc, msg, req.timeout_ms, req.max_response_bytes, all_redactions)
     }
 
-    // Ensure the C request handle is always freed on every exit path.
     defer HttpsFfi.req_destroy(req_handle)
 
-    // 5. Step curl_multi until complete, cancelled, or failed.
     let done: u32 = 0
     while done == 0u32 {
-        if is_cancelled_now(cancel) || stopped() {
+        if std.tasks.scope_cancelled() || stopped() {
             return .Cancelled
         }
         let poll_rc = HttpsFfi.req_poll(
@@ -614,27 +511,17 @@ priv fn transfer(
             mut err_buf.items.slice_mut(0, ERR_BUF_CAP),
         )
         if poll_rc != HTTPS_OK {
-            if poll_rc == HTTPS_ERR_CANCELLED {
-                return .Cancelled
-            }
             let msg = c_err_string(err_buf.view_of())
             fail map_c_error(poll_rc, msg, req.timeout_ms, req.max_response_bytes, all_redactions)
         }
     }
 
-    // 6. Copy status, bounded headers, and bounded body back to Blood.
     let status = HttpsFfi.req_status(req_handle)
     let body_len = HttpsFfi.req_body_len(req_handle)
     let resp_body: Vec<u8> = if body_len > 0 {
         let dst = alloc_zero_bytes(body_len)
-        let copied = HttpsFfi.req_copy_body(req_handle, mut dst.items.slice_mut(0, body_len))
-        if copied < body_len {
-            let trimmed: Vec<u8> = Vec.with_capacity(copied)
-            for i in 0..copied { trimmed.push(dst[i]) }
-            trimmed
-        } else {
-            dst
-        }
+        let _ = HttpsFfi.req_copy_body(req_handle, mut dst.items.slice_mut(0, body_len))
+        dst
     } else {
         []
     }
@@ -671,16 +558,6 @@ priv fn transfer(
 
 // ---- Internal helpers ----
 
-priv fn is_cancelled_now(cancel: Option<HttpsCancelToken>) -> bool needs { HttpsFfi } {
-    if std.tasks.scope_cancelled() {
-        return true
-    }
-    match cancel {
-        .Some(f) => f.is_cancelled(),
-        .None => false,
-    }
-}
-
 priv fn collect_all_redactions(headers: Vec<HttpHeader>, redactions: Vec<str>) -> Vec<str> {
     let out: Vec<str> = []
     push_unique_redactions(mut out, redactions)
@@ -691,16 +568,11 @@ priv fn collect_all_redactions(headers: Vec<HttpHeader>, redactions: Vec<str>) -
         if sensitive {
             push_unique_redactions(mut out, [h.value.clone()])
             // Also extract bare token after "Bearer " / "Basic " so partial echoes are scrubbed too.
-            let lower_v = ascii_lower(h.value)
-            if lower_v.starts_with("bearer ") && h.value.len() > 7 {
-                let tok = "${h.value[7..h.value.len()]}"
-                if !tok.is_empty() {
-                    push_unique_redactions(mut out, [tok])
-                }
-            } else if lower_v.starts_with("basic ") && h.value.len() > 6 {
-                let tok = "${h.value[6..h.value.len()]}"
-                if !tok.is_empty() {
-                    push_unique_redactions(mut out, [tok])
+            let lower_v = std.text.ascii_lower_str(h.value)
+            for prefix in ["bearer ", "basic "] {
+                if lower_v.starts_with(prefix) && h.value.len() > prefix.len() {
+                    push_unique_redactions(mut out, ["${h.value[prefix.len()..h.value.len()]}"])
+                    break
                 }
             }
         }
@@ -716,7 +588,7 @@ priv fn encode_headers_blob(
     let buf = std.bytes.Bytes.new()
     let has_content_type = false
     for h in headers {
-        if ascii_lower(h.name) == "content-type" {
+        if std.text.ascii_lower_str(h.name) == "content-type" {
             has_content_type = true
         }
         buf.push_str(h.name)
@@ -826,7 +698,7 @@ priv fn is_valid_header_name(name: str) -> bool {
     if name.is_empty() { return false }
     for i in 0..name.len() {
         let b = name.byte(i)
-        let ok = is_ascii_alnum(b)
+        let ok = std.text.is_ascii_alnum(b)
             || b == '!'
             || b == '#'
             || b == '$'

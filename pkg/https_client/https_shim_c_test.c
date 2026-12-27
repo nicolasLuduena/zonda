@@ -108,7 +108,7 @@ static int start_loopback_server(LoopbackServer *srv, pthread_t *th) {
     return 0;
 }
 
-static int run_http_get(uint16_t port, const char *path, uint64_t max_bytes, uint64_t cancel_h, int32_t expected_rc) {
+static int run_http_get(uint16_t port, const char *path, uint64_t max_bytes, int32_t expected_rc) {
     uint64_t req_h = 0;
     uint8_t err[512] = { 0 };
     const char *host = "127.0.0.1";
@@ -122,7 +122,7 @@ static int run_http_get(uint16_t port, const char *path, uint64_t max_bytes, uin
         (const uint8_t *)hdrs, strlen(hdrs),
         NULL, 0, 0u,
         3000u, max_bytes,
-        NULL, 0, cancel_h,
+        NULL, 0,
         &req_h, err, sizeof(err)
     );
     if (rc != HTTPS_OK || req_h == 0) {
@@ -176,7 +176,7 @@ typedef struct {
 static void *req_worker(void *arg) {
     ReqThreadArg *a = (ReqThreadArg *)arg;
     for (int i = 0; i < 4; i++) {
-        if (run_http_get(a->port, "/ok", 1024u, 0, HTTPS_OK) != 0) {
+        if (run_http_get(a->port, "/ok", 1024u, HTTPS_OK) != 0) {
             a->rc = 1;
             return NULL;
         }
@@ -205,51 +205,29 @@ static void *req_worker(void *arg) {
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
 
-    // 1. Cancel token refcount & signal checks.
-    uint64_t c = zonda_https_cancel_new();
-    CHECK(c != 0);
-    CHECK(zonda_https_cancel_is_set(c) == 0);
-    uint64_t c2 = zonda_https_cancel_retain(c);
-    CHECK(c2 == c);
-    zonda_https_cancel_signal(c);
-    CHECK(zonda_https_cancel_is_set(c2) == 1);
-    zonda_https_cancel_release(c);
-    CHECK(zonda_https_cancel_is_set(c2) == 1);
-    zonda_https_cancel_release(c2);
-    zonda_https_cancel_release(0);
-
-    // 2. Adversarial argument validation.
+    // 1. Adversarial argument validation.
     uint64_t h = 0;
     uint8_t err[256] = { 0 };
     CHECK(zonda_https_dns_start((const uint8_t *)"bad\nhost", 8, 443, 1000, &h, err, sizeof(err)) == HTTPS_ERR_INVALID_ARG);
-    CHECK(zonda_https_req_start(0, (const uint8_t *)"127.0.0.1", 9, 80, (const uint8_t *)"127.0.0.1", 9, (const uint8_t *)"no-leading-slash", 16, HTTPS_METHOD_GET, NULL, 0, NULL, 0, 0, 1000, 1024, NULL, 0, 0, &h, err, sizeof(err)) == HTTPS_ERR_INVALID_ARG);
+    CHECK(zonda_https_req_start(0, (const uint8_t *)"127.0.0.1", 9, 80, (const uint8_t *)"127.0.0.1", 9, (const uint8_t *)"no-leading-slash", 16, HTTPS_METHOD_GET, NULL, 0, NULL, 0, 0, 1000, 1024, NULL, 0, &h, err, sizeof(err)) == HTTPS_ERR_INVALID_ARG);
     zonda_https_dns_destroy(0);
     zonda_https_req_destroy(0);
 
-    // 3. Loopback HTTP server checks (valid, oversized response, cancelled slow request, concurrent threads).
+    // 2. Loopback HTTP server checks (valid, oversized response, early destroy of slow request, concurrent threads).
     LoopbackServer srv = { 0 };
     pthread_t srv_th;
     CHECK(start_loopback_server(&srv, &srv_th) == 0);
 
-    CHECK(run_http_get(srv.port, "/ok", 1024u, 0, HTTPS_OK) == 0);
-    CHECK(run_http_get(srv.port, "/big", 512u, 0, HTTPS_ERR_PAYLOAD_TOO_LARGE) == 0);
+    CHECK(run_http_get(srv.port, "/ok", 1024u, HTTPS_OK) == 0);
+    CHECK(run_http_get(srv.port, "/big", 512u, HTTPS_ERR_PAYLOAD_TOO_LARGE) == 0);
 
-    // Cancellation mid-request.
-    uint64_t cancel_h = zonda_https_cancel_new();
-    CHECK(cancel_h != 0);
+    // Early teardown mid-request (mirrors `stopped` / `scope_cancelled()` cancellation).
     uint64_t slow_h = 0;
     const char *host = "127.0.0.1";
-    CHECK(zonda_https_req_start(0, (const uint8_t *)host, strlen(host), srv.port, (const uint8_t *)host, strlen(host), (const uint8_t *)"/slow", 5, HTTPS_METHOD_GET, NULL, 0, NULL, 0, 0, 3000u, 1024u, NULL, 0, cancel_h, &slow_h, err, sizeof(err)) == HTTPS_OK);
+    CHECK(zonda_https_req_start(0, (const uint8_t *)host, strlen(host), srv.port, (const uint8_t *)host, strlen(host), (const uint8_t *)"/slow", 5, HTTPS_METHOD_GET, NULL, 0, NULL, 0, 0, 3000u, 1024u, NULL, 0, &slow_h, err, sizeof(err)) == HTTPS_OK);
     uint32_t done = 0;
     (void)zonda_https_req_poll(slow_h, 20u, &done, err, sizeof(err));
-    zonda_https_cancel_signal(cancel_h);
-    int32_t prc = HTTPS_OK;
-    for (int i = 0; i < 100 && !done; i++) {
-        prc = zonda_https_req_poll(slow_h, 20u, &done, err, sizeof(err));
-    }
-    CHECK(done == 1 && prc == HTTPS_ERR_CANCELLED);
     zonda_https_req_destroy(slow_h);
-    zonda_https_cancel_release(cancel_h);
 
     // Concurrent HTTP + DNS threads (TSan + LSan stress).
     ReqThreadArg args[4];
