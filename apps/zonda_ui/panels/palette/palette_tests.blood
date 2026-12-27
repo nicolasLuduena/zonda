@@ -307,20 +307,23 @@ test "command_palette: fuzzy filtering is deterministic and keyboard navigation 
     assert !state.is_open()
 }
 
-test "dropped brand kit and external mcp palette entries are omitted" {
+test "brand kit palette entries appear as Use <name> while dropped external mcp is omitted" {
     let catalog = zonda.i18n.bundled()?
     let reg = sample_daemon_registry()
     reg.commands.push(CommandDescriptor {
-        id: "brand_kit.apply.studio-dark", title_key: "cmd-brand-kit-apply-item", category_key: "cmd-category-brand"
+        id: "brand_kit.apply.studio-dark", title_key: "cmd-brand-kit-apply-item", category_key: "cmd-category-brand-kit"
         keywords: ["brand", "kit"], enabled: true, requires_project: true
-        args: [CommandArgSpec { name: "brand_kit_id", label_key: "arg-brand-kit", kind: .String, required: true, default_value: .Some("studio-dark") }]
+        args: [
+            CommandArgSpec { name: "brand_kit_id", label_key: "cmd-arg-brand-kit-id", kind: .String, required: true, default_value: .Some("studio-dark") }
+            CommandArgSpec { name: "brand_kit_name", label_key: "cmd-arg-brand-kit-name", kind: .String, required: false, default_value: .Some("Studio Dark") }
+        ]
     })
     reg.commands.push(CommandDescriptor {
         id: "settings.external_mcp", title_key: "cmd-settings-external-mcp-title", category_key: "cmd-category-settings"
         keywords: ["mcp"], enabled: true, requires_project: false, args: []
     })
     let online = build_palette_items(catalog, .Some(reg), [], .Some("/tmp/projects/alpha"))
-    assert !online.any(|i| i.id.starts_with("brand_kit.apply"))
+    assert online.any(|i| i.id == "brand_kit.apply.studio-dark" && i.title == "Use Studio Dark")
     assert !online.any(|i| i.id == "settings.external_mcp")
 
     let offline = build_palette_items(catalog, .None, [], .None)
@@ -668,6 +671,59 @@ test "command_palette: daemon connection fetches command registry and rejects tr
         let undo_res = try client.call("/v1/projects/undo", .Some("{\"project_dir\":${zonda_ui.json_text(proj_dir)}}"))
         assert undo_res is .Err(_)
     }
+}
+
+test "command_palette: brand kit hover preview, Spanish localization, and keyboard apply" {
+    let payload = "{\"brand_kits\":[{\"brand_kit\":{\"schema_version\":1,\"id\":\"zonda.brand.cobalt-signal\",\"name\":\"Cobalt Signal\",\"version\":\"0.1.0\",\"palette\":{\"primary\":\"#1E58F5\"},\"typography\":{\"heading\":\"Liberation Serif\"}},\"plugin_id\":\"zonda.builtin.brand-kits\",\"source\":\"built_in\"}],\"platform_presets\":[]}"
+    let .Ok(cat) = zonda_ui.panels.presets.BrandPresetsCatalog.from_plugins_json(payload) else { assert false; return }
+
+    let desk = zonda_ui.Desk.new(zonda_ui.LaunchConfig {}, true)?
+    desk.status = .Connected { pid: 1u32, port: 2u16 }
+    let project = zonda.doc.Project.new("Palette Brand Test", "2026-01-01T00:00:00Z")?
+    desk.mirror = .Some(zonda_ui.Mirror { project_dir: "/projects/A", revision: 1u64, project: project.clone() })
+
+    let action = PaletteAction.ApplyBrandKit { brand_kit_id: "zonda.brand.cobalt-signal", name: "Cobalt Signal" }
+    // point_of(.ApplyBrandKit) returns a Preview Ask with the kit's apply transaction
+    let .Some(ask) = point_of(action.clone(), [], cat.brand_kits.view_of(), desk) else { assert false; return }
+    assert ask is .Preview { label: "Use Cobalt Signal", change: .Transaction(_) }
+
+    // Spanish palette formats "Usar Cobalt Signal"
+    let es_cat = zonda.i18n.bundled()?
+    let _ = es_cat.set_locale("es")?
+    let reg = CommandRegistryResponse {
+        schema_version: 1u32,
+        active_project: .Some("/projects/A"),
+        commands: [
+            CommandDescriptor {
+                id: "brand_kit.apply.zonda-brand-cobalt-signal",
+                title_key: "cmd-brand-kit-apply",
+                category_key: "cmd-category-brand",
+                keywords: ["brand", "cobalt"],
+                shortcut: .None,
+                enabled: true,
+                requires_project: true,
+                args: [
+                    CommandArgSpec { name: "brand_kit_id", label_key: "cmd-arg-brand-kit", kind: .String, required: true, default_value: .Some("zonda.brand.cobalt-signal") },
+                    CommandArgSpec { name: "brand_kit_name", label_key: "cmd-arg-brand-kit-name", kind: .String, required: false, default_value: .Some("Cobalt Signal") },
+                ],
+            },
+        ],
+        projects: [],
+    }
+    let es_items = build_palette_items(es_cat, .Some(reg.clone()), [], .Some("/projects/A"))
+    assert es_items.any(|i| i.action == action && i.title == "Usar Cobalt Signal")
+
+    // Keyboard filtering + Enter confirmation dispatches POST /v1/plugins/brand-kits/apply
+    let en_items = build_palette_items(desk.i18n, .Some(reg), [], .Some("/projects/A"))
+    let p = State { kits: cat.brand_kits.clone() }
+    p.palette.open(move en_items)
+    let out = zonda_ui.Out.new()
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+    on(mut p, .QueryChanged("cobalt"), desk, mut out, mut cmds)
+    assert p.palette.selected_item() is .Some(sel) && sel.action == action
+    let _ = out.take()
+    on(mut p, .ConfirmSelected, desk, mut out, mut cmds)
+    assert out.asks.any(|a| a.1 is .Call { tag: "palette-apply-brand-kit", route: "/v1/plugins/brand-kits/apply", .. })
 }
 
 test "command_palette: view.right_pane entry switches label and action with right_open in en and es" {

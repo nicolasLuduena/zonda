@@ -1543,6 +1543,22 @@ brand-uses = { $count ->
 brand-uses-many = Se usa en { $count } sitios. Son demasiados para quitarlo de una vez: cambia antes algunos de ellos.
 brand-logo-gone = No se encuentra la imagen del logo. Vuelve a localizar el archivo en Medios, o pulsa Cambiar para elegir otra.
 brand-logo-find = Buscarla en Medios
+# Kits de marca (#214)
+brand-kits-new = Nuevo
+brand-kits-in-use = En uso
+brand-kits-in-use-changed = En uso, modificado
+brand-kits-source-builtin = Viene con Zonda
+brand-kits-source-global = Todos los proyectos
+brand-kits-source-project = Este proyecto
+brand-kits-use-item = Usar { $name }
+brand-kits-new-copy = Copiar en este proyecto
+brand-kits-new-copy-hint = Guarda los colores, tipografías, logo y voz en uso como un kit para este proyecto.
+brand-kits-new-ai = Pedir a la IA que cree uno
+brand-kits-new-ai-prompt = Crea un kit de marca a partir de
+brand-kits-copy-name = Copia de { $name }
+brand-kits-copy-default-name = Marca del proyecto
+brand-kits-copy-failed = No se pudo guardar el kit de marca: { $reason }
+brand-kits-copy-saved = Se guardó «{ $name }» en este proyecto.
 # The sizes that Zonda brings itself. Those of plugins keep their own names.
 size-name-9-16 = Vídeo vertical (9:16)
 size-name-4-5 = Publicación vertical (4:5)
