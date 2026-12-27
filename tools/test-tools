@@ -995,7 +995,10 @@ done
 n=${#names[@]}
 if [ $list = 1 ]; then
     if [ $json = 1 ]; then
-        if [ "$n" -gt 0 ]; then
+        if [ -f fail_tag_query ] && [ ${#req_tags[@]} -gt 0 ]; then
+            jq -cn '{choices: [], refusals: [{name: "--tag gpu", why: "invalid tag filter"}], ok: false, exit_code: 2}'
+            exit 2
+        elif [ "$n" -gt 0 ]; then
             jq -cn '{choices: [$ARGS.positional[] | {name: .}], refusals: [], ok: true, exit_code: 0}' --args -- "${names[@]}"
         elif [ -z "$refused" ] && { [ ${#req_tags[@]} -gt 0 ] || [ ${#skip_tags[@]} -gt 0 ]; }; then
             jq -cn '{choices: [], refusals: [{name: "--tag", why: "no matching tests"}], ok: false, exit_code: 2}'
@@ -1138,6 +1141,52 @@ if [ "$s1_rc" = 0 ] && [ "$s2_rc" = 0 ] && [ "$both_sorted" = "$want_sharded" ] 
     pass "9m: ci-test CI_TEST_SHARD partitions tests completely with no overlap and rejects invalid shards"
 else
     fail "9m: ci-test sharding" "s1_rc=$s1_rc s2_rc=$s2_rc bad_rc=$bad_shard_rc s1='$s1_ran' s2='$s2_ran'"
+fi
+
+# 9n: non-"no matching tests" exit-2 failure during --tag query fails closed and runs nothing.
+: > "$C/fail_tag_query"
+ci_refuses "9n: ci-test fails closed when --tag query exits 2 with a non-empty-match refusal" "invalid tag filter" apps/plain
+rm -f "$C/fail_tag_query"
+
+# 9o: empty shard (CI_TEST_SHARD=4/4 on a 2-test package) succeeds cleanly with 0 tests while 1/4..4/4 covers 100%.
+rm -f "$C/ran" "$C/calls"
+o_all=
+o_ok=1
+o_s4_ran=unset
+for idx in 1 2 3 4; do
+    CI_TEST_SHARD="$idx/4" "$C/tools/ci-test" apps/plain >/dev/null 2>&1 || o_ok=0
+    s_ran=$(cat "$C/ran" 2>/dev/null || true)
+    rm -f "$C/ran" "$C/calls"
+    [ "$idx" = 4 ] && o_s4_ran=$s_ran
+    [ -z "$s_ran" ] || o_all+=$s_ran$'\n'
+done
+o_sorted=$(sed '/^$/d' <<< "$o_all" | LC_ALL=C sort)
+if [ "$o_ok" = 1 ] && [ -z "$o_s4_ran" ] && [ "$o_sorted" = $'plain.one\nplain.two words' ]; then
+    pass "9o: CI_TEST_SHARD handles empty shards cleanly when shard count exceeds test count"
+else
+    fail "9o: empty shard handling" "ok=$o_ok s4='$o_s4_ran' sorted='$o_sorted'"
+fi
+
+# 9p: special characters (commas, quotes, apostrophes, spaces) in test names survive LPT sharding intact.
+mkdir -p "$C/apps/special"; touch "$C/apps/special/package.blood"
+cat > "$C/apps/special/tests" <<'EOF'
+special.panels.alpha.it's "quoted", with commas, and spaces
+special.panels.alpha.second, 'single', and "double"
+special.panels.beta.comma, colon: and "quotes"
+special.panels.beta.plain's name
+EOF
+rm -f "$C/ran" "$C/calls"
+sp1_rc=0; sp2_rc=0
+CI_TEST_SHARD=1/2 "$C/tools/ci-test" apps/special >/dev/null 2>&1 || sp1_rc=$?
+sp1_ran=$(cat "$C/ran" 2>/dev/null || true); rm -f "$C/ran" "$C/calls"
+CI_TEST_SHARD=2/2 "$C/tools/ci-test" apps/special >/dev/null 2>&1 || sp2_rc=$?
+sp2_ran=$(cat "$C/ran" 2>/dev/null || true); rm -f "$C/ran" "$C/calls"
+sp_all=$(printf '%s\n%s\n' "$sp1_ran" "$sp2_ran" | sed '/^$/d' | LC_ALL=C sort)
+sp_want=$(LC_ALL=C sort "$C/apps/special/tests")
+if [ "$sp1_rc" = 0 ] && [ "$sp2_rc" = 0 ] && [ "$sp_all" = "$sp_want" ] && [ -n "$sp1_ran" ] && [ -n "$sp2_ran" ]; then
+    pass "9p: CI_TEST_SHARD preserves commas, quotes, apostrophes, and spaces in test names"
+else
+    fail "9p: special characters in LPT sharding" "rc=$sp1_rc/$sp2_rc got='$sp_all'"
 fi
 
 # 10: warm-store
