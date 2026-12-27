@@ -876,12 +876,126 @@ static void free_handle(EncodeHandle *h) {
     free(h);
 }
 
-static const AVCodec *select_h264_encoder(void) {
-    const AVCodec *c = avcodec_find_encoder_by_name("libx264");
-    if (c) return c;
-    c = avcodec_find_encoder_by_name("libopenh264");
-    if (c) return c;
-    return avcodec_find_encoder(AV_CODEC_ID_H264);
+static void append_unique_codec(
+    const AVCodec **list,
+    size_t *count,
+    size_t cap,
+    const AVCodec *cand
+) {
+    if (!cand || *count >= cap) return;
+    for (size_t i = 0; i < *count; i++) {
+        if (list[i] == cand || strcmp(list[i]->name, cand->name) == 0) {
+            return;
+        }
+    }
+    list[(*count)++] = cand;
+}
+
+static size_t collect_h264_encoders(const AVCodec **out, size_t cap) {
+    size_t n = 0;
+#if defined(__APPLE__)
+    append_unique_codec(out, &n, cap, avcodec_find_encoder_by_name("h264_videotoolbox"));
+#elif defined(_WIN32)
+    append_unique_codec(out, &n, cap, avcodec_find_encoder_by_name("h264_mf"));
+#endif
+    // Local developer builds may link system FFmpeg with libx264; official LGPL
+    // release builds omit libx264 and use OS hardware encoders + libopenh264 (ADR-0006).
+    append_unique_codec(out, &n, cap, avcodec_find_encoder_by_name("libx264"));
+    append_unique_codec(out, &n, cap, avcodec_find_encoder_by_name("libopenh264"));
+    append_unique_codec(out, &n, cap, avcodec_find_encoder(AV_CODEC_ID_H264));
+    return n;
+}
+
+static int open_h264_encoder(
+    EncodeHandle *h,
+    uint8_t crf,
+    bool needs_global_header,
+    AVRational enc_tb,
+    AVRational fps_rat,
+    const AVCodec **out_codec,
+    char *err_buf,
+    size_t err_cap
+) {
+    const AVCodec *cands[6];
+    size_t cand_count = collect_h264_encoders(cands, sizeof(cands) / sizeof(cands[0]));
+    if (cand_count == 0) {
+        set_err(
+            err_buf,
+            err_cap,
+            "no H.264 encoder (h264_videotoolbox / h264_mf / libx264 / libopenh264 / h264) available in FFmpeg runtime"
+        );
+        return ENCODE_ERR_ENCODE_FAILED;
+    }
+
+    uint32_t denom = h->fps_den > 0 ? h->fps_den : 1;
+    uint32_t gop = h->fps_num / denom;
+    if (gop < 1) gop = 1;
+    if (gop > 60) gop = 60;
+
+    int last_err = AVERROR_ENCODER_NOT_FOUND;
+    const char *last_name = cands[0]->name;
+
+    for (size_t i = 0; i < cand_count; i++) {
+        const AVCodec *cand = cands[i];
+        AVCodecContext *vctx = avcodec_alloc_context3(cand);
+        if (!vctx) {
+            set_err(err_buf, err_cap, "failed to create H.264 encoder context");
+            return ENCODE_ERR_ENCODE_FAILED;
+        }
+
+        vctx->width = (int)h->width;
+        vctx->height = (int)h->height;
+        vctx->pix_fmt = AV_PIX_FMT_YUV420P;
+        vctx->time_base = enc_tb;
+        vctx->framerate = fps_rat;
+        vctx->colorspace = AVCOL_SPC_BT709;
+        vctx->color_range = AVCOL_RANGE_MPEG;
+        vctx->color_primaries = AVCOL_PRI_BT709;
+        vctx->color_trc = AVCOL_TRC_BT709;
+        vctx->gop_size = (int)gop;
+        vctx->max_b_frames = 0;
+        if (needs_global_header) {
+            vctx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+        }
+
+        AVDictionary *vopts = NULL;
+        if (strcmp(cand->name, "libx264") == 0) {
+            char crf_str[16];
+            snprintf(crf_str, sizeof(crf_str), "%u", (unsigned)crf);
+            av_dict_set(&vopts, "crf", crf_str, 0);
+            av_dict_set(&vopts, "preset", "fast", 0);
+            av_dict_set(&vopts, "profile", "high", 0);
+        } else {
+            uint64_t pps = (uint64_t)h->width * (uint64_t)h->height * (uint64_t)h->fps_num / (uint64_t)denom;
+            uint64_t bps = pps * 4;
+            if (bps < 1000000ULL) bps = 1000000ULL;
+            if (bps > 20000000ULL) bps = 20000000ULL;
+            vctx->bit_rate = (int64_t)bps;
+            if (strcmp(cand->name, "libopenh264") == 0) {
+                av_dict_set(&vopts, "allow_skip_frames", "0", 0);
+            }
+        }
+
+        int ret = avcodec_open2(vctx, cand, &vopts);
+        av_dict_free(&vopts);
+        if (ret >= 0) {
+            h->vctx = vctx;
+            *out_codec = cand;
+            snprintf(h->encoder_name, sizeof(h->encoder_name), "%s", cand->name);
+            return ENCODE_OK;
+        }
+
+        last_err = ret;
+        last_name = cand->name;
+        avcodec_free_context(&vctx);
+    }
+
+    char avmsg[256];
+    char msg[512];
+    format_av_err(last_err, avmsg, sizeof(avmsg));
+    snprintf(msg, sizeof(msg), "failed to open H.264 encoder `%s`: %s", last_name, avmsg);
+    set_err(err_buf, err_cap, msg);
+    return ENCODE_ERR_ENCODE_FAILED;
 }
 
 static const AVCodec *select_aac_encoder(void) {
@@ -903,13 +1017,6 @@ static int init_ffmpeg_mux(
     ensure_ffmpeg_init();
     char avmsg[256];
     char msg[512];
-
-    const AVCodec *vcodec = select_h264_encoder();
-    if (!vcodec) {
-        set_err(err_buf, err_cap, "no H.264 encoder (libx264 / libopenh264 / h264) available in FFmpeg runtime");
-        return ENCODE_ERR_ENCODE_FAILED;
-    }
-    snprintf(h->encoder_name, sizeof(h->encoder_name), "%s", vcodec->name);
 
     const AVCodec *acodec = NULL;
     if (h->has_audio) {
@@ -943,62 +1050,20 @@ static int init_ffmpeg_mux(
     AVRational enc_tb = { (int)h->fps_den, (int)h->fps_num };
     AVRational fps_rat = { (int)h->fps_num, (int)h->fps_den };
 
+    const AVCodec *vcodec = NULL;
+    int open_rc = open_h264_encoder(
+        h, crf, needs_global_header, enc_tb, fps_rat, &vcodec, err_buf, err_cap
+    );
+    if (open_rc != ENCODE_OK) {
+        return open_rc;
+    }
+
     AVStream *ost = avformat_new_stream(h->octx, vcodec);
     if (!ost) {
         set_err(err_buf, err_cap, "failed to add H.264 video stream");
         return ENCODE_ERR_ENCODE_FAILED;
     }
     h->video_stream_idx = ost->index;
-
-    h->vctx = avcodec_alloc_context3(vcodec);
-    if (!h->vctx) {
-        set_err(err_buf, err_cap, "failed to create H.264 encoder context");
-        return ENCODE_ERR_ENCODE_FAILED;
-    }
-    h->vctx->width = (int)h->width;
-    h->vctx->height = (int)h->height;
-    h->vctx->pix_fmt = AV_PIX_FMT_YUV420P;
-    h->vctx->time_base = enc_tb;
-    h->vctx->framerate = fps_rat;
-    h->vctx->colorspace = AVCOL_SPC_BT709;
-    h->vctx->color_range = AVCOL_RANGE_MPEG;
-    h->vctx->color_primaries = AVCOL_PRI_BT709;
-    h->vctx->color_trc = AVCOL_TRC_BT709;
-
-    uint32_t denom = h->fps_den > 0 ? h->fps_den : 1;
-    uint32_t gop = h->fps_num / denom;
-    if (gop < 1) gop = 1;
-    if (gop > 60) gop = 60;
-    h->vctx->gop_size = (int)gop;
-    h->vctx->max_b_frames = 0;
-
-    if (needs_global_header) {
-        h->vctx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
-    }
-
-    AVDictionary *vopts = NULL;
-    if (strcmp(h->encoder_name, "libx264") == 0) {
-        char crf_str[16];
-        snprintf(crf_str, sizeof(crf_str), "%u", (unsigned)crf);
-        av_dict_set(&vopts, "crf", crf_str, 0);
-        av_dict_set(&vopts, "preset", "fast", 0);
-        av_dict_set(&vopts, "profile", "high", 0);
-    } else {
-        uint64_t pps = (uint64_t)h->width * (uint64_t)h->height * (uint64_t)h->fps_num / (uint64_t)denom;
-        uint64_t bps = pps * 4;
-        if (bps < 1000000ULL) bps = 1000000ULL;
-        if (bps > 20000000ULL) bps = 20000000ULL;
-        h->vctx->bit_rate = (int64_t)bps;
-    }
-
-    ret = avcodec_open2(h->vctx, vcodec, &vopts);
-    av_dict_free(&vopts);
-    if (ret < 0) {
-        format_av_err(ret, avmsg, sizeof(avmsg));
-        snprintf(msg, sizeof(msg), "failed to open H.264 encoder `%s`: %s", h->encoder_name, avmsg);
-        set_err(err_buf, err_cap, msg);
-        return ENCODE_ERR_ENCODE_FAILED;
-    }
 
     ret = avcodec_parameters_from_context(ost->codecpar, h->vctx);
     if (ret < 0) {

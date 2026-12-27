@@ -2706,35 +2706,77 @@ int32_t frames_test_make_long_h264_mp4(
     AVPacket *pkt = NULL;
     int ret = -1;
 
-    const AVCodec *enc = avcodec_find_encoder_by_name("libx264");
-    if (!enc) enc = avcodec_find_encoder(AV_CODEC_ID_H264);
-    if (!enc) goto cleanup;
-
     if (avformat_alloc_output_context2(&octx, NULL, "mp4", dst_path) < 0 || !octx) goto cleanup;
+
+    const AVCodec *cands[6];
+    size_t cand_count = 0;
+    const AVCodec *probe_list[] = {
+        avcodec_find_encoder_by_name("libx264"),
+        avcodec_find_encoder_by_name("libopenh264"),
+#if defined(__APPLE__)
+        avcodec_find_encoder_by_name("h264_videotoolbox"),
+#elif defined(_WIN32)
+        avcodec_find_encoder_by_name("h264_mf"),
+#endif
+        avcodec_find_encoder(AV_CODEC_ID_H264),
+    };
+    for (size_t i = 0; i < sizeof(probe_list) / sizeof(probe_list[0]); i++) {
+        const AVCodec *cand = probe_list[i];
+        if (!cand) continue;
+        bool dup = false;
+        for (size_t j = 0; j < cand_count; j++) {
+            if (cands[j] == cand || strcmp(cands[j]->name, cand->name) == 0) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup && cand_count < sizeof(cands) / sizeof(cands[0])) {
+            cands[cand_count++] = cand;
+        }
+    }
+    if (cand_count == 0) goto cleanup;
+
+    const AVCodec *enc = NULL;
+    for (size_t i = 0; i < cand_count; i++) {
+        const AVCodec *cand = cands[i];
+        AVCodecContext *try_ctx = avcodec_alloc_context3(cand);
+        if (!try_ctx) goto cleanup;
+        try_ctx->width = (int)width;
+        try_ctx->height = (int)height;
+        try_ctx->pix_fmt = AV_PIX_FMT_YUV420P;
+        try_ctx->time_base = (AVRational){ (int)fps_den, (int)fps_num };
+        try_ctx->framerate = (AVRational){ (int)fps_num, (int)fps_den };
+        try_ctx->gop_size = (int)fps_num;
+        try_ctx->max_b_frames = 0;
+        try_ctx->colorspace = AVCOL_SPC_BT709;
+        try_ctx->color_range = AVCOL_RANGE_MPEG;
+        if (octx->oformat->flags & AVFMT_GLOBALHEADER) {
+            try_ctx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+        }
+
+        AVDictionary *opts = NULL;
+        if (strcmp(cand->name, "libx264") == 0) {
+            av_dict_set(&opts, "preset", "ultrafast", 0);
+            av_dict_set(&opts, "crf", "23", 0);
+        } else {
+            try_ctx->bit_rate = 2000000;
+            if (strcmp(cand->name, "libopenh264") == 0) {
+                av_dict_set(&opts, "allow_skip_frames", "0", 0);
+            }
+        }
+        int or = avcodec_open2(try_ctx, cand, &opts);
+        av_dict_free(&opts);
+        if (or >= 0) {
+            enc = cand;
+            ectx = try_ctx;
+            break;
+        }
+        avcodec_free_context(&try_ctx);
+    }
+    if (!enc || !ectx) goto cleanup;
+
     AVStream *st = avformat_new_stream(octx, enc);
     if (!st) goto cleanup;
-
-    ectx = avcodec_alloc_context3(enc);
-    if (!ectx) goto cleanup;
-    ectx->width = (int)width;
-    ectx->height = (int)height;
-    ectx->pix_fmt = AV_PIX_FMT_YUV420P;
-    ectx->time_base = (AVRational){ (int)fps_den, (int)fps_num };
-    ectx->framerate = (AVRational){ (int)fps_num, (int)fps_den };
-    ectx->gop_size = (int)fps_num;
-    ectx->max_b_frames = 0;
-    ectx->colorspace = AVCOL_SPC_BT709;
-    ectx->color_range = AVCOL_RANGE_MPEG;
-    if (octx->oformat->flags & AVFMT_GLOBALHEADER) {
-        ectx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
-    }
-
-    AVDictionary *opts = NULL;
-    av_dict_set(&opts, "preset", "ultrafast", 0);
-    av_dict_set(&opts, "crf", "23", 0);
-    int or = avcodec_open2(ectx, enc, &opts);
-    av_dict_free(&opts);
-    if (or < 0) goto cleanup;
 
     if (avcodec_parameters_from_context(st->codecpar, ectx) < 0) goto cleanup;
     st->time_base = ectx->time_base;

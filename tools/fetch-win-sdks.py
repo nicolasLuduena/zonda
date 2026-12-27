@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Provision pinned Windows x64 FFmpeg 9.1 (shared) and libcurl SDKs for Blood builds.
+"""Provision pinned Windows x64 FFmpeg 9.1 (LGPL shared) and libcurl SDKs for Blood builds.
 
 Downloads and verifies SHA-256 checksums into $ZONDA_BLOOD_CACHE/win-sdks/ (default
 ~/.cache/zonda/win-sdks), generates an MSVC import library `libcurl.lib` from
@@ -23,13 +23,13 @@ import zipfile
 from pathlib import Path
 
 FFMPEG_TAG = "autobuild-2026-11-30-12-45"
-FFMPEG_ZIP = "ffmpeg-n9.1-7-gb19b76de55-win64-gpl-shared-9.1.zip"
+FFMPEG_ZIP = "ffmpeg-n9.1-7-gb19b76de55-win64-lgpl-shared-9.1.zip"
 FFMPEG_URL = (
     f"https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/"
     f"{FFMPEG_TAG}/{FFMPEG_ZIP}"
 )
-FFMPEG_SHA256 = "65b78c3dd8e2885e1ac98f8ff39ae04fde4d88e9373fe30f24b87a4644ff3df4"
-FFMPEG_ROOT_NAME = "ffmpeg-n9.1-7-gb19b76de55-win64-gpl-shared-9.1"
+FFMPEG_SHA256 = "6a8af335105d39a89a4314b03d913e5e2d37a54301ba3c88e9d4a02b04fdced7"
+FFMPEG_ROOT_NAME = "ffmpeg-n9.1-7-gb19b76de55-win64-lgpl-shared-9.1"
 
 CURL_VERSION = "8.24.0_4"
 CURL_ZIP = f"curl-{CURL_VERSION}-win64-mingw.zip"
@@ -223,12 +223,19 @@ def main(argv: list[str]) -> int:
 
     ffmpeg_dir = ensure_sdk(
         sdk_root,
-        "ffmpeg-9.1-win64-gpl-shared",
+        "ffmpeg-9.1-win64-lgpl-shared",
         FFMPEG_URL,
         FFMPEG_SHA256,
         FFMPEG_ROOT_NAME,
         "lib/avformat.lib",
     )
+    ffmpeg_lic = ffmpeg_dir / "LICENSE.txt"
+    if not ffmpeg_lic.is_file():
+        die(f"missing FFmpeg LICENSE.txt in {ffmpeg_dir}")
+    if "GNU LESSER GENERAL PUBLIC LICENSE" not in ffmpeg_lic.read_text(
+        encoding="utf-8", errors="ignore"
+    ).upper():
+        die(f"FFmpeg LICENSE.txt in {ffmpeg_dir} does not appear to be LGPL (ADR-0006)")
     curl_dir = ensure_sdk(
         sdk_root,
         f"curl-{CURL_VERSION}-win64",
@@ -243,7 +250,6 @@ def main(argv: list[str]) -> int:
     lib_dirs = [ffmpeg_dir / "lib", curl_dir / "lib"]
     ffmpeg_bin = ffmpeg_dir / "bin"
     curl_bin = curl_dir / "bin"
-    ffmpeg_lic = ffmpeg_dir / "LICENSE.txt"
 
     env_updates = {
         "ZONDA_FFMPEG_DIR": str(ffmpeg_dir),

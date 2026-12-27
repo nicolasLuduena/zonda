@@ -5,7 +5,7 @@ Layout produced inside <stage-dir>:
   bin/zonda-ui.exe, bin/zondad.exe, bin/zonda.exe
   bin/avcodec-*.dll, avformat-*.dll, avutil-*.dll, swscale-*.dll, swresample-*.dll
   bin/libcurl*.dll
-  share/doc/zonda-ui/  (THIRD-PARTY-NOTICES.md, font licences, optional LICENSE-FFMPEG.txt)
+  share/doc/zonda-ui/  (LICENSE, THIRD-PARTY-NOTICES.md, font licences, optional LICENSE-FFMPEG.txt)
 """
 
 from __future__ import annotations
@@ -350,9 +350,16 @@ def main(argv: list[str]) -> int:
 
     dlls = find_dlls(search_dirs)
     for name, src in sorted(dlls.items()):
+        lower = name.lower()
+        if "x264" in lower or "x265" in lower:
+            die(f"refusing to stage GPL codec DLL {name} (ADR-0006)")
         shutil.copy2(src, bin_out / name)
 
-    # 3. Stage third-party notices and font/FFmpeg licences.
+    # 3. Stage Zonda MIT licence, third-party notices, and font/FFmpeg licences.
+    root_license = repo_root / "LICENSE"
+    if not root_license.is_file():
+        die(f"root LICENSE file not found: {root_license}")
+    shutil.copy2(root_license, doc_out / root_license.name)
     notices = repo_root / "THIRD-PARTY-NOTICES.md"
     if notices.is_file():
         shutil.copy2(notices, doc_out / notices.name)
@@ -363,6 +370,12 @@ def main(argv: list[str]) -> int:
     if args.ffmpeg_license is not None:
         if not args.ffmpeg_license.is_file():
             die(f"FFmpeg license file not found: {args.ffmpeg_license}")
+        lic_text = args.ffmpeg_license.read_text(encoding="utf-8", errors="ignore")
+        if "GNU LESSER GENERAL PUBLIC LICENSE" not in lic_text.upper():
+            die(
+                f"FFmpeg license file does not appear to be LGPL (ADR-0006): "
+                f"{args.ffmpeg_license}"
+            )
         shutil.copy2(args.ffmpeg_license, doc_out / "LICENSE-FFMPEG.txt")
 
     # 4. Authenticode-sign and verify staged executables before smoke-check and zipping.

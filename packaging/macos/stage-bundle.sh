@@ -7,7 +7,7 @@
 #   Contents/Info.plist
 #   Contents/MacOS/{zonda-ui,zondad,zonda}
 #   Contents/Frameworks/*.dylib     (full transitive non-system closure, @rpath / @loader_path)
-#   Contents/Resources/doc/         (notices, font licences, optional LICENSE-FFMPEG.txt)
+#   Contents/Resources/doc/         (LICENSE, notices, font licences, optional LICENSE-FFMPEG.txt)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -17,6 +17,7 @@ BIN_DIR="${REPO_ROOT}/out"
 STAGE_DIR="${REPO_ROOT}/out/bundle/macos/stage"
 VERSION=""
 EXPECTED_VERSION=""
+FFMPEG_LIB="${ZONDA_FFMPEG_LIB:-${ZONDA_FFMPEG_DIR:+${ZONDA_FFMPEG_DIR}/lib}}"
 FFMPEG_LICENSE=""
 ARCHIVE=""
 DMG=""
@@ -33,6 +34,7 @@ Usage: stage-bundle.sh [options]
   --stage-dir <dir>         Destination staging directory (recreated cleanly)
   --version <ver>           Bundle version for Info.plist (default: scripts/release-changeset.py version)
   --expected-version <ver>  Fail unless staged binaries report this version via --version
+  --ffmpeg-lib <dir>        Extra directory to search for FFmpeg dylibs (default: $ZONDA_FFMPEG_LIB or $ZONDA_FFMPEG_DIR/lib)
   --ffmpeg-license <file>   Optional FFmpeg license text to bundle as LICENSE-FFMPEG.txt
   --archive <file>          Also pack Zonda.app into this .tar.zst or .zip archive
   --dmg <file>              Also build a compressed .dmg containing Zonda.app
@@ -57,6 +59,7 @@ while [[ $# -gt 0 ]]; do
     --stage-dir) require_arg "$@"; STAGE_DIR="$2"; shift 2 ;;
     --version) require_arg "$@"; VERSION="$2"; shift 2 ;;
     --expected-version) require_arg "$@"; EXPECTED_VERSION="$2"; shift 2 ;;
+    --ffmpeg-lib) require_arg "$@"; FFMPEG_LIB="$2"; shift 2 ;;
     --ffmpeg-license) require_arg "$@"; FFMPEG_LICENSE="$2"; shift 2 ;;
     --archive) require_arg "$@"; ARCHIVE="$2"; shift 2 ;;
     --dmg) require_arg "$@"; DMG="$2"; shift 2 ;;
@@ -173,7 +176,7 @@ cat > "${APP_DIR}/Contents/Info.plist" <<EOF
 EOF
 
 # 3. Copy the full transitive closure of non-system dylibs and rewrite Mach-O install names.
-python3 - "${MACOS_DIR}" "${FW_DIR}" <<'PY'
+python3 - "${MACOS_DIR}" "${FW_DIR}" "${FFMPEG_LIB}" <<'PY'
 import os
 import shutil
 import subprocess
@@ -182,12 +185,16 @@ from pathlib import Path
 
 macos_dir = Path(sys.argv[1])
 fw_dir = Path(sys.argv[2])
+ffmpeg_lib = sys.argv[3] if len(sys.argv) > 3 else ""
 
 SYSTEM_PREFIXES = ("/System/Library/", "/usr/lib/")
-SEARCH_DIRS = [
+SEARCH_DIRS = []
+if ffmpeg_lib:
+    SEARCH_DIRS.append(Path(ffmpeg_lib))
+SEARCH_DIRS.extend([
     Path("/opt/homebrew/lib"),
     Path("/usr/local/lib"),
-]
+])
 
 
 def is_system_ref(ref: str) -> bool:
@@ -307,12 +314,24 @@ while idx < len(queue):
 if not any(name.startswith("libavcodec.") for name in bundled):
     raise RuntimeError("expected FFmpeg dylibs (libavcodec.*.dylib) in Contents/Frameworks")
 
+gpl_libs = [
+    name for name in sorted(bundled)
+    if name.startswith(("libx264.", "libx265."))
+]
+if gpl_libs:
+    raise RuntimeError(f"refusing to bundle GPL codec dylibs (ADR-0006): {', '.join(gpl_libs)}")
+
 # Rewrite install names & rpaths on every bundled dylib and executable.
+def is_build_rpath(rp: str) -> bool:
+    return rp.startswith(("/opt/homebrew", "/usr/local", "/Users/")) or (
+        bool(ffmpeg_lib) and rp.startswith(str(Path(ffmpeg_lib).parent))
+    )
+
 for name, src_path in sorted(bundled.items()):
     dylib = fw_dir / name
     subprocess.check_call(["install_name_tool", "-id", f"@rpath/{name}", str(dylib)])
     for rp in otool_rpaths(dylib):
-        if rp.startswith(("/opt/homebrew", "/usr/local")):
+        if is_build_rpath(rp):
             subprocess.check_call(["install_name_tool", "-delete_rpath", rp, str(dylib)])
     deps = otool_deps(dylib)
     for ref in deps[1:]:
@@ -329,7 +348,7 @@ for exe in sorted(macos_dir.iterdir()):
         continue
     existing_rpaths = otool_rpaths(exe)
     for rp in existing_rpaths:
-        if rp.startswith(("/opt/homebrew", "/usr/local")):
+        if is_build_rpath(rp):
             subprocess.check_call(["install_name_tool", "-delete_rpath", rp, str(exe)])
     if "@executable_path/../Frameworks" not in existing_rpaths:
         subprocess.check_call(
@@ -347,22 +366,40 @@ for exe in sorted(macos_dir.iterdir()):
 print(f"Bundled {len(bundled)} non-system dylibs into {fw_dir}")
 PY
 
-# 4. Verify zero Homebrew / /usr/local references remain anywhere in the app bundle.
+# 4. Verify zero non-relocated non-system references remain anywhere in the app bundle,
+# and verify LGPL-only FFmpeg when ffmpeg binary is present.
 for f in "${MACOS_DIR}"/* "${FW_DIR}"/*.dylib; do
-  bad="$(otool -L "${f}" | tail -n +2 | grep -E '(/opt/homebrew|/usr/local)' || true)"
+  # Skip header line; for dylibs also skip the self install ID line.
+  skip=2
+  [[ "${f}" == *.dylib ]] && skip=3
+  bad="$(otool -L "${f}" | tail -n +"${skip}" | awk '{print $1}' | grep -vE '^(/System/Library/|/usr/lib/|@executable_path/\.\./Frameworks/|@loader_path/|@rpath/)' || true)"
   if [[ -n "${bad}" ]]; then
     die "non-relocated dylib reference left in ${f}:\n${bad}"
   fi
 done
+if [[ -n "${ZONDA_FFMPEG_DIR:-}" && -x "${ZONDA_FFMPEG_DIR}/bin/ffmpeg" ]]; then
+  if "${ZONDA_FFMPEG_DIR}/bin/ffmpeg" -hide_banner -buildconf | grep -qE -- '--enable-gpl|--enable-nonfree'; then
+    die "refusing to stage bundle with GPL or nonfree FFmpeg (ADR-0006)"
+  fi
+fi
 
-# 5. Bundle notices and licences.
+# 5. Bundle notices and licences inside Zonda.app/Contents/Resources/doc/ and at archive root.
+[[ -f "${REPO_ROOT}/LICENSE" ]] || die "root LICENSE file not found: ${REPO_ROOT}/LICENSE"
+cp -f "${REPO_ROOT}/LICENSE" "${DOC_DIR}/LICENSE"
 cp -f "${REPO_ROOT}/THIRD-PARTY-NOTICES.md" "${DOC_DIR}/THIRD-PARTY-NOTICES.md"
+cp -f "${REPO_ROOT}/LICENSE" "${STAGE_DIR}/LICENSE"
+cp -f "${REPO_ROOT}/THIRD-PARTY-NOTICES.md" "${STAGE_DIR}/THIRD-PARTY-NOTICES.md"
+ARCHIVE_EXTRA=(LICENSE THIRD-PARTY-NOTICES.md)
 for lic in "${REPO_ROOT}"/apps/text/fonts/LICENSE-*.txt; do
   [[ -f "${lic}" ]] && cp -f "${lic}" "${DOC_DIR}/$(basename "${lic}")"
 done
 if [[ -n "${FFMPEG_LICENSE}" ]]; then
   [[ -f "${FFMPEG_LICENSE}" ]] || die "FFmpeg license file not found: ${FFMPEG_LICENSE}"
+  grep -qi 'GNU LESSER GENERAL PUBLIC LICENSE' "${FFMPEG_LICENSE}" \
+    || die "FFmpeg license file does not appear to be LGPL (ADR-0006): ${FFMPEG_LICENSE}"
   cp -f "${FFMPEG_LICENSE}" "${DOC_DIR}/LICENSE-FFMPEG.txt"
+  cp -f "${FFMPEG_LICENSE}" "${STAGE_DIR}/LICENSE-FFMPEG.txt"
+  ARCHIVE_EXTRA+=(LICENSE-FFMPEG.txt)
 fi
 
 # 6. Codesign Frameworks first, then executables, then the app bundle.
@@ -420,9 +457,9 @@ fi
 if [[ -n "${ARCHIVE}" ]]; then
   mkdir -p "$(dirname "${ARCHIVE}")"
   if [[ "${ARCHIVE}" == *.tar.zst ]]; then
-    COPYFILE_DISABLE=1 tar -cf - -C "${STAGE_DIR}" Zonda.app | zstd -q -19 -T0 -f -o "${ARCHIVE}"
+    COPYFILE_DISABLE=1 tar -cf - -C "${STAGE_DIR}" Zonda.app "${ARCHIVE_EXTRA[@]}" | zstd -q -19 -T0 -f -o "${ARCHIVE}"
   elif [[ "${ARCHIVE}" == *.zip ]]; then
-    ditto -c -k --sequesterRsrc --keepParent "${APP_DIR}" "${ARCHIVE}"
+    ditto -c -k --sequesterRsrc "${STAGE_DIR}" "${ARCHIVE}"
   else
     die "unsupported archive extension for ${ARCHIVE} (expected .tar.zst or .zip)"
   fi
