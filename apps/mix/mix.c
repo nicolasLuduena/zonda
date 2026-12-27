@@ -1,6 +1,6 @@
 // C23 FFmpeg audio probing and windowed 48 kHz interleaved stereo f32 decoding/resampling
 // for `mix`, ported from `crates/zonda-media/src/audio.rs`.
-#define _GNU_SOURCE
+#include "../platform_compat.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -12,7 +12,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
@@ -292,14 +291,14 @@ int32_t mix_probe_audio(
         return MIX_ERR_OPEN_FAILED;
     }
 
-    struct stat st;
-    if (stat(path, &st) != 0) {
+    zonda_file_id st;
+    if (zonda_stat_utf8(path, &st) != 0) {
         if (out_errno) *out_errno = errno;
         set_err((char *)err_buf, err_cap, strerror(errno));
         free(path);
         return MIX_ERR_IO;
     }
-    if (!S_ISREG(st.st_mode) || st.st_size == 0) {
+    if (!st.is_reg || st.size == 0) {
         set_err((char *)err_buf, err_cap, "expected a non-empty regular audio media file");
         free(path);
         return MIX_ERR_OPEN_FAILED;
@@ -1211,14 +1210,14 @@ int32_t mix_decode_window_48k_stereo(
         return MIX_ERR_OPEN_FAILED;
     }
 
-    struct stat st;
-    if (stat(path, &st) != 0) {
+    zonda_file_id st;
+    if (zonda_stat_utf8(path, &st) != 0) {
         if (out_errno) *out_errno = errno;
         set_err((char *)err_buf, err_cap, strerror(errno));
         free(path);
         return MIX_ERR_IO;
     }
-    if (!S_ISREG(st.st_mode) || st.st_size == 0) {
+    if (!st.is_reg || st.size == 0) {
         set_err((char *)err_buf, err_cap, "expected a non-empty regular audio media file");
         free(path);
         return MIX_ERR_OPEN_FAILED;
@@ -1471,14 +1470,14 @@ int32_t mix_stream_open(
         set_err((char *)err_buf, err_cap, "out of memory duplicating path");
         return MIX_ERR_OPEN_FAILED;
     }
-    struct stat st;
-    if (stat(path, &st) != 0) {
+    zonda_file_id st;
+    if (zonda_stat_utf8(path, &st) != 0) {
         if (out_errno) *out_errno = errno;
         set_err((char *)err_buf, err_cap, strerror(errno));
         free(path);
         return MIX_ERR_IO;
     }
-    if (!S_ISREG(st.st_mode) || st.st_size == 0) {
+    if (!st.is_reg || st.size == 0) {
         set_err((char *)err_buf, err_cap, "expected a non-empty regular audio media file");
         free(path);
         return MIX_ERR_OPEN_FAILED;

@@ -1,0 +1,301 @@
+/// The keyframes of a picked shape, as Edit offers them: a diamond for each thing that can change adds or removes its
+/// keyframe where the playhead is, and below are the values that it has there and how they go on.
+namespace zonda_ui.panels.inspector
+
+/// The curve of CSS `ease`, until another one is made.
+priv const FIRST_CURVE: zonda.doc.Interpolation = zonda.doc.Interpolation.CubicBezier { x1: 0.25, y1: 0.1, x2: 0.25, y2: 1.0 }
+priv const STEP_CURVE: f32 = 0.05
+priv const CURVE_DIALS: [Dial; 4] = [.CurveX1, .CurveY1, .CurveX2, .CurveY2]
+
+/// The shape that is picked, and the film that it is over.
+priv fn shape_of(on: Picked, project: zonda.doc.Project) -> Option<(str, zonda.doc.TimedShapeLayer)> {
+    let .Clip { composition_id, track_id, clip_id } = on else { return .None }
+    if track_id != zonda_ui.panels.timeline.SHAPE_TRACK_ID { return .None }
+    let .Some(shape) = zonda_ui.panels.timeline.find_shape(project, composition_id, clip_id) else { return .None }
+    .Some((composition_id.clone(), shape))
+}
+
+/// How visible a shape is now, and whether that can be changed: once it has keyframes, only where the shape is.
+fn opacity_now(shape: zonda.doc.TimedShapeLayer, playhead: zonda.time.Ticks) -> (f32, bool) {
+    if shape.keyframes.opacity.is_empty() { return (shape.opacity, true) }
+    let at = zonda_ui.panels.timeline.key_tick(shape, playhead)
+    let nearest = at ?? (if playhead < shape.timeline_in { zonda.time.ZERO } else { shape.duration })
+    (if shape.property_at(.Opacity, nearest) is .Some(.Number { value }) { value } else { shape.opacity }, at is .Some(_))
+}
+
+/// None when it changes nothing, or the playhead is not on the shape.
+priv fn change_keyframes(change: Change, composition_id: str, shape: zonda.doc.TimedShapeLayer, desk: zonda_ui.Desk) -> Option<zonda.proto.Transaction> {
+    let .Some(at) = zonda_ui.panels.timeline.key_tick(shape, desk.playhead) else { return .None }
+    let commands: Vec<zonda.proto.Command> = []
+    let label = "keyframe-tx-change"
+    match change {
+        .KeyOn { group, on: true } => {
+            label = "keyframe-tx-add"
+            for property in group.properties() {
+                if shape.keyframes.key_at(property, at) is .Some(_) { continue }
+                if shape.property_at(property, at) is .Some(value) { commands.push(zonda_ui.panels.timeline.set_key(composition_id, shape, property, at, value)) }
+            }
+        }
+        .KeyOn { group, .. } => {
+            label = "keyframe-tx-remove"
+            for property in group.properties() {
+                if shape.keyframes.key_at(property, at) is .Some(_) { commands.push(.RemoveTimedShapeKeyframe { composition_id: composition_id.clone(), shape_id: shape.id.clone(), property, at }) }
+            }
+        }
+        .KeyValue { property, value } => {
+            if shape.keyframes.key_at(property, at) is .Some(key) && key.value == value { return .None }
+            commands.push(zonda_ui.panels.timeline.set_key(composition_id, shape, property, at, value))
+        }
+        .Ease(way) => {
+            label = "keyframe-tx-ease"
+            for property in zonda.doc.SHAPE_PROPERTIES {
+                if shape.keyframes.key_at(property, at) is .Some(key) && key.interpolation != way {
+                    commands.push(.UpdateTimedShapeKeyframe { composition_id: composition_id.clone(), shape_id: shape.id.clone(), property, at, interpolation: .Some(way) })
+                }
+            }
+        }
+        _ => return .None
+    }
+    zonda_ui.panels.timeline.key_changes(desk.say(label), move commands)
+}
+
+/// How the keyframes at a tick go on. None: there is none. The flag says whether all of them do the same.
+priv fn way_at(shape: zonda.doc.TimedShapeLayer, at: zonda.time.Ticks) -> Option<(zonda.doc.Interpolation, bool)> {
+    let first: Option<zonda.doc.Interpolation> = .None
+    let same = true
+    for property in zonda.doc.SHAPE_PROPERTIES {
+        let .Some(key) = shape.keyframes.key_at(property, at) else { continue }
+        if first is .Some(way) { if way != key.interpolation { same = false } } else { first = .Some(key.interpolation) }
+    }
+    let .Some(way) = first else { return .None }
+    .Some((way, same))
+}
+
+/// A number of a keyframe that is pulled, as a change. None for one that a shape has no keyframes for.
+priv fn key_dial_change(dial: Dial, value: f32, shape: zonda.doc.TimedShapeLayer, desk: zonda_ui.Desk) -> Option<Change> {
+    let property: zonda.doc.ShapeProperty = match dial {
+        .X => .X
+        .Y => .Y
+        .ScaleX => .ScaleX
+        .ScaleY => .ScaleY
+        .Rotation => .Rotation
+        .StrokeWidth => .StrokeWidth
+        .Radius => .CornerRadius
+        .CurveX1 | .CurveY1 | .CurveX2 | .CurveY2 => {
+            let .Some(at) = zonda_ui.panels.timeline.key_tick(shape, desk.playhead) else { return .None }
+            let .Some((way, _)) = way_at(shape, at) else { return .None }
+            return curve_with(way, dial, value)
+        }
+        _ => return .None
+    }
+    .Some(.KeyValue { property, value: .Number { value } })
+}
+
+/// The curve with one of its numbers another. Only a curve has them.
+priv fn curve_with(way: zonda.doc.Interpolation, dial: Dial, value: f32) -> Option<Change> {
+    let .CubicBezier { x1, y1, x2, y2 } = way else { return .None }
+    // In 64 bits: a hundred times a large number that is still a valid one is no f32 any more.
+    let most = std.f32.MAX.to_f64()
+    let n = std.f64.clamp(std.f64.round(value.to_f64() * 100.0) / 100.0, -most, most).to_f32()
+    let time = std.f32.clamp(n, 0.0, 1.0)
+    .Some(.Ease(match dial {
+        .CurveX1 => .CubicBezier { x1: time, y1, x2, y2 }
+        .CurveY1 => .CubicBezier { x1, y1: n, x2, y2 }
+        .CurveX2 => .CubicBezier { x1, y1, x2: time, y2 }
+        _ => .CubicBezier { x1, y1, x2, y2: n }
+    }))
+}
+
+/// The part of the film up to the next keyframe, where another easing can be seen. None after the last one.
+priv fn eased_part(on: Picked, project: zonda.doc.Project, desk: zonda_ui.Desk) -> Option<zonda_ui.PlayedPart> {
+    let .Some((_, shape)) = shape_of(on, project) else { return .None }
+    let .Some(at) = zonda_ui.panels.timeline.key_tick(shape, desk.playhead) else { return .None }
+    let next: Option<i64> = .None
+    for property in zonda_ui.panels.timeline.properties_at(shape.keyframes, at) {
+        for key in shape.keyframes.keys(property) {
+            if key.at <= at { continue }
+            if next is .None || next is .Some(n) && key.at.value > n { next = .Some(key.at.value) }
+            break
+        }
+    }
+    let .Some(until) = next else { return .None }
+    let from = shape.timeline_in.value + at.value
+    let to = shape.timeline_in.value + std.num.min(until, shape.duration.value - 1)
+    if to <= from { return .None }
+    let ms = std.num.clamp((to - from) / (zonda.time.TICKS_PER_SECOND / 1000), 1, LONGEST_PLAY_MS)
+    .Some(zonda_ui.PlayedPart { from: zonda.time.Ticks.new(from), to: zonda.time.Ticks.new(to), still: zonda.time.Ticks.new(from + (to - from) / 2), lasts_ns: ms.to_u64() * 1_000_000 })
+}
+
+// ---- What is seen
+
+priv fn property_label(property: zonda.doc.ShapeProperty) -> str {
+    match property {
+        .X => "inspector-pos-x-label"
+        .Y => "inspector-pos-y-label"
+        .ScaleX => "keyframe-width"
+        .ScaleY => "keyframe-height"
+        .Rotation => "inspector-rotation-label"
+        .Opacity => "inspector-opacity-label"
+        .FillColor => "inspector-shape-fill-label"
+        .StrokeWidth => "inspector-shape-stroke-width-label"
+        .CornerRadius => "inspector-shape-corner-radius-label"
+    }
+}
+
+priv fn shown_number(property: zonda.doc.ShapeProperty, value: f32) -> str {
+    match property {
+        .ScaleX | .ScaleY | .Opacity => percent(value)
+        .Rotation => "${format_rounded_i64(value)}°"
+        .StrokeWidth => if value <= 0.0 { "0 px" } else { format_stroke_width_px(value) }
+        _ => "${format_rounded_i64(value)} px"
+    }
+}
+
+priv fn way_label(way: zonda.doc.Interpolation) -> str {
+    match way {
+        .Linear => "keyframe-ease-linear"
+        .Hold => "keyframe-ease-hold"
+        .EaseIn => "keyframe-ease-in"
+        .EaseOut => "keyframe-ease-out"
+        .EaseInOut => "keyframe-ease-in-out"
+        .CubicBezier { .. } => "keyframe-ease-bezier"
+    }
+}
+
+/// What the canvas says of a change to keyframes that it shows.
+priv fn keyframe_words(change: Change, desk: zonda_ui.Desk) -> str {
+    match change {
+        .KeyOn { group, on } => desk.say_about(if on { "keyframe-add-one" } else { "keyframe-remove-one" }, "name", desk.say(group.label_key()))
+        .KeyValue { property, value } => "${desk.say(property_label(property))} ${match value { .Number { value: n } => shown_number(property, n), .Color { color } => format_hex_rgba(color) }}"
+        .Ease(way) => desk.say(way_label(way))
+        _ => desk.say("keyframe-heading")
+    }
+}
+
+/// `position`, for the names of its controls.
+priv fn group_slug(group: zonda_ui.panels.timeline.KeyGroup) -> str {
+    match group { .Position => "position", .Size => "size", .Rotation => "rotation", .Opacity => "opacity", .Fill => "fill", .StrokeWidth => "stroke-width", .CornerRadius => "corner-radius" }
+}
+
+/// Whether they show: once they were opened or closed for this shape, or else when it has some.
+priv fn State.shows_keyframes(s: State, on: Picked, shape: zonda.doc.TimedShapeLayer) -> bool { if s.keyframes is .Some((of, open)) && of == on { open } else { !shape.keyframes.is_empty() } }
+
+/// The line that opens them, and what is in them. Nothing for what is no shape.
+fn keyframes(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, project: zonda.doc.Project, on: Picked, editable: bool, room: f32) {
+    let .Some((_, shape)) = shape_of(on, project) else { return }
+    let open = s.shows_keyframes(on, shape)
+    fold(mut v, "edit-keyframes", desk.say("keyframe-heading"), open, .Keyframes { on: on.clone(), open: !open }, desk)
+    if !open { return }
+    let .Some(at) = zonda_ui.panels.timeline.key_tick(shape, desk.playhead) else {
+        hint(mut v, "edit-keyframes-hint", desk.say("keyframe-outside"), desk.theme)
+        return
+    }
+    if shape.keyframes.is_empty() { hint(mut v, "edit-keyframes-hint", desk.say("keyframe-hint"), desk.theme) }
+    v.col("edit-keyframes-groups", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_XS }) { mut v =>
+        for group in zonda_ui.panels.timeline.KEY_GROUPS {
+            if shape.property_at(group.properties()[0], at) is .Some(_) { key_group(mut v, s, desk, shape, group, at, on, editable, room) }
+        }
+    }
+    if way_at(shape, at) is .Some((way, same)) { easing(mut v, s, desk, way, same, on, editable, room) }
+}
+
+priv fn key_group(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, shape: zonda.doc.TimedShapeLayer, group: zonda_ui.panels.timeline.KeyGroup, at: zonda.time.Ticks, on: Picked, editable: bool, room: f32) {
+    let t = desk.theme
+    let key = "edit-keyframe-${group_slug(group)}"
+    let name = desk.say(group.label_key())
+    let here = group.properties().any(|p| shape.keyframes.key_at(p, at) is .Some(_))
+    let moves = group.properties().any(|p| !shape.keyframes.keys(p).is_empty())
+    let change = Change.KeyOn { group, on: !here }
+    v.row("$key-row", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: kit.SPACE_SM, style: v.style(ui.Style { pad: ui.Insets { left: zonda_ui.WORDS_IN } }) }) { mut v =>
+        probe.name(mut v, "$key-row")
+        zonda_ui.line(mut v, "label", name, if moves { kit.font_ui_medium() } else { kit.font_ui() }, if moves { t.text_primary } else { t.text_secondary }, std.num.max(room - zonda_ui.WORDS_IN - kit.SPACE_SM - kit.CONTROL_MD, 40.0))
+        let words = keyframe_words(change, desk)
+        kit.icon_button(mut v, key, if here { .Key } else { .KeyOff }, words, kit.IconButtonSpec { kind: .Quiet, is_on: .Some(here), disabled: !editable, tooltip: words.clone() }, t, Msg.Keep { on: on.clone(), change: change.clone() })
+        if editable { zonda_ui.while_pointed(mut v, desk, Msg.Point { on: on.clone(), change: change.clone() }, .Leave) }
+    }
+    for property in group.properties() {
+        let .Some(now) = shape.keyframes.key_at(property, at) else { continue }
+        // The opacity right above all of this is already the one at the playhead.
+        if property == .Opacity { continue }
+        match now.value {
+            .Color { color } => key_colors(mut v, desk, color, on, editable, room)
+            .Number { value } => key_number(mut v, s, desk, shape, property, value, on, editable, room)
+        }
+    }
+}
+
+priv fn key_colors(mut v: ui.View<Msg>, desk: zonda_ui.Desk, now: zonda.doc.ColorRgba, on: Picked, editable: bool, room: f32) {
+    let list: Vec<zonda_ui.Swatch> = []
+    let changes: Vec<Change> = []
+    for one in desk.facts.colors {
+        list.push(zonda_ui.Swatch { key: "edit-key-fill-brand-${zonda_ui.panels.brand.key_of(one.id)}", label: variable_name(one.id, desk), color: one.color, chosen: format_hex_rgba(one.color) == format_hex_rgba(now) })
+        changes.push(.KeyValue { property: .FillColor, value: .Color { color: one.color } })
+    }
+    for (name, color) in shape_swatch_palette() {
+        list.push(zonda_ui.Swatch { key: "edit-key-fill-$name", label: format_hex_rgba(color), color, chosen: format_hex_rgba(color) == format_hex_rgba(now) })
+        changes.push(.KeyValue { property: .FillColor, value: .Color { color } })
+    }
+    zonda_ui.swatches(mut v, "edit-key-fill-swatches", list.view_of(), room, editable, desk, |i, hand| hand_on(changes.view_of(), on, i, hand))
+}
+
+priv fn key_number(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, shape: zonda.doc.TimedShapeLayer, property: zonda.doc.ShapeProperty, kept: f32, on: Picked, editable: bool, room: f32) {
+    let page = if desk.mirror is .Some(m) && on is .Clip { composition_id, .. } && m.project.compositions.get_view(composition_id) is .Some(comp) && comp.body is .Timed { timeline } { (timeline.width.to_f32(), timeline.height.to_f32()) } else { (0.0f32, 0.0f32) }
+    // The slider's ends, the least and the most that there is, one press, and one step of the slider.
+    let (dial, low, high, least, most, by, step): (Dial, f32, f32, f32, f32, f32, f32) = match property {
+        .X => (.X, 0.0, page.0, -std.f32.MAX, std.f32.MAX, STEP_POS_PX, 1.0)
+        .Y => (.Y, 0.0, page.1, -std.f32.MAX, std.f32.MAX, STEP_POS_PX, 1.0)
+        .ScaleX => (.ScaleX, 0.0, 3.0, -std.f32.MAX, std.f32.MAX, STEP_SCALE_DELTA, 0.01)
+        .ScaleY => (.ScaleY, 0.0, 3.0, -std.f32.MAX, std.f32.MAX, STEP_SCALE_DELTA, 0.01)
+        .Rotation => (.Rotation, -360.0, 360.0, -std.f32.MAX, std.f32.MAX, STEP_ROT_DEG, 1.0)
+        .StrokeWidth => (.StrokeWidth, 0.0, 40.0, 0.0, zonda.doc.MAX_SHAPE_STROKE_WIDTH, STEP_STROKE_WIDTH_PX, 0.5)
+        .CornerRadius => {
+            let round = if shape.shape.geometry is .Rect { width, height, .. } { 0.5f32 * std.num.min(width, height) } else { 0.0f32 }
+            (.Radius, 0.0, round, 0.0, round, STEP_CORNER_RADIUS_PX, 1.0)
+        }
+        .FillColor | .Opacity => return
+    }
+    let now = s.shown_value(dial, on, kept)
+    let (less, more) = (std.f32.clamp(kept - by, least, most), std.f32.clamp(kept + by, least, most))
+    number_row(mut v, NumberSpec {
+        key: "edit-key-${property.as_str().replace("_", "-")}", label: desk.say(property_label(property)), shown: shown_number(property, now), dial, value: now
+        low: std.num.min(low, kept), high: std.num.max(high, kept), step, less: .KeyValue { property, value: .Number { value: less } }, more: .KeyValue { property, value: .Number { value: more } }
+    }, on, editable, room, desk)
+}
+
+/// How the values go on from here, for all keyframes at the playhead together.
+priv fn easing(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, way: zonda.doc.Interpolation, same: bool, on: Picked, editable: bool, room: f32) {
+    let items: Vec<zonda_ui.Item> = []
+    let changes: Vec<Change> = []
+    let curve = if way is .CubicBezier { .. } { way } else { FIRST_CURVE }
+    for (slug, one) in [("linear", zonda.doc.Interpolation.Linear), ("hold", .Hold), ("in", .EaseIn), ("out", .EaseOut), ("in-out", .EaseInOut), ("bezier", curve)] {
+        items.push(zonda_ui.Item { key: "edit-ease-$slug", label: desk.say(way_label(one)), chosen: same && way == one })
+        changes.push(.Ease(one))
+    }
+    v.col("edit-ease-group", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_XS }) { mut v =>
+        kit.section_heading(mut v, "edit-ease-heading", desk.say("keyframe-ease"), "", desk.theme) { mut _v => }
+        zonda_ui.segments(mut v, "edit-ease", items.view_of(), 2, room, editable, desk, |i, hand| hand_on(changes.view_of(), on, i, hand))
+        let .CubicBezier { x1, y1, x2, y2 } = way else { return }
+        if !same { return }
+        let numbers: [f32; 4] = [x1, y1, x2, y2]
+        for i in 0u64..4 {
+            let (dial, kept) = (CURVE_DIALS[i], numbers[i])
+            let is_time = i % 2 == 0
+            let slug = if i == 0 { "x1" } else if i == 1 { "y1" } else if i == 2 { "x2" } else { "y2" }
+            let now = s.shown_value(dial, on, kept)
+            number_row(mut v, NumberSpec {
+                key: "edit-ease-$slug", label: desk.say("keyframe-bezier-$slug"), shown: format_hundredths(now), dial, value: now
+                low: if is_time { 0.0 } else { std.num.min(-1.0f32, kept) }, high: if is_time { 1.0 } else { std.num.max(2.0f32, kept) }, step: 0.01
+                less: curve_with(way, dial, kept - STEP_CURVE) ?? .Ease(way), more: curve_with(way, dial, kept + STEP_CURVE) ?? .Ease(way)
+            }, on, editable, room, desk)
+        }
+    }
+}
+
+/// `-0.25`.
+priv fn format_hundredths(value: f32) -> str {
+    if !std.f32.is_finite(value) { return "0.00" }
+    let n = std.f64.round(value.to_f64() * 100.0).to_i64()
+    let size = n.unsigned_abs()
+    let rest = size % 100
+    "${if n < 0 { "-" } else { "" }}${size / 100}.${if rest < 10 { "0$rest" } else { "$rest" }}"
+}

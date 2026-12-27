@@ -27,7 +27,7 @@ priv fn write_bytes(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys
 }
 
 priv fn chat_file(store: ChatStore, id: str) -> str {
-    std.path.join(store.chats_dir(), "${id}.json")
+    join_host_path(store.chats_dir(), "${id}.json")
 }
 
 priv fn assert_unchanged(path: str, expected: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -75,13 +75,12 @@ priv fn unreadable_files() -> Vec<(str, Vec<u8>)> fails { zonda.acp.AcpError } {
 // --- chat_unreadable_reason.rs ---
 
 test "the reason a chat is unreadable is short" {
-    provide { std.sys.SystemFs } {
-        let dir = std.r#test.TempDir.new_in("/tmp", "zchats")?
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("zchats")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let store = ChatStore.new(dir.path())?
 
-        let path = store.thread_path("bad")?
-        let folder: str = std.path.parent(path)?
+        let folder: str = store.chats_dir()
         std.sys.Fs.make_dir_all(folder)?
         let version: str = std.text.repeat("\u{200B}", 1_000_000u64)
         let bytes: str = "{\"schema_version\":\"$version\"}"
@@ -96,19 +95,18 @@ test "the reason a chat is unreadable is short" {
 }
 
 test "a flood of unreadable chats is counted but not listed whole" {
-    provide { std.sys.SystemFs } {
-        let dir = std.r#test.TempDir.new_in("/tmp", "zchats")?
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("zchats")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let store = ChatStore.new(dir.path())?
 
-        let path = store.thread_path("bad")?
-        let folder: str = std.path.parent(path)?
+        let folder: str = store.chats_dir()
         std.sys.Fs.make_dir_all(folder)?
         let names: Vec<str> = []
         for n in 0u64..250u64 {
             let name: str = "bad-${if n < 10 { "00" } else if n < 100 { "0" } else { "" }}$n"
             names.push(name.clone())
-            write_bytes(std.path.join(folder, "${name}.json"), "{")?
+            write_bytes(chat_file(store, name), "{")?
         }
 
         let scan = store.scan_threads()?
@@ -128,8 +126,8 @@ test "a flood of unreadable chats is counted but not listed whole" {
 // --- acceptance_chat_corrupt_files.rs ---
 
 test "each kind of unreadable file leaves the other chats listed" {
-    provide { std.sys.SystemFs } {
-        let dir = std.r#test.TempDir.new_in("/tmp", "zchats")?
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("zchats")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root: str = dir.path()
         let bad = unreadable_files()?
@@ -163,8 +161,8 @@ test "each kind of unreadable file leaves the other chats listed" {
 }
 
 test "unreadable files stay untouched while the other chats are used" {
-    provide { std.sys.SystemFs } {
-        let dir = std.r#test.TempDir.new_in("/tmp", "zchats")?
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("zchats")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let project = make_project(dir.path(), "project")?
         let store = ChatStore.new(project)?
@@ -195,8 +193,8 @@ test "unreadable files stay untouched while the other chats are used" {
 }
 
 test "a project with only unreadable chats lists none of them" {
-    provide { std.sys.SystemFs } {
-        let dir = std.r#test.TempDir.new_in("/tmp", "zchats")?
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("zchats")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let project = make_project(dir.path(), "project")?
         let store = ChatStore.new(project)?
@@ -211,8 +209,8 @@ test "a project with only unreadable chats lists none of them" {
 }
 
 test "a folder or an escaping symlink named like a chat is skipped" {
-    provide { std.sys.SystemFs } {
-        let dir = std.r#test.TempDir.new_in("/tmp", "zchats")?
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("zchats")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root: str = dir.path()
         let project = make_project(root, "project")?
@@ -226,7 +224,10 @@ test "a folder or an escaping symlink named like a chat is skipped" {
         let escaped_thread = mock_thread("escaped", "/projects/mixed", .None, "2026-12-22T12:00:00Z")?
         let secret: Vec<u8> = bytes_of(std.json.encode_pretty<ChatThread>(escaped_thread))
         write_bytes(outside, secret.view_of())?
-        std.sys.Fs.symlink(outside, chat_file(store, "escaped"))?
+        let _ = match try std.sys.Fs.symlink(outside, chat_file(store, "escaped")) {
+            .Ok(_) => true,
+            .Err(e) => if std.os.target() is .Windows { false } else { fail e },
+        }
 
         assert listed_ids(store)? == ["good"]
         assert_unchanged(outside, secret)?
@@ -236,8 +237,8 @@ test "a folder or an escaping symlink named like a chat is skipped" {
 // --- acceptance_chat_unreadable_report.rs ---
 
 test "scan_reports_each_unreadable_chat_next_to_the_readable_ones" {
-    provide { std.sys.SystemFs } {
-        let dir = std.r#test.TempDir.new_in("/tmp", "zchats")?
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("zchats")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let store = ChatStore.new(dir.path())?
 
