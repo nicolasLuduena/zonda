@@ -624,7 +624,7 @@ test "timed_composition_and_transcripts_roundtrip_through_snapshot_and_restore_p
         // Prepare restore plan when current state dropped tr-1 and added tr-extra.
         let cur_trs: Map<str, str> = Map.new()
         cur_trs.insert("tr-extra", orphan_tr.replace("tr-orphan", "tr-extra"))
-        let plan = prepare_restore_snapshot(dir, snap.snapshot_id, empty_docs, cur_trs, limits)?
+        let plan = prepare_restore_snapshot(dir, snap.snapshot_id, cur_trs, limits)?
         assert plan.tx_label == "Restore snapshot snap-000001 (Timed + Transcript)"
         assert plan.restored_updated_at == "2026-12-15T14:00:00Z"
         assert plan.transcript_updates.len() == 2
@@ -684,19 +684,60 @@ test "time_travel_snapshots_capture_and_restore_copy_docs_within_64kb_budget" {
             assert n.to_u64() <= max_compressed
         }
 
-        // Mutate state (edit brief + add extra Spanish doc) and prepare restore plan.
-        let mutated_docs: Map<str, str> = Map.new()
-        mutated_docs.insert("docs/campaign-brief.md", "# Overwritten Draft\n")
-        mutated_docs.insert("docs/es/extra.md", "# Extra Post-Checkpoint Note\n¡Nuevo!\n")
-
-        let plan = prepare_restore_snapshot(dir, snap.snapshot_id, mutated_docs, empty_tr, limits)?
+        // Prepare restore plan and verify captured Copy Docs restore verbatim.
+        let plan = prepare_restore_snapshot(dir, snap.snapshot_id, empty_tr, limits)?
         assert plan.loaded.project_json == proj_cp_canon
         let .Some(restored_md) = plan.loaded.copy_docs.get_view("docs/campaign-brief.md") else { assert false; return }
         assert restored_md == ten_kb_md
         assert !plan.loaded.copy_docs.contains("docs/es/extra.md")
-        assert plan.copy_doc_diff.previous_copy_docs.len() == 2
-        assert plan.copy_doc_diff.next_copy_docs.len() == 1
-        assert plan.copy_doc_diff.next_copy_docs.get_view("docs/campaign-brief.md") == .Some(ten_kb_md)
+    }
+}
+
+test "pre_upgrade_v1_history_db_upgrades_cleanly_on_create_snapshot_with_copy_docs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-snap-upgrade-")?
+        defer close_tmp(move tmp)
+        let dir = make_test_project_dir(tmp, "v1-upgrade")?
+        let db_path = "${dir}/.zonda/history.db"
+        let empty_tr: Map<str, str> = Map.new()
+        let limits = ParseLimits.default()
+
+        // Seed a pre-upgrade v1 history.db containing ONLY history_meta + snapshots.
+        {
+            let db = bsqlite.Database.open_writer(db_path, "")?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec(
+                "CREATE TABLE history_meta (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL) STRICT;
+                 CREATE TABLE snapshots (
+                     seq INTEGER PRIMARY KEY NOT NULL,
+                     snapshot_id TEXT NOT NULL UNIQUE,
+                     label TEXT NOT NULL,
+                     kind TEXT NOT NULL CHECK (kind IN ('named', 'auto')),
+                     created_at TEXT NOT NULL,
+                     revision INTEGER NOT NULL CHECK (revision >= 0),
+                     compression TEXT NOT NULL CHECK (compression = 'gzip'),
+                     uncompressed_bytes INTEGER NOT NULL CHECK (uncompressed_bytes > 0),
+                     compressed_bytes INTEGER NOT NULL CHECK (compressed_bytes > 0),
+                     payload_sha256 TEXT NOT NULL,
+                     payload_compressed BLOB NOT NULL
+                 ) STRICT;
+                 INSERT INTO history_meta (key, value) VALUES ('schema_version', '1');
+                 INSERT INTO history_meta (key, value) VALUES ('last_snapshot_seq', '0');",
+            )?
+        }
+
+        let proj = make_project_with_copy_doc_json(
+            "Upgrade Studio",
+            "2026-12-15T16:30:00Z",
+            "Poster",
+            1,
+            "docs/brief.md",
+        )
+        let docs: Map<str, str> = Map.new()
+        docs.insert("docs/brief.md", "# Upgraded\n")
+        let snap = create_snapshot(dir, proj, docs, empty_tr, 1, "After upgrade", .Named, "2026-12-15T16:31:00Z", limits)?
+        let loaded = load_snapshot(dir, snap.snapshot_id, limits)?
+        assert loaded.copy_docs.get_view("docs/brief.md") == .Some("# Upgraded\n")
     }
 }
 
@@ -713,11 +754,27 @@ test "tampered_legacy_snapshot_bundle_with_traversal_copy_doc_rejected" {
         let proj = make_basic_project_json("Bundle Studio", "2026-12-15T17:02:00Z", "Poster", 1)
         let snap = create_snapshot(dir, proj, empty_docs, empty_tr, 0, "Baseline", .Named, "2026-12-15T17:02:00Z", limits)?
 
-        // Legacy SnapshotBundle envelopes are no longer accepted; unknown fields fail strictly.
+        // Plant a legacy SnapshotBundle with a traversal copy doc path.
         let evil_bundle = "{\"bundle_version\":1,\"project\":${proj},\"copy_docs\":{\"../outside-secret.md\":\"TAMPERED\"}}"
         let evil_bytes: [u8] = evil_bundle
         plant_raw_snapshot_payload(db_path, snap.snapshot_id, evil_bytes)?
-        assert (try load_snapshot(dir, snap.snapshot_id, limits)) is .Err(.Doc(.MalformedJson { .. }))
+        let err = try load_snapshot(dir, snap.snapshot_id, limits)
+        assert err is .Err(.Doc(.PathTraversal { .. }))
+
+        // Unsupported legacy bundle_version fails with CorruptSnapshot.
+        let bad_ver = "{\"bundle_version\":9,\"project\":${proj}}"
+        let bad_ver_bytes: [u8] = bad_ver
+        plant_raw_snapshot_payload(db_path, snap.snapshot_id, bad_ver_bytes)?
+        assert (try load_snapshot(dir, snap.snapshot_id, limits)) is .Err(.CorruptSnapshot { .. })
+
+        // Valid legacy SnapshotBundle loads cleanly.
+        let good_bundle = "{\"bundle_version\":1,\"project\":${proj},\"copy_docs\":{\"docs/legacy.md\":\"# Legacy\\n\"}}"
+        let good_bytes: [u8] = good_bundle
+        plant_raw_snapshot_payload(db_path, snap.snapshot_id, good_bytes)?
+        let loaded = load_snapshot(dir, snap.snapshot_id, limits)?
+        assert loaded.copy_docs.len() == 1
+        let .Some(legacy_text) = loaded.copy_docs.get_view("docs/legacy.md") else { assert false; return }
+        assert legacy_text == "# Legacy\n"
     }
 }
 
@@ -841,7 +898,7 @@ test "h2_six_adversarial_payloads_rejected_on_both_write_and_restore" {
             let bad_bytes: [u8] = bad
             plant_raw_snapshot_payload(db_path, snap.snapshot_id, bad_bytes)?
             assert (try load_snapshot(dir, snap.snapshot_id, limits)).is_err()
-            assert (try prepare_restore_snapshot(dir, snap.snapshot_id, empty_docs, empty_tr, limits)).is_err()
+            assert (try prepare_restore_snapshot(dir, snap.snapshot_id, empty_tr, limits)).is_err()
 
             // Rejected on load/restore (legacy SnapshotBundle path).
             let bundle = "{\"bundle_version\":1,\"project\":${bad}}"
