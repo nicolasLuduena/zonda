@@ -93,6 +93,16 @@ for name in "${!PATHS[@]}"; do
 done
 [[ -n "$(find "${STAGE_DIR}/lib" -name 'libavcodec.so.*')" ]] || die "the programs do not link FFmpeg's shared libraries"
 
+# Verify LGPL-only FFmpeg (ADR-0006): reject GPL/nonfree builds and GPL codec libs.
+if command -v ffmpeg >/dev/null 2>&1; then
+  if ffmpeg -hide_banner -buildconf | grep -qE -- '--enable-gpl|--enable-nonfree'; then
+    die "refusing to stage bundle with GPL or nonfree FFmpeg (ADR-0006)"
+  fi
+fi
+if [[ -n "$(find "${STAGE_DIR}/lib" -name 'libx264.so.*' -o -name 'libx265.so.*')" ]]; then
+  die "refusing to stage GPL codec libraries (libx264/libx265) in bundle (ADR-0006)"
+fi
+
 # Only now, because the build's own paths may be how the libraries above were found: the programs find
 # libraries in ../lib before the system's. It is DT_RPATH and not DT_RUNPATH, because only that holds for what
 # the libraries need too, unless they have a path of their own, which would be one of the build machine.
@@ -106,8 +116,11 @@ for sz in 16 22 24 32 48 64 128 256 512; do
   icon="icons/hicolor/${sz}x${sz}/apps/zonda-ui.png"
   install -D -m 0644 "${REPO_ROOT}/packaging/${icon}" "${STAGE_DIR}/share/${icon}"
 done
-install -m 0644 "${REPO_ROOT}/THIRD-PARTY-NOTICES.md" "${REPO_ROOT}"/apps/text/fonts/LICENSE-*.txt "${STAGE_DIR}/share/doc/zonda-ui/"
+install -m 0644 "${REPO_ROOT}/LICENSE" "${REPO_ROOT}/THIRD-PARTY-NOTICES.md" "${REPO_ROOT}"/apps/text/fonts/LICENSE-*.txt "${STAGE_DIR}/share/doc/zonda-ui/"
 if [[ -n "${FFMPEG_LICENSE}" ]]; then
+  [[ -f "${FFMPEG_LICENSE}" ]] || die "FFmpeg license file not found: ${FFMPEG_LICENSE}"
+  grep -qi 'GNU LESSER GENERAL PUBLIC LICENSE' "${FFMPEG_LICENSE}" \
+    || die "FFmpeg license file does not appear to be LGPL: ${FFMPEG_LICENSE}"
   install -m 0644 "${FFMPEG_LICENSE}" "${STAGE_DIR}/share/doc/zonda-ui/LICENSE-FFMPEG.txt"
 fi
 

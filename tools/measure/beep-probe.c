@@ -12,6 +12,7 @@
 #include <spa/param/audio/format-utils.h>
 static struct pw_main_loop *loop;
 static struct pw_stream *st;
+static long quiet_thresh = 4800; // samples of silence before reporting "quiet" (default 100 ms at 48 kHz)
 static long quiet = 1 << 20; // samples since the last one that was loud
 static long long ended, expect; // when that one was over, and when the next buffer is due (0: not known)
 static void on_process(void *arg) {
@@ -31,8 +32,8 @@ static void on_process(void *arg) {
         expect = first + n * 1000000000LL / 48000;
         for (unsigned i = 0; s && i < n; i++) {
             long long at = first + i * 1000000000LL / 48000;
-            if (fabsf(s[i]) > 0.02f) { if (quiet > 4800) printf("beep %lld\n", at); quiet = 0; ended = at + 1000000000LL / 48000; }
-            else if (++quiet == 4800) printf("quiet %lld\n", ended);
+            if (fabsf(s[i]) > 0.02f) { if (quiet > quiet_thresh) printf("beep %lld\n", at); quiet = 0; ended = at + 1000000000LL / 48000; }
+            else if (++quiet == quiet_thresh) printf("quiet %lld\n", ended);
         }
         fflush(stdout);
     } else expect = 0;
@@ -46,6 +47,10 @@ static void on_state_changed(void *arg, enum pw_stream_state old, enum pw_stream
 static const struct pw_stream_events ev = { PW_VERSION_STREAM_EVENTS, .state_changed = on_state_changed, .process = on_process };
 static void quit(void *d, int s) { (void)d; (void)s; pw_main_loop_quit(loop); }
 int main(int argc, char **argv) {
+    if (argc > 1) {
+        long v = strtol(argv[1], NULL, 10);
+        if (v >= 48 && v <= 480000) quiet_thresh = v;
+    }
     pw_init(&argc, &argv);
     loop = pw_main_loop_new(NULL);
     if (!loop) return 1;

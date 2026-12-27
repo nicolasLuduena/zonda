@@ -1,6 +1,6 @@
-/// The whole app without a screen on a real daemon: `acceptance_headless_shell.rs` and the end of
-/// `acceptance_workspace_layout.rs`. (The rest of the latter is in `pkg/layout`.) The pictures that
-/// Rust compares with golden files are left out: `compare-ui` compares with Rust itself.
+/// The whole app without a screen on a real daemon: headless shell and workspace layout checks
+/// driven through `probe` (the pure layout unit tests live in `pkg/layout`). Pixel and live-window
+/// checks run under `tools/desk` or `zonda_ui --snap`/`--tree`.
 ///
 /// Needs `zondad`, from `ZONDA_DAEMON_BIN` or the usual target folders. Without it each test says so
 /// and passes.
@@ -207,7 +207,7 @@ test "workspace: order of the panes, splitters and their limits, and what they l
         assert lab.run("es", "", ["--at", "0.28"], LaunchConfig { locale: .Some("es"), ..launch.clone() })? == 0
         let es = lab.tree("es")?
         assert es.warnings == []
-        for key in ["btn-toggle-left", "active-revision-badge", "projects-switcher-trigger"] { assert help_of(es, key) != "" && help_of(es, key) != help_of(first, key) }
+        for key in ["btn-toggle-left", "btn-toggle-right", "active-revision-badge", "projects-switcher-trigger"] { assert help_of(es, key) != "" && help_of(es, key) != help_of(first, key) }
     }
 }
 
@@ -723,5 +723,417 @@ test "a daemon that is stopped while it is busy is gone for the others at once, 
         while (std.sys.Fs.read_text(command) ?? "") != "" && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(20)) }
         assert (std.sys.Fs.read_text(command) ?? "") == ""
         assert std.sys.Fs.read_text(file)? == next
+    }
+}
+
+/// Configuration for [[slow_daemon]]: delays or holds daemon responses deterministically.
+priv struct SlowDaemonConfig {
+    project_dir: str
+    before_json: str
+    after_json: str
+    undo_delay_ms: i64 = 0
+    hold_undo: bool = false
+    hold_health: bool = false
+}
+
+/// An HTTP stub daemon that serves a project, delays or holds Undo / Health, and closes any held
+/// sockets when asked for `GET /stop`.
+priv fn slow_daemon(listener: std.os.Fd, cfg: SlowDaemonConfig) needs { std.sys.Net, std.sys.Clock } {
+    let held = Vec.new_linear<std.os.Fd>()
+    defer { for one in move held { let _ = try std.sys.Net.close(move one) } }
+    let undone = false
+    loop {
+        let conn = std.sys.Net.accept(listener) ?? return
+        let rx = std.bytes.Bytes.new()
+        loop {
+            let n = std.sys.Net.recv_upto(conn, mut rx, 65_536) ?? 0
+            let got = rx.to_str() ?? ""
+            if n == 0 || (got.contains("\r\n\r\n") && (!got.starts_with("POST") || got.ends_with("}"))) { break }
+        }
+        let asked = rx.to_str() ?? ""
+        if asked.starts_with("GET /stop") {
+            let _ = try std.sys.Net.send(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+            let _ = try std.sys.Net.close(move conn)
+            return
+        }
+        if cfg.hold_health && asked.starts_with("GET /v1/health") {
+            held.push_linear(move conn)
+            continue
+        }
+        if cfg.hold_undo && asked.starts_with("POST /v1/projects/undo") {
+            held.push_linear(move conn)
+            continue
+        }
+        let title = if undone { "After Undo" } else { "Before Undo" }
+        let rev: u64 = if undone { 3u64 } else { 2u64 }
+        let cur_json: str = if undone { cfg.after_json } else { cfg.before_json }
+        let (status, body) = if asked.starts_with("GET /v1/health") {
+            ("200 OK", "{\"status\":\"ok\",\"pid\":1,\"protocol_version\":1}")
+        } else if asked.starts_with("GET /v1/projects") {
+            ("200 OK", "{\"projects\":[{\"path\":${json_text(cfg.project_dir)},\"title\":${json_text(title)}}]}")
+        } else if asked.starts_with("POST /v1/projects/open") {
+            ("200 OK", "{\"project_dir\":${json_text(cfg.project_dir)},\"revision\":$rev,\"project\":$cur_json}")
+        } else if asked.starts_with("POST /v1/projects/snapshot") {
+            ("200 OK", "{\"project_dir\":${json_text(cfg.project_dir)},\"revision\":$rev,\"can_undo\":true,\"can_redo\":false,\"project\":$cur_json,\"copy_docs\":{},\"missing_media\":[]}")
+        } else if asked.starts_with("GET /v1/commands") {
+            ("200 OK", "{\"commands\":[{\"id\":\"edit.undo\",\"enabled\":true}]}")
+        } else if asked.starts_with("POST /v1/projects/undo") {
+            if cfg.undo_delay_ms > 0 { std.sys.Clock.sleep(std.time.millis(cfg.undo_delay_ms)) }
+            undone = true
+            ("200 OK", "{\"project_dir\":${json_text(cfg.project_dir)},\"base_revision\":2,\"revision\":3,\"diff\":{\"base_revision\":2,\"revision\":3}}")
+        } else {
+            ("404 Not Found", "{\"error\":\"not found\"}")
+        }
+        let _ = try std.sys.Net.send(conn, "HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")
+        let _ = try std.sys.Net.close(move conn)
+    }
+}
+
+priv fn make_slow_projects() -> (str, str) fails { zonda.doc.DocError } {
+    let before = zonda.doc.Project.new("Before Undo", "2026-12-15T00:00:00Z")?.to_json_pretty()?
+    let after = zonda.doc.Project.new("After Undo", "2026-12-15T00:00:00Z")?.to_json_pretty()?
+    (before, after)
+}
+
+priv struct SlowCaptureRun {
+    prefix: str
+    undo_delay_ms: i64 = 0
+    hold_undo: bool = false
+    hold_health: bool = false
+    open_project: bool = true
+    script: str = ""
+    extra_args: Vec<str> = []
+    action_ns: u64 = HEADLESS_ACTION_NS
+    start_ns: u64 = HEADLESS_START_NS
+    abort_before_stop: bool = false
+}
+
+priv struct SlowCaptureOutcome {
+    status: u8
+    wait_error: Option<str>
+    stderr: str
+    mid_tree_exists: bool
+    tree_exists: bool
+    mid_tree: Option<probe.Tree>
+    final_tree: Option<probe.Tree>
+    teardown_ns: u64
+}
+
+/// Runs a headless `probe.run_checked` capture against an in-process [[slow_daemon]] stub,
+/// capturing stderr via `std.sys.Stdio.Capture` and measuring worker teardown time.
+priv fn run_slow_daemon_capture(spec: SlowCaptureRun) -> SlowCaptureOutcome
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl
+        std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, kit.FontFiles
+    }
+    fails { std.sys.IoError, std.Malformed, zonda.doc.DocError, zonda.client.ClientError, zonda.i18n.Error, probe.Refused } {
+    std.sys.Stdio.Capture.clear_stderr()
+    let folder = std.test.TempDir.with_prefix(spec.prefix)?
+    defer std.test.TempDir.close_quiet(move folder)
+    let root = std.sys.Fs.resolve(folder.path())?
+    let runtime = "$root/runtime"
+    std.sys.Fs.create_dir_mode(runtime, 0o700u32)?
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }, std.sys.ListenOptions {})?
+    defer { let _ = try std.sys.Net.close(move listener) }
+    let port = std.sys.Net.local_port(listener)?
+    let token = "ab".repeat(32)
+    let file = std.sys.Fs.open("$runtime/daemon.json", .Truncate)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.set_file_mode(file, 0o600u32)?
+    std.sys.Fs.write_all(file, "{\"pid\":1,\"port\":$port,\"token\":\"$token\",\"protocol_version\":1}")?
+
+    let (before_json, after_json) = make_slow_projects()?
+    let project_dir = "$root/SlowProject"
+    let cfg = SlowDaemonConfig {
+        project_dir: project_dir.clone()
+        before_json
+        after_json
+        undo_delay_ms: spec.undo_delay_ms
+        hold_undo: spec.hold_undo
+        hold_health: spec.hold_health
+    }
+    let paths = zonda.client.DaemonPaths { runtime_dir: runtime, config_dir: root.clone(), projects_dir: root.clone(), daemon_bin_override: .None }
+    let launch = LaunchConfig {
+        locale: .Some("en")
+        daemon_url: .Some("http://127.0.0.1:$port")
+        project: if spec.open_project { .Some(project_dir) } else { .None }
+    }
+    let client = zonda.client.DaemonClient.from_endpoint("127.0.0.1:$port", token)?
+
+    let tree_path = "$root/tree.json"
+    let mid_tree_path = "$root/tree.0.json"
+    let args: Vec<str> = ["--tree", tree_path.clone(), "--fps", "60"]
+    if spec.script != "" {
+        let script_path = "$root/script.json"
+        std.sys.write_text(script_path, spec.script)?
+        args.push("--script")
+        args.push(script_path)
+    }
+    for a in spec.extra_args { args.push(a.clone()) }
+    let plan = probe.Plan.parse(args)?
+
+    let app = Shell.new(launch, true)?
+    app.headless_action_ns = spec.action_ns
+    app.headless_start_ns = spec.start_ns
+    let orders = std.sync.Channel.new<Request>(0)
+    defer { std.sync.Channel.release(move orders) }
+    let news = std.sync.Channel.new<News>(0)
+    defer { std.sync.Channel.release(move news) }
+    let side_abort = std.sync.Shared.new_atomic<u8>(0u8)
+    defer { std.sync.Shared.release_atomic<u8>(move side_abort) }
+
+    let (status, teardown_ns) = scope {
+        let daemon = fork { slow_daemon(listener, cfg) }
+        let side = fork {
+            let abort = side_abort.share()
+            work(orders, news, paths, launch, .None, .Some(move abort))
+        }
+        let code = probe.run_checked(plan, look_of(app), mut app) { mut app, mut sh, _now =>
+            app.dress(mut sh)
+            let changed = app.pump(orders, news, mut sh)
+            app.headless_step(changed)
+        }
+        let began_teardown = std.sys.Clock.now()
+        if app.headless_wait_error is .Some(_) { zonda_ui.dev.request_stop(side_abort) }
+        std.sync.Channel.close(orders)
+        if spec.abort_before_stop {
+            // Proves `work` unwinds promptly via `side_abort` without waiting for `/stop` to close the socket.
+            std.tasks.Task.join_ok(move side)
+            let teardown_elapsed = std.sys.Clock.now() - began_teardown
+            let _ = try client.call("/stop")
+            std.tasks.Task.join_ok(move daemon)
+            (code, teardown_elapsed)
+        } else {
+            let _ = try client.call("/stop")
+            std.tasks.Task.join_ok(move side)
+            let teardown_elapsed = std.sys.Clock.now() - began_teardown
+            std.tasks.Task.join_ok(move daemon)
+            (code, teardown_elapsed)
+        }
+    }
+    let mid_exists = std.sys.Fs.exists(mid_tree_path) ?? false
+    let tree_exists = std.sys.Fs.exists(tree_path) ?? false
+    let mid_tree: Option<probe.Tree> = if mid_exists { .Some(probe.Tree.parse(std.sys.Fs.read_text(mid_tree_path)?)?) } else { .None }
+    let final_tree: Option<probe.Tree> = if tree_exists { .Some(probe.Tree.parse(std.sys.Fs.read_text(tree_path)?)?) } else { .None }
+    SlowCaptureOutcome {
+        status
+        wait_error: app.headless_wait_error.clone()
+        stderr: std.sys.Stdio.Capture.stderr_text()?
+        mid_tree_exists: mid_exists
+        tree_exists
+        mid_tree
+        final_tree
+        teardown_ns
+    }
+}
+
+test "headless capture waits for a slow daemon answer before taking intermediate and final trees" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.Stdio.Capture
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, kit.FontFiles
+    } {
+        let out = run_slow_daemon_capture(SlowCaptureRun {
+            prefix: "zonda_ui_slow_pass_"
+            undo_delay_ms: 400
+            script: "[{\"t\": 0.05, \"type\": \"key\", \"name\": \"z\", \"ctrl\": true}]"
+            extra_args: ["--tree-at", "0.08", "--at", "0.16"]
+            action_ns: 3_000_000_000
+        })?
+        assert out.status == 0u8
+        assert out.wait_error is .None
+        assert out.mid_tree is .Some(mid)
+            && mid.warnings == []
+            && mid.find("projects-switcher-trigger") is .Some(e) && e.label == .Some("After Undo")
+        assert out.final_tree is .Some(final_tree)
+            && final_tree.warnings == []
+            && final_tree.find("projects-switcher-trigger") is .Some(e) && e.label == .Some("After Undo")
+    }
+}
+
+test "headless capture fails with open request details when the daemon answers after the wait limit" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.Stdio.Capture
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, kit.FontFiles
+    } {
+        let out = run_slow_daemon_capture(SlowCaptureRun {
+            prefix: "zonda_ui_slow_timeout_"
+            hold_undo: true
+            script: "[{\"t\": 0.05, \"type\": \"key\", \"name\": \"z\", \"ctrl\": true}]"
+            extra_args: ["--tree-at", "0.08", "--at", "0.16"]
+            action_ns: 150_000_000
+            abort_before_stop: true
+        })?
+        assert out.status == 1u8
+        assert out.wait_error is .Some(err)
+            && err.contains("timed out")
+            && err.contains("projects:undo")
+            && err.contains("/v1/projects/undo")
+        assert out.stderr.contains("timed out")
+            && out.stderr.contains("projects:undo")
+            && out.stderr.contains("/v1/projects/undo")
+        assert !out.mid_tree_exists && !out.tree_exists
+        // Aborting `work` on timeout avoids waiting 10-45 s on the stalled HTTP socket.
+        assert out.teardown_ns < 2_000_000_000
+    }
+}
+
+test "headless capture fails when the initial daemon connection exceeds the wait limit" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.Stdio.Capture
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, kit.FontFiles
+    } {
+        let out = run_slow_daemon_capture(SlowCaptureRun {
+            prefix: "zonda_ui_slow_connect_"
+            hold_health: true
+            open_project: false
+            extra_args: ["--at", "0.1"]
+            start_ns: 150_000_000
+            abort_before_stop: true
+        })?
+        assert out.status == 1u8
+        assert out.wait_error is .Some(err)
+            && err.contains("timed out")
+            && err.contains("connecting to daemon")
+        assert out.stderr.contains("timed out") && out.stderr.contains("connecting to daemon")
+        assert !out.tree_exists
+        assert out.teardown_ns < 2_000_000_000
+    }
+}
+
+priv fn make_connected_shell(before_json: str, proj: zonda.doc.Project) -> Shell fails { zonda.i18n.Error } {
+    let s = Shell.new(LaunchConfig { locale: .Some("en") }, true)?
+    s.headless_action_ns = 50_000_000
+    let m = Mirror { project_dir: "/projects/Slow", revision: 2u64, can_undo: true, project: proj.clone(), project_json: before_json.clone() }
+    s.take_in(.Connected { pid: 1u32, port: 2u16, picture: Picture { recent: [], mirror: .Some(move m), ws_live: true, commands_json: "", enabled_commands: ["edit.undo", "edit.redo"] } })
+    s.errands.clear()
+    s
+}
+
+test "Shell.wait_for reports all open non-connect requests on timeout or channel close, and ignores connect-panel calls" {
+    provide { ui.WindowHost, ui.LinuxDesktop, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.FsSys, std.sys.SystemFs } {
+        let (before_json, _) = make_slow_projects()?
+        let proj = zonda.doc.Project.from_json_str(before_json)?
+
+        let sh = ui.Window.open(WINDOW_W, WINDOW_H, "wait-for-test", .Dark, .Headless { scale: .Scale1x })
+        defer sh.close()
+
+        // 1. Connect-panel calls do not block or fail headless wait_for.
+        let s1 = make_connected_shell(before_json, proj)?
+        let orders1 = std.sync.Channel.new<Request>(16)
+        defer { std.sync.Channel.release(move orders1) }
+        let news1 = std.sync.Channel.new<News>(16)
+        defer { std.sync.Channel.release(move news1) }
+        s1.errands.push(Errand { from: .Connect, ask: .Call { tag: "agent-sign-in", route: "/v1/chats/agent-sign-in", body: .Some("{}"), project_dir: .None } })
+        let _ = s1.pump(orders1, news1, mut sh)
+        assert s1.headless_wait_error is .None
+
+        // 2. Multiple open non-connect requests are all listed on timeout, with query params stripped.
+        let s2 = make_connected_shell(before_json, proj)?
+        let orders2 = std.sync.Channel.new<Request>(16)
+        defer { std.sync.Channel.release(move orders2) }
+        let news2 = std.sync.Channel.new<News>(16)
+        defer { std.sync.Channel.release(move news2) }
+        s2.errands.push(Errand { from: .Projects, ask: .Undo })
+        s2.errands.push(Errand { from: .Presets, ask: .Call { tag: "plugins-load", route: "/v1/plugins?project=/secret/path", body: .None, project_dir: .None } })
+        let _ = s2.pump(orders2, news2, mut sh)
+        assert s2.headless_wait_error is .Some(err)
+            && err.contains("timed out")
+            && err.contains("projects:undo")
+            && err.contains("/v1/projects/undo")
+            && err.contains("presets:plugins-load")
+            && err.contains("/v1/plugins")
+            && !err.contains("secret")
+
+        // 3. Prematurely closed daemon channel while a request is still open fails with open request details.
+        let s3 = make_connected_shell(before_json, proj)?
+        let orders3 = std.sync.Channel.new<Request>(16)
+        defer { std.sync.Channel.release(move orders3) }
+        let news3 = std.sync.Channel.new<News>(16)
+        std.sync.Channel.close(news3)
+        defer { std.sync.Channel.release(move news3) }
+        s3.errands.push(Errand { from: .Projects, ask: .Redo })
+        let _ = s3.pump(orders3, news3, mut sh)
+        assert s3.headless_wait_error is .Some(err)
+            && err.contains("channel closed")
+            && err.contains("projects:redo")
+            && err.contains("/v1/projects/redo")
+
+        // 4. Buffered News.Connected is drained before checking `now >= until` even when `headless_start_ns == 0`.
+        let s4 = Shell.new(LaunchConfig { locale: .Some("en") }, true)?
+        s4.headless_start_ns = 0u64
+        s4.headless_action_ns = 2_000_000_000
+        let orders4 = std.sync.Channel.new<Request>(16)
+        defer { std.sync.Channel.release(move orders4) }
+        let news4 = std.sync.Channel.new<News>(16)
+        defer { std.sync.Channel.release(move news4) }
+        let _ = news4.send(.Connected { pid: 1u32, port: 2u16, picture: Picture { recent: [], mirror: .None, ws_live: true, commands_json: "", enabled_commands: [] } })
+        scope {
+            let responder = fork {
+                while (try orders4.recv()) is .Ok(req) {
+                    let _ = news4.send(.Done { id: req.id, outcome: .Ok("{}") })
+                }
+            }
+            let _ = s4.pump(orders4, news4, mut sh)
+            std.sync.Channel.close(orders4)
+            std.tasks.Task.join_ok(move responder)
+        }
+        assert s4.headless_wait_error is .None && s4.desk.status is .Connected { .. }
+
+        // 5. Large `headless_action_ns` (`u64.MAX`) uses saturating addition without overflowing.
+        let s5 = make_connected_shell(before_json, proj)?
+        s5.headless_action_ns = std.u64.MAX
+        let orders5 = std.sync.Channel.new<Request>(16)
+        defer { std.sync.Channel.release(move orders5) }
+        let news5 = std.sync.Channel.new<News>(16)
+        defer { std.sync.Channel.release(move news5) }
+        scope {
+            let responder = fork {
+                while (try orders5.recv()) is .Ok(req) {
+                    let _ = news5.send(.Done { id: req.id, outcome: .Ok("{}") })
+                }
+            }
+            s5.errands.push(Errand { from: .Projects, ask: .Undo })
+            let _ = s5.pump(orders5, news5, mut sh)
+            std.sync.Channel.close(orders5)
+            std.tasks.Task.join_ok(move responder)
+        }
+        assert s5.headless_wait_error is .None
+    }
+}
+
+test "headless Shell.pump_previews fails with open preview details on timeout or closed channel" {
+    provide { ui.WindowHost } {
+        let (before_json, _) = make_slow_projects()?
+        let proj = zonda.doc.Project.from_json_str(before_json)?
+        let sh = ui.Window.open(WINDOW_W, WINDOW_H, "preview-wait-test", .Dark, .Headless { scale: .Scale1x })
+        defer sh.close()
+
+        // 1. Timeout waiting for headless preview answer.
+        let s1 = make_connected_shell(before_json, proj)?
+        s1.do_ask(.Layers, .Preview { label: "Warm", change: .Transaction("{\"commands\":[]}") })
+        let jobs1 = std.sync.Channel.new<PreviewJob>(4)
+        defer { std.sync.Channel.release(move jobs1) }
+        let answers1 = std.sync.Channel.new<PreviewAnswer>(4)
+        defer { std.sync.Channel.release(move answers1) }
+        let _ = s1.pump_previews(jobs1, answers1, mut sh)
+        assert s1.headless_wait_error is .Some(err)
+            && err.contains("timed out")
+            && err.contains("layers:Warm")
+            && err.contains("/v1/projects/preview")
+        assert s1.headless_step(false) is .Err(probe.Refused { why }) && why.contains("/v1/projects/preview")
+
+        // 2. Closed preview answer channel while waiting in headless mode.
+        let s2 = make_connected_shell(before_json, proj)?
+        s2.do_ask(.Layers, .Preview { label: "Warm", change: .Transaction("{\"commands\":[]}") })
+        let jobs2 = std.sync.Channel.new<PreviewJob>(4)
+        defer { std.sync.Channel.release(move jobs2) }
+        let answers2 = std.sync.Channel.new<PreviewAnswer>(4)
+        std.sync.Channel.close(answers2)
+        defer { std.sync.Channel.release(move answers2) }
+        let _ = s2.pump_previews(jobs2, answers2, mut sh)
+        assert s2.headless_wait_error is .Some(err)
+            && err.contains("channel closed")
+            && err.contains("layers:Warm")
+            && err.contains("/v1/projects/preview")
     }
 }

@@ -51,11 +51,13 @@ _Static_assert(SHAPE_CACHE_MAX_GLYPHS <= SHAPE_INIT_CAP, "SHAPE_CACHE_MAX_GLYPHS
 #define EMOJI_SLOT    (UI_FACE_SLOTS + 1u)
 #define SYMBOL_SLOT   (UI_FACE_SLOTS + 2u)
 
-// Where a face slot's glyphs come from: a font file and the face inside it.
+// Where a face slot's glyphs come from: a font file (or owned in-memory TTF/OTF buffer) and the face inside it.
 typedef struct {
-    char path[PATH_CAP];
-    int  index;
-    bool set;
+    char     path[PATH_CAP];
+    int      index;
+    uint8_t *mem;
+    size_t   mem_len;
+    bool     set;
 } FaceFile;
 
 // One face at one pixel size. key is (slot << 16) | (pixel size in quarter pixels).
@@ -233,6 +235,11 @@ void ui_text_destroy(UiText *t) {
     for (uint32_t i = 0; i < FONT_CACHE; i++) {
         if (t->fonts[i].used) drop_font(&t->fonts[i]);
     }
+    for (uint32_t i = 0; i < UI_FACE_SLOTS; i++) {
+        free(t->faces[i].mem);
+        t->faces[i].mem = NULL;
+        t->faces[i].mem_len = 0u;
+    }
     if (t->buf) hb_buffer_destroy(t->buf);
     ui_emoji_close(&t->emoji);
     if (t->ft) FT_Done_FreeType(t->ft);
@@ -282,10 +289,34 @@ bool ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64
     for (uint32_t i = 0; i < FONT_CACHE; i++) {
         if (t->fonts[i].used && (t->fonts[i].key >> 16) == face) drop_font(&t->fonts[i]);
     }
+    free(t->faces[face].mem);
     t->atlas_full = true;
     forget_shapes(t);
     t->faces[face] = found;
     return found.set;
+}
+
+bool ui_text_register_face_bytes(UiText *t, uint32_t face, const uint8_t *bytes, uint64_t len, uint32_t weight) {
+    (void)weight;
+    if (!t || face < UI_FACE_USER || face >= UI_FACE_SLOTS || !bytes || len == 0uLL || len > (64uLL << 20)) return false;
+    uint8_t *copy = (uint8_t *)malloc((size_t)len);
+    if (!copy) return false;
+    memcpy(copy, bytes, (size_t)len);
+    FT_Face probe = NULL;
+    if (FT_New_Memory_Face(t->ft, copy, (FT_Long)len, 0, &probe) != 0) {
+        free(copy);
+        return false;
+    }
+    FT_Done_Face(probe);
+    for (uint32_t i = 0; i < FONT_CACHE; i++) {
+        if (t->fonts[i].used && (t->fonts[i].key >> 16) == face) drop_font(&t->fonts[i]);
+    }
+    free(t->faces[face].mem);
+    t->atlas_full = true;
+    forget_shapes(t);
+    FaceFile found = { .mem = copy, .mem_len = (size_t)len, .set = true };
+    t->faces[face] = found;
+    return true;
 }
 
 // Slot 'slot' at 'px_q4' quarter pixels, made on first use and kept in a small LRU; a slot nobody
@@ -315,8 +346,12 @@ static SizedFont *get_font_px(UiText *t, uint32_t slot, uint32_t px_q4) {
     SizedFont *f = &t->fonts[free_ix < FONT_CACHE ? free_ix : cold];
     if (f->used) drop_font(f);
     FT_Face face = NULL;
-    UiSymbolFile file = slot >= SYMBOL_SLOT ? ui_symbol_file((int)(slot - SYMBOL_SLOT)) : (UiSymbolFile){ ff->path, ff->index };
-    if (FT_New_Face(t->ft, file.path, file.index, &face) != 0) return NULL;
+    if (slot < FALLBACK_SLOT && ff->mem != NULL) {
+        if (FT_New_Memory_Face(t->ft, ff->mem, (FT_Long)ff->mem_len, ff->index, &face) != 0) return NULL;
+    } else {
+        UiSymbolFile file = slot >= SYMBOL_SLOT ? ui_symbol_file((int)(slot - SYMBOL_SLOT)) : (UiSymbolFile){ ff->path, ff->index };
+        if (FT_New_Face(t->ft, file.path, file.index, &face) != 0) return NULL;
+    }
     if (FT_Set_Char_Size(face, 0, (FT_F26Dot6)(px_q4 * 16u), 72, 72) != 0) {
         FT_Done_Face(face);
         return NULL;
@@ -1025,6 +1060,12 @@ bool ui_text_begin_frame(UiText *t) {
 
 bool ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight) {
     (void)t; (void)face; (void)spec; (void)spec_len; (void)weight;
+    errno = ENOSYS;
+    return false;
+}
+
+bool ui_text_register_face_bytes(UiText *t, uint32_t face, const uint8_t *bytes, uint64_t len, uint32_t weight) {
+    (void)t; (void)face; (void)bytes; (void)len; (void)weight;
     errno = ENOSYS;
     return false;
 }

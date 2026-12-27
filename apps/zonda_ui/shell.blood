@@ -10,8 +10,9 @@ pub const MIN_WINDOW_H: f32 = 560.0
 /// Without a window every action waits for its answer, so that a script finds the result on screen.
 /// (Rust gives up after 3 s, too soon for a daemon on a busy disk.)
 const HEADLESS_ACTION_NS: u64 = 30_000_000_000
-/// The same for the connection at the start.
-priv const HEADLESS_START_NS: u64 = 5_000_000_000
+/// The same for the connection at the start (exceeds `AUTO_SPAWN_TIMEOUT_MS` so cold CI startups
+/// that spawn `zondad` and load the initial project don't falsely time out on frame 0).
+priv const HEADLESS_START_NS: u64 = 15_000_000_000
 
 pub enum Msg {
     SetLocale(str)
@@ -31,6 +32,8 @@ pub enum Msg {
     LeftTab(zonda.layout.LeftTab)
     /// Shows or collapses the left pane of a window this wide.
     LeftPane { open: bool, window_w: f32 }
+    /// Shows or collapses the right pane of a window this wide.
+    RightPane { open: bool, window_w: f32 }
     Tab(zonda.layout.ChatPaneTab)
     /// `window_w` is the width that the panes had to share in the frame that sent this.
     Splitter { handle: zonda.layout.SplitterHandle, event: kit.SplitterEvent, window_w: f32 }
@@ -50,7 +53,7 @@ pub enum Msg {
 }
 
 /// A request that has no answer yet.
-priv struct Awaited { id: u64, from: PanelId, tag: str, edits: bool, is_copy_doc_save: bool = false }
+priv struct Awaited { id: u64, from: PanelId, tag: str, route: str = "", edits: bool, is_copy_doc_save: bool = false }
 
 /// The panels with text fields in the left pane, and in the right one.
 priv const LEFT_FIELDS: [PanelId; 4] = [.Projects, .Layers, .Media, .Brand]
@@ -87,6 +90,12 @@ pub struct Shell {
     priv awaited: Vec<Awaited> = []
     priv next_id: u64 = 1
     priv dialog: Option<(PanelId, str)> = .None
+    /// How long headless `wait_for` waits for an action's daemon answer before failing.
+    headless_action_ns: u64 = HEADLESS_ACTION_NS
+    /// How long headless `wait_for` waits for the initial daemon connection before failing.
+    headless_start_ns: u64 = HEADLESS_START_NS
+    /// Set when a headless `wait_for` times out (or the daemon channel closes) with open requests.
+    headless_wait_error: Option<str> = .None
     previews: Previews = Previews {}
     pictures: Pictures = Pictures {}
     /// Dev Mode: trace buffer, F12 bookmarks, frame telemetry, and HUD state.
@@ -138,6 +147,22 @@ impl ui.App<Msg> for Shell {
             .Bar(scope) => s.open_bar(scope)
             .LeftTab(tab) => { s.desk.layout.selection.left_tab = tab; s.forget_typing(LEFT_FIELDS); s.leave_project_tab() }
             .LeftPane { open, window_w } => { s.desk.layout.set_viewport_width(window_w); s.desk.layout.set_left_open(open); if !open { s.forget_typing(LEFT_FIELDS) }; s.leave_project_tab() }
+            .RightPane { open, window_w } => {
+                if s.desk.mirror is .None { return }
+                let changed = s.desk.layout.is_right_open() != open
+                s.desk.layout.set_viewport_width(window_w)
+                s.desk.layout.set_right_open(open)
+                if changed { s.desk.text.selection = .None }
+                if !open {
+                    if s.dragging is .Some((.CenterRight, _)) { s.dragging = .None }
+                    s.forget_typing(RIGHT_FIELDS)
+                    if zonda_ui.panels.chat.has_open_popover(s.panels.chat) { s.say_to(.Chat(.CloseComposerOverlays), mut cmds) }
+                    if s.panels.chat.is_naming() { s.say_to(.Chat(.CancelRename), mut cmds) }
+                    if s.panels.inspector.is_pulling() { s.say_to(.Inspector(.DropPull), mut cmds) }
+                    s.panels.inspector.picker = .None
+                }
+                s.tell(.Some(.Chat), .SelectionChanged)
+            }
             .Tab(tab) => s.choose_tab(tab)
             .Splitter { handle, event, window_w } => s.on_splitter(handle, event, window_w)
             .ResetSplitters => { s.dragging = .None; s.desk.layout.reset_widths() }
@@ -224,6 +249,10 @@ priv fn Shell.show_tab(mut s: Shell, tab: zonda.layout.ChatPaneTab) {
 
 priv fn Shell.choose_tab(mut s: Shell, tab: zonda.layout.ChatPaneTab) {
     s.tab_chosen = true
+    if !s.desk.layout.is_right_open() {
+        s.desk.layout.set_right_open(true)
+        s.desk.text.selection = .None
+    }
     s.show_tab(tab)
 }
 
@@ -405,8 +434,9 @@ priv fn Shell.escape(mut s: Shell, mut cmds: ui.Cmds<Msg>) {
         cmds.focus(ui.Id.none())
         return
     }
-    if s.panels.chat.shows_list() && s.desk.mirror is .Some(_) && s.desk.layout.selection.active_chat_tab == .Chat { s.say_to(.Chat(.CloseList), mut cmds); return }
-    if s.panels.transcript.find_open && s.desk.mirror is .Some(_) && s.desk.layout.selection.active_chat_tab == .Transcript { s.say_to(.Transcript(.CloseFind), mut cmds); return }
+    if s.panels.chat.shows_list() && s.desk.mirror is .Some(_) && s.desk.layout.is_right_open() && s.desk.layout.selection.active_chat_tab == .Chat { s.say_to(.Chat(.CloseList), mut cmds); return }
+    if s.panels.chat.asks_to_go_back() && s.desk.mirror is .Some(_) && s.desk.layout.is_right_open() && s.desk.layout.selection.active_chat_tab == .Chat { s.say_to(.Chat(.KeepLaterWork), mut cmds); return }
+    if s.panels.transcript.find_open && s.desk.mirror is .Some(_) && s.desk.layout.is_right_open() && s.desk.layout.selection.active_chat_tab == .Transcript { s.say_to(.Transcript(.CloseFind), mut cmds); return }
     if !s.desk.typing && s.desk.is_previewing() { s.end_preview(); return }
     if s.desk.over_canvas is .Some(_) { s.close_top(); return }
     // As long as its field is there, a new name is given up, whatever has the keyboard.
@@ -435,7 +465,7 @@ priv fn Shell.escape(mut s: Shell, mut cmds: ui.Cmds<Msg>) {
         s.desk.text.selection = .None
         if was_seen { return }
     }
-    if s.desk.layout.selection.active_chat_tab == .Transcript && s.panels.transcript.panel.selection() is .Some(_) && !s.panels.transcript.panel.is_cut_pending() {
+    if s.desk.layout.is_right_open() && s.desk.layout.selection.active_chat_tab == .Transcript && s.panels.transcript.panel.selection() is .Some(_) && !s.panels.transcript.panel.is_cut_pending() {
         s.say_to(.Transcript(.ClearSelection), mut cmds)
         return
     }
@@ -542,6 +572,11 @@ fn Shell.edit_history(mut s: Shell, command: str, move ask: Ask) {
 
 fn Shell.on_splitter(mut s: Shell, handle: zonda.layout.SplitterHandle, event: kit.SplitterEvent, window_w: f32) {
     s.desk.layout.set_viewport_width(window_w)
+    let open = match handle { .LeftCenter => s.desk.layout.is_left_open(), .CenterRight => s.desk.layout.is_right_open() }
+    if !open {
+        if s.dragging is .Some((h, _)) && h == handle { s.dragging = .None }
+        return
+    }
     let widths = s.desk.layout.resolved_widths()
     let now = match handle { .LeftCenter => widths.left, .CenterRight => widths.right }
     match event {
@@ -574,6 +609,7 @@ fn Shell.settle(mut s: Shell) {
     let _ = s.panels.timeline.follow_playhead(s.desk)
     s.panels.timeline.video_gen_trigger_enabled = s.can_make_videos()
     s.learn_ai()
+    s.desk.has_unsaved_copy = s.panels.copy_docs.editor.has_unsaved_draft_in_current_project()
     s.drop_skill_that_is_off()
     s.tell_bar_of_versions()
     s.keep_preview()
@@ -586,14 +622,16 @@ priv fn Shell.drop_skill_that_is_off(mut s: Shell) {
     if s.panels.skills.model.skills.any(|one| one.id == picked.id && !one.enabled) { s.panels.chat.picked_skill = .None }
 }
 
-/// What the versions came from, and whether the AI is at work, for whoever says or offers it.
+/// What the versions came from, and whether the AI is at work or the project goes back to one, for whoever says or offers it.
 priv fn Shell.tell_bar_of_versions(mut s: Shell) {
     let works = s.panels.chat.is_turn_running() || s.panels.time_travel.is_ai_working()
     let anew = std.mem.replace(mut s.panels.time_travel.asked_anew, false)
-    if works == s.desk.ai_works && !anew { return }
+    let restoring = s.panels.time_travel.restore_in_flight || s.panels.palette.restore_in_flight || s.panels.chat.undo_in_flight
+    if works == s.desk.ai_works && restoring == s.desk.is_restoring && !anew { return }
     s.desk.ai_works = works
+    s.desk.is_restoring = restoring
     // While it works nobody can go back, so the buttons for that show nothing either.
-    if works && s.previews.is_from(.Chat) { s.end_preview() }
+    if (works || restoring) && s.previews.is_from(.Chat) { s.end_preview() }
     if anew { s.panels.palette.asked = s.panels.time_travel.asked.clone() }
     if s.desk.overlay != .Some(.Palette) { return }
     s.out.speak_for(.Palette)
@@ -747,7 +785,15 @@ priv fn Shell.mind_selection(mut s: Shell) {
     let .Some(sel) = s.desk.text.selection else { return }
     let owner = sel.owner
     let is_there = if owner.starts_with(zonda_ui.panels.inspector.TEXT_OWNER) {
-        s.desk.mirror is .Some(_) && s.desk.layout.selection.active_chat_tab == .Inspector && owner.starts_with(zonda_ui.panels.inspector.text_owner(s.desk))
+        s.desk.mirror is .Some(_) && s.desk.layout.is_right_open() && s.desk.layout.selection.active_chat_tab == .Inspector && owner.starts_with(zonda_ui.panels.inspector.text_owner(s.desk))
+    } else if owner.starts_with(zonda_ui.panels.chat.TEXT_OWNER) {
+        s.desk.mirror is .Some(_) && (s.desk.layout.is_right_open() && s.desk.layout.selection.active_chat_tab == .Chat || zonda_ui.panels.chat.waits_for_answer(s.panels.chat) && owner.contains("chat-permission-"))
+    } else if owner.starts_with("transcript/") {
+        s.desk.mirror is .Some(_) && s.desk.layout.is_right_open() && s.desk.layout.selection.active_chat_tab == .Transcript
+    } else if owner.starts_with("copy-doc-") {
+        s.desk.mirror is .Some(_) && s.desk.layout.is_right_open() && s.desk.layout.selection.active_chat_tab == .CopyDoc
+    } else if owner == "shell-error-banner" {
+        s.desk.notice is .Some(_)
     } else if owner.starts_with(HUD_TEXTS) { s.dev.enabled && !s.dev.pending_disable && s.dev.hud_visible && !s.dev.hud_collapsed }
     else if owner == zonda_ui.panels.settings.PAID_FAULT_TEXT { s.desk.overlay == .Some(.Settings(.Assistant)) && !s.panels.settings.is_searching() }
     else if zonda_ui.panels.settings.is_advanced_text(owner) { s.desk.overlay == .Some(.Settings(.Advanced)) && !s.panels.settings.is_searching() }
@@ -755,7 +801,8 @@ priv fn Shell.mind_selection(mut s: Shell) {
     else if zonda_ui.panels.settings.section_with(owner) is .Some(at) { s.desk.overlay == .Some(.Settings(at)) && !s.panels.settings.is_searching() }
     else if owner.starts_with(zonda_ui.panels.connect.TEXT_OWNER) {
         // The block is in one place at a time, and a selection doesn't move there with it.
-        s.panels.connect.shows_block(s.desk) || zonda_ui.panels.connect.is_in_settings(s.desk) && !s.panels.settings.is_searching() && s.panels.connect.has_block(s.desk)
+        (s.desk.mirror is .None || s.desk.layout.is_right_open() && s.desk.layout.selection.active_chat_tab == .Chat) && s.panels.connect.shows_block(s.desk)
+            || zonda_ui.panels.connect.is_in_settings(s.desk) && !s.panels.settings.is_searching() && s.panels.connect.has_block(s.desk)
     }
     else if owner.starts_with(FILM_TEXTS) { s.desk.dev_mode && !s.dev.pending_disable && s.desk.shows_film() }
     else { true }
@@ -768,19 +815,40 @@ fn Shell.tell(mut s: Shell, to: Option<PanelId>, event: Event) {
     s.panels.hear(to, event, s.desk, mut s.out)
 }
 
-/// What happens between two frames: takes in the news, sends what was asked for, looks after the
-/// system's dialog, and executes host reveal errands (including OS file browser launch when not
-/// headless). Says whether the window has to be drawn anew.
-pub fn Shell.pump_host(mut s: Shell, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, mut sh: ui.Window) -> bool needs { std.sys.Clock, ui.LinuxDesktop, ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Env } {
+/// Returns `changed` unless a headless daemon wait failed, in which case `probe` aborts before
+/// writing a stale capture.
+pub fn Shell.headless_step(s: Shell, changed: bool) -> Result<bool, probe.Refused> {
+    if s.headless_wait_error is .Some(why) { return .Err(probe.Refused { why: why.clone() }) }
+    .Ok(changed)
+}
+
+/// Runs the shared pump loop for both `Shell.pump_host` and `Shell.pump`.
+@inline
+priv fn Shell.pump_loop(mut s: Shell, news: std.sync.Channel<News>, run_errand: |mut Shell, move Errand| -> bool) -> bool needs { std.sys.Clock, std.sys.Fs } {
     let changed = s.pump_begin(news)
     loop {
         changed = s.take_waiting(news) || changed
         s.settle()
-        if s.errands.is_empty() { break }
-        for errand in move std.mem.replace(mut s.errands, []) { changed = s.run_host(move errand, orders, sh) || changed }
+        if s.headless_wait_error is .Some(_) { break }
+        if s.errands.is_empty() {
+            if !s.desk.headless || !s.waits_for_answer() { break }
+            changed = s.wait_for(news, s.headless_action_ns) || changed
+            if s.headless_wait_error is .Some(_) { break }
+            continue
+        }
+        for errand in move std.mem.replace(mut s.errands, []) { changed = run_errand(mut s, move errand) || changed }
         if !s.desk.headless { break }
-        changed = s.wait_for(news, HEADLESS_ACTION_NS) || changed
+        changed = s.wait_for(news, s.headless_action_ns) || changed
+        if s.headless_wait_error is .Some(_) { break }
     }
+    changed
+}
+
+/// What happens between two frames: takes in the news, sends what was asked for, looks after the
+/// system's dialog, and executes host reveal errands (including OS file browser launch when not
+/// headless). Says whether the window has to be drawn anew.
+pub fn Shell.pump_host(mut s: Shell, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, mut sh: ui.Window) -> bool needs { std.sys.Clock, ui.LinuxDesktop, ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let changed = s.pump_loop(news) { mut s, move errand => s.run_host(move errand, orders, sh) }
     let tended = s.pump_end(mut sh, changed)
     let snapped = if s.dev.enabled { s.finish_external_snap() } else { false }
     tended || snapped
@@ -796,6 +864,7 @@ pub fn Shell.pump_host_with_timeline_cache(
     mut sh: ui.Window,
 ) -> bool needs { std.sys.Clock, ui.LinuxDesktop, ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Env } {
     let changed = s.pump_host(orders, news, mut sh)
+    if s.headless_wait_error is .Some(_) { return changed }
     let timeline_changed = s.panels.timeline.pump_strip_cache(mut sh, s.desk, strip_jobs, strip_results)
     changed || timeline_changed
 }
@@ -803,15 +872,7 @@ pub fn Shell.pump_host_with_timeline_cache(
 /// Same as `Shell.pump_host` without `std.sys.Process` (validates reveal paths on disk without
 /// launching an external OS browser).
 pub fn Shell.pump(mut s: Shell, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, mut sh: ui.Window) -> bool needs { std.sys.Clock, ui.LinuxDesktop, ui.WindowHost, std.sys.Fs } {
-    let changed = s.pump_begin(news)
-    loop {
-        changed = s.take_waiting(news) || changed
-        s.settle()
-        if s.errands.is_empty() { break }
-        for errand in move std.mem.replace(mut s.errands, []) { changed = s.run(move errand, orders, sh) || changed }
-        if !s.desk.headless { break }
-        changed = s.wait_for(news, HEADLESS_ACTION_NS) || changed
-    }
+    let changed = s.pump_loop(news) { mut s, move errand => s.run(move errand, orders, sh) }
     s.pump_end(mut sh, changed)
 }
 
@@ -826,6 +887,7 @@ pub fn Shell.pump_with_timeline_cache(
     mut sh: ui.Window,
 ) -> bool needs { std.sys.Clock, ui.LinuxDesktop, ui.WindowHost, std.sys.Fs } {
     let changed = s.pump(orders, news, mut sh)
+    if s.headless_wait_error is .Some(_) { return changed }
     let timeline_changed = s.panels.timeline.pump_strip_cache(mut sh, s.desk, strip_jobs, strip_results)
     changed || timeline_changed
 }
@@ -846,7 +908,7 @@ priv fn Shell.pump_begin(mut s: Shell, news: std.sync.Channel<News>) -> bool nee
     changed = s.panels.chat.mind_question(now) || changed
     // Every notice that is there now has been on screen.
     if s.desk.notice is .Some(n) && !n.seen { s.desk.notice = .Some(Notice { text: n.text.clone(), refused_for: n.refused_for.clone(), keeps_draft: n.keeps_draft, seen: true }) }
-    if s.desk.headless && s.desk.status is .Connecting { changed = s.wait_for(news, HEADLESS_START_NS) || changed }
+    if s.desk.headless && s.desk.status is .Connecting && s.headless_wait_error is .None { changed = s.wait_for(news, s.headless_start_ns) || changed }
     changed
 }
 
@@ -859,7 +921,7 @@ priv fn Shell.pump_end(mut s: Shell, mut sh: ui.Window, changed: bool) -> bool n
     let chat_img_changed = s.panels.chat.pump_previews(mut sh, s.desk)
     let widths_changed = s.desk.text.fonts.learn { text, pt, face => sh.measure_text(text, pt, face, "") }
     if fonts_changed || s.desk.font_families.is_empty() { s.desk.font_families = s.panels.media.fonts.families(); s.desk.learn_facts() }
-    let words_changed = s.panels.inspector.pen.learn(pane_room(s.desk.layout.resolved_widths().right), sh)
+    let words_changed = if s.desk.layout.is_right_open() { s.panels.inspector.pen.learn(pane_room(s.desk.layout.resolved_widths().right), sh) } else { false }
     let fit_changed = s.panels.inspector.learn_fit(s.desk, sh)
     let brand_changed = s.panels.brand.tend(s.desk, sh)
     let editor_changed = s.panels.copy_docs.look_after_editor(s.desk, sh)
@@ -954,14 +1016,61 @@ priv fn Shell.take_waiting(mut s: Shell, news: std.sync.Channel<News>) -> bool {
     any
 }
 
+/// Formats a human-readable list of daemon work that headless `wait_for` is still waiting on.
+priv fn Shell.open_headless_requests(s: Shell) -> Vec<str> {
+    let open: Vec<str> = []
+    if s.desk.status is .Connecting { open.push("connecting to daemon") }
+    for a in s.awaited {
+        if a.from == .Connect { continue }
+        let panel = panel_id_name(a.from)
+        if a.route != "" { open.push("#${a.id} $panel:${a.tag} (${a.route})") }
+        else { open.push("#${a.id} $panel:${a.tag}") }
+    }
+    open
+}
+
+fn format_wait_limit(limit_ns: u64) -> str {
+    if limit_ns >= 1_000_000u64 { "${limit_ns / 1_000_000u64} ms" } else { "$limit_ns ns" }
+}
+
+fn Shell.record_headless_wait_error(mut s: Shell, limit_ns: u64, closed: bool, pending: str) {
+    if s.headless_wait_error is .Some(_) || pending == "" { return }
+    let why = if closed {
+        "headless capture stopped (daemon channel closed) while waiting for daemon: $pending"
+    } else {
+        "headless capture timed out after ${format_wait_limit(limit_ns)} waiting for daemon: $pending"
+    }
+    s.headless_wait_error = .Some(why)
+}
+
+priv fn Shell.note_headless_wait_failure(mut s: Shell, limit_ns: u64, closed: bool) {
+    if s.headless_wait_error is .Some(_) { return }
+    let open = s.open_headless_requests()
+    if open.is_empty() { return }
+    s.record_headless_wait_error(limit_ns, closed, std.text.join(open, ", "))
+}
+
 /// Takes in news until nothing is awaited, or until `limit_ns` are over.
+/// Records a diagnostic in `s.headless_wait_error` when requests remain open after the wait.
 priv fn Shell.wait_for(mut s: Shell, news: std.sync.Channel<News>, limit_ns: u64) -> bool needs { std.sys.Clock } {
-    let until = std.sys.Clock.now() + limit_ns
+    let until = std.sys.Clock.now().saturating_add(limit_ns)
     let any = false
     loop {
+        if s.take_waiting(news) { any = true }
+        if !(s.desk.status is .Connecting) && !s.waits_for_answer() { return any }
         let now = std.sys.Clock.now()
-        if now >= until || !(s.desk.status is .Connecting) && !s.waits_for_answer() { return any }
+        if now >= until {
+            s.note_headless_wait_failure(limit_ns, false)
+            return any
+        }
         let got = news.recv_timeout(until - now)
+        if got is .Err(err) {
+            if s.take_waiting(news) { any = true }
+            if s.desk.status is .Connecting || s.waits_for_answer() {
+                s.note_headless_wait_failure(limit_ns, err is .Closed)
+            }
+            return any
+        }
         let .Ok(one) = move got else { return any }
         s.take_in(move one)
         any = true
@@ -1076,7 +1185,8 @@ priv fn Shell.order(mut s: Shell, orders: std.sync.Channel<Request>, from: Panel
     let is_copy_doc_save = order_is_copy_doc_save(order)
     let id = s.next_id
     s.next_id += 1
-    s.awaited.push(Awaited { id, from, tag: tag.clone(), edits, is_copy_doc_save })
+    let route = zonda_ui.dev.strip_query(order_route(order))
+    s.awaited.push(Awaited { id, from, tag: tag.clone(), route, edits, is_copy_doc_save })
     let _ = orders.send(Request { id, project_dir: project_dir.clone(), order: move order })
 }
 
@@ -1273,7 +1383,7 @@ fn Shell.show_refused(mut s: Shell, project_dir: str, keeps_draft: bool) {
 
 // ---- Dev Mode instrumentation
 
-priv fn panel_id_name(id: PanelId) -> str {
+fn panel_id_name(id: PanelId) -> str {
     match id {
         .Projects => "projects"
         .Layers => "layers"
@@ -1347,6 +1457,7 @@ priv fn shell_msg_name(msg: Msg) -> str {
         .Bar(_) => "Bar"
         .LeftTab(_) => "LeftTab"
         .LeftPane { .. } => "LeftPane"
+        .RightPane { .. } => "RightPane"
         .Tab(_) => "Tab"
         .Splitter { .. } => "Splitter"
         .ResetSplitters => "ResetSplitters"
