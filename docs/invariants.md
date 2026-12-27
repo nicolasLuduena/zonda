@@ -1,0 +1,45 @@
+# Zonda Invariants
+
+Status: normative
+
+**Core rule:** extend the canonical owner; never mirror validation, codecs, security gates, or domain state locally. Query live symbols with `tools/blood map` and `tools/blood show` rather than copying signatures into docs.
+
+## Where each rule lives
+
+| Document | Single owner for |
+|---|---|
+| `AGENTS.md` | Repo-wide agent handbook, workspace layout, Blood inner-loop tooling, machine-sharing rules, traps, and review/clean-room guardrails |
+| `docs/invariants.md` | Normative subsystem ownership map, canonical entry-point symbols, and PR review checklist |
+| `GLOSSARY.md` | Canonical domain vocabulary and prohibited synonyms |
+| `docs/adr/`, `docs/blood/adr/` | Architecture Decision Records explaining why boundaries, security gates, and runtime choices exist |
+| `docs/agents/verification.md` | Threat-model checks, protected test paths, verification suites, and frame/render tolerances |
+| `vendor/README.md` | Pinned Blood commit, vendored `ui` package, and Linux host patch ownership |
+
+## Canonical owners
+
+| Concern | Canonical owner files | Entry-point symbols |
+|---|---|---|
+| Exact rational/Flicks time | `pkg/time/ticks.blood`, `pkg/time/rational.blood` | `Ticks`, `Rational`, `FrameRate`, `TimeRange` |
+| Core document schema & validation | `pkg/doc/project.blood`, `pkg/doc/validate.blood`, `pkg/doc/load.blood`, `pkg/doc/write.blood` | `Project`, `Project.validate`, `load_project_dir`, `save_project_dir`, `write_atomic` |
+| Keyframes, motion & compositing specs | `pkg/doc/keyframe.blood`, `pkg/doc/motion.blood`, `pkg/doc/compositing.blood`, `pkg/doc/eval.blood` | `Keyframe`, `Interpolation`, `ItemMotion`, `BlendMode`, `TrackMatte`, `Track.video_at` |
+| Transaction engine, undo/redo & timeline replay | `pkg/engine/bus.blood`, `pkg/engine/store.blood`, `pkg/engine/apply.blood`, `pkg/engine/history.blood`, `pkg/engine/replay.blood` | `CommandBus`, `ProjectStore`, `apply_command`, `HistoryEntry`, `apply_diff_op` |
+| Protocol & strict JSON codecs | `pkg/proto/command.blood`, `pkg/proto/command_json.blood`, `pkg/proto/diff.blood`, `pkg/proto/diff_codec.blood` | `Command`, `Transaction`, `DocumentDiff`, `DiffOp`, `decode_diff_op` |
+| Fluent BCP-47 i18n catalogs & bundling | `pkg/i18n/catalog.blood`, `pkg/i18n/locale.blood`, `pkg/i18n/bundled.blood`, `pkg/i18n/locales/`, `pkg/i18n/gen_bundled.py` | `Catalog`, `bundled`, `parse_locale`, `Catalog.format_key` |
+| GPU rendering, WGSL allowlist (`#209`) & compositing | `apps/render/scene.blood`, `apps/render/offscreen.blood`, `apps/render/effects.blood`, `apps/render/composite.blood`, `pkg/doc/effect_gate.blood`, `pkg/data/data.blood` | `SceneRenderer`, `OffscreenGpu`, `BuiltinEffect`, `EffectPolicy`, `classify_builtin_digest`, `builtin_effect_wgsl_by_digest`, `CompositeSlotState` |
+| Canvas text shaping & bundled fonts | `apps/text/engine.blood`, `apps/text/layout.blood`, `apps/text/fonts.blood`, `apps/text/project_fonts.blood` | `TextEngine`, `TextEngine.shape_text_layer`, `TextEngine.rasterize_text_layer`, `ProjectFonts`, `FontCache` |
+| Safe media open (`media_open`, never raw `avformat_open_input`) | `apps/media_open/media_open.h`, `apps/media_import/media.blood`, `apps/media_import/consolidate.blood`, `apps/media_import/relink.blood` | `media_open`, `media_open_bounded`, `probe_video`, `probe_audio`, `smart_media_import`, `consolidate_project_media` |
+| Audio mixing & loudness inspection | `apps/mix/mix.blood`, `apps/mix/inspect.blood`, `apps/mix/speech.blood` | `mix_audio_plan`, `mix_pcm_clips`, `inspect_mix`, `AudioMixReport`, `measure_speech` |
+| Export pipeline & linear encoder | `apps/encode/encoder.blood`, `apps/export/pipeline.blood`, `apps/export/readback.blood` | `Mp4Encoder`, `open_project_h264_mp4_encoder`, `run_static_export`, `run_timed_mp4_export`, `ReusableOffscreenTarget` |
+| Localhost daemon auth, `Origin`/`Host`, path-traversal firewall & MCP server | `apps/zondad/security.blood`, `apps/zondad/discovery.blood`, `apps/zondad/routes.blood`, `apps/zondad/mcp/routes.blood`, `apps/zondad/mcp/tools.blood`, `pkg/doc/load.blood`, `pkg/doc/media_path.blood`, `pkg/doc/copy_doc_files.blood`, `pkg/doc/export_path.blood` | `Gate`, `Gate.check`, `write_discovery`, `MCP_PATH`, `Desk.use_tool`, `verify_existing_child_within_root`, `resolve_project_asset_path`, `resolve_copy_doc_path`, `resolve_project_export_path` |
+| ACP agent client & context | `pkg/acp/client.blood`, `pkg/acp/context.blood`, `pkg/acp/project_context.blood` | `AcpSession`, `ClientSessionContext`, `ActiveWorkspaceContext`, `assemble_project_session_context` |
+| UI `Shell`/`Desk`/`Choice`, widget `probe.name` & headless UI inspection | `apps/zonda_ui/shell.blood`, `apps/zonda_ui/desk.blood`, `apps/zonda_ui/choice.blood`, `apps/probe/name.blood`, `apps/probe/stage.blood`, `vendor/blood/pkg/ui/inspect/tape.blood`, `vendor/blood/pkg/ui/inspect/audit.blood`, `vendor/blood/pkg/ui/inspect/layout_lint.blood` | `Shell`, `Desk`, `Choice`, `while_pointed`, `probe.name`, `probe.Stage`, `ui.FakeShell`, `audit_frame_panes`, `LayoutLintConfig` |
+
+## PR review checklist
+
+Judge design, boundaries, and threat model first; delegate mechanical checks (types, ownership, dead code, formatting, lints) to `tools/blood check`, `tools/blood lint`, and CI.
+
+1. **Layer DAG & firewall**: package dependencies flow strictly downward (`docs/adr/0001-crate-dag-and-boundaries.md`); `apps/zonda_ui` never imports `zonda.engine`; pure `pkg/` packages never import UI, windowing, or C FFI without justification.
+2. **Canonical ownership**: changes extend the single owner in the table above rather than adding parallel parsers, allowlists, path checks, or time math.
+3. **Threat model** (`docs/agents/verification.md`): loopback-only bind, `0600` bearer token, `Host`/`Origin` validation, canonical path-traversal checks, bounded untrusted decoding (`@std.Json(deny_unknown_fields)`), WGSL digest allowlist (`#209`), and `media_open` instead of raw `avformat_open_input`.
+4. **Domain & UI contracts**: exact `zonda.time.Ticks` for timed edits, non-destructive source media, Fluent `.ftl` copy (zero hardcoded display strings), preserved `probe.name` identifiers, and verified undo/redo parity.
+5. **Verification & review stop**: targeted tests and required suites ran with built mocks; stop after at most 3 review rounds on mechanical nits unless a real correctness or security defect remains.

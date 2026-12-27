@@ -385,8 +385,14 @@ def ensure_blood_release(
     return blood_bin
 
 
-def clang_info(clang_path: Path) -> tuple[bool, int | None, str]:
-    """Returns (is_apple_clang, major_version, raw_first_line)."""
+_LIBLLVM_LINUX_RE = re.compile(r"^libLLVM(\.so(\.[0-9]+)*|-[0-9]+(\.[0-9]+)*\.so)$")
+_LIBLLVM_MACOS_RE = re.compile(r"^libLLVM(-[0-9]+(\.[0-9]+)*)?\.dylib$")
+
+
+def clang_version_info(
+    clang_path: Path,
+) -> tuple[bool, tuple[int, int, int] | None, int | None, str]:
+    """Returns (is_apple_clang, (major, minor, patch) | None, major | None, raw_first_line)."""
     try:
         res = subprocess.run(
             [str(clang_path), "--version"],
@@ -395,14 +401,19 @@ def clang_info(clang_path: Path) -> tuple[bool, int | None, str]:
             timeout=15,
         )
     except (OSError, subprocess.SubprocessError):
-        return False, None, ""
+        return False, None, None, ""
     if res.returncode != 0:
-        return False, None, ""
+        return False, None, None, ""
     first_line = (res.stdout or res.stderr).splitlines()[0] if (res.stdout or res.stderr) else ""
     is_apple = "Apple clang" in first_line
+    m_full = re.search(r"clang version (\d+)\.(\d+)\.(\d+)", first_line)
+    if m_full:
+        ver = (int(m_full.group(1)), int(m_full.group(2)), int(m_full.group(3)))
+        return is_apple, ver, ver[0], first_line
+    major: int | None = None
     m = re.search(r"clang version (\d+)\.", first_line)
     if m:
-        return is_apple, int(m.group(1)), first_line
+        major = int(m.group(1))
     try:
         dump = subprocess.run(
             [str(clang_path), "-dumpversion"],
@@ -411,12 +422,120 @@ def clang_info(clang_path: Path) -> tuple[bool, int | None, str]:
             timeout=15,
         )
         if dump.returncode == 0:
-            m2 = re.match(r"(\d+)", dump.stdout.strip())
-            if m2:
-                return is_apple, int(m2.group(1)), first_line
+            out = dump.stdout.strip()
+            m3 = re.match(r"(\d+)\.(\d+)\.(\d+)", out)
+            if m3:
+                ver = (int(m3.group(1)), int(m3.group(2)), int(m3.group(3)))
+                return is_apple, ver, ver[0], first_line
+            if major is None:
+                m2 = re.match(r"(\d+)", out)
+                if m2:
+                    major = int(m2.group(1))
     except (OSError, subprocess.SubprocessError):
         pass
-    return is_apple, None, first_line
+    return is_apple, None, major, first_line
+
+
+def clang_info(clang_path: Path) -> tuple[bool, int | None, str]:
+    """Returns (is_apple_clang, major_version, raw_first_line)."""
+    is_apple, _ver, major, first_line = clang_version_info(clang_path)
+    return is_apple, major, first_line
+
+
+def is_llvm_23_1_miscompile(
+    is_apple: bool, version: tuple[int, int, int] | None
+) -> bool:
+    """LLVM/Clang 23.1.0-23.1.6 has a loop-vectorization miscompile at -O2/-O3 (Blood #9336)."""
+    if is_apple or version is None:
+        return False
+    major, minor, patch = version
+    return major == 23 and minor == 1 and 0 <= patch <= 6
+
+
+def find_libllvm(
+    os_name: str,
+    arch: str,
+    preferred_major: int | None = None,
+    search_dirs: list[Path] | None = None,
+) -> Path | None:
+    """Probe standard system locations for libLLVM so Blood can use in-process codegen."""
+    if os_name == "windows":
+        return None
+
+    if search_dirs is None:
+        env_dirs = os.environ.get("ZONDA_LIBLLVM_DIRS")
+        if env_dirs is not None:
+            dirs = [Path(d) for d in env_dirs.split(os.pathsep) if d]
+        elif os_name == "linux":
+            multiarch = "aarch64-linux-gnu" if arch == "arm64" else "x86_64-linux-gnu"
+            dirs = [Path(f"/usr/lib/{multiarch}")]
+            if preferred_major is not None:
+                dirs.append(Path(f"/usr/lib/llvm-{preferred_major}/lib"))
+            for v in (23, 22, 21, 20, 19, 18):
+                if v != preferred_major:
+                    dirs.append(Path(f"/usr/lib/llvm-{v}/lib"))
+            dirs.extend([Path("/usr/lib"), Path("/usr/lib64")])
+        elif os_name == "macos":
+            dirs = [
+                Path("/opt/homebrew/opt/llvm/lib"),
+                Path("/usr/local/opt/llvm/lib"),
+            ]
+        else:
+            return None
+    else:
+        dirs = list(search_dirs)
+
+    if os_name == "macos":
+        for d in dirs:
+            if not d.is_dir():
+                continue
+            cand = d / "libLLVM.dylib"
+            if cand.is_file() and os.access(cand, os.R_OK):
+                return cand
+            for p in sorted(d.glob("libLLVM-*.dylib")):
+                if _LIBLLVM_MACOS_RE.match(p.name) and p.is_file() and os.access(p, os.R_OK):
+                    return p
+        return None
+
+    def _valid_so(p: Path) -> bool:
+        return bool(_LIBLLVM_LINUX_RE.match(p.name)) and p.is_file() and os.access(p, os.R_OK)
+
+    def _match_version(ver: int) -> Path | None:
+        for d in dirs:
+            if not d.is_dir():
+                continue
+            for cand in (
+                d / f"libLLVM-{ver}.so",
+                d / f"libLLVM.so.{ver}",
+                *sorted(d.glob(f"libLLVM.so.{ver}.*")),
+            ):
+                if _valid_so(cand):
+                    return cand
+        return None
+
+    if preferred_major is not None:
+        found = _match_version(preferred_major)
+        if found is not None:
+            return found
+
+    for v in (23, 22, 21, 20, 19, 18):
+        if v == preferred_major:
+            continue
+        found = _match_version(v)
+        if found is not None:
+            return found
+
+    for d in dirs:
+        if not d.is_dir():
+            continue
+        for cand in (
+            d / "libLLVM.so",
+            *sorted(d.glob("libLLVM-*.so")),
+            *sorted(d.glob("libLLVM.so.[0-9]*")),
+        ):
+            if _valid_so(cand):
+                return cand
+    return None
 
 
 def clang_supports_embed(clang_path: Path) -> bool:
@@ -1192,6 +1311,91 @@ def compute_blood_db(cache_dir: Path, workspace: Path) -> Path:
     return cache_dir / "stores" / rel / ".blood"
 
 
+def configure_blood_env(
+    base_env: dict[str, str],
+    *,
+    os_name: str,
+    arch: str,
+    cache_dir: Path,
+    toolchain_dir: Path,
+    blood_bin: Path,
+    clang_path: Path,
+    linker_path: Path | None,
+    macos_clang: Path | None,
+    libllvm_search_dirs: list[Path] | None = None,
+) -> dict[str, str]:
+    """Build the child environment for Blood, preserving caller overrides."""
+    env = base_env.copy()
+
+    tmp_dir = cache_dir / "tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+
+    blood_cache_dir = Path(env.get("BLOOD_CACHE_DIR") or (cache_dir / "blood-cache"))
+    blood_cache_dir.mkdir(parents=True, exist_ok=True)
+    env["BLOOD_CACHE_DIR"] = str(blood_cache_dir)
+
+    if os_name == "windows":
+        env["TMP"] = str(tmp_dir)
+        env["TEMP"] = str(tmp_dir)
+        env["CC"] = str(clang_path)
+        if not env.get("BLOOD_CC"):
+            env["BLOOD_CC"] = str(clang_path)
+        path_prefix: list[str] = [str(blood_bin.parent), str(clang_path.parent)]
+        if linker_path is not None and str(linker_path.parent) not in path_prefix:
+            path_prefix.append(str(linker_path.parent))
+        existing_path = env.get("PATH", "")
+        env["PATH"] = os.pathsep.join(path_prefix + ([existing_path] if existing_path else []))
+        return env
+
+    env["TMPDIR"] = str(tmp_dir)
+    env["HOME"] = str(toolchain_dir / "home")
+
+    probe_cc = Path(env["BLOOD_CC"]) if env.get("BLOOD_CC") else clang_path
+    is_apple, ver_tuple, major, _ = clang_version_info(probe_cc)
+    preferred_major = None if is_apple else major
+
+    libllvm_path: Path | None = None
+    if not env.get("BLOOD_LIBLLVM"):
+        libllvm_path = find_libllvm(
+            os_name,
+            arch,
+            preferred_major=preferred_major,
+            search_dirs=libllvm_search_dirs,
+        )
+        if libllvm_path is not None:
+            env["BLOOD_LIBLLVM"] = str(libllvm_path)
+
+    if not env.get("BLOOD_RELEASE_CC"):
+        needs_guard = is_llvm_23_1_miscompile(is_apple, ver_tuple)
+        if not needs_guard and os_name == "macos" and libllvm_path is not None:
+            sibling_clang = libllvm_path.parent.parent / "bin" / "clang"
+            if sibling_clang.is_file() and sibling_clang != probe_cc:
+                sib_apple, sib_ver, _, _ = clang_version_info(sibling_clang)
+                needs_guard = is_llvm_23_1_miscompile(sib_apple, sib_ver)
+        if needs_guard:
+            env["BLOOD_RELEASE_CC"] = "clang"
+
+    # Do not force BLOOD_CC on Linux or macOS (preserve any caller override): exporting BLOOD_CC
+    # disables Blood 0.0.23's in-process libLLVM backend, while $T/bin is first on PATH so Blood
+    # resolves clang (and the macOS FFmpeg wrapper) and ld.lld cleanly.
+    if os_name == "linux":
+        env["CC"] = str(toolchain_dir / "bin" / "clang")
+        env["PATH"] = f"{toolchain_dir / 'bin'}:{toolchain_dir / 'release'}:/usr/bin"
+    else:
+        # macOS: keep system/Homebrew PATH so xcrun, ld, and codesign resolve cleanly.
+        assert macos_clang is not None
+        env["CC"] = str(macos_clang)
+        path_prefix = [
+            str(toolchain_dir / "bin"),
+            str(toolchain_dir / "release"),
+            str(clang_path.parent),
+        ]
+        existing_path = env.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        env["PATH"] = os.pathsep.join(path_prefix + [existing_path])
+
+    return env
+
+
 def main(argv: list[str]) -> int:
     os_name, arch = detect_platform()
 
@@ -1214,7 +1418,7 @@ def main(argv: list[str]) -> int:
 
     # Maintain symlinks / wrappers in $T/bin (Linux parity with tools/fetch-toolchain;
     # macOS uses a clang wrapper when ZONDA_FFMPEG_DIR is set because Blood strips
-    # CPATH/LIBRARY_PATH when invoking $BLOOD_CC).
+    # CPATH/LIBRARY_PATH when invoking clang).
     macos_clang: Path | None = None
     if os_name == "linux":
         bin_dir = toolchain_dir / "bin"
@@ -1238,48 +1442,29 @@ def main(argv: list[str]) -> int:
     else:
         workspace = repo_root
 
-    env = os.environ.copy()
-    env.update(extra_env)
+    base_env = os.environ.copy()
+    base_env.update(extra_env)
 
-    if not env.get("BLOOD_DB") and is_under(cwd, repo_root.resolve()):
+    if not base_env.get("BLOOD_DB") and is_under(cwd, repo_root.resolve()):
         blood_db = compute_blood_db(cache_dir, workspace)
         blood_db.parent.mkdir(parents=True, exist_ok=True)
-        env["BLOOD_DB"] = str(blood_db)
+        base_env["BLOOD_DB"] = str(blood_db)
 
-    tmp_dir = cache_dir / "tmp"
-    tmp_dir.mkdir(parents=True, exist_ok=True)
+    env = configure_blood_env(
+        base_env,
+        os_name=os_name,
+        arch=arch,
+        cache_dir=cache_dir,
+        toolchain_dir=toolchain_dir,
+        blood_bin=blood_bin,
+        clang_path=clang_path,
+        linker_path=linker_path,
+        macos_clang=macos_clang,
+    )
 
     if os_name == "windows":
-        env["TMP"] = str(tmp_dir)
-        env["TEMP"] = str(tmp_dir)
-        env["CC"] = str(clang_path)
-        env["BLOOD_CC"] = str(clang_path)
-        path_prefix: list[str] = [str(blood_bin.parent), str(clang_path.parent)]
-        if linker_path is not None and str(linker_path.parent) not in path_prefix:
-            path_prefix.append(str(linker_path.parent))
-        existing_path = env.get("PATH", "")
-        env["PATH"] = os.pathsep.join(path_prefix + ([existing_path] if existing_path else []))
         res = subprocess.run([str(blood_bin), *argv], env=env)
         return res.returncode
-
-    env["TMPDIR"] = str(tmp_dir)
-    env["HOME"] = str(toolchain_dir / "home")
-    if os_name == "linux":
-        env["CC"] = str(toolchain_dir / "bin" / "clang")
-        env["BLOOD_CC"] = str(toolchain_dir / "bin" / "clang")
-        env["PATH"] = f"{toolchain_dir / 'bin'}:{toolchain_dir / 'release'}:/usr/bin"
-    else:
-        # macOS: keep system/Homebrew PATH so xcrun, ld, and codesign resolve cleanly.
-        assert macos_clang is not None
-        env["CC"] = str(macos_clang)
-        env["BLOOD_CC"] = str(macos_clang)
-        path_prefix = [
-            str(toolchain_dir / "bin"),
-            str(toolchain_dir / "release"),
-            str(clang_path.parent),
-        ]
-        existing_path = env.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        env["PATH"] = os.pathsep.join(path_prefix + [existing_path])
 
     os.execvpe(str(blood_bin), [str(blood_bin), *argv], env)
     return 0

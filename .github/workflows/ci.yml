@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  merge_group:
 
 permissions:
   contents: read
@@ -62,9 +63,11 @@ jobs:
       - uses: ./.github/actions/setup
       - name: Build zondad, mock_acp, and mock_media_tool
         run: |
+          # Keep zondad in default release optimization for harness/soak and --realtime UI tests;
+          # build pure test mocks with --dev to skip unnecessary -O3 codegen.
           tools/blood build zondad.main -o out/zondad
-          tools/blood build mock_acp.main -o out/zonda-mock-acp
-          tools/blood build mock_media_tool.main -o out/zonda-mock-media-tool
+          tools/blood build --dev mock_acp.main -o out/zonda-mock-acp
+          tools/blood build --dev mock_media_tool.main -o out/zonda-mock-media-tool
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: linux-test-bins
@@ -74,6 +77,12 @@ jobs:
             out/zonda-mock-media-tool
           retention-days: 1
           if-no-files-found: error
+      - name: Save Blood object cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/zonda/blood-cache/objs
+          key: blood-objs-ubuntu-26.04-build-bins-${{ github.sha }}
 
   pure:
     name: Pure packages
@@ -130,6 +139,12 @@ jobs:
           sudo chown "$USER" out
       - name: Test
         run: tools/ci-test apps/render apps/render_check apps/text apps/media_import apps/mix apps/encode apps/encode_check apps/export apps/frames apps/player apps/player_check
+      - name: Save Blood object cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/zonda/blood-cache/objs
+          key: blood-objs-ubuntu-26.04-apps-media-${{ github.sha }}
 
   apps-kit:
     name: Apps (kit and probe)
@@ -145,73 +160,55 @@ jobs:
       - name: Test
         run: tools/ci-test apps/kit apps/kit_gallery apps/probe apps/probe_demo
 
-  apps:
-    name: Apps (${{ matrix.name }})
+  apps-daemon-cli:
+    name: Apps (daemon and CLI)
     needs: [changes, build-linux-test-bins]
-    if: >-
-      ${{ !cancelled() && needs.build-linux-test-bins.result == 'success' && (
-        needs.changes.outputs.apps_daemon_cli != 'false' ||
-        needs.changes.outputs.apps_ui != 'false'
-      ) }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.apps_daemon_cli != 'false' && needs.build-linux-test-bins.result == 'success' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: daemon and CLI
-            gate: apps_daemon_cli
-            packages: apps/zondad apps/zonda_cli apps/mock_acp apps/mock_media_tool
-            shard: ""
-          - name: UI 1/4
-            gate: apps_ui
-            packages: apps/zonda_ui
-            shard: 1/4
-          - name: UI 2/4
-            gate: apps_ui
-            packages: apps/zonda_ui
-            shard: 2/4
-          - name: UI 3/4
-            gate: apps_ui
-            packages: apps/zonda_ui
-            shard: 3/4
-          - name: UI 4/4
-            gate: apps_ui
-            packages: apps/zonda_ui
-            shard: 4/4
     steps:
-      - name: Skip unaffected suite
-        if: needs.changes.outputs[matrix.gate] == 'false'
-        env:
-          SUITE_NAME: ${{ matrix.name }}
-        run: |
-          echo "Skipping Apps ($SUITE_NAME): unaffected by this pull request."
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: needs.changes.outputs[matrix.gate] != 'false'
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup
-        if: needs.changes.outputs[matrix.gate] != 'false'
       - name: Download prebuilt daemon and mock binaries
-        if: needs.changes.outputs[matrix.gate] != 'false'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: linux-test-bins
           path: out
       - name: Restore executable permissions on test binaries
-        if: needs.changes.outputs[matrix.gate] != 'false'
         run: chmod +x out/zondad out/zonda-mock-acp out/zonda-mock-media-tool
       - name: Test
-        if: needs.changes.outputs[matrix.gate] != 'false'
-        env:
-          PACKAGES: ${{ matrix.packages }}
-          CI_TEST_SHARD: ${{ matrix.shard }}
-        run: |
-          read -ra TARGETS <<< "$PACKAGES"
-          tools/ci-test "${TARGETS[@]}"
+        run: tools/ci-test apps/zondad apps/zonda_cli apps/mock_acp apps/mock_media_tool
       - name: Soak check
-        if: needs.changes.outputs[matrix.gate] != 'false' && matrix.name == 'daemon and CLI'
         run: harness/soak/run check out/zondad
+
+  apps-ui:
+    name: Apps (UI ${{ matrix.shard }})
+    needs: [changes, build-linux-test-bins]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.apps_ui != 'false' && needs.build-linux-test-bins.result == 'success' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/4", "2/4", "3/4", "4/4"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - name: Download prebuilt daemon and mock binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-test-bins
+          path: out
+      - name: Restore executable permissions on test binaries
+        run: chmod +x out/zondad out/zonda-mock-acp out/zonda-mock-media-tool
+      - name: Test
+        env:
+          CI_TEST_SHARD: ${{ matrix.shard }}
+        run: tools/ci-test apps/zonda_ui
 
   workflows:
     name: Security of the workflows
@@ -276,6 +273,12 @@ jobs:
       - uses: ./.github/actions/setup
       - name: Build ${{ matrix.target }}
         run: tools/blood build ${{ matrix.entry }} -o out/${{ matrix.target }}
+      - name: Save Blood object cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/zonda/blood-cache/objs
+          key: blood-objs-ubuntu-26.04-programs-${{ matrix.target }}-${{ github.sha }}
 
   cross-platform-pure:
     name: Pure packages (${{ matrix.name }})
@@ -294,6 +297,12 @@ jobs:
             os: windows-latest
             cache_os: windows-x86_64
     steps:
+      - name: Exclude build directories from Windows Defender
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "$env:USERPROFILE\.cache\zonda" -ErrorAction SilentlyContinue
+
       - name: Configure LF line endings on Windows
         if: runner.os == 'Windows'
         shell: pwsh
@@ -311,6 +320,31 @@ jobs:
         with:
           path: ~/.cache/zonda/blood-*/release
           key: blood-toolchain-${{ matrix.cache_os }}-${{ hashFiles('tools/blood.py') }}
+
+      - name: Configure Blood object cache (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.cache/zonda/blood-cache/objs"
+          echo "BLOOD_CACHE_DIR=$HOME/.cache/zonda/blood-cache" >> "$GITHUB_ENV"
+
+      - name: Configure Blood object cache (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cacheDir = Join-Path $env:USERPROFILE '.cache\zonda\blood-cache'
+          New-Item -ItemType Directory -Force -Path (Join-Path $cacheDir 'objs') | Out-Null
+          Add-Content -Path $env:GITHUB_ENV -Value "BLOOD_CACHE_DIR=$cacheDir"
+
+      - name: Restore Blood object cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/zonda/blood-cache/objs
+          key: blood-objs-${{ matrix.cache_os }}-${{ github.sha }}
+          restore-keys: |
+            blood-objs-${{ matrix.cache_os }}-
 
       - name: Verify toolchain prerequisites (macOS)
         if: runner.os == 'macOS'
@@ -388,6 +422,8 @@ jobs:
         if: ${{ !cancelled() && runner.os == 'macOS' }}
         working-directory: pkg
         shell: bash
+        env:
+          BLOOD_TEST_TIMEOUT_MS: "120000"
         run: |
           set -euo pipefail
           ../tools/blood test --slowest 10 time doc proto engine data picture canvas_math caption_styles chats diagnostics i18n layout mask plugins presets redact run_tool secrets skills snapshots tools transcribe
@@ -396,8 +432,17 @@ jobs:
         if: ${{ !cancelled() && runner.os == 'Windows' }}
         working-directory: pkg
         shell: pwsh
+        env:
+          BLOOD_TEST_TIMEOUT_MS: "120000"
         run: |
           python ../tools/blood.py test --slowest 10 time doc proto engine data picture canvas_math caption_styles chats diagnostics i18n layout mask plugins presets redact run_tool secrets skills snapshots tools transcribe
+
+      - name: Save Blood object cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/zonda/blood-cache/objs
+          key: blood-objs-${{ matrix.cache_os }}-pure-${{ github.sha }}
 
   cross-platform-build:
     name: Build and stage (${{ matrix.name }})
@@ -416,6 +461,12 @@ jobs:
             os: windows-latest
             cache_os: windows-x86_64
     steps:
+      - name: Exclude build directories from Windows Defender
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "$env:USERPROFILE\.cache\zonda" -ErrorAction SilentlyContinue
+
       - name: Configure LF line endings on Windows
         if: runner.os == 'Windows'
         shell: pwsh
@@ -449,6 +500,31 @@ jobs:
             ~/.cache/zonda/harfbuzz-*
             ~/.cache/zonda/win-sdks
           key: xp-deps-windows-x86_64-${{ hashFiles('tools/blood.py', 'tools/fetch-harfbuzz.patch', 'tools/fetch-win-sdks.py') }}
+
+      - name: Configure Blood object cache (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.cache/zonda/blood-cache/objs"
+          echo "BLOOD_CACHE_DIR=$HOME/.cache/zonda/blood-cache" >> "$GITHUB_ENV"
+
+      - name: Configure Blood object cache (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cacheDir = Join-Path $env:USERPROFILE '.cache\zonda\blood-cache'
+          New-Item -ItemType Directory -Force -Path (Join-Path $cacheDir 'objs') | Out-Null
+          Add-Content -Path $env:GITHUB_ENV -Value "BLOOD_CACHE_DIR=$cacheDir"
+
+      - name: Restore Blood object cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/zonda/blood-cache/objs
+          key: blood-objs-${{ matrix.cache_os }}-${{ github.sha }}
+          restore-keys: |
+            blood-objs-${{ matrix.cache_os }}-
 
       - name: Provision LLVM and LGPL FFmpeg (macOS)
         if: runner.os == 'macOS'
@@ -562,3 +638,74 @@ jobs:
             --expected-version "$version" `
             --installer "out/bundle/windows/Zonda-$version-windows-x64-setup.exe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Save Blood object cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/zonda/blood-cache/objs
+          key: blood-objs-${{ matrix.cache_os }}-build-${{ github.sha }}
+
+  # Single required check for branch protection and merge queues across selectively skipped PR jobs.
+  ci-merge-gate:
+    name: CI Merge Gate
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    if: always()
+    needs:
+      - changes
+      - build-linux-test-bins
+      - pure
+      - apps-media
+      - apps-kit
+      - apps-daemon-cli
+      - apps-ui
+      - workflows
+      - tools-and-scripts
+      - programs
+      - cross-platform-pure
+      - cross-platform-build
+    steps:
+      - name: Verify all required jobs succeeded or were skipped
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          BUILD_LINUX_TEST_BINS_RESULT: ${{ needs.build-linux-test-bins.result }}
+          PURE_RESULT: ${{ needs.pure.result }}
+          APPS_MEDIA_RESULT: ${{ needs.apps-media.result }}
+          APPS_KIT_RESULT: ${{ needs.apps-kit.result }}
+          APPS_DAEMON_CLI_RESULT: ${{ needs.apps-daemon-cli.result }}
+          APPS_UI_RESULT: ${{ needs.apps-ui.result }}
+          WORKFLOWS_RESULT: ${{ needs.workflows.result }}
+          TOOLS_AND_SCRIPTS_RESULT: ${{ needs.tools-and-scripts.result }}
+          PROGRAMS_RESULT: ${{ needs.programs.result }}
+          CROSS_PLATFORM_PURE_RESULT: ${{ needs.cross-platform-pure.result }}
+          CROSS_PLATFORM_BUILD_RESULT: ${{ needs.cross-platform-build.result }}
+        run: |
+          set -euo pipefail
+          echo "  changes=$CHANGES_RESULT"
+          if [ "$CHANGES_RESULT" != "success" ]; then
+            echo "::error::changes job did not succeed (result=$CHANGES_RESULT)" >&2
+            exit 1
+          fi
+          failed=0
+          for pair in \
+            "build-linux-test-bins:$BUILD_LINUX_TEST_BINS_RESULT" \
+            "pure:$PURE_RESULT" \
+            "apps-media:$APPS_MEDIA_RESULT" \
+            "apps-kit:$APPS_KIT_RESULT" \
+            "apps-daemon-cli:$APPS_DAEMON_CLI_RESULT" \
+            "apps-ui:$APPS_UI_RESULT" \
+            "workflows:$WORKFLOWS_RESULT" \
+            "tools-and-scripts:$TOOLS_AND_SCRIPTS_RESULT" \
+            "programs:$PROGRAMS_RESULT" \
+            "cross-platform-pure:$CROSS_PLATFORM_PURE_RESULT" \
+            "cross-platform-build:$CROSS_PLATFORM_BUILD_RESULT"; do
+            job="${pair%%:*}"
+            res="${pair#*:}"
+            echo "  $job=$res"
+            if [ "$res" != "success" ] && [ "$res" != "skipped" ]; then
+              echo "::error::$job did not succeed (result=$res)" >&2
+              failed=1
+            fi
+          done
+          exit "$failed"

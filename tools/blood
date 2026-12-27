@@ -73,5 +73,101 @@ fi
 
 export TMPDIR=$C/tmp
 [[ -d $TMPDIR ]] || mkdir -p "$TMPDIR"
-export HOME=$T/home CC=$T/bin/clang BLOOD_CC=$T/bin/clang PATH=$T/bin:$T/release:/usr/bin
+export BLOOD_CACHE_DIR=${BLOOD_CACHE_DIR:-$C/blood-cache}
+[[ -d $BLOOD_CACHE_DIR ]] || mkdir -p "$BLOOD_CACHE_DIR"
+
+# Detect Clang/LLVM version (used for matching libLLVM and guarding Blood #9336 on 23.1.0-23.1.6).
+_probe_cc=${BLOOD_CC:-$T/bin/clang}
+_clang_ver=
+_clang_major=
+_clang_out=$("$_probe_cc" --version 2>/dev/null || true)
+if [[ $_clang_out =~ clang[[:space:]]+version[[:space:]]+([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
+    _clang_ver=${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.${BASH_REMATCH[3]}
+    _clang_major=${BASH_REMATCH[1]}
+else
+    _clang_out=$("$_probe_cc" -dumpversion 2>/dev/null || true)
+    if [[ $_clang_out =~ ^([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
+        _clang_ver=${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.${BASH_REMATCH[3]}
+        _clang_major=${BASH_REMATCH[1]}
+    fi
+fi
+
+# LLVM/Clang 23.1.0-23.1.6 has a loop-vectorization miscompile at -O2/-O3 (upstream Blood #9336,
+# fixed in 23.1.7). Route release builds through clang while keeping in-process libLLVM active
+# for dev/test builds, unless the caller explicitly set BLOOD_RELEASE_CC.
+if [[ -z ${BLOOD_RELEASE_CC:-} && $_clang_ver =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+    if (( 10#${BASH_REMATCH[1]} == 23 && 10#${BASH_REMATCH[2]} == 1 && 10#${BASH_REMATCH[3]} <= 6 )); then
+        export BLOOD_RELEASE_CC=clang
+    fi
+fi
+
+# Blood 0.0.23's libllvm/locate.blood checks Debian/Ubuntu paths but misses Arch/Fedora's
+# /usr/lib/libLLVM.so and /usr/lib64/libLLVM.so. Probe standard paths when BLOOD_LIBLLVM is unset,
+# falling back cleanly to clang when no libLLVM shared library is installed.
+_probe_libllvm() {
+    local d cand v
+    local -a dirs=()
+    if [[ -n ${ZONDA_LIBLLVM_DIRS+x} ]]; then
+        [[ -n $ZONDA_LIBLLVM_DIRS ]] && IFS=: read -r -a dirs <<< "$ZONDA_LIBLLVM_DIRS"
+    else
+        dirs=(/usr/lib/x86_64-linux-gnu)
+        [[ -n $_clang_major ]] && dirs+=("/usr/lib/llvm-$_clang_major/lib")
+        for v in 23 22 21 20 19 18; do
+            [[ $v == "$_clang_major" ]] && continue
+            dirs+=("/usr/lib/llvm-$v/lib")
+        done
+        dirs+=(/usr/lib /usr/lib64)
+    fi
+    local _ng_was_set=0
+    shopt -q nullglob && _ng_was_set=1
+    shopt -s nullglob
+    _is_libllvm_so() {
+        local b=${1##*/}
+        [[ -f $1 && -r $1 && $b =~ ^libLLVM(\.so(\.[0-9]+)*|-[0-9]+(\.[0-9]+)*\.so)$ ]]
+    }
+    if [[ -n $_clang_major ]]; then
+        for d in "${dirs[@]}"; do
+            [[ -d $d ]] || continue
+            for cand in "$d/libLLVM-$_clang_major.so" "$d/libLLVM.so.$_clang_major" "$d/libLLVM.so.$_clang_major".*; do
+                if _is_libllvm_so "$cand"; then
+                    (( _ng_was_set )) || shopt -u nullglob
+                    BLOOD_LIBLLVM=$cand
+                    return 0
+                fi
+            done
+        done
+    fi
+    for v in 23 22 21 20 19 18; do
+        [[ $v == "$_clang_major" ]] && continue
+        for d in "${dirs[@]}"; do
+            [[ -d $d ]] || continue
+            for cand in "$d/libLLVM-$v.so" "$d/libLLVM.so.$v" "$d/libLLVM.so.$v".*; do
+                if _is_libllvm_so "$cand"; then
+                    (( _ng_was_set )) || shopt -u nullglob
+                    BLOOD_LIBLLVM=$cand
+                    return 0
+                fi
+            done
+        done
+    done
+    for d in "${dirs[@]}"; do
+        [[ -d $d ]] || continue
+        for cand in "$d/libLLVM.so" "$d/libLLVM-"*.so "$d/libLLVM.so."[0-9]*; do
+            if _is_libllvm_so "$cand"; then
+                (( _ng_was_set )) || shopt -u nullglob
+                BLOOD_LIBLLVM=$cand
+                return 0
+            fi
+        done
+    done
+    (( _ng_was_set )) || shopt -u nullglob
+    return 1
+}
+if [[ -z ${BLOOD_LIBLLVM:-} ]] && _probe_libllvm; then
+    export BLOOD_LIBLLVM
+fi
+
+# Leave BLOOD_CC unset unless the caller set it: exporting BLOOD_CC forces Blood 0.0.23 to disable
+# in-process libLLVM, whereas $T/bin is already first on PATH for clang and ld.lld.
+export HOME=$T/home CC=$T/bin/clang PATH=$T/bin:$T/release:/usr/bin
 exec "$T/release/blood" "$@"
