@@ -426,12 +426,12 @@ int main(void) {
     // instead of re-entering blocking write().
     int pfd[2];
     assert(pipe(pfd) == 0);
+    running = 1;
+    install_signal_handlers();
     pid_t child = fork();
     assert(child >= 0);
     if (child == 0) {
         close(pfd[0]);
-        install_signal_handlers();
-        running = 1;
         size_t big_sz = 256 * 1024;
         uint8_t *big = calloc(1, big_sz);
         assert(big != NULL);
