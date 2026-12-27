@@ -21,11 +21,6 @@ pub const TEXT_SAFE_MARGIN_FONT_RATIO: f32 = 0.25
 /// Minimum safe-margin frame pad in canvas pixels on either axis.
 pub const MIN_TEXT_SAFE_MARGIN_CANVAS_PX: f32 = 6.0
 
-/// Default edge-margin ratio (5% of canvas dimensions) matching `LayoutDiagnosticsConfig::default`.
-pub const DEFAULT_TEXT_SAFE_MARGIN_RATIO: f32 = 0.05
-
-priv const DEG_TO_RAD_F64: f64 = 0.017453292519943295
-
 /// Returns the deterministic element key for a Text layer's safe-margin indicator frame.
 pub fn text_safe_margin_frame_key(layer_id: str) -> str {
     "$TEXT_SAFE_MARGIN_FRAME_KEY_PREFIX$layer_id"
@@ -86,46 +81,6 @@ priv struct ResolvedTextLayer {
     language: str
     style: zonda.doc.TextStyle
     opacity: f32
-}
-
-priv fn find_composition_id_for_page(project: zonda.doc.Project, page: zonda.doc.Page) -> Option<str> {
-    let exact_match: Option<str> = .None
-    let keys = project.compositions.keys()
-    keys.sort()
-    for comp_id in keys {
-        if project.compositions.get_view(comp_id) is .Some(comp) {
-            if comp.body is .Static { pages } {
-                let matched = for p in pages {
-                    if p == page { break true }
-                } else {
-                    false
-                }
-                if matched {
-                    if exact_match is .Some(_) { return .None }
-                    exact_match = .Some(comp_id.clone())
-                }
-            }
-        }
-    }
-    if exact_match is .Some(_) { return exact_match }
-
-    let id_match: Option<str> = .None
-    for comp_id in keys {
-        if project.compositions.get_view(comp_id) is .Some(comp) {
-            if comp.body is .Static { pages } {
-                let matched = for p in pages {
-                    if p.id == page.id { break true }
-                } else {
-                    false
-                }
-                if matched {
-                    if id_match is .Some(_) { return .None }
-                    id_match = .Some(comp_id.clone())
-                }
-            }
-        }
-    }
-    id_match
 }
 
 /// What the layers of a page follow, by the layer. Each layer looking for its own among all of them made a
@@ -265,61 +220,48 @@ pub fn measure_text_natural_size_pure(text: str, style: zonda.doc.TextStyle) -> 
     measure_text_wrapped(text, style, { span => measure_span_fallback(span, style.font_size, style.font_weight) })
 }
 
-priv fn clean_positive_overflow(v: f64) -> f32 {
-    if !std.f64.is_finite(v) || v <= 0.0 { return 0.0 }
-    let out = v.to_f32()
-    if !std.f32.is_finite(out) || out <= 0.0 { 0.0 } else { out }
-}
-
-/// Evaluates `TextOverflow` deltas matching `push_text_overflow` in `blood/pkg/diagnostics/engine.blood`.
+/// Evaluates `TextOverflow` deltas via `zonda.diagnostics.evaluate_scene_layout_diagnostics`.
 priv fn compute_text_overflow_from_size(
+    resolved: ResolvedTextLayer,
     natural_size: [f32; 2],
-    max_width: Option<f32>,
+    page: zonda.doc.Page,
+    layer_id: str,
     transform: zonda.doc.Transform2D,
-    canvas_width: u32,
-    canvas_height: u32,
 ) -> Option<TextOverflowSummary> {
-    let mw = natural_size[0]
-    let mh = natural_size[1]
-    if !std.f32.is_finite(mw) || !std.f32.is_finite(mh) || mw <= 0.0 || mh <= 0.0 { return .None }
-    if canvas_width == 0 || canvas_height == 0 { return .None }
-
-    let abs_sx = std.f32.abs(transform.scale_x).to_f64()
-    let abs_sy = std.f32.abs(transform.scale_y).to_f64()
-    let box_overflow_x: f64 = match max_width {
-        .Some(declared_w) if std.f32.is_finite(declared_w) && declared_w > 0.0 => {
-            std.num.max(mw.to_f64() - declared_w.to_f64(), 0.0) * abs_sx
+    if !std.f32.is_finite(natural_size[0]) || !std.f32.is_finite(natural_size[1])
+        || natural_size[0] <= 0.0 || natural_size[1] <= 0.0
+        || page.width == 0 || page.height == 0 {
+        return .None
+    }
+    let scene = zonda.doc.EvaluatedScene {
+        time_ticks: 0i64,
+        composition_id: "ui-preview",
+        page_id: page.id.clone(),
+        canvas_width: page.width,
+        canvas_height: page.height,
+        output_width: page.width,
+        output_height: page.height,
+        background: zonda.doc.ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8),
+        layers: [.Text(zonda.doc.EvaluatedTextLayer {
+            layer_id: layer_id.clone(),
+            text: resolved.text.clone(),
+            language: resolved.language.clone(),
+            style: resolved.style.clone(),
+            transform,
+            opacity: resolved.opacity,
+        })],
+    }
+    let .Ok(report) = (try zonda.diagnostics.evaluate_scene_layout_diagnostics(
+        scene,
+        zonda.diagnostics.LayoutDiagnosticsConfig.default(),
+        { _, _, _ => natural_size },
+    )) else { return .None }
+    for diag in report.diagnostics {
+        if diag is .TextOverflow { layer_id: did, overflow_x_px, overflow_y_px } && did == layer_id {
+            return .Some(TextOverflowSummary { overflow_x_px, overflow_y_px })
         }
-        _ => 0.0,
     }
-
-    let hw = 0.5 * mw.to_f64() * abs_sx
-    let hh = 0.5 * mh.to_f64() * abs_sy
-    let rad = transform.rotation_deg.to_f64() * DEG_TO_RAD_F64
-    let c = std.f64.abs(std.f64.cos(rad))
-    let s = std.f64.abs(std.f64.sin(rad))
-    let aabb_hw = hw * c + hh * s
-    let aabb_hh = hw * s + hh * c
-    let min_x = transform.x.to_f64() - aabb_hw
-    let max_x = transform.x.to_f64() + aabb_hw
-    let min_y = transform.y.to_f64() - aabb_hh
-    let max_y = transform.y.to_f64() + aabb_hh
-
-    let cw = canvas_width.to_f64()
-    let ch = canvas_height.to_f64()
-    let ratio = DEFAULT_TEXT_SAFE_MARGIN_RATIO.to_f64()
-    let margin_x = cw * ratio
-    let margin_y = ch * ratio
-    let margin_overflow_x = std.num.max(margin_x - min_x, 0.0) + std.num.max(max_x - (cw - margin_x), 0.0)
-    let margin_overflow_y = std.num.max(margin_y - min_y, 0.0) + std.num.max(max_y - (ch - margin_y), 0.0)
-
-    let ox = clean_positive_overflow(std.num.max(box_overflow_x, margin_overflow_x))
-    let oy = clean_positive_overflow(margin_overflow_y)
-    if ox > 0.0 || oy > 0.0 {
-        .Some(TextOverflowSummary { overflow_x_px: ox, overflow_y_px: oy })
-    } else {
-        .None
-    }
+    .None
 }
 
 priv fn lookup_daemon_overflow(
@@ -351,7 +293,7 @@ pub fn evaluate_single_text_layer_overflow_with_measurer(
 ) -> Option<EvaluatedTextMeasurement> {
     let comp_id: Option<str> = match composition_id {
         .Some(cid) => .Some(cid.clone()),
-        .None => find_composition_id_for_page(project, page),
+        .None => zonda.canvas_math.find_composition_id_for_page(project, page),
     }
     let bound = bindings_by_layer(project, comp_id, page.id).get(layer.id) ?? []
     evaluate_with_bindings(project, bound.view_of(), page, layer, effective_transform, daemon_overflows, measure_span)
@@ -407,11 +349,11 @@ priv fn evaluate_sized(
         lookup_daemon_overflow(daemon_overflows, layer_id)
     } else {
         compute_text_overflow_from_size(
+            resolved,
             natural_size,
-            resolved.style.max_width,
+            page,
+            layer_id,
             effective_transform,
-            page.width,
-            page.height,
         )
     }
 

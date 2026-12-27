@@ -347,11 +347,11 @@ test "strips: filmstrip_tiles_show_clips_in_display_orientation" {
                 duration: .Some(zonda.time.Ticks.from_seconds(1i64)?)
             })
 
+            let media = project.media.lookup(id) ?? { assert false; return }
             for from_cache in [false, true] {
-                let strip = load_or_generate_video_filmstrip(
+                let strip = load_or_generate_video_filmstrip_for_media(
                     canonical,
-                    project,
-                    id,
+                    media,
                     zonda.time.ZERO,
                     zonda.time.Ticks.from_seconds(1i64)?,
                     3u32,
@@ -401,15 +401,14 @@ test "strips: timeline_cache_persists_filmstrips_and_waveforms_in_zonda_cache_wi
         let (canonical, project) = make_cache_project(std.path.join(tmp.path(), "CacheStudio"))?
         let video_before = zonda.doc.sha256_file(std.path.join(canonical, "assets/reel.mp4"))?
         let audio_before = zonda.doc.sha256_file(std.path.join(canonical, "assets/voiceover.wav"))?
-        let dur = match project.media.lookup("media-video") {
-            .Some(media) => media.duration ?? zonda.time.Ticks.from_seconds(1i64)?,
-            .None => zonda.time.Ticks.from_seconds(1i64)?,
-        }
+        let video_media = project.media.lookup("media-video") ?? { assert false; return }
+        let overlay_media = project.media.lookup("media-overlay") ?? { assert false; return }
+        let audio_media = project.media.lookup("media-audio") ?? { assert false; return }
+        let dur = video_media.duration ?? zonda.time.Ticks.from_seconds(1i64)?
 
-        let strip1 = load_or_generate_video_filmstrip(
+        let strip1 = load_or_generate_video_filmstrip_for_media(
             canonical,
-            project,
-            "media-video",
+            video_media,
             zonda.time.ZERO,
             dur,
             DEFAULT_FILMSTRIP_TILES,
@@ -425,10 +424,9 @@ test "strips: timeline_cache_persists_filmstrips_and_waveforms_in_zonda_cache_wi
         let png_img = zonda.picture.decode_png_bytes(png_bytes.view_of())?
         assert png_img.width == strip1.width && png_img.height == strip1.height
 
-        let strip2 = load_or_generate_video_filmstrip(
+        let strip2 = load_or_generate_video_filmstrip_for_media(
             canonical,
-            project,
-            "media-video",
+            video_media,
             zonda.time.ZERO,
             dur,
             DEFAULT_FILMSTRIP_TILES,
@@ -438,13 +436,13 @@ test "strips: timeline_cache_persists_filmstrips_and_waveforms_in_zonda_cache_wi
         assert strip2.from_cache
         assert strip2.rgba == strip1.rgba
 
-        let ov = load_or_generate_image_thumbnail(canonical, project, "media-overlay", DEFAULT_THUMB_TILE_WIDTH, DEFAULT_THUMB_TILE_HEIGHT)?
+        let ov = load_or_generate_image_thumbnail_for_media(canonical, overlay_media, DEFAULT_THUMB_TILE_WIDTH, DEFAULT_THUMB_TILE_HEIGHT)?
         assert !ov.from_cache
         assert ov.cache_path.starts_with(std.path.join(canonical, ".zonda/cache/thumbnails/"))
-        let ov2 = load_or_generate_image_thumbnail(canonical, project, "media-overlay", DEFAULT_THUMB_TILE_WIDTH, DEFAULT_THUMB_TILE_HEIGHT)?
+        let ov2 = load_or_generate_image_thumbnail_for_media(canonical, overlay_media, DEFAULT_THUMB_TILE_WIDTH, DEFAULT_THUMB_TILE_HEIGHT)?
         assert ov2.from_cache && ov2.rgba == ov.rgba
 
-        let wf1 = load_or_generate_waveform_peaks(canonical, project, "media-audio", zonda.time.ZERO, dur, DEFAULT_WAVEFORM_BINS)?
+        let wf1 = load_or_generate_waveform_peaks_for_media(canonical, audio_media, zonda.time.ZERO, dur, DEFAULT_WAVEFORM_BINS, mut Heard {}) { _ => false }?
         assert !wf1.from_cache
         assert wf1.peaks.len() == DEFAULT_WAVEFORM_BINS
         let strongest: f32 = 0.0f32
@@ -452,20 +450,23 @@ test "strips: timeline_cache_persists_filmstrips_and_waveforms_in_zonda_cache_wi
         assert strongest > 0.5f32
         assert wf1.cache_path.starts_with(std.path.join(canonical, ".zonda/cache/waveforms/"))
 
-        let wf2 = load_or_generate_waveform_peaks(canonical, project, "media-audio", zonda.time.ZERO, dur, DEFAULT_WAVEFORM_BINS)?
+        let wf2 = load_or_generate_waveform_peaks_for_media(canonical, audio_media, zonda.time.ZERO, dur, DEFAULT_WAVEFORM_BINS, mut Heard {}) { _ => false }?
         assert wf2.from_cache
         assert wf2.peaks.len() == wf1.peaks.len()
         for i in 0..wf1.peaks.len() { assert wf2.peaks[i] == wf1.peaks[i] }
 
         std.sys.Fs.write(wf1.cache_path, std.bytes.of_str("{not valid json"))?
-        let wf3 = load_or_generate_waveform_peaks(canonical, project, "media-audio", zonda.time.ZERO, dur, DEFAULT_WAVEFORM_BINS)?
+        let wf3 = load_or_generate_waveform_peaks_for_media(canonical, audio_media, zonda.time.ZERO, dur, DEFAULT_WAVEFORM_BINS, mut Heard {}) { _ => false }?
         assert !wf3.from_cache
         for i in 0..wf1.peaks.len() { assert wf3.peaks[i] == wf1.peaks[i] }
 
-        let warmed = warm_timeline_media_cache(canonical, project, "comp-reel")
-        assert warmed.filmstrips.contains("clip-v1")
-        assert warmed.filmstrips.contains("clip-ov1")
-        assert warmed.waveforms.contains("clip-a1")
+        let plan = collect_composition_cache_plan(canonical, project, "comp-reel")
+        assert plan.clip_keys.contains("clip-v1")
+        assert plan.clip_keys.contains("clip-ov1")
+        for job in plan.jobs {
+            let res = execute_cache_job(job)
+            assert !res.failed && res.from_disk_cache
+        }
 
         let bad_subdir = try ensure_project_cache_subdir(canonical, "../escape")
         assert bad_subdir is .Err(_)
@@ -488,11 +489,18 @@ test "strips: a photo on a video track gets a still and no filmstrip" {
         project.validate()?
 
         let plan = collect_composition_cache_plan(canonical, project, "comp-reel")
-        assert (plan.clip_keys.lookup("clip-ov1") ?? { assert false; return }).kind is .OverlayImage
+        let ov_key = plan.clip_keys.lookup("clip-ov1") ?? { assert false; return }
+        assert ov_key.kind is .OverlayImage
         assert (plan.clip_keys.lookup("clip-v1") ?? { assert false; return }).kind is .VideoFilmstrip
-        let warmed = warm_timeline_media_cache(canonical, project, "comp-reel")
-        let still = warmed.filmstrips.lookup("clip-ov1") ?? { assert false; return }
-        assert still.width == DEFAULT_THUMB_TILE_WIDTH && still.height == DEFAULT_THUMB_TILE_HEIGHT
+        let found_still = false
+        for job in plan.jobs {
+            if job.key == ov_key {
+                let res = execute_cache_job(job)
+                assert !res.failed && res.width == DEFAULT_THUMB_TILE_WIDTH && res.height == DEFAULT_THUMB_TILE_HEIGHT
+                found_still = true
+            }
+        }
+        assert found_still
     }
 }
 
@@ -703,37 +711,40 @@ test "strips: cache_validation_rejects_bad_params_and_corrupt_cache_recovers" {
         let (canonical, project) = make_cache_project(std.path.join(tmp.path(), "ValidationStudio"))?
         let one_s = zonda.time.Ticks.from_seconds(1i64)?
 
+        let video_media = project.media.lookup("media-video") ?? { assert false; return }
+        let overlay_media = project.media.lookup("media-overlay") ?? { assert false; return }
+        let audio_media = project.media.lookup("media-audio") ?? { assert false; return }
+
         // Invalid filmstrip params
-        assert (try load_or_generate_video_filmstrip(canonical, project, "media-video", zonda.time.ZERO, one_s, 0u32, 48u32, 27u32)) is .Err(_)
-        assert (try load_or_generate_video_filmstrip(canonical, project, "media-video", zonda.time.ZERO, one_s, 33u32, 48u32, 27u32)) is .Err(_)
-        assert (try load_or_generate_video_filmstrip(canonical, project, "media-video", zonda.time.ZERO, one_s, 4u32, 0u32, 27u32)) is .Err(_)
-        assert (try load_or_generate_video_filmstrip(canonical, project, "media-video", zonda.time.Ticks.new(-1i64), one_s, 4u32, 48u32, 27u32)) is .Err(_)
-        assert (try load_or_generate_video_filmstrip(canonical, project, "media-video", zonda.time.ZERO, zonda.time.ZERO, 4u32, 48u32, 27u32)) is .Err(_)
-        assert (try load_or_generate_video_filmstrip(canonical, project, "media-overlay", zonda.time.ZERO, one_s, 4u32, 48u32, 27u32)) is .Err(_)
-        assert (try load_or_generate_video_filmstrip(canonical, project, "missing-media", zonda.time.ZERO, one_s, 4u32, 48u32, 27u32)) is .Err(_)
+        assert (try load_or_generate_video_filmstrip_for_media(canonical, video_media, zonda.time.ZERO, one_s, 0u32, 48u32, 27u32)) is .Err(_)
+        assert (try load_or_generate_video_filmstrip_for_media(canonical, video_media, zonda.time.ZERO, one_s, 33u32, 48u32, 27u32)) is .Err(_)
+        assert (try load_or_generate_video_filmstrip_for_media(canonical, video_media, zonda.time.ZERO, one_s, 4u32, 0u32, 27u32)) is .Err(_)
+        assert (try load_or_generate_video_filmstrip_for_media(canonical, video_media, zonda.time.Ticks.new(-1i64), one_s, 4u32, 48u32, 27u32)) is .Err(_)
+        assert (try load_or_generate_video_filmstrip_for_media(canonical, video_media, zonda.time.ZERO, zonda.time.ZERO, 4u32, 48u32, 27u32)) is .Err(_)
+        assert (try load_or_generate_video_filmstrip_for_media(canonical, overlay_media, zonda.time.ZERO, one_s, 4u32, 48u32, 27u32)) is .Err(_)
 
         // Invalid overlay thumbnail params
-        assert (try load_or_generate_image_thumbnail(canonical, project, "media-overlay", 0u32, 27u32)) is .Err(_)
-        assert (try load_or_generate_image_thumbnail(canonical, project, "media-overlay", 513u32, 27u32)) is .Err(_)
-        assert (try load_or_generate_image_thumbnail(canonical, project, "media-video", 48u32, 27u32)) is .Err(_)
+        assert (try load_or_generate_image_thumbnail_for_media(canonical, overlay_media, 0u32, 27u32)) is .Err(_)
+        assert (try load_or_generate_image_thumbnail_for_media(canonical, overlay_media, 513u32, 27u32)) is .Err(_)
+        assert (try load_or_generate_image_thumbnail_for_media(canonical, video_media, 48u32, 27u32)) is .Err(_)
 
         // Invalid waveform params
-        assert (try load_or_generate_waveform_peaks(canonical, project, "media-audio", zonda.time.ZERO, one_s, 0u64)) is .Err(_)
-        assert (try load_or_generate_waveform_peaks(canonical, project, "media-audio", zonda.time.ZERO, one_s, 4097u64)) is .Err(_)
-        assert (try load_or_generate_waveform_peaks(canonical, project, "media-audio", zonda.time.Ticks.new(-1i64), one_s, 48u64)) is .Err(_)
-        assert (try load_or_generate_waveform_peaks(canonical, project, "media-overlay", zonda.time.ZERO, one_s, 48u64)) is .Err(_)
+        assert (try load_or_generate_waveform_peaks_for_media(canonical, audio_media, zonda.time.ZERO, one_s, 0u64, mut Heard {}) { _ => false }) is .Err(_)
+        assert (try load_or_generate_waveform_peaks_for_media(canonical, audio_media, zonda.time.ZERO, one_s, 4097u64, mut Heard {}) { _ => false }) is .Err(_)
+        assert (try load_or_generate_waveform_peaks_for_media(canonical, audio_media, zonda.time.Ticks.new(-1i64), one_s, 48u64, mut Heard {}) { _ => false }) is .Err(_)
+        assert (try load_or_generate_waveform_peaks_for_media(canonical, overlay_media, zonda.time.ZERO, one_s, 48u64, mut Heard {}) { _ => false }) is .Err(_)
 
         // Cache hit with corrupt/wrong-dimension PNG falls back to regeneration.
-        let strip = load_or_generate_video_filmstrip(canonical, project, "media-video", zonda.time.ZERO, one_s, 2u32, 16u32, 12u32)?
+        let strip = load_or_generate_video_filmstrip_for_media(canonical, video_media, zonda.time.ZERO, one_s, 2u32, 16u32, 12u32)?
         std.sys.Fs.write(strip.cache_path, std.bytes.of_str("not a png"))?
-        let regenerated = load_or_generate_video_filmstrip(canonical, project, "media-video", zonda.time.ZERO, one_s, 2u32, 16u32, 12u32)?
+        let regenerated = load_or_generate_video_filmstrip_for_media(canonical, video_media, zonda.time.ZERO, one_s, 2u32, 16u32, 12u32)?
         assert !regenerated.from_cache
         assert regenerated.width == 32u32 && regenerated.height == 12u32
 
         // Corrupt waveform JSON (wrong schema / out-of-range / unknown field) regenerates.
-        let wf = load_or_generate_waveform_peaks(canonical, project, "media-audio", zonda.time.ZERO, one_s, 4u64)?
+        let wf = load_or_generate_waveform_peaks_for_media(canonical, audio_media, zonda.time.ZERO, one_s, 4u64, mut Heard {}) { _ => false }?
         std.sys.Fs.write(wf.cache_path, std.bytes.of_str("{\"schema_version\":1,\"media_sha256\":\"x\",\"source_in_ticks\":0,\"source_duration_ticks\":1,\"bin_count\":4,\"peaks\":[0.1,2.0,0.2,0.3]}"))?
-        let wf_bad = load_or_generate_waveform_peaks(canonical, project, "media-audio", zonda.time.ZERO, one_s, 4u64)?
+        let wf_bad = load_or_generate_waveform_peaks_for_media(canonical, audio_media, zonda.time.ZERO, one_s, 4u64, mut Heard {}) { _ => false }?
         assert !wf_bad.from_cache
 
         // Path traversal and symlink escape rejected.
@@ -1053,9 +1064,8 @@ test "strips: a sound of more than ten minutes has a waveform" {
         save_sound("$dir/assets/long.wav", 660, 600, 660)?
         let bytes = std.sys.Fs.read("$dir/assets/long.wav")?
         let length = zonda.time.Ticks.from_seconds(660)?
-        let project = zonda.doc.Project.new("Long", "2026-12-16T00:00:00Z")?
-        project.media.insert("m", zonda.doc.SmartMedia { id: "m", kind: .Audio, storage: .CopiedAsset, asset_path: "assets/long.wav", sha256: zonda.doc.sha256_bytes(bytes.view_of()), size_bytes: bytes.len(), width: 0, height: 0, duration: .Some(length) })
-        let wave = load_or_generate_waveform_peaks(dir, project, "m", zonda.time.ZERO, length, 22)?
+        let media = zonda.doc.SmartMedia { id: "m", kind: .Audio, storage: .CopiedAsset, asset_path: "assets/long.wav", sha256: zonda.doc.sha256_bytes(bytes.view_of()), size_bytes: bytes.len(), width: 0, height: 0, duration: .Some(length) }
+        let wave = load_or_generate_waveform_peaks_for_media(dir, media, zonda.time.ZERO, length, 22, mut Heard {}) { _ => false }?
         assert wave.peaks.len() == 22
         for i in 0u64..19 { assert wave.peaks[i] < 0.05f32 }
         assert wave.peaks[20] > 0.6f32 && wave.peaks[21] > 0.6f32

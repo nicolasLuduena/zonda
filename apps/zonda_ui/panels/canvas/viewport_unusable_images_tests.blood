@@ -1,9 +1,7 @@
 /// Translated from `crates/zonda-ui/tests/viewport_unusable_images.rs`:
 /// an image file that cannot be refreshed keeps its last picture on the canvas, and does not
-/// stop other images from being drawn.
-///
-/// Note: `the_canvas_comes_back_when_a_refresh_failed_for_another_reason` is translated without
-/// the custom-shader part that depended on file-backed WGSL shaders removed by #209.
+/// stop other images from being drawn — verified against the production `render.SceneRenderer`
+/// and `panels/canvas` `render-frame` state machine.
 namespace zonda_ui.panels.canvas
 
 priv const UNUSABLE_SIDE: u32 = 64u32
@@ -31,16 +29,17 @@ priv fn make_unusable_png(color: [u8; 4]) -> Vec<u8> fails { zonda.picture.Pictu
 
 priv fn unusable_asset(name: str) -> str { "assets/$name.png" }
 
-priv struct UnusableCanvas {
-    root: str
-    active: ActiveStaticCanvas
-    cache: ViewportImageCache
+priv fn write_unusable_asset(project_dir: str, name: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(project_dir, unusable_asset(name))
+    let tmp = "$path.tmp"
+    let buf: Vec<u8> = [b for b in bytes]
+    std.sys.Fs.write(tmp, buf)?
+    std.sys.Fs.rename(tmp, path)?
 }
 
-priv fn UnusableCanvas.open(tag: str, order: [str; 2], max_tex: u32 = 8_192u32) -> UnusableCanvas
-    needs { std.sys.Env, std.sys.Fs, std.sys.Clock }
+priv fn setup_unusable_scene(root: str, order: [str; 2]) -> ActiveStaticCanvas
+    needs { std.sys.Fs }
     fails { std.sys.IoError, zonda.doc.DocError, zonda.picture.PictureError } {
-    let root = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "zonda-u3-unusable-$tag-${std.sys.Clock.now()}")
     let proj_dir = std.path.join(root, "project")
     std.sys.Fs.make_dir_all(std.path.join(proj_dir, "assets"))?
     let project = zonda.doc.Project.new("Unusable Images", "2026-12-22T10:00:00Z")?
@@ -90,92 +89,132 @@ priv fn UnusableCanvas.open(tag: str, order: [str; 2], max_tex: u32 = 8_192u32) 
     let .Some(active) = evaluate_active_static_canvas(proj_dir, project, 1, .None, .Some("comp"), .None) else {
         fail zonda.doc.DocError.InvalidField { field: "canvas", reason: "expected active static canvas" }
     }
-    UnusableCanvas { root, active, cache: ViewportImageCache.new(max_tex) }
+    active
 }
 
-priv fn UnusableCanvas.close(c: UnusableCanvas) needs { std.sys.Fs } {
-    let _ = try std.sys.Fs.remove_tree(c.root)
-}
-
-priv fn UnusableCanvas.filter_backmost(mut c: UnusableCanvas) {
-    let .Some(first) = c.active.scene.layers.try_remove(0) else { return }
-    let image = match move first {
-        .Image(img) => move img,
-        other => { let _ = try c.active.scene.layers.insert(0, move other); return },
-    }
-    let passes: Vec<zonda.doc.EvaluatedShaderPass> = []
-    for i in 0u64..2 {
-        passes.push(zonda.doc.EvaluatedShaderPass {
-            binding_id: "fx-$i",
-            shader_id: "color-grade",
-            kind: .Filter,
-            source: .Inline { wgsl: "/* pass-through */" },
-            expected_sha256: .None,
-            uniform_params: [[0.0; 4]; 4],
-        })
-    }
-    let _ = try c.active.scene.layers.insert(0, .Filtered(zonda.doc.EvaluatedFilteredLayer {
-        source: .Image(move image),
-        filters: move passes,
-    }))
-}
-
-priv fn UnusableCanvas.write_asset(c: UnusableCanvas, name: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let path = std.path.join(c.active.project_dir, unusable_asset(name))
-    let tmp = "$path.tmp"
-    let buf: Vec<u8> = [b for b in bytes]
-    std.sys.Fs.write(tmp, buf)?
-    std.sys.Fs.rename(tmp, path)?
-}
-
-priv fn UnusableCanvas.remove_asset(c: UnusableCanvas, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.remove_tree(std.path.join(c.active.project_dir, unusable_asset(name)))?
-}
-
-/// Draws the canvas and returns the RGBA colors at the center of the left (`a`) and right (`b`) images.
-priv fn UnusableCanvas.draw(mut c: UnusableCanvas) -> [[u8; 4]; 2] needs { std.sys.Fs } {
-    let key = "${c.active.project_dir}|${c.active.composition_id}|${c.active.page_id}|${c.active.revision}"
-    c.cache.prepare_scene(c.active.project_dir, key, c.active.scene)
-    let .Some(buf) = c.cache.compose_scene_rgba(c.active.scene) else {
-        return [[0u8, 0u8, 0u8, 0u8], [0u8, 0u8, 0u8, 0u8]]
-    }
+priv fn sample_pair(buf: render.RgbaImageBuffer) -> [[u8; 4]; 2] {
     let w = (UNUSABLE_SIDE * 2).to_u64()
     let row_off = (UNUSABLE_SIDE / 2).to_u64() * w
     let left_idx = (row_off + 32) * 4
     let right_idx = (row_off + 96) * 4
-    let left = [buf.pixels[left_idx], buf.pixels[left_idx + 1], buf.pixels[left_idx + 2], buf.pixels[left_idx + 3]]
-    let right = [buf.pixels[right_idx], buf.pixels[right_idx + 1], buf.pixels[right_idx + 2], buf.pixels[right_idx + 3]]
-    [left, right]
+    [
+        [buf.pixels[left_idx], buf.pixels[left_idx + 1], buf.pixels[left_idx + 2], buf.pixels[left_idx + 3]],
+        [buf.pixels[right_idx], buf.pixels[right_idx + 1], buf.pixels[right_idx + 2], buf.pixels[right_idx + 3]],
+    ]
 }
 
 test "an edited image shows while the image behind it is missing" {
-    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.Clock.Live } {
-        let canvas = UnusableCanvas.open("behind", ["b", "a"])?
-        defer canvas.close()
-        assert canvas.draw() == [UNUSABLE_RED, UNUSABLE_BLUE]
-        canvas.remove_asset("b")?
+    provide {
+        std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live,
+        render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles,
+    } {
+        let root = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "zonda-u3-unusable-behind-${std.sys.Clock.now()}")
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let active = setup_unusable_scene(root, ["b", "a"])?
+        let frame = render.EvaluatedFrame.from_scene(render.EvaluatedScene.from_doc(active.scene))
+        let gpu = render.OffscreenGpu.new()?
+        let renderer = render.SceneRenderer.new()
+        let _ = renderer.ensure_device(gpu.device_key(), gpu.device())
+        defer {
+            renderer.release_gpu()
+            gpu.close()
+        }
+
+        assert sample_pair(gpu.render_frame_rgba(mut renderer, active.project_dir, frame)?) == [UNUSABLE_RED, UNUSABLE_BLUE]
+
+        std.sys.Fs.remove_tree(std.path.join(active.project_dir, unusable_asset("b")))?
         let green = make_unusable_png(UNUSABLE_GREEN)?
-        canvas.write_asset("a", green.view_of())?
-        assert canvas.draw() == [UNUSABLE_GREEN, UNUSABLE_BLUE]
+        write_unusable_asset(active.project_dir, "a", green.view_of())?
+        assert sample_pair(gpu.render_frame_rgba(mut renderer, active.project_dir, frame)?) == [UNUSABLE_GREEN, UNUSABLE_BLUE]
+
         let red = make_unusable_png(UNUSABLE_RED)?
-        canvas.write_asset("b", red.view_of())?
-        assert canvas.draw() == [UNUSABLE_GREEN, UNUSABLE_RED]
+        write_unusable_asset(active.project_dir, "b", red.view_of())?
+        assert sample_pair(gpu.render_frame_rgba(mut renderer, active.project_dir, frame)?) == [UNUSABLE_GREEN, UNUSABLE_RED]
     }
 }
 
 test "a half written jpeg keeps the last picture" {
-    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.Clock.Live } {
-        let canvas = UnusableCanvas.open("halfjpg", ["a", "b"])?
-        defer canvas.close()
-        assert canvas.draw() == [UNUSABLE_RED, UNUSABLE_BLUE]
+    provide {
+        std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live,
+        render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles,
+    } {
+        let root = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "zonda-u3-unusable-halfjpg-${std.sys.Clock.now()}")
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let active = setup_unusable_scene(root, ["a", "b"])?
+        let frame = render.EvaluatedFrame.from_scene(render.EvaluatedScene.from_doc(active.scene))
+        let gpu = render.OffscreenGpu.new()?
+        let renderer = render.SceneRenderer.new()
+        let _ = renderer.ensure_device(gpu.device_key(), gpu.device())
+        defer {
+            renderer.release_gpu()
+            gpu.close()
+        }
+
+        assert sample_pair(gpu.render_frame_rgba(mut renderer, active.project_dir, frame)?) == [UNUSABLE_RED, UNUSABLE_BLUE]
 
         let white_buf = make_unusable_solid(UNUSABLE_SIDE, UNUSABLE_SIDE, UNUSABLE_WHITE)?
         let jpeg = zonda.picture.encode_jpg_bytes(white_buf, 90u8)?
         assert jpeg.len() > 20
-        canvas.write_asset("a", jpeg.view_of()[..jpeg.len() - 20])?
-        assert canvas.draw() == [UNUSABLE_RED, UNUSABLE_BLUE]
+        write_unusable_asset(active.project_dir, "a", jpeg.view_of()[..jpeg.len() - 20])?
+        assert sample_pair(gpu.render_frame_rgba(mut renderer, active.project_dir, frame)?) == [UNUSABLE_RED, UNUSABLE_BLUE]
 
-        canvas.write_asset("a", jpeg.view_of())?
-        assert canvas.draw() == [UNUSABLE_WHITE, UNUSABLE_BLUE]
+        write_unusable_asset(active.project_dir, "a", jpeg.view_of())?
+        assert sample_pair(gpu.render_frame_rgba(mut renderer, active.project_dir, frame)?) == [UNUSABLE_WHITE, UNUSABLE_BLUE]
     }
+}
+
+test "canvas State preserves last usable frame_buffer when subsequent render-frame reply is unusable" {
+    let proj = zonda.doc.Project.from_json_str(CAROUSEL_JSON)?
+    let stage = sz_stage_from_project(proj, "/projects/UnusableReply", "en", .EditorFirst)?
+    let desk = stage.app.desk
+    let state = stage.app.panels.canvas
+    let out = zonda_ui.Out.new()
+
+    // First valid render-frame reply populates frame_buffer and frame_sha256.
+    let good_png = make_solid_rgba_png(320u32, 240u32, UNUSABLE_RED)?
+    let good_sha = zonda.doc.sha256_bytes(good_png.view_of())
+    let good_reply = make_render_frame_reply_json(
+        "/projects/UnusableReply",
+        "deliv-carousel",
+        "comp-carousel",
+        0,
+        false,
+        320u32,
+        240u32,
+        ".zonda/cache/qa/good.png",
+        good_png.len(),
+        good_sha,
+        .Some(encode_b64_for_test(good_png.view_of())),
+    )
+    state.in_flight_seq = .Some(1u64)
+    state.render_in_flight = true
+    hear(mut state, .Answer { tag: "canvas-render-frame-1", result: .Ok(good_reply) }, desk, mut out)
+    assert state.frame_buffer is .Some(_)
+    assert state.frame_sha256 == .Some(good_sha.clone())
+    assert state.frame_error is .None
+
+    // Subsequent corrupt PNG reply records frame_error while preserving the previous usable buffer.
+    let corrupt_bytes: [u8; 8] = [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0u8, 0u8, 0u8, 0u8]
+    let corrupt_sha = zonda.doc.sha256_bytes(corrupt_bytes)
+    let bad_reply = make_render_frame_reply_json(
+        "/projects/UnusableReply",
+        "deliv-carousel",
+        "comp-carousel",
+        0,
+        false,
+        320u32,
+        240u32,
+        ".zonda/cache/qa/bad.png",
+        corrupt_bytes.len,
+        corrupt_sha,
+        .Some(encode_b64_for_test(corrupt_bytes)),
+    )
+    state.in_flight_seq = .Some(2u64)
+    state.render_in_flight = true
+    hear(mut state, .Answer { tag: "canvas-render-frame-2", result: .Ok(bad_reply) }, desk, mut out)
+    assert state.frame_error is .Some(_)
+    assert state.frame_buffer is .Some(_)
+    assert state.frame_sha256 == .Some(good_sha)
 }

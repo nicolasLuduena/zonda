@@ -199,38 +199,6 @@ pub fn ticks_to_normalized(ticks: zonda.time.Ticks, duration: zonda.time.Ticks) 
     std.f64.clamp(clamped.to_f64() / dur.to_f64(), 0.0, 1.0).to_f32()
 }
 
-/// Formats exact `Ticks` as `HH:MM:SS.mmm` using overflow-safe 128-bit integer arithmetic,
-/// matching `format_timecode` in `crates/zonda-ui/src/playback.rs`.
-pub fn format_timecode(ticks: zonda.time.Ticks) -> str {
-    let raw = ticks.as_i64()
-    let clamped: u64 = if raw <= 0i64 { 0u64 } else { raw.to_u64() }
-    let tps: u64 = zonda.time.TICKS_PER_SECOND.to_u64()
-    let prod = std.u64.mul_wide(clamped, 1000u64)
-    let half = tps / 2u64
-    let lo = prod.lo.wrapping_add(half)
-    let hi = prod.hi + (if lo < prod.lo { 1u64 } else { 0u64 })
-    let div_res: Option<(u64, u64)> = try std.u64.div_rem_wide(std.u64.Wide { hi, lo }, tps)
-    let total_ms: u64 = match div_res {
-        .Some((q, _)) => q
-        .None => 0u64
-    }
-    let ms = total_ms % 1000u64
-    let total_secs = total_ms / 1000u64
-    let secs = total_secs % 60u64
-    let total_mins = total_secs / 60u64
-    let mins = total_mins % 60u64
-    let hours = total_mins / 60u64
-    "${pad2(hours)}:${pad2(mins)}:${pad2(secs)}.${pad3(ms)}"
-}
-
-priv fn pad2(v: u64) -> str {
-    if v < 10u64 { "0$v" } else { "$v" }
-}
-
-priv fn pad3(v: u64) -> str {
-    if v < 10u64 { "00$v" } else if v < 100u64 { "0$v" } else { "$v" }
-}
-
 /// Builds an ordered multi-track `TimelineSnapshot` covering all four canonical lane types
 /// (`Video`, `Overlay`, `Audio`, `Captions`) for a timed Composition.
 ///
@@ -466,26 +434,86 @@ priv fn find_track_and_clip(
     .None
 }
 
-priv fn clip_timeline_range(clip: zonda.doc.Clip) -> Option<zonda.time.TimeRange> {
-    let res = try zonda.time.TimeRange.from_start_duration(clip.timeline_in, clip.duration)
-    match res {
+priv struct ClipSpan {
+    id: str
+    timeline_in: zonda.time.Ticks
+    duration: zonda.time.Ticks
+}
+
+priv struct ResolvedClipInfo {
+    clip: ClipSpan
+    source_in: zonda.time.Ticks
+    playback_rate: zonda.time.Rational
+    source_len: SourceLength
+    keep_source_in_zero: bool
+    peers: Vec<ClipSpan>
+}
+
+priv fn span_range(timeline_in: zonda.time.Ticks, duration: zonda.time.Ticks) -> Option<zonda.time.TimeRange> {
+    match (try zonda.time.TimeRange.from_start_duration(timeline_in, duration)) {
         .Ok(r) => .Some(r)
         .Err(_) => .None
     }
 }
 
-priv fn has_track_overlap(
-    track: zonda.doc.Track,
+priv fn clip_timeline_range(clip: zonda.doc.Clip) -> Option<zonda.time.TimeRange> {
+    span_range(clip.timeline_in, clip.duration)
+}
+
+priv fn track_spans(clips: [zonda.doc.Clip]) -> Vec<ClipSpan> {
+    [ClipSpan { id: c.id.clone(), timeline_in: c.timeline_in, duration: c.duration } for c in clips]
+}
+
+priv fn audio_track_spans(clips: [zonda.doc.AudioClip]) -> Vec<ClipSpan> {
+    [ClipSpan { id: c.id.clone(), timeline_in: c.timeline_in, duration: c.duration } for c in clips]
+}
+
+priv fn has_span_overlap(
+    peers: [ClipSpan],
     exclude_clip_id: str,
     candidate: zonda.time.TimeRange,
 ) -> bool {
-    for other in track.clips {
+    for other in peers {
         if other.id == exclude_clip_id { continue }
-        if clip_timeline_range(other) is .Some(other_range) && other_range.intersects(candidate) {
+        if span_range(other.timeline_in, other.duration) is .Some(other_range) && other_range.intersects(candidate) {
             return true
         }
     }
     false
+}
+
+priv fn resolve_clip_info(
+    project: zonda.doc.Project,
+    composition_id: str,
+    timeline: zonda.doc.Timeline,
+    track_id: str,
+    clip_id: str,
+    is_audio: bool,
+) -> Option<ResolvedClipInfo> {
+    if is_audio {
+        let .Some((track, clip)) = find_audio_track_and_clip(project, composition_id, track_id, clip_id) else { return .None }
+        let src_len: SourceLength = match project.media.get_view(clip.media_id) {
+            .Some(media) => match media.duration { .Some(long) => .Ends(long), .None => .Endless }
+            .None => .Unknown
+        }
+        return .Some(ResolvedClipInfo {
+            clip: ClipSpan { id: clip.id.clone(), timeline_in: clip.timeline_in, duration: clip.duration },
+            source_in: clip.source_in,
+            playback_rate: clip.playback_rate,
+            source_len: src_len,
+            keep_source_in_zero: false,
+            peers: audio_track_spans(track.clips.view_of()),
+        })
+    }
+    let .Some((track, clip)) = find_track_and_clip(project, composition_id, timeline, track_id, clip_id) else { return .None }
+    .Some(ResolvedClipInfo {
+        clip: ClipSpan { id: clip.id.clone(), timeline_in: clip.timeline_in, duration: clip.duration },
+        source_in: clip.source_in,
+        playback_rate: clip.playback_rate,
+        source_len: source_length(project, track.kind, clip),
+        keep_source_in_zero: is_track_photo(project, track.kind, clip),
+        peers: track_spans(track.clips.view_of()),
+    })
 }
 
 priv fn exact_scaled_ticks(delta: zonda.time.Ticks, rate: zonda.time.Rational) -> Option<zonda.time.Ticks> {
@@ -517,6 +545,99 @@ priv fn source_length(project: zonda.doc.Project, kind: zonda.doc.TrackKind, cli
     }
 }
 
+priv fn source_bounds_fit_len(
+    src_len: SourceLength,
+    playback_rate: zonda.time.Rational,
+    new_duration: zonda.time.Ticks,
+    new_source_in: zonda.time.Ticks,
+) -> bool {
+    if new_duration.as_i64() <= 0i64 || new_source_in.as_i64() < 0i64 {
+        return false
+    }
+    let .Some(scaled) = exact_scaled_ticks(new_duration, playback_rate) else {
+        return false
+    }
+    if scaled.as_i64() <= 0i64 {
+        return false
+    }
+    if (try new_source_in.checked_add(scaled)).is_err() {
+        return false
+    }
+    match src_len {
+        .Unknown => return false
+        .Endless => {}
+        .Ends(long) => {
+            let fits = try zonda.doc.source_fits(new_source_in, new_duration, playback_rate, long)
+            if !(fits is .Ok(true)) { return false }
+        }
+    }
+    true
+}
+
+priv fn validate_move_ticks(
+    timeline_dur: zonda.time.Ticks,
+    clip: ClipSpan,
+    dest_peers: [ClipSpan],
+    allow_same_start: bool,
+    new_timeline_in: zonda.time.Ticks,
+) -> bool {
+    if new_timeline_in.as_i64() < 0i64 { return false }
+    if !allow_same_start && new_timeline_in.as_i64() == clip.timeline_in.as_i64() { return false }
+    let .Ok(new_range) = (try zonda.time.TimeRange.from_start_duration(new_timeline_in, clip.duration)) else { return false }
+    new_range.end.as_i64() <= timeline_dur.as_i64() && !has_span_overlap(dest_peers, clip.id, new_range)
+}
+
+priv fn validate_trim_in_ticks(
+    timeline_dur: zonda.time.Ticks,
+    info: ResolvedClipInfo,
+    new_timeline_in: zonda.time.Ticks,
+) -> Option<(zonda.time.Ticks, zonda.time.Ticks)> {
+    let .Some(range) = span_range(info.clip.timeline_in, info.clip.duration) else { return .None }
+    if new_timeline_in.as_i64() < 0i64
+        || new_timeline_in.as_i64() >= range.end.as_i64()
+        || new_timeline_in.as_i64() == range.start.as_i64() {
+        return .None
+    }
+    let .Ok(new_duration) = (try range.end.checked_sub(new_timeline_in)) else { return .None }
+    let new_source_in = if info.keep_source_in_zero {
+        zonda.time.ZERO
+    } else if new_timeline_in.as_i64() > range.start.as_i64() {
+        let .Ok(delta) = (try new_timeline_in.checked_sub(range.start)) else { return .None }
+        let .Some(src_delta) = exact_scaled_ticks(delta, info.playback_rate) else { return .None }
+        let .Ok(s) = (try info.source_in.checked_add(src_delta)) else { return .None }
+        s
+    } else {
+        let .Ok(delta) = (try range.start.checked_sub(new_timeline_in)) else { return .None }
+        let .Some(src_delta) = exact_scaled_ticks(delta, info.playback_rate) else { return .None }
+        let .Ok(s) = (try info.source_in.checked_sub(src_delta)) else { return .None }
+        s
+    }
+    if new_source_in.as_i64() < 0i64 { return .None }
+    let .Ok(new_range) = (try zonda.time.TimeRange.from_start_duration(new_timeline_in, new_duration)) else { return .None }
+    if new_range.end.as_i64() > timeline_dur.as_i64() || has_span_overlap(info.peers.view_of(), info.clip.id, new_range) {
+        return .None
+    }
+    if !source_bounds_fit_len(info.source_len, info.playback_rate, new_duration, new_source_in) {
+        return .None
+    }
+    .Some((new_duration, new_source_in))
+}
+
+priv fn validate_trim_out_ticks(
+    timeline_dur: zonda.time.Ticks,
+    info: ResolvedClipInfo,
+    new_duration: zonda.time.Ticks,
+) -> bool {
+    if new_duration.as_i64() <= 0i64 || new_duration.as_i64() == info.clip.duration.as_i64() {
+        return false
+    }
+    let .Ok(new_range) = (try zonda.time.TimeRange.from_start_duration(info.clip.timeline_in, new_duration)) else { return false }
+    if new_range.end.as_i64() > timeline_dur.as_i64() || has_span_overlap(info.peers.view_of(), info.clip.id, new_range) {
+        return false
+    }
+    source_bounds_fit_len(info.source_len, info.playback_rate, new_duration, info.source_in)
+}
+
 priv fn source_bounds_fit(
     project: zonda.doc.Project,
     track_kind: zonda.doc.TrackKind,
@@ -524,29 +645,7 @@ priv fn source_bounds_fit(
     new_duration: zonda.time.Ticks,
     new_source_in: zonda.time.Ticks,
 ) -> bool {
-    if new_duration.as_i64() <= 0i64 || new_source_in.as_i64() < 0i64 {
-        return false
-    }
-    let .Some(scaled) = exact_scaled_ticks(new_duration, clip.playback_rate) else {
-        return false
-    }
-    if scaled.as_i64() <= 0i64 {
-        return false
-    }
-    let out_res = try new_source_in.checked_add(scaled)
-    let .Ok(source_out) = out_res else {
-        return false
-    }
-
-    match source_length(project, track_kind, clip) {
-        .Unknown => return false
-        .Endless => {}
-        .Ends(long) => {
-            let fits = try zonda.doc.source_fits(new_source_in, new_duration, clip.playback_rate, long)
-            if !(fits is .Ok(true)) { return false }
-        }
-    }
-    true
+    source_bounds_fit_len(source_length(project, track_kind, clip), clip.playback_rate, new_duration, new_source_in)
 }
 
 priv fn make_single_tx(tx_label: str, move cmd: zonda.proto.Command) -> Option<zonda.proto.Transaction> {
@@ -620,46 +719,8 @@ pub fn build_trim_clip_in_transaction(
     tx_label: str,
 ) -> Option<zonda.proto.Transaction> {
     let .Some(timeline) = get_timed_timeline(project, composition_id) else { return .None }
-    let .Some((track, clip)) = find_track_and_clip(project, composition_id, timeline, track_id, clip_id) else { return .None }
-    let .Some(range) = clip_timeline_range(clip) else { return .None }
-
-    if new_timeline_in.as_i64() < 0i64
-        || new_timeline_in.as_i64() >= range.end.as_i64()
-        || new_timeline_in.as_i64() == range.start.as_i64() {
-        return .None
-    }
-    let dur_res = try range.end.checked_sub(new_timeline_in)
-    let .Ok(new_duration) = dur_res else { return .None }
-
-    let new_source_in = if is_track_photo(project, track.kind, clip) {
-        zonda.time.ZERO
-    } else if new_timeline_in.as_i64() > range.start.as_i64() {
-        let delta_res = try new_timeline_in.checked_sub(range.start)
-        let .Ok(delta) = delta_res else { return .None }
-        let .Some(src_delta) = exact_scaled_ticks(delta, clip.playback_rate) else { return .None }
-        let s_res = try clip.source_in.checked_add(src_delta)
-        let .Ok(s) = s_res else { return .None }
-        s
-    } else {
-        let delta_res = try range.start.checked_sub(new_timeline_in)
-        let .Ok(delta) = delta_res else { return .None }
-        let .Some(src_delta) = exact_scaled_ticks(delta, clip.playback_rate) else { return .None }
-        let s_res = try clip.source_in.checked_sub(src_delta)
-        let .Ok(s) = s_res else { return .None }
-        s
-    }
-
-    if new_source_in.as_i64() < 0i64 {
-        return .None
-    }
-    let nr_res = try zonda.time.TimeRange.from_start_duration(new_timeline_in, new_duration)
-    let .Ok(new_range) = nr_res else { return .None }
-    if new_range.end.as_i64() > timeline.duration.as_i64() || has_track_overlap(track, clip_id, new_range) {
-        return .None
-    }
-    if !source_bounds_fit(project, track.kind, clip, new_duration, new_source_in) {
-        return .None
-    }
+    let .Some(info) = resolve_clip_info(project, composition_id, timeline, track_id, clip_id, false) else { return .None }
+    let .Some((new_duration, new_source_in)) = validate_trim_in_ticks(timeline.duration, info, new_timeline_in) else { return .None }
     if is_over_film(track_id) { return place_over_film(project, composition_id, track_id, clip_id, .Some(new_timeline_in), .Some(new_duration), tx_label) }
 
     make_single_tx(
@@ -686,19 +747,8 @@ pub fn build_trim_clip_out_transaction(
     tx_label: str,
 ) -> Option<zonda.proto.Transaction> {
     let .Some(timeline) = get_timed_timeline(project, composition_id) else { return .None }
-    let .Some((track, clip)) = find_track_and_clip(project, composition_id, timeline, track_id, clip_id) else { return .None }
-
-    if new_duration.as_i64() <= 0i64 || new_duration.as_i64() == clip.duration.as_i64() {
-        return .None
-    }
-    let nr_res = try zonda.time.TimeRange.from_start_duration(clip.timeline_in, new_duration)
-    let .Ok(new_range) = nr_res else { return .None }
-    if new_range.end.as_i64() > timeline.duration.as_i64() || has_track_overlap(track, clip_id, new_range) {
-        return .None
-    }
-    if !source_bounds_fit(project, track.kind, clip, new_duration, clip.source_in) {
-        return .None
-    }
+    let .Some(info) = resolve_clip_info(project, composition_id, timeline, track_id, clip_id, false) else { return .None }
+    if !validate_trim_out_ticks(timeline.duration, info, new_duration) { return .None }
     if is_over_film(track_id) { return place_over_film(project, composition_id, track_id, clip_id, .None, .Some(new_duration), tx_label) }
 
     make_single_tx(
@@ -707,15 +757,42 @@ pub fn build_trim_clip_out_transaction(
             composition_id: composition_id.clone(),
             track_id: track_id.clone(),
             clip_id: clip_id.clone(),
-            timeline_in: clip.timeline_in,
+            timeline_in: info.clip.timeline_in,
             duration: new_duration,
-            source_in: clip.source_in,
+            source_in: info.source_in,
         },
     )
 }
 
-/// Computes the target `new_timeline_in` for a UI Trim-In action: prefers trimming to `playhead`
-/// when `playhead` lies strictly inside the clip; otherwise advances `timeline_in` by `step_ticks`.
+/// Computes the target `new_timeline_in` for a UI Trim-In action (audio or non-audio): prefers
+/// trimming to `playhead` when strictly inside the clip; otherwise advances by `step_ticks`.
+pub fn resolve_trim_in_target_for(
+    project: zonda.doc.Project,
+    composition_id: str,
+    track_id: str,
+    clip_id: str,
+    is_audio: bool,
+    playhead: zonda.time.Ticks,
+) -> Option<zonda.time.Ticks> {
+    let .Some(timeline) = get_timed_timeline(project, composition_id) else { return .None }
+    let .Some(info) = resolve_clip_info(project, composition_id, timeline, track_id, clip_id, is_audio) else { return .None }
+    let .Some(range) = span_range(info.clip.timeline_in, info.clip.duration) else { return .None }
+    if playhead.as_i64() > range.start.as_i64() && playhead.as_i64() < range.end.as_i64() {
+        return .Some(playhead)
+    }
+    let step = edit_step_ticks(timeline.frame_rate, DEFAULT_EDIT_STEP_FRAMES)
+    if (try range.start.checked_add(step)) is .Ok(candidate) && candidate.as_i64() < range.end.as_i64() {
+        return .Some(candidate)
+    }
+    let one_frame = edit_step_ticks(timeline.frame_rate, 1i64)
+    if (try range.start.checked_add(one_frame)) is .Ok(fallback) && fallback.as_i64() < range.end.as_i64() {
+        .Some(fallback)
+    } else {
+        .None
+    }
+}
+
+/// Computes the target `new_timeline_in` for a UI Trim-In action on a non-audio clip.
 pub fn resolve_trim_in_target(
     project: zonda.doc.Project,
     composition_id: str,
@@ -723,26 +800,37 @@ pub fn resolve_trim_in_target(
     clip_id: str,
     playhead: zonda.time.Ticks,
 ) -> Option<zonda.time.Ticks> {
-    let .Some(timeline) = get_timed_timeline(project, composition_id) else { return .None }
-    let .Some((_, clip)) = find_track_and_clip(project, composition_id, timeline, track_id, clip_id) else { return .None }
-    let .Some(range) = clip_timeline_range(clip) else { return .None }
-    if playhead.as_i64() > range.start.as_i64() && playhead.as_i64() < range.end.as_i64() {
-        return .Some(playhead)
-    }
-    let step = edit_step_ticks(timeline.frame_rate, DEFAULT_EDIT_STEP_FRAMES)
-    let cand_res = try range.start.checked_add(step)
-    let .Ok(candidate) = cand_res else { return .None }
-    if candidate.as_i64() < range.end.as_i64() {
-        return .Some(candidate)
-    }
-    let one_frame = edit_step_ticks(timeline.frame_rate, 1i64)
-    let fb_res = try range.start.checked_add(one_frame)
-    let .Ok(fallback) = fb_res else { return .None }
-    if fallback.as_i64() < range.end.as_i64() { .Some(fallback) } else { .None }
+    resolve_trim_in_target_for(project, composition_id, track_id, clip_id, false, playhead)
 }
 
-/// Computes the target `new_duration` for a UI Trim-Out action: prefers trimming out to `playhead`
-/// when `playhead` lies strictly inside the clip; otherwise shortens `duration` by `step_ticks`.
+/// Computes the target `new_duration` for a UI Trim-Out action (audio or non-audio): prefers
+/// trimming out to `playhead` when strictly inside the clip; otherwise shortens by `step_ticks`.
+pub fn resolve_trim_out_target_for(
+    project: zonda.doc.Project,
+    composition_id: str,
+    track_id: str,
+    clip_id: str,
+    is_audio: bool,
+    playhead: zonda.time.Ticks,
+) -> Option<zonda.time.Ticks> {
+    let .Some(timeline) = get_timed_timeline(project, composition_id) else { return .None }
+    let .Some(info) = resolve_clip_info(project, composition_id, timeline, track_id, clip_id, is_audio) else { return .None }
+    let .Some(range) = span_range(info.clip.timeline_in, info.clip.duration) else { return .None }
+    if playhead.as_i64() > range.start.as_i64() && playhead.as_i64() < range.end.as_i64() {
+        return match (try playhead.checked_sub(range.start)) { .Ok(d) => .Some(d), .Err(_) => .None }
+    }
+    let step = edit_step_ticks(timeline.frame_rate, DEFAULT_EDIT_STEP_FRAMES)
+    if info.clip.duration.as_i64() > step.as_i64() {
+        return match (try info.clip.duration.checked_sub(step)) { .Ok(d) => .Some(d), .Err(_) => .None }
+    }
+    let one_frame = edit_step_ticks(timeline.frame_rate, 1i64)
+    if info.clip.duration.as_i64() > one_frame.as_i64() {
+        return match (try info.clip.duration.checked_sub(one_frame)) { .Ok(d) => .Some(d), .Err(_) => .None }
+    }
+    .None
+}
+
+/// Computes the target `new_duration` for a UI Trim-Out action on a non-audio clip.
 pub fn resolve_trim_out_target(
     project: zonda.doc.Project,
     composition_id: str,
@@ -750,33 +838,7 @@ pub fn resolve_trim_out_target(
     clip_id: str,
     playhead: zonda.time.Ticks,
 ) -> Option<zonda.time.Ticks> {
-    let .Some(timeline) = get_timed_timeline(project, composition_id) else { return .None }
-    let .Some((_, clip)) = find_track_and_clip(project, composition_id, timeline, track_id, clip_id) else { return .None }
-    let .Some(range) = clip_timeline_range(clip) else { return .None }
-    if playhead.as_i64() > range.start.as_i64() && playhead.as_i64() < range.end.as_i64() {
-        let sub_res = try playhead.checked_sub(range.start)
-        return match sub_res {
-            .Ok(d) => .Some(d)
-            .Err(_) => .None
-        }
-    }
-    let step = edit_step_ticks(timeline.frame_rate, DEFAULT_EDIT_STEP_FRAMES)
-    if clip.duration.as_i64() > step.as_i64() {
-        let sub_res = try clip.duration.checked_sub(step)
-        return match sub_res {
-            .Ok(d) => .Some(d)
-            .Err(_) => .None
-        }
-    }
-    let one_frame = edit_step_ticks(timeline.frame_rate, 1i64)
-    if clip.duration.as_i64() > one_frame.as_i64() {
-        let sub_res = try clip.duration.checked_sub(one_frame)
-        return match sub_res {
-            .Ok(d) => .Some(d)
-            .Err(_) => .None
-        }
-    }
-    .None
+    resolve_trim_out_target_for(project, composition_id, track_id, clip_id, false, playhead)
 }
 
 /// Builds an atomic `Command.MoveClip` `Transaction` moving `(track_id, clip_id)` to exact
@@ -804,19 +866,11 @@ pub fn build_move_clip_transaction(
         }
     }
     let .Some(dest_track) = dest_track_opt else { return .None }
+    if source_track.kind != dest_track.kind { return .None }
 
-    if source_track.kind != dest_track.kind {
-        return .None
-    }
-    if new_timeline_in.as_i64() < 0i64 {
-        return .None
-    }
-    if dest_track_id == track_id && new_timeline_in.as_i64() == clip.timeline_in.as_i64() {
-        return .None
-    }
-    let nr_res = try zonda.time.TimeRange.from_start_duration(new_timeline_in, clip.duration)
-    let .Ok(new_range) = nr_res else { return .None }
-    if new_range.end.as_i64() > timeline.duration.as_i64() || has_track_overlap(dest_track, clip_id, new_range) {
+    let span = ClipSpan { id: clip.id.clone(), timeline_in: clip.timeline_in, duration: clip.duration }
+    let dest_peers = track_spans(dest_track.clips.view_of())
+    if !validate_move_ticks(timeline.duration, span, dest_peers.view_of(), dest_track_id != track_id, new_timeline_in) {
         return .None
     }
 
@@ -839,8 +893,74 @@ pub fn build_move_clip_transaction(
     )
 }
 
-/// Resolves a clamped, non-overlapping target `new_timeline_in` when nudging a clip left (`-1`)
-/// or right (`+1`) by exact frame ticks.
+/// Resolves a clamped, non-overlapping target `new_timeline_in` when nudging any clip (audio or
+/// non-audio) left (`-1`) or right (`+1`) by exact frame ticks.
+pub fn resolve_nudge_move_target_for(
+    project: zonda.doc.Project,
+    composition_id: str,
+    track_id: str,
+    clip_id: str,
+    is_audio: bool,
+    direction: i64,
+) -> Option<zonda.time.Ticks> {
+    if direction == 0i64 { return .None }
+    let .Some(timeline) = get_timed_timeline(project, composition_id) else { return .None }
+    let .Some(info) = resolve_clip_info(project, composition_id, timeline, track_id, clip_id, is_audio) else { return .None }
+    let clip = info.clip
+    let peers = info.peers.view_of()
+    let step = edit_step_ticks(timeline.frame_rate, DEFAULT_EDIT_STEP_FRAMES)
+
+    let .Ok(max_start) = (try timeline.duration.checked_sub(clip.duration)) else { return .None }
+    let raw_target = if direction > 0i64 {
+        zonda.time.Ticks.new(std.num.min(clip.timeline_in.as_i64().saturating_add(step.as_i64()), max_start.as_i64()))
+    } else {
+        zonda.time.Ticks.new(std.num.max(clip.timeline_in.as_i64().saturating_sub(step.as_i64()), 0i64))
+    }
+
+    if raw_target.as_i64() != clip.timeline_in.as_i64()
+        && (try zonda.time.TimeRange.from_start_duration(raw_target, clip.duration)) is .Ok(range)
+        && range.end.as_i64() <= timeline.duration.as_i64()
+        && !has_span_overlap(peers, clip_id, range) {
+        return .Some(raw_target)
+    }
+
+    // Clamp cleanly right up against the nearest neighbor boundary if a full step would collide.
+    if direction > 0i64 {
+        let next_start = timeline.duration.as_i64()
+        for other in peers {
+            if other.id != clip_id && other.timeline_in.as_i64() >= clip.timeline_in.as_i64()
+                && other.timeline_in.as_i64() < next_start {
+                next_start = other.timeline_in.as_i64()
+            }
+        }
+        let .Ok(flush_start) = (try zonda.time.Ticks.new(next_start).checked_sub(clip.duration)) else { return .None }
+        if flush_start.as_i64() > clip.timeline_in.as_i64()
+            && (try zonda.time.TimeRange.from_start_duration(flush_start, clip.duration)) is .Ok(range)
+            && !has_span_overlap(peers, clip_id, range) {
+            return .Some(flush_start)
+        }
+    } else {
+        let prev_end = 0i64
+        for other in peers {
+            if other.id == clip_id { continue }
+            if span_range(other.timeline_in, other.duration) is .Some(r)
+                && r.end.as_i64() <= clip.timeline_in.as_i64()
+                && r.end.as_i64() > prev_end {
+                prev_end = r.end.as_i64()
+            }
+        }
+        let prev_ticks = zonda.time.Ticks.new(prev_end)
+        if prev_ticks.as_i64() < clip.timeline_in.as_i64()
+            && (try zonda.time.TimeRange.from_start_duration(prev_ticks, clip.duration)) is .Ok(range)
+            && !has_span_overlap(peers, clip_id, range) {
+            return .Some(prev_ticks)
+        }
+    }
+
+    .None
+}
+
+/// Resolves a clamped, non-overlapping target `new_timeline_in` when nudging a non-audio clip.
 pub fn resolve_nudge_move_target(
     project: zonda.doc.Project,
     composition_id: str,
@@ -848,74 +968,7 @@ pub fn resolve_nudge_move_target(
     clip_id: str,
     direction: i64,
 ) -> Option<zonda.time.Ticks> {
-    if direction == 0i64 {
-        return .None
-    }
-    let .Some(timeline) = get_timed_timeline(project, composition_id) else { return .None }
-    let .Some((track, clip)) = find_track_and_clip(project, composition_id, timeline, track_id, clip_id) else { return .None }
-    let step = edit_step_ticks(timeline.frame_rate, DEFAULT_EDIT_STEP_FRAMES)
-
-    let max_res = try timeline.duration.checked_sub(clip.duration)
-    let .Ok(max_start) = max_res else { return .None }
-    let raw_target = if direction > 0i64 {
-        zonda.time.Ticks.new(std.num.min(
-            clip.timeline_in.as_i64().saturating_add(step.as_i64()),
-            max_start.as_i64(),
-        ))
-    } else {
-        zonda.time.Ticks.new(std.num.max(
-            clip.timeline_in.as_i64().saturating_sub(step.as_i64()),
-            0i64,
-        ))
-    }
-
-    if raw_target.as_i64() != clip.timeline_in.as_i64() {
-        let r_res = try zonda.time.TimeRange.from_start_duration(raw_target, clip.duration)
-        if r_res is .Ok(range)
-            && range.end.as_i64() <= timeline.duration.as_i64()
-            && !has_track_overlap(track, clip_id, range) {
-            return .Some(raw_target)
-        }
-    }
-
-    // Clamp cleanly right up against the nearest neighbor boundary if a full step would collide.
-    if direction > 0i64 {
-        let next_start = timeline.duration.as_i64()
-        for other in track.clips {
-            if other.id != clip_id && other.timeline_in.as_i64() >= clip.timeline_in.as_i64() {
-                if other.timeline_in.as_i64() < next_start {
-                    next_start = other.timeline_in.as_i64()
-                }
-            }
-        }
-        let flush_res = try zonda.time.Ticks.new(next_start).checked_sub(clip.duration)
-        let .Ok(flush_start) = flush_res else { return .None }
-        if flush_start.as_i64() > clip.timeline_in.as_i64() {
-            let r_res = try zonda.time.TimeRange.from_start_duration(flush_start, clip.duration)
-            if r_res is .Ok(range) && !has_track_overlap(track, clip_id, range) {
-                return .Some(flush_start)
-            }
-        }
-    } else {
-        let prev_end = 0i64
-        for other in track.clips {
-            if other.id == clip_id { continue }
-            if clip_timeline_range(other) is .Some(r) && r.end.as_i64() <= clip.timeline_in.as_i64() {
-                if r.end.as_i64() > prev_end {
-                    prev_end = r.end.as_i64()
-                }
-            }
-        }
-        let prev_ticks = zonda.time.Ticks.new(prev_end)
-        if prev_ticks.as_i64() < clip.timeline_in.as_i64() {
-            let r_res = try zonda.time.TimeRange.from_start_duration(prev_ticks, clip.duration)
-            if r_res is .Ok(range) && !has_track_overlap(track, clip_id, range) {
-                return .Some(prev_ticks)
-            }
-        }
-    }
-
-    .None
+    resolve_nudge_move_target_for(project, composition_id, track_id, clip_id, false, direction)
 }
 
 /// Builds an atomic `Command.RippleDelete` `Transaction` removing `target` and
@@ -941,6 +994,54 @@ pub fn build_ripple_delete_clip_transaction(
     )
 }
 
+priv fn build_move_for(
+    project: zonda.doc.Project,
+    composition_id: str,
+    track_id: str,
+    clip_id: str,
+    is_audio: bool,
+    new_timeline_in: zonda.time.Ticks,
+    tx_label: str,
+) -> Option<zonda.proto.Transaction> {
+    if is_audio {
+        build_move_audio_clip_transaction(project, composition_id, track_id, clip_id, new_timeline_in, tx_label)
+    } else {
+        build_move_clip_transaction(project, composition_id, track_id, clip_id, .None, new_timeline_in, tx_label)
+    }
+}
+
+priv fn build_trim_in_for(
+    project: zonda.doc.Project,
+    composition_id: str,
+    track_id: str,
+    clip_id: str,
+    is_audio: bool,
+    new_timeline_in: zonda.time.Ticks,
+    tx_label: str,
+) -> Option<zonda.proto.Transaction> {
+    if is_audio {
+        build_trim_audio_clip_in_transaction(project, composition_id, track_id, clip_id, new_timeline_in, tx_label)
+    } else {
+        build_trim_clip_in_transaction(project, composition_id, track_id, clip_id, new_timeline_in, tx_label)
+    }
+}
+
+priv fn build_trim_out_for(
+    project: zonda.doc.Project,
+    composition_id: str,
+    track_id: str,
+    clip_id: str,
+    is_audio: bool,
+    new_duration: zonda.time.Ticks,
+    tx_label: str,
+) -> Option<zonda.proto.Transaction> {
+    if is_audio {
+        build_trim_audio_clip_out_transaction(project, composition_id, track_id, clip_id, new_duration, tx_label)
+    } else {
+        build_trim_clip_out_transaction(project, composition_id, track_id, clip_id, new_duration, tx_label)
+    }
+}
+
 /// Computes which edit actions are currently valid for `selected` at `playhead`.
 pub fn compute_edit_availability(
     project: zonda.doc.Project,
@@ -951,35 +1052,8 @@ pub fn compute_edit_availability(
     let .Some(sel) = selected else {
         return TimelineEditAvailability {}
     }
-    if sel.is_audio {
-        let can_trim_in = match resolve_audio_trim_in_target(project, composition_id, sel.track_id, sel.clip_id, playhead) {
-            .Some(target) => build_trim_audio_clip_in_transaction(project, composition_id, sel.track_id, sel.clip_id, target, "trim_in") is .Some(_)
-            .None => false
-        }
-        let can_trim_out = match resolve_audio_trim_out_target(project, composition_id, sel.track_id, sel.clip_id, playhead) {
-            .Some(dur) => build_trim_audio_clip_out_transaction(project, composition_id, sel.track_id, sel.clip_id, dur, "trim_out") is .Some(_)
-            .None => false
-        }
-        let can_move_left = match resolve_audio_nudge_move_target(project, composition_id, sel.track_id, sel.clip_id, -1i64) {
-            .Some(target) => build_move_audio_clip_transaction(project, composition_id, sel.track_id, sel.clip_id, target, "move_left") is .Some(_)
-            .None => false
-        }
-        let can_move_right = match resolve_audio_nudge_move_target(project, composition_id, sel.track_id, sel.clip_id, 1i64) {
-            .Some(target) => build_move_audio_clip_transaction(project, composition_id, sel.track_id, sel.clip_id, target, "move_right") is .Some(_)
-            .None => false
-        }
-        let can_ripple_delete = build_remove_audio_clip_transaction(project, composition_id, sel.track_id, sel.clip_id, "remove") is .Some(_)
-        return TimelineEditAvailability {
-            can_split: false,
-            can_trim_in,
-            can_trim_out,
-            can_move_left,
-            can_move_right,
-            can_ripple_delete,
-        }
-    }
 
-    let can_split = build_split_clip_transaction(
+    let can_split = !sel.is_audio && build_split_clip_transaction(
         project,
         composition_id,
         sel.track_id,
@@ -988,35 +1062,39 @@ pub fn compute_edit_availability(
         "split",
     ) is .Some(_)
 
-    let can_trim_in = match resolve_trim_in_target(project, composition_id, sel.track_id, sel.clip_id, playhead) {
-        .Some(target) => build_trim_clip_in_transaction(project, composition_id, sel.track_id, sel.clip_id, target, "trim_in") is .Some(_)
+    let can_trim_in = match resolve_trim_in_target_for(project, composition_id, sel.track_id, sel.clip_id, sel.is_audio, playhead) {
+        .Some(target) => build_trim_in_for(project, composition_id, sel.track_id, sel.clip_id, sel.is_audio, target, "trim_in") is .Some(_)
         .None => false
     }
 
-    let can_trim_out = match resolve_trim_out_target(project, composition_id, sel.track_id, sel.clip_id, playhead) {
-        .Some(dur) => build_trim_clip_out_transaction(project, composition_id, sel.track_id, sel.clip_id, dur, "trim_out") is .Some(_)
+    let can_trim_out = match resolve_trim_out_target_for(project, composition_id, sel.track_id, sel.clip_id, sel.is_audio, playhead) {
+        .Some(dur) => build_trim_out_for(project, composition_id, sel.track_id, sel.clip_id, sel.is_audio, dur, "trim_out") is .Some(_)
         .None => false
     }
 
-    let can_move_left = match resolve_nudge_move_target(project, composition_id, sel.track_id, sel.clip_id, -1i64) {
-        .Some(target) => build_move_clip_transaction(project, composition_id, sel.track_id, sel.clip_id, .None, target, "move_left") is .Some(_)
+    let can_move_left = match resolve_nudge_move_target_for(project, composition_id, sel.track_id, sel.clip_id, sel.is_audio, -1i64) {
+        .Some(target) => build_move_for(project, composition_id, sel.track_id, sel.clip_id, sel.is_audio, target, "move_left") is .Some(_)
         .None => false
     }
 
-    let can_move_right = match resolve_nudge_move_target(project, composition_id, sel.track_id, sel.clip_id, 1i64) {
-        .Some(target) => build_move_clip_transaction(project, composition_id, sel.track_id, sel.clip_id, .None, target, "move_right") is .Some(_)
+    let can_move_right = match resolve_nudge_move_target_for(project, composition_id, sel.track_id, sel.clip_id, sel.is_audio, 1i64) {
+        .Some(target) => build_move_for(project, composition_id, sel.track_id, sel.clip_id, sel.is_audio, target, "move_right") is .Some(_)
         .None => false
     }
 
-    let can_ripple_delete = build_ripple_delete_clip_transaction(
-        project,
-        TimelineClipRef {
-            composition_id: composition_id.clone(),
-            track_id: sel.track_id.clone(),
-            clip_id: sel.clip_id.clone(),
-        },
-        "ripple_delete",
-    ) is .Some(_)
+    let can_ripple_delete = if sel.is_audio {
+        build_remove_audio_clip_transaction(project, composition_id, sel.track_id, sel.clip_id, "remove") is .Some(_)
+    } else {
+        build_ripple_delete_clip_transaction(
+            project,
+            TimelineClipRef {
+                composition_id: composition_id.clone(),
+                track_id: sel.track_id.clone(),
+                clip_id: sel.clip_id.clone(),
+            },
+            "ripple_delete",
+        ) is .Some(_)
+    }
 
     TimelineEditAvailability {
         can_split,
@@ -1046,7 +1124,7 @@ pub fn classify_clip_drag_kind(local_x: f32, clip_w: f32) -> ClipDragKind {
     }
 }
 
-/// Starts a direct clip drag preview if `(track_id, clip_id)` is a valid non-audio clip, and no text or shape that is locked.
+/// Starts a direct clip drag preview if `(track_id, clip_id)` is a valid clip (and unlocked when over film).
 pub fn start_clip_drag(
     project: zonda.doc.Project,
     composition_id: str,
@@ -1054,27 +1132,29 @@ pub fn start_clip_drag(
     clip_id: str,
     kind: ClipDragKind,
     rail_w: f32,
+    is_audio: bool = false,
 ) -> Option<ClipDragPreview> {
     let .Some(timeline) = get_timed_timeline(project, composition_id) else { return .None }
-    let .Some((_, clip)) = find_track_and_clip(project, composition_id, timeline, track_id, clip_id) else { return .None }
-    if is_locked_over_film(project, composition_id, track_id, clip_id) { return .None }
+    let .Some(info) = resolve_clip_info(project, composition_id, timeline, track_id, clip_id, is_audio) else { return .None }
+    if !is_audio && is_locked_over_film(project, composition_id, track_id, clip_id) { return .None }
     .Some(ClipDragPreview {
         track_id: track_id.clone(),
         clip_id: clip_id.clone(),
+        is_audio,
         kind,
-        orig_timeline_in: clip.timeline_in,
-        orig_duration: clip.duration,
-        orig_source_in: clip.source_in,
-        preview_timeline_in: clip.timeline_in,
-        preview_duration: clip.duration,
+        orig_timeline_in: info.clip.timeline_in,
+        orig_duration: info.clip.duration,
+        orig_source_in: info.source_in,
+        preview_timeline_in: info.clip.timeline_in,
+        preview_duration: info.clip.duration,
         rail_w: std.num.max(rail_w, 1.0),
         moved: false,
     })
 }
 
-/// Computes neighbor boundaries `[prev_end, next_start]` for `clip_id` on `track`.
-priv fn clip_neighbor_bounds(
-    track: zonda.doc.Track,
+/// Computes neighbor boundaries `[prev_end, next_start]` for `clip_id` among `peers`.
+priv fn span_neighbor_bounds(
+    peers: [ClipSpan],
     clip_id: str,
     orig_start: i64,
     orig_end: i64,
@@ -1082,9 +1162,9 @@ priv fn clip_neighbor_bounds(
 ) -> (i64, i64) {
     let prev_end = 0i64
     let next_start = timeline_dur
-    for other in track.clips {
+    for other in peers {
         if other.id == clip_id { continue }
-        let .Some(r) = clip_timeline_range(other) else { continue }
+        let .Some(r) = span_range(other.timeline_in, other.duration) else { continue }
         if r.end.as_i64() <= orig_start && r.end.as_i64() > prev_end {
             prev_end = r.end.as_i64()
         }
@@ -1141,13 +1221,17 @@ priv fn film_ticks(source: i64, rate: zonda.time.Rational) -> i64 {
 
 /// The earliest start of the clip and its latest end that its medium has something for. An end that has
 /// nothing more can only go inwards.
-priv fn source_limits(project: zonda.doc.Project, kind: zonda.doc.TrackKind, clip: zonda.doc.Clip) -> (i64, i64) {
-    if is_track_photo(project, kind, clip) { return (0, std.i64.MAX) }
-    let start = clip.timeline_in.value
-    let first = start.saturating_sub(film_ticks(clip.source_in.value, clip.playback_rate))
-    let there = match source_length(project, kind, clip) { .Endless => return (first, std.i64.MAX), .Ends(long) => long.value, .Unknown => 0i64 }
-    let longest = film_ticks(there.saturating_sub(clip.source_in.value), clip.playback_rate)
-    (first, start.saturating_add(std.num.max(longest, clip.duration.value)))
+priv fn clip_source_limits(info: ResolvedClipInfo) -> (i64, i64) {
+    if info.keep_source_in_zero { return (0, std.i64.MAX) }
+    let start = info.clip.timeline_in.value
+    let first = start.saturating_sub(film_ticks(info.source_in.value, info.playback_rate))
+    let there = match info.source_len {
+        .Endless => return (first, std.i64.MAX)
+        .Ends(long) => long.value
+        .Unknown => return (start, start.saturating_add(info.clip.duration.value))
+    }
+    let longest = film_ticks(there.saturating_sub(info.source_in.value), info.playback_rate)
+    (first, start.saturating_add(std.num.max(longest, info.clip.duration.value)))
 }
 
 /// Snaps `raw` ticks to the nearest frame boundary, playhead, or clamp boundary within `snap_ticks`.
@@ -1180,7 +1264,7 @@ priv fn snap_drag_ticks(
     best
 }
 
-/// Updates an active `ClipDragPreview` in place from pointer horizontal displacement `dx_pt`.
+/// Updates an active `ClipDragPreview` (audio or non-audio) in place from pointer horizontal displacement `dx_pt`.
 pub fn update_clip_drag(
     mut drag: ClipDragPreview,
     project: zonda.doc.Project,
@@ -1193,7 +1277,7 @@ pub fn update_clip_drag(
         return
     }
     let .Some(timeline) = get_timed_timeline(project, composition_id) else { return }
-    let .Some((track, clip)) = find_track_and_clip(project, composition_id, timeline, drag.track_id, drag.clip_id) else { return }
+    let .Some(info) = resolve_clip_info(project, composition_id, timeline, drag.track_id, drag.clip_id, drag.is_audio) else { return }
     let dur = timeline.duration.as_i64()
     if dur <= 0i64 || drag.rail_w <= 0.0 { return }
 
@@ -1205,7 +1289,7 @@ pub fn update_clip_drag(
     let orig_start = drag.orig_timeline_in.as_i64()
     let orig_dur = drag.orig_duration.as_i64()
     let orig_end = orig_start.saturating_add(orig_dur)
-    let (prev_end, next_start) = clip_neighbor_bounds(track, drag.clip_id, orig_start, orig_end, dur)
+    let (prev_end, next_start) = span_neighbor_bounds(info.peers.view_of(), drag.clip_id, orig_start, orig_end, dur)
 
     let edges = other_edges(project, timeline, composition_id, drag.track_id, drag.clip_id)
     drag.moved = true
@@ -1225,7 +1309,7 @@ pub fn update_clip_drag(
             let (at, caught) = catch_edges(snapped, orig_start.saturating_add(delta_ticks), prev_end, max_start, .Some(orig_dur), playhead.as_i64(), edges, snap_ticks)
             let cand = zonda.time.Ticks.new(at)
             if cand.as_i64() == orig_start
-                || build_move_clip_transaction(project, composition_id, drag.track_id, drag.clip_id, .None, cand, "preview") is .Some(_) {
+                || build_move_for(project, composition_id, drag.track_id, drag.clip_id, drag.is_audio, cand, "preview") is .Some(_) {
                 drag.caught = caught
                 drag.preview_timeline_in = cand
                 drag.preview_duration = drag.orig_duration
@@ -1233,7 +1317,7 @@ pub fn update_clip_drag(
         }
         .TrimIn => {
             let max_in = std.num.max(orig_start, orig_end - frame_ticks)
-            let min_in = std.num.max(prev_end, source_limits(project, track.kind, clip).0)
+            let min_in = std.num.max(prev_end, clip_source_limits(info).0)
             let snapped = snap_drag_ticks(
                 orig_start.saturating_add(delta_ticks),
                 min_in,
@@ -1245,8 +1329,8 @@ pub fn update_clip_drag(
             )
             let (at, caught) = catch_edges(snapped, orig_start.saturating_add(delta_ticks), min_in, max_in, .None, playhead.as_i64(), edges, snap_ticks)
             // Between two whole steps of the speed the source would end a part of a tick too late.
-            let step = clip.playback_rate.den()
-            if at < orig_start && build_trim_clip_in_transaction(project, composition_id, drag.track_id, drag.clip_id, zonda.time.Ticks.new(at), "preview") is .None {
+            let step = info.playback_rate.den()
+            if at < orig_start && build_trim_in_for(project, composition_id, drag.track_id, drag.clip_id, drag.is_audio, zonda.time.Ticks.new(at), "preview") is .None {
                 at = orig_start - (orig_start - at) / step * step
             }
             if delta_ticks < 0 && at - min_in < step { caught = .Some(at) }
@@ -1255,7 +1339,7 @@ pub fn update_clip_drag(
                 drag.caught = caught
                 drag.preview_timeline_in = drag.orig_timeline_in
                 drag.preview_duration = drag.orig_duration
-            } else if build_trim_clip_in_transaction(project, composition_id, drag.track_id, drag.clip_id, cand_in, "preview") is .Some(_) {
+            } else if build_trim_in_for(project, composition_id, drag.track_id, drag.clip_id, drag.is_audio, cand_in, "preview") is .Some(_) {
                 drag.caught = caught
                 drag.preview_timeline_in = cand_in
                 drag.preview_duration = zonda.time.Ticks.new(orig_end - at)
@@ -1263,7 +1347,7 @@ pub fn update_clip_drag(
         }
         .TrimOut => {
             let min_end = std.num.min(orig_end, orig_start + frame_ticks)
-            let max_end = std.num.min(next_start, source_limits(project, track.kind, clip).1)
+            let max_end = std.num.min(next_start, clip_source_limits(info).1)
             let snapped_end = snap_drag_ticks(
                 orig_end.saturating_add(delta_ticks),
                 min_end,
@@ -1280,7 +1364,7 @@ pub fn update_clip_drag(
                 drag.caught = caught
                 drag.preview_timeline_in = drag.orig_timeline_in
                 drag.preview_duration = drag.orig_duration
-            } else if build_trim_clip_out_transaction(project, composition_id, drag.track_id, drag.clip_id, cand_dur, "preview") is .Some(_) {
+            } else if build_trim_out_for(project, composition_id, drag.track_id, drag.clip_id, drag.is_audio, cand_dur, "preview") is .Some(_) {
                 drag.caught = caught
                 drag.preview_timeline_in = drag.orig_timeline_in
                 drag.preview_duration = cand_dur
@@ -1289,8 +1373,8 @@ pub fn update_clip_drag(
     }
 }
 
-/// Converts a completed `ClipDragPreview` into the exact canonical Rust `Transaction`,
-/// returning `.None` if the clip did not move or failed validation.
+/// Converts a completed `ClipDragPreview` (audio or non-audio) into the exact canonical Rust
+/// `Transaction`, returning `.None` if the clip did not move or failed validation.
 pub fn build_clip_drag_commit_transaction(
     drag: ClipDragPreview,
     project: zonda.doc.Project,
@@ -1299,31 +1383,9 @@ pub fn build_clip_drag_commit_transaction(
 ) -> Option<zonda.proto.Transaction> {
     if !drag.moved { return .None }
     match drag.kind {
-        .Move => build_move_clip_transaction(
-            project,
-            composition_id,
-            drag.track_id,
-            drag.clip_id,
-            .None,
-            drag.preview_timeline_in,
-            labels.move_label,
-        )
-        .TrimIn => build_trim_clip_in_transaction(
-            project,
-            composition_id,
-            drag.track_id,
-            drag.clip_id,
-            drag.preview_timeline_in,
-            labels.trim_in_label,
-        )
-        .TrimOut => build_trim_clip_out_transaction(
-            project,
-            composition_id,
-            drag.track_id,
-            drag.clip_id,
-            drag.preview_duration,
-            labels.trim_out_label,
-        )
+        .Move => build_move_for(project, composition_id, drag.track_id, drag.clip_id, drag.is_audio, drag.preview_timeline_in, labels.move_label)
+        .TrimIn => build_trim_in_for(project, composition_id, drag.track_id, drag.clip_id, drag.is_audio, drag.preview_timeline_in, labels.trim_in_label)
+        .TrimOut => build_trim_out_for(project, composition_id, drag.track_id, drag.clip_id, drag.is_audio, drag.preview_duration, labels.trim_out_label)
     }
 }
 
