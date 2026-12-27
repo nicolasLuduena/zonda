@@ -462,6 +462,6 @@ int main(void) {
     }
     bool lsan_ok = host_lifecycle_lsan();
     failed += !lsan_ok;
-    fprintf(stderr, "%s: host lifecycle (open, upload, resize, device loss, close) passes LSan in parent\n", lsan_ok ? "ok" : "FAILED");
+    fprintf(stderr, "%s: host lifecycle (open, upload, resize, close) passes LSan in parent\n", lsan_ok ? "ok" : "FAILED");
     return failed ? 1 : 0;
 }

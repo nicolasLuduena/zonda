@@ -190,6 +190,12 @@ static void look_at(Converter *c, const Source *s) {
         uint64_t tall = (uint64_t)((unsigned __int128)fit * h / wide);
         c->square_w = (int)fit;
         c->square_h = tall < 1 ? 1 : (int)tall;
+        if (c->square_w < 2) c->square_w = 2;
+        if (c->square_h < 2) c->square_h = 2;
+        if (c->square_w & 1) c->square_w--;
+        if (c->square_h & 1) c->square_h--;
+        if (c->square_w < 2) c->square_w = 2;
+        if (c->square_h < 2) c->square_h = 2;
     }
     fit_within_max_dim(c->square_w, c->square_h, &c->square_w, &c->square_h);
     c->turned = turned_by(st);

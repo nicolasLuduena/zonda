@@ -398,17 +398,25 @@ static int test_over_8192px_video(const char *tmp_dir) {
         CHECK(player_lane_show(lane, 1, 1) > 0);
     }
 
-    // 2. Extreme aspect ratio `16384x2` must clamp proportionally to even >= 2 (`8192x2`), never odd `8192x1`.
+    // 2. Extreme aspect ratios `16384x2` and `16384x6` must clamp proportionally to even >= 2
+    //    on BOTH standard lane (`to_yuv420`) and film lane (`look_at` / `to_displayed`), never odd `8192x1`/`8192x3`.
+    char extreme6[512];
+    snprintf(extreme6, sizeof(extreme6), "%s/extreme_16384x6.png", tmp_dir);
     CHECK(make_solid_png(extreme, 16384, 2));
+    CHECK(make_solid_png(extreme6, 16384, 6));
     player_lane_start(0, (const uint8_t *)extreme, strlen(extreme), 0, TICKS);
-    player_lane_wait(0, 10000000000ULL);
-    int64_t ex_at = -1;
-    CHECK(player_lane_next(0, &ex_at) == 1);
-    player_lane_take(0);
-    uint64_t ex_w = 0, ex_h = 0, ex_hash = 0;
-    player_lane_facts(0, &ex_w, &ex_h, &ex_hash);
-    CHECK(ex_w == MAX_DIM && ex_h == 2);
-    CHECK(player_lane_show(0, 1, 1) > 0);
+    player_film_lane_start(1, (const uint8_t *)extreme, strlen(extreme), 0, TICKS);
+    player_film_lane_start(2, (const uint8_t *)extreme6, strlen(extreme6), 0, TICKS);
+    for (uint64_t lane = 0; lane < 3; lane++) {
+        player_lane_wait(lane, 10000000000ULL);
+        int64_t ex_at = -1;
+        CHECK(player_lane_next(lane, &ex_at) == 1);
+        player_lane_take(lane);
+        uint64_t ex_w = 0, ex_h = 0, ex_hash = 0;
+        player_lane_facts(lane, &ex_w, &ex_h, &ex_hash);
+        CHECK(ex_w == MAX_DIM && ex_h >= 2 && (ex_h & 1u) == 0);
+        CHECK(player_lane_show(lane, 1, 1) > 0);
+    }
     player_decode_close();
 
     // 3. Hostile pixel-area bomb `16384x12288` (201 MP > MAX_CODED_PIXELS) must be rejected cleanly.

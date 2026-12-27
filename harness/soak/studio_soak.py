@@ -11,8 +11,15 @@ a private `zondad` daemon + `zonda-mock-acp` agent across all six continuous stu
 
 Samples RSS, DRM GPU memory (VRAM + GTT from `/proc/<pid>/fdinfo/*`), and open file descriptors
 for both `zonda_ui` and `zondad` at a fixed interval (default 60s), writes `metrics.jsonl`,
-`metrics.csv`, and `summary.json`, and fails if any process crashes, any workload stops making
-progress, or memory / GPU memory / open FDs exhibit unbounded growth past warm-up.
+`metrics.csv`, and `summary.json`, and fails if any process crashes, the live window stops
+responding, any workload stops making progress, or memory / GPU memory / open FDs exhibit
+unbounded growth past warm-up.
+
+Note on GPU texture accounting: every Vulkan/wgpu texture, staging buffer, and swapchain surface
+held by `zonda_ui` (and `zondad`) is backed by kernel DRM allocations reported per client via
+`/proc/<pid>/fdinfo/*` (`drm-memory-vram` + `drm-memory-gtt`). Deduplicating by `drm-client-id`
+and bounding both steady-state end-to-end and peak VRAM+GTT growth directly catches unreleased
+GPU textures and staging buffers.
 """
 
 from __future__ import annotations
@@ -365,6 +372,27 @@ class DeskSession:
         res = subprocess.run([self.desk_bin, "input", self.desk_id, *args], capture_output=True, text=True, timeout=15)
         return res.returncode == 0
 
+    def window_live(self) -> bool:
+        if not self.desk_id or not self.ui_proc or self.ui_proc.poll() is not None:
+            return False
+        res = subprocess.run([self.desk_bin, "windows", self.desk_id], capture_output=True, text=True, timeout=15)
+        return res.returncode == 0 and bool(res.stdout.strip()) and res.stdout.strip() != "[]"
+
+    def capture_shot_sha256(self) -> str | None:
+        if not self.desk_id:
+            return None
+        shot_path = self.log_dir / "_soak_probe.png"
+        try:
+            res = subprocess.run([self.desk_bin, "shot", self.desk_id, str(shot_path)], capture_output=True, text=True, timeout=15)
+            if res.returncode != 0 or not shot_path.is_file() or shot_path.stat().st_size == 0:
+                return None
+            return sha256_file(shot_path)
+        finally:
+            try:
+                shot_path.unlink()
+            except OSError:
+                pass
+
     def stop(self) -> None:
         if self.ui_proc and self.ui_proc.poll() is None:
             self.ui_proc.send_signal(signal.SIGTERM)
@@ -420,10 +448,20 @@ def studio_soak(args, scratch: str) -> None:
             # Worker 1: Live playback + scrubbing inside the real Sway desktop window (1280x800).
             def ui_playback_scrub_worker() -> None:
                 step = 0
+                last_shot_hash: str | None = None
                 try:
                     # Focus canvas/timeline area once.
                     desk.input_cmd("click", "640,280")
                     while not stop_ev.is_set():
+                        # Periodically confirm the window is still mapped and rendering valid frames.
+                        if step == 0 or step % 10 == 0:
+                            expect(desk.window_live(), "zonda_ui window disappeared from Sway desk")
+                            h_before = desk.capture_shot_sha256()
+                            expect(h_before is not None, "failed to capture frame from live zonda_ui window")
+                            bump("ui_shots")
+                            if last_shot_hash is not None and h_before != last_shot_hash:
+                                bump("ui_frame_changes")
+                            last_shot_hash = h_before
                         # Let live Vulkan video play for ~4s, then toggle pause/play via Space.
                         if stop_ev.wait(4.0):
                             break
@@ -438,6 +476,13 @@ def studio_soak(args, scratch: str) -> None:
                             bump("scrubs")
                         if stop_ev.wait(0.8):
                             break
+                        if step == 0 or step % 10 == 0:
+                            h_after = desk.capture_shot_sha256()
+                            expect(h_after is not None, "failed to capture post-scrub frame from zonda_ui")
+                            bump("ui_shots")
+                            if last_shot_hash is not None and h_after != last_shot_hash:
+                                bump("ui_frame_changes")
+                            last_shot_hash = h_after
                         # Resume playback via Space.
                         if desk.input_cmd("press", "space"):
                             bump("play_toggles")
@@ -648,6 +693,8 @@ def studio_soak(args, scratch: str) -> None:
                         "daemon_drm_total_mib": dm_m["drm_total_mib"],
                         "play_toggles": c.get("play_toggles", 0),
                         "scrubs": c.get("scrubs", 0),
+                        "ui_shots": c.get("ui_shots", 0),
+                        "ui_frame_changes": c.get("ui_frame_changes", 0),
                         "edits": c.get("edits", 0),
                         "undos": c.get("undos", 0),
                         "redos": c.get("redos", 0),
@@ -714,6 +761,8 @@ def evaluate_soak_samples(samples: list[dict], duration_s: float) -> dict:
     expect(final["redos"] > 0, "no redos recorded")
     expect(final["chat_turns"] > 0, "no chat turns recorded")
     expect(final["exports_mp4"] > 0 and final["exports_png"] > 0, f"expected both MP4 and PNG exports, got {final['exports_mp4']} mp4, {final['exports_png']} png")
+    if "ui_shots" in final:
+        expect(final["ui_shots"] > 0, "no live UI frame captures recorded")
 
     # Steady-state flatness check after warm-up (first 5 minutes for 60m soak, or 20% for shorter runs).
     warmup_s = min(300.0, duration_s * 0.2)
