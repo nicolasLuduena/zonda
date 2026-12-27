@@ -36,13 +36,6 @@ pub struct PdfEncodedPage {
     pub jpeg_bytes: Vec<u8>
 }
 
-/// Encodes one or more rendered RGBA8 pages into a deterministic, standards-compliant PDF 1.4
-/// document matching exact page count, order, and pixel dimensions (1 px = 1 pt at 72 DPI)
-/// using `DEFAULT_JPG_QUALITY`.
-pub fn encode_pdf_bytes(pages: view Vec<RgbaImageBuffer>) -> Vec<u8> fails { PictureError } {
-    encode_pdf_bytes_with_quality(pages, DEFAULT_JPG_QUALITY)?
-}
-
 /// Encodes one or more rendered RGBA8 pages into a deterministic PDF 1.4 document with
 /// JPEG `/DCTDecode` streams encoded at `quality` (`1..=100`).
 pub fn encode_pdf_bytes_with_quality(
@@ -732,25 +725,29 @@ priv fn parse_u32_after_key(text: str, key: str) -> u32 fails { PictureError } {
     val
 }
 
-priv fn parse_kids_refs(text: str) -> Vec<u64> fails { PictureError } {
-    let .Some(kids_pos) = find_pdf_key(text, "/Kids") else {
-        fail decode_error("missing /Kids array in /Pages")
+priv fn extract_pdf_array_tokens(text: str, key: str, msgs: (str, str)) -> Vec<str> fails { PictureError } {
+    let (label, missing_msg) = msgs
+    let .Some(pos) = find_pdf_key(text, key) else {
+        fail decode_error(missing_msg)
     }
-    let rest = "${text[kids_pos..text.len()]}"
+    let rest = "${text[pos..text.len()]}"
     let found_open = try rest.find("[")
     let .Ok(open) = found_open else {
-        fail decode_error("missing '[' in /Kids array")
+        fail decode_error("missing '[' in $label")
     }
     if open + 1u64 >= rest.len() {
-        fail decode_error("truncated /Kids array")
+        fail decode_error("truncated $label")
     }
     let after_open = "${rest[open + 1u64..rest.len()]}"
     let found_close = try after_open.find("]")
     let .Ok(close) = found_close else {
-        fail decode_error("missing ']' in /Kids array")
+        fail decode_error("missing ']' in $label")
     }
-    let inner = "${after_open[0u64..close]}"
-    let tokens = split_ascii_whitespace(inner)
+    split_ascii_whitespace("${after_open[0u64..close]}")
+}
+
+priv fn parse_kids_refs(text: str) -> Vec<u64> fails { PictureError } {
+    let tokens = extract_pdf_array_tokens(text, "/Kids", ("/Kids array", "missing /Kids array in /Pages"))?
     if tokens.is_empty() || tokens.len() % 3u64 != 0u64 {
         fail decode_error("malformed /Kids indirect reference list")
     }
@@ -777,41 +774,19 @@ priv fn parse_kids_refs(text: str) -> Vec<u64> fails { PictureError } {
 }
 
 priv fn parse_media_box(text: str) -> (u32, u32) fails { PictureError } {
-    let .Some(mb_pos) = find_pdf_key(text, "/MediaBox") else {
-        fail decode_error("missing /MediaBox in /Page")
-    }
-    let rest = "${text[mb_pos..text.len()]}"
-    let found_open = try rest.find("[")
-    let .Ok(open) = found_open else {
-        fail decode_error("missing '[' in /MediaBox")
-    }
-    if open + 1u64 >= rest.len() {
-        fail decode_error("truncated /MediaBox")
-    }
-    let after_open = "${rest[open + 1u64..rest.len()]}"
-    let found_close = try after_open.find("]")
-    let .Ok(close) = found_close else {
-        fail decode_error("missing ']' in /MediaBox")
-    }
-    let inner = "${after_open[0u64..close]}"
-    let tokens = split_ascii_whitespace(inner)
+    let tokens = extract_pdf_array_tokens(text, "/MediaBox", ("/MediaBox", "missing /MediaBox in /Page"))?
     if tokens.len() != 4u64 {
         fail decode_error("expected 4 coordinates in /MediaBox")
     }
-    let .Some(x0) = parse_u32_strict(tokens[0u64]) else {
-        fail decode_error("invalid /MediaBox coordinate `${tokens[0u64]}`")
+    let coords: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    for i in 0u64..4u64 {
+        let .Some(v) = parse_u32_strict(tokens[i]) else {
+            fail decode_error("invalid /MediaBox coordinate `${tokens[i]}`")
+        }
+        coords[i] = v
     }
-    let .Some(y0) = parse_u32_strict(tokens[1u64]) else {
-        fail decode_error("invalid /MediaBox coordinate `${tokens[1u64]}`")
-    }
-    let .Some(x1) = parse_u32_strict(tokens[2u64]) else {
-        fail decode_error("invalid /MediaBox coordinate `${tokens[2u64]}`")
-    }
-    let .Some(y1) = parse_u32_strict(tokens[3u64]) else {
-        fail decode_error("invalid /MediaBox coordinate `${tokens[3u64]}`")
-    }
-    if x1 <= x0 || y1 <= y0 {
+    if coords[2] <= coords[0] || coords[3] <= coords[1] {
         fail decode_error("zero-area /MediaBox in PDF")
     }
-    (x1 - x0, y1 - y0)
+    (coords[2] - coords[0], coords[3] - coords[1])
 }

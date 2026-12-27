@@ -10,7 +10,6 @@ const MAX_WEBP_RIFF_CHUNKS: u64 = 64
 /// container unit is two bytes, and Rust's decoders set no chunk-count bound.
 const MAX_IMAGE_DECODE_CHUNKS: u64 = MAX_COPY_IMPORT_BYTES / 2 + 1
 const PNG_SIG: [u8; 8] = b"\x89PNG\r\n\x1a\n"
-const RGB_WHITE: u32 = 0x00ff_ffff
 
 priv fn decode_error(message: str) -> PictureError {
     PictureError.ImageDecode { message: message.clone() }
@@ -73,13 +72,6 @@ priv fn inspect_bounded(bytes: [u8], caps: image.Caps) -> image.Header fails { P
     header
 }
 
-priv fn push_be32(mut out: Vec<u8>, value: u32) {
-    out.push((value >> 24).to_u8())
-    out.push((value >> 16).to_u8())
-    out.push((value >> 8).to_u8())
-    out.push(value.to_u8())
-}
-
 /// Deterministically encodes a straight RGBA8 buffer into PNG bytes matching
 /// Rust's `zonda-render::encode_png_bytes` (`image::PngEncoder` with
 /// `CompressionType::Default`/`FilterType::Adaptive`, RGBA8 color type 6).
@@ -92,28 +84,28 @@ pub fn encode_png_bytes(img: view RgbaImageBuffer) -> Vec<u8> fails { PictureErr
     if compressed.len() > 0xFFFF_FFFFu64 {
         fail encode_error("PNG compressed data exceeds the chunk length limit")
     }
-    let out: Vec<u8> = Vec.with_capacity(8 + 25 + 12 + compressed.len() + 12)
-    for b in PNG_SIG { out.push(b) }
+    let out = std.bytes.Bytes.with_capacity(8 + 25 + 12 + compressed.len() + 12)
+    out.push_bytes(PNG_SIG)
     // IHDR: 13-byte payload.
-    push_be32(mut out, 13)
-    for b in b"IHDR" { out.push(b) }
-    push_be32(mut out, width)
-    push_be32(mut out, height)
-    for b in [8u8, 6, 0, 0, 0] { out.push(b) }
+    out.push_u32_be(13)
+    out.push_bytes(b"IHDR")
+    out.push_u32_be(width)
+    out.push_u32_be(height)
+    out.push_bytes([8u8, 6, 0, 0, 0])
     let ihdr_crc = std.hash.crc32(out.view_of()[12..29])
-    push_be32(mut out, ihdr_crc)
+    out.push_u32_be(ihdr_crc)
     // One IDAT chunk with the zlib stream.
-    push_be32(mut out, compressed.len().to_u32())
+    out.push_u32_be(compressed.len().to_u32())
     let idat_start = out.len()
-    for b in b"IDAT" { out.push(b) }
+    out.push_bytes(b"IDAT")
     out.push_bytes(compressed.view_of())
     let idat_crc = std.hash.crc32(out.view_of()[idat_start..out.len()])
-    push_be32(mut out, idat_crc)
+    out.push_u32_be(idat_crc)
     // Empty IEND chunk (CRC of "IEND" is 0xAE426082).
-    push_be32(mut out, 0)
-    for b in b"IEND" { out.push(b) }
-    push_be32(mut out, 0xAE42_6082u32)
-    out
+    out.push_u32_be(0)
+    out.push_bytes(b"IEND")
+    out.push_u32_be(0xAE42_6082u32)
+    std.bytes.Bytes.into_vec(move out)
 }
 
 /// One integer RGB shift that makes the vendored JPEG encoder's truncating YCbCr conversion
@@ -159,6 +151,18 @@ const JPEG_SHIFTS: [JpegShift; 28] = [
     JpegShift { dr: -1i8, dg: 0i8, db: 0i8, dy: -19595i32, dcb: 11059i32, dcr: -32768i32 },
 ]
 
+priv fn blend_channel_over_white(ch: u8, a: u8) -> u8 {
+    if a == 255 {
+        ch
+    } else if a == 0 {
+        255
+    } else {
+        let alpha = a.to_u16()
+        let inv = 255u16 - alpha
+        ((ch.to_u16() * alpha + 255u16 * inv + 127u16) / 255u16).to_u8()
+    }
+}
+
 /// Flattens straight RGBA8 over white into opaque RGBA8, choosing each pixel's small integer
 /// RGB adjustment so the vendored JPEG encoder's truncating YCbCr conversion matches Rust's
 /// rounded YCbCr conversion (its only systematic quality difference from `image`'s encoder).
@@ -169,25 +173,10 @@ priv fn flattened_rgb_for_jpeg(img: view RgbaImageBuffer) -> Vec<u8> fails { Pic
     let pixels = img.pixels.view_of()
     for i in 0..pixel_count {
         let at = i * 4
-        let r = pixels[at]
-        let g = pixels[at + 1]
-        let b = pixels[at + 2]
         let a = pixels[at + 3]
-        let fr: u8 = if a == 255 { r } else if a == 0 { 255 } else {
-            let alpha = a.to_u16()
-            let inv = 255u16 - alpha
-            ((r.to_u16() * alpha + 255u16 * inv + 127u16) / 255u16).to_u8()
-        }
-        let fg: u8 = if a == 255 { g } else if a == 0 { 255 } else {
-            let alpha = a.to_u16()
-            let inv = 255u16 - alpha
-            ((g.to_u16() * alpha + 255u16 * inv + 127u16) / 255u16).to_u8()
-        }
-        let fb: u8 = if a == 255 { b } else if a == 0 { 255 } else {
-            let alpha = a.to_u16()
-            let inv = 255u16 - alpha
-            ((b.to_u16() * alpha + 255u16 * inv + 127u16) / 255u16).to_u8()
-        }
+        let fr = blend_channel_over_white(pixels[at], a)
+        let fg = blend_channel_over_white(pixels[at + 1], a)
+        let fb = blend_channel_over_white(pixels[at + 2], a)
         let ri = fr.to_i32()
         let gi = fg.to_i32()
         let bi = fb.to_i32()
@@ -252,24 +241,12 @@ pub fn encode_webp_bytes(img: view RgbaImageBuffer) -> Vec<u8> fails { PictureEr
     }
 }
 
-/// Decodes bounded image bytes (PNG, JPEG, WebP, BMP) into straight RGBA8 pixels with pre-decode
-/// dimension and allocation limits.
-pub fn decode_image_bytes(bytes: [u8]) -> RgbaImageBuffer fails { PictureError } {
-    decode_image_bytes_bounded(bytes)?
-}
-
-/// Decodes bounded PNG bytes into straight RGBA8 pixels with pre-decode dimension and allocation limits.
-pub fn decode_png_bytes(bytes: [u8]) -> RgbaImageBuffer fails { PictureError } {
-    decode_image_bytes_bounded(bytes)?
-}
-
-/// Decodes a bounded image into straight RGBA8 pixels.
-pub fn decode_image_bytes_bounded(bytes: [u8]) -> RgbaImageBuffer fails { PictureError } {
-    if bytes.len() > MAX_COPY_IMPORT_BYTES {
-        fail .Doc(.AssetTooLarge { actual: bytes.len(), max: MAX_COPY_IMPORT_BYTES })
-    }
+priv fn decode_bounded_inner(bytes: [u8], expected_format: Option<image.Format>) -> image.Image fails { PictureError } {
     let caps = decode_caps()
     let header = inspect_bounded(bytes, caps)?
+    if expected_format is .Some(want) && header.format != want {
+        fail decode_error("raster image format disagrees with its magic bytes")
+    }
     if header.format == .Webp {
         validate_static_webp_container(bytes, header.w, header.h)?
     }
@@ -279,6 +256,15 @@ pub fn decode_image_bytes_bounded(bytes: [u8]) -> RgbaImageBuffer fails { Pictur
         .Err(err) => fail image_error(err),
     }
     validate_decoded_rgba_dimensions(decoded.w, decoded.h)?
+    decoded
+}
+
+/// Decodes a bounded image into straight RGBA8 pixels.
+pub fn decode_image_bytes_bounded(bytes: [u8]) -> RgbaImageBuffer fails { PictureError } {
+    if bytes.len() > MAX_COPY_IMPORT_BYTES {
+        fail .Doc(.AssetTooLarge { actual: bytes.len(), max: MAX_COPY_IMPORT_BYTES })
+    }
+    let decoded = decode_bounded_inner(bytes, .None)?
     let width = decoded.w
     let height = decoded.h
     let pixels = decoded.pixels
@@ -365,16 +351,8 @@ fn validate_static_webp_container(bytes: [u8], expected_w: u32, expected_h: u32)
             let d3 = payload[7].to_u32()
             let d4 = payload[8].to_u32()
             let d5 = payload[9].to_u32()
-            let canvas_w = try {
-                (d0 | (d1 << 8) | (d2 << 16)).checked_add(1)?
-            } catch {
-                std.Overflow { .. } => fail decode_error("WebP VP8X width overflow"),
-            }
-            let canvas_h = try {
-                (d3 | (d4 << 8) | (d5 << 16)).checked_add(1)?
-            } catch {
-                std.Overflow { .. } => fail decode_error("WebP VP8X height overflow"),
-            }
+            let canvas_w = (d0 | (d1 << 8) | (d2 << 16)) + 1u32
+            let canvas_h = (d3 | (d4 << 8) | (d5 << 16)) + 1u32
             validate_decoded_rgba_dimensions(canvas_w, canvas_h)?
             if canvas_w != expected_w || canvas_h != expected_h {
                 fail .InvalidDimensions { width: canvas_w, height: canvas_h }
@@ -494,20 +472,7 @@ pub fn validate_raster_image_bytes(bytes: [u8]) -> (u32, u32, str) fails { Pictu
         .Some(found) => found,
         .None => fail decode_error("raster image must be a valid PNG, JPEG, or WebP"),
     }
-    let caps = decode_caps()
-    let header = inspect_bounded(bytes, caps)?
-    if header.format != expected_format {
-        fail decode_error("raster image format disagrees with its magic bytes")
-    }
-    if expected_format == .Webp {
-        validate_static_webp_container(bytes, header.w, header.h)?
-    }
-    let result = try image.decode(bytes, caps)
-    let decoded = match result {
-        .Ok(img) => img,
-        .Err(err) => fail image_error(err),
-    }
-    validate_decoded_rgba_dimensions(decoded.w, decoded.h)?
+    let decoded = decode_bounded_inner(bytes, .Some(expected_format))?
     (decoded.w, decoded.h, canonical_ext)
 }
 
@@ -544,6 +509,48 @@ fn io_error(path: str, err: std.sys.IoError) -> PictureError {
     PictureError.Io { path: path.clone(), detail }
 }
 
+priv fn read_regular_fd_bounded(
+    path: str,
+    fd: std.os.Fd,
+    limit: u64,
+    not_file_msg: str,
+    empty_msg: Option<str>,
+) -> std.bytes.Bytes needs { std.sys.Fs } fails { PictureError } {
+    let stat_result = try std.sys.Fs.stat_fd(fd)
+    let meta = match stat_result {
+        .Ok(meta) => meta,
+        .Err(err) => fail io_error(path, err),
+    }
+    if meta.kind != .File {
+        fail decode_error(not_file_msg)
+    }
+    if empty_msg is .Some(msg) && meta.len == 0 {
+        fail decode_error(msg)
+    }
+    if meta.len > limit {
+        fail .Doc(.AssetTooLarge { actual: meta.len, max: limit })
+    }
+
+    let bytes = std.bytes.Bytes.new()
+    let cap = limit.saturating_add(1)
+    while bytes.len() < cap {
+        let want = cap - bytes.len()
+        let result = try std.sys.Fs.read_some_max(fd, mut bytes, want)
+        match result {
+            .Ok(0) => break,
+            .Ok(_) => (),
+            .Err(err) => fail io_error(path, err),
+        }
+    }
+    if empty_msg is .Some(msg) && bytes.is_empty() {
+        fail decode_error(msg)
+    }
+    if bytes.len() > limit {
+        fail .Doc(.AssetTooLarge { actual: bytes.len(), max: limit })
+    }
+    bytes
+}
+
 /// Validates that `path` points to a non-empty, bounded RGBA PNG regular file (rejecting symlinks,
 /// FIFOs, and non-regular files atomically via `O_NOFOLLOW | O_NONBLOCK` on Unix; requiring PNG
 /// color type 6 with alpha channel, dimensions within `1..=MAX_CANVAS_DIMENSION`, and a clean
@@ -564,38 +571,13 @@ pub fn validate_rgba_png_file(path: str, max_bytes: u64) -> (u32, u32) needs { s
     }
     defer std.sys.Fs.close_quiet(move fd)
 
-    let stat_result = try std.sys.Fs.stat_fd(fd)
-    let meta = match stat_result {
-        .Ok(meta) => meta,
-        .Err(err) => fail io_error(path, err),
-    }
-    if meta.kind != .File {
-        fail decode_error("expected regular PNG file at $path")
-    }
-    if meta.len == 0 {
-        fail decode_error("RGBA PNG file is empty")
-    }
-    if meta.len > limit {
-        fail .Doc(.AssetTooLarge { actual: meta.len, max: limit })
-    }
-
-    let bytes = std.bytes.Bytes.new()
-    let cap = limit.saturating_add(1)
-    while bytes.len() < cap {
-        let want = cap - bytes.len()
-        let result = try std.sys.Fs.read_some_max(fd, mut bytes, want)
-        match result {
-            .Ok(0) => break,
-            .Ok(_) => (),
-            .Err(err) => fail io_error(path, err),
-        }
-    }
-    if bytes.is_empty() {
-        fail decode_error("RGBA PNG file is empty")
-    }
-    if bytes.len() > limit {
-        fail .Doc(.AssetTooLarge { actual: bytes.len(), max: limit })
-    }
+    let bytes = read_regular_fd_bounded(
+        path,
+        fd,
+        limit,
+        "expected regular PNG file at $path",
+        .Some("RGBA PNG file is empty"),
+    )?
 
     let raw = bytes.view_of()
     if raw.len() < 33 {
@@ -646,31 +628,12 @@ pub fn read_image_file_bounded(path: str) -> Vec<u8> needs { std.sys.Fs } fails 
     }
     defer std.sys.Fs.close_quiet(move fd)
 
-    let stat_result = try std.sys.Fs.stat_fd(fd)
-    let meta = match stat_result {
-        .Ok(meta) => meta,
-        .Err(err) => fail io_error(path, err),
-    }
-    if meta.kind != .File {
-        fail decode_error("expected regular image file at $path")
-    }
-    if meta.len > MAX_COPY_IMPORT_BYTES {
-        fail .Doc(.AssetTooLarge { actual: meta.len, max: MAX_COPY_IMPORT_BYTES })
-    }
-
-    let bytes = std.bytes.Bytes.new()
-    let cap = MAX_COPY_IMPORT_BYTES.saturating_add(1)
-    while bytes.len() < cap {
-        let want = cap - bytes.len()
-        let result = try std.sys.Fs.read_some_max(fd, mut bytes, want)
-        match result {
-            .Ok(0) => break,
-            .Ok(_) => (),
-            .Err(err) => fail io_error(path, err),
-        }
-    }
-    if bytes.len() > MAX_COPY_IMPORT_BYTES {
-        fail .Doc(.AssetTooLarge { actual: bytes.len(), max: MAX_COPY_IMPORT_BYTES })
-    }
+    let bytes = read_regular_fd_bounded(
+        path,
+        fd,
+        MAX_COPY_IMPORT_BYTES,
+        "expected regular image file at $path",
+        .None,
+    )?
     bytes.into_vec()
 }

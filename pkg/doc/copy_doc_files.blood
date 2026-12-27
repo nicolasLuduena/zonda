@@ -8,12 +8,6 @@ pub const MAX_COPY_DOC_BYTES: u64 = 512 * 1024
 /// Maximum number of Markdown Copy Docs retained or scanned inside a Project's `docs/` folder.
 pub const MAX_COPY_DOCS_PER_PROJECT: u64 = 256
 
-/// Validates a project-relative POSIX Markdown path strictly under `docs/` and returns its
-/// normalized project-relative path without touching disk.
-pub fn validate_copy_doc_rel_path(rel_path: str) -> str fails { DocError } {
-    validate_copy_doc_path(rel_path)?
-}
-
 /// Validates Markdown Copy Doc content bounds and rejects NUL bytes.
 pub fn validate_copy_doc_content(content: str) fails { DocError } {
     if content.len() > MAX_COPY_DOC_BYTES {
@@ -38,14 +32,7 @@ priv fn copy_doc_check_existing_non_symlink(
     child_name: str,
 ) -> Option<str> needs { std.sys.Fs } fails { DocError } {
     let candidate = join_path(root_canonical, child_name)
-    let meta: Option<std.sys.Stat> = try {
-        let st = std.sys.Fs.stat(candidate)?
-        .Some(st)
-    } catch { err => {
-        if err.kind is .NotFound { return .None }
-        fail io_error(candidate, err)
-    }}
-    let .Some(meta) = meta else { return .None }
+    let .Some(meta) = copy_doc_lstat_optional(candidate)? else { return .None }
     if meta.kind is .Symlink {
         fail .PathTraversal { path: candidate.clone() }
     }
@@ -75,7 +62,7 @@ pub fn resolve_copy_doc_path(
     copy_doc_rel_path: str,
 ) -> str needs { std.sys.Fs } fails { DocError } {
     validate_no_traversal_str(project_dir)?
-    let rel = validate_copy_doc_rel_path(copy_doc_rel_path)?
+    let rel = validate_copy_doc_path(copy_doc_rel_path)?
 
     let canonical_project = canonicalize_existing(project_dir)?
     if !path_is_dir(canonical_project) {
@@ -153,14 +140,7 @@ pub fn read_copy_docs(project_dir: str) -> Map<str, str> needs { std.sys.Fs } fa
     }
 
     let docs_path = join_path(canonical_project, DOCS_DIR_NAME)
-    let docs_meta: Option<std.sys.Stat> = try {
-        let st = std.sys.Fs.stat(docs_path)?
-        .Some(st)
-    } catch { err => {
-        if err.kind is .NotFound { return Map.new() }
-        fail io_error(docs_path, err)
-    }}
-    let .Some(docs_sym) = docs_meta else { return Map.new() }
+    let .Some(docs_sym) = copy_doc_lstat_optional(docs_path)? else { return Map.new() }
     if docs_sym.kind is .Symlink || !(docs_sym.kind is .Dir) {
         return Map.new()
     }
@@ -294,7 +274,7 @@ pub fn write_copy_doc_atomic(
     rel_path: str,
     content: str,
 ) -> str needs { std.sys.Fs } fails { DocError } {
-    let rel = validate_copy_doc_rel_path(rel_path)?
+    let rel = validate_copy_doc_path(rel_path)?
     validate_copy_doc_content(content)?
     let resolved = resolve_copy_doc_path(project_dir, rel_path)?
 
@@ -411,11 +391,6 @@ priv fn copy_doc_rmdir(path: str) -> bool needs { std.sys.Fs } {
     } catch { std.sys.IoError { .. } => false }
 }
 
-/// Safely removes a Markdown Copy Doc strictly inside `<project>/docs/` if it exists.
-pub fn remove_copy_doc(project_dir: str, rel_path: str) -> () needs { std.sys.Fs } fails { DocError } {
-    remove_copy_doc_file(project_dir, rel_path)?
-}
-
 priv fn copy_doc_parent(path: str) -> Option<str> {
     if path.is_empty() || path == "/" { return .None }
     let is_win = std.os.target() is .Windows
@@ -446,10 +421,7 @@ pub fn validate_copy_doc_sync_targets(
     }
     for rel_path in sorted_keys(desired) {
         let .Some(content) = desired.lookup(rel_path) else { continue }
-        let normalized = validate_copy_doc_path(rel_path)?
-        if normalized != rel_path {
-            fail .PathTraversal { path: rel_path.clone() }
-        }
+        let _ = validate_copy_doc_path(rel_path)?
         validate_copy_doc_content(content)?
     }
 
@@ -467,45 +439,6 @@ pub fn validate_copy_doc_sync_targets(
                 }
             },
             .None => {},
-        }
-    }
-    ()
-}
-
-priv fn copy_doc_maps_equal(a: Map<str, str>, b: Map<str, str>) -> bool {
-    if a.len() != b.len() { return false }
-    for key in sorted_keys(a) {
-        let .Some(av) = a.lookup(key) else { continue }
-        let .Some(bv) = b.lookup(key) else { return false }
-        if av != bv { return false }
-    }
-    true
-}
-
-/// Synchronizes `<project>/docs/**/*.md` on disk to match `desired` atomically per file,
-/// pre-validating every path, content, and untracked on-disk collision before mutating disk.
-pub fn sync_copy_docs_to_disk(
-    project_dir: str,
-    desired: Map<str, str>,
-) -> () needs { std.sys.Fs } fails { DocError } {
-    let current = read_copy_docs(project_dir)?
-    validate_copy_doc_sync_targets(project_dir, current, desired)?
-    if copy_doc_maps_equal(current, desired) { return () }
-
-    for rel_path in sorted_keys(desired) {
-        let .Some(content) = desired.lookup(rel_path) else { continue }
-        let unchanged = match current.lookup(rel_path) {
-            .Some(existing) => existing == content,
-            .None => false,
-        }
-        if !unchanged {
-            let _ = write_copy_doc_atomic(project_dir, rel_path, content)?
-        }
-    }
-
-    for existing_path in sorted_keys(current) {
-        if !desired.contains(existing_path) {
-            remove_copy_doc_file(project_dir, existing_path)?
         }
     }
     ()

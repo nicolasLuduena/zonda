@@ -384,74 +384,24 @@ pub fn LayerProperty.validate_for_layer_kind(
     value.validate()?
     p.validate_target_layer_kind(layer_id, layer_kind)?
 
-    match p {
-        .TextColor | .ShapeFillColor | .ShapeStrokeColor => match value {
-            .Color(color) => color.validate()?,
-            _ => fail .VariableTypeMismatch {
-                variable_id: variable_id.as_str(),
-                expected,
-                actual,
-            },
-        },
-        .TextFontFamily => match value {
-            .Font(_) => {},
-            _ => fail .VariableTypeMismatch {
-                variable_id: variable_id.as_str(),
-                expected,
-                actual,
-            },
-        },
-        .TextFontSize => match value {
-            .Scalar(size) => {
-                if !is_finite_f32(size) || size < MIN_FONT_SIZE || size > MAX_FONT_SIZE {
-                    fail .InvalidField {
-                        field: "layer.content.style.font_size",
-                        reason: "bound font size variable must be finite and within [1.0, 1024.0]",
-                    }
+    match (p, value) {
+        (.TextFontSize, .Scalar(size)) => {
+            if !is_finite_f32(size) || size < MIN_FONT_SIZE || size > MAX_FONT_SIZE {
+                fail .InvalidField {
+                    field: "layer.content.style.font_size",
+                    reason: "bound font size variable must be finite and within [1.0, 1024.0]",
                 }
-            },
-            _ => fail .VariableTypeMismatch {
-                variable_id: variable_id.as_str(),
-                expected,
-                actual,
-            },
+            }
         },
-        .TextContent => match value {
-            .String(text) => {
-                if text.len() > MAX_VARIABLE_STRING_BYTES {
-                    fail .TextTooLong {
-                        actual: text.len(),
-                        max: MAX_VARIABLE_STRING_BYTES,
-                    }
+        (.Opacity, .Scalar(opacity)) => {
+            if !is_finite_f32(opacity) || opacity < 0.0f32 || opacity > 1.0f32 {
+                fail .InvalidField {
+                    field: "layer.opacity",
+                    reason: "bound opacity variable must be finite and within [0.0, 1.0]",
                 }
-                if contains_nul(text) {
-                    fail .InvalidField {
-                        field: "layer.content.text",
-                        reason: "bound text content variable cannot contain NUL bytes",
-                    }
-                }
-            },
-            _ => fail .VariableTypeMismatch {
-                variable_id: variable_id.as_str(),
-                expected,
-                actual,
-            },
+            }
         },
-        .Opacity => match value {
-            .Scalar(opacity) => {
-                if !is_finite_f32(opacity) || opacity < 0.0f32 || opacity > 1.0f32 {
-                    fail .InvalidField {
-                        field: "layer.opacity",
-                        reason: "bound opacity variable must be finite and within [0.0, 1.0]",
-                    }
-                }
-            },
-            _ => fail .VariableTypeMismatch {
-                variable_id: variable_id.as_str(),
-                expected,
-                actual,
-            },
-        },
+        _ => {},
     }
 }
 
@@ -500,26 +450,6 @@ pub fn LayerVariableBinding.target_key(b: LayerVariableBinding) -> BindingTarget
 
 // --- JSON decoding and encoding ---
 
-pub fn read_opt_str(mut r: JsonReader) -> Option<str> fails { DocError } {
-    if r.peek() is .Some('n') {
-        r.skip_any_value()?
-        return .None
-    }
-    .Some(r.read_str()?)
-}
-
-priv fn read_canonical_map(mut r: JsonReader) -> Map<str, str> fails { DocError } {
-    r.begin_object()?
-    let out: Map<str, str> = Map.new()
-    let first = true
-    while r.next_key(first)? is .Some(key) {
-        first = false
-        let val = r.read_canonical_value()?
-        out.insert(move key, move val)
-    }
-    out
-}
-
 priv fn decode_variable_payload(tag: VariableType, mut r: JsonReader) -> VariableValue fails { DocError } {
     match tag {
         .Color => .Color(decode_color_rgba(mut r)?),
@@ -530,37 +460,11 @@ priv fn decode_variable_payload(tag: VariableType, mut r: JsonReader) -> Variabl
 }
 
 pub fn decode_variable_value(mut r: JsonReader) -> VariableValue fails { DocError } {
-    r.begin_object()?
-    let tag: Option<VariableType> = .None
-    let seen_value = false
-    let decoded_value: Option<VariableValue> = .None
-    let raw_value: Option<str> = .None
-    let first = true
-    while r.next_key(first)? is .Some(key) {
-        first = false
-        match key {
-            "type" => {
-                if tag is .Some(_) { fail malformed(.Data, "duplicate field `type`") }
-                tag = .Some(decode_variable_type(mut r)?)
-            },
-            "value" => {
-                if seen_value { fail malformed(.Data, "duplicate field `value`") }
-                seen_value = true
-                match tag {
-                    .Some(t) => { decoded_value = .Some(decode_variable_payload(t, mut r)?) },
-                    .None => { raw_value = .Some(r.read_raw_value()?) },
-                }
-            },
-            _ => fail malformed(.Data, "unknown field `$key`"),
-        }
-    }
-    let .Some(tv) = tag else { fail malformed(.Data, "missing field `type`") }
-    if decoded_value is .Some(v) { return v }
-    let .Some(raw) = raw_value else { fail malformed(.Data, "missing field `value`") }
-    let sub = JsonReader.new(raw)
-    let v = decode_variable_payload(tv, mut sub)?
-    sub.expect_eof()?
-    v
+    decode_adjacently_tagged(
+        mut r,
+        { mut rr => decode_variable_type(mut rr)? },
+        { tag, mut rr => decode_variable_payload(tag, mut rr)? },
+    )?
 }
 
 pub fn write_variable_value(v: VariableValue, mut w: std.json.Writer) {
@@ -606,7 +510,7 @@ pub fn decode_variable(mut r: JsonReader) -> Variable fails { DocError } {
             "ext" => {
                 if seen_ext { fail malformed(.Data, "duplicate field `ext`") }
                 seen_ext = true
-                ext = read_canonical_map(mut r)?
+                ext = read_ext_map(mut r)?
             },
             _ => fail malformed(.Data, "unknown field `$key`"),
         }
@@ -692,18 +596,4 @@ pub fn write_layer_variable_binding(b: LayerVariableBinding, mut w: std.json.Wri
     w.field_str("property", b.property.as_str())
     w.field_str("variable_id", b.variable_id.raw)
     w.end_object()
-}
-
-pub fn decode_variable_from_str(text: str) -> Variable fails { DocError } {
-    let r = JsonReader.new(text)
-    let v = decode_variable(mut r)?
-    r.expect_eof()?
-    v
-}
-
-pub fn decode_layer_variable_binding_from_str(text: str) -> LayerVariableBinding fails { DocError } {
-    let r = JsonReader.new(text)
-    let b = decode_layer_variable_binding(mut r)?
-    r.expect_eof()?
-    b
 }

@@ -56,30 +56,6 @@ pub fn e4_composition_has_track_id(
     false
 }
 
-pub fn e4_composition_has_clip_id(
-    project: zonda.doc.Project,
-    composition_id: str,
-    clip_id: str,
-) -> bool {
-    if project.compositions.get_view(composition_id) is .Some(comp) {
-        if comp.body is .Timed { timeline } {
-            for t in timeline.tracks {
-                for c in t.clips {
-                    if c.id == clip_id { return true }
-                }
-            }
-        }
-    }
-    if project.audio_tracks.get_view(composition_id) is .Some(tracks) {
-        for t in tracks.view_of() {
-            for c in t.clips {
-                if c.id == clip_id { return true }
-            }
-        }
-    }
-    false
-}
-
 // The bounds checks after these `Kept` ones name the clip in their error.
 pub fn e4_validate_audio_clip_dynamic(
     project: zonda.doc.Project,
@@ -115,69 +91,28 @@ pub fn e4_validate_audio_track_dynamic(
     }
 }
 
-pub fn e4_insert_audio_track(
-    tracks: Vec<zonda.doc.AudioTrack>,
-    index: u64,
-    move track: zonda.doc.AudioTrack,
-) -> Vec<zonda.doc.AudioTrack> {
-    let out: Vec<zonda.doc.AudioTrack> = Vec.with_capacity(tracks.len() + 1)
+fn vec_insert_at<T: std.Clone>(items: Vec<T>, index: u64, move item: T) -> Vec<T> {
+    let out: Vec<T> = Vec.with_capacity(items.len() + 1)
     let inserted = false
-    for i in 0..tracks.len() {
+    for i in 0..items.len() {
         if i == index {
-            out.push(track.clone())
+            out.push(item.clone())
             inserted = true
         }
-        out.push(tracks[i].clone())
+        out.push(items[i].clone())
     }
     if !inserted {
-        out.push(move track)
+        out.push(move item)
     }
     out
 }
 
-pub fn e4_remove_audio_track(
-    tracks: Vec<zonda.doc.AudioTrack>,
-    index: u64,
-) -> (zonda.doc.AudioTrack, Vec<zonda.doc.AudioTrack>) {
-    let removed = tracks[index].clone()
-    let out: Vec<zonda.doc.AudioTrack> = Vec.with_capacity(tracks.len() - 1)
-    for i in 0..tracks.len() {
+fn vec_remove_at<T: std.Clone>(items: Vec<T>, index: u64) -> (T, Vec<T>) {
+    let removed = items[index].clone()
+    let out: Vec<T> = Vec.with_capacity(items.len() - 1)
+    for i in 0..items.len() {
         if i != index {
-            out.push(tracks[i].clone())
-        }
-    }
-    (move removed, move out)
-}
-
-pub fn e4_insert_audio_clip(
-    clips: Vec<zonda.doc.AudioClip>,
-    index: u64,
-    move clip: zonda.doc.AudioClip,
-) -> Vec<zonda.doc.AudioClip> {
-    let out: Vec<zonda.doc.AudioClip> = Vec.with_capacity(clips.len() + 1)
-    let inserted = false
-    for i in 0..clips.len() {
-        if i == index {
-            out.push(clip.clone())
-            inserted = true
-        }
-        out.push(clips[i].clone())
-    }
-    if !inserted {
-        out.push(move clip)
-    }
-    out
-}
-
-pub fn e4_remove_audio_clip(
-    clips: Vec<zonda.doc.AudioClip>,
-    index: u64,
-) -> (zonda.doc.AudioClip, Vec<zonda.doc.AudioClip>) {
-    let removed = clips[index].clone()
-    let out: Vec<zonda.doc.AudioClip> = Vec.with_capacity(clips.len() - 1)
-    for i in 0..clips.len() {
-        if i != index {
-            out.push(clips[i].clone())
+            out.push(items[i].clone())
         }
     }
     (move removed, move out)
@@ -214,7 +149,7 @@ pub fn apply_sound_command(
                         reason: "duplicate clip id within audio track",
                     })
                 }
-                if e4_composition_has_clip_id(project, composition_id, clip.id) {
+                if composition_has_clip_id(project, composition_id, clip.id) {
                     fail .DuplicateId {
                         kind: "clip",
                         id: clip.id.clone(),
@@ -230,7 +165,7 @@ pub fn apply_sound_command(
                 },
                 .None => existing_len,
             }
-            let updated = e4_insert_audio_track(existing, insert_idx, track.clone())
+            let updated = vec_insert_at(existing, insert_idx, track.clone())
             project.audio_tracks.insert(composition_id.clone(), move updated)
             (
                 zonda.proto.DiffOp.AudioTrackAdded {
@@ -249,9 +184,6 @@ pub fn apply_sound_command(
             let tl_duration = e4_timeline_duration(project, composition_id)?
             let track_index = e4_find_audio_track_index(project, composition_id, track_id)?
             let tracks = project.audio_tracks_for(composition_id)
-            if track_index >= tracks.len() {
-                fail .NotFound { kind: "audio_track", id: track_id.clone() }
-            }
             let old_track = tracks[track_index].clone()
             let new_track = old_track.clone()
             if name is .Some(n) {
@@ -287,20 +219,10 @@ pub fn apply_sound_command(
             let .Some(tracks) = project.audio_tracks.lookup(composition_id) else {
                 fail .NotFound { kind: "audio_track", id: track_id.clone() }
             }
-            let found_idx: Option<u64> = .None
-            for i in 0..tracks.len() {
-                if tracks[i].id == track_id {
-                    found_idx = .Some(i)
-                    break
-                }
-            }
-            let .Some(index) = found_idx else {
+            let .Some(index) = tracks.find_index(|t| t.id == track_id) else {
                 fail .NotFound { kind: "audio_track", id: track_id.clone() }
             }
-            if index >= tracks.len() {
-                fail .IndexOutOfBounds { index, len: tracks.len() }
-            }
-            let (removed, remaining) = e4_remove_audio_track(tracks, index)
+            let (removed, remaining) = vec_remove_at(tracks, index)
             if remaining.is_empty() {
                 let _ = project.audio_tracks.remove(composition_id)
             } else {
@@ -321,16 +243,13 @@ pub fn apply_sound_command(
         },
         .AddAudioClip { composition_id, track_id, clip } => {
             let tl_duration = e4_timeline_duration(project, composition_id)?
-            if e4_composition_has_clip_id(project, composition_id, clip.id) {
+            if composition_has_clip_id(project, composition_id, clip.id) {
                 fail .DuplicateId { kind: "clip", id: clip.id.clone() }
             }
             e4_validate_audio_clip_dynamic(project, clip, tl_duration)?
             let track_index = e4_find_audio_track_index(project, composition_id, track_id)?
             let clip_range = try { clip.timeline_range()? } catch { e => fail .Doc(e) }
             let tracks = project.audio_tracks_for(composition_id)
-            if track_index >= tracks.len() {
-                fail .NotFound { kind: "audio_track", id: track_id.clone() }
-            }
             let track = tracks[track_index].clone()
             if track.clips.len() >= zonda.doc.MAX_AUDIO_CLIPS_PER_TRACK {
                 fail .Doc(.InvalidField {
@@ -383,18 +302,8 @@ pub fn apply_sound_command(
             let tl_duration = e4_timeline_duration(project, composition_id)?
             let track_index = e4_find_audio_track_index(project, composition_id, track_id)?
             let tracks = project.audio_tracks_for(composition_id)
-            if track_index >= tracks.len() {
-                fail .NotFound { kind: "audio_track", id: track_id.clone() }
-            }
             let track = tracks[track_index].clone()
-            let found_clip: Option<u64> = .None
-            for i in 0..track.clips.len() {
-                if track.clips[i].id == clip_id {
-                    found_clip = .Some(i)
-                    break
-                }
-            }
-            let .Some(clip_index) = found_clip else {
+            let .Some(clip_index) = track.clips.find_index(|c| c.id == clip_id) else {
                 fail .NotFound { kind: "clip", id: clip_id.clone() }
             }
             let old_clip = track.clips[clip_index].clone()
@@ -461,24 +370,11 @@ pub fn apply_sound_command(
         .RemoveAudioClip { composition_id, track_id, clip_id } => {
             let track_index = e4_find_audio_track_index(project, composition_id, track_id)?
             let tracks = project.audio_tracks_for(composition_id)
-            if track_index >= tracks.len() {
-                fail .NotFound { kind: "audio_track", id: track_id.clone() }
-            }
             let track = tracks[track_index].clone()
-            let found_clip: Option<u64> = .None
-            for i in 0..track.clips.len() {
-                if track.clips[i].id == clip_id {
-                    found_clip = .Some(i)
-                    break
-                }
-            }
-            let .Some(index) = found_clip else {
+            let .Some(index) = track.clips.find_index(|c| c.id == clip_id) else {
                 fail .NotFound { kind: "clip", id: clip_id.clone() }
             }
-            if index >= track.clips.len() {
-                fail .IndexOutOfBounds { index, len: track.clips.len() }
-            }
-            let (clip, remaining_clips) = e4_remove_audio_clip(track.clips, index)
+            let (clip, remaining_clips) = vec_remove_at(track.clips, index)
             track.clips = move remaining_clips
             tracks[track_index] = move track
             project.audio_tracks.insert(composition_id.clone(), move tracks)

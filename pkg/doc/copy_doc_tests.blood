@@ -55,7 +55,9 @@ test "write_read_sync_and_symlink_escape_guards_work" {
 
         let desired: Map<str, str> = Map.new()
         desired.insert("docs/caption.md", "# Updated\n")
-        sync_copy_docs_to_disk(project_dir, desired)?
+        validate_copy_doc_sync_targets(project_dir, loaded, desired)?
+        let _ = write_copy_doc_atomic(project_dir, "docs/caption.md", "# Updated\n")?
+        remove_copy_doc_file(project_dir, "docs/sub/script.md")?
 
         let after_sync = read_copy_docs(project_dir)?
         assert copy_doc_test_maps_equal(after_sync, desired)
@@ -94,13 +96,13 @@ test "write_read_sync_and_symlink_escape_guards_work" {
         // without overwriting or deleting the user's original file.
         let colliding = copy_doc_test_clone_map(desired)
         colliding.insert("docs/oversized.md", "replacement")
-        assert (try sync_copy_docs_to_disk(project_dir, colliding)).is_err()
+        assert (try validate_copy_doc_sync_targets(project_dir, scanned, colliding)).is_err()
         assert std.sys.Fs.stat("$project_dir/docs/oversized.md")?.len
             == MAX_COPY_DOC_BYTES + 1024
 
         let colliding_bin = copy_doc_test_clone_map(desired)
         colliding_bin.insert("docs/non_utf8.md", "replacement")
-        assert (try sync_copy_docs_to_disk(project_dir, colliding_bin)).is_err()
+        assert (try validate_copy_doc_sync_targets(project_dir, scanned, colliding_bin)).is_err()
         let still_binary = std.sys.Fs.read("$project_dir/docs/non_utf8.md")?
         assert still_binary.len() == 3
         assert still_binary[0] == 0xffu8 && still_binary[1] == 0xfeu8 && still_binary[2] == 0x00u8
@@ -151,22 +153,20 @@ test "saves_and_syncs_long_utf8_filenames_up_to_rust_limit" {
         }
         assert copy_doc_test_maps_equal(read_copy_docs(project_dir)?, desired)
 
-        // Syncing long names from a fresh folder also succeeds and rewrites in place.
-        let sync_dir = "${tmp.path()}/long-sync"
-        std.sys.Fs.create_dir_mode(sync_dir, 511u32)?
-        sync_copy_docs_to_disk(sync_dir, desired)?
-        assert copy_doc_test_maps_equal(read_copy_docs(sync_dir)?, desired)
-
+        // Updating and removing long names in place succeeds and prunes their folders.
+        for key in sorted_keys(desired) {
+            let _ = write_copy_doc_atomic(project_dir, key, "# Updated ${key}\n")?
+        }
         let updated: Map<str, str> = Map.new()
         for key in sorted_keys(desired) {
             updated.insert(key.clone(), "# Updated ${key}\n")
         }
-        sync_copy_docs_to_disk(sync_dir, updated)?
-        assert copy_doc_test_maps_equal(read_copy_docs(sync_dir)?, updated)
+        assert copy_doc_test_maps_equal(read_copy_docs(project_dir)?, updated)
 
-        // Syncing to empty removes the long-named docs and prunes their folders.
-        sync_copy_docs_to_disk(sync_dir, Map.new())?
-        assert read_copy_docs(sync_dir)?.is_empty()
+        for key in sorted_keys(updated) {
+            remove_copy_doc_file(project_dir, key)?
+        }
+        assert read_copy_docs(project_dir)?.is_empty()
     }
 }
 
@@ -624,11 +624,14 @@ test "adversarial_copy_doc_paths_and_symlinks_are_rejected_before_fs_access" {
             "docs",
             "",
             "docs/.hidden.md",
+            "docs/.md",
+            "docs/sub/.hidden/a.md",
             "docs/bad\0name.md",
+            "docs/a/b/c/d/e/f/g/h/i.md",
         ]
 
         for bad_path in traversal_cases {
-            let v = try validate_copy_doc_rel_path(bad_path)
+            let v = try validate_copy_doc_path(bad_path)
             assert v is .Err(.PathTraversal { .. })
             let resolved = try resolve_copy_doc_path(project_dir, bad_path)
             assert resolved is .Err(.PathTraversal { .. })
@@ -636,9 +639,9 @@ test "adversarial_copy_doc_paths_and_symlinks_are_rejected_before_fs_access" {
             assert (try read_copy_doc(project_dir, bad_path)).is_err()
         }
 
-        // Non-Markdown extensions inside docs/ must be rejected with structured errors.
-        for non_md in ["docs/notes.txt", "docs/script.MD", "docs/readme", "docs/.md"] {
-            assert (try validate_copy_doc_rel_path(non_md)).is_err()
+        // Non-Markdown extensions and invalid stems inside docs/ must fail with copy_doc.path.
+        for non_md in ["docs/notes.txt", "docs/script.MD", "docs/readme", "docs/ .md", "docs/ leading-space.md"] {
+            assert (try validate_copy_doc_path(non_md)) is .Err(.InvalidField { field: "copy_doc.path", .. })
             assert (try write_copy_doc_atomic(project_dir, non_md, "bad ext")).is_err()
         }
 
@@ -756,7 +759,7 @@ test "atomic_write_failure_leaves_old_file_intact_and_disk_guards_match_rust" {
 
         // Removing the last file in a nested directory prunes the empty intermediate directory.
         let _ = write_copy_doc_atomic(project_dir, "docs/nested/x.md", "X")?
-        remove_copy_doc(project_dir, "docs/nested/x.md")?
+        remove_copy_doc_file(project_dir, "docs/nested/x.md")?
         assert !std.sys.Fs.exists("$project_dir/docs/nested")?
 
         // Scanned maps are ordered by key like Rust's BTreeMap even when directory traversal
