@@ -1796,14 +1796,16 @@ int32_t encode_open_in_dir(
         return rc;
     }
     char *canonical_base = zonda_realpath_utf8(output_dir);
-    free(output_dir);
     if (!canonical_base) {
-        *out_errno = errno;
-        set_err(ebuf, err_cap, parent_dir);
+        int e = errno;
+        *out_errno = e;
+        set_err(ebuf, err_cap, output_dir);
+        free(output_dir);
         free(parent_dir);
         free(final_path);
         return ENCODE_ERR_IO;
     }
+    free(output_dir);
     if (!path_is_within(parent_dir, canonical_base)) {
         set_err(ebuf, err_cap, parent_dir);
         free(canonical_base);

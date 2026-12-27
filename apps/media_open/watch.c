@@ -24,10 +24,18 @@
 // Adds the file or named pipe at `path` to the watch `fd`, or starts one when that is -1. Negative: it can't.
 int32_t media_open_watch(int32_t fd, const uint8_t *path, size_t len) {
     char *p = zonda_strndup((const char *)path, len);
-    if (fd < 0) fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    bool created = false;
+    if (fd < 0) {
+        fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+        created = (fd >= 0);
+    }
     int r = p && fd >= 0 ? inotify_add_watch(fd, p, IN_OPEN) : -1;
     free(p);
-    return r < 0 ? -1 : fd;
+    if (r < 0) {
+        if (created) close(fd);
+        return -1;
+    }
+    return fd;
 }
 
 // 1 if one of the files was opened since the watch began, else 0. Ends the watch.

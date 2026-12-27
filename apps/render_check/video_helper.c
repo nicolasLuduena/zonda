@@ -33,15 +33,30 @@ static char *dup_path(const uint8_t *ptr, size_t len) {
     return s;
 }
 
-static int64_t ts_to_ticks(int64_t ts, AVRational tb) {
-    if (tb.den <= 0) return 0;
+static bool ts_to_ticks_checked(int64_t ts, AVRational tb, int64_t *out) {
+    if (ts == AV_NOPTS_VALUE || tb.den <= 0 || tb.num <= 0) return false;
     __int128 num = (__int128)ts * (__int128)tb.num * (__int128)TICKS_PER_SECOND;
     __int128 den = (__int128)tb.den;
-    if (num >= 0) {
-        return (int64_t)((num + den / 2) / den);
-    } else {
-        return (int64_t)((num - den / 2) / den);
-    }
+    __int128 q = (num >= 0) ? ((num + den / 2) / den) : ((num - den / 2) / den);
+    if (q < (__int128)INT64_MIN || q > (__int128)INT64_MAX) return false;
+    *out = (int64_t)q;
+    return true;
+}
+
+static bool checked_sub_i64(int64_t a, int64_t b, int64_t *out) {
+    __int128 diff = (__int128)a - (__int128)b;
+    if (diff < (__int128)INT64_MIN || diff > (__int128)INT64_MAX) return false;
+    *out = (int64_t)diff;
+    return true;
+}
+
+static bool rcheck_frame_ticks(const AVFrame *frame, AVRational tb, int64_t start_ticks, int64_t *out_ticks) {
+    int64_t fpts = (frame->best_effort_timestamp != AV_NOPTS_VALUE)
+                       ? frame->best_effort_timestamp
+                       : frame->pts;
+    int64_t abs_ticks = 0;
+    if (!ts_to_ticks_checked(fpts, tb, &abs_ticks)) return false;
+    return checked_sub_i64(abs_ticks, start_ticks, out_ticks);
 }
 
 typedef struct YuvDecodeOut {
@@ -67,6 +82,94 @@ static uint32_t map_range(enum AVColorRange rng, enum AVPixelFormat fmt) {
         return 1u;
     }
     return 0u;
+}
+
+static int32_t rcheck_copy_frame_yuv420p(
+    const AVFrame *best,
+    enum AVColorSpace dctx_colorspace,
+    enum AVColorRange dctx_color_range,
+    YuvDecodeOut *out,
+    uint8_t *y_buf,
+    size_t y_cap,
+    uint8_t *u_buf,
+    size_t u_cap,
+    uint8_t *v_buf,
+    size_t v_cap
+) {
+    if (!best || best->width <= 0 || best->height <= 0) return -9;
+    uint32_t w = (uint32_t)best->width;
+    uint32_t h = (uint32_t)best->height;
+    uint32_t uv_w = (w + 1u) / 2u;
+    uint32_t uv_h = (h + 1u) / 2u;
+    size_t need_y = (size_t)w * (size_t)h;
+    size_t need_uv = (size_t)uv_w * (size_t)uv_h;
+    if (need_y > y_cap || need_uv > u_cap || need_uv > v_cap) {
+        return -8;
+    }
+
+    const AVFrame *src = best;
+    AVFrame *conv = NULL;
+    struct SwsContext *sws = NULL;
+    enum AVPixelFormat orig_fmt = (enum AVPixelFormat)best->format;
+    if (orig_fmt != AV_PIX_FMT_YUV420P && orig_fmt != AV_PIX_FMT_YUVJ420P) {
+        if (orig_fmt == AV_PIX_FMT_NONE || !sws_isSupportedInput(orig_fmt)) {
+            return -9;
+        }
+        conv = av_frame_alloc();
+        if (!conv) return -9;
+        conv->format = AV_PIX_FMT_YUV420P;
+        conv->width = best->width;
+        conv->height = best->height;
+        if (av_frame_get_buffer(conv, 1) < 0) {
+            av_frame_free(&conv);
+            return -9;
+        }
+        sws = sws_getContext(
+            best->width, best->height, orig_fmt,
+            best->width, best->height, AV_PIX_FMT_YUV420P,
+            SWS_BILINEAR, NULL, NULL, NULL
+        );
+        if (!sws) {
+            av_frame_free(&conv);
+            return -9;
+        }
+        int scaled = sws_scale(
+            sws, (const uint8_t *const *)best->data, best->linesize,
+            0, best->height, conv->data, conv->linesize
+        );
+        if (scaled <= 0) {
+            sws_freeContext(sws);
+            av_frame_free(&conv);
+            return -9;
+        }
+        src = conv;
+    }
+
+    if (!src->data[0] || !src->data[1] || !src->data[2] ||
+        src->linesize[0] < (int)w || src->linesize[1] < (int)uv_w || src->linesize[2] < (int)uv_w) {
+        if (sws) sws_freeContext(sws);
+        if (conv) av_frame_free(&conv);
+        return -9;
+    }
+
+    for (uint32_t r = 0; r < h; r++) {
+        memcpy(y_buf + (size_t)r * (size_t)w, src->data[0] + (size_t)r * (size_t)src->linesize[0], w);
+    }
+    for (uint32_t r = 0; r < uv_h; r++) {
+        memcpy(u_buf + (size_t)r * (size_t)uv_w, src->data[1] + (size_t)r * (size_t)src->linesize[1], uv_w);
+        memcpy(v_buf + (size_t)r * (size_t)uv_w, src->data[2] + (size_t)r * (size_t)src->linesize[2], uv_w);
+    }
+    enum AVColorSpace sp = (best->colorspace != AVCOL_SPC_UNSPECIFIED) ? best->colorspace : dctx_colorspace;
+    enum AVColorRange rng = (best->color_range != AVCOL_RANGE_UNSPECIFIED) ? best->color_range : dctx_color_range;
+    out->width = w;
+    out->height = h;
+    out->y_stride = w;
+    out->uv_stride = uv_w;
+    out->color_space = map_space(sp);
+    out->color_range = map_range(rng, orig_fmt);
+    if (sws) sws_freeContext(sws);
+    if (conv) av_frame_free(&conv);
+    return 0;
 }
 
 int32_t rcheck_decode_yuv420p_at(
@@ -112,31 +215,41 @@ int32_t rcheck_decode_yuv420p_at(
     }
 
     int64_t start_ticks = 0;
+    bool have_start = false;
     if (st->start_time != AV_NOPTS_VALUE) {
-        start_ticks = ts_to_ticks(st->start_time, st->time_base);
-    } else if (ictx->start_time != AV_NOPTS_VALUE) {
-        start_ticks = ts_to_ticks(ictx->start_time, (AVRational){1, AV_TIME_BASE});
+        have_start = ts_to_ticks_checked(st->start_time, st->time_base, &start_ticks);
+    }
+    if (!have_start && ictx->start_time != AV_NOPTS_VALUE) {
+        have_start = ts_to_ticks_checked(ictx->start_time, (AVRational){1, AV_TIME_BASE}, &start_ticks);
+    }
+    if (!have_start) {
+        start_ticks = 0;
     }
 
     AVPacket *pkt = av_packet_alloc();
     AVFrame *frame = av_frame_alloc();
     AVFrame *best = av_frame_alloc();
+    if (!pkt || !frame || !best) {
+        av_frame_free(&best);
+        av_frame_free(&frame);
+        av_packet_free(&pkt);
+        avcodec_free_context(&dctx);
+        avformat_close_input(&ictx);
+        return -9;
+    }
     bool have_best = false;
 
     while (av_read_frame(ictx, pkt) >= 0) {
         if (pkt->stream_index == vidx) {
             if (avcodec_send_packet(dctx, pkt) >= 0) {
                 while (avcodec_receive_frame(dctx, frame) >= 0) {
-                    int64_t fpts = (frame->best_effort_timestamp != AV_NOPTS_VALUE)
-                                       ? frame->best_effort_timestamp
-                                       : frame->pts;
-                    int64_t fticks = ts_to_ticks(fpts, st->time_base) - start_ticks;
-                    if (!have_best || fticks <= target_ticks) {
+                    int64_t fticks = 0;
+                    bool has_ts = rcheck_frame_ticks(frame, st->time_base, start_ticks, &fticks);
+                    if (!have_best || (has_ts && fticks <= target_ticks)) {
                         av_frame_unref(best);
-                        av_frame_ref(best, frame);
-                        have_best = true;
+                        have_best = (av_frame_ref(best, frame) == 0);
                     }
-                    if (fticks >= target_ticks) {
+                    if (has_ts && fticks >= target_ticks) {
                         av_packet_unref(pkt);
                         goto done;
                     }
@@ -148,70 +261,21 @@ int32_t rcheck_decode_yuv420p_at(
 
     avcodec_send_packet(dctx, NULL);
     while (avcodec_receive_frame(dctx, frame) >= 0) {
-        int64_t fpts = (frame->best_effort_timestamp != AV_NOPTS_VALUE)
-                           ? frame->best_effort_timestamp
-                           : frame->pts;
-        int64_t fticks = ts_to_ticks(fpts, st->time_base) - start_ticks;
-        if (!have_best || fticks <= target_ticks) {
+        int64_t fticks = 0;
+        bool has_ts = rcheck_frame_ticks(frame, st->time_base, start_ticks, &fticks);
+        if (!have_best || (has_ts && fticks <= target_ticks)) {
             av_frame_unref(best);
-            av_frame_ref(best, frame);
-            have_best = true;
+            have_best = (av_frame_ref(best, frame) == 0);
         }
     }
 
 done:;
     int32_t rc = -7;
     if (have_best) {
-        uint32_t w = (uint32_t)best->width;
-        uint32_t h = (uint32_t)best->height;
-        uint32_t uv_w = (w + 1u) / 2u;
-        uint32_t uv_h = (h + 1u) / 2u;
-        size_t need_y = (size_t)w * (size_t)h;
-        size_t need_uv = (size_t)uv_w * (size_t)uv_h;
-        if (need_y <= y_cap && need_uv <= u_cap && need_uv <= v_cap) {
-            AVFrame *src = best;
-            AVFrame *conv = NULL;
-            struct SwsContext *sws = NULL;
-            enum AVPixelFormat orig_fmt = (enum AVPixelFormat)best->format;
-            if (orig_fmt != AV_PIX_FMT_YUV420P && orig_fmt != AV_PIX_FMT_YUVJ420P) {
-                conv = av_frame_alloc();
-                conv->format = AV_PIX_FMT_YUV420P;
-                conv->width = best->width;
-                conv->height = best->height;
-                if (av_frame_get_buffer(conv, 1) == 0) {
-                    sws = sws_getContext(
-                        best->width, best->height, orig_fmt,
-                        best->width, best->height, AV_PIX_FMT_YUV420P,
-                        SWS_BILINEAR, NULL, NULL, NULL
-                    );
-                    if (sws) {
-                        sws_scale(sws, (const uint8_t *const *)best->data, best->linesize,
-                                  0, best->height, conv->data, conv->linesize);
-                        src = conv;
-                    }
-                }
-            }
-            for (uint32_t r = 0; r < h; r++) {
-                memcpy(y_buf + (size_t)r * (size_t)w, src->data[0] + (size_t)r * (size_t)src->linesize[0], w);
-            }
-            for (uint32_t r = 0; r < uv_h; r++) {
-                memcpy(u_buf + (size_t)r * (size_t)uv_w, src->data[1] + (size_t)r * (size_t)src->linesize[1], uv_w);
-                memcpy(v_buf + (size_t)r * (size_t)uv_w, src->data[2] + (size_t)r * (size_t)src->linesize[2], uv_w);
-            }
-            enum AVColorSpace sp = (best->colorspace != AVCOL_SPC_UNSPECIFIED) ? best->colorspace : dctx->colorspace;
-            enum AVColorRange rng = (best->color_range != AVCOL_RANGE_UNSPECIFIED) ? best->color_range : dctx->color_range;
-            out->width = w;
-            out->height = h;
-            out->y_stride = w;
-            out->uv_stride = uv_w;
-            out->color_space = map_space(sp);
-            out->color_range = map_range(rng, orig_fmt);
-            if (sws) sws_freeContext(sws);
-            if (conv) av_frame_free(&conv);
-            rc = 0;
-        } else {
-            rc = -8;
-        }
+        rc = rcheck_copy_frame_yuv420p(
+            best, dctx->colorspace, dctx->color_range,
+            out, y_buf, y_cap, u_buf, u_cap, v_buf, v_cap
+        );
     }
 
     av_frame_free(&best);

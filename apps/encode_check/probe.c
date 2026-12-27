@@ -33,15 +33,21 @@ static char *dup_path(const uint8_t *ptr, size_t len) {
     return s;
 }
 
-static int64_t ts_to_ticks(int64_t ts, AVRational tb) {
-    if (tb.den <= 0) return 0;
+static bool ts_to_ticks_checked(int64_t ts, AVRational tb, int64_t *out) {
+    if (ts == AV_NOPTS_VALUE || tb.den <= 0 || tb.num <= 0) return false;
     __int128 num = (__int128)ts * (__int128)tb.num * (__int128)TICKS_PER_SECOND;
     __int128 den = (__int128)tb.den;
-    if (num >= 0) {
-        return (int64_t)((num + den / 2) / den);
-    } else {
-        return (int64_t)((num - den / 2) / den);
-    }
+    __int128 q = (num >= 0) ? ((num + den / 2) / den) : ((num - den / 2) / den);
+    if (q < (__int128)INT64_MIN || q > (__int128)INT64_MAX) return false;
+    *out = (int64_t)q;
+    return true;
+}
+
+static bool probe_frame_ticks(const AVFrame *frame, AVRational tb, int64_t *out_ticks) {
+    int64_t fpts = (frame->best_effort_timestamp != AV_NOPTS_VALUE)
+                       ? frame->best_effort_timestamp
+                       : frame->pts;
+    return ts_to_ticks_checked(fpts, tb, out_ticks);
 }
 
 typedef struct VideoProbeOut {
@@ -64,6 +70,48 @@ typedef struct VideoProbeOut {
     int32_t tb_num;
     int32_t tb_den;
 } VideoProbeOut;
+
+typedef struct PtsStepStats {
+    uint64_t pkt_count;
+    bool have_step;
+    int64_t prev_pts;
+    int64_t first_pts;
+    int64_t last_pts;
+    int64_t min_step;
+    int64_t max_step;
+} PtsStepStats;
+
+static void pts_step_init(PtsStepStats *s) {
+    s->pkt_count = 0;
+    s->have_step = false;
+    s->prev_pts = AV_NOPTS_VALUE;
+    s->first_pts = 0;
+    s->last_pts = 0;
+    s->min_step = INT64_MAX;
+    s->max_step = INT64_MIN;
+}
+
+static void pts_step_record(PtsStepStats *s, int64_t pts) {
+    if (s->pkt_count == 0) {
+        s->first_pts = pts;
+    } else if (s->prev_pts != AV_NOPTS_VALUE && pts != AV_NOPTS_VALUE) {
+        __int128 diff = (__int128)pts - (__int128)s->prev_pts;
+        if (diff >= (__int128)INT64_MIN && diff <= (__int128)INT64_MAX) {
+            int64_t step = (int64_t)diff;
+            if (!s->have_step || step < s->min_step) s->min_step = step;
+            if (!s->have_step || step > s->max_step) s->max_step = step;
+            s->have_step = true;
+        }
+    }
+    s->prev_pts = pts;
+    s->last_pts = pts;
+    s->pkt_count++;
+}
+
+static void pts_step_finish(const PtsStepStats *s, int64_t *min_out, int64_t *max_out) {
+    *min_out = s->have_step ? s->min_step : 0;
+    *max_out = s->have_step ? s->max_step : 0;
+}
 
 int32_t check_probe_video(
     const uint8_t *path_ptr,
@@ -128,47 +176,37 @@ int32_t check_probe_video(
         *codec_name_len = (uint64_t)n;
     }
 
+    int64_t dur_ticks = 0;
+    bool have_dur = false;
     if (st->duration != AV_NOPTS_VALUE && st->duration > 0) {
-        out->duration_ticks = ts_to_ticks(st->duration, st->time_base);
-    } else if (ictx->duration != AV_NOPTS_VALUE && ictx->duration > 0) {
-        out->duration_ticks = ts_to_ticks(ictx->duration, (AVRational){1, AV_TIME_BASE});
+        have_dur = ts_to_ticks_checked(st->duration, st->time_base, &dur_ticks);
     }
+    if (!have_dur && ictx->duration != AV_NOPTS_VALUE && ictx->duration > 0) {
+        have_dur = ts_to_ticks_checked(ictx->duration, (AVRational){1, AV_TIME_BASE}, &dur_ticks);
+    }
+    out->duration_ticks = have_dur ? dur_ticks : 0;
 
     // Walk all video packets to inspect exact PTS/DTS and count frames.
     AVPacket *pkt = av_packet_alloc();
-    uint64_t pkt_count = 0;
     bool all_eq = true;
-    int64_t prev_pts = AV_NOPTS_VALUE;
-    int64_t first_pts = 0;
-    int64_t last_pts = 0;
-    int64_t min_step = INT64_MAX;
-    int64_t max_step = 0;
+    PtsStepStats pts_stats;
+    pts_step_init(&pts_stats);
     while (pkt && av_read_frame(ictx, pkt) >= 0) {
         if (pkt->stream_index == vidx) {
             if (pkt->pts != pkt->dts) {
                 all_eq = false;
             }
-            if (pkt_count == 0) {
-                first_pts = pkt->pts;
-            } else if (prev_pts != AV_NOPTS_VALUE && pkt->pts != AV_NOPTS_VALUE) {
-                int64_t step = pkt->pts - prev_pts;
-                if (step < min_step) min_step = step;
-                if (step > max_step) max_step = step;
-            }
-            prev_pts = pkt->pts;
-            last_pts = pkt->pts;
-            pkt_count++;
+            pts_step_record(&pts_stats, pkt->pts);
         }
         av_packet_unref(pkt);
     }
     av_packet_free(&pkt);
 
-    out->frame_count = (st->nb_frames > 0) ? (uint64_t)st->nb_frames : pkt_count;
+    out->frame_count = (st->nb_frames > 0) ? (uint64_t)st->nb_frames : pts_stats.pkt_count;
     out->pts_equals_dts_all = all_eq ? 1u : 0u;
-    out->first_pts = first_pts;
-    out->last_pts = last_pts;
-    out->min_pts_step = (pkt_count > 1) ? min_step : 0;
-    out->max_pts_step = (pkt_count > 1) ? max_step : 0;
+    out->first_pts = pts_stats.first_pts;
+    out->last_pts = pts_stats.last_pts;
+    pts_step_finish(&pts_stats, &out->min_pts_step, &out->max_pts_step);
 
     avcodec_free_context(&dctx);
     avformat_close_input(&ictx);
@@ -212,11 +250,15 @@ int32_t check_probe_audio(
     out->sample_rate = (uint32_t)st->codecpar->sample_rate;
     out->channels = (uint32_t)st->codecpar->ch_layout.nb_channels;
     out->bit_rate = (st->codecpar->bit_rate > 0) ? (uint64_t)st->codecpar->bit_rate : 0;
+    int64_t dur_ticks = 0;
+    bool have_dur = false;
     if (st->duration != AV_NOPTS_VALUE && st->duration > 0) {
-        out->duration_ticks = ts_to_ticks(st->duration, st->time_base);
-    } else if (ictx->duration != AV_NOPTS_VALUE && ictx->duration > 0) {
-        out->duration_ticks = ts_to_ticks(ictx->duration, (AVRational){1, AV_TIME_BASE});
+        have_dur = ts_to_ticks_checked(st->duration, st->time_base, &dur_ticks);
     }
+    if (!have_dur && ictx->duration != AV_NOPTS_VALUE && ictx->duration > 0) {
+        have_dur = ts_to_ticks_checked(ictx->duration, (AVRational){1, AV_TIME_BASE}, &dur_ticks);
+    }
+    out->duration_ticks = have_dur ? dur_ticks : 0;
 
     const char *cname = avcodec_get_name(st->codecpar->codec_id);
     if (cname && codec_name_buf && codec_name_cap > 0) {
@@ -304,22 +346,27 @@ int32_t check_decode_frame_at_rgba(
     AVPacket *pkt = av_packet_alloc();
     AVFrame *frame = av_frame_alloc();
     AVFrame *best = av_frame_alloc();
+    if (!pkt || !frame || !best) {
+        av_frame_free(&best);
+        av_frame_free(&frame);
+        av_packet_free(&pkt);
+        avcodec_free_context(&dctx);
+        avformat_close_input(&ictx);
+        return -9;
+    }
     bool have_best = false;
 
     while (av_read_frame(ictx, pkt) >= 0) {
         if (pkt->stream_index == vidx) {
             if (avcodec_send_packet(dctx, pkt) >= 0) {
                 while (avcodec_receive_frame(dctx, frame) >= 0) {
-                    int64_t fpts = (frame->best_effort_timestamp != AV_NOPTS_VALUE)
-                                       ? frame->best_effort_timestamp
-                                       : frame->pts;
-                    int64_t fticks = ts_to_ticks(fpts, st->time_base);
-                    if (!have_best || fticks <= target_ticks) {
+                    int64_t fticks = 0;
+                    bool has_ts = probe_frame_ticks(frame, st->time_base, &fticks);
+                    if (!have_best || (has_ts && fticks <= target_ticks)) {
                         av_frame_unref(best);
-                        av_frame_ref(best, frame);
-                        have_best = true;
+                        have_best = (av_frame_ref(best, frame) == 0);
                     }
-                    if (fticks >= target_ticks) {
+                    if (has_ts && fticks >= target_ticks) {
                         av_packet_unref(pkt);
                         goto done;
                     }
@@ -331,14 +378,11 @@ int32_t check_decode_frame_at_rgba(
 
     avcodec_send_packet(dctx, NULL);
     while (avcodec_receive_frame(dctx, frame) >= 0) {
-        int64_t fpts = (frame->best_effort_timestamp != AV_NOPTS_VALUE)
-                           ? frame->best_effort_timestamp
-                           : frame->pts;
-        int64_t fticks = ts_to_ticks(fpts, st->time_base);
-        if (!have_best || fticks <= target_ticks) {
+        int64_t fticks = 0;
+        bool has_ts = probe_frame_ticks(frame, st->time_base, &fticks);
+        if (!have_best || (has_ts && fticks <= target_ticks)) {
             av_frame_unref(best);
-            av_frame_ref(best, frame);
-            have_best = true;
+            have_best = (av_frame_ref(best, frame) == 0);
         }
     }
 

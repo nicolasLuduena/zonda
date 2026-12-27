@@ -107,6 +107,7 @@ extern service Wgpu {
     fn copy_out(encoder: u64, from: TextureCopy, to: BufferCopy, size: Extent3d) = "wgpuCommandEncoderCopyTextureToBuffer"
     fn map(buffer: u64, mode: u64, offset: u64, size: u64, move done: MapCallback) -> u64 = "wgpuBufferMapAsync"
     fn mapped(buffer: u64, offset: u64, size: u64) -> u64 = "wgpuBufferGetConstMappedRange"
+    fn unmap(buffer: u64) = "wgpuBufferUnmap"
     // Letting go. wgpu keeps what submitted work still uses.
     fn drop_shader(h: u64) = "wgpuShaderModuleRelease"
     fn drop_bind_group_layout(h: u64) = "wgpuBindGroupLayoutRelease"
@@ -123,19 +124,33 @@ extern service Wgpu {
 
 extern service Memory {
     fn alloc(size: u64) -> u64 = "malloc"
+    fn free(ptr: u64) = "free"
     fn copy(to: u64, @ptr from: [u8], size: u64) -> u64 = "memcpy"
     fn copy_back(@ptr mut to: [u8], from: u64, size: u64) -> u64 = "memcpy"
 }
 
 /// Room for what a descriptor points at. Reset it once the call that reads it has returned.
-@derive(Copy)
+/// Move-only: copying a `Scratch` would risk double-freeing `base`.
 struct Scratch { base: u64, used: u64 = 0 }
 
 const SCRATCH: u64 = 65536
 
-fn Scratch.new() -> Scratch needs { Memory } { Scratch { base: Memory.alloc(SCRATCH) } }
+fn Scratch.new() -> Scratch needs { Memory } {
+    let base = Memory.alloc(SCRATCH)
+    assert base != 0u64
+    Scratch { base }
+}
+
+fn Scratch.close(mut s: Scratch) needs { Memory } {
+    if s.base != 0 {
+        Memory.free(s.base)
+        s.base = 0
+        s.used = 0
+    }
+}
 
 fn Scratch.reserve(mut s: Scratch, size: u64) -> u64 {
+    assert s.base != 0u64
     let at = (s.used + 15) / 16 * 16
     s.used = at + size
     assert s.used <= SCRATCH

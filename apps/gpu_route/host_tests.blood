@@ -69,7 +69,7 @@ test "right-to-left and mixed-direction text is shaped in UAX #9 visual order (b
 }
 
 test "a slot shows a texture with no upload before it" {
-    provide { ui.WindowHost, ui.LinuxGpu, Wgpu, Memory, std.Unsafe } {
+    provide { ui.WindowHost, ui.LinuxGpu, Wgpu, Memory, Callbacks, std.Unsafe } {
         let sh = ui.Window.open(64.0, 88.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Scale1x })
         let .Some(gpu) = sh.lend_gpu() else { assert false; return }
         let renderer = Renderer.new(gpu.device, gpu.queue, BGRA8_UNORM)
@@ -81,8 +81,122 @@ test "a slot shows a texture with no upload before it" {
         let w = ui.Scene.open<Msg>(64, 64.0, 88.0)
         let kind = w.step(app, mut sh, ui.OutlineText { advance: 8.5 })
         assert sh.present(mut w, kind, true) > 0
+        let dumped = read_back(renderer, target, 4)
+        assert dumped.len() == 64u64 * 48u64 * 4u64
         target.close()
         renderer.close()
+        assert renderer.scratch.base == 0u64
         sh.close()
+    }
+}
+
+priv layer FakeGpuArgs(args: Vec<str>): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> { std.sys.Env.var(name) }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> { std.sys.Env.var_bytes(name) }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { std.sys.Env.vars_bytes() }
+    fn arg(i: u64) -> Option<str> {
+        if i < args.len() { .Some(args[i].clone()) } else { .None }
+    }
+    fn arg_bytes(i: u64) -> Option<std.bytes.Bytes> {
+        if i < args.len() { .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(args[i]))) } else { .None }
+    }
+    fn hostname() -> str fails { std.sys.IoError } { std.sys.Env.hostname()? }
+}
+
+test "parse rejects zero dimensions and resize_dim never underflows or hits zero" {
+    provide { std.sys.SystemEnv } {
+        for bad in [
+            ["--size", "0", "100"],
+            ["--size", "100", "0"],
+            ["--size", "0", "0"],
+            ["--size", "16385", "100"],
+            ["--size", "100", "16385"],
+            ["--size", "536870912", "1"],
+        ] {
+            provide { FakeGpuArgs(bad.to_vec()) } {
+                assert parse() is .None
+            }
+        }
+        provide { FakeGpuArgs(["--size", "50", "40", "--resize"]) } {
+            let .Some(o) = parse() else { assert false; return }
+            assert o.w == 50u32 && o.h == 40u32 && o.resize
+        }
+        provide { FakeGpuArgs(["--size", "16384", "16384"]) } {
+            let .Some(o) = parse() else { assert false; return }
+            assert o.w == 16384u32 && o.h == 16384u32
+        }
+    }
+    for base in [1u32, 2u32, 40u32, 50u32, 100u32, 200u32, 960u32] {
+        for f in 0u64..260u64 {
+            let rw = resize_dim(base, 200u64, f)
+            let rh = resize_dim(base, 100u64, f)
+            assert rw >= 1u32 && rw <= base
+            assert rh >= 1u32 && rh <= base
+        }
+    }
+}
+
+test "headless --resize with small dimensions runs past base size without underflow" {
+    provide { ui.WindowHost, Wgpu, Memory, Callbacks, ui.LinuxGpu, std.Unsafe, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.FsSys, std.sys.SystemFs, std.sys.Clock.Live } {
+        let rc = run(Options { bench: 3, offscreen: true, resize: true, w: 8, h: 6 })
+        assert rc == 0u8
+    }
+}
+
+test "Renderer.close frees scratch memory cleanly and repeatedly" {
+    provide { ui.WindowHost, ui.LinuxGpu, Wgpu, Memory, Callbacks, std.Unsafe } {
+        let sh = ui.Window.open(32.0, 72.0, "scratch-test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Scale1x })
+        let .Some(gpu) = sh.lend_gpu() else { assert false; return }
+        for _ in 0u64..16u64 {
+            let r = Renderer.new(gpu.device, gpu.queue, BGRA8_UNORM)
+            assert r.scratch.base != 0u64
+            let t = r.target(16u32, 16u32)
+            r.render(scene(0.0, false), t)
+            let pixels = read_back(r, t, 4u32)
+            assert pixels.len() == 16u64 * 16u64 * 4u64
+            t.close()
+            r.close()
+            assert r.scratch.base == 0u64
+            // Second close of scratch is a safe no-op.
+            r.scratch.close()
+            assert r.scratch.base == 0u64
+        }
+        sh.close()
+    }
+}
+
+test "read_back rejects zero or oversized dimensions and failed map drops buffer without unmap" {
+    provide { ui.WindowHost, ui.LinuxGpu, Wgpu, Memory, Callbacks, std.Unsafe } {
+        let sh = ui.Window.open(32.0, 72.0, "readback-err-test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Scale1x })
+        let .Some(gpu) = sh.lend_gpu() else { assert false; return }
+        let r = Renderer.new(gpu.device, gpu.queue, BGRA8_UNORM)
+        let t = r.target(16u32, 16u32)
+        // Zero, overflowing, and >256 MiB (WebGPU default maxBufferSize) dimensions return empty without trapping.
+        assert read_back(r, Target { texture: t.texture, view: t.view, w: 0u32, h: 16u32 }, 4u32).is_empty()
+        assert read_back(r, Target { texture: t.texture, view: t.view, w: 536870912u32, h: 1u32 }, 8u32).is_empty()
+        assert read_back(r, Target { texture: t.texture, view: t.view, w: 16384u32, h: 16384u32 }, 4u32).is_empty()
+        assert read_back(r, Target { texture: t.texture, view: t.view, w: 8192u32, h: 8192u32 }, 8u32).is_empty()
+        // A buffer without MAP_READ fails map cleanly; caller drops it without unmapping.
+        let non_mappable = Wgpu.buffer(gpu.device, BufferDesc { usage: BUFFER_COPY_DST, size: 256u64 })
+        assert !map_buffer_for_read(gpu.device, non_mappable, 256u64)
+        Wgpu.drop_buffer(non_mappable)
+        t.close()
+        r.close()
+        sh.close()
+    }
+}
+
+test "show_or_cleanup closes target, renderer, and window when startup show_texture fails" {
+    provide { ui.WindowHost, ui.LinuxGpu, Wgpu, Memory, std.Unsafe, std.sys.SystemStdio } {
+        let sh = ui.Window.open(32.0, 72.0, "show-fail-test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Scale1x })
+        let .Some(gpu) = sh.lend_gpu() else { assert false; return }
+        let r = Renderer.new(gpu.device, gpu.queue, BGRA8_UNORM)
+        let t = r.target(16u32, 16u32)
+        assert r.scratch.base != 0u64
+        // Slot 0 is invalid in ui_gpu_show_texture -> returns false and cleans up target, renderer, and window.
+        let ok = show_or_cleanup(mut sh, ui.ExternalSlot { raw: 0u32 }, t, mut r)
+        assert !ok
+        assert r.scratch.base == 0u64
+        assert !sh.is_open()
     }
 }
