@@ -52,6 +52,7 @@ fn queue_for_blood_request(group: str, path: str) -> JobQueue {
     }
     // Only what changes something: the list asks nobody else, and must not wait for a service.
     if group == "services" && service_path(path) is .Some(at) && (at.what == "options" || at.what == "preview") { return .ServiceReads }
+    if group == "library" { return .ServiceReads }
     if group == "services" && path != "/v1/services" { return .Services }
     .General
 }
@@ -143,6 +144,8 @@ enum Job {
     /// Best-effort, throttled background check for newer managed ACP adapter releases.
     Check_agent_updates { agents_dir: str },
     Plan_media { who: u64, path: str, body: std.bytes.Bytes, settings: PlanSettings },
+    /// Stage 1 of `/v1/library/add`: validates, downloads & verifies off `EDIT_WORKERS`.
+    Library_prepare { who: u64, request: Request, facts: Facts },
 }
 /// Dedicated secret-refresh job routed to its own unstarvable worker channel.
 struct SecretRefreshJob {
@@ -154,6 +157,8 @@ enum Done {
     Answered { who: u64, reply: Reply, refreshes_secrets: bool = false, eager_secrets: Vec<str> = [], changes_preferences: bool = false, invalidates_idle_chats: bool = false },
     Secrets { gen: u64, outcome: zonda.redact.SecretLoadOutcome },
     Media_planned { who: u64, plan: MediaPlan },
+    /// Stage 1 of `/v1/library/add` finished on the reader pool.
+    Library_prepared { who: u64, result: Result<PreparedLibraryAdd, Reply> },
     Job_progress { number: u64, value: f32 },
     Job_ended { number: u64, caller: u64 = NO_CLIENT, outcome: JobOutcome, voice_outcome: Option<VoiceOutcome> = .None },
     Edited { done: EditDone },
@@ -590,6 +595,11 @@ fn Front.dispatch(mut f: Front, i: u64, move request: Request, chats: std.sync.M
             if group == "events" { f.subscribe(i, move request); return }
             if group == "local_media_jobs" || group == "generate" || group == "mask_jobs" || group == "voice" { f.ask_media_jobs(i, move request); return }
             if group == "mcp" { f.ask_tool(i, move request); return }
+            if group == "library" && request.path == LIBRARY_ADD_PATH {
+                if !(request.method is .Post) { f.answer(i, Reply.error(405, "method not allowed")); return }
+                f.service_reads.push(Job.Library_prepare { who: f.name(i), request: move request, facts: f.facts() })
+                return
+            }
             if group == "edits" || group == "render" || group == "media" || group == "transcripts" || group == "styles"
                 || group == "brand_kits" || group == "social_copy"
                 || (group == "skills" && request.path == "/v1/skills/toggle") || request.path == CLEAR_CACHE_PATH {
@@ -691,6 +701,37 @@ fn Front.finished(
             let .Some(i) = f.find(who) else { return }
             f.media_planned(i, plan)
             f.settle(i)
+        }
+        .Library_prepared { who, result } => {
+            match move result {
+                .Err(reply) => {
+                    let .Some(i) = f.find(who) else { return }
+                    f.answer(i, reply)
+                    f.settle(i)
+                }
+                .Ok(prepared) => {
+                    let .Some(i) = f.find_waiting(who) else {
+                        prepared.discard_staged()
+                        return
+                    }
+                    let project = prepared.project_dir.clone()
+                    let facts = f.facts()
+                    let agent = f.clients[i].agent.clone()
+                    f.edits.turns += 1
+                    f.edits.open += 1
+                    let turn = f.edits.turns
+                    let dummy_req = Request { method: .Post, path: LIBRARY_ADD_PATH, query: "", body: std.bytes.Bytes.new(), socket_key: "", limit: MAX_BODY }
+                    f.edits.add(project, EditWork {
+                        who,
+                        turn,
+                        request: move dummy_req,
+                        facts,
+                        tool: .None,
+                        agent,
+                        library_add: .Some(move prepared),
+                    })
+                }
+            }
         }
         .Job_progress { number, value } => f.job_progressed(number, value),
         .Job_ended { number, caller, outcome, voice_outcome } => f.job_ended(number, outcome, caller, voice_outcome),
