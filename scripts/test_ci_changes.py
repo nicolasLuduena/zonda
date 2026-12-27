@@ -103,6 +103,22 @@ class CiChangesTest(unittest.TestCase):
         self.assertFalse(jobs["apps_media"])
         self.assertFalse(jobs["workflows"])
 
+    def test_catalog_pkg_triggers_pure_lint_and_programs(self) -> None:
+        jobs = ci_changes.compute_affected_jobs(["pkg/catalog/main.blood"], REPO_ROOT)
+        self.assertTrue(jobs["pure"])
+        self.assertTrue(jobs["cross_platform_pure"])
+        self.assertTrue(jobs["lint_ratchet"])
+        self.assertTrue(jobs["programs"])
+        for skipped in (
+            "apps_media",
+            "apps_kit",
+            "apps_daemon_cli",
+            "apps_ui",
+            "cross_platform_build",
+            "workflows",
+        ):
+            self.assertFalse(jobs[skipped], f"expected {skipped} to be skipped for pkg/catalog")
+
     def test_unknown_root_file_fails_open(self) -> None:
         jobs = ci_changes.compute_affected_jobs(["mystery-config.toml"], REPO_ROOT)
         self.assertTrue(all(jobs.values()))

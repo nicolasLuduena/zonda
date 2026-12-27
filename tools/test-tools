@@ -1555,6 +1555,45 @@ done
 if [ -z "$bad11j" ]; then pass "11j: build-bin takes flags on both sides of -o and refuses unclear ones"
 else fail "11j: build-bin arguments" "$bad11j"; fi
 
+# 11k: zonda.catalog.main builds from pkg/, narrows scope to pkg/catalog, and widens to pkg/ if deps appear.
+mkdir -p "$B11/pkg/catalog"
+printf 'Workspace { members: ["./*"] }\n' > "$B11/pkg/workspace.blood"
+printf 'Package { name: "zonda.catalog", entry: "zonda.catalog.main" }\n' > "$B11/pkg/catalog/package.blood"
+printf 'namespace zonda.catalog\npub fn main() -> u8 { 0u8 }\n' > "$B11/pkg/catalog/main.blood"
+# Teach fake blood in B11 to record PWD when FAKE_PWD_FILE is set.
+sed -i 's#echo "\$entry \${extra\[\*\]:-}" >> "\$FAKE_COUNT_FILE"#echo "$entry ${extra[*]:-}" >> "$FAKE_COUNT_FILE"; [ -z "${FAKE_PWD_FILE:-}" ] || pwd > "$FAKE_PWD_FILE"#' "$B11/tools/blood"
+git_commit "$B11" "add pkg/catalog for 11k"
+bad11k=
+FAKE_PWD_FILE="$TMP/b11k_pwd" b11_new b11_run zonda.catalog.main -o "$TMP/b11_k"
+[ "$rc $new" = "0 1" ] || bad11k+="first: rc=$rc new=$new $out; "
+[ "$(cat "$TMP/b11k_pwd")" = "$B11/pkg" ] || bad11k+="pwd=$(cat "$TMP/b11k_pwd" 2>/dev/null); "
+# Unrelated edits in apps/zonda_ui and pkg/acp hit cache when pkg/catalog has no deps.
+echo "// ui" >> "$B11/apps/zonda_ui/main.blood"
+echo "// acp" >> "$B11/pkg/acp/package.blood"
+git_commit "$B11" "unrelated edits for 11k"
+b11_new b11_run zonda.catalog.main -o "$TMP/b11_k"
+[ "$rc $new" = "0 0" ] || bad11k+="unrelated_hit: rc=$rc new=$new; "
+# Edit in pkg/catalog and pkg/workspace.blood each invalidate cache.
+echo "// cat" >> "$B11/pkg/catalog/main.blood"; git_commit "$B11" "edit catalog"
+b11_new b11_run zonda.catalog.main -o "$TMP/b11_k"
+[ "$rc $new" = "0 1" ] || bad11k+="edit_cat: rc=$rc new=$new; "
+echo "// ws" >> "$B11/pkg/workspace.blood"; git_commit "$B11" "edit pkg ws"
+b11_new b11_run zonda.catalog.main -o "$TMP/b11_k"
+[ "$rc $new" = "0 1" ] || bad11k+="edit_ws: rc=$rc new=$new; "
+# Adding a Dep in pkg/catalog/package.blood widens scope to all of pkg/.
+printf 'Package { name: "zonda.catalog", entry: "zonda.catalog.main", deps: [Dep { name: "zonda.acp" }] }\n' > "$B11/pkg/catalog/package.blood"
+git_commit "$B11" "add dep to catalog"
+b11_new b11_run zonda.catalog.main -o "$TMP/b11_k"
+[ "$rc $new" = "0 1" ] || bad11k+="add_dep: rc=$rc new=$new; "
+echo "// acp2" >> "$B11/pkg/acp/package.blood"; git_commit "$B11" "edit dep acp"
+b11_new b11_run zonda.catalog.main -o "$TMP/b11_k"
+[ "$rc $new" = "0 1" ] || bad11k+="dep_inval: rc=$rc new=$new; "
+if [ -z "$bad11k" ]; then
+    pass "11k: build-bin builds zonda.catalog.main in pkg/, scopes cleanly, and widens on deps"
+else
+    fail "11k: build-bin zonda.catalog.main" "$bad11k"
+fi
+
 # --- Case 12: another fetch-harfbuzz.patch means another HarfBuzz ---
 H=$TMP/r12; HC=$TMP/c12
 HT=$HC/$(sed -n 's/^T=$C\///p' "$BLOOD"); mkdir -p "$H/tools" "$H/bin" "$HT"/{bin,release}
@@ -1893,6 +1932,133 @@ if python3 "$STATIC_TEST" >/dev/null 2>&1; then
     pass "17: tools/static unit tests pass"
 else
     fail "17: tools/static unit tests" "$(python3 "$STATIC_TEST" 2>&1 | tail -n 10)"
+fi
+
+# --- Case 18: tools/catalog pure-Blood CLI & --json index ---
+CATALOG_TOOL=$(readlink -f "$(dirname "$0")/catalog")
+if out18=$(python3 -B - "$CATALOG_TOOL" "$TMP" <<'PY' 2>&1
+import json, os, pathlib, stat, subprocess, sys
+
+cat_bin = sys.argv[1]
+tmp = pathlib.Path(sys.argv[2])
+
+r_rf = subprocess.run([cat_bin, "render_frame", "--json", "--limit", "5"], capture_output=True, text=True)
+assert r_rf.returncode == 0, f"render_frame failed rc={r_rf.returncode}: {r_rf.stderr}"
+d_rf = json.loads(r_rf.stdout)
+assert d_rf["ok"] is True
+assert d_rf["query"] == "render_frame"
+assert d_rf["returned"] >= 1 and d_rf["returned"] <= 5
+assert d_rf["counts"]["api"] > 0 and d_rf["counts"]["proto"] > 0
+assert d_rf["counts"]["mcp"] >= 48 and d_rf["counts"]["adr"] > 0
+assert d_rf["results"][0]["kind"] == "mcp"
+assert d_rf["results"][0]["name"] == "render_frame"
+assert d_rf["results"][0]["source"].startswith("apps/zondad/mcp/")
+
+# Determinism check
+r_rf2 = subprocess.run([cat_bin, "render_frame", "--json", "--limit", "5"], capture_output=True, text=True)
+assert r_rf2.returncode == 0 and r_rf2.stdout == r_rf.stdout, "non-deterministic catalog JSON output"
+
+# Code Mode `execute` MCP tool is indexed + all 6 generative job tools + export_status/export_cancel resolve to real daemon handlers
+r_exec = subprocess.run([cat_bin, "execute", "--kind", "mcp", "--json"], capture_output=True, text=True)
+assert r_exec.returncode == 0, f"execute mcp failed: {r_exec.stderr}"
+d_exec = json.loads(r_exec.stdout)
+assert any(r["name"] == "execute" and r["source"].startswith("apps/zondad/mcp/triage.blood:") for r in d_exec["results"]), d_exec
+
+r_all_mcp = subprocess.run([cat_bin, "--kind", "mcp", "--json"], capture_output=True, text=True)
+assert r_all_mcp.returncode == 0
+by_name = {r["name"]: r for r in json.loads(r_all_mcp.stdout)["results"]}
+for gen_tool in ("audio_synth", "generate_image", "generate_sound_effect", "inpaint_edit", "matte_segment", "video_gen"):
+    assert gen_tool in by_name, f"missing MCP tool {gen_tool}"
+    assert by_name[gen_tool]["source"].startswith("apps/zondad/"), f"{gen_tool} bad source: {by_name[gen_tool]}"
+for exp_tool in ("export_status", "export_cancel"):
+    src = by_name[exp_tool]["source"]
+    assert src.startswith("apps/zondad/mcp/triage.blood:"), f"{exp_tool} bad source: {src}"
+    assert int(src.rsplit(":", 1)[1]) < 160, f"{exp_tool} pointed at Front.sorted: {src}"
+
+# ADR kind filter
+r_adr = subprocess.run([cat_bin, "ADR", "--kind", "adr", "--json"], capture_output=True, text=True)
+assert r_adr.returncode == 0, f"ADR query failed: {r_adr.stderr}"
+d_adr = json.loads(r_adr.stdout)
+assert d_adr["ok"] is True and d_adr["kind"] == "adr" and d_adr["returned"] >= 2
+assert all(item["kind"] == "adr" for item in d_adr["results"])
+assert any(item["source"].startswith("docs/adr/") for item in d_adr["results"])
+assert any(item["source"].startswith("docs/blood/adr/") for item in d_adr["results"])
+
+# Proto kind filter
+r_proto = subprocess.run([cat_bin, "CreateComposition", "--kind=proto", "--json", "--limit", "3"], capture_output=True, text=True)
+assert r_proto.returncode == 0, f"proto query failed: {r_proto.stderr}"
+d_proto = json.loads(r_proto.stdout)
+assert d_proto["results"][0]["kind"] == "proto"
+assert d_proto["results"][0]["name"] == "Command.CreateComposition"
+
+# Human-readable text mode
+r_txt = subprocess.run([cat_bin, "render_frame", "--limit", "3"], capture_output=True, text=True)
+assert r_txt.returncode == 0 and "[mcp/tool] render_frame" in r_txt.stdout
+
+# Invalid flag & invalid --root return exit 2 + JSON error
+r_bad = subprocess.run([cat_bin, "--kind", "invalid", "--json"], capture_output=True, text=True)
+assert r_bad.returncode == 2, f"expected rc=2, got {r_bad.returncode}"
+d_bad = json.loads(r_bad.stdout)
+assert d_bad["ok"] is False and "invalid value" in d_bad["error"]
+
+r_bad_root = subprocess.run([cat_bin, "--root", str(tmp / "nonexistent-zonda-root"), "--json"], capture_output=True, text=True)
+assert r_bad_root.returncode == 2, f"expected rc=2 for bad --root, got {r_bad_root.returncode}"
+d_bad_root = json.loads(r_bad_root.stdout)
+assert d_bad_root["ok"] is False and "not a Zonda workspace root" in d_bad_root["error"]
+
+# Explicit ZONDA_CATALOG_BIN is executed directly without overwriting even if read-only
+ro_bin = tmp / "custom-ro-catalog"
+ro_bin.write_text("#!/bin/sh\necho custom-ro-ok \"$*\"\n", encoding="utf-8")
+ro_bin.chmod(0o555)
+env_ro = dict(os.environ, ZONDA_CATALOG_BIN=str(ro_bin))
+env_ro.pop("ZONDA_CATALOG_REBUILD", None)
+r_ro = subprocess.run([cat_bin, "hello"], env=env_ro, capture_output=True, text=True)
+assert r_ro.returncode == 0 and r_ro.stdout.strip() == "custom-ro-ok hello", f"custom bin failed: {r_ro.returncode} {r_ro.stdout!r} {r_ro.stderr!r}"
+assert "custom-ro-ok" in ro_bin.read_text(encoding="utf-8"), "custom ZONDA_CATALOG_BIN was overwritten"
+
+# Wrapper stamp detects equal-mtime edits, subdirs, and deletions in an isolated mock repo
+mock = tmp / "mock-catalog-repo"
+(mock / "tools").mkdir(parents=True)
+(mock / "pkg" / "catalog").mkdir(parents=True)
+(mock / "tools" / "catalog").write_text(pathlib.Path(cat_bin).read_text(encoding="utf-8"), encoding="utf-8")
+(mock / "tools" / "catalog").chmod(0o755)
+count_file = mock / "builds.log"
+(mock / "tools" / "build-bin").write_text(
+    f"#!/bin/sh\nset -eu\nwhile [ $# -gt 0 ]; do case $1 in -o) out=$2; shift 2 ;; *) shift ;; esac; done\n"
+    f"echo build >> '{count_file}'\nmkdir -p \"$(dirname \"$out\")\"\nprintf '#!/bin/sh\\necho mock-ran\\n' > \"$out\"\nchmod +x \"$out\"\n",
+    encoding="utf-8",
+)
+(mock / "tools" / "build-bin").chmod(0o755)
+(mock / "pkg" / "workspace.blood").write_text('Workspace { members: ["./*"] }\n', encoding="utf-8")
+(mock / "pkg" / "catalog" / "package.blood").write_text('Package { name: "zonda.catalog" }\n', encoding="utf-8")
+main_f = mock / "pkg" / "catalog" / "main.blood"
+main_f.write_text("namespace zonda.catalog\n// v1\n", encoding="utf-8")
+env_m = {k: v for k, v in os.environ.items() if k not in ("ZONDA_CATALOG_BIN", "ZONDA_CATALOG_REBUILD", "ZONDA_REPO_ROOT")}
+
+def run_mock():
+    r = subprocess.run([str(mock / "tools" / "catalog")], env=env_m, capture_output=True, text=True)
+    assert r.returncode == 0 and r.stdout.strip() == "mock-ran", f"mock failed: {r.returncode} {r.stderr}"
+    return len(count_file.read_text(encoding="utf-8").splitlines())
+
+assert run_mock() == 1, "initial build should run once"
+assert run_mock() == 1, "unchanged second run should hit stamp"
+# Equal-mtime content edit must still invalidate stamp
+st = main_f.stat()
+main_f.write_text("namespace zonda.catalog\n// v2\n", encoding="utf-8")
+os.utime(main_f, ns=(st.st_atime_ns, st.st_mtime_ns))
+assert run_mock() == 2, "equal-mtime edit must rebuild"
+# Subdirectory file addition + deletion must invalidate stamp
+sub_f = mock / "pkg" / "catalog" / "sub" / "extra.blood"
+sub_f.parent.mkdir()
+sub_f.write_text("namespace zonda.catalog\n", encoding="utf-8")
+assert run_mock() == 3, "subdir file addition must rebuild"
+sub_f.unlink()
+assert run_mock() == 4, "file deletion must rebuild"
+PY
+); then
+    pass "18: tools/catalog CLI, --json schema, handlers, stamp invalidation, and custom bin preservation pass"
+else
+    fail "18: tools/catalog CLI verification" "$out18"
 fi
 
 echo "Summary: $PASS passed, $FAIL failed"

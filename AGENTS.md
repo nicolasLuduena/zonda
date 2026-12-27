@@ -30,7 +30,7 @@ Build stores live outside the checkout at `${ZONDA_BLOOD_CACHE:-$HOME/.cache/zon
 
 ## Blood inner-loop tools
 
-- **Query live code instead of grep/prose**: `tools/blood map DIR --sig|--docs|--hotspots|--smells` and batched `tools/blood show --callers|--docs|--expanded SYM1 SYM2`.
+- **Query live code instead of grep/prose**: `tools/catalog "<query>" --json` (APIs, proto, MCP, ADRs), `tools/blood map DIR --sig|--docs|--hotspots|--smells`, and `tools/blood show --callers|--docs|--expanded SYM1 SYM2`.
 - **Tight test loop**: `tools/blood test -k 'name' path/to/file_tests.blood`, `--list SYM`, `--failed`, `--trace TEST`, `--slowest N`; enforce zero-alloc hot paths with `@budget(max_heap_allocs: 0)`.
 - **Measure before optimizing**: `tools/blood profile ENTRY --lines|--alloc|--heap-live`, `--self-profile`.
 
