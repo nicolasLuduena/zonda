@@ -6,15 +6,18 @@ AppImage reproducibility, and verify-reproducible.sh diff reporting."""
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+import zipfile
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
 AUDIT = REPO / "packaging" / "linux" / "audit-licenses.py"
@@ -22,6 +25,10 @@ STAGE_BUNDLE = REPO / "packaging" / "linux" / "stage-bundle.sh"
 BUILD_APPIMAGE = REPO / "packaging" / "linux" / "build-appimage.sh"
 VERIFY_REPRO = REPO / "packaging" / "linux" / "verify-reproducible.sh"
 VERIFY_TREE = REPO / "packaging" / "linux" / "verify-bundle-tree.sh"
+WIN_STAGE_BUNDLE = REPO / "packaging" / "windows" / "stage-bundle.py"
+WIN_VERIFY_DELAYLOAD = REPO / "packaging" / "windows" / "verify-delayload.py"
+RELEASE_WORKFLOW = REPO / ".github" / "workflows" / "release-bundle.yml"
+FETCH_WIN_SDKS_TEST = REPO / "tools" / "test_fetch_win_sdks.py"
 
 
 def sha256(path: pathlib.Path) -> str:
@@ -643,10 +650,11 @@ exit 0
         self.assertEqual(sha256(self.tmp / "Zonda-rel.AppImage"), sha256(out2))
 
     def test_all_packaging_shell_scripts_parse_cleanly(self):
-        for script in sorted((REPO / "packaging" / "linux").glob("*.sh")):
-            with self.subTest(script=script.name):
-                res = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True, check=False)
-                self.assertEqual(res.returncode, 0, res.stderr)
+        for folder in ("linux", "macos"):
+            for script in sorted((REPO / "packaging" / folder).glob("*.sh")):
+                with self.subTest(script=f"{folder}/{script.name}"):
+                    res = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True, check=False)
+                    self.assertEqual(res.returncode, 0, res.stderr)
 
     def test_macos_stage_bundle_dylib_bfs_handles_frameworks_and_loader_path(self):
         stage_script = (REPO / "packaging" / "macos" / "stage-bundle.sh").read_text(encoding="utf-8")
@@ -729,6 +737,474 @@ exit 1
         self.assertIn("-id @rpath/libavcodec.63.dylib", log_lines)
         self.assertIn("-id @rpath/libavutil.60.dylib", log_lines)
         self.assertIn("-add_rpath @executable_path/../Frameworks", log_lines)
+
+
+def _load_py_module(name: str, path: pathlib.Path):
+    spec = importlib.util.spec_from_file_location(name, str(path))
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class WindowsDelayLoadAndStagingTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = pathlib.Path(tmp.name)
+        self.vdl = _load_py_module("zonda_verify_delayload_test", WIN_VERIFY_DELAYLOAD)
+
+    def _sample_readobj(self, eager: list[str], delay: list[str]) -> str:
+        blocks: list[str] = ["File: binary.exe", "Format: COFF-x86-64"]
+        for dll in eager:
+            blocks.extend(
+                [
+                    "Import {",
+                    f"  Name: {dll}",
+                    "  ImportLookupTableRVA: 0x1000",
+                    "  Symbol: SomeFunc (1)",
+                    "}",
+                ]
+            )
+        for dll in delay:
+            blocks.extend(
+                [
+                    "DelayImport {",
+                    f"  Name: {dll}",
+                    "  Attributes: 0x1",
+                    "  Symbol: SomeDelayedFunc (2)",
+                    "}",
+                ]
+            )
+        return "\n".join(blocks) + "\n"
+
+    def test_parse_and_verify_coff_imports_valid_and_violations(self):
+        ff_dlls = [
+            "avcodec-63.dll",
+            "avformat-63.dll",
+            "avutil-61.dll",
+            "swscale-10.dll",
+            "swresample-7.dll",
+        ]
+        # Valid zonda_cli.exe (FFmpeg delayed, system DLLs eager).
+        cli_out = self._sample_readobj(["KERNEL32.dll", "WS2_32.dll"], ff_dlls)
+        cli_imports = self.vdl.parse_coff_imports(cli_out)
+        self.assertEqual(cli_imports.eager, ("KERNEL32.dll", "WS2_32.dll"))
+        self.assertEqual(cli_imports.delay, tuple(ff_dlls))
+        self.assertEqual(
+            self.vdl.verify_imports(
+                cli_imports,
+                require_delay_prefixes=self.vdl.required_delay_prefixes_for_binary("zonda_cli.exe"),
+            ),
+            [],
+        )
+
+        # Valid zondad.exe (FFmpeg + libcurl delayed).
+        daemon_imports = self.vdl.parse_coff_imports(
+            self._sample_readobj(["KERNEL32.dll"], [*ff_dlls, "libcurl-x64.dll"])
+        )
+        self.assertEqual(
+            self.vdl.verify_imports(
+                daemon_imports,
+                require_delay_prefixes=self.vdl.required_delay_prefixes_for_binary("zondad.exe"),
+            ),
+            [],
+        )
+
+        # Eager FFmpeg import is rejected (case-insensitive).
+        bad_eager = self.vdl.parse_coff_imports(
+            self._sample_readobj(["KERNEL32.dll", "AVCODEC-63.DLL"], ff_dlls[1:])
+        )
+        errs = self.vdl.verify_imports(
+            bad_eager,
+            require_delay_prefixes=self.vdl.required_delay_prefixes_for_binary("zonda_cli.exe"),
+        )
+        self.assertTrue(any("AVCODEC-63.DLL" in e for e in errs), errs)
+        self.assertTrue(any("avcodec-" in e for e in errs), errs)
+
+        # Eager libcurl import is rejected even on zonda_cli.exe.
+        bad_curl = self.vdl.parse_coff_imports(
+            self._sample_readobj(["KERNEL32.dll", "libcurl-x64.dll"], ff_dlls)
+        )
+        errs_curl = self.vdl.verify_imports(
+            bad_curl,
+            require_delay_prefixes=self.vdl.required_delay_prefixes_for_binary("zonda_cli.exe"),
+        )
+        self.assertTrue(any("libcurl-x64.dll" in e for e in errs_curl), errs_curl)
+
+        # Missing libcurl in DelayImport on zondad.exe is rejected.
+        missing_curl = self.vdl.verify_imports(
+            cli_imports,
+            require_delay_prefixes=self.vdl.required_delay_prefixes_for_binary("zondad.exe"),
+        )
+        self.assertTrue(any("libcurl" in e for e in missing_curl), missing_curl)
+
+        # Empty / unparseable llvm-readobj output fails closed.
+        empty_errs = self.vdl.verify_imports(self.vdl.parse_coff_imports("File: broken.exe\n"))
+        self.assertTrue(empty_errs)
+
+    def test_verify_delayload_cli_and_system32_smoke_helper(self):
+        fake_cli = self.tmp / "zonda_cli.exe"
+        write_exec(
+            fake_cli,
+            """#!/bin/sh
+# Assert sibling DLLs were NOT copied alongside us in the isolated smoke dir.
+if ls "$(dirname "$0")"/*.dll >/dev/null 2>&1; then
+  echo "unexpected dll beside isolated binary" >&2
+  exit 9
+fi
+if [ "$1" = "--version" ]; then echo "zonda 2.3.4"; exit 0; fi
+if [ "$1" = "--help" ]; then echo "usage: zonda"; exit 0; fi
+exit 1
+""",
+        )
+        # Put a decoy DLL beside the original binary to prove smoke_system32_only isolates it.
+        (self.tmp / "avcodec-63.dll").write_bytes(b"decoy")
+
+        good_output = self._sample_readobj(
+            ["KERNEL32.dll"],
+            ["avcodec-63.dll", "avformat-63.dll", "avutil-61.dll", "swscale-10.dll", "swresample-7.dll"],
+        )
+        stub_readobj = self.tmp / "llvm-readobj"
+        write_exec(stub_readobj, f"#!/bin/sh\ncat <<'EOF'\n{good_output}EOF\n")
+
+        res_ok = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(WIN_VERIFY_DELAYLOAD),
+                "--readobj",
+                str(stub_readobj),
+                str(fake_cli),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+        self.assertIn("Verified /DELAYLOAD on zonda_cli.exe", res_ok.stdout)
+
+        # Verify smoke_system32_only runs the binary isolated from decoy DLLs.
+        banner = self.vdl.smoke_system32_only(
+            fake_cli,
+            expected_version="2.3.4",
+            env={"PATH": "/usr/bin:/bin"},
+        )
+        self.assertEqual(banner, "zonda 2.3.4")
+
+        # Verify build_system32_only_env produces a strict System32-only PATH.
+        win_env = self.vdl.build_system32_only_env(
+            {"SystemRoot": r"C:\Windows", "SystemDrive": "C:", "PATH": r"C:\ffmpeg\bin;C:\curl\bin"}
+        )
+        self.assertEqual(win_env["PATH"], r"C:\Windows\System32;C:\Windows")
+
+    def test_windows_stage_bundle_verify_delayload_and_from_archive_isolation(self):
+        bin_dir = self.tmp / "win-bins"
+        dll_dir = self.tmp / "win-dlls"
+        bin_dir.mkdir()
+        dll_dir.mkdir()
+        for name in ("zonda_ui.exe", "zondad.exe", "zonda_cli.exe"):
+            (bin_dir / name).write_bytes(b"MZ-fake-pe-" + name.encode("ascii"))
+        for dll in (
+            "avcodec-63.dll",
+            "avformat-63.dll",
+            "avutil-61.dll",
+            "swscale-10.dll",
+            "swresample-7.dll",
+            "libcurl-x64.dll",
+        ):
+            (dll_dir / dll).write_bytes(b"MZ-fake-dll-" + dll.encode("ascii"))
+
+        ff_lic = self.tmp / "LICENSE-FFMPEG.txt"
+        ff_lic.write_text("GNU LESSER GENERAL PUBLIC LICENSE\nVersion 3\n", encoding="utf-8")
+
+        good_readobj = self.tmp / "good-llvm-readobj"
+        good_out = self._sample_readobj(
+            ["KERNEL32.dll"],
+            [
+                "avcodec-63.dll",
+                "avformat-63.dll",
+                "avutil-61.dll",
+                "swscale-10.dll",
+                "swresample-7.dll",
+                "libcurl-x64.dll",
+            ],
+        )
+        write_exec(good_readobj, f"#!/bin/sh\ncat <<'EOF'\n{good_out}EOF\n")
+
+        bad_readobj = self.tmp / "bad-llvm-readobj"
+        bad_out = self._sample_readobj(["KERNEL32.dll", "avcodec-63.dll"], ["avformat-63.dll"])
+        write_exec(bad_readobj, f"#!/bin/sh\ncat <<'EOF'\n{bad_out}EOF\n")
+
+        unsigned_zip = self.tmp / "unsigned.zip"
+        res_stage = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(WIN_STAGE_BUNDLE),
+                "--bin-dir",
+                str(bin_dir),
+                "--stage-dir",
+                str(self.tmp / "stage1"),
+                "--dll-dir",
+                str(dll_dir),
+                "--ffmpeg-license",
+                str(ff_lic),
+                "--verify-delayload",
+                "--readobj",
+                str(good_readobj),
+                "--no-smoke",
+                "--archive",
+                str(unsigned_zip),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_stage.returncode, 0, res_stage.stdout + res_stage.stderr)
+        self.assertTrue(unsigned_zip.is_file())
+
+        # Eager import causes --verify-delayload to fail closed.
+        res_bad = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(WIN_STAGE_BUNDLE),
+                "--bin-dir",
+                str(bin_dir),
+                "--stage-dir",
+                str(self.tmp / "stage-bad"),
+                "--dll-dir",
+                str(dll_dir),
+                "--ffmpeg-license",
+                str(ff_lic),
+                "--verify-delayload",
+                "--readobj",
+                str(bad_readobj),
+                "--no-smoke",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(res_bad.returncode, 0)
+        self.assertIn("avcodec-63.dll", res_bad.stderr)
+
+        # --from-archive repacks deterministically without touching --bin-dir or --dll-dir.
+        repacked_zip = self.tmp / "repacked.zip"
+        res_from = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(WIN_STAGE_BUNDLE),
+                "--from-archive",
+                str(unsigned_zip),
+                "--stage-dir",
+                str(self.tmp / "stage-from"),
+                "--no-smoke",
+                "--archive",
+                str(repacked_zip),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_from.returncode, 0, res_from.stdout + res_from.stderr)
+        self.assertEqual(sha256(unsigned_zip), sha256(repacked_zip))
+
+        # --from-archive rejects zip traversal entries fail-closed.
+        evil_zip = self.tmp / "evil.zip"
+        with zipfile.ZipFile(evil_zip, "w") as zf:
+            zf.writestr("../escape.txt", "boom")
+        res_evil = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(WIN_STAGE_BUNDLE),
+                "--from-archive",
+                str(evil_zip),
+                "--stage-dir",
+                str(self.tmp / "stage-evil"),
+                "--no-smoke",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(res_evil.returncode, 0)
+        self.assertIn("traversal", res_evil.stderr.lower())
+
+    def test_fetch_win_sdks_unit_suite_passes(self):
+        self.assertTrue(FETCH_WIN_SDKS_TEST.is_file())
+        res = subprocess.run(
+            [sys.executable, "-B", str(FETCH_WIN_SDKS_TEST)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+
+class ReleaseWorkflowHardeningTests(unittest.TestCase):
+    def _load_workflow(self) -> tuple[str, dict]:
+        import yaml
+
+        raw = RELEASE_WORKFLOW.read_text(encoding="utf-8")
+        doc = yaml.safe_load(raw)
+        self.assertIsInstance(doc, dict)
+        return raw, doc
+
+    def _job_text(self, job: dict) -> str:
+        return json.dumps(job, sort_keys=True)
+
+    def _needs_set(self, job: dict) -> set[str]:
+        needs = job.get("needs", [])
+        if isinstance(needs, str):
+            return {needs}
+        return set(needs)
+
+    def test_release_workflow_separates_build_sign_verify_publish_trust_boundaries(self):
+        _, doc = self._load_workflow()
+        self.assertEqual(doc.get("permissions"), {}, "top-level permissions must be empty")
+        jobs = doc["jobs"]
+
+        build_and_stage_jobs = [
+            "build-linux-bins",
+            "bundle-linux",
+            "build-macos-bins",
+            "bundle-macos",
+            "build-windows-bins",
+            "bundle-windows",
+        ]
+        sign_jobs = ["sign-macos", "sign-windows", "sign-manifest"]
+        verify_jobs = ["verify-linux", "verify-macos", "verify-windows"]
+
+        for name in (*build_and_stage_jobs, *sign_jobs, *verify_jobs, "publish"):
+            self.assertIn(name, jobs, f"missing expected job {name!r} in release-bundle.yml")
+
+        # 1. Build, stage, verify, and publish jobs must NEVER reference any signing secrets.
+        for name in (*build_and_stage_jobs, *verify_jobs, "publish"):
+            text = self._job_text(jobs[name])
+            self.assertNotIn(
+                "secrets.",
+                text,
+                f"unprivileged job {name!r} must have ZERO secret references",
+            )
+
+        # 2. Signing jobs only receive their own scoped secrets.
+        self.assertIn("secrets.MACOS_SIGNING_CERT_P12_BASE64", self._job_text(jobs["sign-macos"]))
+        self.assertNotIn("WINDOWS_SIGNING", self._job_text(jobs["sign-macos"]))
+        self.assertNotIn("ZONDA_UPDATE_SIGNING_KEY", self._job_text(jobs["sign-macos"]))
+
+        self.assertIn("secrets.WINDOWS_SIGNING_CERT_PFX_BASE64", self._job_text(jobs["sign-windows"]))
+        self.assertNotIn("MACOS_SIGNING", self._job_text(jobs["sign-windows"]))
+        self.assertNotIn("ZONDA_UPDATE_SIGNING_KEY", self._job_text(jobs["sign-windows"]))
+
+        self.assertIn("secrets.ZONDA_UPDATE_SIGNING_KEY", self._job_text(jobs["sign-manifest"]))
+        self.assertNotIn("MACOS_SIGNING", self._job_text(jobs["sign-manifest"]))
+        self.assertNotIn("WINDOWS_SIGNING", self._job_text(jobs["sign-manifest"]))
+
+        # 3. Every sign, verify, and publish job sparse-checkouts ONLY packaging/ and scripts/.
+        for name in (*sign_jobs, *verify_jobs, "publish"):
+            checkouts = [
+                step
+                for step in jobs[name]["steps"]
+                if str(step.get("uses", "")).startswith("actions/checkout@")
+            ]
+            self.assertEqual(len(checkouts), 1, f"job {name!r} must have one sparse checkout")
+            with_cfg = checkouts[0].get("with", {})
+            self.assertIs(with_cfg.get("persist-credentials"), False)
+            self.assertIs(with_cfg.get("sparse-checkout-cone-mode"), False)
+            sparse_entries = [
+                line.strip().strip("/")
+                for line in str(with_cfg.get("sparse-checkout", "")).splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(
+                sorted(sparse_entries),
+                ["packaging", "scripts"],
+                f"job {name!r} sparse-checkout must allow ONLY packaging/ and scripts/, got {sparse_entries}",
+            )
+
+        # 4. Dependency DAG and SHA-256 handoff outputs.
+        self.assertIn("bundle-linux", self._needs_set(jobs["verify-linux"]))
+        self.assertIn("bundle-macos", self._needs_set(jobs["sign-macos"]))
+        self.assertTrue({"bundle-macos", "sign-macos"}.issubset(self._needs_set(jobs["verify-macos"])))
+        self.assertIn("bundle-windows", self._needs_set(jobs["sign-windows"]))
+        self.assertTrue({"bundle-windows", "sign-windows"}.issubset(self._needs_set(jobs["verify-windows"])))
+        self.assertTrue(
+            {"bundle-linux", "verify-linux", "verify-macos", "verify-windows"}.issubset(
+                self._needs_set(jobs["sign-manifest"])
+            )
+        )
+        self.assertTrue(
+            {
+                "bundle-linux",
+                "sign-macos",
+                "sign-windows",
+                "verify-linux",
+                "verify-macos",
+                "verify-windows",
+                "sign-manifest",
+            }.issubset(self._needs_set(jobs["publish"]))
+        )
+
+        # Verify SHA-256 outputs on upstream jobs and consumption in downstream jobs.
+        self.assertIn("tar_sha256", jobs["bundle-linux"]["outputs"])
+        self.assertIn("appimage_sha256", jobs["bundle-linux"]["outputs"])
+        self.assertIn("archive_sha256", jobs["bundle-macos"]["outputs"])
+        self.assertIn("archive_sha256", jobs["sign-macos"]["outputs"])
+        self.assertIn("dmg_sha256", jobs["sign-macos"]["outputs"])
+        self.assertIn("zip_sha256", jobs["bundle-windows"]["outputs"])
+        self.assertIn("zip_sha256", jobs["sign-windows"]["outputs"])
+        self.assertIn("installer_sha256", jobs["sign-windows"]["outputs"])
+        self.assertIn("latest_sha256", jobs["sign-manifest"]["outputs"])
+
+        self.assertIn("needs.bundle-macos.outputs.archive_sha256", self._job_text(jobs["sign-macos"]))
+        self.assertIn("needs.sign-macos.outputs.archive_sha256", self._job_text(jobs["verify-macos"]))
+        self.assertIn("needs.sign-macos.outputs.dmg_sha256", self._job_text(jobs["verify-macos"]))
+        self.assertIn("needs.bundle-windows.outputs.zip_sha256", self._job_text(jobs["sign-windows"]))
+        self.assertIn("needs.sign-windows.outputs.zip_sha256", self._job_text(jobs["verify-windows"]))
+        self.assertIn("needs.sign-windows.outputs.installer_sha256", self._job_text(jobs["verify-windows"]))
+        self.assertIn("needs.bundle-linux.outputs.tar_sha256", self._job_text(jobs["verify-linux"]))
+        self.assertIn("needs.sign-manifest.outputs.latest_sha256", self._job_text(jobs["publish"]))
+
+        # 5. Minimal permissions + full 40-char SHA action pinning + persist-credentials: false.
+        sha_pin_re = re.compile(r"^[^/]+/[^@]+@[0-9a-f]{40}$")
+        for job_name, job in jobs.items():
+            perms = job.get("permissions", {})
+            if job_name == "publish":
+                self.assertEqual(perms, {"contents": "write"})
+            else:
+                self.assertEqual(perms, {"contents": "read"}, f"job {job_name!r} must have contents: read")
+            for step in job.get("steps", []):
+                uses = step.get("uses")
+                if uses and not str(uses).startswith("./"):
+                    self.assertRegex(
+                        str(uses),
+                        sha_pin_re,
+                        f"job {job_name!r} uses unpinned action {uses!r}",
+                    )
+                if uses and str(uses).startswith("actions/checkout@"):
+                    self.assertIs(
+                        step.get("with", {}).get("persist-credentials"),
+                        False,
+                        f"job {job_name!r} checkout missing persist-credentials: false",
+                    )
+
+        # 6. Windows Defender exclusions + /DELAYLOAD verification + System32-only CLI smoke.
+        for win_job in ("build-windows-bins", "bundle-windows", "sign-windows", "verify-windows"):
+            self.assertIn(
+                "Add-MpPreference",
+                self._job_text(jobs[win_job]),
+                f"{win_job} must configure Windows Defender exclusions",
+            )
+        self.assertIn("verify-delayload.py", self._job_text(jobs["build-windows-bins"]))
+        self.assertIn("--smoke-system32-only", self._job_text(jobs["build-windows-bins"]))
+        self.assertIn("--verify-delayload", self._job_text(jobs["bundle-windows"]))
+        self.assertIn("verify-delayload.py", self._job_text(jobs["verify-windows"]))
+        self.assertIn("--smoke-system32-only", self._job_text(jobs["verify-windows"]))
 
 
 if __name__ == "__main__":

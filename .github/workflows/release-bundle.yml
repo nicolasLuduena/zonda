@@ -1,6 +1,21 @@
 name: Release Bundles
 
-# Builds the Linux, macOS, and Windows release bundles and tests them. Only release-changeset.yml asks to publish them too.
+# Builds, signs, verifies, and (when called by release-changeset.yml with publish=true)
+# publishes the Linux, macOS, and Windows release bundles using separated trust boundaries:
+#
+#   1. Untrusted build & stage jobs (build-*-bins, bundle-*) run repository build code with
+#      ZERO signing secrets and emit exact SHA-256 digests of the staged unsigned artifacts.
+#   2. Dedicated signing jobs (sign-macos, sign-windows, sign-manifest) sparse-checkout ONLY
+#      packaging/ and scripts/ (never executing arbitrary repo build code alongside secrets),
+#      verify upstream SHA-256 digests before touching credentials, sign/notarize (falling back
+#      gracefully to unsigned/ad-hoc for macOS & Windows when signing secrets are absent), and
+#      emit signed artifact SHA-256 digests.
+#   3. Dedicated unprivileged verify jobs (verify-linux, verify-macos, verify-windows) run with
+#      ZERO signing secrets, verify signed artifact SHA-256 digests, inspect archive contents,
+#      verify signatures/notarization and Windows /DELAYLOAD tables + System32-only PATH smoke.
+#   4. Publish runs with ZERO signing secrets after all verify jobs and sign-manifest succeed,
+#      re-verifies every artifact SHA-256 and latest.json against pinned public keys, and
+#      publishes the GitHub release.
 on:
   workflow_call:
     inputs:
@@ -41,8 +56,10 @@ env:
   FFMPEG_LICENCE_ADR: "0006-ffmpeg-release-licensing.md"
 
 jobs:
-  # Fan out Linux release compilation across 3 runners (zondad, zonda_cli, zonda_ui) in parallel,
-  # inspired by pingdotgg/t3code's parallel multi-platform release pipeline.
+  # =========================================================================
+  # Linux: build-linux-bins -> bundle-linux -> verify-linux
+  # =========================================================================
+
   build-linux-bins:
     name: Build Linux (${{ matrix.target }})
     runs-on: ubuntu-26.04
@@ -62,10 +79,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/setup
       - name: Build ${{ matrix.target }} (release)
-        run: tools/blood build --release ${{ matrix.entry }} -o out/${{ matrix.target }}
+        env:
+          TARGET: ${{ matrix.target }}
+          ENTRY: ${{ matrix.entry }}
+        run: tools/blood build --release "$ENTRY" -o "out/$TARGET"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-bin-linux-${{ matrix.target }}
@@ -73,16 +94,24 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-  bundle:
+  bundle-linux:
     name: Linux archive and AppImage (x64)
     needs: build-linux-bins
     runs-on: ubuntu-26.04
     timeout-minutes: 45
     permissions:
       contents: read
+    outputs:
+      decided: ${{ steps.licence.outputs.decided }}
+      version: ${{ steps.pack.outputs.version }}
+      tar_sha256: ${{ steps.pack.outputs.tar_sha256 }}
+      appimage_sha256: ${{ steps.pack.outputs.appimage_sha256 }}
+      sums_sha256: ${{ steps.pack.outputs.sums_sha256 }}
+      notes_sha256: ${{ steps.pack.outputs.notes_sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Look for the decision on FFmpeg's licence
         id: licence
@@ -127,7 +156,10 @@ jobs:
       - name: Restore executable permissions
         run: chmod +x out/zondad out/zonda_cli out/zonda_ui
       # --max-glibc is the glibc of the oldest system that we promise to run on.
-      - name: Make the archive and the AppImage
+      - id: pack
+        name: Make the archive and the AppImage and record digests
+        env:
+          PUBLISH: ${{ inputs.publish }}
         run: |
           set -euo pipefail
           VERSION=$(python3 scripts/release-changeset.py version)
@@ -148,11 +180,29 @@ jobs:
           cp packaging/linux/install.sh out/bundle/release/install-linux.sh
           cp out/bundle/stage/share/doc/zonda-ui/LICENSES-MANIFEST.md out/bundle/release/LICENSES-MANIFEST.md
           cp out/bundle/stage/share/doc/zonda-ui/FFMPEG-BUILD-INFO.txt out/bundle/release/FFMPEG-BUILD-INFO.txt
-          cd out/bundle/release
-          find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' \
-            | LC_ALL=C sort | xargs -d '\n' -r sha256sum -- > "$RUNNER_TEMP/sums"
-          mv "$RUNNER_TEMP/sums" SHA256SUMS.txt
-          cat SHA256SUMS.txt
+          (
+            cd out/bundle/release
+            find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' \
+              | LC_ALL=C sort | xargs -d '\n' -r sha256sum -- > "$RUNNER_TEMP/sums"
+            mv "$RUNNER_TEMP/sums" SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+          tar_sha="$(sha256sum "out/bundle/release/zonda-$VERSION-linux-x64.tar.zst" | awk '{ print $1 }')"
+          appimage_sha="$(sha256sum "out/bundle/release/Zonda-$VERSION-x86_64.AppImage" | awk '{ print $1 }')"
+          sums_sha="$(sha256sum "out/bundle/release/SHA256SUMS.txt" | awk '{ print $1 }')"
+          notes_sha=""
+          if [ "$PUBLISH" = true ]; then
+            mkdir -p out/bundle/notes
+            python3 scripts/release-changeset.py notes "$VERSION" > out/bundle/notes/notes.md
+            notes_sha="$(sha256sum out/bundle/notes/notes.md | awk '{ print $1 }')"
+          fi
+          {
+            echo "version=$VERSION"
+            echo "tar_sha256=$tar_sha"
+            echo "appimage_sha256=$appimage_sha"
+            echo "sums_sha256=$sums_sha"
+            echo "notes_sha256=$notes_sha"
+          } >> "$GITHUB_OUTPUT"
       - name: Verify reproducible packaging, installer, and clean containers in parallel
         run: |
           set -euo pipefail
@@ -207,6 +257,77 @@ jobs:
           name: zonda-linux-x64
           path: out/bundle/release/
           if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.licence.outputs.decided == 'true' && inputs.publish
+        with:
+          name: release-notes
+          path: out/bundle/notes/notes.md
+          retention-days: 1
+          if-no-files-found: error
+
+  verify-linux:
+    name: Verify Linux bundle (unprivileged)
+    needs: bundle-linux
+    if: needs.bundle-linux.outputs.decided == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Check out packaging and release scripts only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: |
+            /packaging/
+            /scripts/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Download Linux bundle artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: zonda-linux-x64
+          path: ${{ runner.temp }}/linux
+      - name: Verify SHA-256 digests, checksums, and archive structure
+        env:
+          VERSION: ${{ needs.bundle-linux.outputs.version }}
+          EXPECTED_TAR_SHA: ${{ needs.bundle-linux.outputs.tar_sha256 }}
+          EXPECTED_APPIMAGE_SHA: ${{ needs.bundle-linux.outputs.appimage_sha256 }}
+          EXPECTED_SUMS_SHA: ${{ needs.bundle-linux.outputs.sums_sha256 }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends zstd
+          dir="$RUNNER_TEMP/linux"
+          tarball="$dir/zonda-$VERSION-linux-x64.tar.zst"
+          appimage="$dir/Zonda-$VERSION-x86_64.AppImage"
+          sums="$dir/SHA256SUMS.txt"
+
+          actual_tar="$(sha256sum "$tarball" | awk '{ print $1 }')"
+          actual_appimage="$(sha256sum "$appimage" | awk '{ print $1 }')"
+          actual_sums="$(sha256sum "$sums" | awk '{ print $1 }')"
+          [[ "$actual_tar" == "$EXPECTED_TAR_SHA" ]] || { echo "::error::Linux tarball digest mismatch (expected $EXPECTED_TAR_SHA, got $actual_tar)"; exit 1; }
+          [[ "$actual_appimage" == "$EXPECTED_APPIMAGE_SHA" ]] || { echo "::error::Linux AppImage digest mismatch (expected $EXPECTED_APPIMAGE_SHA, got $actual_appimage)"; exit 1; }
+          [[ "$actual_sums" == "$EXPECTED_SUMS_SHA" ]] || { echo "::error::Linux SHA256SUMS.txt digest mismatch (expected $EXPECTED_SUMS_SHA, got $actual_sums)"; exit 1; }
+          (cd "$dir" && sha256sum --check SHA256SUMS.txt)
+
+          for req in install-linux.sh LICENSES-MANIFEST.md FFMPEG-BUILD-INFO.txt; do
+            [[ -s "$dir/$req" ]] || { echo "::error::Missing or empty release file: $req"; exit 1; }
+          done
+
+          listing="$(zstd -dc "$tarball" | tar -tf -)"
+          for member in bin/zonda-ui bin/zondad bin/zonda share/doc/zonda-ui/LICENSE share/doc/zonda-ui/LICENSES-MANIFEST.md; do
+            grep -qE "(^|/)${member}$" <<< "$listing" || { echo "::error::Linux tarball missing $member"; exit 1; }
+          done
+
+          # Verify AppImage starts with ELF magic (\x7fELF).
+          magic="$(head -c 4 "$appimage" | od -An -tx1 | tr -d ' \n')"
+          [[ "$magic" == "7f454c46" ]] || { echo "::error::AppImage does not have ELF magic (got $magic)"; exit 1; }
+          echo "Verified Linux bundle digests, checksums, tarball contents, and AppImage header."
+
+  # =========================================================================
+  # macOS: build-macos-bins -> bundle-macos (unsigned) -> sign-macos -> verify-macos
+  # =========================================================================
 
   build-macos-bins:
     name: Build macOS (${{ matrix.target }})
@@ -227,6 +348,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Cache Blood toolchain, wgpu-native, HarfBuzz, and LGPL FFmpeg
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -254,7 +376,10 @@ jobs:
           fi
           tools/build-macos-ffmpeg.sh --github-env
       - name: Build ${{ matrix.target }} (release)
-        run: tools/blood build --release ${{ matrix.entry }} -o out/${{ matrix.target }}
+        env:
+          TARGET: ${{ matrix.target }}
+          ENTRY: ${{ matrix.entry }}
+        run: tools/blood build --release "$ENTRY" -o "out/$TARGET"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-bin-macos-${{ matrix.target }}
@@ -263,15 +388,20 @@ jobs:
           if-no-files-found: error
 
   bundle-macos:
-    name: macOS archive and DMG (arm64)
+    name: Stage macOS bundle (unsigned, arm64)
     needs: build-macos-bins
     runs-on: macos-15
     timeout-minutes: 45
     permissions:
       contents: read
+    outputs:
+      decided: ${{ steps.licence.outputs.decided }}
+      version: ${{ steps.stage.outputs.version }}
+      archive_sha256: ${{ steps.stage.outputs.archive_sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Look for the decision on FFmpeg's licence
         id: licence
@@ -279,13 +409,23 @@ jobs:
           PUBLISH: ${{ inputs.publish }}
         run: |
           set -euo pipefail
-          if [ -n "$FFMPEG_LICENCE_ADR" ] && [ -f "docs/adr/$FFMPEG_LICENCE_ADR" ]; then
+          valid=false
+          if [ -n "$FFMPEG_LICENCE_ADR" ] \
+            && [[ "$FFMPEG_LICENCE_ADR" != */* ]] \
+            && [[ "$FFMPEG_LICENCE_ADR" != *..* ]] \
+            && [[ "$FFMPEG_LICENCE_ADR" != .* ]] \
+            && [ "$FFMPEG_LICENCE_ADR" != "0004-ffmpeg-packaging-and-licensing.md" ] \
+            && [ ! -L "docs/adr/$FFMPEG_LICENCE_ADR" ] \
+            && [ -f "docs/adr/$FFMPEG_LICENCE_ADR" ]; then
+            valid=true
+          fi
+          if [ "$valid" = true ]; then
             echo "decided=true" >> "$GITHUB_OUTPUT"
           elif [ "$PUBLISH" = true ]; then
-            echo "::error::Nothing can be published before an ADR settles FFmpeg's licence, as docs/adr/0004 asks. Then set FFMPEG_LICENCE_ADR in this workflow."
+            echo "::error::Nothing can be published before a follow-up ADR settles FFmpeg's licence, as docs/adr/0004 asks. Then set FFMPEG_LICENCE_ADR in this workflow."
             exit 1
           else
-            echo "::notice::The bundles are not uploaded, because no ADR settles FFmpeg's licence yet (docs/adr/0004)."
+            echo "::notice::The bundles are not uploaded, because no follow-up ADR settles FFmpeg's licence yet (docs/adr/0004)."
           fi
       - name: Cache Blood toolchain, wgpu-native, HarfBuzz, and LGPL FFmpeg
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -317,6 +457,82 @@ jobs:
           path: out
       - name: Restore executable permissions
         run: chmod +x out/zondad out/zonda_cli out/zonda_ui
+      - id: stage
+        name: Stage unsigned Zonda.app archive and record digest
+        run: |
+          set -euo pipefail
+          VERSION=$(python3 scripts/release-changeset.py version)
+          FFMPEG_LIC="$ZONDA_FFMPEG_LICENSE"
+          if [ ! -f "$FFMPEG_LIC" ]; then
+            echo "::error::Missing LGPL FFmpeg license file: $FFMPEG_LIC" >&2
+            exit 1
+          fi
+          ARCHIVE="out/bundle/unsigned/zonda-$VERSION-macos-arm64.tar.zst"
+          packaging/macos/stage-bundle.sh \
+            --stage-dir out/bundle/macos/stage \
+            --expected-version "$VERSION" \
+            --ffmpeg-lib "$ZONDA_FFMPEG_LIB" \
+            --ffmpeg-license "$FFMPEG_LIC" \
+            --archive "$ARCHIVE"
+          digest="$(shasum -a 256 "$ARCHIVE" | awk '{ print $1 }')"
+          {
+            echo "version=$VERSION"
+            echo "archive_sha256=$digest"
+          } >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.licence.outputs.decided == 'true'
+        with:
+          name: unsigned-macos-arm64
+          path: out/bundle/unsigned/
+          retention-days: 1
+          if-no-files-found: error
+
+  sign-macos:
+    name: Sign macOS bundle and DMG (arm64)
+    needs: bundle-macos
+    if: needs.bundle-macos.outputs.decided == 'true'
+    runs-on: macos-15
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      archive_sha256: ${{ steps.sign.outputs.archive_sha256 }}
+      dmg_sha256: ${{ steps.sign.outputs.dmg_sha256 }}
+      signed: ${{ steps.sign.outputs.signed }}
+      notarized: ${{ steps.sign.outputs.notarized }}
+    steps:
+      - name: Check out packaging and release scripts only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: |
+            /packaging/
+            /scripts/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Install zstd
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+          HOMEBREW_NO_ENV_HINTS: "1"
+        run: brew install zstd
+      - name: Download unsigned macOS archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-macos-arm64
+          path: ${{ runner.temp }}/in
+      - name: Verify unsigned archive SHA-256 digest
+        env:
+          VERSION: ${{ needs.bundle-macos.outputs.version }}
+          EXPECTED_SHA: ${{ needs.bundle-macos.outputs.archive_sha256 }}
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/in/zonda-$VERSION-macos-arm64.tar.zst"
+          actual="$(shasum -a 256 "$archive" | awk '{ print $1 }')"
+          [[ "$actual" == "$EXPECTED_SHA" ]] || {
+            echo "::error::Unsigned macOS archive digest mismatch (expected $EXPECTED_SHA, got $actual)."
+            exit 1
+          }
       - name: Prepare macOS signing credentials
         env:
           MACOS_SIGNING_CERT_P12_BASE64: ${{ secrets.MACOS_SIGNING_CERT_P12_BASE64 }}
@@ -397,36 +613,49 @@ jobs:
           else
             echo "::notice::macOS bundle will be Developer ID signed without notarization because MACOS_NOTARY_* secrets are not configured."
           fi
-      - name: Stage Zonda.app, archive, and DMG
+      - id: sign
+        name: Sign, notarize, and pack macOS archive and DMG
         env:
+          VERSION: ${{ needs.bundle-macos.outputs.version }}
           MACOS_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
           MACOS_NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
         run: |
           set -euo pipefail
-          VERSION=$(python3 scripts/release-changeset.py version)
-          FFMPEG_LIC="$ZONDA_FFMPEG_LICENSE"
-          if [ ! -f "$FFMPEG_LIC" ]; then
-            echo "::error::Missing LGPL FFmpeg license file: $FFMPEG_LIC" >&2
-            exit 1
-          fi
-          EXTRA_ARGS=(--ffmpeg-lib "$ZONDA_FFMPEG_LIB" --ffmpeg-license "$FFMPEG_LIC")
+          IN_ARCHIVE="$RUNNER_TEMP/in/zonda-$VERSION-macos-arm64.tar.zst"
+          OUT_ARCHIVE="$RUNNER_TEMP/out/zonda-$VERSION-macos-arm64.tar.zst"
+          OUT_DMG="$RUNNER_TEMP/out/Zonda-$VERSION-arm64.dmg"
+
+          EXTRA_ARGS=()
+          SIGNED=false
+          NOTARIZED=false
           if [ -f "$RUNNER_TEMP/zonda-sign-identity" ]; then
             SIGN_IDENTITY="$(cat "$RUNNER_TEMP/zonda-sign-identity")"
             EXTRA_ARGS+=(--sign-identity "$SIGN_IDENTITY")
+            SIGNED=true
             if [ -f "$RUNNER_TEMP/zonda-notary.p8" ]; then
               EXTRA_ARGS+=(
                 --notarize-key "$RUNNER_TEMP/zonda-notary.p8"
                 --notarize-key-id "$MACOS_NOTARY_KEY_ID"
                 --notarize-issuer "$MACOS_NOTARY_ISSUER_ID"
               )
+              NOTARIZED=true
             fi
           fi
-          packaging/macos/stage-bundle.sh \
-            --stage-dir out/bundle/macos/stage \
-            --expected-version "$VERSION" \
-            "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}" \
-            --archive "out/bundle/release/zonda-$VERSION-macos-arm64.tar.zst" \
-            --dmg "out/bundle/release/Zonda-$VERSION-arm64.dmg"
+
+          packaging/macos/sign-bundle.sh \
+            --input-archive "$IN_ARCHIVE" \
+            --out-archive "$OUT_ARCHIVE" \
+            --out-dmg "$OUT_DMG" \
+            "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}"
+
+          archive_sha="$(shasum -a 256 "$OUT_ARCHIVE" | awk '{ print $1 }')"
+          dmg_sha="$(shasum -a 256 "$OUT_DMG" | awk '{ print $1 }')"
+          {
+            echo "archive_sha256=$archive_sha"
+            echo "dmg_sha256=$dmg_sha"
+            echo "signed=$SIGNED"
+            echo "notarized=$NOTARIZED"
+          } >> "$GITHUB_OUTPUT"
       - name: Clean up macOS signing credentials
         if: always()
         run: |
@@ -442,11 +671,98 @@ jobs:
             "$RUNNER_TEMP/zonda-sign-identity"
           exit 0
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: steps.licence.outputs.decided == 'true'
         with:
           name: zonda-macos-arm64
-          path: out/bundle/release/
+          path: ${{ runner.temp }}/out/
           if-no-files-found: error
+
+  verify-macos:
+    name: Verify macOS bundle (unprivileged)
+    needs: [bundle-macos, sign-macos]
+    if: needs.bundle-macos.outputs.decided == 'true'
+    runs-on: macos-15
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Check out packaging and release scripts only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: |
+            /packaging/
+            /scripts/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Install zstd
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+          HOMEBREW_NO_ENV_HINTS: "1"
+        run: brew install zstd
+      - name: Download signed macOS artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: zonda-macos-arm64
+          path: ${{ runner.temp }}/signed
+      - name: Verify SHA-256 digests, signatures, notarization, and smoke test
+        env:
+          VERSION: ${{ needs.bundle-macos.outputs.version }}
+          EXPECTED_ARCHIVE_SHA: ${{ needs.sign-macos.outputs.archive_sha256 }}
+          EXPECTED_DMG_SHA: ${{ needs.sign-macos.outputs.dmg_sha256 }}
+          WAS_SIGNED: ${{ needs.sign-macos.outputs.signed }}
+          WAS_NOTARIZED: ${{ needs.sign-macos.outputs.notarized }}
+        run: |
+          set -euo pipefail
+          unset DYLD_LIBRARY_PATH DYLD_FALLBACK_LIBRARY_PATH
+          dir="$RUNNER_TEMP/signed"
+          archive="$dir/zonda-$VERSION-macos-arm64.tar.zst"
+          dmg="$dir/Zonda-$VERSION-arm64.dmg"
+
+          actual_archive="$(shasum -a 256 "$archive" | awk '{ print $1 }')"
+          actual_dmg="$(shasum -a 256 "$dmg" | awk '{ print $1 }')"
+          [[ "$actual_archive" == "$EXPECTED_ARCHIVE_SHA" ]] || { echo "::error::macOS archive digest mismatch (expected $EXPECTED_ARCHIVE_SHA, got $actual_archive)"; exit 1; }
+          [[ "$actual_dmg" == "$EXPECTED_DMG_SHA" ]] || { echo "::error::macOS DMG digest mismatch (expected $EXPECTED_DMG_SHA, got $actual_dmg)"; exit 1; }
+
+          check="$(mktemp -d)"
+          trap 'rm -rf "$check"' EXIT
+          zstd -dc "$archive" | tar -xf - -C "$check"
+
+          app="$check/Zonda.app"
+          [[ -d "$app" ]] || { echo "::error::macOS archive missing Zonda.app"; exit 1; }
+          [[ -f "$check/LICENSE" ]] || { echo "::error::macOS archive missing LICENSE"; exit 1; }
+          [[ -f "$check/LICENSE-FFMPEG.txt" ]] || { echo "::error::macOS archive missing LICENSE-FFMPEG.txt"; exit 1; }
+
+          codesign --verify --deep --strict --verbose=2 "$app"
+          if [ "$WAS_SIGNED" = "true" ]; then
+            details="$(codesign --display --verbose=4 "$app" 2>&1)"
+            grep -q 'flags=.*(runtime)' <<< "$details" || { echo "::error::Hardened runtime missing on signed Zonda.app"; exit 1; }
+            grep -q '^Timestamp=' <<< "$details" || { echo "::error::Secure timestamp missing on signed Zonda.app"; exit 1; }
+            codesign --verify --verbose=2 "$dmg"
+          fi
+          if [ "$WAS_NOTARIZED" = "true" ]; then
+            xcrun stapler validate "$app"
+            xcrun stapler validate "$dmg"
+            spctl --assess --type open --context context:primary-signature -vv "$dmg"
+          fi
+
+          for pair in "zonda:zonda" "zondad:zondad" "zonda-ui:zonda-ui"; do
+            bin="${pair%%:*}"
+            prefix="${pair##*:}"
+            exe="$app/Contents/MacOS/$bin"
+            [[ -x "$exe" ]] || { echo "::error::Missing executable $exe"; exit 1; }
+            got="$("$exe" --version)"
+            [[ "$got" == "$prefix $VERSION" ]] || {
+              echo "::error::macOS $bin --version returned '$got', expected '$prefix $VERSION'"
+              exit 1
+            }
+            "$exe" --help >/dev/null
+          done
+          echo "Verified macOS archive, DMG, signatures, and binary smoke checks."
+
+  # =========================================================================
+  # Windows: build-windows-bins -> bundle-windows (unsigned) -> sign-windows -> verify-windows
+  # =========================================================================
 
   build-windows-bins:
     name: Build Windows (${{ matrix.target }})
@@ -465,6 +781,10 @@ jobs:
           - target: zonda_ui
             entry: zonda_ui.main
     steps:
+      - name: Exclude build directories from Windows Defender
+        shell: pwsh
+        run: |
+          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "$env:USERPROFILE\.cache\zonda" -ErrorAction SilentlyContinue
       - name: Configure LF line endings on Windows
         shell: pwsh
         run: |
@@ -473,6 +793,7 @@ jobs:
           git config --global core.symlinks false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Cache Blood toolchain, wgpu-native, HarfBuzz, and Windows SDKs
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -491,7 +812,7 @@ jobs:
             'C:\Program Files\LLVM\bin',
             'C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin'
           )
-          foreach ($tool in @('clang.exe', 'lld-link.exe', 'llvm-dlltool.exe')) {
+          foreach ($tool in @('clang.exe', 'lld-link.exe', 'llvm-dlltool.exe', 'llvm-readobj.exe')) {
             if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
               foreach ($dir in $llvmDirs) {
                 if (Test-Path (Join-Path $dir $tool)) {
@@ -502,7 +823,12 @@ jobs:
               }
             }
           }
-          if (-not (Get-Command clang.exe -ErrorAction SilentlyContinue) -or -not (Get-Command lld-link.exe -ErrorAction SilentlyContinue) -or -not (Get-Command llvm-dlltool.exe -ErrorAction SilentlyContinue)) {
+          if (
+            -not (Get-Command clang.exe -ErrorAction SilentlyContinue) -or
+            -not (Get-Command lld-link.exe -ErrorAction SilentlyContinue) -or
+            -not (Get-Command llvm-dlltool.exe -ErrorAction SilentlyContinue) -or
+            -not (Get-Command llvm-readobj.exe -ErrorAction SilentlyContinue)
+          ) {
             choco install llvm -y --no-progress
             $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
             Add-Content -Path $env:GITHUB_PATH -Value 'C:\Program Files\LLVM\bin'
@@ -519,11 +845,29 @@ jobs:
             }
           }
           python tools/fetch-win-sdks.py --github-env
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build ${{ matrix.target }} (release)
         shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+          ENTRY: ${{ matrix.entry }}
         run: |
           $ErrorActionPreference = 'Stop'
-          .\tools\blood.cmd build --release ${{ matrix.entry }} -o out\${{ matrix.target }}.exe
+          .\tools\blood.cmd build --release $env:ENTRY -o "out\$env:TARGET.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify /DELAYLOAD imports and System32-only CLI smoke
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = "out\$env:TARGET.exe"
+          $verifyArgs = @('packaging/windows/verify-delayload.py', $exe)
+          if ($env:TARGET -eq 'zonda_cli') {
+            $version = (python scripts/release-changeset.py version).Trim()
+            $verifyArgs += @('--smoke-system32-only', '--expected-version', $version)
+          }
+          python @verifyArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -533,13 +877,21 @@ jobs:
           if-no-files-found: error
 
   bundle-windows:
-    name: Windows installer and zip archive (x64)
+    name: Stage Windows bundle (unsigned, x64)
     needs: build-windows-bins
     runs-on: windows-latest
     timeout-minutes: 45
     permissions:
       contents: read
+    outputs:
+      decided: ${{ steps.licence.outputs.decided }}
+      version: ${{ steps.stage.outputs.version }}
+      zip_sha256: ${{ steps.stage.outputs.zip_sha256 }}
     steps:
+      - name: Exclude build directories from Windows Defender
+        shell: pwsh
+        run: |
+          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "$env:USERPROFILE\.cache\zonda" -ErrorAction SilentlyContinue
       - name: Configure LF line endings on Windows
         shell: pwsh
         run: |
@@ -548,6 +900,7 @@ jobs:
           git config --global core.symlinks false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Look for the decision on FFmpeg's licence
         id: licence
@@ -556,13 +909,30 @@ jobs:
           PUBLISH: ${{ inputs.publish }}
         run: |
           $ErrorActionPreference = 'Stop'
-          if ($env:FFMPEG_LICENCE_ADR -and (Test-Path (Join-Path 'docs/adr' $env:FFMPEG_LICENCE_ADR))) {
+          $adr = $env:FFMPEG_LICENCE_ADR
+          $valid = $false
+          if (
+            $adr -and
+            ($adr -notmatch '[/\\]') -and
+            (-not $adr.Contains('..')) -and
+            (-not $adr.StartsWith('.')) -and
+            ($adr -ne '0004-ffmpeg-packaging-and-licensing.md')
+          ) {
+            $adrPath = Join-Path 'docs/adr' $adr
+            if (Test-Path -LiteralPath $adrPath -PathType Leaf) {
+              $item = Get-Item -LiteralPath $adrPath -Force
+              if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0) {
+                $valid = $true
+              }
+            }
+          }
+          if ($valid) {
             Add-Content -Path $env:GITHUB_OUTPUT -Value 'decided=true'
           } elseif ($env:PUBLISH -eq 'true') {
-            Write-Output '::error::Nothing can be published before an ADR settles FFmpeg''s licence, as docs/adr/0004 asks. Then set FFMPEG_LICENCE_ADR in this workflow.'
+            Write-Output '::error::Nothing can be published before a follow-up ADR settles FFmpeg''s licence, as docs/adr/0004 asks. Then set FFMPEG_LICENCE_ADR in this workflow.'
             exit 1
           } else {
-            Write-Output '::notice::The bundles are not uploaded, because no ADR settles FFmpeg''s licence yet (docs/adr/0004).'
+            Write-Output '::notice::The bundles are not uploaded, because no follow-up ADR settles FFmpeg''s licence yet (docs/adr/0004).'
           }
       - name: Cache Blood toolchain, wgpu-native, HarfBuzz, and Windows SDKs
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -573,17 +943,115 @@ jobs:
             ~/.cache/zonda/harfbuzz-*
             ~/.cache/zonda/win-sdks
           key: xp-deps-windows-x86_64-${{ hashFiles('tools/blood.py', 'tools/fetch-harfbuzz.patch', 'tools/fetch-win-sdks.py') }}
-      - name: Fetch FFmpeg/libcurl SDKs for staging
+      - name: Provision LLVM tools and FFmpeg/libcurl SDKs for staging
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $llvmDirs = @(
+            'C:\Program Files\LLVM\bin',
+            'C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin'
+          )
+          foreach ($tool in @('llvm-dlltool.exe', 'llvm-readobj.exe')) {
+            if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
+              foreach ($dir in $llvmDirs) {
+                if (Test-Path (Join-Path $dir $tool)) {
+                  $env:PATH = "$dir;$env:PATH"
+                  Add-Content -Path $env:GITHUB_PATH -Value $dir
+                  break
+                }
+              }
+            }
+          }
+          if (-not (Get-Command llvm-dlltool.exe -ErrorAction SilentlyContinue) -or -not (Get-Command llvm-readobj.exe -ErrorAction SilentlyContinue)) {
+            choco install llvm -y --no-progress
+            $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
+            Add-Content -Path $env:GITHUB_PATH -Value 'C:\Program Files\LLVM\bin'
+          }
           python tools/fetch-win-sdks.py --github-env
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Download release binaries
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: release-bin-windows-*
           merge-multiple: true
           path: out
+      - id: stage
+        name: Stage unsigned Windows bundle, verify /DELAYLOAD, smoke-check, and record digest
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (python scripts/release-changeset.py version).Trim()
+          $archive = "out/bundle/unsigned/zonda-$version-windows-x64.zip"
+          python packaging/windows/stage-bundle.py `
+            --stage-dir out/bundle/windows/stage `
+            --dll-dir $env:ZONDA_FFMPEG_BIN `
+            --dll-dir $env:ZONDA_CURL_BIN `
+            --ffmpeg-license $env:ZONDA_FFMPEG_LICENSE `
+            --expected-version $version `
+            --verify-delayload `
+            --archive $archive
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLowerInvariant()
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "version=$version"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "zip_sha256=$digest"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.licence.outputs.decided == 'true'
+        with:
+          name: unsigned-windows-x64
+          path: out/bundle/unsigned/
+          retention-days: 1
+          if-no-files-found: error
+
+  sign-windows:
+    name: Sign Windows bundle and build installer (x64)
+    needs: bundle-windows
+    if: needs.bundle-windows.outputs.decided == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      zip_sha256: ${{ steps.sign.outputs.zip_sha256 }}
+      installer_sha256: ${{ steps.sign.outputs.installer_sha256 }}
+      signed: ${{ steps.sign.outputs.signed }}
+    steps:
+      - name: Exclude build directories from Windows Defender
+        shell: pwsh
+        run: |
+          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "$env:USERPROFILE\.cache\zonda" -ErrorAction SilentlyContinue
+      - name: Configure LF line endings on Windows
+        shell: pwsh
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.symlinks false
+      - name: Check out packaging and release scripts only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: |
+            /packaging/
+            /scripts/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Download unsigned Windows bundle archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-windows-x64
+          path: ${{ runner.temp }}/in
+      - name: Verify unsigned zip SHA-256 digest
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.bundle-windows.outputs.version }}
+          EXPECTED_SHA: ${{ needs.bundle-windows.outputs.zip_sha256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zipPath = Join-Path $env:RUNNER_TEMP "in\zonda-$env:VERSION-windows-x64.zip"
+          $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath).Hash.ToLowerInvariant()
+          if ($actual -ne $env:EXPECTED_SHA) {
+            Write-Output "::error::Unsigned Windows zip digest mismatch (expected $env:EXPECTED_SHA, got $actual)."
+            exit 1
+          }
       - name: Import Windows Authenticode signing certificate
         shell: pwsh
         env:
@@ -613,9 +1081,11 @@ jobs:
           $allThumbprints = ($imported | ForEach-Object { $_.Thumbprint }) -join ','
           Add-Content -Path $env:GITHUB_ENV -Value "ZONDA_WIN_SIGN_THUMBPRINT=$thumbprint"
           Add-Content -Path $env:GITHUB_ENV -Value "ZONDA_WIN_IMPORTED_THUMBPRINTS=$allThumbprints"
-      - name: Stage and pack Windows installer and zip archive
+      - id: sign
+        name: Sign executables, repack zip, build and sign Inno Setup installer
         shell: pwsh
         env:
+          VERSION: ${{ needs.bundle-windows.outputs.version }}
           WINDOWS_SIGNING_TIMESTAMP_URL: ${{ secrets.WINDOWS_SIGNING_TIMESTAMP_URL }}
         run: |
           $ErrorActionPreference = 'Stop'
@@ -623,18 +1093,24 @@ jobs:
             choco install -y innosetup --no-progress
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-          $version = (python scripts/release-changeset.py version).Trim()
+          $inZip = Join-Path $env:RUNNER_TEMP "in\zonda-$env:VERSION-windows-x64.zip"
+          $outDir = Join-Path $env:RUNNER_TEMP 'out'
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $outZip = Join-Path $outDir "zonda-$env:VERSION-windows-x64.zip"
+          $outInstaller = Join-Path $outDir "Zonda-$env:VERSION-windows-x64-setup.exe"
+
           $stageArgs = @(
             'packaging/windows/stage-bundle.py',
-            '--stage-dir', 'out/bundle/windows/stage',
-            '--dll-dir', $env:ZONDA_FFMPEG_BIN,
-            '--dll-dir', $env:ZONDA_CURL_BIN,
-            '--ffmpeg-license', $env:ZONDA_FFMPEG_LICENSE,
-            '--expected-version', $version,
-            '--archive', "out/bundle/release/zonda-$version-windows-x64.zip",
-            '--installer', "out/bundle/release/Zonda-$version-windows-x64-setup.exe"
+            '--from-archive', $inZip,
+            '--stage-dir', (Join-Path $env:RUNNER_TEMP 'win-sign-stage'),
+            '--version', $env:VERSION,
+            '--no-smoke',
+            '--archive', $outZip,
+            '--installer', $outInstaller
           )
+          $signed = 'false'
           if ($env:ZONDA_WIN_SIGN_THUMBPRINT) {
+            $signed = 'true'
             $stageArgs += @('--sign-thumbprint', $env:ZONDA_WIN_SIGN_THUMBPRINT)
             if ($env:WINDOWS_SIGNING_TIMESTAMP_URL) {
               $stageArgs += @('--timestamp-url', $env:WINDOWS_SIGNING_TIMESTAMP_URL)
@@ -642,6 +1118,12 @@ jobs:
           }
           python @stageArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $zipSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $outZip).Hash.ToLowerInvariant()
+          $instSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $outInstaller).Hash.ToLowerInvariant()
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "zip_sha256=$zipSha"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "installer_sha256=$instSha"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "signed=$signed"
       - name: Clean up Windows signing certificate
         if: always()
         shell: pwsh
@@ -667,23 +1149,268 @@ jobs:
             Remove-Item -Path $pfxPath -Force -ErrorAction SilentlyContinue
           }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: steps.licence.outputs.decided == 'true'
         with:
           name: zonda-windows-x64
-          path: out/bundle/release/
+          path: ${{ runner.temp }}/out/
+          if-no-files-found: error
+
+  verify-windows:
+    name: Verify Windows bundle and installer (unprivileged)
+    needs: [bundle-windows, sign-windows]
+    if: needs.bundle-windows.outputs.decided == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - name: Exclude build directories from Windows Defender
+        shell: pwsh
+        run: |
+          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "$env:USERPROFILE\.cache\zonda" -ErrorAction SilentlyContinue
+      - name: Configure LF line endings on Windows
+        shell: pwsh
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.symlinks false
+      - name: Check out packaging and release scripts only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: |
+            /packaging/
+            /scripts/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Provision llvm-readobj for /DELAYLOAD verification
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $llvmDirs = @(
+            'C:\Program Files\LLVM\bin',
+            'C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin'
+          )
+          if (-not (Get-Command llvm-readobj.exe -ErrorAction SilentlyContinue)) {
+            foreach ($dir in $llvmDirs) {
+              if (Test-Path (Join-Path $dir 'llvm-readobj.exe')) {
+                $env:PATH = "$dir;$env:PATH"
+                Add-Content -Path $env:GITHUB_PATH -Value $dir
+                break
+              }
+            }
+          }
+          if (-not (Get-Command llvm-readobj.exe -ErrorAction SilentlyContinue)) {
+            choco install llvm -y --no-progress
+            $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
+            Add-Content -Path $env:GITHUB_PATH -Value 'C:\Program Files\LLVM\bin'
+          }
+      - name: Download signed Windows artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: zonda-windows-x64
+          path: ${{ runner.temp }}/signed
+      - name: Verify SHA-256 digests, /DELAYLOAD tables, System32-only smoke, and Authenticode
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.bundle-windows.outputs.version }}
+          EXPECTED_ZIP_SHA: ${{ needs.sign-windows.outputs.zip_sha256 }}
+          EXPECTED_INST_SHA: ${{ needs.sign-windows.outputs.installer_sha256 }}
+          WAS_SIGNED: ${{ needs.sign-windows.outputs.signed }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $signedDir = Join-Path $env:RUNNER_TEMP 'signed'
+          $zipPath = Join-Path $signedDir "zonda-$env:VERSION-windows-x64.zip"
+          $instPath = Join-Path $signedDir "Zonda-$env:VERSION-windows-x64-setup.exe"
+
+          $actualZip = (Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath).Hash.ToLowerInvariant()
+          $actualInst = (Get-FileHash -Algorithm SHA256 -LiteralPath $instPath).Hash.ToLowerInvariant()
+          if ($actualZip -ne $env:EXPECTED_ZIP_SHA) {
+            Write-Output "::error::Windows zip digest mismatch (expected $env:EXPECTED_ZIP_SHA, got $actualZip)."
+            exit 1
+          }
+          if ($actualInst -ne $env:EXPECTED_INST_SHA) {
+            Write-Output "::error::Windows installer digest mismatch (expected $env:EXPECTED_INST_SHA, got $actualInst)."
+            exit 1
+          }
+
+          $unpack = Join-Path $env:RUNNER_TEMP 'verify-win-unpack'
+          if (Test-Path $unpack) { Remove-Item -Recurse -Force $unpack }
+          Expand-Archive -LiteralPath $zipPath -DestinationPath $unpack -Force
+
+          $binDir = Join-Path $unpack 'bin'
+          foreach ($req in @('bin\zonda-ui.exe', 'bin\zondad.exe', 'bin\zonda.exe', 'share\doc\zonda-ui\LICENSE', 'share\doc\zonda-ui\LICENSE-FFMPEG.txt')) {
+            if (-not (Test-Path -LiteralPath (Join-Path $unpack $req) -PathType Leaf)) {
+              Write-Output "::error::Windows zip missing required file: $req"
+              exit 1
+            }
+          }
+          foreach ($dllPattern in @('avcodec-*.dll', 'avformat-*.dll', 'avutil-*.dll', 'swscale-*.dll', 'swresample-*.dll', 'libcurl*.dll')) {
+            if (@(Get-ChildItem -Path (Join-Path $binDir $dllPattern) -ErrorAction SilentlyContinue).Count -eq 0) {
+              Write-Output "::error::Windows zip missing required runtime DLL matching bin\$dllPattern"
+              exit 1
+            }
+          }
+          $gplDlls = @(Get-ChildItem -Path (Join-Path $binDir '*.dll') -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'x264|x265' })
+          if ($gplDlls.Count -gt 0) {
+            Write-Output "::error::Windows zip contains forbidden GPL codec DLL(s): $($gplDlls.Name -join ', ')"
+            exit 1
+          }
+
+          # Verify /DELAYLOAD tables on all three executables.
+          python packaging/windows/verify-delayload.py `
+            (Join-Path $binDir 'zonda-ui.exe') `
+            (Join-Path $binDir 'zondad.exe') `
+            (Join-Path $binDir 'zonda.exe')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # Verify System32-only PATH smoke on zonda.exe copied alone into an empty dir (no sibling DLLs).
+          python packaging/windows/verify-delayload.py `
+            --smoke-system32-only `
+            --expected-version $env:VERSION `
+            (Join-Path $binDir 'zonda.exe')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # Verify Authenticode signatures when signed.
+          if ($env:WAS_SIGNED -eq 'true') {
+            $signtool = Get-Command signtool.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1
+            if (-not $signtool) {
+              $kits = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+              if ($kits) { $signtool = $kits.FullName }
+            }
+            if (-not $signtool) { throw 'signtool.exe not found to verify signed Windows artifacts' }
+            foreach ($target in @(
+              (Join-Path $binDir 'zonda-ui.exe'),
+              (Join-Path $binDir 'zondad.exe'),
+              (Join-Path $binDir 'zonda.exe'),
+              $instPath
+            )) {
+              & $signtool verify /pa /v $target
+              if ($LASTEXITCODE -ne 0) {
+                Write-Output "::error::Authenticode signature verification failed for $target"
+                exit 1
+              }
+            }
+          }
+          Write-Output 'Verified Windows zip, installer, /DELAYLOAD tables, and System32-only CLI smoke.'
+
+  # =========================================================================
+  # Isolated update manifest signing -> Unprivileged publish
+  # =========================================================================
+
+  sign-manifest:
+    name: Sign rune-update latest.json manifest
+    needs: [bundle-linux, verify-linux, verify-macos, verify-windows]
+    if: >-
+      ${{ inputs.publish &&
+          needs.verify-linux.result == 'success' &&
+          needs.verify-macos.result == 'success' &&
+          needs.verify-windows.result == 'success' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      latest_sha256: ${{ steps.sign.outputs.latest_sha256 }}
+    steps:
+      - name: Check out packaging and release scripts only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: |
+            /packaging/
+            /scripts/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Download verified Linux bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: zonda-linux-x64
+          path: release
+      - name: Download release notes
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/notes
+      - id: sign
+        name: Verify upstream digests and sign latest.json
+        env:
+          VERSION: ${{ needs.bundle-linux.outputs.version }}
+          EXPECTED_TAR_SHA: ${{ needs.bundle-linux.outputs.tar_sha256 }}
+          EXPECTED_APPIMAGE_SHA: ${{ needs.bundle-linux.outputs.appimage_sha256 }}
+          EXPECTED_NOTES_SHA: ${{ needs.bundle-linux.outputs.notes_sha256 }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          ZONDA_UPDATE_SIGNING_KEY: ${{ secrets.ZONDA_UPDATE_SIGNING_KEY }}
+          ZONDA_UPDATE_PUBLIC_KEYS: ${{ vars.ZONDA_UPDATE_PUBLIC_KEYS }}
+        run: |
+          set -euo pipefail
+          tarball="release/zonda-$VERSION-linux-x64.tar.zst"
+          appimage="release/Zonda-$VERSION-x86_64.AppImage"
+          notes="$RUNNER_TEMP/notes/notes.md"
+
+          actual_tar="$(sha256sum "$tarball" | awk '{ print $1 }')"
+          actual_appimage="$(sha256sum "$appimage" | awk '{ print $1 }')"
+          actual_notes="$(sha256sum "$notes" | awk '{ print $1 }')"
+          [[ "$actual_tar" == "$EXPECTED_TAR_SHA" ]] || { echo "::error::Linux tarball digest mismatch in sign-manifest"; exit 1; }
+          [[ "$actual_appimage" == "$EXPECTED_APPIMAGE_SHA" ]] || { echo "::error::Linux AppImage digest mismatch in sign-manifest"; exit 1; }
+          [[ "$actual_notes" == "$EXPECTED_NOTES_SHA" ]] || { echo "::error::Release notes digest mismatch in sign-manifest"; exit 1; }
+
+          if [ -z "${ZONDA_UPDATE_SIGNING_KEY:-}" ]; then
+            echo "::error::Refusing to publish unsigned release: configure the ZONDA_UPDATE_SIGNING_KEY secret."
+            exit 1
+          fi
+          if [ -z "${ZONDA_UPDATE_PUBLIC_KEYS:-}" ]; then
+            echo "::error::Refusing to publish release without pinned ZONDA_UPDATE_PUBLIC_KEYS repository variable."
+            exit 1
+          fi
+
+          case "$VERSION" in
+            *-beta*) CHANNEL=beta ;;
+            *-*) CHANNEL=dev ;;
+            *) CHANNEL=stable ;;
+          esac
+
+          python3 scripts/sign-update-manifest.py build \
+            --version "$VERSION" \
+            --channel "$CHANNEL" \
+            --sequence "$GITHUB_RUN_ID" \
+            --target "linux-x64-zst=release/zonda-$VERSION-linux-x64.tar.zst" \
+            --target "linux-x64-appimage=release/Zonda-$VERSION-x86_64.AppImage" \
+            --notes-file "$notes" \
+            --key-env ZONDA_UPDATE_SIGNING_KEY \
+            --require-signature \
+            -o release/latest.json
+
+          latest_sha="$(sha256sum release/latest.json | awk '{ print $1 }')"
+          echo "latest_sha256=$latest_sha" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zonda-update-manifest
+          path: release/latest.json
+          retention-days: 1
           if-no-files-found: error
 
   publish:
     name: Publish the GitHub release
-    needs: [bundle, bundle-macos, bundle-windows]
-    if: inputs.publish
+    needs: [bundle-linux, sign-macos, sign-windows, verify-linux, verify-macos, verify-windows, sign-manifest]
+    if: >-
+      ${{ inputs.publish &&
+          needs.verify-linux.result == 'success' &&
+          needs.verify-macos.result == 'success' &&
+          needs.verify-windows.result == 'success' &&
+          needs.sign-manifest.result == 'success' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check out packaging and release scripts only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
+          sparse-checkout: |
+            /packaging/
+            /scripts/
+          sparse-checkout-cone-mode: false
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -697,50 +1424,66 @@ jobs:
         with:
           name: zonda-windows-x64
           path: release
-      - name: Sign latest.json and publish
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: zonda-update-manifest
+          path: release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/notes
+      - name: Verify all signed digests, manifest signature, and publish
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          GITHUB_RUN_ID: ${{ github.run_id }}
-          ZONDA_UPDATE_SIGNING_KEY: ${{ secrets.ZONDA_UPDATE_SIGNING_KEY }}
+          VERSION: ${{ needs.bundle-linux.outputs.version }}
+          EXPECTED_LINUX_TAR_SHA: ${{ needs.bundle-linux.outputs.tar_sha256 }}
+          EXPECTED_LINUX_APPIMAGE_SHA: ${{ needs.bundle-linux.outputs.appimage_sha256 }}
+          EXPECTED_NOTES_SHA: ${{ needs.bundle-linux.outputs.notes_sha256 }}
+          EXPECTED_MACOS_ARCHIVE_SHA: ${{ needs.sign-macos.outputs.archive_sha256 }}
+          EXPECTED_MACOS_DMG_SHA: ${{ needs.sign-macos.outputs.dmg_sha256 }}
+          EXPECTED_WINDOWS_ZIP_SHA: ${{ needs.sign-windows.outputs.zip_sha256 }}
+          EXPECTED_WINDOWS_INST_SHA: ${{ needs.sign-windows.outputs.installer_sha256 }}
+          EXPECTED_LATEST_SHA: ${{ needs.sign-manifest.outputs.latest_sha256 }}
           ZONDA_UPDATE_PUBLIC_KEYS: ${{ vars.ZONDA_UPDATE_PUBLIC_KEYS }}
         run: |
           set -euo pipefail
           rm -f release/SHA256SUMS.txt
-          VERSION=$(python3 scripts/release-changeset.py version)
+
+          verify_sha() {
+            local file="$1" expected="$2" label="$3"
+            local actual
+            actual="$(sha256sum "$file" | awk '{ print $1 }')"
+            if [ "$actual" != "$expected" ]; then
+              echo "::error::Digest mismatch for $label ($file): expected $expected, got $actual"
+              exit 1
+            fi
+          }
+
+          verify_sha "release/zonda-$VERSION-linux-x64.tar.zst" "$EXPECTED_LINUX_TAR_SHA" "Linux tarball"
+          verify_sha "release/Zonda-$VERSION-x86_64.AppImage" "$EXPECTED_LINUX_APPIMAGE_SHA" "Linux AppImage"
+          verify_sha "release/zonda-$VERSION-macos-arm64.tar.zst" "$EXPECTED_MACOS_ARCHIVE_SHA" "macOS archive"
+          verify_sha "release/Zonda-$VERSION-arm64.dmg" "$EXPECTED_MACOS_DMG_SHA" "macOS DMG"
+          verify_sha "release/zonda-$VERSION-windows-x64.zip" "$EXPECTED_WINDOWS_ZIP_SHA" "Windows zip"
+          verify_sha "release/Zonda-$VERSION-windows-x64-setup.exe" "$EXPECTED_WINDOWS_INST_SHA" "Windows installer"
+          verify_sha "release/latest.json" "$EXPECTED_LATEST_SHA" "update manifest"
+          verify_sha "$RUNNER_TEMP/notes/notes.md" "$EXPECTED_NOTES_SHA" "release notes"
+
           RELEASED=$(scripts/release-published "$VERSION")
           if [ "$RELEASED" = yes ]; then
             echo "::notice::v$VERSION was published while this was being built."
             exit 0
           fi
-          case "$VERSION" in
-            *-beta*) CHANNEL=beta ;;
-            *-*) CHANNEL=dev ;;
-            *) CHANNEL=stable ;;
-          esac
-          python3 scripts/release-changeset.py notes "$VERSION" > "$RUNNER_TEMP/notes.md"
-          if [ -z "${ZONDA_UPDATE_SIGNING_KEY:-}" ]; then
-            echo "::error::Refusing to publish unsigned release: configure the ZONDA_UPDATE_SIGNING_KEY secret."
-            exit 1
-          fi
+
           if [ -z "${ZONDA_UPDATE_PUBLIC_KEYS:-}" ]; then
             echo "::error::Refusing to publish release without pinned ZONDA_UPDATE_PUBLIC_KEYS repository variable."
             exit 1
           fi
-          python3 scripts/sign-update-manifest.py build \
-            --version "$VERSION" \
-            --channel "$CHANNEL" \
-            --sequence "$GITHUB_RUN_ID" \
-            --target "linux-x64-zst=release/zonda-$VERSION-linux-x64.tar.zst" \
-            --target "linux-x64-appimage=release/Zonda-$VERSION-x86_64.AppImage" \
-            --notes-file "$RUNNER_TEMP/notes.md" \
-            --key-env ZONDA_UPDATE_SIGNING_KEY \
-            --require-signature \
-            -o release/latest.json
           python3 scripts/sign-update-manifest.py verify \
             --public-key "$ZONDA_UPDATE_PUBLIC_KEYS" \
             --assets-dir release \
             release/latest.json
+
           (
             cd release
             find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' \
@@ -749,7 +1492,8 @@ jobs:
             sha256sum --check SHA256SUMS.txt
           )
           cat release/SHA256SUMS.txt
-          cat >> "$RUNNER_TEMP/notes.md" <<EOF
+          cp "$RUNNER_TEMP/notes/notes.md" "$RUNNER_TEMP/release-notes.md"
+          cat >> "$RUNNER_TEMP/release-notes.md" <<EOF
 
           ## Install
 
@@ -773,6 +1517,6 @@ jobs:
           - **macOS:** \`shasum -a 256 -c SHA256SUMS.txt --ignore-missing\`
           - **Windows (PowerShell):** \`Get-FileHash Zonda-${VERSION}-windows-x64-setup.exe -Algorithm SHA256\`
           EOF
-          ARGS=(--target "$GITHUB_SHA" --title "Zonda v$VERSION" --notes-file "$RUNNER_TEMP/notes.md")
+          ARGS=(--target "$GITHUB_SHA" --title "Zonda v$VERSION" --notes-file "$RUNNER_TEMP/release-notes.md")
           if [[ $VERSION == *-* ]]; then ARGS+=(--prerelease); fi
           gh release create "v$VERSION" "${ARGS[@]}" release/*
