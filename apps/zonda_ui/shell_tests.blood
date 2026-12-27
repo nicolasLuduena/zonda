@@ -383,6 +383,9 @@ test "Ctrl+B puts the left pane away and back, and a command that needs it opens
 }
 
 test "Ctrl+Shift+B and btn-toggle-right collapse and restore the right pane, dismiss popovers, and auto-open on tab actions" {
+    assert left_toggle_icon(true) == .PanelLeftClose && left_toggle_icon(false) == .PanelLeftOpen
+    assert right_toggle_icon(true) == .PanelRightClose && right_toggle_icon(false) == .PanelRightOpen
+
     let s = window_with_project()?
     let right_btn = s.get("btn-toggle-right")?
     let export_btn = s.get("btn-open-export-drawer")?
@@ -457,27 +460,110 @@ test "Ctrl+Shift+B and btn-toggle-right collapse and restore the right pane, dis
     assert !s.app.desk.layout.is_right_open() && s.tree().find("pane-slot-chat") is .None
     s.play("[{\"type\": \"key\", \"name\": \"k\", \"ctrl\": true}, {\"t\": 0.05, \"type\": \"type\", \"text\": \"right pane\", \"every\": 0.01}, {\"t\": 0.25, \"type\": \"key\", \"name\": \"Enter\"}]")?
     assert s.app.desk.layout.is_right_open() && s.tree().find("pane-slot-chat") is .Some(_)
+
+    // Driving a right-pane tab action through the Command Palette UI (AskAgent / Skills) reopens the right pane.
+    s.play(ctrl_shift_b)?
+    assert !s.app.desk.layout.is_right_open()
+    s.play("[{\"type\": \"key\", \"name\": \"k\", \"ctrl\": true}, {\"t\": 0.05, \"type\": \"type\", \"text\": \"make the title warmer\", \"every\": 0.01}, {\"t\": 0.35, \"type\": \"key\", \"name\": \"Enter\"}]")?
+    assert s.app.desk.layout.is_right_open() && s.app.desk.layout.selection.active_chat_tab == .Chat && s.tree().find("pane-slot-chat") is .Some(_)
+
+    s.play(ctrl_shift_b)?
+    assert !s.app.desk.layout.is_right_open()
+    s.play("[{\"type\": \"key\", \"name\": \"k\", \"ctrl\": true}, {\"t\": 0.05, \"type\": \"type\", \"text\": \"Skills\", \"every\": 0.01}, {\"t\": 0.20, \"type\": \"key\", \"name\": \"Enter\"}]")?
+    assert s.app.desk.layout.is_right_open() && s.tree().find("skills-popover") is .Some(_)
+}
+
+test "collapsing the right pane surfaces error and permission banners, drops hidden selections and drags, and ignores collapsed splitters" {
+    // Start screen (no project): Ctrl+Shift+B and RightPane must not silently collapse the right pane.
+    let empty = window()?
+    empty.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: picture(.None) })
+    redraw(mut empty)
+    empty.play("[{\"type\": \"key\", \"name\": \"b\", \"ctrl\": true, \"shift\": true}]")?
+    empty.app.on(Msg.RightPane { open: false, window_w: WINDOW_W }, mut ui.Cmds.new<Msg>())
+    assert empty.app.desk.layout.is_right_open()
+
+    let s = window_with_project()?
+    let ctrl_shift_b = "[{\"type\": \"key\", \"name\": \"b\", \"ctrl\": true, \"shift\": true}]"
+
+    // Stale right-pane text selections (chat, transcript, copy-doc, connect) and mid-slider pulls clear on collapse.
+    let span = kit.TextSpan { from: 0u64, to: 4u64 }
+    for owner in ["chat/t1/prompt", "transcript/tr-1", "copy-doc-markdown-preview", "connect/command"] {
+        s.app.desk.text.selection = .Some(kit.TextSelection { owner: owner.clone(), anchor: span, reach: span, unit: .Letter, press: (0.0, 0.0), is_held: true })
+        s.app.on(Msg.RightPane { open: false, window_w: WINDOW_W }, mut ui.Cmds.new<Msg>())
+        assert s.app.desk.text.selection is .None && cursor(s.app, s.scene) == .Default
+        s.app.on(Msg.RightPane { open: true, window_w: WINDOW_W }, mut ui.Cmds.new<Msg>())
+    }
+    let layer_ref = zonda_ui.panels.inspector.LayerRef { composition_id: "comp-still", page_id: "page-1", layer_id: "box-1" }
+    s.app.panels.inspector.pulled = .Some(zonda_ui.panels.inspector.Pulled { on: .Layer(layer_ref), dial: .Opacity, value: 0.5 })
+    assert s.app.panels.inspector.is_pulling()
+    s.app.on(Msg.RightPane { open: false, window_w: WINDOW_W }, mut ui.Cmds.new<Msg>())
+    assert !s.app.panels.inspector.is_pulling()
+
+    // Collapsed .CenterRight splitter .Start must be ignored so dragging and ResizeEW cursor never stick.
+    s.app.on_splitter(.CenterRight, .Start, WINDOW_W)
+    assert s.app.dragging is .None && cursor(s.app, s.scene) == .Default
+
+    // Shell error notices remain visible and dismissible in the center workspace while the right pane is collapsed.
+    s.app.show_refused("/projects/Other", false)
+    redraw(mut s)
+    assert s.tree().warnings == [] && s.tree().find("shell-error-banner") is .Some(_)
+    s.play("[{\"key\": \"shell-error-banner-dismiss\"}]")?
+    assert s.app.desk.notice is .None
+
+    // Pending AI permission prompts while collapsed highlight btn-toggle-right, render visibly in center, and Review reopens the right pane.
+    let perm = zonda.acp.PermissionRequest {
+        request_id: "perm-1", tool_call_id: "tc-1", title: .Some("Update title"), kind: .Some("edit")
+        options: [
+            zonda.acp.PermissionOption { option_id: "allow", name: "Allow", kind: .AllowOnce }
+            zonda.acp.PermissionOption { option_id: "deny", name: "Deny", kind: .RejectOnce }
+        ]
+    }
+    assert s.app.panels.chat.pane.push_permission_request("other-thread", "turn-1", perm)
+    redraw(mut s)
+    assert s.tree().warnings == []
+    assert s.get("btn-toggle-right")?.selected
+    assert s.tree().find("chat-global-permission-banner") is .Some(_)
+    assert s.tree().find("chat-permission-review-btn") is .Some(_)
+    s.play("[{\"key\": \"chat-permission-review-btn\"}]")?
+    assert s.app.desk.layout.is_right_open() && s.app.desk.layout.selection.active_chat_tab == .Chat
+    assert !s.get("btn-toggle-right")?.selected
+    s.play(ctrl_shift_b)?
+    assert !s.app.desk.layout.is_right_open()
+}
+
+priv fn active_job(dir: str) -> zonda_ui.panels.providers.MediaJobRecord {
+    zonda_ui.panels.providers.MediaJobRecord {
+        job_id: "mjob-1", project_dir: dir.clone(), tool_id: "user.cloud.image", tool_kind: "image_gen"
+        backend_kind: "http_async", state: .Running { progress: 0.4 }
+        created_at: "2026-12-20T00:00:00Z", updated_at: "2026-12-20T00:00:01Z"
+    }
 }
 
 test "top bar keeps zero overlap at narrow and wide widths in English and Spanish" {
     for locale in ["en", "es"] {
         for width in [MIN_WINDOW_W, WINDOW_W, 1440.0f32] {
-            let s: probe.Stage<Shell, Msg> = probe.Stage.open(Shell.new(LaunchConfig { locale: .Some(locale.clone()) }, true)?, width, WINDOW_H)
-            let m = mirror(DIR)?
-            m.project.title = "Launch Campaign Q2 Extra Long Title"
-            s.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: picture(.Some(move m)) })
-            s.app.desk.layout.set_viewport_width(width)
-            redraw(mut s)
-            assert s.tree().warnings == []
-            let left = s.get("top-bar-left")?.rect
-            let bar = s.get("command-bar")?.rect
-            let right = s.get("top-bar-right")?.rect
-            let toggle = s.get("btn-toggle-right")?.rect
-            let exp = s.get("btn-open-export-drawer")?.rect
-            assert left[0] + left[2] <= bar[0] + 0.5
-            assert bar[0] + bar[2] <= right[0] + 0.5
-            assert right[0] + right[2] <= width.to_f64() + 0.5
-            assert toggle[0] >= exp[0] + exp[2] - 0.5
+            for (ws_live, disconnected, has_job) in [(true, false, false), (false, false, false), (true, true, false), (true, false, true), (false, false, true)] {
+                if width != MIN_WINDOW_W && (!ws_live || disconnected || has_job) { continue }
+                let s: probe.Stage<Shell, Msg> = probe.Stage.open(Shell.new(LaunchConfig { locale: .Some(locale.clone()) }, true)?, width, WINDOW_H)
+                let m = mirror(DIR)?
+                m.project.title = "Launch Campaign Q2 Extra Long Title"
+                s.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: picture(.Some(move m)) })
+                s.app.desk.ws_live = ws_live
+                if disconnected { s.app.desk.status = .Disconnected { reason: "offline" } }
+                if has_job { s.app.panels.providers.jobs.upsert_job(active_job(DIR)) }
+                s.app.desk.layout.set_viewport_width(width)
+                redraw(mut s)
+                assert s.tree().warnings == []
+                let left = s.get("top-bar-left")?.rect
+                let bar = s.get("command-bar")?.rect
+                let right = s.get("top-bar-right")?.rect
+                let toggle = s.get("btn-toggle-right")?.rect
+                let exp = s.get("btn-open-export-drawer")?.rect
+                assert left[0] + left[2] <= bar[0] + 0.5
+                assert bar[0] + bar[2] <= right[0] + 0.5
+                assert right[0] + right[2] <= width.to_f64() + 0.5
+                assert toggle[0] >= exp[0] + exp[2] - 0.5
+            }
         }
     }
 }

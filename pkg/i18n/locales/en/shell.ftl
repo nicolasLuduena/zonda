@@ -1652,6 +1652,7 @@ settings-shortcut-redo = Redo
 settings-shortcut-back = Close, cancel or let go
 settings-shortcut-rename = Rename an output or a chat
 settings-shortcut-left-pane = Show or hide the left pane
+settings-shortcut-right-pane = Show or hide the right pane
 settings-shortcut-export = Export
 settings-shortcut-versions = Saved versions
 settings-shortcut-image = Generate an image

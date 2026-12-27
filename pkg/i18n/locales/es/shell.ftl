@@ -1655,6 +1655,7 @@ settings-shortcut-redo = Rehacer
 settings-shortcut-back = Cerrar, cancelar o soltar
 settings-shortcut-rename = Cambiar el nombre de un resultado o un chat
 settings-shortcut-left-pane = Mostrar u ocultar el panel izquierdo
+settings-shortcut-right-pane = Mostrar u ocultar el panel derecho
 settings-shortcut-export = Exportar
 settings-shortcut-versions = Versiones guardadas
 settings-shortcut-image = Generar una imagen
