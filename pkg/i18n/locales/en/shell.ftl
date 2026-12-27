@@ -248,6 +248,7 @@ time-travel-filter-auto = Your AI ({ $count })
 time-travel-kind-named = You
 time-travel-kind-auto = Your AI
 time-travel-restore-tooltip = Go back to this version. You can undo it.
+time-travel-restoring = Going back…
 time-travel-empty = No versions yet. Save one, or ask your AI for a change.
 time-travel-created-notice = Saved: { $label }
 time-travel-restored-notice = You are back at: { $label }
@@ -481,6 +482,17 @@ copy-doc-recoverable-copy-btn = Copy text
 copy-doc-recoverable-discard-btn = Discard draft
 copy-doc-recoverable-copy-failed = Could not copy the draft. Try again, or select the text and copy it.
 copy-doc-save-refused-other-project = Not saved: “{ $project }” was no longer the open project. Your text is kept as an unsaved draft there. Open “{ $project }” to save it.
+copy-doc-close-warning-title = Unsaved text will be lost
+copy-doc-close-warning-body = { $count ->
+    [one] You have { $count } unsaved draft that could not be saved for recovery. If you close Zonda now, it will be lost.
+   *[other] You have { $count } unsaved drafts that could not be saved for recovery. If you close Zonda now, they will be lost.
+}
+copy-doc-close-warning-projects = { $count ->
+    [one] Project: { $projects }
+   *[other] Projects: { $projects }
+}
+copy-doc-close-warning-go-back-btn = Go back
+copy-doc-close-warning-discard-btn = Discard and close
 copy-doc-editor-placeholder = Write the words that go with it…
 copy-doc-editor-aria-label = Caption
 copy-doc-guides-heading = Character limits
@@ -511,6 +523,8 @@ copy-doc-err-invalid-deliverable = The caption belongs to something with an inva
 copy-doc-err-deliverable-not-found = What this caption belongs to is not in the project any more.
 copy-doc-err-invalid-language = The language of the caption is not valid.
 copy-doc-err-path-allocation-failed = No free file name was found in docs/ for the caption.
+copy-doc-err-invalid-project = The open project folder is not valid.
+copy-doc-err-invalid-template = The chosen template is not valid.
 copy-guide-name-tiktok = TikTok Caption
 copy-guide-name-instagram-reels = Instagram Reels
 copy-guide-name-youtube-shorts = YouTube Shorts
@@ -649,6 +663,7 @@ transcript-err-word-out-of-range = Word { $index } does not exist: there are { $
 transcript-err-cannot-delete-all = You can’t cut all { $count } words. Leave at least one.
 transcript-err-no-removable-ranges = These words fill the whole film, so there is nothing to cut.
 transcript-err-exceeds-duration = The words go on after the film ends.
+transcript-err-trimmed-or-retimed = The start of this clip is trimmed, these words are trimmed away, or it plays at another speed. Such words can’t be cut here.
 transcript-err-shared-across-compositions = The transcript { $transcript } is also used in { $other }, which a cut would break.
 transcript-err-protocol = The cut could not be made: { $reason }
 transcript-err-stale-project = Another project was opened before the cut was made.
@@ -979,6 +994,8 @@ left-tab-brand = Brand
 left-heading-outputs = Outputs
 left-pane-hide = Hide the left pane
 left-pane-show = Show the left pane
+right-pane-hide = Hide the right pane
+right-pane-show = Show the right pane
 switcher-open-tooltip = Switch project, start one, or open a folder
 stage-empty-button = New or open project
 skills-open-tooltip = What the AI knows how to do
@@ -1523,6 +1540,22 @@ brand-uses = { $count ->
 brand-uses-many = Used in { $count } places. That is too many to take it out at once: give some of them another one first.
 brand-logo-gone = The logo’s picture can’t be found. Find the file again in Media, or press Replace for another one.
 brand-logo-find = Find it in Media
+# Brand kits (#214)
+brand-kits-new = New
+brand-kits-in-use = In use
+brand-kits-in-use-changed = In use, changed
+brand-kits-source-builtin = Comes with Zonda
+brand-kits-source-global = All projects
+brand-kits-source-project = This project
+brand-kits-use-item = Use { $name }
+brand-kits-new-copy = Copy into this project
+brand-kits-new-copy-hint = Saves the colors, fonts, logo and voice in use as a kit for this project.
+brand-kits-new-ai = Ask AI to make one
+brand-kits-new-ai-prompt = Make a brand kit from
+brand-kits-copy-name = { $name } copy
+brand-kits-copy-default-name = Project Brand
+brand-kits-copy-failed = Could not save brand kit: { $reason }
+brand-kits-copy-saved = Saved “{ $name }” in this project.
 # The sizes that Zonda brings itself. Those of plugins keep their own names.
 size-name-9-16 = Vertical Video (9:16)
 size-name-4-5 = Feed Portrait (4:5)
@@ -1679,6 +1712,7 @@ settings-shortcut-redo = Redo
 settings-shortcut-back = Close, cancel or let go
 settings-shortcut-rename = Rename an output or a chat
 settings-shortcut-left-pane = Show or hide the left pane
+settings-shortcut-right-pane = Show or hide the right pane
 settings-shortcut-export = Export
 settings-shortcut-versions = Saved versions
 settings-shortcut-image = Generate an image
@@ -1833,3 +1867,14 @@ settings-plugins-why-link = { $file } leads out of its folder. Put the file or f
 settings-plugins-why-many = There are too many files in { $file }, so some were left out.
 settings-plugins-why-closed = { $file } can’t be opened. Check that you are allowed to read it.
 settings-plugins-why-other = { $file } can’t be used.
+
+# Going back, and an app that went away
+chat-going-before = Later requests and changes are undone too, also your own. Ctrl+Z brings them back.
+chat-going-after = Everything after this request is undone, also your own changes. Ctrl+Z brings it back.
+chat-going-back-yes = Go Back
+chat-turn-undone = { $summary } · Undone
+chat-permission-not-taken = Your answer didn’t arrive. If the AI still asks, answer again.
+chat-offline = Zonda isn’t connected, so nothing can be sent now. What you write stays here.
+chat-reconnect = Reconnect
+chat-reconnecting = Reconnecting…
+chat-send-offline = Reconnect first to send this

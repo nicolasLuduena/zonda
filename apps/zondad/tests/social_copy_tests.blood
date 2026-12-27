@@ -1,0 +1,228 @@
+/// HTTP route and MCP tool tests for Social Copy Helpers in `zondad`.
+namespace zondad
+
+priv fn sc_test_project(root: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, zonda.doc.DocError } {
+    let dir = std.path.join(root, name)
+    std.sys.Fs.make_dir_all(dir)?
+    let raw = """
+        {"schema_version":1,"title":"Social Copy Daemon Test","created_at":"2026-12-15T12:00:00Z","updated_at":"2026-12-15T12:00:00Z",
+         "compositions":{"comp-1":{"id":"comp-1","name":"Main","body":{"kind":"static","pages":[{"id":"page-1","name":"Page 1","width":1080,"height":1920,"background":{"r":0.06,"g":0.07,"b":0.08,"a":1.0},"layers":[]}]}}},
+         "deliverables":{"deliv-1":{"id":"deliv-1","name":"Vertical Cut","composition_id":"comp-1","format":"png","width":1080,"height":1920,"copy_docs":[]}}}
+        """
+    let project = zonda.doc.Project.from_json_str(raw)?
+    std.sys.write_text(std.path.join(dir, zonda.doc.PROJECT_FILE_NAME), project.to_json_pretty()?)?
+    std.sys.Fs.resolve(dir)?
+}
+
+test "social copy HTTP routes instantiate update evaluate and enforce bounds" {
+    provide { Machine } {
+        let td = std.test.TempDir.with_prefix("zondad_social_copy_http_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let cfg = std.path.join(td.path(), "cfg")
+        std.sys.Fs.make_dir_all(cfg)?
+        let folder = sc_test_project(td.path(), "proj")?
+
+        let cache = std.sync.Shared.new_mutex<PluginCache>(PluginCache.new(false))
+        defer { std.sync.Shared.release_mutex<PluginCache>(move cache) }
+        let facts = Facts { pid: 11, stopping: false, config_dir: cfg.clone() }
+        let d = Desk { project: folder.clone(), session: .None }
+
+        // 1. Inline evaluate without project_dir using exact Unicode graphemes.
+        let inline_text = "¡áéíóúñ¿ e\u{0301}🚀👨\u{200d}👩\u{200d}👧\u{200d}👦🇦🇷❤️!!"
+        let eval_inline_req = post_request(
+            "/v1/plugins/social-copy/evaluate",
+            "{\"content\":${quoted(inline_text)},\"platform_id\":\"x-post\"}",
+        )
+        let (eval_inline_reply, eval_change) = answer_social_copy_in_desk(mut d, eval_inline_req, facts, cache)?
+        assert eval_inline_reply.status == 200u16 && eval_change is .None
+        assert eval_inline_reply.body.contains("\"platform_id\":\"x-post\"")
+        assert eval_inline_reply.body.contains("\"grapheme_count\":16")
+        assert eval_inline_reply.body.contains("\"status\":\"ok\"")
+
+        // 2. Instantiate built-in TikTok template in Spanish (es-419 -> es fallback).
+        let inst_req = post_request(
+            "/v1/plugins/social-copy/instantiate",
+            "{\"project_dir\":${quoted(folder)},\"deliverable_id\":\"deliv-1\",\"template_id\":\"tiktok-hook-caption\",\"language\":\"es-419\"}",
+        )
+        let (inst_reply, inst_change) = answer_social_copy_in_desk(mut d, inst_req, facts, cache)?
+        assert inst_reply.status == 200u16 && inst_change is .Some(ch) && ch.revision == 1u64
+        assert std.sys.Fs.exists(std.path.join(folder, "docs/tiktok-caption.md"))?
+        let disk_text = std.sys.Fs.read_text(std.path.join(folder, "docs/tiktok-caption.md"))?
+        assert disk_text.contains("¡Deja de hacer scroll!")
+
+        // 3. Evaluate created Copy Doc by copy_doc_path AND by deliverable_id + copy_doc_id.
+        let eval_path_req = post_request(
+            "/v1/plugins/social-copy/evaluate",
+            "{\"project_dir\":${quoted(folder)},\"copy_doc_path\":\"docs/tiktok-caption.md\",\"platform_id\":\"tiktok\"}",
+        )
+        let (eval_path_reply, _) = answer_social_copy_in_desk(mut d, eval_path_req, facts, cache)?
+        assert eval_path_reply.status == 200u16
+        assert eval_path_reply.body.contains("\"copy_doc_path\":\"docs/tiktok-caption.md\"")
+        assert eval_path_reply.body.contains("\"has_cta\":true")
+        assert eval_path_reply.body.contains("\"hashtag_count\":3")
+        assert eval_path_reply.body.contains("\"diagnostics\":[]")
+
+        let eval_id_req = post_request(
+            "/v1/plugins/social-copy/evaluate",
+            "{\"project_dir\":${quoted(folder)},\"deliverable_id\":\"deliv-1\",\"copy_doc_id\":\"tiktok-hook-caption\"}",
+        )
+        let (eval_id_reply, _) = answer_social_copy_in_desk(mut d, eval_id_req, facts, cache)?
+        assert eval_id_reply.status == 200u16
+        assert eval_id_reply.body.contains("\"platform_id\":\"tiktok\"")
+        assert eval_id_reply.body.contains("\"platform_id\":\"x-post\"")
+
+        // 4. overwrite_existing = false refuses replacing the existing doc.
+        let no_overwrite = post_request(
+            "/v1/plugins/social-copy/instantiate",
+            "{\"project_dir\":${quoted(folder)},\"deliverable_id\":\"deliv-1\",\"template_id\":\"tiktok-hook-caption\",\"overwrite_existing\":false}",
+        )
+        assert (try answer_social_copy_in_desk(mut d, no_overwrite, facts, cache)) is .Err(e) && e.to_reply().status == 400u16
+
+        // 4b. overwrite_existing = true emits UpdateCopyDoc, and Undo/Redo revert & restore atomically.
+        let upd_req = post_request(
+            "/v1/plugins/social-copy/instantiate",
+            "{\"project_dir\":${quoted(folder)},\"deliverable_id\":\"deliv-1\",\"template_id\":\"tiktok-hook-caption\",\"language\":\"en\",\"overwrite_existing\":true}",
+        )
+        let (upd_reply, upd_change) = answer_social_copy_in_desk(mut d, upd_req, facts, cache)?
+        assert upd_reply.status == 200u16 && upd_change is .Some(ch) && ch.revision == 2u64
+        assert std.sys.Fs.read_text(std.path.join(folder, "docs/tiktok-caption.md"))?.contains("Stop scrolling")
+
+        let (undo_reply, undo_change) = d.change(.Undo)?
+        assert undo_reply.status == 200u16 && undo_change is .Some(ch) && ch.revision == 3u64
+        assert std.sys.Fs.read_text(std.path.join(folder, "docs/tiktok-caption.md"))?.contains("¡Deja de hacer scroll!")
+
+        let (redo_reply, redo_change) = d.change(.Redo)?
+        assert redo_reply.status == 200u16 && redo_change is .Some(ch) && ch.revision == 4u64
+        assert std.sys.Fs.read_text(std.path.join(folder, "docs/tiktok-caption.md"))?.contains("Stop scrolling")
+
+        // 5. Project-local guide override is picked up after reload.
+        let p_pack = std.path.join(folder, "plugins/local-copy")
+        std.sys.Fs.make_dir_all(p_pack)?
+        std.sys.write_text(
+            std.path.join(p_pack, "social-copy.json"),
+            "{\"schema_version\":1,\"id\":\"local.copy\",\"name\":\"Local\",\"version\":\"1.0.0\",\"copy_guides\":[{\"platform_id\":\"tiktok\",\"name\":\"Local Tiny TikTok\",\"max_graphemes\":10}]}",
+        )?
+        let _ = reload_plugins_registry(cache, cfg, .Some(folder.clone()))?
+        let eval_local_req = post_request(
+            "/v1/plugins/social-copy/evaluate",
+            "{\"project_dir\":${quoted(folder)},\"copy_doc_path\":\"docs/tiktok-caption.md\",\"platform_id\":\"tiktok\"}",
+        )
+        let (eval_local_reply, _) = answer_social_copy_in_desk(mut d, eval_local_req, facts, cache)?
+        assert eval_local_reply.status == 200u16
+        assert eval_local_reply.body.contains("\"guide_name\":\"Local Tiny TikTok\"")
+        assert eval_local_reply.body.contains("\"status\":\"overflow\"")
+
+        // 6. Adversarial requests: missing/conflicting sources, traversal/bad IDs, unknown/duplicate fields, missing doc.
+        for bad_body in [
+            "{}",
+            "{\"content\":\"hi\",\"copy_doc_path\":\"docs/tiktok-caption.md\"}",
+            "{\"deliverable_id\":\"deliv-1\"}",
+            "{\"project_dir\":${quoted(folder)},\"copy_doc_path\":\"docs/../../etc/passwd.md\"}",
+            "{\"content\":\"hi\",\"platform_id\":\"../escape\"}",
+            "{\"content\":\"hi\",\"platform_id\":\"bad space\"}",
+            "{\"content\":\"hi\",\"platform_id\":\"\"}",
+            "{\"content\":\"hi\",\"extra_field\":1}",
+            "{\"content\":\"hi\",\"content\":\"dup\"}",
+        ] {
+            let res = try answer_social_copy_in_desk(mut d, post_request("/v1/plugins/social-copy/evaluate", bad_body), facts, cache)
+            assert res is .Err(e) && e.to_reply().status == 400u16
+        }
+        for bad_tpl in ["../escape", "bad space", ".leading", ""] {
+            let body = "{\"project_dir\":${quoted(folder)},\"deliverable_id\":\"deliv-1\",\"template_id\":${quoted(bad_tpl)}}"
+            let res = try answer_social_copy_in_desk(mut d, post_request("/v1/plugins/social-copy/instantiate", body), facts, cache)
+            assert res is .Err(e) && e.to_reply().status == 400u16
+        }
+        let missing_doc = try answer_social_copy_in_desk(
+            mut d,
+            post_request("/v1/plugins/social-copy/evaluate", "{\"project_dir\":${quoted(folder)},\"copy_doc_path\":\"docs/missing.md\"}"),
+            facts,
+            cache,
+        )
+        assert missing_doc is .Err(e) && e.to_reply().status == 404u16
+    }
+}
+
+test "MCP instantiate_copy_template evaluate_copy_guide and list_plugins social_copy work end to end" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi,
+        render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles,
+        frames.FramesFfi, mix.MixFfi, std.Unsafe
+    } {
+        let td = std.test.TempDir.with_prefix("zondad_social_copy_mcp_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let cfg = std.path.join(td.path(), "cfg")
+        std.sys.Fs.make_dir_all(cfg)?
+        let folder = sc_test_project(td.path(), "proj")?
+
+        let lock = std.sync.Shared.new_mutex<u8>(0u8)
+        defer { std.sync.Shared.release_mutex<u8>(move lock) }
+        let facts = Facts { pid: 12, stopping: false, config_dir: cfg.clone() }
+        let d = Desk { project: folder.clone(), session: .None }
+
+        // 1. list_plugins kind=social_copy returns built-in guides and templates.
+        let (listed, _) = d.called_with("list_plugins", "{\"kind\":\"social_copy\"}", .Owner, facts, lock)?
+        assert listed.contains("\"kind\":\"social_copy\"")
+        assert listed.contains("\"copy_guides\":[")
+        assert listed.contains("\"copy_templates\":[")
+        assert listed.contains("\"platform_id\":\"tiktok\"")
+        assert listed.contains("\"id\":\"tiktok-hook-caption\"")
+
+        // 2. instantiate_copy_template creates Copy Doc and returns compact commit summary + change.
+        let (inst_out, change) = d.called_with(
+            "instantiate_copy_template",
+            "{\"project_dir\":${quoted(folder)},\"deliverable_id\":\"deliv-1\",\"template_id\":\"reels-caption\",\"language\":\"es\"}",
+            .Owner,
+            facts,
+            lock,
+        )?
+        assert change is .Some(ch) && ch.revision == 1u64
+        assert inst_out.contains("\"revision\":1")
+        assert inst_out.contains("\"op_count\":1")
+
+        // 3. evaluate_copy_guide supports inline, copy_doc_path, and deliverable_id + copy_doc_id.
+        let (ev_inline, _) = d.called_with(
+            "evaluate_copy_guide",
+            "{\"content\":\"Hola 🚀\",\"platform_id\":\"x-post\"}",
+            .Owner,
+            facts,
+            lock,
+        )?
+        assert ev_inline.contains("\"grapheme_count\":6")
+        assert ev_inline.contains("\"status\":\"ok\"")
+
+        let (ev_doc, _) = d.called_with(
+            "evaluate_copy_guide",
+            "{\"project_dir\":${quoted(folder)},\"deliverable_id\":\"deliv-1\",\"copy_doc_id\":\"reels-caption\",\"platform_id\":\"instagram-reels\"}",
+            .Owner,
+            facts,
+            lock,
+        )?
+        assert ev_doc.contains("\"copy_doc_path\":\"docs/reels-caption.md\"")
+        assert ev_doc.contains("\"has_cta\":true")
+        assert ev_doc.contains("\"diagnostics\":[]")
+
+        // 4. Argument validation refuses missing required fields and unexpected arguments.
+        assert rpc(call_text("instantiate_copy_template", "{\"project_dir\":\"/p\"}"), .Owner)
+            == refusal("missing required string argument `deliverable_id`")
+        assert rpc(call_text("instantiate_copy_template", "{\"project_dir\":\"/p\",\"deliverable_id\":\"d\"}"), .Owner)
+            == refusal("missing required string argument `template_id`")
+        assert rpc(call_text("evaluate_copy_guide", "{\"bad\":1}"), .Owner)
+            == refusal("unexpected argument `bad`")
+        assert rpc(call_text("evaluate_copy_guide", "{\"content\":\"hi\"}"), .Owner)
+            == "queued "
+    }
+}
+
+test "social copy HTTP endpoints enforce loopback Host, Origin, and bearer token Gate checks" {
+    for path in ["/v1/plugins/social-copy/instantiate", "/v1/plugins/social-copy/evaluate"] {
+        let line = "POST ${path} HTTP/1.1"
+        assert verdict(line, "Host: 127.0.0.1:4321\r\nAuthorization: Bearer ${TOKEN}\r\n") == "owner"
+        assert verdict(line, "Host: 127.0.0.1:4321\r\n") == "401 missing Authorization header"
+        assert verdict(line, "Host: 127.0.0.1:4321\r\nAuthorization: Bearer ${OTHER}\r\n") == "401 invalid bearer token"
+        assert verdict(line, "Host: 127.0.0.1:4321\r\nAuthorization: Bearer ${TOKEN}\r\nOrigin: https://evil.example\r\n")
+            == "403 unexpected Origin header rejected"
+        assert verdict(line, "Host: evil.example:4321\r\nAuthorization: Bearer ${TOKEN}\r\n")
+            == "403 forbidden Host header"
+    }
+}

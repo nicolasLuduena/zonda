@@ -62,7 +62,8 @@ struct PreviewPlace {
     over: Option<OverCanvas>
     /// The tab of the left pane, while that is open.
     left: Option<zonda.layout.LeftTab>
-    right: zonda.layout.ChatPaneTab
+    /// The tab of the right pane, while that is open.
+    right: Option<zonda.layout.ChatPaneTab>
     picked: Option<str>
 }
 
@@ -172,7 +173,7 @@ priv fn Shell.look(s: Shell) -> PreviewLook {
 
 priv fn Shell.place(s: Shell) -> PreviewPlace {
     let l = s.desk.layout
-    PreviewPlace { overlay: s.desk.overlay, over: s.desk.over_canvas, left: if l.is_left_open() { .Some(l.selection.left_tab) } else { .None }, right: l.selection.active_chat_tab, picked: s.picked() }
+    PreviewPlace { overlay: s.desk.overlay, over: s.desk.over_canvas, left: if l.is_left_open() { .Some(l.selection.left_tab) } else { .None }, right: if l.is_right_open() { .Some(l.selection.active_chat_tab) } else { .None }, picked: s.picked() }
 }
 
 priv fn Shell.pointed_for(s: Shell) -> PointedFor { PointedFor { place: s.place(), look: s.look(), loaded: s.desk.loaded, at: s.panels.player.position() } }
@@ -465,7 +466,7 @@ fn Shell.pump_logo(mut s: Shell, jobs: std.sync.Channel<zonda_ui.panels.brand.Lo
 priv fn Shell.offers_choices(s: Shell) -> bool {
     if s.desk.headless || s.desk.mirror is .None { return false }
     let l = s.desk.layout
-    l.selection.active_chat_tab == .Inspector || l.is_left_open() && l.selection.left_tab == .Brand || s.desk.overlay == .Some(.TimeTravel) || s.desk.overlay == .Some(.Palette)
+    l.is_right_open() && l.selection.active_chat_tab == .Inspector || l.is_left_open() && l.selection.left_tab == .Brand || s.desk.overlay == .Some(.TimeTravel) || s.desk.overlay == .Some(.Palette)
 }
 
 priv fn Shell.trade_previews(mut s: Shell, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
@@ -482,12 +483,33 @@ priv fn Shell.trade_previews(mut s: Shell, jobs: std.sync.Channel<PreviewJob>, a
         }
         let got: Option<PreviewAnswer> = .None
         if s.desk.headless && s.previews.waiting {
-            if answers.recv_timeout(HEADLESS_ACTION_NS) is .Ok(one) { got = .Some(move one) }
+            if s.headless_wait_error is .Some(_) { return changed }
+            if answers.try_recv() is .Ok(one) {
+                got = .Some(move one)
+            } else {
+                let received = answers.recv_timeout(s.headless_action_ns)
+                if received is .Err(err) {
+                    s.note_headless_preview_failure(s.headless_action_ns, err is .Closed)
+                    return changed
+                }
+                if move received is .Ok(one) { got = .Some(move one) }
+            }
         } else if answers.try_recv() is .Ok(one) { got = .Some(move one) }
         let .Some(answer) = move got else { return changed }
         changed = s.take_preview(move answer, mut sh) || changed
     }
     changed
+}
+
+priv fn Shell.note_headless_preview_failure(mut s: Shell, limit_ns: u64, closed: bool) {
+    let pending = if s.previews.wished is .Some(w) {
+        let panel = panel_id_name(w.from)
+        if w.label != "" { "#${s.previews.number} $panel:${w.label} (/v1/projects/preview)" }
+        else { "#${s.previews.number} $panel:preview (/v1/projects/preview)" }
+    } else {
+        "#${s.previews.number} preview (/v1/projects/preview)"
+    }
+    s.record_headless_wait_error(limit_ns, closed, pending)
 }
 
 /// Takes in one answer, and tells the panel that asked when it is a refusal. False: it came too late.

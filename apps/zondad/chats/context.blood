@@ -1,9 +1,10 @@
 /// What an agent is told about the project at the start of a session, ported from
-/// `crates/zondad/src/context.rs`. Of the brand only its voice is told: the rest is in the project.
+/// `crates/zondad/src/context.rs`. Includes the active Brand Kit (and its live tokens + voice notes)
+/// or standalone brand voice, plus active skills localized to the project's BCP-47 locale.
 namespace zondad
 
-/// The project's title and language, what the person has selected, how the brand speaks, and the skills
-/// that are on, each in the project's language if it has it. The selection is a part of its own.
+/// The project's title and language, active Brand Kit and voice notes, what the person has
+/// selected, and the skills that are on, each in the project's language if it has it.
 fn session_context(
     folder: str,
     project: zonda.doc.Project,
@@ -30,8 +31,16 @@ fn session_context(
             body: one.skill.body.clone(),
         })
     }
+    let brand_kit = resolve_active_brand_kit_input(project, config_dir, folder)
+    let brand_voice: Option<str> = if brand_kit.is_some() { .None } else { zonda.acp.project_brand_voice(project) }
     let context = zonda.acp.RenderedSessionContext.assemble(
-        zonda.acp.SessionContextInput { project_title: project.title.clone(), locale, skills, brand_voice: zonda.acp.project_brand_voice(project) },
+        zonda.acp.SessionContextInput {
+            project_title: project.title.clone(),
+            locale,
+            skills,
+            brand_kit,
+            brand_voice,
+        },
         zonda.acp.SessionContextLimits.default(),
     )?
     let selection: Option<zonda.acp.RenderedWorkspaceSelection> = .None
@@ -39,7 +48,113 @@ fn session_context(
     let meta = std.bytes.Bytes.new()
     zonda.acp.push_rendered_context_json(mut meta, context, context.fingerprint)
     zonda.acp.ClientSessionContext {
-        fingerprint: context.fingerprint.clone(), rendered_markdown: context.rendered_markdown.clone(), meta_json: meta.into_str_lossy(),
+        fingerprint: context.fingerprint.clone(),
+        rendered_markdown: context.rendered_markdown.clone(),
+        meta_json: meta.into_str_lossy(),
         workspace: selection,
     }
+}
+
+/// Resolves the active Brand Kit from `project.ext["zonda.brand_kit"]` merged with live Core
+/// Variables (so user edits to colors/fonts/logo/voice are reflected) and reloaded manifest values.
+pub fn resolve_active_brand_kit_input(
+    project: zonda.doc.Project,
+    config_dir: Option<str>,
+    folder: str,
+) -> Option<zonda.acp.InjectedBrandKitInput> needs { std.sys.Fs } {
+    let .Ok(.Some(applied)) = (try zonda.plugins.read_applied_brand_kit(project)) else { return .None }
+    let reloaded: Option<zonda.plugins.ResolvedBrandKit> = match (try zonda.plugins.PluginRegistry.discover(config_dir, .Some(folder.clone()))) {
+        .Ok(reg) => reg.brand_kit(applied.brand_kit_id),
+        .Err(_) => .None,
+    }
+
+    let name = if reloaded is .Some(r) { r.brand_kit.name.clone() } else { applied.name.clone() }
+    let version = if reloaded is .Some(r) { r.brand_kit.version.clone() } else { applied.version.clone() }
+    let plugin_id = if reloaded is .Some(r) { r.plugin_id.clone() } else { applied.plugin_id.clone() }
+
+    let tokens_map: Map<str, zonda.acp.BrandTokenEntry> = Map.new()
+
+    // Palette color tokens (`color.<key>`)
+    let palette_src = if reloaded is .Some(r) { r.brand_kit.palette } else { applied.palette }
+    for key in zonda.doc.sorted_keys(palette_src) {
+        let .Some(manifest_color) = palette_src.get_cloned(key) else { continue }
+        let var_id = "color.$key"
+        let effective = manifest_color
+        if project.variables.get_view(var_id) is .Some(v) && v.value is .Color(live) {
+            if applied.palette.get_cloned(key) is .Some(orig) && orig != live { effective = live }
+        }
+        tokens_map.insert(var_id.clone(), zonda.acp.BrandTokenEntry {
+            variable_id: var_id,
+            kind: "color",
+            value: zonda.acp.format_color_hex(effective),
+        })
+    }
+
+    // Typography font-family tokens (`font.<key>`)
+    let typo_src = if reloaded is .Some(r) { r.brand_kit.typography } else { applied.typography }
+    for key in zonda.doc.sorted_keys(typo_src) {
+        let .Some(manifest_font) = typo_src.get_cloned(key) else { continue }
+        let var_id = "font.$key"
+        let effective = manifest_font
+        if project.variables.get_view(var_id) is .Some(v) && v.value is .Font(live) {
+            if applied.typography.get_cloned(key) is .Some(orig) && orig != live { effective = live.clone() }
+        }
+        tokens_map.insert(var_id.clone(), zonda.acp.BrandTokenEntry {
+            variable_id: var_id,
+            kind: "font",
+            value: effective,
+        })
+    }
+
+    // Font-size scalar tokens (`font_size.<key>`)
+    let sizes_src = if reloaded is .Some(r) { r.brand_kit.font_sizes } else { applied.font_sizes }
+    for key in zonda.doc.sorted_keys(sizes_src) {
+        let .Some(manifest_size) = sizes_src.get_cloned(key) else { continue }
+        let var_id = "font_size.$key"
+        let effective = manifest_size
+        if project.variables.get_view(var_id) is .Some(v) && v.value is .Scalar(live) {
+            if applied.font_sizes.get_cloned(key) is .Some(orig) && std.f32.abs(orig - live) > 0.0001f32 { effective = live }
+        }
+        tokens_map.insert(var_id.clone(), zonda.acp.BrandTokenEntry {
+            variable_id: var_id,
+            kind: "font_size",
+            value: zonda.acp.format_font_size(effective),
+        })
+    }
+
+    // Logo asset reference (`asset.logo`)
+    let applied_logo = applied.logo_path.clone() ?? ""
+    let logo_path: Option<str> = if reloaded is .Some(r) { r.brand_kit.logo_path.clone() } else { applied.logo_path.clone() }
+    if project.variables.get_view(zonda.plugins.BRAND_KIT_LOGO_VARIABLE_ID) is .Some(v) && v.value is .String(live) && live != applied_logo {
+        logo_path = if zonda.doc.is_blank(live) { .None } else { .Some(live.clone()) }
+    }
+    if logo_path is .Some(logo) && !zonda.doc.is_blank(logo) {
+        tokens_map.insert(zonda.plugins.BRAND_KIT_LOGO_VARIABLE_ID.clone(), zonda.acp.BrandTokenEntry {
+            variable_id: zonda.plugins.BRAND_KIT_LOGO_VARIABLE_ID.clone(),
+            kind: "asset",
+            value: logo.clone(),
+        })
+    }
+
+    // Brand voice notes (`voice.notes`)
+    let applied_voice = applied.voice_notes.clone() ?? ""
+    let voice_notes: Option<str> = if reloaded is .Some(r) { r.brand_kit.voice_notes.clone() } else { applied.voice_notes.clone() }
+    if project.variables.get_view(zonda.plugins.BRAND_KIT_VOICE_NOTES_VARIABLE_ID) is .Some(v) && v.value is .String(live) && live != applied_voice {
+        voice_notes = if zonda.doc.is_blank(live) { .None } else { .Some(live.clone()) }
+    }
+
+    let tokens: Vec<zonda.acp.BrandTokenEntry> = []
+    for k in zonda.doc.sorted_keys(tokens_map) {
+        if tokens_map.lookup(k) is .Some(tok) { tokens.push(move tok) }
+    }
+
+    .Some(zonda.acp.InjectedBrandKitInput {
+        brand_kit_id: applied.brand_kit_id,
+        plugin_id,
+        name,
+        version,
+        logo_path,
+        voice_notes,
+        tokens,
+    })
 }

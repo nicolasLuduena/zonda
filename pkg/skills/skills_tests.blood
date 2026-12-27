@@ -49,8 +49,9 @@ priv fn test_kind_of_parse(text: str) -> str {
 }
 
 test "a pipe named like a skill is skipped and never makes discovery wait" {
+    if std.os.target() is .Windows { return }
     provide { std.sys.Host } {
-        let tmp = std.test.TempDir.new_in("/tmp", "zonda-skills-fifo")?
+        let tmp = std.test.TempDir.with_prefix("zonda-skills-fifo")?
         defer std.test.TempDir.close_quiet(move tmp)
         let cfg = "${tmp.path()}/cfg"
         test_put("$cfg/skills/good.md", "# Good\n\nBody.\n")?
@@ -66,20 +67,29 @@ test "a pipe named like a skill is skipped and never makes discovery wait" {
 
 test "read_bounded refuses what may have replaced the file it was asked for" {
     provide { std.sys.Host } {
-        let tmp = std.test.TempDir.new_in("/tmp", "zonda-skills-read")?
+        let tmp = std.test.TempDir.with_prefix("zonda-skills-read")?
         defer std.test.TempDir.close_quiet(move tmp)
         let dir: str = "${tmp.path()}"
         test_put("$dir/real.md", "12345")?
-        std.sys.Fs.symlink("real.md", "$dir/link.md")?
-        test_mkfifo("$dir/pipe.md")?
+        let sym_ok = match try std.sys.Fs.symlink("real.md", "$dir/link.md") {
+            .Ok(_) => true,
+            .Err(e) => if std.os.target() is .Windows { false } else { fail e },
+        }
+        if !(std.os.target() is .Windows) {
+            test_mkfifo("$dir/pipe.md")?
+        }
 
         assert read_bounded(std.path.OsPath.from_str("$dir/real.md"), 5)? == std.bytes.of_str("12345")
         let over = try read_bounded(std.path.OsPath.from_str("$dir/real.md"), 4)
         assert over is .Err(.FileTooLarge { actual: 5, max: 4 })
-        let link = try read_bounded(std.path.OsPath.from_str("$dir/link.md"), 5)
-        assert link is .Err(.Io { kind: "FilesystemLoop", .. })
-        let pipe = try read_bounded(std.path.OsPath.from_str("$dir/pipe.md"), 5)
-        assert pipe is .Err(.Io { kind: "InvalidInput", .. })
+        if sym_ok {
+            let link = try read_bounded(std.path.OsPath.from_str("$dir/link.md"), 5)
+            assert link is .Err(.Io { kind: "FilesystemLoop", .. })
+        }
+        if !(std.os.target() is .Windows) {
+            let pipe = try read_bounded(std.path.OsPath.from_str("$dir/pipe.md"), 5)
+            assert pipe is .Err(.Io { kind: "InvalidInput", .. })
+        }
         let folder = try read_bounded(std.path.OsPath.from_str(dir), 5)
         assert folder is .Err(.Io { .. })
     }
@@ -87,49 +97,62 @@ test "read_bounded refuses what may have replaced the file it was asked for" {
 
 test "a huge file is refused by its size, before it is read" {
     provide { std.sys.Host } {
-        let tmp = std.test.TempDir.new_in("/tmp", "zonda-skills-huge")?
+        let tmp = std.test.TempDir.with_prefix("zonda-skills-huge")?
         defer std.test.TempDir.close_quiet(move tmp)
         let cfg = "${tmp.path()}/cfg"
         std.sys.Fs.make_dir_all("$cfg/skills")?
-        // 1 TiB that takes no room on the disk.
+        // 1 TiB sparse on POSIX; 1 MiB on Windows (non-sparse NTFS SetEndOfFile allocates).
+        let target_size: u64 = if std.os.target() is .Windows { 1_048_576u64 } else { 1_099_511_627_776u64 }
         for path in ["$cfg/skills/huge.md", "$cfg/skills-state.json"] {
-            let cmd = std.sys.command("/usr/bin/truncate")
-            std.sys.arg(mut cmd, "--size=1T")
-            std.sys.arg(mut cmd, path)
-            let ran = std.sys.Process.run_status(cmd)?
-            assert ran.status is std.sys.Exit.Code { code: 0 }
+            let fd = std.sys.Fs.open(path, .Truncate)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.truncate(fd, target_size)?
         }
         let found = SkillRegistry.discover(.Some(cfg.clone()), .None)?
         assert test_codes(found) == [SkillWarningCode.SkillTooLarge, SkillWarningCode.SkillTooLarge]
-        assert found.warnings()[0].message == "skill markdown exceeds size limit (1099511627776 bytes > 131072 bytes)"
-        assert found.warnings()[1].message == "plugin manifest exceeds maximum size (1099511627776 bytes > 262144 bytes)"
+        assert found.warnings()[0].message == "skill markdown exceeds size limit ($target_size bytes > 131072 bytes)"
+        assert found.warnings()[1].message == "plugin manifest exceeds maximum size ($target_size bytes > 262144 bytes)"
     }
 }
 
 test "a link inside the skills folder is followed and one that leaves it is not" {
     provide { std.sys.Host } {
-        let tmp = std.test.TempDir.new_in("/tmp", "zonda-skills-links")?
+        let tmp = std.test.TempDir.with_prefix("zonda-skills-links")?
         defer std.test.TempDir.close_quiet(move tmp)
         let root = zonda.doc.canonicalize_existing("${tmp.path()}")?
         let skills = "$root/cfg/skills"
         test_put("$skills/notes.txt", "Body.\n")?
         // A name that only starts like the skills folder.
         test_put("$root/cfg/skills-old/x.md", "Body.\n")?
-        std.sys.Fs.symlink("notes.txt", "$skills/inside.md")?
-        std.sys.Fs.symlink("../skills-old/x.md", "$skills/outside.md")?
-        std.sys.Fs.symlink("nowhere.md", "$skills/dangling.md")?
+        let sym_ok = match try std.sys.Fs.symlink("notes.txt", "$skills/inside.md") {
+            .Ok(_) => true,
+            .Err(e) => if std.os.target() is .Windows { false } else { fail e },
+        }
+        if !sym_ok { return () }
+        let sym_out_ok = match try std.sys.Fs.symlink("../skills-old/x.md", "$skills/outside.md") {
+            .Ok(_) => true,
+            .Err(e) => if std.os.target() is .Windows { false } else { fail e },
+        }
+        let sym_dang_ok = match try std.sys.Fs.symlink("nowhere.md", "$skills/dangling.md") {
+            .Ok(_) => true,
+            .Err(e) => if std.os.target() is .Windows { false } else { fail e },
+        }
+        if !sym_out_ok || !sym_dang_ok { return () }
         let found = SkillRegistry.discover(.Some("$root/cfg"), .None)?
         let inside = found.skill("inside")
-        assert inside is .Some(s) && s.path == .Some("$skills/notes.txt") && s.source == SkillSource.Global
+        let want_notes = std.path.join(std.path.join(std.path.join(root, "cfg"), "skills"), "notes.txt")
+        let want_dangling = std.path.join(std.path.join(std.path.join(root, "cfg"), "skills"), "dangling.md")
+        let want_outside = std.path.join(std.path.join(std.path.join(root, "cfg"), "skills"), "outside.md")
+        assert inside is .Some(s) && s.path == .Some(want_notes) && s.source == SkillSource.Global
         assert found.skill("outside") is .None
-        assert [w.path.clone() for w in found.warnings()] == ["$skills/dangling.md", "$skills/outside.md"]
+        assert [w.path.clone() for w in found.warnings()] == [want_dangling, want_outside]
         assert test_codes(found) == [SkillWarningCode.PathTraversal, SkillWarningCode.PathTraversal]
     }
 }
 
 test "saving the state replaces the whole file, leaves nothing else and reads back" {
     provide { std.sys.Host } {
-        let tmp = std.test.TempDir.new_in("/tmp", "zonda-skills-save")?
+        let tmp = std.test.TempDir.with_prefix("zonda-skills-save")?
         defer std.test.TempDir.close_quiet(move tmp)
         let cfg = "${tmp.path()}/new/config"
         assert GlobalSkillsState.load(cfg)? == GlobalSkillsState.empty()
@@ -151,7 +174,7 @@ test "saving the state replaces the whole file, leaves nothing else and reads ba
 
 test "a state that isn't valid is never written" {
     provide { std.sys.Host } {
-        let tmp = std.test.TempDir.new_in("/tmp", "zonda-skills-invalid")?
+        let tmp = std.test.TempDir.with_prefix("zonda-skills-invalid")?
         defer std.test.TempDir.close_quiet(move tmp)
         let cfg = "${tmp.path()}/cfg"
         let newer = GlobalSkillsState { schema_version: 2, disabled: SkillIds.new() }
