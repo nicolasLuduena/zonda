@@ -1,0 +1,54 @@
+/// An agent finds out what a camera can do, gives a film and a clip one, and takes it back.
+namespace zondad
+
+test "an agent lists the camera moves, films with them, takes it back, and gets a reason for a camera that can't be" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi, std.Unsafe
+    } {
+        let td = std.test.TempDir.with_prefix("zondad_camera_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = timed_project(td.path(), "camera")?
+        let d = desk_for(folder)?
+
+        let how = described("{\"filter\":\"set_camera\"}")?
+        for one in zonda.doc.CAMERA_MOVES { assert how.contains("\"${one.as_str()}\"") }
+        for one in ["linear", "hold", "ease_in", "ease_out", "ease_in_out", "cubic_bezier", "drift", "seed"] { assert how.contains("\"$one\"") }
+        assert described("{\"filter\":\"timeline\",\"summary\":true}")?.contains("\"set_camera\"")
+        // What the schema gives as examples can be sent as it is.
+        let .Some(.List { items: found }) = parse_json(how)?.get_view("oneOf") else { assert false; return }
+        assert found.len() == 1
+        let .Some(.List { items: examples }) = found.get(0).get_view("examples") else { assert false; return }
+        assert examples.len() > 0
+        for i in 0..examples.len() { let _ = zonda.proto.Command.from_json_str(examples.get(i).encode())? }
+
+        let ask = "{\"transaction\":{\"label\":\"Film\",\"commands\":[{\"type\":\"set_camera\",\"composition_id\":\"c\"WHOSE,\"camera\":CAMERA}]}}"
+        let of_film = ask.replace("WHOSE", "")
+        let of_clip = ask.replace("WHOSE", ",\"clip_id\":\"clip-a\"")
+        for (request, camera) in [
+            (of_film.clone(), "{\"preset\":{\"move\":\"zoom_in\"},\"drift\":{\"seed\":7}}")
+            (of_clip.clone(), "{\"keyframes\":{\"x\":[{\"at\":0,\"value\":-10,\"interpolation\":\"ease_in_out\"},{\"at\":705600000,\"value\":10,\"interpolation\":\"linear\"}]}}")
+        ] {
+            let (made, _) = d.called("dispatch_transaction", request.replace("CAMERA", camera))?
+            assert !made.starts_with("refused")
+        }
+        let both = zonda.doc.read_camera_ext(zonda.doc.load_project_dir(folder)?)?
+        let .Some(ext) = both else { assert false; return }
+        assert ext.of("c", .None) == .Some(zonda.doc.CameraMotion { preset: .Some(zonda.doc.CameraPreset { kind: .ZoomIn }), drift: .Some(zonda.doc.CameraDrift { seed: 7 }) })
+        assert ext.of("c", .Some("clip-a")) is .Some(own) && own.keyframes.x.len() == 2
+
+        for (bad, says) in [
+            ("{\"preset\":{\"move\":\"spin\"}}", "spin"), ("{\"preset\":{\"move\":\"zoom_in\",\"strength\":7}}", "strength"), ("{\"drift\":{\"seed\":-1}}", "negative integer")
+            ("{\"drift\":{\"amount\":1}}", "amount"), ("{\"drift\":{\"wobble\":1}}", "wobble"), ("{}", "camera")
+        ] {
+            let (answer, _) = d.called("dispatch_transaction", of_film.replace("CAMERA", bad))?
+            assert answer.starts_with("refused") && answer.contains(says)
+        }
+        assert zonda.doc.read_camera_ext(zonda.doc.load_project_dir(folder)?)? == both
+
+        for _ in 0u64..2 { let _ = d.called("undo", "{}")? }
+        assert !zonda.doc.load_project_dir(folder)?.ext.contains(zonda.doc.CAMERA_EXT_NAMESPACE)
+        for _ in 0u64..2 { let _ = d.called("redo", "{}")? }
+        assert zonda.doc.read_camera_ext(zonda.doc.load_project_dir(folder)?)? == both
+    }
+}
