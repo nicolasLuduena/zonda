@@ -10,12 +10,12 @@ pub enum Picker { Blend, MatteSource }
 @derive(Eq, Show)
 struct Looks { on: Picked, open: bool, active: bool }
 
-/// A color table on its way into the project `dir`, for `on`. `sent`: the daemon has been asked to copy it.
+/// A color table for `on` in the project `dir`. The daemon's answer to `tag` is about it.
 @derive(Eq, Show)
-struct LutImport { dir: str, on: Picked, sent: bool = false }
+struct LutImport { dir: str, on: Picked, tag: str = "" }
 
 priv const TAG_PICK_LUT: str = "inspector-pick-lut"
-priv const TAG_IMPORT_LUT: str = "inspector-import-lut"
+priv const TAG_IMPORT_LUT: str = "inspector-import-lut-"
 
 pub const BLEND_MODES: [(zonda.doc.BlendMode, str); 9] = [
     (.Normal, "edit-blend-normal"), (.Multiply, "edit-blend-multiply"), (.Screen, "edit-blend-screen")
@@ -58,7 +58,9 @@ pub fn joined(project: zonda.doc.Project, on: Picked) -> Option<Joined> {
             for page in pages {
                 if page.id != at.page_id { continue }
                 let can = page.matte_candidates(at.layer_id)
-                for l in page.layers { if can.contains(l.id) { sources.push((l.id.clone(), named(l.name, l.id))) } }
+                // They are in the order of the layers.
+                let k: u64 = 0
+                for l in page.layers { if k < can.len() && can[k] == l.id { sources.push((l.id.clone(), named(l.name, l.id))); k += 1 } }
             }
             .Some(Joined { blend: layer.blend_mode, matte: layer.track_matte.clone(), sources })
         }
@@ -71,7 +73,8 @@ pub fn joined(project: zonda.doc.Project, on: Picked) -> Option<Joined> {
                     if clip.id != clip_id { continue }
                     let can = timeline.matte_candidates(track_id)
                     let sources: Vec<(str, str)> = []
-                    for t in timeline.tracks { if can.contains(t.id) { sources.push((t.id.clone(), named(t.name, t.id))) } }
+                    let k: u64 = 0
+                    for t in timeline.tracks { if k < can.len() && can[k] == t.id { sources.push((t.id.clone(), named(t.name, t.id))); k += 1 } }
                     return .Some(Joined { blend: clip.blend_mode, matte: clip.track_matte.clone(), sources })
                 }
             }
@@ -171,7 +174,7 @@ priv fn change_joined(change: Change, on: Picked, project: zonda.doc.Project, de
         .Lut(.Some(path)) => {
             let now = lut_of(filters_on(project, on))
             if now == .Some(path.clone()) { return .None }
-            if now is .None { return apply_filter(zonda.presets.SHADER_FILTER_CUBE_LUT_ID, on, .Some(path.clone()), project) }
+            if now is .None { return apply_filter(zonda.presets.SHADER_FILTER_CUBE_LUT_ID, on, .Some(path.clone()), project, desk.say("edit-tx-lut")) }
             // Another table in the same filter keeps its place and its numbers.
             let .Some(all) = every_filter(project, on) else { return .None }
             for i in 0..all.len() { if all[i].enabled && all[i].lut is .Some(_) { all[i].lut = .Some(path.clone()); break } }
@@ -189,14 +192,14 @@ priv fn update_joined(on: Picked, blend_mode: Option<zonda.doc.BlendMode>, move 
 }
 
 /// Puts a built-in filter on it, with the numbers that it comes with.
-priv fn apply_filter(id: str, on: Picked, lut: Option<str>, project: zonda.doc.Project) -> Option<zonda.proto.Transaction> {
+priv fn apply_filter(id: str, on: Picked, lut: Option<str>, project: zonda.doc.Project, label: str) -> Option<zonda.proto.Transaction> {
     let target: zonda.presets.ShaderFilterTarget = match on {
         .Layer(at) => .PageLayer { composition_id: at.composition_id.clone(), page_id: at.page_id.clone(), layer_id: at.layer_id.clone() }
         .Clip { composition_id, track_id, clip_id } => .TrackClip { composition_id: composition_id.clone(), track_id: track_id.clone(), clip_id: clip_id.clone() }
     }
     let .Ok(registry) = (try zonda.presets.PluginRegistry.builtin()) else { return .None }
     let made = try registry.build_apply_shader_filter_transaction(id, project, zonda.presets.ApplyShaderFilterOptions { target, lut: lut.clone() })
-    match move made { .Ok(tx) => .Some(move tx), .Err(_) => .None }
+    match move made { .Ok(tx) => { tx.label = label.clone(); .Some(move tx) }, .Err(_) => .None }
 }
 
 /// All filters on it, also those that are off. None when the project has none anywhere.
@@ -235,51 +238,58 @@ priv fn put_filters(mut all: Map<str, Map<str, Map<str, Vec<zonda.doc.ShaderFilt
 
 // ---- A color table from the disk
 
-/// Whether the daemon is copying one.
-priv fn State.is_adding_lut(s: State) -> bool { s.lut is .Some(l) && l.sent }
+/// Whether one is on its way into the open project: another has to wait.
+priv fn State.is_adding_lut(s: State, desk: zonda_ui.Desk) -> bool { s.lut_sent.any(|l| desk.is_open(l.dir)) }
+
+/// Whether one can be chosen now: not while the dialog is open, for what is chosen there is for what was picked then.
+priv fn State.can_choose_lut(s: State, desk: zonda_ui.Desk) -> bool { s.lut_pick is .None && !s.is_adding_lut(desk) }
 
 priv fn choose_lut(mut s: State, on: Picked, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     let .Some(dir) = desk.project_dir() else { return }
-    if s.is_adding_lut() { return }
-    s.lut = .Some(LutImport { dir, on: on.clone() })
+    if !s.can_choose_lut(desk) { return }
+    s.lut_pick = .Some(LutImport { dir, on: on.clone() })
     out.ask(.PickFiles { tag: TAG_PICK_LUT, title: desk.say("edit-lut-pick-title"), extensions: ["cube", "CUBE"], many: false })
 }
 
 /// The daemon looks at the file and copies it. Nothing here touches the project's folder.
 priv fn lut_picked(mut s: State, paths: [str], desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
-    let .Some(want) = s.lut.clone() else { return }
-    if want.sent { return }
-    s.lut = .None
+    let .Some(want) = std.mem.take(mut s.lut_pick) else { return }
     if paths.is_empty() || !desk.is_open(want.dir) { return }
-    s.lut = .Some(LutImport { dir: want.dir.clone(), on: want.on.clone(), sent: true })
+    s.lut_count += 1
+    let tag = "$TAG_IMPORT_LUT${s.lut_count}"
     out.ask(.Say(""))
-    out.call_project_edit(desk, TAG_IMPORT_LUT, "/v1/projects/luts/import", .Some("{\"project_dir\":${zonda_ui.json_text(want.dir)},\"source_path\":${zonda_ui.json_text(paths[0])}}"))
+    out.call_project_edit(desk, tag, "/v1/projects/luts/import", .Some("{\"project_dir\":${zonda_ui.json_text(want.dir)},\"source_path\":${zonda_ui.json_text(paths[0])}}"))
+    s.lut_sent.push(LutImport { tag, ..want })
 }
 
 @derive(std.Json)
-priv struct LutImported { lut: str }
+@std.Json(deny_unknown_fields)
+priv struct LutImported { project_dir: str, lut: str }
 
-priv fn lut_answered(mut s: State, result: Result<str, str>, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
-    let .Some(want) = s.lut.clone() else { return }
-    s.lut = .None
+priv fn lut_answered(mut s: State, tag: str, result: Result<str, str>, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let .Some(i) = s.lut_sent.find_index(|l| l.tag == tag) else { return }
+    let .Some(want) = s.lut_sent.try_remove(i) else { return }
     // Another project is open by now: the file is in the one that asked for it, and does nothing there.
     if !desk.is_open(want.dir) { return }
     match result {
         .Ok(body) => {
-            let .Ok(came) = (try std.json.decode<LutImported>(body)) else { out.ask(.Say(desk.say("edit-lut-why-other"))); return }
-            keep(mut s, want.on, .Lut(.Some(came.lut)), desk, mut out)
+            let came = try std.json.decode<LutImported>(body)
+            if move came is .Ok(one) && desk.is_open(one.project_dir) { keep(mut s, want.on, .Lut(.Some(one.lut)), desk, mut out) } else { out.ask(.Say(desk.say("edit-lut-why-other"))) }
         }
         .Err(raw) => out.ask(.Say(desk.say(lut_why_key(raw))))
     }
 }
 
-/// The words for what the daemon says about a file that it did not take.
+/// The words for what the daemon says about a file that it did not take. Its own words come first in that, and the
+/// path of the file after them.
 pub fn lut_why_key(raw: str) -> str {
-    let low = std.text.ascii_lower_str(raw)
+    let from = try raw.find("color table ")
+    let .Ok(at) = from else { return "edit-lut-why-other" }
     for (words, key) in [
-        ("too large", "edit-lut-why-large"), ("symbolic link", "edit-lut-why-link"), ("color table not found", "edit-lut-why-gone")
-        ("not a .cube file", "edit-lut-why-kind"), ("not a regular file", "edit-lut-why-kind"), ("color table is not valid", "edit-lut-why-invalid")
-    ] { if low.contains(words) { return key.clone() } }
+        ("color table is too large", "edit-lut-why-large"), ("color table is a symbolic link", "edit-lut-why-link")
+        ("color table not found", "edit-lut-why-gone"), ("color table is not a .cube file", "edit-lut-why-kind")
+        ("color table is not a regular file", "edit-lut-why-kind"), ("color table is not valid", "edit-lut-why-invalid")
+    ] { if raw[at..].starts_with(words) { return key.clone() } }
     "edit-lut-why-other"
 }
 
@@ -349,6 +359,15 @@ priv fn State.looks_open(s: State, on: Picked, active: bool) -> bool {
     if s.looks is .Some(l) && l.on == on && (l.open || l.active == active) { l.open } else { active }
 }
 
+/// When something else is picked its lists are closed, and what the hand did to the fold is forgotten.
+fn State.mind_pick(mut s: State, desk: zonda_ui.Desk) {
+    let now = text_owner(desk)
+    if now == s.folds_for { return }
+    s.folds_for = now
+    s.picker = .None
+    s.looks = .None
+}
+
 /// Whether anything in there is on.
 priv fn has_looks(project: zonda.doc.Project, on: Picked) -> bool {
     lut_of(filters_on(project, on)) is .Some(_) || (joined(project, on) is .Some(j) && j.matte is .Some(_))
@@ -367,7 +386,6 @@ priv fn looks_fold(mut v: ui.View<Msg>, s: State, now: Joined, proj: zonda.doc.P
 priv fn lut_group(mut v: ui.View<Msg>, s: State, filters: [zonda.doc.ShaderFilterBinding], on: Picked, editable: bool, room: f32, desk: zonda_ui.Desk) {
     let t = desk.theme
     let path = lut_of(filters)
-    let busy = s.is_adding_lut()
     v.col("edit-lut-group", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_SM }) { mut v =>
         probe.name(mut v, "edit-lut-group")
         kit.section_heading(mut v, "edit-lut-heading", desk.say("edit-lut-heading"), "", t) { mut v =>
@@ -381,7 +399,7 @@ priv fn lut_group(mut v: ui.View<Msg>, s: State, filters: [zonda.doc.ShaderFilte
                 wide_readout(mut v, "edit-lut-file", zonda_ui.folder_name(p), kit.font_ui(), t.text_primary, room - 2.0 * zonda_ui.WORDS_IN, desk)
             }
         }
-        kit.button(mut v, "edit-lut-choose", desk.say(if busy { "edit-lut-adding" } else { "edit-lut-choose" }), kit.ButtonSpec { size: .Sm, disabled: !editable || busy }, t, .ChooseLut(on.clone()))
+        kit.button(mut v, "edit-lut-choose", desk.say(if s.is_adding_lut(desk) { "edit-lut-adding" } else { "edit-lut-choose" }), kit.ButtonSpec { size: .Sm, disabled: !editable || !s.can_choose_lut(desk) }, t, .ChooseLut(on.clone()))
         knob_row(mut v, s, .LutStrength, "edit-lut-strength", desk.say("edit-strength"), filters, on, editable, room, desk)
     }
 }

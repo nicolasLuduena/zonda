@@ -127,14 +127,16 @@ test "a clip has the same choices, and sound and captions have none of them" {
     assert has(mut s, "inspector-clip-opacity-row")
     for key in ["edit-blend", "edit-effects", "edit-looks"] { assert !has(mut s, key) }
     let on = clip_at("track-vid", "clip-intro")
-    for change in [Change.Blend(.Add), .Matte(.Some(matte)), .Lut(.Some("assets/luts/a.cube"))] { assert make(change, on, s.app.desk) is .None }
+    for change in [Change.Blend(.Add), .Matte(.Some(matte)), .Lut(.Some("assets/luts/a.cube")), .Effect { id: "agx-tone-map", on: true }] { assert make(change, on, s.app.desk) is .None }
+    let heard = clip_at("aud-track-1", "aclip-1")
+    for change in [Change.Blend(.Add), .Effect { id: "vignette", on: true }, .Lut(.Some("assets/luts/a.cube"))] { assert make(change, heard, sound.app.desk) is .None }
 }
 
 test "the film look brings its four sliders, and each changes one number of it" {
     let s = on_layer(DOT)?
     assert !has(mut s, "edit-film-exposure-row")
     press(mut s, "edit-effect-agx-tone-map")?
-    let _ = done(mut s)?
+    assert done(mut s)?.label == "Add effect: AgX film"
     assert reads(mut s, "edit-film-exposure-value") == "0 EV" && reads(mut s, "edit-film-contrast-value") == "1.00×"
     assert reads(mut s, "edit-film-shoulder-value") == "0%" && reads(mut s, "edit-film-strength-value") == "100%"
     // They stand between the effects and the opacity.
@@ -205,9 +207,22 @@ test "an exposure beyond the slider's usual reach stays, also when another numbe
     assert format_ev(-0.001) == "0 EV" && format_ev(0.05) == "+0.05 EV" && format_ev(10.0) == "+10 EV" && format_times(1.05) == "1.05×"
 }
 
+/// Opens another project, or that one again, with the same things in it.
+priv fn move_to(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, dir: str) {
+    if std.mem.take(mut s.app.desk.mirror) is .Some(m) {
+        let next = m.clone()
+        next.project_dir = dir.clone()
+        s.app.desk.mirror = .Some(move next)
+    }
+    s.app.tell(.Some(.Inspector), .ProjectChanged)
+    redraw(mut s)
+}
+
 /// The answer of the daemon to the import that was sent last.
 priv fn imported(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, result: Result<str, str>) {
-    s.app.tell(.Some(.Inspector), .Answer { tag: "inspector-import-lut", result: result.clone() })
+    let sent = s.app.panels.inspector.lut_sent.clone()
+    let tag = if sent.is_empty() { "none" } else { sent[sent.len() - 1].tag.clone() }
+    s.app.tell(.Some(.Inspector), .Answer { tag, result: result.clone() })
     redraw(mut s)
 }
 
@@ -232,7 +247,7 @@ test "a color table goes through the daemon, and then onto the layer with a stre
     assert s.get("edit-lut-choose")?.disabled && reads(mut s, "edit-lut-choose") == "Adding LUT…"
     s.app.errands.clear()
     imported(mut s, .Ok("{\"project_dir\":\"$SHAPE_PROJECT_DIR\",\"lut\":\"assets/luts/Kodak.cube\"}"))
-    let _ = done(mut s)?
+    assert done(mut s)?.label == "Change LUT"
     assert lut_of(filters_on(project_of(s)?, layer_at(DOT))) == .Some("assets/luts/Kodak.cube")
     assert reads(mut s, "edit-lut-file") == "Kodak.cube" && reads(mut s, "edit-lut-strength-value") == "100%"
 
@@ -269,6 +284,11 @@ test "a file that the daemon refuses is explained, and nothing is edited" {
         ("zondad returned HTTP 404: color table not found: /a.cube", "edit-lut-why-gone")
         ("zondad returned HTTP 400: color table is not a .cube file: /a.txt", "edit-lut-why-kind")
         ("zondad returned HTTP 400: color table is not valid: LUT_3D_SIZE 66", "edit-lut-why-invalid")
+        ("zondad returned HTTP 400: color table is not a regular file: /a.cube", "edit-lut-why-kind")
+        // The name of the file says nothing about why.
+        ("zondad returned HTTP 404: color table not found: /looks/too large/color table is not valid.cube", "edit-lut-why-gone")
+        ("zondad returned HTTP 400: color table is a symbolic link: /not found/a.cube", "edit-lut-why-link")
+        ("zondad returned HTTP 500: disk is full: /looks/too large.cube", "edit-lut-why-other")
         ("the daemon is gone", "edit-lut-why-other")
     ] {
         let s = on_layer(DOT, "es")?
@@ -287,15 +307,81 @@ test "an answer for a project that was left does nothing in the next one" {
     press(mut s, "edit-looks")?
     choose_file(mut s, "/a.cube")?
     s.app.errands.clear()
-    if std.mem.take(mut s.app.desk.mirror) is .Some(m) {
-        let next = m.clone()
-        next.project_dir = "/projects/Another"
-        s.app.desk.mirror = .Some(move next)
-    }
-    s.app.tell(.Some(.Inspector), .ProjectChanged)
+    move_to(mut s, "/projects/Another")
     imported(mut s, .Ok("{\"project_dir\":\"$SHAPE_PROJECT_DIR\",\"lut\":\"assets/luts/a.cube\"}"))
     assert s.app.errands.is_empty()
-    assert s.app.panels.inspector.lut is .None
+    assert s.app.panels.inspector.lut_sent.is_empty()
+}
+
+test "while the system's dialog is open no other one is asked for, and the file is for what was picked then" {
+    let s = on_layer(DOT)?
+    press(mut s, "edit-looks")?
+    press(mut s, "edit-lut-choose")?
+    assert s.app.errands.len() == 1
+    s.app.errands.clear()
+    assert s.get("edit-lut-choose")?.disabled && reads(mut s, "edit-lut-choose") == "Choose .cube…"
+    s.app.desk.layout.selection.selected_layer_id = .Some("layer-card")
+    redraw(mut s)
+    press(mut s, "edit-looks")?
+    assert s.get("edit-lut-choose")?.disabled
+    s.app.on(zonda_ui.Msg.Panel(.Inspector(.ChooseLut(layer_at("layer-card")))), mut ui.Cmds.new<zonda_ui.Msg>())
+    redraw(mut s)
+    assert s.app.errands.is_empty()
+    s.app.tell(.Some(.Inspector), .Picked { tag: "inspector-pick-lut", paths: ["/a.cube"] })
+    redraw(mut s)
+    s.app.errands.clear()
+    imported(mut s, .Ok("{\"project_dir\":\"$SHAPE_PROJECT_DIR\",\"lut\":\"assets/luts/a.cube\"}"))
+    let _ = done(mut s)?
+    assert lut_of(filters_on(project_of(s)?, layer_at(DOT))) == .Some("assets/luts/a.cube")
+    assert filters_on(project_of(s)?, layer_at("layer-card")).is_empty()
+}
+
+test "after a dialog that chose nothing or did not open another can be opened" {
+    let s = on_layer(DOT)?
+    press(mut s, "edit-looks")?
+    for event in [zonda_ui.Event.Unpicked { tag: "inspector-pick-lut" }, .Answer { tag: "inspector-pick-lut", result: .Err("no portal") }] {
+        press(mut s, "edit-lut-choose")?
+        assert s.app.errands.len() == 1 && s.get("edit-lut-choose")?.disabled
+        s.app.errands.clear()
+        s.app.tell(.Some(.Inspector), event)
+        redraw(mut s)
+        assert !s.get("edit-lut-choose")?.disabled && s.app.errands.is_empty()
+    }
+}
+
+test "a copy for one project keeps nobody waiting in another, and each answer is for its own" {
+    let s = on_layer(DOT)?
+    press(mut s, "edit-looks")?
+    choose_file(mut s, "/a.cube")?
+    s.app.errands.clear()
+    assert s.get("edit-lut-choose")?.disabled
+    let first = s.app.panels.inspector.lut_sent[0].tag.clone()
+    move_to(mut s, "/projects/Another")
+    if !has(mut s, "edit-lut-choose") { press(mut s, "edit-looks")? }
+    assert !s.get("edit-lut-choose")?.disabled && reads(mut s, "edit-lut-choose") == "Choose .cube…"
+    choose_file(mut s, "/b.cube")?
+    s.app.errands.clear()
+    // The late answer for the first one changes nothing here, and the second one still waits.
+    s.app.tell(.Some(.Inspector), .Answer { tag: first, result: .Ok("{\"project_dir\":\"$SHAPE_PROJECT_DIR\",\"lut\":\"assets/luts/a.cube\"}") })
+    redraw(mut s)
+    assert s.app.errands.is_empty() && reads(mut s, "edit-lut-choose") == "Adding LUT…"
+    imported(mut s, .Ok("{\"project_dir\":\"/projects/Another\",\"lut\":\"assets/luts/b.cube\"}"))
+    let _ = done(mut s)?
+    assert lut_of(filters_on(project_of(s)?, layer_at(DOT))) == .Some("assets/luts/b.cube")
+}
+
+test "an answer that names another project, or says more than it should, is not taken" {
+    for body in [
+        "{\"project_dir\":\"/projects/Another\",\"lut\":\"assets/luts/a.cube\"}", "{\"lut\":\"assets/luts/a.cube\"}"
+        "{\"project_dir\":\"$SHAPE_PROJECT_DIR\",\"lut\":\"assets/luts/a.cube\",\"more\":1}"
+    ] {
+        let s = on_layer(DOT)?
+        press(mut s, "edit-looks")?
+        choose_file(mut s, "/a.cube")?
+        s.app.errands.clear()
+        imported(mut s, .Ok(body.clone()))
+        assert s.app.errands.is_empty() && !s.get("edit-lut-choose")?.disabled
+    }
 }
 
 test "a layer is cut out by another of its page, in each of the four ways, and never by itself or in a circle" {
@@ -349,6 +435,11 @@ test "LUT & track matte opens by itself when something in it is on, and as the h
     s.app.desk.layout.selection.selected_layer_id = .Some("layer-card")
     redraw(mut s)
     assert !has(mut s, "edit-matte-group")
+    // And the one that has something shows it again, though it was folded by hand, with no list open.
+    press(mut s, "edit-blend")?
+    s.app.desk.layout.selection.selected_layer_id = .Some(DOT)
+    redraw(mut s)
+    assert has(mut s, "edit-matte-group") && !has(mut s, "edit-blends")
 }
 
 test "a locked layer says what it has and takes nothing" {
@@ -359,4 +450,59 @@ test "a locked layer says what it has and takes nothing" {
     let on = layer_at("layer-locked-shape")
     let matte = zonda.doc.TrackMatte { mode: .Alpha, source_id: "layer-card" }
     for change in [Change.Blend(.Add), .Matte(.Some(matte)), .Lut(.Some("assets/luts/a.cube")), .Effect { id: "agx-tone-map", on: true }] { assert make(change, on, s.app.desk) is .None }
+}
+
+/// Puts the film look, a color table and a matte on what is picked.
+fn join_all(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) fails { zonda.doc.DocError } {
+    let .Some(on) = picked(s.app.desk) else { fail .InvalidField { field: "selection", reason: "nothing is picked" } }
+    // A page with one layer has nothing to cut it out by.
+    if on is .Layer(at) {
+        rework(mut s) { mut p =>
+            let .Some(comp) = p.compositions.remove(at.composition_id) else { return }
+            if comp.body is .Static { pages } {
+                let next = pages.clone()
+                for i in 0..next.len() {
+                    if next[i].id != at.page_id { continue }
+                    let other = next[i].layers[0].clone()
+                    other.id = "cutter"
+                    other.name = "Cutter"
+                    next[i].layers.push(move other)
+                }
+                comp.body = .Static { pages: move next }
+            }
+            p.compositions.insert(at.composition_id.clone(), move comp)
+        }
+    }
+    let .Some(now) = joined(project_of(s)?, on) else { fail .InvalidField { field: "selection", reason: "it joins no picture" } }
+    if now.sources.is_empty() { fail .InvalidField { field: "matte", reason: "nothing can cut it out" } }
+    let matte = zonda.doc.TrackMatte { mode: .Luma, source_id: now.sources[0].0.clone() }
+    for change in [Change.Effect { id: "agx-tone-map", on: true }, .Lut(.Some("assets/luts/Kodak.cube"))] {
+        let .Some(one) = make(change, on, s.app.desk) else { fail .InvalidField { field: "change", reason: "it can't be made" } }
+        let made = try zonda.proto.Transaction.from_json_str(one.transaction)
+        let .Ok(tx) = made else { fail .InvalidField { field: "change", reason: "it can't be read" } }
+        let .SetProjectExt { value: .Some(ext), .. } = tx.commands[0] else { fail .InvalidField { field: "change", reason: "it is no filter" } }
+        rework(mut s) { mut p => p.ext.insert(zonda.doc.SHADER_EFFECTS_EXT_NAMESPACE.clone(), ext.clone()) }
+    }
+    rework(mut s) { mut p =>
+        match on {
+            .Layer(at) => {
+                let .Some(comp) = p.compositions.remove(at.composition_id) else { return }
+                if comp.body is .Static { pages } {
+                    let next = pages.clone()
+                    for i in 0..next.len() { for k in 0..next[i].layers.len() { if next[i].layers[k].id == at.layer_id { next[i].layers[k].track_matte = .Some(matte.clone()) } } }
+                    comp.body = .Static { pages: move next }
+                }
+                p.compositions.insert(at.composition_id.clone(), move comp)
+            }
+            .Clip { composition_id, clip_id, .. } => {
+                let .Some(comp) = p.compositions.remove(composition_id) else { return }
+                if comp.body is .Timed { timeline } {
+                    let next = timeline.clone()
+                    for i in 0..next.tracks.len() { for k in 0..next.tracks[i].clips.len() { if next.tracks[i].clips[k].id == clip_id { next.tracks[i].clips[k].track_matte = .Some(matte.clone()) } } }
+                    comp.body = .Timed { timeline: move next }
+                }
+                p.compositions.insert(composition_id.clone(), move comp)
+            }
+        }
+    }
 }

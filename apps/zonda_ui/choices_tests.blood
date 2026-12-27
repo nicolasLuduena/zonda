@@ -273,23 +273,17 @@ priv fn style_of(one: Option<Mirror>) -> Option<(str, u16)> {
 priv fn words_of(one: Option<Mirror>) -> str { if style_of(one) is .Some((words, _)) { words } else { "" } }
 priv fn weight_of(one: Option<Mirror>) -> u16 { if style_of(one) is .Some((_, weight)) { weight } else { 0 } }
 
-/// A slider, and a version.
-fn try_pull(mut app: Shell, mut eye: Eye, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
+/// A pull along a slider shows every step, and is one change; Escape gives it up. It begins where none of the sliders
+/// stands by itself, for there the first step would show nothing.
+priv fn pulls(key: str, mut app: Shell, mut eye: Eye, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
     needs {
         ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, player.Media, ui.LinuxGpu
         render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
     } fails { Unmet } {
-    eye.frames(mut app, orders, news, jobs, answers)
-    on_deck(mut app)
-    eye.frames(mut app, orders, news, jobs, answers)
     let cmds = ui.Cmds.new<Msg>()
-    // A pull along a slider shows every step, and is one change; Escape gives it up.
-    asks(mut app, .Layers, .SelectLayer(.Some("words")))
-    asks(mut app, .Layers, .ShowTab(.Inspector))
-    eye.frames(mut app, orders, news, jobs, answers)
     let (before, revision) = (held(app.desk.mirror)?, revision_of(app))
     for gives_up in [true, false] {
-        let (x, y) = eye.point("inspector-font-size-slider", 0.3, 0.5)?
+        let (x, y) = eye.point(key, 0.6, 0.5)?
         eye.scene.input(mut app, ui.Input.Move { x, y })
         eye.scene.input(mut app, ui.Input.Down { x, y })
         let last = ""
@@ -309,6 +303,22 @@ fn try_pull(mut app: Shell, mut eye: Eye, orders: std.sync.Channel<Request>, new
     asks(mut app, .Layers, .Undo)
     eye.frames(mut app, orders, news, jobs, answers)
     sure(held(app.desk.mirror)? == before, "one undo takes the whole pull back")?
+}
+
+/// A slider, and a version.
+fn try_pull(mut app: Shell, mut eye: Eye, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, player.Media, ui.LinuxGpu
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } fails { Unmet } {
+    eye.frames(mut app, orders, news, jobs, answers)
+    on_deck(mut app)
+    eye.frames(mut app, orders, news, jobs, answers)
+    let cmds = ui.Cmds.new<Msg>()
+    asks(mut app, .Layers, .SelectLayer(.Some("words")))
+    asks(mut app, .Layers, .ShowTab(.Inspector))
+    eye.frames(mut app, orders, news, jobs, answers)
+    pulls("inspector-font-size-slider", mut app, mut eye, orders, news, jobs, answers)?
 
     // A version shows and is gone back to, and that can be undone.
     asks(mut app, .Layers, .Show(.TimeTravel))
@@ -342,6 +352,233 @@ fn try_clip_choices(mut app: Shell, mut eye: Eye, orders: std.sync.Channel<Reque
         }
     }
     sure(missed == "", missed)?
+}
+
+/// In how many of 1000 pixels of a still page a preview may differ from the edit, and of a film, which is drawn at
+/// the window's size and not at the preview's.
+const PAGE_APART: u64 = 5
+const FILM_APART: u64 = 80
+
+/// Presses `key` for good: the canvas shows after it what it showed while it was pointed at, and it can be undone and
+/// done again.
+priv fn stays(key: str, most: u64, mut app: Shell, mut eye: Eye, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, player.Media, ui.LinuxGpu
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } fails { Unmet } {
+    let (before, revision) = (held(app.desk.mirror)?, revision_of(app))
+    eye.scene.input(mut app, ui.Input.Move { x: 2.0, y: 2.0 })
+    eye.frames(mut app, orders, news, jobs, answers)
+    let picture = eye.canvas()?
+    let (x, y) = eye.point(key, 0.5, 0.5)?
+    eye.scene.input(mut app, ui.Input.Move { x, y })
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(app.desk.is_previewing(), "pointing at `$key` shows it")?
+    let (shown, seen) = (held(app.desk.shown())?, eye.canvas()?)
+    sure(largest_step(seen, picture) > 20, "pointing at `$key` changes the picture")?
+    for input in [ui.Input.Down { x, y }, ui.Input.Up { x, y }, ui.Input.Move { x: 2.0, y: 2.0 }] { eye.scene.input(mut app, input) }
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(!app.desk.is_previewing() && revision_of(app) == revision + 1 && held(app.desk.mirror)? == shown, "pressing `$key` is the one change that it showed")?
+    is_undone_and_redone(key, before, picture, seen, most, mut app, mut eye, orders, news, jobs, answers)?
+}
+
+/// The last change left the picture `seen` of a preview, or near it. It goes with one undo and is back with one redo.
+priv fn is_undone_and_redone(what: str, before: str, picture: Vec<u8>, seen: Vec<u8>, most: u64, mut app: Shell, mut eye: Eye, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, player.Media, ui.LinuxGpu
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } fails { Unmet } {
+    let (after, kept) = (held(app.desk.mirror)?, eye.canvas()?)
+    let apart = parts_apart(kept, seen)
+    sure(apart <= most, "`$what` looks as it was shown, but for $apart of 1000 pixels")?
+    asks(mut app, .Layers, .Undo)
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(held(app.desk.mirror)? == before && parts_apart(eye.canvas()?, picture) <= most, "one undo takes `$what` back")?
+    asks(mut app, .Layers, .Redo)
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(held(app.desk.mirror)? == after && parts_apart(eye.canvas()?, kept) <= most, "one redo brings `$what` again")?
+}
+
+/// Edit for the letters of the deck.
+priv fn on_words(mut app: Shell, mut eye: Eye, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, player.Media, ui.LinuxGpu
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } {
+    eye.frames(mut app, orders, news, jobs, answers)
+    on_deck(mut app)
+    asks(mut app, .Layers, .ShowTab(.Inspector))
+    asks(mut app, .Layers, .SelectLayer(.Some("words")))
+    eye.frames(mut app, orders, news, jobs, answers)
+}
+
+/// Presses the control `key`, which changes nothing in the project.
+priv fn opens(key: str, mut app: Shell, mut eye: Eye, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, player.Media, ui.LinuxGpu
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } fails { Unmet } {
+    let revision = revision_of(app)
+    let (x, y) = eye.point(key, 0.5, 0.5)?
+    for input in [ui.Input.Move { x, y }, ui.Input.Down { x, y }, ui.Input.Up { x, y }, ui.Input.Move { x: 2.0, y: 2.0 }] { eye.scene.input(mut app, input) }
+    eye.frames(mut app, orders, news, jobs, answers)
+    sure(revision_of(app) == revision, "`$key` only opens something")?
+}
+
+/// Every blend mode of a layer.
+fn try_blend(mut app: Shell, mut eye: Eye, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, player.Media, ui.LinuxGpu
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } fails { Unmet } {
+    on_words(mut app, mut eye, orders, news, jobs, answers)
+    for (mode, _) in zonda_ui.panels.inspector.BLEND_MODES {
+        if mode == .Normal { continue }
+        opens("edit-blend", mut app, mut eye, orders, news, jobs, answers)?
+        agrees("edit-blend-${mode.as_str()}", mut app, mut eye, orders, news, jobs, answers)?
+    }
+    // White letters on blue are gone when they are multiplied.
+    opens("edit-blend", mut app, mut eye, orders, news, jobs, answers)?
+    stays("edit-blend-multiply", PAGE_APART, mut app, mut eye, orders, news, jobs, answers)?
+}
+
+/// The film look of a layer, and its four numbers.
+fn try_film(mut app: Shell, mut eye: Eye, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, player.Media, ui.LinuxGpu
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } fails { Unmet } {
+    on_words(mut app, mut eye, orders, news, jobs, answers)
+    stays("edit-effect-agx-tone-map", PAGE_APART, mut app, mut eye, orders, news, jobs, answers)?
+    for key in ["edit-film-exposure-dec", "edit-film-contrast-inc", "edit-film-shoulder-inc", "edit-film-strength-dec"] { agrees(key, mut app, mut eye, orders, news, jobs, answers)? }
+    for key in ["edit-film-exposure-slider", "edit-film-contrast-slider", "edit-film-shoulder-slider", "edit-film-strength-slider"] { pulls(key, mut app, mut eye, orders, news, jobs, answers)? }
+    stays("edit-film-exposure-dec", PAGE_APART, mut app, mut eye, orders, news, jobs, answers)?
+    agrees("edit-effect-agx-tone-map", mut app, mut eye, orders, news, jobs, answers)?
+}
+
+/// A color table that turns every color into its opposite.
+const OPPOSITE: str = "LUT_3D_SIZE 2\n1 1 1\n0 1 1\n1 0 1\n0 0 1\n1 1 0\n0 1 0\n1 0 0\n0 0 0\n"
+
+/// Chooses a file for what is picked, as in the system's dialog, which there is none of without a window. The
+/// daemon copies it.
+priv fn takes_table(dir: str, paths: zonda.client.DaemonPaths, most: u64, mut app: Shell, mut eye: Eye, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, player.Media, ui.LinuxGpu
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } fails { Unmet } {
+    let file = "${paths.runtime_dir}/Opposite.cube"
+    if (try std.sys.write_text(file, OPPOSITE)) is .Err(_) { fail Unmet { what: "a color table is written" } }
+    opens("edit-looks", mut app, mut eye, orders, news, jobs, answers)?
+    let (before, revision, picture) = (held(app.desk.mirror)?, revision_of(app), eye.canvas()?)
+    let (x, y) = eye.point("edit-lut-choose", 0.5, 0.5)?
+    for input in [ui.Input.Move { x, y }, ui.Input.Down { x, y }, ui.Input.Up { x, y }, ui.Input.Move { x: 2.0, y: 2.0 }] { eye.scene.input(mut app, input) }
+    app.tell(.Some(.Inspector), .Picked { tag: "inspector-pick-lut", paths: [file] })
+    app.settle()
+    for _ in 0u64..200 { if revision_of(app) > revision { break }; eye.frames(mut app, orders, news, jobs, answers) }
+    sure(revision_of(app) == revision + 1, "the color table is one change, not ${revision_of(app) - revision}")?
+    let copied = std.sys.Fs.read_text("$dir/assets/luts/Opposite.cube") ?? ""
+    sure(copied == OPPOSITE, "the daemon copied the color table into the project")?
+    eye.frames(mut app, orders, news, jobs, answers)
+    let kept = eye.canvas()?
+    sure(largest_step(kept, picture) > 100, "the color table changes the picture")?
+    is_undone_and_redone("the color table", before, picture, kept, most, mut app, mut eye, orders, news, jobs, answers)?
+}
+
+/// A color table of a layer: chosen, weaker, and gone.
+fn try_table(dir: str, paths: zonda.client.DaemonPaths, mut app: Shell, mut eye: Eye, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, player.Media, ui.LinuxGpu
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } fails { Unmet } {
+    on_words(mut app, mut eye, orders, news, jobs, answers)
+    takes_table(dir, paths, PAGE_APART, mut app, mut eye, orders, news, jobs, answers)?
+    agrees("edit-lut-strength-dec", mut app, mut eye, orders, news, jobs, answers)?
+    pulls("edit-lut-strength-slider", mut app, mut eye, orders, news, jobs, answers)?
+    stays("edit-lut-strength-dec", PAGE_APART, mut app, mut eye, orders, news, jobs, answers)?
+    stays("edit-lut-remove", PAGE_APART, mut app, mut eye, orders, news, jobs, answers)?
+}
+
+/// What cuts a layer out, and how.
+fn try_matte(mut app: Shell, mut eye: Eye, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, player.Media, ui.LinuxGpu
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } fails { Unmet } {
+    on_words(mut app, mut eye, orders, news, jobs, answers)
+    opens("edit-looks", mut app, mut eye, orders, news, jobs, answers)?
+    opens("edit-matte-source", mut app, mut eye, orders, news, jobs, answers)?
+    agrees("edit-matte-source-id-picture", mut app, mut eye, orders, news, jobs, answers)?
+    opens("edit-matte-source", mut app, mut eye, orders, news, jobs, answers)?
+    stays("edit-matte-source-id-box-one", PAGE_APART, mut app, mut eye, orders, news, jobs, answers)?
+    for key in ["edit-matte-mode-luma", "edit-matte-mode-luma_inverted"] { agrees(key, mut app, mut eye, orders, news, jobs, answers)? }
+    stays("edit-matte-mode-alpha_inverted", PAGE_APART, mut app, mut eye, orders, news, jobs, answers)?
+    opens("edit-matte-source", mut app, mut eye, orders, news, jobs, answers)?
+    stays("edit-matte-source-none", PAGE_APART, mut app, mut eye, orders, news, jobs, answers)?
+}
+
+/// The branded project with a second, smaller film over the first.
+fn save_two_films(dir: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, zonda.doc.DocError, zonda.time.TimeError, std.NotFound, zonda.picture.PictureError } {
+    save_branded(dir)?
+    let p = zonda.doc.Project.from_json_str(std.sys.Fs.read_text("$dir/zonda.json")?)?
+    let reel = p.compositions.get("comp-reel")?
+    if reel.body is .Timed { timeline } {
+        let film = timeline.clone()
+        let over = film.tracks[0].clone()
+        over.id = "track-v2"
+        over.name = "Over"
+        over.clips[0].id = "clip-2"
+        over.clips[0].transform.scale_x = 0.5
+        over.clips[0].transform.scale_y = 0.5
+        film.tracks.push(move over)
+        reel.body = .Timed { timeline: move film }
+        p.compositions.insert("comp-reel", move reel)
+    }
+    std.sys.write_text("$dir/zonda.json", p.to_json_pretty()?)?
+}
+
+/// Edit for the film, half a second in.
+priv fn on_film(mut app: Shell, mut eye: Eye, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, player.Media, ui.LinuxGpu
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } {
+    asks(mut app, .Layers, .SelectDeliverable(.Some("deliv-reel")))
+    asks(mut app, .Layers, .ShowTab(.Inspector))
+    eye.frames(mut app, orders, news, jobs, answers)
+    asks(mut app, .Timeline, .Seek { ticks: SECOND / 2, settled: true })
+    asks(mut app, .Timeline, .SelectTimelineClip { track_id: "track-v1", clip_id: "clip-1" })
+    eye.frames(mut app, orders, news, jobs, answers)
+}
+
+/// How a clip joins the picture under it, as the player shows it.
+fn try_joined_clip(mut app: Shell, mut eye: Eye, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, player.Media, ui.LinuxGpu
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } fails { Unmet } {
+    on_film(mut app, mut eye, orders, news, jobs, answers)
+    opens("edit-blend", mut app, mut eye, orders, news, jobs, answers)?
+    stays("edit-blend-multiply", FILM_APART, mut app, mut eye, orders, news, jobs, answers)?
+    opens("edit-blend", mut app, mut eye, orders, news, jobs, answers)?
+    stays("edit-blend-normal", FILM_APART, mut app, mut eye, orders, news, jobs, answers)?
+    stays("edit-effect-agx-tone-map", FILM_APART, mut app, mut eye, orders, news, jobs, answers)?
+    agrees("edit-film-contrast-inc", mut app, mut eye, orders, news, jobs, answers)?
+    pulls("edit-film-exposure-slider", mut app, mut eye, orders, news, jobs, answers)?
+}
+
+/// The color table and the matte of a clip.
+fn try_joined_clip_table(dir: str, paths: zonda.client.DaemonPaths, mut app: Shell, mut eye: Eye, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, player.Media, ui.LinuxGpu
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } fails { Unmet } {
+    on_film(mut app, mut eye, orders, news, jobs, answers)
+    takes_table(dir, paths, FILM_APART, mut app, mut eye, orders, news, jobs, answers)?
+    agrees("edit-lut-strength-dec", mut app, mut eye, orders, news, jobs, answers)?
+    opens("edit-matte-source", mut app, mut eye, orders, news, jobs, answers)?
+    stays("edit-matte-source-id-track-v2", FILM_APART, mut app, mut eye, orders, news, jobs, answers)?
+    stays("edit-matte-mode-alpha_inverted", FILM_APART, mut app, mut eye, orders, news, jobs, answers)?
+    stays("edit-lut-remove", FILM_APART, mut app, mut eye, orders, news, jobs, answers)?
 }
 
 /// The other rows do the same whatever is picked.
@@ -547,6 +784,72 @@ test "every choice for a clip and its captions does what pointing at it shows" {
         frames.FramesFfi
     } {
         assert run_story(.ClipChoices) == 0
+    }
+}
+
+test "every blend mode of a layer does what pointing at it shows" {
+    provide {
+        ui.WindowHost, kit.FontFiles, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi
+    } {
+        assert run_story(.Blend) == 0
+    }
+}
+
+test "the film look and its four numbers do what they show" {
+    provide {
+        ui.WindowHost, kit.FontFiles, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi
+    } {
+        assert run_story(.Film) == 0
+    }
+}
+
+test "a color table that is chosen goes through the daemon onto the layer, and is undone and redone" {
+    provide {
+        ui.WindowHost, kit.FontFiles, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi
+    } {
+        assert run_story(.Table) == 0
+    }
+}
+
+test "what cuts a layer out, and how, does what pointing at it shows" {
+    provide {
+        ui.WindowHost, kit.FontFiles, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi
+    } {
+        assert run_story(.Matte) == 0
+    }
+}
+
+test "the blend mode and the film look of a clip do what the player shows" {
+    provide {
+        ui.WindowHost, kit.FontFiles, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi
+    } {
+        assert run_story(.JoinedClip) == 0
+    }
+}
+
+test "the color table and the matte of a clip do what the player shows" {
+    provide {
+        ui.WindowHost, kit.FontFiles, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi
+    } {
+        assert run_story(.JoinedClipTable) == 0
     }
 }
 
