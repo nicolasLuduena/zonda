@@ -92,7 +92,8 @@ fn plan_media_start(request: MediaJobStartRequest, settings: PlanSettings) -> Me
         .Some(id) => .Some(input_media_path(project_dir, project, id)?),
         .None => .None,
     }
-    .Start(MediaJobSpec { project_dir, config_dir, is_own: is_own_tool(tools, tool.id), tool, params: request.params.clone(), media_id: request.media_id.clone(), media_path, policy: settings.policy })
+    let recorded: Option<Map<str, std.json.Value>> = if tool.renders_film() { .Some(recorded_film_params(request.params)?) } else { .None }
+    .Start(MediaJobSpec { project_dir, config_dir, is_own: is_own_tool(tools, tool.id), tool, params: request.params.clone(), recorded, media_id: request.media_id.clone(), media_path, policy: settings.policy })
 }
 
 fn input_media_path(project_dir: str, project: zonda.doc.Project, id: str) -> str needs { std.sys.Fs } fails { JobError } {
@@ -322,14 +323,11 @@ fn execute_local_job(spec: MediaJobSpec, cfg: zonda.tools.SubprocessBackendConfi
         mask: if files.mask == "" { .None } else { .Some(files.mask.clone()) },
     }
     if template_names(cfg.args_template, "{text_file_path}") {
-        let text = match spec.params.lookup("text") {
-            .Some(.Str { value }) => value,
-            _ => fail invalid_job("tool args_template requires {text_file_path} but no text parameter was provided"),
+        if text_for_program(spec)? is .Some((ext, text)) {
+            files.text = allocate_job_file(spec.project_dir, ext)?
+            write_new_job_file(files.text, std.bytes.of_str(text))?
+            paths.text = .Some(files.text.clone())
         }
-        if text.len() > MAX_JOB_TEXT_BYTES || zonda.doc.contains_nul(text) { fail invalid_job("text parameter for {text_file_path} exceeds bounds or contains NUL") }
-        files.text = allocate_job_file(spec.project_dir, "txt")?
-        write_new_job_file(files.text, std.bytes.of_str(text))?
-        paths.text = .Some(files.text.clone())
     }
     if (spec.tool.kind is .MatteSegment || spec.tool.kind is .InpaintEdit) && spec.media_path is .Some(source) {
         files.input = allocate_job_file(spec.project_dir, file_extension(source) ?? "png")?
@@ -349,8 +347,7 @@ fn execute_local_job(spec: MediaJobSpec, cfg: zonda.tools.SubprocessBackendConfi
 
     let path = std.sys.Env.var("PATH") ?? ""
     let binary = try { if is_service_tool(spec.tool.id) && !spec.is_own { zonda.run_tool.locate_plain_tool_binary(cfg.binary, path)? } else { zonda.run_tool.locate_tool_binary(cfg.binary, path)? } } catch {
-        zonda.run_tool.RunToolError.Io { .. } => fail job_io_error(cfg.binary, std.sys.io(.NotFound, cfg.binary)),
-        e => fail job_tool_error(e),
+        e => fail program_problem(spec.tool.id, cfg.binary, e),
     }
 
     let max = job_artifact_limit(spec.tool)
@@ -366,6 +363,24 @@ fn execute_local_job(spec: MediaJobSpec, cfg: zonda.tools.SubprocessBackendConfi
         write_new_job_file(files.artifact, printed.view_of())?
     }
     true
+}
+
+/// What a job's program reads at `{text_file_path}`, and the extension of that file: the `text` of the job, or
+/// the parameters of a film, which may have none.
+fn text_for_program(spec: MediaJobSpec) -> Option<(str, str)> fails { JobError } {
+    if spec.tool.renders_film() {
+        let .Some(value) = spec.params.lookup("params_json") else { return .None }
+        return .Some(("json", read_film_params(value)?.text))
+    }
+    let .Some(.Str { value: text }) = spec.params.lookup("text") else { fail invalid_job("tool args_template requires {text_file_path} but no text parameter was provided") }
+    if text.len() > MAX_JOB_TEXT_BYTES || zonda.doc.contains_nul(text) { fail invalid_job("text parameter for {text_file_path} exceeds bounds or contains NUL") }
+    .Some(("txt", text))
+}
+
+/// Why a tool's program can't be started, and what to do when it is not on the `PATH`.
+fn program_problem(tool_id: str, binary: str, e: zonda.run_tool.RunToolError) -> JobError {
+    if !(e is .Io { kind: "NotFound", .. }) { return job_tool_error(e) }
+    JobError { status: 404, message: "media tool `${tool_id}` needs the program `${binary}`, which is not on the PATH of the Zonda daemon; install `${binary}`, or add a tool manifest with the id `${tool_id}` to a `plugins/` folder whose `backend.binary` is the program's absolute path" }
 }
 
 fn template_names(template: Vec<str>, placeholder: str) -> bool {

@@ -3,116 +3,11 @@
 /// `crates/zonda-plugin/src/registry.rs`.
 namespace zondad
 
-const TRANSCRIPT_PLUGIN_MANIFEST_FILE_NAME: str = "plugin.json"
-const TRANSCRIPT_PLUGINS_DIR_NAME: str = "plugins"
-const TRANSCRIPT_SKILLS_DIR_NAME: str = "skills"
-const TRANSCRIPT_MAX_PLUGIN_FILES: u64 = 256
-
-fn tool_path_within(path: str, root: str) -> bool {
-    if root == "/" { return path.starts_with("/") }
-    path == root || (path.starts_with(root) && path.len() > root.len() && path.byte(root.len()) == '/')
-}
-
-/// Reads a regular, non-symlink file up to `max` bytes without blocking on FIFOs.
-fn read_regular_bounded(path: str, max: u64) -> Option<Vec<u8>> needs { std.sys.Fs } fails { zonda.doc.DocError } {
-    let .Some((fd, stat)) = zonda.doc.open_regular_file(path)? else { return .None }
-    defer std.sys.Fs.close_quiet(move fd)
-    if stat.len > max { return .None }
-    let cap = if stat.len < max { stat.len } else { max }
-    let buf = std.bytes.Bytes.with_capacity(cap)
-    let limit = if max == std.u64.MAX { max } else { max + 1 }
-    let total: u64 = 0
-    while total < limit {
-        let got = try {
-            std.sys.Fs.read_some_max(fd, mut buf, limit - total)?
-        } catch {
-            err => fail zonda.doc.DocError.Io { path: path.clone(), kind: "Other", detail: err.kind.message() },
-        }
-        if got == 0 { break }
-        total += got
-    }
-    let bytes = std.bytes.Bytes.into_vec(move buf)
-    if bytes.len() > max { return .None }
-    .Some(move bytes)
-}
-
-/// The candidate Media Tool manifest files under `<parent>/plugins`, in Rust registry order.
-fn transcript_tool_manifest_paths(parent: str) -> Vec<str> needs { std.sys.Fs } {
-    let out: Vec<str> = []
-    let root_res = try zonda.doc.canonicalize_existing(parent)
-    let root = match root_res {
-        .Ok(r) => r,
-        .Err(_) => return out,
-    }
-    let plugins_res = try zonda.doc.verify_existing_child_within_root(root, TRANSCRIPT_PLUGINS_DIR_NAME)
-    let .Ok(.Some(plugins)) = plugins_res else { return out }
-    let entries_res = try std.sys.Fs.list(plugins)
-    let entries = match entries_res {
-        .Ok(list) => list,
-        .Err(_) => return out,
-    }
-    let names: Vec<str> = []
-    for entry in entries {
-        if names.len() >= TRANSCRIPT_MAX_PLUGIN_FILES * 4 { break }
-        names.push(entry.name.clone())
-    }
-    names.sort()
-    for i in 0..std.num.min<u64>(names.len(), TRANSCRIPT_MAX_PLUGIN_FILES) {
-        let entry_path = std.path.join(plugins, names[i])
-        let canon_res = try zonda.doc.canonicalize_existing(entry_path)
-        let entry = match canon_res {
-            .Ok(e) => e,
-            .Err(_) => continue,
-        }
-        if !tool_path_within(entry, plugins) { continue }
-        let stat_res = try std.sys.Fs.stat(entry)
-        let stat = match stat_res {
-            .Ok(s) => s,
-            .Err(_) => continue,
-        }
-        if stat.kind is .Dir {
-            if names[i] == TRANSCRIPT_SKILLS_DIR_NAME { continue }
-            for file_name in [TRANSCRIPT_PLUGIN_MANIFEST_FILE_NAME, zonda.tools.MEDIA_TOOL_MANIFEST_FILE_NAME] {
-                let child_res = try zonda.doc.verify_existing_child_within_root(entry, file_name)
-                match child_res {
-                    .Ok(.Some(child_path)) => if tool_path_within(child_path, plugins) { out.push(child_path) },
-                    _ => (),
-                }
-            }
-        } else if std.text.ascii_lower_str(entry).ends_with(".json") {
-            out.push(entry)
-        }
-    }
-    out
-}
-
 /// Finds a Media Tool by id among built-in, global (`<config_dir>/plugins`) and project
 /// (`<project_dir>/plugins`) manifests, with later tiers overriding earlier ones.
 pub fn find_transcript_tool(tool_id: str, config_dir: str, project_dir: str) -> Option<zonda.tools.MediaToolManifest> needs { std.sys.Fs, std.sys.Env } {
-    let policy = endpoint_policy()
-    let limits = zonda.tools.PluginParseLimits.default()
-    let found: Option<zonda.tools.MediaToolManifest> = .None
-    let whisper = zonda.tools.builtin_whisper_media_tool_manifest()
-    if whisper.id == tool_id { found = .Some(whisper) }
-    let starter_res = try zonda.tools.builtin_video_gen_starter_manifest()
-    match starter_res {
-        .Ok(starter) => if starter.id == tool_id { found = .Some(starter) },
-        .Err(_) => (),
-    }
-    for it in active_service_tools(config_dir) { if it.tool.id == tool_id { found = .Some(it.tool) } }
-    for parent in [config_dir.clone(), project_dir.clone()] {
-        for path in transcript_tool_manifest_paths(parent) {
-            let read = try read_regular_bounded(path, zonda.tools.DEFAULT_MAX_PLUGIN_MANIFEST_BYTES)
-            let bytes = match read {
-                .Ok(.Some(b)) => b,
-                _ => continue,
-            }
-            let parsed = try zonda.tools.MediaToolManifest.from_json_bytes_with_policy(bytes, limits, policy)
-            let .Ok(tool) = parsed else { continue }
-            if tool.id == tool_id { found = .Some(tool) }
-        }
-    }
-    found
+    for it in installed_media_tools(config_dir, project_dir, endpoint_policy()) { if it.tool.id == tool_id { return .Some(it.tool) } }
+    .None
 }
 
 /// Validates `model_path` without requiring the file to exist yet, matching

@@ -487,3 +487,39 @@ test "builtin video_gen starter manifest is valid unconfigured byok" {
     let reparsed = MediaToolManifest.from_json_str(serialized)?
     assert reparsed == starter
 }
+
+test "the built-in bloodshot tool renders a named film with a local program" {
+    let tool = builtin_bloodshot_media_tool_manifest()?
+    assert tool.id == BUILTIN_BLOODSHOT_TOOL_ID && tool.kind == .VideoGen && tool.output_format == .BinaryArtifact
+    validate_video_gen_manifest(tool, HttpEndpointPolicy.strict())?
+    assert MediaToolManifest.from_json_str(tool.to_json_str())? == tool
+    assert tool.renders_film() && !builtin_video_gen_starter_manifest()?.renders_film()
+    let .Subprocess(cfg) = tool.effective_backend() else { assert false; return () }
+    assert cfg.binary == "bloodshot" && cfg.output_extension == .Some("mp4") && cfg.env.is_empty()
+    assert cfg.timeout_ms == 300_000 && cfg.max_output_bytes == 4_194_304
+    assert cfg.args_template == ["render", "{film}", "{output_path}", "--from", "{from}", "--to", "{to}", "--params-json", "{text_file_path}"]
+
+    for bad_arg in ["$${secret:KEY}", "$${env:HOME}", "{movie}"] {
+        let bad = tool.clone()
+        let more = cfg.clone()
+        more.args_template.push(bad_arg.clone())
+        bad.backend = .Some(.Subprocess(more))
+        assert (try bad.validate()).is_err()
+    }
+    // A provider on the network renders no film of this computer.
+    let remote = sample_video_gen_http_manifest("cloud.film", "https://api.provider.example/v1/videos", "https://api.provider.example/v1/videos/{job_id}", "mp4")
+    if remote.backend.clone() is .Some(.HttpAsync(http)) {
+        http.submit.body_template = parse_json_val("{\"film\":\"{film}\"}")
+        remote.backend = .Some(.HttpAsync(http))
+    }
+    assert (try remote.validate()).is_err()
+}
+
+test "the name and range of a film are plain words" {
+    for good in ["logo", "logo_reveal-2.v1", repeat_str("x", 128)] { validate_film_name(good)? }
+    for good in ["f0", "f120", "1.5s", "00:01.5", "12"] { validate_film_position(good, "from")? }
+    for bad in ["", " ", "..", "a..b", "a/b", "a\\b", "-a", "a\0", "a\nb", "a b", "é", repeat_str("x", 129)] {
+        assert (try validate_film_name(bad)).is_err() && (try validate_film_position(bad, "to")).is_err()
+    }
+    assert (try validate_film_name(".hidden")).is_err() && (try validate_film_name("a:b")).is_err()
+}

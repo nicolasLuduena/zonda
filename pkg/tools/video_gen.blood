@@ -20,6 +20,10 @@ pub const BUILTIN_VIDEO_GEN_STARTER_PLUGIN_ID: str = "zonda.builtin.video-gen-by
 pub const BUILTIN_VIDEO_GEN_STARTER_TOOL_ID: str = "zonda.tool.video-gen-byok"
 pub const BUILTIN_VIDEO_GEN_STARTER_SECRET_KEY: str = "VIDEO_GEN_API_KEY"
 
+/// Built-in Bloodshot plugin/tool IDs.
+pub const BUILTIN_BLOODSHOT_PLUGIN_ID: str = "zonda.builtin.bloodshot"
+pub const BUILTIN_BLOODSHOT_TOOL_ID: str = "zonda.tool.bloodshot"
+
 /// Canonical braced manifest placeholders supported by `MediaToolKind.VideoGen` backends.
 pub fn video_gen_placeholders() -> Vec<str> {
     [
@@ -43,6 +47,20 @@ pub fn builtin_video_gen_starter_manifest() -> MediaToolManifest fails { ToolErr
     MediaToolManifest.from_json_str(zonda.data.BUILTIN_VIDEO_GEN_JSON)?
 }
 
+/// The built-in tool that renders a film with the user's own `bloodshot` program.
+pub fn builtin_bloodshot_media_tool_manifest() -> MediaToolManifest fails { ToolError } {
+    MediaToolManifest.from_json_str(zonda.data.BUILTIN_BLOODSHOT_JSON)?
+}
+
+/// Whether `manifest` renders a film that the caller names, so that a prompt alone can't start it.
+pub fn MediaToolManifest.renders_film(manifest: MediaToolManifest) -> bool {
+    if manifest.kind != .VideoGen { return false }
+    match manifest.effective_backend() {
+        .Subprocess(cfg) => cfg.args_template.any(|arg| arg.contains("{film}")),
+        .HttpAsync(_) => false,
+    }
+}
+
 /// Validates `video_gen` manifest templates, static dimensions/durations/aspect ratios,
 /// and binary artifact output format. Called from `MediaToolManifest.validate_with_policy`
 /// for all `MediaToolKind.VideoGen` manifests.
@@ -58,7 +76,7 @@ pub fn validate_video_gen_common_rules(manifest: MediaToolManifest) fails { Tool
         .HttpAsync(cfg) => validate_video_body_template(cfg.submit.body_template, 0)?,
         .Subprocess(cfg) => {
             for arg in cfg.args_template {
-                validate_video_placeholders_in_str(arg, "media_tool.backend.args_template")?
+                validate_video_placeholders_in_str(arg, "media_tool.backend.args_template", true)?
             }
         },
     }
@@ -121,7 +139,15 @@ priv fn is_video_gen_placeholder(token: str) -> bool {
     }
 }
 
-priv fn validate_video_placeholders_in_str(s: str, field: str) fails { ToolError } {
+/// The placeholders that only a program on this computer can be given.
+priv fn is_film_placeholder(token: str) -> bool {
+    match token {
+        "{film}" | "{from}" | "{to}" | "{text_file_path}" => true,
+        _ => false,
+    }
+}
+
+priv fn validate_video_placeholders_in_str(s: str, field: str, is_program: bool) fails { ToolError } {
     let n = s.len()
     let pos: u64 = 0
     while pos < n {
@@ -151,7 +177,7 @@ priv fn validate_video_placeholders_in_str(s: str, field: str) fails { ToolError
         let is_dollar_ref = open_idx > pos && s.byte(open_idx - 1) == '$'
         if !is_dollar_ref {
             let token = "${s[open_idx..close_idx + 1]}"
-            if !is_video_gen_placeholder(token) {
+            if !is_video_gen_placeholder(token) && !(is_program && is_film_placeholder(token)) {
                 fail .InvalidField {
                     field: field.clone(),
                     reason: "unsupported placeholder in video_gen manifest template",
@@ -182,7 +208,7 @@ priv fn validate_video_body_template(value: std.json.Value, depth: u64) fails { 
     match value {
         .Null | .Bool { .. } | .Number { .. } => {},
         .Str { value: s } => {
-            validate_video_placeholders_in_str(s, "media_tool.backend.submit.body_template")?
+            validate_video_placeholders_in_str(s, "media_tool.backend.submit.body_template", false)?
         },
         .List { items } => {
             for i in 0..items.len() {
@@ -283,6 +309,36 @@ priv fn validate_static_video_aspect_ratio(value: std.json.Value) fails { ToolEr
             reason: "video_gen aspect_ratio must be a W:H string or `{aspect_ratio}`",
         },
     }
+}
+
+/// Most bytes in the name of a film, and in the start or end of its range.
+const MAX_FILM_NAME_BYTES: u64 = 128
+const MAX_FILM_POSITION_BYTES: u64 = 64
+
+/// Validates the name of a film. It becomes an argument of a program, so it can be neither a path nor
+/// an option.
+pub fn validate_film_name(film: str) fails { ToolError } {
+    let plain = !film.is_empty() && film.len() <= MAX_FILM_NAME_BYTES && !film.starts_with(".") && !film.contains("..")
+    if !plain || film.starts_with("-") || !has_only_film_bytes(film, false) {
+        fail .InvalidField { field: "film", reason: "film must be a plain name of 1..=128 ASCII letters, digits, `_`, `-` or `.`, and can't start with `-` or `.` or contain `..`" }
+    }
+}
+
+/// Validates the frame or time that the parameter `field` names, for example `f120`, `1.5s` or `00:02`.
+pub fn validate_film_position(position: str, field: str) fails { ToolError } {
+    let plain = !position.is_empty() && position.len() <= MAX_FILM_POSITION_BYTES && !position.contains("..")
+    if !plain || position.starts_with("-") || !has_only_film_bytes(position, true) {
+        fail .InvalidField { field: field.clone(), reason: "${field} must be a frame or a time such as `f120` or `1.5s`: 1..=64 ASCII letters, digits, `_`, `-`, `.` or `:`, not starting with `-` or containing `..`" }
+    }
+}
+
+priv fn has_only_film_bytes(text: str, colon: bool) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let good = is_ascii_digit(b) || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '-' || b == '.' || (colon && b == ':')
+        if !good { return false }
+    }
+    true
 }
 
 /// Validates a `W:H` aspect ratio string with strictly positive bounded integer components.

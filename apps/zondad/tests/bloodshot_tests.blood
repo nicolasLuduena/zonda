@@ -1,0 +1,304 @@
+// Films of `zonda.tool.bloodshot`, rendered by a stand-in for `bloodshot` on the `PATH`.
+namespace zondad
+
+/// Notes the arguments it got and what its parameter file holds, one line for each start, with the paths
+/// that the daemon made up as `OUT` and `PARAMS`. Then it leaves `film.mp4` as its render, or fails for
+/// the film `broken`.
+const FAKE_BLOODSHOT: str = r#"#!/usr/bin/python3
+import json, os, re, shutil, stat, sys
+here = os.path.dirname(os.path.realpath(__file__))
+args = sys.argv[1:]
+def own(path, end): return re.search(r'/\.zonda/cache/media_jobs/artifact-[0-9a-f-]+\.' + end + '$', path) is not None
+said, params = list(args), None
+if own(args[2], 'mp4'): said[2] = 'OUT'
+if '--params-json' in args:
+    path = args[args.index('--params-json') + 1]
+    assert stat.S_ISREG(os.lstat(path).st_mode)
+    params = open(path).read()
+    if own(path, 'json'): said[said.index(path)] = 'PARAMS'
+with open(os.path.join(here, 'calls'), 'a') as f: f.write(json.dumps([said, params], separators=(',', ':')) + '\n')
+if args[1] == 'broken': sys.exit('no film called broken')
+shutil.copyfile(os.path.join(here, 'film.mp4'), args[2])
+"#
+
+const BLOODSHOT: str = "zonda.tool.bloodshot"
+
+/// Makes the folder `<root>/bin` with the stand-in in it.
+fn fake_bloodshot(root: str) -> str needs { std.sys.Fs, std.sys.Process, std.r#test.Asserts } fails { std.sys.IoError } {
+    let bin = std.path.join(root, "bin")
+    std.sys.Fs.make_dir_all(bin)?
+    let program = std.path.join(bin, "bloodshot")
+    put_text(program, FAKE_BLOODSHOT)?
+    std.sys.Fs.write(std.path.join(bin, "film.mp4"), std.sys.Fs.read("tests/fixtures/media_quads.mp4")?)?
+    let chmod = std.sys.command("chmod")
+    chmod.args = ["+x", program]
+    assert std.sys.Process.run_status(chmod)?.status is .Code { code: 0 }
+    bin
+}
+
+/// How often the stand-in was started, and how.
+fn calls_of(bin: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(std.path.join(bin, "calls")) ?? "" }
+
+fn plan_film(project: str, config: str, params: str) -> MediaPlan needs { std.sys.Fs } {
+    plan_start(project, BLOODSHOT, ",\"config_dir\":\"${config}\",\"params\":${params}", PluginFolders {})
+}
+
+/// Folders for a project and for settings.
+fn film_folders(root: str) -> (str, str) needs { std.sys.Fs } fails { std.sys.IoError, zonda.doc.DocError } {
+    let config = std.path.join(root, "config")
+    std.sys.Fs.create_dir_mode(config, 0o700u32)?
+    std.sys.Fs.make_dir_all(std.path.join(config, "plugins"))?
+    (job_project(root, "p")?, config)
+}
+
+/// Values that would be a path, an option, or more than a name.
+fn bad_film_words() -> Vec<str> {
+    ["", " ", "..", "a..b", "../x", "/etc/passwd", "a/b", "a\\\\b", "-x", "--help", "a\\u0000b", "a\\nb", "a\\u007f", "a b", "a;b", "$(x)", "{output_path}", "é", std.text.repeat("x", 129)]
+}
+
+test "only a plain name is taken for a film, and only a frame or a time for its range" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("zondad_film_plan_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let (project, config) = film_folders(td.path())?
+        for good in ["{\"film\":\"logo_reveal\"}", "{\"film\":\"logo-2.v1\",\"from\":\"f0\",\"to\":\"00:01.5\"}", "{\"film\":\"a\",\"params_json\":{}}", "{\"film\":\"a\",\"params_json\":\"{\\\"a\\\":1}\"}"] {
+            assert plan_film(project, config, good) is .Start(_)
+        }
+        for bad in bad_film_words() {
+            assert plan_film(project, config, "{\"film\":\"${bad}\"}") is .Refuse(Reply { status: 400, .. })
+            for key in ["from", "to"] { assert plan_film(project, config, "{\"film\":\"a\",\"${key}\":\"${bad}\"}") is .Refuse(Reply { status: 400, .. }) }
+        }
+        let deep = "${std.text.repeat("{\"a\":", 13)}1${std.text.repeat("}", 13)}"
+        let long = std.text.repeat("x", MAX_JOB_TEXT_BYTES)
+        for bad in [
+            "{\"film\":\"a\",\"prompt\":\"/home/me/x.png\"}", "{\"film\":\"a\",\"aspect_ratio\":\"16:9\"}", "{\"film\":\"a\",\"duration_secs\":5}", "{\"film\":\"a\",\"seed\":1}",
+            "{}", "{\"prompt\":\"x\"}", "{\"film\":1}", "{\"film\":\"a\",\"from\":0}", "{\"film\":\"a\",\"text_file_path\":\"/etc/passwd\"}", "{\"film\":\"a\",\"output_path\":\"/x\"}", "{\"film\":\"a\",\"text\":\"x\"}",
+            "{\"film\":\"a\",\"params_json\":[1]}", "{\"film\":\"a\",\"params_json\":\"[1]\"}", "{\"film\":\"a\",\"params_json\":\"{\"}", "{\"film\":\"a\",\"params_json\":null}",
+            "{\"film\":\"a\",\"params_json\":${deep}}", "{\"film\":\"a\",\"params_json\":{\"a\":\"${long}\"}}",
+        ] { assert plan_film(project, config, bad) is .Refuse(Reply { status: 400, .. }) }
+        // Other video tools still take no film.
+        put_text(std.path.join(config, "plugins/v.json"), tool_named("own.video", .VideoGen).to_json_str())?
+        assert plan_start(project, "own.video", ",\"config_dir\":\"${config}\",\"params\":{\"film\":\"a\"}", PluginFolders {}) is .Refuse(Reply { status: 400, .. })
+    }
+}
+
+/// The program that the film tool of a project starts.
+fn program_of(config: str, project: str) -> str needs { std.sys.Fs } fails { std.Malformed } {
+    match there(find_media_tool(BLOODSHOT, config, project, zonda.tools.HttpEndpointPolicy.strict()))?.effective_backend() { .Subprocess(cfg) => cfg.binary.clone(), _ => "" }
+}
+
+test "a film is rendered only when its tool is asked for, and a manifest nearer to the project replaces the tool" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("zondad_film_tool_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let (project, config) = film_folders(td.path())?
+        let settings = PlanSettings { folders: PluginFolders {}, default_config_dir: .Some(config.clone()), policy: zonda.tools.HttpEndpointPolicy.strict() }
+        let place = JobPlace { project_dir: project.clone() }
+        assert program_of(config, project)? == "bloodshot"
+        std.sys.Fs.make_dir_all(std.path.join(project, "plugins"))?
+        for (folder, binary) in [(config.clone(), "/opt/mine/bloodshot"), (project.clone(), "/opt/ours/bloodshot")] {
+            assert said(try plan_video(place, VideoGenRequest { prompt: "x" }, settings)) == "zonda.tool.video-gen-byok"
+            let own = zonda.data.builtin("bloodshot") ?? ""
+            put_text(std.path.join(folder, "plugins/bloodshot.json"), own.replace("\"binary\":\"bloodshot\"", "\"binary\":\"${binary}\""))?
+            assert program_of(config, project)? == binary
+        }
+        assert said(try plan_video(place, VideoGenRequest { prompt: "x" }, settings)) == "zonda.tool.video-gen-byok"
+        let prompted = said(try plan_video(place, VideoGenRequest { prompt: "x", tool_id: .Some(BLOODSHOT) }, settings))
+        assert prompted.starts_with("400 ") && prompted.contains("`params.film`")
+    }
+}
+
+test "the options of a film that were left out leave no flag behind" {
+    let .Subprocess(cfg) = zonda.tools.builtin_bloodshot_media_tool_manifest()?.effective_backend() else { assert false; return }
+    let paths = JobPaths { output: "/p/o.mp4" }
+    assert render_job_argv(cfg.args_template, text_params([("film", "a")]), paths)? == ["render", "a", "/p/o.mp4"]
+    assert render_job_argv(cfg.args_template, text_params([("film", "a"), ("to", "f9")]), paths)? == ["render", "a", "/p/o.mp4", "--to", "f9"]
+    paths.text = .Some("/p/t.json")
+    assert render_job_argv(cfg.args_template, text_params([("film", "a"), ("from", "f0")]), paths)? == ["render", "a", "/p/o.mp4", "--from", "f0", "--params-json", "/p/t.json"]
+}
+
+test "what the project keeps of a film's parameters names no place on this computer" {
+    for path in ["/home/me/logo.png", "see /etc/passwd", "~/x", "file:///x", "a=/x/y", "C:\\\\x", "\\\\\\\\host\\\\x", "../up", "a/../../b", "'/x'"] {
+        let kept = recorded_film_params(text_params([("params_json", "{\"list\":[{\"a\":\"${path}\"}]}")]))?
+        assert there(kept.lookup("params_json"))?.encode() == "{\"list\":[{\"a\":\"[REDACTED]\"}]}"
+    }
+    for text in [
+        "see ../secret.txt", "flag=../secret", "'../x'", "..\\x", "a ..\\..\\x", "“/home/alice/secret.png”", "«~/Documents/keys.txt»", "\u{a0}/etc/passwd", "“C:\\x”", "\u{3000}\\Users\\a",
+        "~alice/.ssh/id_rsa", "see ~alice/x", "~josé/x", "\\Users\\alice\\secret.png", "C:\\Users\\a", "c:/x", "C://x", "-o/home/alice/logo.png", "--out/home/a", "-oC:\\x", "a-/etc/x",
+        "://etc/passwd", "x://etc/passwd", "http:/etc/passwd", "https:///etc/passwd", "https:// /etc/passwd", "https://a.b/c?d=/etc/passwd", "FILE:///x", "a\n/etc/passwd", "a\t~/x",
+    ] { assert names_host_path(text) }
+    for text in [
+        "", "/", "~", "so...", "wait… what", "24/7", "and/or", "1 / 2", "16:9", "~5 min", "a ~ b", "well-known/path", "assets/my-logo/v-2.png", "./logo.png", "imágenes/día/1.png",
+        "https://example.com/a", "see https://example.com/~me/a-b/c.png now", "“https://example.com/a”", "HTTP://EXAMPLE.COM:80/a", "https://", "a -- b", "-1.5",
+    ] { assert !names_host_path(text) }
+    let plain = "{\"title\":\"24/7 and 16:9\",\"url\":\"https://example.com/a\",\"n\":1.50,\"asset\":\"assets/logo.png\",\"wait\":\"so...\"}"
+    let kept = recorded_film_params(text_params([("film", "a"), ("params_json", plain.clone())]))?
+    assert there(kept.lookup("params_json"))?.encode() == plain && there(kept.lookup("film"))?.as_str() == .Some("a")
+}
+
+// The system reads the real `PATH`, so this test starts itself again with another one.
+test "a film is rendered by the program on the path, and without one the job says what to do" {
+    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi, mix.MixFfi, zonda.https_client.HttpsFfi } {
+        if std.sys.Env.var("ZONDA_FILM_TEST") is .Some(root) {
+            let (project, config) = film_folders(root)?
+            let bin = std.path.join(root, "bin")
+            let settings = PlanSettings { folders: PluginFolders {}, default_config_dir: .Some(config.clone()), policy: zonda.tools.HttpEndpointPolicy.strict() }
+            let store = zonda.secrets.UserSecretStore.load_from_config_dir(config)?
+            let _ = store.set_secret("OTHER_KEY", JOB_SECRET)?
+            let _ = store.save_atomic(config)?
+            let listener = any_port()?
+            defer { std.sys.Net.close(move listener) ?? () }
+            let f = job_front()?
+            let real = std.sys.Fs.resolve(project)?
+            for bad in ["../x", "/etc/passwd", "--help"] {
+                assert told(mut f, listener, real, "run_media_tool", start_args("{\"tool_id\":\"${BLOODSHOT}\",\"params\":{\"film\":\"${bad}\"}}"), settings)?.contains("film")
+            }
+            assert f.media.queue.is_empty() && calls_of(bin) == ""
+            let params = "{\"$${env:HOME}\":\"e\",\"/home/me\":1,\"api_key\":\"k-123\",\"title\":\"Hi\",\"x ${JOB_SECRET}\":\"v\"}"
+            assert told(mut f, listener, real, "run_media_tool", start_args("{\"tool_id\":\"${BLOODSHOT}\",\"params\":{\"film\":\"logo\",\"params_json\":${params}}}"), settings)?.contains("\"job_id\":\"media-job-1\"")
+            assert f.media.queue.len() == 1
+            let spec = f.media.queue[0].clone()
+            let made = try_spec(spec.clone(), "200 OK", "{\"revision\":2}", || false)?
+            assert made.outcome is .Succeeded { .. } && made.assets == 1 && made.left == 0
+            let call = std.json.Value.parse(calls_of(bin))?
+            assert call.at(0)?.encode() == "[\"render\",\"logo\",\"OUT\",\"--params-json\",\"PARAMS\"]"
+            assert std.json.Value.parse(there(call.at(1)?.as_str())?)? == std.json.Value.parse(params)?
+
+            // What the job asked for is carried out, and the project then says how the film was made.
+            let asked = made.asked[std.bytes.find(std.bytes.of_str(made.asked), 0, made.asked.len(), b"\r\n\r\n") + 4..]
+            let tx = zonda.proto.Transaction.from_json_bytes(std.json.Cursor.new(std.bytes.of_str(asked)).field("transaction")?.raw()?)?
+            let project_store = zonda.engine.ProjectStore.open(real)?
+            let _ = project_store.commit(tx, "2026-01-01T00:00:00Z")?
+            let .Succeeded { asset_id, relative_path, .. } = made.outcome else { assert false; return }
+            let entry = there(provenance_of(zonda.doc.load_project_dir(real)?)?.entries.lookup(asset_id))?
+            assert entry.tool_id == BLOODSHOT && entry.relative_path == relative_path && entry.sanitized_params.len() == 2
+            assert there(entry.sanitized_params.lookup("film"))?.encode() == "\"logo\"" && there(entry.sanitized_params.lookup("params_json"))?.encode() == "{\"title\":\"Hi\"}"
+            let written = std.sys.Fs.read_text(std.path.join(real, "zonda.json"))?
+            for hidden in ["k-123", JOB_SECRET, "$${env:", "/home/me", root] { assert !written.contains(hidden) }
+
+            std.sys.Fs.remove(std.path.join(bin, "bloodshot"))?
+            let missing = try_spec(spec, "", "", || false)?
+            assert missing.outcome is .Failed { reason } && reason.contains("`bloodshot`, which is not on the PATH") && reason.contains("install `bloodshot`") && reason.contains("`backend.binary`")
+            assert missing.assets == 1 && missing.left == 0
+            return
+        }
+        let td = std.test.TempDir.with_prefix("zondad_film_run_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let bin = fake_bloodshot(td.path())?
+        let again = std.sys.command(std.sys.Fs.resolve("/proc/self/exe")?)
+        let args = std.text.from_utf8_lossy(std.sys.Fs.read("/proc/self/cmdline")?).split("\0")
+        // The last argument ends in a NUL too, so the last piece is empty.
+        again.args = args.slice(1, args.len() - 1)
+        again.env = .Some(["PATH=${bin}", "ZONDA_FILM_TEST=${td.path()}"])
+        assert std.sys.Process.run_status(again)?.status is .Code { code: 0 }
+    }
+}
+
+test "a film's tool is found for a transcription too, and refused for what it is" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("zondad_film_heard_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = timed_project(td.path(), "p")?
+        let d = desk_for(folder)?
+        let cache = std.sync.Shared.new_mutex<PluginCache>(PluginCache.new(false))
+        defer { std.sync.Shared.release_mutex<PluginCache>(move cache) }
+        for (tool, status, why) in [(BLOODSHOT, 400u16, "not a transcription tool"), ("none", 404u16, "none")] {
+            let body = "{\"project_dir\":${quoted(folder)},\"composition_id\":\"c\",\"language\":\"en\",\"media_id\":\"m\",\"tool_id\":\"${tool}\"}"
+            let work = EditWork { who: 0, turn: 0, request: posted(TRANSCRIBE_PATH, body), facts: Facts { pid: 1, stopping: false, config_dir: td.path().clone() } }
+            let .Err(e) = try d.plan_transcription(work, "", cache) else { assert false; return }
+            let reply = e.to_reply()
+            assert reply.status == status && reply.body.contains(why)
+        }
+    }
+}
+
+test "a program that can't be looked at is not called missing" {
+    provide { std.sys.Host } {
+        let missing = zonda.run_tool.RunToolError.Io { path: "p", kind: "NotFound", detail: "" }
+        assert program_problem("t", "p", missing).message.contains("not on the PATH")
+        let refused = program_problem("t", "p", .Io { path: "/x/p", kind: "PermissionDenied", detail: "permission denied" })
+        assert !refused.message.contains("PATH") && refused.message.contains("/x/p")
+    }
+}
+
+/// Asks the daemon at `door` for the job `id` until it ended, and answers its state.
+fn film_ended(door: OwnDoor, project: str, id: str) -> std.json.Value needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.Malformed, std.NotFound } {
+    for _ in 0..300 {
+        let (_, body) = door.post(MEDIA_GET_PATH, "{\"project_dir\":\"${project}\",\"job_id\":\"${id}\"}", 5_000) ?? fail std.Malformed { at: 0 }
+        let state = json_of(body)?.get("job")?.get("state")?
+        let name = state.get("state")?.as_str() ?? ""
+        if name != "queued" && name != "running" { return state }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    fail std.Malformed { at: 0 }
+}
+
+fn json_of(body: Vec<u8>) -> std.json.Value fails { std.Malformed } { std.json.Value.parse(std.text.from_utf8_lossy(body.view_of())) ?? fail std.Malformed { at: 0 } }
+
+/// Has the daemon start a film and answers the job's number.
+fn start_film(door: OwnDoor, project: str, params: str) -> str needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.Malformed, std.NotFound } {
+    let (_, body) = door.post(MEDIA_START_PATH, "{\"project_dir\":\"${project}\",\"tool_id\":\"${BLOODSHOT}\",\"params\":${params}}", 5_000) ?? fail std.Malformed { at: 0 }
+    there(json_of(body)?.get("job")?.get("job_id")?.as_str())?
+}
+
+/// The front door of the daemon that says in `file` where it is, once it does.
+fn film_door(file: str) -> OwnDoor needs { std.sys.Clock, std.sys.Fs } fails { std.Malformed, std.NotFound } {
+    let found = ""
+    for _ in 0..200 {
+        found = std.sys.Fs.read_text(file) ?? ""
+        if found != "" { break }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    let known = std.json.Value.parse(found) ?? fail std.Malformed { at: 0 }
+    let port = there(known.get("port")?.as_i64())?.to_u16()
+    OwnDoor { port, addr: std.sys.SocketAddr.localhost(port), token: there(known.get("token")?.as_str())? }
+}
+
+/// Needs `zondad` from `ZONDA_DAEMON_BIN`. Without it the test says so and passes.
+test "the daemon renders a film into the project, with its provenance, and refuses names that are none" {
+    provide { std.sys.Host } {
+        let zondad = std.sys.Env.var("ZONDA_DAEMON_BIN") ?? ""
+        if zondad == "" { std.sys.Stdio.eprintln("skipped, no zondad: set ZONDA_DAEMON_BIN"); return }
+        let td = std.test.TempDir.with_prefix("zondad_film_live_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let bin = fake_bloodshot(root)?
+        let (project, config) = film_folders(root)?
+        let cmd = std.sys.command(zondad)
+        cmd.args = ["--runtime-dir", "${root}/run", "--config-dir", config, "--projects-dir", "${root}/projects"]
+        cmd.env = .Some(["PATH=${bin}", "HOME=${root}"])
+        let daemon = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
+        defer { std.sys.IoChild.abort(move daemon) }
+        let door = film_door("${root}/run/daemon.json")?
+
+        for bad in bad_film_words() {
+            for params in ["{\"film\":\"${bad}\"}", "{\"film\":\"a\",\"from\":\"${bad}\"}", "{\"film\":\"a\",\"to\":\"${bad}\"}"] {
+                let (status, _) = door.post(MEDIA_START_PATH, "{\"project_dir\":\"${project}\",\"tool_id\":\"${BLOODSHOT}\",\"params\":${params}}", 5_000)?
+                assert status == 400
+            }
+        }
+        assert calls_of(bin) == ""
+
+        let id = start_film(door, project, "{\"film\":\"logo\",\"from\":\"f0\",\"to\":\"f12\",\"params_json\":{\"title\":\"Hi\",\"logo\":\"/home/me/logo.png\",\"token\":\"t-123\"}}")?
+        let ended = film_ended(door, project, id)?
+        assert ended.get("state")?.as_str() == .Some("succeeded")
+        let asset = there(ended.get("asset_id")?.as_str())?
+        assert calls_of(bin) == "[[\"render\",\"logo\",\"OUT\",\"--from\",\"f0\",\"--to\",\"f12\",\"--params-json\",\"PARAMS\"],\"{\\\"logo\\\":\\\"/home/me/logo.png\\\",\\\"title\\\":\\\"Hi\\\",\\\"token\\\":\\\"t-123\\\"}\"]\n"
+
+        let held = zonda.doc.load_project_dir(project)?
+        let media = there(held.media.lookup(asset))?
+        assert media.kind is .Video && media.asset_path == "assets/${asset}.mp4"
+        assert std.sys.Fs.read(std.path.join(project, media.asset_path))? == std.sys.Fs.read(std.path.join(bin, "film.mp4"))?
+        let entry = there(provenance_of(held)?.entries.lookup(asset))?
+        assert entry.tool_id == BLOODSHOT && entry.relative_path == media.asset_path && entry.sanitized_params.len() == 4
+        for (key, value) in [("film", "\"logo\""), ("from", "\"f0\""), ("to", "\"f12\""), ("params_json", "{\"logo\":\"[REDACTED]\",\"title\":\"Hi\"}")] { assert there(entry.sanitized_params.lookup(key))?.encode() == value }
+        let written = std.sys.Fs.read_text(std.path.join(project, "zonda.json"))?
+        assert !written.contains("t-123") && !written.contains("/home/me") && !written.contains(root)
+        assert count_files(std.path.join(project, ".zonda/cache/media_jobs")) == 0
+
+        let failed = film_ended(door, project, start_film(door, project, "{\"film\":\"broken\"}")?)?
+        assert there(failed.get("reason")?.as_str())?.contains("no film called broken")
+        assert calls_of(bin).ends_with("\n[[\"render\",\"broken\",\"OUT\"],null]\n")
+        assert count_files(std.path.join(project, "assets")) == 1 && count_files(std.path.join(project, ".zonda/cache/media_jobs")) == 0
+    }
+}
