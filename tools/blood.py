@@ -844,7 +844,9 @@ def ensure_harfbuzz(
                     "-w",
                     "-DHB_BUFFER_MAX_LEN_FACTOR=4",
                 ]
-                if not is_win:
+                if is_win:
+                    flags.append("-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH")
+                else:
                     flags.extend(["-fPIC", "-fvisibility=hidden", "-DHAVE_PTHREAD=1"])
 
                 build_env = os.environ.copy()
@@ -904,34 +906,128 @@ def ensure_harfbuzz(
     _write_text_atomic(stamp, f"{key} {file_stamp(dest)}\n")
 
 
+HUNK_HEADER_RE = re.compile(rb"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def _strip_patch_path(raw: bytes) -> str:
+    path_bytes = raw.split(b"\t", 1)[0].strip()
+    path_str = path_bytes.decode("utf-8", errors="strict")
+    if path_str == "/dev/null":
+        return path_str
+    parts = path_str.replace("\\", "/").split("/", 1)
+    if len(parts) != 2 or not parts[1]:
+        die(f"invalid -p1 path in patch: {path_str!r}")
+    return validate_archive_member(parts[1])
+
+
 def _apply_patch(target_dir: Path, patch_file: Path) -> None:
-    patch_bin = shutil.which("patch")
-    if patch_bin:
-        with patch_file.open("rb") as pf:
-            res = subprocess.run(
-                [patch_bin, "-p1", "--fuzz=0", "--batch", "--silent", "-d", str(target_dir)],
-                stdin=pf,
-            )
-            if res.returncode == 0:
-                return
-    git_bin = shutil.which("git")
-    if git_bin:
-        res = subprocess.run(
-            [
-                git_bin,
-                "-C",
-                str(target_dir),
-                "apply",
-                "--whitespace=nowarn",
-                str(patch_file),
-            ],
-            capture_output=True,
-            text=True,
-        )
-        if res.returncode == 0:
-            return
-        die(f"failed to apply {patch_file.name}: {res.stderr.strip()}")
-    die(f"missing `patch` or `git` to apply {patch_file.name}")
+    """Apply a unified diff (-p1, fuzz=0) in pure Python without external `patch`/`git`."""
+    raw_lines = [line.rstrip(b"\r\n") for line in patch_file.read_bytes().splitlines(keepends=True)]
+    n = len(raw_lines)
+    i = 0
+    files_patched = 0
+    root_resolved = target_dir.resolve()
+
+    while i < n:
+        line = raw_lines[i]
+        if not line.startswith(b"--- "):
+            i += 1
+            continue
+        if i + 1 >= n or not raw_lines[i + 1].startswith(b"+++ "):
+            die(f"malformed patch header at line {i + 1} in {patch_file.name}")
+
+        old_rel = _strip_patch_path(raw_lines[i][4:])
+        new_rel = _strip_patch_path(raw_lines[i + 1][4:])
+        i += 2
+
+        if old_rel == "/dev/null" or new_rel == "/dev/null" or old_rel != new_rel:
+            die(f"unsupported file creation/deletion/rename in {patch_file.name}: {old_rel} -> {new_rel}")
+
+        target = (target_dir / Path(new_rel)).resolve()
+        if not is_under(target, root_resolved) or not target.is_file():
+            die(f"patch target missing or outside root: {new_rel}")
+
+        hunks: list[tuple[int, int, int, int, list[bytes], list[bytes], bool | None]] = []
+        while i < n and raw_lines[i].startswith(b"@@ "):
+            m = HUNK_HEADER_RE.match(raw_lines[i])
+            if not m:
+                die(f"malformed hunk header at line {i + 1} in {patch_file.name}: {raw_lines[i]!r}")
+            old_start = int(m.group(1))
+            old_count = int(m.group(2)) if m.group(2) is not None else 1
+            new_start = int(m.group(3))
+            new_count = int(m.group(4)) if m.group(4) is not None else 1
+            i += 1
+
+            old_lines: list[bytes] = []
+            new_lines: list[bytes] = []
+            last_tag: bytes | None = None
+            new_trailing_nl: bool | None = None
+
+            while len(old_lines) < old_count or len(new_lines) < new_count:
+                if i >= n:
+                    die(f"unexpected EOF inside hunk for {new_rel} in {patch_file.name}")
+                hl = raw_lines[i]
+                if hl.startswith(b" "):
+                    content = hl[1:]
+                    old_lines.append(content)
+                    new_lines.append(content)
+                    last_tag = b" "
+                elif hl == b"":
+                    old_lines.append(b"")
+                    new_lines.append(b"")
+                    last_tag = b" "
+                elif hl.startswith(b"-"):
+                    old_lines.append(hl[1:])
+                    last_tag = b"-"
+                elif hl.startswith(b"+"):
+                    new_lines.append(hl[1:])
+                    last_tag = b"+"
+                elif hl.startswith(b"\\"):
+                    if last_tag in (b"+", b" "):
+                        new_trailing_nl = False
+                else:
+                    die(f"unexpected hunk line at line {i + 1} for {new_rel}: {hl!r}")
+                i += 1
+
+            while i < n and raw_lines[i].startswith(b"\\"):
+                if last_tag in (b"+", b" "):
+                    new_trailing_nl = False
+                i += 1
+
+            if len(old_lines) != old_count or len(new_lines) != new_count:
+                die(
+                    f"hunk line count mismatch for {new_rel} in {patch_file.name}: "
+                    f"expected -{old_count}/+{new_count}, got -{len(old_lines)}/+{len(new_lines)}"
+                )
+            hunks.append((old_start, old_count, new_start, new_count, old_lines, new_lines, new_trailing_nl))
+
+        if not hunks:
+            die(f"patch entry for {new_rel} has no hunks in {patch_file.name}")
+
+        orig_bytes = target.read_bytes()
+        eol = b"\r\n" if b"\r\n" in orig_bytes else b"\n"
+        had_trailing_nl = orig_bytes.endswith(b"\n")
+        file_lines = [l.rstrip(b"\r\n") for l in orig_bytes.splitlines(keepends=True)]
+
+        delta = 0
+        for h_idx, (old_start, old_count, _new_start, _new_count, old_lines, new_lines, new_trailing_nl) in enumerate(hunks, 1):
+            start_idx = (old_start - 1) + delta if old_start > 0 else 0
+            if start_idx < 0 or start_idx + old_count > len(file_lines):
+                die(f"hunk #{h_idx} out of bounds for {new_rel} (line {old_start}, len {len(file_lines)})")
+            actual_slice = file_lines[start_idx : start_idx + old_count]
+            if actual_slice != old_lines:
+                die(f"hunk #{h_idx} context mismatch (fuzz=0) for {new_rel} at line {old_start}")
+            file_lines[start_idx : start_idx + old_count] = new_lines
+            delta += len(new_lines) - old_count
+            if new_trailing_nl is not None and start_idx + len(new_lines) == len(file_lines):
+                had_trailing_nl = new_trailing_nl
+
+        out_bytes = eol.join(file_lines) + (eol if (had_trailing_nl and file_lines) else b"")
+        target.write_bytes(out_bytes)
+        files_patched += 1
+
+    if files_patched == 0:
+        die(f"no file diffs found in {patch_file.name}")
 
 
 def _write_text_atomic(path: Path, text: str) -> None:

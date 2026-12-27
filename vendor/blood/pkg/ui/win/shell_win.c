@@ -445,11 +445,6 @@ void ui_win_dialog_set_close_hook(UiWinDialogCloseHook on_close) {
     ReleaseSRWLockExclusive(&g_win_dialog_hook_lock);
 }
 
-bool ui_win_shell_alive(uint64_t host) {
-    BORROW_SHELL(s, host);
-    return s != NULL;
-}
-
 static uint64_t qpc_to_mono_ns(uint64_t ticks, uint64_t freq) {
     if (freq == 0uLL) return 0uLL;
     uint64_t sec = ticks / freq;
@@ -458,6 +453,11 @@ static uint64_t qpc_to_mono_ns(uint64_t ticks, uint64_t freq) {
 }
 
 #define BORROW_SHELL(var, host) UI_HOST_BORROW(WinShell, var, &g_shells, (host))
+
+bool ui_win_shell_alive(uint64_t host) {
+    BORROW_SHELL(s, host);
+    return s != NULL;
+}
 
 // Per-thread creation context: during CreateWindowExW the shell is not yet published in
 // g_shells, so blood_win_wndproc resolves it from this thread-local pair until alloc succeeds.

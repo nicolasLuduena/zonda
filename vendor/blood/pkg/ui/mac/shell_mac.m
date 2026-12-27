@@ -235,11 +235,6 @@ void ui_mac_dialog_set_close_hook(UiMacDialogCloseHook on_close) {
     atomic_store_explicit(&g_mac_dialog_close_hook, on_close, memory_order_release);
 }
 
-bool ui_mac_shell_alive(uint64_t host) {
-    BORROW_SHELL(s, host);
-    return s != NULL;
-}
-
 _Static_assert((UI_COMMIT_COMPOSED & UI_MOD_REPEAT) == 0u, "UI_COMMIT_COMPOSED/UI_MOD_REPEAT overlap");
 
 static void finish_close_shell(MacShell *s);
@@ -294,6 +289,11 @@ static inline void shell_borrow_cleanup(MacShell **sp) {
 
 #define BORROW_SHELL(var, host) \
     MacShell *var __attribute__((cleanup(shell_borrow_cleanup))) = borrow_shell(host)
+
+bool ui_mac_shell_alive(uint64_t host) {
+    BORROW_SHELL(s, host);
+    return s != NULL;
+}
 
 static bool mac_live_enter(uint64_t host) {
     BORROW_SHELL(s, host);
