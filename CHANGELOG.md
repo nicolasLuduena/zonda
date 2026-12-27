@@ -2,6 +2,21 @@
 
 All notable user-facing changes to Zonda are recorded in this file via [`.changesets/`](.changesets/README.md).
 
+## [0.7.0] - 2026-12-27
+
+### Features
+
+- Upgraded both realtime playback and MP4 export audio mixing to bandlimited Blackman-sinc resampling, added BS.1770-4 loudness mastering, true-peak limiting, sidechain ducking, and declick processing, and upgraded keyframes, motion presets, and handheld camera drift with closed-form spring/Bezier easing and seeded multi-octave noise (#462).
+- Added static-frame deduplication in timed MP4 exports to skip redundant GPU renders and readbacks on unchanged frames while preserving bit-for-bit identical output and sample-accurate A/V sync (#461).
+- Connecting Claude, ChatGPT (Codex), Gemini, or OpenCode now works out of the box on clean machines without installing Node.js or npm separately. Zonda automatically downloads and verifies a private, pinned Node.js LTS runtime (`v26.15.1`) and native agent binaries with SHA-256 verification and hardened archive extraction (#456).
+
+### Fixes & Improvements
+
+- Separated build, signing, verification, and publishing trust boundaries in the release workflow and hardened Windows FFmpeg and libcurl dynamic linking with `/DELAYLOAD` import libraries and isolated `System32`-only verification (#472).
+- Resolved 16 correctness, C memory-safety, and GPU resource-leak bugs across video decoding, offscreen rendering, encoding, and text/timeline components, backed by C sanitizer suites and 60-minute studio soak hardening (#437, #406).
+- Hardened media tool output reading against symlink TOCTOU swaps, tightened ACP/Windows path traversal and plugin manifest validation, serialized managed agent upgrades with install locks, and fixed parser and bounds edge cases across core packages (#434, #433).
+- Fixed Remove Background command routing, localized ACP session guidance, popover viewport clamping, external edit conflict handling in Copy Docs, media panel reconnect cleanup, and daemon HTTP error mapping (#435).
+
 ## [0.6.0] - 2026-12-27
 
 ### Features
