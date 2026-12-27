@@ -3,9 +3,13 @@
 These two programs check that Blood's `zondad` loses no edit and tells everyone of each.
 
 ```
-cd blood && tools/blood build zondad.main -o out/zondad && tools/blood build zonda_cli.main -o out/zonda
+tools/build-bin zondad.main -o out/zondad
+tools/build-bin zonda_cli.main -o out/zonda
+tools/build-bin zonda_ui.main -o out/zonda_ui
+tools/build-bin mock_acp.main -o out/zonda-mock-acp
 harness/soak/run check out/zondad
 tools/heavy harness/soak/run soak out/zondad --minutes 10 --cli out/zonda
+harness/soak/run studio out/zondad --ui out/zonda_ui --mock-acp out/zonda-mock-acp --minutes 60 --out out/soak-60m
 ```
 
 `check` takes about 60 steps with one client: edits, undo, snapshots, transcripts, an agent's edit and
