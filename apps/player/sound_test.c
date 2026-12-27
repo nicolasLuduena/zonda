@@ -1,7 +1,9 @@
-// Tests of sound.c's ring and marks without a sound server (run by sound_tests.blood).
-#include "sound.c"
-
-#include <pthread.h>
+// Tests of sound_ring.c's ring and marks (and sound_linux.c's output tracking on Linux)
+// without a sound server (run by sound_tests.blood).
+#include "sound_ring.c"
+#ifdef __linux__
+#include "sound_linux.c"
+#endif
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "line %d: %s\n", __LINE__, #x); return 1; } } while (0)
 
@@ -47,7 +49,7 @@ static int plays_and_skips_no_further_than_its_cue(void) {
     CHECK(S.read == 100 && out[199] > 0 && out[200] == 0);
     two_cues(100);
     S.next_ns = 1;
-    play(out, 512, 1000 * MS);
+    play(out, 512, 1000 * SOUND_MS);
     CHECK(S.read == 100 && out[0] == 0);
     return 0;
 }
@@ -108,9 +110,11 @@ static void *write_marks(void *arg) {
     return NULL;
 }
 static int marks_are_whole(void) {
-    pthread_t thread;
+    memset(&S, 0, sizeof(S));
+    over = false;
+    zonda_thread_t thread;
     uint64_t at, last = 0;
-    bool ok = pthread_create(&thread, NULL, write_marks, NULL) == 0;
+    bool ok = zonda_thread_create(&thread, write_marks, NULL) == 0;
     CHECK(ok);
     for (int i = 0; i < 2000000 && ok; i++) {
         uint64_t cue = marked(&S.wanted, &at);
@@ -118,33 +122,57 @@ static int marks_are_whole(void) {
         last = cue;
     }
     over = true;
-    pthread_join(thread, NULL);
+    zonda_thread_join(thread);
     CHECK(ok);
     return 0;
 }
 
 static uint64_t heard_from(char *name) {
-    memset(name, 0, NAME_BYTES);
-    return player_sound_output((uint8_t *)name, NAME_BYTES);
+    memset(name, 0, SOUND_NAME_BYTES);
+    return player_sound_output((uint8_t *)name, SOUND_NAME_BYTES);
 }
 
 static int names_the_output_only_while_it_is_known(void) {
-    char name[NAME_BYTES];
+    char name[SOUND_NAME_BYTES];
     memset(&S, 0, sizeof(S));
     CHECK(heard_from(name) == 0);
+#ifdef __linux__
+    memset(&PW, 0, sizeof(PW));
     struct spa_dict_item items[] = { { PW_KEY_MEDIA_CLASS, "Audio/Sink" }, { PW_KEY_NODE_DESCRIPTION, "Speaker" } };
     struct spa_dict props = { 0, 2, items };
     on_global(NULL, 7, 0, PW_TYPE_INTERFACE_Node, 0, &props);
     CHECK(heard_from(name) == 0); // it is there, but the sound doesn't go to it
-    S.feeds[0] = (Feed){ 9, 7 };
+    PW.feeds[0] = (Feed){ 9, 7 };
     tell_output();
     CHECK(heard_from(name) == 7 && strcmp(name, "Speaker") == 0);
     on_registry_gone(NULL); // the server went away
-    CHECK(heard_from(name) == 0 && !S.outputs[0].id && !S.feeds[0].link);
+    CHECK(heard_from(name) == 0 && !PW.outputs[0].id && !PW.feeds[0].link);
+#else
+    sound_ring_set_output_name("Speaker");
+    CHECK(heard_from(name) == 7 && strcmp(name, "Speaker") == 0);
+    sound_ring_set_output_name(NULL);
+    CHECK(heard_from(name) == 0);
+#endif
+    return 0;
+}
+
+static int render_advances_clock_and_plays(void) {
+    sound_ring_reset(false);
+    player_sound_volume(1000);
+    ring_cue(1);
+    fill(1024, 0.5f);
+    uint64_t t0 = zonda_mono_ns();
+    player_sound_play(1, t0);
+    sound_ring_render(out, 512, t0);
+    uint64_t sample = 999, ns = 0;
+    CHECK(player_sound_heard(1, &sample, &ns) == 1 && sample == 0 && ns == t0);
+    CHECK(player_sound_free_ns() > t0);
+    CHECK(out[511 * 2] > 0.49f);
     return 0;
 }
 
 int main(void) {
     return fades_out_before_the_next_cue() | plays_and_skips_no_further_than_its_cue() | never_reads_back() |
-        turns_down_without_a_step() | starts_as_loud_as_asked() | counts_long_times() | names_the_output_only_while_it_is_known() | marks_are_whole();
+        turns_down_without_a_step() | starts_as_loud_as_asked() | counts_long_times() |
+        names_the_output_only_while_it_is_known() | render_advances_clock_and_plays() | marks_are_whole();
 }

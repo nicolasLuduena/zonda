@@ -112,13 +112,24 @@ typedef struct BloodDCompDevice BloodDCompDevice;
 typedef struct BloodDCompTarget BloodDCompTarget;
 typedef struct BloodDCompVisual BloodDCompVisual;
 
+typedef struct BloodDCompFrameStatistics {
+    LARGE_INTEGER lastFrameTime;
+    struct {
+        UINT Numerator;
+        UINT Denominator;
+    } currentCompositionRate;
+    LARGE_INTEGER currentTime;
+    LARGE_INTEGER timeFrequency;
+    LARGE_INTEGER nextEstimatedFrameTime;
+} BloodDCompFrameStatistics;
+
 typedef struct BloodDCompDeviceVtbl {
     HRESULT (STDMETHODCALLTYPE *QueryInterface)(BloodDCompDevice *, REFIID, void **);
     ULONG   (STDMETHODCALLTYPE *AddRef)(BloodDCompDevice *);
     ULONG   (STDMETHODCALLTYPE *Release)(BloodDCompDevice *);
     HRESULT (STDMETHODCALLTYPE *Commit)(BloodDCompDevice *);
     HRESULT (STDMETHODCALLTYPE *WaitForCommitCompletion)(BloodDCompDevice *);
-    HRESULT (STDMETHODCALLTYPE *GetFrameStatistics)(BloodDCompDevice *, void *);
+    HRESULT (STDMETHODCALLTYPE *GetFrameStatistics)(BloodDCompDevice *, BloodDCompFrameStatistics *);
     HRESULT (STDMETHODCALLTYPE *CreateTargetForHwnd)(BloodDCompDevice *, HWND, BOOL, BloodDCompTarget **);
     HRESULT (STDMETHODCALLTYPE *CreateVisual)(BloodDCompDevice *, BloodDCompVisual **);
 } BloodDCompDeviceVtbl;
@@ -344,6 +355,7 @@ typedef struct WinShell {
     bool              in_fullscreen_toggle;
     bool              screen_share_private;
     bool              mouse_tracked;
+    uint8_t           mouse_buttons_down; // Bitmask: 1=Left, 2=Right, 4=Middle for capture tracking.
     bool              focused;
     bool              has_origin;
     bool              theme_light;
@@ -424,8 +436,28 @@ typedef struct WinShell {
 } WinShell;
 
 static UiHostTable g_shells = UI_HOST_TABLE_INIT;
+static SRWLOCK              g_win_dialog_hook_lock = SRWLOCK_INIT;
+static UiWinDialogCloseHook g_win_dialog_close_hook = NULL;
+
+void ui_win_dialog_set_close_hook(UiWinDialogCloseHook on_close) {
+    AcquireSRWLockExclusive(&g_win_dialog_hook_lock);
+    g_win_dialog_close_hook = on_close;
+    ReleaseSRWLockExclusive(&g_win_dialog_hook_lock);
+}
+
+static uint64_t qpc_to_mono_ns(uint64_t ticks, uint64_t freq) {
+    if (freq == 0uLL) return 0uLL;
+    uint64_t sec = ticks / freq;
+    uint64_t rem = ticks % freq;
+    return sec * 1000000000uLL + (rem * 1000000000uLL) / freq;
+}
 
 #define BORROW_SHELL(var, host) UI_HOST_BORROW(WinShell, var, &g_shells, (host))
+
+bool ui_win_shell_alive(uint64_t host) {
+    BORROW_SHELL(s, host);
+    return s != NULL;
+}
 
 // Per-thread creation context: during CreateWindowExW the shell is not yet published in
 // g_shells, so blood_win_wndproc resolves it from this thread-local pair until alloc succeeds.
@@ -1422,15 +1454,24 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             }
             return 0;
 
-        // Primary button only until the host event wire carries button identity (matches macOS/X11/Wayland).
-        case WM_LBUTTONDOWN: {
+        case WM_CAPTURECHANGED:
+        case WM_CANCELMODE:
+            s->mouse_buttons_down = 0u;
+            return 0;
+
+        case WM_LBUTTONDOWN:
+        case WM_RBUTTONDOWN:
+        case WM_MBUTTONDOWN: {
+            uint8_t mask = (msg == WM_RBUTTONDOWN) ? 2u : ((msg == WM_MBUTTONDOWN) ? 4u : 1u);
+            uint32_t btn_bits = (msg == WM_RBUTTONDOWN) ? (1u << 16) : ((msg == WM_MBUTTONDOWN) ? (2u << 16) : 0u);
+            s->mouse_buttons_down |= mask;
             SetCapture(hwnd);
             float es = effective_scale(s);
             double x_pt = (double)win_lparam_x(lp) / (double)es;
             double y_pt = (double)win_lparam_y(lp) / (double)es;
             (void)push_event_shell(s, (HostEvent){
                 .kind = EV_DOWN,
-                .mods = win_current_mods(),
+                .mods = win_current_mods() | btn_bits,
                 .a = clamp_fp16(x_pt),
                 .b = clamp_fp16(y_pt),
                 .t_ns = mono_ns(),
@@ -1438,14 +1479,19 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             return 0;
         }
 
-        case WM_LBUTTONUP: {
-            if (GetCapture() == hwnd) ReleaseCapture();
+        case WM_LBUTTONUP:
+        case WM_RBUTTONUP:
+        case WM_MBUTTONUP: {
+            uint8_t mask = (msg == WM_RBUTTONUP) ? 2u : ((msg == WM_MBUTTONUP) ? 4u : 1u);
+            uint32_t btn_bits = (msg == WM_RBUTTONUP) ? (1u << 16) : ((msg == WM_MBUTTONUP) ? (2u << 16) : 0u);
+            s->mouse_buttons_down &= (uint8_t)~mask;
+            if (s->mouse_buttons_down == 0u && GetCapture() == hwnd) ReleaseCapture();
             float es = effective_scale(s);
             double x_pt = (double)win_lparam_x(lp) / (double)es;
             double y_pt = (double)win_lparam_y(lp) / (double)es;
             (void)push_event_shell(s, (HostEvent){
                 .kind = EV_UP,
-                .mods = win_current_mods(),
+                .mods = win_current_mods() | btn_bits,
                 .a = clamp_fp16(x_pt),
                 .b = clamp_fp16(y_pt),
                 .t_ns = mono_ns(),
@@ -2427,6 +2473,10 @@ uint64_t blood_ui_close(uint64_t host) {
         SetLastError(ERROR_ACCESS_DENIED);
         return UI_CLOSE_WRONG_THREAD;
     }
+    AcquireSRWLockShared(&g_win_dialog_hook_lock);
+    UiWinDialogCloseHook hook = g_win_dialog_close_hook;
+    ReleaseSRWLockShared(&g_win_dialog_hook_lock);
+    if (hook) hook(host);
     // Re-entrant close while this thread holds BORROW_SHELL (e.g. inside WM_SIZE -> tl_win_live_fn)
     // defers teardown until the outermost borrow ends instead of self-deadlocking.
     (void)ui_host_table_close(&g_shells, host, wake_shell_for_close, close_shell_deferred);
@@ -3489,6 +3539,14 @@ uint64_t blood_ui_font(uint64_t host, uint64_t face, const uint8_t *spec, uint64
     return ui_gpu_register_face(s->gpu, (uint32_t)face, spec, spec_len, (uint32_t)(weight > 4uLL ? 4u : weight)) ? 1uLL : 0uLL;
 }
 
+uint64_t blood_ui_font_bytes(
+    uint64_t host, uint64_t face, const uint8_t *bytes, uint64_t bytes_len, uint64_t weight
+) {
+    BORROW_SHELL(s, host);
+    if (!s || !s->gpu || face < UI_FACE_USER || face >= UI_FACE_SLOTS || !bytes || bytes_len == 0uLL) return 0uLL;
+    return ui_gpu_register_face_bytes(s->gpu, (uint32_t)face, bytes, bytes_len, (uint32_t)(weight > 4uLL ? 4u : weight)) ? 1uLL : 0uLL;
+}
+
 // 14. blood_ui_measure_text
 float blood_ui_measure_text(
     uint64_t host, const uint8_t *text, uint64_t text_len, float size_pt, uint64_t weight,
@@ -3656,6 +3714,70 @@ uint64_t blood_ui_upload_external_pixels(
         s->gpu, (uint32_t)slot, pixels, pixels_len,
         (uint32_t)w, (uint32_t)h, (uint32_t)row_bytes, (uint32_t)order
     ) ? 1uLL : 0uLL;
+}
+
+uint64_t blood_ui_upload_external_premul(
+    uint64_t host, uint64_t slot, const uint8_t *pixels, uint64_t pixels_len,
+    uint64_t w, uint64_t h, uint64_t row_bytes
+) {
+    BORROW_SHELL(s, host);
+    if (!s || !s->gpu || slot == 0uLL || slot > UI_MAX_EXTERNAL
+        || w > UINT32_MAX || h > UINT32_MAX || row_bytes > UINT32_MAX) {
+        return 0uLL;
+    }
+    return ui_gpu_upload_external_premul(
+        s->gpu, (uint32_t)slot, pixels, pixels_len,
+        (uint32_t)w, (uint32_t)h, (uint32_t)row_bytes
+    ) ? 1uLL : 0uLL;
+}
+
+uint64_t blood_ui_upload_external_yuv420(
+    uint64_t host, uint64_t slot, const uint8_t *const planes[3], const uint32_t strides[3], uint32_t w, uint32_t h
+) {
+    BORROW_SHELL(s, host);
+    if (!s || !s->gpu || slot == 0uLL || slot > UI_MAX_EXTERNAL) return 0uLL;
+    return ui_gpu_upload_external_yuv420(s->gpu, (uint32_t)slot, planes, strides, w, h) ? 1uLL : 0uLL;
+}
+
+uint64_t blood_ui_next_shown_ns(uint64_t host, uint64_t *refresh_ns) {
+    if (refresh_ns) *refresh_ns = 0uLL;
+    BORROW_SHELL(s, host);
+    if (!s || s->headless) return 0uLL;
+    if (s->dcomp_dev) {
+        BloodDCompFrameStatistics fs;
+        memset(&fs, 0, sizeof(fs));
+        if (SUCCEEDED(s->dcomp_dev->lpVtbl->GetFrameStatistics(s->dcomp_dev, &fs))
+            && fs.timeFrequency.QuadPart > 0
+            && fs.nextEstimatedFrameTime.QuadPart > 0) {
+            uint64_t freq = (uint64_t)fs.timeFrequency.QuadPart;
+            uint64_t refresh = 0uLL;
+            if (fs.currentCompositionRate.Numerator > 0u && fs.currentCompositionRate.Denominator > 0u) {
+                refresh = (1000000000uLL * (uint64_t)fs.currentCompositionRate.Denominator)
+                        / (uint64_t)fs.currentCompositionRate.Numerator;
+            }
+            uint64_t shown_ns = qpc_to_mono_ns((uint64_t)fs.nextEstimatedFrameTime.QuadPart, freq);
+            if (refresh_ns) *refresh_ns = refresh;
+            return shown_ns;
+        }
+    }
+    ensure_qpc_init();
+    if (g_qpc_freq.QuadPart <= 0) return 0uLL;
+    DWM_TIMING_INFO ti;
+    memset(&ti, 0, sizeof(ti));
+    ti.cbSize = sizeof(ti);
+    if (SUCCEEDED(DwmGetCompositionTimingInfo(NULL, &ti)) && ti.qpcVBlank > 0uLL) {
+        uint64_t freq = (uint64_t)g_qpc_freq.QuadPart;
+        uint64_t refresh = ti.qpcRefreshPeriod > 0uLL ? qpc_to_mono_ns(ti.qpcRefreshPeriod, freq) : 0uLL;
+        uint64_t vblank = qpc_to_mono_ns(ti.qpcVBlank, freq);
+        uint64_t now = mono_ns();
+        if (refresh > 0uLL && vblank <= now) {
+            uint64_t steps = ((now - vblank) / refresh) + 1uLL;
+            vblank += steps * refresh;
+        }
+        if (refresh_ns) *refresh_ns = refresh;
+        return vblank;
+    }
+    return 0uLL;
 }
 
 // 27. blood_ui_clear_external_texture

@@ -1,16 +1,18 @@
 // What decode.c and sound.c share. Blood decides which clip, frame and sample is due (player.blood);
 // the C here turns files into pictures and samples, and hands both to the GPU and the speaker.
 #pragma once
+#include "../platform_compat.h"
 #include <stdbool.h>
 #include <stdint.h>
-#include <time.h>
 
 #define SOUND_RATE 48000
 
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
+
 static inline uint64_t mono_ns(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (uint64_t)t.tv_sec * 1000000000uLL + (uint64_t)t.tv_nsec;
+    return zonda_mono_ns();
 }
 
 // The ring of samples between the sound decoder and the speaker. Its writer is one thread.

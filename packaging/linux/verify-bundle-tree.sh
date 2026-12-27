@@ -78,6 +78,7 @@ done
 log "checking required third-party notices and license manifests"
 doc="${ROOT}/share/doc/zonda-ui"
 for req in \
+  LICENSE \
   THIRD-PARTY-NOTICES.md \
   BLOOD-LICENSE.txt \
   BLOOD-THIRD-PARTY-NOTICES.md \

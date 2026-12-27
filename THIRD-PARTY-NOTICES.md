@@ -4,6 +4,28 @@ Works of others that are part of Zonda's own programs. What comes with the Blood
 [pkg/vendor/THIRD-PARTY-NOTICES.md](pkg/vendor/THIRD-PARTY-NOTICES.md) and
 [vendor/blood/THIRD-PARTY-NOTICES.md](vendor/blood/THIRD-PARTY-NOTICES.md).
 
+## FFmpeg — GNU Lesser General Public License (LGPL)
+
+Prebuilt Zonda releases dynamically link LGPL-only FFmpeg shared libraries (built without `--enable-gpl`,
+without `--enable-nonfree`, and without GPL codecs such as `libx264` or `libx265`). Full license terms
+accompany every prebuilt release bundle as `LICENSE-FFMPEG.txt`; see
+[docs/adr/0006-ffmpeg-release-licensing.md](docs/adr/0006-ffmpeg-release-licensing.md) for exact configure
+flags and per-platform build provenance.
+
+- **Linux x64 & macOS arm64:** FFmpeg 9.0.2 (LGPLv3 on Linux x64 via `--enable-version3` for Apache-2.0
+  `libopencore-amrnb`; LGPLv2.1+ on macOS arm64)
+  - Source: <https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz>
+  - SHA-256: `8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e`
+- **Windows x64:** FFmpeg 9.1 LGPL shared build (`FFmpeg-Builds` `autobuild-2026-11-30-12-45`, LGPLv3)
+  - Release archive: <https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n9.1-7-gb19b76de55-win64-lgpl-shared-9.1.zip>
+  - SHA-256: `6a8af335105d39a89a4314b03d913e5e2d37a54301ba3c88e9d4a02b04fdced7`
+  - Upstream FFmpeg source: <https://ffmpeg.org/download.html>
+- **Cisco OpenH264:** Dynamically linked by LGPL FFmpeg as the software H.264 encoder fallback under the
+  BSD-2-Clause License (<https://github.com/cisco/openh264>).
+- **Linux release manifest:** Each Linux release bundle also includes generated `LICENSES-MANIFEST.md`,
+  `LICENSES-MANIFEST.json`, and `FFMPEG-BUILD-INFO.txt` under `share/doc/zonda-ui/` listing the exact
+  linked FFmpeg configure flags and every bundled shared library.
+
 ## Noto Color Emoji — SIL Open Font License 1.1
 
 `apps/text/fonts/Noto-COLRv1.ttf` draws the emojis of a project's texts. It is version 2.051, unchanged.
@@ -79,17 +101,6 @@ Linux `.AppImage` releases prepend the official pinned `AppImage/type2-runtime` 
 - Copyright (c) 2004-2025 Simon Peter and AppImage contributors
 - Source: <https://github.com/AppImage/type2-runtime/releases/tag/20251108>
 - Licensed under the MIT License (text below).
-
-## FFmpeg and Bundled Shared Libraries
-
-Linux prebuilt bundles ship FFmpeg shared libraries (`libavcodec`, `libavformat`, `libavutil`,
-`libswscale`, `libswresample`) and the codec/support libraries that only FFmpeg needs. The exact
-FFmpeg version, configure flags (LGPL / GPL / GPLv3 / nonfree), enabled codec libraries, and
-per-library license inventory for a given build are generated into `LICENSES-MANIFEST.md` and
-`FFMPEG-BUILD-INFO.txt` inside each release bundle (`share/doc/zonda-ui/`).
-
-Distribution terms for prebuilt FFmpeg binaries are governed by
-`docs/adr/0004-ffmpeg-packaging-and-licensing.md` and `docs/blood/adr/0009-linux-bundles.md`.
 
 ## Bloodshot — MIT License
 

@@ -23,6 +23,7 @@
 
 #if UI_LINUX_HAS_WGPU && UI_LINUX_MEASURE_DIRECT_HB
 static void ui_measure_note_face(const UiText *t, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight, bool registered);
+static void ui_measure_note_face_bytes(const UiText *t, uint32_t face, const uint8_t *bytes, uint64_t len, bool registered);
 static void ui_measure_forget_text(const UiText *t);
 #endif
 
@@ -933,6 +934,15 @@ bool ui_gpu_register_face(UiGpu *g, uint32_t face, const uint8_t *spec, uint64_t
     return ok;
 }
 
+bool ui_gpu_register_face_bytes(UiGpu *g, uint32_t face, const uint8_t *bytes, uint64_t len, uint32_t weight) {
+    if (!g) return false;
+    bool ok = ui_text_register_face_bytes(g->text, face, bytes, len, weight);
+#if UI_LINUX_MEASURE_DIRECT_HB
+    ui_measure_note_face_bytes(g->text, face, bytes, len, ok);
+#endif
+    return ok;
+}
+
 static void drop_image(Image *im) {
     if (im->group) wgpuBindGroupRelease(im->group);
     if (im->view) wgpuTextureViewRelease(im->view);
@@ -1049,6 +1059,57 @@ bool ui_gpu_upload_external_rgba(UiGpu *g, uint32_t slot, const uint8_t *px, uin
     if (slot == 0 || slot > UI_MAX_EXTERNAL) return false;
     return upload_rgba8(g, UI_IMAGE_EXTERNAL | slot, px, len, w, h, row_bytes,
                         bgra ? WGPUTextureFormat_BGRA8UnormSrgb : WGPUTextureFormat_RGBA8UnormSrgb) != 0;
+}
+
+bool ui_gpu_upload_external_premul(UiGpu *g, uint32_t slot, const uint8_t *px, uint64_t len, uint32_t w, uint32_t h, uint64_t row_bytes) {
+    if (!g || !g->device || is_device_lost(g) || slot == 0 || slot > UI_MAX_EXTERNAL ||
+        !px || w == 0 || h == 0 || w > g->max_dim || h > g->max_dim) return false;
+    uint64_t min_row = (uint64_t)w * 4u;
+    if (row_bytes < min_row || row_bytes > UINT32_MAX) return false;
+    uint64_t need = row_bytes * (uint64_t)(h - 1u) + min_row;
+    if (need > len) return false;
+    Image *im = &g->images[MAX_IMAGES + slot - 1u];
+    bool same = im->pso == g->app_pso && im->tex != NULL && im->w == w && im->h == h;
+    bool failed = false;
+    push_scopes(g);
+    Image next = { 0 };
+    if (same) {
+        next = *im;
+    } else {
+        WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
+        td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
+        td.size = (WGPUExtent3D){ w, h, 1 };
+        td.format = WGPUTextureFormat_BGRA8Unorm;
+        next.pso = g->app_pso;
+        next.w = w;
+        next.h = h;
+        next.tex = wgpuDeviceCreateTexture(g->device, &td);
+        next.view = next.tex ? wgpuTextureCreateView(next.tex, NULL) : NULL;
+        WGPUBindGroupEntry be[2] = {
+            { .binding = 0, .textureView = next.view },
+            { .binding = 1, .sampler = g->linear },
+        };
+        WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+        bgd.layout = g->image_bgl; bgd.entryCount = 2; bgd.entries = be;
+        next.group = next.view ? wgpuDeviceCreateBindGroup(g->device, &bgd) : NULL;
+    }
+    if (next.group && next.tex) {
+        WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+        dst.texture = next.tex;
+        WGPUTexelCopyBufferLayout lay = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
+        lay.bytesPerRow = (uint32_t)row_bytes;
+        lay.rowsPerImage = h;
+        WGPUExtent3D ext = { w, h, 1 };
+        wgpuQueueWriteTexture(g->queue, &dst, px, (size_t)need, &lay, &ext);
+    }
+    pop_scopes(g, &failed);
+    bool ok = !failed && next.group != NULL && next.tex != NULL;
+    if (!same) {
+        drop_image(ok ? im : &next);
+        if (ok) *im = next;
+    }
+    if (ok) flush_uploads(g, need);
+    return ok;
 }
 
 static WGPUTexture make_plane(UiGpu *g, uint32_t w, uint32_t h) {
@@ -2207,6 +2268,12 @@ bool ui_gpu_register_face(UiGpu *g, uint32_t face, const uint8_t *spec, uint64_t
     return false;
 }
 
+bool ui_gpu_register_face_bytes(UiGpu *g, uint32_t face, const uint8_t *bytes, uint64_t len, uint32_t weight) {
+    (void)g; (void)face; (void)bytes; (void)len; (void)weight;
+    errno = ENOSYS;
+    return false;
+}
+
 uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint64_t len, uint32_t w, uint32_t h) {
     (void)g; (void)image; (void)rgba; (void)len; (void)w; (void)h;
     errno = ENOSYS;
@@ -2219,6 +2286,11 @@ void ui_gpu_release_image(UiGpu *g, uint32_t image) {
 
 bool ui_gpu_upload_external_rgba(UiGpu *g, uint32_t slot, const uint8_t *px, uint64_t len, uint32_t w, uint32_t h, uint64_t row_bytes, bool bgra) {
     (void)g; (void)slot; (void)px; (void)len; (void)w; (void)h; (void)row_bytes; (void)bgra;
+    return false;
+}
+
+bool ui_gpu_upload_external_premul(UiGpu *g, uint32_t slot, const uint8_t *px, uint64_t len, uint32_t w, uint32_t h, uint64_t row_bytes) {
+    (void)g; (void)slot; (void)px; (void)len; (void)w; (void)h; (void)row_bytes;
     return false;
 }
 
@@ -2403,6 +2475,8 @@ typedef struct {
     char     path[MEASURE_PATH_CAP];
     uint64_t path_hash;
     int      face_ix;
+    uint8_t *mem;
+    size_t   mem_len;
     bool     set;
 } MeasureFaceFile;
 
@@ -2415,14 +2489,15 @@ typedef struct {
 } MeasureRegFace;
 
 typedef struct {
-    char       path[MEASURE_PATH_CAP];
-    uint64_t   path_hash;
-    int        face_ix;
-    uint32_t   px_q4;
-    FT_Face    ft;
-    hb_font_t *hb;
-    uint64_t   last_use;
-    bool       used;
+    char           path[MEASURE_PATH_CAP];
+    uint64_t       path_hash;
+    const uint8_t *mem_ptr;
+    int            face_ix;
+    uint32_t       px_q4;
+    FT_Face        ft;
+    hb_font_t     *hb;
+    uint64_t       last_use;
+    bool           used;
 } MeasureSizedFont;
 
 typedef struct {
@@ -2544,7 +2619,8 @@ static MeasureSizedFont *ui_measure_get_sized_locked(const MeasureFaceFile *ff, 
     for (uint32_t i = 0; i < MEASURE_FONT_CAP; i++) {
         MeasureSizedFont *e = &g_measure.fonts[i];
         if (e->used && e->px_q4 == px_q4 && e->face_ix == ff->face_ix &&
-            e->path_hash == ff->path_hash && strcmp(e->path, ff->path) == 0) {
+            e->path_hash == ff->path_hash && e->mem_ptr == ff->mem &&
+            (ff->mem != NULL || strcmp(e->path, ff->path) == 0)) {
             e->last_use = ++g_measure.clock;
             return e;
         }
@@ -2561,7 +2637,11 @@ static MeasureSizedFont *ui_measure_get_sized_locked(const MeasureFaceFile *ff, 
         memset(slot, 0, sizeof(*slot));
     }
     FT_Face ft_face = NULL;
-    if (FT_New_Face(g_measure.ft, ff->path, ff->face_ix, &ft_face) != 0) return NULL;
+    if (ff->mem != NULL) {
+        if (FT_New_Memory_Face(g_measure.ft, ff->mem, (FT_Long)ff->mem_len, ff->face_ix, &ft_face) != 0) return NULL;
+    } else {
+        if (FT_New_Face(g_measure.ft, ff->path, ff->face_ix, &ft_face) != 0) return NULL;
+    }
     if (FT_Set_Char_Size(ft_face, 0, (FT_F26Dot6)(px_q4 * 16u), 72, 72) != 0) {
         bool selected = false;
         if (ft_face->num_fixed_sizes > 0 && ft_face->available_sizes) {
@@ -2586,6 +2666,7 @@ static MeasureSizedFont *ui_measure_get_sized_locked(const MeasureFaceFile *ff, 
     }
     memcpy(slot->path, ff->path, sizeof(slot->path));
     slot->path_hash = ff->path_hash;
+    slot->mem_ptr = ff->mem;
     slot->face_ix = ff->face_ix;
     slot->px_q4 = px_q4;
     slot->ft = ft_face;
@@ -2617,6 +2698,27 @@ static MeasureSizedFont *ui_measure_symbol_locked(uint32_t cp, uint32_t px_q4) {
 }
 
 #if UI_LINUX_HAS_WGPU
+static void ui_measure_evict_mem_locked(const uint8_t *mem_ptr) {
+    if (!mem_ptr) return;
+    for (uint32_t i = 0; i < MEASURE_FONT_CAP; i++) {
+        MeasureSizedFont *e = &g_measure.fonts[i];
+        if (e->used && e->mem_ptr == mem_ptr) {
+            if (e->hb) hb_font_destroy(e->hb);
+            if (e->ft) FT_Done_Face(e->ft);
+            memset(e, 0, sizeof(*e));
+        }
+    }
+}
+
+static void ui_measure_clear_reg_slot_locked(uint32_t idx) {
+    MeasureRegFace *rf = &g_measure.reg_faces[idx];
+    if (rf->file.mem) {
+        ui_measure_evict_mem_locked(rf->file.mem);
+        free(rf->file.mem);
+    }
+    memset(rf, 0, sizeof(*rf));
+}
+
 static void ui_measure_clear_widths_for_locked(MeasureWidthEntry *widths, uint64_t owner_id) {
     if (!widths || owner_id == 0uLL) return;
     for (uint32_t i = 0u; i < MEASURE_WIDTH_CAP; i++) {
@@ -2642,7 +2744,7 @@ static void ui_measure_note_face(const UiText *t, uint32_t face, const uint8_t *
         ui_measure_clear_widths_for_locked(g_measure.widths, g_measure.reg_faces[slot].id);
     }
     if (!registered || !spec || spec_len == 0 || spec_len >= MEASURE_PATH_CAP || memchr(spec, 0, (size_t)spec_len) != NULL) {
-        if (slot < MEASURE_REG_CAP) memset(&g_measure.reg_faces[slot], 0, sizeof(g_measure.reg_faces[slot]));
+        if (slot < MEASURE_REG_CAP) ui_measure_clear_reg_slot_locked(slot);
         pthread_mutex_unlock(&g_measure_mu);
         return;
     }
@@ -2654,6 +2756,7 @@ static void ui_measure_note_face(const UiText *t, uint32_t face, const uint8_t *
         if (ui_measure_resolve_spec(g_measure.ft, name, (size_t)spec_len, weight, false, &ff)) {
             uint32_t dst_ix = slot < MEASURE_REG_CAP ? slot : free_ix;
             if (dst_ix < MEASURE_REG_CAP) {
+                if (slot < MEASURE_REG_CAP) ui_measure_clear_reg_slot_locked(slot);
                 uint64_t id = ++g_measure.next_reg_id;
                 if (id == 0uLL) id = ++g_measure.next_reg_id;
                 g_measure.reg_faces[dst_ix].owner = t;
@@ -2663,7 +2766,55 @@ static void ui_measure_note_face(const UiText *t, uint32_t face, const uint8_t *
                 g_measure.reg_faces[dst_ix].file = ff;
             }
         } else if (slot < MEASURE_REG_CAP) {
-            memset(&g_measure.reg_faces[slot], 0, sizeof(g_measure.reg_faces[slot]));
+            ui_measure_clear_reg_slot_locked(slot);
+        }
+    }
+    pthread_mutex_unlock(&g_measure_mu);
+}
+
+static void ui_measure_note_face_bytes(const UiText *t, uint32_t face, const uint8_t *bytes, uint64_t len, bool registered) {
+    if (!t || face < UI_FACE_USER || face >= UI_FACE_SLOTS) return;
+    pthread_mutex_lock(&g_measure_mu);
+    uint32_t slot = MEASURE_REG_CAP;
+    uint32_t free_ix = MEASURE_REG_CAP;
+    for (uint32_t i = 0; i < MEASURE_REG_CAP; i++) {
+        if (g_measure.reg_faces[i].used && g_measure.reg_faces[i].owner == t && g_measure.reg_faces[i].face == (uint8_t)face) {
+            slot = i;
+            break;
+        }
+        if (!g_measure.reg_faces[i].used && free_ix == MEASURE_REG_CAP) free_ix = i;
+    }
+    if (slot < MEASURE_REG_CAP) {
+        ui_measure_clear_widths_for_locked(g_measure.widths, g_measure.reg_faces[slot].id);
+        ui_measure_clear_reg_slot_locked(slot);
+    }
+    if (!registered || !bytes || len == 0uLL || len > (64uLL << 20)) {
+        pthread_mutex_unlock(&g_measure_mu);
+        return;
+    }
+    uint32_t dst_ix = slot < MEASURE_REG_CAP ? slot : free_ix;
+    if (dst_ix < MEASURE_REG_CAP && ui_measure_ensure_init_locked()) {
+        uint8_t *copy = (uint8_t *)malloc((size_t)len);
+        if (copy) {
+            memcpy(copy, bytes, (size_t)len);
+            FT_Face probe = NULL;
+            if (FT_New_Memory_Face(g_measure.ft, copy, (FT_Long)len, 0, &probe) == 0) {
+                FT_Done_Face(probe);
+                uint64_t id = ++g_measure.next_reg_id;
+                if (id == 0uLL) id = ++g_measure.next_reg_id;
+                MeasureFaceFile ff = { 0 };
+                ff.mem = copy;
+                ff.mem_len = (size_t)len;
+                ff.path_hash = ui_measure_fnv1a(copy, (size_t)len);
+                ff.set = true;
+                g_measure.reg_faces[dst_ix].owner = t;
+                g_measure.reg_faces[dst_ix].id = id;
+                g_measure.reg_faces[dst_ix].face = (uint8_t)face;
+                g_measure.reg_faces[dst_ix].used = true;
+                g_measure.reg_faces[dst_ix].file = ff;
+            } else {
+                free(copy);
+            }
         }
     }
     pthread_mutex_unlock(&g_measure_mu);
@@ -2675,7 +2826,7 @@ static void ui_measure_forget_text(const UiText *t) {
     for (uint32_t i = 0; i < MEASURE_REG_CAP; i++) {
         if (g_measure.reg_faces[i].used && g_measure.reg_faces[i].owner == t) {
             ui_measure_clear_widths_for_locked(g_measure.widths, g_measure.reg_faces[i].id);
-            memset(&g_measure.reg_faces[i], 0, sizeof(g_measure.reg_faces[i]));
+            ui_measure_clear_reg_slot_locked(i);
         }
     }
     pthread_mutex_unlock(&g_measure_mu);

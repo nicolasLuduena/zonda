@@ -74,9 +74,11 @@ fn AgentPlan.failed(p: AgentPlan, error: zonda.acp.AcpError) -> ChatAgentStatusR
     answer
 }
 
-fn AgentPlan.launch(p: AgentPlan, cwd: str, may_open_browser: bool) -> zonda.acp.AcpSession needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { zonda.acp.AcpError } {
+fn AgentPlan.launch(p: AgentPlan, cwd: str, may_open_browser: bool) -> zonda.acp.AcpSession needs { Parent, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { zonda.acp.AcpError } {
     let profile = if may_open_browser { p.profile.clone() } else { p.profile.without_browser() }
-    zonda.acp.AcpSession.launch(guarded(profile, p.guard), cwd)?
+    let session = zonda.acp.AcpSession.launch(guarded(profile, p.guard), cwd)?
+    attach_agent_pid(session.child_pid())
+    session
 }
 
 /// Finds out how to start `kind`, or answers right away what is wrong with it.
@@ -87,8 +89,9 @@ fn plan_agent(
     program: Option<str>,
     args: Option<Vec<str>>,
 ) -> Result<AgentPlan, ChatAgentStatusResponse> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let mock_bin = if std.os.target() is .Windows { "zonda-mock-acp.exe" } else { "zonda-mock-acp" }
     let plan = AgentPlan {
-        profile: zonda.acp.AgentProfile.custom(kind, if kind is .Mock { "zonda-mock-acp" } else { kind.as_str() }, []),
+        profile: zonda.acp.AgentProfile.custom(kind, if kind is .Mock { mock_bin } else { kind.as_str() }, []),
         project: project.clone(), agents_dir: cfg.agents_dir.clone(), guard: cfg.guard.clone(),
         secrets: resolve_user_secrets_for_session(cfg.config_dir),
     }
@@ -221,7 +224,7 @@ fn offers_of(s: zonda.acp.AcpSession) -> Vec<zonda.acp.AuthMethod> needs { std.s
 }
 
 /// Starts the agent and answers in which state it is.
-fn check_agent(p: AgentPlan, wanted: || -> bool) -> ChatAgentStatusResponse needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+fn check_agent(p: AgentPlan, wanted: || -> bool) -> ChatAgentStatusResponse needs { Parent, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let room = match (try AgentRoom.enter(p, wanted)) {
         .Ok(r) => move r,
         .Err(Failure { message }) => return p.failed(.HostRejected { reason: message }),
@@ -264,7 +267,7 @@ enum SignInRefusal { UnknownMethod, NotWanted }
 /// agent. Takes as long as the person does, or until it is not `wanted` any more; the agent and
 /// what it started are gone by then.
 fn chat_agent_sign_in(cfg: ChatSettingsConfig, project: str, req: ChatAgentSignInRequest, wanted: || -> bool) -> ChatAgentStatusResponse
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { SignInRefusal } {
+    needs { Parent, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { SignInRefusal } {
     let p = match plan_agent(cfg, project, req.profile, .None, .None) { .Ok(p) => p, .Err(answer) => return answer }
     let (offered, problem) = p.sign_in(req.method_id, wanted)?
     if !wanted() { fail SignInRefusal.NotWanted }
@@ -305,7 +308,7 @@ enum SignInChoice {
 
 /// Answers what the agent offers, and what went wrong.
 fn AgentPlan.sign_in(p: AgentPlan, method_id: Option<str>, wanted: || -> bool) -> (Vec<zonda.acp.AuthMethod>, Option<SignInProblem>)
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { SignInRefusal } {
+    needs { Parent, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { SignInRefusal } {
     let room = match (try AgentRoom.enter(p, wanted)) {
         .Ok(r) => move r,
         .Err(Failure { message }) => return ([], .Some(.Broken { error: .HostRejected { reason: message } })),
@@ -364,7 +367,7 @@ fn choose_sign_in(mut s: zonda.acp.AcpSession, method_id: Option<str>, wanted: |
 /// Signs in with an agent started for it, which may open the browser. Without a `method` it does so
 /// before it answers anything, and asking it again would open the page twice.
 fn AgentPlan.sign_in_anew(p: AgentPlan, cwd: str, method: Option<str>, wanted: || -> bool) -> Option<SignInProblem>
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    needs { Parent, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let launched = try p.launch(cwd, true)
     let s = match move launched { .Ok(s) => s, .Err(e) => return .Some(.Broken { error: e }) }
     defer s.close()
@@ -398,8 +401,9 @@ fn AgentPlan.needs_terminal(p: AgentPlan) -> ChatAgentStatusResponse {
 }
 
 /// Runs the agent's own login command until it ends.
-fn AgentPlan.run_login(p: AgentPlan, terminal: zonda.acp.AuthTerminal, cwd: str, wanted: || -> bool) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { zonda.acp.AcpError } {
+fn AgentPlan.run_login(p: AgentPlan, terminal: zonda.acp.AuthTerminal, cwd: str, wanted: || -> bool) needs { Parent, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { zonda.acp.AcpError } {
     let login = zonda.acp.LoginCommand.start(guarded(p.profile, p.guard), terminal, cwd)?
+    attach_agent_pid(login.child_pid())
     defer login.close()
     let deadline = std.sys.Clock.now() + zonda.acp.SIGN_IN_TIMEOUT_NS
     loop {
