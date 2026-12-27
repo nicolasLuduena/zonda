@@ -77,7 +77,6 @@ enum ZondaHttpsStatus {
     HTTPS_ERR_TLS = 5,
     HTTPS_ERR_TIMEOUT = 6,
     HTTPS_ERR_PAYLOAD_TOO_LARGE = 7,
-    HTTPS_ERR_CANCELLED = 8,
     HTTPS_ERR_CONNECT = 9,
     HTTPS_ERR_TRANSPORT = 10,
     HTTPS_ERR_OOM = 11,
@@ -126,7 +125,6 @@ static uint64_t monotonic_now_ns(void) {
 
 typedef SRWLOCK https_mutex_t;
 typedef CONDITION_VARIABLE https_cond_t;
-#define HTTPS_MUTEX_INIT SRWLOCK_INIT
 
 static inline void https_mutex_init(https_mutex_t *mu) { InitializeSRWLock(mu); }
 static inline void https_mutex_destroy(https_mutex_t *mu) { (void)mu; }
@@ -171,7 +169,6 @@ static bool ensure_curl_init(void) {
 
 typedef pthread_mutex_t https_mutex_t;
 typedef pthread_cond_t https_cond_t;
-#define HTTPS_MUTEX_INIT PTHREAD_MUTEX_INITIALIZER
 
 static inline void https_mutex_init(https_mutex_t *mu) { pthread_mutex_init(mu, NULL); }
 static inline void https_mutex_destroy(https_mutex_t *mu) { pthread_mutex_destroy(mu); }

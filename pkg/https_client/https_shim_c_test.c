@@ -1,7 +1,7 @@
 // Standalone C23 sanitizer test suite for `pkg/https_client/https_shim.c`
 // (compile with ASan+LSan+UBSan or TSan).
-// Exercises cancel tokens, async DNS lookup threads, and HTTP requests against a local loopback
-// server thread (including valid responses, oversized response rejection, cancellation, invalid
+// Exercises async DNS lookup threads and HTTP requests against a local loopback
+// server thread (including valid responses, oversized response rejection, invalid
 // arguments, and concurrent multi-threaded stress).
 #include "https_shim.c"
 

@@ -449,7 +449,7 @@ pub fn AcpSession.auth_state_within(
     }
     // An agent that has yet to find out says so, and tells when it knows.
     while s.auth_state is .Unknown {
-        match s.read_bounded_line_until(.Some(deadline))? {
+        match s.read_bounded_line_until(deadline)? {
             .TimedOut => { s.fail_if_ended()?; return .None },
             .Eof => { s.closed = true; fail AcpError.SessionClosed },
             .Line(line) => {
@@ -561,7 +561,7 @@ priv fn AcpSession.reopen(mut s: AcpSession, saved: str, new_params: str) needs 
     loop {
         // Lines that are there already are read without waiting, and there may be no end of them.
         if std.sys.Clock.now() >= deadline { fail AcpError.no_answer(method) }
-        let .Line(line) = s.read_bounded_line_until(.Some(deadline))? else { fail AcpError.SessionClosed }
+        let .Line(line) = s.read_bounded_line_until(deadline)? else { fail AcpError.SessionClosed }
         messages += 1
         bytes += line.len()
         if messages > MAX_REPLAY_MESSAGES || bytes > MAX_REPLAY_BYTES {
@@ -674,8 +674,8 @@ pub fn AcpSession.set_config_option(
     s.session_config.clone()
 }
 
-/// Starts a new ACP `session/prompt` turn. Consume its stream via [`AcpSession.next_item`],
-/// [`AcpSession.next_event`], or [`AcpSession.collect_events`].
+/// Starts a new ACP `session/prompt` turn. Consume its stream via [`AcpSession.next_item_within`]
+/// or [`AcpSession.next_event_within`].
 pub fn AcpSession.start_prompt(
     mut s: AcpSession,
     prompt: str,
@@ -815,7 +815,7 @@ pub fn AcpSession.next_item_within(
     timeout_ns: u64,
 ) -> TurnPoll needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
     let deadline = sat_add_u64(std.sys.Clock.now(), timeout_ns)
-    s.next_item_until(.Some(deadline))?
+    s.next_item_until(deadline)?
 }
 
 /// Polls for the next streamed [`AgentEvent`] within `timeout_ns`. A caller that reads only
@@ -827,7 +827,7 @@ pub fn AcpSession.next_event_within(
 ) -> EventPoll needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
     let deadline = sat_add_u64(std.sys.Clock.now(), timeout_ns)
     loop {
-        match s.next_item_until(.Some(deadline))? {
+        match s.next_item_until(deadline)? {
             .Item(.Event(ev)) => return .Event(move ev),
             .Item(.Permission(req)) => {
                 // Best-effort decline when caller only reads events; mark closed on broken pipe.
@@ -1063,7 +1063,7 @@ priv fn AcpSession.pop_queued(mut s: AcpSession) -> Option<QueuedTurnEntry> {
 
 priv fn AcpSession.next_item_until(
     mut s: AcpSession,
-    deadline_opt: Option<u64>,
+    deadline: u64,
 ) -> TurnPoll needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
     let has_read = false
     loop {
@@ -1083,9 +1083,9 @@ priv fn AcpSession.next_item_until(
             fail s.reply_failure.clone() ?? AcpError.SessionClosed
         }
         // Lines that are there already are read without waiting, and there may be no end of them.
-        if has_read && deadline_opt is .Some(dl) && std.sys.Clock.now() >= dl { return .TimedOut }
+        if has_read && std.sys.Clock.now() >= deadline { return .TimedOut }
 
-        let line_read = try s.read_bounded_line_until(deadline_opt)
+        let line_read = try s.read_bounded_line_until(deadline)
         has_read = true
         match move line_read {
             .Ok(.TimedOut) => {
@@ -1165,7 +1165,7 @@ priv fn AcpSession.await_rpc(
     deadline: u64,
 ) -> Option<std.json.Value> needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
     loop {
-        let line_read = try s.read_bounded_line_until(.Some(deadline))
+        let line_read = try s.read_bounded_line_until(deadline)
         match move line_read {
             .Ok(.TimedOut) => { s.fail_if_ended()?; return .None },
             .Ok(.Eof) => {
@@ -1467,7 +1467,7 @@ priv fn AcpSession.ensure_alive_idle(mut s: AcpSession) needs { std.sys.Process,
     let drained: u64 = 0
     while drained < IDLE_DRAIN_MAX_LINES {
         if std.sys.Clock.now() >= deadline { break }
-        let read_res = try s.read_bounded_line_until(.Some(0u64))
+        let read_res = try s.read_bounded_line_until(0u64)
         match move read_res {
             .Ok(.TimedOut) => break,
             .Ok(.Eof) => {
@@ -1665,7 +1665,7 @@ priv fn AcpSession.write_raw_line_within(
 
 priv fn AcpSession.read_bounded_line_until(
     mut s: AcpSession,
-    deadline_opt: Option<u64>,
+    deadline: u64,
 ) -> LineRead needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
     let max_bytes = s.limits.max_message_bytes
     let nonblock_reads: u64 = 0
@@ -1693,22 +1693,18 @@ priv fn AcpSession.read_bounded_line_until(
             s.stdout_buf.clear()
             fail AcpError.MessageTooLarge { actual, max: max_bytes }
         }
-        if deadline_opt is .Some(0u64) && nonblock_reads >= 16u64 {
+        if deadline == 0u64 && nonblock_reads >= 16u64 {
             return .TimedOut
         }
 
-        let wait_ns: u64 = match deadline_opt {
-            .Some(0u64) => {
-                nonblock_reads += 1
-                0u64
-            },
-            .Some(dl) => {
-                let now = std.sys.Clock.now()
-                if now >= dl { return .TimedOut }
-                let rem = dl - now
-                if rem < STDOUT_POLL_SLICE_NS { rem } else { STDOUT_POLL_SLICE_NS }
-            },
-            .None => STDOUT_POLL_SLICE_NS,
+        let wait_ns: u64 = if deadline == 0u64 {
+            nonblock_reads += 1
+            0u64
+        } else {
+            let now = std.sys.Clock.now()
+            if now >= deadline { return .TimedOut }
+            let rem = deadline - now
+            if rem < STDOUT_POLL_SLICE_NS { rem } else { STDOUT_POLL_SLICE_NS }
         }
 
         let child_opt = std.mem.replace(mut s.child, .None)
@@ -1746,23 +1742,15 @@ priv fn AcpSession.read_bounded_line_until(
             .Ok(_) => continue,
             .Err(io_err) if io_err.kind == .TimedOut => {
                 // Nothing more is there, and nothing can be answered: no use in waiting.
-                if s.reply_failure is .Some(_) && deadline_opt is .Some(_) { return .TimedOut }
-                match deadline_opt {
-                    .Some(0u64) => return .TimedOut,
-                    .Some(dl) => if std.sys.Clock.now() >= dl { return .TimedOut },
-                    .None => (),
-                }
+                if s.reply_failure is .Some(_) { return .TimedOut }
+                if deadline == 0u64 || std.sys.Clock.now() >= deadline { return .TimedOut }
                 continue
             },
             .Err(io_err) if is_efbig_io(io_err) => {
                 // `IoChild.read_stdout_within` only raises `EFBIG` when its sibling stderr
                 // buffer hits `MAX_CAPTURE_BYTES`; `drain_stderr_nonblocking` above already
                 // emptied that buffer into our 4 KiB tail, so keep the healthy session alive.
-                match deadline_opt {
-                    .Some(0u64) => return .TimedOut,
-                    .Some(dl) => if std.sys.Clock.now() >= dl { return .TimedOut },
-                    .None => (),
-                }
+                if deadline == 0u64 || std.sys.Clock.now() >= deadline { return .TimedOut }
                 continue
             },
             .Err(io_err) => fail acp_io_error("<acp-stdout>", io_err),
