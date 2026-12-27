@@ -15,18 +15,21 @@ from typing import Any
 TICKS_PER_SECOND = 705_600_000
 
 
-def scratch_root() -> pathlib.Path:
+def _validated_scratch_base() -> pathlib.Path:
     base = os.environ.get("ZONDA_HARNESS_SCRATCH")
     if base:
-        return pathlib.Path(base) / "release-bench"
-    return pathlib.Path.home() / ".cache/zonda/harness/release-bench"
+        if any(ord(ch) < 32 or ch in ("\n", "\r", "\x00") for ch in base):
+            raise ValueError(f"ZONDA_HARNESS_SCRATCH contains invalid control characters: {base!r}")
+        return pathlib.Path(base)
+    return pathlib.Path.home() / ".cache/zonda/harness"
+
+
+def scratch_root() -> pathlib.Path:
+    return _validated_scratch_base() / "release-bench"
 
 
 def media_root() -> pathlib.Path:
-    base = os.environ.get("ZONDA_HARNESS_SCRATCH")
-    if base:
-        return pathlib.Path(base) / "media"
-    return pathlib.Path.home() / ".cache/zonda/harness/media"
+    return _validated_scratch_base() / "media"
 
 
 def _sha256_file(path: pathlib.Path) -> str:
@@ -41,19 +44,23 @@ def _write_sine_wav(path: pathlib.Path, rate: int, channels: int, freq: float, a
     if path.is_file() and path.stat().st_size > 44:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".wav.part")
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.part")
     total = int(rate * duration_s)
     buf = bytearray()
     for i in range(total):
         s = int(max(-1.0, min(1.0, amp * math.sin(2.0 * math.pi * freq * (i / rate)))) * 32767.0)
         for _ in range(channels):
             buf.extend(struct.pack("<h", s))
-    with wave.open(str(tmp), "wb") as w:
-        w.setnchannels(channels)
-        w.setsampwidth(2)
-        w.setframerate(rate)
-        w.writeframes(bytes(buf))
-    os.replace(tmp, path)
+    try:
+        with wave.open(str(tmp), "wb") as w:
+            w.setnchannels(channels)
+            w.setsampwidth(2)
+            w.setframerate(rate)
+            w.writeframes(bytes(buf))
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _write_solid_png(path: pathlib.Path, width: int = 64, height: int = 48) -> None:
@@ -61,16 +68,20 @@ def _write_solid_png(path: pathlib.Path, width: int = 64, height: int = 48) -> N
     if path.is_file() and path.stat().st_size > 0:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".png.part")
-    subprocess.run(
-        [
-            "ffmpeg", "-nostdin", "-v", "error", "-y",
-            "-f", "lavfi", "-i", f"color=c=#2a7f62:s={width}x{height}:d=0.04",
-            "-frames:v", "1", "-f", "image2", str(tmp),
-        ],
-        check=True,
-    )
-    os.replace(tmp, path)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.part")
+    try:
+        subprocess.run(
+            [
+                "ffmpeg", "-nostdin", "-v", "error", "-y",
+                "-f", "lavfi", "-i", f"color=c=#2a7f62:s={width}x{height}:d=0.04",
+                "-frames:v", "1", "-f", "image2", str(tmp),
+            ],
+            check=True,
+        )
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def ensure_measure_clips(measure_dir: pathlib.Path) -> pathlib.Path:
@@ -477,6 +488,8 @@ def ensure_chat_500_project() -> pathlib.Path:
 
 def ensure_export_1080p_project(duration_secs: int = 600, fps: int = 30) -> pathlib.Path:
     """Deterministic 1080p30 timed project (default 10 min = 18,000 frames) with stereo audio."""
+    if duration_secs <= 0:
+        raise ValueError(f"duration_secs must be > 0, got {duration_secs}")
     proj = scratch_root() / f"projects/export-1080p-{duration_secs}s"
     zonda_json = proj / "zonda.json"
     vid_dst = proj / "assets/clip_1080p_10s.mp4"
@@ -488,24 +501,28 @@ def ensure_export_1080p_project(duration_secs: int = 600, fps: int = 30) -> path
     assets.mkdir(parents=True, exist_ok=True)
     clip_secs = min(10, max(1, duration_secs))
     if not vid_dst.is_file():
-        tmp_vid = vid_dst.with_suffix(".mp4.part")
-        subprocess.run(
-            [
-                "ffmpeg", "-nostdin", "-v", "error", "-y",
-                "-f", "lavfi", "-i", f"testsrc2=size=1920x1080:rate={fps}:duration={clip_secs}",
-                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
-                "-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
-                "-f", "mp4", str(tmp_vid),
-            ],
-            check=True,
-        )
-        os.replace(tmp_vid, vid_dst)
+        tmp_vid = vid_dst.with_name(f"{vid_dst.name}.{os.getpid()}.part")
+        try:
+            subprocess.run(
+                [
+                    "ffmpeg", "-nostdin", "-v", "error", "-y",
+                    "-f", "lavfi", "-i", f"testsrc2=size=1920x1080:rate={fps}:duration={clip_secs}",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
+                    "-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+                    "-f", "mp4", str(tmp_vid),
+                ],
+                check=True,
+            )
+            os.replace(tmp_vid, vid_dst)
+        except BaseException:
+            tmp_vid.unlink(missing_ok=True)
+            raise
 
     _write_sine_wav(aud_dst, 48000, 2, 440.0, 0.35, float(clip_secs))
 
     clip_ticks = clip_secs * TICKS_PER_SECOND
     total_ticks = duration_secs * TICKS_PER_SECOND
-    n_reps = max(1, duration_secs // clip_secs)
+    n_reps = max(1, (duration_secs + clip_secs - 1) // clip_secs)
 
     v_clips = []
     a_clips = []

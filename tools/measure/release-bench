@@ -20,6 +20,7 @@ import datetime
 import json
 import os
 import pathlib
+import signal
 import subprocess
 import sys
 
@@ -64,29 +65,92 @@ def _needed_binaries(selected: list[str]) -> set[str]:
 
 
 def _parse_only(raw: str | None) -> list[str]:
-    if not raw:
+    if raw is None:
         return list(budgets.ALL_BENCHMARK_IDS)
     items = [s.strip() for s in raw.split(",") if s.strip()]
+    if not items:
+        raise ValueError(f"--only selected zero benchmarks. Valid: {', '.join(budgets.ALL_BENCHMARK_IDS)}")
     unknown = [s for s in items if s not in budgets.BUDGETS]
     if unknown:
         raise ValueError(
             f"unknown benchmark(s): {', '.join(unknown)}. Valid: {', '.join(budgets.ALL_BENCHMARK_IDS)}"
         )
-    return items
+    # Deduplicate while preserving order
+    return list(dict.fromkeys(items))
 
 
-def _load_baseline(hw_id: str, explicit: pathlib.Path | None) -> tuple[dict | None, str | None]:
+def _resolve_baseline_path(hw_id: object, baselines_dir: pathlib.Path = BASELINES_DIR) -> pathlib.Path:
+    """Resolve `<baselines_dir>/<hw_id>.json` safely, blocking path traversal and symlinks."""
+    safe_id = hardware.validate_hardware_id(hw_id)
+    base_resolved = baselines_dir.resolve()
+    candidate = baselines_dir / f"{safe_id}.json"
+    if candidate.is_symlink():
+        raise ValueError(f"refusing symlinked baseline file: {candidate}")
+    resolved = candidate.resolve()
+    if not resolved.is_relative_to(base_resolved):
+        raise ValueError(f"baseline path escapes baselines directory: {hw_id!r}")
+    return candidate
+
+
+def _load_baseline(
+    hw_id: object,
+    explicit: pathlib.Path | None,
+    *,
+    baselines_dir: pathlib.Path = BASELINES_DIR,
+) -> tuple[dict | None, str | None]:
     if explicit is not None:
         if not explicit.is_file():
             raise FileNotFoundError(f"baseline file not found: {explicit}")
         return json.loads(explicit.read_text()), str(explicit)
-    auto_path = BASELINES_DIR / f"{hw_id}.json"
+    auto_path = _resolve_baseline_path(hw_id, baselines_dir)
     if auto_path.is_file():
-        return json.loads(auto_path.read_text()), str(auto_path.relative_to(REPO_ROOT))
+        try:
+            display = str(auto_path.relative_to(REPO_ROOT))
+        except ValueError:
+            display = str(auto_path)
+        return json.loads(auto_path.read_text()), display
     return None, None
 
 
+def _write_json_atomic(target: pathlib.Path, payload: dict) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    text = json.dumps(payload, indent=2) + "\n"
+    try:
+        with tmp.open("w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, target)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _check_baseline_writable(
+    results: dict[str, dict],
+    selected: list[str],
+    repeat: int,
+    export_repeat: int,
+) -> str | None:
+    """Return an error reason if results are incomplete or contain errors, else None."""
+    for bid in selected:
+        res = results.get(bid)
+        if not isinstance(res, dict):
+            return f"missing result for '{bid}'"
+        if res.get("error"):
+            return f"benchmark '{bid}' errored: {res['error']}"
+        expected = export_repeat if bid == "export_10min_1080p" else repeat
+        runs = res.get("runs")
+        if not isinstance(runs, list) or len(runs) < expected:
+            got = len(runs) if isinstance(runs, list) else 0
+            return f"benchmark '{bid}' has only {got}/{expected} completed runs"
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+
     cli = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
@@ -110,7 +174,7 @@ def main(argv: list[str] | None = None) -> int:
     cli.add_argument(
         "--write-baseline",
         action="store_true",
-        help="Write/update tools/measure/baselines/<hardware_id>.json after a full run",
+        help="Write/update tools/measure/baselines/<hardware_id>.json after a full error-free run",
     )
     cli.add_argument(
         "--compare-only",
@@ -134,7 +198,7 @@ def main(argv: list[str] | None = None) -> int:
     cli.add_argument(
         "--allow-emulated-gpu",
         action="store_true",
-        help="Override CI / emulated-GPU refusal (debugging only; never for real baselines)",
+        help="Override CI / emulated-GPU refusal (debugging only; never allowed with --write-baseline)",
     )
     args = cli.parse_args(argv)
 
@@ -143,25 +207,32 @@ def main(argv: list[str] | None = None) -> int:
         if not args.compare_only.is_file():
             print(f"release-bench: report not found: {args.compare_only}", file=sys.stderr)
             return 2
-        report = json.loads(args.compare_only.read_text())
-        hw_id = (report.get("hardware") or {}).get("hardware_id", "")
+        try:
+            report = json.loads(args.compare_only.read_text())
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"release-bench: could not read report: {exc}", file=sys.stderr)
+            return 2
+        if not isinstance(report, dict):
+            print("release-bench: report JSON root must be an object", file=sys.stderr)
+            return 2
+        hw_obj = report.get("hardware")
+        hw_id = hw_obj.get("hardware_id") if isinstance(hw_obj, dict) else None
         try:
             baseline, bpath = _load_baseline(hw_id, args.baseline)
-        except FileNotFoundError as exc:
+        except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
             print(f"release-bench: {exc}", file=sys.stderr)
             return 2
         ev = budgets.evaluate_report(report, baseline, baseline_path=bpath)
         report["evaluation"] = ev
         md = budgets.render_markdown(report, ev)
         if args.json_out:
-            args.json_out.parent.mkdir(parents=True, exist_ok=True)
-            args.json_out.write_text(json.dumps(report, indent=2) + "\n")
+            _write_json_atomic(args.json_out, report)
         if args.md_out:
             args.md_out.parent.mkdir(parents=True, exist_ok=True)
             args.md_out.write_text(md)
         elif args.out:
             args.out.mkdir(parents=True, exist_ok=True)
-            (args.out / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+            _write_json_atomic(args.out / "report.json", report)
             (args.out / "report.md").write_text(md)
         else:
             print(md)
@@ -174,6 +245,12 @@ def main(argv: list[str] | None = None) -> int:
     if export_repeat < 2:
         print("release-bench: --export-repeat must be >= 2", file=sys.stderr)
         return 2
+    if args.playback_frames <= 0:
+        print("release-bench: --playback-frames must be > 0", file=sys.stderr)
+        return 2
+    if args.export_secs <= 0:
+        print("release-bench: --export-secs must be > 0", file=sys.stderr)
+        return 2
 
     try:
         selected = _parse_only(args.only)
@@ -182,6 +259,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if args.write_baseline:
+        if args.allow_emulated_gpu:
+            print("release-bench: --write-baseline cannot be combined with --allow-emulated-gpu", file=sys.stderr)
+            return 2
         if set(selected) != set(budgets.ALL_BENCHMARK_IDS):
             print("release-bench: --write-baseline requires all 7 benchmarks (omit --only)", file=sys.stderr)
             return 2
@@ -234,7 +314,7 @@ def main(argv: list[str] | None = None) -> int:
                 results[bid] = runners.run_cold_start(REPO_ROOT, bins, args.repeat)
             elif bid == "playback_120hz":
                 results[bid] = runners.run_playback_120hz(
-                    REPO_ROOT, HERE, bins, args.repeat, frames=args.playback_frames, film_layers=3
+                    REPO_ROOT, HERE, bins, args.repeat, frames=args.playback_frames, film_layers=4
                 )
             elif bid == "av_sync":
                 results[bid] = runners.run_av_sync(REPO_ROOT, HERE, bins, args.repeat)
@@ -268,25 +348,27 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         baseline, bpath = _load_baseline(hw["hardware_id"], args.baseline)
-    except FileNotFoundError as exc:
+    except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
         print(f"release-bench: {exc}", file=sys.stderr)
         return 2
 
     if args.write_baseline:
-        BASELINES_DIR.mkdir(parents=True, exist_ok=True)
-        target = BASELINES_DIR / f"{hw['hardware_id']}.json"
-        target.write_text(json.dumps(report, indent=2) + "\n")
-        print(f"release-bench: wrote baseline -> {target.relative_to(REPO_ROOT)}", flush=True)
-        baseline = report
-        bpath = str(target.relative_to(REPO_ROOT))
+        err = _check_baseline_writable(results, selected, args.repeat, export_repeat)
+        if err is not None:
+            print(f"release-bench: refusing to write baseline: {err}", file=sys.stderr)
+        else:
+            target = _resolve_baseline_path(hw["hardware_id"])
+            _write_json_atomic(target, report)
+            print(f"release-bench: wrote baseline -> {target.relative_to(REPO_ROOT)}", flush=True)
+            baseline = report
+            bpath = str(target.relative_to(REPO_ROOT))
 
     ev = budgets.evaluate_report(report, baseline, baseline_path=bpath)
     report["evaluation"] = ev
     md = budgets.render_markdown(report, ev)
 
-    json_path.parent.mkdir(parents=True, exist_ok=True)
+    _write_json_atomic(json_path, report)
     md_path.parent.mkdir(parents=True, exist_ok=True)
-    json_path.write_text(json.dumps(report, indent=2) + "\n")
     md_path.write_text(md)
 
     print(f"release-bench: wrote {json_path} and {md_path}", flush=True)

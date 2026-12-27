@@ -38,14 +38,14 @@ def summarize_runs(values: list[float], *, decimals: int = 3) -> dict[str, Any]:
     hi = float(max(clean))
     sd = float(statistics.stdev(clean)) if len(clean) >= 2 else 0.0
     spread_abs = hi - lo
-    if med > 0.0:
-        spread_pct = (spread_abs / med) * 100.0
-    elif hi == 0.0 and lo == 0.0:
+    if spread_abs == 0.0:
         spread_pct = 0.0
+    elif abs(med) > 0.0:
+        spread_pct = (spread_abs / abs(med)) * 100.0
     else:
         spread_pct = 100.0
 
-    # Two runs in a row agree within 15%: max |b - a| / max(a, b) <= 0.15 for adjacent runs.
+    # Two runs in a row agree within 15%: max |b - a| / max(|a|, |b|) <= 0.15 for adjacent runs.
     agrees = True
     for a, b in zip(clean, clean[1:]):
         denom = max(abs(a), abs(b))
@@ -70,7 +70,7 @@ def summarize_runs(values: list[float], *, decimals: int = 3) -> dict[str, Any]:
 def analyze_rss_flatness(samples: list[tuple[float, float]]) -> dict[str, Any]:
     """Analyze `(elapsed_s, rss_mb)` samples for steady-state memory flatness.
 
-    Ignores the initial warmup (first 20% of elapsed time) and final teardown
+    Ignores the initial warmup (first 25% of elapsed time) and final teardown
     (last 5% of elapsed time) so decoder/encoder pool allocation doesn't look
     like a leak while any linear memory growth during steady-state export is
     caught directly.

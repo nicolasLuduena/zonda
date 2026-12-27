@@ -18,7 +18,32 @@ EMULATED_GPU_MARKERS = (
     "swrast",
     "virtual",
     "virgl",
+    "virtio",
+    "vmware",
+    "bochs",
+    "qemu",
 )
+
+HARDWARE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,127}$")
+
+CI_BOOL_ENV_VARS = (
+    "GITHUB_ACTIONS",
+    "CI",
+    "GITLAB_CI",
+    "BUILDKITE",
+    "CIRCLECI",
+    "TRAVIS",
+    "TF_BUILD",
+)
+
+CI_TRUTHY_VALUES = ("1", "true", "yes")
+
+
+def validate_hardware_id(hw_id: Any) -> str:
+    """Validate a hardware_id string strictly so it can never traverse paths."""
+    if not isinstance(hw_id, str) or not HARDWARE_ID_RE.match(hw_id) or ".." in hw_id:
+        raise ValueError(f"invalid hardware_id: {hw_id!r}")
+    return hw_id
 
 
 def _slug(text: str, max_len: int = 28) -> str:
@@ -201,17 +226,53 @@ def detect_hardware() -> dict[str, Any]:
     }
 
 
-def same_hardware(hw_a: dict[str, Any], hw_b: dict[str, Any]) -> bool:
-    id_a = hw_a.get("hardware_id", "")
-    id_b = hw_b.get("hardware_id", "")
-    return bool(id_a) and id_a == id_b
+def _norm_str(val: Any) -> str:
+    return re.sub(r"\s+", " ", val.strip().lower()) if isinstance(val, str) else ""
+
+
+def same_hardware(hw_a: Any, hw_b: Any) -> bool:
+    """True only when both hardware records have matching valid hardware_id, CPU, GPU, and emulation state."""
+    if not isinstance(hw_a, dict) or not isinstance(hw_b, dict):
+        return False
+    id_a = hw_a.get("hardware_id")
+    id_b = hw_b.get("hardware_id")
+    if not isinstance(id_a, str) or not isinstance(id_b, str):
+        return False
+    try:
+        validate_hardware_id(id_a)
+        validate_hardware_id(id_b)
+    except ValueError:
+        return False
+    if id_a != id_b:
+        return False
+
+    if _norm_str(hw_a.get("arch")) != _norm_str(hw_b.get("arch")):
+        return False
+    if _norm_str(hw_a.get("cpu_model")) != _norm_str(hw_b.get("cpu_model")):
+        return False
+    em_a = hw_a.get("gpu_emulated")
+    em_b = hw_b.get("gpu_emulated")
+    if not isinstance(em_a, bool) or not isinstance(em_b, bool) or em_a != em_b:
+        return False
+
+    gpu_a = hw_a.get("primary_gpu")
+    gpu_b = hw_b.get("primary_gpu")
+    if not isinstance(gpu_a, dict) or not isinstance(gpu_b, dict):
+        return False
+    for key in ("name", "driver", "vendor_id", "device_id"):
+        if _norm_str(gpu_a.get(key)) != _norm_str(gpu_b.get(key)):
+            return False
+    return True
 
 
 def detect_ci_environment(env: dict[str, str] | None = None) -> str | None:
     """Return CI provider reason if running in CI, else None."""
     e = os.environ if env is None else env
-    if e.get("GITHUB_ACTIONS", "").lower() == "true":
-        return "GITHUB_ACTIONS=true"
-    if e.get("CI", "").lower() in ("1", "true", "yes"):
-        return f"CI={e.get('CI')}"
+    for var in CI_BOOL_ENV_VARS:
+        raw = e.get(var)
+        if isinstance(raw, str) and raw.strip().lower() in CI_TRUTHY_VALUES:
+            return f"{var}={raw.strip()}"
+    jenkins = e.get("JENKINS_URL")
+    if isinstance(jenkins, str) and jenkins.strip():
+        return "JENKINS_URL is set"
     return None
