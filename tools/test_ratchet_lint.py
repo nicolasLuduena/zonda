@@ -209,6 +209,40 @@ class RatchetDiffUnitTests(unittest.TestCase):
         with self.assertRaises(rl.RatchetError):
             rl.parse_lint_json(json.dumps({"count": 5, "warnings": 0, "advice": 0, "findings": []}))
 
+        with self.assertRaises(rl.RatchetError) as ctx:
+            rl.parse_lint_json(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "stage": "load",
+                        "diagnostics": ["\n  error: invalid blood-lint.json\n  at line 1"],
+                    }
+                )
+            )
+        self.assertIn("blood load refused: error: invalid blood-lint.json", str(ctx.exception))
+
+    def test_detect_config_weakenings_unit(self) -> None:
+        base = rl.LintConfig(allow=frozenset({"sleep_in_test"}), lexicon=True, cache_keys=True)
+        # Identical or tighter configs pass.
+        self.assertEqual(rl.detect_config_weakenings("blood-lint.json", base, base), [])
+        tighter = rl.LintConfig(allow=frozenset(), lexicon=True, cache_keys=True)
+        self.assertEqual(rl.detect_config_weakenings("blood-lint.json", base, tighter), [])
+        # Adding allow, adding affine, disabling lexicon/cache_keys, or deleting all fail.
+        weaker = rl.LintConfig(
+            allow=frozenset({"sleep_in_test", "silent_catch"}),
+            affine=frozenset({"demo.Buf"}),
+            lexicon=False,
+            cache_keys=False,
+        )
+        reasons = rl.detect_config_weakenings("blood-lint.json", base, weaker)
+        self.assertEqual(len(reasons), 4)
+        self.assertTrue(any("silent_catch" in r for r in reasons))
+        self.assertTrue(any("demo.Buf" in r for r in reasons))
+        self.assertTrue(any("lexicon" in r for r in reasons))
+        self.assertTrue(any("cache_keys" in r for r in reasons))
+        deleted = rl.detect_config_weakenings("blood-lint.json", base, None)
+        self.assertEqual(deleted, ["blood-lint.json: deleted lint config file"])
+
 
 class RatchetLintGitIntegrationTests(unittest.TestCase):
     """End-to-end tests against a temporary git repo with a stub blood binary."""
@@ -252,11 +286,16 @@ args = sys.argv[1:]
 assert args[:2] == ["lint", "--json"], f"unexpected args: {{args}}"
 targets = [a for a in args[2:] if a != "workspace.blood"]
 
+cwd = pathlib.Path.cwd()
+cfg_path = cwd / "blood-lint.json"
+cfg = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else {{}}
+allowed = set(cfg.get("allow", []))
+lexicon_on = bool(cfg.get("lexicon", False))
+
 pat = re.compile(r"// LINT:(warning|advice):([^:]+):([^:]*):(.*)")
 findings = []
 warnings = 0
 advice = 0
-cwd = pathlib.Path.cwd()
 
 for tgt in targets:
     p = cwd / tgt
@@ -270,6 +309,10 @@ for tgt in targets:
             m = pat.search(line)
             if m:
                 sev, rule, defn, msg = m.groups()
+                if rule in allowed:
+                    continue
+                if rule.startswith("lex_") and not lexicon_on:
+                    continue
                 if sev == "warning":
                     warnings += 1
                 else:
@@ -406,6 +449,176 @@ sys.exit(1 if warnings > 0 else 0)
             self.assertEqual(payload["added"], 1)
             self.assertEqual(payload["regressions"][0]["file"], "pkg/fresh/fresh.blood")
             self.assertEqual(payload["regressions"][0]["severity"], "warning")
+
+    def test_blood_lint_json_disarm_bypass_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo, stub, _ = self._init_repo(Path(td))
+            (repo / "blood-lint.json").write_text('{"lexicon": true}\n', encoding="utf-8")
+            self._commit(repo, "add root blood-lint.json")
+            self._git(repo, "checkout", "-qb", "disarm")
+
+            # Case 1: adding `"allow"` in the same PR as a new finding MUST FAIL (exit 1).
+            (repo / "blood-lint.json").write_text(
+                '{"lexicon": true, "allow": ["silent_catch"]}\n', encoding="utf-8"
+            )
+            (repo / "apps" / "demo" / "main.blood").write_text(
+                "pub fn run() {\n"
+                "  // LINT:advice:needless_clone:demo.run:existing clone\n"
+                "  // LINT:warning:silent_catch:demo.run:silenced bug\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            self._commit(repo, "attempt to disarm silent_catch")
+
+            res = self._run_cli(repo, stub, "--base", "main")
+            self.assertEqual(res.returncode, 1, res.stderr + res.stdout)
+            self.assertIn("lint configuration weakened", res.stdout)
+            self.assertIn("silent_catch", res.stdout)
+
+            # With explicit --allow-config-weakening, unrelated new findings still fail.
+            (repo / "apps" / "demo" / "main.blood").write_text(
+                "pub fn run() {\n"
+                "  // LINT:advice:needless_clone:demo.run:existing clone\n"
+                "  // LINT:warning:silent_catch:demo.run:silenced bug\n"
+                "  // LINT:advice:manual_for_else:demo.run:unrelated new advice\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            res_override = self._run_cli(repo, stub, "--base", "main", "--allow-config-weakening")
+            self.assertEqual(res_override.returncode, 1, res_override.stderr + res_override.stdout)
+            self.assertIn("manual_for_else", res_override.stdout)
+
+    def test_blood_lint_json_only_weakening_and_deletion_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo, stub, _ = self._init_repo(Path(td))
+            (repo / "blood-lint.json").write_text('{"lexicon": true}\n', encoding="utf-8")
+            self._commit(repo, "add root blood-lint.json")
+
+            # Weakening only blood-lint.json (disabling lexicon) with zero .blood edits MUST FAIL.
+            self._git(repo, "checkout", "-qb", "disable-lexicon")
+            (repo / "blood-lint.json").write_text('{"lexicon": false}\n', encoding="utf-8")
+            self._commit(repo, "disable lexicon")
+            res = self._run_cli(repo, stub, "--base", "main")
+            self.assertEqual(res.returncode, 1, res.stderr + res.stdout)
+            self.assertIn('disabled "lexicon"', res.stdout)
+
+            # Deleting blood-lint.json MUST FAIL.
+            self._git(repo, "checkout", "-qb", "delete-cfg", "main")
+            (repo / "blood-lint.json").unlink()
+            self._commit(repo, "delete blood-lint.json")
+            res_del = self._run_cli(repo, stub, "--base", "main")
+            self.assertEqual(res_del.returncode, 1, res_del.stderr + res_del.stdout)
+            self.assertIn("deleted lint config file", res_del.stdout)
+
+    def test_config_tightening_and_manifest_change_lint_full_workspace(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo, stub, call_log = self._init_repo(Path(td))
+            # Preexisting lexicon finding present on main before lexicon is enabled.
+            (repo / "apps" / "demo" / "main.blood").write_text(
+                "pub fn run() {\n"
+                "  // LINT:advice:needless_clone:demo.run:existing clone\n"
+                "  // LINT:advice:lex_stutter_type:demo.DemoThing:preexisting stutter\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            self._commit(repo, "preexisting lexicon debt")
+
+            # Tightening blood-lint.json alone: must lint ALL non-vendor packages (not 0 touched) and pass.
+            self._git(repo, "checkout", "-qb", "tighten")
+            (repo / "blood-lint.json").write_text('{"lexicon": true}\n', encoding="utf-8")
+            self._commit(repo, "enable lexicon")
+
+            res = self._run_cli(repo, stub, "--base", "main", "--json")
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            payload = json.loads(res.stdout)
+            self.assertEqual(payload["packages"], ["apps/demo", "pkg/core"])
+            self.assertEqual(payload["base_total"], 3)
+            self.assertEqual(payload["head_total"], 3)
+            self.assertTrue(call_log.exists(), "blood must run across workspace on config change")
+
+            # Tightening blood-lint.json + sneaking in a NEW lexicon finding MUST FAIL.
+            (repo / "apps" / "demo" / "main.blood").write_text(
+                "pub fn run() {\n"
+                "  // LINT:advice:needless_clone:demo.run:existing clone\n"
+                "  // LINT:advice:lex_stutter_type:demo.DemoThing:preexisting stutter\n"
+                "  // LINT:advice:lex_stutter_type:demo.DemoNew:brand new stutter\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            res_new = self._run_cli(repo, stub, "--base", "main")
+            self.assertEqual(res_new.returncode, 1, res_new.stderr + res_new.stdout)
+            self.assertIn("demo.DemoNew", res_new.stdout)
+
+            # Editing workspace.blood alone must also lint all non-vendor packages (not fast-path 0).
+            self._git(repo, "checkout", "-qb", "manifest-only", "main")
+            (repo / "workspace.blood").write_text(
+                '// comment\nWorkspace { members: ["pkg/*", "apps/*"] }\n', encoding="utf-8"
+            )
+            self._commit(repo, "touch workspace.blood")
+            res_ws = self._run_cli(repo, stub, "--base", "main", "--json")
+            self.assertEqual(res_ws.returncode, 0, res_ws.stderr + res_ws.stdout)
+            self.assertEqual(json.loads(res_ws.stdout)["packages"], ["apps/demo", "pkg/core"])
+
+    def test_fail_closed_blood_exit_codes_empty_stdout_deleted_pkg_and_bad_base(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo, stub, _ = self._init_repo(tmp)
+            self._git(repo, "checkout", "-qb", "fail-closed")
+            (repo / "apps" / "demo" / "main.blood").write_text(
+                "\npub fn run() {\n  // LINT:advice:needless_clone:demo.run:existing clone\n}\n",
+                encoding="utf-8",
+            )
+            self._commit(repo, "touch apps/demo")
+
+            def _make_custom_stub(name: str, body: str) -> Path:
+                p = tmp / name
+                p.write_text(f"#!/usr/bin/env python3\n{body}\n", encoding="utf-8")
+                p.chmod(p.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+                return p
+
+            # 1) Exit 1 with 0 warnings -> rc_ok mismatch (exit 2).
+            bad_rc1 = _make_custom_stub(
+                "stub-rc1",
+                'import json, sys; print(json.dumps({"count":0,"warnings":0,"advice":0,"findings":[]})); sys.exit(1)',
+            )
+            r1 = self._run_cli(repo, bad_rc1, "--base", "main", "--packages", "apps/demo")
+            self.assertEqual(r1.returncode, 2)
+            self.assertIn("exited 1 with 0 warning(s)", r1.stderr)
+
+            # 2) Exit 2 with valid JSON -> rc_ok mismatch (exit 2).
+            bad_rc2 = _make_custom_stub(
+                "stub-rc2",
+                'import json, sys; print(json.dumps({"count":0,"warnings":0,"advice":0,"findings":[]})); sys.exit(2)',
+            )
+            r2 = self._run_cli(repo, bad_rc2, "--base", "main", "--packages", "apps/demo")
+            self.assertEqual(r2.returncode, 2)
+            self.assertIn("exited 2 with 0 warning(s)", r2.stderr)
+
+            # 3) Empty stdout crash -> exit 2.
+            empty_stub = _make_custom_stub("stub-empty", 'import sys; sys.stderr.write("segfault\\n"); sys.exit(139)')
+            r3 = self._run_cli(repo, empty_stub, "--base", "main", "--packages", "apps/demo")
+            self.assertEqual(r3.returncode, 2)
+            self.assertIn("produced no JSON output", r3.stderr)
+
+            # 4) Deleted package in HEAD -> clean exit 0 (no not_found crash).
+            self._git(repo, "rm", "-rq", "apps/demo")
+            self._commit(repo, "delete apps/demo")
+            r4 = self._run_cli(repo, stub, "--base", "main")
+            self.assertEqual(r4.returncode, 0, r4.stderr + r4.stdout)
+
+            # 5) Unresolvable --base -> exit 2.
+            r5 = self._run_cli(repo, stub, "--base", "refs/heads/does-not-exist")
+            self.assertEqual(r5.returncode, 2)
+            self.assertIn("cannot resolve commit ref", r5.stderr)
+
+            # 6) Unrelated history / shallow clone where merge-base fails -> exit 2.
+            self._git(repo, "checkout", "--orphan", "orphan-branch")
+            self._git(repo, "rm", "-rfq", ".")
+            (repo / "README.md").write_text("orphan\n", encoding="utf-8")
+            self._commit(repo, "orphan root")
+            r6 = self._run_cli(repo, stub, "--base", "main")
+            self.assertEqual(r6.returncode, 2)
+            self.assertIn("git merge-base", r6.stderr)
 
 
 if __name__ == "__main__":

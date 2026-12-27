@@ -29,6 +29,7 @@ import json
 import os
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -43,6 +44,16 @@ GIT_REPO_ENV_OVERRIDES = (
     "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
 )
+
+LINT_CONFIG_ALLOWED_KEYS = frozenset({"allow", "affine", "lexicon", "cache_keys"})
+
+
+@dataclasses.dataclass(frozen=True)
+class LintConfig:
+    allow: frozenset[str] = frozenset()
+    affine: frozenset[str] = frozenset()
+    lexicon: bool = False
+    cache_keys: bool = False
 
 
 class RatchetError(Exception):
@@ -86,10 +97,15 @@ class RatchetReport:
     resolved: int
     regressions: tuple[Regression, ...]
     base_skipped: bool = False
+    config_weakenings: tuple[str, ...] = ()
+
+    @property
+    def passed(self) -> bool:
+        return self.added == 0 and len(self.config_weakenings) == 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "status": "pass" if self.added == 0 else "fail",
+            "status": "pass" if self.passed else "fail",
             "base_sha": self.base_sha,
             "head_label": self.head_label,
             "workspace": self.workspace,
@@ -99,8 +115,82 @@ class RatchetReport:
             "added": self.added,
             "resolved": self.resolved,
             "base_skipped": self.base_skipped,
+            "config_weakenings": list(self.config_weakenings),
             "regressions": [dataclasses.asdict(r) for r in self.regressions],
         }
+
+
+def parse_lint_config(raw: str | bytes, *, label: str = "blood-lint.json") -> LintConfig:
+    """Parse and validate a `blood-lint.json` configuration file."""
+    if isinstance(raw, bytes):
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise RatchetError(f"{label}: invalid UTF-8: {exc}") from exc
+    else:
+        text = raw
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        raise RatchetError(f"{label}: invalid JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise RatchetError(f"{label}: expected a JSON object")
+
+    unknown = sorted(set(data.keys()) - LINT_CONFIG_ALLOWED_KEYS)
+    if unknown:
+        raise RatchetError(f"{label}: unknown key(s): {', '.join(unknown)}")
+
+    def _parse_str_list(key: str) -> frozenset[str]:
+        val = data.get(key)
+        if val is None:
+            return frozenset()
+        if not isinstance(val, list) or not all(isinstance(x, str) and x for x in val):
+            raise RatchetError(f"{label}: '{key}' must be a list of non-empty strings")
+        return frozenset(val)
+
+    def _parse_bool(key: str) -> bool:
+        val = data.get(key)
+        if val is None:
+            return False
+        if not isinstance(val, bool):
+            raise RatchetError(f"{label}: '{key}' must be a boolean")
+        return val
+
+    return LintConfig(
+        allow=_parse_str_list("allow"),
+        affine=_parse_str_list("affine"),
+        lexicon=_parse_bool("lexicon"),
+        cache_keys=_parse_bool("cache_keys"),
+    )
+
+
+def detect_config_weakenings(
+    rel_path: str,
+    base_cfg: LintConfig | None,
+    head_cfg: LintConfig | None,
+) -> list[str]:
+    """Return human-readable descriptions of any lint-config weakenings from BASE to HEAD."""
+    reasons: list[str] = []
+    if base_cfg is not None and head_cfg is None:
+        reasons.append(f"{rel_path}: deleted lint config file")
+        return reasons
+    if head_cfg is None:
+        return reasons
+
+    eff_base = base_cfg if base_cfg is not None else LintConfig()
+    added_allow = sorted(head_cfg.allow - eff_base.allow)
+    if added_allow:
+        reasons.append(f'{rel_path}: added rule(s) to "allow": {", ".join(added_allow)}')
+    added_affine = sorted(head_cfg.affine - eff_base.affine)
+    if added_affine:
+        reasons.append(f'{rel_path}: added declaration(s) to "affine": {", ".join(added_affine)}')
+    if eff_base.lexicon and not head_cfg.lexicon:
+        reasons.append(f'{rel_path}: disabled "lexicon" (was true)')
+    if eff_base.cache_keys and not head_cfg.cache_keys:
+        reasons.append(f'{rel_path}: disabled "cache_keys" (was true)')
+    return reasons
 
 
 def normalize_rel_path(path: str) -> str:
@@ -513,6 +603,106 @@ def normalize_explicit_package(raw: str, workspace: str) -> str:
     return norm
 
 
+def discover_all_packages(checkout: Path, workspace: str) -> list[str]:
+    """Return all sorted non-vendor Zonda packages present in `checkout` for `workspace`."""
+    found: list[str] = []
+    tops = ("pkg",) if workspace == "pkg" else ("pkg", "apps")
+    for top in tops:
+        base = checkout / top
+        if not base.is_dir():
+            continue
+        for manifest in sorted(base.glob("*/package.blood")):
+            pkg = manifest.parent.name
+            if top == "pkg" and pkg == "vendor":
+                continue
+            found.append(f"{top}/{pkg}")
+    return sorted(set(found))
+
+
+def _read_git_blob_text(repo_root: Path, rev: str, rel_path: str) -> str | None:
+    """Read a regular-file blob at `rev:rel_path`, or return None if absent."""
+    tree = _run_git(
+        repo_root,
+        ["--literal-pathspecs", "ls-tree", "-z", rev, "--", rel_path],
+        binary=True,
+    )
+    if tree.returncode != 0:
+        detail = tree.stderr.decode("utf-8", errors="replace").strip()
+        raise RatchetError(f"git ls-tree {rev}:{rel_path} failed: {detail}")
+    entries = _split_nul(tree.stdout)
+    if not entries:
+        return None
+    header = entries[0].split("\t", 1)[0]
+    mode = header.split(" ", 1)[0]
+    if mode not in ("100644", "100755"):
+        raise RatchetError(f"{rev}:{rel_path}: expected a regular file (git mode {mode})")
+    blob = _run_git(repo_root, ["cat-file", "blob", f"{rev}:{rel_path}"], binary=True)
+    if blob.returncode != 0:
+        detail = blob.stderr.decode("utf-8", errors="replace").strip()
+        raise RatchetError(f"git cat-file blob {rev}:{rel_path} failed: {detail}")
+    try:
+        return blob.stdout.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise RatchetError(f"{rev}:{rel_path}: invalid UTF-8: {exc}") from exc
+
+
+def _read_worktree_text(repo_root: Path, rel_path: str) -> str | None:
+    """Read a regular file from the live worktree (refusing symlinks/dirs), or None if absent."""
+    full = repo_root / rel_path
+    try:
+        st = os.lstat(full)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise RatchetError(f"{rel_path}: stat failed: {exc}") from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise RatchetError(f"{rel_path}: expected a regular file (refusing symlink or directory)")
+    try:
+        return full.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise RatchetError(f"{rel_path}: read failed: {exc}") from exc
+
+
+def check_lint_configs(
+    repo_root: Path,
+    base_sha: str,
+    head_oid: str | None,
+    workspace: str,
+) -> tuple[list[str], dict[str, str | None]]:
+    """Inspect lint config files between BASE and HEAD.
+
+    Returns `(weakenings, changed_head_raws)` where `changed_head_raws` maps every
+    changed lint config path to its HEAD text (or None if deleted).
+    """
+    config_paths = ("pkg/blood-lint.json",) if workspace == "pkg" else ("blood-lint.json", "pkg/blood-lint.json")
+    weakenings: list[str] = []
+    changed_head_raws: dict[str, str | None] = {}
+
+    for rel_path in config_paths:
+        base_raw = _read_git_blob_text(repo_root, base_sha, rel_path)
+        head_raw = (
+            _read_git_blob_text(repo_root, head_oid, rel_path)
+            if head_oid is not None
+            else _read_worktree_text(repo_root, rel_path)
+        )
+        if base_raw == head_raw:
+            continue
+        base_cfg = (
+            parse_lint_config(base_raw, label=f"{base_sha[:10]}:{rel_path}")
+            if base_raw is not None
+            else None
+        )
+        head_cfg = (
+            parse_lint_config(head_raw, label=rel_path)
+            if head_raw is not None
+            else None
+        )
+        changed_head_raws[rel_path] = head_raw
+        weakenings.extend(detect_config_weakenings(rel_path, base_cfg, head_cfg))
+
+    return weakenings, changed_head_raws
+
+
 def existing_packages(checkout: Path, packages: list[str]) -> list[str]:
     """Return sorted subset of `packages` that exist with a `package.blood` in `checkout`."""
     found: list[str] = []
@@ -603,8 +793,9 @@ class _TempWorktree:
         self.wt_path = self.tmp_dir / "wt"
 
         def _handle_signal(signum: int, _frame: Any) -> None:
-            self.cleanup()
-            sys.exit(128 + signum)
+            # Only raise SystemExit here so subprocess.run kills and reaps any active
+            # child process before __exit__ removes the temporary worktree and db dir.
+            raise SystemExit(128 + signum)
 
         self._prev_sigterm = signal.signal(signal.SIGTERM, _handle_signal)
         self._prev_sigint = signal.signal(signal.SIGINT, _handle_signal)
@@ -655,6 +846,14 @@ class _TempWorktree:
 def format_human_report(report: RatchetReport) -> str:
     short_sha = report.base_sha[:10]
     pkg_count = len(report.packages)
+    if report.config_weakenings:
+        lines = [
+            f"lint ratchet FAILED: lint configuration weakened vs {short_sha}:",
+            *(f"  - {reason}" for reason in report.config_weakenings),
+            "Pass --allow-config-weakening only for intentional, reviewed config relaxations.",
+        ]
+        return "\n".join(lines) + "\n"
+
     if report.added == 0:
         if pkg_count == 0:
             return f"ok: lint ratchet clean vs {short_sha} (0 touched Zonda .blood packages)\n"
@@ -714,6 +913,7 @@ def run_ratchet(
     workspace: str = "root",
     explicit_packages: list[str] | None = None,
     blood_bin: Path | None = None,
+    allow_config_weakening: bool = False,
 ) -> RatchetReport:
     for var in GIT_REPO_ENV_OVERRIDES:
         if os.environ.get(var):
@@ -724,12 +924,40 @@ def run_ratchet(
     if head_ref is not None:
         head_oid = resolve_commit(repo_root, head_ref)
         head_label = head_ref
+        head_commit_for_git: str | None = head_oid
     else:
         head_oid = resolve_commit(repo_root, "HEAD")
         head_label = "worktree"
+        head_commit_for_git = None
 
     base_sha = resolve_merge_base(repo_root, base_ref, head_oid)
-    changed_paths, renames = collect_git_changes(repo_root, base_sha, head_oid if head_ref is not None else None)
+
+    # Guard against disarming blood-lint.json / pkg/blood-lint.json before any fast-path return.
+    weakenings, changed_configs = check_lint_configs(
+        repo_root, base_sha, head_commit_for_git, workspace
+    )
+    if weakenings and not allow_config_weakening:
+        return RatchetReport(
+            base_sha=base_sha,
+            head_label=head_label,
+            workspace=workspace,
+            packages=(),
+            base_total=0,
+            head_total=0,
+            added=0,
+            resolved=0,
+            regressions=(),
+            base_skipped=True,
+            config_weakenings=tuple(weakenings),
+        )
+
+    changed_paths, renames = collect_git_changes(repo_root, base_sha, head_commit_for_git)
+    watched_manifests = (
+        {"pkg/workspace.blood"} if workspace == "pkg" else {"workspace.blood", "pkg/workspace.blood"}
+    )
+    config_or_manifest_changed = bool(changed_configs) or any(
+        p in watched_manifests for p in changed_paths
+    )
 
     if explicit_packages:
         candidate_packages = sorted(
@@ -743,7 +971,7 @@ def run_ratchet(
                 touched.add(pkg)
         candidate_packages = sorted(touched)
 
-    if not candidate_packages:
+    if not candidate_packages and not config_or_manifest_changed:
         return RatchetReport(
             base_sha=base_sha,
             head_label=head_label,
@@ -765,6 +993,11 @@ def run_ratchet(
         else:
             head_checkout = wt.checkout(head_oid, "head")
             head_db = wt.tmp_dir / "head-db"
+
+        if config_or_manifest_changed and not explicit_packages:
+            candidate_packages = sorted(
+                set(candidate_packages) | set(discover_all_packages(head_checkout, workspace))
+            )
 
         head_pkgs = existing_packages(head_checkout, candidate_packages)
         head_findings = run_blood_lint(
@@ -793,6 +1026,17 @@ def run_ratchet(
             )
 
         base_checkout = wt.checkout(base_sha, "base")
+        # When lint config was tightened (no weakening), evaluate BASE under HEAD's stricter
+        # config so preexisting debt uncovered by a newly enabled rule does not block adoption
+        # while any newly introduced finding in code still fails.
+        active_cfg = "pkg/blood-lint.json" if workspace == "pkg" else "blood-lint.json"
+        if not weakenings and active_cfg in changed_configs:
+            head_cfg_raw = changed_configs[active_cfg]
+            target_cfg = base_checkout / active_cfg
+            if head_cfg_raw is not None:
+                target_cfg.parent.mkdir(parents=True, exist_ok=True)
+                target_cfg.write_text(head_cfg_raw, encoding="utf-8")
+
         base_pkgs = existing_packages(base_checkout, candidate_packages)
         base_db = wt.tmp_dir / "base-db"
         base_findings = run_blood_lint(
@@ -856,6 +1100,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Git repository root (default: top-level of current directory).",
     )
     ap.add_argument(
+        "--allow-config-weakening",
+        action="store_true",
+        help="Permit intentional, reviewed relaxations to blood-lint.json / pkg/blood-lint.json.",
+    )
+    ap.add_argument(
         "--json",
         action="store_true",
         help="Emit machine-readable JSON report to stdout.",
@@ -876,6 +1125,7 @@ def main(argv: list[str]) -> int:
             workspace=args.workspace,
             explicit_packages=args.packages,
             blood_bin=blood_bin,
+            allow_config_weakening=args.allow_config_weakening,
         )
     except RatchetError as exc:
         print(f"ratchet-lint: error: {exc}", file=sys.stderr)
@@ -886,7 +1136,7 @@ def main(argv: list[str]) -> int:
     else:
         sys.stdout.write(format_human_report(report))
 
-    return 0 if report.added == 0 else 1
+    return 0 if report.passed else 1
 
 
 if __name__ == "__main__":

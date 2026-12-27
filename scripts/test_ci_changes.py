@@ -146,8 +146,9 @@ class CiChangesTest(unittest.TestCase):
             with self.subTest(path=leaf):
                 jobs = ci_changes.compute_affected_jobs([leaf], REPO_ROOT)
                 self.assertTrue(jobs["apps_kit"])
+                self.assertTrue(jobs["lint_ratchet"])
                 for k, v in jobs.items():
-                    if k != "apps_kit":
+                    if k not in ("apps_kit", "lint_ratchet"):
                         self.assertFalse(v, f"expected {k} to be skipped for {leaf}")
 
     def test_ci_workflow_wires_all_omitted_app_suites_and_matches_ci_changes(self) -> None:
@@ -222,11 +223,61 @@ class CiChangesTest(unittest.TestCase):
         jobs = ci_changes.compute_affected_jobs(["tools/desk.d/sync_probe.py"], REPO_ROOT)
         self.assertTrue(jobs["programs"])
 
+    def test_lint_ratchet_triggered_for_every_pkg_app_and_lint_config(self) -> None:
+        all_pkgs = sorted(
+            f"pkg/{p.parent.name}"
+            for p in (REPO_ROOT / "pkg").glob("*/package.blood")
+            if p.parent.name != "vendor"
+        )
+        all_apps = sorted(
+            f"apps/{p.parent.name}"
+            for p in (REPO_ROOT / "apps").glob("*/package.blood")
+        )
+        for standalone in (
+            "apps/dialog_check",
+            "apps/gpu_route",
+            "apps/hello",
+            "apps/input_check",
+            "apps/timeline",
+        ):
+            self.assertIn(standalone, all_apps)
+
+        for pkg_dir in (*all_pkgs, *all_apps):
+            sample_file = f"{pkg_dir}/sample.blood"
+            with self.subTest(path=sample_file):
+                jobs = ci_changes.compute_affected_jobs([sample_file], REPO_ROOT)
+                self.assertTrue(jobs["lint_ratchet"], f"{sample_file} must trigger lint_ratchet")
+
+        for infra in (
+            "blood-lint.json",
+            "pkg/blood-lint.json",
+            "workspace.blood",
+            "pkg/workspace.blood",
+            "tools/ratchet-lint",
+            "tools/blood",
+            "tools/blood.py",
+        ):
+            with self.subTest(path=infra):
+                jobs = ci_changes.compute_affected_jobs([infra], REPO_ROOT)
+                self.assertTrue(jobs["lint_ratchet"], f"{infra} must trigger lint_ratchet")
+
+        # pkg/blood-lint.json also triggers pure; blood-lint.json alone skips unrelated heavy jobs.
+        pkg_cfg_jobs = ci_changes.compute_affected_jobs(["pkg/blood-lint.json"], REPO_ROOT)
+        self.assertTrue(pkg_cfg_jobs["pure"])
+        self.assertTrue(pkg_cfg_jobs["lint_ratchet"])
+
+        root_cfg_jobs = ci_changes.compute_affected_jobs(["blood-lint.json"], REPO_ROOT)
+        self.assertTrue(root_cfg_jobs["lint_ratchet"])
+        self.assertFalse(root_cfg_jobs["workflows"])
+
     def test_lint_ratchet_job_and_tests_wired_in_ci(self) -> None:
         workflow = CI_WORKFLOW_PATH.read_text(encoding="utf-8")
-        self.assertIn("lint-ratchet:", workflow)
-        self.assertIn('tools/blood check "${APPS[@]}"', workflow)
-        self.assertIn('tools/ratchet-lint --base "$base" --workspace root', workflow)
+        m = re.search(r"^  lint-ratchet:\n(.*?)(?=^  [a-z0-9_-]+:\n|\Z)", workflow, re.M | re.S)
+        self.assertIsNotNone(m, "missing lint-ratchet job in ci.yml")
+        lint_block = m.group(1)
+        self.assertIn("needs.changes.outputs.lint_ratchet != 'false'", lint_block)
+        self.assertIn('tools/blood check "${APPS[@]}"', lint_block)
+        self.assertIn('tools/ratchet-lint --base "$base" --workspace root', lint_block)
         self.assertIn("LINT_RATCHET_RESULT: ${{ needs.lint-ratchet.result }}", workflow)
         self.assertTrue((REPO_ROOT / "tools" / "ratchet-lint").is_file())
         self.assertTrue((REPO_ROOT / "tools" / "test_ratchet_lint.py").is_file())

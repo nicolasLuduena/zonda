@@ -20,6 +20,7 @@ from pathlib import Path
 
 ALL_JOBS = (
     "pure",
+    "lint_ratchet",
     "apps_media",
     "apps_kit",
     "apps_daemon_cli",
@@ -31,7 +32,7 @@ ALL_JOBS = (
 )
 
 LINUX_APP_JOBS = ("apps_media", "apps_kit", "apps_daemon_cli", "apps_ui")
-LINUX_ALL_JOBS = ("pure", *LINUX_APP_JOBS, "programs")
+LINUX_ALL_JOBS = ("pure", "lint_ratchet", *LINUX_APP_JOBS, "programs")
 
 # Paths that cannot affect any build, test, or workflow check.
 INERT_PATTERNS = (
@@ -182,6 +183,15 @@ def compute_affected_jobs(
                 result[job] = True  # zondad links render/ui
             continue
 
+        # Lint configuration files at workspace roots.
+        if path == "blood-lint.json":
+            result["lint_ratchet"] = True
+            continue
+        if path == "pkg/blood-lint.json":
+            result["pure"] = True
+            result["lint_ratchet"] = True
+            continue
+
         # Pure workspace manifest or vendored pure packages under pkg/vendor/.
         if path == "pkg/workspace.blood" or path.startswith("pkg/vendor/"):
             for job in (*LINUX_ALL_JOBS, "cross_platform_pure", "cross_platform_build"):
@@ -194,6 +204,7 @@ def compute_affected_jobs(
             pkg_dir = f"{parts[0]}/{parts[1]}"
             pkg_name = pkg_by_dir.get(pkg_dir)
             if pkg_name is not None:
+                result["lint_ratchet"] = True
                 if pkg_name in pure_linux_closure:
                     result["pure"] = True
                 if pkg_name in pure_xp_closure:
@@ -213,6 +224,11 @@ def compute_affected_jobs(
                 continue
             # Unrecognized package dir under pkg/ or apps/: fail open on builds.
             return all_true()
+
+        if path in ("tools/ratchet-lint", "tools/test_ratchet_lint.py"):
+            result["lint_ratchet"] = True
+            result["programs"] = True
+            continue
 
         if path == "tools/ci-test":
             for job in (*LINUX_APP_JOBS, "programs"):
