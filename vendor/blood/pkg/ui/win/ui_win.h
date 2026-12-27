@@ -93,6 +93,7 @@ void           ui_text_destroy(UiText *t);
 void           ui_text_set_scale(UiText *t, float scale);
 void           ui_text_begin_frame(UiText *t);
 bool           ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight);
+bool           ui_text_register_face_bytes(UiText *t, uint32_t face, const uint8_t *bytes, uint64_t len, uint32_t weight);
 bool           ui_text_has_icon_face(const UiText *t);
 // Returns DWRITE_FONT_STYLE (0 normal, 1 oblique, 2 italic) for a registered slot, or UINT32_MAX if unset.
 uint32_t       ui_text_face_style(const UiText *t, uint32_t face);
@@ -168,12 +169,23 @@ uint64_t ui_gpu_render(
     uint64_t flags
 );
 bool     ui_gpu_register_face(UiGpu *g, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight);
+bool     ui_gpu_register_face_bytes(UiGpu *g, uint32_t face, const uint8_t *bytes, uint64_t len, uint32_t weight);
 uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint64_t len, uint32_t w, uint32_t h);
 void     ui_gpu_release_image(UiGpu *g, uint32_t image);
 bool     ui_gpu_upload_external_pixels(
     UiGpu *g, uint32_t slot,
     const uint8_t *pixels, uint64_t pixels_len,
     uint32_t w, uint32_t h, uint32_t row_bytes, uint32_t order
+);
+bool     ui_gpu_upload_external_premul(
+    UiGpu *g, uint32_t slot,
+    const uint8_t *pixels, uint64_t pixels_len,
+    uint32_t w, uint32_t h, uint32_t row_bytes
+);
+bool     ui_gpu_upload_external_yuv420(
+    UiGpu *g, uint32_t slot,
+    const uint8_t *const planes[3], const uint32_t strides[3],
+    uint32_t w, uint32_t h
 );
 bool     ui_gpu_clear_external_texture(UiGpu *g, uint32_t slot);
 UiText  *ui_gpu_text(UiGpu *g);
@@ -267,6 +279,51 @@ uint64_t ui_win_debug_error_count(uint64_t host);
 void    *ui_win_a11y_root_for_host(uint64_t host);
 // Returns the live Win32 HWND (opaque void*) for internal shell tests, or NULL when headless.
 void    *ui_win_hwnd_for_host(uint64_t host);
+// Thin join between shell_win.c and dialog_win.c (link-safe when dialog_win.c is omitted).
+typedef void (*UiWinDialogCloseHook)(uint64_t host);
+void     ui_win_dialog_set_close_hook(UiWinDialogCloseHook on_close);
+bool     ui_win_shell_alive(uint64_t host);
+
+// Cross-platform Zonda UI host extensions (unified across Linux, macOS, and Windows).
+uint64_t blood_ui_next_shown_ns(uint64_t host, uint64_t *refresh_ns);
+uint64_t blood_ui_upload_external_premul(
+    uint64_t host, uint64_t slot, const uint8_t *pixels, uint64_t pixels_len,
+    uint64_t w, uint64_t h, uint64_t row_bytes
+);
+uint64_t blood_ui_upload_external_yuv420(
+    uint64_t host, uint64_t slot, const uint8_t *const planes[3], const uint32_t strides[3], uint32_t w, uint32_t h
+);
+uint64_t blood_ui_font_bytes(
+    uint64_t host, uint64_t face, const uint8_t *bytes, uint64_t bytes_len, uint64_t weight
+);
+int32_t blood_ui_dialog_open(
+    uint64_t host,
+    const uint8_t *title, uint64_t title_len,
+    const uint8_t *prompt, uint64_t prompt_len,
+    const uint8_t *dir, uint64_t dir_len,
+    const uint8_t *exts_nl, uint64_t exts_nl_len,
+    uint32_t flags
+);
+int32_t blood_ui_dialog_save(
+    uint64_t host,
+    const uint8_t *title, uint64_t title_len,
+    const uint8_t *prompt, uint64_t prompt_len,
+    const uint8_t *dir, uint64_t dir_len,
+    const uint8_t *default_name, uint64_t default_name_len,
+    const uint8_t *exts_nl, uint64_t exts_nl_len
+);
+int32_t  blood_ui_dialog_poll(uint64_t host, uint64_t *out_token, uint64_t *out_len);
+int32_t  blood_ui_dialog_cancel(uint64_t host);
+uint64_t blood_ui_dialog_result_copy(uint64_t token, uint8_t *out, uint64_t out_cap);
+void     blood_ui_dialog_result_free(uint64_t token);
+int32_t  blood_ui_open_url(uint64_t host, const uint8_t *url, uint64_t url_len);
+int32_t  blood_ui_reveal_file(uint64_t host, const uint8_t *path, uint64_t path_len);
+int32_t  blood_ui_notify(
+    const uint8_t *title, uint64_t title_len,
+    const uint8_t *body, uint64_t body_len,
+    uint32_t has_subtitle, const uint8_t *subtitle, uint64_t subtitle_len,
+    uint32_t has_identifier, const uint8_t *identifier, uint64_t identifier_len
+);
 
 // -----------------------------------------------------------------------------
 // C23 UI Automation provider (uia_win.c)

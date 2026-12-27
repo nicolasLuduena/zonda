@@ -1,10 +1,11 @@
-/* The window's own typeface, in the program itself. Blood can't embed a file, clang can.
- * `ui` opens a typeface by its path, so each one is handed over as an anonymous file. */
-#define _GNU_SOURCE
+/* The window's own typeface, embedded directly in the binary via portable C23 #embed
+ * and registered in-memory across Linux (FreeType), macOS (CoreText), and Windows (DirectWrite). */
 #include <stddef.h>
 #include <stdint.h>
-#include <sys/mman.h>
-#include <unistd.h>
+
+extern uint64_t blood_ui_font_bytes(
+    uint64_t host, uint64_t face, const uint8_t *bytes, uint64_t bytes_len, uint64_t weight
+);
 
 static const unsigned char regular[] = {
 #embed "fonts/InstrumentSans-Regular.ttf"
@@ -23,20 +24,17 @@ static const struct { const unsigned char *data; size_t size; } files[] = {
     {regular, sizeof regular}, {medium, sizeof medium}, {semibold, sizeof semibold}, {bold, sizeof bold},
 };
 
-/* An open file that holds typeface `index` and stays open as long as the program runs,
- * the same one each time; -1 when there is none. */
-int32_t zonda_kit_font_file(uint32_t index) {
-    static int32_t open_files[sizeof files / sizeof files[0]];
-    if (index >= sizeof files / sizeof files[0]) return -1;
-    if (open_files[index] > 0) return open_files[index];
-    int fd = memfd_create("zonda-ui-font", MFD_CLOEXEC);
-    if (fd < 0) return -1;
-    size_t done = 0;
-    while (done < files[index].size) {
-        ssize_t n = write(fd, files[index].data + done, files[index].size - done);
-        if (n <= 0) { close(fd); return -1; }
-        done += (size_t)n;
-    }
-    open_files[index] = fd;
-    return fd;
+uint64_t zonda_kit_font_ptr(uint32_t index) {
+    if (index >= sizeof files / sizeof files[0]) return 0uLL;
+    return (uint64_t)(uintptr_t)files[index].data;
+}
+
+uint64_t zonda_kit_font_size(uint32_t index) {
+    if (index >= sizeof files / sizeof files[0]) return 0uLL;
+    return (uint64_t)files[index].size;
+}
+
+uint64_t zonda_kit_register_font(uint64_t host, uint64_t face, uint32_t index, uint64_t weight) {
+    if (index >= sizeof files / sizeof files[0]) return 0uLL;
+    return blood_ui_font_bytes(host, face, files[index].data, (uint64_t)files[index].size, weight);
 }

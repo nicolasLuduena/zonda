@@ -11,10 +11,11 @@ pub struct DaemonPaths {
 
 /// Resolves runtime, config, and default projects directories per ADR-0002.
 ///
-/// Precedence:
-/// - `config_dir`: explicit -> `ZONDA_CONFIG_DIR` -> `$XDG_CONFIG_HOME/zonda` -> `$HOME/.config/zonda`
-/// - `runtime_dir`: explicit -> `ZONDA_RUNTIME_DIR` -> `$XDG_RUNTIME_DIR/zonda` -> `config_dir`
-/// - `projects_dir`: explicit -> `ZONDA_PROJECTS_DIR` -> `$HOME/ZondaProjects`
+/// Precedence (honoring explicit flags and `ZONDA_*_DIR` first on every OS):
+/// - Linux: `XDG_CONFIG_HOME/zonda` -> `$HOME/.config/zonda`; `XDG_RUNTIME_DIR/zonda` -> `config_dir`
+/// - macOS: `XDG_*` if explicitly set, else `$HOME/Library/Application Support/Zonda`
+/// - Windows: `%APPDATA%\Zonda` (config), `%LOCALAPPDATA%\Zonda` (runtime), fallback `%USERPROFILE%\.config\zonda`
+/// - `projects_dir`: explicit -> `ZONDA_PROJECTS_DIR` -> `$HOME/ZondaProjects` (or `%USERPROFILE%\ZondaProjects`)
 pub fn DaemonPaths.resolve(
     runtime_override: Option<str> = .None,
     config_override: Option<str> = .None,
@@ -31,6 +32,10 @@ pub fn DaemonPaths.resolve(
 }
 
 pub fn resolve_config_dir(override_dir: Option<str>) -> str needs { std.sys.Env } fails { ClientError } {
+    resolve_config_dir_for(std.os.target(), override_dir)?
+}
+
+pub fn resolve_config_dir_for(os: std.os.Os, override_dir: Option<str>) -> str needs { std.sys.Env } fails { ClientError } {
     if override_dir is .Some(dir) {
         validate_no_traversal(dir)?
         return dir.clone()
@@ -39,16 +44,42 @@ pub fn resolve_config_dir(override_dir: Option<str>) -> str needs { std.sys.Env 
         validate_no_traversal(dir)?
         return dir
     }
-    if env_non_empty("XDG_CONFIG_HOME") is .Some(xdg) {
-        let dir: str = std.path.join(xdg, "zonda")
-        validate_no_traversal(dir)?
-        return dir
+    match os {
+        .Windows => {
+            if env_non_empty("APPDATA") is .Some(appdata) {
+                let dir: str = std.path.join(appdata, "Zonda")
+                validate_no_traversal(dir)?
+                return dir
+            }
+            let home: str = resolve_home_dir()?
+            std.path.join(std.path.join(home, ".config"), "zonda")
+        },
+        .MacOs => {
+            if env_non_empty("XDG_CONFIG_HOME") is .Some(xdg) {
+                let dir: str = std.path.join(xdg, "zonda")
+                validate_no_traversal(dir)?
+                return dir
+            }
+            let home: str = resolve_home_dir()?
+            std.path.join(std.path.join(std.path.join(home, "Library"), "Application Support"), "Zonda")
+        },
+        _ => {
+            if env_non_empty("XDG_CONFIG_HOME") is .Some(xdg) {
+                let dir: str = std.path.join(xdg, "zonda")
+                validate_no_traversal(dir)?
+                return dir
+            }
+            let home: str = resolve_home_dir()?
+            std.path.join(std.path.join(home, ".config"), "zonda")
+        },
     }
-    let home: str = resolve_home_dir()?
-    std.path.join(std.path.join(home, ".config"), "zonda")
 }
 
 pub fn resolve_runtime_dir(override_dir: Option<str>, config_dir: str) -> str needs { std.sys.Env } fails { ClientError } {
+    resolve_runtime_dir_for(std.os.target(), override_dir, config_dir)?
+}
+
+pub fn resolve_runtime_dir_for(os: std.os.Os, override_dir: Option<str>, config_dir: str) -> str needs { std.sys.Env } fails { ClientError } {
     if override_dir is .Some(dir) {
         validate_no_traversal(dir)?
         return dir.clone()
@@ -57,10 +88,21 @@ pub fn resolve_runtime_dir(override_dir: Option<str>, config_dir: str) -> str ne
         validate_no_traversal(dir)?
         return dir
     }
-    if env_non_empty("XDG_RUNTIME_DIR") is .Some(xdg) {
-        let dir: str = std.path.join(xdg, "zonda")
-        validate_no_traversal(dir)?
-        return dir
+    match os {
+        .Windows => {
+            if env_non_empty("LOCALAPPDATA") is .Some(local) {
+                let dir: str = std.path.join(local, "Zonda")
+                validate_no_traversal(dir)?
+                return dir
+            }
+        },
+        _ => {
+            if env_non_empty("XDG_RUNTIME_DIR") is .Some(xdg) {
+                let dir: str = std.path.join(xdg, "zonda")
+                validate_no_traversal(dir)?
+                return dir
+            }
+        },
     }
     validate_no_traversal(config_dir)?
     config_dir.clone()
@@ -207,20 +249,14 @@ pub fn validate_discovery_stat(
 ///
 /// Enforces:
 /// - No path traversal in `runtime_dir`.
-/// - `runtime_dir` is a real directory (not a symlink), owned by current euid, mode `0700` (no group/other bits).
-/// - `daemon.json` is opened with `O_NOFOLLOW` (no symlink TOCTOU), verified via `fstat` to be a
-///   regular file owned by current euid with mode `0600` (no group/other/exec bits).
+/// - `runtime_dir` is a real directory (not a symlink); on POSIX, also owned by current euid with
+///   mode `0700` (no group/other bits).
+/// - `daemon.json` is opened with `O_NOFOLLOW` (no symlink TOCTOU), verified via `stat_fd` to be a
+///   regular file; on POSIX, also owned by current euid with mode `0600` (no group/other/exec bits).
 /// - Bounded read (`<= 16 KiB`), JSON depth (`<= 16`), valid UTF-8, `deny_unknown_fields`,
 ///   protocol version 1, non-zero pid/port, >= 256-bit hex token.
 pub fn DiscoveryInfo.read_from_dir(runtime_dir: str) -> DiscoveryInfo needs { std.sys.Fs, std.os.Libc } fails { ClientError } {
-    let expected_uid: u32 = match std.os.current_euid() {
-        .Some(uid) => uid,
-        .None => fail ClientError.Io {
-            path: runtime_dir.clone(),
-            detail: "effective user ID unavailable on this platform",
-        },
-    }
-    DiscoveryInfo.read_from_dir_for_uid(runtime_dir, expected_uid)?
+    read_from_dir_with_uid(runtime_dir, std.os.current_euid())?
 }
 
 /// Same as `DiscoveryInfo.read_from_dir`, parameterized by `expected_uid` so tests can verify
@@ -229,43 +265,101 @@ pub fn DiscoveryInfo.read_from_dir_for_uid(
     runtime_dir: str,
     expected_uid: u32,
 ) -> DiscoveryInfo needs { std.sys.Fs, std.os.Libc } fails { ClientError } {
+    read_from_dir_with_uid(runtime_dir, .Some(expected_uid))?
+}
+
+priv fn check_posix_path_owner_and_mode(
+    path: str,
+    stat: std.sys.Stat,
+    expected_uid: u32,
+    is_dir: bool,
+) needs { std.os.Libc } fails { ClientError } {
+    if std.os.target() is .Linux | .MacOs {
+        let cstat: std.sys.CStat = try { std.os.lstat(path)? } catch {
+            std.os.Errno { code } => fail ClientError.Io {
+                path: path.clone(),
+                detail: "lstat failed (errno $code)",
+            },
+        }
+        let uid: u32 = std.sys.stat_uid(cstat)
+        let raw_mode: u32 = stat.mode.to_u32()
+        if is_dir {
+            validate_runtime_dir_stat(path, raw_mode, uid, expected_uid)?
+        } else {
+            validate_discovery_stat(path, raw_mode, uid, expected_uid)?
+        }
+    }
+}
+
+priv fn check_posix_fd_owner_and_mode(
+    path: str,
+    fd: std.os.Fd,
+    stat: std.sys.Stat,
+    expected_uid: u32,
+) needs { std.os.Libc } fails { ClientError } {
+    if std.os.target() is .Linux | .MacOs {
+        let cstat: std.sys.CStat = try { std.os.Fd.fstat(fd)? } catch {
+            std.os.Errno { code } => fail ClientError.Io {
+                path: path.clone(),
+                detail: "fstat daemon.json failed (errno $code)",
+            },
+        }
+        validate_discovery_stat(
+            path,
+            stat.mode.to_u32(),
+            std.sys.stat_uid(cstat),
+            expected_uid,
+        )?
+    }
+}
+
+priv fn read_from_dir_with_uid(
+    runtime_dir: str,
+    expected_uid: Option<u32>,
+) -> DiscoveryInfo needs { std.sys.Fs, std.os.Libc } fails { ClientError } {
     validate_no_traversal(runtime_dir)?
     let rt_check_path: str = strip_trailing_dir_separators(runtime_dir)
 
     // 1. Validate runtime_dir itself via lstat on the normalized path (trailing `/` stripped so
     //    POSIX lstat does not follow a symlinked directory like `"rt-link/"`).
-    let rt_cstat: std.sys.CStat = try { std.os.lstat_bytes(rt_check_path)? } catch {
-        std.os.Errno { code } => fail ClientError.Io {
+    let rt_stat: std.sys.Stat = try { std.sys.Fs.lstat(rt_check_path)? } catch {
+        err => fail ClientError.Io {
             path: runtime_dir.clone(),
-            detail: "lstat failed (errno $code)",
+            detail: "lstat failed: ${err.kind}",
         },
     }
-    validate_runtime_dir_stat(
-        runtime_dir,
-        std.sys.stat_mode(rt_cstat).to_u32(),
-        std.sys.stat_uid(rt_cstat),
-        expected_uid,
-    )?
+    if rt_stat.kind is .Symlink {
+        fail ClientError.SymlinkRejected { path: runtime_dir.clone() }
+    }
+    if !(rt_stat.kind is .Dir) {
+        fail ClientError.NotADirectory { path: runtime_dir.clone() }
+    }
+    if expected_uid is .Some(want_uid) {
+        check_posix_path_owner_and_mode(rt_check_path, rt_stat, want_uid, true)?
+    }
 
     let canonical_rt: str = try { std.sys.Fs.resolve(rt_check_path)? } catch {
         err => fail ClientError.Io { path: runtime_dir.clone(), detail: "resolve failed: ${err.kind}" },
     }
     let discovery_path: str = std.path.join(canonical_rt, DISCOVERY_FILE_NAME)
 
-    // 2. Check lstat first for a clear SymlinkRejected error, then open with O_NOFOLLOW + fstat
+    // 2. Check lstat first for a clear SymlinkRejected error, then open with O_NOFOLLOW + stat_fd
     //    so a concurrent symlink swap between lstat and open cannot bypass the check.
-    let pre_cstat: std.sys.CStat = try { std.os.lstat_bytes(discovery_path)? } catch {
-        std.os.Errno { code } => fail ClientError.Io {
+    let pre_stat: std.sys.Stat = try { std.sys.Fs.lstat(discovery_path)? } catch {
+        err => fail ClientError.Io {
             path: discovery_path.clone(),
-            detail: "lstat daemon.json failed (errno $code)",
+            detail: "lstat daemon.json failed: ${err.kind}",
         },
     }
-    validate_discovery_stat(
-        discovery_path,
-        std.sys.stat_mode(pre_cstat).to_u32(),
-        std.sys.stat_uid(pre_cstat),
-        expected_uid,
-    )?
+    if pre_stat.kind is .Symlink {
+        fail ClientError.SymlinkRejected { path: discovery_path.clone() }
+    }
+    if !(pre_stat.kind is .File) {
+        fail ClientError.NotAFile { path: discovery_path.clone() }
+    }
+    if expected_uid is .Some(want_uid) {
+        check_posix_path_owner_and_mode(discovery_path, pre_stat, want_uid, false)?
+    }
 
     let fd: std.os.Fd = try {
         std.sys.Fs.open(discovery_path, std.sys.OpenHow.ReadNonBlockNoFollow)?
@@ -283,29 +377,31 @@ pub fn DiscoveryInfo.read_from_dir_for_uid(
         },
     }
 
-    // Read and fstat while guaranteeing fd is closed on every exit path.
+    // Read and stat_fd while guaranteeing fd is closed on every exit path.
     let bytes_res: Result<std.bytes.Bytes, ClientError> = try {
-        let fd_cstat: std.sys.CStat = try { std.os.Fd.fstat(fd)? } catch {
-            std.os.Errno { code } => fail ClientError.Io {
+        let fd_stat: std.sys.Stat = try { std.sys.Fs.stat_fd(fd)? } catch {
+            err => fail ClientError.Io {
                 path: discovery_path.clone(),
-                detail: "fstat daemon.json failed (errno $code)",
+                detail: "stat_fd daemon.json failed: ${err.kind}",
             },
         }
-        validate_discovery_stat(
-            discovery_path,
-            std.sys.stat_mode(fd_cstat).to_u32(),
-            std.sys.stat_uid(fd_cstat),
-            expected_uid,
-        )?
-        let declared_size: i64 = std.sys.stat_size(fd_cstat)
-        if declared_size > DISCOVERY_MAX_BYTES.cast_signed() {
+        if fd_stat.kind is .Symlink {
+            fail ClientError.SymlinkRejected { path: discovery_path.clone() }
+        }
+        if !(fd_stat.kind is .File) {
+            fail ClientError.NotAFile { path: discovery_path.clone() }
+        }
+        if expected_uid is .Some(want_uid) {
+            check_posix_fd_owner_and_mode(discovery_path, fd, fd_stat, want_uid)?
+        }
+        if fd_stat.len > DISCOVERY_MAX_BYTES {
             fail ClientError.PayloadTooLarge {
-                actual: declared_size.to_u64(),
+                actual: fd_stat.len,
                 max: DISCOVERY_MAX_BYTES,
             }
         }
         let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
-            if declared_size > 0i64 { declared_size.to_u64() } else { 256u64 },
+            if fd_stat.len > 0u64 { fd_stat.len } else { 256u64 },
         )
         loop {
             let n: u64 = try { std.sys.Fs.read_some(fd, mut buf)? } catch {
@@ -373,7 +469,7 @@ pub fn find_zondad_binary(
             if is_regular_file(sibling) {
                 return sibling
             }
-            if parent.ends_with("/deps") || parent == "deps" {
+            if std.path.file_name_view(parent) == .Some("deps") {
                 let grand_opt: Option<str> = try { .Some(std.path.parent(parent)?) } catch {
                     std.NotFound { .. } => .None,
                 }

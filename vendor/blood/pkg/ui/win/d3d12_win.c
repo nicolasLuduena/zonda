@@ -452,8 +452,30 @@ typedef struct TexSlot {
     ID3D12Resource *tex;
     uint32_t        w;
     uint32_t        h;
+    DXGI_FORMAT     fmt;
     bool            premul;
+    // Per-slot persistent ring-buffered upload staging for non-stalling updates.
+    ID3D12Resource *stage[RING_COUNT];
+    uint8_t        *stage_ptr[RING_COUNT];
+    uint64_t        stage_cap[RING_COUNT];
+    uint64_t        stage_fence[RING_COUNT];
+    uint32_t        stage_pitch;
+    uint32_t        pending_ring;
+    bool            pending_copy;
 } TexSlot;
+
+static void release_tex_slot(TexSlot *ts) {
+    if (!ts) return;
+    COM_RELEASE(ts->tex);
+    for (uint32_t r = 0u; r < RING_COUNT; r++) {
+        if (ts->stage[r] && ts->stage_ptr[r]) {
+            ID3D12Resource_Unmap(ts->stage[r], 0u, NULL);
+            ts->stage_ptr[r] = NULL;
+        }
+        COM_RELEASE(ts->stage[r]);
+    }
+    memset(ts, 0, sizeof(*ts));
+}
 
 struct UiGpu {
     UiWinShared                *shared;
@@ -914,12 +936,10 @@ static void release_gpu_objects(UiGpu *g, bool skip_wait) {
     drop_targets(g);
     release_swapchain(g);
     for (uint32_t i = 0u; i < MAX_IMAGES; i++) {
-        COM_RELEASE(g->images[i].tex);
-        memset(&g->images[i], 0, sizeof(g->images[i]));
+        release_tex_slot(&g->images[i]);
     }
     for (uint32_t i = 0u; i < UI_MAX_EXTERNAL; i++) {
-        COM_RELEASE(g->externals[i].tex);
-        memset(&g->externals[i], 0, sizeof(g->externals[i]));
+        release_tex_slot(&g->externals[i]);
     }
     COM_RELEASE(g->dummy_tex);
     if (g->atlas_upload && g->atlas_upload_ptr) {
@@ -1646,6 +1666,41 @@ uint64_t ui_gpu_render(
         barrier_transition(g->cmd, g->atlas_tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     }
 
+    // Flush any pending non-stalling external texture staging copies on this frame's command list.
+    uint64_t ext_copied_mask = 0uLL;
+    uint32_t ext_copied_ring[UI_MAX_EXTERNAL];
+    for (uint32_t ei = 0u; ei < UI_MAX_EXTERNAL; ei++) {
+        TexSlot *ts = &g->externals[ei];
+        if (!ts->pending_copy || !ts->tex) continue;
+        uint32_t si = ts->pending_ring;
+        if (si >= RING_COUNT || !ts->stage[si]) { ts->pending_copy = false; continue; }
+        barrier_transition(g->cmd, ts->tex, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+        D3D12_TEXTURE_COPY_LOCATION dst_loc = {
+            .pResource = ts->tex,
+            .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            .SubresourceIndex = 0u,
+        };
+        D3D12_TEXTURE_COPY_LOCATION src_loc = {
+            .pResource = ts->stage[si],
+            .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            .PlacedFootprint = {
+                .Offset = 0uLL,
+                .Footprint = {
+                    .Format = ts->fmt,
+                    .Width = ts->w,
+                    .Height = ts->h,
+                    .Depth = 1u,
+                    .RowPitch = ts->stage_pitch,
+                },
+            },
+        };
+        ID3D12GraphicsCommandList_CopyTextureRegion(g->cmd, &dst_loc, 0u, 0u, 0u, &src_loc, NULL);
+        barrier_transition(g->cmd, ts->tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        ext_copied_mask |= (1uLL << ei);
+        ext_copied_ring[ei] = si;
+        ts->pending_copy = false;
+    }
+
     // Clear target: opaque dark backing in headless/HWND mode, transparent alpha=0 for DComp.
     float clear_rgba[4];
     if (g->surf.kind == UI_WIN_SURFACE_DCOMP && !use_offscreen) {
@@ -1693,6 +1748,11 @@ uint64_t ui_gpu_render(
 
     if (FAILED(ID3D12GraphicsCommandList_Close(g->cmd))) {
         if (atlas_dirty && dy1 > dy0) ui_text_mark_dirty_range(g->text, dy0, dy1);
+        if (ext_copied_mask != 0uLL) {
+            for (uint32_t ei = 0u; ei < UI_MAX_EXTERNAL; ei++) {
+                if ((ext_copied_mask & (1uLL << ei)) != 0uLL) g->externals[ei].pending_copy = true;
+            }
+        }
         return 0uLL;
     }
     ID3D12CommandList *lists[1] = { (ID3D12CommandList *)g->cmd };
@@ -1720,6 +1780,13 @@ uint64_t ui_gpu_render(
     }
     g->ring_fence[ri] = sig;
     if (atlas_dirty) g->atlas_fence = sig;
+    if (ext_copied_mask != 0uLL) {
+        for (uint32_t ei = 0u; ei < UI_MAX_EXTERNAL; ei++) {
+            if ((ext_copied_mask & (1uLL << ei)) != 0uLL) {
+                g->externals[ei].stage_fence[ext_copied_ring[ei]] = sig;
+            }
+        }
+    }
 
     uint64_t t1 = now_us();
     if (g->headless) wait_fence_value(g, sig);
@@ -1739,6 +1806,10 @@ uint64_t ui_gpu_render(
 // -----------------------------------------------------------------------------
 bool ui_gpu_register_face(UiGpu *g, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight) {
     return g ? ui_text_register_face(g->text, face, spec, spec_len, weight) : false;
+}
+
+bool ui_gpu_register_face_bytes(UiGpu *g, uint32_t face, const uint8_t *bytes, uint64_t len, uint32_t weight) {
+    return g ? ui_text_register_face_bytes(g->text, face, bytes, len, weight) : false;
 }
 
 uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint64_t len, uint32_t w, uint32_t h) {
@@ -1773,6 +1844,146 @@ void ui_gpu_release_image(UiGpu *g, uint32_t image) {
     memset(&g->images[image - 1u], 0, sizeof(g->images[image - 1u]));
 }
 
+static inline uint8_t ui_win_clamp_u8(int32_t v) {
+    if (v <= 0) return 0u;
+    if (v >= 255) return 255u;
+    return (uint8_t)v;
+}
+
+// Fast fixed-point BT.709 limited-range planar YUV 4:2:0 -> BGRA8 directly into D3D12 staging heap.
+static void ui_win_yuv420_bt709_to_bgra8(
+    const uint8_t *const planes[3], const uint32_t strides[3],
+    uint32_t w, uint32_t h, uint8_t *dst, uint32_t dst_pitch
+) {
+    const uint8_t *py = planes[0];
+    const uint8_t *pu = planes[1];
+    const uint8_t *pv = planes[2];
+    const uint32_t sy = strides[0];
+    const uint32_t su = strides[1];
+    const uint32_t sv = strides[2];
+
+    for (uint32_t y = 0u; y < h; y += 2u) {
+        const uint32_t cy = y >> 1;
+        const uint8_t *y0 = py + (size_t)y * sy;
+        const uint8_t *y1 = (y + 1u < h) ? (py + (size_t)(y + 1u) * sy) : NULL;
+        const uint8_t *u_row = pu + (size_t)cy * su;
+        const uint8_t *v_row = pv + (size_t)cy * sv;
+        uint8_t *d0 = dst + (size_t)y * dst_pitch;
+        uint8_t *d1 = y1 ? (dst + (size_t)(y + 1u) * dst_pitch) : NULL;
+
+        uint32_t x = 0u;
+        for (; x + 1u < w; x += 2u) {
+            const uint32_t cx = x >> 1;
+            int32_t cb = (int32_t)u_row[cx] - 128;
+            int32_t cr = (int32_t)v_row[cx] - 128;
+            int32_t rv = 29372 * cr + 8192;
+            int32_t gv = -3494 * cb - 8732 * cr + 8192;
+            int32_t bv = 34610 * cb + 8192;
+
+            int32_t yy00 = 19078 * ((int32_t)y0[x] - 16);
+            d0[x * 4u + 0u] = ui_win_clamp_u8((yy00 + bv) >> 14);
+            d0[x * 4u + 1u] = ui_win_clamp_u8((yy00 + gv) >> 14);
+            d0[x * 4u + 2u] = ui_win_clamp_u8((yy00 + rv) >> 14);
+            d0[x * 4u + 3u] = 255u;
+
+            int32_t yy01 = 19078 * ((int32_t)y0[x + 1u] - 16);
+            d0[(x + 1u) * 4u + 0u] = ui_win_clamp_u8((yy01 + bv) >> 14);
+            d0[(x + 1u) * 4u + 1u] = ui_win_clamp_u8((yy01 + gv) >> 14);
+            d0[(x + 1u) * 4u + 2u] = ui_win_clamp_u8((yy01 + rv) >> 14);
+            d0[(x + 1u) * 4u + 3u] = 255u;
+
+            if (y1) {
+                int32_t yy10 = 19078 * ((int32_t)y1[x] - 16);
+                d1[x * 4u + 0u] = ui_win_clamp_u8((yy10 + bv) >> 14);
+                d1[x * 4u + 1u] = ui_win_clamp_u8((yy10 + gv) >> 14);
+                d1[x * 4u + 2u] = ui_win_clamp_u8((yy10 + rv) >> 14);
+                d1[x * 4u + 3u] = 255u;
+
+                int32_t yy11 = 19078 * ((int32_t)y1[x + 1u] - 16);
+                d1[(x + 1u) * 4u + 0u] = ui_win_clamp_u8((yy11 + bv) >> 14);
+                d1[(x + 1u) * 4u + 1u] = ui_win_clamp_u8((yy11 + gv) >> 14);
+                d1[(x + 1u) * 4u + 2u] = ui_win_clamp_u8((yy11 + rv) >> 14);
+                d1[(x + 1u) * 4u + 3u] = 255u;
+            }
+        }
+        if (x < w) {
+            const uint32_t cx = x >> 1;
+            int32_t cb = (int32_t)u_row[cx] - 128;
+            int32_t cr = (int32_t)v_row[cx] - 128;
+            int32_t rv = 29372 * cr + 8192;
+            int32_t gv = -3494 * cb - 8732 * cr + 8192;
+            int32_t bv = 34610 * cb + 8192;
+
+            int32_t yy00 = 19078 * ((int32_t)y0[x] - 16);
+            d0[x * 4u + 0u] = ui_win_clamp_u8((yy00 + bv) >> 14);
+            d0[x * 4u + 1u] = ui_win_clamp_u8((yy00 + gv) >> 14);
+            d0[x * 4u + 2u] = ui_win_clamp_u8((yy00 + rv) >> 14);
+            d0[x * 4u + 3u] = 255u;
+
+            if (y1) {
+                int32_t yy10 = 19078 * ((int32_t)y1[x] - 16);
+                d1[x * 4u + 0u] = ui_win_clamp_u8((yy10 + bv) >> 14);
+                d1[x * 4u + 1u] = ui_win_clamp_u8((yy10 + gv) >> 14);
+                d1[x * 4u + 2u] = ui_win_clamp_u8((yy10 + rv) >> 14);
+                d1[x * 4u + 3u] = 255u;
+            }
+        }
+    }
+}
+
+// Prepares reusable per-slot GPU texture + persistent staging buffer without stalling steady-state frames.
+static uint8_t *prepare_external_staging(
+    UiGpu *g, uint32_t slot, uint32_t w, uint32_t h, DXGI_FORMAT fmt,
+    uint32_t *out_pitch, uint32_t *out_si
+) {
+    if (!g || !g->shared || !g->shared->device || g->device_lost) return NULL;
+    if (slot == 0u || slot > UI_MAX_EXTERNAL || w == 0u || h == 0u || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM) return NULL;
+    uint32_t aligned_pitch = (uint32_t)align_up((uint64_t)w * 4uLL, (uint64_t)D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+    if ((uint64_t)h > UINT64_MAX / (uint64_t)aligned_pitch) return NULL;
+    uint64_t stage_bytes = (uint64_t)aligned_pitch * (uint64_t)h;
+    if (stage_bytes > (uint64_t)SIZE_MAX) return NULL;
+
+    TexSlot *ts = &g->externals[slot - 1u];
+    ID3D12Device *dev = g->shared->device;
+    if (!ts->tex || ts->w != w || ts->h != h || ts->fmt != fmt) {
+        if (ts->tex) wait_gpu_idle(g);
+        COM_RELEASE(ts->tex);
+        ts->pending_copy = false;
+        ID3D12Resource *tex = create_tex2d(dev, w, h, fmt, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, NULL);
+        if (!tex) return NULL;
+        ts->tex = tex;
+        ts->w = w;
+        ts->h = h;
+        ts->fmt = fmt;
+        write_tex_srv(dev, tex, fmt, srv_cpu(g, SRV_SLOT_EXTERNALS + (slot - 1u)));
+    }
+
+    uint32_t si = g->ring_ix % RING_COUNT;
+    wait_fence_value(g, ts->stage_fence[si]);
+    if (!ts->stage[si] || ts->stage_cap[si] < stage_bytes) {
+        if (ts->stage[si] && ts->stage_ptr[si]) {
+            ID3D12Resource_Unmap(ts->stage[si], 0u, NULL);
+            ts->stage_ptr[si] = NULL;
+        }
+        COM_RELEASE(ts->stage[si]);
+        ts->stage_cap[si] = 0uLL;
+        ID3D12Resource *buf = create_buffer(dev, D3D12_HEAP_TYPE_UPLOAD, stage_bytes, D3D12_RESOURCE_STATE_GENERIC_READ);
+        if (!buf) return NULL;
+        uint8_t *mapped = NULL;
+        D3D12_RANGE zero_r = { 0u, 0u };
+        if (FAILED(ID3D12Resource_Map(buf, 0u, &zero_r, (void **)&mapped)) || !mapped) {
+            COM_RELEASE(buf);
+            return NULL;
+        }
+        ts->stage[si] = buf;
+        ts->stage_ptr[si] = mapped;
+        ts->stage_cap[si] = stage_bytes;
+    }
+    *out_pitch = aligned_pitch;
+    *out_si = si;
+    return ts->stage_ptr[si];
+}
+
 bool ui_gpu_upload_external_pixels(
     UiGpu *g, uint32_t slot,
     const uint8_t *pixels, uint64_t pixels_len,
@@ -1782,22 +1993,77 @@ bool ui_gpu_upload_external_pixels(
         return false;
     }
     uint32_t rb = row_bytes >= w * 4u ? row_bytes : w * 4u;
-    if ((uint64_t)rb * (uint64_t)h > pixels_len) return false;
+    if ((uint64_t)rb * (uint64_t)(h - 1u) + (uint64_t)w * 4u > pixels_len) return false;
     DXGI_FORMAT fmt = (order == PixelOrder_Bgra8) ? DXGI_FORMAT_B8G8R8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
-    ID3D12Resource *tex = NULL;
-    if (!upload_rgba_to_tex(g, pixels, w, h, rb, fmt, &tex)) return false;
-    // upload_rgba_to_tex already synchronized the queue before returning.
-    COM_RELEASE(g->externals[slot - 1u].tex);
-    g->externals[slot - 1u] = (TexSlot){ .tex = tex, .w = w, .h = h, .premul = false };
-    write_tex_srv(g->shared->device, tex, fmt, srv_cpu(g, SRV_SLOT_EXTERNALS + (slot - 1u)));
+    uint32_t pitch = 0u, si = 0u;
+    uint8_t *dst = prepare_external_staging(g, slot, w, h, fmt, &pitch, &si);
+    if (!dst) return false;
+    uint32_t tight = w * 4u;
+    for (uint32_t y = 0u; y < h; y++) {
+        memcpy(dst + (size_t)y * pitch, pixels + (size_t)y * rb, tight);
+    }
+    TexSlot *ts = &g->externals[slot - 1u];
+    ts->premul = false;
+    ts->stage_pitch = pitch;
+    ts->pending_ring = si;
+    ts->pending_copy = true;
+    return true;
+}
+
+bool ui_gpu_upload_external_premul(
+    UiGpu *g, uint32_t slot,
+    const uint8_t *pixels, uint64_t pixels_len,
+    uint32_t w, uint32_t h, uint32_t row_bytes
+) {
+    if (!g || slot == 0u || slot > UI_MAX_EXTERNAL || !pixels || w == 0u || h == 0u || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM) {
+        return false;
+    }
+    uint32_t tight = w * 4u;
+    uint32_t rb = row_bytes >= tight ? row_bytes : tight;
+    if ((uint64_t)rb * (uint64_t)(h - 1u) + (uint64_t)tight > pixels_len) return false;
+    uint32_t pitch = 0u, si = 0u;
+    uint8_t *dst = prepare_external_staging(g, slot, w, h, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, &pitch, &si);
+    if (!dst) return false;
+    for (uint32_t y = 0u; y < h; y++) {
+        memcpy(dst + (size_t)y * pitch, pixels + (size_t)y * rb, tight);
+    }
+    TexSlot *ts = &g->externals[slot - 1u];
+    ts->premul = true;
+    ts->stage_pitch = pitch;
+    ts->pending_ring = si;
+    ts->pending_copy = true;
+    return true;
+}
+
+bool ui_gpu_upload_external_yuv420(
+    UiGpu *g, uint32_t slot,
+    const uint8_t *const planes[3], const uint32_t strides[3],
+    uint32_t w, uint32_t h
+) {
+    if (!g || slot == 0u || slot > UI_MAX_EXTERNAL || w == 0u || h == 0u || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM) {
+        return false;
+    }
+    uint32_t cw = (w + 1u) / 2u;
+    if (!planes || !strides || !planes[0] || !planes[1] || !planes[2] ||
+        strides[0] < w || strides[1] < cw || strides[2] < cw) {
+        return false;
+    }
+    uint32_t pitch = 0u, si = 0u;
+    uint8_t *dst = prepare_external_staging(g, slot, w, h, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, &pitch, &si);
+    if (!dst) return false;
+    ui_win_yuv420_bt709_to_bgra8(planes, strides, w, h, dst, pitch);
+    TexSlot *ts = &g->externals[slot - 1u];
+    ts->premul = true;
+    ts->stage_pitch = pitch;
+    ts->pending_ring = si;
+    ts->pending_copy = true;
     return true;
 }
 
 bool ui_gpu_clear_external_texture(UiGpu *g, uint32_t slot) {
     if (!g || slot == 0u || slot > UI_MAX_EXTERNAL) return false;
     wait_gpu_idle(g);
-    COM_RELEASE(g->externals[slot - 1u].tex);
-    memset(&g->externals[slot - 1u], 0, sizeof(g->externals[slot - 1u]));
+    release_tex_slot(&g->externals[slot - 1u]);
     return true;
 }
 
