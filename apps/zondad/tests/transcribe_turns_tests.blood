@@ -136,7 +136,7 @@ fn write_silence(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
 
 /// What a test does with a [[ListenStage]]. A closure cannot run beside a task.
 @derive(Copy)
-enum Act { Same_project, Fifth_project, Changed_meanwhile, Stopped, Unchanged_turn, Turn_of_captions, Checkpoints }
+enum Act { Same_project, Fifth_project, Changed_meanwhile, Stopped, Unchanged_turn, Turn_of_keyframes, Turn_of_captions, Checkpoints }
 
 fn Act.play(a: Act, mut s: ListenStage, mut f: Front) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio } fails { Failure, EditError, std.sys.IoError } {
     match a {
@@ -145,6 +145,7 @@ fn Act.play(a: Act, mut s: ListenStage, mut f: Front) needs { std.sys.Clock, std
         .Changed_meanwhile => play_changed_meanwhile(mut s, mut f)?,
         .Stopped => play_stopped(mut s, mut f)?,
         .Unchanged_turn => play_unchanged_turn(mut s, mut f)?,
+        .Turn_of_keyframes => play_turn_of_keyframes(mut s, mut f)?,
         .Turn_of_captions => play_turn_of_captions(mut s, mut f)?,
         .Checkpoints => play_checkpoints(mut s, mut f)?,
     }
@@ -396,6 +397,35 @@ fn play_unchanged_turn(mut s: ListenStage, mut f: Front) needs { std.sys.Clock, 
     sure(undone.status == 200, "the turn is undone: ${undone.body}")?
     let after = saved_project(p)?
     sure(after.title == "Mine" && !(std.sys.Fs.read_text("${p}/zonda.json") ?? "clip-b").contains("clip-b"), "the user's title stays, and the agent's clip goes")?
+}
+
+test "undoing a turn takes the keyframes of the agent away and leaves the user's shape" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi, std.Unsafe
+    } { on_stage(.Turn_of_keyframes)? }
+}
+
+fn play_turn_of_keyframes(mut s: ListenStage, mut f: Front) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { Failure, EditError, std.sys.IoError } {
+    let p = s.project("keyframes")?
+    let agent = s.turn(p, "turn-1")
+    let mine = ask(mut f, p, posted("/v1/projects/tx", "{\"project_dir\":${quoted(p)},\"transaction\":{\"label\":\"Card\",\"commands\":[$KEYFRAME_CARD]}}"))
+    sure(s.wait(mut f, mine)?.status == 200, "the user adds a shape")?
+    for (at, value) in [(0i64, 10i64), (705_600_000, 90)] {
+        let set = keyframe_of_card("set", "\"property\":\"x\",\"at\":$at,\"value\":$value")
+        let work = ask_tool(mut f, p, "dispatch_transaction", "{\"project_dir\":${quoted(p)},\"transaction\":{\"label\":\"Animate\",\"commands\":[$set]}}", agent)?
+        let done = s.wait(mut f, work)?
+        sure(done.body.contains("timed_shape_keyframe_changed"), "the agent sets a keyframe: ${done.body}")?
+    }
+    sure(saved_project(p)?.timed_shapes_for("c")[0].keyframes.x.len() == 2, "both keyframes are in the file")?
+
+    let .Some(receipt) = s.receipt(mut f, agent, "turn-1")? else { fail Failure { message: "the turn has no receipt" } }
+    try { save_turn(p, receipt.link)? } catch { e => fail Failure { message: e.message() } }
+    let undo = ask(mut f, p, posted("/v1/chats/undo-turn", "{\"project_dir\":${quoted(p)},\"thread_id\":\"chat-1\",\"turn_id\":\"turn-1\"}"))
+    let undone = s.wait(mut f, undo)?
+    sure(undone.status == 200, "the turn is undone: ${undone.body}")?
+    let shapes = saved_project(p)?.timed_shapes_for("c")
+    sure(shapes.len() == 1 && shapes[0].keyframes.is_empty(), "the shape stays, without keyframes")?
 }
 
 test "the snapshot that a turn is compared with is in use until that is done" {
