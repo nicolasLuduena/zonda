@@ -235,10 +235,42 @@ pub fn validate_regular_source_path(raw_path: str, field_name: str) fails { Edit
     }
 }
 
+/// Strips trailing path separators (`/` and `\`) and trailing `/.` segments while preserving
+/// bare root `"/"` and Windows drive roots (`"C:\\"`), so POSIX `lstat` on `"dir_link/"` does not
+/// dereference the symlink.
+priv fn strip_trailing_dir_separators(path: str) -> str {
+    let min_len: u64 = if path.len() >= 3u64
+        && ((path.byte(0u64) >= 'A' && path.byte(0u64) <= 'Z') || (path.byte(0u64) >= 'a' && path.byte(0u64) <= 'z'))
+        && path.byte(1u64) == ':'
+        && (path.byte(2u64) == '/' || path.byte(2u64) == '\\') {
+        3u64
+    } else {
+        1u64
+    }
+    let end: u64 = path.len()
+    loop {
+        let prev: u64 = end
+        while end > min_len && (path.byte(end - 1u64) == '/' || path.byte(end - 1u64) == '\\') {
+            end -= 1u64
+        }
+        if end > min_len + 1u64
+            && path.byte(end - 1u64) == '.'
+            && (path.byte(end - 2u64) == '/' || path.byte(end - 2u64) == '\\') {
+            end -= 2u64
+        }
+        if end == prev {
+            break
+        }
+    }
+    "${path[0u64..end]}"
+}
+
 /// Performs `lstat` on an already-validated absolute path and rejects missing files, symlinks,
 /// and non-regular files with the exact error variants and status codes of Rust `zondad`.
 pub fn check_regular_source_lstat(raw_path: str, field_name: str) needs { std.sys.Fs } fails { EditError } {
-    let st = try std.sys.Fs.lstat(raw_path)
+    let check_path = strip_trailing_dir_separators(raw_path)
+    let had_dir_suffix = check_path.len() < raw_path.len()
+    let st = try std.sys.Fs.lstat(check_path)
     let meta = match st {
         .Ok(m) => m,
         .Err(std.sys.IoError { kind: .NotFound, .. }) => {
@@ -255,7 +287,7 @@ pub fn check_regular_source_lstat(raw_path: str, field_name: str) needs { std.sy
     if meta.kind is .Symlink {
         fail EditError.Doc(.PathTraversal { path: raw_path.clone() })
     }
-    if !(meta.kind is .File) {
+    if !(meta.kind is .File) || had_dir_suffix {
         fail EditError.Refused { status: 400, message: "invalid media request: ${field_name} must refer to a regular file" }
     }
 }

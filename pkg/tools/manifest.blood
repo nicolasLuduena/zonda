@@ -1352,6 +1352,14 @@ priv fn is_valid_param_placeholder(s: str) -> bool {
 }
 
 priv fn validate_body_template(value: std.json.Value, depth: u64) fails { ToolError } {
+    validate_body_template_inner(value, depth, false)?
+}
+
+priv fn validate_body_template_inner(
+    value: std.json.Value,
+    depth: u64,
+    in_sensitive: bool,
+) fails { ToolError } {
     if depth > 32 {
         fail .NestingTooDeep { max_depth: 32 }
     }
@@ -1364,7 +1372,7 @@ priv fn validate_body_template(value: std.json.Value, depth: u64) fails { ToolEr
                     reason: "body_template string cannot contain NUL bytes",
                 }
             }
-            let _ = validate_secret_and_env_refs(s, "media_tool.backend.submit.body_template")?
+            let has_ref = validate_secret_and_env_refs(s, "media_tool.backend.submit.body_template")?
             let remainder = strip_secret_and_env_refs(s)
             if looks_like_raw_credential_value(remainder) {
                 fail .InvalidField {
@@ -1372,30 +1380,39 @@ priv fn validate_body_template(value: std.json.Value, depth: u64) fails { ToolEr
                     reason: "raw credential tokens are forbidden in submit.body_template",
                 }
             }
+            if in_sensitive {
+                if is_valid_param_placeholder(s) {
+                    // Pure standalone `{param}` placeholder is allowed.
+                } else if has_ref {
+                    let trimmed_rem = trim_unicode_ws(remainder)
+                    let allowed_prefix = trimmed_rem.is_empty()
+                        || match ascii_lower(trimmed_rem) {
+                            "bearer" | "basic" | "token" | "key" => true,
+                            _ => false,
+                        }
+                    if !allowed_prefix {
+                        fail .InvalidField {
+                            field: "media_tool.backend.submit.body_template",
+                            reason: "credential-like fields in submit.body_template cannot mix hardcoded literal credentials with secret refs",
+                        }
+                    }
+                } else {
+                    fail .InvalidField {
+                        field: "media_tool.backend.submit.body_template",
+                        reason: "credential-like fields in submit.body_template must use $${secret:...} or $${env:...}",
+                    }
+                }
+            }
         },
         .List { items } => {
             for i in 0..items.len() {
-                validate_body_template(items[i], depth + 1)?
+                validate_body_template_inner(items[i], depth + 1, in_sensitive)?
             }
         },
         .Object { keys, values } => {
             for i in 0..keys.len() {
-                let k = keys[i]
-                let v = values[i]
-                if v is .Str { value: s } {
-                    let has_ref = validate_secret_and_env_refs(
-                        s,
-                        "media_tool.backend.submit.body_template",
-                    )?
-                    let is_param_placeholder = is_valid_param_placeholder(s)
-                    if is_sensitive_key_name(k) && !has_ref && !is_param_placeholder {
-                        fail .InvalidField {
-                            field: "media_tool.backend.submit.body_template",
-                            reason: "credential-like fields in submit.body_template must use $${secret:...} or $${env:...}",
-                        }
-                    }
-                }
-                validate_body_template(v, depth + 1)?
+                let child_sensitive = in_sensitive || is_sensitive_key_name(keys[i])
+                validate_body_template_inner(values[i], depth + 1, child_sensitive)?
             }
         },
     }
