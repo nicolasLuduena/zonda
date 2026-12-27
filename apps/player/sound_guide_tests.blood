@@ -1,0 +1,65 @@
+/// Player tests verifying that a guide song track is heard during playback and scrubbing
+/// in exact sample sync with the picture, while excluded from export.
+namespace player
+
+test "playback and scrubbing include the guide track in time with the picture" {
+    provide { Media, mix.MixFfi, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let td = std.r#test.TempDir.with_prefix("film_guide")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let p = noise(dir)?
+        // Mark the audio track in `noise` as the guide track.
+        let tracks = p.audio_tracks_for("noise")
+        assert !tracks.is_empty()
+        let guide_id = tracks[0].id.clone()
+        let ext = zonda.doc.SoundExt {}
+        ext.set_guide_track("noise", .Some(guide_id))
+        zonda.doc.write_sound_ext(mut p, ext)?
+
+        // Export plan omits the guide track completely.
+        let export_plan = zonda.doc.eval_audio_plan(p, "noise", .Export)?
+        assert !export_plan.spans.any(|s| s.track_id == tracks[0].id)
+
+        // Playback plan and read_film include the guide track with exact timing.
+        let playback_plan = zonda.doc.eval_audio_plan(p, "noise", .Playback)?
+        let .Some(want) = mix.mix_audio_plan(dir, p, playback_plan)? else { assert false; return }
+        let (duration, _, _, sounds, _) = read_film(p, dir, "noise", false)?
+        defer { Media.mix_close(); Media.decode_close(); Media.sound_close() }
+        assert sounds.len() == playback_plan.spans.len() && sounds.len() >= 1
+        for i in 0..playback_plan.spans.len() {
+            let sp = playback_plan.spans[i]
+            assert sounds[i].start == sp.timeline_in.value / SAMPLE
+            assert sounds[i].end <= duration / SAMPLE
+            assert sounds[i].end > sounds[i].start
+            assert sounds[i].src_end > sounds[i].src
+            assert sounds[i].gain == sp.effective_gain
+        }
+
+        // Verify actual mixer playback from start (0) and after scrubbing to mid-clip (40_001).
+        let length = duration / SAMPLE
+        assert want.samples.len() == (length * 2).to_u64()
+        let part = Vec.filled(4096, 0.0f32)
+        for (cue, from) in [(1u64, 0i64), (2, 40_001)] {
+            Media.mix_plan(duration)
+            for s in sounds { Media.mix_add(s.path, s.start, s.end, s.src, s.src_end, s.num, s.den, s.gain, 0, 0) }
+            Media.mix_cue(cue, from)
+            while Media.sound_ready(cue) == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+            let at = from
+            let loud = 0.0f32
+            let first = from == 0
+            while at < from + 8192 {
+                let n = Media.sound_take(mut part.items.slice_mut(0, 4096))
+                if n == 0 { std.sys.Clock.sleep(std.time.nanos(200_000)); continue }
+                for i in 0..n * 2 {
+                    let w = want.samples[((at % length) * 2).to_u64() + i % 2]
+                    loud = std.num.max(loud, std.f32.abs(w))
+                    if part[i] != w && (first || !between(part[i], want.samples, i % 2, at % length)) {
+                        assert false
+                    }
+                    if i % 2 == 1 { at += 1 }
+                }
+            }
+            assert loud > 0.25f32
+        }
+    }
+}

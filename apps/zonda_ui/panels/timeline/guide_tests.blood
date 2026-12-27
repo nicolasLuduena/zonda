@@ -1,0 +1,272 @@
+/// UI and model tests for issue #259: "Use a song" guide track flow, "Not in the export" timeline
+/// label, audio clip move/trim/volume controls, "Include in the export" rights confirmation, and
+/// Export panel "*Song* won't be in the file" notice (EN & ES).
+namespace zonda_ui.panels.timeline
+
+priv fn guide_test_project(with_guide: bool) -> zonda.doc.Project fails { zonda.doc.DocError } {
+    let p = zonda.doc.Project.new("Guide Song UI", "2026-12-27T06:00:00Z")?
+    p.media.insert("m-photo", zonda.doc.SmartMedia {
+        id: "m-photo",
+        kind: .Image,
+        storage: .CopiedAsset,
+        asset_path: "assets/photo.png",
+        sha256: "a".repeat(64),
+        size_bytes: 1024,
+        width: 1080,
+        height: 1920,
+    })
+    p.media.insert("m-song-1", zonda.doc.SmartMedia {
+        id: "m-song-1",
+        kind: .Audio,
+        storage: .CopiedAsset,
+        asset_path: "assets/summer-vibe.mp3",
+        sha256: "b".repeat(64),
+        size_bytes: 4096,
+        width: 0,
+        height: 0,
+        duration: .Some(zonda.time.Ticks.new(10i64 * zonda.time.TICKS_PER_SECOND)),
+    })
+    p.media.insert("m-song-2", zonda.doc.SmartMedia {
+        id: "m-song-2",
+        kind: .Audio,
+        storage: .CopiedAsset,
+        asset_path: "assets/night-drive.mp3",
+        sha256: "c".repeat(64),
+        size_bytes: 4096,
+        width: 0,
+        height: 0,
+        duration: .Some(zonda.time.Ticks.new(8i64 * zonda.time.TICKS_PER_SECOND)),
+    })
+    let fps = try { zonda.time.FrameRate.new(30, 1)? } catch { e => fail .Time(e) }
+    let one = try { zonda.time.Rational.new(1, 1)? } catch { e => fail .Time(e) }
+    let five_s = zonda.time.Ticks.new(5i64 * zonda.time.TICKS_PER_SECOND)
+    p.compositions.insert("comp-reel", zonda.doc.Composition {
+        id: "comp-reel",
+        name: "Reel",
+        body: .Timed {
+            timeline: zonda.doc.Timeline {
+                width: 1080,
+                height: 1920,
+                background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255),
+                frame_rate: fps,
+                duration: five_s,
+                tracks: [zonda.doc.Track {
+                    id: "track-v1",
+                    name: "Video",
+                    kind: .Video,
+                    visible: true,
+                    clips: [zonda.doc.Clip {
+                        id: "clip-v1",
+                        name: "Photo",
+                        media_id: "m-photo",
+                        timeline_in: zonda.time.ZERO,
+                        duration: five_s,
+                        source_in: zonda.time.ZERO,
+                        playback_rate: one,
+                        opacity: 1.0f32,
+                        transform: zonda.doc.Transform2D { x: 540.0f32, y: 960.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 },
+                    }],
+                }],
+            },
+        },
+    })
+    p.deliverables.insert("deliv-reel", zonda.doc.Deliverable {
+        id: "deliv-reel",
+        name: "IG Reel",
+        composition_id: "comp-reel",
+        format: .Mp4,
+        width: 1080,
+        height: 1920,
+    })
+    if with_guide {
+        p.audio_tracks.insert("comp-reel", [zonda.doc.AudioTrack {
+            id: "track-guide",
+            name: "Summer Vibe",
+            gain: 0.8f32,
+            muted: false,
+            clips: [zonda.doc.AudioClip {
+                id: "aclip-guide",
+                name: "Summer Vibe",
+                media_id: "m-song-1",
+                timeline_in: zonda.time.ZERO,
+                duration: zonda.time.Ticks.new(4i64 * zonda.time.TICKS_PER_SECOND),
+                source_in: zonda.time.ZERO,
+                playback_rate: one,
+                gain: 1.0f32,
+            }],
+        }])
+        let ext = zonda.doc.SoundExt {}
+        ext.set_guide_track("comp-reel", .Some("track-guide"))
+        zonda.doc.write_sound_ext(mut p, ext)?
+    }
+    p
+}
+
+priv fn guide_stage(with_guide: bool) -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails { zonda.doc.DocError, zonda.i18n.Error } {
+    let p = guide_test_project(with_guide)?
+    make_stage_with_json(p.to_json_pretty()?, "/tmp/guide-ui", "en", .Some("deliv-reel"))?
+}
+
+test "build_use_song_transaction sets one guide per composition and replaces any existing guide" {
+    let p = guide_test_project(false)?
+    let .Some((tid1, cid1, tx1)) = build_use_song_transaction(
+        p, "comp-reel", "m-song-1", "Summer Vibe", zonda.time.Ticks.new(10i64 * zonda.time.TICKS_PER_SECOND), "Use a song"
+    ) else { assert false; return }
+    assert tid1 == "track-guide" && cid1 == "aclip-guide"
+    assert tx1.commands.len() == 2
+    match tx1.commands[0] {
+        .AddAudioTrack { composition_id, track, .. } => {
+            assert composition_id == "comp-reel" && track.id == "track-guide" && track.name == "Summer Vibe"
+            // Clamped to timeline duration (5s).
+            assert track.clips.len() == 1 && track.clips[0].duration == zonda.time.Ticks.new(5i64 * zonda.time.TICKS_PER_SECOND)
+        }
+        _ => assert false
+    }
+    match tx1.commands[1] {
+        .SetProjectExt { r#namespace, value: .Some(raw) } => {
+            assert r#namespace == zonda.doc.SOUND_EXT_NAMESPACE && raw.contains("track-guide")
+        }
+        _ => assert false
+    }
+
+    // Choosing another song on a composition that already has a guide removes the old guide track first.
+    let with_guide = guide_test_project(true)?
+    let .Some((tid2, _, tx2)) = build_use_song_transaction(
+        with_guide, "comp-reel", "m-song-2", "Night Drive", zonda.time.Ticks.new(8i64 * zonda.time.TICKS_PER_SECOND), "Use a song"
+    ) else { assert false; return }
+    assert tx2.commands.len() == 3
+    assert tx2.commands[0] is .RemoveAudioTrack { composition_id: "comp-reel", track_id: "track-guide" }
+    match tx2.commands[1] {
+        .AddAudioTrack { track, .. } => assert track.id == tid2 && track.name == "Night Drive"
+        _ => assert false
+    }
+    match tx2.commands[2] {
+        .SetProjectExt { r#namespace, value: .Some(raw) } => {
+            assert r#namespace == zonda.doc.SOUND_EXT_NAMESPACE && raw.contains(tid2)
+        }
+        _ => assert false
+    }
+}
+
+test "timeline shows Use a song button, Not in the export label, and audio move/trim transactions" {
+    let s = guide_stage(true)?
+    assert s.tree().find("btn-timeline-use-song") is .Some(_)
+    assert s.tree().find("timeline-guide-badge-aclip-guide") is .Some(_)
+    let texts = collect_all_texts(s.tree())
+    assert texts.contains("Not in the export")
+
+    // Clicking Use a song asks for a local audio file (never downloads).
+    s.play("[{\"t\": 0.02, \"type\": \"tap\", \"key\": \"btn-timeline-use-song\"}]")?
+    let picked_dialog = false
+    for e in s.app.errands {
+        if e.ask is .PickFiles { tag: "timeline-pick-song", many: false, .. } { picked_dialog = true }
+    }
+    assert picked_dialog
+    s.app.errands.clear()
+
+    // Select the guide clip: move right & trim out produce valid UpdateAudioClip transactions.
+    s.app.panels.timeline.select_timeline_clip("track-guide", "aclip-guide", true)
+    s.app.desk.selected_timeline_clip = s.app.panels.timeline.selected_clip.clone()
+    s.scene.invalidate()
+    s.pass(0.05)
+
+    assert s.get("btn-timeline-split")?.disabled
+    assert !s.get("btn-timeline-move-right")?.disabled
+    assert !s.get("btn-timeline-trim-out")?.disabled
+
+    s.play("[{\"t\": 0.02, \"type\": \"tap\", \"key\": \"btn-timeline-move-right\"}]")?
+    let move_txs = take_edit_transactions(mut s)?
+    assert move_txs.len() == 1
+    assert move_txs[0].commands[0] is .UpdateAudioClip { track_id: "track-guide", clip_id: "aclip-guide", timeline_in: .Some(_), .. }
+
+    s.play("[{\"t\": 0.02, \"type\": \"tap\", \"key\": \"btn-timeline-trim-out\"}]")?
+    let trim_txs = take_edit_transactions(mut s)?
+    assert trim_txs.len() == 1
+    assert trim_txs[0].commands[0] is .UpdateAudioClip { track_id: "track-guide", clip_id: "aclip-guide", duration: .Some(_), .. }
+}
+
+test "inspector shows volume, Not in the export, and Include in the export rights confirmation" {
+    let s = guide_stage(true)?
+    s.app.panels.timeline.select_timeline_clip("track-guide", "aclip-guide", true)
+    s.app.desk.selected_timeline_clip = s.app.panels.timeline.selected_clip.clone()
+    s.app.desk.layout.selection.active_chat_tab = .Inspector
+    s.scene.invalidate()
+    s.pass(0.05)
+
+    assert s.tree().find("inspector-guide-badge") is .Some(_)
+    assert s.tree().find("inspector-audio-volume-row") is .Some(_)
+    assert s.tree().find("btn-guide-include-export") is .Some(_)
+    assert s.tree().find("inspector-guide-include-confirm") is .None
+
+    // Turning down volume emits UpdateAudioTrack with reduced gain.
+    s.play("[{\"t\": 0.02, \"type\": \"tap\", \"key\": \"inspector-audio-volume-dec\"}]")?
+    let vol_txs = take_edit_transactions(mut s)?
+    assert vol_txs.len() == 1
+    match vol_txs[0].commands[0] {
+        .UpdateAudioTrack { track_id, gain: .Some(g), .. } => assert track_id == "track-guide" && g < 0.8f32
+        _ => assert false
+    }
+
+    // Clicking "Include in the export" shows the rights sentence before committing.
+    s.play("[{\"t\": 0.02, \"type\": \"tap\", \"key\": \"btn-guide-include-export\"}]")?
+    assert take_edit_transactions(mut s)?.is_empty()
+    assert s.tree().find("inspector-guide-include-confirm") is .Some(_)
+    assert s.get("inspector-guide-rights-note")?.text == .Some(s.app.desk.say("guide-include-rights-note"))
+
+    // Confirming commits SetProjectExt clearing zonda.sound.
+    s.play("[{\"t\": 0.02, \"type\": \"tap\", \"key\": \"btn-guide-include-confirm\"}]")?
+    let inc_txs = take_edit_transactions(mut s)?
+    assert inc_txs.len() == 1
+    assert inc_txs[0].commands[0] is .SetProjectExt { r#namespace: "zonda.sound", value: .None }
+}
+
+test "export panel says Song won't be in the file before exporting in EN and ES" {
+    let s = guide_stage(true)?
+    s.app.desk.overlay = .Some(.Export)
+    s.scene.invalidate()
+    s.pass(0.05)
+
+    assert s.tree().find("export-guide-note") is .Some(_)
+    assert s.get("export-guide-note-text")?.text == .Some("Summer Vibe won’t be in the file")
+
+    s.app.desk.overlay = .None
+    s.scene.invalidate()
+    s.pass(0.05)
+    s.play(zonda_ui.TO_SPANISH)?
+    s.app.desk.overlay = .Some(.Export)
+    s.scene.invalidate()
+    s.pass(0.05)
+    assert s.get("export-guide-note-text")?.text == .Some("Summer Vibe no estará en el archivo")
+
+    // A project without a guide shows no guide exclusion note.
+    let plain = guide_stage(false)?
+    plain.app.desk.overlay = .Some(.Export)
+    plain.scene.invalidate()
+    plain.pass(0.05)
+    assert plain.tree().find("export-guide-note") is .None
+}
+
+test "build_use_song_transaction refuses blank song name and high-gain volume stepper increases past 200%" {
+    let p = guide_test_project(true)?
+    assert build_use_song_transaction(p, "comp-reel", "m-song-1", "   ", zonda.time.Ticks.new(5i64 * zonda.time.TICKS_PER_SECOND), "Use a song") is .None
+
+    // Set guide track gain to 3.0 (300%): pressing '+' must raise it to 3.1, not lower it to 2.0.
+    let tracks = p.audio_tracks_for("comp-reel")
+    tracks[0].gain = 3.0f32
+    p.audio_tracks.insert("comp-reel", move tracks)
+    let s = make_stage_with_json(p.to_json_pretty()?, "/tmp/guide-gain", "en", .Some("deliv-reel"))?
+    s.app.panels.timeline.select_timeline_clip("track-guide", "aclip-guide", true)
+    s.app.desk.selected_timeline_clip = s.app.panels.timeline.selected_clip.clone()
+    s.app.desk.layout.selection.active_chat_tab = .Inspector
+    s.scene.invalidate()
+    s.pass(0.05)
+
+    assert collect_all_texts(s.tree()).contains("300%")
+    s.play("[{\"t\": 0.02, \"type\": \"tap\", \"key\": \"inspector-audio-volume-inc\"}]")?
+    let txs = take_edit_transactions(mut s)?
+    assert txs.len() == 1
+    match txs[0].commands[0] {
+        .UpdateAudioTrack { track_id, gain: .Some(g), .. } => assert track_id == "track-guide" && std.f32.abs(g - 3.1f32) < 0.001f32
+        _ => assert false
+    }
+}
