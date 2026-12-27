@@ -7,6 +7,21 @@ priv fn bk_write_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys
     std.sys.Fs.write(path, std.bytes.of_str(text))?
 }
 
+priv fn bk_join(base: str, rel: str) -> str {
+    let cur = base.clone()
+    for seg in rel.split("/") {
+        cur = join_path(cur, seg)
+    }
+    cur
+}
+
+priv fn bk_try_symlink(target: str, link: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    match try std.sys.Fs.symlink(target, link) {
+        .Ok(_) => true,
+        .Err(e) => if std.os.target() is .Windows { false } else { fail e },
+    }
+}
+
 priv fn bk_empty_project() -> zonda.doc.Project fails { zonda.doc.DocError } {
     zonda.doc.Project.new("Brand Test Project", "2026-01-01T00:00:00Z")?
 }
@@ -89,49 +104,51 @@ test "brand kit manifest parsing enforces bounds, depth, unknown fields, and hex
 }
 
 test "brand kit discovery enforces tier precedence and skips malformed or symlink-escaping kits" {
-    provide { std.sys.SystemFs } {
-        let tmp = std.test.TempDir.new_in("/tmp", "zonda-bk-precedence")?
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.test.TempDir.with_prefix("zonda-bk-precedence")?
         defer std.test.TempDir.close_quiet(move tmp)
-        let global_cfg = std.path.join(tmp.path(), "global")
-        let project_dir = std.path.join(tmp.path(), "project")
-        let outside = std.path.join(tmp.path(), "outside")
-        std.sys.Fs.make_dir_all(std.path.join(global_cfg, "plugins/ember-override"))?
-        std.sys.Fs.make_dir_all(std.path.join(project_dir, "plugins/ember-override"))?
-        std.sys.Fs.make_dir_all(std.path.join(project_dir, "plugins/bad-kit"))?
-        std.sys.Fs.make_dir_all(std.path.join(project_dir, "plugins/sym-kit"))?
-        std.sys.Fs.make_dir_all(std.path.join(project_dir, "assets"))?
+        let global_cfg = join_path(tmp.path(), "global")
+        let project_dir = join_path(tmp.path(), "project")
+        let outside = join_path(tmp.path(), "outside")
+        std.sys.Fs.make_dir_all(bk_join(global_cfg, "plugins/ember-override"))?
+        std.sys.Fs.make_dir_all(bk_join(project_dir, "plugins/ember-override"))?
+        std.sys.Fs.make_dir_all(bk_join(project_dir, "plugins/bad-kit"))?
+        std.sys.Fs.make_dir_all(bk_join(project_dir, "plugins/sym-kit"))?
+        std.sys.Fs.make_dir_all(bk_join(project_dir, "assets"))?
         std.sys.Fs.make_dir_all(outside)?
 
         // Global overrides built-in studio-ember AND adds global-only kit
         bk_write_text(
-            std.path.join(global_cfg, "plugins/ember-override/brand-kit.json"),
+            bk_join(global_cfg, "plugins/ember-override/brand-kit.json"),
             "{\"schema_version\":1,\"id\":\"zonda.brand.studio-ember\",\"name\":\"Global Ember\",\"version\":\"2.0.0\",\"palette\":{\"primary\":\"#111111\"}}",
         )?
         bk_write_text(
-            std.path.join(global_cfg, "plugins/global-only.json"),
+            bk_join(global_cfg, "plugins/global-only.json"),
             "{\"schema_version\":1,\"id\":\"global.brand.only\",\"name\":\"Global Only\",\"version\":\"1.0.0\",\"palette\":{\"primary\":\"#222222\"}}",
         )?
 
         // Project overrides studio-ember over global
         bk_write_text(
-            std.path.join(project_dir, "plugins/ember-override/brand-kit.json"),
+            bk_join(project_dir, "plugins/ember-override/brand-kit.json"),
             "{\"schema_version\":1,\"id\":\"zonda.brand.studio-ember\",\"name\":\"Project Ember\",\"version\":\"3.0.0\",\"palette\":{\"primary\":\"#333333\"}}",
         )?
 
         // Bad kit with unknown field emits warning, does not stop discovery
         bk_write_text(
-            std.path.join(project_dir, "plugins/bad-kit/brand-kit.json"),
+            bk_join(project_dir, "plugins/bad-kit/brand-kit.json"),
             "{\"schema_version\":1,\"id\":\"bad.kit\",\"name\":\"Bad\",\"version\":\"1.0.0\",\"palette\":{\"primary\":\"#111111\"},\"evil\":123}",
         )?
 
         // Kit with symlink logo pointing outside project is rejected with PathTraversal warning
-        let secret = std.path.join(outside, "secret.png")
+        let secret = join_path(outside, "secret.png")
         bk_write_text(secret, "secret")?
-        std.sys.Fs.symlink(secret, std.path.join(project_dir, "assets/escaped.png"))?
-        bk_write_text(
-            std.path.join(project_dir, "plugins/sym-kit/brand-kit.json"),
-            "{\"schema_version\":1,\"id\":\"sym.kit\",\"name\":\"Sym\",\"version\":\"1.0.0\",\"palette\":{\"primary\":\"#111111\"},\"logo_path\":\"assets/escaped.png\"}",
-        )?
+        let sym_ok = bk_try_symlink(secret, bk_join(project_dir, "assets/escaped.png"))?
+        if sym_ok {
+            bk_write_text(
+                bk_join(project_dir, "plugins/sym-kit/brand-kit.json"),
+                "{\"schema_version\":1,\"id\":\"sym.kit\",\"name\":\"Sym\",\"version\":\"1.0.0\",\"palette\":{\"primary\":\"#111111\"},\"logo_path\":\"assets/escaped.png\"}",
+            )?
+        }
 
         let reg = PluginRegistry.discover(.Some(global_cfg), .Some(project_dir))?
 
@@ -154,33 +171,40 @@ test "brand kit discovery enforces tier precedence and skips malformed or symlin
             if w.code == .MalformedManifest { has_malformed = true }
             if w.code == .PathTraversal { has_traversal = true }
         }
-        assert has_malformed && has_traversal
+        assert has_malformed
+        if sym_ok { assert has_traversal }
     }
 }
 
 test "validate_optional_brand_logo_within_root rejects traversal, dir, and all symlinks" {
-    provide { std.sys.SystemFs } {
-        let tmp = std.test.TempDir.new_in("/tmp", "zonda-bk-logo")?
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.test.TempDir.with_prefix("zonda-bk-logo")?
         defer std.test.TempDir.close_quiet(move tmp)
-        let root = std.path.join(tmp.path(), "proj")
-        let outside = std.path.join(tmp.path(), "outside")
-        let assets = std.path.join(root, "assets")
+        let root = join_path(tmp.path(), "proj")
+        let outside = join_path(tmp.path(), "outside")
+        let assets = join_path(root, "assets")
         std.sys.Fs.make_dir_all(assets)?
         std.sys.Fs.make_dir_all(outside)?
-        bk_write_text(std.path.join(assets, "logo.png"), "png")?
-        bk_write_text(std.path.join(outside, "secret.png"), "secret")?
-        std.sys.Fs.symlink(std.path.join(outside, "secret.png"), std.path.join(assets, "sym-file.png"))?
-        std.sys.Fs.symlink(outside, std.path.join(assets, "sym-dir"))?
-        std.sys.Fs.symlink(std.path.join(assets, "logo.png"), std.path.join(assets, "intra.png"))?
+        bk_write_text(join_path(assets, "logo.png"), "png")?
+        bk_write_text(join_path(outside, "secret.png"), "secret")?
+        let sym_file_ok = bk_try_symlink(join_path(outside, "secret.png"), join_path(assets, "sym-file.png"))?
+        let sym_dir_ok = bk_try_symlink(outside, join_path(assets, "sym-dir"))?
+        let sym_intra_ok = bk_try_symlink(join_path(assets, "logo.png"), join_path(assets, "intra.png"))?
 
         validate_optional_brand_logo_within_root(root, "assets/logo.png")?
         validate_optional_brand_logo_within_root(root, "assets/future-logo.png")?
         assert (try validate_optional_brand_logo_within_root(root, "assets")) is .Err(.InvalidField { .. })
         assert (try validate_optional_brand_logo_within_root(root, "../escape.png")) is .Err(.PathTraversal { .. })
         assert (try validate_optional_brand_logo_within_root(root, "/etc/passwd")) is .Err(.PathTraversal { .. })
-        assert (try validate_optional_brand_logo_within_root(root, "assets/sym-file.png")) is .Err(.PathTraversal { .. })
-        assert (try validate_optional_brand_logo_within_root(root, "assets/sym-dir/secret.png")) is .Err(.PathTraversal { .. })
-        assert (try validate_optional_brand_logo_within_root(root, "assets/intra.png")) is .Err(.PathTraversal { .. })
+        if sym_file_ok {
+            assert (try validate_optional_brand_logo_within_root(root, "assets/sym-file.png")) is .Err(.PathTraversal { .. })
+        }
+        if sym_dir_ok {
+            assert (try validate_optional_brand_logo_within_root(root, "assets/sym-dir/secret.png")) is .Err(.PathTraversal { .. })
+        }
+        if sym_intra_ok {
+            assert (try validate_optional_brand_logo_within_root(root, "assets/intra.png")) is .Err(.PathTraversal { .. })
+        }
     }
 }
 
