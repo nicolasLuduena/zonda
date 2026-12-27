@@ -2,17 +2,17 @@
 // itself. FFmpeg goes by a file's contents, not its name, so a playlist called clip.mp4 is a playlist
 // to it, and the files that a playlist names are opened and shown.
 #pragma once
+#include "../platform_compat.h"
 #include <libavformat/avformat.h>
 #include <libavutil/avstring.h>
 #include <libavutil/dict.h>
 #include <libavutil/error.h>
+#include <libavutil/mem.h>
 #include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 // The formats that Zonda opens, by FFmpeg's names: all that hold video, sound or a picture and keep it
 // in the one file. mov can name other files, but opens them only with its option enable_drefs, which is
@@ -89,10 +89,10 @@ static inline int media_open_bounded(
     const AVIOInterruptCB *interrupt_cb, char *err, size_t err_cap
 ) {
     *out = NULL;
-    struct stat st;
-    bool there = stat(path, &st) == 0;
-    int lost = there && access(path, R_OK) == 0 ? 0 : errno;
-    bool other = there && !S_ISREG(st.st_mode);
+    zonda_file_id st;
+    bool there = zonda_stat_utf8(path, &st) == 0;
+    int lost = there && zonda_access_readable_utf8(path) == 0 ? 0 : errno;
+    bool other = there && !st.is_reg;
     int r = other ? AVERROR(EINVAL) : media_open_as(out, path, NULL, interrupt_cb);
     // EINVAL is what FFmpeg returns for a format that is not on the list.
     const AVInputFormat *picture = r == AVERROR(EINVAL) && !other ? media_open_picture(path) : NULL;
@@ -137,8 +137,142 @@ static inline int media_open_bounded(
     }
     if (r >= 0) return r;
     avformat_close_input(out);
-    if (r == AVERROR(EINVAL) || r == AVERROR_INVALIDDATA) snprintf(err, err_cap, "not a video or audio file that Zonda can open");
-    else if (err_cap > 0) av_strerror(r, err, err_cap);
+    if (r == AVERROR(EINVAL) || r == AVERROR_INVALIDDATA) {
+        if (err && err_cap > 0) snprintf(err, err_cap, "not a video or audio file that Zonda can open");
+    } else if (err && err_cap > 0) {
+        av_strerror(r, err, err_cap);
+    }
+    return r;
+}
+
+typedef struct MediaOpenMemState {
+    const uint8_t *data;
+    size_t len;
+    size_t pos;
+} MediaOpenMemState;
+
+static inline int media_open_mem_read(void *opaque, uint8_t *buf, int buf_size) {
+    MediaOpenMemState *s = (MediaOpenMemState *)opaque;
+    if (!s || buf_size <= 0) return AVERROR(EINVAL);
+    if (s->pos >= s->len) return AVERROR_EOF;
+    size_t rem = s->len - s->pos;
+    size_t n = (size_t)buf_size < rem ? (size_t)buf_size : rem;
+    memcpy(buf, s->data + s->pos, n);
+    s->pos += n;
+    return (int)n;
+}
+
+static inline int64_t media_open_mem_seek(void *opaque, int64_t offset, int whence) {
+    MediaOpenMemState *s = (MediaOpenMemState *)opaque;
+    if (!s) return AVERROR(EINVAL);
+    if (whence == AVSEEK_SIZE) {
+        return s->len <= (size_t)INT64_MAX ? (int64_t)s->len : AVERROR(EOVERFLOW);
+    }
+    int64_t base = 0;
+    int w = whence & ~AVSEEK_FORCE;
+    if (w == SEEK_SET) {
+        base = 0;
+    } else if (w == SEEK_CUR) {
+        if (s->pos > (size_t)INT64_MAX) return AVERROR(EOVERFLOW);
+        base = (int64_t)s->pos;
+    } else if (w == SEEK_END) {
+        if (s->len > (size_t)INT64_MAX) return AVERROR(EOVERFLOW);
+        base = (int64_t)s->len;
+    } else {
+        return AVERROR(EINVAL);
+    }
+    if ((offset > 0 && base > INT64_MAX - offset) || (offset < 0 && base < INT64_MIN - offset)) {
+        return AVERROR(EOVERFLOW);
+    }
+    int64_t next = base + offset;
+    if (next < 0 || (uint64_t)next > (uint64_t)s->len) return AVERROR(EINVAL);
+    s->pos = (size_t)next;
+    return next;
+}
+
+// Closes an AVFormatContext opened with `media_open_mem` (or `media_open`), freeing custom AVIO
+// state and buffer when `AVFMT_FLAG_CUSTOM_IO` is set.
+static inline void media_close_mem(AVFormatContext **ctx) {
+    if (!ctx || !*ctx) return;
+    AVIOContext *pb = ((*ctx)->flags & AVFMT_FLAG_CUSTOM_IO) ? (*ctx)->pb : NULL;
+    avformat_close_input(ctx);
+    if (pb) {
+        av_freep(&pb->opaque);
+        av_freep(&pb->buffer);
+        avio_context_free(&pb);
+    }
+}
+
+// Opens an in-memory media buffer (`data[0..len]`) through `avio_alloc_context` with the exact
+// `MEDIA_OPEN_FORMATS` whitelist (no disk or memfd required). `data` must outlive `*out`.
+// Close `*out` with `media_close_mem(out)`.
+static inline int media_open_mem(
+    AVFormatContext **out, const uint8_t *data, size_t len, char *err, size_t err_cap
+) {
+    *out = NULL;
+    if (!data || len == 0) {
+        if (err && err_cap > 0) snprintf(err, err_cap, "not a video or audio file that Zonda can open");
+        return AVERROR(EINVAL);
+    }
+
+    MediaOpenMemState *state = (MediaOpenMemState *)av_mallocz(sizeof(*state));
+    uint8_t *io_buf = (uint8_t *)av_malloc(32768);
+    if (!state || !io_buf) {
+        av_free(state);
+        av_free(io_buf);
+        if (err && err_cap > 0) av_strerror(AVERROR(ENOMEM), err, err_cap);
+        return AVERROR(ENOMEM);
+    }
+    state->data = data;
+    state->len = len;
+    state->pos = 0;
+
+    AVIOContext *avio = avio_alloc_context(
+        io_buf, 32768, 0, state, media_open_mem_read, NULL, media_open_mem_seek
+    );
+    if (!avio) {
+        av_free(state);
+        av_free(io_buf);
+        if (err && err_cap > 0) av_strerror(AVERROR(ENOMEM), err, err_cap);
+        return AVERROR(ENOMEM);
+    }
+
+    AVFormatContext *fmt = avformat_alloc_context();
+    if (!fmt) {
+        av_freep(&avio->opaque);
+        av_freep(&avio->buffer);
+        avio_context_free(&avio);
+        if (err && err_cap > 0) av_strerror(AVERROR(ENOMEM), err, err_cap);
+        return AVERROR(ENOMEM);
+    }
+    fmt->pb = avio;
+    fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
+
+    AVDictionary *options = NULL;
+    int r = av_dict_set(&options, "format_whitelist", MEDIA_OPEN_FORMATS, 0);
+    if (r >= 0) r = av_dict_set(&options, "protocol_whitelist", "none", 0);
+    if (r >= 0) r = avformat_open_input(&fmt, NULL, NULL, &options);
+    av_dict_free(&options);
+    if (r >= 0 && av_match_name(fmt->iformat->name, "srt,ass")) r = AVERROR(EINVAL);
+    if (r >= 0) r = avformat_find_stream_info(fmt, NULL);
+    if (r >= 0) {
+        *out = fmt;
+        return r;
+    }
+
+    // `avformat_open_input` frees `fmt` on error (setting it to NULL) without freeing custom `avio`.
+    if (fmt) {
+        avformat_close_input(&fmt);
+    }
+    av_freep(&avio->opaque);
+    av_freep(&avio->buffer);
+    avio_context_free(&avio);
+
+    if (r == AVERROR(EINVAL) || r == AVERROR_INVALIDDATA) {
+        if (err && err_cap > 0) snprintf(err, err_cap, "not a video or audio file that Zonda can open");
+    } else if (err && err_cap > 0) {
+        av_strerror(r, err, err_cap);
+    }
     return r;
 }
 

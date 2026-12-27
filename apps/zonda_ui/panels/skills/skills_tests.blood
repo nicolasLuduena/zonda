@@ -993,7 +993,7 @@ priv fn run_skills_ui(
     defer { std.sync.Channel.release(move news) }
     scope {
         let side = fork { zonda_ui.work(orders, news, paths, launch) }
-        let status = probe.run(plan, probe.Look { title: app.desk.say("app-window-title"), width: zonda_ui.WINDOW_W, height: zonda_ui.WINDOW_H }, mut app) { mut app, mut sh, _now => app.dress(mut sh); app.pump(orders, news, mut sh) }
+        let status = probe.run_checked(plan, probe.Look { title: app.desk.say("app-window-title"), width: zonda_ui.WINDOW_W, height: zonda_ui.WINDOW_H }, mut app) { mut app, mut sh, _now => app.dress(mut sh); let changed = app.pump(orders, news, mut sh); app.headless_step(changed) }
         std.sync.Channel.close(orders)
         std.tasks.Task.join_ok(move side)
         status
@@ -1118,5 +1118,83 @@ test "headless_skills_sidebar_provenance_toggle_and_live_reload_en_and_es" {
         assert element_contains_text(t1, "skill-source-launch-checklist", "This project’s own")
         assert element_contains_text(t1, "skill-toggle-launch-checklist", en_on)
         assert element_contains_text(t1, "skill-toggle-hook-writer", en_off)
+    }
+}
+
+priv fn catalog_with(id: str, enabled: bool) -> SkillsCatalog { SkillsCatalog { skills: [make_sample_skill(id, id, .Builtin, enabled)], warning_count: 0 } }
+
+test "the list isn't reloaded while a switch is on its way, and an older answer never replaces a newer one" {
+    let state = SkillsPanelState.new()
+    let proj: Option<str> = .Some("/tmp/zonda/proj")
+    state.reset_for_project_switch(proj)
+    let .Some(first) = state.begin_toggle("a") else { assert false; return }
+    let .Some(second) = state.begin_toggle("b") else { assert false; return }
+    assert state.begin_reload() is .None && !state.is_reload_in_flight()
+
+    assert state.apply_toggle_result(proj, second, "b", catalog_with("newer", true))
+    assert !state.apply_toggle_result(proj, first, "a", catalog_with("older", true))
+    assert state.skills.len() == 1 && state.skills[0].id == "newer"
+    // The switch that lost is over all the same.
+    assert !state.has_pending_toggles() && state.begin_reload() is .Some(_)
+}
+
+test "Reload waits for a switch, and the list is asked for again when an answer came too late" {
+    let shell = zonda_ui.Shell.new(zonda_ui.LaunchConfig { locale: .Some("en") }, true)?
+    shell.show_section(.Skills)
+    let stage: probe.Stage<zonda_ui.Shell, zonda_ui.Msg> = probe.Stage.open(move shell, zonda_ui.WINDOW_W, zonda_ui.WINDOW_H)
+    stage.app.desk.status = .Connected { pid: 1u32, port: 2u16 }
+    let out = zonda_ui.Out.new()
+    let cmds: ui.Cmds<zonda_ui.Msg> = ui.Cmds.new()
+    hear(mut stage.app.panels.skills, .Connected, stage.app.desk, mut out)
+    let both = "{\"skills\":[{\"skill\":{\"id\":\"a\",\"name\":\"A\"},\"source\":\"builtin\",\"enabled\":true},{\"skill\":{\"id\":\"b\",\"name\":\"B\"},\"source\":\"builtin\",\"enabled\":true}],\"warnings\":[]}"
+    let fetch = stage.app.panels.skills.in_flight.keys()[0].clone()
+    hear(mut stage.app.panels.skills, .Answer { tag: fetch, result: .Ok(both.clone()) }, stage.app.desk, mut out)
+    let _ = zonda_ui.Out.take(mut out)
+
+    let tags: Vec<str> = []
+    for id in ["a", "b"] {
+        on(mut stage.app.panels.skills, .Toggle(id.clone()), stage.app.desk, mut out, mut cmds)
+        for (_, ask) in zonda_ui.Out.take(mut out) { if ask is .Call { tag, .. } { tags.push(tag.clone()) } }
+    }
+    assert tags.len() == 2
+    stage.scene.invalidate()
+    stage.pass(0.1)
+    assert stage.get("btn-reload-skills")?.disabled
+    on(mut stage.app.panels.skills, .Reload, stage.app.desk, mut out, mut cmds)
+    assert zonda_ui.Out.take(mut out).is_empty()
+
+    hear(mut stage.app.panels.skills, .Answer { tag: tags[1].clone(), result: .Ok(both.clone()) }, stage.app.desk, mut out)
+    let _ = zonda_ui.Out.take(mut out)
+    hear(mut stage.app.panels.skills, .Answer { tag: tags[0].clone(), result: .Ok(both.clone()) }, stage.app.desk, mut out)
+    let asked = [ask.clone() for (_, ask) in zonda_ui.Out.take(mut out) if ask is .Call { .. }]
+    assert asked.len() == 1 && asked[0] is .Call { route, .. } && route.starts_with("/v1/skills")
+    stage.scene.invalidate()
+    stage.pass(0.1)
+    assert !stage.get("btn-reload-skills")?.disabled
+}
+
+test "a late answer is made up for when the last switch is refused, and never in another project" {
+    for how in ["refused", "project", "gone"] {
+        let shell = zonda_ui.Shell.new(zonda_ui.LaunchConfig { locale: .Some("en") }, true)?
+        shell.desk.status = .Connected { pid: 1u32, port: 2u16 }
+        let out = zonda_ui.Out.new()
+        let state = State {}
+        state.model.skills = [make_sample_skill("a", "A", .Builtin, true), make_sample_skill("b", "B", .Builtin, true)]
+        state.hydrated = true
+        let cmds: ui.Cmds<zonda_ui.Msg> = ui.Cmds.new()
+        for id in ["a", "b"] { on(mut state, .Toggle(id.clone()), shell.desk, mut out, mut cmds) }
+        let _ = zonda_ui.Out.take(mut out)
+        state.missed_toggle = true
+        match how {
+            "refused" => {
+                hear(mut state, .Refused { tag: "toggle-1", project_dir: "" }, shell.desk, mut out)
+                assert zonda_ui.Out.take(mut out).is_empty() && state.missed_toggle
+                hear(mut state, .Refused { tag: "toggle-2", project_dir: "" }, shell.desk, mut out)
+                assert zonda_ui.Out.take(mut out).any(|one| one.1 is .Call { route, .. } && route.starts_with("/v1/skills"))
+            }
+            "project" => hear(mut state, .ProjectChanged, shell.desk, mut out)
+            _ => hear(mut state, .Disconnected, shell.desk, mut out)
+        }
+        assert !state.missed_toggle
     }
 }

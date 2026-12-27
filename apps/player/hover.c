@@ -6,28 +6,21 @@
 // - Downscales images and video frames directly to <= 480x360 off the UI thread (never allocating 4K RGBA).
 // - Caps video preview playback to <= 30 fps and skips scaling dropped frames.
 // - Opens all media strictly via source_open / decoding_open (media_open), rejecting playlists & named pipes.
-#define _GNU_SOURCE
-#include "source.h"
+#include "hover_internal.h"
 
 #include <limits.h>
 #include <math.h>
-#include <pthread.h>
-#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
 #ifdef __GLIBC__
 #include <malloc.h>
 #endif
 
 #include <libswscale/swscale.h>
-#include <pipewire/pipewire.h>
-#include <spa/param/audio/format-utils.h>
 
-// Host GPU upload hooks from Blood's Linux window host (same as decode.c and shell_linux.c).
-uint64_t blood_linux_upload_external_yuv420(
+// Cross-platform GPU upload hooks from Blood's UI host (same as decode.c).
+uint64_t blood_ui_upload_external_yuv420(
     uint64_t host, uint64_t slot, const uint8_t *const planes[3], const uint32_t strides[3], uint32_t w, uint32_t h);
 uint64_t blood_ui_upload_external_pixels(
     uint64_t host, uint64_t slot, const uint8_t *pixels, uint64_t pixels_len,
@@ -48,9 +41,6 @@ uint64_t blood_ui_upload_external_pixels(
 #define HOVER_WAVE_BARS 64u
 #define HOVER_MAX_WAVE_SECONDS 120
 #define HOVER_WAVE_BUDGET_NS 400000000uLL
-#define HOVER_AUDIO_RING_FRAMES SOUND_RATE // 1 second of 48 kHz stereo f32 (~384 KB)
-#define HOVER_AUDIO_FADE 240u              // ~5 ms fade-out on stop/mute
-#define HOVER_AUDIO_STEP_NS 10000000L
 #define HOVER_TRASH_CAP 8
 
 enum {
@@ -87,25 +77,7 @@ typedef struct {
     uint64_t deadline_ns; // 0 = no wall-clock deadline
 } HoverWatch;
 
-// ---- Single persistent audio worker state (at most 1 audio decoder & 1 ring buffer ever)
-
-typedef struct {
-    _Atomic uint64_t write_pos;
-    _Atomic uint64_t read_pos;
-    _Atomic uint64_t played_frames;
-    _Atomic bool faded;
-    float *ring; // HOVER_AUDIO_RING_FRAMES * 2 floats
-    uint32_t gain;
-    float volume;
-    bool heard;
-    bool loop;
-    int64_t start_sample;
-    int64_t duration_samples;
-    uint64_t owner_job;
-    uint64_t audio_job;
-    uint64_t silent_start_ns;
-    struct pw_stream *stream;
-} HoverAudioSession;
+// ---- Single persistent audio worker request (at most 1 audio decoder & 1 ring buffer ever)
 
 typedef struct {
     bool active;
@@ -120,18 +92,18 @@ typedef struct {
 // ---- Single global hover preview state
 
 static struct {
-    pthread_mutex_t mu;
-    pthread_cond_t cv;
+    zonda_mutex_t mu;
+    zonda_cond_t cv;
     bool worker_started;
     bool quit;
-    pthread_t worker;
+    zonda_thread_t worker;
 
     // Persistent single audio thread (never detached; cleanly joined in player_hover_close).
-    pthread_mutex_t audio_mu;
-    pthread_cond_t audio_cv;
+    zonda_mutex_t audio_mu;
+    zonda_cond_t audio_cv;
     bool audio_started;
     bool audio_quit;
-    pthread_t audio_thread;
+    zonda_thread_t audio_thread;
     HoverAudioReq audio_req;
 
     _Atomic uint64_t job;
@@ -167,18 +139,14 @@ static struct {
     HoverFrame shown;
 } H;
 
-static pthread_once_t H_once = PTHREAD_ONCE_INIT;
+static zonda_once_t H_once = ZONDA_ONCE_INIT;
 
 static void hover_sync_init(void) {
-    pthread_mutex_init(&H.mu, NULL);
-    pthread_condattr_t attr;
-    pthread_condattr_init(&attr);
-    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
-    pthread_cond_init(&H.cv, &attr);
-    pthread_condattr_destroy(&attr);
+    zonda_mutex_init(&H.mu);
+    zonda_cond_init(&H.cv);
 
-    pthread_mutex_init(&H.audio_mu, NULL);
-    pthread_cond_init(&H.audio_cv, NULL);
+    zonda_mutex_init(&H.audio_mu);
+    zonda_cond_init(&H.audio_cv);
 }
 
 static void frame_free(HoverFrame *f) {
@@ -331,9 +299,9 @@ static bool sniff_image_dims_buf(const uint8_t *b, size_t n, uint32_t *out_w, ui
 
 // Returns false if the file is an image whose header claims unsafe dimensions (>MAX_DIM or >36 MP).
 static bool precheck_image_header_safe(const char *path) {
-    struct stat st;
-    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return true; // let media_open reject non-regular files
-    FILE *fp = fopen(path, "rb");
+    zonda_file_id st;
+    if (zonda_stat_utf8(path, &st) != 0 || !st.is_reg) return true; // let media_open reject non-regular files
+    FILE *fp = zonda_fopen_utf8(path, "rb");
     if (!fp) return true;
     uint8_t *buf = malloc(HOVER_HEADER_SNIFF_BYTES);
     size_t n = buf ? fread(buf, 1, HOVER_HEADER_SNIFF_BYTES, fp) : 0;
@@ -473,20 +441,18 @@ static uint8_t *scale_to_rgba(struct SwsContext **sws, AVFrame *in, uint32_t out
 }
 
 static void sleep_until_ns_or_job_change(uint64_t job, uint64_t target_ns) {
-    pthread_mutex_lock(&H.mu);
+    zonda_mutex_lock(&H.mu);
     while (!H.quit && atomic_load_explicit(&H.job, memory_order_acquire) == job) {
-        uint64_t now = mono_ns();
-        if (now >= target_ns) break;
-        struct timespec ts = { .tv_sec = (time_t)(target_ns / 1000000000uLL), .tv_nsec = (long)(target_ns % 1000000000uLL) };
-        pthread_cond_timedwait(&H.cv, &H.mu, &ts);
+        if (mono_ns() >= target_ns) break;
+        zonda_cond_timedwait_until_ns(&H.cv, &H.mu, target_ns);
     }
-    pthread_mutex_unlock(&H.mu);
+    zonda_mutex_unlock(&H.mu);
 }
 
 static void publish_frame(uint64_t job, HoverFrame f, int64_t pts_ticks, int64_t duration_ticks) {
     HoverFrame trash[HOVER_TRASH_CAP];
     int trashed = 0;
-    pthread_mutex_lock(&H.mu);
+    zonda_mutex_lock(&H.mu);
     if (atomic_load_explicit(&H.job, memory_order_acquire) == job && !H.quit) {
         trash_push_locked(&H.ready);
         H.next_seq++;
@@ -509,25 +475,25 @@ static void publish_frame(uint64_t job, HoverFrame f, int64_t pts_ticks, int64_t
         memcpy(trash, H.trash, (size_t)trashed * sizeof(HoverFrame));
         H.trashed = 0;
     }
-    pthread_mutex_unlock(&H.mu);
+    zonda_mutex_unlock(&H.mu);
     if (f.fmt != HOVER_FRAME_NONE) frame_free(&f);
     trash_drain_unlocked(trash, trashed);
 }
 
 static void mark_failed(uint64_t job) {
-    pthread_mutex_lock(&H.mu);
+    zonda_mutex_lock(&H.mu);
     if (atomic_load_explicit(&H.job, memory_order_acquire) == job && H.state != HOVER_STATE_READY) {
         H.state = HOVER_STATE_FAILED;
     }
-    pthread_mutex_unlock(&H.mu);
+    zonda_mutex_unlock(&H.mu);
 }
 
 // ---- Job runners (all execute on the single background hover worker thread)
 
 static void run_image_job(uint64_t job, const char *path, uint32_t max_w, uint32_t max_h) {
-    struct stat st;
-    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
-        (uint64_t)st.st_size > HOVER_MAX_IMAGE_FILE_BYTES || !precheck_image_header_safe(path)) {
+    zonda_file_id st;
+    if (zonda_stat_utf8(path, &st) != 0 || !st.is_reg || st.size <= 0 ||
+        (uint64_t)st.size > HOVER_MAX_IMAGE_FILE_BYTES || !precheck_image_header_safe(path)) {
         mark_failed(job);
         return;
     }
@@ -606,12 +572,12 @@ static void run_video_job(uint64_t job, const char *path, uint32_t max_w, uint32
     uint32_t scale_w = turn.transpose ? out_h : out_w;
     uint32_t scale_h = turn.transpose ? out_w : out_h;
 
-    pthread_mutex_lock(&H.mu);
+    zonda_mutex_lock(&H.mu);
     if (atomic_load_explicit(&H.job, memory_order_acquire) == job) {
         H.has_audio = has_audio ? 1 : 0;
         H.duration_ticks = duration_ticks;
     }
-    pthread_mutex_unlock(&H.mu);
+    zonda_mutex_unlock(&H.mu);
 
     AVRational rate = st->avg_frame_rate;
     int64_t step = rate.num > 0 && rate.den > 0 ? av_rescale(TICKS, rate.den, rate.num) : TICKS / 30;
@@ -709,11 +675,11 @@ static void run_video_job(uint64_t job, const char *path, uint32_t max_w, uint32
         }
         // Single-frame video (e.g. still MP4): stay on the shown frame without spinning CPU.
         if (loop_frames == 1) {
-            pthread_mutex_lock(&H.mu);
+            zonda_mutex_lock(&H.mu);
             while (!H.quit && atomic_load_explicit(&H.job, memory_order_acquire) == job) {
-                pthread_cond_wait(&H.cv, &H.mu);
+                zonda_cond_wait(&H.cv, &H.mu);
             }
-            pthread_mutex_unlock(&H.mu);
+            zonda_mutex_unlock(&H.mu);
             break;
         }
         // Wait out the last frame's interval before looping back to the beginning.
@@ -828,7 +794,7 @@ static void run_audio_job(uint64_t job, const char *path) {
     }
     int64_t final_dur = duration_ticks > 0 ? duration_ticks : acc.seen_samples * SAMPLE_TICKS;
 
-    pthread_mutex_lock(&H.mu);
+    zonda_mutex_lock(&H.mu);
     if (atomic_load_explicit(&H.job, memory_order_acquire) == job) {
         memcpy(H.wave, acc.peaks, sizeof(H.wave));
         H.wave_len = HOVER_WAVE_BARS;
@@ -837,13 +803,13 @@ static void run_audio_job(uint64_t job, const char *path) {
         H.duration_ticks = final_dur;
         H.state = HOVER_STATE_READY;
     }
-    pthread_mutex_unlock(&H.mu);
+    zonda_mutex_unlock(&H.mu);
 }
 
 static void *hover_worker_main(void *arg) {
     (void)arg;
     uint64_t done_job = 0;
-    pthread_mutex_lock(&H.mu);
+    zonda_mutex_lock(&H.mu);
     while (!H.quit) {
         HoverFrame trash[HOVER_TRASH_CAP];
         int trashed = H.trashed;
@@ -854,7 +820,7 @@ static void *hover_worker_main(void *arg) {
         uint64_t cur = atomic_load_explicit(&H.job, memory_order_acquire);
         bool has_work = cur != done_job && H.path[0] != 0 && H.kind != HOVER_KIND_NONE;
         if (!has_work && trashed == 0) {
-            pthread_cond_wait(&H.cv, &H.mu);
+            zonda_cond_wait(&H.cv, &H.mu);
             continue;
         }
         char path[PATH_MAX];
@@ -865,7 +831,7 @@ static void *hover_worker_main(void *arg) {
         } else {
             path[0] = 0;
         }
-        pthread_mutex_unlock(&H.mu);
+        zonda_mutex_unlock(&H.mu);
 
         if (trashed > 0) trash_drain_unlocked(trash, trashed);
         if (has_work) {
@@ -879,7 +845,7 @@ static void *hover_worker_main(void *arg) {
         }
 #endif
 
-        pthread_mutex_lock(&H.mu);
+        zonda_mutex_lock(&H.mu);
     }
     HoverFrame trash[HOVER_TRASH_CAP];
     int trashed = H.trashed;
@@ -889,7 +855,7 @@ static void *hover_worker_main(void *arg) {
     }
     HoverFrame ready = H.ready;
     H.ready = (HoverFrame){ 0 };
-    pthread_mutex_unlock(&H.mu);
+    zonda_mutex_unlock(&H.mu);
     trash_drain_unlocked(trash, trashed);
     frame_free(&ready);
     return NULL;
@@ -906,7 +872,7 @@ static bool audio_is_gone(const void *who, uint64_t job) {
     return audio_session_stopped((const HoverAudioSession *)who);
 }
 
-static void audio_rest(long ns) { nanosleep(&(struct timespec){ .tv_nsec = ns }, NULL); }
+static void audio_rest(uint64_t ns) { zonda_sleep_ns(ns); }
 
 static void update_audio_progress(HoverAudioSession *a) {
     if (a->duration_samples <= 0) return;
@@ -914,11 +880,11 @@ static void update_audio_progress(HoverAudioSession *a) {
     int64_t pos = (a->start_sample + (int64_t)played) % a->duration_samples;
     if (pos < 0) pos = 0;
     uint64_t bp = (uint64_t)((__int128)pos * 10000 / a->duration_samples);
-    pthread_mutex_lock(&H.mu);
+    zonda_mutex_lock(&H.mu);
     if (atomic_load_explicit(&H.job, memory_order_acquire) == a->owner_job && H.kind == HOVER_KIND_AUDIO) {
         H.progress_bp = bp;
     }
-    pthread_mutex_unlock(&H.mu);
+    zonda_mutex_unlock(&H.mu);
 }
 
 static void advance_silent_drain(HoverAudioSession *a) {
@@ -944,7 +910,7 @@ static bool audio_ring_push(void *to, float *stereo, int64_t frames) {
         uint64_t used = w - r;
         uint64_t free_space = used < HOVER_AUDIO_RING_FRAMES ? HOVER_AUDIO_RING_FRAMES - used : 0;
         if (free_space == 0) {
-            audio_rest(5000000L);
+            audio_rest(5000000uLL);
             continue;
         }
         uint64_t take = (uint64_t)frames < free_space ? (uint64_t)frames : free_space;
@@ -961,20 +927,12 @@ static bool audio_ring_push(void *to, float *stereo, int64_t frames) {
     return true;
 }
 
-static void hover_pw_process(void *arg) {
-    HoverAudioSession *a = arg;
-    struct pw_buffer *b = pw_stream_dequeue_buffer(a->stream);
-    if (!b) return;
-    struct spa_data *d = &b->buffer->datas[0];
-    float *out = d->data;
-    if (!out) { pw_stream_queue_buffer(a->stream, b); return; }
-    uint32_t n = d->maxsize / (2 * sizeof(float));
-    if (b->requested && b->requested < n) n = (uint32_t)b->requested;
+void hover_audio_render(HoverAudioSession *a, float *out, uint32_t frames) {
     bool stop = audio_session_stopped(a);
     uint64_t r = atomic_load_explicit(&a->read_pos, memory_order_relaxed);
     uint64_t w = atomic_load_explicit(&a->write_pos, memory_order_acquire);
     uint32_t consumed = 0;
-    for (uint32_t i = 0; i < n; i++) {
+    for (uint32_t i = 0; i < frames; i++) {
         if (stop && a->gain > 0) a->gain--;
         bool avail = r < w && a->gain > 0;
         float g = avail ? a->volume * (float)a->gain / (float)HOVER_AUDIO_FADE : 0.0f;
@@ -992,17 +950,7 @@ static void hover_pw_process(void *arg) {
     atomic_store_explicit(&a->read_pos, r, memory_order_release);
     if (consumed > 0) atomic_fetch_add_explicit(&a->played_frames, consumed, memory_order_relaxed);
     if (a->gain == 0) atomic_store_explicit(&a->faded, true, memory_order_release);
-    d->chunk->offset = 0;
-    d->chunk->stride = 2 * sizeof(float);
-    d->chunk->size = n * 2 * sizeof(float);
-    b->size = n;
-    pw_stream_queue_buffer(a->stream, b);
 }
-
-static const struct pw_stream_events HOVER_PW_EVENTS = {
-    PW_VERSION_STREAM_EVENTS,
-    .process = hover_pw_process,
-};
 
 static void run_audio_session(uint64_t audio_job, const HoverAudioReq *req) {
     size_t ring_bytes = (size_t)HOVER_AUDIO_RING_FRAMES * 2u * sizeof(float);
@@ -1031,41 +979,16 @@ static void run_audio_session(uint64_t audio_job, const HoverAudioReq *req) {
         .sink = audio_ring_push,
         .to = &a,
     };
-    struct pw_thread_loop *pw_loop = NULL;
-    bool pw_ok = false;
 
     if (!audio_session_stopped(&a) && decoding_open(&d, req->path)) {
         if (a.duration_samples <= 0) {
             int64_t dur_ticks = format_duration_ticks(&d.src);
             if (dur_ticks > 0) a.duration_samples = dur_ticks / SAMPLE_TICKS;
         }
-        if (a.heard) {
-            pw_init(NULL, NULL);
-            pw_loop = pw_thread_loop_new("zonda-hover-audio", NULL);
-            if (pw_loop) {
-                pw_thread_loop_lock(pw_loop);
-                pw_ok = pw_thread_loop_start(pw_loop) == 0;
-                if (pw_ok) {
-                    struct pw_properties *p = pw_properties_new(
-                        PW_KEY_MEDIA_TYPE, "Audio",
-                        PW_KEY_MEDIA_CATEGORY, "Playback",
-                        PW_KEY_MEDIA_ROLE, "Music",
-                        PW_KEY_NODE_NAME, "zonda-hover-audio", NULL);
-                    a.stream = pw_stream_new_simple(pw_thread_loop_get_loop(pw_loop), "zonda-hover-audio", p, &HOVER_PW_EVENTS, &a);
-                    uint8_t mem[1024];
-                    struct spa_pod_builder pb = SPA_POD_BUILDER_INIT(mem, sizeof(mem));
-                    const struct spa_pod *params[1] = { spa_format_audio_raw_build(&pb, SPA_PARAM_EnumFormat,
-                        &SPA_AUDIO_INFO_RAW_INIT(.format = SPA_AUDIO_FORMAT_F32, .rate = SOUND_RATE, .channels = 2,
-                                                 .position = { SPA_AUDIO_CHANNEL_FL, SPA_AUDIO_CHANNEL_FR })) };
-                    pw_ok = a.stream && pw_stream_connect(a.stream, PW_DIRECTION_OUTPUT, PW_ID_ANY,
-                        PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS | PW_STREAM_FLAG_RT_PROCESS, params, 1) == 0;
-                }
-                pw_thread_loop_unlock(pw_loop);
-            }
-        }
+        HoverAudioDev *dev = a.heard ? hover_audio_dev_open(&a) : NULL;
 
-        // Only run the decode loop if silent mode OR PipeWire connected cleanly (avoids spinning without a consumer).
-        if (!a.heard || pw_ok) {
+        // Only run the decode loop if silent mode OR output device opened cleanly (avoids spinning without a consumer).
+        if (!a.heard || dev != NULL) {
             a.silent_start_ns = mono_ns();
             AVFrame *f = av_frame_alloc();
             while (f && !audio_session_stopped(&a)) {
@@ -1095,21 +1018,7 @@ static void run_audio_session(uint64_t audio_job, const HoverAudioReq *req) {
             av_frame_free(&f);
         }
 
-        if (pw_loop) {
-            if (pw_ok && audio_session_stopped(&a)) {
-                for (int tries = 0; tries < 8 && !atomic_load_explicit(&a.faded, memory_order_acquire); tries++) {
-                    audio_rest(HOVER_AUDIO_STEP_NS);
-                }
-            }
-            pw_thread_loop_lock(pw_loop);
-            if (a.stream) {
-                pw_stream_destroy(a.stream);
-                a.stream = NULL;
-            }
-            pw_thread_loop_unlock(pw_loop);
-            pw_thread_loop_stop(pw_loop);
-            pw_thread_loop_destroy(pw_loop);
-        }
+        hover_audio_dev_close(dev, &a, audio_session_stopped(&a));
     }
 
     decoding_close(&d);
@@ -1122,32 +1031,32 @@ static void run_audio_session(uint64_t audio_job, const HoverAudioReq *req) {
 static void *hover_audio_worker_main(void *arg) {
     (void)arg;
     uint64_t done_job = 0;
-    pthread_mutex_lock(&H.audio_mu);
+    zonda_mutex_lock(&H.audio_mu);
     while (!H.audio_quit) {
         uint64_t cur = atomic_load_explicit(&H.audio_job, memory_order_acquire);
         if (cur == done_job || !H.audio_req.active || !H.audio_req.path[0]) {
-            pthread_cond_wait(&H.audio_cv, &H.audio_mu);
+            zonda_cond_wait(&H.audio_cv, &H.audio_mu);
             continue;
         }
         HoverAudioReq req = H.audio_req;
         done_job = cur;
-        pthread_mutex_unlock(&H.audio_mu);
+        zonda_mutex_unlock(&H.audio_mu);
 
         run_audio_session(cur, &req);
 
-        pthread_mutex_lock(&H.audio_mu);
+        zonda_mutex_lock(&H.audio_mu);
     }
-    pthread_mutex_unlock(&H.audio_mu);
+    zonda_mutex_unlock(&H.audio_mu);
     return NULL;
 }
 
 static void hover_audio_stop_ui(void) {
-    pthread_mutex_lock(&H.audio_mu);
+    zonda_mutex_lock(&H.audio_mu);
     H.audio_req.active = false;
     H.audio_req.path[0] = 0;
     atomic_fetch_add_explicit(&H.audio_job, 1, memory_order_release);
-    pthread_cond_signal(&H.audio_cv);
-    pthread_mutex_unlock(&H.audio_mu);
+    zonda_cond_signal(&H.audio_cv);
+    zonda_mutex_unlock(&H.audio_mu);
 }
 
 static void hover_audio_start_ui(uint64_t owner_job, const char *path, int64_t start_ticks, int64_t duration_ticks, uint64_t thousandths, bool heard) {
@@ -1155,7 +1064,7 @@ static void hover_audio_start_ui(uint64_t owner_job, const char *path, int64_t s
         hover_audio_stop_ui();
         return;
     }
-    pthread_mutex_lock(&H.audio_mu);
+    zonda_mutex_lock(&H.audio_mu);
     H.audio_req.active = true;
     snprintf(H.audio_req.path, sizeof(H.audio_req.path), "%s", path);
     H.audio_req.start_sample = start_ticks > 0 ? start_ticks / SAMPLE_TICKS : 0;
@@ -1166,10 +1075,10 @@ static void hover_audio_start_ui(uint64_t owner_job, const char *path, int64_t s
     atomic_fetch_add_explicit(&H.audio_job, 1, memory_order_release);
     if (!H.audio_started) {
         H.audio_quit = false;
-        H.audio_started = pthread_create(&H.audio_thread, NULL, hover_audio_worker_main, NULL) == 0;
+        H.audio_started = zonda_thread_create(&H.audio_thread, hover_audio_worker_main, NULL) == 0;
     }
-    pthread_cond_signal(&H.audio_cv);
-    pthread_mutex_unlock(&H.audio_mu);
+    zonda_cond_signal(&H.audio_cv);
+    zonda_mutex_unlock(&H.audio_mu);
 }
 
 // ---- Public FFI entry points (called from Blood on the UI thread)
@@ -1178,7 +1087,7 @@ void player_hover_start(
     const uint8_t *path, uint64_t path_len, uint64_t kind,
     uint64_t max_w, uint64_t max_h, uint64_t max_fps, uint64_t heard
 ) {
-    pthread_once(&H_once, hover_sync_init);
+    zonda_once(&H_once, hover_sync_init);
     hover_audio_stop_ui();
 
     // Validate path (reject empty, overly long, or embedded NUL).
@@ -1193,7 +1102,7 @@ void player_hover_start(
     uint32_t clamped_h = (uint32_t)(max_h < 16 ? 16 : max_h > HOVER_MAX_H ? HOVER_MAX_H : max_h);
     uint32_t clamped_fps = (uint32_t)(max_fps < 1 ? 1 : max_fps > HOVER_MAX_FPS ? HOVER_MAX_FPS : max_fps);
 
-    pthread_mutex_lock(&H.mu);
+    zonda_mutex_lock(&H.mu);
     trash_push_locked(&H.ready);
     trash_push_locked(&H.shown);
     H.ready_fresh = false;
@@ -1213,8 +1122,8 @@ void player_hover_start(
         H.state = HOVER_STATE_FAILED;
         H.has_audio = 0;
         atomic_fetch_add_explicit(&H.job, 1, memory_order_release);
-        pthread_cond_signal(&H.cv);
-        pthread_mutex_unlock(&H.mu);
+        zonda_cond_signal(&H.cv);
+        zonda_mutex_unlock(&H.mu);
         return;
     }
 
@@ -1230,16 +1139,16 @@ void player_hover_start(
     atomic_fetch_add_explicit(&H.job, 1, memory_order_release);
     if (!H.worker_started) {
         H.quit = false;
-        H.worker_started = pthread_create(&H.worker, NULL, hover_worker_main, NULL) == 0;
+        H.worker_started = zonda_thread_create(&H.worker, hover_worker_main, NULL) == 0;
     }
-    pthread_cond_signal(&H.cv);
-    pthread_mutex_unlock(&H.mu);
+    zonda_cond_signal(&H.cv);
+    zonda_mutex_unlock(&H.mu);
 }
 
 void player_hover_stop(void) {
-    pthread_once(&H_once, hover_sync_init);
+    zonda_once(&H_once, hover_sync_init);
     hover_audio_stop_ui();
-    pthread_mutex_lock(&H.mu);
+    zonda_mutex_lock(&H.mu);
     atomic_fetch_add_explicit(&H.job, 1, memory_order_release);
     H.path[0] = 0;
     H.kind = HOVER_KIND_NONE;
@@ -1253,12 +1162,12 @@ void player_hover_stop(void) {
     H.progress_bp = 0;
     trash_push_locked(&H.ready);
     trash_push_locked(&H.shown);
-    pthread_cond_signal(&H.cv);
-    pthread_mutex_unlock(&H.mu);
+    zonda_cond_signal(&H.cv);
+    zonda_mutex_unlock(&H.mu);
 }
 
 void player_hover_set_muted(uint64_t muted, uint64_t thousandths) {
-    pthread_once(&H_once, hover_sync_init);
+    zonda_once(&H_once, hover_sync_init);
     if (muted != 0) {
         hover_audio_stop_ui();
         return;
@@ -1267,7 +1176,7 @@ void player_hover_set_muted(uint64_t muted, uint64_t thousandths) {
     int64_t start_ticks = 0, duration_ticks = 0;
     bool can_play = false, heard = false;
     uint64_t job = 0;
-    pthread_mutex_lock(&H.mu);
+    zonda_mutex_lock(&H.mu);
     if (H.path[0] && H.state != HOVER_STATE_FAILED &&
         (H.kind == HOVER_KIND_AUDIO || (H.kind == HOVER_KIND_VIDEO && H.has_audio != 0))) {
         memcpy(path, H.path, sizeof(path));
@@ -1277,7 +1186,7 @@ void player_hover_set_muted(uint64_t muted, uint64_t thousandths) {
         job = atomic_load_explicit(&H.job, memory_order_acquire);
         can_play = true;
     }
-    pthread_mutex_unlock(&H.mu);
+    zonda_mutex_unlock(&H.mu);
     if (can_play) {
         hover_audio_start_ui(job, path, start_ticks, duration_ticks, thousandths, heard);
     }
@@ -1287,8 +1196,8 @@ uint64_t player_hover_poll(
     uint64_t *out_state, uint64_t *out_has_audio, uint64_t *out_w, uint64_t *out_h,
     uint64_t *out_seq, uint64_t *out_progress_bp
 ) {
-    pthread_once(&H_once, hover_sync_init);
-    pthread_mutex_lock(&H.mu);
+    zonda_once(&H_once, hover_sync_init);
+    zonda_mutex_lock(&H.mu);
     if (out_state) *out_state = H.state;
     if (out_has_audio) *out_has_audio = H.has_audio < 0 ? 2u : (uint64_t)H.has_audio;
     if (out_w) *out_w = H.out_w;
@@ -1296,27 +1205,27 @@ uint64_t player_hover_poll(
     if (out_seq) *out_seq = H.next_seq;
     if (out_progress_bp) *out_progress_bp = H.progress_bp;
     uint64_t fresh = H.ready_fresh ? 1u : 0u;
-    pthread_mutex_unlock(&H.mu);
+    zonda_mutex_unlock(&H.mu);
     return fresh;
 }
 
 uint64_t player_hover_show(uint64_t host, uint64_t slot) {
-    pthread_once(&H_once, hover_sync_init);
-    pthread_mutex_lock(&H.mu);
+    zonda_once(&H_once, hover_sync_init);
+    zonda_mutex_lock(&H.mu);
     if (H.ready_fresh && H.ready.fmt != HOVER_FRAME_NONE) {
         trash_push_locked(&H.shown);
         H.shown = H.ready;
         H.ready = (HoverFrame){ 0 };
         H.ready_fresh = false;
-        pthread_cond_signal(&H.cv);
+        zonda_cond_signal(&H.cv);
     }
-    pthread_mutex_unlock(&H.mu);
+    zonda_mutex_unlock(&H.mu);
 
     if (H.shown.fmt == HOVER_FRAME_YUV420 && H.shown.yuv && valid_yuv420(H.shown.yuv)) {
         const AVFrame *f = H.shown.yuv;
         const uint8_t *const planes[3] = { f->data[0], f->data[1], f->data[2] };
         const uint32_t strides[3] = { (uint32_t)f->linesize[0], (uint32_t)f->linesize[1], (uint32_t)f->linesize[2] };
-        return blood_linux_upload_external_yuv420(host, slot, planes, strides, (uint32_t)f->width, (uint32_t)f->height);
+        return blood_ui_upload_external_yuv420(host, slot, planes, strides, (uint32_t)f->width, (uint32_t)f->height);
     }
     if (H.shown.fmt == HOVER_FRAME_RGBA && H.shown.rgba && H.shown.w > 0 && H.shown.h > 0) {
         uint64_t row_bytes = (uint64_t)H.shown.w * 4uLL;
@@ -1326,14 +1235,14 @@ uint64_t player_hover_show(uint64_t host, uint64_t slot) {
 }
 
 uint64_t player_hover_waveform(float *out_bars, uint64_t cap) {
-    pthread_once(&H_once, hover_sync_init);
-    pthread_mutex_lock(&H.mu);
+    zonda_once(&H_once, hover_sync_init);
+    zonda_mutex_lock(&H.mu);
     uint64_t n = 0;
     if (H.wave_ready && out_bars && cap > 0) {
         n = H.wave_len < cap ? H.wave_len : cap;
         memcpy(out_bars, H.wave, (size_t)n * sizeof(float));
     }
-    pthread_mutex_unlock(&H.mu);
+    zonda_mutex_unlock(&H.mu);
     return n;
 }
 
@@ -1341,7 +1250,7 @@ void player_hover_stats(
     uint64_t *out_active_decoders, uint64_t *out_active_audio, uint64_t *out_buffer_bytes,
     uint64_t *out_frames_emitted, uint64_t *out_frames_dropped_fps
 ) {
-    pthread_once(&H_once, hover_sync_init);
+    zonda_once(&H_once, hover_sync_init);
     if (out_active_decoders) *out_active_decoders = atomic_load_explicit(&H.active_decoders, memory_order_acquire);
     if (out_active_audio) *out_active_audio = atomic_load_explicit(&H.active_audio, memory_order_acquire);
     if (out_buffer_bytes) *out_buffer_bytes = atomic_load_explicit(&H.buffer_bytes, memory_order_acquire);
@@ -1350,25 +1259,25 @@ void player_hover_stats(
 }
 
 void player_hover_close(void) {
-    pthread_once(&H_once, hover_sync_init);
+    zonda_once(&H_once, hover_sync_init);
 
     // Join persistent audio worker first so no audio thread or ring buffer survives close.
-    pthread_mutex_lock(&H.audio_mu);
+    zonda_mutex_lock(&H.audio_mu);
     bool join_audio = H.audio_started;
     H.audio_quit = true;
     H.audio_req.active = false;
     H.audio_req.path[0] = 0;
     atomic_fetch_add_explicit(&H.audio_job, 1, memory_order_release);
-    pthread_cond_signal(&H.audio_cv);
-    pthread_mutex_unlock(&H.audio_mu);
+    zonda_cond_signal(&H.audio_cv);
+    zonda_mutex_unlock(&H.audio_mu);
 
     if (join_audio) {
-        pthread_join(H.audio_thread, NULL);
+        zonda_thread_join(H.audio_thread);
         H.audio_started = false;
     }
     H.audio_quit = false;
 
-    pthread_mutex_lock(&H.mu);
+    zonda_mutex_lock(&H.mu);
     bool join_worker = H.worker_started;
     H.quit = true;
     H.path[0] = 0;
@@ -1377,11 +1286,11 @@ void player_hover_close(void) {
     atomic_fetch_add_explicit(&H.job, 1, memory_order_release);
     trash_push_locked(&H.ready);
     trash_push_locked(&H.shown);
-    pthread_cond_signal(&H.cv);
-    pthread_mutex_unlock(&H.mu);
+    zonda_cond_signal(&H.cv);
+    zonda_mutex_unlock(&H.mu);
 
     if (join_worker) {
-        pthread_join(H.worker, NULL);
+        zonda_thread_join(H.worker);
         H.worker_started = false;
     }
     frame_free(&H.shown);

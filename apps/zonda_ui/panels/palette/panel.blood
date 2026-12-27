@@ -25,6 +25,8 @@ pub struct State {
     /// What was asked for in each turn of the project's chats, by its `turn_name`: the list of versions finds
     /// that out.
     asked: Map<str, str> = Map.new()
+    /// The project goes back to a version that was chosen here.
+    pub restore_in_flight: bool = false
 }
 
 /// The scope that shows, while the menu is open.
@@ -153,6 +155,7 @@ pub fn build_items(s: State, desk: zonda_ui.Desk) -> Vec<PaletteItem> {
     }
     for it in place_items(desk) { items.push(it.clone()) }
     s.say_versions(mut items, desk)
+    if desk.is_restoring { for i in 0..items.len() { if items[i].action is .Undo | .Redo { items[i].enabled = false } } }
     for i in 0..items.len() { if items[i].enabled && items[i].point is .None { items[i].point = point_of(items[i].action, s.sizes.view_of(), desk) } }
     items
 }
@@ -167,8 +170,8 @@ priv fn State.say_versions(s: State, mut items: Vec<PaletteItem>, desk: zonda_ui
         let one = s.snapshots[at]
         let words = zonda_ui.panels.time_travel.version_words(one.label, one.made_by(), one.created_at, s.asked, desk)
         items[i].title = words.title.clone()
-        items[i].subtitle = .Some(if desk.ai_works { desk.say("time-travel-err-agent-running") } else { "${words.when} · ${words.by}" })
-        items[i].enabled = items[i].enabled && !desk.ai_works
+        items[i].subtitle = .Some(if desk.is_restoring { desk.say("time-travel-restoring") } else if desk.ai_works { desk.say("time-travel-err-agent-running") } else { "${words.when} · ${words.by}" })
+        items[i].enabled = items[i].enabled && !desk.ai_works && !desk.is_restoring
         items[i].action = .RestoreTimeTravelSnapshot { snapshot_id: snapshot_id.clone(), label: words.title }
     }
 }
@@ -253,12 +256,14 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         .ConfirmSelected => {
             if s.palette.confirm_selected() is .Some(action) {
                 out.ask(.Close)
+                if action is .RestoreTimeTravelSnapshot { .. } && can_restore(desk) { s.restore_in_flight = true }
                 execute_action(move action, s.sizes.view_of(), desk, mut out, mut cmds)
             }
         }
         .ClickItem(id) => {
             if s.palette.confirm(id) is .Some(action) {
                 out.ask(.Close)
+                if action is .RestoreTimeTravelSnapshot { .. } && can_restore(desk) { s.restore_in_flight = true }
                 execute_action(move action, s.sizes.view_of(), desk, mut out, mut cmds)
             }
         }
@@ -296,6 +301,7 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
 }
 
 pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if event is .Answer { tag: "palette-restore-snapshot", .. } | .Refused { tag: "palette-restore-snapshot", .. } | .ProjectChanged | .Disconnected { s.restore_in_flight = false }
     match event {
         .Picked { tag: "folder", paths } => if !paths.is_empty() { out.ask(.OpenProject { path: paths[0].clone() }) }
         // The dialog could not be shown. A project that didn't open is the frame's to report.
@@ -358,19 +364,26 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
     }
 }
 
-priv fn execute_action(move action: PaletteAction, sizes: [zonda_ui.panels.presets.PlatformPresetItem], desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut cmds: ui.Cmds<zonda_ui.Msg>) {
+/// Whether choosing a version goes back to it.
+priv fn can_restore(desk: zonda_ui.Desk) -> bool { desk.mirror is .Some(_) && !desk.has_unsaved_copy && !desk.ai_works && !desk.is_restoring }
+
+fn execute_action(move action: PaletteAction, sizes: [zonda_ui.panels.presets.PlatformPresetItem], desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut cmds: ui.Cmds<zonda_ui.Msg>) {
     match move action {
         .CreateProject { suggested_name } => {
             let name = suggested_name ?? ""
             out.ask(.NewProject { name, untitled: desk.say("switcher-default-project-name") })
         }
         .SwitchProject { path, title: _ } => out.ask(.OpenProject { path })
-        .Undo => out.ask(.Undo)
-        .Redo => out.ask(.Redo)
+        .Undo => if !desk.is_restoring { out.ask(.Undo) }
+        .Redo => if !desk.is_restoring { out.ask(.Redo) }
         .OpenTimeTravel => out.ask(.Show(.TimeTravel))
         .CreateTimeTravelSnapshot => out.ask(.Show(.TimeTravel))
         .RestoreTimeTravelSnapshot { snapshot_id, label: _ } => {
-            if desk.project_dir() is .Some(dir) && !desk.ai_works {
+            if desk.has_unsaved_copy {
+                out.ask(.Say(desk.say_about("time-travel-restore-failed", "reason", desk.say("time-travel-err-unsaved-copy-doc"))))
+                return
+            }
+            if can_restore(desk) && desk.project_dir() is .Some(dir) {
                 let body = "{\"project_dir\":${zonda_ui.json_text(dir)},\"snapshot_id\":${zonda_ui.json_text(snapshot_id)}}"
                 out.call_project_edit(desk, "palette-restore-snapshot", "/v1/projects/snapshots/restore", .Some(body))
             }
@@ -432,6 +445,7 @@ priv fn execute_action(move action: PaletteAction, sizes: [zonda_ui.panels.prese
         .OpenThread { thread_id } => { out.ask(.ShowTab(.Chat)); cmds.send(zonda_ui.from_chat(.SelectThread(thread_id))) }
         .SwitchLook { look } => out.ask(.SetLook(look))
         .ToggleLeftPane { open } => cmds.send(zonda_ui.Msg.LeftPane { open, window_w: desk.layout.viewport_width() })
+        .ToggleRightPane { open } => cmds.send(zonda_ui.Msg.RightPane { open, window_w: desk.layout.viewport_width() })
         .ToggleLayerVisibility => if picked_layer(desk) is .Some(one) { cmds.send(zonda_ui.from_layers(.ToggleVisibility(one.target))) }
         .ToggleLayerLock => if picked_layer(desk) is .Some(one) { cmds.send(zonda_ui.from_layers(.ToggleLock(one.target))) }
         .MoveLayer { direction } => if picked_layer(desk) is .Some(one) { cmds.send(zonda_ui.from_layers(.Reorder { target: one.target, direction })) }
