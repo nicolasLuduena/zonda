@@ -115,16 +115,16 @@ complete the install, or run `blood/tools/vendor-blood abort` to restore the pre
 and `vendor/blood.commit` while keeping `.blood/` and `pkg/ui/linux/third_party/lib/`. Until then
 `vendor-blood diff` refuses, because `vendor/blood` may be missing or half updated.
 
-## `pkg/vendor/`: Blood's HTTP, HTML, TLS, Markdown, ANSI, image, SQLite, walk, watch, color and lua packages
+## `pkg/vendor/`: Blood's HTTP, HTML, TLS, Markdown, ANSI, image, SQLite, walk, watch, color, lua, audio, motion and noise packages
 
-`http`, `html`, `tls`, `tls.io`, `schedule`, `md`, `ansi`, `image`, `bsqlite`, `walk`, `watch`, `color` and `lua` come from
+`http`, `html`, `tls`, `tls.io`, `schedule`, `md`, `ansi`, `image`, `bsqlite`, `walk`, `watch`, `color`, `lua`, `audio`, `motion` and `noise` come from
 [anomalyco/blood](https://github.com/anomalyco/blood) at tag `v0.0.23` (commit `f3fc22c`). They do not
 sit in `vendor/blood/` because they must be members of the pure workspace in `pkg/`, and Blood refuses
 workspace members outside its folder. The manifests `pkg/workspace.blood` and `workspace.blood` list
 them; `../tools/vendor-libs fetch` installs them and `../tools/vendor-libs diff` prints every difference
 from upstream apart from the omissions below (no output means they match).
 
-Our packages use `http`, `md`, `image`, `bsqlite`, `watch`, `color` (`apps/render` only, for `.cube` color tables) and `lua` (`pkg/code_mode` only, for the sandboxed Code Mode spike). The others are there because those need them:
+Our packages use `http`, `md`, `image`, `bsqlite`, `watch`, `color` (`apps/render` only, for `.cube` color tables), `lua` (`pkg/code_mode` only, for the sandboxed Code Mode spike), `audio` (`apps/mix`, for bandlimited sinc resampling, BS.1770-4 loudness mastering / 4x true-peak limiting, click repair, and adaptive speech pause segmentation), and `motion` and `noise` (`pkg/doc`, for closed-form springs, analytic easing, and deterministic procedural noise). The others are there because those need them:
 `http` needs `html`, `schedule`, `tls` and `tls.io`, `md` needs `ansi` and `html`, and `watch` needs `walk`.
 Only `apps/zondad` may use `watch` (`apps/zondad/live`): `pkg/doc` and the other pure packages never look at
 the disk by themselves.
@@ -134,8 +134,8 @@ the disk by themselves.
 
 Left out: upstream's `*_tests.blood` files; the manifest fields that need them (`test_deps`,
 `test_caps`, `batches`, `unloaded`); and the `http/h3`, `http/refusals`, `http/tls`, `image/cabi`,
-`bsqlite/cabi`, `bsqlite/oracle`, `watch/cabi` and `watch/refusals` directories. `http/h3` needs `quic`'s C
-TLS stack, the `cabi` packages export C ABIs, and the `refusals` ones hold programs that must not compile. The upstream licence files are kept as `pkg/vendor/LICENSE`,
+`bsqlite/cabi`, `bsqlite/oracle`, `watch/cabi`, `watch/refusals`, `audio/sfx` and `audio/tests` directories. `http/h3` needs `quic`'s C
+TLS stack, the `cabi` packages export C ABIs, `audio/sfx` is an unused procedural SFX subpackage, `audio/tests` holds test helpers alongside test suites, and the `refusals` ones hold programs that must not compile. The upstream licence files are kept as `pkg/vendor/LICENSE`,
 `pkg/vendor/THIRD-PARTY-NOTICES.md` and `pkg/vendor/UNICODE-LICENSE.txt`.
 
 | Package | Licence | Capabilities / other needs |
@@ -153,3 +153,6 @@ TLS stack, the `cabi` packages export C ABIs, and the `refusals` ones hold progr
 | `watch` | MIT, © Anomaly | `.Clock`, `.Env`, `.Fs`; the libc symbols `symlink`, `chmod` and `renameat2` in its manifest. inotify and epoll come from `std.sys` |
 | `color` | MIT, © Anomaly | none (`caps: []`), pure, no dependencies |
 | `lua` | MIT, © Anomaly | none (`caps: []`), pure, no dependencies (sandboxed Lua 5.1 interpreter) |
+| `audio` | MIT, © Anomaly | `.Fs` in the manifest only, for WAV file I/O (`write_wav` / `read_wav_*`); all DSP, resampling, LUFS mastering, true-peak limiting, declick, and speech segmentation are pure Blood with zero FFI and no dependencies |
+| `motion` | MIT, © Anomaly | none (`caps: []`), pure, no dependencies (closed-form springs, designer spring tokens, analytic easing, flow combinators) |
+| `noise` | MIT, © Anomaly | none (`caps: []`), pure, no dependencies (deterministic seeded value/Perlin/simplex/Worley/fractal/curl/wiggle/periodic noise) |

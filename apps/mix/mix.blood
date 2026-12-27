@@ -380,6 +380,25 @@ priv fn rational_sample_position(
     (abs_idx0, rem)
 }
 
+/// Minimum audio sample rate (`8_000 Hz`) accepted by ITU-R BS.1770-4 loudness metering,
+/// mastering, limiting, and 16 kHz speech-analysis resampling (staying well above K-weighting
+/// biquad pole instability below ~3,364 Hz and preventing extreme FIR upsampling blowup).
+pub const MIN_AUDIO_SAMPLE_RATE: u32 = 8_000u32
+
+/// Matches `audio.sinc_stereo_bandlimited`'s Blackman-sinc kernel half-width (`16` lobes up to
+/// `256` frames) so windowed decoding fetches all taps needed for bit-exact sub-window mixing.
+priv fn sinc_resample_radius(step: f64) -> u64 {
+    if !std.f64.is_finite(step) || step <= 1.0 {
+        return 16u64
+    }
+    let raw_r = 16.0 * step
+    if !std.f64.is_finite(raw_r) || raw_r >= 256.0 {
+        256u64
+    } else {
+        std.num.max(16u64, std.f64.ceil(raw_r).to_u64())
+    }
+}
+
 /// Computes the exact `[window_start, window_end)` 48 kHz source sample frame range required to
 /// mix a clip span onto a timeline of `total_frames_u64` stereo frames (including interpolation
 /// margin for non-unit `playback_rate`).
@@ -390,10 +409,12 @@ pub fn compute_span_source_window(
     source_in: zonda.time.Ticks,
     playback_rate: zonda.time.Rational,
 ) -> Option<(u64, u64)> fails { MixError } {
-    span_source_window(0u64, total_frames_u64, timeline_in, duration, source_in, playback_rate)?
+    span_source_window(0u64, total_frames_u64, timeline_in, duration, source_in, playback_rate, false)?
 }
 
 /// The same for the timeline frames from `first_frame` up to `total_frames_u64` only.
+/// When `with_sinc_margin` is true, non-unit rates pad both ends by `sinc_resample_radius(step)`
+/// so bandlimited sinc evaluation sees identical taps whether mixing a whole timeline or a slice.
 priv fn span_source_window(
     first_frame: u64,
     total_frames_u64: u64,
@@ -401,7 +422,13 @@ priv fn span_source_window(
     duration: zonda.time.Ticks,
     source_in: zonda.time.Ticks,
     playback_rate: zonda.time.Rational,
+    with_sinc_margin: bool,
 ) -> Option<(u64, u64)> fails { MixError } {
+    if !playback_rate.is_positive() {
+        fail MixError.EncodeFailed {
+            message: "clip playback_rate must be strictly positive",
+        }
+    }
     let dst_start_u64 = ticks_to_sample_floor(timeline_in, TARGET_AUDIO_SAMPLE_RATE)?
     let clip_end_ticks = try {
         timeline_in.checked_add(duration)?
@@ -418,32 +445,36 @@ priv fn span_source_window(
 
     let span_frames = dst_end_u64 - dst_start_u64
     let src_start_u64 = ticks_to_sample_floor(source_in, TARGET_AUDIO_SAMPLE_RATE)?
-    let window_start_u64 = if is_unit_rate(playback_rate) {
-        try {
+    if is_unit_rate(playback_rate) {
+        let window_start_u64 = try {
             src_start_u64.checked_add(skipped)?
         } catch {
             std.Overflow { .. } => fail MixError.Time(zonda.time.TimeError.Overflow),
         }
-    } else {
-        rational_sample_position(src_start_u64, skipped, playback_rate.num().to_u64(), playback_rate.den().to_u64())?.0
-    }
-    let window_end_u64 = if is_unit_rate(playback_rate) {
-        try {
+        let window_end_u64 = try {
             src_start_u64.checked_add(span_frames)?
         } catch {
             std.Overflow { .. } => fail MixError.Time(zonda.time.TimeError.Overflow),
         }
+        return .Some((window_start_u64, window_end_u64))
+    }
+
+    let rate_num = playback_rate.num().to_u64()
+    let rate_den = playback_rate.den().to_u64()
+    let pad = if with_sinc_margin {
+        sinc_resample_radius(rate_num.to_f64() / rate_den.to_f64())
     } else {
-        let rate_num = playback_rate.num().to_u64()
-        let rate_den = playback_rate.den().to_u64()
-        let last_k = span_frames.saturating_sub(1u64)
-        let (max_idx0, _) = rational_sample_position(src_start_u64, last_k, rate_num, rate_den)?
-        // +2 frames ensures `idx0 + 1` is present for linear interpolation at the final output sample.
-        try {
-            max_idx0.checked_add(2u64)?
-        } catch {
-            std.Overflow { .. } => fail MixError.Time(zonda.time.TimeError.Overflow),
-        }
+        0u64
+    }
+    let raw_start = rational_sample_position(src_start_u64, skipped, rate_num, rate_den)?.0
+    let window_start_u64 = raw_start.saturating_sub(pad)
+    let last_k = span_frames.saturating_sub(1u64)
+    let (max_idx0, _) = rational_sample_position(src_start_u64, last_k, rate_num, rate_den)?
+    // +2 + pad frames ensures every sinc tap and fractional neighbor at the final output sample is present.
+    let window_end_u64 = try {
+        max_idx0.checked_add(pad.checked_add(2u64)?)?
+    } catch {
+        std.Overflow { .. } => fail MixError.Time(zonda.time.TimeError.Overflow),
     }
     .Some((window_start_u64, window_end_u64))
 }
@@ -522,6 +553,8 @@ priv fn accumulate_clip_window(
         let rate_num = playback_rate.num().to_u64()
         let rate_den = playback_rate.den().to_u64()
         let rate_den_f64 = rate_den.to_f64()
+        let step = rate_num.to_f64() / rate_den_f64
+        let radius = sinc_resample_radius(step)
         for k in skipped..span_frames {
             let (abs_idx0, rem) = rational_sample_position(src_start_u64, k, rate_num, rate_den)?
             if abs_idx0 < window_start_u64 {
@@ -531,21 +564,29 @@ priv fn accumulate_clip_window(
             if local_idx0 >= src_frames {
                 break
             }
-            let (l0, r0) = read_sanitized_stereo_frame(pcm_view, local_idx0.saturating_mul(2u64))
-            let (l, r) = if rem == 0 || local_idx0.saturating_add(1u64) >= src_frames {
-                (l0, r0)
+            let slice_start = local_idx0.saturating_sub(radius)
+            let slice_end = std.num.min(src_frames, local_idx0.saturating_add(radius).saturating_add(1u64))
+            let local_frames = slice_end - slice_start
+            let frac = if rem == 0 { 0.0 } else { rem.to_f64() / rate_den_f64 }
+            let raw_sf = (local_idx0 - slice_start).to_f64() + frac
+            let limit_sf = local_frames.to_f64()
+            // Guard against `rem / rate_den` rounding to `1.0` on the final frame (e.g. `(2^54 - 1) / 2^54`),
+            // which would otherwise hit `sf == local_frames` and drop the sample to `(0.0, 0.0)`.
+            let sf = if raw_sf >= limit_sf {
+                std.f64.from_bits(std.f64.to_bits(limit_sf) - 1u64)
             } else {
-                let frac = rem.to_f64() / rate_den_f64
-                let (l1, r1) = read_sanitized_stereo_frame(
-                    pcm_view,
-                    local_idx0.saturating_add(1u64).saturating_mul(2u64),
-                )
-                (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac)
+                raw_sf
             }
+            let (l_f32, r_f32) = audio.sinc_stereo_bandlimited(
+                pcm_view[(slice_start * 2u64)..(slice_end * 2u64)],
+                local_frames,
+                sf,
+                step,
+            )
             let dst_idx = dst_first.saturating_add(k - skipped).saturating_mul(2u64)
             if dst_idx.saturating_add(1u64) < acc.len() {
-                acc[dst_idx] = acc[dst_idx] + l * gain
-                acc[dst_idx + 1] = acc[dst_idx + 1] + r * gain
+                acc[dst_idx] = acc[dst_idx] + l_f32.to_f64() * gain
+                acc[dst_idx + 1] = acc[dst_idx + 1] + r_f32.to_f64() * gain
             }
         }
     }
@@ -703,6 +744,7 @@ priv fn add_span(
         span.duration,
         span.source_in,
         span.playback_rate,
+        true,
     )?
     let .Some((window_start, window_end)) = maybe_win else {
         if !span.optional_video_audio {
@@ -846,4 +888,193 @@ pub fn mix_audio_plan(
         sample_rate: TARGET_AUDIO_SAMPLE_RATE,
         samples: move samples,
     })
+}
+
+/// Target integrated loudness (ITU-R BS.1770-4 LUFS) and 4x oversampled true-peak ceiling
+/// (`dBTP`) for [[master_stereo_pcm]].
+@derive(Copy, Eq, Show)
+pub struct LoudnessMasterConfig {
+    pub target_lufs: f32 = -14.0f32
+    pub ceiling_dbtp: f32 = -1.0f32
+}
+
+/// Streaming / web export preset (`-14.0 LUFS`, `-1.0 dBTP`).
+pub fn LoudnessMasterConfig.web_default() -> LoudnessMasterConfig { LoudnessMasterConfig {} }
+
+/// EBU R128 broadcast preset (`-23.0 LUFS`, `-1.0 dBTP`).
+pub fn LoudnessMasterConfig.broadcast_ebu_r128() -> LoudnessMasterConfig {
+    LoudnessMasterConfig { target_lufs: -23.0f32, ceiling_dbtp: -1.0f32 }
+}
+
+/// Podcast / spoken-word preset (`-16.0 LUFS`, `-1.0 dBTP`).
+pub fn LoudnessMasterConfig.podcast() -> LoudnessMasterConfig {
+    LoudnessMasterConfig { target_lufs: -16.0f32, ceiling_dbtp: -1.0f32 }
+}
+
+pub fn LoudnessMasterConfig.validate(c: LoudnessMasterConfig) fails { MixError } {
+    if !std.f32.is_finite(c.target_lufs) || c.target_lufs < -60.0f32 || c.target_lufs > -3.0f32 {
+        fail MixError.EncodeFailed {
+            message: "loudness target ${c.target_lufs} LUFS must be finite and within [-60.0, -3.0]",
+        }
+    }
+    if !std.f32.is_finite(c.ceiling_dbtp) || c.ceiling_dbtp < -12.0f32 || c.ceiling_dbtp > 0.0f32 {
+        fail MixError.EncodeFailed {
+            message: "true-peak ceiling ${c.ceiling_dbtp} dBTP must be finite and within [-12.0, 0.0]",
+        }
+    }
+}
+
+priv fn sanitize_stereo_buffer(buf: StereoPcmBuffer) -> Vec<f32> fails { MixError } {
+    if buf.sample_rate < MIN_AUDIO_SAMPLE_RATE {
+        fail MixError.EncodeFailed {
+            message: "audio sample_rate ${buf.sample_rate} Hz must be at least $MIN_AUDIO_SAMPLE_RATE Hz",
+        }
+    }
+    if buf.samples.len() % TARGET_AUDIO_CHANNELS.to_u64() != 0u64 {
+        fail MixError.EncodeFailed { message: "stereo PCM buffer length must be even" }
+    }
+    if buf.frame_count() > MAX_AUDIO_MIX_SAMPLES {
+        fail MixError.EncodeFailed {
+            message: "audio frame count ${buf.frame_count()} exceeds maximum supported limit ($MAX_AUDIO_MIX_SAMPLES)",
+        }
+    }
+    let out: Vec<f32> = Vec.with_capacity(buf.samples.len())
+    for i in 0..buf.samples.len() {
+        let s = buf.samples[i]
+        out.push(if std.f32.is_finite(s) { s } else { 0.0f32 })
+    }
+    out
+}
+
+/// Measures ITU-R BS.1770-4 integrated LUFS, max 400 ms momentary LUFS, LRA, and 4x oversampled
+/// true peak (`dBTP`) of `buf` via `audio.measure_lufs`.
+pub fn measure_stereo_pcm_lufs(buf: StereoPcmBuffer) -> audio.LufsStats fails { MixError } {
+    let clean = sanitize_stereo_buffer(buf)?
+    audio.measure_lufs(clean.view_of(), buf.sample_rate)
+}
+
+/// Applies a fixed gain (`gain_db`) followed by a 192-sample lookahead C1-smoothed 4x true-peak
+/// brickwall limiter (`audio.apply_true_peak_limiter`), guaranteeing finite output within `[-1.0, 1.0]`.
+pub fn limit_stereo_pcm_true_peak(
+    buf: StereoPcmBuffer,
+    gain_db: f32,
+    ceiling_dbtp: f32,
+) -> StereoPcmBuffer fails { MixError } {
+    if !std.f32.is_finite(gain_db) || gain_db < -60.0f32 || gain_db > 24.0f32 {
+        fail MixError.EncodeFailed {
+            message: "limiter gain $gain_db dB must be finite and within [-60.0, 24.0]",
+        }
+    }
+    if !std.f32.is_finite(ceiling_dbtp) || ceiling_dbtp < -12.0f32 || ceiling_dbtp > 0.0f32 {
+        fail MixError.EncodeFailed {
+            message: "true-peak ceiling $ceiling_dbtp dBTP must be finite and within [-12.0, 0.0]",
+        }
+    }
+    let clean = sanitize_stereo_buffer(buf)?
+    if clean.is_empty() {
+        return StereoPcmBuffer { sample_rate: buf.sample_rate, samples: [] }
+    }
+    let mul = std.f64.pow(10.0, gain_db.to_f64() / 20.0)
+    let lim_ceil = std.f64.clamp(std.f64.pow(10.0, ceiling_dbtp.to_f64() / 20.0), 0.01, 0.999)
+    let dst = alloc_zero_f32s(clean.len())
+    audio.apply_true_peak_limiter(clean.view_of(), mut dst, buf.sample_rate, mul, lim_ceil)
+    for s in mut dst {
+        s = if std.f32.is_finite(s) { std.f32.clamp(s, -1.0f32, 1.0f32) } else { 0.0f32 }
+    }
+    StereoPcmBuffer { sample_rate: buf.sample_rate, samples: move dst }
+}
+
+/// Masters `buf` to an ITU-R BS.1770-4 integrated loudness target and 4x oversampled true-peak
+/// ceiling via `audio.master_buffer_lufs`, preserving Zonda's finite `[-1.0, 1.0]` contract.
+pub fn master_stereo_pcm(
+    buf: StereoPcmBuffer,
+    config: LoudnessMasterConfig,
+) -> StereoPcmBuffer fails { MixError } {
+    config.validate()?
+    let clean = sanitize_stereo_buffer(buf)?
+    if clean.is_empty() {
+        return StereoPcmBuffer { sample_rate: buf.sample_rate, samples: [] }
+    }
+    let mastered = audio.master_buffer_lufs(
+        audio.Buffer { sample_rate: buf.sample_rate, samples: move clean },
+        config.target_lufs,
+        config.ceiling_dbtp,
+    )
+    let out: Vec<f32> = Vec.with_capacity(mastered.samples.len())
+    for i in 0..mastered.samples.len() {
+        let s = mastered.samples[i]
+        out.push(if std.f32.is_finite(s) { std.f32.clamp(s, -1.0f32, 1.0f32) } else { 0.0f32 })
+    }
+    StereoPcmBuffer { sample_rate: mastered.sample_rate, samples: move out }
+}
+
+/// Configuration for [[duck_stereo_pcm_under_voice]], attenuating a background music bed under
+/// active speech via `audio.SidechainDucker`.
+@derive(Copy, Eq, Show)
+pub struct SidechainDuckConfig {
+    /// Ducking attenuation depth in dB (`[0.0, 18.0]`, default `9.0 dB`).
+    pub depth_db: f32 = 9.0f32
+    /// Sidechain trigger threshold in dBFS (`[-80.0, 0.0]`, default `-32.0 dBFS`).
+    pub threshold_dbfs: f32 = -32.0f32
+}
+
+/// Default voice-over ducking profile (`9.0 dB` depth, `-32.0 dBFS` voice trigger).
+pub fn SidechainDuckConfig.default() -> SidechainDuckConfig { SidechainDuckConfig {} }
+
+pub fn SidechainDuckConfig.validate(c: SidechainDuckConfig) fails { MixError } {
+    if !std.f32.is_finite(c.depth_db) || c.depth_db < 0.0f32 || c.depth_db > 18.0f32 {
+        fail MixError.EncodeFailed {
+            message: "sidechain duck depth ${c.depth_db} dB must be finite and within [0.0, 18.0]",
+        }
+    }
+    if !std.f32.is_finite(c.threshold_dbfs) || c.threshold_dbfs < -80.0f32 || c.threshold_dbfs > 0.0f32 {
+        fail MixError.EncodeFailed {
+            message: "sidechain threshold ${c.threshold_dbfs} dBFS must be finite and within [-80.0, 0.0]",
+        }
+    }
+}
+
+/// Ducks a 48 kHz stereo `bed` whenever `sidechain` voice energy crosses `config.threshold_dbfs`
+/// using `audio.SidechainDucker` (smooth 2.6 ms attack, 16 ms hold, 135 ms release).
+pub fn duck_stereo_pcm_under_voice(
+    bed: StereoPcmBuffer,
+    sidechain: StereoPcmBuffer,
+    config: SidechainDuckConfig,
+) -> StereoPcmBuffer fails { MixError } {
+    config.validate()?
+    if bed.sample_rate != TARGET_AUDIO_SAMPLE_RATE {
+        fail MixError.EncodeFailed {
+            message: "expected $TARGET_AUDIO_SAMPLE_RATE Hz stereo bed PCM for ducking, got ${bed.sample_rate} Hz",
+        }
+    }
+    if sidechain.sample_rate != TARGET_AUDIO_SAMPLE_RATE {
+        fail MixError.EncodeFailed {
+            message: "expected $TARGET_AUDIO_SAMPLE_RATE Hz stereo sidechain PCM for ducking, got ${sidechain.sample_rate} Hz",
+        }
+    }
+    let clean_bed = sanitize_stereo_buffer(bed)?
+    let clean_sc = sanitize_stereo_buffer(sidechain)?
+    let bed_frames = clean_bed.len() / 2u64
+    let sc_frames = clean_sc.len() / 2u64
+    if bed_frames == 0u64 {
+        return StereoPcmBuffer { sample_rate: TARGET_AUDIO_SAMPLE_RATE, samples: [] }
+    }
+
+    let thresh_lin = std.f64.pow(10.0, config.threshold_dbfs.to_f64() / 20.0).to_f32()
+    let ducker = audio.SidechainDucker.new(config.depth_db)
+    let out: Vec<f32> = Vec.with_capacity(clean_bed.len())
+    for f in 0..bed_frames {
+        if f < sc_frames {
+            let sl = std.f32.abs(clean_sc[2u64 * f])
+            let sr = std.f32.abs(clean_sc[2u64 * f + 1u64])
+            let sc_peak = if sl > sr { sl } else { sr }
+            if sc_peak >= thresh_lin {
+                ducker.trigger_kick(1.0f32)
+            }
+        }
+        let (dl, dr) = ducker.step(clean_bed[2u64 * f], clean_bed[2u64 * f + 1u64])
+        out.push(if std.f32.is_finite(dl) { std.f32.clamp(dl, -1.0f32, 1.0f32) } else { 0.0f32 })
+        out.push(if std.f32.is_finite(dr) { std.f32.clamp(dr, -1.0f32, 1.0f32) } else { 0.0f32 })
+    }
+    StereoPcmBuffer { sample_rate: TARGET_AUDIO_SAMPLE_RATE, samples: move out }
 }

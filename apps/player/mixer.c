@@ -126,11 +126,96 @@ static bool strange(const char *path, zonda_file_id *file) {
     return false; // opening it says why
 }
 
+// Matches `audio.sinc_stereo_bandlimited`'s Blackman-sinc kernel half-width (`16` lobes up to
+// `256` frames) so realtime playback matches `apps/mix` export sample-for-sample.
+static int64_t sinc_radius(uint64_t num, uint64_t den) {
+    if (num == den || den == 0) return 0;
+    double step = (double)num / (double)den;
+    if (!isfinite(step) || step <= 1.0) return 16;
+    double raw_r = 16.0 * step;
+    if (!isfinite(raw_r) || raw_r >= 256.0) return 256;
+    int64_t r = (int64_t)ceil(raw_r);
+    return r < 16 ? 16 : r;
+}
+
+static inline float finite_f32_or_zero(float x) { return isfinite(x) ? x : 0.0f; }
+
+static double blackman_sinc_weight(double x, double cutoff, double inv_radius) {
+    const double pi = 3.14159265358979323846;
+    double arg = pi * x * cutoff;
+    double sinc = fabs(arg) < 1.0e-10 ? 1.0 : sin(arg) / arg;
+    double cw = cos(pi * x * inv_radius);
+    double blackman = 0.42 + 0.5 * cw + 0.08 * (2.0 * cw * cw - 1.0);
+    return sinc * blackman;
+}
+
+static inline int64_t sat_add_i64(int64_t a, int64_t b) {
+    if (b > 0 && a > INT64_MAX - b) return INT64_MAX;
+    if (b < 0 && a < INT64_MIN - b) return INT64_MIN;
+    return a + b;
+}
+
+static inline int64_t sat_src_pos(int64_t src, uint64_t delta, uint64_t num, uint64_t den, uint64_t *out_part) {
+    unsigned __int128 off = (unsigned __int128)delta * (unsigned __int128)num;
+    unsigned __int128 q = off / (unsigned __int128)den;
+    if (out_part) *out_part = (uint64_t)(off % (unsigned __int128)den);
+    int64_t base = src < 0 ? 0 : src;
+    uint64_t headroom = (uint64_t)(INT64_MAX - base);
+    if (q >= (unsigned __int128)headroom) return INT64_MAX;
+    return base + (int64_t)q;
+}
+
+// Mirrors `audio.sinc_stereo_bandlimited` (`pkg/vendor/audio/core/resample.blood`) identically so
+// live player playback matches `apps/mix` export to the bit.
+static void sinc_stereo_bandlimited(
+    const float *samples, int64_t frames, double sf, double step, int64_t radius, float *out_l, float *out_r
+) {
+    if (frames <= 0 || radius <= 0 || !isfinite(sf) || !(sf >= 0.0 && sf < (double)frames) || !isfinite(step) || !(step > 0.0)) {
+        *out_l = 0.0f;
+        *out_r = 0.0f;
+        return;
+    }
+    int64_t center = (int64_t)sf;
+    if (center >= frames) {
+        *out_l = 0.0f;
+        *out_r = 0.0f;
+        return;
+    }
+    double frac = sf - (double)center;
+    if (step <= 1.0 && frac < 1.0e-7) {
+        *out_l = finite_f32_or_zero(samples[center * 2]);
+        *out_r = finite_f32_or_zero(samples[center * 2 + 1]);
+        return;
+    }
+    double cutoff = step > 1.0 ? 0.92 / step : 1.0;
+    int64_t width = 2 * radius;
+    double inv_radius = 1.0 / (double)radius;
+    double sum_l = 0.0, sum_r = 0.0, w_sum = 0.0;
+    for (int64_t j = 0; j < width; j++) {
+        int64_t off_j = center + j + 1;
+        int64_t k = off_j < radius ? 0 : (off_j - radius >= frames ? frames - 1 : off_j - radius);
+        double x = (double)(j + 1) - (double)radius - frac;
+        double w = blackman_sinc_weight(x, cutoff, inv_radius);
+        float sl = samples[2 * k];
+        float sr = samples[2 * k + 1];
+        if (isfinite(sl)) sum_l += (double)sl * w;
+        if (isfinite(sr)) sum_r += (double)sr * w;
+        w_sum += w;
+    }
+    double inv = fabs(w_sum) > 1.0e-12 ? 1.0 / w_sum : 0.0;
+    *out_l = finite_f32_or_zero((float)(sum_l * inv));
+    *out_r = finite_f32_or_zero((float)(sum_r * inv));
+}
+
 static void voice_open(Voice *v, const Clip *c, int64_t from) {
-    *v = (Voice){ .open = true, .first = from, .frame = av_frame_alloc(), .looked_ns = zonda_mono_ns() };
+    int64_t rad = sinc_radius(c->num, c->den);
+    int64_t win_start = c->src > rad ? c->src - rad : 0;
+    int64_t win_end = sat_add_i64(c->src_end, rad);
+    int64_t open_from = from > rad ? from - rad : 0;
+    *v = (Voice){ .open = true, .first = open_from, .frame = av_frame_alloc(), .looked_ns = zonda_mono_ns() };
     // A clip starts as it exports. Where export never starts, there is time for what a low-rate MP3 needs:
     // its frames lean on data up to half a second back.
-    v->d = (Decoding){ .early = from > c->src ? TICKS / 2 : 0, .from = from, .until = c->src_end, .sink = keep, .to = v, .src.gone = gone };
+    v->d = (Decoding){ .early = open_from > win_start ? TICKS / 2 : 0, .from = open_from, .until = win_end, .sink = keep, .to = v, .src.gone = gone };
     if (strange(c->path, &v->file)) { v->ended = true; v->state = REFUSED; return; }
     v->ended = !v->frame || !decoding_open(&v->d, c->path);
     if (v->ended) v->state = v->frame ? state_of(v->d.src.error) : UNREADABLE;
@@ -219,30 +304,58 @@ static void voice_tell(const Voice *v, const Plan *p, Clip *c) {
 
 // Adds what the clip plays from sample `lo` to `hi` of the timeline to `sum`, which starts at `lo`.
 static void voice_add(Voice *v, const Plan *p, Clip *c, int64_t lo, int64_t hi, double *sum) {
-    unsigned __int128 off = (unsigned __int128)(uint64_t)(lo - c->start) * c->num;
-    int64_t at = c->src + (int64_t)(off / c->den);
-    uint64_t part = (uint64_t)(off % c->den), step = c->num / c->den, more = c->num % c->den;
+    uint64_t part = 0;
+    int64_t at = sat_src_pos(c->src, (uint64_t)(lo - c->start), c->num, c->den, &part);
+    uint64_t step = c->num / c->den, more = c->num % c->den;
+    int64_t rad = sinc_radius(c->num, c->den);
+    int64_t win_end = sat_add_i64(c->src_end, rad);
     if (v->open && voice_replaced(v, c)) voice_close(v);
     if (!v->open) voice_open(v, c, at);
-    int64_t last = c->src + (int64_t)((unsigned __int128)(uint64_t)(hi - 1 - c->start) * c->num / c->den);
-    voice_read(v, c, last + 2 < c->src_end ? last + 2 : c->src_end);
+    int64_t last = sat_src_pos(c->src, (uint64_t)(hi - 1 - c->start), c->num, c->den, NULL);
+    int64_t need = sat_add_i64(sat_add_i64(last, rad), 2);
+    voice_read(v, c, need < win_end ? need : win_end);
     voice_tell(v, p, c);
-    int64_t end = v->first + v->count;
-    for (int64_t k = 0; k < hi - lo && at < end; k++) {
-        const float *s = v->have + (at - v->first) * 2;
-        double l = s[0], r = s[1];
-        if (part && at + 1 < end) {
-            double t = (double)part / (double)c->den;
-            l += ((double)s[2] - l) * t;
-            r += ((double)s[3] - r) * t;
+    int64_t end = sat_add_i64(v->first, v->count);
+    if (rad == 0) {
+        for (int64_t k = 0; k < hi - lo && at < end; k++) {
+            if (at >= v->first) {
+                const float *s = v->have + (at - v->first) * 2;
+                sum[k * 2] += (double)s[0] * c->gain;
+                sum[k * 2 + 1] += (double)s[1] * c->gain;
+            }
+            uint64_t adv = step;
+            part += more;
+            if (part >= c->den) { part -= c->den; adv++; }
+            if (adv >= (uint64_t)(INT64_MAX - at)) { at = INT64_MAX; break; }
+            at += (int64_t)adv;
         }
-        sum[k * 2] += l * c->gain;
-        sum[k * 2 + 1] += r * c->gain;
-        at += (int64_t)step;
-        part += more; // less than 2 * den, which Rust's i64 rates leave room for
-        if (part >= c->den) { part -= c->den; at++; }
+    } else {
+        double rate_step = (double)c->num / (double)c->den;
+        double den_f64 = (double)c->den;
+        for (int64_t k = 0; k < hi - lo && at < end; k++) {
+            if (at >= v->first) {
+                int64_t local_idx0 = at - v->first;
+                int64_t slice_start = local_idx0 >= rad ? local_idx0 - rad : 0;
+                int64_t slice_end = local_idx0 + rad + 1 < v->count ? local_idx0 + rad + 1 : v->count;
+                int64_t local_frames = slice_end - slice_start;
+                double frac = part == 0 ? 0.0 : (double)part / den_f64;
+                double raw_sf = (double)(local_idx0 - slice_start) + frac;
+                double limit_sf = (double)local_frames;
+                double sf = raw_sf >= limit_sf ? nextafter(limit_sf, 0.0) : raw_sf;
+                float l_f32 = 0.0f, r_f32 = 0.0f;
+                sinc_stereo_bandlimited(v->have + slice_start * 2, local_frames, sf, rate_step, rad, &l_f32, &r_f32);
+                sum[k * 2] += (double)l_f32 * c->gain;
+                sum[k * 2 + 1] += (double)r_f32 * c->gain;
+            }
+            uint64_t adv = step;
+            part += more; // less than 2 * den, since den <= INT64_MAX
+            if (part >= c->den) { part -= c->den; adv++; }
+            if (adv >= (uint64_t)(INT64_MAX - at)) { at = INT64_MAX; break; }
+            at += (int64_t)adv;
+        }
     }
-    voice_spend(v, at < end ? at : end);
+    int64_t keep_from = at > rad ? at - rad : 0;
+    voice_spend(v, keep_from < end ? keep_from : end);
 }
 
 // ---- The mix
@@ -343,7 +456,9 @@ void player_mix_add(const uint8_t *path, uint64_t len, int64_t start, int64_t en
     Plan *p = M.making;
     if (!p) return;
     uint64_t id = p->asked++;
-    if (!path || den == 0 || start < 0 || end <= start || gain == 0.0f) return;
+    if (!path || src < 0 || src_end < src || num == 0 || den == 0 ||
+        num > (uint64_t)INT64_MAX || den > (uint64_t)INT64_MAX ||
+        start < 0 || end <= start || !isfinite(gain) || gain == 0.0f) return;
     if (p->count == p->room) {
         uint64_t room = p->room * 2 + 8;
         Clip *more = realloc(p->clips, room * sizeof(Clip));

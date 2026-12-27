@@ -131,3 +131,150 @@ test "a recording is opened once and read on from there" {
         assert measure_stream(handle, MAX_SPEECH_FRAMES)? == expected
     }
 }
+
+test "declick_stereo_pcm repairs transient clicks and rejects unsupported sample rates" {
+    // 200 ms of smooth 220 Hz stereo tone at 48 kHz with a sharp mouth-click burst at 100 ms.
+    let frames = 9_600u64
+    let click_at = 4_800u64
+    let two_pi = 2.0 * std.f64.PI
+    let clean: Vec<f32> = Vec.with_capacity(frames * 2u64)
+    let clicked: Vec<f32> = Vec.with_capacity(frames * 2u64)
+    for f in 0..frames {
+        let base = (0.15 * std.f64.sin(two_pi * 220.0 * f.to_f64() / 48_000.0)).to_f32()
+        clean.push(base)
+        clean.push(base)
+        let burst: f32 = if f >= click_at && f < click_at + 16u64 {
+            let k = (f - click_at).to_f64()
+            (0.75 * std.f64.sin(two_pi * 5_500.0 * k / 48_000.0) * std.f64.exp(-k * 0.18)).to_f32()
+        } else {
+            0.0f32
+        }
+        clicked.push(base + burst)
+        clicked.push(base + burst)
+    }
+    let buf = StereoPcmBuffer { sample_rate: TARGET_AUDIO_SAMPLE_RATE, samples: move clicked }
+    let peak_before = 0.0f32
+    for f in click_at..(click_at + 16u64) {
+        let diff = std.f32.abs(buf.samples[2u64 * f] - clean[2u64 * f])
+        if diff > peak_before { peak_before = diff }
+    }
+    assert peak_before > 0.4f32
+
+    let patched = declick_stereo_pcm(mut buf, audio.DeclickStrength.Strong)?
+    assert patched >= 2u64
+
+    let peak_after = 0.0f32
+    for f in click_at..(click_at + 16u64) {
+        let diff = std.f32.abs(buf.samples[2u64 * f] - clean[2u64 * f])
+        if diff > peak_after { peak_after = diff }
+    }
+    assert peak_after < peak_before * 0.35f32
+
+    let bad_sr = StereoPcmBuffer.new_silence(44_100u32, 100u64)?
+    assert (try declick_stereo_pcm(mut bad_sr, audio.DeclickStrength.Balanced)).is_err()
+}
+
+test "adaptive speech pause segmentation finds pauses across room tone in memory and from file" {
+    // 6.0 s at 48 kHz stereo:
+    //   [0.0s, 0.2s) quiet room tone (-60 dBFS, seeds adaptive noise floor)
+    //   [0.2s, 3.5s) voiced 440 Hz tone (-12 dBFS)
+    //   [3.5s, 4.4s) quiet room tone (-60 dBFS, 900 ms pause > 600 ms default threshold)
+    //   [4.4s, 6.0s) voiced 440 Hz tone (-12 dBFS)
+    let total_frames = 48_000u64 * 6u64
+    let speech_start = 48_000u64 * 2u64 / 10u64
+    let pause_start = 48_000u64 * 35u64 / 10u64
+    let pause_end = 48_000u64 * 44u64 / 10u64
+    let two_pi = 2.0 * std.f64.PI
+    let samples: Vec<f32> = Vec.with_capacity(total_frames * 2u64)
+    for f in 0..total_frames {
+        let t = f.to_f64() / 48_000.0
+        let quiet = f < speech_start || (f >= pause_start && f < pause_end)
+        let amp = if quiet { 0.001 } else { 0.25 }
+        let v = (amp * std.f64.sin(two_pi * 440.0 * t)).to_f32()
+        samples.push(v)
+        samples.push(v)
+    }
+    let buf = StereoPcmBuffer { sample_rate: TARGET_AUDIO_SAMPLE_RATE, samples: move samples }
+    let cuts = segment_speech_pauses(buf, audio.PauseThresholds.default())?
+    assert cuts.len() == 1u64
+    assert cuts[0] >= 3_500u64 && cuts[0] <= 4_400u64
+
+    provide { MixFfi, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda_mix_pause_seg")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let wav_path = tmp.join("voiced_pause.wav")?
+        // Write 16-bit mono WAV matching the same room-tone / speech / pause / speech layout.
+        let data_bytes = (total_frames * 2u64).to_u32()
+        let raw: Vec<u8> = Vec.with_capacity(44u64 + data_bytes.to_u64())
+        push_ascii(mut raw, "RIFF")
+        push_u32_le(mut raw, 36u32 + data_bytes)
+        push_ascii(mut raw, "WAVEfmt ")
+        push_u32_le(mut raw, 16u32)
+        push_u16_le(mut raw, 1u16)
+        push_u16_le(mut raw, 1u16)
+        push_u32_le(mut raw, 48_000u32)
+        push_u32_le(mut raw, 96_000u32)
+        push_u16_le(mut raw, 2u16)
+        push_u16_le(mut raw, 16u16)
+        push_ascii(mut raw, "data")
+        push_u32_le(mut raw, data_bytes)
+        for f in 0..total_frames {
+            let t = f.to_f64() / 48_000.0
+            let quiet = f < speech_start || (f >= pause_start && f < pause_end)
+            let amp = if quiet { 0.001 } else { 0.25 }
+            let s16 = std.f64.round(amp * std.f64.sin(two_pi * 440.0 * t) * 32_767.0).to_i16()
+            push_u16_le(mut raw, (s16.to_i32() & 0xFFFFi32).to_u16())
+        }
+        std.sys.Fs.write(wav_path, raw)?
+        let file_cuts = segment_speech_file_pauses(wav_path, audio.PauseThresholds.default())?
+        assert file_cuts.len() == 1u64
+        assert file_cuts[0] >= 3_500u64 && file_cuts[0] <= 4_400u64
+    }
+
+    // Low sample rates (< 8 kHz) are rejected cleanly to prevent extreme FIR upsampling blowup.
+    for low_sr in [0u32, 1u32, 1_000u32, 7_999u32] {
+        let tiny = StereoPcmBuffer { sample_rate: low_sr, samples: [0.0f32, 0.0f32, 0.0f32, 0.0f32] }
+        assert (try segment_speech_pauses(tiny.dup(), audio.PauseThresholds.default())).is_err()
+        assert (try detect_pcm_speech_endpoint(tiny, 200u32)).is_err()
+    }
+}
+
+test "live VAD endpoint detects speech onset, hysteresis hold, offset, and release tail" {
+    // 20 ms frames:
+    //   0..3 (0..60 ms): silence (0.1)
+    //   3..6 (60..120 ms): speech onset (0.8), hysteresis hold (0.40 >= 0.35), still speech (0.7)
+    //   6..11 (120..220 ms): silence (0.1) -> 100 ms trailing silence settles past grace_ms = 80 ms at frame 10 (200 ms)
+    let probs: Vec<f32> = [0.1f32, 0.1, 0.1, 0.8, 0.40, std.f32.NAN, 0.7, 0.1, 0.1, 0.1, 0.1, 0.1]
+    let res = detect_speech_endpoints(probs.view_of(), 20u32, 0.5f32, 0.35f32, 80u32)?
+    assert res.speech_start_ms == .Some(60u64)
+    assert res.speech_end_ms == .Some(140u64)
+    assert res.active_speech_ms == 80u64
+    assert res.settled_at_ms == .Some(220u64)
+
+    // Invalid parameters are rejected cleanly.
+    assert (try detect_speech_endpoints(probs.view_of(), 0u32, 0.5f32, -1.0f32, 80u32)).is_err()
+    assert (try detect_speech_endpoints(probs.view_of(), 20u32, 1.5f32, -1.0f32, 80u32)).is_err()
+    assert (try detect_speech_endpoints(probs.view_of(), 20u32, 0.5f32, 0.6f32, 80u32)).is_err()
+
+    // End-to-end 48 kHz PCM endpoint detection: 200 ms room tone, 400 ms speech, 500 ms room tone.
+    let total_frames = 48_000u64 * 11u64 / 10u64
+    let sp_start = 48_000u64 * 2u64 / 10u64
+    let sp_end = 48_000u64 * 6u64 / 10u64
+    let two_pi = 2.0 * std.f64.PI
+    let pcm_samples: Vec<f32> = Vec.with_capacity(total_frames * 2u64)
+    for f in 0..total_frames {
+        let t = f.to_f64() / 48_000.0
+        let amp = if f >= sp_start && f < sp_end { 0.3 } else { 0.001 }
+        let v = (amp * std.f64.sin(two_pi * 440.0 * t)).to_f32()
+        pcm_samples.push(v)
+        pcm_samples.push(v)
+    }
+    let pcm = StereoPcmBuffer { sample_rate: TARGET_AUDIO_SAMPLE_RATE, samples: move pcm_samples }
+    let pcm_ep = detect_pcm_speech_endpoint(pcm, 200u32)?
+    let .Some(st) = pcm_ep.speech_start_ms else { assert false; return }
+    let .Some(en) = pcm_ep.speech_end_ms else { assert false; return }
+    let .Some(settled) = pcm_ep.settled_at_ms else { assert false; return }
+    assert st >= 160u64 && st <= 260u64
+    assert en >= 560u64 && en <= 680u64
+    assert settled >= en + 180u64
+}
