@@ -94,18 +94,18 @@ pub fn doc_json_read_i64(mut r: JsonReader) -> i64 fails { DocError } {
     r.skip_ws()
     if r.at >= r.src.len() { fail malformed(.Eof, "EOF while parsing a number") }
     let b = r.src.byte(r.at)
-    if b != '-' && !(b >= '0' && b <= '9') { doc_json_reject_non_number(mut r, b, "i64")? }
-    let (start, end, is_float) = doc_json_scan_number(mut r)?
+    if b != '-' && !is_digit(b) { r.reject_wrong_type("i64")? }
+    let (start, end, is_float) = r.scan_number()?
     let token = "${r.src[start..end]}"
     if is_float {
-        doc_json_check_f64_finite(token)?
+        let _ = parse_finite_f64(token)?
         fail malformed(.Data, "invalid type: floating point, expected i64")
     }
     if token == "-0" { fail malformed(.Data, "invalid type: floating point `-0.0`, expected i64") }
     if b == '-' {
         let parsed = try { std.num.parse_i64(token)? } catch {
             _ => {
-                doc_json_check_f64_finite(token)?
+                let _ = parse_finite_f64(token)?
                 fail malformed(.Data, "invalid type: floating point, expected i64")
             },
         }
@@ -113,7 +113,7 @@ pub fn doc_json_read_i64(mut r: JsonReader) -> i64 fails { DocError } {
     }
     let parsed = try { std.num.parse_u64(token)? } catch {
         _ => {
-            doc_json_check_f64_finite(token)?
+            let _ = parse_finite_f64(token)?
             fail malformed(.Data, "invalid type: floating point, expected i64")
         },
     }
@@ -127,17 +127,17 @@ pub fn doc_json_read_u64(mut r: JsonReader) -> u64 fails { DocError } {
     r.skip_ws()
     if r.at >= r.src.len() { fail malformed(.Eof, "EOF while parsing a number") }
     let b = r.src.byte(r.at)
-    if b != '-' && !(b >= '0' && b <= '9') { doc_json_reject_non_number(mut r, b, "u64")? }
-    let (start, end, is_float) = doc_json_scan_number(mut r)?
+    if b != '-' && !is_digit(b) { r.reject_wrong_type("u64")? }
+    let (start, end, is_float) = r.scan_number()?
     let token = "${r.src[start..end]}"
     if is_float {
-        doc_json_check_f64_finite(token)?
+        let _ = parse_finite_f64(token)?
         fail malformed(.Data, "invalid type: floating point, expected u64")
     }
     if b == '-' {
         let _ = try { std.num.parse_i64(token)? } catch {
             _ => {
-                doc_json_check_f64_finite(token)?
+                let _ = parse_finite_f64(token)?
                 fail malformed(.Data, "invalid type: floating point, expected u64")
             },
         }
@@ -145,7 +145,7 @@ pub fn doc_json_read_u64(mut r: JsonReader) -> u64 fails { DocError } {
     }
     try { std.num.parse_u64(token)? } catch {
         _ => {
-            doc_json_check_f64_finite(token)?
+            let _ = parse_finite_f64(token)?
             fail malformed(.Data, "invalid type: floating point, expected u64")
         },
     }
@@ -155,73 +155,6 @@ pub fn doc_json_read_u32(mut r: JsonReader) -> u32 fails { DocError } {
     let v = doc_json_read_u64(mut r)?
     if v > 4_294_967_295u64 { fail malformed(.Data, "u32 out of range") }
     v.to_u32()
-}
-
-priv fn doc_json_scan_number(mut r: JsonReader) -> (u64, u64, bool) fails { DocError } {
-    r.skip_ws()
-    let n = r.src.len()
-    let start = r.at
-    if r.at >= n { fail malformed(.Eof, "EOF while parsing a number") }
-    if r.src.byte(r.at) == '-' {
-        r.at += 1
-        if r.at >= n { fail malformed(.Eof, "EOF while parsing a number") }
-    }
-    let first = r.src.byte(r.at)
-    if first == '0' {
-        r.at += 1
-    } else if first >= '1' && first <= '9' {
-        r.at += 1
-        while r.at < n && r.src.byte(r.at) >= '0' && r.src.byte(r.at) <= '9' { r.at += 1 }
-    } else {
-        fail malformed(.Syntax, "invalid number at byte ${r.at}")
-    }
-    let is_float = false
-    if r.at < n && r.src.byte(r.at) == '.' {
-        is_float = true
-        r.at += 1
-        if r.at >= n { fail malformed(.Eof, "EOF while parsing a number") }
-        let d = r.src.byte(r.at)
-        if !(d >= '0' && d <= '9') { fail malformed(.Syntax, "invalid decimal fraction at byte ${r.at}") }
-        while r.at < n && r.src.byte(r.at) >= '0' && r.src.byte(r.at) <= '9' { r.at += 1 }
-    }
-    if r.at < n && (r.src.byte(r.at) == 'e' || r.src.byte(r.at) == 'E') {
-        is_float = true
-        r.at += 1
-        if r.at >= n { fail malformed(.Eof, "EOF while parsing a number") }
-        let sign = r.src.byte(r.at)
-        if sign == '+' || sign == '-' {
-            r.at += 1
-            if r.at >= n { fail malformed(.Eof, "EOF while parsing a number") }
-        }
-        let d = r.src.byte(r.at)
-        if !(d >= '0' && d <= '9') { fail malformed(.Syntax, "invalid exponent at byte ${r.at}") }
-        while r.at < n && r.src.byte(r.at) >= '0' && r.src.byte(r.at) <= '9' { r.at += 1 }
-    }
-    (start, r.at, is_float)
-}
-
-priv fn doc_json_reject_non_number(mut r: JsonReader, b: u8, expected: str) fails { DocError } {
-    match b {
-        '{' | '[' => fail malformed(.Data, "invalid type, expected $expected"),
-        '"' => {
-            let _ = r.read_str()?
-            fail malformed(.Data, "invalid type, expected $expected")
-        },
-        't' | 'f' | 'n' => {
-            r.skip_any_value()?
-            fail malformed(.Data, "invalid type, expected $expected")
-        },
-        _ => fail malformed(.Syntax, "expected value at byte ${r.at}"),
-    }
-}
-
-priv fn doc_json_check_f64_finite(token: str) fails { DocError } {
-    let parsed = try { std.num.parse_f64(token)? } catch {
-        _ => fail malformed(.Syntax, "number out of range"),
-    }
-    if (parsed.to_bits() & std.f64.INF) == std.f64.INF {
-        fail malformed(.Syntax, "number out of range")
-    }
 }
 
 pub fn doc_json_read_u16(mut r: JsonReader) -> u16 fails { DocError } {
@@ -262,7 +195,6 @@ pub fn TranscriptWord.validate(w: TranscriptWord, expected_index: u32) fails { D
             reason: "word end tick must be strictly greater than start tick",
         }
     }
-    let _ = try { w.end.checked_sub(w.start)? } catch { te => fail .Time(te) }
     if w.confidence_bps is .Some(conf) && conf > 10_000 {
         fail .InvalidField {
             field: "transcript.words.confidence_bps",
@@ -298,12 +230,6 @@ pub fn TranscriptDocument.validate(d: TranscriptDocument) fails { DocError } {
     let prev_end: Option<zonda.time.Ticks> = .None
     let idx: u64 = 0
     for word in d.words.view_of() {
-        if idx > 4_294_967_295u64 {
-            fail .InvalidField {
-                field: "transcript.words",
-                reason: "transcript word index overflow",
-            }
-        }
         word.validate(idx.to_u32())?
         if prev_end is .Some(prev) {
             if word.start < prev {
@@ -346,7 +272,7 @@ pub fn TranscriptDocument.from_json_bytes_with_limits(
         std.text.from_utf8_slice(bytes)?
     } catch {
         std.Malformed { at } => {
-            let valid = transcript_utf8_valid_up_to(bytes, at)
+            let valid = utf8_valid_up_to(bytes, at)
             fail .InvalidUtf8 { valid_up_to: valid, detail: "invalid utf-8 sequence at byte $valid" }
         },
     }
@@ -363,13 +289,6 @@ pub fn TranscriptDocument.from_json_str(input: str) -> TranscriptDocument fails 
     TranscriptDocument.from_json_bytes(input)?
 }
 
-pub fn TranscriptDocument.from_json_str_with_limits(
-    input: str,
-    limits: ParseLimits,
-) -> TranscriptDocument fails { DocError } {
-    TranscriptDocument.from_json_bytes_with_limits(input, limits)?
-}
-
 pub fn TranscriptAsset.validate_structure(a: TranscriptAsset) fails { DocError } {
     validate_identifier(a.id, "transcript.id")?
     if a.source_media_id is .Some(media_id) {
@@ -377,7 +296,7 @@ pub fn TranscriptAsset.validate_structure(a: TranscriptAsset) fails { DocError }
     }
     validate_bcp47_language_tag(a.language)?
     let _ = validate_relative_transcript_asset_path(a.asset_path)?
-    if a.sha256.len() != 64 || !is_lower_hex_64(a.sha256) {
+    if !is_valid_library_sha256(a.sha256) {
         fail .InvalidField {
             field: "transcript.sha256",
             reason: "sha256 must be a 64-character lowercase hex digest",
@@ -422,49 +341,16 @@ pub fn TranscriptAsset.validate(a: TranscriptAsset, media: Map<str, SmartMedia>)
     }
 }
 
-priv fn is_lower_hex_64(s: str) -> bool {
-    for i in 0..64u64 {
-        let b = s.byte(i)
-        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
-    }
-    true
-}
-
 /// Validates a project-relative POSIX transcript asset path strictly inside `assets/transcripts/`
 /// ending in `.json` (rejecting traversal, backslashes, NUL bytes, hidden dotfiles, or escapes).
 pub fn validate_relative_transcript_asset_path(asset_rel_path: str) -> str fails { DocError } {
-    if asset_rel_path.is_empty()
-        || contains_nul(asset_rel_path)
-        || asset_rel_path.contains("\\")
-    {
-        fail .PathTraversal { path: asset_rel_path.clone() }
-    }
-    if asset_rel_path.starts_with("/") {
-        fail .PathTraversal { path: asset_rel_path.clone() }
-    }
-
-    let segments: Vec<str> = []
-    let n = asset_rel_path.len()
-    let i: u64 = 0
-    let first_raw = true
-    while i < n {
-        while i < n && asset_rel_path.byte(i) == '/' { i += 1 }
-        if i >= n { break }
-        let start = i
-        while i < n && asset_rel_path.byte(i) != '/' { i += 1 }
-        let seg = "${asset_rel_path[start..i]}"
-        if first_raw {
-            first_raw = false
-            if seg == "." { fail .PathTraversal { path: asset_rel_path.clone() } }
-        }
-        if seg == ".." { fail .PathTraversal { path: asset_rel_path.clone() } }
-        if seg == "." { continue }
+    validate_relative_asset_path(asset_rel_path)?
+    let segments = asset_path_segments(asset_rel_path)
+    for seg in segments.view_of() {
         if is_blank(seg) {
             fail .PathTraversal { path: asset_rel_path.clone() }
         }
-        segments.push(seg)
     }
-
     if segments.len() != 3
         || segments[0] != ASSETS_DIR_NAME
         || segments[1] != TRANSCRIPTS_DIR_NAME
@@ -473,7 +359,7 @@ pub fn validate_relative_transcript_asset_path(asset_rel_path: str) -> str fails
     }
     let file_name = segments[2]
     let validated_name = validate_asset_file_name(file_name)?
-    if validated_name.starts_with(".") || !ascii_lower(validated_name).ends_with(".json") {
+    if validated_name.starts_with(".") || !std.text.ascii_lower_str(validated_name).ends_with(".json") {
         fail .InvalidField {
             field: "transcript.asset_path",
             reason: "transcript asset file name must end with .json and not be hidden",
@@ -756,38 +642,6 @@ pub fn write_transcript_asset(a: TranscriptAsset, mut w: std.json.Writer) {
     w.end_object()
 }
 
-priv fn transcript_utf8_valid_up_to(bytes: [u8], bad_at: u64) -> u64 {
-    let i = if bad_at > 4 { bad_at - 4 } else { 0 }
-    while i < bad_at && i < bytes.len && (bytes[i] & 0xC0) == 0x80 { i += 1 }
-    while i < bytes.len {
-        let step = try std.bytes.utf8_step(bytes, i)
-        match step {
-            .Ok(width) => {
-                if width == 0 { return i }
-                i += width
-            },
-            .Err(_) => return i,
-        }
-    }
-    i
-}
-
-/// Lowercases ASCII `A..=Z` bytes and copies all other bytes (including UTF-8 >= 128) verbatim,
-/// matching Rust's `str::to_ascii_lowercase()`.
-priv fn ascii_lower(s: str) -> str {
-    let buf = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        let lowered = if b >= 65 && b <= 90 { b + 32 } else { b }
-        buf.push_byte(lowered)
-    }
-    try {
-        std.text.from_utf8_slice(buf.view_of())?
-    } catch {
-        std.Malformed { .. } => s.clone(),
-    }
-}
-
 /// Opens a transcript file without following a final symlink and without blocking on a FIFO,
 /// checks the opened descriptor is a regular file within `limits.max_bytes`, and reads at most
 /// `max_bytes + 1` bytes.
@@ -854,7 +708,7 @@ pub fn save_transcript_asset(
     let raw_name = match file_name {
         .Some(explicit) => {
             let valid = validate_asset_file_name(explicit)?
-            if ascii_lower(valid).ends_with(".json") {
+            if std.text.ascii_lower_str(valid).ends_with(".json") {
                 valid
             } else {
                 "$valid.json"
@@ -900,9 +754,6 @@ pub fn save_transcript_asset(
             if !path_is_dir(existing) {
                 fail .NotADirectory { path: existing.clone() }
             }
-            if !path_starts_with(existing, canonical_assets) {
-                fail .PathTraversal { path: existing.clone() }
-            }
             existing
         },
         .None => {
@@ -939,12 +790,6 @@ pub fn save_transcript_asset(
     }
 
     let word_count = transcript.words.len()
-    if word_count > 4_294_967_295u64 {
-        fail .InvalidField {
-            field: "transcript.words",
-            reason: "transcript word count overflow",
-        }
-    }
     let asset = TranscriptAsset {
         id: transcript.id.clone(),
         source_media_id: transcript.source_media_id.clone(),

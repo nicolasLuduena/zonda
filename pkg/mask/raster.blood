@@ -6,11 +6,9 @@ namespace zonda.mask
 pub const INPAINT_MASKS_CACHE_SUBDIR: str = "inpaint_masks"
 
 /// Canonical placeholder / provenance parameter keys for `inpaint_edit` jobs.
-pub const PARAM_MASK_PATH: str = "mask_path"
 pub const PARAM_PROMPT: str = "prompt"
 pub const PARAM_MODE: str = "mode"
 pub const PARAM_SEED: str = "seed"
-pub const PROV_SOURCE_ASSET_ID: str = "source_asset_id"
 pub const PROV_APPLY_MODE: str = "apply_mode"
 pub const PROV_MASK_KIND: str = "mask_kind"
 
@@ -483,13 +481,12 @@ priv fn pair_le(a: (u64, u64), b: (u64, u64)) -> bool {
     a.0 < b.0 || (a.0 == b.0 && a.1 <= b.1)
 }
 
-/// Pure pixel-buffer rasterizer for `NormalizedRects` and `BrushStrokes` masks (no disk I/O).
-pub fn rasterize_mask_pixels_cancellable(
+priv fn validate_mask_raster_inputs(
     mask: InpaintMask,
     width: u32,
     height: u32,
     is_cancelled: () -> bool,
-) -> Vec<u8> fails { MaskError } {
+) -> u64 fails { MaskError } {
     if is_cancelled() {
         fail .MediaJobCancelled
     }
@@ -514,6 +511,17 @@ pub fn rasterize_mask_pixels_cancellable(
             reason: "inpaint mask exceeds maximum memory allocation bound",
         }
     }
+    pixel_count
+}
+
+/// Pure pixel-buffer rasterizer for `NormalizedRects` and `BrushStrokes` masks (no disk I/O).
+pub fn rasterize_mask_pixels_cancellable(
+    mask: InpaintMask,
+    width: u32,
+    height: u32,
+    is_cancelled: () -> bool,
+) -> Vec<u8> fails { MaskError } {
+    let pixel_count = validate_mask_raster_inputs(mask, width, height, is_cancelled)?
 
     match mask {
         .NormalizedRects { rects } => {
@@ -622,23 +630,11 @@ pub fn rasterize_mask_pixels_cancellable(
     }
 }
 
-priv fn never_cancelled() -> bool { false }
-
 /// Deterministically rasterizes `InpaintMask.NormalizedRects` or `InpaintMask.BrushStrokes`
 /// into an 8-bit grayscale PNG (`255` = edit region, `0` = preserve) matching `(width, height)`,
 /// or strictly validates and returns the PNG bytes of `InpaintMask.CacheMaskPath` inside
-/// `<project_dir>/.zonda/cache/`.
-pub fn rasterize_inpaint_mask_png(
-    mask: InpaintMask,
-    width: u32,
-    height: u32,
-    project_dir: str,
-) -> Vec<u8> needs { std.sys.Fs } fails { MaskError } {
-    rasterize_inpaint_mask_png_cancellable(mask, width, height, project_dir, never_cancelled)?
-}
-
-/// Cancellable variant of `rasterize_inpaint_mask_png` that aborts promptly with
-/// `MaskError.MediaJobCancelled` when `is_cancelled()` returns `true`.
+/// `<project_dir>/.zonda/cache/`, aborting promptly with `MaskError.MediaJobCancelled` when
+/// `is_cancelled()` returns `true`.
 pub fn rasterize_inpaint_mask_png_cancellable(
     mask: InpaintMask,
     width: u32,
@@ -646,36 +642,14 @@ pub fn rasterize_inpaint_mask_png_cancellable(
     project_dir: str,
     is_cancelled: () -> bool,
 ) -> Vec<u8> needs { std.sys.Fs } fails { MaskError } {
-    if is_cancelled() {
-        fail .MediaJobCancelled
-    }
-    if width == 0
-        || height == 0
-        || width > zonda.doc.MAX_CANVAS_DIMENSION
-        || height > zonda.doc.MAX_CANVAS_DIMENSION
-    {
-        fail .InvalidMediaToolRequest {
-            reason: "inpaint mask dimensions must be within 1..=MAX_CANVAS_DIMENSION",
-        }
-    }
-    try { mask.validate()? } catch { pe => fail .Proto(pe) }
-
-    let pixel_count = try { width.to_u64().checked_mul(height.to_u64())? } catch {
-        std.Overflow { .. } => fail .InvalidMediaToolRequest {
-            reason: "inpaint mask pixel count overflowed",
-        },
-    }
-    if pixel_count > MAX_IMAGE_DECODE_ALLOC_BYTES {
-        fail .InvalidMediaToolRequest {
-            reason: "inpaint mask exceeds maximum memory allocation bound",
-        }
-    }
-
     match mask {
         .NormalizedRects { .. } | .BrushStrokes { .. } => {
             let pixels = rasterize_mask_pixels_cancellable(mask, width, height, is_cancelled)?
             encode_grayscale_png_deterministic(width, height, pixels.view_of())?
         },
-        .CacheMaskPath { path } => read_checked_cache_mask(project_dir, path, width, height)?,
+        .CacheMaskPath { path } => {
+            let _ = validate_mask_raster_inputs(mask, width, height, is_cancelled)?
+            read_checked_cache_mask(project_dir, path, width, height)?
+        },
     }
 }

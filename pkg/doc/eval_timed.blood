@@ -78,37 +78,6 @@ pub fn eval_deliverable_at_with_policy(
     }
 }
 
-/// Purely evaluates page 0 of a static `Composition` at `t = 0` under `policy`.
-pub fn eval_static_composition_with_policy(
-    project: Project,
-    composition_id: str,
-    policy: EffectPolicy,
-) -> EvaluatedSceneWithSkipped fails { DocError } {
-    let res = eval_static_composition_pages_with_policy(project, composition_id, policy)?
-    if res.scenes.is_empty() {
-        fail .InvalidField {
-            field: "composition.pages",
-            reason: "static composition is missing page 0",
-        }
-    }
-    // Re-evaluate only page 0's skipped effects cleanly so multi-page skipped items aren't mixed.
-    let skipped: Vec<SkippedEffect> = []
-    let .Some(composition) = project.compositions.get_view(composition_id) else {
-        fail .MissingReference { kind: "composition", id: composition_id.clone() }
-    }
-    let scene = match composition.body {
-        .Static { pages } => eval_page_inner(project, composition.id, pages[0], .None, policy, mut skipped)?,
-        .Timed { .. } => fail .InvalidField {
-            field: "composition.body",
-            reason: "timed compositions must be evaluated with eval(doc, id, t)",
-        },
-    }
-    EvaluatedSceneWithSkipped {
-        scene: move scene,
-        skipped_effects: move skipped,
-    }
-}
-
 /// Purely evaluates all ordered `Page`s of a static `Composition` at `t = 0` under `policy`.
 pub fn eval_static_composition_pages_with_policy(
     project: Project,
@@ -667,27 +636,7 @@ priv fn eval_styled_caption_track(
         let active_clip = ordered[pos]
         if track_binding.style_for_clip(active_clip.id) is .None {
             // Track has only clip-level overrides for other clips; preserve unstyled Text fallback.
-            let .Some(transcript) = project.transcripts.get_view(active_clip.media_id) else {
-                fail .MissingReference { kind: "transcript", id: active_clip.media_id.clone() }
-            }
-            let font_size = clamp_f32(canvas_height.to_f32() * 0.045f32, MIN_FONT_SIZE, MAX_FONT_SIZE)
-            let max_width = clamp_f32(canvas_width.to_f32() * 0.90f32, 1.0f32, canvas_width.to_f32())
-            return .Some(.Text(EvaluatedTextLayer {
-                layer_id: active_clip.id.clone(),
-                text: active_clip.name.clone(),
-                language: transcript.language.clone(),
-                style: TextStyle {
-                    font_family: "Liberation Sans",
-                    font_size,
-                    font_weight: 700,
-                    color: ColorRgba.from_u8(255, 255, 255, 255),
-                    alignment: .Center,
-                    max_width: .Some(max_width),
-                },
-                transform: active_clip.transform,
-                opacity: active_clip.opacity,
-                caption_track: .Some(track_id.clone()),
-            }))
+            return .Some(.Text(build_unstyled_caption_text_layer(project, track_id, active_clip, canvas_width, canvas_height)?))
         }
 
         let groups = partition_caption_phrase_groups(ordered, track_binding)?
@@ -715,7 +664,6 @@ priv fn eval_styled_caption_track(
     // inter-word gaps (<= max_gap_ticks) inside an already-partitioned styled phrase.
     let groups = partition_caption_phrase_groups(ordered, track_binding)?
     for group in groups {
-        if group.start >= group.end { continue }
         let first = ordered[group.start]
         let last = ordered[group.end - 1]
         let last_end = last.timeline_range()?.end
@@ -797,12 +745,6 @@ priv fn build_evaluated_caption_layer(
     canvas_width: u32,
     canvas_height: u32,
 ) -> EvaluatedCaptionLayer fails { DocError } {
-    if group_start >= group_end {
-        fail .InvalidField {
-            field: "track.clips",
-            reason: "caption phrase group cannot be empty",
-        }
-    }
     let phrase_len = group_end - group_start
     let anchor_idx = match active_word_index {
         .Some(i) if i < phrase_len => group_start + i,
@@ -929,6 +871,36 @@ priv fn build_evaluated_caption_layer(
     }
 }
 
+priv fn build_unstyled_caption_text_layer(
+    project: Project,
+    track_id: str,
+    clip: Clip,
+    canvas_width: u32,
+    canvas_height: u32,
+) -> EvaluatedTextLayer fails { DocError } {
+    let .Some(transcript) = project.transcripts.get_view(clip.media_id) else {
+        fail .MissingReference { kind: "transcript", id: clip.media_id.clone() }
+    }
+    let font_size = clamp_f32(canvas_height.to_f32() * 0.045f32, MIN_FONT_SIZE, MAX_FONT_SIZE)
+    let max_width = clamp_f32(canvas_width.to_f32() * 0.90f32, 1.0f32, canvas_width.to_f32())
+    EvaluatedTextLayer {
+        layer_id: clip.id.clone(),
+        text: clip.name.clone(),
+        language: transcript.language.clone(),
+        style: TextStyle {
+            font_family: "Liberation Sans",
+            font_size,
+            font_weight: 700,
+            color: ColorRgba.from_u8(255, 255, 255, 255),
+            alignment: .Center,
+            max_width: .Some(max_width),
+        },
+        transform: clip.transform,
+        opacity: clip.opacity,
+        caption_track: .Some(track_id.clone()),
+    }
+}
+
 priv fn eval_timed_clip_visual_source(
     project: Project,
     track_id: str,
@@ -938,17 +910,7 @@ priv fn eval_timed_clip_visual_source(
     canvas_width: u32,
     canvas_height: u32,
 ) -> EvaluatedVisualSource fails { DocError } {
-    let offset = try { t.checked_sub(clip.timeline_in)? } catch { te => fail .Time(te) }
-    let scaled_offset = try {
-        offset.checked_mul_rational(clip.playback_rate)?
-    } catch {
-        te => fail .Time(te),
-    }
-    let source_time = try {
-        clip.source_in.checked_add(scaled_offset)?
-    } catch {
-        te => fail .Time(te),
-    }
+    let source_time = clip.source_time(t)?
 
     match kind {
         .Video | .Overlay => {
@@ -980,29 +942,7 @@ priv fn eval_timed_clip_visual_source(
                 opacity: clip.opacity,
             })
         },
-        .Caption => {
-            let .Some(transcript) = project.transcripts.get_view(clip.media_id) else {
-                fail .MissingReference { kind: "transcript", id: clip.media_id.clone() }
-            }
-            let font_size = clamp_f32(canvas_height.to_f32() * 0.045f32, MIN_FONT_SIZE, MAX_FONT_SIZE)
-            let max_width = clamp_f32(canvas_width.to_f32() * 0.90f32, 1.0f32, canvas_width.to_f32())
-            .Text(EvaluatedTextLayer {
-                layer_id: clip.id.clone(),
-                text: clip.name.clone(),
-                language: transcript.language.clone(),
-                style: TextStyle {
-                    font_family: "Liberation Sans",
-                    font_size,
-                    font_weight: 700,
-                    color: ColorRgba.from_u8(255, 255, 255, 255),
-                    alignment: .Center,
-                    max_width: .Some(max_width),
-                },
-                transform: clip.transform,
-                opacity: clip.opacity,
-                caption_track: .Some(track_id.clone()),
-            })
-        },
+        .Caption => .Text(build_unstyled_caption_text_layer(project, track_id, clip, canvas_width, canvas_height)?),
     }
 }
 
@@ -1027,7 +967,7 @@ priv fn is_transition_visual_kind(kind: TrackKind) -> bool {
     }
 }
 
-priv fn resolve_color_variable_str(
+fn resolve_color_variable_str(
     project: Project,
     var_id: str,
 ) -> ColorRgba fails { DocError } {

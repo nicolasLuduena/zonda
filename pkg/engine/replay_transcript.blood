@@ -2,8 +2,6 @@
 // from `apply_diff_op` in `bus.rs` and `replay_transcript_cut_applied` in `transcript_cut.rs`.
 namespace zonda.engine
 
-priv fn transcript_history_err(reason: str) -> EngineError { EngineError.CorruptHistory { reason: reason.clone() } }
-
 pub fn replay_transcript_op(
     mut project: zonda.doc.Project,
     mut transcript_docs: Map<str, zonda.doc.TranscriptDocument>,
@@ -12,14 +10,14 @@ pub fn replay_transcript_op(
     match op {
         .TranscriptRegistered { transcript } => {
             if project.transcripts.contains(transcript.id) {
-                fail transcript_history_err("cannot replay TranscriptRegistered: transcript id already exists")
+                fail .CorruptHistory { reason: "cannot replay TranscriptRegistered: transcript id already exists" }
             }
             try { transcript.validate(project.media)? } catch { e => fail .Doc(e) }
             project.transcripts.insert(transcript.id.clone(), transcript.clone())
         },
         .TranscriptRemoved { transcript_id } => {
             if project.transcripts.remove(transcript_id) is .None {
-                fail transcript_history_err("cannot replay TranscriptRemoved: transcript not found")
+                fail .CorruptHistory { reason: "cannot replay TranscriptRemoved: transcript not found" }
             }
             let _ = transcript_docs.remove(transcript_id)
         },
@@ -43,12 +41,12 @@ pub fn replay_transcript_op(
             // Everything is worked out first, then stored, so a failure changes nothing.
             if project.transcripts.get_view(transcript_id) is .Some(current_asset) {
                 if current_asset != old_transcript_asset {
-                    fail transcript_history_err(
-                        "transcript asset diverged from undo history during TranscriptCutApplied replay",
-                    )
+                    fail .CorruptHistory {
+                        reason: "transcript asset diverged from undo history during TranscriptCutApplied replay",
+                    }
                 }
             } else {
-                fail transcript_history_err("cannot replay TranscriptCutApplied: transcript asset not found")
+                fail .CorruptHistory { reason: "cannot replay TranscriptCutApplied: transcript asset not found" }
             }
             let doc = rebuild_transcript_doc(
                 transcript_docs,
@@ -62,12 +60,12 @@ pub fn replay_transcript_op(
             let timeline = try {
                 find_timeline(project, composition_id)?
             } catch {
-                _ => fail transcript_history_err("cannot replay TranscriptCutApplied: timed composition not found"),
+                _ => fail .CorruptHistory { reason: "cannot replay TranscriptCutApplied: timed composition not found" },
             }
             if timeline.duration != old_timeline_duration {
-                fail transcript_history_err(
-                    "timeline duration diverged from undo history during TranscriptCutApplied replay",
-                )
+                fail .CorruptHistory {
+                    reason: "timeline duration diverged from undo history during TranscriptCutApplied replay",
+                }
             }
             let new_timeline = timeline.clone()
             new_timeline.duration = new_timeline_duration
@@ -75,7 +73,7 @@ pub fn replay_transcript_op(
                 let at = for i in 0..timeline.tracks.len() {
                     if timeline.tracks[i].id == delta.track_id { break i }
                 } else {
-                    fail transcript_history_err("cannot replay TranscriptCutApplied: track not found")
+                    fail .CorruptHistory { reason: "cannot replay TranscriptCutApplied: track not found" }
                 }
                 new_timeline.tracks[at].clips = try {
                     zonda.proto.apply_track_clips_delta(
@@ -88,29 +86,29 @@ pub fn replay_transcript_op(
                         reverted,
                     )?
                 } catch {
-                    _ => fail transcript_history_err(
-                        "track clips diverged from undo history during TranscriptCutApplied replay",
-                    ),
+                    _ => fail .CorruptHistory {
+                        reason: "track clips diverged from undo history during TranscriptCutApplied replay",
+                    },
                 }
             }
 
             let audio_tracks = project.audio_tracks_for(composition_id)
             if !audio_track_deltas.is_empty() && !project.audio_tracks.contains(composition_id) {
-                fail transcript_history_err("cannot replay TranscriptCutApplied: composition audio tracks not found")
+                fail .CorruptHistory { reason: "cannot replay TranscriptCutApplied: composition audio tracks not found" }
             }
             let new_audio_tracks = audio_tracks.clone()
             for delta in audio_track_deltas.view_of() {
                 let at = for i in 0..audio_tracks.len() {
                     if audio_tracks[i].id == delta.track_id { break i }
                 } else {
-                    fail transcript_history_err("cannot replay TranscriptCutApplied: audio track not found")
+                    fail .CorruptHistory { reason: "cannot replay TranscriptCutApplied: audio track not found" }
                 }
                 new_audio_tracks[at].clips = try {
                     zonda.proto.apply_audio_track_clips_delta(audio_tracks[at].clips, removed_ranges, delta, reverted)?
                 } catch {
-                    _ => fail transcript_history_err(
-                        "audio track clips diverged from undo history during TranscriptCutApplied replay",
-                    ),
+                    _ => fail .CorruptHistory {
+                        reason: "audio track clips diverged from undo history during TranscriptCutApplied replay",
+                    },
                 }
             }
 
@@ -130,7 +128,7 @@ pub fn replay_transcript_op(
                 try {
                     replay_timed_text_transitions(project, composition_id, timed_text_transitions, new_timeline_duration, reverted)?
                 } catch {
-                    EngineError.Proto(_) => fail transcript_history_err("timed texts diverged from undo history during TranscriptCutApplied replay"),
+                    EngineError.Proto(_) => fail .CorruptHistory { reason: "timed texts diverged from undo history during TranscriptCutApplied replay" },
                     e => fail e,
                 }
             }
@@ -158,7 +156,7 @@ pub fn replay_transcript_docs_updated(
         let next = try {
             delta.apply(transcript_docs.lookup(id))?
         } catch {
-            _ => fail transcript_history_err("transcript document state diverged from undo history"),
+            _ => fail .CorruptHistory { reason: "transcript document state diverged from undo history" },
         }
         if next is .Some(doc) {
             try { doc.validate()? } catch { e => fail .Doc(e) }
@@ -180,25 +178,25 @@ priv fn rebuild_transcript_doc(
     reverted: bool,
 ) -> zonda.doc.TranscriptDocument fails { EngineError } {
     let .Some(current) = transcript_docs.lookup(transcript_id) else {
-        fail transcript_history_err("cannot replay TranscriptCutApplied: transcript document not loaded")
+        fail .CorruptHistory { reason: "cannot replay TranscriptCutApplied: transcript document not loaded" }
     }
     let rebuilt = try {
         zonda.proto.apply_transcript_words_delta(current, transcript_removed_ranges, removed_words, reverted)?
     } catch {
-        _ => fail transcript_history_err(
-            "transcript document diverged from undo history during TranscriptCutApplied replay",
-        ),
+        _ => fail .CorruptHistory {
+            reason: "transcript document diverged from undo history during TranscriptCutApplied replay",
+        },
     }
     let rendered = try {
         rebuilt.to_json_pretty()?
     } catch {
-        _ => fail transcript_history_err("rebuilt transcript document failed serialization during replay"),
+        _ => fail .CorruptHistory { reason: "rebuilt transcript document failed serialization during replay" },
     }
     if rebuilt.words.len() != expected.word_count.to_u64() || rebuilt.duration() != expected.duration
         || zonda.doc.sha256_bytes(rendered) != expected.sha256 {
-        fail transcript_history_err(
-            "rebuilt transcript document checksum diverged from TranscriptAsset during replay",
-        )
+        fail .CorruptHistory {
+            reason: "rebuilt transcript document checksum diverged from TranscriptAsset during replay",
+        }
     }
     rebuilt
 }
@@ -213,9 +211,9 @@ priv fn replay_cut_timed_shapes(
     let shapes = try {
         zonda.proto.apply_timed_shape_transitions(project.timed_shapes_for(composition_id), transitions, reverted)?
     } catch {
-        _ => fail transcript_history_err(
-            "timed shapes diverged from undo history during TranscriptCutApplied replay",
-        ),
+        _ => fail .CorruptHistory {
+            reason: "timed shapes diverged from undo history during TranscriptCutApplied replay",
+        },
     }
     for shape in shapes.view_of() {
         let _ = try { shape.validate(new_timeline_duration, project.variables)? } catch { e => fail .Doc(e) }

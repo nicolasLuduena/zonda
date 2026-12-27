@@ -6,14 +6,6 @@ namespace zonda.mask
 const MAX_IMAGE_DECODE_CHUNKS: u64 = zonda.doc.MAX_COPY_IMPORT_BYTES / 2 + 1
 const MAX_IMAGE_DECODE_PIXELS: u64 = MAX_IMAGE_DECODE_ALLOC_BYTES / 4
 
-priv fn bytes_start_with(bytes: [u8], prefix: [u8]) -> bool {
-    if bytes.len() < prefix.len() { return false }
-    for i in 0..prefix.len() {
-        if bytes[i] != prefix[i] { return false }
-    }
-    true
-}
-
 priv fn bytes_match_at(bytes: [u8], at: u64, prefix: [u8]) -> bool {
     if at > bytes.len() || bytes.len() - at < prefix.len() { return false }
     for i in 0..prefix.len() {
@@ -32,34 +24,6 @@ priv fn read_be32(bytes: [u8], at: u64) -> Option<u32> {
     )
 }
 
-priv fn join_path(dir: str, child: str) -> str {
-    let is_win = std.os.target() is .Windows
-    if dir.ends_with("/") || (is_win && dir.ends_with("\\")) {
-        "$dir$child"
-    } else if is_win {
-        "$dir\\$child"
-    } else {
-        "$dir/$child"
-    }
-}
-
-priv fn path_starts_with(path: str, root: str) -> bool {
-    if root == "" { return false }
-    let is_win = std.os.target() is .Windows
-    let p = if is_win { path.replace("\\", "/") } else { path.clone() }
-    let r = if is_win { root.replace("\\", "/") } else { root.clone() }
-    let normalized = std.path.trim_dir_in(.Posix, r)
-    if normalized == "/" {
-        p.starts_with("/")
-    } else if p == normalized {
-        true
-    } else if normalized.ends_with("/") {
-        p.starts_with(normalized)
-    } else {
-        p.starts_with("$normalized/")
-    }
-}
-
 priv fn canonicalize_mask_path(path: str) -> str needs { std.sys.Fs } fails { MaskError } {
     let resolved = try { std.sys.Fs.resolve(path)? } catch { err => fail mask_io_error(path, err) }
     let _ = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? } catch {
@@ -73,7 +37,7 @@ priv fn canonicalize_mask_path(path: str) -> str needs { std.sys.Fs } fails { Ma
 /// Rust's `ImageReader::into_dimensions()`. Returns `(width, height, native_bytes_per_pixel)`.
 priv fn parse_png_info_header(bytes: [u8]) -> Option<(u32, u32, u64)> {
     if bytes.len() < 33 { return .None }
-    if !bytes_start_with(bytes, MASK_PNG_SIG) { return .None }
+    if !bytes_match_at(bytes, 0, MASK_PNG_SIG) { return .None }
     let .Some(ihdr_len) = read_be32(bytes, 8) else { return .None }
     if ihdr_len != 13u32 || !bytes_match_at(bytes, 12, b"IHDR") { return .None }
     let .Some(ihdr_crc) = read_be32(bytes, 29) else { return .None }
@@ -201,7 +165,7 @@ pub fn validate_png_mask_bytes(
     expected_width: u32,
     expected_height: u32,
 ) fails { MaskError } {
-    if !bytes_start_with(bytes, MASK_PNG_SIG) {
+    if !bytes_match_at(bytes, 0, MASK_PNG_SIG) {
         fail .InvalidMediaToolRequest {
             reason: "cache_mask_path does not contain a valid PNG signature",
         }
@@ -347,7 +311,7 @@ pub fn resolve_checked_cache_mask_file(
         }
     }
 
-    let internals_dir = join_path(canonical_project, zonda.doc.INTERNALS_DIR_NAME)
+    let internals_dir = zonda.doc.join_path(canonical_project, zonda.doc.INTERNALS_DIR_NAME)
     let internals_meta = try { std.sys.Fs.stat(internals_dir)? } catch {
         err => fail mask_io_error(internals_dir, err)
     }
@@ -355,7 +319,7 @@ pub fn resolve_checked_cache_mask_file(
         fail .Doc(.PathTraversal { path: internals_dir.clone() })
     }
 
-    let cache_dir = join_path(internals_dir, CACHE_DIR_NAME)
+    let cache_dir = zonda.doc.join_path(internals_dir, CACHE_DIR_NAME)
     let cache_meta = try { std.sys.Fs.stat(cache_dir)? } catch {
         err => fail mask_io_error(cache_dir, err)
     }
@@ -369,7 +333,7 @@ pub fn resolve_checked_cache_mask_file(
     let seg_count = segments.len()
     for idx in 0..seg_count {
         let seg = segments[idx]
-        current = join_path(current, seg)
+        current = zonda.doc.join_path(current, seg)
         let meta = try { std.sys.Fs.stat(current)? } catch {
             err => fail mask_io_error(current, err)
         }
@@ -387,7 +351,7 @@ pub fn resolve_checked_cache_mask_file(
     }
 
     let canonical_file = canonicalize_mask_path(current)?
-    if !path_starts_with(canonical_file, canonical_cache) {
+    if !zonda.doc.path_starts_with(canonical_file, canonical_cache) {
         fail .Doc(.PathTraversal { path: canonical_file.clone() })
     }
     canonical_file
@@ -420,7 +384,7 @@ priv fn existing_checked_subdir(
     if !(st.kind is .Dir) {
         fail .Doc(.NotADirectory { path: path.clone() })
     }
-    if !path_starts_with(path, canonical_parent) {
+    if !zonda.doc.path_starts_with(path, canonical_parent) {
         fail .Doc(.PathTraversal { path: path.clone() })
     }
     .Some(path)
@@ -434,7 +398,7 @@ pub fn ensure_checked_subdir(
     match existing_checked_subdir(canonical_parent, child_name)? {
         .Some(path) => path,
         .None => {
-            let dir = join_path(canonical_parent, child_name)
+            let dir = zonda.doc.join_path(canonical_parent, child_name)
             let made = try std.sys.Fs.create_dir_mode(dir, 493u32)
             if made is .Err(err) {
                 // Another job may have made it since. Then it is checked like one that was there.
@@ -444,31 +408,12 @@ pub fn ensure_checked_subdir(
                 fail mask_io_error(dir, err)
             }
             let canonical = canonicalize_mask_path(dir)?
-            if !path_starts_with(canonical, canonical_parent) {
+            if !zonda.doc.path_starts_with(canonical, canonical_parent) {
                 fail .Doc(.PathTraversal { path: canonical.clone() })
             }
             canonical
         },
     }
-}
-
-priv fn sanitize_ext(ext: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(16)
-    let count: u64 = 0
-    for i in 0..ext.len() {
-        if count >= 16 { break }
-        let b = ext.byte(i)
-        if is_ascii_alnum(b) {
-            if b >= 'A' && b <= 'Z' {
-                out.push_byte(b + 32u8)
-            } else {
-                out.push_byte(b)
-            }
-            count += 1
-        }
-    }
-    if count == 0 { return "bin" }
-    try { out.to_str()? } catch { std.Malformed { .. } => "bin" }
 }
 
 priv fn format_hex8(v: u32) -> str {
@@ -483,21 +428,15 @@ priv fn format_hex8(v: u32) -> str {
     try { out.to_str()? } catch { std.Malformed { .. } => "00000000" }
 }
 
-/// Naming specification for a temporary file created under `<project>/.zonda/cache/<subdir>/`.
-@derive(Eq, Show)
-pub struct CacheTempSpec {
-    pub subdir: str
-    pub prefix: str
-    pub ext: str
-}
-
 /// Allocates a validated unique temporary file path under `<canonical_project_dir>/.zonda/cache/<subdir>/`,
 /// verifying that the project directory and `zonda.json` exist and are not symlinks before creating
 /// any cache subdirectories.
 pub fn allocate_checked_cache_temp_path(
     canonical_project_dir: str,
-    spec: CacheTempSpec,
+    subdir: str,
+    name_ext: (str, str),
 ) -> str needs { std.sys.Fs } fails { MaskError } {
+    let (prefix, ext) = name_ext
     let dir_meta = try { std.sys.Fs.stat(canonical_project_dir)? } catch {
         err => fail mask_io_error(canonical_project_dir, err)
     }
@@ -507,7 +446,7 @@ pub fn allocate_checked_cache_temp_path(
     if !(dir_meta.kind is .Dir) {
         fail .Doc(.NotADirectory { path: canonical_project_dir.clone() })
     }
-    let manifest_path = join_path(canonical_project_dir, zonda.doc.PROJECT_FILE_NAME)
+    let manifest_path = zonda.doc.join_path(canonical_project_dir, zonda.doc.PROJECT_FILE_NAME)
     let manifest_meta = try { std.sys.Fs.stat(manifest_path)? } catch {
         err => fail mask_io_error(manifest_path, err)
     }
@@ -520,13 +459,12 @@ pub fn allocate_checked_cache_temp_path(
 
     let internals = ensure_checked_subdir(canonical_project_dir, zonda.doc.INTERNALS_DIR_NAME)?
     let cache_dir = ensure_checked_subdir(internals, CACHE_DIR_NAME)?
-    let target_dir = ensure_checked_subdir(cache_dir, spec.subdir)?
+    let target_dir = ensure_checked_subdir(cache_dir, subdir)?
 
-    let safe_ext = sanitize_ext(spec.ext)
-    let (pid, seed) = std.sys.Fs.temp_seed(spec.prefix)
+    let (pid, seed) = std.sys.Fs.temp_seed(prefix)
     let rng = std.rand.seeded(seed)
     let suffix = format_hex8(rng.next().to_u32())
-    let path = join_path(target_dir, "${spec.prefix}-$pid-$seed-$suffix.$safe_ext")
+    let path = zonda.doc.join_path(target_dir, "$prefix-$pid-$seed-$suffix.$ext")
     try { zonda.doc.validate_no_traversal_str(path)? } catch { de => fail .Doc(de) }
     path
 }
@@ -621,11 +559,8 @@ pub fn materialize_inpaint_mask_temp_file(
 
     let mask_path = allocate_checked_cache_temp_path(
         canonical_project_dir,
-        CacheTempSpec {
-            subdir: INPAINT_MASKS_CACHE_SUBDIR,
-            prefix: "mask",
-            ext: "png",
-        },
+        INPAINT_MASKS_CACHE_SUBDIR,
+        ("mask", "png"),
     )?
     write_new_file_exclusive_nofollow(mask_path, png_bytes.view_of())?
     TempInpaintMaskFile { path: move mask_path }
@@ -682,7 +617,7 @@ pub fn probe_image_dimensions_bounded(path: str) -> (u32, u32) needs { std.sys.F
             }
         }
         // Fast header-only check for PNG IHDR (first 33 bytes) so huge PNGs don't read IDAT.
-        if bytes_start_with(view_bytes, MASK_PNG_SIG) {
+        if bytes_match_at(view_bytes, 0, MASK_PNG_SIG) {
             if view_bytes.len() >= 33
                 && read_be32(view_bytes, 8) is .Some(13u32)
                 && bytes_match_at(view_bytes, 12, b"IHDR")
@@ -752,12 +687,12 @@ pub fn probe_image_dimensions_bounded(path: str) -> (u32, u32) needs { std.sys.F
 }
 
 priv fn has_known_image_signature(bytes: [u8]) -> bool {
-    if bytes_start_with(bytes, MASK_PNG_SIG) { return true }
+    if bytes_match_at(bytes, 0, MASK_PNG_SIG) { return true }
     if bytes.len() >= 2 && bytes[0] == 0xFFu8 && bytes[1] == 0xD8u8 { return true }
     if bytes.len() >= 12 && bytes_match_at(bytes, 0, b"RIFF") && bytes_match_at(bytes, 8, b"WEBP") { return true }
-    if bytes.len() >= 6 && (bytes_start_with(bytes, b"GIF87a") || bytes_start_with(bytes, b"GIF89a")) { return true }
+    if bytes.len() >= 6 && (bytes_match_at(bytes, 0, b"GIF87a") || bytes_match_at(bytes, 0, b"GIF89a")) { return true }
     if bytes.len() >= 2 && bytes[0] == 0x42u8 && bytes[1] == 0x4Du8 { return true }
-    if bytes.len() >= 4 && bytes_start_with(bytes, b"qoif") { return true }
+    if bytes.len() >= 4 && bytes_match_at(bytes, 0, b"qoif") { return true }
     false
 }
 
@@ -771,7 +706,7 @@ pub fn validate_inpaint_output_image(path: str) -> (u32, u32) needs { std.sys.Fs
         }
     }
     let view_bytes = bytes.view_of()
-    let is_png = bytes_start_with(view_bytes, MASK_PNG_SIG)
+    let is_png = bytes_match_at(view_bytes, 0, MASK_PNG_SIG)
     let is_jpeg = view_bytes.len() >= 2 && view_bytes[0] == 0xFFu8 && view_bytes[1] == 0xD8u8
     let is_webp = view_bytes.len() >= 12
         && bytes_match_at(view_bytes, 0, b"RIFF")

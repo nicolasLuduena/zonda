@@ -37,25 +37,9 @@ pub const ROTATE_REST_DEG: f32 = 0.5
 pub const SELECTION_BOUNDS_KEY: str = "canvas-selection-bounds"
 pub const SELECTION_READOUT_KEY: str = "canvas-selection-readout"
 
-/// Stable element key prefixes and defaults for dynamic scaling text safe-margin frames.
-pub const TEXT_SAFE_MARGIN_FRAME_KEY_PREFIX: str = "canvas-text-safe-margin-"
-pub const TEXT_SAFE_MARGIN_BADGE_KEY_PREFIX: str = "canvas-text-overflow-badge-"
-pub const TEXT_SAFE_MARGIN_FONT_RATIO: f32 = 0.25
-pub const MIN_TEXT_SAFE_MARGIN_CANVAS_PX: f32 = 6.0
-
 priv const DEG_TO_RAD_F64: f64 = 0.017453292519943295
 priv const POS_INF_F64: f64 = std.f64.from_bits(0x7ff0_0000_0000_0000u64)
 priv const NEG_INF_F64: f64 = std.f64.from_bits(0xfff0_0000_0000_0000u64)
-
-/// Returns the deterministic element key for a Text layer's safe-margin indicator frame.
-pub fn text_safe_margin_frame_key(layer_id: str) -> str {
-    "$TEXT_SAFE_MARGIN_FRAME_KEY_PREFIX$layer_id"
-}
-
-/// Returns the deterministic element key for a Text layer's canvas overflow warning badge.
-pub fn text_overflow_badge_key(layer_id: str) -> str {
-    "$TEXT_SAFE_MARGIN_BADGE_KEY_PREFIX$layer_id"
-}
 
 /// What a selected `Layer` is pulled at to be made larger or smaller. The names are those of the frame, which goes
 /// around with a rotated item and stays as it is around a mirrored one.
@@ -191,9 +175,6 @@ pub struct ActiveLayerDrag {
 @derive(Copy, Eq, Show)
 pub struct TextWrap { pub max_width: f32, pub size: [f32; 2] }
 
-/// How large the box is now, in the item's own pixels.
-pub fn ActiveLayerDrag.size(d: ActiveLayerDrag) -> [f32; 2] { if d.preview_wrap is .Some(w) { w.size } else { d.natural_size } }
-
 /// Result produced when an interactive canvas drag gesture ends or cancels.
 @derive(Eq, Show)
 pub enum DragCommitOutcome {
@@ -243,7 +224,6 @@ priv struct ResolvedTextLayer {
     text: str
     language: str
     style: zonda.doc.TextStyle
-    opacity: f32
 }
 
 pub fn CanvasManipulationState.new() -> CanvasManipulationState {
@@ -507,19 +487,12 @@ priv fn CanvasManipulationState.show_preview(mut s: CanvasManipulationState, nex
 
 /// Updates the live preview `Transform2D` for the active drag gesture without emitting any
 /// daemon Transaction. Non-finite coordinates are safely ignored without corrupting state.
+/// `shift` is whether that key is held: a rotation keeps to whole `rotate_stops.step_deg` then,
+/// and a corner lets the proportions go. What wraps a text is `wrap_to`.
 pub fn CanvasManipulationState.pointer_move(
     mut s: CanvasManipulationState,
     canvas_point: [f32; 2],
-) -> Option<zonda.doc.Transform2D> {
-    s.pointer_move_with_shift(canvas_point, false)
-}
-
-/// The same. `shift` is whether that key is held: a rotation keeps to whole `rotate_stops.step_deg` then, and a corner lets
-/// the proportions go. What wraps a text is `wrap_to`.
-pub fn CanvasManipulationState.pointer_move_with_shift(
-    mut s: CanvasManipulationState,
-    canvas_point: [f32; 2],
-    shift: bool,
+    shift: bool = false,
 ) -> Option<zonda.doc.Transform2D> {
     if !std.f32.is_finite(canvas_point[0]) || !std.f32.is_finite(canvas_point[1]) {
         return .None
@@ -591,26 +564,6 @@ pub fn CanvasManipulationState.cancel_drag(mut s: CanvasManipulationState) -> Dr
     } else {
         .NoOp
     }
-}
-
-/// Computes the slot-local logical overlay geometry for the currently selected visible, unlocked
-/// `Layer` (incorporating any live drag preview or pending commit transform override).
-pub fn compute_selected_layer_overlay(
-    project: zonda.doc.Project,
-    page: zonda.doc.Page,
-    selected_layer_id: str,
-    transform_override: Option<zonda.doc.Transform2D>,
-    viewport: CanvasViewportTransform,
-) -> Option<SelectedLayerOverlay> {
-    compute_selected_layer_overlay_with_size_and_text(
-        project,
-        page,
-        selected_layer_id,
-        transform_override,
-        viewport,
-        .None,
-        no_external_text_measurer,
-    )
 }
 
 /// Computes the slot-local logical overlay geometry using an optional precomputed natural size.
@@ -801,7 +754,6 @@ priv fn resolve_text_layer_with_bindings(
         text: resolved_text,
         language: language.clone(),
         style: resolved_style,
-        opacity: resolved_opacity,
     })
 }
 
@@ -917,12 +869,7 @@ pub fn layer_natural_size_for_page_with_text(
     measure_text: |str, str, zonda.doc.TextStyle| -> Option<[f32; 2]>,
 ) -> Option<[f32; 2]> {
     match layer.content {
-        .Image { media_id } => {
-            let .Some(media) = project.media.get_view(media_id) else { return .None }
-            if media.width == 0 || media.height == 0 { return .None }
-            .Some([media.width.to_f32(), media.height.to_f32()])
-        }
-        .Shape(_) => layer_natural_size_with_text(project, layer, measure_text),
+        .Image { .. } | .Shape(_) => layer_natural_size_with_text(project, layer, measure_text),
         .Text { .. } => {
             let .Some(resolved) = resolve_text_layer_with_bindings(project, composition_id, page_id, layer) else {
                 return .None
@@ -1070,22 +1017,6 @@ pub fn hit_test_layer_at_canvas_point(
     hit_test_layer_at_canvas_point_in_composition_with_text(
         project,
         comp_id,
-        page,
-        canvas_point,
-        no_external_text_measurer,
-    )
-}
-
-/// Hit-tests all `Layer`s on `page` in front-to-back order with an explicit `composition_id`.
-pub fn hit_test_layer_at_canvas_point_in_composition(
-    project: zonda.doc.Project,
-    composition_id: Option<str>,
-    page: zonda.doc.Page,
-    canvas_point: [f32; 2],
-) -> Option<str> {
-    hit_test_layer_at_canvas_point_in_composition_with_text(
-        project,
-        composition_id,
         page,
         canvas_point,
         no_external_text_measurer,

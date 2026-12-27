@@ -13,48 +13,48 @@ pub struct SourceBoundsCheck {
     pub require_video_duration: bool
 }
 
-/// Finds a timed composition's `Timeline` by `composition_id` without mutating the project,
-/// matching `timeline.rs:find_timeline_mut` (returns `InvalidTimelineEdit` on static compositions).
-pub fn find_timeline(project: zonda.doc.Project, composition_id: str) -> zonda.doc.Timeline fails { EngineError } {
+priv fn lookup_timed_timeline(
+    project: zonda.doc.Project,
+    composition_id: str,
+    on_static: EngineError,
+) -> zonda.doc.Timeline fails { EngineError } {
     let .Some(comp) = project.compositions.lookup(composition_id) else {
         fail .NotFound { kind: "composition", id: composition_id.clone() }
     }
     match comp.body {
         .Timed { timeline } => timeline,
-        .Static { .. } => fail .InvalidTimelineEdit {
-            reason: "timeline edit commands require a timed composition",
-        },
+        .Static { .. } => fail on_static.clone(),
     }
+}
+
+/// Finds a timed composition's `Timeline` by `composition_id` without mutating the project,
+/// matching `timeline.rs:find_timeline_mut` (returns `InvalidTimelineEdit` on static compositions).
+pub fn find_timeline(project: zonda.doc.Project, composition_id: str) -> zonda.doc.Timeline fails { EngineError } {
+    lookup_timed_timeline(
+        project,
+        composition_id,
+        .InvalidTimelineEdit { reason: "timeline edit commands require a timed composition" },
+    )?
 }
 
 /// Finds a timed composition's `Timeline` by `composition_id` without mutating the project,
 /// matching `bus.rs:find_timeline_mut` (returns `Doc.InvalidField` for track commands on static compositions).
 pub fn find_track_timeline(project: zonda.doc.Project, composition_id: str) -> zonda.doc.Timeline fails { EngineError } {
-    let .Some(comp) = project.compositions.lookup(composition_id) else {
-        fail .NotFound { kind: "composition", id: composition_id.clone() }
-    }
-    match comp.body {
-        .Timed { timeline } => timeline,
-        .Static { .. } => fail .Doc(.InvalidField {
-            field: "composition_id",
-            reason: "track commands require a timed composition",
-        }),
-    }
+    lookup_timed_timeline(
+        project,
+        composition_id,
+        .Doc(.InvalidField { field: "composition_id", reason: "track commands require a timed composition" }),
+    )?
 }
 
 /// Finds a timed composition's `Timeline` by `composition_id` without mutating the project,
 /// matching `bus.rs:find_timeline_ref` (returns `Doc.InvalidField` on static compositions).
 pub fn find_timeline_ref(project: zonda.doc.Project, composition_id: str) -> zonda.doc.Timeline fails { EngineError } {
-    let .Some(comp) = project.compositions.lookup(composition_id) else {
-        fail .NotFound { kind: "composition", id: composition_id.clone() }
-    }
-    match comp.body {
-        .Timed { timeline } => timeline,
-        .Static { .. } => fail .Doc(.InvalidField {
-            field: "composition_id",
-            reason: "timeline commands require a timed composition",
-        }),
-    }
+    lookup_timed_timeline(
+        project,
+        composition_id,
+        .Doc(.InvalidField { field: "composition_id", reason: "timeline commands require a timed composition" }),
+    )?
 }
 
 /// Replaces the `Timeline` inside an existing timed `Composition` in `project`.
@@ -144,16 +144,10 @@ pub fn validate_clip_source_bounds(
             reason: "source_out must be strictly greater than source_in",
         }
     }
-    let source_out = try {
+    let _ = try {
         check.source_in.checked_add(scaled_dur)?
     } catch {
         te => fail .Doc(.Time(te)),
-    }
-    if source_out <= check.source_in {
-        fail .SourceBoundsOutOfRange {
-            clip_id: check.clip_id.clone(),
-            reason: "source_out must be strictly greater than source_in",
-        }
     }
     match check.track_kind {
         .Video => {
@@ -488,20 +482,9 @@ pub fn apply_split_clip(
     new_clip_name: Option<str>,
 ) -> (zonda.proto.DiffOp, zonda.proto.DiffOp) fails { EngineError } {
     // Clip IDs must be unique across all video/overlay/caption tracks AND audio tracks.
-    for audio_track in project.audio_tracks_for(composition_id) {
-        for c in audio_track.clips {
-            if c.id == new_clip_id {
-                fail .DuplicateId { kind: "clip", id: new_clip_id.clone() }
-            }
-        }
-    }
     let timeline = find_timeline(project, composition_id)?
-    for track in timeline.tracks {
-        for c in track.clips {
-            if c.id == new_clip_id {
-                fail .DuplicateId { kind: "clip", id: new_clip_id.clone() }
-            }
-        }
+    if composition_has_clip_id(project, composition_id, new_clip_id) {
+        fail .DuplicateId { kind: "clip", id: new_clip_id.clone() }
     }
     let track_idx = find_track_index(timeline, track_id)?
     let track = timeline.tracks[track_idx].clone()
@@ -792,6 +775,51 @@ fn ripple_base_id(id: str) -> Option<str> {
     .Some("${id[..end - 2]}")
 }
 
+@derive(Copy)
+priv enum RippleClipAction {
+    Keep
+    Shift { new_timeline_in: zonda.time.Ticks }
+    Drop
+    TrimRight { new_duration: zonda.time.Ticks }
+    TrimLeft { cut_head: zonda.time.Ticks, remaining_dur: zonda.time.Ticks }
+    Split { left_dur: zonda.time.Ticks, right_dur: zonda.time.Ticks, skip_head: zonda.time.Ticks }
+}
+
+priv fn classify_ripple_clip(
+    clip_range: zonda.time.TimeRange,
+    range: zonda.time.TimeRange,
+    removed_dur: zonda.time.Ticks,
+) -> RippleClipAction fails { EngineError } {
+    // 1. Strictly upstream: unaffected.
+    if clip_range.end <= range.start { return .Keep }
+    // 2. Strictly downstream: shift left by exact removed_dur.
+    if clip_range.start >= range.end {
+        let shifted_start = try { clip_range.start.checked_sub(removed_dur)? } catch { te => fail .Doc(.Time(te)) }
+        if shifted_start < zonda.time.ZERO {
+            fail .InvalidTimelineEdit { reason: "ripple delete shift produced negative timeline_in" }
+        }
+        return .Shift { new_timeline_in: shifted_start }
+    }
+    // 3. Completely covered by deleted range: removed.
+    if clip_range.start >= range.start && clip_range.end <= range.end { return .Drop }
+    // 4. Left-edge partial overlap: keep [clip_start, range.start).
+    if clip_range.start < range.start && clip_range.end <= range.end {
+        let new_dur = try { range.start.checked_sub(clip_range.start)? } catch { te => fail .Doc(.Time(te)) }
+        return .TrimRight { new_duration: new_dur }
+    }
+    // 5. Right-edge partial overlap: keep tail [range.end, clip_end) shifted to range.start.
+    if clip_range.start >= range.start && clip_range.end > range.end {
+        let cut_head = try { range.end.checked_sub(clip_range.start)? } catch { te => fail .Doc(.Time(te)) }
+        let remaining_dur = try { clip_range.end.checked_sub(range.end)? } catch { te => fail .Doc(.Time(te)) }
+        return .TrimLeft { cut_head, remaining_dur }
+    }
+    // 6. Clip straddles the entire deleted range: split around [range.start, range.end) and close gap.
+    let left_dur = try { range.start.checked_sub(clip_range.start)? } catch { te => fail .Doc(.Time(te)) }
+    let right_dur = try { clip_range.end.checked_sub(range.end)? } catch { te => fail .Doc(.Time(te)) }
+    let skip_head = try { range.end.checked_sub(clip_range.start)? } catch { te => fail .Doc(.Time(te)) }
+    .Split { left_dur, right_dur, skip_head }
+}
+
 /// Computes post-ripple clips for a single timeline track over `range`,
 /// matching `timeline.rs:compute_ripple_deleted_clips_for_range`.
 pub fn compute_ripple_deleted_clips_for_range(
@@ -804,201 +832,90 @@ pub fn compute_ripple_deleted_clips_for_range(
     mut used_ids: Set<str>,
 ) -> Vec<zonda.doc.Clip> fails { EngineError } {
     let out: Vec<zonda.doc.Clip> = Vec.with_capacity(clips.len())
-
     for clip in clips {
         let clip_range = try { clip.timeline_range()? } catch { e => fail .Doc(e) }
-
-        // 1. Strictly upstream: unaffected.
-        if clip_range.end <= range.start {
-            out.push(clip.clone())
-            continue
-        }
-
-        // 2. Strictly downstream: shift left by exact removed_dur.
-        if clip_range.start >= range.end {
-            let shifted_start = try {
-                clip_range.start.checked_sub(removed_dur)?
-            } catch {
-                te => fail .Doc(.Time(te)),
-            }
-            if shifted_start < zonda.time.ZERO {
-                fail .InvalidTimelineEdit {
-                    reason: "ripple delete shift produced negative timeline_in",
-                }
-            }
-            out.push(zonda.doc.Clip {
-                id: clip.id.clone(),
-                name: clip.name.clone(),
-                media_id: clip.media_id.clone(),
-                timeline_in: shifted_start,
-                duration: clip.duration,
-                source_in: clip.source_in,
-                playback_rate: clip.playback_rate,
-                opacity: clip.opacity,
-                transform: clip.transform,
-                blend_mode: clip.blend_mode,
-                track_matte: clip.track_matte.clone(),
-            })
-            continue
-        }
-
-        // 3. Completely covered by deleted range: removed.
-        if clip_range.start >= range.start && clip_range.end <= range.end {
-            continue
-        }
-
-        // 4. Left-edge partial overlap: keep [clip_start, range.start).
-        if clip_range.start < range.start && clip_range.end <= range.end {
-            let new_dur = try {
-                range.start.checked_sub(clip_range.start)?
-            } catch {
-                te => fail .Doc(.Time(te)),
-            }
-            validate_clip_source_bounds(
-                SourceBoundsCheck {
-                    clip_id: clip.id.clone(),
-                    track_kind,
-                    media_id: clip.media_id.clone(),
-                    duration: new_dur,
-                    source_in: clip.source_in,
-                    playback_rate: clip.playback_rate,
-                    require_video_duration: false,
-                },
-                media,
-                transcripts,
-            )?
-            out.push(zonda.doc.Clip {
-                id: clip.id.clone(),
-                name: clip.name.clone(),
-                media_id: clip.media_id.clone(),
-                timeline_in: clip.timeline_in,
-                duration: new_dur,
-                source_in: clip.source_in,
-                playback_rate: clip.playback_rate,
-                opacity: clip.opacity,
-                transform: clip.transform,
-                blend_mode: clip.blend_mode,
-                track_matte: clip.track_matte.clone(),
-            })
-            continue
-        }
-
-        // 5. Right-edge partial overlap: keep tail [range.end, clip_end) shifted to range.start.
-        if clip_range.start >= range.start && clip_range.end > range.end {
-            let cut_head = try {
-                range.end.checked_sub(clip_range.start)?
-            } catch {
-                te => fail .Doc(.Time(te)),
-            }
-            let remaining_dur = try {
-                clip_range.end.checked_sub(range.end)?
-            } catch {
-                te => fail .Doc(.Time(te)),
-            }
-            let new_source_in = source_in_after(clip, cut_head, track_kind, media)?
-            validate_clip_source_bounds(
-                SourceBoundsCheck {
-                    clip_id: clip.id.clone(),
-                    track_kind,
-                    media_id: clip.media_id.clone(),
+        match classify_ripple_clip(clip_range, range, removed_dur)? {
+            .Keep => out.push(clip.clone()),
+            .Shift { new_timeline_in } => out.push(zonda.doc.Clip { timeline_in: new_timeline_in, ..clip.clone() }),
+            .Drop => {},
+            .TrimRight { new_duration } => {
+                validate_clip_source_bounds(
+                    SourceBoundsCheck {
+                        clip_id: clip.id.clone(),
+                        track_kind,
+                        media_id: clip.media_id.clone(),
+                        duration: new_duration,
+                        source_in: clip.source_in,
+                        playback_rate: clip.playback_rate,
+                        require_video_duration: false,
+                    },
+                    media,
+                    transcripts,
+                )?
+                out.push(zonda.doc.Clip { duration: new_duration, ..clip.clone() })
+            },
+            .TrimLeft { cut_head, remaining_dur } => {
+                let new_source_in = source_in_after(clip, cut_head, track_kind, media)?
+                validate_clip_source_bounds(
+                    SourceBoundsCheck {
+                        clip_id: clip.id.clone(),
+                        track_kind,
+                        media_id: clip.media_id.clone(),
+                        duration: remaining_dur,
+                        source_in: new_source_in,
+                        playback_rate: clip.playback_rate,
+                        require_video_duration: false,
+                    },
+                    media,
+                    transcripts,
+                )?
+                out.push(zonda.doc.Clip {
+                    timeline_in: range.start,
                     duration: remaining_dur,
                     source_in: new_source_in,
-                    playback_rate: clip.playback_rate,
-                    require_video_duration: false,
-                },
-                media,
-                transcripts,
-            )?
-            out.push(zonda.doc.Clip {
-                id: clip.id.clone(),
-                name: clip.name.clone(),
-                media_id: clip.media_id.clone(),
-                timeline_in: range.start,
-                duration: remaining_dur,
-                source_in: new_source_in,
-                playback_rate: clip.playback_rate,
-                opacity: clip.opacity,
-                transform: clip.transform,
-                blend_mode: clip.blend_mode,
-                track_matte: clip.track_matte.clone(),
-            })
-            continue
-        }
-
-        // 6. Clip straddles the entire deleted range: split around [range.start, range.end) and close gap.
-        let left_dur = try {
-            range.start.checked_sub(clip_range.start)?
-        } catch {
-            te => fail .Doc(.Time(te)),
-        }
-        let right_dur = try {
-            clip_range.end.checked_sub(range.end)?
-        } catch {
-            te => fail .Doc(.Time(te)),
-        }
-        let skip_from_clip_start = try {
-            range.end.checked_sub(clip_range.start)?
-        } catch {
-            te => fail .Doc(.Time(te)),
-        }
-        let right_source_in = source_in_after(clip, skip_from_clip_start, track_kind, media)?
-
-        validate_clip_source_bounds(
-            SourceBoundsCheck {
-                clip_id: clip.id.clone(),
-                track_kind,
-                media_id: clip.media_id.clone(),
-                duration: left_dur,
-                source_in: clip.source_in,
-                playback_rate: clip.playback_rate,
-                require_video_duration: false,
+                    ..clip.clone()
+                })
             },
-            media,
-            transcripts,
-        )?
-        let right_id = generate_unique_ripple_clip_id(clip.id, mut used_ids)
-        validate_clip_source_bounds(
-            SourceBoundsCheck {
-                clip_id: right_id.clone(),
-                track_kind,
-                media_id: clip.media_id.clone(),
-                duration: right_dur,
-                source_in: right_source_in,
-                playback_rate: clip.playback_rate,
-                require_video_duration: false,
+            .Split { left_dur, right_dur, skip_head } => {
+                let right_source_in = source_in_after(clip, skip_head, track_kind, media)?
+                validate_clip_source_bounds(
+                    SourceBoundsCheck {
+                        clip_id: clip.id.clone(),
+                        track_kind,
+                        media_id: clip.media_id.clone(),
+                        duration: left_dur,
+                        source_in: clip.source_in,
+                        playback_rate: clip.playback_rate,
+                        require_video_duration: false,
+                    },
+                    media,
+                    transcripts,
+                )?
+                let right_id = generate_unique_ripple_clip_id(clip.id, mut used_ids)
+                validate_clip_source_bounds(
+                    SourceBoundsCheck {
+                        clip_id: right_id.clone(),
+                        track_kind,
+                        media_id: clip.media_id.clone(),
+                        duration: right_dur,
+                        source_in: right_source_in,
+                        playback_rate: clip.playback_rate,
+                        require_video_duration: false,
+                    },
+                    media,
+                    transcripts,
+                )?
+                out.push(zonda.doc.Clip { duration: left_dur, ..clip.clone() })
+                out.push(zonda.doc.Clip {
+                    id: move right_id,
+                    timeline_in: range.start,
+                    duration: right_dur,
+                    source_in: right_source_in,
+                    ..clip.clone()
+                })
             },
-            media,
-            transcripts,
-        )?
-
-        out.push(zonda.doc.Clip {
-            id: clip.id.clone(),
-            name: clip.name.clone(),
-            media_id: clip.media_id.clone(),
-            timeline_in: clip.timeline_in,
-            duration: left_dur,
-            source_in: clip.source_in,
-            playback_rate: clip.playback_rate,
-            opacity: clip.opacity,
-            transform: clip.transform,
-            blend_mode: clip.blend_mode,
-            track_matte: clip.track_matte.clone(),
-        })
-        out.push(zonda.doc.Clip {
-            id: move right_id,
-            name: clip.name.clone(),
-            media_id: clip.media_id.clone(),
-            timeline_in: range.start,
-            duration: right_dur,
-            source_in: right_source_in,
-            playback_rate: clip.playback_rate,
-            opacity: clip.opacity,
-            transform: clip.transform,
-            blend_mode: clip.blend_mode,
-            track_matte: clip.track_matte.clone(),
-        })
+        }
     }
-
     out
 }
 
@@ -1012,179 +929,51 @@ pub fn compute_ripple_deleted_audio_clips_for_range(
     mut used_ids: Set<str>,
 ) -> Vec<zonda.doc.AudioClip> fails { EngineError } {
     let out: Vec<zonda.doc.AudioClip> = Vec.with_capacity(clips.len())
-
     for clip in clips {
         let clip_range = try { clip.timeline_range()? } catch { e => fail .Doc(e) }
-
-        // 1. Strictly upstream: unaffected.
-        if clip_range.end <= range.start {
-            out.push(clip.clone())
-            continue
+        match classify_ripple_clip(clip_range, range, removed_dur)? {
+            .Keep => out.push(clip.clone()),
+            .Shift { new_timeline_in } => out.push(zonda.doc.AudioClip { timeline_in: new_timeline_in, ..clip.clone() }),
+            .Drop => {},
+            .TrimRight { new_duration } => {
+                validate_audio_clip_source_bounds(
+                    clip.id, media, clip.media_id, new_duration, clip.source_in, clip.playback_rate,
+                )?
+                out.push(zonda.doc.AudioClip { duration: new_duration, ..clip.clone() })
+            },
+            .TrimLeft { cut_head, remaining_dur } => {
+                let source_advance = exact_scaled_ticks(cut_head, clip.playback_rate)?
+                let new_source_in = try { clip.source_in.checked_add(source_advance)? } catch { te => fail .Doc(.Time(te)) }
+                validate_audio_clip_source_bounds(
+                    clip.id, media, clip.media_id, remaining_dur, new_source_in, clip.playback_rate,
+                )?
+                out.push(zonda.doc.AudioClip {
+                    timeline_in: range.start,
+                    duration: remaining_dur,
+                    source_in: new_source_in,
+                    ..clip.clone()
+                })
+            },
+            .Split { left_dur, right_dur, skip_head } => {
+                let source_advance = exact_scaled_ticks(skip_head, clip.playback_rate)?
+                let right_source_in = try { clip.source_in.checked_add(source_advance)? } catch { te => fail .Doc(.Time(te)) }
+                validate_audio_clip_source_bounds(
+                    clip.id, media, clip.media_id, left_dur, clip.source_in, clip.playback_rate,
+                )?
+                let right_id = generate_unique_ripple_clip_id(clip.id, mut used_ids)
+                validate_audio_clip_source_bounds(
+                    right_id, media, clip.media_id, right_dur, right_source_in, clip.playback_rate,
+                )?
+                out.push(zonda.doc.AudioClip { duration: left_dur, ..clip.clone() })
+                out.push(zonda.doc.AudioClip {
+                    id: move right_id,
+                    timeline_in: range.start,
+                    duration: right_dur,
+                    source_in: right_source_in,
+                    ..clip.clone()
+                })
+            },
         }
-
-        // 2. Strictly downstream: shift left by exact removed_dur.
-        if clip_range.start >= range.end {
-            let shifted_start = try {
-                clip_range.start.checked_sub(removed_dur)?
-            } catch {
-                te => fail .Doc(.Time(te)),
-            }
-            if shifted_start < zonda.time.ZERO {
-                fail .InvalidTimelineEdit {
-                    reason: "ripple delete shift produced negative timeline_in",
-                }
-            }
-            out.push(zonda.doc.AudioClip {
-                id: clip.id.clone(),
-                name: clip.name.clone(),
-                media_id: clip.media_id.clone(),
-                timeline_in: shifted_start,
-                duration: clip.duration,
-                source_in: clip.source_in,
-                playback_rate: clip.playback_rate,
-                gain: clip.gain,
-                muted: clip.muted,
-            })
-            continue
-        }
-
-        // 3. Completely covered by deleted range: removed.
-        if clip_range.start >= range.start && clip_range.end <= range.end {
-            continue
-        }
-
-        // 4. Left-edge partial overlap: keep [clip_start, range.start).
-        if clip_range.start < range.start && clip_range.end <= range.end {
-            let new_dur = try {
-                range.start.checked_sub(clip_range.start)?
-            } catch {
-                te => fail .Doc(.Time(te)),
-            }
-            validate_audio_clip_source_bounds(
-                clip.id,
-                media,
-                clip.media_id,
-                new_dur,
-                clip.source_in,
-                clip.playback_rate,
-            )?
-            out.push(zonda.doc.AudioClip {
-                id: clip.id.clone(),
-                name: clip.name.clone(),
-                media_id: clip.media_id.clone(),
-                timeline_in: clip.timeline_in,
-                duration: new_dur,
-                source_in: clip.source_in,
-                playback_rate: clip.playback_rate,
-                gain: clip.gain,
-                muted: clip.muted,
-            })
-            continue
-        }
-
-        // 5. Right-edge partial overlap: keep tail [range.end, clip_end) shifted to range.start.
-        if clip_range.start >= range.start && clip_range.end > range.end {
-            let cut_head = try {
-                range.end.checked_sub(clip_range.start)?
-            } catch {
-                te => fail .Doc(.Time(te)),
-            }
-            let remaining_dur = try {
-                clip_range.end.checked_sub(range.end)?
-            } catch {
-                te => fail .Doc(.Time(te)),
-            }
-            let source_advance = exact_scaled_ticks(cut_head, clip.playback_rate)?
-            let new_source_in = try {
-                clip.source_in.checked_add(source_advance)?
-            } catch {
-                te => fail .Doc(.Time(te)),
-            }
-            validate_audio_clip_source_bounds(
-                clip.id,
-                media,
-                clip.media_id,
-                remaining_dur,
-                new_source_in,
-                clip.playback_rate,
-            )?
-            out.push(zonda.doc.AudioClip {
-                id: clip.id.clone(),
-                name: clip.name.clone(),
-                media_id: clip.media_id.clone(),
-                timeline_in: range.start,
-                duration: remaining_dur,
-                source_in: new_source_in,
-                playback_rate: clip.playback_rate,
-                gain: clip.gain,
-                muted: clip.muted,
-            })
-            continue
-        }
-
-        // 6. Clip straddles the entire deleted range: split around [range.start, range.end) and close gap.
-        let left_dur = try {
-            range.start.checked_sub(clip_range.start)?
-        } catch {
-            te => fail .Doc(.Time(te)),
-        }
-        let right_dur = try {
-            clip_range.end.checked_sub(range.end)?
-        } catch {
-            te => fail .Doc(.Time(te)),
-        }
-        let skip_from_clip_start = try {
-            range.end.checked_sub(clip_range.start)?
-        } catch {
-            te => fail .Doc(.Time(te)),
-        }
-        let source_advance = exact_scaled_ticks(skip_from_clip_start, clip.playback_rate)?
-        let right_source_in = try {
-            clip.source_in.checked_add(source_advance)?
-        } catch {
-            te => fail .Doc(.Time(te)),
-        }
-
-        validate_audio_clip_source_bounds(
-            clip.id,
-            media,
-            clip.media_id,
-            left_dur,
-            clip.source_in,
-            clip.playback_rate,
-        )?
-        let right_id = generate_unique_ripple_clip_id(clip.id, mut used_ids)
-        validate_audio_clip_source_bounds(
-            right_id,
-            media,
-            clip.media_id,
-            right_dur,
-            right_source_in,
-            clip.playback_rate,
-        )?
-
-        out.push(zonda.doc.AudioClip {
-            id: clip.id.clone(),
-            name: clip.name.clone(),
-            media_id: clip.media_id.clone(),
-            timeline_in: clip.timeline_in,
-            duration: left_dur,
-            source_in: clip.source_in,
-            playback_rate: clip.playback_rate,
-            gain: clip.gain,
-            muted: clip.muted,
-        })
-        out.push(zonda.doc.AudioClip {
-            id: move right_id,
-            name: clip.name.clone(),
-            media_id: clip.media_id.clone(),
-            timeline_in: range.start,
-            duration: right_dur,
-            source_in: right_source_in,
-            playback_rate: clip.playback_rate,
-            gain: clip.gain,
-            muted: clip.muted,
-        })
     }
 
     if out.len() > zonda.doc.MAX_AUDIO_CLIPS_PER_TRACK {
