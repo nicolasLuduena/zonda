@@ -1,0 +1,479 @@
+// Unit and integration tests for `zonda doctor` CLI parsing, health reporting, remediation advice,
+// managed/system ACP agent discovery, daemon states, and guaranteed redaction of secrets,
+// project content, and personal paths.
+namespace zonda_cli
+
+test "parse_args: doctor flags and help" {
+    assert parse_args(["doctor"])
+        is .Run { parsed: Parsed { command: .Doctor { json: false, report: .None }, .. } }
+    assert parse_args(["doctor", "--json"])
+        is .Run { parsed: Parsed { command: .Doctor { json: true, report: .None }, .. } }
+    assert parse_args(["doctor", "--report", "bug.md"])
+        is .Run { parsed: Parsed { command: .Doctor { json: false, report: .Some("bug.md") }, .. } }
+    assert parse_args(["doctor", "--report=out/report.json", "--json"])
+        is .Run { parsed: Parsed { command: .Doctor { json: true, report: .Some("out/report.json") }, .. } }
+    assert parse_args(["doctor", "--unknown"]) is .Error { .. }
+
+    match parse_args(["doctor", "--help"]) {
+        .Help { text } => {
+            assert text.contains("--report <PATH>")
+            assert text.contains("--json")
+        },
+        _ => assert false,
+    }
+    match parse_args(["help", "doctor"]) {
+        .Help { text } => assert text.contains("FFmpeg"),
+        _ => assert false,
+    }
+    match parse_args(["--help"]) {
+        .Help { text } => assert text.contains("doctor"),
+        _ => assert false,
+    }
+}
+
+test "redact_text scrubs paths, usernames, hostnames, API keys, bearer tabs, prefixed kv secrets, colon values, and escaped quotes" {
+    let ctx = RedactionContext {
+        path_replacements: sort_replacements_longest_first([
+            ("/home/alice/custom-runtime", "<RUNTIME_DIR>"),
+            ("/home/alice", "<HOME>"),
+        ]),
+        ident_replacements: sort_replacements_longest_first([
+            ("workstation-42", "<HOST>"),
+            ("alice", "<USER>"),
+            ("al", "<USER>"),
+        ]),
+    }
+
+    let sample = std.text.join([
+        "host=workstation-42 dir=/home/alice/custom-runtime/daemon.json home=/home/alice/Videos",
+        "other=/home/bob/proj mac=/Users/carol/work",
+        "word=false keep=Vulkan solo=al",
+        "auth1=Bearer eyJhbGciOiJIUzI1NiJ9.supersecret",
+        "auth2=Bearer\tTabSecretToken987654",
+        "openai=sk-proj-ABC1234567890xyz anthropic=sk-ant-api03-SECRET9999",
+        "gemini=AIzaSySecretKey1234567890 gh=ghp_SecretToken1234567890123456",
+        "env1=OPENAI_API_KEY=plainkey999 env2=access_token=a:COLONSECRET env3=client_secret=myclientsec env4=password=p@ss!word123",
+        "hdr=\"api-key\": \"esc\\\"AFTERQUOTE\"",
+        "json={\"token\":\"64hex0123456789abcdef0123456789abcdef0123456789abcdef0123456789ab\"}",
+        "rawhex=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    ], " ")
+
+    let out = redact_text(sample, ctx)
+
+    assert !out.contains("workstation-42")
+    assert !out.contains("alice")
+    assert !out.contains("bob")
+    assert !out.contains("carol")
+    assert !out.contains("custom-runtime")
+    assert !out.contains("eyJhbGciOiJIUzI1NiJ9")
+    assert !out.contains("TabSecretToken987654")
+    assert !out.contains("sk-proj-")
+    assert !out.contains("sk-ant-")
+    assert !out.contains("AIzaSy")
+    assert !out.contains("ghp_")
+    assert !out.contains("plainkey999")
+    assert !out.contains("COLONSECRET")
+    assert !out.contains("myclientsec")
+    assert !out.contains("p@ss")
+    assert !out.contains("word123")
+    assert !out.contains("AFTERQUOTE")
+    assert !out.contains("0123456789abcdef0123456789abcdef")
+
+    // Short username `al` must NOT corrupt unrelated words like `false` or `Vulkan`.
+    assert out.contains("word=false")
+    assert out.contains("keep=Vulkan")
+    assert out.contains("solo=<USER>")
+    assert out.contains("<HOST>")
+    assert out.contains("<RUNTIME_DIR>")
+    assert out.contains("<HOME>/Videos")
+    assert out.contains("/home/<USER>/proj")
+    assert out.contains("/Users/<USER>/work")
+    assert out.contains("Bearer <REDACTED>")
+    assert out.contains("<REDACTED_SECRET>")
+    assert out.contains("<REDACTED_HEX>")
+}
+
+test "zonda doctor --report --json stays valid JSON and preserves FFmpeg flags when USER=true, USER=al, or HOSTNAME=arch" {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        frames.FramesFfi,
+        render.Wgpu,
+        render.Memory,
+        render.WgpuCallbacks,
+        std.Unsafe,
+    } {
+        let td = std.test.TempDir.with_prefix("zonda_doctor_shortuser_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+
+        let cases: Vec<(str, str)> = [
+            ("true", "arch"),
+            ("al", "gpl"),
+        ]
+        let idx: u64 = 0u64
+        for pair in cases {
+            let u = pair.0.clone()
+            let h = pair.1.clone()
+            let fake_home = std.path.join(root, "home-$idx")
+            std.sys.Fs.make_dir_all(fake_home)?
+            let out_json_path = std.path.join(root, "report-$idx.json")
+            let env_map = std.sys.EnvMap.from([
+                ("HOME", fake_home),
+                ("USER", u.clone()),
+                ("LOGNAME", u),
+                ("HOSTNAME", h),
+                ("PATH", "/usr/bin:/bin"),
+            ])?
+            provide { std.sys.Env.Fixed(env_map) } {
+                run_doctor(GlobalOpts {}, true, .Some(out_json_path.clone()))?
+            }
+            let raw = std.sys.Fs.read_text(out_json_path)?
+            // Must parse back cleanly as valid JSON with intact fields.
+            assert json_bool_field(raw, "redacted")?
+            let sys_raw = json_raw_field(raw, "system")?
+            assert json_str_field(sys_raw, "arch")? == "x86_64"
+            let ff_raw = json_raw_field(raw, "ffmpeg")?
+            let ff_lic = json_str_field(ff_raw, "linked_license")?
+            assert !ff_lic.contains("<HOST>") && !ff_lic.contains("<USER>")
+            idx += 1u64
+        }
+    }
+}
+
+test "zonda doctor discovers versioned managed agents under XDG_DATA_HOME and ignores bare non-ACP claude/codex" {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        frames.FramesFfi,
+        render.Wgpu,
+        render.Memory,
+        render.WgpuCallbacks,
+        std.Unsafe,
+    } {
+        let td = std.test.TempDir.with_prefix("zonda_doctor_agents_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+
+        let data_home = std.path.join(root, "xdg-data")
+        let fake_bin = std.path.join(root, "bin")
+        std.sys.Fs.make_dir_all(fake_bin)?
+
+        // Plant bare non-ACP `claude` and `codex`, plus a non-executable `whisper-cli` and a directory named `gemini`.
+        let bare_claude = std.path.join(fake_bin, "claude")
+        let bare_codex = std.path.join(fake_bin, "codex")
+        let nonexec_whisper = std.path.join(fake_bin, "whisper-cli")
+        let dir_gemini = std.path.join(fake_bin, "gemini")
+        std.sys.write_text(bare_claude, "#!/bin/sh\n")?
+        std.sys.write_text(bare_codex, "#!/bin/sh\n")?
+        std.sys.write_text(nonexec_whisper, "not-exec")?
+        std.sys.Fs.make_dir_all(dir_gemini)?
+        chmod_path(bare_claude, 0o755u32)?
+        chmod_path(bare_codex, 0o755u32)?
+        chmod_path(nonexec_whisper, 0o644u32)?
+
+        // Plant real versioned managed installs matching `pkg/acp/managed.blood`:
+        // 1) claude-code/<ver>/node_modules/.bin/claude-agent-acp
+        let claude_bin_dir = std.path.join(data_home, "zonda/agents/claude-code/1.2.3/node_modules/.bin")
+        std.sys.Fs.make_dir_all(claude_bin_dir)?
+        let claude_bin = std.path.join(claude_bin_dir, "claude-agent-acp")
+        std.sys.write_text(claude_bin, "#!/bin/sh\n")?
+        chmod_path(claude_bin, 0o755u32)?
+
+        // 2) opencode/<ver>/node_modules/@opencode/cli-linux-x64/bin/opencode
+        let oc_bin_dir = std.path.join(data_home, "zonda/agents/opencode/2.0.0/node_modules/@opencode/cli-linux-x64/bin")
+        std.sys.Fs.make_dir_all(oc_bin_dir)?
+        let oc_bin = std.path.join(oc_bin_dir, "opencode")
+        std.sys.write_text(oc_bin, "#!/bin/sh\n")?
+        chmod_path(oc_bin, 0o755u32)?
+
+        // 3) System `claude-code-acp` legacy adapter name on PATH should not be planted here,
+        //    so claude-code must report strictly "managed" (not "system+managed"), codex "not installed",
+        //    gemini-cli "not installed" (directory ignored), opencode "managed", whisper false (non-exec ignored).
+        let env_map = std.sys.EnvMap.from([
+            ("HOME", std.path.join(root, "home")),
+            ("XDG_DATA_HOME", data_home),
+            ("PATH", fake_bin),
+        ])?
+        let out_json = std.path.join(root, "agents.json")
+        provide { std.sys.Env.Fixed(env_map) } {
+            run_doctor(GlobalOpts {}, true, .Some(out_json.clone()))?
+        }
+
+        let raw = std.sys.Fs.read_text(out_json)?
+        let wh_raw = json_raw_field(raw, "whisper")?
+        assert !json_bool_field(wh_raw, "cli_found")?
+
+        let agent_entries = json_array_raw_field(raw, "agents")?
+        let found_claude = ""
+        let found_gemini = ""
+        let found_codex = ""
+        let found_opencode = ""
+        for entry in agent_entries {
+            let k = json_str_field(entry, "kind")?
+            let s = json_str_field(entry, "source")?
+            if k == "claude-code" { found_claude = s }
+            else if k == "gemini-cli" { found_gemini = s }
+            else if k == "codex" { found_codex = s }
+            else if k == "opencode" { found_opencode = s }
+        }
+        assert found_claude == "managed"
+        assert found_gemini == "not installed"
+        assert found_codex == "not installed"
+        assert found_opencode == "managed"
+    }
+}
+
+test "zonda doctor report contains all 8 checks and zero secrets, project content, or personal paths" {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        frames.FramesFfi,
+        render.Wgpu,
+        render.Memory,
+        render.WgpuCallbacks,
+        std.Unsafe,
+    } {
+        let td = std.test.TempDir.with_prefix("zonda_doctor_redaction_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+
+        let fake_home = std.path.join(root, "secretuser_home")
+        let fake_rt = std.path.join(fake_home, "secret_rt_dir")
+        let fake_cfg = std.path.join(fake_home, "secret_cfg_dir")
+        let fake_proj = std.path.join(fake_home, "TopSecretClientProjects")
+        std.sys.Fs.make_dir_all(fake_rt)?
+        std.sys.Fs.make_dir_all(fake_cfg)?
+        std.sys.Fs.make_dir_all(fake_proj)?
+        chmod_path(fake_rt, 0o700u32)?
+
+        let daemon_token = "deadbeefcafebabe0123456789abcdefdeadbeefcafebabe0123456789abcdef"
+        let dj = std.path.join(fake_rt, zonda.client.DISCOVERY_FILE_NAME)
+        std.sys.write_text(
+            dj,
+            "{\"pid\":999999,\"port\":54321,\"token\":\"$daemon_token\",\"protocol_version\":1}",
+        )?
+        chmod_path(dj, 0o600u32)?
+
+        std.sys.write_text(
+            std.path.join(fake_cfg, "projects.json"),
+            "{\"projects\":[{\"title\":\"Confidential Launch 2027\",\"path\":\"$fake_proj/Launch/zonda.json\"}]}",
+        )?
+        std.sys.write_text(
+            std.path.join(fake_cfg, "providers.json"),
+            "{\"openai\":\"sk-proj-TOPSECRETPROVIDERKEY999\",\"elevenlabs\":\"el_topsecretvoice999\"}",
+        )?
+        std.sys.write_text(
+            std.path.join(fake_proj, "zonda.json"),
+            "{\"title\":\"Ultra Secret Film Script\",\"copy_docs\":[\"Do not leak this copy\"]}",
+        )?
+
+        let md_path = std.path.join(root, "doctor-report.md")
+        let json_path = std.path.join(root, "doctor-report.json")
+        let global = GlobalOpts {
+            runtime_dir: .Some(fake_rt.clone()),
+            config_dir: .Some(fake_cfg.clone()),
+            projects_dir: .Some(fake_proj.clone()),
+        }
+
+        let env_map = std.sys.EnvMap.from([
+            ("HOME", fake_home.clone()),
+            ("USER", "secretuser"),
+            ("LOGNAME", "secretuser"),
+            ("HOSTNAME", "secret-laptop-99"),
+            ("XDG_RUNTIME_DIR", fake_rt.clone()),
+            ("XDG_CONFIG_HOME", fake_cfg.clone()),
+            ("ZONDA_RUNTIME_DIR", fake_rt.clone()),
+            ("ZONDA_CONFIG_DIR", fake_cfg.clone()),
+            ("ZONDA_PROJECTS_DIR", fake_proj.clone()),
+            ("ANTHROPIC_API_KEY", "sk-ant-api03-SUPERSECRETANTHROPIC123456"),
+            ("OPENAI_API_KEY", "sk-proj-SUPERSECRETOPENAI123456"),
+            ("GEMINI_API_KEY", "AIzaSySuperSecretGeminiKey1234567890"),
+            ("ELEVENLABS_API_KEY", "el_supersecretvoicekey987654"),
+            ("GH_TOKEN", "ghp_SuperSecretGitHubToken1234567890123456"),
+            ("PATH", "/usr/bin:/bin"),
+        ])?
+
+        provide { std.sys.Env.Fixed(env_map) } {
+            run_doctor(global, false, .Some(md_path.clone()))?
+            run_doctor(global, true, .Some(json_path.clone()))?
+        }
+
+        let md = std.sys.Fs.read_text(md_path)?
+        let js = std.sys.Fs.read_text(json_path)?
+
+        for heading in [
+            "### System",
+            "### Compositor",
+            "### GPU",
+            "### Sound Server",
+            "### FFmpeg",
+            "### Whisper",
+            "### ACP Agents",
+            "### Daemon (zondad)",
+        ] {
+            assert md.contains(heading)
+        }
+        assert md.contains("What to do")
+        assert !md.contains("docs/adr/")
+
+        for json_key in [
+            "\"system\"",
+            "\"compositor\"",
+            "\"gpu\"",
+            "\"sound\"",
+            "\"ffmpeg\"",
+            "\"whisper\"",
+            "\"agents\"",
+            "\"daemon\"",
+            "\"checks\"",
+            "\"redacted\": true",
+        ] {
+            assert js.contains(json_key)
+        }
+        assert js.contains("\"linked_version\"")
+        assert js.contains("\"linked_license\"")
+
+        let forbidden: Vec<str> = [
+            "secretuser",
+            "secretuser_home",
+            "secret_rt_dir",
+            "secret_cfg_dir",
+            "TopSecretClientProjects",
+            "secret-laptop-99",
+            daemon_token.clone(),
+            "deadbeefcafebabe",
+            "Confidential Launch 2027",
+            "Ultra Secret Film Script",
+            "Do not leak this copy",
+            "sk-ant-api03",
+            "SUPERSECRETANTHROPIC",
+            "sk-proj-SUPERSECRET",
+            "TOPSECRETPROVIDERKEY",
+            "AIzaSySuperSecret",
+            "el_supersecretvoicekey",
+            "el_topsecretvoice999",
+            "ghp_SuperSecretGitHub",
+            root.clone(),
+        ]
+        for needle in forbidden {
+            assert !md.contains(needle)
+            assert !js.contains(needle)
+        }
+    }
+}
+
+test "zonda doctor rejects path traversal on --report" {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        frames.FramesFfi,
+        render.Wgpu,
+        render.Memory,
+        render.WgpuCallbacks,
+        std.Unsafe,
+    } {
+        let res = try run_doctor(GlobalOpts {}, false, .Some("../escape-report.md"))
+        assert res is .Err(CliError.Doc(_))
+    }
+}
+
+test "zonda doctor probes running daemon once without leaking bearer token, flags locked-unhealthy daemon, and flags unsafe permissions" {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.tasks.PoolTasks,
+        frames.FramesFfi,
+        render.Wgpu,
+        render.Memory,
+        render.WgpuCallbacks,
+        std.Unsafe,
+    } {
+        let td = std.test.TempDir.with_prefix("zonda_doctor_daemon_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+
+        // 1. Live loopback daemon responding to exactly ONE /v1/health request.
+        let rt_live = std.path.join(root, "rt-live")
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 },
+            std.sys.ListenOptions {},
+        )?
+        defer hang_up(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        announce_daemon(rt_live, port)?
+
+        let global_live = GlobalOpts {
+            runtime_dir: .Some(rt_live.clone()),
+            config_dir: .Some(std.path.join(root, "cfg-live")),
+            projects_dir: .None,
+        }
+        let report_live_path = std.path.join(root, "live.json")
+        let _ = scope {
+            let server = fork {
+                let _ = take_request(listener, .Some("{\"status\":\"ok\",\"pid\":1,\"protocol_version\":1}"), false)
+                ()
+            }
+            let _ = try run_doctor(global_live, true, .Some(report_live_path.clone()))
+            std.tasks.Task.join_ok(move server)
+        }
+        let live_json = std.sys.Fs.read_text(report_live_path)?
+        assert live_json.contains("\"state\": \"running\"")
+        assert live_json.contains("\"protocol_version\": 1")
+        assert !live_json.contains("abababababababababababababababab")
+
+        // 2. Locked daemon whose /v1/health fails (HTTP 500) must report `unhealthy` + error + remediation.
+        let rt_hung = std.path.join(root, "rt-hung")
+        let listener_hung = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 },
+            std.sys.ListenOptions {},
+        )?
+        defer hang_up(move listener_hung)
+        let hung_port = std.sys.Net.local_port(listener_hung)?
+        announce_daemon(rt_hung, hung_port)?
+        let lock_path = std.path.join(rt_hung, "daemon.lock")
+        let lfd: std.os.Fd = std.sys.Fs.open(lock_path, std.sys.OpenHow.ReadWriteCreate)?
+        defer std.sys.Fs.close_quiet(move lfd)
+        std.os.flock(lfd, std.os.FlockMode.ExclusiveNonBlocking)?
+
+        let global_hung = GlobalOpts {
+            runtime_dir: .Some(rt_hung.clone()),
+            config_dir: .Some(std.path.join(root, "cfg-hung")),
+            projects_dir: .None,
+        }
+        let report_hung_path = std.path.join(root, "hung.json")
+        let _ = scope {
+            let server = fork {
+                // Return non-ok status to trigger health failure.
+                let _ = take_request(listener_hung, .Some("{\"status\":\"degraded\",\"pid\":1,\"protocol_version\":1}"), false)
+                ()
+            }
+            let _ = try run_doctor(global_hung, true, .Some(report_hung_path.clone()))
+            std.tasks.Task.join_ok(move server)
+        }
+        let hung_json = std.sys.Fs.read_text(report_hung_path)?
+        let hung_dm = json_raw_field(hung_json, "daemon")?
+        assert json_str_field(hung_dm, "state")? == "unhealthy"
+        assert json_bool_field(hung_dm, "lock_held")?
+        assert hung_json.contains("zonda daemon stop")
+        assert !hung_json.contains("abababababababababababababababab")
+
+        // 3. Unsafe 0644 permissions on daemon.json.
+        let rt_bad = std.path.join(root, "rt-bad")
+        std.sys.Fs.create_dir_mode(rt_bad, 0o700u32)?
+        let dj_bad = std.path.join(rt_bad, zonda.client.DISCOVERY_FILE_NAME)
+        std.sys.write_text(dj_bad, "{\"pid\":1,\"port\":1,\"token\":\"${"cd".repeat(32)}\",\"protocol_version\":1}")?
+        chmod_path(dj_bad, 0o644u32)?
+        let global_bad = GlobalOpts {
+            runtime_dir: .Some(rt_bad.clone()),
+            config_dir: .Some(std.path.join(root, "cfg-bad")),
+            projects_dir: .None,
+        }
+        let report_bad_path = std.path.join(root, "bad.json")
+        run_doctor(global_bad, true, .Some(report_bad_path.clone()))?
+        let bad_json = std.sys.Fs.read_text(report_bad_path)?
+        assert bad_json.contains("\"state\": \"unsafe_permissions\"")
+        assert bad_json.contains("0700")
+        assert !bad_json.contains("cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd")
+    }
+}

@@ -54,13 +54,23 @@ jobs:
           PUBLISH: ${{ inputs.publish }}
         run: |
           set -euo pipefail
-          if [ -n "$FFMPEG_LICENCE_ADR" ] && [ -f "docs/adr/$FFMPEG_LICENCE_ADR" ]; then
+          valid=false
+          if [ -n "$FFMPEG_LICENCE_ADR" ] \
+            && [[ "$FFMPEG_LICENCE_ADR" != */* ]] \
+            && [[ "$FFMPEG_LICENCE_ADR" != *..* ]] \
+            && [[ "$FFMPEG_LICENCE_ADR" != .* ]] \
+            && [ "$FFMPEG_LICENCE_ADR" != "0004-ffmpeg-packaging-and-licensing.md" ] \
+            && [ ! -L "docs/adr/$FFMPEG_LICENCE_ADR" ] \
+            && [ -f "docs/adr/$FFMPEG_LICENCE_ADR" ]; then
+            valid=true
+          fi
+          if [ "$valid" = true ]; then
             echo "decided=true" >> "$GITHUB_OUTPUT"
           elif [ "$PUBLISH" = true ]; then
-            echo "::error::Nothing can be published before an ADR settles FFmpeg's licence, as docs/adr/0004 asks. Then set FFMPEG_LICENCE_ADR in this workflow."
+            echo "::error::Nothing can be published before a follow-up ADR settles FFmpeg's licence, as docs/adr/0004 asks. Then set FFMPEG_LICENCE_ADR in this workflow."
             exit 1
           else
-            echo "::notice::The bundles are not uploaded, because no ADR settles FFmpeg's licence yet (docs/adr/0004)."
+            echo "::notice::The bundles are not uploaded, because no follow-up ADR settles FFmpeg's licence yet (docs/adr/0004)."
           fi
       - uses: ./.github/actions/setup
       - name: Install the packaging tools
@@ -83,18 +93,50 @@ jobs:
         run: |
           set -euo pipefail
           VERSION=$(python3 scripts/release-changeset.py version)
-          packaging/linux/stage-bundle.sh --stage-dir out/bundle/stage --expected-version "$VERSION" --max-glibc 2.43 \
+          EPOCH=$(git log -1 --format=%ct HEAD)
+          export SOURCE_DATE_EPOCH="$EPOCH"
+          packaging/linux/stage-bundle.sh \
+            --stage-dir out/bundle/stage \
+            --expected-version "$VERSION" \
+            --max-glibc 2.43 \
             --ffmpeg-license /usr/share/doc/ffmpeg/LICENSE.txt \
+            --source-date-epoch "$EPOCH" \
             --archive "out/bundle/release/zonda-$VERSION-linux-x64.tar.zst"
-          packaging/linux/build-appimage.sh --stage-dir out/bundle/stage --runtime "$RUNNER_TEMP/runtime" \
+          packaging/linux/build-appimage.sh \
+            --stage-dir out/bundle/stage \
+            --runtime "$RUNNER_TEMP/runtime" \
+            --source-date-epoch "$EPOCH" \
             --out "out/bundle/release/Zonda-$VERSION-x86_64.AppImage"
           cp packaging/linux/install.sh out/bundle/release/install-linux.sh
+          cp out/bundle/stage/share/doc/zonda-ui/LICENSES-MANIFEST.md out/bundle/release/LICENSES-MANIFEST.md
+          cp out/bundle/stage/share/doc/zonda-ui/FFMPEG-BUILD-INFO.txt out/bundle/release/FFMPEG-BUILD-INFO.txt
           cd out/bundle/release
-          sha256sum -- * > "$RUNNER_TEMP/sums"
+          find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' \
+            | LC_ALL=C sort | xargs -d '\n' -r sha256sum -- > "$RUNNER_TEMP/sums"
           mv "$RUNNER_TEMP/sums" SHA256SUMS.txt
           cat SHA256SUMS.txt
+      - name: Verify reproducible packaging
+        run: |
+          set -euo pipefail
+          EPOCH=$(git log -1 --format=%ct HEAD)
+          packaging/linux/verify-reproducible.sh \
+            --skip-compile \
+            --bin-dir out \
+            --runtime "$RUNNER_TEMP/runtime" \
+            --ffmpeg-license /usr/share/doc/ffmpeg/LICENSE.txt \
+            --max-glibc 2.43 \
+            --source-date-epoch "$EPOCH"
       - name: Install and uninstall it
         run: packaging/linux/test-install out/bundle/release/zonda-*-linux-x64.tar.zst
+      - name: Smoke-test archive and AppImage on clean Ubuntu, Fedora, and Arch containers
+        run: |
+          set -euo pipefail
+          VERSION=$(python3 scripts/release-changeset.py version)
+          packaging/linux/test-containers.sh \
+            --archive "out/bundle/release/zonda-$VERSION-linux-x64.tar.zst" \
+            --appimage "out/bundle/release/Zonda-$VERSION-x86_64.AppImage" \
+            --expected-version "$VERSION" \
+            --distros ubuntu,fedora,arch
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: steps.licence.outputs.decided == 'true'
         with:

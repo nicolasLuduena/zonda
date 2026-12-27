@@ -1,0 +1,135 @@
+/// Movement of clips, timed shapes and timed texts: the command that sets it, and what becomes of it when items are
+/// split, cut or removed.
+namespace zonda.engine
+
+pub fn apply_motion_command(mut project: zonda.doc.Project, cmd: zonda.proto.Command) -> (zonda.proto.DiffOp, zonda.proto.DiffOp) fails { EngineError } {
+    try { cmd.validate()? } catch { e => fail .Proto(e) }
+    let .SetMotion { composition_id, item, motion } = cmd else { fail .Unsupported { reason: "command `${cmd.tag_name()}` is not a movement command" } }
+    let _ = e4_timeline_duration(project, composition_id)?
+    refuse_still_item(project, composition_id, item)?
+    let ext = kept_motions(project)?
+    ext.set(composition_id, item, motion)
+    store_motions(mut project, ext)?
+}
+
+/// Fails when there is no such item, when it is locked, or when it is a caption.
+priv fn refuse_still_item(project: zonda.doc.Project, composition_id: str, item: zonda.doc.MotionItem) fails { EngineError } {
+    match item.kind {
+        .Clip => {
+            for track in tracks_of(project, composition_id) {
+                if !track.clips.any(|c| c.id == item.id) { continue }
+                if track.kind is .Caption { fail .Doc(.InvalidField { field: "command.item_id", reason: "captions have a style of their own and take no movement" }) }
+                return
+            }
+            fail .NotFound { kind: "clip", id: item.id.clone() }
+        }
+        .Shape => {
+            for shape in project.timed_shapes_for(composition_id) {
+                if shape.id != item.id { continue }
+                if shape.locked { fail .LayerLocked { layer_id: item.id.clone() } }
+                return
+            }
+            fail .NotFound { kind: "timed_shape", id: item.id.clone() }
+        }
+        .Text => {
+            for text in project.timed_texts_for(composition_id) {
+                if text.id != item.id { continue }
+                if text.locked { fail .LayerLocked { layer_id: item.id.clone() } }
+                return
+            }
+            fail .NotFound { kind: "timed_text", id: item.id.clone() }
+        }
+    }
+}
+
+priv fn kept_motions(project: zonda.doc.Project) -> zonda.doc.AppliedMotionExt fails { EngineError } {
+    (try { zonda.doc.read_motion_ext(project)? } catch { e => fail .Doc(e) }) ?? zonda.doc.AppliedMotionExt {}
+}
+
+priv fn store_motions(mut project: zonda.doc.Project, ext: zonda.doc.AppliedMotionExt) -> (zonda.proto.DiffOp, zonda.proto.DiffOp) fails { EngineError } {
+    let value = try { ext.to_ext_value()? } catch { e => fail .Doc(e) }
+    apply_pages_command(mut project, .SetProjectExt { r#namespace: zonda.doc.MOTION_EXT_NAMESPACE.clone(), value })?
+}
+
+fn tracks_of(project: zonda.doc.Project, composition_id: str) -> Vec<zonda.doc.Track> {
+    let .Some(composition) = project.compositions.get_view(composition_id) else { return [] }
+    if composition.body is .Timed { timeline } { timeline.tracks.clone() } else { [] }
+}
+
+/// The ids of what is in a timed composition, before a command that changes it, and the clips as they were.
+struct ItemsBefore { composition_id: str, clips: Set<str>, cut: Map<str, zonda.doc.Clip>, shapes: Set<str>, texts: Set<str> }
+
+/// What there is before `cmd`, or None when neither an item nor a camera moves or `cmd` neither brings items nor takes any away.
+fn items_before(project: zonda.doc.Project, cmd: zonda.proto.Command) -> Option<ItemsBefore> {
+    if !project.ext.contains(zonda.doc.MOTION_EXT_NAMESPACE) && !project.ext.contains(zonda.doc.CAMERA_EXT_NAMESPACE) { return .None }
+    let composition_id = match cmd {
+        .AddTrack { composition_id, .. } | .RemoveTrack { composition_id, .. } | .AddClip { composition_id, .. } | .RemoveClip { composition_id, .. }
+        | .SplitClip { composition_id, .. } | .RippleDelete { composition_id, .. } | .TranscriptCut { composition_id, .. }
+        | .AddTimedShape { composition_id, .. } | .RemoveTimedShape { composition_id, .. }
+        | .AddTimedText { composition_id, .. } | .RemoveTimedText { composition_id, .. } => composition_id.clone()
+        _ => return .None
+    }
+    .Some(items_in(project, composition_id))
+}
+
+fn items_in(project: zonda.doc.Project, composition_id: str) -> ItemsBefore {
+    let out = ItemsBefore { composition_id: composition_id.clone(), clips: Set.new(), cut: Map.new(), shapes: Set.new(), texts: Set.new() }
+    for track in tracks_of(project, composition_id) { for clip in track.clips { let _ = out.clips.insert(clip.id.clone()); out.cut.insert(clip.id.clone(), clip.clone()) } }
+    for shape in project.timed_shapes_for(composition_id) { let _ = out.shapes.insert(shape.id.clone()) }
+    for text in project.timed_texts_for(composition_id) { let _ = out.texts.insert(text.id.clone()) }
+    out
+}
+
+priv fn ItemsBefore.has(items: ItemsBefore, item: zonda.doc.MotionItem) -> bool {
+    match item.kind { .Clip => items.clips.contains(item.id), .Shape => items.shapes.contains(item.id), .Text => items.texts.contains(item.id) }
+}
+
+/// Follows `cmd` with the movement: what is gone loses it, a new item doesn't take over one that was left behind, and
+/// the parts of a clip share the clip's. None when nothing changes.
+fn follow_with_motion(mut project: zonda.doc.Project, cmd: zonda.proto.Command, before: ItemsBefore) -> Option<(zonda.proto.DiffOp, zonda.proto.DiffOp)> fails { EngineError } {
+    let id = before.composition_id
+    let old = kept_motions(project)?
+    let new = old.clone()
+    let now = items_in(project, id)
+    for item in old.items(id) { if !before.has(item) || !now.has(item) { new.set(id, item, .None) } }
+    for track in tracks_of(project, id) {
+        for clip in track.clips {
+            if !before.clips.contains(clip.id) { continue }
+            if old.of(id, .clip(clip.id)) is .Some(whole) { share_motion(mut new, id, whole, parts_of(track, clip.id, before, cmd)) }
+        }
+    }
+    if new == old { return .None }
+    .Some(store_motions(mut project, new)?)
+}
+
+/// The clip `base` and what was cut from it, first to last.
+fn parts_of(track: zonda.doc.Track, base: str, before: ItemsBefore, cmd: zonda.proto.Command) -> Vec<str> {
+    let parts: Vec<zonda.doc.Clip> = []
+    for clip in track.clips {
+        if clip.id == base || (!before.clips.contains(clip.id) && (came_from(clip.id, cmd) ?? "") == base) { parts.push(clip.clone()) }
+    }
+    parts.sort_by(|a, b| a.timeline_in.cmp(b.timeline_in))
+    [part.id.clone() for part in parts]
+}
+
+/// The clip that a new clip `id` was cut from.
+priv fn came_from(id: str, cmd: zonda.proto.Command) -> Option<str> {
+    match cmd {
+        .SplitClip { clip_id, new_clip_id, .. } => if id == new_clip_id { .Some(clip_id.clone()) } else { .None }
+        .RippleDelete { .. } | .TranscriptCut { .. } => ripple_base_id(id)
+        _ => .None
+    }
+}
+
+/// The first part keeps how the clip came in, the last how it went out, and all of them what it did in between.
+priv fn share_motion(mut ext: zonda.doc.AppliedMotionExt, composition_id: str, whole: zonda.doc.ItemMotion, parts: Vec<str>) {
+    if parts.len() < 2 { return }
+    for i in 0..parts.len() {
+        let own = zonda.doc.ItemMotion {
+            enter: if i == 0 { whole.enter } else { Option<zonda.doc.EdgeMotion>.None }
+            hold: whole.hold
+            leave: if i == parts.len() - 1 { whole.leave } else { Option<zonda.doc.EdgeMotion>.None }
+        }
+        ext.set(composition_id, .clip(parts[i]), if own.is_empty() { Option<zonda.doc.ItemMotion>.None } else { .Some(own) })
+    }
+}

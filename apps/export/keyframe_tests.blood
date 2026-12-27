@@ -1,0 +1,58 @@
+/// Keyframes in an MP4: every frame is the one that `render-frame` draws at the same tick.
+namespace export
+
+/// From `a` at the first of 30 frames to `b` at the last.
+priv fn kf_track(a: f32, b: f32, way: zonda.doc.Interpolation) -> Vec<zonda.doc.Keyframe<f32>> {
+    [zonda.doc.Keyframe { at: zonda.time.ZERO, value: a, interpolation: way }, zonda.doc.Keyframe { at: zonda.time.Ticks.new(29 * 23_520_000), value: b, interpolation: .Linear }]
+}
+
+test "a shape with keyframes on every property looks the same in an MP4 and in render-frame" {
+    provide {
+        NoopExportControl(), ExportFastFfi, frames.FramesFfi, mix.MixFfi, encode.EncodeFfi
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio
+    } {
+        let dir = std.r#test.TempDir.with_prefix("x0_keyframes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (canon, proj) = make_test_project(std.path.join(dir.path(), "proj"), "Keys")?
+        let frame = 23_520_000i64
+        proj.compositions.insert("film", zonda.doc.Composition { id: "film", name: "Film", body: .Timed { timeline: zonda.doc.Timeline {
+            width: 256, height: 144, background: zonda.doc.ColorRgba.from_u8(20, 40, 60, 255), frame_rate: zonda.time.FrameRate.new(30, 1)?, duration: zonda.time.Ticks.from_seconds(1)?, tracks: []
+        } } })
+        let card = zonda.doc.TimedShapeLayer {
+            id: "card", name: "Card", timeline_in: zonda.time.ZERO, duration: zonda.time.Ticks.new(30 * frame), visible: true, opacity: 1.0f32
+            transform: zonda.doc.Transform2D { x: 128.0f32, y: 72.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 }
+            shape: zonda.doc.ShapeLayer {
+                geometry: .Rect { width: 120.0f32, height: 60.0f32, corner_radius: 0.0f32 }, fill: .Solid(zonda.doc.ColorRgba.from_u8(240, 80, 40, 255))
+                stroke: .Some(zonda.doc.ShapeStroke { color: zonda.doc.ColorRgba.from_u8(255, 255, 255, 255), width: 4.0f32 })
+            }
+        }
+        let still = proj.clone()
+        still.add_timed_shape("film", card.clone())?
+        card.keyframes = zonda.doc.ShapeKeyframes {
+            x: kf_track(60.0f32, 190.0f32, .EaseInOut), y: kf_track(50.0f32, 90.0f32, .EaseOut)
+            scale_x: kf_track(0.4f32, 1.2f32, .CubicBezier { x1: 0.34f32, y1: 1.56f32, x2: 0.64f32, y2: 1.0f32 }), scale_y: kf_track(0.6f32, 1.4f32, .EaseIn)
+            rotation: kf_track(0.0f32, 90.0f32, .Linear), opacity: kf_track(0.4f32, 1.0f32, .Linear)
+            fill_color: [
+                zonda.doc.Keyframe { at: zonda.time.ZERO, value: zonda.doc.ColorRgba.from_u8(240, 80, 40, 255), interpolation: .Linear }
+                zonda.doc.Keyframe { at: zonda.time.Ticks.new(29 * frame), value: zonda.doc.ColorRgba.from_u8(40, 200, 120, 255), interpolation: .Linear }
+            ]
+            stroke_width: kf_track(0.0f32, 10.0f32, .Linear), corner_radius: kf_track(0.0f32, 30.0f32, .Linear)
+        }
+        proj.add_timed_shape("film", card)?
+        let _ = zonda.doc.save_project_dir(canon, proj)?
+        let gpu = render.OffscreenGpu.new()?
+        defer gpu.close()
+        let .Completed(done) = run_timed_mp4_export(mut gpu, TimedMp4ExportRequest { project_dir: canon.clone(), project: proj.clone(), composition_id: "film", output_width: 256, output_height: 144, rel_out: "film.mp4" })? else { assert false; return }
+        for n in [0i64, 1, 7, 15, 22, 29] {
+            let at = zonda.time.Ticks.new(n * frame)
+            let want = render_project_frame(mut gpu, FrameRenderRequest { project_dir: canon.clone(), project: proj.clone(), composition_id: .Some("film"), time: at })?
+            let rest = render_project_frame(mut gpu, FrameRenderRequest { project_dir: canon.clone(), project: still.clone(), composition_id: .Some("film"), time: at })?
+            let got = frames.decode_frame_at(done.encode_report.output_path, at)?
+            let picture = render.RgbaImageBuffer.new(got.width, got.height, got.to_rgba8()?)?
+            let same = render.compare_rgba_images(want.image, picture)?.psnr_db
+            assert same > 28.0
+            assert render.compare_rgba_images(rest.image, picture)?.psnr_db < same
+        }
+    }
+}

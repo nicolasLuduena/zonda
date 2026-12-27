@@ -1,11 +1,12 @@
-/// Voiceover (`audio_synth`) plugin discovery and request validation for Copy Docs (U11),
-/// ported from `crates/zonda-ui/src/copy_doc_editor.rs` and `crates/zonda-proto/src/audio_synth.rs`.
-/// Social copy guides and starter templates are omitted per #213.
+/// Voiceover (`audio_synth`) and Social Copy Helpers plugin discovery and request validation for
+/// Copy Docs.
 namespace zonda_ui.panels.copy_docs
 
-priv const MAX_PACK_ID_LEN: u64 = 128u64
 priv const MAX_CATALOG_TOOLS: u64 = 64u64
 priv const MAX_RAW_TOOLS_SCAN: u64 = 256u64
+/// Maximum byte length accepted for a `/v1/plugins` response before JSON decoding (2 MiB).
+pub const MAX_PLUGINS_RESPONSE_BYTES: u64 = 2u64 * 1024u64 * 1024u64
+priv const MAX_PLUGINS_RESPONSE_DEPTH: u64 = 64u64
 
 /// Maximum UTF-8 byte length accepted for inline voiceover synthesis text (64 KiB).
 pub const MAX_AUDIO_SYNTH_TEXT_BYTES: u64 = 64u64 * 1024u64
@@ -16,28 +17,20 @@ pub const MIN_AUDIO_SYNTH_SPEED: f32 = 0.25
 /// Maximum allowed playback/speech speed multiplier for voiceover synthesis.
 pub const MAX_AUDIO_SYNTH_SPEED: f32 = 4.0
 
-/// Validates a plugin / media tool identifier, matching `brand_presets::validate_pack_id` in Rust.
+/// Validates a plugin / media tool / social copy identifier via the shared plugin rule.
 pub fn validate_pack_id(id: str) -> Result<(), str> {
-    if id.is_empty() || id.len() > MAX_PACK_ID_LEN {
-        return .Err("pack identifier must be 1..=128 bytes")
-    }
-    if id.contains("..") || id.starts_with(".") || id.ends_with(".") {
-        return .Err("pack identifier cannot contain relative dot segments")
-    }
-    if id.contains("/") || id.contains("\\") {
-        return .Err("pack identifier cannot contain path separators")
-    }
-    for cp in id.chars() {
-        if zonda.doc.is_unicode_whitespace(cp) || zonda.doc.is_control(cp) || cp == 0u32 {
-            return .Err("pack identifier cannot contain whitespace or control characters")
-        }
+    if (try zonda.plugins.validate_social_copy_identifier(id, "pack.id")).is_err() {
+        return .Err("invalid pack identifier")
     }
     .Ok(())
 }
 
-/// Discovered `audio_synth` tool identifiers returned by `GET /v1/plugins` or `POST /v1/plugins/reload`.
+/// Discovered Social Copy guides, starter templates, and `audio_synth` tool identifiers
+/// returned by `GET /v1/plugins` or `POST /v1/plugins/reload`.
 @derive(Eq, Show)
 pub struct SocialCopyCatalog {
+    pub copy_guides: Vec<CopyGuideItem> = []
+    pub copy_templates: Vec<CopyTemplateItem> = []
     priv audio_synth_tool_ids: Vec<str> = []
 }
 
@@ -46,12 +39,21 @@ pub fn SocialCopyCatalog.new() -> SocialCopyCatalog {
 }
 
 /// Parses `/v1/plugins` JSON into a deterministically ordered `SocialCopyCatalog`,
-/// validating bounds and filtering hostile or malformed entries without panicking.
+/// enforcing pre-decode size & depth bounds and filtering hostile or malformed entries without panicking.
 pub fn SocialCopyCatalog.from_plugins_json(raw_json: str) -> Result<SocialCopyCatalog, str> {
+    if raw_json.len() > MAX_PLUGINS_RESPONSE_BYTES {
+        return .Err("plugins payload exceeds maximum allowed size")
+    }
+    if !zonda.doc.check_json_depth(std.bytes.of_str(raw_json).view_of(), MAX_PLUGINS_RESPONSE_DEPTH) {
+        return .Err("plugins payload JSON nesting depth exceeds limit")
+    }
     let val = try { std.json.Value.parse(raw_json)? } catch { _ => return .Err("plugins payload must be valid JSON") }
     if !val.is_object() {
         return .Err("plugins payload must be a JSON object")
     }
+
+    let copy_guides = parse_copy_guides_from_plugins_val(val)
+    let copy_templates = parse_copy_templates_from_plugins_val(val)
 
     let ids: Vec<str> = []
     let first: Option<str> = .None
@@ -80,7 +82,11 @@ pub fn SocialCopyCatalog.from_plugins_json(raw_json: str) -> Result<SocialCopyCa
     }
     ids.sort()
     if first is .Some(id) && ids.find_index(|one| one == id) is .Some(at) { zonda_ui.panels.generate.put_first(mut ids, at) }
-    .Ok(SocialCopyCatalog { audio_synth_tool_ids: move ids })
+    .Ok(SocialCopyCatalog {
+        copy_guides: move copy_guides,
+        copy_templates: move copy_templates,
+        audio_synth_tool_ids: move ids,
+    })
 }
 
 /// Returns `true` when at least one valid `MediaToolKind::AudioSynth` plugin is discovered.

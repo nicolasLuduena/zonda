@@ -684,6 +684,10 @@ test "a duplicate has all of the output in it, and a delete leaves nothing behin
     let p = make_two_comp_project()?
     let track = zonda.doc.AudioTrack { id: "music", name: "Music", gain: 1.0f32, clips: [] }
     p.audio_tracks.insert("comp-2", [move track])
+    p.timed_texts.insert("comp-2", [zonda.doc.TimedTextLayer {
+        id: "title", name: "Title", timeline_in: zonda.time.ZERO, duration: zonda.time.Ticks.from_seconds(2)?, visible: true, opacity: 1.0f32, transform: zonda.doc.Transform2D.identity(), text: "Hello", language: "en"
+        style: zonda.doc.TextStyle { font_family: "Inter", font_size: 40.0f32, font_weight: 700, color: zonda.doc.ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8), alignment: .Center }
+    }])
     if p.deliverables.get_view("deliv-b") is .Some(d) {
         p.deliverables.insert("deliv-b", zonda.doc.Deliverable { copy_docs: [zonda.doc.CopyDoc { id: "post", title: "Post", path: "docs/post.md" }], ..d.to_owned() })
     }
@@ -696,8 +700,9 @@ test "a duplicate has all of the output in it, and a delete leaves nothing behin
     assert made.deliverable_id == "deliv-1" && made.composition_id == "comp-3"
     let kinds: Vec<str> = []
     for c in made.transaction.commands { kinds.push(c.tag_name()) }
-    assert kinds == ["create_composition", "create_deliverable", "add_audio_track", "create_copy_doc"]
-    if made.transaction.commands[3] is .CreateCopyDoc { deliverable_id, copy_doc, content } {
+    assert kinds == ["create_composition", "create_deliverable", "add_audio_track", "add_timed_text", "create_copy_doc"]
+    assert made.transaction.commands[3] is .AddTimedText { composition_id, text_layer, .. } && composition_id == "comp-3" && text_layer.text == "Hello"
+    if made.transaction.commands[4] is .CreateCopyDoc { deliverable_id, copy_doc, content } {
         assert deliverable_id == "deliv-1" && copy_doc.path == "docs/deliv-1-post.md" && copy_doc.title == "Post" && content == "Words"
     } else { assert false }
 
@@ -800,6 +805,20 @@ test "a duplicate takes along its effects, the look of its captions and the plat
     ext.layer_filters.insert("comp-1", move pages)
     zonda.doc.write_shader_effects_ext(mut p, ext)?
     p.ext.insert("zonda.platform_preset.comp-1", "{\"name\":\"Square\"}")
+    let moves = zonda.doc.AppliedMotionExt {}
+    let fades = zonda.doc.ItemMotion { enter: .Some(zonda.doc.EdgeMotion { kind: .Fade }) }
+    moves.set("comp-1", .text("title"), .Some(fades))
+    // Of a composition that is gone, by the id that the copy gets.
+    moves.set("comp-3", .text("old"), .Some(fades))
+    if moves.to_ext_value()? is .Some(json) { p.ext.insert(zonda.doc.MOTION_EXT_NAMESPACE.clone(), json) }
+
+    let cameras = zonda.doc.AppliedCameraExt {}
+    let zooms = zonda.doc.CameraMotion { preset: .Some(zonda.doc.CameraPreset { kind: .ZoomIn }) }
+    let sways = zonda.doc.CameraMotion { drift: .Some(zonda.doc.CameraDrift { seed: 5 }) }
+    cameras.set("comp-1", .None, .Some(zooms.clone()))
+    cameras.set("comp-1", .Some("clip"), .Some(sways.clone()))
+    cameras.set("comp-3", .Some("old"), .Some(sways.clone()))
+    if cameras.to_ext_value()? is .Some(json) { p.ext.insert(zonda.doc.CAMERA_EXT_NAMESPACE.clone(), json) }
 
     let none: Map<str, str> = Map.new()
     let made = build_duplicate_deliverable_transaction(p, none, "deliv-a", "Alpha copy", "Duplicate")?
@@ -810,10 +829,14 @@ test "a duplicate takes along its effects, the look of its captions and the plat
         if c is .CreateComposition { composition } { q.compositions.insert(composition.id.clone(), composition.clone()) }
         if c is .SetProjectExt { r#namespace: key, value: .Some(json) } { q.ext.insert(key.clone(), json.clone()); sets += 1 }
     }
-    assert sets == 2 && made.composition_id == "comp-3"
+    assert sets == 4 && made.composition_id == "comp-3"
     let .Some(effects) = zonda.doc.read_shader_effects_ext(q)? else { assert false; return }
     assert effects.layer_filters.get_cloned("comp-3") is .Some(copy) && effects.layer_filters.get_cloned("comp-1") == .Some(copy)
     assert q.ext.lookup("zonda.platform_preset.comp-3") == .Some("{\"name\":\"Square\"}")
+    assert zonda.doc.read_motion_ext(q)? is .Some(all) && all.items("comp-3") == [.text("title")] && all.of("comp-3", .text("title")) == .Some(fades) && all.items("comp-1") == [.text("title")]
+    assert zonda.doc.read_camera_ext(q)? is .Some(seen) && seen.of("comp-3", .None) == .Some(zooms.clone()) && seen.of("comp-3", .Some("clip")) == .Some(sways) && seen.clip_ids("comp-3") == ["clip"] && seen.clip_ids("comp-1") == ["clip"]
+    let _ = p.ext.remove(zonda.doc.MOTION_EXT_NAMESPACE)
+    let _ = p.ext.remove(zonda.doc.CAMERA_EXT_NAMESPACE)
     // An older project still speaks of compositions that are gone, one of them by the id that the copy gets.
     let old = p.clone()
     let stale = ext.clone()
@@ -822,11 +845,16 @@ test "a duplicate takes along its effects, the look of its captions and the plat
     stale.shaders.insert("cut", zonda.doc.ShaderAsset { id: "cut", name: "Cut", kind: .Transition, source: .Inline { wgsl: "fn fs_transition() {}" }, sha256: .None, params: [] })
     stale.transitions.insert("comp-3", [move cut])
     old.ext.insert(zonda.doc.SHADER_EFFECTS_EXT_NAMESPACE.clone(), stale.to_ext_value()?)
+    // The only camera that is left is that of such a composition.
+    let left = zonda.doc.AppliedCameraExt {}
+    left.set("comp-3", .None, .Some(zooms.clone()))
+    if left.to_ext_value()? is .Some(json) { old.ext.insert(zonda.doc.CAMERA_EXT_NAMESPACE.clone(), json) }
     let bus = zonda.engine.CommandBus.new(move old)?
     // In full, because the package doesn't depend on the engine, and mustn't.
     let copied = build_duplicate_deliverable_transaction(zonda.engine.CommandBus.project(bus), none, "deliv-a", "Alpha copy", "Duplicate")?
     let _ = zonda.engine.CommandBus.commit(mut bus, copied.transaction, "2026-12-25T00:00:00Z")?
     let .Some(cleaned) = zonda.doc.read_shader_effects_ext(zonda.engine.CommandBus.project(bus))? else { assert false; return }
+    assert !zonda.engine.CommandBus.project(bus).ext.contains(zonda.doc.CAMERA_EXT_NAMESPACE)
     assert cleaned.layer_filters.get_cloned("comp-3") == ext.layer_filters.get_cloned("comp-1")
     assert cleaned.layer_filters.len() == 2 && cleaned.transitions.is_empty()
     // An output with nothing of its own there changes none of it.

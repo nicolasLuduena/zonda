@@ -1,0 +1,141 @@
+/// The text over a film in the timeline. Here each one is a clip of a track that no project has, so what picks,
+/// moves, trims and splits a clip does the same to a text, and only the commands that come out are others. Texts may
+/// lie over one another in time, so none of them stands in another's way.
+namespace zonda_ui.panels.timeline
+
+/// The track that they are on. No track of a project is called so, for an id is never empty.
+pub const TEXT_TRACK_ID: str = ""
+
+/// What a bar and a row of a list say for a text: its first words, or its name when it has none.
+pub fn text_title(project: zonda.doc.Project, text: zonda.doc.TimedTextLayer) -> str {
+    let words = match (try text.resolve(project.variables)) { .Ok((now, _)) => now, .Err(_) => text.text.clone() }
+    for line in words.split("\n") { if line.trim() != "" { return "${line.trim()}" } }
+    text.name.clone()
+}
+
+/// A text as a clip. Its source starts where it does, so its start can be pulled back to that of the film.
+priv fn text_clip(project: zonda.doc.Project, text: zonda.doc.TimedTextLayer) -> Option<zonda.doc.Clip> {
+    let .Ok(one) = (try zonda.time.Rational.new(1, 1)) else { return .None }
+    .Some(zonda.doc.Clip {
+        id: text.id.clone(), name: text_title(project, text), media_id: "", timeline_in: text.timeline_in, duration: text.duration
+        source_in: text.timeline_in, playback_rate: one, opacity: text.opacity, transform: text.transform
+    })
+}
+
+/// All texts of a film as one track, the lowest first. None when it has no text.
+pub fn text_track(project: zonda.doc.Project, composition_id: str) -> Option<zonda.doc.Track> {
+    let clips: Vec<zonda.doc.Clip> = []
+    for text in project.timed_texts_for(composition_id) { if text_clip(project, text) is .Some(clip) { clips.push(clip) } }
+    if clips.is_empty() { return .None }
+    .Some(zonda.doc.Track { id: TEXT_TRACK_ID, name: "", kind: .Overlay, visible: true, clips: move clips })
+}
+
+/// A film with the track of its texts before its own tracks. A project can't be made of it.
+pub fn with_text_track(project: zonda.doc.Project, composition_id: str, timeline: zonda.doc.Timeline) -> zonda.doc.Timeline {
+    let .Some(texts) = text_track(project, composition_id) else { return timeline.clone() }
+    let tracks: Vec<zonda.doc.Track> = [texts]
+    for track in timeline.tracks { tracks.push(track.clone()) }
+    zonda.doc.Timeline { tracks: move tracks, ..timeline.clone() }
+}
+
+pub fn find_text(project: zonda.doc.Project, composition_id: str, text_id: str) -> Option<zonda.doc.TimedTextLayer> {
+    for text in project.timed_texts_for(composition_id) { if text.id == text_id { return .Some(text.clone()) } }
+    .None
+}
+
+/// Lanes for the texts or the shapes, as few as show each of them whole: the first lane that is free takes the next one.
+priv fn lanes_over_film(project: zonda.doc.Project, composition_id: str, track_id: str, duration: zonda.time.Ticks) -> Vec<TimelineLaneView> {
+    let lanes: Vec<TimelineLaneView> = []
+    let .Some(track) = track_over_film(project, composition_id, track_id) else { return lanes }
+    let lane_kind = if track_id == SHAPE_TRACK_ID { TimelineLaneKind.Shape } else { TimelineLaneKind.Text }
+    let keyed: Map<str, Vec<zonda.time.Ticks>> = Map.new()
+    if lane_kind is .Shape { for shape in project.timed_shapes_for(composition_id) { if !shape.keyframes.is_empty() { keyed.insert(shape.id.clone(), key_ticks(shape.keyframes)) } } }
+    let order: Vec<u64> = [i for i in 0..track.clips.len()]
+    order.sort_by(|a, b| match track.clips[a].timeline_in.cmp(track.clips[b].timeline_in) { .Equal => a.cmp(b), other => other })
+    let ends: Vec<i64> = []
+    for i in order {
+        let clip = track.clips[i]
+        let at: u64 = 0
+        while at < lanes.len() && ends[at] > clip.timeline_in.value { at += 1 }
+        if at == lanes.len() {
+            lanes.push(TimelineLaneView { lane_kind, track_id: .Some(track_id.clone()), track_name: .None, visible_or_unmuted: true, clips: [] })
+            ends.push(0)
+        }
+        lanes[at].clips.push(TimelineClipView { keys: keyed.lookup(clip.id) ?? [], ..clip_to_view(track, clip, lane_kind, duration) })
+        ends[at] = clip.timeline_in.value.saturating_add(clip.duration.value)
+    }
+    lanes
+}
+
+/// Where a text is on the timeline from now on. None for a locked one.
+priv fn place_text(project: zonda.doc.Project, composition_id: str, text_id: str, timeline_in: Option<zonda.time.Ticks>, duration: Option<zonda.time.Ticks>, tx_label: str) -> Option<zonda.proto.Transaction> {
+    let .Some(text) = find_text(project, composition_id, text_id) else { return .None }
+    if text.locked { return .None }
+    make_single_tx(tx_label, .UpdateTimedText { composition_id: composition_id.clone(), text_id: text_id.clone(), timeline_in, duration })
+}
+
+/// The text ends at `split_at`, and one like it, right above, begins there.
+priv fn split_text(project: zonda.doc.Project, composition_id: str, text_id: str, split_at: zonda.time.Ticks, new_id: str, tx_label: str) -> Option<zonda.proto.Transaction> {
+    let texts = project.timed_texts_for(composition_id)
+    let .Some(at) = texts.find_index(|t| t.id == text_id) else { return .None }
+    let text = texts[at]
+    if text.locked || texts.len() >= zonda.doc.MAX_TIMED_TEXTS_PER_COMPOSITION { return .None }
+    let .Ok(left) = (try split_at.checked_sub(text.timeline_in)) else { return .None }
+    let .Ok(right) = (try text.duration.checked_sub(left)) else { return .None }
+    let rest = zonda.doc.TimedTextLayer { id: new_id.clone(), timeline_in: split_at, duration: right, ..text.clone() }
+    let commands: Vec<zonda.proto.Command> = [
+        .UpdateTimedText { composition_id: composition_id.clone(), text_id: text_id.clone(), duration: .Some(left) },
+        .AddTimedText { composition_id: composition_id.clone(), text_layer: rest, index: .Some(at + 1) },
+    ]
+    for one in shared_movement(project, composition_id, .text(text_id), .text(new_id)) { commands.push(one.clone()) }
+    match (try zonda.proto.Transaction.new(tx_label, move commands)) { .Ok(tx) => .Some(move tx), .Err(_) => .None }
+}
+
+/// What follows a text stays where it is: a text leaves no gap in a film.
+priv fn remove_text(project: zonda.doc.Project, composition_id: str, text_id: str, tx_label: str) -> Option<zonda.proto.Transaction> {
+    let .Some(text) = find_text(project, composition_id, text_id) else { return .None }
+    if text.locked { return .None }
+    make_single_tx(tx_label, .RemoveTimedText { composition_id: composition_id.clone(), text_id: text_id.clone() })
+}
+
+// ---- A new one
+
+/// How long a new text shows.
+priv const NEW_TEXT_TICKS: i64 = 3i64 * zonda.time.TICKS_PER_SECOND
+/// Less room than this at the end of a film is none.
+priv const LEAST_TEXT_TICKS: i64 = zonda.time.TICKS_PER_SECOND / 2
+/// How high the letters are, and how wide a line may get, as a part of the picture.
+priv const NEW_TEXT_HIGH: f32 = 0.08
+/// The least and the most that it is then, in pixels of the film.
+priv const NEW_TEXT_LIMITS: (f32, f32) = (8.0, 512.0)
+priv const NEW_TEXT_WIDE: f32 = 0.8
+
+/// A title in the middle of the picture, from the playhead on. It comes with its id, to pick it. None when the open
+/// output is no film, or holds as many texts as it can.
+pub fn new_text(desk: zonda_ui.Desk) -> Option<(str, zonda_ui.Choice)> {
+    let .Some(m) = desk.mirror else { return .None }
+    let .Some(comp_id) = desk.active_composition_id() else { return .None }
+    let .Some(timeline) = get_timed_timeline(m.project, comp_id) else { return .None }
+    let all = timeline.duration.value
+    let texts = m.project.timed_texts_for(comp_id)
+    if all <= 0 || texts.len() >= zonda.doc.MAX_TIMED_TEXTS_PER_COMPOSITION { return .None }
+    let long = std.num.min(NEW_TEXT_TICKS, all)
+    // At the end of the film it ends with it.
+    let from = std.num.clamp(desk.playhead.value, 0, all)
+    if all - from < LEAST_TEXT_TICKS { from = all - long }
+    let n: u64 = 1
+    while texts.any(|t| t.id == "text-$n") { n += 1 }
+    let id = "text-$n"
+    let (w, h) = (timeline.width.to_f32(), timeline.height.to_f32())
+    let letters = std.f32.round(std.f32.clamp(std.num.min(w, h) * NEW_TEXT_HIGH, NEW_TEXT_LIMITS.0, NEW_TEXT_LIMITS.1))
+    let words = desk.say("timed-text-new-words")
+    let text = zonda.doc.TimedTextLayer {
+        id: id.clone(), name: desk.say("timed-text-name"), timeline_in: zonda.time.Ticks.new(from), duration: zonda.time.Ticks.new(std.num.min(long, all - from)), visible: true, opacity: 1.0
+        transform: zonda.doc.Transform2D { x: w / 2.0, y: h / 2.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 }
+        text: words, language: desk.i18n.active_locale_tag()
+        style: zonda.doc.TextStyle { font_family: "Liberation Sans", font_size: letters, font_weight: 700, color: zonda.doc.ColorRgba.from_u8(255, 255, 255, 255), alignment: .Center, max_width: .Some(std.f32.round(w * NEW_TEXT_WIDE)) }
+    }
+    let label = desk.say("timeline-text-add")
+    let .Some(choice) = zonda_ui.Choice.of(TAG_ADD_TEXT, label, make_single_tx(label, .AddTimedText { composition_id: comp_id, text_layer: move text })) else { return .None }
+    .Some((id, choice))
+}

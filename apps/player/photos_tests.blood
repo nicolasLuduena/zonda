@@ -184,7 +184,7 @@ test "a film that ends with a photo stops on it, and shows it where it is pulled
         assert render.compare_rgba_images(on_screen(mut f, sh)?, last)?.max_channel_delta == 0
 
         let to = zonda.doc.Transform2D { x: 220.0f32, y: 110.0f32, scale_x: 2.0f32, scale_y: 2.0f32, rotation_deg: 0.0f32 }
-        f.lay(.Some(LaidClip { track: "a", clip: "p3", transform: to }))
+        f.lay(.Some(LaidClip { on: .Clip { track: "a", id: "p3" }, transform: to }))
         assert f.is_busy() && f.pump(p, view, mut sh, START + 31 * HZ120, HZ120)
         let q = p.clone()
         if q.compositions.lookup("show") is .Some(held) && held.body is .Timed { timeline: kept } {
@@ -203,6 +203,82 @@ test "a film that ends with a photo stops on it, and shows it where it is pulled
         f.close(mut sh)
         reference.close()
         sh.close()
+    }
+}
+
+test "a title over a film that stands still shows where it is pulled to, and wraps as its side is pulled" {
+    provide {
+        Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio
+    } {
+        let td = std.r#test.TempDir.with_prefix("film_title_pull")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let p = photo_show(dir, ["crossfade", "crossfade", "crossfade"])?
+        // The title has the id of a photo: only the one that is pulled moves.
+        p.add_timed_text("show", title("p3", ms(2000), ms(1000)))?
+        let sh = window()
+        let reference = Reference.open(dir, p)?
+        let view = FilmView.whole(320, 180)
+        let f = Film.open(p, dir, "show", SLOT, .Off, true)?
+        f.seek(ms(2900))
+        f.pump(p, view, mut sh, START, HZ120)
+        let to = zonda.doc.Transform2D { x: 200.0f32, y: 120.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 }
+        f.lay(.Some(LaidClip { on: .Text("p3"), transform: to, max_width: .Some(60.0f32) }))
+        f.pump(p, view, mut sh, START + HZ120, HZ120)
+        let q = p.clone()
+        let moved = title("p3", ms(2000), ms(1000))
+        moved.transform = to
+        moved.style.max_width = .Some(60.0f32)
+        q.timed_texts.insert("show", [moved])
+        let pulled = reference.at(dir, q, "show", seen_at(ms(2900), f.duration()), view)?
+        assert render.compare_rgba_images(pulled, reference.at(dir, p, "show", seen_at(ms(2900), f.duration()), view)?)?.max_channel_delta > 0
+        assert render.compare_rgba_images(on_screen(mut f, sh)?, pulled)?.max_channel_delta == 0
+        f.close(mut sh)
+        reference.close()
+        sh.close()
+    }
+}
+
+test "a title that is pulled moves alone, though a caption and a photo have its id" {
+    let put = zonda.doc.Transform2D.identity()
+    let words = zonda.doc.EvaluatedTextLayer { layer_id: "same", text: "Hi", language: "en", style: title("same", ms(0), ms(1)).style, transform: put, opacity: 1.0f32 }
+    let frame = empty_frame(zonda.doc.Project.new("Film", "2026-12-26T10:00:00Z")?, "none")
+    frame.layers = [
+        .Text(zonda.doc.EvaluatedTextLayer { caption_track: .Some("captions"), ..words.clone() })
+        .Image(zonda.doc.EvaluatedImageLayer { layer_id: "same", media_id: "m", asset_path: "assets/a.png", source_width: 4, source_height: 4, transform: put, opacity: 1.0f32 })
+        .Text(words)
+    ]
+    let to = zonda.doc.Transform2D { x: 9.0f32, ..put }
+    lay_in(mut frame, LaidClip { on: .Text("same"), transform: to, max_width: .Some(60.0f32) })
+    assert frame.layers[0] is .Text(caption) && caption.transform == put && caption.style.max_width != .Some(60.0f32)
+    assert frame.layers[1] is .Image(photo) && photo.transform == put
+    assert frame.layers[2] is .Text(pulled) && pulled.transform == to && pulled.style.max_width == .Some(60.0f32)
+}
+
+test "a shape, a photo and a title of one id are each pulled alone, in a transition and in a matte too" {
+    let put = zonda.doc.Transform2D.identity()
+    let to = zonda.doc.Transform2D { x: 9.0f32, ..put }
+    let photo = zonda.doc.EvaluatedImageLayer { layer_id: "same", media_id: "m", asset_path: "assets/a.png", source_width: 4, source_height: 4, transform: put, opacity: 1.0f32 }
+    let pulls: Vec<(LaidItem, [bool; 3])> = [(.Shape("same"), [true, false, false]), (.Clip { track: "v", id: "same" }, [false, true, false]), (.Text("same"), [false, false, true])]
+    for (on, moves) in pulls {
+        let frame = empty_frame(zonda.doc.Project.new("Film", "2026-12-26T10:00:00Z")?, "none")
+        let shape = box("same", ms(0), ms(1))
+        frame.layers = [
+            .Shape(zonda.doc.EvaluatedShapeLayer { layer_id: "same", shape: shape.shape, transform: put, opacity: 1.0f32 })
+            .Image(photo.clone())
+            .Text(zonda.doc.EvaluatedTextLayer { layer_id: "same", text: "Hi", language: "en", style: title("same", ms(0), ms(1)).style, transform: put, opacity: 1.0f32 })
+        ]
+        frame.matte_sources = [zonda.doc.EvaluatedMatteSource { layer: .Image(photo.clone()), matte: .None }]
+        let l = LaidClip { on: on.clone(), transform: to }
+        lay_in(mut frame, l)
+        assert frame.layers[0] is .Shape(s) && (s.transform == to) == moves[0]
+        assert frame.layers[1] is .Image(i) && (i.transform == to) == moves[1]
+        assert frame.layers[2] is .Text(t) && (t.transform == to) == moves[2]
+        assert frame.matte_sources[0].layer is .Image(i) && (i.transform == to) == moves[1]
+        let source = zonda.doc.EvaluatedVisualSource.Image(photo.clone())
+        lay_source(mut source, l)
+        assert source is .Image(i) && (i.transform == to) == moves[1]
     }
 }
 
