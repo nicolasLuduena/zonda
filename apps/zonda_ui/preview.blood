@@ -73,6 +73,8 @@ struct PointedFor { place: PreviewPlace, look: PreviewLook, loaded: u64, at: zon
 
 /// Who wants which preview now.
 priv struct Wished { from: PanelId, label: str, ask: PreviewAsk, place: PreviewPlace, shown: bool = false
+    /// The part that it goes through, and since when.
+    plays: Option<PlayedPart> = .None, since_ns: Option<u64> = .None
     /// The daemon had another state, or was busy. It is asked again at `retry_at`, after `tries` times.
     missed: bool = false, retry_at: Option<u64> = .None, tries: u64 = 0
 }
@@ -112,6 +114,8 @@ const PICTURE_REST_NS: u64 = 1_000_000_000
 /// is asked when somebody points at the same thing again, or when the project changes.
 const RETRY_NS: u64 = 300_000_000
 const MOST_RETRIES: u64 = 3
+/// How long a part that plays stays at its end.
+priv const PLAY_REST_NS: u64 = 400_000_000
 /// How many answers one pump takes in at most, so that a panel which answers every refusal with a new
 /// wish can't hold the window.
 priv const MOST_ANSWERS: u64 = 8
@@ -229,13 +233,13 @@ priv fn Shell.note_versions(mut s: Shell, w: ui.Scene<Msg>) -> bool {
 /// Does `Ask.Preview`. The last preview stays on the screen until this one is there, so that going down
 /// a list doesn't flicker. Nothing happens while the film plays or something is being dragged or masked:
 /// those need the canvas for the real project.
-fn Shell.start_preview(mut s: Shell, from: PanelId, label: str, change: zonda.client.PreviewChange) {
+fn Shell.start_preview(mut s: Shell, from: PanelId, label: str, change: zonda.client.PreviewChange, plays: Option<PlayedPart> = .None) {
     let .Some(m) = s.desk.mirror else { return }
     if !s.desk.is_connected() || s.panels.player.playing || s.panels.canvas.manipulation.is_dragging() || s.panels.timeline.is_dragging() || s.desk.over_canvas == .Some(.Mask) { return }
-    let ask = PreviewAsk { project_dir: m.project_dir.clone(), revision: m.revision, loaded: s.desk.loaded, change: change.clone(), look: s.look(), at: s.panels.player.position() }
-    let same = if s.previews.wished is .Some(w) { w.ask == ask && w.label == label && !w.missed } else { false }
+    let ask = PreviewAsk { project_dir: m.project_dir.clone(), revision: m.revision, loaded: s.desk.loaded, change: change.clone(), look: s.look(), at: if plays is .Some(part) { s.first_moment(part) } else { s.panels.player.position() } }
+    let same = if s.previews.wished is .Some(w) { (w.ask == ask || w.plays is .Some(_) && w.plays == plays && w.ask == PreviewAsk { at: w.ask.at, ..ask.clone() }) && w.label == label && !w.missed } else { false }
     if same { s.previews.by_pointing = false; return }
-    s.wish_preview(Wished { from, label: label.clone(), ask: move ask, place: s.place() })
+    s.wish_preview(Wished { from, label: label.clone(), ask: move ask, place: s.place(), plays })
     s.previews.by_pointing = false
     let left = std.mem.replace(mut s.previews.left, Preview {})
     if !s.desk.is_previewing() && left.mirror is .Some(was) && was.project_dir == m.project_dir && was.revision == m.revision { s.set_preview(move left) }
@@ -323,10 +327,11 @@ fn Shell.keep_preview(mut s: Shell) {
         && m.project_dir == w.ask.project_dir && s.look() == w.ask.look
     let same_state = m.revision == w.ask.revision && s.desk.loaded == w.ask.loaded
     if !holds || !same_state && w.shown { s.end_preview(); return }
-    let at = s.panels.player.position()
+    // One that plays is asked for its own moments, wherever the playhead is.
+    let at = if w.plays is .Some(_) { w.ask.at } else { s.panels.player.position() }
     if same_state && at == w.ask.at { return }
     let anew = Wished {
-        from: w.from, label: w.label.clone(), place: w.place.clone()
+        from: w.from, label: w.label.clone(), place: w.place.clone(), plays: w.plays, since_ns: w.since_ns
         ask: PreviewAsk { revision: m.revision, loaded: s.desk.loaded, at, project_dir: w.ask.project_dir.clone(), change: w.ask.change.clone(), look: w.ask.look.clone() }
     }
     // What is still on the screen, of this wish or the one before it, was made for the old state.
@@ -346,6 +351,35 @@ fn Shell.retry_preview(mut s: Shell, now_ns: u64) {
     let .Some(at) = again.retry_at else { again.retry_at = .Some(now_ns + RETRY_NS); s.previews.wished = .Some(move again); return }
     if now_ns < at { return }
     s.wish_preview(Wished { missed: false, retry_at: .None, tries: again.tries + 1, ..move again })
+}
+
+/// Where a part that plays begins, or the one moment of it that shows where nothing may move.
+priv fn Shell.first_moment(s: Shell, part: PlayedPart) -> zonda.time.Ticks { if s.stands_still() { part.still } else { part.from } }
+
+/// Without a window the picture is asked for once, and somebody may have asked for less movement.
+priv fn Shell.stands_still(s: Shell) -> bool { s.desk.headless || s.desk.reduce_motion }
+
+/// Whether a preview goes through a part of the film now.
+fn Shell.plays_preview(s: Shell) -> bool { !s.stands_still() && s.previews.wished is .Some(w) && w.plays is .Some(_) && w.shown }
+
+/// Asks for the next moment of a preview that plays, once the last one is on the screen: as many as the machine makes,
+/// and never two at a time. The clock says which, so that it is as fast as the film will be.
+fn Shell.play_preview(mut s: Shell, now_ns: u64) {
+    if s.previews.waiting || !s.plays_preview() { return }
+    let .Some(w) = s.previews.wished else { return }
+    let .Some(part) = w.plays else { return }
+    let since = w.since_ns ?? now_ns
+    let next = Wished { since_ns: .Some(since), ..w.clone() }
+    next.ask.at = part.moment(if now_ns > since { now_ns - since } else { 0 })
+    if next.ask.at == w.ask.at { s.previews.wished = .Some(move next); return }
+    s.wish_preview(move next)
+}
+
+/// Where the part is after `ns`. It begins anew at its end, after a short rest there.
+fn PlayedPart.moment(p: PlayedPart, ns: u64) -> zonda.time.Ticks {
+    let lasts = std.num.max(p.lasts_ns, 1)
+    let at = std.num.min(ns % (lasts + PLAY_REST_NS), lasts)
+    zonda.time.Ticks.new(p.from.value + ((p.to.value - p.from.value).to_f64() * (at.to_f64() / lasts.to_f64())).to_i64())
 }
 
 /// Gives the picture's texture back some time after the last preview, not between two in a row. Says
@@ -551,7 +585,19 @@ fn KeptPreviews.again(mut k: KeptPreviews, ask: PreviewAsk) -> Option<PreviewMad
     .None
 }
 
+/// The same change at another moment of the film: its project is the same, and only the picture is another.
+fn KeptPreviews.at_another_moment(k: KeptPreviews, ask: PreviewAsk) -> Option<PreviewMade> {
+    for (made_for, made) in k.all { if made_for == (PreviewAsk { at: made_for.at, ..ask.clone() }) { return .Some(made.clone()) } }
+    .None
+}
+
+/// Of one change only the last moment is kept, so that one that plays leaves room for the others.
 fn KeptPreviews.keep(mut k: KeptPreviews, ask: PreviewAsk, made: PreviewMade) {
+    for i in 0..k.all.len() {
+        if k.all[i].0 != (PreviewAsk { at: k.all[i].0.at, ..ask.clone() }) { continue }
+        if k.all.try_remove(i) is .Some((_, was)) { k.bytes -= was.bytes() }
+        break
+    }
     let size = made.bytes()
     if size > k.most { return }
     while k.all.len() >= KEPT || k.bytes + size > k.most {
@@ -587,11 +633,18 @@ fn work_previews(jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<P
         while jobs.try_recv() is .Ok(newer) { job = move newer }
         let .Some(ask) = job.ask else { w.get_ready(); continue }
         let made: Result<PreviewMade, NoPreview> = if w.kept.again(ask) is .Some(kept) { .Ok(move kept) } else {
+            // Another moment of what is there needs no daemon.
+            if w.kept.at_another_moment(ask) is .Some(was) {
+                let PreviewMade { project, project_json, copy_docs, .. } = move was
+                let made = w.finish(ask, move project, move project_json, move copy_docs)
+                if answers.send(PreviewAnswer { number: job.number, made: move made }) is .Err(_) { break }
+                continue
+            }
             let fetched = try w.fetch(ask)
             // Somebody may point at something else by now.
             if jobs.try_recv() is .Ok(newer) { next = .Some(move newer); continue }
             match move fetched {
-                .Ok(p) => w.finish(ask, move p)
+                .Ok(p) => w.read(ask, move p)
                 .Err(e) => .Err(why_none(e))
             }
         }
@@ -644,12 +697,17 @@ priv fn Previewer.fetch(w: Previewer, ask: PreviewAsk) -> zonda.client.ProjectPr
     zonda.client.fetch_project_preview(client, ask.project_dir, ask.revision, ask.change)?
 }
 
-priv fn Previewer.finish(mut w: Previewer, ask: PreviewAsk, move p: zonda.client.ProjectPreview) -> Result<PreviewMade, NoPreview>
+priv fn Previewer.read(mut w: Previewer, ask: PreviewAsk, move p: zonda.client.ProjectPreview) -> Result<PreviewMade, NoPreview>
     needs { std.sys.Fs, std.sys.Stdio, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, std.Unsafe } {
     let zonda.client.ProjectPreview { project_json, copy_docs, .. } = move p
     let project = try { zonda.doc.Project.from_json_str(project_json)? } catch { e => return .Err(.Refused(e.message())) }
+    w.finish(ask, move project, move project_json, move copy_docs)
+}
+
+priv fn Previewer.finish(mut w: Previewer, ask: PreviewAsk, move project: zonda.doc.Project, move project_json: str, move copy_docs: Map<str, str>) -> Result<PreviewMade, NoPreview>
+    needs { std.sys.Fs, std.sys.Stdio, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, std.Unsafe } {
     let picture = try { w.picture(project, ask)? } catch { fault => return .Err(.Refused(fault.why)) }
-    let made = PreviewMade { project: move project, project_json, copy_docs, picture: move picture }
+    let made = PreviewMade { project: move project, project_json: move project_json, copy_docs: move copy_docs, picture: move picture }
     w.kept.keep(ask, made)
     .Ok(move made)
 }
