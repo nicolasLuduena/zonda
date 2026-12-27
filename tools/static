@@ -1,0 +1,1814 @@
+#!/usr/bin/env python3
+"""Fast zero-compiler static gates for Zonda (#446).
+
+Checks:
+  dag       — downward layer order (time -> doc -> proto -> engine/render/media/plugin -> acp -> daemon -> UI),
+              package isolation firewalls, acyclicity, and `watch` exclusivity to `apps/zondad`
+  file-size — <= 800-line budget with monotonic grandfather ratchet (`tools/file-size-ratchet.tsv`)
+  docs      — CLAUDE.md shim, AGENTS.md byte caps, zero file:line citations, live links & repo paths
+  hygiene   — embedded-asset freshness (WGSL/text/Fluent), leak scan, tracked junk,
+              `avformat_open_input` firewall, and monotonic inline-test ratchet
+  c-ffi     — per-platform 1:1 Blood extern <-> C export parity, manifest `c_sources` integrity,
+              and parallel `clang -std=c23 -Wall -Wextra -Werror -fsyntax-only` sweep
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import fnmatch
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+ALL_CHECKS = ("dag", "file-size", "docs", "hygiene", "c-ffi")
+
+MAX_FILE_LINES = 800
+MAX_ROOT_AGENTS_BYTES = 8192
+MAX_NESTED_AGENTS_BYTES = 4096
+RATCHET_REL = "tools/file-size-ratchet.tsv"
+
+# Strict downward layer order: lower number = lower layer.
+# time (0) -> doc (1) -> proto (2) -> engine/render/media/plugin (3) -> acp (4) -> daemon (5) -> UI (6)
+LAYER_TIERS: dict[str, tuple[int, str]] = {
+    "zonda.time": (0, "time"),
+    "zonda.doc": (1, "doc"),
+    "zonda.proto": (2, "proto"),
+    "zonda.engine": (3, "engine"),
+    "render": (3, "render"),
+    "text": (3, "render"),
+    "frames": (3, "media"),
+    "mix": (3, "media"),
+    "encode": (3, "media"),
+    "export": (3, "media"),
+    "media_import": (3, "media"),
+    "media_open": (3, "media"),
+    "player": (3, "media"),
+    "zonda.plugins": (3, "plugin"),
+    "zonda.presets": (3, "plugin"),
+    "zonda.skills": (3, "plugin"),
+    "zonda.caption_styles": (3, "plugin"),
+    "zonda.tools": (3, "plugin"),
+    "zonda.acp": (4, "acp"),
+    "zonda.chats": (4, "acp"),
+    "zondad": (5, "daemon"),
+    "zonda_cli": (5, "daemon"),
+    "zonda_ui": (6, "UI"),
+}
+
+# Packages forbidden anywhere under pkg/doc (both bare and zonda.-prefixed).
+DOC_FORBIDDEN_DEPS = frozenset({
+    "plugins",
+    "presets",
+    "acp",
+    "chats",
+    "skills",
+    "tools",
+    "code_mode",
+    "run_tool",
+    "engine",
+    "zondad",
+    "zonda_ui",
+    "ui",
+    "render",
+    "media_import",
+    "frames",
+    "mix",
+    "encode",
+    "export",
+    "player",
+})
+
+# Cross-group dependency firewalls enforced transitively across both prod and test closures.
+TRANSITIVE_FORBIDDEN_DEPS: dict[str, frozenset[str]] = {
+    "zonda.engine": frozenset({
+        "render", "text", "frames", "mix", "encode", "export", "media_import",
+        "player", "zonda.plugins", "zonda.acp", "zondad", "zonda_ui", "ui",
+    }),
+    "zonda.plugins": frozenset({"zonda.engine", "zonda.acp", "zondad", "zonda_ui", "ui"}),
+    "zonda.acp": frozenset({"zonda.engine", "render", "zondad", "zonda_ui", "ui"}),
+    "render": frozenset({"zonda.engine", "zonda.acp", "zondad", "zonda_ui"}),
+    "zondad": frozenset({"kit", "probe", "zonda_ui"}),
+    "zonda_ui": frozenset({"zonda.engine", "engine", "zondad", "zonda.run_tool"}),
+}
+
+# Direct-only prohibitions (note: `render` links `ui` solely for vendored `libwgpu_native.a`,
+# so `zondad -> render -> ui` is the only allowed transitive path to `ui`, never direct `zondad -> ui`).
+DIRECT_FORBIDDEN_DEPS: dict[str, frozenset[str]] = {
+    "zondad": frozenset({"ui", "kit", "probe", "zonda_ui"}),
+}
+
+# Canonical synthetic placeholder usernames permitted inside test fixtures / scanners only.
+SYNTHETIC_HOME_USERS = frozenset({
+    "user",
+    "alice",
+    "bob",
+    "carol",
+    "somebody",
+    "me",
+    "dev",
+    "runner",
+    "test",
+    "example",
+    "nobody",
+    "buildbot",
+    "a",
+})
+
+# Non-`*_tests` files whose own purpose is scanning for runner home paths or exercising synthetic paths.
+SYNTHETIC_HOME_ALLOW_FILES = frozenset({
+    "apps/dialog_check/main.blood",
+    "packaging/linux/stage-bundle.sh",
+    "packaging/linux/verify-bundle-tree.sh",
+})
+
+# Exact synthetic Unicode path test fixture in connect_tests.blood (tests non-ASCII path quoting).
+UNICODE_HOME_TEST_FIXTURE = (
+    "apps/zonda_ui/panels/connect/connect_tests.blood",
+    "/" + "ho" + "me/Nicolás Łuk/x",
+)
+
+# Synthetic negative PEM test asserting certificates_in() skips private key blocks.
+PRIVATE_KEY_TEST_ALLOWLIST = frozenset({
+    "apps/zondad/tests/jobs_https_tests.blood",
+})
+
+# Pre-existing non-generated production Blood files that still carry inline `test "..."` blocks.
+# Monotonic grandfather map: counts may only shrink toward 0; new production files must put tests in `*_tests.blood`.
+INLINE_TEST_BASELINE: dict[str, int] = {
+    "apps/frames/main.blood": 1,
+    "apps/gpu_route/wgpu.blood": 1,
+    "apps/media_open/playlists.blood": 1,
+    "apps/mock_media_tool/video_fixture.blood": 1,
+    "apps/render/adapter.blood": 1,
+    "apps/render/effects_wgsl.blood": 1,
+    "apps/render/frame.blood": 3,
+    "apps/render/guides.blood": 3,
+    "apps/render/images.blood": 2,
+    "apps/render/offscreen.blood": 4,
+    "apps/render/wgpu.blood": 2,
+    "apps/text/emoji.blood": 1,
+    "apps/text/harfbuzz.blood": 1,
+    "apps/text/language.blood": 1,
+    "apps/text/main.blood": 1,
+    "apps/text/paint.blood": 1,
+    "apps/text/raster.blood": 1,
+    "apps/timeline/selftest.blood": 1,
+    "apps/zonda_ui/panels/media/fonts.blood": 3,
+    "apps/zonda_ui/pictures.blood": 2,
+    "pkg/doc/bounds.blood": 2,
+    "pkg/doc/color.blood": 1,
+}
+
+# Standard C/OS runtime and external native library symbols (not defined in package-local c_sources).
+EXTERNAL_FFI_SYMBOL_PATTERNS = (
+    "malloc",
+    "free",
+    "memcpy",
+    "prctl",
+    "getppid",
+    "setrlimit",
+    "syscall",
+    "wgpu*",
+    "render_wgpu_*",
+    "zonda_hb_*",
+    "blood_ui_*",
+    "blood_linux_*",
+)
+
+# Built dynamically so this script never matches its own leak regexes.
+PRIVATE_KEY_RE = re.compile("-----BEGIN " + r".*PRIVATE KEY" + "-----")
+SESSION_ID_RE = re.compile(r"(?:^|[^A-Za-z0-9_])" + "ses" + r"_[0-9A-Za-z]{10,}")
+HOME_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_$.])/(?:" + "ho" + "me|" + "Us" + r"ers)/([A-Za-z0-9._-]+)(?:/|$|[^A-Za-z0-9._-])"
+    r"|(?<![A-Za-z0-9_])[A-Za-z]:\\" + "Us" + r"ers\\([A-Za-z0-9._-]+)(?:\\|$|[^A-Za-z0-9._-])"
+)
+FILE_LINE_CITE_RE = re.compile(
+    r"(?:\.(?:blood|c|h|m|py|wgsl|ftl|yml|yaml|sh|md|toml|json):[0-9]+"
+    r"|#L[0-9]+"
+    r"|\b(?:tools|scripts|packaging|harness)/[A-Za-z0-9_./-]+:[0-9]+)"
+)
+MD_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
+MD_REF_DEF_RE = re.compile(r"^[ ]{0,3}\[([^\]]+)\]:\s*(\S+)")
+INLINE_CODE_RE = re.compile(r"`([^`]+)`")
+INLINE_TEST_RE = re.compile(
+    r'(?m)^[ \t]*(?:@[A-Za-z_][A-Za-z0-9_.]*(?:\([^)]*\))?[ \t]*)*test[ \t]+"'
+)
+MISSING_SYS_HEADER_RE = re.compile(r"fatal error:\s*'([^']+)'\s+file not found")
+EXTERNAL_HEADER_PREFIXES = (
+    "libav",
+    "libsw",
+    "pipewire/",
+    "spa/",
+    "curl/",
+    "harfbuzz/",
+    "hb",
+)
+
+REPO_PATH_PREFIXES = (
+    "pkg/",
+    "apps/",
+    "tools/",
+    "docs/",
+    "vendor/",
+    ".github/",
+    "scripts/",
+    "packaging/",
+    "harness/",
+    "tests/",
+)
+
+PLACEHOLDER_STEMS = frozenset({
+    "APP",
+    "BIN",
+    "CMD",
+    "DIR",
+    "ENTRY",
+    "FILE",
+    "FLOW",
+    "MOD",
+    "NAME",
+    "OUT",
+    "PKG",
+    "SYM",
+    "TEST",
+})
+KNOWN_UPPERCASE_FILES = frozenset({
+    "AGENTS",
+    "CHANGELOG",
+    "CLAUDE",
+    "DOCKERFILE",
+    "GLOSSARY",
+    "LICENSE",
+    "MAKEFILE",
+    "README",
+    "THIRD-PARTY-NOTICES",
+    "UNICODE-LICENSE",
+})
+
+EMBED_WGSL_HEADER_RE = re.compile(
+    r"^/// Generated by `tools/embed-wgsl (\S+) (\S+) (\S+)`\. Edit the shader instead\.$"
+)
+EMBED_TEXT_HEADER_RE = re.compile(
+    r"^/// Generated by `tools/embed-text (\S+) (\S+) (\S+)`\. Edit the text file instead\.$"
+)
+EMBED_I18N_HEADER = (
+    "/// Generated by `pkg/i18n/gen_bundled.py` from `pkg/i18n/locales`. Edit the `.ftl`"
+)
+FTL_KEY_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_-]*) = ")
+FTL_ARG_RE = re.compile(r"\$([A-Za-z0-9_]+)")
+
+BLOOD_COMMENT_OR_STR_RE = re.compile(
+    r'r##".*?"##|"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/', re.S
+)
+
+
+@dataclass
+class CheckResult:
+    name: str
+    summary: str = ""
+    errors: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+    elapsed_ms: float = 0.0
+
+    @property
+    def ok(self) -> bool:
+        return not self.errors
+
+
+@dataclass
+class LinkSpec:
+    c_sources: list[str] = field(default_factory=list)
+    c_flags: list[str] = field(default_factory=list)
+
+
+@dataclass
+class PackageManifest:
+    rel_dir: str
+    manifest_rel: str
+    name: str
+    deps: list[str] = field(default_factory=list)
+    test_deps: list[str] = field(default_factory=list)
+    ffi_symbols: list[str] = field(default_factory=list)
+    links: dict[str, LinkSpec] = field(default_factory=dict)
+
+
+def list_tracked_files(repo_root: Path) -> list[str]:
+    """Return sorted repo-relative POSIX paths for tracked files (or filesystem fallback if no git)."""
+    if (repo_root / ".git").exists():
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "-c", "core.quotepath=false", "ls-files", "-z"],
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"git ls-files failed (exit {proc.returncode}): "
+                f"{proc.stderr.decode('utf-8', errors='replace').strip()}"
+            )
+        paths = [
+            entry.decode("utf-8", errors="surrogateescape")
+            for entry in proc.stdout.split(b"\x00")
+            if entry
+        ]
+        return sorted(paths)
+
+    out: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(repo_root):
+        dirnames[:] = sorted(
+            d for d in dirnames if d not in (".git", ".blood", "out", "target", "__pycache__")
+        )
+        for fn in sorted(filenames):
+            full = Path(dirpath) / fn
+            out.append(full.relative_to(repo_root).as_posix())
+    return sorted(out)
+
+
+def is_vendor_path(rel_path: str) -> bool:
+    return rel_path.startswith(("vendor/", "pkg/vendor/"))
+
+
+def strip_blood_comments(text: str) -> str:
+    """Strip // and /* */ comments while preserving string literals (and preserving newlines)."""
+
+    def _repl(m: re.Match[str]) -> str:
+        s = m.group(0)
+        if s.startswith(('"', 'r##"')):
+            return s
+        return "\n" * s.count("\n")
+
+    return BLOOD_COMMENT_OR_STR_RE.sub(_repl, text)
+
+
+def extract_balanced(text: str, open_idx: int, open_ch: str, close_ch: str) -> str | None:
+    depth = 0
+    i = open_idx
+    in_str = False
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if in_str:
+            if c == "\\":
+                i += 2
+                continue
+            if c == '"':
+                in_str = False
+        else:
+            if c == '"':
+                in_str = True
+            elif c == open_ch:
+                depth += 1
+            elif c == close_ch:
+                depth -= 1
+                if depth == 0:
+                    return text[open_idx + 1 : i]
+        i += 1
+    return None
+
+
+def extract_field_list(text: str, field_name: str) -> str | None:
+    m = re.search(rf"\b{re.escape(field_name)}\s*:\s*\[", text)
+    if not m:
+        return None
+    return extract_balanced(text, m.end() - 1, "[", "]")
+
+
+def _extract_dep_names(list_body: str | None) -> list[str]:
+    """Parse Dep { ... } entries using balanced-brace matching so nested braces cannot truncate names."""
+    if not list_body:
+        return []
+    names: list[str] = []
+    for m in re.finditer(r"\bDep\s*\{", list_body):
+        dep_blk = extract_balanced(list_body, m.end() - 1, "{", "}")
+        if dep_blk is None:
+            continue
+        m_name = re.search(r'\bname\s*:\s*"([^"]+)"', dep_blk)
+        if m_name:
+            names.append(m_name.group(1))
+    return names
+
+
+def parse_manifest(repo_root: Path, manifest_rel: str) -> PackageManifest:
+    full = repo_root / manifest_rel
+    raw = full.read_text(encoding="utf-8", errors="replace")
+    txt = strip_blood_comments(raw)
+
+    m_pkg = re.search(r"\bPackage\s*\{", txt)
+    body = extract_balanced(txt, m_pkg.end() - 1, "{", "}") if m_pkg else txt
+    if body is None:
+        body = txt
+
+    m_name = re.search(r'\bname\s*:\s*"([^"]+)"', body)
+    pkg_name = m_name.group(1) if m_name else Path(manifest_rel).parent.name
+
+    deps = _extract_dep_names(extract_field_list(body, "deps"))
+    test_deps = _extract_dep_names(extract_field_list(body, "test_deps"))
+
+    ffi_symbols: list[str] = []
+    links: dict[str, LinkSpec] = {}
+    m_ffi = re.search(r"\bffi\s*:\s*(?:\.Some\s*\{\s*value\s*:\s*)?Ffi\s*\{", body)
+    if m_ffi:
+        ffi_blk = extract_balanced(body, m_ffi.end() - 1, "{", "}")
+        if ffi_blk is not None:
+            sym_blk = extract_field_list(ffi_blk, "symbols")
+            if sym_blk is not None:
+                ffi_symbols = re.findall(r'"([^"]+)"', sym_blk)
+            for plat in ("common", "linux", "macos", "windows"):
+                m_plat = re.search(rf"\b{plat}\s*:\s*Link\s*\{{", ffi_blk)
+                if not m_plat:
+                    continue
+                pblk = extract_balanced(ffi_blk, m_plat.end() - 1, "{", "}")
+                if pblk is None:
+                    continue
+                cs_blk = extract_field_list(pblk, "c_sources")
+                cf_blk = extract_field_list(pblk, "c_flags")
+                links[plat] = LinkSpec(
+                    c_sources=re.findall(r'"([^"]+)"', cs_blk) if cs_blk is not None else [],
+                    c_flags=re.findall(r'"([^"]+)"', cf_blk) if cf_blk is not None else [],
+                )
+
+    rel_dir = Path(manifest_rel).parent.as_posix()
+    return PackageManifest(
+        rel_dir=rel_dir,
+        manifest_rel=manifest_rel,
+        name=pkg_name,
+        deps=deps,
+        test_deps=test_deps,
+        ffi_symbols=ffi_symbols,
+        links=links,
+    )
+
+
+def load_manifests(repo_root: Path, tracked: list[str]) -> list[PackageManifest]:
+    manifests: list[PackageManifest] = []
+    for rel in tracked:
+        if is_vendor_path(rel):
+            continue
+        parts = rel.split("/")
+        if len(parts) == 3 and parts[0] in ("pkg", "apps") and parts[2] == "package.blood":
+            if (repo_root / rel).is_file():
+                manifests.append(parse_manifest(repo_root, rel))
+    return manifests
+
+
+# ---------------------------------------------------------------------------
+# Embedded asset verification (shared by `file-size` and `hygiene`)
+# ---------------------------------------------------------------------------
+
+
+def _expected_embed_wgsl(src_rel: str, ns: str, const_name: str, src_text: str) -> str:
+    base = os.path.basename(src_rel)
+    return (
+        f"/// Generated by `tools/embed-wgsl {src_rel} {ns} {const_name}`. Edit the shader instead.\n"
+        f"namespace {ns}\n\n"
+        f'const {const_name}: str = r##"{src_text}"##\n\n'
+        f'test "{base} is embedded as it is on disk" {{\n'
+        f"    provide {{ std.sys.FsSys, std.sys.SystemFs }} {{\n"
+        f'        assert std.sys.Fs.read_text("{src_rel}")? == {const_name}\n'
+        f"    }}\n"
+        f"}}\n"
+    )
+
+
+def _expected_embed_text(src_rel: str, ns: str, const_name: str, src_text: str) -> str:
+    base = os.path.basename(src_rel)
+    pkg_rel = src_rel[4:] if src_rel.startswith("pkg/") else src_rel
+    return (
+        f"/// Generated by `tools/embed-text {src_rel} {ns} {const_name}`. Edit the text file instead.\n"
+        f"namespace {ns}\n\n"
+        f'const {const_name}: str = r##"{src_text}"##\n\n'
+        f'test "{base} is embedded as it is on disk" {{\n'
+        f"    provide {{ std.sys.SystemFs }} {{\n"
+        f'        let pkg_path = "{pkg_rel}"\n'
+        f'        let root_path = "{src_rel}"\n'
+        f"        let text = if std.sys.Fs.exists(pkg_path)? {{\n"
+        f"            std.sys.Fs.read_text(pkg_path)?\n"
+        f"        }} else {{\n"
+        f"            std.sys.Fs.read_text(root_path)?\n"
+        f"        }}\n"
+        f"        assert text == {const_name}\n"
+        f"    }}\n"
+        f"}}\n"
+    )
+
+
+def _ftl_keys_and_args(text: str) -> list[tuple[str, list[str]]]:
+    entries: list[tuple[str, list[str]]] = []
+    lines = text.split("\n")
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        m = FTL_KEY_RE.match(line)
+        if not m:
+            i += 1
+            continue
+        key = m.group(1)
+        block = [line]
+        i += 1
+        while i < len(lines) and lines[i].startswith(" "):
+            block.append(lines[i])
+            i += 1
+        args = sorted(set(FTL_ARG_RE.findall("\n".join(block))))
+        entries.append((key, args))
+    return entries
+
+
+def _validate_ftl_catalogs(en: str, es: str) -> str | None:
+    en_entries = _ftl_keys_and_args(en)
+    es_entries = _ftl_keys_and_args(es)
+    en_keys = [k for k, _ in en_entries]
+    es_keys = [k for k, _ in es_entries]
+    seen_en: set[str] = set()
+    dups_en = sorted({k for k in en_keys if k in seen_en or seen_en.add(k)})
+    if dups_en:
+        return f"duplicate Fluent message ids in en: {dups_en}"
+    seen_es: set[str] = set()
+    dups_es = sorted({k for k in es_keys if k in seen_es or seen_es.add(k)})
+    if dups_es:
+        return f"duplicate Fluent message ids in es: {dups_es}"
+    if en_keys != es_keys:
+        missing_es = sorted(set(en_keys) - set(es_keys))
+        missing_en = sorted(set(es_keys) - set(en_keys))
+        return f"Fluent catalogs differ: missing in es {missing_es}, missing in en {missing_en}"
+    for (k, a_en), (_, a_es) in zip(en_entries, es_entries):
+        if a_en != a_es:
+            return f"Fluent arguments of {k} differ: en {a_en}, es {a_es}"
+    return None
+
+
+def _expected_bundled_i18n(en: str, es: str) -> str:
+    return "\n".join([
+        "/// Generated by `pkg/i18n/gen_bundled.py` from `pkg/i18n/locales`. Edit the `.ftl`",
+        "/// files or the generator instead; the package test checks this copy is current.",
+        "namespace zonda.i18n",
+        "",
+        'pub const EN_FILE: str = "en/shell.ftl"',
+        'pub const ES_FILE: str = "es/shell.ftl"',
+        "",
+        'pub const EN_FTL: str = r##"' + en + '"##',
+        "",
+        'pub const ES_FTL: str = r##"' + es + '"##',
+        "",
+    ])
+
+
+def _is_safe_repo_rel(repo_root: Path, rel: str) -> Path | None:
+    if not rel or rel.startswith("/") or ".." in Path(rel).parts:
+        return None
+    cand = (repo_root / rel).resolve()
+    if not cand.is_relative_to(repo_root.resolve()):
+        return None
+    return cand
+
+
+def analyze_embedded_files(
+    repo_root: Path, tracked: list[str]
+) -> tuple[set[str], list[str], int]:
+    """Verify every generated/embedded .blood file against its backing source(s) on disk.
+
+    Returns (verified_generated_embeds, errors, checked_embed_sources).
+    Only files in `verified_generated_embeds` are exempted from the 800-line file-size cap and
+    generated inline-test rule — preventing spoofed `/// Generated by` headers or `*_wgsl.blood`
+    filenames from bypassing size or hygiene checks.
+    """
+    verified: set[str] = set()
+    errors: list[str] = []
+    covered_wgsl: set[str] = set()
+    checked = 0
+
+    for rel in tracked:
+        if is_vendor_path(rel) or not rel.startswith(("pkg/", "apps/")) or not rel.endswith(".blood"):
+            continue
+        full = repo_root / rel
+        if not full.is_file():
+            continue
+        raw = full.read_text(encoding="utf-8", errors="replace")
+        nl = raw.find("\n")
+        first_line = (raw if nl == -1 else raw[:nl]).rstrip("\r")
+
+        # 1. `tools/embed-wgsl <src> <ns> <CONST>`
+        m_wgsl = EMBED_WGSL_HEADER_RE.match(first_line)
+        if m_wgsl:
+            src_rel, ns, const_name = m_wgsl.groups()
+            expected_out = (
+                src_rel[:-5] + "_wgsl.blood" if src_rel.endswith(".wgsl") else ""
+            )
+            src_path = _is_safe_repo_rel(repo_root, src_rel)
+            if not expected_out or expected_out != rel or src_path is None or not src_path.is_file():
+                errors.append(
+                    f"{rel}: generated WGSL header references invalid or missing source `{src_rel}`"
+                )
+                continue
+            src_text = src_path.read_text(encoding="utf-8", errors="replace")
+            expected = _expected_embed_wgsl(src_rel, ns, const_name, src_text)
+            checked += 1
+            covered_wgsl.add(src_rel)
+            if raw != expected:
+                errors.append(
+                    f"{rel}: stale embedded WGSL; re-run `tools/embed-wgsl {src_rel} {ns} {const_name}`"
+                )
+            else:
+                verified.add(rel)
+            continue
+
+        # 2. `tools/embed-text <src> <ns> <CONST>`
+        m_text = EMBED_TEXT_HEADER_RE.match(first_line)
+        if m_text:
+            src_rel, ns, const_name = m_text.groups()
+            stem, dot, ext = src_rel.rpartition(".")
+            expected_out = f"{stem}_{ext}.blood" if dot and ext else ""
+            src_path = _is_safe_repo_rel(repo_root, src_rel)
+            if not expected_out or expected_out != rel or src_path is None or not src_path.is_file():
+                errors.append(
+                    f"{rel}: generated text header references invalid or missing source `{src_rel}`"
+                )
+                continue
+            src_text = src_path.read_text(encoding="utf-8", errors="replace")
+            expected = _expected_embed_text(src_rel, ns, const_name, src_text)
+            checked += 1
+            if raw != expected:
+                errors.append(
+                    f"{rel}: stale embedded text; re-run `tools/embed-text {src_rel} {ns} {const_name}`"
+                )
+            else:
+                verified.add(rel)
+            continue
+
+        # 3. `pkg/i18n/gen_bundled.py` -> `pkg/i18n/bundled.blood`
+        if first_line == EMBED_I18N_HEADER:
+            if rel != "pkg/i18n/bundled.blood":
+                errors.append(
+                    f"{rel}: spoofed `gen_bundled.py` header outside `pkg/i18n/bundled.blood`"
+                )
+                continue
+            en_path = repo_root / "pkg/i18n/locales/en/shell.ftl"
+            es_path = repo_root / "pkg/i18n/locales/es/shell.ftl"
+            if not en_path.is_file() or not es_path.is_file():
+                errors.append(
+                    f"{rel}: missing backing Fluent locale file(s) under `pkg/i18n/locales/`"
+                )
+                continue
+            en_text = en_path.read_text(encoding="utf-8", errors="replace")
+            es_text = es_path.read_text(encoding="utf-8", errors="replace")
+            cat_err = _validate_ftl_catalogs(en_text, es_text)
+            checked += 1
+            if cat_err is not None:
+                errors.append(f"{rel}: {cat_err}")
+                continue
+            expected = _expected_bundled_i18n(en_text, es_text)
+            if raw != expected:
+                errors.append(
+                    f"{rel}: stale Fluent bundle; re-run `python3 pkg/i18n/gen_bundled.py`"
+                )
+            else:
+                verified.add(rel)
+            continue
+
+        # 4. Any other `/// Generated by` header is rejected (prevents spoofing).
+        if first_line.startswith("/// Generated by "):
+            errors.append(
+                f"{rel}: unrecognized `/// Generated by` header (only verified embed-wgsl/embed-text/gen_bundled outputs are allowed)"
+            )
+            continue
+
+        # 5. Hand-written multi-shader wrappers (like apps/render/effects_wgsl.blood) that assert
+        #    `read_text("<path>.wgsl")? == <CONST>`: verify each embedded constant matches disk,
+        #    without exempting the wrapper from the 800-line file-size cap.
+        if rel.endswith("_wgsl.blood") and 'std.sys.Fs.read_text("' in raw:
+            consts = dict(
+                re.findall(r'const\s+([A-Z0-9_]+)\s*:\s*str\s*=\s*r##"(.*?)"##', raw, re.S)
+            )
+            for src_rel, const_name in re.findall(
+                r'std\.sys\.Fs\.read_text\("([^"]+\.wgsl)"\)\?\s*==\s*([A-Z0-9_]+)', raw
+            ):
+                src_path = _is_safe_repo_rel(repo_root, src_rel)
+                if src_path is None or not src_path.is_file():
+                    errors.append(f"{rel}: references missing WGSL source `{src_rel}`")
+                    continue
+                checked += 1
+                covered_wgsl.add(src_rel)
+                actual = consts.get(const_name)
+                disk = src_path.read_text(encoding="utf-8", errors="replace")
+                if actual != disk:
+                    errors.append(
+                        f"{rel}: stale embedded WGSL constant `{const_name}` (differs from `{src_rel}`)"
+                    )
+
+    # Every tracked non-vendor .wgsl under pkg/ or apps/ must have a verified embedded copy.
+    for rel in tracked:
+        if is_vendor_path(rel) or not rel.startswith(("pkg/", "apps/")) or not rel.endswith(".wgsl"):
+            continue
+        if rel not in covered_wgsl:
+            errors.append(
+                f"{rel}: tracked .wgsl shader has no verified embedded .blood copy on disk"
+            )
+
+    return verified, errors, checked
+
+
+# ---------------------------------------------------------------------------
+# Check 1: dag — Downward layer order, isolation firewalls, acyclicity
+# ---------------------------------------------------------------------------
+
+
+def _find_cycles(graph: dict[str, list[str]]) -> list[list[str]]:
+    white, gray, black = 0, 1, 2
+    color: dict[str, int] = {k: white for k in graph}
+    stack: list[str] = []
+    cycles: list[list[str]] = []
+
+    def dfs(u: str) -> None:
+        color[u] = gray
+        stack.append(u)
+        for v in graph.get(u, ()):
+            if v not in color:
+                continue
+            if color[v] == gray:
+                idx = stack.index(v)
+                cycles.append(stack[idx:] + [v])
+            elif color[v] == white:
+                dfs(v)
+        stack.pop()
+        color[u] = black
+
+    for node in sorted(graph):
+        if color[node] == white:
+            dfs(node)
+    return cycles
+
+
+def _transitive_deps(
+    start: str,
+    deps_graph: dict[str, list[str]],
+    *,
+    extra_direct: list[str] | None = None,
+) -> dict[str, list[str]]:
+    """Return map of reachable dependency -> shortest path from start.
+
+    Mirrors Blood's build/test closure: follow `start`'s own `deps` (plus optional `extra_direct`
+    such as `start`'s `test_deps`), then transitively follow each dependency's `deps`.
+    """
+    seeds = list(deps_graph.get(start, ())) + list(extra_direct or ())
+    paths: dict[str, list[str]] = {}
+    queue: list[tuple[str, list[str]]] = [(d, [start, d]) for d in seeds]
+    while queue:
+        cur, path = queue.pop(0)
+        if cur in paths:
+            continue
+        paths[cur] = path
+        for nxt in deps_graph.get(cur, ()):
+            if nxt not in paths:
+                queue.append((nxt, path + [nxt]))
+    return paths
+
+
+def _bare_pkg(dep: str) -> str:
+    return dep[6:] if dep.startswith("zonda.") else dep
+
+
+def check_dag(repo_root: Path, tracked: list[str]) -> CheckResult:
+    t0 = time.monotonic()
+    res = CheckResult(name="dag")
+    manifests = load_manifests(repo_root, tracked)
+    if not manifests:
+        res.errors.append("no pkg/*/package.blood or apps/*/package.blood manifests found")
+        res.elapsed_ms = (time.monotonic() - t0) * 1000.0
+        return res
+
+    app_pkg_names = {m.name for m in manifests if m.rel_dir.startswith("apps/")}
+    deps_graph: dict[str, list[str]] = {m.name: list(m.deps) for m in manifests}
+    full_graph: dict[str, list[str]] = {m.name: list(m.deps) + list(m.test_deps) for m in manifests}
+
+    for m in manifests:
+        all_direct = [(d, "deps") for d in m.deps] + [(d, "test_deps") for d in m.test_deps]
+        # Full closure for this package (own deps + own test_deps -> transitive deps).
+        trans = _transitive_deps(m.name, deps_graph, extra_direct=m.test_deps)
+
+        # 1. Pure pkg/* packages never depend on ui, ui.*, kit, probe, or any apps/* package.
+        if m.rel_dir.startswith("pkg/"):
+            for dep, path in sorted(trans.items()):
+                if (
+                    dep == "ui"
+                    or dep.startswith("ui.")
+                    or dep in ("kit", "probe")
+                    or dep in app_pkg_names
+                ):
+                    res.errors.append(
+                        f"{m.manifest_rel}: pure package `{m.name}` must not reach `{dep}` ({' -> '.join(path)})"
+                    )
+
+        # 2. Only apps/zondad may depend on `watch`.
+        if m.rel_dir != "apps/zondad":
+            for dep, kind in all_direct:
+                if dep == "watch":
+                    res.errors.append(
+                        f"{m.manifest_rel}: only apps/zondad may depend on `watch`, found in `{m.name}` ({kind})"
+                    )
+
+        # 3. Direct-only firewall prohibitions (e.g. zondad never directly imports ui).
+        direct_forbid = DIRECT_FORBIDDEN_DEPS.get(m.name)
+        if direct_forbid:
+            for dep, kind in all_direct:
+                if dep in direct_forbid or (m.name == "zondad" and dep.startswith("ui.")):
+                    res.errors.append(
+                        f"{m.manifest_rel}: layer firewall forbids direct `{m.name}` -> `{dep}` ({kind})"
+                    )
+
+        # 4. Transitive cross-group firewall prohibitions (closes untiered-intermediary bypasses).
+        trans_forbid = TRANSITIVE_FORBIDDEN_DEPS.get(m.name)
+        if trans_forbid:
+            for dep, path in sorted(trans.items()):
+                if dep in trans_forbid or (m.name == "zondad" and dep.startswith("ui.")):
+                    res.errors.append(
+                        f"{m.manifest_rel}: layer firewall forbids `{m.name}` reaching `{dep}` ({' -> '.join(path)})"
+                    )
+
+        # 5. Downward layer order check (transitive, so untiered intermediaries cannot bypass).
+        src_tier = LAYER_TIERS.get(m.name)
+        if src_tier is not None:
+            for dep, path in sorted(trans.items()):
+                dst_tier = LAYER_TIERS.get(dep)
+                if dst_tier is not None and src_tier[0] < dst_tier[0]:
+                    res.errors.append(
+                        f"{m.manifest_rel}: upward layer dependency `{m.name}` "
+                        f"({src_tier[1]}:L{src_tier[0]}) -> `{dep}` ({dst_tier[1]}:L{dst_tier[0]}) "
+                        f"via {' -> '.join(path)}"
+                    )
+
+        # 6. pkg/doc domain purity (never depends on plugin/preset/ACP/daemon/UI/engine/media).
+        if m.name == "zonda.doc":
+            for dep, path in sorted(trans.items()):
+                if _bare_pkg(dep) in DOC_FORBIDDEN_DEPS or dep in DOC_FORBIDDEN_DEPS:
+                    res.errors.append(
+                        f"{m.manifest_rel}: `zonda.doc` must never reach `{dep}` ({' -> '.join(path)})"
+                    )
+
+    # 7. Zero cycles across deps AND across deps + test_deps (always report both).
+    seen_cycles: set[tuple[str, ...]] = set()
+    for cyc in _find_cycles(deps_graph):
+        key = tuple(cyc)
+        seen_cycles.add(key)
+        res.errors.append(f"dependency cycle in package.blood deps: {' -> '.join(cyc)}")
+    for cyc in _find_cycles(full_graph):
+        key = tuple(cyc)
+        if key not in seen_cycles:
+            res.errors.append(f"dependency cycle in package.blood deps+test_deps: {' -> '.join(cyc)}")
+
+    res.summary = f"{len(manifests)} manifests verified against downward layer DAG & firewalls"
+    res.elapsed_ms = (time.monotonic() - t0) * 1000.0
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Check 2: file-size — 800-line budget + monotonic ratchet
+# ---------------------------------------------------------------------------
+
+
+def count_file_lines(path: Path) -> int:
+    raw = path.read_bytes()
+    return raw.count(b"\n") + (1 if raw and not raw.endswith(b"\n") else 0)
+
+
+def load_ratchet_tsv(ratchet_path: Path) -> tuple[dict[str, int], list[str]]:
+    caps: dict[str, int] = {}
+    errors: list[str] = []
+    if not ratchet_path.is_file():
+        return caps, [f"{RATCHET_REL} is missing; create it with `tools/static --check file-size --init-ratchet`"]
+    for idx, line in enumerate(ratchet_path.read_text(encoding="utf-8").splitlines(), 1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) != 2:
+            errors.append(f"{RATCHET_REL}:{idx}: expected 'path<TAB>max_lines', got {line!r}")
+            continue
+        rel_path, raw_cap = parts[0].strip(), parts[1].strip()
+        try:
+            cap = int(raw_cap)
+        except ValueError:
+            errors.append(f"{RATCHET_REL}:{idx}: invalid line cap {raw_cap!r} for {rel_path}")
+            continue
+        if cap <= MAX_FILE_LINES:
+            errors.append(
+                f"{RATCHET_REL}:{idx}: cap {cap} for {rel_path} must be > {MAX_FILE_LINES}"
+            )
+            continue
+        if rel_path in caps:
+            errors.append(f"{RATCHET_REL}:{idx}: duplicate entry for {rel_path}")
+            continue
+        caps[rel_path] = cap
+    return caps, errors
+
+
+def write_ratchet_tsv_atomic(ratchet_path: Path, entries: dict[str, int]) -> None:
+    lines = [
+        "# Monotonic file-size grandfather ratchet for tracked non-vendor pkg/ and apps/ files > 800 lines.",
+        "# New/unlisted files are capped at 800 lines. Existing entries may only shrink or be removed.",
+        "# Refresh downward after splitting or trimming files: tools/static --check file-size --update-ratchet",
+        "# Format: <repo-relative-path><TAB><max-lines>",
+    ]
+    for rel_path in sorted(entries):
+        lines.append(f"{rel_path}\t{entries[rel_path]}")
+    payload = "\n".join(lines) + "\n"
+    ratchet_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".ratchet.", suffix=".tmp", dir=str(ratchet_path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, ratchet_path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def check_file_size(
+    repo_root: Path,
+    tracked: list[str],
+    *,
+    update_ratchet: bool = False,
+    init_ratchet: bool = False,
+    verified_embeds: set[str] | None = None,
+) -> CheckResult:
+    t0 = time.monotonic()
+    res = CheckResult(name="file-size")
+    ratchet_path = repo_root / RATCHET_REL
+
+    if verified_embeds is None:
+        verified_embeds, _, _ = analyze_embedded_files(repo_root, tracked)
+
+    caps: dict[str, int] = {}
+    if ratchet_path.is_file():
+        if init_ratchet:
+            res.errors.append(
+                f"{RATCHET_REL} already exists; use --update-ratchet to tighten monotonically"
+            )
+        else:
+            caps, parse_errs = load_ratchet_tsv(ratchet_path)
+            res.errors.extend(parse_errs)
+    elif not init_ratchet:
+        res.errors.append(
+            f"{RATCHET_REL} is missing (refusing to bootstrap without explicit --init-ratchet)"
+        )
+
+    scanned = 0
+    skipped_generated = 0
+    current_over: dict[str, int] = {}
+    seen_files: set[str] = set()
+
+    for rel in tracked:
+        if is_vendor_path(rel):
+            continue
+        if not rel.startswith(("pkg/", "apps/")):
+            continue
+        if not rel.endswith((".blood", ".c", ".h", ".m", ".wgsl")):
+            continue
+        full = repo_root / rel
+        if not full.is_file():
+            continue
+        if rel in verified_embeds:
+            skipped_generated += 1
+            continue
+        lines = count_file_lines(full)
+        scanned += 1
+        seen_files.add(rel)
+
+        if rel in caps:
+            cap = caps[rel]
+            if lines > cap:
+                res.errors.append(
+                    f"{rel}: {lines} lines exceeds ratchet cap {cap} (+{lines - cap}); split along a seam"
+                )
+            elif lines <= MAX_FILE_LINES:
+                res.notes.append(
+                    f"{rel}: shrunk to {lines} lines (<= {MAX_FILE_LINES}); "
+                    "run `tools/static --check file-size --update-ratchet` to remove from ratchet"
+                )
+            elif lines < cap:
+                res.notes.append(
+                    f"{rel}: shrunk to {lines} lines (cap {cap}, -{cap - lines}); "
+                    "run `tools/static --check file-size --update-ratchet` to tighten ratchet"
+                )
+                current_over[rel] = lines
+            else:
+                current_over[rel] = lines
+        else:
+            if lines > MAX_FILE_LINES:
+                if init_ratchet and not ratchet_path.is_file():
+                    current_over[rel] = lines
+                else:
+                    res.errors.append(
+                        f"{rel}: {lines} lines exceeds {MAX_FILE_LINES}-line budget "
+                        f"(+{lines - MAX_FILE_LINES}); split along a seam"
+                    )
+
+    for rel in sorted(caps):
+        if rel not in seen_files:
+            res.notes.append(
+                f"{rel}: listed in {RATCHET_REL} but no longer scanned; "
+                "run `tools/static --check file-size --update-ratchet` to prune"
+            )
+
+    if (update_ratchet or init_ratchet) and not res.errors:
+        write_ratchet_tsv_atomic(ratchet_path, current_over)
+        res.notes.append(f"updated {RATCHET_REL} ({len(current_over)} grandfathered entries)")
+
+    res.summary = (
+        f"{scanned} files checked (cap {MAX_FILE_LINES}, {len(caps)} ratcheted, "
+        f"{skipped_generated} verified embeds skipped)"
+    )
+    res.elapsed_ms = (time.monotonic() - t0) * 1000.0
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Check 3: docs — Normative doc hygiene
+# ---------------------------------------------------------------------------
+
+
+def _is_placeholder_token(tok: str) -> bool:
+    if any(ch in tok for ch in ("*", "<", ">", "{", "}", "$", "?")):
+        return True
+    if tok.endswith(".."):
+        return True
+    for seg in tok.strip("/").split("/"):
+        stem, dot, _ext = seg.partition(".")
+        if stem in PLACEHOLDER_STEMS:
+            return True
+        if not dot and len(stem) >= 2 and stem.isupper() and any(ch.isalpha() for ch in stem):
+            if stem not in KNOWN_UPPERCASE_FILES:
+                return True
+    return False
+
+
+def _validate_relative_link(
+    repo_root_resolved: Path, doc_full: Path, rel_doc: str, lineno: int, raw_target: str, res: CheckResult
+) -> None:
+    target = raw_target.strip()
+    if target.startswith("<") and ">" in target:
+        target = target[1 : target.index(">")].strip()
+    else:
+        target = target.split(None, 1)[0] if target else ""
+    if not target or target.startswith(("http://", "https://", "mailto:", "#")):
+        return
+    path_part = target.split("#", 1)[0].split("?", 1)[0].strip()
+    if not path_part:
+        return
+    cand = (doc_full.parent / path_part).resolve()
+    if not cand.is_relative_to(repo_root_resolved):
+        res.errors.append(
+            f"{rel_doc}:{lineno}: relative Markdown link escapes repository root `{target}`"
+        )
+        return
+    if not cand.exists():
+        res.errors.append(
+            f"{rel_doc}:{lineno}: broken relative Markdown link `{target}`"
+        )
+
+
+def _check_doc_paths_and_links(repo_root: Path, rel_doc: str, res: CheckResult) -> None:
+    repo_root_resolved = repo_root.resolve()
+    full = repo_root / rel_doc
+    text = full.read_text(encoding="utf-8", errors="replace")
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    fence_start_line = 0
+
+    for lineno, line in enumerate(text.splitlines(), 1):
+        stripped = line.lstrip(" ")
+        leading = len(line) - len(stripped)
+        if leading <= 3 and (stripped.startswith("```") or stripped.startswith("~~~")):
+            ch = stripped[0]
+            run_len = len(stripped) - len(stripped.lstrip(ch))
+            rest = stripped[run_len:]
+            if not in_fence:
+                # CommonMark: backtick fence info strings cannot contain backticks.
+                if ch == "`" and "`" in rest:
+                    pass
+                else:
+                    in_fence = True
+                    fence_char = ch
+                    fence_len = run_len
+                    fence_start_line = lineno
+                    continue
+            else:
+                if ch == fence_char and run_len >= fence_len and rest.strip(" \t") == "":
+                    in_fence = False
+                    fence_char = ""
+                    fence_len = 0
+                    fence_start_line = 0
+                    continue
+        if in_fence:
+            continue
+
+        # 1. Zero file:line citations outside fenced code blocks.
+        for m in FILE_LINE_CITE_RE.finditer(line):
+            res.errors.append(
+                f"{rel_doc}:{lineno}: forbidden file:line citation `{m.group(0)}` (cite symbols, not line numbers)"
+            )
+
+        # 2. Inline relative Markdown links `[text](target)`.
+        for m in MD_LINK_RE.finditer(line):
+            _validate_relative_link(repo_root_resolved, full, rel_doc, lineno, m.group(1), res)
+
+        # 3. Reference-style Markdown link definitions `[id]: target`.
+        m_ref = MD_REF_DEF_RE.match(line)
+        if m_ref:
+            _validate_relative_link(repo_root_resolved, full, rel_doc, lineno, m_ref.group(2), res)
+
+        # 4. Backticked repo paths.
+        for m in INLINE_CODE_RE.finditer(line):
+            span = m.group(1).strip()
+            if not span:
+                continue
+            is_vendor_blood_cmd = "../../tools/" in span
+            for raw_tok in span.split():
+                tok = raw_tok.strip(".,;:()[]{}\"'")
+                if not tok:
+                    continue
+                if tok.startswith(("../tools/", "../../tools/")):
+                    norm = tok
+                    while norm.startswith("../"):
+                        norm = norm[3:]
+                    if not _is_placeholder_token(norm) and not (repo_root / norm.rstrip("/")).exists():
+                        res.errors.append(f"{rel_doc}:{lineno}: missing repo path `{tok}`")
+                    continue
+                if tok.startswith(REPO_PATH_PREFIXES):
+                    if _is_placeholder_token(tok):
+                        continue
+                    rel_target = tok.rstrip("/")
+                    if (repo_root / rel_target).exists():
+                        continue
+                    if is_vendor_blood_cmd and (repo_root / "vendor" / "blood" / rel_target).exists():
+                        continue
+                    res.errors.append(f"{rel_doc}:{lineno}: missing repo path `{tok}`")
+
+    if in_fence:
+        res.errors.append(
+            f"{rel_doc}:{fence_start_line}: unclosed fenced code block (`{fence_char * fence_len}`)"
+        )
+
+
+def check_docs(repo_root: Path, tracked: list[str]) -> CheckResult:
+    t0 = time.monotonic()
+    res = CheckResult(name="docs")
+
+    # 1. CLAUDE.md == "@AGENTS.md\n"
+    claude_path = repo_root / "CLAUDE.md"
+    if not claude_path.is_file():
+        res.errors.append("CLAUDE.md is missing (must equal '@AGENTS.md\\n')")
+    else:
+        raw_claude = claude_path.read_bytes()
+        if raw_claude != b"@AGENTS.md\n":
+            res.errors.append(f"CLAUDE.md must be exact '@AGENTS.md\\n', got {raw_claude!r}")
+
+    # 2. AGENTS.md <= 8,192 bytes
+    root_agents = repo_root / "AGENTS.md"
+    if not root_agents.is_file():
+        res.errors.append("AGENTS.md is missing")
+    else:
+        size = root_agents.stat().st_size
+        if size > MAX_ROOT_AGENTS_BYTES:
+            res.errors.append(
+                f"AGENTS.md is {size} bytes (budget <= {MAX_ROOT_AGENTS_BYTES} bytes)"
+            )
+
+    # 3. Nested */AGENTS.md <= 4,096 bytes
+    nested_agents = sorted(
+        rel
+        for rel in tracked
+        if not is_vendor_path(rel) and rel.endswith("/AGENTS.md") and (repo_root / rel).is_file()
+    )
+    for rel in nested_agents:
+        size = (repo_root / rel).stat().st_size
+        if size > MAX_NESTED_AGENTS_BYTES:
+            res.errors.append(f"{rel} is {size} bytes (budget <= {MAX_NESTED_AGENTS_BYTES} bytes)")
+
+    # 4. Normative docs: AGENTS.md, docs/invariants.md, docs/agents/*.md, nested */AGENTS.md
+    norm_docs: list[str] = []
+    for base in ("AGENTS.md", "docs/invariants.md"):
+        if (repo_root / base).is_file():
+            norm_docs.append(base)
+        else:
+            res.errors.append(f"required normative doc `{base}` is missing")
+    norm_docs.extend(
+        sorted(
+            rel
+            for rel in tracked
+            if rel.startswith("docs/agents/") and rel.endswith(".md") and (repo_root / rel).is_file()
+        )
+    )
+    norm_docs.extend(nested_agents)
+
+    for rel in norm_docs:
+        _check_doc_paths_and_links(repo_root, rel, res)
+
+    res.summary = f"{len(norm_docs)} normative docs + CLAUDE.md verified"
+    res.elapsed_ms = (time.monotonic() - t0) * 1000.0
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Check 4: hygiene — Embed freshness, leaks, junk, avformat, inline-test ratchet
+# ---------------------------------------------------------------------------
+
+
+def _is_test_file_for_hygiene(rel_path: str) -> bool:
+    bn = os.path.basename(rel_path)
+    if "/tests/" in f"/{rel_path}":
+        return True
+    if bn.endswith(("_tests.blood", "_test.blood", "_spec.blood", "_test.c", "_c_test.c")):
+        return True
+    if bn == "tests.blood" or (bn.startswith("test_") and bn.endswith(".py")):
+        return True
+    return False
+
+
+def _is_blood_test_file(rel_path: str) -> bool:
+    bn = os.path.basename(rel_path)
+    if bn == "package.blood" or bn == "tests.blood":
+        return True
+    if "/tests/" in f"/{rel_path}":
+        return True
+    return bn.endswith(("_tests.blood", "_test.blood", "_spec.blood"))
+
+
+def _count_inline_tests(text: str) -> int:
+    """Count inline `test "..."` declarations after stripping Blood comments."""
+    if "test" not in text:
+        return 0
+    stripped = strip_blood_comments(text)
+    return len(INLINE_TEST_RE.findall(stripped))
+
+
+def check_hygiene(
+    repo_root: Path,
+    tracked: list[str],
+    *,
+    embed_analysis: tuple[set[str], list[str], int] | None = None,
+) -> CheckResult:
+    t0 = time.monotonic()
+    res = CheckResult(name="hygiene")
+
+    if embed_analysis is None:
+        verified_embeds, embed_errors, embed_checked = analyze_embedded_files(repo_root, tracked)
+    else:
+        verified_embeds, embed_errors, embed_checked = embed_analysis
+    res.errors.extend(embed_errors)
+
+    inline_counts: dict[str, int] = {}
+    scanned_text = 0
+
+    for rel in tracked:
+        if is_vendor_path(rel):
+            continue
+
+        # 1. Tracked junk paths.
+        bn = os.path.basename(rel)
+        if (
+            bn.startswith("._")
+            or rel.endswith(".bundle")
+            or rel.startswith("scratch/")
+            or "/scratch/" in rel
+        ):
+            res.errors.append(f"tracked junk file: {rel}")
+
+        full = repo_root / rel
+        if not full.is_file():
+            continue
+        raw = full.read_bytes()
+        if b"\x00" in raw:
+            continue
+
+        scanned_text += 1
+        text = raw.decode("utf-8", errors="replace")
+
+        is_test_or_scanner = _is_test_file_for_hygiene(rel) or rel in SYNTHETIC_HOME_ALLOW_FILES
+
+        # 2. Accidental secret/session/home-path leaks (scans ALL tracked non-vendor text files).
+        if (
+            "PRIVATE KEY" in text
+            or ("ses" + "_") in text
+            or ("/" + "ho" + "me/") in text
+            or ("/" + "Us" + "ers/") in text
+            or ("\\" + "Us" + "ers\\") in text
+        ):
+            for lineno, line in enumerate(text.splitlines(), 1):
+                if PRIVATE_KEY_RE.search(line) and rel not in PRIVATE_KEY_TEST_ALLOWLIST:
+                    res.errors.append(f"{rel}:{lineno}: private key header leak")
+                if SESSION_ID_RE.search(line):
+                    res.errors.append(f"{rel}:{lineno}: agent session ID leak")
+                for hm in HOME_PATH_RE.finditer(line):
+                    user = hm.group(1) or hm.group(2)
+                    if is_test_or_scanner and user in SYNTHETIC_HOME_USERS:
+                        continue
+                    if (
+                        rel == UNICODE_HOME_TEST_FIXTURE[0]
+                        and UNICODE_HOME_TEST_FIXTURE[1] in line
+                    ):
+                        continue
+                    res.errors.append(
+                        f"{rel}:{lineno}: machine-local home path leak `{hm.group(0).strip()}`"
+                    )
+
+        # 3. avformat_open_input domain guard across BOTH apps/ and pkg/.
+        if (
+            rel.startswith(("apps/", "pkg/"))
+            and not rel.startswith("apps/media_open/")
+            and rel != "apps/media_import/media_open_tests.blood"
+            and "avformat_open_input" in text
+        ):
+            for lineno, line in enumerate(text.splitlines(), 1):
+                if "avformat_open_input" in line:
+                    res.errors.append(
+                        f"{rel}:{lineno}: raw `avformat_open_input` forbidden outside apps/media_open/; use media_open"
+                    )
+
+        # 4. Inline `test "..."` in non-test production Blood files under pkg/ and apps/.
+        if (
+            rel.startswith(("pkg/", "apps/"))
+            and rel.endswith(".blood")
+            and not _is_blood_test_file(rel)
+            and rel not in verified_embeds
+        ):
+            count = _count_inline_tests(text)
+            if count > 0:
+                inline_counts[rel] = count
+
+    # Evaluate monotonic inline-test ratchet.
+    for rel, count in sorted(inline_counts.items()):
+        allowed = INLINE_TEST_BASELINE.get(rel, 0)
+        if count > allowed:
+            if allowed == 0:
+                res.errors.append(
+                    f"{rel}: {count} inline `test \"...\"` block(s) in production Blood file; move to `*_tests.blood`"
+                )
+            else:
+                res.errors.append(
+                    f"{rel}: {count} inline `test \"...\"` blocks exceeds baseline {allowed}; move new tests to `*_tests.blood`"
+                )
+        elif count < allowed:
+            res.notes.append(
+                f"{rel}: inline test count shrunk from {allowed} to {count}; tighten INLINE_TEST_BASELINE in tools/static"
+            )
+
+    for rel, allowed in sorted(INLINE_TEST_BASELINE.items()):
+        if (repo_root / rel).is_file() and rel not in inline_counts:
+            res.notes.append(
+                f"{rel}: all {allowed} inline test(s) migrated; remove from INLINE_TEST_BASELINE in tools/static"
+            )
+
+    res.summary = (
+        f"{scanned_text} text files + {embed_checked} embedded assets verified "
+        "(freshness, leaks, junk, avformat_open_input, inline-test ratchet)"
+    )
+    res.elapsed_ms = (time.monotonic() - t0) * 1000.0
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Check 5: c-ffi — Per-platform 1:1 C-FFI parity + parallel clang C23 sweep
+# ---------------------------------------------------------------------------
+
+
+def _strip_c_attributes(text: str) -> str:
+    """Strip __attribute__((...)) and __declspec(...) with balanced parentheses."""
+    for kw in ("__attribute__", "__declspec"):
+        while True:
+            idx = text.find(kw)
+            if idx == -1:
+                break
+            j = idx + len(kw)
+            while j < len(text) and text[j].isspace():
+                j += 1
+            if j >= len(text) or text[j] != "(":
+                break
+            depth = 0
+            k = j
+            while k < len(text):
+                if text[k] == "(":
+                    depth += 1
+                elif text[k] == ")":
+                    depth -= 1
+                    if depth == 0:
+                        k += 1
+                        break
+                k += 1
+            text = text[:idx] + " " + text[k:]
+    return text
+
+
+def _extract_c_defined_functions(c_path: Path) -> set[str]:
+    text = c_path.read_text(encoding="utf-8", errors="replace")
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    text = re.sub(r"//[^\n]*", "", text)
+    text = _strip_c_attributes(text)
+    defs: set[str] = set()
+    fn_re = re.compile(
+        r"(?m)^[ \t]*([A-Za-z_][A-Za-z0-9_\s\*]+?)\b([A-Za-z_][A-Za-z0-9_]*)\s*\([^;{}]*\)\s*\{"
+    )
+    for m in fn_re.finditer(text):
+        ret, name = m.group(1), m.group(2)
+        if re.search(r"\b(static|if|while|for|switch|return|else)\b", ret):
+            continue
+        if name in ("if", "while", "for", "switch", "return", "else"):
+            continue
+        defs.add(name)
+    return defs
+
+
+def _extract_blood_extern_symbols(
+    repo_root: Path, pkg_rel_dir: str, tracked: list[str]
+) -> list[tuple[str, str, str | None]]:
+    """Return list of (rel_file_name, c_symbol_name, target_os_or_None) from extern service blocks."""
+    found: list[tuple[str, str, str | None]] = []
+    prefix = f"{pkg_rel_dir}/"
+    target_re = re.compile(r'@target\s*\(\s*os\s*[:=]\s*"([a-z]+)"\s*\)')
+    svc_re = re.compile(
+        r'(?:@target\s*\(\s*os\s*[:=]\s*"([a-z]+)"\s*\)\s*)?'
+        r"(?:pub\s+|priv\s+)?(?:shareable\s+)?extern\s+service\s+\w+\s*\{"
+    )
+    sym_re = re.compile(r'=\s*"([A-Za-z_][A-Za-z0-9_]*)"')
+
+    for rel in tracked:
+        if not rel.startswith(prefix) or not rel.endswith(".blood"):
+            continue
+        if rel == f"{pkg_rel_dir}/package.blood":
+            continue
+        bf = repo_root / rel
+        if not bf.is_file():
+            continue
+        raw = bf.read_text(encoding="utf-8", errors="replace")
+        if "extern" not in raw or "service" not in raw:
+            continue
+        txt = strip_blood_comments(raw)
+        rel_bf = rel[len(prefix) :]
+        for m in svc_re.finditer(txt):
+            svc_os = m.group(1)
+            blk = extract_balanced(txt, m.end() - 1, "{", "}")
+            if blk is None:
+                continue
+            pending_os = svc_os
+            for line in blk.splitlines():
+                mt = target_re.search(line)
+                if mt:
+                    pending_os = mt.group(1)
+                ms = sym_re.search(line)
+                if ms:
+                    found.append((rel_bf, ms.group(1), pending_os))
+                    pending_os = svc_os
+    return found
+
+
+def _is_external_ffi_symbol(sym: str) -> bool:
+    return any(fnmatch.fnmatchcase(sym, pat) for pat in EXTERNAL_FFI_SYMBOL_PATTERNS)
+
+
+def _is_c_test_file(rel_path: str) -> bool:
+    bn = os.path.basename(rel_path)
+    return bn.endswith(("_c_test.c", "_test.c"))
+
+
+def _is_non_linux_c_file(csrc: str) -> bool:
+    bn = os.path.basename(csrc)
+    return bn.endswith(("_win.c", "_mac.c", "_macos.c", "_mac.m")) or bn == "platform_compat_win32_c_test.c"
+
+
+def check_c_ffi(
+    repo_root: Path,
+    tracked: list[str],
+    *,
+    run_c_syntax: bool = True,
+    strict_c_syntax: bool = False,
+) -> CheckResult:
+    t0 = time.monotonic()
+    res = CheckResult(name="c-ffi")
+    manifests = load_manifests(repo_root, tracked)
+    manifests_by_dir = {m.rel_dir: m for m in manifests}
+
+    referenced_c_files: set[str] = set()
+    linux_syntax_tasks: list[tuple[str, str, list[str]]] = []
+    checked_extern_syms = 0
+
+    for m in manifests:
+        pkg_dir = repo_root / m.rel_dir
+
+        for plat, link in m.links.items():
+            for csrc in link.c_sources:
+                rel_c = (Path(m.rel_dir) / csrc).as_posix()
+                referenced_c_files.add(rel_c)
+                if not (pkg_dir / csrc).is_file():
+                    res.errors.append(
+                        f"{m.manifest_rel}: {plat}.c_sources references missing file `{rel_c}`"
+                    )
+                elif plat in ("common", "linux") and not _is_non_linux_c_file(csrc):
+                    linux_syntax_tasks.append((m.rel_dir, csrc, link.c_flags))
+
+        externs = _extract_blood_extern_symbols(repo_root, m.rel_dir, tracked)
+        if externs:
+            checked_extern_syms += len(externs)
+            # Every Blood extern symbol must be permitted by ffi.symbols in package.blood.
+            for rel_bf, sym, _tos in externs:
+                if not any(fnmatch.fnmatchcase(sym, pat) for pat in m.ffi_symbols):
+                    res.errors.append(
+                        f"{m.rel_dir}/{rel_bf}: extern symbol `{sym}` is not allowed by `ffi.symbols` in {m.manifest_rel}"
+                    )
+
+        # Per-platform bidirectional 1:1 parity for platforms with local c_sources.
+        common_c = list(m.links.get("common", LinkSpec()).c_sources)
+        for plat in ("linux", "macos", "windows"):
+            plat_c = common_c + list(m.links.get(plat, LinkSpec()).c_sources)
+            if not plat_c:
+                continue
+            c_defs: set[str] = set()
+            for csrc in plat_c:
+                cpath = pkg_dir / csrc
+                if cpath.is_file():
+                    c_defs.update(_extract_c_defined_functions(cpath))
+
+            plat_externs = [(rf, sym) for rf, sym, tos in externs if tos is None or tos == plat]
+            plat_extern_names = {sym for _, sym in plat_externs}
+
+            # Direction 1: Blood extern -> C definition (catches exact-symbol deletions too).
+            for rel_bf, sym in plat_externs:
+                if _is_external_ffi_symbol(sym):
+                    continue
+                if sym not in c_defs:
+                    res.errors.append(
+                        f"{m.rel_dir}/{rel_bf}: [{plat}] extern symbol `{sym}` has no matching C definition in {m.rel_dir} {plat} c_sources"
+                    )
+
+            # Direction 2: C export matching ffi.symbols -> Blood extern (catches dead/unreferenced C exports).
+            for fn in sorted(c_defs):
+                if _is_external_ffi_symbol(fn):
+                    continue
+                if any(fnmatch.fnmatchcase(fn, pat) for pat in m.ffi_symbols) and fn not in plat_extern_names:
+                    res.errors.append(
+                        f"{m.rel_dir}: [{plat}] C export `{fn}` matches `ffi.symbols` but has no {plat} Blood `extern service` binding"
+                    )
+
+    # Check for orphaned non-test .c files under pkg/ and apps/.
+    for rel in tracked:
+        if is_vendor_path(rel):
+            continue
+        if not rel.startswith(("pkg/", "apps/")) or not rel.endswith(".c"):
+            continue
+        if _is_c_test_file(rel):
+            continue
+        parts = rel.split("/")
+        if len(parts) < 3:
+            continue
+        pkg_rel_dir = f"{parts[0]}/{parts[1]}"
+        if pkg_rel_dir in manifests_by_dir and rel not in referenced_c_files:
+            res.errors.append(
+                f"{rel}: orphaned .c file not listed in any `c_sources` of {pkg_rel_dir}/package.blood"
+            )
+
+    # Deduplicate Linux syntax tasks preserving order.
+    dedup_tasks: list[tuple[str, str, list[str]]] = []
+    seen_c: set[str] = set()
+    for rel_dir, csrc, cflags in linux_syntax_tasks:
+        key = f"{rel_dir}/{csrc}"
+        if key not in seen_c:
+            seen_c.add(key)
+            dedup_tasks.append((rel_dir, csrc, cflags))
+
+    syntax_checked = 0
+    syntax_skipped = 0
+
+    if run_c_syntax and dedup_tasks:
+        if sys.platform != "linux":
+            res.notes.append(f"skipped Linux C23 syntax sweep on {sys.platform}")
+        else:
+            clang = shutil.which("clang")
+            if clang is None:
+                msg = "clang not found on PATH; skipping C23 syntax sweep"
+                if strict_c_syntax:
+                    res.errors.append(msg)
+                else:
+                    res.notes.append(msg)
+            else:
+
+                def run_clang(item: tuple[str, str, list[str]]) -> tuple[str, int, str]:
+                    rel_dir, csrc, cflags = item
+                    cpath = repo_root / rel_dir / csrc
+                    extra = [f for f in cflags if f.startswith(("-I", "-D", "-Wno-"))]
+                    cmd = [
+                        clang,
+                        "-std=c23",
+                        "-Wall",
+                        "-Wextra",
+                        "-Werror",
+                        "-fsyntax-only",
+                        f"-I{repo_root / rel_dir}",
+                        *extra,
+                        str(cpath),
+                    ]
+                    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+                    return f"{rel_dir}/{csrc}", proc.returncode, proc.stderr.strip()
+
+                workers = max(1, min(os.cpu_count() or 4, len(dedup_tasks)))
+                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+                    for rel_c, rc, stderr in ex.map(run_clang, dedup_tasks):
+                        if rc == 0:
+                            syntax_checked += 1
+                            continue
+                        m_hdr = MISSING_SYS_HEADER_RE.search(stderr)
+                        if (
+                            not strict_c_syntax
+                            and m_hdr
+                            and m_hdr.group(1).startswith(EXTERNAL_HEADER_PREFIXES)
+                        ):
+                            syntax_skipped += 1
+                            res.notes.append(
+                                f"{rel_c}: skipped C23 syntax check (missing system header `{m_hdr.group(1)}`)"
+                            )
+                            continue
+                        first_err = stderr.splitlines()[0] if stderr else f"clang exited {rc}"
+                        res.errors.append(f"{rel_c}: C23 syntax/warning error: {first_err}")
+
+    syntax_part = (
+        f", {syntax_checked} C23 files syntax-checked"
+        + (f" ({syntax_skipped} skipped for missing system headers)" if syntax_skipped else "")
+        if run_c_syntax
+        else ", C23 syntax sweep disabled (--no-c-syntax)"
+    )
+    res.summary = (
+        f"{len(referenced_c_files)} c_sources + {checked_extern_syms} extern symbols verified"
+        f"{syntax_part}"
+    )
+    res.elapsed_ms = (time.monotonic() - t0) * 1000.0
+    return res
+
+
+def parse_selected_checks(raw_checks: list[str] | None) -> list[str]:
+    if not raw_checks:
+        return list(ALL_CHECKS)
+    selected: list[str] = []
+    for item in raw_checks:
+        for part in item.split(","):
+            name = part.strip()
+            if not name:
+                continue
+            if name not in ALL_CHECKS:
+                raise ValueError(
+                    f"unknown check {name!r}; expected one of: {', '.join(ALL_CHECKS)}"
+                )
+            if name not in selected:
+                selected.append(name)
+    return selected
+
+
+def run_checks(
+    repo_root: Path,
+    checks: list[str],
+    *,
+    run_c_syntax: bool = True,
+    strict_c_syntax: bool = False,
+    update_ratchet: bool = False,
+    init_ratchet: bool = False,
+) -> list[CheckResult]:
+    tracked = list_tracked_files(repo_root)
+    embed_analysis: tuple[set[str], list[str], int] | None = None
+    if "file-size" in checks or "hygiene" in checks:
+        embed_analysis = analyze_embedded_files(repo_root, tracked)
+
+    results: list[CheckResult] = []
+    for name in checks:
+        if name == "dag":
+            results.append(check_dag(repo_root, tracked))
+        elif name == "file-size":
+            results.append(
+                check_file_size(
+                    repo_root,
+                    tracked,
+                    update_ratchet=update_ratchet,
+                    init_ratchet=init_ratchet,
+                    verified_embeds=embed_analysis[0] if embed_analysis is not None else None,
+                )
+            )
+        elif name == "docs":
+            results.append(check_docs(repo_root, tracked))
+        elif name == "hygiene":
+            results.append(check_hygiene(repo_root, tracked, embed_analysis=embed_analysis))
+        elif name == "c-ffi":
+            results.append(
+                check_c_ffi(
+                    repo_root,
+                    tracked,
+                    run_c_syntax=run_c_syntax,
+                    strict_c_syntax=strict_c_syntax,
+                )
+            )
+    return results
+
+
+def main(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(
+        prog="tools/static",
+        description="Fast zero-compiler static gates for Zonda.",
+    )
+    ap.add_argument(
+        "--check",
+        action="append",
+        dest="checks",
+        metavar="NAME",
+        help=f"Run only named check(s) (repeatable or comma-separated): {', '.join(ALL_CHECKS)}",
+    )
+    ap.add_argument(
+        "--list-checks",
+        action="store_true",
+        help="List available check names and exit.",
+    )
+    ap.add_argument(
+        "--repo-root",
+        type=Path,
+        default=Path(__file__).resolve().parents[1],
+        help="Repository root directory (defaults to checkout containing tools/static).",
+    )
+    ap.add_argument(
+        "--no-c-syntax",
+        action="store_true",
+        help="Skip the clang C23 syntax sweep (still verifies c_sources and extern parity).",
+    )
+    ap.add_argument(
+        "--strict-c-syntax",
+        action="store_true",
+        help="Fail instead of warning if clang or external system C headers are missing.",
+    )
+    ap.add_argument(
+        "--update-ratchet",
+        action="store_true",
+        help="Monotonically tighten/prune tools/file-size-ratchet.tsv (refuses growth or missing TSV).",
+    )
+    ap.add_argument(
+        "--init-ratchet",
+        action="store_true",
+        help="Bootstrap tools/file-size-ratchet.tsv from scratch (refuses if file already exists).",
+    )
+    args = ap.parse_args(argv)
+
+    if args.list_checks:
+        for name in ALL_CHECKS:
+            print(name)
+        return 0
+
+    try:
+        selected = parse_selected_checks(args.checks)
+    except ValueError as exc:
+        print(f"tools/static: {exc}", file=sys.stderr)
+        return 2
+
+    t0 = time.monotonic()
+    try:
+        results = run_checks(
+            args.repo_root.resolve(),
+            selected,
+            run_c_syntax=not args.no_c_syntax,
+            strict_c_syntax=args.strict_c_syntax,
+            update_ratchet=args.update_ratchet,
+            init_ratchet=args.init_ratchet,
+        )
+    except RuntimeError as exc:
+        print(f"tools/static: {exc}", file=sys.stderr)
+        return 2
+
+    passed = 0
+    failed = 0
+    for r in results:
+        if r.ok:
+            passed += 1
+            print(f"PASS {r.name:9s} ({r.elapsed_ms:5.0f}ms): {r.summary}")
+        else:
+            failed += 1
+            print(f"FAIL {r.name:9s} ({r.elapsed_ms:5.0f}ms): {len(r.errors)} error(s)", file=sys.stderr)
+            for err in r.errors[:30]:
+                print(f"  - {err}", file=sys.stderr)
+            if len(r.errors) > 30:
+                print(f"  ... and {len(r.errors) - 30} more", file=sys.stderr)
+        for note in r.notes[:10]:
+            print(f"  NOTE {r.name}: {note}")
+        if len(r.notes) > 10:
+            print(f"  NOTE {r.name}: ... and {len(r.notes) - 10} more")
+
+    total_s = time.monotonic() - t0
+    if failed:
+        print(f"static: {failed} failed, {passed} passed in {total_s:.2f}s", file=sys.stderr)
+        return 1
+    print(f"static: {passed}/{len(results)} checks passed in {total_s:.2f}s")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
