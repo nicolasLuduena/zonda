@@ -1,0 +1,184 @@
+// Property tests for `zonda.time`: exact tick arithmetic, frame<->tick monotonicity & round-trip,
+// `Rational` canonical reduction & positivity, and `TimeRange` half-open interval laws.
+namespace zonda.time
+
+priv fn tp_gcd(a: u64, b: u64) -> u64 {
+    let x = a
+    let y = b
+    while y != 0u64 {
+        let r = x % y
+        x = y
+        y = r
+    }
+    if x == 0u64 { 1u64 } else { x }
+}
+
+priv fn tp_standard_rate(idx: u64) -> FrameRate fails { TimeError } {
+    match idx % 10u64 {
+        0u64 => FrameRate.new(24u32, 1u32)?,
+        1u64 => FrameRate.new(25u32, 1u32)?,
+        2u64 => FrameRate.new(30u32, 1u32)?,
+        3u64 => FrameRate.new(48u32, 1u32)?,
+        4u64 => FrameRate.new(50u32, 1u32)?,
+        5u64 => FrameRate.new(60u32, 1u32)?,
+        6u64 => FrameRate.new(120u32, 1u32)?,
+        7u64 => FrameRate.new(24000u32, 1001u32)?,
+        8u64 => FrameRate.new(30000u32, 1001u32)?,
+        _ => FrameRate.new(60000u32, 1001u32)?,
+    }
+}
+
+@trials(256)
+@seed(2026122701)
+prop "standard frame rates round-trip frames to ticks and back with strict monotonicity" {
+    let rate_idx = std.Gen.below(10u64)
+    let fps = tp_standard_rate(rate_idx)?
+    let step = fps.ticks_per_frame()?
+    assert step.as_i64() > 0i64
+
+    let frame = std.Gen.range_i64(-10_000_000i64, 10_000_000i64)
+    let t0 = fps.frame_to_ticks(frame)?
+    let t1 = fps.frame_to_ticks(frame + 1i64)?
+
+    // Exact frame rates step by exactly `ticks_per_frame` and are strictly monotonic.
+    assert t1.as_i64() - t0.as_i64() == step.as_i64()
+    assert t0.as_i64() < t1.as_i64()
+
+    // Exact round-trip at frame start, frame end, previous tick, and next frame start.
+    assert fps.ticks_to_frame_floor(t0)? == frame
+    assert fps.ticks_to_frame_floor(Ticks.new(t0.as_i64() + step.as_i64() - 1i64))? == frame
+    assert fps.ticks_to_frame_floor(Ticks.new(t0.as_i64() - 1i64))? == frame - 1i64
+    assert fps.ticks_to_frame_floor(t1)? == frame + 1i64
+}
+
+@trials(256)
+@seed(2026122702)
+prop "arbitrary positive frame rates preserve frame<->ticks monotonicity and floor bounds" {
+    let num = std.Gen.range(1u64, 100_000u64).to_u32()
+    let den = std.Gen.range(1u64, 10_000u64).to_u32()
+    let fps = FrameRate.new(num, den)?
+
+    let f0 = std.Gen.range_i64(-1_000_000i64, 1_000_000i64)
+    let delta = std.Gen.range_i64(1i64, 10_000i64)
+    let f1 = f0 + delta
+
+    let t0 = fps.frame_to_ticks(f0)?
+    let t1 = fps.frame_to_ticks(f1)?
+    // Because num <= 100_000 < TICKS_PER_SECOND * den, every frame takes > 1 tick.
+    assert t0.as_i64() < t1.as_i64()
+
+    // Floor inverse never overestimates the frame, and t0 + 1 always crosses into frame f0.
+    let back0 = fps.ticks_to_frame_floor(t0)?
+    assert back0 == f0 || back0 == f0 - 1i64
+    assert fps.ticks_to_frame_floor(Ticks.new(t0.as_i64() + 1i64))? == f0
+
+    // `ticks_to_frame_floor` is monotone across arbitrary tick pairs.
+    let ta = std.Gen.range_i64(-1_000_000_000_000i64, 1_000_000_000_000i64)
+    let tb = ta + std.Gen.range_i64(0i64, 1_000_000_000_000i64)
+    assert fps.ticks_to_frame_floor(Ticks.new(ta))? <= fps.ticks_to_frame_floor(Ticks.new(tb))?
+}
+
+@trials(256)
+@seed(2026122703)
+prop "Rational normalizes to reduced coprime form with strictly positive denominator and scale invariance" {
+    let num = std.Gen.range_i64(-1_000_000_000i64, 1_000_000_000i64)
+    let den_mag = std.Gen.range_i64(1i64, 1_000_000_000i64)
+    let den = if std.Gen.bool() { den_mag } else { -den_mag }
+    let r = Rational.new(num, den)?
+
+    // Canonical invariants: positive denominator, coprime numerator/denominator, zero -> 0/1.
+    assert r.den() > 0i64
+    assert tp_gcd(r.num().unsigned_abs(), r.den().unsigned_abs()) == 1u64
+    if num == 0i64 {
+        assert r.num() == 0i64 && r.den() == 1i64 && !r.is_positive()
+    } else {
+        let same_sign = (num > 0i64) == (den > 0i64)
+        assert r.is_positive() == same_sign
+        assert (r.num() > 0i64) == same_sign
+    }
+
+    // Idempotence and scale / sign-flip invariance.
+    assert Rational.new(r.num(), r.den())? == r
+    let scale = std.Gen.range_i64(1i64, 1_000_000i64)
+    assert Rational.new(num * scale, den * scale)? == r
+    assert Rational.new(-num * scale, -den * scale)? == r
+    assert Rational.new(num, -den)?.num() == -r.num()
+    assert Rational.new(num, -den)?.den() == r.den()
+
+    // Exact cross-multiplication equivalence (fits safely in i64 for |num|,|den| <= 1e9).
+    assert r.num() * den == num * r.den()
+}
+
+@trials(256)
+@seed(2026122704)
+prop "Ticks checked arithmetic, rational scaling, and time base conversions obey exact bounds" {
+    let a = std.Gen.range_i64(-1_000_000_000_000i64, 1_000_000_000_000i64)
+    let b = std.Gen.range_i64(-1_000_000_000_000i64, 1_000_000_000_000i64)
+    let ta = Ticks.new(a)
+    let tb = Ticks.new(b)
+
+    // Add/sub inverse and commutativity.
+    let sum = ta.checked_add(tb)?
+    assert sum == tb.checked_add(ta)?
+    assert sum.checked_sub(tb)? == ta
+    assert sum.checked_sub(ta)? == tb
+
+    // Boundary overflow checks always fail with TimeError.Overflow rather than wrapping.
+    let hi = Ticks.new(std.i64.MAX)
+    let lo = Ticks.new(std.i64.MIN)
+    let pos = std.Gen.range_i64(1i64, 1_000_000i64)
+    assert error_of(try hi.checked_add(Ticks.new(pos))) == .Some(TimeError.Overflow)
+    assert error_of(try lo.checked_sub(Ticks.new(pos))) == .Some(TimeError.Overflow)
+
+    // Exact floor invariant of `checked_mul_rational`: den * res <= t * num < den * (res + 1).
+    let t_small = std.Gen.range_i64(-1_000_000_000i64, 1_000_000_000i64)
+    let r_num = std.Gen.range_i64(-10_000i64, 10_000i64)
+    let r_den = std.Gen.range_i64(1i64, 10_000i64)
+    let rate = Rational.new(r_num, r_den)?
+    let scaled = Ticks.new(t_small).checked_mul_rational(rate)?
+    let lhs = rate.den() * scaled.as_i64()
+    let prod = t_small * rate.num()
+    let rhs = rate.den() * (scaled.as_i64() + 1i64)
+    assert lhs <= prod && prod < rhs
+
+    // Identity scaling and from_time_base / to_time_base consistency for exact codec units.
+    let one = Rational.new(1i64, 1i64)?
+    assert ta.checked_mul_rational(one)? == ta
+    let pts = std.Gen.range_i64(-1_000_000i64, 1_000_000i64)
+    let converted = Ticks.from_time_base(pts, 1i64, 90_000i64)?
+    assert converted.to_time_base(1i64, 90_000i64)? == pts
+}
+
+@trials(256)
+@seed(2026122705)
+prop "TimeRange preserves half-open containment and symmetric intersection laws" {
+    let s1 = std.Gen.range_i64(-1_000_000i64, 1_000_000i64)
+    let d1 = std.Gen.range_i64(0i64, 1_000_000i64)
+    let s2 = std.Gen.range_i64(-1_000_000i64, 1_000_000i64)
+    let d2 = std.Gen.range_i64(0i64, 1_000_000i64)
+
+    let r1 = TimeRange.from_start_duration(Ticks.new(s1), Ticks.new(d1))?
+    let r2 = TimeRange.from_start_duration(Ticks.new(s2), Ticks.new(d2))?
+
+    // Half-open boundary checks.
+    assert !r1.contains(r1.end)
+    if d1 == 0i64 {
+        assert !r1.contains(r1.start)
+        assert !r1.intersects(r2)
+        assert !r2.intersects(r1)
+    } else {
+        assert r1.contains(r1.start)
+        assert r1.contains(Ticks.new(r1.end.as_i64() - 1i64))
+        assert !r1.contains(Ticks.new(r1.start.as_i64() - 1i64))
+        assert r1.intersects(r1)
+    }
+
+    // Symmetry and witness check for intersection.
+    assert r1.intersects(r2) == r2.intersects(r1)
+    let overlap_start = if r1.start.as_i64() > r2.start.as_i64() { r1.start.as_i64() } else { r2.start.as_i64() }
+    let overlap_end = if r1.end.as_i64() < r2.end.as_i64() { r1.end.as_i64() } else { r2.end.as_i64() }
+    assert r1.intersects(r2) == (overlap_start < overlap_end)
+    if overlap_start < overlap_end {
+        assert r1.contains(Ticks.new(overlap_start)) && r2.contains(Ticks.new(overlap_start))
+    }
+}

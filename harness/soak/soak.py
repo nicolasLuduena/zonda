@@ -254,7 +254,29 @@ def verify(run, project):
         if path.endswith("snapshot"):
             expect(answer["project"] == disk and answer["revision"] == model.revision, "the daemon does not have what is on disk")
         else:
-            expect({s["snapshot_id"]: s["revision"] for s in answer["snapshots"]} == project.snapshots, "the list of snapshots is another one")
+            # Restoring a snapshot automatically preserves the prior state as a `kind == "auto"`
+            # snapshot (`by == "zonda"`, label `"Before going back to ..."`) at the pre-restore
+            # `base_revision` unless an identical snapshot already exists (`Session.keep_before_restore`).
+            snaps = answer["snapshots"]
+            snap_ids = [s["snapshot_id"] for s in snaps]
+            expect(len(snap_ids) == len(set(snap_ids)), "duplicate snapshot_id in snapshots list")
+            manual_snaps = [s for s in snaps if s.get("kind") != "auto"]
+            auto_snaps = [s for s in snaps if s.get("kind") == "auto"]
+            manual_map = {s["snapshot_id"]: s["revision"] for s in manual_snaps}
+            expect(manual_map == project.snapshots, "the list of snapshots is another one")
+            restore_base_revs = {e[0] for e in edits if e[2] == "restore"}
+            auto_revs = [s["revision"] for s in auto_snaps]
+            expect(len(auto_snaps) <= len(restore_base_revs), "more auto snapshots than restore edits")
+            expect(len(auto_revs) == len(set(auto_revs)), "duplicate revision among auto snapshots")
+            expect(
+                all(
+                    s.get("by") == "zonda"
+                    and s.get("label", "").startswith("Before going back to ")
+                    and s["revision"] in restore_base_revs
+                    for s in auto_snaps
+                ),
+                "an unexpected auto snapshot appeared",
+            )
     return len(edits)
 
 
