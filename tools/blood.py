@@ -103,7 +103,7 @@ WGPU_ARCHIVES = {
     },
 }
 
-HARFBUZZ_BUILD = "13.0.0-3"
+HARFBUZZ_BUILD = "13.0.0-4"
 HARFBUZZ_VERSION = HARFBUZZ_BUILD.split("-", 1)[0]
 HARFBUZZ_TAR_URL = (
     f"https://github.com/harfbuzz/harfbuzz/releases/download/"
@@ -878,6 +878,7 @@ def ensure_harfbuzz(
                 cc_cmd = [
                     str(clang_path),
                     *flags,
+                    f"-ffile-prefix-map={hb_dir}=harfbuzz-{HARFBUZZ_VERSION}",
                     "-include",
                     str(names_h),
                     f"-I{hb_dir / 'src'}",
@@ -1034,7 +1035,10 @@ def _apply_patch(target_dir: Path, patch_file: Path) -> None:
 
         delta = 0
         for h_idx, (old_start, old_count, _new_start, _new_count, old_lines, new_lines, new_trailing_nl) in enumerate(hunks, 1):
-            start_idx = (old_start - 1) + delta if old_start > 0 else 0
+            if old_count == 0:
+                start_idx = old_start + delta
+            else:
+                start_idx = (old_start - 1) + delta if old_start > 0 else 0
             if start_idx < 0 or start_idx + old_count > len(file_lines):
                 die(f"hunk #{h_idx} out of bounds for {new_rel} (line {old_start}, len {len(file_lines)})")
             actual_slice = file_lines[start_idx : start_idx + old_count]

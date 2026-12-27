@@ -9,6 +9,8 @@ import json
 import math
 import os
 import pathlib
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -358,6 +360,56 @@ class BudgetsAndComparisonTests(unittest.TestCase):
         md = budgets.render_markdown(r_bad, ev)
         self.assertIn("ERROR: malformed benchmark entry", md)
 
+    def test_render_markdown_handles_nonfinite_counts_partial_dicts_and_bad_spread(self) -> None:
+        # Count metrics with NaN, Inf, -Inf, None, bool, or non-numeric max must not crash render_markdown.
+        for bad_val in (math.nan, math.inf, -math.inf, None, False, "bad"):
+            rep = _make_passing_report()
+            rep["benchmarks"]["playback_120hz"]["metrics"]["missed_cuts"] = {
+                "median": 0.0,
+                "min": 0.0,
+                "max": bad_val,
+                "values": [0.0, bad_val],
+            }
+            rep["benchmarks"]["av_sync"]["metrics"]["wrong_pictures"] = {
+                "median": 0.0,
+                "min": 0.0,
+                "max": bad_val,
+                "values": [0.0],
+            }
+            rep["benchmarks"]["edit_during_playback"]["metrics"]["audio_gaps"] = {
+                "median": 0.0,
+                "min": 0.0,
+                "max": bad_val,
+                "values": [0.0],
+            }
+            ev = budgets.evaluate_report(rep, None)
+            self.assertFalse(ev["passed"])
+            md = budgets.render_markdown(rep, ev)
+            self.assertIn("`missed_cuts`: n/a", md)
+            self.assertIn("`wrong_pictures`: n/a", md)
+            self.assertIn("`audio_gaps`: n/a", md)
+
+        # Partial summary dict (has "median", missing "min"/"max") and non-numeric spread_pct must not crash.
+        rep_partial = _make_passing_report()
+        rep_partial["benchmarks"]["cold_start"]["metrics"]["first_frame_ms"] = {"median": 215.0}
+        rep_partial["benchmarks"]["scroll_chat_500"]["metrics"]["p99_ms"] = {
+            "median": 2.15,
+            "min": 2.10,
+            "max": 2.25,
+            "spread_pct": "corrupt",
+        }
+        rep_partial["benchmarks"]["scroll_timeline_1h"]["metrics"]["p99_ms"] = {
+            "median": 3.30,
+            "min": 3.20,
+            "max": 3.40,
+            "spread_pct": math.nan,
+        }
+        ev_partial = budgets.evaluate_report(rep_partial, None)
+        md_partial = budgets.render_markdown(rep_partial, ev_partial)
+        self.assertIn("`first_frame_ms`: n/a", md_partial)
+        self.assertIn("`p99_ms`: 2.15 ms [2.1–2.25, spread n/a]", md_partial)
+        self.assertIn("`p99_ms`: 3.3 ms [3.2–3.4, spread n/a]", md_partial)
+
     def test_fails_when_any_budget_broken_without_baseline(self) -> None:
         r1 = _make_passing_report()
         r1["benchmarks"]["cold_start"]["metrics"]["first_frame_ms"] = stats.summarize_runs([505.0, 510.0, 512.0])
@@ -556,6 +608,21 @@ class CliSeamTests(unittest.TestCase):
             self.assertEqual(r_ci.returncode, 2)
             self.assertIn("refusing to run GPU timing gates in CI", r_ci.stderr)
 
+            # --compare-only with NaN count metric & partial summary dict fails closed (rc 1) without crashing.
+            nan_rep = _make_passing_report()
+            nan_rep["benchmarks"]["playback_120hz"]["metrics"]["missed_cuts"] = {"median": 0.0, "min": 0.0, "max": math.nan}
+            nan_rep["benchmarks"]["cold_start"]["metrics"]["first_frame_ms"] = {"median": 215.0}
+            nan_path = tmp / "nan_report.json"
+            nan_path.write_text(json.dumps(nan_rep, allow_nan=True), encoding="utf-8")
+            r_nan = subprocess.run(
+                [sys.executable, script, "--compare-only", str(nan_path)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_nan.returncode, 1, f"expected clean fail-closed rc=1, got {r_nan.returncode}: {r_nan.stderr}")
+            self.assertNotIn("Traceback", r_nan.stderr)
+            self.assertIn("`missed_cuts`: n/a", r_nan.stdout)
+
     def test_cli_refuses_emulated_gpu_outside_ci_and_blocks_broken_baseline_writes(self) -> None:
         cli_mod = _load_release_bench_module()
         # Emulated GPU outside CI must exit 2
@@ -569,6 +636,201 @@ class CliSeamTests(unittest.TestCase):
         self.assertIsNone(cli_mod._check_baseline_writable(bad_results, list(budgets.ALL_BENCHMARK_IDS), 2, 2))
         bad_results["cold_start"] = {"error": "boom", "metrics": {}, "runs": []}
         self.assertIsNotNone(cli_mod._check_baseline_writable(bad_results, list(budgets.ALL_BENCHMARK_IDS), 2, 2))
+
+    def test_invalid_baseline_fails_before_building_or_running_benchmarks(self) -> None:
+        cli_mod = _load_release_bench_module()
+        with tempfile.TemporaryDirectory(prefix="zonda-bench-earlybase-") as td:
+            tmp = pathlib.Path(td)
+            missing_base = tmp / "does-not-exist.json"
+            bad_json_base = tmp / "bad.json"
+            bad_json_base.write_text("{not valid json\n", encoding="utf-8")
+            list_json_base = tmp / "list.json"
+            list_json_base.write_text("[]\n", encoding="utf-8")
+
+            for explicit in (missing_base, bad_json_base, list_json_base):
+                with (
+                    mock.patch.object(cli_mod.hardware, "detect_ci_environment", return_value=None),
+                    mock.patch.object(cli_mod.hardware, "detect_hardware", return_value=_make_hw("real-hw-1")),
+                    mock.patch.object(cli_mod.runners, "ensure_binaries") as m_bins,
+                    mock.patch.object(cli_mod.runners, "run_cold_start") as m_run,
+                ):
+                    rc = cli_mod.main(["--only", "cold_start", "--repeat", "2", "--baseline", str(explicit)])
+                    self.assertEqual(rc, 2, f"expected rc=2 for bad baseline {explicit}")
+                    m_bins.assert_not_called()
+                    m_run.assert_not_called()
+
+            # Also verify malformed auto-baseline fails before running benchmarks.
+            fake_baselines = tmp / "baselines"
+            fake_baselines.mkdir()
+            (fake_baselines / "real-hw-1.json").write_text("{corrupt\n", encoding="utf-8")
+            with (
+                mock.patch.object(cli_mod, "BASELINES_DIR", fake_baselines),
+                mock.patch.object(cli_mod.hardware, "detect_ci_environment", return_value=None),
+                mock.patch.object(cli_mod.hardware, "detect_hardware", return_value=_make_hw("real-hw-1")),
+                mock.patch.object(cli_mod.runners, "ensure_binaries") as m_bins,
+                mock.patch.object(cli_mod.runners, "run_cold_start") as m_run,
+            ):
+                rc = cli_mod.main(["--only", "cold_start", "--repeat", "2"])
+                self.assertEqual(rc, 2)
+                m_bins.assert_not_called()
+                m_run.assert_not_called()
+
+
+class MeasureScriptsAndParityTests(unittest.TestCase):
+    def _setup_fake_measure_repo(self, root: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
+        """Copy bench/sync/latency into a temp repo with a stub tools/build-bin."""
+        measure_dir = root / "tools" / "measure"
+        measure_dir.mkdir(parents=True)
+        for name in ("bench", "sync", "latency", "_player_bin.py"):
+            src = HERE / name
+            if src.exists():
+                shutil.copy2(src, measure_dir / name)
+
+        build_log = root / "build_bin.log"
+        build_bin = root / "tools" / "build-bin"
+        build_bin.write_text(
+            "#!/bin/sh\n"
+            "set -eu\n"
+            f"printf '%s\\n' \"$*\" >> {str(build_log)!r}\n"
+            "entry=\"$1\"; shift\n"
+            "out=''\n"
+            "while [ $# -gt 0 ]; do\n"
+            "  if [ \"$1\" = '-o' ]; then out=\"$2\"; shift 2; continue; fi\n"
+            "  shift\n"
+            "done\n"
+            "mkdir -p \"$(dirname \"$out\")\"\n"
+            "cat > \"$out\" <<'STUB'\n"
+            "#!/bin/sh\n"
+            "echo \"stub-player-check $*\"\n"
+            "STUB\n"
+            "chmod +x \"$out\"\n",
+            encoding="utf-8",
+        )
+        build_bin.chmod(build_bin.stat().st_mode | stat.S_IXUSR)
+        return measure_dir, build_log
+
+    def test_bench_sync_latency_build_player_check_on_fresh_scratch(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zonda-measure-fresh-") as td:
+            tmp = pathlib.Path(td)
+            repo = tmp / "repo"
+            scratch = tmp / "empty-scratch"
+            measure_dir, build_log = self._setup_fake_measure_repo(repo)
+            spans = tmp / "sample.spans"
+            spans.write_text("duration 705600000\n", encoding="utf-8")
+
+            env = os.environ.copy()
+            env["ZONDA_PRIVATE"] = "1"
+            env["ZONDA_HARNESS_SCRATCH"] = str(scratch)
+            env.pop("ZONDA_PLAYER_CHECK_BIN", None)
+
+            # 1) bench must build out/player_check via tools/build-bin instead of crashing on missing $WORK/player_check.
+            r_bench = subprocess.run(
+                [sys.executable, str(measure_dir / "bench"), "--repeat", "1", "--frames", "10", str(spans)],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(r_bench.returncode, 0, f"bench failed: {r_bench.stdout}\n{r_bench.stderr}")
+            self.assertIn("stub-player-check", r_bench.stdout)
+            self.assertTrue((repo / "out" / "player_check").is_file())
+            self.assertIn("player_check.main -o", build_log.read_text(encoding="utf-8"))
+
+            # 2) latency must also build and execute out/player_check on a fresh scratch dir.
+            (repo / "out" / "player_check").unlink()
+            r_lat = subprocess.run(
+                [sys.executable, str(measure_dir / "latency"), str(spans)],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(r_lat.returncode, 0, f"latency failed: {r_lat.stdout}\n{r_lat.stderr}")
+            self.assertIn("stub-player-check", r_lat.stdout)
+            self.assertTrue((repo / "out" / "player_check").is_file())
+
+            # 3) sync must also build and execute out/player_check on a fresh scratch dir.
+            (repo / "out" / "player_check").unlink()
+            # Stub make-media, beep-probe.c, pkg-config, and cc so sync runs without PipeWire/FFmpeg.
+            fake_bin = tmp / "fake_bin"
+            fake_bin.mkdir()
+            for fname, body in (
+                ("pkg-config", "#!/bin/sh\nexit 0\n"),
+                (
+                    "cc",
+                    "#!/bin/sh\n"
+                    "out=''\n"
+                    "while [ $# -gt 0 ]; do\n"
+                    "  if [ \"$1\" = '-o' ]; then out=\"$2\"; shift 2; continue; fi\n"
+                    "  shift\n"
+                    "done\n"
+                    "printf '#!/bin/sh\\nsleep 5\\n' > \"$out\"\n"
+                    "chmod +x \"$out\"\n",
+                ),
+            ):
+                p = fake_bin / fname
+                p.write_text(body, encoding="utf-8")
+                p.chmod(p.stat().st_mode | stat.S_IXUSR)
+            make_media = measure_dir / "make-media"
+            make_media.write_text("#!/bin/sh\nmkdir -p \"$1\"\n", encoding="utf-8")
+            make_media.chmod(make_media.stat().st_mode | stat.S_IXUSR)
+            (measure_dir / "beep-probe.c").write_text("int main(void){return 0;}\n", encoding="utf-8")
+
+            # Dummy background process to act as ZONDA_PRIVATE_SPEAKER for os.kill(..., SIGCONT).
+            speaker = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+            try:
+                sync_env = dict(env)
+                sync_env["PATH"] = f"{fake_bin}:{sync_env.get('PATH', '')}"
+                sync_env["ZONDA_PRIVATE_SPEAKER"] = str(speaker.pid)
+                r_sync = subprocess.run(
+                    [sys.executable, str(measure_dir / "sync"), "start"],
+                    env=sync_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+            finally:
+                speaker.terminate()
+                speaker.wait(timeout=5)
+            # sync exits 1 because stub player_check logs no flashes, NOT FileNotFoundError (traceback / rc != 1)!
+            self.assertNotIn("FileNotFoundError", r_sync.stderr)
+            self.assertNotIn("Traceback", r_sync.stderr)
+            self.assertTrue((repo / "out" / "player_check").is_file())
+
+    def test_verify_parity_uses_existing_harness_fixtures_path(self) -> None:
+        repo_root = HERE.parent.parent
+        verify_script = repo_root / "apps" / "export" / "verify_parity.py"
+        if not verify_script.is_file():
+            self.skipTest("apps/export/verify_parity.py not present")
+
+        with tempfile.TemporaryDirectory(prefix="zonda-verify-parity-") as td:
+            tmp = pathlib.Path(td)
+            fake_bin = tmp / "fake_exporter"
+            fake_bin.write_text("#!/bin/sh\necho 'stub-invoked' >&2\nexit 1\n", encoding="utf-8")
+            fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IXUSR)
+
+            r = subprocess.run(
+                [
+                    sys.executable,
+                    str(verify_script),
+                    "--rust-bin",
+                    str(fake_bin),
+                    "--blood-bin",
+                    str(fake_bin),
+                    "--repo-root",
+                    str(repo_root),
+                    "--work-dir",
+                    str(tmp / "work"),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            # Must NOT crash with FileNotFoundError on blood/harness/pictures/projects!
+            self.assertNotIn("FileNotFoundError", r.stderr, f"verify_parity crashed:\n{r.stderr}")
+            self.assertNotIn("Traceback", r.stderr, f"verify_parity crashed:\n{r.stderr}")
+            # It should have loaded shapes/zonda.json and invoked the exporters.
+            self.assertIn("STATIC shapes/png failed", r.stdout)
 
 
 if __name__ == "__main__":

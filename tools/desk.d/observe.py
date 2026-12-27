@@ -321,16 +321,50 @@ class ScreenRecorder:
         self._cap.stdout.close()
 
     def stop(self) -> dict[str, Any]:
-        if self._cap is not None and self._cap.poll() is None:
-            self._cap.send_signal(signal.SIGTERM)
+        cap = self._cap
+        ff = self._ff
+        audio = self._audio
+        self._cap = None
+        self._ff = None
+        self._audio = None
+
+        if cap is not None and cap.poll() is None:
+            cap.send_signal(signal.SIGTERM)
             try:
-                self._cap.wait(timeout=3.0)
+                cap.wait(timeout=3.0)
             except subprocess.TimeoutExpired:
-                self._cap.kill()
-                self._cap.wait(timeout=2.0)
-        if self._ff is not None:
-            self._ff.wait(timeout=10.0)
-        audio_info = self._audio.stop() if self._audio else None
+                cap.kill()
+                cap.wait(timeout=2.0)
+
+        ff_error: str | None = None
+        if ff is not None:
+            ff_stderr = b""
+            timed_out = False
+            try:
+                _, err_out = ff.communicate(timeout=10.0)
+                if err_out:
+                    ff_stderr = err_out
+            except subprocess.TimeoutExpired as exc:
+                timed_out = True
+                if exc.stderr:
+                    ff_stderr = exc.stderr
+                ff.kill()
+                try:
+                    _, tail_err = ff.communicate(timeout=5.0)
+                    if tail_err:
+                        ff_stderr += tail_err
+                except subprocess.TimeoutExpired:
+                    if ff.stderr is not None:
+                        ff.stderr.close()
+            err_text = ff_stderr.decode("utf-8", errors="replace").strip()[-500:]
+            if timed_out:
+                ff_error = f"ffmpeg recording timed out after 10s{': ' + err_text if err_text else ''}"
+            elif ff.returncode != 0:
+                ff_error = f"ffmpeg recording failed (rc={ff.returncode}){': ' + err_text if err_text else ''}"
+
+        audio_info = audio.stop() if audio else None
+        if ff_error is not None:
+            raise RuntimeError(ff_error)
 
         if self.out_wav and self._raw_mp4 and self._raw_mp4.is_file():
             if self.out_wav.is_file() and self.out_wav.stat().st_size > 44:

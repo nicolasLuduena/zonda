@@ -27,8 +27,13 @@ fewer than 6 flashes to judge by, or an old sound that did not end."""
 import argparse, os, pathlib, signal, subprocess, sys, threading, time
 
 HERE = pathlib.Path(__file__).resolve().parent
+REPO_ROOT = HERE.parent.parent
 WORK = pathlib.Path(os.environ.get("ZONDA_HARNESS_SCRATCH", pathlib.Path.home() / ".cache/zonda/harness")) / "media"
 SECOND = 705_600_000
+
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+from _player_bin import ensure_player_check  # noqa: E402
 LIMIT = 4.0
 FLASH = SECOND // 10
 WHOLE = [(0, 20, 0)]  # clips as (timeline_in, duration, source_in), in seconds
@@ -57,7 +62,7 @@ def write_spans(name, duration, clips, file="flash-and-beep.mp4"):
     return path
 
 
-def play(spans, steps, options, asleep=()):
+def play(player_check, spans, steps, options, asleep=()):
     """Runs the player with a script. Returns what it logged and what beep-probe heard, as words."""
     speaker = int(os.environ["ZONDA_PRIVATE_SPEAKER"])
     timers = [threading.Timer(0.6 + at, os.kill, (speaker, what)) for a, b in asleep for at, what in ((a, signal.SIGSTOP), (b, signal.SIGCONT))]
@@ -68,7 +73,7 @@ def play(spans, steps, options, asleep=()):
     probe = subprocess.Popen([WORK / "beep-probe"], stdout=subprocess.PIPE, text=True)
     time.sleep(0.6)
     try:
-        run = subprocess.run([WORK / "player_check", spans, "--do", script, "--sound", "--log", *options],
+        run = subprocess.run([player_check, spans, "--do", script, "--sound", "--log", *options],
                              capture_output=True, text=True, timeout=90)
         time.sleep(0.3)
     finally:
@@ -131,10 +136,10 @@ def judge(name, log, heard):
     return out, wrong, waits
 
 
-def stop(options):
+def stop(player_check, options):
     """The sound after a call that ends it: how long it goes on, in ms. False: one went on until the next call."""
     tone, none = write_spans("tone", 12, [(0, 6, 0)], "plain-30.mp4"), write_spans("none", 12, [], "")
-    log, heard = play(tone, [(1500, "spans", 0, none), (2500, "spans", 0, tone), (4000, "seek", 8 * SECOND), (5000, "seek", 0),
+    log, heard = play(player_check, tone, [(1500, "spans", 0, none), (2500, "spans", 0, tone), (4000, "seek", 8 * SECOND), (5000, "seek", 0),
                              (6500, "pause"), (7500, "quit")], options)
     quiet = [int(w[1]) for w in heard if w[0] == "quiet"]
     calls = [(int(w[1]), w[4]) for w in log if w[0] == "call"]
@@ -166,6 +171,7 @@ def main():
     except BaseException:
         tmp_probe.unlink(missing_ok=True)
         raise
+    player_check = ensure_player_check(REPO_ROOT)
     options, failed = ["--offscreen"] if o.offscreen else [], 0
     if o.film:
         options += ["--film", str(o.film)]
@@ -174,7 +180,7 @@ def main():
             load = os.getloadavg()[0]
             print(f"== {name}{', offscreen' if o.offscreen else ''}{f', film of {o.film}' if o.film else ''}, run {i}, load {load:.1f}")
             if name == "stop":
-                failed += not stop(options)
+                failed += not stop(player_check, options)
                 continue
             duration, clips, steps = RUNS[name]
             script = []
@@ -183,7 +189,7 @@ def main():
                 if what == "spans":
                     rest[1] = write_spans(f"sync-{n}", duration, rest[1])
                 script.append((ms, what, *rest))
-            log, heard = play(write_spans("sync", duration, clips), script, options, ASLEEP if name == "asleep" else ())
+            log, heard = play(player_check, write_spans("sync", duration, clips), script, options, ASLEEP if name == "asleep" else ())
             if o.log:
                 o.log.mkdir(parents=True, exist_ok=True)
                 (o.log / f"{name}{'-off' if o.offscreen else ''}-{i}.txt").write_text("".join(" ".join(w) + "\n" for w in log + heard))

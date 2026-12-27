@@ -379,15 +379,20 @@ def evaluate_report(
 
 
 def _fmt_spread(summary: Any, unit: str) -> str:
-    if not isinstance(summary, dict) or "median" not in summary:
+    if not isinstance(summary, dict):
         return "n/a"
-    med = summary["median"]
-    lo = summary["min"]
-    hi = summary["max"]
-    sp = summary.get("spread_pct", 0.0)
+    med = summary.get("median")
+    lo = summary.get("min")
+    hi = summary.get("max")
     if unit == "count":
+        if not _is_valid_number(hi):
+            return "n/a"
         return f"{int(hi)} (runs: {summary.get('values', [])})"
-    return f"{med} {unit} [{lo}–{hi}, spread {sp:.1f}%]"
+    if not (_is_valid_number(med) and _is_valid_number(lo) and _is_valid_number(hi)):
+        return "n/a"
+    sp = summary.get("spread_pct", 0.0)
+    sp_str = f"{float(sp):.1f}%" if _is_valid_number(sp) else "n/a"
+    return f"{med} {unit} [{lo}–{hi}, spread {sp_str}]"
 
 
 def render_markdown(report: dict[str, Any], evaluation: dict[str, Any]) -> str:

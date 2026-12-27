@@ -558,7 +558,7 @@ def main():
     repo = Path(args.repo_root).resolve()
     work = Path(args.work_dir).resolve()
     work.mkdir(parents=True, exist_ok=True)
-    f7_dir = repo / "blood" / "harness" / "pictures" / "projects"
+    f7_dir = repo / "harness" / "pictures" / "projects"
     fixtures_dir = repo / "tests" / "fixtures"
 
     env = os.environ.copy()
