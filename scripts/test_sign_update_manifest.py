@@ -443,11 +443,13 @@ class SignUpdateManifestTests(unittest.TestCase):
             "scripts/sign-update-manifest.py verify",
             '--public-key "$ZONDA_UPDATE_PUBLIC_KEYS"',
             'if [ -z "${ZONDA_UPDATE_PUBLIC_KEYS:-}" ]; then',
-            "release/*",
+            '"latest.json"',
+            '"${RELEASE_PATHS[@]}"',
         ):
             self.assertIn(required, bundle_wf, f"release-bundle.yml missing `{required}`")
 
-        # Must NEVER derive the verifying key from the signing key as a self-verification fallback.
+        # Must NEVER publish with an unvalidated `release/*` wildcard or self-verify pubkey.
+        self.assertNotIn("release/*", bundle_wf)
         self.assertNotIn("sign-update-manifest.py pubkey", bundle_wf)
 
         self.assertIn("ZONDA_UPDATE_SIGNING_KEY: ${{ secrets.ZONDA_UPDATE_SIGNING_KEY }}", changeset_wf)

@@ -13,10 +13,12 @@ from __future__ import annotations
 import argparse
 import ctypes
 import hashlib
+import importlib.util
 import json
 import os
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -658,15 +660,7 @@ def _smoke_check_live_daemon(bin_dir: Path, minimal_env: dict[str, str]) -> None
 def smoke_check(stage_dir: Path, expected_version: str | None) -> None:
     bin_dir = stage_dir / "bin"
     # Minimal PATH containing only Windows system dirs so all bundled DLLs must resolve from bin/.
-    sys_root = os.environ.get("SystemRoot", r"C:\Windows")
-    minimal_env = {
-        "SystemRoot": sys_root,
-        "SystemDrive": os.environ.get("SystemDrive", "C:"),
-        "WINDIR": sys_root,
-        "PATH": f"{sys_root}\\System32;{sys_root}",
-        "TEMP": os.environ.get("TEMP", f"{sys_root}\\Temp"),
-        "TMP": os.environ.get("TMP", f"{sys_root}\\Temp"),
-    }
+    minimal_env = _load_verify_delayload_module().build_system32_only_env()
 
     for staged_name, _, prefix in PROGRAMS:
         exe = bin_dir / staged_name
@@ -701,6 +695,100 @@ def smoke_check(stage_dir: Path, expected_version: str | None) -> None:
             die(f"{staged_name} --help failed (exit {help_res.returncode})")
 
     _smoke_check_live_daemon(bin_dir, minimal_env)
+
+
+def safe_extract_unsigned_archive(archive_path: Path, stage_dir: Path) -> dict[str, Path]:
+    """Safely extract a verified unsigned Windows bundle zip into `stage_dir` and validate its contents."""
+    if not archive_path.is_file():
+        die(f"unsigned archive not found: {archive_path}")
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    stage_resolved = stage_dir.resolve()
+    with zipfile.ZipFile(archive_path, "r") as zf:
+        for info in zf.infolist():
+            unix_mode = info.external_attr >> 16
+            file_type = stat.S_IFMT(unix_mode)
+            if file_type != 0 and file_type not in (stat.S_IFREG, stat.S_IFDIR):
+                die(
+                    f"refusing non-regular zip member (mode={oct(unix_mode)}): "
+                    f"{info.filename!r}"
+                )
+            norm = info.filename.replace("\\", "/")
+            if norm.startswith("/") or re.match(r"^[A-Za-z]:", norm):
+                die(f"refusing absolute path in archive: {info.filename!r}")
+            parts = [p for p in norm.split("/") if p not in ("", ".")]
+            if any(p == ".." for p in parts):
+                die(f"refusing parent traversal in archive: {info.filename!r}")
+            if not parts:
+                continue
+            target = (stage_dir / Path(*parts)).resolve()
+            try:
+                target.relative_to(stage_resolved)
+            except ValueError:
+                die(f"archive member escapes stage directory: {info.filename!r}")
+            is_dir = info.is_dir() or norm.endswith("/") or file_type == stat.S_IFDIR
+            if is_dir:
+                if target.exists() and not target.is_dir():
+                    die(f"directory member collides with file: {info.filename!r}")
+                target.mkdir(parents=True, exist_ok=True)
+            else:
+                if target.exists() and target.is_dir():
+                    die(f"file member collides with directory: {info.filename!r}")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info, "r") as src, target.open("wb") as out:
+                    shutil.copyfileobj(src, out, length=1024 * 1024)
+
+    bin_out = stage_dir / "bin"
+    for staged_name, _, _ in PROGRAMS:
+        if not (bin_out / staged_name).is_file():
+            die(f"unsigned archive missing required executable bin/{staged_name}")
+    dlls = find_dlls([bin_out])
+    for name in sorted(dlls):
+        lower = name.lower()
+        if "x264" in lower or "x265" in lower:
+            die(f"refusing unsigned archive containing GPL codec DLL {name} (ADR-0006)")
+    if not (stage_dir / "share" / "doc" / "zonda-ui" / "LICENSE").is_file():
+        die("unsigned archive missing share/doc/zonda-ui/LICENSE")
+    return dlls
+
+
+def _load_verify_delayload_module():
+    helper_path = Path(__file__).resolve().parent / "verify-delayload.py"
+    if not helper_path.is_file():
+        die(f"missing delay-load verifier helper: {helper_path}")
+    spec = importlib.util.spec_from_file_location("zonda_verify_delayload", helper_path)
+    if spec is None or spec.loader is None:
+        die(f"failed to load delay-load verifier module from {helper_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def verify_stage_delayload(
+    stage_dir: Path,
+    dll_names: list[str],
+    *,
+    readobj: Path | None = None,
+) -> None:
+    """Verify all staged executables delay-load FFmpeg/libcurl via `llvm-readobj --coff-imports`."""
+    verifier = _load_verify_delayload_module()
+    bin_dir = stage_dir / "bin"
+    try:
+        tool = readobj or verifier.find_llvm_readobj()
+        for staged_name, _, _ in PROGRAMS:
+            exe = bin_dir / staged_name
+            imports = verifier.verify_binary(
+                exe,
+                readobj=tool,
+                forbid_eager_dlls=tuple(dll_names),
+            )
+            print(
+                f"Verified /DELAYLOAD on bin/{staged_name}: "
+                f"DelayImport=[{', '.join(imports.delay)}], "
+                f"eager={len(imports.eager)}"
+            )
+    except verifier.DelayLoadError as exc:
+        die(f"delay-load verification failed: {exc}")
 
 
 def pack_zip(stage_dir: Path, archive_path: Path) -> None:
@@ -842,6 +930,23 @@ def main(argv: list[str]) -> int:
         help="Optional file to write '<sha256>  <archive_name>'",
     )
     ap.add_argument(
+        "--from-archive",
+        type=Path,
+        default=None,
+        help="Extract an existing verified unsigned bundle .zip into --stage-dir (for isolated signing/installer jobs)",
+    )
+    ap.add_argument(
+        "--verify-delayload",
+        action="store_true",
+        help="Inspect staged executables with llvm-readobj --coff-imports to assert FFmpeg/libcurl are delay-loaded",
+    )
+    ap.add_argument(
+        "--readobj",
+        type=Path,
+        default=None,
+        help="Optional explicit path to llvm-readobj executable for --verify-delayload",
+    )
+    ap.add_argument(
         "--no-smoke",
         action="store_true",
         help="Skip executing staged Windows binaries (for non-Windows dry runs)",
@@ -911,66 +1016,75 @@ def main(argv: list[str]) -> int:
         shutil.rmtree(stage_dir)
     bin_out = stage_dir / "bin"
     doc_out = stage_dir / "share" / "doc" / "zonda-ui"
-    bin_out.mkdir(parents=True, exist_ok=True)
-    doc_out.mkdir(parents=True, exist_ok=True)
 
-    # 1. Stage the three executables under their installed names.
-    for staged_name, built_name, _ in PROGRAMS:
-        src = args.bin_dir / built_name
-        if not src.is_file():
-            die(f"expected executable {src}")
-        shutil.copy2(src, bin_out / staged_name)
+    if args.from_archive is not None:
+        # Isolated signing / installer packing path: unpack verified unsigned zip without reading repo build outputs.
+        dlls = safe_extract_unsigned_archive(args.from_archive, stage_dir)
+    else:
+        bin_out.mkdir(parents=True, exist_ok=True)
+        doc_out.mkdir(parents=True, exist_ok=True)
 
-    # 2. Stage FFmpeg + libcurl runtime DLLs beside the executables.
-    search_dirs: list[Path] = list(args.dll_dir)
-    for env_key in ("ZONDA_FFMPEG_BIN", "ZONDA_CURL_BIN"):
-        v = os.environ.get(env_key)
-        if v:
-            search_dirs.append(Path(v))
-    for p in os.environ.get("PATH", "").split(os.pathsep):
-        if p:
-            search_dirs.append(Path(p))
+        # 1. Stage the three executables under their installed names.
+        for staged_name, built_name, _ in PROGRAMS:
+            src = args.bin_dir / built_name
+            if not src.is_file():
+                die(f"expected executable {src}")
+            shutil.copy2(src, bin_out / staged_name)
 
-    dlls = find_dlls(search_dirs)
-    for name, src in sorted(dlls.items()):
-        lower = name.lower()
-        if "x264" in lower or "x265" in lower:
-            die(f"refusing to stage GPL codec DLL {name} (ADR-0006)")
-        shutil.copy2(src, bin_out / name)
+        # 2. Stage FFmpeg + libcurl runtime DLLs beside the executables.
+        search_dirs: list[Path] = list(args.dll_dir)
+        for env_key in ("ZONDA_FFMPEG_BIN", "ZONDA_CURL_BIN"):
+            v = os.environ.get(env_key)
+            if v:
+                search_dirs.append(Path(v))
+        for p in os.environ.get("PATH", "").split(os.pathsep):
+            if p:
+                search_dirs.append(Path(p))
 
-    # 3. Stage Zonda MIT licence, third-party notices, and font/FFmpeg licences.
-    root_license = repo_root / "LICENSE"
-    if not root_license.is_file():
-        die(f"root LICENSE file not found: {root_license}")
-    shutil.copy2(root_license, doc_out / root_license.name)
-    notices = repo_root / "THIRD-PARTY-NOTICES.md"
-    if notices.is_file():
-        shutil.copy2(notices, doc_out / notices.name)
-    fonts_dir = repo_root / "apps" / "text" / "fonts"
-    if fonts_dir.is_dir():
-        for lic in sorted(fonts_dir.glob("LICENSE-*.txt")):
-            shutil.copy2(lic, doc_out / lic.name)
-    if args.ffmpeg_license is not None:
-        if not args.ffmpeg_license.is_file():
-            die(f"FFmpeg license file not found: {args.ffmpeg_license}")
-        lic_text = args.ffmpeg_license.read_text(encoding="utf-8", errors="ignore")
-        if "GNU LESSER GENERAL PUBLIC LICENSE" not in lic_text.upper():
-            die(
-                f"FFmpeg license file does not appear to be LGPL (ADR-0006): "
-                f"{args.ffmpeg_license}"
-            )
-        shutil.copy2(args.ffmpeg_license, doc_out / "LICENSE-FFMPEG.txt")
+        dlls = find_dlls(search_dirs)
+        for name, src in sorted(dlls.items()):
+            lower = name.lower()
+            if "x264" in lower or "x265" in lower:
+                die(f"refusing to stage GPL codec DLL {name} (ADR-0006)")
+            shutil.copy2(src, bin_out / name)
 
-    # 4. Embed multi-resolution .ico resource into bin/zonda-ui.exe BEFORE Authenticode signing.
-    if icon_images is not None:
-        if os.name == "nt":
-            embed_icon_windows(bin_out / "zonda-ui.exe", icon_images)
-        else:
-            print(
-                f"Validated icon {icon_path} ({len(icon_images)} resolutions; "
-                "skipping PE resource embedding on non-Windows host)",
-                file=sys.stderr,
-            )
+        # 3. Stage Zonda MIT licence, third-party notices, and font/FFmpeg licences.
+        root_license = repo_root / "LICENSE"
+        if not root_license.is_file():
+            die(f"root LICENSE file not found: {root_license}")
+        shutil.copy2(root_license, doc_out / root_license.name)
+        notices = repo_root / "THIRD-PARTY-NOTICES.md"
+        if notices.is_file():
+            shutil.copy2(notices, doc_out / notices.name)
+        fonts_dir = repo_root / "apps" / "text" / "fonts"
+        if fonts_dir.is_dir():
+            for lic in sorted(fonts_dir.glob("LICENSE-*.txt")):
+                shutil.copy2(lic, doc_out / lic.name)
+        if args.ffmpeg_license is not None:
+            if not args.ffmpeg_license.is_file():
+                die(f"FFmpeg license file not found: {args.ffmpeg_license}")
+            lic_text = args.ffmpeg_license.read_text(encoding="utf-8", errors="ignore")
+            if "GNU LESSER GENERAL PUBLIC LICENSE" not in lic_text.upper():
+                die(
+                    f"FFmpeg license file does not appear to be LGPL (ADR-0006): "
+                    f"{args.ffmpeg_license}"
+                )
+            shutil.copy2(args.ffmpeg_license, doc_out / "LICENSE-FFMPEG.txt")
+
+        # 4. Embed multi-resolution .ico resource into bin/zonda-ui.exe BEFORE Authenticode signing.
+        if icon_images is not None:
+            if os.name == "nt":
+                embed_icon_windows(bin_out / "zonda-ui.exe", icon_images)
+            else:
+                print(
+                    f"Validated icon {icon_path} ({len(icon_images)} resolutions; "
+                    "skipping PE resource embedding on non-Windows host)",
+                    file=sys.stderr,
+                )
+
+    # 4b. Optionally verify PE /DELAYLOAD import tables on all staged executables.
+    if args.verify_delayload:
+        verify_stage_delayload(stage_dir, sorted(dlls.keys()), readobj=args.readobj)
 
     # 5. Authenticode-sign and verify staged executables before smoke-check, zipping, and installer build.
     signing_enabled = sign_thumbprint is not None or sign_pfx is not None
@@ -987,6 +1101,20 @@ def main(argv: list[str]) -> int:
     if not args.no_smoke:
         if os.name == "nt":
             smoke_check(stage_dir, args.expected_version)
+            if args.verify_delayload:
+                verifier = _load_verify_delayload_module()
+                try:
+                    banner = verifier.smoke_system32_only(
+                        bin_out / "zonda.exe",
+                        expected_version=args.expected_version,
+                        version_prefix="zonda",
+                    )
+                    print(
+                        f"Verified System32-only PATH smoke (no sibling DLLs) on "
+                        f"bin/zonda.exe: {banner}"
+                    )
+                except verifier.DelayLoadError as exc:
+                    die(str(exc))
         else:
             print("warning: skipping Windows executable smoke-check on non-Windows host", file=sys.stderr)
 
