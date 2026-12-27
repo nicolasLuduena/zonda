@@ -32,8 +32,8 @@ priv fn store_cameras(mut project: zonda.doc.Project, ext: zonda.doc.AppliedCame
 
 /// Follows `cmd` with the cameras of clips: what is gone loses its own, a new clip doesn't take over one that was left
 /// behind, and each part of a clip goes on with the clip's from where it was cut. That of the film goes by the film's
-/// time, whatever is cut. None when nothing changes.
-fn follow_with_camera(mut project: zonda.doc.Project, cmd: zonda.proto.Command, before: ItemsBefore) -> Option<(zonda.proto.DiffOp, zonda.proto.DiffOp)> fails { EngineError } {
+/// time, whatever is cut. `cut` is what `cut_ranges` says of the command. None when nothing changes.
+fn follow_with_camera(mut project: zonda.doc.Project, cmd: zonda.proto.Command, cut: Vec<zonda.time.TimeRange>, before: ItemsBefore) -> Option<(zonda.proto.DiffOp, zonda.proto.DiffOp)> fails { EngineError } {
     let id = before.composition_id
     let old = kept_cameras(project)?
     if old.clip_ids(id).is_empty() { return .None }
@@ -48,7 +48,7 @@ fn follow_with_camera(mut project: zonda.doc.Project, cmd: zonda.proto.Command, 
             let parts = parts_of(track, clip_id, before, cmd)
             for part in parts {
                 let .Some(clip) = now.cut.get_view(part) else { continue }
-                let gone = part_start(was, clip)?
+                let gone = part_start(was, clip, track.id, cmd, cut)?
                 // One that only lost its end keeps a preset as it is, which fits again.
                 if parts.len() < 2 && gone <= zonda.time.ZERO { continue }
                 new.set(id, .Some(part.clone()), .Some(whole.part_from(gone, was.duration, canvas)))
@@ -59,10 +59,21 @@ fn follow_with_camera(mut project: zonda.doc.Project, cmd: zonda.proto.Command, 
     .Some(store_cameras(mut project, new)?)
 }
 
-/// How long the clip had played where this part of it begins.
-priv fn part_start(was: zonda.doc.Clip, part: zonda.doc.Clip) -> zonda.time.Ticks fails { EngineError } {
-    let gone = try { part.source_in.checked_sub(was.source_in)?.checked_mul_rational(zonda.time.Rational.new(was.playback_rate.den, was.playback_rate.num)?)? } catch { e => fail .Doc(.Time(e)) }
-    if gone < zonda.time.ZERO { zonda.time.ZERO } else { gone }
+/// What a transcript cut took out of the film.
+fn cut_ranges(done: zonda.proto.DiffOp) -> Vec<zonda.time.TimeRange> { if done is .TranscriptCutApplied { removed_ranges, .. } { removed_ranges.clone() } else { [] } }
+
+/// How long the clip had played where this part of it begins, by the film's time: a photo has no place in a source that
+/// could tell.
+priv fn part_start(was: zonda.doc.Clip, part: zonda.doc.Clip, track_id: str, cmd: zonda.proto.Command, cut: Vec<zonda.time.TimeRange>) -> zonda.time.Ticks fails { EngineError } {
+    let ranges: Vec<zonda.time.TimeRange> = match cmd {
+        .SplitClip { .. } => []
+        .RippleDelete { target: .Range { track_id: only, range }, .. } => { if only is .Some(one) && one != track_id { return zonda.time.ZERO }; [range] }
+        .TranscriptCut { .. } => cut.clone()
+        // Nothing else cuts a clip.
+        _ => return zonda.time.ZERO
+    }
+    let first = try { zonda.proto.expand_tick_across_removed_ranges(part.timeline_in, ranges)? } catch { e => fail .Proto(e) }
+    try { first.checked_sub(was.timeline_in)? } catch { e => fail .Doc(.Time(e)) }
 }
 
 priv fn canvas_of(project: zonda.doc.Project, composition_id: str) -> [f32; 2] {

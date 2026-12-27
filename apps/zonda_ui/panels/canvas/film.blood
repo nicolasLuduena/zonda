@@ -49,14 +49,24 @@ fn is_shape_key(track_id: str) -> bool { track_id == zonda_ui.panels.timeline.SH
 /// What moves by this key, for its movement.
 priv fn moving(track_id: str, id: str) -> zonda.doc.MotionItem { if is_text_key(track_id) { .text(id) } else if is_shape_key(track_id) { .shape(id) } else { .clip(id) } }
 
+/// What moves the items of the project. None when nothing does.
+priv fn motions_of(desk: zonda_ui.Desk) -> Option<zonda.doc.ReadMotions> {
+    let .Some(m) = desk.mirror else { return .None }
+    if m.project.ext.get_view(zonda.doc.MOTION_EXT_NAMESPACE) is .None && m.project.ext.get_view(zonda.doc.CAMERA_EXT_NAMESPACE) is .None { return .None }
+    match (try zonda.doc.read_motions(m.project)) { .Ok(read) => .Some(move read), .Err(_) => .None }
+}
+
 /// What the movement of an item and the cameras do to it at the playhead: nothing without any.
-fn pose_now(desk: zonda_ui.Desk, composition_id: str, track_id: str, id: str) -> zonda.doc.MotionPose {
+fn pose_now(desk: zonda_ui.Desk, composition_id: str, track_id: str, id: str) -> zonda.doc.MotionPose { pose_by(motions_of(desk), desk, composition_id, track_id, id) }
+
+/// The same by what was read already.
+priv fn pose_by(read: Option<zonda.doc.ReadMotions>, desk: zonda_ui.Desk, composition_id: str, track_id: str, id: str) -> zonda.doc.MotionPose {
     let none = zonda.doc.MotionPose {}
+    let .Some(motions) = read else { return none }
     let .Some(m) = desk.mirror else { return none }
-    if m.project.ext.get_view(zonda.doc.MOTION_EXT_NAMESPACE) is .None && m.project.ext.get_view(zonda.doc.CAMERA_EXT_NAMESPACE) is .None { return none }
     let .Some(comp) = m.project.compositions.get_view(composition_id) else { return none }
     let .Timed { timeline } = comp.body else { return none }
-    match (try zonda.doc.motion_at(m.project, composition_id, moving(track_id, id), player.seen_at(desk.playhead, timeline.duration), .Built_in)) { .Ok(.Some(pose)) => pose, _ => none }
+    match (try motions.at(m.project, composition_id, moving(track_id, id), player.seen_at(desk.playhead, timeline.duration), .Built_in)) { .Ok(.Some(pose)) => pose, _ => none }
 }
 
 /// A shape over the film as a layer.
@@ -90,24 +100,25 @@ fn film_page(desk: zonda_ui.Desk) -> Option<(str, zonda.doc.Page)> {
         .Timed { timeline } => {
             let at = player.seen_at(desk.playhead, timeline.duration).value
             let layers: Vec<zonda.doc.Layer> = []
+            let motions = motions_of(desk)
             for track in timeline.tracks {
                 if !track.visible || track.kind == .Caption { continue }
                 for c in track.clips {
                     if at < c.timeline_in.value || at >= c.timeline_in.value + c.duration.value || c.opacity <= 0.0 { continue }
-                    layers.push(zonda.doc.Layer { id: clip_key(track.id, c.id), name: c.name.clone(), visible: true, opacity: c.opacity, transform: pose_now(desk, comp_id, track.id, c.id).of(c.transform), content: .Image { media_id: c.media_id.clone() } })
+                    layers.push(zonda.doc.Layer { id: clip_key(track.id, c.id), name: c.name.clone(), visible: true, opacity: c.opacity, transform: pose_by(motions, desk, comp_id, track.id, c.id).of(c.transform), content: .Image { media_id: c.media_id.clone() } })
                 }
             }
             for one in m.project.timed_shapes_for(comp_id) {
                 // One that keyframes make invisible for now can still be taken hold of.
                 if !one.visible || one.opacity <= 0.0 && one.keyframes.opacity.is_empty() || at < one.timeline_in.value || at >= one.timeline_in.value + one.duration.value { continue }
                 let layer = film_shape(shape_seen(one, zonda.time.Ticks.new(at)))
-                layer.transform = pose_now(desk, comp_id, zonda_ui.panels.timeline.SHAPE_TRACK_ID, one.id).of(layer.transform)
+                layer.transform = pose_by(motions, desk, comp_id, zonda_ui.panels.timeline.SHAPE_TRACK_ID, one.id).of(layer.transform)
                 layers.push(layer)
             }
             for one in m.project.timed_texts_for(comp_id) {
                 if !one.visible || one.opacity <= 0.0 || at < one.timeline_in.value || at >= one.timeline_in.value + one.duration.value { continue }
                 let .Some(layer) = film_text(m.project, one) else { continue }
-                layer.transform = pose_now(desk, comp_id, zonda_ui.panels.timeline.TEXT_TRACK_ID, one.id).of(one.transform)
+                layer.transform = pose_by(motions, desk, comp_id, zonda_ui.panels.timeline.TEXT_TRACK_ID, one.id).of(one.transform)
                 layers.push(layer)
             }
             .Some((comp_id, zonda.doc.Page { id: FILM_PAGE, name: comp.name.clone(), width: timeline.width, height: timeline.height, background: timeline.background, layers }))

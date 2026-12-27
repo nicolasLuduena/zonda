@@ -75,3 +75,71 @@ test "what is removed takes its camera along, and undo brings it back" {
     let _ = bus.undo()?
     assert bus.project().to_json_pretty()? == before
 }
+
+/// The same film with a photo on its video track, as long as the film, and one over it.
+priv fn ca_photo_bus(width: u32 = 1080, height: u32 = 1920) -> CommandBus fails { EngineError, zonda.proto.ProtoError, zonda.doc.DocError, zonda.time.TimeError } {
+    let doc = tc_doc("tr-1", "en", [("one", 0, 1000), ("two", 1000, 2000), ("three", 2000, 3000), ("four", 3000, 4000)])
+    let project = tc_project(doc, 4000, 0)?
+    let .Some(film) = project.compositions.get_cloned(TC_COMP) else { return tc_bus(project, doc)? }
+    let .Timed { timeline } = film.body else { return tc_bus(project, doc)? }
+    let next = timeline.clone()
+    next.width = width
+    next.height = height
+    next.tracks[0].clips[0].media_id = "media-badge"
+    project.compositions.insert(TC_COMP.clone(), zonda.doc.Composition { body: .Timed { timeline: next }, ..film })
+    tc_bus(project, doc)?
+}
+
+/// Where the photo of a track is seen: that of the video track lies under the other.
+priv fn ca_photo(bus: CommandBus, track: str, ms: i64) -> zonda.doc.Transform2D fails { zonda.doc.DocError } {
+    let photos: Vec<zonda.doc.Transform2D> = []
+    for layer in zonda.doc.eval(bus.project(), TC_COMP, tc_ms(ms))?.layers { if layer is .Image(p) { photos.push(p.transform) } }
+    if photos.len() == 2 { return photos[if track == "track-video" { 0u64 } else { 1u64 }] }
+    fail .MissingReference { kind: "clip", id: track.clone() }
+}
+
+priv fn ca_gone(from: i64, to: i64, track: Option<str>) -> zonda.proto.Command fails { zonda.time.TimeError } { .RippleDelete { composition_id: TC_COMP, target: .Range { track_id: track.clone(), range: zonda.time.TimeRange.new(tc_ms(from), tc_ms(to))? } } }
+
+test "a photo that is split or cut anywhere goes on with its camera, also on a video track, where it has no place in a source" {
+    for (track, clip) in [("track-video", "clip-v1"), ("track-overlay", "clip-ov1")] {
+        for camera in [ca_zoom(), zonda.doc.CameraMotion { keyframes: zonda.doc.CameraKeyframes { x: [zonda.doc.Keyframe { at: tc_ms(200), value: -80.0f32, interpolation: .EaseInOut }, zonda.doc.Keyframe { at: tc_ms(3800), value: 90.0f32, interpolation: .Linear }] } }] {
+            let bus = ca_photo_bus()?
+            let _ = bus.commit(tc_tx(ca_set(.Some(clip.clone()), .Some(camera.clone())))?, MO_AT)?
+            let was = [ca_photo(bus, track, i * 100)? for i in 0i64..40]
+            // Each edit, and at what moment of before something is seen now.
+            let split = zonda.proto.Command.SplitClip { composition_id: TC_COMP, track_id: track.clone(), clip_id: clip.clone(), split_at: tc_ms(1500), new_clip_id: "second" }
+            for (edit, seen) in [
+                (split, [(0i64, 0u64), (14, 14), (15, 15), (30, 30), (39, 39)])
+                (ca_gone(1000, 2500, .None)?, [(0, 0), (9, 9), (10, 25), (18, 33), (24, 39)])
+                (ca_gone(0, 700, .None)?, [(0, 7), (1, 8), (10, 17), (20, 27), (32, 39)])
+                (ca_gone(500, 900, .Some(track.clone()))?, [(0, 0), (4, 4), (5, 9), (20, 24), (35, 39)])
+                (tc_cut("tr-1", .DeleteSpans, [tc_words(0, 0), tc_words(2, 2)]), [(0, 10), (5, 15), (9, 19), (10, 30), (19, 39)])
+                (tc_cut("tr-1", .DeleteSpans, [tc_words(1, 1)]), [(0, 0), (9, 9), (10, 20), (20, 30), (29, 39)])
+            ] {
+                mo_do(mut bus, edit)?
+                for (now, before) in seen { assert ca_same(ca_photo(bus, track, now * 100)?, was[before]) }
+                let _ = bus.undo()?
+            }
+        }
+    }
+}
+
+test "a cut on another track, or of another clip, leaves a camera as it is" {
+    let bus = ca_photo_bus()?
+    let _ = bus.commit(tc_tx(ca_set(.Some("clip-v1"), .Some(ca_zoom())))?, MO_AT)?
+    mo_do(mut bus, .RippleDelete { composition_id: TC_COMP, target: .Range { track_id: .Some("track-overlay"), range: zonda.time.TimeRange.new(tc_ms(0), tc_ms(500))? } })?
+    mo_do(mut bus, .RippleDelete { composition_id: TC_COMP, target: .Clip { track_id: "track-overlay", clip_id: "clip-ov1" } })?
+    assert ca_of(bus, .Some("clip-v1"))? == .Some(ca_zoom())
+}
+
+test "a film as flat as there can be is still split and cut under its camera" {
+    for (width, height) in [(16_384u32, 100u32), (16_000, 20), (20, 16_000)] {
+        for kind in zonda.doc.CAMERA_MOVES {
+            let bus = ca_photo_bus(width, height)?
+            let camera = zonda.doc.CameraMotion { preset: .Some(zonda.doc.CameraPreset { kind, strength: zonda.doc.MAX_CAMERA_STRENGTH }), drift: .Some(zonda.doc.CameraDrift { amount: zonda.doc.MAX_DRIFT_AMOUNT }) }
+            let _ = bus.commit(tc_tx(ca_set(.Some("clip-v1"), .Some(camera)))?, MO_AT)?
+            mo_do(mut bus, .SplitClip { composition_id: TC_COMP, track_id: "track-video", clip_id: "clip-v1", split_at: tc_ms(1500), new_clip_id: "second" })?
+            mo_do(mut bus, tc_cut("tr-1", .DeleteSpans, [tc_words(0, 0)]))?
+        }
+    }
+}

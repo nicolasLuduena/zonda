@@ -163,7 +163,7 @@ priv fn CameraView.seen_by(v: CameraView, outer: CameraView) -> CameraView {
 }
 
 /// How close a camera must be so that one which strays this far, turned by up to `turn` degrees, never sees past the
-/// edges of the canvas.
+/// edges of the canvas. On a canvas so flat that no camera comes that close, it is as close as one can.
 priv fn close_enough(canvas: [f32; 2], x: f64, y: f64, turn: f64) -> f64 {
     let (w, h) = (canvas[0].to_f64() * 0.5, canvas[1].to_f64() * 0.5)
     let (s, c) = sin_cos_deg64(turn)
@@ -171,7 +171,7 @@ priv fn close_enough(canvas: [f32; 2], x: f64, y: f64, turn: f64) -> f64 {
     let high = (w * s + h * c) / std.num.max(h - y, h * 0.01)
     let most = std.num.max(wide, high)
     // A hair more, for the canvas's own edge is a pixel wide.
-    if most <= 1.0 { 1.0 } else { most * 1.0001 }
+    if most <= 1.0 { 1.0 } else { std.num.min(most * 1.0001, CAMERA_SCALES.high.to_f64()) }
 }
 
 /// How far the drift strays at most to each side, in pixels, and how far it turns.
@@ -182,12 +182,14 @@ priv fn CameraDrift.reach(d: CameraDrift, canvas: [f32; 2]) -> (f64, f64) { (d.a
 pub fn CameraMotion.tracks(m: CameraMotion, duration: zonda.time.Ticks, canvas: [f32; 2]) -> CameraKeyframes {
     if !m.keyframes.is_empty() { return m.keyframes.clone() }
     let (sway, turn) = if m.drift is .Some(d) { d.reach(canvas) } else { (0.0f64, 0.0f64) }
-    let .Some(p) = m.preset else { return CameraKeyframes { scale: whole_track(close_enough(canvas, sway, sway, turn), close_enough(canvas, sway, sway, turn), duration) } }
+    let still = close_enough(canvas, sway, sway, turn)
+    let .Some(p) = m.preset else { return CameraKeyframes { scale: whole_track(still, still, duration) } }
     let strength = p.strength.to_f64()
     match p.kind {
         .ZoomIn | .ZoomOut => {
-            let far = close_enough(canvas, sway, sway, turn)
-            let close = far * (1.0 + strength)
+            // Room is left for the zoom itself.
+            let far = std.num.min(still, CAMERA_SCALES.high.to_f64() / (1.0 + strength))
+            let close = std.num.min(far * (1.0 + strength), CAMERA_SCALES.high.to_f64())
             CameraKeyframes { scale: if p.kind is .ZoomIn { whole_track(far, close, duration) } else { whole_track(close, far, duration) } }
         }
         .PanLeft | .PanRight => {
@@ -401,7 +403,7 @@ priv fn decode_applied_camera_ext(mut r: JsonReader) -> AppliedCameraExt fails {
     r.begin_object()?
     let out = AppliedCameraExt {}
     let seen: Set<str> = Set.new()
-    let count = 0u64
+    let count = CameraCount {}
     while r.next_key(seen.is_empty())? is .Some(key) {
         if !seen.insert(key.clone()) { fail malformed(.Data, "duplicate field `$key`") }
         match key {
@@ -424,23 +426,31 @@ priv fn decode_applied_camera_ext(mut r: JsonReader) -> AppliedCameraExt fails {
     out
 }
 
-/// `count` is that of all cameras so far: no more are read than there may be.
-priv fn decode_cameras(mut r: JsonReader, mut count: u64) -> Map<str, CameraMotion> fails { DocError } {
+/// What was read so far of all cameras together.
+priv struct CameraCount { cameras: u64 = 0, keyframes: u64 = 0 }
+
+/// No more cameras are read than there may be.
+priv fn decode_cameras(mut r: JsonReader, mut count: CameraCount) -> Map<str, CameraMotion> fails { DocError } {
     r.begin_object()?
     let out: Map<str, CameraMotion> = Map.new()
     let first = true
     while r.next_key(first)? is .Some(id) {
         first = false
         if out.contains(id) { fail malformed(.Data, "duplicate field `$id`") }
-        count += 1
-        if count > MAX_CAMERAS { fail malformed(.Data, "too many cameras") }
-        out.insert(id, decode_camera_motion(mut r)?)
+        count.cameras += 1
+        if count.cameras > MAX_CAMERAS { fail malformed(.Data, "too many cameras") }
+        out.insert(id, decode_counted_camera(mut r, mut count)?)
     }
     out
 }
 
 /// Reads one camera. What a preset or a drift doesn't say has the default.
 pub fn decode_camera_motion(mut r: JsonReader) -> CameraMotion fails { DocError } {
+    let count = CameraCount {}
+    decode_counted_camera(mut r, mut count)?
+}
+
+priv fn decode_counted_camera(mut r: JsonReader, mut count: CameraCount) -> CameraMotion fails { DocError } {
     r.begin_object()?
     let out = CameraMotion {}
     let seen: Set<str> = Set.new()
@@ -448,7 +458,7 @@ pub fn decode_camera_motion(mut r: JsonReader) -> CameraMotion fails { DocError 
         if !seen.insert(key.clone()) { fail malformed(.Data, "duplicate field `$key`") }
         match key {
             "preset" => { out.preset = .Some(decode_camera_preset(mut r)?) }
-            "keyframes" => { out.keyframes = decode_camera_keyframes(mut r)? }
+            "keyframes" => { out.keyframes = decode_camera_keyframes(mut r, mut count)? }
             "drift" => { out.drift = .Some(decode_camera_drift(mut r)?) }
             _ => fail malformed(.Data, "unknown field `$key`")
         }
@@ -478,22 +488,30 @@ priv fn decode_camera_preset(mut r: JsonReader) -> CameraPreset fails { DocError
     CameraPreset { kind: named, strength }
 }
 
-priv fn decode_camera_keyframes(mut r: JsonReader) -> CameraKeyframes fails { DocError } {
+/// Ends at the first track with which there are more keyframes than there may be.
+priv fn decode_camera_keyframes(mut r: JsonReader, mut count: CameraCount) -> CameraKeyframes fails { DocError } {
     r.begin_object()?
     let out = CameraKeyframes {}
     let seen: Set<str> = Set.new()
     while r.next_key(seen.is_empty())? is .Some(key) {
         if !seen.insert(key.clone()) { fail malformed(.Data, "duplicate field `$key`") }
         match key {
-            "x" => { out.x = decode_number_track(mut r)? }
-            "y" => { out.y = decode_number_track(mut r)? }
-            "scale" => { out.scale = decode_number_track(mut r)? }
-            "rotation" => { out.rotation = decode_number_track(mut r)? }
+            "x" => { out.x = decode_counted_track(mut r, mut count)? }
+            "y" => { out.y = decode_counted_track(mut r, mut count)? }
+            "scale" => { out.scale = decode_counted_track(mut r, mut count)? }
+            "rotation" => { out.rotation = decode_counted_track(mut r, mut count)? }
             _ => fail malformed(.Data, "unknown field `$key`")
         }
     }
     if out.is_empty() { fail malformed(.Data, "`keyframes` has no track") }
     out
+}
+
+priv fn decode_counted_track(mut r: JsonReader, mut count: CameraCount) -> Vec<Keyframe<f32>> fails { DocError } {
+    let track = decode_number_track(mut r)?
+    count.keyframes += track.len()
+    if count.keyframes > MAX_CAMERA_KEYFRAMES { fail malformed(.Data, "too many camera keyframes") }
+    track
 }
 
 priv fn decode_camera_drift(mut r: JsonReader) -> CameraDrift fails { DocError } {

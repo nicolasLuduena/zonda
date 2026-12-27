@@ -50,6 +50,13 @@ test "a camera eases as its keyframes say, and holds the last one" {
     }
 }
 
+/// Where the captions are at 1 s: all words but those of the title "Hi".
+priv fn cm_read(project: Project) -> Vec<Transform2D> fails { DocError } {
+    let out: Vec<Transform2D> = []
+    for layer in eval(project, "film", mt_ms(1_000))?.layers { if layer is .Text(l) && l.text != "Hi" { out.push(l.transform) } }
+    out
+}
+
 test "the camera of a film sees shapes and texts too, and leaves captions where they are read" {
     let project = cm_project()?
     project.add_timed_shape("film", TimedShapeLayer {
@@ -66,11 +73,21 @@ test "the camera of a film sees shapes and texts too, and leaves captions where 
     let layers = eval(project, "film", mt_ms(1_000))?.layers
     let (.Image(photo), .Shape(box), .Text(title)) = (layers[0].clone(), layers[1].clone(), layers[2].clone()) else { assert false; return }
     assert photo.transform.scale_x == 2.0f32 && box.transform.x == 600.0f32 && title.transform.y == 350.0f32
+    // Words that are read lie on a track of their own.
+    let .Some(film) = project.compositions.get_cloned("film") else { assert false; return }
+    let .Timed { timeline } = film.body else { assert false; return }
+    let said = timeline.clone()
+    project.transcripts.insert("said", TranscriptAsset { id: "said", source_media_id: .None, language: "en", asset_path: "assets/transcripts/said.json", sha256: "e".repeat(64), size_bytes: 512, word_count: 1, duration: mt_ms(10_000) })
+    said.tracks.push(Track { id: "words", name: "Words", kind: .Caption, visible: true, clips: [Clip { id: "word", media_id: "said", ..mt_clip(MT_CLIP, 0, 10_000)? }] })
+    project.compositions.insert("film", Composition { body: .Timed { timeline: said }, ..film })
+    let read = cm_read(project)?
+    assert read.len() == 1
     // Both together: the film's camera looks at what the clip's sees.
     cm_set(mut project, .None, zoomed)?
     let both = eval(project, "film", mt_ms(1_000))?.layers
-    let (.Image(photo2), .Shape(box2), .Text(title2)) = (both[0].clone(), both[1].clone(), both[2].clone()) else { assert false; return }
+    let (.Image(photo2), .Shape(box2), .Text(title2)) = (both[0].clone(), both[2].clone(), both[3].clone()) else { assert false; return }
     assert photo2.transform.scale_x == 4.0f32 && box2.transform.x == 700.0f32 && title2.transform.y == 450.0f32 && title2.transform.scale_x == 2.0f32
+    assert cm_read(project)? == read
 }
 
 test "a preset goes from one end of the film to the other, whatever its length, and never shows what is behind the picture" {
@@ -185,4 +202,32 @@ test "what is taken hold of under a camera is put back to where it rests" {
     assert seen == mt_at(project, t)?.0
     let back = pose.back(seen)
     assert mt_near(back.x, rest.x) && mt_near(back.y, rest.y) && mt_near(back.scale_x, rest.scale_x) && mt_near(back.rotation_deg, rest.rotation_deg)
+}
+
+test "however flat the canvas, what a preset stands for is a camera that there can be, and a zoom still goes somewhere" {
+    for canvas in [[16_384.0f32, 100.0f32], [16_000.0f32, 20.0f32], [20.0f32, 16_000.0f32], [16_384.0f32, 1.0f32]] {
+        for kind in CAMERA_MOVES {
+            for drift in [Option<CameraDrift>.None, .Some(CameraDrift { amount: MAX_DRIFT_AMOUNT })] {
+                let tracks = CameraMotion { drift, ..cm_preset(kind, MAX_CAMERA_STRENGTH) }.tracks(mt_ms(1_000), canvas)
+                CameraMotion { keyframes: tracks.clone() }.validate()?
+                if kind is .ZoomIn { assert mt_near(tracks.scale[1].value / tracks.scale[0].value, 1.5f32) }
+            }
+        }
+        CameraMotion { keyframes: CameraMotion { drift: .Some(CameraDrift { amount: MAX_DRIFT_AMOUNT }) }.tracks(mt_ms(1_000), canvas) }.validate()?
+    }
+}
+
+test "no more keyframes are read than there may be, whatever comes after them" {
+    let track = std.text.join(["{\"at\":$i,\"value\":1,\"interpolation\":\"hold\"}" for i in 0u64..1_024], ",")
+    let camera = "{\"keyframes\":{\"x\":[$track],\"y\":[$track],\"scale\":[$track],\"rotation\":[$track]}}"
+    let full = std.text.join(["\"c$i\":$camera" for i in 0u64..16], ",")
+    let project = cm_project()?
+    project.ext.insert(CAMERA_EXT_NAMESPACE.clone(), "{\"schema_version\":1,\"clips\":{\"film\":{$full}}}")
+    assert (try read_camera_ext(project)) is .Ok(.Some(_))
+    // The nonsense at the end is never reached.
+    project.ext.insert(CAMERA_EXT_NAMESPACE.clone(), "{\"schema_version\":1,\"films\":{$full},\"clips\":{\"film\":{\"one\":{\"keyframes\":{\"x\":[$track],\"nonsense\":1}}}}}")
+    match try read_camera_ext(project) {
+        .Ok(_) => { assert false }
+        .Err(e) => { assert e.message().contains("too many camera keyframes") }
+    }
 }

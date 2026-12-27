@@ -505,10 +505,7 @@ priv fn add_edge(mut pose: MotionPose, kind: EdgeMove, p: f32, item: Mover, canv
     }
 }
 
-priv fn sin_cos_deg(deg: f32) -> (f64, f64) {
-    let rad = (deg.to_f64() % 360.0) * 0.017453292519943295
-    (std.f64.sin(rad), std.f64.cos(rad))
-}
+priv fn sin_cos_deg(deg: f32) -> (f64, f64) { sin_cos_deg64(deg.to_f64()) }
 
 /// Half the width and half the height that the turned item takes up on the canvas.
 priv fn half_extent(item: Mover, scale: f32) -> [f32; 2] {
@@ -628,11 +625,22 @@ priv fn roomy_text_size(text: str, style: TextStyle) -> [f32; 2] {
     [widest, lines * style.font_size * 1.5f32]
 }
 
-/// What movement and the cameras do to `item` of a timed composition at `t`, in a film drawn under `policy`. None when it doesn't show then, or neither does anything.
-pub fn motion_at(project: Project, composition_id: str, item: MotionItem, t: zonda.time.Ticks, policy: EffectPolicy) -> Option<MotionPose> fails { DocError } {
+/// All that moves the items of a project, read once for as many of them as one asks about.
+pub struct ReadMotions { motions: Option<AppliedMotionExt>, cameras: Option<AppliedCameraExt>, effects: Option<AppliedShaderEffectsExt> }
+
+pub fn read_motions(project: Project) -> ReadMotions fails { DocError } {
     let motions = read_motion_ext(project)?
-    let cameras = read_camera_ext(project)?
-    if cameras is .None && !(motions is .Some(ext) && ext.of(composition_id, item) is .Some(_)) { return .None }
+    // Only movement asks which clips a transition joins.
+    let effects: Option<AppliedShaderEffectsExt> = if motions is .None { .None } else { read_shader_effects_ext(project)? }
+    ReadMotions { motions, cameras: read_camera_ext(project)?, effects }
+}
+
+/// `ReadMotions.at` for one item alone.
+pub fn motion_at(project: Project, composition_id: str, item: MotionItem, t: zonda.time.Ticks, policy: EffectPolicy) -> Option<MotionPose> fails { DocError } { read_motions(project)?.at(project, composition_id, item, t, policy)? }
+
+/// What movement and the cameras do to `item` of a timed composition at `t`, in a film drawn under `policy`. None when it doesn't show then, or neither does anything.
+pub fn ReadMotions.at(read: ReadMotions, project: Project, composition_id: str, item: MotionItem, t: zonda.time.Ticks, policy: EffectPolicy) -> Option<MotionPose> fails { DocError } {
+    if read.cameras is .None && !(read.motions is .Some(ext) && ext.of(composition_id, item) is .Some(_)) { return .None }
     let .Some(composition) = project.compositions.get_view(composition_id) else { return .None }
     let .Timed { timeline } = composition.body else { return .None }
     match item.kind {
@@ -640,13 +648,13 @@ pub fn motion_at(project: Project, composition_id: str, item: MotionItem, t: zon
             for track in timeline.tracks {
                 let .Some(at) = find_clip_idx_opt(track.clips, item.id) else { continue }
                 if !track.clips[at].timeline_range()?.contains(t) { return .None }
-                return clip_pose(project, composition_id, timeline, track.kind, track.clips[at], motions, cameras, read_shader_effects_ext(project)?, policy, t)?
+                return clip_pose(project, composition_id, timeline, track.kind, track.clips[at], read.motions, read.cameras, read.effects, policy, t)?
             }
             .None
         }
         .Shape => {
             for shape in project.timed_shapes_for(composition_id) {
-                if shape.id == item.id { return if shape.timeline_range()?.contains(t) { shape_pose(timeline, composition_id, shape.at_tick(t)?, motions, cameras, t)? } else { .None } }
+                if shape.id == item.id { return if shape.timeline_range()?.contains(t) { shape_pose(timeline, composition_id, shape.at_tick(t)?, read.motions, read.cameras, t)? } else { .None } }
             }
             .None
         }
@@ -655,7 +663,7 @@ pub fn motion_at(project: Project, composition_id: str, item: MotionItem, t: zon
                 if layer.id != item.id { continue }
                 if !layer.timeline_range()?.contains(t) { return .None }
                 let (text, style) = layer.resolve(project.variables)?
-                return text_pose(timeline, composition_id, layer, text, style, motions, cameras, t)?
+                return text_pose(timeline, composition_id, layer, text, style, read.motions, read.cameras, t)?
             }
             .None
         }
