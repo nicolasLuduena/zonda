@@ -70,35 +70,6 @@ fn PreparedTransitionDraw.drop(d: PreparedTransitionDraw) needs { Wgpu } {
     if d.to_tex != 0u64 { Wgpu.drop_texture(d.to_tex) }
 }
 
-/// Test-only pre-rasterized label texture (used by `effect_alpha_parity_tests` to exercise
-/// Text and Caption filter/transition alpha parity before R5's `text_slot` cache is wired in).
-struct TestLabelTexture {
-    width: u32
-    height: u32
-    layout_width: f32
-    layout_height: f32
-    offset_x: f32
-    offset_y: f32
-    is_color: bool
-    color: ColorRgba
-    texture: u64
-    view: u64
-    bind_group: u64
-}
-
-enum TestLabelEntry {
-    Empty,
-    Texture(TestLabelTexture),
-}
-
-fn TestLabelEntry.drop(e: TestLabelEntry) needs { Wgpu } {
-    if e is .Texture(t) {
-        if t.bind_group != 0u64 { Wgpu.drop_bind_group(t.bind_group) }
-        if t.view != 0u64 { Wgpu.drop_view(t.view) }
-        if t.texture != 0u64 { Wgpu.drop_texture(t.texture) }
-    }
-}
-
 pub struct EffectsSlotState {
     initialized: bool = false
     effect_vs_shader: u64 = 0u64
@@ -125,7 +96,6 @@ pub struct EffectsSlotState {
     premultiplied_targets: Map<str, IntermediateTarget>
     prepared_filtered: Map<u64, PreparedFilteredDraw>
     prepared_transitions: Map<u64, PreparedTransitionDraw>
-    test_labels: Map<str, TestLabelEntry>
 
     effect_floats: Vec<f32>
 }
@@ -138,7 +108,6 @@ pub fn EffectsSlotState.new() -> EffectsSlotState {
         premultiplied_targets: Map.new(),
         prepared_filtered: Map.new(),
         prepared_transitions: Map.new(),
-        test_labels: Map.new(),
         effect_floats: Vec.with_capacity(EFFECT_UNIFORM_FLOATS),
     }
 }
@@ -279,11 +248,6 @@ pub fn EffectsSlotState.release(mut s: EffectsSlotState) needs { Wgpu, Memory } 
     for k in mkeys {
         if s.runtime_modules.remove(k) is .Some(h) { Wgpu.drop_shader(h) }
     }
-    let lkeys: Vec<str> = []
-    for k in s.test_labels.keys_view() { lkeys.push(k.clone()) }
-    for k in lkeys {
-        if s.test_labels.remove(k) is .Some(e) { e.drop() }
-    }
 
     if s.straight_alpha_pipeline != 0u64 { Wgpu.drop_pipeline(s.straight_alpha_pipeline); s.straight_alpha_pipeline = 0u64 }
     if s.straight_alpha_pipeline_layout != 0u64 { Wgpu.drop_pipeline_layout(s.straight_alpha_pipeline_layout); s.straight_alpha_pipeline_layout = 0u64 }
@@ -317,103 +281,6 @@ pub fn EffectsSlotState.runtime_pipeline_cached_for(
     s.runtime_pipelines.contains(runtime_pipeline_key(shader_hash, kind, format))
 }
 
-// --- Test-only label registry (for effect_alpha_parity_tests Text/Caption coverage) ---
-
-pub fn EffectsSlotState.has_test_label(s: EffectsSlotState, key: str) -> bool {
-    s.test_labels.contains(key)
-}
-
-priv fn test_upload_label_for_effects(
-    mut r: SceneRenderer,
-    queue: u64,
-    key: str,
-    width: u32,
-    height: u32,
-    layout_width: f32,
-    layout_height: f32,
-    offset_x: f32,
-    offset_y: f32,
-    is_color: bool,
-    color: ColorRgba,
-    rgba8_straight: [u8],
-) needs { Wgpu, WgpuCallbacks, std.Unsafe } fails { RenderError } {
-    if !r.has_gpu { fail RenderError.DeviceNotInitialized }
-    r.gpu.check_alive(queue)?
-    let expected = width.to_u64() * height.to_u64() * 4u64
-    if width == 0u32 || height == 0u32 || rgba8_straight.len() != expected {
-        fail RenderError.InvalidDimensions { width, height }
-    }
-    let texture = Wgpu.texture(r.gpu.device, TextureDesc {
-        usage: TEX_BINDING | TEX_COPY_DST,
-        size: Extent3d { w: width, h: height },
-        format: FORMAT_RGBA8_UNORM,
-    })
-    Wgpu.write_texture(
-        queue,
-        TextureCopy { texture },
-        rgba8_straight,
-        rgba8_straight.len(),
-        BufferDataLayout { offset: 0u64, bytes_per_row: width * 4u32, rows_per_image: height },
-        Extent3d { w: width, h: height },
-    )
-    let view = Wgpu.view(texture, 0u64)
-    let entries: [BindGroupEntry; 2] = [
-        BindGroupEntry { binding: 0u32, view },
-        BindGroupEntry { binding: 1u32, sampler: r.gpu.sampler },
-    ]
-    let bind_group = Wgpu.bind_group(r.gpu.device, BindGroupDesc {
-        layout: r.gpu.texture_bgl, count: 2u64, entries: r.gpu.scratch.put_slice(entries),
-    })
-    r.gpu.scratch.reset()
-    if r.effects_slot.test_labels.remove(key) is .Some(old) { old.drop() }
-    r.effects_slot.test_labels.insert(key.clone(), TestLabelEntry.Texture(TestLabelTexture {
-        width, height, layout_width, layout_height, offset_x, offset_y, is_color, color,
-        texture, view, bind_group,
-    }))
-}
-
-priv fn test_upload_empty_label_for_effects(mut r: SceneRenderer, key: str) needs { Wgpu } {
-    if r.effects_slot.test_labels.remove(key) is .Some(old) { old.drop() }
-    r.effects_slot.test_labels.insert(key.clone(), TestLabelEntry.Empty)
-}
-
-pub fn EffectsSlotState.draw_test_label(
-    s: EffectsSlotState,
-    mut gpu: GpuState,
-    queue: u64,
-    pass: u64,
-    rgba_pipeline: u64,
-    key: str,
-    transform: Transform2D,
-    opacity: f32,
-    canvas_width: u32,
-    canvas_height: u32,
-    params: ViewportDrawParams,
-    slot_opacity: f32,
-    srgb_flag: f32,
-) needs { Wgpu } fails { RenderError } {
-    let .Some(entry) = s.test_labels.get_view(key) else {
-        fail RenderError.MissingPreparedText { layer_id: key.clone() }
-    }
-    let TestLabelEntry.Texture(meta) = entry else { return }
-    let corners = compute_text_quad_ndc(
-        transform, meta.layout_width, meta.layout_height, meta.offset_x, meta.offset_y,
-        meta.width, meta.height, canvas_width, canvas_height, params,
-    )
-    let tint: [f32; 4] = if meta.is_color {
-        [1.0, 1.0, 1.0, 1.0]
-    } else {
-        [meta.color.r, meta.color.g, meta.color.b, meta.color.a]
-    }
-    let flags: [f32; 4] = [std.f32.clamp(opacity * slot_opacity, 0.0, 1.0), srgb_flag, 0.0, 0.0]
-    let off = gpu.write_layer_uniform(queue, corners, tint, flags)
-    let offs: [u32; 1] = [off]
-    Wgpu.set_pipeline(pass, rgba_pipeline)
-    Wgpu.set_bind_group(pass, 0u32, gpu.uniform_bind_group, 1u64, offs)
-    Wgpu.set_bind_group_static(pass, 1u32, meta.bind_group, 0u64, 0u64)
-    Wgpu.draw(pass, 6u32, 1u32, 0u32, 0u32)
-}
-
 // --- Image file change detection across nested sources ---
 
 priv fn source_image_changed(gpu: GpuState, src: EvaluatedVisualSource) -> bool needs { std.sys.Fs } {
@@ -431,30 +298,11 @@ pub fn EffectsSlotState.image_files_changed(
     for layer in layers {
         match layer {
             .Filtered(fl) => {
-                if fl.source is .Some(src) {
-                    if source_image_changed(gpu, src) { return true }
-                } else if fl.raw_json != "" {
-                    let parsed = try resolve_filtered_layer_data(fl)
-                    if parsed is .Ok((src, _)) {
-                        if source_image_changed(gpu, src) { return true }
-                    }
-                }
+                if fl.source is .Some(src) && source_image_changed(gpu, src) { return true }
             },
             .Transition(tr) => {
-                if tr.from is .Some(f) {
-                    if source_image_changed(gpu, f.source) { return true }
-                }
-                if tr.to is .Some(t) {
-                    if source_image_changed(gpu, t.source) { return true }
-                }
-                if tr.from is .None && tr.raw_json != "" {
-                    let parsed = try resolve_transition_layer_data(tr)
-                    if parsed is .Ok((f, t, _, _)) {
-                        if source_image_changed(gpu, f.source) || source_image_changed(gpu, t.source) {
-                            return true
-                        }
-                    }
-                }
+                if tr.from is .Some(f) && source_image_changed(gpu, f.source) { return true }
+                if tr.to is .Some(t) && source_image_changed(gpu, t.source) { return true }
             },
             _ => {},
         }
@@ -469,29 +317,11 @@ priv fn EffectsSlotState.ensure_effect_uniform_slots(
     mut gpu: GpuState,
     required: u32,
 ) needs { Wgpu, std.Unsafe } fails { RenderError } {
-    if required <= s.effect_uniform_capacity { return }
-    let new_cap = if s.effect_uniform_capacity > 0u32 { s.effect_uniform_capacity } else { 1u32 }
-    while new_cap < required {
-        if new_cap > 0x7fffffffu32 { new_cap = required } else { new_cap = new_cap * 2u32 }
-    }
-    let total = s.effect_uniform_stride.to_u64() * new_cap.to_u64()
-    if total > gpu.max_buffer_size {
-        fail RenderError.InvalidBufferLength { expected: gpu.max_buffer_size, actual: total }
-    }
-    let (buf, bg) = make_dynamic_uniform_buffer(
-        gpu.device,
-        s.effect_params_bgl,
-        s.effect_uniform_stride,
-        SHADER_EFFECT_UNIFORM_BYTES.to_u64(),
-        new_cap,
-        mut gpu.scratch,
-    )
-    Wgpu.drop_bind_group(s.effect_uniform_bind_group)
-    Wgpu.drop_buffer(s.effect_uniform_buffer)
-    s.effect_uniform_buffer = buf
-    s.effect_uniform_bind_group = bg
-    s.effect_uniform_capacity = new_cap
-    s.next_effect_uniform_slot = 0u32
+    grow_dynamic_uniform_pool(
+        gpu.device, s.effect_params_bgl, s.effect_uniform_stride, SHADER_EFFECT_UNIFORM_BYTES.to_u64(),
+        gpu.max_buffer_size, required, mut s.effect_uniform_buffer, mut s.effect_uniform_bind_group,
+        mut s.effect_uniform_capacity, mut s.next_effect_uniform_slot, mut gpu.scratch,
+    )?
 }
 
 priv fn EffectsSlotState.write_effect_uniform(
@@ -940,7 +770,6 @@ priv fn EffectsSlotState.render_source_tight_to_rgba8(
             })
         },
         .Shape(shape_layer) => {
-            shape_layer.validate()?
             let ps = shape_layer.shape.painted_size()
             let width = std.f32.max(std.f32.ceil(ps[0]), 1.0).to_u32()
             let height = std.f32.max(std.f32.ceil(ps[1]), 1.0).to_u32()
@@ -988,35 +817,25 @@ priv fn EffectsSlotState.render_source_tight_to_rgba8(
             })
         },
         .Text(tx) => {
-            if s.has_test_label(tx.layer_id) {
-                s.render_test_label_tight(mut gpu, queue, encoder, tx.layer_id, tx.transform, tx.opacity)?
-            } else {
-                let _ = validate_text_layer(tx)?
-                let key = TextCacheKey.from_layer(tx)
-                let .Some(entry) = text_slot.cache.entries.get_view(key) else {
-                    fail RenderError.MissingPreparedText { layer_id: tx.layer_id.clone() }
-                }
-                let .Texture(meta) = entry else { return .None }
-                let tint: [f32; 4] = if meta.is_color {
-                    [1.0f32, 1.0f32, 1.0f32, 1.0f32]
-                } else {
-                    [tx.style.color.r, tx.style.color.g, tx.style.color.b, tx.style.color.a]
-                }
-                s.render_cached_label_tight(mut gpu, queue, encoder, meta, tint, tx.transform, tx.opacity)
+            let key = TextCacheKey.from_layer(tx)
+            let .Some(entry) = text_slot.cache.entries.get_view(key) else {
+                fail RenderError.MissingPreparedText { layer_id: tx.layer_id.clone() }
             }
+            let .Texture(meta) = entry else { return .None }
+            let tint: [f32; 4] = if meta.is_color {
+                [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+            } else {
+                [tx.style.color.r, tx.style.color.g, tx.style.color.b, tx.style.color.a]
+            }
+            s.render_cached_label_tight(mut gpu, queue, encoder, meta, tint, tx.transform, tx.opacity)
         },
         .Caption(cp) => {
-            if s.has_test_label(cp.track_id) {
-                s.render_test_label_tight(mut gpu, queue, encoder, cp.track_id, cp.transform, cp.opacity)?
-            } else {
-                let _ = validate_caption_layer(cp.to_doc())?
-                let key = TextCacheKey.from_caption_layer(cp)
-                let .Some(entry) = text_slot.cache.entries.get_view(key) else {
-                    fail RenderError.MissingPreparedText { layer_id: cp.track_id.clone() }
-                }
-                let .Texture(meta) = entry else { return .None }
-                s.render_cached_label_tight(mut gpu, queue, encoder, meta, [1.0f32, 1.0f32, 1.0f32, 1.0f32], cp.transform, cp.opacity)
+            let key = TextCacheKey.from_caption_layer(cp)
+            let .Some(entry) = text_slot.cache.entries.get_view(key) else {
+                fail RenderError.MissingPreparedText { layer_id: cp.track_id.clone() }
             }
+            let .Texture(meta) = entry else { return .None }
+            s.render_cached_label_tight(mut gpu, queue, encoder, meta, [1.0f32, 1.0f32, 1.0f32, 1.0f32], cp.transform, cp.opacity)
         },
     }
 }
@@ -1048,57 +867,6 @@ priv fn EffectsSlotState.render_cached_label_tight(
     Wgpu.set_pipeline(pass, pipeline)
     Wgpu.set_bind_group(pass, 0u32, gpu.uniform_bind_group, 1u64, offs)
     Wgpu.set_bind_group_static(pass, 1u32, meta.bind_group, 0u64, 0u64)
-    Wgpu.draw(pass, 6u32, 1u32, 0u32, 0u32)
-    Wgpu.end_pass(pass)
-    Wgpu.drop_pass(pass)
-    let out = s.convert_to_straight_alpha(mut gpu, encoder, premul_bg, w, h)
-    .Some(TightSourceResult {
-        target: move out,
-        width: w,
-        height: h,
-        text_box: .Some(tb),
-        transform,
-        opacity,
-    })
-}
-
-priv fn EffectsSlotState.render_test_label_tight(
-    mut s: EffectsSlotState,
-    mut gpu: GpuState,
-    queue: u64,
-    encoder: u64,
-    key: str,
-    transform: Transform2D,
-    opacity: f32,
-) -> Option<TightSourceResult> needs { Wgpu, Memory, std.Unsafe } fails { RenderError } {
-    let .Some(entry) = s.test_labels.get_view(key) else {
-        fail RenderError.MissingPreparedText { layer_id: key.clone() }
-    }
-    let TestLabelEntry.Texture(meta) = entry else { return .None }
-    let w = meta.width
-    let h = meta.height
-    let tb = TextBoxMetrics {
-        layout_width: meta.layout_width,
-        layout_height: meta.layout_height,
-        offset_x: meta.offset_x,
-        offset_y: meta.offset_y,
-    }
-    let tint: [f32; 4] = if meta.is_color {
-        [1.0, 1.0, 1.0, 1.0]
-    } else {
-        [meta.color.r, meta.color.g, meta.color.b, meta.color.a]
-    }
-    let src_bg = meta.bind_group
-
-    let target_fmt = PREMULTIPLIED_FORMAT
-    let pipeline = gpu.ensure_rgba_pipeline(target_fmt)
-    let (view, premul_bg) = s.premultiplied_target(mut gpu, w, h)
-    let offset = gpu.write_layer_uniform(queue, full_ndc_quad(), tint, [1.0, 1.0, 0.0, 0.0])
-    let offs: [u32; 1] = [offset]
-    let pass = begin_clear_pass(encoder, view, mut gpu.scratch)
-    Wgpu.set_pipeline(pass, pipeline)
-    Wgpu.set_bind_group(pass, 0u32, gpu.uniform_bind_group, 1u64, offs)
-    Wgpu.set_bind_group_static(pass, 1u32, src_bg, 0u64, 0u64)
     Wgpu.draw(pass, 6u32, 1u32, 0u32, 0u32)
     Wgpu.end_pass(pass)
     Wgpu.drop_pass(pass)
@@ -1153,53 +921,6 @@ priv fn EffectsSlotState.run_intermediate_filter_pass(
     Wgpu.end_pass(pass)
     Wgpu.drop_pass(pass)
     s.convert_to_straight_alpha(mut gpu, encoder, out_bg, width, height)
-}
-
-priv fn EffectsSlotState.draw_test_label_on_canvas(
-    s: EffectsSlotState,
-    mut gpu: GpuState,
-    queue: u64,
-    encoder: u64,
-    view: u64,
-    key: str,
-    transform: Transform2D,
-    opacity: f32,
-    cw: u32,
-    ch: u32,
-) needs { Wgpu, Memory, std.Unsafe } fails { RenderError } {
-    let target_fmt = PREMULTIPLIED_FORMAT
-    let pipeline = gpu.ensure_rgba_pipeline(target_fmt)
-    let .Some(entry) = s.test_labels.get_view(key) else {
-        fail RenderError.MissingPreparedText { layer_id: key.clone() }
-    }
-    let has_draw = false
-    let offset: u32 = 0u32
-    let src_bg: u64 = 0u64
-    if entry is .Texture(meta) {
-        let canvas_params = ViewportDrawParams.full_target(cw, ch, target_fmt, true)
-        let corners = compute_text_quad_ndc(
-            transform, meta.layout_width, meta.layout_height, meta.offset_x, meta.offset_y,
-            meta.width, meta.height, cw, ch, canvas_params,
-        )
-        let tint: [f32; 4] = if meta.is_color {
-            [1.0, 1.0, 1.0, 1.0]
-        } else {
-            [meta.color.r, meta.color.g, meta.color.b, meta.color.a]
-        }
-        offset = gpu.write_layer_uniform(queue, corners, tint, [std.f32.clamp(opacity, 0.0, 1.0), 1.0, 0.0, 0.0])
-        src_bg = meta.bind_group
-        has_draw = true
-    }
-    let pass = begin_clear_pass(encoder, view, mut gpu.scratch)
-    if has_draw {
-        let offs: [u32; 1] = [offset]
-        Wgpu.set_pipeline(pass, pipeline)
-        Wgpu.set_bind_group(pass, 0u32, gpu.uniform_bind_group, 1u64, offs)
-        Wgpu.set_bind_group_static(pass, 1u32, src_bg, 0u64, 0u64)
-        Wgpu.draw(pass, 6u32, 1u32, 0u32, 0u32)
-    }
-    Wgpu.end_pass(pass)
-    Wgpu.drop_pass(pass)
 }
 
 /// Draws a transition input (with its own filter chain) into a straight-alpha `Rgba8Unorm` texture
@@ -1262,7 +983,6 @@ priv fn EffectsSlotState.render_transition_input_to_canvas_rgba8(
             Wgpu.drop_pass(pass)
         },
         .Shape(shape_layer) => {
-            shape_layer.validate()?
             let pipeline = gpu.ensure_shape_pipeline(target_fmt)
             let offset = gpu.write_shape_uniform(queue, shape_layer, cw, ch, canvas_params, 1.0, 1.0)?
             let offs: [u32; 1] = [offset]
@@ -1274,34 +994,24 @@ priv fn EffectsSlotState.render_transition_input_to_canvas_rgba8(
             Wgpu.drop_pass(pass)
         },
         .Text(tx) => {
-            if s.has_test_label(tx.layer_id) {
-                s.draw_test_label_on_canvas(mut gpu, queue, encoder, view, tx.layer_id, tx.transform, tx.opacity, cw, ch)?
-            } else {
-                let _ = validate_text_layer(tx)?
-                let label = PreparedLabel {
-                    key: TextCacheKey.from_layer(tx),
-                    layer_id: tx.layer_id.clone(),
-                    color: render_color_from_doc(tx.style.color),
-                    transform: tx.transform,
-                    opacity: tx.opacity,
-                }
-                draw_label_on_canvas(text_slot.cache, mut gpu, queue, encoder, view, label, [cw, ch])?
+            let label = PreparedLabel {
+                key: TextCacheKey.from_layer(tx),
+                layer_id: tx.layer_id.clone(),
+                color: render_color_from_doc(tx.style.color),
+                transform: tx.transform,
+                opacity: tx.opacity,
             }
+            draw_label_on_canvas(text_slot.cache, mut gpu, queue, encoder, view, label, [cw, ch])?
         },
         .Caption(cp) => {
-            if s.has_test_label(cp.track_id) {
-                s.draw_test_label_on_canvas(mut gpu, queue, encoder, view, cp.track_id, cp.transform, cp.opacity, cw, ch)?
-            } else {
-                let _ = validate_caption_layer(cp.to_doc())?
-                let label = PreparedLabel {
-                    key: TextCacheKey.from_caption_layer(cp),
-                    layer_id: cp.track_id.clone(),
-                    color: render_color_from_doc(cp.base_color),
-                    transform: cp.transform,
-                    opacity: cp.opacity,
-                }
-                draw_label_on_canvas(text_slot.cache, mut gpu, queue, encoder, view, label, [cw, ch])?
+            let label = PreparedLabel {
+                key: TextCacheKey.from_caption_layer(cp),
+                layer_id: cp.track_id.clone(),
+                color: render_color_from_doc(cp.base_color),
+                transform: cp.transform,
+                opacity: cp.opacity,
             }
+            draw_label_on_canvas(text_slot.cache, mut gpu, queue, encoder, view, label, [cw, ch])?
         },
     }
 
@@ -1338,13 +1048,38 @@ priv fn EffectsSlotState.prepare_visual_source(
         .Image(img) => gpu.prepare_image_layer(queue, project_dir, img, flags.keep_first_images)?,
         .Video(_) => {},
         .Shape(sh) => sh.validate()?,
-        .Text(tx) => if !s.has_test_label(tx.layer_id) {
-            text_slot.prepare_text(mut gpu, queue, project_dir, tx, flags.skip_unimplemented)?
-        },
-        .Caption(cp) => if !s.has_test_label(cp.track_id) {
-            text_slot.prepare_caption(mut gpu, queue, project_dir, cp, flags.skip_unimplemented)?
-        },
+        .Text(tx) => text_slot.prepare_text(mut gpu, queue, tx)?,
+        .Caption(cp) => text_slot.prepare_caption(mut gpu, queue, cp)?,
     }
+}
+
+priv fn resolve_prepass_filter_chain(
+    mut filters: Vec<EvaluatedShaderPass>,
+    frame_time: i64,
+    mut luts: Set<str>,
+    mut validated_modules: Map<str, ValidatedModuleSpec>,
+    mut needed_module_keys: Map<str, bool>,
+    mut needed_prepass_pipes: Map<str, NeededPipeSpec>,
+    mut needed_prepass_pipe_keys: Map<str, bool>,
+) -> Vec<str> fails { RenderError } {
+    let hashes: Vec<str> = []
+    for p in mut filters {
+        let (wgsl, hash) = resolve_shader_pass(p)?
+        p.set_clock(hash, frame_time)
+        if needed_lut(p, hash)? is .Some(path) { let _ = luts.insert(move path) }
+        let mk = runtime_module_key(hash, .Filter)
+        if !validated_modules.contains(mk) {
+            validated_modules.insert(mk.clone(), ValidatedModuleSpec { kind: .Filter, hash: hash.clone(), wgsl: move wgsl })
+        }
+        needed_module_keys.insert(mk, true)
+        let pk = runtime_pipeline_key(hash, .Filter, PREMULTIPLIED_FORMAT)
+        if !needed_prepass_pipes.contains(pk) {
+            needed_prepass_pipes.insert(pk.clone(), NeededPipeSpec { hash: hash.clone(), kind: .Filter, format: PREMULTIPLIED_FORMAT })
+        }
+        needed_prepass_pipe_keys.insert(pk, true)
+        hashes.push(move hash)
+    }
+    hashes
 }
 
 /// The color table that a pass needs: one if it is `cube-lut`, else none.
@@ -1510,41 +1245,14 @@ pub fn EffectsSlotState.prepare_frame_effects(
                 }
                 needed_module_keys.insert(tr_mk, true)
 
-                let from_hashes: Vec<str> = []
-                for fp in mut from_in.filters {
-                    let (wgsl, hash) = resolve_shader_pass(fp)?
-                    fp.set_clock(hash, frame.time)
-                    if needed_lut(fp, hash)? is .Some(path) { let _ = luts.insert(move path) }
-                    let mk = runtime_module_key(hash, .Filter)
-                    if !validated_modules.contains(mk) {
-                        validated_modules.insert(mk.clone(), ValidatedModuleSpec { kind: .Filter, hash: hash.clone(), wgsl: move wgsl })
-                    }
-                    needed_module_keys.insert(mk, true)
-                    let pk = runtime_pipeline_key(hash, .Filter, PREMULTIPLIED_FORMAT)
-                    if !needed_prepass_pipes.contains(pk) {
-                        needed_prepass_pipes.insert(pk.clone(), NeededPipeSpec { hash: hash.clone(), kind: .Filter, format: PREMULTIPLIED_FORMAT })
-                    }
-                    needed_prepass_pipe_keys.insert(pk, true)
-                    from_hashes.push(move hash)
-                }
-
-                let to_hashes: Vec<str> = []
-                for tp in mut to_in.filters {
-                    let (wgsl, hash) = resolve_shader_pass(tp)?
-                    tp.set_clock(hash, frame.time)
-                    if needed_lut(tp, hash)? is .Some(path) { let _ = luts.insert(move path) }
-                    let mk = runtime_module_key(hash, .Filter)
-                    if !validated_modules.contains(mk) {
-                        validated_modules.insert(mk.clone(), ValidatedModuleSpec { kind: .Filter, hash: hash.clone(), wgsl: move wgsl })
-                    }
-                    needed_module_keys.insert(mk, true)
-                    let pk = runtime_pipeline_key(hash, .Filter, PREMULTIPLIED_FORMAT)
-                    if !needed_prepass_pipes.contains(pk) {
-                        needed_prepass_pipes.insert(pk.clone(), NeededPipeSpec { hash: hash.clone(), kind: .Filter, format: PREMULTIPLIED_FORMAT })
-                    }
-                    needed_prepass_pipe_keys.insert(pk, true)
-                    to_hashes.push(move hash)
-                }
+                let from_hashes = resolve_prepass_filter_chain(
+                    mut from_in.filters, frame.time, mut luts, mut validated_modules,
+                    mut needed_module_keys, mut needed_prepass_pipes, mut needed_prepass_pipe_keys,
+                )?
+                let to_hashes = resolve_prepass_filter_chain(
+                    mut to_in.filters, frame.time, mut luts, mut validated_modules,
+                    mut needed_module_keys, mut needed_prepass_pipes, mut needed_prepass_pipe_keys,
+                )?
 
                 transition_entries.push(ResolvedTransitionEntry {
                     layer_idx,
@@ -1811,7 +1519,6 @@ pub fn EffectsSlotState.draw_filtered(
     queue: u64,
     pass: u64,
     layer_idx: u64,
-    _layer: EvaluatedFilteredLayer,
     frame: EvaluatedFrame,
     params: ViewportDrawParams,
     slot_opacity: f32,

@@ -78,7 +78,6 @@ pub fn EvaluatedTextLayer.from_doc(layer: zonda.doc.EvaluatedTextLayer) -> Evalu
         style: layer.style.clone(),
         transform: render_transform_from_doc(layer.transform),
         opacity: layer.opacity,
-        raw_json: "",
     }
 }
 
@@ -103,7 +102,6 @@ pub fn EvaluatedCaptionLayer.from_doc(layer: zonda.doc.EvaluatedCaptionLayer) ->
         words: layer.words.clone(),
         transform: render_transform_from_doc(layer.transform),
         opacity: layer.opacity,
-        raw_json: "",
     }
 }
 
@@ -246,13 +244,10 @@ priv fn convert_doc_layer(layer: zonda.doc.EvaluatedLayer) -> EvaluatedLayer {
         .Filtered(v) => {
             let src = convert_doc_visual_source(v.source)
             let filters = convert_doc_shader_passes(v.filters)
-            let w = std.json.Writer.new()
-            zonda.doc.write_evaluated_layer_json(.Filtered(v.clone()), mut w)
             .Filtered(EvaluatedFilteredLayer {
                 layer_id: "",
                 source: .Some(move src),
                 filters: move filters,
-                raw_json: w.finish(),
             })
         },
         .Transition(v) => {
@@ -265,8 +260,6 @@ priv fn convert_doc_layer(layer: zonda.doc.EvaluatedLayer) -> EvaluatedLayer {
                 filters: convert_doc_shader_passes(v.to.filters),
             }
             let shader = convert_doc_shader_pass(v.shader)
-            let w = std.json.Writer.new()
-            zonda.doc.write_evaluated_layer_json(.Transition(v.clone()), mut w)
             .Transition(EvaluatedTransitionLayer {
                 transition_id: v.transition_id.clone(),
                 from: .Some(move from_in),
@@ -277,7 +270,6 @@ priv fn convert_doc_layer(layer: zonda.doc.EvaluatedLayer) -> EvaluatedLayer {
                 elapsed_ticks: v.elapsed_ticks.as_i64(),
                 progress_bps: v.progress_bps,
                 progress: v.progress,
-                raw_json: w.finish(),
             })
         },
     }
@@ -335,7 +327,6 @@ pub fn clone_text_layer(v: EvaluatedTextLayer) -> EvaluatedTextLayer {
         style: v.style.clone(),
         transform: v.transform,
         opacity: v.opacity,
-        raw_json: v.raw_json.clone(),
     }
 }
 
@@ -360,7 +351,6 @@ pub fn clone_caption_layer(v: EvaluatedCaptionLayer) -> EvaluatedCaptionLayer {
         words: v.words.clone(),
         transform: v.transform,
         opacity: v.opacity,
-        raw_json: v.raw_json.clone(),
     }
 }
 
@@ -515,15 +505,77 @@ pub fn draw_label_on_canvas(
 
 // --- F7 Scene JSON decoders for `text` and `caption` layers ---
 
-priv fn parse_doc_color_cursor(c: std.json.Cursor, field: str) -> zonda.doc.ColorRgba fails { RenderError } {
-    try {
-        zonda.doc.ColorRgba {
-            r: c.field("r")?.as_f64()?.to_f32(),
-            g: c.field("g")?.as_f64()?.to_f32(),
-            b: c.field("b")?.as_f64()?.to_f32(),
-            a: c.field("a")?.as_f64()?.to_f32(),
-        }
-    } catch { e => fail RenderError.InvalidField { field: field.clone(), reason: e.format() } }
+priv fn json_field_cursor(c: std.json.Cursor, key: str, field: str) -> std.json.Cursor fails { RenderError } {
+    try { c.field(key)? } catch { e => fail json_err(field, e) }
+}
+
+priv fn json_opt_non_null(c: std.json.Cursor, key: str, field: str) -> Option<std.json.Cursor> fails { RenderError } {
+    let opt = try { c.opt_field(key)? } catch { e => fail json_err(field, e) }
+    match opt {
+        .None => .None,
+        .Some(v) => {
+            let k = try { v.kind()? } catch { e => fail json_err(field, e) }
+            if k is .Null { .None } else { .Some(v) }
+        },
+    }
+}
+
+priv fn json_str_field(c: std.json.Cursor, key: str, field: str) -> str fails { RenderError } {
+    try { c.field(key)?.as_str()? } catch { e => fail json_err(field, e) }
+}
+
+priv fn json_str_or(c: std.json.Cursor, key: str, fallback: str, field: str) -> str fails { RenderError } {
+    try { c.str_or(key, fallback)? } catch { e => fail json_err(field, e) }
+}
+
+priv fn json_f32_field(c: std.json.Cursor, key: str, field: str) -> f32 fails { RenderError } {
+    try { c.field(key)?.as_f64()?.to_f32() } catch { e => fail json_err(field, e) }
+}
+
+priv fn json_f32_or(c: std.json.Cursor, key: str, fallback: f64, field: str) -> f32 fails { RenderError } {
+    try { c.f64_or(key, fallback)?.to_f32() } catch { e => fail json_err(field, e) }
+}
+
+priv fn json_u64_field(c: std.json.Cursor, key: str, field: str) -> u64 fails { RenderError } {
+    try { c.field(key)?.as_u64()? } catch { e => fail json_err(field, e) }
+}
+
+priv fn json_i64_field(c: std.json.Cursor, key: str, field: str) -> i64 fails { RenderError } {
+    try { c.field(key)?.as_i64()? } catch { e => fail json_err(field, e) }
+}
+
+priv fn json_doc_color(c: std.json.Cursor, field: str) -> zonda.doc.ColorRgba fails { RenderError } {
+    let col = try { parse_color_cursor(c)? } catch {
+        RenderError.InvalidField { reason, .. } => fail RenderError.InvalidField { field: field.clone(), reason },
+        other => fail other,
+    }
+    doc_color_from_render(col)
+}
+
+priv fn json_req_doc_color(c: std.json.Cursor, key: str, field: str) -> zonda.doc.ColorRgba fails { RenderError } {
+    json_doc_color(json_field_cursor(c, key, field)?, field)?
+}
+
+priv fn json_opt_doc_color(
+    c: std.json.Cursor,
+    key: str,
+    field: str,
+    fallback: zonda.doc.ColorRgba,
+) -> zonda.doc.ColorRgba fails { RenderError } {
+    match (try { c.opt_field(key)? } catch { e => fail json_err(field, e) }) {
+        .Some(cc) => json_doc_color(cc, field)?,
+        .None => fallback,
+    }
+}
+
+priv fn json_opt_transform(c: std.json.Cursor, field: str) -> Transform2D fails { RenderError } {
+    match (try { c.opt_field("transform")? } catch { e => fail json_err(field, e) }) {
+        .Some(tc) => try { parse_transform_cursor(tc)? } catch {
+            RenderError.InvalidField { reason, .. } => fail RenderError.InvalidField { field: field.clone(), reason },
+            other => fail other,
+        },
+        .None => Transform2D.identity(),
+    }
 }
 
 priv fn parse_alignment_str(s: str, field: str) -> zonda.doc.TextAlignment fails { RenderError } {
@@ -557,106 +609,40 @@ priv fn parse_caption_pill_scope_str(s: str) -> zonda.doc.CaptionPillScope fails
 }
 
 priv fn parse_u16_cursor(c: std.json.Cursor, field: str, err_name: str) -> u16 fails { RenderError } {
-    let raw = try { c.field(field)?.as_u64()? } catch {
-        e => fail RenderError.InvalidField { field: err_name.clone(), reason: e.format() }
-    }
+    let raw = json_u64_field(c, field, err_name)?
     if raw > 65535u64 {
         fail RenderError.InvalidField { field: err_name.clone(), reason: "value ${raw} exceeds u16::MAX" }
     }
     raw.to_u16()
 }
 
-priv fn cursor_is_null(v: std.json.Cursor, err_name: str) -> bool fails { RenderError } {
-    let k = try { v.kind()? } catch {
-        e => fail RenderError.InvalidField { field: err_name.clone(), reason: e.format() }
-    }
-    k is .Null
-}
-
 priv fn parse_opt_f32_cursor(c: std.json.Cursor, field: str, err_name: str) -> Option<f32> fails { RenderError } {
-    let opt = try { c.opt_field(field)? } catch {
-        e => fail RenderError.InvalidField { field: err_name.clone(), reason: e.format() }
-    }
-    match opt {
+    match json_opt_non_null(c, field, err_name)? {
         .None => .None,
-        .Some(v) => {
-            if cursor_is_null(v, err_name)? { .None }
-            else {
-                let f = try { v.as_f64()?.to_f32() } catch {
-                    e => fail RenderError.InvalidField { field: err_name.clone(), reason: e.format() }
-                }
-                .Some(f)
-            }
-        },
+        .Some(v) => .Some(try { v.as_f64()?.to_f32() } catch { e => fail json_err(err_name, e) }),
     }
 }
 
 priv fn parse_text_style_cursor(c: std.json.Cursor) -> zonda.doc.TextStyle fails { RenderError } {
-    let font_family = try { c.field("font_family")?.as_str()? } catch {
-        e => fail RenderError.InvalidField { field: "text.style.font_family", reason: e.format() }
-    }
-    let font_size = try { c.field("font_size")?.as_f64()?.to_f32() } catch {
-        e => fail RenderError.InvalidField { field: "text.style.font_size", reason: e.format() }
-    }
+    let font_family = json_str_field(c, "font_family", "text.style.font_family")?
+    let font_size = json_f32_field(c, "font_size", "text.style.font_size")?
     let font_weight = parse_u16_cursor(c, "font_weight", "text.style.font_weight")?
-    let col_c = try { c.field("color")? } catch {
-        e => fail RenderError.InvalidField { field: "text.style.color", reason: e.format() }
-    }
-    let color = parse_doc_color_cursor(col_c, "text.style.color")?
-    let align_str = try { c.field("alignment")?.as_str()? } catch {
-        e => fail RenderError.InvalidField { field: "text.style.alignment", reason: e.format() }
-    }
-    let alignment = parse_alignment_str(align_str, "text.style.alignment")?
+    let color = json_req_doc_color(c, "color", "text.style.color")?
+    let alignment = parse_alignment_str(json_str_field(c, "alignment", "text.style.alignment")?, "text.style.alignment")?
     let max_width = parse_opt_f32_cursor(c, "max_width", "text.style.max_width")?
     zonda.doc.TextStyle { font_family, font_size, font_weight, color, alignment, max_width }
 }
 
-priv fn parse_transform_json(c: std.json.Cursor, field: str) -> Transform2D fails { RenderError } {
-    try {
-        Transform2D {
-            x: c.field("x")?.as_f64()?.to_f32(),
-            y: c.field("y")?.as_f64()?.to_f32(),
-            scale_x: c.field("scale_x")?.as_f64()?.to_f32(),
-            scale_y: c.field("scale_y")?.as_f64()?.to_f32(),
-            rotation_deg: c.field("rotation_deg")?.as_f64()?.to_f32(),
-        }
-    } catch { e => fail RenderError.InvalidField { field: field.clone(), reason: e.format() } }
-}
-
-priv fn cursor_raw_string(c: std.json.Cursor) -> str fails { RenderError } {
-    let raw = try { c.raw()? } catch {
-        e => fail RenderError.InvalidField { field: "layer.raw", reason: e.format() }
-    }
-    try { std.text.from_utf8_slice(raw)? } catch {
-        _ => fail RenderError.InvalidField { field: "layer.raw", reason: "invalid UTF-8" }
-    }
-}
-
 pub fn parse_text_layer_cursor(c: std.json.Cursor) -> EvaluatedTextLayer fails { RenderError } {
-    let layer_id = try { c.field("layer_id")?.as_str()? } catch {
-        e => fail RenderError.InvalidField { field: "text.layer_id", reason: e.format() }
-    }
-    let text_str = try { c.str_or("text", "")? } catch {
-        e => fail RenderError.InvalidField { field: "text.text", reason: e.format() }
-    }
-    let language = try { c.str_or("language", "en")? } catch {
-        e => fail RenderError.InvalidField { field: "text.language", reason: e.format() }
-    }
-    let style = match (try { c.opt_field("style")? } catch {
-        e => fail RenderError.InvalidField { field: "text.style", reason: e.format() }
-    }) {
+    let layer_id = json_str_field(c, "layer_id", "text.layer_id")?
+    let text_str = json_str_or(c, "text", "", "text.text")?
+    let language = json_str_or(c, "language", "en", "text.language")?
+    let style = match (try { c.opt_field("style")? } catch { e => fail json_err("text.style", e) }) {
         .Some(sc) => parse_text_style_cursor(sc)?,
         .None => default_text_style(),
     }
-    let opacity = try { c.f64_or("opacity", 1.0)?.to_f32() } catch {
-        e => fail RenderError.InvalidField { field: "text.opacity", reason: e.format() }
-    }
-    let transform = match (try { c.opt_field("transform")? } catch {
-        e => fail RenderError.InvalidField { field: "text.transform", reason: e.format() }
-    }) {
-        .Some(tc) => parse_transform_json(tc, "text.transform")?,
-        .None => Transform2D.identity(),
-    }
+    let opacity = json_f32_or(c, "opacity", 1.0, "text.opacity")?
+    let transform = json_opt_transform(c, "text.transform")?
     EvaluatedTextLayer {
         layer_id,
         text: text_str,
@@ -664,238 +650,89 @@ pub fn parse_text_layer_cursor(c: std.json.Cursor) -> EvaluatedTextLayer fails {
         style,
         transform,
         opacity,
-        raw_json: cursor_raw_string(c)?,
     }
 }
 
 priv fn parse_caption_word_cursor(c: std.json.Cursor) -> zonda.doc.EvaluatedCaptionWord fails { RenderError } {
-    let clip_id = try { c.field("clip_id")?.as_str()? } catch {
-        e => fail RenderError.InvalidField { field: "caption.words.clip_id", reason: e.format() }
-    }
-    let word_index = try { c.field("word_index")?.as_u64()? } catch {
-        e => fail RenderError.InvalidField { field: "caption.words.word_index", reason: e.format() }
-    }
-    let word_text = try { c.field("text")?.as_str()? } catch {
-        e => fail RenderError.InvalidField { field: "caption.words.text", reason: e.format() }
-    }
-    let byte_start = try { c.field("byte_start")?.as_u64()? } catch {
-        e => fail RenderError.InvalidField { field: "caption.words.byte_start", reason: e.format() }
-    }
-    let byte_end = try { c.field("byte_end")?.as_u64()? } catch {
-        e => fail RenderError.InvalidField { field: "caption.words.byte_end", reason: e.format() }
-    }
-    let state_str = try { c.field("state")?.as_str()? } catch {
-        e => fail RenderError.InvalidField { field: "caption.words.state", reason: e.format() }
-    }
-    let state = parse_caption_word_state_str(state_str)?
-    let timeline_in = try { c.field("timeline_in")?.as_i64()? } catch {
-        e => fail RenderError.InvalidField { field: "caption.words.timeline_in", reason: e.format() }
-    }
-    let duration = try { c.field("duration")?.as_i64()? } catch {
-        e => fail RenderError.InvalidField { field: "caption.words.duration", reason: e.format() }
-    }
-    let elapsed_ticks = try { c.field("elapsed_ticks")?.as_i64()? } catch {
-        e => fail RenderError.InvalidField { field: "caption.words.elapsed_ticks", reason: e.format() }
-    }
-    let progress_bps = parse_u16_cursor(c, "progress_bps", "caption.words.progress_bps")?
-    let progress = try { c.field("progress")?.as_f64()?.to_f32() } catch {
-        e => fail RenderError.InvalidField { field: "caption.words.progress", reason: e.format() }
-    }
-    let scale = try { c.field("scale")?.as_f64()?.to_f32() } catch {
-        e => fail RenderError.InvalidField { field: "caption.words.scale", reason: e.format() }
-    }
-    let col_c = try { c.field("color")? } catch {
-        e => fail RenderError.InvalidField { field: "caption.words.color", reason: e.format() }
-    }
-    let color = parse_doc_color_cursor(col_c, "caption.words.color")?
-    let font_weight = parse_u16_cursor(c, "font_weight", "caption.words.font_weight")?
     zonda.doc.EvaluatedCaptionWord {
-        clip_id,
-        word_index,
-        text: word_text,
-        byte_start,
-        byte_end,
-        state,
-        timeline_in: zonda.time.Ticks.new(timeline_in),
-        duration: zonda.time.Ticks.new(duration),
-        elapsed_ticks: zonda.time.Ticks.new(elapsed_ticks),
-        progress_bps,
-        progress,
-        scale,
-        color,
-        font_weight,
+        clip_id: json_str_field(c, "clip_id", "caption.words.clip_id")?,
+        word_index: json_u64_field(c, "word_index", "caption.words.word_index")?,
+        text: json_str_field(c, "text", "caption.words.text")?,
+        byte_start: json_u64_field(c, "byte_start", "caption.words.byte_start")?,
+        byte_end: json_u64_field(c, "byte_end", "caption.words.byte_end")?,
+        state: parse_caption_word_state_str(json_str_field(c, "state", "caption.words.state")?)?,
+        timeline_in: zonda.time.Ticks.new(json_i64_field(c, "timeline_in", "caption.words.timeline_in")?),
+        duration: zonda.time.Ticks.new(json_i64_field(c, "duration", "caption.words.duration")?),
+        elapsed_ticks: zonda.time.Ticks.new(json_i64_field(c, "elapsed_ticks", "caption.words.elapsed_ticks")?),
+        progress_bps: parse_u16_cursor(c, "progress_bps", "caption.words.progress_bps")?,
+        progress: json_f32_field(c, "progress", "caption.words.progress")?,
+        scale: json_f32_field(c, "scale", "caption.words.scale")?,
+        color: json_req_doc_color(c, "color", "caption.words.color")?,
+        font_weight: parse_u16_cursor(c, "font_weight", "caption.words.font_weight")?,
     }
 }
 
 pub fn parse_caption_layer_cursor(c: std.json.Cursor) -> EvaluatedCaptionLayer fails { RenderError } {
-    let track_id = try { c.field("track_id")?.as_str()? } catch {
-        e => fail RenderError.InvalidField { field: "caption.track_id", reason: e.format() }
-    }
-    let active_clip_id = try { c.opt_str("active_clip_id")? } catch {
-        e => fail RenderError.InvalidField { field: "caption.active_clip_id", reason: e.format() }
-    }
-    let active_word_index: Option<u64> = match (try { c.opt_field("active_word_index")? } catch {
-        e => fail RenderError.InvalidField { field: "caption.active_word_index", reason: e.format() }
-    }) {
+    let track_id = json_str_field(c, "track_id", "caption.track_id")?
+    let active_clip_id = try { c.opt_str("active_clip_id")? } catch { e => fail json_err("caption.active_clip_id", e) }
+    let active_word_index: Option<u64> = match json_opt_non_null(c, "active_word_index", "caption.active_word_index")? {
         .None => .None,
-        .Some(v) => {
-            if cursor_is_null(v, "caption.active_word_index")? { .None }
-            else {
-                let u = try { v.as_u64()? } catch {
-                    e => fail RenderError.InvalidField { field: "caption.active_word_index", reason: e.format() }
-                }
-                .Some(u)
-            }
-        },
+        .Some(v) => .Some(try { v.as_u64()? } catch { e => fail json_err("caption.active_word_index", e) }),
     }
-    let full_text = try { c.str_or("full_text", "")? } catch {
-        e => fail RenderError.InvalidField { field: "caption.full_text", reason: e.format() }
-    }
-    let language = try { c.str_or("language", "en")? } catch {
-        e => fail RenderError.InvalidField { field: "caption.language", reason: e.format() }
-    }
-    let mode_str = try { c.str_or("mode", "word_highlight")? } catch {
-        e => fail RenderError.InvalidField { field: "caption.mode", reason: e.format() }
-    }
-    let mode = parse_caption_mode_str(mode_str)?
-    let font_family = try { c.str_or("font_family", "sans-serif")? } catch {
-        e => fail RenderError.InvalidField { field: "caption.font_family", reason: e.format() }
-    }
-    let font_size = try { c.f64_or("font_size", 24.0)?.to_f32() } catch {
-        e => fail RenderError.InvalidField { field: "caption.font_size", reason: e.format() }
-    }
-    let align_str = try { c.str_or("alignment", "center")? } catch {
-        e => fail RenderError.InvalidField { field: "caption.alignment", reason: e.format() }
-    }
-    let alignment = parse_alignment_str(align_str, "caption.alignment")?
+    let full_text = json_str_or(c, "full_text", "", "caption.full_text")?
+    let language = json_str_or(c, "language", "en", "caption.language")?
+    let mode = parse_caption_mode_str(json_str_or(c, "mode", "word_highlight", "caption.mode")?)?
+    let font_family = json_str_or(c, "font_family", "sans-serif", "caption.font_family")?
+    let font_size = json_f32_or(c, "font_size", 24.0, "caption.font_size")?
+    let alignment = parse_alignment_str(json_str_or(c, "alignment", "center", "caption.alignment")?, "caption.alignment")?
     let max_width = parse_opt_f32_cursor(c, "max_width", "caption.max_width")?
 
     let white = zonda.doc.ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8)
-    let base_color = match (try { c.opt_field("base_color")? } catch {
-        e => fail RenderError.InvalidField { field: "caption.base_color", reason: e.format() }
-    }) {
-        .Some(cc) => parse_doc_color_cursor(cc, "caption.base_color")?,
-        .None => white,
-    }
-    let active_color = match (try { c.opt_field("active_color")? } catch {
-        e => fail RenderError.InvalidField { field: "caption.active_color", reason: e.format() }
-    }) {
-        .Some(cc) => parse_doc_color_cursor(cc, "caption.active_color")?,
-        .None => white,
-    }
-    let spoken_color = match (try { c.opt_field("spoken_color")? } catch {
-        e => fail RenderError.InvalidField { field: "caption.spoken_color", reason: e.format() }
-    }) {
-        .Some(cc) => parse_doc_color_cursor(cc, "caption.spoken_color")?,
-        .None => white,
+    let base_color = json_opt_doc_color(c, "base_color", "caption.base_color", white)?
+    let active_color = json_opt_doc_color(c, "active_color", "caption.active_color", white)?
+    let spoken_color = json_opt_doc_color(c, "spoken_color", "caption.spoken_color", white)?
+
+    let background_pill: Option<zonda.doc.CaptionPillStyle> = match json_opt_non_null(c, "background_pill", "caption.background_pill")? {
+        .None => .None,
+        .Some(pc) => .Some(zonda.doc.CaptionPillStyle {
+            scope: parse_caption_pill_scope_str(json_str_field(pc, "scope", "caption.background_pill.scope")?)?,
+            color: json_req_doc_color(pc, "color", "caption.background_pill.color")?,
+            padding_x: json_f32_field(pc, "padding_x", "caption.background_pill.padding_x")?,
+            padding_y: json_f32_field(pc, "padding_y", "caption.background_pill.padding_y")?,
+            corner_radius: json_f32_field(pc, "corner_radius", "caption.background_pill.corner_radius")?,
+        }),
     }
 
-    let background_pill: Option<zonda.doc.CaptionPillStyle> = match (try { c.opt_field("background_pill")? } catch {
-        e => fail RenderError.InvalidField { field: "caption.background_pill", reason: e.format() }
-    }) {
+    let outline: Option<zonda.doc.CaptionOutlineStyle> = match json_opt_non_null(c, "outline", "caption.outline")? {
         .None => .None,
-        .Some(pc) => {
-            if cursor_is_null(pc, "caption.background_pill")? { .None }
-            else {
-                let sc_str = try { pc.field("scope")?.as_str()? } catch {
-                    e => fail RenderError.InvalidField { field: "caption.background_pill.scope", reason: e.format() }
-                }
-                let col_c = try { pc.field("color")? } catch {
-                    e => fail RenderError.InvalidField { field: "caption.background_pill.color", reason: e.format() }
-                }
-                let px = try { pc.field("padding_x")?.as_f64()?.to_f32() } catch {
-                    e => fail RenderError.InvalidField { field: "caption.background_pill.padding_x", reason: e.format() }
-                }
-                let py = try { pc.field("padding_y")?.as_f64()?.to_f32() } catch {
-                    e => fail RenderError.InvalidField { field: "caption.background_pill.padding_y", reason: e.format() }
-                }
-                let cr = try { pc.field("corner_radius")?.as_f64()?.to_f32() } catch {
-                    e => fail RenderError.InvalidField { field: "caption.background_pill.corner_radius", reason: e.format() }
-                }
-                .Some(zonda.doc.CaptionPillStyle {
-                    scope: parse_caption_pill_scope_str(sc_str)?,
-                    color: parse_doc_color_cursor(col_c, "caption.background_pill.color")?,
-                    padding_x: px,
-                    padding_y: py,
-                    corner_radius: cr,
-                })
-            }
-        },
+        .Some(oc) => .Some(zonda.doc.CaptionOutlineStyle {
+            color: json_req_doc_color(oc, "color", "caption.outline.color")?,
+            width_px: json_f32_field(oc, "width_px", "caption.outline.width_px")?,
+        }),
     }
 
-    let outline: Option<zonda.doc.CaptionOutlineStyle> = match (try { c.opt_field("outline")? } catch {
-        e => fail RenderError.InvalidField { field: "caption.outline", reason: e.format() }
-    }) {
+    let shadow: Option<zonda.doc.CaptionShadowStyle> = match json_opt_non_null(c, "shadow", "caption.shadow")? {
         .None => .None,
-        .Some(oc) => {
-            if cursor_is_null(oc, "caption.outline")? { .None }
-            else {
-                let col_c = try { oc.field("color")? } catch {
-                    e => fail RenderError.InvalidField { field: "caption.outline.color", reason: e.format() }
-                }
-                let w = try { oc.field("width_px")?.as_f64()?.to_f32() } catch {
-                    e => fail RenderError.InvalidField { field: "caption.outline.width_px", reason: e.format() }
-                }
-                .Some(zonda.doc.CaptionOutlineStyle {
-                    color: parse_doc_color_cursor(col_c, "caption.outline.color")?,
-                    width_px: w,
-                })
-            }
-        },
-    }
-
-    let shadow: Option<zonda.doc.CaptionShadowStyle> = match (try { c.opt_field("shadow")? } catch {
-        e => fail RenderError.InvalidField { field: "caption.shadow", reason: e.format() }
-    }) {
-        .None => .None,
-        .Some(sc) => {
-            if cursor_is_null(sc, "caption.shadow")? { .None }
-            else {
-                let col_c = try { sc.field("color")? } catch {
-                    e => fail RenderError.InvalidField { field: "caption.shadow.color", reason: e.format() }
-                }
-                let ox = try { sc.field("offset_x")?.as_f64()?.to_f32() } catch {
-                    e => fail RenderError.InvalidField { field: "caption.shadow.offset_x", reason: e.format() }
-                }
-                let oy = try { sc.field("offset_y")?.as_f64()?.to_f32() } catch {
-                    e => fail RenderError.InvalidField { field: "caption.shadow.offset_y", reason: e.format() }
-                }
-                let bl = try { sc.field("blur_px")?.as_f64()?.to_f32() } catch {
-                    e => fail RenderError.InvalidField { field: "caption.shadow.blur_px", reason: e.format() }
-                }
-                .Some(zonda.doc.CaptionShadowStyle {
-                    color: parse_doc_color_cursor(col_c, "caption.shadow.color")?,
-                    offset_x: ox,
-                    offset_y: oy,
-                    blur_px: bl,
-                })
-            }
-        },
+        .Some(sc) => .Some(zonda.doc.CaptionShadowStyle {
+            color: json_req_doc_color(sc, "color", "caption.shadow.color")?,
+            offset_x: json_f32_field(sc, "offset_x", "caption.shadow.offset_x")?,
+            offset_y: json_f32_field(sc, "offset_y", "caption.shadow.offset_y")?,
+            blur_px: json_f32_field(sc, "blur_px", "caption.shadow.blur_px")?,
+        }),
     }
 
     let words: Vec<zonda.doc.EvaluatedCaptionWord> = []
-    if (try { c.opt_field("words")? } catch {
-        e => fail RenderError.InvalidField { field: "caption.words", reason: e.format() }
-    }) is .Some(found) {
+    if (try { c.opt_field("words")? } catch { e => fail json_err("caption.words", e) }) is .Some(found) {
         let wc = found
         loop {
-            let elem = try { wc.next_elem()? } catch {
-                e => fail RenderError.InvalidField { field: "caption.words", reason: e.format() }
-            }
+            let elem = try { wc.next_elem()? } catch { e => fail json_err("caption.words", e) }
             let .Some(item) = elem else { break }
             words.push(parse_caption_word_cursor(item)?)
         }
     }
 
-    let opacity = try { c.f64_or("opacity", 1.0)?.to_f32() } catch {
-        e => fail RenderError.InvalidField { field: "caption.opacity", reason: e.format() }
-    }
-    let transform = match (try { c.opt_field("transform")? } catch {
-        e => fail RenderError.InvalidField { field: "caption.transform", reason: e.format() }
-    }) {
-        .Some(tc) => parse_transform_json(tc, "caption.transform")?,
-        .None => Transform2D.identity(),
-    }
+    let opacity = json_f32_or(c, "opacity", 1.0, "caption.opacity")?
+    let transform = json_opt_transform(c, "caption.transform")?
 
     EvaluatedCaptionLayer {
         track_id,
@@ -917,6 +754,5 @@ pub fn parse_caption_layer_cursor(c: std.json.Cursor) -> EvaluatedCaptionLayer f
         words: move words,
         transform,
         opacity,
-        raw_json: cursor_raw_string(c)?,
     }
 }

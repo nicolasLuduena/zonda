@@ -2,9 +2,9 @@
 /// (all 15 tests for Issue #179: filters and transitions keep one straight-in / premultiplied-out alpha contract).
 ///
 /// Uses the package-private test-only `test_only_wgsl_pass` helper for the 3 tiny
-/// synthetic test shaders (`PASS_THROUGH`, `INVERT`, `CROSSFADE`), and `test_upload_label_for_effects`
-/// to supply realistic antialiased alpha-mask text textures and multi-color pill+outline+shadow caption
-/// textures until R5's `text_slot` cache lookup is merged.
+/// synthetic test shaders (`PASS_THROUGH`, `INVERT`, `CROSSFADE`), and `ApStage.seed_text_cache`
+/// to seed synthetic antialiased alpha-mask text textures and multi-color pill+outline+shadow caption
+/// textures directly into `text_slot.cache`.
 namespace render
 
 const AP_WIDTH: u32 = 240u32
@@ -144,24 +144,35 @@ priv fn ap_image(asset: str, opacity: f32, transform: Transform2D) -> EvaluatedV
     })
 }
 
-priv fn ap_text_source(key: str, opacity: f32, transform: Transform2D) -> EvaluatedVisualSource {
-    .Text(EvaluatedTextLayer {
+priv fn ap_text_layer(key: str, color: ColorRgba, opacity: f32, transform: Transform2D) -> EvaluatedTextLayer {
+    let style = default_text_style()
+    style.color = doc_color_from_render(color)
+    EvaluatedTextLayer {
         layer_id: key.clone(),
-        text: "Soft Edges",
+        text: key.clone(),
         language: "en",
+        style,
         transform,
         opacity,
-    })
+    }
 }
 
-priv fn ap_caption_source(key: str, opacity: f32, transform: Transform2D) -> EvaluatedVisualSource {
-    .Caption(EvaluatedCaptionLayer {
+priv fn ap_text_source(key: str, color: ColorRgba, opacity: f32, transform: Transform2D) -> EvaluatedVisualSource {
+    .Text(ap_text_layer(key, color, opacity, transform))
+}
+
+priv fn ap_caption_layer(key: str, opacity: f32, transform: Transform2D) -> EvaluatedCaptionLayer {
+    EvaluatedCaptionLayer {
         track_id: key.clone(),
         full_text: "Glow Pill",
         language: "en",
         transform,
         opacity,
-    })
+    }
+}
+
+priv fn ap_caption_source(key: str, opacity: f32, transform: Transform2D) -> EvaluatedVisualSource {
+    .Caption(ap_caption_layer(key, opacity, transform))
 }
 
 priv fn ap_plain(src: EvaluatedVisualSource) -> EvaluatedLayer {
@@ -331,7 +342,7 @@ priv fn ap_soft_disc_alpha(x: u32, y: u32) -> u8 {
 
 priv fn ap_write_png(assets: str, name: str, move pixels: Vec<u8>) needs { std.sys.Fs } fails { RenderError } {
     let buf = RgbaImageBuffer.new(AP_IMAGE_WIDTH, AP_IMAGE_HEIGHT, move pixels)?
-    let png = encode_png_bytes(buf)?
+    let png = encode_png_rgba8_bytes(buf)?
     let p = std.path.join(assets, "${name}.png")
     let wr = try std.sys.Fs.write(p, png)
     if wr is .Err(e) { fail RenderError.Io { path: p, message: e.kind.message() } }
@@ -395,16 +406,35 @@ priv fn ApStage.close(mut st: ApStage) needs { Wgpu, Memory, WgpuCallbacks, std.
     rm_tree(st.project)
 }
 
-priv fn ApStage.upload_text(mut st: ApStage, key: str, color: ColorRgba) needs { Wgpu, WgpuCallbacks, std.Unsafe } fails { RenderError } {
-    let w = 148u32
-    let h = 38u32
-    let mask = build_antialiased_text_mask(w, h)
-    test_upload_label_for_effects(
-        mut st.renderer, st.gpu.queue(), key, w, h, 144.0, 34.0, 2.0, 2.0, false, color, mask.view_of(),
+priv fn ApStage.seed_text_cache(
+    mut st: ApStage,
+    move key: TextCacheKey,
+    move rasterized: Option<text.RasterizedText>,
+) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
+    let empty_prot: Set<TextCacheKey> = Set.new()
+    upload_rasterized_text_entry(
+        mut st.renderer.text_slot.cache, mut st.renderer.gpu, st.gpu.queue(),
+        move key, move rasterized, 0u64, empty_prot,
     )?
 }
 
-priv fn ApStage.upload_colorful_caption(mut st: ApStage, key: str) needs { Wgpu, WgpuCallbacks, std.Unsafe } fails { RenderError } {
+priv fn ApStage.upload_text(mut st: ApStage, key: str, color: ColorRgba) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
+    let w = 148u32
+    let h = 38u32
+    let mask = build_antialiased_text_mask(w, h)
+    let layer = ap_text_layer(key, color, 1.0, Transform2D.identity())
+    st.seed_text_cache(TextCacheKey.from_layer(layer), .Some(text.RasterizedText {
+        width: w, height: h, layout_width: 144.0, layout_height: 34.0,
+        offset_x: 2.0, offset_y: 2.0, is_color: false, rgba8: move mask,
+    }))?
+}
+
+priv fn ApStage.upload_empty_text(mut st: ApStage, key: str, color: ColorRgba) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
+    let layer = ap_text_layer(key, color, 1.0, Transform2D.identity())
+    st.seed_text_cache(TextCacheKey.from_layer(layer), .None)?
+}
+
+priv fn ApStage.upload_colorful_caption(mut st: ApStage, key: str) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
     let w = 160u32
     let h = 52u32
     let rgba = build_caption_rgba(
@@ -415,25 +445,11 @@ priv fn ApStage.upload_colorful_caption(mut st: ApStage, key: str) needs { Wgpu,
         ap_rgba(0.1, 0.35, 0.15, 0.8),
         ap_rgba(0.3, 0.1, 0.55, 0.7),
     )
-    test_upload_label_for_effects(
-        mut st.renderer, st.gpu.queue(), key, w, h, 146.0, 38.0, 7.0, 7.0, true, ap_white(), rgba.view_of(),
-    )?
-}
-
-priv fn ApStage.upload_white_caption(mut st: ApStage, key: str) needs { Wgpu, WgpuCallbacks, std.Unsafe } fails { RenderError } {
-    let w = 160u32
-    let h = 52u32
-    let rgba = build_caption_rgba(
-        w, h,
-        ap_white(),
-        ap_white(),
-        ap_rgba(1.0, 1.0, 1.0, 0.8),
-        ap_white(),
-        ap_white(),
-    )
-    test_upload_label_for_effects(
-        mut st.renderer, st.gpu.queue(), key, w, h, 146.0, 38.0, 7.0, 7.0, true, ap_white(), rgba.view_of(),
-    )?
+    let layer = ap_caption_layer(key, 1.0, Transform2D.identity())
+    st.seed_text_cache(TextCacheKey.from_caption_layer(layer), .Some(text.RasterizedText {
+        width: w, height: h, layout_width: 146.0, layout_height: 38.0,
+        offset_x: 7.0, offset_y: 7.0, is_color: true, rgba8: move rgba,
+    }))?
 }
 
 priv fn ap_target(scale: f32) -> ViewportDrawParams {
@@ -623,8 +639,8 @@ test "alpha parity 5: an_inverting_filter_draws_the_inverted_color_at_any_alpha"
 
         let s0_a = ap_shape(ap_card(), color, .Some(ShapeStroke { color: inv, width: 6.0 }), 0.8, center)
         let s0_b = ap_shape(ap_card(), inv, .Some(ShapeStroke { color, width: 6.0 }), 0.8, center)
-        let s1_a = ap_text_source("t-orig", 0.8, center)
-        let s1_b = ap_text_source("t-inv", 0.8, center)
+        let s1_a = ap_text_source("t-orig", color, 0.8, center)
+        let s1_b = ap_text_source("t-inv", inv, 0.8, center)
         let s2_a = ap_image("gradient", 0.8, center)
         let s2_b = ap_image("gradient-inverted", 0.8, center)
 
@@ -648,7 +664,7 @@ test "alpha parity 6: pass_through_filters_keep_scaled_and_fractionally_placed_l
         while pi < 2u64 {
             let pl = placements[pi]
             let srcs: Vec<EvaluatedVisualSource> = [
-                ap_text_source("t-yellow", 0.8, pl),
+                ap_text_source("t-yellow", ap_yellow(), 0.8, pl),
                 ap_image("magenta-disc", 0.8, pl),
             ]
             let si: u64 = 0u64
@@ -682,7 +698,7 @@ test "alpha parity 7: effects_leave_no_dark_fringe_around_edges" {
         let pl = Transform2D { x: 120.4, y: 79.7, scale_x: 1.6, scale_y: 1.6, rotation_deg: 15.0 }
         let params = ap_target(2.5)
         let srcs: Vec<EvaluatedVisualSource> = [
-            ap_text_source("t-white", 1.0, pl),
+            ap_text_source("t-white", ap_white(), 1.0, pl),
             ap_shape(ap_card(), ap_white(), .None, 0.9, pl),
             ap_shape(ap_disc(), ap_white(), .Some(ShapeStroke { color: ap_white(), width: 7.0 }), 1.0, pl),
             ap_image("white-disc", 1.0, pl),
@@ -731,8 +747,8 @@ test "alpha parity 10: transitions_keep_translucent_images_and_shapes" {
 test "alpha parity 14: a_transition_input_without_glyphs_draws_nothing" {
     provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
         let st = ApStage.new("t14")?
-        test_upload_empty_label_for_effects(mut st.renderer, "t-empty")
-        let empty = ap_text_source("t-empty", 1.0, ap_at(120.0, 80.0))
+        st.upload_empty_text("t-empty", ap_white())?
+        let empty = ap_text_source("t-empty", ap_white(), 1.0, ap_at(120.0, 80.0))
         let actual = st.render(ap_crossfade(ap_input(empty, []), ap_input(empty, []), 5000u16))?
         let page = ap_to_u8(ap_page())
         let i: u64 = 0u64
@@ -756,7 +772,7 @@ test "alpha parity 15: filtered_transition_inputs_keep_their_look" {
         let srcs: Vec<EvaluatedVisualSource> = [
             ap_image("gradient", 0.7, center),
             ap_shape(ap_card(), fill, stroke, 0.7, center),
-            ap_text_source("t-black", 0.7, center),
+            ap_text_source("t-black", ap_black(), 0.7, center),
             ap_caption_source("cap", 0.7, center),
         ]
         let si: u64 = 0u64

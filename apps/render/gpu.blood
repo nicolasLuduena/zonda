@@ -40,11 +40,39 @@ priv fn host_wgpu_backend() -> u32 {
     }
 }
 
+priv fn read_handle_result(cell: u64, is_device: bool) -> Option<u64> needs { std.Unsafe } {
+    if is_device {
+        let res = std.ffi.Ptr.from_raw<DeviceResult>(cell).read()
+        if res.done != 0u32 { .Some(res.device) } else { .None }
+    } else {
+        let res = std.ffi.Ptr.from_raw<AdapterResult>(cell).read()
+        if res.done != 0u32 { .Some(res.adapter) } else { .None }
+    }
+}
+
+priv fn poll_handle_result(instance: u64, cell: u64, is_device: bool) -> u64 needs { Wgpu, Memory, std.Unsafe } {
+    let tries: u32 = 0u32
+    while tries < 2000u32 {
+        Wgpu.process_events(instance)
+        if read_handle_result(cell, is_device) is .Some(handle) {
+            Memory.free(cell)
+            return handle
+        }
+        if tries >= 16u32 { let _ = Memory.sleep_us(1000u32) }
+        tries += 1u32
+    }
+    if read_handle_result(cell, is_device) is .Some(handle) {
+        Memory.free(cell)
+        return handle
+    }
+    // Callback never fired; leak `cell` so a late callback on drop cannot write freed memory.
+    0u64
+}
+
 priv fn request_adapter_once(
     instance: u64,
     power_pref: u32,
     fallback: u32,
-    mut s: Scratch,
 ) -> u64 needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } {
     let cell = Memory.alloc(std.mem.size_of<AdapterResult>())
     if cell == 0u64 { return 0u64 }
@@ -54,21 +82,7 @@ priv fn request_adapter_once(
         RequestAdapterOptions { power_preference: power_pref, force_fallback: fallback, backend_type: host_wgpu_backend() },
         move CallbackInfo { callback: WgpuCallbacks.on_adapter().raw(), user1: cell },
     )
-    let tries: u32 = 0u32
-    while tries < 2000u32 {
-        Wgpu.process_events(instance)
-        let res = std.ffi.Ptr.from_raw<AdapterResult>(cell).read()
-        if res.done != 0u32 {
-            Memory.free(cell)
-            return res.adapter
-        }
-        if tries >= 16u32 { let _ = Memory.sleep_us(1000u32) }
-        tries += 1u32
-    }
-    let res = std.ffi.Ptr.from_raw<AdapterResult>(cell).read()
-    Memory.free(cell)
-    let _ = s
-    if res.done != 0u32 { res.adapter } else { 0u64 }
+    poll_handle_result(instance, cell, false)
 }
 
 priv fn request_device_once(
@@ -88,32 +102,17 @@ priv fn request_device_once(
         desc,
         move CallbackInfo { callback: WgpuCallbacks.on_device().raw(), user1: cell },
     )
-    let tries: u32 = 0u32
-    while tries < 2000u32 {
-        Wgpu.process_events(instance)
-        let res = std.ffi.Ptr.from_raw<DeviceResult>(cell).read()
-        if res.done != 0u32 {
-            Memory.free(cell)
-            return res.device
-        }
-        if tries >= 16u32 { let _ = Memory.sleep_us(1000u32) }
-        tries += 1u32
-    }
-    let res = std.ffi.Ptr.from_raw<DeviceResult>(cell).read()
-    Memory.free(cell)
-    if res.done != 0u32 { res.device } else { 0u64 }
+    poll_handle_result(instance, cell, true)
 }
 
 /// Initializes a headless offscreen wgpu device (high-performance first, software fallback second).
 pub fn OffscreenGpu.new() -> OffscreenGpu needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
     let instance = Wgpu.create_instance(InstanceDesc {})
     if instance == 0u64 { fail RenderError.NoAdapter }
-    let s = Scratch.new()
-    let adapter = request_adapter_once(instance, POWER_HIGH, 0u32, mut s)
+    let adapter = request_adapter_once(instance, POWER_HIGH, 0u32)
     if adapter == 0u64 {
-        adapter = request_adapter_once(instance, POWER_LOW, 1u32, mut s)
+        adapter = request_adapter_once(instance, POWER_LOW, 1u32)
     }
-    s.close()
     if adapter == 0u64 {
         Wgpu.drop_instance(instance)
         fail RenderError.NoAdapter
@@ -215,6 +214,59 @@ priv fn OffscreenGpu.close_with_alive(mut g: OffscreenGpu, alive: bool) needs { 
     if alive && g.lost_ptr != 0u64 { Memory.free(g.lost_ptr); g.lost_ptr = 0u64 }
 }
 
+priv fn copy_and_map_readback(
+    device: u64,
+    queue: u64,
+    texture: u64,
+    width: u32,
+    height: u32,
+    padded: u32,
+    readback_size: u64,
+) -> (u64, u64) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
+    let readback_buf = Wgpu.buffer(device, BufferDesc { usage: BUF_COPY_DST | BUF_MAP_READ, size: readback_size })
+    let encoder = Wgpu.encoder(device, 0u64)
+    Wgpu.copy_out(
+        encoder,
+        TextureCopy { texture },
+        BufferCopy { bytes_per_row: padded, rows: height, buffer: readback_buf },
+        Extent3d { w: width, h: height },
+    )
+    let cmds: [u64; 1] = [Wgpu.finish(encoder, 0u64)]
+    Wgpu.submit(queue, 1u64, cmds)
+    Wgpu.drop_commands(cmds[0])
+    Wgpu.drop_encoder(encoder)
+
+    let cell = Memory.alloc(std.mem.size_of<MapResult>())
+    if cell == 0u64 {
+        Wgpu.drop_buffer(readback_buf)
+        fail RenderError.BufferMapFailed
+    }
+    std.ffi.MutPtr.from_raw<MapResult>(cell).write(MapResult {})
+    let _ = Wgpu.map(readback_buf, 1u64, 0u64, readback_size, move CallbackInfo { callback: WgpuCallbacks.on_map().raw(), user1: cell })
+    let _ = Wgpu.poll(device, 1u32, 0u64)
+    let mres = std.ffi.Ptr.from_raw<MapResult>(cell).read()
+    if mres.done == 0u32 {
+        Wgpu.drop_buffer(readback_buf)
+        let _ = Wgpu.poll(device, 1u32, 0u64)
+        let after_drop = std.ffi.Ptr.from_raw<MapResult>(cell).read()
+        if after_drop.done != 0u32 { Memory.free(cell) }
+        fail RenderError.BufferMapFailed
+    }
+    Memory.free(cell)
+    if mres.status != 1u32 {
+        Wgpu.drop_buffer(readback_buf)
+        fail RenderError.BufferMapFailed
+    }
+
+    let mapped_ptr = Wgpu.mapped(readback_buf, 0u64, readback_size)
+    if mapped_ptr == 0u64 {
+        Wgpu.unmap(readback_buf)
+        Wgpu.drop_buffer(readback_buf)
+        fail RenderError.BufferMapFailed
+    }
+    (readback_buf, mapped_ptr)
+}
+
 /// Copies a rendered `FORMAT_BGRA8_UNORM` texture back to tightly packed premultiplied BGRA8 bytes
 /// (matching `blood_ui_upload_external_premul`).
 pub fn OffscreenGpu.readback_texture_bgra8_premul(
@@ -229,41 +281,7 @@ pub fn OffscreenGpu.readback_texture_bgra8_premul(
     let unpadded = width * 4u32
     let padded = align_up_u32(unpadded, COPY_BYTES_PER_ROW_ALIGNMENT)
     let readback_size = padded.to_u64() * height.to_u64()
-
-    let readback_buf = Wgpu.buffer(g.device, BufferDesc { usage: BUF_COPY_DST | BUF_MAP_READ, size: readback_size })
-    let encoder = Wgpu.encoder(g.device, 0u64)
-    Wgpu.copy_out(
-        encoder,
-        TextureCopy { texture },
-        BufferCopy { bytes_per_row: padded, rows: height, buffer: readback_buf },
-        Extent3d { w: width, h: height },
-    )
-    let cmds: [u64; 1] = [Wgpu.finish(encoder, 0u64)]
-    Wgpu.submit(g.queue, 1u64, cmds)
-    Wgpu.drop_commands(cmds[0])
-    Wgpu.drop_encoder(encoder)
-
-    let cell = Memory.alloc(std.mem.size_of<MapResult>())
-    if cell == 0u64 {
-        Wgpu.drop_buffer(readback_buf)
-        fail RenderError.BufferMapFailed
-    }
-    std.ffi.MutPtr.from_raw<MapResult>(cell).write(MapResult {})
-    let _ = Wgpu.map(readback_buf, 1u64, 0u64, readback_size, move CallbackInfo { callback: WgpuCallbacks.on_map().raw(), user1: cell })
-    let _ = Wgpu.poll(g.device, 1u32, 0u64)
-    let mres = std.ffi.Ptr.from_raw<MapResult>(cell).read()
-    Memory.free(cell)
-    if mres.done == 0u32 || mres.status != 1u32 {
-        Wgpu.drop_buffer(readback_buf)
-        fail RenderError.BufferMapFailed
-    }
-
-    let mapped_ptr = Wgpu.mapped(readback_buf, 0u64, readback_size)
-    if mapped_ptr == 0u64 {
-        Wgpu.unmap(readback_buf)
-        Wgpu.drop_buffer(readback_buf)
-        fail RenderError.BufferMapFailed
-    }
+    let (readback_buf, mapped_ptr) = copy_and_map_readback(g.device, g.queue, texture, width, height, padded, readback_size)?
 
     let tight_row = unpadded.to_u64()
     let tight_total = tight_row * height.to_u64()
@@ -310,41 +328,7 @@ pub fn readback_texture_rgba8(
     let unpadded = width * bpp
     let padded = align_up_u32(unpadded, COPY_BYTES_PER_ROW_ALIGNMENT)
     let readback_size = padded.to_u64() * height.to_u64()
-
-    let readback_buf = Wgpu.buffer(device, BufferDesc { usage: BUF_COPY_DST | BUF_MAP_READ, size: readback_size })
-    let encoder = Wgpu.encoder(device, 0u64)
-    Wgpu.copy_out(
-        encoder,
-        TextureCopy { texture },
-        BufferCopy { bytes_per_row: padded, rows: height, buffer: readback_buf },
-        Extent3d { w: width, h: height },
-    )
-    let cmds: [u64; 1] = [Wgpu.finish(encoder, 0u64)]
-    Wgpu.submit(queue, 1u64, cmds)
-    Wgpu.drop_commands(cmds[0])
-    Wgpu.drop_encoder(encoder)
-
-    let cell = Memory.alloc(std.mem.size_of<MapResult>())
-    if cell == 0u64 {
-        Wgpu.drop_buffer(readback_buf)
-        fail RenderError.BufferMapFailed
-    }
-    std.ffi.MutPtr.from_raw<MapResult>(cell).write(MapResult {})
-    let _ = Wgpu.map(readback_buf, 1u64, 0u64, readback_size, move CallbackInfo { callback: WgpuCallbacks.on_map().raw(), user1: cell })
-    let _ = Wgpu.poll(device, 1u32, 0u64)
-    let mres = std.ffi.Ptr.from_raw<MapResult>(cell).read()
-    Memory.free(cell)
-    if mres.done == 0u32 || mres.status != 1u32 {
-        Wgpu.drop_buffer(readback_buf)
-        fail RenderError.BufferMapFailed
-    }
-
-    let mapped_ptr = Wgpu.mapped(readback_buf, 0u64, readback_size)
-    if mapped_ptr == 0u64 {
-        Wgpu.unmap(readback_buf)
-        Wgpu.drop_buffer(readback_buf)
-        fail RenderError.BufferMapFailed
-    }
+    let (readback_buf, mapped_ptr) = copy_and_map_readback(device, queue, texture, width, height, padded, readback_size)?
 
     let raw: Vec<u8> = Vec.filled(readback_size, 0u8)
     let _ = Memory.copy_back(mut raw.items.slice_mut(0u64, readback_size), mapped_ptr, readback_size)

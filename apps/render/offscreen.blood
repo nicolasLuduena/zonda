@@ -151,42 +151,6 @@ pub fn frame_from_doc(frame: zonda.doc.EvaluatedFrame) -> EvaluatedFrame {
 // Symlink-safe, directory-refusing export path validation & atomic writing
 // ============================================================================
 
-priv fn offscreen_path_is_within(child: str, root: str) -> bool {
-    if child == root { return true }
-    if root == "/" { return child.starts_with("/") }
-    if std.path.host_flavor() is .Windows {
-        if root.ends_with("\\") || root.ends_with("/") {
-            return child.starts_with(root)
-        }
-        return child.starts_with("${root}/") || child.starts_with("${root}\\")
-    }
-    child.starts_with("${root}/")
-}
-
-priv fn offscreen_validate_rel_segments(rel_path: str) -> Vec<str> fails { RenderError } {
-    if rel_path.is_empty() || rel_path.contains("\\") || std.path.is_abs_in(std.path.host_flavor(), rel_path) || rel_path.starts_with("/") {
-        fail RenderError.PathTraversal { path: rel_path.clone() }
-    }
-    let bytes = std.bytes.of_str(rel_path)
-    let bi: u64 = 0u64
-    while bi < bytes.len() {
-        if bytes[bi] == 0u8 { fail RenderError.PathTraversal { path: rel_path.clone() } }
-        bi += 1u64
-    }
-    let raw_parts = rel_path.split("/")
-    let out: Vec<str> = []
-    for seg in raw_parts {
-        if seg.is_empty() || seg == "." || seg == ".." || seg.trim().is_empty() {
-            fail RenderError.PathTraversal { path: rel_path.clone() }
-        }
-        out.push(seg.clone())
-    }
-    if out.is_empty() {
-        fail RenderError.PathTraversal { path: rel_path.clone() }
-    }
-    out
-}
-
 /// Strips redundant trailing `/` and `/.` components from a directory path string
 /// (preserving `/` as root and `.` as current dir).
 priv fn trim_trailing_dir_dots(path: str) -> str {
@@ -226,41 +190,6 @@ priv fn split_last_component(path: str) -> Option<(str, str)> {
         }
     }
     .Some((".", clean))
-}
-
-/// Checks one existing child directly under `root_canonical` with `lstat` + `resolve`:
-/// refuses ANY symlink (outside, intra-dir, or dangling) as `RenderError.PathTraversal`
-/// and checks canonical containment within `root_canonical`.
-priv fn offscreen_check_existing_child_no_symlink(
-    root_canonical: str,
-    child_name: str,
-    err_path: str,
-) -> Option<(str, std.sys.FileKind)> needs { std.sys.Fs } fails { RenderError } {
-    let candidate = std.path.join(root_canonical, child_name)
-    let lstat_res = try std.sys.Fs.lstat(candidate)
-    match lstat_res {
-        .Err(e) => {
-            if e.kind is .NotFound { return .None }
-            fail RenderError.Io { path: candidate, message: e.kind.message() }
-        },
-        .Ok(lst) => {
-            if lst.kind is .Symlink {
-                fail RenderError.PathTraversal { path: err_path.clone() }
-            }
-            let canon = try { std.sys.Fs.resolve(candidate)? } catch {
-                e => {
-                    if e.kind is .NotFound {
-                        fail RenderError.PathTraversal { path: err_path.clone() }
-                    }
-                    fail RenderError.Io { path: candidate, message: e.kind.message() }
-                },
-            }
-            if !offscreen_path_is_within(canon, root_canonical) {
-                fail RenderError.PathTraversal { path: err_path.clone() }
-            }
-            .Some((canon, lst.kind))
-        },
-    }
 }
 
 /// Inspects an explicit `output_dir` without creating any directories, returning
@@ -365,7 +294,7 @@ pub fn resolve_explicit_export_target_path(
     rel_path: str,
 ) -> str needs { std.sys.Fs } fails { RenderError } {
     let (resolved_base, base_exists, _anchor, _missing) = inspect_explicit_output_dir(output_dir)?
-    let segments = offscreen_validate_rel_segments(rel_path)?
+    let segments = validate_export_relative_segments(rel_path)?
 
     let missing_ancestor = !base_exists
     let current = resolved_base.clone()
@@ -376,9 +305,9 @@ pub fn resolve_explicit_export_target_path(
         if missing_ancestor {
             current = std.path.join(current, seg)
         } else {
-            match offscreen_check_existing_child_no_symlink(current, seg, rel_path)? {
+            match verify_existing_child_no_symlink(current, seg, rel_path)? {
                 .Some((existing, kind)) => {
-                    if !offscreen_path_is_within(existing, resolved_base) {
+                    if !path_is_within(existing, resolved_base) {
                         fail RenderError.PathTraversal { path: rel_path.clone() }
                     }
                     if idx < last_idx {
@@ -419,9 +348,9 @@ priv fn create_verified_subdir(
     spec: VerifiedSubdirSpec,
 ) -> str needs { std.sys.Fs } fails { RenderError } {
     let child_cand = std.path.join(spec.parent_canon, spec.seg)
-    match offscreen_check_existing_child_no_symlink(spec.parent_canon, spec.seg, spec.err_path)? {
+    match verify_existing_child_no_symlink(spec.parent_canon, spec.seg, spec.err_path)? {
         .Some((existing, kind)) => {
-            if !offscreen_path_is_within(existing, spec.root_canon) {
+            if !path_is_within(existing, spec.root_canon) {
                 fail RenderError.PathTraversal { path: spec.err_path.clone() }
             }
             if !(kind is .Dir) {
@@ -437,10 +366,10 @@ priv fn create_verified_subdir(
                     }
                 },
             }
-            let .Some((verified, kind)) = offscreen_check_existing_child_no_symlink(spec.parent_canon, spec.seg, spec.err_path)? else {
+            let .Some((verified, kind)) = verify_existing_child_no_symlink(spec.parent_canon, spec.seg, spec.err_path)? else {
                 fail RenderError.PathTraversal { path: child_cand }
             }
-            if !offscreen_path_is_within(verified, spec.root_canon) {
+            if !path_is_within(verified, spec.root_canon) {
                 fail RenderError.PathTraversal { path: spec.err_path.clone() }
             }
             if !(kind is .Dir) {
@@ -475,12 +404,12 @@ pub fn ensure_explicit_export_parent_dirs(
     if parent_dir == canonical_base {
         return
     }
-    if !offscreen_path_is_within(parent_dir, canonical_base) {
+    if !path_is_within(parent_dir, canonical_base) {
         fail RenderError.PathTraversal { path: parent_dir.clone() }
     }
     let prefix_len = if canonical_base == "/" { 1u64 } else { canonical_base.len() + 1u64 }
     let rel_parent = "${parent_dir[prefix_len..]}"
-    let segments = offscreen_validate_rel_segments(rel_parent)?
+    let segments = validate_export_relative_segments(rel_parent)?
 
     let dir_cur = canonical_base.clone()
     for seg in segments {
@@ -567,13 +496,7 @@ pub fn OffscreenGpu.export_scene_png_with_guides(
     output_path: str,
     guides: Option<GuideOverlayConfig>,
 ) -> RgbaImageBuffer needs { Wgpu, Memory, WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError } {
-    let validated = resolve_export_target_path(project_dir, output_path)?
-    let (parent, file_name) = split_validated_parent_and_name(validated, output_path)?
-    let rendered = g.render_scene_rgba_with_guides(mut renderer, project_dir, scene, guides)?
-    let png_bytes = encode_png_rgba8_bytes(rendered)?
-    ensure_export_parent_dirs(project_dir, parent)?
-    write_export_bytes_atomic(parent, file_name, validated, png_bytes.view_of())?
-    rendered
+    g.export_frame_png_with_guides(mut renderer, project_dir, EvaluatedFrame.from_scene(scene), output_path, guides)?
 }
 
 /// Renders an `EvaluatedFrame` offscreen (`Bgra8Unorm`, `srgb_blend = true`), encodes deterministic
@@ -613,6 +536,20 @@ priv enum ExportTargetRoot {
     ExplicitDir(str),
 }
 
+priv fn validate_canonical_project_dir(project_dir: str) -> str needs { std.sys.Fs } fails { RenderError } {
+    validate_no_traversal(project_dir)?
+    let canonical_project = try { std.sys.Fs.resolve(project_dir)? } catch {
+        e => fail RenderError.Io { path: project_dir.clone(), message: e.kind.message() },
+    }
+    let proj_st = try { std.sys.Fs.stat(canonical_project)? } catch {
+        e => fail RenderError.Io { path: canonical_project.clone(), message: e.kind.message() },
+    }
+    if !(proj_st.kind is .Dir) {
+        fail RenderError.Io { path: canonical_project, message: "project path is not a directory" }
+    }
+    canonical_project
+}
+
 /// Renders every ordered page in `scenes` through the `render` offscreen pipeline and writes
 /// deterministic PNG, JPG, WebP, or multi-page PDF output(s) strictly inside `<project>/exports/`.
 ///
@@ -625,16 +562,7 @@ pub fn OffscreenGpu.export_scenes(
     format: zonda.doc.ExportFormat,
     base_rel_out: str,
 ) -> ExportReport needs { Wgpu, Memory, WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError } {
-    validate_no_traversal(project_dir)?
-    let canonical_project = try { std.sys.Fs.resolve(project_dir)? } catch {
-        e => fail RenderError.Io { path: project_dir.clone(), message: e.kind.message() },
-    }
-    let proj_st = try { std.sys.Fs.stat(canonical_project)? } catch {
-        e => fail RenderError.Io { path: canonical_project.clone(), message: e.kind.message() },
-    }
-    if !(proj_st.kind is .Dir) {
-        fail RenderError.Io { path: canonical_project, message: "project path is not a directory" }
-    }
+    let canonical_project = validate_canonical_project_dir(project_dir)?
     g.export_scenes_inner(
         mut renderer,
         canonical_project,
@@ -660,15 +588,7 @@ pub fn OffscreenGpu.export_scenes_to_dir(
 ) -> ExportReport needs { Wgpu, Memory, WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError } {
     validate_no_traversal(project_dir)?
     validate_no_traversal(output_dir)?
-    let canonical_project = try { std.sys.Fs.resolve(project_dir)? } catch {
-        e => fail RenderError.Io { path: project_dir.clone(), message: e.kind.message() },
-    }
-    let proj_st = try { std.sys.Fs.stat(canonical_project)? } catch {
-        e => fail RenderError.Io { path: canonical_project.clone(), message: e.kind.message() },
-    }
-    if !(proj_st.kind is .Dir) {
-        fail RenderError.Io { path: canonical_project, message: "project path is not a directory" }
-    }
+    let canonical_project = validate_canonical_project_dir(project_dir)?
     g.export_scenes_inner(
         mut renderer,
         canonical_project,

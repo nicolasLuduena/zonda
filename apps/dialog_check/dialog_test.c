@@ -49,65 +49,56 @@ static void sleep_ms(int ms) {
     nanosleep(&ts, NULL);
 }
 
-static void ctrl_set_scenario(const char *json) {
+static sd_bus_message *ctrl_call(const char *method, const char *arg, sd_bus **bus_out) {
     sd_bus *bus = NULL;
     HARNESS_MUST(sd_bus_open_user(&bus) >= 0);
     sd_bus_error err = SD_BUS_ERROR_NULL;
     sd_bus_message *reply = NULL;
-    int r = sd_bus_call_method(bus, CTRL_BUS, CTRL_PATH, CTRL_IFACE, "SetScenario", &err, &reply, "s", json);
+    int r = arg ? sd_bus_call_method(bus, CTRL_BUS, CTRL_PATH, CTRL_IFACE, method, &err, &reply, "s", arg)
+                : sd_bus_call_method(bus, CTRL_BUS, CTRL_PATH, CTRL_IFACE, method, &err, &reply, "");
     sd_bus_error_free(&err);
+    if (r < 0) {
+        sd_bus_message_unref(reply);
+        sd_bus_flush_close_unref(bus);
+        HARNESS_MUST(r >= 0);
+    }
+    if (bus_out) {
+        *bus_out = bus;
+        return reply;
+    }
     sd_bus_message_unref(reply);
     sd_bus_flush_close_unref(bus);
-    HARNESS_MUST(r >= 0);
+    return NULL;
+}
+
+static void ctrl_set_scenario(const char *json) {
+    ctrl_call("SetScenario", json, NULL);
 }
 
 static void ctrl_reset(void) {
-    sd_bus *bus = NULL;
-    HARNESS_MUST(sd_bus_open_user(&bus) >= 0);
-    sd_bus_error err = SD_BUS_ERROR_NULL;
-    sd_bus_message *reply = NULL;
-    int r = sd_bus_call_method(bus, CTRL_BUS, CTRL_PATH, CTRL_IFACE, "Reset", &err, &reply, "");
-    sd_bus_error_free(&err);
-    sd_bus_message_unref(reply);
-    sd_bus_flush_close_unref(bus);
-    HARNESS_MUST(r >= 0);
+    ctrl_call("Reset", NULL, NULL);
 }
 
 static int ctrl_trigger_delayed(void) {
     sd_bus *bus = NULL;
-    HARNESS_MUST(sd_bus_open_user(&bus) >= 0);
-    sd_bus_error err = SD_BUS_ERROR_NULL;
-    sd_bus_message *reply = NULL;
+    sd_bus_message *reply = ctrl_call("TriggerDelayed", NULL, &bus);
     int count = -1;
-    int r = sd_bus_call_method(bus, CTRL_BUS, CTRL_PATH, CTRL_IFACE, "TriggerDelayed", &err, &reply, "");
-    if (r >= 0) {
-        int32_t v = 0;
-        if (sd_bus_message_read(reply, "i", &v) >= 0) count = (int)v;
-    }
-    sd_bus_error_free(&err);
+    int32_t v = 0;
+    if (sd_bus_message_read(reply, "i", &v) >= 0) count = (int)v;
     sd_bus_message_unref(reply);
     sd_bus_flush_close_unref(bus);
-    HARNESS_MUST(r >= 0);
     return count;
 }
 
 static char *ctrl_last_request(void) {
     sd_bus *bus = NULL;
-    HARNESS_MUST(sd_bus_open_user(&bus) >= 0);
-    sd_bus_error err = SD_BUS_ERROR_NULL;
-    sd_bus_message *reply = NULL;
+    sd_bus_message *reply = ctrl_call("LastRequest", NULL, &bus);
     char *out = NULL;
-    int r = sd_bus_call_method(bus, CTRL_BUS, CTRL_PATH, CTRL_IFACE, "LastRequest", &err, &reply, "");
-    if (r >= 0) {
-        const char *s = NULL;
-        if (sd_bus_message_read(reply, "s", &s) >= 0 && s) {
-            out = strdup(s);
-        }
-    }
-    sd_bus_error_free(&err);
+    const char *s = NULL;
+    if (sd_bus_message_read(reply, "s", &s) >= 0 && s) out = strdup(s);
     sd_bus_message_unref(reply);
     sd_bus_flush_close_unref(bus);
-    HARNESS_MUST(r >= 0 && out != NULL);
+    HARNESS_MUST(out != NULL);
     return out;
 }
 
