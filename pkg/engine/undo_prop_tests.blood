@@ -186,6 +186,53 @@ priv fn up_pick_valid_command(bus: CommandBus, step: u64) -> zonda.proto.Command
     }
 }
 
+/// Picks an unconditionally valid command that composes cleanly after any first command in a
+/// multi-command transaction so 2-command inverse ordering is exercised without spurious conflicts.
+priv fn up_pick_composable_command(step: u64) -> zonda.proto.Command needs { std.Gen } {
+    match std.Gen.below(5u64) {
+        0u64 => .RenamePage {
+            composition_id: "comp-main",
+            page_id: "page-1",
+            name: "Page2-${step}-${std.Gen.below(100u64)}",
+        },
+        1u64 => .RenameDeliverable {
+            deliverable_id: "d1",
+            name: "Poster2-${step}-${std.Gen.below(100u64)}",
+        },
+        2u64 => .SetLayerVisibility {
+            composition_id: "comp-main",
+            page_id: "page-1",
+            layer_id: "layer-title",
+            visible: std.Gen.bool(),
+        },
+        3u64 => {
+            let start_ms = std.Gen.range_i64(0i64, 500i64)
+            let dur_ms = std.Gen.range_i64(250i64, 1500i64)
+            let start = zonda.time.Ticks.new(start_ms * (zonda.time.TICKS_PER_SECOND / 1_000i64))
+            let dur = zonda.time.Ticks.new(dur_ms * (zonda.time.TICKS_PER_SECOND / 1_000i64))
+            .TrimClip {
+                composition_id: "comp-timed",
+                track_id: "track-v1",
+                clip_id: "clip-root",
+                timeline_in: start,
+                duration: dur,
+                source_in: zonda.time.ZERO,
+            }
+        },
+        _ => {
+            let offset_ms = std.Gen.range_i64(0i64, 2000i64)
+            let new_in = zonda.time.Ticks.new(offset_ms * (zonda.time.TICKS_PER_SECOND / 1_000i64))
+            .MoveClip {
+                composition_id: "comp-timed",
+                track_id: "track-v2",
+                clip_id: "clip-alt",
+                target_track_id: .None,
+                new_timeline_in: new_in,
+            }
+        },
+    }
+}
+
 @trials(64)
 @seed(2026122711)
 prop "randomized commit, undo, and redo sequences preserve exact state equivalence and monotonic revisions" {
@@ -200,9 +247,12 @@ prop "randomized commit, undo, and redo sequences preserve exact state equivalen
     for step in 0u64..steps {
         let choice = std.Gen.below(10u64)
         if choice < 5u64 {
-            // Commit a 1- or 2-command transaction.
+            // Commit a 1- or 2-command transaction (exercising multi-command reverse inverse order).
             let prev = up_snapshot(bus)?
             let cmds: Vec<zonda.proto.Command> = [up_pick_valid_command(bus, step)]
+            if std.Gen.bool() {
+                cmds.push(up_pick_composable_command(step))
+            }
             let tx = zonda.proto.Transaction.new("Step ${step}", move cmds)?
             let diff = bus.commit(tx, up_timestamp(step + 1u64))?
             assert diff.base_revision == expected_rev

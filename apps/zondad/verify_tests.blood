@@ -172,22 +172,78 @@ test "verify.spec exhaustively proves daemon revision/undo invariants and catche
     ])
 }
 
-/// Parses `"revision":<u64>` from a daemon JSON response body.
+/// Parses top-level `"revision": <u64>` using canonical `zonda.doc.JsonReader` (accepts valid JSON
+/// whitespace and rejects floats like `1.5` or scientific notation like `1e9`).
 priv fn parse_json_revision(body: str) -> Option<u64> {
-    let marker = "\"revision\":"
-    let idx = try { std.text.find(body, marker)? } catch { std.NotFound { .. } => return .None }
-    let pos = idx + marker.len()
-    let bs: [u8] = body
-    let val: u64 = 0u64
-    let digits: u64 = 0u64
-    while pos < bs.len() {
-        let b = bs[pos]
-        if b < 48u8 || b > 57u8 { break }
-        val = val * 10u64 + (b - 48u8).to_u64()
-        digits += 1u64
-        pos += 1u64
+    let parsed: Result<Option<u64>, zonda.doc.DocError> = try {
+        let r = zonda.doc.JsonReader.new(body)
+        r.begin_object()?
+        let found: Option<u64> = .None
+        let first = true
+        while r.next_key(first)? is .Some(key) {
+            first = false
+            if key == "revision" {
+                found = .Some(r.read_u64()?)
+            } else {
+                r.skip_any_value()?
+            }
+        }
+        r.expect_eof()?
+        found
     }
-    if digits == 0u64 { .None } else { .Some(val) }
+    match parsed {
+        .Ok(rev) => rev,
+        .Err(_) => .None,
+    }
+}
+
+/// Parses `(revision, page_title_ver)` from a `/v1/projects/snapshot` JSON response using
+/// `zonda.doc.JsonReader` and `zonda.doc.Project.from_json_str`.
+priv fn parse_snapshot_revision_and_title(body: str) -> Option<(u64, u64)> {
+    let parsed: Result<Option<(u64, u64)>, zonda.doc.DocError> = try {
+        let r = zonda.doc.JsonReader.new(body)
+        r.begin_object()?
+        let rev: Option<u64> = .None
+        let proj_raw: Option<str> = .None
+        let first = true
+        while r.next_key(first)? is .Some(key) {
+            first = false
+            if key == "revision" {
+                rev = .Some(r.read_u64()?)
+            } else if key == "project" {
+                proj_raw = .Some(r.read_raw_value()?)
+            } else {
+                r.skip_any_value()?
+            }
+        }
+        r.expect_eof()?
+        let .Some(r_val) = rev else { return .None }
+        let .Some(raw) = proj_raw else { return .None }
+        let project = zonda.doc.Project.from_json_str(raw)?
+        let .Some(comp) = project.compositions.get_view("c") else { return .None }
+        let title_ver: Option<u64> = match comp.body {
+            .Static { pages } => {
+                if pages.is_empty() {
+                    .None
+                } else if pages[0u64].name == "v0" {
+                    .Some(0u64)
+                } else if pages[0u64].name == "v1" {
+                    .Some(1u64)
+                } else if pages[0u64].name == "v2" {
+                    .Some(2u64)
+                } else {
+                    .None
+                }
+            },
+            .Timed { .. } => .None,
+        }
+        let .Some(tv) = title_ver else { return .None }
+        .Some((r_val, tv))
+    }
+    match parsed {
+        .Ok(pair) => pair,
+        .Err(_) => .None,
+    }
 }
 
 priv fn rename_page_tx(label: str, page_name: str) -> str {
@@ -202,7 +258,14 @@ priv fn static_verify_project(root: str, name: str) -> str needs { std.sys.Fs } 
     folder
 }
 
+// Exercises deterministic `Desk` command/snapshot conformance against `DaemonRevModel` via
+// `Spec.try_linearizable` across two independent projects, plus planted non-linearizable history
+// rejection (stale reads after a completed commit and duplicate-revision lost updates).
 test "verify.Spec.linearizable proves real zondad Desk tx/undo/redo/snapshot history and rejects stale reads" {
+    assert parse_json_revision("{\"revision\": 1}") == .Some(1u64)
+    assert parse_json_revision("{\"revision\": 1.5}") is .None
+    assert parse_json_revision("{\"revision\": 1e9}") is .None
+
     provide {
         Machine, std.tasks.PoolTasks, media_import.MediaImportFfi,
         render.Wgpu, render.Memory, render.WgpuCallbacks,
@@ -221,44 +284,49 @@ test "verify.Spec.linearizable proves real zondad Desk tx/undo/redo/snapshot his
         // Key 0 (proj-a): Commit v1 -> Snapshot -> Commit v2 -> Undo -> Snapshot -> Redo -> Snapshot
         let (r1, c1) = desk_a.told("/v1/projects/tx", "{\"project_dir\":${quoted(folder_a)},\"transaction\":${rename_page_tx("Set v1", "v1")}}")?
         assert r1.status == 200 && c1 is .Some(ch) && ch.base == 0u64 && ch.revision == 1u64
-        let rev1 = parse_json_revision(r1.body) ?? 999u64
+        let .Some(rev1) = parse_json_revision(r1.body) else { fail Failure { message: "missing revision in r1" } }
         history.push(verify.Call.completed<DaemonRevOp>(0u16, 0u64, 10u64, 0u64, .Commit { title_ver: 1u64, got_rev: rev1 }))
 
         let (s1, _) = desk_a.told("/v1/projects/snapshot", "{\"project_dir\":${quoted(folder_a)}}")?
-        assert s1.status == 200 && s1.body.contains("\"name\":\"v1\"")
-        let srev1 = parse_json_revision(s1.body) ?? 999u64
-        history.push(verify.Call.completed<DaemonRevOp>(1u16, 5u64, 15u64, 0u64, .Snapshot { got_rev: srev1, got_title: 1u64 }))
+        assert s1.status == 200
+        let .Some((srev1, stitle1)) = parse_snapshot_revision_and_title(s1.body) else { fail Failure { message: "bad snapshot s1" } }
+        history.push(verify.Call.completed<DaemonRevOp>(1u16, 5u64, 15u64, 0u64, .Snapshot { got_rev: srev1, got_title: stitle1 }))
 
         let (r2, c2) = desk_a.told("/v1/projects/tx", "{\"project_dir\":${quoted(folder_a)},\"transaction\":${rename_page_tx("Set v2", "v2")}}")?
         assert r2.status == 200 && c2 is .Some(ch) && ch.base == 1u64 && ch.revision == 2u64
-        let rev2 = parse_json_revision(r2.body) ?? 999u64
+        let .Some(rev2) = parse_json_revision(r2.body) else { fail Failure { message: "missing revision in r2" } }
         history.push(verify.Call.completed<DaemonRevOp>(0u16, 12u64, 22u64, 0u64, .Commit { title_ver: 2u64, got_rev: rev2 }))
 
         let (u1, _) = desk_a.told("/v1/projects/undo", "{\"project_dir\":${quoted(folder_a)}}")?
         assert u1.status == 200
-        let urev1 = parse_json_revision(u1.body) ?? 999u64
+        let .Some(urev1) = parse_json_revision(u1.body) else { fail Failure { message: "missing revision in u1" } }
         history.push(verify.Call.completed<DaemonRevOp>(2u16, 23u64, 30u64, 0u64, .Undo { got_rev: urev1 }))
 
         let (s2, _) = desk_a.told("/v1/projects/snapshot", "{\"project_dir\":${quoted(folder_a)}}")?
-        assert s2.status == 200 && s2.body.contains("\"name\":\"v1\"")
-        let srev2 = parse_json_revision(s2.body) ?? 999u64
-        history.push(verify.Call.completed<DaemonRevOp>(1u16, 25u64, 35u64, 0u64, .Snapshot { got_rev: srev2, got_title: 1u64 }))
+        assert s2.status == 200
+        let .Some((srev2, stitle2)) = parse_snapshot_revision_and_title(s2.body) else { fail Failure { message: "bad snapshot s2" } }
+        history.push(verify.Call.completed<DaemonRevOp>(1u16, 25u64, 35u64, 0u64, .Snapshot { got_rev: srev2, got_title: stitle2 }))
 
         let (rd1, _) = desk_a.told("/v1/projects/redo", "{\"project_dir\":${quoted(folder_a)}}")?
         assert rd1.status == 200
-        let rdrev1 = parse_json_revision(rd1.body) ?? 999u64
+        let .Some(rdrev1) = parse_json_revision(rd1.body) else { fail Failure { message: "missing revision in rd1" } }
         history.push(verify.Call.completed<DaemonRevOp>(0u16, 36u64, 42u64, 0u64, .Redo { got_rev: rdrev1 }))
+
+        let (s3, _) = desk_a.told("/v1/projects/snapshot", "{\"project_dir\":${quoted(folder_a)}}")?
+        assert s3.status == 200
+        let .Some((srev3, stitle3)) = parse_snapshot_revision_and_title(s3.body) else { fail Failure { message: "bad snapshot s3" } }
+        history.push(verify.Call.completed<DaemonRevOp>(1u16, 43u64, 48u64, 0u64, .Snapshot { got_rev: srev3, got_title: stitle3 }))
 
         // Key 1 (proj-b): Independent project progresses concurrently without interference.
         let (b1, _) = desk_b.told("/v1/projects/tx", "{\"project_dir\":${quoted(folder_b)},\"transaction\":${rename_page_tx("B v2", "v2")}}")?
         assert b1.status == 200
-        let brev1 = parse_json_revision(b1.body) ?? 999u64
+        let .Some(brev1) = parse_json_revision(b1.body) else { fail Failure { message: "missing revision in b1" } }
         history.push(verify.Call.completed<DaemonRevOp>(3u16, 1u64, 18u64, 1u64, .Commit { title_ver: 2u64, got_rev: brev1 }))
 
         let (bs1, _) = desk_b.told("/v1/projects/snapshot", "{\"project_dir\":${quoted(folder_b)}}")?
-        assert bs1.status == 200 && bs1.body.contains("\"name\":\"v2\"")
-        let bsrev1 = parse_json_revision(bs1.body) ?? 999u64
-        history.push(verify.Call.completed<DaemonRevOp>(2u16, 19u64, 24u64, 1u64, .Snapshot { got_rev: bsrev1, got_title: 2u64 }))
+        assert bs1.status == 200
+        let .Some((bsrev1, bstitle1)) = parse_snapshot_revision_and_title(bs1.body) else { fail Failure { message: "bad snapshot bs1" } }
+        history.push(verify.Call.completed<DaemonRevOp>(2u16, 19u64, 24u64, 1u64, .Snapshot { got_rev: bsrev1, got_title: bstitle1 }))
 
         assert desk_a.is_as_it_left_it()?
         assert desk_b.is_as_it_left_it()?
@@ -397,6 +465,8 @@ test "verify.property proves Edits enforces single-writer FIFO per project acros
 @derive(Copy, Eq, Show)
 priv enum RingStep {
     Push { size: u64, tag: u8 },
+    /// Pushes `count` tiny 1-byte events to exercise `RING_EVENTS` (1024) slot wrap-around and count eviction.
+    FillBurst { count: u64, tag: u8 },
     Release { from: u64 },
     Query { at: u64 },
 }
@@ -422,6 +492,13 @@ priv fn run_ring_fast(steps: Vec<RingStep>) -> Vec<str> {
             .Push { size, tag } => {
                 r.push(make_ring_payload(size, tag))
                 out.push("p:${r.end()}:${r.held()}")
+            },
+            .FillBurst { count, tag } => {
+                for i in 0u64..count {
+                    let b = (65u64 + ((tag.to_u64() + i) % 26u64)).to_u8()
+                    r.push(make_ring_payload(1u64, b))
+                }
+                out.push("b:${r.end()}:${r.held()}")
             },
             .Release { from } => {
                 r.release(from)
@@ -466,6 +543,23 @@ priv fn run_ring_oracle(steps: Vec<RingStep>) -> Vec<str> {
                 }
                 out.push("p:${next}:${held}")
             },
+            .FillBurst { count, tag } => {
+                for i in 0u64..count {
+                    let b = (65u64 + ((tag.to_u64() + i) % 26u64)).to_u8()
+                    if items.len() == RING_EVENTS {
+                        let dropped = items.remove(0u64) ?? (0u64, 0u64, 0u8)
+                        held -= dropped.1
+                    }
+                    items.push((next, 1u64, b))
+                    held += 1u64
+                    next += 1u64
+                    while held > RING_BYTES && items.len() > 1u64 {
+                        let dropped = items.remove(0u64) ?? (0u64, 0u64, 0u8)
+                        held -= dropped.1
+                    }
+                }
+                out.push("b:${next}:${held}")
+            },
             .Release { from } => {
                 while !items.is_empty() && items[0u64].0 < from {
                     let dropped = items.remove(0u64) ?? (0u64, 0u64, 0u8)
@@ -490,12 +584,26 @@ priv fn run_ring_oracle(steps: Vec<RingStep>) -> Vec<str> {
     out
 }
 
-test "verify.compare proves Ring matches reference oracle under varied payloads and evictions" {
+test "verify.compare proves Ring matches reference oracle under varied payloads and RING_EVENTS wrap-around" {
+    // Targeted deterministic wrap-around check past RING_EVENTS (1024) slots.
+    let wrap_steps: Vec<RingStep> = [
+        .FillBurst { count: RING_EVENTS + 37u64, tag: 0u8 },
+        .Query { at: 0u64 },
+        .Query { at: 36u64 },
+        .Query { at: 37u64 },
+        .Query { at: RING_EVENTS + 36u64 },
+        .Query { at: RING_EVENTS + 37u64 },
+        .Release { from: 500u64 },
+        .Query { at: 499u64 },
+        .Query { at: 500u64 },
+    ]
+    assert run_ring_fast(wrap_steps) == run_ring_oracle(wrap_steps)
+
     verify.compare<Vec<RingStep>, Vec<str>>(
         .{ name: "zondad_ring_oracle", seed: 2026122722u64, trials: 32u64, shrink_replays: 128u64 },
         |mut t: std.Tape| -> Vec<RingStep> {
             t.vec<RingStep>(16u64, |mut inner: std.Tape| -> RingStep {
-                let k = inner.pick(4u64)
+                let k = inner.pick(5u64)
                 if k < 2u64 {
                     let size: u64 = match inner.pick(16u64) {
                         0u64 => 0u64,
@@ -506,9 +614,17 @@ test "verify.compare proves Ring matches reference oracle under varied payloads 
                     let tag = inner.uint_span(65u64, 90u64).to_u8()
                     RingStep.Push { size, tag }
                 } else if k == 2u64 {
-                    RingStep.Release { from: inner.uint_span(0u64, 20u64) }
+                    let count = if inner.pick(8u64) == 0u64 {
+                        inner.uint_span(RING_EVENTS - 4u64, RING_EVENTS + 32u64)
+                    } else {
+                        inner.uint_span(1u64, 16u64)
+                    }
+                    let tag = inner.uint_span(0u64, 25u64).to_u8()
+                    RingStep.FillBurst { count, tag }
+                } else if k == 3u64 {
+                    RingStep.Release { from: inner.uint_span(0u64, RING_EVENTS + 48u64) }
                 } else {
-                    RingStep.Query { at: inner.uint_span(0u64, 20u64) }
+                    RingStep.Query { at: inner.uint_span(0u64, RING_EVENTS + 48u64) }
                 }
             })
         },

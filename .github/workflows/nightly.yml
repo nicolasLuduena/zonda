@@ -4,7 +4,7 @@ name: Nightly
 #   - c-sanitizers: C ASan+LSan+UBSan & TSan suites plus Blood --guard and --asan on FFI packages
 #   - rt-scrub:     BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 across pure core packages (incl. prop tests)
 #   - soak-and-rss: multi-client daemon soak harness and GNU time peak-RSS / wall-time tracking
-#   - desk-smoke:   headless Sway + PipeWire + Mesa software Vulkan end-to-end UI flow smoke test
+#   - desk-smoke:   headless Sway + PipeWire + Mesa software Vulkan asserting UI smoke test
 #
 # Runs in its own concurrency group with `cancel-in-progress: false` so PR pushes never cancel it.
 
@@ -27,7 +27,7 @@ on:
       soak_minutes:
         description: 'Soak test duration in minutes (1..30)'
         required: false
-        default: '3'
+        default: '5'
         type: string
 
 permissions:
@@ -68,6 +68,9 @@ jobs:
         run: |
           set -euo pipefail
           tools/check-c-sanitizers
+      # Note: `apps/text` is excluded from Blood `--guard` because `hostile_fonts_tests.blood`
+      # (`outline programs that draw nothing still use up the outline budget`) exceeds 180s under
+      # per-page guard allocations; C HarfBuzz/text FFI is covered by `asan:text` above.
       - name: Run Blood --guard tests on FFI media and render packages
         env:
           BLOOD_NO_VERDICT_CACHE: '1'
@@ -75,8 +78,17 @@ jobs:
         run: |
           set -euo pipefail
           tools/blood test --guard --slowest 10 \
-            apps/media_import apps/frames apps/mix apps/encode apps/render apps/player
-      - name: Run Blood --asan tests on FFI media packages
+            apps/media_open apps/media_import apps/frames apps/mix apps/encode apps/render apps/player
+      # Note on Blood `--asan` exclusions:
+      # - `apps/text`: `hostile_fonts_tests.blood` asserts a strict 91 MB RSS ceiling that trips
+      #   under ASan quarantine/shadow overhead (C FFI is covered by `asan:text` above).
+      # - `apps/render` and `apps/player`: `wgpu_hal::gles::egl::Instance::init` leaks inside
+      #   third-party `libEGL_mesa.so.0`/`libgallium` outside `tools/sanitizers/lsan.supp`; both
+      #   packages are covered by Blood `--guard` above and C `tools/check-c-sanitizers`.
+      # - `apps/media_open`: 1-hop `export` playlist test touches the dlclosed Mesa Vulkan ICD
+      #   `__pthread_once` leak suppressed in `tools/sanitizers/lsan.supp`, so it runs in a
+      #   separate scoped step rather than widening suppressions for pure media packages.
+      - name: Run Blood --asan tests on FFI media packages (unsuppressed)
         env:
           BLOOD_NO_VERDICT_CACHE: '1'
           BLOOD_TEST_TIMEOUT_MS: '120000'
@@ -84,6 +96,14 @@ jobs:
           set -euo pipefail
           tools/blood test --asan --slowest 10 \
             apps/media_import apps/frames apps/mix apps/encode
+      - name: Run Blood --asan tests on apps/media_open (Vulkan ICD LSan suppression)
+        env:
+          BLOOD_NO_VERDICT_CACHE: '1'
+          BLOOD_TEST_TIMEOUT_MS: '120000'
+        run: |
+          set -euo pipefail
+          LSAN_OPTIONS="suppressions=$PWD/tools/sanitizers/lsan.supp" \
+            tools/blood test --asan --slowest 10 apps/media_open
       - name: Summarize sanitizer run
         if: always()
         run: |
@@ -92,8 +112,8 @@ jobs:
             echo "### Nightly C & Blood sanitizers"
             echo ""
             echo "- C suites: \`tools/check-c-sanitizers\` (ASan+LSan+UBSan + TSan)"
-            echo "- Blood \`--guard\`: \`apps/media_import\`, \`apps/frames\`, \`apps/mix\`, \`apps/encode\`, \`apps/render\`, \`apps/player\`"
-            echo "- Blood \`--asan\`: \`apps/media_import\`, \`apps/frames\`, \`apps/mix\`, \`apps/encode\`"
+            echo "- Blood \`--guard\`: \`apps/media_open\`, \`apps/media_import\`, \`apps/frames\`, \`apps/mix\`, \`apps/encode\`, \`apps/render\`, \`apps/player\`"
+            echo "- Blood \`--asan\`: \`apps/media_import\`, \`apps/frames\`, \`apps/mix\`, \`apps/encode\` (unsuppressed) + \`apps/media_open\` (\`lsan.supp\`)"
           } >> "$GITHUB_STEP_SUMMARY"
 
   rt-scrub:
@@ -152,29 +172,38 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p out "$RUNNER_TEMP/rss"
+          tsv="out/nightly-rss.tsv"
+          printf 'workload\twall_s\trss_mib\trss_kb\texit_code\n' > "$tsv"
 
           {
             echo "### Nightly Peak RSS & Wall Time"
             echo ""
-            echo "| Workload | Wall (s) | Peak RSS (MiB) | Peak RSS (KiB) |"
-            echo "|---|---:|---:|---:|"
+            echo "| Workload | Wall (s) | Peak RSS (MiB) | Peak RSS (KiB) | Exit |"
+            echo "|---|---:|---:|---:|---:|"
           } >> "$GITHUB_STEP_SUMMARY"
 
           measure() {
             local label="$1"
             shift
             local meta="$RUNNER_TEMP/rss/meta.txt"
+            local rc=0
             rm -f "$meta"
             echo "::group::Measure $label"
-            /usr/bin/time -f 'RSS_KB=%M\tWALL_S=%e' -o "$meta" "$@"
-            local line rss_kb wall_s rss_mib
-            line="$(cat "$meta")"
-            echo "$label: $line"
-            rss_kb="$(printf '%s\n' "$line" | sed -n 's/.*RSS_KB=\([0-9]*\).*/\1/p')"
-            wall_s="$(printf '%s\n' "$line" | sed -n 's/.*WALL_S=\([0-9.]*\).*/\1/p')"
-            rss_mib="$(awk -v kb="${rss_kb:-0}" 'BEGIN { printf "%.1f", kb / 1024.0 }')"
-            printf '| `%s` | %s | %s | %s |\n' "$label" "${wall_s:-?}" "$rss_mib" "${rss_kb:-?}" >> "$GITHUB_STEP_SUMMARY"
+            /usr/bin/time -f 'RSS_KB=%M\tWALL_S=%e' -o "$meta" "$@" || rc=$?
+            local line="" rss_kb="0" wall_s="0" rss_mib="0.0"
+            if [ -f "$meta" ]; then
+              line="$(cat "$meta")"
+              echo "$label: $line (exit=$rc)"
+              rss_kb="$(printf '%s\n' "$line" | sed -n 's/.*RSS_KB=\([0-9]*\).*/\1/p')"
+              wall_s="$(printf '%s\n' "$line" | sed -n 's/.*WALL_S=\([0-9.]*\).*/\1/p')"
+              rss_kb="${rss_kb:-0}"
+              wall_s="${wall_s:-0}"
+              rss_mib="$(awk -v kb="$rss_kb" 'BEGIN { printf "%.1f", kb / 1024.0 }')"
+            fi
+            printf '%s\t%s\t%s\t%s\t%s\n' "$label" "$wall_s" "$rss_mib" "$rss_kb" "$rc" >> "$tsv"
+            printf '| `%s` | %s | %s | %s | %s |\n' "$label" "$wall_s" "$rss_mib" "$rss_kb" "$rc" >> "$GITHUB_STEP_SUMMARY"
             echo "::endgroup::"
+            return "$rc"
           }
 
           measure "build zondad" tools/blood build zondad.main -o out/zondad
@@ -184,10 +213,12 @@ jobs:
           measure "test apps/zondad/verify_tests.blood" tools/blood test apps/zondad/verify_tests.blood
       - name: Run daemon soak harness
         env:
-          SOAK_MINUTES: ${{ inputs.soak_minutes || '3' }}
+          SOAK_MINUTES: ${{ inputs.soak_minutes || '5' }}
+          ZONDA_SOAK_SCRATCH: ${{ github.workspace }}/out/soak-logs
         run: |
           set -euo pipefail
-          minutes="${SOAK_MINUTES:-3}"
+          mkdir -p "$ZONDA_SOAK_SCRATCH"
+          minutes="${SOAK_MINUTES:-5}"
           if ! [[ "$minutes" =~ ^[0-9]{1,2}$ ]]; then
             echo "::error::soak_minutes must be an integer between 1 and 30 (got: $minutes)" >&2
             exit 2
@@ -206,6 +237,16 @@ jobs:
             echo "- \`harness/soak/run check out/zondad\`: passed"
             echo "- \`harness/soak/run soak out/zondad --minutes ${minutes} --cli out/zonda_cli\`: passed"
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload RSS metrics and soak diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-soak-rss-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            out/nightly-rss.tsv
+            out/soak-logs
+          if-no-files-found: ignore
+          retention-days: 14
 
   desk-smoke:
     name: Headless Sway desk smoke
@@ -232,22 +273,18 @@ jobs:
           set -euo pipefail
           tools/blood build zondad.main -o out/zondad
           tools/blood build zonda_ui.main -o out/zonda_ui
-      - name: Run copy_docs.desk under headless Sway
+      - name: Run asserting nightly_smoke.desk under headless Sway
         env:
           CC: clang
-          WLR_BACKENDS: headless
-          WLR_LIBINPUT_NO_DEVICES: '1'
-          WLR_RENDERER_ALLOW_SOFTWARE: '1'
         run: |
           set -euo pipefail
           rm -rf "$RUNNER_TEMP/desk-project"
           cp -R apps/zonda_ui/flows/copy_docs_project "$RUNNER_TEMP/desk-project"
           tools/desk run --no-portal \
-            apps/zonda_ui/flows/copy_docs.desk \
+            apps/zonda_ui/flows/nightly_smoke.desk \
             --app "$PWD/out/zonda_ui" \
             --project "$RUNNER_TEMP/desk-project" \
             --var "ZONDAD=$PWD/out/zondad" \
-            --var "LOCALE=en" \
             --out out/desk-smoke \
             --json
       - name: Upload desk-smoke screenshots and summary
@@ -265,7 +302,7 @@ jobs:
           {
             echo "### Nightly Headless Sway Desk Smoke"
             echo ""
-            echo "- Flow: \`apps/zonda_ui/flows/copy_docs.desk\` (\`--no-portal\`, Mesa software Vulkan + headless Sway)"
+            echo "- Flow: \`apps/zonda_ui/flows/nightly_smoke.desk\` (\`--no-portal\`, 4 \`expect diff\` + \`expect file\` assertions)"
             if [ -f out/desk-smoke/summary.json ]; then
               echo "- Summary: \`out/desk-smoke/summary.json\` uploaded as artifact"
             fi
