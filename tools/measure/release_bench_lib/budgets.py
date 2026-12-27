@@ -79,7 +79,10 @@ def _is_valid_number(value: Any) -> bool:
         return False
     if not isinstance(value, (int, float)):
         return False
-    return math.isfinite(float(value))
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
 
 
 def _check_op(value: float, op: str, limit: float | None) -> bool:
@@ -379,15 +382,26 @@ def evaluate_report(
 
 
 def _fmt_spread(summary: Any, unit: str) -> str:
-    if not isinstance(summary, dict) or "median" not in summary:
+    if not isinstance(summary, dict):
         return "n/a"
-    med = summary["median"]
-    lo = summary["min"]
-    hi = summary["max"]
-    sp = summary.get("spread_pct", 0.0)
+    med = summary.get("median")
+    lo = summary.get("min")
+    hi = summary.get("max")
     if unit == "count":
+        if not _is_valid_number(hi):
+            return "n/a"
         return f"{int(hi)} (runs: {summary.get('values', [])})"
-    return f"{med} {unit} [{lo}–{hi}, spread {sp:.1f}%]"
+    if not (_is_valid_number(med) and _is_valid_number(lo) and _is_valid_number(hi)):
+        return "n/a"
+    sp = summary.get("spread_pct", 0.0)
+    sp_str = f"{float(sp):.1f}%" if _is_valid_number(sp) else "n/a"
+    return f"{med} {unit} [{lo}–{hi}, spread {sp_str}]"
+
+
+def _fmt_float(value: Any, fmt: str = ".2f") -> str:
+    if not _is_valid_number(value):
+        return "n/a"
+    return format(float(value), fmt)
 
 
 def render_markdown(report: dict[str, Any], evaluation: dict[str, Any]) -> str:
@@ -396,7 +410,8 @@ def render_markdown(report: dict[str, Any], evaluation: dict[str, Any]) -> str:
     raw_gpu = hw.get("primary_gpu")
     gpu = raw_gpu if isinstance(raw_gpu, dict) else {}
     verdict = "PASS" if evaluation["passed"] else "FAIL"
-    reg_limit = float(evaluation.get("regression_limit_pct", REGRESSION_LIMIT_PCT))
+    raw_reg_limit = evaluation.get("regression_limit_pct", REGRESSION_LIMIT_PCT)
+    reg_limit = float(raw_reg_limit) if _is_valid_number(raw_reg_limit) else REGRESSION_LIMIT_PCT
 
     lines = [
         f"# Zonda Release Performance Benchmark Report — **{verdict}**",
@@ -404,7 +419,7 @@ def render_markdown(report: dict[str, Any], evaluation: dict[str, Any]) -> str:
         f"- **Timestamp (UTC):** `{report.get('timestamp_utc', '')}`",
         f"- **Git commit:** `{report.get('git_sha', 'unknown')}` (dirty: `{report.get('git_dirty', False)}`)",
         f"- **Repeats per benchmark:** `{report.get('repeat', 0)}`",
-        f"- **Host load (1m avg at start / end):** `{report.get('host_load_start', 0.0):.2f}` / `{report.get('host_load_end', 0.0):.2f}`",
+        f"- **Host load (1m avg at start / end):** `{_fmt_float(report.get('host_load_start', 0.0))}` / `{_fmt_float(report.get('host_load_end', 0.0))}`",
         f"- **Baseline status:** `{evaluation.get('baseline_status')}`"
         + (f" (`{evaluation.get('baseline_path')}`)" if evaluation.get("baseline_path") else ""),
         "",

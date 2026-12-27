@@ -103,7 +103,7 @@ WGPU_ARCHIVES = {
     },
 }
 
-HARFBUZZ_BUILD = "13.0.0-3"
+HARFBUZZ_BUILD = "13.0.0-4"
 HARFBUZZ_VERSION = HARFBUZZ_BUILD.split("-", 1)[0]
 HARFBUZZ_TAR_URL = (
     f"https://github.com/harfbuzz/harfbuzz/releases/download/"
@@ -878,6 +878,7 @@ def ensure_harfbuzz(
                 cc_cmd = [
                     str(clang_path),
                     *flags,
+                    f"-ffile-prefix-map={hb_dir}=harfbuzz-{HARFBUZZ_VERSION}",
                     "-include",
                     str(names_h),
                     f"-I{hb_dir / 'src'}",
@@ -970,7 +971,7 @@ def _apply_patch(target_dir: Path, patch_file: Path) -> None:
         if not is_under(target, root_resolved) or not target.is_file():
             die(f"patch target missing or outside root: {new_rel}")
 
-        hunks: list[tuple[int, int, int, int, list[bytes], list[bytes], bool | None]] = []
+        hunks: list[tuple[int, int, int, int, list[bytes], list[bytes], bool]] = []
         while i < n and raw_lines[i].startswith(b"@@ "):
             m = HUNK_HEADER_RE.match(raw_lines[i])
             if not m:
@@ -984,7 +985,7 @@ def _apply_patch(target_dir: Path, patch_file: Path) -> None:
             old_lines: list[bytes] = []
             new_lines: list[bytes] = []
             last_tag: bytes | None = None
-            new_trailing_nl: bool | None = None
+            new_no_nl = False
 
             while len(old_lines) < old_count or len(new_lines) < new_count:
                 if i >= n:
@@ -995,26 +996,29 @@ def _apply_patch(target_dir: Path, patch_file: Path) -> None:
                     old_lines.append(content)
                     new_lines.append(content)
                     last_tag = b" "
+                    new_no_nl = False
                 elif hl == b"":
                     old_lines.append(b"")
                     new_lines.append(b"")
                     last_tag = b" "
+                    new_no_nl = False
                 elif hl.startswith(b"-"):
                     old_lines.append(hl[1:])
                     last_tag = b"-"
                 elif hl.startswith(b"+"):
                     new_lines.append(hl[1:])
                     last_tag = b"+"
+                    new_no_nl = False
                 elif hl.startswith(b"\\"):
                     if last_tag in (b"+", b" "):
-                        new_trailing_nl = False
+                        new_no_nl = True
                 else:
                     die(f"unexpected hunk line at line {i + 1} for {new_rel}: {hl!r}")
                 i += 1
 
             while i < n and raw_lines[i].startswith(b"\\"):
                 if last_tag in (b"+", b" "):
-                    new_trailing_nl = False
+                    new_no_nl = True
                 i += 1
 
             if len(old_lines) != old_count or len(new_lines) != new_count:
@@ -1022,7 +1026,7 @@ def _apply_patch(target_dir: Path, patch_file: Path) -> None:
                     f"hunk line count mismatch for {new_rel} in {patch_file.name}: "
                     f"expected -{old_count}/+{new_count}, got -{len(old_lines)}/+{len(new_lines)}"
                 )
-            hunks.append((old_start, old_count, new_start, new_count, old_lines, new_lines, new_trailing_nl))
+            hunks.append((old_start, old_count, new_start, new_count, old_lines, new_lines, new_no_nl))
 
         if not hunks:
             die(f"patch entry for {new_rel} has no hunks in {patch_file.name}")
@@ -1033,17 +1037,24 @@ def _apply_patch(target_dir: Path, patch_file: Path) -> None:
         file_lines = [l.rstrip(b"\r\n") for l in orig_bytes.splitlines(keepends=True)]
 
         delta = 0
-        for h_idx, (old_start, old_count, _new_start, _new_count, old_lines, new_lines, new_trailing_nl) in enumerate(hunks, 1):
-            start_idx = (old_start - 1) + delta if old_start > 0 else 0
+        for h_idx, (old_start, old_count, _new_start, _new_count, old_lines, new_lines, new_no_nl) in enumerate(hunks, 1):
+            if old_count == 0:
+                start_idx = old_start + delta
+            else:
+                start_idx = (old_start - 1) + delta if old_start > 0 else 0
             if start_idx < 0 or start_idx + old_count > len(file_lines):
                 die(f"hunk #{h_idx} out of bounds for {new_rel} (line {old_start}, len {len(file_lines)})")
             actual_slice = file_lines[start_idx : start_idx + old_count]
             if actual_slice != old_lines:
                 die(f"hunk #{h_idx} context mismatch (fuzz=0) for {new_rel} at line {old_start}")
+            prev_len = len(file_lines)
             file_lines[start_idx : start_idx + old_count] = new_lines
             delta += len(new_lines) - old_count
-            if new_trailing_nl is not None and start_idx + len(new_lines) == len(file_lines):
-                had_trailing_nl = new_trailing_nl
+            if start_idx + len(new_lines) == len(file_lines):
+                if new_lines:
+                    had_trailing_nl = not new_no_nl
+                elif file_lines and old_count > 0 and start_idx + old_count == prev_len:
+                    had_trailing_nl = True
 
         out_bytes = eol.join(file_lines) + (eol if (had_trailing_nl and file_lines) else b"")
         target.write_bytes(out_bytes)

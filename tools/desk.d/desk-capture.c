@@ -23,6 +23,26 @@
 static volatile sig_atomic_t running = 1;
 static void on_sig(int s) { (void)s; running = 0; }
 
+static void install_signal_handlers(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_sig;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; // no SA_RESTART so blocking stdout write() exits cleanly on SIGTERM/SIGINT
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+    signal(SIGPIPE, SIG_IGN);
+}
+
+static void write_all_running(int fd, const uint8_t *buf, size_t need) {
+    size_t off = 0;
+    while (running && off < need) {
+        ssize_t w = write(fd, buf + off, need - off);
+        if (w <= 0) { running = 0; break; }
+        off += (size_t)w;
+    }
+}
+
 struct ShmBuf {
     struct wl_buffer *wl_buf;
     void *data;
@@ -51,6 +71,7 @@ struct Cap {
     int overlay_cursor;
 };
 
+#ifndef DESK_CAPTURE_NO_MAIN
 static uint64_t mono_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -188,6 +209,7 @@ static int grab_frame(struct Cap *c, int with_damage, struct FrameState *out) {
     zwlr_screencopy_frame_v1_destroy(f);
     return (out->done && !out->failed) ? 0 : -1;
 }
+#endif
 
 static void convert_to_rgb24(const struct FrameState *fs, uint8_t *dst) {
     const uint8_t *src = fs->buf->data;
@@ -221,6 +243,7 @@ static void convert_to_rgb24(const struct FrameState *fs, uint8_t *dst) {
     }
 }
 
+#ifndef DESK_CAPTURE_NO_MAIN
 static int write_png(const char *path, const uint8_t *rgb, uint32_t w, uint32_t h) {
     FILE *fp = fopen(path, "wb");
     if (!fp) return -1;
@@ -244,6 +267,7 @@ static int write_png(const char *path, const uint8_t *rgb, uint32_t w, uint32_t 
     fclose(fp);
     return 0;
 }
+#endif
 
 static void frame_stats(const uint8_t *rgb, const uint8_t *prev, uint32_t w, uint32_t h,
                         double *out_luma, double *out_changed) {
@@ -270,6 +294,74 @@ static void frame_stats(const uint8_t *rgb, const uint8_t *prev, uint32_t w, uin
     *out_changed = (prev && samples) ? ((double)changed / (double)samples) : 0.0;
 }
 
+struct WatchRawState {
+    uint8_t *rgb;
+    uint8_t *prev;
+    size_t cap;
+    uint32_t prev_w;
+    uint32_t prev_h;
+    int have_prev;
+};
+
+static void watch_raw_state_free(struct WatchRawState *st) {
+    free(st->rgb);
+    free(st->prev);
+    memset(st, 0, sizeof *st);
+}
+
+static int frame_buf_valid(const struct FrameState *fs) {
+    if (!fs || !fs->buf || !fs->buf->data) return 0;
+    size_t w = fs->w;
+    size_t h = fs->h;
+    size_t stride = fs->stride;
+    if (w == 0 || h == 0) return 0;
+    if (w > SIZE_MAX / 4) return 0;
+    size_t min_stride = w * 4;
+    if (stride < min_stride) return 0;
+    if (h > SIZE_MAX / stride) return 0;
+    if (h * stride > fs->buf->size) return 0;
+    return 1;
+}
+
+static int watch_raw_frame_step(struct WatchRawState *st, const struct FrameState *fs,
+                                uint64_t *prev_ns, double *out_luma, double *out_changed) {
+    if (!frame_buf_valid(fs)) {
+        fprintf(stderr, "desk-capture: invalid frame buffer or dimensions (%ux%u, stride=%u)\n",
+                fs ? fs->w : 0, fs ? fs->h : 0, fs ? fs->stride : 0);
+        return -1;
+    }
+    if ((size_t)fs->w > SIZE_MAX / 3 / (size_t)fs->h) {
+        fprintf(stderr, "desk-capture: invalid frame dimensions %ux%u\n", fs->w, fs->h);
+        return -1;
+    }
+    size_t need = (size_t)fs->w * (size_t)fs->h * 3;
+    if (need != st->cap) {
+        free(st->rgb);
+        free(st->prev);
+        st->rgb = malloc(need);
+        st->prev = malloc(need);
+        if (!st->rgb || !st->prev) {
+            fprintf(stderr, "desk-capture: out of memory allocating %zu bytes\n", need);
+            watch_raw_state_free(st);
+            return -1;
+        }
+        st->cap = need;
+        st->have_prev = 0;
+        *prev_ns = 0;
+    } else if (fs->w != st->prev_w || fs->h != st->prev_h) {
+        st->have_prev = 0;
+        *prev_ns = 0;
+    }
+    convert_to_rgb24(fs, st->rgb);
+    frame_stats(st->rgb, st->have_prev ? st->prev : NULL, fs->w, fs->h, out_luma, out_changed);
+    memcpy(st->prev, st->rgb, need);
+    st->prev_w = fs->w;
+    st->prev_h = fs->h;
+    st->have_prev = 1;
+    return 0;
+}
+
+#ifndef DESK_CAPTURE_NO_MAIN
 static void shm_luma_fast(const struct FrameState *fs, double *out_luma) {
     const uint8_t *src = fs->buf->data;
     int is_bgr = (fs->fmt == WL_SHM_FORMAT_XRGB8888 || fs->fmt == WL_SHM_FORMAT_ARGB8888);
@@ -301,9 +393,7 @@ int main(int argc, char **argv) {
                         "       desk-capture watch [--frames-out PATH] [--raw-stdout] [--damage] [--fps N] [--duration SEC] [--region X,Y,W,H] [--cursor]\n");
         return 2;
     }
-    signal(SIGTERM, on_sig);
-    signal(SIGINT, on_sig);
-    signal(SIGPIPE, SIG_IGN);
+    install_signal_handlers();
 
     const char *mode = argv[1];
     const char *shot_out = NULL;
@@ -356,7 +446,14 @@ int main(int argc, char **argv) {
             fprintf(stderr, "desk-capture: frame grab failed\n");
             return 1;
         }
-        size_t nbytes = (size_t)fs.w * fs.h * 3;
+        if (!frame_buf_valid(&fs) || (size_t)fs.w > SIZE_MAX / 3 / (size_t)fs.h) {
+            fprintf(stderr, "desk-capture: invalid frame buffer or dimensions (%ux%u, stride=%u)\n",
+                    fs.w, fs.h, fs.stride);
+            shm_free(&cap.cache);
+            wl_display_disconnect(cap.dpy);
+            return 1;
+        }
+        size_t nbytes = (size_t)fs.w * (size_t)fs.h * 3;
         uint8_t *rgb = malloc(nbytes);
         if (!rgb) return 1;
         convert_to_rgb24(&fs, rgb);
@@ -371,8 +468,9 @@ int main(int argc, char **argv) {
     if (strcmp(mode, "watch") == 0) {
         FILE *flog = frames_out ? fopen(frames_out, "w") : NULL;
         if (frames_out && !flog) { perror("desk-capture: fopen frames-out"); return 1; }
-        uint8_t *rgb = NULL, *prev = NULL;
-        size_t rgb_cap = 0;
+        struct WatchRawState raw_st;
+        memset(&raw_st, 0, sizeof raw_st);
+        int watch_rc = 0;
         uint64_t prev_ns = 0;
         uint64_t idx = 0;
         uint64_t t0 = mono_ns();
@@ -385,17 +483,10 @@ int main(int argc, char **argv) {
             if (grab_frame(&cap, use_damage && idx > 0, &fs) != 0) break;
             double luma = 0.0, changed = 0.0;
             if (raw_stdout) {
-                size_t need = (size_t)fs.w * fs.h * 3;
-                if (need != rgb_cap) {
-                    free(rgb); free(prev);
-                    rgb = malloc(need);
-                    prev = malloc(need);
-                    rgb_cap = need;
-                    prev_ns = 0;
+                if (watch_raw_frame_step(&raw_st, &fs, &prev_ns, &luma, &changed) != 0) {
+                    watch_rc = 1;
+                    break;
                 }
-                convert_to_rgb24(&fs, rgb);
-                frame_stats(rgb, idx > 0 ? prev : NULL, fs.w, fs.h, &luma, &changed);
-                memcpy(prev, rgb, need);
             } else {
                 shm_luma_fast(&fs, &luma);
             }
@@ -408,13 +499,8 @@ int main(int argc, char **argv) {
                 fflush(flog);
             }
             if (raw_stdout) {
-                size_t need = (size_t)fs.w * fs.h * 3;
-                size_t off = 0;
-                while (off < need) {
-                    ssize_t w = write(STDOUT_FILENO, rgb + off, need - off);
-                    if (w <= 0) { running = 0; break; }
-                    off += (size_t)w;
-                }
+                size_t need = (size_t)fs.w * (size_t)fs.h * 3;
+                write_all_running(STDOUT_FILENO, raw_st.rgb, need);
             }
             idx++;
             if (period_ns > 0 && running) {
@@ -425,13 +511,13 @@ int main(int argc, char **argv) {
             }
         }
         if (flog) fclose(flog);
-        free(rgb);
-        free(prev);
+        watch_raw_state_free(&raw_st);
         shm_free(&cap.cache);
         wl_display_disconnect(cap.dpy);
-        return 0;
+        return watch_rc;
     }
 
     fprintf(stderr, "desk-capture: unknown mode '%s'\n", mode);
     return 2;
 }
+#endif

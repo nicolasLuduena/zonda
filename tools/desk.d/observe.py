@@ -8,9 +8,10 @@ import pathlib
 import signal
 import struct
 import subprocess
+import tempfile
 import time
 import wave
-from typing import Any
+from typing import Any, IO
 
 import build
 import runtime
@@ -237,8 +238,11 @@ class ScreenRecorder:
         self.cursor = cursor
         self._cap: subprocess.Popen[Any] | None = None
         self._ff: subprocess.Popen[Any] | None = None
+        self._cap_stderr: IO[bytes] | None = None
+        self._ff_stderr: IO[bytes] | None = None
         self._audio: AudioRecorder | None = None
         self._raw_mp4: pathlib.Path | None = None
+        self._ff_stop_timeout: float = 10.0
 
     def _capture_dimensions(self) -> tuple[int, int, str | None]:
         scale = float(self.meta.get("scale", 1))
@@ -305,32 +309,125 @@ class ScreenRecorder:
             "yuv420p",
             str(self._raw_mp4),
         ]
-        self._cap = subprocess.Popen(
-            cap_cmd,
-            env=self.meta["env"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-        )
-        self._ff = subprocess.Popen(
-            ff_cmd,
-            stdin=self._cap.stdout,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-        )
+        self._cap_stderr = tempfile.TemporaryFile()
+        self._ff_stderr = tempfile.TemporaryFile()
+        try:
+            self._cap = subprocess.Popen(
+                cap_cmd,
+                env=self.meta["env"],
+                stdout=subprocess.PIPE,
+                stderr=self._cap_stderr,
+            )
+            self._ff = subprocess.Popen(
+                ff_cmd,
+                stdin=self._cap.stdout,
+                stdout=subprocess.DEVNULL,
+                stderr=self._ff_stderr,
+            )
+        except BaseException:
+            if self._cap is not None:
+                if self._cap.stdout is not None:
+                    self._cap.stdout.close()
+                if self._cap.poll() is None:
+                    self._cap.terminate()
+                    try:
+                        self._cap.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        self._cap.kill()
+                        self._cap.wait(timeout=1.0)
+                self._cap = None
+            self._cap_stderr.close()
+            self._cap_stderr = None
+            self._ff_stderr.close()
+            self._ff_stderr = None
+            if self._audio is not None:
+                self._audio.stop()
+                self._audio = None
+            raise
         assert self._cap.stdout is not None
         self._cap.stdout.close()
 
+    @staticmethod
+    def _read_and_close_stderr(fh: IO[bytes] | None) -> str:
+        if fh is None:
+            return ""
+        try:
+            fh.seek(0)
+            data = fh.read()
+            return data.decode("utf-8", errors="replace").strip()[-500:]
+        finally:
+            fh.close()
+
     def stop(self) -> dict[str, Any]:
-        if self._cap is not None and self._cap.poll() is None:
-            self._cap.send_signal(signal.SIGTERM)
-            try:
-                self._cap.wait(timeout=3.0)
-            except subprocess.TimeoutExpired:
-                self._cap.kill()
-                self._cap.wait(timeout=2.0)
-        if self._ff is not None:
-            self._ff.wait(timeout=10.0)
-        audio_info = self._audio.stop() if self._audio else None
+        cap = self._cap
+        ff = self._ff
+        cap_stderr_fh = self._cap_stderr
+        ff_stderr_fh = self._ff_stderr
+        audio = self._audio
+        self._cap = None
+        self._ff = None
+        self._cap_stderr = None
+        self._ff_stderr = None
+        self._audio = None
+
+        cap_error: str | None = None
+        ff_error: str | None = None
+        try:
+            if cap is not None:
+                sent_sigterm = False
+                cap_killed = False
+                if cap.poll() is None:
+                    sent_sigterm = True
+                    cap.send_signal(signal.SIGTERM)
+                    try:
+                        cap.wait(timeout=3.0)
+                    except subprocess.TimeoutExpired:
+                        cap_killed = True
+                        cap.kill()
+                        cap.wait(timeout=2.0)
+                cap_rc = cap.returncode
+                cap_err_text = self._read_and_close_stderr(cap_stderr_fh)
+                cap_stderr_fh = None
+                if cap_killed:
+                    cap_error = f"desk-capture timed out on SIGTERM and was killed{': ' + cap_err_text if cap_err_text else ''}"
+                elif sent_sigterm:
+                    # Clean handler exits 0; shell/wrapper or pre-handler SIGTERM exits -SIGTERM or 128+SIGTERM.
+                    if cap_rc not in (0, -signal.SIGTERM, 128 + signal.SIGTERM):
+                        cap_error = f"desk-capture failed (rc={cap_rc}){': ' + cap_err_text if cap_err_text else ''}"
+                elif cap_rc != 0:
+                    cap_error = f"desk-capture exited early (rc={cap_rc}){': ' + cap_err_text if cap_err_text else ''}"
+
+            if ff is not None:
+                timed_out = False
+                timeout_s = self._ff_stop_timeout
+                try:
+                    ff.wait(timeout=timeout_s)
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+                    ff.kill()
+                    try:
+                        ff.wait(timeout=5.0)
+                    except subprocess.TimeoutExpired:
+                        pass
+                err_text = self._read_and_close_stderr(ff_stderr_fh)
+                ff_stderr_fh = None
+                if timed_out:
+                    ff_error = f"ffmpeg recording timed out after {timeout_s:g}s{': ' + err_text if err_text else ''}"
+                elif ff.returncode != 0:
+                    ff_error = f"ffmpeg recording failed (rc={ff.returncode}){': ' + err_text if err_text else ''}"
+        finally:
+            if cap_stderr_fh is not None:
+                cap_stderr_fh.close()
+            if ff_stderr_fh is not None:
+                ff_stderr_fh.close()
+            audio_info = audio.stop() if audio else None
+
+        if ff_error is not None and cap_error is not None:
+            raise RuntimeError(f"{cap_error}; {ff_error}")
+        if cap_error is not None:
+            raise RuntimeError(cap_error)
+        if ff_error is not None:
+            raise RuntimeError(ff_error)
 
         if self.out_wav and self._raw_mp4 and self._raw_mp4.is_file():
             if self.out_wav.is_file() and self.out_wav.stat().st_size > 44:
