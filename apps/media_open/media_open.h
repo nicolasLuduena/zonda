@@ -9,7 +9,9 @@
 #include <libavutil/error.h>
 #include <libavutil/mem.h>
 #include <errno.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 // The formats that Zonda opens, by FFmpeg's names: all that hold video, sound or a picture and keep it
@@ -61,32 +63,78 @@ static inline const AVInputFormat *media_open_picture(const char *path) {
 }
 
 // Opens the file at `path` as `format`, or as what FFmpeg makes of it when that is NULL.
-static inline int media_open_as(AVFormatContext **out, const char *path, const AVInputFormat *format) {
+// When `interrupt_cb` is non-NULL, attaches it to `*out` before opening so slow opens/reads can abort.
+static inline int media_open_as(
+    AVFormatContext **out, const char *path, const AVInputFormat *format, const AVIOInterruptCB *interrupt_cb
+) {
     AVDictionary *options = NULL;
     int r = av_dict_set(&options, "format_whitelist", MEDIA_OPEN_FORMATS, 0);
     if (r >= 0) r = av_dict_set(&options, "protocol_whitelist", "file", 0);
+    if (r >= 0 && interrupt_cb) {
+        *out = avformat_alloc_context();
+        if (!*out) r = AVERROR(ENOMEM);
+        else (*out)->interrupt_callback = *interrupt_cb;
+    }
     if (r >= 0) r = avformat_open_input(out, path, format, &options);
     av_dict_free(&options);
     return r;
 }
 
-// Opens the file at `path` and reads what streams it has. A file of another format is refused before
-// anything that it names is opened, and a named pipe before it can block. Negative: `*out` is NULL, and
-// `err` says why, unless `err_cap` is 0.
-static inline int media_open(AVFormatContext **out, const char *path, char *err, size_t err_cap) {
+// Opens the file at `path` and reads what streams it has, enforcing an optional per-stream
+// `max_pixels` decoder limit (0 = FFmpeg default) and optional `AVIOInterruptCB` during open/probe.
+// A file of another format is refused before anything that it names is opened, and a named pipe before
+// it can block. Negative: `*out` is NULL, and `err` says why, unless `err_cap` is 0.
+static inline int media_open_bounded(
+    AVFormatContext **out, const char *path, uint64_t max_pixels,
+    const AVIOInterruptCB *interrupt_cb, char *err, size_t err_cap
+) {
     *out = NULL;
     zonda_file_id st;
     bool there = zonda_stat_utf8(path, &st) == 0;
     int lost = there && zonda_access_readable_utf8(path) == 0 ? 0 : errno;
     bool other = there && !st.is_reg;
-    int r = other ? AVERROR(EINVAL) : media_open_as(out, path, NULL);
+    int r = other ? AVERROR(EINVAL) : media_open_as(out, path, NULL, interrupt_cb);
     // EINVAL is what FFmpeg returns for a format that is not on the list.
     const AVInputFormat *picture = r == AVERROR(EINVAL) && !other ? media_open_picture(path) : NULL;
-    if (picture) r = media_open_as(out, path, picture);
+    if (picture) r = media_open_as(out, path, picture, interrupt_cb);
     // nope{1}.png is image2's to FFmpeg, whether it can be read or not.
     if (r == AVERROR(EINVAL) && !other && (lost == ENOENT || lost == ENOTDIR || lost == EACCES)) r = AVERROR(lost);
     if (r >= 0 && av_match_name((*out)->iformat->name, "srt,ass")) r = AVERROR(EINVAL);
-    if (r >= 0) r = avformat_find_stream_info(*out, NULL);
+    if (r >= 0) {
+        // Dynamic-stream demuxers (e.g. flv) start with nb_streams == 0 until the first container
+        // tags are read. Demux a few packets without decoding so streams exist before passing
+        // per-stream `max_pixels` to avformat_find_stream_info, then rewind to the start.
+        if (max_pixels > 0 && (*out)->nb_streams == 0) {
+            AVPacket *probe_pkt = av_packet_alloc();
+            for (int i = 0; i < 16 && probe_pkt; i++) {
+                if (av_read_frame(*out, probe_pkt) < 0) break;
+                av_packet_unref(probe_pkt);
+                if ((*out)->nb_streams >= 2) break;
+            }
+            av_packet_free(&probe_pkt);
+            if ((*out)->nb_streams > 0) {
+                (void)avformat_seek_file(*out, -1, INT64_MIN, 0, 0, 0);
+            }
+        }
+        unsigned nb = (*out)->nb_streams;
+        if (max_pixels > 0 && nb > 0) {
+            AVDictionary **stream_opts = calloc(nb, sizeof(*stream_opts));
+            char px_str[32];
+            snprintf(px_str, sizeof(px_str), "%llu", (unsigned long long)max_pixels);
+            if (!stream_opts) {
+                r = AVERROR(ENOMEM);
+            } else {
+                for (unsigned i = 0; i < nb && r >= 0; i++) {
+                    if (av_dict_set(&stream_opts[i], "max_pixels", px_str, 0) < 0) r = AVERROR(ENOMEM);
+                }
+                if (r >= 0) r = avformat_find_stream_info(*out, stream_opts);
+                for (unsigned i = 0; i < nb; i++) av_dict_free(&stream_opts[i]);
+                free(stream_opts);
+            }
+        } else {
+            r = avformat_find_stream_info(*out, NULL);
+        }
+    }
     if (r >= 0) return r;
     avformat_close_input(out);
     if (r == AVERROR(EINVAL) || r == AVERROR_INVALIDDATA) {
@@ -226,4 +274,8 @@ static inline int media_open_mem(
         av_strerror(r, err, err_cap);
     }
     return r;
+}
+
+static inline int media_open(AVFormatContext **out, const char *path, char *err, size_t err_cap) {
+    return media_open_bounded(out, path, 0, NULL, err, err_cap);
 }
