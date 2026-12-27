@@ -114,17 +114,19 @@ case "${DISTRO}" in
     apt-get update -qq
     apt-get install -y -qq --no-install-recommends \
       ca-certificates tar zstd binutils file \
-      libwayland-client0 libxcb1 libxcb-randr0 libxkbcommon0 \
+      libwayland-client0 libxcb1 libxcb-randr0 libxcb-shm0 libxcb-render0 libxkbcommon0 \
+      libx11-6 libxext6 libxrender1 libdrm2 \
       libfreetype6 libharfbuzz0b libfontconfig1 \
       libsystemd0 libdbus-1-3 libvulkan1
     # Handle Ubuntu t64 package naming cleanly.
-    apt-get install -y -qq --no-install-recommends libcurl4t64 libpipewire-0.3-0t64 \
-      || apt-get install -y -qq --no-install-recommends libcurl4 libpipewire-0.3-0
+    apt-get install -y -qq --no-install-recommends libcurl4t64 libpipewire-0.3-0t64 libglib2.0-0t64 \
+      || apt-get install -y -qq --no-install-recommends libcurl4 libpipewire-0.3-0 libglib2.0-0
     ;;
   fedora)
     dnf install -y -q --setopt=install_weak_deps=False \
-      ca-certificates tar zstd binutils file shadow-utils \
+      ca-certificates tar zstd binutils file shadow-utils util-linux \
       libwayland-client libxcb libxkbcommon \
+      libX11 libXext libXrender libdrm glib2 \
       freetype harfbuzz fontconfig \
       systemd-libs dbus-libs libcurl-minimal pipewire-libs vulkan-loader
     ;;
@@ -132,6 +134,7 @@ case "${DISTRO}" in
     pacman -Syu --noconfirm --needed \
       ca-certificates tar zstd binutils file \
       wayland libxcb libxkbcommon \
+      libx11 libxext libxrender libdrm glib2 \
       freetype2 harfbuzz fontconfig \
       systemd-libs dbus curl libpipewire vulkan-icd-loader >/dev/null
     ;;
