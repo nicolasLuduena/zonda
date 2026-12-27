@@ -121,13 +121,28 @@ class LicenseAuditTests(unittest.TestCase):
 
     def test_ci_setup_action_ffmpeg_flags_have_zero_unmapped_fallbacks(self):
         out = self.tmp / "ci-audit"
-        res = self.run_audit("--ffmpeg-bin", "", "--out-dir", str(out), "--json")
+        res = self.run_audit("--ffmpeg-bin", "", "--out-dir", str(out), "--strict-publish", "--json")
         self.assertEqual(res.returncode, 0, res.stderr)
         data = json.loads(res.stdout)
-        self.assertEqual(data["ffmpeg"]["classification"]["tier"], "gplv3")
+        self.assertEqual(data["ffmpeg"]["classification"]["tier"], "lgplv3")
+        self.assertEqual(data["adr_0004"]["status"], "adr_decided")
+        self.assertTrue(data["adr_0004"]["publish_allowed"])
         md = (out / "LICENSES-MANIFEST.md").read_text(encoding="utf-8")
         self.assertNotIn("See upstream library license", md)
         self.assertNotIn("UNMAPPED", md)
+
+    def test_gpl_build_is_rejected_against_lgpl_only_decision(self):
+        res = self.run_audit(
+            "--ffmpeg-config", "--enable-shared --enable-gpl --enable-libx264",
+            "--ffmpeg-version", "9.0.2",
+            "--ffmpeg-licence-adr", "0006-ffmpeg-release-licensing.md",
+            "--strict-publish",
+            "--json",
+        )
+        self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+        data = json.loads(res.stdout)
+        self.assertEqual(data["adr_0004"]["status"], "conflict_lgpl_policy")
+        self.assertFalse(data["adr_0004"]["publish_allowed"])
 
     def test_gpl_and_v3_triggers_without_enable_gpl_still_classify_as_gplv3(self):
         res = self.run_audit(
@@ -253,6 +268,7 @@ class BundleVerificationAndReproducibilityTests(unittest.TestCase):
             "[Desktop Entry]\nName=Zonda\nExec=/usr/bin/zonda-ui %U\n", encoding="utf-8"
         )
         for doc_name in (
+            "LICENSE",
             "THIRD-PARTY-NOTICES.md",
             "BLOOD-LICENSE.txt",
             "BLOOD-THIRD-PARTY-NOTICES.md",
@@ -447,12 +463,14 @@ exit 0
             {
                 "ffmpeg": {
                     "linked_version": "9.0.2",
-                    "linked_license": "GPL version 3 or later",
-                    "linked_configuration": "--enable-shared --enable-gpl --enable-version3 --enable-libx264",
+                    "linked_license": "LGPL version 3 or later",
+                    "linked_configuration": "--enable-shared --enable-version3 --enable-libopenh264 --enable-libvpx",
                     "linked_configuration_truncated": False,
                 }
             }
         )
+        lgpl_license = self.tmp / "LICENSE-FFMPEG.txt"
+        lgpl_license.write_text("GNU LESSER GENERAL PUBLIC LICENSE\nVersion 3\n", encoding="utf-8")
         write_exec(
             bin_dir / "zonda_cli",
             f"""#!/bin/sh
@@ -467,6 +485,10 @@ exit 0
         stub_bin = self.tmp / "stage-stubs"
         stub_bin.mkdir()
         write_exec(stub_bin / "patchelf", "#!/bin/sh\nexit 0\n")
+        write_exec(
+            stub_bin / "ffmpeg",
+            "#!/bin/sh\necho 'configuration: --enable-shared --enable-version3 --enable-libopenh264'\n",
+        )
         write_exec(
             stub_bin / "readelf",
             """#!/bin/sh
@@ -525,8 +547,8 @@ exit 0
                     "bash",
                     "-c",
                     f'umask {mask} && "{STAGE_BUNDLE}" --bin-dir "{bin_dir}" --stage-dir "{stage_dir}" '
-                    f'--expected-version "9.9.9" --max-glibc "2.43" --source-date-epoch "{epoch}" '
-                    f'--archive "{archive}"',
+                    f'--expected-version "9.9.9" --max-glibc "2.43" --ffmpeg-license "{lgpl_license}" '
+                    f'--source-date-epoch "{epoch}" --archive "{archive}"',
                 ],
                 env=env,
                 capture_output=True,

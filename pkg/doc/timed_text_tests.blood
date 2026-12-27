@@ -1,0 +1,115 @@
+/// Text over a Timeline: what `zonda.json` keeps of it, what is refused, and what is drawn at a tick.
+namespace zonda.doc
+
+priv fn tt_ms(ms: i64) -> zonda.time.Ticks { zonda.time.Ticks.new(ms * zonda.time.TICKS_PER_SECOND / 1000) }
+
+priv fn tt_style() -> TextStyle {
+    TextStyle { font_family: "Inter", font_size: 64.0f32, font_weight: 700, color: ColorRgba.from_u8(255, 255, 255, 255), alignment: .Center, max_width: .Some(900.0f32) }
+}
+
+priv fn tt_layer(id: str, from: i64, long: i64) -> TimedTextLayer {
+    TimedTextLayer { id: id.clone(), name: "Title", timeline_in: tt_ms(from), duration: tt_ms(long), visible: true, opacity: 0.5f32, transform: Transform2D { x: 160.0f32, y: 90.0f32, ..Transform2D.identity() }, text: "Hola", language: "es", style: tt_style() }
+}
+
+priv fn tt_project() -> Project fails { DocError, zonda.time.TimeError } {
+    let project = Project.new("Titles", "2026-12-27T00:00:00Z")?
+    project.compositions.insert("film", Composition { id: "film", name: "Film", body: .Timed { timeline: Timeline {
+        width: 320, height: 180, background: ColorRgba.from_u8(0, 0, 0, 255), frame_rate: zonda.time.FrameRate.new(30, 1)?, duration: tt_ms(2_000), tracks: []
+    } } })
+    project.variables.insert("copy.title", Variable { id: VariableId.new("copy.title")?, name: .None, value: .String("Launch day"), ext: Map.new() })
+    project.variables.insert("font.heading", Variable { id: VariableId.new("font.heading")?, name: .None, value: .Font("Playfair Display"), ext: Map.new() })
+    project.variables.insert("color.accent", Variable { id: VariableId.new("color.accent")?, name: .None, value: .Color(ColorRgba.from_u8(255, 80, 0, 255)), ext: Map.new() })
+    project
+}
+
+test "a project without timed text is written without the key, and one with it comes back the same" {
+    let project = tt_project()?
+    let before = project.to_json_pretty()?
+    assert !before.contains("timed_texts")
+    assert Project.from_json_str(before)?.to_json_pretty()? == before
+
+    project.add_timed_text("film", tt_layer("title", 0, 1_000))?
+    project.add_timed_text("film", TimedTextLayer { text_variable: .Some("copy.title"), font_variable: .Some("font.heading"), color_variable: .Some("color.accent"), locked: true, ..tt_layer("lower", 500, 1_500) })?
+    let raw = project.to_json_pretty()?
+    let again = Project.from_json_str(raw)?
+    assert again.timed_texts_for("film") == project.timed_texts_for("film")
+    assert again.to_json_pretty()? == raw
+    assert again.timed_texts_for("elsewhere").is_empty()
+}
+
+test "timed text shows from its first tick until just before its last, over the shapes, in the author's order" {
+    let project = tt_project()?
+    project.add_timed_text("film", tt_layer("under", 200, 600))?
+    project.add_timed_text("film", tt_layer("over", 200, 600))?
+    project.add_timed_text("film", TimedTextLayer { visible: false, ..tt_layer("hidden", 0, 2_000) })?
+    project.add_timed_shape("film", TimedShapeLayer {
+        id: "panel", name: "Panel", timeline_in: tt_ms(0), duration: tt_ms(2_000), visible: true, opacity: 1.0f32, transform: Transform2D.identity()
+        shape: ShapeLayer { geometry: .Rect { width: 100.0f32, height: 20.0f32, corner_radius: 0.0f32 }, fill: .Solid(ColorRgba.from_u8(0, 0, 0, 255)), stroke: .None }
+    })?
+    assert eval(project, "film", zonda.time.Ticks.new(tt_ms(200).value - 1))?.layers.len() == 1
+    let now = eval(project, "film", tt_ms(200))?
+    assert now.layers.len() == 3
+    assert now.layers[0] is .Shape(_)
+    let .Text(under) = now.layers[1] else { assert false; return }
+    let .Text(over) = now.layers[2] else { assert false; return }
+    assert (under.layer_id, over.layer_id) == ("under", "over")
+    assert (under.text, under.language) == ("Hola", "es")
+    assert under.style == tt_style()
+    assert under.opacity == 0.5f32
+    assert under.transform.x == 160.0f32
+    assert eval(project, "film", tt_ms(800))?.layers.len() == 1
+}
+
+test "the project's variables stand in for the words, the font and the color" {
+    let project = tt_project()?
+    project.add_timed_text("film", TimedTextLayer { text_variable: .Some("copy.title"), font_variable: .Some("font.heading"), color_variable: .Some("color.accent"), ..tt_layer("title", 0, 1_000) })?
+    let .Text(drawn) = eval(project, "film", tt_ms(0))?.layers[0] else { assert false; return }
+    assert drawn.text == "Launch day"
+    assert drawn.style.font_family == "Playfair Display"
+    assert drawn.style.color == ColorRgba.from_u8(255, 80, 0, 255)
+    assert drawn.style.font_size == 64.0f32
+}
+
+test "timed text that cannot be drawn is refused and leaves the project alone" {
+    let project = tt_project()?
+    project.add_timed_text("film", tt_layer("title", 0, 1_000))?
+    let good = tt_layer("other", 0, 1_000)
+    let bad: Vec<TimedTextLayer> = [
+        tt_layer("title", 0, 1_000)
+        tt_layer("", 0, 1_000)
+        tt_layer("other", -1, 1_000)
+        tt_layer("other", 0, 0)
+        tt_layer("other", 1_500, 501)
+        tt_layer("other", 0, -5)
+        TimedTextLayer { opacity: 1.5f32, ..good.clone() }
+        TimedTextLayer { opacity: 0.0f32 / 0.0f32, ..good.clone() }
+        TimedTextLayer { language: "not a tag", ..good.clone() }
+        TimedTextLayer { text: "a\0b", ..good.clone() }
+        TimedTextLayer { text: "a".repeat(MAX_TEXT_LAYER_BYTES + 1), ..good.clone() }
+        TimedTextLayer { style: TextStyle { font_size: 0.0f32, ..tt_style() }, ..good.clone() }
+        TimedTextLayer { text_variable: .Some("copy.none"), ..good.clone() }
+        TimedTextLayer { text_variable: .Some("color.accent"), ..good.clone() }
+        TimedTextLayer { font_variable: .Some("copy.title"), ..good.clone() }
+        TimedTextLayer { color_variable: .Some("font.heading"), ..good.clone() }
+        TimedTextLayer { timeline_in: zonda.time.Ticks.new(0x7fff_ffff_ffff_ffff), ..good.clone() }
+    ]
+    for one in bad { assert (try project.add_timed_text("film", one.clone())) is .Err(_) }
+    assert (try project.add_timed_text("nowhere", good.clone())) is .Err(.MissingReference { .. })
+    assert project.timed_texts_for("film").len() == 1
+    project.compositions.insert("still", Composition { id: "still", name: "Still", body: .Static { pages: [] } })
+    assert (try project.add_timed_text("still", good)) is .Err(.InvalidField { field: "timed_texts", .. })
+}
+
+test "the file's timed text is read strictly" {
+    let project = tt_project()?
+    project.add_timed_text("film", tt_layer("title", 0, 1_000))?
+    let raw = project.to_json_pretty()?
+    assert (try Project.from_json_str(raw.replace("\"timed_texts\"", "\"timed_text\""))) is .Err(_)
+    assert (try Project.from_json_str(raw.replace("\"language\": \"es\"", "\"language\": \"es\", \"lang\": \"es\""))) is .Err(_)
+    assert (try Project.from_json_str(raw.replace("\"language\": \"es\"", "\"language\": \"es\", \"language\": \"es\""))) is .Err(_)
+    assert (try Project.from_json_str(raw.replace("\"language\": \"es\",", ""))) is .Err(_)
+    // A Composition has its texts once: a second list can't hide a first one that is wrong.
+    assert (try Project.from_json_str(raw.replace("\"timed_texts\": {", "\"timed_texts\": {\"film\": [],"))) is .Err(.MalformedJson { class: .Data, .. })
+    // Nothing that a file says gets past what a command may say.
+    assert (try Project.from_json_str(raw.replace("\"text\": \"Hola\"", "\"text\": \"Hola\", \"color_variable\": \"copy.title\""))) is .Err(.VariableTypeMismatch { .. })
+}

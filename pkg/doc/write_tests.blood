@@ -3,12 +3,12 @@ namespace zonda.doc
 
 test "write_atomic writes exact bytes, overwrites cleanly, and leaves no temp files behind" {
     provide { std.sys.Host } {
-        let td = std.test.TempDir.new_in("/tmp", "zonda_write")?
+        let td = test_temp_dir("zonda_write")?
         defer std.test.TempDir.close_quiet(move td)
         let dir = td.path()
 
         let path1 = write_atomic(dir, "sample.json", "{\"v\":1}\n")?
-        assert path1 == "$dir/sample.json"
+        assert path1 == join_path(dir, "sample.json")
         assert std.sys.Fs.read_text(path1)? == "{\"v\":1}\n"
 
         let path2 = write_atomic(dir, "sample.json", "{\"v\":2,\"ok\":true}\n")?
@@ -23,15 +23,15 @@ test "write_atomic writes exact bytes, overwrites cleanly, and leaves no temp fi
 
 test "write_atomic cleans up temp file when rename target is a directory" {
     provide { std.sys.Host } {
-        let td = std.test.TempDir.new_in("/tmp", "zonda_write")?
+        let td = test_temp_dir("zonda_write")?
         defer std.test.TempDir.close_quiet(move td)
         let dir = td.path()
         std.sys.Fs.create_dir_mode("$dir/zonda.json", 511u32)?
 
         let err = try write_atomic(dir, "zonda.json", "{}\n")
         assert err is .Err(.Io { path, kind, .. })
-            && path == "$dir/zonda.json"
-            && (kind == "IsADirectory" || kind == "DirectoryNotEmpty")
+            && path == join_path(dir, "zonda.json")
+            && (kind == "IsADirectory" || kind == "DirectoryNotEmpty" || (std.os.target() is .Windows && kind == "PermissionDenied"))
 
         let entries = std.sys.Fs.list(dir)?
         assert entries.len() == 1
@@ -41,7 +41,7 @@ test "write_atomic cleans up temp file when rename target is a directory" {
 
 test "save_project_dir round-trips byte for byte and guards traversal, non-dir, and symlink escapes" {
     provide { std.sys.Host } {
-        let td = std.test.TempDir.new_in("/tmp", "zonda_write")?
+        let td = test_temp_dir("zonda_write")?
         defer std.test.TempDir.close_quiet(move td)
         let root = td.path()
         let project_dir = "$root/proj"
@@ -49,7 +49,7 @@ test "save_project_dir round-trips byte for byte and guards traversal, non-dir, 
 
         let project = Project.new("Atomic Save", "2026-12-15T10:00:00Z")?
         let saved_path = save_project_dir(project_dir, project)?
-        assert saved_path == "$project_dir/zonda.json"
+        assert saved_path == join_path(canonicalize_existing(project_dir)?, "zonda.json")
         assert std.sys.Fs.read_text(saved_path)? == project.to_json_pretty()?
 
         let reloaded = load_project_dir(project_dir)?
@@ -69,9 +69,10 @@ test "save_project_dir round-trips byte for byte and guards traversal, non-dir, 
         let outside = "$root/outside.json"
         std.sys.Fs.write(outside, std.bytes.of_str("keep-me"))?
         std.sys.Fs.remove(saved_path)?
-        std.sys.Fs.symlink(outside, saved_path)?
-        let sym_err = try save_project_dir(project_dir, project)
-        assert sym_err is .Err(.PathTraversal { .. })
-        assert std.sys.Fs.read_text(outside)? == "keep-me"
+        if try_symlink(outside, saved_path)? {
+            let sym_err = try save_project_dir(project_dir, project)
+            assert sym_err is .Err(.PathTraversal { .. })
+            assert std.sys.Fs.read_text(outside)? == "keep-me"
+        }
     }
 }

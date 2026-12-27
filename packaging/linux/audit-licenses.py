@@ -135,6 +135,7 @@ GPL_SO_STEMS = {"x264", "x265", "xvidcore", "vidstab", "rubberband"}
 VERSION3_SO_STEMS = {"opencore-amrnb", "opencore-amrwb", "gmp", "vmaf"}
 
 DEFERRING_LICENCE_ADR = "0004-ffmpeg-packaging-and-licensing.md"
+LGPL_ONLY_LICENCE_ADR = "0006-ffmpeg-release-licensing.md"
 
 
 class AuditError(RuntimeError):
@@ -499,6 +500,18 @@ def evaluate_licensing_gate(
         }
 
     if tier in {"gplv2", "gplv3"}:
+        if adr_decided and adr_filename == LGPL_ONLY_LICENCE_ADR:
+            return {
+                "status": "conflict_lgpl_policy",
+                "publish_allowed": False,
+                "adr_file": adr_filename,
+                "summary": (
+                    f"CONFLICT WITH docs/adr/{LGPL_ONLY_LICENCE_ADR}: "
+                    f"FFmpeg build is {ff_class['effective_license']} "
+                    f"(triggers: {', '.join(ff_class['gpl_triggers'] + ff_class['version3_triggers'])}), "
+                    "but official releases require LGPL-only FFmpeg without --enable-gpl or GPL codecs."
+                ),
+            }
         if adr_decided:
             return {
                 "status": "adr_decided",
@@ -652,7 +665,9 @@ def render_markdown(manifest: dict[str, Any]) -> str:
             "",
             "## 6. Included Notice Files (`share/doc/zonda-ui/`)",
             "",
-            "- `THIRD-PARTY-NOTICES.md` — Zonda third-party notices (fonts, HarfBuzz, wgpu-native, Blood, AppImage, Bloodshot, FFmpeg overview)",
+            "- `LICENSE` — Zonda MIT License",
+            "- `LICENSE-FFMPEG.txt` — FFmpeg LGPL License (when staged with `--ffmpeg-license`)",
+            "- `THIRD-PARTY-NOTICES.md` — Zonda third-party notices (FFmpeg, fonts, HarfBuzz, wgpu-native, Blood, AppImage, Bloodshot)",
             "- `BLOOD-LICENSE.txt` — Blood MIT License",
             "- `BLOOD-THIRD-PARTY-NOTICES.md` — Blood runtime & vendored packages notices (MIT, Apache-2.0, BSD, Unicode, etc.)",
             "- `UNICODE-LICENSE.txt` — Unicode License V3",

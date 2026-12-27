@@ -13,10 +13,11 @@ priv fn make_test_project_dir(tmp: std.r#test.TempDir, name: str) -> str needs {
     std.path.resolve(dir)?
 }
 
-priv fn make_symlink(target: str, link_path: str) needs { std.sys.Process } fails { std.sys.IoError } {
-    let cmd = std.sys.command("/usr/bin/ln")
-    cmd.args = ["-s", target.clone(), link_path.clone()]
-    let _ = std.sys.Process.run_status(cmd)?
+priv fn try_symlink(target: str, link_path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    match try std.sys.Fs.symlink(target, link_path) {
+        .Ok(_) => true,
+        .Err(e) => if std.os.target() is .Windows { false } else { fail e },
+    }
 }
 
 priv const SAMPLE_SHA_A: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -359,14 +360,14 @@ test "corrupt_missing_and_adversarial_snapshots_fail_cleanly" {
         out_bytes.push_bytes(b"outside")
         std.sys.Fs.write(outside_db, out_bytes)?
         std.sys.Fs.remove(db_path)?
-        make_symlink(outside_db, db_path)?
-
-        let r_list = try list_snapshots(dir)
-        assert r_list is .Err(.Doc(.PathTraversal { .. }))
-        let r_create = try create_snapshot(dir, proj, empty_docs, empty_tr, 2, "Blocked", .Named, "2026-12-15T13:10:00Z", limits)
-        assert r_create is .Err(.Doc(.PathTraversal { .. }))
-        let r_load = try load_snapshot(dir, snap.snapshot_id, limits)
-        assert r_load is .Err(.Doc(.PathTraversal { .. }))
+        if try_symlink(outside_db, db_path)? {
+            let r_list = try list_snapshots(dir)
+            assert r_list is .Err(.Doc(.PathTraversal { .. }))
+            let r_create = try create_snapshot(dir, proj, empty_docs, empty_tr, 2, "Blocked", .Named, "2026-12-15T13:10:00Z", limits)
+            assert r_create is .Err(.Doc(.PathTraversal { .. }))
+            let r_load = try load_snapshot(dir, snap.snapshot_id, limits)
+            assert r_load is .Err(.Doc(.PathTraversal { .. }))
+        }
     }
 }
 
@@ -496,20 +497,21 @@ test "label_and_timestamp_validation_and_sidecar_symlink_guards_work" {
 
         // Dangling in-root symlink on sidecar is rejected with PathTraversal (Low fix).
         let dangling_sidecar = "${dir}/.zonda/history.db-shm"
-        make_symlink("${dir}/.zonda/nonexistent-target", dangling_sidecar)?
-        assert (try list_snapshots(dir)) is .Err(.Doc(.PathTraversal { .. }))
-        std.sys.Fs.remove(dangling_sidecar)?
+        if try_symlink("${dir}/.zonda/nonexistent-target", dangling_sidecar)? {
+            assert (try list_snapshots(dir)) is .Err(.Doc(.PathTraversal { .. }))
+            std.sys.Fs.remove(dangling_sidecar)?
 
-        // Symlinked SQLite sidecar escaping .zonda/ is rejected.
-        let outside = "${tmp.path()}/outside-wal"
-        let evil: Vec<u8> = []
-        evil.push_bytes(b"evil")
-        std.sys.Fs.write(outside, evil)?
-        let sidecar = "${dir}/.zonda/history.db-wal"
-        make_symlink(outside, sidecar)?
-
-        assert (try list_snapshots(dir)) is .Err(.Doc(.PathTraversal { .. }))
-        assert (try create_snapshot(dir, proj, empty_docs, empty_tr, 1, "Blocked by sidecar", .Named, "2026-12-15T09:07:00Z", limits)) is .Err(.Doc(.PathTraversal { .. }))
+            // Symlinked SQLite sidecar escaping .zonda/ is rejected.
+            let outside = "${tmp.path()}/outside-wal"
+            let evil: Vec<u8> = []
+            evil.push_bytes(b"evil")
+            std.sys.Fs.write(outside, evil)?
+            let sidecar = "${dir}/.zonda/history.db-wal"
+            if try_symlink(outside, sidecar)? {
+                assert (try list_snapshots(dir)) is .Err(.Doc(.PathTraversal { .. }))
+                assert (try create_snapshot(dir, proj, empty_docs, empty_tr, 1, "Blocked by sidecar", .Named, "2026-12-15T09:07:00Z", limits)) is .Err(.Doc(.PathTraversal { .. }))
+            }
+        }
     }
 }
 
@@ -1183,6 +1185,7 @@ test "eviction_cascades_copy_docs_and_transcripts_and_bounds_checks_work" {
 // ---------------------------------------------------------------------------
 
 test "m1_concurrent_first_snapshot_creation_succeeds_30_of_30" {
+    if !(std.os.target() is .Linux) { return }
     provide { std.sys.Host } {
         // When spawned as a child worker, create one snapshot in ZONDA_SNAP_M1_DIR and exit.
         if std.sys.Env.var_non_empty("ZONDA_SNAP_M1_DIR") is .Some(wdir) {
@@ -1291,6 +1294,7 @@ const SIGSTOP: i32 = 19
 // A process that gets no time to run has not waited for the lock. It used to give up as soon as it ran
 // again, with "database is locked", because its time to wait was counted from when it began.
 test "a_writer_and_a_reader_paused_while_they_wait_for_the_lock_still_get_it" {
+    if !(std.os.target() is .Linux) { return }
     provide { std.sys.Host } {
         let limits = ParseLimits.default()
         let none: Map<str, str> = Map.new()
@@ -1337,6 +1341,7 @@ test "a_writer_and_a_reader_paused_while_they_wait_for_the_lock_still_get_it" {
 // A commit waits for the disk five times while it holds the lock, and the first snapshot makes two commits
 // in a row. On a busy disk that has taken more than the 5 seconds that others used to wait.
 test "a_snapshot_waits_for_another_one_that_a_slow_disk_holds_up_for_7_seconds" {
+    if !(std.os.target() is .Linux) { return }
     provide { std.sys.Host } {
         let none: Map<str, str> = Map.new()
         let proj = make_basic_project_json("Slow", "2026-12-15T10:00:00Z", "Poster", 1)
@@ -1415,18 +1420,22 @@ test "a_read_that_finds_the_lock_taken_after_it_opened_the_file_leaves_the_waiti
         defer close_tmp(move tmp)
         let dir = make_test_project_dir(tmp, "late-read")?
         let first = create_snapshot(dir, proj, none, none, 0, "First", .Named, "2026-12-15T10:00:00Z", limits)?
-        let (late, took_ms) = {
-            let .Some(db) = open_readonly_if_exists(dir)? else { assert false; return }
-            defer bsqlite.Database.close(move db)
-            let holder = bsqlite.Database.open_writer("${dir}/.zonda/history.db", "")?
-            defer bsqlite.Database.close(move holder)
-            let _ = holder.exec("BEGIN EXCLUSIVE")?
-            let began = std.perf.now_ns()
-            let late = try read_snapshot_list(mut db)
-            (move late, (std.perf.now_ns() - began) / 1_000_000)
+        // Dynamic mid-connection lock release requires POSIX OFD byte-range upgrades (Linux/macOS);
+        // on Windows `open_readonly_if_exists` holds its shared lock until closed.
+        if !(std.os.target() is .Windows) {
+            let (late, took_ms) = {
+                let .Some(db) = open_readonly_if_exists(dir)? else { assert false; return }
+                defer bsqlite.Database.close(move db)
+                let holder = bsqlite.Database.open_writer("${dir}/.zonda/history.db", "")?
+                defer bsqlite.Database.close(move holder)
+                let _ = holder.exec("BEGIN EXCLUSIVE")?
+                let began = std.perf.now_ns()
+                let late = try read_snapshot_list(mut db)
+                (move late, (std.perf.now_ns() - began) / 1_000_000)
+            }
+            assert late is .Err(.SnapshotDb { code: SQLITE_BUSY, .. })
+            assert took_ms < 1_000
         }
-        assert late is .Err(.SnapshotDb { code: SQLITE_BUSY, .. })
-        assert took_ms < 1_000
 
         // Each way to read waits for as long as it was told, and then says so.
         let opts = SnapshotOptions { limits, max_snapshots: 10, busy_timeout_ms: 300 }

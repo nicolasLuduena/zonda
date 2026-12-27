@@ -147,8 +147,16 @@ remove_installed_files() (
   if [[ -f "${FILE_LIST}" ]]; then
     mapfile -t files < "${FILE_LIST}"
   else
-    files=(bin/{"${PKG_NAME}",zondad,"${CLI_NAME}"} lib/lib*.so.* "share/applications/${WM_CLASS}.desktop"
-      share/icons/hicolor/*/apps/"${PKG_NAME}.png" "share/doc/${PKG_NAME}/LICENSE-FFMPEG.txt")
+    files=(
+      bin/{"${PKG_NAME}",zondad,"${CLI_NAME}"}
+      lib/lib*.so.*
+      "share/applications/${WM_CLASS}.desktop"
+      "share/${PKG_NAME}/install-linux.sh"
+      share/icons/hicolor/*/apps/"${PKG_NAME}.png"
+      "share/doc/${PKG_NAME}/LICENSE"
+      "share/doc/${PKG_NAME}/THIRD-PARTY-NOTICES.md"
+      share/doc/"${PKG_NAME}"/LICENSE-*.txt
+    )
   fi
   for file in "${files[@]}" "${FILE_LIST}"; do
     folder="$(dirname -- "${file}")"

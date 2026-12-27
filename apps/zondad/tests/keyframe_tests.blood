@@ -1,0 +1,73 @@
+/// An agent finds out how keyframes are written, draws an animation with them, reads it back, and takes it away again.
+namespace zondad
+
+/// A card over the film of `timed_project`, from its start to its end.
+const KEYFRAME_CARD: str = "{\"type\":\"add_timed_shape\",\"composition_id\":\"c\",\"shape_layer\":{\"id\":\"card\",\"name\":\"Card\",\"timeline_in\":0,\"duration\":1411200000,\"visible\":true,\"opacity\":1.0,\"transform\":{\"x\":64.0,\"y\":48.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0},\"shape\":{\"geometry\":{\"primitive\":\"rect\",\"width\":40.0,\"height\":20.0},\"fill\":{\"kind\":\"solid\",\"r\":1.0,\"g\":0.0,\"b\":0.0,\"a\":1.0}}}}"
+
+/// A keyframe command for the card.
+fn keyframe_of_card(verb: str, rest: str) -> str { "{\"type\":\"${verb}_timed_shape_keyframe\",\"composition_id\":\"c\",\"shape_id\":\"card\",$rest}" }
+
+fn keyframes_of_card(folder: str) -> zonda.doc.ShapeKeyframes needs { std.sys.Fs } fails { zonda.doc.DocError } {
+    let shapes = zonda.doc.load_project_dir(folder)?.timed_shapes_for("c")
+    if shapes.is_empty() { zonda.doc.ShapeKeyframes {} } else { shapes[0].keyframes.clone() }
+}
+
+test "an agent learns the keyframe commands, draws with them, reads what it drew, and undoes it" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi, std.Unsafe
+    } {
+        let td = std.test.TempDir.with_prefix("zondad_keyframes_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = timed_project(td.path(), "keyframes")?
+        let d = desk_for(folder)?
+
+        for verb in ["set", "update", "move", "remove"] {
+            let told = described("{\"filter\":\"${verb}_timed_shape_keyframe\"}")?
+            for property in zonda.doc.SHAPE_PROPERTIES { assert told.contains("\"${property.as_str()}\"") }
+            assert described("{\"filter\":\"timeline\",\"summary\":true}")?.contains("\"${verb}_timed_shape_keyframe\"")
+        }
+        let how = described("{\"filter\":\"set_timed_shape_keyframe\"}")?
+        for way in ["linear", "hold", "ease_in", "ease_out", "ease_in_out", "cubic_bezier"] { assert how.contains("\"$way\"") }
+        // What the schemas give as examples can be sent as it is.
+        for verb in ["set", "update", "move", "remove"] {
+            let schema = parse_json(described("{\"filter\":\"${verb}_timed_shape_keyframe\"}")?)?
+            let .Some(.List { items: found }) = schema.get_view("oneOf") else { assert false; return }
+            assert found.len() == 1
+            let .Some(.List { items: examples }) = found.get(0).get_view("examples") else { assert false; return }
+            for i in 0..examples.len() { let _ = zonda.proto.Command.from_json_str(examples.get(i).encode())? }
+        }
+
+        let send = "{\"transaction\":{\"label\":\"Animate\",\"commands\":[COMMANDS]}}"
+        let _ = d.called("dispatch_transaction", send.replace("COMMANDS", KEYFRAME_CARD))?
+        let (made, _) = d.called("dispatch_transaction", send.replace("COMMANDS", std.text.join([
+            keyframe_of_card("set", "\"property\":\"x\",\"at\":0,\"value\":10,\"interpolation\":{\"cubic_bezier\":[0.34,1.56,0.64,1.0]}")
+            keyframe_of_card("set", "\"property\":\"x\",\"at\":705600000,\"value\":90")
+            keyframe_of_card("set", "\"property\":\"fill_color\",\"at\":0,\"value\":{\"r\":0,\"g\":0,\"b\":1,\"a\":1},\"interpolation\":\"hold\"")
+            keyframe_of_card("move", "\"property\":\"x\",\"at\":705600000,\"to\":1411200000")
+            keyframe_of_card("update", "\"property\":\"x\",\"at\":1411200000,\"value\":100")
+        ], ",")))?
+        assert !made.starts_with("refused") && made.contains("\"op_count\":5")
+        assert made.contains("\"shape_id\":\"card\"") && made.contains("\"property\":\"fill_color\"") && made.contains("\"old_at\":705600000") && made.contains("\"new_at\":1411200000")
+        let drawn = keyframes_of_card(folder)?
+        assert drawn.x.len() == 2 && drawn.x[1].at.as_i64() == 1_411_200_000 && drawn.x[1].value == 100.0f32 && drawn.fill_color.len() == 1
+
+        let (seen, _) = d.called("inspect_project", "{\"sections\":[\"timed_shapes\"]}")?
+        assert seen.contains("\"keyframes\":{") && seen.contains("\"cubic_bezier\":[") && seen.contains("\"interpolation\":\"hold\"")
+
+        for (bad, says) in [
+            (keyframe_of_card("set", "\"property\":\"width\",\"at\":0,\"value\":1"), "unknown property"), (keyframe_of_card("set", "\"property\":\"x\",\"at\":1411200001,\"value\":1"), "after the end of the shape")
+            (keyframe_of_card("set", "\"property\":\"stroke_width\",\"at\":0,\"value\":1"), "needs a stroke"), (keyframe_of_card("move", "\"property\":\"x\",\"at\":0,\"to\":1411200000"), "already exists")
+            (keyframe_of_card("remove", "\"property\":\"y\",\"at\":0"), "keyframe `y at 0` not found"), (keyframe_of_card("set", "\"property\":\"x\",\"at\":0,\"value\":1,\"ease\":1"), "ease")
+        ] {
+            let (answer, _) = d.called("dispatch_transaction", send.replace("COMMANDS", bad))?
+            assert answer.starts_with("refused") && answer.contains(says)
+        }
+        assert keyframes_of_card(folder)? == drawn
+
+        let _ = d.called("undo", "{}")?
+        assert keyframes_of_card(folder)?.is_empty()
+        let _ = d.called("redo", "{}")?
+        assert keyframes_of_card(folder)? == drawn
+    }
+}

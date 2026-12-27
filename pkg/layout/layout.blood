@@ -1,4 +1,4 @@
-/// Pure, deterministic state of Zonda's window: three panes side by side, the left one collapsible,
+/// Pure, deterministic state of Zonda's window: three panes side by side, both side panes collapsible,
 /// and what is selected in them.
 namespace zonda.layout
 
@@ -195,7 +195,7 @@ impl std.Default for WorkspaceSelection {
 @derive(Copy, Eq, Show)
 priv enum LeftWish { Auto, Open, Closed }
 
-/// Concrete clamped widths of the panes and the gaps. A collapsed left pane is 0 wide and takes its
+/// Concrete clamped widths of the panes and the gaps. A collapsed side pane is 0 wide and takes its
 /// gap with it.
 @derive(Copy, Eq, Show)
 pub struct ResolvedPaneWidths {
@@ -205,11 +205,13 @@ pub struct ResolvedPaneWidths {
     pub splitter: f32
     pub edge: f32
     pub left_open: bool = true
+    pub right_open: bool = true
 }
 
 /// Everything from one side of the window to the other.
 pub fn ResolvedPaneWidths.total(w: ResolvedPaneWidths) -> f32 {
-    w.left + w.center + w.right + 2.0 * w.edge + if w.left_open { 2.0 } else { 1.0 } * w.splitter
+    let gaps: f32 = (if w.left_open { 1.0 } else { 0.0 }) + (if w.right_open { 1.0 } else { 0.0 })
+    w.left + w.center + w.right + 2.0 * w.edge + gaps * w.splitter
 }
 
 /// The three panes of the window: their widths, and what is selected in them.
@@ -218,6 +220,7 @@ pub struct WorkspaceLayout {
     priv left_width: f32 = DEFAULT_LEFT_WIDTH
     priv right_width: f32 = DEFAULT_RIGHT_WIDTH
     priv left_wish: LeftWish = .Auto
+    priv right_open: bool = true
     priv viewport_width_val: f32 = DEFAULT_WINDOW_WIDTH
     pub selection: WorkspaceSelection = WorkspaceSelection {}
 }
@@ -255,43 +258,55 @@ pub fn WorkspaceLayout.set_left_open(mut l: WorkspaceLayout, open: bool) {
     l.left_wish = if open == by_width { .Auto } else if open { .Open } else { .Closed }
 }
 
+/// Whether the right pane shows. Defaults to open and stays open unless toggled by the user.
+pub fn WorkspaceLayout.is_right_open(l: WorkspaceLayout) -> bool {
+    l.right_open
+}
+
+/// Opens or collapses the right pane by hand.
+pub fn WorkspaceLayout.set_right_open(mut l: WorkspaceLayout, open: bool) {
+    l.right_open = open
+}
+
 /// Computes exact clamped pane widths that fit `viewport_width` without collapsing any pane
 /// below its minimum (when `viewport_width` can accommodate the minimums) or producing NaN/Inf.
 pub fn WorkspaceLayout.resolved_widths(l: WorkspaceLayout) -> ResolvedPaneWidths {
     let left_open = l.is_left_open()
-    let gaps: f32 = if left_open { 2.0 } else { 1.0 }
+    let right_open = l.is_right_open()
+    let gaps: f32 = (if left_open { 1.0 } else { 0.0 }) + (if right_open { 1.0 } else { 0.0 })
     let min_left = if left_open { MIN_LEFT_WIDTH } else { 0.0 }
+    let min_right = if right_open { MIN_RIGHT_WIDTH } else { 0.0 }
     let around = gaps * SPLITTER_WIDTH + 2.0 * EDGE_WIDTH
-    let min_sum = min_left + MIN_CENTER_WIDTH + MIN_RIGHT_WIDTH
+    let min_sum = min_left + MIN_CENTER_WIDTH + min_right
     let avail = f32_max(l.viewport_width_val - around, 0.0)
 
     if avail >= min_sum {
-        let max_left = f32_min(MAX_LEFT_WIDTH, avail - MIN_CENTER_WIDTH - MIN_RIGHT_WIDTH)
+        let max_left = f32_min(MAX_LEFT_WIDTH, avail - MIN_CENTER_WIDTH - min_right)
         let left = if left_open { f32_clamp(l.left_width, MIN_LEFT_WIDTH, f32_max(max_left, MIN_LEFT_WIDTH)) } else { 0.0 }
 
         let max_right = f32_min(MAX_RIGHT_WIDTH, avail - left - MIN_CENTER_WIDTH)
-        let right = f32_clamp(l.right_width, MIN_RIGHT_WIDTH, f32_max(max_right, MIN_RIGHT_WIDTH))
+        let right = if right_open { f32_clamp(l.right_width, MIN_RIGHT_WIDTH, f32_max(max_right, MIN_RIGHT_WIDTH)) } else { 0.0 }
 
         let center = f32_max(avail - left - right, MIN_CENTER_WIDTH)
-        ResolvedPaneWidths { left, center, right, splitter: SPLITTER_WIDTH, edge: EDGE_WIDTH, left_open }
+        ResolvedPaneWidths { left, center, right, splitter: SPLITTER_WIDTH, edge: EDGE_WIDTH, left_open, right_open }
     } else {
         let edge = if l.viewport_width_val >= around { EDGE_WIDTH } else { 0.0 }
-        let splitter = if l.viewport_width_val >= around { SPLITTER_WIDTH } else { f32_min(SPLITTER_WIDTH, l.viewport_width_val / gaps) }
+        let splitter = if gaps == 0.0 || l.viewport_width_val >= around { SPLITTER_WIDTH } else { f32_min(SPLITTER_WIDTH, l.viewport_width_val / gaps) }
         let usable = f32_max(l.viewport_width_val - gaps * splitter - 2.0 * edge, 0.0)
         let scale = usable / min_sum
         let left = f32_max(min_left * scale, 0.0)
-        let right = f32_max(MIN_RIGHT_WIDTH * scale, 0.0)
+        let right = f32_max(min_right * scale, 0.0)
         let center = f32_max(usable - left - right, 0.0)
-        ResolvedPaneWidths { left, center, right, splitter, edge, left_open }
+        ResolvedPaneWidths { left, center, right, splitter, edge, left_open, right_open }
     }
 }
 
 /// Returns the dynamic `(min, max)` bounds for the left pane given current viewport
 /// and right pane width so Center never collapses below `MIN_CENTER_WIDTH`.
 pub fn WorkspaceLayout.left_width_bounds(l: WorkspaceLayout) -> (f32, f32) {
-    let avail = f32_max(l.viewport_width_val - 2.0 * SPLITTER_WIDTH - 2.0 * EDGE_WIDTH, 0.0)
-    let current_right = l.resolved_widths().right
-    let max_by_center = f32_max(avail - current_right - MIN_CENTER_WIDTH, MIN_LEFT_WIDTH)
+    let now = l.resolved_widths()
+    let all = now.left + now.center + now.right
+    let max_by_center = f32_max(all - now.right - MIN_CENTER_WIDTH, MIN_LEFT_WIDTH)
     let max_left = f32_max(f32_min(MAX_LEFT_WIDTH, max_by_center), MIN_LEFT_WIDTH)
     (MIN_LEFT_WIDTH, max_left)
 }
@@ -318,10 +333,10 @@ pub fn WorkspaceLayout.set_left_width(mut l: WorkspaceLayout, requested: f32) ->
     l.resolved_widths().left
 }
 
-/// Sets the right pane's width, clamping cleanly to
-/// `right_width_bounds()`. Ignores non-finite values and returns the effective right width.
+/// Sets the right pane's width, clamping cleanly to `right_width_bounds()`. Ignores non-finite values
+/// and a collapsed pane, and returns the effective resolved right width.
 pub fn WorkspaceLayout.set_right_width(mut l: WorkspaceLayout, requested: f32) -> f32 {
-    if !std.f32.is_finite(requested) {
+    if !std.f32.is_finite(requested) || !l.is_right_open() {
         return l.resolved_widths().right
     }
     let (min_w, max_w) = l.right_width_bounds()
@@ -363,7 +378,7 @@ pub fn WorkspaceLayout.resize_splitter_from_start(
     }
 }
 
-/// Sets the panes back to their default widths. What is selected, and whether the left pane shows, stays.
+/// Sets the panes back to their default widths. What is selected, and whether the side panes show, stays.
 pub fn WorkspaceLayout.reset_widths(mut l: WorkspaceLayout) {
     l.left_width = DEFAULT_LEFT_WIDTH
     l.right_width = DEFAULT_RIGHT_WIDTH

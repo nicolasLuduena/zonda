@@ -1,0 +1,210 @@
+/// Titles over a film, changed as an agent or the window does: by transactions, with undo, and kept on disk.
+namespace zonda.engine
+
+priv const TX_AT: str = "2026-12-27T10:00:00Z"
+
+priv fn tx_style() -> zonda.doc.TextStyle {
+    zonda.doc.TextStyle { font_family: "Inter", font_size: 48.0f32, font_weight: 700, color: zonda.doc.ColorRgba.from_u8(255, 255, 255, 255), alignment: .Center }
+}
+
+priv fn tx_text(id: str, at_ms: i64, length_ms: i64) -> zonda.doc.TimedTextLayer {
+    zonda.doc.TimedTextLayer { id: id.clone(), name: id.clone(), timeline_in: tc_ms(at_ms), duration: tc_ms(length_ms), visible: true, opacity: 1.0f32, transform: zonda.doc.Transform2D.identity(), text: "Hello", language: "en", style: tx_style() }
+}
+
+priv fn tx_add(id: str, at_ms: i64, length_ms: i64) -> zonda.proto.Command { .AddTimedText { composition_id: TC_COMP, text_layer: tx_text(id, at_ms, length_ms) } }
+
+/// A film of four seconds with a transcript, a word a second.
+priv fn tx_bus() -> CommandBus fails { EngineError, zonda.doc.DocError, zonda.time.TimeError } {
+    let doc = tc_doc("tr-1", "en", [("one", 0, 1000), ("two", 1000, 2000), ("three", 2000, 3000), ("four", 3000, 4000)])
+    tc_bus(tc_project(doc, 4000, 0)?, doc)?
+}
+
+priv fn tx_ids(bus: CommandBus) -> str {
+    let all = ""
+    for text in bus.project().timed_texts_for(TC_COMP) { all = "$all${text.id} " }
+    all
+}
+
+test "a title is added, reworded, moved, trimmed, styled, reordered, locked and removed, and every step can be undone" {
+    let bus = tx_bus()?
+    let accent = zonda.doc.VariableId.new("color.accent")?
+    let define = zonda.proto.Command.DefineVariable { variable: zonda.doc.Variable { id: accent.clone(), name: .None, value: .Color(zonda.doc.ColorRgba.from_u8(255, 80, 0, 255)), ext: Map.new() } }
+    let steps: Vec<zonda.proto.Command> = [
+        define
+        tx_add("title", 0, 1000)
+        tx_add("lower", 500, 3000)
+        .AddTimedText { composition_id: TC_COMP, text_layer: tx_text("first", 0, 100), index: .Some(0) }
+        .UpdateTimedText { composition_id: TC_COMP, text_id: "title", text: .Some("Hola"), language: .Some("es") }
+        .UpdateTimedText { composition_id: TC_COMP, text_id: "title", timeline_in: .Some(tc_ms(250)), duration: .Some(tc_ms(750)) }
+        .UpdateTimedText { composition_id: TC_COMP, text_id: "title", style: .Some(zonda.doc.TextStyle { font_size: 96.0f32, ..tx_style() }), opacity: .Some(0.5f32), color_variable: .Some(.Set { variable_id: accent.clone() }) }
+        .ReorderTimedText { composition_id: TC_COMP, text_id: "first", to_index: 2 }
+        .SetTimedTextLock { composition_id: TC_COMP, text_id: "first", locked: true }
+        .UpdateTimedText { composition_id: TC_COMP, text_id: "title", visible: .Some(false), color_variable: .Some(.Clear) }
+        .RemoveTimedText { composition_id: TC_COMP, text_id: "lower" }
+    ]
+    let states: Vec<str> = [bus.project().to_json_pretty()?]
+    for step in steps {
+        let diff = bus.commit(tc_tx(step.clone())?, TX_AT)?
+        diff.validate()?
+        states.push(bus.project().to_json_pretty()?)
+    }
+    assert tx_ids(bus) == "title first "
+    let title = bus.project().timed_texts_for(TC_COMP)[0]
+    assert (title.text, title.language) == ("Hola", "es")
+    assert (title.timeline_in, title.duration) == (tc_ms(250), tc_ms(750))
+    assert title.style.font_size == 96.0f32
+    assert title.color_variable is .None
+
+    for i in 1..states.len() {
+        let _ = bus.undo()?
+        assert bus.project().to_json_pretty()? == states[states.len() - 1 - i]
+    }
+    assert !bus.can_undo()
+    for i in 1..states.len() {
+        let _ = bus.redo()?
+        assert bus.project().to_json_pretty()? == states[i]
+    }
+}
+
+test "what cannot be done to a title is refused, together with the steps before it" {
+    let bus = tx_bus()?
+    let _ = bus.commit(tc_tx(tx_add("title", 0, 1000))?, TX_AT)?
+    let _ = bus.commit(tc_tx(tx_add("locked", 0, 1000))?, TX_AT)?
+    let _ = bus.commit(tc_tx(.SetTimedTextLock { composition_id: TC_COMP, text_id: "locked", locked: true })?, TX_AT)?
+    let before = bus.project().to_json_pretty()?
+    let bad: Vec<zonda.proto.Command> = [
+        tx_add("title", 0, 1000)
+        tx_add("late", 3500, 501)
+        .AddTimedText { composition_id: TC_COMP, text_layer: tx_text("far", 0, 1), index: .Some(3) }
+        .AddTimedText { composition_id: "nowhere", text_layer: tx_text("x", 0, 1) }
+        .UpdateTimedText { composition_id: TC_COMP, text_id: "none", text: .Some("x") }
+        .UpdateTimedText { composition_id: TC_COMP, text_id: "title", timeline_in: .Some(tc_ms(3001)) }
+        .UpdateTimedText { composition_id: TC_COMP, text_id: "title", font_variable: .Some(.Set { variable_id: zonda.doc.VariableId.new("font.none")? }) }
+        .UpdateTimedText { composition_id: TC_COMP, text_id: "locked", text: .Some("x") }
+        .RemoveTimedText { composition_id: TC_COMP, text_id: "locked" }
+        .ReorderTimedText { composition_id: TC_COMP, text_id: "locked", to_index: 0 }
+        .ReorderTimedText { composition_id: TC_COMP, text_id: "title", to_index: 2 }
+        .UpdateTimeline { composition_id: TC_COMP, duration: .Some(tc_ms(999)) }
+    ]
+    for step in bad {
+        let both = zonda.proto.Transaction.new("Both", [.UpdateTimedText { composition_id: TC_COMP, text_id: "title", text: .Some("Changed") }, step.clone()])?
+        assert (try bus.commit(both, TX_AT)) is .Err(_)
+        assert bus.project().to_json_pretty()? == before
+    }
+}
+
+test "titles survive closing the project, and so does undoing them" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_timed_text")?
+        defer std.test.TempDir.close_quiet(move td)
+        let seeded = e4_timed_and_static_project()?
+        let first = seeded.to_json_pretty()?
+        let dir = e4_seed_project_dir(td.path(), "titles", seeded)?
+        let store = ProjectStore.open(dir)?
+        let add = zonda.proto.Command.AddTimedText { composition_id: "comp-timed", text_layer: zonda.doc.TimedTextLayer { font_variable: .None, ..tx_text("title", 0, 1000) } }
+        let _ = store.commit(tc_tx(add)?, TX_AT)?
+        let _ = store.commit(tc_tx(.UpdateTimedText { composition_id: "comp-timed", text_id: "title", text: .Some("Bye") })?, TX_AT)?
+        let last = store.project().to_json_pretty()?
+
+        let again = ProjectStore.open(dir)?
+        assert again.project().to_json_pretty()? == last
+        let _ = again.undo()?
+        let _ = again.undo()?
+        assert again.project().to_json_pretty()? == first
+        let _ = again.redo()?
+        let _ = again.redo()?
+        assert again.project().to_json_pretty()? == last
+    }
+}
+
+test "titles follow a cut in the film: those inside it go, others get shorter or move up, and undo brings them back" {
+    let cuts: Vec<zonda.proto.Command> = [
+        tc_cut("tr-1", .DeleteSpans, [tc_words(1, 1)])
+        .RippleDelete { composition_id: TC_COMP, target: .Range { track_id: .None, range: zonda.time.TimeRange.new(tc_ms(1000), tc_ms(2000))? } }
+    ]
+    for cut in cuts {
+        let bus = tx_bus()?
+        for step in [tx_add("gone", 1000, 1000), tx_add("shorter", 500, 2000), tx_add("gone too", 1200, 100), tx_add("up", 3000, 1000), tx_add("same", 0, 1000)] { let _ = bus.commit(tc_tx(step)?, TX_AT)? }
+        let before = bus.project().to_json_pretty()?
+        let diff = bus.commit(tc_tx(cut)?, TX_AT)?
+        diff.validate()?
+        let left = bus.project().timed_texts_for(TC_COMP)
+        assert left == [tx_text("shorter", 500, 1000), tx_text("up", 2000, 1000), tx_text("same", 0, 1000)]
+        let _ = bus.undo()?
+        assert bus.project().to_json_pretty()? == before
+        let _ = bus.redo()?
+        assert bus.project().timed_texts_for(TC_COMP) == left
+
+        // A locked title in the way refuses the cut.
+        let _ = bus.undo()?
+        let _ = bus.commit(tc_tx(.SetTimedTextLock { composition_id: TC_COMP, text_id: "up", locked: true })?, TX_AT)?
+        let locked = bus.project().to_json_pretty()?
+        assert (try bus.commit(tc_tx(cut)?, TX_AT)) is .Err(.LayerLocked { layer_id: "up" })
+        assert bus.project().to_json_pretty()? == locked
+    }
+}
+
+test "a cut in one track leaves the titles where they are" {
+    let bus = tx_bus()?
+    let _ = bus.commit(tc_tx(tx_add("up", 3000, 1000))?, TX_AT)?
+    let track = bus.project().compositions.lookup(TC_COMP) ?? return
+    let .Timed { timeline } = track.body else { assert false; return }
+    let _ = bus.commit(tc_tx(.RippleDelete { composition_id: TC_COMP, target: .Range { track_id: .Some(timeline.tracks[0].id.clone()), range: zonda.time.TimeRange.new(tc_ms(1000), tc_ms(2000))? } })?, TX_AT)?
+    assert bus.project().timed_texts_for(TC_COMP) == [tx_text("up", 3000, 1000)]
+}
+
+test "deleting a variable lets go of the titles that followed it, and undo ties them again" {
+    let bus = tx_bus()?
+    let id = zonda.doc.VariableId.new("copy.title")?
+    let _ = bus.commit(tc_tx(.DefineVariable { variable: zonda.doc.Variable { id: id.clone(), name: .None, value: .String("Launch day"), ext: Map.new() } })?, TX_AT)?
+    let _ = bus.commit(tc_tx(.AddTimedText { composition_id: TC_COMP, text_layer: zonda.doc.TimedTextLayer { text_variable: .Some("copy.title"), ..tx_text("title", 0, 1000) } })?, TX_AT)?
+    let before = bus.project().to_json_pretty()?
+    let _ = bus.commit(tc_tx(.DeleteVariable { variable_id: id })?, TX_AT)?
+    assert bus.project().timed_texts_for(TC_COMP)[0].text_variable is .None
+    let _ = bus.undo()?
+    assert bus.project().to_json_pretty()? == before
+}
+
+test "removing a film takes its titles, and undo gives both back" {
+    let project = tx_bus()?.project()
+    project.deliverables = Map.new()
+    let bus = tc_bus(project, tc_doc("tr-1", "en", [("one", 0, 1000), ("two", 1000, 2000), ("three", 2000, 3000), ("four", 3000, 4000)]))?
+    let _ = bus.commit(tc_tx(tx_add("title", 0, 1000))?, TX_AT)?
+    let before = bus.project().to_json_pretty()?
+    let _ = bus.commit(tc_tx(.RemoveComposition { composition_id: TC_COMP })?, TX_AT)?
+    assert bus.project().timed_texts.is_empty()
+    let _ = bus.undo()?
+    assert bus.project().to_json_pretty()? == before
+    let _ = bus.redo()?
+    assert bus.project().timed_texts.is_empty()
+}
+
+test "history that does not fit the titles that are there is refused" {
+    let base = tx_bus()?
+    let _ = base.commit(tc_tx(tx_add("title", 0, 1000))?, TX_AT)?
+    let (here, other) = (tx_text("title", 0, 1000), tx_text("title", 0, 900))
+    let bad: Vec<zonda.proto.DiffOp> = [
+        .TimedTextAdded { composition_id: TC_COMP, index: 0, text_layer: here.clone() }
+        .TimedTextAdded { composition_id: TC_COMP, index: 2, text_layer: tx_text("new", 0, 1) }
+        .TimedTextAdded { composition_id: "nowhere", index: 0, text_layer: tx_text("new", 0, 1) }
+        .TimedTextUpdated { composition_id: TC_COMP, text_id: "title", old_text: other.clone(), new_text: here.clone() }
+        .TimedTextUpdated { composition_id: TC_COMP, text_id: "none", old_text: tx_text("none", 0, 1), new_text: tx_text("none", 0, 2) }
+        .TimedTextRemoved { composition_id: TC_COMP, index: 0, text_layer: other.clone() }
+        .TimedTextRemoved { composition_id: TC_COMP, index: 1, text_layer: here.clone() }
+        .TimedTextReordered { composition_id: TC_COMP, text_id: "title", from_index: 0, to_index: 1 }
+        .TimedTextReordered { composition_id: TC_COMP, text_id: "none", from_index: 0, to_index: 0 }
+    ]
+    // Nor can a text take the id of another.
+    let twins = base.project()
+    let renamed = zonda.proto.DiffOp.TimedTextUpdated { composition_id: TC_COMP, text_id: "title", old_text: here.clone(), new_text: tx_text("other", 0, 1000) }
+    assert (try replay_timed_texts_op(mut twins, renamed)) is .Err(.Proto(.InvalidField { field: "diff.text_id", .. }))
+    let docs: Map<str, str> = Map.new()
+    let transcripts: Map<str, zonda.doc.TranscriptDocument> = Map.new()
+    assert (try apply_diff_op(mut twins, mut docs, mut transcripts, renamed)) is .Err(_)
+    assert twins.to_json_pretty()? == base.project().to_json_pretty()?
+    for op in bad {
+        let project = base.project()
+        assert (try replay_timed_texts_op(mut project, op)) is .Err(.CorruptHistory { .. })
+        assert project.to_json_pretty()? == base.project().to_json_pretty()?
+    }
+}
