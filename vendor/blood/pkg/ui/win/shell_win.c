@@ -244,6 +244,12 @@ static bool win_wndclass_acquire(void) {
     wc.style = CS_HREDRAW | CS_VREDRAW;
     wc.lpfnWndProc = blood_win_wndproc;
     wc.hInstance = hinst;
+    wc.hIcon = (HICON)LoadImageW(hinst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                 GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON),
+                                 LR_DEFAULTCOLOR | LR_SHARED);
+    wc.hIconSm = (HICON)LoadImageW(hinst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                   GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON),
+                                   LR_DEFAULTCOLOR | LR_SHARED);
     wc.hCursor = NULL; // Managed per-window in WM_SETCURSOR
     wc.hbrBackground = NULL; // Avoid white GDI flash before first D3D12 frame
     wc.lpszClassName = g_wndclass_name;

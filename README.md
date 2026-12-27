@@ -4,6 +4,36 @@ Zonda is a local-first, non-destructive creative studio and media composition wo
 
 ---
 
+## Download & Install
+
+Prebuilt binaries for Windows, macOS, and Linux are published on the [GitHub Releases](https://github.com/nicolasLuduena/zonda/releases/latest) page. Every release includes a `SHA256SUMS.txt` file for verifying downloads.
+
+### Windows (x64)
+
+- **Installer (recommended):** Download and run `Zonda-<version>-windows-x64-setup.exe`. It installs per-user by default (no admin required), creates Start Menu and Desktop shortcuts, adds the `zonda` CLI to your user `PATH`, and registers the `zonda://` protocol handler.
+  - *Unsigned builds:* If Windows Defender SmartScreen displays "Windows protected your PC", click **More info** → **Run anyway**.
+- **Portable archive:** Download and extract `zonda-<version>-windows-x64.zip`, then run `bin\zonda-ui.exe` (or `bin\zonda.exe` from a terminal).
+
+### macOS (Apple Silicon / arm64)
+
+- **Disk image (recommended):** Download `Zonda-<version>-arm64.dmg`, open it, and drag **Zonda.app** into **Applications**.
+  - *Unsigned / ad-hoc builds:* On first launch, Control-click (right-click) **Zonda.app** → **Open** → **Open** to bypass Gatekeeper, or run `xattr -cr /Applications/Zonda.app` in Terminal.
+- **Tarball:** Download and extract `zonda-<version>-macos-arm64.tar.zst` to get `Zonda.app`.
+
+### Linux (x64)
+
+- **AppImage:** Download `Zonda-<version>-x86_64.AppImage`, mark it executable, and run it:
+  ```bash
+  chmod +x Zonda-<version>-x86_64.AppImage
+  ./Zonda-<version>-x86_64.AppImage
+  ```
+- **Per-user installer:** Install into `~/.local/lib/zonda-ui` with desktop entry, icons, and `~/.local/bin/{zonda-ui,zonda}` symlinks:
+  ```bash
+  curl -fsSL https://github.com/nicolasLuduena/zonda/releases/latest/download/install-linux.sh | bash
+  ```
+
+---
+
 ## Building & Running from Source (Linux x64)
 
 ### Prerequisites

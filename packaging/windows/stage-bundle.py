@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage a self-contained Windows x64 Zonda release bundle and optional zip archive.
+"""Stage a self-contained Windows x64 Zonda release bundle, optional zip archive, and optional Inno Setup installer.
 
 Layout produced inside <stage-dir>:
   bin/zonda-ui.exe, bin/zondad.exe, bin/zonda.exe
@@ -11,18 +11,29 @@ Layout produced inside <stage-dir>:
 from __future__ import annotations
 
 import argparse
+import ctypes
 import hashlib
+import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
+import tempfile
+import time
 import zipfile
+from dataclasses import dataclass
 from pathlib import Path
 
 DEFAULT_TIMESTAMP_URL = "http://timestamp.digicert.com"
 DEFAULT_SIGN_PASSWORD_ENV = "WINDOWS_SIGNING_CERT_PASSWORD"
 SHA1_HEX_RE = re.compile(r"^[0-9A-Fa-f]{40}$")
+
+RT_ICON = 3
+RT_GROUP_ICON = 14
+LANG_EN_US = 0x0409
+LOAD_LIBRARY_AS_DATAFILE = 0x00000002
 
 REQUIRED_DLL_PREFIXES = (
     "avcodec-",
@@ -40,6 +51,17 @@ PROGRAMS = (
 )
 
 
+@dataclass(frozen=True)
+class IconImage:
+    width_byte: int
+    height_byte: int
+    color_count: int
+    reserved: int
+    planes: int
+    bit_count: int
+    data: bytes
+
+
 def die(msg: str) -> None:
     print(f"error: {msg}", file=sys.stderr)
     sys.exit(1)
@@ -54,6 +76,193 @@ def sha256_file(path: Path) -> str:
                 break
             h.update(chunk)
     return h.hexdigest()
+
+
+def parse_ico(ico_path: Path) -> list[IconImage]:
+    if not ico_path.is_file():
+        die(f"icon file not found: {ico_path}")
+    raw = ico_path.read_bytes()
+    if len(raw) < 6:
+        die(f"invalid ICO file (too short): {ico_path}")
+    reserved, ico_type, count = struct.unpack("<HHH", raw[:6])
+    if reserved != 0 or ico_type != 1 or count < 1:
+        die(
+            f"invalid ICO header in {ico_path}: "
+            f"reserved={reserved} type={ico_type} count={count}"
+        )
+    dir_end = 6 + 16 * count
+    if len(raw) < dir_end:
+        die(f"truncated ICO directory in {ico_path}")
+
+    images: list[IconImage] = []
+    for idx in range(count):
+        off = 6 + 16 * idx
+        w_byte, h_byte, color_count, ent_res, planes, bit_count, byte_len, img_off = (
+            struct.unpack("<BBBBHHII", raw[off : off + 16])
+        )
+        if byte_len == 0 or img_off < dir_end or img_off + byte_len > len(raw):
+            die(
+                f"invalid ICO entry {idx} in {ico_path}: "
+                f"offset={img_off} size={byte_len} file_size={len(raw)}"
+            )
+        images.append(
+            IconImage(
+                width_byte=w_byte,
+                height_byte=h_byte,
+                color_count=color_count,
+                reserved=ent_res,
+                planes=planes or 1,
+                bit_count=bit_count or 32,
+                data=raw[img_off : img_off + byte_len],
+            )
+        )
+    return images
+
+
+def build_group_icon_dir(images: list[IconImage]) -> bytes:
+    """Build Win32 GRPICONDIR (6 bytes) + GRPICONDIRENTRY[] (14 bytes each, using nID)."""
+    out = bytearray(struct.pack("<HHH", 0, 1, len(images)))
+    for icon_id, img in enumerate(images, start=1):
+        out.extend(
+            struct.pack(
+                "<BBBBHHIH",
+                img.width_byte,
+                img.height_byte,
+                img.color_count,
+                img.reserved,
+                img.planes,
+                img.bit_count,
+                len(img.data),
+                icon_id,
+            )
+        )
+    return bytes(out)
+
+
+def embed_icon_windows(exe_path: Path, images: list[IconImage]) -> None:
+    """Embed RT_ICON (1..N) and RT_GROUP_ICON (1) into a Windows PE executable and verify."""
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    begin_update = kernel32.BeginUpdateResourceW
+    begin_update.argtypes = [wintypes.LPCWSTR, wintypes.BOOL]
+    begin_update.restype = wintypes.HANDLE
+
+    update_res = kernel32.UpdateResourceW
+    update_res.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_void_p,  # lpType (MAKEINTRESOURCEW)
+        ctypes.c_void_p,  # lpName (MAKEINTRESOURCEW)
+        wintypes.WORD,    # wLanguage
+        ctypes.c_void_p,  # lpData
+        wintypes.DWORD,   # cb
+    ]
+    update_res.restype = wintypes.BOOL
+
+    end_update = kernel32.EndUpdateResourceW
+    end_update.argtypes = [wintypes.HANDLE, wintypes.BOOL]
+    end_update.restype = wintypes.BOOL
+
+    load_library_ex = kernel32.LoadLibraryExW
+    load_library_ex.argtypes = [wintypes.LPCWSTR, wintypes.HANDLE, wintypes.DWORD]
+    load_library_ex.restype = wintypes.HMODULE
+
+    find_resource = kernel32.FindResourceW
+    find_resource.argtypes = [
+        wintypes.HMODULE,
+        ctypes.c_void_p,  # lpName (MAKEINTRESOURCEW) — FIRST!
+        ctypes.c_void_p,  # lpType (MAKEINTRESOURCEW) — SECOND!
+    ]
+    find_resource.restype = wintypes.HRSRC
+
+    sizeof_resource = kernel32.SizeofResource
+    sizeof_resource.argtypes = [wintypes.HMODULE, wintypes.HRSRC]
+    sizeof_resource.restype = wintypes.DWORD
+
+    free_library = kernel32.FreeLibrary
+    free_library.argtypes = [wintypes.HMODULE]
+    free_library.restype = wintypes.BOOL
+
+    grp_bytes = build_group_icon_dir(images)
+
+    h_update = begin_update(str(exe_path), False)
+    if not h_update:
+        err = ctypes.get_last_error()
+        die(f"BeginUpdateResourceW failed for {exe_path} (winerr={err})")
+
+    committed = False
+    try:
+        for icon_id, img in enumerate(images, start=1):
+            buf = ctypes.create_string_buffer(img.data, len(img.data))
+            ok = update_res(
+                h_update,
+                ctypes.c_void_p(RT_ICON),
+                ctypes.c_void_p(icon_id),
+                LANG_EN_US,
+                ctypes.cast(buf, ctypes.c_void_p),
+                len(img.data),
+            )
+            if not ok:
+                err = ctypes.get_last_error()
+                die(f"UpdateResourceW(RT_ICON, {icon_id}) failed for {exe_path} (winerr={err})")
+
+        grp_buf = ctypes.create_string_buffer(grp_bytes, len(grp_bytes))
+        ok = update_res(
+            h_update,
+            ctypes.c_void_p(RT_GROUP_ICON),
+            ctypes.c_void_p(1),
+            LANG_EN_US,
+            ctypes.cast(grp_buf, ctypes.c_void_p),
+            len(grp_bytes),
+        )
+        if not ok:
+            err = ctypes.get_last_error()
+            die(f"UpdateResourceW(RT_GROUP_ICON, 1) failed for {exe_path} (winerr={err})")
+
+        if not end_update(h_update, False):
+            err = ctypes.get_last_error()
+            die(f"EndUpdateResourceW failed for {exe_path} (winerr={err})")
+        committed = True
+    finally:
+        if not committed:
+            end_update(h_update, True)
+
+    # Verify the embedded RT_GROUP_ICON (ID 1) and RT_ICON (1..N) resources exist (fail closed).
+    h_mod = load_library_ex(str(exe_path), None, LOAD_LIBRARY_AS_DATAFILE)
+    if not h_mod:
+        err = ctypes.get_last_error()
+        die(f"LoadLibraryExW failed verifying icon on {exe_path} (winerr={err})")
+    try:
+        hrsrc = find_resource(h_mod, ctypes.c_void_p(1), ctypes.c_void_p(RT_GROUP_ICON))
+        if not hrsrc:
+            err = ctypes.get_last_error()
+            die(
+                f"embedded RT_GROUP_ICON (ID 1) missing after update on {exe_path} "
+                f"(winerr={err})"
+            )
+        actual_size = sizeof_resource(h_mod, hrsrc)
+        if actual_size != len(grp_bytes):
+            die(
+                f"embedded RT_GROUP_ICON size mismatch on {exe_path}: "
+                f"got {actual_size}, expected {len(grp_bytes)}"
+            )
+        for icon_id in range(1, len(images) + 1):
+            icon_rsrc = find_resource(
+                h_mod, ctypes.c_void_p(icon_id), ctypes.c_void_p(RT_ICON)
+            )
+            if not icon_rsrc:
+                err = ctypes.get_last_error()
+                die(
+                    f"embedded RT_ICON (ID {icon_id}) missing after update on {exe_path} "
+                    f"(winerr={err})"
+                )
+    finally:
+        free_library(h_mod)
+
+    print(
+        f"Embedded and verified {len(images)}-resolution icon resource on {exe_path.name}"
+    )
 
 
 def find_dlls(search_dirs: list[Path]) -> dict[str, Path]:
@@ -115,6 +324,76 @@ def find_signtool() -> str:
     raise AssertionError("unreachable")
 
 
+def find_iscc() -> str:
+    for name in ("ISCC", "ISCC.exe", "iscc"):
+        found = shutil.which(name)
+        if found:
+            return found
+
+    candidates = [
+        Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"))
+        / "Inno Setup 6"
+        / "ISCC.exe",
+        Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+        / "Inno Setup 6"
+        / "ISCC.exe",
+    ]
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        candidates.append(Path(local_app_data) / "Programs" / "Inno Setup 6" / "ISCC.exe")
+
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+
+    die(
+        "Inno Setup 6 compiler ISCC.exe not found on PATH or under "
+        r"C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+    )
+    raise AssertionError("unreachable")
+
+
+def sign_and_verify_file(
+    signtool: str,
+    target: Path,
+    label: str,
+    *,
+    thumbprint: str | None,
+    pfx_path: Path | None,
+    pfx_password: str | None,
+    timestamp_url: str,
+) -> None:
+    cmd = [signtool, "sign"]
+    if thumbprint is not None:
+        cmd.extend(["/sha1", thumbprint])
+    else:
+        assert pfx_path is not None
+        cmd.extend(["/f", str(pfx_path)])
+        if pfx_password:
+            cmd.extend(["/p", pfx_password])
+    cmd.extend(["/fd", "SHA256", "/tr", timestamp_url, "/td", "SHA256", str(target)])
+
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    if res.returncode != 0:
+        die(
+            f"signtool sign failed for {label} (exit {res.returncode}): "
+            f"stdout={res.stdout.strip()!r} stderr={res.stderr.strip()!r}"
+        )
+
+    verify = subprocess.run(
+        [signtool, "verify", "/pa", "/v", str(target)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if verify.returncode != 0:
+        die(
+            f"signtool verify failed for {label} (exit {verify.returncode}): "
+            f"stdout={verify.stdout.strip()!r} stderr={verify.stderr.strip()!r}"
+        )
+    print(f"Signed and verified Authenticode signature on {label}")
+
+
 def sign_executables(
     stage_dir: Path,
     *,
@@ -127,36 +406,253 @@ def sign_executables(
     bin_dir = stage_dir / "bin"
 
     for staged_name, _, _ in PROGRAMS:
-        exe = bin_dir / staged_name
-        cmd = [signtool, "sign"]
-        if thumbprint is not None:
-            cmd.extend(["/sha1", thumbprint])
-        else:
-            assert pfx_path is not None
-            cmd.extend(["/f", str(pfx_path)])
-            if pfx_password:
-                cmd.extend(["/p", pfx_password])
-        cmd.extend(["/fd", "SHA256", "/tr", timestamp_url, "/td", "SHA256", str(exe)])
+        sign_and_verify_file(
+            signtool,
+            bin_dir / staged_name,
+            f"bin/{staged_name}",
+            thumbprint=thumbprint,
+            pfx_path=pfx_path,
+            pfx_password=pfx_password,
+            timestamp_url=timestamp_url,
+        )
 
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
-        if res.returncode != 0:
-            die(
-                f"signtool sign failed for bin/{staged_name} (exit {res.returncode}): "
-                f"stdout={res.stdout.strip()!r} stderr={res.stderr.strip()!r}"
-            )
 
-        verify = subprocess.run(
-            [signtool, "verify", "/pa", "/v", str(exe)],
+def _validate_daemon_json(raw_text: str) -> dict[str, object] | None:
+    try:
+        data = json.loads(raw_text)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    pid = data.get("pid")
+    port = data.get("port")
+    token = data.get("token")
+    proto = data.get("protocol_version")
+    if (
+        isinstance(pid, int)
+        and not isinstance(pid, bool)
+        and pid > 0
+        and isinstance(port, int)
+        and not isinstance(port, bool)
+        and 0 < port <= 65535
+        and isinstance(token, str)
+        and len(token) > 0
+        and proto == 1
+    ):
+        return data
+    return None
+
+
+def _kill_pid_windows(pid: int) -> None:
+    if pid <= 0:
+        return
+    try:
+        subprocess.run(
+            ["taskkill", "/PID", str(pid), "/F", "/T"],
             capture_output=True,
             text=True,
-            timeout=60,
+            timeout=15,
         )
-        if verify.returncode != 0:
-            die(
-                f"signtool verify failed for bin/{staged_name} (exit {verify.returncode}): "
-                f"stdout={verify.stdout.strip()!r} stderr={verify.stderr.strip()!r}"
+    except Exception:
+        pass
+
+
+def _smoke_check_live_daemon(bin_dir: Path, minimal_env: dict[str, str]) -> None:
+    zondad = bin_dir / "zondad.exe"
+    zonda = bin_dir / "zonda.exe"
+
+    tmp_root = Path(tempfile.mkdtemp(prefix="zonda-win-smoke-"))
+    try:
+        # 1. Standalone daemon test with relative directories (Issue #397 repro).
+        standalone = tmp_root / "standalone"
+        for sub in ("rt", "cfg", "projects"):
+            (standalone / sub).mkdir(parents=True, exist_ok=True)
+        daemon_json = standalone / "rt" / "daemon.json"
+
+        proc = subprocess.Popen(
+            [
+                str(zondad),
+                "--runtime-dir",
+                "rt",
+                "--config-dir",
+                "cfg",
+                "--projects-dir",
+                "projects",
+            ],
+            cwd=str(standalone),
+            env=minimal_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        standalone_pid: int | None = None
+        try:
+            deadline = time.monotonic() + 10.0
+            discovery: dict[str, object] | None = None
+            while time.monotonic() < deadline:
+                rc = proc.poll()
+                if rc is not None:
+                    out, err = proc.communicate(timeout=5)
+                    die(
+                        f"standalone zondad.exe exited early (exit {rc}) before writing "
+                        f"rt\\daemon.json: stdout={out!r} stderr={err!r}"
+                    )
+                if daemon_json.is_file():
+                    try:
+                        discovery = _validate_daemon_json(
+                            daemon_json.read_text(encoding="utf-8")
+                        )
+                    except OSError:
+                        discovery = None
+                    if discovery is not None:
+                        break
+                time.sleep(0.1)
+
+            if discovery is None:
+                proc.terminate()
+                try:
+                    out, err = proc.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    out, err = proc.communicate(timeout=5)
+                die(
+                    "timed out waiting 10s for standalone zondad.exe to write valid "
+                    f"rt\\daemon.json: stdout={out!r} stderr={err!r}"
+                )
+
+            standalone_pid = int(discovery["pid"])
+            print(
+                f"Verified standalone zondad.exe discovery "
+                f"(pid={standalone_pid}, port={discovery['port']}, protocol_version=1)"
             )
-        print(f"Signed and verified Authenticode signature on bin/{staged_name}")
+
+            cli_res = subprocess.run(
+                [
+                    str(zonda),
+                    "--runtime-dir",
+                    "rt",
+                    "--config-dir",
+                    "cfg",
+                    "--projects-dir",
+                    "projects",
+                    "project",
+                    "ls",
+                ],
+                cwd=str(standalone),
+                env=minimal_env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if cli_res.returncode != 0:
+                die(
+                    f"standalone zonda.exe project ls failed (exit {cli_res.returncode}): "
+                    f"stdout={cli_res.stdout!r} stderr={cli_res.stderr!r}"
+                )
+            print("Verified standalone zondad.exe + zonda.exe project ls")
+
+            # Attempt graceful shutdown before hard cleanup in finally.
+            subprocess.run(
+                [str(zonda), "--runtime-dir", "rt", "daemon", "stop"],
+                cwd=str(standalone),
+                env=minimal_env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+            if standalone_pid is not None:
+                _kill_pid_windows(standalone_pid)
+
+        # 2. Auto-spawn test (Studio connect_or_spawn path: cwd != bin/, bin/ NOT in PATH).
+        autospawn = tmp_root / "autospawn"
+        auto_rt = autospawn / "rt"
+        auto_cfg = autospawn / "cfg"
+        auto_projects = autospawn / "projects"
+        for d in (auto_rt, auto_cfg, auto_projects):
+            d.mkdir(parents=True, exist_ok=True)
+        auto_daemon_json = auto_rt / "daemon.json"
+        auto_pid: int | None = None
+
+        try:
+            auto_res = subprocess.run(
+                [
+                    str(zonda),
+                    "--runtime-dir",
+                    str(auto_rt),
+                    "--config-dir",
+                    str(auto_cfg),
+                    "--projects-dir",
+                    str(auto_projects),
+                    "project",
+                    "ls",
+                ],
+                cwd=str(autospawn),
+                env=minimal_env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if auto_res.returncode != 0:
+                die(
+                    f"auto-spawn zonda.exe project ls failed (exit {auto_res.returncode}): "
+                    f"stdout={auto_res.stdout!r} stderr={auto_res.stderr!r}"
+                )
+            if not auto_daemon_json.is_file():
+                die(
+                    f"auto-spawn zonda.exe succeeded but {auto_daemon_json} was not created"
+                )
+            auto_disc = _validate_daemon_json(
+                auto_daemon_json.read_text(encoding="utf-8")
+            )
+            if auto_disc is None:
+                die(f"auto-spawn wrote invalid daemon.json at {auto_daemon_json}")
+            auto_pid = int(auto_disc["pid"])
+            print(
+                f"Verified auto-spawned zondad.exe via zonda.exe project ls "
+                f"(pid={auto_pid}, port={auto_disc['port']}, protocol_version=1)"
+            )
+        finally:
+            if auto_daemon_json.is_file():
+                try:
+                    disc = _validate_daemon_json(
+                        auto_daemon_json.read_text(encoding="utf-8")
+                    )
+                    if disc is not None:
+                        auto_pid = int(disc["pid"])
+                except OSError:
+                    pass
+                subprocess.run(
+                    [str(zonda), "--runtime-dir", str(auto_rt), "daemon", "stop"],
+                    cwd=str(autospawn),
+                    env=minimal_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+            if auto_pid is not None:
+                _kill_pid_windows(auto_pid)
+    finally:
+        # Briefly retry temp dir removal on Windows while terminated handles finish closing.
+        for attempt in range(5):
+            try:
+                shutil.rmtree(tmp_root)
+                break
+            except OSError:
+                if attempt == 4:
+                    break
+                time.sleep(0.2)
 
 
 def smoke_check(stage_dir: Path, expected_version: str | None) -> None:
@@ -165,6 +661,7 @@ def smoke_check(stage_dir: Path, expected_version: str | None) -> None:
     sys_root = os.environ.get("SystemRoot", r"C:\Windows")
     minimal_env = {
         "SystemRoot": sys_root,
+        "SystemDrive": os.environ.get("SystemDrive", "C:"),
         "WINDIR": sys_root,
         "PATH": f"{sys_root}\\System32;{sys_root}",
         "TEMP": os.environ.get("TEMP", f"{sys_root}\\Temp"),
@@ -203,6 +700,8 @@ def smoke_check(stage_dir: Path, expected_version: str | None) -> None:
         if help_res.returncode != 0:
             die(f"{staged_name} --help failed (exit {help_res.returncode})")
 
+    _smoke_check_live_daemon(bin_dir, minimal_env)
+
 
 def pack_zip(stage_dir: Path, archive_path: Path) -> None:
     archive_path.parent.mkdir(parents=True, exist_ok=True)
@@ -220,8 +719,66 @@ def pack_zip(stage_dir: Path, archive_path: Path) -> None:
             zf.writestr(info, f.read_bytes())
 
 
+def resolve_app_version(repo_root: Path, explicit: str | None) -> str:
+    if explicit:
+        return explicit
+    script = repo_root / "scripts" / "release-changeset.py"
+    if not script.is_file():
+        die("cannot determine version: pass --version or --expected-version")
+    res = subprocess.run(
+        [sys.executable, str(script), "version"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if res.returncode != 0 or not res.stdout.strip():
+        die(
+            f"failed to resolve version from {script} (exit {res.returncode}): "
+            f"{res.stderr.strip()}"
+        )
+    return res.stdout.strip()
+
+
+def build_installer(
+    repo_root: Path,
+    stage_dir: Path,
+    installer_path: Path,
+    icon_path: Path,
+    app_version: str,
+) -> None:
+    if installer_path.suffix.lower() != ".exe":
+        die(f"--installer path must end with .exe: {installer_path}")
+    iss_path = repo_root / "packaging" / "windows" / "zonda.iss"
+    if not iss_path.is_file():
+        die(f"Inno Setup script not found: {iss_path}")
+
+    iscc = find_iscc()
+    installer_path.parent.mkdir(parents=True, exist_ok=True)
+    if installer_path.exists():
+        installer_path.unlink()
+
+    cmd = [
+        iscc,
+        f"/DMyAppVersion={app_version}",
+        f"/DStageDir={stage_dir.resolve()}",
+        f"/DIconFile={icon_path.resolve()}",
+        f"/O{installer_path.parent.resolve()}",
+        f"/F{installer_path.stem}",
+        str(iss_path.resolve()),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    if res.returncode != 0:
+        die(
+            f"ISCC.exe failed (exit {res.returncode}): "
+            f"stdout={res.stdout.strip()!r} stderr={res.stderr.strip()!r}"
+        )
+    if not installer_path.is_file() or installer_path.stat().st_size == 0:
+        die(f"ISCC.exe succeeded but expected installer was not created: {installer_path}")
+
+
 def main(argv: list[str]) -> int:
     repo_root = Path(__file__).resolve().parent.parent.parent
+    default_ico = repo_root / "packaging" / "icons" / "zonda.ico"
     ap = argparse.ArgumentParser(
         description="Stage a self-contained Windows x64 Zonda release bundle."
     )
@@ -245,10 +802,21 @@ def main(argv: list[str]) -> int:
         help="Directory containing FFmpeg and/or libcurl DLLs (repeatable)",
     )
     ap.add_argument(
+        "--icon",
+        type=Path,
+        default=None,
+        help="Windows .ico file to embed in zonda-ui.exe and the installer (default: packaging/icons/zonda.ico if present)",
+    )
+    ap.add_argument(
         "--ffmpeg-license",
         type=Path,
         default=None,
         help="Optional FFmpeg license text to bundle as LICENSE-FFMPEG.txt",
+    )
+    ap.add_argument(
+        "--version",
+        default=None,
+        help="Application version for installer metadata (default: --expected-version or scripts/release-changeset.py version)",
     )
     ap.add_argument(
         "--expected-version",
@@ -260,6 +828,12 @@ def main(argv: list[str]) -> int:
         type=Path,
         default=None,
         help="Also pack staged bundle into this .zip archive",
+    )
+    ap.add_argument(
+        "--installer",
+        type=Path,
+        default=None,
+        help="Also build an Inno Setup 6 Windows installer .exe at this path",
     )
     ap.add_argument(
         "--sha256-out",
@@ -323,6 +897,15 @@ def main(argv: list[str]) -> int:
     ):
         die("--timestamp-url must be an http:// or https:// URL")
 
+    icon_path: Path | None = args.icon
+    if icon_path is None and default_ico.is_file():
+        icon_path = default_ico
+    icon_images: list[IconImage] | None = None
+    if icon_path is not None:
+        icon_images = parse_ico(icon_path)
+    elif args.installer is not None:
+        die("cannot build installer without an .ico icon (pass --icon or generate packaging/icons/zonda.ico)")
+
     stage_dir: Path = args.stage_dir
     if stage_dir.exists():
         shutil.rmtree(stage_dir)
@@ -378,8 +961,20 @@ def main(argv: list[str]) -> int:
             )
         shutil.copy2(args.ffmpeg_license, doc_out / "LICENSE-FFMPEG.txt")
 
-    # 4. Authenticode-sign and verify staged executables before smoke-check and zipping.
-    if sign_thumbprint is not None or sign_pfx is not None:
+    # 4. Embed multi-resolution .ico resource into bin/zonda-ui.exe BEFORE Authenticode signing.
+    if icon_images is not None:
+        if os.name == "nt":
+            embed_icon_windows(bin_out / "zonda-ui.exe", icon_images)
+        else:
+            print(
+                f"Validated icon {icon_path} ({len(icon_images)} resolutions; "
+                "skipping PE resource embedding on non-Windows host)",
+                file=sys.stderr,
+            )
+
+    # 5. Authenticode-sign and verify staged executables before smoke-check, zipping, and installer build.
+    signing_enabled = sign_thumbprint is not None or sign_pfx is not None
+    if signing_enabled:
         sign_executables(
             stage_dir,
             thumbprint=sign_thumbprint,
@@ -388,7 +983,7 @@ def main(argv: list[str]) -> int:
             timestamp_url=args.timestamp_url,
         )
 
-    # 5. Smoke-check all three binaries with minimal PATH on Windows.
+    # 6. Smoke-check all three binaries and live daemon/auto-spawn with minimal PATH on Windows.
     if not args.no_smoke:
         if os.name == "nt":
             smoke_check(stage_dir, args.expected_version)
@@ -400,7 +995,7 @@ def main(argv: list[str]) -> int:
         f"({len(dlls)} DLLs: {', '.join(sorted(dlls))})"
     )
 
-    # 6. Optionally pack zip archive and compute SHA-256.
+    # 7. Optionally pack zip archive and compute SHA-256.
     if args.archive is not None:
         pack_zip(stage_dir, args.archive)
         digest = sha256_file(args.archive)
@@ -411,6 +1006,28 @@ def main(argv: list[str]) -> int:
             args.sha256_out.write_text(
                 f"{digest}  {args.archive.name}\n", encoding="utf-8"
             )
+
+    # 8. Optionally build (and Authenticode-sign) the Inno Setup 6 .exe installer.
+    if args.installer is not None:
+        assert icon_path is not None
+        app_version = resolve_app_version(repo_root, args.version or args.expected_version)
+        build_installer(repo_root, stage_dir, args.installer, icon_path, app_version)
+        if signing_enabled:
+            signtool = find_signtool()
+            sign_and_verify_file(
+                signtool,
+                args.installer,
+                args.installer.name,
+                thumbprint=sign_thumbprint,
+                pfx_path=sign_pfx,
+                pfx_password=sign_pfx_password,
+                timestamp_url=args.timestamp_url,
+            )
+        inst_digest = sha256_file(args.installer)
+        inst_size = args.installer.stat().st_size
+        print(
+            f"Built installer {args.installer} ({inst_size} bytes, sha256={inst_digest})"
+        )
 
     return 0
 
