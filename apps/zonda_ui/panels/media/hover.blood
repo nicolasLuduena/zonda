@@ -160,6 +160,44 @@ priv enum HoverTarget {
 }
 
 /// Resolves which visible own-media or Library tile is under `over` or pointer `(pointer_x, pointer_y)`.
+priv fn tile_for_node(
+    s: State,
+    desk: zonda_ui.Desk,
+    node: ui.Id,
+    list_rect: Option<ui.Rect>,
+    lib_list_rect: Option<ui.Rect>,
+) -> Option<HoverTarget> {
+    if node.is_none() { return .None }
+    let g = grid_of(desk)
+    let own_count = s.filtered.own_indices.len()
+    if own_count > 0 {
+        let (first, end) = g.shown(desk, own_count)
+        let root = list_id()
+        for pos in first..end {
+            let row = pos / g.across
+            let at = s.filtered.own_indices[pos]
+            if root.child("row-$row").child(s.listed.keys[at].item) == node {
+                let item = s.listed.files[at]
+                if item.missing_reason is .Some(_) || !is_previewable_kind(item.kind) { return .None }
+                return .Some(.Own { idx: at, anchor: tile_rect_of(g, list_rect, pos) })
+            }
+        }
+    }
+    let lib_count = if s.library.configured { s.filtered.library_indices.len() } else { 0u64 }
+    if lib_count > 0 {
+        let (lf, le) = g.shown_library(s, desk)
+        let lroot = lib_list_id()
+        for pos in lf..le {
+            let row = pos / g.across
+            let entry_idx = s.filtered.library_indices[pos]
+            if lroot.child("row-$row").child(s.library.entries[entry_idx].key_item) == node {
+                return .Some(.Library { entry_idx, anchor: tile_rect_of(g, lib_list_rect, pos) })
+            }
+        }
+    }
+    .None
+}
+
 priv fn hovered_tile(
     s: State,
     desk: zonda_ui.Desk,
@@ -170,40 +208,14 @@ priv fn hovered_tile(
     list_rect: Option<ui.Rect>,
     lib_list_rect: Option<ui.Rect>,
 ) -> Option<HoverTarget> {
-    let g = grid_of(desk)
-    let own_count = s.filtered.own_indices.len()
-    let lib_count = if s.library.configured { s.filtered.library_indices.len() } else { 0u64 }
-
-    if !over.is_none() {
-        if own_count > 0 {
-            let (first, end) = g.shown(desk, own_count)
-            let root = list_id()
-            for pos in first..end {
-                let row = pos / g.across
-                let at = s.filtered.own_indices[pos]
-                let id = root.child("row-$row").child(s.listed.keys[at].item)
-                if id == over {
-                    let item = s.listed.files[at]
-                    if item.missing_reason is .Some(_) || !is_previewable_kind(item.kind) { return .None }
-                    return .Some(.Own { idx: at, anchor: tile_rect_of(g, list_rect, pos) })
-                }
-            }
-        }
-        if lib_count > 0 {
-            let (lf, le) = g.shown_library(s, desk)
-            let lroot = lib_list_id()
-            for pos in lf..le {
-                let row = pos / g.across
-                let entry_idx = s.filtered.library_indices[pos]
-                let id = lroot.child("row-$row").child(s.library.entries[entry_idx].key_item)
-                if id == over {
-                    return .Some(.Library { entry_idx, anchor: tile_rect_of(g, lib_list_rect, pos) })
-                }
-            }
-        }
+    if tile_for_node(s, desk, over, list_rect, lib_list_rect) is .Some(found) {
+        return .Some(found)
     }
 
     // Fallback to O(1) geometry hit-test so non-placeable (disabled) video/audio tiles on static pages still preview on hover.
+    let g = grid_of(desk)
+    let own_count = s.filtered.own_indices.len()
+    let lib_count = if s.library.configured { s.filtered.library_indices.len() } else { 0u64 }
     let .Some(pr) = pane_rect else { return .None }
     if pr.w <= 0.0 || pr.h <= 0.0 || !pr.contains(pointer_x, pointer_y) { return .None }
     if own_count > 0 && list_rect is .Some(lr) {
@@ -310,45 +322,6 @@ priv fn activate_library_hover(s: State, entry_idx: u64, anchor: ui.Rect) -> Opt
     })
 }
 
-/// Resolves a keyboard-focused media or Library tile (for keyboard-driven preview).
-priv fn focused_tile(
-    s: State,
-    desk: zonda_ui.Desk,
-    focused: ui.Id,
-    list_rect: Option<ui.Rect>,
-    lib_list_rect: Option<ui.Rect>,
-) -> Option<HoverTarget> {
-    if focused.is_none() { return .None }
-    let g = grid_of(desk)
-    let own_count = s.filtered.own_indices.len()
-    if own_count > 0 {
-        let (first, end) = g.shown(desk, own_count)
-        let root = list_id()
-        for pos in first..end {
-            let row = pos / g.across
-            let at = s.filtered.own_indices[pos]
-            if root.child("row-$row").child(s.listed.keys[at].item) == focused {
-                let item = s.listed.files[at]
-                if item.missing_reason is .Some(_) || !is_previewable_kind(item.kind) { return .None }
-                return .Some(.Own { idx: at, anchor: tile_rect_of(g, list_rect, pos) })
-            }
-        }
-    }
-    let lib_count = if s.library.configured { s.filtered.library_indices.len() } else { 0u64 }
-    if lib_count > 0 {
-        let (lf, le) = g.shown_library(s, desk)
-        let lroot = lib_list_id()
-        for pos in lf..le {
-            let row = pos / g.across
-            let entry_idx = s.filtered.library_indices[pos]
-            if lroot.child("row-$row").child(s.library.entries[entry_idx].key_item) == focused {
-                return .Some(.Library { entry_idx, anchor: tile_rect_of(g, lib_list_rect, pos) })
-            }
-        }
-    }
-    .None
-}
-
 /// Pure hover state-machine step called before each refresh. Returns `true` if the scene needs redraw.
 /// Supports both pointer hover (`over` / `(pointer_x, pointer_y)`) and keyboard focus (`focused`).
 pub fn State.follow_hover(
@@ -392,7 +365,7 @@ pub fn State.follow_hover(
     let target_opt: Option<HoverTarget> = match pointer_target {
         .Some(t) => .Some(t)
         .None => if !focused.is_none() && focused != s.hover.dismissed_focus {
-            focused_tile(s, desk, focused, list_rect, lib_list_rect)
+            tile_for_node(s, desk, focused, list_rect, lib_list_rect)
         } else {
             .None
         }
@@ -422,13 +395,7 @@ pub fn State.follow_hover(
     // Moved onto a different item: immediately close the old preview and start debounce (or open right away on keyboard focus).
     let closed_old = if s.hover.active is .Some(_) { s.dismiss_hover() } else { false }
     if from_keyboard {
-        s.hover.pending_id = .None
-        s.hover.pending_since_ns = 0u64
-        s.hover.active = match target {
-            .Own { idx, anchor } => activate_hover(s, desk, idx, anchor)
-            .Library { entry_idx, anchor } => activate_library_hover(s, entry_idx, anchor)
-        }
-        return s.hover.active is .Some(_) || closed_old
+        return s.activate_target(desk, target) || closed_old
     }
     if s.hover.pending_id != .Some(tile_id.clone()) {
         s.hover.pending_id = .Some(move tile_id)
@@ -436,15 +403,19 @@ pub fn State.follow_hover(
         return closed_old
     }
     if now_ns >= s.hover.pending_since_ns + HOVER_DELAY_NS {
-        s.hover.pending_id = .None
-        s.hover.pending_since_ns = 0u64
-        s.hover.active = match target {
-            .Own { idx, anchor } => activate_hover(s, desk, idx, anchor)
-            .Library { entry_idx, anchor } => activate_library_hover(s, entry_idx, anchor)
-        }
-        return s.hover.active is .Some(_) || closed_old
+        return s.activate_target(desk, target) || closed_old
     }
     closed_old
+}
+
+priv fn State.activate_target(mut s: State, desk: zonda_ui.Desk, target: HoverTarget) -> bool {
+    s.hover.pending_id = .None
+    s.hover.pending_since_ns = 0u64
+    s.hover.active = match target {
+        .Own { idx, anchor } => activate_hover(s, desk, idx, anchor)
+        .Library { entry_idx, anchor } => activate_library_hover(s, entry_idx, anchor)
+    }
+    s.hover.active is .Some(_)
 }
 
 /// Syncs the single background C decoder & GPU external slot with `s.hover`. Non-blocking.
@@ -598,7 +569,7 @@ priv fn hover_meta_line(desk: zonda_ui.Desk, a: HoverActive) -> str {
     } else {
         let kind = desk.say(media_kind_label_key(a.kind))
         if a.duration is .Some(d) && a.kind != .Image {
-            parts.push("$kind, ${short_time(d)}")
+            parts.push("$kind, ${zonda_ui.panels.player.format_length(d)}")
         } else {
             parts.push(move kind)
         }

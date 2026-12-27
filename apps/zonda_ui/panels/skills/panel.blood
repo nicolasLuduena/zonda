@@ -9,8 +9,7 @@ enum InFlight {
 }
 
 pub struct State {
-    pub model: SkillsPanelState = SkillsPanelState.new()
-    pub active_badges: Vec<ActiveSkillBadge> = []
+    pub model: SkillsPanelState = SkillsPanelState {}
     in_flight: Map<str, InFlight> = Map.new()
     last_skills_ext: Option<str> = .None
     hydrated: bool = false
@@ -43,15 +42,18 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
     }
 }
 
+priv fn reset_for_project(mut s: State, desk: zonda_ui.Desk) {
+    s.model.reset_for_project_switch(desk.project_dir())
+    s.in_flight.clear()
+    s.missed_toggle = false
+    s.last_skills_ext = extract_skills_ext(desk)
+    s.hydrated = false
+}
+
 pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     match event {
         .ProjectChanged => {
-            s.model.reset_for_project_switch(desk.project_dir())
-            s.active_badges.clear()
-            s.in_flight.clear()
-            s.missed_toggle = false
-            s.last_skills_ext = extract_skills_ext(desk)
-            s.hydrated = false
+            reset_for_project(mut s, desk)
             if desk.is_connected() {
                 s.hydrated = true
                 request_fetch(mut s, desk, mut out)
@@ -59,12 +61,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
         }
         .Connected => {
             if s.model.active_project_dir != desk.project_dir() {
-                s.model.reset_for_project_switch(desk.project_dir())
-                s.active_badges.clear()
-                s.in_flight.clear()
-                s.missed_toggle = false
-                s.last_skills_ext = extract_skills_ext(desk)
-                s.hydrated = false
+                reset_for_project(mut s, desk)
             }
             if !s.hydrated {
                 s.hydrated = true
@@ -73,12 +70,10 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
         }
         .Disconnected => {
             s.model.reset_for_disconnect()
-            s.active_badges.clear()
             s.in_flight.clear()
             s.missed_toggle = false
             s.hydrated = false
         }
-        .LocaleChanged => refresh_active_badges(mut s, desk)
         .Synced { .. } => {
             let next_ext = extract_skills_ext(desk)
             if next_ext != s.last_skills_ext {
@@ -135,20 +130,6 @@ pub fn build_list_skills_route(project_dir: Option<str>, config_dir: Option<str>
     zonda.client.build_query_route("/v1/skills", params)?
 }
 
-/// Builds the JSON payload for `POST /v1/skills/reload`.
-pub fn build_reload_skills_body(project_dir: Option<str>, config_dir: Option<str>) -> str fails { zonda.client.ClientError } {
-    let parts: Vec<str> = []
-    if project_dir is .Some(dir) {
-        zonda.client.validate_no_traversal(dir)?
-        parts.push("\"project_dir\":${zonda_ui.json_text(dir)}")
-    }
-    if config_dir is .Some(dir) {
-        zonda.client.validate_no_traversal(dir)?
-        parts.push("\"config_dir\":${zonda_ui.json_text(dir)}")
-    }
-    "{${std.text.join(parts, ",")}}"
-}
-
 /// Builds the JSON payload for `POST /v1/skills/toggle`.
 pub fn build_toggle_skill_body(skill_id: str, enabled: bool, scope: SkillToggleScope, project_dir: Option<str>, config_dir: Option<str>) -> Result<str, str> {
     if validate_skill_id(skill_id) is .Err(err_key) { return .Err(err_key) }
@@ -195,7 +176,7 @@ priv fn trigger_reload(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out)
     }
     let .Some(req_gen) = s.model.begin_reload() else { return }
     let proj = desk.project_dir()
-    let built = try build_reload_skills_body(proj, desk.launch.config_dir)
+    let built = try zonda_ui.panels.presets.build_reload_plugins_body(proj, desk.launch.config_dir)
     let .Ok(body) = built else {
         if built is .Err(err) {
             let reason = localize_skill_error_reason(desk.i18n, err.message())
@@ -256,24 +237,16 @@ priv fn trigger_toggle(mut s: State, skill_id: str, desk: zonda_ui.Desk, mut out
     }
 }
 
-priv fn refresh_active_badges(mut s: State, desk: zonda_ui.Desk) {
-    let cat = SkillsCatalog { skills: s.model.skills.clone(), warning_count: s.model.warning_count }
-    s.active_badges = cat.active_badges(desk.i18n.active_locale_tag())
-}
-
 priv fn on_answer(mut s: State, tag: str, result: Result<str, str>, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     let .Some(kind) = s.in_flight.remove(tag) else { return }
+    let cat_res: Result<SkillsCatalog, str> = match result {
+        .Ok(raw) => SkillsCatalog.from_json_str(raw)
+        .Err(reason) => .Err(reason.clone())
+    }
     match kind {
-        .Fetch { project_dir, request_gen } => match result {
-            .Ok(raw) => match SkillsCatalog.from_json_str(raw) {
-                .Ok(cat) => if s.model.apply_catalog(project_dir, .Some(request_gen), cat) {
-                    refresh_active_badges(mut s, desk)
-                    out.ask(.Say(""))
-                }
-                .Err(err) => if project_dir == s.model.active_project_dir && request_gen >= s.model.min_valid_generation {
-                    let msg = desk.say_about("skills-fetch-failed", "reason", localize_skill_error_reason(desk.i18n, err))
-                    s.model.set_error_message(.Some(msg))
-                }
+        .Fetch { project_dir, request_gen } => match cat_res {
+            .Ok(cat) => if s.model.apply_catalog(project_dir, .Some(request_gen), cat) {
+                out.ask(.Say(""))
             }
             .Err(reason) => if project_dir == s.model.active_project_dir && request_gen >= s.model.min_valid_generation {
                 let msg = desk.say_about("skills-fetch-failed", "reason", localize_skill_error_reason(desk.i18n, reason))
@@ -287,22 +260,14 @@ priv fn on_answer(mut s: State, tag: str, result: Result<str, str>, desk: zonda_
             {
                 return
             }
-            match result {
-                .Ok(raw) => match SkillsCatalog.from_json_str(raw) {
-                    .Ok(cat) => {
-                        let count = cat.skills.len()
-                        if s.model.finish_reload_catalog(project_dir, .Some(cat)) {
-                            refresh_active_badges(mut s, desk)
-                            let args = zonda.i18n.Args.new()
-                            args.number("count", count.cast_signed())
-                            s.model.set_status_notice(.Some(desk.say_with("skills-reloaded-notice", args)))
-                            out.ask(.Say(""))
-                        }
-                    }
-                    .Err(err) => {
-                        let msg = desk.say_about("plugins-fetch-failed", "reason", localize_skill_error_reason(desk.i18n, err))
-                        out.ask(.Say(msg.clone()))
-                        s.model.fail_reload(msg)
+            match cat_res {
+                .Ok(cat) => {
+                    let count = cat.skills.len()
+                    if s.model.finish_reload_catalog(project_dir, .Some(cat)) {
+                        let args = zonda.i18n.Args.new()
+                        args.number("count", count.cast_signed())
+                        s.model.set_status_notice(.Some(desk.say_with("skills-reloaded-notice", args)))
+                        out.ask(.Say(""))
                     }
                 }
                 .Err(reason) => {
@@ -319,19 +284,11 @@ priv fn on_answer(mut s: State, tag: str, result: Result<str, str>, desk: zonda_
             {
                 return
             }
-            match result {
-                .Ok(raw) => match SkillsCatalog.from_json_str(raw) {
-                    .Ok(cat) => if s.model.apply_toggle_result(project_dir, request_gen, skill_id, cat) {
-                        refresh_active_badges(mut s, desk)
-                        out.ask(.Say(""))
-                    } else {
-                        s.missed_toggle = true
-                    }
-                    .Err(err) => {
-                        let msg = desk.say_about("skills-toggle-failed", "reason", localize_skill_error_reason(desk.i18n, err))
-                        out.ask(.Say(msg.clone()))
-                        s.model.fail_toggle(skill_id, request_gen, msg)
-                    }
+            match cat_res {
+                .Ok(cat) => if s.model.apply_toggle_result(project_dir, request_gen, skill_id, cat) {
+                    out.ask(.Say(""))
+                } else {
+                    s.missed_toggle = true
                 }
                 .Err(reason) => {
                     let msg = desk.say_about("skills-toggle-failed", "reason", localize_skill_error_reason(desk.i18n, reason))
@@ -512,9 +469,9 @@ priv fn skill_row(
     let toggle_w = if is_pending { std.f32.ceil(v.measure_text(toggle_text, toggle_font)) + kit.SPACE_SM + zonda_ui.SWITCH_W } else { zonda_ui.SWITCH_W }
     let title_room = std.num.max(panel_room - toggle_w - 2.0 * kit.SPACE_SM - kit.SPACE_SM - kit.SPACE_XS, 40.0)
 
-    let item_key = skill_item_element_key(seg)
-    let source_key = skill_source_badge_element_key(seg)
-    let toggle_key = skill_toggle_element_key(seg)
+    let item_key = "skill-item-$seg"
+    let source_key = "skill-source-$seg"
+    let toggle_key = "skill-toggle-$seg"
 
     v.row(item_key, ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_SM, align: .Center, justify: .SpaceBetween, style: v.style(ui.Style { pad: ui.Insets { right: kit.SPACE_XS } }) }) { mut v =>
         probe.name(mut v, item_key)

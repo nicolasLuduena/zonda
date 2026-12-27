@@ -387,7 +387,6 @@ def main() -> None:
 
         assert sweep_trace_metrics, f"expected non-empty trace metrics with positive frame times in {trace_dir}"
         med_values = [float(m["frame_med_ms"]) for m in sweep_trace_metrics]
-        p99_values = [float(m["frame_p99_ms"]) for m in sweep_trace_metrics]
         # Latest metrics sample from the active sweep window (rolling 120-frame window after F12 cleared).
         final_sweep_metric = sweep_trace_metrics[-1]
         rss_pre = float(pre_snap.get("ui_rss_mb", final_sweep_metric.get("ui_rss_mb", 0.0)))

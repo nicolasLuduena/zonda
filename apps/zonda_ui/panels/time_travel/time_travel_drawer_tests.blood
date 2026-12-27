@@ -173,18 +173,9 @@ test "format_snapshot_timestamp handles utc, offset, and malformed" {
 test "large u64 revision formats without signed wrap" {
     let catalog = zonda.i18n.bundled()?
     let max_rev = 18_446_744_073_709_551_615u64
-    let snap = TimeTravelSnapshot {
-        snapshot_id: "snap-max",
-        label: "Max Rev",
-        kind: .Named,
-        created_at: "2026-12-15T10:00:00Z",
-        revision: max_rev,
-        uncompressed_bytes: 64u64,
-        compressed_bytes: 32u64,
-        payload_sha256: "a".repeat(64),
-    }
-    let row = build_snapshot_summary(catalog, snap, false)
-    assert row.revision_badge == "Rev 18446744073709551615"
+    let rev_args = zonda.i18n.Args.new()
+    rev_args.text("rev", "$max_rev")
+    assert catalog.format_key("shell-revision-badge", rev_args) == "Rev 18446744073709551615"
 }
 
 test "drawer visible limit bounds large snapshot lists and resets on filter or close" {
@@ -232,6 +223,9 @@ test "time travel state, filters, validation, formatting, JSON codecs, and i18n 
     assert parse_snapshot_list_response("{\"project_dir\":\"/p\",\"snapshots\":[],\"extra\":1}") is .Err(_)
     assert parse_snapshot_create_response("{\"project_dir\":\"/p\",\"snapshot\":{\"snapshot_id\":\"s1\",\"label\":\"L\",\"kind\":\"other\",\"created_at\":\"2026-12-15T00:00:00Z\",\"revision\":1,\"uncompressed_bytes\":10,\"compressed_bytes\":5,\"payload_sha256\":\"aa\"}}") is .Err(_)
     assert parse_snapshot_create_response("{\"project_dir\":\"/p\",\"snapshot\":{\"snapshot_id\":\"s1\",\"label\":\"L\",\"kind\":\"named\",\"created_at\":\"2026-12-15T00:00:00Z\",\"revision\":1,\"uncompressed_bytes\":10,\"compressed_bytes\":5,\"payload_sha256\":\"aa\",\"bogus\":true}}") is .Err(_)
+    let oversized = " ".repeat(4u64 * 1024u64 * 1024u64 + 1u64)
+    assert parse_snapshot_list_response(oversized) is .Err(_)
+    assert parse_snapshot_create_response(oversized) is .Err(_)
 
     // 1. State machine: filters, counts, selection, notices, project switch reset
     let state = State {}
@@ -245,17 +239,17 @@ test "time travel state, filters, validation, formatting, JSON codecs, and i18n 
     state.set_snapshots(snaps.clone())
     assert state.snapshots.len() == 3
     assert state.counts() == (3u64, 2u64, 1u64)
-    assert state.visible_snapshots().len() == 3
+    assert state.matching().len() == 3
 
     state.set_filter(.Named)
     assert state.filter == .Named
-    let named_vis = state.visible_snapshots()
+    let named_vis = state.matching()
     assert named_vis.len() == 2
-    for n in named_vis { assert n.kind == .Named }
+    for idx in named_vis { assert state.snapshots[idx].kind == .Named }
 
     state.set_filter(.Auto)
-    let auto_vis = state.visible_snapshots()
-    assert auto_vis.len() == 1 && auto_vis[0].snapshot_id == "snap-000002"
+    let auto_vis = state.matching()
+    assert auto_vis.len() == 1 && state.snapshots[auto_vis[0]].snapshot_id == "snap-000002"
 
     state.set_filter(.All)
     state.select_snapshot("snap-000002")
@@ -331,28 +325,19 @@ test "time travel state, filters, validation, formatting, JSON codecs, and i18n 
     assert s_kb == "18.0 KB"
     assert s_mb == "2.0 MB"
 
-    // 4. SnapshotRowView localization across EN, ES, and generic 3rd BCP-47 locale (FR fallback)
+    // 4. Snapshot kind localization across EN, ES, and generic 3rd BCP-47 locale (FR fallback)
     let catalog = zonda.i18n.bundled()?
-    let en_named = build_snapshot_summary(catalog, snaps[0], true)
-    let en_auto = build_snapshot_summary(catalog, snaps[1], false)
-
-    assert en_named.snapshot_id == "snap-000003"
-    assert en_named.label == "Hero Cut Checkpoint"
-    assert en_named.kind == .Named
-    assert !en_named.kind_badge.is_empty() && en_named.kind_badge != en_auto.kind_badge
-    assert en_named.revision_badge.contains("3")
-    assert en_named.timestamp_display == headless_a
-    assert contains_real_timestamp(en_named.timestamp_exact)
-    assert en_named.size_summary == s_kb
-    assert en_auto.timestamp_display == format_snapshot_timestamp(snaps[1].created_at)
+    let en_named_badge = catalog.format_key(snaps[0].made_by().key(), zonda.i18n.Args.new())
+    let en_auto_badge = catalog.format_key(snaps[1].made_by().key(), zonda.i18n.Args.new())
+    assert !en_named_badge.is_empty() && en_named_badge != en_auto_badge
 
     let _ = catalog.set_locale("es")?
-    let es_named = build_snapshot_summary(catalog, snaps[0], false)
-    let es_auto = build_snapshot_summary(catalog, snaps[1], false)
-    assert en_named.kind_badge != es_named.kind_badge
-    assert en_auto.kind_badge != es_auto.kind_badge
-    assert es_named.kind_badge == "Tú"
-    assert es_auto.kind_badge == "Tu IA"
+    let es_named_badge = catalog.format_key(snaps[0].made_by().key(), zonda.i18n.Args.new())
+    let es_auto_badge = catalog.format_key(snaps[1].made_by().key(), zonda.i18n.Args.new())
+    assert en_named_badge != es_named_badge
+    assert en_auto_badge != es_auto_badge
+    assert es_named_badge == "Tú"
+    assert es_auto_badge == "Tu IA"
 
     let fr_sources: Vec<zonda.i18n.Source> = [
         zonda.i18n.Source { locale: "en", file: zonda.i18n.EN_FILE.clone(), text: zonda.i18n.EN_FTL.clone() },
@@ -361,8 +346,7 @@ test "time travel state, filters, validation, formatting, JSON codecs, and i18n 
     ]
     let fr_catalog = zonda.i18n.from_sources(move fr_sources)?
     let _ = fr_catalog.set_locale("fr")?
-    let fr_row = build_snapshot_summary(fr_catalog, snaps[0], false)
-    assert fr_row.kind_badge == en_named.kind_badge
+    assert fr_catalog.format_key(snaps[0].made_by().key(), zonda.i18n.Args.new()) == en_named_badge
 }
 
 test "snapshot_id and client error reasons localize in Spanish" {

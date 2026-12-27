@@ -160,39 +160,6 @@ test "agent status survives a project switch and bumps the revision" {
     assert pane_agent_status(state, .Codex) == .Some(.Ready)
 }
 
-test "an install starts only where one is offered and is not interrupted" {
-    let state = new_chat_pane(.Codex)
-    let codex: zonda.chats.AgentProfileKind = .Codex
-
-    assert !state.begin_agent_install(codex)
-    let not_offered: Vec<ChatAgentStatus> = [
-        .Checking,
-        .Ready,
-        .Failed { reason: "exited" },
-        .NotInstalled { program: "codex-acp", package: .None },
-    ]
-    for st in not_offered {
-        state.set_agent_status(codex, st.clone())
-        assert !state.begin_agent_install(codex)
-        assert pane_agent_status(state, codex) == .Some(st.clone())
-    }
-
-    let offered: Vec<ChatAgentStatus> = [
-        .NotInstalled { program: "codex-acp", package: .Some("@agentclientprotocol/codex-acp@2.16.1") },
-        .NpmMissing,
-        .InstallFailed { reason: "network down" },
-    ]
-    for st in move offered {
-        state.set_agent_status(codex, move st)
-        assert state.begin_agent_install(codex)
-        assert pane_agent_status(state, codex) == .Some(.Installing)
-    }
-
-    assert !state.begin_agent_install(codex)
-    assert !state.begin_agent_check(codex, true)
-    assert pane_agent_status(state, codex) == .Some(.Installing)
-}
-
 test "questions go when the thread shows that their turn ended" {
     let running = unit_empty_thread("thread-1")
     running.turns.push(zonda.chats.ChatTurn {
@@ -364,24 +331,24 @@ test "bounded payload formatter stops early on large unicode payload and matches
     }
     b.push_str("]}")
     let huge = std.json.Value.parse(b.into_str_lossy())?
-    let formatted = format_step_payload(huge)
+    let formatted = format_step_payload_sanitized(huge, .None, false)
     assert formatted.len() <= MAX_FORMATTED_PAYLOAD_BYTES
     assert formatted.ends_with("\n…")
 
     let small = std.json.Value.parse("{\"b\":[\"ok\"],\"a\":1}")?
-    assert format_step_payload(small) == "{\n  \"a\": 1,\n  \"b\": [\n    \"ok\"\n  ]\n}"
+    assert format_step_payload_sanitized(small, .None, false) == "{\n  \"a\": 1,\n  \"b\": [\n    \"ok\"\n  ]\n}"
 
     // Escaping parity for control chars, quotes, backslashes, and multibyte UTF-8 in keys and values.
     let esc_raw = "{\"a\\\"b\\\\c\":\"line1\\nline2\\t\\r\\b\\f\\u0000\\u001f🚀\"}"
     let esc_val = std.json.Value.parse(esc_raw)?
-    let esc_fmt = format_step_payload(esc_val)
+    let esc_fmt = format_step_payload_sanitized(esc_val, .None, false)
     assert esc_fmt == "{\n  \"a\\\"b\\\\c\": \"line1\\nline2\\t\\r\\b\\f\\u0000\\u001f🚀\"\n}"
 
     // Huge single string (200 KiB) streams directly into BoundedPayloadWriter within the 5,120-byte budget.
     let huge_blob = "a\"b\\c\n".repeat(34_134u64) // ~204,804 bytes (> 200 KiB)
     assert huge_blob.len() > 200_000u64
     let huge_str_val = std.json.Value.Str { value: huge_blob.clone() }
-    let huge_str_fmt = format_step_payload(huge_str_val)
+    let huge_str_fmt = format_step_payload_sanitized(huge_str_val, .None, false)
     assert huge_str_fmt.len() <= MAX_FORMATTED_PAYLOAD_BYTES
     assert huge_str_fmt.ends_with("\n…")
     assert huge_str_fmt.starts_with("\"a\\\"b\\\\c\\n")
@@ -629,7 +596,6 @@ test "session config helpers, staged attachments, legacy serde, opencode profile
     assert state.apply_config_choice("mode", "plan")
     state.set_fallback_permission_policy(.AutoApprove)
     assert pane_active_fallback_policy(state) == .AutoApprove
-    assert pane_active_preferences(state).fallback_permission_policy == .AutoApprove
 
     // Staged attachments
     assert !state.can_submit_prompt("   ")
@@ -838,13 +804,7 @@ test "downscale_rgba_if_needed, decode_preview_job, disambiguate_element_key, at
         assert bomb_res.failed && bomb_res.error is .Some(msg) && msg.contains("65535x65535")
     }
 
-    // 3. disambiguate_element_key
-    let used: Set<str> = Set.new()
-    assert disambiguate_element_key(mut used, "tc/1", 0u64) == "tc-1"
-    assert disambiguate_element_key(mut used, "tc:1", 1u64) == "tc-1-1"
-    assert disambiguate_element_key(mut used, "tc 1", 1u64) == "tc-1-1-2"
-
-    // 4. Optimistic attachments, restore_pending_attachments, turn receipts, and WS config scoping
+    // 3. Optimistic attachments, restore_pending_attachments, turn receipts, and WS config scoping
     let pane = new_chat_pane(.Mock)
     pane.select_loaded_thread(unit_empty_thread("t-1"))
     pane.begin_optimistic_turn("t-1", "turn-1", 1u64, "Go", "2026-12-22T00:00:00Z")
