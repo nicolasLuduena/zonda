@@ -1,5 +1,5 @@
 /// Full project export pipelines:
-/// - Static single/multi-page PNG/JPEG/WebP export (rejecting PDF #212 with `InvalidField`),
+/// - Static single/multi-page PNG/JPEG/WebP/PDF export,
 /// - Single-frame static/timed rendering & PNG export with optional guide overlays,
 /// - Timed H.264/AAC MP4 export with streaming frame-by-frame decode/render/encode, bounded video
 ///   decoder cache, multi-track 48 kHz stereo audio mixing, OOM guards, progress & cancellation,
@@ -305,13 +305,12 @@ priv fn upload_frame_video_layers(
 }
 
 // ============================================================================
-// 1. Static Project Export (single / multi-page PNG, JPEG, WebP; rejects PDF #212)
+// 1. Static Project Export (single / multi-page PNG, JPEG, WebP, PDF)
 // ============================================================================
 
-/// Exports a static composition or deliverable to PNG, JPG, or WebP files (single or multi-page),
-/// rejecting PDF export (#212) cleanly with `DocError.InvalidField` before rendering or writing
-/// any files, validating every target path up front, supporting optional guides, progress
-/// callbacks, cancellation, `SceneRenderer.for_export()` image-snapshot pinning, and atomic writes.
+/// Exports a static composition or deliverable to PNG, JPG, WebP, or multi-page PDF files,
+/// validating every target path up front, supporting optional guides, progress callbacks,
+/// cancellation, `SceneRenderer.for_export()` image-snapshot pinning, and atomic writes.
 pub fn run_static_export(
     mut gpu: render.OffscreenGpu,
     req: StaticExportRequest,
@@ -371,7 +370,7 @@ pub fn run_static_export(
         .None => resolve_base_output_name(.None, target_id, req.format, page_count)?,
     }
 
-    let planned_file_count = if req.format is .Pdf { 1u64 } else { page_count }
+    let planned_file_count = req.format.output_file_count(page_count)
 
     // 1. Pre-validate EVERY output path strictly before rendering or creating directories.
     let target_paths: Vec<str> = Vec.with_capacity(planned_file_count)
@@ -392,21 +391,11 @@ pub fn run_static_export(
         file_idx += 1u64
     }
 
-    // 2. Dropped feature #212: reject PDF export cleanly AFTER path validation so path traversal
-    //    attempts still fail with PathTraversal, and valid PDF requests fail before rendering or
-    //    creating `exports/`.
-    if req.format is .Pdf {
-        fail ExportError.Doc(zonda.doc.DocError.InvalidField {
-            field: "export.format",
-            reason: "PDF export is not supported (dropped feature #212); use PNG, JPG, or WebP",
-        })
-    }
-
     if ExportControl.is_cancelled() {
         return .Cancelled { current_page: 0u64, total_pages: page_count }
     }
 
-    // 3. Render every page through `SceneRenderer.for_export()` (pinning first-loaded images so
+    // 2. Render every page through `SceneRenderer.for_export()` (pinning first-loaded images so
     //    mid-export file rewrites cannot mix versions across pages) and encode into memory before
     //    touching the filesystem.
     let renderer = render.SceneRenderer.for_export()
@@ -416,7 +405,8 @@ pub fn run_static_export(
         renderer.close_text_engine()
     }
 
-    let payloads: Vec<Vec<u8>> = Vec.with_capacity(page_count)
+    let payloads: Vec<Vec<u8>> = Vec.with_capacity(planned_file_count)
+    let pdf_pages: Vec<zonda.picture.PdfEncodedPage> = []
     let page_dimensions: Vec<(u32, u32)> = Vec.with_capacity(page_count)
     let idx: u64 = 0u64
     while idx < page_count {
@@ -428,20 +418,32 @@ pub fn run_static_export(
             gpu.render_scene_rgba_with_guides(mut renderer, canonical_dir, render_scene, req.guides)?
         } catch { e => fail ExportError.Render(e) }
         let dims = (rendered.width, rendered.height)
-        let encoded = match req.format {
-            .Png => try { render.encode_png_rgba8_bytes(rendered)? } catch { e => fail ExportError.Render(e) },
-            .Jpg => try { render.encode_jpg_bytes(rendered, req.jpg_quality)? } catch { e => fail ExportError.Render(e) },
-            .Webp => try { render.encode_webp_bytes(rendered)? } catch { e => fail ExportError.Render(e) },
-            .Pdf => fail ExportError.Doc(zonda.doc.DocError.InvalidField {
-                field: "export.format",
-                reason: "PDF export is not supported (dropped feature #212); use PNG, JPG, or WebP",
-            }),
+        match req.format {
+            .Png => {
+                let encoded = try { render.encode_png_rgba8_bytes(rendered)? } catch { e => fail ExportError.Render(e) }
+                payloads.push(move encoded)
+            },
+            .Jpg => {
+                let encoded = try { render.encode_jpg_bytes(rendered, req.jpg_quality)? } catch { e => fail ExportError.Render(e) }
+                payloads.push(move encoded)
+            },
+            .Webp => {
+                let encoded = try { render.encode_webp_bytes(rendered)? } catch { e => fail ExportError.Render(e) }
+                payloads.push(move encoded)
+            },
+            .Pdf => {
+                let jpeg_bytes = try { render.encode_jpg_bytes(rendered, req.jpg_quality)? } catch { e => fail ExportError.Render(e) }
+                pdf_pages.push(zonda.picture.PdfEncodedPage {
+                    width: dims.0,
+                    height: dims.1,
+                    jpeg_bytes: move jpeg_bytes,
+                })
+            },
             .Mp4 => fail ExportError.Doc(zonda.doc.DocError.InvalidField {
                 field: "export.format",
                 reason: "MP4 export requires the timed video export pipeline",
             }),
         }
-        payloads.push(move encoded)
         page_dimensions.push(dims)
         idx += 1u64
         ExportControl.on_progress(idx, page_count)
@@ -449,6 +451,11 @@ pub fn run_static_export(
 
     if ExportControl.is_cancelled() {
         return .Cancelled { current_page: page_count, total_pages: page_count }
+    }
+
+    if req.format is .Pdf {
+        let pdf_bytes = try { render.encode_pdf_from_jpegs(pdf_pages)? } catch { e => fail ExportError.Render(e) }
+        payloads.push(move pdf_bytes)
     }
 
     // 4. Create validated parent directories and write every output atomically, rolling back

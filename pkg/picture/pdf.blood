@@ -1,0 +1,817 @@
+/// Deterministic PDF 1.4 multi-page image encoder and structural inspector, ported from
+/// `crates/zonda-render/src/pdf.rs`.
+namespace zonda.picture
+
+/// Maximum number of pages accepted in a single PDF document (matches `zonda.doc.MAX_STATIC_PAGES`).
+pub const MAX_PDF_PAGES: u64 = 1_024u64
+
+priv const MAX_INSPECT_PDF_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+priv const MAX_HEADER_LINE_BYTES: u64 = 32u64
+priv const MAX_XREF_SECTION_BYTES: u64 = 256u64 * 1024u64
+priv const MAX_XREF_OFFSET: u64 = 9_999_999_999u64
+priv const MAX_XREF_GENERATION: u64 = 65_535u64
+
+/// Structural metadata extracted for a single page inside a PDF document.
+@derive(Copy, Eq, Show)
+pub struct PdfPageInfo {
+    pub width_pt: u32
+    pub height_pt: u32
+    pub image_width: u32
+    pub image_height: u32
+}
+
+/// Structural inspection summary of a PDF document produced by `inspect_pdf_bytes`.
+@derive(Eq, Show)
+pub struct PdfInspection {
+    pub version: str
+    pub page_count: u64
+    pub pages: Vec<PdfPageInfo>
+}
+
+/// One pre-encoded JPEG page image ready for PDF 1.4 assembly.
+@derive(Eq, Show)
+pub struct PdfEncodedPage {
+    pub width: u32
+    pub height: u32
+    pub jpeg_bytes: Vec<u8>
+}
+
+/// Encodes one or more rendered RGBA8 pages into a deterministic, standards-compliant PDF 1.4
+/// document matching exact page count, order, and pixel dimensions (1 px = 1 pt at 72 DPI)
+/// using `DEFAULT_JPG_QUALITY`.
+pub fn encode_pdf_bytes(pages: view Vec<RgbaImageBuffer>) -> Vec<u8> fails { PictureError } {
+    encode_pdf_bytes_with_quality(pages, DEFAULT_JPG_QUALITY)?
+}
+
+/// Encodes one or more rendered RGBA8 pages into a deterministic PDF 1.4 document with
+/// JPEG `/DCTDecode` streams encoded at `quality` (`1..=100`).
+pub fn encode_pdf_bytes_with_quality(
+    pages: view Vec<RgbaImageBuffer>,
+    quality: u8,
+) -> Vec<u8> fails { PictureError } {
+    if pages.is_empty() {
+        fail encode_error("cannot encode a PDF with 0 pages")
+    }
+    if pages.len() > MAX_PDF_PAGES {
+        fail encode_error("PDF page count ${pages.len()} exceeds maximum supported limit ${MAX_PDF_PAGES}")
+    }
+    if quality == 0u8 || quality > 100u8 {
+        fail encode_error("JPEG quality ${quality} must be within 1..=100")
+    }
+
+    // Pre-encode every page's image stream so any invalid buffer fails cleanly up front.
+    let encoded_pages: Vec<PdfEncodedPage> = Vec.with_capacity(pages.len())
+    for i in 0u64..pages.len() {
+        let page = pages[i]
+        let jpeg_bytes = encode_jpg_bytes(page, quality)?
+        encoded_pages.push(PdfEncodedPage {
+            width: page.width,
+            height: page.height,
+            jpeg_bytes: move jpeg_bytes,
+        })
+    }
+    encode_pdf_from_jpegs(encoded_pages)?
+}
+
+/// Assembles one or more pre-encoded JPEG page images into a deterministic PDF 1.4 document
+/// matching exact page count, order, and pixel dimensions (1 px = 1 pt at 72 DPI).
+pub fn encode_pdf_from_jpegs(
+    encoded_pages: view Vec<PdfEncodedPage>,
+) -> Vec<u8> fails { PictureError } {
+    if encoded_pages.is_empty() {
+        fail encode_error("cannot encode a PDF with 0 pages")
+    }
+    if encoded_pages.len() > MAX_PDF_PAGES {
+        fail encode_error("PDF page count ${encoded_pages.len()} exceeds maximum supported limit ${MAX_PDF_PAGES}")
+    }
+
+    let inspect_caps = image.Caps {
+        max_pixels: MAX_CANVAS_DIMENSION.to_u64() * MAX_CANVAS_DIMENSION.to_u64(),
+        max_chunks: MAX_IMAGE_DECODE_CHUNKS,
+    }
+    for i in 0u64..encoded_pages.len() {
+        let page = encoded_pages[i]
+        if page.width == 0u32 || page.height == 0u32 || page.width > MAX_CANVAS_DIMENSION || page.height > MAX_CANVAS_DIMENSION {
+            fail .InvalidDimensions { width: page.width, height: page.height }
+        }
+        let jb = page.jpeg_bytes.view_of()
+        if jb.len() < 3u64 || jb[0u64] != 0xFFu8 || jb[1u64] != 0xD8u8 || jb[2u64] != 0xFFu8 {
+            fail encode_error("PDF page ${i + 1u64} image stream is not a valid JPEG")
+        }
+        if is_cut_off_jpeg(jb) || !jpeg_has_complete_scan(jb) {
+            fail encode_error("PDF page ${i + 1u64} JPEG image stream is truncated or missing SOS scan data")
+        }
+        let hdr_res = try image.inspect(jb, inspect_caps)
+        let .Ok(hdr) = hdr_res else {
+            fail encode_error("PDF page ${i + 1u64} JPEG header is malformed")
+        }
+        if !(hdr.format is .Jpeg) || hdr.channels != 3u8 {
+            fail encode_error("PDF page ${i + 1u64} image stream must be a 3-channel RGB/YCbCr JPEG")
+        }
+        if hdr.w != page.width || hdr.h != page.height {
+            fail encode_error("PDF page ${i + 1u64} JPEG dimensions ${hdr.w}x${hdr.h} do not match page dimensions ${page.width}x${page.height}")
+        }
+    }
+
+    let page_count = encoded_pages.len()
+    let total_objs: u64 = 2u64 + page_count * 3u64
+
+    // Index 0 is unused; index `id` stores exact byte offset of object `id`.
+    let offsets: Vec<u64> = Vec.with_capacity(total_objs + 1u64)
+    for _ in 0u64..(total_objs + 1u64) {
+        offsets.push(0u64)
+    }
+    let out: Vec<u8> = Vec.new<u8>()
+
+    // PDF 1.4 header + binary marker comment (ISO 32000-1 §7.5.2).
+    let header_bytes: [u8; 15] = [
+        0x25u8, 0x50u8, 0x44u8, 0x46u8, 0x2Du8, 0x31u8, 0x2Eu8, 0x34u8, 0x0Au8,
+        0x25u8, 0xE2u8, 0xE3u8, 0xCFu8, 0xD3u8, 0x0Au8,
+    ]
+    for b in header_bytes { out.push(b) }
+
+    // Object 1: Document Catalog.
+    offsets[1u64] = out.len()
+    push_ascii(mut out, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+
+    // Object 2: Pages tree node listing every page object in exact order.
+    offsets[2u64] = out.len()
+    let kids = std.bytes.Bytes.new()
+    for idx in 0u64..page_count {
+        let page_obj_id = 3u64 + idx * 3u64
+        if idx > 0u64 { kids.push_str(" ") }
+        kids.push_u64(page_obj_id)
+        kids.push_str(" 0 R")
+    }
+    let kids_list = kids.to_str() ?? ""
+    push_ascii(
+        mut out,
+        "2 0 obj\n<< /Type /Pages /Count ${page_count} /Kids [ ${kids_list} ] >>\nendobj\n",
+    )
+
+    // Per-page objects: Page dict (`3+3i`), Content stream (`4+3i`), Image XObject (`5+3i`).
+    for idx in 0u64..page_count {
+        let page = encoded_pages[idx]
+        let width = page.width
+        let height = page.height
+        let page_obj_id = 3u64 + idx * 3u64
+        let content_obj_id = page_obj_id + 1u64
+        let image_obj_id = page_obj_id + 2u64
+
+        offsets[page_obj_id] = out.len()
+        push_ascii(
+            mut out,
+            "${page_obj_id} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${width} ${height}] /Resources << /XObject << /Im0 ${image_obj_id} 0 R >> >> /Contents ${content_obj_id} 0 R >>\nendobj\n",
+        )
+
+        offsets[content_obj_id] = out.len()
+        let content_stream = "q\n${width} 0 0 ${height} 0 0 cm\n/Im0 Do\nQ"
+        push_ascii(
+            mut out,
+            "${content_obj_id} 0 obj\n<< /Length ${content_stream.len()} >>\nstream\n${content_stream}\nendstream\nendobj\n",
+        )
+
+        offsets[image_obj_id] = out.len()
+        push_ascii(
+            mut out,
+            "${image_obj_id} 0 obj\n<< /Type /XObject /Subtype /Image /Width ${width} /Height ${height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${page.jpeg_bytes.len()} >>\nstream\n",
+        )
+        out.push_bytes(page.jpeg_bytes.view_of())
+        push_ascii(mut out, "\nendstream\nendobj\n")
+    }
+
+    // Cross-reference table with exact 20-byte entries (ISO 32000-1 §7.5.4).
+    let xref_offset = out.len()
+    let xref_count = total_objs + 1u64
+    push_ascii(mut out, "xref\n0 ${xref_count}\n0000000000 65535 f \n")
+    for obj_id in 1u64..(total_objs + 1u64) {
+        let offset = offsets[obj_id]
+        if offset > MAX_XREF_OFFSET {
+            fail encode_error("PDF byte offset exceeds 10-digit xref limit")
+        }
+        push_ascii(mut out, "${format_u64_padded10(offset)} 00000 n \n")
+    }
+
+    push_ascii(
+        mut out,
+        "trailer\n<< /Size ${xref_count} /Root 1 0 R >>\nstartxref\n${xref_offset}\n%%EOF\n",
+    )
+
+    out
+}
+
+/// Validates and inspects the structure of a PDF document (header, `xref` byte offsets,
+/// `/Catalog`, `/Pages`, ordered `/Page` `/MediaBox` dimensions, and embedded image XObjects).
+pub fn inspect_pdf_bytes(bytes: [u8]) -> PdfInspection fails { PictureError } {
+    let (inspection, _) = inspect_pdf_inner(bytes, false)?
+    inspection
+}
+
+/// Package-internal helper that runs full PDF validation and returns the raw embedded image
+/// stream bytes for each page in document order (used by tests to decode and verify page images).
+fn extract_pdf_page_jpegs(bytes: [u8]) -> Vec<Vec<u8>> fails { PictureError } {
+    let (_, streams) = inspect_pdf_inner(bytes, true)?
+    streams
+}
+
+priv fn inspect_pdf_inner(
+    bytes: [u8],
+    collect_streams: bool,
+) -> (PdfInspection, Vec<Vec<u8>>) fails { PictureError } {
+    if bytes.is_empty() || bytes.len() > MAX_INSPECT_PDF_BYTES {
+        fail decode_error("PDF buffer is empty or exceeds inspection size limit")
+    }
+    if bytes.len() < 5u64 || !std.bytes.eq(bytes[0u64..5u64], b"%PDF-") {
+        fail decode_error("missing %PDF- header")
+    }
+
+    let header_cap = std.num.min(bytes.len(), MAX_HEADER_LINE_BYTES)
+    let header_end_opt: Option<u64> = .None
+    for i in 5u64..header_cap {
+        if bytes[i] == 0x0Au8 || bytes[i] == 0x0Du8 {
+            header_end_opt = .Some(i)
+            break
+        }
+    }
+    let .Some(header_end) = header_end_opt else {
+        fail decode_error("malformed or unterminated PDF header line")
+    }
+    let version_raw = bytes_to_utf8(bytes[5u64..header_end], "PDF version")?
+    let version = "${version_raw.trim()}"
+    if version.is_empty() {
+        fail decode_error("empty PDF version string")
+    }
+
+    // Locate `startxref` and `%%EOF` in the trailing window.
+    let tail_start: u64 = if bytes.len() > 256u64 { bytes.len() - 256u64 } else { 0u64 }
+    let tail_text = bytes_to_lossy_ascii(bytes[tail_start..bytes.len()])
+    if !tail_text.contains("%%EOF") {
+        fail decode_error("missing %%EOF trailer marker")
+    }
+    let .Some(startxref_pos) = rfind_str(tail_text, "startxref") else {
+        fail decode_error("missing startxref marker")
+    }
+    let after_startxref_pos = startxref_pos + 9u64
+    if after_startxref_pos >= tail_text.len() {
+        fail decode_error("truncated startxref section")
+    }
+    let after_startxref = "${tail_text[after_startxref_pos..tail_text.len()]}"
+    let startxref_tokens = split_ascii_whitespace(after_startxref)
+    if startxref_tokens.is_empty() {
+        fail decode_error("missing xref byte offset after startxref")
+    }
+    let xref_offset_str = startxref_tokens[0u64]
+    let .Some(xref_offset) = parse_u64_strict(xref_offset_str) else {
+        fail decode_error("invalid startxref offset `${xref_offset_str}`")
+    }
+
+    if xref_offset >= bytes.len() {
+        fail decode_error("startxref offset points past end of PDF")
+    }
+    if bytes.len() - xref_offset > MAX_XREF_SECTION_BYTES {
+        fail decode_error("PDF xref/trailer section exceeds size limit")
+    }
+    let xref_slice = bytes[xref_offset..bytes.len()]
+    if xref_slice.len() < 4u64 || !std.bytes.eq(xref_slice[0u64..4u64], b"xref") {
+        fail decode_error("startxref offset does not point to xref table")
+    }
+
+    let xref_text = bytes_to_utf8(xref_slice, "xref/trailer")?
+    let lines = split_lines(xref_text)
+    if lines.len() < 2u64 {
+        fail decode_error("missing xref subsection header")
+    }
+    let range_parts = split_ascii_whitespace(lines[1u64])
+    if range_parts.len() < 2u64 {
+        fail decode_error("invalid xref subsection header")
+    }
+    let .Some(first_obj) = parse_u64_strict(range_parts[0u64]) else {
+        fail decode_error("invalid xref first object number")
+    }
+    let .Some(obj_count) = parse_u64_strict(range_parts[1u64]) else {
+        fail decode_error("invalid xref object count")
+    }
+    let max_objs = MAX_PDF_PAGES * 3u64 + 4u64
+    if first_obj != 0u64 || obj_count < 2u64 || obj_count > max_objs {
+        fail decode_error("unexpected xref object range")
+    }
+
+    let obj_offsets: Vec<Option<u64>> = Vec.with_capacity(obj_count)
+    for idx in 0u64..obj_count {
+        let line_idx = 2u64 + idx
+        if line_idx >= lines.len() {
+            fail decode_error("truncated xref entry list")
+        }
+        let parts = split_ascii_whitespace(lines[line_idx])
+        if parts.len() < 3u64 {
+            fail decode_error("malformed xref entry")
+        }
+        let .Some(off) = parse_u64_strict(parts[0u64]) else {
+            fail decode_error("invalid xref entry offset")
+        }
+        let .Some(gen_num) = parse_u64_strict(parts[1u64]) else {
+            fail decode_error("invalid xref entry generation")
+        }
+        if gen_num > MAX_XREF_GENERATION {
+            fail decode_error("xref entry generation ${gen_num} exceeds limit")
+        }
+        let state = parts[2u64]
+        if state == "f" {
+            obj_offsets.push(.None)
+        } else if state == "n" {
+            if off >= xref_offset {
+                fail decode_error("xref offset ${off} for object ${idx} out of bounds")
+            }
+            obj_offsets.push(.Some(off))
+        } else {
+            fail decode_error("invalid xref entry flag `${state}`")
+        }
+    }
+
+    let trailer_find = try xref_text.find("trailer")
+    let .Ok(trailer_pos) = trailer_find else {
+        fail decode_error("missing trailer dictionary")
+    }
+    let trailer_section = "${xref_text[trailer_pos..xref_text.len()]}"
+    let trailer_size = parse_u32_after_key(trailer_section, "/Size")?.to_u64()
+    if trailer_size != obj_count {
+        fail decode_error("PDF trailer /Size (${trailer_size}) does not match xref count (${obj_count})")
+    }
+    let root_id = parse_ref_after_key(trailer_section, "/Root")?
+
+    let catalog_header = read_object_header_text(bytes, obj_offsets, root_id)?
+    if !has_pdf_name_value(catalog_header, "/Type", "/Catalog") {
+        fail decode_error("PDF root object is not /Type /Catalog")
+    }
+    let pages_id = parse_ref_after_key(catalog_header, "/Pages")?
+    let pages_header = read_object_header_text(bytes, obj_offsets, pages_id)?
+    if !has_pdf_name_value(pages_header, "/Type", "/Pages") {
+        fail decode_error("PDF pages root is not /Type /Pages")
+    }
+
+    let declared_count = parse_u32_after_key(pages_header, "/Count")?.to_u64()
+    if declared_count == 0u64 || declared_count > MAX_PDF_PAGES {
+        fail decode_error("PDF /Pages /Count (${declared_count}) is out of bounds")
+    }
+    let kids = parse_kids_refs(pages_header)?
+    if declared_count != kids.len() || kids.len() > MAX_PDF_PAGES {
+        fail decode_error("PDF /Pages /Count (${declared_count}) does not match /Kids count (${kids.len()})")
+    }
+    let seen_kids: Set<u64> = Set.new()
+    for k in 0u64..kids.len() {
+        let kid_id = kids[k]
+        if !seen_kids.insert(kid_id) {
+            fail decode_error("duplicate /Page object ${kid_id} in /Kids")
+        }
+    }
+
+    let inspected_pages: Vec<PdfPageInfo> = Vec.with_capacity(kids.len())
+    let streams: Vec<Vec<u8>> = if collect_streams { Vec.with_capacity(kids.len()) } else { [] }
+    for k in 0u64..kids.len() {
+        let page_obj_id = kids[k]
+        let page_text = read_object_header_text(bytes, obj_offsets, page_obj_id)?
+        if !has_pdf_name_value(page_text, "/Type", "/Page") {
+            fail decode_error("kid object ${page_obj_id} is not /Type /Page")
+        }
+        let (width_pt, height_pt) = parse_media_box(page_text)?
+        let img_obj_id = parse_ref_after_key(page_text, "/Im0")?
+        let img_header = read_object_header_text(bytes, obj_offsets, img_obj_id)?
+        if !has_pdf_name_value(img_header, "/Type", "/XObject")
+            || !has_pdf_name_value(img_header, "/Subtype", "/Image")
+        {
+            fail decode_error("object ${img_obj_id} is not an Image XObject")
+        }
+        let image_width = parse_u32_after_key(img_header, "/Width")?
+        let image_height = parse_u32_after_key(img_header, "/Height")?
+        if image_width == 0u32
+            || image_height == 0u32
+            || image_width > MAX_CANVAS_DIMENSION
+            || image_height > MAX_CANVAS_DIMENSION
+        {
+            fail decode_error("invalid PDF image XObject dimensions ${image_width}x${image_height}")
+        }
+        let stream_len = parse_u32_after_key(img_header, "/Length")?.to_u64()
+        if stream_len == 0u64 {
+            fail decode_error("image XObject ${img_obj_id} has zero-length stream")
+        }
+        let (stream_start, stream_end) = verify_image_stream_bounds(
+            bytes,
+            obj_offsets,
+            img_obj_id,
+            stream_len,
+            find_pdf_key(img_header, "/DCTDecode") is .Some(_),
+        )?
+        if collect_streams {
+            let copy: Vec<u8> = Vec.with_capacity(stream_end - stream_start)
+            copy.push_bytes(bytes[stream_start..stream_end])
+            streams.push(move copy)
+        }
+
+        inspected_pages.push(PdfPageInfo {
+            width_pt,
+            height_pt,
+            image_width,
+            image_height,
+        })
+    }
+
+    (
+        PdfInspection {
+            version,
+            page_count: inspected_pages.len(),
+            pages: move inspected_pages,
+        },
+        move streams,
+    )
+}
+
+priv fn push_ascii(mut out: Vec<u8>, text: str) {
+    let b = std.bytes.of_str(text)
+    out.push_bytes(b.view_of())
+}
+
+/// Walks JPEG marker segments from SOI to verify that a real `SOS` (`0xFF 0xDA`) scan segment
+/// occurs before `EOI` (`0xFF 0xD9`), skipping over APP/COM/table payloads by their declared
+/// segment lengths so `0xFF 0xDA` bytes inside metadata cannot spoof a scan.
+priv fn jpeg_has_complete_scan(bytes: [u8]) -> bool {
+    if bytes.len() < 4u64 || bytes[0u64] != 0xFFu8 || bytes[1u64] != 0xD8u8 {
+        return false
+    }
+    let at: u64 = 2u64
+    let saw_sos = false
+    while at < bytes.len() {
+        if bytes[at] != 0xFFu8 { return false }
+        while at < bytes.len() && bytes[at] == 0xFFu8 { at += 1u64 }
+        if at >= bytes.len() { return false }
+        let marker = bytes[at]
+        at += 1u64
+        if marker == 0xD9u8 { return false }
+        if marker == 0x00u8 || marker == 0xD8u8 { return false }
+        if marker == 0x01u8 || (marker >= 0xD0u8 && marker <= 0xD7u8) { continue }
+        if at + 2u64 > bytes.len() { return false }
+        let seg_len = std.bytes.load_u16_be(bytes, at).to_u64()
+        if seg_len < 2u64 || at + seg_len > bytes.len() { return false }
+        at += seg_len
+        if marker == 0xDAu8 {
+            saw_sos = true
+            break
+        }
+    }
+    if !saw_sos { return false }
+    while at < bytes.len() {
+        if bytes[at] != 0xFFu8 {
+            at += 1u64
+            continue
+        }
+        while at < bytes.len() && bytes[at] == 0xFFu8 { at += 1u64 }
+        if at >= bytes.len() { return false }
+        let marker = bytes[at]
+        at += 1u64
+        if marker == 0xD9u8 { return true }
+        if marker == 0x00u8 || marker == 0x01u8 || (marker >= 0xD0u8 && marker <= 0xD7u8) { continue }
+        if marker == 0xD8u8 { return false }
+        if at + 2u64 > bytes.len() { return false }
+        let seg_len = std.bytes.load_u16_be(bytes, at).to_u64()
+        if seg_len < 2u64 || at + seg_len > bytes.len() { return false }
+        at += seg_len
+    }
+    false
+}
+
+priv fn format_u64_padded10(value: u64) -> str {
+    let s = "${value}"
+    if s.len() >= 10u64 { return s }
+    let zeros = "0".repeat(10u64 - s.len())
+    "${zeros}${s}"
+}
+
+priv fn bytes_to_utf8(slice: [u8], context: str) -> str fails { PictureError } {
+    let buf = std.bytes.Bytes.with_capacity(slice.len())
+    buf.push_bytes(slice)
+    try { buf.to_str()? } catch {
+        std.Malformed { .. } => fail decode_error("invalid UTF-8 in ${context}"),
+    }
+}
+
+priv fn bytes_to_lossy_ascii(slice: [u8]) -> str {
+    let buf = std.bytes.Bytes.with_capacity(slice.len())
+    for i in 0u64..slice.len() {
+        let b = slice[i]
+        if b < 0x80u8 { buf.push_byte(b) } else { buf.push_byte(0x3Fu8) }
+    }
+    buf.to_str() ?? ""
+}
+
+priv fn is_pdf_whitespace(b: u8) -> bool {
+    b == 0x20u8 || b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8 || b == 0x0Cu8 || b == 0x00u8
+}
+
+priv fn is_pdf_delimiter(b: u8) -> bool {
+    is_pdf_whitespace(b)
+        || b == '(' || b == ')' || b == '<' || b == '>'
+        || b == '[' || b == ']' || b == '{' || b == '}'
+        || b == '/' || b == '%'
+}
+
+/// Finds a PDF name key at token boundaries so `/WidthX` does not match `/Width`.
+priv fn find_pdf_key(text: str, key: str) -> Option<u64> {
+    let h = std.bytes.of_str(text).view_of()
+    let nd = std.bytes.of_str(key).view_of()
+    if nd.is_empty() || nd.len() > h.len() { return .None }
+    let limit = h.len() - nd.len()
+    let i: u64 = 0u64
+    while i <= limit {
+        if std.bytes.eq(h[i..i + nd.len()], nd) {
+            let after = i + nd.len()
+            let ok_before = i == 0u64 || is_pdf_delimiter(h[i - 1u64])
+            let ok_after = after == h.len() || is_pdf_delimiter(h[after])
+            if ok_before && ok_after { return .Some(i) }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Returns `true` when `key` is immediately followed (after optional PDF whitespace) by the exact
+/// PDF name token `expected_name` terminated by a PDF delimiter or end-of-string.
+priv fn has_pdf_name_value(text: str, key: str, expected_name: str) -> bool {
+    let h = std.bytes.of_str(text).view_of()
+    let val = std.bytes.of_str(expected_name).view_of()
+    let .Some(pos) = find_pdf_key(text, key) else { return false }
+    let i = pos + key.len()
+    while i < h.len() && is_pdf_whitespace(h[i]) { i += 1u64 }
+    if i + val.len() > h.len() { return false }
+    if !std.bytes.eq(h[i..i + val.len()], val) { return false }
+    let after = i + val.len()
+    after == h.len() || is_pdf_delimiter(h[after])
+}
+
+priv fn split_ascii_whitespace(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && is_pdf_whitespace(text.byte(i)) { i += 1u64 }
+        let start = i
+        while i < n && !is_pdf_whitespace(text.byte(i)) { i += 1u64 }
+        if i > start { out.push("${text[start..i]}") }
+    }
+    out
+}
+
+priv fn split_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = text.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if text.byte(i) == 0x0Au8 {
+            let end = if i > start && text.byte(i - 1u64) == 0x0Du8 { i - 1u64 } else { i }
+            out.push("${text[start..end]}")
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < n {
+        let end = if text.byte(n - 1u64) == 0x0Du8 { n - 1u64 } else { n }
+        out.push("${text[start..end]}")
+    }
+    out
+}
+
+priv fn parse_u64_strict(raw: str) -> Option<u64> {
+    if raw.is_empty() { return .None }
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b < 0x30u8 || b > 0x39u8 { return .None }
+    }
+    try std.num.parse_u64(raw)
+}
+
+priv fn parse_u32_strict(raw: str) -> Option<u32> {
+    let .Some(v) = parse_u64_strict(raw) else { return .None }
+    if v > 4_294_967_295u64 { return .None }
+    .Some(v.to_u32())
+}
+
+priv fn find_subslice(haystack: [u8], needle: [u8]) -> Option<u64> {
+    if needle.is_empty() || needle.len() > haystack.len() { return .None }
+    let limit = haystack.len() - needle.len()
+    let i: u64 = 0u64
+    while i <= limit {
+        if std.bytes.eq(haystack[i..i + needle.len()], needle) { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn rfind_str(haystack: str, needle: str) -> Option<u64> {
+    let h = std.bytes.of_str(haystack).view_of()
+    let nd = std.bytes.of_str(needle).view_of()
+    if nd.is_empty() || nd.len() > h.len() { return .None }
+    let i = h.len() - nd.len()
+    loop {
+        if std.bytes.eq(h[i..i + nd.len()], nd) { return .Some(i) }
+        if i == 0u64 { return .None }
+        i -= 1u64
+    }
+}
+
+priv fn read_object_header_text(
+    bytes: [u8],
+    offsets: view Vec<Option<u64>>,
+    obj_id: u64,
+) -> str fails { PictureError } {
+    if obj_id >= offsets.len() {
+        fail decode_error("PDF object ${obj_id} missing from xref")
+    }
+    let .Some(offset) = offsets[obj_id] else {
+        fail decode_error("PDF object ${obj_id} missing from xref")
+    }
+    if offset >= bytes.len() {
+        fail decode_error("PDF object ${obj_id} offset out of bounds")
+    }
+    let expected_prefix = "${obj_id} 0 obj"
+    let prefix_bytes = std.bytes.of_str(expected_prefix).view_of()
+    let slice = bytes[offset..bytes.len()]
+    if slice.len() < prefix_bytes.len() || !std.bytes.eq(slice[0u64..prefix_bytes.len()], prefix_bytes) {
+        fail decode_error("xref offset for object ${obj_id} does not match `${expected_prefix}`")
+    }
+    let window_len = std.num.min(slice.len(), 64u64 * 1024u64)
+    let window = slice[0u64..window_len]
+    let end = match find_subslice(window, b"stream\n") {
+        .Some(pos) => pos,
+        .None => match find_subslice(window, b"endobj") {
+            .Some(pos) => pos,
+            .None => window.len(),
+        },
+    }
+    bytes_to_lossy_ascii(window[0u64..end])
+}
+
+priv fn verify_image_stream_bounds(
+    bytes: [u8],
+    offsets: view Vec<Option<u64>>,
+    obj_id: u64,
+    stream_len: u64,
+    expect_jpeg: bool,
+) -> (u64, u64) fails { PictureError } {
+    if obj_id >= offsets.len() {
+        fail decode_error("PDF image object ${obj_id} missing from xref")
+    }
+    let .Some(offset) = offsets[obj_id] else {
+        fail decode_error("PDF image object ${obj_id} missing from xref")
+    }
+    if offset >= bytes.len() {
+        fail decode_error("PDF image object out of bounds")
+    }
+    let slice = bytes[offset..bytes.len()]
+    let search_cap = std.num.min(slice.len(), 1024u64)
+    let .Some(marker_pos) = find_subslice(slice[0u64..search_cap], b"stream\n") else {
+        fail decode_error("PDF image object ${obj_id} missing stream marker")
+    }
+    let data_start = marker_pos + 7u64
+    let data_end = try {
+        data_start.checked_add(stream_len)?
+    } catch {
+        std.Overflow { .. } => fail decode_error("PDF image stream length overflow"),
+    }
+    if data_end > slice.len() {
+        fail decode_error("PDF image object ${obj_id} stream truncated")
+    }
+    let stream_data = slice[data_start..data_end]
+    if expect_jpeg && (stream_data.len() < 3u64 || stream_data[0u64] != 0xFFu8 || stream_data[1u64] != 0xD8u8 || stream_data[2u64] != 0xFFu8) {
+        fail decode_error("PDF image object ${obj_id} /DCTDecode stream missing JPEG SOI")
+    }
+    let after = slice[data_end..slice.len()]
+    let check_start: u64 = if !after.is_empty() && after[0u64] == 0x0Au8 { 1u64 } else { 0u64 }
+    let trimmed = after[check_start..after.len()]
+    if trimmed.len() < 9u64 || !std.bytes.eq(trimmed[0u64..9u64], b"endstream") {
+        fail decode_error("PDF image object ${obj_id} stream length mismatch before endstream")
+    }
+    (offset + data_start, offset + data_end)
+}
+
+priv fn parse_ref_after_key(text: str, key: str) -> u64 fails { PictureError } {
+    let .Some(pos) = find_pdf_key(text, key) else {
+        fail decode_error("missing PDF key `${key}`")
+    }
+    let after = pos + key.len()
+    if after >= text.len() {
+        fail decode_error("truncated PDF value for `${key}`")
+    }
+    let tokens = split_ascii_whitespace("${text[after..text.len()]}")
+    if tokens.len() < 3u64 {
+        fail decode_error("malformed indirect reference after `${key}`")
+    }
+    let .Some(obj_id) = parse_u64_strict(tokens[0u64]) else {
+        fail decode_error("invalid object reference after `${key}`")
+    }
+    if tokens[1u64] != "0" || tokens[2u64] != "R" {
+        fail decode_error("malformed indirect reference after `${key}`")
+    }
+    obj_id
+}
+
+priv fn parse_u32_after_key(text: str, key: str) -> u32 fails { PictureError } {
+    let .Some(pos) = find_pdf_key(text, key) else {
+        fail decode_error("missing PDF key `${key}`")
+    }
+    let after = pos + key.len()
+    if after >= text.len() {
+        fail decode_error("truncated PDF integer after `${key}`")
+    }
+    let tokens = split_ascii_whitespace("${text[after..text.len()]}")
+    if tokens.is_empty() {
+        fail decode_error("missing PDF integer after `${key}`")
+    }
+    let raw = tokens[0u64]
+    let .Some(val) = parse_u32_strict(raw) else {
+        fail decode_error("invalid PDF integer `${raw}` after `${key}`")
+    }
+    val
+}
+
+priv fn parse_kids_refs(text: str) -> Vec<u64> fails { PictureError } {
+    let .Some(kids_pos) = find_pdf_key(text, "/Kids") else {
+        fail decode_error("missing /Kids array in /Pages")
+    }
+    let rest = "${text[kids_pos..text.len()]}"
+    let found_open = try rest.find("[")
+    let .Ok(open) = found_open else {
+        fail decode_error("missing '[' in /Kids array")
+    }
+    if open + 1u64 >= rest.len() {
+        fail decode_error("truncated /Kids array")
+    }
+    let after_open = "${rest[open + 1u64..rest.len()]}"
+    let found_close = try after_open.find("]")
+    let .Ok(close) = found_close else {
+        fail decode_error("missing ']' in /Kids array")
+    }
+    let inner = "${after_open[0u64..close]}"
+    let tokens = split_ascii_whitespace(inner)
+    if tokens.is_empty() || tokens.len() % 3u64 != 0u64 {
+        fail decode_error("malformed /Kids indirect reference list")
+    }
+    let kid_count = tokens.len() / 3u64
+    if kid_count > MAX_PDF_PAGES {
+        fail decode_error("PDF /Kids count (${kid_count}) exceeds maximum supported limit ${MAX_PDF_PAGES}")
+    }
+    let out: Vec<u64> = Vec.with_capacity(kid_count)
+    let i: u64 = 0u64
+    while i < tokens.len() {
+        let id_tok = tokens[i]
+        let gen_tok = tokens[i + 1u64]
+        let r_tok = tokens[i + 2u64]
+        if gen_tok != "0" || r_tok != "R" {
+            fail decode_error("malformed indirect reference in /Kids")
+        }
+        let .Some(id) = parse_u64_strict(id_tok) else {
+            fail decode_error("invalid /Kids object id `${id_tok}`")
+        }
+        out.push(id)
+        i += 3u64
+    }
+    out
+}
+
+priv fn parse_media_box(text: str) -> (u32, u32) fails { PictureError } {
+    let .Some(mb_pos) = find_pdf_key(text, "/MediaBox") else {
+        fail decode_error("missing /MediaBox in /Page")
+    }
+    let rest = "${text[mb_pos..text.len()]}"
+    let found_open = try rest.find("[")
+    let .Ok(open) = found_open else {
+        fail decode_error("missing '[' in /MediaBox")
+    }
+    if open + 1u64 >= rest.len() {
+        fail decode_error("truncated /MediaBox")
+    }
+    let after_open = "${rest[open + 1u64..rest.len()]}"
+    let found_close = try after_open.find("]")
+    let .Ok(close) = found_close else {
+        fail decode_error("missing ']' in /MediaBox")
+    }
+    let inner = "${after_open[0u64..close]}"
+    let tokens = split_ascii_whitespace(inner)
+    if tokens.len() != 4u64 {
+        fail decode_error("expected 4 coordinates in /MediaBox")
+    }
+    let .Some(x0) = parse_u32_strict(tokens[0u64]) else {
+        fail decode_error("invalid /MediaBox coordinate `${tokens[0u64]}`")
+    }
+    let .Some(y0) = parse_u32_strict(tokens[1u64]) else {
+        fail decode_error("invalid /MediaBox coordinate `${tokens[1u64]}`")
+    }
+    let .Some(x1) = parse_u32_strict(tokens[2u64]) else {
+        fail decode_error("invalid /MediaBox coordinate `${tokens[2u64]}`")
+    }
+    let .Some(y1) = parse_u32_strict(tokens[3u64]) else {
+        fail decode_error("invalid /MediaBox coordinate `${tokens[3u64]}`")
+    }
+    if x1 <= x0 || y1 <= y0 {
+        fail decode_error("zero-area /MediaBox in PDF")
+    }
+    (x1 - x0, y1 - y0)
+}
