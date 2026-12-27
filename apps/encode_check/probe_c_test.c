@@ -56,6 +56,40 @@ int main(void) {
     CHECK(!s.have_step);
     CHECK(mn == 0 && mx == 0);
 
+    // 6. Extreme PTS jumps that would overflow signed int64 subtraction must not trigger UB.
+    pts_step_init(&s);
+    pts_step_record(&s, INT64_MAX);
+    pts_step_record(&s, -2);
+    pts_step_finish(&s, &mn, &mx);
+    CHECK(!s.have_step);
+    CHECK(mn == 0 && mx == 0);
+
+    pts_step_init(&s);
+    pts_step_record(&s, INT64_MIN + 1);
+    pts_step_record(&s, 5);
+    pts_step_finish(&s, &mn, &mx);
+    CHECK(!s.have_step);
+    CHECK(mn == 0 && mx == 0);
+
+    // 7. ts_to_ticks_checked and probe_frame_ticks reject AV_NOPTS_VALUE, invalid time bases, and overflow.
+    int64_t ticks = 999;
+    CHECK(!ts_to_ticks_checked(AV_NOPTS_VALUE, (AVRational){1, 30}, &ticks));
+    CHECK(!ts_to_ticks_checked(AV_NOPTS_VALUE, (AVRational){1, 90000}, &ticks));
+    CHECK(!ts_to_ticks_checked(10, (AVRational){0, 30}, &ticks));
+    CHECK(!ts_to_ticks_checked(10, (AVRational){-1, 30}, &ticks));
+    CHECK(!ts_to_ticks_checked(10, (AVRational){1, 0}, &ticks));
+    CHECK(!ts_to_ticks_checked(INT64_MAX, (AVRational){1, 1}, &ticks));
+    CHECK(ts_to_ticks_checked(30, (AVRational){1, 30}, &ticks) && ticks == TICKS_PER_SECOND);
+
+    AVFrame *f = av_frame_alloc();
+    CHECK(f != NULL);
+    f->best_effort_timestamp = AV_NOPTS_VALUE;
+    f->pts = AV_NOPTS_VALUE;
+    CHECK(!probe_frame_ticks(f, (AVRational){1, 30}, &ticks));
+    f->pts = 15;
+    CHECK(probe_frame_ticks(f, (AVRational){1, 30}, &ticks) && ticks == TICKS_PER_SECOND / 2);
+    av_frame_free(&f);
+
     printf("probe_c_test: PASS\n");
     return 0;
 }

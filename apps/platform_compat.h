@@ -959,66 +959,10 @@ static inline int zonda_reflink(zonda_fd_t dst_fd, zonda_fd_t src_fd, const char
     return -1;
 }
 
+static inline char *zonda_realpath_utf8_win32(const char *path);
+
 static inline char *zonda_realpath_utf8(const char *path) {
-    wchar_t *wpath = zonda_utf8_to_wide(path);
-    if (!wpath) return NULL;
-    HANDLE h = CreateFileW(
-        wpath,
-        0,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        NULL,
-        OPEN_EXISTING,
-        FILE_FLAG_BACKUP_SEMANTICS,
-        NULL
-    );
-    free(wpath);
-    if (h == INVALID_HANDLE_VALUE) {
-        errno = zonda_win32_err_to_errno(GetLastError());
-        return NULL;
-    }
-    DWORD need = GetFinalPathNameByHandleW(h, NULL, 0, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-    if (need == 0) {
-        DWORD err = GetLastError();
-        CloseHandle(h);
-        errno = zonda_win32_err_to_errno(err);
-        return NULL;
-    }
-    wchar_t *wout = (wchar_t *)malloc(((size_t)need + 1) * sizeof(wchar_t));
-    if (!wout) {
-        CloseHandle(h);
-        errno = ENOMEM;
-        return NULL;
-    }
-    DWORD got = GetFinalPathNameByHandleW(h, wout, need + 1, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-    DWORD err = (got == 0 || got > need) ? GetLastError() : 0;
-    CloseHandle(h);
-    if (got == 0 || got > need) {
-        free(wout);
-        errno = (err != 0) ? zonda_win32_err_to_errno(err) : ERANGE;
-        return NULL;
-    }
-    // Strip leading `\\?\` (converting `\\?\UNC\server\share` to `\\server\share`).
-    char *utf8 = NULL;
-    if (wcsncmp(wout, L"\\\\?\\UNC\\", 8) == 0) {
-        size_t rem = wcslen(wout + 8);
-        wchar_t *unc = (wchar_t *)malloc((rem + 3) * sizeof(wchar_t));
-        if (!unc) {
-            free(wout);
-            errno = ENOMEM;
-            return NULL;
-        }
-        unc[0] = L'\\';
-        unc[1] = L'\\';
-        memcpy(unc + 2, wout + 8, (rem + 1) * sizeof(wchar_t));
-        utf8 = zonda_wide_to_utf8(unc);
-        free(unc);
-    } else if (wcsncmp(wout, L"\\\\?\\", 4) == 0) {
-        utf8 = zonda_wide_to_utf8(wout + 4);
-    } else {
-        utf8 = zonda_wide_to_utf8(wout);
-    }
-    free(wout);
-    return utf8;
+    return zonda_realpath_utf8_win32(path);
 }
 
 static inline int zonda_mkdir_utf8(const char *path, uint32_t mode) {
@@ -1481,3 +1425,72 @@ static inline int64_t zonda_vmhwm_kb(void) {
     return -1;
 #endif
 }
+
+#if defined(_WIN32) || defined(ZONDA_TEST_WIN32_REALPATH)
+static inline char *zonda_realpath_utf8_win32(const char *path) {
+    wchar_t *wpath = zonda_utf8_to_wide(path);
+    if (!wpath) return NULL;
+    HANDLE h = CreateFileW(
+        wpath,
+        0,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS,
+        NULL
+    );
+    free(wpath);
+    if (h == INVALID_HANDLE_VALUE) {
+        errno = zonda_win32_err_to_errno(GetLastError());
+        return NULL;
+    }
+    DWORD need = GetFinalPathNameByHandleW(h, NULL, 0, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (need == 0) {
+        DWORD err = GetLastError();
+        CloseHandle(h);
+        errno = zonda_win32_err_to_errno(err);
+        return NULL;
+    }
+    wchar_t *wout = (wchar_t *)malloc(((size_t)need + 1) * sizeof(wchar_t));
+    if (!wout) {
+        CloseHandle(h);
+        errno = ENOMEM;
+        return NULL;
+    }
+    DWORD got = GetFinalPathNameByHandleW(h, wout, need + 1, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    DWORD err = (got == 0) ? GetLastError() : 0;
+    CloseHandle(h);
+    if (got == 0) {
+        free(wout);
+        errno = (err != 0) ? zonda_win32_err_to_errno(err) : EIO;
+        return NULL;
+    }
+    if (got > need) {
+        free(wout);
+        errno = ERANGE;
+        return NULL;
+    }
+    // Strip leading `\\?\` (converting `\\?\UNC\server\share` to `\\server\share`).
+    char *utf8 = NULL;
+    if (wcsncmp(wout, L"\\\\?\\UNC\\", 8) == 0) {
+        size_t rem = wcslen(wout + 8);
+        wchar_t *unc = (wchar_t *)malloc((rem + 3) * sizeof(wchar_t));
+        if (!unc) {
+            free(wout);
+            errno = ENOMEM;
+            return NULL;
+        }
+        unc[0] = L'\\';
+        unc[1] = L'\\';
+        memcpy(unc + 2, wout + 8, (rem + 1) * sizeof(wchar_t));
+        utf8 = zonda_wide_to_utf8(unc);
+        free(unc);
+    } else if (wcsncmp(wout, L"\\\\?\\", 4) == 0) {
+        utf8 = zonda_wide_to_utf8(wout + 4);
+    } else {
+        utf8 = zonda_wide_to_utf8(wout);
+    }
+    free(wout);
+    return utf8;
+}
+#endif

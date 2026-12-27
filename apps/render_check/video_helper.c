@@ -34,7 +34,7 @@ static char *dup_path(const uint8_t *ptr, size_t len) {
 }
 
 static bool ts_to_ticks_checked(int64_t ts, AVRational tb, int64_t *out) {
-    if (ts == AV_NOPTS_VALUE || tb.den <= 0 || tb.num < 0) return false;
+    if (ts == AV_NOPTS_VALUE || tb.den <= 0 || tb.num <= 0) return false;
     __int128 num = (__int128)ts * (__int128)tb.num * (__int128)TICKS_PER_SECOND;
     __int128 den = (__int128)tb.den;
     __int128 q = (num >= 0) ? ((num + den / 2) / den) : ((num - den / 2) / den);
@@ -215,10 +215,15 @@ int32_t rcheck_decode_yuv420p_at(
     }
 
     int64_t start_ticks = 0;
+    bool have_start = false;
     if (st->start_time != AV_NOPTS_VALUE) {
-        (void)ts_to_ticks_checked(st->start_time, st->time_base, &start_ticks);
-    } else if (ictx->start_time != AV_NOPTS_VALUE) {
-        (void)ts_to_ticks_checked(ictx->start_time, (AVRational){1, AV_TIME_BASE}, &start_ticks);
+        have_start = ts_to_ticks_checked(st->start_time, st->time_base, &start_ticks);
+    }
+    if (!have_start && ictx->start_time != AV_NOPTS_VALUE) {
+        have_start = ts_to_ticks_checked(ictx->start_time, (AVRational){1, AV_TIME_BASE}, &start_ticks);
+    }
+    if (!have_start) {
+        start_ticks = 0;
     }
 
     AVPacket *pkt = av_packet_alloc();

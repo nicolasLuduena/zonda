@@ -9,8 +9,8 @@
     } \
 } while (0)
 
-// Builds a minimal 2-frame AVI or raw MPEG1/H.264 file whose packets have AV_NOPTS_VALUE.
-static int write_nopts_video(const char *path) {
+// Builds a minimal 2-frame MKV video with explicit monotonic PTS.
+static int write_mkv_video(const char *path) {
     AVFormatContext *octx = NULL;
     if (avformat_alloc_output_context2(&octx, NULL, "matroska", path) < 0 || !octx) return -1;
     const AVCodec *enc = avcodec_find_encoder(AV_CODEC_ID_MPEG2VIDEO);
@@ -70,11 +70,61 @@ static int write_nopts_video(const char *path) {
     return 0;
 }
 
+// Writes a minimal raw MJPEG file (containerless bitstream whose demuxed packets/frames have AV_NOPTS_VALUE).
+static int write_nopts_mjpeg(const char *path) {
+    const AVCodec *enc = avcodec_find_encoder(AV_CODEC_ID_MJPEG);
+    if (!enc) return -1;
+    AVCodecContext *ectx = avcodec_alloc_context3(enc);
+    if (!ectx) return -2;
+    ectx->width = 16;
+    ectx->height = 16;
+    ectx->time_base = (AVRational){1, 30};
+    ectx->pix_fmt = AV_PIX_FMT_YUVJ420P;
+    if (avcodec_open2(ectx, enc, NULL) < 0) { avcodec_free_context(&ectx); return -3; }
+
+    AVFrame *f = av_frame_alloc();
+    AVPacket *p = av_packet_alloc();
+    if (!f || !p) { av_frame_free(&f); av_packet_free(&p); avcodec_free_context(&ectx); return -4; }
+    f->format = ectx->pix_fmt;
+    f->width = ectx->width;
+    f->height = ectx->height;
+    if (av_frame_get_buffer(f, 1) < 0) { av_frame_free(&f); av_packet_free(&p); avcodec_free_context(&ectx); return -5; }
+    memset(f->data[0], 140, (size_t)f->linesize[0] * 16);
+    memset(f->data[1], 128, (size_t)f->linesize[1] * 8);
+    memset(f->data[2], 128, (size_t)f->linesize[2] * 8);
+
+    FILE *fp = fopen(path, "wb");
+    if (!fp) { av_frame_free(&f); av_packet_free(&p); avcodec_free_context(&ectx); return -6; }
+
+    for (int i = 0; i < 2; i++) {
+        f->pts = AV_NOPTS_VALUE;
+        if (avcodec_send_frame(ectx, f) == 0) {
+            while (avcodec_receive_packet(ectx, p) == 0) {
+                fwrite(p->data, 1, (size_t)p->size, fp);
+                av_packet_unref(p);
+            }
+        }
+    }
+    avcodec_send_frame(ectx, NULL);
+    while (avcodec_receive_packet(ectx, p) == 0) {
+        fwrite(p->data, 1, (size_t)p->size, fp);
+        av_packet_unref(p);
+    }
+    fclose(fp);
+    av_frame_free(&f);
+    av_packet_free(&p);
+    avcodec_free_context(&ectx);
+    return 0;
+}
+
 int main(void) {
-    // 1. AV_NOPTS_VALUE must not overflow int64 in timestamp conversion.
+    // 1. AV_NOPTS_VALUE, invalid time bases (including tb.num == 0), and overflow must be rejected.
     int64_t ticks = 12345;
     CHECK(!ts_to_ticks_checked(AV_NOPTS_VALUE, (AVRational){1, 30}, &ticks));
     CHECK(!ts_to_ticks_checked(AV_NOPTS_VALUE, (AVRational){1, 90000}, &ticks));
+    CHECK(!ts_to_ticks_checked(10, (AVRational){0, 30}, &ticks));
+    CHECK(!ts_to_ticks_checked(10, (AVRational){-1, 30}, &ticks));
+    CHECK(!ts_to_ticks_checked(10, (AVRational){1, 0}, &ticks));
     CHECK(!ts_to_ticks_checked(INT64_MAX, (AVRational){1, 1}, &ticks));
     CHECK(ts_to_ticks_checked(30, (AVRational){1, 30}, &ticks) && ticks == TICKS_PER_SECOND);
 
@@ -120,6 +170,14 @@ int main(void) {
         &out, y_buf, sizeof(y_buf), u_buf, sizeof(u_buf), v_buf, sizeof(v_buf)
     );
     CHECK(rc < 0);
+
+    // Undersized output buffer returns -8 cleanly.
+    bad_frame->format = AV_PIX_FMT_RGB24;
+    rc = rcheck_copy_frame_yuv420p(
+        bad_frame, AVCOL_SPC_BT709, AVCOL_RANGE_MPEG,
+        &out, y_buf, 4, u_buf, sizeof(u_buf), v_buf, sizeof(v_buf)
+    );
+    CHECK(rc == -8);
     av_frame_free(&bad_frame);
 
     // 4. Valid RGB24 frame converts cleanly to YUV420P.
@@ -138,19 +196,31 @@ int main(void) {
     CHECK(out.width == 16 && out.height == 16);
     av_frame_free(&rgb);
 
-    // 5. End-to-end decode works on a real MKV video.
+    // 5. End-to-end decode works on a real MKV video with PTS.
     char tmpl[] = "/tmp/rcheck_vh_XXXXXX";
     char *dir = mkdtemp(tmpl);
     CHECK(dir != NULL);
     char vid[256];
     snprintf(vid, sizeof(vid), "%s/t.mkv", dir);
-    CHECK(write_nopts_video(vid) == 0);
+    CHECK(write_mkv_video(vid) == 0);
     rc = rcheck_decode_yuv420p_at(
         (const uint8_t *)vid, strlen(vid), 0,
         &out, y_buf, sizeof(y_buf), u_buf, sizeof(u_buf), v_buf, sizeof(v_buf)
     );
     CHECK(rc == 0 && out.width == 16 && out.height == 16);
     unlink(vid);
+
+    // 6. End-to-end decode on a raw MJPEG stream whose packets lack PTS (AV_NOPTS_VALUE)
+    //    must succeed cleanly under UBSan without int64 timestamp overflow.
+    char mjpeg[256];
+    snprintf(mjpeg, sizeof(mjpeg), "%s/nopts.mjpeg", dir);
+    CHECK(write_nopts_mjpeg(mjpeg) == 0);
+    rc = rcheck_decode_yuv420p_at(
+        (const uint8_t *)mjpeg, strlen(mjpeg), TICKS_PER_SECOND,
+        &out, y_buf, sizeof(y_buf), u_buf, sizeof(u_buf), v_buf, sizeof(v_buf)
+    );
+    CHECK(rc == 0 && out.width == 16 && out.height == 16);
+    unlink(mjpeg);
     rmdir(dir);
 
     printf("video_helper_c_test: PASS\n");
