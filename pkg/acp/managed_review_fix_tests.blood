@@ -118,3 +118,49 @@ test "pre-release versions sort below their corresponding stable release" {
     assert compare_versions("1.10.0-beta.1+build", "1.10.0-beta.1") == 0
     assert compare_versions("1.9.9", "1.10.0-beta.1") < 0
 }
+
+test "upgrade_managed_agent and cleanup_stale_managed_releases respect the install lock" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("upgrade_lock_")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let agents = std.path.join(root, "agents")
+        rf_seed_managed_release(agents, .Codex, "1.0.0", "codex-acp")?
+
+        let kind_dir = std.path.join(agents, "codex")
+        let active_staging = std.path.join(kind_dir, ".staging-1.1.0-active")
+        std.sys.Fs.make_dir_all(active_staging)?
+
+        let npm_marker = std.path.join(root, "npm-invoked")
+        let fake_npm = std.path.join(root, "fake-npm")
+        rf_write_exec(
+            fake_npm,
+            "#!/bin/sh\ntouch '@MARKER@'\nprintf '\"1.1.0\"\\n'\nexit 0\n".replace("@MARKER@", npm_marker),
+        )?
+
+        // Hold the per-kind install lock as an in-flight install/upgrade would.
+        let lock_path = std.path.join(agents, ".install-lock-codex")
+        {
+            let held = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path), .ReadWriteCreateNoFollow, 0o600)?
+            defer { std.sys.Fs.close(move held) ?? () }
+            std.sys.Fs.lock(held, .ExclusiveNonBlocking)?
+
+            // 1. cleanup_stale_managed_releases must not delete active staging while lock is held.
+            cleanup_stale_managed_releases(agents, .Codex)
+            assert std.sys.Fs.exists(active_staging)?
+
+            // 2. upgrade_managed_agent must wait on the install lock and skip on timeout without running npm
+            //    or modifying metadata.json.
+            let skipped = upgrade_managed_agent(agents, .Codex, .Some(fake_npm), 150_000_000)
+            assert skipped is .Skipped { .. }
+            assert !(std.sys.Fs.exists(npm_marker)?)
+            assert managed_agent_available_version(agents, .Codex) == .Some("1.0.0")
+            assert std.sys.Fs.exists(active_staging)?
+        }
+
+        // After the lock is released, cleanup removes the abandoned staging folder.
+        cleanup_stale_managed_releases(agents, .Codex)
+        assert !(std.sys.Fs.exists(active_staging)?)
+    }
+}
