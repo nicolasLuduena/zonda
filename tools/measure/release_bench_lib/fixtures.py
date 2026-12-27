@@ -105,31 +105,34 @@ def ensure_playback_spans(measure_dir: pathlib.Path) -> pathlib.Path:
     return spans
 
 
-def ensure_cold_start_project() -> pathlib.Path:
-    """Minimal valid static project for repeatable cold-start measurement."""
-    proj = scratch_root() / "projects/cold-start"
-    zonda_json = proj / "zonda.json"
-    if zonda_json.is_file():
-        return proj
-    proj.mkdir(parents=True, exist_ok=True)
-    doc = {
+def _static_project_doc(
+    *,
+    title: str,
+    comp_id: str,
+    comp_name: str,
+    deliv_id: str,
+    deliv_name: str,
+    width: int,
+    height: int,
+) -> dict[str, Any]:
+    return {
         "schema_version": 1,
-        "title": "Cold Start Bench",
+        "title": title,
         "created_at": "2026-12-27T00:00:00Z",
         "updated_at": "2026-12-27T00:00:00Z",
         "media": {},
         "compositions": {
-            "comp-cover": {
-                "id": "comp-cover",
-                "name": "Cover",
+            comp_id: {
+                "id": comp_id,
+                "name": comp_name,
                 "body": {
                     "kind": "static",
                     "pages": [
                         {
                             "id": "page-1",
                             "name": "Slide 1",
-                            "width": 1080,
-                            "height": 1080,
+                            "width": width,
+                            "height": height,
                             "background": {"r": 0.08, "g": 0.1, "b": 0.14, "a": 1.0},
                             "layers": [],
                         }
@@ -138,16 +141,34 @@ def ensure_cold_start_project() -> pathlib.Path:
             }
         },
         "deliverables": {
-            "deliv-cover": {
-                "id": "deliv-cover",
-                "name": "Cover PNG",
-                "composition_id": "comp-cover",
+            deliv_id: {
+                "id": deliv_id,
+                "name": deliv_name,
+                "composition_id": comp_id,
                 "format": "png",
-                "width": 1080,
-                "height": 1080,
+                "width": width,
+                "height": height,
             }
         },
     }
+
+
+def ensure_cold_start_project() -> pathlib.Path:
+    """Minimal valid static project for repeatable cold-start measurement."""
+    proj = scratch_root() / "projects/cold-start"
+    zonda_json = proj / "zonda.json"
+    if zonda_json.is_file():
+        return proj
+    proj.mkdir(parents=True, exist_ok=True)
+    doc = _static_project_doc(
+        title="Cold Start Bench",
+        comp_id="comp-cover",
+        comp_name="Cover",
+        deliv_id="deliv-cover",
+        deliv_name="Cover PNG",
+        width=1080,
+        height=1080,
+    )
     zonda_json.write_text(json.dumps(doc, indent=2) + "\n")
     return proj
 
@@ -402,42 +423,15 @@ def ensure_chat_500_project() -> pathlib.Path:
         return proj
     (proj / ".zonda/chats").mkdir(parents=True, exist_ok=True)
 
-    doc = {
-        "schema_version": 1,
-        "title": "Chat 500 Bench",
-        "created_at": "2026-12-27T00:00:00Z",
-        "updated_at": "2026-12-27T00:00:00Z",
-        "media": {},
-        "compositions": {
-            "comp-poster": {
-                "id": "comp-poster",
-                "name": "Poster",
-                "body": {
-                    "kind": "static",
-                    "pages": [
-                        {
-                            "id": "page-1",
-                            "name": "Slide 1",
-                            "width": 1080,
-                            "height": 1350,
-                            "background": {"r": 0.08, "g": 0.1, "b": 0.14, "a": 1.0},
-                            "layers": [],
-                        }
-                    ],
-                },
-            }
-        },
-        "deliverables": {
-            "deliv-poster": {
-                "id": "deliv-poster",
-                "name": "Poster PNG",
-                "composition_id": "comp-poster",
-                "format": "png",
-                "width": 1080,
-                "height": 1350,
-            }
-        },
-    }
+    doc = _static_project_doc(
+        title="Chat 500 Bench",
+        comp_id="comp-poster",
+        comp_name="Poster",
+        deliv_id="deliv-poster",
+        deliv_name="Poster PNG",
+        width=1080,
+        height=1350,
+    )
     (proj / "zonda.json").write_text(json.dumps(doc, indent=2) + "\n")
 
     turns = []
@@ -529,8 +523,6 @@ def ensure_export_1080p_project(duration_secs: int = 600, fps: int = 30) -> path
     for i in range(n_reps):
         t_in = i * clip_ticks
         rem = min(clip_ticks, total_ticks - t_in)
-        if rem <= 0:
-            break
         v_clips.append(
             {
                 "id": f"v-{i:03d}",

@@ -10,17 +10,19 @@ to `$GITHUB_ENV` (`--github-env`).
 from __future__ import annotations
 
 import argparse
-import hashlib
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
-import time
-import urllib.error
-import urllib.request
 import zipfile
 from pathlib import Path
+
+sys.dont_write_bytecode = True
+_TOOLS_DIR = str(Path(__file__).resolve().parent)
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+import blood  # noqa: E402
 
 FFMPEG_TAG = "autobuild-2026-11-30-12-45"
 FFMPEG_ZIP = "ffmpeg-n9.1-7-gb19b76de55-win64-lgpl-shared-9.1.zip"
@@ -41,54 +43,6 @@ CURL_ROOT_NAME = f"curl-{CURL_VERSION}-win64-mingw"
 def die(msg: str) -> None:
     print(f"fetch-win-sdks: {msg}", file=sys.stderr)
     sys.exit(1)
-
-
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        while True:
-            chunk = f.read(1024 * 1024)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def download_verified(url: str, dest: Path, expected_sha256: str) -> None:
-    curl = shutil.which("curl")
-    last_err: str | None = None
-    if curl:
-        res = subprocess.run(
-            [curl, "-fsSL", "--retry", "3", "-o", str(dest), url],
-            capture_output=True,
-            text=True,
-        )
-        if res.returncode == 0 and dest.is_file():
-            actual = sha256_file(dest)
-            if actual != expected_sha256:
-                die(
-                    f"checksum mismatch for {url}: expected {expected_sha256}, got {actual}"
-                )
-            return
-        last_err = res.stderr.strip() or f"curl exited with {res.returncode}"
-
-    req = urllib.request.Request(url, headers={"User-Agent": "zonda-win-sdks/1"})
-    for attempt in range(3):
-        try:
-            with urllib.request.urlopen(req, timeout=180) as resp, dest.open("wb") as out:
-                shutil.copyfileobj(resp, out, length=1024 * 1024)
-            actual = sha256_file(dest)
-            if actual != expected_sha256:
-                die(
-                    f"checksum mismatch for {url}: expected {expected_sha256}, got {actual}"
-                )
-            return
-        except (urllib.error.URLError, OSError) as exc:
-            last_err = str(exc)
-            if attempt < 2:
-                time.sleep(1.5 * (attempt + 1))
-
-    die(f"failed to download {url}: {last_err}")
 
 
 def safe_extract_zip(archive: Path, dest: Path) -> None:
@@ -124,7 +78,7 @@ def ensure_sdk(
     try:
         zip_path = stage / f"{name}.zip"
         print(f"fetch-win-sdks: downloading {name} ({url})", file=sys.stderr)
-        download_verified(url, zip_path, expected_sha256)
+        blood.download_file(url, zip_path, expected_sha256, timeout=180, user_agent="zonda-win-sdks/1")
         extract_dir = stage / "extract"
         safe_extract_zip(zip_path, extract_dir)
         inner = extract_dir / extracted_subdir

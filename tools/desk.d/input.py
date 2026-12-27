@@ -118,9 +118,6 @@ class InputClient:
             cmds.append(f"ptr_rel {ox:.2f} {oy:.2f}")
         self.send(*cmds)
 
-    def move_rel(self, dx: float, dy: float) -> None:
-        self.send(f"ptr_rel {dx:.2f} {dy:.2f}")
-
     def button_down(self, button: str = "left") -> None:
         self.send(f"ptr_btn {button} 1")
 

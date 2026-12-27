@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import contextlib
+import fcntl
+import hashlib
 import json
 import os
 import pathlib
@@ -121,24 +123,43 @@ def ensure_binaries(repo_root: pathlib.Path, needed: set[str], *, auto_build: bo
 
 
 def ensure_beep_probe(measure_dir: pathlib.Path) -> pathlib.Path:
-    probe_bin = fixtures.scratch_root() / "beep-probe"
     src = measure_dir / "beep-probe.c"
-    if probe_bin.is_file() and probe_bin.stat().st_mtime >= src.stat().st_mtime:
-        return probe_bin
-    probe_bin.parent.mkdir(parents=True, exist_ok=True)
+    src_bytes = src.read_bytes()
+    cc = os.environ.get("CC", "cc")
     flags = subprocess.run(
         ["pkg-config", "--cflags", "--libs", "libpipewire-0.3"],
         check=True,
         capture_output=True,
         text=True,
     ).stdout.split()
-    tmp = probe_bin.with_suffix(f".{os.getpid()}")
-    try:
-        subprocess.run(["cc", "-O2", "-o", str(tmp), str(src), *flags, "-lm"], check=True)
-        os.replace(tmp, probe_bin)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
+    h = hashlib.sha256()
+    h.update(src_bytes)
+    h.update(b"\0")
+    h.update(cc.encode())
+    for flag in flags:
+        h.update(b"\0")
+        h.update(flag.encode())
+    digest = h.hexdigest()[:16]
+
+    root = fixtures.scratch_root()
+    root.mkdir(parents=True, exist_ok=True)
+    probe_bin = root / f"beep-probe-{digest}"
+    if probe_bin.is_file() and os.access(probe_bin, os.X_OK):
+        return probe_bin
+
+    lock_path = root / "beep-probe.lock"
+    with lock_path.open("w") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        if probe_bin.is_file() and os.access(probe_bin, os.X_OK):
+            return probe_bin
+        tmp = probe_bin.with_name(f".{probe_bin.name}.{os.getpid()}.tmp")
+        try:
+            subprocess.run([cc, "-O2", "-o", str(tmp), str(src), *flags, "-lm"], check=True)
+            os.chmod(tmp, 0o755)
+            os.replace(tmp, probe_bin)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
     return probe_bin
 
 
@@ -261,20 +282,18 @@ def _due_picture(clips: list[tuple[float, float, float]], duration: float, posit
     return None
 
 
-def judge_av_sync(
+def analyze_av_sync_trace(
     duration: float,
     initial_clips: list[tuple[float, float, float]],
     steps: list[tuple[Any, ...]],
-    log_lines: list[str],
-    heard_lines: list[str],
-) -> dict[str, Any]:
-    """Judge A/V sync offset (ms) and wrong pictures using the same algorithm as `tools/measure/sync`.
-
-    Kept here alongside `release_bench_lib` so `tools/measure/sync` stays a self-contained standalone script
-    with unchanged CLI/stdout behavior.
-    """
-    log = [line.split() for line in log_lines if line.strip()]
-    heard = [line.split() for line in heard_lines if line.strip()]
+    log_lines: list[str] | list[list[str]],
+    heard_lines: list[str] | list[list[str]],
+) -> tuple[list[list[float] | None], list[str], list[tuple[Any, ...]], int, list[str]]:
+    """Shared A/V sync trace analyzer used by both `release-bench` and `tools/measure/sync`."""
+    log = [line.split() if isinstance(line, str) else line for line in log_lines]
+    log = [w for w in log if w]
+    heard = [line.split() if isinstance(line, str) else line for line in heard_lines]
+    heard = [w for w in heard if w]
     beeps = [int(w[1]) for w in heard if w[0] == "beep"]
     ends = [int(w[1]) for w in heard if w[0] == "quiet"]
     lost = sum(1 for w in heard if w[0] == "lost")
@@ -283,9 +302,12 @@ def judge_av_sync(
     todo = list(steps)
     found: list[list[float] | None] = []
     wrong: list[str] = []
+    waits: list[tuple[Any, ...]] = []
+    notes: list[str] = []
     lit = False
     running = False
     on: int | None = None
+    call: list[Any] | None = None
 
     for w in log:
         if w[0] == "call":
@@ -295,15 +317,23 @@ def judge_av_sync(
                     clips = list(step[3])
                 if step[1] != "play":
                     running, on, lit = False, None, False
+                call = [int(w[1]), step[1], int(w[2]) if len(w) > 2 else 0, None]
         elif w[0] == "start":
             running = True
+            if w[-1] == "silent":
+                notes.append("  started without the sound server")
             if lit:
                 on = int(w[1])
+            if call is not None:
+                waits.append((*call[1:], (int(w[1]) - call[0]) / 1e6))
+                call = None
         elif w[0] == "picture":
             shown, position = int(w[1]), int(w[2])
             now = None if w[3] == "gap" else (int(w[3]), int(w[4]))
             if now != _due_picture(clips, duration, position):
                 wrong.append(" ".join(w))
+            if call is not None and call[3] is None:
+                call[3] = (shown - call[0]) / 1e6
             was = lit
             lit = now is not None and (now[1] % TICKS_PER_SECOND) < FLASH_TICKS
             if running and lit and not was:
@@ -315,7 +345,21 @@ def judge_av_sync(
                 ]
                 found.append(pair if max(abs(x) for x in pair) < 400.0 else None)
                 on = None
+        else:
+            notes.append("  " + " ".join(w))
 
+    return found, wrong, waits, lost, notes
+
+
+def judge_av_sync(
+    duration: float,
+    initial_clips: list[tuple[float, float, float]],
+    steps: list[tuple[Any, ...]],
+    log_lines: list[str],
+    heard_lines: list[str],
+) -> dict[str, Any]:
+    """Judge A/V sync offset (ms) and wrong pictures."""
+    found, wrong, _, lost, _ = analyze_av_sync_trace(duration, initial_clips, steps, log_lines, heard_lines)
     all_abs = [abs(e) for pair in found if pair is not None for e in pair]
     missing_flashes = sum(1 for pair in found if pair is None)
     return {
@@ -500,6 +544,64 @@ def _read_proc_rss_mb(pid: int) -> float | None:
     return None
 
 
+def _run_isolated_zonda_ui(
+    runtime: Any,
+    observe: Any,
+    meta: dict[str, Any],
+    bins: dict[str, pathlib.Path],
+    src_proj: pathlib.Path,
+    *,
+    prefix: str,
+    run_label: str,
+    interact: Any,
+    layout: str = "editor-first",
+    extra_args: list[str] | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]], int, Any]:
+    """Launch `zonda_ui` in a fresh isolated project/runtime temp dir, run `interact()`, and parse bench frames."""
+    with tempfile.TemporaryDirectory(prefix=prefix) as td:
+        tmp = pathlib.Path(td)
+        proj = tmp / "project"
+        shutil.copytree(src_proj, proj)
+        rt = tmp / "runtime"
+        cfg = tmp / "config"
+        projs = tmp / "projects"
+        frames_path = tmp / "frames.jsonl"
+        stderr_path = tmp / "zonda_ui.stderr.log"
+
+        env = dict(meta["env"])
+        env["ZONDA_DAEMON_BIN"] = str(bins["zondad"])
+        env["ZONDA_BENCH_FRAMES"] = str(frames_path)
+        cmd = [
+            str(bins["zonda_ui"]),
+            "--runtime-dir", str(rt),
+            "--config-dir", str(cfg),
+            "--projects-dir", str(projs),
+            "--project", str(proj),
+            "--layout", layout,
+            "--locale", "en",
+        ]
+        if extra_args:
+            cmd.extend(extra_args)
+        try:
+            with stderr_path.open("w") as err_f:
+                t_launch_ns = time.monotonic_ns()
+                proc = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=err_f)
+                try:
+                    _wait_for_window(observe, meta, proc, timeout=15.0)
+                    interact_result = interact()
+                finally:
+                    _close_window_cleanly(runtime, meta, proc)
+        finally:
+            _stop_daemon_in_runtime(rt)
+
+        if not frames_path.is_file():
+            raise RuntimeError(
+                f"{run_label}: missing frames.jsonl (stderr={_read_stderr_tail(stderr_path)!r})"
+            )
+        fmeta, frames = parse_bench_frames_jsonl(frames_path.read_text())
+        return fmeta, frames, t_launch_ns, interact_result
+
+
 # ---------------------------------------------------------------------------
 # The 7 Benchmarks
 # ---------------------------------------------------------------------------
@@ -513,62 +615,33 @@ def run_cold_start(repo_root: pathlib.Path, bins: dict[str, pathlib.Path], repea
     with _managed_desk(runtime, size="1280x800", hz=120, scale="1", portal=False) as meta:
         for i in range(1, repeat + 1):
             load_1m = round(os.getloadavg()[0], 2)
-            with tempfile.TemporaryDirectory(prefix=f"zonda-cold-{i}-") as td:
-                tmp = pathlib.Path(td)
-                proj = tmp / "project"
-                shutil.copytree(src_proj, proj)
-                rt = tmp / "runtime"
-                cfg = tmp / "config"
-                projs = tmp / "projects"
-                frames_path = tmp / "frames.jsonl"
-                stderr_path = tmp / "zonda_ui.stderr.log"
-
-                env = dict(meta["env"])
-                env["ZONDA_DAEMON_BIN"] = str(bins["zondad"])
-                env["ZONDA_BENCH_FRAMES"] = str(frames_path)
-                cmd = [
-                    str(bins["zonda_ui"]),
-                    "--runtime-dir", str(rt),
-                    "--config-dir", str(cfg),
-                    "--projects-dir", str(projs),
-                    "--project", str(proj),
-                    "--layout", "editor-first",
-                    "--locale", "en",
-                ]
-                try:
-                    with stderr_path.open("w") as err_f:
-                        t_launch_ns = time.monotonic_ns()
-                        proc = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=err_f)
-                        try:
-                            _wait_for_window(observe, meta, proc, timeout=15.0)
-                            # Wait briefly so daemon connects and project paints too.
-                            time.sleep(0.8)
-                        finally:
-                            _close_window_cleanly(runtime, meta, proc)
-                finally:
-                    _stop_daemon_in_runtime(rt)
-
-                if not frames_path.is_file():
-                    raise RuntimeError(
-                        f"cold_start run {i}: missing frames.jsonl (stderr={_read_stderr_tail(stderr_path)!r})"
-                    )
-                fmeta, frames = parse_bench_frames_jsonl(frames_path.read_text())
-                if not frames:
-                    raise RuntimeError(f"cold_start run {i}: 0 frames recorded")
-                first_ms = (int(frames[0]["t_ns"]) - t_launch_ns) / 1e6
-                proj_frames = [f for f in frames if f.get("has_project")]
-                proj_ms = (int(proj_frames[0]["t_ns"]) - t_launch_ns) / 1e6 if proj_frames else None
-                win_open_ms = (int(fmeta.get("window_open_ns", frames[0]["t_ns"])) - t_launch_ns) / 1e6
-                runs.append(
-                    {
-                        "run": i,
-                        "load_1m": load_1m,
-                        "first_frame_ms": round(first_ms, 2),
-                        "window_open_ms": round(win_open_ms, 2),
-                        "first_project_frame_ms": round(proj_ms, 2) if proj_ms is not None else None,
-                        "frame_count": len(frames),
-                    }
-                )
+            # Wait briefly so daemon connects and project paints too.
+            fmeta, frames, t_launch_ns, _ = _run_isolated_zonda_ui(
+                runtime,
+                observe,
+                meta,
+                bins,
+                src_proj,
+                prefix=f"zonda-cold-{i}-",
+                run_label=f"cold_start run {i}",
+                interact=lambda: time.sleep(0.8),
+            )
+            if not frames:
+                raise RuntimeError(f"cold_start run {i}: 0 frames recorded")
+            first_ms = (int(frames[0]["t_ns"]) - t_launch_ns) / 1e6
+            proj_frames = [f for f in frames if f.get("has_project")]
+            proj_ms = (int(proj_frames[0]["t_ns"]) - t_launch_ns) / 1e6 if proj_frames else None
+            win_open_ms = (int(fmeta.get("window_open_ns", frames[0]["t_ns"])) - t_launch_ns) / 1e6
+            runs.append(
+                {
+                    "run": i,
+                    "load_1m": load_1m,
+                    "first_frame_ms": round(first_ms, 2),
+                    "window_open_ms": round(win_open_ms, 2),
+                    "first_project_frame_ms": round(proj_ms, 2) if proj_ms is not None else None,
+                    "frame_count": len(frames),
+                }
+            )
 
     proj_vals = [r["first_project_frame_ms"] for r in runs if r["first_project_frame_ms"] is not None]
     metrics: dict[str, Any] = {
@@ -630,7 +703,7 @@ def run_playback_120hz(
     }
 
 
-def _write_sync_spans(path: pathlib.Path, duration: float, clips: list[tuple[float, float, float]], clip_file: pathlib.Path) -> pathlib.Path:
+def write_sync_spans(path: pathlib.Path, duration: float, clips: list[tuple[float, float, float]], clip_file: pathlib.Path) -> pathlib.Path:
     lines = [f"duration {int(duration * TICKS_PER_SECOND)}"]
     for a, b, c in clips:
         lines.append(
@@ -665,13 +738,13 @@ def run_av_sync(
             with tempfile.TemporaryDirectory(prefix=f"zonda-sync-{i}-") as td:
                 tmp = pathlib.Path(td)
                 for name, (duration, initial_clips, steps) in AV_SYNC_SCENARIOS.items():
-                    spans_path = _write_sync_spans(tmp / f"{name}.spans", duration, initial_clips, clip_file)
+                    spans_path = write_sync_spans(tmp / f"{name}.spans", duration, initial_clips, clip_file)
                     step_lines: list[str] = []
                     for n, step in enumerate(steps):
                         ms, what, *rest = step
                         if what == "spans":
                             at_ticks = int(rest[0] * TICKS_PER_SECOND)
-                            alt_spans = _write_sync_spans(tmp / f"{name}-{n}.spans", duration, rest[1], clip_file)
+                            alt_spans = write_sync_spans(tmp / f"{name}-{n}.spans", duration, rest[1], clip_file)
                             step_lines.append(f"{ms} spans {at_ticks} {alt_spans}")
                         elif what == "seek":
                             step_lines.append(f"{ms} seek {int(rest[0] * TICKS_PER_SECOND)}")
@@ -754,134 +827,111 @@ def run_edit_during_playback(
         ic = desk_input.InputClient(meta)
         for i in range(1, repeat + 1):
             load_1m = round(os.getloadavg()[0], 2)
-            with tempfile.TemporaryDirectory(prefix=f"zonda-edit-play-{i}-") as td:
-                tmp = pathlib.Path(td)
-                proj = tmp / "project"
-                shutil.copytree(src_proj, proj)
-                rt = tmp / "runtime"
-                cfg = tmp / "config"
-                projs = tmp / "projects"
-                frames_path = tmp / "frames.jsonl"
-                stderr_path = tmp / "zonda_ui.stderr.log"
 
-                env = dict(meta["env"])
-                env["ZONDA_DAEMON_BIN"] = str(bins["zondad"])
-                env["ZONDA_BENCH_FRAMES"] = str(frames_path)
-                cmd = [
-                    str(bins["zonda_ui"]),
-                    "--runtime-dir", str(rt),
-                    "--config-dir", str(cfg),
-                    "--projects-dir", str(projs),
-                    "--project", str(proj),
-                    "--layout", "editor-first",
-                    "--locale", "en",
-                    "--autoplay",
-                ]
-                heard_out = ""
-                try:
-                    probe = subprocess.Popen(
-                        [str(probe_bin), str(EDIT_PLAYBACK_QUIET_SAMPLES)],
-                        env=meta["env"],
-                        stdout=subprocess.PIPE,
-                        text=True,
-                    )
-                    try:
-                        with stderr_path.open("w") as err_f:
-                            proc = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=err_f)
-                            try:
-                                _wait_for_window(observe, meta, proc, timeout=15.0)
-                                # Let playback warm up and audio stabilize before sending edits.
-                                time.sleep(1.4)
-                                t_window_start_ns = time.monotonic_ns()
-                                for step in range(10):
-                                    if step % 2 == 0:
-                                        # Re-select clip before each split so selection stays active after undo.
-                                        ic.click(clip_pos[0], clip_pos[1])
-                                        time.sleep(0.05)
-                                        ic.press("s")
-                                    else:
-                                        ic.press("ctrl+z")
-                                    time.sleep(0.40)
-                                t_window_end_ns = time.monotonic_ns()
-                            finally:
-                                _close_window_cleanly(runtime, meta, proc)
-                    finally:
-                        heard_out = _stop_probe(probe)
-                finally:
-                    _stop_daemon_in_runtime(rt)
+            def _do_edits() -> tuple[int, int]:
+                # Let playback warm up and audio stabilize before sending edits.
+                time.sleep(1.4)
+                t_start = time.monotonic_ns()
+                for step in range(10):
+                    if step % 2 == 0:
+                        # Re-select clip before each split so selection stays active after undo.
+                        ic.click(clip_pos[0], clip_pos[1])
+                        time.sleep(0.05)
+                        ic.press("s")
+                    else:
+                        ic.press("ctrl+z")
+                    time.sleep(0.40)
+                return t_start, time.monotonic_ns()
 
-                if not frames_path.is_file():
-                    raise RuntimeError(
-                        f"edit_during_playback run {i}: missing frames.jsonl (stderr={_read_stderr_tail(stderr_path)!r})"
-                    )
-                _, frames = parse_bench_frames_jsonl(frames_path.read_text())
-                active = [
-                    f
-                    for f in frames
-                    if t_window_start_ns <= int(f["t_ns"]) <= t_window_end_ns and f.get("playing")
-                ]
-                if len(active) < 30:
-                    raise RuntimeError(
-                        f"edit_during_playback run {i}: only {len(active)} playing frames recorded during edit window"
-                    )
-                work_ms = [int(f["work_ns"]) / 1e6 for f in active]
-                revs = [int(f["revision"]) for f in active]
-                edits_observed = max(revs) - min(revs)
-                if edits_observed < 8:
-                    raise RuntimeError(
-                        f"edit_during_playback run {i}: only {edits_observed}/10 live edits applied during playback"
-                    )
-                underrun_delta = max(0, int(active[-1]["underruns"]) - int(active[0]["underruns"]))
-
-                # Also isolate frame costs within +/-50 ms of every revision change so edit stalls are transparent.
-                rev_change_times = [
-                    int(active[k]["t_ns"])
-                    for k in range(1, len(active))
-                    if int(active[k]["revision"]) != int(active[k - 1]["revision"])
-                ]
-                edit_window_ms = [
-                    int(f["work_ns"]) / 1e6
-                    for f in active
-                    if any(abs(int(f["t_ns"]) - rt_ns) <= 50_000_000 for rt_ns in rev_change_times)
-                ]
-
-                # Require at least one audio onset before window end so muted audio cannot falsely pass with 0 gaps.
-                beeps_heard = 0
-                audio_silence_gaps = 0
-                speaker_clock_jitter = 0
-                for line in heard_out.splitlines():
-                    parts = line.split()
-                    if len(parts) >= 2:
-                        kind, ts = parts[0], int(parts[1])
-                        if kind == "beep" and ts <= t_window_end_ns:
-                            beeps_heard += 1
-                        elif kind == "quiet" and t_window_start_ns <= ts <= t_window_end_ns:
-                            audio_silence_gaps += 1
-                        elif kind == "lost" and t_window_start_ns <= ts <= t_window_end_ns:
-                            speaker_clock_jitter += 1
-                if beeps_heard == 0:
-                    raise RuntimeError(
-                        f"edit_during_playback run {i}: beep-probe heard zero audio onsets (speaker muted or disconnected)"
-                    )
-
-                runs.append(
-                    {
-                        "run": i,
-                        "load_1m": load_1m,
-                        "frames": len(active),
-                        "edits_observed": edits_observed,
-                        "beeps_heard": beeps_heard,
-                        "median_ms": round(percentile(work_ms, 50), 3),
-                        "p95_ms": round(percentile(work_ms, 95), 3),
-                        "p99_ms": round(percentile(work_ms, 99), 3),
-                        "max_ms": round(max(work_ms), 3),
-                        "edit_frame_max_ms": round(max(edit_window_ms), 3) if edit_window_ms else round(max(work_ms), 3),
-                        "audio_underruns": underrun_delta,
-                        "audio_silence_gaps": audio_silence_gaps,
-                        "speaker_clock_jitter": speaker_clock_jitter,
-                        "audio_gaps": underrun_delta + audio_silence_gaps,
-                    }
+            probe = subprocess.Popen(
+                [str(probe_bin), str(EDIT_PLAYBACK_QUIET_SAMPLES)],
+                env=meta["env"],
+                stdout=subprocess.PIPE,
+                text=True,
+            )
+            heard_out = ""
+            try:
+                _, frames, _, (t_window_start_ns, t_window_end_ns) = _run_isolated_zonda_ui(
+                    runtime,
+                    observe,
+                    meta,
+                    bins,
+                    src_proj,
+                    prefix=f"zonda-edit-play-{i}-",
+                    run_label=f"edit_during_playback run {i}",
+                    extra_args=["--autoplay"],
+                    interact=_do_edits,
                 )
+            finally:
+                heard_out = _stop_probe(probe)
+
+            active = [
+                f
+                for f in frames
+                if t_window_start_ns <= int(f["t_ns"]) <= t_window_end_ns and f.get("playing")
+            ]
+            if len(active) < 30:
+                raise RuntimeError(
+                    f"edit_during_playback run {i}: only {len(active)} playing frames recorded during edit window"
+                )
+            work_ms = [int(f["work_ns"]) / 1e6 for f in active]
+            revs = [int(f["revision"]) for f in active]
+            edits_observed = max(revs) - min(revs)
+            if edits_observed < 8:
+                raise RuntimeError(
+                    f"edit_during_playback run {i}: only {edits_observed}/10 live edits applied during playback"
+                )
+            underrun_delta = max(0, int(active[-1]["underruns"]) - int(active[0]["underruns"]))
+
+            # Also isolate frame costs within +/-50 ms of every revision change so edit stalls are transparent.
+            rev_change_times = [
+                int(active[k]["t_ns"])
+                for k in range(1, len(active))
+                if int(active[k]["revision"]) != int(active[k - 1]["revision"])
+            ]
+            edit_window_ms = [
+                int(f["work_ns"]) / 1e6
+                for f in active
+                if any(abs(int(f["t_ns"]) - rt_ns) <= 50_000_000 for rt_ns in rev_change_times)
+            ]
+
+            # Require at least one audio onset before window end so muted audio cannot falsely pass with 0 gaps.
+            beeps_heard = 0
+            audio_silence_gaps = 0
+            speaker_clock_jitter = 0
+            for line in heard_out.splitlines():
+                parts = line.split()
+                if len(parts) >= 2:
+                    kind, ts = parts[0], int(parts[1])
+                    if kind == "beep" and ts <= t_window_end_ns:
+                        beeps_heard += 1
+                    elif kind == "quiet" and t_window_start_ns <= ts <= t_window_end_ns:
+                        audio_silence_gaps += 1
+                    elif kind == "lost" and t_window_start_ns <= ts <= t_window_end_ns:
+                        speaker_clock_jitter += 1
+            if beeps_heard == 0:
+                raise RuntimeError(
+                    f"edit_during_playback run {i}: beep-probe heard zero audio onsets (speaker muted or disconnected)"
+                )
+
+            runs.append(
+                {
+                    "run": i,
+                    "load_1m": load_1m,
+                    "frames": len(active),
+                    "edits_observed": edits_observed,
+                    "beeps_heard": beeps_heard,
+                    "median_ms": round(percentile(work_ms, 50), 3),
+                    "p95_ms": round(percentile(work_ms, 95), 3),
+                    "p99_ms": round(percentile(work_ms, 99), 3),
+                    "max_ms": round(max(work_ms), 3),
+                    "edit_frame_max_ms": round(max(edit_window_ms), 3) if edit_window_ms else round(max(work_ms), 3),
+                    "audio_underruns": underrun_delta,
+                    "audio_silence_gaps": audio_silence_gaps,
+                    "speaker_clock_jitter": speaker_clock_jitter,
+                    "audio_gaps": underrun_delta + audio_silence_gaps,
+                }
+            )
 
     return {
         "quiet_gap_threshold_ms": round(EDIT_PLAYBACK_QUIET_SAMPLES * 1000.0 / 48000.0, 1),
@@ -927,85 +977,61 @@ def _run_ui_scroll_benchmark(
         ic = desk_input.InputClient(meta)
         for i in range(1, repeat + 1):
             load_1m = round(os.getloadavg()[0], 2)
-            with tempfile.TemporaryDirectory(prefix=f"zonda-scroll-{i}-") as td:
-                tmp = pathlib.Path(td)
-                proj = tmp / "project"
-                shutil.copytree(project, proj)
-                rt = tmp / "runtime"
-                cfg = tmp / "config"
-                projs = tmp / "projects"
-                frames_path = tmp / "frames.jsonl"
-                stderr_path = tmp / "zonda_ui.stderr.log"
 
-                env = dict(meta["env"])
-                env["ZONDA_DAEMON_BIN"] = str(bins["zondad"])
-                env["ZONDA_BENCH_FRAMES"] = str(frames_path)
-                cmd = [
-                    str(bins["zonda_ui"]),
-                    "--runtime-dir", str(rt),
-                    "--config-dir", str(cfg),
-                    "--projects-dir", str(projs),
-                    "--project", str(proj),
-                    "--layout", layout,
-                    "--locale", "en",
-                ]
-                if extra_args:
-                    cmd.extend(extra_args)
-                try:
-                    with stderr_path.open("w") as err_f:
-                        proc = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=err_f)
-                        try:
-                            _wait_for_window(observe, meta, proc, timeout=15.0)
-                            time.sleep(1.5)
-                            # Move pointer off-target first so Sway always dispatches wl_pointer.enter/motion
-                            # to the newly opened window on runs 2..N in the same desk.
-                            ic.move(max(10.0, target_pos[0] - 12.0), max(10.0, target_pos[1] - 12.0))
-                            time.sleep(0.03)
-                            ic.move(target_pos[0], target_pos[1])
-                            time.sleep(0.03)
-                            # Warm up 2 scroll actions before starting the timed window.
-                            ic.scroll(first_direction, scroll_amount, smooth=smooth, steps=4)
-                            time.sleep(0.05)
-                            ic.scroll(first_direction, scroll_amount, smooth=smooth, steps=4)
-                            time.sleep(0.05)
+            def _do_scroll() -> tuple[int, int]:
+                time.sleep(1.5)
+                # Move pointer off-target first so Sway always dispatches wl_pointer.enter/motion
+                # to the newly opened window on runs 2..N in the same desk.
+                ic.move(max(10.0, target_pos[0] - 12.0), max(10.0, target_pos[1] - 12.0))
+                time.sleep(0.03)
+                ic.move(target_pos[0], target_pos[1])
+                time.sleep(0.03)
+                # Warm up 2 scroll actions before starting the timed window.
+                ic.scroll(first_direction, scroll_amount, smooth=smooth, steps=4)
+                time.sleep(0.05)
+                ic.scroll(first_direction, scroll_amount, smooth=smooth, steps=4)
+                time.sleep(0.05)
 
-                            t_start_ns = time.monotonic_ns()
-                            half = scroll_steps // 2
-                            for step in range(scroll_steps):
-                                direction = first_direction if step < half else second_direction
-                                ic.scroll(direction, scroll_amount, smooth=smooth, steps=4)
-                                time.sleep(0.02)
-                            time.sleep(0.15)
-                            t_end_ns = time.monotonic_ns()
-                        finally:
-                            _close_window_cleanly(runtime, meta, proc)
-                finally:
-                    _stop_daemon_in_runtime(rt)
+                t_start = time.monotonic_ns()
+                half = scroll_steps // 2
+                for step in range(scroll_steps):
+                    direction = first_direction if step < half else second_direction
+                    ic.scroll(direction, scroll_amount, smooth=smooth, steps=4)
+                    time.sleep(0.02)
+                time.sleep(0.15)
+                return t_start, time.monotonic_ns()
 
-                if not frames_path.is_file():
-                    raise RuntimeError(
-                        f"scroll benchmark ({widget_key}) run {i}: missing frames.jsonl (stderr={_read_stderr_tail(stderr_path)!r})"
-                    )
-                _, frames = parse_bench_frames_jsonl(frames_path.read_text())
-                if not any(f.get("has_project") for f in frames):
-                    raise RuntimeError(f"scroll benchmark ({widget_key}) run {i}: project never loaded")
-                scrolled = [f for f in frames if t_start_ns <= int(f["t_ns"]) <= t_end_ns]
-                if len(scrolled) < 10:
-                    raise RuntimeError(
-                        f"scroll benchmark ({widget_key}) run {i}: only {len(scrolled)} frames during scroll at {target_pos}"
-                    )
-                work_ms = [int(f["work_ns"]) / 1e6 for f in scrolled]
-                runs.append(
-                    {
-                        "run": i,
-                        "load_1m": load_1m,
-                        "frames": len(scrolled),
-                        "median_ms": round(percentile(work_ms, 50), 3),
-                        "p95_ms": round(percentile(work_ms, 95), 3),
-                        "p99_ms": round(percentile(work_ms, 99), 3),
-                        "max_ms": round(max(work_ms), 3),
-                    }
+            _, frames, _, (t_start_ns, t_end_ns) = _run_isolated_zonda_ui(
+                runtime,
+                observe,
+                meta,
+                bins,
+                project,
+                prefix=f"zonda-scroll-{i}-",
+                run_label=f"scroll benchmark ({widget_key}) run {i}",
+                layout=layout,
+                extra_args=extra_args,
+                interact=_do_scroll,
+            )
+            if not any(f.get("has_project") for f in frames):
+                raise RuntimeError(f"scroll benchmark ({widget_key}) run {i}: project never loaded")
+            scrolled = [f for f in frames if t_start_ns <= int(f["t_ns"]) <= t_end_ns]
+            if len(scrolled) < 10:
+                raise RuntimeError(
+                    f"scroll benchmark ({widget_key}) run {i}: only {len(scrolled)} frames during scroll at {target_pos}"
                 )
+            work_ms = [int(f["work_ns"]) / 1e6 for f in scrolled]
+            runs.append(
+                {
+                    "run": i,
+                    "load_1m": load_1m,
+                    "frames": len(scrolled),
+                    "median_ms": round(percentile(work_ms, 50), 3),
+                    "p95_ms": round(percentile(work_ms, 95), 3),
+                    "p99_ms": round(percentile(work_ms, 99), 3),
+                    "max_ms": round(max(work_ms), 3),
+                }
+            )
 
     return {
         "target_widget": widget_key,

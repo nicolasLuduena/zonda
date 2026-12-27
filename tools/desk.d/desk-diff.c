@@ -2,7 +2,6 @@
 //
 // Usage: desk-diff A.png B.png [DIFF.png] [--channel N] [--tolerance FRAC]
 // Prints JSON summary to stdout. Exits 0 if within tolerance, 1 if different, 2 on error.
-#include <math.h>
 #include <png.h>
 #include <stdint.h>
 #include <stdio.h>

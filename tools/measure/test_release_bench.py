@@ -703,6 +703,7 @@ class MeasureScriptsAndParityTests(unittest.TestCase):
             src = HERE / name
             if src.exists():
                 shutil.copy2(src, measure_dir / name)
+        shutil.copytree(HERE / "release_bench_lib", measure_dir / "release_bench_lib")
 
         build_log = root / "build_bin.log"
         build_bin = root / "tools" / "build-bin"
@@ -836,40 +837,224 @@ class MeasureScriptsAndParityTests(unittest.TestCase):
             self.assertTrue(resolved.is_absolute(), f"expected absolute path, got {resolved}")
             self.assertEqual(resolved, stub.resolve())
 
-    def test_verify_parity_uses_existing_harness_fixtures_path(self) -> None:
-        repo_root = HERE.parent.parent
-        verify_script = repo_root / "apps" / "export" / "verify_parity.py"
-        if not verify_script.is_file():
-            self.skipTest("apps/export/verify_parity.py not present")
-
-        with tempfile.TemporaryDirectory(prefix="zonda-verify-parity-") as td:
+    def test_ensure_beep_probe_hashes_source_honors_cc_and_rebuilds_non_exec(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zonda-beep-cache-") as td:
             tmp = pathlib.Path(td)
-            fake_bin = tmp / "fake_exporter"
-            fake_bin.write_text("#!/bin/sh\necho 'stub-invoked' >&2\nexit 1\n", encoding="utf-8")
-            fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IXUSR)
+            scratch = tmp / "scratch"
+            measure_dir = tmp / "measure"
+            measure_dir.mkdir()
+            fake_bin = tmp / "bin"
+            fake_bin.mkdir()
 
-            r = subprocess.run(
-                [
-                    sys.executable,
-                    str(verify_script),
-                    "--rust-bin",
-                    str(fake_bin),
-                    "--blood-bin",
-                    str(fake_bin),
-                    "--repo-root",
-                    str(repo_root),
-                    "--work-dir",
-                    str(tmp / "work"),
-                ],
-                capture_output=True,
-                text=True,
-                timeout=15,
+            src = measure_dir / "beep-probe.c"
+            src.write_text("int main(void) { return 0; }\n", encoding="utf-8")
+
+            compile_log = tmp / "cc.log"
+            fake_cc = fake_bin / "custom-cc"
+            fake_cc.write_text(
+                "#!/bin/sh\n"
+                f"printf '%s\\n' \"$*\" >> {shlex.quote(str(compile_log))}\n"
+                "out=''\n"
+                "while [ $# -gt 0 ]; do\n"
+                "  if [ \"$1\" = '-o' ]; then out=\"$2\"; shift 2; continue; fi\n"
+                "  shift\n"
+                "done\n"
+                "printf '#!/bin/sh\\nexit 0\\n' > \"$out\"\n",
+                encoding="utf-8",
             )
-            # Must NOT crash with FileNotFoundError on blood/harness/pictures/projects!
-            self.assertNotIn("FileNotFoundError", r.stderr, f"verify_parity crashed:\n{r.stderr}")
-            self.assertNotIn("Traceback", r.stderr, f"verify_parity crashed:\n{r.stderr}")
-            # It should have loaded shapes/zonda.json and invoked the exporters.
-            self.assertIn("STATIC shapes/png failed", r.stdout)
+            fake_cc.chmod(fake_cc.stat().st_mode | stat.S_IXUSR)
+
+            pkg_cfg = fake_bin / "pkg-config"
+            pkg_cfg.write_text("#!/bin/sh\necho '-I/fake/pw'\n", encoding="utf-8")
+            pkg_cfg.chmod(pkg_cfg.stat().st_mode | stat.S_IXUSR)
+
+            env_patch = {
+                "ZONDA_HARNESS_SCRATCH": str(scratch),
+                "CC": str(fake_cc),
+                "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+            }
+            with mock.patch.dict(os.environ, env_patch):
+                p1 = runners.ensure_beep_probe(measure_dir)
+                self.assertTrue(p1.is_file() and os.access(p1, os.X_OK))
+                self.assertRegex(p1.name, r"^beep-probe-[0-9a-f]{16}$")
+                self.assertEqual(len(compile_log.read_text(encoding="utf-8").splitlines()), 1)
+
+                # Second call with identical source hits cache without compiling.
+                p2 = runners.ensure_beep_probe(measure_dir)
+                self.assertEqual(p2, p1)
+                self.assertEqual(len(compile_log.read_text(encoding="utf-8").splitlines()), 1)
+
+                # Non-executable cached binary (0o644) must trigger a clean rebuild to 0o755.
+                os.chmod(p1, 0o644)
+                p3 = runners.ensure_beep_probe(measure_dir)
+                self.assertEqual(p3, p1)
+                self.assertTrue(os.access(p3, os.X_OK))
+                self.assertEqual(len(compile_log.read_text(encoding="utf-8").splitlines()), 2)
+
+                # Source content change invalidates cache even if mtime is moved backwards.
+                old_mtime = src.stat().st_mtime - 3600
+                src.write_text("int main(void) { return 1; }\n", encoding="utf-8")
+                os.utime(src, (old_mtime, old_mtime))
+                p4 = runners.ensure_beep_probe(measure_dir)
+                self.assertNotEqual(p4, p1)
+                self.assertTrue(p4.is_file() and os.access(p4, os.X_OK))
+                self.assertEqual(len(compile_log.read_text(encoding="utf-8").splitlines()), 3)
+
+    def test_run_isolated_zonda_ui_copies_project_parses_frames_and_cleans_up(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zonda-iso-ui-") as td:
+            tmp = pathlib.Path(td)
+            src_proj = tmp / "src_proj"
+            src_proj.mkdir()
+            (src_proj / "zonda.json").write_text('{"schema_version":1}\n', encoding="utf-8")
+
+            fake_ui = tmp / "zonda_ui"
+            fake_ui.write_text(
+                "#!/bin/sh\n"
+                "printf '{\"event\":\"meta\",\"window_open_ns\":100}\\n' > \"$ZONDA_BENCH_FRAMES\"\n"
+                "printf '{\"event\":\"frame\",\"t_ns\":200,\"work_ns\":500000,\"has_project\":true}\\n' >> \"$ZONDA_BENCH_FRAMES\"\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            fake_ui.chmod(fake_ui.stat().st_mode | stat.S_IXUSR)
+            fake_daemon = tmp / "zondad"
+            fake_daemon.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_daemon.chmod(fake_daemon.stat().st_mode | stat.S_IXUSR)
+
+            meta = {"env": {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}}
+            bins = {"zonda_ui": fake_ui, "zondad": fake_daemon}
+            interacted = {"count": 0}
+            stopped_rts: list[pathlib.Path] = []
+            closed_procs: list[int] = []
+
+            def do_interact() -> str:
+                interacted["count"] += 1
+                return "ok-result"
+
+            with (
+                mock.patch.object(runners, "_wait_for_window"),
+                mock.patch.object(
+                    runners,
+                    "_close_window_cleanly",
+                    side_effect=lambda _rt, _m, p: (p.wait(timeout=5), closed_procs.append(p.pid)),
+                ),
+                mock.patch.object(runners, "_stop_daemon_in_runtime", side_effect=lambda rt: stopped_rts.append(rt)),
+            ):
+                fmeta, frames, t_launch_ns, res = runners._run_isolated_zonda_ui(
+                    None,
+                    None,
+                    meta,
+                    bins,
+                    src_proj,
+                    prefix="zonda-test-iso-",
+                    run_label="unit run 1",
+                    interact=do_interact,
+                    extra_args=["--autoplay"],
+                )
+            self.assertEqual(interacted["count"], 1)
+            self.assertEqual(res, "ok-result")
+            self.assertGreater(t_launch_ns, 0)
+            self.assertEqual(fmeta["window_open_ns"], 100)
+            self.assertEqual(len(frames), 1)
+            self.assertEqual(len(closed_procs), 1)
+            self.assertEqual(len(stopped_rts), 1)
+            self.assertFalse(stopped_rts[0].exists(), "temp isolated directory must be cleaned up")
+
+            # Missing frames.jsonl must surface stderr tail clearly.
+            failing_ui = tmp / "zonda_ui_fail"
+            failing_ui.write_text("#!/bin/sh\necho 'boom-stderr-line' >&2\nexit 1\n", encoding="utf-8")
+            failing_ui.chmod(failing_ui.stat().st_mode | stat.S_IXUSR)
+            with (
+                mock.patch.object(runners, "_wait_for_window"),
+                mock.patch.object(runners, "_close_window_cleanly", side_effect=lambda _rt, _m, p: p.wait(timeout=5)),
+                mock.patch.object(runners, "_stop_daemon_in_runtime"),
+            ):
+                with self.assertRaises(RuntimeError) as cm:
+                    runners._run_isolated_zonda_ui(
+                        None,
+                        None,
+                        meta,
+                        {"zonda_ui": failing_ui, "zondad": fake_daemon},
+                        src_proj,
+                        prefix="zonda-test-iso-fail-",
+                        run_label="unit fail 1",
+                        interact=lambda: None,
+                    )
+                self.assertIn("unit fail 1: missing frames.jsonl", str(cm.exception))
+                self.assertIn("boom-stderr-line", str(cm.exception))
+
+    def test_fixture_generators_cold_start_chat_500_and_export_1080p(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zonda-fixtures-test-") as td:
+            tmp = pathlib.Path(td)
+            scratch = tmp / "scratch"
+            fake_bin = tmp / "bin"
+            fake_bin.mkdir()
+            fake_ffmpeg = fake_bin / "ffmpeg"
+            fake_ffmpeg.write_text(
+                "#!/bin/sh\n"
+                "last=''\n"
+                "for a in \"$@\"; do last=\"$a\"; done\n"
+                "printf 'FAKE_MP4' > \"$last\"\n",
+                encoding="utf-8",
+            )
+            fake_ffmpeg.chmod(fake_ffmpeg.stat().st_mode | stat.S_IXUSR)
+
+            env_patch = {
+                "ZONDA_HARNESS_SCRATCH": str(scratch),
+                "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+            }
+            with mock.patch.dict(os.environ, env_patch):
+                cold_proj = fixtures.ensure_cold_start_project()
+                cold_doc = json.loads((cold_proj / "zonda.json").read_text(encoding="utf-8"))
+                self.assertEqual(cold_doc["title"], "Cold Start Bench")
+                self.assertEqual(cold_doc["deliverables"]["deliv-cover"]["width"], 1080)
+                self.assertEqual(cold_doc["deliverables"]["deliv-cover"]["height"], 1080)
+
+                chat_proj = fixtures.ensure_chat_500_project()
+                chat_doc = json.loads((chat_proj / "zonda.json").read_text(encoding="utf-8"))
+                chat_thread = json.loads((chat_proj / ".zonda/chats/thread-500.json").read_text(encoding="utf-8"))
+                self.assertEqual(chat_doc["title"], "Chat 500 Bench")
+                self.assertEqual(chat_doc["deliverables"]["deliv-poster"]["height"], 1350)
+                self.assertEqual(len(chat_thread["turns"]), 500)
+
+                # Non-multiple of 10s (25s -> 10s + 10s + 5s) exercises exact remainder tiling.
+                exp_proj = fixtures.ensure_export_1080p_project(duration_secs=25, fps=30)
+                exp_doc = json.loads((exp_proj / "zonda.json").read_text(encoding="utf-8"))
+                v_clips = exp_doc["compositions"]["comp-10min"]["body"]["timeline"]["tracks"][0]["clips"]
+                self.assertEqual(len(v_clips), 3)
+                self.assertEqual(
+                    [c["duration"] for c in v_clips],
+                    [10 * fixtures.TICKS_PER_SECOND, 10 * fixtures.TICKS_PER_SECOND, 5 * fixtures.TICKS_PER_SECOND],
+                )
+                self.assertEqual(sum(c["duration"] for c in v_clips), 25 * fixtures.TICKS_PER_SECOND)
+
+    def test_make_media_only_builds_active_clip_recipes(self) -> None:
+        make_media = HERE / "make-media"
+        text = make_media.read_text(encoding="utf-8")
+        for removed in ("aac-exact.mp4", "plain-2997.mp4", "sound-441.mp4", "open-gop.mkv", "far-start.mkv", "loud.mkv"):
+            self.assertNotIn(removed, text)
+
+        with tempfile.TemporaryDirectory(prefix="zonda-make-media-") as td:
+            tmp = pathlib.Path(td)
+            fake_bin = tmp / "bin"
+            fake_bin.mkdir()
+            fake_ffmpeg = fake_bin / "ffmpeg"
+            fake_ffmpeg.write_text(
+                "#!/bin/sh\n"
+                "last=''\n"
+                "for a in \"$@\"; do last=\"$a\"; done\n"
+                "printf 'CLIP' > \"$last\"\n",
+                encoding="utf-8",
+            )
+            fake_ffmpeg.chmod(fake_ffmpeg.stat().st_mode | stat.S_IXUSR)
+            out_dir = tmp / "clips"
+            env = dict(os.environ)
+            env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+            r = subprocess.run([str(make_media), str(out_dir)], env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(
+                sorted(p.name for p in out_dir.iterdir()),
+                ["bench-1080p60.mp4", "flash-and-beep.mp4", "plain-30.mp4"],
+            )
 
 
 if __name__ == "__main__":

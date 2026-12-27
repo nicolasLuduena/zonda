@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for tools/desk.d helpers: observe.ScreenRecorder, desk-beep-probe.c, desk-capture.c."""
+"""Unit tests for tools/desk.d helpers: observe.ScreenRecorder, measure/beep-probe.c, desk-capture.c."""
 
 from __future__ import annotations
 
@@ -214,11 +214,12 @@ class DeskBeepProbeCTests(unittest.TestCase):
         if not cc or not _has_pkg_config("libpipewire-0.3"):
             self.skipTest("cc or libpipewire-0.3 dev headers unavailable")
 
+        measure_dir = HERE.parent / "measure"
         with tempfile.TemporaryDirectory(prefix="zonda-test-beep-") as td:
             tmp = pathlib.Path(td)
-            bin_path = tmp / "desk-beep-probe"
+            bin_path = tmp / "beep-probe"
             flags = _pkg_flags("libpipewire-0.3")
-            cmd = [cc, "-O2", "-Wall", "-Wextra", "-Werror", str(HERE / "desk-beep-probe.c"), *flags, "-lm", "-o", str(bin_path)]
+            cmd = [cc, "-O2", "-Wall", "-Wextra", "-Werror", str(measure_dir / "beep-probe.c"), *flags, "-lm", "-o", str(bin_path)]
             if _supports_sanitizer("-fsanitize=undefined"):
                 cmd.insert(1, "-fsanitize=undefined")
             r = subprocess.run(cmd, capture_output=True, text=True)
@@ -233,17 +234,49 @@ class DeskBeepProbeCTests(unittest.TestCase):
                 "PIPEWIRE_RUNTIME_DIR": str(empty_rt),
                 "PIPEWIRE_REMOTE": "nonexistent-pw-core",
             }
-            run = subprocess.run([str(bin_path)], env=env, capture_output=True, text=True, timeout=5)
+            run = subprocess.run([str(bin_path), "--target", "desk-speaker", "--beeps-only"], env=env, capture_output=True, text=True, timeout=5)
             self.assertGreater(run.returncode, 0, f"expected clean non-zero exit without PipeWire, got rc={run.returncode} stderr={run.stderr!r}")
+
+            # CLI validation: reject unknown flags, missing flag values, invalid --thresh, and bad positional args with rc=2.
+            bad_invocations = [
+                ["--beeps_only"],
+                ["--thresh=0.05"],
+                ["--target"],
+                ["--latency"],
+                ["--name"],
+                ["--quiet-samples"],
+                ["--thresh"],
+                ["--thresh", "-1"],
+                ["--thresh", "0"],
+                ["--thresh", "1.5"],
+                ["--thresh", "nan"],
+                ["--thresh", "inf"],
+                ["--thresh", "bogus"],
+                ["--thresh", ""],
+                ["--thresh", "0.5abc"],
+                ["--quiet-samples", "10"],
+                ["--quiet-samples", "bogus"],
+                ["bogus"],
+                ["960", "960"],
+            ]
+            for bad_args in bad_invocations:
+                bad_run = subprocess.run([str(bin_path), *bad_args], env=env, capture_output=True, text=True, timeout=5)
+                self.assertEqual(
+                    bad_run.returncode,
+                    2,
+                    f"expected exit code 2 for args={bad_args!r}, got rc={bad_run.returncode} stderr={bad_run.stderr!r}",
+                )
+                self.assertTrue(bad_run.stderr.strip(), f"expected stderr diagnostic for args={bad_args!r}")
 
     def test_delay_math_avoids_64bit_overflow_and_rejects_invalid_rate(self) -> None:
         cc = shutil.which(os.environ.get("CC", "cc"))
         if not cc or not _has_pkg_config("libpipewire-0.3"):
             self.skipTest("cc or libpipewire-0.3 dev headers unavailable")
 
+        measure_dir = HERE.parent / "measure"
         harness = r"""
-#define DESK_BEEP_PROBE_NO_MAIN
-#include "desk-beep-probe.c"
+#define BEEP_PROBE_NO_MAIN
+#include "beep-probe.c"
 #include <assert.h>
 
 int main(void) {
@@ -254,7 +287,7 @@ int main(void) {
     // denom == 0 must be rejected without dividing by zero or reading garbage.
     t.rate.num = 1;
     t.rate.denom = 0;
-    assert(desk_beep_compute_first_ns(&t, 256, &first) == 0);
+    assert(beep_probe_compute_first_ns(&t, 256, &first) == 0);
 
     // Large delay that overflows signed 64-bit `t.delay * 1000000000LL` (~9.2e18):
     // 10_000_000_000 * 1_000_000_000 = 1e19 > INT64_MAX (9.22e18).
@@ -262,7 +295,7 @@ int main(void) {
     t.delay = 10000000000LL;
     t.rate.num = 1;
     t.rate.denom = 48000;
-    assert(desk_beep_compute_first_ns(&t, 256, &first) == 1);
+    assert(beep_probe_compute_first_ns(&t, 256, &first) == 1);
     long long expected_delay_ns = (long long)(((__int128)10000000000LL * 1000000000LL) / 48000);
     long long expected_buf_ns = (256LL * 1000000000LL) / 48000LL;
     assert(first == t.now - expected_buf_ns - expected_delay_ns);
@@ -272,16 +305,16 @@ int main(void) {
     t.delay = -1000000000000LL;
     t.rate.num = 1;
     t.rate.denom = 1;
-    assert(desk_beep_compute_first_ns(&t, 0, &first) == 0);
+    assert(beep_probe_compute_first_ns(&t, 0, &first) == 0);
 
     // Direct test of buffer processing guard: time_rc != 0 with garbage pw_time must emit nothing.
     struct pw_time garbage_t;
     memset(&garbage_t, 0xA5, sizeof garbage_t);
     float samples[4] = { 0.5f, 0.5f, 0.5f, 0.5f };
-    long q = 1 << 20;
+    struct BeepProbeState st = { .quiet_thresh = 4800, .quiet = 1 << 20, .thresh = 0.02f, .ended = 0, .expect = 0, .emit_quiet = 0, .emit_lost = 0 };
     FILE *memf = tmpfile();
     assert(memf != NULL);
-    assert(desk_beep_process_buffer(&garbage_t, -1, (const uint8_t *)samples, sizeof samples, 0, sizeof samples, 0.02f, &q, memf) == 0);
+    assert(beep_probe_process_buffer(&garbage_t, -1, (const uint8_t *)samples, sizeof samples, 0, sizeof samples, &st, memf) == 0);
     assert(ftell(memf) == 0);
 
     // Out-of-bounds chunk->offset > maxsize must return 0 without reading past buffer.
@@ -289,13 +322,73 @@ int main(void) {
     t.delay = 0;
     t.rate.num = 1;
     t.rate.denom = 48000;
-    assert(desk_beep_process_buffer(&t, 0, (const uint8_t *)samples, sizeof samples, 64, sizeof samples, 0.02f, &q, memf) == 0);
+    assert(beep_probe_process_buffer(&t, 0, (const uint8_t *)samples, sizeof samples, 64, sizeof samples, &st, memf) == 0);
     assert(ftell(memf) == 0);
 
     // Valid time_rc == 0 with chunk->size > maxsize clamps safely and emits one beep line.
-    assert(desk_beep_process_buffer(&t, 0, (const uint8_t *)samples, sizeof samples, 0, 99999, 0.02f, &q, memf) == 1);
+    assert(beep_probe_process_buffer(&t, 0, (const uint8_t *)samples, sizeof samples, 0, 99999, &st, memf) == 1);
     assert(ftell(memf) > 0);
     fclose(memf);
+
+    // Measure mode (emit_quiet=1, emit_lost=1) emits beep, quiet after quiet_thresh silence, and lost on gap.
+    FILE *mf = tmpfile();
+    assert(mf != NULL);
+    struct BeepProbeState mst = { .quiet_thresh = 2, .quiet = 10, .thresh = 0.02f, .ended = 0, .expect = 0, .emit_quiet = 1, .emit_lost = 1 };
+    float mix[4] = { 0.5f, 0.0f, 0.0f, 0.0f };
+    t.now = 1000000000LL;
+    t.delay = 0;
+    t.rate.num = 1;
+    t.rate.denom = 48000;
+    assert(beep_probe_process_buffer(&t, 0, (const uint8_t *)mix, sizeof mix, 0, sizeof mix, &mst, mf) == 1);
+    // Jump ahead by 5 ms (> 1 ms threshold) to trigger "lost".
+    t.now = 1005000000LL;
+    assert(beep_probe_process_buffer(&t, 0, (const uint8_t *)mix, sizeof mix, 0, sizeof mix, &mst, mf) == 1);
+    rewind(mf);
+    char outbuf[512];
+    size_t nread = fread(outbuf, 1, sizeof(outbuf) - 1, mf);
+    outbuf[nread] = '\0';
+    assert(strstr(outbuf, "beep ") != NULL);
+    assert(strstr(outbuf, "quiet ") != NULL);
+    assert(strstr(outbuf, "lost ") != NULL);
+    fclose(mf);
+
+    // Regression: backward jump to LLONG_MIN with positive expect must NOT overflow or emit a bogus "lost" event.
+    FILE *bf = tmpfile();
+    assert(bf != NULL);
+    struct BeepProbeState bst = { .quiet_thresh = 4800, .quiet = LONG_MAX, .thresh = 0.02f, .ended = 0, .expect = 5000000000LL, .emit_quiet = 1, .emit_lost = 1 };
+    float silence[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    // first = t.now - 0 - 0 = LLONG_MIN when size == 0, or near LLONG_MIN with 4 samples (83333 ns).
+    t.now = LLONG_MIN + 1000000LL;
+    t.delay = 0;
+    t.rate.num = 1;
+    t.rate.denom = 48000;
+    assert(beep_probe_process_buffer(&t, 0, (const uint8_t *)silence, sizeof silence, 0, sizeof silence, &bst, bf) == 1);
+    assert(bst.quiet == LONG_MAX); // saturated without signed-integer-overflow UB
+    assert(ftell(bf) == 0); // no bogus "lost" or "quiet"
+
+    // Exact LLONG_MIN backward jump (0 samples) with positive expect must also emit nothing.
+    bst.expect = 1000000000LL;
+    t.now = LLONG_MIN;
+    assert(beep_probe_process_buffer(&t, 0, (const uint8_t *)silence, sizeof silence, 0, 0, &bst, bf) == 1);
+    assert(ftell(bf) == 0);
+
+    // Large positive gap spanning negative expect to LLONG_MAX must NOT overflow in __int128 and must emit "lost".
+    bst.expect = LLONG_MIN;
+    t.now = LLONG_MAX;
+    assert(beep_probe_process_buffer(&t, 0, (const uint8_t *)silence, sizeof silence, 0, 0, &bst, bf) == 1);
+    assert(ftell(bf) > 0);
+    fclose(bf);
+
+    // Direct CLI parser check: valid desk flags populate BeepProbeConfig accurately.
+    struct BeepProbeConfig cfg;
+    char *good_argv[] = { "beep-probe", "--target", "desk-speaker", "--latency", "256/48000", "--thresh", "0.05", "--beeps-only" };
+    assert(beep_probe_parse_args(8, good_argv, &cfg, NULL) == 0);
+    assert(strcmp(cfg.target, "desk-speaker") == 0);
+    assert(strcmp(cfg.latency, "256/48000") == 0);
+    assert(cfg.thresh > 0.049f && cfg.thresh < 0.051f);
+    assert(cfg.emit_quiet == 0 && cfg.emit_lost == 0);
+    char *bad_argv[] = { "beep-probe", "--thresh", "nan" };
+    assert(beep_probe_parse_args(3, bad_argv, &cfg, NULL) == 2);
     return 0;
 }
 """
@@ -304,15 +397,18 @@ int main(void) {
             src = tmp / "test_math.c"
             bin_path = tmp / "test_math"
             src.write_text(harness, encoding="utf-8")
-            flags = _pkg_flags("libpipewire-0.3")
+            # Strip -fno-strict-overflow from PipeWire pkg-config flags and place UBSan + -fstrict-overflow AFTER
+            # pkg-config flags so signed-integer-overflow checks are never silently masked.
+            flags = [f for f in _pkg_flags("libpipewire-0.3") if f != "-fno-strict-overflow"]
+            san_flags: list[str] = []
+            if _supports_sanitizer("-fsanitize=address,undefined"):
+                san_flags = ["-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-fstrict-overflow"]
+            elif _supports_sanitizer("-fsanitize=undefined"):
+                san_flags = ["-fsanitize=undefined", "-fno-sanitize-recover=undefined", "-fstrict-overflow"]
             cmd = [
                 cc, "-O1", "-Wall", "-Wextra", "-Werror",
-                f"-I{HERE}", str(src), *flags, "-lm", "-o", str(bin_path),
+                f"-I{measure_dir}", str(src), *flags, *san_flags, "-lm", "-o", str(bin_path),
             ]
-            if _supports_sanitizer("-fsanitize=address,undefined"):
-                cmd.insert(1, "-fsanitize=address,undefined")
-            elif _supports_sanitizer("-fsanitize=undefined"):
-                cmd.insert(1, "-fsanitize=undefined")
             r = subprocess.run(cmd, capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, f"compile failed:\n{r.stderr}")
             run = subprocess.run([str(bin_path)], capture_output=True, text=True, timeout=5)
@@ -479,6 +575,156 @@ int main(void) {
             env["MALLOC_PERTURB_"] = "170"
             run = subprocess.run([str(bin_path)], env=env, capture_output=True, text=True, timeout=5)
             self.assertEqual(run.returncode, 0, f"test_cap failed (rc={run.returncode}):\n{run.stderr}")
+
+
+class DeskCleanedModulesTests(unittest.TestCase):
+    def test_runtime_clean_env_omits_rust_vars_and_wait_dbus_owner_polls(self) -> None:
+        import runtime  # noqa: E402
+
+        with tempfile.TemporaryDirectory(prefix="zonda-test-rt-") as td:
+            tmp = pathlib.Path(td)
+            with mock.patch.dict(os.environ, {"CARGO_HOME": "/fake/cargo", "RUSTUP_HOME": "/fake/rustup", "CC": "clang"}):
+                env = runtime._clean_env(tmp / "rt", tmp / "work")
+            self.assertNotIn("CARGO_HOME", env)
+            self.assertNotIn("RUSTUP_HOME", env)
+            self.assertEqual(env.get("CC"), "clang")
+
+            calls: list[list[str]] = []
+
+            def fake_run(cmd, **_kw):
+                calls.append(list(cmd))
+                out = "   boolean true\n" if len(calls) >= 2 else "   boolean false\n"
+                return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+            with mock.patch.object(runtime.subprocess, "run", side_effect=fake_run):
+                self.assertTrue(runtime._wait_dbus_owner("org.freedesktop.portal.Desktop", env, timeout=1.0))
+            self.assertEqual(len(calls), 2)
+            self.assertIn("string:org.freedesktop.portal.Desktop", calls[0])
+
+    def test_runner_and_desk_cli_surface(self) -> None:
+        import input as desk_input  # noqa: E402
+        import runner  # noqa: E402
+
+        self.assertFalse(hasattr(desk_input.InputClient, "move_rel"))
+        self.assertFalse(hasattr(runner, "_image_is_uniform_black"))
+
+        with tempfile.TemporaryDirectory(prefix="zonda-test-script-") as td:
+            script = pathlib.Path(td) / "sample.desk"
+            script.write_text("timeout 2s\nstart /bin/true\nwait exit 0\nexpect exit code=0\n", encoding="utf-8")
+            steps = runner.parse_script(script, {})
+            self.assertEqual([s.verb for s in steps], ["timeout", "start", "wait", "expect"])
+
+        desk_cli = HERE.parent / "desk"
+        r_help = subprocess.run([sys.executable, str(desk_cli), "dialog", "--help"], capture_output=True, text=True, timeout=5)
+        self.assertEqual(r_help.returncode, 0, r_help.stderr)
+        self.assertIn("{choose,cancel}", r_help.stdout)
+
+    def test_runner_wait_exit_and_expect_exit_share_exit_validation(self) -> None:
+        import input as desk_input  # noqa: E402
+        import runner  # noqa: E402
+        import runtime  # noqa: E402
+
+        class _FakeProc:
+            def __init__(self, rc: int) -> None:
+                self.pid = 999999
+                self.returncode: int | None = None
+                self._rc = rc
+                self._polls = 0
+
+            def poll(self) -> int | None:
+                self._polls += 1
+                if self._polls >= 2:
+                    self.returncode = self._rc
+                return self.returncode
+
+            def wait(self, timeout: float | None = None) -> int:
+                self.returncode = self._rc
+                return self._rc
+
+            def terminate(self) -> None:
+                self.returncode = self._rc
+
+            def kill(self) -> None:
+                self.returncode = self._rc
+
+        def run_with_proc(script_text: str, rc: int) -> dict:
+            with tempfile.TemporaryDirectory(prefix="zonda-test-exit-") as td:
+                tmp = pathlib.Path(td)
+                script = tmp / "case.desk"
+                script.write_text(script_text, encoding="utf-8")
+                out_dir = tmp / "out"
+                fake_meta = {"id": "fake-desk", "rt": str(tmp), "env": {}}
+                with (
+                    mock.patch.object(runtime, "start_desk", return_value=fake_meta),
+                    mock.patch.object(runtime, "stop_desk"),
+                    mock.patch.object(runtime, "guard_bin", return_value=pathlib.Path("/bin/true")),
+                    mock.patch.object(desk_input, "InputClient", return_value=mock.MagicMock()),
+                    mock.patch.object(observe, "screenshot", side_effect=RuntimeError("no compositor")),
+                    mock.patch.object(runner.subprocess, "Popen", side_effect=lambda *_a, **_kw: _FakeProc(rc)),
+                    mock.patch.object(runner.os, "killpg", side_effect=ProcessLookupError),
+                ):
+                    return runner.run_script(script, out_dir=out_dir)
+
+        # Both wait exit and expect exit succeed when the app exits with the expected code.
+        ok = run_with_proc("start /bin/true\nwait exit 0\nexpect exit code=0\n", rc=0)
+        self.assertEqual(ok["status"], "passed")
+
+        # Wrong exit code fails clearly in both wait exit and expect exit.
+        bad_expect = run_with_proc("start /bin/false\nexpect exit code=0 timeout=200ms\n", rc=7)
+        self.assertEqual(bad_expect["status"], "failed")
+        self.assertIn("app exited with code 7, expected 0", bad_expect["reason"])
+
+        bad_wait = run_with_proc("start /bin/false\nwait exit 0 timeout=200ms\n", rc=5)
+        self.assertEqual(bad_wait["status"], "failed")
+        self.assertIn("app exited with code 5, expected 0", bad_wait["reason"])
+
+        # Calling wait exit or expect exit before start fails with the verb-specific message.
+        no_app_wait = run_with_proc("wait exit 0\n", rc=0)
+        self.assertEqual(no_app_wait["status"], "failed")
+        self.assertIn("wait exit called with no running app", no_app_wait["reason"])
+
+        no_app_expect = run_with_proc("expect exit 0\n", rc=0)
+        self.assertEqual(no_app_expect["status"], "failed")
+        self.assertIn("expect exit called with no running app", no_app_expect["reason"])
+
+    def test_desk_input_and_desk_diff_compile_cleanly(self) -> None:
+        cc = shutil.which(os.environ.get("CC", "cc"))
+        if not cc:
+            self.skipTest("cc unavailable")
+
+        with tempfile.TemporaryDirectory(prefix="zonda-test-c-compile-") as td:
+            tmp = pathlib.Path(td)
+            if _has_pkg_config("libpng"):
+                diff_bin = tmp / "desk-diff"
+                r_diff = subprocess.run(
+                    [cc, "-O1", "-Wall", "-Wextra", "-Werror", str(HERE / "desk-diff.c"), *_pkg_flags("libpng"), "-o", str(diff_bin)],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(r_diff.returncode, 0, f"desk-diff.c compile failed:\n{r_diff.stderr}")
+
+            scanner = shutil.which("wayland-scanner")
+            if scanner and _has_pkg_config("wayland-client", "xkbcommon"):
+                proto_codes: list[str] = []
+                for xml_name in ("virtual-keyboard-unstable-v1.xml", "wlr-virtual-pointer-unstable-v1.xml"):
+                    xml = HERE / "protocols" / xml_name
+                    stem = xml.stem
+                    hdr = tmp / f"{stem}-client-protocol.h"
+                    code = tmp / f"{stem}-protocol.c"
+                    subprocess.run([scanner, "client-header", str(xml), str(hdr)], check=True)
+                    subprocess.run([scanner, "private-code", str(xml), str(code)], check=True)
+                    proto_codes.append(str(code))
+                inp_bin = tmp / "desk-input"
+                r_inp = subprocess.run(
+                    [
+                        cc, "-O1", "-Wall", "-Wextra", "-Werror",
+                        f"-I{tmp}", str(HERE / "desk-input.c"), *proto_codes,
+                        *_pkg_flags("wayland-client", "xkbcommon"), "-o", str(inp_bin),
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(r_inp.returncode, 0, f"desk-input.c compile failed:\n{r_inp.stderr}")
 
 
 if __name__ == "__main__":

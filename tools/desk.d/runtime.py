@@ -9,7 +9,6 @@ import pathlib
 import secrets
 import shutil
 import signal
-import socket
 import subprocess
 import sys
 sys.dont_write_bytecode = True
@@ -67,8 +66,6 @@ def _clean_env(rt: pathlib.Path, work: pathlib.Path, extra: dict[str, str] | Non
         "ZONDA_DESK_RUNTIME",
         "ZONDA_DESK_STATE",
         "CC",
-        "CARGO_HOME",
-        "RUSTUP_HOME",
     )
     env = {k: os.environ[k] for k in keep if k in os.environ}
     env.update(
@@ -125,6 +122,29 @@ def _wait_glob_socket(parent: pathlib.Path, pattern: str, timeout: float, proc: 
             return None
         time.sleep(0.02)
     return None
+
+
+def _wait_dbus_owner(bus_name: str, env: dict[str, str], timeout: float = 3.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        r = subprocess.run(
+            [
+                "dbus-send",
+                "--session",
+                "--print-reply",
+                "--dest=org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus.NameHasOwner",
+                f"string:{bus_name}",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        if "boolean true" in r.stdout:
+            return True
+        time.sleep(0.03)
+    return False
 
 
 def _write_dbus_conf(rt: pathlib.Path, services_dir: pathlib.Path) -> pathlib.Path:
@@ -292,46 +312,9 @@ def supervisor_main(args: list[str]) -> int:
             xdp = pathlib.Path("/usr/lib/xdg-desktop-portal")
             if xdp_gtk.is_file() and xdp.is_file():
                 spawn("portal-gtk", [str(xdp_gtk)], desk_env)
-                p_deadline = time.monotonic() + 3.0
-                while time.monotonic() < p_deadline:
-                    r = subprocess.run(
-                        [
-                            "dbus-send",
-                            "--session",
-                            "--print-reply",
-                            "--dest=org.freedesktop.DBus",
-                            "/org/freedesktop/DBus",
-                            "org.freedesktop.DBus.NameHasOwner",
-                            "string:org.freedesktop.impl.portal.desktop.gtk",
-                        ],
-                        env=desk_env,
-                        capture_output=True,
-                        text=True,
-                    )
-                    if "boolean true" in r.stdout:
-                        break
-                    time.sleep(0.03)
+                _wait_dbus_owner("org.freedesktop.impl.portal.desktop.gtk", desk_env)
                 spawn("portal", [str(xdp)], desk_env)
-                p_deadline = time.monotonic() + 3.0
-                while time.monotonic() < p_deadline:
-                    r = subprocess.run(
-                        [
-                            "dbus-send",
-                            "--session",
-                            "--print-reply",
-                            "--dest=org.freedesktop.DBus",
-                            "/org/freedesktop/DBus",
-                            "org.freedesktop.DBus.NameHasOwner",
-                            "string:org.freedesktop.portal.Desktop",
-                        ],
-                        env=desk_env,
-                        capture_output=True,
-                        text=True,
-                    )
-                    if "boolean true" in r.stdout:
-                        portal_ready = True
-                        break
-                    time.sleep(0.03)
+                portal_ready = _wait_dbus_owner("org.freedesktop.portal.Desktop", desk_env)
 
         # Wait briefly for PipeWire nodes to register with WirePlumber
         pw_deadline = time.monotonic() + 3.0

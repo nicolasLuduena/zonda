@@ -213,8 +213,6 @@ def evaluate_report(
             med_val = _extract_value(raw_entry, field="median")
             budget_field = chk.get("budget_stat", "median")
             eval_val = _extract_value(raw_entry, field=budget_field)
-            if eval_val is None and budget_field == "max" and med_val is not None and not isinstance(raw_entry, dict):
-                eval_val = med_val
 
             if med_val is None or eval_val is None:
                 b_ok = False
