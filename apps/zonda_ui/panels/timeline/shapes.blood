@@ -1,0 +1,91 @@
+/// The shapes over a film in the timeline. As with its texts, each one is a clip of a track that no project has, so it
+/// is picked, moved, trimmed, split and removed like a clip, and only the commands that come out are others.
+namespace zonda_ui.panels.timeline
+
+/// The track that they are on. No track of a project is called so, for a blank is no id.
+pub const SHAPE_TRACK_ID: str = " "
+
+/// Whether this is the track of the texts or that of the shapes, whose items may lie over one another in time.
+pub fn is_over_film(track_id: str) -> bool { track_id == TEXT_TRACK_ID || track_id == SHAPE_TRACK_ID }
+
+pub fn find_shape(project: zonda.doc.Project, composition_id: str, shape_id: str) -> Option<zonda.doc.TimedShapeLayer> {
+    for shape in project.timed_shapes_for(composition_id) { if shape.id == shape_id { return .Some(shape.clone()) } }
+    .None
+}
+
+/// All shapes of a film as one track, the lowest first. None when it has no shape.
+priv fn shape_track(project: zonda.doc.Project, composition_id: str) -> Option<zonda.doc.Track> {
+    let .Ok(one) = (try zonda.time.Rational.new(1, 1)) else { return .None }
+    let clips: Vec<zonda.doc.Clip> = []
+    for shape in project.timed_shapes_for(composition_id) {
+        clips.push(zonda.doc.Clip {
+            id: shape.id.clone(), name: shape.name.clone(), media_id: "", timeline_in: shape.timeline_in, duration: shape.duration
+            source_in: shape.timeline_in, playback_rate: one, opacity: shape.opacity, transform: shape.transform
+        })
+    }
+    if clips.is_empty() { return .None }
+    .Some(zonda.doc.Track { id: SHAPE_TRACK_ID, name: "", kind: .Overlay, visible: true, clips: move clips })
+}
+
+/// The track of the texts or of the shapes, by its id.
+priv fn track_over_film(project: zonda.doc.Project, composition_id: str, track_id: str) -> Option<zonda.doc.Track> {
+    if track_id == SHAPE_TRACK_ID { shape_track(project, composition_id) } else if track_id == TEXT_TRACK_ID { text_track(project, composition_id) } else { .None }
+}
+
+/// Whether the text or the shape is there and locked.
+fn is_locked_over_film(project: zonda.doc.Project, composition_id: str, track_id: str, id: str) -> bool {
+    if track_id == SHAPE_TRACK_ID { return find_shape(project, composition_id, id) is .Some(shape) && shape.locked }
+    track_id == TEXT_TRACK_ID && find_text(project, composition_id, id) is .Some(text) && text.locked
+}
+
+/// Where a text or a shape is on the timeline from now on. None for a locked one.
+priv fn place_over_film(project: zonda.doc.Project, composition_id: str, track_id: str, id: str, timeline_in: Option<zonda.time.Ticks>, duration: Option<zonda.time.Ticks>, tx_label: str) -> Option<zonda.proto.Transaction> {
+    if track_id != SHAPE_TRACK_ID { return place_text(project, composition_id, id, timeline_in, duration, tx_label) }
+    let .Some(shape) = find_shape(project, composition_id, id) else { return .None }
+    if shape.locked { return .None }
+    make_single_tx(tx_label, .UpdateTimedShape { composition_id: composition_id.clone(), shape_id: id.clone(), timeline_in, duration })
+}
+
+priv fn split_over_film(project: zonda.doc.Project, composition_id: str, track_id: str, id: str, split_at: zonda.time.Ticks, new_id: str, tx_label: str) -> Option<zonda.proto.Transaction> {
+    if track_id != SHAPE_TRACK_ID { return split_text(project, composition_id, id, split_at, new_id, tx_label) }
+    let shapes = project.timed_shapes_for(composition_id)
+    let .Some(at) = shapes.find_index(|s| s.id == id) else { return .None }
+    let shape = shapes[at]
+    if shape.locked { return .None }
+    let .Ok(left) = (try split_at.checked_sub(shape.timeline_in)) else { return .None }
+    let .Ok(right) = (try shape.duration.checked_sub(left)) else { return .None }
+    let rest = zonda.doc.TimedShapeLayer { id: new_id.clone(), timeline_in: split_at, duration: right, ..shape.clone() }
+    let commands: Vec<zonda.proto.Command> = [
+        .UpdateTimedShape { composition_id: composition_id.clone(), shape_id: id.clone(), duration: .Some(left) },
+        .AddTimedShape { composition_id: composition_id.clone(), shape_layer: rest, index: .Some(at + 1) },
+    ]
+    for one in shared_movement(project, composition_id, .shape(id), .shape(new_id)) { commands.push(one.clone()) }
+    match (try zonda.proto.Transaction.new(tx_label, move commands)) { .Ok(tx) => .Some(move tx), .Err(_) => .None }
+}
+
+/// What follows stays where it is: neither a text nor a shape leaves a gap in a film.
+priv fn remove_over_film(project: zonda.doc.Project, composition_id: str, track_id: str, id: str, tx_label: str) -> Option<zonda.proto.Transaction> {
+    if track_id != SHAPE_TRACK_ID { return remove_text(project, composition_id, id, tx_label) }
+    let .Some(shape) = find_shape(project, composition_id, id) else { return .None }
+    if shape.locked { return .None }
+    make_single_tx(tx_label, .RemoveTimedShape { composition_id: composition_id.clone(), shape_id: id.clone() })
+}
+
+/// The movement of an item that is split in two: the first part comes in as it did, the last one goes out as it did, and
+/// both do the same while they show.
+priv fn shared_movement(project: zonda.doc.Project, composition_id: str, first: zonda.doc.MotionItem, last: zonda.doc.MotionItem) -> Vec<zonda.proto.Command> {
+    let out: Vec<zonda.proto.Command> = []
+    let .Ok(.Some(ext)) = (try zonda.doc.read_motion_ext(project)) else { return out }
+    let .Some(was) = ext.of(composition_id, first) else { return out }
+    let (begins, ends) = (zonda.doc.ItemMotion { leave: .None, ..was }, zonda.doc.ItemMotion { enter: .None, ..was })
+    if begins != was { out.push(.SetMotion { composition_id: composition_id.clone(), item: first.clone(), motion: if begins.is_empty() { Option<zonda.doc.ItemMotion>.None } else { .Some(begins) } }) }
+    if !ends.is_empty() { out.push(.SetMotion { composition_id: composition_id.clone(), item: last.clone(), motion: .Some(ends) }) }
+    out
+}
+
+/// Gives a copy the movement of the item that it was made from. Nothing when that has none.
+pub fn copied_movement(project: zonda.doc.Project, composition_id: str, from: zonda.doc.MotionItem, to_composition: str, to: zonda.doc.MotionItem) -> Option<zonda.proto.Command> {
+    let .Ok(.Some(ext)) = (try zonda.doc.read_motion_ext(project)) else { return .None }
+    let .Some(motion) = ext.of(composition_id, from) else { return .None }
+    .Some(.SetMotion { composition_id: to_composition.clone(), item: to.clone(), motion: .Some(motion) })
+}

@@ -54,6 +54,10 @@ A flat parametric geometric **Layer** inside a Composition (such as a rectangle,
 
 A text **Layer** over a timed Composition, such as a title or a name, with an exact start and duration on the **Timeline**. It is on no **Track**, is drawn above the Clips and Shapes, and may follow Project Variables for its words, font and color. _Avoid_: caption, which follows a transcript.
 
+## Movement
+
+How a **Clip**, **Shape** or **Timed Text** of a timed Composition comes in, moves while it shows, and goes out: at most one named choice for each, with a length for the ends and a strength for the middle. The choice is stored, not the places it leads to, so it fits again when the item is trimmed. _Avoid_: animation; keyframe, which is a value set by hand at one tick.
+
 ## Copy Doc
 
 A first-class plain-text Markdown file stored under `docs/` in a Project and attached to a Deliverable (for scripts, social captions, ad copy, or creative notes). Copy Docs are edited via Commands and captured alongside `zonda.json` in Time Travel Snapshots.

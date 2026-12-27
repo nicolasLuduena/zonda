@@ -1,0 +1,78 @@
+namespace zonda_ui.panels.timeline
+
+priv const REEL: str = "comp-reel"
+/// The one of the multitrack film: from 0.1 s to 0.7 s.
+priv const PILL: str = "tshape-1"
+
+priv fn film(motion: Option<zonda.doc.ItemMotion> = .None, locked: bool = false) -> zonda.doc.Project fails { zonda.doc.DocError } {
+    let p = zonda.doc.Project.from_json_str(MULTITRACK_PROJECT_JSON)?
+    let shape = p.timed_shapes_for(REEL)[0].clone()
+    p.timed_shapes.insert(REEL.clone(), [zonda.doc.TimedShapeLayer { locked, ..shape }])
+    if motion is .Some(one) {
+        let ext = zonda.doc.AppliedMotionExt {}
+        ext.set(REEL, .shape(PILL), .Some(one))
+        if ext.to_ext_value()? is .Some(json) { p.ext.insert(zonda.doc.MOTION_EXT_NAMESPACE.clone(), json) }
+    }
+    p.validate()?
+    p
+}
+
+priv fn tenth(n: i64) -> zonda.time.Ticks { zonda.time.Ticks.new(n * zonda.time.TICKS_PER_SECOND / 10) }
+
+test "a shape over a film is moved, trimmed, split and removed like a clip, and what follows stays" {
+    let p = film()?
+    let pick: Option<SelectedTimelineClip> = .Some(SelectedTimelineClip { track_id: SHAPE_TRACK_ID, clip_id: PILL.clone(), is_audio: false })
+    assert resolve_selected_clip(p, REEL, pick) == pick
+    let .Some(moved) = build_move_clip_transaction(p, REEL, SHAPE_TRACK_ID, PILL, .None, tenth(3), "m") else { assert false; return }
+    assert moved.commands == [.UpdateTimedShape { composition_id: REEL.clone(), shape_id: PILL.clone(), timeline_in: .Some(tenth(3)) }]
+    let .Some(start) = build_trim_clip_in_transaction(p, REEL, SHAPE_TRACK_ID, PILL, tenth(0), "t") else { assert false; return }
+    assert start.commands == [.UpdateTimedShape { composition_id: REEL.clone(), shape_id: PILL.clone(), timeline_in: .Some(tenth(0)), duration: .Some(tenth(7)) }]
+    let .Some(end) = build_trim_clip_out_transaction(p, REEL, SHAPE_TRACK_ID, PILL, tenth(9), "t") else { assert false; return }
+    assert end.commands == [.UpdateTimedShape { composition_id: REEL.clone(), shape_id: PILL.clone(), duration: .Some(tenth(9)) }]
+    let .Some(gone) = build_ripple_delete_clip_transaction(p, TimelineClipRef { composition_id: REEL.clone(), track_id: SHAPE_TRACK_ID, clip_id: PILL.clone() }, "r") else { assert false; return }
+    assert gone.commands == [.RemoveTimedShape { composition_id: REEL.clone(), shape_id: PILL.clone() }]
+    let can = compute_edit_availability(p, REEL, pick, tenth(4))
+    assert can.can_split && can.can_trim_in && can.can_trim_out && can.can_move_left && can.can_move_right && can.can_ripple_delete
+    assert compute_edit_availability(film(.None, true)?, REEL, pick, tenth(4)) == TimelineEditAvailability {}
+}
+
+test "a shape or a text that is split comes in with its first part, goes out with its last, and does the same meanwhile" {
+    let (enter, hold, leave) = (zonda.doc.EdgeMotion { kind: .Pop }, zonda.doc.HoldMotion { kind: .PanLeft }, zonda.doc.EdgeMotion { kind: .Zoom })
+    let whole = zonda.doc.ItemMotion { enter: .Some(enter), hold: .Some(hold), leave: .Some(leave) }
+    let .Some((id, split)) = build_split_clip_transaction(film(.Some(whole))?, REEL, SHAPE_TRACK_ID, PILL, tenth(4), "s") else { assert false; return }
+    assert split.commands.len() == 4
+    assert split.commands[0] == .UpdateTimedShape { composition_id: REEL.clone(), shape_id: PILL.clone(), duration: .Some(tenth(3)) }
+    assert split.commands[1] is .AddTimedShape { shape_layer, index: .Some(1), .. } && shape_layer.id == id && shape_layer.timeline_in == tenth(4) && shape_layer.duration == tenth(3)
+    assert split.commands[2] == .SetMotion { composition_id: REEL.clone(), item: .shape(PILL), motion: .Some(zonda.doc.ItemMotion { enter: .Some(enter), hold: .Some(hold) }) }
+    assert split.commands[3] == .SetMotion { composition_id: REEL.clone(), item: .shape(id), motion: .Some(zonda.doc.ItemMotion { hold: .Some(hold), leave: .Some(leave) }) }
+    // One that only goes out has nothing left in its first part, and one that only comes in nothing in its last.
+    let .Some((_, out)) = build_split_clip_transaction(film(.Some(zonda.doc.ItemMotion { leave: .Some(leave) }))?, REEL, SHAPE_TRACK_ID, PILL, tenth(4), "s") else { assert false; return }
+    assert out.commands.len() == 4 && out.commands[2] is .SetMotion { motion: .None, .. }
+    let .Some((_, into)) = build_split_clip_transaction(film(.Some(zonda.doc.ItemMotion { enter: .Some(enter) }))?, REEL, SHAPE_TRACK_ID, PILL, tenth(4), "s") else { assert false; return }
+    assert into.commands.len() == 2
+
+    let texts = film()?
+    texts.add_timed_text(REEL, zonda.doc.TimedTextLayer {
+        id: "title", name: "Title", timeline_in: tenth(0), duration: tenth(10), visible: true, opacity: 1.0, transform: zonda.doc.Transform2D.identity(), text: "Title", language: "en"
+        style: zonda.doc.TextStyle { font_family: "Liberation Sans", font_size: 12.0, font_weight: 700, color: zonda.doc.ColorRgba.from_u8(255, 255, 255, 255), alignment: .Center }
+    })?
+    let ext = zonda.doc.AppliedMotionExt {}
+    ext.set(REEL, .text("title"), .Some(whole))
+    if ext.to_ext_value()? is .Some(json) { texts.ext.insert(zonda.doc.MOTION_EXT_NAMESPACE.clone(), json) }
+    let .Some((part, cut)) = build_split_clip_transaction(texts, REEL, TEXT_TRACK_ID, "title", tenth(5), "s") else { assert false; return }
+    assert cut.commands.len() == 4 && cut.commands[3] is .SetMotion { item, motion: .Some(last), .. } && item == .text(part) && last.enter is .None && last.leave == .Some(leave)
+}
+
+test "the bar of a shape is picked and dragged in the timeline, and a locked one only picked" {
+    for locked in [false, true] {
+        let stage = make_stage_with_json(film(.None, locked)?.to_json_pretty()?, "/projects/CampaignStudio", "en", .Some("a-reel"))?
+        assert stage.tree().find("timeline-lane-shapes") is .Some(_) && stage.tree().warnings == []
+        stage.play("[{\"t\": 0.02, \"type\": \"click\", \"key\": \"timeline-shape-$PILL\"}]")?
+        stage.scene.invalidate()
+        stage.pass(0.1)
+        assert stage.get("timeline-shape-$PILL")?.selected && stage.tree().find("timeline-clip-grips") is .None == locked
+        stage.play("[{\"t\": 0.02, \"type\": \"drag\", \"key\": \"timeline-shape-$PILL\", \"dx\": 60, \"dur\": 0.08}]")?
+        let made = take_edit_transactions(mut stage)?
+        assert if locked { made.is_empty() } else { made.len() == 1 && made[0].commands[0] is .UpdateTimedShape { shape_id, timeline_in: .Some(to), .. } && shape_id == PILL && to > tenth(1) }
+    }
+}
