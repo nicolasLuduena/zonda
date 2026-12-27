@@ -13,11 +13,16 @@ from __future__ import annotations
 import argparse
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 import sys
 import zipfile
 from pathlib import Path
+
+DEFAULT_TIMESTAMP_URL = "http://timestamp.digicert.com"
+DEFAULT_SIGN_PASSWORD_ENV = "WINDOWS_SIGNING_CERT_PASSWORD"
+SHA1_HEX_RE = re.compile(r"^[0-9A-Fa-f]{40}$")
 
 REQUIRED_DLL_PREFIXES = (
     "avcodec-",
@@ -74,6 +79,84 @@ def find_dlls(search_dirs: list[Path]) -> dict[str, Path]:
             die(f"required DLL matching '{prefix}*.dll' not found in: {dirs_desc}")
         found[match.name] = match
     return found
+
+
+def find_signtool() -> str:
+    for name in ("signtool", "signtool.exe"):
+        found = shutil.which(name)
+        if found:
+            return found
+
+    pf86 = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"))
+    kits_bin = pf86 / "Windows Kits" / "10" / "bin"
+    if kits_bin.is_dir():
+        def version_key(path: Path) -> tuple[int, ...]:
+            parts: list[int] = []
+            for tok in path.parent.parent.name.split("."):
+                try:
+                    parts.append(int(tok))
+                except ValueError:
+                    return (-1,)
+            return tuple(parts)
+
+        candidates = [p for p in kits_bin.glob("*/x64/signtool.exe") if p.is_file()]
+        if candidates:
+            candidates.sort(key=version_key, reverse=True)
+            return str(candidates[0])
+
+        direct = kits_bin / "x64" / "signtool.exe"
+        if direct.is_file():
+            return str(direct)
+
+    die(
+        "signtool.exe not found on PATH or under "
+        r"C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe"
+    )
+    raise AssertionError("unreachable")
+
+
+def sign_executables(
+    stage_dir: Path,
+    *,
+    thumbprint: str | None,
+    pfx_path: Path | None,
+    pfx_password: str | None,
+    timestamp_url: str,
+) -> None:
+    signtool = find_signtool()
+    bin_dir = stage_dir / "bin"
+
+    for staged_name, _, _ in PROGRAMS:
+        exe = bin_dir / staged_name
+        cmd = [signtool, "sign"]
+        if thumbprint is not None:
+            cmd.extend(["/sha1", thumbprint])
+        else:
+            assert pfx_path is not None
+            cmd.extend(["/f", str(pfx_path)])
+            if pfx_password:
+                cmd.extend(["/p", pfx_password])
+        cmd.extend(["/fd", "SHA256", "/tr", timestamp_url, "/td", "SHA256", str(exe)])
+
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        if res.returncode != 0:
+            die(
+                f"signtool sign failed for bin/{staged_name} (exit {res.returncode}): "
+                f"stdout={res.stdout.strip()!r} stderr={res.stderr.strip()!r}"
+            )
+
+        verify = subprocess.run(
+            [signtool, "verify", "/pa", "/v", str(exe)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if verify.returncode != 0:
+            die(
+                f"signtool verify failed for bin/{staged_name} (exit {verify.returncode}): "
+                f"stdout={verify.stdout.strip()!r} stderr={verify.stderr.strip()!r}"
+            )
+        print(f"Signed and verified Authenticode signature on bin/{staged_name}")
 
 
 def smoke_check(stage_dir: Path, expected_version: str | None) -> None:
@@ -189,7 +272,56 @@ def main(argv: list[str]) -> int:
         action="store_true",
         help="Skip executing staged Windows binaries (for non-Windows dry runs)",
     )
+    ap.add_argument(
+        "--sign-thumbprint",
+        default=None,
+        help="40-hex SHA-1 thumbprint of Authenticode cert in CurrentUser\\My (uses /sha1)",
+    )
+    ap.add_argument(
+        "--sign-pfx",
+        type=Path,
+        default=None,
+        help="Path to a .pfx Authenticode certificate (password read from --sign-password-env)",
+    )
+    ap.add_argument(
+        "--sign-password-env",
+        default=DEFAULT_SIGN_PASSWORD_ENV,
+        help=f"Environment variable holding the --sign-pfx password (default: {DEFAULT_SIGN_PASSWORD_ENV})",
+    )
+    ap.add_argument(
+        "--timestamp-url",
+        default=DEFAULT_TIMESTAMP_URL,
+        help=f"RFC 3161 timestamp authority URL (default: {DEFAULT_TIMESTAMP_URL})",
+    )
     args = ap.parse_args(argv)
+
+    if args.sign_thumbprint is not None and args.sign_pfx is not None:
+        die("--sign-thumbprint and --sign-pfx are mutually exclusive")
+
+    sign_thumbprint: str | None = None
+    sign_pfx: Path | None = None
+    sign_pfx_password: str | None = None
+    if args.sign_thumbprint is not None:
+        if not SHA1_HEX_RE.fullmatch(args.sign_thumbprint):
+            die(
+                "--sign-thumbprint must be a valid 40-character hexadecimal SHA-1 thumbprint"
+            )
+        sign_thumbprint = args.sign_thumbprint.upper()
+    elif args.sign_pfx is not None:
+        if not args.sign_pfx.is_file():
+            die(f"signing PFX file not found: {args.sign_pfx}")
+        sign_pfx_password = os.environ.get(args.sign_password_env)
+        if not sign_pfx_password:
+            die(
+                f"environment variable {args.sign_password_env!r} must be set and non-empty "
+                "when using --sign-pfx"
+            )
+        sign_pfx = args.sign_pfx
+
+    if (sign_thumbprint is not None or sign_pfx is not None) and not args.timestamp_url.startswith(
+        ("http://", "https://")
+    ):
+        die("--timestamp-url must be an http:// or https:// URL")
 
     stage_dir: Path = args.stage_dir
     if stage_dir.exists():
@@ -233,7 +365,17 @@ def main(argv: list[str]) -> int:
             die(f"FFmpeg license file not found: {args.ffmpeg_license}")
         shutil.copy2(args.ffmpeg_license, doc_out / "LICENSE-FFMPEG.txt")
 
-    # 4. Smoke-check all three binaries with minimal PATH on Windows.
+    # 4. Authenticode-sign and verify staged executables before smoke-check and zipping.
+    if sign_thumbprint is not None or sign_pfx is not None:
+        sign_executables(
+            stage_dir,
+            thumbprint=sign_thumbprint,
+            pfx_path=sign_pfx,
+            pfx_password=sign_pfx_password,
+            timestamp_url=args.timestamp_url,
+        )
+
+    # 5. Smoke-check all three binaries with minimal PATH on Windows.
     if not args.no_smoke:
         if os.name == "nt":
             smoke_check(stage_dir, args.expected_version)
@@ -245,7 +387,7 @@ def main(argv: list[str]) -> int:
         f"({len(dlls)} DLLs: {', '.join(sorted(dlls))})"
     )
 
-    # 5. Optionally pack zip archive and compute SHA-256.
+    # 6. Optionally pack zip archive and compute SHA-256.
     if args.archive is not None:
         pack_zip(stage_dir, args.archive)
         digest = sha256_file(args.archive)

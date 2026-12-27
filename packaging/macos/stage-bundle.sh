@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Stage a self-contained macOS arm64 Zonda.app bundle from built binaries, rewriting all
-# non-system dylib dependencies into Contents/Frameworks/ and ad-hoc codesigning the result.
+# non-system dylib dependencies into Contents/Frameworks/ and codesigning (ad-hoc by default,
+# or Developer ID + Hardened Runtime with optional Apple notarization and stapling).
 #
 # Layout produced inside <stage-dir>/Zonda.app:
 #   Contents/Info.plist
@@ -19,6 +20,11 @@ EXPECTED_VERSION=""
 FFMPEG_LICENSE=""
 ARCHIVE=""
 DMG=""
+SIGN_IDENTITY="-"
+ENTITLEMENTS=""
+NOTARIZE_KEY=""
+NOTARIZE_KEY_ID=""
+NOTARIZE_ISSUER=""
 
 usage() {
   cat <<'EOF'
@@ -30,24 +36,68 @@ Usage: stage-bundle.sh [options]
   --ffmpeg-license <file>   Optional FFmpeg license text to bundle as LICENSE-FFMPEG.txt
   --archive <file>          Also pack Zonda.app into this .tar.zst or .zip archive
   --dmg <file>              Also build a compressed .dmg containing Zonda.app
+  --sign-identity <id>      Codesign identity (default: '-' for ad-hoc signing)
+  --entitlements <file>     Entitlements plist for Hardened Runtime signing
+                            (default: packaging/macos/entitlements.plist when --sign-identity != '-')
+  --notarize-key <p8-file>  App Store Connect API private key (.p8) for notarization
+  --notarize-key-id <id>    App Store Connect API Key ID for notarization
+  --notarize-issuer <uuid>  App Store Connect API Issuer UUID for notarization
 EOF
+}
+
+die() { echo "error: $*" >&2; exit 1; }
+
+require_arg() {
+  [[ $# -ge 2 ]] || die "missing value for $1"
 }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --bin-dir) BIN_DIR="$2"; shift 2 ;;
-    --stage-dir) STAGE_DIR="$2"; shift 2 ;;
-    --version) VERSION="$2"; shift 2 ;;
-    --expected-version) EXPECTED_VERSION="$2"; shift 2 ;;
-    --ffmpeg-license) FFMPEG_LICENSE="$2"; shift 2 ;;
-    --archive) ARCHIVE="$2"; shift 2 ;;
-    --dmg) DMG="$2"; shift 2 ;;
+    --bin-dir) require_arg "$@"; BIN_DIR="$2"; shift 2 ;;
+    --stage-dir) require_arg "$@"; STAGE_DIR="$2"; shift 2 ;;
+    --version) require_arg "$@"; VERSION="$2"; shift 2 ;;
+    --expected-version) require_arg "$@"; EXPECTED_VERSION="$2"; shift 2 ;;
+    --ffmpeg-license) require_arg "$@"; FFMPEG_LICENSE="$2"; shift 2 ;;
+    --archive) require_arg "$@"; ARCHIVE="$2"; shift 2 ;;
+    --dmg) require_arg "$@"; DMG="$2"; shift 2 ;;
+    --sign-identity) require_arg "$@"; SIGN_IDENTITY="$2"; shift 2 ;;
+    --entitlements) require_arg "$@"; ENTITLEMENTS="$2"; shift 2 ;;
+    --notarize-key) require_arg "$@"; NOTARIZE_KEY="$2"; shift 2 ;;
+    --notarize-key-id) require_arg "$@"; NOTARIZE_KEY_ID="$2"; shift 2 ;;
+    --notarize-issuer) require_arg "$@"; NOTARIZE_ISSUER="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "error: unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
 
-die() { echo "error: $*" >&2; exit 1; }
+[[ -n "${SIGN_IDENTITY}" ]] || die "--sign-identity must not be empty"
+
+NOTARIZE=0
+if [[ -n "${NOTARIZE_KEY}" || -n "${NOTARIZE_KEY_ID}" || -n "${NOTARIZE_ISSUER}" ]]; then
+  if [[ -z "${NOTARIZE_KEY}" || -z "${NOTARIZE_KEY_ID}" || -z "${NOTARIZE_ISSUER}" ]]; then
+    die "--notarize-key, --notarize-key-id, and --notarize-issuer must all be provided together"
+  fi
+  if [[ "${SIGN_IDENTITY}" == "-" ]]; then
+    die "notarization requires a Developer ID --sign-identity (cannot notarize ad-hoc '-' signature)"
+  fi
+  [[ -f "${NOTARIZE_KEY}" ]] || die "notarization API key file not found: ${NOTARIZE_KEY}"
+  NOTARIZE=1
+fi
+
+if [[ "${SIGN_IDENTITY}" != "-" ]]; then
+  if [[ -z "${ENTITLEMENTS}" ]]; then
+    ENTITLEMENTS="${SCRIPT_DIR}/entitlements.plist"
+  fi
+  [[ -f "${ENTITLEMENTS}" ]] || die "entitlements plist not found: ${ENTITLEMENTS}"
+fi
+
+CLEANUP_DIRS=()
+cleanup() {
+  for d in "${CLEANUP_DIRS[@]+"${CLEANUP_DIRS[@]}"}"; do
+    [[ -n "${d}" ]] && rm -rf "${d}"
+  done
+}
+trap cleanup EXIT
 
 for tool in otool install_name_tool codesign python3; do
   command -v "${tool}" >/dev/null || die "${tool} not found"
@@ -55,8 +105,17 @@ done
 if [[ "${ARCHIVE}" == *.tar.zst ]]; then
   command -v zstd >/dev/null || die "zstd not found"
 fi
+if [[ "${ARCHIVE}" == *.zip || "${NOTARIZE}" -eq 1 ]]; then
+  command -v ditto >/dev/null || die "ditto not found"
+fi
 if [[ -n "${DMG}" ]]; then
   command -v hdiutil >/dev/null || die "hdiutil not found"
+fi
+if [[ "${NOTARIZE}" -eq 1 ]]; then
+  command -v xcrun >/dev/null || die "xcrun not found"
+  if [[ -n "${DMG}" ]]; then
+    command -v spctl >/dev/null || die "spctl not found"
+  fi
 fi
 
 if [[ -z "${VERSION}" ]]; then
@@ -306,14 +365,25 @@ if [[ -n "${FFMPEG_LICENSE}" ]]; then
   cp -f "${FFMPEG_LICENSE}" "${DOC_DIR}/LICENSE-FFMPEG.txt"
 fi
 
-# 6. Ad-hoc codesign Frameworks first, then executables, then the app bundle.
-for dylib in "${FW_DIR}"/*.dylib; do
-  codesign --force --sign - "${dylib}"
-done
-for exe in "${MACOS_DIR}"/*; do
-  codesign --force --sign - "${exe}"
-done
-codesign --force --sign - "${APP_DIR}"
+# 6. Codesign Frameworks first, then executables, then the app bundle.
+if [[ "${SIGN_IDENTITY}" == "-" ]]; then
+  for dylib in "${FW_DIR}"/*.dylib; do
+    codesign --force --sign - "${dylib}"
+  done
+  for exe in "${MACOS_DIR}"/*; do
+    codesign --force --sign - "${exe}"
+  done
+  codesign --force --sign - "${APP_DIR}"
+else
+  for dylib in "${FW_DIR}"/*.dylib; do
+    codesign --force --timestamp --options runtime --sign "${SIGN_IDENTITY}" "${dylib}"
+  done
+  for exe in "${MACOS_DIR}"/*; do
+    codesign --force --timestamp --options runtime --entitlements "${ENTITLEMENTS}" --sign "${SIGN_IDENTITY}" "${exe}"
+  done
+  codesign --force --timestamp --options runtime --entitlements "${ENTITLEMENTS}" --sign "${SIGN_IDENTITY}" "${APP_DIR}"
+  codesign --verify --deep --strict --verbose=2 "${APP_DIR}"
+fi
 
 # 7. Smoke-check all three binaries with DYLD_* unset.
 for pair in "zonda:zonda" "zondad:zondad" "zonda-ui:zonda-ui"; do
@@ -329,7 +399,24 @@ done
 
 echo "Staged macOS arm64 bundle at ${APP_DIR} ($(find "${FW_DIR}" -name '*.dylib' | wc -l | tr -d ' ') dylibs)"
 
-# 8. Optional archive (.tar.zst or .zip).
+# 8. Optional Apple notarization and stapling of Zonda.app (before archiving and DMG creation).
+if [[ "${NOTARIZE}" -eq 1 ]]; then
+  notary_tmp="$(mktemp -d "${TMPDIR:-/tmp}/zonda-notary.XXXXXX")"
+  CLEANUP_DIRS+=("${notary_tmp}")
+  notary_zip="${notary_tmp}/Zonda.app.zip"
+  ditto -c -k --keepParent "${APP_DIR}" "${notary_zip}"
+  echo "Submitting ${APP_DIR} for Apple notarization..."
+  xcrun notarytool submit "${notary_zip}" \
+    --key "${NOTARIZE_KEY}" \
+    --key-id "${NOTARIZE_KEY_ID}" \
+    --issuer "${NOTARIZE_ISSUER}" \
+    --wait
+  xcrun stapler staple "${APP_DIR}"
+  xcrun stapler validate "${APP_DIR}"
+  echo "Notarized and stapled ${APP_DIR}"
+fi
+
+# 9. Optional archive (.tar.zst or .zip).
 if [[ -n "${ARCHIVE}" ]]; then
   mkdir -p "$(dirname "${ARCHIVE}")"
   if [[ "${ARCHIVE}" == *.tar.zst ]]; then
@@ -342,13 +429,29 @@ if [[ -n "${ARCHIVE}" ]]; then
   echo "Packed ${ARCHIVE} ($(stat -f '%z' "${ARCHIVE}") bytes, sha256=$(shasum -a 256 "${ARCHIVE}" | awk '{print $1}'))"
 fi
 
-# 9. Optional DMG.
+# 10. Optional DMG (signed, notarized, stapled, and Gatekeeper-assessed when configured).
 if [[ -n "${DMG}" ]]; then
   mkdir -p "$(dirname "${DMG}")"
   DMG_SRC="$(mktemp -d "${TMPDIR:-/tmp}/zonda-dmg.XXXXXX")"
-  trap 'rm -rf "${DMG_SRC}"' EXIT
+  CLEANUP_DIRS+=("${DMG_SRC}")
   cp -R "${APP_DIR}" "${DMG_SRC}/Zonda.app"
   ln -s /Applications "${DMG_SRC}/Applications"
   hdiutil create -volname "Zonda" -srcfolder "${DMG_SRC}" -ov -format UDZO "${DMG}" >/dev/null
+  if [[ "${SIGN_IDENTITY}" != "-" ]]; then
+    codesign --force --timestamp --sign "${SIGN_IDENTITY}" "${DMG}"
+    codesign --verify --verbose=2 "${DMG}"
+  fi
+  if [[ "${NOTARIZE}" -eq 1 ]]; then
+    echo "Submitting ${DMG} for Apple notarization..."
+    xcrun notarytool submit "${DMG}" \
+      --key "${NOTARIZE_KEY}" \
+      --key-id "${NOTARIZE_KEY_ID}" \
+      --issuer "${NOTARIZE_ISSUER}" \
+      --wait
+    xcrun stapler staple "${DMG}"
+    xcrun stapler validate "${DMG}"
+    spctl --assess --type open --context context:primary-signature -vv "${DMG}"
+    echo "Notarized and stapled ${DMG}"
+  fi
   echo "Packed ${DMG} ($(stat -f '%z' "${DMG}") bytes, sha256=$(shasum -a 256 "${DMG}" | awk '{print $1}'))"
 fi
