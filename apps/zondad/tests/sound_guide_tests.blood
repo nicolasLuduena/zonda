@@ -1,0 +1,50 @@
+/// MCP agent inspection tests for guide tracks: summary, deliverable, audio mix, and cleanup/undo.
+namespace zondad
+
+test "agents see that an audio track is a guide when inspecting the project and mix excludes it" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi, std.Unsafe
+    } {
+        let td = std.test.TempDir.with_prefix("zondad_guide_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = sounding_colors(td.path())?
+
+        // Mark `voice` as the guide track in `ext["zonda.sound"]`.
+        let p = zonda.doc.load_project_dir(folder)?
+        let ext = zonda.doc.SoundExt {}
+        ext.set_guide_track("c", .Some("voice"))
+        zonda.doc.write_sound_ext(mut p, ext)?
+        let _ = zonda.doc.save_project_dir(folder, p)?
+
+        let d = desk_for(folder)?
+
+        // 1. `inspect_project` summary includes `guide_track_id` on the composition.
+        let (summary, _) = d.called("inspect_project", "{\"sections\":[\"summary\"]}")?
+        assert summary.contains("\"guide_track_id\":\"voice\"")
+
+        // 2. `inspect_project` full includes `ext["zonda.sound"]`.
+        let (full, _) = d.called("inspect_project", "{\"full\":true}")?
+        assert full.contains("zonda.sound") && full.contains("guide_track_id") && full.contains("voice")
+
+        // 3. `inspect_deliverable` includes `guide_track_id`.
+        let (deliv, _) = d.called("inspect_deliverable", "{\"deliverable_id\":\"d\"}")?
+        assert deliv.contains("\"guide_track_id\":\"voice\"")
+
+        // 4. `inspect_audio_mix` flags the track as `"guide":true` and omits its sound from the export mix.
+        let (mix_json, _) = d.called("inspect_audio_mix", "{\"deliverable_id\":\"d\"}")?
+        assert mix_json.contains("\"track_id\":\"voice\"") && mix_json.contains("\"guide\":true")
+        assert mix_json.contains("\"peak\":0") && mix_json.contains("\"integrated_lufs\":null")
+
+        // 5. Deleting the guide track removes `ext["zonda.sound"]` and undo restores both.
+        let (rm, _) = d.called("dispatch_transaction", "{\"transaction\":{\"label\":\"Remove guide\",\"commands\":[{\"type\":\"remove_audio_track\",\"composition_id\":\"c\",\"track_id\":\"voice\"}]}}")?
+        assert !rm.starts_with("refused")
+        let (after_rm, _) = d.called("inspect_project", "{\"sections\":[\"summary\"]}")?
+        assert !after_rm.contains("guide_track_id")
+        assert !zonda.doc.load_project_dir(folder)?.ext.contains(zonda.doc.SOUND_EXT_NAMESPACE)
+
+        let _ = d.called("undo", "{}")?
+        let (after_undo, _) = d.called("inspect_project", "{\"sections\":[\"summary\"]}")?
+        assert after_undo.contains("\"guide_track_id\":\"voice\"")
+    }
+}

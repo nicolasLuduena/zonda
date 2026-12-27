@@ -46,6 +46,12 @@ pub enum Change {
     MoveOut(Option<zonda.doc.EdgeMove>)
     /// How long a move in or out is, in seconds, or how strong what it does meanwhile is.
     MoveNumber { dial: Dial, value: f32 }
+    /// Volume (linear gain) of an explicit audio track.
+    AudioGain(f32)
+    /// Whether an explicit audio track is muted.
+    AudioMuted(bool)
+    /// Turns a composition's guide song track into an ordinary exported audio track.
+    IncludeGuideInExport
 }
 
 /// The built-in effects for a layer or a clip, and the words for each.
@@ -115,6 +121,9 @@ priv fn in_words(change: Change, desk: zonda_ui.Desk) -> str {
         .Shown(yes) => desk.say(if yes { "layers-visibility-show" } else { "layers-visibility-hide" })
         .Locked(yes) => desk.say(if yes { "layers-lock-lock" } else { "layers-lock-unlock" })
         .MoveIn(_) | .MoveWhile(_) | .MoveOut(_) | .MoveNumber { .. } => movement_words(change, desk)
+        .AudioGain(g) => "${desk.say("inspector-audio-volume-label")} ${percent(g)}"
+        .AudioMuted(yes) => desk.say(if yes { "inspector-audio-mute" } else { "inspector-audio-unmute" })
+        .IncludeGuideInExport => desk.say("guide-include-in-export")
     }
 }
 
@@ -258,8 +267,9 @@ priv fn change_layer(change: Change, on: Picked, at: LayerRef, layer: zonda.doc.
         .Delete => one(desk.say("edit-delete"), .RemoveLayer { composition_id: at.composition_id.clone(), page_id: at.page_id.clone(), layer_id: at.layer_id.clone() })
         .Shown(yes) => if yes == layer.visible { .None } else { build_toggle_layer_visibility_tx(project, at, desk.say("layers-tx-toggle-visibility")) }
         .Locked(yes) => if yes == layer.locked { .None } else { build_toggle_layer_lock_tx(project, at, desk.say("layers-tx-toggle-lock")) }
-        // Nothing on a page moves.
-        .MoveIn(_) | .MoveWhile(_) | .MoveOut(_) | .MoveNumber { .. } => .None
+        // Nothing on a page moves or has audio track controls.
+        .MoveIn(_) | .MoveWhile(_) | .MoveOut(_) | .MoveNumber { .. }
+        | .AudioGain(_) | .AudioMuted(_) | .IncludeGuideInExport => .None
     }
 }
 
@@ -399,6 +409,19 @@ priv fn change_clip(change: Change, on: Picked, composition_id: str, track_id: s
     }
     match change {
         .MoveIn(_) | .MoveWhile(_) | .MoveOut(_) | .MoveNumber { .. } => change_movement(change, on, project, desk)
+        .AudioGain(g) => {
+            if !std.f32.is_finite(g) { return .None }
+            let .Some((track, _)) = zonda_ui.panels.timeline.find_audio_track_and_clip(project, composition_id, track_id, clip_id) else { return .None }
+            let clamped = std.f32.round(std.f32.clamp(g, 0.0f32, zonda.doc.MAX_AUDIO_GAIN) * 100.0f32) / 100.0f32
+            if percent(clamped) == percent(track.gain) { return .None }
+            one(desk.say("inspector-tx-audio-volume"), .UpdateAudioTrack { composition_id: composition_id.clone(), track_id: track_id.clone(), gain: .Some(clamped) })
+        }
+        .AudioMuted(yes) => {
+            let .Some((track, _)) = zonda_ui.panels.timeline.find_audio_track_and_clip(project, composition_id, track_id, clip_id) else { return .None }
+            if track.muted == yes { return .None }
+            one(desk.say("inspector-tx-audio-mute"), .UpdateAudioTrack { composition_id: composition_id.clone(), track_id: track_id.clone(), muted: .Some(yes) })
+        }
+        .IncludeGuideInExport => zonda_ui.panels.timeline.build_include_guide_in_export_transaction(project, composition_id, desk.say("guide-include-tx"))
         .Opacity(o) => if clip_opacity(project, composition_id, track_id, clip_id) is .Some(now) && percent(o) == percent(now) { .None } else { build_inspector_clip_opacity_tx(composition_id, track_id, clip_id, o, desk.say("inspector-tx-clip-opacity")) }
         // An effect works on a picture, which sound and captions have none of.
         .Effect { id, on: yes } => if joined(project, on) is .None { .None } else { change_effect(id, yes, on, project, desk) }
@@ -412,7 +435,12 @@ priv fn change_clip(change: Change, on: Picked, composition_id: str, track_id: s
             }
             .None
         }
-        .Delete => zonda_ui.panels.timeline.build_ripple_delete_clip_transaction(project, zonda_ui.panels.timeline.TimelineClipRef { composition_id: composition_id.clone(), track_id: track_id.clone(), clip_id: clip_id.clone() }, desk.say("edit-delete"))
+        .Delete => {
+            if zonda_ui.panels.timeline.find_audio_track_and_clip(project, composition_id, track_id, clip_id) is .Some(_) {
+                return zonda_ui.panels.timeline.build_remove_audio_clip_transaction(project, composition_id, track_id, clip_id, desk.say("edit-delete"))
+            }
+            zonda_ui.panels.timeline.build_ripple_delete_clip_transaction(project, zonda_ui.panels.timeline.TimelineClipRef { composition_id: composition_id.clone(), track_id: track_id.clone(), clip_id: clip_id.clone() }, desk.say("edit-delete"))
+        }
         _ => .None
     }
 }
@@ -447,11 +475,12 @@ priv fn change_effect(id: str, yes: bool, on: Picked, project: zonda.doc.Project
 
 /// A number of what is picked, with a slider of its own.
 @derive(Copy, Eq, Show)
-pub enum Dial { Size, Opacity, X, Y, Scale, Rotation, StrokeWidth, Radius, Angle, Exposure, Contrast, Shoulder, FilmStrength, LutStrength, MoveInLength, MoveOutLength, MoveStrength }
+pub enum Dial { Size, Opacity, Volume, X, Y, Scale, Rotation, StrokeWidth, Radius, Angle, Exposure, Contrast, Shoulder, FilmStrength, LutStrength, MoveInLength, MoveOutLength, MoveStrength }
 
 /// `value` for this number, as a change of what is picked now.
 pub fn dial_change(dial: Dial, value: f32, on: Picked, desk: zonda_ui.Desk) -> Option<Change> {
     if dial is .Opacity { return .Some(.Opacity(std.f32.clamp(value, 0.0f32, 1.0f32))) }
+    if dial is .Volume { return .Some(.AudioGain(std.f32.clamp(value, 0.0f32, zonda.doc.MAX_AUDIO_GAIN))) }
     if dial.knob() is .Some(_) { return .Some(.FilterNumber { dial, value }) }
     if dial is .MoveInLength | .MoveOutLength | .MoveStrength { return .Some(.MoveNumber { dial, value }) }
     let .Layer(at) = on else { return .None }
@@ -460,7 +489,7 @@ pub fn dial_change(dial: Dial, value: f32, on: Picked, desk: zonda_ui.Desk) -> O
     let place = layer.transform
     match dial {
         .Size => .Some(.FontSize(value))
-        .Opacity | .Exposure | .Contrast | .Shoulder | .FilmStrength | .LutStrength | .MoveInLength | .MoveOutLength | .MoveStrength => .None
+        .Opacity | .Volume | .Exposure | .Contrast | .Shoulder | .FilmStrength | .LutStrength | .MoveInLength | .MoveOutLength | .MoveStrength => .None
         .X => .Some(.Place(zonda.doc.Transform2D { x: value, ..place }))
         .Y => .Some(.Place(zonda.doc.Transform2D { y: value, ..place }))
         .Rotation => .Some(.Place(zonda.doc.Transform2D { rotation_deg: normalize_rotation_deg(value), ..place }))

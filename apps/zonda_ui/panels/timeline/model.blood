@@ -104,6 +104,7 @@ pub struct TimelineClipView {
     pub start_frac: f32
     pub width_frac: f32
     pub is_audio: bool
+    pub is_guide: bool = false
 }
 
 /// Read-only view model of one horizontal lane in the multi-track Timeline.
@@ -115,6 +116,7 @@ pub struct TimelineLaneView {
     /// Display name override from the track, or `.None` to fall back to `lane_kind.label_key()`.
     pub track_name: Option<str>
     pub visible_or_unmuted: bool
+    pub is_guide: bool = false
     pub clips: Vec<TimelineClipView>
 }
 
@@ -151,6 +153,7 @@ pub enum ClipDragKind {
 pub struct ClipDragPreview {
     pub track_id: str
     pub clip_id: str
+    pub is_audio: bool = false
     pub kind: ClipDragKind
     pub orig_timeline_in: zonda.time.Ticks
     pub orig_duration: zonda.time.Ticks
@@ -286,15 +289,19 @@ pub fn build_timeline_snapshot(project: zonda.doc.Project, composition_id: str) 
                     })
                 } else {
                     for audio_track in audio_tracks {
+                        let is_guide = zonda.doc.is_guide_track(project, composition_id, audio_track.id)
                         let clips: Vec<TimelineClipView> = []
                         for clip in audio_track.clips {
-                            clips.push(audio_clip_to_view(audio_track, clip, dur))
+                            let view = audio_clip_to_view(audio_track, clip, dur)
+                            view.is_guide = is_guide
+                            clips.push(move view)
                         }
                         lanes.push(TimelineLaneView {
                             lane_kind: .Audio,
                             track_id: .Some(audio_track.id.clone()),
                             track_name: .Some(audio_track.name.clone()),
                             visible_or_unmuted: !audio_track.muted,
+                            is_guide,
                             clips: move clips,
                         })
                     }
@@ -943,9 +950,31 @@ pub fn compute_edit_availability(
         return TimelineEditAvailability {}
     }
     if sel.is_audio {
-        // Explicit AudioTrack clips do not currently support TrimClip/SplitClip/MoveClip commands;
-        // ripple-delete by range is possible but clip-targeted edits target timeline tracks.
-        return TimelineEditAvailability {}
+        let can_trim_in = match resolve_audio_trim_in_target(project, composition_id, sel.track_id, sel.clip_id, playhead) {
+            .Some(target) => build_trim_audio_clip_in_transaction(project, composition_id, sel.track_id, sel.clip_id, target, "trim_in") is .Some(_)
+            .None => false
+        }
+        let can_trim_out = match resolve_audio_trim_out_target(project, composition_id, sel.track_id, sel.clip_id, playhead) {
+            .Some(dur) => build_trim_audio_clip_out_transaction(project, composition_id, sel.track_id, sel.clip_id, dur, "trim_out") is .Some(_)
+            .None => false
+        }
+        let can_move_left = match resolve_audio_nudge_move_target(project, composition_id, sel.track_id, sel.clip_id, -1i64) {
+            .Some(target) => build_move_audio_clip_transaction(project, composition_id, sel.track_id, sel.clip_id, target, "move_left") is .Some(_)
+            .None => false
+        }
+        let can_move_right = match resolve_audio_nudge_move_target(project, composition_id, sel.track_id, sel.clip_id, 1i64) {
+            .Some(target) => build_move_audio_clip_transaction(project, composition_id, sel.track_id, sel.clip_id, target, "move_right") is .Some(_)
+            .None => false
+        }
+        let can_ripple_delete = build_remove_audio_clip_transaction(project, composition_id, sel.track_id, sel.clip_id, "remove") is .Some(_)
+        return TimelineEditAvailability {
+            can_split: false,
+            can_trim_in,
+            can_trim_out,
+            can_move_left,
+            can_move_right,
+            can_ripple_delete,
+        }
     }
 
     let can_split = build_split_clip_transaction(

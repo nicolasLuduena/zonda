@@ -1,0 +1,159 @@
+// Engine tests for `ext["zonda.sound"]` guide track lifecycle, cleanup, and atomic undo/redo.
+namespace zonda.engine
+
+priv const SG_AT: str = "2026-12-27T06:00:00Z"
+
+priv fn sg_secs(s: i64) -> zonda.time.Ticks {
+    zonda.time.Ticks.new(s * zonda.time.TICKS_PER_SECOND)
+}
+
+priv fn sg_project(two_comps: bool) -> zonda.doc.Project fails { zonda.doc.DocError } {
+    let p = zonda.doc.Project.new("Guide Song Engine Test", SG_AT)?
+    p.media.insert("m-song", zonda.doc.SmartMedia {
+        id: "m-song",
+        kind: .Audio,
+        storage: .CopiedAsset,
+        asset_path: "assets/song.mp3",
+        sha256: "a".repeat(64),
+        size_bytes: 4096,
+        width: 0,
+        height: 0,
+        duration: .Some(sg_secs(10)),
+    })
+    p.media.insert("m-song-2", zonda.doc.SmartMedia {
+        id: "m-song-2",
+        kind: .Audio,
+        storage: .CopiedAsset,
+        asset_path: "assets/song2.mp3",
+        sha256: "b".repeat(64),
+        size_bytes: 4096,
+        width: 0,
+        height: 0,
+        duration: .Some(sg_secs(10)),
+    })
+    let fps = try { zonda.time.FrameRate.new(30, 1)? } catch { e => fail .Time(e) }
+    let one = try { zonda.time.Rational.new(1, 1)? } catch { e => fail .Time(e) }
+    p.compositions.insert("comp-a", zonda.doc.Composition {
+        id: "comp-a",
+        name: "Reel A",
+        body: .Timed { timeline: zonda.doc.Timeline { width: 1080, height: 1920, background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255), frame_rate: fps, duration: sg_secs(5), tracks: [] } },
+    })
+    p.audio_tracks.insert("comp-a", [zonda.doc.AudioTrack {
+        id: "track-guide",
+        name: "My Song",
+        gain: 1.0f32,
+        clips: [zonda.doc.AudioClip {
+            id: "aclip-guide",
+            name: "My Song",
+            media_id: "m-song",
+            timeline_in: zonda.time.ZERO,
+            duration: sg_secs(5),
+            source_in: zonda.time.ZERO,
+            playback_rate: one,
+            gain: 1.0f32,
+        }],
+    }])
+    let ext = zonda.doc.SoundExt {}
+    ext.set_guide_track("comp-a", .Some("track-guide"))
+    if two_comps {
+        p.compositions.insert("comp-b", zonda.doc.Composition {
+            id: "comp-b",
+            name: "Reel B",
+            body: .Timed { timeline: zonda.doc.Timeline { width: 1080, height: 1920, background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255), frame_rate: fps, duration: sg_secs(5), tracks: [] } },
+        })
+        p.audio_tracks.insert("comp-b", [zonda.doc.AudioTrack {
+            id: "track-guide-b",
+            name: "Song B",
+            gain: 1.0f32,
+            clips: [zonda.doc.AudioClip {
+                id: "aclip-guide-b",
+                name: "Song B",
+                media_id: "m-song-2",
+                timeline_in: zonda.time.ZERO,
+                duration: sg_secs(5),
+                source_in: zonda.time.ZERO,
+                playback_rate: one,
+                gain: 1.0f32,
+            }],
+        }])
+        ext.set_guide_track("comp-b", .Some("track-guide-b"))
+    }
+    zonda.doc.write_sound_ext(mut p, ext)?
+    p
+}
+
+test "deleting the guide audio track removes ext[zonda.sound] and undo restores both atomically" {
+    let bus = CommandBus.new(sg_project(false)?)?
+    assert zonda.doc.guide_track_id(bus.project(), "comp-a")? == .Some("track-guide")
+
+    let tx = zonda.proto.Transaction.single("Delete guide track", .RemoveAudioTrack {
+        composition_id: "comp-a",
+        track_id: "track-guide",
+    })?
+    let _ = bus.commit(tx, SG_AT)?
+    assert bus.project().audio_tracks_for("comp-a").is_empty()
+    assert !bus.project().ext.contains(zonda.doc.SOUND_EXT_NAMESPACE)
+    assert zonda.doc.guide_track_id(bus.project(), "comp-a")? is .None
+
+    let _ = bus.undo()?
+    assert bus.project().audio_tracks_for("comp-a").len() == 1
+    assert bus.project().audio_tracks_for("comp-a")[0].id == "track-guide"
+    assert zonda.doc.guide_track_id(bus.project(), "comp-a")? == .Some("track-guide")
+
+    let _ = bus.redo()?
+    assert bus.project().audio_tracks_for("comp-a").is_empty()
+    assert !bus.project().ext.contains(zonda.doc.SOUND_EXT_NAMESPACE)
+}
+
+test "deleting a composition removes its guide record while preserving others, and undo restores both" {
+    let bus = CommandBus.new(sg_project(true)?)?
+    assert zonda.doc.guide_track_id(bus.project(), "comp-a")? == .Some("track-guide")
+    assert zonda.doc.guide_track_id(bus.project(), "comp-b")? == .Some("track-guide-b")
+
+    let tx = zonda.proto.Transaction.single("Remove comp-a", .RemoveComposition { composition_id: "comp-a" })?
+    let _ = bus.commit(tx, SG_AT)?
+    assert !bus.project().compositions.contains("comp-a")
+    assert zonda.doc.guide_track_id(bus.project(), "comp-a")? is .None
+    assert zonda.doc.guide_track_id(bus.project(), "comp-b")? == .Some("track-guide-b")
+
+    let _ = bus.undo()?
+    assert bus.project().compositions.contains("comp-a")
+    assert zonda.doc.guide_track_id(bus.project(), "comp-a")? == .Some("track-guide")
+    assert zonda.doc.guide_track_id(bus.project(), "comp-b")? == .Some("track-guide-b")
+
+    // Deleting the only composition removes `ext["zonda.sound"]` completely.
+    let single = CommandBus.new(sg_project(false)?)?
+    let _ = single.commit(zonda.proto.Transaction.single("Remove comp-a", .RemoveComposition { composition_id: "comp-a" })?, SG_AT)?
+    assert !single.project().ext.contains(zonda.doc.SOUND_EXT_NAMESPACE)
+    let _ = single.undo()?
+    assert zonda.doc.guide_track_id(single.project(), "comp-a")? == .Some("track-guide")
+}
+
+test "converting a guide track into an ordinary track makes export include it, and undo restores guide" {
+    let bus = CommandBus.new(sg_project(false)?)?
+    assert zonda.doc.eval_audio_plan(bus.project(), "comp-a", .Playback)?.spans.len() == 1
+    assert zonda.doc.eval_audio_plan(bus.project(), "comp-a", .Export)?.spans.is_empty()
+
+    let tx = zonda.proto.Transaction.single("Include in export", .SetProjectExt {
+        r#namespace: zonda.doc.SOUND_EXT_NAMESPACE.clone(),
+        value: .None,
+    })?
+    let _ = bus.commit(tx, SG_AT)?
+    assert !bus.project().ext.contains(zonda.doc.SOUND_EXT_NAMESPACE)
+    assert zonda.doc.eval_audio_plan(bus.project(), "comp-a", .Export)?.spans.len() == 1
+
+    let _ = bus.undo()?
+    assert zonda.doc.guide_track_id(bus.project(), "comp-a")? == .Some("track-guide")
+    assert zonda.doc.eval_audio_plan(bus.project(), "comp-a", .Export)?.spans.is_empty()
+}
+
+test "invalid zonda.sound payload via SetProjectExt is rejected atomically" {
+    let bus = CommandBus.new(sg_project(false)?)?
+    let bad = zonda.proto.Transaction.single("Bad sound ext", .SetProjectExt {
+        r#namespace: zonda.doc.SOUND_EXT_NAMESPACE.clone(),
+        value: .Some("{\"schema_version\":1,\"compositions\":{}}"),
+    })?
+    assert (try bus.commit(bad, SG_AT)).is_err()
+    assert bus.revision() == 0
+    assert zonda.doc.guide_track_id(bus.project(), "comp-a")? == .Some("track-guide")
+}
