@@ -1,0 +1,400 @@
+/// Post-encode audio QA inspection for exported media files (`inspect_exported_audio`,
+/// `analyze_exported_audio_pcm`), reusing `pkg/vendor/audio` (`audio.analyze_qa_loop`,
+/// `audio.MonoResampler`, `audio.SpeechFrames`) and safe `media_open`-backed decoding.
+namespace mix
+
+/// Hard upper bound on audio duration analyzed in one `inspect_export` call (120 seconds).
+pub const MAX_EXPORT_QA_AUDIO_SECONDS: u64 = 120u64
+const MAX_REPORTED_QA_CLICKS: u64 = 64u64
+const EDGE_CHOP_WINDOW_MS: u64 = 20u64
+const EDGE_CHOP_THRESHOLD_DBFS: f64 = -45.0
+const MAX_DC_OFFSET_LIMIT: f64 = 0.005
+const MIN_STEREO_CORR_LIMIT: f64 = 0.15
+
+/// Signal-level audio QA metrics for an exported container or stereo PCM buffer.
+@derive(Eq, Show)
+pub struct ExportAudioQaReport {
+    pub sample_rate: u32
+    pub frames: u64
+    pub duration_ms: u64
+    pub truncated: bool
+    pub finite: bool
+    pub integrated_lufs: Option<f64>
+    pub max_momentary_lufs: Option<f64>
+    pub true_peak_dbtp: Option<f64>
+    pub lra_lu: Option<f64>
+    pub rms_dbfs: Option<f64>
+    pub peak_dbfs: Option<f64>
+    pub crest_factor_db: Option<f64>
+    pub stereo_correlation: f64
+    pub sub_side_db: Option<f64>
+    pub dc_offset: f64
+    pub dc_offset_l: f64
+    pub dc_offset_r: f64
+    pub click_count: u64
+    pub click_times_ms: Vec<f64>
+    pub max_step: f64
+    pub clipped_samples: u64
+    pub sof_rms_dbfs: Option<f64>
+    pub sof_peak_dbfs: Option<f64>
+    pub sof_chop: bool
+    pub eof_rms_dbfs: Option<f64>
+    pub eof_peak_dbfs: Option<f64>
+    pub eof_chop: bool
+    pub speech_rms_dbfs: Option<f64>
+    pub bed_rms_dbfs: Option<f64>
+    pub dialogue_snr_db: Option<f64>
+    pub speech_active_pct: f64
+    pub dc_ok: bool
+    pub clicks_ok: bool
+    pub clipping_ok: bool
+    pub stereo_corr_ok: bool
+    pub sof_chop_ok: bool
+    pub eof_chop_ok: bool
+    pub passed: bool
+}
+
+priv fn finite_opt_f32(x: f32) -> Option<f64> {
+    if std.f32.is_finite(x) {
+        .Some(std.f64.round(x.to_f64() * 100.0) / 100.0)
+    } else {
+        .None
+    }
+}
+
+priv fn round4(x: f64) -> f64 {
+    if std.f64.is_finite(x) { std.f64.round(x * 10_000.0) / 10_000.0 } else { 0.0 }
+}
+
+priv fn round2(x: f64) -> f64 {
+    if std.f64.is_finite(x) { std.f64.round(x * 100.0) / 100.0 } else { 0.0 }
+}
+
+priv fn amp_to_dbfs(amp: f64) -> Option<f64> {
+    if amp > 1.0e-9 && std.f64.is_finite(amp) {
+        .Some(round2(20.0 * std.f64.log10(amp)))
+    } else {
+        .None
+    }
+}
+
+/// Mirrors `audio.analyze_qa_loop`'s click detector to collect up to 64 click timestamps (ms).
+priv fn collect_qa_click_times_ms(samples: [f32], frames: u64, sr: u32) -> Vec<f64> {
+    let out: Vec<f64> = []
+    if frames < 2u64 || sr == 0u32 { return out }
+    let sr_f = sr.to_f64()
+    let slope_sq: f64 = 0.0025
+    for fi in 1u64..frames {
+        let sl = std.f64.abs(samples[fi * 2u64].to_f64() - samples[(fi - 1u64) * 2u64].to_f64())
+        let sr_d = std.f64.abs(samples[fi * 2u64 + 1u64].to_f64() - samples[(fi - 1u64) * 2u64 + 1u64].to_f64())
+        let step = std.f64.max(sl, sr_d)
+        let is_click = step > 0.42 && step * step > 196.0 * slope_sq
+        slope_sq = slope_sq * 0.985 + step * step * 0.015
+        if is_click {
+            out.push(round2((fi.to_f64() * 1000.0) / sr_f))
+            if out.len() >= MAX_REPORTED_QA_CLICKS { break }
+        }
+    }
+    out
+}
+
+priv fn measure_edge_dbfs(samples: [f32], start_f: u64, end_f: u64) -> (Option<f64>, Option<f64>) {
+    let total = samples.len() / 2u64
+    let lo = std.num.min(start_f, total)
+    let hi = std.num.min(end_f, total)
+    if hi <= lo { return (.None, .None) }
+    let sum_sq: f64 = 0.0
+    let peak: f64 = 0.0
+    for fi in lo..hi {
+        let l = samples[fi * 2u64].to_f64()
+        let r = samples[fi * 2u64 + 1u64].to_f64()
+        sum_sq += 0.5 * (l * l + r * r)
+        peak = std.f64.max(peak, std.f64.max(std.f64.abs(l), std.f64.abs(r)))
+    }
+    let rms = std.f64.sqrt(sum_sq / (hi - lo).to_f64())
+    (amp_to_dbfs(rms), amp_to_dbfs(peak))
+}
+
+/// Estimates dialogue-over-bed RMS & SNR by framing 16 kHz mono through `audio.SpeechFrames`.
+priv fn measure_dialogue_over_bed(samples: [f32], sr: u32) -> (Option<f64>, Option<f64>, Option<f64>, f64) {
+    let frames = samples.len() / 2u64
+    if frames == 0u64 || sr < MIN_AUDIO_SAMPLE_RATE {
+        return (.None, .None, .None, 0.0)
+    }
+    let resampler = audio.MonoResampler.new(sr, PAUSE_ANALYSIS_SR)
+    let mono_buf = Vec.filled(4_800u64, 0.0f32)
+    let out_16k = Vec.filled(4_800u64, 0.0f32)
+    let frame_buf = Vec.filled(audio.PAUSE_FRAME_SAMPLES, 0.0f32)
+    let frame_len: u64 = 0u64
+    let floor = audio.SpeechFrames.new()
+    let levels: Vec<(f64, f64)> = []
+
+    let pos: u64 = 0u64
+    while pos < frames {
+        let take = std.num.min(mono_buf.len(), frames - pos)
+        for i in 0..take {
+            let l = samples[2u64 * (pos + i)]
+            let r = samples[2u64 * (pos + i) + 1u64]
+            let fl = if std.f32.is_finite(l) { l } else { 0.0f32 }
+            let fr = if std.f32.is_finite(r) { r } else { 0.0f32 }
+            mono_buf[i] = 0.5f32 * (fl + fr)
+        }
+        let in_off: u64 = 0u64
+        while in_off < take {
+            let counts = resampler.process(
+                mono_buf.view_of()[in_off..take],
+                mut out_16k.items.slice_mut(0, out_16k.len()),
+            )
+            if counts.written > 0u64 {
+                collect_speech_levels_16k(out_16k.view_of()[0..counts.written], mut frame_buf, mut frame_len, mut floor, mut levels)
+            }
+            if counts.consumed == 0u64 && counts.written == 0u64 { break }
+            in_off += counts.consumed
+        }
+        pos += take
+    }
+    loop {
+        let n = resampler.flush(mut out_16k.items.slice_mut(0, out_16k.len()))
+        if n == 0u64 { break }
+        collect_speech_levels_16k(out_16k.view_of()[0..n], mut frame_buf, mut frame_len, mut floor, mut levels)
+    }
+
+    if levels.is_empty() { return (.None, .None, .None, 0.0) }
+    let active: Vec<f64> = []
+    for (lvl_db, _) in levels {
+        if lvl_db > -65.0 { active.push(lvl_db) }
+    }
+    if active.is_empty() { return (.None, .None, .None, 0.0) }
+
+    // Sort active frame levels ascending to estimate bed vs. dialogue clusters independently of
+    // quiet fade-in heads (which previously seeded SpeechFrames.floor_db at -90 dB).
+    let sorted = active.clone()
+    let si: u64 = 1u64
+    while si < sorted.len() {
+        let key = sorted[si]
+        let j = si
+        while j > 0u64 && sorted[j - 1u64] > key {
+            sorted[j] = sorted[j - 1u64]
+            j -= 1u64
+        }
+        sorted[j] = key
+        si += 1u64
+    }
+    let last = sorted.len() - 1u64
+    let p15 = sorted[(last * 15u64) / 100u64]
+    let p85 = sorted[(last * 85u64) / 100u64]
+
+    let speech_energy: f64 = 0.0
+    let speech_cnt: u64 = 0u64
+    let bed_energy: f64 = 0.0
+    let bed_cnt: u64 = 0u64
+    if p85 - p15 >= 6.0 {
+        // Two-cluster 1D k-means (2 iterations) seeded at (p15, p85) cleanly separates a quiet bed
+        // from foreground speech even on short faded clips.
+        let c_bed = p15
+        let c_dlg = p85
+        for _iter in 0..2u64 {
+            let sum_b: f64 = 0.0
+            let cnt_b: u64 = 0u64
+            let sum_d: f64 = 0.0
+            let cnt_d: u64 = 0u64
+            for v in active {
+                if std.f64.abs(v - c_dlg) < std.f64.abs(v - c_bed) {
+                    sum_d += v; cnt_d += 1u64
+                } else {
+                    sum_b += v; cnt_b += 1u64
+                }
+            }
+            if cnt_b > 0u64 { c_bed = sum_b / cnt_b.to_f64() }
+            if cnt_d > 0u64 { c_dlg = sum_d / cnt_d.to_f64() }
+        }
+        let split_db = 0.5 * (c_bed + c_dlg)
+        for v in active {
+            let lin_sq = std.f64.pow(10.0, v / 10.0)
+            if v >= split_db {
+                speech_energy += lin_sq
+                speech_cnt += 1u64
+            } else {
+                bed_energy += lin_sq
+                bed_cnt += 1u64
+            }
+        }
+    } else {
+        // Uniform single-level audio (no distinct bed vs. speech separation): do not classify fade
+        // tails into `bed_energy`, so `dialogue_snr_db` stays `.None` on bed-only or single-stem clips.
+        for v in active {
+            if v >= -45.0 {
+                speech_energy += std.f64.pow(10.0, v / 10.0)
+                speech_cnt += 1u64
+            }
+        }
+    }
+    let active_pct = round2((speech_cnt.to_f64() * 100.0) / levels.len().to_f64())
+    let speech_db: Option<f64> = if speech_cnt > 0u64 {
+        .Some(round2(10.0 * std.f64.log10(speech_energy / speech_cnt.to_f64())))
+    } else {
+        .None
+    }
+    let bed_db: Option<f64> = if bed_cnt > 0u64 {
+        .Some(round2(10.0 * std.f64.log10(bed_energy / bed_cnt.to_f64())))
+    } else {
+        .None
+    }
+    let snr_db: Option<f64> = match (speech_db, bed_db) {
+        (.Some(s), .Some(b)) => .Some(round2(s - b)),
+        _ => .None,
+    }
+    (speech_db, bed_db, snr_db, active_pct)
+}
+
+priv fn collect_speech_levels_16k(
+    samples_16k: [f32],
+    mut frame_buf: Vec<f32>,
+    mut frame_len: u64,
+    mut floor: audio.SpeechFrames,
+    mut levels: Vec<(f64, f64)>,
+) {
+    let off: u64 = 0u64
+    let n = samples_16k.len()
+    while off < n {
+        let need = audio.PAUSE_FRAME_SAMPLES - frame_len
+        let take = std.num.min(n - off, need)
+        for i in 0..take { frame_buf[frame_len + i] = samples_16k[off + i] }
+        frame_len += take
+        off += take
+        if frame_len == audio.PAUSE_FRAME_SAMPLES {
+            let (lvl, fl) = floor.measure(frame_buf.view_of())
+            if std.f32.is_finite(lvl) && std.f32.is_finite(fl) {
+                levels.push((lvl.to_f64(), fl.to_f64()))
+            }
+            frame_len = 0u64
+        }
+    }
+}
+
+/// Runs signal-level export audio QA on an in-memory 48 kHz stereo PCM buffer.
+pub fn analyze_exported_audio_pcm(buf: StereoPcmBuffer, truncated: bool = false) -> ExportAudioQaReport {
+    let sr = if buf.sample_rate == 0u32 { TARGET_AUDIO_SAMPLE_RATE } else { buf.sample_rate }
+    let frames = buf.frame_count()
+    let abuf = audio.Buffer { sample_rate: sr, samples: buf.samples.clone() }
+    let qa = audio.analyze_qa_loop(abuf, -14.0f32, 12.0f32, -1.0f32, .None)
+
+    if frames == 0u64 || !std.f32.is_finite(qa.rms_dbfs) || !std.f32.is_finite(qa.dc_offset) {
+        return ExportAudioQaReport {
+            sample_rate: sr, frames, duration_ms: (frames * 1000u64) / sr.to_u64(), truncated,
+            finite: frames == 0u64,
+            integrated_lufs: .None, max_momentary_lufs: .None, true_peak_dbtp: .None,
+            lra_lu: .None, rms_dbfs: .None, peak_dbfs: .None, crest_factor_db: .None,
+            stereo_correlation: 0.0, sub_side_db: .None,
+            dc_offset: 0.0, dc_offset_l: 0.0, dc_offset_r: 0.0,
+            click_count: 0u64, click_times_ms: [], max_step: 0.0, clipped_samples: 0u64,
+            sof_rms_dbfs: .None, sof_peak_dbfs: .None, sof_chop: false,
+            eof_rms_dbfs: .None, eof_peak_dbfs: .None, eof_chop: false,
+            speech_rms_dbfs: .None, bed_rms_dbfs: .None, dialogue_snr_db: .None, speech_active_pct: 0.0,
+            dc_ok: frames == 0u64, clicks_ok: frames == 0u64, clipping_ok: frames == 0u64,
+            stereo_corr_ok: frames == 0u64, sof_chop_ok: frames == 0u64, eof_chop_ok: frames == 0u64,
+            passed: false,
+        }
+    }
+
+    let samples = buf.samples.view_of()
+    let sum_l: f64 = 0.0
+    let sum_r: f64 = 0.0
+    for fi in 0..frames {
+        sum_l += samples[fi * 2u64].to_f64()
+        sum_r += samples[fi * 2u64 + 1u64].to_f64()
+    }
+    let inv_n = 1.0 / frames.to_f64()
+    let dc_l = round4(sum_l * inv_n)
+    let dc_r = round4(sum_r * inv_n)
+    let dc_abs = round4(std.f64.max(std.f64.abs(dc_l), std.f64.abs(dc_r)))
+
+    let edge_f = std.num.clamp((sr.to_u64() * EDGE_CHOP_WINDOW_MS) / 1000u64, 1u64, frames)
+    let (sof_rms, sof_peak) = measure_edge_dbfs(samples, 0u64, edge_f)
+    let (eof_rms, eof_peak) = measure_edge_dbfs(samples, frames - edge_f, frames)
+    let sof_chop = (sof_rms ?? -120.0) > EDGE_CHOP_THRESHOLD_DBFS || (sof_peak ?? -120.0) > EDGE_CHOP_THRESHOLD_DBFS
+    let eof_chop = (eof_rms ?? -120.0) > EDGE_CHOP_THRESHOLD_DBFS || (eof_peak ?? -120.0) > EDGE_CHOP_THRESHOLD_DBFS
+
+    let click_times = if qa.click_count > 0u64 {
+        collect_qa_click_times_ms(samples, frames, sr)
+    } else {
+        []
+    }
+    let (speech_db, bed_db, snr_db, speech_pct) = measure_dialogue_over_bed(samples, sr)
+
+    let dc_ok = dc_abs <= MAX_DC_OFFSET_LIMIT
+    let clicks_ok = qa.click_count == 0u64
+    let clipping_ok = qa.clipped_samples == 0u64
+    let is_silent = qa.rms_dbfs <= -90.0f32
+    let stereo_corr = round4(qa.stereo_correlation.to_f64())
+    let stereo_corr_ok = is_silent || stereo_corr >= MIN_STEREO_CORR_LIMIT
+    let sof_chop_ok = !sof_chop
+    let eof_chop_ok = !eof_chop
+    let passed = dc_ok && clicks_ok && clipping_ok && stereo_corr_ok && sof_chop_ok && eof_chop_ok
+
+    ExportAudioQaReport {
+        sample_rate: sr,
+        frames,
+        duration_ms: qa.duration_ms,
+        truncated,
+        finite: true,
+        integrated_lufs: finite_opt_f32(qa.integrated_lufs),
+        max_momentary_lufs: finite_opt_f32(qa.max_momentary_lufs),
+        true_peak_dbtp: finite_opt_f32(qa.true_peak_dbtp),
+        lra_lu: finite_opt_f32(qa.lra_lu),
+        rms_dbfs: finite_opt_f32(qa.rms_dbfs),
+        peak_dbfs: finite_opt_f32(qa.peak_dbfs),
+        crest_factor_db: finite_opt_f32(qa.crest_factor_db),
+        stereo_correlation: stereo_corr,
+        sub_side_db: finite_opt_f32(qa.sub_side_db),
+        dc_offset: dc_abs,
+        dc_offset_l: dc_l,
+        dc_offset_r: dc_r,
+        click_count: qa.click_count,
+        click_times_ms: move click_times,
+        max_step: round4(qa.max_step.to_f64()),
+        clipped_samples: qa.clipped_samples,
+        sof_rms_dbfs: sof_rms,
+        sof_peak_dbfs: sof_peak,
+        sof_chop,
+        eof_rms_dbfs: eof_rms,
+        eof_peak_dbfs: eof_peak,
+        eof_chop,
+        speech_rms_dbfs: speech_db,
+        bed_rms_dbfs: bed_db,
+        dialogue_snr_db: snr_db,
+        speech_active_pct: speech_pct,
+        dc_ok,
+        clicks_ok,
+        clipping_ok,
+        stereo_corr_ok,
+        sof_chop_ok,
+        eof_chop_ok,
+        passed,
+    }
+}
+
+/// Safely decodes up to `max_seconds` (bounded `1..=120`) from `path`'s audio stream via `media_open`
+/// and runs full signal-level export audio QA. Returns `.None` if `path` has no audio stream.
+pub fn inspect_exported_audio(
+    path: str,
+    max_seconds: u64,
+) -> Option<ExportAudioQaReport> needs { MixFfi } fails { MixError } {
+    validate_path(path)?
+    let probed = try probe_audio(path)
+    let probe = match move probed {
+        .Ok(p) => p,
+        .Err(.NoAudioStream { .. }) => return .None,
+        .Err(e) => fail e,
+    }
+    let cap_secs = std.num.clamp(max_seconds, 1u64, MAX_EXPORT_QA_AUDIO_SECONDS)
+    let max_frames = cap_secs * TARGET_AUDIO_SAMPLE_RATE.to_u64()
+    let total_est_frames = if probe.duration.as_i64() > 0i64 {
+        ticks_to_sample_ceil(probe.duration, TARGET_AUDIO_SAMPLE_RATE)?
+    } else {
+        0u64
+    }
+    let truncated = total_est_frames > max_frames
+    let pcm = decode_audio_window_48k_stereo(path, 0u64, .Some(max_frames))?
+    .Some(analyze_exported_audio_pcm(pcm, truncated))
+}

@@ -1,0 +1,603 @@
+/// Pure-Blood frame QA metrics and ROI pixel ops: bounded crop/zoom, luminance percentiles,
+/// dominant hue/color summary, WCAG 2.1 contrast ratio, SSIM + CIE76 ΔE frame diff, and
+/// `Before | After | 4x Diff` side-by-side visual diff composites.
+namespace zonda.picture
+
+/// Maximum integer nearest-neighbor zoom factor for ROI inspection (`1..=8`).
+pub const MAX_ROI_ZOOM: u32 = 8u32
+
+/// Maximum output pixel count for ROI zoom or diff composites (16 MP = 64 MiB RGBA8).
+pub const MAX_ROI_PIXELS: u64 = 16_777_216u64
+
+/// Maximum total width of a 3-panel diff composite before proportional downscaling.
+const MAX_COMPOSITE_WIDTH: u32 = 4_096u32
+const COMPOSITE_GAP_PX: u32 = 4u32
+const LUMA_BINS: u64 = 1_024u64
+const HUE_BINS: u64 = 36u64
+
+/// Pixel-space axis-aligned crop rectangle `(x, y, w, h)` in top-left origin coordinates.
+@derive(Copy, Eq, Show)
+pub struct CropRect {
+    pub x: u32
+    pub y: u32
+    pub w: u32
+    pub h: u32
+}
+
+/// Validates that `rect` has positive dimensions and lies completely inside `width x height`.
+pub fn CropRect.validate_against(rect: CropRect, width: u32, height: u32) fails { PictureError } {
+    if rect.w == 0u32 || rect.h == 0u32 {
+        fail .InvalidDimensions { width: rect.w, height: rect.h }
+    }
+    let x1 = rect.x.to_u64() + rect.w.to_u64()
+    let y1 = rect.y.to_u64() + rect.h.to_u64()
+    if x1 > width.to_u64() || y1 > height.to_u64() {
+        fail .InvalidDimensions { width: rect.w, height: rect.h }
+    }
+}
+
+/// Crops `rect` out of `img`, validating strict bounds before allocating.
+pub fn crop_rgba(img: view RgbaImageBuffer, rect: CropRect) -> RgbaImageBuffer fails { PictureError } {
+    validate_rgba_buffer(img)?
+    rect.validate_against(img.width, img.height)?
+    let out_pixels_count = rect.w.to_u64() * rect.h.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(out_pixels_count * 4u64)
+    let src_stride = img.width.to_u64() * 4u64
+    let row_bytes = rect.w.to_u64() * 4u64
+    let x_off = rect.x.to_u64() * 4u64
+    let src = img.pixels.view_of()
+    for dy in 0..rect.h.to_u64() {
+        let row_start = (rect.y.to_u64() + dy) * src_stride + x_off
+        out.push_bytes(src[row_start..row_start + row_bytes])
+    }
+    RgbaImageBuffer.new(rect.w, rect.h, move out)?
+}
+
+/// Magnifies `img` by integer factor `zoom` (`1..=8`) via nearest-neighbor replication,
+/// refusing outputs that exceed `MAX_ROI_PIXELS` or `MAX_CANVAS_DIMENSION`.
+pub fn zoom_rgba_nearest(img: view RgbaImageBuffer, zoom: u32) -> RgbaImageBuffer fails { PictureError } {
+    validate_rgba_buffer(img)?
+    if zoom == 0u32 || zoom > MAX_ROI_ZOOM {
+        fail .InvalidDimensions { width: zoom, height: zoom }
+    }
+    if zoom == 1u32 {
+        return RgbaImageBuffer.new(img.width, img.height, img.pixels.clone())?
+    }
+    let out_w_u64 = img.width.to_u64() * zoom.to_u64()
+    let out_h_u64 = img.height.to_u64() * zoom.to_u64()
+    if out_w_u64 > MAX_CANVAS_DIMENSION.to_u64()
+        || out_h_u64 > MAX_CANVAS_DIMENSION.to_u64()
+        || out_w_u64 * out_h_u64 > MAX_ROI_PIXELS
+    {
+        fail .InvalidDimensions {
+            width: std.num.min<u64>(out_w_u64, 4_294_967_295u64).to_u32(),
+            height: std.num.min<u64>(out_h_u64, 4_294_967_295u64).to_u32(),
+        }
+    }
+    let out_w = out_w_u64.to_u32()
+    let out_h = out_h_u64.to_u32()
+    let out: Vec<u8> = Vec.with_capacity(out_w_u64 * out_h_u64 * 4u64)
+    let src = img.pixels.view_of()
+    let z = zoom.to_u64()
+    let sw = img.width.to_u64()
+    let sh = img.height.to_u64()
+    for y in 0..sh {
+        let row_start = y * sw * 4u64
+        for _zy in 0..z {
+            for x in 0..sw {
+                let p = row_start + x * 4u64
+                let r = src[p]
+                let g = src[p + 1u64]
+                let b = src[p + 2u64]
+                let a = src[p + 3u64]
+                for _zx in 0..z {
+                    out.push(r)
+                    out.push(g)
+                    out.push(b)
+                    out.push(a)
+                }
+            }
+        }
+    }
+    RgbaImageBuffer.new(out_w, out_h, move out)?
+}
+
+/// Summary pixel statistics for an RGBA8 frame or ROI.
+@derive(Eq)
+pub struct PixelStats {
+    pub width: u32
+    pub height: u32
+    pub luma_p10: f64
+    pub luma_p50: f64
+    pub luma_p90: f64
+    pub luma_p99: f64
+    pub mean_luma: f64
+    pub min_luma: f64
+    pub max_luma: f64
+    pub dominant_hue_deg: Option<f64>
+    pub dominant_rgb: [u8; 3]
+    pub dominant_hex: str
+    pub mean_saturation: f64
+    pub wcag_contrast_ratio: f64
+    pub wcag_peak_contrast_ratio: f64
+}
+
+/// Exact WCAG 2.1 sRGB byte -> linear luminance lookup table.
+priv fn srgb_byte_to_linear_lut() -> [f64; 256] {
+    let lut: [f64; 256] = [0.0; 256]
+    for i in 0..256u64 {
+        let cs = i.to_f64() / 255.0
+        lut[i] = if cs <= 0.04045 { cs / 12.92 } else { std.f64.pow((cs + 0.055) / 1.055, 2.4) }
+    }
+    lut
+}
+
+priv fn percentile_from_luma_hist(hist: [u64], total: u64, pct_num: u64, pct_den: u64) -> f64 {
+    if total == 0u64 { return 0.0 }
+    let rank = (total * pct_num + pct_den - 1u64) / pct_den
+    let target = if rank == 0u64 { 1u64 } else { rank }
+    let acc: u64 = 0u64
+    for i in 0..hist.len() {
+        acc += hist[i]
+        if acc >= target {
+            return i.to_f64() / (LUMA_BINS - 1u64).to_f64()
+        }
+    }
+    1.0
+}
+
+priv fn rgb_to_hue_sat_val(r_u8: u8, g_u8: u8, b_u8: u8) -> (f64, f64, f64) {
+    let r = r_u8.to_f64() / 255.0
+    let g = g_u8.to_f64() / 255.0
+    let b = b_u8.to_f64() / 255.0
+    let mx = std.f64.max(r, std.f64.max(g, b))
+    let mn = std.f64.min(r, std.f64.min(g, b))
+    let d = mx - mn
+    let sat = if mx > 1.0e-9 { d / mx } else { 0.0 }
+    if d <= 1.0e-9 { return (0.0, 0.0, mx) }
+    let raw_h = if mx == r {
+        60.0 * (((g - b) / d) % 6.0)
+    } else if mx == g {
+        60.0 * (((b - r) / d) + 2.0)
+    } else {
+        60.0 * (((r - g) / d) + 4.0)
+    }
+    let hue = if raw_h < 0.0 { raw_h + 360.0 } else if raw_h >= 360.0 { raw_h - 360.0 } else { raw_h }
+    (hue, sat, mx)
+}
+
+priv fn hex_byte(v: u8) -> str {
+    let digits: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+    let hi = digits[(v >> 4u8).to_u64()]
+    let lo = digits[(v & 0x0Fu8).to_u64()]
+    let out = std.bytes.Bytes.with_capacity(2u64)
+    out.push_byte(hi)
+    out.push_byte(lo)
+    out.to_str() ?? "00"
+}
+
+priv fn rgb_hex(r: u8, g: u8, b: u8) -> str {
+    "#${hex_byte(r)}${hex_byte(g)}${hex_byte(b)}"
+}
+
+/// Computes luminance percentiles (`p10`/`p50`/`p90`/`p99`), chroma-weighted circular dominant hue
+/// & RGB summary, and WCAG 2.1 contrast ratios for `img`.
+pub fn compute_pixel_stats(img: view RgbaImageBuffer) -> PixelStats fails { PictureError } {
+    validate_rgba_buffer(img)?
+    let lut = srgb_byte_to_linear_lut()
+    let total = img.width.to_u64() * img.height.to_u64()
+    let luma_hist: Vec<u64> = Vec.filled(LUMA_BINS, 0u64)
+    let hue_w: [f64; 36] = [0.0; 36]
+    let hue_r: [f64; 36] = [0.0; 36]
+    let hue_g: [f64; 36] = [0.0; 36]
+    let hue_b: [f64; 36] = [0.0; 36]
+
+    let luma_sum: f64 = 0.0
+    let min_luma: f64 = 1.0
+    let max_luma: f64 = 0.0
+    let sat_sum: f64 = 0.0
+    let total_chroma_w: f64 = 0.0
+    let mean_r: f64 = 0.0
+    let mean_g: f64 = 0.0
+    let mean_b: f64 = 0.0
+
+    let src = img.pixels.view_of()
+    for i in 0..total {
+        let o = i * 4u64
+        let r = src[o]
+        let g = src[o + 1u64]
+        let b = src[o + 2u64]
+        mean_r += r.to_f64()
+        mean_g += g.to_f64()
+        mean_b += b.to_f64()
+
+        let lum = 0.2126 * lut[r.to_u64()] + 0.7152 * lut[g.to_u64()] + 0.0722 * lut[b.to_u64()]
+        luma_sum += lum
+        if lum < min_luma { min_luma = lum }
+        if lum > max_luma { max_luma = lum }
+        let bin = std.num.min<u64>(
+            std.f64.floor(std.f64.clamp(lum, 0.0, 1.0) * (LUMA_BINS - 1u64).to_f64() + 0.5).to_u64(),
+            LUMA_BINS - 1u64,
+        )
+        luma_hist[bin] = luma_hist[bin] + 1u64
+
+        let (hue, sat, val) = rgb_to_hue_sat_val(r, g, b)
+        sat_sum += sat
+        let chroma = sat * val
+        if chroma > 0.05 {
+            let hbin = std.num.min<u64>(std.f64.floor(hue / 10.0).to_u64(), HUE_BINS - 1u64)
+            hue_w[hbin] = hue_w[hbin] + chroma
+            hue_r[hbin] = hue_r[hbin] + r.to_f64() * chroma
+            hue_g[hbin] = hue_g[hbin] + g.to_f64() * chroma
+            hue_b[hbin] = hue_b[hbin] + b.to_f64() * chroma
+            total_chroma_w += chroma
+        }
+    }
+
+    let tf = total.to_f64()
+    let p10 = percentile_from_luma_hist(luma_hist.view_of(), total, 10u64, 100u64)
+    let p50 = percentile_from_luma_hist(luma_hist.view_of(), total, 50u64, 100u64)
+    let p90 = percentile_from_luma_hist(luma_hist.view_of(), total, 90u64, 100u64)
+    let p99 = percentile_from_luma_hist(luma_hist.view_of(), total, 99u64, 100u64)
+
+    let dominant_hue: Option<f64> = .None
+    let dom_r = std.f64.round(mean_r / tf).to_u8()
+    let dom_g = std.f64.round(mean_g / tf).to_u8()
+    let dom_b = std.f64.round(mean_b / tf).to_u8()
+
+    if total_chroma_w > 0.01 * tf {
+        // Smooth circular 36-bin histogram with [1, 2, 1] kernel and pick modal peak.
+        let best_bin: u64 = 0u64
+        let best_score: f64 = -1.0
+        for b in 0..HUE_BINS {
+            let prev = (b + HUE_BINS - 1u64) % HUE_BINS
+            let next = (b + 1u64) % HUE_BINS
+            let score = hue_w[prev] + 2.0 * hue_w[b] + hue_w[next]
+            if score > best_score {
+                best_score = score
+                best_bin = b
+            }
+        }
+        // Circular mean within ±20° (±2 bins) of modal peak.
+        let sum_cos: f64 = 0.0
+        let sum_sin: f64 = 0.0
+        let w_acc: f64 = 0.0
+        let r_acc: f64 = 0.0
+        let g_acc: f64 = 0.0
+        let b_acc: f64 = 0.0
+        for off in 0..5u64 {
+            let idx = (best_bin + HUE_BINS + off - 2u64) % HUE_BINS
+            let w = hue_w[idx]
+            if w <= 0.0 { continue }
+            let deg = (idx.to_f64() + 0.5) * 10.0
+            let rad = deg * std.f64.PI / 180.0
+            let (s, c) = std.f64.sin_cos(rad)
+            sum_sin += s * w
+            sum_cos += c * w
+            w_acc += w
+            r_acc += hue_r[idx]
+            g_acc += hue_g[idx]
+            b_acc += hue_b[idx]
+        }
+        if w_acc > 0.0 {
+            let ang = std.f64.atan2(sum_sin, sum_cos) * 180.0 / std.f64.PI
+            let norm_deg = if ang < 0.0 { ang + 360.0 } else { ang }
+            dominant_hue = .Some(std.f64.round(norm_deg * 100.0) / 100.0)
+            dom_r = std.f64.clamp(std.f64.round(r_acc / w_acc), 0.0, 255.0).to_u8()
+            dom_g = std.f64.clamp(std.f64.round(g_acc / w_acc), 0.0, 255.0).to_u8()
+            dom_b = std.f64.clamp(std.f64.round(b_acc / w_acc), 0.0, 255.0).to_u8()
+        }
+    }
+
+    let wcag_contrast = (p90 + 0.05) / (p10 + 0.05)
+    let wcag_peak = (max_luma + 0.05) / (min_luma + 0.05)
+
+    PixelStats {
+        width: img.width,
+        height: img.height,
+        luma_p10: p10,
+        luma_p50: p50,
+        luma_p90: p90,
+        luma_p99: p99,
+        mean_luma: luma_sum / tf,
+        min_luma,
+        max_luma,
+        dominant_hue_deg: dominant_hue,
+        dominant_rgb: [dom_r, dom_g, dom_b],
+        dominant_hex: rgb_hex(dom_r, dom_g, dom_b),
+        mean_saturation: sat_sum / tf,
+        wcag_contrast_ratio: wcag_contrast,
+        wcag_peak_contrast_ratio: wcag_peak,
+    }
+}
+
+/// Quantitative comparison metrics between two identically sized RGBA8 frames.
+@derive(Eq)
+pub struct FrameDiffMetrics {
+    pub width: u32
+    pub height: u32
+    pub ssim: f64
+    pub mean_delta_e: f64
+    pub max_delta_e: f64
+    pub mean_rgb_delta: f64
+    pub max_rgb_delta: u8
+    pub psnr_db: Option<f64>
+    pub changed_pixels: u64
+    pub total_pixels: u64
+    pub changed_pct: f64
+    pub changed_bbox: Option<[u32; 4]>
+    pub identical: bool
+    pub threshold: u8
+}
+
+priv fn lab_f(t: f64) -> f64 {
+    if t > 0.008856451679035631 {
+        std.f64.pow(t, 1.0 / 3.0)
+    } else {
+        7.787037037037037 * t + 16.0 / 116.0
+    }
+}
+
+priv fn linear_rgb_to_lab(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    // sRGB D65 -> CIE XYZ normalized to D65 white point (Xn=0.95047, Yn=1.0, Zn=1.08883).
+    let x = (0.4124564 * r + 0.3575761 * g + 0.1804375 * b) / 0.95047
+    let y = 0.2126729 * r + 0.7151522 * g + 0.0721750 * b
+    let z = (0.0193339 * r + 0.1191920 * g + 0.9503041 * b) / 1.08883
+    let fx = lab_f(x)
+    let fy = lab_f(y)
+    let fz = lab_f(z)
+    (116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz))
+}
+
+priv fn abs_diff_u8(a: u8, b: u8) -> u8 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn compute_block_ssim(
+    luma_a: [f64],
+    luma_b: [f64],
+    w: u64,
+    h: u64,
+) -> f64 {
+    let c1 = 6.5025 // (0.01 * 255)^2
+    let c2 = 58.5225 // (0.03 * 255)^2
+    let bw = if w >= 8u64 { 8u64 } else { w }
+    let bh = if h >= 8u64 { 8u64 } else { h }
+    let ssim_sum: f64 = 0.0
+    let blocks: u64 = 0u64
+    let y0: u64 = 0u64
+    while y0 < h {
+        let y1 = std.num.min(y0 + bh, h)
+        let x0: u64 = 0u64
+        while x0 < w {
+            let x1 = std.num.min(x0 + bw, w)
+            let cnt = (x1 - x0) * (y1 - y0)
+            let cf = cnt.to_f64()
+            let sa: f64 = 0.0
+            let sb: f64 = 0.0
+            for y in y0..y1 {
+                let row = y * w
+                for x in x0..x1 {
+                    sa += luma_a[row + x]
+                    sb += luma_b[row + x]
+                }
+            }
+            let ma = sa / cf
+            let mb = sb / cf
+            let va: f64 = 0.0
+            let vb: f64 = 0.0
+            let cov: f64 = 0.0
+            for y in y0..y1 {
+                let row = y * w
+                for x in x0..x1 {
+                    let da = luma_a[row + x] - ma
+                    let db = luma_b[row + x] - mb
+                    va += da * da
+                    vb += db * db
+                    cov += da * db
+                }
+            }
+            va = va / cf
+            vb = vb / cf
+            cov = cov / cf
+            let num = (2.0 * ma * mb + c1) * (2.0 * cov + c2)
+            let den = (ma * ma + mb * mb + c1) * (va + vb + c2)
+            ssim_sum += if den > 1.0e-12 { num / den } else { 1.0 }
+            blocks += 1u64
+            x0 += bw
+        }
+        y0 += bh
+    }
+    if blocks == 0u64 { 1.0 } else { std.f64.clamp(ssim_sum / blocks.to_f64(), -1.0, 1.0) }
+}
+
+/// Computes SSIM, CIE76 ΔE (mean & max), RGB MAE/max delta, PSNR, changed pixel percentage,
+/// and changed bounding box `[x, y, w, h]` between `before` and `after`.
+pub fn compute_frame_diff(
+    before: view RgbaImageBuffer,
+    after: view RgbaImageBuffer,
+    threshold: u8,
+) -> FrameDiffMetrics fails { PictureError } {
+    validate_rgba_buffer(before)?
+    validate_rgba_buffer(after)?
+    if before.width != after.width || before.height != after.height {
+        fail .ImageDimensionMismatch {
+            left: (before.width, before.height),
+            right: (after.width, after.height),
+        }
+    }
+    let lut = srgb_byte_to_linear_lut()
+    let w = before.width.to_u64()
+    let h = before.height.to_u64()
+    let total = w * h
+    let luma_a: Vec<f64> = Vec.with_capacity(total)
+    let luma_b: Vec<f64> = Vec.with_capacity(total)
+
+    let sum_de: f64 = 0.0
+    let max_de: f64 = 0.0
+    let sum_rgb_abs: u64 = 0u64
+    let sum_rgb_sq: f64 = 0.0
+    let max_rgb: u8 = 0u8
+    let changed: u64 = 0u64
+    let any_diff = false
+    let min_x = before.width
+    let min_y = before.height
+    let max_x: u32 = 0u32
+    let max_y: u32 = 0u32
+
+    let pa = before.pixels.view_of()
+    let pb = after.pixels.view_of()
+    for y in 0..h {
+        let yu = y.to_u32()
+        let row = y * w
+        for x in 0..w {
+            let xu = x.to_u32()
+            let o = (row + x) * 4u64
+            let r0 = pa[o]; let g0 = pa[o + 1u64]; let b0 = pa[o + 2u64]; let a0 = pa[o + 3u64]
+            let r1 = pb[o]; let g1 = pb[o + 1u64]; let b1 = pb[o + 2u64]; let a1 = pb[o + 3u64]
+
+            luma_a.push(0.2126 * r0.to_f64() + 0.7152 * g0.to_f64() + 0.0722 * b0.to_f64())
+            luma_b.push(0.2126 * r1.to_f64() + 0.7152 * g1.to_f64() + 0.0722 * b1.to_f64())
+
+            let dr = abs_diff_u8(r0, r1)
+            let dg = abs_diff_u8(g0, g1)
+            let db = abs_diff_u8(b0, b1)
+            let da = abs_diff_u8(a0, a1)
+            let peak_rgb = std.num.max(dr, std.num.max(dg, db))
+            let peak_all = std.num.max(peak_rgb, da)
+            if peak_rgb > max_rgb { max_rgb = peak_rgb }
+            if peak_all > 0u8 { any_diff = true }
+
+            sum_rgb_abs += dr.to_u64() + dg.to_u64() + db.to_u64()
+            let fr = dr.to_f64(); let fg = dg.to_f64(); let fb = db.to_f64()
+            sum_rgb_sq += fr * fr + fg * fg + fb * fb
+
+            if peak_rgb > 0u8 {
+                let (l0, a0_lab, b0_lab) = linear_rgb_to_lab(lut[r0.to_u64()], lut[g0.to_u64()], lut[b0.to_u64()])
+                let (l1, a1_lab, b1_lab) = linear_rgb_to_lab(lut[r1.to_u64()], lut[g1.to_u64()], lut[b1.to_u64()])
+                let dl = l1 - l0
+                let d_a = a1_lab - a0_lab
+                let d_b = b1_lab - b0_lab
+                let de = std.f64.sqrt(dl * dl + d_a * d_a + d_b * d_b)
+                sum_de += de
+                if de > max_de { max_de = de }
+            }
+
+            if peak_all > threshold {
+                changed += 1u64
+                if xu < min_x { min_x = xu }
+                if yu < min_y { min_y = yu }
+                if xu + 1u32 > max_x { max_x = xu + 1u32 }
+                if yu + 1u32 > max_y { max_y = yu + 1u32 }
+            }
+        }
+    }
+
+    let ssim = if !any_diff {
+        1.0
+    } else {
+        compute_block_ssim(luma_a.view_of(), luma_b.view_of(), w, h)
+    }
+    let psnr: Option<f64> = if sum_rgb_sq == 0.0 {
+        .None
+    } else {
+        let mse = sum_rgb_sq / (total.to_f64() * 3.0)
+        .Some(10.0 * std.f64.log10((255.0 * 255.0) / mse))
+    }
+    let bbox: Option<[u32; 4]> = if changed > 0u64 {
+        .Some([min_x, min_y, max_x - min_x, max_y - min_y])
+    } else {
+        .None
+    }
+    FrameDiffMetrics {
+        width: before.width,
+        height: before.height,
+        ssim,
+        mean_delta_e: sum_de / total.to_f64(),
+        max_delta_e: max_de,
+        mean_rgb_delta: sum_rgb_abs.to_f64() / (total.to_f64() * 3.0),
+        max_rgb_delta: max_rgb,
+        psnr_db: psnr,
+        changed_pixels: changed,
+        total_pixels: total,
+        changed_pct: changed.to_f64() * 100.0 / total.to_f64(),
+        changed_bbox: bbox,
+        identical: !any_diff,
+        threshold,
+    }
+}
+
+/// Builds a `Before | After | 4x Diff` side-by-side RGBA8 composite image with dark divider bars,
+/// proportionally downscaling panels if the 3-panel canvas would exceed `MAX_COMPOSITE_WIDTH` or
+/// `MAX_ROI_PIXELS`.
+pub fn build_diff_composite(
+    before: view RgbaImageBuffer,
+    after: view RgbaImageBuffer,
+    gain: u32,
+) -> RgbaImageBuffer fails { PictureError } {
+    validate_rgba_buffer(before)?
+    validate_rgba_buffer(after)?
+    if before.width != after.width || before.height != after.height {
+        fail .ImageDimensionMismatch {
+            left: (before.width, before.height),
+            right: (after.width, after.height),
+        }
+    }
+    let safe_gain = if gain == 0u32 { 4u32 } else { std.num.min(gain, 16u32) }
+    let pw = before.width
+    let ph = before.height
+    let max_panel_w = (MAX_COMPOSITE_WIDTH - COMPOSITE_GAP_PX * 2u32) / 3u32
+    let (left_buf, right_buf) = if pw > max_panel_w || (pw.to_u64() * 3u64 + 8u64) * ph.to_u64() > MAX_ROI_PIXELS {
+        let scale_w = max_panel_w.to_f64() / pw.to_f64()
+        let scale_px = std.f64.sqrt(MAX_ROI_PIXELS.to_f64() / ((pw.to_u64() * 3u64 + 8u64) * ph.to_u64()).to_f64())
+        let scale = std.f64.min(scale_w, scale_px)
+        let tw = std.num.max<u32>(1u32, std.f64.floor(pw.to_f64() * scale).to_u32())
+        let th = std.num.max<u32>(1u32, std.f64.floor(ph.to_f64() * scale).to_u32())
+        let a_copy = RgbaImageBuffer.new(before.width, before.height, before.pixels.clone())?
+        let b_copy = RgbaImageBuffer.new(after.width, after.height, after.pixels.clone())?
+        (scale_rgba(move a_copy, tw, th)?, scale_rgba(move b_copy, tw, th)?)
+    } else {
+        (
+            RgbaImageBuffer.new(before.width, before.height, before.pixels.clone())?,
+            RgbaImageBuffer.new(after.width, after.height, after.pixels.clone())?,
+        )
+    }
+
+    let w = left_buf.width
+    let h = left_buf.height
+    let out_w = w * 3u32 + COMPOSITE_GAP_PX * 2u32
+    let out_h = h
+    let out: Vec<u8> = Vec.with_capacity(out_w.to_u64() * out_h.to_u64() * 4u64)
+    let pa = left_buf.pixels.view_of()
+    let pb = right_buf.pixels.view_of()
+    let row_bytes = w.to_u64() * 4u64
+    let gap_bytes = COMPOSITE_GAP_PX.to_u64()
+
+    for y in 0..h.to_u64() {
+        let rs = y * row_bytes
+        // Panel 1: Before
+        out.push_bytes(pa[rs..rs + row_bytes])
+        // Gap 1
+        for _ in 0..gap_bytes {
+            out.push(36u8); out.push(36u8); out.push(40u8); out.push(255u8)
+        }
+        // Panel 2: After
+        out.push_bytes(pb[rs..rs + row_bytes])
+        // Gap 2
+        for _ in 0..gap_bytes {
+            out.push(36u8); out.push(36u8); out.push(40u8); out.push(255u8)
+        }
+        // Panel 3: Amplified absolute difference
+        for x in 0..w.to_u64() {
+            let o = rs + x * 4u64
+            let dr = std.num.min<u32>(255u32, abs_diff_u8(pa[o], pb[o]).to_u32() * safe_gain).to_u8()
+            let dg = std.num.min<u32>(255u32, abs_diff_u8(pa[o + 1u64], pb[o + 1u64]).to_u32() * safe_gain).to_u8()
+            let db = std.num.min<u32>(255u32, abs_diff_u8(pa[o + 2u64], pb[o + 2u64]).to_u32() * safe_gain).to_u8()
+            out.push(dr)
+            out.push(dg)
+            out.push(db)
+            out.push(255u8)
+        }
+    }
+    RgbaImageBuffer.new(out_w, out_h, move out)?
+}

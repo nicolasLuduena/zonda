@@ -1,0 +1,772 @@
+/// Post-encode MP4 QA scanner (`inspect_exported_mp4`, `VideoQaScanner`):
+/// Decodes bounded video & audio safely via `media_open`-backed `frames` and `mix`, checking:
+/// - Video QA: WCAG 2.3.1 general & saturated-red flash safety (full-frame & scaled 341x256 window),
+///   temporal flicker/pops, leading/trailing/interior black frame runs, and frozen frame runs.
+/// - Audio QA: `mix.inspect_exported_audio` (LUFS, dBTP, clicks, DC offset, stereo correlation,
+///   SOF/EOF hard chops, dialogue-over-bed SNR).
+/// - A/V sync: container video & audio stream `start_pts` and duration skew via `frames.probe_av_start_pts`.
+namespace export
+
+pub const DEFAULT_INSPECT_VIDEO_FRAMES: u64 = 300u64
+pub const MAX_INSPECT_VIDEO_FRAMES: u64 = 600u64
+pub const DEFAULT_INSPECT_AUDIO_SECONDS: u64 = 60u64
+pub const MAX_INSPECT_AUDIO_SECONDS: u64 = 120u64
+const MAX_INSPECT_VIDEO_DIM: u32 = 4_096u32
+const MAX_QA_SPANS: u64 = 64u64
+
+const FLASH_BIT_GEN_UP: u8 = 1u8
+const FLASH_BIT_GEN_DN: u8 = 2u8
+const FLASH_BIT_RED_UP: u8 = 4u8
+const FLASH_BIT_RED_DN: u8 = 8u8
+
+/// Configurable limits and thresholds for `inspect_exported_mp4`.
+@derive(Copy, Eq, Show)
+pub struct QaConfig {
+    pub max_video_frames: u64 = DEFAULT_INSPECT_VIDEO_FRAMES
+    pub max_audio_seconds: u64 = DEFAULT_INSPECT_AUDIO_SECONDS
+    pub max_flashes_per_s: u32 = 3u32
+    pub min_black_run_frames: u64 = 10u64
+    pub min_freeze_frames: u64 = 30u64
+    pub flicker_mad_threshold: f32 = 0.25f32
+    pub max_av_start_offset_ms: f64 = 50.0
+}
+
+pub fn QaConfig.default() -> QaConfig { QaConfig {} }
+
+/// Contiguous span of frames flagged for flash, black, or freeze QA.
+@derive(Copy, Eq, Show)
+pub struct QaFrameSpan {
+    pub start_frame: u64
+    pub end_frame: u64
+    pub frames: u64
+    pub metric: f64
+}
+
+/// One WCAG 2.3.1 flash violation or small-patch warning span.
+@derive(Eq, Show)
+pub struct QaFlashSpan {
+    pub kind: str
+    pub scope: str
+    pub start_frame: u64
+    pub end_frame: u64
+    pub peak_flashes_per_s: u32
+    pub peak_area_frac: f64
+    pub warning: bool
+}
+
+/// Video QA summary from `VideoQaScanner`.
+@derive(Eq, Show)
+pub struct VideoQaReport {
+    pub width: u32
+    pub height: u32
+    pub fps: f64
+    pub total_frames: u64
+    pub sampled_frames: u64
+    pub truncated: bool
+    pub flash_safety_verified: bool
+    pub codec: str
+    pub peak_general_flashes_per_s: u32
+    pub peak_red_flashes_per_s: u32
+    pub flash_violations: u64
+    pub flash_warnings: u64
+    pub flash_spans: Vec<QaFlashSpan>
+    pub peak_frame_mad: f64
+    pub flicker_pop_count: u64
+    pub flicker_pop_frames: Vec<u64>
+    pub black_head_frames: u64
+    pub black_tail_frames: u64
+    pub black_spans: Vec<QaFrameSpan>
+    pub frozen_spans: Vec<QaFrameSpan>
+    pub passed: bool
+}
+
+/// Container A/V stream start_pts & duration alignment summary.
+@derive(Copy, Eq, Show)
+pub struct AvSyncReport {
+    pub has_video: bool
+    pub has_audio: bool
+    pub video_start_ms: f64
+    pub audio_start_ms: f64
+    pub av_start_offset_ms: f64
+    pub video_duration_ms: f64
+    pub audio_duration_ms: f64
+    pub av_duration_diff_ms: f64
+    pub sync_ok: bool
+}
+
+/// Complete post-encode QA report returned by `inspect_exported_mp4`.
+@derive(Eq, Show)
+pub struct QaReport {
+    pub path: str
+    pub passed: bool
+    pub video: VideoQaReport
+    pub audio: Option<mix.ExportAudioQaReport>
+    pub av_sync: AvSyncReport
+    pub warnings: Vec<str>
+    pub failures: Vec<str>
+}
+
+@derive(Copy)
+priv struct CellState {
+    prev_r: f32 = 0.0f32
+    prev_g: f32 = 0.0f32
+    prev_b: f32 = 0.0f32
+    l_min: f32 = 0.0f32
+    l_max: f32 = 0.0f32
+    r_min: f32 = 0.0f32
+    r_max: f32 = 0.0f32
+    gen_up: u16 = 0u16
+    gen_dn: u16 = 0u16
+    red_up: u16 = 0u16
+    red_dn: u16 = 0u16
+    l_dir: i8 = 0i8
+    r_dir: i8 = 0i8
+    r_min_sat: bool = false
+    r_max_sat: bool = false
+}
+
+/// Streaming pure-Blood WCAG 2.3.1 flash, flicker/pop, black-run, and freeze scanner over RGBA8 frames.
+pub struct VideoQaScanner {
+    width: u32
+    height: u32
+    fps: f64
+    config: QaConfig
+    gw: u64
+    gh: u64
+    gwin_w: u64
+    gwin_h: u64
+    win_frames: u64
+    flash_safety_verified: bool
+    sample_stride: f64
+    lut: Vec<f32>
+    frames: u64
+    seg_frames: u64
+    seg_start_src: u64
+    cells: Vec<CellState>
+    ring: Vec<u8>
+    mask: Vec<u8>
+    integral: Vec<u32>
+    peak_gen_rate: u32
+    peak_red_rate: u32
+    flash_spans: Vec<QaFlashSpan>
+    peak_mad: f64
+    flicker_pop_count: u64
+    flicker_pop_frames: Vec<u64>
+    in_black_head: bool
+    black_head_frames: u64
+    black_tail_frames: u64
+    black_run_start: u64
+    black_run_len: u64
+    black_run_sum: f64
+    black_spans: Vec<QaFrameSpan>
+    freeze_run_start: u64
+    freeze_run_len: u64
+    freeze_run_max_mad: f64
+    frozen_spans: Vec<QaFrameSpan>
+}
+
+priv fn build_wcag_lut() -> Vec<f32> {
+    let lut: Vec<f32> = Vec.with_capacity(256u64)
+    for i in 0..256u64 {
+        let cs = i.to_f64() / 255.0
+        let lin = if cs <= 0.04045 { cs / 12.92 } else { std.f64.pow((cs + 0.055) / 1.055, 2.4) }
+        lut.push(lin.to_f32())
+    }
+    lut
+}
+
+priv fn scaled_grid(dim: u64, num: u64, den: u64) -> u64 {
+    if dim == 0u64 { return 1u64 }
+    std.num.clamp((dim * num + den / 2u64) / den, 1u64, dim)
+}
+
+pub fn VideoQaScanner.new(width: u32, height: u32, fps: f64, config: QaConfig) -> VideoQaScanner {
+    let safe_fps = if std.f64.is_finite(fps) && fps > 0.0 { fps } else { 30.0 }
+    let min_flash_fps = (config.max_flashes_per_s * 2u32 + 2u32).to_f64()
+    let flash_safety_verified = safe_fps >= min_flash_fps
+    let wu = std.num.max<u64>(width.to_u64(), 1u64)
+    let hu = std.num.max<u64>(height.to_u64(), 1u64)
+    let gw = std.num.min(wu, 64u64)
+    let gh = std.num.min(hu, 48u64)
+    let cells = gw * gh
+    let gwin_w = scaled_grid(gw, 341u64, 1024u64)
+    let gwin_h = scaled_grid(gh, 256u64, 768u64)
+    let win_frames = std.num.clamp(std.f64.floor(safe_fps + 0.5).to_u64(), 1u64, 240u64)
+    VideoQaScanner {
+        width, height, fps: safe_fps, config, gw, gh, gwin_w, gwin_h, win_frames,
+        flash_safety_verified,
+        sample_stride: 1.0,
+        lut: build_wcag_lut(),
+        frames: 0u64,
+        seg_frames: 0u64,
+        seg_start_src: 0u64,
+        cells: Vec.filled(cells, CellState {}),
+        ring: Vec.filled(cells * win_frames, 0u8),
+        mask: Vec.filled(cells, 0u8),
+        integral: Vec.filled((gw + 1u64) * (gh + 1u64), 0u32),
+        peak_gen_rate: 0u32,
+        peak_red_rate: 0u32,
+        flash_spans: [],
+        peak_mad: 0.0,
+        flicker_pop_count: 0u64,
+        flicker_pop_frames: [],
+        in_black_head: true,
+        black_head_frames: 0u64,
+        black_tail_frames: 0u64,
+        black_run_start: 0u64,
+        black_run_len: 0u64,
+        black_run_sum: 0.0,
+        black_spans: [],
+        freeze_run_start: 0u64,
+        freeze_run_len: 0u64,
+        freeze_run_max_mad: 0.0,
+        frozen_spans: [],
+    }
+}
+
+priv fn step_luma(mut st: CellState, lum: f32) -> u8 {
+    let dl = 0.10f32
+    let dmax = 0.80f32
+    let next_dir: i8 = if st.l_dir == 0i8 {
+        if lum < st.l_min { st.l_min = lum }
+        if lum > st.l_max { st.l_max = lum }
+        if lum - st.l_min >= dl && st.l_min < dmax { 1i8 }
+        else if st.l_max - lum >= dl && lum < dmax { -1i8 }
+        else { 0i8 }
+    } else if st.l_dir > 0i8 {
+        if lum > st.l_max { st.l_max = lum; 0i8 }
+        else if st.l_max - lum >= dl && lum < dmax { -1i8 } else { 0i8 }
+    } else {
+        if lum < st.l_min { st.l_min = lum; 0i8 }
+        else if lum - st.l_min >= dl && st.l_min < dmax { 1i8 } else { 0i8 }
+    }
+    if next_dir == 0i8 { return 0u8 }
+    st.l_dir = next_dir; st.l_min = lum; st.l_max = lum
+    if next_dir > 0i8 { FLASH_BIT_GEN_UP } else { FLASH_BIT_GEN_DN }
+}
+
+priv fn step_red(mut st: CellState, rv: f32, sat: bool) -> u8 {
+    let rmin_d = 20.0f32
+    let next_dir: i8 = if st.r_dir == 0i8 {
+        if rv < st.r_min { st.r_min = rv; st.r_min_sat = sat }
+        if rv > st.r_max { st.r_max = rv; st.r_max_sat = sat }
+        if rv - st.r_min >= rmin_d && (sat || st.r_min_sat) { 1i8 }
+        else if st.r_max - rv >= rmin_d && (sat || st.r_max_sat) { -1i8 }
+        else { 0i8 }
+    } else if st.r_dir > 0i8 {
+        if rv > st.r_max { st.r_max = rv; st.r_max_sat = sat; 0i8 }
+        else if st.r_max - rv >= rmin_d && (sat || st.r_max_sat) { -1i8 } else { 0i8 }
+    } else {
+        if rv < st.r_min { st.r_min = rv; st.r_min_sat = sat; 0i8 }
+        else if rv - st.r_min >= rmin_d && (sat || st.r_min_sat) { 1i8 } else { 0i8 }
+    }
+    if next_dir == 0i8 { return 0u8 }
+    st.r_dir = next_dir; st.r_min = rv; st.r_max = rv; st.r_min_sat = sat; st.r_max_sat = sat
+    if next_dir > 0i8 { FLASH_BIT_RED_UP } else { FLASH_BIT_RED_DN }
+}
+
+/// Starts a new contiguous source-frame segment at `src_start_frame`, flushing prior runs and
+/// resetting the 1-second flash ring so gaps between bursts never create cross-gap artifacts.
+pub fn VideoQaScanner.begin_segment(mut sc: VideoQaScanner, src_start_frame: u64) {
+    flush_black_run(mut sc)
+    flush_freeze_run(mut sc)
+    sc.in_black_head = src_start_frame == 0u64
+    sc.black_tail_frames = 0u64
+    sc.seg_frames = 0u64
+    sc.seg_start_src = src_start_frame
+    for c in mut sc.cells { c = CellState {} }
+    for r in mut sc.ring { r = 0u8 }
+}
+
+/// Sets the source-frame stride for subsampled scans so black/freeze run thresholds scale proportionally.
+/// Non-native subsampling (`stride > 1.0`) can alias high-frequency strobes, so it also clears `flash_safety_verified`.
+pub fn VideoQaScanner.set_sample_stride(mut sc: VideoQaScanner, stride: f64) {
+    if std.f64.is_finite(stride) && stride > 1.0 {
+        sc.sample_stride = stride
+        sc.flash_safety_verified = false
+    } else {
+        sc.sample_stride = 1.0
+    }
+}
+
+priv fn record_flash(mut spans: Vec<QaFlashSpan>, hit: QaFlashSpan) {
+    let n = spans.len()
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        let prev = spans[i]
+        if prev.kind == hit.kind && prev.scope == hit.scope && prev.end_frame + 1u64 == hit.start_frame {
+            spans[i] = QaFlashSpan {
+                end_frame: hit.end_frame,
+                peak_flashes_per_s: std.num.max(prev.peak_flashes_per_s, hit.peak_flashes_per_s),
+                peak_area_frac: std.f64.max(prev.peak_area_frac, hit.peak_area_frac),
+                ..prev
+            }
+            return
+        }
+    }
+    if n < MAX_QA_SPANS { spans.push(hit.clone()) }
+}
+
+priv fn eval_flash(mut sc: VideoQaScanner, is_red: bool, frame: u64) {
+    let gw = sc.gw
+    let gh = sc.gh
+    let cells = gw * gh
+    let limit = sc.config.max_flashes_per_s
+    let viol: u64 = 0u64
+    let max_rate: u32 = 0u32
+    for c in 0..cells {
+        let st = sc.cells[c]
+        let u = if is_red { st.red_up.to_u32() } else { st.gen_up.to_u32() }
+        let d = if is_red { st.red_dn.to_u32() } else { st.gen_dn.to_u32() }
+        let rate = std.num.min(u, d)
+        if rate > max_rate { max_rate = rate }
+        if rate > limit { sc.mask[c] = 1u8; viol += 1u64 } else { sc.mask[c] = 0u8 }
+    }
+    if is_red {
+        if max_rate > sc.peak_red_rate { sc.peak_red_rate = max_rate }
+    } else if max_rate > sc.peak_gen_rate {
+        sc.peak_gen_rate = max_rate
+    }
+    if viol == 0u64 { return }
+
+    let stride = gw + 1u64
+    for gy in 0..gh {
+        let row_sum: u32 = 0u32
+        let m_row = gy * gw
+        let i_prev = gy * stride
+        let i_cur = (gy + 1u64) * stride
+        for gx in 0..gw {
+            row_sum += sc.mask[m_row + gx].to_u32()
+            sc.integral[i_cur + gx + 1u64] = sc.integral[i_prev + gx + 1u64] + row_sum
+        }
+    }
+    let ww = sc.gwin_w
+    let wh = sc.gwin_h
+    let best_cnt: u32 = 0u32
+    for wy in 0..(gh - wh + 1u64) {
+        let r0 = wy * stride
+        let r1 = (wy + wh) * stride
+        for wx in 0..(gw - ww + 1u64) {
+            let cnt = sc.integral[r1 + wx + ww] + sc.integral[r0 + wx] - sc.integral[r0 + wx + ww] - sc.integral[r1 + wx]
+            if cnt > best_cnt { best_cnt = cnt }
+        }
+    }
+    let full_frac = viol.to_f64() / cells.to_f64()
+    let win_frac = best_cnt.to_f64() / (ww * wh).to_f64()
+    let kind = if is_red { "saturated_red" } else { "general" }
+    if full_frac >= 0.25 {
+        record_flash(mut sc.flash_spans, QaFlashSpan {
+            kind, scope: "full_frame", start_frame: frame, end_frame: frame,
+            peak_flashes_per_s: max_rate, peak_area_frac: round_4(full_frac), warning: false,
+        })
+    } else if win_frac >= 0.25 {
+        record_flash(mut sc.flash_spans, QaFlashSpan {
+            kind, scope: "local_window", start_frame: frame, end_frame: frame,
+            peak_flashes_per_s: max_rate, peak_area_frac: round_4(win_frac), warning: false,
+        })
+    } else if win_frac >= 0.02 {
+        record_flash(mut sc.flash_spans, QaFlashSpan {
+            kind, scope: "small_patch", start_frame: frame, end_frame: frame,
+            peak_flashes_per_s: max_rate, peak_area_frac: round_4(win_frac), warning: true,
+        })
+    }
+}
+
+priv fn flush_black_run(mut sc: VideoQaScanner) {
+    let min_black = std.num.max<u64>(
+        std.f64.round(sc.config.min_black_run_frames.to_f64() / sc.sample_stride).to_u64(),
+        1u64,
+    )
+    if sc.black_run_len >= min_black && sc.black_spans.len() < MAX_QA_SPANS {
+        sc.black_spans.push(QaFrameSpan {
+            start_frame: sc.black_run_start,
+            end_frame: sc.black_run_start + sc.black_run_len - 1u64,
+            frames: sc.black_run_len,
+            metric: round_4(sc.black_run_sum / sc.black_run_len.to_f64()),
+        })
+    }
+    sc.black_run_len = 0u64
+    sc.black_run_sum = 0.0
+}
+
+priv fn flush_freeze_run(mut sc: VideoQaScanner) {
+    let min_freeze = std.num.max<u64>(
+        std.f64.round(sc.config.min_freeze_frames.to_f64() / sc.sample_stride).to_u64(),
+        2u64,
+    )
+    if sc.freeze_run_len >= min_freeze && sc.frozen_spans.len() < MAX_QA_SPANS {
+        sc.frozen_spans.push(QaFrameSpan {
+            start_frame: sc.freeze_run_start,
+            end_frame: sc.freeze_run_start + sc.freeze_run_len - 1u64,
+            frames: sc.freeze_run_len,
+            metric: round_4(sc.freeze_run_max_mad),
+        })
+    }
+    sc.freeze_run_len = 0u64
+    sc.freeze_run_max_mad = 0.0
+}
+
+/// Feeds one tightly packed RGBA8 frame (`width * height * 4` bytes) into `sc`.
+pub fn VideoQaScanner.push_rgba(mut sc: VideoQaScanner, rgba: [u8]) {
+    let wu = sc.width.to_u64()
+    let hu = sc.height.to_u64()
+    if wu == 0u64 || hu == 0u64 || rgba.len() != wu * hu * 4u64 { return }
+    let seg_f = sc.seg_frames
+    let f = sc.seg_start_src + seg_f
+    let gw = sc.gw
+    let gh = sc.gh
+    let cells = gw * gh
+    let slot_base = (seg_f % sc.win_frames) * cells
+    let is_first = seg_f == 0u64
+    let luma_sum: f64 = 0.0
+    let max_luma: f32 = 0.0f32
+    let mad_sum: f64 = 0.0
+
+    for gy in 0..gh {
+        let y0 = (gy * hu) / gh
+        let y1 = std.num.max(((gy + 1u64) * hu) / gh, y0 + 1u64)
+        let row = gy * gw
+        for gx in 0..gw {
+            let x0 = (gx * wu) / gw
+            let x1 = std.num.max(((gx + 1u64) * wu) / gw, x0 + 1u64)
+            let sr: f64 = 0.0; let sg: f64 = 0.0; let sb: f64 = 0.0
+            let cnt = (x1 - x0) * (y1 - y0)
+            for py in y0..y1 {
+                let prow = py * wu
+                for px in x0..x1 {
+                    let o = (prow + px) * 4u64
+                    let rl = sc.lut[rgba[o].to_u64()]
+                    let gl = sc.lut[rgba[o + 1u64].to_u64()]
+                    let bl = sc.lut[rgba[o + 2u64].to_u64()]
+                    let pl = 0.2126f32 * rl + 0.7152f32 * gl + 0.0722f32 * bl
+                    if pl > max_luma { max_luma = pl }
+                    sr += rl.to_f64(); sg += gl.to_f64(); sb += bl.to_f64()
+                }
+            }
+            let inv_c = 1.0 / cnt.to_f64()
+            let r = (sr * inv_c).to_f32()
+            let g = (sg * inv_c).to_f32()
+            let b = (sb * inv_c).to_f32()
+            let lum = 0.2126f32 * r + 0.7152f32 * g + 0.0722f32 * b
+            luma_sum += lum.to_f64()
+
+            let rgb_sum = r + g + b
+            let sat = rgb_sum > 0.0f32 && (r / rgb_sum) >= 0.80f32
+            let rv_raw = (r - g - b) * 320.0f32
+            let rv = if rv_raw > 0.0f32 { rv_raw } else { 0.0f32 }
+
+            let c = row + gx
+            let st = sc.cells[c]
+            let old = sc.ring[slot_base + c]
+            if old != 0u8 {
+                if (old & FLASH_BIT_GEN_UP) != 0u8 { st.gen_up -= 1u16 }
+                if (old & FLASH_BIT_GEN_DN) != 0u8 { st.gen_dn -= 1u16 }
+                if (old & FLASH_BIT_RED_UP) != 0u8 { st.red_up -= 1u16 }
+                if (old & FLASH_BIT_RED_DN) != 0u8 { st.red_dn -= 1u16 }
+            }
+            let bits: u8 = 0u8
+            if is_first {
+                st.l_min = lum; st.l_max = lum; st.l_dir = 0i8
+                st.r_min = rv; st.r_max = rv; st.r_min_sat = sat; st.r_max_sat = sat; st.r_dir = 0i8
+            } else {
+                let dr = std.f32.abs(r - st.prev_r)
+                let dg = std.f32.abs(g - st.prev_g)
+                let db = std.f32.abs(b - st.prev_b)
+                mad_sum += (dr + dg + db).to_f64() / 3.0
+                bits = step_luma(mut st, lum) | step_red(mut st, rv, sat)
+            }
+            sc.ring[slot_base + c] = bits
+            if bits != 0u8 {
+                if (bits & FLASH_BIT_GEN_UP) != 0u8 { st.gen_up += 1u16 }
+                if (bits & FLASH_BIT_GEN_DN) != 0u8 { st.gen_dn += 1u16 }
+                if (bits & FLASH_BIT_RED_UP) != 0u8 { st.red_up += 1u16 }
+                if (bits & FLASH_BIT_RED_DN) != 0u8 { st.red_dn += 1u16 }
+            }
+            st.prev_r = r; st.prev_g = g; st.prev_b = b
+            sc.cells[c] = st
+        }
+    }
+
+    if !is_first {
+        eval_flash(mut sc, false, f)
+        eval_flash(mut sc, true, f)
+    }
+
+    let mean_luma = luma_sum / cells.to_f64()
+    let is_black = mean_luma <= 0.002 && max_luma <= 0.02f32
+    if is_black {
+        if sc.in_black_head { sc.black_head_frames += 1u64 }
+        sc.black_tail_frames += 1u64
+        if sc.black_run_len == 0u64 { sc.black_run_start = f }
+        sc.black_run_len += 1u64
+        sc.black_run_sum += mean_luma
+    } else {
+        sc.in_black_head = false
+        sc.black_tail_frames = 0u64
+        flush_black_run(mut sc)
+    }
+
+    if !is_first {
+        let mad = mad_sum / cells.to_f64()
+        if mad > sc.peak_mad { sc.peak_mad = mad }
+        if mad >= sc.config.flicker_mad_threshold.to_f64() {
+            sc.flicker_pop_count += 1u64
+            if sc.flicker_pop_frames.len() < MAX_QA_SPANS { sc.flicker_pop_frames.push(f) }
+        }
+        if mad <= 0.0005 {
+            if sc.freeze_run_len == 0u64 {
+                sc.freeze_run_start = f - 1u64
+                sc.freeze_run_len = 2u64
+                sc.freeze_run_max_mad = mad
+            } else {
+                sc.freeze_run_len += 1u64
+                if mad > sc.freeze_run_max_mad { sc.freeze_run_max_mad = mad }
+            }
+        } else {
+            flush_freeze_run(mut sc)
+        }
+    }
+    sc.seg_frames = seg_f + 1u64
+    sc.frames += 1u64
+}
+
+pub fn VideoQaScanner.finish(
+    mut sc: VideoQaScanner,
+    total_frames: u64,
+    truncated: bool,
+    codec: str,
+) -> VideoQaReport {
+    flush_black_run(mut sc)
+    flush_freeze_run(mut sc)
+    let viols: u64 = 0u64
+    let warns: u64 = 0u64
+    for sp in sc.flash_spans {
+        if sp.warning { warns += 1u64 } else { viols += 1u64 }
+    }
+    VideoQaReport {
+        width: sc.width,
+        height: sc.height,
+        fps: round_2(sc.fps),
+        total_frames,
+        sampled_frames: sc.frames,
+        truncated,
+        flash_safety_verified: sc.flash_safety_verified,
+        codec: codec.clone(),
+        peak_general_flashes_per_s: sc.peak_gen_rate,
+        peak_red_flashes_per_s: sc.peak_red_rate,
+        flash_violations: viols,
+        flash_warnings: warns,
+        flash_spans: sc.flash_spans.clone(),
+        peak_frame_mad: round_4(sc.peak_mad),
+        flicker_pop_count: sc.flicker_pop_count,
+        flicker_pop_frames: sc.flicker_pop_frames.clone(),
+        black_head_frames: sc.black_head_frames,
+        black_tail_frames: sc.black_tail_frames,
+        black_spans: sc.black_spans.clone(),
+        frozen_spans: sc.frozen_spans.clone(),
+        passed: viols == 0u64 && sc.flash_safety_verified,
+    }
+}
+
+priv fn round_2(x: f64) -> f64 { if std.f64.is_finite(x) { std.f64.round(x * 100.0) / 100.0 } else { 0.0 } }
+priv fn round_4(x: f64) -> f64 { if std.f64.is_finite(x) { std.f64.round(x * 10_000.0) / 10_000.0 } else { 0.0 } }
+
+/// Overflow-safe `(a * b) / den` via 128-bit `std.u64.mul_wide` + `div_rem_wide`.
+priv fn mul_div_u64(a: u64, b: u64, den: u64) -> u64 {
+    if den == 0u64 { return 0u64 }
+    let wide = std.u64.mul_wide(a, b)
+    try { std.u64.div_rem_wide(wide, den)?.0 } catch {
+        std.DivByZero { .. } => 0u64,
+        std.Overflow { .. } => std.u64.MAX,
+    }
+}
+
+priv fn frame_index_to_ticks(fr: zonda.time.FrameRate, frame_idx: u64, dur_ticks: i64) -> i64 {
+    if dur_ticks <= 0i64 || frame_idx == 0u64 { return 0i64 }
+    let raw = match try fr.frame_to_ticks(frame_idx.to_i64()) {
+        .Ok(t) => t.as_i64(),
+        .Err(_) => dur_ticks - 1i64,
+    }
+    std.num.clamp(raw, 0i64, dur_ticks - 1i64)
+}
+
+/// Plans contiguous native-fps scan segments `(start_frame, count)` so WCAG 2.3.1 flash safety
+/// runs at native frame rate without aliasing on long exports (>37.5 s). Returns
+/// `(segments, native_rate_bursts, effective_fps)`.
+pub fn build_qa_scan_segments(est_frames: u64, max_frames: u64, native_fps: f64) -> (Vec<(u64, u64)>, bool, f64) {
+    let safe_fps = if std.f64.is_finite(native_fps) && native_fps > 0.0 { native_fps } else { 30.0 }
+    if est_frames == 0u64 || max_frames == 0u64 { return ([], true, safe_fps) }
+    if est_frames <= max_frames { return ([(0u64, est_frames)], true, safe_fps) }
+    let min_burst = std.num.max<u64>(std.f64.ceil(safe_fps).to_u64() + 1u64, 2u64)
+    if max_frames >= min_burst {
+        let num_bursts = std.num.clamp(max_frames / min_burst, 1u64, 6u64)
+        let burst_len = max_frames / num_bursts
+        let span = est_frames - burst_len
+        let segs: Vec<(u64, u64)> = []
+        for b in 0..num_bursts {
+            let start = if num_bursts == 1u64 { 0u64 } else { mul_div_u64(span, b, num_bursts - 1u64) }
+            segs.push((start, burst_len))
+        }
+        return (move segs, true, safe_fps)
+    }
+    let eff_fps = (safe_fps * max_frames.to_f64()) / est_frames.to_f64()
+    ([(0u64, max_frames)], false, eff_fps)
+}
+
+/// Evaluates container A/V stream start_pts & duration alignment against `max_start_offset_ms`.
+pub fn evaluate_av_sync(pts: frames.AvStartPtsProbe, max_start_offset_ms: f64) -> AvSyncReport {
+    let v_start_ms = round_2(pts.video_start_us.to_f64() / 1000.0)
+    let a_start_ms = round_2(pts.audio_start_us.to_f64() / 1000.0)
+    let v_dur_ms = round_2(pts.video_duration_us.to_f64() / 1000.0)
+    let a_dur_ms = round_2(pts.audio_duration_us.to_f64() / 1000.0)
+    let start_off = if pts.has_video && pts.has_audio { round_2(std.f64.abs(a_start_ms - v_start_ms)) } else { 0.0 }
+    let dur_diff = if pts.has_video && pts.has_audio { round_2(std.f64.abs(a_dur_ms - v_dur_ms)) } else { 0.0 }
+    let sync_ok = !(pts.has_video && pts.has_audio) || start_off <= max_start_offset_ms
+    AvSyncReport {
+        has_video: pts.has_video,
+        has_audio: pts.has_audio,
+        video_start_ms: v_start_ms,
+        audio_start_ms: a_start_ms,
+        av_start_offset_ms: start_off,
+        video_duration_ms: v_dur_ms,
+        audio_duration_ms: a_dur_ms,
+        av_duration_diff_ms: dur_diff,
+        sync_ok,
+    }
+}
+
+/// Safely inspects an exported MP4 at `path` using `media_open`-backed video & audio decoders.
+pub fn inspect_exported_mp4(
+    path: str,
+    config: QaConfig,
+) -> QaReport needs { frames.FramesFfi, mix.MixFfi } fails { ExportError } {
+    try { zonda.doc.validate_no_traversal_str(path)? } catch { e => fail ExportError.Doc(e) }
+    let session = try { frames.VideoDecoderSession.open(path)? } catch { e => fail ExportError.Frame(e) }
+    let probe = session.probe()
+    if probe.width == 0u32 || probe.height == 0u32
+        || probe.width > MAX_INSPECT_VIDEO_DIM || probe.height > MAX_INSPECT_VIDEO_DIM
+    {
+        session.close()
+        fail ExportError.InvalidExportRequest {
+            reason: "video dimensions ${probe.width}x${probe.height} exceed inspect_export limit (${MAX_INSPECT_VIDEO_DIM}x${MAX_INSPECT_VIDEO_DIM})",
+        }
+    }
+    let safe_fr = if probe.frame_rate.num > 0u32 && probe.frame_rate.den > 0u32 {
+        probe.frame_rate
+    } else {
+        zonda.time.FrameRate { num: 30u32, den: 1u32 }
+    }
+    let fps_f = safe_fr.num.to_f64() / safe_fr.den.to_f64()
+    let max_f = std.num.clamp(config.max_video_frames, 1u64, MAX_INSPECT_VIDEO_FRAMES)
+    let dur_ticks = probe.duration.as_i64()
+    let step_ticks = match try safe_fr.frame_to_ticks(1i64) {
+        .Ok(t) if t.as_i64() > 0i64 => t.as_i64(),
+        _ => zonda.time.TICKS_PER_SECOND / 30i64,
+    }
+    let est_frames = if probe.frame_count > 0u64 {
+        probe.frame_count
+    } else if dur_ticks > 0i64 {
+        std.num.max<u64>(((dur_ticks + step_ticks - 1i64) / step_ticks).to_u64(), 1u64)
+    } else {
+        1u64
+    }
+    let truncated_v = est_frames > max_f
+    let (segments, native_rate_bursts, scan_fps) = build_qa_scan_segments(est_frames, max_f, fps_f)
+    let scanner = VideoQaScanner.new(probe.width, probe.height, scan_fps, config)
+    if !native_rate_bursts && max_f > 0u64 {
+        scanner.set_sample_stride(est_frames.to_f64() / max_f.to_f64())
+    }
+    let rgba_len = probe.width.to_u64() * probe.height.to_u64() * 4u64
+    let rgba_buf: Vec<u8> = Vec.filled(rgba_len, 0u8)
+    let decode_res: Result<(), ExportError> = try {
+        if native_rate_bursts {
+            for seg_idx in 0..segments.len() {
+                let (seg_start, seg_count) = segments[seg_idx]
+                if seg_idx > 0u64 { scanner.begin_segment(seg_start) }
+                for k in 0..seg_count {
+                    let target_ticks = frame_index_to_ticks(safe_fr, seg_start + k, dur_ticks)
+                    let vf = try { session.decode_at(zonda.time.Ticks.new(target_ticks))? } catch {
+                        e => fail ExportError.Frame(e)
+                    }
+                    if vf.width != probe.width || vf.height != probe.height { continue }
+                    let rc = frames.FramesFfi.yuv420p_to_rgba8(
+                        vf.width, vf.height, vf.y_stride, vf.uv_stride,
+                        vf.color_space.to_u32(), vf.color_range.to_u32(),
+                        vf.y_plane.view_of(), vf.u_plane.view_of(), vf.v_plane.view_of(),
+                        mut rgba_buf.items.slice_mut(0u64, rgba_len),
+                    )
+                    if rc == 0i32 { scanner.push_rgba(rgba_buf.view_of()) }
+                }
+            }
+        } else {
+            for i in 0..max_f {
+                let target_ticks = if max_f <= 1u64 || dur_ticks <= 0i64 {
+                    0i64
+                } else {
+                    mul_div_u64((dur_ticks - 1i64).to_u64(), i, max_f - 1u64).to_i64()
+                }
+                let vf = try { session.decode_at(zonda.time.Ticks.new(target_ticks))? } catch {
+                    e => fail ExportError.Frame(e)
+                }
+                if vf.width != probe.width || vf.height != probe.height { continue }
+                let rc = frames.FramesFfi.yuv420p_to_rgba8(
+                    vf.width, vf.height, vf.y_stride, vf.uv_stride,
+                    vf.color_space.to_u32(), vf.color_range.to_u32(),
+                    vf.y_plane.view_of(), vf.u_plane.view_of(), vf.v_plane.view_of(),
+                    mut rgba_buf.items.slice_mut(0u64, rgba_len),
+                )
+                if rc == 0i32 { scanner.push_rgba(rgba_buf.view_of()) }
+            }
+        }
+        .Ok(())
+    } catch { e => .Err(e) }
+    session.close()
+    let _ = match move decode_res { .Ok(_) => (), .Err(e) => fail e }
+
+    let video = scanner.finish(est_frames, truncated_v, probe.codec_name)
+    let pts = try { frames.probe_av_start_pts(path)? } catch { e => fail ExportError.Frame(e) }
+    let audio_rep = try {
+        mix.inspect_exported_audio(path, std.num.clamp(config.max_audio_seconds, 1u64, MAX_INSPECT_AUDIO_SECONDS))?
+    } catch { e => fail ExportError.Mix(e) }
+
+    let av_sync = evaluate_av_sync(pts, config.max_av_start_offset_ms)
+
+    let warnings: Vec<str> = []
+    let failures: Vec<str> = []
+    if !video.flash_safety_verified {
+        let min_req = config.max_flashes_per_s * 2u32 + 2u32
+        warnings.push("WCAG 2.3.1 flash safety unverified: effective scan rate ${video.fps} fps is below minimum ${min_req} fps")
+        failures.push("WCAG 2.3.1 flash safety could not be verified at native frame rate within max_video_frames=${max_f}")
+    }
+    if truncated_v && native_rate_bursts {
+        warnings.push("video truncated (${video.sampled_frames}/${est_frames} frames scanned across ${segments.len()} native-rate burst(s)); unscanned segments were not checked")
+    }
+    if video.flash_violations > 0u64 {
+        failures.push("WCAG 2.3.1 flash violation (${video.flash_violations} span(s), peak general=${video.peak_general_flashes_per_s}/s, red=${video.peak_red_flashes_per_s}/s)")
+    }
+    if video.flash_warnings > 0u64 { warnings.push("small-patch flash warning (${video.flash_warnings} span(s))") }
+    if video.flicker_pop_count > 0u64 { warnings.push("temporal flicker/pop spikes detected on ${video.flicker_pop_count} frame(s)") }
+    if !video.black_spans.is_empty() { warnings.push("black frame run(s) detected (${video.black_spans.len()})") }
+    if !video.frozen_spans.is_empty() { warnings.push("frozen/duplicate frame run(s) detected (${video.frozen_spans.len()})") }
+    if !av_sync.sync_ok { failures.push("A/V start_pts offset ${av_sync.av_start_offset_ms} ms exceeds ${config.max_av_start_offset_ms} ms") }
+    if audio_rep is .Some(a) {
+        if !a.clicks_ok { failures.push("audio clicks detected (${a.click_count})") }
+        if !a.clipping_ok { failures.push("audio sample clipping detected (${a.clipped_samples} sample(s))") }
+        if !a.dc_ok { warnings.push("audio DC offset ${a.dc_offset} exceeds 0.005") }
+        if !a.stereo_corr_ok { warnings.push("low/inverted stereo phase correlation (${a.stereo_correlation})") }
+        if a.sof_chop { warnings.push("hard audio chop at start of file (SOF)") }
+        if a.eof_chop { warnings.push("hard audio chop at end of file (EOF)") }
+    }
+    let passed = failures.is_empty()
+
+    QaReport {
+        path: path.clone(),
+        passed,
+        video: move video,
+        audio: move audio_rep,
+        av_sync,
+        warnings: move warnings,
+        failures: move failures,
+    }
+}

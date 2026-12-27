@@ -1,0 +1,194 @@
+/// Integration & security tests for Wave 4A creative-agent QA MCP tools (#451):
+/// `render_frame` ROI `crop`/`zoom`/pixel stats, `diff_frames`, `inspect_timeline_diagnostics`,
+/// `inspect_export`, and `diff_snapshots`.
+namespace zondad
+
+test "QA MCP tools register in tool_home as read-only Turn tools and validate arguments strictly" {
+    provide { Machine } {
+        for tool in ["diff_frames", "inspect_timeline_diagnostics", "inspect_export", "diff_snapshots"] {
+            assert tool_home(tool, "") is .Turn
+        }
+        let .Some(c1) = read_tool("1", "diff_frames", ToolArgs.read("{\"before_path\":\"a.png\",\"after_path\":\"b.png\"}")?, .Agent { project: "/p", room: 0 })? else { assert false; return }
+        assert !c1.work.edits()
+        let .Some(c2) = read_tool("2", "inspect_timeline_diagnostics", ToolArgs.read("{\"deliverable_id\":\"d\"}")?, .Agent { project: "/p", room: 0 })? else { assert false; return }
+        assert !c2.work.edits()
+        let .Some(c3) = read_tool("3", "inspect_export", ToolArgs.read("{\"path\":\"exports/cut.mp4\"}")?, .Agent { project: "/p", room: 0 })? else { assert false; return }
+        assert !c3.work.edits()
+        let .Some(c4) = read_tool("4", "diff_snapshots", ToolArgs.read("{\"from_snapshot_id\":\"snap-1\"}")?, .Agent { project: "/p", room: 0 })? else { assert false; return }
+        assert !c4.work.edits()
+
+        // Invalid render_frame ROI / zoom args refused
+        assert tool_refused("render_frame", "{\"deliverable_id\":\"d\",\"ticks\":0,\"zoom\":0}").contains("zoom")
+        assert tool_refused("render_frame", "{\"deliverable_id\":\"d\",\"ticks\":0,\"zoom\":9}").contains("zoom")
+        assert tool_refused("render_frame", "{\"deliverable_id\":\"d\",\"ticks\":0,\"crop\":{\"x\":0,\"y\":0,\"w\":0,\"h\":10}}").contains("crop.w")
+        assert tool_refused("render_frame", "{\"deliverable_id\":\"d\",\"ticks\":0,\"crop\":{\"x\":0,\"y\":0,\"w\":10,\"h\":10,\"z\":1}}").contains("unexpected argument")
+
+        // Invalid diff_frames args refused
+        assert tool_refused("diff_frames", "{}").contains("diff_frames requires")
+        assert tool_refused("diff_frames", "{\"before_path\":\"../etc/passwd\",\"after_path\":\"b.png\"}").contains("traversal")
+        assert tool_refused("diff_frames", "{\"before_path\":\"a.png\",\"after_path\":\"b.png\",\"deliverable_id\":\"d\"}").contains("not both")
+        assert tool_refused("diff_frames", "{\"deliverable_id\":\"d\",\"before_ticks\":1.5,\"after_ticks\":0}").contains("exact integer")
+
+        // Invalid inspect_timeline_diagnostics / inspect_export / diff_snapshots args refused
+        assert tool_refused("inspect_timeline_diagnostics", "{\"deliverable_id\":\"d\",\"max_samples\":2}").contains("max_samples")
+        assert tool_refused("inspect_export", "{\"path\":\"../escape.mp4\"}").contains("traversal")
+        assert tool_refused("inspect_export", "{\"path\":\"exports/a.mp4\",\"max_video_frames\":0}").contains("max_video_frames")
+        assert tool_refused("inspect_export", "{\"path\":\"exports/a.mp4\",\"max_audio_seconds\":121}").contains("max_audio_seconds")
+        assert tool_refused("diff_snapshots", "{}").contains("from_snapshot_id")
+    }
+}
+
+test "render_frame supports ROI crop, nearest-neighbor zoom, and pixel stats while remaining backward-compatible" {
+    provide {
+        Machine, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi, std.Unsafe
+    } {
+        let td = zondad_test_temp_dir("zondad_rf_roi_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = colors_project(td.path(), false)?
+        let d = desk_for(folder)?
+
+        // Plain call remains backward-compatible (no `crop`, `zoom`, or `stats` keys).
+        let (plain, _) = d.called("render_frame", "{\"deliverable_id\":\"d\",\"ticks\":0}")?
+        assert !plain.starts_with("refused") && plain.contains("\"width\":96") && plain.contains("\"height\":64")
+        assert !plain.contains("\"stats\":") && !plain.contains("\"crop\":")
+
+        // ROI crop + 2x zoom + pixel stats on the red first second.
+        let (roi, _) = d.called("render_frame", "{\"deliverable_id\":\"d\",\"ticks\":0,\"crop\":{\"x\":10,\"y\":10,\"w\":20,\"h\":12},\"zoom\":2,\"include_stats\":true}")?
+        assert !roi.starts_with("refused")
+        assert roi.contains("\"width\":40") && roi.contains("\"height\":24")
+        assert roi.contains("\"source_width\":96") && roi.contains("\"source_height\":64") && roi.contains("\"zoom\":2")
+        assert roi.contains("\"stats\":") && roi.contains("\"luma_p10\":") && roi.contains("\"luma_p99\":")
+        assert roi.contains("\"wcag_contrast_ratio\":") && roi.contains("\"dominant_hex\":\"#ff0000\"")
+
+        // Out-of-bounds crop is rejected cleanly.
+        let (oob, _) = d.called("render_frame", "{\"deliverable_id\":\"d\",\"ticks\":0,\"crop\":{\"x\":80,\"y\":0,\"w\":30,\"h\":10}}")?
+        assert oob.starts_with("refused") && oob.contains("out of bounds")
+    }
+}
+
+test "diff_frames compares deliverable ticks and project-contained PNG paths, writes composite, and blocks escapes" {
+    provide {
+        Machine, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi, std.Unsafe
+    } {
+        let td = zondad_test_temp_dir("zondad_diff_frames_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = colors_project(td.path(), false)?
+        let d = desk_for(folder)?
+
+        // Identical ticks -> ssim 1, identical true, changed_bbox null.
+        let (same, _) = d.called("diff_frames", "{\"deliverable_id\":\"d\",\"before_ticks\":0,\"after_ticks\":0}")?
+        assert !same.starts_with("refused")
+        assert same.contains("\"identical\":true") && same.contains("\"ssim\":1") && same.contains("\"changed_bbox\":null")
+
+        // Red second (tick 0) vs Green second (tick SECOND) with composite PNG.
+        let (diff, _) = d.called("diff_frames", "{\"deliverable_id\":\"d\",\"before_ticks\":0,\"after_ticks\":${SECOND},\"write_composite\":true}")?
+        assert !diff.starts_with("refused")
+        assert diff.contains("\"identical\":false") && diff.contains("\"changed_pct\":100")
+        assert diff.contains("\"changed_bbox\":[0,0,96,64]") && diff.contains("\"composite_path\":")
+        let parsed = parse_json(diff)?
+        let comp_path = match parsed.get_view("composite_path") { .Some(v) => v.as_str() ?? "", .None => "" }
+        assert comp_path != "" && std.sys.Fs.exists(comp_path)?
+
+        // Project-contained PNG paths mode (`assets/m0.png` vs `assets/m1.png`).
+        let (paths_diff, _) = d.called("diff_frames", "{\"before_path\":\"assets/m0.png\",\"after_path\":\"assets/m1.png\"}")?
+        assert !paths_diff.starts_with("refused") && paths_diff.contains("\"mode\":\"paths\"") && paths_diff.contains("\"changed_pct\":100")
+
+        // Symlink escaping project root MUST be rejected.
+        let outside = std.path.join(td.path(), "outside.png")
+        std.sys.Fs.write(outside, std.sys.Fs.read("${folder}/assets/m0.png")?)?
+        std.sys.Fs.symlink(outside, "${folder}/assets/link.png")?
+        let (escaped, _) = d.called("diff_frames", "{\"before_path\":\"assets/link.png\",\"after_path\":\"assets/m1.png\"}")?
+        assert escaped.starts_with("refused")
+    }
+}
+
+test "inspect_timeline_diagnostics returns CPU temporal lint and Scout ticks usable in render_contact_sheet" {
+    provide {
+        Machine, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi, std.Unsafe
+    } {
+        let td = zondad_test_temp_dir("zondad_tl_diag_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = colors_project(td.path(), true)?
+        let d = desk_for(folder)?
+
+        let (diag_str, _) = d.called("inspect_timeline_diagnostics", "{\"deliverable_id\":\"d\",\"max_samples\":24}")?
+        assert !diag_str.starts_with("refused")
+        assert diag_str.contains("\"scout\":") && diag_str.contains("\"recommended_ticks\":")
+        assert diag_str.contains("\"cut_ticks\":") && diag_str.contains("\"tightest_tick\":")
+
+        let parsed = parse_json(diag_str)?
+        let .Some(scout_val) = parsed.get_view("scout") else { assert false; return }
+        let .Some(rec) = scout_val.get_view("recommended_ticks") else { assert false; return }
+        let .List { items: rec_items } = rec else { assert false; return }
+        assert rec_items.len() >= 2u64
+        let ticks_json = zonda.acp.encode_json_value_canonical(rec)
+        let (sheet, _) = d.called("render_contact_sheet", "{\"deliverable_id\":\"d\",\"timestamps_ticks\":${ticks_json}}")?
+        assert !sheet.starts_with("refused") && sheet.contains("\"timestamps_ticks\":${ticks_json}")
+    }
+}
+
+test "inspect_export checks exported MP4 safely and rejects paths escaping the project" {
+    provide {
+        Machine, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi, std.Unsafe
+    } {
+        let td = zondad_test_temp_dir("zondad_inspect_exp_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = colors_project(td.path(), false)?
+        std.sys.Fs.make_dir_all("${folder}/exports")?
+        let fixture_bytes = std.sys.Fs.read("tests/fixtures/media_quads.mp4")?
+        std.sys.Fs.write("${folder}/exports/cut.mp4", fixture_bytes)?
+
+        let d = desk_for(folder)?
+        let (rep, _) = d.called("inspect_export", "{\"path\":\"exports/cut.mp4\",\"max_video_frames\":30,\"max_audio_seconds\":10}")?
+        assert !rep.starts_with("refused")
+        assert rep.contains("\"video\":") && rep.contains("\"av_sync\":") && rep.contains("\"relative_path\":\"exports/cut.mp4\"")
+
+        // Symlink outside project must be rejected.
+        let outside_mp4 = std.path.join(td.path(), "outside.mp4")
+        std.sys.Fs.write(outside_mp4, fixture_bytes)?
+        std.sys.Fs.symlink(outside_mp4, "${folder}/exports/escape.mp4")?
+        let (escaped, _) = d.called("inspect_export", "{\"path\":\"exports/escape.mp4\"}")?
+        assert escaped.starts_with("refused")
+    }
+}
+
+test "diff_snapshots returns structured semantic diff between snapshots and live project state" {
+    provide {
+        Machine, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi, std.Unsafe
+    } {
+        let td = zondad_test_temp_dir("zondad_diff_snaps_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = colors_project(td.path(), false)?
+        let d = desk_for(folder)?
+
+        let (snap_out, _) = d.called("create_snapshot", "{\"label\":\"Before edit\"}")?
+        assert !snap_out.starts_with("refused")
+        let snap_parsed = parse_json(snap_out)?
+        let snap_id = match snap_parsed.get_view("snapshot") {
+            .Some(s) => match s.get_view("snapshot_id") {
+                .Some(v) => v.as_str() ?? "",
+                .None => "",
+            },
+            .None => "",
+        }
+        assert snap_id != ""
+
+        // Diffing against current before any edits shows zero changes.
+        let (empty_diff, _) = d.called("diff_snapshots", "{\"from_snapshot_id\":${quoted(snap_id)}}")?
+        assert !empty_diff.starts_with("refused") && empty_diff.contains("\"has_changes\":false")
+
+        // Commit a transaction adding a timed text layer & copy doc, then diff snapshot -> current.
+        let tx = "{\"label\":\"Add title\",\"commands\":[{\"type\":\"add_timed_text\",\"composition_id\":\"c\",\"text_layer\":{\"id\":\"tt-1\",\"name\":\"Hook\",\"timeline_in\":0,\"duration\":${SECOND},\"visible\":true,\"opacity\":1.0,\"transform\":{\"x\":48.0,\"y\":32.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0},\"text\":\"Hello\",\"language\":\"en\",\"style\":{\"font_family\":\"Liberation Sans\",\"font_size\":16.0,\"font_weight\":700,\"color\":{\"r\":1.0,\"g\":1.0,\"b\":1.0,\"a\":1.0},\"alignment\":\"center\"}}}]}"
+        let (disp, _) = d.called("dispatch_transaction", "{\"transaction\":${tx}}")?
+        assert !disp.starts_with("refused")
+
+        let (after_diff, _) = d.called("diff_snapshots", "{\"from_snapshot_id\":${quoted(snap_id)},\"to_snapshot_id\":\"current\"}")?
+        assert !after_diff.starts_with("refused")
+        assert after_diff.contains("\"has_changes\":true") && after_diff.contains("\"layer_id\":\"tt-1\"") && after_diff.contains("\"kind\":\"timed_text\"")
+    }
+}

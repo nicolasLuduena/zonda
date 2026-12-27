@@ -1,0 +1,157 @@
+namespace zonda.snapshots;
+
+test "compute_semantic_diff detects tracks, clips, layers, keyframes, effects, timing, and copy docs" {
+    let before = zonda.doc.Project.new("Diff Base", "2026-01-01T00:00:00Z")?
+    let one_s = zonda.time.Ticks.from_seconds(1i64)?
+    let two_s = zonda.time.Ticks.from_seconds(2i64)?
+    before.compositions.insert("comp-1", zonda.doc.Composition {
+        id: "comp-1",
+        name: "Reel",
+        body: .Timed {
+            timeline: zonda.doc.Timeline {
+                width: 1080u32, height: 1920u32,
+                background: zonda.doc.ColorRgba.from_u8(10u8, 10u8, 12u8, 255u8),
+                frame_rate: zonda.time.FrameRate.new(30u32, 1u32)?,
+                duration: two_s,
+                tracks: [zonda.doc.Track {
+                    id: "trk-v1", name: "Video", kind: .Video, visible: true, clips: [],
+                }],
+            },
+        },
+    })
+    before.timed_shapes.insert("comp-1", [
+        zonda.doc.TimedShapeLayer {
+            id: "sh-1", name: "Card", timeline_in: zonda.time.ZERO, duration: one_s,
+            visible: true, opacity: 1.0f32,
+            transform: zonda.doc.Transform2D { x: 540.0f32, y: 960.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 },
+            shape: zonda.doc.ShapeLayer {
+                geometry: .Rect { width: 400.0f32, height: 200.0f32, corner_radius: 12.0f32 },
+                fill: .Solid(zonda.doc.ColorRgba.from_u8(20u8, 30u8, 40u8, 255u8)),
+                stroke: .None,
+            },
+            keyframes: zonda.doc.ShapeKeyframes {},
+        },
+    ])
+
+    let empty_docs: Map<str, str> = Map.new()
+    let same = compute_semantic_diff(before, empty_docs, before, empty_docs)
+    assert !same.has_changes && same.total_changes == 0u64
+
+    let after = before.clone()
+    // Modify timed shape timing and add keyframes
+    let kfs: Vec<zonda.doc.Keyframe<f32>> = [
+        zonda.doc.Keyframe<f32> { at: zonda.time.ZERO, value: 0.0f32, interpolation: .Linear },
+        zonda.doc.Keyframe<f32> { at: one_s, value: 1.0f32, interpolation: .Linear },
+    ]
+    after.timed_shapes.insert("comp-1", [
+        zonda.doc.TimedShapeLayer {
+            id: "sh-1", name: "Card", timeline_in: zonda.time.ZERO, duration: two_s,
+            visible: true, opacity: 1.0f32,
+            transform: zonda.doc.Transform2D { x: 540.0f32, y: 960.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 },
+            shape: zonda.doc.ShapeLayer {
+                geometry: .Rect { width: 400.0f32, height: 200.0f32, corner_radius: 12.0f32 },
+                fill: .Solid(zonda.doc.ColorRgba.from_u8(20u8, 30u8, 40u8, 255u8)),
+                stroke: .None,
+            },
+            keyframes: zonda.doc.ShapeKeyframes { opacity: move kfs },
+        },
+    ])
+    // Add an audio track & a shader effects ext namespace
+    after.audio_tracks.insert("comp-1", [
+        zonda.doc.AudioTrack { id: "trk-a1", name: "Music", gain: 0.8f32, muted: false, clips: [] },
+    ])
+    after.ext.insert(zonda.doc.SHADER_EFFECTS_EXT_NAMESPACE.clone(), "{\"schema_version\":1}")
+
+    let after_docs: Map<str, str> = Map.new()
+    after_docs.insert("docs/hook.md", "# Hook")
+
+    let diff = compute_semantic_diff(before, empty_docs, after, after_docs)
+    assert diff.has_changes && diff.total_changes > 0u64
+    assert diff.tracks.len() == 1u64 && diff.tracks[0].status == "added" && diff.tracks[0].track_id == "trk-a1"
+    assert diff.layers.len() == 1u64 && diff.layers[0].status == "modified" && diff.layers[0].layer_id == "sh-1"
+    assert diff.keyframes.len() == 1u64 && diff.keyframes[0].status == "added" && diff.keyframes[0].property == "opacity" && diff.keyframes[0].new_count == 2u64
+    assert diff.effects.len() == 1u64 && diff.effects[0].status == "added" && diff.effects[0].scope == "shader_effects"
+    assert diff.timing.len() == 1u64 && diff.timing[0].entity_id == "sh-1"
+    assert diff.copy_docs.added == ["docs/hook.md"]
+
+    let encoded = diff.to_json()
+    assert encoded.contains("\"has_changes\":true") && encoded.contains("\"property\":\"opacity\"")
+}
+
+test "compute_semantic_diff detects added/removed static compositions and project/canvas/ext metadata edits" {
+    let before = zonda.doc.Project.new("Original Title", "2026-01-01T00:00:00Z")?
+    let static_page = zonda.doc.Page {
+        id: "pg-1", name: "Slide 1", width: 1080u32, height: 1080u32,
+        background: zonda.doc.ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8),
+        layers: [zonda.doc.Layer {
+            id: "lay-bg", name: "BG", visible: true, locked: false, opacity: 1.0f32,
+            transform: zonda.doc.Transform2D.identity(),
+            content: .Shape(zonda.doc.ShapeLayer {
+                geometry: .Rect { width: 1080.0f32, height: 1080.0f32, corner_radius: 0.0f32 },
+                fill: .Solid(zonda.doc.ColorRgba.from_u8(20u8, 20u8, 20u8, 255u8)),
+                stroke: .None,
+            }),
+        }],
+    }
+    let after = before.clone()
+    after.title = "Renamed Title"
+    after.compositions.insert("comp-static", zonda.doc.Composition {
+        id: "comp-static", name: "Carousel", body: .Static { pages: [static_page] },
+    })
+    after.ext.insert("com.example.custom", "{\"v\":1}")
+
+    let empty_docs: Map<str, str> = Map.new()
+    let d_add = compute_semantic_diff(before, empty_docs, after, empty_docs)
+    assert d_add.has_changes
+    assert d_add.layers.len() == 1u64 && d_add.layers[0].status == "added" && d_add.layers[0].layer_id == "lay-bg" && d_add.layers[0].kind == "page_layer"
+    let saw_title = false
+    let saw_ext = false
+    let saw_comp_added = false
+    for m in d_add.metadata {
+        if m.scope == "project" && m.field == "title" { saw_title = true }
+        if m.scope == "ext" && m.entity_id == "com.example.custom" && m.status == "added" { saw_ext = true }
+        if m.scope == "composition" && m.entity_id == "comp-static" && m.status == "added" { saw_comp_added = true }
+    }
+    assert saw_title && saw_ext && saw_comp_added
+
+    // Modify canvas background & width on existing static page, and verify removal diff too.
+    let edited = after.clone()
+    let .Some(mut_c) = edited.compositions.get_cloned("comp-static") else { assert false; return }
+    let .Static { pages: mut_pages } = mut_c.body else { assert false; return }
+    mut_pages[0].width = 1920u32
+    mut_pages[0].background = zonda.doc.ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8)
+    edited.compositions.insert("comp-static", zonda.doc.Composition { id: "comp-static", name: "Carousel", body: .Static { pages: move mut_pages } })
+    let d_canvas = compute_semantic_diff(after, empty_docs, edited, empty_docs)
+    let saw_dims = false
+    let saw_bg = false
+    for m in d_canvas.metadata {
+        if m.scope == "page" && m.field == "dimensions" { saw_dims = true }
+        if m.scope == "page" && m.field == "background" { saw_bg = true }
+    }
+    assert saw_dims && saw_bg
+
+    let d_rem = compute_semantic_diff(after, empty_docs, before, empty_docs)
+    assert d_rem.layers.len() == 1u64 && d_rem.layers[0].status == "removed" && d_rem.layers[0].layer_id == "lay-bg"
+
+    // Adding or removing an empty 0-layer Page inside an existing Static composition must report has_changes == true.
+    let with_empty_page = after.clone()
+    let .Some(sc) = with_empty_page.compositions.get_cloned("comp-static") else { assert false; return }
+    let .Static { pages: sc_pages } = sc.body else { assert false; return }
+    sc_pages.push(zonda.doc.Page {
+        id: "pg-empty", name: "Blank", width: 1080u32, height: 1080u32,
+        background: zonda.doc.ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8),
+        layers: [],
+    })
+    with_empty_page.compositions.insert("comp-static", zonda.doc.Composition {
+        id: "comp-static", name: "Carousel", body: .Static { pages: move sc_pages },
+    })
+    let d_add_pg = compute_semantic_diff(after, empty_docs, with_empty_page, empty_docs)
+    assert d_add_pg.has_changes && d_add_pg.metadata.len() == 1u64
+    assert d_add_pg.metadata[0].scope == "page" && d_add_pg.metadata[0].entity_id == "pg-empty"
+    assert d_add_pg.metadata[0].field == "page" && d_add_pg.metadata[0].status == "added"
+
+    let d_rem_pg = compute_semantic_diff(with_empty_page, empty_docs, after, empty_docs)
+    assert d_rem_pg.has_changes && d_rem_pg.metadata.len() == 1u64
+    assert d_rem_pg.metadata[0].scope == "page" && d_rem_pg.metadata[0].entity_id == "pg-empty"
+    assert d_rem_pg.metadata[0].field == "page" && d_rem_pg.metadata[0].status == "removed"
+}

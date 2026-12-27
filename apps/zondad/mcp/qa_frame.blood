@@ -1,0 +1,291 @@
+/// MCP execution for `render_frame` ROI `crop`/`zoom`/pixel stats and `diff_frames`
+/// (deliverable targets or project-contained PNG paths, SSIM, CIE76 ΔE, changed bbox, and
+/// optional `Before | After | 4x Diff` composite PNG).
+namespace zondad
+
+fn round_metric_4(x: f64) -> f64 {
+    if std.f64.is_finite(x) { std.f64.round(x * 10_000.0) / 10_000.0 } else { 0.0 }
+}
+
+fn round_metric_2(x: f64) -> f64 {
+    if std.f64.is_finite(x) { std.f64.round(x * 100.0) / 100.0 } else { 0.0 }
+}
+
+/// Resolves an existing regular file strictly inside canonical `project_dir`, rejecting
+/// traversal, NUL bytes, non-regular files, and symlinks escaping `project_dir`.
+fn resolve_project_contained_file(project_dir: str, raw_path: str) -> (str, str) needs { std.sys.Fs } fails { EditError } {
+    try { zonda.doc.validate_no_traversal_str(raw_path)? } catch { e => fail EditError.Doc(e) }
+    if zonda.doc.is_blank(raw_path) || raw_path.contains("\\") {
+        fail EditError.Doc(.PathTraversal { path: raw_path.clone() })
+    }
+    let root = try { zonda.doc.canonicalize_existing(project_dir)? } catch { e => fail EditError.Doc(e) }
+    let rel: str = if std.path.is_abs_in(std.path.host_flavor(), raw_path) {
+        let prefix = if root.ends_with("/") { root.clone() } else { "${root}/" }
+        if !raw_path.starts_with(prefix) {
+            fail EditError.Doc(.PathTraversal { path: raw_path.clone() })
+        }
+        "${raw_path[prefix.len()..raw_path.len()]}"
+    } else {
+        raw_path.clone()
+    }
+    if zonda.doc.is_blank(rel) {
+        fail EditError.Doc(.PathTraversal { path: raw_path.clone() })
+    }
+
+    let current = root.clone()
+    let norm_parts: Vec<str> = []
+    for part in rel.split("/") {
+        if part == "" || part == "." { continue }
+        if part == ".." { fail EditError.Doc(.PathTraversal { path: raw_path.clone() }) }
+        let candidate = std.path.join(current, part)
+        if (try link_kind(candidate)) is .Ok(.Symlink) {
+            fail EditError.Doc(.PathTraversal { path: raw_path.clone() })
+        }
+        let verified = try { zonda.doc.verify_existing_child_within_root(current, part)? } catch {
+            e => fail EditError.Doc(e)
+        }
+        let .Some(next) = verified else {
+            fail not_found("file `${raw_path}` not found inside project")
+        }
+        if !path_within_root(next, root) {
+            fail EditError.Doc(.PathTraversal { path: raw_path.clone() })
+        }
+        current = next
+        norm_parts.push(part.clone())
+    }
+    if norm_parts.is_empty() {
+        fail EditError.Doc(.PathTraversal { path: raw_path.clone() })
+    }
+    if !(link_kind(current)? is .File) {
+        fail turned_down("expected a regular file at `${raw_path}`")
+    }
+    (current, std.text.join(norm_parts, "/"))
+}
+
+fn load_project_contained_png(
+    folder: str,
+    raw_path: str,
+) -> (str, str, zonda.picture.RgbaImageBuffer) needs { std.sys.Fs } fails { EditError } {
+    let (real, rel) = resolve_project_contained_file(folder, raw_path)?
+    let .Some(bytes) = read_plain_file(real, MAX_CACHED_SNAPSHOT_PNG_BYTES) else {
+        fail turned_down("PNG `${raw_path}` exceeds size limit (${MAX_CACHED_SNAPSHOT_PNG_BYTES} bytes) or cannot be read safely")
+    }
+    let .Some((w, h)) = png_size(bytes.view_of()) else {
+        fail turned_down("`${raw_path}` is not a valid PNG image")
+    }
+    if w > MAX_CACHED_SNAPSHOT_DIMENSION || h > MAX_CACHED_SNAPSHOT_DIMENSION
+        || w.to_u64() * h.to_u64() > MAX_CACHED_SNAPSHOT_PIXELS
+    {
+        fail turned_down("PNG `${raw_path}` dimensions ${w}x${h} exceed QA limits")
+    }
+    let decoded = try { zonda.picture.decode_image_bytes_bounded(bytes.view_of())? } catch {
+        e => fail turned_down("failed to decode PNG `${raw_path}`: ${e.message()}")
+    }
+    (real, rel, move decoded)
+}
+
+fn pixel_stats_json(st: zonda.picture.PixelStats) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("width", st.width.to_u64())
+    w.field_u64("height", st.height.to_u64())
+    w.field_f64("luma_p10", round_metric_4(st.luma_p10))
+    w.field_f64("luma_p50", round_metric_4(st.luma_p50))
+    w.field_f64("luma_p90", round_metric_4(st.luma_p90))
+    w.field_f64("luma_p99", round_metric_4(st.luma_p99))
+    w.field_f64("mean_luma", round_metric_4(st.mean_luma))
+    w.field_f64("min_luma", round_metric_4(st.min_luma))
+    w.field_f64("max_luma", round_metric_4(st.max_luma))
+    w.key("dominant_hue_deg")
+    match st.dominant_hue_deg {
+        .Some(deg) => w.f64(round_metric_2(deg)),
+        .None => w.null(),
+    }
+    w.key("dominant_rgb")
+    w.begin_array()
+    w.u64(st.dominant_rgb[0].to_u64())
+    w.u64(st.dominant_rgb[1].to_u64())
+    w.u64(st.dominant_rgb[2].to_u64())
+    w.end_array()
+    w.field_str("dominant_hex", st.dominant_hex)
+    w.field_f64("mean_saturation", round_metric_4(st.mean_saturation))
+    w.field_f64("wcag_contrast_ratio", round_metric_2(st.wcag_contrast_ratio))
+    w.field_f64("wcag_peak_contrast_ratio", round_metric_2(st.wcag_peak_contrast_ratio))
+    w.end_object()
+    w.finish()
+}
+
+/// Runs `render_frame`, delegating unchanged when no ROI `crop`/`zoom`/`include_stats` are set,
+/// or applying bounded crop/zoom and pixel stats while writing ROI PNGs to `.zonda/cache/qa/`.
+fn render_frame_qa_answer(
+    folder: str,
+    project: zonda.doc.Project,
+    ask: RenderFrameAsk,
+    roi: RenderFrameRoi,
+) -> ToolAnswer needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Stdio,
+    render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, std.Unsafe
+} fails { EditError } {
+    if roi.is_plain() {
+        let plain = render_frame_tool_answer(folder, project, ask)?
+        return ToolAnswer { structured: plain.structured, image: plain.image }
+    }
+    let resolved = validated_deliverable_id(ask.deliverable_id)?
+    let rendered = render_one(folder, project, RenderFrameAsk {
+        deliverable_id: resolved.clone(),
+        target: ask.target,
+        show_safe_zones: ask.show_safe_zones,
+        snapshot_id: ask.snapshot_id.clone(),
+        project_dir: ask.project_dir.clone(),
+    })?
+    let src_w = rendered.width
+    let src_h = rendered.height
+    let pic = try {
+        zonda.picture.RgbaImageBuffer.new(
+            rendered.image.width,
+            rendered.image.height,
+            rendered.image.pixels.clone(),
+        )?
+    } catch { e => fail turned_down(e.message()) }
+
+    let cropped = match roi.crop {
+        .Some(rect) => {
+            try { rect.validate_against(src_w, src_h)? } catch {
+                _ => fail turned_down("crop rect (${rect.x}, ${rect.y}, ${rect.w}x${rect.h}) is out of bounds for ${src_w}x${src_h} frame")
+            }
+            try { zonda.picture.crop_rgba(pic, rect)? } catch { e => fail turned_down(e.message()) }
+        }
+        .None => move pic,
+    }
+    let stats_field = if roi.include_stats {
+        let st = try { zonda.picture.compute_pixel_stats(cropped)? } catch { e => fail turned_down(e.message()) }
+        ",\"stats\":${pixel_stats_json(st)}"
+    } else {
+        ""
+    }
+    let final_pic = if roi.zoom > 1u32 {
+        try { zonda.picture.zoom_rgba_nearest(cropped, roi.zoom)? } catch {
+            e => fail turned_down("ROI zoom ${roi.zoom}x rejected: ${e.message()}")
+        }
+    } else {
+        move cropped
+    }
+
+    let (out_w, out_h, out_png, out_rel, out_path, out_sha, inline_img, preview) =
+        if roi.crop.is_some() || roi.zoom > 1u32 {
+            let r_img = try {
+                render.RgbaImageBuffer.new(final_pic.width, final_pic.height, final_pic.pixels.clone())?
+            } catch { e => fail turned_down(e.message()) }
+            let png = try { render.encode_png_rgba8_bytes(r_img)? } catch {
+                e => fail turned_down(e.message())
+            }
+            let file_name = fresh_qa_filename(resolved, "roi-${target_tag(ask.target)}-z${roi.zoom}")?
+            let written = store_qa_png(folder, file_name, png.view_of())?
+            let sha = zonda.doc.sha256_bytes(png.view_of())
+            let (inl, prev) = inline_png(png, mut r_img)
+            (final_pic.width, final_pic.height, png, ".zonda/cache/qa/${file_name}", written, sha, inl, prev)
+        } else {
+            let (inl, prev) = inline_png(rendered.png_bytes, mut rendered.image)
+            (
+                rendered.width,
+                rendered.height,
+                rendered.png_bytes,
+                rendered.relative_path,
+                rendered.output_path,
+                rendered.sha256,
+                inl,
+                prev,
+            )
+        }
+
+    let crop_field = match roi.crop {
+        .Some(c) => ",\"crop\":{\"x\":${c.x},\"y\":${c.y},\"w\":${c.w},\"h\":${c.h}}",
+        .None => "",
+    }
+    let zoom_field = if roi.zoom > 1u32 || roi.crop.is_some() {
+        ",\"source_width\":${src_w},\"source_height\":${src_h},\"zoom\":${roi.zoom}"
+    } else {
+        ""
+    }
+    let diagnostics = std.text.join(rendered.diagnostics, ",")
+    let structured = "{\"composition_id\":${quoted(rendered.composition_id)},\"deliverable_id\":${quoted(resolved)},\"diagnostics\":[${diagnostics}],\"height\":${out_h},\"inline_image_omitted\":${bool_text(inline_img.is_none())},${preview}\"mime_type\":\"image/png\",\"output_path\":${quoted(out_path)},\"png_bytes\":${out_png.len()},\"project_dir\":${quoted(folder)},\"relative_path\":${quoted(out_rel)},\"sha256\":${quoted(out_sha)},\"show_safe_zones\":${bool_text(ask.show_safe_zones)},\"target\":${ask.target.encode_json()},\"width\":${out_w}${crop_field}${zoom_field}${stats_field}}"
+    ToolAnswer { structured, image: inline_img, typed: false }
+}
+
+/// Runs `diff_frames`: compares two rendered Deliverable frames or two project-contained PNGs,
+/// computing SSIM, CIE76 ΔE, RGB delta, PSNR, changed pixel pct & bbox, and optional composite PNG.
+fn diff_frames_answer(
+    folder: str,
+    project: zonda.doc.Project,
+    ask: DiffFramesAsk,
+) -> ToolAnswer needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Stdio,
+    render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, std.Unsafe
+} fails { EditError } {
+    let (before_buf, after_buf, source_json, slug) = match ask.source {
+        .Paths { before_path, after_path } => {
+            let (b_real, b_rel, b_img) = load_project_contained_png(folder, before_path)?
+            let (a_real, a_rel, a_img) = load_project_contained_png(folder, after_path)?
+            let meta = "\"mode\":\"paths\",\"before_path\":${quoted(b_real)},\"before_relative_path\":${quoted(b_rel)},\"after_path\":${quoted(a_real)},\"after_relative_path\":${quoted(a_rel)}"
+            (move b_img, move a_img, meta, "png-diff")
+        }
+        .Deliverable { deliverable_id, before, after, before_snapshot_id, after_snapshot_id } => {
+            let resolved = validated_deliverable_id(deliverable_id)?
+            let r_before = render_one(folder, project, RenderFrameAsk {
+                deliverable_id: resolved.clone(),
+                target: before,
+                show_safe_zones: false,
+                snapshot_id: before_snapshot_id.clone(),
+            })?
+            let r_after = render_one(folder, project, RenderFrameAsk {
+                deliverable_id: resolved.clone(),
+                target: after,
+                show_safe_zones: false,
+                snapshot_id: after_snapshot_id.clone(),
+            })?
+            let b_img = try {
+                zonda.picture.RgbaImageBuffer.new(r_before.image.width, r_before.image.height, r_before.image.pixels.clone())?
+            } catch { e => fail turned_down(e.message()) }
+            let a_img = try {
+                zonda.picture.RgbaImageBuffer.new(r_after.image.width, r_after.image.height, r_after.image.pixels.clone())?
+            } catch { e => fail turned_down(e.message()) }
+            let meta = "\"mode\":\"deliverable\",\"deliverable_id\":${quoted(resolved)},\"before_target\":${before.encode_json()},\"after_target\":${after.encode_json()},\"before_path\":${quoted(r_before.output_path)},\"after_path\":${quoted(r_after.output_path)}"
+            (move b_img, move a_img, meta, resolved)
+        }
+    }
+
+    let metrics = try { zonda.picture.compute_frame_diff(before_buf, after_buf, ask.threshold)? } catch {
+        e => fail turned_down(e.message())
+    }
+    let psnr_json = match metrics.psnr_db {
+        .Some(v) => std.json.encode(round_metric_2(v)),
+        .None => "null",
+    }
+    let bbox_json = match metrics.changed_bbox {
+        .Some(b) => "[${b[0]},${b[1]},${b[2]},${b[3]}]",
+        .None => "null",
+    }
+
+    let comp_fields = ""
+    let inline_img: Option<InlinePicture> = .None
+    if ask.write_composite {
+        let comp = try { zonda.picture.build_diff_composite(before_buf, after_buf, 4u32)? } catch {
+            e => fail turned_down(e.message())
+        }
+        let r_img = try { render.RgbaImageBuffer.new(comp.width, comp.height, comp.pixels.clone())? } catch {
+            e => fail turned_down(e.message())
+        }
+        let png = try { render.encode_png_rgba8_bytes(r_img)? } catch {
+            e => fail turned_down(e.message())
+        }
+        let file_name = fresh_qa_filename(slug, "diff")?
+        let out_path = store_qa_png(folder, file_name, png.view_of())?
+        let sha = zonda.doc.sha256_bytes(png.view_of())
+        let (inl, prev) = inline_png(png, mut r_img)
+        inline_img = inl
+        comp_fields = ",\"composite_path\":${quoted(out_path)},\"composite_relative_path\":${quoted(".zonda/cache/qa/${file_name}")},\"composite_width\":${comp.width},\"composite_height\":${comp.height},\"composite_png_bytes\":${png.len()},\"composite_sha256\":${quoted(sha)},\"inline_image_omitted\":${bool_text(inline_img.is_none())}${if prev != "" { ",${prev[0..prev.len() - 1]}" } else { "" }}"
+    }
+
+    let structured = "{\"project_dir\":${quoted(folder)},${source_json},\"width\":${metrics.width},\"height\":${metrics.height},\"identical\":${bool_text(metrics.identical)},\"threshold\":${metrics.threshold},\"ssim\":${round_metric_4(metrics.ssim)},\"mean_delta_e\":${round_metric_4(metrics.mean_delta_e)},\"max_delta_e\":${round_metric_4(metrics.max_delta_e)},\"mean_rgb_delta\":${round_metric_4(metrics.mean_rgb_delta)},\"max_rgb_delta\":${metrics.max_rgb_delta},\"psnr_db\":${psnr_json},\"changed_pixels\":${metrics.changed_pixels},\"total_pixels\":${metrics.total_pixels},\"changed_pct\":${round_metric_4(metrics.changed_pct)},\"changed_bbox\":${bbox_json}${comp_fields}}"
+    ToolAnswer { structured, image: inline_img, typed: false }
+}

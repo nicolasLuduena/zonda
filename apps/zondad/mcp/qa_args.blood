@@ -1,0 +1,241 @@
+/// Argument parsing and strict validation for creative-agent QA MCP tools:
+/// `render_frame` ROI (`crop`/`zoom`/`include_stats`), `diff_frames`,
+/// `inspect_timeline_diagnostics`, `inspect_export`, and `diff_snapshots`.
+namespace zondad
+
+/// Optional ROI crop, nearest-neighbor zoom (`1..=8`), and pixel stats flags for `render_frame`.
+@derive(Copy, Eq, Show)
+struct RenderFrameRoi {
+    crop: Option<zonda.picture.CropRect> = .None
+    zoom: u32 = 1u32
+    include_stats: bool = false
+}
+
+fn RenderFrameRoi.is_plain(r: RenderFrameRoi) -> bool {
+    r.crop is .None && r.zoom == 1u32 && !r.include_stats
+}
+
+/// Parses optional `crop`, `zoom`, and `include_stats` arguments for `render_frame`.
+fn parse_render_frame_roi(args: ToolArgs) -> RenderFrameRoi fails { Failure } {
+    let crop = parse_optional_crop(args)?
+    let zoom = args.whole("zoom", 1u32, zonda.picture.MAX_ROI_ZOOM)? ?? 1u32
+    let include_stats = args.flag("include_stats")?
+    RenderFrameRoi { crop, zoom, include_stats }
+}
+
+fn parse_optional_crop(args: ToolArgs) -> Option<zonda.picture.CropRect> fails { Failure } {
+    let .Some(raw) = args_non_null(args, "crop") else { return .None }
+    let r = zonda.doc.JsonReader.new(raw)
+    let obj = try { r.read_raw_map()? } catch {
+        _ => fail Failure { message: "argument `crop` must be a JSON object `{ x, y, w, h }`" }
+    }
+    ToolArgs { fields: obj.clone() }.only(["x", "y", "w", "h"])?
+    let x = parse_crop_u32(obj, "x", false)?
+    let y = parse_crop_u32(obj, "y", false)?
+    let w = parse_crop_u32(obj, "w", true)?
+    let h = parse_crop_u32(obj, "h", true)?
+    .Some(zonda.picture.CropRect { x, y, w, h })
+}
+
+fn parse_crop_u32(obj: Map<str, str>, field: str, positive: bool) -> u32 fails { Failure } {
+    let .Some(raw) = map_non_null(obj, field) else {
+        fail Failure { message: "argument `crop.${field}` is required" }
+    }
+    let v = raw_non_negative_usize(raw, "crop.${field}")?
+    if positive && v == 0u64 {
+        fail Failure { message: "argument `crop.${field}` must be greater than 0" }
+    }
+    if v > zonda.picture.MAX_CANVAS_DIMENSION.to_u64() {
+        fail Failure { message: "argument `crop.${field}` exceeds maximum canvas dimension (${zonda.picture.MAX_CANVAS_DIMENSION})" }
+    }
+    v.to_u32()
+}
+
+/// Source pair for `diff_frames`: either two rendered targets on a Deliverable or two PNG files.
+enum DiffFramesSource {
+    Deliverable {
+        deliverable_id: str
+        before: zonda.acp.RenderFrameTarget
+        after: zonda.acp.RenderFrameTarget
+        before_snapshot_id: Option<str>
+        after_snapshot_id: Option<str>
+    }
+    Paths {
+        before_path: str
+        after_path: str
+    }
+}
+
+struct DiffFramesAsk {
+    source: DiffFramesSource
+    threshold: u8
+    write_composite: bool
+}
+
+fn diff_frames_allowed_args() -> Vec<str> {
+    [
+        "deliverable_id", "before_ticks", "after_ticks", "before_target", "after_target",
+        "before_snapshot_id", "after_snapshot_id", "before_path", "after_path",
+        "threshold", "write_composite",
+    ]
+}
+
+fn parse_target_object(raw: str, name: str) -> zonda.acp.RenderFrameTarget fails { Failure } {
+    let r = zonda.doc.JsonReader.new(raw)
+    let obj = try { r.read_raw_map()? } catch {
+        _ => fail Failure { message: "argument `${name}` must be a JSON object" }
+    }
+    let kind: Option<str> = match obj.get_cloned("kind") {
+        .None => .None,
+        .Some(k) if k == "null" => .None,
+        .Some(k) if k.starts_with("\"") => .Some(argument_text(k, "${name}.kind")?),
+        .Some(_) => fail Failure { message: "argument `${name}.kind` must be a string (`page` or `tick`)" },
+    }
+    let has_page = map_non_null(obj, "page_index") is .Some(_)
+    let has_ticks = map_non_null(obj, "ticks") is .Some(_)
+    if has_page && has_ticks {
+        fail Failure { message: "argument `${name}` cannot contain both `page_index` and `ticks`" }
+    }
+    match kind {
+        .Some("page") => {
+            ToolArgs { fields: obj.clone() }.only(["kind", "page_index"])?
+            let .Some(v) = map_non_null(obj, "page_index") else {
+                fail Failure { message: "page target requires integer `${name}.page_index`" }
+            }
+            .Page { page_index: raw_non_negative_usize(v, "${name}.page_index")? }
+        }
+        .Some("tick") => {
+            ToolArgs { fields: obj.clone() }.only(["kind", "ticks"])?
+            let .Some(v) = map_non_null(obj, "ticks") else {
+                fail Failure { message: "tick target requires exact integer `${name}.ticks`" }
+            }
+            .Tick { ticks: raw_exact_ticks(v, "${name}.ticks")? }
+        }
+        .Some(other) => fail Failure { message: "unsupported `${name}.kind` `${other}` (expected `page` or `tick`)" },
+        .None => {
+            if map_non_null(obj, "page_index") is .Some(v) {
+                ToolArgs { fields: obj.clone() }.only(["kind", "page_index"])?
+                return .Page { page_index: raw_non_negative_usize(v, "${name}.page_index")? }
+            }
+            if map_non_null(obj, "ticks") is .Some(v) {
+                ToolArgs { fields: obj.clone() }.only(["kind", "ticks"])?
+                return .Tick { ticks: raw_exact_ticks(v, "${name}.ticks")? }
+            }
+            fail Failure { message: "argument `${name}` must specify `page_index` or `ticks`" }
+        }
+    }
+}
+
+/// Parses and validates arguments for `diff_frames`.
+fn diff_frames_in(args: ToolArgs) -> DiffFramesAsk fails { Failure } {
+    let threshold = (args.whole("threshold", 0u32, 255u32)? ?? 0u32).to_u8()
+    let write_composite = args.flag("write_composite")?
+
+    let before_path = args.text("before_path")?
+    let after_path = args.text("after_path")?
+    let deliverable_id = args.text("deliverable_id")?
+    let before_ticks = args.ticks("before_ticks")?
+    let after_ticks = args.ticks("after_ticks")?
+    let before_target_raw = args_non_null(args, "before_target")
+    let after_target_raw = args_non_null(args, "after_target")
+    let before_snap = args.text("before_snapshot_id")?
+    let after_snap = args.text("after_snapshot_id")?
+
+    let has_paths = before_path.is_some() || after_path.is_some()
+    let has_deliv = deliverable_id.is_some() || before_ticks.is_some() || after_ticks.is_some()
+        || before_target_raw.is_some() || after_target_raw.is_some()
+        || before_snap.is_some() || after_snap.is_some()
+
+    if has_paths && has_deliv {
+        fail Failure { message: "specify either `before_path`/`after_path` or `deliverable_id` frame targets, not both" }
+    }
+    if has_paths {
+        let .Some(bp) = before_path else { fail Failure { message: "missing required string argument `before_path`" } }
+        let .Some(ap) = after_path else { fail Failure { message: "missing required string argument `after_path`" } }
+        no_traversal(bp)?
+        no_traversal(ap)?
+        return DiffFramesAsk {
+            source: .Paths { before_path: bp, after_path: ap },
+            threshold,
+            write_composite,
+        }
+    }
+    let .Some(did) = deliverable_id else {
+        fail Failure { message: "diff_frames requires either `before_path` + `after_path` or `deliverable_id` with frame targets" }
+    }
+    let before_target: zonda.acp.RenderFrameTarget = match (before_target_raw, before_ticks) {
+        (.Some(_), .Some(_)) => fail Failure { message: "specify either `before_target` or `before_ticks`, not both" },
+        (.Some(raw), .None) => parse_target_object(raw, "before_target")?,
+        (.None, .Some(t)) => .Tick { ticks: t },
+        (.None, .None) => fail Failure { message: "diff_frames requires `before_ticks` or `before_target`" },
+    }
+    let after_target: zonda.acp.RenderFrameTarget = match (after_target_raw, after_ticks) {
+        (.Some(_), .Some(_)) => fail Failure { message: "specify either `after_target` or `after_ticks`, not both" },
+        (.Some(raw), .None) => parse_target_object(raw, "after_target")?,
+        (.None, .Some(t)) => .Tick { ticks: t },
+        (.None, .None) => fail Failure { message: "diff_frames requires `after_ticks` or `after_target`" },
+    }
+    DiffFramesAsk {
+        source: .Deliverable {
+            deliverable_id: did,
+            before: before_target,
+            after: after_target,
+            before_snapshot_id: before_snap,
+            after_snapshot_id: after_snap,
+        },
+        threshold,
+        write_composite,
+    }
+}
+
+struct TimelineDiagnosticsAsk {
+    deliverable_id: str
+    start_ticks: Option<i64>
+    end_ticks: Option<i64>
+    max_samples: Option<u64>
+}
+
+fn timeline_diagnostics_in(args: ToolArgs) -> TimelineDiagnosticsAsk fails { Failure } {
+    let deliverable_id = args.needed("deliverable_id")?
+    let start_ticks = args.ticks("start_ticks")?
+    let end_ticks = args.ticks("end_ticks")?
+    let max_samples: Option<u64> = match args.whole("max_samples", 4u32, zonda.diagnostics.MAX_TEMPORAL_SAMPLES.to_u32())? {
+        .Some(v) => .Some(v.to_u64()),
+        .None => .None,
+    }
+    TimelineDiagnosticsAsk { deliverable_id, start_ticks, end_ticks, max_samples }
+}
+
+struct InspectExportAsk {
+    path: str
+    max_video_frames: Option<u64>
+    max_audio_seconds: Option<u64>
+}
+
+fn inspect_export_in(args: ToolArgs) -> InspectExportAsk fails { Failure } {
+    let path = args.needed("path")?
+    if zonda.doc.is_blank(path) {
+        fail Failure { message: "argument `path` cannot be empty" }
+    }
+    no_traversal(path)?
+    let max_video_frames: Option<u64> = match args.whole("max_video_frames", 1u32, export.MAX_INSPECT_VIDEO_FRAMES.to_u32())? {
+        .Some(v) => .Some(v.to_u64()),
+        .None => .None,
+    }
+    let max_audio_seconds: Option<u64> = match args.whole("max_audio_seconds", 1u32, export.MAX_INSPECT_AUDIO_SECONDS.to_u32())? {
+        .Some(v) => .Some(v.to_u64()),
+        .None => .None,
+    }
+    InspectExportAsk { path, max_video_frames, max_audio_seconds }
+}
+
+struct DiffSnapshotsAsk {
+    from_snapshot_id: str
+    to_snapshot_id: Option<str>
+}
+
+fn diff_snapshots_in(args: ToolArgs) -> DiffSnapshotsAsk fails { Failure } {
+    let from_snapshot_id = args.needed("from_snapshot_id")?
+    let to_snapshot_id = args.text("to_snapshot_id")?
+    DiffSnapshotsAsk { from_snapshot_id, to_snapshot_id }
+}

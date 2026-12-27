@@ -1,0 +1,174 @@
+/// MCP execution for `inspect_timeline_diagnostics`, `inspect_export`, and `diff_snapshots`.
+namespace zondad
+
+fn temporal_diagnostic_to_json(d: zonda.diagnostics.TemporalDiagnostic) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("kind", d.kind)
+    w.field_str("severity", d.severity)
+    w.field_i64("tick", d.tick)
+    if d.end_tick is .Some(et) { w.field_i64("end_tick", et) }
+    if d.layer_id is .Some(lid) { w.field_str("layer_id", lid) }
+    if d.other_layer_id is .Some(oid) { w.field_str("other_layer_id", oid) }
+    if d.metric is .Some(m) { w.field_f64("metric", m) }
+    w.field_str("message", d.message)
+    w.end_object()
+    w.finish()
+}
+
+fn scout_picks_to_json(sc: zonda.diagnostics.ScoutPicks) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("tightest_tick")
+    match sc.tightest_tick { .Some(v) => w.i64(v), .None => w.null() }
+    w.key("tightest_margin_px")
+    match sc.tightest_margin_px { .Some(v) => w.f64(v), .None => w.null() }
+    w.key("tightest_layer_id")
+    match sc.tightest_layer_id { .Some(v) => w.str(v), .None => w.null() }
+    w.key("fastest_tick")
+    match sc.fastest_tick { .Some(v) => w.i64(v), .None => w.null() }
+    w.key("fastest_step_px")
+    match sc.fastest_step_px { .Some(v) => w.f64(v), .None => w.null() }
+    w.key("fastest_layer_id")
+    match sc.fastest_layer_id { .Some(v) => w.str(v), .None => w.null() }
+    w.key("cut_ticks")
+    w.begin_array()
+    for t in sc.cut_ticks { w.i64(t) }
+    w.end_array()
+    w.key("issue_ticks")
+    w.begin_array()
+    for t in sc.issue_ticks { w.i64(t) }
+    w.end_array()
+    w.key("recommended_ticks")
+    w.begin_array()
+    for t in sc.recommended_ticks { w.i64(t) }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Runs pure CPU temporal lint + Scout ticks across a timed Deliverable.
+fn timeline_diagnostics_answer(
+    folder: str,
+    project: zonda.doc.Project,
+    ask: TimelineDiagnosticsAsk,
+) -> ToolAnswer needs { std.sys.Fs, text.TextFfi } fails { EditError } {
+    let deliverable_id = validated_deliverable_id(ask.deliverable_id)?
+    let (composition_id, _) = timed_composition(project, deliverable_id)?
+    let (fonts, cache) = load_project_fonts(folder, project)
+    let engine = std.sync.Mutex.new(text.TextEngine.with_project_fonts(fonts, cache))
+    defer {
+        let e = std.sync.Mutex.into_inner(move engine)
+        e.close()
+    }
+    let cfg = zonda.diagnostics.TemporalDiagnosticsConfig {
+        start_ticks: ask.start_ticks,
+        end_ticks: ask.end_ticks,
+        max_samples: ask.max_samples ?? zonda.diagnostics.DEFAULT_TEMPORAL_SAMPLES,
+        safe_zones: applied_safe_zones(project, composition_id)?,
+    }
+    let report = try {
+        zonda.diagnostics.evaluate_timeline_diagnostics(
+            project,
+            deliverable_id,
+            cfg,
+            { text, language, style => measure_text_for_diagnostics(engine, text, language, style)? },
+            { caption => measure_caption_for_diagnostics(engine, caption)? },
+        )?
+    } catch {
+        e => fail turned_down(e.message()),
+    }
+    let diags: Vec<str> = []
+    for d in report.diagnostics { diags.push(temporal_diagnostic_to_json(d)) }
+    let structured = "{\"project_dir\":${quoted(folder)},\"deliverable_id\":${quoted(deliverable_id)},\"composition_id\":${quoted(report.composition_id)},\"width\":${report.canvas_width},\"height\":${report.canvas_height},\"start_ticks\":${report.start_ticks},\"end_ticks\":${report.end_ticks},\"duration_ticks\":${report.duration_ticks},\"frame_step_ticks\":${report.frame_step_ticks},\"sampled_frames\":${report.sampled_frames},\"diagnostics\":[${std.text.join(diags, ",")}],\"total_count\":${report.total_count},\"truncated\":${bool_text(report.truncated)},\"scout\":${scout_picks_to_json(report.scout)}}"
+    ToolAnswer { structured, typed: false }
+}
+
+/// Runs post-encode MP4 QA (`inspect_export`) on a project-contained media file safely via `media_open`.
+fn inspect_export_answer(
+    folder: str,
+    ask: InspectExportAsk,
+) -> ToolAnswer needs { std.sys.Fs, frames.FramesFfi, mix.MixFfi } fails { EditError } {
+    let (real_path, rel_path) = resolve_project_contained_file(folder, ask.path)?
+    let base_cfg = export.QaConfig.default()
+    let cfg = export.QaConfig {
+        max_video_frames: ask.max_video_frames ?? base_cfg.max_video_frames,
+        max_audio_seconds: ask.max_audio_seconds ?? base_cfg.max_audio_seconds,
+        ..base_cfg
+    }
+    let report = try { export.inspect_exported_mp4(real_path, cfg)? } catch {
+        export.ExportError.Doc(e) => fail EditError.Doc(e),
+        e => fail turned_down(e.message()),
+    }
+    let raw = report.to_json()
+    let structured = "{\"project_dir\":${quoted(folder)},\"relative_path\":${quoted(rel_path)},${raw[1..raw.len()]}"
+    ToolAnswer { structured, typed: false }
+}
+
+struct SnapshotState {
+    ref_label: str
+    revision: u64
+    project: zonda.doc.Project
+    copy_docs: Map<str, str>
+}
+
+fn load_snapshot_state(
+    folder: str,
+    store: zonda.engine.ProjectStore,
+    raw_ref: str,
+) -> SnapshotState needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
+    if raw_ref == "current" || raw_ref == "live" {
+        return SnapshotState {
+            ref_label: "current",
+            revision: store.revision(),
+            project: store.project(),
+            copy_docs: store.copy_docs(),
+        }
+    }
+    let id = if raw_ref == "latest" {
+        let listed = try { zonda.snapshots.list_snapshots(folder)? } catch { e => fail EditError.Snapshot(e) }
+        if listed.is_empty() { fail not_found("no snapshots found in `.zonda/history.db`") }
+        listed[0].snapshot_id.clone()
+    } else {
+        try { zonda.snapshots.validate_snapshot_id(raw_ref)? } catch {
+            e => fail turned_down(zonda.snapshots.error_message(e))
+        }
+    }
+    let loaded = try {
+        zonda.snapshots.load_snapshot(folder, id, zonda.snapshots.ParseLimits.default())?
+    } catch {
+        zonda.snapshots.SnapshotError.SnapshotNotFound { .. } => fail not_found("snapshot `${id}` not found"),
+        e => fail EditError.Snapshot(e),
+    }
+    let project = try {
+        zonda.doc.Project.from_json_bytes(std.bytes.of_str(loaded.project_json))?
+    } catch {
+        e => fail turned_down(e.message())
+    }
+    SnapshotState {
+        ref_label: id,
+        revision: loaded.metadata.revision,
+        project: move project,
+        copy_docs: loaded.copy_docs,
+    }
+}
+
+/// Compares two snapshots (or a snapshot against `"current"` live project state) semantically.
+fn diff_snapshots_answer(
+    folder: str,
+    store: zonda.engine.ProjectStore,
+    ask: DiffSnapshotsAsk,
+) -> ToolAnswer needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
+    let from_state = load_snapshot_state(folder, store, ask.from_snapshot_id)?
+    let to_ref = ask.to_snapshot_id ?? "current"
+    let to_state = load_snapshot_state(folder, store, to_ref)?
+    let diff = zonda.snapshots.compute_semantic_diff(
+        from_state.project,
+        from_state.copy_docs,
+        to_state.project,
+        to_state.copy_docs,
+    )
+    let raw = diff.to_json()
+    let structured = "{\"project_dir\":${quoted(folder)},\"from_snapshot_id\":${quoted(from_state.ref_label)},\"to_snapshot_id\":${quoted(to_state.ref_label)},\"from_revision\":${from_state.revision},\"to_revision\":${to_state.revision},${raw[1..raw.len()]}"
+    ToolAnswer { structured, typed: false }
+}

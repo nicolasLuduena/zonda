@@ -1,0 +1,742 @@
+/// Pure CPU sliding-window temporal lint and Scout tick selection for timed Deliverables
+/// (`inspect_timeline_diagnostics`), running without GPU rendering or media decoding.
+namespace zonda.diagnostics
+
+/// Maximum number of temporal diagnostics returned per report.
+pub const MAX_TEMPORAL_DIAGNOSTICS: u64 = 64u64
+/// Default number of timeline frames evaluated when `max_samples` is omitted.
+pub const DEFAULT_TEMPORAL_SAMPLES: u64 = 120u64
+/// Hard upper bound on sampled frames per call to keep CPU inspection bounded and fast.
+pub const MAX_TEMPORAL_SAMPLES: u64 = 360u64
+/// Maximum recommended Scout ticks returned (matches `render_contact_sheet`'s 25-tile limit).
+pub const MAX_SCOUT_RECOMMENDED_TICKS: u64 = 25u64
+/// Maximum cut or issue ticks listed in `ScoutPicks`.
+const MAX_SCOUT_LIST_TICKS: u64 = 32u64
+const TICKS_PER_SEC: i64 = zonda.time.TICKS_PER_SECOND
+
+@derive(Copy, Eq, Show)
+priv struct RectBox {
+    min_x: f64
+    min_y: f64
+    max_x: f64
+    max_y: f64
+}
+
+priv struct TrackedItem {
+    id: str
+    kind: str
+    cx: f64
+    cy: f64
+    opacity: f32
+    rect: RectBox
+    color: Option<zonda.doc.ColorRgba> = .None
+    font_size: f32 = 0.0f32
+    font_weight: u16 = 400u16
+}
+
+priv struct FrameSnapshot {
+    tick: i64
+    items: Vec<TrackedItem>
+    mean_luma: f64
+    has_visual: bool
+}
+
+priv struct TemporalCollector {
+    items: Vec<TemporalDiagnostic>
+    max_items: u64
+    total: u64
+    truncated: bool
+    issue_ticks: Vec<i64>
+}
+
+priv fn TemporalCollector.new(max_items: u64) -> TemporalCollector {
+    TemporalCollector {
+        items: [],
+        max_items: if max_items == 0u64 { MAX_TEMPORAL_DIAGNOSTICS } else { max_items },
+        total: 0u64,
+        truncated: false,
+        issue_ticks: [],
+    }
+}
+
+priv fn TemporalCollector.push(mut c: TemporalCollector, d: TemporalDiagnostic) {
+    c.total += 1u64
+    if !c.issue_ticks.contains(d.tick) && c.issue_ticks.len() < MAX_SCOUT_LIST_TICKS {
+        c.issue_ticks.push(d.tick)
+    }
+    if c.items.len() < c.max_items {
+        c.items.push(d.clone())
+    } else {
+        c.truncated = true
+    }
+}
+
+priv fn srgb_f32_to_linear(c: f32) -> f64 {
+    let x = std.f64.clamp(c.to_f64(), 0.0, 1.0)
+    if x <= 0.04045 { x / 12.92 } else { std.f64.pow((x + 0.055) / 1.055, 2.4) }
+}
+
+priv fn color_relative_luma(c: zonda.doc.ColorRgba) -> f64 {
+    0.2126 * srgb_f32_to_linear(c.r) + 0.7152 * srgb_f32_to_linear(c.g) + 0.0722 * srgb_f32_to_linear(c.b)
+}
+
+priv fn blend_color_over(bg: zonda.doc.ColorRgba, fg: zonda.doc.ColorRgba, opacity: f32) -> zonda.doc.ColorRgba {
+    let a = std.f64.clamp(fg.a.to_f64() * opacity.to_f64(), 0.0, 1.0)
+    let inv = 1.0 - a
+    zonda.doc.ColorRgba {
+        r: (fg.r.to_f64() * a + bg.r.to_f64() * inv).to_f32(),
+        g: (fg.g.to_f64() * a + bg.g.to_f64() * inv).to_f32(),
+        b: (fg.b.to_f64() * a + bg.b.to_f64() * inv).to_f32(),
+        a: 1.0f32,
+    }
+}
+
+priv fn wcag_contrast(l1: f64, l2: f64) -> f64 {
+    let hi = std.f64.max(l1, l2)
+    let lo = std.f64.min(l1, l2)
+    (hi + 0.05) / (lo + 0.05)
+}
+
+priv fn frame_step_for_timeline(timeline: zonda.doc.Timeline) -> i64 {
+    let num = timeline.frame_rate.num.to_i64()
+    let den = timeline.frame_rate.den.to_i64()
+    if num > 0i64 && den > 0i64 {
+        let step = (TICKS_PER_SEC / num) * den
+        if step > 0i64 { return step }
+    }
+    TICKS_PER_SEC / 30i64
+}
+
+priv fn push_unique_in_range(mut dst: Vec<i64>, tick: i64, from: i64, to: i64) {
+    if tick < from || tick >= to { return }
+    if !dst.contains(tick) { dst.push(tick) }
+}
+
+priv fn collect_cut_and_keyframe_ticks(
+    project: zonda.doc.Project,
+    composition_id: str,
+    timeline: zonda.doc.Timeline,
+    from: i64,
+    to: i64,
+) -> (Vec<i64>, Vec<i64>) {
+    let cuts: Vec<i64> = []
+    let keys: Vec<i64> = []
+    for track in timeline.tracks {
+        if !track.visible { continue }
+        for clip in track.clips {
+            let start = clip.timeline_in.as_i64()
+            let end = start + clip.duration.as_i64()
+            push_unique_in_range(mut cuts, start, from, to)
+            if end > from && end < to {
+                push_unique_in_range(mut cuts, end, from, to)
+            }
+        }
+    }
+    for ts in project.timed_shapes_for(composition_id) {
+        if !ts.visible { continue }
+        let start = ts.timeline_in.as_i64()
+        let end = start + ts.duration.as_i64()
+        push_unique_in_range(mut cuts, start, from, to)
+        if end > from && end < to { push_unique_in_range(mut cuts, end, from, to) }
+        let k = ts.keyframes
+        for kf in k.x { push_unique_in_range(mut keys, start + kf.at.as_i64(), from, to) }
+        for kf in k.y { push_unique_in_range(mut keys, start + kf.at.as_i64(), from, to) }
+        for kf in k.scale_x { push_unique_in_range(mut keys, start + kf.at.as_i64(), from, to) }
+        for kf in k.scale_y { push_unique_in_range(mut keys, start + kf.at.as_i64(), from, to) }
+        for kf in k.rotation { push_unique_in_range(mut keys, start + kf.at.as_i64(), from, to) }
+        for kf in k.opacity { push_unique_in_range(mut keys, start + kf.at.as_i64(), from, to) }
+        for kf in k.fill_color { push_unique_in_range(mut keys, start + kf.at.as_i64(), from, to) }
+    }
+    for tt in project.timed_texts_for(composition_id) {
+        if !tt.visible { continue }
+        let start = tt.timeline_in.as_i64()
+        let end = start + tt.duration.as_i64()
+        push_unique_in_range(mut cuts, start, from, to)
+        if end > from && end < to { push_unique_in_range(mut cuts, end, from, to) }
+    }
+    cuts.sort()
+    keys.sort()
+    (cuts, keys)
+}
+
+priv fn build_sample_schedule(
+    from: i64,
+    to: i64,
+    dt: i64,
+    cuts: [i64],
+    keys: [i64],
+    max_samples: u64,
+) -> Vec<i64> {
+    let cap = std.num.clamp<u64>(max_samples, 4u64, MAX_TEMPORAL_SAMPLES)
+    let span = to - from
+    let total_frames = ((span + dt - 1i64) / dt).to_u64()
+    if total_frames <= cap {
+        let all: Vec<i64> = []
+        let t = from
+        while t < to && all.len() < cap {
+            all.push(t)
+            t += dt
+        }
+        return all
+    }
+
+    let ticks: Vec<i64> = []
+    push_unique_in_range(mut ticks, from, from, to)
+    push_unique_in_range(mut ticks, to - 1i64, from, to)
+
+    // Prioritize cut boundaries (and immediate neighbor frames) and keyframe ticks.
+    for c in cuts {
+        if ticks.len() >= cap / 2u64 { break }
+        push_unique_in_range(mut ticks, c - dt, from, to)
+        push_unique_in_range(mut ticks, c, from, to)
+        push_unique_in_range(mut ticks, c + dt, from, to)
+    }
+    for k in keys {
+        if ticks.len() >= (cap * 3u64) / 4u64 { break }
+        push_unique_in_range(mut ticks, k - dt, from, to)
+        push_unique_in_range(mut ticks, k, from, to)
+        push_unique_in_range(mut ticks, k + dt, from, to)
+    }
+
+    // Fill remaining budget with evenly spaced frames across [from, to).
+    let rem = if cap > ticks.len() { cap - ticks.len() } else { 0u64 }
+    if rem > 0u64 {
+        let steps = std.num.max<i64>(rem.to_i64(), 1i64)
+        for i in 0..rem.to_i64() {
+            let t = from + ((span - 1i64) * i) / steps
+            push_unique_in_range(mut ticks, t, from, to)
+            if ticks.len() >= cap { break }
+        }
+    }
+    ticks.sort()
+    ticks
+}
+
+priv fn transform_box(tx: zonda.doc.Transform2D, w: f64, h: f64) -> RectBox {
+    let hw = 0.5 * std.f64.abs(w * tx.scale_x.to_f64())
+    let hh = 0.5 * std.f64.abs(h * tx.scale_y.to_f64())
+    let rad = tx.rotation_deg.to_f64() * std.f64.PI / 180.0
+    let (s_raw, c_raw) = std.f64.sin_cos(rad)
+    let c = std.f64.abs(c_raw)
+    let s = std.f64.abs(s_raw)
+    let rx = hw * c + hh * s
+    let ry = hw * s + hh * c
+    let cx = tx.x.to_f64()
+    let cy = tx.y.to_f64()
+    RectBox { min_x: cx - rx, min_y: cy - ry, max_x: cx + rx, max_y: cy + ry }
+}
+
+priv fn shape_local_size(g: zonda.doc.ShapeGeometry) -> (f64, f64) {
+    match g {
+        .Rect { width, height, .. } => (width.to_f64(), height.to_f64()),
+        .Ellipse { width, height } => (width.to_f64(), height.to_f64()),
+        .Line { x2, y2 } => (std.f64.max(std.f64.abs(x2.to_f64()), 1.0), std.f64.max(std.f64.abs(y2.to_f64()), 1.0)),
+    }
+}
+
+priv fn shape_solid_color(fill: zonda.doc.ShapeFill) -> Option<zonda.doc.ColorRgba> {
+    match fill {
+        .Solid(c) => .Some(c),
+        .LinearGradient { stops, .. } if !stops.is_empty() => .Some(stops[0].color),
+        _ => .None,
+    }
+}
+
+priv fn rect_contains(r: RectBox, x: f64, y: f64) -> bool {
+    x >= r.min_x && x <= r.max_x && y >= r.min_y && y <= r.max_y
+}
+
+priv fn unwrap_visual_source(layer: zonda.doc.EvaluatedLayer) -> Option<zonda.doc.EvaluatedVisualSource> {
+    match layer {
+        .Image(it) => .Some(.Image(it.clone())),
+        .Video(it) => .Some(.Video(it.clone())),
+        .Text(it) => .Some(.Text(it.clone())),
+        .Caption(it) => .Some(.Caption(it.clone())),
+        .Shape(it) => .Some(.Shape(it.clone())),
+        .Filtered(it) => .Some(it.source.clone()),
+        .Transition(it) => .Some(it.to.source.clone()),
+        .Audio(_) => .None,
+    }
+}
+
+priv fn extract_frame_snapshot(
+    frame: zonda.doc.EvaluatedFrame,
+    measure_text: |str, str, zonda.doc.TextStyle| -> zonda.doc.TextMeasurement fails E,
+    measure_caption: |zonda.doc.EvaluatedCaptionLayer| -> zonda.doc.TextMeasurement fails E,
+) -> FrameSnapshot fails { E } {
+    let items: Vec<TrackedItem> = []
+    let canvas_area = std.f64.max(frame.canvas_width.to_f64() * frame.canvas_height.to_f64(), 1.0)
+    let eff_bg = frame.background
+    let has_visual = false
+
+    for layer in frame.layers {
+        let .Some(vis) = unwrap_visual_source(layer) else { continue }
+        match vis {
+            .Image(im) => {
+                if im.opacity > 0.01f32 { has_visual = true }
+                let rect = transform_box(im.transform, im.source_width.to_f64(), im.source_height.to_f64())
+                items.push(TrackedItem {
+                    id: im.layer_id.clone(), kind: "image",
+                    cx: im.transform.x.to_f64(), cy: im.transform.y.to_f64(),
+                    opacity: im.opacity, rect,
+                })
+            },
+            .Video(vid) => {
+                if vid.opacity > 0.01f32 { has_visual = true }
+                let rect = transform_box(vid.transform, vid.source_width.to_f64(), vid.source_height.to_f64())
+                items.push(TrackedItem {
+                    id: vid.clip_id.clone(), kind: "video",
+                    cx: vid.transform.x.to_f64(), cy: vid.transform.y.to_f64(),
+                    opacity: vid.opacity, rect,
+                })
+            },
+            .Shape(sh) => {
+                if sh.opacity > 0.01f32 { has_visual = true }
+                let (sw, sh_h) = shape_local_size(sh.shape.geometry)
+                let rect = transform_box(sh.transform, sw, sh_h)
+                let col = shape_solid_color(sh.shape.fill)
+                if col is .Some(c) && sh.opacity > 0.01f32 {
+                    let area = std.f64.max(rect.max_x - rect.min_x, 0.0) * std.f64.max(rect.max_y - rect.min_y, 0.0)
+                    if area >= canvas_area * 0.25 {
+                        eff_bg = blend_color_over(eff_bg, c, sh.opacity)
+                    }
+                }
+                items.push(TrackedItem {
+                    id: sh.layer_id.clone(), kind: "shape",
+                    cx: sh.transform.x.to_f64(), cy: sh.transform.y.to_f64(),
+                    opacity: sh.opacity, rect, color: col,
+                })
+            },
+            .Text(txt) => {
+                if txt.opacity > 0.01f32 { has_visual = true }
+                let m = measure_text(txt.text, txt.language, txt.style)?
+                let rect = transform_box(txt.transform, m.size[0].to_f64(), m.size[1].to_f64())
+                items.push(TrackedItem {
+                    id: txt.layer_id.clone(), kind: "text",
+                    cx: txt.transform.x.to_f64(), cy: txt.transform.y.to_f64(),
+                    opacity: txt.opacity, rect, color: .Some(txt.style.color),
+                    font_size: txt.style.font_size, font_weight: txt.style.font_weight,
+                })
+            },
+            .Caption(cap) => {
+                if cap.opacity > 0.01f32 { has_visual = true }
+                let m = measure_caption(cap)?
+                let rect = transform_box(cap.transform, m.size[0].to_f64(), m.size[1].to_f64())
+                let cap_id = cap.active_clip_id ?? cap.track_id.clone()
+                items.push(TrackedItem {
+                    id: cap_id, kind: "caption",
+                    cx: cap.transform.x.to_f64(), cy: cap.transform.y.to_f64(),
+                    opacity: cap.opacity, rect, color: .Some(cap.base_color),
+                    font_size: cap.font_size, font_weight: 700u16,
+                })
+            },
+        }
+    }
+
+    FrameSnapshot {
+        tick: frame.time.as_i64(),
+        items: move items,
+        mean_luma: color_relative_luma(eff_bg),
+        has_visual,
+    }
+}
+
+priv fn find_item(items: [TrackedItem], id: str) -> Option<TrackedItem> {
+    for it in items {
+        if it.id == id { return .Some(it.clone()) }
+    }
+    .None
+}
+
+priv fn crosses_cut(prev_tick: i64, cur_tick: i64, cuts: [i64]) -> bool {
+    for c in cuts {
+        if c > prev_tick && c <= cur_tick { return true }
+    }
+    false
+}
+
+priv fn check_text_contrast(
+    snap: FrameSnapshot,
+    bg: zonda.doc.ColorRgba,
+    mut col: TemporalCollector,
+) {
+    for i in 0..snap.items.len() {
+        let it = snap.items[i]
+        if it.kind != "text" && it.kind != "caption" { continue }
+        if it.opacity < 0.25f32 { continue }
+        let .Some(fg) = it.color else { continue }
+        // Composite background plus any earlier shapes covering the text center.
+        let under = bg
+        for j in 0..i {
+            let prev = snap.items[j]
+            if prev.kind == "shape" && prev.opacity > 0.01f32 && rect_contains(prev.rect, it.cx, it.cy) {
+                if prev.color is .Some(sc) {
+                    under = blend_color_over(under, sc, prev.opacity)
+                }
+            }
+        }
+        let eff_fg = blend_color_over(under, fg, it.opacity)
+        let ratio = wcag_contrast(color_relative_luma(eff_fg), color_relative_luma(under))
+        let is_large = it.font_size >= 24.0f32 || (it.font_weight >= 700u16 && it.font_size >= 18.67f32)
+        let min_ratio = if is_large { 3.0 } else { 4.5 }
+        if ratio < min_ratio {
+            col.push(TemporalDiagnostic {
+                kind: "low_contrast",
+                severity: "warning",
+                tick: snap.tick,
+                layer_id: .Some(it.id.clone()),
+                metric: .Some(std.f64.round(ratio * 100.0) / 100.0),
+                message: "${it.kind} `${it.id}` WCAG contrast ${std.f64.round(ratio * 100.0) / 100.0}:1 is below ${min_ratio}:1",
+            })
+        }
+    }
+}
+
+priv fn push_layout_findings(
+    tick: i64,
+    report: LayoutDiagnosticReport,
+    mut col: TemporalCollector,
+) {
+    for d in report.diagnostics {
+        match d {
+            .TextShapeCollision { layer_id, other_layer_id, overlap_ratio, .. } => {
+                col.push(TemporalDiagnostic {
+                    kind: "text_collision",
+                    severity: "error",
+                    tick,
+                    layer_id: .Some(layer_id.clone()),
+                    other_layer_id: .Some(other_layer_id.clone()),
+                    metric: .Some(overlap_ratio.to_f64()),
+                    message: "layer `${layer_id}` overlaps `${other_layer_id}`",
+                })
+            },
+            .OutOfBounds { layer_id, edge, overshoot_px } => {
+                col.push(TemporalDiagnostic {
+                    kind: "out_of_bounds",
+                    severity: "error",
+                    tick,
+                    layer_id: .Some(layer_id.clone()),
+                    metric: .Some(overshoot_px.to_f64()),
+                    message: "layer `${layer_id}` clips past ${edge.as_str()} edge by ${overshoot_px} px",
+                })
+            },
+            .SafeZoneViolation { layer_id, zone_kind, overlap_px } => {
+                col.push(TemporalDiagnostic {
+                    kind: "safe_zone_violation",
+                    severity: "warning",
+                    tick,
+                    layer_id: .Some(layer_id.clone()),
+                    metric: .Some(overlap_px.to_f64()),
+                    message: "layer `${layer_id}` exceeds ${zone_kind.as_str()} by ${overlap_px} px",
+                })
+            },
+            .TextOverflow { layer_id, overflow_x_px, overflow_y_px } => {
+                col.push(TemporalDiagnostic {
+                    kind: "text_overflow",
+                    severity: "warning",
+                    tick,
+                    layer_id: .Some(layer_id.clone()),
+                    metric: .Some(std.f64.max(overflow_x_px.to_f64(), overflow_y_px.to_f64())),
+                    message: "text layer `${layer_id}` overflows its container",
+                })
+            },
+            .FontFallback { layer_id, requested, resolved } => {
+                col.push(TemporalDiagnostic {
+                    kind: "font_fallback",
+                    severity: "warning",
+                    tick,
+                    layer_id: .Some(layer_id.clone()),
+                    message: "text layer `${layer_id}` fell back from `${requested}` to `${resolved}`",
+                })
+            },
+        }
+    }
+}
+
+priv fn push_recommended(mut out: Vec<i64>, tick: i64, from: i64, to: i64) {
+    if tick < from || tick >= to { return }
+    if out.len() >= MAX_SCOUT_RECOMMENDED_TICKS { return }
+    if !out.contains(tick) { out.push(tick) }
+}
+
+/// Evaluates pure CPU temporal lint (4-frame sliding window, text/caption collisions, bounds/safe-zone
+/// clipping, transform/opacity pops, dead visual gaps, WCAG contrast & flash hazards) and computes
+/// Scout ticks (`tightest`, `fastest`, `cut_ticks`, `issue_ticks`, `recommended_ticks`).
+pub fn evaluate_timeline_diagnostics(
+    project: zonda.doc.Project,
+    deliverable_id: str,
+    config: TemporalDiagnosticsConfig,
+    measure_text: |str, str, zonda.doc.TextStyle| -> zonda.doc.TextMeasurement fails E,
+    measure_caption: |zonda.doc.EvaluatedCaptionLayer| -> zonda.doc.TextMeasurement fails E,
+) -> TemporalDiagnosticReport fails { zonda.proto.ProtoError, E } {
+    let .Some(deliverable) = project.deliverables.get_view(deliverable_id) else {
+        fail zonda.proto.ProtoError.InvalidField {
+            field: "deliverable_id",
+            reason: "deliverable `${deliverable_id}` not found",
+        }
+    }
+    let .Some(comp) = project.compositions.get_view(deliverable.composition_id) else {
+        fail zonda.proto.ProtoError.InvalidField {
+            field: "composition_id",
+            reason: "composition `${deliverable.composition_id}` not found",
+        }
+    }
+    let timeline = match comp.body {
+        .Timed { timeline } => timeline,
+        .Static { .. } => fail zonda.proto.ProtoError.InvalidField {
+            field: "deliverable_id",
+            reason: "inspect_timeline_diagnostics requires a timed Deliverable",
+        },
+    }
+    let dur = timeline.duration.as_i64()
+    let from = config.start_ticks ?? 0i64
+    let to = config.end_ticks ?? dur
+    if from < 0i64 || from >= to || to > dur {
+        fail zonda.proto.ProtoError.InvalidField {
+            field: "start_ticks",
+            reason: "range [${from}, ${to}) must lie inside [0, ${dur})",
+        }
+    }
+
+    let dt = frame_step_for_timeline(timeline)
+    let (cuts, keys) = collect_cut_and_keyframe_ticks(project, comp.id, timeline, from, to)
+    let schedule = build_sample_schedule(from, to, dt, cuts.view_of(), keys.view_of(), config.max_samples)
+
+    let layout_cfg = LayoutDiagnosticsConfig.default()
+    layout_cfg.safe_zones = config.safe_zones
+
+    let col = TemporalCollector.new(config.max_diagnostics)
+    let scout = ScoutPicks {}
+    for c in cuts {
+        if scout.cut_ticks.len() < MAX_SCOUT_LIST_TICKS { scout.cut_ticks.push(c) }
+    }
+
+    let w_f = timeline.width.to_f64()
+    let h_f = timeline.height.to_f64()
+    let snaps: Vec<FrameSnapshot> = Vec.with_capacity(schedule.len())
+    let gap_start: Option<i64> = .None
+    let gap_last: i64 = 0i64
+    // Sliding 1-second WCAG 2.3.1 opposing-direction luminance flash state machine.
+    let luma_events: Vec<(i64, i8)> = []
+    let l_dir: i8 = 0i8
+    let l_min: f64 = 0.0
+    let l_max: f64 = 0.0
+    let flash_flagged = false
+
+    for idx in 0..schedule.len() {
+        let tick = schedule[idx]
+        let frame = try {
+            zonda.doc.eval_deliverable_at(project, deliverable_id, zonda.time.Ticks.new(tick))?
+        } catch {
+            e => fail zonda.proto.ProtoError.Doc(e),
+        }
+        let lrep = evaluate_frame_layout_diagnostics_with_captions(
+            frame,
+            layout_cfg,
+            measure_text,
+            measure_caption,
+        )?
+        push_layout_findings(tick, lrep, mut col)
+
+        let snap = extract_frame_snapshot(frame, measure_text, measure_caption)?
+        check_text_contrast(snap, frame.background, mut col)
+
+        // Track dead visual gaps.
+        if !snap.has_visual {
+            if gap_start is .None { gap_start = .Some(tick) }
+            gap_last = tick
+        } else if gap_start is .Some(gs) {
+            col.push(TemporalDiagnostic {
+                kind: "dead_visual_gap",
+                severity: "warning",
+                tick: gs,
+                end_tick: .Some(gap_last + dt),
+                message: "no visible visual layers between ticks ${gs} and ${gap_last + dt}",
+            })
+            gap_start = .None
+        }
+
+        // Track tightest edge margin across all visible layers.
+        for it in snap.items {
+            if it.opacity <= 0.05f32 { continue }
+            let margin = std.f64.min(
+                std.f64.min(it.rect.min_x, it.rect.min_y),
+                std.f64.min(w_f - it.rect.max_x, h_f - it.rect.max_y),
+            )
+            let better = match scout.tightest_margin_px {
+                .None => true,
+                .Some(prev_m) => margin < prev_m,
+            }
+            if better {
+                scout.tightest_margin_px = .Some(std.f64.round(margin * 100.0) / 100.0)
+                scout.tightest_tick = .Some(tick)
+                scout.tightest_layer_id = .Some(it.id.clone())
+            }
+        }
+
+        // Sliding 4-frame window checks (pops, velocity reversals, Scout fastest step, flash hazard).
+        if snaps.len() == 0u64 {
+            l_min = snap.mean_luma
+            l_max = snap.mean_luma
+        } else {
+            let prev = snaps[snaps.len() - 1u64]
+            let is_cut = crosses_cut(prev.tick, tick, cuts.view_of())
+            let close_step = tick - prev.tick <= dt * 2i64
+
+            // WCAG 2.3.1 CPU opposing-direction luminance flash state machine (matches VideoQaScanner):
+            // monotonic fades update extrema without emitting a new transition until direction reverses.
+            let lum = snap.mean_luma
+            let next_dir: i8 = if l_dir == 0i8 {
+                if lum < l_min { l_min = lum }
+                if lum > l_max { l_max = lum }
+                if lum - l_min >= 0.10 && l_min < 0.80 { 1i8 }
+                else if l_max - lum >= 0.10 && lum < 0.80 { -1i8 }
+                else { 0i8 }
+            } else if l_dir > 0i8 {
+                if lum > l_max { l_max = lum; 0i8 }
+                else if l_max - lum >= 0.10 && lum < 0.80 { -1i8 } else { 0i8 }
+            } else {
+                if lum < l_min { l_min = lum; 0i8 }
+                else if lum - l_min >= 0.10 && l_min < 0.80 { 1i8 } else { 0i8 }
+            }
+            if next_dir != 0i8 {
+                l_dir = next_dir
+                l_min = lum
+                l_max = lum
+                luma_events.push((tick, next_dir))
+                let up: u32 = 0u32
+                let dn: u32 = 0u32
+                for (et, ed) in luma_events {
+                    if tick - et <= TICKS_PER_SEC {
+                        if ed > 0i8 { up += 1u32 } else { dn += 1u32 }
+                    }
+                }
+                let pairs = std.num.min(up, dn)
+                if pairs > config.max_flashes_per_sec && !flash_flagged {
+                    flash_flagged = true
+                    col.push(TemporalDiagnostic {
+                        kind: "flash_hazard",
+                        severity: "error",
+                        tick,
+                        metric: .Some(pairs.to_f64()),
+                        message: "detected ${pairs} luminance flash pairs/s (WCAG 2.3.1 limit is ${config.max_flashes_per_sec}/s)",
+                    })
+                }
+            }
+
+            if !is_cut && close_step {
+                for cur_it in snap.items {
+                    let .Some(prev_it) = find_item(prev.items.view_of(), cur_it.id) else { continue }
+                    let da = std.f32.abs(cur_it.opacity - prev_it.opacity)
+                    if da >= config.opacity_pop_delta {
+                        col.push(TemporalDiagnostic {
+                            kind: "opacity_pop",
+                            severity: "warning",
+                            tick,
+                            layer_id: .Some(cur_it.id.clone()),
+                            metric: .Some(std.f64.round(da.to_f64() * 1000.0) / 1000.0),
+                            message: "layer `${cur_it.id}` opacity jumped by ${da} in one step",
+                        })
+                    }
+                    if cur_it.opacity <= 0.05f32 || prev_it.opacity <= 0.05f32 { continue }
+                    let step = std.f64.hypot(cur_it.cx - prev_it.cx, cur_it.cy - prev_it.cy)
+                    let faster = match scout.fastest_step_px {
+                        .None => step > 0.0,
+                        .Some(best) => step > best,
+                    }
+                    if faster {
+                        scout.fastest_step_px = .Some(std.f64.round(step * 100.0) / 100.0)
+                        scout.fastest_tick = .Some(tick)
+                        scout.fastest_layer_id = .Some(cur_it.id.clone())
+                    }
+                    if step > config.transform_pop_px {
+                        col.push(TemporalDiagnostic {
+                            kind: "transform_pop",
+                            severity: "warning",
+                            tick,
+                            layer_id: .Some(cur_it.id.clone()),
+                            metric: .Some(std.f64.round(step * 100.0) / 100.0),
+                            message: "layer `${cur_it.id}` jumped ${std.f64.round(step * 10.0) / 10.0} px in one frame",
+                        })
+                    }
+                    // 4-frame window velocity reversal (jiggle/oscillation) check.
+                    if snaps.len() >= 3u64 {
+                        let p2 = snaps[snaps.len() - 3u64]
+                        let p1 = snaps[snaps.len() - 2u64]
+                        if !crosses_cut(p2.tick, tick, cuts.view_of()) && tick - p2.tick <= dt * 6i64 {
+                            if find_item(p2.items.view_of(), cur_it.id) is .Some(it0)
+                                && find_item(p1.items.view_of(), cur_it.id) is .Some(it1)
+                            {
+                                let vx0 = it1.cx - it0.cx
+                                let vx1 = prev_it.cx - it1.cx
+                                let vx2 = cur_it.cx - prev_it.cx
+                                let vy0 = it1.cy - it0.cy
+                                let vy1 = prev_it.cy - it1.cy
+                                let vy2 = cur_it.cy - prev_it.cy
+                                let rev_x = vx0 * vx1 < 0.0 && vx1 * vx2 < 0.0 && std.f64.abs(vx1) >= 2.0
+                                let rev_y = vy0 * vy1 < 0.0 && vy1 * vy2 < 0.0 && std.f64.abs(vy1) >= 2.0
+                                if rev_x || rev_y {
+                                    col.push(TemporalDiagnostic {
+                                        kind: "velocity_reversal",
+                                        severity: "warning",
+                                        tick,
+                                        layer_id: .Some(cur_it.id.clone()),
+                                        metric: .Some(std.f64.max(std.f64.abs(vx1), std.f64.abs(vy1))),
+                                        message: "layer `${cur_it.id}` reversed velocity twice across 4 frames",
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        snaps.push(move snap)
+    }
+
+    if gap_start is .Some(gs) {
+        col.push(TemporalDiagnostic {
+            kind: "dead_visual_gap",
+            severity: "warning",
+            tick: gs,
+            end_tick: .Some(to),
+            message: "no visible visual layers between ticks ${gs} and ${to}",
+        })
+    }
+
+    col.issue_ticks.sort()
+    scout.issue_ticks = col.issue_ticks.clone()
+
+    // Assemble recommended Scout ticks ready for `render_contact_sheet` (`timestamps_ticks`).
+    let rec: Vec<i64> = []
+    push_recommended(mut rec, from, from, to)
+    if scout.tightest_tick is .Some(t) { push_recommended(mut rec, t, from, to) }
+    if scout.fastest_tick is .Some(t) { push_recommended(mut rec, t, from, to) }
+    for t in scout.issue_ticks {
+        if rec.len() >= 12u64 { break }
+        push_recommended(mut rec, t, from, to)
+    }
+    for t in scout.cut_ticks {
+        if rec.len() >= 20u64 { break }
+        push_recommended(mut rec, t, from, to)
+    }
+    push_recommended(mut rec, from + (to - from) / 2i64, from, to)
+    push_recommended(mut rec, to - 1i64, from, to)
+    rec.sort()
+    scout.recommended_ticks = move rec
+
+    TemporalDiagnosticReport {
+        composition_id: comp.id.clone(),
+        canvas_width: timeline.width,
+        canvas_height: timeline.height,
+        start_ticks: from,
+        end_ticks: to,
+        duration_ticks: dur,
+        frame_step_ticks: dt,
+        sampled_frames: schedule.len(),
+        diagnostics: move col.items,
+        total_count: col.total,
+        truncated: col.truncated,
+        scout: move scout,
+    }
+}

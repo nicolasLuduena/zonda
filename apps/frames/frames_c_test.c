@@ -3,6 +3,28 @@
 // and concurrent multi-thread session safety.
 #include "frames.c"
 
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#endif
+
+typedef struct FramesAvStartPtsRaw {
+    uint32_t has_video;
+    uint32_t has_audio;
+    int64_t video_start_us;
+    int64_t video_duration_us;
+    int64_t audio_start_us;
+    int64_t audio_duration_us;
+} FramesAvStartPtsRaw;
+
+extern int32_t frames_probe_av_start_pts(
+    const uint8_t *path_ptr,
+    size_t path_len,
+    FramesAvStartPtsRaw *out_pts,
+    uint8_t *err_buf,
+    size_t err_cap,
+    int32_t *out_errno
+);
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -184,10 +206,59 @@ static int test_concurrent_sessions(const char *fixtures_dir) {
     return 0;
 }
 
+static int test_probe_pts(const char *tmp_dir, const char *fixtures_dir) {
+    char av_mp4[512], corrupt[512], sym[512], hls[512], concat[512];
+    snprintf(av_mp4, sizeof(av_mp4), "%s/p5_av_sample.mp4", fixtures_dir);
+    snprintf(corrupt, sizeof(corrupt), "%s/corrupt_pts.mp4", tmp_dir);
+    snprintf(sym, sizeof(sym), "%s/sym_pts.mp4", tmp_dir);
+    snprintf(hls, sizeof(hls), "%s/hls_pts.mp4", tmp_dir);
+    snprintf(concat, sizeof(concat), "%s/concat_pts.mp4", tmp_dir);
+
+    FILE *f = fopen(corrupt, "wb");
+    CHECK(f && fwrite("not-an-mp4-file!", 1, 16, f) == 16 && fclose(f) == 0);
+    f = fopen(hls, "wb");
+    const char *hls_body = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXTINF:1.0,\n/etc/passwd\n#EXT-X-ENDLIST\n";
+    CHECK(f && fwrite(hls_body, 1, strlen(hls_body), f) == strlen(hls_body) && fclose(f) == 0);
+    f = fopen(concat, "wb");
+    const char *concat_body = "ffconcat version 1.0\nfile '/etc/passwd'\n";
+    CHECK(f && fwrite(concat_body, 1, strlen(concat_body), f) == strlen(concat_body) && fclose(f) == 0);
+    (void)zonda_unlink_utf8(sym);
+    CHECK(frames_test_symlink((const uint8_t *)av_mp4, strlen(av_mp4), (const uint8_t *)sym, strlen(sym)) == 0);
+
+    FramesAvStartPtsRaw pts = { 0 };
+    uint8_t err[512] = { 0 };
+    int32_t err_no = 0;
+
+    // Traversal, symlink, playlist (HLS/concat), and corrupt inputs must all fail safely.
+    CHECK(frames_probe_av_start_pts((const uint8_t *)"../x.mp4", 8, &pts, err, sizeof(err), &err_no) == FRAMES_ERR_PATH_TRAVERSAL);
+    CHECK(frames_probe_av_start_pts((const uint8_t *)sym, strlen(sym), &pts, err, sizeof(err), &err_no) == FRAMES_ERR_OPEN_FAILED);
+    CHECK(frames_probe_av_start_pts((const uint8_t *)hls, strlen(hls), &pts, err, sizeof(err), &err_no) == FRAMES_ERR_OPEN_FAILED);
+    CHECK(frames_probe_av_start_pts((const uint8_t *)concat, strlen(concat), &pts, err, sizeof(err), &err_no) == FRAMES_ERR_OPEN_FAILED);
+    CHECK(frames_probe_av_start_pts((const uint8_t *)corrupt, strlen(corrupt), &pts, err, sizeof(err), &err_no) == FRAMES_ERR_OPEN_FAILED);
+
+#if !defined(_WIN32)
+    char fifo_path[512];
+    snprintf(fifo_path, sizeof(fifo_path), "%s/fifo_pts.mp4", tmp_dir);
+    (void)zonda_unlink_utf8(fifo_path);
+    CHECK(mkfifo(fifo_path, 0600) == 0);
+    CHECK(frames_probe_av_start_pts((const uint8_t *)fifo_path, strlen(fifo_path), &pts, err, sizeof(err), &err_no) == FRAMES_ERR_OPEN_FAILED);
+    (void)zonda_unlink_utf8(fifo_path);
+#endif
+
+    // Valid A/V MP4 succeeds and populates both video & audio durations.
+    CHECK(frames_probe_av_start_pts((const uint8_t *)av_mp4, strlen(av_mp4), &pts, err, sizeof(err), &err_no) == FRAMES_OK);
+    CHECK(pts.has_video == 1u && pts.has_audio == 1u);
+    CHECK(pts.video_duration_us > 0 && pts.audio_duration_us > 0);
+
+    (void)zonda_unlink_utf8(sym);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     int rc = test_time_math();
     if (argc >= 3) {
         rc |= test_probe_session_and_yuv(argv[1], argv[2]);
+        rc |= test_probe_pts(argv[1], argv[2]);
         rc |= test_concurrent_sessions(argv[2]);
     }
     if (rc == 0) {
