@@ -51,21 +51,29 @@ static bool find_start(Source *s, enum AVMediaType type) {
     return file < least || to_ticks(file, AV_TIME_BASE_Q, &s->start);
 }
 
-bool source_open(Source *s, const char *path, enum AVMediaType type, int threads) {
+bool source_open_bounded(
+    Source *s, const char *path, enum AVMediaType type, int threads,
+    uint64_t max_pixels, const AVIOInterruptCB *interrupt_cb
+) {
     *s = (Source){ .packet = av_packet_alloc(), .gone = s->gone, .who = s->who, .job = s->job };
     pthread_once(&quiet_log_once, quiet_av_log); // like Rust; what matters is printed below
     char why[AV_ERROR_MAX_STRING_SIZE] = "";
-    int r = media_open(&s->fmt, path, why, sizeof(why));
+    int r = media_open_bounded(&s->fmt, path, max_pixels, interrupt_cb, why, sizeof(why));
     if (r >= 0 && (s->stream = pick_stream(s->fmt, type)) >= 0) {
         const AVStream *st = s->fmt->streams[s->stream];
         const AVCodec *codec = avcodec_find_decoder(st->codecpar->codec_id);
         s->tb = st->time_base;
         s->dec = avcodec_alloc_context3(codec);
         r = s->dec ? avcodec_parameters_to_context(s->dec, st->codecpar) : AVERROR(ENOMEM);
-        if (r >= 0 && type == AVMEDIA_TYPE_VIDEO) s->dec->thread_count = threads;
+        if (r >= 0 && type == AVMEDIA_TYPE_VIDEO) {
+            s->dec->thread_count = threads;
+            if (max_pixels > 0 && max_pixels <= (uint64_t)INT64_MAX) s->dec->max_pixels = (int64_t)max_pixels;
+        }
         if (r >= 0) r = avcodec_open2(s->dec, codec, NULL);
         if (r >= 0 && type == AVMEDIA_TYPE_AUDIO && (s->dec->sample_rate <= 0 || s->dec->ch_layout.nb_channels <= 0)) r = AVERROR(EINVAL);
         if (r >= 0 && type == AVMEDIA_TYPE_VIDEO && (s->dec->width > MAX_DIM || s->dec->height > MAX_DIM)) r = AVERROR(EINVAL);
+        if (r >= 0 && type == AVMEDIA_TYPE_VIDEO && max_pixels > 0 &&
+            (s->dec->width <= 0 || s->dec->height <= 0 || (uint64_t)s->dec->width * (uint64_t)s->dec->height > max_pixels)) r = AVERROR(EINVAL);
         if (r >= 0 && s->packet && find_start(s, type)) return true;
         if (r >= 0) r = AVERROR(ERANGE);
     }
@@ -73,6 +81,10 @@ bool source_open(Source *s, const char *path, enum AVMediaType type, int threads
     s->error = r < 0 ? r : AVERROR_STREAM_NOT_FOUND;
     source_close(s);
     return false;
+}
+
+bool source_open(Source *s, const char *path, enum AVMediaType type, int threads) {
+    return source_open_bounded(s, path, type, threads, 0, NULL);
 }
 
 bool source_seek(Source *s, int64_t at) {

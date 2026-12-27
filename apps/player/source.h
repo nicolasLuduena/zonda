@@ -36,6 +36,12 @@ typedef struct {
 // `threads`: for the decoder, 0 for as many as fit the machine. False: there is nothing to play, and
 // `*s` is empty but for `gone`, `who`, `job` and `error`.
 bool source_open(Source *s, const char *path, enum AVMediaType type, int threads);
+// Same as `source_open`, enforcing optional `max_pixels` (0 = FFmpeg default) and `AVIOInterruptCB`
+// during open, stream probing, and decoding.
+bool source_open_bounded(
+    Source *s, const char *path, enum AVMediaType type, int threads,
+    uint64_t max_pixels, const AVIOInterruptCB *interrupt_cb
+);
 void source_close(Source *s);
 // Whether two looks at a path found the same file, with the same content.
 bool same_file(const struct stat *a, const struct stat *b);

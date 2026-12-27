@@ -214,10 +214,19 @@ static uint64_t yuv_frame_bytes(const AVFrame *f) {
     return l0 * h + l1 * ch + l2 * ch;
 }
 
+static bool hover_job_superseded(uint64_t job) {
+    return atomic_load_explicit(&H.job, memory_order_acquire) != job;
+}
+
 static bool hover_gone_watch(const void *who, uint64_t job) {
     const HoverWatch *w = who;
-    if (atomic_load_explicit(&H.job, memory_order_acquire) != job) return true;
+    if (hover_job_superseded(job)) return true;
     return w && w->deadline_ns != 0 && mono_ns() > w->deadline_ns;
+}
+
+static int hover_avio_interrupt(void *opaque) {
+    const HoverWatch *w = opaque;
+    return w && hover_gone_watch(w, w->job) ? 1 : 0;
 }
 
 static bool valid_yuv420(const AVFrame *f) {
@@ -523,9 +532,10 @@ static void run_image_job(uint64_t job, const char *path, uint32_t max_w, uint32
         return;
     }
     HoverWatch watch = { .job = job, .deadline_ns = mono_ns() + HOVER_IMAGE_BUDGET_NS };
+    AVIOInterruptCB icb = { .callback = hover_avio_interrupt, .opaque = &watch };
     Source src = { .gone = hover_gone_watch, .who = &watch, .job = job };
-    if (!source_open(&src, path, AVMEDIA_TYPE_VIDEO, HOVER_DECODER_THREADS)) {
-        mark_failed(job);
+    if (!source_open_bounded(&src, path, AVMEDIA_TYPE_VIDEO, HOVER_DECODER_THREADS, HOVER_MAX_SOURCE_PIXELS, &icb)) {
+        if (!hover_job_superseded(job)) mark_failed(job);
         return;
     }
     atomic_store_explicit(&H.active_decoders, 1, memory_order_relaxed);
@@ -554,7 +564,7 @@ static void run_image_job(uint64_t job, const char *path, uint32_t max_w, uint32
     av_frame_free(&raw);
     source_close(&src);
     atomic_store_explicit(&H.active_decoders, 0, memory_order_relaxed);
-    if (!ok) mark_failed(job);
+    if (!ok && !hover_job_superseded(job)) mark_failed(job);
 }
 
 static void run_video_job(uint64_t job, const char *path, uint32_t max_w, uint32_t max_h, uint32_t max_fps) {
@@ -564,9 +574,10 @@ static void run_video_job(uint64_t job, const char *path, uint32_t max_w, uint32
         return;
     }
     HoverWatch watch = { .job = job, .deadline_ns = mono_ns() + HOVER_VIDEO_FIRST_FRAME_BUDGET_NS };
+    AVIOInterruptCB icb = { .callback = hover_avio_interrupt, .opaque = &watch };
     Source src = { .gone = hover_gone_watch, .who = &watch, .job = job };
-    if (!source_open(&src, path, AVMEDIA_TYPE_VIDEO, HOVER_DECODER_THREADS)) {
-        mark_failed(job);
+    if (!source_open_bounded(&src, path, AVMEDIA_TYPE_VIDEO, HOVER_DECODER_THREADS, HOVER_MAX_SOURCE_PIXELS, &icb)) {
+        if (!hover_job_superseded(job)) mark_failed(job);
         return;
     }
     atomic_store_explicit(&H.active_decoders, 1, memory_order_relaxed);
@@ -711,7 +722,7 @@ static void run_video_job(uint64_t job, const char *path, uint32_t max_w, uint32
         watch.deadline_ns = mono_ns() + HOVER_VIDEO_FIRST_FRAME_BUDGET_NS;
         if (!source_seek(&src, 0)) {
             source_close(&src);
-            if (!source_open(&src, path, AVMEDIA_TYPE_VIDEO, HOVER_DECODER_THREADS)) {
+            if (!source_open_bounded(&src, path, AVMEDIA_TYPE_VIDEO, HOVER_DECODER_THREADS, HOVER_MAX_SOURCE_PIXELS, &icb)) {
                 ok = false;
                 break;
             }
@@ -722,7 +733,8 @@ static void run_video_job(uint64_t job, const char *path, uint32_t max_w, uint32
     av_frame_free(&raw);
     source_close(&src);
     atomic_store_explicit(&H.active_decoders, 0, memory_order_relaxed);
-    if (!ok && !any_emitted_ever) mark_failed(job);
+    // Any exit before emitting a first frame (including first-frame deadline expiry) transitions to Failed unless superseded.
+    if (!any_emitted_ever && !hover_job_superseded(job)) mark_failed(job);
 }
 
 typedef struct {
