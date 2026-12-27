@@ -1,0 +1,216 @@
+namespace zondad
+
+priv fn ask_external_mcp(method: http.Method, path: str, query: str, body: str, facts: Facts) -> Reply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let install_lock = std.sync.Channel.new<()>(1)
+    defer { std.sync.Channel.release(move install_lock) }
+    let _ = install_lock.send(())
+    let secrets_lock = std.sync.Shared.new_mutex<u8>(0u8)
+    defer { std.sync.Shared.release_mutex<u8>(move secrets_lock) }
+    let b = std.bytes.Bytes.new()
+    b.push_str(body)
+    let req = Request { method, path: path.clone(), query: query.clone(), socket_key: "", body: move b }
+    answer("external_mcp", req, facts, install_lock, secrets_lock)
+}
+
+test "external_mcp HTTP CRUD masks secrets, supports rename and secret pruning, and rejects project dirs" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("zondad_ext_mcp_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let cfg = std.path.join(td.path(), "user-cfg")
+        let facts = Facts { pid: 1, stopping: false, default_config_dir: .Some(cfg.clone()) }
+
+        // Empty list initially
+        let list0 = ask_external_mcp(.Get, "/v1/external-mcp", "", "", facts)
+        assert list0.status == 200 && list0.body == "{\"servers\":[]}"
+
+        // Upsert an HTTP server with 2 headers containing raw secret + secret ref
+        let raw_secret = "sk-live-secret-never-echo-9999"
+        let upsert1_body = "{\"server\":{\"name\":\"figma\",\"enabled\":true,\"transport\":{\"type\":\"http\",\"url\":\"https://mcp.figma.com/v1\",\"headers\":[{\"name\":\"Authorization\",\"value\":\"Bearer $raw_secret\"},{\"name\":\"X-Org\",\"value\":\"org-secret-val\"}]},\"allow_insecure_loopback\":false}}"
+        let upsert1 = ask_external_mcp(.Post, "/v1/external-mcp/upsert", "", upsert1_body, facts)
+        assert upsert1.status == 200
+        assert !upsert1.body.contains(raw_secret)
+        assert !upsert1.body.contains("org-secret-val")
+        assert upsert1.body.contains("[REDACTED]")
+        assert upsert1.body.contains("\"figma\"")
+
+        // GET /v1/external-mcp returns redacted list
+        let list1 = ask_external_mcp(.Get, "/v1/external-mcp", "", "", facts)
+        assert list1.status == 200
+        assert !list1.body.contains(raw_secret) && !list1.body.contains("org-secret-val")
+        assert list1.body.contains("\"Authorization\"") && list1.body.contains("\"X-Org\"")
+
+        // Safe edit + rename (`figma` -> `figma-prod`), keeping Authorization via empty value and pruning X-Org
+        let rename_body = "{\"previous_name\":\"figma\",\"preserve_existing_secrets\":true,\"prune_unlisted_secrets\":true,\"server\":{\"name\":\"figma-prod\",\"enabled\":true,\"transport\":{\"type\":\"http\",\"url\":\"https://mcp.figma.com/v2\",\"headers\":[{\"name\":\"Authorization\",\"value\":\"\"}]},\"allow_insecure_loopback\":false}}"
+        let renamed = ask_external_mcp(.Post, "/v1/external-mcp/upsert", "", rename_body, facts)
+        assert renamed.status == 200
+        assert !renamed.body.contains(raw_secret)
+        assert renamed.body.contains("\"figma-prod\"")
+        assert !renamed.body.contains("\"X-Org\"")
+
+        // Verify Authorization value was actually preserved on disk
+        let reg_on_disk = zonda.acp.ExternalMcpRegistry.load(cfg)?
+        assert reg_on_disk.servers.len() == 1 && reg_on_disk.servers[0].name == "figma-prod"
+        match reg_on_disk.servers[0].transport {
+            .Http { headers, .. } => {
+                assert headers.lookup("Authorization") == .Some("Bearer $raw_secret")
+                assert headers.lookup("X-Org") is .None
+            },
+            _ => assert false,
+        }
+
+        // Toggle disabled
+        let toggled = ask_external_mcp(.Post, "/v1/external-mcp/toggle", "", "{\"name\":\"figma-prod\",\"enabled\":false}", facts)
+        assert toggled.status == 200 && toggled.body.contains("\"enabled\":false")
+
+        // Toggle missing -> 404
+        let toggle_missing = ask_external_mcp(.Post, "/v1/external-mcp/toggle", "", "{\"name\":\"missing\",\"enabled\":true}", facts)
+        assert toggle_missing.status == 404
+
+        // Delete
+        let deleted = ask_external_mcp(.Post, "/v1/external-mcp/delete", "", "{\"name\":\"figma-prod\"}", facts)
+        assert deleted.status == 200 && deleted.body == "{\"deleted\":\"figma-prod\",\"servers\":[]}"
+
+        // Delete missing -> 404
+        let del_missing = ask_external_mcp(.Post, "/v1/external-mcp/delete", "", "{\"name\":\"figma-prod\"}", facts)
+        assert del_missing.status == 404
+
+        // Rejects unknown fields and invalid shell commands without leaking secrets
+        let bad_field = ask_external_mcp(.Post, "/v1/external-mcp/delete", "", "{\"name\":\"a\",\"extra\":1}", facts)
+        assert bad_field.status == 400
+
+        let bad_shell = ask_external_mcp(.Post, "/v1/external-mcp/upsert", "", "{\"server\":{\"name\":\"sh-srv\",\"enabled\":true,\"transport\":{\"type\":\"stdio\",\"command\":\"/bin/bash\",\"args\":[],\"env\":{\"K\":\"$raw_secret\"}},\"allow_insecure_loopback\":false}}", facts)
+        assert bad_shell.status == 400 && !bad_shell.body.contains(raw_secret)
+
+        // Rejects config_dir inside a Project directory (contains zonda.json)
+        let proj = std.path.join(td.path(), "my-project")
+        std.sys.Fs.make_dir_all(proj)?
+        std.sys.write_text(std.path.join(proj, "zonda.json"), "{}")?
+        let proj_facts = Facts { pid: 1, stopping: false, default_config_dir: .Some(proj) }
+        let in_proj = ask_external_mcp(.Get, "/v1/external-mcp", "", "", proj_facts)
+        assert in_proj.status == 400 && in_proj.body.contains("Project directory")
+    }
+}
+
+test "external_mcp forwards enabled servers with resolved secrets at launch, scrubs outputs, and respawns on change" {
+    provide { Machine, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.new_in("/tmp", "zonda-ext-chat-")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let root = std.sys.Fs.resolve(folder.path())?
+        let project = "$root/project"
+        let config = "$root/config"
+        let agent_dir = "$root/agent"
+        make_test_project(project, "ExtMcpChat")?
+
+        let live_secret = "figd_live_987654321_secret"
+        let store = zonda.secrets.UserSecretStore.new()
+        let _ = store.set_secret("FIGMA_API_KEY", live_secret)?
+        let _ = store.save_atomic(config)?
+
+        // Configure one enabled HTTPS server using ${secret:FIGMA_API_KEY} and one disabled server.
+        let reg = zonda.acp.ExternalMcpRegistry.empty()
+        let h1: Map<str, str> = Map.new()
+        h1.insert("Authorization", "Bearer $${secret:FIGMA_API_KEY}")
+        reg.upsert(zonda.acp.ExternalMcpServer {
+            name: "figma",
+            enabled: true,
+            transport: .Http { url: "https://mcp.figma.com/v1", headers: h1 },
+            allow_insecure_loopback: false,
+        })?
+        reg.upsert(zonda.acp.ExternalMcpServer {
+            name: "disabled-srv",
+            enabled: false,
+            transport: .Http { url: "https://disabled.example/mcp", headers: Map.new() },
+            allow_insecure_loopback: false,
+        })?
+        let _ = reg.save(config)?
+
+        // Agent echoes the secret back in its assistant response to verify end-to-end scrubbing.
+        let echo_chunk = "{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"leaked $live_secret done\"}}"
+        let agent = write_gated_agent(agent_dir, [[echo_chunk]])?
+        std.sys.write_text("$agent_dir/tools", "")?
+
+        let poller = std.sys.Poll.open()?
+        let waker = poller.waker(token(KIND_WAKE, 0, 0))?
+        defer { std.sys.Waker.release(move waker) }
+        let jobs = std.sync.Channel.new<ChatJob>(0)
+        defer { std.sync.Channel.release(move jobs) }
+        let done = std.sync.Channel.new<Done>(0)
+        defer { std.sync.Channel.release(move done) }
+        let chats = std.sync.Mutex.new(Chats.new())
+        defer { Chats.release(std.sync.Mutex.into_inner(move chats)) }
+
+        let learned_live = false
+        let outcome: Option<str> = scope {
+            let host = fork { host_chats(chats, done, waker, 4321, "", jobs) }
+            let talk = Talk { chats, jobs, done, project: project.clone(), config: config.clone() }
+            let err_opt: Option<str> = try {
+                talk.start("t1", agent)?
+                std.sys.write_text("$agent_dir/gate-1", "")?
+                let p1 = talk.prompt("t1", "hello")?
+                p1.is(200, "turn-1")?
+                let _ = talk.event("turn_completed")?
+
+                // 1. Agent received `zonda` + resolved `figma`, NOT `disabled-srv`.
+                let heard1 = std.sys.Fs.read_text("$agent_dir/heard")?
+                has(heard1, ["\"name\":\"zonda\"", "\"name\":\"figma\"", "Bearer $live_secret"])?
+                lacks(heard1, ["disabled-srv"])?
+
+                // 2. Events, GET /v1/chats/get, and saved chat file all scrub the resolved secret!
+                for ev in talk.events { lacks(ev, [live_secret.clone()])? }
+                let got1 = talk.read("t1")?
+                lacks(got1, [live_secret.clone()])?
+                has(got1, ["[REDACTED]"])?
+                let saved1 = talk.saved("t1")?
+                lacks(saved1, [live_secret.clone()])?
+                has(saved1, ["[REDACTED]"])?
+
+                // 3. Update external-mcp.json (replace `figma` with loopback `local-loop`) + invalidate idle.
+                let reg2 = zonda.acp.ExternalMcpRegistry.empty()
+                reg2.upsert(zonda.acp.ExternalMcpServer {
+                    name: "local-loop",
+                    enabled: true,
+                    transport: .Http { url: "http://127.0.0.1:9999/mcp", headers: Map.new() },
+                    allow_insecure_loopback: true,
+                })?
+                let _ = reg2.save(config)?
+                let _ = jobs.send(.InvalidateIdle)
+
+                let p2 = talk.prompt("t1", "second turn")?
+                p2.is(200, "turn-2")?
+                let _ = talk.event("turn_completed")?
+                let heard2 = std.sys.Fs.read_text("$agent_dir/heard")?
+                has(heard2, ["\"name\":\"local-loop\"", "http://127.0.0.1:9999/mcp"])?
+
+                // 4. Missing secret reference fails cleanly without leaking any secret value.
+                let reg3 = zonda.acp.ExternalMcpRegistry.empty()
+                let h3: Map<str, str> = Map.new()
+                h3.insert("Authorization", "Bearer $${secret:MISSING_KEY}")
+                reg3.upsert(zonda.acp.ExternalMcpServer {
+                    name: "broken",
+                    enabled: true,
+                    transport: .Http { url: "https://broken.example/mcp", headers: h3 },
+                    allow_insecure_loopback: false,
+                })?
+                let _ = reg3.save(config)?
+                let p3 = talk.prompt("t1", "third turn")?
+                p3.is(400, "MISSING_KEY")?
+                lacks(p3.body, [live_secret.clone()])?
+
+                .None
+            } catch {
+                Failure { message } => .Some(message),
+                std.Malformed { .. } => .Some("text is not UTF-8"),
+                std.sys.IoError { kind, .. } => .Some(kind.message()),
+                err => .Some(std.text.show(err)),
+            }
+            let _ = jobs.send(.Stop)
+            let _ = try { while !talk.ended { talk.listen()? } }
+            std.sync.Channel.close(jobs)
+            std.tasks.Task.join_ok(move host)
+            err_opt
+        }
+        let _ = learned_live
+        if outcome is .Some(msg) { std.sys.Stdio.eprintln(msg); fail Failure { message: msg } }
+    }
+}
+

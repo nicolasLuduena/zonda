@@ -1,0 +1,277 @@
+namespace zonda.acp
+
+priv fn http_server(name: str, url: str, headers: [(str, str)], enabled: bool = true, loopback: bool = false) -> ExternalMcpServer {
+    let h: Map<str, str> = Map.new()
+    for (k, v) in headers { h.insert(k.clone(), v.clone()) }
+    ExternalMcpServer {
+        name: name.clone(),
+        enabled,
+        transport: .Http { url: url.clone(), headers: h },
+        allow_insecure_loopback: loopback,
+    }
+}
+
+priv fn stdio_server(name: str, command: str, args: [str], env_pairs: [(str, str)], enabled: bool = true) -> ExternalMcpServer {
+    let e: Map<str, str> = Map.new()
+    for (k, v) in env_pairs { e.insert(k.clone(), v.clone()) }
+    let a: Vec<str> = [x.clone() for x in args]
+    ExternalMcpServer {
+        name: name.clone(),
+        enabled,
+        transport: .Stdio { command: command.clone(), args: a, env: e },
+        allow_insecure_loopback: false,
+    }
+}
+
+test "external_mcp validates names, URLs, loopback opt-in, and shell denylist" {
+    // Valid HTTPS + loopback HTTP opt-in + stdio
+    http_server("figma-mcp", "https://mcp.figma.com/v1", [("Authorization", "Bearer $${secret:FIGMA_TOKEN}")]).validate()?
+    http_server("local-mcp", "http://127.0.0.1:8787/mcp", [], true, true).validate()?
+    http_server("local-v6", "http://[::1]:8787/mcp", [], true, true).validate()?
+    http_server("local-host", "http://localhost:8787/mcp", [], true, true).validate()?
+    stdio_server("local-tool", "zonda-helper", ["--mode", "read"], [("API_KEY", "$${env:MY_API_KEY}")]).validate()?
+
+    // Reserved name `zonda` (case-insensitive)
+    for bad_name in ["zonda", "ZONDA", "", " spaced ", "bad/name", "bad\\name", "a..b", ".hidden", "trail.", "bad name"] {
+        assert (try http_server(bad_name, "https://example.com/mcp", []).validate()) is .Err(.InvalidExternalMcp { field: "name", .. })
+    }
+
+    // HTTP requires allow_insecure_loopback AND loopback host + explicit port
+    assert (try http_server("plain", "http://127.0.0.1:8787/mcp", [], true, false).validate()) is .Err(.InvalidExternalMcp { field: "url", .. })
+    assert (try http_server("remote-http", "http://example.com:8080/mcp", [], true, true).validate()) is .Err(.InvalidExternalMcp { field: "url", .. })
+    assert (try http_server("no-port", "http://127.0.0.1/mcp", [], true, true).validate()) is .Err(.InvalidExternalMcp { field: "url", .. })
+    assert (try http_server("userinfo", "https://user:pass@example.com/mcp", []).validate()) is .Err(.InvalidExternalMcp { field: "url", .. })
+    assert (try http_server("ftp", "ftp://example.com/mcp", []).validate()) is .Err(.InvalidExternalMcp { field: "url", .. })
+
+    // Shell interpreters and trampoline wrappers are rejected
+    for blocked in ["sh", "/bin/sh", "bash", "bash5", "zsh-5.9", "pwsh-7", "cmd.exe", "command.com", "env", "/usr/bin/env", "busybox", "xargs", "sudo", "timeout"] {
+        assert (try stdio_server("bad-shell", blocked, [], []).validate()) is .Err(.InvalidExternalMcp { field: "command", .. })
+    }
+
+    // Traversal in stdio command is rejected
+    assert (try stdio_server("trav", "../bin/tool", [], []).validate()) is .Err(.PathTraversal { .. })
+}
+
+test "external_mcp validates secret references, bounds, and strict JSON deny_unknown_fields" {
+    // Malformed secret references
+    for bad_ref in [
+        "$${env:UNCLOSED",
+        "$${env:$${secret:NESTED}}",
+        "$${unknown:KEY}",
+        "$${env:123INVALID}",
+        "$${env:}",
+        "$${secret:../escape}",
+        "$${secret:a/b}",
+        "$${secret:.dot}",
+    ] {
+        assert (try http_server("s", "https://example.com/mcp", [("X-Auth", bad_ref.clone())]).validate()) is .Err(.InvalidExternalMcp { field: "headers", .. })
+    }
+
+    // More than 8 refs in a single value fails
+    let nine_refs = "$${env:A}$${env:B}$${env:C}$${env:D}$${env:E}$${env:F}$${env:G}$${env:H}$${env:I}"
+    assert (try http_server("s", "https://example.com/mcp", [("X-Auth", nine_refs)]).validate()) is .Err(.InvalidExternalMcp { field: "headers", .. })
+
+    // Strict JSON decode rejects unknown fields and duplicate keys
+    let unknown = "{\"schema_version\":1,\"servers\":[],\"extra\":true}"
+    assert (try ExternalMcpRegistry.decode_json(unknown)) is .Err(.MalformedJson { .. })
+
+    let srv_unknown = "{\"name\":\"a\",\"enabled\":true,\"transport\":{\"type\":\"http\",\"url\":\"https://example.com\"},\"unknown\":1}"
+    assert (try ExternalMcpServer.decode_json(srv_unknown)) is .Err(.MalformedJson { .. })
+
+    // Exact Rust wire format round-trip
+    let rust_json = "{\"schema_version\":1,\"servers\":[{\"name\":\"figma\",\"enabled\":true,\"transport\":{\"type\":\"http\",\"url\":\"https://mcp.figma.com\",\"headers\":[{\"name\":\"Authorization\",\"value\":\"Bearer $${secret:FIGMA_KEY}\"}]},\"allow_insecure_loopback\":false}]}"
+    let decoded = ExternalMcpRegistry.decode_json(rust_json)?
+    assert decoded.servers.len() == 1 && decoded.servers[0].name == "figma"
+    let re_encoded = decoded.encode_json()
+    assert re_encoded == rust_json
+}
+
+test "external_mcp redacts secrets in redacted views and Show output" {
+    let raw_secret = "sk-top-secret-header-value-9999"
+    let srv = http_server("figma", "https://mcp.figma.com", [("Authorization", "Bearer $raw_secret")])
+    let red = srv.redacted()
+    match red.transport {
+        .Http { headers, .. } => assert headers.lookup("Authorization") == .Some(REDACTED_VALUE),
+        _ => assert false,
+    }
+    let shown_srv = std.text.show(srv)
+    assert !shown_srv.contains(raw_secret) && shown_srv.contains(REDACTED_VALUE)
+
+    let reg = ExternalMcpRegistry.empty()
+    reg.upsert(srv)?
+    let shown_reg = std.text.show(reg)
+    assert !shown_reg.contains(raw_secret) && shown_reg.contains(REDACTED_VALUE)
+}
+
+test "external_mcp save and load round-trip with 0600 permissions and symlink rejection" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("zonda_ext_mcp_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let cfg = std.path.join(td.path(), "cfg")
+
+        // Missing directory loads empty
+        let empty = ExternalMcpRegistry.load(cfg)?
+        assert empty.servers.is_empty()
+
+        let reg = ExternalMcpRegistry.empty()
+        reg.upsert(http_server("figma", "https://mcp.figma.com", [("Authorization", "Bearer $${secret:FIGMA_TOKEN}")]))?
+        reg.upsert(stdio_server("local", "zonda-helper", ["--read"], [("TOKEN", "$${env:LOCAL_TOKEN}")], false))?
+
+        let saved_path = reg.save(cfg)?
+        let st = std.sys.Fs.lstat(saved_path)?
+        if st.mode != 0u16 {
+            assert (st.mode & 0o777u16) == 0o600u16
+        }
+
+        let reloaded = ExternalMcpRegistry.load(cfg)?
+        assert reloaded == reg
+
+        // Traversal rejected
+        assert (try ExternalMcpRegistry.load("${cfg}/../cfg")) is .Err(.PathTraversal { .. })
+
+        // Symlink config_dir rejected (including with trailing slash)
+        let link_cfg = std.path.join(td.path(), "link_cfg")
+        std.sys.Fs.symlink(cfg, link_cfg)?
+        assert (try ExternalMcpRegistry.load(link_cfg)) is .Err(.PathTraversal { .. })
+        assert (try ExternalMcpRegistry.load("${link_cfg}/")) is .Err(.PathTraversal { .. })
+
+        // Symlink external-mcp.json rejected
+        let cfg2 = std.path.join(td.path(), "cfg2")
+        std.sys.Fs.make_dir_all(cfg2)?
+        let target_file = std.path.join(td.path(), "outside.json")
+        std.sys.write_text(target_file, "{\"schema_version\":1,\"servers\":[]}")?
+        let link_file = std.path.join(cfg2, EXTERNAL_MCP_FILE_NAME)
+        std.sys.Fs.symlink(target_file, link_file)?
+        assert (try ExternalMcpRegistry.load(cfg2)) is .Err(.PathTraversal { .. })
+    }
+}
+
+test "external_mcp resolves secrets in memory and collects values to scrub without false positives" {
+    let http_srv = http_server(
+        "remote",
+        "https://mcp.example.com",
+        [("Authorization", "Bearer $${secret:API_TOK}"), ("X-Custom", "plain-header-secret")],
+    )
+    let (http_cfg, http_secrets) = http_srv.resolve_to_mcp_config_with_secrets(|kind, key| -> Option<str> {
+        match (kind, key) {
+            (.Secret, "API_TOK") => .Some("tok-live-secret-123"),
+            _ => .None,
+        }
+    })?
+    assert http_cfg.name == "remote"
+    assert http_secrets.contains("tok-live-secret-123")
+    assert http_secrets.contains("Bearer tok-live-secret-123")
+    assert http_secrets.contains("plain-header-secret")
+
+    // Missing secret fails with MissingExternalMcpSecret
+    let missing = try http_srv.resolve_to_mcp_config(|_, _| -> Option<str> { .None })
+    assert missing is .Err(.MissingExternalMcpSecret { server_name: "remote", kind: .Secret, key: "API_TOK" })
+
+    // Stdio env scrubbing heuristics including multibyte UTF-8 prefix before URI credentials
+    let stdio_srv = stdio_server(
+        "db-tool",
+        "zonda-helper",
+        [],
+        [
+            ("DB_URI", "postgres://user:supersecret@host/db"),
+            ("UTF8_URI", "🔑https://bob:utf8pass4@api.example/v1"),
+            ("FIGMA_PAT", "plain-pat-value-123"),
+            ("MISC_VAL", "figd_secret_987654"),
+            ("PATH", "/usr/local/bin:/usr/bin"),
+            ("SSH_REPO", "ssh://git@github.com/org/repo"),
+            ("NO_COLOR", "1"),
+        ],
+    )
+    let (_, stdio_secrets) = stdio_srv.resolve_to_mcp_config_with_secrets(|_, _| -> Option<str> { .None })?
+    for expected in [
+        "postgres://user:supersecret@host/db",
+        "user:supersecret",
+        "supersecret",
+        "🔑https://bob:utf8pass4@api.example/v1",
+        "bob:utf8pass4",
+        "utf8pass4",
+        "plain-pat-value-123",
+        "figd_secret_987654",
+    ] {
+        assert stdio_secrets.contains(expected)
+    }
+    assert !stdio_secrets.contains("/usr/local/bin:/usr/bin")
+    assert !stdio_secrets.contains("ssh://git@github.com/org/repo")
+    assert !stdio_secrets.contains("git")
+    assert !stdio_secrets.contains("1")
+}
+
+test "external_mcp upsert_editing handles safe rename, collision rejection, and secret deletion" {
+    let reg = ExternalMcpRegistry.empty()
+    let _ = reg.upsert_preserving_secrets(http_server(
+        "figma",
+        "https://mcp.figma.com",
+        [("Authorization", "Bearer secret-1"), ("X-Org", "org-secret-2")],
+    ))?
+    let _ = reg.upsert_preserving_secrets(http_server("slack", "https://mcp.slack.com", []))?
+
+    // Safe rename + keep Authorization (empty value) + delete X-Org (omitted with PreserveListedOnly) + add X-New
+    let updated = reg.upsert_editing(
+        .Some("figma"),
+        http_server(
+            "figma-prod",
+            "https://mcp.figma.com/v2",
+            [("Authorization", ""), ("X-New", "$${secret:NEW_KEY}")],
+        ),
+        .PreserveListedOnly,
+    )?
+    assert reg.servers.len() == 2
+    assert reg.get("figma") is .None
+    assert reg.get("figma-prod") is .Some(_)
+    match updated.transport {
+        .Http { url, headers } => {
+            assert url == "https://mcp.figma.com/v2"
+            assert headers.lookup("Authorization") == .Some("Bearer secret-1")
+            assert headers.lookup("X-New") == .Some("$${secret:NEW_KEY}")
+            assert headers.lookup("X-Org") is .None
+        },
+        _ => assert false,
+    }
+
+    // Rename collision with existing server `slack` is rejected without mutating registry
+    let collision = try reg.upsert_editing(
+        .Some("figma-prod"),
+        http_server("SLACK", "https://mcp.figma.com/v2", []),
+        .PreserveListedOnly,
+    )
+    assert collision is .Err(.InvalidExternalMcp { field: "name", .. })
+    assert reg.get("figma-prod") is .Some(_) && reg.get("slack") is .Some(_)
+
+    // Rename of non-existent previous_name fails with ExternalMcpNotFound
+    assert (try reg.upsert_editing(.Some("ghost"), http_server("new-name", "https://example.com", []), .PreserveListedOnly)) is .Err(.ExternalMcpNotFound { .. })
+}
+
+test "load_optional_user_secret_store reads 0600 secrets.json and ignores insecure files" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("zonda_opt_secrets_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let secret_file = std.path.join(td.path(), "secrets.json")
+        std.sys.write_text(
+            secret_file,
+            "{\"schema_version\":1,\"secrets\":{\"FIGMA_TOKEN\":{\"value\":\"fig-live-token\",\"updated_at\":\"2026-12-21T00:00:00Z\"},\"LEGACY\":\"plain-val\"}}",
+        )?
+        {
+            let fd = std.sys.Fs.open(secret_file, .Read)?
+            defer { std.sys.Fs.close_quiet(move fd) }
+            std.sys.set_file_mode(fd, 0o600u32)?
+        }
+
+        let loaded = load_optional_user_secret_store(td.path())
+        assert loaded.lookup("FIGMA_TOKEN") == .Some("fig-live-token")
+        assert loaded.lookup("LEGACY") == .Some("plain-val")
+
+        // World-readable file is ignored
+        {
+            let fd2 = std.sys.Fs.open(secret_file, .Read)?
+            defer { std.sys.Fs.close_quiet(move fd2) }
+            std.sys.set_file_mode(fd2, 0o644u32)?
+        }
+        let ignored = load_optional_user_secret_store(td.path())
+        assert ignored.is_empty()
+    }
+}

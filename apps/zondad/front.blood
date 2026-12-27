@@ -151,7 +151,8 @@ struct SecretRefreshJob {
 }
 enum Done {
     Resolved { who: u64, path: str },
-    Answered { who: u64, reply: Reply, refreshes_secrets: bool = false, eager_secrets: Vec<str> = [], changes_preferences: bool = false },
+    Answered { who: u64, reply: Reply, refreshes_secrets: bool = false, eager_secrets: Vec<str> = [], changes_preferences: bool = false, invalidates_idle_chats: bool = false },
+    LearnedSecrets { secrets: Vec<str> },
     Secrets { gen: u64, outcome: zonda.redact.SecretLoadOutcome },
     Media_planned { who: u64, plan: MediaPlan },
     Job_progress { number: u64, value: f32 },
@@ -472,7 +473,17 @@ fn Front.advance(mut f: Front, i: u64, chats: std.sync.Mutex<Chats>) needs { std
 fn Front.answer(mut f: Front, i: u64, reply: Reply) needs { std.sys.Net, std.sys.Poll } {
     if f.clients[i].conn.tx.len() == 0 {
         let call = f.clients[i].call_id.clone()
-        if call == "" { reply.write(f.now.date, mut f.clients[i].conn.tx) } else { tool_shaped(call, reply).write(f.now.date, mut f.clients[i].conn.tx) }
+        if call == "" {
+            reply.write(f.now.date, mut f.clients[i].conn.tx)
+        } else {
+            let shaped = tool_shaped(call, reply)
+            let known = f.secret_cache.all_secrets()
+            if !known.is_empty() {
+                let forms = zonda.redact.expand_secrets_with_json_escaped(secret_forms(known))
+                shaped.body = zonda.redact.scrub_string(shaped.body, forms)
+            }
+            shaped.write(f.now.date, mut f.clients[i].conn.tx)
+        }
     }
     if reply.stops { f.stopping = true }
     f.leave(i)
@@ -620,9 +631,10 @@ fn Front.finished(
     chats: std.sync.Mutex<Chats>,
 ) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
     match move done {
-        .Answered { who, reply, refreshes_secrets, eager_secrets, changes_preferences } => {
+        .Answered { who, reply, refreshes_secrets, eager_secrets, changes_preferences, invalidates_idle_chats } => {
             // Which of two changes was the last is known only to the file.
             if changes_preferences { f.follow_preferences() }
+            if invalidates_idle_chats { f.chat_jobs.push(.InvalidateIdle) }
             if refreshes_secrets {
                 if !eager_secrets.is_empty() {
                     f.secret_cache.remember_active(eager_secrets)
@@ -636,6 +648,11 @@ fn Front.finished(
             f.sign_ins.drop_ticket(f.clients[i].sign_in)
             f.answer(i, reply)
             f.settle(i)
+        }
+        .LearnedSecrets { secrets } => {
+            if !secrets.is_empty() {
+                f.secret_cache.remember_active(secrets)
+            }
         }
         .Resolved { who, path } => {
             let .Some(i) = f.find(who) else { return }

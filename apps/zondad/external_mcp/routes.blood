@@ -1,7 +1,367 @@
+// Blood handlers for `/v1/external-mcp`, `/v1/external-mcp/upsert`, `/v1/external-mcp/toggle`,
+// and `/v1/external-mcp/delete`, ported from `crates/zondad/src/server.rs` (:2814-2956) and
+// `crates/zondad/src/protocol.rs` (:1157-1210), with safe rename and secret pruning (#177).
+//
+// CRITICAL INVARIANT: Every HTTP response, error message, and `Show` output masks all HTTP header
+// and stdio environment variable values with `[REDACTED]`.
 namespace zondad
 
-/// Servers other than ours that agents could use. Left out, so an `external-mcp.json` from the
-/// Rust version stays as it is.
 pub fn external_mcp() -> Group {
-    Group { name: "external_mcp", paths: ["/v1/external-mcp", "/v1/external-mcp/*"], feature: "using external MCP servers" }
+    Group {
+        name: "external_mcp",
+        paths: [
+            "/v1/external-mcp",
+            "/v1/external-mcp/upsert",
+            "/v1/external-mcp/toggle",
+            "/v1/external-mcp/delete",
+        ],
+    }
+}
+
+/// Request payload for `POST /v1/external-mcp/upsert`.
+@derive(Eq)
+pub struct ExternalMcpUpsertRequest {
+    pub server: zonda.acp.ExternalMcpServer,
+    pub config_dir: Option<str> = .None,
+    pub preserve_existing_secrets: bool = false,
+    pub previous_name: Option<str> = .None,
+    pub prune_unlisted_secrets: bool = false,
+}
+
+impl std.Show for ExternalMcpUpsertRequest {
+    fn show(r: ExternalMcpUpsertRequest, mut out: str) {
+        out.push("ExternalMcpUpsertRequest { server: ")
+        out.push(std.text.show(r.server))
+        out.push(", config_dir: ")
+        out.push(std.text.show(r.config_dir))
+        out.push(", preserve_existing_secrets: ${r.preserve_existing_secrets}, previous_name: ")
+        out.push(std.text.show(r.previous_name))
+        out.push(", prune_unlisted_secrets: ${r.prune_unlisted_secrets} }")
+    }
+}
+
+/// Request payload for `POST /v1/external-mcp/toggle`.
+@derive(Eq, Show)
+pub struct ExternalMcpToggleRequest {
+    pub name: str,
+    pub enabled: bool,
+    pub config_dir: Option<str> = .None,
+}
+
+/// Request payload for `POST /v1/external-mcp/delete`.
+@derive(Eq, Show)
+pub struct ExternalMcpDeleteRequest {
+    pub name: str,
+    pub config_dir: Option<str> = .None,
+}
+
+fn answer_external_mcp(
+    request: Request,
+    facts: Facts,
+    secrets_lock: view std.sync.Shared<std.sync.Mutex<u8>>,
+) -> Reply needs { std.sys.Fs } {
+    match (request.path, request.method) {
+        ("/v1/external-mcp", .Get) => handle_list_external_mcp(request.query, facts, secrets_lock),
+        ("/v1/external-mcp/upsert", .Post) => handle_upsert_external_mcp(request.body.view_of(), facts, secrets_lock),
+        ("/v1/external-mcp/toggle", .Post) => handle_toggle_external_mcp(request.body.view_of(), facts, secrets_lock),
+        ("/v1/external-mcp/delete", .Post) => handle_delete_external_mcp(request.body.view_of(), facts, secrets_lock),
+        _ => Reply.error(405, "method not allowed"),
+    }
+}
+
+priv fn ensure_external_mcp_config_dir_not_project(cfg_dir: str) needs { std.sys.Fs } fails { zonda.acp.AcpError } {
+    if zonda.secrets.is_config_dir_inside_project(cfg_dir) {
+        fail zonda.acp.AcpError.InvalidExternalMcp {
+            field: "config_dir",
+            reason: "External MCP configuration cannot be stored inside a Project directory",
+        }
+    }
+}
+
+priv fn resolve_external_mcp_config_dir(
+    facts: Facts,
+    req_override: Option<str>,
+) -> str needs { std.sys.Fs } fails { zonda.acp.AcpError } {
+    let default_dir: Option<str> = match facts.default_config_dir {
+        .Some(d) => .Some(d.clone()),
+        .None => if facts.config_dir != "" { .Some(facts.config_dir.clone()) } else { facts.chat_config_dir.clone() },
+    }
+    let resolved = try zonda.secrets.resolve_secrets_config_dir(default_dir, req_override)
+    let cfg_dir = match resolved {
+        .Ok(dir) => dir,
+        .Err(.PathTraversal { path }) => fail zonda.acp.AcpError.PathTraversal { path },
+        .Err(err) => fail zonda.acp.AcpError.InvalidExternalMcp { field: "config_dir", reason: err.message() },
+    }
+    ensure_external_mcp_config_dir_not_project(cfg_dir)?
+    cfg_dir
+}
+
+priv fn handle_list_external_mcp(
+    query: str,
+    facts: Facts,
+    secrets_lock: view std.sync.Shared<std.sync.Mutex<u8>>,
+) -> Reply needs { std.sys.Fs } {
+    let req_override = try {
+        only_parameter(query, "config_dir")?
+    } catch {
+        Failure { message } => return Reply.error(400, message),
+    }
+    try {
+        let cfg_dir = resolve_external_mcp_config_dir(facts, req_override)?
+        let res = std.sync.Shared.with_mutex<u8, Result<Vec<zonda.acp.RedactedExternalMcpServer>, zonda.acp.AcpError>>(
+            secrets_lock,
+            |mut _guard: u8| -> Result<Vec<zonda.acp.RedactedExternalMcpServer>, zonda.acp.AcpError> {
+                try {
+                    let registry = zonda.acp.ExternalMcpRegistry.load(cfg_dir)?
+                    registry.redacted_servers()
+                }
+            },
+        )
+        let servers = match move res {
+            .Ok(v) => v,
+            .Err(err) => fail err,
+        }
+        Reply { status: 200, body: encode_external_mcp_list_response(servers) }
+    } catch {
+        err => acp_error_reply(err),
+    }
+}
+
+priv fn handle_upsert_external_mcp(
+    body: [u8],
+    facts: Facts,
+    secrets_lock: view std.sync.Shared<std.sync.Mutex<u8>>,
+) -> Reply needs { std.sys.Fs } {
+    try {
+        let req = decode_external_mcp_upsert_request(body)?
+        req.server.validate()?
+        let cfg_dir = resolve_external_mcp_config_dir(facts, req.config_dir)?
+        let policy: zonda.acp.UpsertSecretPolicy = if req.preserve_existing_secrets && req.prune_unlisted_secrets {
+            .PreserveListedOnly
+        } else if req.preserve_existing_secrets {
+            .PreserveExisting
+        } else {
+            .ReplaceAll
+        }
+        let server_to_upsert = req.server
+        let previous_name = req.previous_name
+        let res = std.sync.Shared.with_mutex<u8, Result<(zonda.acp.RedactedExternalMcpServer, Vec<zonda.acp.RedactedExternalMcpServer>), zonda.acp.AcpError>>(
+            secrets_lock,
+            |mut _guard: u8| -> Result<(zonda.acp.RedactedExternalMcpServer, Vec<zonda.acp.RedactedExternalMcpServer>), zonda.acp.AcpError> {
+                try {
+                    ensure_external_mcp_config_dir_not_project(cfg_dir)?
+                    let registry = zonda.acp.ExternalMcpRegistry.load(cfg_dir)?
+                    let stored = registry.upsert_editing(previous_name, move server_to_upsert, policy)?
+                    let _ = registry.save(cfg_dir)?
+                    (stored.redacted(), registry.redacted_servers())
+                }
+            },
+        )
+        let (server, servers) = match move res {
+            .Ok(pair) => pair,
+            .Err(err) => fail err,
+        }
+        Reply { status: 200, body: encode_external_mcp_server_response(server, servers) }
+    } catch {
+        err => acp_error_reply(err),
+    }
+}
+
+priv fn handle_toggle_external_mcp(
+    body: [u8],
+    facts: Facts,
+    secrets_lock: view std.sync.Shared<std.sync.Mutex<u8>>,
+) -> Reply needs { std.sys.Fs } {
+    try {
+        let req = decode_external_mcp_toggle_request(body)?
+        let cfg_dir = resolve_external_mcp_config_dir(facts, req.config_dir)?
+        let name = req.name
+        let enabled = req.enabled
+        let res = std.sync.Shared.with_mutex<u8, Result<(zonda.acp.RedactedExternalMcpServer, Vec<zonda.acp.RedactedExternalMcpServer>), zonda.acp.AcpError>>(
+            secrets_lock,
+            |mut _guard: u8| -> Result<(zonda.acp.RedactedExternalMcpServer, Vec<zonda.acp.RedactedExternalMcpServer>), zonda.acp.AcpError> {
+                try {
+                    ensure_external_mcp_config_dir_not_project(cfg_dir)?
+                    let registry = zonda.acp.ExternalMcpRegistry.load(cfg_dir)?
+                    let updated = registry.set_enabled(name, enabled)?
+                    let _ = registry.save(cfg_dir)?
+                    (updated.redacted(), registry.redacted_servers())
+                }
+            },
+        )
+        let (server, servers) = match move res {
+            .Ok(pair) => pair,
+            .Err(err) => fail err,
+        }
+        Reply { status: 200, body: encode_external_mcp_server_response(server, servers) }
+    } catch {
+        err => acp_error_reply(err),
+    }
+}
+
+priv fn handle_delete_external_mcp(
+    body: [u8],
+    facts: Facts,
+    secrets_lock: view std.sync.Shared<std.sync.Mutex<u8>>,
+) -> Reply needs { std.sys.Fs } {
+    try {
+        let req = decode_external_mcp_delete_request(body)?
+        let cfg_dir = resolve_external_mcp_config_dir(facts, req.config_dir)?
+        let name = req.name
+        let res = std.sync.Shared.with_mutex<u8, Result<(str, Vec<zonda.acp.RedactedExternalMcpServer>), zonda.acp.AcpError>>(
+            secrets_lock,
+            |mut _guard: u8| -> Result<(str, Vec<zonda.acp.RedactedExternalMcpServer>), zonda.acp.AcpError> {
+                try {
+                    ensure_external_mcp_config_dir_not_project(cfg_dir)?
+                    let registry = zonda.acp.ExternalMcpRegistry.load(cfg_dir)?
+                    let removed = registry.remove(name)?
+                    let _ = registry.save(cfg_dir)?
+                    (removed.name, registry.redacted_servers())
+                }
+            },
+        )
+        let (deleted, servers) = match move res {
+            .Ok(pair) => pair,
+            .Err(err) => fail err,
+        }
+        Reply { status: 200, body: encode_external_mcp_delete_response(deleted, servers) }
+    } catch {
+        err => acp_error_reply(err),
+    }
+}
+
+// ---- Strict, Zero-Leak Request Decoders & Redacted Response Encoders ----
+
+priv fn parse_external_mcp_request_object(body: [u8], allowed: [str]) -> std.json.Value fails { zonda.acp.AcpError } {
+    zonda.acp.validate_json_depth(body, MAX_REQUEST_JSON_DEPTH)?
+    let text = try { std.text.from_utf8_slice(body)? } catch {
+        std.Malformed { at } => fail zonda.acp.AcpError.InvalidUtf8 { valid_up_to: at, reason: "invalid UTF-8 sequence" },
+    }
+    let val = try { zonda.acp.parse_json_strict(text)? } catch {
+        _ => fail zonda.acp.AcpError.MalformedJson { class: "json Syntax", reason: "invalid request JSON syntax or type" },
+    }
+    let .Object { keys, .. } = val else {
+        fail zonda.acp.AcpError.MalformedJson { class: "json Data", reason: "expected JSON object" }
+    }
+    let seen: Vec<str> = []
+    for i in 0..keys.len() {
+        let k = keys.get(i)
+        let ok = for j in 0..allowed.len { if k == allowed[j] { break true } } else { false }
+        if !ok {
+            fail zonda.acp.AcpError.MalformedJson { class: "json Data", reason: "unknown field in external MCP request" }
+        }
+        if seen.contains(k) {
+            fail zonda.acp.AcpError.MalformedJson { class: "json Data", reason: "duplicate field `$k`" }
+        }
+        seen.push(k.clone())
+    }
+    val
+}
+
+priv fn ext_opt_str_field(v: std.json.Value, name: str) -> Option<str> fails { zonda.acp.AcpError } {
+    let .Some(fv) = v.get_view(name) else { return .None }
+    if fv.is_null() { return .None }
+    let .Some(s) = fv.as_str() else {
+        fail zonda.acp.AcpError.MalformedJson { class: "json Data", reason: "expected string for `$name`" }
+    }
+    .Some(s.clone())
+}
+
+priv fn ext_opt_bool_field(v: std.json.Value, name: str, default_val: bool) -> bool fails { zonda.acp.AcpError } {
+    let .Some(fv) = v.get_view(name) else { return default_val }
+    let .Some(b) = fv.as_bool() else {
+        fail zonda.acp.AcpError.MalformedJson { class: "json Data", reason: "expected boolean for `$name`" }
+    }
+    b
+}
+
+pub fn decode_external_mcp_upsert_request(body: [u8]) -> ExternalMcpUpsertRequest fails { zonda.acp.AcpError } {
+    let v = parse_external_mcp_request_object(
+        body,
+        ["server", "config_dir", "preserve_existing_secrets", "previous_name", "prune_unlisted_secrets"],
+    )?
+    let .Some(sv) = v.get_view("server") else {
+        fail zonda.acp.AcpError.MalformedJson { class: "json Data", reason: "missing field `server`" }
+    }
+    let server = try { zonda.acp.ExternalMcpServer.from_json_value(sv.to_owned())? } catch {
+        _ => fail zonda.acp.AcpError.MalformedJson { class: "json Data", reason: "invalid `server` payload" },
+    }
+    let config_dir = ext_opt_str_field(v, "config_dir")?
+    let preserve_existing_secrets = ext_opt_bool_field(v, "preserve_existing_secrets", false)?
+    let previous_name = ext_opt_str_field(v, "previous_name")?
+    let prune_unlisted_secrets = ext_opt_bool_field(v, "prune_unlisted_secrets", false)?
+    ExternalMcpUpsertRequest { server, config_dir, preserve_existing_secrets, previous_name, prune_unlisted_secrets }
+}
+
+pub fn decode_external_mcp_toggle_request(body: [u8]) -> ExternalMcpToggleRequest fails { zonda.acp.AcpError } {
+    let v = parse_external_mcp_request_object(body, ["name", "enabled", "config_dir"])?
+    let .Some(nv) = v.get_view("name") else {
+        fail zonda.acp.AcpError.MalformedJson { class: "json Data", reason: "missing field `name`" }
+    }
+    let .Some(name) = nv.as_str() else {
+        fail zonda.acp.AcpError.MalformedJson { class: "json Data", reason: "expected string for `name`" }
+    }
+    let .Some(ev) = v.get_view("enabled") else {
+        fail zonda.acp.AcpError.MalformedJson { class: "json Data", reason: "missing field `enabled`" }
+    }
+    let .Some(enabled) = ev.as_bool() else {
+        fail zonda.acp.AcpError.MalformedJson { class: "json Data", reason: "expected boolean for `enabled`" }
+    }
+    let config_dir = ext_opt_str_field(v, "config_dir")?
+    ExternalMcpToggleRequest { name: name.clone(), enabled, config_dir }
+}
+
+pub fn decode_external_mcp_delete_request(body: [u8]) -> ExternalMcpDeleteRequest fails { zonda.acp.AcpError } {
+    let v = parse_external_mcp_request_object(body, ["name", "config_dir"])?
+    let .Some(nv) = v.get_view("name") else {
+        fail zonda.acp.AcpError.MalformedJson { class: "json Data", reason: "missing field `name`" }
+    }
+    let .Some(name) = nv.as_str() else {
+        fail zonda.acp.AcpError.MalformedJson { class: "json Data", reason: "expected string for `name`" }
+    }
+    let config_dir = ext_opt_str_field(v, "config_dir")?
+    ExternalMcpDeleteRequest { name: name.clone(), config_dir }
+}
+
+priv fn push_redacted_servers_json(servers: Vec<zonda.acp.RedactedExternalMcpServer>, mut out: std.bytes.Bytes) {
+    out.push_byte('[')
+    for i in 0..servers.len() {
+        if i > 0 { out.push_byte(',') }
+        servers[i].push_json(mut out)
+    }
+    out.push_byte(']')
+}
+
+priv fn encode_external_mcp_list_response(servers: Vec<zonda.acp.RedactedExternalMcpServer>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"servers\":")
+    push_redacted_servers_json(servers, mut out)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn encode_external_mcp_server_response(
+    server: zonda.acp.RedactedExternalMcpServer,
+    servers: Vec<zonda.acp.RedactedExternalMcpServer>,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"server\":")
+    server.push_json(mut out)
+    out.push_str(",\"servers\":")
+    push_redacted_servers_json(servers, mut out)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn encode_external_mcp_delete_response(
+    deleted: str,
+    servers: Vec<zonda.acp.RedactedExternalMcpServer>,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"deleted\":")
+    out.push_str(std.json.encode(deleted))
+    out.push_str(",\"servers\":")
+    push_redacted_servers_json(servers, mut out)
+    out.push_byte('}')
+    out.into_str_lossy()
 }

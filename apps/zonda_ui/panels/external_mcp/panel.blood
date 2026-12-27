@@ -1,0 +1,312 @@
+/// Panel controller for External MCP Servers inside Settings → Advanced.
+namespace zonda_ui.panels.external_mcp
+
+priv const TAG_LIST: str = "external-mcp-list"
+priv const TAG_UPSERT: str = "external-mcp-upsert"
+priv const TAG_TOGGLE: str = "external-mcp-toggle"
+priv const TAG_DELETE: str = "external-mcp-delete"
+priv const TAG_PASTE_PREFIX: str = "external-mcp-paste-"
+
+pub struct State {
+    pub model: ExternalMcpState = ExternalMcpState.new()
+    pub is_covered: bool = false
+    pub pending_paste_row: Option<u64> = .None
+}
+
+impl std.Show for State {
+    fn show(s: State, mut out: str) {
+        out.push("State { model: ${std.text.show(s.model)}, is_covered: ${s.is_covered} }")
+    }
+}
+
+pub enum Msg {
+    NameInput(str)
+    SetTransport(ExternalMcpTransportKind)
+    EndpointInput(str)
+    ArgsInput(str)
+    ToggleLoopback
+    AddSecretRow
+    RemoveSecretRow(u64)
+    SecretKeyInput { id: u64, text: str }
+    SecretValueEdit { id: u64, edit: zonda_ui.SecretEdit }
+    Submit
+    CancelEdit
+    BeginEdit(str)
+    ToggleServer { name: str, enabled: bool }
+    DeleteServer(str)
+    Text(kit.TextAct)
+    Nothing
+}
+
+fn text_msg(move act: kit.TextAct) -> Msg { .Text(move act) }
+
+/// Wipes unsent secret drafts whenever Settings search covers this section.
+pub fn State.cover(mut s: State, is_covered: bool) {
+    s.is_covered = is_covered
+    if is_covered {
+        s.model.clear_secret_drafts()
+        s.pending_paste_row = .None
+    }
+}
+
+priv fn is_shown(desk: zonda_ui.Desk) -> bool {
+    desk.overlay == .Some(.Settings(.Advanced))
+}
+
+pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut cmds: ui.Cmds<zonda_ui.Msg>) {
+    match msg {
+        .Text(act) => out.answer_text(act)
+        .NameInput(text) => s.model.name_input = text.clone()
+        .SetTransport(kind) => s.model.set_transport_kind(kind)
+        .EndpointInput(text) => s.model.endpoint_input = text.clone()
+        .ArgsInput(text) => s.model.args_input = text.clone()
+        .ToggleLoopback => s.model.allow_insecure_loopback = !s.model.allow_insecure_loopback
+        .AddSecretRow => s.model.add_secret_row()
+        .RemoveSecretRow(id) => s.model.remove_secret_row(id)
+        .SecretKeyInput { id, text } => s.model.set_secret_key(id, text)
+        .SecretValueEdit { id, edit } => {
+            if edit is .Paste | .Clear {
+                cmds.focus(zonda_ui.panels.settings.external_mcp_secret_id(id))
+            }
+            match edit {
+                .Paste => {
+                    s.pending_paste_row = .Some(id)
+                    out.ask(.ReadClipboard { tag: "$TAG_PASTE_PREFIX$id" })
+                }
+                .Save => trigger_submit(mut s, desk, mut out)
+                _ => s.model.edit_secret_value(id, edit)
+            }
+        }
+        .Submit => trigger_submit(mut s, desk, mut out)
+        .CancelEdit => {
+            s.model.reset_form()
+            s.model.error_message = .None
+            s.model.status_message = .None
+        }
+        .BeginEdit(name) => {
+            for srv in s.model.servers {
+                if srv.name == name {
+                    s.model.begin_edit(srv)
+                    break
+                }
+            }
+        }
+        .ToggleServer { name, enabled } => trigger_toggle(mut s, name, enabled, desk, mut out)
+        .DeleteServer(name) => trigger_delete(mut s, name, desk, mut out)
+        .Nothing => {}
+    }
+}
+
+pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    match event {
+        .OverlayChanged { was, now } => {
+            s.is_covered = false
+            if was == .Some(.Settings(.Advanced)) && now != .Some(.Settings(.Advanced)) {
+                s.model.clear_secret_drafts()
+                s.pending_paste_row = .None
+            } else if now == .Some(.Settings(.Advanced)) && was != .Some(.Settings(.Advanced)) {
+                s.model.status_message = .None
+                s.model.error_message = .None
+                if desk.is_connected() {
+                    request_list(desk, mut out)
+                }
+            }
+        }
+        .Connected | .EventsMissed => {
+            if desk.is_connected() {
+                request_list(desk, mut out)
+            }
+        }
+        .Disconnected => {
+            s.model.clear_secret_drafts()
+            s.model.in_flight = false
+            s.pending_paste_row = .None
+        }
+        .Clipboard { tag, text } => {
+            if tag.starts_with(TAG_PASTE_PREFIX) && is_shown(desk) && !s.is_covered {
+                if s.pending_paste_row is .Some(id) && tag == "$TAG_PASTE_PREFIX$id" {
+                    s.model.paste_secret_value(id, text)
+                }
+                s.pending_paste_row = .None
+            }
+        }
+        .Answer { tag, result } => handle_answer(mut s, tag, result, desk)
+        .Refused { tag, .. } => {
+            if tag == TAG_UPSERT || tag == TAG_TOGGLE || tag == TAG_DELETE {
+                s.model.in_flight = false
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn request_list(desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let built = try external_mcp_list_route(desk.launch.config_dir)
+    if move built is .Ok(route) {
+        out.call(TAG_LIST, route)
+    }
+}
+
+priv fn trigger_submit(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if s.model.in_flight || !desk.is_connected() { return }
+    if desk.launch.config_dir is .Some(cfg) {
+        if (try zonda.client.validate_no_traversal(cfg)) is .Err(err) {
+            s.model.status_message = .None
+            s.model.error_message = .Some(desk.say_about("external-mcp-action-failed", "reason", err.message()))
+            return
+        }
+    }
+    match s.model.build_upsert_body(desk.launch.config_dir) {
+        .Ok((_, body)) => {
+            s.model.in_flight = true
+            s.model.error_message = .None
+            out.call(TAG_UPSERT, "/v1/external-mcp/upsert", .Some(move body))
+        }
+        .Err(err) => {
+            // Preserve all form fields & typed secret drafts on validation failure (#177).
+            s.model.status_message = .None
+            let msg = match err.arg {
+                .Some(arg) => desk.say_about(err.key, "key", arg)
+                .None => desk.say(err.key)
+            }
+            s.model.error_message = .Some(move msg)
+        }
+    }
+}
+
+priv fn trigger_toggle(mut s: State, name: str, enabled: bool, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if s.model.in_flight || !desk.is_connected() { return }
+    let built = try external_mcp_toggle_body(name, enabled, desk.launch.config_dir)
+    match move built {
+        .Ok(body) => {
+            s.model.in_flight = true
+            s.model.error_message = .None
+            out.call(TAG_TOGGLE, "/v1/external-mcp/toggle", .Some(move body))
+        }
+        .Err(err) => {
+            s.model.status_message = .None
+            s.model.error_message = .Some(desk.say_about("external-mcp-action-failed", "reason", err.message()))
+        }
+    }
+}
+
+priv fn trigger_delete(mut s: State, name: str, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if s.model.in_flight || !desk.is_connected() { return }
+    let built = try external_mcp_delete_body(name, desk.launch.config_dir)
+    match move built {
+        .Ok(body) => {
+            s.model.in_flight = true
+            s.model.error_message = .None
+            out.call(TAG_DELETE, "/v1/external-mcp/delete", .Some(move body))
+        }
+        .Err(err) => {
+            s.model.status_message = .None
+            s.model.error_message = .Some(desk.say_about("external-mcp-action-failed", "reason", err.message()))
+        }
+    }
+}
+
+priv fn handle_answer(mut s: State, tag: str, result: Result<str, str>, desk: zonda_ui.Desk) {
+    if tag == TAG_LIST {
+        match result {
+            .Ok(body) => {
+                let decoded = try decode_list_response(body)
+                match move decoded {
+                    .Ok(servers) => s.model.servers = move servers
+                    .Err(err) => {
+                        s.model.status_message = .None
+                        s.model.error_message = .Some(desk.say_about("external-mcp-action-failed", "reason", err.message()))
+                    }
+                }
+            }
+            .Err(reason) => {
+                s.model.status_message = .None
+                s.model.error_message = .Some(desk.say_about("external-mcp-action-failed", "reason", reason))
+            }
+        }
+        return
+    }
+
+    if tag == TAG_UPSERT {
+        s.model.in_flight = false
+        match result {
+            .Ok(body) => {
+                let decoded = try decode_server_response(body)
+                match move decoded {
+                    .Ok((srv, servers)) => {
+                        s.model.servers = move servers
+                        // Clear typed secrets ONLY on successful upsert (#177).
+                        s.model.reset_form()
+                        s.model.error_message = .None
+                        s.model.status_message = .Some(desk.say_about("external-mcp-notice-saved", "name", srv.name))
+                    }
+                    .Err(err) => {
+                        s.model.status_message = .None
+                        s.model.error_message = .Some(desk.say_about("external-mcp-action-failed", "reason", err.message()))
+                    }
+                }
+            }
+            .Err(reason) => {
+                // Preserve typed secrets and edit identity on daemon error (#177).
+                s.model.status_message = .None
+                s.model.error_message = .Some(desk.say_about("external-mcp-action-failed", "reason", reason))
+            }
+        }
+        return
+    }
+
+    if tag == TAG_TOGGLE {
+        s.model.in_flight = false
+        match result {
+            .Ok(body) => {
+                let decoded = try decode_server_response(body)
+                match move decoded {
+                    .Ok((srv, servers)) => {
+                        s.model.servers = move servers
+                        if s.model.editing_original_name == .Some(srv.name.clone()) {
+                            s.model.editing_enabled = srv.enabled
+                        }
+                        s.model.error_message = .None
+                        s.model.status_message = .Some(desk.say_about("external-mcp-notice-toggled", "name", srv.name))
+                    }
+                    .Err(err) => {
+                        s.model.status_message = .None
+                        s.model.error_message = .Some(desk.say_about("external-mcp-action-failed", "reason", err.message()))
+                    }
+                }
+            }
+            .Err(reason) => {
+                s.model.status_message = .None
+                s.model.error_message = .Some(desk.say_about("external-mcp-action-failed", "reason", reason))
+            }
+        }
+        return
+    }
+
+    if tag == TAG_DELETE {
+        s.model.in_flight = false
+        match result {
+            .Ok(body) => {
+                let decoded = try decode_delete_response(body)
+                match move decoded {
+                    .Ok((deleted, servers)) => {
+                        s.model.servers = move servers
+                        if s.model.editing_original_name == .Some(deleted.clone()) {
+                            s.model.reset_form()
+                        }
+                        s.model.error_message = .None
+                        s.model.status_message = .Some(desk.say_about("external-mcp-notice-removed", "name", deleted))
+                    }
+                    .Err(err) => {
+                        s.model.status_message = .None
+                        s.model.error_message = .Some(desk.say_about("external-mcp-action-failed", "reason", err.message()))
+                    }
+                }
+            }
+            .Err(reason) => {
+                s.model.status_message = .None
+                s.model.error_message = .Some(desk.say_about("external-mcp-action-failed", "reason", reason))
+            }
+        }
+    }
+}

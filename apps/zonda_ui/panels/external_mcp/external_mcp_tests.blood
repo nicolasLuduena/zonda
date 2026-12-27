@@ -1,0 +1,116 @@
+/// Tests for External MCP Servers UI state, secret masking, #177 edit/rename/multi-secret
+/// preservation, and headless Settings/Palette integration.
+namespace zonda_ui.panels.external_mcp
+
+test "external_mcp preserves typed secrets on validation and daemon errors and clears only on upsert success" {
+    let desk = zonda_ui.Desk.new(zonda_ui.LaunchConfig {}, true)?
+    desk.status = .Connected { pid: 1u32, port: 4321u16 }
+    desk.overlay = .Some(.Settings(.Advanced))
+    let st = State {}
+    let out = zonda_ui.Out.new()
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+
+    let secret_val = "sk-live-typed-secret-do-not-wipe"
+    let row_id = st.model.secret_rows[0].id
+    // Type a secret value WITHOUT a server name -> validation error must preserve the secret!
+    on(mut st, .SecretKeyInput { id: row_id, text: "Authorization" }, desk, mut out, mut cmds)
+    on(mut st, .SecretValueEdit { id: row_id, edit: .Add(secret_val.clone()) }, desk, mut out, mut cmds)
+    on(mut st, .Submit, desk, mut out, mut cmds)
+    assert st.model.error_message is .Some(_)
+    assert st.model.secret_rows[0].value.as_str() == secret_val
+
+    // Now fill in name + endpoint and submit -> daemon returns error -> secret MUST STILL be preserved!
+    on(mut st, .NameInput("figma"), desk, mut out, mut cmds)
+    on(mut st, .EndpointInput("http://insecure.example/mcp"), desk, mut out, mut cmds)
+    out = zonda_ui.Out.new()
+    on(mut st, .Submit, desk, mut out, mut cmds)
+    assert st.model.in_flight
+    hear(mut st, .Answer { tag: TAG_UPSERT, result: .Err("HTTPS required") }, desk, mut out)
+    assert !st.model.in_flight
+    assert st.model.error_message is .Some(_)
+    assert st.model.secret_rows[0].value.as_str() == secret_val
+
+    // Fix URL, submit, and receive 200 -> ONLY NOW are typed secrets cleared!
+    on(mut st, .EndpointInput("https://mcp.figma.com/v1"), desk, mut out, mut cmds)
+    out = zonda_ui.Out.new()
+    on(mut st, .Submit, desk, mut out, mut cmds)
+    let ok_json = "{\"server\":{\"name\":\"figma\",\"enabled\":true,\"transport\":{\"type\":\"http\",\"url\":\"https://mcp.figma.com/v1\",\"headers\":[{\"name\":\"Authorization\",\"value\":\"[REDACTED]\"}]},\"allow_insecure_loopback\":false},\"servers\":[{\"name\":\"figma\",\"enabled\":true,\"transport\":{\"type\":\"http\",\"url\":\"https://mcp.figma.com/v1\",\"headers\":[{\"name\":\"Authorization\",\"value\":\"[REDACTED]\"}]},\"allow_insecure_loopback\":false}]}"
+    hear(mut st, .Answer { tag: TAG_UPSERT, result: .Ok(ok_json) }, desk, mut out)
+    assert !st.model.in_flight
+    assert st.model.error_message is .None
+    assert st.model.status_message is .Some(_)
+    assert st.model.name_input == ""
+    assert st.model.secret_rows.len() == 1 && st.model.secret_rows[0].value.is_empty()
+}
+
+test "external_mcp edit tracks identity for safe rename, multi-secret editing, and secret deletion" {
+    let desk = zonda_ui.Desk.new(zonda_ui.LaunchConfig {}, true)?
+    desk.status = .Connected { pid: 1u32, port: 4321u16 }
+    desk.overlay = .Some(.Settings(.Advanced))
+    let st = State {}
+    let out = zonda_ui.Out.new()
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+
+    let list_json = "{\"servers\":[{\"name\":\"figma\",\"enabled\":false,\"transport\":{\"type\":\"http\",\"url\":\"https://mcp.figma.com/v1\",\"headers\":[{\"name\":\"Authorization\",\"value\":\"[REDACTED]\"},{\"name\":\"X-Org\",\"value\":\"[REDACTED]\"}]},\"allow_insecure_loopback\":false}]}"
+    hear(mut st, .Answer { tag: TAG_LIST, result: .Ok(list_json) }, desk, mut out)
+    assert st.model.servers.len() == 1
+
+    // Enter Edit mode -> populates both existing headers and tracks original identity + enabled=false
+    on(mut st, .BeginEdit("figma"), desk, mut out, mut cmds)
+    assert st.model.editing_original_name == .Some("figma")
+    assert !st.model.editing_enabled
+    assert st.model.secret_rows.len() == 2
+    assert st.model.secret_rows[0].key == "Authorization" && st.model.secret_rows[0].has_saved_value
+    assert st.model.secret_rows[1].key == "X-Org" && st.model.secret_rows[1].has_saved_value
+
+    // Delete X-Org row, add a 3rd header X-Team with new value, and rename server to figma-prod
+    let x_org_id = st.model.secret_rows[1].id
+    on(mut st, .RemoveSecretRow(x_org_id), desk, mut out, mut cmds)
+    on(mut st, .AddSecretRow, desk, mut out, mut cmds)
+    let new_id = st.model.secret_rows[1].id
+    on(mut st, .SecretKeyInput { id: new_id, text: "X-Team" }, desk, mut out, mut cmds)
+    on(mut st, .SecretValueEdit { id: new_id, edit: .Add("$${secret:TEAM_TOK}") }, desk, mut out, mut cmds)
+    on(mut st, .NameInput("figma-prod"), desk, mut out, mut cmds)
+
+    let built = st.model.build_upsert_body(.None)
+    let .Ok((submitted_name, body)) = built else { assert false; return }
+    assert submitted_name == "figma-prod"
+    assert body.contains("\"previous_name\":\"figma\"")
+    assert body.contains("\"preserve_existing_secrets\":true")
+    assert body.contains("\"prune_unlisted_secrets\":true")
+    assert body.contains("\"enabled\":false")
+    assert body.contains("\"name\":\"Authorization\",\"value\":\"\"")
+    assert body.contains("\"name\":\"X-Team\",\"value\":\"$${secret:TEAM_TOK}\"")
+    assert !body.contains("X-Org")
+
+    // CancelEdit exits edit mode cleanly and wipes drafts
+    on(mut st, .CancelEdit, desk, mut out, mut cmds)
+    assert !st.model.is_editing() && st.model.name_input == "" && st.model.secret_rows.len() == 1
+}
+
+test "external_mcp widget tree and Show never expose raw secrets in headless settings" {
+    let stage = probe.Stage.open(zonda_ui.Shell.new(zonda_ui.LaunchConfig {}, true)?, 1440.0, 900.0)
+    stage.app.take_in(.Connected { pid: 1u32, port: 4321u16, picture: zonda_ui.panels.connect.a_picture(false)? })
+    stage.app.show(.Settings(.Advanced))
+    stage.app.settle()
+    stage.scene.invalidate()
+    stage.pass(0.1)
+
+    let raw_secret = "sk-never-leak-to-ui-tree-7777"
+    let row_id = stage.app.panels.external_mcp.model.secret_rows[0].id
+    stage.app.panels.external_mcp.model.edit_secret_value(row_id, .Add(raw_secret.clone()))
+    stage.app.settle()
+    stage.scene.invalidate()
+    stage.pass(0.1)
+
+    let tree_json = stage.tree().json()
+    assert tree_json.contains(SECTION_KEY)
+    assert !tree_json.contains(raw_secret)
+    assert !std.text.show(stage.app.panels.external_mcp).contains(raw_secret)
+    assert stage.tree().warnings == []
+
+    // Closing Settings wipes unsent secret draft
+    stage.play("[{\"type\": \"key\", \"name\": \"Escape\"}]")?
+    stage.app.settle()
+    assert stage.app.panels.external_mcp.model.secret_rows[0].value.is_empty()
+}
