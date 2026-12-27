@@ -628,3 +628,84 @@ test "DocumentDiff allows 7 ops per command for RemoveComposition clearing all 6
     }
     assert (try over.validate_with_limits(single_cmd_limits)) is .Err(.TooManyCommands { actual: 8, max: 7 })
 }
+
+test "DiffOp field decoders enforce unknown, duplicate, missing, and nullability rules" {
+    let wrap: fn(str) -> str = { op_json => "{\"base_revision\":0,\"revision\":1,\"kind\":\"commit\",\"label\":\"x\",\"ops\":[$op_json]}" }
+
+    // Unknown, duplicate, and missing required fields fail with MalformedJson(.Data).
+    for bad_op in [
+        "{\"op\":\"project_title_updated\",\"old_title\":\"A\",\"new_title\":\"B\",\"extra\":1}",
+        "{\"op\":\"project_title_updated\",\"old_title\":\"A\",\"old_title\":\"C\",\"new_title\":\"B\"}",
+        "{\"op\":\"project_title_updated\",\"old_title\":\"A\"}",
+        "{\"op\":\"deliverable_renamed\",\"deliverable_id\":\"d1\",\"old_name\":\"A\",\"new_name\":\"B\",\"extra\":true}",
+        "{\"op\":\"page_reordered\",\"composition_id\":\"c1\",\"page_id\":\"p1\",\"from_index\":0}",
+        "{\"op\":\"layer_visibility_changed\",\"composition_id\":\"c1\",\"page_id\":\"p1\",\"layer_id\":\"l1\",\"old_visible\":true,\"new_visible\":\"yes\"}",
+        "{\"op\":\"project_ext_updated\",\"namespace\":\"zonda.x\",\"old_value\":null,\"old_value\":null}",
+        "{\"op\":\"copy_doc_updated\",\"path\":\"docs/a.md\",\"old_content\":null,\"old_content\":\"hi\"}",
+        "{\"op\":\"layer_variable_bound\",\"composition_id\":\"c1\",\"page_id\":\"p1\",\"layer_id\":\"l1\",\"property\":\"opacity\",\"old_variable_id\":null,\"old_variable_id\":\"v1\"}",
+        // Non-nullable optional fields reject null.
+        "{\"op\":\"variable_updated\",\"variable_id\":\"v.1\",\"old_value\":{\"type\":\"scalar\",\"value\":1},\"new_value\":{\"type\":\"scalar\",\"value\":2},\"old_ext\":null}",
+        "{\"op\":\"timeline_ripple_applied\",\"composition_id\":\"c1\",\"removed_range\":{\"start\":0,\"end\":10},\"track_transitions\":[],\"audio_track_transitions\":null}",
+        "{\"op\":\"document_replaced\",\"previous\":{\"schema_version\":1,\"title\":\"A\",\"created_at\":\"t\",\"updated_at\":\"t\"},\"next\":{\"schema_version\":1,\"title\":\"B\",\"created_at\":\"t\",\"updated_at\":\"t\"},\"previous_copy_docs\":null}",
+    ] {
+        assert (try DocumentDiff.from_json_str(wrap(bad_op))) is .Err(.MalformedJson { class: .Data, .. })
+    }
+
+    // Nullable optional fields accept omission or null and decode to None.
+    let ext_omitted = DocumentDiff.from_json_str(wrap("{\"op\":\"project_ext_updated\",\"namespace\":\"zonda.x\"}"))?
+    assert ext_omitted.ops[0] == DiffOp.ProjectExtUpdated { r#namespace: "zonda.x", old_value: .None, new_value: .None }
+    let ext_null = DocumentDiff.from_json_str(wrap("{\"op\":\"project_ext_updated\",\"namespace\":\"zonda.x\",\"old_value\":null,\"new_value\":{\"a\":1}}"))?
+    assert ext_null.ops[0] == DiffOp.ProjectExtUpdated { r#namespace: "zonda.x", old_value: .None, new_value: .Some("{\"a\":1}") }
+
+    let copy_omitted = DocumentDiff.from_json_str(wrap("{\"op\":\"copy_doc_updated\",\"path\":\"docs/a.md\"}"))?
+    assert copy_omitted.ops[0] == DiffOp.CopyDocUpdated { path: "docs/a.md", old_content: .None, new_content: .None }
+
+    let bound_null = DocumentDiff.from_json_str(wrap("{\"op\":\"layer_variable_bound\",\"composition_id\":\"c1\",\"page_id\":\"p1\",\"layer_id\":\"l1\",\"property\":\"opacity\",\"old_variable_id\":null,\"new_variable_id\":\"v.1\"}"))?
+    assert bound_null.ops[0] == DiffOp.LayerVariableBound {
+        composition_id: "c1",
+        page_id: "p1",
+        layer_id: "l1",
+        property: .Opacity,
+        old_variable_id: .None,
+        new_variable_id: .Some(zonda.doc.VariableId.from_unchecked("v.1")),
+    }
+}
+
+test "embedded Project decoding separates JSON schema errors from semantic validation errors" {
+    // Unknown/duplicate/missing fields in embedded Project fail as MalformedJson(.Data).
+    let bad_proj_cmd = "{\"type\":\"restore_document\",\"document\":{\"schema_version\":1,\"title\":\"A\",\"created_at\":\"t\",\"updated_at\":\"t\",\"bogus\":1}}"
+    assert (try Command.from_json_str(bad_proj_cmd)) is .Err(.MalformedJson { class: .Data, .. })
+
+    let bad_proj_diff = "{\"base_revision\":0,\"revision\":1,\"kind\":\"commit\",\"label\":\"x\",\"ops\":[{\"op\":\"document_replaced\",\"previous\":{\"schema_version\":1,\"title\":\"A\",\"created_at\":\"t\",\"updated_at\":\"t\",\"title\":\"dup\"},\"next\":{\"schema_version\":1,\"title\":\"B\",\"created_at\":\"t\",\"updated_at\":\"t\"}}]}"
+    assert (try DocumentDiff.from_json_str(bad_proj_diff)) is .Err(.MalformedJson { class: .Data, .. })
+
+    // Semantically invalid Project (wrong schema_version) decodes as JSON and fails semantic Doc validation.
+    let bad_ver_cmd = "{\"type\":\"restore_document\",\"document\":{\"schema_version\":99,\"title\":\"A\",\"created_at\":\"t\",\"updated_at\":\"t\"}}"
+    assert (try Command.from_json_str(bad_ver_cmd)) is .Err(.Doc(.UnsupportedSchemaVersion { found: 99, expected: 1 }))
+
+    let bad_ver_diff = "{\"base_revision\":0,\"revision\":1,\"kind\":\"commit\",\"label\":\"x\",\"ops\":[{\"op\":\"document_replaced\",\"previous\":{\"schema_version\":99,\"title\":\"A\",\"created_at\":\"t\",\"updated_at\":\"t\"},\"next\":{\"schema_version\":1,\"title\":\"B\",\"created_at\":\"t\",\"updated_at\":\"t\"}}]}"
+    assert (try DocumentDiff.from_json_str(bad_ver_diff)) is .Err(.Doc(.UnsupportedSchemaVersion { found: 99, expected: 1 }))
+}
+
+test "check_proto_bytes_and_utf8 reports exact valid_up_to offset and shared validators reject invalid bounds" {
+    // "é" (0xC3 0xA9) followed by invalid byte 0xFF => valid_up_to == 2.
+    let invalid_utf8: [u8] = [0xC3u8, 0xA9u8, 0xFFu8]
+    assert (try check_proto_bytes_and_utf8(invalid_utf8, ProtoParseLimits.default())) is .Err(.InvalidUtf8 { valid_up_to: 2, .. })
+
+    // Zero-duration TimeRange rejected by validate_positive_nonnegative_range.
+    let zero_range = zonda.time.TimeRange.new(zonda.time.Ticks.new(10), zonda.time.Ticks.new(10))?
+    assert (try validate_positive_nonnegative_range(zero_range, "diff.removed_range")) is .Err(.InvalidField { field: "diff.removed_range", .. })
+
+    // Deliverable dimensions, layer opacity, clip opacity, and audio clip gain bounds.
+    let bad_deliv = zonda.doc.Deliverable { width: 0u32, ..diff_test_deliverable("d1") }
+    assert (try validate_deliverable_static(bad_deliv)) is .Err(.InvalidField { field: "deliverable.dimensions", .. })
+
+    let bad_layer = zonda.doc.Layer { opacity: 1.5f32, ..diff_test_layer("l1") }
+    assert (try validate_layer_static(bad_layer)) is .Err(.InvalidField { field: "layer.opacity", .. })
+
+    let bad_clip = zonda.doc.Clip { opacity: -0.1f32, ..diff_test_clip("c1", 0, 100)? }
+    assert (try validate_clip_static(bad_clip)) is .Err(.InvalidField { field: "clip.opacity", .. })
+
+    let bad_aclip = zonda.doc.AudioClip { gain: -1.0f32, ..diff_test_audio_clip("ac1", 0, 100)? }
+    assert (try validate_audio_clip_static(bad_aclip)) is .Err(.InvalidField { field: "audio_clip.gain", .. })
+}
