@@ -535,3 +535,47 @@ test "a picked path that can't be one is named with its reason, also when it is 
     assert s.app.panels.media.model.error() is .Some(said) && said.contains("bad.png")
 }
 
+test "disconnect clears queued imports, import errors, imported count, finding, and adding across same-project reconnect" {
+    let s = media_window("b-reel", SONG_GONE)?
+    let out = zonda_ui.Out.new()
+
+    // Seed queued imports (with one invalid path -> import_errors, one in-flight, two queued),
+    // complete one so imported == 1, plus active finding and adding states.
+    hear(mut s.app.panels.media, .Picked { tag: TAG_BROWSE_IMPORT, paths: ["/a/../bad.png", "/a/n0.png", "/a/n1.png", "/a/n2.png"] }, s.app.desk, mut out)
+    let .Some(tag0) = called(mut out) else { assert false; return }
+    hear(mut s.app.panels.media, .Answer { tag: tag0, result: .Ok(brought_in(0)) }, s.app.desk, mut out)
+    let _ = called(mut out) // n1.png started; n2.png still queued in to_import, imported == 1, import_errors non-empty
+    press(mut s.app.panels.media, "m-song", s.app.desk, mut out) // missing -> sets finding = .Some("m-song")
+    press(mut s.app.panels.media, "m-badge", s.app.desk, mut out) // sets adding = .Some("m-badge")
+    let _ = take_out(mut out)
+
+    assert !s.app.panels.media.to_import.is_empty()
+    assert s.app.panels.media.imported == 1u64
+    assert !s.app.panels.media.import_errors.is_empty()
+    assert s.app.panels.media.finding == .Some("m-song")
+    assert s.app.panels.media.adding == .Some("m-badge")
+
+    // Disconnect and reconnect to the SAME project (so .Connected skips reset_media_panel_state).
+    hear(mut s.app.panels.media, .Disconnected, s.app.desk, mut out)
+    let _ = take_out(mut out)
+    assert s.app.panels.media.to_import.is_empty()
+    assert s.app.panels.media.imported == 0u64
+    assert s.app.panels.media.import_errors.is_empty()
+    assert s.app.panels.media.finding is .None
+    assert s.app.panels.media.adding is .None
+
+    hear(mut s.app.panels.media, .Connected, s.app.desk, mut out)
+    let _ = take_out(mut out)
+
+    // Receiving a tools refresh answer after reconnect must NOT resume stale to_import or surface stale import_errors.
+    hear(mut s.app.panels.media, .Answer { tag: TAG_LIST_TOOLS, result: .Ok("{\"tools\":[]}") }, s.app.desk, mut out)
+    assert called(mut out) is .None
+    assert s.app.panels.media.model.error() is .None
+
+    // Stale finding/adding must not fire on late callbacks after reconnect.
+    hear(mut s.app.panels.media, .Picked { tag: TAG_FIND_ONE, paths: ["/a/found.m4a"] }, s.app.desk, mut out)
+    assert called(mut out) is .None
+    hear(mut s.app.panels.media, .Answer { tag: TAG_ADD, result: .Err("late failure") }, s.app.desk, mut out)
+    assert s.app.panels.media.model.error() is .None
+    assert s.app.panels.media.refused is .None
+}

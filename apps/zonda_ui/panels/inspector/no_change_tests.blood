@@ -45,3 +45,133 @@ test "the other text wins over one's own, whichever way the answers come" {
     assert w.send() == .Some("Theirs")
 }
 
+test "editing while a save is in flight updates base when answered before sync" {
+    // 1. User types "Saved", sends it, then continues typing "Draft" before the HTTP reply arrives.
+    let w = zonda_ui.panels.copy_docs.Writing.new()
+    w.start("Old")
+    w.set_text("Saved")
+    w.wrote()
+    assert w.send() == .Some("Saved")
+    w.set_text("Draft")
+    w.wrote()
+    // HTTP reply arrives before WS diff: base must advance to "Saved".
+    w.answered(true)
+    assert w.words is .Written && !w.failed
+    assert w.expected() == "Saved"
+    // Delayed WS diff for "Saved" must NOT be misclassified as an external edit.
+    w.meet("Saved")
+    assert w.theirs is .None && w.words is .Written && w.text() == "Draft"
+    // Typing back "Old" must send "Old" instead of settling against stale base.
+    w.set_text("Old")
+    w.wrote()
+    assert w.send() == .Some("Old")
+
+    // 2. Escape (drop_words) after answered(true) reverts to "Saved", not stale "Old".
+    let w2 = zonda_ui.panels.copy_docs.Writing.new()
+    w2.start("Old")
+    w2.set_text("Saved")
+    w2.wrote()
+    assert w2.send() == .Some("Saved")
+    w2.set_text("Draft")
+    w2.wrote()
+    w2.answered(true)
+    w2.drop_words()
+    assert w2.text() == "Saved" && w2.words is .Kept && w2.theirs is .None
+
+    // 3. If the in-flight save fails while editing "Draft", base stays "Old" and Draft is not marked failed.
+    let w3 = zonda_ui.panels.copy_docs.Writing.new()
+    w3.start("Old")
+    w3.set_text("Saved")
+    w3.wrote()
+    assert w3.send() == .Some("Saved")
+    w3.set_text("Draft")
+    w3.wrote()
+    w3.answered(false)
+    assert w3.expected() == "Old" && w3.words is .Written && !w3.failed
+    w3.drop_words()
+    assert w3.text() == "Old" && w3.words is .Kept
+
+    // 4. If WS already delivered "Saved" and a later external edit "Other" before answered(true),
+    //    answered(true) must not overwrite base "Other" with stale "Saved".
+    let w4 = zonda_ui.panels.copy_docs.Writing.new()
+    w4.start("Old")
+    w4.set_text("Saved")
+    w4.wrote()
+    assert w4.send() == .Some("Saved")
+    w4.set_text("Draft")
+    w4.wrote()
+    w4.meet("Saved")
+    w4.meet("Other")
+    w4.answered(true)
+    assert w4.expected() == "Other" && w4.theirs == .Some("Other")
+
+    // 5. Coalesced WS: external "Other" arrives while "Saved" is still in flight (without WS "Saved"),
+    //    then delayed answered(true) for "Saved" must NOT clobber base "Other" back to stale "Saved".
+    let w5 = zonda_ui.panels.copy_docs.Writing.new()
+    w5.start("Old")
+    w5.set_text("Saved")
+    w5.wrote()
+    assert w5.send() == .Some("Saved")
+    w5.set_text("Draft")
+    w5.wrote()
+    w5.meet("Other")
+    assert w5.theirs == .Some("Other")
+    w5.answered(true)
+    assert w5.expected() == "Other" && w5.theirs == .Some("Other") && w5.words is .Written && !w5.failed
+    w5.drop_words()
+    assert w5.text() == "Other" && w5.words is .Kept
+
+    // 6. Coalesced WS while still .Sent (no local Draft): answered(true) preserves base "Other",
+    //    does not mark failed (shows changed-meanwhile, not not-saved).
+    let w6 = zonda_ui.panels.copy_docs.Writing.new()
+    w6.start("Old")
+    w6.set_text("Saved")
+    w6.wrote()
+    assert w6.send() == .Some("Saved")
+    w6.meet("Other")
+    w6.answered(true)
+    assert w6.expected() == "Other" && w6.theirs == .Some("Other") && w6.words is .Written && !w6.failed
+
+    // 7. Settle-while-.Written: user edits "Draft" then reverts back to "Saved" while in flight;
+    //    answered(true) settles to .Kept. Similarly answered(false) when reverted to "Old" settles.
+    let w7 = zonda_ui.panels.copy_docs.Writing.new()
+    w7.start("Old")
+    w7.set_text("Saved")
+    w7.wrote()
+    assert w7.send() == .Some("Saved")
+    w7.set_text("Draft")
+    w7.wrote()
+    w7.set_text("Saved")
+    w7.wrote()
+    w7.answered(true)
+    assert w7.words is .Kept && !w7.failed && w7.expected() == "Saved"
+
+    let w8 = zonda_ui.panels.copy_docs.Writing.new()
+    w8.start("Old")
+    w8.set_text("Saved")
+    w8.wrote()
+    assert w8.send() == .Some("Saved")
+    w8.set_text("Draft")
+    w8.wrote()
+    w8.set_text("Old")
+    w8.wrote()
+    w8.answered(false)
+    assert w8.words is .Kept && !w8.failed && w8.expected() == "Old"
+
+    // 8. "Take other" while a save is in flight: external "Theirs" arrives after send("Mine"),
+    //    so take_theirs() -> send() must still see expected() == "Mine" and queue "Theirs".
+    let w9 = zonda_ui.panels.copy_docs.Writing.new()
+    w9.start("Old")
+    w9.set_text("Mine")
+    w9.wrote()
+    assert w9.send() == .Some("Mine")
+    w9.meet("Theirs")
+    assert w9.theirs == .Some("Theirs")
+    w9.take_theirs()
+    assert w9.expected() == "Mine"
+    assert w9.send() == .Some("Theirs")
+    w9.meet("Mine")
+    assert w9.text() == "Theirs" && w9.words is .Sent
+    w9.answered(true)
+    assert w9.text() == "Theirs" && w9.words is .Kept && w9.theirs is .None && !w9.failed
+}

@@ -399,3 +399,37 @@ test "a deleted project's session is forgotten" {
         assert kept.session is .None && kept.working
     }
 }
+
+test "EditError.to_reply returns 413 for ProtoError.PayloadTooLarge and 413/404 for ProtoError.Doc" {
+    provide { Machine } {
+        let too_big = EditError.Proto(.PayloadTooLarge { actual: 20_000, max: 16_384 }).to_reply()
+        assert too_big.status == 413
+
+        let doc_big = EditError.Proto(.Doc(.FileTooLarge { actual: 20_000, max: 16_384 })).to_reply()
+        assert doc_big.status == 413
+
+        let doc_missing = EditError.Proto(.Doc(.Io { path: "missing.json", kind: "NotFound", detail: "no such file" })).to_reply()
+        assert doc_missing.status == 404
+
+        let doc_bad = EditError.Proto(.Doc(.InvalidField { field: "title", reason: "empty" })).to_reply()
+        assert doc_bad.status == 400
+
+        // Sibling EngineError.Proto mappings must match EditError.Proto status codes (413/404/400).
+        assert EditError.Engine(.Proto(.PayloadTooLarge { actual: 20_000, max: 16_384 })).to_reply().status == 413
+        assert EditError.Engine(.Proto(.Doc(.FileTooLarge { actual: 20_000, max: 16_384 }))).to_reply().status == 413
+        assert EditError.Engine(.Proto(.Doc(.Io { path: "missing.json", kind: "NotFound", detail: "no such file" }))).to_reply().status == 404
+        assert EditError.Engine(.Proto(.Doc(.InvalidField { field: "title", reason: "empty" }))).to_reply().status == 400
+
+        // Concrete live HTTP path: PATCH /v1/settings/preferences with >16 KiB body returns 413.
+        let td = zondad_test_temp_dir("zondad_prefs_413_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let lock = std.sync.Shared.new_mutex<u8>(0u8)
+        defer { std.sync.Shared.release_mutex<u8>(move lock) }
+        let big_body = std.bytes.Bytes.new()
+        big_body.push_str("{\"locale\":\"${"a".repeat(20_000)}\"}")
+        let req = Request { method: .Patch, path: PREFERENCES_PATH, query: "", socket_key: "", body: move big_body }
+        let facts = Facts { pid: 1, stopping: false, config_dir: td.path().clone() }
+        let reply = answer_settings(req, facts, lock)
+        assert reply.status == 413
+    }
+}
