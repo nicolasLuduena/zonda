@@ -95,6 +95,7 @@ fn validate_video_params(params: Map<str, std.json.Value>, film: bool) fails { J
     for key in zonda.doc.sorted_keys(params) {
         let .Some(value) = params.lookup(key) else { continue }
         match key {
+            "prompt" | "aspect_ratio" | "duration_secs" | "seed" if film => fail invalid_job("this video_gen tool renders a film by its name and takes no `${key}`; what the film can change goes in `params_json`"),
             "prompt" => {
                 let .Some(prompt) = value.as_str() else { fail invalid_job("video_gen prompt parameter must be a string") }
                 if zonda.doc.is_blank(prompt) || prompt.len() > zonda.tools.MAX_VIDEO_GEN_PROMPT_BYTES || zonda.doc.contains_nul(prompt) {
@@ -183,25 +184,45 @@ fn without_host_paths(value: std.json.Value) -> std.json.Value {
     }
 }
 
-/// Whether `text` holds an absolute path, one from the home folder, or one that leads out of its folder.
+/// Whether `text` holds an absolute path, one from a home folder, or one that leads out of its folder.
 /// Rather one text too many than a path that is kept.
 fn names_host_path(text: str) -> bool {
     if text.is_empty() { return false }
-    if std.text.ascii_lower_str(text).contains("file:/") || text.contains("\\\\") || zonda.doc.has_forbidden_path_bytes_or_parent_segment(text) { return true }
+    let lower = std.text.ascii_lower_str(text)
+    if lower.contains("file:/") || text.contains("../") || text.contains("..\\") || text.contains("\\\\") || zonda.doc.has_forbidden_path_bytes_or_parent_segment(text) { return true }
+    // Whether the byte before belongs to a word, as `16` in `16/9`, and whether that word is an option, as `-o` in `-o/x`.
+    let in_word = false
+    let in_option = false
     for i in 0..text.len() {
-        if i + 1 == text.len() || (i > 0 && is_name_byte(text.byte(i - 1))) { continue }
         let b = text.byte(i)
-        let next = text.byte(i + 1)
-        // `://` belongs to a web address.
-        if b == '/' && next != ' ' && !(next == '/' && i > 0 && text.byte(i - 1) == ':') { return true }
-        if b == '~' && next == '/' { return true }
-        let drive = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
-        if drive && next == ':' && i + 2 < text.len() && (text.byte(i + 2) == '\\' || text.byte(i + 2) == '/') { return true }
+        let begins = !in_word || in_option || text.byte(i - 1) == '-'
+        if (b == '/' || b == '\\') && begins && i + 1 < text.len() && text.byte(i + 1) != ' ' && !opens_web_address(lower, i) { return true }
+        if b == '~' && begins && opens_home(text, i) { return true }
+        let is_part = is_word_byte(b)
+        in_option = is_part && (if in_word { in_option } else { b == '-' })
+        in_word = is_part
     }
     false
 }
 
-/// Whether what follows `b` still belongs to the same word, as the `/` in `16/9`.
-fn is_name_byte(b: u8) -> bool {
-    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '-' || b == '.' || b == '/' || b == '~' || b >= 0x80
+/// Whether the slash at `i` of `lower` is the first one of `http://` or `https://` with a host after it.
+fn opens_web_address(lower: str, i: u64) -> bool {
+    if !(lower[..i].ends_with("http:") || lower[..i].ends_with("https:")) || i + 1 >= lower.len() || lower.byte(i + 1) != '/' { return false }
+    i + 2 == lower.len() || (is_word_byte(lower.byte(i + 2)) && lower.byte(i + 2) != '/')
+}
+
+/// Whether the `~` at `i` begins a path from a home folder: `~/` or `~name/`.
+fn opens_home(text: str, i: u64) -> bool {
+    for k in i + 1..text.len() {
+        let b = text.byte(k)
+        if b == '/' || b == '\\' { return true }
+        if !is_word_byte(b) && b < 0x80 { return false }
+    }
+    false
+}
+
+/// Whether what follows `b` still belongs to the same word. Only ASCII counts, since quotes and spaces of other
+/// kinds are no part of one.
+fn is_word_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '-' || b == '.' || b == '/' || b == '~'
 }

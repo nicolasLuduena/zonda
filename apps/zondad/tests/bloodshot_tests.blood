@@ -71,6 +71,7 @@ test "only a plain name is taken for a film, and only a frame or a time for its 
         let deep = "${std.text.repeat("{\"a\":", 13)}1${std.text.repeat("}", 13)}"
         let long = std.text.repeat("x", MAX_JOB_TEXT_BYTES)
         for bad in [
+            "{\"film\":\"a\",\"prompt\":\"/home/me/x.png\"}", "{\"film\":\"a\",\"aspect_ratio\":\"16:9\"}", "{\"film\":\"a\",\"duration_secs\":5}", "{\"film\":\"a\",\"seed\":1}",
             "{}", "{\"prompt\":\"x\"}", "{\"film\":1}", "{\"film\":\"a\",\"from\":0}", "{\"film\":\"a\",\"text_file_path\":\"/etc/passwd\"}", "{\"film\":\"a\",\"output_path\":\"/x\"}", "{\"film\":\"a\",\"text\":\"x\"}",
             "{\"film\":\"a\",\"params_json\":[1]}", "{\"film\":\"a\",\"params_json\":\"[1]\"}", "{\"film\":\"a\",\"params_json\":\"{\"}", "{\"film\":\"a\",\"params_json\":null}",
             "{\"film\":\"a\",\"params_json\":${deep}}", "{\"film\":\"a\",\"params_json\":{\"a\":\"${long}\"}}",
@@ -121,6 +122,15 @@ test "what the project keeps of a film's parameters names no place on this compu
         let kept = recorded_film_params(text_params([("params_json", "{\"list\":[{\"a\":\"${path}\"}]}")]))?
         assert there(kept.lookup("params_json"))?.encode() == "{\"list\":[{\"a\":\"[REDACTED]\"}]}"
     }
+    for text in [
+        "see ../secret.txt", "flag=../secret", "'../x'", "..\\x", "a ..\\..\\x", "“/home/alice/secret.png”", "«~/Documents/keys.txt»", "\u{a0}/etc/passwd", "“C:\\x”", "\u{3000}\\Users\\a",
+        "~alice/.ssh/id_rsa", "see ~alice/x", "~josé/x", "\\Users\\alice\\secret.png", "C:\\Users\\a", "c:/x", "C://x", "-o/home/alice/logo.png", "--out/home/a", "-oC:\\x", "a-/etc/x",
+        "://etc/passwd", "x://etc/passwd", "http:/etc/passwd", "https:///etc/passwd", "https:// /etc/passwd", "https://a.b/c?d=/etc/passwd", "FILE:///x", "a\n/etc/passwd", "a\t~/x",
+    ] { assert names_host_path(text) }
+    for text in [
+        "", "/", "~", "so...", "wait… what", "24/7", "and/or", "1 / 2", "16:9", "~5 min", "a ~ b", "well-known/path", "assets/my-logo/v-2.png", "./logo.png", "imágenes/día/1.png",
+        "https://example.com/a", "see https://example.com/~me/a-b/c.png now", "“https://example.com/a”", "HTTP://EXAMPLE.COM:80/a", "https://", "a -- b", "-1.5",
+    ] { assert !names_host_path(text) }
     let plain = "{\"title\":\"24/7 and 16:9\",\"url\":\"https://example.com/a\",\"n\":1.50,\"asset\":\"assets/logo.png\",\"wait\":\"so...\"}"
     let kept = recorded_film_params(text_params([("film", "a"), ("params_json", plain.clone())]))?
     assert there(kept.lookup("params_json"))?.encode() == plain && there(kept.lookup("film"))?.as_str() == .Some("a")
@@ -132,11 +142,39 @@ test "a film is rendered by the program on the path, and without one the job say
         if std.sys.Env.var("ZONDA_FILM_TEST") is .Some(root) {
             let (project, config) = film_folders(root)?
             let bin = std.path.join(root, "bin")
-            let .Start(spec) = plan_film(project, config, "{\"film\":\"logo\",\"params_json\":{\"title\":\"Hi\",\"api_key\":\"k-123\"}}") else { assert false; return }
+            let settings = PlanSettings { folders: PluginFolders {}, default_config_dir: .Some(config.clone()), policy: zonda.tools.HttpEndpointPolicy.strict() }
+            let store = zonda.secrets.UserSecretStore.load_from_config_dir(config)?
+            let _ = store.set_secret("OTHER_KEY", JOB_SECRET)?
+            let _ = store.save_atomic(config)?
+            let listener = any_port()?
+            defer { std.sys.Net.close(move listener) ?? () }
+            let f = job_front()?
+            let real = std.sys.Fs.resolve(project)?
+            for bad in ["../x", "/etc/passwd", "--help"] {
+                assert told(mut f, listener, real, "run_media_tool", start_args("{\"tool_id\":\"${BLOODSHOT}\",\"params\":{\"film\":\"${bad}\"}}"), settings)?.contains("film")
+            }
+            assert f.media.queue.is_empty() && calls_of(bin) == ""
+            let params = "{\"$${env:HOME}\":\"e\",\"/home/me\":1,\"api_key\":\"k-123\",\"title\":\"Hi\",\"x ${JOB_SECRET}\":\"v\"}"
+            assert told(mut f, listener, real, "run_media_tool", start_args("{\"tool_id\":\"${BLOODSHOT}\",\"params\":{\"film\":\"logo\",\"params_json\":${params}}}"), settings)?.contains("\"job_id\":\"media-job-1\"")
+            assert f.media.queue.len() == 1
+            let spec = f.media.queue[0].clone()
             let made = try_spec(spec.clone(), "200 OK", "{\"revision\":2}", || false)?
             assert made.outcome is .Succeeded { .. } && made.assets == 1 && made.left == 0
-            assert calls_of(bin) == "[[\"render\",\"logo\",\"OUT\",\"--params-json\",\"PARAMS\"],\"{\\\"api_key\\\":\\\"k-123\\\",\\\"title\\\":\\\"Hi\\\"}\"]\n"
-            assert made.asked.contains("\"params_json\":{\"title\":\"Hi\"}") && !made.asked.contains("k-123")
+            let call = std.json.Value.parse(calls_of(bin))?
+            assert call.at(0)?.encode() == "[\"render\",\"logo\",\"OUT\",\"--params-json\",\"PARAMS\"]"
+            assert std.json.Value.parse(there(call.at(1)?.as_str())?)? == std.json.Value.parse(params)?
+
+            // What the job asked for is carried out, and the project then says how the film was made.
+            let asked = made.asked[std.bytes.find(std.bytes.of_str(made.asked), 0, made.asked.len(), b"\r\n\r\n") + 4..]
+            let tx = zonda.proto.Transaction.from_json_bytes(std.json.Cursor.new(std.bytes.of_str(asked)).field("transaction")?.raw()?)?
+            let project_store = zonda.engine.ProjectStore.open(real)?
+            let _ = project_store.commit(tx, "2026-01-01T00:00:00Z")?
+            let .Succeeded { asset_id, relative_path, .. } = made.outcome else { assert false; return }
+            let entry = there(provenance_of(zonda.doc.load_project_dir(real)?)?.entries.lookup(asset_id))?
+            assert entry.tool_id == BLOODSHOT && entry.relative_path == relative_path && entry.sanitized_params.len() == 2
+            assert there(entry.sanitized_params.lookup("film"))?.encode() == "\"logo\"" && there(entry.sanitized_params.lookup("params_json"))?.encode() == "{\"title\":\"Hi\"}"
+            let written = std.sys.Fs.read_text(std.path.join(real, "zonda.json"))?
+            for hidden in ["k-123", JOB_SECRET, "$${env:", "/home/me", root] { assert !written.contains(hidden) }
 
             std.sys.Fs.remove(std.path.join(bin, "bloodshot"))?
             let missing = try_spec(spec, "", "", || false)?
@@ -153,6 +191,33 @@ test "a film is rendered by the program on the path, and without one the job say
         again.args = args.slice(1, args.len() - 1)
         again.env = .Some(["PATH=${bin}", "ZONDA_FILM_TEST=${td.path()}"])
         assert std.sys.Process.run_status(again)?.status is .Code { code: 0 }
+    }
+}
+
+test "a film's tool is found for a transcription too, and refused for what it is" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("zondad_film_heard_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = timed_project(td.path(), "p")?
+        let d = desk_for(folder)?
+        let cache = std.sync.Shared.new_mutex<PluginCache>(PluginCache.new(false))
+        defer { std.sync.Shared.release_mutex<PluginCache>(move cache) }
+        for (tool, status, why) in [(BLOODSHOT, 400u16, "not a transcription tool"), ("none", 404u16, "none")] {
+            let body = "{\"project_dir\":${quoted(folder)},\"composition_id\":\"c\",\"language\":\"en\",\"media_id\":\"m\",\"tool_id\":\"${tool}\"}"
+            let work = EditWork { who: 0, turn: 0, request: posted(TRANSCRIBE_PATH, body), facts: Facts { pid: 1, stopping: false, config_dir: td.path().clone() } }
+            let .Err(e) = try d.plan_transcription(work, "", cache) else { assert false; return }
+            let reply = e.to_reply()
+            assert reply.status == status && reply.body.contains(why)
+        }
+    }
+}
+
+test "a program that can't be looked at is not called missing" {
+    provide { std.sys.Host } {
+        let missing = zonda.run_tool.RunToolError.Io { path: "p", kind: "NotFound", detail: "" }
+        assert program_problem("t", "p", missing).message.contains("not on the PATH")
+        let refused = program_problem("t", "p", .Io { path: "/x/p", kind: "PermissionDenied", detail: "permission denied" })
+        assert !refused.message.contains("PATH") && refused.message.contains("/x/p")
     }
 }
 

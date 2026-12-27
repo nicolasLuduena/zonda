@@ -323,18 +323,27 @@ fn tx_body(project_dir: str, label: str, move commands: Vec<zonda.proto.Command>
 pub fn sanitize_job_params(params: Map<str, std.json.Value>, secrets: Vec<str>) -> Map<str, std.json.Value> {
     let out: Map<str, std.json.Value> = Map.new()
     for key in params.keys_view() {
-        if zonda.tools.is_sensitive_key_name(key) { continue }
+        if !keeps_key(key, secrets) { continue }
         if params.lookup(key) is .Some(value) { out.insert(key.clone(), sanitize_job_value(value, secrets, 0)) }
     }
     out
 }
+
+/// Whether something named `key` is kept. A name that would have to be redacted goes with its value: two of them
+/// would become one name twice.
+fn keeps_key(key: str, secrets: Vec<str>) -> bool {
+    !zonda.tools.is_sensitive_key_name(key) && !names_reference(key) && zonda.secrets.redact_secrets_in_text(key, secrets) == key
+}
+
+/// Whether `text` refers to a stored secret or to a variable of the environment.
+fn names_reference(text: str) -> bool { text.contains("$${secret:") || text.contains("$${env:") }
 
 fn sanitize_job_value(value: std.json.Value, secrets: Vec<str>, depth: u64) -> std.json.Value {
     if depth > 16 { return .Str { value: "[TRUNCATED]" } }
     match value {
         .Null | .Bool { .. } | .Number { .. } => value.clone(),
         .Str { value: text } => {
-            if text.contains("$${secret:") || text.contains("$${env:") { return .Str { value: "[REDACTED]" } }
+            if names_reference(text) { return .Str { value: "[REDACTED]" } }
             .Str { value: zonda.secrets.redact_secrets_in_text(text, secrets) }
         }
         .List { items } => {
@@ -345,7 +354,7 @@ fn sanitize_job_value(value: std.json.Value, secrets: Vec<str>, depth: u64) -> s
         .Object { keys, values } => {
             let kept = std.json.object()
             for i in 0..keys.len() {
-                if !zonda.tools.is_sensitive_key_name(keys[i]) { kept.push(keys[i], sanitize_job_value(values[i], secrets, depth + 1)) }
+                if keeps_key(keys[i], secrets) { kept.push(keys[i], sanitize_job_value(values[i], secrets, depth + 1)) }
             }
             kept.finish()
         }
