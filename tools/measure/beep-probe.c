@@ -7,6 +7,7 @@
 //   beep-probe [QUIET_SAMPLES] [--quiet-samples N] [--thresh F] [--target NAME]
 //              [--latency NUM/DEN] [--name STREAM_NAME] [--beeps-only]
 #define _GNU_SOURCE
+#include <errno.h>
 #include <limits.h>
 #include <math.h>
 #include <signal.h>
@@ -26,6 +27,95 @@ struct BeepProbeState {
     int emit_quiet;
     int emit_lost;
 };
+
+struct BeepProbeConfig {
+    const char *target;
+    const char *latency;
+    const char *stream_name;
+    long quiet_thresh;
+    float thresh;
+    int emit_quiet;
+    int emit_lost;
+};
+
+static int parse_quiet_samples(const char *arg, long *out) {
+    if (!arg || !*arg) return 0;
+    errno = 0;
+    char *end = NULL;
+    long v = strtol(arg, &end, 10);
+    if (errno == ERANGE || end == arg || *end != '\0' || v < 48 || v > 480000) return 0;
+    *out = v;
+    return 1;
+}
+
+static int parse_thresh(const char *arg, float *out) {
+    if (!arg || !*arg) return 0;
+    errno = 0;
+    char *end = NULL;
+    float v = strtof(arg, &end);
+    if (errno == ERANGE || end == arg || *end != '\0' || !isfinite(v) || v <= 0.0f || v > 1.0f) return 0;
+    *out = v;
+    return 1;
+}
+
+static int beep_probe_parse_args(int argc, char **argv, struct BeepProbeConfig *cfg, FILE *err) {
+    if (!cfg) return 2;
+    cfg->target = NULL;
+    cfg->latency = "512/48000";
+    cfg->stream_name = "syncprobe";
+    cfg->quiet_thresh = 4800;
+    cfg->thresh = 0.02f;
+    cfg->emit_quiet = 1;
+    cfg->emit_lost = 1;
+
+    int seen_positional = 0;
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (strcmp(a, "--target") == 0) {
+            if (i + 1 >= argc || !argv[i + 1][0]) {
+                if (err) fprintf(err, "beep-probe: --target requires a non-empty value\n");
+                return 2;
+            }
+            cfg->target = argv[++i];
+        } else if (strcmp(a, "--latency") == 0) {
+            if (i + 1 >= argc || !argv[i + 1][0]) {
+                if (err) fprintf(err, "beep-probe: --latency requires a non-empty value\n");
+                return 2;
+            }
+            cfg->latency = argv[++i];
+        } else if (strcmp(a, "--thresh") == 0) {
+            if (i + 1 >= argc || !parse_thresh(argv[i + 1], &cfg->thresh)) {
+                if (err) fprintf(err, "beep-probe: --thresh requires a finite number in (0, 1]\n");
+                return 2;
+            }
+            i++;
+        } else if (strcmp(a, "--quiet-samples") == 0) {
+            if (i + 1 >= argc || !parse_quiet_samples(argv[i + 1], &cfg->quiet_thresh)) {
+                if (err) fprintf(err, "beep-probe: --quiet-samples requires an integer in [48, 480000]\n");
+                return 2;
+            }
+            i++;
+        } else if (strcmp(a, "--name") == 0) {
+            if (i + 1 >= argc || !argv[i + 1][0]) {
+                if (err) fprintf(err, "beep-probe: --name requires a non-empty value\n");
+                return 2;
+            }
+            cfg->stream_name = argv[++i];
+        } else if (strcmp(a, "--beeps-only") == 0) {
+            cfg->emit_quiet = 0;
+            cfg->emit_lost = 0;
+        } else if (a[0] == '-') {
+            if (err) fprintf(err, "beep-probe: unknown option '%s'\n", a);
+            return 2;
+        } else if (!seen_positional && parse_quiet_samples(a, &cfg->quiet_thresh)) {
+            seen_positional = 1;
+        } else {
+            if (err) fprintf(err, "beep-probe: invalid argument '%s'\n", a);
+            return 2;
+        }
+    }
+    return 0;
+}
 
 static int beep_probe_compute_first_ns(const struct pw_time *t, unsigned n, long long *out_first) {
     if (!t || !out_first || t->rate.denom <= 0) return 0;
@@ -54,8 +144,11 @@ static int beep_probe_process_buffer(const struct pw_time *t, int time_rc,
         st->expect = 0;
         return 0;
     }
-    if (st->emit_lost && st->expect && first - st->expect > 1000000) {
-        fprintf(out, "lost %lld %.1f\n", st->expect, (first - st->expect) / 1e6);
+    if (st->emit_lost && st->expect != 0 && first > st->expect) {
+        __int128 gap_ns = (__int128)first - (__int128)st->expect;
+        if (gap_ns > 1000000) {
+            fprintf(out, "lost %lld %.1f\n", st->expect, (double)gap_ns / 1e6);
+        }
     }
     __int128 exp128 = (__int128)first + ((__int128)n * 1000000000LL) / 48000LL;
     st->expect = (exp128 >= (__int128)LLONG_MIN && exp128 <= (__int128)LLONG_MAX) ? (long long)exp128 : 0;
@@ -78,8 +171,9 @@ static int beep_probe_process_buffer(const struct pw_time *t, int time_rc,
                 }
             }
             st->quiet = 0;
-        } else {
-            if (++st->quiet == st->quiet_thresh && st->emit_quiet) {
+        } else if (st->quiet < LONG_MAX) {
+            st->quiet++;
+            if (st->quiet == st->quiet_thresh && st->emit_quiet) {
                 fprintf(out, "quiet %lld\n", st->ended);
             }
         }
@@ -158,31 +252,15 @@ static void quit(void *d, int s) {
 }
 
 int main(int argc, char **argv) {
-    const char *target = NULL;
-    const char *latency = "512/48000";
-    const char *stream_name = "syncprobe";
-
-    for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--target") == 0 && i + 1 < argc) {
-            target = argv[++i];
-        } else if (strcmp(argv[i], "--latency") == 0 && i + 1 < argc) {
-            latency = argv[++i];
-        } else if (strcmp(argv[i], "--thresh") == 0 && i + 1 < argc) {
-            probe_state.thresh = strtof(argv[++i], NULL);
-        } else if (strcmp(argv[i], "--quiet-samples") == 0 && i + 1 < argc) {
-            long v = strtol(argv[++i], NULL, 10);
-            if (v >= 48 && v <= 480000) probe_state.quiet_thresh = v;
-        } else if (strcmp(argv[i], "--name") == 0 && i + 1 < argc) {
-            stream_name = argv[++i];
-            prog_name = stream_name;
-        } else if (strcmp(argv[i], "--beeps-only") == 0) {
-            probe_state.emit_quiet = 0;
-            probe_state.emit_lost = 0;
-        } else if (argv[i][0] != '-') {
-            long v = strtol(argv[i], NULL, 10);
-            if (v >= 48 && v <= 480000) probe_state.quiet_thresh = v;
-        }
+    struct BeepProbeConfig cfg;
+    if (beep_probe_parse_args(argc, argv, &cfg, stderr) != 0) {
+        return 2;
     }
+    probe_state.quiet_thresh = cfg.quiet_thresh;
+    probe_state.thresh = cfg.thresh;
+    probe_state.emit_quiet = cfg.emit_quiet;
+    probe_state.emit_lost = cfg.emit_lost;
+    prog_name = cfg.stream_name;
 
     pw_init(&argc, &argv);
     loop = pw_main_loop_new(NULL);
@@ -198,7 +276,7 @@ int main(int argc, char **argv) {
         PW_KEY_MEDIA_TYPE, "Audio",
         PW_KEY_MEDIA_CATEGORY, "Capture",
         PW_KEY_STREAM_CAPTURE_SINK, "true",
-        PW_KEY_NODE_LATENCY, latency,
+        PW_KEY_NODE_LATENCY, cfg.latency,
         NULL
     );
     if (!props) {
@@ -207,13 +285,13 @@ int main(int argc, char **argv) {
         pw_deinit();
         return 1;
     }
-    if (target && *target) {
-        pw_properties_set(props, PW_KEY_TARGET_OBJECT, target);
+    if (cfg.target && *cfg.target) {
+        pw_properties_set(props, PW_KEY_TARGET_OBJECT, cfg.target);
     }
 
     st_stream = pw_stream_new_simple(
         pw_main_loop_get_loop(loop),
-        stream_name,
+        cfg.stream_name,
         props,
         &ev,
         NULL

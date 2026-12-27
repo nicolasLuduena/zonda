@@ -225,5 +225,148 @@ class BloodPyApplyPatchTests(unittest.TestCase):
             self.assertEqual(target.read_bytes(), b"first\nsecond")
 
 
+class BloodPyDownloadAndWinSdksTests(unittest.TestCase):
+    def test_download_file_forwards_timeout_and_user_agent_to_curl(self) -> None:
+        blood_py = _load_blood_py()
+        payload = b"hello-zonda-payload"
+        expected_sha = hashlib.sha256(payload).hexdigest()
+
+        with tempfile.TemporaryDirectory(prefix="zonda-test-dl-curl-") as td:
+            tmp = pathlib.Path(td)
+            args_log = tmp / "curl.args"
+            fake_curl = tmp / "fake-curl"
+            fake_curl.write_text(
+                "#!/bin/sh\n"
+                f"printf '%s\\n' \"$@\" > {shlex.quote(str(args_log))}\n"
+                "out=''\n"
+                "while [ $# -gt 0 ]; do\n"
+                "  if [ \"$1\" = '-o' ]; then out=\"$2\"; shift 2; continue; fi\n"
+                "  shift\n"
+                "done\n"
+                "printf 'hello-zonda-payload' > \"$out\"\n",
+                encoding="utf-8",
+            )
+            fake_curl.chmod(fake_curl.stat().st_mode | stat.S_IXUSR)
+            dest = tmp / "out.bin"
+
+            with mock.patch.object(blood_py.shutil, "which", return_value=str(fake_curl)):
+                blood_py.download_file(
+                    "https://example.invalid/sdk.zip",
+                    dest,
+                    expected_sha,
+                    timeout=180,
+                    user_agent="zonda-win-sdks/1",
+                )
+
+            self.assertEqual(dest.read_bytes(), payload)
+            recorded = args_log.read_text(encoding="utf-8").splitlines()
+            self.assertIn("--max-time", recorded)
+            self.assertEqual(recorded[recorded.index("--max-time") + 1], "180")
+            self.assertIn("-A", recorded)
+            self.assertEqual(recorded[recorded.index("-A") + 1], "zonda-win-sdks/1")
+
+            # Checksum mismatch must fail closed with exit code 1.
+            with (
+                mock.patch.object(blood_py.shutil, "which", return_value=str(fake_curl)),
+                mock.patch("sys.stderr", io.StringIO()),
+            ):
+                with self.assertRaises(SystemExit) as cm:
+                    blood_py.download_file(
+                        "https://example.invalid/sdk.zip",
+                        dest,
+                        "0" * 64,
+                        timeout=180,
+                        user_agent="zonda-win-sdks/1",
+                    )
+                self.assertEqual(cm.exception.code, 1)
+
+    def test_download_file_urllib_fallback_forwards_timeout_and_user_agent(self) -> None:
+        blood_py = _load_blood_py()
+        payload = b"urllib-fallback-bytes"
+        expected_sha = hashlib.sha256(payload).hexdigest()
+        seen: dict[str, object] = {}
+
+        class _FakeResp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                self.close()
+                return False
+
+        def fake_urlopen(req, timeout=None):
+            seen["url"] = req.full_url
+            seen["ua"] = req.get_header("User-agent")
+            seen["timeout"] = timeout
+            return _FakeResp(payload)
+
+        with tempfile.TemporaryDirectory(prefix="zonda-test-dl-urllib-") as td:
+            dest = pathlib.Path(td) / "out.bin"
+            with (
+                mock.patch.object(blood_py.shutil, "which", return_value=None),
+                mock.patch.object(blood_py.urllib.request, "urlopen", side_effect=fake_urlopen),
+            ):
+                blood_py.download_file(
+                    "https://example.invalid/fallback.zip",
+                    dest,
+                    expected_sha,
+                    timeout=180,
+                    user_agent="zonda-win-sdks/1",
+                )
+            self.assertEqual(dest.read_bytes(), payload)
+            self.assertEqual(seen["ua"], "zonda-win-sdks/1")
+            self.assertEqual(seen["timeout"], 180)
+
+    def test_fetch_win_sdks_delegates_to_blood_download_file_and_blocks_zip_traversal(self) -> None:
+        import zipfile
+
+        spec = importlib.util.spec_from_file_location("zonda_fetch_win_sdks", str(HERE / "fetch-win-sdks.py"))
+        assert spec is not None and spec.loader is not None
+        win_sdks = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(win_sdks)
+
+        with tempfile.TemporaryDirectory(prefix="zonda-test-winsdks-") as td:
+            tmp = pathlib.Path(td)
+            sdk_root = tmp / "win-sdks"
+            fake_zip_bytes = io.BytesIO()
+            with zipfile.ZipFile(fake_zip_bytes, "w") as zf:
+                zf.writestr("inner-root/include/curl/curl.h", "/* header */\n")
+            zip_raw = fake_zip_bytes.getvalue()
+            zip_sha = hashlib.sha256(zip_raw).hexdigest()
+
+            calls: list[dict[str, object]] = []
+
+            def fake_dl(url, dest, expected_sha256, *, timeout=120, user_agent="zonda-blood-bootstrap/1"):
+                calls.append({"url": url, "sha": expected_sha256, "timeout": timeout, "ua": user_agent})
+                dest.write_bytes(zip_raw)
+
+            with (
+                mock.patch.object(win_sdks.blood, "download_file", side_effect=fake_dl),
+                mock.patch("sys.stderr", io.StringIO()),
+            ):
+                out_dir = win_sdks.ensure_sdk(
+                    sdk_root,
+                    "curl-test",
+                    "https://example.invalid/curl.zip",
+                    zip_sha,
+                    "inner-root",
+                    "include/curl/curl.h",
+                )
+            self.assertTrue((out_dir / "include/curl/curl.h").is_file())
+            self.assertEqual((out_dir / ".sha256").read_text(encoding="utf-8").strip(), zip_sha)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0]["timeout"], 180)
+            self.assertEqual(calls[0]["ua"], "zonda-win-sdks/1")
+
+            # Verify unsafe traversal entry in zip is rejected.
+            bad_zip = tmp / "bad.zip"
+            with zipfile.ZipFile(bad_zip, "w") as zf:
+                zf.writestr("../escape.txt", "boom")
+            with mock.patch("sys.stderr", io.StringIO()):
+                with self.assertRaises(SystemExit) as cm:
+                    win_sdks.safe_extract_zip(bad_zip, tmp / "out-bad")
+                self.assertEqual(cm.exception.code, 1)
+
+
 if __name__ == "__main__":
     unittest.main()

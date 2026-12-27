@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import contextlib
+import fcntl
+import hashlib
 import json
 import os
 import pathlib
@@ -121,24 +123,43 @@ def ensure_binaries(repo_root: pathlib.Path, needed: set[str], *, auto_build: bo
 
 
 def ensure_beep_probe(measure_dir: pathlib.Path) -> pathlib.Path:
-    probe_bin = fixtures.scratch_root() / "beep-probe"
     src = measure_dir / "beep-probe.c"
-    if probe_bin.is_file() and probe_bin.stat().st_mtime >= src.stat().st_mtime:
-        return probe_bin
-    probe_bin.parent.mkdir(parents=True, exist_ok=True)
+    src_bytes = src.read_bytes()
+    cc = os.environ.get("CC", "cc")
     flags = subprocess.run(
         ["pkg-config", "--cflags", "--libs", "libpipewire-0.3"],
         check=True,
         capture_output=True,
         text=True,
     ).stdout.split()
-    tmp = probe_bin.with_suffix(f".{os.getpid()}")
-    try:
-        subprocess.run(["cc", "-O2", "-o", str(tmp), str(src), *flags, "-lm"], check=True)
-        os.replace(tmp, probe_bin)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
+    h = hashlib.sha256()
+    h.update(src_bytes)
+    h.update(b"\0")
+    h.update(cc.encode())
+    for flag in flags:
+        h.update(b"\0")
+        h.update(flag.encode())
+    digest = h.hexdigest()[:16]
+
+    root = fixtures.scratch_root()
+    root.mkdir(parents=True, exist_ok=True)
+    probe_bin = root / f"beep-probe-{digest}"
+    if probe_bin.is_file() and os.access(probe_bin, os.X_OK):
+        return probe_bin
+
+    lock_path = root / "beep-probe.lock"
+    with lock_path.open("w") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        if probe_bin.is_file() and os.access(probe_bin, os.X_OK):
+            return probe_bin
+        tmp = probe_bin.with_name(f".{probe_bin.name}.{os.getpid()}.tmp")
+        try:
+            subprocess.run([cc, "-O2", "-o", str(tmp), str(src), *flags, "-lm"], check=True)
+            os.chmod(tmp, 0o755)
+            os.replace(tmp, probe_bin)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
     return probe_bin
 
 
@@ -567,7 +588,7 @@ def _run_isolated_zonda_ui(
                 proc = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=err_f)
                 try:
                     _wait_for_window(observe, meta, proc, timeout=15.0)
-                    interact_result = interact(t_launch_ns)
+                    interact_result = interact()
                 finally:
                     _close_window_cleanly(runtime, meta, proc)
         finally:
@@ -603,7 +624,7 @@ def run_cold_start(repo_root: pathlib.Path, bins: dict[str, pathlib.Path], repea
                 src_proj,
                 prefix=f"zonda-cold-{i}-",
                 run_label=f"cold_start run {i}",
-                interact=lambda _t: time.sleep(0.8),
+                interact=lambda: time.sleep(0.8),
             )
             if not frames:
                 raise RuntimeError(f"cold_start run {i}: 0 frames recorded")
@@ -682,7 +703,7 @@ def run_playback_120hz(
     }
 
 
-def _write_sync_spans(path: pathlib.Path, duration: float, clips: list[tuple[float, float, float]], clip_file: pathlib.Path) -> pathlib.Path:
+def write_sync_spans(path: pathlib.Path, duration: float, clips: list[tuple[float, float, float]], clip_file: pathlib.Path) -> pathlib.Path:
     lines = [f"duration {int(duration * TICKS_PER_SECOND)}"]
     for a, b, c in clips:
         lines.append(
@@ -717,13 +738,13 @@ def run_av_sync(
             with tempfile.TemporaryDirectory(prefix=f"zonda-sync-{i}-") as td:
                 tmp = pathlib.Path(td)
                 for name, (duration, initial_clips, steps) in AV_SYNC_SCENARIOS.items():
-                    spans_path = _write_sync_spans(tmp / f"{name}.spans", duration, initial_clips, clip_file)
+                    spans_path = write_sync_spans(tmp / f"{name}.spans", duration, initial_clips, clip_file)
                     step_lines: list[str] = []
                     for n, step in enumerate(steps):
                         ms, what, *rest = step
                         if what == "spans":
                             at_ticks = int(rest[0] * TICKS_PER_SECOND)
-                            alt_spans = _write_sync_spans(tmp / f"{name}-{n}.spans", duration, rest[1], clip_file)
+                            alt_spans = write_sync_spans(tmp / f"{name}-{n}.spans", duration, rest[1], clip_file)
                             step_lines.append(f"{ms} spans {at_ticks} {alt_spans}")
                         elif what == "seek":
                             step_lines.append(f"{ms} seek {int(rest[0] * TICKS_PER_SECOND)}")
@@ -807,7 +828,7 @@ def run_edit_during_playback(
         for i in range(1, repeat + 1):
             load_1m = round(os.getloadavg()[0], 2)
 
-            def _do_edits(_t_launch_ns: int) -> tuple[int, int]:
+            def _do_edits() -> tuple[int, int]:
                 # Let playback warm up and audio stabilize before sending edits.
                 time.sleep(1.4)
                 t_start = time.monotonic_ns()
@@ -957,7 +978,7 @@ def _run_ui_scroll_benchmark(
         for i in range(1, repeat + 1):
             load_1m = round(os.getloadavg()[0], 2)
 
-            def _do_scroll(_t_launch_ns: int) -> tuple[int, int]:
+            def _do_scroll() -> tuple[int, int]:
                 time.sleep(1.5)
                 # Move pointer off-target first so Sway always dispatches wl_pointer.enter/motion
                 # to the newly opened window on runs 2..N in the same desk.

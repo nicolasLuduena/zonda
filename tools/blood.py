@@ -226,7 +226,19 @@ def download_file(
     last_err: str | None = None
     if curl:
         res = subprocess.run(
-            [curl, "-fsSL", "--retry", "3", "-o", str(dest), url],
+            [
+                curl,
+                "-fsSL",
+                "--retry",
+                "3",
+                "--max-time",
+                str(timeout),
+                "-A",
+                user_agent,
+                "-o",
+                str(dest),
+                url,
+            ],
             capture_output=True,
             text=True,
         )

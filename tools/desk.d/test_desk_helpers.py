@@ -237,6 +237,37 @@ class DeskBeepProbeCTests(unittest.TestCase):
             run = subprocess.run([str(bin_path), "--target", "desk-speaker", "--beeps-only"], env=env, capture_output=True, text=True, timeout=5)
             self.assertGreater(run.returncode, 0, f"expected clean non-zero exit without PipeWire, got rc={run.returncode} stderr={run.stderr!r}")
 
+            # CLI validation: reject unknown flags, missing flag values, invalid --thresh, and bad positional args with rc=2.
+            bad_invocations = [
+                ["--beeps_only"],
+                ["--thresh=0.05"],
+                ["--target"],
+                ["--latency"],
+                ["--name"],
+                ["--quiet-samples"],
+                ["--thresh"],
+                ["--thresh", "-1"],
+                ["--thresh", "0"],
+                ["--thresh", "1.5"],
+                ["--thresh", "nan"],
+                ["--thresh", "inf"],
+                ["--thresh", "bogus"],
+                ["--thresh", ""],
+                ["--thresh", "0.5abc"],
+                ["--quiet-samples", "10"],
+                ["--quiet-samples", "bogus"],
+                ["bogus"],
+                ["960", "960"],
+            ]
+            for bad_args in bad_invocations:
+                bad_run = subprocess.run([str(bin_path), *bad_args], env=env, capture_output=True, text=True, timeout=5)
+                self.assertEqual(
+                    bad_run.returncode,
+                    2,
+                    f"expected exit code 2 for args={bad_args!r}, got rc={bad_run.returncode} stderr={bad_run.stderr!r}",
+                )
+                self.assertTrue(bad_run.stderr.strip(), f"expected stderr diagnostic for args={bad_args!r}")
+
     def test_delay_math_avoids_64bit_overflow_and_rejects_invalid_rate(self) -> None:
         cc = shutil.which(os.environ.get("CC", "cc"))
         if not cc or not _has_pkg_config("libpipewire-0.3"):
@@ -320,6 +351,44 @@ int main(void) {
     assert(strstr(outbuf, "quiet ") != NULL);
     assert(strstr(outbuf, "lost ") != NULL);
     fclose(mf);
+
+    // Regression: backward jump to LLONG_MIN with positive expect must NOT overflow or emit a bogus "lost" event.
+    FILE *bf = tmpfile();
+    assert(bf != NULL);
+    struct BeepProbeState bst = { .quiet_thresh = 4800, .quiet = LONG_MAX, .thresh = 0.02f, .ended = 0, .expect = 5000000000LL, .emit_quiet = 1, .emit_lost = 1 };
+    float silence[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    // first = t.now - 0 - 0 = LLONG_MIN when size == 0, or near LLONG_MIN with 4 samples (83333 ns).
+    t.now = LLONG_MIN + 1000000LL;
+    t.delay = 0;
+    t.rate.num = 1;
+    t.rate.denom = 48000;
+    assert(beep_probe_process_buffer(&t, 0, (const uint8_t *)silence, sizeof silence, 0, sizeof silence, &bst, bf) == 1);
+    assert(bst.quiet == LONG_MAX); // saturated without signed-integer-overflow UB
+    assert(ftell(bf) == 0); // no bogus "lost" or "quiet"
+
+    // Exact LLONG_MIN backward jump (0 samples) with positive expect must also emit nothing.
+    bst.expect = 1000000000LL;
+    t.now = LLONG_MIN;
+    assert(beep_probe_process_buffer(&t, 0, (const uint8_t *)silence, sizeof silence, 0, 0, &bst, bf) == 1);
+    assert(ftell(bf) == 0);
+
+    // Large positive gap spanning negative expect to LLONG_MAX must NOT overflow in __int128 and must emit "lost".
+    bst.expect = LLONG_MIN;
+    t.now = LLONG_MAX;
+    assert(beep_probe_process_buffer(&t, 0, (const uint8_t *)silence, sizeof silence, 0, 0, &bst, bf) == 1);
+    assert(ftell(bf) > 0);
+    fclose(bf);
+
+    // Direct CLI parser check: valid desk flags populate BeepProbeConfig accurately.
+    struct BeepProbeConfig cfg;
+    char *good_argv[] = { "beep-probe", "--target", "desk-speaker", "--latency", "256/48000", "--thresh", "0.05", "--beeps-only" };
+    assert(beep_probe_parse_args(8, good_argv, &cfg, NULL) == 0);
+    assert(strcmp(cfg.target, "desk-speaker") == 0);
+    assert(strcmp(cfg.latency, "256/48000") == 0);
+    assert(cfg.thresh > 0.049f && cfg.thresh < 0.051f);
+    assert(cfg.emit_quiet == 0 && cfg.emit_lost == 0);
+    char *bad_argv[] = { "beep-probe", "--thresh", "nan" };
+    assert(beep_probe_parse_args(3, bad_argv, &cfg, NULL) == 2);
     return 0;
 }
 """
@@ -328,15 +397,18 @@ int main(void) {
             src = tmp / "test_math.c"
             bin_path = tmp / "test_math"
             src.write_text(harness, encoding="utf-8")
-            flags = _pkg_flags("libpipewire-0.3")
+            # Strip -fno-strict-overflow from PipeWire pkg-config flags and place UBSan + -fstrict-overflow AFTER
+            # pkg-config flags so signed-integer-overflow checks are never silently masked.
+            flags = [f for f in _pkg_flags("libpipewire-0.3") if f != "-fno-strict-overflow"]
+            san_flags: list[str] = []
+            if _supports_sanitizer("-fsanitize=address,undefined"):
+                san_flags = ["-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-fstrict-overflow"]
+            elif _supports_sanitizer("-fsanitize=undefined"):
+                san_flags = ["-fsanitize=undefined", "-fno-sanitize-recover=undefined", "-fstrict-overflow"]
             cmd = [
                 cc, "-O1", "-Wall", "-Wextra", "-Werror",
-                f"-I{measure_dir}", str(src), *flags, "-lm", "-o", str(bin_path),
+                f"-I{measure_dir}", str(src), *flags, *san_flags, "-lm", "-o", str(bin_path),
             ]
-            if _supports_sanitizer("-fsanitize=address,undefined"):
-                cmd.insert(1, "-fsanitize=address,undefined")
-            elif _supports_sanitizer("-fsanitize=undefined"):
-                cmd.insert(1, "-fsanitize=undefined")
             r = subprocess.run(cmd, capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, f"compile failed:\n{r.stderr}")
             run = subprocess.run([str(bin_path)], capture_output=True, text=True, timeout=5)
@@ -503,6 +575,49 @@ int main(void) {
             env["MALLOC_PERTURB_"] = "170"
             run = subprocess.run([str(bin_path)], env=env, capture_output=True, text=True, timeout=5)
             self.assertEqual(run.returncode, 0, f"test_cap failed (rc={run.returncode}):\n{run.stderr}")
+
+
+class DeskCleanedModulesTests(unittest.TestCase):
+    def test_runtime_clean_env_omits_rust_vars_and_wait_dbus_owner_polls(self) -> None:
+        import runtime  # noqa: E402
+
+        with tempfile.TemporaryDirectory(prefix="zonda-test-rt-") as td:
+            tmp = pathlib.Path(td)
+            with mock.patch.dict(os.environ, {"CARGO_HOME": "/fake/cargo", "RUSTUP_HOME": "/fake/rustup", "CC": "clang"}):
+                env = runtime._clean_env(tmp / "rt", tmp / "work")
+            self.assertNotIn("CARGO_HOME", env)
+            self.assertNotIn("RUSTUP_HOME", env)
+            self.assertEqual(env.get("CC"), "clang")
+
+            calls: list[list[str]] = []
+
+            def fake_run(cmd, **_kw):
+                calls.append(list(cmd))
+                out = "   boolean true\n" if len(calls) >= 2 else "   boolean false\n"
+                return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+            with mock.patch.object(runtime.subprocess, "run", side_effect=fake_run):
+                self.assertTrue(runtime._wait_dbus_owner("org.freedesktop.portal.Desktop", env, timeout=1.0))
+            self.assertEqual(len(calls), 2)
+            self.assertIn("string:org.freedesktop.portal.Desktop", calls[0])
+
+    def test_runner_and_desk_cli_surface(self) -> None:
+        import input as desk_input  # noqa: E402
+        import runner  # noqa: E402
+
+        self.assertFalse(hasattr(desk_input.InputClient, "move_rel"))
+        self.assertFalse(hasattr(runner, "_image_is_uniform_black"))
+
+        with tempfile.TemporaryDirectory(prefix="zonda-test-script-") as td:
+            script = pathlib.Path(td) / "sample.desk"
+            script.write_text("timeout 2s\nstart /bin/true\nwait exit 0\nexpect exit code=0\n", encoding="utf-8")
+            steps = runner.parse_script(script, {})
+            self.assertEqual([s.verb for s in steps], ["timeout", "start", "wait", "expect"])
+
+        desk_cli = HERE.parent / "desk"
+        r_help = subprocess.run([sys.executable, str(desk_cli), "dialog", "--help"], capture_output=True, text=True, timeout=5)
+        self.assertEqual(r_help.returncode, 0, r_help.stderr)
+        self.assertIn("{choose,cancel}", r_help.stdout)
 
 
 if __name__ == "__main__":
