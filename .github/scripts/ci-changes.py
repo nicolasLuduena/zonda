@@ -149,7 +149,7 @@ def compute_affected_jobs(
     kit_closure = transitive_deps(KIT_PACKAGES, deps_by_pkg)
     daemon_cli_closure = transitive_deps(DAEMON_CLI_PACKAGES, deps_by_pkg)
     ui_closure = transitive_deps(UI_PACKAGES | {"zondad", "mock_acp", "mock_media_tool"}, deps_by_pkg)
-    cli_ui_closure = transitive_deps({"zonda_cli", "zonda_ui"}, deps_by_pkg)
+    cli_ui_closure = transitive_deps({"zonda_cli", "zonda_ui", "zonda.catalog"}, deps_by_pkg)
     release_bin_closure = transitive_deps(RELEASE_BIN_PACKAGES, deps_by_pkg)
 
     result = {job: False for job in ALL_JOBS}

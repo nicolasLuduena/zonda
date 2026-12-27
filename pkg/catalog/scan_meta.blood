@@ -75,24 +75,75 @@ priv fn scan_mcp_handlers(root: str) -> Map<str, McpHandler> needs { std.sys.Fs 
         }
     }
 
-    // 4. Loop/triage special tools (`apps/zondad/mcp/triage.blood`).
+    // 4. Loop/triage special tools (`apps/zondad/mcp/triage.blood`), scoped by enclosing function
+    //    so `Front.sorted` arms cannot overwrite `read_loop_tool` / `sort_tool`.
     let triage_rel = "apps/zondad/mcp/triage.blood"
     if std.sys.Fs.exists("${root}/${triage_rel}")? {
         let lines = std.text.lines(std.sys.Fs.read_text("${root}/${triage_rel}")?)
+        let fn_scope = ""
         for i in 0u64..lines.len() {
             let line = lines[i]
-            if line.contains("\"describe_commands\"") {
-                out.insert("describe_commands", McpHandler { source: "${triage_rel}:${i + 1u64}", label: "sort_tool (describe_commands)" })
-            } else if line.contains("\"export_start\"") {
-                out.insert("export_start", McpHandler { source: "${triage_rel}:${i + 1u64}", label: "read_loop_tool" })
-            } else if line.contains("\"media_job_status\"") {
-                out.insert("media_job_status", McpHandler { source: "${triage_rel}:${i + 1u64}", label: "read_loop_tool" })
-                out.insert("media_job_cancel", McpHandler { source: "${triage_rel}:${i + 1u64}", label: "read_loop_tool" })
-            } else if line.contains(".Export_list") {
-                out.insert("export_status", McpHandler { source: "${triage_rel}:${i + 1u64}", label: "read_loop_tool" })
-                out.insert("export_cancel", McpHandler { source: "${triage_rel}:${i + 1u64}", label: "read_loop_tool" })
-            } else if line.contains(".CodeMode =>") {
-                out.insert("execute", McpHandler { source: "${triage_rel}:${i + 1u64}", label: "sort_tool (CodeMode)" })
+            if line.starts_with("fn ") || line.starts_with("pub fn ") || line.starts_with("priv fn ") {
+                if line.contains("fn read_loop_tool(") {
+                    fn_scope = "read_loop_tool"
+                } else if line.contains("fn sort_tool(") {
+                    fn_scope = "sort_tool"
+                } else {
+                    fn_scope = ""
+                }
+            }
+            if fn_scope == "sort_tool" {
+                if line.contains("\"describe_commands\"") {
+                    out.insert("describe_commands", McpHandler { source: "${triage_rel}:${i + 1u64}", label: "sort_tool (describe_commands)" })
+                } else if line.contains(".CodeMode =>") {
+                    out.insert("execute", McpHandler { source: "${triage_rel}:${i + 1u64}", label: "sort_tool (CodeMode)" })
+                }
+            } else if fn_scope == "read_loop_tool" {
+                if line.contains("\"export_start\"") {
+                    out.insert("export_start", McpHandler { source: "${triage_rel}:${i + 1u64}", label: "read_loop_tool" })
+                } else if line.contains("\"media_job_status\"") {
+                    out.insert("media_job_status", McpHandler { source: "${triage_rel}:${i + 1u64}", label: "read_loop_tool" })
+                    out.insert("media_job_cancel", McpHandler { source: "${triage_rel}:${i + 1u64}", label: "read_loop_tool" })
+                } else if line.contains(".Export_list") {
+                    out.insert("export_status", McpHandler { source: "${triage_rel}:${i + 1u64}", label: "read_loop_tool" })
+                    out.insert("export_cancel", McpHandler { source: "${triage_rel}:${i + 1u64}", label: "read_loop_tool" })
+                }
+            }
+        }
+    }
+
+    // 5. Generative & media job-starting tools (`generate/`, `mask_jobs/`, `voice/`).
+    let gen_rel = "apps/zondad/generate/routes.blood"
+    if std.sys.Fs.exists("${root}/${gen_rel}")? {
+        let lines = std.text.lines(std.sys.Fs.read_text("${root}/${gen_rel}")?)
+        for i in 0u64..lines.len() {
+            let line = lines[i]
+            if line.starts_with("fn plan_agent_job(") {
+                out.insert("generate_image", McpHandler { source: "${gen_rel}:${i + 1u64}", label: "plan_agent_job" })
+                out.insert("video_gen", McpHandler { source: "${gen_rel}:${i + 1u64}", label: "plan_agent_job" })
+            } else if line.starts_with("fn plan_agent_sound(") {
+                out.insert("generate_sound_effect", McpHandler { source: "${gen_rel}:${i + 1u64}", label: "plan_agent_sound" })
+            }
+        }
+    }
+    let mask_rel = "apps/zondad/mask_jobs/routes.blood"
+    if std.sys.Fs.exists("${root}/${mask_rel}")? {
+        let lines = std.text.lines(std.sys.Fs.read_text("${root}/${mask_rel}")?)
+        for i in 0u64..lines.len() {
+            if lines[i].starts_with("fn plan_agent_mask_job(") {
+                out.insert("matte_segment", McpHandler { source: "${mask_rel}:${i + 1u64}", label: "plan_agent_mask_job" })
+                out.insert("inpaint_edit", McpHandler { source: "${mask_rel}:${i + 1u64}", label: "plan_agent_mask_job" })
+                break
+            }
+        }
+    }
+    let voice_rel = "apps/zondad/voice/routes.blood"
+    if std.sys.Fs.exists("${root}/${voice_rel}")? {
+        let lines = std.text.lines(std.sys.Fs.read_text("${root}/${voice_rel}")?)
+        for i in 0u64..lines.len() {
+            if lines[i].starts_with("fn plan_agent_voice_job(") {
+                out.insert("audio_synth", McpHandler { source: "${voice_rel}:${i + 1u64}", label: "plan_agent_voice_job" })
+                break
             }
         }
     }
@@ -196,10 +247,18 @@ pub fn scan_mcp_tools(mut idx: Index, root: str) needs { std.sys.Fs } fails { st
     let cm_rel = "pkg/code_mode/catalog.blood"
     if std.sys.Fs.exists("${root}/${cm_rel}")? {
         let cm_text = std.sys.Fs.read_text("${root}/${cm_rel}")?
-        if cm_text.contains("\"name\":\"execute\"") {
+        if cm_text.contains(r#"\"name\":\"execute\""#) || cm_text.contains("pub fn execute_tool_descriptor_json") {
+            let fallback_line: u64 = 1u64
+            let cm_lines = std.text.lines(cm_text)
+            for i in 0u64..cm_lines.len() {
+                if cm_lines[i].contains("execute_tool_descriptor_json") {
+                    fallback_line = i + 1u64
+                    break
+                }
+            }
             let (source, handler) = match handlers.get_view_str("execute") {
                 .Some(h) => (h.source.clone(), h.label.clone()),
-                .None => ("${cm_rel}:55", "code_mode.execute"),
+                .None => ("${cm_rel}:${fallback_line}", "code_mode.execute"),
             }
             idx.push(Entry {
                 kind: .Mcp,

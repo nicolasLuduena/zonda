@@ -198,7 +198,11 @@ pub fn format_text(
 }
 
 priv fn wants_json(args: [str]) -> bool {
-    std.slice.any(args, |a| a == "--json")
+    for a in args {
+        if a == "--" { return false }
+        if a == "--json" { return true }
+    }
+    false
 }
 
 priv fn error_json(message: str) -> str {
@@ -210,8 +214,8 @@ priv fn error_json(message: str) -> str {
     "${w.finish()}\n"
 }
 
-/// Testable entry point executing `args` against `root`; returns `(exit_code, stdout, stderr)`.
-pub fn run_in(root: str, args: [str]) -> (u8, str, str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+/// Executes CLI `args`; when `fallback_root` is `.None`, discovers the workspace root from `ZONDA_REPO_ROOT` or `cwd`.
+pub fn run_cli(fallback_root: Option<str>, args: [str]) -> (u8, str, str) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
     let parsed = parse_args(args) catch {
         CliError { detail } => return if wants_json(args) {
             (2u8, error_json(detail), "")
@@ -222,7 +226,28 @@ pub fn run_in(root: str, args: [str]) -> (u8, str, str) needs { std.sys.Fs } fai
     if parsed.help {
         return (0u8, HELP.clone(), "")
     }
-    let target_root = parsed.root ?? root.clone()
+    let target_root = match parsed.root {
+        .Some(explicit) => explicit,
+        .None => match fallback_root {
+            .Some(fb) => fb,
+            .None => find_workspace_root() catch {
+                CliError { detail } => return if parsed.json {
+                    (1u8, error_json(detail), "")
+                } else {
+                    (1u8, "", "catalog: ${detail}\n")
+                }
+                _ => ?
+            },
+        },
+    }
+    if !is_zonda_root(target_root)? {
+        let detail = "not a Zonda workspace root (expected workspace.blood, pkg/, and apps/): ${target_root}"
+        return if parsed.json {
+            (2u8, error_json(detail), "")
+        } else {
+            (2u8, "", "catalog: error: ${detail}\n")
+        }
+    }
     let idx = build_index(target_root)?
     let matches = search_index(idx, parsed.query, parsed.kind)
     let default_limit = if parsed.json {
@@ -250,52 +275,28 @@ priv fn write_stdout_or_report(text: str) -> bool needs { std.sys.Stdio } {
     true
 }
 
+priv fn report_error(json_mode: bool, detail: str) needs { std.sys.Stdio } {
+    if json_mode {
+        let _ = write_stdout_or_report(error_json(detail))
+    } else {
+        std.sys.Stdio.eprintln("catalog: ${detail}")
+    }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
         let args: Vec<str> = []
         while std.sys.Env.arg(args.len()) is .Some(a) {
             args.push(move a)
         }
-        let parsed_preview = try parse_args(args.view_of())
-        let root = match parsed_preview {
-            .Ok(cli) => {
-                if cli.help {
-                    return if write_stdout_or_report(HELP) { 0u8 } else { 1u8 }
-                }
-                match cli.root {
-                    .Some(explicit) => explicit,
-                    .None => find_workspace_root() catch {
-                        CliError { detail } => {
-                            if cli.json {
-                                let _ = write_stdout_or_report(error_json(detail))
-                            } else {
-                                std.sys.Stdio.eprintln("catalog: ${detail}")
-                            }
-                            return 1u8
-                        }
-                        std.sys.IoError { kind, path } => {
-                            std.sys.Stdio.eprintln("catalog: ${path}: ${kind.message()}")
-                            return 1u8
-                        }
-                    },
-                }
-            }
-            .Err(CliError { detail }) => {
-                if wants_json(args.view_of()) {
-                    let _ = write_stdout_or_report(error_json(detail))
-                } else {
-                    std.sys.Stdio.eprintln("${USAGE}\ncatalog: error: ${detail}")
-                }
-                return 2u8
-            }
-        }
-        let (code, out, err) = run_in(root, args.view_of()) catch {
+        let json_mode = wants_json(args.view_of())
+        let (code, out, err) = run_cli(.None, args.view_of()) catch {
             std.sys.IoError { kind, path } => {
-                std.sys.Stdio.eprintln("catalog: ${path}: ${kind.message()}")
+                report_error(json_mode, "${path}: ${kind.message()}")
                 return 1u8
             }
             std.Malformed { .. } => {
-                std.sys.Stdio.eprintln("catalog: invalid UTF-8 input")
+                report_error(json_mode, "invalid UTF-8 input")
                 return 1u8
             }
         }

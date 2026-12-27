@@ -1,28 +1,65 @@
 #!/bin/bash
 # Pure-Blood Zonda symbol, protocol, MCP tool, and ADR index CLI.
 # Builds and caches `out/zonda-catalog` via `tools/build-bin` (scoped to `pkg/catalog`),
-# so repeated queries execute directly with near-zero startup overhead.
+# tracked by a content-hash stamp (`out/zonda-catalog.stamp`) so edits, deletions,
+# subdirectories, branch switches, and equal-mtime writes always rebuild while warm runs
+# execute directly with near-zero startup overhead.
 set -euo pipefail
 
 ROOT=$(cd -- "$(dirname -- "$0")/.." && pwd)
-BIN=${ZONDA_CATALOG_BIN:-$ROOT/out/zonda-catalog}
-
-needs_build=0
-if [ "${ZONDA_CATALOG_REBUILD:-0}" = "1" ] || [ ! -x "$BIN" ]; then
-    needs_build=1
+CUSTOM_BIN=0
+if [ -n "${ZONDA_CATALOG_BIN:-}" ]; then
+    CUSTOM_BIN=1
+    BIN=$ZONDA_CATALOG_BIN
 else
-    for src in "$ROOT"/pkg/catalog/package.blood "$ROOT"/pkg/catalog/*.blood; do
-        [ -e "$src" ] || continue
-        case $src in *_tests.blood) continue ;; esac
-        if [ "$src" -nt "$BIN" ]; then
-            needs_build=1
-            break
-        fi
-    done
+    BIN=$ROOT/out/zonda-catalog
 fi
 
-if [ "$needs_build" = "1" ]; then
+# When the caller supplies an explicit ZONDA_CATALOG_BIN, execute it directly without
+# rebuilding or overwriting unless ZONDA_CATALOG_REBUILD=1 is also requested.
+if [ "$CUSTOM_BIN" = "1" ] && [ "${ZONDA_CATALOG_REBUILD:-0}" != "1" ]; then
+    if [ ! -x "$BIN" ]; then
+        echo "catalog: ZONDA_CATALOG_BIN is missing or not executable: $BIN" >&2
+        exit 1
+    fi
+    export ZONDA_REPO_ROOT=${ZONDA_REPO_ROOT:-$ROOT}
+    exec "$BIN" "$@"
+fi
+
+compute_fingerprint() {
+    (
+        cd -- "$ROOT"
+        {
+            for fixed in pkg/workspace.blood tools/blood tools/fetch-toolchain; do
+                if [ -f "$fixed" ]; then
+                    printf 'FILE %s\n' "$fixed"
+                    sha256sum -- "$fixed"
+                fi
+            done
+            if [ -d pkg/catalog ]; then
+                LC_ALL=C find pkg/catalog -type f -name '*.blood' \
+                    ! -name '*_tests.blood' ! -name '*_spec.blood' ! -name 'tests.blood' \
+                    -print | LC_ALL=C sort | while IFS= read -r rel; do
+                    printf 'FILE %s\n' "$rel"
+                    sha256sum -- "$rel"
+                done
+            fi
+        } | sha256sum | awk '{print $1}'
+    )
+}
+
+STAMP="${BIN}.stamp"
+WANT_STAMP=$(compute_fingerprint)
+HAVE_STAMP=
+if [ -f "$STAMP" ]; then
+    HAVE_STAMP=$(cat "$STAMP" 2>/dev/null || true)
+fi
+
+if [ "${ZONDA_CATALOG_REBUILD:-0}" = "1" ] || [ ! -x "$BIN" ] || [ "$HAVE_STAMP" != "$WANT_STAMP" ]; then
     "$ROOT/tools/build-bin" zonda.catalog.main -o "$BIN" >&2
+    TMP_STAMP=$(mktemp "${STAMP}.XXXXXX")
+    printf '%s\n' "$WANT_STAMP" > "$TMP_STAMP"
+    mv -fT -- "$TMP_STAMP" "$STAMP"
 fi
 
 export ZONDA_REPO_ROOT=${ZONDA_REPO_ROOT:-$ROOT}

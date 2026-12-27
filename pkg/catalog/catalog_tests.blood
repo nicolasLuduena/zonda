@@ -180,7 +180,7 @@ test "run_in emits valid parseable JSON, respects --limit, and rejects invalid C
         defer { let _ = try std.r#test.TempDir.close(move td) }
         make_sample_workspace(td.path())?
 
-        let (code, out, err) = run_in(td.path(), ["render_frame", "--json", "--limit", "1"])?
+        let (code, out, err) = run_cli(.Some(td.path()), ["render_frame", "--json", "--limit", "1"])?
         assert code == 0u8
         assert err == ""
         let parsed = std.json.Value.parse(out)?
@@ -189,47 +189,185 @@ test "run_in emits valid parseable JSON, respects --limit, and rejects invalid C
         assert (parsed.get_view("returned") ?? std.json.Value.Null).as_u64() == .Some(1u64)
 
         // Empty query in --json mode lists entire index deterministically.
-        let (code_all, out_all, _) = run_in(td.path(), ["--json"])?
+        let (code_all, out_all, _) = run_cli(.Some(td.path()), ["--json"])?
         assert code_all == 0u8
         let parsed_all = std.json.Value.parse(out_all)?
         assert (parsed_all.get_view("total") ?? std.json.Value.Null).as_u64() == .Some(16u64)
         assert (parsed_all.get_view("returned") ?? std.json.Value.Null).as_u64() == .Some(16u64)
 
         // Invalid --kind returns exit 2 with JSON error when --json is set.
-        let (code_bad_kind, out_bad_kind, _) = run_in(td.path(), ["--kind", "bogus", "--json"])?
+        let (code_bad_kind, out_bad_kind, _) = run_cli(.Some(td.path()), ["--kind", "bogus", "--json"])?
         assert code_bad_kind == 2u8
         let parsed_bad = std.json.Value.parse(out_bad_kind)?
         assert (parsed_bad.get_view("ok") ?? std.json.Value.Null).as_bool() == .Some(false)
 
         // Zero --limit returns exit 2.
-        let (code_zero, _, err_zero) = run_in(td.path(), ["--limit", "0"])?
+        let (code_zero, _, err_zero) = run_cli(.Some(td.path()), ["--limit", "0"])?
         assert code_zero == 2u8
         assert err_zero.contains("must be greater than 0")
 
         // --help returns exit 0.
-        let (code_help, out_help, _) = run_in(td.path(), ["--help"])?
+        let (code_help, out_help, _) = run_cli(.Some(td.path()), ["--help"])?
         assert code_help == 0u8
         assert out_help.contains("usage: tools/catalog")
 
         // Human-readable output includes header, source, and signature.
-        let (code_txt, out_txt, err_txt) = run_in(td.path(), ["Project", "--kind=api"])?
+        let (code_txt, out_txt, err_txt) = run_cli(.Some(td.path()), ["Project", "--kind=api"])?
         assert code_txt == 0u8
         assert err_txt == ""
         assert out_txt.contains("[api/struct] zonda.doc.Project")
         assert out_txt.contains("pkg/doc/project.blood:")
 
         // Zero-match query exits 0 cleanly.
-        let (code_none, out_none, _) = run_in(td.path(), ["nonexistent_symbol_xyz"])?
+        let (code_none, out_none, _) = run_cli(.Some(td.path()), ["nonexistent_symbol_xyz"])?
         assert code_none == 0u8
         assert out_none.contains("No matching catalog entries")
 
         // Repeated runs are byte-for-byte deterministic.
-        let (_, json_a, _) = run_in(td.path(), ["--json"])?
-        let (_, json_b, _) = run_in(td.path(), ["--json"])?
+        let (_, json_a, _) = run_cli(.Some(td.path()), ["--json"])?
+        let (_, json_b, _) = run_cli(.Some(td.path()), ["--json"])?
         assert json_a == json_b
 
         // Workspace root validation detects valid vs invalid directories.
         assert is_zonda_root(td.path())?
         assert !is_zonda_root("${td.path()}/pkg")?
+
+        // Explicit --root on a nonexistent or non-Zonda dir exits 2 with JSON error when --json is set.
+        let (code_bad_root, out_bad_root, _) = run_cli(.Some(td.path()), ["--root", "${td.path()}/does_not_exist", "--json"])?
+        assert code_bad_root == 2u8
+        let parsed_bad_root = std.json.Value.parse(out_bad_root)?
+        assert (parsed_bad_root.get_view("ok") ?? std.json.Value.Null).as_bool() == .Some(false)
+
+        let (code_non_root, _, err_non_root) = run_cli(.Some(td.path()), ["--root", "${td.path()}/pkg"])?
+        assert code_non_root == 2u8
+        assert err_non_root.contains("not a Zonda workspace root")
+
+        // `--json` after `--` is positional and must NOT trigger JSON error formatting.
+        let (code_dd, out_dd, err_dd) = run_cli(.Some(td.path()), ["--bogus", "--", "--json"])?
+        assert code_dd == 2u8
+        assert out_dd == ""
+        assert err_dd.contains("unrecognized argument: --bogus")
     }
+}
+
+test "scanner handles char literals, pub services, Code Mode execute, and daemon job/loop MCP handlers" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("zonda_catalog_r1_")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        make_sample_workspace(td.path())?
+
+        // 1. Char literals (`'"'`, `'{'`) in fn signature/body + pub [shareable] [extern] service
+        write_fixture_file(td.path(), "pkg/doc/services.blood", r#"namespace zonda.doc
+
+/// Checks whether `b` is a quote or brace.
+pub fn is_delim(b: u8 = '"') -> bool { b == '"' || b == '{' || b == '\'' }
+
+/// Follows a char-literal fn and must still be indexed.
+pub fn after_delim() -> u64 { 1u64 }
+
+/// Pure service.
+pub service ToolBridge { fn call(name: str) -> str }
+
+/// Extern service.
+pub extern service Watch { fn poll() -> bool }
+
+/// Shareable extern service.
+pub shareable extern service Wgpu { fn submit() }
+"#)?
+
+        // 2. Code Mode escaped JSON literal in pkg/code_mode/catalog.blood
+        write_fixture_file(td.path(), "pkg/code_mode/package.blood", "Package { name: \"zonda.code_mode\" }\n")?
+        write_fixture_file(td.path(), "pkg/code_mode/catalog.blood",
+            "namespace zonda.code_mode\npub fn execute_tool_descriptor_json() -> str {\n    \"[{\\\"name\\\":\\\"execute\\\",\\\"description\\\":\\\"Run Lua.\\\"}]\"\n}\n"
+        )?
+
+        // 3. Triage (read_loop_tool vs Front.sorted .Export_list) + generative job routes
+        write_fixture_file(td.path(), "apps/zondad/mcp/triage.blood", r#"namespace zondad
+fn sort_tool(tool: str) {
+    match tool {
+        .CodeMode => {},
+        .Turn if tool == "describe_commands" => {},
+    }
+}
+fn read_loop_tool(tool: str) {
+    if tool == "export_start" { return }
+    let work = match job {
+        .None => .Export_list { project: "" },
+    }
+}
+fn Front.sorted() {
+    match work {
+        .Export_list { project } => {},
+    }
+}
+"#)?
+        write_fixture_file(td.path(), "apps/zondad/generate/routes.blood", r#"namespace zondad
+fn plan_agent_job(id: str) {}
+fn plan_agent_sound(id: str) {}
+"#)?
+        write_fixture_file(td.path(), "apps/zondad/mask_jobs/routes.blood", r#"namespace zondad
+fn plan_agent_mask_job(id: str) {}
+"#)?
+        write_fixture_file(td.path(), "apps/zondad/voice/routes.blood", r#"namespace zondad
+fn plan_agent_voice_job(id: str) {}
+"#)?
+        write_fixture_file(td.path(), "pkg/data/tool_descriptors.json",
+            "[{\"name\":\"export_status\",\"description\":\"Check export.\"},{\"name\":\"generate_image\",\"description\":\"Gen image.\"},{\"name\":\"video_gen\",\"description\":\"Gen video.\"},{\"name\":\"generate_sound_effect\",\"description\":\"Gen sfx.\"},{\"name\":\"matte_segment\",\"description\":\"Matte.\"},{\"name\":\"inpaint_edit\",\"description\":\"Inpaint.\"},{\"name\":\"audio_synth\",\"description\":\"Voice.\"}]"
+        )?
+
+        let idx = build_index(td.path())?
+
+        // Char-literal fn + following fn + all 3 service forms are indexed.
+        let delim_hits = search_index(idx, "zonda.doc.is_delim", .Some(.Api))
+        assert delim_hits.len() >= 1u64
+        assert idx.entries[delim_hits[0u64].entry_idx].name == "zonda.doc.is_delim"
+        let after_hits = search_index(idx, "zonda.doc.after_delim", .Some(.Api))
+        assert after_hits.len() >= 1u64
+        assert idx.entries[after_hits[0u64].entry_idx].name == "zonda.doc.after_delim"
+
+        for svc in ["zonda.doc.ToolBridge", "zonda.doc.Watch", "zonda.doc.Wgpu"] {
+            let sh = search_index(idx, svc, .Some(.Api))
+            assert sh.len() >= 1u64
+            let ent = idx.entries[sh[0u64].entry_idx]
+            assert ent.name == svc
+            assert ent.subkind == "service"
+        }
+
+        // Code Mode `execute` is indexed and points to sort_tool (CodeMode).
+        let exec_hits = search_index(idx, "execute", .Some(.Mcp))
+        assert exec_hits.len() == 1u64
+        let exec_ent = idx.entries[exec_hits[0u64].entry_idx]
+        assert exec_ent.name == "execute"
+        assert exec_ent.source == "apps/zondad/mcp/triage.blood:4"
+        assert exec_ent.handler == "sort_tool (CodeMode)"
+
+        // export_status points to read_loop_tool (line 11), NOT Front.sorted (line 16).
+        let exp_hits = search_index(idx, "export_status", .Some(.Mcp))
+        assert exp_hits.len() == 1u64
+        assert idx.entries[exp_hits[0u64].entry_idx].source == "apps/zondad/mcp/triage.blood:11"
+
+        // All 6 generative job tools resolve to their daemon handlers, never tool_descriptors.json.
+        for pair in [
+            ("generate_image", "apps/zondad/generate/routes.blood:2"),
+            ("video_gen", "apps/zondad/generate/routes.blood:2"),
+            ("generate_sound_effect", "apps/zondad/generate/routes.blood:3"),
+            ("matte_segment", "apps/zondad/mask_jobs/routes.blood:2"),
+            ("inpaint_edit", "apps/zondad/mask_jobs/routes.blood:2"),
+            ("audio_synth", "apps/zondad/voice/routes.blood:2"),
+        ] {
+            let h = search_index(idx, pair.0, .Some(.Mcp))
+            assert h.len() == 1u64
+            assert idx.entries[h[0u64].entry_idx].source == pair.1
+        }
+    }
+}
+
+test "truncate_text never exceeds max_chars" {
+    let t1 = truncate_text("abcdefghijklmnopqrstuvwxyz", 10u64)
+    assert std.text.char_count(t1) <= 10u64
+    assert t1.ends_with("...")
+    let t2 = truncate_text("hello world from zonda catalog", 14u64)
+    assert std.text.char_count(t2) <= 14u64
+    assert t2.ends_with("...")
+    assert truncate_text("short", 10u64) == "short"
 }
