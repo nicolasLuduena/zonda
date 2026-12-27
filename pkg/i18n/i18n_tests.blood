@@ -15,6 +15,17 @@ test "regional, unknown and invalid locales follow the Rust fallback rules" {
     assert bad is .Err(Error.InvalidLocale { tag: "not_a_valid!!!bcp47", reason: _ })
 }
 
+test "fallback_chain extends locale_only_chain with default en once" {
+    let zh = parse_locale("zh-Hant-TW")?
+    assert locale_only_chain(zh) == ["zh-Hant-TW", "zh-Hant", "zh-TW", "zh"]
+    assert fallback_chain(zh) == ["zh-Hant-TW", "zh-Hant", "zh-TW", "zh", "en"]
+    let en = parse_locale("en")?
+    assert locale_only_chain(en) == ["en"]
+    assert fallback_chain(en) == ["en"]
+    let es_ar = parse_locale("es-AR")?
+    assert locale_only_chain(es_ar) == ["es-AR", "es"]
+    assert fallback_chain(es_ar) == ["es-AR", "es", "en"]
+}
 test "plural rules match en and es across borders and fractions" {
     let catalog = bundled()?
     let one = Args.new()
@@ -48,12 +59,12 @@ test "every message of en and es parses and formats, and matches English's ids a
         assert left == right
     }
     let catalog = bundled()?
-    for id in ALL_MESSAGE_IDS {
-        let key = id.key()
-        let text_en = catalog.format(id, Args.new())
+    for msg in en {
+        let key = msg.id
+        let text_en = catalog.format_key(key, Args.new())
         assert text_en != key
         let _ = catalog.set_locale("es")?
-        let text_es = catalog.format(id, Args.new())
+        let text_es = catalog.format_key(key, Args.new())
         assert text_es != key
         let _ = catalog.set_locale("en")?
     }
@@ -238,4 +249,69 @@ test "unindented line after empty message reports missing field on line 1 instea
     // An indented continuation line is still refused on line 2 as multi-line text.
     let indented = try parse_ftl("en", "test.ftl", "k =\n  continued\n")
     assert indented is .Err(.ParseFtl { line: 2, reason, .. }) && reason.contains("multi-line text patterns are not supported")
+}
+
+test "placeables accept blank whitespace before closing brace and reject string-literal selectors" {
+    let sources: Vec<Source> = [
+        Source {
+            locale: "en",
+            file: "en.ftl",
+            text: "a = { $$name  \n  } { \"ok\"  \n  }\n",
+        },
+    ]
+    let catalog = from_sources(move sources)?
+    let args = Args.new()
+    args.text("name", "Zonda")
+    assert catalog.format_key("a", args) == "Zonda ok"
+    let bad = try parse_ftl("en", "bad.ftl", "a = { \"x\" ->\n   *[x] y\n}\n")
+    assert bad is .Err(.ParseFtl { line: 1, reason, .. }) && reason.contains("string-literal selectors")
+}
+
+test "malformed unicode escapes followed by multi-byte UTF-8 return ParseFtl without trapping" {
+    for (src, want_seq) in [
+        ("k = { \"\\u12é\" }\n", "12é"),
+        ("k = { \"\\U0001🎉\" }\n", "0001🎉"),
+    ] {
+        let res = try parse_ftl("en", "utf8.ftl", src)
+        assert res is .Err(.ParseFtl { file: "utf8.ftl", line: 1, reason, .. })
+            && reason == "Invalid unicode escape sequence, \"$want_seq\""
+    }
+}
+
+test "deeply nested select expressions are rejected cleanly at depth limit" {
+    let nested: str = "k = "
+    for _ in 0..70u64 {
+        nested.push("{ $$x ->\n   *[a] ")
+    }
+    nested.push("leaf\n")
+    for _ in 0..70u64 {
+        nested.push("}\n")
+    }
+    let res = try parse_ftl("en", "deep.ftl", nested)
+    assert res is .Err(.ParseFtl { file: "deep.ftl", reason, .. }) && reason.contains("nesting depth")
+}
+
+test "non-finite floats map to plural category other across all languages" {
+    for lang in ["en", "es", "fr", "pt", "ja"] {
+        for value in [std.f64.NAN, std.f64.INFINITY, -std.f64.INFINITY] {
+            assert category(lang, value).key() == "other"
+        }
+    }
+}
+
+test "parse_locale rejects empty, whitespace-only, and leading-separator tags and available_locales is sorted" {
+    for empty in ["", "   ", "\u{00A0}\t\n"] {
+        let res = try parse_locale(empty)
+        assert res is .Err(.InvalidLocale { reason: "locale tag cannot be empty", .. })
+    }
+    let lead = try parse_locale("-en")
+    assert lead is .Err(.InvalidLocale { tag: "-en", reason: "Parser error: The given language subtag is invalid" })
+    let sources: Vec<Source> = [
+        Source { locale: "zh-Hant", file: "zh.ftl", text: "k = 1\n" },
+        Source { locale: "es", file: "es.ftl", text: "k = 1\n" },
+        Source { locale: "en", file: "en.ftl", text: "k = 1\n" },
+        Source { locale: "fr", file: "fr.ftl", text: "k = 1\n" },
+    ]
+    let catalog = from_sources(move sources)?
+    assert catalog.available_locales() == ["en", "es", "fr", "zh-Hant"]
 }

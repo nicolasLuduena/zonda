@@ -38,14 +38,6 @@ pub fn bundled() -> Catalog fails { Error } {
     from_sources(move sources)?
 }
 
-/// Opens a language: loads the bundled catalogs and sets the requested BCP-47 tag to `locale`.
-/// This is the whole startup interface: `let cat = zonda.i18n.open(locale)?`.
-pub fn open(locale: str) -> Catalog fails { Error } {
-    let catalog = bundled()?
-    let _resolved = catalog.set_locale(locale)?
-    catalog
-}
-
 /// Builds a catalog from arbitrary `(locale, file, text)` sources, like `I18nCatalog::from_sources`.
 /// Groups by canonical locale tag, refuses a duplicate message id, and requires `en`.
 pub fn from_sources(move sources: Vec<Source>) -> Catalog fails { Error } {
@@ -126,77 +118,29 @@ pub fn Catalog.available_locales(c: Catalog) -> Vec<str> {
     tags
 }
 
-/// Rotates to the next available bundle tag in sorted order, as `cycle_next_locale` does.
-pub fn Catalog.cycle_next_locale(mut c: Catalog) -> str {
-    let locales = c.available_locales()
-    if locales.is_empty() { return c.resolved.clone() }
-    let old = c.resolved.clone()
-    let index: u64 = 0
-    let found = false
-    for i in 0..locales.len() {
-        if locales[i] == old {
-            index = i
-            found = true
-        }
-    }
-    let next = if found { (index + 1) % locales.len() } else { 0 }
-    let tag = locales[next].clone()
-    try { c.set_locale(tag)? } catch {
-        Error.InvalidLocale { .. } => old,
-        Error.ParseFtl { .. } => old,
-        Error.BundleCollision { .. } => old,
-        Error.MissingDefaultLocale => old,
-    }
-}
-
-/// Formats a bundled message by its typed id in the active locale, falling back per message
+/// Formats any message id in the active locale, falling back per message
 /// (requested tag, script, region, primary language, then `en`) and finally to the key text.
-pub fn Catalog.format(c: Catalog, id: MessageId, args: Args) -> str {
-    c.format_key(id.key(), args)
-}
-
-/// Formats any message id, e.g. one from an external catalog or a runtime string.
 pub fn Catalog.format_key(c: Catalog, key: str, args: Args) -> str {
-    let chain = fallback_chain(c.requested)
-    for tag in chain {
-        if bundle_index(c, tag) is .Some(index) {
-            if lookup_in_bundle(c.bundles[index], key, args) is .Some(text) {
-                return text
-            }
-        }
-    }
-    key.clone()
+    lookup_in_chain(c, fallback_chain(c.requested), key, args) ?? key.clone()
 }
 
 /// Stateless lookup for any BCP-47 tag; an invalid tag uses `en` only, without an error.
 pub fn Catalog.lookup_for(c: Catalog, locale_tag: str, key: str, args: Args) -> str {
-    let chain: Vec<str> = try { fallback_chain(parse_locale(locale_tag)?) } catch {
-        Error.InvalidLocale { .. } => [DEFAULT_LOCALE.clone()],
-        Error.ParseFtl { .. } => [DEFAULT_LOCALE.clone()],
-        Error.BundleCollision { .. } => [DEFAULT_LOCALE.clone()],
-        Error.MissingDefaultLocale => [DEFAULT_LOCALE.clone()],
+    let chain: Vec<str> = match try parse_locale(locale_tag) {
+        .Ok(locale) => fallback_chain(locale),
+        .Err(_) => [DEFAULT_LOCALE.clone()],
     }
-    for tag in chain {
-        if bundle_index(c, tag) is .Some(index) {
-            if lookup_in_bundle(c.bundles[index], key, args) is .Some(text) {
-                return text
-            }
-        }
-    }
-    key.clone()
+    lookup_in_chain(c, chain, key, args) ?? key.clone()
 }
 
 /// Looks up a message strictly in `locale_tag`'s own chain, never falling back to `en`.
 /// Returns `None` when the tag is invalid or no bundle in the chain has the message.
 pub fn Catalog.lookup_exact_locale(c: Catalog, locale_tag: str, key: str) -> Option<str> {
-    let locale: Locale = try { parse_locale(locale_tag)? } catch {
-        Error.InvalidLocale { .. } => return .None,
-        Error.ParseFtl { .. } => return .None,
-        Error.BundleCollision { .. } => return .None,
-        Error.MissingDefaultLocale => return .None,
-    }
-    let chain = locale_only_chain(locale)
-    let args = Args.new()
+    let .Ok(locale) = try parse_locale(locale_tag) else { return .None }
+    lookup_in_chain(c, locale_only_chain(locale), key, Args.new())
+}
+
+priv fn lookup_in_chain(c: Catalog, chain: Vec<str>, key: str, args: Args) -> Option<str> {
     for tag in chain {
         if bundle_index(c, tag) is .Some(index) {
             if lookup_in_bundle(c.bundles[index], key, args) is .Some(text) {
