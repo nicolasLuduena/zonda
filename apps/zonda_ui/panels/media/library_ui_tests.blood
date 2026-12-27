@@ -179,6 +179,8 @@ test "scrolling 1000 Library items stays virtualized and under 8.33 ms per frame
         assert tree_top.find("library-item-photo-999") is .None
 
         let times_ns: Vec<u64> = []
+        let scroll_thumb_calls: u64 = 0u64
+        s.app.desk.status = .Connected { pid: 1u32, port: 1u16 }
         for step in 0u64..10u64 {
             let scroll_y = step.to_f32() * 6000.0f32
             s.app.desk.seen = .Some((scroll_y, 700.0f32))
@@ -186,12 +188,124 @@ test "scrolling 1000 Library items stays virtualized and under 8.33 ms per frame
             s.scene.invalidate()
             s.pass(0.016)
             times_ns.push(std.sys.Clock.now() - t0)
+            // Requesting visible thumbnails at scrolled offset dispatches /v1/library/thumbnail for newly visible items.
+            let th_out = zonda_ui.Out.new()
+            s.app.panels.media.request_visible_library_thumbs(s.app.desk, mut th_out)
+            let asks = take_out(mut th_out)
+            for (_, a) in asks {
+                if a is .Call { route, .. } && route == "/v1/library/thumbnail" {
+                    scroll_thumb_calls += 1u64
+                }
+            }
+            s.app.panels.media.library.thumbs_in_flight = 0u64
         }
+        assert scroll_thumb_calls > 4u64
         // Check scrolled bottom tree still virtualizes (photo-0 is gone).
         assert s.tree().find("library-item-photo-0") is .None
-        // 120 Hz budget = 8.33 ms = 8_330_000 ns (median stays well under 8.33 ms even under parallel test load).
+        // 120 Hz budget = 8.33 ms = 8_330_000 ns (check median and p95).
         times_ns.sort()
-        let median_ns = times_ns[times_ns.len() / 2]
-        assert median_ns < 8_330_000u64
+        let p95_ns = times_ns[8]
+        assert p95_ns < 8_330_000u64
     }
+}
+
+test "library index is fetched only when Media tab opens, failed thumbs recover, keyboard focus previews, and DragLibraryTile drops onto canvas" {
+    let s = media_window("a-poster")?
+    s.app.desk.status = .Connected { pid: 1u32, port: 1u16 }
+
+    // 1. When left_tab == .Project, on_media_opened does NOT fetch /v1/library/index!
+    s.app.desk.layout.selection.left_tab = .Project
+    let out_proj = zonda_ui.Out.new()
+    s.app.panels.media.on_media_opened(s.app.desk, mut out_proj)
+    assert take_out(mut out_proj).is_empty()
+
+    // Switching to .Media via Shell.on(.LeftTab(.Media)) requests /v1/library/index.
+    let cmds_tab = ui.Cmds.new<zonda_ui.Msg>()
+    s.app.on(zonda_ui.Msg.LeftTab(.Media), mut cmds_tab)
+    assert s.app.panels.media.library.loading_index
+
+    // Transient failure clears loading_index so reopening Media retries cleanly.
+    let err_out = zonda_ui.Out.new()
+    hear(mut s.app.panels.media, .Answer { tag: TAG_LIBRARY_INDEX, result: .Err("connection refused") }, s.app.desk, mut err_out)
+    assert !s.app.panels.media.library.loading_index
+
+    feed_library_index(mut s, sample_library_reply_json())?
+
+    // 2. Failed thumbnail request removes item from thumb_requested so it recovers on retry.
+    let th_out1 = zonda_ui.Out.new()
+    s.app.panels.media.request_visible_library_thumbs(s.app.desk, mut th_out1)
+    assert s.app.panels.media.library.thumb_requested.contains("sunset-beach")
+    let th_out2 = zonda_ui.Out.new()
+    hear(mut s.app.panels.media, .Answer { tag: "${TAG_LIBRARY_THUMB_PREFIX}sunset-beach", result: .Err("Needs internet.") }, s.app.desk, mut th_out2)
+    assert !s.app.panels.media.library.thumb_requested.contains("sunset-beach")
+
+    // 3. Keyboard focus on a Library tile opens the hover preview card immediately, and Escape dismisses it!
+    let tile_id = lib_list_id().child("row-0").child("library-item-sunset-beach")
+    let t0: u64 = 9_000_000_000u64
+    let opened = s.app.panels.media.follow_hover(
+        s.app.desk
+        ui.Id.none()
+        900.0f32
+        500.0f32
+        .None
+        .None
+        .None
+        t0
+        .Some(ui.Rect { x: 16.0, y: 200.0, w: 220.0, h: 200.0 })
+        tile_id
+    )
+    assert opened && s.app.panels.media.is_hover_active()
+    s.app.panels.media.hover.dismissed_focus = tile_id
+    let _ = s.app.panels.media.dismiss_hover()
+    // Same focused tile stays dismissed after Escape until focus moves.
+    let stayed_closed = !s.app.panels.media.follow_hover(
+        s.app.desk
+        ui.Id.none()
+        900.0f32
+        500.0f32
+        .None
+        .None
+        .None
+        t0 + 100_000_000u64
+        .Some(ui.Rect { x: 16.0, y: 200.0, w: 220.0, h: 200.0 })
+        tile_id
+    )
+    assert stayed_closed && !s.app.panels.media.is_hover_active()
+
+    // 4. DragLibraryTile drops onto canvas with canvas coordinates (at_x, at_y) and top-level localized tx_label.
+    let canvas_rect = ui.Rect { x: 300.0, y: 100.0, w: 600.0, h: 600.0 }
+    s.app.desk.places.canvas = .Some(canvas_rect)
+    s.app.desk.places.lies = s.app.panels.canvas.lies_in(s.app.desk, canvas_rect)
+    let drag_out = zonda_ui.Out.new()
+    let drag_cmds = ui.Cmds.new<zonda_ui.Msg>()
+    let tile_rect = ui.Rect { x: 20.0, y: 200.0, w: 100.0, h: 120.0 }
+    on(mut s.app.panels.media, .DragLibraryTile { id: "sunset-beach", ev: ui.DragEvent { kind: .Start, x: 50.0, y: 240.0, start_x: 50.0, start_y: 240.0, dx: 0.0, dy: 0.0, rect: tile_rect } }, s.app.desk, mut drag_out, mut drag_cmds)
+    on(mut s.app.panels.media, .DragLibraryTile { id: "sunset-beach", ev: ui.DragEvent { kind: .Move, x: 600.0, y: 400.0, start_x: 50.0, start_y: 240.0, dx: 550.0, dy: 160.0, rect: tile_rect } }, s.app.desk, mut drag_out, mut drag_cmds)
+    assert s.app.panels.media.drag is .Some(d) && d.library_item is .Some(_) && d.spot is .Some(_)
+    on(mut s.app.panels.media, .DragLibraryTile { id: "sunset-beach", ev: ui.DragEvent { kind: .End, x: 600.0, y: 400.0, start_x: 50.0, start_y: 240.0, dx: 0.0, dy: 0.0, rect: tile_rect } }, s.app.desk, mut drag_out, mut drag_cmds)
+    let drag_asks = take_out(mut drag_out)
+    let saw_drop = for (_, a) in drag_asks {
+        if a is .Call { route, body, .. } && route == "/v1/library/add" {
+            let .Some(b) = body else { continue }
+            assert b.contains("\"at_x\"") && b.contains("\"at_y\"") && b.contains("\"tx_label\"")
+            break true
+        }
+    } else { false }
+    assert saw_drop
+
+    // 5. About text ownership drops selection on close and item switch.
+    s.app.panels.media.library.about = .Some(LibraryAbout {
+        owner_prefix: "media-about-lib-sunset-beach-"
+        title: "Sunset Beach"
+        author: "María López"
+        source_page: "https://example.org/p"
+        licence: "CC0-1.0"
+        licence_page: "https://example.org/l"
+        date_checked: "2026-12-20"
+        anchor: ui.Rect.zero()
+    })
+    assert s.app.panels.media.shows_about_text("media-about-lib-sunset-beach-author")
+    assert !s.app.panels.media.shows_about_text("media-about-lib-mountain-dawn-author")
+    s.app.panels.media.library.about = .None
+    assert !s.app.panels.media.shows_about_text("media-about-lib-sunset-beach-author")
 }

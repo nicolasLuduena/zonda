@@ -97,7 +97,10 @@ pub struct LibraryAddPlacement {
     pub page_id: Option<str> = .None,
     pub at_x: Option<f32> = .None,
     pub at_y: Option<f32> = .None,
+    /// Explicit timeline drop target tick (present ONLY when dropped on the timeline).
     pub time_ticks: Option<i64> = .None,
+    /// Current playhead tick for plain clicks/keyboard adds (does not force Overlay track).
+    pub playhead_ticks: Option<i64> = .None,
     pub lane_track_id: Option<str> = .None,
     pub lane_empty: bool = false,
     pub still_ticks: Option<i64> = .None,
@@ -111,6 +114,7 @@ pub struct LibraryAddPlacement {
 pub struct LibraryAddRequest {
     pub project_dir: str,
     pub item_id: str,
+    pub tx_label: Option<str> = .None,
     pub placement: Option<LibraryAddPlacement> = .None,
 }
 
@@ -200,7 +204,11 @@ pub fn handle_library_thumbnail(
         .Ok(d) => d,
         .Err(err) => return err.to_reply(),
     }
-    let .Some(idx) = load_cached_index(cache_dir) else {
+    let idx_opt = match load_or_refresh_index(cache_dir, policy, base_override) {
+        .Ok(opt) => opt,
+        .Err(err) => return err.to_reply(),
+    }
+    let .Some(idx) = idx_opt else {
         return LibraryError.ItemNotFound { item_id: req.item_id }.to_reply()
     }
     let .Some(item) = find_library_item(idx, req.item_id) else {
@@ -293,6 +301,8 @@ pub fn decode_library_add_request(body: [u8]) -> Result<LibraryAddRequest, Libra
         r.begin_object()?
         let project_dir: Option<str> = .None
         let item_id: Option<str> = .None
+        let tx_label: Option<str> = .None
+        let seen_tx_label = false
         let placement: Option<LibraryAddPlacement> = .None
         let seen_placement = false
         let first = true
@@ -306,6 +316,11 @@ pub fn decode_library_add_request(body: [u8]) -> Result<LibraryAddRequest, Libra
                 "item_id" => {
                     if item_id is .Some(_) { fail zonda.doc.malformed(.Data, "duplicate field `item_id`") }
                     item_id = .Some(r.read_str()?)
+                },
+                "tx_label" => {
+                    if seen_tx_label { fail zonda.doc.malformed(.Data, "duplicate field `tx_label`") }
+                    seen_tx_label = true
+                    tx_label = read_opt_str_doc(mut r)?
                 },
                 "placement" => {
                     if seen_placement { fail zonda.doc.malformed(.Data, "duplicate field `placement`") }
@@ -325,7 +340,7 @@ pub fn decode_library_add_request(body: [u8]) -> Result<LibraryAddRequest, Libra
         let .Some(id) = item_id else { fail zonda.doc.malformed(.Data, "missing field `item_id`") }
         zonda.doc.validate_no_traversal_str(pd)?
         zonda.doc.validate_identifier(id, "item_id")?
-        LibraryAddRequest { project_dir: move pd, item_id: move id, placement }
+        LibraryAddRequest { project_dir: move pd, item_id: move id, tx_label, placement }
     }
     match move parsed {
         .Ok(req) => .Ok(req),
@@ -340,6 +355,7 @@ priv fn decode_library_placement(mut r: zonda.doc.JsonReader) -> LibraryAddPlace
     let at_x: Option<f32> = .None
     let at_y: Option<f32> = .None
     let time_ticks: Option<i64> = .None
+    let playhead_ticks: Option<i64> = .None
     let lane_track_id: Option<str> = .None
     let lane_empty = false
     let still_ticks: Option<i64> = .None
@@ -357,6 +373,7 @@ priv fn decode_library_placement(mut r: zonda.doc.JsonReader) -> LibraryAddPlace
             "at_x" => at_x = read_opt_f32_doc(mut r)?,
             "at_y" => at_y = read_opt_f32_doc(mut r)?,
             "time_ticks" => time_ticks = r.read_opt_i64()?,
+            "playhead_ticks" => playhead_ticks = r.read_opt_i64()?,
             "lane_track_id" => lane_track_id = read_opt_str_doc(mut r)?,
             "lane_empty" => lane_empty = r.read_bool()?,
             "still_ticks" => still_ticks = r.read_opt_i64()?,
@@ -376,6 +393,7 @@ priv fn decode_library_placement(mut r: zonda.doc.JsonReader) -> LibraryAddPlace
         at_x,
         at_y,
         time_ticks,
+        playhead_ticks,
         lane_track_id,
         lane_empty,
         still_ticks,

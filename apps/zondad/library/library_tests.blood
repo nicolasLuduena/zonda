@@ -9,6 +9,23 @@
 ///   connection, SSRF private IP) leave project unchanged with one plain sentence.
 namespace zondad
 
+priv fn run_library_add(
+    mut d: Desk,
+    body: [u8],
+    facts: Facts,
+    policy: zonda.tools.HttpEndpointPolicy,
+    base_override: Option<str> = .None,
+) -> (Reply, Option<Change>) needs {
+    media_import.MediaImportFfi, text.TextFfi, zonda.https_client.HttpsFfi,
+    std.sys.Clock, std.sys.Env, std.sys.Fs
+} fails { EditError } {
+    let prepared = match prepare_library_add(body, facts, policy, base_override) {
+        .Ok(p) => p,
+        .Err(reply) => return (reply, .None),
+    }
+    d.commit_prepared_library_add(prepared)?
+}
+
 priv fn lib_test_png(r: u8, g: u8, b: u8, w: u32, h: u32) -> Vec<u8> fails { zonda.picture.PictureError } {
     let pixels: Vec<u8> = Vec.with_capacity((w * h * 4u32).to_u64())
     for _ in 0..(w * h).to_u64() {
@@ -301,7 +318,7 @@ test "library index daily cache, privacy audit, bounded thumbnail cache, atomic 
         let proj = make_test_project_with_page(root)?
         let desk = Desk { project: proj.clone(), session: .None }
         let add_body = "{\"project_dir\":${quoted(proj)},\"item_id\":\"sunset-beach\",\"placement\":{\"composition_id\":\"comp-1\",\"page_id\":\"page-1\",\"at_x\":540.0,\"at_y\":540.0}}"
-        let (add_reply, add_change) = desk.handle_library_add(std.bytes.of_str(add_body).view_of(), facts, policy, base)?
+        let (add_reply, add_change) = run_library_add(mut desk, std.bytes.of_str(add_body).view_of(), facts, policy, base)?
         assert add_reply.status == 200u16
         assert add_reply.body.contains("\"reused\":false")
         assert add_change is .Some(_)
@@ -317,7 +334,7 @@ test "library index daily cache, privacy audit, bounded thumbnail cache, atomic 
         // 6. Adding the SAME item a second time reuses the existing file (works even when offline/cut!).
         std.sys.write_text(srv.mode_path, "cut")?
         let reqs_before_reuse = count_log_lines(srv.log_path)
-        let (add2_reply, _) = desk.handle_library_add(std.bytes.of_str(add_body).view_of(), facts, policy, base)?
+        let (add2_reply, _) = run_library_add(mut desk, std.bytes.of_str(add_body).view_of(), facts, policy, base)?
         assert add2_reply.status == 200u16
         assert add2_reply.body.contains("\"reused\":true")
         assert count_log_lines(srv.log_path) == reqs_before_reuse
@@ -338,7 +355,7 @@ test "library index daily cache, privacy audit, bounded thumbnail cache, atomic 
 
         // 8. Offline: adding an un-downloaded item says "Needs internet." and leaves project unchanged.
         let add_ocean = "{\"project_dir\":${quoted(proj)},\"item_id\":\"ocean-wave\"}"
-        let (off_reply, off_change) = desk.handle_library_add(std.bytes.of_str(add_ocean).view_of(), facts, policy, base)?
+        let (off_reply, off_change) = run_library_add(mut desk, std.bytes.of_str(add_ocean).view_of(), facts, policy, base)?
         assert off_reply.status == 503u16
         assert off_reply.body.contains("Needs internet.")
         assert off_change is .None
@@ -394,19 +411,19 @@ test "library rejects wrong hash, oversized file, malformed/huge index, redirect
 
         // A. Wrong hash -> rejected (422), project unchanged.
         std.sys.write_text(srv.mode_path, "wrong_hash")?
-        let (r_hash, c_hash) = desk.handle_library_add(std.bytes.of_str(add_body).view_of(), facts, policy, base)?
+        let (r_hash, c_hash) = run_library_add(mut desk, std.bytes.of_str(add_body).view_of(), facts, policy, base)?
         assert r_hash.status == 422u16 && r_hash.body.contains("checksum") && c_hash is .None
         assert zonda.doc.load_project_dir(proj)?.media.len() == 0u64
 
         // B. Oversized file -> rejected (413), project unchanged.
         std.sys.write_text(srv.mode_path, "oversized_file")?
-        let (r_big, c_big) = desk.handle_library_add(std.bytes.of_str(add_body).view_of(), facts, policy, base)?
+        let (r_big, c_big) = run_library_add(mut desk, std.bytes.of_str(add_body).view_of(), facts, policy, base)?
         assert r_big.status == 413u16 && r_big.body.contains("larger than allowed") && c_big is .None
         assert zonda.doc.load_project_dir(proj)?.media.len() == 0u64
 
         // C. Redirect -> refused (502), NOT followed, project unchanged.
         std.sys.write_text(srv.mode_path, "redirect")?
-        let (r_redir, c_redir) = desk.handle_library_add(std.bytes.of_str(add_body).view_of(), facts, policy, base)?
+        let (r_redir, c_redir) = run_library_add(mut desk, std.bytes.of_str(add_body).view_of(), facts, policy, base)?
         assert r_redir.status == 502u16 && r_redir.body.contains("redirected") && c_redir is .None
         assert zonda.doc.load_project_dir(proj)?.media.len() == 0u64
 
@@ -433,5 +450,177 @@ test "library rejects wrong hash, oversized file, malformed/huge index, redirect
         assert r_redir_idx.status == 200u16
         assert r_redir_idx.body.contains("\"p-adv\"")
         assert r_redir_idx.body.contains("\"redirect_blocked\"")
+
+        // G. Unknown page_id or composition_id rejected upfront BEFORE downloading (0 extra HTTP requests!).
+        std.sys.write_text(srv.mode_path, "ok")?
+        let reqs_before_bad_place = count_log_lines(srv.log_path)
+        let bad_page = "{\"project_dir\":${quoted(proj)},\"item_id\":\"p-adv\",\"placement\":{\"composition_id\":\"comp-1\",\"page_id\":\"no-such-page\"}}"
+        let (r_bad_page, c_bad_page) = run_library_add(mut desk, std.bytes.of_str(bad_page).view_of(), facts, policy, base)?
+        assert r_bad_page.status == 400u16 && c_bad_page is .None
+        assert count_log_lines(srv.log_path) == reqs_before_bad_place
+        let bad_comp = "{\"project_dir\":${quoted(proj)},\"item_id\":\"p-adv\",\"placement\":{\"composition_id\":\"no-such-comp\"}}"
+        let (r_bad_comp, c_bad_comp) = run_library_add(mut desk, std.bytes.of_str(bad_comp).view_of(), facts, policy, base)?
+        assert r_bad_comp.status == 400u16 && c_bad_comp is .None
+        assert count_log_lines(srv.log_path) == reqs_before_bad_place
+
+        // H. Offline (mode="cut") index + already-cached thumbnail still work cleanly!
+        let t_req = "{\"item_id\":\"p-adv\"}"
+        let tr_seed = handle_library_thumbnail(std.bytes.of_str(t_req).view_of(), facts, policy, LIBRARY_THUMB_CACHE_MAX_BYTES, base)
+        assert tr_seed.status == 200u16
+        let _ = save_index_meta(cache_dir, 0i64)
+        std.sys.write_text(srv.mode_path, "cut")?
+        let r_off_idx = handle_library_index(facts, policy, base)
+        assert r_off_idx.status == 200u16 && r_off_idx.body.contains("\"offline\":true") && r_off_idx.body.contains("\"p-adv\"") && r_off_idx.body.contains(sha_p)
+        let r_off_thumb = handle_library_thumbnail(std.bytes.of_str(t_req).view_of(), facts, policy, LIBRARY_THUMB_CACHE_MAX_BYTES, base)
+        assert r_off_thumb.status == 200u16 && r_off_thumb.body.contains("\"cached\":true")
+
+        // I. Dimension mismatch between index metadata and decoded image is rejected.
+        std.sys.write_text(srv.mode_path, "ok")?
+        let bad_dim_idx = "{\"schema_version\":1,\"items\":[{\"id\":\"p-dim\",\"kind\":\"photo\",\"title\":\"Dim\",\"keywords\":{\"en\":[\"d\"]},\"file\":{\"sha256\":\"${sha_p}\",\"size_bytes\":${photo.len()},\"width\":999,\"height\":999},\"thumbnail\":{\"sha256\":\"${sha_p}\",\"size_bytes\":${photo.len()},\"width\":32,\"height\":32},\"author\":\"A\",\"source_page\":\"https://example.org/a\",\"licence\":\"CC0\",\"licence_page\":\"https://example.org/l\",\"date_checked\":\"2026-12-20\"}]}"
+        std.sys.write_text(std.path.join(srv.serve_dir, "index.json"), bad_dim_idx)?
+        let _ = save_index_meta(cache_dir, 0i64)
+        let _ = handle_library_index(facts, policy, base)
+        let dim_body = "{\"project_dir\":${quoted(proj)},\"item_id\":\"p-dim\"}"
+        let (r_dim, _) = run_library_add(mut desk, std.bytes.of_str(dim_body).view_of(), facts, policy, base)?
+        assert r_dim.status == 422u16
+        assert zonda.doc.load_project_dir(proj)?.media.len() == 0u64
+    }
+}
+
+priv fn make_test_timed_project(root: str, name: str, with_existing_av: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError, zonda.doc.DocError, zonda.time.TimeError } {
+    let dir = std.path.join(root, name)
+    std.sys.Fs.make_dir_all(dir)?
+    let now = "2026-12-20T00:00:00Z"
+    let p = zonda.doc.Project.new("Timed Lib", now)?
+    let fps = zonda.time.FrameRate.new(30, 1)?
+    let dur = zonda.time.Ticks.new(zonda.time.TICKS_PER_SECOND * 10)
+    let tracks: Vec<zonda.doc.Track> = []
+    if with_existing_av {
+        let vid_media = zonda.doc.SmartMedia {
+            id: "m-vid"
+            kind: .Video
+            storage: .CopiedAsset
+            asset_path: "assets/clip.mp4"
+            sha256: "1111111111111111111111111111111111111111111111111111111111111111"
+            size_bytes: 2048u64
+            width: 1080u32
+            height: 1920u32
+            duration: .Some(zonda.time.Ticks.new(zonda.time.TICKS_PER_SECOND * 5))
+        }
+        p.media.insert("m-vid", vid_media)
+        let one = zonda.time.Rational.new(1, 1)?
+        let vclip = zonda.doc.Clip {
+            id: "clip-v1"
+            name: "clip"
+            media_id: "m-vid"
+            timeline_in: zonda.time.Ticks.new(zonda.time.TICKS_PER_SECOND * 2)
+            duration: zonda.time.Ticks.new(zonda.time.TICKS_PER_SECOND * 4)
+            source_in: zonda.time.ZERO
+            playback_rate: one
+            opacity: 1.0f32
+            transform: zonda.doc.Transform2D { x: 540.0f32, y: 960.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 }
+        }
+        tracks.push(zonda.doc.Track { id: "track-video", name: "Video", kind: .Video, visible: true, clips: [vclip] })
+        let aclip = zonda.doc.AudioClip {
+            id: "aclip-v1"
+            name: "clip"
+            media_id: "m-vid"
+            timeline_in: zonda.time.Ticks.new(zonda.time.TICKS_PER_SECOND * 2)
+            duration: zonda.time.Ticks.new(zonda.time.TICKS_PER_SECOND * 4)
+            source_in: zonda.time.ZERO
+            playback_rate: one
+            gain: 1.0f32
+        }
+        p.audio_tracks.insert("comp-reel", [zonda.doc.AudioTrack { id: "track-audio", name: "Audio", gain: 1.0f32, clips: [aclip] }])
+    }
+    let tl = zonda.doc.Timeline { frame_rate: fps, width: 1080u32, height: 1920u32, duration: dur, background: zonda.doc.ColorRgba { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }, tracks }
+    p.compositions.insert("comp-reel", zonda.doc.Composition { id: "comp-reel", name: "Reel", body: .Timed { timeline: tl } })
+    p.deliverables.insert("d-reel", zonda.doc.Deliverable { id: "d-reel", name: "Reel", composition_id: "comp-reel", format: .Mp4, width: 1080u32, height: 1920u32 })
+    let _ = zonda.doc.save_project_dir(dir, p)?
+    std.sys.Fs.resolve(dir)?
+}
+
+test "library timed-reel click lands on Video track, video-lane drop shifts synced audio and undoes atomically, and concurrent temp staging is race-free" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, zonda.https_client.HttpsFfi,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe
+    } {
+        let td = std.test.TempDir.with_prefix("zondad_lib_reel_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let (child, srv) = start_lib_server(root)?
+        defer { std.sys.IoChild.abort(move child) }
+
+        let photo = lib_test_png(40u8, 120u8, 240u8, 64u32, 48u32)?
+        let sha_p = sha256_hex_bytes(photo.view_of())
+        std.sys.Fs.write(std.path.join(srv.serve_dir, sha_p), photo)?
+        let idx = "{\"schema_version\":1,\"items\":[{\"id\":\"sky-photo\",\"kind\":\"photo\",\"title\":\"Sky Photo\",\"keywords\":{\"en\":[\"sky\"],\"es\":[\"cielo\"]},\"file\":{\"sha256\":\"${sha_p}\",\"size_bytes\":${photo.len()},\"width\":64,\"height\":48},\"thumbnail\":{\"sha256\":\"${sha_p}\",\"size_bytes\":${photo.len()},\"width\":64,\"height\":48},\"author\":\"Ana\",\"source_page\":\"https://example.org/sky\",\"licence\":\"CC0-1.0\",\"licence_page\":\"https://example.org/cc0\",\"date_checked\":\"2026-12-20\"}]}"
+        std.sys.write_text(std.path.join(srv.serve_dir, "index.json"), idx)?
+
+        let facts = lib_facts(root)
+        let policy = zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
+        let base: Option<str> = .Some(srv.base_url.clone())
+        let _ = handle_library_index(facts, policy, base)
+
+        // 1. Plain click on an empty timed reel (`playhead_ticks`, NO `time_ticks`) lands on a `.Video` track!
+        let empty_proj = make_test_timed_project(root, "proj_empty_reel", false)?
+        let desk1 = Desk { project: empty_proj.clone(), session: .None }
+        let click_body = "{\"project_dir\":${quoted(empty_proj)},\"item_id\":\"sky-photo\",\"tx_label\":\"Añadir Sky Photo\",\"placement\":{\"composition_id\":\"comp-reel\",\"playhead_ticks\":0,\"still_ticks\":${zonda.time.TICKS_PER_SECOND * 3}}}"
+        let (r_click, _) = run_library_add(mut desk1, std.bytes.of_str(click_body).view_of(), facts, policy, base)?
+        assert r_click.status == 200u16
+        let p_empty = zonda.doc.load_project_dir(empty_proj)?
+        let .Some(c_empty) = p_empty.compositions.get_view("comp-reel") else { assert false; return }
+        let .Timed { timeline: tl_empty } = c_empty.body else { assert false; return }
+        assert tl_empty.tracks.len() == 1u64
+        assert tl_empty.tracks[0].kind == .Video
+        assert tl_empty.tracks[0].clips.len() == 1u64
+
+        // 2. Drop onto video lane before a video+audio pair shifts BOTH video AND synced audio together, and 1 Undo reverts all!
+        let av_proj = make_test_timed_project(root, "proj_av_reel", true)?
+        let desk2 = Desk { project: av_proj.clone(), session: .None }
+        let lane_drop = "{\"project_dir\":${quoted(av_proj)},\"item_id\":\"sky-photo\",\"placement\":{\"composition_id\":\"comp-reel\",\"time_ticks\":${zonda.time.TICKS_PER_SECOND},\"lane_track_id\":\"track-video\",\"still_ticks\":${zonda.time.TICKS_PER_SECOND * 3}}}"
+        let (r_drop, _) = run_library_add(mut desk2, std.bytes.of_str(lane_drop).view_of(), facts, policy, base)?
+        assert r_drop.status == 200u16
+        let p_av = zonda.doc.load_project_dir(av_proj)?
+        let .Some(c_av) = p_av.compositions.get_view("comp-reel") else { assert false; return }
+        let .Timed { timeline: tl_av } = c_av.body else { assert false; return }
+        // Photo inserted at 1s..4s -> existing clip at 2s shifts by +2s to 4s, AND its synced audio clip also shifts to 4s!
+        let shifted_v: i64 = -1i64
+        for c in tl_av.tracks[0].clips {
+            if c.id == "clip-v1" { shifted_v = c.timeline_in.value }
+        }
+        assert shifted_v == zonda.time.TICKS_PER_SECOND * 4
+        let aud_tracks = p_av.audio_tracks_for("comp-reel")
+        assert aud_tracks.len() == 1u64 && aud_tracks[0].clips[0].timeline_in.value == zonda.time.TICKS_PER_SECOND * 4
+
+        // Single undo reverts photo import, ext["zonda.library"], photo clip, AND restores video + audio back to 2s!
+        let _ = desk2.apply(.Undo)?
+        let p_undone = zonda.doc.load_project_dir(av_proj)?
+        assert p_undone.media.len() == 1u64
+        assert zonda.doc.read_library_ext(p_undone)? is .None
+        let .Some(c_u) = p_undone.compositions.get_view("comp-reel") else { assert false; return }
+        let .Timed { timeline: tl_u } = c_u.body else { assert false; return }
+        assert tl_u.tracks[0].clips.len() == 1u64 && tl_u.tracks[0].clips[0].timeline_in.value == zonda.time.TICKS_PER_SECOND * 2
+        assert p_undone.audio_tracks_for("comp-reel")[0].clips[0].timeline_in.value == zonda.time.TICKS_PER_SECOND * 2
+
+        // 3. Per-request unique temp staging: two simultaneous `prepare_library_add` calls get distinct temp paths.
+        let p3 = make_test_timed_project(root, "proj_conc_a", false)?
+        let p4 = make_test_timed_project(root, "proj_conc_b", false)?
+        let prep_a = prepare_library_add(std.bytes.of_str("{\"project_dir\":${quoted(p3)},\"item_id\":\"sky-photo\"}").view_of(), facts, policy, base)
+        let prep_b = prepare_library_add(std.bytes.of_str("{\"project_dir\":${quoted(p4)},\"item_id\":\"sky-photo\"}").view_of(), facts, policy, base)
+        let .Ok(pa) = move prep_a else { assert false; return }
+        let .Ok(pb) = move prep_b else { assert false; return }
+        assert pa.staged_path is .Some(sa) && pb.staged_path is .Some(sb) && sa != sb
+        let desk3 = Desk { project: p3.clone(), session: .None }
+        let desk4 = Desk { project: p4.clone(), session: .None }
+        let (ra, _) = desk3.commit_prepared_library_add(pa)?
+        let (rb, _) = desk4.commit_prepared_library_add(pb)?
+        assert ra.status == 200u16 && rb.status == 200u16
+
+        // 4. Clearing app cache preserves index.json while wiping thumbs/tmp, and deleting index.json externally auto-refreshes on demand.
+        let cache_dir = resolve_library_cache_dir(facts).ok() ?? fail Failure { message: "no cache dir" }
+        let _ = remove_media_file_quiet(std.path.join(cache_dir, "index.json"))
+        let tr_re = handle_library_thumbnail(std.bytes.of_str("{\"item_id\":\"sky-photo\"}").view_of(), facts, policy, LIBRARY_THUMB_CACHE_MAX_BYTES, base)
+        assert tr_re.status == 200u16
     }
 }

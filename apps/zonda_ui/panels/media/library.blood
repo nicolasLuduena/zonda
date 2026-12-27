@@ -6,7 +6,6 @@ namespace zonda_ui.panels.media
 
 pub const TAG_LIBRARY_INDEX: str = "media-library-index"
 pub const TAG_LIBRARY_THUMB_PREFIX: str = "media-library-thumb-"
-pub const TAG_LIBRARY_ADD_PREFIX: str = "media-library-add-"
 
 /// Maximum concurrent thumbnail fetches requested from `zondad` while scrolling.
 priv const MAX_IN_FLIGHT_THUMBS: u64 = 4
@@ -26,6 +25,7 @@ pub struct LibraryEntry {
 
 /// Read-only licence & attribution details shown in the "About this item" popover.
 pub struct LibraryAbout {
+    pub owner_prefix: str
     pub title: str
     pub author: str
     pub source_page: str
@@ -46,7 +46,8 @@ pub struct FilteredMedia {
 pub struct LibraryState {
     /// True once `zondad` reports a configured Library host (false keeps the section hidden).
     pub configured: bool = false
-    pub requested: bool = false
+    /// True while a `GET /v1/library/index` request is currently in flight.
+    pub loading_index: bool = false
     pub offline: bool = false
     pub error_code: Option<str> = .None
     pub entries: Vec<LibraryEntry> = []
@@ -224,11 +225,27 @@ pub fn State.apply_library_index(mut s: State, reply: LibraryIndexReply, desk: z
     s.list_state += 1
 }
 
-/// Dispatches `GET /v1/library/index` once when the Media panel connects or opens.
+/// Dispatches `GET /v1/library/index` when the Media tab is opened (avoiding duplicate in-flight
+/// requests while allowing `zondad`'s 24-hour cache freshness check on reopen).
 pub fn request_library_index(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
-    if !desk.is_connected() || s.library.requested { return }
-    s.library.requested = true
+    if !desk.is_connected() || s.library.loading_index { return }
+    s.library.loading_index = true
     out.call(TAG_LIBRARY_INDEX, "/v1/library/index")
+}
+
+/// Called when the Media tab is opened or becomes visible while connected: asks `zondad` for the
+/// Library index (once per open; daemon enforces 24h freshness) and queues visible thumbnails.
+pub fn State.on_media_opened(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if !desk.is_connected() || !desk.layout.is_left_open() || desk.layout.selection.left_tab != .Media { return }
+    request_library_index(mut s, desk, mut out)
+    s.request_visible_library_thumbs(desk, mut out)
+}
+
+/// Drops cached local thumbnail paths and request tracking after the user clears the app cache.
+pub fn State.clear_library_thumb_cache(mut s: State) {
+    s.library.thumb_paths.clear()
+    s.library.thumb_requested.clear()
+    s.list_state += 1
 }
 
 /// Requests uncached thumbnails for visible Library items (up to `MAX_IN_FLIGHT_THUMBS` at once).
@@ -255,18 +272,21 @@ pub fn State.request_visible_library_thumbs(mut s: State, desk: zonda_ui.Desk, m
     }
 }
 
-/// Builds the `POST /v1/library/add` request JSON including placement for the open output (if any)
-/// so importing, recording `ext["zonda.library"]`, and placing happen in ONE undoable step.
+/// Builds the `POST /v1/library/add` request JSON including localized `tx_label` and placement
+/// for the open output (if any) so importing, recording `ext["zonda.library"]`, and placing happen
+/// in ONE undoable step.
 pub fn build_library_add_body(
     desk: zonda_ui.Desk,
     project_dir: str,
     item: zonda.doc.LibraryPhotoItem,
     spot: Spot,
 ) -> str {
+    let tx_label = desk.say_about("media-library-tx-add", "name", item.title)
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("project_dir", project_dir)
     w.field_str("item_id", item.id)
+    w.field_str("tx_label", tx_label)
     if desk.mirror is .Some(m) && desk.active_composition_id() is .Some(comp_id) {
         if m.project.compositions.get_view(comp_id) is .Some(comp) {
             w.key("placement")
@@ -284,8 +304,12 @@ pub fn build_library_add_body(
                     }
                 }
                 .Timed { timeline } => {
-                    let start = spot.time ?? (if desk.playhead > timeline.duration { timeline.duration } else { desk.playhead })
-                    w.field_i64("time_ticks", start.value)
+                    if spot.time is .Some(drop_t) {
+                        w.field_i64("time_ticks", drop_t.value)
+                    } else {
+                        let playhead = if desk.playhead > timeline.duration { timeline.duration } else { desk.playhead }
+                        w.field_i64("playhead_ticks", playhead.value)
+                    }
                     w.field_i64("still_ticks", still_ticks(desk))
                     if spot.at is .Some((x, y)) {
                         w.field_f64("at_x", x.to_f64())
@@ -300,7 +324,7 @@ pub fn build_library_add_body(
                     w.field_str("track_name_overlay", desk.say("timeline-track-overlay"))
                 }
             }
-            w.field_str("tx_label", desk.say_about("media-library-tx-add", "name", item.title))
+            w.field_str("tx_label", tx_label)
             w.end_object()
         }
     }

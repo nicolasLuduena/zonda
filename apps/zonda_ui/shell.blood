@@ -136,8 +136,8 @@ impl ui.App<Msg> for Shell {
             }
             .Escape => s.escape(mut cmds)
             .Bar(scope) => s.open_bar(scope)
-            .LeftTab(tab) => { s.desk.layout.selection.left_tab = tab; s.forget_typing(LEFT_FIELDS); s.leave_project_tab() }
-            .LeftPane { open, window_w } => { s.desk.layout.set_viewport_width(window_w); s.desk.layout.set_left_open(open); if !open { s.forget_typing(LEFT_FIELDS) }; s.leave_project_tab() }
+            .LeftTab(tab) => { s.desk.layout.selection.left_tab = tab; s.forget_typing(LEFT_FIELDS); s.leave_project_tab(); s.mind_media_library() }
+            .LeftPane { open, window_w } => { s.desk.layout.set_viewport_width(window_w); s.desk.layout.set_left_open(open); if !open { s.forget_typing(LEFT_FIELDS) }; s.leave_project_tab(); s.mind_media_library() }
             .Tab(tab) => s.choose_tab(tab)
             .Splitter { handle, event, window_w } => s.on_splitter(handle, event, window_w)
             .ResetSplitters => { s.dragging = .None; s.desk.layout.reset_widths() }
@@ -247,6 +247,14 @@ priv fn Shell.show_left(mut s: Shell, tab: zonda.layout.LeftTab) {
     s.desk.layout.set_left_open(true)
     s.desk.layout.selection.left_tab = tab
     s.leave_project_tab()
+    s.mind_media_library()
+}
+
+/// Fetches the Library index and visible thumbnails when the Media tab is opened.
+priv fn Shell.mind_media_library(mut s: Shell) {
+    if !s.desk.layout.is_left_open() || s.desk.layout.selection.left_tab != .Media { return }
+    s.out.speak_for(.Media)
+    s.panels.media.on_media_opened(s.desk, mut s.out)
 }
 
 /// Without the Project tab, a new name that was being typed there is given up, as with Escape.
@@ -316,6 +324,10 @@ priv fn Shell.follow_list(mut s: Shell, pane: Option<ui.Rect>, list: Option<ui.R
     let now = (from.y - at.y, from.h)
     let moved = sight_step(s.desk.seen) != sight_step(.Some(now))
     s.desk.seen = .Some(now)
+    if moved && s.desk.layout.selection.left_tab == .Media && s.panels.media.library.configured {
+        s.out.speak_for(.Media)
+        s.panels.media.request_visible_library_thumbs(s.desk, mut s.out)
+    }
     // Of a short list all rows are there already.
     moved && (if s.desk.layout.selection.left_tab == .Media { s.panels.media.is_long() } else { s.panels.layers.is_long(s.desk) })
 }
@@ -401,7 +413,11 @@ priv fn Shell.escape(mut s: Shell, mut cmds: ui.Cmds<Msg>) {
     if s.panels.projects.menu is .Some(_) { s.say_to(.Projects(.CloseMenu), mut cmds); return }
     if s.panels.media.menu is .Some(_) { s.say_to(.Media(.CloseMenu), mut cmds); return }
     if s.panels.media.library.about is .Some(_) { s.say_to(.Media(.CloseAbout), mut cmds); return }
-    if s.panels.media.is_hover_active() { s.say_to(.Media(.CloseHover), mut cmds); return }
+    if s.panels.media.is_hover_active() {
+        s.panels.media.hover.dismissed_focus = s.focused
+        s.say_to(.Media(.CloseHover), mut cmds)
+        return
+    }
     if chat_popover(s) { s.say_to(.Chat(.CloseComposerOverlays), mut cmds); return }
     // A conversation's name is written beside the canvas, so what lies over that can stay.
     if s.panels.chat.is_naming() {
@@ -762,6 +778,7 @@ priv fn Shell.mind_selection(mut s: Shell) {
         // The block is in one place at a time, and a selection doesn't move there with it.
         s.panels.connect.shows_block(s.desk) || zonda_ui.panels.connect.is_in_settings(s.desk) && !s.panels.settings.is_searching() && s.panels.connect.has_block(s.desk)
     }
+    else if owner.starts_with(zonda_ui.panels.media.ABOUT_TEXT_OWNER) { s.panels.media.shows_about_text(owner) }
     else if owner.starts_with(FILM_TEXTS) { s.desk.dev_mode && !s.dev.pending_disable && s.desk.shows_film() }
     else { true }
     is_there = is_there && s.panels.settings.shows_line(owner)
@@ -881,7 +898,7 @@ priv fn Shell.pump_end(mut s: Shell, mut sh: ui.Window, changed: bool) -> bool n
 pub fn Shell.follow_hover(mut s: Shell, under: probe.Under, now_ns: u64) -> bool {
     let popover_rect: Option<ui.Rect> = if under.places.len() > 10 { under.places[10] } else { .None }
     let lib_list_rect: Option<ui.Rect> = if under.places.len() > 11 { under.places[11] } else { .None }
-    s.panels.media.follow_hover(s.desk, under.over, under.x, under.y, under.places[0], under.places[2], popover_rect, now_ns, lib_list_rect)
+    s.panels.media.follow_hover(s.desk, under.over, under.x, under.y, under.places[0], under.places[2], popover_rect, now_ns, lib_list_rect, under.focused)
 }
 
 /// Pumps the background Smart Media hover preview decoder, GPU slot, and audio state.
@@ -1241,7 +1258,13 @@ priv fn Shell.done(mut s: Shell, id: u64, move outcome: Outcome) {
     let .Some(asked) = s.awaited.try_remove(at) else { return }
     if asked.edits { s.kept_answered(asked.from, asked.tag, outcome is .Ok(_)) }
     match move outcome {
-        .Ok(reply) => s.tell(.Some(asked.from), .Answer { tag: asked.tag, result: .Ok(reply) })
+        .Ok(reply) => {
+            if asked.tag == "settings-storage-clear" {
+                s.panels.media.clear_library_thumb_cache()
+                s.mind_media_library()
+            }
+            s.tell(.Some(asked.from), .Answer { tag: asked.tag, result: .Ok(reply) })
+        }
         .Err { key, reason } => {
             if key != "" { s.desk.notice = .Some(Notice { text: s.desk.say_about(key, "reason", in_words(s.desk, reason)) }) }
             s.tell(.Some(asked.from), .Answer { tag: asked.tag, result: .Err(reason) })

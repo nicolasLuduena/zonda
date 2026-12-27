@@ -87,6 +87,79 @@ pub fn write_atomic_private(dir: str, file_name: str, bytes: [u8]) -> Result<str
     }
 }
 
+/// Writes `bytes` exclusively (`O_CREAT | O_EXCL`, mode `0600`) to a per-request unique filename
+/// inside `dir` so concurrent cross-project downloads never collide or unlink each other's files.
+pub fn write_unique_temp_private(
+    dir: str,
+    prefix: str,
+    ext: str,
+    bytes: [u8],
+) -> Result<str, LibraryError> needs { std.sys.Clock, std.sys.Fs } {
+    let (pid, seed) = std.sys.Fs.temp_seed(prefix)
+    let now_ns = std.sys.Clock.now()
+    for attempt: u64 in 0..64 {
+        let name = "${prefix}-${pid}-${seed}-${now_ns}-${attempt}.${ext}"
+        let path = std.path.join(dir, name)
+        let opened = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600u32)
+        match move opened {
+            .Ok(fd) => {
+                let wrote: Result<(), std.sys.IoError> = try {
+                    std.sys.Fs.write_all(fd, bytes)?
+                    std.sys.Fs.sync(fd, .Stable)?
+                }
+                if wrote is .Err(e) {
+                    std.sys.Fs.close_quiet(move fd)
+                    let _ = remove_media_file_quiet(path)
+                    return .Err(.CacheIo { detail: e.kind.message() })
+                }
+                if (try std.sys.Fs.close(move fd)) is .Err(e) {
+                    let _ = remove_media_file_quiet(path)
+                    return .Err(.CacheIo { detail: e.kind.message() })
+                }
+                let canon = try std.sys.Fs.resolve(path)
+                return match canon {
+                    .Ok(real) => if path_within_dir(real, dir) {
+                        .Ok(real)
+                    } else {
+                        let _ = remove_media_file_quiet(path)
+                        .Err(.CacheIo { detail: "temp file escaped cache root" })
+                    },
+                    .Err(e) => {
+                        let _ = remove_media_file_quiet(path)
+                        .Err(.CacheIo { detail: e.kind.message() })
+                    },
+                }
+            }
+            .Err(e) => {
+                if e.kind is .Exists { continue }
+                return .Err(.CacheIo { detail: e.kind.message() })
+            }
+        }
+    }
+    .Err(.CacheIo { detail: "could not allocate unique temp file" })
+}
+
+/// Loads the cached Library index from disk, refreshing it on demand from the host if missing
+/// (for example after an external cache wipe).
+pub fn load_or_refresh_index(
+    cache_dir: str,
+    policy: zonda.tools.HttpEndpointPolicy,
+    base_override: Option<str> = .None,
+) -> Result<Option<zonda.doc.LibraryIndex>, LibraryError> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
+    if load_cached_index(cache_dir) is .Some(cached) {
+        return .Ok(.Some(cached))
+    }
+    let base_opt: Option<str> = match base_override {
+        .Some(b) => .Some(b.clone()),
+        .None => library_base_url(policy)?,
+    }
+    let .Some(base_url) = base_opt else { return .Ok(.None) }
+    let fresh = fetch_library_index(base_url, policy)?
+    let now_s = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let _ = save_cached_index(cache_dir, fresh, now_s)
+    .Ok(.Some(fresh))
+}
+
 /// Reads regular file bytes strictly inside `dir`, rejecting symlinks and oversized files.
 priv fn read_bounded_cache_file(dir: str, file_name: str, max_bytes: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
     if file_name.is_empty() || file_name.contains("/") || file_name.contains("\\") || file_name == "." || file_name == ".." {
