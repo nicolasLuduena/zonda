@@ -40,9 +40,17 @@ priv fn help() -> u8 needs { std.sys.Stdio } {
 }
 
 /// What the command line says about the project and the daemon. `.None`: it said why not.
-fn asked(plan: probe.Plan) -> Option<(LaunchConfig, zonda.client.DaemonPaths)> needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+fn asked(plan: probe.Plan) -> Option<(LaunchConfig, zonda.client.DaemonPaths)> needs { ui.WindowHost, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let boot_ns = ui.WindowHost.now_ns()
     let parsed = LaunchConfig.parse(plan.rest)
     let launch = zonda_ui.dev.resolve_launch(move parsed)
+    launch.boot_ns = boot_ns
+    if std.sys.Env.var("ZONDA_BENCH_FRAMES") is .Some(path) {
+        let trimmed = path.trim()
+        if trimmed != "" {
+            launch.bench_frames = .Some("${trimmed}")
+        }
+    }
     let paths = try { zonda.client.DaemonPaths.resolve(launch.runtime_dir, launch.config_dir, launch.projects_dir)? } catch {
         err => { std.sys.Stdio.eprintln(err.message()); return .None }
     }
@@ -249,7 +257,9 @@ priv fn show(plan: probe.Plan, mut app: Shell, pump: |mut Shell, mut ui.Window| 
     }
     let sh = ui.Window.open(WINDOW_W, WINDOW_H, app.desk.say("app-window-title"), app.desk.theme.look.host(), .Standard { min_w_pt: MIN_WINDOW_W, min_h_pt: MIN_WINDOW_H })
     if !sh.is_open() { std.sys.Stdio.eprintln("zonda: no window could be opened"); return 1u8 }
+    let bench = BenchRecorder.open(app.desk.launch.bench_frames, app.desk.launch.boot_ns, ui.WindowHost.now_ns())
     defer {
+        bench.flush()
         app.shut_down(mut sh)
         sh.close()
     }
@@ -274,7 +284,25 @@ priv fn show(plan: probe.Plan, mut app: Shell, pump: |mut Shell, mut ui.Window| 
                 std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("dev tree snapshot: ${kind.message()}")
             }
         }
-        shown = !(app.refresh_window(mut w, mut sh, ui.WindowHost.now_ns()) is .Idle)
+        let (kind, cpu_ns, gpu_us, presented_ns) = app.refresh_window_timed(mut w, mut sh, ui.WindowHost.now_ns(), bench.enabled())
+        shown = !(kind is .Idle)
+        if shown && bench.enabled() {
+            let (has_project, revision) = match app.desk.mirror {
+                .Some(m) => (true, m.revision),
+                .None => (false, 0u64),
+            }
+            bench.record(BenchFrame {
+                t_ns: presented_ns,
+                work_ns: cpu_ns + gpu_us * 1_000u64,
+                cpu_ns,
+                gpu_us,
+                is_paint: kind is .Paint,
+                has_project,
+                playing: app.panels.player.is_playing(),
+                revision,
+                underruns: player.Media.sound_underruns(),
+            })
+        }
         let _ = sh.set_cursor(cursor(app, w))
     }
     0u8
@@ -286,6 +314,12 @@ fn on_screen(w: ui.Scene<Msg>, id: ui.Id) -> ui.Id { if w.rect_of(id) is .Some(_
 /// One refresh of the window, up to its place on the screen. Returns what it took: `.Idle` when nothing
 /// was shown, `.Paint` when only the film and the playhead moved, or a build.
 fn Shell.refresh_window(mut app: Shell, mut w: ui.Scene<Msg>, mut sh: ui.Window, now_ns: u64) -> ui.engine.FrameKind
+    needs { ui.WindowHost, player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } {
+    app.refresh_window_timed(mut w, mut sh, now_ns, false).0
+}
+
+/// Same as `refresh_window`, also returning `(cpu_ns, gpu_us, presented_ns)` when `record_timing` is true.
+priv fn Shell.refresh_window_timed(mut app: Shell, mut w: ui.Scene<Msg>, mut sh: ui.Window, now_ns: u64, record_timing: bool) -> (ui.engine.FrameKind, u64, u64, u64)
     needs { ui.WindowHost, player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } {
     app.fit_width(w.vp().w)
     w.prefer(if app.desk.reduce_motion { .Reduced } else { .Full })
@@ -300,7 +334,11 @@ fn Shell.refresh_window(mut app: Shell, mut w: ui.Scene<Msg>, mut sh: ui.Window,
     if !(kind is .Idle) && app.follow_chat(mut w) { w.invalidate() }
     if !(kind is .Idle) && app.follow_settings(mut w) { w.invalidate() }
     if kind is .Idle && (moved || tended.picture || app.panels.player.is_playing()) { kind = .Paint }
-    if sh.present(mut w, kind, true) == 0 { return .Idle }
+    let t1 = if record_timing { ui.WindowHost.now_ns() } else { 0u64 }
+    let gpu_us = sh.present(mut w, kind, true)
+    if gpu_us == 0 { return (.Idle, 0u64, 0u64, 0u64) }
+    let presented_ns = if record_timing { ui.WindowHost.now_ns() } else { 0u64 }
     if app.dev.enabled { app.dev.observe_frame(now_ns) }
-    kind
+    let cpu_ns = if record_timing && t1 > now_ns { t1 - now_ns } else { 0u64 }
+    (kind, cpu_ns, gpu_us, presented_ns)
 }
