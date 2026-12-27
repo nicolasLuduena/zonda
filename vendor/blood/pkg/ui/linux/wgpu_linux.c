@@ -2371,7 +2371,7 @@ static uint64_t ui_measure_fnv1a(const uint8_t *bytes, size_t len) {
 }
 
 #define MEASURE_WIDTH_CAP       1024u
-#define MEASURE_WIDTH_MAX_BYTES 96u
+#define MEASURE_WIDTH_MAX_BYTES 128u
 _Static_assert((MEASURE_WIDTH_CAP & (MEASURE_WIDTH_CAP - 1u)) == 0u, "MEASURE_WIDTH_CAP must be power of two");
 
 typedef struct {
@@ -2848,6 +2848,7 @@ static double ui_measure_segment_locked(
     bool force_dir, bool is_rtl, bool any_emoji
 ) {
     if (seg_len == 0u || !run_f) return 0.0;
+    uint32_t seg_end = seg_start + seg_len;
     hb_buffer_clear_contents(g_measure.buf);
     hb_buffer_add_utf8(g_measure.buf, (const char *)text, (int)total_len, seg_start, (int)seg_len);
     hb_buffer_guess_segment_properties(g_measure.buf);
@@ -2861,19 +2862,22 @@ static double ui_measure_segment_locked(
     for (unsigned int i = 0; i < count; i++) {
         uint32_t at = info[i].cluster, span = 0u;
         if (at >= from && at < to) continue;
-        const UiEmojiSeq *seq = any_emoji && ui_emoji_starts(text, total_len, at) ? ui_emoji_at(&g_measure.emoji, g_measure.ft, text, total_len, at, false, &span) : NULL;
+        const UiEmojiSeq *seq = any_emoji && ui_emoji_starts(text, seg_end, at) ? ui_emoji_at(&g_measure.emoji, g_measure.ft, text, seg_end, at, false, &span) : NULL;
         uint32_t lost = at;
         if (info[i].codepoint == 0u && !seq) {
             bool again = lost_in == at;
-            lost = ui_missing_at(run_f->ft, info, count, i, text, total_len, again ? resume : at);
+            lost = ui_missing_at(run_f->ft, info, count, i, text, seg_end, again ? resume : at);
             if (lost == UINT32_MAX && again) continue;
-            if (lost == UINT32_MAX) lost = at;
+            if (lost == UINT32_MAX) {
+                if (ui_bidi_is_format_neutral(ui_utf8_scalar_at(text, seg_end, at))) continue;
+                lost = at;
+            }
             lost_in = at;
-            if (lost != at && any_emoji) seq = ui_emoji_at(&g_measure.emoji, g_measure.ft, text, total_len, lost, false, &span);
+            if (lost != at && any_emoji) seq = ui_emoji_at(&g_measure.emoji, g_measure.ft, text, seg_end, lost, false, &span);
             resume = lost + (seq ? span : 1u);
         }
         if (info[i].codepoint == 0u && !seq) {
-            uint32_t cp = ui_utf8_scalar_at(text, total_len, lost);
+            uint32_t cp = ui_utf8_scalar_at(text, seg_end, lost);
             MeasureSizedFont *other = (run_f != f) ? f : (fb && fb->used ? fb : NULL);
             FT_UInt fg = other ? FT_Get_Char_Index(other->ft, cp) : 0u;
             if (fg == 0u && run_f != f && fb && fb->used && fb != run_f) {
@@ -2883,7 +2887,7 @@ static double ui_measure_segment_locked(
             if (fg == 0u && (cp >= 0x80u || ui_emoji_may_be(cp))) {
                 other = ui_measure_symbol_locked(cp, px_q4);
                 fg = other ? FT_Get_Char_Index(other->ft, cp) : 0u;
-                if (fg == 0u && ui_emoji_may_be(cp)) seq = ui_emoji_at(&g_measure.emoji, g_measure.ft, text, total_len, lost, true, &span);
+                if (fg == 0u && ui_emoji_may_be(cp)) seq = ui_emoji_at(&g_measure.emoji, g_measure.ft, text, seg_end, lost, true, &span);
                 if (seq) resume = lost + span;
             }
             if (fg != 0u && FT_Load_Glyph(other->ft, fg, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) == 0) {
@@ -2904,48 +2908,37 @@ static double ui_measure_segment_locked(
     return w_px;
 }
 
+typedef struct {
+    MeasureSizedFont *f;
+    MeasureSizedFont *fb;
+    uint32_t          px_q4;
+} MeasurePickCtx;
+
+static void *measure_pick_font_cb(void *ctx, uint32_t cp, uint32_t *out_from, FT_Face *out_ft) {
+    MeasurePickCtx *pc = (MeasurePickCtx *)ctx;
+    *out_from = 0u;
+    MeasureSizedFont *sf = ui_measure_pick_run_font_locked(pc->f, pc->fb, pc->px_q4, cp);
+    *out_ft = sf ? sf->ft : NULL;
+    return sf;
+}
+
 static double ui_measure_bidi_run_locked(
     MeasureSizedFont *f, MeasureSizedFont *fb, uint32_t px_q4,
     const uint8_t *text, uint32_t total_len, const UiBidiRun *r, bool any_emoji
 ) {
-    bool is_rtl = (r->level & 1u) != 0u;
-    uint32_t r_end = r->start + r->len;
-    struct { uint32_t start, len; MeasureSizedFont *font; } subs[32];
-    uint32_t nsub = 0u;
-    MeasureSizedFont *cur_f = NULL;
-    uint32_t seg_start = r->start;
-    uint32_t p = r->start;
-    while (p < r_end) {
-        uint32_t next_p = r_end;
-        uint32_t cp = ui_bidi_decode_utf8(text, r_end, p, &next_p);
-        uint8_t cls = ui_bidi_class(cp);
-        if (cls != UI_BIDI_WS && cls != UI_BIDI_NSM && cls != UI_BIDI_BN) {
-            MeasureSizedFont *cand_f = ui_measure_pick_run_font_locked(f, fb, px_q4, cp);
-            if (!cur_f) {
-                cur_f = cand_f;
-            } else if (cand_f != cur_f && FT_Get_Char_Index(cur_f->ft, cp) == 0u && nsub + 1u < 32u) {
-                subs[nsub].start = seg_start;
-                subs[nsub].len = p - seg_start;
-                subs[nsub].font = cur_f;
-                nsub++;
-                seg_start = p;
-                cur_f = cand_f;
-            }
-        }
-        p = next_p;
-    }
-    if (!cur_f) cur_f = f;
-    if (seg_start < r_end) {
-        subs[nsub].start = seg_start;
-        subs[nsub].len = r_end - seg_start;
-        subs[nsub].font = cur_f;
-        nsub++;
-    }
+    MeasurePickCtx pick_ctx = { .f = f, .fb = fb, .px_q4 = px_q4 };
+    UiBidiSubRun stack_subs[UI_BIDI_STACK_SUBRUNS];
+    UiBidiSubRun *subs = stack_subs;
+    uint32_t nsub = ui_bidi_split_subruns(
+        &g_measure.emoji, g_measure.ft, text, r, any_emoji, f, 0u,
+        measure_pick_font_cb, &pick_ctx, stack_subs, UI_BIDI_STACK_SUBRUNS, &subs
+    );
     double w_px = 0.0;
     for (uint32_t idx = 0u; idx < nsub; idx++) {
-        w_px += ui_measure_segment_locked(f, fb, subs[idx].font, px_q4, text, total_len,
-                                          subs[idx].start, subs[idx].len, true, is_rtl, any_emoji);
+        w_px += ui_measure_segment_locked(f, fb, (MeasureSizedFont *)subs[idx].font, px_q4, text, total_len,
+                                          subs[idx].start, subs[idx].len, true, subs[idx].is_rtl, any_emoji);
     }
+    if (subs != stack_subs) free(subs);
     return w_px;
 }
 

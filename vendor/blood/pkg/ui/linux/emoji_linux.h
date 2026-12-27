@@ -117,7 +117,9 @@ static inline uint32_t ui_missing_at(FT_Face own, const hb_glyph_info_t *info, u
     while (at < end && at > cluster && (s[at] & 0xC0u) == 0x80u) at++;
     while (at < end) {
         uint32_t cp = ui_utf8_scalar_at(s, len, at);
-        bool hidden = cp == 0x200Cu || cp == 0x200Du || (cp >= 0xFE00u && cp <= 0xFE0Fu) || (cp >= 0xE0000u && cp <= 0xE0FFFu);
+        bool hidden = cp == 0x200Bu || cp == 0x200Cu || cp == 0x200Du || cp == 0x200Eu || cp == 0x200Fu
+            || cp == 0x2060u || (cp >= 0x202Au && cp <= 0x202Eu) || (cp >= 0x2066u && cp <= 0x2069u)
+            || (cp >= 0xFE00u && cp <= 0xFE0Fu) || (cp >= 0xE0000u && cp <= 0xE0FFFu);
         if (!hidden && FT_Get_Char_Index(own, cp) == 0u) return at;
         do at++; while (at < end && (s[at] & 0xC0u) == 0x80u);
     }

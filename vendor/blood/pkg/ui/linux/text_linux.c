@@ -618,6 +618,7 @@ static void shape_segment(
     uint32_t *io_n, uint32_t *io_cap, float *io_w, bool *io_cut
 ) {
     if (seg_len == 0u || !run_f) return;
+    uint32_t seg_end = seg_start + seg_len;
     hb_buffer_clear_contents(t->buf);
     int hb_total = total_len > 0x7FFFFFFFu ? 0x7FFFFFFF : (int)total_len;
     int hb_seg = seg_len > 0x7FFFFFFFu ? 0x7FFFFFFF : (int)seg_len;
@@ -651,20 +652,23 @@ static void shape_segment(
             continue;
         }
         uint32_t span = 0;
-        const UiEmojiSeq *seq = any_emoji && ui_emoji_starts(s, total_len, at) ? ui_emoji_at(&t->emoji, t->ft, s, total_len, at, false, &span) : NULL;
+        const UiEmojiSeq *seq = any_emoji && ui_emoji_starts(s, seg_end, at) ? ui_emoji_at(&t->emoji, t->ft, s, seg_end, at, false, &span) : NULL;
         uint32_t lost = at;
         if (g.gid == 0 && !seq) {
             bool again = lost_in == at;
-            lost = ui_missing_at(run_f->ft, info, count, i, s, total_len, again ? resume : at);
+            lost = ui_missing_at(run_f->ft, info, count, i, s, seg_end, again ? resume : at);
             // The rest of an emoji that a letter is joined to.
             if (lost == UINT32_MAX && again) continue;
-            if (lost == UINT32_MAX) lost = at;
+            if (lost == UINT32_MAX) {
+                if (ui_bidi_is_format_neutral(ui_utf8_scalar_at(s, seg_end, at))) continue;
+                lost = at;
+            }
             lost_in = at;
-            if (lost != at && any_emoji) seq = ui_emoji_at(&t->emoji, t->ft, s, total_len, lost, false, &span);
+            if (lost != at && any_emoji) seq = ui_emoji_at(&t->emoji, t->ft, s, seg_end, lost, false, &span);
             resume = lost + (seq ? span : 1u);
         }
         if (g.gid == 0 && !seq) {
-            uint32_t cp = ui_utf8_scalar_at(s, total_len, lost);
+            uint32_t cp = ui_utf8_scalar_at(s, seg_end, lost);
             SizedFont *other = (run_f != f) ? f : fb;
             uint32_t whose = (run_f != f) ? FROM_OWN : FROM_FALLBACK;
             FT_UInt fg = other ? FT_Get_Char_Index(other->ft, cp) : 0u;
@@ -679,7 +683,7 @@ static void shape_segment(
                 whose = FROM_SYMBOLS + (uint32_t)face;
                 fg = other ? FT_Get_Char_Index(other->ft, cp) : 0u;
                 // No font has a letter for it.
-                if (!fg && ui_emoji_may_be(cp)) seq = ui_emoji_at(&t->emoji, t->ft, s, total_len, lost, true, &span);
+                if (!fg && ui_emoji_may_be(cp)) seq = ui_emoji_at(&t->emoji, t->ft, s, seg_end, lost, true, &span);
                 if (seq) resume = lost + span;
             }
             if (fg && FT_Load_Glyph(other->ft, fg, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) == 0) {
@@ -710,74 +714,67 @@ static void shape_segment(
     *io_cut = cut;
 }
 
-typedef struct { uint32_t start, len, from; SizedFont *font; } FontSubRun;
+typedef struct {
+    UiText    *t;
+    SizedFont *f;
+    SizedFont *fb;
+    uint32_t   px_q4;
+} TextPickCtx;
 
-// Splits a single directional run by shaping font when primary f lacks scripts inside it (for
-// example Hebrew + Arabic in one RTL run), emitting sub-runs in visual order.
+static void *text_pick_font_cb(void *ctx, uint32_t cp, uint32_t *out_from, FT_Face *out_ft) {
+    TextPickCtx *pc = (TextPickCtx *)ctx;
+    SizedFont *sf = pick_run_font(pc->t, pc->f, pc->fb, pc->px_q4, cp, out_from);
+    *out_ft = sf ? sf->ft : NULL;
+    return sf;
+}
+
+// Splits a single directional run by shaping font and isolates multi-scalar emoji sequences into
+// LTR sub-runs, emitting sub-runs in visual order.
 static void shape_bidi_run(
     UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, uint32_t total_len,
     const UiBidiRun *r, bool any_emoji,
     uint32_t *io_n, uint32_t *io_cap, float *io_w, bool *io_cut
 ) {
     bool is_rtl = (r->level & 1u) != 0u;
-    uint32_t px_q4 = f->key & 0xFFFFu;
-    uint32_t r_end = r->start + r->len;
-    FontSubRun subs[32];
-    uint32_t nsub = 0u;
-    SizedFont *cur_f = NULL;
-    uint32_t cur_from = FROM_OWN;
-    uint32_t seg_start = r->start;
-    uint32_t p = r->start;
-    while (p < r_end) {
-        uint32_t next_p = r_end;
-        uint32_t cp = ui_bidi_decode_utf8(s, r_end, p, &next_p);
-        uint8_t cls = ui_bidi_class(cp);
-        if (cls != UI_BIDI_WS && cls != UI_BIDI_NSM && cls != UI_BIDI_BN) {
-            uint32_t cand_from = FROM_OWN;
-            SizedFont *cand_f = pick_run_font(t, f, fb, px_q4, cp, &cand_from);
-            if (!cur_f) {
-                cur_f = cand_f;
-                cur_from = cand_from;
-            } else if (cand_f != cur_f && FT_Get_Char_Index(cur_f->ft, cp) == 0u && nsub + 1u < 32u) {
-                subs[nsub++] = (FontSubRun){ .start = seg_start, .len = p - seg_start, .from = cur_from, .font = cur_f };
-                seg_start = p;
-                cur_f = cand_f;
-                cur_from = cand_from;
-            }
-        }
-        p = next_p;
-    }
-    if (!cur_f) { cur_f = f; cur_from = FROM_OWN; }
-    if (seg_start < r_end) {
-        subs[nsub++] = (FontSubRun){ .start = seg_start, .len = r_end - seg_start, .from = cur_from, .font = cur_f };
-    }
+    TextPickCtx pick_ctx = { .t = t, .f = f, .fb = fb, .px_q4 = f->key & 0xFFFFu };
+    UiBidiSubRun stack_subs[UI_BIDI_STACK_SUBRUNS];
+    UiBidiSubRun *subs = stack_subs;
+    uint32_t nsub = ui_bidi_split_subruns(
+        &t->emoji, t->ft, s, r, any_emoji, f, FROM_OWN,
+        text_pick_font_cb, &pick_ctx, stack_subs, UI_BIDI_STACK_SUBRUNS, &subs
+    );
     if (is_rtl) {
         for (uint32_t idx = nsub; idx > 0u; ) {
             idx--;
-            shape_segment(t, f, fb, subs[idx].font, subs[idx].from, s, total_len,
-                          subs[idx].start, subs[idx].len, true, true, any_emoji,
+            shape_segment(t, f, fb, (SizedFont *)subs[idx].font, subs[idx].from, s, total_len,
+                          subs[idx].start, subs[idx].len, true, subs[idx].is_rtl, any_emoji,
                           io_n, io_cap, io_w, io_cut);
         }
     } else {
         for (uint32_t idx = 0u; idx < nsub; idx++) {
-            shape_segment(t, f, fb, subs[idx].font, subs[idx].from, s, total_len,
-                          subs[idx].start, subs[idx].len, true, false, any_emoji,
+            shape_segment(t, f, fb, (SizedFont *)subs[idx].font, subs[idx].from, s, total_len,
+                          subs[idx].start, subs[idx].len, true, subs[idx].is_rtl, any_emoji,
                           io_n, io_cap, io_w, io_cut);
         }
     }
+    if (subs != stack_subs) free(subs);
 }
 
 // Shapes 'len' bytes; a glyph 'f' lacks comes from the fallback or a symbol face, and an emoji from
 // the emoji font. Answers the glyph count and, through width_px, their whole advance, and returns the
 // glyphs in *out_glyphs. ui_text_measure (wgpu_linux.c) goes the same way.
-static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, uint32_t len, float *width_px, const Shaped **out_glyphs) {
+static uint32_t shape_with_base(
+    UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, uint32_t len,
+    bool force_base, bool forced_base_rtl, float *width_px, const Shaped **out_glyphs
+) {
     if (!s || len == 0u) {
         *width_px = 0.0f;
         *out_glyphs = t->shaped;
         return 0u;
     }
     uint32_t fb_key = fb ? fb->key : 0u;
-    bool cacheable = len <= SHAPE_CACHE_MAX_BYTES;
+    bool custom_base = force_base && forced_base_rtl != ui_bidi_para_base_rtl(s, len);
+    bool cacheable = !custom_base && len <= SHAPE_CACHE_MAX_BYTES;
     uint64_t key_hash = 0uLL;
     ShapeEntry *victim = NULL;
     if (cacheable) {
@@ -803,12 +800,12 @@ static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, 
     bool cut = false;
     uint32_t n = 0u, cap = t->shaped_cap;
     float w = 0.0f;
-    if (!ui_bidi_has_rtl(s, len)) {
+    if (!custom_base && !ui_bidi_has_rtl(s, len)) {
         shape_segment(t, f, fb, f, FROM_OWN, s, len, 0u, len, false, false, any_emoji, &n, &cap, &w, &cut);
     } else {
         UiBidiRun stack_runs[UI_BIDI_STACK_RUNS];
         UiBidiRun *runs = stack_runs;
-        uint32_t nruns = ui_bidi_visual_runs(s, len, stack_runs, UI_BIDI_STACK_RUNS, &runs);
+        uint32_t nruns = ui_bidi_visual_runs_with_base(s, len, force_base, forced_base_rtl, stack_runs, UI_BIDI_STACK_RUNS, &runs);
         for (uint32_t ri = 0u; ri < nruns; ri++) {
             shape_bidi_run(t, f, fb, s, len, &runs[ri], any_emoji, &n, &cap, &w, &cut);
         }
@@ -835,6 +832,10 @@ static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, 
     }
     *out_glyphs = t->shaped;
     return n;
+}
+
+static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, uint32_t len, float *width_px, const Shaped **out_glyphs) {
+    return shape_with_base(t, f, fb, s, len, false, false, width_px, out_glyphs);
 }
 
 typedef struct {
@@ -934,6 +935,8 @@ static void emit_line(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const ui
 }
 
 // A run taller than 2.2 lines: each paragraph wrapped greedily at its spaces.
+// Paragraphs with RTL break in logical order first and run UAX #9 L1/L2 per wrapped line
+// (preserving the paragraph base direction) so line 0 holds the first logical words.
 static void emit_wrapped(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const uint8_t *s, uint32_t len, const TextRun *tr) {
     float sc = t->scale;
     float box_x = tr->rect[0] * sc, box_w = tr->rect[2] * sc;
@@ -945,33 +948,103 @@ static void emit_wrapped(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const
     while (p0 <= len) {
         uint32_t p1 = p0;
         while (p1 < len && s[p1] != '\n') p1++;
-        float pw = 0.0f;
-        const Shaped *shaped = NULL;
-        uint32_t n = p1 > p0 ? shape(t, f, fb, s + p0, p1 - p0, &pw, &shaped) : 0u;
-        uint32_t start = 0;
-        do {
-            if (base + f->descent_px > bottom + 0.5f || lines >= MAX_LINES) return;
-            float w = 0.0f;
-            uint32_t i = start, brk = UINT32_MAX;
-            while (i < n) {
-                float a = shaped[i].adv;
-                bool space = s[p0 + shaped[i].cluster] == ' ';
-                if (w + a > box_w && i > start) {
-                    // HostText.wrap consumes the first space if none in this run fit.
-                    if (space && brk != i - 1u) brk = i;
+        uint32_t plen = p1 - p0;
+        if (plen > 0u && ui_bidi_has_rtl(s + p0, plen)) {
+            const uint8_t *para = s + p0;
+            bool para_rtl = ui_bidi_para_base_rtl(para, plen);
+            uint32_t lstart = 0u;
+            while (lstart < plen) {
+                if (base + f->descent_px > bottom + 0.5f || lines >= MAX_LINES) return;
+                float rem_w = 0.0f;
+                const Shaped *rem_g = NULL;
+                uint32_t rem_n = shape_with_base(t, f, fb, para + lstart, plen - lstart, true, para_rtl, &rem_w, &rem_g);
+                if (rem_w <= box_w) {
+                    emit_range(t, em, f, fb, rem_g, 0u, rem_n, box_x, base);
+                    lines++;
+                    base += pitch;
                     break;
                 }
-                if (space) brk = i;
-                w += a;
-                i++;
+                uint32_t fit = lstart;
+                uint32_t scan = lstart;
+                uint32_t first_word_end = plen;
+                while (scan < plen) {
+                    uint32_t w_end = scan;
+                    while (w_end < plen && para[w_end] != ' ') w_end++;
+                    if (first_word_end == plen && w_end > lstart) first_word_end = w_end;
+                    if (w_end > lstart) {
+                        float cand_w = 0.0f;
+                        const Shaped *cand_g = NULL;
+                        (void)shape_with_base(t, f, fb, para + lstart, w_end - lstart, true, para_rtl, &cand_w, &cand_g);
+                        if (cand_w <= box_w) {
+                            fit = w_end;
+                        } else {
+                            break;
+                        }
+                    }
+                    if (w_end >= plen) break;
+                    scan = w_end + 1u;
+                }
+                uint32_t lend = fit;
+                uint32_t next = fit;
+                if (fit > lstart) {
+                    if (fit < plen && para[fit] == ' ') next = fit + 1u;
+                } else {
+                    // Single word wider than box_w: take the longest scalar prefix that fits (at least 1 scalar).
+                    uint32_t limit = first_word_end > lstart ? first_word_end : plen;
+                    uint32_t p = lstart;
+                    uint32_t best = lstart;
+                    while (p < limit) {
+                        uint32_t np = limit;
+                        (void)ui_bidi_decode_utf8(para, limit, p, &np);
+                        if (np <= p) np = p + 1u;
+                        float cw = 0.0f;
+                        const Shaped *cg = NULL;
+                        (void)shape_with_base(t, f, fb, para + lstart, np - lstart, true, para_rtl, &cw, &cg);
+                        if (cw > box_w && best > lstart) break;
+                        best = np;
+                        p = np;
+                        if (cw > box_w) break;
+                    }
+                    lend = best > lstart ? best : (lstart + 1u);
+                    next = (lend < plen && para[lend] == ' ') ? (lend + 1u) : lend;
+                }
+                float lw = 0.0f;
+                const Shaped *lg = NULL;
+                uint32_t ln = shape_with_base(t, f, fb, para + lstart, lend - lstart, true, para_rtl, &lw, &lg);
+                emit_range(t, em, f, fb, lg, 0u, ln, box_x, base);
+                lines++;
+                base += pitch;
+                lstart = next;
             }
-            uint32_t end = i, next = i;
-            if (i < n && brk != UINT32_MAX && brk > start) { end = brk; next = brk + 1; }
-            emit_range(t, em, f, fb, shaped, start, end, box_x, base);
-            lines++;
-            base += pitch;
-            start = next;
-        } while (start < n);
+        } else {
+            float pw = 0.0f;
+            const Shaped *shaped = NULL;
+            uint32_t n = plen > 0u ? shape(t, f, fb, s + p0, plen, &pw, &shaped) : 0u;
+            uint32_t start = 0;
+            do {
+                if (base + f->descent_px > bottom + 0.5f || lines >= MAX_LINES) return;
+                float w = 0.0f;
+                uint32_t i = start, brk = UINT32_MAX;
+                while (i < n) {
+                    float a = shaped[i].adv;
+                    bool space = s[p0 + shaped[i].cluster] == ' ';
+                    if (w + a > box_w && i > start) {
+                        // HostText.wrap consumes the first space if none in this run fit.
+                        if (space && brk != i - 1u) brk = i;
+                        break;
+                    }
+                    if (space) brk = i;
+                    w += a;
+                    i++;
+                }
+                uint32_t end = i, next = i;
+                if (i < n && brk != UINT32_MAX && brk > start) { end = brk; next = brk + 1; }
+                emit_range(t, em, f, fb, shaped, start, end, box_x, base);
+                lines++;
+                base += pitch;
+                start = next;
+            } while (start < n);
+        }
         if (p1 >= len) break;
         p0 = p1 + 1;
     }

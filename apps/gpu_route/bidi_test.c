@@ -1,6 +1,7 @@
 // Right-to-left and mixed-direction text in the Linux window host, checked in the rendered pixels
 // and against ui_text_measure: run by host_tests.blood.
 #include "ui_linux.h"
+#include "../ui_bidi.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -178,6 +179,135 @@ static void check_arabic_and_digits(Win w, float pt) {
           "مرحبا 123: digits not LTR on left (diff_123=%g, diff_321=%g)", diff_123, diff_321);
 }
 
+static void check_rtl_multi_scalar_emoji(Win w, float pt) {
+    // Multi-scalar emojis inside RTL runs must not duplicate glyphs or inflate width.
+    const char *emojis[] = { "👍🏽", "👨‍👩‍👧‍👦", "🏳️‍🌈", "👩‍❤️‍💋‍👨" };
+    for (size_t i = 0; i < sizeof(emojis) / sizeof(emojis[0]); i++) {
+        char buf[128];
+        snprintf(buf, sizeof(buf), "שלום %s עולם", emojis[i]);
+        float w_full = wide(w, buf, pt);
+        float w_parts = wide(w, "שלום ", pt) + wide(w, emojis[i], pt) + wide(w, " עולם", pt);
+        CHECK(fabsf(w_full - w_parts) < 2.5f,
+              "RTL multi-scalar emoji '%s': width %g != parts %g", emojis[i], w_full, w_parts);
+        check_measured_matches_drawn(w, buf, pt);
+    }
+}
+
+static void check_rtl_neutral_mirroring_and_subrun_boundary(Win w, float pt) {
+    // RLM + ')' must shape RTL and mirror ')' to '('.
+    draw_into(w, "\xE2\x80\x8F)", pt, px);
+    draw_into(w, "(", pt, px_ref);
+    int paren_span = (int)ceilf(wide(w, "(", pt)) + 2;
+    double diff_open = best_strip_diff(px, (int)X, px_ref, (int)X, paren_span, w);
+    draw_into(w, ")", pt, px_ref);
+    double diff_close = best_strip_diff(px, (int)X, px_ref, (int)X, paren_span, w);
+    CHECK(diff_open < 2.0 && diff_open < diff_close * 0.35,
+          "RLM+')' not mirrored to '(' (diff_open=%g, diff_close=%g)", diff_open, diff_close);
+
+    // Cross-sub-run missing glyph (U+E000) between Hebrew and Arabic must not bleed into Arabic.
+    const char *pua = "שלום\xEE\x80\x80مرحبا";
+    float w_pua = wide(w, pua, pt);
+    float w_parts = wide(w, "שלום", pt) + wide(w, "\xEE\x80\x80", pt) + wide(w, "مرحبا", pt);
+    CHECK(fabsf(w_pua - w_parts) < 3.0f,
+          "PUA boundary bleed: width %g != parts %g", w_pua, w_parts);
+
+    // U+08E4..=U+08FF (Arabic Extended-A combining marks) must classify as NSM, not AL, and not trigger RTL.
+    CHECK(ui_bidi_class(0x08E3u) == UI_BIDI_NSM, "U+08E3 should be NSM");
+    CHECK(ui_bidi_class(0x08E4u) == UI_BIDI_NSM, "U+08E4 should be NSM");
+    CHECK(ui_bidi_class(0x08FFu) == UI_BIDI_NSM, "U+08FF should be NSM");
+    const char *ext_a = "hi \xE0\xA3\xA4 123";
+    CHECK(!ui_bidi_has_rtl((const uint8_t *)ext_a, (uint32_t)strlen(ext_a)),
+          "U+08E4 should not trigger ui_bidi_has_rtl on LTR text");
+    float w_ext = wide(w, ext_a, pt);
+    CHECK(w_ext > wide(w, "hi", pt), "U+08E4 line width %g too small", w_ext);
+
+    // >32 script switches inside one RTL run must not truncate or crash.
+    char many[512];
+    many[0] = '\0';
+    for (int i = 0; i < 18; i++) strcat(many, "אب");
+    float w_many = wide(w, many, pt);
+    CHECK(w_many > 18.0f * pt * 0.5f, "36 script switches width %g too small", w_many);
+}
+
+static void check_wrapped_rtl_line_order(float pt) {
+    // Wrapped RTL paragraph must keep line 0 = first logical word ("שלום"), line 1 = "עולם", line 2 = "בדיקה".
+    const uint32_t WW = 160u, WH = 140u;
+    UiGpu *g = ui_gpu_create(NULL, WW, WH, 1.0f);
+    if (!g) { fprintf(stderr, "no GPU for wrapped test\n"); exit(2); }
+    static const char sans[] = "apps/kit/fonts/InstrumentSans-Regular.ttf";
+    if (!ui_gpu_register_face(g, 16, (const uint8_t *)sans, sizeof(sans) - 1, 0)) {
+        fprintf(stderr, "no window font\n");
+        exit(2);
+    }
+    uint8_t *wrapped = calloc((size_t)WW * WH * 4, 1);
+    uint8_t *ref_buf = calloc((size_t)WW * WH * 4, 1);
+    const char *para = "שלום עולם בדיקה";
+    float w0 = ui_text_measure(ui_gpu_text(g), 1.0f, (const uint8_t *)"שלום", strlen("שלום"), pt, 16, NULL, 0);
+    float w1 = ui_text_measure(ui_gpu_text(g), 1.0f, (const uint8_t *)"בדיקה", strlen("בדיקה"), pt, 16, NULL, 0);
+    float box_w = fmaxf(w0, w1) + 12.0f;
+
+    float bg = 0.01f;
+    QuadInst q = { .rect = { 0, 0, (float)WW, (float)WH }, .fill = { (_Float16)bg, (_Float16)bg, (_Float16)bg, 1 } };
+    TextRun tr = {
+        .rect = { 10.0f, 8.0f, box_w, 110.0f },
+        .byte_len = (uint32_t)strlen(para),
+        .size_milli = (uint16_t)(pt * 16),
+        .face = 16,
+        .align = UI_RUN_ON_DARK,
+    };
+    memset(tr.rgba, 235, 3);
+    tr.rgba[3] = 255;
+    for (int i = 0; i < 2; i++) {
+        ui_gpu_render(g, &q, 1, &tr, 1, (const uint8_t *)para, strlen(para), NULL, 0, NULL, 0, NULL, 0, 0);
+    }
+    (void)ui_gpu_read_pixels(g, wrapped, (uint64_t)WW * WH * 4);
+
+    // Render single-word reference "שלום" and "בדיקה" in the same wrapped box (lands on line 0).
+    const char *first_w = "שלום";
+    TextRun tr_ref = tr;
+    tr_ref.byte_len = (uint32_t)strlen(first_w);
+    for (int i = 0; i < 2; i++) {
+        ui_gpu_render(g, &q, 1, &tr_ref, 1, (const uint8_t *)first_w, strlen(first_w), NULL, 0, NULL, 0, NULL, 0, 0);
+    }
+    (void)ui_gpu_read_pixels(g, ref_buf, (uint64_t)WW * WH * 4);
+
+    double diff_first = 0.0;
+    long n_first = 0;
+    for (uint32_t y = 8; y < 34; y++) {
+        for (uint32_t x = 8; x < (uint32_t)ceilf(10.0f + box_w); x++) {
+            const uint8_t *a = wrapped + (y * WW + x) * 4;
+            const uint8_t *b = ref_buf + (y * WW + x) * 4;
+            diff_first += abs(a[0] - b[0]) + abs(a[1] - b[1]) + abs(a[2] - b[2]);
+            n_first += 3;
+        }
+    }
+    diff_first /= (double)n_first;
+
+    const char *last_w = "בדיקה";
+    tr_ref.byte_len = (uint32_t)strlen(last_w);
+    for (int i = 0; i < 2; i++) {
+        ui_gpu_render(g, &q, 1, &tr_ref, 1, (const uint8_t *)last_w, strlen(last_w), NULL, 0, NULL, 0, NULL, 0, 0);
+    }
+    (void)ui_gpu_read_pixels(g, ref_buf, (uint64_t)WW * WH * 4);
+    double diff_last = 0.0;
+    long n_last = 0;
+    for (uint32_t y = 8; y < 34; y++) {
+        for (uint32_t x = 8; x < (uint32_t)ceilf(10.0f + box_w); x++) {
+            const uint8_t *a = wrapped + (y * WW + x) * 4;
+            const uint8_t *b = ref_buf + (y * WW + x) * 4;
+            diff_last += abs(a[0] - b[0]) + abs(a[1] - b[1]) + abs(a[2] - b[2]);
+            n_last += 3;
+        }
+    }
+    diff_last /= (double)n_last;
+
+    CHECK(diff_first < 1.5 && diff_first < diff_last * 0.25,
+          "wrapped RTL line 0 should be 'שלום', not 'בדיקה' (diff_first=%g, diff_last=%g)", diff_first, diff_last);
+    free(wrapped);
+    free(ref_buf);
+    ui_gpu_destroy(g);
+}
+
 int main(void) {
     Win w = open_win();
     float pt = 18.0f;
@@ -186,6 +316,9 @@ int main(void) {
     check_mixed_ltr_rtl(w, pt);
     check_rtl_digits_and_latin(w, pt);
     check_arabic_and_digits(w, pt);
+    check_rtl_multi_scalar_emoji(w, pt);
+    check_rtl_neutral_mirroring_and_subrun_boundary(w, pt);
     ui_gpu_destroy(w.g);
+    check_wrapped_rtl_line_order(pt);
     return failed != 0;
 }

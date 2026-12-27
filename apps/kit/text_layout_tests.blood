@@ -212,3 +212,66 @@ test "wrapped right-to-left lines inherit paragraph direction and exclude hangin
     // Row 1 starts at byte 9 ("עולם") with base_rtl=true.
     assert l.selected_rects(1u64, 9u64, 17u64) == [(0.0, 28.0)]
 }
+
+test "zero-width clusters keep zero advance while contextual RTL shortening repairs monotonically" {
+    // RLM (U+200F) and ZWSP (U+200B) form standalone clusters inside an RTL word and must keep 0.0 advance
+    // instead of stealing width from the preceding letter.
+    for zw in ["\u{200F}", "\u{200B}"] {
+        let s = "א${zw}ב"
+        let widths = GlyphWidths.new()
+        let l = lay_out_text(s, 500.0, widths) { part =>
+            let total: f32 = 0.0
+            let p: u64 = 0u64
+            while p < part.len() {
+                let ch = std.text.decode_char(part, p)
+                if ch.c != 0x200Fu32 && ch.c != 0x200Cu32 && ch.c != 0x200Bu32 { total += 10.0 }
+                p += ch.len
+            }
+            total
+        }
+        assert l.row_width(0u64) == 20.0
+        // א (bytes 0..2) occupies [10, 20]; zero-width mark (bytes 2..5) occupies [10, 10]; ב (bytes 5..7) occupies [0, 10].
+        assert l.caret(TextPos { at: 0u64 }) == (20.0, 0u64)
+        assert l.caret(TextPos { at: 2u64 }) == (10.0, 0u64)
+        assert l.caret(TextPos { at: 5u64 }) == (10.0, 0u64)
+        assert l.caret(TextPos { at: 7u64 }) == (0.0, 0u64)
+    }
+    // Standalone ZWNJ (U+200C) at the start of an RTL run also keeps 0.0 advance.
+    let zwnj_l = lay_out_text("\u{200C}אב", 500.0, GlyphWidths.new()) { part =>
+        let total: f32 = 0.0
+        let p: u64 = 0u64
+        while p < part.len() {
+            let ch = std.text.decode_char(part, p)
+            if ch.c != 0x200Cu32 { total += 10.0 }
+            p += ch.len
+        }
+        total
+    }
+    assert zwnj_l.row_width(0u64) == 20.0
+    assert zwnj_l.caret(TextPos { at: 0u64 }) == (20.0, 0u64)
+    assert zwnj_l.caret(TextPos { at: 3u64 }) == (20.0, 0u64)
+    assert zwnj_l.caret(TextPos { at: 5u64 }) == (10.0, 0u64)
+    assert zwnj_l.caret(TextPos { at: 7u64 }) == (0.0, 0u64)
+
+    // Genuine Arabic contextual shortening: measure("مرحب") = 26 > measure("مرحبا") = 24 must still repair monotonically.
+    let arb = "مرحبا"
+    let widths = GlyphWidths.new()
+    let l = lay_out_text(arb, 500.0, widths) { part =>
+        match part {
+            "م" => 6.0
+            "مر" => 11.0
+            "مرح" => 17.0
+            "مرحب" => 26.0
+            "مرحبا" => 24.0
+            _ => 5.0
+        }
+    }
+    assert l.row_width(0u64) == 24.0
+    let prev = l.caret(TextPos { at: 0u64 }).0
+    for byte in [2u64, 4u64, 6u64, 8u64, 10u64] {
+        let cur = l.caret(TextPos { at: byte }).0
+        assert cur < prev
+        prev = cur
+    }
+    assert std.f32.abs(prev) < 0.01
+}

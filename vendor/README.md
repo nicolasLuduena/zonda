@@ -27,12 +27,14 @@ hit-testing, double-click word selection, and disjoint selection highlights. The
 control that Tab or a screen reader went to (`tabbed`, `tabbed_press`) before a shortcut of the window with `View.key` gets
 it, as Space is for playing. Upstream asks the shortcuts first, and a view can't know what has the focus.
 The test is in `apps/zonda_ui/panels/player/panel_tests.blood`.
-Right-to-left and mixed-direction text on Linux: `pkg/ui/linux/bidi_linux.h` (new) splits runs that
-contain RTL or Arabic-number scalars with UAX #9 (mirroring `pkg/ui/tokens/bidi.blood`) and shapes
-each visual run with its own direction and a font covering its script in `text_linux.c` and
-`ui_text_measure` in `wgpu_linux.c`. `pkg/ui/field/offsets.blood` keeps interior Arabic prefix stops
-strictly monotonic when contextual joining makes a longer prefix narrower than a shorter one. Pure
-LTR/ASCII runs exit on an 8-byte scan. The test is `apps/gpu_route/bidi_test.c`.
+Right-to-left and mixed-direction text on Linux and Windows: `pkg/ui/ui_bidi.h` (new, portable UAX #9
+mirroring `pkg/ui/tokens/bidi.blood`) and `pkg/ui/linux/bidi_linux.h` (new, Linux font-switch and
+multi-scalar emoji LTR sub-run helper) split runs containing RTL or Arabic-number scalars and shape
+each visual run with its own direction (and script-covering font on Linux) in `linux/text_linux.c`,
+`ui_text_measure` in `linux/wgpu_linux.c`, and DirectWrite `win/text_win.c` (with logical-order line
+breaking before L1/L2 in `emit_wrapped`). `pkg/ui/field/offsets.blood` repairs negative Arabic
+contextual overshoots while preserving zero-width clusters. Pure LTR/ASCII runs exit on an 8-byte scan.
+The test is `apps/gpu_route/bidi_test.c`.
 Emojis: `pkg/ui/linux/emoji_linux.h` (new) finds them in a text and gets their pictures from the system's
 colour font. `text_linux.c` draws them, `ui_text_measure` in `wgpu_linux.c` measures them the same way, and
 `glyph_fs` in `shaders.wgsl.inc` colours them. Upstream has none on Linux: its only other font is DejaVu Sans

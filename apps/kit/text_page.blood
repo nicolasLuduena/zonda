@@ -73,6 +73,9 @@ struct PlacedText {
     line_h: f32
     /// Where it starts in the page's text, if it is part of it.
     at: Option<u64> = .None
+    /// When `styled.text` is a truncated `"${full[..keep_len]}…"` while `page.text` holds `full`,
+    /// stores `(keep_len, full.len())` so hits and highlights map cleanly in both LTR and RTL.
+    cut_prefix: Option<(u64, u64)> = .None
 }
 
 fn PlacedText.height(p: PlacedText) -> f32 { p.layout.row_count().to_f32() * p.line_h }
@@ -160,10 +163,20 @@ pub fn TextPage.paint_selection<Msg>(p: TextPage, mut v: ui.View<Msg>, part: Tex
 pub fn TextPage.paint_line<Msg>(p: TextPage, mut v: ui.View<Msg>, n: u64, part: TextSpan, x: f32, y: f32, t: Theme) {
     let one = p.texts[n]
     let .Some(at) = one.at else { return }
-    if part.to < at || part.from > at + one.styled.text.len() { return }
-    let (lo, hi) = (if part.from > at { part.from - at } else { 0u64 }, part.to - at)
+    let full_len = match one.cut_prefix { .Some((_, fl)) => fl, .None => one.styled.text.len() }
+    if part.to < at || part.from > at + full_len { return }
+    let (lo, hi) = (if part.from > at { part.from - at } else { 0u64 }, std.num.min(part.to - at, full_len))
+    let (vis_lo, vis_hi) = match one.cut_prefix {
+        .Some((keep_len, _)) => {
+            let shown_len = one.styled.text.len()
+            if hi <= keep_len { (lo, hi) }
+            else if lo >= keep_len { (keep_len, shown_len) }
+            else { (lo, shown_len) }
+        }
+        .None => (lo, hi)
+    }
     for row in 0u64..one.layout.row_count() {
-        for (left, wide) in one.layout.selected_rects(row, lo, hi) {
+        for (left, wide) in one.layout.selected_rects(row, vis_lo, vis_hi) {
             // Spaces that hang over the end of a line aren't shown.
             let w = std.num.min<f32>(wide, one.width - left)
             if w > 0.0 {
@@ -234,7 +247,19 @@ priv fn StyledText.is_inside_chip(s: StyledText, at: u64) -> bool {
 
 /// A part of one line that has one look.
 @derive(Copy)
-priv struct Piece { x: f32, w: f32, from: u64, to: u64, kind: InlineKind, is_start: bool, is_end: bool, is_rtl: bool = false }
+priv struct Piece {
+    x: f32
+    w: f32
+    from: u64
+    to: u64
+    kind: InlineKind
+    run_idx: u64 = 0u64
+    is_start: bool
+    is_end: bool
+    pad_left: bool = false
+    pad_right: bool = false
+    is_rtl: bool = false
+}
 
 /// The parts of line `row`, in visual left-to-right order, without the spaces that hang over its end.
 priv fn PlacedText.pieces(p: PlacedText, row: u64) -> Vec<Piece> {
@@ -257,16 +282,22 @@ priv fn PlacedText.pieces(p: PlacedText, row: u64) -> Vec<Piece> {
             if r_from >= r_to { continue }
             let segs: Vec<Piece> = []
             let start: u64 = 0u64
-            for run in p.styled.runs {
+            for ri in 0u64..p.styled.runs.len() {
+                let run = p.styled.runs[ri]
                 let lo = std.num.max(start, r_from)
                 let hi = std.num.min(run.end, r_to)
                 if lo < hi {
                     let d0 = p.layout.x_delta(vrun.first, lo)
                     let d1 = p.layout.x_delta(vrun.first, hi)
                     let x = if vrun.is_rtl() { vrun.x + vrun.w - d1 } else { vrun.x + d0 }
+                    let is_s = lo == start
+                    let is_e = hi == run.end
                     segs.push(Piece {
-                        x, w: d1 - d0, from: lo, to: hi, kind: run.kind,
-                        is_start: lo == start, is_end: hi == run.end, is_rtl: vrun.is_rtl()
+                        x, w: d1 - d0, from: lo, to: hi, kind: run.kind, run_idx: ri,
+                        is_start: is_s, is_end: is_e,
+                        pad_left: run.kind == .Code && is_s,
+                        pad_right: run.kind == .Code && is_e,
+                        is_rtl: vrun.is_rtl()
                     })
                 }
                 start = run.end
@@ -279,16 +310,57 @@ priv fn PlacedText.pieces(p: PlacedText, row: u64) -> Vec<Piece> {
                 for seg in segs { out.push(seg) }
             }
         }
+        // For mixed-direction inline code chips split across visual runs, move CHIP_PAD onto the
+        // outer visual left/right edges of each contiguous chip span so padding never lands between pieces.
+        let i: u64 = 0u64
+        while i < out.len() {
+            if out[i].kind != .Code { i += 1u64; continue }
+            let run_id = out[i].run_idx
+            let j = i + 1u64
+            while j < out.len() && out[j].kind == .Code && out[j].run_idx == run_id { j += 1u64 }
+            if j - i > 1u64 {
+                let has_start = false
+                let has_end = false
+                for k in i..j {
+                    if out[k].is_start { has_start = true }
+                    if out[k].is_end { has_end = true }
+                }
+                let cursor = out[i].x
+                for k in i..j {
+                    let pc = out[k]
+                    let nat = pc.w - (if pc.is_start { CHIP_PAD } else { 0.0 }) - (if pc.is_end { CHIP_PAD } else { 0.0 })
+                    let pl = k == i && has_start
+                    let pr = k + 1u64 == j && has_end
+                    let nw = std.num.max<f32>(nat, 0.0) + (if pl { CHIP_PAD } else { 0.0 }) + (if pr { CHIP_PAD } else { 0.0 })
+                    out[k] = Piece { x: cursor, w: nw, pad_left: pl, pad_right: pr, ..pc }
+                    cursor += nw
+                }
+            } else {
+                let pc = out[i]
+                let pl = if pc.is_rtl { pc.is_end } else { pc.is_start }
+                let pr = if pc.is_rtl { pc.is_start } else { pc.is_end }
+                out[i] = Piece { pad_left: pl, pad_right: pr, ..pc }
+            }
+            i = j
+        }
         return out
     }
     let start: u64 = 0u64
-    for run in p.styled.runs {
+    for ri in 0u64..p.styled.runs.len() {
+        let run = p.styled.runs[ri]
         let lo = std.num.max(start, from)
         let hi = std.num.min(run.end, to)
         if lo < hi {
             let x = p.layout.x_in(row, lo)
             let w = if hi == to { p.layout.row_width(row) - x } else { p.layout.x_in(row, hi) - x }
-            out.push(Piece { x, w, from: lo, to: hi, kind: run.kind, is_start: lo == start, is_end: hi == run.end })
+            let is_s = lo == start
+            let is_e = hi == run.end
+            out.push(Piece {
+                x, w, from: lo, to: hi, kind: run.kind, run_idx: ri,
+                is_start: is_s, is_end: is_e,
+                pad_left: run.kind == .Code && is_s,
+                pad_right: run.kind == .Code && is_e,
+            })
         }
         start = run.end
         if start >= to { break }
@@ -353,15 +425,28 @@ priv fn paint_looks<Msg>(mut v: ui.View<Msg>, p: PlacedText, boxes: bool, t: The
     for row in 0u64..p.layout.row_count() {
         let y = p.y + row.to_f32() * p.line_h
         let baseline = y + p.line_h / 2.0 + SANS_BASELINE * p.styled.pt
-        for piece in p.pieces(row) {
-            if (piece.kind == .Code) != boxes { continue }
+        let pieces = p.pieces(row)
+        let i: u64 = 0u64
+        while i < pieces.len() {
+            let piece = pieces[i]
+            if (piece.kind == .Code) != boxes { i += 1u64; continue }
+            let box_x = piece.x
+            let box_right = piece.x + piece.w
+            if piece.kind == .Code {
+                // Merge adjacent visual pieces of the same mixed-direction code run into one pill.
+                while i + 1u64 < pieces.len() && pieces[i + 1u64].kind == .Code && pieces[i + 1u64].run_idx == piece.run_idx {
+                    i += 1u64
+                    box_right = std.num.max<f32>(box_right, pieces[i].x + pieces[i].w)
+                }
+            }
             let (top, h, fill, radius): (f32, f32, ui.Color, f32) = match piece.kind {
                 .Code => (y + 0.5, p.line_h - 1.0, t.bg_surface_raised, RADIUS_SMALL)
                 .Link => (std.f32.round(baseline + 1.5), 1.0, t.border_strong, 0.0)
                 .Del => (std.f32.round(baseline - STRIKE_RISE * p.styled.pt), 1.0, t.text_muted, 0.0)
-                .Plain | .Strong | .Em => continue
+                .Plain | .Strong | .Em => { i += 1u64; continue }
             }
-            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(p.x + piece.x, top, piece.w, h), fill, radius })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(p.x + box_x, top, box_right - box_x, h), fill, radius })
+            i += 1u64
         }
     }
 }
@@ -379,18 +464,19 @@ priv fn draw_line<Msg>(mut v: ui.View<Msg>, p: PlacedText, n: u64, row: u64, x: 
         let piece = pieces[i]
         let font = p.styled.font(piece.kind)
         let (ink, lead, drop): (ui.Color, f32, f32) = match piece.kind {
-            .Code => (t.text_primary, if (if piece.is_rtl { piece.is_end } else { piece.is_start }) { CHIP_PAD } else { 0.0 }, SANS_BASELINE * p.styled.pt - MONO_BASELINE * font.size_pt)
+            .Code => (t.text_primary, if piece.pad_left { CHIP_PAD } else { 0.0 }, SANS_BASELINE * p.styled.pt - MONO_BASELINE * font.size_pt)
             .Link => (t.accent, 0.0, 0.0)
             .Del => (t.text_muted, 0.0, 0.0)
             .Plain | .Strong | .Em => (p.styled.color, 0.0, 0.0)
         }
         let left = p.x + piece.x + lead
         if left > at + 0.001 { v.spacer("gap-$n-$i", .Fixed { pt: left - at }, .Fill) }
-        let tail = if piece.kind == .Code && (if piece.is_rtl { piece.is_start } else { piece.is_end }) { CHIP_PAD } else { 0.0 }
+        let tail = if piece.pad_right { CHIP_PAD } else { 0.0 }
         let w = piece.w - lead - tail + (if i + 1u64 == pieces.len() { std.num.clamp<f32>(p.width - piece.x - piece.w, 0.0, LINE_SLACK) } else { 0.0 })
         // The line is centred in its box, so twice the drop above it moves it down by one.
         let st = v.style(ui.Style { font, color: .Some(ink), pad: ui.Insets { top: 2.0 * std.num.max<f32>(drop, 0.0), ..ui.Insets.all(0.0) } })
-        v.text_box("text-$n-$i", "${p.styled.text[piece.from..piece.to]}", .Fixed { pt: w }, .Fill, st)
+        let drawn = bidi_draw_text("${p.styled.text[piece.from..piece.to]}", piece.is_rtl)
+        v.text_box("text-$n-$i", drawn, .Fixed { pt: w }, .Fill, st)
         at = std.num.max<f32>(left, at) + w
     }
     at
