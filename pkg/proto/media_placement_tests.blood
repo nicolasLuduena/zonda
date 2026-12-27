@@ -1,0 +1,192 @@
+namespace zonda.proto
+
+priv const SEC: i64 = zonda.time.TICKS_PER_SECOND
+
+priv fn test_media(id: str, kind: zonda.doc.MediaKind, width: u32, height: u32) -> zonda.doc.SmartMedia {
+    zonda.doc.SmartMedia {
+        id: id.clone(),
+        kind,
+        storage: .CopiedAsset,
+        asset_path: "assets/${id}.png",
+        sha256: std.text.repeat("a", 64),
+        size_bytes: 128u64,
+        width,
+        height,
+    }
+}
+
+priv fn test_clip(id: str, media_id: str, start_sec: i64, dur_sec: i64, rate: zonda.time.Rational) -> zonda.doc.Clip {
+    zonda.doc.Clip {
+        id: id.clone(),
+        name: id.clone(),
+        media_id: media_id.clone(),
+        timeline_in: zonda.time.Ticks.new(start_sec * SEC),
+        duration: zonda.time.Ticks.new(dur_sec * SEC),
+        source_in: zonda.time.ZERO,
+        playback_rate: rate,
+        opacity: 1.0f32,
+        transform: zonda.doc.Transform2D.identity(),
+    }
+}
+
+priv fn test_audio_clip(id: str, media_id: str, start_ticks: i64, dur_sec: i64, source_ticks: i64, rate: zonda.time.Rational) -> zonda.doc.AudioClip {
+    zonda.doc.AudioClip {
+        id: id.clone(),
+        name: id.clone(),
+        media_id: media_id.clone(),
+        timeline_in: zonda.time.Ticks.new(start_ticks),
+        duration: zonda.time.Ticks.new(dur_sec * SEC),
+        source_in: zonda.time.Ticks.new(source_ticks),
+        playback_rate: rate,
+        gain: 1.0f32,
+    }
+}
+
+test "free_doc_id allocates base or next free numeric suffix" {
+    let taken: Set<str> = Set.new()
+    assert free_doc_id("clip-a", taken) == "clip-a"
+    let _ = taken.insert("clip-a")
+    assert free_doc_id("clip-a", taken) == "clip-a-2"
+    let _ = taken.insert("clip-a-2")
+    let _ = taken.insert("clip-a-3")
+    assert free_doc_id("clip-a", taken) == "clip-a-4"
+}
+
+test "seat_of fits videos to canvas and caps images at 1.0 scale" {
+    let small_img = test_media("img-small", .Image, 200u32, 100u32)
+    let small_t = seat_of(small_img, 1000u32, 800u32, .None)
+    assert small_t.x == 500.0f32 && small_t.y == 400.0f32 && small_t.scale_x == 1.0f32 && small_t.scale_y == 1.0f32
+
+    let big_img = test_media("img-big", .Image, 2000u32, 1000u32)
+    let big_t = seat_of(big_img, 1000u32, 800u32, .Some((120.0f32, 240.0f32)))
+    assert big_t.x == 120.0f32 && big_t.y == 240.0f32 && big_t.scale_x == 0.5f32 && big_t.scale_y == 0.5f32
+
+    let small_vid = test_media("vid-small", .Video, 500u32, 400u32)
+    let vid_t = seat_of(small_vid, 1000u32, 1000u32, .None)
+    assert vid_t.scale_x == 2.0f32 && vid_t.scale_y == 2.0f32
+}
+
+test "leaves_free handles disjoint, adjacent, overlapping, and error ranges" {
+    let target = zonda.time.TimeRange.from_start_duration(zonda.time.Ticks.new(2 * SEC), zonda.time.Ticks.new(2 * SEC))?
+    let before = zonda.time.TimeRange.from_start_duration(zonda.time.ZERO, zonda.time.Ticks.new(2 * SEC))?
+    let overlap = zonda.time.TimeRange.from_start_duration(zonda.time.Ticks.new(3 * SEC), zonda.time.Ticks.new(2 * SEC))?
+    let bad: Result<zonda.time.TimeRange, zonda.doc.DocError> = .Err(.InvalidField { field: "r", reason: "bad" })
+
+    assert leaves_free(.Ok(before), target)
+    assert !leaves_free(.Ok(overlap), target)
+    assert !leaves_free(bad, target)
+}
+
+test "is_sound_of checks media, fractional playback rate, and offset alignment" {
+    for (num, den, film_t, file_t, expected) in [
+        (1i64, 1i64, 0i64, 0i64, true),
+        (2, 1, 500, 1000, true),
+        (2, 1, -500, -1000, true),
+        (2, 1, 500, 500, false),
+        (3, 2, 200, 300, true),
+        (1, 2, 200, 100, true),
+        (1, 2, 200, 400, false),
+    ] {
+        let rate = zonda.time.Rational.new(num, den)?
+        let clip = zonda.doc.Clip {
+            id: "c1", name: "C", media_id: "m1",
+            timeline_in: zonda.time.Ticks.new(1000),
+            duration: zonda.time.Ticks.new(SEC),
+            source_in: zonda.time.Ticks.new(600),
+            playback_rate: rate,
+            opacity: 1.0f32,
+            transform: zonda.doc.Transform2D.identity(),
+        }
+        let sound = test_audio_clip("a1", "m1", 1000 + film_t, 1, 600 + file_t, rate)
+        assert is_sound_of(sound, clip) == expected
+        assert !is_sound_of(zonda.doc.AudioClip { media_id: "other", ..sound.clone() }, clip)
+    }
+}
+
+test "plan_timed_visual_placement truncates to remaining tail >= LEAST_PHOTO_TICKS and rejects negative start" {
+    let project = zonda.doc.Project.new("Placement", "2026-12-27T00:00:00Z")?
+    let img = test_media("photo", .Image, 800u32, 600u32)
+    let timeline = zonda.doc.Timeline {
+        width: 1080u32,
+        height: 1920u32,
+        frame_rate: zonda.time.FrameRate { num: 30u32, den: 1u32 },
+        duration: zonda.time.Ticks.new(5 * SEC),
+        background: zonda.doc.ColorRgba { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+        tracks: [],
+    }
+
+    // 1.5s remaining (< 3s whole, >= 0.5s LEAST_PHOTO_TICKS) -> truncates to 1.5s without extending timeline.
+    let truncated = plan_timed_visual_placement(project, timeline, TimedVisualPlacement {
+        comp_id: "comp-1",
+        media: img.clone(),
+        clip_name: "Photo",
+        start: zonda.time.Ticks.new(3 * SEC + SEC / 2),
+        whole_duration: zonda.time.Ticks.new(3 * SEC),
+    })?
+    assert truncated.duration == zonda.time.Ticks.new(SEC + SEC / 2)
+    assert !truncated.commands.any(|c| c is .UpdateTimeline { .. })
+
+    // 0.25s remaining (< LEAST_PHOTO_TICKS) -> keeps full 3s duration and extends timeline.
+    let full = plan_timed_visual_placement(project, timeline, TimedVisualPlacement {
+        comp_id: "comp-1",
+        media: img.clone(),
+        clip_name: "Photo",
+        start: zonda.time.Ticks.new(5 * SEC - SEC / 4),
+        whole_duration: zonda.time.Ticks.new(3 * SEC),
+    })?
+    assert full.duration == zonda.time.Ticks.new(3 * SEC)
+    assert full.commands.any(|c| c is .UpdateTimeline { .. })
+
+    // Negative start with i64::MAX duration must fail cleanly with TimeError, never trapping on subtraction overflow.
+    let max_timeline = zonda.doc.Timeline { duration: zonda.time.Ticks.new(std.i64.MAX), ..timeline.clone() }
+    let neg_res = try plan_timed_visual_placement(project, max_timeline, TimedVisualPlacement {
+        comp_id: "comp-1",
+        media: img,
+        clip_name: "Photo",
+        start: zonda.time.Ticks.new(-10),
+        whole_duration: zonda.time.Ticks.new(3 * SEC),
+    })
+    assert neg_res is .Err(.InvalidRange { .. })
+}
+
+test "make_room_for_clip ripples video and synced audio while ignoring unrelated i64::MAX audio clip" {
+    let one = zonda.time.Rational.new(1, 1)?
+    let track = zonda.doc.Track {
+        id: "track-v1",
+        name: "Video",
+        kind: .Video,
+        visible: true,
+        clips: [
+            test_clip("clip-1", "m-v1", 0, 2, one),
+            test_clip("clip-2", "m-v2", 2, 2, one),
+        ],
+    }
+    let synced_audio = zonda.doc.AudioTrack {
+        id: "track-a1",
+        name: "Audio 1",
+        gain: 1.0f32,
+        clips: [
+            test_audio_clip("a-sync", "m-v2", 2 * SEC, 2, 0, one),
+            test_audio_clip("a-after", "m-sfx", 5 * SEC, 1, 0, one),
+        ],
+    }
+    let unrelated_max_audio = zonda.doc.AudioTrack {
+        id: "track-a2",
+        name: "Audio 2",
+        gain: 1.0f32,
+        clips: [
+            test_audio_clip("a-sentinel", "m-other", std.i64.MAX, 1, 0, one),
+        ],
+    }
+    let range = zonda.time.TimeRange.from_start_duration(zonda.time.Ticks.new(2 * SEC), zonda.time.Ticks.new(3 * SEC))?
+    let (cmds, last) = make_room_for_clip("comp-1", track, [synced_audio, unrelated_max_audio], range)?
+
+    // clip-2 shifts from 2s to 5s; a-sync shifts from 2s to 5s; a-after shifts from 5s to 8s (ending at 9s).
+    // a-sentinel on track-a2 is unrelated and must NOT be shifted or trigger Overflow.
+    assert cmds.len() == 3u64
+    assert last == zonda.time.Ticks.new(9 * SEC)
+    assert cmds.any(|c| c is .MoveClip { clip_id: "clip-2", new_timeline_in, .. } && new_timeline_in == zonda.time.Ticks.new(5 * SEC))
+    assert cmds.any(|c| c is .UpdateAudioClip { clip_id: "a-sync", timeline_in: .Some(t), .. } && t == zonda.time.Ticks.new(5 * SEC))
+    assert cmds.any(|c| c is .UpdateAudioClip { clip_id: "a-after", timeline_in: .Some(t), .. } && t == zonda.time.Ticks.new(8 * SEC))
+    assert !cmds.any(|c| c is .UpdateAudioClip { clip_id: "a-sentinel", .. })
+}
