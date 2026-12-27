@@ -85,7 +85,10 @@ pub fn encode_pdf_from_jpegs(
         fail encode_error("PDF page count ${encoded_pages.len()} exceeds maximum supported limit ${MAX_PDF_PAGES}")
     }
 
-    let caps = decode_caps()
+    let inspect_caps = image.Caps {
+        max_pixels: MAX_CANVAS_DIMENSION.to_u64() * MAX_CANVAS_DIMENSION.to_u64(),
+        max_chunks: MAX_IMAGE_DECODE_CHUNKS,
+    }
     for i in 0u64..encoded_pages.len() {
         let page = encoded_pages[i]
         if page.width == 0u32 || page.height == 0u32 || page.width > MAX_CANVAS_DIMENSION || page.height > MAX_CANVAS_DIMENSION {
@@ -95,10 +98,10 @@ pub fn encode_pdf_from_jpegs(
         if jb.len() < 3u64 || jb[0u64] != 0xFFu8 || jb[1u64] != 0xD8u8 || jb[2u64] != 0xFFu8 {
             fail encode_error("PDF page ${i + 1u64} image stream is not a valid JPEG")
         }
-        if is_cut_off_jpeg(jb) {
-            fail encode_error("PDF page ${i + 1u64} JPEG image stream is truncated")
+        if is_cut_off_jpeg(jb) || !jpeg_has_complete_scan(jb) {
+            fail encode_error("PDF page ${i + 1u64} JPEG image stream is truncated or missing SOS scan data")
         }
-        let hdr_res = try image.inspect(jb, caps)
+        let hdr_res = try image.inspect(jb, inspect_caps)
         let .Ok(hdr) = hdr_res else {
             fail encode_error("PDF page ${i + 1u64} JPEG header is malformed")
         }
@@ -425,6 +428,54 @@ priv fn inspect_pdf_inner(
 priv fn push_ascii(mut out: Vec<u8>, text: str) {
     let b = std.bytes.of_str(text)
     out.push_bytes(b.view_of())
+}
+
+/// Walks JPEG marker segments from SOI to verify that a real `SOS` (`0xFF 0xDA`) scan segment
+/// occurs before `EOI` (`0xFF 0xD9`), skipping over APP/COM/table payloads by their declared
+/// segment lengths so `0xFF 0xDA` bytes inside metadata cannot spoof a scan.
+priv fn jpeg_has_complete_scan(bytes: [u8]) -> bool {
+    if bytes.len() < 4u64 || bytes[0u64] != 0xFFu8 || bytes[1u64] != 0xD8u8 {
+        return false
+    }
+    let at: u64 = 2u64
+    let saw_sos = false
+    while at < bytes.len() {
+        if bytes[at] != 0xFFu8 { return false }
+        while at < bytes.len() && bytes[at] == 0xFFu8 { at += 1u64 }
+        if at >= bytes.len() { return false }
+        let marker = bytes[at]
+        at += 1u64
+        if marker == 0xD9u8 { return false }
+        if marker == 0x00u8 || marker == 0xD8u8 { return false }
+        if marker == 0x01u8 || (marker >= 0xD0u8 && marker <= 0xD7u8) { continue }
+        if at + 2u64 > bytes.len() { return false }
+        let seg_len = std.bytes.load_u16_be(bytes, at).to_u64()
+        if seg_len < 2u64 || at + seg_len > bytes.len() { return false }
+        at += seg_len
+        if marker == 0xDAu8 {
+            saw_sos = true
+            break
+        }
+    }
+    if !saw_sos { return false }
+    while at < bytes.len() {
+        if bytes[at] != 0xFFu8 {
+            at += 1u64
+            continue
+        }
+        while at < bytes.len() && bytes[at] == 0xFFu8 { at += 1u64 }
+        if at >= bytes.len() { return false }
+        let marker = bytes[at]
+        at += 1u64
+        if marker == 0xD9u8 { return true }
+        if marker == 0x00u8 || marker == 0x01u8 || (marker >= 0xD0u8 && marker <= 0xD7u8) { continue }
+        if marker == 0xD8u8 { return false }
+        if at + 2u64 > bytes.len() { return false }
+        let seg_len = std.bytes.load_u16_be(bytes, at).to_u64()
+        if seg_len < 2u64 || at + seg_len > bytes.len() { return false }
+        at += seg_len
+    }
+    false
 }
 
 priv fn format_u64_padded10(value: u64) -> str {
