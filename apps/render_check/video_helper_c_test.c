@@ -70,7 +70,8 @@ static int write_mkv_video(const char *path) {
     return 0;
 }
 
-// Writes a minimal raw MJPEG file (containerless bitstream whose demuxed packets/frames have AV_NOPTS_VALUE).
+// Writes a minimal raw MJPEG file (containerless bitstream whose demuxer leaves
+// st->start_time == AV_NOPTS_VALUE and ictx->start_time == AV_NOPTS_VALUE).
 static int write_nopts_mjpeg(const char *path) {
     const AVCodec *enc = avcodec_find_encoder(AV_CODEC_ID_MJPEG);
     if (!enc) return -1;
@@ -210,8 +211,8 @@ int main(void) {
     CHECK(rc == 0 && out.width == 16 && out.height == 16);
     unlink(vid);
 
-    // 6. End-to-end decode on a raw MJPEG stream whose packets lack PTS (AV_NOPTS_VALUE)
-    //    must succeed cleanly under UBSan without int64 timestamp overflow.
+    // 6. End-to-end decode on a raw MJPEG stream where st->start_time == AV_NOPTS_VALUE and
+    //    ictx->start_time == AV_NOPTS_VALUE (per-frame AV_NOPTS_VALUE is unit-tested in steps 1-2).
     char mjpeg[256];
     snprintf(mjpeg, sizeof(mjpeg), "%s/nopts.mjpeg", dir);
     CHECK(write_nopts_mjpeg(mjpeg) == 0);
