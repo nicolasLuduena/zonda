@@ -2,6 +2,15 @@
 // Supports Linux, macOS (arm64, `__APPLE__`), and Windows (x64 Clang targeting MSVC ABI, `_WIN32`).
 #pragma once
 
+#if defined(_WIN32)
+#ifndef _CRT_SECURE_NO_WARNINGS
+#define _CRT_SECURE_NO_WARNINGS 1
+#endif
+#ifndef _CRT_NONSTDC_NO_DEPRECATE
+#define _CRT_NONSTDC_NO_DEPRECATE 1
+#endif
+#endif
+
 #if defined(__APPLE__) && !defined(__STDC_WANT_LIB_EXT1__)
 #define __STDC_WANT_LIB_EXT1__ 1
 #endif
@@ -30,6 +39,7 @@
 #include <process.h>
 #include <psapi.h>
 #include <sys/stat.h>
+#include <wchar.h>
 
 #ifndef SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE
 #define SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE 0x2

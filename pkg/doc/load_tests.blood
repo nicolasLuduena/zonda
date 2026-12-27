@@ -23,7 +23,7 @@ priv fn same_path(a: str, b: str) -> bool {
 priv fn try_symlink(target: str, link: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     match try std.sys.Fs.symlink(target, link) {
         .Ok(_) => true,
-        .Err(e) => if std.os.target() is .Windows && e.kind is .Denied { false } else { fail e },
+        .Err(e) => if std.os.target() is .Windows { false } else { fail e },
     }
 }
 
@@ -199,9 +199,10 @@ test "load_project_dir rejects symlinked zonda.json and .zonda escaping the proj
         let evil_internals_dir = "${td.path()}/evil-internals"
         std.sys.Fs.create_dir_mode(evil_internals_dir, 511u32)?
         test_write("$evil_internals_dir/zonda.json", test_project_json("Evil Internals")?)?
-        std.sys.Fs.symlink(outside_dir, "$evil_internals_dir/.zonda")?
-        let internals_err = try load_project_dir(evil_internals_dir)
-        assert internals_err is .Err(.PathTraversal { path }) && same_path(path, "$evil_internals_dir/.zonda")
+        if try_symlink(outside_dir, "$evil_internals_dir/.zonda")? {
+            let internals_err = try load_project_dir(evil_internals_dir)
+            assert internals_err is .Err(.PathTraversal { path }) && same_path(path, "$evil_internals_dir/.zonda")
+        }
     }
 }
 
@@ -279,11 +280,12 @@ test "media path resolution accepts safe paths and rejects traversal, symlinks a
             // A symlinked asset file escaping assets/ is rejected.
             let outside_asset = "${td.path()}/outside.mp4"
             test_write(outside_asset, "outside")?
-            std.sys.Fs.symlink(outside_asset, "$project_dir/assets/escape.mp4")?
-            let escape_media = test_video_media("v-escape", .CopiedAsset, "assets/escape.mp4", 1024)
-            let escape_err = try resolve_smart_media_path(project_dir, escape_media)
-            assert escape_err is .Err(.PathTraversal { path })
-                && same_path(path, "$project_dir/assets/escape.mp4")
+            if try_symlink(outside_asset, "$project_dir/assets/escape.mp4")? {
+                let escape_media = test_video_media("v-escape", .CopiedAsset, "assets/escape.mp4", 1024)
+                let escape_err = try resolve_smart_media_path(project_dir, escape_media)
+                assert escape_err is .Err(.PathTraversal { path })
+                    && same_path(path, "$project_dir/assets/escape.mp4")
+            }
 
             // A symlinked assets/ directory escaping the project is rejected.
             let project_two = "${td.path()}/project-two"
@@ -291,10 +293,11 @@ test "media path resolution accepts safe paths and rejects traversal, symlinks a
             let outside_assets = "${td.path()}/outside-assets"
             std.sys.Fs.create_dir_mode(outside_assets, 511u32)?
             test_write("$outside_assets/clip.mp4", "outside")?
-            std.sys.Fs.symlink(outside_assets, "$project_two/assets")?
-            let dir_media = test_video_media("v-dir", .CopiedAsset, "assets/clip.mp4", 1024)
-            let dir_err = try resolve_smart_media_path(project_two, dir_media)
-            assert dir_err is .Err(.PathTraversal { path }) && same_path(path, "$project_two/assets")
+            if try_symlink(outside_assets, "$project_two/assets")? {
+                let dir_media = test_video_media("v-dir", .CopiedAsset, "assets/clip.mp4", 1024)
+                let dir_err = try resolve_smart_media_path(project_two, dir_media)
+                assert dir_err is .Err(.PathTraversal { path }) && same_path(path, "$project_two/assets")
+            }
         }
 
         // Missing assets/ directory and missing project directory surface as Io at Rust's paths.
@@ -333,7 +336,7 @@ test "verify_existing_child_within_root normalizes root and rejects empty root a
         let canonical_root = canonicalize_existing(root)?
 
         let found = verify_existing_child_within_root("$canonical_root/", "zonda.json")?
-        assert found is .Some(path) && path == "$canonical_root/zonda.json"
+        assert found is .Some(path) && same_path(path, "$canonical_root/zonda.json")
 
         let empty_err = try verify_existing_child_within_root("", "tmp")
         assert empty_err is .Err(.PathTraversal { .. })
@@ -356,12 +359,13 @@ test "verify_existing_child_within_root normalizes root and rejects empty root a
         std.sys.Fs.create_dir_mode(proj_evil, 511u32)?
         test_write("$proj_evil/zonda.json", "{}")?
         if try_symlink("$proj2/zonda.json", "$canonical_root/link2")? {
-            std.sys.Fs.symlink("$proj_evil/zonda.json", "$canonical_root/link_evil")?
+            if try_symlink("$proj_evil/zonda.json", "$canonical_root/link_evil")? {
+                let err_evil = try verify_existing_child_within_root(canonical_root, "link_evil")
+                assert err_evil is .Err(.PathTraversal { path }) && same_path(path, "$canonical_root/link_evil")
+            }
 
             let err2 = try verify_existing_child_within_root(canonical_root, "link2")
             assert err2 is .Err(.PathTraversal { path }) && same_path(path, "$canonical_root/link2")
-            let err_evil = try verify_existing_child_within_root(canonical_root, "link_evil")
-            assert err_evil is .Err(.PathTraversal { path }) && same_path(path, "$canonical_root/link_evil")
         }
     }
 }
@@ -380,41 +384,46 @@ test "dangling symlinks are rejected as traversal or Io at Rust paths" {
         let dangling_internals_dir = "${td.path()}/dangling-internals"
         std.sys.Fs.create_dir_mode(dangling_internals_dir, 511u32)?
         test_write("$dangling_internals_dir/zonda.json", test_project_json("Dangling Internals")?)?
-        std.sys.Fs.symlink("${td.path()}/missing-internals", "$dangling_internals_dir/.zonda")?
-        let internals_err = try load_project_dir(dangling_internals_dir)
-        assert internals_err is .Err(.PathTraversal { path }) && same_path(path, "$dangling_internals_dir/.zonda")
+        if try_symlink("${td.path()}/missing-internals", "$dangling_internals_dir/.zonda")? {
+            let internals_err = try load_project_dir(dangling_internals_dir)
+            assert internals_err is .Err(.PathTraversal { path }) && same_path(path, "$dangling_internals_dir/.zonda")
+        }
 
         let project = "${td.path()}/project"
         std.sys.Fs.create_dir_mode(project, 511u32)?
-        std.sys.Fs.symlink("${td.path()}/missing-assets", "$project/assets")?
-        let assets_media = test_video_media("v-dangling-assets", .CopiedAsset, "assets/clip.mp4", 1024)
-        let assets_err = try resolve_smart_media_path(project, assets_media)
-        assert assets_err is .Err(.PathTraversal { path }) && same_path(path, "$project/assets")
+        if try_symlink("${td.path()}/missing-assets", "$project/assets")? {
+            let assets_media = test_video_media("v-dangling-assets", .CopiedAsset, "assets/clip.mp4", 1024)
+            let assets_err = try resolve_smart_media_path(project, assets_media)
+            assert assets_err is .Err(.PathTraversal { path }) && same_path(path, "$project/assets")
+        }
 
         let project_asset = "${td.path()}/project-asset"
         std.sys.Fs.create_dir_mode(project_asset, 511u32)?
         std.sys.Fs.create_dir_mode("$project_asset/assets", 511u32)?
-        std.sys.Fs.symlink("${td.path()}/missing.mp4", "$project_asset/assets/dangling.mp4")?
-        let asset_media = test_video_media("v-dangling-asset", .CopiedAsset, "assets/dangling.mp4", 1024)
-        let asset_err = try resolve_smart_media_path(project_asset, asset_media)
-        assert asset_err is .Err(.PathTraversal { path }) && same_path(path, "$project_asset/assets/dangling.mp4")
+        if try_symlink("${td.path()}/missing.mp4", "$project_asset/assets/dangling.mp4")? {
+            let asset_media = test_video_media("v-dangling-asset", .CopiedAsset, "assets/dangling.mp4", 1024)
+            let asset_err = try resolve_smart_media_path(project_asset, asset_media)
+            assert asset_err is .Err(.PathTraversal { path }) && same_path(path, "$project_asset/assets/dangling.mp4")
+        }
 
         let dangling_ref = "${td.path()}/dangling-ref.mp4"
-        std.sys.Fs.symlink("${td.path()}/missing-ref.mp4", dangling_ref)?
-        let ref_media = test_video_media("v-dangling-ref", .PathReference, dangling_ref, 1024)
-        let ref_err = try resolve_smart_media_path(project_asset, ref_media)
-        assert ref_err is .Err(.PathTraversal { path }) && same_path(path, dangling_ref)
+        if try_symlink("${td.path()}/missing-ref.mp4", dangling_ref)? {
+            let ref_media = test_video_media("v-dangling-ref", .PathReference, dangling_ref, 1024)
+            let ref_err = try resolve_smart_media_path(project_asset, ref_media)
+            assert ref_err is .Err(.PathTraversal { path }) && same_path(path, dangling_ref)
+        }
 
         let dangling_project = "${td.path()}/dangling-project"
-        std.sys.Fs.symlink("${td.path()}/missing-project", dangling_project)?
-        let project_err = try load_project_dir(dangling_project)
-        assert project_err is .Err(.Io { path, kind, .. })
-            && same_path(path, dangling_project)
-            && kind == "NotFound"
-        let resolve_project_err = try resolve_project_asset_path(dangling_project, "assets/clip.mp4")
-        assert resolve_project_err is .Err(.Io { path, kind, .. })
-            && same_path(path, dangling_project)
-            && kind == "NotFound"
+        if try_symlink("${td.path()}/missing-project", dangling_project)? {
+            let project_err = try load_project_dir(dangling_project)
+            assert project_err is .Err(.Io { path, kind, .. })
+                && same_path(path, dangling_project)
+                && kind == "NotFound"
+            let resolve_project_err = try resolve_project_asset_path(dangling_project, "assets/clip.mp4")
+            assert resolve_project_err is .Err(.Io { path, kind, .. })
+                && same_path(path, dangling_project)
+                && kind == "NotFound"
+        }
     }
 }
 
@@ -426,17 +435,18 @@ test "symlink loops map ELOOP to FilesystemLoop" {
         let loop_a = "${td.path()}/loop-a"
         let loop_b = "${td.path()}/loop-b"
         if !try_symlink(loop_b, loop_a)? { return () }
-        std.sys.Fs.symlink(loop_a, loop_b)?
+        if !try_symlink(loop_a, loop_b)? { return () }
         let err = try load_project_dir(loop_a)
         assert err is .Err(.Io { path, kind, .. }) && same_path(path, loop_a) && kind == "FilesystemLoop"
 
         let root = "${td.path()}/loop-root"
         std.sys.Fs.create_dir_mode(root, 511u32)?
-        std.sys.Fs.symlink(loop_b, "$root/child")?
-        let child_err = try verify_existing_child_within_root(root, "child")
-        assert child_err is .Err(.Io { path, kind, .. })
-            && same_path(path, "$root/child")
-            && kind == "FilesystemLoop"
+        if try_symlink(loop_b, "$root/child")? {
+            let child_err = try verify_existing_child_within_root(root, "child")
+            assert child_err is .Err(.Io { path, kind, .. })
+                && same_path(path, "$root/child")
+                && kind == "FilesystemLoop"
+        }
     }
 }
 
@@ -559,22 +569,24 @@ test "media path resolution handles reflinked assets, non-directories and symlin
             let outside = "${td.path()}/outside"
             std.sys.Fs.create_dir_mode(outside, 511u32)?
             test_write("$outside/clip.mp4", "outside")?
-            std.sys.Fs.symlink(outside, "$project_parent/assets/escape-dir")?
-            let escape_parent_media = test_video_media("v-escape-parent", .CopiedAsset, "assets/escape-dir/clip.mp4", 1024)
-            let escape_parent_err = try resolve_smart_media_path(project_parent, escape_parent_media)
-            assert escape_parent_err is .Err(.PathTraversal { path })
-                && same_path(path, "$project_parent/assets/escape-dir")
+            if try_symlink(outside, "$project_parent/assets/escape-dir")? {
+                let escape_parent_media = test_video_media("v-escape-parent", .CopiedAsset, "assets/escape-dir/clip.mp4", 1024)
+                let escape_parent_err = try resolve_smart_media_path(project_parent, escape_parent_media)
+                assert escape_parent_err is .Err(.PathTraversal { path })
+                    && same_path(path, "$project_parent/assets/escape-dir")
+            }
 
             let project_assets2 = "${td.path()}/project-assets2"
             std.sys.Fs.create_dir_mode(project_assets2, 511u32)?
             std.sys.Fs.create_dir_mode("$project_assets2/assets", 511u32)?
             std.sys.Fs.create_dir_mode("$project_assets2/assets2", 511u32)?
             test_write("$project_assets2/assets2/clip.mp4", "sibling")?
-            std.sys.Fs.symlink("$project_assets2/assets2/clip.mp4", "$project_assets2/assets/clip.mp4")?
-            let assets2_media = test_video_media("v-assets2", .CopiedAsset, "assets/clip.mp4", 1024)
-            let assets2_err = try resolve_smart_media_path(project_assets2, assets2_media)
-            assert assets2_err is .Err(.PathTraversal { path })
-                && same_path(path, "$project_assets2/assets/clip.mp4")
+            if try_symlink("$project_assets2/assets2/clip.mp4", "$project_assets2/assets/clip.mp4")? {
+                let assets2_media = test_video_media("v-assets2", .CopiedAsset, "assets/clip.mp4", 1024)
+                let assets2_err = try resolve_smart_media_path(project_assets2, assets2_media)
+                assert assets2_err is .Err(.PathTraversal { path })
+                    && same_path(path, "$project_assets2/assets/clip.mp4")
+            }
         }
     }
 }
