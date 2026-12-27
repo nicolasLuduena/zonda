@@ -54,12 +54,155 @@ _Static_assert(FACE_ID_CAP >= UI_FACE_SLOTS && FACE_ID_CAP <= 0x3FFFu, "face_cac
 
 #define DW_RELEASE(p) do { if (p) { (p)->lpVtbl->Release(p); (p) = NULL; } } while (0)
 
+typedef struct MemFontBlob {
+    LONG     ref;
+    uint8_t *bytes;
+    uint64_t size;
+} MemFontBlob;
+
+static void mem_font_blob_release(MemFontBlob *b) {
+    if (!b) return;
+    if (InterlockedDecrement(&b->ref) == 0) {
+        free(b->bytes);
+        free(b);
+    }
+}
+
+typedef struct MemFontStream {
+    IDWriteFontFileStream iface;
+    LONG                  ref;
+    MemFontBlob          *blob;
+} MemFontStream;
+
+static HRESULT STDMETHODCALLTYPE mem_stream_qi(IDWriteFontFileStream *This, REFIID riid, void **ppv) {
+    if (!ppv) return E_POINTER;
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &UI_IID_IDWriteFontFileStream)) {
+        *ppv = This;
+        This->lpVtbl->AddRef(This);
+        return S_OK;
+    }
+    *ppv = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG STDMETHODCALLTYPE mem_stream_addref(IDWriteFontFileStream *This) {
+    MemFontStream *s = (MemFontStream *)This;
+    return (ULONG)InterlockedIncrement(&s->ref);
+}
+
+static ULONG STDMETHODCALLTYPE mem_stream_release(IDWriteFontFileStream *This) {
+    MemFontStream *s = (MemFontStream *)This;
+    ULONG n = (ULONG)InterlockedDecrement(&s->ref);
+    if (n == 0u) {
+        mem_font_blob_release(s->blob);
+        free(s);
+    }
+    return n;
+}
+
+static HRESULT STDMETHODCALLTYPE mem_stream_read(
+    IDWriteFontFileStream *This, const void **fragmentStart, UINT64 fileOffset, UINT64 fragmentSize, void **fragmentContext
+) {
+    MemFontStream *s = (MemFontStream *)This;
+    if (!fragmentStart || !fragmentContext || !s->blob) return E_INVALIDARG;
+    if (fileOffset > s->blob->size || fragmentSize > s->blob->size - fileOffset) {
+        *fragmentStart = NULL;
+        *fragmentContext = NULL;
+        return E_FAIL;
+    }
+    *fragmentStart = s->blob->bytes + fileOffset;
+    *fragmentContext = NULL;
+    return S_OK;
+}
+
+static void STDMETHODCALLTYPE mem_stream_release_frag(IDWriteFontFileStream *This, void *fragmentContext) {
+    (void)This; (void)fragmentContext;
+}
+
+static HRESULT STDMETHODCALLTYPE mem_stream_get_size(IDWriteFontFileStream *This, UINT64 *fileSize) {
+    MemFontStream *s = (MemFontStream *)This;
+    if (!fileSize || !s->blob) return E_INVALIDARG;
+    *fileSize = s->blob->size;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE mem_stream_get_mtime(IDWriteFontFileStream *This, UINT64 *lastWriteTime) {
+    (void)This;
+    if (!lastWriteTime) return E_INVALIDARG;
+    *lastWriteTime = 0uLL;
+    return E_NOTIMPL;
+}
+
+static const IDWriteFontFileStreamVtbl g_mem_stream_vtbl = {
+    .QueryInterface = mem_stream_qi,
+    .AddRef = mem_stream_addref,
+    .Release = mem_stream_release,
+    .ReadFileFragment = mem_stream_read,
+    .ReleaseFileFragment = mem_stream_release_frag,
+    .GetFileSize = mem_stream_get_size,
+    .GetLastWriteTime = mem_stream_get_mtime,
+};
+
+typedef struct MemFontLoader {
+    IDWriteFontFileLoader iface;
+    LONG                  ref;
+} MemFontLoader;
+
+static HRESULT STDMETHODCALLTYPE mem_loader_qi(IDWriteFontFileLoader *This, REFIID riid, void **ppv) {
+    if (!ppv) return E_POINTER;
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &UI_IID_IDWriteFontFileLoader)) {
+        *ppv = This;
+        This->lpVtbl->AddRef(This);
+        return S_OK;
+    }
+    *ppv = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG STDMETHODCALLTYPE mem_loader_addref(IDWriteFontFileLoader *This) {
+    MemFontLoader *l = (MemFontLoader *)This;
+    return (ULONG)InterlockedIncrement(&l->ref);
+}
+
+static ULONG STDMETHODCALLTYPE mem_loader_release(IDWriteFontFileLoader *This) {
+    MemFontLoader *l = (MemFontLoader *)This;
+    ULONG n = (ULONG)InterlockedDecrement(&l->ref);
+    if (n == 0u) free(l);
+    return n;
+}
+
+static HRESULT STDMETHODCALLTYPE mem_loader_create_stream(
+    IDWriteFontFileLoader *This, const void *key, UINT32 key_size, IDWriteFontFileStream **out
+) {
+    (void)This;
+    if (!key || key_size != sizeof(MemFontBlob *) || !out) return E_INVALIDARG;
+    MemFontBlob *blob = NULL;
+    memcpy(&blob, key, sizeof(blob));
+    if (!blob || !blob->bytes) return E_INVALIDARG;
+    MemFontStream *s = (MemFontStream *)calloc(1u, sizeof(*s));
+    if (!s) return E_OUTOFMEMORY;
+    s->iface.lpVtbl = &g_mem_stream_vtbl;
+    s->ref = 1;
+    InterlockedIncrement(&blob->ref);
+    s->blob = blob;
+    *out = &s->iface;
+    return S_OK;
+}
+
+static const IDWriteFontFileLoaderVtbl g_mem_loader_vtbl = {
+    .QueryInterface = mem_loader_qi,
+    .AddRef = mem_loader_addref,
+    .Release = mem_loader_release,
+    .CreateStreamFromKey = mem_loader_create_stream,
+};
+
 typedef struct FaceSlot {
     WCHAR                  family[FAMILY_CAP];
     DWRITE_FONT_WEIGHT     weight;
     DWRITE_FONT_STYLE      style;
     IDWriteFontCollection *collection; // NULL => system font collection
     IDWriteFontFace       *face;       // Resolved primary face
+    MemFontBlob           *mem_blob;   // Retained for in-memory custom font slots
     DWRITE_FONT_METRICS    metrics;
     uint16_t               face_id;
     bool                   set;
@@ -120,6 +263,8 @@ struct UiText {
     IDWriteFontCollection *sys_col;
     IDWriteTextAnalyzer   *analyzer;
     IDWriteFontFallback   *fallback;
+    MemFontLoader         *mem_loader;
+    bool                   mem_loader_registered;
     float                  scale;
     FaceSlot               slots[UI_FACE_SLOTS];
     uint32_t               slot_rev[UI_FACE_SLOTS];
@@ -417,6 +562,7 @@ static void forget_glyphs(UiText *t) {
 static void drop_slot(FaceSlot *fs) {
     DW_RELEASE(fs->face);
     DW_RELEASE(fs->collection);
+    mem_font_blob_release(fs->mem_blob);
     memset(fs, 0, sizeof(*fs));
 }
 
@@ -589,23 +735,18 @@ static bool resolve_postscript_in_collection(
     return true;
 }
 
-static bool resolve_font_file(UiText *t, const WCHAR *wpath, DWRITE_FONT_WEIGHT weight, FaceSlot *out) {
-    if (!t || !t->factory || !wpath || wpath[0] == 0) return false;
-    IDWriteFontFile *ffile = NULL;
-    HRESULT hr = t->factory->lpVtbl->CreateFontFileReference(t->factory, wpath, NULL, &ffile);
-    if (FAILED(hr) || !ffile) return false;
-
+static bool resolve_dwrite_font_file(UiText *t, IDWriteFontFile *ffile, DWRITE_FONT_WEIGHT weight, FaceSlot *out) {
+    if (!t || !t->factory || !ffile) return false;
     IDWriteFontSetBuilder *b0 = NULL;
-    hr = t->factory->lpVtbl->CreateFontSetBuilder(t->factory, &b0);
-    if (FAILED(hr) || !b0) { DW_RELEASE(ffile); return false; }
+    HRESULT hr = t->factory->lpVtbl->CreateFontSetBuilder(t->factory, &b0);
+    if (FAILED(hr) || !b0) return false;
 
     IDWriteFontSetBuilder1 *b1 = NULL;
     hr = b0->lpVtbl->QueryInterface(b0, &UI_IID_IDWriteFontSetBuilder1, (void **)&b1);
     DW_RELEASE(b0);
-    if (FAILED(hr) || !b1) { DW_RELEASE(ffile); return false; }
+    if (FAILED(hr) || !b1) return false;
 
     hr = b1->lpVtbl->AddFontFile(b1, ffile);
-    DW_RELEASE(ffile);
     if (FAILED(hr)) { DW_RELEASE(b1); return false; }
 
     IDWriteFontSet *fset = NULL;
@@ -654,6 +795,16 @@ static bool resolve_font_file(UiText *t, const WCHAR *wpath, DWRITE_FONT_WEIGHT 
     out->face_id = intern_face(t, face, NULL);
     out->set = true;
     return true;
+}
+
+static bool resolve_font_file(UiText *t, const WCHAR *wpath, DWRITE_FONT_WEIGHT weight, FaceSlot *out) {
+    if (!t || !t->factory || !wpath || wpath[0] == 0) return false;
+    IDWriteFontFile *ffile = NULL;
+    HRESULT hr = t->factory->lpVtbl->CreateFontFileReference(t->factory, wpath, NULL, &ffile);
+    if (FAILED(hr) || !ffile) return false;
+    bool ok = resolve_dwrite_font_file(t, ffile, weight, out);
+    DW_RELEASE(ffile);
+    return ok;
 }
 
 static bool init_default_slot(UiText *t, uint32_t slot, const WCHAR *primary, const WCHAR *alt, DWRITE_FONT_WEIGHT weight) {
@@ -754,6 +905,14 @@ void ui_text_destroy(UiText *t) {
         if (t->slots[i].set) drop_slot(&t->slots[i]);
     }
     clear_face_cache(t);
+    if (t->mem_loader) {
+        if (t->mem_loader_registered && t->factory) {
+            (void)t->factory->lpVtbl->UnregisterFontFileLoader(t->factory, &t->mem_loader->iface);
+            t->mem_loader_registered = false;
+        }
+        t->mem_loader->iface.lpVtbl->Release(&t->mem_loader->iface);
+        t->mem_loader = NULL;
+    }
     DW_RELEASE(t->fallback);
     DW_RELEASE(t->analyzer);
     DW_RELEASE(t->sys_col);
@@ -847,6 +1006,55 @@ bool ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64
     t->atlas_full = true;
     if (ok) t->slots[face] = found;
     return ok;
+}
+
+bool ui_text_register_face_bytes(UiText *t, uint32_t face, const uint8_t *bytes, uint64_t len, uint32_t weight) {
+    if (!t || !t->factory || face < UI_FACE_USER || face >= UI_FACE_SLOTS ||
+        !bytes || len == 0uLL || len > (64uLL << 20)) return false;
+    if (!t->mem_loader) {
+        MemFontLoader *loader = (MemFontLoader *)calloc(1u, sizeof(*loader));
+        if (!loader) return false;
+        loader->iface.lpVtbl = &g_mem_loader_vtbl;
+        loader->ref = 1;
+        HRESULT rhr = t->factory->lpVtbl->RegisterFontFileLoader(t->factory, &loader->iface);
+        if (FAILED(rhr)) {
+            loader->iface.lpVtbl->Release(&loader->iface);
+            return false;
+        }
+        t->mem_loader = loader;
+        t->mem_loader_registered = true;
+    }
+    MemFontBlob *blob = (MemFontBlob *)calloc(1u, sizeof(*blob));
+    if (!blob) return false;
+    blob->bytes = (uint8_t *)malloc((size_t)len);
+    if (!blob->bytes) { free(blob); return false; }
+    memcpy(blob->bytes, bytes, (size_t)len);
+    blob->size = len;
+    blob->ref = 1;
+
+    IDWriteFontFile *ffile = NULL;
+    HRESULT hr = t->factory->lpVtbl->CreateCustomFontFileReference(
+        t->factory, &blob, (UINT32)sizeof(blob), &t->mem_loader->iface, &ffile
+    );
+    if (FAILED(hr) || !ffile) {
+        mem_font_blob_release(blob);
+        return false;
+    }
+    DWRITE_FONT_WEIGHT dw_w = map_weight(weight > 3u ? 3u : weight);
+    FaceSlot found;
+    memset(&found, 0, sizeof(found));
+    bool ok = resolve_dwrite_font_file(t, ffile, dw_w, &found);
+    DW_RELEASE(ffile);
+    if (!ok) {
+        mem_font_blob_release(blob);
+        return false;
+    }
+    found.mem_blob = blob;
+    if (t->slots[face].set) drop_slot(&t->slots[face]);
+    t->slot_rev[face]++;
+    t->atlas_full = true;
+    t->slots[face] = found;
+    return true;
 }
 
 // -----------------------------------------------------------------------------

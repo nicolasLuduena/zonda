@@ -124,6 +124,22 @@ uint64_t blood_linux_lent_adapter(uint64_t host, void **adapter);
 // when bound, or 0 and keeps what the slot showed. A texture made on a WGPUInstance of the app's
 // own can't be told apart, and ends the program.
 uint64_t blood_linux_show_texture(uint64_t host, uint64_t slot, struct WGPUTextureImpl *texture);
+// Cross-platform Zonda UI host extensions (unified across Linux, macOS, and Windows).
+uint64_t blood_ui_next_shown_ns(uint64_t host, uint64_t *refresh_ns);
+uint64_t blood_ui_upload_external_premul(
+    uint64_t host, uint64_t slot, const uint8_t *pixels, uint64_t pixels_len,
+    uint64_t w, uint64_t h, uint64_t row_bytes
+);
+uint64_t blood_ui_upload_external_yuv420(
+    uint64_t host, uint64_t slot, const uint8_t *const planes[3], const uint32_t strides[3], uint32_t w, uint32_t h
+);
+uint64_t blood_ui_font_bytes(
+    uint64_t host, uint64_t face, const uint8_t *bytes, uint64_t bytes_len, uint64_t weight
+);
+uint64_t blood_linux_next_shown_ns(uint64_t host, uint64_t *refresh_ns);
+uint64_t blood_linux_upload_external_yuv420(
+    uint64_t host, uint64_t slot, const uint8_t *const planes[3], const uint32_t strides[3], uint32_t w, uint32_t h
+);
 uint64_t blood_linux_toggle_fullscreen(uint64_t host);
 uint64_t blood_linux_font(uint64_t host, uint64_t face, const uint8_t *spec, uint64_t spec_len, uint64_t weight);
 uint64_t blood_linux_image(uint64_t host, uint64_t image, const uint8_t *rgba, uint64_t rgba_len, uint64_t w, uint64_t h);
@@ -183,6 +199,35 @@ int32_t  blood_linux_notify(
     uint32_t has_subtitle, const uint8_t *subtitle, uint64_t subtitle_len,
     uint32_t has_identifier, const uint8_t *identifier, uint64_t identifier_len
 );
+// Unified cross-platform desktop dialog/URL/reveal/notify C ABI.
+int32_t blood_ui_dialog_open(
+    uint64_t host,
+    const uint8_t *title, uint64_t title_len,
+    const uint8_t *prompt, uint64_t prompt_len,
+    const uint8_t *dir, uint64_t dir_len,
+    const uint8_t *exts_nl, uint64_t exts_nl_len,
+    uint32_t flags
+);
+int32_t blood_ui_dialog_save(
+    uint64_t host,
+    const uint8_t *title, uint64_t title_len,
+    const uint8_t *prompt, uint64_t prompt_len,
+    const uint8_t *dir, uint64_t dir_len,
+    const uint8_t *default_name, uint64_t default_name_len,
+    const uint8_t *exts_nl, uint64_t exts_nl_len
+);
+int32_t  blood_ui_dialog_poll(uint64_t host, uint64_t *out_token, uint64_t *out_len);
+int32_t  blood_ui_dialog_cancel(uint64_t host);
+uint64_t blood_ui_dialog_result_copy(uint64_t token, uint8_t *out, uint64_t out_cap);
+void     blood_ui_dialog_result_free(uint64_t token);
+int32_t  blood_ui_open_url(uint64_t host, const uint8_t *url, uint64_t url_len);
+int32_t  blood_ui_reveal_file(uint64_t host, const uint8_t *path, uint64_t path_len);
+int32_t  blood_ui_notify(
+    const uint8_t *title, uint64_t title_len,
+    const uint8_t *body, uint64_t body_len,
+    uint32_t has_subtitle, const uint8_t *subtitle, uint64_t subtitle_len,
+    uint32_t has_identifier, const uint8_t *identifier, uint64_t identifier_len
+);
 
 // TextRun.face slots 0..3 are the system sans at regular, medium, semibold and bold, 4 the system
 // monospace, 5 light sans, 6 tabular-digits mono; from UI_FACE_USER on an app registers its own.
@@ -231,6 +276,7 @@ void           ui_text_set_scale(UiText *t, float scale);
 // since the last call; every glyph shaped before it must be shaped again.
 bool           ui_text_begin_frame(UiText *t);
 bool           ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight);
+bool           ui_text_register_face_bytes(UiText *t, uint32_t face, const uint8_t *bytes, uint64_t len, uint32_t weight);
 // Shapes the runs of one layer into glyphs from out[start], each glyph clipped by a rect this
 // appends to clips; answers how many glyphs it wrote.
 uint32_t       ui_text_shape(
@@ -329,12 +375,14 @@ uint64_t ui_gpu_render_scene(
 // before caller glyphs within each layer and draw band. Consumed even on early return.
 void     ui_gpu_set_icon_run_prefix(UiGpu *g, uint32_t count);
 bool     ui_gpu_register_face(UiGpu *g, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight);
+bool     ui_gpu_register_face_bytes(UiGpu *g, uint32_t face, const uint8_t *bytes, uint64_t len, uint32_t weight);
 uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint64_t len, uint32_t w, uint32_t h);
 void     ui_gpu_release_image(UiGpu *g, uint32_t image);
 // External slot 1..UI_MAX_EXTERNAL. The YUV form takes planar 4:2:0, BT.709 limited range. False
 // keeps what the slot showed: an image wider or taller than the device takes (8,192), or a lost GPU.
 // ui draws the slot only after a Window.upload_external or Window.show_texture on it.
 bool     ui_gpu_upload_external_rgba(UiGpu *g, uint32_t slot, const uint8_t *px, uint64_t len, uint32_t w, uint32_t h, uint64_t row_bytes, bool bgra);
+bool     ui_gpu_upload_external_premul(UiGpu *g, uint32_t slot, const uint8_t *px, uint64_t len, uint32_t w, uint32_t h, uint64_t row_bytes);
 bool     ui_gpu_upload_external_yuv420(UiGpu *g, uint32_t slot, const uint8_t *const planes[3], const uint32_t strides[3], uint32_t w, uint32_t h);
 uint64_t ui_gpu_lend(UiGpu *g, void **device, void **queue);
 void    *ui_gpu_adapter(UiGpu *g);
