@@ -12,7 +12,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 LOCALES = HERE / "locales"
 OUT = HERE / "bundled.blood"
-KEY_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_-]*) = (.*)$")
+KEY_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_-]*) = ")
 ARG_RE = re.compile(r"\$([A-Za-z0-9_]+)")
 
 
