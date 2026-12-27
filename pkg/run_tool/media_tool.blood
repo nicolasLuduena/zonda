@@ -199,11 +199,56 @@ pub fn read_bounded_output_file(
 /// `path`, the daemon's `PATH`. The system would also look in the relative ones, so in the working
 /// folder, which may be a downloaded project that brings a program of this name.
 pub fn locate_tool_binary(binary: str, path: str) -> str needs { std.sys.Fs } fails { RunToolError } {
-    if binary.starts_with("/") { return binary.clone() }
+    locate_tool_binary_in(std.path.host_flavor(), binary, path)?
+}
+
+/// Platform-flavor-parameterized binary lookup for `PATH` lists, using `std.path.split_paths_in`
+/// and `.exe`/`.cmd` resolution on Windows.
+pub fn locate_tool_binary_in(flavor: std.path.PathFlavor, binary: str, path: str) -> str needs { std.sys.Fs } fails { RunToolError } {
+    if std.path.is_abs_in(flavor, binary) { return binary.clone() }
     let missing = run_io_error(binary, std.sys.io(.NotFound, binary))
-    if binary.contains("/") { fail missing }
-    let env: std.sys.EnvMap = std.sys.EnvMap.from([("PATH", path.clone())]) ?? fail missing
-    provide { std.sys.Env.Fixed(env) } { std.sys.which(binary, .BinaryOnly) } ?? fail missing
+    if binary.is_empty() || binary.contains("/") || (flavor is .Windows && binary.contains("\\")) { fail missing }
+    let dirs = std.path.split_paths_in(flavor, path)
+    if flavor is .Windows {
+        let lower = std.text.ascii_lower_str(binary)
+        let candidates: Vec<str> = if lower.ends_with(".exe") || lower.ends_with(".cmd") || lower.ends_with(".bat") || lower.ends_with(".com") {
+            [binary.clone()]
+        } else {
+            ["${binary}.exe", "${binary}.cmd", binary.clone()]
+        }
+        for dir in dirs {
+            if !std.path.is_abs_in(.Windows, dir) { continue }
+            for cand_name in candidates {
+                let candidate = std.path.join_in(.Windows, dir, cand_name)
+                if is_existing_regular_file_following(candidate) {
+                    return candidate
+                }
+            }
+        }
+        fail missing
+    }
+    for dir in dirs {
+        if !std.path.is_abs_in(.Posix, dir) { continue }
+        let candidate = std.path.join_in(.Posix, dir, binary)
+        if is_posix_executable_following(candidate) {
+            return candidate
+        }
+    }
+    fail missing
+}
+
+priv fn is_existing_regular_file_following(path: str) -> bool needs { std.sys.Fs } {
+    let resolved = try std.sys.Fs.resolve(path)
+    let .Ok(real) = resolved else { return false }
+    let st = try std.sys.Fs.stat(real)
+    st is .Ok(meta) && meta.kind is .File
+}
+
+priv fn is_posix_executable_following(path: str) -> bool needs { std.sys.Fs } {
+    let resolved = try std.sys.Fs.resolve(path)
+    let .Ok(real) = resolved else { return false }
+    let st = try std.sys.Fs.stat(real)
+    st is .Ok(meta) && meta.kind is .File && (meta.mode & 0o111u16) != 0u16
 }
 
 /// Like [[locate_tool_binary]], for a program that Zonda itself offers to start: it must be a plain file that may be
@@ -212,7 +257,8 @@ pub fn locate_plain_tool_binary(binary: str, path: str) -> str needs { std.sys.F
     let found = locate_tool_binary(binary, path)?
     let stat = try { std.sys.Fs.lstat(found)? } catch { err => fail run_io_error(found, err) }
     if stat.kind is .Symlink { fail .PathTraversal { path: found } }
-    if !(stat.kind is .File) || stat.mode & 0o111u16 == 0u16 { fail .NotAFile { path: found } }
+    if !(stat.kind is .File) { fail .NotAFile { path: found } }
+    if !(std.os.target() is .Windows) && stat.mode & 0o111u16 == 0u16 { fail .NotAFile { path: found } }
     found
 }
 
@@ -366,33 +412,32 @@ priv fn random_hex_u32() -> str needs { std.sys.Random, std.sys.Clock } {
 priv fn join_dir_child(dir: str, child: str) -> str {
     if dir == "" || dir == "." {
         child.clone()
-    } else if dir.ends_with("/") {
-        "$dir$child"
     } else {
-        "$dir/$child"
+        let is_win = std.os.target() is .Windows
+        if dir.ends_with("/") || (is_win && dir.ends_with("\\")) {
+            "$dir$child"
+        } else if is_win {
+            "$dir\\$child"
+        } else {
+            "$dir/$child"
+        }
     }
 }
 
 priv fn path_parent_dir(path: str) -> str {
-    let end = path.len()
-    while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
-    let slash = end
-    while slash > 0 && path.byte(slash - 1) != '/' { slash -= 1 }
-    if slash == 0 {
-        "."
-    } else if slash == 1 {
-        "/"
-    } else {
-        "${path[..slash - 1]}"
+    match (try std.path.parent(path)) {
+        .Ok(p) => if p.is_empty() { "." } else { p },
+        .Err(_) => ".",
     }
 }
 
 priv fn path_file_stem(path: str) -> Option<str> {
+    let is_win = std.os.target() is .Windows
     let end = path.len()
-    while end > 0 && path.byte(end - 1) == '/' { end -= 1 }
+    while end > 0 && (path.byte(end - 1) == '/' || (is_win && path.byte(end - 1) == '\\')) { end -= 1 }
     if end == 0 { return .None }
     let start = end
-    while start > 0 && path.byte(start - 1) != '/' { start -= 1 }
+    while start > 0 && path.byte(start - 1) != '/' && !(is_win && path.byte(start - 1) == '\\') { start -= 1 }
     let name = "${path[start..end]}"
     if name == "." || name == ".." { return .None }
     let dot = name.len()
@@ -409,15 +454,16 @@ priv fn path_file_stem(path: str) -> Option<str> {
 
 priv fn path_starts_with_dir(path: str, root: str) -> bool {
     if root == "" { return false }
-    let end = root.len()
-    while end > 1 && root.byte(end - 1) == '/' { end -= 1 }
-    let normalized = "${root[..end]}"
+    let flavor = std.path.host_flavor()
+    let normalized = std.path.trim_dir_in(flavor, root)
     if normalized == "/" {
         path.starts_with("/")
     } else if path == normalized {
         true
+    } else if normalized.ends_with("/") || (flavor is .Windows && normalized.ends_with("\\")) {
+        path.starts_with(normalized)
     } else {
-        path.starts_with("$normalized/")
+        path.starts_with("$normalized/") || (flavor is .Windows && path.starts_with("$normalized\\"))
     }
 }
 

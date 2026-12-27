@@ -1,0 +1,160 @@
+/// The camera of a film and of a clip in it, as Edit offers it.
+namespace zonda_ui.panels.inspector
+
+/// `film_with`, the playhead at `at` tenths, with this camera for the clip that is picked, or for the film with none
+/// picked. The clip lasts from 0 s to 2 s, the film 4 s.
+priv fn seen_film(clip: bool, at: i64, camera: Option<zonda.doc.CameraMotion> = .None, locale: str = "en") -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails { zonda.i18n.Error, zonda.doc.DocError, zonda.time.TimeError } {
+    let s = film_with(("main", "one"), .None, false, locale)?
+    if !clip { s.app.panels.timeline.selected_clip = .None }
+    let .Some(m) = s.app.desk.mirror else { return s }
+    let next = m.clone()
+    let ext = zonda.doc.AppliedCameraExt {}
+    ext.set(FILM, if clip { .Some("one") } else { .None }, camera)
+    if ext.to_ext_value()? is .Some(json) { next.project.ext.insert(zonda.doc.CAMERA_EXT_NAMESPACE.clone(), json) }
+    next.project.validate()?
+    next.project_json = next.project.to_json_pretty()?
+    next.revision += 1
+    s.app.desk.mirror = .Some(move next)
+    s.app.do_ask(.Timeline, .Seek { ticks: ticks(at).value, settled: true })
+    s.app.settle()
+    s.app.errands.clear()
+    s.scene.invalidate()
+    s.pass(0.1)
+    s
+}
+
+priv fn filmed_by(clip: bool, camera: Option<zonda.doc.CameraMotion>) -> Vec<zonda.proto.Command> { [.SetCamera { composition_id: FILM.clone(), clip_id: if clip { .Some("one") } else { .None }, camera: camera.clone() }] }
+
+priv fn preset(kind: zonda.doc.CameraMove, strength: f32 = zonda.doc.DEFAULT_CAMERA_STRENGTH) -> zonda.doc.CameraMotion { zonda.doc.CameraMotion { preset: .Some(zonda.doc.CameraPreset { kind, strength }) } }
+
+test "the film and a clip each get any camera move and a hand with one press" {
+    for clip in [false, true] {
+        let s = seen_film(clip, 0)?
+        assert s.tree().find("edit-camera-move-zoom-in") is .None
+        tap_choice(mut s, "edit-camera")?
+        assert s.tree().warnings == [] && s.get("edit-camera-move-none")?.selected && s.get("edit-camera-hand-none")?.selected
+        // Only a camera of the whole film leaves something out.
+        assert s.tree().find("edit-camera-hint") is .Some(_) != clip
+        for (name, camera) in [
+            ("move-zoom-in", preset(.ZoomIn)), ("move-zoom-out", preset(.ZoomOut)), ("move-pan-left", preset(.PanLeft)), ("move-pan-right", preset(.PanRight))
+            ("move-pan-up", preset(.PanUp)), ("move-pan-down", preset(.PanDown)), ("hand-on", zonda.doc.CameraMotion { drift: .Some(zonda.doc.CameraDrift {}) })
+        ] {
+            tap_choice(mut s, "edit-camera-$name")?
+            assert take_single_edit_tx(mut s)?.commands == filmed_by(clip, .Some(camera.clone()))
+        }
+        tap_choice(mut s, "edit-camera-move-none")?
+        tap_choice(mut s, "edit-camera-hand-none")?
+        assert s.app.errands.is_empty()
+    }
+}
+
+test "another move keeps its strength and the hand, each has its number, and the last one off leaves nothing" {
+    let sway = zonda.doc.CameraDrift { seed: 9, amount: 0.02, period: ticks(30) }
+    let was = zonda.doc.CameraMotion { drift: .Some(sway), ..preset(.ZoomIn, 0.2) }
+    for clip in [false, true] {
+        let s = seen_film(clip, 0, .Some(was.clone()))?
+        // What has a camera shows it at once.
+        assert s.tree().warnings == [] && s.get("edit-camera-move-zoom-in")?.selected && s.get("edit-camera-hand-on")?.selected
+        assert text_inside(s.tree(), "edit-camera-move-number-value") == "20%" && text_inside(s.tree(), "edit-camera-hand-number-value") == "2.0%"
+        for (name, camera) in [
+            ("move-pan-up", zonda.doc.CameraMotion { drift: .Some(sway), ..preset(.PanUp, 0.2) }), ("move-number-inc", zonda.doc.CameraMotion { drift: .Some(sway), ..preset(.ZoomIn, 0.21) })
+            ("move-none", zonda.doc.CameraMotion { drift: .Some(sway) }), ("hand-none", preset(.ZoomIn, 0.2))
+            ("period-inc", zonda.doc.CameraMotion { drift: .Some(zonda.doc.CameraDrift { period: ticks(35), ..sway }), ..preset(.ZoomIn, 0.2) })
+            ("reseed", zonda.doc.CameraMotion { drift: .Some(zonda.doc.CameraDrift { seed: 10, ..sway }), ..preset(.ZoomIn, 0.2) })
+            ("hand-number-inc", zonda.doc.CameraMotion { drift: .Some(zonda.doc.CameraDrift { amount: 0.021, ..sway }), ..preset(.ZoomIn, 0.2) })
+        ] {
+            tap_choice(mut s, "edit-camera-$name")?
+            assert take_single_edit_tx(mut s)?.commands == filmed_by(clip, .Some(camera.clone()))
+        }
+        s.play("[{\"type\": \"drag\", \"key\": \"edit-camera-move-number-slider\", \"dx\": 30, \"dur\": 0.1}]")?
+        assert take_single_edit_tx(mut s)?.commands[0] is .SetCamera { camera: .Some(pulled), .. } && pulled.preset is .Some(p) && p.strength > 0.2 && pulled.drift == .Some(sway)
+        let last = seen_film(clip, 0, .Some(preset(.PanLeft)))?
+        tap_choice(mut last, "edit-camera-move-none")?
+        assert take_single_edit_tx(mut last)?.commands == filmed_by(clip, .None)
+    }
+}
+
+test "a move becomes keyframes that look the same, and a value makes one where the playhead is" {
+    let s = seen_film(true, 0, .Some(preset(.ZoomIn, 0.5)))?
+    tap_choice(mut s, "edit-camera-move-by-hand")?
+    let own = zonda.doc.CameraMotion { keyframes: zonda.doc.CameraKeyframes { scale: [key(0, 1.0), key(20, 1.5)] } }
+    assert take_single_edit_tx(mut s)?.commands == filmed_by(true, .Some(own.clone()))
+
+    // Between the two of them.
+    let between = seen_film(true, 10, .Some(own.clone()))?
+    assert between.tree().warnings == [] && between.get("edit-camera-move-by-hand")?.selected && between.tree().find("edit-camera-ease") is .None
+    assert text_inside(between.tree(), "edit-camera-zoom-value") == "125%" && text_inside(between.tree(), "edit-camera-x-value") == "0 px"
+    tap_choice(mut between, "edit-camera-zoom-inc")?
+    assert take_single_edit_tx(mut between)?.commands == filmed_by(true, .Some(zonda.doc.CameraMotion { keyframes: zonda.doc.CameraKeyframes { scale: [key(0, 1.0), key(10, 1.3), key(20, 1.5)] } }))
+    tap_choice(mut between, "edit-camera-x-dec")?
+    assert take_single_edit_tx(mut between)?.commands == filmed_by(true, .Some(zonda.doc.CameraMotion { keyframes: zonda.doc.CameraKeyframes { x: [key(10, -STEP_POS_PX)], ..own.keyframes.clone() } }))
+    tap_choice(mut between, "edit-camera-key")?
+    assert take_single_edit_tx(mut between)?.commands == filmed_by(true, .Some(zonda.doc.CameraMotion { keyframes: zonda.doc.CameraKeyframes { x: [key(10, 0.0)], y: [key(10, 0.0)], scale: [key(0, 1.0), key(10, 1.25), key(20, 1.5)], rotation: [key(10, 0.0)] } }))
+
+    // At a keyframe: it can be eased and taken away, and the buttons beside it go to the others.
+    let first = seen_film(true, 0, .Some(own.clone()))?
+    assert first.get("edit-camera-ease-linear")?.selected && first.get("edit-camera-key-before")?.disabled
+    for (name, way) in [("hold", zonda.doc.Interpolation.Hold), ("in", .EaseIn), ("out", .EaseOut), ("in-out", .EaseInOut), ("bezier", FIRST_CURVE)] {
+        tap_choice(mut first, "edit-camera-ease-$name")?
+        assert take_single_edit_tx(mut first)?.commands == filmed_by(true, .Some(zonda.doc.CameraMotion { keyframes: zonda.doc.CameraKeyframes { scale: [key(0, 1.0, way), key(20, 1.5)] } }))
+    }
+    tap_choice(mut first, "edit-camera-key")?
+    assert take_single_edit_tx(mut first)?.commands == filmed_by(true, .Some(zonda.doc.CameraMotion { keyframes: zonda.doc.CameraKeyframes { scale: [key(20, 1.5)] } }))
+    tap_choice(mut first, "edit-camera-key-after")?
+    assert first.app.desk.playhead == ticks(20)
+}
+
+test "the playhead beside a clip has no camera of it to change by hand, and captions, shapes, texts and pages have none" {
+    let own = zonda.doc.CameraMotion { keyframes: zonda.doc.CameraKeyframes { scale: [key(0, 1.0), key(20, 1.5)] } }
+    let beside = seen_film(true, 30, .Some(own.clone()), "es")?
+    assert beside.tree().warnings == [] && beside.tree().find("edit-camera-outside") is .Some(_) && beside.tree().find("edit-camera-key") is .None
+    // What it is can still be chosen there.
+    assert !beside.get("edit-camera-move-zoom-in")?.disabled
+    for pick in [("said", "words"), (zonda_ui.panels.timeline.SHAPE_TRACK_ID, "one"), (zonda_ui.panels.timeline.TEXT_TRACK_ID, "one")] { let s = film_with((pick.0.clone(), pick.1.clone()))?; assert s.tree().find("edit-camera") is .None }
+    let page = make_stage("en", false, true)?
+    assert page.tree().find("edit-camera") is .None
+}
+
+test "pointing at a camera move plays all of the clip or the film, by hand and by Tab" {
+    for (clip, end) in [(false, 40i64), (true, 20)] {
+        let s = seen_film(clip, 0)?
+        tap_choice(mut s, "edit-camera")?
+        for name in ["move-zoom-in", "move-pan-left", "hand-on"] {
+            s.play("[{\"type\": \"move\", \"key\": \"edit-camera-$name\"}]")?
+            s.pass(0.05)
+            let .Some(w) = s.app.previews.wished else { assert false; return }
+            let .Some(part) = w.plays else { assert false; return }
+            assert part.from == zonda.time.ZERO && ticks(end).value - part.to.value <= 1 && s.app.errands.is_empty()
+        }
+        let seen: Vec<str> = []
+        for _ in 0u64..90 {
+            s.play("[{\"type\": \"key\", \"name\": \"Tab\"}]")?
+            s.pass(0.02)
+            if s.app.previews.wished is .Some(w) && !seen.contains(w.label) { seen.push(w.label.clone()) }
+        }
+        for label in ["Camera: Zoom in", "Camera: Look down", "Camera: Keyframes", "Camera: Handheld"] { assert seen.contains(label) }
+    }
+}
+
+test "no number that is asked for gets past what a camera can have" {
+    let s = seen_film(false, 0, .Some(zonda.doc.CameraMotion { keyframes: zonda.doc.CameraKeyframes { scale: [key(0, 1.0)] }, drift: .Some(zonda.doc.CameraDrift {}) }))?
+    let .Some(m) = s.app.desk.mirror else { assert false; return }
+    let on = Picked.Film { composition_id: FILM.clone() }
+    for dial in [Dial.CameraX, .CameraY, .CameraZoom, .CameraTurn, .CameraDrift, .CameraPeriod] {
+        for value in [1.0e30f32, -1.0e30, 0.0] {
+            let .Some(tx) = change_camera(.CameraNumber { dial, value }, on, m.project, s.app.desk) else { assert false; return }
+            let .SetCamera { camera: .Some(camera), .. } = tx.commands[0] else { assert false; return }
+            camera.validate()?
+        }
+    }
+    for value in [std.f32.NAN, std.f32.INFINITY] { assert change_camera(.CameraNumber { dial: .CameraX, value }, on, m.project, s.app.desk) is .None }
+    assert change_camera(.CameraNumber { dial: .CameraStrength, value: 0.2 }, on, m.project, s.app.desk) is .None
+}
+
+test "keyframes at the playhead that go on in different ways have none chosen, and one press makes them alike" {
+    let mixed = zonda.doc.CameraKeyframes { x: [key(0, 0.0), key(20, 50.0)], scale: [key(0, 1.0, .EaseInOut), key(20, 1.5)] }
+    let s = seen_film(true, 0, .Some(zonda.doc.CameraMotion { keyframes: mixed.clone() }))?
+    for name in ["linear", "hold", "in", "out", "in-out", "bezier"] { assert !s.get("edit-camera-ease-$name")?.selected }
+    tap_choice(mut s, "edit-camera-ease-linear")?
+    assert take_single_edit_tx(mut s)?.commands == filmed_by(true, .Some(zonda.doc.CameraMotion { keyframes: zonda.doc.CameraKeyframes { scale: [key(0, 1.0), key(20, 1.5)], ..mixed } }))
+}

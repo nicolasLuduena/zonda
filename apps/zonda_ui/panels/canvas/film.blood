@@ -49,14 +49,24 @@ fn is_shape_key(track_id: str) -> bool { track_id == zonda_ui.panels.timeline.SH
 /// What moves by this key, for its movement.
 priv fn moving(track_id: str, id: str) -> zonda.doc.MotionItem { if is_text_key(track_id) { .text(id) } else if is_shape_key(track_id) { .shape(id) } else { .clip(id) } }
 
-/// What the movement of an item does to it at the playhead: nothing for one that has none.
-fn pose_now(desk: zonda_ui.Desk, composition_id: str, track_id: str, id: str) -> zonda.doc.MotionPose {
+/// What moves the items of the project. None when nothing does.
+priv fn motions_of(desk: zonda_ui.Desk) -> Option<zonda.doc.ReadMotions> {
+    let .Some(m) = desk.mirror else { return .None }
+    if m.project.ext.get_view(zonda.doc.MOTION_EXT_NAMESPACE) is .None && m.project.ext.get_view(zonda.doc.CAMERA_EXT_NAMESPACE) is .None { return .None }
+    match (try zonda.doc.read_motions(m.project)) { .Ok(read) => .Some(move read), .Err(_) => .None }
+}
+
+/// What the movement of an item and the cameras do to it at the playhead: nothing without any.
+fn pose_now(desk: zonda_ui.Desk, composition_id: str, track_id: str, id: str) -> zonda.doc.MotionPose { pose_by(motions_of(desk), desk, composition_id, track_id, id) }
+
+/// The same by what was read already.
+priv fn pose_by(read: Option<zonda.doc.ReadMotions>, desk: zonda_ui.Desk, composition_id: str, track_id: str, id: str) -> zonda.doc.MotionPose {
     let none = zonda.doc.MotionPose {}
+    let .Some(motions) = read else { return none }
     let .Some(m) = desk.mirror else { return none }
-    if m.project.ext.get_view(zonda.doc.MOTION_EXT_NAMESPACE) is .None { return none }
     let .Some(comp) = m.project.compositions.get_view(composition_id) else { return none }
     let .Timed { timeline } = comp.body else { return none }
-    match (try zonda.doc.motion_at(m.project, composition_id, moving(track_id, id), player.seen_at(desk.playhead, timeline.duration), .Built_in)) { .Ok(.Some(pose)) => pose, _ => none }
+    match (try motions.at(m.project, composition_id, moving(track_id, id), player.seen_at(desk.playhead, timeline.duration), .Built_in)) { .Ok(.Some(pose)) => pose, _ => none }
 }
 
 /// A shape over the film as a layer.
@@ -66,6 +76,9 @@ fn film_shape(of: zonda.doc.TimedShapeLayer) -> zonda.doc.Layer {
         transform: of.transform, content: .Shape(of.shape.clone())
     }
 }
+
+/// The shape as its keyframes have it at a tick of the film.
+fn shape_seen(of: zonda.doc.TimedShapeLayer, at: zonda.time.Ticks) -> zonda.doc.TimedShapeLayer { match (try of.at_tick(at)) { .Ok(seen) => seen, .Err(_) => of.clone() } }
 
 /// A text over the film as a layer that says and looks like what is drawn.
 fn film_text(project: zonda.doc.Project, of: zonda.doc.TimedTextLayer) -> Option<zonda.doc.Layer> {
@@ -87,23 +100,25 @@ fn film_page(desk: zonda_ui.Desk) -> Option<(str, zonda.doc.Page)> {
         .Timed { timeline } => {
             let at = player.seen_at(desk.playhead, timeline.duration).value
             let layers: Vec<zonda.doc.Layer> = []
+            let motions = motions_of(desk)
             for track in timeline.tracks {
                 if !track.visible || track.kind == .Caption { continue }
                 for c in track.clips {
                     if at < c.timeline_in.value || at >= c.timeline_in.value + c.duration.value || c.opacity <= 0.0 { continue }
-                    layers.push(zonda.doc.Layer { id: clip_key(track.id, c.id), name: c.name.clone(), visible: true, opacity: c.opacity, transform: pose_now(desk, comp_id, track.id, c.id).of(c.transform), content: .Image { media_id: c.media_id.clone() } })
+                    layers.push(zonda.doc.Layer { id: clip_key(track.id, c.id), name: c.name.clone(), visible: true, opacity: c.opacity, transform: pose_by(motions, desk, comp_id, track.id, c.id).of(c.transform), content: .Image { media_id: c.media_id.clone() } })
                 }
             }
             for one in m.project.timed_shapes_for(comp_id) {
-                if !one.visible || one.opacity <= 0.0 || at < one.timeline_in.value || at >= one.timeline_in.value + one.duration.value { continue }
-                let layer = film_shape(one)
-                layer.transform = pose_now(desk, comp_id, zonda_ui.panels.timeline.SHAPE_TRACK_ID, one.id).of(one.transform)
+                // One that keyframes make invisible for now can still be taken hold of.
+                if !one.visible || one.opacity <= 0.0 && one.keyframes.opacity.is_empty() || at < one.timeline_in.value || at >= one.timeline_in.value + one.duration.value { continue }
+                let layer = film_shape(shape_seen(one, zonda.time.Ticks.new(at)))
+                layer.transform = pose_by(motions, desk, comp_id, zonda_ui.panels.timeline.SHAPE_TRACK_ID, one.id).of(layer.transform)
                 layers.push(layer)
             }
             for one in m.project.timed_texts_for(comp_id) {
                 if !one.visible || one.opacity <= 0.0 || at < one.timeline_in.value || at >= one.timeline_in.value + one.duration.value { continue }
                 let .Some(layer) = film_text(m.project, one) else { continue }
-                layer.transform = pose_now(desk, comp_id, zonda_ui.panels.timeline.TEXT_TRACK_ID, one.id).of(one.transform)
+                layer.transform = pose_by(motions, desk, comp_id, zonda_ui.panels.timeline.TEXT_TRACK_ID, one.id).of(one.transform)
                 layers.push(layer)
             }
             .Some((comp_id, zonda.doc.Page { id: FILM_PAGE, name: comp.name.clone(), width: timeline.width, height: timeline.height, background: timeline.background, layers }))
@@ -172,6 +187,10 @@ pub fn State.tend_film(mut s: State, desk: zonda_ui.Desk, plays: bool) -> bool {
 fn State.note_pose(mut s: State, desk: zonda_ui.Desk) -> bool {
     let held: Option<(str, str, str)> = if s.manipulation.active_drag is .Some(drag) && clip_of_key(drag.layer_id) is .Some((track_id, id)) { .Some((drag.composition_id.clone(), track_id, id)) } else { .None }
     s.held_pose = if held is .Some((composition_id, track_id, id)) { pose_now(desk, composition_id, track_id, id) } else { zonda.doc.MotionPose {} }
+    s.held_tick = if held is .Some((composition_id, track_id, id)) && is_shape_key(track_id) && desk.mirror is .Some(m) && zonda_ui.panels.timeline.get_timed_timeline(m.project, composition_id) is .Some(timeline) && zonda_ui.panels.timeline.find_shape(m.project, composition_id, id) is .Some(shape) {
+        // After the end of the film its last picture is seen, and that is what is pulled.
+        zonda_ui.panels.timeline.key_tick(shape, std.num.min(desk.playhead, timeline.duration))
+    } else { .None }
     true
 }
 
@@ -189,11 +208,47 @@ priv fn pull_command(drag: zonda.canvas_math.ActiveLayerDrag, pose: zonda.doc.Mo
     .Some(.UpdateTimedText { composition_id, text_id: clip_id, transform, style: .Some(zonda.doc.TextStyle { max_width: .Some(wrap.max_width), ..own.style.clone() }) })
 }
 
+/// What puts a shape with keyframes where it was pulled to at tick `at` of it: a keyframe there for what keyframes move,
+/// and another value of its own for the rest. None: nothing moves it by keyframes.
+priv fn pull_keyframes(drag: zonda.canvas_math.ActiveLayerDrag, pose: zonda.doc.MotionPose, at: Option<zonda.time.Ticks>, desk: zonda_ui.Desk) -> Option<Vec<zonda.proto.Command>> {
+    let .Some((track_id, id)) = clip_of_key(drag.layer_id) else { return .None }
+    let .Some(tick) = at else { return .None }
+    let .Some(m) = desk.mirror else { return .None }
+    if !is_shape_key(track_id) { return .None }
+    let .Some(shape) = zonda_ui.panels.timeline.find_shape(m.project, drag.composition_id, id) else { return .None }
+    let k = shape.keyframes
+    if k.x.is_empty() && k.y.is_empty() && k.scale_x.is_empty() && k.scale_y.is_empty() && k.rotation.is_empty() { return .None }
+    let (from, to) = (pose.back(drag.start_transform), pose.back(drag.preview_transform))
+    let commands: Vec<zonda.proto.Command> = []
+    let own = shape.transform
+    for (a, b, was, now) in [(zonda.doc.ShapeProperty.X, zonda.doc.ShapeProperty.Y, (from.x, from.y), (to.x, to.y)), (.ScaleX, .ScaleY, (from.scale_x, from.scale_y), (to.scale_x, to.scale_y))] {
+        let is_place = a is .X
+        let (first, second) = (std.f32.abs(now.0 - was.0) > zonda.canvas_math.DRAG_COMMIT_EPSILON, std.f32.abs(now.1 - was.1) > zonda.canvas_math.DRAG_COMMIT_EPSILON)
+        if !first && !second { continue }
+        // A place, like a size, is one thing: where both of its numbers have keyframes, both get one here.
+        if !k.keys(a).is_empty() && (first || !k.keys(b).is_empty()) { commands.push(zonda_ui.panels.timeline.set_key(drag.composition_id, shape, a, tick, .Number { value: now.0 })) }
+        else if first { if is_place { own.x = now.0 } else { own.scale_x = now.0 } }
+        if !k.keys(b).is_empty() && (second || !k.keys(a).is_empty()) { commands.push(zonda_ui.panels.timeline.set_key(drag.composition_id, shape, b, tick, .Number { value: now.1 })) }
+        else if second { if is_place { own.y = now.1 } else { own.scale_y = now.1 } }
+    }
+    // The nearest way round from where it is, so that whole turns before it stay.
+    let turned = zonda.canvas_math.normalize_deg((to.rotation_deg - from.rotation_deg).to_f64()).to_f32()
+    if std.f32.abs(turned) > zonda.canvas_math.DRAG_COMMIT_EPSILON {
+        if k.rotation.is_empty() { own.rotation_deg = to.rotation_deg }
+        else { commands.push(zonda_ui.panels.timeline.set_key(drag.composition_id, shape, .Rotation, tick, .Number { value: from.rotation_deg + turned })) }
+    }
+    if own != shape.transform { commands.push(.UpdateTimedShape { composition_id: drag.composition_id.clone(), shape_id: id, transform: .Some(own) }) }
+    .Some(commands)
+}
+
 /// A clip was pulled and is let go: one change, and one step to undo.
 fn State.finish_film_pull(mut s: State, drag: zonda.canvas_math.ActiveLayerDrag, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     let _ = s.manipulation.cancel_drag()
     if drag.preview_wrap is .None && !zonda.canvas_math.transform_exceeds_epsilon(drag.start_transform, drag.preview_transform) { return }
-    let .Some(command) = pull_command(drag, s.held_pose, desk) else { return }
+    let commands: Vec<zonda.proto.Command> = []
+    if pull_keyframes(drag, s.held_pose, s.held_tick, desk) is .Some(keyed) { commands = keyed }
+    else if pull_command(drag, s.held_pose, desk) is .Some(command) { commands.push(command) }
+    if commands.is_empty() { return }
     let of_layer = clip_of_key(drag.layer_id) is .Some((track_id, _)) && zonda_ui.panels.timeline.is_over_film(track_id)
     let label = desk.say(match drag.mode {
         .Move => if of_layer { "canvas-tx-move-layer" } else { "canvas-tx-move-clip" }
@@ -202,7 +257,7 @@ fn State.finish_film_pull(mut s: State, drag: zonda.canvas_math.ActiveLayerDrag,
         .Rotate => if of_layer { "canvas-tx-rotate-layer" } else { "canvas-tx-rotate-clip" }
     })
     let made = try {
-        zonda.proto.Transaction.single(label, move command)?.to_json_pretty()?
+        zonda.proto.Transaction.new(label, move commands)?.to_json_pretty()?
     }
     let .Ok(transaction) = move made else { return }
     s.pending_layer_preview = .Some(PendingLayerPreview { composition_id: drag.composition_id.clone(), page_id: FILM_PAGE, layer_id: drag.layer_id.clone(), transform: drag.preview_transform, wrap: drag.preview_wrap })

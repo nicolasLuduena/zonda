@@ -172,3 +172,136 @@ test "a text that is dragged while it slides in goes where the hand takes it, an
     clm_assert_approx(rest.y, shown.transform.y, 0.01)
     clm_assert_approx(rest.scale_x, shown.transform.scale_x, 0.001)
 }
+
+/// `film_that_moves`, its shape without movement and with these keyframes, picked, and the playhead at 1 s.
+priv fn film_with_keyframes(keyframes: zonda.doc.ShapeKeyframes, motion: bool = false) -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails { zonda.i18n.Error, zonda.doc.DocError, zonda.time.TimeError } {
+    let stage = film_that_moves()?
+    let .Some(m) = stage.app.desk.mirror else { return stage }
+    let project = m.project.clone()
+    let shape = project.timed_shapes_for("comp-canvas")[0].clone()
+    project.timed_shapes.insert("comp-canvas", [zonda.doc.TimedShapeLayer { keyframes: keyframes.clone(), ..shape }])
+    if !motion { let _ = project.ext.remove(zonda.doc.MOTION_EXT_NAMESPACE) }
+    project.timed_texts = Map.new()
+    clm_sync_project(mut stage, project, 3)?
+    stage.app.panels.timeline.selected_clip = .Some(zonda_ui.panels.timeline.SelectedTimelineClip { track_id: zonda_ui.panels.timeline.SHAPE_TRACK_ID, clip_id: "one", is_audio: false })
+    stage.app.do_ask(.Timeline, .Seek { ticks: zonda.time.TICKS_PER_SECOND, settled: true })
+    stage.app.settle()
+    stage.app.errands.clear()
+    rot_draw(mut stage)
+    stage
+}
+
+priv fn sec_key(seconds: i64, value: f32, interpolation: zonda.doc.Interpolation = .Linear) -> zonda.doc.Keyframe<f32> { zonda.doc.Keyframe { at: zonda.time.Ticks.new(seconds * zonda.time.TICKS_PER_SECOND), value, interpolation } }
+
+/// What a pull of the shape from where it is now to `to` makes.
+priv fn pulled_shape(stage: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, change: |zonda.doc.Transform2D| -> zonda.doc.Transform2D) -> Vec<zonda.proto.Command> {
+    let .Some((_, page)) = film_page(stage.app.desk) else { return [] }
+    let layer = page.layers[0].clone()
+    let drag = zonda.canvas_math.ActiveLayerDrag { composition_id: "comp-canvas", page_id: FILM_PAGE, layer_id: layer.id.clone(), mode: .Move, natural_size: [200.0f32, 100.0], start_canvas_point: [0.0f32, 0.0], start_transform: layer.transform, preview_transform: change(layer.transform), moved: true }
+    pull_keyframes(drag, pose_now(stage.app.desk, "comp-canvas", zonda_ui.panels.timeline.SHAPE_TRACK_ID, "one"), .Some(stage.app.desk.playhead), stage.app.desk) ?? []
+}
+
+test "a shape with keyframes has its handles where it is drawn, and a pull changes only the moment of the playhead" {
+    let stage = film_with_keyframes(zonda.doc.ShapeKeyframes { x: [sec_key(0, 200.0, .EaseOut), sec_key(2, 400.0)], y: [sec_key(0, 100.0, .EaseOut), sec_key(2, 200.0)] })?
+    let .Some((_, page)) = film_page(stage.app.desk) else { assert false; return }
+    let seen = page.layers[0].transform
+    let .Some(m) = stage.app.desk.mirror else { assert false; return }
+    let now = m.project.timed_shapes_for("comp-canvas")[0].at_tick(stage.app.desk.playhead)?.transform
+    assert seen == now && seen.x > 300.0 && seen.x < 400.0
+    let handle = hdl_press(mut stage, "canvas-handle-bottom-right")?
+    hdl_to(mut stage, handle.0 - 40.0, handle.1 - 10.0)
+    let .Some(shown) = stage.app.panels.canvas.pulled_clip() else { assert false; return }
+    // The film may go on to another moment while the hand holds it.
+    stage.app.do_ask(.Timeline, .Seek { ticks: 100, settled: true })
+    stage.app.settle()
+    hdl_up(mut stage, handle.0 - 40.0, handle.1 - 10.0)
+    let made = clm_take_edit_transactions(mut stage)?
+    assert made.len() == 1 && made[0].commands.len() == 3
+    for (i, property, value) in [(0u64, zonda.doc.ShapeProperty.X, shown.transform.x), (1, .Y, shown.transform.y)] {
+        let .SetTimedShapeKeyframe { property: which, at, value: .Number { value: to }, interpolation, .. } = made[0].commands[i] else { assert false; return }
+        assert which == property && at.value == zonda.time.TICKS_PER_SECOND && interpolation is .EaseOut
+        clm_assert_approx(to, value, 0.01)
+    }
+    // Its size has no keyframes, so that is another one all along, and its own place stays.
+    let .UpdateTimedShape { transform: .Some(own), .. } = made[0].commands[2] else { assert false; return }
+    assert own.x == 320.0 && own.y == 180.0 && own.scale_x < 1.0 && own.rotation_deg == 20.0
+}
+
+test "a pull writes a place as a whole, leaves what it doesn't change alone, and keeps whole turns" {
+    let stage = film_with_keyframes(zonda.doc.ShapeKeyframes { x: [sec_key(1, 200.0, .Hold)], y: [sec_key(0, 100.0), sec_key(2, 200.0)], rotation: [sec_key(0, 0.0), sec_key(2, 1500.0)] }, true)?
+    let across = pulled_shape(stage) { t => zonda.doc.Transform2D { x: t.x + 30.0, ..t } }
+    assert across.len() == 2 && across[0] is .SetTimedShapeKeyframe { property: .X, value: .Number { value: x }, interpolation: .Hold, .. } && std.f32.abs(x - 230.0) < 0.01
+    assert across[1] is .SetTimedShapeKeyframe { property: .Y, value: .Number { value: y }, .. } && std.f32.abs(y - 150.0) < 0.01
+    // One number that has no keyframes changes alone, though the other one has some, and the other way round.
+    for (keyframes, property) in [(zonda.doc.ShapeKeyframes { x: [sec_key(0, 100.0), sec_key(2, 200.0)], scale_x: [sec_key(0, 1.0), sec_key(2, 2.0)] }, zonda.doc.ShapeProperty.X), (zonda.doc.ShapeKeyframes { y: [sec_key(0, 100.0), sec_key(2, 200.0)], scale_y: [sec_key(0, 1.0), sec_key(2, 2.0)] }, .Y)] {
+        let one = film_with_keyframes(keyframes)?
+        let is_x = property is .X
+        let off = pulled_shape(one) { t => if is_x { zonda.doc.Transform2D { y: t.y + 50.0, scale_y: t.scale_y * 2.0, ..t } } else { zonda.doc.Transform2D { x: t.x + 50.0, scale_x: t.scale_x * 2.0, ..t } } }
+        assert off.len() == 1 && off[0] is .UpdateTimedShape { transform: .Some(own), .. } && own == (if is_x { zonda.doc.Transform2D { x: 320.0, y: 230.0, scale_x: 1.0, scale_y: 2.0, rotation_deg: 20.0 } } else { zonda.doc.Transform2D { x: 370.0, y: 180.0, scale_x: 2.0, scale_y: 1.0, rotation_deg: 20.0 } })
+        let along = pulled_shape(one) { t => if is_x { zonda.doc.Transform2D { x: t.x + 50.0, ..t } } else { zonda.doc.Transform2D { y: t.y + 50.0, ..t } } }
+        assert along.len() == 1 && along[0] is .SetTimedShapeKeyframe { property: which, value: .Number { value }, .. } && which == property && std.f32.abs(value - 200.0) < 0.01
+    }
+    // Two turns and 30 degrees: ten more, and not two turns back.
+    let round = pulled_shape(stage) { t => zonda.doc.Transform2D { rotation_deg: 40.0, ..t } }
+    assert round.len() == 1 && round[0] is .SetTimedShapeKeyframe { property: .Rotation, value: .Number { value: deg }, .. } && std.f32.abs(deg - 760.0) < 0.01
+    // The movement on top is no part of what is kept.
+    let larger = pulled_shape(stage) { t => zonda.doc.Transform2D { scale_x: t.scale_x * 2.0, scale_y: t.scale_y * 2.0, ..t } }
+    assert larger.len() == 1 && larger[0] is .UpdateTimedShape { transform: .Some(own), .. } && std.f32.abs(own.scale_x - 2.0) < 0.001 && own.x == 320.0 && own.rotation_deg == 20.0
+}
+
+test "a shape that keyframes hide for now can still be taken hold of" {
+    let stage = film_with_keyframes(zonda.doc.ShapeKeyframes { opacity: [sec_key(0, 0.0), sec_key(1, 0.0), sec_key(3, 1.0)] })?
+    let .Some((_, page)) = film_page(stage.app.desk) else { assert false; return }
+    assert page.layers.len() == 1 && page.layers[0].opacity == 0.0
+}
+
+test "the button that rotates a shape with keyframes sets the turn at the playhead and nothing else" {
+    let stage = film_with_keyframes(zonda.doc.ShapeKeyframes { x: [sec_key(0, 200.0)], rotation: [sec_key(0, 0.0, .EaseOut), sec_key(2, 80.0)] })?
+    let from = rot_middle(mut stage, zonda.canvas_math.SELECTION_BOUNDS_KEY)?
+    let at = hdl_press(mut stage, ROTATE_KEY)?
+    let to = rot_around(from, at, 30.0)
+    hdl_to(mut stage, to.0, to.1)
+    let .Some(shown) = stage.app.panels.canvas.pulled_clip() else { assert false; return }
+    hdl_up(mut stage, to.0, to.1)
+    let made = clm_take_edit_transactions(mut stage)?
+    assert made.len() == 1 && made[0].commands.len() == 1
+    let .SetTimedShapeKeyframe { property: .Rotation, at: tick, value: .Number { value }, interpolation: .EaseOut, .. } = made[0].commands[0] else { assert false; return }
+    // It was at 70 degrees there.
+    assert tick.value == zonda.time.TICKS_PER_SECOND && std.f32.abs(value - 100.0) < 2.0
+    clm_assert_approx(value, shown.transform.rotation_deg, 0.01)
+}
+
+test "what is taken hold of with the playhead after the end of the film is the shape as it ends" {
+    let stage = film_with_keyframes(zonda.doc.ShapeKeyframes { x: [sec_key(0, 200.0), sec_key(4, 400.0)] })?
+    let (s, desk) = (stage.app.panels.canvas.clone(), stage.app.desk.clone())
+    // The player keeps to the film, so this is only so until it hears that the film is shorter now.
+    desk.playhead = zonda.time.Ticks.from_seconds(5)?
+    let .Some((_, page)) = film_page(desk) else { assert false; return }
+    let layer = page.layers[0].clone()
+    s.manipulation.active_drag = .Some(zonda.canvas_math.ActiveLayerDrag { composition_id: "comp-canvas", page_id: FILM_PAGE, layer_id: layer.id.clone(), mode: .Move, natural_size: [200.0f32, 100.0], start_canvas_point: [0.0f32, 0.0], start_transform: layer.transform, preview_transform: layer.transform, moved: false })
+    assert s.note_pose(desk) && s.held_tick == .Some(zonda.time.Ticks.from_seconds(4)?)
+}
+
+test "under a camera a shape has its handles where it is seen, and goes where the hand takes it" {
+    let stage = film_with_keyframes(zonda.doc.ShapeKeyframes {})?
+    let .Some(m) = stage.app.desk.mirror else { assert false; return }
+    let project = m.project.clone()
+    let ext = zonda.doc.AppliedCameraExt {}
+    // Twice as close, and looking to the right.
+    ext.set("comp-canvas", .None, .Some(zonda.doc.CameraMotion { keyframes: zonda.doc.CameraKeyframes { x: [sec_key(0, 40.0)], scale: [sec_key(0, 2.0)], rotation: [sec_key(0, 90.0)] } }))
+    if ext.to_ext_value()? is .Some(json) { project.ext.insert(zonda.doc.CAMERA_EXT_NAMESPACE.clone(), json) }
+    clm_sync_project(mut stage, project, 4)?
+    stage.app.settle()
+    let .Some((_, page)) = film_page(stage.app.desk) else { assert false; return }
+    let seen = page.layers[0].transform
+    clm_assert_approx(seen.scale_x, 2.0, 0.001)
+    clm_assert_approx(seen.rotation_deg, -70.0, 0.001)
+    // The camera is turned to the right, so its down is the film's left, half as far.
+    let layer = page.layers[0].clone()
+    let drag = zonda.canvas_math.ActiveLayerDrag { composition_id: "comp-canvas", page_id: FILM_PAGE, layer_id: layer.id.clone(), mode: .Move, natural_size: [200.0f32, 100.0], start_canvas_point: [0.0f32, 0.0], start_transform: seen, preview_transform: zonda.doc.Transform2D { y: seen.y + 40.0, ..seen }, moved: true }
+    let .Some(.UpdateTimedShape { transform: .Some(rest), .. }) = pull_command(drag, pose_now(stage.app.desk, "comp-canvas", zonda_ui.panels.timeline.SHAPE_TRACK_ID, "one"), stage.app.desk) else { assert false; return }
+    clm_assert_approx(rest.x, 300.0, 0.01)
+    clm_assert_approx(rest.y, 180.0, 0.01)
+    clm_assert_approx(rest.scale_x, 1.0, 0.001)
+    clm_assert_approx(rest.rotation_deg, 20.0, 0.001)
+}

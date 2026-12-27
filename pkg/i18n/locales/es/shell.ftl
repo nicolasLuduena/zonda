@@ -248,6 +248,7 @@ time-travel-filter-auto = Tu IA ({ $count })
 time-travel-kind-named = Tú
 time-travel-kind-auto = Tu IA
 time-travel-restore-tooltip = Volver a esta versión. Puedes deshacerlo.
+time-travel-restoring = Volviendo…
 time-travel-empty = Aún no hay versiones. Guarda una, o pídele un cambio a tu IA.
 time-travel-created-notice = Guardada: { $label }
 time-travel-restored-notice = Volviste a: { $label }
@@ -481,6 +482,17 @@ copy-doc-recoverable-copy-btn = Copiar texto
 copy-doc-recoverable-discard-btn = Descartar borrador
 copy-doc-recoverable-copy-failed = No se pudo copiar el borrador. Inténtalo de nuevo o selecciona el texto y cópialo.
 copy-doc-save-refused-other-project = No se guardó: «{ $project }» ya no era el proyecto abierto. Tu texto se conserva allí como borrador sin guardar. Abre «{ $project }» para guardarlo.
+copy-doc-close-warning-title = Se perderá texto sin guardar
+copy-doc-close-warning-body = { $count ->
+    [one] Tienes { $count } borrador sin guardar que no se pudo guardar para recuperación. Si cierras Zonda ahora, se perderá.
+   *[other] Tienes { $count } borradores sin guardar que no se pudieron guardar para recuperación. Si cierras Zonda ahora, se perderán.
+}
+copy-doc-close-warning-projects = { $count ->
+    [one] Proyecto: { $projects }
+   *[other] Proyectos: { $projects }
+}
+copy-doc-close-warning-go-back-btn = Volver
+copy-doc-close-warning-discard-btn = Descartar y cerrar
 copy-doc-editor-placeholder = Escribe las palabras que lo acompañan…
 copy-doc-editor-aria-label = Texto de la publicación
 copy-doc-guides-heading = Límites de caracteres
@@ -511,6 +523,8 @@ copy-doc-err-invalid-deliverable = El texto pertenece a algo con un nombre no v�
 copy-doc-err-deliverable-not-found = Aquello a lo que pertenece este texto ya no está en el proyecto.
 copy-doc-err-invalid-language = El idioma del texto no es válido.
 copy-doc-err-path-allocation-failed = No se encontró un nombre de archivo libre en docs/ para el texto.
+copy-doc-err-invalid-project = La carpeta del proyecto abierto no es válida.
+copy-doc-err-invalid-template = La plantilla elegida no es válida.
 copy-guide-name-tiktok = Texto TikTok
 copy-guide-name-instagram-reels = Instagram Reels
 copy-guide-name-youtube-shorts = YouTube Shorts
@@ -649,6 +663,7 @@ transcript-err-word-out-of-range = La palabra { $index } no existe: hay { $count
 transcript-err-cannot-delete-all = No puedes cortar las { $count } palabras. Deja al menos una.
 transcript-err-no-removable-ranges = Estas palabras ocupan todo el vídeo, así que no hay nada que cortar.
 transcript-err-exceeds-duration = Las palabras siguen después de que acabe el vídeo.
+transcript-err-trimmed-or-retimed = Este clip está recortado al principio, estas palabras quedaron fuera o va a otra velocidad. Aquí no se pueden cortar.
 transcript-err-shared-across-compositions = La transcripción { $transcript } también se usa en { $other }, y un corte la estropearía.
 transcript-err-protocol = No se pudo hacer el corte: { $reason }
 transcript-err-stale-project = Se abrió otro proyecto antes de hacer el corte.
@@ -979,6 +994,8 @@ left-tab-brand = Marca
 left-heading-outputs = Salidas
 left-pane-hide = Ocultar el panel izquierdo
 left-pane-show = Mostrar el panel izquierdo
+right-pane-hide = Ocultar el panel derecho
+right-pane-show = Mostrar el panel derecho
 switcher-open-tooltip = Cambiar de proyecto, empezar uno o abrir una carpeta
 stage-empty-button = Crear o abrir proyecto
 skills-open-tooltip = Lo que la IA sabe hacer
@@ -1431,6 +1448,32 @@ edit-move-zoom-out = Alejar
 edit-move-pan-left = Paneo izq.
 edit-move-pan-right = Paneo der.
 edit-move-length = Duración
+# La cámara de una película o de un clip.
+edit-camera = Cámara
+edit-tx-camera = Cambiar la cámara
+edit-camera-hint = Cómo se ve toda la película. Los subtítulos quedan en su lugar.
+edit-camera-move = Movimiento de cámara
+edit-camera-zoom-in = Acercar
+edit-camera-zoom-out = Alejar
+edit-camera-pan-left = A izquierda
+edit-camera-pan-right = A derecha
+edit-camera-pan-up = Hacia arriba
+edit-camera-pan-down = Hacia abajo
+edit-camera-by-hand = Fotogramas clave
+edit-camera-hand = Pulso de la cámara
+edit-camera-handheld = En mano
+edit-camera-sway = Vaivén
+edit-camera-period = Cada vaivén dura
+edit-camera-reseed = Otro vaivén
+edit-camera-x = Hacia la derecha
+edit-camera-y = Hacia abajo
+edit-camera-zoom = Zoom
+edit-camera-key = Fotograma clave aquí
+edit-camera-key-add = Añadir un fotograma clave de cámara
+edit-camera-key-remove = Quitar el fotograma clave de cámara
+edit-camera-key-before = Al fotograma clave anterior
+edit-camera-key-after = Al fotograma clave siguiente
+edit-camera-outside = Lleva el cabezal sobre el clip para cambiar su cámara.
 # What becomes of words that somebody else changed, or that could not be saved.
 words-changed-meanwhile = Este texto cambió mientras escribías. Se guardará el tuyo.
 words-kept-over-other = Este texto cambió mientras escribías. Se guardó el tuyo.
@@ -1526,6 +1569,22 @@ brand-uses = { $count ->
 brand-uses-many = Se usa en { $count } sitios. Son demasiados para quitarlo de una vez: cambia antes algunos de ellos.
 brand-logo-gone = No se encuentra la imagen del logo. Vuelve a localizar el archivo en Medios, o pulsa Cambiar para elegir otra.
 brand-logo-find = Buscarla en Medios
+# Kits de marca (#214)
+brand-kits-new = Nuevo
+brand-kits-in-use = En uso
+brand-kits-in-use-changed = En uso, modificado
+brand-kits-source-builtin = Viene con Zonda
+brand-kits-source-global = Todos los proyectos
+brand-kits-source-project = Este proyecto
+brand-kits-use-item = Usar { $name }
+brand-kits-new-copy = Copiar en este proyecto
+brand-kits-new-copy-hint = Guarda los colores, tipografías, logo y voz en uso como un kit para este proyecto.
+brand-kits-new-ai = Pedir a la IA que cree uno
+brand-kits-new-ai-prompt = Crea un kit de marca a partir de
+brand-kits-copy-name = Copia de { $name }
+brand-kits-copy-default-name = Marca del proyecto
+brand-kits-copy-failed = No se pudo guardar el kit de marca: { $reason }
+brand-kits-copy-saved = Se guardó «{ $name }» en este proyecto.
 # The sizes that Zonda brings itself. Those of plugins keep their own names.
 size-name-9-16 = Vídeo vertical (9:16)
 size-name-4-5 = Publicación vertical (4:5)
@@ -1682,6 +1741,7 @@ settings-shortcut-redo = Rehacer
 settings-shortcut-back = Cerrar, cancelar o soltar
 settings-shortcut-rename = Cambiar el nombre de un resultado o un chat
 settings-shortcut-left-pane = Mostrar u ocultar el panel izquierdo
+settings-shortcut-right-pane = Mostrar u ocultar el panel derecho
 settings-shortcut-export = Exportar
 settings-shortcut-versions = Versiones guardadas
 settings-shortcut-image = Generar una imagen
@@ -1836,6 +1896,48 @@ settings-plugins-why-link = { $file } lleva fuera de su carpeta. Pon ahí el arc
 settings-plugins-why-many = Hay demasiados archivos en { $file }, así que algunos quedaron afuera.
 settings-plugins-why-closed = No se puede abrir { $file }. Comprueba que tienes permiso para leerlo.
 settings-plugins-why-other = No se puede usar { $file }.
+
+# Going back, and an app that went away
+chat-going-before = También se deshacen los pedidos y cambios posteriores, incluso los tuyos. Con Ctrl+Z vuelven.
+chat-going-after = Se deshace todo lo que vino después de este pedido, incluso tus cambios. Con Ctrl+Z vuelve.
+chat-going-back-yes = Volver atrás
+chat-turn-undone = { $summary } · Deshecho
+chat-permission-not-taken = Tu respuesta no llegó. Si la IA sigue preguntando, responde otra vez.
+chat-offline = Zonda no está conectado, así que ahora no se puede enviar nada. Lo que escribas se queda aquí.
+chat-reconnect = Volver a conectar
+chat-reconnecting = Conectando…
+chat-send-offline = Vuelve a conectar para enviarlo
+
+# Keyframes of the shapes over a film: diamonds in the timeline, and what Edit has for them.
+keyframe-heading = Fotogramas clave
+keyframe-position = Posición
+keyframe-label = Fotograma clave en { $at }: { $what }
+keyframe-tip = Pulsa para ir ahí. Arrástralo a otro momento, o muévelo fotograma a fotograma (← →). Supr lo quita.
+keyframe-drag = Fotograma clave en { $at }
+keyframe-remove = Quitar fotograma clave
+keyframe-remove-tip = Quitar el fotograma clave elegido (Supr)
+keyframe-add-one = Añadir un fotograma clave: { $name }
+keyframe-remove-one = Quitar el fotograma clave: { $name }
+keyframe-hint = Añade un fotograma clave donde está el cabezal, mueve el cabezal y cambia el valor.
+keyframe-outside = Lleva el cabezal sobre la forma para cambiar sus fotogramas clave.
+keyframe-width = Ancho
+keyframe-height = Alto
+keyframe-ease = Hasta el siguiente fotograma clave
+keyframe-ease-linear = Lineal
+keyframe-ease-hold = Mantener
+keyframe-ease-in = Entrada suave
+keyframe-ease-out = Salida suave
+keyframe-ease-in-out = Ambas suaves
+keyframe-ease-bezier = Bézier cúbica
+keyframe-bezier-x1 = Inicio, tiempo
+keyframe-bezier-y1 = Inicio, valor
+keyframe-bezier-x2 = Final, tiempo
+keyframe-bezier-y2 = Final, valor
+keyframe-tx-add = Añadir fotograma clave
+keyframe-tx-change = Cambiar fotograma clave
+keyframe-tx-move = Mover fotograma clave
+keyframe-tx-remove = Quitar fotograma clave
+keyframe-tx-ease = Cambiar suavizado
 
 # Canción guía (reels)
 timeline-use-song = Usar una canción

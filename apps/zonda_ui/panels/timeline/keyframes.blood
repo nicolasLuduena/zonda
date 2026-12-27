@@ -1,0 +1,252 @@
+/// The keyframes of the shapes over a film, as diamonds on their bars. All properties that have one at the same tick
+/// share a diamond: it is picked, pulled to another moment and removed with all of them. Each property alone is for the
+/// Inspector.
+namespace zonda_ui.panels.timeline
+
+/// Properties that are changed together, and called by one name.
+@derive(Copy, Eq, Show)
+pub enum KeyGroup { Position, Size, Rotation, Opacity, Fill, StrokeWidth, CornerRadius }
+
+pub const KEY_GROUPS: [KeyGroup; 7] = [.Position, .Size, .Rotation, .Opacity, .Fill, .StrokeWidth, .CornerRadius]
+
+pub fn KeyGroup.properties(g: KeyGroup) -> Vec<zonda.doc.ShapeProperty> {
+    match g {
+        .Position => [zonda.doc.ShapeProperty.X, .Y]
+        .Size => [zonda.doc.ShapeProperty.ScaleX, .ScaleY]
+        .Rotation => [zonda.doc.ShapeProperty.Rotation]
+        .Opacity => [zonda.doc.ShapeProperty.Opacity]
+        .Fill => [zonda.doc.ShapeProperty.FillColor]
+        .StrokeWidth => [zonda.doc.ShapeProperty.StrokeWidth]
+        .CornerRadius => [zonda.doc.ShapeProperty.CornerRadius]
+    }
+}
+
+pub fn KeyGroup.label_key(g: KeyGroup) -> str {
+    match g {
+        .Position => "keyframe-position"
+        .Size => "inspector-scale-label"
+        .Rotation => "inspector-rotation-label"
+        .Opacity => "inspector-opacity-label"
+        .Fill => "inspector-shape-fill-label"
+        .StrokeWidth => "inspector-shape-stroke-width-label"
+        .CornerRadius => "inspector-shape-corner-radius-label"
+    }
+}
+
+/// The diamond that is picked: that of a shape at a tick of it.
+@derive(Eq, Show)
+pub struct PickedKey { pub shape_id: str, pub at: zonda.time.Ticks }
+
+/// A diamond that is being pulled, and the tick where it would go.
+@derive(Eq, Show)
+pub struct KeyDrag { shape_id: str, at: zonda.time.Ticks, to: zonda.time.Ticks, moved: bool = false }
+
+/// Where the playhead is in the shape, counted as its keyframes are. None: outside of it.
+pub fn key_tick(shape: zonda.doc.TimedShapeLayer, playhead: zonda.time.Ticks) -> Option<zonda.time.Ticks> {
+    if playhead < shape.timeline_in || playhead.value - shape.timeline_in.value > shape.duration.value { return .None }
+    .Some(zonda.time.Ticks.new(playhead.value - shape.timeline_in.value))
+}
+
+/// The ticks that have a keyframe of any property, in their order.
+pub fn key_ticks(k: zonda.doc.ShapeKeyframes) -> Vec<zonda.time.Ticks> {
+    if k.is_empty() { return [] }
+    let all: Vec<i64> = []
+    for property in zonda.doc.SHAPE_PROPERTIES { for key in k.keys(property) { all.push(key.at.value) } }
+    all.sort()
+    let out: Vec<zonda.time.Ticks> = []
+    for at in all { if out.is_empty() || out[out.len() - 1].value != at { out.push(zonda.time.Ticks.new(at)) } }
+    out
+}
+
+/// The properties that have a keyframe at this tick.
+pub fn properties_at(k: zonda.doc.ShapeKeyframes, at: zonda.time.Ticks) -> Vec<zonda.doc.ShapeProperty> {
+    let out: Vec<zonda.doc.ShapeProperty> = []
+    for property in zonda.doc.SHAPE_PROPERTIES { if k.key_at(property, at) is .Some(_) { out.push(property) } }
+    out
+}
+
+/// Sets a property at a tick. The value goes on from there as the keyframe that was there did, else as the one before.
+pub fn set_key(composition_id: str, shape: zonda.doc.TimedShapeLayer, property: zonda.doc.ShapeProperty, at: zonda.time.Ticks, value: zonda.doc.KeyframeValue) -> zonda.proto.Command {
+    let interpolation = zonda.doc.Interpolation.Linear
+    for key in shape.keyframes.keys(property) { if key.at <= at { interpolation = key.interpolation } }
+    .SetTimedShapeKeyframe { composition_id: composition_id.clone(), shape_id: shape.id.clone(), property, at, value, interpolation }
+}
+
+/// Several changes as one step to undo. None: there is none to make.
+pub fn key_changes(label: str, move commands: Vec<zonda.proto.Command>) -> Option<zonda.proto.Transaction> {
+    if commands.is_empty() { return .None }
+    match (try zonda.proto.Transaction.new(label, move commands)) { .Ok(tx) => .Some(move tx), .Err(_) => .None }
+}
+
+/// Takes the diamond at `at` to `to`. None for a locked shape, outside of the shape, and where one of its properties has a
+/// keyframe already.
+pub fn build_move_key_transaction(shape: zonda.doc.TimedShapeLayer, composition_id: str, at: zonda.time.Ticks, to: zonda.time.Ticks, tx_label: str) -> Option<zonda.proto.Transaction> {
+    if shape.locked || to == at || to < zonda.time.ZERO || to > shape.duration { return .None }
+    let commands: Vec<zonda.proto.Command> = []
+    for property in properties_at(shape.keyframes, at) {
+        if shape.keyframes.key_at(property, to) is .Some(_) { return .None }
+        commands.push(.MoveTimedShapeKeyframe { composition_id: composition_id.clone(), shape_id: shape.id.clone(), property, at, to })
+    }
+    key_changes(tx_label, move commands)
+}
+
+pub fn build_remove_key_transaction(shape: zonda.doc.TimedShapeLayer, composition_id: str, at: zonda.time.Ticks, tx_label: str) -> Option<zonda.proto.Transaction> {
+    if shape.locked { return .None }
+    let commands: Vec<zonda.proto.Command> = []
+    for property in properties_at(shape.keyframes, at) { commands.push(.RemoveTimedShapeKeyframe { composition_id: composition_id.clone(), shape_id: shape.id.clone(), property, at }) }
+    key_changes(tx_label, move commands)
+}
+
+/// A shape of the open film, and that film.
+priv fn open_shape(desk: zonda_ui.Desk, shape_id: str) -> Option<(str, zonda.doc.Timeline, zonda.doc.TimedShapeLayer)> {
+    let .Some(m) = desk.mirror else { return .None }
+    let .Some(comp_id) = desk.active_composition_id() else { return .None }
+    let .Some(timeline) = get_timed_timeline(m.project, comp_id) else { return .None }
+    let .Some(shape) = find_shape(m.project, comp_id, shape_id) else { return .None }
+    .Some((comp_id, timeline, shape))
+}
+
+/// The diamond that is picked, as long as its shape is picked too and has it.
+pub fn State.key_picked(s: State, desk: zonda_ui.Desk) -> Option<PickedKey> {
+    let .Some(key) = s.picked_key else { return .None }
+    let .Some(clip) = s.selected_clip else { return .None }
+    if clip.track_id != SHAPE_TRACK_ID || clip.clip_id != key.shape_id { return .None }
+    let .Some((_, _, shape)) = open_shape(desk, key.shape_id) else { return .None }
+    if key.at > shape.duration || properties_at(shape.keyframes, key.at).is_empty() { .None } else { .Some(key.clone()) }
+}
+
+/// Picks a diamond, and goes to its moment.
+priv fn pick_key(mut s: State, shape_id: str, at: zonda.time.Ticks, goes: bool, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let .Some((_, _, shape)) = open_shape(desk, shape_id) else { return }
+    s.select_timeline_clip(SHAPE_TRACK_ID, shape_id, false)
+    s.picked_key = .Some(PickedKey { shape_id: shape_id.clone(), at })
+    if goes { out.ask(.Seek { ticks: shape.timeline_in.value.saturating_add(at.value), settled: true }) }
+}
+
+priv fn move_key(mut s: State, shape_id: str, at: zonda.time.Ticks, to: zonda.time.Ticks, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let .Some((comp_id, _, shape)) = open_shape(desk, shape_id) else { return }
+    if dispatch_tx(TAG_KEYFRAME, build_move_key_transaction(shape, comp_id, at, to, desk.say("keyframe-tx-move")), mut out) { pick_key(mut s, shape_id, to, true, desk, mut out) }
+}
+
+priv fn remove_key(shape_id: str, at: zonda.time.Ticks, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let .Some((comp_id, _, shape)) = open_shape(desk, shape_id) else { return }
+    let _ = dispatch_tx(TAG_KEYFRAME, build_remove_key_transaction(shape, comp_id, at, desk.say("keyframe-tx-remove")), mut out)
+}
+
+/// Removes the diamond that is picked, else the clip.
+priv fn delete_picked(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if s.key_picked(desk) is .Some(key) { remove_key(key.shape_id, key.at, desk, mut out) } else { trigger_timeline_ripple_delete(mut s, desk, mut out) }
+}
+
+/// One frame earlier or later, within the shape.
+priv fn nudge_key(mut s: State, shape_id: str, at: zonda.time.Ticks, by: i64, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let .Some((_, timeline, shape)) = open_shape(desk, shape_id) else { return }
+    let to = std.num.clamp(at.value + by * edit_step_ticks(timeline.frame_rate, 1).value, 0, shape.duration.value)
+    move_key(mut s, shape_id, at, zonda.time.Ticks.new(to), desk, mut out)
+}
+
+/// `rail_w` is how wide the whole film is on the rail.
+priv fn drag_key(mut s: State, shape_id: str, at: zonda.time.Ticks, event: ui.DragEvent, rail_w: f32, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    match event.kind {
+        .Start => {
+            pick_key(mut s, shape_id, at, false, desk, mut out)
+            // One of a locked shape stays where it is, and letting go of it goes there like a press.
+            s.key_drag = if open_shape(desk, shape_id) is .Some(_) { .Some(KeyDrag { shape_id: shape_id.clone(), at, to: at }) } else { .None }
+        }
+        .Move | .End => {
+            let .Some(drag) = s.key_drag.clone() else { return }
+            if open_shape(desk, shape_id) is .Some((comp_id, timeline, shape)) && !shape.locked && std.f32.is_finite(event.dx) && rail_w > 0.0 && (drag.moved || std.f32.abs(event.dx) >= CLIP_DRAG_THRESHOLD_PT) {
+                drag.moved = true
+                let per_pt = timeline.duration.value.to_f64() / rail_w.to_f64()
+                let (first, last, was) = (shape.timeline_in.value, shape.timeline_in.value.saturating_add(shape.duration.value), shape.timeline_in.value.saturating_add(drag.at.value))
+                let raw = was.saturating_add((event.dx.to_f64() * per_pt).round().to_i64())
+                let near = std.num.max((CLIP_SNAP_PT.to_f64() * per_pt).round().to_i64(), 1)
+                let to = zonda.time.Ticks.new(snap_drag_ticks(raw, first, last, was, desk.playhead.value, edit_step_ticks(timeline.frame_rate, 1).value, near) - first)
+                // Where a keyframe of the same property is it stays at the last place that it could have.
+                if to == drag.at || build_move_key_transaction(shape, comp_id, drag.at, to, "preview") is .Some(_) { drag.to = to }
+            }
+            if event.kind is .Move { s.key_drag = .Some(move drag); return }
+            s.key_drag = .None
+            if drag.moved { move_key(mut s, shape_id, drag.at, drag.to, desk, mut out) } else { pick_key(mut s, shape_id, at, true, desk, mut out) }
+        }
+        .Cancel => { s.key_drag = .None }
+    }
+}
+
+// ---- What is seen of them
+
+/// What a diamond is pressed by, at the foot of its bar.
+priv const KEY_W: f32 = kit.SPACE_LG
+priv const KEY_H: f32 = kit.SPACE_LG
+priv const KEY_SIZE: f32 = kit.ICON_ARROW
+priv const PICKED_KEY_SIZE: f32 = kit.ICON_ROW
+/// Of diamonds that are closer than this only the first is drawn.
+priv const LEAST_KEY_GAP: f32 = kit.SPACE_XS
+
+/// The names of the diamonds of a shape begin with this. The end of a bar is found by its name, so it isn't that of a bar.
+priv fn key_name(shape_id: str, i: u64) -> str { "timeline-key-$shape_id-$i" }
+
+/// Which properties a diamond is for, in words.
+priv fn key_words(desk: zonda_ui.Desk, clip: TimelineClipView, at: zonda.time.Ticks) -> str {
+    let out = ""
+    let project = if desk.shown() is .Some(m) { m.project } else { return out }
+    let .Some(comp_id) = desk.shown_composition_id() else { return out }
+    let .Some(shape) = find_shape(project, comp_id, clip.clip_id) else { return out }
+    let there = properties_at(shape.keyframes, at)
+    for group in KEY_GROUPS {
+        if !group.properties().any(|p| there.contains(p)) { continue }
+        if out != "" { out.push(", ") }
+        out.push(desk.say(group.label_key()))
+    }
+    out
+}
+
+/// The diamonds in sight of a bar that is at `x` on the rail and `w` wide.
+priv fn view_keys(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, clip: TimelineClipView, start: i64, look: Look, x: f32, w: f32, high: f32) {
+    if clip.keys.is_empty() || w < KEY_W { return }
+    let picked = if s.key_picked(desk) is .Some(key) && key.shape_id == clip.clip_id { Option<zonda.time.Ticks>.Some(key.at) } else { Option<zonda.time.Ticks>.None }
+    let last: f32 = -LEAST_KEY_GAP
+    let on_top: Option<(u64, f32)> = .None
+    for i in 0..clip.keys.len() {
+        let at = clip.keys[i]
+        if at > clip.duration { break }
+        let shown = if s.key_drag is .Some(d) && d.moved && d.shape_id == clip.clip_id && d.at == at { d.to } else { at }
+        let place = look.part.place(start.saturating_add(shown.value))
+        if place < 0.0 || place > 1.0 { continue }
+        let here = (place * look.rail_w.to_f64()).to_f32()
+        let left = std.f32.clamp(here - KEY_W * 0.5, x, x + w - KEY_W)
+        // The picked one is over the others.
+        if picked == .Some(at) { on_top = .Some((i, left)); continue }
+        if here - last < LEAST_KEY_GAP { continue }
+        last = here
+        view_key(mut v, desk, clip, i, left, look, false, high)
+    }
+    if on_top is .Some((i, left)) { view_key(mut v, desk, clip, i, left, look, true, high) }
+}
+
+priv fn view_key(mut v: ui.View<Msg>, desk: zonda_ui.Desk, clip: TimelineClipView, i: u64, left: f32, look: Look, is_picked: bool, high: f32) {
+    let t = desk.theme
+    let at = clip.keys[i]
+    let whole_w = look.part.whole_w(look.duration, look.rail_w)
+    let shape_id = clip.clip_id.clone()
+    let name = key_name(shape_id, i)
+    let args = zonda.i18n.Args.new()
+    args.text("at", zonda_ui.panels.player.format_clock(zonda.time.Ticks.new(clip.timeline_in.value.saturating_add(at.value)), look.duration))
+    args.text("what", key_words(desk, clip, at))
+    v.row("pos-$name", ui.Box { w: .Hug, h: .Hug, style: v.style(ui.Style { pad: ui.Insets { left, top: high - CLIP_IN - KEY_H } }) }) { mut v =>
+        v.row(name, ui.Box { w: .Fixed { pt: KEY_W }, h: .Fixed { pt: KEY_H }, align: .Center, justify: .Center, style: v.style(ui.Style { radius: kit.RADIUS_SMALL }) }) { mut v =>
+            v.on_click(Msg.PickKey { shape_id: shape_id.clone(), at })
+            v.on_drag(|ev| { .Some(Msg.KeyDrag { shape_id: shape_id.clone(), at, event: ev, rail_w: whole_w }) })
+            v.on_key(.Left, ui.Mods {}, Msg.NudgeKey { shape_id: shape_id.clone(), at, by: -1 })
+            v.on_key(.Right, ui.Mods {}, Msg.NudgeKey { shape_id: shape_id.clone(), at, by: 1 })
+            v.on_key(.Delete, ui.Mods {}, Msg.RemoveKey { shape_id: shape_id.clone(), at })
+            v.on_key(.Backspace, ui.Mods {}, Msg.RemoveKey { shape_id: shape_id.clone(), at })
+            probe.name(mut v, name)
+            probe.note(mut v, .Role, "button")
+            probe.note(mut v, .Label, desk.say_with("keyframe-label", args))
+            probe.note(mut v, .Help, desk.say("keyframe-tip"))
+            v.describe(if is_picked { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+            kit.icon(mut v, "mark", .Key, if is_picked { PICKED_KEY_SIZE } else { KEY_SIZE }, if is_picked { t.accent } else { t.text_secondary })
+        }
+    }
+}

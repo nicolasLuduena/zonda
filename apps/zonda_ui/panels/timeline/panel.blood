@@ -16,6 +16,7 @@ priv const TAG_RIPPLE_DELETE: str = "timeline-ripple-delete"
 priv const TAG_PICK_SONG: str = "timeline-pick-song"
 priv const TAG_IMPORT_SONG: str = "timeline-import-song-"
 priv const TAG_USE_SONG: str = "timeline-use-song"
+priv const TAG_KEYFRAME: str = "timeline-keyframe"
 
 priv struct PendingSongImport {
     tag: str
@@ -46,6 +47,9 @@ pub struct State {
     pending_guide: Option<PendingGuidePlace> = .None
     pub active_composition_id: Option<str> = .None
     pub clip_drag: Option<ClipDragPreview> = .None
+    /// See `keyframes.blood`. `State.key_picked` says whether the diamond is still there.
+    pub picked_key: Option<PickedKey> = .None
+    pub key_drag: Option<KeyDrag> = .None
     /// The playhead is being pulled along the ruler.
     pub scrubbing: bool = false
     /// The part of the film that is seen: see `scale.blood`. No span: all of it.
@@ -345,6 +349,12 @@ pub enum Msg {
     TrimOut
     Move(i64)
     RippleDelete
+    /// What Delete does: it removes the diamond that is picked, else the clip.
+    DeletePicked
+    PickKey { shape_id: str, at: zonda.time.Ticks }
+    KeyDrag { shape_id: str, at: zonda.time.Ticks, event: ui.DragEvent, rail_w: f32 }
+    NudgeKey { shape_id: str, at: zonda.time.Ticks, by: i64 }
+    RemoveKey { shape_id: str, at: zonda.time.Ticks }
     OpenVideoGen
     /// A title at the playhead, which is picked then.
     AddText
@@ -375,6 +385,7 @@ pub fn State.select_timeline_clip(mut s: State, track_id: str, clip_id: str, is_
         clip_id: clip_id.clone(),
         is_audio,
     })
+    s.picked_key = .None
 }
 
 /// Selects a timeline clip from the Layers tree, resolving `is_audio` from `project.audio_tracks`
@@ -392,8 +403,8 @@ pub fn State.select_timeline_clip_from_tree(mut s: State, desk: zonda_ui.Desk, t
     s.select_timeline_clip(track_id, clip_id, is_audio)
 }
 
-/// Whether a clip or the playhead is being dragged.
-pub fn State.is_dragging(s: State) -> bool { s.clip_drag is .Some(_) || s.scrubbing }
+/// Whether a clip, a keyframe or the playhead is being dragged.
+pub fn State.is_dragging(s: State) -> bool { s.clip_drag is .Some(_) || s.key_drag is .Some(_) || s.scrubbing }
 
 /// Whether the open project has this clip. One that only a preview shows can't be worked on.
 priv fn is_open_clip(desk: zonda_ui.Desk, track_id: str, clip_id: str, is_audio: bool) -> bool {
@@ -442,6 +453,11 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         .TrimOut => trigger_timeline_trim_out(mut s, desk, mut out)
         .Move(direction) => trigger_timeline_move(mut s, direction, desk, mut out)
         .RippleDelete => trigger_timeline_ripple_delete(mut s, desk, mut out)
+        .DeletePicked => delete_picked(mut s, desk, mut out)
+        .PickKey { shape_id, at } => pick_key(mut s, shape_id, at, true, desk, mut out)
+        .KeyDrag { shape_id, at, event, rail_w } => drag_key(mut s, shape_id, at, event, rail_w, desk, mut out)
+        .NudgeKey { shape_id, at, by } => nudge_key(mut s, shape_id, at, by, desk, mut out)
+        .RemoveKey { shape_id, at } => remove_key(shape_id, at, desk, mut out)
         .AddText => if new_text(desk) is .Some((id, choice)) {
             s.pending_select_clip = .Some((TEXT_TRACK_ID, id))
             s.pending_select_is_audio = false
@@ -454,6 +470,7 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         }
         .CancelDrag => {
             s.clip_drag = .None
+            s.key_drag = .None
             if s.scrubbing { s.scrubbing = false; out.ask(.Seek { ticks: desk.playhead.as_i64(), settled: true }) }
         }
         .LetGo => out.ask(.LetGo)
@@ -488,6 +505,8 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             s.song_import = .None
             s.pending_guide = .None
             s.clip_drag = .None
+            s.key_drag = .None
+            s.picked_key = .None
             s.scrubbing = false
             s.last_error = .None
             reconcile_with_desk(mut s, desk)
@@ -501,12 +520,15 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
                 s.pending_select_clip = .None
                 s.pending_select_is_audio = false
                 s.clip_drag = .None
+                s.key_drag = .None
+                s.picked_key = .None
                 s.scrubbing = false
             }
             reconcile_with_desk(mut s, desk)
         }
         .Synced { .. } => {
             s.clip_drag = .None
+            s.key_drag = .None
             reconcile_with_desk(mut s, desk)
             flush_pending_guide(mut s, desk, mut out)
         }
@@ -520,6 +542,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             s.song_import = .None
             s.pending_guide = .None
             s.clip_drag = .None
+            s.key_drag = .None
         }
         .Unpicked { tag } => if tag == TAG_PICK_SONG { s.song_pick_dir = .None }
         .Picked { tag, paths } => if tag == TAG_PICK_SONG { song_file_picked(mut s, paths, desk, mut out) }
@@ -537,6 +560,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
                         s.pending_select_clip = .None
                         s.pending_select_is_audio = false
                         s.clip_drag = .None
+                        s.key_drag = .None
                         s.last_error = .Some(reason.clone())
                     }
                 }
@@ -551,6 +575,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
                 s.pending_select_clip = .None
                 s.pending_select_is_audio = false
                 s.clip_drag = .None
+                s.key_drag = .None
             }
         }
         _ => {}
@@ -565,6 +590,7 @@ priv fn is_timeline_tx_tag(tag: str) -> bool {
         || tag == TAG_RIPPLE_DELETE
         || tag == TAG_ADD_TEXT
         || tag == TAG_USE_SONG
+        || tag == TAG_KEYFRAME
 }
 
 priv fn reconcile_with_desk(mut s: State, desk: zonda_ui.Desk) {
@@ -586,6 +612,7 @@ priv fn reconcile_with_desk(mut s: State, desk: zonda_ui.Desk) {
         s.selected_clip = .None
         s.pending_select_clip = .None
         s.clip_drag = .None
+        s.key_drag = .None
         return
     }
 

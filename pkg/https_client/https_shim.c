@@ -20,25 +20,52 @@
 //     (aborts immediately on `max_response_bytes + 1` without buffering), monotonic wall-clock
 //     timeout, and immediate cancellation via `curl_multi_poll` + `CURLOPT_XFERINFOFUNCTION`.
 //  6. Secret hygiene: request headers and URLs are never echoed into error buffers; sensitive
-//     request buffers are wiped with `explicit_bzero` before `free`.
-#define _GNU_SOURCE
+//     request buffers are wiped with `https_secure_zero` before `free`.
+#if defined(__APPLE__) && !defined(__STDC_WANT_LIB_EXT1__)
+#define __STDC_WANT_LIB_EXT1__ 1
+#endif
 
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
+#if defined(_WIN32)
+#ifndef _CRT_SECURE_NO_WARNINGS
+#define _CRT_SECURE_NO_WARNINGS 1
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <process.h>
+#ifndef ETIMEDOUT
+#define ETIMEDOUT 138
+#endif
+#else
 #include <arpa/inet.h>
-#include <curl/curl.h>
-#include <errno.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <signal.h>
+#include <strings.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <time.h>
+#include <unistd.h>
+#endif
+
+#include <curl/curl.h>
+#include <errno.h>
+#include <limits.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <sys/types.h>
-#include <time.h>
 
 // Status codes returned to Blood.
 enum ZondaHttpsStatus {
@@ -67,6 +94,113 @@ static const size_t MAX_CAPTURED_HEADERS = 128;
 static const size_t MAX_CAPTURED_HEADER_BYTES = 64 * 1024;
 static const size_t MAX_DNS_RESULTS = 256;
 
+static void https_secure_zero(void *ptr, size_t len) {
+    if (!ptr || len == 0) return;
+#if defined(_WIN32)
+    SecureZeroMemory(ptr, len);
+#elif defined(__APPLE__)
+    (void)memset_s(ptr, len, 0, len);
+#else
+    explicit_bzero(ptr, len);
+#endif
+}
+
+static uint64_t monotonic_now_ns(void) {
+#if defined(_WIN32)
+    LARGE_INTEGER freq, ctr;
+    if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0) return 0;
+    if (!QueryPerformanceCounter(&ctr) || ctr.QuadPart < 0) return 0;
+    uint64_t f = (uint64_t)freq.QuadPart;
+    uint64_t c = (uint64_t)ctr.QuadPart;
+    return (c / f) * 1000000000ULL + ((c % f) * 1000000000ULL) / f;
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+#endif
+}
+
+#if defined(_WIN32)
+
+typedef SRWLOCK https_mutex_t;
+typedef CONDITION_VARIABLE https_cond_t;
+#define HTTPS_MUTEX_INIT SRWLOCK_INIT
+
+static inline void https_mutex_init(https_mutex_t *mu) { InitializeSRWLock(mu); }
+static inline void https_mutex_destroy(https_mutex_t *mu) { (void)mu; }
+static inline void https_mutex_lock(https_mutex_t *mu) { AcquireSRWLockExclusive(mu); }
+static inline void https_mutex_unlock(https_mutex_t *mu) { ReleaseSRWLockExclusive(mu); }
+
+static inline void https_cond_init(https_cond_t *cv) { InitializeConditionVariable(cv); }
+static inline void https_cond_destroy(https_cond_t *cv) { (void)cv; }
+static inline void https_cond_signal(https_cond_t *cv) { WakeConditionVariable(cv); }
+
+static inline int https_cond_timedwait_until_ns(https_cond_t *cv, https_mutex_t *mu, uint64_t deadline_ns) {
+    uint64_t now = monotonic_now_ns();
+    if (now >= deadline_ns) return ETIMEDOUT;
+    uint64_t rem_ms = (deadline_ns - now + 999999ULL) / 1000000ULL;
+    DWORD wait_ms = rem_ms > (uint64_t)(INFINITE - 1U) ? (DWORD)(INFINITE - 1U) : (DWORD)rem_ms;
+    if (SleepConditionVariableSRW(cv, mu, wait_ms, 0)) return 0;
+    return (GetLastError() == ERROR_TIMEOUT) ? ETIMEDOUT : EIO;
+}
+
+static INIT_ONCE g_curl_init_once = INIT_ONCE_STATIC_INIT;
+static CURLcode g_curl_init_rc = CURLE_OK;
+
+static BOOL CALLBACK init_curl_once_win(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once;
+    (void)param;
+    (void)ctx;
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        g_curl_init_rc = CURLE_FAILED_INIT;
+        return TRUE;
+    }
+    g_curl_init_rc = curl_global_init(CURL_GLOBAL_DEFAULT);
+    return TRUE;
+}
+
+static bool ensure_curl_init(void) {
+    (void)InitOnceExecuteOnce(&g_curl_init_once, init_curl_once_win, NULL, NULL);
+    return g_curl_init_rc == CURLE_OK;
+}
+
+#else
+
+typedef pthread_mutex_t https_mutex_t;
+typedef pthread_cond_t https_cond_t;
+#define HTTPS_MUTEX_INIT PTHREAD_MUTEX_INITIALIZER
+
+static inline void https_mutex_init(https_mutex_t *mu) { pthread_mutex_init(mu, NULL); }
+static inline void https_mutex_destroy(https_mutex_t *mu) { pthread_mutex_destroy(mu); }
+static inline void https_mutex_lock(https_mutex_t *mu) { pthread_mutex_lock(mu); }
+static inline void https_mutex_unlock(https_mutex_t *mu) { pthread_mutex_unlock(mu); }
+
+static inline void https_cond_init(https_cond_t *cv) { pthread_cond_init(cv, NULL); }
+static inline void https_cond_destroy(https_cond_t *cv) { pthread_cond_destroy(cv); }
+static inline void https_cond_signal(https_cond_t *cv) { pthread_cond_signal(cv); }
+
+static inline int https_cond_timedwait_until_ns(https_cond_t *cv, https_mutex_t *mu, uint64_t deadline_ns) {
+#if defined(__APPLE__)
+    uint64_t now = monotonic_now_ns();
+    if (now >= deadline_ns) return ETIMEDOUT;
+    uint64_t rem = deadline_ns - now;
+    struct timespec rel = {
+        .tv_sec = (time_t)(rem / 1000000000ULL),
+        .tv_nsec = (long)(rem % 1000000000ULL),
+    };
+    return pthread_cond_timedwait_relative_np(cv, mu, &rel);
+#else
+    struct timespec ts = {
+        .tv_sec = (time_t)(deadline_ns / 1000000000ULL),
+        .tv_nsec = (long)(deadline_ns % 1000000000ULL),
+    };
+    return pthread_cond_clockwait(cv, mu, CLOCK_MONOTONIC, &ts);
+#endif
+}
+
 static pthread_once_t g_curl_init_once = PTHREAD_ONCE_INIT;
 static CURLcode g_curl_init_rc = CURLE_OK;
 
@@ -79,13 +213,7 @@ static bool ensure_curl_init(void) {
     return g_curl_init_rc == CURLE_OK;
 }
 
-static uint64_t monotonic_now_ns(void) {
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
-        return 0;
-    }
-    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
-}
+#endif
 
 static uint64_t deadline_after_ms(uint64_t ms) {
     uint64_t now = monotonic_now_ns();
@@ -139,7 +267,7 @@ typedef struct {
     bool active;
 } CancelSlot;
 
-static pthread_mutex_t g_cancel_mu = PTHREAD_MUTEX_INITIALIZER;
+static https_mutex_t g_cancel_mu = HTTPS_MUTEX_INIT;
 static CancelSlot g_cancel_slots[MAX_CANCEL_SLOTS];
 static uint64_t g_cancel_next_gen = 1;
 
@@ -158,7 +286,7 @@ static bool decode_cancel_handle(uint64_t handle, uint32_t *out_idx, uint64_t *o
 }
 
 uint64_t zonda_https_cancel_new(void) {
-    pthread_mutex_lock(&g_cancel_mu);
+    https_mutex_lock(&g_cancel_mu);
     uint64_t handle = 0;
     for (uint32_t i = 0; i < MAX_CANCEL_SLOTS; i++) {
         if (!g_cancel_slots[i].active) {
@@ -175,7 +303,7 @@ uint64_t zonda_https_cancel_new(void) {
             break;
         }
     }
-    pthread_mutex_unlock(&g_cancel_mu);
+    https_mutex_unlock(&g_cancel_mu);
     return handle;
 }
 
@@ -183,13 +311,13 @@ uint64_t zonda_https_cancel_retain(uint64_t handle) {
     uint32_t idx = 0;
     uint64_t gen = 0;
     if (!decode_cancel_handle(handle, &idx, &gen)) return 0;
-    pthread_mutex_lock(&g_cancel_mu);
+    https_mutex_lock(&g_cancel_mu);
     uint64_t out = 0;
     if (g_cancel_slots[idx].active && g_cancel_slots[idx].generation == gen && g_cancel_slots[idx].refs < UINT32_MAX) {
         g_cancel_slots[idx].refs++;
         out = handle;
     }
-    pthread_mutex_unlock(&g_cancel_mu);
+    https_mutex_unlock(&g_cancel_mu);
     return out;
 }
 
@@ -197,23 +325,23 @@ void zonda_https_cancel_signal(uint64_t handle) {
     uint32_t idx = 0;
     uint64_t gen = 0;
     if (!decode_cancel_handle(handle, &idx, &gen)) return;
-    pthread_mutex_lock(&g_cancel_mu);
+    https_mutex_lock(&g_cancel_mu);
     if (g_cancel_slots[idx].active && g_cancel_slots[idx].generation == gen) {
         atomic_store_explicit(&g_cancel_slots[idx].cancelled, 1, memory_order_release);
     }
-    pthread_mutex_unlock(&g_cancel_mu);
+    https_mutex_unlock(&g_cancel_mu);
 }
 
 int32_t zonda_https_cancel_is_set(uint64_t handle) {
     uint32_t idx = 0;
     uint64_t gen = 0;
     if (!decode_cancel_handle(handle, &idx, &gen)) return 0;
-    pthread_mutex_lock(&g_cancel_mu);
+    https_mutex_lock(&g_cancel_mu);
     int32_t set = 1; // Fail-closed: a stale/closed handle is treated as cancelled.
     if (g_cancel_slots[idx].active && g_cancel_slots[idx].generation == gen) {
         set = atomic_load_explicit(&g_cancel_slots[idx].cancelled, memory_order_acquire) != 0 ? 1 : 0;
     }
-    pthread_mutex_unlock(&g_cancel_mu);
+    https_mutex_unlock(&g_cancel_mu);
     return set;
 }
 
@@ -221,7 +349,7 @@ void zonda_https_cancel_release(uint64_t handle) {
     uint32_t idx = 0;
     uint64_t gen = 0;
     if (!decode_cancel_handle(handle, &idx, &gen)) return;
-    pthread_mutex_lock(&g_cancel_mu);
+    https_mutex_lock(&g_cancel_mu);
     if (g_cancel_slots[idx].active && g_cancel_slots[idx].generation == gen) {
         if (g_cancel_slots[idx].refs > 1) {
             g_cancel_slots[idx].refs--;
@@ -232,7 +360,7 @@ void zonda_https_cancel_release(uint64_t handle) {
             atomic_store_explicit(&g_cancel_slots[idx].cancelled, 0, memory_order_release);
         }
     }
-    pthread_mutex_unlock(&g_cancel_mu);
+    https_mutex_unlock(&g_cancel_mu);
 }
 
 // ---------------------------------------------------------------------------
@@ -261,7 +389,11 @@ static int32_t resolve_host_blocking(
     int gai_rc = getaddrinfo(host, port_str, &hints, &res);
     if (gai_rc != 0) {
         char msg[256];
+#if defined(_WIN32)
+        snprintf(msg, sizeof(msg), "DNS resolution failed: %s", gai_strerrorA(gai_rc));
+#else
         snprintf(msg, sizeof(msg), "DNS resolution failed: %s", gai_strerror(gai_rc));
+#endif
         set_err(err_ptr, err_cap, msg);
         return HTTPS_ERR_DNS;
     }
@@ -344,8 +476,8 @@ static int32_t resolve_host_blocking(
 
 // One lookup, shared by its caller and its thread. The last of the two to let go frees it.
 typedef struct {
-    pthread_mutex_t mu;
-    pthread_cond_t cv;
+    https_mutex_t mu;
+    https_cond_t cv;
     uint32_t refs;
     bool done;
     uint16_t port;
@@ -358,26 +490,36 @@ typedef struct {
 } DnsLookup;
 
 static void dns_unref(DnsLookup *d) {
-    pthread_mutex_lock(&d->mu);
+    https_mutex_lock(&d->mu);
     bool last = --d->refs == 0;
-    pthread_mutex_unlock(&d->mu);
+    https_mutex_unlock(&d->mu);
     if (!last) return;
-    pthread_cond_destroy(&d->cv);
-    pthread_mutex_destroy(&d->mu);
+    https_cond_destroy(&d->cv);
+    https_mutex_destroy(&d->mu);
     free(d);
 }
 
-static void *dns_thread(void *arg) {
-    DnsLookup *d = arg;
+static void dns_thread_run(DnsLookup *d) {
     // Nobody reads the results before `done`, so they need no lock until then.
     d->rc = resolve_host_blocking(d->host, d->port, d->ips, sizeof(d->ips), &d->ips_len, d->err, sizeof(d->err));
-    pthread_mutex_lock(&d->mu);
+    https_mutex_lock(&d->mu);
     d->done = true;
-    pthread_cond_signal(&d->cv);
-    pthread_mutex_unlock(&d->mu);
+    https_cond_signal(&d->cv);
+    https_mutex_unlock(&d->mu);
     dns_unref(d);
+}
+
+#if defined(_WIN32)
+static unsigned __stdcall dns_thread_win(void *arg) {
+    dns_thread_run((DnsLookup *)arg);
+    return 0;
+}
+#else
+static void *dns_thread(void *arg) {
+    dns_thread_run((DnsLookup *)arg);
     return NULL;
 }
+#endif
 
 int32_t zonda_https_dns_start(
     const uint8_t *host_ptr,
@@ -389,6 +531,10 @@ int32_t zonda_https_dns_start(
     size_t err_cap
 ) {
     if (out_handle) *out_handle = 0;
+    if (!ensure_curl_init()) {
+        set_err(err_ptr, err_cap, "failed to initialize networking runtime");
+        return HTTPS_ERR_TRANSPORT;
+    }
     if (!out_handle || !host_ptr || host_len == 0 || host_len > 255 || port == 0 || timeout_ms == 0) {
         set_err(err_ptr, err_cap, "invalid arguments to DNS resolver");
         return HTTPS_ERR_INVALID_ARG;
@@ -406,13 +552,19 @@ int32_t zonda_https_dns_start(
     d->port = port;
     d->refs = 2;
     d->deadline_ns = deadline_after_ms(timeout_ms);
-    pthread_mutex_init(&d->mu, NULL);
-    pthread_condattr_t ca;
-    pthread_condattr_init(&ca);
-    pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
-    pthread_cond_init(&d->cv, &ca);
-    pthread_condattr_destroy(&ca);
+    https_mutex_init(&d->mu);
+    https_cond_init(&d->cv);
 
+#if defined(_WIN32)
+    uintptr_t th = _beginthreadex(NULL, 0, dns_thread_win, d, 0, NULL);
+    if (th == 0) {
+        d->refs = 1;
+        dns_unref(d);
+        set_err(err_ptr, err_cap, "cannot start a DNS lookup thread");
+        return HTTPS_ERR_OOM;
+    }
+    CloseHandle((HANDLE)th);
+#else
     // The thread takes no signals: those belong to the program's own threads.
     sigset_t all, before;
     sigfillset(&all);
@@ -427,6 +579,7 @@ int32_t zonda_https_dns_start(
         return HTTPS_ERR_OOM;
     }
     pthread_detach(thread);
+#endif
     *out_handle = (uint64_t)(uintptr_t)d;
     return HTTPS_OK;
 }
@@ -454,16 +607,12 @@ int32_t zonda_https_dns_poll(
     DnsLookup *d = (DnsLookup *)(uintptr_t)handle;
     uint64_t until = deadline_after_ms(wait_ms);
     if (until > d->deadline_ns) until = d->deadline_ns;
-    struct timespec ts = {
-        .tv_sec = (time_t)(until / 1000000000ULL),
-        .tv_nsec = (long)(until % 1000000000ULL),
-    };
-    pthread_mutex_lock(&d->mu);
+    https_mutex_lock(&d->mu);
     while (!d->done) {
-        if (pthread_cond_timedwait(&d->cv, &d->mu, &ts) != 0) break;
+        if (https_cond_timedwait_until_ns(&d->cv, &d->mu, until) != 0) break;
     }
     bool done = d->done;
-    pthread_mutex_unlock(&d->mu);
+    https_mutex_unlock(&d->mu);
 
     uint64_t now = monotonic_now_ns();
     if (now >= d->deadline_ns) {
@@ -628,11 +777,37 @@ static curl_socket_t zonda_pinned_opensocket(
         return CURL_SOCKET_BAD;
     }
 
+#if defined(_WIN32)
+    SOCKET s = WSASocketW(
+        address->family,
+        address->socktype,
+        address->protocol,
+        NULL,
+        0,
+        WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT
+    );
+    if (s == INVALID_SOCKET) {
+        return CURL_SOCKET_BAD;
+    }
+    return (curl_socket_t)s;
+#elif defined(__linux__)
     int fd = socket(address->family, address->socktype | SOCK_CLOEXEC, address->protocol);
     if (fd < 0) {
         return CURL_SOCKET_BAD;
     }
     return fd;
+#else
+    int fd = socket(address->family, address->socktype, address->protocol);
+    if (fd < 0) {
+        return CURL_SOCKET_BAD;
+    }
+    int flags = fcntl(fd, F_GETFD);
+    if (flags < 0 || fcntl(fd, F_SETFD, flags | FD_CLOEXEC) < 0) {
+        close(fd);
+        return CURL_SOCKET_BAD;
+    }
+    return fd;
+#endif
 }
 
 static int zonda_xferinfo_cb(
@@ -814,13 +989,13 @@ static void destroy_ctx(HttpsReqCtx *ctx) {
     }
     if (ctx->header_list) {
         for (struct curl_slist *n = ctx->header_list; n != NULL; n = n->next) {
-            if (n->data) explicit_bzero(n->data, strlen(n->data));
+            if (n->data) https_secure_zero(n->data, strlen(n->data));
         }
         curl_slist_free_all(ctx->header_list);
     }
     if (ctx->req_body) {
         if (ctx->req_body_len > 0) {
-            explicit_bzero(ctx->req_body, ctx->req_body_len);
+            https_secure_zero(ctx->req_body, ctx->req_body_len);
         }
         free(ctx->req_body);
     }
@@ -1101,7 +1276,7 @@ int32_t zonda_https_req_start(
                     return HTTPS_ERR_INVALID_ARG;
                 }
                 struct curl_slist *next = curl_slist_append(ctx->header_list, line);
-                explicit_bzero(line, line_len);
+                https_secure_zero(line, line_len);
                 free(line);
                 if (!next) {
                     free(url);
@@ -1216,7 +1391,7 @@ int32_t zonda_https_req_start(
     #undef SETOPT
 
     // Wipe URL string before freeing (may contain presigned download query tokens).
-    explicit_bzero(url, strlen(url));
+    https_secure_zero(url, strlen(url));
     free(url);
     url = NULL;
 
@@ -1235,7 +1410,7 @@ int32_t zonda_https_req_start(
 
 opt_err:
     if (url) {
-        explicit_bzero(url, strlen(url));
+        https_secure_zero(url, strlen(url));
         free(url);
     }
     destroy_ctx(ctx);

@@ -2245,6 +2245,13 @@ uint64_t blood_ui_present_frame(
 uint64_t blood_ui_font(uint64_t host, uint64_t face, const uint8_t *spec, uint64_t spec_len, uint64_t weight) {
     return blood_linux_font(host, face, spec, spec_len, weight);
 }
+uint64_t blood_ui_font_bytes(
+    uint64_t host, uint64_t face, const uint8_t *bytes, uint64_t bytes_len, uint64_t weight
+) {
+    BORROW_SHELL(s, host);
+    if (!s || !s->gpu || face < UI_FACE_USER || face >= UI_FACE_SLOTS || !bytes || bytes_len == 0uLL) return 0uLL;
+    return ui_gpu_register_face_bytes(s->gpu, (uint32_t)face, bytes, bytes_len, (uint32_t)(weight > 3u ? 3u : weight)) ? 1uLL : 0uLL;
+}
 float blood_ui_measure_text(
     uint64_t host, const uint8_t *text, uint64_t text_len, float size_pt, uint64_t weight,
     const uint8_t *family, uint64_t family_len
@@ -2319,6 +2326,14 @@ uint64_t blood_ui_upload_external_pixels(
     if (!s || !s->gpu || slot == 0 || slot > UI_MAX_EXTERNAL || w > UINT32_MAX || h > UINT32_MAX || order > 1u) return 0;
     return ui_gpu_upload_external_rgba(s->gpu, (uint32_t)slot, pixels, pixels_len, (uint32_t)w, (uint32_t)h, row_bytes, order == 1u) ? 1u : 0u;
 }
+uint64_t blood_ui_upload_external_premul(
+    uint64_t host, uint64_t slot, const uint8_t *pixels, uint64_t pixels_len,
+    uint64_t w, uint64_t h, uint64_t row_bytes
+) {
+    BORROW_SHELL(s, host);
+    if (!s || !s->gpu || slot == 0 || slot > UI_MAX_EXTERNAL || w > UINT32_MAX || h > UINT32_MAX) return 0;
+    return ui_gpu_upload_external_premul(s->gpu, (uint32_t)slot, pixels, pixels_len, (uint32_t)w, (uint32_t)h, row_bytes) ? 1u : 0u;
+}
 uint64_t blood_ui_clear_external_texture(uint64_t host, uint64_t slot) {
     BORROW_SHELL(s, host);
     if (!s || !s->gpu || slot == 0 || slot > UI_MAX_EXTERNAL) return 0;
@@ -2331,6 +2346,9 @@ uint64_t blood_linux_next_shown_ns(uint64_t host, uint64_t *refresh_ns) {
     BORROW_SHELL(s, host);
     return s && s->kind == UI_SURFACE_WAYLAND ? wayland_next_shown_ns(s, refresh_ns) : 0;
 }
+uint64_t blood_ui_next_shown_ns(uint64_t host, uint64_t *refresh_ns) {
+    return blood_linux_next_shown_ns(host, refresh_ns);
+}
 // Planar 4:2:0 video, BT.709 limited range. The planes are lent for this call only.
 uint64_t blood_linux_upload_external_yuv420(
     uint64_t host, uint64_t slot, const uint8_t *const planes[3], const uint32_t strides[3], uint32_t w, uint32_t h
@@ -2338,6 +2356,11 @@ uint64_t blood_linux_upload_external_yuv420(
     BORROW_SHELL(s, host);
     if (!s || !s->gpu || slot == 0 || slot > UI_MAX_EXTERNAL) return 0;
     return ui_gpu_upload_external_yuv420(s->gpu, (uint32_t)slot, planes, strides, w, h) ? 1u : 0u;
+}
+uint64_t blood_ui_upload_external_yuv420(
+    uint64_t host, uint64_t slot, const uint8_t *const planes[3], const uint32_t strides[3], uint32_t w, uint32_t h
+) {
+    return blood_linux_upload_external_yuv420(host, slot, planes, strides, w, h);
 }
 uint64_t blood_linux_lend_gpu(uint64_t host, void **device, void **queue) {
     BORROW_SHELL(s, host);
@@ -2717,6 +2740,13 @@ uint64_t blood_ui_present_frame(
 uint64_t blood_ui_font(uint64_t host, uint64_t face, const uint8_t *spec, uint64_t spec_len, uint64_t weight) {
     return blood_linux_font(host, face, spec, spec_len, weight);
 }
+uint64_t blood_ui_font_bytes(
+    uint64_t host, uint64_t face, const uint8_t *bytes, uint64_t bytes_len, uint64_t weight
+) {
+    (void)host; (void)face; (void)bytes; (void)bytes_len; (void)weight;
+    errno = ENOSYS;
+    return 0uLL;
+}
 float blood_ui_measure_text(
     uint64_t host, const uint8_t *text, uint64_t text_len, float size_pt, uint64_t weight,
     const uint8_t *family, uint64_t family_len
@@ -2767,9 +2797,23 @@ uint64_t blood_ui_upload_external_pixels(
     (void)host; (void)slot; (void)pixels; (void)pixels_len; (void)w; (void)h; (void)row_bytes; (void)order;
     return 0u;
 }
+uint64_t blood_ui_upload_external_premul(
+    uint64_t host, uint64_t slot, const uint8_t *pixels, uint64_t pixels_len,
+    uint64_t w, uint64_t h, uint64_t row_bytes
+) {
+    (void)host; (void)slot; (void)pixels; (void)pixels_len; (void)w; (void)h; (void)row_bytes;
+    return 0u;
+}
 uint64_t blood_ui_clear_external_texture(uint64_t host, uint64_t slot) { (void)host; (void)slot; return 0u; }
 uint64_t blood_linux_next_shown_ns(uint64_t host, uint64_t *refresh_ns) { (void)host; (void)refresh_ns; return 0; }
+uint64_t blood_ui_next_shown_ns(uint64_t host, uint64_t *refresh_ns) { (void)host; (void)refresh_ns; return 0; }
 uint64_t blood_linux_upload_external_yuv420(
+    uint64_t host, uint64_t slot, const uint8_t *const planes[3], const uint32_t strides[3], uint32_t w, uint32_t h
+) {
+    (void)host; (void)slot; (void)planes; (void)strides; (void)w; (void)h;
+    return 0u;
+}
+uint64_t blood_ui_upload_external_yuv420(
     uint64_t host, uint64_t slot, const uint8_t *const planes[3], const uint32_t strides[3], uint32_t w, uint32_t h
 ) {
     (void)host; (void)slot; (void)planes; (void)strides; (void)w; (void)h;

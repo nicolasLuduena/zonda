@@ -49,14 +49,60 @@ struct ClearedReply { freed_bytes: u64, storage: StorageUse }
 
 /// The cache of the app. A configuration folder that somebody chose has it inside, like everything of that Zonda.
 /// The usual one doesn't, also when it is named: the window that starts the daemon always names it. The cache is
-/// below `zonda/app` then, as developers have their tools beside it.
-fn app_cache_root(config_dir: str) -> Option<CacheRoot> needs { std.sys.Env, std.sys.Fs } { own_root(config_dir, "XDG_CACHE_HOME", ".cache", ["zonda", "app"], "cache") }
+/// below `zonda/app` (Linux) / `~/Library/Caches/Zonda` (macOS) / `%LOCALAPPDATA%\Zonda\cache` (Windows).
+fn app_cache_root(config_dir: str) -> Option<CacheRoot> needs { std.sys.Env, std.sys.Fs } {
+    if config_dir != "" && !(config_folder("") is .Some(usual) && is_same_folder(config_dir, usual)) {
+        return if climbs(config_dir) { .None } else { .Some(CacheRoot { base: config_dir.clone(), parts: ["cache"] }) }
+    }
+    match std.os.target() {
+        .Windows => {
+            if variable("LOCALAPPDATA") is .Some(local) {
+                return if is_sound_folder(local) { .Some(CacheRoot { base: local, parts: ["Zonda", "cache"] }) } else { .None }
+            }
+            let .Some(home) = home_dir_env() else { return .None }
+            let base = std.path.join(home, ".cache")
+            if is_sound_folder(base) { .Some(CacheRoot { base, parts: ["zonda", "app"] }) } else { .None }
+        },
+        .MacOs => {
+            if variable("XDG_CACHE_HOME") is .Some(xdg) {
+                return if is_sound_folder(xdg) { .Some(CacheRoot { base: xdg, parts: ["zonda", "app"] }) } else { .None }
+            }
+            let .Some(home) = home_dir_env() else { return .None }
+            let base = std.path.join(std.path.join(home, "Library"), "Caches")
+            if is_sound_folder(base) { .Some(CacheRoot { base, parts: ["Zonda", "app"] }) } else { .None }
+        },
+        _ => own_root(config_dir, "XDG_CACHE_HOME", ".cache", ["zonda", "app"], "cache"),
+    }
+}
 
-fn models_root(config_dir: str) -> Option<CacheRoot> needs { std.sys.Env, std.sys.Fs } { own_root(config_dir, "XDG_DATA_HOME", ".local/share", ["zonda", "models"], "models") }
+fn models_root(config_dir: str) -> Option<CacheRoot> needs { std.sys.Env, std.sys.Fs } {
+    if config_dir != "" && !(config_folder("") is .Some(usual) && is_same_folder(config_dir, usual)) {
+        return if climbs(config_dir) { .None } else { .Some(CacheRoot { base: config_dir.clone(), parts: ["models"] }) }
+    }
+    match std.os.target() {
+        .Windows => {
+            if variable("LOCALAPPDATA") is .Some(local) {
+                return if is_sound_folder(local) { .Some(CacheRoot { base: local, parts: ["Zonda", "models"] }) } else { .None }
+            }
+            let .Some(home) = home_dir_env() else { return .None }
+            let base = std.path.join(std.path.join(home, ".local"), "share")
+            if is_sound_folder(base) { .Some(CacheRoot { base, parts: ["zonda", "models"] }) } else { .None }
+        },
+        .MacOs => {
+            if variable("XDG_DATA_HOME") is .Some(xdg) {
+                return if is_sound_folder(xdg) { .Some(CacheRoot { base: xdg, parts: ["zonda", "models"] }) } else { .None }
+            }
+            let .Some(home) = home_dir_env() else { return .None }
+            let base = std.path.join(std.path.join(home, "Library"), "Application Support")
+            if is_sound_folder(base) { .Some(CacheRoot { base, parts: ["Zonda", "models"] }) } else { .None }
+        },
+        _ => own_root(config_dir, "XDG_DATA_HOME", ".local/share", ["zonda", "models"], "models"),
+    }
+}
 
 fn own_root(config_dir: str, name: str, in_home: str, parts: Vec<str>, in_config: str) -> Option<CacheRoot> needs { std.sys.Env, std.sys.Fs } {
     if config_dir != "" && !(config_folder("") is .Some(usual) && is_same_folder(config_dir, usual)) { return if climbs(config_dir) { .None } else { .Some(CacheRoot { base: config_dir.clone(), parts: [in_config.clone()] }) } }
-    let base = if variable(name) is .Some(xdg) { xdg } else if variable("HOME") is .Some(home) { std.path.join(home, in_home) } else { return .None }
+    let base = if variable(name) is .Some(xdg) { xdg } else if home_dir_env() is .Some(home) { std.path.join(home, in_home) } else { return .None }
     if is_sound_folder(base) { .Some(CacheRoot { base, parts: parts.clone() }) } else { .None }
 }
 
@@ -65,7 +111,7 @@ fn is_same_folder(a: str, b: str) -> bool needs { std.sys.Fs } {
     (std.sys.Fs.resolve(a) ?? without_last_slash(a)) == (std.sys.Fs.resolve(b) ?? without_last_slash(b))
 }
 
-fn without_last_slash(path: str) -> str { if path.len() > 1 && path.ends_with("/") { "${path[..path.len() - 1]}" } else { path.clone() } }
+fn without_last_slash(path: str) -> str { std.path.trim_dir_in(std.path.host_flavor(), path) }
 
 fn project_cache(project: str) -> CacheRoot { CacheRoot { base: project.clone(), parts: [zonda.doc.INTERNALS_DIR_NAME, CACHE_DIR_NAME], is_one_disk: true } }
 
@@ -85,30 +131,41 @@ fn CacheWalk.root(mut w: CacheWalk, root: CacheRoot, whole: Option<CacheKind>) n
     let base = std.sys.Fs.resolve(root.base) ?? return
     let dev: Option<u64> = .None
     if root.is_one_disk { dev = .Some((std.sys.Fs.lstat(base) ?? { w.found.is_partial = true; return }).dev) }
-    w.enter(base, base, root.parts, whole, 0, dev)
+    w.enter_path(base, base, root.parts, whole, 0, dev)
 }
 
-/// Goes into the folder at `at`, which is `real` to everybody else, down to `rest` and through all that is there.
-/// `kind` is that of all files in it, if it is known by now. With a `dev`, all of it has to lie on that disk.
-fn CacheWalk.enter(mut w: CacheWalk, at: str, real: str, rest: [str], kind: Option<CacheKind>, depth: u64, dev: Option<u64>) needs { std.sys.Fs } {
+/// Cross-platform verified non-symlink directory walk using `std.sys.Fs` (no `/proc/self/fd`).
+/// On POSIX (`Linux`/`MacOs`), opens each directory with `O_NOFOLLOW` and checks `stat_fd` +
+/// `file_id()` against `lstat`. On Windows (and everywhere), verifies canonical resolution and
+/// `file_id()` before traversing or removing entries.
+fn CacheWalk.enter_path(mut w: CacheWalk, at: str, real: str, rest: [str], kind: Option<CacheKind>, depth: u64, dev: Option<u64>) needs { std.sys.Fs } {
     let looked = try std.sys.Fs.lstat(at)
     let .Ok(seen) = looked else { if !(looked is .Err(e) && e.kind is .NotFound) { w.found.is_partial = true }; return }
     // Another file system may be mounted below the cache, and is not ours.
     if !(seen.kind is .Dir) || (dev is .Some(d) && d != seen.dev) { w.found.is_partial = true; return }
-    let opened = try std.sys.Fs.open(at, .ReadNonBlockNoFollow)
-    let fd = match move opened { .Ok(fd) => fd, .Err(_) => { w.found.is_partial = true; return } }
-    defer std.sys.Fs.close_quiet(move fd)
-    let held = std.sys.Fs.stat_fd(fd) ?? { w.found.is_partial = true; return }
-    if held.file_id() != seen.file_id() { w.found.is_partial = true; return }
-    // The way through the open folder leads to that very one, whatever has its name by now.
-    let here = "/proc/self/fd/${fd.borrow().raw_fd()}"
-    if rest.len > 0 { w.enter("${here}/${rest[0]}", "${real}/${rest[0]}", rest[1..rest.len], kind, depth, dev); return }
-    let names = std.sys.Fs.list("${here}/.") ?? { w.found.is_partial = true; return }
+    if std.os.target() is .Linux | .MacOs {
+        let opened = try std.sys.Fs.open(at, .ReadNonBlockNoFollow)
+        let fd = match move opened { .Ok(fd) => fd, .Err(_) => { w.found.is_partial = true; return } }
+        let held = std.sys.Fs.stat_fd(fd) ?? { std.sys.Fs.close_quiet(move fd); w.found.is_partial = true; return }
+        std.sys.Fs.close_quiet(move fd)
+        if !(held.kind is .Dir) || held.file_id() != seen.file_id() || (dev is .Some(d) && d != held.dev) {
+            w.found.is_partial = true
+            return
+        }
+    }
+    let resolved = std.sys.Fs.resolve(at) ?? { w.found.is_partial = true; return }
+    let check = std.sys.Fs.lstat(resolved) ?? { w.found.is_partial = true; return }
+    if !(check.kind is .Dir) || check.file_id() != seen.file_id() { w.found.is_partial = true; return }
+    if rest.len > 0 {
+        w.enter_path(std.path.join(resolved, rest[0]), std.path.join(real, rest[0]), rest[1..rest.len], kind, depth, dev)
+        return
+    }
+    let names = std.sys.Fs.list(resolved) ?? { w.found.is_partial = true; return }
     for one in names {
         if w.entries >= MAX_CACHE_ENTRIES { w.found.is_partial = true; return }
         w.entries += 1
-        let below = "${here}/${one.name}"
-        let path = "${real}/${one.name}"
+        let below = std.path.join(resolved, one.name)
+        let path = std.path.join(real, one.name)
         let looked = try std.sys.Fs.lstat(below)
         // It may be gone by now.
         let .Ok(entry) = looked else { if !(looked is .Err(e) && e.kind is .NotFound) { w.found.is_partial = true }; continue }
@@ -116,26 +173,42 @@ fn CacheWalk.enter(mut w: CacheWalk, at: str, real: str, rest: [str], kind: Opti
             .Dir => {
                 if depth + 1 >= MAX_CACHE_DEPTH { w.found.is_partial = true; continue }
                 let of = kind ?? CacheKind.of_folder(one.name)
-                w.enter(below, path, [], .Some(of), depth + 1, .Some(held.dev))
-                // The folders right in the cache stay, and so do new ones, which somebody is about to fill. With the slash,
-                // only an empty folder goes.
-                if w.clearing is .Some(c) && depth > 0 && of != .Model && entry.modified <= c.began { std.sys.Fs.remove("${below}/") ?? () }
+                w.enter_path(below, path, [], .Some(of), depth + 1, .Some(seen.dev))
+                // The folders right in the cache stay, and so do new ones, which somebody is about to fill.
+                if w.clearing is .Some(c) && depth > 0 && of != .Model && entry.modified <= c.began {
+                    let again = try std.sys.Fs.lstat(below)
+                    if again is .Ok(now_st) && now_st.kind is .Dir && now_st.file_id() == entry.file_id() {
+                        if std.os.target() is .Linux | .MacOs {
+                            // With the trailing slash, only an empty directory goes.
+                            std.sys.Fs.remove("${below}/") ?? ()
+                        } else if (try std.sys.Fs.list(below)) is .Ok(rem) && rem.is_empty() {
+                            std.sys.Fs.remove(below) ?? ()
+                        }
+                    }
+                }
             }
-            .File => w.file(below, path, entry, kind ?? .Temporary),
+            .File => w.file_verified(below, path, entry, kind ?? .Temporary),
             // A link is not even looked at, let alone removed.
             _ => (),
         }
     }
 }
 
-fn CacheWalk.file(mut w: CacheWalk, at: str, real: str, entry: std.sys.Stat, kind: CacheKind) needs { std.sys.Fs } {
+fn CacheWalk.file_verified(mut w: CacheWalk, at: str, real: str, entry: std.sys.Stat, kind: CacheKind) needs { std.sys.Fs } {
     if w.clearing is .Some(c) && kind != .Model && entry.modified <= c.began && !c.used.contains(real) {
-        if (try std.sys.Fs.remove(at)) is .Ok(_) { w.freed += entry.len; return }
+        let again = try std.sys.Fs.lstat(at)
+        if again is .Ok(now_st) && now_st.kind is .File && now_st.file_id() == entry.file_id() {
+            if (try std.sys.Fs.remove(at)) is .Ok(_) { w.freed += entry.len; return }
+        }
     }
+    w.count_file(entry.len, kind)
+}
+
+fn CacheWalk.count_file(mut w: CacheWalk, len: u64, kind: CacheKind) {
     match kind {
-        .Temporary => w.found.temporary_bytes += entry.len,
-        .Regenerable => w.found.regenerable_bytes += entry.len,
-        .Model => w.found.model_bytes += entry.len,
+        .Temporary => w.found.temporary_bytes += len,
+        .Regenerable => w.found.regenerable_bytes += len,
+        .Model => w.found.model_bytes += len,
     }
 }
 
