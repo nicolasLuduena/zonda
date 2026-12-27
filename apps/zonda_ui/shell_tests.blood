@@ -485,14 +485,23 @@ test "collapsing the right pane surfaces error and permission banners, drops hid
     let s = window_with_project()?
     let ctrl_shift_b = "[{\"type\": \"key\", \"name\": \"b\", \"ctrl\": true, \"shift\": true}]"
 
-    // Stale right-pane text selections (chat, transcript, copy-doc, connect) and mid-slider pulls clear on collapse.
+    // Stale right-pane and relocated banner text selections (including held drags) clear on right-pane toggle,
+    // keeping cursor .Default so Escape deselects the active layer instead of being swallowed.
     let span = kit.TextSpan { from: 0u64, to: 4u64 }
-    for owner in ["chat/t1/prompt", "transcript/tr-1", "copy-doc-markdown-preview", "connect/command"] {
+    for owner in ["chat/t1/prompt", "transcript/tr-1", "copy-doc-markdown-preview", "connect/command", "shell-error-banner", "chat/other-thread/chat-permission-question"] {
+        s.app.desk.notice = .Some(Notice { text: "Disk full" })
+        s.app.desk.layout.selection.selected_layer_id = .Some("layer-1")
         s.app.desk.text.selection = .Some(kit.TextSelection { owner: owner.clone(), anchor: span, reach: span, unit: .Letter, press: (0.0, 0.0), is_held: true })
         s.app.on(Msg.RightPane { open: false, window_w: WINDOW_W }, mut ui.Cmds.new<Msg>())
         assert s.app.desk.text.selection is .None && cursor(s.app, s.scene) == .Default
+        s.app.on(Msg.Escape, mut ui.Cmds.new<Msg>())
+        assert s.app.picked() is .None
+        // Also clear when toggling back open while a banner selection was held in the center workspace.
+        s.app.desk.text.selection = .Some(kit.TextSelection { owner: owner.clone(), anchor: span, reach: span, unit: .Letter, press: (0.0, 0.0), is_held: true })
         s.app.on(Msg.RightPane { open: true, window_w: WINDOW_W }, mut ui.Cmds.new<Msg>())
+        assert s.app.desk.text.selection is .None && cursor(s.app, s.scene) == .Default
     }
+    s.app.desk.notice = .None
     let layer_ref = zonda_ui.panels.inspector.LayerRef { composition_id: "comp-still", page_id: "page-1", layer_id: "box-1" }
     s.app.panels.inspector.pulled = .Some(zonda_ui.panels.inspector.Pulled { on: .Layer(layer_ref), dial: .Opacity, value: 0.5 })
     assert s.app.panels.inspector.is_pulling()
@@ -527,8 +536,20 @@ test "collapsing the right pane surfaces error and permission banners, drops hid
     s.play("[{\"key\": \"chat-permission-review-btn\"}]")?
     assert s.app.desk.layout.is_right_open() && s.app.desk.layout.selection.active_chat_tab == .Chat
     assert !s.get("btn-toggle-right")?.selected
+
+    // Active-thread permission prompt rendered in the center workspace while collapsed includes the conversation name.
+    let active_thread = zonda_ui.panels.chat.make_thread("active-thread", [])
+    active_thread.title = .Some("Spring Poster")
+    s.app.panels.chat.pane.select_loaded_thread(move active_thread)
+    let active_perm = zonda.acp.PermissionRequest {
+        request_id: "perm-active", tool_call_id: "tc-2", title: .Some("Save changes"), kind: .Some("edit")
+        options: [zonda.acp.PermissionOption { option_id: "allow", name: "Allow", kind: .AllowOnce }]
+    }
+    assert s.app.panels.chat.pane.push_permission_request("active-thread", "turn-2", active_perm)
     s.play(ctrl_shift_b)?
     assert !s.app.desk.layout.is_right_open()
+    let prompt_node = s.get("chat-permission-prompt")?
+    assert prompt_node.label is .Some(lbl) && lbl.contains("Spring Poster")
 }
 
 priv fn active_job(dir: str) -> zonda_ui.panels.providers.MediaJobRecord {
@@ -566,6 +587,16 @@ test "top bar keeps zero overlap at narrow and wide widths in English and Spanis
             }
         }
     }
+    // Sub-minimum tiled width (600pt, es, job + syncing) must produce zero layout overflow warnings.
+    let tiny: probe.Stage<Shell, Msg> = probe.Stage.open(Shell.new(LaunchConfig { locale: .Some("es") }, true)?, 600.0, WINDOW_H)
+    let m = mirror(DIR)?
+    m.project.title = "Launch Campaign Q2 Extra Long Title"
+    tiny.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: picture(.Some(move m)) })
+    tiny.app.desk.ws_live = false
+    tiny.app.panels.providers.jobs.upsert_job(active_job(DIR))
+    tiny.app.desk.layout.set_viewport_width(600.0)
+    redraw(mut tiny)
+    assert tiny.tree().warnings == []
 }
 
 test "what the pointer is over is only painted: no part of the window is drawn anew for it" {
