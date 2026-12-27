@@ -590,21 +590,35 @@ fn PlacedClip.on_timeline(c: PlacedClip, tick: zonda.time.Ticks) -> zonda.time.T
     c.plays.start.checked_add(tick.checked_sub(c.source_in)?.checked_mul_rational(slower)?)?
 }
 
-/// Clips by where they begin in their source. `reach[i]` is how far any of the first `i + 1` goes.
-struct ClipsBySource { clips: Vec<PlacedClip> = [], reach: Vec<zonda.time.Ticks> = [], earliest: Option<PlacedClip> = .None }
+/// Clips by where they begin in their source, and again by when they begin to play. `reach[i]` is how far any of
+/// the first `i + 1` goes in the source, and `until[i]` on the timeline.
+struct ClipsBySource {
+    clips: Vec<PlacedClip> = []
+    reach: Vec<zonda.time.Ticks> = []
+    by_time: Vec<PlacedClip> = []
+    until: Vec<zonda.time.Ticks> = []
+}
 
 priv fn by_source(move clips: Vec<PlacedClip>) -> ClipsBySource {
     clips.sort_by(|a: PlacedClip, b: PlacedClip| -> std.Ordering { a.source_in.cmp(b.source_in) })
     let reach: Vec<zonda.time.Ticks> = Vec.with_capacity(clips.len())
     let far = zonda.time.ZERO
-    let earliest: Option<PlacedClip> = .None
     for clip in clips {
         far = max_ticks(far, clip.source_out)
         reach.push(far)
-        if earliest is .None || earliest is .Some(e) && clip.plays.start < e.plays.start { earliest = .Some(clip) }
     }
-    ClipsBySource { clips: move clips, reach: move reach, earliest }
+    let by_time = clips.clone()
+    by_time.sort_by(|a: PlacedClip, b: PlacedClip| -> std.Ordering { a.plays.start.cmp(b.plays.start) })
+    let until: Vec<zonda.time.Ticks> = Vec.with_capacity(clips.len())
+    let late = zonda.time.ZERO
+    for clip in by_time {
+        late = max_ticks(late, clip.plays.end)
+        until.push(late)
+    }
+    ClipsBySource { clips: move clips, reach: move reach, by_time: move by_time, until: move until }
 }
+
+fn ClipsBySource.earliest(s: ClipsBySource) -> Option<PlacedClip> { if s.by_time.is_empty() { .None } else { .Some(s.by_time[0]) } }
 
 /// How many of the clips begin at `tick` or before it.
 priv fn ClipsBySource.begun(s: ClipsBySource, tick: zonda.time.Ticks) -> u64 {
@@ -628,7 +642,28 @@ fn ClipsBySource.at(s: ClipsBySource, tick: zonda.time.Ticks) -> Option<PlacedCl
     found
 }
 
-/// Whether clips at the usual speed show all from `from` to `to`, each tick `shift` later on the timeline.
+/// Whether the clip plays at the usual speed, each tick of its source `shift` later on the timeline.
+priv fn PlacedClip.is_aligned(c: PlacedClip, shift: zonda.time.Ticks) -> bool {
+    c.rate.num() == c.rate.den() && (try c.plays.start.checked_sub(c.source_in)) == .Ok(shift)
+}
+
+/// Whether every clip that plays between `from` and `to` of the timeline is aligned.
+priv fn ClipsBySource.all_aligned(s: ClipsBySource, from: zonda.time.Ticks, to: zonda.time.Ticks, shift: zonda.time.Ticks) -> bool {
+    let (low, high) = (0u64, s.by_time.len())
+    while low < high {
+        let mid = low + (high - low) / 2
+        if s.by_time[mid].plays.start < to { low = mid + 1 } else { high = mid }
+    }
+    while low > 0 && s.until[low - 1] > from {
+        low -= 1
+        let clip = s.by_time[low]
+        if clip.plays.end > from && !clip.is_aligned(shift) { return false }
+    }
+    true
+}
+
+/// Whether clips at the usual speed show all from `from` to `to`, each tick `shift` later on the timeline, and
+/// no other clip plays something else of the same source meanwhile, as one on another track can.
 fn ClipsBySource.plays_all(s: ClipsBySource, from: zonda.time.Ticks, to: zonda.time.Ticks, shift: zonda.time.Ticks) -> bool {
     let at = from
     while at < to {
@@ -637,13 +672,13 @@ fn ClipsBySource.plays_all(s: ClipsBySource, from: zonda.time.Ticks, to: zonda.t
         while low > 0 && s.reach[low - 1] > next {
             low -= 1
             let clip = s.clips[low]
-            if clip.source_out <= next || clip.rate.num() != clip.rate.den() { continue }
-            if (try clip.plays.start.checked_sub(clip.source_in)) == .Ok(shift) { next = clip.source_out }
+            if clip.source_out > next && clip.is_aligned(shift) { next = clip.source_out }
         }
         if next == at { return false }
         at = next
     }
-    true
+    let plays: Option<zonda.time.TimeRange> = try { zonda.time.TimeRange { start: from.checked_add(shift)?, end: to.checked_add(shift)? } }
+    plays is .Some(range) && s.all_aligned(range.start, range.end, shift)
 }
 
 /// Where the words of a transcript are on the timeline. Its captions say it first: a cut moves them along with
@@ -710,8 +745,8 @@ fn TranscriptPlacement.find(p: TranscriptPlacement, start: zonda.time.Ticks, end
     let plain = PlacedWord { start, end, offset: zonda.time.ZERO, by_caption: false, can_cut: is_known }
     let (clip, from, is_caption, is_shown) = if p.captions.at(start) is .Some(c) { (c, start, true, true) }
         else if p.media.at(source) is .Some(c) { (c, source, false, true) }
-        else if p.captions.earliest is .Some(c) { (c, start, true, false) }
-        else if p.media.earliest is .Some(c) { (c, source, false, false) }
+        else if p.captions.earliest() is .Some(c) { (c, start, true, false) }
+        else if p.media.earliest() is .Some(c) { (c, source, false, false) }
         else { return plain }
     try {
         let at = clip.on_timeline(from)?
