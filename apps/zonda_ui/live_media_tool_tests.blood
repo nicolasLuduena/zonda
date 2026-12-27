@@ -104,7 +104,7 @@ priv fn write_file_mode(path: str, mode: u32) needs { std.sys.Fs } fails { std.s
 }
 
 test "zonda-mock-media-tool is never found in working folder, relative PATH, traversal PATH, or non-executable files" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Snapshot } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.Clock.Live } {
         let tmp = std.r#test.TempDir.with_prefix("zonda-mock-bin-path")?
         defer tmp.close_quiet()
         let root = tmp.path()
@@ -119,15 +119,25 @@ test "zonda-mock-media-tool is never found in working folder, relative PATH, tra
         let exec_tool = std.path.join(bin_dir, "zonda-mock-media-tool")
         write_file_mode(exec_tool, 0o755u32)?
 
+        // Plant a real 0o755 executable under the working folder (inside gitignored `out/`) so
+        // relative PATH entries point to an actual executable file even on a clean checkout.
+        let rel_dir = "out/.zonda-mock-bin-path-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(rel_dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(rel_dir) }
+        let rel_planted = std.path.join(rel_dir, "zonda-mock-media-tool")
+        write_file_mode(rel_planted, 0o755u32)?
+        assert live_bin_is_executable_file(rel_planted)
+        assert live_bin_is_executable_file("./$rel_planted")
+
         let trav_bin = std.path.join(nonexec_dir, "../bin")
-        for path in ["", ".", ".:out:./out:../out::", "out", nonexec_dir.clone(), trav_bin] {
+        for path in ["", ".", rel_dir.clone(), "./$rel_dir", ".:$rel_dir:./$rel_dir:../out::", nonexec_dir.clone(), trav_bin] {
             let env: std.sys.EnvMap = std.sys.EnvMap.from([("PATH", path.clone())])?
             provide { std.sys.Env.Fixed(env) } {
                 assert (try require_mock_media_tool_bin()) is .Err(.NotFound { env_var: "ZONDA_MOCK_MEDIA_TOOL_BIN", .. })
             }
         }
 
-        let env: std.sys.EnvMap = std.sys.EnvMap.from([("PATH", ".:out:${nonexec_dir}:${bin_dir}")])?
+        let env: std.sys.EnvMap = std.sys.EnvMap.from([("PATH", ".:$rel_dir:${nonexec_dir}:${bin_dir}")])?
         provide { std.sys.Env.Fixed(env) } {
             assert require_mock_media_tool_bin()? == exec_tool
         }
@@ -135,7 +145,7 @@ test "zonda-mock-media-tool is never found in working folder, relative PATH, tra
 }
 
 test "a relative, empty, traversal, missing, or non-executable ZONDA_MOCK_MEDIA_TOOL_BIN fails instead of falling back" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Snapshot } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.Clock.Live } {
         let tmp = std.r#test.TempDir.with_prefix("zonda-mock-bin-env")?
         defer tmp.close_quiet()
         let root = tmp.path()
@@ -153,6 +163,15 @@ test "a relative, empty, traversal, missing, or non-executable ZONDA_MOCK_MEDIA_
         let valid_tool = std.path.join(named_dir, "tool")
         write_file_mode(valid_tool, 0o755u32)?
 
+        // Plant a real 0o755 executable inside the working folder to prove relative env paths are
+        // refused even when the target exists and is executable.
+        let rel_dir = "out/.zonda-mock-bin-env-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(rel_dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(rel_dir) }
+        let rel_planted = std.path.join(rel_dir, "zonda-mock-media-tool")
+        write_file_mode(rel_planted, 0o755u32)?
+        assert live_bin_is_executable_file(rel_planted)
+
         // Explicitly empty env var fails rather than falling back to PATH.
         let empty_val: std.sys.EnvMap = std.sys.EnvMap.from([
             ("PATH", bin_dir.clone()),
@@ -162,8 +181,8 @@ test "a relative, empty, traversal, missing, or non-executable ZONDA_MOCK_MEDIA_
             assert (try require_mock_media_tool_bin()) is .Err(.Empty { env_var: "ZONDA_MOCK_MEDIA_TOOL_BIN" })
         }
 
-        // Relative env var paths are always refused.
-        for rel in ["zonda-mock-media-tool", "out/zonda-mock-media-tool", "./out/zonda-mock-media-tool"] {
+        // Relative env var paths are always refused, even when they name an existing executable.
+        for rel in [rel_planted.clone(), "./$rel_planted", "zonda-mock-media-tool"] {
             let env: std.sys.EnvMap = std.sys.EnvMap.from([
                 ("PATH", bin_dir.clone()),
                 ("ZONDA_MOCK_MEDIA_TOOL_BIN", rel.clone()),
