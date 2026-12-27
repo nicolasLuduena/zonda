@@ -330,6 +330,7 @@ class DeskCaptureCTests(unittest.TestCase):
 #define DESK_CAPTURE_NO_MAIN
 #include "desk-capture.c"
 #include <assert.h>
+#include <sys/wait.h>
 
 static void fill_xrgb(uint8_t *buf, uint32_t w, uint32_t h, uint8_t r, uint8_t g, uint8_t b) {
     for (uint32_t i = 0; i < w * h; i++) {
@@ -418,6 +419,35 @@ int main(void) {
     free(small_heap);
 
     watch_raw_state_free(&st);
+
+    // Regression test for >64 KiB short write + SIGTERM:
+    // A single 256 KiB write() to a full pipe returns a positive short write (e.g. 65536)
+    // when SIGTERM interrupts it with sa_flags=0; write_all_running must stop immediately
+    // instead of re-entering blocking write().
+    int pfd[2];
+    assert(pipe(pfd) == 0);
+    pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        close(pfd[0]);
+        install_signal_handlers();
+        running = 1;
+        size_t big_sz = 256 * 1024;
+        uint8_t *big = calloc(1, big_sz);
+        assert(big != NULL);
+        write_all_running(pfd[1], big, big_sz);
+        free(big);
+        close(pfd[1]);
+        _exit(running == 0 ? 0 : 2);
+    }
+    close(pfd[1]);
+    usleep(50000); // let child fill the 64 KiB pipe buffer and block in the 256 KiB write()
+    assert(kill(child, SIGTERM) == 0);
+    int status = 0;
+    pid_t waited = waitpid(child, &status, 0);
+    close(pfd[0]);
+    assert(waited == child);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
     return 0;
 }
 """

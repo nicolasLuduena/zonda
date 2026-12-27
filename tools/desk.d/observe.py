@@ -398,39 +398,19 @@ class ScreenRecorder:
                     cap_error = f"desk-capture exited early (rc={cap_rc}){': ' + cap_err_text if cap_err_text else ''}"
 
             if ff is not None:
-                ff_stderr_bytes = b""
                 timed_out = False
                 timeout_s = self._ff_stop_timeout
-                if ff_stderr_fh is not None:
+                try:
+                    ff.wait(timeout=timeout_s)
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+                    ff.kill()
                     try:
-                        ff.wait(timeout=timeout_s)
+                        ff.wait(timeout=5.0)
                     except subprocess.TimeoutExpired:
-                        timed_out = True
-                        ff.kill()
-                        try:
-                            ff.wait(timeout=5.0)
-                        except subprocess.TimeoutExpired:
-                            pass
-                    err_text = self._read_and_close_stderr(ff_stderr_fh)
-                    ff_stderr_fh = None
-                else:
-                    try:
-                        _, err_out = ff.communicate(timeout=timeout_s)
-                        if err_out:
-                            ff_stderr_bytes = err_out
-                    except subprocess.TimeoutExpired as exc:
-                        timed_out = True
-                        if exc.stderr:
-                            ff_stderr_bytes = exc.stderr
-                        ff.kill()
-                        try:
-                            _, tail_err = ff.communicate(timeout=5.0)
-                            if tail_err:
-                                ff_stderr_bytes += tail_err
-                        except subprocess.TimeoutExpired:
-                            if ff.stderr is not None:
-                                ff.stderr.close()
-                    err_text = ff_stderr_bytes.decode("utf-8", errors="replace").strip()[-500:]
+                        pass
+                err_text = self._read_and_close_stderr(ff_stderr_fh)
+                ff_stderr_fh = None
                 if timed_out:
                     ff_error = f"ffmpeg recording timed out after {timeout_s:g}s{': ' + err_text if err_text else ''}"
                 elif ff.returncode != 0:

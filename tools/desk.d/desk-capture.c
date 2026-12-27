@@ -20,10 +20,28 @@
 
 #include "wlr-screencopy-unstable-v1-client-protocol.h"
 
-#ifndef DESK_CAPTURE_NO_MAIN
 static volatile sig_atomic_t running = 1;
 static void on_sig(int s) { (void)s; running = 0; }
-#endif
+
+static void install_signal_handlers(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_sig;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; // no SA_RESTART so blocking stdout write() exits cleanly on SIGTERM/SIGINT
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+    signal(SIGPIPE, SIG_IGN);
+}
+
+static void write_all_running(int fd, const uint8_t *buf, size_t need) {
+    size_t off = 0;
+    while (running && off < need) {
+        ssize_t w = write(fd, buf + off, need - off);
+        if (w <= 0) { running = 0; break; }
+        off += (size_t)w;
+    }
+}
 
 struct ShmBuf {
     struct wl_buffer *wl_buf;
@@ -375,14 +393,7 @@ int main(int argc, char **argv) {
                         "       desk-capture watch [--frames-out PATH] [--raw-stdout] [--damage] [--fps N] [--duration SEC] [--region X,Y,W,H] [--cursor]\n");
         return 2;
     }
-    struct sigaction sa;
-    memset(&sa, 0, sizeof sa);
-    sa.sa_handler = on_sig;
-    sigemptyset(&sa.sa_mask);
-    sa.sa_flags = 0; // no SA_RESTART so blocking stdout write() exits cleanly on SIGTERM/SIGINT
-    sigaction(SIGTERM, &sa, NULL);
-    sigaction(SIGINT, &sa, NULL);
-    signal(SIGPIPE, SIG_IGN);
+    install_signal_handlers();
 
     const char *mode = argv[1];
     const char *shot_out = NULL;
@@ -489,12 +500,7 @@ int main(int argc, char **argv) {
             }
             if (raw_stdout) {
                 size_t need = (size_t)fs.w * (size_t)fs.h * 3;
-                size_t off = 0;
-                while (off < need) {
-                    ssize_t w = write(STDOUT_FILENO, raw_st.rgb + off, need - off);
-                    if (w <= 0) { running = 0; break; }
-                    off += (size_t)w;
-                }
+                write_all_running(STDOUT_FILENO, raw_st.rgb, need);
             }
             idx++;
             if (period_ns > 0 && running) {
