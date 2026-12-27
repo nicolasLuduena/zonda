@@ -21,6 +21,7 @@ from pathlib import Path
 ALL_JOBS = (
     "pure",
     "apps_media",
+    "apps_kit",
     "apps_daemon_cli",
     "apps_ui",
     "programs",
@@ -28,6 +29,9 @@ ALL_JOBS = (
     "cross_platform_build",
     "workflows",
 )
+
+LINUX_APP_JOBS = ("apps_media", "apps_kit", "apps_daemon_cli", "apps_ui")
+LINUX_ALL_JOBS = ("pure", *LINUX_APP_JOBS, "programs")
 
 # Paths that cannot affect any build, test, or workflow check.
 INERT_PATTERNS = (
@@ -55,13 +59,18 @@ LINUX_SETUP_PATTERNS = (
 
 MEDIA_PACKAGES = {
     "render",
+    "render_check",
     "text",
     "media_import",
     "mix",
+    "encode",
+    "encode_check",
     "export",
     "frames",
     "player",
+    "player_check",
 }
+KIT_PACKAGES = {"kit", "kit_gallery", "probe", "probe_demo"}
 DAEMON_CLI_PACKAGES = {"zondad", "zonda_cli", "mock_acp", "mock_media_tool"}
 UI_PACKAGES = {"zonda_ui"}
 RELEASE_BIN_PACKAGES = {"zondad", "zonda_cli", "zonda_ui"}
@@ -136,6 +145,7 @@ def compute_affected_jobs(
     pure_linux_closure = transitive_deps(pure_pkgs | {"zondad", "mock_acp"}, deps_by_pkg)
     pure_xp_closure = transitive_deps(pure_pkgs, deps_by_pkg)
     media_closure = transitive_deps(MEDIA_PACKAGES, deps_by_pkg)
+    kit_closure = transitive_deps(KIT_PACKAGES, deps_by_pkg)
     daemon_cli_closure = transitive_deps(DAEMON_CLI_PACKAGES, deps_by_pkg)
     ui_closure = transitive_deps(UI_PACKAGES | {"zondad", "mock_acp", "mock_media_tool"}, deps_by_pkg)
     cli_ui_closure = transitive_deps({"zonda_cli", "zonda_ui"}, deps_by_pkg)
@@ -159,11 +169,8 @@ def compute_affected_jobs(
         if path.startswith(".github/"):
             result["workflows"] = True
             if any(p.search(path) for p in LINUX_SETUP_PATTERNS):
-                result["pure"] = True
-                result["apps_media"] = True
-                result["apps_daemon_cli"] = True
-                result["apps_ui"] = True
-                result["programs"] = True
+                for job in LINUX_ALL_JOBS:
+                    result[job] = True
             continue
 
         if any(p.search(path) for p in INERT_PATTERNS):
@@ -171,23 +178,14 @@ def compute_affected_jobs(
 
         # Vendored blood/ui libraries affect every non-pure app and release binary.
         if path.startswith("vendor/"):
-            result["pure"] = True  # zondad links render/ui
-            result["apps_media"] = True
-            result["apps_daemon_cli"] = True
-            result["apps_ui"] = True
-            result["programs"] = True
-            result["cross_platform_build"] = True
+            for job in (*LINUX_ALL_JOBS, "cross_platform_build"):
+                result[job] = True  # zondad links render/ui
             continue
 
         # Pure workspace manifest or vendored pure packages under pkg/vendor/.
         if path == "pkg/workspace.blood" or path.startswith("pkg/vendor/"):
-            result["pure"] = True
-            result["cross_platform_pure"] = True
-            result["apps_media"] = True
-            result["apps_daemon_cli"] = True
-            result["apps_ui"] = True
-            result["programs"] = True
-            result["cross_platform_build"] = True
+            for job in (*LINUX_ALL_JOBS, "cross_platform_pure", "cross_platform_build"):
+                result[job] = True
             continue
 
         # Recognized workspace package under pkg/<name>/ or apps/<name>/.
@@ -202,6 +200,8 @@ def compute_affected_jobs(
                     result["cross_platform_pure"] = True
                 if pkg_name in media_closure:
                     result["apps_media"] = True
+                if pkg_name in kit_closure:
+                    result["apps_kit"] = True
                 if pkg_name in daemon_cli_closure:
                     result["apps_daemon_cli"] = True
                 if pkg_name in ui_closure:
@@ -215,10 +215,8 @@ def compute_affected_jobs(
             return all_true()
 
         if path == "tools/ci-test":
-            result["apps_media"] = True
-            result["apps_daemon_cli"] = True
-            result["apps_ui"] = True
-            result["programs"] = True
+            for job in (*LINUX_APP_JOBS, "programs"):
+                result[job] = True
             continue
 
         if path == "tools/build-macos-ffmpeg.sh":

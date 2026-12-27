@@ -4,11 +4,14 @@
 from __future__ import annotations
 
 import importlib.util
+import re
 import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT_PATH = REPO_ROOT / ".github" / "scripts" / "ci-changes.py"
+CI_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+TEST_TOOLS_PATH = REPO_ROOT / "tools" / "test-tools"
 
 spec = importlib.util.spec_from_file_location("ci_changes", SCRIPT_PATH)
 assert spec is not None and spec.loader is not None
@@ -46,6 +49,7 @@ class CiChangesTest(unittest.TestCase):
         self.assertFalse(jobs["pure"])
         self.assertFalse(jobs["cross_platform_pure"])
         self.assertFalse(jobs["apps_media"])
+        self.assertFalse(jobs["apps_kit"])
         self.assertFalse(jobs["apps_daemon_cli"])
         self.assertFalse(jobs["workflows"])
 
@@ -61,6 +65,7 @@ class CiChangesTest(unittest.TestCase):
         self.assertTrue(jobs["cross_platform_build"])
         self.assertTrue(jobs["programs"])
         self.assertFalse(jobs["apps_ui"])
+        self.assertFalse(jobs["apps_kit"])
         self.assertFalse(jobs["pure"])
         self.assertFalse(jobs["cross_platform_pure"])
 
@@ -69,10 +74,22 @@ class CiChangesTest(unittest.TestCase):
         self.assertTrue(jobs["pure"])
         self.assertTrue(jobs["cross_platform_pure"])
         self.assertTrue(jobs["apps_media"])
+        self.assertFalse(jobs["apps_kit"])
         self.assertTrue(jobs["apps_daemon_cli"])
         self.assertTrue(jobs["apps_ui"])
         self.assertTrue(jobs["programs"])
         self.assertTrue(jobs["cross_platform_build"])
+        self.assertFalse(jobs["workflows"])
+
+    def test_layout_pkg_triggers_apps_kit_and_ui(self) -> None:
+        jobs = ci_changes.compute_affected_jobs(["pkg/layout/layout.blood"], REPO_ROOT)
+        self.assertTrue(jobs["pure"])
+        self.assertTrue(jobs["cross_platform_pure"])
+        self.assertTrue(jobs["apps_kit"])
+        self.assertTrue(jobs["apps_ui"])
+        self.assertTrue(jobs["programs"])
+        self.assertTrue(jobs["cross_platform_build"])
+        self.assertFalse(jobs["apps_media"])
         self.assertFalse(jobs["workflows"])
 
     def test_unknown_root_file_fails_open(self) -> None:
@@ -86,11 +103,119 @@ class CiChangesTest(unittest.TestCase):
     def test_tools_ci_test_runs_app_suites_and_programs(self) -> None:
         jobs = ci_changes.compute_affected_jobs(["tools/ci-test"], REPO_ROOT)
         self.assertTrue(jobs["apps_media"])
+        self.assertTrue(jobs["apps_kit"])
         self.assertTrue(jobs["apps_daemon_cli"])
         self.assertTrue(jobs["apps_ui"])
         self.assertTrue(jobs["programs"])
         self.assertFalse(jobs["cross_platform_pure"])
         self.assertFalse(jobs["cross_platform_build"])
+
+    def test_omitted_media_and_check_apps_trigger_apps_media(self) -> None:
+        for path in (
+            "apps/encode/encoder.blood",
+            "apps/encode_check/acceptance_tests.blood",
+            "apps/render_check/acceptance_tests.blood",
+            "apps/player_check/regression_tests.blood",
+        ):
+            with self.subTest(path=path):
+                jobs = ci_changes.compute_affected_jobs([path], REPO_ROOT)
+                self.assertTrue(jobs["apps_media"], f"{path} must trigger apps_media")
+        for leaf in (
+            "apps/encode_check/acceptance_tests.blood",
+            "apps/render_check/acceptance_tests.blood",
+            "apps/player_check/regression_tests.blood",
+        ):
+            with self.subTest(leaf=leaf):
+                jobs = ci_changes.compute_affected_jobs([leaf], REPO_ROOT)
+                self.assertFalse(jobs["apps_kit"])
+                self.assertFalse(jobs["apps_ui"])
+                self.assertFalse(jobs["pure"])
+
+    def test_kit_and_probe_apps_trigger_apps_kit(self) -> None:
+        for shared in ("apps/kit/button.blood", "apps/probe/name.blood"):
+            with self.subTest(path=shared):
+                jobs = ci_changes.compute_affected_jobs([shared], REPO_ROOT)
+                self.assertTrue(jobs["apps_kit"])
+                self.assertTrue(jobs["apps_ui"])
+                self.assertTrue(jobs["programs"])
+                self.assertTrue(jobs["cross_platform_build"])
+                self.assertFalse(jobs["apps_media"])
+                self.assertFalse(jobs["pure"])
+                self.assertFalse(jobs["apps_daemon_cli"])
+        for leaf in ("apps/kit_gallery/gallery_tests.blood", "apps/probe_demo/demo_tests.blood"):
+            with self.subTest(path=leaf):
+                jobs = ci_changes.compute_affected_jobs([leaf], REPO_ROOT)
+                self.assertTrue(jobs["apps_kit"])
+                for k, v in jobs.items():
+                    if k != "apps_kit":
+                        self.assertFalse(v, f"expected {k} to be skipped for {leaf}")
+
+    def test_ci_workflow_wires_all_omitted_app_suites_and_matches_ci_changes(self) -> None:
+        workflow = CI_WORKFLOW_PATH.read_text(encoding="utf-8")
+
+        def job_block(job_id: str) -> str:
+            m = re.search(rf"^  {re.escape(job_id)}:\n(.*?)(?=^  [a-z0-9_-]+:\n|\Z)", workflow, re.M | re.S)
+            self.assertIsNotNone(m, f"missing job {job_id!r} in {CI_WORKFLOW_PATH}")
+            return m.group(1)
+
+        def apps_in_run_ci_test(block: str) -> set[str]:
+            found: set[str] = set()
+            for line in block.splitlines():
+                if "tools/ci-test " in line or line.strip().startswith("packages:"):
+                    found.update(re.findall(r"\bapps/([a-z0-9_]+)\b", line))
+            return found
+
+        media_block = job_block("apps-media")
+        kit_block = job_block("apps-kit")
+        apps_block = job_block("apps")
+        tools_block = job_block("tools-and-scripts")
+
+        self.assertIn("needs.changes.outputs.apps_media != 'false'", media_block)
+        self.assertIn("needs.changes.outputs.apps_kit != 'false'", kit_block)
+        self.assertIn("needs.changes.outputs.programs != 'false'", tools_block)
+        self.assertIn("tools/test-tools", tools_block)
+        self.assertIn("python3 scripts/test_ci_changes.py", tools_block)
+
+        media_wired = apps_in_run_ci_test(media_block)
+        kit_wired = apps_in_run_ci_test(kit_block)
+        apps_wired = apps_in_run_ci_test(apps_block)
+
+        expected_previously_omitted = {
+            "encode",
+            "encode_check",
+            "render_check",
+            "player_check",
+            "kit",
+            "kit_gallery",
+            "probe",
+            "probe_demo",
+        }
+        all_wired = media_wired | kit_wired | apps_wired
+        self.assertTrue(
+            expected_previously_omitted.issubset(all_wired),
+            f"missing omitted suites from ci.yml: {sorted(expected_previously_omitted - all_wired)}",
+        )
+        self.assertEqual(media_wired, ci_changes.MEDIA_PACKAGES)
+        self.assertEqual(kit_wired, ci_changes.KIT_PACKAGES)
+        self.assertEqual(apps_wired, ci_changes.DAEMON_CLI_PACKAGES | ci_changes.UI_PACKAGES)
+
+        changes_block = job_block("changes")
+        for job_key in ci_changes.ALL_JOBS:
+            self.assertRegex(
+                changes_block,
+                re.compile(
+                    rf"^\s+{re.escape(job_key)}:\s+\$\{{\{{\s*steps\.detect\.outputs\.{re.escape(job_key)}\s*\}}\}}$",
+                    re.M,
+                ),
+                f"changes job must expose output {job_key!r}",
+            )
+
+    def test_tools_test_tools_runs_sync_probe_unit_tests(self) -> None:
+        self.assertTrue((REPO_ROOT / "tools" / "desk.d" / "test_sync_probe.py").is_file())
+        script = TEST_TOOLS_PATH.read_text(encoding="utf-8")
+        self.assertIn("desk.d/test_sync_probe.py", script)
+        jobs = ci_changes.compute_affected_jobs(["tools/desk.d/sync_probe.py"], REPO_ROOT)
+        self.assertTrue(jobs["programs"])
 
 
 if __name__ == "__main__":
