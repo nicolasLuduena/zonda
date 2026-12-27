@@ -566,6 +566,9 @@ priv fn resolve_managed_bin_for_version(
 /// release. Callers must ensure no turn still depends on an older release.
 pub fn cleanup_stale_managed_releases(agents_dir: str, kind: AgentProfileKind) needs { std.sys.Fs } {
     let .Some(_) = managed_agent_package(kind) else { return () }
+    if managed_agent_installed_version(agents_dir, kind) is .None { return () }
+    let .Some(lock) = try_take_install_lock_nowait(agents_dir, kind) else { return () }
+    defer { std.sys.Fs.close(move lock) ?? () }
     let .Some(version) = managed_agent_installed_version(agents_dir, kind) else { return () }
     let kind_dir = managed_kind_dir(agents_dir, kind)
     let final_dir = std.path.join(kind_dir, version)
@@ -987,6 +990,31 @@ priv fn cleanup_staging_quiet(staging: str) needs { std.sys.Fs } {
     let _cleanup = try remove_dir_if_present(staging)
 }
 
+priv fn install_lock_path(agents_dir: str, kind: AgentProfileKind) -> str {
+    std.path.join(agents_dir, ".install-lock-${kind.as_str()}")
+}
+
+/// Non-blocking variant of `take_install_lock` for best-effort cleanup that should back off when
+/// an install or upgrade for `kind` is currently active.
+priv fn try_take_install_lock_nowait(
+    agents_dir: str,
+    kind: AgentProfileKind,
+) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    let path = install_lock_path(agents_dir, kind)
+    let opened = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 0o600)
+    let fd = match move opened {
+        .Ok(fd) => move fd,
+        .Err(_) => return .None,
+    }
+    match (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) {
+        .Ok(_) => .Some(move fd),
+        .Err(_) => {
+            std.sys.Fs.close(move fd) ?? ()
+            .None
+        },
+    }
+}
+
 /// Waits until no other install of `kind` runs, in this process or another. The system gives the
 /// lock back when its owner is gone.
 priv fn take_install_lock(
@@ -994,7 +1022,7 @@ priv fn take_install_lock(
     kind: AgentProfileKind,
     timeout_ns: u64,
 ) -> std.os.Fd needs { std.sys.Clock, std.sys.Fs } fails { AgentInstallError } {
-    let path = std.path.join(agents_dir, ".install-lock-${kind.as_str()}")
+    let path = install_lock_path(agents_dir, kind)
     let opened = try {
         std.sys.Fs.make_dir_all(agents_dir)?
         std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 0o600)?
@@ -1160,6 +1188,15 @@ pub fn upgrade_managed_agent(
     let .Some(base_package) = managed_agent_package(kind) else {
         return .NotInstalled
     }
+    if managed_agent_installed_version(agents_dir, kind) is .None {
+        return .NotInstalled
+    }
+    let lock_res = try take_install_lock(agents_dir, kind, timeout_ns)
+    let lock = match move lock_res {
+        .Ok(fd) => move fd,
+        .Err(err) => return .Skipped { reason: err.message() },
+    }
+    defer { std.sys.Fs.close(move lock) ?? () }
     let .Some(current_version) = managed_agent_installed_version(agents_dir, kind) else {
         return .NotInstalled
     }
