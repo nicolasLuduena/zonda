@@ -181,11 +181,11 @@ priv fn make_sample_plugins_json() -> str {
 
 test "resolve_active_composition_id_prefers_deliverable_then_selected_then_first" {
     let proj = make_two_comp_project()?
-    assert zonda_ui.panels.layers.resolve_active_composition_id(proj, .Some("deliv-b"), .Some("comp-a")) == .Some("comp-b")
-    assert zonda_ui.panels.layers.resolve_active_composition_id(proj, .None, .Some("comp-a")) == .Some("comp-a")
-    assert zonda_ui.panels.layers.resolve_active_composition_id(proj, .None, .None) == .Some("comp-b")
+    assert zonda_ui.resolve_active_composition_id(proj, .Some("deliv-b"), .Some("comp-a")) == .Some("comp-b")
+    assert zonda_ui.resolve_active_composition_id(proj, .None, .Some("comp-a")) == .Some("comp-a")
+    assert zonda_ui.resolve_active_composition_id(proj, .None, .None) == .Some("comp-b")
     // Non-existent selections fall back to first deliverable's composition.
-    assert zonda_ui.panels.layers.resolve_active_composition_id(proj, .Some("missing"), .Some("missing")) == .Some("comp-b")
+    assert zonda_ui.resolve_active_composition_id(proj, .Some("missing"), .Some("missing")) == .Some("comp-b")
 }
 
 test "from_plugins_json_skips_malformed_entries_and_disambiguates_colliding_keys" {
@@ -850,49 +850,11 @@ test "presets_panel_renders_no_project_and_no_composition_hints" {
 //    (from `acceptance_brand_presets_sidebar.rs`, Brand Kits cut per #214)
 // ---------------------------------------------------------------------------
 
-priv struct PresetsLab { root: str, zondad: str }
-
-priv fn find_zondad_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    if std.sys.Env.var("ZONDA_DAEMON_BIN") is .Some(bin) && bin != "" { return .Some(bin.clone()) }
-    for near in ["out/zondad", "../out/zondad"] {
-        if std.sys.Fs.exists(near) ?? false {
-            let whole = try std.sys.Fs.resolve(near)
-            if whole is .Ok(path) { return .Some(path.clone()) }
-        }
-    }
-    .None
-}
-
-priv fn PresetsLab.open(name: str) -> Option<PresetsLab> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
-    let .Some(zondad) = find_zondad_bin() else {
-        std.sys.Stdio.eprintln("skipped, no zondad: set ZONDA_DAEMON_BIN")
-        return .None
-    }
-    let root = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "zonda-presets-$name-${std.sys.Clock.now()}")
-    std.sys.Fs.make_dir_all(root)?
-    std.sys.Fs.make_dir_all(std.path.join(root, "config"))?
-    std.sys.Fs.make_dir_all(std.path.join(root, "ZondaProjects"))?
-    .Some(PresetsLab { root, zondad })
-}
-
-priv fn PresetsLab.at(l: PresetsLab, rel: str) -> str { std.path.join(l.root, rel) }
-
-priv fn PresetsLab.paths(l: PresetsLab) -> zonda.client.DaemonPaths {
-    zonda.client.DaemonPaths {
-        runtime_dir: l.at("runtime")
-        config_dir: l.at("config")
-        projects_dir: l.at("ZondaProjects")
-        daemon_bin_override: .Some(l.zondad.clone())
-    }
-}
-
-priv fn PresetsLab.close(l: PresetsLab) needs { std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let info = try zonda.client.DiscoveryInfo.read_from_dir(l.at("runtime"))
-    if info is .Ok(at) {
-        let client = try zonda.client.DaemonClient.from_endpoint("127.0.0.1:${at.port}", at.token)
-        if client is .Ok(c) { let _ = try c.shutdown() }
-    }
-    let _ = try std.sys.Fs.remove_tree(l.root)
+priv fn open_presets_lab(name: str) -> Option<zonda_ui.Lab> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let .Some(lab) = zonda_ui.Lab.open("presets-$name")? else { return .None }
+    std.sys.Fs.make_dir_all(lab.at("config"))?
+    std.sys.Fs.make_dir_all(lab.at("ZondaProjects"))?
+    .Some(lab)
 }
 
 priv fn create_static_brand_project_on_disk(dir: str, extra_ext: str = "") -> str needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -900,16 +862,6 @@ priv fn create_static_brand_project_on_disk(dir: str, extra_ext: str = "") -> st
     std.sys.write_text(std.path.join(dir, "zonda.json"), make_static_hero_project_json(extra_ext))?
     let resolved = try std.sys.Fs.resolve(dir)
     match resolved { .Ok(p) => p, .Err(_) => dir.clone() }
-}
-
-priv fn all_tree_texts(tree: probe.Tree) -> Vec<str> {
-    let out: Vec<str> = []
-    for e in tree.elements {
-        if e.text is .Some(t) { out.push(t.clone()) }
-        if e.label is .Some(t) { out.push(t.clone()) }
-        if e.help is .Some(t) { out.push(t.clone()) }
-    }
-    out
 }
 
 priv fn page_dims(project: zonda.doc.Project, comp_id: str, page_id: str) -> Option<(u32, u32)> {
@@ -957,7 +909,7 @@ test "daemon_connection_and_mirror_apply_platform_preset_with_ws_diffs_and_undo"
         std.os.Libc, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio
         std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
     } {
-        let .Some(lab) = PresetsLab.open("daemon")? else { return }
+        let .Some(lab) = open_presets_lab("daemon")? else { return }
         defer lab.close()
 
         let proj_dir = create_static_brand_project_on_disk(
@@ -1062,7 +1014,7 @@ test "daemon_connection_and_mirror_apply_platform_preset_with_ws_diffs_and_undo"
 }
 
 priv fn run_presets_ui(
-    lab: PresetsLab,
+    lab: zonda_ui.Lab,
     name: str,
     script: str,
     project_dir: str,
@@ -1106,7 +1058,7 @@ test "headless_brand_presets_sidebar_apply_undo_palette_and_es" {
         ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio
         std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, kit.FontFiles
     } {
-        let .Some(lab) = PresetsLab.open("headless")? else { return }
+        let .Some(lab) = open_presets_lab("headless")? else { return }
         defer lab.close()
 
         let project_dir = create_static_brand_project_on_disk(
@@ -1143,7 +1095,7 @@ test "headless_brand_presets_sidebar_apply_undo_palette_and_es" {
         assert run_presets_ui(lab, "es", open_script, project_dir, "es", ["--at", "0.24"])? == 0
         let es_tree = probe.Tree.parse(std.sys.Fs.read_text(lab.at("es.json"))?)?
         assert es_tree.warnings == []
-        let es_texts = all_tree_texts(es_tree)
+        let es_texts = zonda_ui.all_tree_texts(es_tree)
         let es_cat = zonda.i18n.bundled()?
         es_cat.set_locale("es")?
         let no_args = zonda.i18n.Args.new()
