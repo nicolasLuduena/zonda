@@ -339,7 +339,25 @@ test "external_mcp save and load enforce 0700/0600, symlink/FIFO/size/depth limi
         let sneaky_srv = stdio_server("sneaky", sneaky_link, [], [])
         assert (try sneaky_srv.validate_command_on_disk()) is .Err(.InvalidExternalMcp { field: "command", .. })
         let sneaky_bare = stdio_server("sneaky-bare", "my-safe-tool", [], [])
-        assert (try sneaky_bare.validate_command_on_disk_with_path(.Some(bin_dir))) is .Err(.InvalidExternalMcp { field: "command", .. })
+        assert (try sneaky_bare.validate_command_on_disk_with_path(.Some(bin_dir.clone()))) is .Err(.InvalidExternalMcp { field: "command", .. })
+
+        // Non-directory (ENOTDIR) and unreadable (EACCES) PATH entries are skipped like POSIX execvp:
+        // benign bare commands succeed, while a symlinked shell later in PATH is still caught.
+        let file_in_path = std.path.join(td.path(), "not-a-dir")
+        std.sys.write_text(file_in_path, "regular file")?
+        let locked_dir = std.path.join(td.path(), "locked-bin")
+        std.sys.Fs.create_dir_mode(locked_dir, 0o700u32)?
+        let locked_fd = std.sys.Fs.open(locked_dir, .Read)?
+        defer {
+            let _ = try std.sys.set_file_mode(locked_fd, 0o700u32)
+            std.sys.Fs.close_quiet(move locked_fd)
+        }
+        std.sys.set_file_mode(locked_fd, 0o000u32)?
+        let mixed_path = "$file_in_path:$locked_dir:$bin_dir"
+        let benign_bare = stdio_server("benign-bare", "zonda-helper", [], [])
+        assert (try benign_bare.validate_command_on_disk_with_path(.Some(mixed_path.clone()))) is .Ok(_)
+        assert (try sneaky_bare.validate_command_on_disk_with_path(.Some(mixed_path))) is .Err(.InvalidExternalMcp { field: "command", .. })
+
         let sneaky_reg = ExternalMcpRegistry.empty()
         sneaky_reg.upsert(sneaky_srv)?
         assert (try sneaky_reg.save(std.path.join(td.path(), "cfg_sneaky"))) is .Err(.InvalidExternalMcp { field: "command", .. })
