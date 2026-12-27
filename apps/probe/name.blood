@@ -94,6 +94,19 @@ priv fn attach<Msg>(mut v: ui.View<Msg>, node: u32, what: u8, text: str) {
     v.edit_gen = v.edit_gen.wrapping_add(1u64)
 }
 
+priv fn is_probe_mark_shape(m: ui.engine.Mark) -> bool {
+    m.value_len == 0u32
+        && m.flags == 0u8
+        && !m.is_switch
+        && !m.is_dialog
+        && !m.is_heading
+        && !m.multiline_field
+        && !m.decorative
+        && !m.draggable
+        && !m.input_handler
+        && m.field_label is .None
+}
+
 /// Returns true if byte offset `pos` falls inside any `value_len > 0` mark's byte slice
 /// (e.g. `View.describe_bytes`), preventing an empty `View.describe(0, "")` immediately before
 /// raw describe bytes from aliasing a probe record.
@@ -107,9 +120,49 @@ priv fn is_in_value_mark(d: ui.engine.Decl, pos: u64) -> bool {
     false
 }
 
-/// Validates and parses a probe record header at `at` in `d.bytes`, returning `(what, size)`.
-priv fn parse_record_at(d: ui.engine.Decl, m: ui.engine.Mark) -> Option<(u8, u64)> {
-    if m.value_len != 0u32 { return .None }
+/// Collects sorted, merged `[start, end)` byte slices of all `value_len > 0` marks in one O(M) pass.
+priv fn collect_value_ranges(d: ui.engine.Decl) -> Vec<(u64, u64)> {
+    let raw: Vec<(u64, u64)> = []
+    for mk in d.marks {
+        if mk.value_len == 0u32 { continue }
+        let start = mk.value_at.to_u64()
+        raw.push((start, start + mk.value_len.to_u64()))
+    }
+    if raw.len() <= 1u64 { return raw }
+    raw.sort_by(|a, b| a.0.cmp(b.0))
+    let merged: Vec<(u64, u64)> = [raw[0u64]]
+    for i in 1u64..raw.len() {
+        let cur = raw[i]
+        let last_idx = merged.len() - 1u64
+        if cur.0 <= merged[last_idx].1 {
+            if cur.1 > merged[last_idx].1 { merged[last_idx] = (merged[last_idx].0, cur.1) }
+        } else {
+            merged.push(cur)
+        }
+    }
+    merged
+}
+
+priv fn pos_in_ranges(ranges: [(u64, u64)], pos: u64) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = ranges.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let r = ranges[mid]
+        if pos < r.0 {
+            hi = mid
+        } else if pos >= r.1 {
+            lo = mid + 1u64
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+/// O(1) probe record header validation at `m.value_at` in `d.bytes`, returning `(what, size)`.
+priv fn parse_record_header(d: ui.engine.Decl, m: ui.engine.Mark) -> Option<(u8, u64)> {
+    if !is_probe_mark_shape(m) { return .None }
     let at = m.value_at.to_u64()
     let n = d.bytes.len()
     if at == 0u64 || at + HEAD > n || d.bytes[at] != TAG || d.bytes[at - 1u64] != 0u8 { return .None }
@@ -118,7 +171,7 @@ priv fn parse_record_at(d: ui.engine.Decl, m: ui.engine.Mark) -> Option<(u8, u64
     let size = d.bytes[at + 2u64].to_u64()
         + d.bytes[at + 3u64].to_u64() * 256u64
         + d.bytes[at + 4u64].to_u64() * 65536u64
-    if at + HEAD + size > n || is_in_value_mark(d, at) { return .None }
+    if at + HEAD + size > n { return .None }
     .Some((what, size))
 }
 
@@ -144,11 +197,11 @@ pub fn is_over_role<Msg>(w: ui.Scene<Msg>, role: str) -> bool {
 }
 
 priv fn is_said(d: ui.engine.Decl, m: ui.engine.Mark, what: u8, text: str) -> bool {
-    let .Some((rec_what, size)) = parse_record_at(d, m) else { return false }
+    let .Some((rec_what, size)) = parse_record_header(d, m) else { return false }
     if rec_what != what || size != text.len() { return false }
     let at = m.value_at.to_u64()
     let said: [u8] = d.bytes.view_of()[at + HEAD..at + HEAD + size]
-    said == std.bytes.of_str(text)
+    said == std.bytes.of_str(text) && !is_in_value_mark(d, at)
 }
 
 /// The name of the control under the pointer, and where that is on the screen.
@@ -185,9 +238,12 @@ struct Said { node: u64, what: u8, text: str }
 
 fn said(d: ui.engine.Decl) -> Vec<Said> {
     let out: Vec<Said> = []
+    let value_ranges = collect_value_ranges(d)
+    let has_value_ranges = !value_ranges.is_empty()
     for m in d.marks {
-        let .Some((what, size)) = parse_record_at(d, m) else { continue }
+        let .Some((what, size)) = parse_record_header(d, m) else { continue }
         let at = m.value_at.to_u64()
+        if has_value_ranges && pos_in_ranges(value_ranges.view_of(), at) { continue }
         out.push(Said { node: m.node.to_u64(), what, text: std.text.from_utf8_lossy(d.bytes.view_of()[at + HEAD..at + HEAD + size]) })
     }
     out

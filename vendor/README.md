@@ -18,7 +18,7 @@ file reveal via `sd-bus` in `libsystemd`), `pkg/ui/package.blood` (linking `dial
 `pkg/ui/linux_shell_tests.blood` (where our host sends more than upstream's: a key let go, the tilt wheel, drags
 on any button),
 and two new files: `pkg/ui/window/linux_gpu.blood` and `pkg/ui/window/linux_dialog.blood`.
-Outside the host there are three: `pkg/ui/routing/routes.blood` keeps decorative parts out of the Tab
+Outside the host there are four: `pkg/ui/routing/routes.blood` keeps decorative parts out of the Tab
 order, and `pkg/ui/authority/contract.blood`, `pkg/ui/slab/field.blood`, `routing/ephemera.blood` and
 `step.blood` let the pointer select in single-line fields (`press_field`, `drag_field`), including
 per-cluster visual spans (`GlyphStop.lead`/`trail`/`rtl`) for right-to-left and mixed-direction
