@@ -1,0 +1,264 @@
+/// Text that a timed Composition shows over its Timeline for a span of ticks.
+namespace zonda.doc
+
+/// Most timed text layers that one Composition can have.
+pub const MAX_TIMED_TEXTS_PER_COMPOSITION: u64 = 256
+
+/// Text overlay (a title, a lower third, a line of credits) placed on a timed `Composition` over `[timeline_in, timeline_in + duration)`.
+@derive(Eq, Show)
+pub struct TimedTextLayer {
+    pub id: str
+    pub name: str
+    pub timeline_in: zonda.time.Ticks
+    pub duration: zonda.time.Ticks
+    pub visible: bool
+    pub locked: bool = false
+    pub opacity: f32
+    pub transform: Transform2D
+    pub text: str
+    pub language: str
+    pub style: TextStyle
+    /// Project variables that stand in for `text`, `style.font_family` and `style.color` when it is drawn.
+    pub text_variable: Option<str> = .None
+    pub font_variable: Option<str> = .None
+    pub color_variable: Option<str> = .None
+}
+
+pub fn TimedTextLayer.timeline_range(tt: TimedTextLayer) -> zonda.time.TimeRange fails { DocError } {
+    try { zonda.time.TimeRange.from_start_duration(tt.timeline_in, tt.duration)? } catch { te => fail .Time(te) }
+}
+
+pub fn TimedTextLayer.validate_structure(tt: TimedTextLayer) -> zonda.time.TimeRange fails { DocError } {
+    validate_identifier(tt.id, "timed_text.id")?
+    validate_label(tt.name, "timed_text.name")?
+    if tt.timeline_in < zonda.time.ZERO {
+        fail .InvalidField {
+            field: "timed_text.timeline_in",
+            reason: "timed text timeline_in cannot be negative",
+        }
+    }
+    if tt.duration <= zonda.time.ZERO {
+        fail .InvalidField {
+            field: "timed_text.duration",
+            reason: "timed text duration must be strictly positive",
+        }
+    }
+    if !is_finite_f32(tt.opacity) || tt.opacity < 0.0f32 || tt.opacity > 1.0f32 {
+        fail .InvalidField {
+            field: "timed_text.opacity",
+            reason: "timed text opacity must be finite and within [0.0, 1.0]",
+        }
+    }
+    tt.transform.validate()?
+    if tt.text.len() > MAX_TEXT_LAYER_BYTES {
+        fail .TextTooLong { actual: tt.text.len(), max: MAX_TEXT_LAYER_BYTES }
+    }
+    if contains_nul(tt.text) {
+        fail .InvalidField { field: "timed_text.text", reason: "text content cannot contain NUL bytes" }
+    }
+    validate_bcp47_language_tag(tt.language)?
+    tt.style.validate()?
+    if tt.text_variable is .Some(var_id) { validate_shape_variable_id(var_id, "timed_text.text_variable")? }
+    if tt.font_variable is .Some(var_id) { validate_shape_variable_id(var_id, "timed_text.font_variable")? }
+    if tt.color_variable is .Some(var_id) { validate_shape_variable_id(var_id, "timed_text.color_variable")? }
+    tt.timeline_range()?
+}
+
+pub fn TimedTextLayer.validate(
+    tt: TimedTextLayer,
+    timeline_duration: zonda.time.Ticks,
+    variables: Map<str, Variable>,
+) -> zonda.time.TimeRange fails { DocError } {
+    let range = tt.validate_structure()?
+    if range.end > timeline_duration {
+        fail .InvalidField {
+            field: "timed_text.duration",
+            reason: "timed text interval exceeds timeline duration",
+        }
+    }
+    let _ = tt.resolve(variables)?
+    range
+}
+
+/// The words and the style that are drawn: those of the layer, with the values of its project variables in them.
+pub fn TimedTextLayer.resolve(tt: TimedTextLayer, variables: Map<str, Variable>) -> (str, TextStyle) fails { DocError } {
+    let text = tt.text.clone()
+    let style = tt.style.clone()
+    if tt.text_variable is .Some(id) {
+        match typed_variable(id, variables)? {
+            .String(words) => text = words.clone(),
+            other => fail .VariableTypeMismatch { variable_id: id.clone(), expected: .String, actual: other.value_type() },
+        }
+        if text.len() > MAX_TEXT_LAYER_BYTES { fail .TextTooLong { actual: text.len(), max: MAX_TEXT_LAYER_BYTES } }
+    }
+    if tt.font_variable is .Some(id) {
+        match typed_variable(id, variables)? {
+            .Font(family) => style.font_family = family.clone(),
+            other => fail .VariableTypeMismatch { variable_id: id.clone(), expected: .Font, actual: other.value_type() },
+        }
+    }
+    if tt.color_variable is .Some(id) {
+        match typed_variable(id, variables)? {
+            .Color(color) => style.color = color,
+            other => fail .VariableTypeMismatch { variable_id: id.clone(), expected: .Color, actual: other.value_type() },
+        }
+    }
+    style.validate()?
+    (text, style)
+}
+
+priv fn typed_variable(id: str, variables: Map<str, Variable>) -> VariableValue fails { DocError } {
+    let .Some(variable) = variables.get_view(id) else { fail .MissingReference { kind: "variable", id: id.clone() } }
+    variable.value.clone()
+}
+
+pub fn decode_timed_text_layer(mut r: JsonReader) -> TimedTextLayer fails { DocError } {
+    r.begin_object()?
+    let id: Option<str> = .None
+    let name: Option<str> = .None
+    let timeline_in: Option<zonda.time.Ticks> = .None
+    let duration: Option<zonda.time.Ticks> = .None
+    let visible: Option<bool> = .None
+    let seen_locked = false
+    let locked = false
+    let opacity: Option<f32> = .None
+    let transform: Option<Transform2D> = .None
+    let text: Option<str> = .None
+    let language: Option<str> = .None
+    let style: Option<TextStyle> = .None
+    let seen_text_variable = false
+    let text_variable: Option<str> = .None
+    let seen_font_variable = false
+    let font_variable: Option<str> = .None
+    let seen_color_variable = false
+    let color_variable: Option<str> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "id" => {
+                if id is .Some(_) { fail malformed(.Data, "duplicate field `id`") }
+                id = .Some(r.read_str()?)
+            },
+            "name" => {
+                if name is .Some(_) { fail malformed(.Data, "duplicate field `name`") }
+                name = .Some(r.read_str()?)
+            },
+            "timeline_in" => {
+                if timeline_in is .Some(_) { fail malformed(.Data, "duplicate field `timeline_in`") }
+                timeline_in = .Some(zonda.time.Ticks.new(r.read_i64()?))
+            },
+            "duration" => {
+                if duration is .Some(_) { fail malformed(.Data, "duplicate field `duration`") }
+                duration = .Some(zonda.time.Ticks.new(r.read_i64()?))
+            },
+            "visible" => {
+                if visible is .Some(_) { fail malformed(.Data, "duplicate field `visible`") }
+                visible = .Some(r.read_bool()?)
+            },
+            "locked" => {
+                if seen_locked { fail malformed(.Data, "duplicate field `locked`") }
+                seen_locked = true
+                locked = r.read_bool()?
+            },
+            "opacity" => {
+                if opacity is .Some(_) { fail malformed(.Data, "duplicate field `opacity`") }
+                opacity = .Some(r.read_f32()?)
+            },
+            "transform" => {
+                if transform is .Some(_) { fail malformed(.Data, "duplicate field `transform`") }
+                transform = .Some(decode_transform2d(mut r)?)
+            },
+            "text" => {
+                if text is .Some(_) { fail malformed(.Data, "duplicate field `text`") }
+                text = .Some(r.read_str()?)
+            },
+            "language" => {
+                if language is .Some(_) { fail malformed(.Data, "duplicate field `language`") }
+                language = .Some(r.read_str()?)
+            },
+            "style" => {
+                if style is .Some(_) { fail malformed(.Data, "duplicate field `style`") }
+                style = .Some(decode_text_style(mut r)?)
+            },
+            "text_variable" => {
+                if seen_text_variable { fail malformed(.Data, "duplicate field `text_variable`") }
+                seen_text_variable = true
+                if r.peek() == .Some('n') {
+                    r.skip_any_value()?
+                    text_variable = .None
+                } else {
+                    text_variable = .Some(r.read_str()?)
+                }
+            },
+            "font_variable" => {
+                if seen_font_variable { fail malformed(.Data, "duplicate field `font_variable`") }
+                seen_font_variable = true
+                if r.peek() == .Some('n') {
+                    r.skip_any_value()?
+                    font_variable = .None
+                } else {
+                    font_variable = .Some(r.read_str()?)
+                }
+            },
+            "color_variable" => {
+                if seen_color_variable { fail malformed(.Data, "duplicate field `color_variable`") }
+                seen_color_variable = true
+                if r.peek() == .Some('n') {
+                    r.skip_any_value()?
+                    color_variable = .None
+                } else {
+                    color_variable = .Some(r.read_str()?)
+                }
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(idv) = id else { fail malformed(.Data, "missing field `id`") }
+    let .Some(namev) = name else { fail malformed(.Data, "missing field `name`") }
+    let .Some(tiv) = timeline_in else { fail malformed(.Data, "missing field `timeline_in`") }
+    let .Some(durv) = duration else { fail malformed(.Data, "missing field `duration`") }
+    let .Some(visv) = visible else { fail malformed(.Data, "missing field `visible`") }
+    let .Some(opv) = opacity else { fail malformed(.Data, "missing field `opacity`") }
+    let .Some(trv) = transform else { fail malformed(.Data, "missing field `transform`") }
+    let .Some(txv) = text else { fail malformed(.Data, "missing field `text`") }
+    let .Some(lav) = language else { fail malformed(.Data, "missing field `language`") }
+    let .Some(stv) = style else { fail malformed(.Data, "missing field `style`") }
+    TimedTextLayer {
+        id: move idv,
+        name: move namev,
+        timeline_in: tiv,
+        duration: durv,
+        visible: visv,
+        locked,
+        opacity: opv,
+        transform: trv,
+        text: move txv,
+        language: move lav,
+        style: move stv,
+        text_variable: move text_variable,
+        font_variable: move font_variable,
+        color_variable: move color_variable,
+    }
+}
+
+pub fn write_timed_text_layer(tt: TimedTextLayer, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("id", tt.id)
+    w.field_str("name", tt.name)
+    w.field_i64("timeline_in", tt.timeline_in.as_i64())
+    w.field_i64("duration", tt.duration.as_i64())
+    w.field_bool("visible", tt.visible)
+    w.field_bool("locked", tt.locked)
+    w.field_f32("opacity", tt.opacity)
+    w.key("transform")
+    write_transform2d(tt.transform, mut w)
+    w.field_str("text", tt.text)
+    w.field_str("language", tt.language)
+    w.key("style")
+    write_text_style(tt.style, mut w)
+    if tt.text_variable is .Some(id) { w.field_str("text_variable", id) }
+    if tt.font_variable is .Some(id) { w.field_str("font_variable", id) }
+    if tt.color_variable is .Some(id) { w.field_str("color_variable", id) }
+    w.end_object()
+}
