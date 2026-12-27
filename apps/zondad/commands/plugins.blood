@@ -1,11 +1,7 @@
-/// Bounded, symlink-safe plugin discovery for `GET /v1/commands`: loads built-in Platform Presets
-/// from `zonda.data`, scans global (`<config_dir>/plugins/`) and project-local
-/// (`<project_dir>/plugins/`) `plugin.json`, `tool.json`, and `*.json` manifests for Platform
-/// Presets and Media Tools, and computes `matte_segment` presence by resolved tool ID for
+/// Bounded, symlink-safe plugin discovery for `GET /v1/commands`: loads built-in, global, and
+/// project-local Brand Kits, Platform Presets, and Media Tools via a single `PluginRegistry`
+/// discovery pass and computes `matte_segment` presence by resolved tool ID for
 /// `layer.remove_background` gating.
-///
-/// Mirrors the Platform Preset and Media Tool discovery portions of `crates/zonda-plugin/src/registry.rs`,
-/// `manifest.rs`, `media_tool.rs`, and `media_tool_general.rs` while omitting dropped Brand Kit packs (#214).
 namespace zondad
 
 const PLUGINS_DIR_NAME: str = "plugins"
@@ -65,81 +61,46 @@ enum DecodedBackend {
     },
 }
 
-/// Discovers Platform Presets and `matte_segment` Media Tool presence across built-in, global,
-/// and optional project-local plugin tiers. Untrusted/malformed/oversized manifests degrade
-/// gracefully without failing `GET /v1/commands`.
+/// Discovers Brand Kits, Platform Presets, and `matte_segment` Media Tool presence across
+/// built-in, global, and optional project-local plugin tiers in a single `PluginRegistry` pass.
+/// Untrusted/malformed/oversized manifests degrade gracefully without failing `GET /v1/commands`.
 pub fn discover_command_plugins(
     cfg_dir: str,
     project_dir: Option<str>,
 ) -> PluginCommandSnapshot needs { std.sys.Fs } {
-    let plugins_by_id: Map<str, LoadedPresetPlugin> = Map.new()
-    let tools_by_id: Map<str, LoadedMediaTool> = Map.new()
-
-    // 1. Built-in Platform Presets from `zonda.data` (lowest precedence).
-    if zonda.data.builtin("platform_presets") is .Some(raw_builtin) {
-        if parse_preset_plugin_manifest(raw_builtin, TIER_BUILTIN) is .Some(loaded) {
-            let key = loaded.id.clone()
-            plugins_by_id.insert(move key, move loaded)
-        }
-    }
-
-    // 2. Global plugins (`<cfg_dir>/plugins/`).
-    scan_plugins_parent(cfg_dir, TIER_GLOBAL, mut plugins_by_id, mut tools_by_id)
-
-    // 3. Project-local plugins (`<project_dir>/plugins/`, highest precedence).
-    if project_dir is .Some(proj_dir) {
-        scan_plugins_parent(proj_dir, TIER_PROJECT, mut plugins_by_id, mut tools_by_id)
-    }
-
-    // Rebuild resolved presets in ascending tier order so replacing a plugin never drops
-    // lower-tier presets it had shadowed.
-    let resolved: Map<str, PlatformPresetSummary> = Map.new()
-    for tier in [TIER_BUILTIN, TIER_GLOBAL, TIER_PROJECT] {
-        let plugin_ids: Vec<str> = []
-        for k in plugins_by_id.keys_view() {
-            plugin_ids.push(k.clone())
-        }
-        plugin_ids.sort_by { a, b => compare_str_lex(a, b) }
-        for pid in plugin_ids {
-            if plugins_by_id.lookup(pid) is .Some(loaded) && loaded.tier == tier {
-                for preset in loaded.presets {
-                    let key = preset.id.clone()
-                    resolved.insert(move key, preset.clone())
-                }
-            }
-        }
-    }
-
-    let presets: Vec<PlatformPresetSummary> = []
-    for k in resolved.keys_view() {
-        if resolved.lookup(k) is .Some(preset) {
-            presets.push(move preset)
-        }
-    }
-
-    let has_matte = for k in tools_by_id.keys_view() {
-        if tools_by_id.lookup(k) is .Some(tool) && tool.kind == "matte_segment" {
-            break true
-        }
-    } else {
-        false
+    let reg = match (try zonda.plugins.PluginRegistry.discover(.Some(cfg_dir.clone()), project_dir.clone())) {
+        .Ok(r) => r,
+        .Err(_) => match (try zonda.plugins.PluginRegistry.builtin()) {
+            .Ok(r) => r,
+            .Err(_) => return PluginCommandSnapshot {},
+        },
     }
 
     let brand_kits: Vec<BrandKitSummary> = []
-    let discovered_bk = try zonda.plugins.PluginRegistry.discover(.Some(cfg_dir.clone()), project_dir.clone())
-    if discovered_bk is .Ok(reg) {
-        for resolved in reg.brand_kits() {
-            brand_kits.push(BrandKitSummary {
-                id: resolved.brand_kit.id.clone(),
-                name: resolved.brand_kit.name.clone(),
-            })
-        }
-    } else if (try zonda.plugins.PluginRegistry.builtin()) is .Ok(reg) {
-        for resolved in reg.brand_kits() {
-            brand_kits.push(BrandKitSummary {
-                id: resolved.brand_kit.id.clone(),
-                name: resolved.brand_kit.name.clone(),
-            })
+    for resolved in reg.brand_kits() {
+        brand_kits.push(BrandKitSummary {
+            id: resolved.brand_kit.id.clone(),
+            name: resolved.brand_kit.name.clone(),
+        })
+    }
+
+    let presets: Vec<PlatformPresetSummary> = []
+    for resolved in reg.platform_presets() {
+        presets.push(PlatformPresetSummary {
+            id: resolved.preset.id.clone(),
+            name: resolved.preset.name.clone(),
+            aspect_ratio: resolved.preset.aspect_ratio.clone(),
+            width: resolved.preset.width,
+            height: resolved.preset.height,
+            platforms: resolved.preset.platforms.clone(),
+        })
+    }
+
+    let has_matte = false
+    for resolved in reg.media_tools() {
+        if resolved.tool.kind == .MatteSegment {
+            has_matte = true
+            break
         }
     }
 

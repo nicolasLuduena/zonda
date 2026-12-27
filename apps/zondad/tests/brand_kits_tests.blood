@@ -154,3 +154,158 @@ test "brand kit MCP tools read_tool parses apply_brand_kit and create_brand_kit 
         assert (try read_tool("3", "apply_brand_kit", bad_args, .Owner)) is .Err(_)
     }
 }
+
+test "apply_brand_kit validates apply_commands before materializing built-in logo PNG" {
+    provide { Machine } {
+        let td = std.test.TempDir.with_prefix("zondad_brand_kit_mismatch_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let cfg = std.path.join(td.path(), "cfg")
+        std.sys.Fs.make_dir_all(cfg)?
+        let folder = bk_test_project(td.path(), "proj")?
+
+        // Pre-seed `color.primary` with a Scalar type so applying Cobalt Signal fails VariableTypeMismatch.
+        let p = zonda.doc.load_project_dir(folder)?
+        let vid = zonda.doc.VariableId.new("color.primary")?
+        p.variables.insert("color.primary", zonda.doc.Variable { id: vid, name: .Some("Wrong Type"), value: .Scalar(42.0f32) })
+        let _ = zonda.doc.save_project_dir(folder, p)?
+
+        let cache = std.sync.Shared.new_mutex<PluginCache>(PluginCache.new(false))
+        defer { std.sync.Shared.release_mutex<PluginCache>(move cache) }
+        let facts = Facts { pid: 23, stopping: false, config_dir: cfg }
+        let d = Desk { project: folder.clone(), session: .None }
+
+        let req = post_request(
+            "/v1/plugins/brand-kits/apply",
+            "{\"project_dir\":${quoted(folder)},\"brand_kit_id\":\"zonda.brand.cobalt-signal\"}",
+        )
+        assert (try answer_brand_kits_in_desk(mut d, req, facts, cache)) is .Err(_)
+        assert !std.sys.Fs.exists(std.path.join(folder, "assets/brand-cobalt-logo.png"))?
+        assert !std.sys.Fs.exists(std.path.join(folder, "assets"))?
+    }
+}
+
+test "POST /v1/projects/preview with Brand Kit transaction mutates no files, revision, or history" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi,
+        render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles,
+        frames.FramesFfi, mix.MixFfi, std.Unsafe
+    } {
+        let td = std.test.TempDir.with_prefix("zondad_brand_kit_preview_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = bk_test_project(td.path(), "proj")?
+        let here = "{\"project_dir\":${quoted(folder)}"
+        let d = desk_for(folder)?
+
+        let files_before = all_files(folder)?
+        let (snap_before, _) = d.told("/v1/projects/snapshot", "${here}}")?
+        assert snap_before.body.contains("\"revision\":0,\"can_undo\":false,\"can_redo\":false,")
+
+        let .Some(open) = d.session else { assert false; return () }
+        let reg = zonda.plugins.PluginRegistry.builtin()?
+        let tx = reg.build_apply_brand_kit_transaction("zonda.brand.cobalt-signal", open.store.project())?
+        let tx_json = tx.to_json_pretty()?
+
+        let (prev_reply, prev_event) = d.told(PREVIEW_PATH, preview_of(folder, 0u64, "\"transaction\":${tx_json}"))?
+        assert prev_reply.status == 200u16
+        assert prev_event is .None
+        assert prev_reply.body.contains("\"color.primary\"")
+        assert prev_reply.body.contains("\"zonda.brand_kit\"")
+        assert prev_reply.body.contains("zonda.brand.cobalt-signal")
+
+        // Disk files, revision, history flags, and live project are completely untouched.
+        assert all_files(folder)? == files_before
+        let (snap_after, _) = d.told("/v1/projects/snapshot", "${here}}")?
+        assert snap_after.body == snap_before.body
+        assert d.is_as_it_left_it()?
+    }
+}
+
+test "MCP tools/call executes create_brand_kit, overwrite refusal, failure rollback, apply_brand_kit, and single Undo" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi,
+        render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles,
+        frames.FramesFfi, mix.MixFfi, std.Unsafe
+    } {
+        let td = std.test.TempDir.with_prefix("zondad_brand_kit_mcp_e2e_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let cfg = std.path.join(td.path(), "cfg")
+        std.sys.Fs.make_dir_all(cfg)?
+        let folder = bk_test_project(td.path(), "proj")?
+
+        let lock = std.sync.Shared.new_mutex<u8>(0u8)
+        defer { std.sync.Shared.release_mutex<u8>(move lock) }
+        let facts = Facts { pid: 24, stopping: false, config_dir: cfg.clone() }
+        let caller = Caller.Owner
+        let d = Desk { project: folder.clone(), session: .None }
+
+        // 1. Failure rollback: put a malformed sibling `plugin.json` inside the deterministic pack
+        //    dir so reload verification emits a warning under that pack dir and rolls back `brand-kit.json`.
+        let rb_dir_name = zonda.plugins.brand_kit_pack_dir_name("acme.rollback")?
+        let rb_pack_dir = std.path.join(std.path.join(folder, "plugins"), rb_dir_name)
+        std.sys.Fs.make_dir_all(rb_pack_dir)?
+        std.sys.write_text(std.path.join(rb_pack_dir, "plugin.json"), "{ invalid json")?
+
+        let (rb_out, rb_change) = d.called_with(
+            "create_brand_kit",
+            "{\"project_dir\":${quoted(folder)},\"id\":\"acme.rollback\",\"name\":\"Rollback Kit\",\"version\":\"1.0.0\",\"palette\":{\"primary\":\"#112233\"}}",
+            caller,
+            facts,
+            lock,
+        )?
+        assert rb_out.starts_with("refused:") && rb_out.contains("warning") && rb_change is .None
+        assert !std.sys.Fs.exists(std.path.join(rb_pack_dir, "brand-kit.json"))?
+        std.sys.Fs.remove_tree(rb_pack_dir)?
+
+        // 2. End-to-end MCP `create_brand_kit` succeeds and writes under <project>/plugins/.
+        let (created_out, created_change) = d.called_with(
+            "create_brand_kit",
+            "{\"project_dir\":${quoted(folder)},\"id\":\"acme.mcp.kit\",\"name\":\"MCP Brand\",\"version\":\"1.0.0\",\"palette\":{\"primary\":\"#2255EE\",\"accent\":\"#FF8800\"},\"typography\":{\"heading\":\"Liberation Serif\",\"body\":\"Liberation Sans\"},\"voice_notes\":\"Crisp MCP voice.\"}",
+            caller,
+            facts,
+            lock,
+        )?
+        assert !created_out.starts_with("refused:") && created_change is .None
+        assert created_out.contains("\"brand_kit_id\":\"acme.mcp.kit\"")
+        assert created_out.contains("\"overwritten\":false")
+
+        // 3. Duplicate `create_brand_kit` without overwrite=true is refused via MCP.
+        let (dup_out, dup_change) = d.called_with(
+            "create_brand_kit",
+            "{\"project_dir\":${quoted(folder)},\"id\":\"acme.mcp.kit\",\"name\":\"Dup\",\"version\":\"2.0.0\",\"palette\":{\"primary\":\"#000000\"}}",
+            caller,
+            facts,
+            lock,
+        )?
+        assert dup_out.starts_with("refused:") && dup_out.contains("overwrite=true") && dup_change is .None
+
+        // 4. End-to-end MCP `apply_brand_kit` applies Cobalt Signal (real PNG logo + SmartMedia + vars + ext).
+        let (apply_out, apply_change) = d.called_with(
+            "apply_brand_kit",
+            "{\"project_dir\":${quoted(folder)},\"brand_kit_id\":\"zonda.brand.cobalt-signal\"}",
+            caller,
+            facts,
+            lock,
+        )?
+        assert !apply_out.starts_with("refused:") && apply_change is .Some(ch) && ch.revision == 1u64
+        let .Some(s1) = d.session else { assert false; return () }
+        assert s1.store.project().variables.contains("color.primary")
+        assert s1.store.project().ext.contains(zonda.plugins.BRAND_KIT_EXT_NAMESPACE)
+        assert s1.store.project().media.contains("brand-cobalt-logo")
+
+        // 5. End-to-end MCP `undo` restores all variables, ext["zonda.brand_kit"], and SmartMedia in one step.
+        let (undo_out, undo_change) = d.called_with(
+            "undo",
+            "{\"project_dir\":${quoted(folder)}}",
+            caller,
+            facts,
+            lock,
+        )?
+        assert !undo_out.starts_with("refused:") && undo_change is .Some(ch2) && ch2.revision == 2u64
+        let .Some(s2) = d.session else { assert false; return () }
+        assert !s2.store.project().variables.contains("color.primary")
+        assert !s2.store.project().ext.contains(zonda.plugins.BRAND_KIT_EXT_NAMESPACE)
+        assert !s2.store.project().media.contains("brand-cobalt-logo")
+    }
+}

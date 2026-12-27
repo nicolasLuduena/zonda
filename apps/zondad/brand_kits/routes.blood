@@ -179,13 +179,17 @@ pub fn build_apply_brand_kit_tx(
         fail EditError.Plugin(.BrandKitNotFound { brand_kit_id: brand_kit_id.clone() })
     }
 
-    let commands: Vec<zonda.proto.Command> = []
+    // Validate Brand Kit commands (e.g. VariableTypeMismatch) BEFORE materializing any files on disk.
+    let kit_cmds = try {
+        resolved.brand_kit.apply_commands(resolved.plugin_id, project)?
+    } catch {
+        e => fail EditError.Plugin(e),
+    }
 
-    // If this kit uses a real bundled built-in PNG logo, ensure the file exists safely inside
-    // `<project>/assets/` and register it as SmartMedia in the same atomic transaction if needed.
+    let commands: Vec<zonda.proto.Command> = []
+    let builtin_logo: Option<zonda.data.BuiltinBrandKitLogo> = .None
     if resolved.brand_kit.logo_path is .Some(logo_path) {
         if zonda.data.builtin_brand_kit_logo(logo_path) is .Some(logo) {
-            materialize_builtin_brand_logo(d.project, logo)?
             if !project_has_image_asset(project, logo.asset_path) {
                 let media_id = free_logo_media_id(project, logo.media_id)
                 let add_cmd = zonda.proto.Command.AddSmartMedia {
@@ -203,24 +207,26 @@ pub fn build_apply_brand_kit_tx(
                 try { add_cmd.validate()? } catch { e => fail EditError.Proto(e) }
                 commands.push(move add_cmd)
             }
+            builtin_logo = .Some(logo)
         }
     }
 
-    let kit_cmds = try {
-        resolved.brand_kit.apply_commands(resolved.plugin_id, project)?
-    } catch {
-        e => fail EditError.Plugin(e),
-    }
     for cmd in move kit_cmds {
         commands.push(move cmd)
     }
 
     let label = "Apply Brand Kit ${resolved.brand_kit.id}"
-    try {
+    let tx = try {
         zonda.proto.Transaction.new(label, commands)?
     } catch {
         e => fail EditError.Proto(e),
     }
+
+    // Only materialize the bundled PNG logo after the entire transaction has been validated.
+    if builtin_logo is .Some(logo) {
+        materialize_builtin_brand_logo(d.project, logo)?
+    }
+    tx
 }
 
 priv fn project_has_image_asset(project: zonda.doc.Project, asset_path: str) -> bool {
@@ -265,7 +271,7 @@ priv fn materialize_builtin_brand_logo(
             reason: "built-in brand kit logo asset could not be decoded",
         })
     }
-    let _ = write_file_atomic(assets_dir, file_name, bytes.view_of())?
+    let _ = try { zonda.doc.write_atomic(assets_dir, file_name, bytes.view_of())? } catch { e => fail EditError.Doc(e) }
     ()
 }
 
@@ -533,7 +539,7 @@ priv fn write_project_local_brand_kit(
             }
             previous_bytes = .Some(move prev)
         }
-        let written_path = write_file_atomic(target_parent_dir, target_file_name, manifest_bytes)?
+        let written_path = try { zonda.doc.write_atomic(target_parent_dir, target_file_name, manifest_bytes)? } catch { e => fail EditError.Doc(e) }
         let .Some(canonical_manifest_path) = check_existing_non_symlink_file(target_parent_dir, target_file_name)? else {
             fail EditError.Doc(.PathTraversal { path: written_path })
         }
@@ -565,7 +571,7 @@ priv fn write_project_local_brand_kit(
 
 priv fn rollback_written_brand_kit(written: WrittenBrandKitManifest) needs { std.sys.Fs } {
     if written.previous_bytes is .Some(prev) {
-        let _ = try write_file_atomic(written.target_parent_dir, written.target_file_name, prev.view_of())
+        let _ = try zonda.doc.write_atomic(written.target_parent_dir, written.target_file_name, prev.view_of())
     } else {
         let _ = try std.sys.Fs.remove(written.canonical_manifest_path)
         if written.created_pack_dir {
@@ -629,21 +635,6 @@ priv fn check_existing_non_symlink_file(parent: str, child: str) -> Option<str> 
         .Err(std.sys.IoError { kind: .NotFound, .. }) => .None,
         .Err(std.sys.IoError { kind, .. }) => fail EditError.Doc(.Io { path: candidate, kind: kind.message(), detail: kind.message() }),
     }
-}
-
-priv fn write_file_atomic(dir: str, file_name: str, data: [u8]) -> str needs { std.sys.Fs } fails { EditError } {
-    let target = std.path.join(dir, file_name)
-    let tmp = std.path.join(dir, ".${file_name}.tmp")
-    try {
-        std.sys.Fs.write(tmp, data.to_vec())?
-        std.sys.Fs.rename(tmp, target)?
-    } catch {
-        std.sys.IoError { kind, .. } => {
-            let _ = try std.sys.Fs.remove(tmp)
-            fail EditError.Doc(.Io { path: target, kind: kind.message(), detail: kind.message() })
-        },
-    }
-    target
 }
 
 priv fn verify_existing_manifest_within_plugins(

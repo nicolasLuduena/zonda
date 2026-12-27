@@ -544,3 +544,52 @@ test "the window says when the system can't watch any more files, in both langua
     s.app.take_in(.Live(.FileWatchLimited { project_dir: DIR }))
     assert s.app.desk.notice is .Some(n) && n.text != english && n.text != "file-watch-limited"
 }
+
+test "copying a brand kit refreshes presets, brand, and palette together without being clobbered, and renders in EN and ES" {
+    let s = window_with_project()?
+    let initial_plugins = "{\"brand_kits\":[{\"brand_kit\":{\"schema_version\":1,\"id\":\"zonda.brand.cobalt-signal\",\"name\":\"Cobalt Signal\",\"version\":\"0.1.0\",\"palette\":{\"primary\":\"#1E58F5\"},\"typography\":{\"heading\":\"Liberation Serif\"}},\"plugin_id\":\"zonda.builtin.brand-kits\",\"source\":\"built_in\"}],\"platform_presets\":[]}"
+    let refreshed_plugins = "{\"brand_kits\":[{\"brand_kit\":{\"schema_version\":1,\"id\":\"zonda.brand.cobalt-signal\",\"name\":\"Cobalt Signal\",\"version\":\"0.1.0\",\"palette\":{\"primary\":\"#1E58F5\"},\"typography\":{\"heading\":\"Liberation Serif\"}},\"plugin_id\":\"zonda.builtin.brand-kits\",\"source\":\"built_in\"},{\"brand_kit\":{\"schema_version\":1,\"id\":\"project.brand.my-brand\",\"name\":\"My Brand\",\"version\":\"1.0.0\",\"palette\":{\"primary\":\"#E62D3A\"},\"typography\":{\"heading\":\"Liberation Sans\"}},\"plugin_id\":\"project.brand.my-brand\",\"source\":\"project_local\"}],\"platform_presets\":[]}"
+
+    // Seed initial catalog via presets fetch answer.
+    s.app.tell(.Some(.Presets), .Answer { tag: "presets-fetch-1", result: .Ok(initial_plugins) })
+    s.app.settle()
+    assert s.app.panels.brand.kits.len() == 1u64
+    assert s.app.panels.palette.kits.len() == 1u64
+
+    // Brand create completion emits TellPluginsChanged -> presets issues a fresh /v1/plugins fetch.
+    s.app.errands.clear()
+    s.app.panels.brand.creating_kit_name = "My Brand"
+    s.app.tell(.Some(.Brand), .Answer { tag: "brand-kit-create", result: .Ok("{}") })
+    s.app.settle()
+
+    let fetch_tag = ""
+    for e in s.app.errands {
+        if e.from == .Presets && e.ask is .Call { tag, route, .. } && route.starts_with("/v1/plugins") {
+            fetch_tag = tag.clone()
+            break
+        }
+    }
+    assert fetch_tag != ""
+    assert !s.app.errands.any(|e| e.ask is .Call { tag: "brand-reload-kits", .. })
+
+    // Deliver the refreshed /v1/plugins response and settle repeatedly; both Brand and Palette keep the new kit.
+    s.app.tell(.Some(.Presets), .Answer { tag: fetch_tag, result: .Ok(refreshed_plugins) })
+    s.app.settle()
+    s.app.settle()
+    assert s.app.panels.brand.kits.any(|k| k.id == "project.brand.my-brand")
+    assert s.app.panels.palette.kits.any(|k| k.id == "project.brand.my-brand")
+
+    // Switch to the Brand tab and render in English and Spanish with zero probe warnings.
+    s.app.desk.layout.selection.left_tab = .Brand
+    s.scene.invalidate()
+    s.pass(0.1)
+    assert s.tree().warnings == []
+    assert s.get("brand-kit-item-project.brand.my-brand")?.label == .Some("My Brand")
+    assert s.get("brand-kits-new")?.label == .Some("New: Brand kits")
+
+    s.play(TO_SPANISH)?
+    s.pass(0.3)
+    assert s.tree().warnings == []
+    assert s.get("brand-kits-new")?.label == .Some("Nuevo: Kits de marca")
+    assert s.get("brand-kit-item-project.brand.my-brand")?.label == .Some("My Brand")
+}
