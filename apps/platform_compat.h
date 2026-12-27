@@ -992,9 +992,9 @@ static inline char *zonda_realpath_utf8(const char *path) {
     DWORD got = GetFinalPathNameByHandleW(h, wout, need + 1, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
     DWORD err = (got == 0 || got > need) ? GetLastError() : 0;
     CloseHandle(h);
-    if (err != 0) {
+    if (got == 0 || got > need) {
         free(wout);
-        errno = zonda_win32_err_to_errno(err);
+        errno = (err != 0) ? zonda_win32_err_to_errno(err) : ERANGE;
         return NULL;
     }
     // Strip leading `\\?\` (converting `\\?\UNC\server\share` to `\\server\share`).

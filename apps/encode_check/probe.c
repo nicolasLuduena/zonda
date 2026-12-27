@@ -65,6 +65,45 @@ typedef struct VideoProbeOut {
     int32_t tb_den;
 } VideoProbeOut;
 
+typedef struct PtsStepStats {
+    uint64_t pkt_count;
+    bool have_step;
+    int64_t prev_pts;
+    int64_t first_pts;
+    int64_t last_pts;
+    int64_t min_step;
+    int64_t max_step;
+} PtsStepStats;
+
+static void pts_step_init(PtsStepStats *s) {
+    s->pkt_count = 0;
+    s->have_step = false;
+    s->prev_pts = AV_NOPTS_VALUE;
+    s->first_pts = 0;
+    s->last_pts = 0;
+    s->min_step = INT64_MAX;
+    s->max_step = INT64_MIN;
+}
+
+static void pts_step_record(PtsStepStats *s, int64_t pts) {
+    if (s->pkt_count == 0) {
+        s->first_pts = pts;
+    } else if (s->prev_pts != AV_NOPTS_VALUE && pts != AV_NOPTS_VALUE) {
+        int64_t step = pts - s->prev_pts;
+        if (!s->have_step || step < s->min_step) s->min_step = step;
+        if (!s->have_step || step > s->max_step) s->max_step = step;
+        s->have_step = true;
+    }
+    s->prev_pts = pts;
+    s->last_pts = pts;
+    s->pkt_count++;
+}
+
+static void pts_step_finish(const PtsStepStats *s, int64_t *min_out, int64_t *max_out) {
+    *min_out = s->have_step ? s->min_step : 0;
+    *max_out = s->have_step ? s->max_step : 0;
+}
+
 int32_t check_probe_video(
     const uint8_t *path_ptr,
     size_t path_len,
@@ -136,39 +175,25 @@ int32_t check_probe_video(
 
     // Walk all video packets to inspect exact PTS/DTS and count frames.
     AVPacket *pkt = av_packet_alloc();
-    uint64_t pkt_count = 0;
     bool all_eq = true;
-    int64_t prev_pts = AV_NOPTS_VALUE;
-    int64_t first_pts = 0;
-    int64_t last_pts = 0;
-    int64_t min_step = INT64_MAX;
-    int64_t max_step = 0;
+    PtsStepStats pts_stats;
+    pts_step_init(&pts_stats);
     while (pkt && av_read_frame(ictx, pkt) >= 0) {
         if (pkt->stream_index == vidx) {
             if (pkt->pts != pkt->dts) {
                 all_eq = false;
             }
-            if (pkt_count == 0) {
-                first_pts = pkt->pts;
-            } else if (prev_pts != AV_NOPTS_VALUE && pkt->pts != AV_NOPTS_VALUE) {
-                int64_t step = pkt->pts - prev_pts;
-                if (step < min_step) min_step = step;
-                if (step > max_step) max_step = step;
-            }
-            prev_pts = pkt->pts;
-            last_pts = pkt->pts;
-            pkt_count++;
+            pts_step_record(&pts_stats, pkt->pts);
         }
         av_packet_unref(pkt);
     }
     av_packet_free(&pkt);
 
-    out->frame_count = (st->nb_frames > 0) ? (uint64_t)st->nb_frames : pkt_count;
+    out->frame_count = (st->nb_frames > 0) ? (uint64_t)st->nb_frames : pts_stats.pkt_count;
     out->pts_equals_dts_all = all_eq ? 1u : 0u;
-    out->first_pts = first_pts;
-    out->last_pts = last_pts;
-    out->min_pts_step = (pkt_count > 1) ? min_step : 0;
-    out->max_pts_step = (pkt_count > 1) ? max_step : 0;
+    out->first_pts = pts_stats.first_pts;
+    out->last_pts = pts_stats.last_pts;
+    pts_step_finish(&pts_stats, &out->min_pts_step, &out->max_pts_step);
 
     avcodec_free_context(&dctx);
     avformat_close_input(&ictx);
