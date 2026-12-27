@@ -1,0 +1,623 @@
+/// One-press movement of a clip, a timed shape or a timed text: how it comes in, what it does while it shows, and how
+/// it goes out. The choice is kept, not keyframes, so it still fits when the item is trimmed, split or moved.
+namespace zonda.doc
+
+/// Namespaced key under `Project.ext` for movement.
+pub const MOTION_EXT_NAMESPACE: str = "zonda.motion"
+
+/// Current schema version for `Project.ext["zonda.motion"]`.
+pub const MOTION_EXT_SCHEMA_VERSION: u32 = 1
+
+/// Most items of one Project that can move.
+pub const MAX_MOVING_ITEMS: u64 = 4_096
+
+/// How long a move in or out lasts when nobody says: 0.4 s.
+pub const DEFAULT_EDGE_LENGTH: zonda.time.Ticks = zonda.time.Ticks.new(zonda.time.TICKS_PER_SECOND / 10 * 4)
+
+/// The longest that a move in or out can be: 10 s.
+pub const MAX_EDGE_LENGTH: zonda.time.Ticks = zonda.time.Ticks.new(zonda.time.TICKS_PER_SECOND * 10)
+
+/// How far a slow move goes: the part of the item's size that a zoom adds, or of the canvas's width that a pan covers.
+pub const DEFAULT_HOLD_STRENGTH: f32 = 0.08f32
+pub const MIN_HOLD_STRENGTH: f32 = 0.01f32
+pub const MAX_HOLD_STRENGTH: f32 = 0.5f32
+
+/// How an item comes in or goes out. A slide is named after the side of the canvas that it comes from or goes to.
+@derive(Copy, Eq, Show)
+pub enum EdgeMove { Fade, SlideLeft, SlideRight, SlideTop, SlideBottom, Zoom, Pop }
+
+/// What an item does while it shows. A pan is named after the way the picture goes.
+@derive(Copy, Eq, Show)
+pub enum HoldMove { ZoomIn, ZoomOut, PanLeft, PanRight }
+
+/// The choices, in the order in which they are offered. Nothing goes out with a pop.
+pub const IN_MOVES: [EdgeMove; 7] = [.Fade, .SlideLeft, .SlideRight, .SlideTop, .SlideBottom, .Zoom, .Pop]
+pub const HOLD_MOVES: [HoldMove; 4] = [.ZoomIn, .ZoomOut, .PanLeft, .PanRight]
+pub const OUT_MOVES: [EdgeMove; 6] = [.Fade, .SlideLeft, .SlideRight, .SlideTop, .SlideBottom, .Zoom]
+
+pub fn EdgeMove.as_str(m: EdgeMove) -> str {
+    match m {
+        .Fade => "fade"
+        .SlideLeft => "slide_left"
+        .SlideRight => "slide_right"
+        .SlideTop => "slide_top"
+        .SlideBottom => "slide_bottom"
+        .Zoom => "zoom"
+        .Pop => "pop"
+    }
+}
+
+pub fn HoldMove.as_str(m: HoldMove) -> str {
+    match m {
+        .ZoomIn => "zoom_in"
+        .ZoomOut => "zoom_out"
+        .PanLeft => "pan_left"
+        .PanRight => "pan_right"
+    }
+}
+
+/// A move in or out, and how long it lasts when the item is long enough for it.
+@derive(Copy, Eq, Show)
+pub struct EdgeMotion { pub kind: EdgeMove, pub length: zonda.time.Ticks = DEFAULT_EDGE_LENGTH }
+
+@derive(Copy, Eq, Show)
+pub struct HoldMotion { pub kind: HoldMove, pub strength: f32 = DEFAULT_HOLD_STRENGTH }
+
+/// The movement of one item, with one choice at most for each part.
+@derive(Copy, Eq, Show)
+pub struct ItemMotion {
+    pub enter: Option<EdgeMotion> = .None
+    pub hold: Option<HoldMotion> = .None
+    pub leave: Option<EdgeMotion> = .None
+}
+
+pub fn ItemMotion.is_empty(m: ItemMotion) -> bool { m.enter is .None && m.hold is .None && m.leave is .None }
+
+pub fn ItemMotion.validate(m: ItemMotion) fails { DocError } {
+    if m.is_empty() { fail .InvalidField { field: "motion", reason: "movement is empty: it needs `in`, `while` or `out`" } }
+    if m.enter is .Some(edge) { validate_edge_length(edge, "motion.in.length")? }
+    if m.leave is .Some(edge) {
+        validate_edge_length(edge, "motion.out.length")?
+        if edge.kind is .Pop { fail .InvalidField { field: "motion.out.move", reason: "nothing goes out with a pop" } }
+    }
+    if m.hold is .Some(hold) && (!is_finite_f32(hold.strength) || hold.strength < MIN_HOLD_STRENGTH || hold.strength > MAX_HOLD_STRENGTH) {
+        fail .InvalidField { field: "motion.while.strength", reason: "strength must be finite and within [0.01, 0.5]" }
+    }
+}
+
+priv fn validate_edge_length(edge: EdgeMotion, field: str) fails { DocError } {
+    if edge.length <= zonda.time.ZERO || edge.length > MAX_EDGE_LENGTH {
+        fail .InvalidField { field: field.clone(), reason: "length must be more than 0 and at most 10 s" }
+    }
+}
+
+/// What can move. Ids of clips, shapes and texts are apart, so one of each may have the same.
+@derive(Copy, Eq, Show)
+pub enum MotionItemKind { Clip, Shape, Text }
+
+pub fn MotionItemKind.as_str(k: MotionItemKind) -> str { match k { .Clip => "clip", .Shape => "shape", .Text => "text" } }
+
+@derive(Eq, Show)
+pub struct MotionItem { pub kind: MotionItemKind, pub id: str }
+
+pub fn MotionItem.clip(id: str) -> MotionItem { MotionItem { kind: .Clip, id: id.clone() } }
+pub fn MotionItem.shape(id: str) -> MotionItem { MotionItem { kind: .Shape, id: id.clone() } }
+pub fn MotionItem.text(id: str) -> MotionItem { MotionItem { kind: .Text, id: id.clone() } }
+
+/// Payload stored under `Project.ext["zonda.motion"]`: the movement of each item, by composition and item id.
+@derive(Eq, Show)
+pub struct AppliedMotionExt {
+    pub schema_version: u32 = MOTION_EXT_SCHEMA_VERSION
+    pub clips: Map<str, Map<str, ItemMotion>> = Map.new()
+    pub shapes: Map<str, Map<str, ItemMotion>> = Map.new()
+    pub texts: Map<str, Map<str, ItemMotion>> = Map.new()
+}
+
+pub fn AppliedMotionExt.validate(ext: AppliedMotionExt) fails { DocError } {
+    if ext.schema_version != MOTION_EXT_SCHEMA_VERSION {
+        fail .UnsupportedSchemaVersion { found: ext.schema_version, expected: MOTION_EXT_SCHEMA_VERSION }
+    }
+    let count = validate_motions(ext.clips)? + validate_motions(ext.shapes)? + validate_motions(ext.texts)?
+    if count > MAX_MOVING_ITEMS { fail .InvalidField { field: "motion", reason: "too many moving items" } }
+}
+
+priv fn validate_motions(kept: Map<str, Map<str, ItemMotion>>) -> u64 fails { DocError } {
+    let count = 0u64
+    for composition_id in sorted_keys(kept) {
+        validate_identifier(composition_id, "motion.composition_id")?
+        let .Some(items) = kept.get_view(composition_id) else { continue }
+        count += items.len()
+        for id in sorted_keys(items) {
+            validate_identifier(id, "motion.item_id")?
+            if items.lookup(id) is .Some(motion) { motion.validate()? }
+        }
+    }
+    count
+}
+
+pub fn AppliedMotionExt.is_empty(ext: AppliedMotionExt) -> bool { ext.clips.is_empty() && ext.shapes.is_empty() && ext.texts.is_empty() }
+
+/// The movement of `item`, if it has one.
+pub fn AppliedMotionExt.of(ext: AppliedMotionExt, composition_id: str, item: MotionItem) -> Option<ItemMotion> {
+    match item.kind {
+        .Clip => kept_motion(ext.clips, composition_id, item.id)
+        .Shape => kept_motion(ext.shapes, composition_id, item.id)
+        .Text => kept_motion(ext.texts, composition_id, item.id)
+    }
+}
+
+priv fn kept_motion(kept: Map<str, Map<str, ItemMotion>>, composition_id: str, id: str) -> Option<ItemMotion> {
+    let .Some(items) = kept.get_view(composition_id) else { return .None }
+    items.lookup(id)
+}
+
+/// Gives `item` this movement in place of the one it has, or takes it away.
+pub fn AppliedMotionExt.set(mut ext: AppliedMotionExt, composition_id: str, item: MotionItem, motion: Option<ItemMotion>) {
+    match item.kind {
+        .Clip => keep_motion(mut ext.clips, composition_id, item.id, motion)
+        .Shape => keep_motion(mut ext.shapes, composition_id, item.id, motion)
+        .Text => keep_motion(mut ext.texts, composition_id, item.id, motion)
+    }
+}
+
+priv fn keep_motion(mut kept: Map<str, Map<str, ItemMotion>>, composition_id: str, id: str, motion: Option<ItemMotion>) {
+    let items = kept.lookup(composition_id) ?? Map.new()
+    if motion is .Some(one) { items.insert(id.clone(), one) } else { let _ = items.remove(id) }
+    if items.is_empty() { let _ = kept.remove(composition_id) } else { kept.insert(composition_id.clone(), items) }
+}
+
+/// The items of the composition that move.
+pub fn AppliedMotionExt.items(ext: AppliedMotionExt, composition_id: str) -> Vec<MotionItem> {
+    let out: Vec<MotionItem> = []
+    if ext.clips.get_view(composition_id) is .Some(items) { for id in sorted_keys(items) { out.push(.clip(id)) } }
+    if ext.shapes.get_view(composition_id) is .Some(items) { for id in sorted_keys(items) { out.push(.shape(id)) } }
+    if ext.texts.get_view(composition_id) is .Some(items) { for id in sorted_keys(items) { out.push(.text(id)) } }
+    out
+}
+
+/// Drops the movement of everything in a composition. Says whether there was any.
+pub fn AppliedMotionExt.forget_composition(mut ext: AppliedMotionExt, composition_id: str) -> bool {
+    let clips = ext.clips.remove(composition_id) is .Some(_)
+    let shapes = ext.shapes.remove(composition_id) is .Some(_)
+    let texts = ext.texts.remove(composition_id) is .Some(_)
+    clips || shapes || texts
+}
+
+/// Reads and validates `Project.ext["zonda.motion"]` if present.
+pub fn read_motion_ext(project: Project) -> Option<AppliedMotionExt> fails { DocError } {
+    let .Some(raw) = project.ext.lookup(MOTION_EXT_NAMESPACE) else { return .None }
+    let r = JsonReader.new(raw)
+    let parsed = decode_applied_motion_ext(mut r)?
+    r.expect_eof()?
+    parsed.validate()?
+    .Some(parsed)
+}
+
+/// `ext` as it stands in `Project.ext`, or None when nothing moves: then the key isn't there at all.
+pub fn AppliedMotionExt.to_ext_value(ext: AppliedMotionExt) -> Option<str> fails { DocError } {
+    if ext.is_empty() { return .None }
+    ext.validate()?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("schema_version", ext.schema_version.to_u64())
+    write_motions("clips", ext.clips, mut w)
+    write_motions("shapes", ext.shapes, mut w)
+    write_motions("texts", ext.texts, mut w)
+    w.end_object()
+    let r = JsonReader.new(w.finish())
+    let value = r.read_canonical_value()?
+    r.expect_eof()?
+    .Some(value)
+}
+
+priv fn write_motions(key: str, kept: Map<str, Map<str, ItemMotion>>, mut w: std.json.Writer) {
+    if kept.is_empty() { return }
+    w.key(key)
+    w.begin_object()
+    for composition_id in sorted_keys(kept) {
+        let .Some(items) = kept.get_view(composition_id) else { continue }
+        w.key(composition_id)
+        w.begin_object()
+        for id in sorted_keys(items) {
+            let .Some(motion) = items.lookup(id) else { continue }
+            w.key(id)
+            write_item_motion(motion, mut w)
+        }
+        w.end_object()
+    }
+    w.end_object()
+}
+
+pub fn write_item_motion(m: ItemMotion, mut w: std.json.Writer) {
+    w.begin_object()
+    if m.enter is .Some(edge) { write_edge_motion("in", edge, mut w) }
+    if m.hold is .Some(hold) {
+        w.key("while")
+        w.begin_object()
+        w.field_str("move", hold.kind.as_str())
+        w.field_f32("strength", hold.strength)
+        w.end_object()
+    }
+    if m.leave is .Some(edge) { write_edge_motion("out", edge, mut w) }
+    w.end_object()
+}
+
+priv fn write_edge_motion(key: str, edge: EdgeMotion, mut w: std.json.Writer) {
+    w.key(key)
+    w.begin_object()
+    w.field_str("move", edge.kind.as_str())
+    w.field_i64("length", edge.length.value)
+    w.end_object()
+}
+
+priv fn decode_applied_motion_ext(mut r: JsonReader) -> AppliedMotionExt fails { DocError } {
+    r.begin_object()?
+    let schema_version: Option<u32> = .None
+    let clips: Option<Map<str, Map<str, ItemMotion>>> = .None
+    let shapes: Option<Map<str, Map<str, ItemMotion>>> = .None
+    let texts: Option<Map<str, Map<str, ItemMotion>>> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "schema_version" => {
+                if schema_version is .Some(_) { fail malformed(.Data, "duplicate field `schema_version`") }
+                schema_version = .Some(doc_json_read_u32(mut r)?)
+            },
+            "clips" => {
+                if clips is .Some(_) { fail malformed(.Data, "duplicate field `clips`") }
+                clips = .Some(decode_motions(mut r)?)
+            },
+            "shapes" => {
+                if shapes is .Some(_) { fail malformed(.Data, "duplicate field `shapes`") }
+                shapes = .Some(decode_motions(mut r)?)
+            },
+            "texts" => {
+                if texts is .Some(_) { fail malformed(.Data, "duplicate field `texts`") }
+                texts = .Some(decode_motions(mut r)?)
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(version) = schema_version else { fail malformed(.Data, "missing field `schema_version`") }
+    AppliedMotionExt { schema_version: version, clips: clips ?? Map.new(), shapes: shapes ?? Map.new(), texts: texts ?? Map.new() }
+}
+
+priv fn decode_motions(mut r: JsonReader) -> Map<str, Map<str, ItemMotion>> fails { DocError } {
+    r.begin_object()?
+    let out: Map<str, Map<str, ItemMotion>> = Map.new()
+    let count = 0u64
+    let first = true
+    while r.next_key(first)? is .Some(composition_id) {
+        first = false
+        if out.contains(composition_id) { fail malformed(.Data, "duplicate field `$composition_id`") }
+        r.begin_object()?
+        let items: Map<str, ItemMotion> = Map.new()
+        let first_item = true
+        while r.next_key(first_item)? is .Some(id) {
+            first_item = false
+            if items.contains(id) { fail malformed(.Data, "duplicate field `$id`") }
+            count += 1
+            if count > MAX_MOVING_ITEMS { fail malformed(.Data, "too many moving items") }
+            items.insert(id, decode_item_motion(mut r)?)
+        }
+        out.insert(composition_id, items)
+    }
+    out
+}
+
+/// Reads one item's movement. Nothing in it is optional but its parts, and the length and strength are always said.
+pub fn decode_item_motion(mut r: JsonReader) -> ItemMotion fails { DocError } {
+    r.begin_object()?
+    let out = ItemMotion {}
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "in" => {
+                if out.enter is .Some(_) { fail malformed(.Data, "duplicate field `in`") }
+                out.enter = .Some(decode_edge_motion(mut r)?)
+            },
+            "while" => {
+                if out.hold is .Some(_) { fail malformed(.Data, "duplicate field `while`") }
+                out.hold = .Some(decode_hold_motion(mut r)?)
+            },
+            "out" => {
+                if out.leave is .Some(_) { fail malformed(.Data, "duplicate field `out`") }
+                out.leave = .Some(decode_edge_motion(mut r)?)
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    out.validate()?
+    out
+}
+
+priv fn decode_edge_motion(mut r: JsonReader) -> EdgeMotion fails { DocError } {
+    r.begin_object()?
+    let kind: Option<EdgeMove> = .None
+    let length: Option<i64> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "move" => {
+                if kind is .Some(_) { fail malformed(.Data, "duplicate field `move`") }
+                let name = r.read_str()?
+                for one in IN_MOVES { if one.as_str() == name { kind = .Some(one) } }
+                if kind is .None { fail malformed(.Data, "unknown movement `$name`") }
+            },
+            "length" => {
+                if length is .Some(_) { fail malformed(.Data, "duplicate field `length`") }
+                length = .Some(r.read_i64()?)
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(named) = kind else { fail malformed(.Data, "missing field `move`") }
+    let .Some(ticks) = length else { fail malformed(.Data, "missing field `length`") }
+    EdgeMotion { kind: named, length: zonda.time.Ticks.new(ticks) }
+}
+
+priv fn decode_hold_motion(mut r: JsonReader) -> HoldMotion fails { DocError } {
+    r.begin_object()?
+    let kind: Option<HoldMove> = .None
+    let strength: Option<f32> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "move" => {
+                if kind is .Some(_) { fail malformed(.Data, "duplicate field `move`") }
+                let name = r.read_str()?
+                for one in HOLD_MOVES { if one.as_str() == name { kind = .Some(one) } }
+                if kind is .None { fail malformed(.Data, "unknown movement `$name`") }
+            },
+            "strength" => {
+                if strength is .Some(_) { fail malformed(.Data, "duplicate field `strength`") }
+                strength = .Some(r.read_f32()?)
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(named) = kind else { fail malformed(.Data, "missing field `move`") }
+    let .Some(far) = strength else { fail malformed(.Data, "missing field `strength`") }
+    HoldMotion { kind: named, strength: far }
+}
+
+/// What movement does to an item at one tick, on top of the place, size and opacity that the item has.
+@derive(Copy, Eq, Show)
+pub struct MotionPose {
+    pub dx: f32 = 0.0f32
+    pub dy: f32 = 0.0f32
+    pub scale: f32 = 1.0f32
+    pub opacity: f32 = 1.0f32
+}
+
+/// Where an item that rests at `rest` is seen. It turns and grows around its own centre.
+pub fn MotionPose.of(p: MotionPose, rest: Transform2D) -> Transform2D {
+    let out = Transform2D { x: rest.x + p.dx, y: rest.y + p.dy, scale_x: rest.scale_x * p.scale, scale_y: rest.scale_y * p.scale, rotation_deg: rest.rotation_deg }
+    // At the very end of what a number can hold there is nothing to add to.
+    if is_finite_f32(out.x) && is_finite_f32(out.y) && is_finite_f32(out.scale_x) && is_finite_f32(out.scale_y) { out } else { rest }
+}
+
+/// Where an item rests that is seen at `seen`: the other way around of `of`.
+pub fn MotionPose.back(p: MotionPose, seen: Transform2D) -> Transform2D {
+    Transform2D { x: seen.x - p.dx, y: seen.y - p.dy, scale_x: seen.scale_x / p.scale, scale_y: seen.scale_y / p.scale, rotation_deg: seen.rotation_deg }
+}
+
+/// An item that moves: when it shows, where it rests and how big it is before its transform.
+priv struct Mover {
+    start: zonda.time.Ticks
+    duration: zonda.time.Ticks
+    rest: Transform2D
+    size: [f32; 2]
+    /// Whether it fills its frame to the corners, so that it can cover the canvas.
+    solid: bool
+    /// A transition joins it to another clip on that side.
+    joined_in: bool = false
+    joined_out: bool = false
+}
+
+/// The pose of a mover at `t`, a pure function of the exact tick.
+priv fn pose_at(motion: ItemMotion, item: Mover, timeline: Timeline, t: zonda.time.Ticks) -> MotionPose fails { DocError } {
+    let frame = try { timeline.frame_rate.ticks_per_frame()? } catch { te => fail .Time(te) }
+    // One frame is a still picture: whatever it would do, only the start of it would ever be seen.
+    if item.duration <= frame { return MotionPose {} }
+    let elapsed = try { t.checked_sub(item.start)? } catch { te => fail .Time(te) }
+    let left = try { item.duration.checked_sub(elapsed)? } catch { te => fail .Time(te) }
+    let canvas = [timeline.width.to_f32(), timeline.height.to_f32()]
+    let pose = MotionPose {}
+
+    if motion.hold is .Some(hold) {
+        let p = progress_f32_from_ticks(elapsed, item.duration)
+        match hold.kind {
+            .ZoomIn => { pose.scale = 1.0f32 + hold.strength * p }
+            .ZoomOut => { pose.scale = 1.0f32 + hold.strength * (1.0f32 - p) }
+            .PanLeft | .PanRight => {
+                let travel = hold.strength * canvas[0]
+                pose.dx = travel * (if hold.kind is .PanLeft { 0.5f32 - p } else { p - 0.5f32 })
+                pose.scale = pan_scale(item, canvas, travel * 0.5f32)
+            }
+        }
+    }
+
+    let enter: Option<EdgeMotion> = if item.joined_in { .None } else { motion.enter }
+    let leave: Option<EdgeMotion> = if item.joined_out { .None } else { motion.leave }
+    let (enter_long, leave_long) = edge_lengths(enter, leave, item.duration)?
+    if enter is .Some(edge) { add_edge(mut pose, edge.kind, progress_f32_from_ticks(elapsed, enter_long), item, canvas) }
+    if leave is .Some(edge) { add_edge(mut pose, edge.kind, progress_f32_from_ticks(left, leave_long), item, canvas) }
+    pose
+}
+
+/// How long the item comes in and goes out. Together they last no longer than the item: both give way in proportion.
+priv fn edge_lengths(enter: Option<EdgeMotion>, leave: Option<EdgeMotion>, duration: zonda.time.Ticks) -> (zonda.time.Ticks, zonda.time.Ticks) fails { DocError } {
+    let come = if enter is .Some(edge) { edge.length.value } else { 0i64 }
+    let go = if leave is .Some(edge) { edge.length.value } else { 0i64 }
+    if come + go <= duration.value { return (zonda.time.Ticks.new(come), zonda.time.Ticks.new(go)) }
+    let first = try { duration.checked_mul_rational(zonda.time.Rational.new(come, come + go)?)? } catch { te => fail .Time(te) }
+    (first, zonda.time.Ticks.new(duration.value - first.value))
+}
+
+/// Adds a move in to `pose` that is `p` on its way: 0 before it, 1 when the item rests. A move out is the same backwards.
+priv fn add_edge(mut pose: MotionPose, kind: EdgeMove, p: f32, item: Mover, canvas: [f32; 2]) {
+    if p >= 1.0f32 { return }
+    let away = 1.0f32 - ease_out_cubic(p)
+    // As far as takes it off the canvas from anywhere on it, so that where it is dragged to doesn't change its way.
+    let reach = half_extent(item, pose.scale)
+    match kind {
+        .Fade => { pose.opacity = pose.opacity * p }
+        .SlideLeft => { pose.dx = pose.dx - away * (canvas[0] + reach[0]) }
+        .SlideRight => { pose.dx = pose.dx + away * (canvas[0] + reach[0]) }
+        .SlideTop => { pose.dy = pose.dy - away * (canvas[1] + reach[1]) }
+        .SlideBottom => { pose.dy = pose.dy + away * (canvas[1] + reach[1]) }
+        .Zoom => {
+            pose.scale = pose.scale * (1.0f32 - 0.5f32 * away)
+            pose.opacity = pose.opacity * p
+        }
+        .Pop => {
+            pose.scale = pose.scale * CaptionScaleCurve { base_scale: 0.5f32, peak_scale: 1.1f32, settle_scale: 1.0f32, peak_at: 0.6f32, easing: .SpringPop }.evaluate(p)
+            // It is all there well before it is at its biggest.
+            pose.opacity = pose.opacity * clamp_f32(p * 4.0f32, 0.0f32, 1.0f32)
+        }
+    }
+}
+
+priv fn sin_cos_deg(deg: f32) -> (f64, f64) {
+    let rad = (deg.to_f64() % 360.0) * 0.017453292519943295
+    (std.f64.sin(rad), std.f64.cos(rad))
+}
+
+/// Half the width and half the height that the turned item takes up on the canvas.
+priv fn half_extent(item: Mover, scale: f32) -> [f32; 2] {
+    let (s, c) = sin_cos_deg(item.rest.rotation_deg)
+    let w = std.f64.abs(item.size[0].to_f64() * item.rest.scale_x.to_f64() * scale.to_f64()) * 0.5
+    let h = std.f64.abs(item.size[1].to_f64() * item.rest.scale_y.to_f64() * scale.to_f64()) * 0.5
+    [(w * std.f64.abs(c) + h * std.f64.abs(s)).to_f32(), (w * std.f64.abs(s) + h * std.f64.abs(c)).to_f32()]
+}
+
+/// How much bigger an item must be all along so that a pan of `reach` to each side never shows what is behind it. 1 for
+/// one that doesn't cover the canvas where it rests: there is nothing to hide.
+priv fn pan_scale(item: Mover, canvas: [f32; 2], reach: f32) -> f32 {
+    if !item.solid || cover_scale(item, canvas, 0.0) > 1.0001 { return 1.0f32 }
+    let side = std.num.max(cover_scale(item, canvas, reach.to_f64()), cover_scale(item, canvas, -reach.to_f64()))
+    // A hair more, for the canvas's own edge is a pixel wide.
+    if side <= 1.0 { 1.0f32 } else { (side * 1.0001).to_f32() }
+}
+
+/// How many times its resting size the item must be to cover the canvas when it is `dx` to the side.
+priv fn cover_scale(item: Mover, canvas: [f32; 2], dx: f64) -> f64 {
+    let (s, c) = sin_cos_deg(item.rest.rotation_deg)
+    let half_w = std.f64.abs(item.size[0].to_f64() * item.rest.scale_x.to_f64()) * 0.5
+    let half_h = std.f64.abs(item.size[1].to_f64() * item.rest.scale_y.to_f64()) * 0.5
+    if half_w <= 0.0 || half_h <= 0.0 { return std.f64.INFINITY }
+    let most = 0.0f64
+    for corner in 0u64..4 {
+        let x = (if corner % 2 == 0 { 0.0 } else { canvas[0].to_f64() }) - item.rest.x.to_f64() - dx
+        let y = (if corner < 2 { 0.0 } else { canvas[1].to_f64() }) - item.rest.y.to_f64()
+        most = std.num.max(most, std.f64.abs(x * c + y * s) / half_w)
+        most = std.num.max(most, std.f64.abs(y * c - x * s) / half_h)
+    }
+    most
+}
+
+/// The clip as it is seen at `t`: with its movement in its place, size and opacity.
+priv fn moved_clip(project: Project, composition_id: str, timeline: Timeline, kind: TrackKind, clip: Clip, motions: Option<AppliedMotionExt>, effects: Option<AppliedShaderEffectsExt>, t: zonda.time.Ticks) -> Clip fails { DocError } {
+    let .Some(pose) = clip_pose(project, composition_id, timeline, kind, clip, motions, effects, t)? else { return clip.clone() }
+    Clip { transform: pose.of(clip.transform), opacity: clip.opacity * pose.opacity, ..clip.clone() }
+}
+
+priv fn clip_pose(project: Project, composition_id: str, timeline: Timeline, kind: TrackKind, clip: Clip, motions: Option<AppliedMotionExt>, effects: Option<AppliedShaderEffectsExt>, t: zonda.time.Ticks) -> Option<MotionPose> fails { DocError } {
+    let .Some(ext) = motions else { return .None }
+    if kind is .Caption { return .None }
+    let .Some(motion) = kept_motion(ext.clips, composition_id, clip.id) else { return .None }
+    let .Some(media) = project.media.get_view(clip.media_id) else { fail .MissingReference { kind: "smart_media", id: clip.media_id.clone() } }
+    let (joined_in, joined_out) = joined_sides(timeline, composition_id, clip, effects)
+    .Some(pose_at(motion, Mover { start: clip.timeline_in, duration: clip.duration, rest: clip.transform, size: [media.width.to_f32(), media.height.to_f32()], solid: true, joined_in, joined_out }, timeline, t)?)
+}
+
+/// Whether a transition joins the clip to another where it starts and where it ends.
+priv fn joined_sides(timeline: Timeline, composition_id: str, clip: Clip, effects: Option<AppliedShaderEffectsExt>) -> (bool, bool) {
+    let .Some(ext) = effects else { return (false, false) }
+    let .Some(transitions) = ext.transitions.get_view(composition_id) else { return (false, false) }
+    let (starts, ends) = (false, false)
+    for one in transitions.view_of() {
+        if !one.enabled || (one.from_clip_id != clip.id && one.to_clip_id != clip.id) { continue }
+        let .Some(from) = drawn_clip(timeline, one.from_track_id, one.from_clip_id) else { continue }
+        let .Some(to) = drawn_clip(timeline, one.to_track_id, one.to_clip_id) else { continue }
+        if (try ClipTransitionBinding.overlap_range(from, to)) is .Err(_) { continue }
+        if one.to_clip_id == clip.id { starts = true } else { ends = true }
+    }
+    (starts, ends)
+}
+
+priv fn drawn_clip(timeline: Timeline, track_id: str, clip_id: str) -> Option<Clip> {
+    let .Some(track) = find_track_idx_opt(timeline.tracks, track_id) else { return .None }
+    if !timeline.tracks[track].visible || !is_transition_visual_kind(timeline.tracks[track].kind) { return .None }
+    let .Some(clip) = find_clip_idx_opt(timeline.tracks[track].clips, clip_id) else { return .None }
+    .Some(timeline.tracks[track].clips[clip].clone())
+}
+
+priv fn shape_pose(timeline: Timeline, composition_id: str, shape: TimedShapeLayer, motions: Option<AppliedMotionExt>, t: zonda.time.Ticks) -> Option<MotionPose> fails { DocError } {
+    let .Some(ext) = motions else { return .None }
+    let .Some(motion) = kept_motion(ext.shapes, composition_id, shape.id) else { return .None }
+    let solid = shape.shape.geometry is .Rect { corner_radius, .. } && corner_radius <= 0.0f32
+    .Some(pose_at(motion, Mover { start: shape.timeline_in, duration: shape.duration, rest: shape.transform, size: shape.shape.painted_size(), solid }, timeline, t)?)
+}
+
+/// `text` and `style` are the ones that are drawn, with the project's variables in them.
+priv fn text_pose(timeline: Timeline, composition_id: str, layer: TimedTextLayer, text: str, style: TextStyle, motions: Option<AppliedMotionExt>, t: zonda.time.Ticks) -> Option<MotionPose> fails { DocError } {
+    let .Some(ext) = motions else { return .None }
+    let .Some(motion) = kept_motion(ext.texts, composition_id, layer.id) else { return .None }
+    .Some(pose_at(motion, Mover { start: layer.timeline_in, duration: layer.duration, rest: layer.transform, size: roomy_text_size(text, style), solid: false }, timeline, t)?)
+}
+
+/// At least as much room as the text takes, without a font to measure it with: a slide only has to clear the canvas.
+priv fn roomy_text_size(text: str, style: TextStyle) -> [f32; 2] {
+    let widest = 0.0f32
+    let lines = 0.0f32
+    for line in text.split("\n") {
+        let long = 0.0f32
+        for _ in line.chars() { long += style.font_size }
+        if style.max_width is .Some(most) && most > 0.0f32 && long > most {
+            lines += std.f32.ceil(long / most)
+            long = most
+        } else { lines += 1.0f32 }
+        if long > widest { widest = long }
+    }
+    [widest, lines * style.font_size * 1.5f32]
+}
+
+/// What movement does to `item` of a timed composition at `t`. None when it doesn't show then, or has no movement.
+pub fn motion_at(project: Project, composition_id: str, item: MotionItem, t: zonda.time.Ticks) -> Option<MotionPose> fails { DocError } {
+    let motions = read_motion_ext(project)?
+    let .Some(ext) = motions else { return .None }
+    if ext.of(composition_id, item) is .None { return .None }
+    let .Some(composition) = project.compositions.get_view(composition_id) else { return .None }
+    let .Timed { timeline } = composition.body else { return .None }
+    match item.kind {
+        .Clip => {
+            for track in timeline.tracks {
+                let .Some(at) = find_clip_idx_opt(track.clips, item.id) else { continue }
+                if !track.clips[at].timeline_range()?.contains(t) { return .None }
+                return clip_pose(project, composition_id, timeline, track.kind, track.clips[at], motions, read_shader_effects_ext(project)?, t)?
+            }
+            .None
+        }
+        .Shape => {
+            for shape in project.timed_shapes_for(composition_id) {
+                if shape.id == item.id { return if shape.timeline_range()?.contains(t) { shape_pose(timeline, composition_id, shape, motions, t)? } else { .None } }
+            }
+            .None
+        }
+        .Text => {
+            for layer in project.timed_texts_for(composition_id) {
+                if layer.id != item.id { continue }
+                if !layer.timeline_range()?.contains(t) { return .None }
+                let (text, style) = layer.resolve(project.variables)?
+                return text_pose(timeline, composition_id, layer, text, style, motions, t)?
+            }
+            .None
+        }
+    }
+}

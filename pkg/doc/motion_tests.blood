@@ -1,0 +1,300 @@
+/// Movement of clips, shapes and texts: what the file keeps, what is refused, and where an item is at a tick.
+namespace zonda.doc
+
+priv const MT_CLIP: str = "clip"
+
+priv fn mt_ms(ms: i64) -> zonda.time.Ticks { zonda.time.Ticks.new(ms * zonda.time.TICKS_PER_SECOND / 1000) }
+
+priv fn mt_clip(id: str, from: i64, long: i64) -> Clip fails { zonda.time.TimeError } {
+    Clip { id: id.clone(), name: "Clip", media_id: "photo", timeline_in: mt_ms(from), duration: mt_ms(long), source_in: zonda.time.ZERO, playback_rate: zonda.time.Rational.new(1, 1)?, opacity: 0.8f32, transform: Transform2D { x: 500.0f32, y: 250.0f32, ..Transform2D.identity() } }
+}
+
+/// A film of 1000 × 500 with one clip that covers it from 1 s to 3 s.
+priv fn mt_project(clips: Vec<Clip>) -> Project fails { DocError, zonda.time.TimeError } {
+    let project = Project.new("Moves", "2026-12-27T00:00:00Z")?
+    project.media.insert("photo", SmartMedia { id: "photo", kind: .Image, storage: .CopiedAsset, asset_path: "assets/photo.png", sha256: "a".repeat(64), size_bytes: 10, width: 1_000, height: 500 })
+    project.compositions.insert("film", Composition { id: "film", name: "Film", body: .Timed { timeline: Timeline {
+        width: 1_000, height: 500, background: ColorRgba.from_u8(0, 0, 0, 255), frame_rate: zonda.time.FrameRate.new(25, 1)?, duration: mt_ms(10_000)
+        tracks: [Track { id: "v1", name: "Video", kind: .Video, visible: true, clips: clips.clone() }]
+    } } })
+    project
+}
+
+priv fn mt_set(mut project: Project, item: MotionItem, motion: ItemMotion) fails { DocError } {
+    let ext = read_motion_ext(project)? ?? AppliedMotionExt {}
+    ext.set("film", item, .Some(motion))
+    let .Some(value) = ext.to_ext_value()? else { return }
+    project.ext.insert(MOTION_EXT_NAMESPACE.clone(), value)
+}
+
+priv fn mt_edge(kind: EdgeMove, ms: i64) -> Option<EdgeMotion> { .Some(EdgeMotion { kind, length: mt_ms(ms) }) }
+
+priv fn mt_hold(kind: HoldMove, strength: f32) -> Option<HoldMotion> { .Some(HoldMotion { kind, strength }) }
+
+/// Where the clip is and how much of it is seen.
+priv fn mt_at(project: Project, t: zonda.time.Ticks) -> (Transform2D, f32) fails { DocError } {
+    match eval(project, "film", t)?.layers[0] {
+        .Image(l) => (l.transform, l.opacity)
+        .Video(l) => (l.transform, l.opacity)
+        .Shape(l) => (l.transform, l.opacity)
+        .Text(l) => (l.transform, l.opacity)
+        _ => fail .MissingReference { kind: "layer", id: "film" }
+    }
+}
+
+priv fn mt_near(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.01f32 }
+
+test "a fade in starts unseen, is half there halfway, and leaves the clip as it was at its end" {
+    let project = mt_project([mt_clip(MT_CLIP, 1_000, 2_000)?])?
+    mt_set(mut project, .clip(MT_CLIP), ItemMotion { enter: mt_edge(.Fade, 400) })?
+    assert mt_at(project, mt_ms(1_000))?.1 == 0.0f32
+    assert mt_near(mt_at(project, mt_ms(1_200))?.1, 0.4f32)
+    assert mt_at(project, mt_ms(1_400))? == (mt_clip(MT_CLIP, 0, 1)?.transform, 0.8f32)
+}
+
+test "a slide in comes from its side and rests at the clip's place" {
+    for (kind, dx, dy) in [(EdgeMove.SlideLeft, -1.0f32, 0.0f32), (.SlideRight, 1.0f32, 0.0f32), (.SlideTop, 0.0f32, -1.0f32), (.SlideBottom, 0.0f32, 1.0f32)] {
+        let project = mt_project([mt_clip(MT_CLIP, 1_000, 2_000)?])?
+        mt_set(mut project, .clip(MT_CLIP), ItemMotion { enter: mt_edge(kind, 400) })?
+        let (first, seen) = mt_at(project, mt_ms(1_000))?
+        // No part of it is on the canvas yet, and it is a slide, not a fade.
+        assert (first.x - 500.0f32) * dx >= 1_000.0f32 * std.f32.abs(dx)
+        assert (first.y - 250.0f32) * dy >= 500.0f32 * std.f32.abs(dy)
+        assert (if dx == 0.0f32 { first.x == 500.0f32 } else { first.y == 250.0f32 })
+        assert seen == 0.8f32
+        assert mt_at(project, mt_ms(1_400))?.0 == mt_clip(MT_CLIP, 0, 1)?.transform
+    }
+}
+
+test "a zoom in grows to the clip's size, and a pop goes past it and back" {
+    let project = mt_project([mt_clip(MT_CLIP, 1_000, 2_000)?])?
+    mt_set(mut project, .clip(MT_CLIP), ItemMotion { enter: mt_edge(.Zoom, 400) })?
+    let (first, _) = mt_at(project, mt_ms(1_000))?
+    assert (first.scale_x, first.scale_y) == (0.5f32, 0.5f32)
+    let before = 0.5f32
+    for ms in [1_100i64, 1_200, 1_300] {
+        let (at, _) = mt_at(project, mt_ms(ms))?
+        assert at.scale_x > before && at.scale_x < 1.0f32
+        before = at.scale_x
+    }
+    assert mt_at(project, mt_ms(1_400))?.0.scale_x == 1.0f32
+
+    mt_set(mut project, .clip(MT_CLIP), ItemMotion { enter: mt_edge(.Pop, 400) })?
+    assert mt_at(project, mt_ms(1_000))?.0.scale_x == 0.5f32
+    assert mt_at(project, mt_ms(1_240))?.0.scale_x > 1.05f32
+    assert mt_at(project, mt_ms(1_400))?.0.scale_x == 1.0f32
+}
+
+test "a move out is the move in, backwards" {
+    let project = mt_project([mt_clip(MT_CLIP, 1_000, 2_000)?])?
+    for kind in [EdgeMove.Fade, .SlideLeft, .SlideRight, .SlideTop, .SlideBottom, .Zoom] {
+        mt_set(mut project, .clip(MT_CLIP), ItemMotion { enter: mt_edge(kind, 400), leave: mt_edge(kind, 400) })?
+        for ms in [100i64, 200, 300, 400] { assert mt_at(project, mt_ms(1_000 + ms))? == mt_at(project, mt_ms(3_000 - ms))? }
+        assert mt_at(project, mt_ms(2_600))? == (mt_clip(MT_CLIP, 0, 1)?.transform, 0.8f32)
+        assert mt_at(project, mt_ms(2_900))? != (mt_clip(MT_CLIP, 0, 1)?.transform, 0.8f32)
+    }
+}
+
+test "while it shows, a clip goes evenly from one end of its move to the other" {
+    let project = mt_project([mt_clip(MT_CLIP, 1_000, 2_000)?])?
+    mt_set(mut project, .clip(MT_CLIP), ItemMotion { hold: mt_hold(.ZoomIn, 0.08f32) })?
+    assert mt_at(project, mt_ms(1_000))?.0.scale_x == 1.0f32
+    assert mt_near(mt_at(project, mt_ms(2_000))?.0.scale_x, 1.04f32)
+    assert std.f32.abs(mt_at(project, zonda.time.Ticks.new(mt_ms(3_000).value - 1))?.0.scale_x - 1.08f32) < 0.0001f32
+    mt_set(mut project, .clip(MT_CLIP), ItemMotion { hold: mt_hold(.ZoomOut, 0.08f32) })?
+    assert mt_at(project, mt_ms(1_000))?.0.scale_x == 1.08f32
+    mt_set(mut project, .clip(MT_CLIP), ItemMotion { hold: mt_hold(.PanLeft, 0.1f32) })?
+    assert mt_near(mt_at(project, mt_ms(1_000))?.0.x, 550.0f32)
+    assert mt_near(mt_at(project, mt_ms(2_000))?.0.x, 500.0f32)
+    assert mt_at(project, mt_ms(2_900))?.0.x < 460.0f32
+    mt_set(mut project, .clip(MT_CLIP), ItemMotion { hold: mt_hold(.PanRight, 0.1f32) })?
+    assert mt_near(mt_at(project, mt_ms(1_000))?.0.x, 450.0f32)
+}
+
+/// Whether the photo leaves some of the canvas bare. It looks at the four corners from the photo's own axes.
+priv fn mt_bare(at: Transform2D) -> bool {
+    let rad = at.rotation_deg.to_f64() * 0.017453292519943295
+    let (s, c) = (std.f64.sin(rad), std.f64.cos(rad))
+    for corner in [(0.0f64, 0.0f64), (1_000.0, 0.0), (0.0, 500.0), (1_000.0, 500.0)] {
+        let (dx, dy) = (corner.0 - at.x.to_f64(), corner.1 - at.y.to_f64())
+        if std.f64.abs(dx * c + dy * s) > 500.0 * std.f64.abs(at.scale_x.to_f64()) + 0.001 { return true }
+        if std.f64.abs(dy * c - dx * s) > 250.0 * std.f64.abs(at.scale_y.to_f64()) + 0.001 { return true }
+    }
+    false
+}
+
+test "a slow move never shows what is behind a clip that covers the canvas, turned, off centre or mirrored" {
+    let rests: Vec<Transform2D> = [
+        Transform2D { x: 500.0f32, y: 250.0f32, ..Transform2D.identity() }
+        Transform2D { x: 500.0f32, y: 250.0f32, scale_x: -1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 }
+        Transform2D { x: 520.0f32, y: 240.0f32, scale_x: 1.1f32, scale_y: 1.1f32, rotation_deg: 0.0f32 }
+        Transform2D { x: 500.0f32, y: 250.0f32, scale_x: 2.4f32, scale_y: 2.4f32, rotation_deg: 30.0f32 }
+        Transform2D { x: 500.0f32, y: 250.0f32, scale_x: 1.0f32, scale_y: 4.0f32, rotation_deg: 180.0f32 }
+    ]
+    for rest in rests {
+        assert !mt_bare(rest)
+        for kind in HOLD_MOVES {
+            for strength in [MIN_HOLD_STRENGTH, DEFAULT_HOLD_STRENGTH, MAX_HOLD_STRENGTH] {
+                let project = mt_project([Clip { transform: rest, ..mt_clip(MT_CLIP, 1_000, 2_000)? }])?
+                mt_set(mut project, .clip(MT_CLIP), ItemMotion { hold: mt_hold(kind, strength) })?
+                for ms in [1_000i64, 1_500, 2_000, 2_999] { assert !mt_bare(mt_at(project, mt_ms(ms))?.0) }
+            }
+        }
+    }
+    // One that doesn't cover the canvas keeps its size while it pans.
+    let small = mt_project([Clip { transform: Transform2D { x: 500.0f32, y: 250.0f32, scale_x: 0.5f32, scale_y: 0.5f32, rotation_deg: 0.0f32 }, ..mt_clip(MT_CLIP, 1_000, 2_000)? }])?
+    mt_set(mut small, .clip(MT_CLIP), ItemMotion { hold: mt_hold(.PanLeft, 0.1f32) })?
+    assert mt_at(small, mt_ms(1_500))?.0.scale_x == 0.5f32
+}
+
+test "moves that don't fit both shrink in proportion, down to one tick" {
+    let project = mt_project([mt_clip(MT_CLIP, 1_000, 400)?])?
+    mt_set(mut project, .clip(MT_CLIP), ItemMotion { enter: mt_edge(.Fade, 600), leave: mt_edge(.Fade, 200) })?
+    // 600 : 200 of 400 is 300 : 100.
+    assert mt_near(mt_at(project, mt_ms(1_150))?.1, 0.4f32)
+    assert mt_at(project, mt_ms(1_300))?.1 == 0.8f32
+    assert mt_near(mt_at(project, mt_ms(1_350))?.1, 0.4f32)
+    for long in [1i64, 2, 3, 28_224_001] {
+        let tiny = mt_project([Clip { duration: zonda.time.Ticks.new(long), ..mt_clip(MT_CLIP, 1_000, 1)? }])?
+        mt_set(mut tiny, .clip(MT_CLIP), ItemMotion { enter: mt_edge(.Pop, 400), hold: mt_hold(.PanLeft, 0.08f32), leave: mt_edge(.SlideTop, 400) })?
+        for off in 0i64..std.num.min(long, 3i64) { mt_at(tiny, zonda.time.Ticks.new(mt_ms(1_000).value + off))?.0.validate()? }
+    }
+}
+
+test "a clip of one frame is shown as it rests" {
+    let project = mt_project([mt_clip(MT_CLIP, 1_000, 40)?])?
+    mt_set(mut project, .clip(MT_CLIP), ItemMotion { enter: mt_edge(.Fade, 400), hold: mt_hold(.ZoomOut, 0.5f32), leave: mt_edge(.Fade, 400) })?
+    assert mt_at(project, mt_ms(1_000))? == (mt_clip(MT_CLIP, 0, 1)?.transform, 0.8f32)
+}
+
+test "a turned, scaled and see-through clip keeps its turn and its proportions" {
+    let rest = Transform2D { x: 300.0f32, y: 100.0f32, scale_x: 0.5f32, scale_y: 0.25f32, rotation_deg: 37.0f32 }
+    let project = mt_project([Clip { transform: rest, opacity: 0.5f32, ..mt_clip(MT_CLIP, 1_000, 2_000)? }])?
+    mt_set(mut project, .clip(MT_CLIP), ItemMotion { enter: mt_edge(.Zoom, 400) })?
+    let (at, seen) = mt_at(project, mt_ms(1_000))?
+    assert (at.x, at.y, at.rotation_deg) == (300.0f32, 100.0f32, 37.0f32)
+    assert (at.scale_x, at.scale_y) == (0.25f32, 0.125f32)
+    assert seen == 0.0f32
+    assert mt_at(project, mt_ms(1_300))?.1 <= 0.5f32
+}
+
+test "shapes and texts move too, each by its own id, and one with the id of a clip isn't the clip" {
+    let project = mt_project([])?
+    project.add_timed_shape("film", TimedShapeLayer {
+        id: "same", name: "Panel", timeline_in: mt_ms(0), duration: mt_ms(1_000), visible: true, opacity: 1.0f32, transform: Transform2D { x: 500.0f32, y: 250.0f32, ..Transform2D.identity() }
+        shape: ShapeLayer { geometry: .Rect { width: 100.0f32, height: 20.0f32, corner_radius: 0.0f32 }, fill: .Solid(ColorRgba.from_u8(0, 0, 0, 255)), stroke: .None }
+    })?
+    project.add_timed_text("film", TimedTextLayer {
+        id: "same", name: "Title", timeline_in: mt_ms(0), duration: mt_ms(1_000), visible: true, opacity: 1.0f32, transform: Transform2D { x: 500.0f32, y: 250.0f32, ..Transform2D.identity() }, text: "Hola", language: "es"
+        style: TextStyle { font_family: "Inter", font_size: 64.0f32, font_weight: 700, color: ColorRgba.from_u8(255, 255, 255, 255), alignment: .Center, max_width: .None }
+    })?
+    mt_set(mut project, .shape("same"), ItemMotion { enter: mt_edge(.Fade, 400) })?
+    mt_set(mut project, .text("same"), ItemMotion { enter: mt_edge(.SlideBottom, 400) })?
+    let first = eval(project, "film", zonda.time.ZERO)?
+    let .Shape(shape) = first.layers[0] else { assert false; return }
+    let .Text(text) = first.layers[1] else { assert false; return }
+    assert (shape.opacity, shape.transform.y) == (0.0f32, 250.0f32)
+    assert text.opacity == 1.0f32
+    assert text.transform.y >= 540.0f32
+}
+
+test "where a transition joins two clips, neither comes in nor goes out by itself" {
+    let clips = [mt_clip("a", 0, 2_000)?, mt_clip("b", 1_500, 2_000)?]
+    let project = mt_project([clips[0].clone()])?
+    let .Some(film) = project.compositions.lookup("film") else { assert false; return }
+    let .Timed { timeline } = film.body else { assert false; return }
+    timeline.tracks.push(Track { id: "v2", name: "Over", kind: .Overlay, visible: true, clips: [clips[1].clone()] })
+    project.compositions.insert("film", Composition { body: .Timed { timeline }, ..film })
+    let both = ItemMotion { enter: mt_edge(.Fade, 400), leave: mt_edge(.Fade, 400) }
+    mt_set(mut project, .clip("a"), both)?
+    mt_set(mut project, .clip("b"), both)?
+    // Without the transition each does its own.
+    assert mt_at(project, mt_ms(1_800))?.1 < 0.8f32
+
+    let effects = AppliedShaderEffectsExt.default()
+    let wgsl = "@fragment fn fs_transition() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }"
+    effects.shaders.insert("cross", ShaderAsset { id: "cross", name: "Cross", kind: .Transition, source: .Inline { wgsl: wgsl.clone() }, sha256: .Some(sha256_bytes(wgsl)), params: [] })
+    effects.transitions.insert("film", [ClipTransitionBinding { id: "cut", from_track_id: "v1", from_clip_id: "a", to_track_id: "v2", to_clip_id: "b", shader_id: "cross", enabled: true }])
+    write_shader_effects_ext(mut project, effects)?
+    assert mt_at(project, mt_ms(200))?.1 < 0.8f32
+    let .Transition(joined) = eval(project, "film", mt_ms(1_800))?.layers[0] else { assert false; return }
+    let .Image(from) = joined.from.source else { assert false; return }
+    let .Image(to) = joined.to.source else { assert false; return }
+    assert (from.opacity, to.opacity) == (0.8f32, 0.8f32)
+    // The far side of each is its own still.
+    assert mt_at(project, mt_ms(3_300))?.1 < 0.8f32
+}
+
+test "a project keeps its movement, and one without it is written as before" {
+    let project = mt_project([mt_clip(MT_CLIP, 1_000, 2_000)?])?
+    let plain = project.to_json_pretty()?
+    assert !plain.contains(MOTION_EXT_NAMESPACE)
+    let motion = ItemMotion { enter: mt_edge(.SlideLeft, 400), hold: mt_hold(.ZoomIn, 0.08f32), leave: mt_edge(.Zoom, 250) }
+    mt_set(mut project, .clip(MT_CLIP), motion)?
+    let again = Project.from_json_str(project.to_json_pretty()?)?
+    let .Some(ext) = read_motion_ext(again)? else { assert false; return }
+    assert ext.of("film", .clip(MT_CLIP)) == .Some(motion)
+    assert ext.of("film", .shape(MT_CLIP)) is .None
+    assert again.to_json_pretty()? == project.to_json_pretty()?
+    ext.set("film", .clip(MT_CLIP), .None)
+    assert ext.to_ext_value()? is .None
+}
+
+test "movement that can't be played is refused with a reason" {
+    let bad: Vec<(str, str)> = [
+        ("{\"in\":{\"move\":\"spin\",\"length\":10}}", "spin")
+        ("{\"in\":{\"move\":\"fade\",\"length\":0}}", "length")
+        ("{\"in\":{\"move\":\"fade\",\"length\":-5}}", "length")
+        ("{\"in\":{\"move\":\"fade\",\"length\":7056000001}}", "length")
+        ("{\"in\":{\"move\":\"fade\",\"length\":1.5}}", "")
+        ("{\"in\":{\"move\":\"fade\"}}", "length")
+        ("{\"in\":{\"length\":10}}", "move")
+        ("{\"in\":{\"move\":\"fade\",\"length\":10,\"ease\":\"in\"}}", "ease")
+        ("{\"in\":{\"move\":\"fade\",\"move\":\"zoom\",\"length\":10}}", "move")
+        ("{\"in\":{\"move\":\"fade\",\"length\":10},\"in\":{\"move\":\"fade\",\"length\":10}}", "in")
+        ("{\"out\":{\"move\":\"pop\",\"length\":10}}", "pop")
+        ("{\"while\":{\"move\":\"zoom_in\",\"strength\":1e39}}", "")
+        ("{\"while\":{\"move\":\"zoom_in\",\"strength\":0}}", "strength")
+        ("{\"while\":{\"move\":\"zoom_in\",\"strength\":0.9}}", "strength")
+        ("{\"while\":{\"move\":\"drift\",\"strength\":0.1}}", "drift")
+        ("{\"during\":{\"move\":\"zoom_in\",\"strength\":0.1}}", "during")
+        ("{}", "empty")
+        ("[]", "")
+    ]
+    for (motion, says) in bad {
+        let project = mt_project([mt_clip(MT_CLIP, 1_000, 2_000)?])?
+        project.ext.insert(MOTION_EXT_NAMESPACE.clone(), "{\"schema_version\":1,\"clips\":{\"film\":{\"clip\":$motion}}}")
+        match try project.validate() {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.message().contains(says) }
+        }
+    }
+    let good = "{\"in\":{\"move\":\"fade\",\"length\":10}}"
+    for whole in [
+        "{\"schema_version\":2,\"clips\":{}}"
+        "{\"clips\":{}}"
+        "{\"schema_version\":1,\"tracks\":{}}"
+        "{\"schema_version\":1,\"clips\":{\"film\":{\"clip\":$good,\"clip\":$good}}}"
+        "{\"schema_version\":1,\"clips\":{\"film\":{},\"film\":{}}}"
+        "{\"schema_version\":1,\"clips\":{},\"clips\":{}}"
+        "{\"schema_version\":1,\"texts\":{\"film\":{\"\":$good}}}"
+        "7"
+    ] {
+        let project = mt_project([])?
+        project.ext.insert(MOTION_EXT_NAMESPACE.clone(), whole.clone())
+        assert (try project.validate()) is .Err(_)
+    }
+}
+
+test "a place on the canvas goes back to where the item rests" {
+    let project = mt_project([mt_clip(MT_CLIP, 1_000, 2_000)?])?
+    mt_set(mut project, .clip(MT_CLIP), ItemMotion { enter: mt_edge(.SlideLeft, 400), hold: mt_hold(.PanLeft, 0.2f32) })?
+    let .Some(pose) = motion_at(project, "film", .clip(MT_CLIP), mt_ms(1_200))? else { assert false; return }
+    let rest = mt_clip(MT_CLIP, 0, 1)?.transform
+    let shown = pose.of(rest)
+    assert shown == mt_at(project, mt_ms(1_200))?.0
+    let back = pose.back(Transform2D { x: shown.x + 30.0f32, ..shown })
+    assert mt_near(back.x, 530.0f32) && mt_near(back.y, 250.0f32) && mt_near(back.scale_x, 1.0f32)
+    assert motion_at(project, "film", .clip("nobody"), mt_ms(1_200))? is .None
+    assert motion_at(project, "film", .clip(MT_CLIP), mt_ms(500))? is .None
+}
