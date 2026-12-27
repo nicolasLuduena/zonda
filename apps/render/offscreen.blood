@@ -1,6 +1,6 @@
-/// Off-screen export orchestration, multi-page PNG/JPG/WebP encoding (via `zonda.picture`),
+/// Off-screen export orchestration, multi-page PNG/JPG/WebP/PDF encoding (via `zonda.picture`),
 /// `zonda.doc` evaluated scene/frame conversion, symlink/directory-refusal export path guards,
-/// and translated `acceptance_multipage_export_and_parity` tests for Phase 2 R3, ported from
+/// and translated `acceptance_multipage_export_and_parity` tests, ported from
 /// `crates/zonda-render/src/offscreen.rs`.
 namespace render
 
@@ -76,6 +76,39 @@ pub fn encode_jpg_bytes(img: RgbaImageBuffer, quality: u8) -> Vec<u8> fails { Re
 pub fn encode_webp_bytes(img: RgbaImageBuffer) -> Vec<u8> fails { RenderError } {
     let pic = to_picture_buffer(img)?
     try { zonda.picture.encode_webp_bytes(pic)? } catch { e => fail map_picture_error(e) }
+}
+
+/// Deterministically encodes one or more straight RGBA8 pages into a PDF 1.4 document using
+/// `DEFAULT_JPG_QUALITY`.
+pub fn encode_pdf_bytes(pages: view Vec<RgbaImageBuffer>) -> Vec<u8> fails { RenderError } {
+    encode_pdf_bytes_with_quality(pages, DEFAULT_JPG_QUALITY)?
+}
+
+/// Deterministically encodes one or more straight RGBA8 pages into a PDF 1.4 document using
+/// baseline JPEG `/DCTDecode` streams at `quality` (`1..=100`).
+pub fn encode_pdf_bytes_with_quality(
+    pages: view Vec<RgbaImageBuffer>,
+    quality: u8,
+) -> Vec<u8> fails { RenderError } {
+    let pic_pages: Vec<zonda.picture.RgbaImageBuffer> = Vec.with_capacity(pages.len())
+    for i in 0u64..pages.len() {
+        pic_pages.push(to_picture_buffer(pages[i])?)
+    }
+    try {
+        zonda.picture.encode_pdf_bytes_with_quality(pic_pages, quality)?
+    } catch { e => fail map_picture_error(e) }
+}
+
+/// Assembles pre-encoded JPEG page streams into a deterministic PDF 1.4 document.
+pub fn encode_pdf_from_jpegs(
+    pages: view Vec<zonda.picture.PdfEncodedPage>,
+) -> Vec<u8> fails { RenderError } {
+    try { zonda.picture.encode_pdf_from_jpegs(pages)? } catch { e => fail map_picture_error(e) }
+}
+
+/// Validates and inspects the structure of a PDF document (header, `xref`, pages, and image XObjects).
+pub fn inspect_pdf_bytes(bytes: [u8]) -> zonda.picture.PdfInspection fails { RenderError } {
+    try { zonda.picture.inspect_pdf_bytes(bytes)? } catch { e => fail map_picture_error(e) }
 }
 
 /// Decodes bounded image bytes (PNG, JPEG, WebP, BMP) into straight RGBA8 pixels via `zonda.picture`.
@@ -723,10 +756,9 @@ priv enum ExportTargetRoot {
 }
 
 /// Renders every ordered page in `scenes` through the `render` offscreen pipeline and writes
-/// deterministic PNG, JPG, or WebP output(s) strictly inside `<project>/exports/`.
+/// deterministic PNG, JPG, WebP, or multi-page PDF output(s) strictly inside `<project>/exports/`.
 ///
 /// All output paths are validated before rendering or creating any directories/files.
-/// `ExportFormat.Pdf` is refused with a clear unsupported error (dropped feature #212).
 pub fn OffscreenGpu.export_scenes(
     mut g: OffscreenGpu,
     mut renderer: SceneRenderer,
@@ -756,10 +788,9 @@ pub fn OffscreenGpu.export_scenes(
 }
 
 /// Renders every ordered page in `scenes` through the `render` offscreen pipeline and writes
-/// deterministic PNG, JPG, or WebP output(s) strictly inside an explicit validated `output_dir`.
+/// deterministic PNG, JPG, WebP, or multi-page PDF output(s) strictly inside an explicit validated `output_dir`.
 ///
 /// All output paths are validated before rendering or creating any directories/files.
-/// `ExportFormat.Pdf` is refused with a clear unsupported error (dropped feature #212).
 pub fn OffscreenGpu.export_scenes_to_dir(
     mut g: OffscreenGpu,
     mut renderer: SceneRenderer,
@@ -811,9 +842,15 @@ priv fn OffscreenGpu.export_scenes_inner(
             reason: "cannot export 0 pages",
         }
     }
+    if format is .Pdf && scenes.len() > zonda.picture.MAX_PDF_PAGES {
+        fail RenderError.InvalidField {
+            field: "composition.pages",
+            reason: "PDF page count ${scenes.len()} exceeds maximum supported limit ${zonda.picture.MAX_PDF_PAGES}",
+        }
+    }
 
     let page_count = scenes.len()
-    let planned_file_count = if format is .Pdf { 1u64 } else { page_count }
+    let planned_file_count = format.output_file_count(page_count)
 
     // 1. Resolve and validate EVERY target path up front before rendering or creating any dirs.
     let output_paths: Vec<str> = Vec.with_capacity(planned_file_count)
@@ -830,16 +867,6 @@ priv fn OffscreenGpu.export_scenes_inner(
         file_idx += 1u64
     }
 
-    // Dropped feature #212: PDF export is intentionally unsupported after path validation
-    // so traversal attempts still return PathTraversal and valid PDF requests fail clearly
-    // before rendering or creating `exports/`.
-    if format is .Pdf {
-        fail RenderError.InvalidField {
-            field: "export.format",
-            reason: "PDF export is not supported (dropped feature #212); use PNG, JPG, or WebP",
-        }
-    }
-
     // 2. Render every page through the shared offscreen `SceneRenderer` pipeline.
     let rendered_pages: Vec<RgbaImageBuffer> = Vec.with_capacity(page_count)
     for scene in scenes {
@@ -854,22 +881,23 @@ priv fn OffscreenGpu.export_scenes_inner(
     }
 
     // 3. Encode all output payloads in memory before touching the filesystem.
-    let payloads: Vec<Vec<u8>> = Vec.with_capacity(page_count)
-    for img in rendered_pages {
-        let encoded: Vec<u8> = match format {
-            .Png => encode_png_rgba8_bytes(img)?,
-            .Jpg => encode_jpg_bytes(img, DEFAULT_JPG_QUALITY)?,
-            .Webp => encode_webp_bytes(img)?,
-            .Pdf => fail RenderError.InvalidField {
-                field: "export.format",
-                reason: "PDF export is not supported (dropped feature #212); use PNG, JPG, or WebP",
-            },
-            .Mp4 => fail RenderError.InvalidField {
-                field: "export.format",
-                reason: "MP4 export requires the timed video export pipeline",
-            },
+    let payloads: Vec<Vec<u8>> = if format is .Pdf {
+        [encode_pdf_bytes(rendered_pages)?]
+    } else {
+        let out: Vec<Vec<u8>> = Vec.with_capacity(page_count)
+        for img in rendered_pages {
+            let encoded: Vec<u8> = match format {
+                .Png => encode_png_rgba8_bytes(img)?,
+                .Jpg => encode_jpg_bytes(img, DEFAULT_JPG_QUALITY)?,
+                .Webp => encode_webp_bytes(img)?,
+                .Pdf | .Mp4 => fail RenderError.InvalidField {
+                    field: "export.format",
+                    reason: "unsupported format for per-page image encoding",
+                },
+            }
+            out.push(move encoded)
         }
-        payloads.push(move encoded)
+        move out
     }
 
     // 4. Create validated parent directories and write every output atomically.
@@ -896,6 +924,47 @@ priv fn OffscreenGpu.export_scenes_inner(
 // Translated acceptance tests (`acceptance_multipage_export_and_parity.rs`)
 // and R3 symlink / directory-target security tests
 // ============================================================================
+
+/// Extracts raw `/DCTDecode` JPEG streams in object order from a generated PDF for parity decoding.
+priv fn extract_test_pdf_jpegs(bytes: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let needle = b"/Filter /DCTDecode"
+    let stream_tag = b"stream\n"
+    let end_tag = b"\nendstream"
+    let i: u64 = 0u64
+    while i + needle.len() <= bytes.len() {
+        if std.bytes.eq(bytes[i..i + needle.len()], needle) {
+            let s = i + needle.len()
+            let found_s = false
+            while s + stream_tag.len() <= bytes.len() {
+                if std.bytes.eq(bytes[s..s + stream_tag.len()], stream_tag) {
+                    found_s = true
+                    break
+                }
+                s += 1u64
+            }
+            if !found_s { break }
+            let data_start = s + stream_tag.len()
+            let e = data_start
+            let found_e = false
+            while e + end_tag.len() <= bytes.len() {
+                if std.bytes.eq(bytes[e..e + end_tag.len()], end_tag) {
+                    found_e = true
+                    break
+                }
+                e += 1u64
+            }
+            if !found_e { break }
+            let jpg: Vec<u8> = Vec.with_capacity(e - data_start)
+            jpg.push_bytes(bytes[data_start..e])
+            out.push(move jpg)
+            i = e + end_tag.len()
+        } else {
+            i += 1u64
+        }
+    }
+    out
+}
 
 priv fn assert_non_blank_rgba(img: RgbaImageBuffer) {
     assert !img.pixels.is_empty()
@@ -1093,10 +1162,54 @@ test "acceptance_multipage_export_and_parity: three_page_export_png_jpg_webp_mee
         assert webp_decoded[1] != webp_decoded[2]
         assert webp_decoded[0] != webp_decoded[2]
 
-        // 4. Dropped feature #212: PDF export returns a clear unsupported error without writing files.
-        let pdf_res = try gpu.export_scenes(mut renderer, project_dir, scenes, zonda.doc.ExportFormat.Pdf, "carousel.pdf")
-        assert pdf_res is .Err(RenderError.InvalidField { field: "export.format", .. })
-        assert !std.sys.Fs.exists(std.path.join(std.path.join(project_dir, "exports"), "carousel.pdf"))?
+        // 4. Multi-page PDF export matching page count, order, and dimensions.
+        assert zonda.picture.MAX_PDF_PAGES == zonda.doc.MAX_STATIC_PAGES
+        let pdf_report = gpu.export_scenes(mut renderer, project_dir, scenes, zonda.doc.ExportFormat.Pdf, "carousel.pdf")?
+        assert pdf_report.output_paths.len() == 1u64
+        assert std.path.file_name(pdf_report.output_paths[0])? == "carousel.pdf"
+        let pdf_bytes = std.sys.Fs.read(pdf_report.output_paths[0])?
+        assert pdf_bytes.len() >= 7u64 && std.bytes.eq(pdf_bytes.view_of()[0u64..7u64], b"%PDF-1.")
+        let pdf_info = inspect_pdf_bytes(pdf_bytes.view_of())?
+        assert pdf_info.version == "1.4"
+        assert pdf_info.page_count == 3u64
+        assert pdf_info.pages == [
+            zonda.picture.PdfPageInfo {
+                width_pt: scenes[0].output_width,
+                height_pt: scenes[0].output_height,
+                image_width: scenes[0].output_width,
+                image_height: scenes[0].output_height,
+            },
+            zonda.picture.PdfPageInfo {
+                width_pt: scenes[1].output_width,
+                height_pt: scenes[1].output_height,
+                image_width: scenes[1].output_width,
+                image_height: scenes[1].output_height,
+            },
+            zonda.picture.PdfPageInfo {
+                width_pt: scenes[2].output_width,
+                height_pt: scenes[2].output_height,
+                image_width: scenes[2].output_width,
+                image_height: scenes[2].output_height,
+            },
+        ]
+        // Decode every embedded `/DCTDecode` JPEG stream from the exported PDF and verify
+        // rendered content parity (PSNR >= 35 dB) and distinct per-page order.
+        let pdf_jpegs = extract_test_pdf_jpegs(pdf_bytes.view_of())
+        assert pdf_jpegs.len() == 3u64
+        let pdf_decoded: Vec<RgbaImageBuffer> = []
+        let pi: u64 = 0u64
+        while pi < 3u64 {
+            let img = decode_image_bytes(pdf_jpegs[pi].view_of())?
+            assert_non_blank_rgba(img)
+            assert img.width == references[pi].width && img.height == references[pi].height
+            let metrics = compare_rgba_images(references[pi], img)?
+            assert metrics.psnr_db >= 35.0
+            pdf_decoded.push(move img)
+            pi += 1u64
+        }
+        assert pdf_decoded[0] != pdf_decoded[1]
+        assert pdf_decoded[1] != pdf_decoded[2]
+        assert pdf_decoded[0] != pdf_decoded[2]
 
         // MP4 format is also refused by static image export.
         let mp4_res = try gpu.export_scenes(mut renderer, project_dir, scenes, zonda.doc.ExportFormat.Mp4, "video.mp4")
@@ -1148,9 +1261,13 @@ test "acceptance_multipage_export_and_parity: adversarial_multipage_export_rejec
         assert empty_res is .Err(RenderError.InvalidField { field: "composition.pages", .. })
         assert !std.sys.Fs.exists(exports_dir)?
 
-        // Valid scenes + PDF must also NOT create `exports/`.
-        let pdf_res = try gpu.export_scenes(mut renderer, project_dir, scenes, zonda.doc.ExportFormat.Pdf, "deck.pdf")
-        assert pdf_res is .Err(RenderError.InvalidField { field: "export.format", .. })
+        // Over-limit PDF page count must be rejected BEFORE rendering or creating `exports/`.
+        let too_many: Vec<EvaluatedScene> = Vec.with_capacity(zonda.picture.MAX_PDF_PAGES + 1u64)
+        for _ in 0u64..(zonda.picture.MAX_PDF_PAGES + 1u64) {
+            too_many.push(scenes[0].clone())
+        }
+        let over_res = try gpu.export_scenes(mut renderer, project_dir, too_many, zonda.doc.ExportFormat.Pdf, "huge.pdf")
+        assert over_res is .Err(RenderError.InvalidField { field: "composition.pages", .. })
         assert !std.sys.Fs.exists(exports_dir)?
 
         // Traversal targets must be rejected as PathTraversal before creating `exports/`.

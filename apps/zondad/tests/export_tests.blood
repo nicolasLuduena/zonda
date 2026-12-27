@@ -90,12 +90,11 @@ test "parse_export_format_accepts_supported_formats_case_insensitively" {
     assert parse_export_format("png")? == zonda.doc.ExportFormat.Png
     assert parse_export_format(" JPG ")? == zonda.doc.ExportFormat.Jpg
     assert parse_export_format("WebP")? == zonda.doc.ExportFormat.Webp
+    assert parse_export_format("PDF")? == zonda.doc.ExportFormat.Pdf
     assert parse_export_format("mp4")? == zonda.doc.ExportFormat.Mp4
     assert (try parse_export_format("gif")) is .Err(_)
     assert (try parse_export_format("")) is .Err(_)
-    let pdf = try parse_export_format("PDF")
-    assert pdf is .Err(e) && e is .UnsupportedPdf && e.message() == PDF_UNSUPPORTED_MESSAGE
-    assert PDF_UNSUPPORTED_MESSAGE == "PDF export is not supported in this version"
+    assert parse_export_format_wire("pdf")? == zonda.doc.ExportFormat.Pdf
 }
 
 test "MCP export output_name and job_id validation match Rust" {
@@ -137,7 +136,7 @@ test "daemon output_name validation and default naming match export.rs" {
     assert resolve_base_output_name(.Some("hero.jpg"), "deliv-1", .Jpg, 2u64)? == "hero.jpg"
 }
 
-test "export plans resolve static and timed names and reject PDF without creating files" {
+test "export plans resolve static png jpg webp pdf and timed mp4 without creating files" {
     provide { std.sys.Host } {
         let td = std.r#test.TempDir.with_prefix("zondad_export_plan")?
         defer std.r#test.TempDir.close_quiet(move td)
@@ -145,7 +144,7 @@ test "export plans resolve static and timed names and reject PDF without creatin
         let multi = exp_save_project(root, "multi", .Png, 2u64, false)?
         let single = exp_save_project(root, "single", .Png, 1u64, false)?
         let timed = exp_save_project(root, "timed", .Mp4, 0u64, true)?
-        let pdf_default = exp_save_project(root, "pdf-default", .Pdf, 1u64, false)?
+        let pdf_default = exp_save_project(root, "pdf-default", .Pdf, 2u64, false)?
 
         let multi_plan = build_export_plan(multi, "deliv", .None, .None)?
         assert multi_plan.total_frames == 2u64 && multi_plan.format is .Png
@@ -162,18 +161,22 @@ test "export plans resolve static and timed names and reject PDF without creatin
         assert mp4.total_frames == 30u64 && mp4.format is .Mp4
         assert mp4.plan is .TimedMp4 { rel_out: "reel.mp4", output_width: 64u32, output_height: 64u32 }
 
-        let pdf = try build_export_plan(multi, "deliv", .Some("pdf"), .None)
-        assert pdf is .Err(e) && e is .UnsupportedPdf && e.message() == PDF_UNSUPPORTED_MESSAGE
+        let pdf = build_export_plan(multi, "deliv", .Some("pdf"), .None)?
+        assert pdf.total_frames == 2u64 && pdf.format is .Pdf
+        assert pdf.plan is .Static { base_rel_out: "deliv.pdf" }
         assert !std.sys.Fs.exists(std.path.join(multi, "exports"))?
 
-        let pdf_fallback = try build_export_plan(pdf_default, "deliv", .None, .None)
-        assert pdf_fallback is .Err(e) && e is .UnsupportedPdf
+        let pdf_fallback = build_export_plan(pdf_default, "deliv", .None, .None)?
+        assert pdf_fallback.total_frames == 2u64 && pdf_fallback.format is .Pdf
+        assert pdf_fallback.plan is .Static { base_rel_out: "deliv.pdf" }
         assert !std.sys.Fs.exists(std.path.join(pdf_default, "exports"))?
 
         let static_mp4 = try build_export_plan(multi, "deliv", .Some("mp4"), .None)
         assert static_mp4 is .Err(.InvalidExportRequest { .. })
         let timed_png = try build_export_plan(timed, "deliv", .Some("png"), .None)
         assert timed_png is .Err(.InvalidExportRequest { .. })
+        let timed_pdf = try build_export_plan(timed, "deliv", .Some("pdf"), .None)
+        assert timed_pdf is .Err(.InvalidExportRequest { .. })
 
         let bad_name = try build_export_plan(multi, "deliv", .Some("png"), .Some("../escape.png"))
         assert bad_name is .Err(.InvalidExportRequest { .. })
@@ -213,6 +216,11 @@ test "an export without a name of its own lies beside the files that are there" 
         std.sys.write_text(std.path.join(exports, "deliv-page-02.png"), "page")?
         let name = free_export_name(folder, "deliv", .Png, 3u64)?
         assert name == "deliv-2" && zonda.doc.format_export_page_rel_path(name, .Png, 0u64, 3u64)? == "deliv-2-page-01.png"
+
+        // Multi-page PDF stays a single file and increments beside existing PDFs.
+        assert free_export_name(folder, "deliv.pdf", .Pdf, 3u64)? == "deliv.pdf"
+        std.sys.write_text(std.path.join(exports, "deliv.pdf"), "first-pdf")?
+        assert free_export_name(folder, "deliv.pdf", .Pdf, 3u64)? == "deliv-2.pdf"
 
         // What a plan gets before it is written, with and without a name of its own.
         let own = ExportPlan.TimedMp4 { rel_out: "deliv.mp4", output_width: 64u32, output_height: 64u32 }
@@ -301,25 +309,28 @@ test "MCP export_start_tool validates its arguments and builds the same plan" {
         let plan = export_start_tool(folder, "deliv", .Some("PNG"), .Some("out.png"))?
         assert plan.format is .Png
         assert plan.plan is .Static { base_rel_out: "out.png" }
-        assert (try export_start_tool(folder, "deliv", .Some("pdf"), .None)) is .Err(e) && e is .UnsupportedPdf
+        let pdf_plan = export_start_tool(folder, "deliv", .Some("pdf"), .None)?
+        assert pdf_plan.format is .Pdf
+        assert pdf_plan.plan is .Static { base_rel_out: "deliv.pdf" }
+        assert (try export_start_tool(folder, "deliv", .Some("gif"), .None)) is .Err(e) && e is .InvalidExportRequest { .. }
         assert (try export_start_tool(folder, "deliv", .None, .Some("../escape"))) is .Err(e) && e is .InvalidExportRequest { .. }
         assert (try export_start_tool(folder, "../deliv", .Some("png"), .None)) is .Err(.Doc(.InvalidField { .. }))
     }
 }
 
-test "export_request_done routes validate requests and report PDF rejection exactly" {
+test "export_request_done routes validate requests and accept PDF start requests" {
     provide { std.sys.Host } {
         let td = std.r#test.TempDir.with_prefix("zondad_export_route")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path()
-        let folder = exp_save_project(root, "route", .Png, 1u64, false)?
+        let folder = exp_save_project(root, "route", .Png, 2u64, false)?
 
         let pdf_req = exp_posted("/v1/exports/start", "{\"project_dir\":${std.json.encode(folder)},\"deliverable_id\":\"deliv\",\"format\":\"pdf\"}")
         match export_request_done(7u64, pdf_req) {
-            .Answered { who, reply, .. } => {
+            .ExportStart { who, plan } => {
                 assert who == 7u64
-                assert reply.status == 400
-                assert reply.body == "{\"error\":\"PDF export is not supported in this version\"}"
+                assert plan.project_dir == folder && plan.format is .Pdf && plan.total_frames == 2u64
+                assert plan.plan is .Static { base_rel_out: "deliv.pdf" }
             },
             _ => assert false,
         }
@@ -623,4 +634,104 @@ test "export store evicts at MAX_TRACKED_EXPORTS_PER_PROJECT and MAX_TRACKED_PRO
     assert projects.by_project.len() == MAX_TRACKED_PROJECTS
     assert projects.find("/proj-0", "job-0") is .None
     assert projects.find("/proj-new", "job-new") is .Some(_)
+}
+
+test "export worker renders multipage static composition to one valid PDF with exact page sizes and order" {
+    provide {
+        std.sys.Host,
+        export.ExportFastFfi,
+        render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles,
+        frames.FramesFfi, mix.MixFfi, encode.EncodeFfi, std.Unsafe
+    } {
+        let td = std.r#test.TempDir.with_prefix("zondad_pdf_worker")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let folder = std.path.join(td.path(), "pdf-proj")
+        std.sys.Fs.make_dir_all(folder)?
+        let project = zonda.doc.Project.new("PDF Deck", EXP_NOW)?
+        project.compositions.insert("comp-deck", zonda.doc.Composition {
+            id: "comp-deck",
+            name: "Deck",
+            body: .Static {
+                pages: [
+                    zonda.doc.Page {
+                        id: "p1", name: "Slide 1", width: 64u32, height: 48u32,
+                        background: zonda.doc.ColorRgba.from_u8(200u8, 40u8, 40u8, 255u8),
+                        layers: [],
+                    },
+                    zonda.doc.Page {
+                        id: "p2", name: "Slide 2", width: 80u32, height: 60u32,
+                        background: zonda.doc.ColorRgba.from_u8(40u8, 190u8, 60u8, 255u8),
+                        layers: [],
+                    },
+                    zonda.doc.Page {
+                        id: "p3", name: "Slide 3", width: 48u32, height: 96u32,
+                        background: zonda.doc.ColorRgba.from_u8(40u8, 60u8, 210u8, 255u8),
+                        layers: [],
+                    },
+                ],
+            },
+        })
+        project.deliverables.insert("deliv-deck", zonda.doc.Deliverable {
+            id: "deliv-deck",
+            name: "Carousel PDF",
+            composition_id: "comp-deck",
+            format: .Pdf,
+            width: 64u32,
+            height: 48u32,
+            copy_docs: [],
+        })
+        let _ = zonda.doc.save_project_dir(folder, project)?
+        let canon = zonda.doc.canonicalize_existing(folder)?
+
+        let plan = export_start_tool(canon, "deliv-deck", .Some("pdf"), .Some("carousel.pdf"))?
+        assert plan.format is .Pdf && plan.total_frames == 3u64
+
+        let done = std.sync.Channel.new<Done>(16u64)
+        defer std.sync.Channel.release(move done)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let waker = poller.waker(token(KIND_WAKE, 0, 0))?
+        defer { std.sys.Waker.release(move waker) }
+        let cancel = std.sync.Shared.new_atomic<u8>(0u8)
+        defer std.sync.Shared.release_atomic<u8>(move cancel)
+
+        run_export_job(
+            ExportRun {
+                job_id: "export-pdf-1",
+                project_dir: plan.project_dir,
+                deliverable_id: plan.deliverable_id,
+                composition_id: plan.composition_id,
+                format: plan.format,
+                total_frames: plan.total_frames,
+                project: plan.project,
+                plan: plan.plan,
+                beside: plan.beside,
+                out_dir: plan.out_dir,
+                quality: plan.quality,
+            },
+            done,
+            waker,
+            cancel,
+        )
+
+        let finished_paths: Option<Vec<str>> = .None
+        loop {
+            let .Ok(msg) = done.try_recv() else { break }
+            if msg is .ExportFinished { outcome: .Completed { output_paths }, .. } {
+                finished_paths = .Some(output_paths)
+            }
+        }
+        let .Some(paths) = finished_paths else { assert false; return }
+        assert paths.len() == 1u64
+        assert std.path.file_name(paths[0])? == "carousel.pdf"
+        let bytes = std.sys.Fs.read(paths[0])?
+        let info = render.inspect_pdf_bytes(bytes.view_of())?
+        assert info.version == "1.4" && info.page_count == 3u64
+        assert info.pages == [
+            zonda.picture.PdfPageInfo { width_pt: 64u32, height_pt: 48u32, image_width: 64u32, image_height: 48u32 },
+            zonda.picture.PdfPageInfo { width_pt: 80u32, height_pt: 60u32, image_width: 80u32, image_height: 60u32 },
+            zonda.picture.PdfPageInfo { width_pt: 48u32, height_pt: 96u32, image_width: 48u32, image_height: 96u32 },
+        ]
+    }
 }

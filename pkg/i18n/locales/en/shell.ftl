@@ -297,7 +297,7 @@ export-profile-jpg-desc = Small files for photos, accepted everywhere.
 export-profile-webp-label = WebP
 export-profile-webp-desc = Smallest files, for websites.
 export-profile-pdf-label = PDF
-export-profile-pdf-desc = Multi-page vector/print PDF
+export-profile-pdf-desc = One document with all pages, ready to share or print.
 export-start-button = Pick something to export
 export-start-selected-button = Export { $count } things
 export-jobs-heading = Your files
@@ -745,6 +745,10 @@ updater-error-button = Update failed
 updater-error-tooltip = { $reason } — Click to retry
 updater-export-in-progress = Wait for active exports to finish before restarting for an update.
 updater-unsaved-copy-doc = Save or discard what you changed in the caption, then restart to update.
+updater-notice-label = v{ $version } available
+updater-notice-open = View release
+updater-notice-open-tooltip = Open the GitHub release page for Zonda v{ $version }
+updater-notice-dismiss = Dismiss update notice for v{ $version }
 
 # W0-6 Selection-driven Inspector & W0-7 Canvas Zoom / Pan
 inspector-layer-locked-hint = Unlock this layer to change it.
@@ -1289,6 +1293,7 @@ r5-export-start-pictures = { $count ->
     [one] Export the picture
    *[other] Export { $count } pictures
 }
+r5-export-start-pdf = Export as PDF
 r5-export-under-way = It is being made, see below
 r5-export-beside = This makes a new file. The ones you have stay as they are.
 r5-export-copy-why = Copy the details
@@ -1719,8 +1724,8 @@ settings-export-folder-own = In the exports folder of each project
 settings-export-folder-pick = Choose where exports go
 settings-export-folder-failed = Exports can’t go there. Choose another folder.
 settings-export-quality = Quality
-settings-export-quality-about = For videos and JPG pictures. Better quality makes larger files.
-settings-export-quality-words = export, compression, file size, video, JPG, social
+settings-export-quality-about = For videos, JPG pictures, and PDFs. Better quality makes larger files.
+settings-export-quality-words = export, compression, file size, video, JPG, PDF, social
 export-quality-high = Best
 export-quality-social = For sharing
 export-quality-small = Small file
@@ -1759,6 +1764,9 @@ settings-tools-failed = The folder can’t be opened: { $reason }
 settings-dev = Developer Mode
 settings-dev-about = Shows how fast Zonda draws, and writes down what happens. F12 marks a problem.
 settings-dev-words = debug, trace, performance, HUD
+settings-updates = Check for updates
+settings-updates-about = Checks GitHub releases when Zonda starts and once a day, without sending personal information.
+settings-updates-words = updates, releases, version, new version, check
 settings-diagnostics = Diagnostics
 settings-diagnostics-about = Version, system, connection, theme and language, to send along with a problem. No keys or project names.
 settings-diagnostics-words = version, bug report, support, system
