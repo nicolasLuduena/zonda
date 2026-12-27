@@ -1,0 +1,531 @@
+/// The camera of a film, or of one clip in it: where it looks, how close it is, how it is turned, and how unsteady the
+/// hand is that holds it. The picture isn't changed, only how it is seen, so all of it can be taken away again.
+namespace zonda.doc
+
+/// Namespaced key under `Project.ext` for cameras.
+pub const CAMERA_EXT_NAMESPACE: str = "zonda.camera"
+
+/// Current schema version for `Project.ext["zonda.camera"]`.
+pub const CAMERA_EXT_SCHEMA_VERSION: u32 = 1
+
+/// Most cameras of one Project, and most keyframes of all of them together.
+pub const MAX_CAMERAS: u64 = 4_096
+pub const MAX_CAMERA_KEYFRAMES: u64 = 65_536
+
+/// How far a preset goes: what a zoom adds to the size, or the part of the canvas that a pan covers.
+pub const DEFAULT_CAMERA_STRENGTH: f32 = 0.08f32
+pub const MIN_CAMERA_STRENGTH: f32 = 0.01f32
+pub const MAX_CAMERA_STRENGTH: f32 = 0.5f32
+
+/// How far the hand strays to each side at most, as a part of the canvas's shorter side.
+pub const DEFAULT_DRIFT_AMOUNT: f32 = 0.015f32
+pub const MIN_DRIFT_AMOUNT: f32 = 0.001f32
+pub const MAX_DRIFT_AMOUNT: f32 = 0.1f32
+
+/// How long one sway lasts.
+pub const DEFAULT_DRIFT_PERIOD: zonda.time.Ticks = zonda.time.Ticks.new(zonda.time.TICKS_PER_SECOND * 2)
+pub const MIN_DRIFT_PERIOD: zonda.time.Ticks = zonda.time.Ticks.new(zonda.time.TICKS_PER_SECOND / 10)
+pub const MAX_DRIFT_PERIOD: zonda.time.Ticks = zonda.time.Ticks.new(zonda.time.TICKS_PER_SECOND * 60)
+
+/// Degrees that a drift of `amount` 1 turns the camera to each side.
+priv const DRIFT_TURN: f64 = 20.0
+
+/// What a camera can have, in pixels of the canvas, times its size, and degrees.
+pub const CAMERA_PANS: NumberRange = NumberRange { low: -100000.0f32, high: 100000.0f32 }
+pub const CAMERA_SCALES: NumberRange = NumberRange { low: 0.1f32, high: 20.0f32 }
+pub const CAMERA_TURNS: NumberRange = NumberRange { low: -360.0f32, high: 360.0f32 }
+
+/// A move from one end to the other. A pan is named after the way the camera goes: the picture goes the other way.
+@derive(Copy, Eq, Show)
+pub enum CameraMove { ZoomIn, ZoomOut, PanLeft, PanRight, PanUp, PanDown }
+
+pub const CAMERA_MOVES: [CameraMove; 6] = [.ZoomIn, .ZoomOut, .PanLeft, .PanRight, .PanUp, .PanDown]
+
+pub fn CameraMove.as_str(m: CameraMove) -> str {
+    match m {
+        .ZoomIn => "zoom_in"
+        .ZoomOut => "zoom_out"
+        .PanLeft => "pan_left"
+        .PanRight => "pan_right"
+        .PanUp => "pan_up"
+        .PanDown => "pan_down"
+    }
+}
+
+/// A move that is kept as a choice, not as keyframes, so it still fits when the film or the clip gets another length.
+@derive(Copy, Eq, Show)
+pub struct CameraPreset { pub kind: CameraMove, pub strength: f32 = DEFAULT_CAMERA_STRENGTH }
+
+/// The hand that holds the camera. The same seed strays the same way.
+@derive(Copy, Eq, Show)
+pub struct CameraDrift {
+    pub seed: u32 = 1
+    pub amount: f32 = DEFAULT_DRIFT_AMOUNT
+    pub period: zonda.time.Ticks = DEFAULT_DRIFT_PERIOD
+    /// How much of it is gone already where it starts: a clip that was cut in two goes on with it.
+    pub from: zonda.time.Ticks = zonda.time.ZERO
+}
+
+/// Tracks of a camera, in ticks from the start of its film or clip. One that is empty leaves the camera as it stands:
+/// in the middle of the canvas, at its size, upright.
+@derive(Eq, Show)
+pub struct CameraKeyframes {
+    /// How far right and how far down of the middle it looks.
+    pub x: Vec<Keyframe<f32>> = []
+    pub y: Vec<Keyframe<f32>> = []
+    /// 2 is twice as close: all is seen twice as big.
+    pub scale: Vec<Keyframe<f32>> = []
+    /// Degrees that it is turned clockwise.
+    pub rotation: Vec<Keyframe<f32>> = []
+}
+
+pub fn CameraKeyframes.is_empty(k: CameraKeyframes) -> bool { k.x.is_empty() && k.y.is_empty() && k.scale.is_empty() && k.rotation.is_empty() }
+
+priv fn CameraKeyframes.count(k: CameraKeyframes) -> u64 { k.x.len() + k.y.len() + k.scale.len() + k.rotation.len() }
+
+/// What a camera does: a preset or keyframes, not both, and maybe a hand that isn't still.
+@derive(Eq, Show)
+pub struct CameraMotion {
+    pub preset: Option<CameraPreset> = .None
+    pub keyframes: CameraKeyframes = CameraKeyframes {}
+    pub drift: Option<CameraDrift> = .None
+}
+
+pub fn CameraMotion.is_empty(m: CameraMotion) -> bool { m.preset is .None && m.keyframes.is_empty() && m.drift is .None }
+
+pub fn CameraMotion.validate(m: CameraMotion) fails { DocError } {
+    if m.is_empty() { fail .InvalidField { field: "camera", reason: "camera is empty: it needs `preset`, `keyframes` or `drift`" } }
+    if m.preset is .Some(p) {
+        if !m.keyframes.is_empty() { fail .InvalidField { field: "camera", reason: "a camera has a preset or keyframes, not both" } }
+        if !(NumberRange { low: MIN_CAMERA_STRENGTH, high: MAX_CAMERA_STRENGTH }).contains(p.strength) { fail .InvalidField { field: "camera.preset.strength", reason: "strength must be finite and within [0.01, 0.5]" } }
+    }
+    validate_number_track(m.keyframes.x, CAMERA_PANS, "camera.keyframes.x")?
+    validate_number_track(m.keyframes.y, CAMERA_PANS, "camera.keyframes.y")?
+    validate_number_track(m.keyframes.scale, CAMERA_SCALES, "camera.keyframes.scale")?
+    validate_number_track(m.keyframes.rotation, CAMERA_TURNS, "camera.keyframes.rotation")?
+    let .Some(d) = m.drift else { return }
+    if !(NumberRange { low: MIN_DRIFT_AMOUNT, high: MAX_DRIFT_AMOUNT }).contains(d.amount) { fail .InvalidField { field: "camera.drift.amount", reason: "amount must be finite and within [0.001, 0.1]" } }
+    if d.period < MIN_DRIFT_PERIOD || d.period > MAX_DRIFT_PERIOD { fail .InvalidField { field: "camera.drift.period", reason: "period must be within 0.1 s and 60 s" } }
+    if d.from < zonda.time.ZERO { fail .InvalidField { field: "camera.drift.from", reason: "from cannot be negative" } }
+}
+
+/// How a camera has the canvas be seen: turned and scaled about its corner, then moved.
+@derive(Copy, Eq, Show)
+pub struct CameraView {
+    pub scale: f64 = 1.0
+    /// Degrees, clockwise.
+    pub turn: f64 = 0.0
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+}
+
+/// What a camera sees that looks `x` right and `y` down of the middle of the canvas.
+priv fn view_of(canvas: [f32; 2], x: f64, y: f64, scale: f64, rotation: f64) -> CameraView {
+    if x == 0.0 && y == 0.0 && scale == 1.0 && rotation == 0.0 { return CameraView {} }
+    let (cx, cy) = (canvas[0].to_f64() * 0.5, canvas[1].to_f64() * 0.5)
+    let still = CameraView { scale, turn: -rotation }
+    let (px, py) = still.point(cx + x, cy + y)
+    CameraView { x: cx - px, y: cy - py, ..still }
+}
+
+priv fn CameraView.point(v: CameraView, x: f64, y: f64) -> (f64, f64) {
+    let (s, c) = sin_cos_deg64(v.turn)
+    (v.scale * (c * x - s * y) + v.x, v.scale * (s * x + c * y) + v.y)
+}
+
+priv fn sin_cos_deg64(deg: f64) -> (f64, f64) {
+    let rad = (deg % 360.0) * 0.017453292519943295
+    (std.f64.sin(rad), std.f64.cos(rad))
+}
+
+/// Where something that lies at `t` is seen.
+pub fn CameraView.of(v: CameraView, t: Transform2D) -> Transform2D {
+    if v == (CameraView {}) { return t }
+    let (x, y) = v.point(t.x.to_f64(), t.y.to_f64())
+    let out = Transform2D { x: x.to_f32(), y: y.to_f32(), scale_x: (t.scale_x.to_f64() * v.scale).to_f32(), scale_y: (t.scale_y.to_f64() * v.scale).to_f32(), rotation_deg: (t.rotation_deg.to_f64() + v.turn).to_f32() }
+    if is_finite_transform(out) && is_finite_f32(out.rotation_deg) { out } else { t }
+}
+
+/// Where something lies that is seen at `t`: the other way around of `of`.
+pub fn CameraView.back(v: CameraView, t: Transform2D) -> Transform2D {
+    if v == (CameraView {}) { return t }
+    let (s, c) = sin_cos_deg64(v.turn)
+    let (dx, dy) = ((t.x.to_f64() - v.x) / v.scale, (t.y.to_f64() - v.y) / v.scale)
+    let out = Transform2D { x: (c * dx + s * dy).to_f32(), y: (c * dy - s * dx).to_f32(), scale_x: (t.scale_x.to_f64() / v.scale).to_f32(), scale_y: (t.scale_y.to_f64() / v.scale).to_f32(), rotation_deg: (t.rotation_deg.to_f64() - v.turn).to_f32() }
+    if is_finite_transform(out) && is_finite_f32(out.rotation_deg) { out } else { t }
+}
+
+/// What `outer` sees of what `v` sees.
+priv fn CameraView.seen_by(v: CameraView, outer: CameraView) -> CameraView {
+    if outer == (CameraView {}) { return v }
+    let (x, y) = outer.point(v.x, v.y)
+    CameraView { scale: v.scale * outer.scale, turn: v.turn + outer.turn, x, y }
+}
+
+/// How close a camera must be so that one which strays this far, turned by up to `turn` degrees, never sees past the
+/// edges of the canvas.
+priv fn close_enough(canvas: [f32; 2], x: f64, y: f64, turn: f64) -> f64 {
+    let (w, h) = (canvas[0].to_f64() * 0.5, canvas[1].to_f64() * 0.5)
+    let (s, c) = sin_cos_deg64(turn)
+    let wide = (w * c + h * s) / std.num.max(w - x, w * 0.01)
+    let high = (w * s + h * c) / std.num.max(h - y, h * 0.01)
+    let most = std.num.max(wide, high)
+    // A hair more, for the canvas's own edge is a pixel wide.
+    if most <= 1.0 { 1.0 } else { most * 1.0001 }
+}
+
+/// How far the drift strays at most to each side, in pixels, and how far it turns.
+priv fn CameraDrift.reach(d: CameraDrift, canvas: [f32; 2]) -> (f64, f64) { (d.amount.to_f64() * std.num.min(canvas[0], canvas[1]).to_f64(), d.amount.to_f64() * DRIFT_TURN) }
+
+/// The tracks that a camera goes by in something that lasts `duration`: its own, or those that its preset stands for.
+/// Without tracks of its own it is close enough that no edge of the picture is seen.
+pub fn CameraMotion.tracks(m: CameraMotion, duration: zonda.time.Ticks, canvas: [f32; 2]) -> CameraKeyframes {
+    if !m.keyframes.is_empty() { return m.keyframes.clone() }
+    let (sway, turn) = if m.drift is .Some(d) { d.reach(canvas) } else { (0.0f64, 0.0f64) }
+    let .Some(p) = m.preset else { return CameraKeyframes { scale: whole_track(close_enough(canvas, sway, sway, turn), close_enough(canvas, sway, sway, turn), duration) } }
+    let strength = p.strength.to_f64()
+    match p.kind {
+        .ZoomIn | .ZoomOut => {
+            let far = close_enough(canvas, sway, sway, turn)
+            let close = far * (1.0 + strength)
+            CameraKeyframes { scale: if p.kind is .ZoomIn { whole_track(far, close, duration) } else { whole_track(close, far, duration) } }
+        }
+        .PanLeft | .PanRight => {
+            let half = strength * canvas[0].to_f64() * 0.5
+            let scale = close_enough(canvas, half + sway, sway, turn)
+            let x = if p.kind is .PanRight { whole_track(-half, half, duration) } else { whole_track(half, -half, duration) }
+            CameraKeyframes { x, scale: whole_track(scale, scale, duration) }
+        }
+        .PanUp | .PanDown => {
+            let half = strength * canvas[1].to_f64() * 0.5
+            let scale = close_enough(canvas, sway, half + sway, turn)
+            let y = if p.kind is .PanDown { whole_track(-half, half, duration) } else { whole_track(half, -half, duration) }
+            CameraKeyframes { y, scale: whole_track(scale, scale, duration) }
+        }
+    }
+}
+
+/// Evenly from the start to the end. One keyframe is enough for what stays.
+priv fn whole_track(from: f64, to: f64, duration: zonda.time.Ticks) -> Vec<Keyframe<f32>> {
+    let first = Keyframe { at: zonda.time.ZERO, value: from.to_f32(), interpolation: Interpolation.Linear }
+    if from == to || duration <= zonda.time.ZERO { return [first] }
+    [first, Keyframe { at: duration, value: to.to_f32(), interpolation: .Linear }]
+}
+
+/// What the camera has at a tick, before the hand strays: right, down, how close, and how far it is turned.
+@derive(Copy, Eq, Show)
+pub struct CameraStand { pub x: f32 = 0.0f32, pub y: f32 = 0.0f32, pub scale: f32 = 1.0f32, pub rotation: f32 = 0.0f32 }
+
+pub fn CameraKeyframes.at(k: CameraKeyframes, at: zonda.time.Ticks) -> CameraStand {
+    CameraStand { x: number_at(k.x, at, CAMERA_PANS) ?? 0.0f32, y: number_at(k.y, at, CAMERA_PANS) ?? 0.0f32, scale: number_at(k.scale, at, CAMERA_SCALES) ?? 1.0f32, rotation: number_at(k.rotation, at, CAMERA_TURNS) ?? 0.0f32 }
+}
+
+/// What the camera sees at tick `at` of something that lasts `duration`, a pure function of the exact tick.
+pub fn CameraMotion.view_at(m: CameraMotion, at: zonda.time.Ticks, duration: zonda.time.Ticks, canvas: [f32; 2]) -> CameraView {
+    let now = m.tracks(duration, canvas).at(at)
+    let (x, y, rotation) = (now.x.to_f64(), now.y.to_f64(), now.rotation.to_f64())
+    if m.drift is .Some(d) {
+        let (sway, turn) = d.reach(canvas)
+        x += sway * d.stray(0, at)
+        y += sway * d.stray(1, at)
+        rotation += turn * d.stray(2, at)
+    }
+    view_of(canvas, x, y, now.scale.to_f64(), rotation)
+}
+
+/// How far the hand strays on one of its ways, from -1 to 1. Two sways, a slow one and a quick one, are never in step.
+priv fn CameraDrift.stray(d: CameraDrift, way: u64, at: zonda.time.Ticks) -> f64 {
+    // Whole ticks, so that it is as smooth after hours as at the start.
+    let t = at.value.cast_unsigned().wrapping_add(d.from.value.cast_unsigned())
+    let long = std.num.max(d.period, MIN_DRIFT_PERIOD).value.cast_unsigned()
+    0.75 * sway(d.seed, way * 2, t, long) + 0.25 * sway(d.seed, way * 2 + 1, t, long / 5 * 2)
+}
+
+/// From one random number to the next, one for each `long` ticks, standing still at each.
+priv fn sway(seed: u32, line: u64, t: u64, long: u64) -> f64 {
+    let (cell, p) = (t / long, (t % long).to_f64() / long.to_f64())
+    let eased = p * p * p * (p * (p * 6.0 - 15.0) + 10.0)
+    let (a, b) = (random_side(seed, line, cell), random_side(seed, line, cell.wrapping_add(1)))
+    a + (b - a) * eased
+}
+
+/// From -1 to 1, by the finalizer of SplitMix64.
+priv fn random_side(seed: u32, line: u64, cell: u64) -> f64 {
+    let z = cell.wrapping_add((seed.to_u64() * 8 + line).wrapping_mul(0x9e3779b97f4a7c15))
+    z = z.wrapping_add(0x9e3779b97f4a7c15)
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb)
+    z = z ^ (z >> 31)
+    (z >> 11).to_f64() / 9007199254740992.0 * 2.0 - 1.0
+}
+
+/// The camera from tick `at` on of something that lasts `duration`, counted from there: what a clip that is cut gives its
+/// other part, so that both together look as it did. A preset becomes the keyframes that it stood for.
+pub fn CameraMotion.part_from(m: CameraMotion, at: zonda.time.Ticks, duration: zonda.time.Ticks, canvas: [f32; 2]) -> CameraMotion {
+    let own = if m.preset is .Some(_) { m.tracks(duration, canvas) } else { m.keyframes.clone() }
+    CameraMotion {
+        keyframes: CameraKeyframes { x: number_track_from(own.x, at, CAMERA_PANS), y: number_track_from(own.y, at, CAMERA_PANS), scale: number_track_from(own.scale, at, CAMERA_SCALES), rotation: number_track_from(own.rotation, at, CAMERA_TURNS) }
+        drift: if m.drift is .Some(d) { .Some(CameraDrift { from: zonda.time.Ticks.new((at.value.cast_unsigned().wrapping_add(d.from.value.cast_unsigned()) & 0x7fffffffffffffff).cast_signed()), ..d }) } else { .None }
+    }
+}
+
+/// Payload stored under `Project.ext["zonda.camera"]`: the camera of each film, by composition id, and of each clip, by
+/// composition and clip id.
+@derive(Eq, Show)
+pub struct AppliedCameraExt {
+    pub schema_version: u32 = CAMERA_EXT_SCHEMA_VERSION
+    pub films: Map<str, CameraMotion> = Map.new()
+    pub clips: Map<str, Map<str, CameraMotion>> = Map.new()
+}
+
+pub fn AppliedCameraExt.is_empty(ext: AppliedCameraExt) -> bool { ext.films.is_empty() && ext.clips.is_empty() }
+
+pub fn AppliedCameraExt.validate(ext: AppliedCameraExt) fails { DocError } {
+    if ext.schema_version != CAMERA_EXT_SCHEMA_VERSION { fail .UnsupportedSchemaVersion { found: ext.schema_version, expected: CAMERA_EXT_SCHEMA_VERSION } }
+    let (cameras, keys) = (ext.films.len(), 0u64)
+    for id in sorted_keys(ext.films) {
+        validate_identifier(id, "camera.composition_id")?
+        if ext.films.get_view(id) is .Some(one) { one.validate()?; keys += one.keyframes.count() }
+    }
+    for id in sorted_keys(ext.clips) {
+        validate_identifier(id, "camera.composition_id")?
+        let .Some(clips) = ext.clips.get_view(id) else { continue }
+        // So there are no more compositions than cameras, and those are counted.
+        if clips.is_empty() { fail .InvalidField { field: "camera", reason: "a composition is named in which no clip has a camera" } }
+        cameras += clips.len()
+        for clip_id in sorted_keys(clips) {
+            validate_identifier(clip_id, "camera.clip_id")?
+            if clips.get_view(clip_id) is .Some(one) { one.validate()?; keys += one.keyframes.count() }
+        }
+    }
+    if cameras > MAX_CAMERAS { fail .InvalidField { field: "camera", reason: "too many cameras" } }
+    if keys > MAX_CAMERA_KEYFRAMES { fail .InvalidField { field: "camera", reason: "too many camera keyframes" } }
+}
+
+/// The camera of a clip, or of the whole composition.
+pub fn AppliedCameraExt.of(ext: AppliedCameraExt, composition_id: str, clip_id: Option<str>) -> Option<CameraMotion> {
+    let .Some(id) = clip_id else { return ext.films.get_cloned(composition_id) }
+    let .Some(clips) = ext.clips.get_view(composition_id) else { return .None }
+    clips.get_cloned(id)
+}
+
+/// Gives a clip, or the composition, this camera in place of the one it has, or takes it away.
+pub fn AppliedCameraExt.set(mut ext: AppliedCameraExt, composition_id: str, clip_id: Option<str>, camera: Option<CameraMotion>) {
+    let .Some(id) = clip_id else {
+        if camera is .Some(one) { ext.films.insert(composition_id.clone(), one.clone()) } else { let _ = ext.films.remove(composition_id) }
+        return
+    }
+    let clips = ext.clips.get_cloned(composition_id) ?? Map.new()
+    if camera is .Some(one) { clips.insert(id.clone(), one.clone()) } else { let _ = clips.remove(id) }
+    if clips.is_empty() { let _ = ext.clips.remove(composition_id) } else { ext.clips.insert(composition_id.clone(), clips) }
+}
+
+/// The clips of the composition that have a camera of their own.
+pub fn AppliedCameraExt.clip_ids(ext: AppliedCameraExt, composition_id: str) -> Vec<str> { if ext.clips.get_view(composition_id) is .Some(clips) { sorted_keys(clips) } else { [] } }
+
+/// Drops the cameras of a composition and of all in it. Says whether there was any.
+pub fn AppliedCameraExt.forget_composition(mut ext: AppliedCameraExt, composition_id: str) -> bool {
+    let film = ext.films.remove(composition_id) is .Some(_)
+    let clips = ext.clips.remove(composition_id) is .Some(_)
+    film || clips
+}
+
+/// Reads and validates `Project.ext["zonda.camera"]` if present.
+pub fn read_camera_ext(project: Project) -> Option<AppliedCameraExt> fails { DocError } {
+    let .Some(raw) = project.ext.lookup(CAMERA_EXT_NAMESPACE) else { return .None }
+    let r = JsonReader.new(raw)
+    let parsed = decode_applied_camera_ext(mut r)?
+    r.expect_eof()?
+    parsed.validate()?
+    .Some(parsed)
+}
+
+/// `ext` as it stands in `Project.ext`, or None when there is no camera: then the key isn't there at all.
+pub fn AppliedCameraExt.to_ext_value(ext: AppliedCameraExt) -> Option<str> fails { DocError } {
+    if ext.is_empty() { return .None }
+    ext.validate()?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("schema_version", ext.schema_version.to_u64())
+    if !ext.films.is_empty() { w.key("films"); write_cameras(ext.films, mut w) }
+    if !ext.clips.is_empty() {
+        w.key("clips")
+        w.begin_object()
+        for id in sorted_keys(ext.clips) { if ext.clips.get_view(id) is .Some(clips) { w.key(id); write_cameras(clips, mut w) } }
+        w.end_object()
+    }
+    w.end_object()
+    let r = JsonReader.new(w.finish())
+    let value = r.read_canonical_value()?
+    r.expect_eof()?
+    .Some(value)
+}
+
+priv fn write_cameras(all: Map<str, CameraMotion>, mut w: std.json.Writer) {
+    w.begin_object()
+    for id in sorted_keys(all) { if all.get_view(id) is .Some(one) { w.key(id); write_camera_motion(one, mut w) } }
+    w.end_object()
+}
+
+pub fn write_camera_motion(m: CameraMotion, mut w: std.json.Writer) {
+    w.begin_object()
+    if m.preset is .Some(p) {
+        w.key("preset")
+        w.begin_object()
+        w.field_str("move", p.kind.as_str())
+        w.field_f32("strength", p.strength)
+        w.end_object()
+    }
+    if !m.keyframes.is_empty() {
+        w.key("keyframes")
+        w.begin_object()
+        write_number_track("x", m.keyframes.x, mut w)
+        write_number_track("y", m.keyframes.y, mut w)
+        write_number_track("scale", m.keyframes.scale, mut w)
+        write_number_track("rotation", m.keyframes.rotation, mut w)
+        w.end_object()
+    }
+    if m.drift is .Some(d) {
+        w.key("drift")
+        w.begin_object()
+        w.field_u64("seed", d.seed.to_u64())
+        w.field_f32("amount", d.amount)
+        w.field_i64("period", d.period.value)
+        if d.from != zonda.time.ZERO { w.field_i64("from", d.from.value) }
+        w.end_object()
+    }
+    w.end_object()
+}
+
+priv fn decode_applied_camera_ext(mut r: JsonReader) -> AppliedCameraExt fails { DocError } {
+    r.begin_object()?
+    let out = AppliedCameraExt {}
+    let seen: Set<str> = Set.new()
+    let count = 0u64
+    while r.next_key(seen.is_empty())? is .Some(key) {
+        if !seen.insert(key.clone()) { fail malformed(.Data, "duplicate field `$key`") }
+        match key {
+            "schema_version" => { out.schema_version = doc_json_read_u32(mut r)? }
+            "films" => { out.films = decode_cameras(mut r, mut count)? }
+            "clips" => {
+                r.begin_object()?
+                let first = true
+                while r.next_key(first)? is .Some(id) {
+                    first = false
+                    if out.clips.contains(id) { fail malformed(.Data, "duplicate field `$id`") }
+                    out.clips.insert(id, decode_cameras(mut r, mut count)?)
+                    if out.clips.len() > MAX_CAMERAS { fail malformed(.Data, "too many cameras") }
+                }
+            }
+            _ => fail malformed(.Data, "unknown field `$key`")
+        }
+    }
+    if !seen.contains("schema_version") { fail malformed(.Data, "missing field `schema_version`") }
+    out
+}
+
+/// `count` is that of all cameras so far: no more are read than there may be.
+priv fn decode_cameras(mut r: JsonReader, mut count: u64) -> Map<str, CameraMotion> fails { DocError } {
+    r.begin_object()?
+    let out: Map<str, CameraMotion> = Map.new()
+    let first = true
+    while r.next_key(first)? is .Some(id) {
+        first = false
+        if out.contains(id) { fail malformed(.Data, "duplicate field `$id`") }
+        count += 1
+        if count > MAX_CAMERAS { fail malformed(.Data, "too many cameras") }
+        out.insert(id, decode_camera_motion(mut r)?)
+    }
+    out
+}
+
+/// Reads one camera. What a preset or a drift doesn't say has the default.
+pub fn decode_camera_motion(mut r: JsonReader) -> CameraMotion fails { DocError } {
+    r.begin_object()?
+    let out = CameraMotion {}
+    let seen: Set<str> = Set.new()
+    while r.next_key(seen.is_empty())? is .Some(key) {
+        if !seen.insert(key.clone()) { fail malformed(.Data, "duplicate field `$key`") }
+        match key {
+            "preset" => { out.preset = .Some(decode_camera_preset(mut r)?) }
+            "keyframes" => { out.keyframes = decode_camera_keyframes(mut r)? }
+            "drift" => { out.drift = .Some(decode_camera_drift(mut r)?) }
+            _ => fail malformed(.Data, "unknown field `$key`")
+        }
+    }
+    out.validate()?
+    out
+}
+
+priv fn decode_camera_preset(mut r: JsonReader) -> CameraPreset fails { DocError } {
+    r.begin_object()?
+    let kind: Option<CameraMove> = .None
+    let strength = DEFAULT_CAMERA_STRENGTH
+    let seen: Set<str> = Set.new()
+    while r.next_key(seen.is_empty())? is .Some(key) {
+        if !seen.insert(key.clone()) { fail malformed(.Data, "duplicate field `$key`") }
+        match key {
+            "move" => {
+                let name = r.read_str()?
+                for one in CAMERA_MOVES { if one.as_str() == name { kind = .Some(one) } }
+                if kind is .None { fail malformed(.Data, "unknown camera move `$name`") }
+            }
+            "strength" => { strength = r.read_f32()? }
+            _ => fail malformed(.Data, "unknown field `$key`")
+        }
+    }
+    let .Some(named) = kind else { fail malformed(.Data, "missing field `move`") }
+    CameraPreset { kind: named, strength }
+}
+
+priv fn decode_camera_keyframes(mut r: JsonReader) -> CameraKeyframes fails { DocError } {
+    r.begin_object()?
+    let out = CameraKeyframes {}
+    let seen: Set<str> = Set.new()
+    while r.next_key(seen.is_empty())? is .Some(key) {
+        if !seen.insert(key.clone()) { fail malformed(.Data, "duplicate field `$key`") }
+        match key {
+            "x" => { out.x = decode_number_track(mut r)? }
+            "y" => { out.y = decode_number_track(mut r)? }
+            "scale" => { out.scale = decode_number_track(mut r)? }
+            "rotation" => { out.rotation = decode_number_track(mut r)? }
+            _ => fail malformed(.Data, "unknown field `$key`")
+        }
+    }
+    if out.is_empty() { fail malformed(.Data, "`keyframes` has no track") }
+    out
+}
+
+priv fn decode_camera_drift(mut r: JsonReader) -> CameraDrift fails { DocError } {
+    r.begin_object()?
+    let out = CameraDrift {}
+    let seen: Set<str> = Set.new()
+    while r.next_key(seen.is_empty())? is .Some(key) {
+        if !seen.insert(key.clone()) { fail malformed(.Data, "duplicate field `$key`") }
+        match key {
+            "seed" => { out.seed = doc_json_read_u32(mut r)? }
+            "amount" => { out.amount = r.read_f32()? }
+            "period" => { out.period = zonda.time.Ticks.new(r.read_i64()?) }
+            "from" => { out.from = zonda.time.Ticks.new(r.read_i64()?) }
+            _ => fail malformed(.Data, "unknown field `$key`")
+        }
+    }
+    out
+}
+
+/// What the camera of the whole film sees at `t`.
+priv fn film_view(cameras: Option<AppliedCameraExt>, composition_id: str, timeline: Timeline, t: zonda.time.Ticks) -> CameraView {
+    let .Some(ext) = cameras else { return CameraView {} }
+    let .Some(camera) = ext.films.get_view(composition_id) else { return CameraView {} }
+    camera.view_at(t, timeline.duration, [timeline.width.to_f32(), timeline.height.to_f32()])
+}
+
+/// The same for a clip that has a camera of its own: that of the film looks at what this one sees.
+priv fn clip_view(cameras: Option<AppliedCameraExt>, composition_id: str, timeline: Timeline, clip: Clip, t: zonda.time.Ticks) -> CameraView fails { DocError } {
+    let film = film_view(cameras, composition_id, timeline, t)
+    let .Some(ext) = cameras else { return film }
+    let .Some(clips) = ext.clips.get_view(composition_id) else { return film }
+    let .Some(camera) = clips.get_view(clip.id) else { return film }
+    let at = try { t.checked_sub(clip.timeline_in)? } catch { te => fail .Time(te) }
+    camera.view_at(at, clip.duration, [timeline.width.to_f32(), timeline.height.to_f32()]).seen_by(film)
+}

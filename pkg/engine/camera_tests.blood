@@ -1,0 +1,77 @@
+/// Cameras set by an agent or by the window, and what the film's own edits do to them. Every step can be undone.
+namespace zonda.engine
+
+priv fn ca_set(clip_id: Option<str>, camera: Option<zonda.doc.CameraMotion>) -> zonda.proto.Command { .SetCamera { composition_id: TC_COMP, clip_id: clip_id.clone(), camera: camera.clone() } }
+
+priv fn ca_zoom() -> zonda.doc.CameraMotion { zonda.doc.CameraMotion { preset: .Some(zonda.doc.CameraPreset { kind: .ZoomIn }), drift: .Some(zonda.doc.CameraDrift { seed: 4 }) } }
+
+priv fn ca_of(bus: CommandBus, clip_id: Option<str>) -> Option<zonda.doc.CameraMotion> fails { zonda.doc.DocError } {
+    let .Some(ext) = zonda.doc.read_camera_ext(bus.project())? else { return .None }
+    ext.of(TC_COMP, clip_id)
+}
+
+/// How close and how far to the side the picture of the video track is seen.
+priv fn ca_seen(bus: CommandBus, ms: i64) -> zonda.doc.Transform2D fails { zonda.doc.DocError } {
+    for layer in zonda.doc.eval(bus.project(), TC_COMP, tc_ms(ms))?.layers { if layer is .Video(v) && v.track_id == "track-video" { return v.transform } }
+    fail .MissingReference { kind: "clip", id: "track-video" }
+}
+
+priv fn ca_same(a: zonda.doc.Transform2D, b: zonda.doc.Transform2D) -> bool {
+    std.f32.abs(a.x - b.x) < 0.05f32 && std.f32.abs(a.y - b.y) < 0.05f32 && std.f32.abs(a.scale_x - b.scale_x) < 0.0005f32 && std.f32.abs(a.rotation_deg - b.rotation_deg) < 0.001f32
+}
+
+test "the film and a clip each get a camera, which can be changed and taken away" {
+    let bus = mo_bus()?
+    let plain = bus.project().to_json_pretty()?
+    let keyed = zonda.doc.CameraMotion { keyframes: zonda.doc.CameraKeyframes { x: [zonda.doc.Keyframe { at: tc_ms(0), value: 5.0f32, interpolation: .EaseOut }] } }
+    for clip_id in [Option<str>.None, .Some("clip-v1"), .Some("clip-ov1")] {
+        for camera in [ca_zoom(), keyed.clone()] {
+            mo_do(mut bus, ca_set(clip_id, .Some(camera.clone())))?
+            assert ca_of(bus, clip_id)? == .Some(camera.clone())
+        }
+        mo_do(mut bus, ca_set(clip_id, .None))?
+    }
+    // Nothing is left of it in the file.
+    assert bus.project().to_json_pretty()? == plain
+}
+
+test "a camera for what has none is refused and nothing changes" {
+    let bus = mo_bus()?
+    let before = bus.project().to_json_pretty()?
+    assert (try bus.commit(tc_tx(ca_set(.Some("cap-0"), .Some(ca_zoom())))?, MO_AT)) is .Err(.Doc(.InvalidField { .. }))
+    assert (try bus.commit(tc_tx(ca_set(.Some("panel"), .Some(ca_zoom())))?, MO_AT)) is .Err(.NotFound { .. })
+    assert (try bus.commit(tc_tx(.SetCamera { composition_id: "nowhere", clip_id: .None, camera: .Some(ca_zoom()) })?, MO_AT)) is .Err(.NotFound { .. })
+    let odd = zonda.proto.Command.SetProjectExt { r#namespace: zonda.doc.CAMERA_EXT_NAMESPACE.clone(), value: .Some("{\"schema_version\":1,\"films\":{\"$TC_COMP\":{\"preset\":{\"move\":\"spin\"}}}}") }
+    assert (try bus.commit(tc_tx(odd)?, MO_AT)) is .Err(.Doc(_))
+    assert bus.project().to_json_pretty()? == before
+}
+
+test "split or cut, a clip is seen by the same camera as before" {
+    let bus = mo_bus()?
+    let _ = bus.commit(tc_tx(ca_set(.Some("clip-v1"), .Some(ca_zoom())))?, MO_AT)?
+    let at = [200i64, 900, 1_000, 1_100, 1_600, 1_900]
+    let was = [ca_seen(bus, ms)? for ms in at]
+    mo_do(mut bus, .SplitClip { composition_id: TC_COMP, track_id: "track-video", clip_id: "clip-v1", split_at: tc_ms(1000), new_clip_id: "second" })?
+    for i in 0..at.len() { assert ca_same(ca_seen(bus, at[i])?, was[i]) }
+    let _ = bus.undo()?
+    // What was at 1.6 s is at 1.1 s.
+    mo_do(mut bus, .RippleDelete { composition_id: TC_COMP, target: .Range { range: zonda.time.TimeRange.new(tc_ms(1000), tc_ms(1500))? } })?
+    assert ca_same(ca_seen(bus, 900)?, was[1]) && ca_same(ca_seen(bus, 1_100)?, was[4])
+    let _ = bus.undo()?
+    // Its start gone, it goes on from there.
+    mo_do(mut bus, .RippleDelete { composition_id: TC_COMP, target: .Range { range: zonda.time.TimeRange.new(tc_ms(0), tc_ms(500))? } })?
+    assert ca_same(ca_seen(bus, 600)?, was[3])
+}
+
+test "what is removed takes its camera along, and undo brings it back" {
+    let bus = mo_bus()?
+    let _ = bus.commit(tc_tx(ca_set(.Some("clip-ov1"), .Some(ca_zoom())))?, MO_AT)?
+    let _ = bus.commit(tc_tx(ca_set(.None, .Some(ca_zoom())))?, MO_AT)?
+    mo_do(mut bus, .RemoveTrack { composition_id: TC_COMP, track_id: "track-overlay" })?
+    assert ca_of(bus, .Some("clip-ov1"))? is .None && ca_of(bus, .None)? == .Some(ca_zoom())
+    let before = bus.project().to_json_pretty()?
+    let _ = bus.commit(tc_tx(.RemoveComposition { composition_id: TC_COMP })?, MO_AT)?
+    assert !bus.project().ext.contains(zonda.doc.CAMERA_EXT_NAMESPACE)
+    let _ = bus.undo()?
+    assert bus.project().to_json_pretty()? == before
+}

@@ -1,0 +1,188 @@
+/// The camera of a film and of a clip: what the file keeps, what is refused, and what is seen at a tick.
+namespace zonda.doc
+
+priv fn cm_key(ms: i64, value: f32, interpolation: Interpolation = .Linear) -> Keyframe<f32> { Keyframe { at: mt_ms(ms), value, interpolation } }
+
+priv fn cm_set(mut project: Project, clip_id: Option<str>, camera: CameraMotion) fails { DocError } {
+    let ext = read_camera_ext(project)? ?? AppliedCameraExt {}
+    ext.set("film", clip_id, .Some(camera.clone()))
+    let .Some(value) = ext.to_ext_value()? else { return }
+    project.ext.insert(CAMERA_EXT_NAMESPACE.clone(), value)
+    project.validate()?
+}
+
+/// The film of `mt_project`: one clip that covers 1000 × 500 from 0 to 10 s.
+priv fn cm_project() -> Project fails { DocError, zonda.time.TimeError } { mt_project([mt_clip(MT_CLIP, 0, 10_000)?])? }
+
+priv fn cm_place(project: Project, ms: i64) -> Transform2D fails { DocError } { mt_at(project, mt_ms(ms))?.0 }
+
+priv fn cm_preset(kind: CameraMove, strength: f32 = 0.1f32) -> CameraMotion { CameraMotion { preset: .Some(CameraPreset { kind, strength }) } }
+
+/// Whether the clip leaves a part of the canvas uncovered, a 1000th of a pixel aside.
+priv fn cm_uncovered(place: Transform2D) -> bool {
+    let (s, c) = sin_cos_deg(place.rotation_deg)
+    for (x, y) in [(0.0f64, 0.0f64), (1_000.0, 0.0), (0.0, 500.0), (1_000.0, 500.0)] {
+        let (dx, dy) = (x - place.x.to_f64(), y - place.y.to_f64())
+        if std.f64.abs(dx * c + dy * s) > 500.0 * place.scale_x.to_f64() + 0.001 || std.f64.abs(dy * c - dx * s) > 250.0 * place.scale_y.to_f64() + 0.001 { return true }
+    }
+    false
+}
+
+test "a camera that moves right, comes closer and turns shows the picture further left, bigger and turned the other way" {
+    let project = cm_project()?
+    let rest = cm_place(project, 5_000)?
+    cm_set(mut project, .None, CameraMotion { keyframes: CameraKeyframes { x: [cm_key(0, 0.0f32), cm_key(10_000, 100.0f32)] } })?
+    assert cm_place(project, 0)? == rest
+    assert cm_place(project, 5_000)? == Transform2D { x: 450.0f32, ..rest }
+    cm_set(mut project, .None, CameraMotion { keyframes: CameraKeyframes { x: [cm_key(0, 100.0f32)], y: [cm_key(0, -50.0f32)], scale: [cm_key(0, 2.0f32)] } })?
+    assert cm_place(project, 5_000)? == Transform2D { x: 300.0f32, y: 350.0f32, scale_x: 2.0f32, scale_y: 2.0f32, rotation_deg: 0.0f32 }
+    cm_set(mut project, .None, CameraMotion { keyframes: CameraKeyframes { x: [cm_key(0, 100.0f32)], rotation: [cm_key(0, 90.0f32)] } })?
+    let turned = cm_place(project, 5_000)?
+    assert turned.rotation_deg == -90.0f32 && mt_near(turned.x, 500.0f32) && mt_near(turned.y, 350.0f32)
+}
+
+test "a camera eases as its keyframes say, and holds the last one" {
+    let project = cm_project()?
+    for (way, middle) in [(Interpolation.Linear, 450.0f32), (.Hold, 500.0f32), (.EaseIn, 487.5f32), (.EaseOut, 412.5f32), (.EaseInOut, 450.0f32), (.CubicBezier { x1: 0.5f32, y1: 0.0f32, x2: 0.5f32, y2: 1.0f32 }, 450.0f32)] {
+        cm_set(mut project, .None, CameraMotion { keyframes: CameraKeyframes { x: [cm_key(2_000, 0.0f32, way), cm_key(4_000, 100.0f32)] } })?
+        assert mt_near(cm_place(project, 3_000)?.x, middle)
+        assert cm_place(project, 9_000)?.x == 400.0f32
+    }
+}
+
+test "the camera of a film sees shapes and texts too, and leaves captions where they are read" {
+    let project = cm_project()?
+    project.add_timed_shape("film", TimedShapeLayer {
+        id: "box", name: "Box", timeline_in: zonda.time.ZERO, duration: mt_ms(10_000), visible: true, opacity: 1.0f32, transform: Transform2D { x: 600.0f32, y: 250.0f32, ..Transform2D.identity() }
+        shape: ShapeLayer { geometry: .Rect { width: 10.0f32, height: 10.0f32, corner_radius: 0.0f32 }, fill: .Solid(ColorRgba.from_u8(0, 0, 0, 255)), stroke: .None }
+    })?
+    project.add_timed_text("film", TimedTextLayer {
+        id: "title", name: "Title", timeline_in: zonda.time.ZERO, duration: mt_ms(10_000), visible: true, opacity: 1.0f32, transform: Transform2D { x: 500.0f32, y: 350.0f32, ..Transform2D.identity() }, text: "Hi", language: "en"
+        style: TextStyle { font_family: "Liberation Sans", font_size: 20.0f32, font_weight: 400, color: ColorRgba.from_u8(0, 0, 0, 255), alignment: .Center }
+    })?
+    let zoomed = CameraMotion { keyframes: CameraKeyframes { scale: [cm_key(0, 2.0f32)] } }
+    // That of a clip is for the clip alone.
+    cm_set(mut project, .Some(MT_CLIP), zoomed)?
+    let layers = eval(project, "film", mt_ms(1_000))?.layers
+    let (.Image(photo), .Shape(box), .Text(title)) = (layers[0].clone(), layers[1].clone(), layers[2].clone()) else { assert false; return }
+    assert photo.transform.scale_x == 2.0f32 && box.transform.x == 600.0f32 && title.transform.y == 350.0f32
+    // Both together: the film's camera looks at what the clip's sees.
+    cm_set(mut project, .None, zoomed)?
+    let both = eval(project, "film", mt_ms(1_000))?.layers
+    let (.Image(photo2), .Shape(box2), .Text(title2)) = (both[0].clone(), both[1].clone(), both[2].clone()) else { assert false; return }
+    assert photo2.transform.scale_x == 4.0f32 && box2.transform.x == 700.0f32 && title2.transform.y == 450.0f32 && title2.transform.scale_x == 2.0f32
+}
+
+test "a preset goes from one end of the film to the other, whatever its length, and never shows what is behind the picture" {
+    let project = cm_project()?
+    cm_set(mut project, .None, cm_preset(.ZoomIn))?
+    assert cm_place(project, 0)?.scale_x == 1.0f32 && mt_near(cm_place(project, 5_000)?.scale_x, 1.05f32)
+    cm_set(mut project, .None, cm_preset(.ZoomOut))?
+    assert cm_place(project, 0)?.scale_x == 1.1f32
+    for (kind, dx, dy) in [(CameraMove.PanLeft, 1.0f32, 0.0f32), (.PanRight, -1.0f32, 0.0f32), (.PanUp, 0.0f32, 1.0f32), (.PanDown, 0.0f32, -1.0f32)] {
+        cm_set(mut project, .None, cm_preset(kind))?
+        let (from, to) = (cm_place(project, 0)?, cm_place(project, 9_999)?)
+        // A camera that goes left has the picture go right.
+        assert (to.x - from.x) * dx + (to.y - from.y) * dy > 45.0f32
+        assert mt_near(from.scale_x, to.scale_x)
+    }
+    for kind in CAMERA_MOVES {
+        for drift in [Option<CameraDrift>.None, .Some(CameraDrift { seed: 9, amount: MAX_DRIFT_AMOUNT })] {
+            cm_set(mut project, .None, CameraMotion { drift, ..cm_preset(kind, MAX_CAMERA_STRENGTH) })?
+            for ms in 0i64..200 { assert !cm_uncovered(cm_place(project, ms * 50)?) }
+        }
+    }
+    cm_set(mut project, .None, CameraMotion { drift: .Some(CameraDrift { amount: MAX_DRIFT_AMOUNT }) })?
+    for ms in 0i64..200 { assert !cm_uncovered(cm_place(project, ms * 50)?) }
+}
+
+test "drift is the same at the same tick, another with another seed, and never jumps" {
+    let project = cm_project()?
+    cm_set(mut project, .None, CameraMotion { drift: .Some(CameraDrift { seed: 7 }) })?
+    let other = cm_project()?
+    cm_set(mut other, .None, CameraMotion { drift: .Some(CameraDrift { seed: 8 }) })?
+    let last = cm_place(project, 0)?
+    let (far, apart) = (0.0f32, 0.0f32)
+    for i in 1i64..1_200 {
+        let t = zonda.time.Ticks.new(i * zonda.time.TICKS_PER_SECOND / 120)
+        let now = mt_at(project, t)?.0
+        assert now == mt_at(project, t)?.0
+        assert std.f32.abs(now.x - last.x) < 1.0f32 && std.f32.abs(now.y - last.y) < 1.0f32 && std.f32.abs(now.rotation_deg - last.rotation_deg) < 0.05f32
+        far = std.num.max(far, std.f32.abs(now.x - 500.0f32))
+        apart = std.num.max(apart, std.f32.abs(now.x - mt_at(other, t)?.0.x))
+        last = now
+    }
+    assert far > 2.0f32 && apart > 2.0f32
+    // However far on it starts, it stays a number.
+    cm_set(mut project, .None, CameraMotion { drift: .Some(CameraDrift { seed: 4_294_967_295u32, period: MIN_DRIFT_PERIOD, from: zonda.time.Ticks.new(9_223_372_036_854_775_807) }) })?
+    assert std.f32.is_finite(cm_place(project, 9_999)?.x)
+}
+
+test "the file keeps a camera as it is, and one without any is unchanged" {
+    let project = cm_project()?
+    let plain = project.to_json_pretty()?
+    let film = CameraMotion { keyframes: CameraKeyframes { x: [cm_key(0, 1.5f32, .EaseIn)], y: [cm_key(0, 2.0f32, .Hold)], scale: [cm_key(0, 1.0f32, .CubicBezier { x1: 0.1f32, y1: 0.2f32, x2: 0.3f32, y2: 1.4f32 }), cm_key(500, 2.0f32)], rotation: [cm_key(3, -1.0f32)] }, drift: .Some(CameraDrift { seed: 3, amount: 0.05f32, period: mt_ms(700), from: mt_ms(20) }) }
+    cm_set(mut project, .None, film)?
+    cm_set(mut project, .Some(MT_CLIP), cm_preset(.PanUp, 0.25f32))?
+    let again = Project.from_json_str(project.to_json_pretty()?)?
+    let .Some(ext) = read_camera_ext(again)? else { assert false; return }
+    assert ext.of("film", .None) == .Some(film) && ext.of("film", .Some(MT_CLIP)) == .Some(cm_preset(.PanUp, 0.25f32))
+    ext.set("film", .None, .None)
+    ext.set("film", .Some(MT_CLIP), .None)
+    assert ext.to_ext_value()? is .None
+    let _ = again.ext.remove(CAMERA_EXT_NAMESPACE)
+    assert again.to_json_pretty()? == plain
+}
+
+test "a camera that says something wrong is refused" {
+    let project = cm_project()?
+    let key = "{\"at\":0,\"value\":1,\"interpolation\":\"linear\"}"
+    let many = std.text.join(["{\"at\":$i,\"value\":1,\"interpolation\":\"linear\"}" for i in 0u64..1_025], ",")
+    for (bad, says) in [
+        ("{}", "empty"), ("[]", ""), ("{\"zoom\":1}", "zoom"), ("{\"preset\":{\"move\":\"spin\"}}", "spin"), ("{\"preset\":{}}", "move"), ("{\"preset\":{\"move\":\"zoom_in\",\"strength\":0.6}}", "strength")
+        ("{\"preset\":{\"move\":\"zoom_in\"},\"preset\":{\"move\":\"zoom_in\"}}", "duplicate"), ("{\"preset\":{\"move\":\"zoom_in\"},\"keyframes\":{\"x\":[$key]}}", "preset")
+        ("{\"keyframes\":{}}", "no track"), ("{\"keyframes\":{\"x\":[]}}", "empty"), ("{\"keyframes\":{\"z\":[$key]}}", "z"), ("{\"keyframes\":{\"x\":[$key,$key]}}", "ascending"), ("{\"keyframes\":{\"x\":[$many]}}", "too many")
+        ("{\"keyframes\":{\"scale\":[{\"at\":0,\"value\":0,\"interpolation\":\"linear\"}]}}", "within"), ("{\"keyframes\":{\"x\":[{\"at\":0,\"value\":1e39,\"interpolation\":\"linear\"}]}}", ""), ("{\"keyframes\":{\"rotation\":[{\"at\":0,\"value\":361,\"interpolation\":\"linear\"}]}}", "within")
+        ("{\"keyframes\":{\"x\":[{\"at\":-1,\"value\":1,\"interpolation\":\"linear\"}]}}", "negative")
+        ("{\"drift\":{\"seed\":-1}}", ""), ("{\"drift\":{\"seed\":4294967296}}", ""), ("{\"drift\":{\"seed\":1.5}}", ""), ("{\"drift\":{\"amount\":0}}", "amount"), ("{\"drift\":{\"amount\":1}}", "amount"), ("{\"drift\":{\"period\":0}}", "period"), ("{\"drift\":{\"from\":-1}}", "from"), ("{\"drift\":{\"speed\":1}}", "speed")
+    ] {
+        for ext in ["{\"schema_version\":1,\"films\":{\"film\":$bad}}", "{\"schema_version\":1,\"clips\":{\"film\":{\"clip\":$bad}}}"] {
+            project.ext.insert(CAMERA_EXT_NAMESPACE.clone(), ext.clone())
+            match try project.validate() {
+                .Ok(_) => { assert bad == "refused" }
+                .Err(e) => { assert e.message().contains(says) }
+            }
+        }
+    }
+    for ext in ["{}", "{\"schema_version\":2}", "{\"schema_version\":1,\"clips\":{\"film\":{}}}", "{\"schema_version\":1,\"more\":1}"] {
+        project.ext.insert(CAMERA_EXT_NAMESPACE.clone(), ext.clone())
+        assert (try project.validate()) is .Err(_)
+    }
+}
+
+test "what is left of a camera goes on from the cut as before" {
+    let whole = mt_ms(10_000)
+    let canvas = [1_000.0f32, 500.0f32]
+    let sway: Option<CameraDrift> = .Some(CameraDrift { seed: 5 })
+    for camera in [cm_preset(.ZoomIn), CameraMotion { drift: sway, ..cm_preset(.PanRight) }, CameraMotion { drift: sway }, CameraMotion { keyframes: CameraKeyframes { x: [cm_key(1_000, 0.0f32, .EaseInOut), cm_key(9_000, 80.0f32)] }, drift: sway }] {
+        let second = camera.part_from(mt_ms(4_000), whole, canvas)
+        second.validate()?
+        for ms in [4_000i64, 4_100, 6_500, 9_999] {
+            let (a, b) = (camera.view_at(mt_ms(ms), whole, canvas), second.view_at(mt_ms(ms - 4_000), mt_ms(6_000), canvas))
+            assert std.f64.abs(a.scale - b.scale) < 0.0001 && std.f64.abs(a.x - b.x) < 0.01 && std.f64.abs(a.y - b.y) < 0.01 && std.f64.abs(a.turn - b.turn) < 0.0001
+        }
+    }
+}
+
+test "what is taken hold of under a camera is put back to where it rests" {
+    let project = cm_project()?
+    cm_set(mut project, .None, CameraMotion { keyframes: CameraKeyframes { x: [cm_key(0, 40.0f32)], scale: [cm_key(0, 1.5f32)], rotation: [cm_key(0, 12.0f32)] } })?
+    mt_set(mut project, .clip(MT_CLIP), ItemMotion { hold: mt_hold(.PanLeft, 0.1f32) })?
+    let t = mt_ms(2_000)
+    let .Some(pose) = motion_at(project, "film", .clip(MT_CLIP), t, .All)? else { assert false; return }
+    let rest = mt_clip(MT_CLIP, 0, 1)?.transform
+    let seen = pose.of(rest)
+    assert seen == mt_at(project, t)?.0
+    let back = pose.back(seen)
+    assert mt_near(back.x, rest.x) && mt_near(back.y, rest.y) && mt_near(back.scale_x, rest.scale_x) && mt_near(back.rotation_deg, rest.rotation_deg)
+}
