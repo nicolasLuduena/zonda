@@ -53,7 +53,7 @@ jobs:
           - name: media
             packages: apps/render apps/text apps/media_import apps/mix apps/export apps/frames apps/player
           - name: daemon and CLI
-            packages: apps/zondad apps/zonda_cli apps/mock_acp
+            packages: apps/zondad apps/zonda_cli apps/mock_acp apps/mock_media_tool
           - name: UI
             packages: apps/zonda_ui
     steps:
@@ -61,13 +61,15 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup
-      # The UI's tests start both, and the soak check the daemon.
+      # The UI's tests start these, and the soak check the daemon.
       - name: Build zondad
         if: matrix.name != 'media'
         run: tools/blood build zondad.main -o out/zondad
-      - name: Build the mock agent
+      - name: Build the mock agent and mock media tool
         if: matrix.name == 'UI'
-        run: tools/blood build mock_acp.main -o out/zonda-mock-acp
+        run: |
+          tools/blood build mock_acp.main -o out/zonda-mock-acp
+          tools/blood build mock_media_tool.main -o out/zonda-mock-media-tool
       # The tests of apps/media_import copy files in out/. On Btrfs they are cloned, as for many users; the
       # runner's disk can't do that.
       - name: Put out/ on Btrfs
@@ -126,3 +128,262 @@ jobs:
         run: tools/blood build zonda_cli.main -o out/zonda_cli
       - name: Build zonda_ui
         run: tools/blood build zonda_ui.main -o out/zonda_ui
+
+  cross-platform-pure:
+    name: Pure packages (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS arm64
+            os: macos-15
+            cache_os: macos-arm64
+          - name: Windows x64
+            os: windows-latest
+            cache_os: windows-x86_64
+    steps:
+      - name: Configure LF line endings on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.symlinks false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Cache Blood toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/zonda/blood-*/release
+          key: blood-toolchain-${{ matrix.cache_os }}-${{ hashFiles('tools/blood.py') }}
+
+      - name: Verify toolchain prerequisites (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 --version
+          clang --version
+          xcrun --show-sdk-path
+
+      - name: Verify toolchain prerequisites (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python --version
+          $llvmDirs = @(
+            'C:\Program Files\LLVM\bin',
+            'C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin'
+          )
+          $clang = Get-Command clang -ErrorAction SilentlyContinue
+          if (-not $clang) {
+            foreach ($dir in $llvmDirs) {
+              if (Test-Path (Join-Path $dir 'clang.exe')) {
+                $env:PATH = "$dir;$env:PATH"
+                Add-Content -Path $env:GITHUB_PATH -Value $dir
+                break
+              }
+            }
+          }
+          $lld = Get-Command lld-link -ErrorAction SilentlyContinue
+          if (-not $lld) {
+            foreach ($dir in $llvmDirs) {
+              if (Test-Path (Join-Path $dir 'lld-link.exe')) {
+                $env:PATH = "$dir;$env:PATH"
+                Add-Content -Path $env:GITHUB_PATH -Value $dir
+                break
+              }
+            }
+          }
+          if (-not (Get-Command clang -ErrorAction SilentlyContinue) -or -not (Get-Command lld-link -ErrorAction SilentlyContinue)) {
+            choco install llvm -y --no-progress
+            $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
+            Add-Content -Path $env:GITHUB_PATH -Value 'C:\Program Files\LLVM\bin'
+          }
+          clang --version
+          lld-link --version
+
+      - name: Verify Blood version (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: tools/blood --version
+
+      - name: Verify Blood version (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python tools/blood.py --version
+          .\tools\blood.cmd --version
+
+      - name: Check pure packages (macOS)
+        if: runner.os == 'macOS'
+        working-directory: pkg
+        shell: bash
+        run: ../tools/blood check
+
+      - name: Check pure packages (Windows)
+        if: runner.os == 'Windows'
+        working-directory: pkg
+        shell: pwsh
+        run: python ../tools/blood.py check
+
+      - name: Test pure packages without daemon/FFI (macOS)
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        working-directory: pkg
+        shell: bash
+        run: |
+          set -euo pipefail
+          ../tools/blood test --slowest 10 time doc proto engine data picture canvas_math caption_styles chats diagnostics i18n layout mask plugins presets redact run_tool secrets skills snapshots tools transcribe
+
+      - name: Test pure packages without daemon/FFI (Windows)
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        working-directory: pkg
+        shell: pwsh
+        run: |
+          python ../tools/blood.py test --slowest 10 time doc proto engine data picture canvas_math caption_styles chats diagnostics i18n layout mask plugins presets redact run_tool secrets skills snapshots tools transcribe
+
+  cross-platform-build:
+    name: Build and stage (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS arm64
+            os: macos-15
+            cache_os: macos-arm64
+          - name: Windows x64
+            os: windows-latest
+            cache_os: windows-x86_64
+    steps:
+      - name: Configure LF line endings on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.symlinks false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Cache Blood toolchain, wgpu-native, HarfBuzz, FFmpeg, and Windows SDKs
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/zonda/blood-*/release
+            ~/.cache/zonda/wgpu-native-*
+            ~/.cache/zonda/harfbuzz-*
+            ~/.cache/zonda/ffmpeg-macos-*
+            ~/.cache/zonda/win-sdks
+          key: xp-build-${{ matrix.cache_os }}-${{ hashFiles('tools/blood.py', 'tools/fetch-harfbuzz.patch', 'tools/fetch-win-sdks.py', 'tools/build-macos-ffmpeg.sh') }}
+
+      - name: Provision LLVM and LGPL FFmpeg (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+        run: |
+          set -euo pipefail
+          brew install llvm
+          if brew list --formula ffmpeg >/dev/null 2>&1; then
+            brew uninstall --ignore-dependencies ffmpeg
+          fi
+          tools/build-macos-ffmpeg.sh --install-deps --github-env
+          /opt/homebrew/opt/llvm/bin/clang --version
+
+      - name: Provision LLVM, MSVC environment, and FFmpeg/libcurl SDKs (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $llvmDirs = @(
+            'C:\Program Files\LLVM\bin',
+            'C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin'
+          )
+          foreach ($tool in @('clang.exe', 'lld-link.exe', 'llvm-dlltool.exe')) {
+            if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
+              foreach ($dir in $llvmDirs) {
+                if (Test-Path (Join-Path $dir $tool)) {
+                  $env:PATH = "$dir;$env:PATH"
+                  Add-Content -Path $env:GITHUB_PATH -Value $dir
+                  break
+                }
+              }
+            }
+          }
+          if (-not (Get-Command clang.exe -ErrorAction SilentlyContinue) -or -not (Get-Command lld-link.exe -ErrorAction SilentlyContinue) -or -not (Get-Command llvm-dlltool.exe -ErrorAction SilentlyContinue)) {
+            choco install llvm -y --no-progress
+            $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
+            Add-Content -Path $env:GITHUB_PATH -Value 'C:\Program Files\LLVM\bin'
+          }
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) { throw "Visual Studio C++ build tools not found" }
+          $vcvars = Join-Path $vsPath 'VC\Auxiliary\Build\vcvars64.bat'
+          $lines = cmd /c "`"$vcvars`" >nul && set"
+          foreach ($line in $lines) {
+            if ($line -match '^(INCLUDE|LIB|LIBPATH)=(.*)$') {
+              [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process')
+              Add-Content -Path $env:GITHUB_ENV -Value $line
+            }
+          }
+          python tools/fetch-win-sdks.py --github-env
+          clang --version
+          lld-link --version
+
+      - name: Build zondad, zonda_cli, and zonda_ui (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          tools/blood build zondad.main -o out/zondad
+          tools/blood build zonda_cli.main -o out/zonda_cli
+          tools/blood build zonda_ui.main -o out/zonda_ui
+
+      - name: Build zondad, zonda_cli, and zonda_ui (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .\tools\blood.cmd build zondad.main -o out\zondad.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\tools\blood.cmd build zonda_cli.main -o out\zonda_cli.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\tools\blood.cmd build zonda_ui.main -o out\zonda_ui.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Stage and smoke-check macOS bundle
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION=$(python3 scripts/release-changeset.py version)
+          packaging/macos/stage-bundle.sh \
+            --stage-dir out/bundle/macos/stage \
+            --ffmpeg-lib "$ZONDA_FFMPEG_LIB" \
+            --ffmpeg-license "$ZONDA_FFMPEG_LICENSE" \
+            --expected-version "$VERSION"
+
+      - name: Stage and smoke-check Windows bundle
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (python scripts/release-changeset.py version).Trim()
+          python packaging/windows/stage-bundle.py `
+            --stage-dir out/bundle/windows/stage `
+            --dll-dir "$env:ZONDA_FFMPEG_BIN" `
+            --dll-dir "$env:ZONDA_CURL_BIN" `
+            --ffmpeg-license "$env:ZONDA_FFMPEG_LICENSE" `
+            --expected-version "$version"

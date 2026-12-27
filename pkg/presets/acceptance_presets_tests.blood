@@ -120,8 +120,8 @@ test "discovers four builtin platform presets with dimensions and safe zones" {
 }
 
 test "discovery precedence project local overrides global overrides builtin" {
-    provide { std.sys.SystemFs } {
-        let dir = std.r#test.TempDir.new_in("/tmp", "zpresets-prec")?
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("zpresets-prec")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
         let global_cfg = std.path.join(root, "global-config")
@@ -294,8 +294,8 @@ test "applying all four builtin presets emits valid proto commands without mutat
 }
 
 test "adversarial untrusted manifests emit structured warnings and never panic" {
-    provide { std.sys.SystemFs } {
-        let dir = std.r#test.TempDir.new_in("/tmp", "zpresets-adv")?
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("zpresets-adv")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
         let project_dir = std.path.join(root, "project")
@@ -348,7 +348,10 @@ test "adversarial untrusted manifests emit structured warnings and never panic" 
                 platform_presets: [],
             }.to_json_compact(),
         )?
-        std.sys.Fs.symlink(outside_file, std.path.join(plugins_dir, "07_symlink_escape.json"))?
+        let sym_ok = match try std.sys.Fs.symlink(outside_file, std.path.join(plugins_dir, "07_symlink_escape.json")) {
+            .Ok(_) => true,
+            .Err(e) => if std.os.target() is .Windows { false } else { fail e },
+        }
 
         let outside_dir = std.path.join(root, "outside_dir")
         write_manifest_file(
@@ -363,7 +366,12 @@ test "adversarial untrusted manifests emit structured warnings and never panic" 
                 platform_presets: [],
             },
         )?
-        std.sys.Fs.symlink(outside_dir, std.path.join(plugins_dir, "08_symlink_dir"))?
+        if sym_ok {
+            let _ = match try std.sys.Fs.symlink(outside_dir, std.path.join(plugins_dir, "08_symlink_dir")) {
+                .Ok(_) => true,
+                .Err(e) => if std.os.target() is .Windows { false } else { fail e },
+            }
+        }
 
         // 8. Valid sibling manifest must STILL load cleanly alongside all bad manifests
         let sibling_manifest = PluginManifest {
@@ -399,7 +407,9 @@ test "adversarial untrusted manifests emit structured warnings and never panic" 
         assert has_warning_code(warnings, .NestingTooDeep)
         assert has_warning_code(warnings, .MalformedManifest)
         assert has_warning_code(warnings, .InvalidManifest)
-        assert has_warning_code(warnings, .PathTraversal)
+        if sym_ok {
+            assert has_warning_code(warnings, .PathTraversal)
+        }
 
         // Explicit `..` traversal in project_dir or config_dir is rejected outright.
         let bad_dir = "$project_dir/../escape"
@@ -411,8 +421,8 @@ test "adversarial untrusted manifests emit structured warnings and never panic" 
 }
 
 test "same plugin id override replaces stale presets and rejects duplicates" {
-    provide { std.sys.SystemFs } {
-        let dir = std.r#test.TempDir.new_in("/tmp", "zpresets-ovr")?
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("zpresets-ovr")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
         let global_cfg = std.path.join(root, "global")
@@ -475,8 +485,8 @@ test "same plugin id override replaces stale presets and rejects duplicates" {
 }
 
 test "symlinked plugins root nested symlink and max files limit emit warnings" {
-    provide { std.sys.SystemFs } {
-        let dir = std.r#test.TempDir.new_in("/tmp", "zpresets-edge")?
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("zpresets-edge")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
 
@@ -528,24 +538,32 @@ test "symlinked plugins root nested symlink and max files limit emit warnings" {
         )?
         let proj_sym_root = std.path.join(root, "proj-sym-root")
         std.sys.Fs.make_dir_all(proj_sym_root)?
-        std.sys.Fs.symlink(outside, std.path.join(proj_sym_root, PLUGINS_DIR_NAME))?
+        let sym_ok = match try std.sys.Fs.symlink(outside, std.path.join(proj_sym_root, PLUGINS_DIR_NAME)) {
+            .Ok(_) => true,
+            .Err(e) => if std.os.target() is .Windows { false } else { fail e },
+        }
+        if sym_ok {
+            let reg_root = PluginRegistry.discover(.None, .Some(proj_sym_root))?
+            assert reg_root.plugin("leaked.root") is .None
+            assert has_warning_code(reg_root.warnings(), .PathTraversal)
 
-        let reg_root = PluginRegistry.discover(.None, .Some(proj_sym_root))?
-        assert reg_root.plugin("leaked.root") is .None
-        assert has_warning_code(reg_root.warnings(), .PathTraversal)
-
-        // 3. `plugins/subpack/plugin.json` is a symlink escaping `plugins/subpack/`
-        let proj_nested = std.path.join(root, "proj-nested")
-        let pack_dir = std.path.join(std.path.join(proj_nested, PLUGINS_DIR_NAME), "subpack")
-        std.sys.Fs.make_dir_all(pack_dir)?
-        std.sys.Fs.symlink(
-            std.path.join(outside, "leak.json"),
-            std.path.join(pack_dir, PLUGIN_MANIFEST_FILE_NAME),
-        )?
-
-        let reg_nested = PluginRegistry.discover(.None, .Some(proj_nested))?
-        assert reg_nested.plugin("leaked.root") is .None
-        assert has_warning_code(reg_nested.warnings(), .PathTraversal)
+            // 3. `plugins/subpack/plugin.json` is a symlink escaping `plugins/subpack/`
+            let proj_nested = std.path.join(root, "proj-nested")
+            let pack_dir = std.path.join(std.path.join(proj_nested, PLUGINS_DIR_NAME), "subpack")
+            std.sys.Fs.make_dir_all(pack_dir)?
+            let sym_nested_ok = match try std.sys.Fs.symlink(
+                std.path.join(outside, "leak.json"),
+                std.path.join(pack_dir, PLUGIN_MANIFEST_FILE_NAME),
+            ) {
+                .Ok(_) => true,
+                .Err(e) => if std.os.target() is .Windows { false } else { fail e },
+            }
+            if sym_nested_ok {
+                let reg_nested = PluginRegistry.discover(.None, .Some(proj_nested))?
+                assert reg_nested.plugin("leaked.root") is .None
+                assert has_warning_code(reg_nested.warnings(), .PathTraversal)
+            }
+        }
     }
 }
 
@@ -564,8 +582,8 @@ test "read applied platform preset handles absent tampered and invalid comp id" 
 }
 
 test "replacing shadowing plugin without preset restores lower tier builtin preset" {
-    provide { std.sys.SystemFs } {
-        let dir = std.r#test.TempDir.new_in("/tmp", "zpresets-restore")?
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("zpresets-restore")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
         let global_cfg = std.path.join(root, "global")
@@ -617,8 +635,8 @@ test "replacing shadowing plugin without preset restores lower tier builtin pres
 }
 
 test "review fixes reject lone surrogates null shaders dotfile json and non-regular manifest" {
-    provide { std.sys.SystemFs } {
-        let dir = std.r#test.TempDir.new_in("/tmp", "zpresets-review")?
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("zpresets-review")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
         let plugins_dir = std.path.join(root, PLUGINS_DIR_NAME)
@@ -649,8 +667,9 @@ test "review fixes reject lone surrogates null shaders dotfile json and non-regu
         assert reg.warnings().len() == 2u64
         for w in reg.warnings() {
             assert w.code == .MalformedManifest
-            assert !w.path.ends_with("/.json")
-            assert !w.path.ends_with("/custom_shader_pack.json")
+            let norm_w = w.path.replace("\\", "/")
+            assert !norm_w.ends_with("/.json")
+            assert !norm_w.ends_with("/custom_shader_pack.json")
         }
 
         // H1: direct read_bounded_regular_manifest_file rejects non-regular entries and symlinks.
@@ -660,9 +679,14 @@ test "review fixes reject lone surrogates null shaders dotfile json and non-regu
         let target_file = std.path.join(root, "real.json")
         std.sys.Fs.write(target_file, std.bytes.of_str("{}"))?
         let sym_file = std.path.join(root, "sym.json")
-        std.sys.Fs.symlink(target_file, sym_file)?
-        let sym_res = try read_bounded_regular_manifest_file(sym_file, DEFAULT_MAX_PLUGIN_MANIFEST_BYTES)
-        assert sym_res is .Err(PluginError.PathTraversal { .. })
+        let sym_ok = match try std.sys.Fs.symlink(target_file, sym_file) {
+            .Ok(_) => true,
+            .Err(e) => if std.os.target() is .Windows { false } else { fail e },
+        }
+        if sym_ok {
+            let sym_res = try read_bounded_regular_manifest_file(sym_file, DEFAULT_MAX_PLUGIN_MANIFEST_BYTES)
+            assert sym_res is .Err(PluginError.PathTraversal { .. })
+        }
 
         // L1: max_files near u64::MAX does not overflow read_cap calculation.
         let huge_limits = PluginParseLimits {

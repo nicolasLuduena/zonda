@@ -2,19 +2,17 @@
 // pictures of one clip into a small queue; one more thread decodes sound, window after window, into
 // the ring sound.c plays. Pictures are AVFrame references: the decoder's own planes wherever they can
 // be shown as they are.
-#define _GNU_SOURCE
 #include "source.h"
 
 #include <limits.h>
 #include <math.h>
-#include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include <libswscale/swscale.h>
 
-uint64_t blood_linux_upload_external_yuv420(
+uint64_t blood_ui_upload_external_yuv420(
     uint64_t host, uint64_t slot, const uint8_t *const planes[3], const uint32_t strides[3], uint32_t w, uint32_t h);
 
 #define LANES 3       // that `Player` uses
@@ -28,10 +26,10 @@ uint64_t blood_linux_upload_external_yuv420(
 typedef struct { AVFrame *f; int64_t at; uint64_t hash; } Picture;
 
 typedef struct {
-    pthread_t thread;
+    zonda_thread_t thread;
     bool init, started;
-    pthread_mutex_t mu;
-    pthread_cond_t cv;
+    zonda_mutex_t mu;
+    zonda_cond_t cv;
     // Under mu (job is atomic so source_next can check cancellation without locking):
     _Atomic uint64_t job;       // raised for each clip; a thread working for an older one gives up
     bool quit, done;
@@ -243,11 +241,11 @@ static bool offer(Lane *l, uint64_t job, Converter *c, Picture p) {
     }
     p.f = c->film ? to_displayed(c, p.f) : to_yuv420(&c->sws, p.f);
     if (!p.f) return true;
-    pthread_mutex_lock(&l->mu);
-    while (l->count == QUEUE && atomic_load_explicit(&l->job, memory_order_relaxed) == job) pthread_cond_wait(&l->cv, &l->mu);
+    zonda_mutex_lock(&l->mu);
+    while (l->count == QUEUE && atomic_load_explicit(&l->job, memory_order_relaxed) == job) zonda_cond_wait(&l->cv, &l->mu);
     bool ok = atomic_load_explicit(&l->job, memory_order_relaxed) == job;
     if (ok) l->q[(l->head + l->count++) % QUEUE] = p;
-    pthread_mutex_unlock(&l->mu);
+    zonda_mutex_unlock(&l->mu);
     if (!ok) drop(&p);
     return ok;
 }
@@ -274,8 +272,8 @@ static void decode_clip(Lane *l, uint64_t job, const char *path, int64_t from, i
     int64_t step = rate.num > 0 && rate.den > 0 ? av_rescale(TICKS, rate.den, rate.num) : TICKS / 30;
     if (step <= 0) step = TICKS / 30;
     // Going on from where the last job ended beats a seek when the way is short.
-    bool near = !opened && !s->drained && *last < from && from - *last < TICKS / 2;
-    bool seeked = near || ((from > 0 || !opened) && source_seek(s, from)), any = false;
+    bool is_near = !opened && !s->drained && *last < from && from - *last < TICKS / 2;
+    bool seeked = is_near || ((from > 0 || !opened) && source_seek(s, from)), any = false;
     if (!opened && !seeked) {
         source_close(s);
         if (!source_open(s, path, AVMEDIA_TYPE_VIDEO, threads)) return;
@@ -287,18 +285,18 @@ static void decode_clip(Lane *l, uint64_t job, const char *path, int64_t from, i
         if (!f || !source_next(s, f)) {
             av_frame_free(&f);
             // The file ends before `from`: its last picture is due, and was passed already.
-            if (near && !any && !lane_gone(l, job) && source_seek(s, from)) { near = false; continue; }
+            if (is_near && !any && !lane_gone(l, job) && source_seek(s, from)) { is_near = false; continue; }
             break;
         }
         int64_t at = 0;
-        if (!frame_time(s, f, any || near, *last, step, &at)) { av_frame_free(&f); break; }
+        if (!frame_time(s, f, any || is_near, *last, step, &at)) { av_frame_free(&f); break; }
         Picture p = { .f = f, .at = at };
-        if (seeked && !any && p.at > from && !(from == 0 && !near)) { // the keyframe came too late
+        if (seeked && !any && p.at > from && !(from == 0 && !is_near)) { // the keyframe came too late
             drop(&p);
-            if (near && source_seek(s, from)) { near = false; continue; }
+            if (is_near && source_seek(s, from)) { is_near = false; continue; }
             source_close(s);
             if (!source_open(s, path, AVMEDIA_TYPE_VIDEO, threads)) return;
-            seeked = near = false;
+            seeked = is_near = false;
             continue;
         }
         *last = p.at;
@@ -316,13 +314,13 @@ static void *lane_main(void *arg) {
     Converter c = { 0 };
     Source kept = { 0 };        // the last file of a film's lane, open for the next job
     char kept_path[PATH_MAX] = "";
-    struct stat kept_stat = { 0 };
+    zonda_file_id kept_stat = { 0 };
     int64_t kept_last = 0;
     uint64_t job = 0;
-    pthread_mutex_lock(&l->mu);
+    zonda_mutex_lock(&l->mu);
     while (!l->quit) {
         uint64_t cur = atomic_load_explicit(&l->job, memory_order_relaxed);
-        if (cur == job) { pthread_cond_wait(&l->cv, &l->mu); continue; }
+        if (cur == job) { zonda_cond_wait(&l->cv, &l->mu); continue; }
         job = cur;
         char path[PATH_MAX];
         memcpy(path, l->path, sizeof(path));
@@ -332,11 +330,11 @@ static void *lane_main(void *arg) {
         int trashed = l->trashed;
         memcpy(trash, l->trash, sizeof(trash));
         l->trashed = 0;
-        pthread_mutex_unlock(&l->mu);
+        zonda_mutex_unlock(&l->mu);
         for (int i = 0; i < trashed; i++) drop(&trash[i]);
         // Somebody may have put another file in its place.
-        struct stat now = { 0 };
-        if (path[0] && stat(path, &now) != 0) now = (struct stat){ 0 };
+        zonda_file_id now = { 0 };
+        if (path[0] && zonda_stat_utf8(path, &now) != 0) now = (zonda_file_id){ 0 };
         if (kept.fmt && (!film || strcmp(path, kept_path) != 0 || !same_file(&now, &kept_stat))) source_close(&kept);
         c.film = film;
         if (path[0]) {
@@ -345,10 +343,10 @@ static void *lane_main(void *arg) {
             memcpy(kept_path, path, sizeof(path));
             kept_stat = now;
         }
-        pthread_mutex_lock(&l->mu);
+        zonda_mutex_lock(&l->mu);
         if (atomic_load_explicit(&l->job, memory_order_relaxed) == job) l->done = true;
     }
-    pthread_mutex_unlock(&l->mu);
+    zonda_mutex_unlock(&l->mu);
     source_close(&kept);
     sws_free_context(&c.sws);
     return NULL;
@@ -368,14 +366,14 @@ static void start(uint64_t i, const uint8_t *path, uint64_t len, int64_t from, i
     Lane *l = &lanes[i];
     if (!l->started && (!path || len == 0)) return; // it holds nothing
     if (!l->init) {
-        pthread_mutex_init(&l->mu, NULL);
-        pthread_cond_init(&l->cv, NULL);
+        zonda_mutex_init(&l->mu);
+        zonda_cond_init(&l->cv);
         l->init = true;
     }
     if (!l->started) {
-        l->started = pthread_create(&l->thread, NULL, lane_main, l) == 0;
+        l->started = zonda_thread_create(&l->thread, lane_main, l) == 0;
     }
-    pthread_mutex_lock(&l->mu);
+    zonda_mutex_lock(&l->mu);
     discard(l, &l->shown);
     empty(l);
     atomic_store_explicit(&l->job, atomic_load_explicit(&l->job, memory_order_relaxed) + 1, memory_order_release);
@@ -390,8 +388,8 @@ static void start(uint64_t i, const uint8_t *path, uint64_t len, int64_t from, i
     l->from = from;
     l->until = until;
     l->film = film;
-    pthread_cond_signal(&l->cv);
-    pthread_mutex_unlock(&l->mu);
+    zonda_cond_signal(&l->cv);
+    zonda_mutex_unlock(&l->mu);
 }
 
 // Starts lane `i` on a clip: its pictures for the source times `from` to `until`. Whatever the lane
@@ -411,17 +409,17 @@ uint64_t player_lane_next(uint64_t i, int64_t *at) {
     if (i >= MAX_LANES) return 2;
     Lane *l = &lanes[i];
     if (!l->init) return 2;
-    pthread_mutex_lock(&l->mu);
+    zonda_mutex_lock(&l->mu);
     uint64_t state = l->count ? 1 : l->done ? 2 : 0;
     if (l->count && at) *at = l->q[l->head].at;
-    pthread_mutex_unlock(&l->mu);
+    zonda_mutex_unlock(&l->mu);
     return state;
 }
 
 // Waits until the lane's next picture is decoded or there is none, for `ns` at most.
 void player_lane_wait(uint64_t i, uint64_t ns) {
     int64_t at;
-    for (uint64_t end = mono_ns() + ns; player_lane_next(i, &at) == 0 && mono_ns() < end;) nanosleep(&(struct timespec){ 0, 200000 }, NULL);
+    for (uint64_t end = zonda_mono_ns() + ns; player_lane_next(i, &at) == 0 && zonda_mono_ns() < end;) zonda_sleep_ns(200000ULL);
 }
 
 // Makes the next picture, which must be ready, the one that `player_lane_show` shows.
@@ -430,14 +428,14 @@ void player_lane_take(uint64_t i) {
     Lane *l = &lanes[i];
     if (!l->init) return;
     drop(&l->shown);
-    pthread_mutex_lock(&l->mu);
+    zonda_mutex_lock(&l->mu);
     if (l->count > 0) {
         l->shown = l->q[l->head];
         l->head = (l->head + 1) % QUEUE;
         l->count--;
-        pthread_cond_signal(&l->cv);
+        zonda_cond_signal(&l->cv);
     }
-    pthread_mutex_unlock(&l->mu);
+    zonda_mutex_unlock(&l->mu);
 }
 
 // Size and, after player_hash_pictures(), contents of the picture taken last.
@@ -504,9 +502,9 @@ uint64_t player_film_write(uint64_t i, void *queue, void *y, void *u, void *v) {
 void player_hash_pictures(void) { atomic_store_explicit(&hashing, true, memory_order_release); }
 
 static uint64_t upload(uint64_t host, uint64_t slot, const uint8_t *const planes[3], const uint32_t strides[3], uint32_t w, uint32_t h) {
-    uint64_t t0 = mono_ns();
-    if (!blood_linux_upload_external_yuv420(host, slot, planes, strides, w, h)) return 0;
-    uint64_t took = mono_ns() - t0;
+    uint64_t t0 = zonda_mono_ns();
+    if (!blood_ui_upload_external_yuv420(host, slot, planes, strides, w, h)) return 0;
+    uint64_t took = zonda_mono_ns() - t0;
     return took ? took : 1;
 }
 
@@ -530,16 +528,16 @@ uint64_t player_show_black(uint64_t host, uint64_t slot) {
 typedef struct { char path[PATH_MAX]; int64_t from, count; } Window; // no path: silence
 
 static struct {
-    pthread_t thread;
+    zonda_thread_t thread;
     bool started;
-    pthread_mutex_t mu;
-    pthread_cond_t cv;
+    zonda_mutex_t mu;
+    zonda_cond_t cv;
     _Atomic bool quit;
     _Atomic uint64_t cue; // raised when what is queued and decoded stops being wanted
     uint64_t writing;     // the thread's own: the cue it decodes for
     Window q[WINDOWS];
     int head, count;
-} W = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
+} W = { .mu = ZONDA_MUTEX_INIT, .cv = ZONDA_COND_INIT };
 
 // For the sound thread: whether the player closes or went elsewhere.
 static bool stale(void) { return atomic_load(&W.quit) || atomic_load(&W.cue) != W.writing; }
@@ -552,7 +550,7 @@ static bool feed(const float *stereo, int64_t frames) {
         if (stale()) return false;
         uint32_t n = ring_space();
         if (n > frames) n = (uint32_t)frames;
-        if (n == 0) { nanosleep(&(struct timespec){ 0, 5000000 }, NULL); continue; }
+        if (n == 0) { zonda_sleep_ns(5000000ULL); continue; }
         ring_write(stereo, n);
         if (stereo) stereo += (size_t)n * 2;
         frames -= n;
@@ -597,12 +595,12 @@ static void *sound_main(void *arg) {
     (void)arg;
     static Window w;
     for (;;) {
-        pthread_mutex_lock(&W.mu);
-        while (!W.count && !atomic_load(&W.quit)) pthread_cond_wait(&W.cv, &W.mu);
+        zonda_mutex_lock(&W.mu);
+        while (!W.count && !atomic_load(&W.quit)) zonda_cond_wait(&W.cv, &W.mu);
         bool quit = atomic_load(&W.quit);
         if (!quit && W.count) { w = W.q[W.head]; W.head = (W.head + 1) % WINDOWS; W.count--; }
         uint64_t cue = atomic_load(&W.cue);
-        pthread_mutex_unlock(&W.mu);
+        zonda_mutex_unlock(&W.mu);
         if (quit) return NULL;
         if (cue != W.writing) { W.writing = cue; ring_cue(cue); }
         play_window(&w);
@@ -612,18 +610,18 @@ static void *sound_main(void *arg) {
 // Stops the sound and forgets the windows. Those added next belong to `cue`.
 void player_sound_cue(uint64_t cue) {
     ring_stop();
-    pthread_mutex_lock(&W.mu);
+    zonda_mutex_lock(&W.mu);
     W.count = 0;
     atomic_store(&W.cue, cue);
-    pthread_mutex_unlock(&W.mu);
+    zonda_mutex_unlock(&W.mu);
 }
 
 // Queues the next `count` samples of the timeline: those of the file at `path` from sample `from`
 // on, or silence without a path. False: the queue is full.
 uint64_t player_sound_add(const uint8_t *path, uint64_t len, int64_t from, int64_t count) {
-    pthread_mutex_lock(&W.mu);
-    if (!W.started) W.started = pthread_create(&W.thread, NULL, sound_main, NULL) == 0;
-    if (!W.started) { pthread_mutex_unlock(&W.mu); return 0; }
+    zonda_mutex_lock(&W.mu);
+    if (!W.started) W.started = zonda_thread_create(&W.thread, sound_main, NULL) == 0;
+    if (!W.started) { zonda_mutex_unlock(&W.mu); return 0; }
     bool room = W.count < WINDOWS;
     if (room) {
         Window *w = &W.q[(W.head + W.count++) % WINDOWS];
@@ -632,19 +630,19 @@ uint64_t player_sound_add(const uint8_t *path, uint64_t len, int64_t from, int64
         w->path[len] = 0;
         w->from = from;
         w->count = count;
-        pthread_cond_signal(&W.cv);
+        zonda_cond_signal(&W.cv);
     }
-    pthread_mutex_unlock(&W.mu);
+    zonda_mutex_unlock(&W.mu);
     return room;
 }
 
 // Stops every thread. The player can be used again afterwards.
 void player_decode_close(void) {
-    pthread_mutex_lock(&W.mu);
+    zonda_mutex_lock(&W.mu);
     atomic_store(&W.quit, true);
-    pthread_cond_signal(&W.cv);
-    pthread_mutex_unlock(&W.mu);
-    if (W.started) pthread_join(W.thread, NULL);
+    zonda_cond_signal(&W.cv);
+    zonda_mutex_unlock(&W.mu);
+    if (W.started) zonda_thread_join(W.thread);
     W.started = false;
     atomic_store(&W.quit, false);
     W.head = W.count = 0;
@@ -653,21 +651,21 @@ void player_decode_close(void) {
     for (int i = 0; i < MAX_LANES; i++) {
         Lane *l = &lanes[i];
         if (!l->started) continue;
-        pthread_mutex_lock(&l->mu);
+        zonda_mutex_lock(&l->mu);
         l->quit = true;
         atomic_store_explicit(&l->job, atomic_load_explicit(&l->job, memory_order_relaxed) + 1, memory_order_release);
-        pthread_cond_signal(&l->cv);
-        pthread_mutex_unlock(&l->mu);
+        zonda_cond_signal(&l->cv);
+        zonda_mutex_unlock(&l->mu);
     }
     for (int i = 0; i < MAX_LANES; i++) {
         Lane *l = &lanes[i];
-        if (l->started) pthread_join(l->thread, NULL);
+        if (l->started) zonda_thread_join(l->thread);
         empty(l);
         drop(&l->shown);
         for (int j = 0; j < l->trashed; j++) drop(&l->trash[j]);
         if (l->init) {
-            pthread_cond_destroy(&l->cv);
-            pthread_mutex_destroy(&l->mu);
+            zonda_cond_destroy(&l->cv);
+            zonda_mutex_destroy(&l->mu);
         }
         *l = (Lane){ 0 };
     }
