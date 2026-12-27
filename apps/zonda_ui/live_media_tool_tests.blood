@@ -1,0 +1,245 @@
+/// Strict absolute-path lookup for external test binaries (`zondad` and `zonda-mock-media-tool`).
+/// Never searches the working folder (`out/`, `../out/`, relative `PATH` entries, or `PATH` entries
+/// with `..` traversal), requires an executable regular file, and fails hard when a required binary
+/// is missing or misconfigured so live tests never pass silently.
+namespace zonda_ui
+
+@derive(Eq, Show)
+pub enum LiveBinaryError {
+    Empty { env_var: str }
+    NotAbsolute { env_var: str, path: str }
+    Traversal { env_var: str, path: str }
+    NotExecutableFile { env_var: str, path: str }
+    NotFound { env_var: str, bin_name: str }
+}
+
+priv fn live_bin_is_executable_file(path: str) -> bool needs { std.sys.Fs } {
+    let resolved_res = try std.sys.Fs.resolve(path)
+    let resolved = match resolved_res {
+        .Ok(p) => p,
+        .Err(_) => return false,
+    }
+    let stat_res = try std.sys.Fs.stat(resolved)
+    match stat_res {
+        .Ok(st) => {
+            if !(st.kind is .File) { return false }
+            if std.os.target() is .Windows { true } else { (st.mode & 0o111u16) != 0u16 }
+        },
+        .Err(_) => false,
+    }
+}
+
+/// Searches only absolute, traversal-free directories in `PATH` for an executable regular file.
+priv fn find_exec_on_abs_path(exe_name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if exe_name.is_empty() { return .None }
+    let .Some(path_var) = std.sys.Env.var("PATH") else { return .None }
+    if path_var.is_empty() { return .None }
+    let flavor = std.path.host_flavor()
+    for dir in std.path.split_paths(path_var) {
+        if dir.is_empty() || !std.path.is_abs_in(flavor, dir) { continue }
+        if (try zonda.doc.validate_no_traversal_str(dir)) is .Err(_) { continue }
+        let candidate = std.path.join(dir, exe_name)
+        if live_bin_is_executable_file(candidate) {
+            return .Some(candidate)
+        }
+    }
+    .None
+}
+
+/// Resolves `bin_name` via an explicit absolute `env_var`, an executable sibling beside the
+/// current executable (when absolute and traversal-free), or an absolute traversal-free directory
+/// on `PATH`. Never searches the working folder.
+priv fn require_abs_test_binary(
+    env_var: str,
+    bin_name: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { LiveBinaryError } {
+    let exe_name = if std.os.target() is .Windows { "${bin_name}.exe" } else { bin_name.clone() }
+    if !env_var.is_empty() && std.sys.Env.var(env_var) is .Some(explicit) {
+        if explicit.is_empty() {
+            fail LiveBinaryError.Empty { env_var: env_var.clone() }
+        }
+        if (try zonda.doc.validate_no_traversal_str(explicit)) is .Err(_) {
+            fail LiveBinaryError.Traversal { env_var: env_var.clone(), path: explicit }
+        }
+        if !std.path.is_abs_in(std.path.host_flavor(), explicit) {
+            fail LiveBinaryError.NotAbsolute { env_var: env_var.clone(), path: explicit }
+        }
+        if !live_bin_is_executable_file(explicit) {
+            fail LiveBinaryError.NotExecutableFile { env_var: env_var.clone(), path: explicit }
+        }
+        return explicit
+    }
+    if (try std.sys.Process.self_path()) is .Ok(current) {
+        if std.path.parent_view(current) is .Some(parent_v) {
+            let parent = "$parent_v"
+            if std.path.is_abs_in(std.path.host_flavor(), parent)
+                && (try zonda.doc.validate_no_traversal_str(parent)) is .Ok(_)
+            {
+                let sibling = std.path.join(parent, exe_name)
+                if live_bin_is_executable_file(sibling) {
+                    return sibling
+                }
+            }
+        }
+    }
+    if find_exec_on_abs_path(exe_name) is .Some(found) {
+        return found
+    }
+    fail LiveBinaryError.NotFound { env_var: env_var.clone(), bin_name: bin_name.clone() }
+}
+
+pub fn require_mock_media_tool_bin() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { LiveBinaryError } {
+    require_abs_test_binary("ZONDA_MOCK_MEDIA_TOOL_BIN", "zonda-mock-media-tool")?
+}
+
+pub fn require_live_daemon_bin() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { LiveBinaryError } {
+    require_abs_test_binary("ZONDA_DAEMON_BIN", "zondad")?
+}
+
+priv fn write_file_mode(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, "")?
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer { std.sys.Fs.close(move fd) ?? () }
+    std.sys.set_file_mode(fd, mode)?
+}
+
+test "zonda-mock-media-tool is never found in working folder, relative PATH, traversal PATH, or non-executable files" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-mock-bin-path")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let bin_dir = std.path.join(root, "bin")
+        let nonexec_dir = std.path.join(root, "nonexec")
+        std.sys.Fs.make_dir_all(bin_dir)?
+        std.sys.Fs.make_dir_all(nonexec_dir)?
+
+        let nonexec_tool = std.path.join(nonexec_dir, "zonda-mock-media-tool")
+        write_file_mode(nonexec_tool, 0o644u32)?
+
+        let exec_tool = std.path.join(bin_dir, "zonda-mock-media-tool")
+        write_file_mode(exec_tool, 0o755u32)?
+
+        // Plant a real 0o755 executable under the working folder (inside gitignored `out/`) so
+        // relative PATH entries point to an actual executable file even on a clean checkout.
+        let rel_dir = "out/.zonda-mock-bin-path-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(rel_dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(rel_dir) }
+        let rel_planted = std.path.join(rel_dir, "zonda-mock-media-tool")
+        write_file_mode(rel_planted, 0o755u32)?
+        assert live_bin_is_executable_file(rel_planted)
+        assert live_bin_is_executable_file("./$rel_planted")
+
+        let trav_bin = std.path.join(nonexec_dir, "../bin")
+        for path in ["", ".", rel_dir.clone(), "./$rel_dir", ".:$rel_dir:./$rel_dir:../out::", nonexec_dir.clone(), trav_bin] {
+            let env: std.sys.EnvMap = std.sys.EnvMap.from([("PATH", path.clone())])?
+            provide { std.sys.Env.Fixed(env) } {
+                assert (try require_mock_media_tool_bin()) is .Err(.NotFound { env_var: "ZONDA_MOCK_MEDIA_TOOL_BIN", .. })
+            }
+        }
+
+        let env: std.sys.EnvMap = std.sys.EnvMap.from([("PATH", ".:$rel_dir:${nonexec_dir}:${bin_dir}")])?
+        provide { std.sys.Env.Fixed(env) } {
+            assert require_mock_media_tool_bin()? == exec_tool
+        }
+    }
+}
+
+test "a relative, empty, traversal, missing, or non-executable ZONDA_MOCK_MEDIA_TOOL_BIN fails instead of falling back" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-mock-bin-env")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let bin_dir = std.path.join(root, "bin")
+        let named_dir = std.path.join(root, "named")
+        std.sys.Fs.make_dir_all(bin_dir)?
+        std.sys.Fs.make_dir_all(named_dir)?
+
+        let fallback_tool = std.path.join(bin_dir, "zonda-mock-media-tool")
+        write_file_mode(fallback_tool, 0o755u32)?
+
+        let nonexec_tool = std.path.join(named_dir, "not-exec")
+        write_file_mode(nonexec_tool, 0o644u32)?
+
+        let valid_tool = std.path.join(named_dir, "tool")
+        write_file_mode(valid_tool, 0o755u32)?
+
+        // Plant a real 0o755 executable inside the working folder to prove relative env paths are
+        // refused even when the target exists and is executable.
+        let rel_dir = "out/.zonda-mock-bin-env-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(rel_dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(rel_dir) }
+        let rel_planted = std.path.join(rel_dir, "zonda-mock-media-tool")
+        write_file_mode(rel_planted, 0o755u32)?
+        assert live_bin_is_executable_file(rel_planted)
+
+        // Explicitly empty env var fails rather than falling back to PATH.
+        let empty_val: std.sys.EnvMap = std.sys.EnvMap.from([
+            ("PATH", bin_dir.clone()),
+            ("ZONDA_MOCK_MEDIA_TOOL_BIN", ""),
+        ])?
+        provide { std.sys.Env.Fixed(empty_val) } {
+            assert (try require_mock_media_tool_bin()) is .Err(.Empty { env_var: "ZONDA_MOCK_MEDIA_TOOL_BIN" })
+        }
+
+        // Relative env var paths are always refused, even when they name an existing executable.
+        for rel in [rel_planted.clone(), "./$rel_planted", "zonda-mock-media-tool"] {
+            let env: std.sys.EnvMap = std.sys.EnvMap.from([
+                ("PATH", bin_dir.clone()),
+                ("ZONDA_MOCK_MEDIA_TOOL_BIN", rel.clone()),
+            ])?
+            provide { std.sys.Env.Fixed(env) } {
+                assert (try require_mock_media_tool_bin()) is .Err(.NotAbsolute { env_var: "ZONDA_MOCK_MEDIA_TOOL_BIN", .. })
+            }
+        }
+
+        let trav: std.sys.EnvMap = std.sys.EnvMap.from([
+            ("PATH", bin_dir.clone()),
+            ("ZONDA_MOCK_MEDIA_TOOL_BIN", std.path.join(bin_dir, "../named/tool")),
+        ])?
+        provide { std.sys.Env.Fixed(trav) } {
+            assert (try require_mock_media_tool_bin()) is .Err(.Traversal { env_var: "ZONDA_MOCK_MEDIA_TOOL_BIN", .. })
+        }
+
+        let missing: std.sys.EnvMap = std.sys.EnvMap.from([
+            ("PATH", bin_dir.clone()),
+            ("ZONDA_MOCK_MEDIA_TOOL_BIN", std.path.join(named_dir, "does-not-exist")),
+        ])?
+        provide { std.sys.Env.Fixed(missing) } {
+            assert (try require_mock_media_tool_bin()) is .Err(.NotExecutableFile { env_var: "ZONDA_MOCK_MEDIA_TOOL_BIN", .. })
+        }
+
+        let dir_only: std.sys.EnvMap = std.sys.EnvMap.from([
+            ("PATH", bin_dir.clone()),
+            ("ZONDA_MOCK_MEDIA_TOOL_BIN", named_dir.clone()),
+        ])?
+        provide { std.sys.Env.Fixed(dir_only) } {
+            assert (try require_mock_media_tool_bin()) is .Err(.NotExecutableFile { env_var: "ZONDA_MOCK_MEDIA_TOOL_BIN", .. })
+        }
+
+        let not_exec: std.sys.EnvMap = std.sys.EnvMap.from([
+            ("PATH", bin_dir.clone()),
+            ("ZONDA_MOCK_MEDIA_TOOL_BIN", nonexec_tool),
+        ])?
+        provide { std.sys.Env.Fixed(not_exec) } {
+            assert (try require_mock_media_tool_bin()) is .Err(.NotExecutableFile { env_var: "ZONDA_MOCK_MEDIA_TOOL_BIN", .. })
+        }
+
+        let valid: std.sys.EnvMap = std.sys.EnvMap.from([
+            ("PATH", bin_dir.clone()),
+            ("ZONDA_MOCK_MEDIA_TOOL_BIN", valid_tool.clone()),
+        ])?
+        provide { std.sys.Env.Fixed(valid) } {
+            assert require_mock_media_tool_bin()? == valid_tool
+        }
+    }
+}
+
+test "missing required daemon or mock media tool binary fails hard" {
+    provide { std.sys.MemFs, std.sys.SystemProcess } {
+        let empty: std.sys.EnvMap = std.sys.EnvMap.from([])?
+        provide { std.sys.Env.Fixed(empty) } {
+            assert (try require_live_daemon_bin()) is .Err(.NotFound { env_var: "ZONDA_DAEMON_BIN", .. })
+            assert (try require_mock_media_tool_bin()) is .Err(.NotFound { env_var: "ZONDA_MOCK_MEDIA_TOOL_BIN", .. })
+        }
+    }
+}

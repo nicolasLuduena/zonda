@@ -250,21 +250,31 @@ test "real filesystem discovery rejects bad perms, wrong owner, symlinks, unknow
         // 5. Symlinked daemon.json is refused.
         let rt_sym_file: str = std.path.join(root, "rt-sym-file")
         std.sys.Fs.create_dir_mode(rt_sym_file, 0o700u32)?
-        std.os.symlink(dj_ok, std.path.join(rt_sym_file, DISCOVERY_FILE_NAME))?
-        let sym_f: Result<DiscoveryInfo, ClientError> = try DiscoveryInfo.read_from_dir(rt_sym_file)
-        assert sym_f is .Err(ClientError.SymlinkRejected { .. })
+        let sym_file_ok = match try std.sys.Fs.symlink(dj_ok, std.path.join(rt_sym_file, DISCOVERY_FILE_NAME)) {
+            .Ok(_) => true,
+            .Err(e) => if std.os.target() is .Windows { false } else { fail e },
+        }
+        if sym_file_ok {
+            let sym_f: Result<DiscoveryInfo, ClientError> = try DiscoveryInfo.read_from_dir(rt_sym_file)
+            assert sym_f is .Err(ClientError.SymlinkRejected { .. })
+        }
 
         // 6. Symlinked runtime_dir is refused (both bare and with trailing slashes).
         let rt_sym_dir: str = std.path.join(root, "rt-sym-dir")
-        std.os.symlink(rt_ok, rt_sym_dir)?
-        let sym_d: Result<DiscoveryInfo, ClientError> = try DiscoveryInfo.read_from_dir(rt_sym_dir)
-        assert sym_d is .Err(ClientError.SymlinkRejected { .. })
-        let sym_d_slash: Result<DiscoveryInfo, ClientError> = try DiscoveryInfo.read_from_dir("${rt_sym_dir}/")
-        assert sym_d_slash is .Err(ClientError.SymlinkRejected { .. })
-        let sym_d_multi: Result<DiscoveryInfo, ClientError> = try DiscoveryInfo.read_from_dir("${rt_sym_dir}///")
-        assert sym_d_multi is .Err(ClientError.SymlinkRejected { .. })
-        let sym_d_dot: Result<DiscoveryInfo, ClientError> = try DiscoveryInfo.read_from_dir("${rt_sym_dir}/.")
-        assert sym_d_dot is .Err(ClientError.SymlinkRejected { .. })
+        let sym_dir_ok = match try std.sys.Fs.symlink(rt_ok, rt_sym_dir) {
+            .Ok(_) => true,
+            .Err(e) => if std.os.target() is .Windows { false } else { fail e },
+        }
+        if sym_dir_ok {
+            let sym_d: Result<DiscoveryInfo, ClientError> = try DiscoveryInfo.read_from_dir(rt_sym_dir)
+            assert sym_d is .Err(ClientError.SymlinkRejected { .. })
+            let sym_d_slash: Result<DiscoveryInfo, ClientError> = try DiscoveryInfo.read_from_dir("${rt_sym_dir}/")
+            assert sym_d_slash is .Err(ClientError.SymlinkRejected { .. })
+            let sym_d_multi: Result<DiscoveryInfo, ClientError> = try DiscoveryInfo.read_from_dir("${rt_sym_dir}///")
+            assert sym_d_multi is .Err(ClientError.SymlinkRejected { .. })
+            let sym_d_dot: Result<DiscoveryInfo, ClientError> = try DiscoveryInfo.read_from_dir("${rt_sym_dir}/.")
+            assert sym_d_dot is .Err(ClientError.SymlinkRejected { .. })
+        }
         // Real directory with trailing slash still succeeds.
         let ok_slash: DiscoveryInfo = DiscoveryInfo.read_from_dir("${rt_ok}/")?
         assert ok_slash.pid == 4242u32
@@ -806,6 +816,64 @@ test "DaemonPaths.resolve honors overrides and rejects path traversal" {
             is .Err(ClientError.PathTraversal { .. })
         assert (try DaemonPaths.resolve(.Some("/rt"), .Some("/cfg"), .Some("/proj"), .Some("../zondad")))
             is .Err(ClientError.PathTraversal { .. })
+    }
+}
+
+test "OS default directories follow Linux XDG, macOS Library, and Windows AppData conventions" {
+    let linux_env = std.sys.EnvMap.from([("HOME", "/home/alice")])?
+    provide { std.sys.Env.Fixed(linux_env) } {
+        let cfg = resolve_config_dir_for(.Linux, .None)?
+        assert cfg == "/home/alice/.config/zonda"
+        assert resolve_runtime_dir_for(.Linux, .None, cfg)? == cfg
+    }
+
+    let mac_env = std.sys.EnvMap.from([("HOME", "/Users/alice")])?
+    provide { std.sys.Env.Fixed(mac_env) } {
+        let cfg = resolve_config_dir_for(.MacOs, .None)?
+        assert cfg == "/Users/alice/Library/Application Support/Zonda"
+        assert resolve_runtime_dir_for(.MacOs, .None, cfg)? == cfg
+    }
+
+    let mac_xdg_env = std.sys.EnvMap.from([
+        ("HOME", "/Users/alice"),
+        ("XDG_CONFIG_HOME", "/Users/alice/.xdg-cfg"),
+        ("XDG_RUNTIME_DIR", "/Users/alice/.xdg-rt"),
+    ])?
+    provide { std.sys.Env.Fixed(mac_xdg_env) } {
+        let cfg = resolve_config_dir_for(.MacOs, .None)?
+        assert cfg == "/Users/alice/.xdg-cfg/zonda"
+        assert resolve_runtime_dir_for(.MacOs, .None, cfg)? == "/Users/alice/.xdg-rt/zonda"
+    }
+
+    let win_env = std.sys.EnvMap.from([
+        ("APPDATA", "C:\\Users\\alice\\AppData\\Roaming"),
+        ("LOCALAPPDATA", "C:\\Users\\alice\\AppData\\Local"),
+        ("USERPROFILE", "C:\\Users\\alice"),
+    ])?
+    provide { std.sys.Env.Fixed(win_env) } {
+        let cfg = resolve_config_dir_for(.Windows, .None)?
+        assert cfg.ends_with("Roaming/Zonda") || cfg.ends_with("Roaming\\Zonda")
+        let rt = resolve_runtime_dir_for(.Windows, .None, cfg)?
+        assert rt.ends_with("Local/Zonda") || rt.ends_with("Local\\Zonda")
+    }
+
+    let win_fallback_env = std.sys.EnvMap.from([("USERPROFILE", "C:\\Users\\alice")])?
+    provide { std.sys.Env.Fixed(win_fallback_env) } {
+        let cfg = resolve_config_dir_for(.Windows, .None)?
+        assert cfg.ends_with(".config/zonda") || cfg.ends_with(".config\\zonda")
+        assert resolve_runtime_dir_for(.Windows, .None, cfg)? == cfg
+    }
+
+    let win_zonda_env = std.sys.EnvMap.from([
+        ("APPDATA", "C:\\Users\\alice\\AppData\\Roaming"),
+        ("LOCALAPPDATA", "C:\\Users\\alice\\AppData\\Local"),
+        ("ZONDA_CONFIG_DIR", "D:\\custom\\cfg"),
+        ("ZONDA_RUNTIME_DIR", "D:\\custom\\rt"),
+    ])?
+    provide { std.sys.Env.Fixed(win_zonda_env) } {
+        let cfg = resolve_config_dir_for(.Windows, .None)?
+        assert cfg == "D:\\custom\\cfg"
+        assert resolve_runtime_dir_for(.Windows, .None, cfg)? == "D:\\custom\\rt"
     }
 }
 
