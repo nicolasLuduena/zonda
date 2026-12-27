@@ -203,6 +203,50 @@ pub fn AgentProfile.for_kind_with_preference_and_sibling(
         .Some(dir) => managed_agent_installed_version(dir, kind),
         .None => .None,
     }
+    let managed_launch: Option<(str, Vec<str>, Map<str, str>)> = .None
+    if agents_dir is .Some(dir) && managed_program is .Some(prog) && managed_agent_package(kind) is .Some(package) {
+        let meta = read_managed_metadata(dir, kind)
+        let is_native_binary = meta.installed_version == managed_version && meta.bin_rel_path.is_some()
+        if is_native_binary {
+            let launch_args = match meta.args {
+                .Some(persisted_args) => persisted_args.clone(),
+                .None => package.args.clone(),
+            }
+            managed_launch = .Some((prog.clone(), move launch_args, Map.new()))
+        } else {
+            let env: Map<str, str> = Map.new()
+            let eff_sibling: Option<str> = match sibling_dir {
+                .Some(s) if !s.is_empty() => .Some(s.clone()),
+                _ => sibling_dir_from_self_path(),
+            }
+            let managed_node = find_existing_managed_node(dir, eff_sibling)
+            if managed_node is .Some(rt) {
+                env.insert("PATH", prepend_path_env(std.sys.Env.var("PATH"), rt.bin_dir))
+            }
+            if managed_version is .Some(ver) {
+                let install_root = std.path.join(managed_kind_dir(dir, kind), ver)
+                let launch_node: Option<ManagedNodeRuntime> = match managed_node {
+                    .Some(rt) => .Some(rt.clone()),
+                    .None => fallback_windows_system_node(),
+                }
+                if resolve_managed_launch_for(
+                    install_root,
+                    kind,
+                    package,
+                    launch_node,
+                    std.os.target() is .Windows,
+                ) is .Some((lp, la)) {
+                    managed_launch = .Some((lp, move la, move env))
+                } else {
+                    // Managed adapter is not launchable on this host (e.g. Windows JS adapter
+                    // with no node.exe runtime); do not prefer it over a working PATH binary.
+                    managed_program = .None
+                }
+            } else {
+                managed_launch = .Some((prog.clone(), package.args.clone(), move env))
+            }
+        }
+    }
     let candidates = profile_launch_candidates(kind)
     if candidates.len() == 0 {
         fail AcpError.InvalidProfile {
@@ -248,57 +292,12 @@ pub fn AgentProfile.for_kind_with_preference_and_sibling(
         },
     }
     if prefer_managed {
-        let program = match managed_program {
-            .Some(p) => p,
+        let (launch_program, launch_args, env) = match move managed_launch {
+            .Some(triple) => move triple,
             .None => fail AcpError.InvalidProfile {
                 field: "kind",
                 reason: "no launch command is known for this agent",
             },
-        }
-        let package = match managed_agent_package(kind) {
-            .Some(package) => package,
-            .None => fail AcpError.InvalidProfile {
-                field: "kind",
-                reason: "no launch command is known for this agent",
-            },
-        }
-        let env: Map<str, str> = Map.new()
-        let launch_program = program
-        let launch_args = package.args.clone()
-        if agents_dir is .Some(dir) {
-            let meta = read_managed_metadata(dir, kind)
-            let is_native_binary = meta.installed_version == managed_version && meta.bin_rel_path.is_some()
-            if is_native_binary {
-                if meta.args is .Some(persisted_args) {
-                    launch_args = persisted_args.clone()
-                }
-            } else {
-                let eff_sibling: Option<str> = match sibling_dir {
-                    .Some(s) if !s.is_empty() => .Some(s.clone()),
-                    _ => sibling_dir_from_self_path(),
-                }
-                let managed_node = find_existing_managed_node(dir, eff_sibling)
-                if managed_node is .Some(rt) {
-                    env.insert("PATH", prepend_path_env(std.sys.Env.var("PATH"), rt.bin_dir))
-                }
-                if managed_version is .Some(ver) {
-                    let install_root = std.path.join(managed_kind_dir(dir, kind), ver)
-                    let launch_node: Option<ManagedNodeRuntime> = match managed_node {
-                        .Some(rt) => .Some(rt.clone()),
-                        .None => fallback_windows_system_node(),
-                    }
-                    if resolve_managed_launch_for(
-                        install_root,
-                        kind,
-                        package,
-                        launch_node,
-                        std.os.target() is .Windows,
-                    ) is .Some((lp, la)) {
-                        launch_program = lp
-                        launch_args = move la
-                    }
-                }
-            }
         }
         return AgentProfile {
             kind,
@@ -483,7 +482,7 @@ pub fn find_program_with_extra_dirs(name: str, path_var: str, extra_dirs: Vec<st
         if lower.ends_with(".exe") || lower.ends_with(".cmd") || lower.ends_with(".bat") || lower.ends_with(".com") {
             [name.clone()]
         } else {
-            [name.clone(), "${name}.exe", "${name}.cmd", "${name}.bat"]
+            ["${name}.exe", "${name}.cmd", "${name}.bat", name.clone()]
         }
     } else {
         [name.clone()]
