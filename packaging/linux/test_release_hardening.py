@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Tests release-hardening scripts: license audit, licensing gate validation, and reproducible packing."""
+"""Behavioral tests for release-hardening scripts: license audit, gate validation,
+bundle tree checks (missing libs / dev paths), stage-bundle.sh umask reproducibility,
+AppImage reproducibility, and verify-reproducible.sh diff reporting."""
 
 from __future__ import annotations
 
@@ -16,12 +18,20 @@ import unittest
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
 AUDIT = REPO / "packaging" / "linux" / "audit-licenses.py"
+STAGE_BUNDLE = REPO / "packaging" / "linux" / "stage-bundle.sh"
 BUILD_APPIMAGE = REPO / "packaging" / "linux" / "build-appimage.sh"
-TEST_CONTAINERS = REPO / "packaging" / "linux" / "test-containers.sh"
+VERIFY_REPRO = REPO / "packaging" / "linux" / "verify-reproducible.sh"
+VERIFY_TREE = REPO / "packaging" / "linux" / "verify-bundle-tree.sh"
 
 
 def sha256(path: pathlib.Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def write_exec(path: pathlib.Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    path.chmod(0o755)
 
 
 class LicenseAuditTests(unittest.TestCase):
@@ -60,7 +70,6 @@ class LicenseAuditTests(unittest.TestCase):
         self.assertEqual(res1.returncode, 0, res1.stdout + res1.stderr)
         self.assertIn("PENDING MAINTAINER DECISION", res1.stderr)
 
-        # Strict publish must exit 2 while the maintainer licensing decision is pending.
         res_strict = self.run_audit(
             "--stage-dir", str(stage),
             "--ffmpeg-config", cfg,
@@ -76,7 +85,6 @@ class LicenseAuditTests(unittest.TestCase):
         self.assertEqual(manifest["adr_0004"]["status"], "conflict_adr_0004_pending")
         self.assertFalse(manifest["adr_0004"]["publish_allowed"])
 
-        # All required shipped components are inventoried.
         self.assertTrue(manifest["harfbuzz"]["version"])
         self.assertTrue(manifest["harfbuzz"]["patch_sha256"])
         self.assertTrue(manifest["wgpu_native"]["tag"])
@@ -92,7 +100,6 @@ class LicenseAuditTests(unittest.TestCase):
         )
         self.assertEqual(manifest["unmapped_shared_libs"], [])
 
-        # No host personal paths leak into generated manifests.
         md_text = (out1 / "LICENSES-MANIFEST.md").read_text(encoding="utf-8")
         self.assertNotIn(str(self.tmp), md_text)
         self.assertNotIn(str(REPO), md_text)
@@ -101,7 +108,6 @@ class LicenseAuditTests(unittest.TestCase):
         self.assertIn("Noto-COLRv1.ttf", md_text)
         self.assertIn("libx264", md_text)
 
-        # Running twice produces bit-for-bit identical output files.
         res2 = self.run_audit(
             "--stage-dir", str(stage),
             "--out-dir", str(out2),
@@ -115,11 +121,7 @@ class LicenseAuditTests(unittest.TestCase):
 
     def test_ci_setup_action_ffmpeg_flags_have_zero_unmapped_fallbacks(self):
         out = self.tmp / "ci-audit"
-        res = self.run_audit(
-            "--ffmpeg-bin", "",
-            "--out-dir", str(out),
-            "--json",
-        )
+        res = self.run_audit("--ffmpeg-bin", "", "--out-dir", str(out), "--json")
         self.assertEqual(res.returncode, 0, res.stderr)
         data = json.loads(res.stdout)
         self.assertEqual(data["ffmpeg"]["classification"]["tier"], "gplv3")
@@ -167,18 +169,45 @@ class LicenseAuditTests(unittest.TestCase):
 
     def test_explicit_broken_zonda_bin_fails_closed(self):
         bad_bin = self.tmp / "broken-zonda"
-        bad_bin.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
-        bad_bin.chmod(0o755)
+        write_exec(bad_bin, "#!/bin/sh\nexit 1\n")
         res = self.run_audit("--zonda-bin", str(bad_bin))
         self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
         self.assertIn("--zonda-bin", res.stderr)
 
-    def test_decision_gate_rejects_traversal_absolute_paths_and_self_reference(self):
+    def test_zonda_bin_with_truncated_ffmpeg_configuration_fails_closed(self):
+        trunc_bin = self.tmp / "trunc-zonda"
+        payload = json.dumps(
+            {
+                "ffmpeg": {
+                    "linked_version": "9.0.2",
+                    "linked_license": "LGPL version 2.1 or later",
+                    "linked_configuration": "--enable-shared",
+                    "linked_configuration_truncated": True,
+                }
+            }
+        )
+        write_exec(trunc_bin, f"#!/bin/sh\nprintf '%s\\n' '{payload}'\n")
+        res = self.run_audit("--zonda-bin", str(trunc_bin))
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn("truncated", res.stderr.lower())
+
+    def test_decision_gate_rejects_traversal_absolute_paths_self_reference_and_symlinks(self):
+        fake_repo = self.tmp / "fake-repo-sym"
+        adr_dir = fake_repo / "docs" / "adr"
+        adr_dir.mkdir(parents=True)
+        (adr_dir / "0004-ffmpeg-packaging-and-licensing.md").write_text("# Deferring\n", encoding="utf-8")
+        (adr_dir / "0099-real-decision.md").write_text("# Real Decision\n", encoding="utf-8")
+        # In-tree symlink aliasing the deferring doc AND symlink aliasing a real decision doc.
+        (adr_dir / "alias-to-0004.md").symlink_to("0004-ffmpeg-packaging-and-licensing.md")
+        (adr_dir / "alias-to-0099.md").symlink_to("0099-real-decision.md")
+
         for bad_name in (
             "../../README.md",
             "/etc/passwd",
             "../0004-ffmpeg-packaging-and-licensing.md",
             "0004-ffmpeg-packaging-and-licensing.md",
+            "alias-to-0004.md",
+            "alias-to-0099.md",
             "nonexistent-decision.md",
         ):
             with self.subTest(bad_name=bad_name):
@@ -188,151 +217,418 @@ class LicenseAuditTests(unittest.TestCase):
                     "--ffmpeg-licence-adr", bad_name,
                     "--strict-publish",
                     "--json",
+                    repo_root=fake_repo,
                 )
                 self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
                 data = json.loads(res.stdout)
                 self.assertFalse(data["adr_0004"]["publish_allowed"])
 
-    def test_distinct_followup_decision_file_allows_publish(self):
-        # Create a minimal fake repo root with a distinct follow-up decision file under docs/adr/.
-        fake_repo = self.tmp / "fake-repo"
-        (fake_repo / "docs" / "adr").mkdir(parents=True)
-        (fake_repo / "docs" / "adr" / "0099-ffmpeg-distribution-decision.md").write_text("# Decision\n", encoding="utf-8")
-        res = self.run_audit(
+        # Real non-symlink follow-up decision file succeeds.
+        res_ok = self.run_audit(
             "--ffmpeg-config", "--enable-shared --enable-gpl --enable-libx264",
             "--ffmpeg-version", "9.0.2",
-            "--ffmpeg-licence-adr", "0099-ffmpeg-distribution-decision.md",
+            "--ffmpeg-licence-adr", "0099-real-decision.md",
             "--strict-publish",
             "--json",
             repo_root=fake_repo,
         )
-        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        data = json.loads(res.stdout)
-        self.assertEqual(data["ffmpeg"]["classification"]["tier"], "gplv2")
-        self.assertEqual(data["adr_0004"]["status"], "adr_decided")
-        self.assertTrue(data["adr_0004"]["publish_allowed"])
+        self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+        data_ok = json.loads(res_ok.stdout)
+        self.assertEqual(data_ok["adr_0004"]["status"], "adr_decided")
+        self.assertTrue(data_ok["adr_0004"]["publish_allowed"])
 
 
-class ShellScriptSyntaxAndReproducibilityTests(unittest.TestCase):
+class BundleVerificationAndReproducibilityTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = pathlib.Path(tmp.name)
+
+    def _make_valid_bundle_tree(self, root: pathlib.Path, *, leak_doctor_home: bool = False) -> pathlib.Path:
+        for sub in ("bin", "lib", "share/applications", "share/doc/zonda-ui"):
+            (root / sub).mkdir(parents=True, exist_ok=True)
+        (root / "lib" / "libavcodec.so.63").write_bytes(b"fake-avcodec")
+        (root / "lib" / "libavformat.so.63").write_bytes(b"fake-avformat")
+        (root / "share/applications/com.zonda.studio.desktop").write_text(
+            "[Desktop Entry]\nName=Zonda\nExec=/usr/bin/zonda-ui %U\n", encoding="utf-8"
+        )
+        for doc_name in (
+            "THIRD-PARTY-NOTICES.md",
+            "BLOOD-LICENSE.txt",
+            "BLOOD-THIRD-PARTY-NOTICES.md",
+            "UNICODE-LICENSE.txt",
+            "LICENSE-OFL-1.1.txt",
+            "LICENSE-Noto-COLRv1.txt",
+            "LICENSES-MANIFEST.md",
+            "LICENSES-MANIFEST.json",
+            "FFMPEG-BUILD-INFO.txt",
+        ):
+            (root / "share/doc/zonda-ui" / doc_name).write_text("clean notice\n", encoding="utf-8")
+
+        report_line = 'echo "$HOME leaked" > "$3"' if leak_doctor_home else 'echo "clean redacted report" > "$3"'
+        write_exec(
+            root / "bin" / "zonda",
+            f"""#!/bin/sh
+if [ "$1" = "--version" ]; then echo "zonda 1.2.3"; exit 0; fi
+if [ "$1" = "--help" ]; then echo "help"; exit 0; fi
+if [ "$1" = "doctor" ] && [ "$2" = "--json" ]; then
+  echo '{{"system":{{}},"compositor":{{}},"gpu":{{}},"sound":{{}},"ffmpeg":{{}},"whisper":{{}},"agents":[],"daemon":{{}}}}'
+  exit 0
+fi
+if [ "$1" = "doctor" ] && [ "$2" = "--report" ]; then
+  {report_line}
+  exit 0
+fi
+exit 1
+""",
+        )
+        write_exec(root / "bin" / "zondad", "#!/bin/sh\nexit 0\n")
+        write_exec(root / "bin" / "zonda-ui", "#!/bin/sh\nexit 0\n")
+        return root
+
+    def _make_elf_tool_stubs(
+        self,
+        stub_dir: pathlib.Path,
+        bundle_lib: pathlib.Path,
+        *,
+        missing_bin_lib: bool = False,
+        missing_so_lib: bool = False,
+        require_ld_library_path_for_so: bool = True,
+    ) -> dict[str, str]:
+        stub_dir.mkdir(parents=True, exist_ok=True)
+        write_exec(
+            stub_dir / "readelf",
+            """#!/bin/sh
+target="$2"
+case "$target" in
+  */bin/*) echo ' 0x000000000000000f (RPATH) Library rpath: [$ORIGIN/../lib]' ;;
+  */lib/*) ;;
+esac
+exit 0
+""",
+        )
+        missing_bin_line = "\tlibmissing.so.1 => not found" if missing_bin_lib else ""
+        missing_so_line = "\tlibbroken.so.0 => not found" if missing_so_lib else ""
+        so_check = (
+            f'if [ "${{LD_LIBRARY_PATH:-}}" = "{bundle_lib}" ]; then '
+            f'echo "\tlibavcodec.so.63 => {bundle_lib}/libavcodec.so.63 (0x1)"; '
+            f'else echo "\tlibavcodec.so.63 => not found"; fi'
+            if require_ld_library_path_for_so
+            else f'echo "\tlibavcodec.so.63 => {bundle_lib}/libavcodec.so.63 (0x1)"'
+        )
+        write_exec(
+            stub_dir / "ldd",
+            f"""#!/bin/sh
+target="$1"
+case "$target" in
+  */bin/*)
+    echo "\tlibavcodec.so.63 => {bundle_lib}/libavcodec.so.63 (0x1)"
+    echo "\tlibc.so.6 => /usr/lib/libc.so.6 (0x2)"
+    {f'echo "{missing_bin_line}"' if missing_bin_line else ''}
+    ;;
+  */lib/libavformat.so.63)
+    {so_check}
+    {f'echo "{missing_so_line}"' if missing_so_line else ''}
+    ;;
+  */lib/*)
+    echo "\tlibc.so.6 => /usr/lib/libc.so.6 (0x2)"
+    ;;
+esac
+exit 0
+""",
+        )
+        env = os.environ.copy()
+        env["PATH"] = f"{stub_dir}:{env.get('PATH', '/usr/bin:/bin')}"
+        env["HOME"] = str(self.tmp / "clean-test-home")
+        return env
+
+    def test_verify_bundle_tree_passes_valid_tree_and_fails_on_missing_libs_or_dev_paths(self):
+        # 1. Valid tree passes (also proves sibling libavformat -> libavcodec needs LD_LIBRARY_PATH=lib).
+        ok_root = self._make_valid_bundle_tree(self.tmp / "ok-bundle")
+        env_ok = self._make_elf_tool_stubs(self.tmp / "stubs-ok", ok_root.resolve() / "lib")
+        res_ok = subprocess.run(
+            [
+                str(VERIFY_TREE),
+                "--root", str(ok_root),
+                "--expected-version", "1.2.3",
+                "--forbidden-home", "/home/buildbot",
+                "--forbidden-repo", "/workspace/zonda",
+                "--check-user", "zondatest",
+            ],
+            env=env_ok,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+
+        # 2. Missing shared library on binary fails non-zero.
+        env_miss_bin = self._make_elf_tool_stubs(
+            self.tmp / "stubs-miss-bin", ok_root.resolve() / "lib", missing_bin_lib=True
+        )
+        res_mb = subprocess.run(
+            [str(VERIFY_TREE), "--root", str(ok_root), "--expected-version", "1.2.3"],
+            env=env_miss_bin,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(res_mb.returncode, 0)
+        self.assertIn("libmissing.so.1", res_mb.stderr)
+
+        # 3. Missing shared library on bundled .so fails non-zero.
+        env_miss_so = self._make_elf_tool_stubs(
+            self.tmp / "stubs-miss-so", ok_root.resolve() / "lib", missing_so_lib=True
+        )
+        res_ms = subprocess.run(
+            [str(VERIFY_TREE), "--root", str(ok_root), "--expected-version", "1.2.3"],
+            env=env_miss_so,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(res_ms.returncode, 0)
+        self.assertIn("libbroken.so.0", res_ms.stderr)
+
+        # 4. Developer path in staged docs/metadata fails non-zero.
+        doc_leak = self._make_valid_bundle_tree(self.tmp / "doc-leak")
+        (doc_leak / "share/doc/zonda-ui/LICENSES-MANIFEST.md").write_text(
+            "built in /home/dev/zonda\n", encoding="utf-8"
+        )
+        env_dl = self._make_elf_tool_stubs(self.tmp / "stubs-dl", doc_leak.resolve() / "lib")
+        res_dl = subprocess.run(
+            [str(VERIFY_TREE), "--root", str(doc_leak), "--expected-version", "1.2.3"],
+            env=env_dl,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(res_dl.returncode, 0)
+        self.assertIn("/home/", res_dl.stderr)
+
+        # 5. Developer path embedded in binary ELF strings fails non-zero.
+        elf_leak = self._make_valid_bundle_tree(self.tmp / "elf-leak")
+        with (elf_leak / "bin" / "zondad").open("a", encoding="utf-8") as f:
+            f.write("# /home/runner/work/zonda/zonda/secret_build_path.c\n")
+        env_el = self._make_elf_tool_stubs(self.tmp / "stubs-el", elf_leak.resolve() / "lib")
+        res_el = subprocess.run(
+            [str(VERIFY_TREE), "--root", str(elf_leak), "--expected-version", "1.2.3"],
+            env=env_el,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(res_el.returncode, 0)
+        self.assertIn("/home/runner/", res_el.stderr)
+
+        # 6. Doctor report leaking HOME fails non-zero.
+        rpt_leak = self._make_valid_bundle_tree(self.tmp / "rpt-leak", leak_doctor_home=True)
+        env_rl = self._make_elf_tool_stubs(self.tmp / "stubs-rl", rpt_leak.resolve() / "lib")
+        res_rl = subprocess.run(
+            [str(VERIFY_TREE), "--root", str(rpt_leak), "--expected-version", "1.2.3"],
+            env=env_rl,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(res_rl.returncode, 0)
+        self.assertIn("leaked HOME", res_rl.stderr)
+
+    def test_stage_bundle_produces_bit_for_bit_identical_tar_zst_across_umasks(self):
+        # Exercises the real packaging/linux/stage-bundle.sh end-to-end with lightweight ELF stubs
+        # so the test runs even on hosts without patchelf installed.
+        fake_sys_lib = self.tmp / "sys-lib"
+        fake_sys_lib.mkdir()
+        (fake_sys_lib / "libavcodec.so.63").write_bytes(b"fake-avcodec-payload")
+        (fake_sys_lib / "libc.so.6").write_bytes(b"fake-libc")
+
+        bin_dir = self.tmp / "built-bins"
+        doctor_json = json.dumps(
+            {
+                "ffmpeg": {
+                    "linked_version": "9.0.2",
+                    "linked_license": "GPL version 3 or later",
+                    "linked_configuration": "--enable-shared --enable-gpl --enable-version3 --enable-libx264",
+                    "linked_configuration_truncated": False,
+                }
+            }
+        )
+        write_exec(
+            bin_dir / "zonda_cli",
+            f"""#!/bin/sh
+if [ "$1" = "--version" ]; then echo "zonda 9.9.9"; exit 0; fi
+if [ "$1" = "doctor" ] && [ "$2" = "--json" ]; then printf '%s\\n' '{doctor_json}'; exit 0; fi
+exit 0
+""",
+        )
+        write_exec(bin_dir / "zondad", "#!/bin/sh\nexit 0\n")
+        write_exec(bin_dir / "zonda_ui", "#!/bin/sh\nexit 0\n")
+
+        stub_bin = self.tmp / "stage-stubs"
+        stub_bin.mkdir()
+        write_exec(stub_bin / "patchelf", "#!/bin/sh\nexit 0\n")
+        write_exec(
+            stub_bin / "readelf",
+            """#!/bin/sh
+case "$1" in
+  -d)
+    for f in "$@"; do
+      case "$f" in
+        */bin/*)
+          echo ' 0x0000000000000001 (NEEDED) Shared library: [libavcodec.so.63]'
+          echo ' 0x0000000000000001 (NEEDED) Shared library: [libc.so.6]'
+          echo ' 0x000000000000000f (RPATH) Library rpath: [$ORIGIN/../lib]'
+          ;;
+      esac
+    done
+    ;;
+  -VW)
+    echo '  0x0010:   Name: GLIBC_2.43  Flags: none  Version: 2'
+    echo '  0x0020:   Name: GLIBCXX_3.4.30  Flags: none  Version: 3'
+    ;;
+esac
+exit 0
+""",
+        )
+        write_exec(
+            stub_bin / "ldd",
+            f"""#!/bin/sh
+for f in "$@"; do
+  case "$f" in
+    */stage*/bin/*)
+      stage_lib="$(dirname "$(dirname "$f")")/lib"
+      if [ -f "$stage_lib/libavcodec.so.63" ]; then
+        echo "\tlibavcodec.so.63 => $stage_lib/libavcodec.so.63 (0x1)"
+      else
+        echo "\tlibavcodec.so.63 => {fake_sys_lib}/libavcodec.so.63 (0x1)"
+      fi
+      echo "\tlibc.so.6 => {fake_sys_lib}/libc.so.6 (0x2)"
+      ;;
+    *)
+      echo "\tlibc.so.6 => {fake_sys_lib}/libc.so.6 (0x2)"
+      ;;
+  esac
+done
+exit 0
+""",
+        )
+
+        env = os.environ.copy()
+        env["PATH"] = f"{stub_bin}:{env.get('PATH', '/usr/bin:/bin')}"
+        epoch = "1766800000"
+        archives: list[pathlib.Path] = []
+        for idx, mask in enumerate(("0022", "0002")):
+            stage_dir = self.tmp / f"stage-{idx}"
+            archive = self.tmp / f"zonda-{idx}.tar.zst"
+            res = subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    f'umask {mask} && "{STAGE_BUNDLE}" --bin-dir "{bin_dir}" --stage-dir "{stage_dir}" '
+                    f'--expected-version "9.9.9" --max-glibc "2.43" --source-date-epoch "{epoch}" '
+                    f'--archive "{archive}"',
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            archives.append(archive)
+            if idx == 0:
+                time.sleep(1.1)
+
+        self.assertEqual(sha256(archives[0]), sha256(archives[1]))
+
+    def test_verify_reproducible_compare_dir_handles_equal_diff_pass1_only_pass2_only_and_spaces(self):
+        # 1. Identical passes (including a filename with spaces) -> exit 0.
+        cmp_ok = self.tmp / "cmp-ok"
+        for p in ("pass1", "pass2"):
+            (cmp_ok / p / "stage/bin").mkdir(parents=True)
+            (cmp_ok / p / "release").mkdir(parents=True)
+            (cmp_ok / p / "stage/bin/zonda").write_bytes(b"same-bin")
+            (cmp_ok / p / "stage/bin/file with space.txt").write_text("same\n", encoding="utf-8")
+            (cmp_ok / p / "release/zonda.tar.zst").write_bytes(b"same-archive")
+
+        r_ok = subprocess.run(
+            [str(VERIFY_REPRO), "--compare-dir", str(cmp_ok)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+        self.assertIn("REPRODUCIBLE:", r_ok.stdout)
+
+        # 2. Differing content + pass-1-only file + pass-2-only file -> exit 1 naming all three.
+        (cmp_ok / "pass2/stage/bin/zonda").write_bytes(b"changed-bin")
+        (cmp_ok / "pass1/stage/only1.txt").write_text("only in pass 1\n", encoding="utf-8")
+        (cmp_ok / "pass2/stage/only2.txt").write_text("only in pass 2\n", encoding="utf-8")
+
+        r_diff = subprocess.run(
+            [str(VERIFY_REPRO), "--compare-dir", str(cmp_ok)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(r_diff.returncode, 1, r_diff.stdout + r_diff.stderr)
+        self.assertIn("DIFF stage/bin/zonda:", r_diff.stderr)
+        self.assertIn("ONLY IN PASS 1: stage/only1.txt", r_diff.stderr)
+        self.assertIn("ONLY IN PASS 2: stage/only2.txt", r_diff.stderr)
+
+    @unittest.skipUnless(shutil.which("mksquashfs"), "mksquashfs not installed")
+    def test_appimage_reproducible_across_umasks_and_handles_relative_out(self):
+        stage = self.tmp / "appimage-stage"
+        for sub in ("bin", "lib", "share/applications", "share/icons/hicolor/256x256/apps", "share/doc/zonda-ui"):
+            (stage / sub).mkdir(parents=True)
+        write_exec(stage / "bin" / "zonda-ui", "#!/bin/sh\necho ok\n")
+        shutil.copy(REPO / "packaging/linux/com.zonda.studio.desktop", stage / "share/applications/")
+        shutil.copy(
+            REPO / "packaging/icons/hicolor/256x256/apps/zonda-ui.png",
+            stage / "share/icons/hicolor/256x256/apps/zonda-ui.png",
+        )
+        (stage / "lib" / "libavcodec.so.63").write_bytes(b"stub-lib")
+
+        runtime = self.tmp / "runtime"
+        write_exec(runtime, "#!/bin/sh\nexit 0\n")
+
+        epoch = "1766800000"
+        r1 = subprocess.run(
+            [
+                "bash",
+                "-c",
+                f'umask 0022 && "{BUILD_APPIMAGE}" --stage-dir "{stage}" --runtime "{runtime}" '
+                f'--source-date-epoch "{epoch}" --out "Zonda-rel.AppImage"',
+            ],
+            cwd=self.tmp,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+
+        time.sleep(1.1)
+
+        out2 = self.tmp / "Zonda-abs.AppImage"
+        r2 = subprocess.run(
+            [
+                "bash",
+                "-c",
+                f'umask 0002 && "{BUILD_APPIMAGE}" --stage-dir "{stage}" --runtime "{runtime}" '
+                f'--source-date-epoch "{epoch}" --out "{out2}"',
+            ],
+            cwd=self.tmp,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        self.assertEqual(sha256(self.tmp / "Zonda-rel.AppImage"), sha256(out2))
+
     def test_all_packaging_shell_scripts_parse_cleanly(self):
         for script in sorted((REPO / "packaging" / "linux").glob("*.sh")):
             with self.subTest(script=script.name):
                 res = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True, check=False)
                 self.assertEqual(res.returncode, 0, res.stderr)
-
-    def test_tar_zstd_archive_reproducible_across_different_umasks(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = pathlib.Path(td)
-            epoch = "1766800000"
-            archives: list[pathlib.Path] = []
-            for idx, mask in enumerate((0o022, 0o002)):
-                stage = root / f"stage-{idx}"
-                old_mask = os.umask(mask)
-                try:
-                    for sub in ("bin", "lib", "share/doc/zonda-ui"):
-                        (stage / sub).mkdir(parents=True)
-                    (stage / "bin" / "zonda").write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
-                    (stage / "bin" / "zonda").chmod(0o755)
-                    (stage / "lib" / "libavcodec.so.63").write_bytes(b"stub")
-                    (stage / "lib" / "libavcodec.so.63").chmod(0o644)
-                    (stage / "share/doc/zonda-ui/LICENSES-MANIFEST.md").write_text("# Manifest\n", encoding="utf-8")
-                    # Normalize modes and mtimes exactly as stage-bundle.sh does.
-                    subprocess.run(
-                        [
-                            "bash",
-                            "-c",
-                            (
-                                f'umask 0022 && find "{stage}" -type d -exec chmod 0755 {{}} + && '
-                                f'chmod 0644 "{stage}/share/doc/zonda-ui"/* && '
-                                f'find "{stage}" -exec touch -h -d "@{epoch}" {{}} + && '
-                                f'tar --sort=name --format=gnu --owner=0 --group=0 --numeric-owner '
-                                f'--mtime="@{epoch}" -cf - -C "{stage}" bin lib share '
-                                f'| zstd -q -19 -T1 -f -o "{root}/out-{idx}.tar.zst"'
-                            ),
-                        ],
-                        check=True,
-                    )
-                    archives.append(root / f"out-{idx}.tar.zst")
-                finally:
-                    os.umask(old_mask)
-                if idx == 0:
-                    time.sleep(1.1)
-            self.assertEqual(sha256(archives[0]), sha256(archives[1]))
-
-    @unittest.skipUnless(shutil.which("mksquashfs"), "mksquashfs not installed")
-    def test_appimage_reproducible_across_umasks_and_handles_relative_out(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = pathlib.Path(td)
-            stage = root / "stage"
-            for sub in ("bin", "lib", "share/applications", "share/icons/hicolor/256x256/apps", "share/doc/zonda-ui"):
-                (stage / sub).mkdir(parents=True)
-            zonda_ui = stage / "bin" / "zonda-ui"
-            zonda_ui.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
-            zonda_ui.chmod(0o755)
-            shutil.copy(REPO / "packaging/linux/com.zonda.studio.desktop", stage / "share/applications/")
-            shutil.copy(
-                REPO / "packaging/icons/hicolor/256x256/apps/zonda-ui.png",
-                stage / "share/icons/hicolor/256x256/apps/zonda-ui.png",
-            )
-            (stage / "lib" / "libavcodec.so.63").write_bytes(b"stub-lib")
-
-            runtime = root / "runtime"
-            runtime.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-            runtime.chmod(0o755)
-
-            epoch = "1766800000"
-            # Run 1: umask 0022, relative --out filename without `/` (regression test for exit 127).
-            r1 = subprocess.run(
-                [
-                    "bash",
-                    "-c",
-                    f'umask 0022 && "{BUILD_APPIMAGE}" --stage-dir "{stage}" --runtime "{runtime}" '
-                    f'--source-date-epoch "{epoch}" --out "Zonda-rel.AppImage"',
-                ],
-                cwd=root,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
-
-            time.sleep(1.1)
-
-            # Run 2: umask 0002, different timestamp on clock, absolute --out path.
-            out2 = root / "Zonda-abs.AppImage"
-            r2 = subprocess.run(
-                [
-                    "bash",
-                    "-c",
-                    f'umask 0002 && "{BUILD_APPIMAGE}" --stage-dir "{stage}" --runtime "{runtime}" '
-                    f'--source-date-epoch "{epoch}" --out "{out2}"',
-                ],
-                cwd=root,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
-            self.assertEqual(sha256(root / "Zonda-rel.AppImage"), sha256(out2))
-
-    def test_container_script_uses_bundle_ld_library_path_for_so_probes_and_checks_dev_paths(self):
-        script_text = TEST_CONTAINERS.read_text(encoding="utf-8")
-        self.assertIn('LD_LIBRARY_PATH="${lib_real}" ldd "${libf}"', script_text)
-        self.assertIn('"/home/"', script_text)
-        self.assertIn("strings -n 8", script_text)
-        self.assertIn("pacman -Syu", script_text)
-
-    def test_verify_reproducible_reports_pass1_and_pass2_only_differences(self):
-        verify_script = REPO / "packaging" / "linux" / "verify-reproducible.sh"
-        script_text = verify_script.read_text(encoding="utf-8")
-        self.assertIn("ONLY IN PASS 1:", script_text)
-        self.assertIn("ONLY IN PASS 2:", script_text)
-        self.assertIn('WORK_DIR="$(realpath -m "${KEEP_DIR}")"', script_text)
-        self.assertIn("-print0 | LC_ALL=C sort -z | xargs -0", script_text)
-
-    def test_fetch_harfbuzz_maps_file_prefix_to_prevent_host_path_leaks(self):
-        hb_text = (REPO / "tools" / "fetch-harfbuzz").read_text(encoding="utf-8")
-        self.assertIn("-ffile-prefix-map=", hb_text)
 
 
 if __name__ == "__main__":

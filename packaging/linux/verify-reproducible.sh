@@ -23,6 +23,7 @@ BIN_DIR="${REPO_ROOT}/out"
 RUNTIME_BIN=""
 SKIP_COMPILE=0
 KEEP_DIR=""
+COMPARE_DIR=""
 SOURCE_DATE_EPOCH_ARG="${SOURCE_DATE_EPOCH:-}"
 MAX_GLIBC=""
 
@@ -30,6 +31,7 @@ usage() {
   cat <<'EOF'
 Usage: verify-reproducible.sh [options]
   --skip-compile               Reuse prebuilt binaries from --bin-dir; verify staging, .tar.zst, and AppImage reproducibility
+  --compare-dir <dir>          Skip build/stage and compare existing <dir>/pass1 vs <dir>/pass2 trees directly
   --bin-dir <dir>              Prebuilt binary directory (with --skip-compile; default: out)
   --runtime <file>             Optional AppImage type2-runtime binary to also verify AppImage reproducibility
   --max-glibc <ver>            Pass through to stage-bundle.sh
@@ -41,6 +43,7 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --skip-compile) SKIP_COMPILE=1; shift ;;
+    --compare-dir) COMPARE_DIR="$2"; shift 2 ;;
     --bin-dir) BIN_DIR="$2"; shift 2 ;;
     --runtime) RUNTIME_BIN="$2"; shift 2 ;;
     --max-glibc) MAX_GLIBC="$2"; shift 2 ;;
@@ -51,22 +54,30 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ -z "${SOURCE_DATE_EPOCH_ARG}" ]]; then
-  SOURCE_DATE_EPOCH_ARG="$(git -C "${REPO_ROOT}" log -1 --format=%ct HEAD)"
-fi
-export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH_ARG}"
-
-if [[ -n "${KEEP_DIR}" ]]; then
-  WORK_DIR="$(realpath -m "${KEEP_DIR}")"
-  mkdir -p "${WORK_DIR}"
-  rm -rf "${WORK_DIR}/pass1" "${WORK_DIR}/pass2" "${WORK_DIR}/pass1.sha256" "${WORK_DIR}/pass2.sha256"
+if [[ -n "${COMPARE_DIR}" ]]; then
+  WORK_DIR="$(realpath -m "${COMPARE_DIR}")"
+  [[ -d "${WORK_DIR}/pass1" && -d "${WORK_DIR}/pass2" ]] \
+    || { echo "error: --compare-dir must contain pass1/ and pass2/" >&2; exit 2; }
 else
-  WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/zonda-repro.XXXXXX")"
-  trap 'rm -rf "${WORK_DIR}"' EXIT
+  if [[ -z "${SOURCE_DATE_EPOCH_ARG}" ]]; then
+    SOURCE_DATE_EPOCH_ARG="$(git -C "${REPO_ROOT}" log -1 --format=%ct HEAD)"
+  fi
+  export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH_ARG}"
+
+  if [[ -n "${KEEP_DIR}" ]]; then
+    WORK_DIR="$(realpath -m "${KEEP_DIR}")"
+    mkdir -p "${WORK_DIR}"
+    rm -rf "${WORK_DIR}/pass1" "${WORK_DIR}/pass2" "${WORK_DIR}/pass1.sha256" "${WORK_DIR}/pass2.sha256"
+  else
+    WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/zonda-repro.XXXXXX")"
+    trap 'rm -rf "${WORK_DIR}"' EXIT
+  fi
 fi
 
-VERSION="$(python3 "${REPO_ROOT}/scripts/release-changeset.py" version)"
-echo "Reproducibility check for Zonda ${VERSION} (commit $(git -C "${REPO_ROOT}" rev-parse --short HEAD), SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH})"
+if [[ -z "${COMPARE_DIR}" ]]; then
+  VERSION="$(python3 "${REPO_ROOT}/scripts/release-changeset.py" version)"
+  echo "Reproducibility check for Zonda ${VERSION} (commit $(git -C "${REPO_ROOT}" rev-parse --short HEAD), SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH})"
+fi
 
 compile_pass() {
   local pass="$1"
@@ -105,7 +116,9 @@ stage_pass() {
   fi
 }
 
-if [[ "${SKIP_COMPILE}" -eq 1 ]]; then
+if [[ -n "${COMPARE_DIR}" ]]; then
+  :
+elif [[ "${SKIP_COMPILE}" -eq 1 ]]; then
   stage_pass 1 "${BIN_DIR}"
   # Sleep 1s between passes to prove wall-clock time does not affect outputs.
   sleep 1

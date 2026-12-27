@@ -85,6 +85,7 @@ chmod 0755 "${RELEASE_MOUNT}"
 ARCHIVE_NAME="$(basename "${ARCHIVE}")"
 install -m 0644 "${ARCHIVE}" "${RELEASE_MOUNT}/${ARCHIVE_NAME}"
 install -m 0755 "${INSTALLER}" "${RELEASE_MOUNT}/install-linux.sh"
+install -m 0755 "${SCRIPT_DIR}/verify-bundle-tree.sh" "${RELEASE_MOUNT}/verify-bundle-tree.sh"
 APPIMAGE_NAME=""
 if [[ -n "${APPIMAGE}" ]]; then
   APPIMAGE_NAME="$(basename "${APPIMAGE}")"
@@ -169,104 +170,15 @@ chmod 0700 "${XDG_RUNTIME_DIR}"
 check_tree() {
   local label="$1"
   local root="$2"
-  local lib_real
-  lib_real="$(realpath "${root}/lib")"
-
-  log "${label}: checking RPATH and ldd for bin/* and lib/*"
-  for bin in zonda zondad zonda-ui; do
-    local bpath="${root}/bin/${bin}"
-    [[ -x "${bpath}" ]] || die "${label}: missing executable ${bpath}"
-    local rpath
-    rpath="$(readelf -d "${bpath}" | sed -n 's/.*(\(RPATH\|RUNPATH\)).*\[\(.*\)\]/\2/p')"
-    [[ "${rpath}" == '$ORIGIN/../lib' ]] || die "${label}: ${bin} unexpected RPATH/RUNPATH '${rpath}'"
-
-    while read -r name arrow path rest; do
-      [[ "${arrow}" == "=>" ]] || continue
-      if [[ "${path}" == "not" ]]; then
-        die "${label}: ${bin} is missing shared library ${name}"
-      fi
-      if [[ -e "${lib_real}/${name}" ]]; then
-        local resolved
-        resolved="$(realpath "${path}")"
-        [[ "${resolved}" == "${lib_real}/${name}" ]] \
-          || die "${label}: ${bin} resolved ${name} to ${resolved} instead of bundled ${lib_real}/${name}"
-      fi
-    done < <(ldd "${bpath}")
-  done
-
-  # Bundled libraries have RPATH stripped (programs set DT_RPATH=$ORIGIN/../lib), so pass
-  # LD_LIBRARY_PATH="${lib_real}" only to this direct `.so` probe so sibling bundled libs resolve
-  # while any missing system dependency still fails with `=> not found`.
-  for libf in "${root}"/lib/*; do
-    [[ -f "${libf}" ]] || continue
-    local lrpath
-    lrpath="$(readelf -d "${libf}" | sed -n 's/.*(\(RPATH\|RUNPATH\)).*\[\(.*\)\]/\2/p')"
-    [[ -z "${lrpath}" ]] || die "${label}: $(basename "${libf}") has non-empty RPATH/RUNPATH '${lrpath}'"
-    if LD_LIBRARY_PATH="${lib_real}" ldd "${libf}" 2>/dev/null | grep -Fq "=> not found"; then
-      die "${label}: $(basename "${libf}") has unresolved dependencies: $(LD_LIBRARY_PATH="${lib_real}" ldd "${libf}" | grep -F 'not found')"
-    fi
-  done
-
-  log "${label}: checking required third-party notices and license manifests"
-  local doc="${root}/share/doc/zonda-ui"
-  for req in \
-    THIRD-PARTY-NOTICES.md \
-    BLOOD-LICENSE.txt \
-    BLOOD-THIRD-PARTY-NOTICES.md \
-    UNICODE-LICENSE.txt \
-    LICENSE-OFL-1.1.txt \
-    LICENSE-Noto-COLRv1.txt \
-    LICENSES-MANIFEST.md \
-    LICENSES-MANIFEST.json \
-    FFMPEG-BUILD-INFO.txt; do
-    [[ -s "${doc}/${req}" ]] || die "${label}: missing or empty license file ${doc}/${req}"
-  done
-
-  log "${label}: scanning metadata/docs and binaries for developer paths"
-  local dev_pats=("/home/" "/home/runner" "/__w/" "/.cache/zonda" "/Users/")
-  [[ -z "${FORBIDDEN_BUILD_HOME}" || "${FORBIDDEN_BUILD_HOME}" == "/" ]] || dev_pats+=("${FORBIDDEN_BUILD_HOME}")
-  [[ -z "${FORBIDDEN_BUILD_REPO}" || "${FORBIDDEN_BUILD_REPO}" == "/" ]] || dev_pats+=("${FORBIDDEN_BUILD_REPO}")
-  for pat in "${dev_pats[@]}"; do
-    if grep -rnF -- "${pat}" "${root}/share/applications" "${doc}" >/dev/null 2>&1; then
-      die "${label}: found developer path '${pat}' in staged metadata/docs"
-    fi
-  done
-  local elf_pats=("/home/runner/" "/__w/" "/.cache/zonda")
-  [[ -z "${FORBIDDEN_BUILD_HOME}" || "${FORBIDDEN_BUILD_HOME}" == "/" ]] || elf_pats+=("${FORBIDDEN_BUILD_HOME}")
-  [[ -z "${FORBIDDEN_BUILD_REPO}" || "${FORBIDDEN_BUILD_REPO}" == "/" ]] || elf_pats+=("${FORBIDDEN_BUILD_REPO}")
-  for elf in "${root}"/bin/* "${root}"/lib/*; do
-    [[ -f "${elf}" ]] || continue
-    for pat in "${elf_pats[@]}"; do
-      if strings -n 8 "${elf}" 2>/dev/null | grep -Fq -- "${pat}"; then
-        die "${label}: binary $(basename "${elf}") contains developer path '${pat}'"
-      fi
-    done
-  done
-
-  log "${label}: running binaries"
-  local ver
-  ver="$("${root}/bin/zonda" --version)"
-  log "${label}: zonda --version => ${ver}"
-  if [[ -n "${EXPECTED_VERSION}" && "${ver}" != "zonda ${EXPECTED_VERSION}" ]]; then
-    die "${label}: version mismatch: expected 'zonda ${EXPECTED_VERSION}', got '${ver}'"
-  fi
-  "${root}/bin/zonda" --help >/dev/null || die "${label}: zonda --help failed"
-  "${root}/bin/zondad" --help >/dev/null || die "${label}: zondad --help failed"
-  "${root}/bin/zonda-ui" --help >/dev/null || die "${label}: zonda-ui --help failed"
-
-  local doc_json
-  doc_json="$("${root}/bin/zonda" doctor --json)" || die "${label}: zonda doctor --json failed"
-  for key in '"system"' '"compositor"' '"gpu"' '"sound"' '"ffmpeg"' '"whisper"' '"agents"' '"daemon"'; do
-    [[ "${doc_json}" == *"${key}"* ]] || die "${label}: zonda doctor --json missing key ${key}"
-  done
-
-  local rpt="/tmp/zonda-doctor-${label}.md"
-  "${root}/bin/zonda" doctor --report "${rpt}" >/dev/null || die "${label}: zonda doctor --report failed"
-  [[ -s "${rpt}" ]] || die "${label}: doctor report is empty"
-  if grep -Fq "zondatest" "${rpt}" || grep -Fq "${HOME}" "${rpt}"; then
-    die "${label}: doctor report leaked personal path or username!"
-  fi
-  rm -f "${rpt}"
+  local args=(
+    --root "${root}"
+    --label "${DISTRO}:${label}"
+    --check-user "zondatest"
+  )
+  [[ -z "${EXPECTED_VERSION}" ]] || args+=(--expected-version "${EXPECTED_VERSION}")
+  [[ -z "${FORBIDDEN_BUILD_HOME}" ]] || args+=(--forbidden-home "${FORBIDDEN_BUILD_HOME}")
+  [[ -z "${FORBIDDEN_BUILD_REPO}" ]] || args+=(--forbidden-repo "${FORBIDDEN_BUILD_REPO}")
+  /release/verify-bundle-tree.sh "${args[@]}"
 }
 
 # --- Test 1: .tar.zst archive install, verify, uninstall ---

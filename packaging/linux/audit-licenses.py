@@ -239,6 +239,10 @@ def parse_ffmpeg_from_zonda(zonda_bin: str) -> dict[str, Any]:
     ff = data.get("ffmpeg")
     if not isinstance(ff, dict) or not ff.get("linked_version"):
         raise AuditError(f"--zonda-bin `{zonda_bin} doctor --json` did not report ffmpeg.linked_version")
+    if ff.get("linked_configuration_truncated"):
+        raise AuditError(
+            f"--zonda-bin `{zonda_bin} doctor --json` reported truncated FFmpeg configuration flags; refusing partial license audit"
+        )
     return {
         "source": "linked_binary (zonda doctor)",
         "version": str(ff.get("linked_version", "")),
@@ -460,9 +464,17 @@ def validate_decision_file(repo_root: pathlib.Path, adr_filename: str) -> tuple[
             f"`{DEFERRING_LICENCE_ADR}` defers the licensing decision; a distinct follow-up decision document is required",
         )
     adr_dir = (repo_root / "docs" / "adr").resolve()
-    candidate = (adr_dir / adr_filename).resolve()
+    candidate_raw = adr_dir / adr_filename
+    if candidate_raw.is_symlink():
+        return False, f"decision file `docs/adr/{adr_filename}` must be a regular file, not a symlink"
+    candidate = candidate_raw.resolve()
     if candidate.parent != adr_dir or not candidate.is_file():
         return False, f"decision file `docs/adr/{adr_filename}` does not exist"
+    if candidate.name == DEFERRING_LICENCE_ADR:
+        return (
+            False,
+            f"`{DEFERRING_LICENCE_ADR}` defers the licensing decision; a distinct follow-up decision document is required",
+        )
     return True, ""
 
 
