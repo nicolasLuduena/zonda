@@ -21,6 +21,7 @@ from pathlib import Path
 ALL_JOBS = (
     "pure",
     "apps_media",
+    "apps_kit",
     "apps_daemon_cli",
     "apps_ui",
     "programs",
@@ -55,13 +56,18 @@ LINUX_SETUP_PATTERNS = (
 
 MEDIA_PACKAGES = {
     "render",
+    "render_check",
     "text",
     "media_import",
     "mix",
+    "encode",
+    "encode_check",
     "export",
     "frames",
     "player",
+    "player_check",
 }
+KIT_PACKAGES = {"kit", "kit_gallery", "probe", "probe_demo"}
 DAEMON_CLI_PACKAGES = {"zondad", "zonda_cli", "mock_acp", "mock_media_tool"}
 UI_PACKAGES = {"zonda_ui"}
 RELEASE_BIN_PACKAGES = {"zondad", "zonda_cli", "zonda_ui"}
@@ -136,6 +142,7 @@ def compute_affected_jobs(
     pure_linux_closure = transitive_deps(pure_pkgs | {"zondad", "mock_acp"}, deps_by_pkg)
     pure_xp_closure = transitive_deps(pure_pkgs, deps_by_pkg)
     media_closure = transitive_deps(MEDIA_PACKAGES, deps_by_pkg)
+    kit_closure = transitive_deps(KIT_PACKAGES, deps_by_pkg)
     daemon_cli_closure = transitive_deps(DAEMON_CLI_PACKAGES, deps_by_pkg)
     ui_closure = transitive_deps(UI_PACKAGES | {"zondad", "mock_acp", "mock_media_tool"}, deps_by_pkg)
     cli_ui_closure = transitive_deps({"zonda_cli", "zonda_ui"}, deps_by_pkg)
@@ -161,6 +168,7 @@ def compute_affected_jobs(
             if any(p.search(path) for p in LINUX_SETUP_PATTERNS):
                 result["pure"] = True
                 result["apps_media"] = True
+                result["apps_kit"] = True
                 result["apps_daemon_cli"] = True
                 result["apps_ui"] = True
                 result["programs"] = True
@@ -173,6 +181,7 @@ def compute_affected_jobs(
         if path.startswith("vendor/"):
             result["pure"] = True  # zondad links render/ui
             result["apps_media"] = True
+            result["apps_kit"] = True
             result["apps_daemon_cli"] = True
             result["apps_ui"] = True
             result["programs"] = True
@@ -184,6 +193,7 @@ def compute_affected_jobs(
             result["pure"] = True
             result["cross_platform_pure"] = True
             result["apps_media"] = True
+            result["apps_kit"] = True
             result["apps_daemon_cli"] = True
             result["apps_ui"] = True
             result["programs"] = True
@@ -202,6 +212,8 @@ def compute_affected_jobs(
                     result["cross_platform_pure"] = True
                 if pkg_name in media_closure:
                     result["apps_media"] = True
+                if pkg_name in kit_closure:
+                    result["apps_kit"] = True
                 if pkg_name in daemon_cli_closure:
                     result["apps_daemon_cli"] = True
                 if pkg_name in ui_closure:
@@ -216,6 +228,7 @@ def compute_affected_jobs(
 
         if path == "tools/ci-test":
             result["apps_media"] = True
+            result["apps_kit"] = True
             result["apps_daemon_cli"] = True
             result["apps_ui"] = True
             result["programs"] = True
