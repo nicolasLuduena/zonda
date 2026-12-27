@@ -21,8 +21,8 @@ out/probe_demo --script harness/ui/scripts/demo.json --snap demo.png --tree demo
 | `--fps N` (60), `--scale 1\|2` (2) | frames per second, pixels per point |
 | `--realtime` | takes each frame when the real clock gets there, for what a daemon has to do in between |
 | `--settle` | up to three more layouts before saving |
-| `--size WxH` | the window in points; not in Rust |
-| `--keep-going` | a step whose element is missing becomes a warning in the tree; not in Rust |
+| `--size WxH` | the window in points |
+| `--keep-going` | a step whose element is missing becomes a warning in the tree |
 
 A time is in seconds, or `mark:NAME`, `mark:NAME+0.2`. The app gets every other argument, and all after `--`.
 The exit status is 1 when a script can't be played to its end or a file can't be saved.
@@ -42,9 +42,9 @@ name) or `x` and `y`. Without `type` an event is a tap.
 | `wheel` | `dx`, `dy` (which way the content moves), `phase`, `precise` |
 | `mark` | `name` |
 
-`wait_s` waits for an element to appear; `note` is a comment. Everything else that Rust knows (`scroll`,
-`resize`, `rotate`, `paste`, `focus_key`, double clicks, other buttons, a wheel with modifiers) is
-refused with a message. Add it in `apps/probe/script.blood` when a flow needs it.
+`wait_s` waits for an element to appear; `note` is a comment. Unsupported event types and inputs (`scroll`,
+`resize`, `rotate`, `paste`, `focus_key`, double clicks, other buttons, a wheel with modifiers) are
+refused with a message. Add them in `apps/probe/script.blood` when a flow needs them.
 
 ## Use it in an app
 
@@ -60,17 +60,15 @@ s.play("[{\"key\": \"btn-more\"}]")?
 assert s.get("menu-add")?.text == .Some("Add a layer")
 ```
 
-## What `compare-ui` reports
+## Driving a real window (`tools/desk`)
 
-By name: `missing`, `extra`, `renamed`, `moved`, `resized`, `clipped`, `reordered`, `parent`, `role`, `text`,
-`label`, `help`, `description`, `opacity`, `state`; and `window` and `warning`. Before the list it says
-which tolerances applied, how many numbers they covered, how many elements have no name, and which fields of a tree it
-doesn't compare. Colours, corners and text styles are among those: look at the pictures.
-
-An intended difference goes to `accepted/FLOW.json` in this folder, or the file after `--accept`:
+`probe` drives an app deterministically without a compositor (unit tests via `probe.Stage`, scripted
+snapshots via `--snap`, and element trees via `--tree`). For real-window GUI, input, sound, portal,
+and visual side-by-side checks on a private headless Sway screen, use `tools/desk`:
 
 ```
-[{"kind": "extra", "name": "btn-new-thing", "why": "Rust has no such button; see ADR 0012"}]
+tools/desk run TEST.desk --app out/zonda_ui --project DIR --out OUT
+tools/desk compare TEST.desk --project DIR --app-a a=CMD --app-b b=CMD --out OUT
 ```
 
-It is still printed, with the reason, and it fails once the difference is gone.
+See `AGENTS.md` for the full set of `.desk` script verbs and interactive `tools/desk start` commands.
