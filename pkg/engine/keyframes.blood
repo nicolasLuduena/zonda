@@ -1,0 +1,91 @@
+/// The keyframes of timed shapes: the commands that change them, and doing such a change again.
+namespace zonda.engine
+
+pub fn apply_keyframe_command(mut project: zonda.doc.Project, cmd: zonda.proto.Command) -> (zonda.proto.DiffOp, zonda.proto.DiffOp) fails { EngineError } {
+    try { cmd.validate()? } catch { e => fail .Proto(e) }
+    match cmd {
+        .SetTimedShapeKeyframe { composition_id, shape_id, property, at, value, interpolation } => {
+            let shape = shape_to_change(project, composition_id, shape_id)?
+            refuse_after_end(shape, at, "command.at")?
+            let old = shape.keyframes.key_at(property, at)
+            change_keyframe(mut project, composition_id, shape, property, old, .Some(zonda.doc.Keyframe { at, value, interpolation }))?
+        }
+        .UpdateTimedShapeKeyframe { composition_id, shape_id, property, at, value, interpolation } => {
+            let shape = shape_to_change(project, composition_id, shape_id)?
+            let old = keyframe_there(shape, property, at)?
+            let new = zonda.doc.Keyframe { at, value: value ?? old.value, interpolation: interpolation ?? old.interpolation }
+            change_keyframe(mut project, composition_id, shape, property, .Some(old), .Some(new))?
+        }
+        .MoveTimedShapeKeyframe { composition_id, shape_id, property, at, to } => {
+            let shape = shape_to_change(project, composition_id, shape_id)?
+            let old = keyframe_there(shape, property, at)?
+            refuse_after_end(shape, to, "command.to")?
+            if to != at && shape.keyframes.key_at(property, to) is .Some(_) { fail .DuplicateId { kind: "keyframe", id: keyframe_name(property, to) } }
+            change_keyframe(mut project, composition_id, shape, property, .Some(old), .Some(zonda.doc.Keyframe { at: to, value: old.value, interpolation: old.interpolation }))?
+        }
+        .RemoveTimedShapeKeyframe { composition_id, shape_id, property, at } => {
+            let shape = shape_to_change(project, composition_id, shape_id)?
+            let old = keyframe_there(shape, property, at)?
+            change_keyframe(mut project, composition_id, shape, property, .Some(old), .None)?
+        }
+        other => fail .Unsupported { reason: "command `${other.tag_name()}` is not a keyframe command" }
+    }
+}
+
+/// Does the change of a keyframe again, or takes it back when the op is the inverse one.
+pub fn replay_keyframe_op(mut project: zonda.doc.Project, op: zonda.proto.DiffOp) fails { EngineError } {
+    let .TimedShapeKeyframeChanged { composition_id, shape_id, property, old_keyframe, new_keyframe } = op else {
+        fail .Unsupported { reason: "replay for keyframe operation `${op.op_tag()}` is not implemented" }
+    }
+    try { op.validate()? } catch { e => fail .Proto(e) }
+    let .Some(shape) = timed_shape_of(project, composition_id, shape_id) else {
+        fail .CorruptHistory { reason: "cannot replay TimedShapeKeyframeChanged: timed shape not found" }
+    }
+    // A shape is unlocked whenever this happens, so a locked one isn't the shape that the history knows.
+    if shape.locked { fail .CorruptHistory { reason: "cannot replay TimedShapeKeyframeChanged: timed shape is locked" } }
+    let done = try change_keyframe(mut project, composition_id, shape, property, old_keyframe, new_keyframe)
+    if done is .Err(e) { fail .CorruptHistory { reason: "cannot replay TimedShapeKeyframeChanged: ${e.message()}" } }
+}
+
+/// Swaps one keyframe of `shape` for another, and says so. Nothing changes when the shape can't be so.
+priv fn change_keyframe(
+    mut project: zonda.doc.Project, composition_id: str, shape: zonda.doc.TimedShapeLayer, property: zonda.doc.ShapeProperty,
+    old: Option<zonda.doc.Keyframe<zonda.doc.KeyframeValue>>, new: Option<zonda.doc.Keyframe<zonda.doc.KeyframeValue>>,
+) -> (zonda.proto.DiffOp, zonda.proto.DiffOp) fails { EngineError } {
+    let changed = shape.clone()
+    let duration = e4_timeline_duration(project, composition_id)?
+    try {
+        changed.keyframes.swap_key(property, old, new)?
+        let _ = changed.validate(duration, project.variables)?
+    } catch { e => fail .Doc(e) }
+    let shapes = [if one.id == shape.id { changed.clone() } else { one.clone() } for one in project.timed_shapes_for(composition_id)]
+    project.timed_shapes.insert(composition_id.clone(), move shapes)
+    (
+        .TimedShapeKeyframeChanged { composition_id: composition_id.clone(), shape_id: shape.id.clone(), property, old_keyframe: old, new_keyframe: new },
+        .TimedShapeKeyframeChanged { composition_id: composition_id.clone(), shape_id: shape.id.clone(), property, old_keyframe: new, new_keyframe: old },
+    )
+}
+
+priv fn timed_shape_of(project: zonda.doc.Project, composition_id: str, shape_id: str) -> Option<zonda.doc.TimedShapeLayer> {
+    for shape in project.timed_shapes_for(composition_id) { if shape.id == shape_id { return .Some(shape.clone()) } }
+    .None
+}
+
+priv fn shape_to_change(project: zonda.doc.Project, composition_id: str, shape_id: str) -> zonda.doc.TimedShapeLayer fails { EngineError } {
+    let _ = e4_timeline_duration(project, composition_id)?
+    let .Some(shape) = timed_shape_of(project, composition_id, shape_id) else { fail .NotFound { kind: "timed_shape", id: shape_id.clone() } }
+    if shape.locked { fail .LayerLocked { layer_id: shape_id.clone() } }
+    shape
+}
+
+priv fn keyframe_there(shape: zonda.doc.TimedShapeLayer, property: zonda.doc.ShapeProperty, at: zonda.time.Ticks) -> zonda.doc.Keyframe<zonda.doc.KeyframeValue> fails { EngineError } {
+    let .Some(key) = shape.keyframes.key_at(property, at) else { fail .NotFound { kind: "keyframe", id: keyframe_name(property, at) } }
+    key
+}
+
+priv fn keyframe_name(property: zonda.doc.ShapeProperty, at: zonda.time.Ticks) -> str { "${property.as_str()} at ${at.as_i64()}" }
+
+/// Trimming leaves keyframes after the end of a shape, and they can still be changed there, but none is put there.
+priv fn refuse_after_end(shape: zonda.doc.TimedShapeLayer, at: zonda.time.Ticks, field: str) fails { EngineError } {
+    if at > shape.duration { fail .Doc(.InvalidField { field: field.clone(), reason: "keyframe tick is after the end of the shape, ${shape.duration.as_i64()} ticks from its start" }) }
+}

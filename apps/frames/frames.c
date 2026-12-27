@@ -1,18 +1,17 @@
 // C23 FFmpeg random-access & sequential video frame decoder, display orientation/SAR geometry,
 // planar YUV420P->RGBA8 conversion, and recycled 3-buffer async FrameHandoff for `frames`.
 // Ported from `crates/zonda-media/src/{decode.rs, display.rs, handoff.rs}`.
-#define _GNU_SOURCE
 #if defined(__clang__)
 #pragma STDC FP_CONTRACT OFF
 #elif defined(__GNUC__)
 #pragma GCC optimize("fp-contract=off")
 #endif
 
+#include "../platform_compat.h"
+
 #include <errno.h>
-#include <fcntl.h>
 #include <limits.h>
 #include <math.h>
-#include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -20,9 +19,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <time.h>
-#include <unistd.h>
 
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
@@ -109,12 +105,12 @@ typedef struct FramesHandoffStatsRaw {
     uint64_t pool_len;
 } FramesHandoffStatsRaw;
 
-static pthread_once_t g_ffmpeg_init_once = PTHREAD_ONCE_INIT;
+static zonda_once_t g_ffmpeg_init_once = ZONDA_ONCE_INIT;
 static void do_ffmpeg_init(void) {
     av_log_set_level(AV_LOG_QUIET);
 }
 static void ensure_ffmpeg_initialized(void) {
-    pthread_once(&g_ffmpeg_init_once, do_ffmpeg_init);
+    zonda_once(&g_ffmpeg_init_once, do_ffmpeg_init);
 }
 
 static void set_err(uint8_t *buf, size_t cap, const char *msg) {
@@ -180,20 +176,20 @@ static int validate_regular_media_file(
         set_err(err_buf, err_cap, "out of memory");
         return FRAMES_ERR_OPEN_FAILED;
     }
-    struct stat lst;
-    if (lstat(path, &lst) != 0) {
+    zonda_file_id lst;
+    if (zonda_lstat_utf8(path, &lst) != 0) {
         int e = errno;
         if (out_errno) *out_errno = e;
         set_err(err_buf, err_cap, strerror(e));
         free(path);
         return FRAMES_ERR_IO;
     }
-    if (S_ISLNK(lst.st_mode)) {
+    if (lst.is_symlink) {
         set_err(err_buf, err_cap, "symlinked media files are refused");
         free(path);
         return FRAMES_ERR_OPEN_FAILED;
     }
-    if (!S_ISREG(lst.st_mode) || lst.st_size <= 0) {
+    if (!lst.is_reg || lst.size <= 0) {
         set_err(err_buf, err_cap, "expected a non-empty regular video file");
         free(path);
         return FRAMES_ERR_OPEN_FAILED;
@@ -1711,12 +1707,12 @@ static bool handoff_slot_ensure_layout(HandoffSlot *slot, uint32_t w, uint32_t h
 typedef struct AsyncVideoDecoder {
     char *path;
     FramesProbeRaw probe;
-    pthread_t thread;
+    zonda_thread_t thread;
     bool thread_started;
 
     // Mailbox state
-    pthread_mutex_t mail_mu;
-    pthread_cond_t mail_cv;
+    zonda_mutex_t mail_mu;
+    zonda_cond_t mail_cv;
     bool has_pending;
     int64_t pending_target;
     enum DecodeReqKind pending_kind;
@@ -1730,7 +1726,7 @@ typedef struct AsyncVideoDecoder {
     uint64_t wake_count;
 
     // 3-buffer recycled FrameHandoff state
-    pthread_mutex_t handoff_mu;
+    zonda_mutex_t handoff_mu;
     uint64_t next_seq;
     HandoffSlot *latest;
     HandoffSlot *pool_head;
@@ -1741,17 +1737,17 @@ typedef struct AsyncVideoDecoder {
 } AsyncVideoDecoder;
 
 static HandoffSlot *handoff_checkout(AsyncVideoDecoder *a) {
-    pthread_mutex_lock(&a->handoff_mu);
+    zonda_mutex_lock(&a->handoff_mu);
     HandoffSlot *slot = a->pool_head;
     if (slot) {
         a->pool_head = slot->next;
         slot->next = NULL;
         a->pool_len--;
         a->recycled_count++;
-        pthread_mutex_unlock(&a->handoff_mu);
+        zonda_mutex_unlock(&a->handoff_mu);
         return slot;
     }
-    pthread_mutex_unlock(&a->handoff_mu);
+    zonda_mutex_unlock(&a->handoff_mu);
 
     return calloc(1, sizeof(HandoffSlot));
 }
@@ -1759,7 +1755,7 @@ static HandoffSlot *handoff_checkout(AsyncVideoDecoder *a) {
 static void handoff_return_slot(AsyncVideoDecoder *a, HandoffSlot *slot) {
     if (!slot) return;
     HandoffSlot *to_free = NULL;
-    pthread_mutex_lock(&a->handoff_mu);
+    zonda_mutex_lock(&a->handoff_mu);
     if (a->pool_len < MAX_RECYCLED_BUFFERS) {
         slot->next = a->pool_head;
         a->pool_head = slot;
@@ -1767,12 +1763,12 @@ static void handoff_return_slot(AsyncVideoDecoder *a, HandoffSlot *slot) {
     } else {
         to_free = slot;
     }
-    pthread_mutex_unlock(&a->handoff_mu);
+    zonda_mutex_unlock(&a->handoff_mu);
     if (to_free) handoff_slot_free(to_free);
 }
 
 static void handoff_publish(AsyncVideoDecoder *a, HandoffSlot *slot) {
-    pthread_mutex_lock(&a->handoff_mu);
+    zonda_mutex_lock(&a->handoff_mu);
     uint64_t seq = a->next_seq++;
     slot->meta.seq = seq;
     a->published_count++;
@@ -1787,37 +1783,37 @@ static void handoff_publish(AsyncVideoDecoder *a, HandoffSlot *slot) {
             prev = NULL;
         }
     }
-    pthread_mutex_unlock(&a->handoff_mu);
+    zonda_mutex_unlock(&a->handoff_mu);
     if (prev) handoff_slot_free(prev);
 }
 
 static bool async_has_pending_or_shutdown(AsyncVideoDecoder *a) {
-    pthread_mutex_lock(&a->mail_mu);
+    zonda_mutex_lock(&a->mail_mu);
     bool res = a->has_pending || a->shutdown;
-    pthread_mutex_unlock(&a->mail_mu);
+    zonda_mutex_unlock(&a->mail_mu);
     return res;
 }
 
 static void async_set_error(AsyncVideoDecoder *a, const char *msg) {
-    pthread_mutex_lock(&a->mail_mu);
+    zonda_mutex_lock(&a->mail_mu);
     a->has_last_error = true;
     snprintf(a->last_error, sizeof(a->last_error), "%s", msg ? msg : "decode failed");
     a->wake_count++;
-    pthread_cond_broadcast(&a->mail_cv);
-    pthread_mutex_unlock(&a->mail_mu);
+    zonda_cond_broadcast(&a->mail_cv);
+    zonda_mutex_unlock(&a->mail_mu);
 }
 
 static void async_set_fatal_error(AsyncVideoDecoder *a, const char *msg) {
-    pthread_mutex_lock(&a->mail_mu);
+    zonda_mutex_lock(&a->mail_mu);
     if (!a->shutdown && !a->has_fatal_error) {
         a->has_fatal_error = true;
         snprintf(a->fatal_error, sizeof(a->fatal_error), "%s", msg ? msg : "fatal worker error");
         a->has_pending = false;
         a->in_flight = false;
         a->wake_count++;
-        pthread_cond_broadcast(&a->mail_cv);
+        zonda_cond_broadcast(&a->mail_cv);
     }
-    pthread_mutex_unlock(&a->mail_mu);
+    zonda_mutex_unlock(&a->mail_mu);
 }
 
 static void *async_worker_main(void *arg) {
@@ -1880,16 +1876,16 @@ static void *async_worker_main(void *arg) {
         int64_t target = 0;
         enum DecodeReqKind kind = REQ_SEEK;
 
-        pthread_mutex_lock(&a->mail_mu);
+        zonda_mutex_lock(&a->mail_mu);
         if (a->in_flight) {
             a->in_flight = false;
-            pthread_cond_broadcast(&a->mail_cv);
+            zonda_cond_broadcast(&a->mail_cv);
         }
         while (!a->shutdown && !a->has_pending) {
-            pthread_cond_wait(&a->mail_cv, &a->mail_mu);
+            zonda_cond_wait(&a->mail_cv, &a->mail_mu);
         }
         if (a->shutdown) {
-            pthread_mutex_unlock(&a->mail_mu);
+            zonda_mutex_unlock(&a->mail_mu);
             break;
         }
         target = a->pending_target;
@@ -1898,7 +1894,7 @@ static void *async_worker_main(void *arg) {
         a->in_flight = true;
         a->has_last_error = false;
         a->last_error[0] = '\0';
-        pthread_mutex_unlock(&a->mail_mu);
+        zonda_mutex_unlock(&a->mail_mu);
 
         int64_t clamped_target = target < 0 ? 0 : target;
         bool preempted = false;
@@ -2122,10 +2118,10 @@ static void *async_worker_main(void *arg) {
                         handoff_publish(a, slot);
                         has_last_published_pts = true;
                         last_published_pts = current.pts;
-                        pthread_mutex_lock(&a->mail_mu);
+                        zonda_mutex_lock(&a->mail_mu);
                         a->wake_count++;
-                        pthread_cond_broadcast(&a->mail_cv);
-                        pthread_mutex_unlock(&a->mail_mu);
+                        zonda_cond_broadcast(&a->mail_cv);
+                        zonda_mutex_unlock(&a->mail_mu);
                     }
                 }
             }
@@ -2195,21 +2191,17 @@ int32_t frames_async_open(
     a->path = path;
     a->probe = probe_data;
     a->next_seq = 1;
-    pthread_mutex_init(&a->mail_mu, NULL);
-    pthread_condattr_t cattr;
-    pthread_condattr_init(&cattr);
-    pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
-    pthread_cond_init(&a->mail_cv, &cattr);
-    pthread_condattr_destroy(&cattr);
-    pthread_mutex_init(&a->handoff_mu, NULL);
+    zonda_mutex_init(&a->mail_mu);
+    zonda_cond_init(&a->mail_cv);
+    zonda_mutex_init(&a->handoff_mu);
 
-    int prc = pthread_create(&a->thread, NULL, async_worker_main, a);
+    int prc = zonda_thread_create(&a->thread, async_worker_main, a);
     if (prc != 0) {
         if (out_errno) *out_errno = prc;
         set_err(err_buf, err_cap, strerror(prc));
-        pthread_mutex_destroy(&a->handoff_mu);
-        pthread_cond_destroy(&a->mail_cv);
-        pthread_mutex_destroy(&a->mail_mu);
+        zonda_mutex_destroy(&a->handoff_mu);
+        zonda_cond_destroy(&a->mail_cv);
+        zonda_mutex_destroy(&a->mail_mu);
         free(a->path);
         free(a);
         return FRAMES_ERR_IO;
@@ -2221,9 +2213,9 @@ int32_t frames_async_open(
 }
 
 static void async_request(AsyncVideoDecoder *a, int64_t target, enum DecodeReqKind kind) {
-    pthread_mutex_lock(&a->mail_mu);
+    zonda_mutex_lock(&a->mail_mu);
     if (a->has_fatal_error) {
-        pthread_mutex_unlock(&a->mail_mu);
+        zonda_mutex_unlock(&a->mail_mu);
         return;
     }
     if (a->has_pending) {
@@ -2238,8 +2230,8 @@ static void async_request(AsyncVideoDecoder *a, int64_t target, enum DecodeReqKi
     a->pending_kind = eff;
     a->has_last_error = false;
     a->last_error[0] = '\0';
-    pthread_cond_broadcast(&a->mail_cv);
-    pthread_mutex_unlock(&a->mail_mu);
+    zonda_cond_broadcast(&a->mail_cv);
+    zonda_mutex_unlock(&a->mail_mu);
 }
 
 void frames_async_request_seek(uint64_t handle, int64_t target_ticks) {
@@ -2256,23 +2248,19 @@ uint32_t frames_async_wait_settled(uint64_t handle, uint64_t timeout_ms) {
     if (handle == 0) return 1u;
     AsyncVideoDecoder *a = (AsyncVideoDecoder *)(uintptr_t)handle;
 
-    struct timespec deadline;
-    clock_gettime(CLOCK_MONOTONIC, &deadline);
-    deadline.tv_sec += (time_t)(timeout_ms / 1000ULL);
-    deadline.tv_nsec += (long)((timeout_ms % 1000ULL) * 1000000ULL);
-    if (deadline.tv_nsec >= 1000000000L) {
-        deadline.tv_sec += 1;
-        deadline.tv_nsec -= 1000000000L;
-    }
+    uint64_t now = zonda_mono_ns();
+    uint64_t deadline_ns = (timeout_ms > (UINT64_MAX - now) / 1000000ULL)
+        ? UINT64_MAX
+        : now + timeout_ms * 1000000ULL;
 
-    pthread_mutex_lock(&a->mail_mu);
+    zonda_mutex_lock(&a->mail_mu);
     uint32_t settled = 0;
     for (;;) {
         if (a->shutdown || a->has_fatal_error || (!a->has_pending && !a->in_flight)) {
             settled = 1u;
             break;
         }
-        int r = pthread_cond_timedwait(&a->mail_cv, &a->mail_mu, &deadline);
+        int r = zonda_cond_timedwait_until_ns(&a->mail_cv, &a->mail_mu, deadline_ns);
         if (r != 0 && r != EINTR) {
             settled = (a->shutdown || a->has_fatal_error || (!a->has_pending && !a->in_flight))
                           ? 1u
@@ -2280,7 +2268,7 @@ uint32_t frames_async_wait_settled(uint64_t handle, uint64_t timeout_ms) {
             break;
         }
     }
-    pthread_mutex_unlock(&a->mail_mu);
+    zonda_mutex_unlock(&a->mail_mu);
     return settled;
 }
 
@@ -2300,20 +2288,20 @@ uint32_t frames_async_try_take_newer(
     if (handle == 0 || !out_meta) return 0u;
     AsyncVideoDecoder *a = (AsyncVideoDecoder *)(uintptr_t)handle;
 
-    pthread_mutex_lock(&a->handoff_mu);
+    zonda_mutex_lock(&a->handoff_mu);
     if (!a->latest || a->latest->meta.seq <= uploaded_seq) {
-        pthread_mutex_unlock(&a->handoff_mu);
+        zonda_mutex_unlock(&a->handoff_mu);
         return 0u;
     }
     HandoffSlot *slot = a->latest;
     if (y_cap < slot->y_len || u_cap < slot->u_len || v_cap < slot->v_len ||
         (slot->y_len > 0 && !y_buf) || (slot->u_len > 0 && !u_buf) ||
         (slot->v_len > 0 && !v_buf)) {
-        pthread_mutex_unlock(&a->handoff_mu);
+        zonda_mutex_unlock(&a->handoff_mu);
         return 0u;
     }
     a->latest = NULL;
-    pthread_mutex_unlock(&a->handoff_mu);
+    zonda_mutex_unlock(&a->handoff_mu);
 
     // Copy planes outside `handoff_mu` so the worker thread is never stalled on memcpy,
     // then immediately return `slot` to the bounded pool.
@@ -2339,36 +2327,36 @@ void frames_async_stats(uint64_t handle, FramesHandoffStatsRaw *out_stats) {
     memset(out_stats, 0, sizeof(*out_stats));
     if (handle == 0) return;
     AsyncVideoDecoder *a = (AsyncVideoDecoder *)(uintptr_t)handle;
-    pthread_mutex_lock(&a->handoff_mu);
+    zonda_mutex_lock(&a->handoff_mu);
     out_stats->published_count = a->published_count;
     out_stats->overwritten_count = a->overwritten_count;
     out_stats->recycled_count = a->recycled_count;
     out_stats->pool_len = (uint64_t)a->pool_len;
-    pthread_mutex_unlock(&a->handoff_mu);
+    zonda_mutex_unlock(&a->handoff_mu);
 }
 
 uint64_t frames_async_coalesced_seeks(uint64_t handle) {
     if (handle == 0) return 0;
     AsyncVideoDecoder *a = (AsyncVideoDecoder *)(uintptr_t)handle;
-    pthread_mutex_lock(&a->mail_mu);
+    zonda_mutex_lock(&a->mail_mu);
     uint64_t n = a->coalesced_seeks;
-    pthread_mutex_unlock(&a->mail_mu);
+    zonda_mutex_unlock(&a->mail_mu);
     return n;
 }
 
 uint64_t frames_async_wake_count(uint64_t handle) {
     if (handle == 0) return 0;
     AsyncVideoDecoder *a = (AsyncVideoDecoder *)(uintptr_t)handle;
-    pthread_mutex_lock(&a->mail_mu);
+    zonda_mutex_lock(&a->mail_mu);
     uint64_t n = a->wake_count;
-    pthread_mutex_unlock(&a->mail_mu);
+    zonda_mutex_unlock(&a->mail_mu);
     return n;
 }
 
 int64_t frames_async_last_error(uint64_t handle, uint8_t *err_buf, size_t err_cap) {
     if (handle == 0) return -1;
     AsyncVideoDecoder *a = (AsyncVideoDecoder *)(uintptr_t)handle;
-    pthread_mutex_lock(&a->mail_mu);
+    zonda_mutex_lock(&a->mail_mu);
     const char *msg = NULL;
     if (a->has_fatal_error) {
         msg = a->fatal_error;
@@ -2386,16 +2374,16 @@ int64_t frames_async_last_error(uint64_t handle, uint8_t *err_buf, size_t err_ca
             out_len = 0;
         }
     }
-    pthread_mutex_unlock(&a->mail_mu);
+    zonda_mutex_unlock(&a->mail_mu);
     return out_len;
 }
 
 uint32_t frames_async_has_failed(uint64_t handle) {
     if (handle == 0) return 0u;
     AsyncVideoDecoder *a = (AsyncVideoDecoder *)(uintptr_t)handle;
-    pthread_mutex_lock(&a->mail_mu);
+    zonda_mutex_lock(&a->mail_mu);
     uint32_t res = a->has_fatal_error ? 1u : 0u;
-    pthread_mutex_unlock(&a->mail_mu);
+    zonda_mutex_unlock(&a->mail_mu);
     return res;
 }
 
@@ -2403,14 +2391,14 @@ void frames_async_destroy(uint64_t handle) {
     if (handle == 0) return;
     AsyncVideoDecoder *a = (AsyncVideoDecoder *)(uintptr_t)handle;
 
-    pthread_mutex_lock(&a->mail_mu);
+    zonda_mutex_lock(&a->mail_mu);
     a->shutdown = true;
     a->in_flight = false;
-    pthread_cond_broadcast(&a->mail_cv);
-    pthread_mutex_unlock(&a->mail_mu);
+    zonda_cond_broadcast(&a->mail_cv);
+    zonda_mutex_unlock(&a->mail_mu);
 
     if (a->thread_started) {
-        pthread_join(a->thread, NULL);
+        zonda_thread_join(a->thread);
         a->thread_started = false;
     }
 
@@ -2422,9 +2410,9 @@ void frames_async_destroy(uint64_t handle) {
         a->pool_head = next;
     }
 
-    pthread_mutex_destroy(&a->handoff_mu);
-    pthread_cond_destroy(&a->mail_cv);
-    pthread_mutex_destroy(&a->mail_mu);
+    zonda_mutex_destroy(&a->handoff_mu);
+    zonda_cond_destroy(&a->mail_cv);
+    zonda_mutex_destroy(&a->mail_mu);
     free(a->path);
     free(a);
 }
@@ -2718,35 +2706,77 @@ int32_t frames_test_make_long_h264_mp4(
     AVPacket *pkt = NULL;
     int ret = -1;
 
-    const AVCodec *enc = avcodec_find_encoder_by_name("libx264");
-    if (!enc) enc = avcodec_find_encoder(AV_CODEC_ID_H264);
-    if (!enc) goto cleanup;
-
     if (avformat_alloc_output_context2(&octx, NULL, "mp4", dst_path) < 0 || !octx) goto cleanup;
+
+    const AVCodec *cands[6];
+    size_t cand_count = 0;
+    const AVCodec *probe_list[] = {
+        avcodec_find_encoder_by_name("libx264"),
+        avcodec_find_encoder_by_name("libopenh264"),
+#if defined(__APPLE__)
+        avcodec_find_encoder_by_name("h264_videotoolbox"),
+#elif defined(_WIN32)
+        avcodec_find_encoder_by_name("h264_mf"),
+#endif
+        avcodec_find_encoder(AV_CODEC_ID_H264),
+    };
+    for (size_t i = 0; i < sizeof(probe_list) / sizeof(probe_list[0]); i++) {
+        const AVCodec *cand = probe_list[i];
+        if (!cand) continue;
+        bool dup = false;
+        for (size_t j = 0; j < cand_count; j++) {
+            if (cands[j] == cand || strcmp(cands[j]->name, cand->name) == 0) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup && cand_count < sizeof(cands) / sizeof(cands[0])) {
+            cands[cand_count++] = cand;
+        }
+    }
+    if (cand_count == 0) goto cleanup;
+
+    const AVCodec *enc = NULL;
+    for (size_t i = 0; i < cand_count; i++) {
+        const AVCodec *cand = cands[i];
+        AVCodecContext *try_ctx = avcodec_alloc_context3(cand);
+        if (!try_ctx) goto cleanup;
+        try_ctx->width = (int)width;
+        try_ctx->height = (int)height;
+        try_ctx->pix_fmt = AV_PIX_FMT_YUV420P;
+        try_ctx->time_base = (AVRational){ (int)fps_den, (int)fps_num };
+        try_ctx->framerate = (AVRational){ (int)fps_num, (int)fps_den };
+        try_ctx->gop_size = (int)fps_num;
+        try_ctx->max_b_frames = 0;
+        try_ctx->colorspace = AVCOL_SPC_BT709;
+        try_ctx->color_range = AVCOL_RANGE_MPEG;
+        if (octx->oformat->flags & AVFMT_GLOBALHEADER) {
+            try_ctx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+        }
+
+        AVDictionary *opts = NULL;
+        if (strcmp(cand->name, "libx264") == 0) {
+            av_dict_set(&opts, "preset", "ultrafast", 0);
+            av_dict_set(&opts, "crf", "23", 0);
+        } else {
+            try_ctx->bit_rate = 2000000;
+            if (strcmp(cand->name, "libopenh264") == 0) {
+                av_dict_set(&opts, "allow_skip_frames", "0", 0);
+            }
+        }
+        int or = avcodec_open2(try_ctx, cand, &opts);
+        av_dict_free(&opts);
+        if (or >= 0) {
+            enc = cand;
+            ectx = try_ctx;
+            break;
+        }
+        avcodec_free_context(&try_ctx);
+    }
+    if (!enc || !ectx) goto cleanup;
+
     AVStream *st = avformat_new_stream(octx, enc);
     if (!st) goto cleanup;
-
-    ectx = avcodec_alloc_context3(enc);
-    if (!ectx) goto cleanup;
-    ectx->width = (int)width;
-    ectx->height = (int)height;
-    ectx->pix_fmt = AV_PIX_FMT_YUV420P;
-    ectx->time_base = (AVRational){ (int)fps_den, (int)fps_num };
-    ectx->framerate = (AVRational){ (int)fps_num, (int)fps_den };
-    ectx->gop_size = (int)fps_num;
-    ectx->max_b_frames = 0;
-    ectx->colorspace = AVCOL_SPC_BT709;
-    ectx->color_range = AVCOL_RANGE_MPEG;
-    if (octx->oformat->flags & AVFMT_GLOBALHEADER) {
-        ectx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
-    }
-
-    AVDictionary *opts = NULL;
-    av_dict_set(&opts, "preset", "ultrafast", 0);
-    av_dict_set(&opts, "crf", "23", 0);
-    int or = avcodec_open2(ectx, enc, &opts);
-    av_dict_free(&opts);
-    if (or < 0) goto cleanup;
 
     if (avcodec_parameters_from_context(st->codecpar, ectx) < 0) goto cleanup;
     st->time_base = ectx->time_base;
@@ -2835,7 +2865,7 @@ int32_t frames_test_corrupt_tail_from_sec(
         return -1;
     }
 
-    FILE *rf = fopen(src_path, "rb");
+    FILE *rf = zonda_fopen_utf8(src_path, "rb");
     if (!rf) {
         free(src_path);
         free(dst_path);
@@ -2886,7 +2916,7 @@ int32_t frames_test_corrupt_tail_from_sec(
         av_packet_unref(pkt);
     }
 
-    FILE *wf = fopen(dst_path, "wb");
+    FILE *wf = zonda_fopen_utf8(dst_path, "wb");
     if (!wf) goto cleanup;
     bool wrote = fwrite(bytes, 1, (size_t)fsize, wf) == (size_t)fsize;
     fclose(wf);
@@ -2913,7 +2943,7 @@ int32_t frames_test_symlink(
         free(l);
         return -1;
     }
-    int r = symlink(t, l);
+    int r = zonda_symlink_utf8(t, l);
     free(t);
     free(l);
     return r == 0 ? 0 : -1;
@@ -2924,7 +2954,7 @@ int64_t frames_test_realpath(
 ) {
     char *p = dup_path_bytes(path_ptr, path_len);
     if (!p) return -1;
-    char *resolved = realpath(p, NULL);
+    char *resolved = zonda_realpath_utf8(p);
     free(p);
     if (!resolved) return -1;
     size_t n = strlen(resolved);
@@ -2935,4 +2965,48 @@ int64_t frames_test_realpath(
     memcpy(out_buf, resolved, n);
     free(resolved);
     return (int64_t)n;
+}
+
+static size_t copy_cstr_bounded(const char *src, uint8_t *dst, size_t cap, bool *truncated) {
+    if (!src || !dst || cap == 0) return 0;
+    size_t n = strlen(src);
+    if (n > cap) {
+        if (truncated) *truncated = true;
+        n = cap;
+    }
+    memcpy(dst, src, n);
+    return n;
+}
+
+void frames_ffmpeg_runtime_info(
+    uint8_t *version_buf, size_t version_cap, size_t *out_version_len,
+    uint8_t *license_buf, size_t license_cap, size_t *out_license_len,
+    uint8_t *config_buf, size_t config_cap, size_t *out_config_len,
+    uint32_t *out_flags
+) {
+    bool truncated = false;
+    if (out_version_len) {
+        *out_version_len = copy_cstr_bounded(av_version_info(), version_buf, version_cap, &truncated);
+    }
+    if (out_license_len) {
+        *out_license_len = copy_cstr_bounded(avutil_license(), license_buf, license_cap, &truncated);
+    }
+    if (out_config_len) {
+        *out_config_len = copy_cstr_bounded(avutil_configuration(), config_buf, config_cap, &truncated);
+    }
+    uint32_t flags = 0;
+    if (avcodec_find_decoder(AV_CODEC_ID_H264) != NULL) flags |= 1u;
+    if (avcodec_find_encoder_by_name("libx264") != NULL) flags |= 2u;
+    if (avcodec_find_encoder_by_name("libx264") != NULL
+        || avcodec_find_encoder_by_name("libopenh264") != NULL
+        || avcodec_find_encoder(AV_CODEC_ID_H264) != NULL) {
+        flags |= 4u;
+    }
+    if (avcodec_find_encoder_by_name("aac") != NULL
+        || avcodec_find_encoder_by_name("libfdk_aac") != NULL
+        || avcodec_find_encoder(AV_CODEC_ID_AAC) != NULL) {
+        flags |= 8u;
+    }
+    if (truncated) flags |= 16u;
+    if (out_flags) *out_flags = flags;
 }

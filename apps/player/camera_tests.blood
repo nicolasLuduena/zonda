@@ -1,0 +1,127 @@
+/// A film seen by a camera in the window: the same picture as `render-frame`, in time for the next refresh.
+namespace player
+
+fn camera_key(at: i64, value: f32, interpolation: zonda.doc.Interpolation) -> zonda.doc.Keyframe<f32> { zonda.doc.Keyframe { at: ms(at), value, interpolation } }
+
+/// One by hand with each way of going on, and an unsteady hand on top.
+fn own_camera() -> zonda.doc.CameraMotion {
+    zonda.doc.CameraMotion {
+        keyframes: zonda.doc.CameraKeyframes {
+            x: [camera_key(0, -20.0f32, .EaseInOut), camera_key(700, 25.0f32, .Hold), camera_key(1100, 0.0f32, .Linear)]
+            y: [camera_key(0, 0.0f32, .Linear), camera_key(1500, 12.0f32, .Linear)]
+            scale: [camera_key(0, 1.2f32, .EaseIn), camera_key(800, 1.6f32, .EaseOut), camera_key(1500, 1.3f32, .Linear)]
+            rotation: [camera_key(0, -3.0f32, .CubicBezier { x1: 0.34f32, y1: 1.56f32, x2: 0.64f32, y2: 1.0f32 }), camera_key(1500, 4.0f32, .Linear)]
+        }
+        drift: .Some(zonda.doc.CameraDrift { seed: 7, amount: 0.03f32, period: ms(600) })
+    }
+}
+
+fn give_cameras(mut p: zonda.doc.Project, all: Vec<(Option<str>, zonda.doc.CameraMotion)>) fails { zonda.doc.DocError } {
+    let ext = zonda.doc.AppliedCameraExt {}
+    for (clip_id, camera) in all { ext.set("show", clip_id, .Some(camera.clone())) }
+    let .Some(value) = ext.to_ext_value()? else { return }
+    p.ext.insert(zonda.doc.CAMERA_EXT_NAMESPACE.clone(), value)
+    p.validate()?
+}
+
+test "what a camera sees is shown as render-frame draws it, while it plays and where one goes to" {
+    provide {
+        Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio
+    } {
+        let td = std.r#test.TempDir.with_prefix("film_camera")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let p = show(dir)?
+        let plain = p.clone()
+        let zoom = zonda.doc.CameraMotion { preset: .Some(zonda.doc.CameraPreset { kind: .ZoomIn, strength: 0.4f32 }) }
+        let pan = zonda.doc.CameraMotion { preset: .Some(zonda.doc.CameraPreset { kind: .PanLeft }), drift: .Some(zonda.doc.CameraDrift {}) }
+        give_cameras(mut p, [(.None, own_camera()), (.Some("q1"), zoom), (.Some("i1"), pan)])?
+        let sh = window()
+        let reference = Reference.open(dir, p)?
+        let view = FilmView.whole(320, 180)
+        let f = Film.open(p, dir, "show", SLOT, .Off, true)?
+        let worst: u8 = 0
+        assert f.pump(p, view, mut sh, START, HZ120)
+        f.play()
+        for i in 0u64..250 {
+            let _ = f.pump(p, view, mut sh, START + i * HZ120, HZ120)
+            worst = std.num.max(worst, render.compare_rgba_images(on_screen(mut f, sh)?, reference.at(dir, p, "show", f.position(), view)?)?.max_channel_delta)
+        }
+        assert worst == 0
+        f.pause()
+        // Back and forth, each moment twice: how one got there makes no difference.
+        let first: Vec<render.RgbaImageBuffer> = []
+        let stops = [350i64, 1199, 250, 600, 1040, 1599]
+        for round in 0u64..2 {
+            for k in 0..stops.len() {
+                f.seek(ms(stops[k]))
+                f.pump(p, view, mut sh, START, HZ120)
+                let seen = on_screen(mut f, sh)?
+                assert render.compare_rgba_images(seen, reference.at(dir, p, "show", ms(stops[k]), view)?)?.max_channel_delta == 0
+                if round == 0 { first.push(move seen) } else { assert render.compare_rgba_images(seen, first[k])?.max_channel_delta == 0 }
+            }
+        }
+        // The camera does something.
+        assert render.compare_rgba_images(first[0], reference.at(dir, plain, "show", ms(stops[0]), view)?)?.max_channel_delta > 50
+        f.close(mut sh)
+        reference.close()
+        sh.close()
+    }
+}
+
+test "a film with cameras is drawn in time for a screen of 120 Hz" {
+    provide {
+        Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio
+    } {
+        let td = std.r#test.TempDir.with_prefix("film_camera_pace")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let p = zonda.doc.Project.new("Pace", "2026-12-27T10:00:00Z")?
+        add_media(mut p, dir, "photo", "a2_sample_quad.png", .Image, 32, 32)?
+        let cameras: Vec<(Option<str>, zonda.doc.CameraMotion)> = [(.None, own_camera())]
+        let tracks: Vec<zonda.doc.Track> = []
+        for i in 0u64..4 {
+            let one = clip("p$i", "photo", 0, 3000, 0, 1, 1)?
+            one.transform = zonda.doc.Transform2D { x: 60.0f32 + 60.0f32 * i.to_f32(), y: 90.0f32, scale_x: 3.0f32, scale_y: 3.0f32, rotation_deg: 7.0f32 * i.to_f32() }
+            tracks.push(track("track$i", .Overlay, [one]))
+            cameras.push((.Some("p$i"), own_camera()))
+        }
+        add_timed(mut p, "show", 320, 180, 3000, tracks)?
+        for i in 0u64..3 {
+            p.add_timed_shape("show", box("box$i", ms(0), ms(3000)))?
+            p.add_timed_text("show", title("title$i", ms(0), ms(3000)))?
+        }
+        give_cameras(mut p, cameras)?
+        let sh = window()
+        let f = Film.open(p, dir, "show", SLOT, .Off, true)?
+        let view = FilmView.whole(1280, 720)
+        let _ = f.pump(p, view, mut sh, START, HZ120)
+        f.play()
+        let took: Vec<u64> = []
+        let (late, drawn) = (0u64, 0u64)
+        for i in 0u64..360 {
+            let from = std.sys.Clock.now()
+            if f.pump(p, view, mut sh, START + i * HZ120, HZ120) { drawn += 1 }
+            let spent = std.sys.Clock.now() - from
+            if spent > HZ120 { late += 1 }
+            took.push(spent)
+        }
+        took.sort()
+        std.sys.Stdio.eprintln("a film with five cameras: $drawn drawn, half in ${took[180] / 1000} us, 99 of 100 in ${took[356] / 1000} us, the slowest ${took[359] / 1000} us, $late late")
+        assert drawn > 300
+        // On a computer without a graphics card the processor draws: there the budget says nothing.
+        let slow = if render.adapter_of(sh.lent_adapter()) is .Some(card) { card.is_software } else { true }
+        assert slow || late == 0
+        // What it shows is right either way.
+        f.pause()
+        f.seek(ms(1500))
+        let _ = f.pump(p, view, mut sh, START, HZ120)
+        let reference = Reference.open(dir, p)?
+        assert render.compare_rgba_images(on_screen(mut f, sh)?, reference.at(dir, p, "show", ms(1500), view)?)?.max_channel_delta == 0
+        reference.close()
+        f.close(mut sh)
+        sh.close()
+    }
+}

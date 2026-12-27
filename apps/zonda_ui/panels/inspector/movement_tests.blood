@@ -1,0 +1,236 @@
+/// The movement of what is picked in a film, as Edit offers it.
+namespace zonda_ui.panels.inspector
+
+priv const SECOND: i64 = zonda.time.TICKS_PER_SECOND
+
+priv fn ticks(tenths: i64) -> zonda.time.Ticks { zonda.time.Ticks.new(tenths * SECOND / 10) }
+
+/// A film of 4 s with a clip, a caption, a shape and a text, and `pick` picked: its track and its id.
+priv fn film_with(pick: (str, str), motion: Option<zonda.doc.ItemMotion> = .None, locked: bool = false, locale: str = "en") -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails { zonda.i18n.Error, zonda.doc.DocError, zonda.time.TimeError } {
+    let s = make_stage(locale, false, true)?
+    let .Some(m) = s.app.desk.mirror else { return s }
+    let next = m.clone()
+    next.revision += 1
+    let put = zonda.doc.Transform2D { x: 320.0, y: 180.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 }
+    let clip = zonda.doc.Clip { id: "one", name: "Photo", media_id: "img-hero", timeline_in: zonda.time.ZERO, duration: ticks(20), source_in: zonda.time.ZERO, playback_rate: zonda.time.Rational.new(1, 1)?, opacity: 1.0, transform: put }
+    next.project.transcripts.insert("said", zonda.doc.TranscriptAsset { id: "said", language: "en", asset_path: "assets/transcripts/said.json", sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", size_bytes: 10, word_count: 1, duration: ticks(40) })
+    next.project.compositions.insert(FILM.clone(), zonda.doc.Composition { id: FILM.clone(), name: "Film", body: .Timed { timeline: zonda.doc.Timeline {
+        width: 640, height: 360, background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255), frame_rate: zonda.time.FrameRate.new(30, 1)?, duration: ticks(40)
+        tracks: [
+            zonda.doc.Track { id: "main", name: "Main", kind: .Video, visible: true, clips: [clip.clone()] }
+            zonda.doc.Track { id: "said", name: "Said", kind: .Caption, visible: true, clips: [zonda.doc.Clip { id: "words", media_id: "said", ..clip }] }
+        ]
+    } } })
+    next.project.timed_shapes.insert(FILM.clone(), [zonda.doc.TimedShapeLayer {
+        id: "one", name: "Box", timeline_in: ticks(10), duration: ticks(20), visible: true, locked, opacity: 0.5, transform: put
+        shape: zonda.doc.ShapeLayer { geometry: .Rect { width: 80.0, height: 60.0, corner_radius: 0.0 }, fill: .Solid(zonda.doc.ColorRgba.from_u8(255, 0, 0, 255)) }
+    }])
+    next.project.timed_texts.insert(FILM.clone(), [zonda.doc.TimedTextLayer {
+        id: "one", name: "Name", timeline_in: ticks(10), duration: ticks(20), visible: true, locked, opacity: 1.0, transform: put, text: "Ana Pérez", language: "es", style: make_text_style(40.0, .Some(300.0))
+    }])
+    if motion is .Some(one) {
+        let ext = zonda.doc.AppliedMotionExt {}
+        for item in [zonda.doc.MotionItem.clip("one"), .shape("one"), .text("one")] { ext.set(FILM, item, .Some(one)) }
+        if ext.to_ext_value()? is .Some(json) { next.project.ext.insert(zonda.doc.MOTION_EXT_NAMESPACE.clone(), json) }
+    }
+    next.project_json = next.project.to_json_pretty()?
+    s.app.desk.mirror = .Some(move next)
+    s.app.desk.layout.selection.selected_layer_id = .None
+    s.app.panels.timeline.selected_clip = .Some(zonda_ui.panels.timeline.SelectedTimelineClip { track_id: pick.0.clone(), clip_id: pick.1.clone(), is_audio: false })
+    s.app.settle()
+    s.app.errands.clear()
+    s.scene.invalidate()
+    s.pass(0.1)
+    s
+}
+
+priv fn tap_choice(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, key: str) fails { probe.Refused } {
+    s.play("[{\"key\": \"$key\"}]")?
+    s.scene.invalidate()
+    s.pass(0.1)
+}
+
+/// The three kinds that can move, by the track that each is on.
+priv fn moving_kinds() -> Vec<(str, zonda.doc.MotionItem)> { [("main", .clip("one")), (zonda_ui.panels.timeline.SHAPE_TRACK_ID, .shape("one")), (zonda_ui.panels.timeline.TEXT_TRACK_ID, .text("one"))] }
+
+test "a clip, a shape and a text each get any movement with one press" {
+    let plain = zonda.doc.ItemMotion {}
+    for (track, item) in moving_kinds() {
+        let s = film_with((track.clone(), "one"))?
+        assert s.tree().find("edit-move-in") is .None
+        tap_choice(mut s, "edit-movement")?
+        assert s.tree().warnings == []
+        for key in ["edit-move-in-none", "edit-move-while-none", "edit-move-out-none"] { assert s.get(key)?.selected }
+        for (key, wanted) in [
+            ("edit-move-in-fade", zonda.doc.ItemMotion { enter: .Some(zonda.doc.EdgeMotion { kind: .Fade }), ..plain })
+            ("edit-move-in-slide-left", zonda.doc.ItemMotion { enter: .Some(zonda.doc.EdgeMotion { kind: .SlideLeft }), ..plain })
+            ("edit-move-in-slide-right", zonda.doc.ItemMotion { enter: .Some(zonda.doc.EdgeMotion { kind: .SlideRight }), ..plain })
+            ("edit-move-in-slide-top", zonda.doc.ItemMotion { enter: .Some(zonda.doc.EdgeMotion { kind: .SlideTop }), ..plain })
+            ("edit-move-in-slide-bottom", zonda.doc.ItemMotion { enter: .Some(zonda.doc.EdgeMotion { kind: .SlideBottom }), ..plain })
+            ("edit-move-in-zoom", zonda.doc.ItemMotion { enter: .Some(zonda.doc.EdgeMotion { kind: .Zoom }), ..plain })
+            ("edit-move-in-pop", zonda.doc.ItemMotion { enter: .Some(zonda.doc.EdgeMotion { kind: .Pop }), ..plain })
+            ("edit-move-while-zoom-in", zonda.doc.ItemMotion { hold: .Some(zonda.doc.HoldMotion { kind: .ZoomIn }), ..plain })
+            ("edit-move-while-zoom-out", zonda.doc.ItemMotion { hold: .Some(zonda.doc.HoldMotion { kind: .ZoomOut }), ..plain })
+            ("edit-move-while-pan-left", zonda.doc.ItemMotion { hold: .Some(zonda.doc.HoldMotion { kind: .PanLeft }), ..plain })
+            ("edit-move-while-pan-right", zonda.doc.ItemMotion { hold: .Some(zonda.doc.HoldMotion { kind: .PanRight }), ..plain })
+            ("edit-move-out-fade", zonda.doc.ItemMotion { leave: .Some(zonda.doc.EdgeMotion { kind: .Fade }), ..plain })
+            ("edit-move-out-slide-left", zonda.doc.ItemMotion { leave: .Some(zonda.doc.EdgeMotion { kind: .SlideLeft }), ..plain })
+            ("edit-move-out-slide-right", zonda.doc.ItemMotion { leave: .Some(zonda.doc.EdgeMotion { kind: .SlideRight }), ..plain })
+            ("edit-move-out-slide-top", zonda.doc.ItemMotion { leave: .Some(zonda.doc.EdgeMotion { kind: .SlideTop }), ..plain })
+            ("edit-move-out-slide-bottom", zonda.doc.ItemMotion { leave: .Some(zonda.doc.EdgeMotion { kind: .SlideBottom }), ..plain })
+            ("edit-move-out-zoom", zonda.doc.ItemMotion { leave: .Some(zonda.doc.EdgeMotion { kind: .Zoom }), ..plain })
+        ] {
+            tap_choice(mut s, key)?
+            assert take_single_edit_tx(mut s)?.commands == [.SetMotion { composition_id: FILM.clone(), item: item.clone(), motion: .Some(wanted) }]
+        }
+        // Nothing goes out with a pop, and what is so already is no change.
+        assert s.tree().find("edit-move-out-pop") is .None
+        tap_choice(mut s, "edit-move-in-none")?
+        assert s.app.errands.is_empty()
+    }
+}
+
+test "another choice keeps the other parts, its own length and its strength, and the last one off leaves nothing" {
+    let was = zonda.doc.ItemMotion { enter: .Some(zonda.doc.EdgeMotion { kind: .Fade, length: ticks(8) }), hold: .Some(zonda.doc.HoldMotion { kind: .ZoomIn, strength: 0.2 }) }
+    for (track, item) in moving_kinds() {
+        let s = film_with((track.clone(), "one"), .Some(was))?
+        // What moves shows its movement at once.
+        assert s.get("edit-move-in-fade")?.selected && s.get("edit-move-while-zoom-in")?.selected && s.get("edit-move-out-none")?.selected
+        assert s.tree().find("edit-move-in-length-row") is .Some(_) && s.tree().find("edit-move-while-strength-row") is .Some(_) && s.tree().find("edit-move-out-length-row") is .None
+        for (key, motion) in [
+            ("edit-move-in-pop", zonda.doc.ItemMotion { enter: .Some(zonda.doc.EdgeMotion { kind: .Pop, length: ticks(8) }), ..was })
+            ("edit-move-while-pan-left", zonda.doc.ItemMotion { hold: .Some(zonda.doc.HoldMotion { kind: .PanLeft, strength: 0.2 }), ..was })
+            ("edit-move-out-fade", zonda.doc.ItemMotion { leave: .Some(zonda.doc.EdgeMotion { kind: .Fade }), ..was })
+            ("edit-move-in-length-inc", zonda.doc.ItemMotion { enter: .Some(zonda.doc.EdgeMotion { kind: .Fade, length: ticks(9) }), ..was })
+            ("edit-move-in-length-dec", zonda.doc.ItemMotion { enter: .Some(zonda.doc.EdgeMotion { kind: .Fade, length: ticks(7) }), ..was })
+            ("edit-move-while-strength-inc", zonda.doc.ItemMotion { hold: .Some(zonda.doc.HoldMotion { kind: .ZoomIn, strength: 0.21 }), ..was })
+            ("edit-move-while-none", zonda.doc.ItemMotion { hold: .None, ..was })
+        ] {
+            tap_choice(mut s, key)?
+            assert take_single_edit_tx(mut s)?.commands == [.SetMotion { composition_id: FILM.clone(), item: item.clone(), motion: .Some(motion) }]
+        }
+    }
+    let s = film_with(("main", "one"), .Some(zonda.doc.ItemMotion { leave: .Some(zonda.doc.EdgeMotion { kind: .Zoom }) }))?
+    tap_choice(mut s, "edit-move-out-none")?
+    assert take_single_edit_tx(mut s)?.commands == [.SetMotion { composition_id: FILM.clone(), item: .clip("one"), motion: .None }]
+}
+
+test "pointing at a movement plays the part of the film where it can be seen, by hand and by Tab" {
+    let s = film_with((zonda_ui.panels.timeline.SHAPE_TRACK_ID, "one"))?
+    tap_choice(mut s, "edit-movement")?
+    // It shows from 1 s to 3 s, and the playhead stands at 0, where there is no shape at all.
+    for (key, from, to, still) in [("edit-move-in-fade", 10i64, 18i64, 12i64), ("edit-move-out-slide-top", 22, 30, 28), ("edit-move-while-zoom-in", 10, 30, 30)] {
+        s.play("[{\"type\": \"move\", \"key\": \"$key\"}]")?
+        s.pass(0.05)
+        let .Some(w) = s.app.previews.wished else { assert false; return }
+        let .Some(part) = w.plays else { assert false; return }
+        // To the tick before the item ends.
+        assert (part.from.value - ticks(from).value).abs() <= 1 && (part.to.value - ticks(to).value).abs() <= 1 && (part.still.value - ticks(still).value).abs() <= 1
+        assert w.ask.at == part.still && s.app.errands.is_empty()
+    }
+    s.play("[{\"type\": \"move\", \"x\": 3, \"y\": 3}]")?
+    s.pass(0.05)
+    assert s.app.previews.wished is .None
+
+    let seen: Vec<str> = []
+    for _ in 0u64..90 {
+        s.play("[{\"type\": \"key\", \"name\": \"Tab\"}]")?
+        s.pass(0.02)
+        if s.app.previews.wished is .Some(w) && !seen.contains(w.label) { seen.push(w.label.clone()) }
+    }
+    for label in ["In: Fade", "In: From left", "In: Pop", "While it shows: Slow zoom out", "Out: To bottom"] { assert seen.contains(label) }
+    assert s.app.errands.is_empty()
+}
+
+test "captions, layers of a page and what is locked get no movement" {
+    let words = film_with(("said", "words"))?
+    assert words.tree().find("edit-captions") is .Some(_) && words.tree().find("edit-movement") is .None
+    let page = make_stage("en", false, true)?
+    page.app.desk.layout.selection.selected_layer_id = .Some("layer-text")
+    page.scene.invalidate()
+    page.pass(0.1)
+    assert page.tree().find("inspector-text-group") is .Some(_) && page.tree().find("edit-movement") is .None
+    for (track, _) in moving_kinds() {
+        if track == "main" { continue }
+        let s = film_with((track.clone(), "one"), .Some(zonda.doc.ItemMotion { enter: .Some(zonda.doc.EdgeMotion { kind: .Fade }) }), true)?
+        assert s.get("edit-move-in-fade")?.selected && s.get("edit-move-in-pop")?.disabled
+        s.play("[{\"key\": \"edit-move-in-pop\"}]")?
+        assert s.app.errands.is_empty()
+        tap_choice(mut s, "inspector-layer-lock-btn")?
+        let freed = take_single_edit_tx(mut s)?
+        assert freed.commands.len() == 1 && freed.commands[0] is .SetTimedTextLock { locked: false, .. } | .SetTimedShapeLock { locked: false, .. }
+    }
+}
+
+test "a shape over a film has its name, its times and its opacity in Edit, and no source" {
+    let s = film_with((zonda_ui.panels.timeline.SHAPE_TRACK_ID, "one"), .None, false, "es")?
+    let tree = s.tree()
+    assert tree.warnings == [] && text_inside(tree, "inspector-clip-name") == "Box" && tree.elements.any(|e| e.text == .Some("Forma"))
+    for (key, there) in [("inspector-clip-in-label", true), ("inspector-clip-duration-label", true), ("inspector-clip-source-in-label", false)] {
+        let words = s.app.desk.say(key)
+        assert tree.elements.any(|e| e.text == .Some(words.clone())) == there
+    }
+    assert tree.find("edit-effects") is .None
+    tap_choice(mut s, "inspector-clip-opacity-dec")?
+    let fainter = take_single_edit_tx(mut s)?
+    assert fainter.commands[0] is .UpdateTimedShape { shape_id: "one", opacity: .Some(o), transform: .None, .. } && (o - 0.4).abs() < 1.0e-6
+    tap_choice(mut s, "edit-delete")?
+    assert take_single_edit_tx(mut s)?.commands == [.RemoveTimedShape { composition_id: FILM.clone(), shape_id: "one" }]
+}
+
+test "a copy of a text moves as the text does" {
+    let motion = zonda.doc.ItemMotion { enter: .Some(zonda.doc.EdgeMotion { kind: .Pop }) }
+    let s = film_with((zonda_ui.panels.timeline.TEXT_TRACK_ID, "one"), .Some(motion))?
+    tap_choice(mut s, "edit-duplicate")?
+    let made = take_single_edit_tx(mut s)?
+    assert made.commands.len() == 2 && made.commands[1] == .SetMotion { composition_id: FILM.clone(), item: .text("one-copy"), motion: .Some(motion) }
+}
+
+test "the opacity of a shape over a film is a whole percent from 0 to 100" {
+    let s = film_with((zonda_ui.panels.timeline.SHAPE_TRACK_ID, "one"))?
+    let .Some(m) = s.app.desk.mirror else { assert false; return }
+    let on = Picked.Clip { composition_id: FILM.clone(), track_id: zonda_ui.panels.timeline.SHAPE_TRACK_ID, clip_id: "one" }
+    for (asked, kept) in [(0.12345f32, 0.12f32), (7.0, 1.0), (-3.0, 0.0)] {
+        let .Some(tx) = change_clip(.Opacity(asked), on, FILM, zonda_ui.panels.timeline.SHAPE_TRACK_ID, "one", m.project, s.app.desk) else { assert false; return }
+        assert tx.commands == [.UpdateTimedShape { composition_id: FILM.clone(), shape_id: "one", opacity: .Some(kept) }]
+    }
+    for asked in [std.f32.NAN, std.f32.INFINITY, 0.501] { assert change_clip(.Opacity(asked), on, FILM, zonda_ui.panels.timeline.SHAPE_TRACK_ID, "one", m.project, s.app.desk) is .None }
+}
+
+/// Goes on with Tab until `key` has the keyboard, and presses `with` there.
+priv fn press_by_keyboard(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, key: str, with: ui.KeyIn) needs { std.test.Asserts } fails { probe.Refused } {
+    for _ in 0u64..150 {
+        if s.get(key)?.focused { break }
+        s.play("[{\"type\": \"key\", \"name\": \"Tab\"}]")?
+    }
+    assert s.get(key)?.focused
+    s.scene.input(mut s.app, ui.Input.Key { key: with })
+    s.scene.invalidate()
+    s.pass(0.1)
+}
+
+test "by keyboard alone a movement is chosen, changed, made longer, taken away and undone" {
+    let slides = zonda.doc.ItemMotion { enter: .Some(zonda.doc.EdgeMotion { kind: .SlideLeft }) }
+    for (track, item) in moving_kinds() {
+        for with in [ui.KeyIn.Enter, .Space] {
+            let s = film_with((track.clone(), "one"))?
+            press_by_keyboard(mut s, "edit-movement", with)?
+            press_by_keyboard(mut s, "edit-move-in-slide-left", with)?
+            assert take_single_edit_tx(mut s)?.commands == [.SetMotion { composition_id: FILM.clone(), item: item.clone(), motion: .Some(slides) }]
+
+            let moves = film_with((track.clone(), "one"), .Some(slides))?
+            for (key, motion) in [
+                ("edit-move-in-fade", Option<zonda.doc.ItemMotion>.Some(zonda.doc.ItemMotion { enter: .Some(zonda.doc.EdgeMotion { kind: .Fade }) }))
+                ("edit-move-in-length-inc", .Some(zonda.doc.ItemMotion { enter: .Some(zonda.doc.EdgeMotion { kind: .SlideLeft, length: ticks(5) }) }))
+                ("edit-move-in-none", .None)
+            ] {
+                press_by_keyboard(mut moves, key, with)?
+                assert take_single_edit_tx(mut moves)?.commands == [.SetMotion { composition_id: FILM.clone(), item: item.clone(), motion }]
+            }
+            // The control that was pressed keeps the keyboard, and Undo works from there.
+            moves.app.desk.enabled_commands = ["edit.undo"]
+            moves.play("[{\"type\": \"key\", \"name\": \"z\", \"ctrl\": true}]")?
+            assert moves.app.errands.len() == 1 && moves.app.errands[0].ask is .Undo
+        }
+    }
+}

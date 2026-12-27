@@ -129,3 +129,70 @@ test "the same script gives the same tree every time" {
         assert now == first
     }
 }
+
+test "run_checked and run_seeing_checked abort with exit 1, print to stderr, and write no captures on feed refusal" {
+    provide { ui.WindowHost, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let folder = std.test.TempDir.with_prefix("probe_checked_")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let root = std.sys.Fs.resolve(folder.path())?
+        let look = probe.Look { width: 300.0, height: 240.0 }
+
+        // 1. Refusal at t == 0 pre-script step via `run_checked`.
+        std.sys.Stdio.Capture.clear_stderr()
+        let t0_script = "$root/t0.json"
+        let t0_tree = "$root/t0.tree.json"
+        let t0_snap = "$root/t0.png"
+        let t0_out = "$root/t0_frames"
+        std.sys.write_text(t0_script, "[{\"t\": 0.0, \"key\": \"field-title\"}]")?
+        let t0_plan = probe.Plan.parse(["--script", t0_script, "--tree", t0_tree.clone(), "--snap", t0_snap.clone(), "--out", t0_out.clone(), "--at", "0.05", "--fps", "60"])?
+        let t0_app = Sheet {}
+        let t0_status = probe.run_checked(t0_plan, look.clone(), mut t0_app) { mut _app, mut _sh, _now =>
+            .Err(probe.Refused { why: "refused at t=0" })
+        }
+        assert t0_status == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("refused at t=0")
+        assert !(std.sys.Fs.exists(t0_tree) ?? false)
+        assert !(std.sys.Fs.exists(t0_snap) ?? false)
+        assert !(std.sys.Fs.exists("$t0_out/frame_0000.png") ?? false)
+
+        // 2. Refusal inside a `Wait` step via `run_seeing_checked`.
+        std.sys.Stdio.Capture.clear_stderr()
+        let wait_script = "$root/wait.json"
+        let wait_tree = "$root/wait.tree.json"
+        let wait_snap = "$root/wait.png"
+        let wait_out = "$root/wait_frames"
+        std.sys.write_text(wait_script, "[{\"t\": 0.02, \"key\": \"missing-key\", \"wait_s\": 1.0}]")?
+        let wait_plan = probe.Plan.parse(["--script", wait_script, "--tree", wait_tree.clone(), "--snap", wait_snap.clone(), "--out", wait_out.clone(), "--at", "0.05", "--fps", "60"])?
+        let wait_app = Sheet {}
+        let wait_calls: u64 = 0
+        let wait_polls: u64 = 0
+        let wait_status = probe.run_seeing_checked(wait_plan, look.clone(), [], mut wait_app, |_app| .None, |mut _app, _left, _y| false) { mut _app, move _under, mut _sh, now =>
+            wait_calls += 1
+            if now >= 1_030_000_000u64 {
+                wait_polls += 1
+                if wait_polls >= 2 { return .Err(probe.Refused { why: "refused inside wait step" }) }
+            }
+            .Ok(false)
+        }
+        assert wait_status == 1u8 && wait_calls == 4 && wait_polls == 2
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("refused inside wait step")
+        assert !(std.sys.Fs.exists(wait_tree) ?? false)
+        assert !(std.sys.Fs.exists(wait_snap) ?? false)
+
+        // 3. Refusal on a main frame step via `run_checked`.
+        std.sys.Stdio.Capture.clear_stderr()
+        let main_tree = "$root/main.tree.json"
+        let main_snap = "$root/main.png"
+        let main_out = "$root/main_frames"
+        let main_plan = probe.Plan.parse(["--tree", main_tree.clone(), "--snap", main_snap.clone(), "--out", main_out.clone(), "--at", "0.05", "--fps", "60"])?
+        let main_app = Sheet {}
+        let main_status = probe.run_checked(main_plan, look, mut main_app) { mut _app, mut _sh, _now =>
+            .Err(probe.Refused { why: "refused on main frame" })
+        }
+        assert main_status == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("refused on main frame")
+        assert !(std.sys.Fs.exists(main_tree) ?? false)
+        assert !(std.sys.Fs.exists(main_snap) ?? false)
+        assert !(std.sys.Fs.exists("$main_out/frame_0000.png") ?? false)
+    }
+}

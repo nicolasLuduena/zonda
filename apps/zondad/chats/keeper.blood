@@ -14,7 +14,7 @@ const IDLE_LOOK_NS: u64 = 500_000_000
 
 /// Keeps the agent of room `key`, beginning with `first`, until the room is closed or its agent
 /// is no use any more.
-fn ChatDesk.keep(d: ChatDesk, key: RoomKey, move first: Order) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+fn ChatDesk.keep(d: ChatDesk, key: RoomKey, move first: Order) needs { Parent, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     let slot = SessionSlot.empty()
     let order = move first
     loop {
@@ -50,10 +50,15 @@ fn ChatDesk.await_order(d: ChatDesk, key: RoomKey, mut slot: SessionSlot) -> Opt
 
 // ---- The agent ----
 
-/// Where a room's keeper has its agent, while there is one, with what the chat file says about it.
-linear struct SessionSlot { session: Option<zonda.acp.AcpSession> = .None, record: Option<zonda.chats.AgentSession> = .None }
+/// Where a room's keeper has its agent, while there is one, with what the chat file says about it
+/// and the resolved External MCP server configs passed when it started.
+linear struct SessionSlot {
+    session: Option<zonda.acp.AcpSession> = .None,
+    record: Option<zonda.chats.AgentSession> = .None,
+    external_mcp: Option<Vec<zonda.acp.McpServerConfig>> = .None,
+}
 
-fn SessionSlot.empty() -> SessionSlot { SessionSlot { session: .None, record: .None } }
+fn SessionSlot.empty() -> SessionSlot { SessionSlot { session: .None, record: .None, external_mcp: .None } }
 
 /// The session to go on with: that of the agent here, or else `saved`.
 fn SessionSlot.last(slot: SessionSlot, saved: Option<zonda.chats.AgentSession>) -> Option<zonda.chats.AgentSession> {
@@ -69,10 +74,47 @@ fn SessionSlot.close(move slot: SessionSlot) needs { std.sys.Clock, std.sys.Proc
 /// What is known of the chat an agent is started for.
 struct OldChat { session: Option<zonda.chats.AgentSession>, has_turns: bool }
 
-/// Starts an agent for the room, with a token for Zonda's tools. It goes on with the chat's session
-/// if that is one of the same agent in this project and the agent can still open it. `None` as
-/// context leaves the agent without what it should know about the project, which it then hears with
-/// its first prompt.
+/// Resolves enabled External MCP servers from `<config_dir>/external-mcp.json` strictly in memory,
+/// returning validated ACP wire `McpServerConfig` entries and every sensitive value that must be
+/// scrubbed from answers, events, saved chats, MCP outputs, and logs.
+priv fn resolve_external_mcp_for_session(
+    config_dir: str,
+) -> (Vec<zonda.acp.McpServerConfig>, Vec<str>) needs { std.sys.Env, std.sys.Fs } fails { zonda.acp.AcpError } {
+    if config_dir.is_empty() { return ([], []) }
+    let registry = zonda.acp.ExternalMcpRegistry.load(config_dir)?
+    let any_enabled = for srv in registry.servers {
+        if srv.enabled { break true }
+    } else { false }
+    if !any_enabled { return ([], []) }
+    let user_secrets = zonda.redact.load_optional_user_secret_store(config_dir)
+    let (configs, raw_secrets) = registry.resolve_enabled_servers_with_secrets(|kind, key| -> Option<str> {
+        match kind {
+            .Env => match std.sys.Env.var(key) {
+                .Some(v) if !v.is_empty() => .Some(v),
+                _ => .None,
+            },
+            .Secret => match user_secrets.lookup(key) {
+                .Some(v) if !v.is_empty() => .Some(v.clone()),
+                _ => .None,
+            },
+        }
+    })?
+    let secrets = zonda.redact.normalize_secret_list(zonda.redact.expand_secrets_with_json_escaped(raw_secrets))
+    (configs, secrets)
+}
+
+/// Learns resolved External MCP secrets synchronously under `Chats` before spawning the agent.
+/// `Front.sync_chat_secrets` pulls any new generation into `Front.secret_cache` before processing
+/// any completion or socket I/O, eliminating any async race window for `${env:VAR}` values.
+priv fn ChatDesk.learn_external_mcp_secrets(d: ChatDesk, secrets: Vec<str>) {
+    if secrets.is_empty() { return }
+    d.chats.with { mut c => c.learn(secrets) }
+}
+
+/// Starts an agent for the room, with a token for Zonda's tools plus enabled External MCP servers.
+/// It goes on with the chat's session if that is one of the same agent in this project and the
+/// agent can still open it. `None` as context leaves the agent without what it should know about
+/// the project, which it then hears with its first prompt.
 fn ChatDesk.start_agent(
     d: ChatDesk,
     key: RoomKey,
@@ -80,7 +122,8 @@ fn ChatDesk.start_agent(
     context: Option<zonda.acp.ClientSessionContext>,
     preferences: ChatThreadPreferences,
     chat: OldChat,
-) -> SessionSlot needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { zonda.acp.AcpError } {
+    external_mcp: Vec<zonda.acp.McpServerConfig>,
+) -> SessionSlot needs { Parent, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { zonda.acp.AcpError } {
     let kind = saved_kind(profile.kind)
     let old: Option<zonda.chats.AgentSession> = .None
     if chat.session is .Some(saved) && saved.profile == kind && saved.cwd == key.project { old = .Some(saved.clone()) }
@@ -91,10 +134,12 @@ fn ChatDesk.start_agent(
     if !seated { fail zonda.acp.AcpError.SessionClosed }
     let started = try {
         let tools = zonda.acp.build_zonda_mcp_server_config("http://127.0.0.1:${d.port}${MCP_PATH}", token)?
+        let mcp_servers: Vec<zonda.acp.McpServerConfig> = [tools]
+        for srv in external_mcp { mcp_servers.push(srv.clone()) }
         let program = guarded(profile.without_browser(), d.guard)
         match old {
-            .Some(saved) => zonda.acp.AcpSession.spawn_reopening(program, key.project, [tools], context, saved.session_id)?,
-            .None => zonda.acp.AcpSession.spawn_with_context(program, key.project, [tools], context)?,
+            .Some(saved) => zonda.acp.AcpSession.spawn_reopening(program, key.project, mcp_servers, context, saved.session_id)?,
+            .None => zonda.acp.AcpSession.spawn_with_context(program, key.project, mcp_servers, context)?,
         }
     }
     let session = match move started {
@@ -104,6 +149,7 @@ fn ChatDesk.start_agent(
             fail unguarded(e, profile, d.guard)
         }
     }
+    attach_agent_pid(session.child_pid())
     d.chats.with { mut c => c.know_session(key.project, key.thread, session.session_id()) }
     let is_open = d.chats.with { mut c => c.is_open(key.id) }
     if !is_open {
@@ -118,7 +164,7 @@ fn ChatDesk.start_agent(
     }
     replay_saved_preferences(mut session, preferences)
     if !session.initialize_result().supports_mcp_http { d.chats.with { mut c => c.revoke(key.id) } }
-    SessionSlot { session: .Some(move session), record: old }
+    SessionSlot { session: .Some(move session), record: old, external_mcp: .Some(external_mcp.clone()) }
 }
 
 /// Writes down which session the chat's agent has. A chat that cannot be saved just does not go on
@@ -138,7 +184,7 @@ fn ChatDesk.save_session(d: ChatDesk, key: RoomKey, session: Option<zonda.chats.
 }
 
 /// The agent in `slot`, or a new one when there is none, its session is closed (a message to it
-/// may have stopped halfway) or it is to start `afresh`.
+/// may have stopped halfway), its External MCP server set changed, or it is to start `afresh`.
 fn ChatDesk.agent(
     d: ChatDesk,
     key: RoomKey,
@@ -148,13 +194,22 @@ fn ChatDesk.agent(
     context: Option<zonda.acp.ClientSessionContext>,
     preferences: ChatThreadPreferences,
     chat: OldChat,
-) -> SessionSlot needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { zonda.acp.AcpError } {
-    let SessionSlot { session, record } = move slot
+) -> SessionSlot needs { Parent, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { zonda.acp.AcpError } {
+    let resolved = try resolve_external_mcp_for_session(d.config_dir)
+    let (ext_configs, ext_secrets) = match move resolved {
+        .Ok(pair) => pair,
+        .Err(e) => { slot.close(); fail e },
+    }
+    d.learn_external_mcp_secrets(ext_secrets)
+    let SessionSlot { session, record, external_mcp } = move slot
+    let ext_changed = external_mcp != .Some(ext_configs.clone())
     if move session is .Some(s) {
-        if !afresh && !s.is_closed() { return SessionSlot { session: .Some(move s), record } }
+        if !afresh && !ext_changed && !s.is_closed() {
+            return SessionSlot { session: .Some(move s), record, external_mcp: .Some(ext_configs) }
+        }
         s.close()
     }
-    d.start_agent(key, profile, context, preferences, chat)?
+    d.start_agent(key, profile, context, preferences, chat, ext_configs)?
 }
 
 // ---- Turns ----
@@ -166,7 +221,7 @@ const AGENT_GONE: str = "ACP session closed before turn completion"
 /// `with_recap` when it was also given a recap, which `slot` says is due until it has taken the turn.
 linear struct Begun { slot: SessionSlot, with_recap: bool = false, outcome: Result<Vec<zonda.acp.ChatAttachmentRecord>, zonda.acp.AcpError> }
 
-fn ChatDesk.run_turn(d: ChatDesk, key: RoomKey, move slot: SessionSlot, move start: TurnStart) -> SessionSlot needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+fn ChatDesk.run_turn(d: ChatDesk, key: RoomKey, move slot: SessionSlot, move start: TurnStart) -> SessionSlot needs { Parent, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     let Begun { slot: left, with_recap, outcome } = d.begin_prompt(key, move slot, start)
     // A turn that waits for its user to sign in is kept, with what they wrote.
     let refused: Option<zonda.acp.AcpError> = if outcome is .Err(e) && e is .AuthRequired { .. } { .Some(e.clone()) } else { .None }
@@ -188,7 +243,7 @@ fn ChatDesk.run_turn(d: ChatDesk, key: RoomKey, move slot: SessionSlot, move sta
     let end = if refused is .Some(e) {
         TurnEnd.broken(e, zonda.secrets.now_rfc3339())
     } else {
-        let SessionSlot { session, record } = move kept
+        let SessionSlot { session, record, external_mcp } = move kept
         let .Some(agent) = move session else { return SessionSlot.empty() }
         let end = d.follow(key, start.turn_id, mut agent, mut record, with_recap, start.file_bytes, !records.is_empty())
         if with_recap {
@@ -202,7 +257,7 @@ fn ChatDesk.run_turn(d: ChatDesk, key: RoomKey, move slot: SessionSlot, move sta
             }
         }
         let _ = d.take_agent_title(key, mut agent)
-        kept = SessionSlot { session: .Some(move agent), record }
+        kept = SessionSlot { session: .Some(move agent), record, external_mcp }
         end
     }
     let receipt = d.receipt(key, start.turn_id)
@@ -226,7 +281,7 @@ fn ChatDesk.answer_prompt(d: ChatDesk, who: u64, key: RoomKey, turn_id: str, tur
 
 /// Gives the prompt to the room's agent, starting one if need be. One that turns out to be gone is
 /// replaced once. A session that lacks the chat's earlier turns gets a recap of them first.
-fn ChatDesk.begin_prompt(d: ChatDesk, key: RoomKey, move slot: SessionSlot, start: TurnStart) -> Begun needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+fn ChatDesk.begin_prompt(d: ChatDesk, key: RoomKey, move slot: SessionSlot, start: TurnStart) -> Begun needs { Parent, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     let afresh = start.afresh
     let is_retry = false
     let had_agent = !afresh && slot.session is .Some(_)
@@ -240,7 +295,7 @@ fn ChatDesk.begin_prompt(d: ChatDesk, key: RoomKey, move slot: SessionSlot, star
             .Ok(s) => s,
             .Err(e) => return Begun { slot: SessionSlot.empty(), outcome: .Err(e) },
         }
-        let SessionSlot { session: found, record } = move ready
+        let SessionSlot { session: found, record, external_mcp } = move ready
         let .Some(session) = move found else { return Begun { slot: SessionSlot.empty(), outcome: .Err(.SessionClosed) } }
         let recap: Option<str> = .None
         if record is .Some(r) && r.needs_recap { recap = .Some(chat_recap(start.before, d.hidden_in(key.project, key.thread))) }
@@ -263,14 +318,14 @@ fn ChatDesk.begin_prompt(d: ChatDesk, key: RoomKey, move slot: SessionSlot, star
         if sent is .Err(.SessionClosed) && !is_retry {
             is_retry = true
             afresh = true
-            slot = SessionSlot { session: .Some(move session), record }
+            slot = SessionSlot { session: .Some(move session), record, external_mcp }
             continue
         }
         if sent is .Err(_) && (afresh || session.is_closed()) {
             session.close()
             return Begun { slot: SessionSlot.empty(), outcome: move sent }
         }
-        return Begun { slot: SessionSlot { session: .Some(move session), record }, with_recap: recap is .Some(_), outcome: move sent }
+        return Begun { slot: SessionSlot { session: .Some(move session), record, external_mcp }, with_recap: recap is .Some(_), outcome: move sent }
     }
 }
 
@@ -537,7 +592,7 @@ fn ChatDesk.sync_preferences(d: ChatDesk, key: RoomKey, config: zonda.acp.Sessio
 
 /// Changes the chat's settings while no turn runs, starting an agent if there is none that can
 /// take them.
-fn ChatDesk.configure(d: ChatDesk, key: RoomKey, move slot: SessionSlot, change: ConfigChange) -> SessionSlot needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+fn ChatDesk.configure(d: ChatDesk, key: RoomKey, move slot: SessionSlot, change: ConfigChange) -> SessionSlot needs { Parent, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     let afresh = change.afresh
     let is_retry = false
     let probes = !afresh && slot.session is .Some(_)
@@ -557,26 +612,26 @@ fn ChatDesk.configure(d: ChatDesk, key: RoomKey, move slot: SessionSlot, change:
             .Ok(s) => s,
             .Err(e) => { d.refuse_config(key, change.who, e); return SessionSlot.empty() }
         }
-        let SessionSlot { session: found, record } = move ready
+        let SessionSlot { session: found, record, external_mcp } = move ready
         let .Some(session) = move found else { return SessionSlot.empty() }
         // An idle agent may have ended long ago.
         if probes && !afresh && (try session.cancel()) is .Err(_) {
             afresh = true
-            slot = SessionSlot { session: .Some(move session), record }
+            slot = SessionSlot { session: .Some(move session), record, external_mcp }
             continue
         }
         match (try d.apply_config(key, mut session, change)) {
-            .Ok(_) => return SessionSlot { session: .Some(move session), record },
+            .Ok(_) => return SessionSlot { session: .Some(move session), record, external_mcp },
             .Err(.SessionClosed) if !is_retry => {
                 is_retry = true
                 afresh = true
-                slot = SessionSlot { session: .Some(move session), record }
+                slot = SessionSlot { session: .Some(move session), record, external_mcp }
             }
             .Err(e) => {
                 // The chat keeps its agent, so it keeps that one's session.
                 if change.afresh { d.save_session(key, change.chat.session) }
                 d.refuse_config(key, change.who, e)
-                if !change.afresh { return SessionSlot { session: .Some(move session), record } }
+                if !change.afresh { return SessionSlot { session: .Some(move session), record, external_mcp } }
                 session.close()
                 return SessionSlot.empty()
             }

@@ -42,6 +42,12 @@ pub struct State {
     /// The list that is open.
     pub picker: Option<Picker> = .None
     looks: Option<Looks> = .None
+    /// Whether the movements of this item were opened or closed by hand.
+    movement: Option<(Picked, bool)> = .None
+    /// The same for the keyframes of this shape.
+    keyframes: Option<(Picked, bool)> = .None
+    /// The same for a camera.
+    camera: Option<(Picked, bool)> = .None
     /// What was picked when they were opened.
     folds_for: str = ""
     /// What the color table is for that is being chosen in the system's dialog.
@@ -49,6 +55,8 @@ pub struct State {
     /// Color tables that the daemon is copying, at most one for each project.
     lut_sent: Vec<LutImport> = []
     lut_count: u64 = 0
+    /// Whether the inline rights confirmation for "Include in the export" is open.
+    pub confirm_include_guide: bool = false
 }
 
 @derive(Eq, Show)
@@ -86,9 +94,19 @@ pub enum Msg {
     DropPull
     More(bool)
     Looks { on: Picked, open: bool }
+    Movement { on: Picked, open: bool }
+    Keyframes { on: Picked, open: bool }
+    Camera { on: Picked, open: bool }
+    /// The playhead goes there.
+    GoTo(i64)
     /// Opens this list, or closes the one that is open.
     Pick(Option<Picker>)
     ChooseLut(Picked)
+    /// Opens the inline rights confirmation before converting the guide track into ordinary audio.
+    AskIncludeGuide
+    CancelIncludeGuide
+    /// Opens the "Use a song" picker to replace the composition's guide song.
+    ReplaceGuideSong
     RemoveBackground { composition_id: str, page_id: str, layer_id: str }
     RemoveBackgroundSelected
     /// For a text to read.
@@ -116,8 +134,12 @@ pub fn State.clear_for_project_switch(mut s: State) {
     s.waiting.clear()
     s.picker = .None
     s.looks = .None
+    s.movement = .None
+    s.keyframes = .None
+    s.camera = .None
     // What the daemon copies goes on: its answer is known by its tag.
     s.lut_pick = .None
+    s.confirm_include_guide = false
 }
 
 priv fn State.clear_jobs(mut s: State) {
@@ -138,14 +160,19 @@ priv fn has_pending_matte_for_open_project(s: State, desk: zonda_ui.Desk) -> boo
     false
 }
 
-pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut _cmds: ui.Cmds<zonda_ui.Msg>) {
+pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut cmds: ui.Cmds<zonda_ui.Msg>) {
     match msg {
         .Point { on, change } => if !s.is_pulling() && !(s.pen.words is .Written) { out.point(make(change, on, desk)) } else { out.ask(.Pointed) }
         .Leave => if !s.is_pulling() && !(s.pen.words is .Written) { out.ask(.EndPreview) }
         .Keep { on, change } => {
             if change is .Blend(_) | .Matte(_) { s.picker = .None }
+            if change is .IncludeGuideInExport { s.confirm_include_guide = false }
             // What is taken off by hand leaves its place open.
             if change is .Lut(_) | .Matte(_) { s.looks = .Some(Looks { on: on.clone(), open: true, active: true }) }
+            // Taking the last one off closes nothing under the hand.
+            if change is .MoveIn(_) | .MoveWhile(_) | .MoveOut(_) { s.movement = .Some((on.clone(), true)) }
+            if change is .KeyOn { .. } { s.keyframes = .Some((on.clone(), true)) }
+            if change.is_of_camera() { s.camera = .Some((on.clone(), true)) }
             keep(mut s, on, change, desk, mut out)
         }
         .Pull { on, dial, turn } => pull(mut s, on, dial, turn, desk, mut out)
@@ -169,8 +196,18 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         .DropPull => { s.pulled = .None; out.ask(.EndPreview) }
         .More(yes) => s.more = yes
         .Looks { on, open } => s.looks = .Some(Looks { on: on.clone(), open, active: desk.mirror is .Some(m) && has_looks(m.project, on) })
+        .Movement { on, open } => s.movement = .Some((on.clone(), open))
+        .Keyframes { on, open } => s.keyframes = .Some((on.clone(), open))
+        .Camera { on, open } => s.camera = .Some((on.clone(), open))
+        .GoTo(ticks) => out.ask(.Seek { ticks, settled: true })
         .Pick(which) => { s.picker = which; out.ask(.EndPreview) }
         .ChooseLut(on) => choose_lut(mut s, on, desk, mut out)
+        .AskIncludeGuide => s.confirm_include_guide = true
+        .CancelIncludeGuide => s.confirm_include_guide = false
+        .ReplaceGuideSong => {
+            s.confirm_include_guide = false
+            cmds.send(zonda_ui.from_timeline(.UseSong))
+        }
         .RemoveBackground { composition_id, page_id, layer_id } =>
             trigger_remove_background(mut s, composition_id, page_id, layer_id, desk, mut out)
         .RemoveBackgroundSelected =>
@@ -191,9 +228,13 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
         }
         .SelectionChanged => {
             s.preview_transform = .None
+            s.confirm_include_guide = false
             if s.is_pulling() { s.pulled = .None; out.ask(.EndPreview) }
         }
-        .Synced { .. } => arrived(mut s, desk, mut out)
+        .Synced { .. } => {
+            s.confirm_include_guide = false
+            arrived(mut s, desk, mut out)
+        }
         .Clipboard { tag, text } => if tag == TAG_WORDS { let came = s.pen.paste(text); write(mut s, came, desk, mut out) }
         .Connected => {
             if !s.jobs_list_in_flight && desk.mirror is .Some(_) && desk.commands_json != "" {
@@ -356,7 +397,7 @@ priv fn arrived(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
 /// be another one.
 pub fn mind_words(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     let now: Option<PenFor> = .None
-    if desk.layout.selection.active_chat_tab == .Inspector && desk.mirror is .Some(m) && resolve_selected_static_layer(desk) is .Some(sel) && sel.layer.content is .Text { .. } {
+    if desk.layout.is_right_open() && desk.layout.selection.active_chat_tab == .Inspector && desk.mirror is .Some(m) && resolve_selected_static_layer(desk) is .Some(sel) && sel.layer.content is .Text { .. } {
         let at = LayerRef { composition_id: sel.composition_id, page_id: sel.page.id.clone(), layer_id: sel.layer.id.clone() }
         now = .Some(PenFor { dir: m.project_dir.clone(), revision: m.revision, loaded: desk.loaded, at: move at })
     }

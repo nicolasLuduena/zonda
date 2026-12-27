@@ -9,7 +9,6 @@
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libswresample/swresample.h>
-#include <sys/stat.h>
 
 #define TICKS 705600000LL // per second
 #define SAMPLE_TICKS (TICKS / SOUND_RATE)
@@ -42,9 +41,10 @@ bool source_open_bounded(
     Source *s, const char *path, enum AVMediaType type, int threads,
     uint64_t max_pixels, const AVIOInterruptCB *interrupt_cb
 );
+bool source_open_mem(Source *s, const uint8_t *data, size_t len, enum AVMediaType type, int threads);
 void source_close(Source *s);
 // Whether two looks at a path found the same file, with the same content.
-bool same_file(const struct stat *a, const struct stat *b);
+bool same_file(const zonda_file_id *a, const zonda_file_id *b);
 // Goes to the last keyframe at or before `at`, in ticks from the stream's start.
 bool source_seek(Source *s, int64_t at);
 // Decodes the next frame of the stream. False: there are no more, or they are not wanted any more.
@@ -78,6 +78,8 @@ typedef enum { MORE, ENDED, MISSED, BROKEN } Decoded;
 
 // Opens `path` a little before `from` (see `early`), because a decoder needs some sound before a cut.
 bool decoding_open(Decoding *d, const char *path);
+// Opens an in-memory audio buffer (`data[0..len]`). `data` must outlive `d`.
+bool decoding_open_mem(Decoding *d, const uint8_t *data, size_t len);
 // Decodes on until `d->at` moves, or there is no more. MISSED: the seek went past `from`, and nothing was
 // handed over yet.
 Decoded decoding_step(Decoding *d, AVFrame *f);

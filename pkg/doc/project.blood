@@ -31,6 +31,7 @@ pub struct Project {
     pub compositions: Map<str, Composition>
     pub audio_tracks: Map<str, Vec<AudioTrack>>
     pub timed_shapes: Map<str, Vec<TimedShapeLayer>>
+    pub timed_texts: Map<str, Vec<TimedTextLayer>> = Map.new()
     pub deliverables: Map<str, Deliverable>
     pub ext: Map<str, str>
 }
@@ -48,6 +49,7 @@ pub fn Project.new(title: str, timestamp: str) -> Project fails { DocError } {
         compositions: Map.new(),
         audio_tracks: Map.new(),
         timed_shapes: Map.new(),
+        timed_texts: Map.new(),
         deliverables: Map.new(),
         ext: Map.new(),
     }
@@ -176,6 +178,35 @@ pub fn Project.validate(p: Project) fails { DocError } {
             }
         }
     }
+    for comp_id in sorted_keys(p.timed_texts) {
+        let .Some(texts) = p.timed_texts.get_view(comp_id) else { continue }
+        let .Some(comp) = p.compositions.get_view(comp_id) else {
+            fail .MissingReference { kind: "composition", id: comp_id.clone() }
+        }
+        let timeline = match comp.body {
+            .Timed { timeline } => timeline,
+            .Static { .. } => fail .InvalidField {
+                field: "timed_texts",
+                reason: "timed texts require a timed composition",
+            },
+        }
+        if texts.len() > MAX_TIMED_TEXTS_PER_COMPOSITION {
+            fail .InvalidField {
+                field: "timed_texts",
+                reason: "composition exceeds maximum allowed timed text layers",
+            }
+        }
+        let seen_text_ids: Set<str> = Set.new()
+        for text in texts.view_of() {
+            let _ = text.validate(timeline.duration, p.variables)?
+            if !seen_text_ids.insert(text.id.clone()) {
+                fail .InvalidField {
+                    field: "timed_texts",
+                    reason: "duplicate timed text id within composition",
+                }
+            }
+        }
+    }
     if p.variable_bindings.len() > MAX_VARIABLE_BINDINGS {
         fail .InvalidField {
             field: "variable_bindings",
@@ -270,6 +301,15 @@ pub fn Project.validate(p: Project) fails { DocError } {
     if p.ext.contains(LIBRARY_EXT_NAMESPACE) {
         let _ = read_library_ext(p)?
     }
+    if p.ext.contains(MOTION_EXT_NAMESPACE) {
+        let _ = read_motion_ext(p)?
+    }
+    if p.ext.contains(SOUND_EXT_NAMESPACE) {
+        let _ = read_sound_ext(p)?
+    }
+    if p.ext.contains(CAMERA_EXT_NAMESPACE) {
+        let _ = read_camera_ext(p)?
+    }
 }
 
 pub fn Project.from_json_bytes(bytes: [u8]) -> Project fails { DocError } {
@@ -317,6 +357,7 @@ pub fn Project.to_json_pretty(p: Project) -> str fails { DocError } {
     write_compositions_map_opt(mut w, p.compositions)
     write_audio_tracks_map_opt(mut w, p.audio_tracks)
     write_timed_shapes_map_opt(mut w, p.timed_shapes)
+    write_timed_texts_map_opt(mut w, p.timed_texts)
     write_deliverables_map_opt(mut w, p.deliverables)
     write_raw_map_always(mut w, "ext", p.ext)?
     w.end_object()
@@ -408,6 +449,43 @@ pub fn Project.add_timed_shape(mut p: Project, composition_id: str, move shape: 
     }
     existing.push(move shape)
     p.timed_shapes.insert(composition_id.clone(), move existing)
+}
+
+/// Returns the ordered `TimedTextLayer` list attached to `composition_id` (empty if none).
+pub fn Project.timed_texts_for(p: Project, composition_id: str) -> Vec<TimedTextLayer> {
+    p.timed_texts.lookup(composition_id) ?? []
+}
+
+/// Validates and appends a `TimedTextLayer` to a timed `Composition` without mutating on error.
+pub fn Project.add_timed_text(mut p: Project, composition_id: str, move text: TimedTextLayer) fails { DocError } {
+    let .Some(comp) = p.compositions.get_view(composition_id) else {
+        fail .MissingReference { kind: "composition", id: composition_id.clone() }
+    }
+    let timeline = match comp.body {
+        .Timed { timeline } => timeline,
+        .Static { .. } => fail .InvalidField {
+            field: "timed_texts",
+            reason: "timed texts require a timed composition",
+        },
+    }
+    let _ = text.validate(timeline.duration, p.variables)?
+    let existing = p.timed_texts.lookup(composition_id) ?? []
+    if existing.len() >= MAX_TIMED_TEXTS_PER_COMPOSITION {
+        fail .InvalidField {
+            field: "timed_texts",
+            reason: "composition exceeds maximum allowed timed text layers",
+        }
+    }
+    for s in existing {
+        if s.id == text.id {
+            fail .InvalidField {
+                field: "timed_texts",
+                reason: "duplicate timed text id within composition",
+            }
+        }
+    }
+    existing.push(move text)
+    p.timed_texts.insert(composition_id.clone(), move existing)
 }
 
 /// Reads `composition_id` from a deliverable entry, for selecting which composition to open.
@@ -616,6 +694,20 @@ priv fn write_timed_shapes_map_opt(mut w: std.json.Writer, map: Map<str, Vec<Tim
     w.end_object()
 }
 
+priv fn write_timed_texts_map_opt(mut w: std.json.Writer, map: Map<str, Vec<TimedTextLayer>>) {
+    if map.len() == 0 { return () }
+    w.key("timed_texts")
+    w.begin_object()
+    for k in sorted_keys(map) {
+        let .Some(texts) = map.get_view(k) else { continue }
+        w.key(k)
+        w.begin_array()
+        for text in texts.view_of() { write_timed_text_layer(text, mut w) }
+        w.end_array()
+    }
+    w.end_object()
+}
+
 priv fn write_deliverables_map_opt(mut w: std.json.Writer, map: Map<str, Deliverable>) {
     if map.len() == 0 { return () }
     w.key("deliverables")
@@ -674,6 +766,7 @@ priv fn decode_project(text: str) -> Project fails { DocError } {
     let compositions: Option<Map<str, Composition>> = .None
     let audio_tracks: Option<Map<str, Vec<AudioTrack>>> = .None
     let timed_shapes: Option<Map<str, Vec<TimedShapeLayer>>> = .None
+    let timed_texts: Option<Map<str, Vec<TimedTextLayer>>> = .None
     let deliverables: Option<Map<str, Deliverable>> = .None
     let ext: Option<Map<str, str>> = .None
     let first = true
@@ -724,6 +817,10 @@ priv fn decode_project(text: str) -> Project fails { DocError } {
                 if timed_shapes is .Some(_) { fail malformed(.Data, "duplicate field `timed_shapes`") }
                 timed_shapes = .Some(read_timed_shapes_map(mut r)?)
             },
+            "timed_texts" => {
+                if timed_texts is .Some(_) { fail malformed(.Data, "duplicate field `timed_texts`") }
+                timed_texts = .Some(read_timed_texts_map(mut r)?)
+            },
             "deliverables" => {
                 if deliverables is .Some(_) { fail malformed(.Data, "duplicate field `deliverables`") }
                 deliverables = .Some(read_deliverables_map(mut r)?)
@@ -752,6 +849,7 @@ priv fn decode_project(text: str) -> Project fails { DocError } {
         compositions: compositions ?? Map.new(),
         audio_tracks: audio_tracks ?? Map.new(),
         timed_shapes: timed_shapes ?? Map.new(),
+        timed_texts: timed_texts ?? Map.new(),
         deliverables: deliverables ?? Map.new(),
         ext: ext ?? Map.new(),
     }
@@ -823,6 +921,25 @@ priv fn read_timed_shapes_map(mut r: JsonReader) -> Map<str, Vec<TimedShapeLayer
         while r.next_elem(first_s)? {
             first_s = false
             list.push(decode_timed_shape_layer(mut r)?)
+        }
+        out.insert(move key, move list)
+    }
+    out
+}
+
+priv fn read_timed_texts_map(mut r: JsonReader) -> Map<str, Vec<TimedTextLayer>> fails { DocError } {
+    r.begin_object()?
+    let out: Map<str, Vec<TimedTextLayer>> = Map.new()
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        if out.contains(key) { fail malformed(.Data, "duplicate composition `$key` in `timed_texts`") }
+        r.begin_array()?
+        let list: Vec<TimedTextLayer> = []
+        let first_s = true
+        while r.next_elem(first_s)? {
+            first_s = false
+            list.push(decode_timed_text_layer(mut r)?)
         }
         out.insert(move key, move list)
     }

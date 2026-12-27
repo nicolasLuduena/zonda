@@ -1,0 +1,223 @@
+/// Acceptance tests verifying that a guide song track is completely excluded from MP4 export
+/// (matching the same project without the guide) and that a guide-only reel exports cleanly.
+namespace export
+
+priv fn sg_push_le(mut out: std.bytes.Bytes, value: u64, bytes: u64) {
+    for i in 0..bytes { out.push_byte(((value >> (8 * i)) & 255).to_u8()) }
+}
+
+priv fn sg_tone_wav(seconds: u64, freq_hz: f64, amplitude: f64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let put = seconds * 48_000 * 4
+    out.push_str("RIFF")
+    sg_push_le(mut out, 36 + put, 4)
+    out.push_str("WAVEfmt ")
+    for (value, bytes) in [(16u64, 4u64), (1, 2), (2, 2), (48_000, 4), (192_000, 4), (4, 2), (16, 2)] {
+        sg_push_le(mut out, value, bytes)
+    }
+    out.push_str("data")
+    sg_push_le(mut out, put, 4)
+    for i in 0..seconds * 48_000 {
+        let phase = 2.0 * std.f64.PI * freq_hz * i.to_f64() / 48_000.0
+        let v = std.f64.round(std.f64.sin(phase) * amplitude * 32_767.0).to_i64()
+        let sample = (if v < 0 { v + 65_536 } else { v }).to_u64()
+        sg_push_le(mut out, sample, 2)
+        sg_push_le(mut out, sample, 2)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn sg_build_reel(
+    canon: str,
+    mut proj: zonda.doc.Project,
+    with_voice: bool,
+    with_guide: bool,
+    mark_as_guide: bool,
+) needs { std.sys.Fs } fails { zonda.doc.DocError, std.sys.IoError, zonda.time.TimeError } {
+    std.sys.Fs.make_dir_all(std.path.join(canon, "assets"))?
+    let fixture = if std.sys.Fs.exists("tests/fixtures/a2_sample_quad.png")? { "tests/fixtures/a2_sample_quad.png" } else { "../tests/fixtures/a2_sample_quad.png" }
+    let img_bytes = std.sys.Fs.read(fixture)?
+    std.sys.Fs.write(std.path.join(canon, "assets/quad.png"), img_bytes)?
+    proj.media.insert("photo", zonda.doc.SmartMedia {
+        id: "photo",
+        kind: .Image,
+        storage: .CopiedAsset,
+        asset_path: "assets/quad.png",
+        sha256: zonda.doc.sha256_bytes(img_bytes.view_of()),
+        size_bytes: img_bytes.len(),
+        width: 32,
+        height: 32,
+    })
+
+    let one_sec = zonda.time.Ticks.from_seconds(1)?
+    let one_rate = zonda.time.Rational.new(1, 1)?
+    proj.compositions.insert("reel", zonda.doc.Composition {
+        id: "reel",
+        name: "Reel",
+        body: .Timed {
+            timeline: zonda.doc.Timeline {
+                width: 128,
+                height: 128,
+                background: zonda.doc.ColorRgba.from_u8(20, 40, 60, 255),
+                frame_rate: zonda.time.FrameRate.new(30, 1)?,
+                duration: one_sec,
+                tracks: [zonda.doc.Track {
+                    id: "tv",
+                    name: "Video",
+                    kind: .Video,
+                    visible: true,
+                    clips: [zonda.doc.Clip {
+                        id: "cp",
+                        name: "Photo",
+                        media_id: "photo",
+                        timeline_in: zonda.time.ZERO,
+                        duration: one_sec,
+                        source_in: zonda.time.ZERO,
+                        playback_rate: one_rate,
+                        opacity: 1.0f32,
+                        transform: zonda.doc.Transform2D { x: 64.0f32, y: 64.0f32, scale_x: 4.0f32, scale_y: 4.0f32, rotation_deg: 0.0f32 },
+                    }],
+                }],
+            },
+        },
+    })
+
+    if with_voice {
+        let voice_wav = sg_tone_wav(1, 440.0, 0.25)
+        std.sys.Fs.write(std.path.join(canon, "assets/voice.wav"), voice_wav)?
+        proj.media.insert("m-voice", zonda.doc.SmartMedia {
+            id: "m-voice",
+            kind: .Audio,
+            storage: .CopiedAsset,
+            asset_path: "assets/voice.wav",
+            sha256: zonda.doc.sha256_bytes(voice_wav.view_of()),
+            size_bytes: voice_wav.len(),
+            width: 0,
+            height: 0,
+            duration: .Some(one_sec),
+        })
+        proj.add_audio_track("reel", zonda.doc.AudioTrack {
+            id: "track-voice",
+            name: "Voice",
+            gain: 1.0f32,
+            clips: [zonda.doc.AudioClip {
+                id: "aclip-voice",
+                name: "Voice",
+                media_id: "m-voice",
+                timeline_in: zonda.time.ZERO,
+                duration: one_sec,
+                source_in: zonda.time.ZERO,
+                playback_rate: one_rate,
+                gain: 1.0f32,
+            }],
+        })?
+    }
+
+    if with_guide {
+        let song_wav = sg_tone_wav(1, 880.0, 0.7)
+        std.sys.Fs.write(std.path.join(canon, "assets/song.wav"), song_wav)?
+        proj.media.insert("m-song", zonda.doc.SmartMedia {
+            id: "m-song",
+            kind: .Audio,
+            storage: .CopiedAsset,
+            asset_path: "assets/song.wav",
+            sha256: zonda.doc.sha256_bytes(song_wav.view_of()),
+            size_bytes: song_wav.len(),
+            width: 0,
+            height: 0,
+            duration: .Some(one_sec),
+        })
+        proj.add_audio_track("reel", zonda.doc.AudioTrack {
+            id: "track-guide",
+            name: "Hit Song",
+            gain: 1.0f32,
+            clips: [zonda.doc.AudioClip {
+                id: "aclip-guide",
+                name: "Hit Song",
+                media_id: "m-song",
+                timeline_in: zonda.time.ZERO,
+                duration: one_sec,
+                source_in: zonda.time.ZERO,
+                playback_rate: one_rate,
+                gain: 1.0f32,
+            }],
+        })?
+        if mark_as_guide {
+            let ext = zonda.doc.SoundExt {}
+            ext.set_guide_track("reel", .Some("track-guide"))
+            zonda.doc.write_sound_ext(mut proj, ext)?
+        }
+    }
+    let _ = zonda.doc.save_project_dir(canon, proj)?
+}
+
+test "export with a guide song has identical audio to the same project without the guide" {
+    provide {
+        NoopExportControl(), ExportFastFfi, frames.FramesFfi, mix.MixFfi, encode.EncodeFfi
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio
+    } {
+        let dir = std.r#test.TempDir.with_prefix("x0_guide_cmp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let (canon_plain, proj_plain) = make_test_project(std.path.join(dir.path(), "plain"), "Plain")?
+        sg_build_reel(canon_plain, mut proj_plain, true, false, false)?
+
+        let (canon_guided, proj_guided) = make_test_project(std.path.join(dir.path(), "guided"), "Guided")?
+        sg_build_reel(canon_guided, mut proj_guided, true, true, true)?
+
+        let (canon_included, proj_included) = make_test_project(std.path.join(dir.path(), "included"), "Included")?
+        sg_build_reel(canon_included, mut proj_included, true, true, false)?
+
+        let gpu = render.OffscreenGpu.new()?
+        defer gpu.close()
+
+        let .Completed(out_plain) = run_timed_mp4_export(mut gpu, TimedMp4ExportRequest {
+            project_dir: canon_plain.clone(), project: proj_plain, composition_id: "reel", output_width: 128, output_height: 128, rel_out: "plain.mp4"
+        })? else { assert false; return }
+        let .Completed(out_guided) = run_timed_mp4_export(mut gpu, TimedMp4ExportRequest {
+            project_dir: canon_guided.clone(), project: proj_guided, composition_id: "reel", output_width: 128, output_height: 128, rel_out: "guided.mp4"
+        })? else { assert false; return }
+        let .Completed(out_included) = run_timed_mp4_export(mut gpu, TimedMp4ExportRequest {
+            project_dir: canon_included.clone(), project: proj_included, composition_id: "reel", output_width: 128, output_height: 128, rel_out: "included.mp4"
+        })? else { assert false; return }
+
+        let pcm_plain = mix.decode_audio_pcm_48k_stereo(out_plain.encode_report.output_path)?
+        let pcm_guided = mix.decode_audio_pcm_48k_stereo(out_guided.encode_report.output_path)?
+        let pcm_included = mix.decode_audio_pcm_48k_stereo(out_included.encode_report.output_path)?
+
+        assert pcm_plain.samples.len() == pcm_guided.samples.len()
+        assert pcm_plain.samples.len() > 0
+        for i in 0..pcm_plain.samples.len() {
+            assert pcm_plain.samples[i] == pcm_guided.samples[i]
+        }
+
+        // Confirm the song actually changes the export when converted to an ordinary track.
+        let rms_plain = pcm_plain.rms_in_range(zonda.time.Ticks.from_millis(100)?, zonda.time.Ticks.from_millis(900)?)?
+        let rms_included = pcm_included.rms_in_range(zonda.time.Ticks.from_millis(100)?, zonda.time.Ticks.from_millis(900)?)?
+        assert rms_included > rms_plain + 0.15
+    }
+}
+
+test "a reel whose only sound is the guide track exports cleanly without an audio stream" {
+    provide {
+        NoopExportControl(), ExportFastFfi, frames.FramesFfi, mix.MixFfi, encode.EncodeFfi
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio
+    } {
+        let dir = std.r#test.TempDir.with_prefix("x0_guide_only")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let (canon, proj) = make_test_project(std.path.join(dir.path(), "only"), "Guide Only")?
+        sg_build_reel(canon, mut proj, false, true, true)?
+
+        let gpu = render.OffscreenGpu.new()?
+        defer gpu.close()
+
+        let .Completed(out) = run_timed_mp4_export(mut gpu, TimedMp4ExportRequest {
+            project_dir: canon.clone(), project: proj, composition_id: "reel", output_width: 128, output_height: 128, rel_out: "guide_only.mp4"
+        })? else { assert false; return }
+        assert std.sys.Fs.exists(out.encode_report.output_path)?
+        assert (try mix.decode_audio_pcm_48k_stereo(out.encode_report.output_path)) is .Err(mix.MixError.NoAudioStream { .. })
+    }
+}

@@ -36,7 +36,7 @@ pub fn shortcuts() -> Vec<Shortcut> {
     let all: Vec<Shortcut> = []
     for (group, key, keys) in [
         ("general", "commands", "Ctrl+K"), ("general", "settings", "Ctrl+,"), ("general", "find", "Ctrl+F"), ("general", "undo", "Ctrl+Z"), ("general", "redo", "Ctrl+Shift+Z")
-        ("general", "back", "Esc"), ("general", "rename", "F2"), ("general", "left-pane", "Ctrl+B"), ("general", "export", "Ctrl+E"), ("general", "versions", "Ctrl+Shift+H")
+        ("general", "back", "Esc"), ("general", "rename", "F2"), ("general", "left-pane", "Ctrl+B"), ("general", "right-pane", "Ctrl+Shift+B"), ("general", "export", "Ctrl+E"), ("general", "versions", "Ctrl+Shift+H")
         ("general", "image", "Ctrl+Shift+G"), ("general", "video", "Ctrl+Shift+V"), ("general", "erase", "Ctrl+Shift+M"), ("general", "keys", "Ctrl+Shift+K"), ("general", "bookmark", "F12")
         ("playback", "play", "Space"), ("playback", "frame", "Left Right"), ("playback", "ends", "Home End"), ("playback", "loop", "L"), ("playback", "mute", "M")
         ("timeline", "split", "S"), ("timeline", "trim", "[ ]"), ("timeline", "move", ", ."), ("timeline", "delete", "Delete"), ("timeline", "zoom", "Plus Minus"), ("timeline", "fit", "0")
@@ -80,9 +80,9 @@ fn entries() -> Vec<Entry> {
         ("photo-length", .Playback), ("rotate-steps", .Playback), ("snap", .Playback), ("graphics", .Playback), ("sound", .Playback)
         ("export-folder", .Exports), ("export-quality", .Exports), ("checkpoints", .Exports), ("checkpoints-kept", .Exports)
         ("plugins-skills", .Plugins), ("plugins-skills-folder", .Plugins), ("plugins-folder", .Plugins), ("plugins-warnings", .Plugins)
-        ("keys", .Advanced), ("jobs", .Advanced), ("tools", .Advanced), ("dev", .Advanced), ("diagnostics", .Advanced)
+        ("keys", .Advanced), ("external-mcp", .Advanced), ("jobs", .Advanced), ("tools", .Advanced), ("dev", .Advanced), ("diagnostics", .Advanced)
     ] {
-        let title = match id { "voiceover" | "sfx" | "images" | "video" | "cutout" | "captions" => "service-does-$id", "voices" => "service-voice", "keys" => "providers-keys-heading", "jobs" => "media-jobs-heading", _ => "settings-$id" }
+        let title = match id { "voiceover" | "sfx" | "images" | "video" | "cutout" | "captions" => "service-does-$id", "voices" => "service-voice", "keys" => "providers-keys-heading", "external-mcp" => "external-mcp-drawer-title", "jobs" => "media-jobs-heading", _ => "settings-$id" }
         all.push(Entry { id: id.clone(), title, more: .Some("settings-$id-words"), section })
     }
     for one in shortcuts() { all.push(Entry { id: "shortcut-${one.key}", title: one.title_key(), section: .Shortcuts, group: one.group.clone(), keys: one.keys.clone() }) }
@@ -122,9 +122,10 @@ pub fn search(desk: zonda_ui.Desk, query: str) -> Vec<Entry> {
 /// that the daemon gave and no name of a project or a key: nothing in it is anybody's but the settings themselves.
 pub fn diagnostics(desk: zonda_ui.Desk) -> str {
     let daemon = match desk.status { .Connecting => "connecting", .Connected { .. } => "connected", .Disconnected { .. } => "disconnected" }
+    let fallback_os = match std.os.target() { .MacOs => "macOS", .Windows => "Windows", _ => "linux" }
     std.text.join([
         "zonda: ${zonda.proto.VERSION}"
-        "os: ${if desk.os_name == "" { "linux" } else { desk.os_name.clone() }}"
+        "os: ${if desk.os_name == "" { fallback_os } else { desk.os_name.clone() }}"
         "daemon: $daemon"
         "live_updates: ${desk.ws_live}"
         "theme: ${desk.theme.look.name()}"
@@ -134,8 +135,13 @@ pub fn diagnostics(desk: zonda_ui.Desk) -> str {
     ], "\n")
 }
 
-/// The name that the system goes by, like "Ubuntu 24.04 LTS".
+/// The name that the system goes by, like "Ubuntu 24.04 LTS", "macOS", or "Windows".
 pub fn read_os_name() -> str needs { std.sys.Fs } {
+    match std.os.target() {
+        .MacOs => return "macOS",
+        .Windows => return "Windows",
+        _ => (),
+    }
     for path in ["/etc/os-release", "/usr/lib/os-release"] {
         let read: Option<str> = try std.sys.Fs.read_text(path)
         if read is .Some(text) && os_name_in(text) is .Some(name) { return name }
@@ -160,7 +166,14 @@ pub enum OwnFolder { Plugins, Skills }
 priv fn OwnFolder.dir_name(f: OwnFolder) -> str { match f { .Plugins => "plugins", .Skills => "skills" } }
 
 /// Where it is. Media tools are among the plugins.
-pub fn tools_path(config_dir: Option<str>, which: OwnFolder = .Plugins) -> str { if config_dir is .Some(dir) { std.path.join(dir, which.dir_name()) } else { "~/.config/zonda/${which.dir_name()}" } }
+pub fn tools_path(config_dir: Option<str>, which: OwnFolder = .Plugins) -> str {
+    if config_dir is .Some(dir) { return std.path.join(dir, which.dir_name()) }
+    match std.os.target() {
+        .MacOs => "~/Library/Application Support/Zonda/${which.dir_name()}",
+        .Windows => "%APPDATA%\\Zonda\\${which.dir_name()}",
+        _ => "~/.config/zonda/${which.dir_name()}",
+    }
+}
 
 priv const FOLDER_MODE: u32 = 0o700
 
@@ -168,7 +181,7 @@ priv const FOLDER_MODE: u32 = 0o700
 /// settings may be a link, for what is in it is run, or read by an AI: a link could put it anywhere. An error is a word for `why_not`.
 pub fn tools_folder(config_dir: Option<str>, which: OwnFolder = .Plugins) -> Result<str, str> needs { std.sys.Fs } {
     let .Some(dir) = config_dir else { return .Err(WHY_NONE) }
-    if !dir.starts_with("/") || (try zonda.doc.validate_no_traversal_str(dir)).is_err() { return .Err(WHY_NONE) }
+    if !std.path.is_abs_in(std.path.host_flavor(), dir) || (try zonda.doc.validate_no_traversal_str(dir)).is_err() { return .Err(WHY_NONE) }
     let name = which.dir_name()
     if own_folder_at(dir) is .Err(why) { return .Err(why) }
     if own_folder_at(std.path.join(dir, name)) is .Err(why) { return .Err(why) }
@@ -210,7 +223,9 @@ priv const WHY_CLOSED: str = "closed"
 
 /// Why it didn't go, in the person's own language. What isn't known here is said without its words, which are English.
 fn why_not(desk: zonda_ui.Desk, raw: str) -> str {
-    if raw.contains("xdg-open") { return desk.say("r5-export-why-folder") }
+    if raw.contains("xdg-open") || raw.contains("failed to launch open") || raw.contains("failed to launch explorer.exe") || raw.contains("failed to detach open") || raw.contains("failed to detach explorer.exe") {
+        return desk.say("r5-export-why-folder")
+    }
     let is_known = [WHY_NONE, WHY_LINK, WHY_FILE, WHY_CLOSED].any(|why| why == raw)
     desk.say(if is_known { "settings-why-$raw" } else { "settings-why-other" })
 }

@@ -4,24 +4,25 @@ namespace zondad
 
 const USAGE: str = r"Zonda local loopback control-plane daemon
 
-Usage: zondad [--bind ADDR:PORT] [--runtime-dir DIR] [--config-dir DIR] [--projects-dir DIR]
+Usage: zondad [--bind ADDR:PORT] [--runtime-dir DIR] [--config-dir DIR] [--projects-dir DIR] [--code-mode]
 
   --bind          Loopback address to listen on [env: ZONDA_DAEMON_BIND] [default: 127.0.0.1:0]
   --runtime-dir   Where daemon.json goes [env: ZONDA_RUNTIME_DIR]
   --config-dir    Settings and plugins [env: ZONDA_CONFIG_DIR]
-  --projects-dir  Where new projects go [env: ZONDA_PROJECTS_DIR]"
+  --projects-dir  Where new projects go [env: ZONDA_PROJECTS_DIR]
+  --code-mode     Enable experimental MCP Code Mode (`execute`) [env: ZONDA_CODE_MODE] [default: off]"
 
 /// Enough for a few slow disks at once; a worker is only busy while it reads or resolves files.
 const WORKERS: u64 = 8
 
 /// The parts of the system the daemon uses.
-layer Machine = { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Signals.Live }
+layer Machine = { Parent, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Signals.Live }
 
-struct Options { bind: str, runtime_dir: str, config_dir: str, projects_dir: str }
+struct Options { bind: str, runtime_dir: str, config_dir: str, projects_dir: str, code_mode: bool = false }
 
 pub fn main() -> u8 {
     provide {
-        Machine, std.os.Libc, std.sys.ProcSys, Parent, std.tasks.PoolTasks,
+        Machine, std.os.Libc, std.sys.ProcSys, HelperRlimit, std.tasks.PoolTasks,
         media_import.MediaImportFfi, zonda.https_client.HttpsFfi, zonda.open_files.OpenFilesSys,
         export.ExportFastFfi, frames.FramesFfi, mix.MixFfi, encode.EncodeFfi,
         render.Wgpu, render.Memory, render.WgpuCallbacks,
@@ -31,6 +32,11 @@ pub fn main() -> u8 {
         zonda.open_files.keep_from_programs()
         let args = std.os.args()
         if args.len() > 0 && args[0] == AGENT_ARG { return become_agent(args.slice(1, args.len())) }
+        if args.len() > 0 && args[0] == CODE_MODE_HELPER_ARG { return run_code_mode_helper(args.slice(1, args.len())) }
+        if args.contains("--version") || args.contains("-V") {
+            std.sys.Stdio.write_out(std.bytes.of_str("zondad ${zonda.proto.VERSION}\n")) ?? ()
+            return 0
+        }
         if args.contains("--help") || args.contains("-h") {
             std.sys.Stdio.write_out(std.bytes.of_str("${USAGE}\n")) ?? ()
             return 0
@@ -42,14 +48,21 @@ pub fn main() -> u8 {
 }
 
 fn options(args: Vec<str>) -> Options needs { std.sys.Env } fails { Failure } {
+    let cm_env = variable("ZONDA_CODE_MODE") ?? ""
     let o = Options {
         bind: variable("ZONDA_DAEMON_BIND") ?? "127.0.0.1:0",
         runtime_dir: variable("ZONDA_RUNTIME_DIR") ?? "",
         config_dir: variable("ZONDA_CONFIG_DIR") ?? "",
         projects_dir: variable("ZONDA_PROJECTS_DIR") ?? "",
+        code_mode: cm_env == "1" || cm_env == "true",
     }
     let i: u64 = 0
     while i < args.len() {
+        if args[i] == "--code-mode" {
+            o.code_mode = true
+            i += 1
+            continue
+        }
         let eq = std.bytes.find_byte(args[i], 0, args[i].len(), '=')
         let name = "${args[i][0..eq]}"
         let value = ""
@@ -84,7 +97,7 @@ fn loopback(text: str) -> std.sys.SocketAddr fails { Failure } {
 /// Runs the daemon until it is asked to stop, or returns at once when another one already
 /// answers for this runtime folder.
 fn start(o: Options) needs {
-    std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks,
+    Parent, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks,
     media_import.MediaImportFfi, zonda.https_client.HttpsFfi,
     export.ExportFastFfi, frames.FramesFfi, mix.MixFfi, encode.EncodeFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
     text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe
@@ -107,7 +120,7 @@ fn start(o: Options) needs {
 }
 
 fn serve(addr: std.sys.SocketAddr, folder: str, o: Options) needs {
-    std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks,
+    Parent, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks,
     media_import.MediaImportFfi, zonda.https_client.HttpsFfi,
     export.ExportFastFfi, frames.FramesFfi, mix.MixFfi, encode.EncodeFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
     text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe
@@ -134,6 +147,7 @@ fn serve(addr: std.sys.SocketAddr, folder: str, o: Options) needs {
         poller, listener: listening, accepting: false, gate: Gate.new(port, me.token, own_token), lines: routes(), pid: me.pid,
         config_dir: cfg_dir, default_config_dir, agents_dir, secret_cache: SecretCache.new(user_secrets),
         projects_dir: projects_folder(o.projects_dir), clients: [], feeds: [], jobs: [],
+        code_mode_enabled: o.code_mode,
         app_cache: app_cache_root(o.config_dir), models: models_root(o.config_dir),
         http_policy: endpoint_policy(), now: http.Now { ms: 0, date: [0u8; 37] }, stopping: false,
     }
@@ -142,5 +156,19 @@ fn serve(addr: std.sys.SocketAddr, folder: str, o: Options) needs {
     defer { remove_discovery(folder, me) }
     listening = -1
     let own = OwnDoor { port, addr: match addr { .V4 { ip, .. } => .V4 { ip, port }, .V6 { .. } => std.sys.SocketAddr.V6 { ip: std.sys.Ipv6Addr.LOCALHOST, port } }, token: own_token }
-    run(mut f, signals, folder, me, own)?
+    let waker = f.poller.waker(token(KIND_WAKE, 0, 0)) ?? fail Failure { message: "cannot wait for workers" }
+    defer { std.sys.Waker.release(move waker) }
+    let done = std.sync.Channel.new<Done>(0)
+    defer { std.sync.Channel.release(move done) }
+    let code_mode_jobs = std.sync.Channel.new<CodeModeJob>(0)
+    defer { std.sync.Channel.release(move code_mode_jobs) }
+    scope {
+        let cm_workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..CODE_MODE_WORKERS {
+            cm_workers.push_linear(fork { work_code_mode(code_mode_jobs, done, waker) })
+        }
+        run(mut f, signals, folder, me, own, waker, done, code_mode_jobs)
+        std.sync.Channel.close(code_mode_jobs)
+        for w in move cm_workers { std.tasks.Task.join_ok(move w) }
+    }
 }

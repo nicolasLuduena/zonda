@@ -10,14 +10,21 @@ const SERVICE_READERS: u64 = 2
 const STOP_MS: u64 = 10_000
 
 /// Runs the daemon until it is asked to stop. `own` is how our workers reach us.
-fn run(mut f: Front, signals: std.sys.SignalWatcher, folder: str, me: Discovery, own: OwnDoor) needs {
-    std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks,
+fn run(
+    mut f: Front,
+    signals: std.sys.SignalWatcher,
+    folder: str,
+    me: Discovery,
+    own: OwnDoor,
+    waker: std.sys.Waker,
+    done: std.sync.Channel<Done>,
+    code_mode_jobs: std.sync.Channel<CodeModeJob>,
+) needs {
+    Parent, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks,
     media_import.MediaImportFfi, zonda.https_client.HttpsFfi,
     export.ExportFastFfi, frames.FramesFfi, mix.MixFfi, encode.EncodeFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
     text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe
-} fails { Failure } {
-    let waker = f.poller.waker(token(KIND_WAKE, 0, 0)) ?? fail Failure { message: "cannot wait for workers" }
-    defer { std.sys.Waker.release(move waker) }
+} {
     if std.sys.Signals.poll_fd(signals) is .Some(fd) { watch(mut f.poller, fd.raw_fd(), token(KIND_SIGNAL, 0, 0), 0, READ) }
     let jobs = std.sync.Channel.new<Job>(0)
     defer { std.sync.Channel.release(move jobs) }
@@ -43,8 +50,6 @@ fn run(mut f: Front, signals: std.sys.SignalWatcher, folder: str, me: Discovery,
     let live_plugins = std.sync.Channel.new<LiveOrder>(0)
     defer { std.sync.Channel.release(move live_plugins) }
     let config_dir = f.default_config_dir.clone() ?? ""
-    let done = std.sync.Channel.new<Done>(0)
-    defer { std.sync.Channel.release(move done) }
     let media_queue = std.sync.Channel.new<MediaJobSpec>(0)
     defer { std.sync.Channel.release(move media_queue) }
     let commit_lock = std.sync.Channel.new<()>(1)
@@ -79,10 +84,13 @@ fn run(mut f: Front, signals: std.sys.SignalWatcher, folder: str, me: Discovery,
     defer { std.sync.Shared.release_mutex<PluginCache>(move plugin_cache) }
     let chat_jobs = std.sync.Channel.new<ChatJob>(0)
     defer { std.sync.Channel.release(move chat_jobs) }
-    let chats = std.sync.Mutex.new(Chats.new())
+    let initial_chats = Chats.new()
+    initial_chats.learn(f.secret_cache.all_secrets())
+    let chats = std.sync.Mutex.new(move initial_chats)
     defer { Chats.release(std.sync.Mutex.into_inner(move chats)) }
     let guard = std.sys.Process.self_path() ?? ""
     f.guard = guard.clone()
+    f.own_door = .Some(own.clone())
     scope {
         let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for n in 0..WORKERS + INSTALL_WORKERS + 1 + AGENT_STATUS_WORKERS + SIGN_IN_WORKERS {
@@ -139,7 +147,7 @@ fn run(mut f: Front, signals: std.sys.SignalWatcher, folder: str, me: Discovery,
         for _ in 0..MAX_ACTIVE_MEDIA_JOBS {
             workers.push_linear(fork { work_media_jobs(media_queue, done, commit_lock, cancels, own.clone(), waker) })
         }
-        f.turn(signals, folder, me, jobs, agent_status_jobs, agent_install_jobs, agent_update_jobs, agent_sign_in_jobs, service_jobs, service_reads, agent_cells, secret_jobs, edit_jobs, transcript_jobs, transcript_stop, tool_jobs, media_queue, cancels, export_jobs, export_cancel, chat_jobs, live_media, live_plugins, done, chats)
+        f.turn(signals, folder, me, jobs, agent_status_jobs, agent_install_jobs, agent_update_jobs, agent_sign_in_jobs, service_jobs, service_reads, agent_cells, secret_jobs, edit_jobs, transcript_jobs, transcript_stop, tool_jobs, code_mode_jobs, media_queue, cancels, export_jobs, export_cancel, chat_jobs, live_media, live_plugins, done, chats)
         // A worker may be asking us for something, and nobody answers any more.
         f.hang_up_all()
         // An agent that is only starting cannot be told to stop. The system ends it with us.
@@ -150,6 +158,7 @@ fn run(mut f: Front, signals: std.sys.SignalWatcher, folder: str, me: Discovery,
         std.sync.Channel.close(live_media)
         std.sync.Channel.close(live_plugins)
         std.sync.Channel.close(chat_jobs)
+        std.sync.Channel.close(code_mode_jobs)
         std.sync.Channel.close(tool_jobs)
         std.sync.Channel.close(edit_jobs)
         std.sync.Channel.close(transcript_stop)
@@ -177,7 +186,7 @@ fn work(
     mask_turns: std.sync.Channel<()>,
     plugin_cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
     waker: std.sys.Waker,
-) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+) needs { Parent, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     loop {
         let job = jobs.recv() ?? return
         let result: Done = match move job {
@@ -204,22 +213,33 @@ fn work(
                 } else {
                     let mutates_secrets = group == "secrets"
                         && (request.path == "/v1/secrets/set" || request.path == "/v1/secrets/delete")
+                    let mutates_external_mcp = group == "external_mcp"
+                        && (request.path == "/v1/external-mcp/upsert"
+                            || request.path == "/v1/external-mcp/toggle"
+                            || request.path == "/v1/external-mcp/delete")
                     let cfg_dir = facts.chat_config_dir.clone()
-                    let reply = answer_with_cache(group, request, facts, install_lock, secrets_lock, plugin_cache)
-                    let went_well = reply.status >= 200u16 && reply.status < 300u16
-                    let changes_preferences = went_well && request.path == PREFERENCES_PATH && request.method is .Patch
-                    let refreshes_secrets = mutates_secrets && went_well
-                    // Warnings that were kept from before may quote what is a secret now.
-                    if refreshes_secrets { forget_all_plugins(plugin_cache) }
-                    let eager_secrets: Vec<str> = if refreshes_secrets {
-                        match resolve_user_secrets_checked(cfg_dir) {
-                            .Loaded { secrets } => secrets,
-                            .TransientError { .. } => [],
-                        }
+                    let upsert_ext_secrets: Vec<str> = if mutates_external_mcp && request.path == "/v1/external-mcp/upsert" {
+                        extract_upsert_external_mcp_secrets(request.body.view_of())
                     } else {
                         []
                     }
-                    Done.Answered { who, reply, refreshes_secrets, eager_secrets, changes_preferences }
+                    let reply = answer_with_cache(group, request, facts, install_lock, secrets_lock, plugin_cache)
+                    let went_well = reply.status >= 200u16 && reply.status < 300u16
+                    let changes_preferences = went_well && request.path == PREFERENCES_PATH && request.method is .Patch
+                    let refreshes_secrets = (mutates_secrets || mutates_external_mcp) && went_well
+                    let invalidates_idle_chats = mutates_external_mcp && went_well
+                    // Warnings that were kept from before may quote what is a secret now.
+                    if refreshes_secrets { forget_all_plugins(plugin_cache) }
+                    let eager_secrets: Vec<str> = if refreshes_secrets {
+                        let from_disk = match resolve_all_scrub_secrets_checked(cfg_dir) {
+                            .Loaded { secrets } => secrets,
+                            .TransientError { .. } => [],
+                        }
+                        zonda.redact.merge_secret_lists(from_disk, upsert_ext_secrets)
+                    } else {
+                        []
+                    }
+                    Done.Answered { who, reply, refreshes_secrets, eager_secrets, changes_preferences, invalidates_idle_chats }
                 }
             },
             .Plan_media { who, path, body, settings } => Done.Media_planned { who, plan: measured_plan(plan_media_call(path, body.view_of(), settings), settings, mask_turns) },
@@ -247,7 +267,7 @@ fn work_services(
         if answered.changed_tools || answered.changed_secrets { forget_all_plugins(plugin_cache) }
         if answered.changed_tools { let _ = done.send(Done.Tools_changed) }
         let eager_secrets: Vec<str> = if !answered.changed_secrets { [] } else {
-            match resolve_user_secrets_checked(cfg_dir) { .Loaded { secrets } => secrets, .TransientError { .. } => [] }
+            match resolve_all_scrub_secrets_checked(cfg_dir) { .Loaded { secrets } => secrets, .TransientError { .. } => [] }
         }
         let _ = done.send(Done.Answered { who, reply: answered.reply, refreshes_secrets: answered.changed_secrets, eager_secrets })
         waker.wake()
@@ -284,7 +304,7 @@ fn read_services(
     }
 }
 
-/// Dedicated unstarvable worker for `secrets.json` cache refreshes.
+/// Dedicated unstarvable worker for `secrets.json` and `external-mcp.json` cache refreshes.
 fn work_secrets(
     secret_jobs: std.sync.Channel<SecretRefreshJob>,
     done: std.sync.Channel<Done>,
@@ -292,10 +312,18 @@ fn work_secrets(
 ) needs { std.sys.Fs } {
     loop {
         let job = secret_jobs.recv() ?? return
-        let outcome = resolve_user_secrets_checked(job.config_dir)
+        let outcome = resolve_all_scrub_secrets_checked(job.config_dir)
         let _ = done.send(Done.Secrets { gen: job.gen, outcome })
         waker.wake()
     }
+}
+
+priv fn extract_upsert_external_mcp_secrets(body: [u8]) -> Vec<str> {
+    let text_res = try std.text.from_utf8_slice(body)
+    let .Ok(text) = text_res else { return [] }
+    let val_res = try std.json.Value.parse(text)
+    let .Ok(val) = val_res else { return [] }
+    zonda.redact.extract_external_mcp_secrets_from_value(val)
 }
 
 fn Front.turn(
@@ -316,6 +344,7 @@ fn Front.turn(
     transcript_jobs: std.sync.Channel<TranscriptJob>,
     transcript_stop: std.sync.Channel<()>,
     tool_jobs: std.sync.Channel<ToolJob>,
+    code_mode_jobs: std.sync.Channel<CodeModeJob>,
     media_queue: std.sync.Channel<MediaJobSpec>,
     cancels: Vec<std.sync.Atomic<u64>>,
     export_jobs: std.sync.Channel<ExportRun>,
@@ -337,10 +366,12 @@ fn Front.turn(
         let wait_ms = if next_tick == 0 { 0 } else if f.stopping { 10 } else { TICK_MS }
         let _ = std.sys.Poll.wait(mut f.poller, mut events, .Some(wait_ms * 1_000_000)) ?? 0
         f.read_clock()
+        f.sync_chat_secrets(chats)
         loop {
             let .Ok(result) = done.try_recv() else { break }
             f.finished(move result, export_cancel, chats)
         }
+        f.sync_chat_secrets(chats)
         for e in events { f.react(e, signals, chats) }
         f.give_edits(edit_jobs)
         f.give_live(live_media, live_plugins)
@@ -348,6 +379,8 @@ fn Front.turn(
         for job in move given_transcripts { let _ = transcript_jobs.send(move job) }
         let given_tools = std.mem.take(mut f.tool_jobs)
         for job in move given_tools { let _ = tool_jobs.send(move job) }
+        let given_code_mode = std.mem.take(mut f.code_mode_jobs)
+        for job in move given_code_mode { let _ = code_mode_jobs.send(move job) }
         let given_chats = std.mem.take(mut f.chat_jobs)
         for job in move given_chats { let _ = chat_jobs.send(move job) }
         let given = std.mem.take(mut f.jobs)

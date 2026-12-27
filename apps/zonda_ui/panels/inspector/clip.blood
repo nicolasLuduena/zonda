@@ -7,35 +7,87 @@ pub fn view_selected_clip_inspector(mut v: ui.View<Msg>, s: State, desk: zonda_u
     let .Some(sel) = resolve_selected_clip(proj, comp_id, desk.selected_timeline_clip) else { return false }
     let t = desk.theme
     let on = Picked.Clip { composition_id: comp_id.clone(), track_id: sel.track_id.clone(), clip_id: sel.clip_id.clone() }
+    let editable = !sel.locked
     let track_name = if sel.track_name.is_empty() { sel.track_id.clone() } else { sel.track_name.clone() }
     v.col("inspector-clip-section", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_MD }) { mut v =>
         probe.name(mut v, "inspector-clip-section")
         let words_w = room - 2.0 * zonda_ui.WORDS_IN
         v.col("header", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_HAIR, style: v.style(ui.Style { pad: ui.Insets.xy(zonda_ui.WORDS_IN, 0.0) }) }) { mut v =>
             wide_readout(mut v, "inspector-clip-name", sel.name, kit.font_name(), t.text_primary, words_w, desk)
-            value_readout(mut v, "lane-meta", "lane-meta", "${desk.say(sel.lane_kind.label_key())} · $track_name", kit.font_small(), t.text_muted, words_w, desk)
+            value_readout(mut v, "lane-meta", "lane-meta", if sel.lane_kind is .Shape { desk.say("layers-kind-shape") } else { "${desk.say(sel.lane_kind.label_key())} · $track_name" }, kit.font_small(), t.text_muted, words_w, desk)
         }
-        if sel.is_audio { hint(mut v, "inspector-audio-readonly-hint", desk.say("inspector-audio-readonly-hint"), t) }
+        if sel.locked {
+            hint(mut v, "inspector-layer-locked-hint", desk.say("inspector-layer-locked-hint"), t)
+            one_choice(mut v, zonda_ui.Item { key: "inspector-layer-lock-btn", label: desk.say("layers-lock-unlock") }, room, true, on, .Locked(false), desk)
+        }
+        if sel.is_audio {
+            audio_controls(mut v, s, desk, sel, on, room)
+        }
         if sel.lane_kind is .Captions { captions(mut v, desk, proj, comp_id, sel.track_id, on, room) }
         if !sel.is_audio {
             // An effect works on a picture; captions are drawn over it.
-            if !(sel.lane_kind is .Captions) { effects(mut v, s, desk, proj, on, true, room) }
-            opacity_row(mut v, s, desk, "inspector-clip-opacity", sel.opacity, on, true, room)
+            if sel.lane_kind is .Video | .Overlay { effects(mut v, s, desk, proj, on, true, room) }
+            movement(mut v, s, desk, proj, on, editable, room)
+            camera(mut v, s, desk, proj, on, room)
+            let (opacity, is_here) = if shape_of(on, proj) is .Some((_, shape)) { opacity_now(shape, desk.playhead) } else { (sel.opacity, true) }
+            opacity_row(mut v, s, desk, "inspector-clip-opacity", opacity, on, editable && is_here, room)
+            keyframes(mut v, s, desk, proj, on, editable, room)
             let join = joined(proj, on)
             if join is .Some(now) { blend_row(mut v, s, now, on, true, room, desk) }
-            one_choice(mut v, zonda_ui.Item { key: "edit-delete", label: desk.say("edit-delete") }, room, true, on, .Delete, desk)
+            one_choice(mut v, zonda_ui.Item { key: "edit-delete", label: desk.say("edit-delete") }, room, editable, on, .Delete, desk)
             if join is .Some(now) { looks_fold(mut v, s, now, proj, on, true, room, desk) }
         }
         v.col("timing-group", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_XS }) { mut v =>
             kit.section_heading(mut v, "inspector-timing-heading", desk.say("inspector-timing-heading"), "", t) { mut _v => }
             kv_row(mut v, "timeline-in", desk.say("inspector-clip-in-label"), format_timecode(sel.timeline_in), true, room, desk)
             kv_row(mut v, "duration", desk.say("inspector-clip-duration-label"), format_timecode(sel.duration), true, room, desk)
-            if sel.is_photo { return }
+            if sel.is_photo || sel.lane_kind is .Shape { return }
             kv_row(mut v, "source-in", desk.say("inspector-clip-source-in-label"), format_timecode(sel.source_in), true, room, desk)
             if !sel.is_audio { kv_row(mut v, "playback-rate", desk.say("inspector-clip-rate-label"), format_playback_rate(sel.playback_rate), true, room, desk) }
         }
     }
     true
+}
+
+/// Controls for an explicit audio clip: volume, mute, guide song status & conversion, and delete.
+priv fn audio_controls(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, sel: ResolvedSelectedClip, on: Picked, room: f32) {
+    let t = desk.theme
+    if sel.is_guide {
+        let badge_st = v.style(ui.Style { bg: .Some(t.bg_surface_raised), radius: kit.RADIUS_CONTROL, pad: ui.Insets.xy(kit.SPACE_SM, kit.SPACE_XS) })
+        v.col("inspector-guide-badge", ui.Box { w: .Fill, h: .Hug, style: badge_st }) { mut v =>
+            probe.name(mut v, "inspector-guide-badge")
+            wide_readout(mut v, "inspector-guide-badge-text", desk.say("timeline-guide-not-exported"), kit.font_small_medium(), t.text_primary, std.num.max(room - 2.0 * kit.SPACE_SM, 32.0f32), desk)
+        }
+    }
+    let gain = s.shown_value(.Volume, on, if std.f32.is_finite(sel.track_gain) { std.f32.clamp(sel.track_gain, 0.0f32, zonda.doc.MAX_AUDIO_GAIN) } else { 1.0f32 })
+    let vol_spec = NumberSpec {
+        key: "inspector-audio-volume", label: desk.say("inspector-audio-volume-label"), shown: percent(gain)
+        dial: .Volume, value: gain, low: 0.0, high: zonda.doc.MAX_AUDIO_GAIN, step: 0.05
+        less: .AudioGain(std.num.max(gain - STEP_OPACITY_DELTA, 0.0f32)), more: .AudioGain(std.num.min(gain + STEP_OPACITY_DELTA, zonda.doc.MAX_AUDIO_GAIN))
+    }
+    number_row(mut v, vol_spec, on, true, room, desk)
+    one_choice(mut v, zonda_ui.Item {
+        key: "inspector-audio-mute-btn"
+        label: desk.say(if sel.track_muted { "inspector-audio-unmute" } else { "inspector-audio-mute" })
+    }, room, true, on, .AudioMuted(!sel.track_muted), desk)
+    if sel.is_guide {
+        kit.button(mut v, "btn-guide-replace-song", desk.say("timeline-use-song-replace"), kit.ButtonSpec { kind: .Secondary, fill: true, disabled: !desk.is_connected() }, t, Msg.ReplaceGuideSong)
+        if s.confirm_include_guide {
+            let box_st = v.style(ui.Style { bg: .Some(t.bg_input), radius: kit.RADIUS_CONTROL, pad: ui.Insets.all(kit.SPACE_SM) })
+            v.col("inspector-guide-include-confirm", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_SM, style: box_st }) { mut v =>
+                probe.name(mut v, "inspector-guide-include-confirm")
+                v.text_box("inspector-guide-rights-note", desk.say("guide-include-rights-note"), .Fill, .Hug, v.style(ui.Style { font: kit.font_small(), color: .Some(t.text_primary) }))
+                probe.name(mut v, "inspector-guide-rights-note")
+                v.col("actions", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_XS }) { mut v =>
+                    kit.button(mut v, "btn-guide-include-confirm", desk.say("guide-include-in-export"), kit.ButtonSpec { kind: .Primary, size: .Sm, fill: true }, t, Msg.Keep { on: on.clone(), change: .IncludeGuideInExport })
+                    kit.button(mut v, "btn-guide-include-cancel", desk.say("guide-include-cancel"), kit.ButtonSpec { fill: true, ..zonda_ui.QUIET }, t, Msg.CancelIncludeGuide)
+                }
+            }
+        } else {
+            kit.button(mut v, "btn-guide-include-export", desk.say("guide-include-in-export"), kit.ButtonSpec { kind: .Secondary, fill: true }, t, Msg.AskIncludeGuide)
+        }
+    }
+    one_choice(mut v, zonda_ui.Item { key: "edit-delete", label: desk.say("edit-delete") }, room, true, on, .Delete, desk)
 }
 
 /// How all captions of the track look. Each style shows on the frame at the playhead.
