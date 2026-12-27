@@ -482,6 +482,17 @@ copy-doc-recoverable-copy-btn = Copiar texto
 copy-doc-recoverable-discard-btn = Descartar borrador
 copy-doc-recoverable-copy-failed = No se pudo copiar el borrador. Inténtalo de nuevo o selecciona el texto y cópialo.
 copy-doc-save-refused-other-project = No se guardó: «{ $project }» ya no era el proyecto abierto. Tu texto se conserva allí como borrador sin guardar. Abre «{ $project }» para guardarlo.
+copy-doc-close-warning-title = Se perderá texto sin guardar
+copy-doc-close-warning-body = { $count ->
+    [one] Tienes { $count } borrador sin guardar que no se pudo guardar para recuperación. Si cierras Zonda ahora, se perderá.
+   *[other] Tienes { $count } borradores sin guardar que no se pudieron guardar para recuperación. Si cierras Zonda ahora, se perderán.
+}
+copy-doc-close-warning-projects = { $count ->
+    [one] Proyecto: { $projects }
+   *[other] Proyectos: { $projects }
+}
+copy-doc-close-warning-go-back-btn = Volver
+copy-doc-close-warning-discard-btn = Descartar y cerrar
 copy-doc-editor-placeholder = Escribe las palabras que lo acompañan…
 copy-doc-editor-aria-label = Texto de la publicación
 copy-doc-guides-heading = Límites de caracteres
