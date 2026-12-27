@@ -91,6 +91,7 @@ fn run_with_strips(plan: probe.Plan, launch: LaunchConfig, paths: zonda.client.D
                 app.panels.player.trade_photos(photo_jobs, photos)
                 let changed = if app.desk.headless { app.pump_with_timeline_cache(orders, news, strip_jobs, strip_results, mut sh) } else { app.pump_host_with_timeline_cache(orders, news, strip_jobs, strip_results, mut sh) }
                 zonda_ui.dev.set_active(dev_active, app.dev.enabled)
+                if app.headless_wait_error is .Some(_) { return changed }
                 app.panels.canvas.pump_live(picture_jobs, picture_news)
                 app.panels.timeline.pump_waves(app.desk, wave_jobs, wave_news) || changed
             }
@@ -130,6 +131,8 @@ fn beside_daemon(headless: bool, launch: LaunchConfig, paths: zonda.client.Daemo
     defer { std.sync.Shared.release_atomic<u8>(move dev_active) }
     let dev_stop = std.sync.Shared.new_atomic<u8>(0u8)
     defer { std.sync.Shared.release_atomic<u8>(move dev_stop) }
+    let side_abort = std.sync.Shared.new_atomic<u8>(0u8)
+    defer { std.sync.Shared.release_atomic<u8>(move side_abort) }
     scope {
         let dev_worker = fork {
             let active = dev_active.share()
@@ -140,10 +143,16 @@ fn beside_daemon(headless: bool, launch: LaunchConfig, paths: zonda.client.Daemo
         }
         let side = fork {
             let active = dev_active.share()
-            work(orders, news, paths, launch, .Some(move active))
+            let abort = side_abort.share()
+            work(orders, news, paths, launch, .Some(move active), .Some(move abort))
         }
         let status = drive(mut app, orders, news, dev_active)
-        app.send_last_words(orders)
+        if app.headless_wait_error is .Some(_) {
+            // Skip flushing last edits and abort any stalled HTTP call so timed-out captures exit promptly.
+            zonda_ui.dev.request_stop(side_abort)
+        } else {
+            app.send_last_words(orders)
+        }
         // Keystrokes in the last batch are never lost (L2).
         app.dev.trace.flush()
         app.panels.copy_docs.close_journal(app.desk)
@@ -181,8 +190,10 @@ priv fn show_with_previews(plan: probe.Plan, mut app: Shell, paths: zonda.client
         let painter = fork { work_pictures(picture_jobs, picture_answers, paths) }
         let status = show(plan, mut app) { mut app, mut sh =>
             let changed = pump(mut app, mut sh)
+            if app.headless_wait_error is .Some(_) { return changed }
             let logo = app.pump_logo(logo_jobs, logos, mut sh)
             changed = app.pump_previews(jobs, answers, mut sh) || logo || changed
+            if app.headless_wait_error is .Some(_) { return changed }
             app.pump_pictures(picture_jobs, picture_answers, mut sh) || changed
         }
         std.sync.Channel.close(logo_jobs)
@@ -227,7 +238,7 @@ priv fn show(plan: probe.Plan, mut app: Shell, pump: |mut Shell, mut ui.Window| 
             let seen = app.note_scene(under.over, under.focused)
             let followed = app.follow(under)
             let redraw = app.tend_player(mut sh, size, now).redraw
-            app.headless_step(app.take_stale() || redraw || tip || followed || changed || seen)
+            .Ok(app.take_stale() || redraw || tip || followed || changed || seen)
         }
     }
     let sh = ui.Window.open(WINDOW_W, WINDOW_H, app.desk.say("app-window-title"), app.desk.theme.look.host(), .Standard { min_w_pt: MIN_WINDOW_W, min_h_pt: MIN_WINDOW_H })
