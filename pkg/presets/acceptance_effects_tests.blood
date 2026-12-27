@@ -259,7 +259,7 @@ test "custom shader packs on disk are ignored and only the builtin digests valid
         // All 12 built-in texts (10 current + 2 legacy 0.2.0/0.3.0) validate with matching kind,
         // and fail with mismatched kind.
         let all_builtin = zonda.data.builtin_effects()
-        assert all_builtin.len() == 8u64
+        assert all_builtin.len() == 12u64
         for eff in all_builtin {
             let kind: zonda.doc.ShaderKind = if eff.kind == "filter" { .Filter } else { .Transition }
             let wrong_kind: zonda.doc.ShaderKind = if eff.kind == "filter" { .Transition } else { .Filter }
@@ -475,4 +475,35 @@ test "the JSON of filter options may name a color table once" {
     assert decode_apply_shader_filter_options(mut none)?.lut == .None
     let twice = zonda.doc.JsonReader.new("$head,\"lut\":null,\"lut\":null}")
     assert (try decode_apply_shader_filter_options(mut twice)).is_err()
+}
+
+test "an overlay is applied with its seed, keeps to its bounds, and evaluates as built-in" {
+    let reg = PluginRegistry.builtin()?
+    let project = build_fx_test_project()?
+    let target = ShaderFilterTarget.PageLayer { composition_id: "comp-static", page_id: "p1", layer_id: "l1" }
+    for id in [SHADER_FILTER_MOTION_STREAKS_ID, SHADER_FILTER_LIGHT_LEAK_ID, SHADER_FILTER_FILM_GRAIN_ID, SHADER_FILTER_DUST_PARTICLES_ID] {
+        let made = reg.build_apply_shader_filter_transaction(id, project, ApplyShaderFilterOptions { target: target.clone() })?
+        let .SetProjectExt { r#namespace, value: .Some(value) } = made.commands[0] else { assert false; return }
+        let after = project.clone()
+        after.ext.insert(r#namespace.clone(), value.clone())
+        after.validate()?
+        // The project says what the seed is, also when nobody chose one.
+        let .Some(ext) = zonda.doc.read_shader_effects_ext(after)? else { assert false; return }
+        let .Some(asset) = ext.shaders.get_view(id) else { assert false; return }
+        assert asset.params.any(|p| p.name == "seed" && p.default == .Float(1.0f32) && p.min == .Some(0.0f32) && p.max == .Some(65535.0f32))
+        // No number of a project may land where the clock goes.
+        assert !asset.params.any(|p| p.slot == 3)
+        let .Some(effect) = zonda.doc.classify_builtin_shader(asset) else { assert false; return }
+        assert effect.name() == id && effect.follows_time()
+
+        let params: Map<str, zonda.doc.ShaderParamValue> = Map.new()
+        params.insert("seed", .Float(65535.0f32))
+        let _ = reg.build_apply_shader_filter_transaction(id, project, ApplyShaderFilterOptions { target: target.clone(), params: params.clone() })?
+        for (name, wrong) in [("seed", -1.0f32), ("seed", 65536.0), ("seed", std.f32.INFINITY), ("seed", std.f32.NAN), ("strength", 1.5), ("strength", std.f32.NAN), ("no-such", 0.0)] {
+            let bad: Map<str, zonda.doc.ShaderParamValue> = Map.new()
+            bad.insert(name.clone(), .Float(wrong))
+            assert (try reg.build_apply_shader_filter_transaction(id, project, ApplyShaderFilterOptions { target: target.clone(), params: bad })).is_err()
+        }
+    }
+    assert !zonda.doc.BuiltinEffect.Vignette.follows_time() && !zonda.doc.BuiltinEffect.Crossfade.follows_time()
 }

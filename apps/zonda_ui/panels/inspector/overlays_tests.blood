@@ -1,0 +1,69 @@
+/// The overlays in Edit: each is put on, tuned and taken off again, and says so in both languages.
+namespace zonda_ui.panels.inspector
+
+priv fn overlay_on(project: zonda.doc.Project, on: Picked, id: str) -> Option<zonda.doc.ShaderFilterBinding> {
+    for f in filters_on(project, on) { if f.shader_id == id { return .Some(f.clone()) } }
+    .None
+}
+
+test "the numbers of the overlays are those of the built-in shader pack" {
+    let reg = zonda.presets.PluginRegistry.builtin()?
+    let seen = 0u64
+    for id in ["motion-streaks", "light-leak", "film-grain", "dust-particles"] {
+        let .Some(found) = reg.shader_effect(id) else { assert false; return }
+        assert EFFECTS.any(|e| e.0 == id)
+        for spec in found.shader.params {
+            // A color is for whoever writes the project, there is no slider for it.
+            let .Float(normal) = spec.default else { continue }
+            let of_it = false
+            for r in OVERLAY_ROWS {
+                if r.filter != id || r.param != spec.name { continue }
+                of_it = true
+                assert r.normal == normal && .Some(r.low) == spec.min && .Some(r.high) == spec.max
+                assert r.dial.row().key == r.key
+            }
+            assert of_it
+            seen += 1
+        }
+    }
+    assert seen == OVERLAY_ROWS.len
+}
+
+test "each overlay is put on, brings its numbers, and is taken off, on a layer in English and Spanish" {
+    for locale in ["en", "es"] {
+        let s = on_layer(DOT, locale)?
+        let on = layer_at(DOT)
+        for id in ["motion-streaks", "light-leak", "film-grain", "dust-particles"] {
+            press(mut s, "edit-effect-$id")?
+            assert done(mut s)?.label.contains(effect_name(id, s.app.desk))
+            for r in OVERLAY_ROWS { assert has(mut s, "${r.key}-row") == (r.filter == id) }
+            for r in OVERLAY_ROWS {
+                if r.filter != id { continue }
+                assert reads(mut s, "${r.key}-value") == r.shown(r.normal)
+                press(mut s, "${r.key}-inc")?
+                let _ = done(mut s)?
+                let .Some(f) = overlay_on(project_of(s)?, on, id) else { assert false; return }
+                let .Some(.Float(now)) = f.params.lookup(r.param) else { assert false; return }
+                assert std.f32.abs(now - std.num.min(r.normal + r.by, r.high)) < 0.006 && reads(mut s, "${r.key}-value") == r.shown(now)
+            }
+            press(mut s, "edit-effect-$id")?
+            let _ = done(mut s)?
+            assert overlay_on(project_of(s)?, on, id) is .None
+        }
+    }
+}
+
+test "a seed is a whole number, and one from elsewhere stays in reach" {
+    let s = on_clip("track-vid", "clip-intro")?
+    press(mut s, "edit-effect-film-grain")?
+    let _ = done(mut s)?
+    let on = clip_at("track-vid", "clip-intro")
+    for (value, kept) in [(41_000.4f32, 41_000.0f32), (90_000.0, 65_535.0)] {
+        let .Some(far) = make(.FilterNumber { dial: .Overlay(.GrainSeed), value }, on, s.app.desk) else { assert false; return }
+        assert far.label == "Seed ${format_rounded_i64(kept)}"
+        let .SetProjectExt { value: .Some(ext), .. } = zonda.proto.Transaction.from_json_str(far.transaction)?.commands[0] else { assert false; return }
+        rework(mut s) { mut p => p.ext.insert(zonda.doc.SHADER_EFFECTS_EXT_NAMESPACE.clone(), ext.clone()) }
+        let .Some(f) = overlay_on(project_of(s)?, on, "film-grain") else { assert false; return }
+        assert f.params.lookup("seed") == .Some(.Float(kept)) && reads(mut s, "edit-grain-seed-value") == "${format_rounded_i64(kept)}"
+    }
+}
