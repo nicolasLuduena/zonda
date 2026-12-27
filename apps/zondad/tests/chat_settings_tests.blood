@@ -94,11 +94,6 @@ while IFS= read -r line; do
           IFS= read -r resp
           printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"answered"}}}}\n'
           printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
-        *'[permission-reject-only]'*)
-          printf '{"jsonrpc":"2.0","id":"perm-1","method":"session/request_permission","params":{"sessionId":"sess-1","toolCall":{"toolCallId":"tc-1","title":"Blocked op","kind":"delete"},"options":[{"optionId":"reject","name":"Reject","kind":"reject_once"}]}}\n'
-          IFS= read -r resp
-          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"blocked"}}}}\n'
-          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
         *'[permission]'*)
           printf '{"jsonrpc":"2.0","id":"perm-1","method":"session/request_permission","params":{"sessionId":"sess-1","toolCall":{"toolCallId":"tc-1","title":"Write notes.txt","kind":"edit"},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"reject","name":"Reject","kind":"reject_once"}]}}\n'
           IFS= read -r resp
@@ -119,18 +114,6 @@ done
     let script = "#!/bin/sh\nMODE=\"$mode\"\n"
     script.push(body)
     write_exec_script(path, script)?
-}
-
-priv fn post_request(path: str, json_body: str) -> Request {
-    let body = std.bytes.Bytes.new()
-    body.push_str(json_body)
-    Request {
-        method: .Post,
-        path: path.clone(),
-        query: "",
-        socket_key: "",
-        body: move body,
-    }
 }
 
 // ---- 1. Real kernel FIFO guard test for zonda.redact.load_optional_user_secret_store ----
@@ -489,28 +472,28 @@ test "answer_chat_settings enforces methods deny_unknown_fields and project path
         assert answer("chat_settings", get_req, facts, lock, secrets_lock).status == 405
 
         // Unknown field rejected -> 400
-        let bad_field = post_request(
+        let bad_field = posted(
             "/v1/chats/agent-status",
             "{\"project_dir\":${std.json.encode(project)},\"profile\":\"mock\",\"extra\":1}",
         )
         assert answer("chat_settings", bad_field, facts, lock, secrets_lock).status == 400
 
         // Traversal path rejected -> 400
-        let trav = post_request(
+        let trav = posted(
             "/v1/chats/agent-status",
             "{\"project_dir\":\"/tmp/../etc\",\"profile\":\"mock\"}",
         )
         assert answer("chat_settings", trav, facts, lock, secrets_lock).status == 400
 
         // Missing project dir rejected -> 404
-        let missing_dir = post_request(
+        let missing_dir = posted(
             "/v1/chats/agent-status",
             "{\"project_dir\":\"${tmp.path()}/does-not-exist\",\"profile\":\"mock\"}",
         )
         assert answer("chat_settings", missing_dir, facts, lock, secrets_lock).status == 404
 
         // Install for Mock returns 200 with install_failed and does NOT create cfg/agents
-        let mock_install = post_request(
+        let mock_install = posted(
             "/v1/chats/agent-install",
             "{\"project_dir\":${std.json.encode(project)},\"profile\":\"mock\"}",
         )
@@ -812,7 +795,7 @@ done
 
             // Flood 8 slow agent-status calls (more than AGENT_STATUS_WORKERS and equal to WORKERS)
             for idx in 1..9u64 {
-                let req = post_request("/v1/chats/agent-status", body)
+                let req = posted("/v1/chats/agent-status", body)
                 let _ = agent_status_jobs.send(Job.Answer { who: idx, group: "chat_settings", request: move req, facts: facts.clone() })
             }
             std.sys.Clock.sleep(std.time.millis(80))
@@ -965,7 +948,7 @@ test "M4: SecretCache monotonic generation rejects stale refreshes and preserves
         let tmp = zondad_test_temp_dir("zonda-m4-")?
         defer std.test.TempDir.close_quiet(move tmp)
         write_secret_store(tmp.path(), "{\"KEY\": ")?
-        let outcome = resolve_user_secrets_checked(.Some(tmp.path()))
+        let outcome = resolve_all_scrub_secrets_checked(.Some(tmp.path()))
         assert outcome is .TransientError { .. }
         let g3 = cache.next_refresh_gen()
         assert !cache.apply(g3, outcome)
@@ -973,7 +956,7 @@ test "M4: SecretCache monotonic generation rejects stale refreshes and preserves
 
         // Legitimate empty store updates cleanly on newer gen
         std.sys.Fs.remove_tree(std.path.join(tmp.path(), zonda.redact.USER_SECRET_STORE_FILE_NAME))?
-        let empty_outcome = resolve_user_secrets_checked(.Some(tmp.path()))
+        let empty_outcome = resolve_all_scrub_secrets_checked(.Some(tmp.path()))
         assert empty_outcome == .Loaded { secrets: [] }
         let g4 = cache.next_refresh_gen()
         assert cache.apply(g4, empty_outcome)
@@ -1289,7 +1272,7 @@ test "N4: Blood-answered /v1/secrets/set and /v1/secrets/delete trigger RefreshS
             defer { Chats.release(std.sync.Mutex.into_inner(move chats)) }
 
             // 1. Set secret via Blood /v1/secrets/set on the worker pool.
-            let set_req = post_request("/v1/secrets/set", "{\"key\":\"N4_API_KEY\",\"value\":\"$secret\"}")
+            let set_req = posted("/v1/secrets/set", "{\"key\":\"N4_API_KEY\",\"value\":\"$secret\"}")
             let _ = jobs.send(Job.Answer { who: 1, group: "secrets", request: move set_req, facts: facts.clone() })
             if (try done.recv()) is .Ok(ans_set) {
                 match move ans_set {
@@ -1309,7 +1292,7 @@ test "N4: Blood-answered /v1/secrets/set and /v1/secrets/delete trigger RefreshS
             set_cached = f.secret_cache.secrets.contains(secret)
 
             // 2. Delete secret via Blood /v1/secrets/delete also triggers RefreshSecrets, and N2 keeps it retired!
-            let del_req = post_request("/v1/secrets/delete", "{\"key\":\"N4_API_KEY\"}")
+            let del_req = posted("/v1/secrets/delete", "{\"key\":\"N4_API_KEY\"}")
             let _ = jobs.send(Job.Answer { who: 2, group: "secrets", request: move del_req, facts })
             if (try done.recv()) is .Ok(ans_del) {
                 match move ans_del {

@@ -10,20 +10,14 @@ another one the second time, or nothing at all. The cases also run as a typed re
 which must end the same way.
 """
 import base64, http.client, json, os, pathlib, socket, ssl, struct, subprocess, sys, tempfile, threading, time, zlib
+import live_jobs
+from live_jobs import Daemon, Listener, check, wait_for
 
 PUBLIC, PRIVATE = "93.184.216.34", ["127.0.0.1", "10.0.0.5", "169.254.169.254", "100.64.0.1", "::1", "fd00::5"]
 # The first line is also what a cut at 512 bytes goes through.
 KEY, LINES = "fake-not-a-real-secret-HTTPS0000", "fake-first-line-\"é\"\nfake-second-line/x"
 chunk = lambda t, d: struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d))
 PNG = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 2, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress((b"\0" + b"\x10\x80\xf0" * 2) * 2)) + chunk(b"IEND", b"")
-
-checks = 0
-def check(ok, what, seen=""):
-    global checks
-    if not ok: raise SystemExit(f"FAILED: {what}\n  {seen}")
-    checks += 1
-    print(f"ok: {what}")
-
 
 def run(*args): subprocess.run(args, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 
@@ -121,41 +115,6 @@ class Provider(threading.Thread):
         if path == "/cut": return 401, b"x" * 490 + auth.encode() + body.encode()
         if path == "/quote": return said(400, {"sent": body, "auth": auth})
         return said(200, {"data": base64.b64encode(PNG).decode()})
-
-
-class Daemon:
-    def __init__(self, port, token): self.port, self.token = port, token
-
-    def post(self, path, body):
-        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=60)
-        c.request("POST", path, json.dumps(body), {"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"})
-        r = c.getresponse()
-        text = r.read().decode()
-        c.close()
-        if r.status != 200: raise SystemExit(f"FAILED: {path} answered {r.status}: {text}")
-        return json.loads(text)
-
-
-class Listener(threading.Thread):
-    def __init__(self, daemon, project):
-        super().__init__(daemon=True)
-        self.heard = b""
-        self.s = socket.create_connection(("127.0.0.1", daemon.port))
-        self.s.sendall(f"GET /v1/ws?project={project} HTTP/1.1\r\nHost: 127.0.0.1:{daemon.port}\r\nAuthorization: Bearer {daemon.token}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {base64.b64encode(os.urandom(16)).decode()}\r\n\r\n".encode())
-        while b'"hello"' not in self.heard: self.heard += self.s.recv(65536)
-        self.start()
-
-    def run(self):
-        while got := self.s.recv(65536): self.heard += got
-
-
-def wait_for(what, seconds, test):
-    until = time.monotonic() + seconds
-    while time.monotonic() < until:
-        got = test()
-        if got: return got
-        time.sleep(0.01)
-    raise SystemExit(f"FAILED: waited {seconds} s for {what}")
 
 
 class Bench:
@@ -269,7 +228,6 @@ def main():
             cases(b, names, provider, Listener(d, project))
             # The daemon has to end although a lookup is still under way.
             b.start(b.tool("silent", "stop"))
-            asked = names.asked["silent"]
             time.sleep(0.2)
         finally:
             begun = time.monotonic()
@@ -279,7 +237,7 @@ def main():
         leaks = [str(p) for p in root.rglob("*") if p.is_file() and p.name != "secrets.json" and b"fake-" in p.read_bytes()]
         check(leaks == [], "no file but secrets.json holds a secret, the log included", leaks)
         check(not list(pathlib.Path(project, ".zonda/cache/media_jobs").iterdir()), "no temporary file is left")
-    print(f"{checks} checks passed")
+    print(f"{live_jobs.checks} checks passed")
 
 
 main()

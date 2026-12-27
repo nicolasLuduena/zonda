@@ -43,6 +43,23 @@ pub fn ensure_library_subdir(cache_dir: str, name: str) -> Result<str, LibraryEr
     .Ok(sub)
 }
 
+priv fn write_sync_close_or_remove(move fd: std.os.Fd, path: str, bytes: [u8]) -> Result<(), LibraryError> needs { std.sys.Fs } {
+    let wrote: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    if wrote is .Err(e) {
+        std.sys.Fs.close_quiet(move fd)
+        let _ = remove_media_file_quiet(path)
+        return .Err(.CacheIo { detail: e.kind.message() })
+    }
+    if (try std.sys.Fs.close(move fd)) is .Err(e) {
+        let _ = remove_media_file_quiet(path)
+        return .Err(.CacheIo { detail: e.kind.message() })
+    }
+    .Ok(())
+}
+
 /// Writes `bytes` atomically to `dest_path` (temp file in same folder, `0600`, rename) and
 /// refuses any symlink at `dest_path`.
 pub fn write_atomic_private(dir: str, file_name: str, bytes: [u8]) -> Result<str, LibraryError> needs { std.sys.Clock, std.sys.Fs } {
@@ -62,18 +79,8 @@ pub fn write_atomic_private(dir: str, file_name: str, bytes: [u8]) -> Result<str
         .Ok(f) => f,
         .Err(e) => return .Err(.CacheIo { detail: e.kind.message() }),
     }
-    let wrote: Result<(), std.sys.IoError> = try {
-        std.sys.Fs.write_all(fd, bytes)?
-        std.sys.Fs.sync(fd, .Stable)?
-    }
-    if wrote is .Err(e) {
-        std.sys.Fs.close_quiet(move fd)
-        let _ = remove_media_file_quiet(tmp_path)
-        return .Err(.CacheIo { detail: e.kind.message() })
-    }
-    if (try std.sys.Fs.close(move fd)) is .Err(e) {
-        let _ = remove_media_file_quiet(tmp_path)
-        return .Err(.CacheIo { detail: e.kind.message() })
+    if write_sync_close_or_remove(move fd, tmp_path, bytes) is .Err(err) {
+        return .Err(err)
     }
     let renamed = try std.sys.Fs.rename(tmp_path, dest)
     if renamed is .Err(e) {
@@ -103,18 +110,8 @@ pub fn write_unique_temp_private(
         let opened = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600u32)
         match move opened {
             .Ok(fd) => {
-                let wrote: Result<(), std.sys.IoError> = try {
-                    std.sys.Fs.write_all(fd, bytes)?
-                    std.sys.Fs.sync(fd, .Stable)?
-                }
-                if wrote is .Err(e) {
-                    std.sys.Fs.close_quiet(move fd)
-                    let _ = remove_media_file_quiet(path)
-                    return .Err(.CacheIo { detail: e.kind.message() })
-                }
-                if (try std.sys.Fs.close(move fd)) is .Err(e) {
-                    let _ = remove_media_file_quiet(path)
-                    return .Err(.CacheIo { detail: e.kind.message() })
+                if write_sync_close_or_remove(move fd, path, bytes) is .Err(err) {
+                    return .Err(err)
                 }
                 let canon = try std.sys.Fs.resolve(path)
                 return match canon {

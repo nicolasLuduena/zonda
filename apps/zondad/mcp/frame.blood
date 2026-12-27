@@ -559,11 +559,8 @@ struct FrameToolAnswer {
     image: Option<InlinePicture> = .None
 }
 
-/// What an agent sees of `rendered`, and the part of the metadata that tells about it when it is a
-/// preview. `None` when no preview can be made. A preview takes the pixels out of `rendered`.
-fn inline_picture(mut rendered: RenderedFrame) -> (Option<InlinePicture>, str) { inline_png(rendered.png_bytes, mut rendered.image) }
-
-/// The same for the picture `image` and its PNG.
+/// What an agent sees of `image` and its PNG, and the part of the metadata that tells about it
+/// when it is a preview. `None` when no preview can be made. A preview takes the pixels out of `image`.
 fn inline_png(png: Vec<u8>, mut image: render.RgbaImageBuffer) -> (Option<InlinePicture>, str) {
     if png.len() <= MAX_INLINE_MCP_IMAGE_BYTES {
         return (.Some(InlinePicture { mime: "image/png", data: zonda.acp.base64_encode(png) }), "")
@@ -595,17 +592,10 @@ pub fn render_frame_tool_answer(
     project: zonda.doc.Project,
     ask: RenderFrameAsk,
 ) -> FrameToolAnswer needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Stdio, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, std.Unsafe } fails { EditError } {
-    let resolved = validated_deliverable_id(ask.deliverable_id)?
-    let rendered = render_one(folder, project, RenderFrameAsk {
-        deliverable_id: resolved.clone(),
-        target: ask.target,
-        show_safe_zones: ask.show_safe_zones,
-        snapshot_id: ask.snapshot_id.clone(),
-        project_dir: ask.project_dir.clone(),
-    })?
-    let (image, preview) = inline_picture(mut rendered)
+    let rendered = render_one(folder, project, ask)?
+    let (image, preview) = inline_png(rendered.png_bytes, mut rendered.image)
     FrameToolAnswer {
-        structured: rendered_structured_json(folder, resolved, ask, rendered, image is .Some(_), preview),
+        structured: rendered_structured_json(folder, ask.deliverable_id, ask, rendered, image is .Some(_), preview),
         image,
     }
 }
@@ -616,17 +606,10 @@ pub fn render_frame_http_answer(
     project: zonda.doc.Project,
     ask: RenderFrameAsk,
 ) -> zonda.acp.RenderFrameResult needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Stdio, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, std.Unsafe } fails { EditError } {
-    let deliverable_id = validated_deliverable_id(ask.deliverable_id)?
-    let rendered = render_one(folder, project, RenderFrameAsk {
-        deliverable_id: deliverable_id.clone(),
-        target: ask.target,
-        show_safe_zones: ask.show_safe_zones,
-        snapshot_id: ask.snapshot_id.clone(),
-        project_dir: ask.project_dir.clone(),
-    })?
+    let rendered = render_one(folder, project, ask)?
     zonda.acp.RenderFrameResult {
         project_dir: folder.clone(),
-        deliverable_id,
+        deliverable_id: ask.deliverable_id.clone(),
         composition_id: rendered.composition_id,
         target: ask.target,
         show_safe_zones: ask.show_safe_zones,
@@ -648,13 +631,9 @@ pub fn inspect_layout_answer(
     project: zonda.doc.Project,
     ask: LayoutAsk,
 ) -> (str, str) needs { std.sys.Fs, text.TextFfi } fails { EditError } {
-    let deliverable_id = validated_deliverable_id(ask.deliverable_id)?
-    let report = inspect_layout(folder, project, LayoutAsk {
-        deliverable_id: deliverable_id.clone(),
-        target: ask.target,
-    })?
+    let report = inspect_layout(folder, project, ask)?
     let diagnostics = std.text.join(report.diagnostics, ",")
-    let structured = "{\"composition_id\":${quoted(report.composition_id)},\"deliverable_id\":${quoted(deliverable_id)},\"diagnostics\":[${diagnostics}],\"height\":${report.canvas_height},\"project_dir\":${quoted(folder)},\"target\":${ask.target.encode_json()},\"total_count\":${report.total_count},\"truncated\":${bool_text(report.truncated)},\"width\":${report.canvas_width}}"
+    let structured = "{\"composition_id\":${quoted(report.composition_id)},\"deliverable_id\":${quoted(ask.deliverable_id)},\"diagnostics\":[${diagnostics}],\"height\":${report.canvas_height},\"project_dir\":${quoted(folder)},\"target\":${ask.target.encode_json()},\"total_count\":${report.total_count},\"truncated\":${bool_text(report.truncated)},\"width\":${report.canvas_width}}"
     (structured, report.composition_id)
 }
 
@@ -709,13 +688,7 @@ fn decode_http_target(raw: str) -> zonda.acp.RenderFrameTarget fails { EditError
         }
     }
 
-    let .Some(kind_raw) = fields.get_cloned("kind") else {
-        fail EditError.Refused {
-            status: 400,
-            message: "malformed JSON payload: missing field `kind`",
-        }
-    }
-    let kind = try { serde_text(kind_raw)? } catch { e => fail bad_json(e) }
+    let kind = try { serde_text(fields.get_cloned("kind") ?? "")? } catch { e => fail bad_json(e) }
     match kind {
         "page" => {
             for key in zonda.doc.sorted_keys(fields) {

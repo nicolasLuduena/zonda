@@ -352,7 +352,6 @@ def masks(d, frozen, root, config):
     for n, mask in enumerate(drawn):
         ask = {"layer_id": "pic", "mask": mask, "apply_mode": modes[n % 3]}
         if n % 2: ask |= {"prompt": " a red hat ", "seed": 2**63 + n}
-        ends = []
         for side, (daemon, project) in enumerate(both):
             job = daemon.post("/v1/media-jobs/inpaint", {"project_dir": project, "config_dir": str(config), "request": ask})["job"]["job_id"]
             end = ended(daemon, project, job)
