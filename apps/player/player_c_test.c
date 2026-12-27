@@ -484,6 +484,15 @@ static int test_sound_and_mixer_threads(const char *fixtures_dir, const char *tm
         player_mix_add((const uint8_t *)wav1, strlen(wav1), 0, 24000, 0, 24000, 1, 1, 0.7f, 0, 0);
         player_mix_add((const uint8_t *)wav2, strlen(wav2), 4000, 24000, 0, 20000, 1, 1, 0.5f, 0, 0);
         player_mix_add((const uint8_t *)missing, strlen(missing), 0, 12000, 0, 12000, 1, 1, 0.5f, 0, 0);
+        // Adversarial inputs: negative src, inverted range, zero/oversized rates, non-finite gain,
+        // INT64_MAX src_end, and extreme playback_rate (must be rejected or saturate without UB/OOB).
+        player_mix_add((const uint8_t *)wav1, strlen(wav1), 0, 24000, -100, 24000, 1, 1, 0.5f, 0, 0);
+        player_mix_add((const uint8_t *)wav1, strlen(wav1), 0, 24000, 1000, 500, 1, 1, 0.5f, 0, 0);
+        player_mix_add((const uint8_t *)wav1, strlen(wav1), 0, 24000, 0, 24000, 0, 1, 0.5f, 0, 0);
+        player_mix_add((const uint8_t *)wav1, strlen(wav1), 0, 24000, 0, 24000, (uint64_t)INT64_MAX + 1ULL, 1, 0.5f, 0, 0);
+        player_mix_add((const uint8_t *)wav1, strlen(wav1), 0, 24000, 0, 24000, 1, 1, NAN, 0, 0);
+        player_mix_add((const uint8_t *)wav1, strlen(wav1), 0, 24000, 0, INT64_MAX, 3, 2, 0.25f, 0, 0);
+        player_mix_add((const uint8_t *)wav1, strlen(wav1), 0, 24000, INT64_MAX - 10, INT64_MAX, (uint64_t)INT64_MAX, 1, 0.25f, 0, 0);
         player_mix_cue(cue, 0);
         player_sound_play(cue, zonda_mono_ns());
         zonda_sleep_ns(30000000ULL);
