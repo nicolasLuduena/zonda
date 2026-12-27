@@ -4,7 +4,6 @@ namespace zonda_ui.dev
 
 /// One active trace file is capped here; one rotated archive (`<path>.1`) is kept beside it.
 pub const MAX_TRACE_BYTES: u64 = 10 * 1024 * 1024
-pub const TRACE_ARCHIVES: u64 = 1
 pub const FLUSH_INTERVAL_NS: u64 = 100_000_000
 pub const FLUSH_BATCH_BYTES: u64 = 64 * 1024
 pub const FILE_MODE_0600: u32 = 0o600
@@ -65,12 +64,12 @@ pub fn resolve_trace_dir(override_dir: Option<str>) -> str needs { std.sys.Env }
     if override_dir is .Some(dir) {
         if dir != "" { return dir.clone() }
     }
+    let flavor = std.path.host_flavor()
     if std.sys.Env.var("XDG_STATE_HOME") is .Some(xdg) {
-        if xdg != "" { return zonda_ui.dev.join_trace_dir(xdg, "zonda/traces") }
+        if xdg != "" { return std.path.join_in(flavor, xdg, "zonda/traces") }
     }
     match std.os.target() {
         .Windows => {
-            let flavor = std.path.host_flavor()
             if std.sys.Env.var("LOCALAPPDATA") is .Some(local) && local != "" {
                 return std.path.join_in(flavor, std.path.join_in(flavor, local, "Zonda"), "traces")
             }
@@ -79,14 +78,13 @@ pub fn resolve_trace_dir(override_dir: Option<str>) -> str needs { std.sys.Env }
             }
         },
         .MacOs => {
-            let flavor = std.path.host_flavor()
             if std.sys.Env.var("HOME") is .Some(home) && home != "" {
                 return std.path.join_in(flavor, std.path.join_in(flavor, std.path.join_in(flavor, home, "Library"), "Caches"), std.path.join_in(flavor, "Zonda", "traces"))
             }
         },
         _ => {
             if std.sys.Env.var("HOME") is .Some(home) {
-                if home != "" { return zonda_ui.dev.join_trace_dir(home, ".local/state/zonda/traces") }
+                if home != "" { return std.path.join_in(flavor, home, ".local/state/zonda/traces") }
             }
         },
     }
@@ -95,11 +93,9 @@ pub fn resolve_trace_dir(override_dir: Option<str>) -> str needs { std.sys.Env }
     } else {
         std.sys.Env.var("TMPDIR") ?? ""
     }
-    let tmp_base = std.path.temp_base_of_in(std.path.host_flavor(), raw_tmp)
-    zonda_ui.dev.join_trace_dir(tmp_base, "zonda-traces")
+    let tmp_base = std.path.temp_base_of_in(flavor, raw_tmp)
+    std.path.join_in(flavor, tmp_base, "zonda-traces")
 }
-
-priv fn join_trace_dir(a: str, b: str) -> str { std.path.join_in(std.path.host_flavor(), a, b) }
 
 /// A filesystem-safe UTC timestamp for trace and bookmark file names.
 pub fn session_stamp() -> str needs { std.sys.Clock } {
@@ -139,7 +135,6 @@ pub struct Trace {
     priv pending: Vec<str> = []
     priv pending_bytes: u64 = 0u64
     priv last_flush_ns: u64 = 0u64
-    pub events_queued: u64 = 0u64
     pub batches_written: u64 = 0u64
 }
 
@@ -151,7 +146,6 @@ pub fn Trace.enable(mut t: Trace, dir: str, path: str, start_ns: u64) {
     t.path = path.clone()
     t.pending.clear()
     t.pending_bytes = 0u64
-    t.events_queued = 0u64
     t.batches_written = 0u64
     if start_ns != 0u64 {
         t.start_ns = start_ns
@@ -226,12 +220,9 @@ pub fn field_opt_f64(key: str, value: Option<f64>) -> str {
     }
 }
 
-/// Builds one JSONL line and queues it for the next batched flush. Every serialized line is
-/// passed through `zonda.redact` before it reaches the buffer.
-pub fn Trace.record(mut t: Trace, kind: str, fields: [str]) {
-    if !t.enabled { return }
+priv fn format_trace_line(t_ms: u64, kind: str, fields: [str], secrets: Vec<str>) -> str {
     let line = "{\"t_ms\":"
-    std.text.push_u64(mut line, t.elapsed_ms())
+    std.text.push_u64(mut line, t_ms)
     std.text.push(mut line, ",\"kind\":${json_str(kind)}")
     for f in fields {
         if f != "" {
@@ -240,10 +231,16 @@ pub fn Trace.record(mut t: Trace, kind: str, fields: [str]) {
         }
     }
     std.text.push(mut line, "}\n")
-    let clean = scrub_line(line, t.secrets)
+    scrub_line(line, secrets)
+}
+
+/// Builds one JSONL line and queues it for the next batched flush. Every serialized line is
+/// passed through `zonda.redact` before it reaches the buffer.
+pub fn Trace.record(mut t: Trace, kind: str, fields: [str]) {
+    if !t.enabled { return }
+    let clean = format_trace_line(t.elapsed_ms(), kind, fields, t.secrets)
     t.pending.push(clean.clone())
     t.pending_bytes += clean.len
-    t.events_queued += 1u64
 }
 
 /// Redacts configured secrets (including RFC 8259 JSON-escaped forms) and bearer tokens from one line.
@@ -379,17 +376,7 @@ pub fn append_remote(path: str, kind: str, fields: [str], base_ns: u64, secrets:
     if path == "" { return }
     let now = std.sys.Clock.now()
     let t_ms = if now > base_ns { (now - base_ns) / 1_000_000u64 } else { 0u64 }
-    let line = "{\"t_ms\":"
-    std.text.push_u64(mut line, t_ms)
-    std.text.push(mut line, ",\"kind\":${json_str(kind)}")
-    for f in fields {
-        if f != "" {
-            std.text.push(mut line, ",")
-            std.text.push(mut line, f)
-        }
-    }
-    std.text.push(mut line, "}\n")
-    let clean = scrub_line(line, secrets)
+    let clean = format_trace_line(t_ms, kind, fields, secrets)
     try { write_batch(path, clean)? } catch {
         std.sys.IoError { kind: io_kind, .. } => std.sys.Stdio.eprintln("dev trace append: ${io_kind.message()}")
     }
@@ -418,7 +405,6 @@ pub struct State {
     pub last_bookmark_snap: str = ""
     pub last_bookmark_tree: str = ""
     pub last_bookmark_trace: str = ""
-    pub last_bookmark_clipboard: bool = false
     pub last_clipboard_text: str = ""
     pub toast: str = ""
     pub toast_until_ns: u64 = 0u64
@@ -431,7 +417,6 @@ pub struct State {
     priv last_frame_ns: u64 = 0u64
     pub missed_frames: u64 = 0u64
     priv last_drag_log_ns: u64 = 0u64
-    pub frame_count: u64 = 0u64
 }
 
 pub fn State.new() -> State { State {} }
@@ -468,7 +453,6 @@ pub fn State.enable(mut d: State, dir: str, path: str, start_ns: u64) {
     d.frames_ns.clear()
     d.last_frame_ns = 0u64
     d.missed_frames = 0u64
-    d.frame_count = 0u64
     d.trace.enable(dir, path, start_ns)
 }
 
@@ -503,7 +487,6 @@ pub fn State.observe_frame(mut d: State, now_ns: u64) {
     if d.last_frame_ns > 0u64 && now_ns > d.last_frame_ns {
         let delta = now_ns - d.last_frame_ns
         if delta <= 500_000_000u64 {
-            d.frame_count += 1u64
             if delta > 8_333_333u64 { d.missed_frames += 1u64 }
             d.frames_ns.push(delta)
             if d.frames_ns.len() > 120u64 {

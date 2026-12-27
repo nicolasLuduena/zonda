@@ -11,7 +11,6 @@ priv const TAG_DISCARD: str = "chat-discard"
 pub const TAG_PERMISSION: str = "chat-permission"
 pub const TAG_SKILLS: str = "chat-skills"
 pub const TAG_AGENT_CHECK: str = "chat-agent-check"
-pub const TAG_AGENT_INSTALL: str = "chat-agent-install"
 pub const TAG_CONFIG_START: str = "chat-config-start"
 pub const TAG_CONFIG: str = "chat-config"
 pub const TAG_PROMPT_START: str = "chat-prompt-start"
@@ -195,7 +194,6 @@ pub enum Msg {
     ToggleStep(str)
     CancelTurn
     CheckAgent { profile: zonda.chats.AgentProfileKind, force: bool }
-    InstallAgent(zonda.chats.AgentProfileKind)
     AgentStatusChecked {
         profile: zonda.chats.AgentProfileKind
         status: ChatAgentStatus
@@ -354,15 +352,6 @@ priv fn chat_banner(mut v: ui.View<Msg>, key: str, tone: kit.BannerTone, message
     kit.selectable_banner(mut v, key, tone, message, text_spot("", key, width), desk.text, desk.theme, text_msg)
 }
 
-pub fn view_composer(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
-    view_acp_chat_composer(mut v, s, desk)
-}
-
-/// Floating pickers and attach popover mounted at window root so they never shift the transcript.
-pub fn view_overlay(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
-    view_composer_overlays(mut v, s, desk)
-}
-
 /// Whether a chat composer picker or attach popover is currently open.
 pub fn has_open_popover(s: State) -> bool {
     s.composer_ui.has_open_popover()
@@ -375,11 +364,6 @@ pub fn State.skills_open(s: State) -> bool { s.composer_ui.open_overlay == .Skil
 pub fn State.skills_anchor(s: State) -> Option<ui.Rect> { if s.skills_open() { s.composer_ui.overlay_anchor } else { .None } }
 
 pub fn State.open_skills(mut s: State) { if !s.skills_open() { toggle_overlay_at(mut s, .Skills, .None) } }
-
-/// Below the pane's header, over every tab, while an agent waits for a permission. U10.
-pub fn view_banner(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, pane_w: f32) {
-    view_global_permission_banner(mut v, s, desk, pane_w)
-}
 
 /// While true, the frame marks the Chat tab in amber when another tab is open. U10.
 pub fn waits_for_answer(s: State) -> bool { s.pane.has_pending_permissions() }
@@ -436,7 +420,7 @@ pub fn State.pump_previews(mut s: State, mut sh: ui.Window, desk: zonda_ui.Desk)
     // 3. Decode queued preview jobs through the hardened `decode_preview_batch` pipeline.
     if !s.preview_jobs.is_empty() {
         let batch = std.mem.replace(mut s.preview_jobs, [])
-        let (results, _) = decode_preview_batch(batch.view_of())
+        let results = decode_preview_batch(batch.view_of())
         for res in move results {
             if res.failed || res.width == 0u32 || res.height == 0u32 {
                 s.preview_cache.insert_failed(res.key.clone())
@@ -661,9 +645,8 @@ priv fn State.discard(mut s: State, project_dir: str, thread_id: str, mut out: z
 
 /// Asks the daemon to cancel the running turn on the active thread (mutating non-`/tx` POST).
 priv fn request_cancel(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
-    if s.pane.active_thread_val is .None { s.call_off(); return }
+    let .Some(active) = s.pane.active_thread() else { s.call_off(); return }
     let .Some(dir) = desk.project_dir() else { return }
-    let .Some(active) = s.pane.active_thread() else { return }
     let thread_id = active.id.clone()
     s.pane.set_cancel_requested(true)
     // Its own tag, for another chat's cancel may be on its way too.
@@ -751,18 +734,6 @@ priv fn State.reconnect(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out
     out.call_project(desk, TAG_RECONNECT, "/v1/chats/list", .Some("{\"project_dir\":${zonda_ui.json_text(dir)}}"))
 }
 
-priv fn agent_install_tag_for(profile: zonda.chats.AgentProfileKind) -> str {
-    "${TAG_AGENT_INSTALL}:${profile_as_str(profile)}"
-}
-
-priv fn agent_install_tag_profile(tag: str) -> Option<zonda.chats.AgentProfileKind> {
-    let prefix = "${TAG_AGENT_INSTALL}:"
-    if tag.starts_with(prefix) {
-        return profile_from_cli_arg("${tag[prefix.len()..]}")
-    }
-    .None
-}
-
 priv fn chat_agent_checks_enabled(desk: zonda_ui.Desk) -> bool {
     !desk.headless || desk.launch.check_agents
 }
@@ -828,24 +799,6 @@ fn request_chat_agent_check_for(
         return
     }
     out.call_project(desk, agent_check_tag_for(profile), "/v1/chats/agent-status", .Some(agent_status_request_body(dir, profile)))
-}
-
-/// Asks `zondad` to install the selected agent into Zonda's folder (mutating POST `/v1/chats/agent-install`).
-/// Ported from `ShellState::request_chat_agent_install` in `crates/zonda-ui/src/shell.rs:959-981`.
-pub fn request_chat_agent_install(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
-    request_chat_agent_install_for(mut s, s.pane.selected_profile(), desk, mut out)
-}
-
-priv fn request_chat_agent_install_for(
-    mut s: State,
-    profile: zonda.chats.AgentProfileKind,
-    desk: zonda_ui.Desk,
-    mut out: zonda_ui.Out,
-) {
-    let .Some(dir) = desk.project_dir() else { return }
-    if !desk.is_connected() { return }
-    if !s.pane.begin_agent_install(profile) { return }
-    out.call_project_edit(desk, agent_install_tag_for(profile), "/v1/chats/agent-install", .Some(agent_status_request_body(dir, profile)))
 }
 
 /// Bootstraps chat listing, active skills, and initial agent check once connected to the daemon.
@@ -1024,7 +977,7 @@ fn send_message(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out, chat: 
     let is_shown = s.shown_chat() == .Some(id.clone())
     // One that is listed under the id of a new chat on screen can be another window's.
     let is_there = if is_shown { s.pane.active_thread_val is .Some(_) } else { pane_threads(s.pane).any(|t| t.id == id) }
-    let profile = pane_active_profile(s.pane)
+    let profile = s.pane.selected_profile()
     let pending = PendingChatPrompt { project_dir: dir.clone(), thread_id: .Some(id.clone()), profile, prompt: asked_words(skill, text), written: "${text.trim()}", skill: skill.clone(), attachments, workspace_context, staged: move staged }
     s.went_back = .None
     s.going_back = .None
@@ -1292,13 +1245,6 @@ fn on_msg(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
                 let _ = s.pane.begin_agent_check(profile, force)
             }
         }
-        .InstallAgent(profile) => {
-            if desk.is_connected() && desk.project_dir().is_some() {
-                request_chat_agent_install_for(mut s, profile, desk, mut out)
-            } else {
-                let _ = s.pane.begin_agent_install(profile)
-            }
-        }
         .AgentStatusChecked { profile, status, session_config, prompt_capabilities } => {
             if profile == .Mock {
                 s.mock_config_check_pending = false
@@ -1546,8 +1492,6 @@ fn hear_event(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out:
                 } else {
                     s.pane.clear_agent_status_if_in_flight(profile)
                 }
-            } else if agent_install_tag_profile(tag) is .Some(profile) {
-                s.pane.clear_agent_status_if_in_flight(profile)
             } else if tag == TAG_UNDO_TURN || tag == TAG_AFTER_TURN {
                 s.undo_in_flight = false
                 s.went_back = .None
@@ -1673,53 +1617,31 @@ priv fn handle_answer(
         if profile == .Mock {
             s.mock_config_check_pending = false
         }
-        match result {
-            .Ok(body) => match decode_agent_status_response(body) {
-                .Ok(report) => {
-                    if report.project_dir is .Some(dir) && !desk.is_open(dir) {
-                        if profile != .Mock {
-                            s.pane.clear_agent_status_if_in_flight(profile)
-                        }
-                        return
-                    }
+        let check_res: Result<AgentStatusReport, str> = match result {
+            .Ok(body) => decode_agent_status_response(body)
+            .Err(reason) => .Err(reason.clone())
+        }
+        match move check_res {
+            .Ok(report) => {
+                if report.project_dir is .Some(dir) && !desk.is_open(dir) {
                     if profile != .Mock {
-                        s.pane.set_agent_status(profile, report.status.clone())
-                        out.ask(.Ai(.Seen(report.clone())))
+                        s.pane.clear_agent_status_if_in_flight(profile)
                     }
-                    s.pane.apply_agent_status_config(profile, report.session_config, report.prompt_capabilities)
+                    return
                 }
-                .Err(reason) => {
-                    if profile == .Mock {
-                        s.pane.set_chat_error(.Some(what_failed(desk, reason)))
-                    } else {
-                        s.pane.set_agent_status(profile, .Failed { reason })
-                    }
+                if profile != .Mock {
+                    s.pane.set_agent_status(profile, report.status.clone())
+                    out.ask(.Ai(.Seen(report.clone())))
                 }
+                s.pane.apply_agent_status_config(profile, report.session_config, report.prompt_capabilities)
             }
             .Err(reason) => {
                 if profile == .Mock {
                     s.pane.set_chat_error(.Some(what_failed(desk, reason)))
                 } else {
-                    s.pane.set_agent_status(profile, .Failed { reason: reason.clone() })
+                    s.pane.set_agent_status(profile, .Failed { reason })
                 }
             }
-        }
-        return
-    }
-    if agent_install_tag_profile(tag) is .Some(profile) {
-        match result {
-            .Ok(body) => match decode_agent_status_response(body) {
-                .Ok(report) => {
-                    if report.project_dir is .Some(dir) && !desk.is_open(dir) {
-                        s.pane.clear_agent_status_if_in_flight(profile)
-                        return
-                    }
-                    s.pane.set_agent_status(profile, report.status)
-                    s.pane.apply_agent_status_config(profile, report.session_config, report.prompt_capabilities)
-                }
-                .Err(reason) => s.pane.set_agent_status(profile, .InstallFailed { reason })
-            }
-            .Err(reason) => s.pane.set_agent_status(profile, .InstallFailed { reason: reason.clone() })
         }
         return
     }

@@ -5,14 +5,8 @@
 /// Ported from `crates/zonda-ui/src/brand_presets.rs`.
 namespace zonda_ui.panels.presets
 
-/// Namespaced `Project.ext` key storing the active Brand Kit metadata (`zonda.plugins` contract).
-pub const BRAND_KIT_EXT_NAMESPACE: str = "zonda.brand_kit"
-
 /// Namespaced `Project.ext` prefix storing per-composition Platform Preset metadata.
 pub const PLATFORM_PRESET_EXT_PREFIX: str = "zonda.platform_preset"
-
-/// Canonical display ordering for Zonda's four built-in Platform Presets.
-pub const CANONICAL_PRESET_ORDER: [str; 4] = ["9:16", "4:5", "1:1", "16:9"]
 
 const PREFERRED_SWATCH_ORDER: [str; 6] = ["primary", "accent", "secondary", "text", "surface", "background"]
 
@@ -27,12 +21,6 @@ pub const MAX_CATALOG_PLATFORM_PRESETS: u64 = 128
 
 /// Maximum number of raw catalog array items scanned from a single `/v1/plugins` response.
 pub const MAX_RAW_CATALOG_SCAN: u64 = 256
-
-/// Maximum number of palette entries decoded per Brand Kit.
-pub const MAX_PALETTE_ENTRIES: u64 = 64
-
-/// Maximum number of typography entries decoded per Brand Kit.
-pub const MAX_TYPOGRAPHY_ENTRIES: u64 = 32
 
 /// Maximum number of platform tags retained per Platform Preset.
 pub const MAX_PLATFORMS_PER_PRESET: u64 = 32
@@ -342,19 +330,23 @@ pub fn canonical_preset_rank(id: str) -> u64 {
     }
 }
 
-priv fn sort_platform_presets(mut presets: Vec<PlatformPresetItem>) {
-    let n = presets.len()
+/// Stable deterministic insertion sort (`<= 128` entries).
+priv fn insertion_sort<T>(mut items: Vec<T>, precedes: |T, T| -> bool) {
+    let n = items.len()
     if n <= 1 { return }
-    // Stable deterministic insertion sort (`<= 128` entries).
     let i: u64 = 1
     while i < n {
         let j = i
-        while j > 0 && preset_precedes(presets[j], presets[j - 1]) {
-            presets.swap(j, j - 1)
+        while j > 0 && precedes(items[j], items[j - 1]) {
+            items.swap(j, j - 1)
             j -= 1
         }
         i += 1
     }
+}
+
+priv fn sort_platform_presets(mut presets: Vec<PlatformPresetItem>) {
+    insertion_sort(mut presets, |a, b| preset_precedes(a, b))
 }
 
 priv fn preset_precedes(a: PlatformPresetItem, b: PlatformPresetItem) -> bool {
@@ -374,15 +366,8 @@ pub fn parse_source(raw: Option<str>) -> PluginPackSource {
 
 /// Accepts `raw` only when its UTF-8 byte length is within `max_bytes` and it contains no NUL byte.
 pub fn bounded_str(raw: str, max_bytes: u64) -> Option<str> {
-    if raw.len() > max_bytes || has_nul_byte(raw) { return .None }
+    if raw.len() > max_bytes || zonda.doc.contains_nul(raw) { return .None }
     .Some(raw.clone())
-}
-
-priv fn has_nul_byte(s: str) -> bool {
-    for b in std.bytes.of_str(s) {
-        if b == 0u8 { return true }
-    }
-    false
 }
 
 priv fn parse_u32_dim(val: view std.json.Value) -> Option<u32> {
@@ -464,16 +449,6 @@ priv fn parse_platform_preset_entry(entry: view std.json.Value) -> Option<Platfo
     })
 }
 
-priv fn is_unicode_control(cp: u32) -> bool {
-    cp <= 0x1Fu32 || (cp >= 0x7Fu32 && cp <= 0x9Fu32)
-}
-
-priv fn is_unicode_whitespace(cp: u32) -> bool {
-    if cp == 0x20u32 || (cp >= 0x09u32 && cp <= 0x0Du32) || cp == 0x85u32 || cp == 0xA0u32 { return true }
-    if cp == 0x1680u32 || (cp >= 0x2000u32 && cp <= 0x200Au32) { return true }
-    cp == 0x2028u32 || cp == 0x2029u32 || cp == 0x202Fu32 || cp == 0x205Fu32 || cp == 0x3000u32
-}
-
 /// Validates a Platform Preset or composition identifier before dispatching to `zondad`.
 ///
 /// Rejects empty/whitespace strings, control characters, path separators, parent-traversal
@@ -492,7 +467,7 @@ pub fn validate_pack_id(id: str) -> Result<(), str> {
     while at < id.len() {
         let dec = std.text.decode_char(id, at)
         let cp: u32 = dec.c
-        if cp == 0u32 || is_unicode_whitespace(cp) || is_unicode_control(cp) {
+        if cp == 0u32 || zonda.doc.is_unicode_whitespace(cp) || zonda.doc.is_control(cp) {
             return .Err("pack identifier cannot contain whitespace or control characters")
         }
         at += dec.len
@@ -517,39 +492,6 @@ pub fn active_platform_preset_id(project: zonda.doc.Project, composition_id: str
     let .Some(raw_id) = values[p_idx].as_str() else { return .None }
     if validate_pack_id(raw_id) is .Err(_) { return .None }
     .Some(raw_id.clone())
-}
-
-/// Resolves the active composition identifier for Platform Preset operations across both static
-/// and timed compositions.
-pub fn resolve_active_composition_id(
-    project: zonda.doc.Project,
-    selected_deliverable_id: Option<str>,
-    selected_composition_id: Option<str>,
-) -> Option<str> {
-    if selected_deliverable_id is .Some(deliv_id)
-        && project.deliverables.get_view(deliv_id) is .Some(deliv)
-        && project.compositions.contains(deliv.composition_id)
-    {
-        return .Some(deliv.composition_id.clone())
-    }
-    if selected_composition_id is .Some(comp_id) && project.compositions.contains(comp_id) {
-        return .Some(comp_id.clone())
-    }
-    let deliv_ids = project.deliverables.keys()
-    deliv_ids.sort()
-    for deliv_id in deliv_ids {
-        if project.deliverables.get_view(deliv_id) is .Some(deliv)
-            && project.compositions.contains(deliv.composition_id)
-        {
-            return .Some(deliv.composition_id.clone())
-        }
-    }
-    let comp_ids = project.compositions.keys()
-    comp_ids.sort()
-    if !comp_ids.is_empty() {
-        return .Some(comp_ids[0].clone())
-    }
-    .None
 }
 
 /// Sanitizes an arbitrary pack identifier into a stable lowercase element key segment.
@@ -608,8 +550,8 @@ pub fn allocate_unique_key_segment(mut seen: Set<str>, raw_id: str) -> str {
     fallback
 }
 
-/// Builds the validated `/v1/plugins` query route for `GET /v1/plugins`.
-pub fn build_list_plugins_route(project_dir: Option<str>, config_dir: Option<str>) -> str fails { zonda.client.ClientError } {
+/// Builds a validated daemon query route with optional `project` and `config_dir` query parameters.
+pub fn build_project_query_route(path: str, project_dir: Option<str>, config_dir: Option<str>) -> str fails { zonda.client.ClientError } {
     let params: Vec<(str, str)> = []
     if project_dir is .Some(dir) {
         zonda.client.validate_no_traversal(dir)?
@@ -619,7 +561,12 @@ pub fn build_list_plugins_route(project_dir: Option<str>, config_dir: Option<str
         zonda.client.validate_no_traversal(dir)?
         params.push(("config_dir", dir.clone()))
     }
-    zonda.client.build_query_route("/v1/plugins", params)?
+    zonda.client.build_query_route(path, params)?
+}
+
+/// Builds the validated `/v1/plugins` query route for `GET /v1/plugins`.
+pub fn build_list_plugins_route(project_dir: Option<str>, config_dir: Option<str>) -> str fails { zonda.client.ClientError } {
+    build_project_query_route("/v1/plugins", project_dir, config_dir)?
 }
 
 /// Builds the validated JSON request body for `POST /v1/plugins/reload`.
@@ -649,17 +596,7 @@ priv fn brand_kit_sort_rank(kit: BrandKitItem) -> u64 {
 }
 
 priv fn sort_brand_kits(mut kits: Vec<BrandKitItem>) {
-    let n = kits.len()
-    if n <= 1 { return }
-    let i: u64 = 1
-    while i < n {
-        let j = i
-        while j > 0 && brand_kit_precedes(kits[j], kits[j - 1]) {
-            kits.swap(j, j - 1)
-            j -= 1
-        }
-        i += 1
-    }
+    insertion_sort(mut kits, |a, b| brand_kit_precedes(a, b))
 }
 
 priv fn brand_kit_precedes(a: BrandKitItem, b: BrandKitItem) -> bool {
@@ -712,10 +649,9 @@ pub fn brand_kit_element_key(kit_id: str) -> str {
     "brand-kit-item-${sanitize_key_segment(kit_id)}"
 }
 
-/// Builds the validated JSON request body for `POST /v1/plugins/brand-kits/apply`.
-pub fn build_apply_brand_kit_body(
+priv fn build_plugin_apply_body(
     project_dir: str,
-    brand_kit_id: str,
+    extra_fields: [(str, str)],
     config_dir: Option<str>,
 ) -> Result<str, str> {
     if (try zonda.client.validate_no_traversal(project_dir)) is .Err(e) {
@@ -726,17 +662,24 @@ pub fn build_apply_brand_kit_body(
             return .Err(e.message())
         }
     }
-    if validate_pack_id(brand_kit_id) is .Err(err) {
-        return .Err(err)
+    let parts: Vec<str> = ["\"project_dir\":${zonda_ui.json_text(project_dir)}"]
+    for (k, v) in extra_fields {
+        if validate_pack_id(v) is .Err(err) { return .Err(err) }
+        parts.push("\"$k\":${zonda_ui.json_text(v)}")
     }
-    let parts: Vec<str> = [
-        "\"project_dir\":${zonda_ui.json_text(project_dir)}"
-        "\"brand_kit_id\":${zonda_ui.json_text(brand_kit_id)}"
-    ]
     if config_dir is .Some(dir) {
         parts.push("\"config_dir\":${zonda_ui.json_text(dir)}")
     }
     .Ok("{${std.text.join(parts, ",")}}")
+}
+
+/// Builds the validated JSON request body for `POST /v1/plugins/brand-kits/apply`.
+pub fn build_apply_brand_kit_body(
+    project_dir: str,
+    brand_kit_id: str,
+    config_dir: Option<str>,
+) -> Result<str, str> {
+    build_plugin_apply_body(project_dir, [("brand_kit_id", brand_kit_id.clone())], config_dir)
 }
 
 /// Builds the validated JSON request body for `POST /v1/plugins/presets/apply`.
@@ -746,27 +689,5 @@ pub fn build_apply_platform_preset_body(
     preset_id: str,
     config_dir: Option<str>,
 ) -> Result<str, str> {
-    if (try zonda.client.validate_no_traversal(project_dir)) is .Err(e) {
-        return .Err(e.message())
-    }
-    if config_dir is .Some(dir) {
-        if (try zonda.client.validate_no_traversal(dir)) is .Err(e) {
-            return .Err(e.message())
-        }
-    }
-    if validate_pack_id(composition_id) is .Err(err) {
-        return .Err(err)
-    }
-    if validate_pack_id(preset_id) is .Err(err) {
-        return .Err(err)
-    }
-    let parts: Vec<str> = [
-        "\"project_dir\":${zonda_ui.json_text(project_dir)}"
-        "\"composition_id\":${zonda_ui.json_text(composition_id)}"
-        "\"preset_id\":${zonda_ui.json_text(preset_id)}"
-    ]
-    if config_dir is .Some(dir) {
-        parts.push("\"config_dir\":${zonda_ui.json_text(dir)}")
-    }
-    .Ok("{${std.text.join(parts, ",")}}")
+    build_plugin_apply_body(project_dir, [("composition_id", composition_id.clone()), ("preset_id", preset_id.clone())], config_dir)
 }

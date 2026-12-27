@@ -17,7 +17,6 @@ pub struct State {
     pub pending_cut: Option<(u64, str)> = .None
     /// The find field has the keyboard.
     pub find_typing: bool = false
-    pub last_comp_id: Option<str> = .None
     /// The pointer is on the button that does this, and a preview of it was asked for.
     pub pointing: Option<zonda.proto.TranscriptCutMode> = .None
 }
@@ -69,19 +68,14 @@ priv fn known_transcript_docs(m: zonda_ui.Mirror) -> Map<str, zonda.doc.Transcri
 
 priv fn decode_mirror_transcript_docs(m: zonda_ui.Mirror) -> Map<str, zonda.doc.TranscriptDocument> {
     let docs = known_transcript_docs(m)
-    let no_ops: Vec<zonda.proto.DiffOp> = []
-    if transcript_docs_consistent_with_project(m.project, docs, no_ops) {
+    if transcript_docs_consistent_with_project(m.project, docs) {
         return docs
     }
     let consistent: Map<str, zonda.doc.TranscriptDocument> = Map.new()
     for id in zonda.doc.sorted_keys(docs) {
         let .Some(doc) = docs.lookup(id) else { continue }
         let .Some(asset) = m.project.transcripts.get_view(id) else { continue }
-        if doc.id == asset.id
-            && doc.language == asset.language
-            && doc.words.len() == asset.word_count.to_u64()
-            && doc.duration() == asset.duration
-        {
+        if transcript_doc_matches_asset(doc, asset) {
             consistent.insert(id.clone(), move doc)
         }
     }
@@ -129,7 +123,6 @@ pub fn find_matches(s: State, desk: zonda_ui.Desk) -> (Option<u64>, u64) {
 priv fn reconcile(mut s: State, desk: zonda_ui.Desk) {
     let .Some(m) = desk.mirror else {
         s.panel.reconcile_with_view(.None, 0u32)
-        s.last_comp_id = .None
         return
     }
     let meta_opt = resolve_active_timed_composition(
@@ -139,10 +132,8 @@ priv fn reconcile(mut s: State, desk: zonda_ui.Desk) {
     )
     let .Some(meta) = meta_opt else {
         s.panel.reconcile_with_view(.None, 0u32)
-        s.last_comp_id = .None
         return
     }
-    s.last_comp_id = .Some(meta.composition_id.clone())
     let docs = decode_mirror_transcript_docs(m)
     let tr_view = resolve_active_transcript_view(
         m.project,
@@ -181,14 +172,14 @@ pub fn on(
                 seek_tick
             }
             let _ = s.panel.click_word(index, target_tick, extend)
-            s.panel.set_notice(.None)
+            s.panel.panel_notice = .None
             out.ask(.Seek { ticks: target_tick.as_i64(), settled: true })
         }
         .ClearSelection => {
             s.stop_pointing(mut out)
             s.panel.clear_selection()
-            s.panel.set_error(.None)
-            s.panel.set_notice(.None)
+            s.panel.panel_error = .None
+            s.panel.panel_notice = .None
         }
         .Cut(mode) => dispatch_cut(mut s, mode, desk, mut out)
         .PointAt(mode) => {
@@ -196,7 +187,7 @@ pub fn on(
             s.pointing = .Some(mode)
             // One that can't be done has nothing to show; why, the press says.
             let made = try cut_transaction(s, mode, desk)
-            if made is .Ok(change) && !s.panel.is_cut_pending() { out.ask(.Preview { label: desk.say(words_of(mode)), change: .Transaction(change.clone()) }) }
+            if made is .Ok(change) && !s.panel.cut_pending { out.ask(.Preview { label: desk.say(words_of(mode)), change: .Transaction(change.clone()) }) }
         }
         .PointAway => s.stop_pointing(mut out)
         .OpenFind => {
@@ -292,7 +283,7 @@ priv fn cut_transaction(s: State, mode: zonda.proto.TranscriptCutMode, desk: zon
 fn words_of(mode: zonda.proto.TranscriptCutMode) -> str { if mode == .KeepSpans { "r5-transcript-keep" } else { "transcript-btn-cut" } }
 
 priv fn dispatch_cut(mut s: State, mode: zonda.proto.TranscriptCutMode, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
-    if s.panel.is_cut_pending() || !desk.is_connected() { return }
+    if s.panel.cut_pending || !desk.is_connected() { return }
     let .Some(m) = desk.mirror else { return }
     if active_view(s, desk) is .None { return }
     // The change ends the preview, and the button is no longer there to be pointed at.
@@ -302,16 +293,16 @@ priv fn dispatch_cut(mut s: State, mode: zonda.proto.TranscriptCutMode, desk: zo
         .Ok(tx_json) => {
             let request_id = s.next_cut_request_id
             s.next_cut_request_id = request_id.saturating_add(1)
-            s.panel.set_cut_pending(true)
-            s.panel.set_error(.None)
-            s.panel.set_notice(.None)
+            s.panel.cut_pending = true
+            s.panel.panel_error = .None
+            s.panel.panel_notice = .None
             s.pending_cut = .Some((request_id, m.project_dir.clone()))
             out.ask(.Edit { tag: cut_tag(request_id), transaction: move tx_json })
         }
         .Err(err) => {
             let msg = localize_transcript_action_error(desk.i18n, err)
-            s.panel.set_notice(.None)
-            s.panel.set_error(.Some(msg))
+            s.panel.panel_notice = .None
+            s.panel.panel_error = .Some(msg)
         }
     }
 }
@@ -328,7 +319,6 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             s.find_query = ""
             s.find_active_match = .None
             s.pending_cut = .None
-            s.last_comp_id = .None
             reconcile(mut s, desk)
         }
         .Disconnected => {
@@ -338,41 +328,40 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             s.find_active_match = .None
             s.panel.reset()
             s.pending_cut = .None
-            s.last_comp_id = .None
         }
         .Connected => {
-            s.panel.set_cut_pending(false)
+            s.panel.cut_pending = false
             s.pending_cut = .None
             reconcile(mut s, desk)
         }
         .Synced { history, .. } => {
             // The cut was undone, or done again: what was said of it is no longer so.
-            if history { s.panel.set_notice(.None) }
+            if history { s.panel.panel_notice = .None }
             reconcile(mut s, desk)
         }
         .SelectionChanged => {
             reconcile(mut s, desk)
         }
         .EventsMissed => {
-            s.panel.set_error(.None)
-            s.panel.set_notice(.None)
+            s.panel.panel_error = .None
+            s.panel.panel_notice = .None
             reconcile(mut s, desk)
         }
         .Answer { tag, result } => {
             if s.pending_cut.clone() is .Some((pending_id, pending_dir)) && tag == cut_tag(pending_id) {
                 s.pending_cut = .None
-                s.panel.set_cut_pending(false)
+                s.panel.cut_pending = false
                 if desk.is_open(pending_dir) {
                     match result {
                         .Ok(_) => {
                             s.panel.clear_selection()
-                            s.panel.set_error(.None)
-                            s.panel.set_notice(.Some(desk.say("transcript-cut-applied-notice")))
+                            s.panel.panel_error = .None
+                            s.panel.panel_notice = .Some(desk.say("transcript-cut-applied-notice"))
                         }
                         .Err(reason) => {
-                            s.panel.set_notice(.None)
+                            s.panel.panel_notice = .None
                             let localized = localize_transcript_client_error(desk.i18n, reason)
-                            s.panel.set_error(.Some(desk.say_about("transcript-cut-failed", "reason", localized)))
+                            s.panel.panel_error = .Some(desk.say_about("transcript-cut-failed", "reason", localized))
                             // Clear shell-level tx-dispatch-failed notice so only the panel error banner shows.
                             out.ask(.Say(""))
                         }
@@ -383,7 +372,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
         .Refused { tag, .. } => {
             if s.pending_cut.clone() is .Some((pending_id, _)) && tag == cut_tag(pending_id) {
                 s.pending_cut = .None
-                s.panel.set_cut_pending(false)
+                s.panel.cut_pending = false
             }
         }
         _ => {}

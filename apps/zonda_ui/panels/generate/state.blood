@@ -14,8 +14,6 @@ pub const MAX_IMAGE_GEN_PROMPT_BYTES: u64 = 8u64 * 1024u64
 pub const MAX_IMAGE_GEN_NEGATIVE_PROMPT_BYTES: u64 = 4u64 * 1024u64
 /// Maximum number of read-only Smart Media reference assets attached to a single `image_gen` request.
 pub const MAX_IMAGE_GEN_REFERENCE_ASSETS: u64 = 8u64
-/// Maximum ASCII byte length allowed for an `image_gen` aspect ratio specifier.
-pub const MAX_IMAGE_GEN_ASPECT_RATIO_BYTES: u64 = 32u64
 /// Maximum UTF-8 byte length allowed for an optional placed layer name.
 pub const MAX_IMAGE_GEN_LAYER_NAME_BYTES: u64 = 256u64
 priv const MAX_TOOL_ID_BYTES: u64 = 128u64
@@ -29,24 +27,8 @@ pub const MAX_VIDEO_GEN_DURATION_SECS: i32 = 60i32
 /// Maximum UTF-8 byte length permitted for a `VideoGenRequest.aspect_ratio`.
 pub const MAX_VIDEO_GEN_ASPECT_RATIO_BYTES: u64 = 32u64
 
-/// Maximum UTF-8 byte length accepted for inline voiceover synthesis text (64 KiB).
-pub const MAX_AUDIO_SYNTH_TEXT_BYTES: u64 = 64u64 * 1024u64
-/// Maximum UTF-8 byte length accepted for an optional `voice_id` parameter.
-pub const MAX_AUDIO_SYNTH_VOICE_ID_BYTES: u64 = 128u64
-/// Minimum allowed playback/speech speed multiplier for voiceover synthesis.
-pub const MIN_AUDIO_SYNTH_SPEED: f32 = 0.25
-/// Maximum allowed playback/speech speed multiplier for voiceover synthesis.
-pub const MAX_AUDIO_SYNTH_SPEED: f32 = 4.0
-
-/// Command Palette / registry command IDs for Generate capabilities.
-pub const PALETTE_CMD_GENERATE_IMAGE_ID: str = "media.generate_image"
-pub const PALETTE_CMD_GENERATE_VIDEO_ID: str = "media.generate_video"
+/// Command Palette / registry command ID for Generate capabilities.
 pub const PALETTE_CMD_REMOVE_BACKGROUND_ID: str = zonda_ui.panels.palette.PALETTE_CMD_REMOVE_BACKGROUND_ID
-pub const PALETTE_CMD_GENERATE_VOICEOVER_ID: str = "audio_synth.generate"
-pub const COPY_DOC_GENERATE_VOICEOVER_BTN_KEY: str = "copy-doc-generate-voiceover-btn"
-
-/// Exact ticks per second in `zonda-time` (LCM of standard media rates).
-pub const TICKS_PER_SECOND: i64 = 705_600_000i64
 
 priv const MAX_CATALOG_AUDIO_SYNTH_TOOLS: u64 = 64u64
 
@@ -91,59 +73,6 @@ priv fn validate_image_gen_tool_id(id: str) fails { zonda.client.ClientError } {
     }
 }
 
-priv fn parse_ascii_u32(raw: str) -> Option<u32> {
-    if raw.is_empty() { return .None }
-    let acc: u64 = 0u64
-    for i in 0u64..raw.len() {
-        let b = raw.byte(i)
-        if b < 48u8 || b > 57u8 { return .None }
-        acc = acc * 10u64 + (b - 48u8).to_u64()
-        if acc > 4_294_967_295u64 { return .None }
-    }
-    .Some(acc.to_u32())
-}
-
-priv fn parse_ascii_i32(raw: str) -> Option<i32> {
-    if raw.is_empty() { return .None }
-    let neg = false
-    let start: u64 = 0u64
-    if raw.byte(0u64) == 45u8 {
-        neg = true
-        start = 1u64
-    } else if raw.byte(0u64) == 43u8 {
-        start = 1u64
-    }
-    if start >= raw.len() { return .None }
-    let limit: u64 = if neg { 2_147_483_648u64 } else { 2_147_483_647u64 }
-    let acc: u64 = 0u64
-    for i in start..raw.len() {
-        let b = raw.byte(i)
-        if b < 48u8 || b > 57u8 { return .None }
-        acc = acc * 10u64 + (b - 48u8).to_u64()
-        if acc > limit { return .None }
-    }
-    if neg {
-        if acc == 2_147_483_648u64 { .Some(-2_147_483_648i32) }
-        else { .Some(-(acc.to_i32())) }
-    } else {
-        .Some(acc.to_i32())
-    }
-}
-
-priv fn parse_ascii_u64(raw: str) -> Option<u64> {
-    if raw.is_empty() { return .None }
-    let max_u64 = 18_446_744_073_709_551_615u64
-    let acc: u64 = 0u64
-    for i in 0u64..raw.len() {
-        let b = raw.byte(i)
-        if b < 48u8 || b > 57u8 { return .None }
-        let d = (b - 48u8).to_u64()
-        if acc > (max_u64 - d) / 10u64 { return .None }
-        acc = acc * 10u64 + d
-    }
-    .Some(acc)
-}
-
 /// Validates a compact `W:H` aspect ratio string with positive bounded integer components
 /// (`1..=MAX_CANVAS_DIMENSION`).
 pub fn validate_aspect_ratio(ratio: str) fails { zonda.client.ClientError } {
@@ -169,10 +98,12 @@ pub fn validate_aspect_ratio(ratio: str) fails { zonda.client.ClientError } {
     }
     let lhs = "${ratio[0u64..at]}"
     let rhs = "${ratio[(at + 1u64)..ratio.len()]}"
-    let .Some(w) = parse_ascii_u32(lhs) else {
+    let w_opt: Option<u32> = try std.num.parse_u32(lhs)
+    let .Some(w) = w_opt else {
         fail bad_field("aspect_ratio", "aspect_ratio width must be a positive ASCII integer")
     }
-    let .Some(h) = parse_ascii_u32(rhs) else {
+    let h_opt: Option<u32> = try std.num.parse_u32(rhs)
+    let .Some(h) = h_opt else {
         fail bad_field("aspect_ratio", "aspect_ratio height must be a positive ASCII integer")
     }
     if w == 0u32 || h == 0u32 || w > zonda.doc.MAX_CANVAS_DIMENSION || h > zonda.doc.MAX_CANVAS_DIMENSION {
@@ -589,7 +520,8 @@ pub fn VideoGenDrawerState.build_request(d: VideoGenDrawerState) -> Result<Video
     let duration_secs: Option<i32> = if trimmed_dur.is_empty() {
         .None
     } else {
-        let .Some(parsed) = parse_ascii_i32(trimmed_dur) else {
+        let dur_opt: Option<i32> = try std.num.parse_i32(trimmed_dur)
+        let .Some(parsed) = dur_opt else {
             return .Err("video-gen-err-invalid-duration")
         }
         if parsed < MIN_VIDEO_GEN_DURATION_SECS || parsed > MAX_VIDEO_GEN_DURATION_SECS {
@@ -602,7 +534,8 @@ pub fn VideoGenDrawerState.build_request(d: VideoGenDrawerState) -> Result<Video
     let seed: Option<u64> = if trimmed_seed.is_empty() {
         .None
     } else {
-        let .Some(parsed) = parse_ascii_u64(trimmed_seed) else {
+        let seed_opt: Option<u64> = try std.num.parse_u64(trimmed_seed)
+        let .Some(parsed) = seed_opt else {
             return .Err("video-gen-err-invalid-seed")
         }
         .Some(parsed)
@@ -669,111 +602,6 @@ pub fn resolve_video_gen_timed_deliverable(desk: zonda_ui.Desk) -> Option<(str, 
 
 // --- Voiceover / Audio Synthesis (`audio_synth`) Types & Helpers ---
 
-/// Typed request parameters for the `audio_synth` voiceover & TTS Media Tool capability.
-@derive(Show)
-pub struct AudioSynthRequest {
-    pub text: Option<str> = .None
-    pub copy_doc_path: Option<str> = .None
-    pub language: str
-    pub tool_id: Option<str> = .None
-    pub voice_id: Option<str> = .None
-    pub speed: Option<f32> = .None
-    pub deliverable_id: Option<str> = .None
-    pub track_id: Option<str> = .None
-    pub timeline_start_ticks: Option<i64> = .None
-}
-
-priv fn validate_voice_id(voice_id: str) fails { zonda.client.ClientError } {
-    if zonda.doc.is_blank(voice_id) {
-        fail bad_field("audio_synth.voice_id", "voice_id cannot be empty or whitespace")
-    }
-    if voice_id.len() > MAX_AUDIO_SYNTH_VOICE_ID_BYTES {
-        fail bad_field("audio_synth.voice_id", "voice_id exceeds MAX_AUDIO_SYNTH_VOICE_ID_BYTES")
-    }
-    if zonda.doc.contains_nul(voice_id) || zonda.doc.contains_control(voice_id) {
-        fail bad_field("audio_synth.voice_id", "voice_id cannot contain NUL or control characters")
-    }
-    let trimmed = "${voice_id.trim()}"
-    if trimmed == "." || voice_id.contains("/") || voice_id.contains("\\") || voice_id.contains("..") {
-        fail bad_field("audio_synth.voice_id", "voice_id cannot contain path separators or traversal segments")
-    }
-    if voice_id.contains("$${") {
-        fail bad_field("audio_synth.voice_id", "voice_id cannot contain template references")
-    }
-}
-
-pub fn AudioSynthRequest.validate(r: AudioSynthRequest) fails { zonda.client.ClientError } {
-    match (r.text, r.copy_doc_path) {
-        (.Some(raw_text), .None) => {
-            if zonda.doc.is_blank(raw_text) {
-                fail bad_field("audio_synth.text", "text cannot be empty or whitespace")
-            }
-            if zonda.doc.contains_nul(raw_text) {
-                fail bad_field("audio_synth.text", "text cannot contain NUL bytes")
-            }
-            if raw_text.len() > MAX_AUDIO_SYNTH_TEXT_BYTES {
-                fail bad_field("audio_synth.text", "text exceeds MAX_AUDIO_SYNTH_TEXT_BYTES")
-            }
-        }
-        (.None, .Some(rel_path)) => {
-            let checked = try zonda.doc.validate_copy_doc_path(rel_path)
-            if checked is .Err(_) {
-                fail bad_field("audio_synth.copy_doc_path", "invalid copy_doc_path")
-            }
-        }
-        (.None, .None) => fail bad_field("audio_synth.text", "exactly one of text or copy_doc_path is required")
-        (.Some(_), .Some(_)) => fail bad_field("audio_synth.text", "text and copy_doc_path are mutually exclusive")
-    }
-
-    let lang_check = try zonda.doc.validate_bcp47_language_tag(r.language)
-    if lang_check is .Err(_) {
-        fail bad_field("audio_synth.language", "invalid BCP-47 language tag")
-    }
-
-    if r.tool_id is .Some(tid) {
-        validate_doc_identifier(tid, "audio_synth.tool_id")?
-        if tid.contains("..") {
-            fail bad_field("audio_synth.tool_id", "tool_id cannot contain traversal segments")
-        }
-    }
-
-    if r.voice_id is .Some(vid) {
-        validate_voice_id(vid)?
-    }
-
-    if r.speed is .Some(spd) {
-        if !std.f32.is_finite(spd) || spd < MIN_AUDIO_SYNTH_SPEED || spd > MAX_AUDIO_SYNTH_SPEED {
-            fail bad_field("audio_synth.speed", "speed must be finite and within [0.25, 4.0]")
-        }
-    }
-
-    match r.deliverable_id {
-        .Some(deliv_id) => {
-            validate_doc_identifier(deliv_id, "audio_synth.deliverable_id")?
-            if deliv_id.contains("..") {
-                fail bad_field("audio_synth.deliverable_id", "deliverable_id cannot contain traversal segments")
-            }
-            if r.track_id is .Some(tid) {
-                validate_doc_identifier(tid, "audio_synth.track_id")?
-                if tid.contains("..") {
-                    fail bad_field("audio_synth.track_id", "track_id cannot contain traversal segments")
-                }
-            }
-            if r.timeline_start_ticks is .Some(start) && start < 0i64 {
-                fail bad_field("audio_synth.timeline_start_ticks", "timeline_start_ticks cannot be negative")
-            }
-        }
-        .None => {
-            if r.track_id is .Some(_) {
-                fail bad_field("audio_synth.track_id", "track_id requires deliverable_id")
-            }
-            if r.timeline_start_ticks is .Some(_) {
-                fail bad_field("audio_synth.timeline_start_ticks", "timeline_start_ticks requires deliverable_id")
-            }
-        }
-    }
-}
-
 /// Typed result returned inside `AudioSynthResponse`.
 @derive(Eq, Show)
 pub struct AudioSynthResult {
@@ -836,9 +664,6 @@ pub struct AudioSynthState {
 
 pub fn AudioSynthState.new() -> AudioSynthState { AudioSynthState {} }
 pub fn AudioSynthState.is_in_flight(a: AudioSynthState) -> bool { a.pending is .Some(_) }
-pub fn AudioSynthState.pending(a: AudioSynthState) -> Option<(u64, str)> { a.pending.clone() }
-pub fn AudioSynthState.last_notice(a: AudioSynthState) -> Option<str> { a.last_notice.clone() }
-pub fn AudioSynthState.last_error(a: AudioSynthState) -> Option<str> { a.last_error.clone() }
 
 pub fn AudioSynthState.begin(mut a: AudioSynthState, project_dir: str) -> Option<u64> {
     if a.pending is .Some(_) { return .None }
@@ -938,71 +763,6 @@ pub fn put_first(mut ids: Vec<str>, at: u64) {
     ids = all
 }
 
-/// Constructs and validates an `AudioSynthRequest` from an active Copy Doc, matching
-/// `build_copy_doc_audio_synth_request` in `crates/zonda-ui/src/copy_doc_editor.rs`.
-pub fn build_copy_doc_audio_synth_request(
-    project: zonda.doc.Project,
-    active_deliverable_id: Option<str>,
-    active_copy_doc_id: Option<str>,
-    is_dirty: bool,
-    draft_content: str,
-    fallback_language: str,
-    tool_id: Option<str>,
-    voice_id: Option<str>,
-    speed: Option<f32>,
-) -> Result<AudioSynthRequest, str> {
-    let .Some(deliv_id) = active_deliverable_id else { return .Err("copy-doc-err-no-active-doc") }
-    let .Some(copy_doc_id) = active_copy_doc_id else { return .Err("copy-doc-err-no-active-doc") }
-    let .Some(deliv) = project.deliverables.get_view(deliv_id) else {
-        return .Err("copy-doc-err-deliverable-not-found")
-    }
-    let found: Option<zonda.doc.CopyDoc> = .None
-    for d in deliv.copy_docs {
-        if d.id == copy_doc_id { found = .Some(d.clone()); break }
-    }
-    let .Some(doc) = move found else { return .Err("copy-doc-err-no-active-doc") }
-
-    let (text, copy_doc_path): (Option<str>, Option<str>) = if is_dirty {
-        (.Some(draft_content.clone()), .None)
-    } else {
-        (.None, .Some(doc.path.clone()))
-    }
-
-    let language = if doc.language is .Some(tag) && !tag.trim().is_empty() {
-        "${tag.trim()}"
-    } else {
-        fallback_language.clone()
-    }
-    let lang_ok = try zonda.doc.validate_bcp47_language_tag(language)
-    if lang_ok is .Err(_) {
-        return .Err("copy-doc-err-invalid-language")
-    }
-
-    let is_timed = project.compositions.get_view(deliv.composition_id) is .Some(c) && c.body is .Timed { .. }
-    let (out_deliv, out_track, out_start): (Option<str>, Option<str>, Option<i64>) = if is_timed {
-        (.Some(deliv.id.clone()), .None, .Some(0i64))
-    } else {
-        (.None, .None, .None)
-    }
-
-    let req = AudioSynthRequest {
-        text: move text
-        copy_doc_path: move copy_doc_path
-        language: move language
-        tool_id: tool_id.clone()
-        voice_id: voice_id.clone()
-        speed
-        deliverable_id: move out_deliv
-        track_id: move out_track
-        timeline_start_ticks: move out_start
-    }
-    let valid = try req.validate()
-    if valid is .Err(_) {
-        return .Err("copy-doc-err-invalid-voiceover-request")
-    }
-    .Ok(move req)
-}
-
 // --- Background Removal (`matte_segment`) Types & Helpers ---
 
 /// How a completed `matte_segment` cutout asset should be applied to the Project document.
@@ -1085,11 +845,6 @@ pub fn MatteSegmentRequest.validate(r: MatteSegmentRequest) fails { zonda.client
     }
 }
 
-/// Mirrors `ShellState::has_matte_segment_tool` (`crates/zonda-ui/src/shell.rs:4977-4983`).
-pub fn has_matte_segment_tool(desk: zonda_ui.Desk) -> bool {
-    desk.is_command_enabled(PALETTE_CMD_REMOVE_BACKGROUND_ID)
-}
-
 /// Mirrors `ShellState::has_active_matte_segment_job` (`crates/zonda-ui/src/shell.rs:4985-4992`).
 pub fn is_matte_segment_job_active(in_flight: bool, jobs: zonda_ui.panels.providers.MediaJobsState) -> bool {
     if in_flight { return true }
@@ -1109,21 +864,6 @@ priv fn config_dir_field(config_dir: Option<str>) -> str fails { zonda.client.Cl
         }
         .None => ""
     }
-}
-
-/// Builds `GET /v1/plugins` with validated `project` and `config_dir` query parameters.
-pub fn plugins_route(project_dir: Option<str>, config_dir: Option<str>) -> str fails { zonda.client.ClientError } {
-    let params: Vec<(str, str)> = []
-    if project_dir is .Some(dir) {
-        zonda.client.validate_no_traversal(dir)?
-        params.push(("project", dir.clone()))
-    }
-    if config_dir is .Some(cfg) {
-        zonda.client.validate_no_traversal(cfg)?
-        params.push(("config_dir", cfg.clone()))
-    }
-    if params.is_empty() { "/v1/plugins" }
-    else { zonda.client.build_query_route("/v1/plugins", params)? }
 }
 
 /// Parses `GET /v1/plugins` JSON and extracts declarative `MediaToolSummary` records.
@@ -1246,27 +986,12 @@ pub fn video_gen_start_body(project_dir: str, req: VideoGenRequest, config_dir: 
     move out
 }
 
-/// Encodes an `AudioSynthRequest` JSON object.
-pub fn encode_audio_synth_request(req: AudioSynthRequest) -> str {
-    let out = "{\"language\":${zonda_ui.json_text(req.language)}"
-    if req.text is .Some(v) { out.push(",\"text\":${zonda_ui.json_text(v)}") }
-    if req.copy_doc_path is .Some(v) { out.push(",\"copy_doc_path\":${zonda_ui.json_text(v)}") }
-    if req.tool_id is .Some(v) { out.push(",\"tool_id\":${zonda_ui.json_text(v)}") }
-    if req.voice_id is .Some(v) { out.push(",\"voice_id\":${zonda_ui.json_text(v)}") }
-    if req.speed is .Some(v) { out.push(",\"speed\":$v") }
-    if req.deliverable_id is .Some(v) { out.push(",\"deliverable_id\":${zonda_ui.json_text(v)}") }
-    if req.track_id is .Some(v) { out.push(",\"track_id\":${zonda_ui.json_text(v)}") }
-    if req.timeline_start_ticks is .Some(v) { out.push(",\"timeline_start_ticks\":$v") }
-    out.push("}")
-    move out
-}
-
 /// Builds the JSON request body for `POST /v1/media-tools/audio-synth`.
-pub fn audio_synth_body(project_dir: str, req: AudioSynthRequest, config_dir: Option<str>) -> str fails { zonda.client.ClientError } {
+pub fn audio_synth_body(project_dir: str, req: zonda_ui.panels.copy_docs.AudioSynthRequest, config_dir: Option<str>) -> str fails { zonda.client.ClientError } {
     zonda.client.validate_no_traversal(project_dir)?
-    req.validate()?
-    let cfg = config_dir_field(config_dir)?
-    "{\"project_dir\":${zonda_ui.json_text(project_dir)},\"request\":${encode_audio_synth_request(req)}$cfg}"
+    if req.validate() is .Err(detail) { fail bad_field("audio_synth", detail) }
+    if config_dir is .Some(dir) { zonda.client.validate_no_traversal(dir)? }
+    req.to_daemon_body_json(project_dir, config_dir)
 }
 
 /// Builds the JSON request body for `POST /v1/media-jobs/matte-segment`.

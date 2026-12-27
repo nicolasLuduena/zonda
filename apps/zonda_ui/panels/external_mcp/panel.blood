@@ -174,55 +174,42 @@ priv fn trigger_submit(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out)
     }
 }
 
-priv fn trigger_toggle(mut s: State, name: str, enabled: bool, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
-    if s.model.in_flight || !desk.is_connected() { return }
-    let built = try external_mcp_toggle_body(name, enabled, desk.launch.config_dir)
+priv fn set_action_failed(mut s: State, desk: zonda_ui.Desk, reason: str) {
+    s.model.status_message = .None
+    s.model.error_message = .Some(desk.say_about("external-mcp-action-failed", "reason", reason))
+}
+
+priv fn dispatch_mcp_mutation(mut s: State, tag: str, route: str, move built: Result<str, zonda.client.ClientError>, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     match move built {
         .Ok(body) => {
             s.model.in_flight = true
             s.model.error_message = .None
-            out.call(TAG_TOGGLE, "/v1/external-mcp/toggle", .Some(move body))
+            out.call(tag, route, .Some(move body))
         }
-        .Err(err) => {
-            s.model.status_message = .None
-            s.model.error_message = .Some(desk.say_about("external-mcp-action-failed", "reason", err.message()))
-        }
+        .Err(err) => set_action_failed(mut s, desk, err.message())
     }
+}
+
+priv fn trigger_toggle(mut s: State, name: str, enabled: bool, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if s.model.in_flight || !desk.is_connected() { return }
+    let built = try external_mcp_toggle_body(name, enabled, desk.launch.config_dir)
+    dispatch_mcp_mutation(mut s, TAG_TOGGLE, "/v1/external-mcp/toggle", move built, desk, mut out)
 }
 
 priv fn trigger_delete(mut s: State, name: str, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     if s.model.in_flight || !desk.is_connected() { return }
     let built = try external_mcp_delete_body(name, desk.launch.config_dir)
-    match move built {
-        .Ok(body) => {
-            s.model.in_flight = true
-            s.model.error_message = .None
-            out.call(TAG_DELETE, "/v1/external-mcp/delete", .Some(move body))
-        }
-        .Err(err) => {
-            s.model.status_message = .None
-            s.model.error_message = .Some(desk.say_about("external-mcp-action-failed", "reason", err.message()))
-        }
-    }
+    dispatch_mcp_mutation(mut s, TAG_DELETE, "/v1/external-mcp/delete", move built, desk, mut out)
 }
 
 priv fn handle_answer(mut s: State, tag: str, result: Result<str, str>, desk: zonda_ui.Desk) {
     if tag == TAG_LIST {
         match result {
-            .Ok(body) => {
-                let decoded = try decode_list_response(body)
-                match move decoded {
-                    .Ok(servers) => s.model.servers = move servers
-                    .Err(err) => {
-                        s.model.status_message = .None
-                        s.model.error_message = .Some(desk.say_about("external-mcp-action-failed", "reason", err.message()))
-                    }
-                }
+            .Ok(body) => match try decode_list_response(body) {
+                .Ok(servers) => s.model.servers = move servers
+                .Err(err) => set_action_failed(mut s, desk, err.message())
             }
-            .Err(reason) => {
-                s.model.status_message = .None
-                s.model.error_message = .Some(desk.say_about("external-mcp-action-failed", "reason", reason))
-            }
+            .Err(reason) => set_action_failed(mut s, desk, reason)
         }
         return
     }
@@ -230,27 +217,18 @@ priv fn handle_answer(mut s: State, tag: str, result: Result<str, str>, desk: zo
     if tag == TAG_UPSERT {
         s.model.in_flight = false
         match result {
-            .Ok(body) => {
-                let decoded = try decode_server_response(body)
-                match move decoded {
-                    .Ok((srv, servers)) => {
-                        s.model.servers = move servers
-                        // Clear typed secrets ONLY on successful upsert (#177).
-                        s.model.reset_form()
-                        s.model.error_message = .None
-                        s.model.status_message = .Some(desk.say_about("external-mcp-notice-saved", "name", srv.name))
-                    }
-                    .Err(err) => {
-                        s.model.status_message = .None
-                        s.model.error_message = .Some(desk.say_about("external-mcp-action-failed", "reason", err.message()))
-                    }
+            .Ok(body) => match try decode_server_response(body) {
+                .Ok((srv, servers)) => {
+                    s.model.servers = move servers
+                    // Clear typed secrets ONLY on successful upsert (#177).
+                    s.model.reset_form()
+                    s.model.error_message = .None
+                    s.model.status_message = .Some(desk.say_about("external-mcp-notice-saved", "name", srv.name))
                 }
+                .Err(err) => set_action_failed(mut s, desk, err.message())
             }
-            .Err(reason) => {
-                // Preserve typed secrets and edit identity on daemon error (#177).
-                s.model.status_message = .None
-                s.model.error_message = .Some(desk.say_about("external-mcp-action-failed", "reason", reason))
-            }
+            // Preserve typed secrets and edit identity on daemon error (#177).
+            .Err(reason) => set_action_failed(mut s, desk, reason)
         }
         return
     }
@@ -258,27 +236,18 @@ priv fn handle_answer(mut s: State, tag: str, result: Result<str, str>, desk: zo
     if tag == TAG_TOGGLE {
         s.model.in_flight = false
         match result {
-            .Ok(body) => {
-                let decoded = try decode_server_response(body)
-                match move decoded {
-                    .Ok((srv, servers)) => {
-                        s.model.servers = move servers
-                        if s.model.editing_original_name == .Some(srv.name.clone()) {
-                            s.model.editing_enabled = srv.enabled
-                        }
-                        s.model.error_message = .None
-                        s.model.status_message = .Some(desk.say_about("external-mcp-notice-toggled", "name", srv.name))
+            .Ok(body) => match try decode_server_response(body) {
+                .Ok((srv, servers)) => {
+                    s.model.servers = move servers
+                    if s.model.editing_original_name == .Some(srv.name.clone()) {
+                        s.model.editing_enabled = srv.enabled
                     }
-                    .Err(err) => {
-                        s.model.status_message = .None
-                        s.model.error_message = .Some(desk.say_about("external-mcp-action-failed", "reason", err.message()))
-                    }
+                    s.model.error_message = .None
+                    s.model.status_message = .Some(desk.say_about("external-mcp-notice-toggled", "name", srv.name))
                 }
+                .Err(err) => set_action_failed(mut s, desk, err.message())
             }
-            .Err(reason) => {
-                s.model.status_message = .None
-                s.model.error_message = .Some(desk.say_about("external-mcp-action-failed", "reason", reason))
-            }
+            .Err(reason) => set_action_failed(mut s, desk, reason)
         }
         return
     }
@@ -286,27 +255,18 @@ priv fn handle_answer(mut s: State, tag: str, result: Result<str, str>, desk: zo
     if tag == TAG_DELETE {
         s.model.in_flight = false
         match result {
-            .Ok(body) => {
-                let decoded = try decode_delete_response(body)
-                match move decoded {
-                    .Ok((deleted, servers)) => {
-                        s.model.servers = move servers
-                        if s.model.editing_original_name == .Some(deleted.clone()) {
-                            s.model.reset_form()
-                        }
-                        s.model.error_message = .None
-                        s.model.status_message = .Some(desk.say_about("external-mcp-notice-removed", "name", deleted))
+            .Ok(body) => match try decode_delete_response(body) {
+                .Ok((deleted, servers)) => {
+                    s.model.servers = move servers
+                    if s.model.editing_original_name == .Some(deleted.clone()) {
+                        s.model.reset_form()
                     }
-                    .Err(err) => {
-                        s.model.status_message = .None
-                        s.model.error_message = .Some(desk.say_about("external-mcp-action-failed", "reason", err.message()))
-                    }
+                    s.model.error_message = .None
+                    s.model.status_message = .Some(desk.say_about("external-mcp-notice-removed", "name", deleted))
                 }
+                .Err(err) => set_action_failed(mut s, desk, err.message())
             }
-            .Err(reason) => {
-                s.model.status_message = .None
-                s.model.error_message = .Some(desk.say_about("external-mcp-action-failed", "reason", reason))
-            }
+            .Err(reason) => set_action_failed(mut s, desk, reason)
         }
     }
 }

@@ -60,10 +60,6 @@ pub struct State {
     pub pending_template_notice: Option<(str, str, str)> = .None
     /// Requests without an answer, oldest first. Send each with the tag `REQUEST`.
     pub requests: Vec<Request> = []
-    /// Deliverable and doc that the editor shows (kept synced with `editor` for compatibility).
-    pub open: Option<(str, str)> = .None
-    /// One line above the editor (kept synced with `editor.status_notice()` for compatibility).
-    pub notice: str = ""
     /// Copy Doc ID created by `NewDoc` waiting to become active once the mirror receives it.
     pub pending_select_copy_doc_id: Option<str> = .None
     /// In-flight clipboard paste target so switching docs drops stale replies (L3).
@@ -150,12 +146,9 @@ pub enum Msg {
 
 fn text_msg(move act: kit.TextAct) -> Msg { .Text(move act) }
 
-/// Whether a non-history Copy Doc transaction (`Save` / `Create`) is currently in flight.
+/// Whether a Copy Doc transaction (`Save` / `Create` / `Template`) is currently in flight.
 pub fn copy_doc_tx_in_flight(s: State) -> bool {
-    for r in s.requests {
-        if r != .History { return true }
-    }
-    false
+    !s.requests.is_empty()
 }
 
 /// Updates the monotonic clock from `Shell.pump` for the discard double-click guard and retry backoff.
@@ -216,7 +209,6 @@ priv fn apply_buf_to_editor(mut s: State) {
         s.editor.set_draft_content(next)
         s.saving = .None
         s.pending_template_notice = .None
-        s.notice = ""
         s.refresh_metrics_cache()
         mark_journal_dirty(mut s)
     }
@@ -304,20 +296,25 @@ priv fn State.flush_for_close(mut s: State, desk: zonda_ui.Desk) needs { std.sys
 /// durable write succeeded and marked the journal left). Returns `false` when unsaved drafts remain
 /// unprotected because the journal is off or the final write failed, leaving the journal active so
 /// the user can go back and continue editing.
-pub fn State.try_close_journal(mut s: State, desk: zonda_ui.Desk) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    if s.editor.snapshot_own_unsaved_drafts().is_empty() { return true }
-    if s.journal_left { return true }
-    if !s.journal_loaded { let _ = s.load_journal_if_needed(desk) }
+priv fn State.require_journal_config_dir(mut s: State, desk: zonda_ui.Desk) -> Option<str> {
     let .Some(cfg) = desk.config_dir else {
         s.journal_error = .Some("no config_dir")
         s.journal_warning = .Some(desk.say("copy-doc-journal-disabled-banner"))
-        return false
+        return .None
     }
     if cfg.is_empty() {
         s.journal_error = .Some("empty config_dir")
         s.journal_warning = .Some(desk.say("copy-doc-journal-disabled-banner"))
-        return false
+        return .None
     }
+    .Some(cfg.clone())
+}
+
+pub fn State.try_close_journal(mut s: State, desk: zonda_ui.Desk) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if s.editor.snapshot_own_unsaved_drafts().is_empty() { return true }
+    if s.journal_left { return true }
+    if !s.journal_loaded { let _ = s.load_journal_if_needed(desk) }
+    if s.require_journal_config_dir(desk) is .None { return false }
     s.journal_dirty = true
     s.flush_for_close(desk)
     if s.journal_dirty || s.journal_error is .Some(_) {
@@ -368,14 +365,7 @@ priv fn State.flush_journal(mut s: State, desk: zonda_ui.Desk, force: bool, leav
     }
     ensure_session_id(mut s)
     let prev_warn = s.journal_warning.clone()
-    let .Some(cfg) = desk.config_dir else {
-        s.journal_error = .Some("no config_dir")
-        s.journal_warning = .Some(desk.say("copy-doc-journal-disabled-banner"))
-        return prev_warn != s.journal_warning
-    }
-    if cfg.is_empty() {
-        s.journal_error = .Some("empty config_dir")
-        s.journal_warning = .Some(desk.say("copy-doc-journal-disabled-banner"))
+    let .Some(cfg) = s.require_journal_config_dir(desk) else {
         return prev_warn != s.journal_warning
     }
     let own_drafts = s.editor.snapshot_own_unsaved_drafts()
@@ -435,14 +425,6 @@ priv fn backup_notice(s: State, desk: zonda_ui.Desk) -> Option<str> {
     .Some(desk.say_about("copy-doc-journal-backed-up-banner", "path", bpath))
 }
 
-priv fn sync_open_pair(mut s: State) {
-    if s.editor.active_deliverable_id() is .Some(d) && s.editor.active_copy_doc_id() is .Some(c) {
-        s.open = .Some((d, c))
-    } else {
-        s.open = .None
-    }
-}
-
 priv fn localize_copy_doc_error(desk: zonda_ui.Desk, key_or_reason: str) -> str {
     let resolved = desk.say(key_or_reason)
     if resolved != key_or_reason { return resolved }
@@ -470,7 +452,6 @@ priv fn sync_editor(mut s: State, desk: zonda_ui.Desk, force_replace_draft: bool
     let .Some(m) = desk.mirror else {
         let had = s.editor.has_any_dirty_draft()
         s.editor.clear_for_project_switch()
-        s.open = .None
         bump_doc_buffer(mut s)
         if had { mark_journal_dirty(mut s) }
         return
@@ -482,7 +463,6 @@ priv fn sync_editor(mut s: State, desk: zonda_ui.Desk, force_replace_draft: bool
             s.pending_select_copy_doc_id = .None
         } else if s.editor.select_copy_doc(m, selected_deliv, pending_id) is .Some(_) {
             s.pending_select_copy_doc_id = .None
-            sync_open_pair(mut s)
             bump_doc_buffer(mut s)
             s.refresh_metrics_cache()
             if s.editor.snapshot_own_unsaved_drafts() != before_snap { mark_journal_dirty(mut s) }
@@ -490,7 +470,6 @@ priv fn sync_editor(mut s: State, desk: zonda_ui.Desk, force_replace_draft: bool
         }
     }
     let changed_text = s.editor.sync_with_mirror(m, selected_deliv, force_replace_draft)
-    sync_open_pair(mut s)
     if changed_text is .Some(_) {
         bump_doc_buffer(mut s)
     }
@@ -515,7 +494,6 @@ priv fn trigger_save(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
             out.ask(.Say(""))
             s.editor.set_error_message(.None)
             s.editor.set_status_notice(.None)
-            s.notice = ""
             if s.editor.active_copy_doc_path() is .Some(path) {
                 s.saving = .Some(PendingSaveNotice {
                     path
@@ -564,7 +542,6 @@ priv fn trigger_new_doc(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out
             out.ask(.Say(""))
             s.editor.set_error_message(.None)
             s.editor.set_status_notice(.None)
-            s.notice = ""
             s.saving = .None
             s.pending_select_copy_doc_id = .Some(doc.id.clone())
             s.requests.push(.Create { deliverable_id: deliv_id.clone(), copy_doc_id: doc.id.clone() })
@@ -597,7 +574,6 @@ priv fn trigger_generate_voiceover(mut s: State, desk: zonda_ui.Desk, mut out: z
             out.ask(.Say(""))
             s.editor.set_error_message(.None)
             s.editor.set_status_notice(.None)
-            s.notice = ""
             let req_id = s.next_audio_synth_id
             s.next_audio_synth_id = if s.next_audio_synth_id == std.u64.MAX { 1u64 } else { s.next_audio_synth_id + 1u64 }
             s.pending_audio_synth = .Some((req_id, m.project_dir.clone()))
@@ -608,7 +584,6 @@ priv fn trigger_generate_voiceover(mut s: State, desk: zonda_ui.Desk, mut out: z
             let localized_reason = localize_copy_doc_error(desk, err_key)
             let msg = desk.say_about("audio-synth-failed-notice", "reason", localized_reason)
             s.editor.set_status_notice(.None)
-            s.notice = ""
             s.editor.set_error_message(.Some(msg.clone()))
             out.ask(.Say(msg))
         }
@@ -650,7 +625,6 @@ priv fn trigger_insert_copy_template(
             out.ask(.Say(""))
             s.editor.set_error_message(.None)
             s.editor.set_status_notice(.None)
-            s.notice = ""
             s.saving = .None
             s.pending_template_notice = .None
             s.pending_select_copy_doc_id = .Some(target_doc_id.clone())
@@ -738,10 +712,8 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
             let .Some(m) = desk.mirror else { return }
             let selected_deliv = desk.layout.selection.selected_deliverable_id.clone()
             if s.editor.select_copy_doc(m, selected_deliv, doc_id) is .Some(_) {
-                sync_open_pair(mut s)
                 bump_doc_buffer(mut s)
                 s.refresh_metrics_cache()
-                s.notice = ""
                 mark_journal_dirty(mut s)
             }
         }
@@ -751,7 +723,6 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
                 s.buf.set_text(next.clone())
                 s.editor.set_draft_content(next)
                 s.saving = .None
-                s.notice = ""
                 s.refresh_metrics_cache()
                 mark_journal_dirty(mut s)
             }
@@ -766,36 +737,25 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         .Revert => {
             if s.editor.active_copy_doc_id() is .None { return }
             s.saving = .None
-            s.notice = ""
             let _ = s.editor.revert_draft()
             bump_doc_buffer(mut s)
             s.refresh_metrics_cache()
             mark_journal_dirty(mut s)
         }
-        .Undo => {
-            if !desk.is_command_enabled("edit.undo") { return }
+        .Undo | .Redo => {
+            let is_undo = msg is .Undo
+            if !desk.is_command_enabled(if is_undo { "edit.undo" } else { "edit.redo" }) { return }
             s.saving = .None
-            s.notice = ""
             s.editor.set_error_message(.None)
             s.editor.set_status_notice(.None)
             out.ask(.Say(""))
-            out.ask(.Undo)
-        }
-        .Redo => {
-            if !desk.is_command_enabled("edit.redo") { return }
-            s.saving = .None
-            s.notice = ""
-            s.editor.set_error_message(.None)
-            s.editor.set_status_notice(.None)
-            out.ask(.Say(""))
-            out.ask(.Redo)
+            out.ask(if is_undo { .Undo } else { .Redo })
         }
         .NewDoc => trigger_new_doc(mut s, desk, mut out)
         .TogglePreview => s.editor.toggle_preview()
         .ReloadExternal => {
             s.saving = .None
-            s.notice = ""
-            let _ = s.editor.accept_external_update()
+            let _ = s.editor.revert_draft()
             bump_doc_buffer(mut s)
             s.refresh_metrics_cache()
             mark_journal_dirty(mut s)
@@ -844,11 +804,11 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
         .ProjectChanged => {
             s.saving = .None
             s.pending_template_notice = .None
+            s.editor.set_status_notice(.None)
             s.requests.clear()
             s.pending_select_copy_doc_id = .None
             s.pending_paste = .None
             s.pending_audio_synth = .None
-            s.notice = ""
             s.plugins_fetched_for = .None
             sync_editor(mut s, desk, false)
             open_deliverable_with_unsaved_draft(s, mut out)
@@ -873,7 +833,6 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             s.pending_audio_synth = .None
             s.plugins_pending_projects.clear()
             s.plugins_fetched_for = .None
-            s.notice = ""
         }
         .SelectionChanged => {
             s.pending_select_copy_doc_id = .None
@@ -896,7 +855,6 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             let words: Option<str> = if s.saving is .Some(save) { save.confirmed(desk) } else { .None }
             if words is .Some(text) {
                 s.saving = .None
-                s.notice = text.clone()
                 s.editor.set_status_notice(.Some(text))
             }
             let tpl_notice = s.pending_template_notice.clone()
@@ -904,7 +862,6 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
                 && s.editor.is_open(deliv_id, doc_id)
             {
                 s.pending_template_notice = .None
-                s.notice = text.clone()
                 s.editor.set_status_notice(.Some(text.clone()))
             }
         }
@@ -953,13 +910,11 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
                                     bump_doc_buffer(mut s)
                                     s.refresh_metrics_cache()
                                 }
-                                s.open = .Some((deliv_id.clone(), copy_doc_id.clone()))
                             }
                             if request is .Template { deliverable_id, copy_doc_id, template_name } {
                                 let notice = desk.say_about("copy-doc-template-inserted-notice", "name", template_name)
                                 if s.editor.is_open(deliverable_id, copy_doc_id) {
                                     s.pending_template_notice = .None
-                                    s.notice = notice.clone()
                                     s.editor.set_status_notice(.Some(notice))
                                 } else {
                                     s.pending_template_notice = .Some((deliverable_id.clone(), copy_doc_id.clone(), notice))
@@ -976,7 +931,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
                                 let msg = desk.say_about("copy-doc-template-failed", "reason", reason)
                                 s.editor.set_error_message(.Some(msg))
                             }
-                            .Some(req) if req != .History => {
+                            .Some(_) => {
                                 let localized = localize_copy_doc_error(desk, reason)
                                 s.editor.set_error_message(.Some(localized))
                             }
@@ -1016,26 +971,19 @@ priv fn handle_audio_synth_answer(
     if tag != "$TAG_AUDIO_SYNTH_PREFIX$pending_id" { return }
     if !desk.is_open(pending_dir) { return }
     s.pending_audio_synth = .None
-    match result {
-        .Ok(body) => match parse_audio_synth_response_path(body) {
-            .Ok(rel_path) => {
-                out.ask(.Say(""))
-                s.editor.set_error_message(.None)
-                let notice = desk.say_about("audio-synth-completed-notice", "path", rel_path)
-                s.notice = notice.clone()
-                s.editor.set_status_notice(.Some(notice))
-            }
-            .Err(reason) => {
-                let msg = desk.say_about("audio-synth-failed-notice", "reason", reason)
-                s.notice = ""
-                s.editor.set_status_notice(.None)
-                s.editor.set_error_message(.Some(msg.clone()))
-                out.ask(.Say(msg))
-            }
+    let parsed: Result<str, str> = match result {
+        .Ok(body) => parse_audio_synth_response_path(body)
+        .Err(reason) => .Err(reason.clone())
+    }
+    match move parsed {
+        .Ok(rel_path) => {
+            out.ask(.Say(""))
+            s.editor.set_error_message(.None)
+            let notice = desk.say_about("audio-synth-completed-notice", "path", rel_path)
+            s.editor.set_status_notice(.Some(notice))
         }
         .Err(reason) => {
             let msg = desk.say_about("audio-synth-failed-notice", "reason", reason)
-            s.notice = ""
             s.editor.set_status_notice(.None)
             s.editor.set_error_message(.Some(msg.clone()))
             out.ask(.Say(msg))

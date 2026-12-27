@@ -353,6 +353,36 @@ test "local fake HTTPS server verifies non-identifying headers, spoofed URL immu
     }
 }
 
+@inline
+priv fn with_update_worker(
+    initial_enabled: u8,
+    endpoint: UpdateEndpoint,
+    interval_ns: u64,
+    body: |std.sync.Shared<std.sync.Atomic<u8>>, std.sync.Channel<u8>, std.sync.Channel<StableVersion>| -> (),
+) needs { std.sys.Clock, std.tasks.Tasks, zonda.https_client.HttpsFfi } {
+    let enabled = std.sync.Shared.new_atomic<u8>(initial_enabled)
+    defer { std.sync.Shared.release_atomic<u8>(move enabled) }
+    let stop = std.sync.Shared.new_atomic<u8>(0u8)
+    defer { std.sync.Shared.release_atomic<u8>(move stop) }
+    let wake = std.sync.Channel.new<u8>(0)
+    defer { std.sync.Channel.release(move wake) }
+    let results = std.sync.Channel.new<StableVersion>(0)
+    defer { std.sync.Channel.release(move results) }
+    scope {
+        let worker = fork {
+            let en = enabled.share()
+            defer { std.sync.Shared.release_atomic<u8>(move en) }
+            let st = stop.share()
+            defer { std.sync.Shared.release_atomic<u8>(move st) }
+            update_check_worker(endpoint, "0.3.0", interval_ns, en, st, wake, results)
+        }
+        body(enabled, wake, results)
+        update_flag_set(stop, true)
+        std.sync.Channel.close(wake)
+        std.tasks.Task.join_ok(move worker)
+    }
+}
+
 test "background worker runs off UI thread, honors OFF<->ON sync_updates, re-checks on interval, drains wake, and cancels promptly" {
     provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live, std.sys.SystemProcess, std.tasks.PoolTasks, zonda.https_client.HttpsFfi } {
         let (srv_child, srv) = start_fake_release_server()?
@@ -360,32 +390,13 @@ test "background worker runs off UI thread, honors OFF<->ON sync_updates, re-che
         let tls = zonda.https_client.TlsConfig.with_custom_ca_pem(srv.ca_pem)
 
         // 1. Setting OFF at start -> zero requests; flipping ON via sync_updates wakes worker and fetches once.
-        let enabled_tog = std.sync.Shared.new_atomic<u8>(0u8)
-        defer { std.sync.Shared.release_atomic<u8>(move enabled_tog) }
-        let stop_tog = std.sync.Shared.new_atomic<u8>(0u8)
-        defer { std.sync.Shared.release_atomic<u8>(move stop_tog) }
-        let wake_tog = std.sync.Channel.new<u8>(0)
-        defer { std.sync.Channel.release(move wake_tog) }
-        let results_tog = std.sync.Channel.new<StableVersion>(0)
-        defer { std.sync.Channel.release(move results_tog) }
         let shell = Shell.new(LaunchConfig {}, true)?
         shell.desk.check_updates = false
-        scope {
-            let worker = fork {
-                let en = enabled_tog.share()
-                defer { std.sync.Shared.release_atomic<u8>(move en) }
-                let st = stop_tog.share()
-                defer { std.sync.Shared.release_atomic<u8>(move st) }
-                update_check_worker(
-                    UpdateEndpoint { url: "https://127.0.0.1:${srv.ok_port}/toggle-on", tls: tls.clone(), allow_loopback_for_tests: true },
-                    "0.3.0",
-                    UPDATE_CHECK_INTERVAL_NS,
-                    en,
-                    st,
-                    wake_tog,
-                    results_tog,
-                )
-            }
+        with_update_worker(
+            0u8,
+            UpdateEndpoint { url: "https://127.0.0.1:${srv.ok_port}/toggle-on", tls: tls.clone(), allow_loopback_for_tests: true },
+            UPDATE_CHECK_INTERVAL_NS,
+        ) { enabled_tog, wake_tog, results_tog =>
             std.sys.Clock.sleep(std.time.millis(150))
             assert count_route_hits(srv.tmp_dir, "/toggle-on") == 0
             // Flip ON via sync_updates (and enqueue duplicate wakes to confirm coalescing/drain).
@@ -402,76 +413,29 @@ test "background worker runs off UI thread, honors OFF<->ON sync_updates, re-che
             shell.desk.check_updates = false
             let _ = sync_updates(mut shell, true, enabled_tog, wake_tog, results_tog)
             assert !update_flag_is_set(enabled_tog)
-            update_flag_set(stop_tog, true)
-            std.sync.Channel.close(wake_tog)
-            std.tasks.Task.join_ok(move worker)
         }
 
         // 2. Interval re-check loop: with a 120 ms interval, performs initial check + re-check without spinning.
-        let enabled_int = std.sync.Shared.new_atomic<u8>(1u8)
-        defer { std.sync.Shared.release_atomic<u8>(move enabled_int) }
-        let stop_int = std.sync.Shared.new_atomic<u8>(0u8)
-        defer { std.sync.Shared.release_atomic<u8>(move stop_int) }
-        let wake_int = std.sync.Channel.new<u8>(0)
-        defer { std.sync.Channel.release(move wake_int) }
-        let results_int = std.sync.Channel.new<StableVersion>(0)
-        defer { std.sync.Channel.release(move results_int) }
         let seen_count: u64 = 0
-        scope {
-            let worker = fork {
-                let en = enabled_int.share()
-                defer { std.sync.Shared.release_atomic<u8>(move en) }
-                let st = stop_int.share()
-                defer { std.sync.Shared.release_atomic<u8>(move st) }
-                update_check_worker(
-                    UpdateEndpoint { url: "https://127.0.0.1:${srv.ok_port}/interval-check", tls: tls.clone(), allow_loopback_for_tests: true },
-                    "0.3.0",
-                    120_000_000u64,
-                    en,
-                    st,
-                    wake_int,
-                    results_int,
-                )
-            }
+        with_update_worker(
+            1u8,
+            UpdateEndpoint { url: "https://127.0.0.1:${srv.ok_port}/interval-check", tls: tls.clone(), allow_loopback_for_tests: true },
+            120_000_000u64,
+        ) { _, _, results_int =>
             if results_int.recv_timeout(5_000_000_000u64) is .Ok(_) { seen_count += 1 }
             if results_int.recv_timeout(5_000_000_000u64) is .Ok(_) { seen_count += 1 }
-            update_flag_set(stop_int, true)
-            std.sync.Channel.close(wake_int)
-            std.tasks.Task.join_ok(move worker)
         }
         let interval_hits = count_route_hits(srv.tmp_dir, "/interval-check")
         assert seen_count == 2 && interval_hits >= 2 && interval_hits <= 4
 
         // 3. Cancellation interrupts an in-flight slow check promptly without stalling shutdown.
-        let enabled_slow = std.sync.Shared.new_atomic<u8>(1u8)
-        defer { std.sync.Shared.release_atomic<u8>(move enabled_slow) }
-        let stop_slow = std.sync.Shared.new_atomic<u8>(0u8)
-        defer { std.sync.Shared.release_atomic<u8>(move stop_slow) }
-        let wake_slow = std.sync.Channel.new<u8>(0)
-        defer { std.sync.Channel.release(move wake_slow) }
-        let results_slow = std.sync.Channel.new<StableVersion>(0)
-        defer { std.sync.Channel.release(move results_slow) }
         let t_cancel = std.sys.Clock.now()
-        scope {
-            let worker = fork {
-                let en = enabled_slow.share()
-                defer { std.sync.Shared.release_atomic<u8>(move en) }
-                let st = stop_slow.share()
-                defer { std.sync.Shared.release_atomic<u8>(move st) }
-                update_check_worker(
-                    UpdateEndpoint { url: "https://127.0.0.1:${srv.ok_port}/slow", tls: tls.clone(), allow_loopback_for_tests: true, timeout_ms: 10_000u64 },
-                    "0.3.0",
-                    UPDATE_CHECK_INTERVAL_NS,
-                    en,
-                    st,
-                    wake_slow,
-                    results_slow,
-                )
-            }
+        with_update_worker(
+            1u8,
+            UpdateEndpoint { url: "https://127.0.0.1:${srv.ok_port}/slow", tls: tls.clone(), allow_loopback_for_tests: true, timeout_ms: 10_000u64 },
+            UPDATE_CHECK_INTERVAL_NS,
+        ) { _, _, _ =>
             std.sys.Clock.sleep(std.time.millis(80))
-            update_flag_set(stop_slow, true)
-            std.sync.Channel.close(wake_slow)
-            std.tasks.Task.join_ok(move worker)
         }
         assert std.sys.Clock.now() - t_cancel < 2_000_000_000u64
     }

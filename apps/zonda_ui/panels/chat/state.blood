@@ -66,10 +66,6 @@ priv fn ChatPaneState.bump_revision(mut s: ChatPaneState) {
     s.rev = s.rev + 1u64
 }
 
-priv fn pane_active_profile(s: ChatPaneState) -> zonda.chats.AgentProfileKind {
-    s.selected_profile_val
-}
-
 pub fn ChatPaneState.selected_profile(s: ChatPaneState) -> zonda.chats.AgentProfileKind {
     s.selected_profile_val
 }
@@ -102,50 +98,6 @@ priv fn pane_active_prompt_capabilities(s: ChatPaneState) -> zonda.acp.PromptCap
 /// Fallback permission policy for the active thread.
 priv fn pane_active_fallback_policy(s: ChatPaneState) -> zonda.acp.FallbackPermissionPolicy {
     s.fallback_permission_policy
-}
-
-/// Effective composer preferences for the active thread or the next new thread.
-priv fn pane_active_preferences(s: ChatPaneState) -> zonda.chats.ChatThreadPreferences {
-    let config = s.active_session_config()
-    let model_id: Option<str> = match config {
-        .Some(cfg) => match cfg.model_option() {
-            .Some(opt) if !opt.current_value.is_empty() => .Some(opt.current_value.clone()),
-            _ => .None,
-        },
-        .None => .None,
-    }
-    let effort_id: Option<str> = match config {
-        .Some(cfg) => match cfg.effort_option() {
-            .Some(opt) if !opt.current_value.is_empty() => .Some(opt.current_value.clone()),
-            _ => .None,
-        },
-        .None => .None,
-    }
-    let mode_id: Option<str> = match config {
-        .Some(cfg) => match cfg.mode_option() {
-            .Some(opt) if !opt.current_value.is_empty() => .Some(opt.current_value.clone()),
-            _ => .None,
-        },
-        .None => .None,
-    }
-    let stored_model: Option<str> = match s.active_thread_val {
-        .Some(t) => t.preferences.model_id.clone(),
-        .None => .None,
-    }
-    let stored_effort: Option<str> = match s.active_thread_val {
-        .Some(t) => t.preferences.effort_id.clone(),
-        .None => .None,
-    }
-    let stored_mode: Option<str> = match s.active_thread_val {
-        .Some(t) => t.preferences.mode_id.clone(),
-        .None => .None,
-    }
-    zonda.chats.ChatThreadPreferences {
-        model_id: if model_id.is_some() { model_id } else { stored_model },
-        effort_id: if effort_id.is_some() { effort_id } else { stored_effort },
-        mode_id: if mode_id.is_some() { mode_id } else { stored_mode },
-        fallback_permission_policy: s.fallback_permission_policy,
-    }
 }
 
 /// Applies the session configuration and prompt capabilities returned with an agent status
@@ -360,12 +312,10 @@ fn ChatPaneState.begin_agent_check(
     true
 }
 
-/// Clears `.Checking`/`.Installing` status for `profile` so a refused check/install never
-/// permanently deadlocks subsequent retries.
-fn ChatPaneState.clear_agent_status_if_in_flight(
+priv fn ChatPaneState.remove_in_flight_agent_status(
     mut s: ChatPaneState,
     profile: zonda.chats.AgentProfileKind,
-) {
+) -> bool {
     let key = profile_as_str(profile)
     let in_flight = match s.agent_status_map.get_view(key) {
         .Some(.Checking) | .Some(.Installing) => true,
@@ -373,6 +323,17 @@ fn ChatPaneState.clear_agent_status_if_in_flight(
     }
     if in_flight {
         let _ = s.agent_status_map.remove(key)
+    }
+    in_flight
+}
+
+/// Clears `.Checking`/`.Installing` status for `profile` so a refused check/install never
+/// permanently deadlocks subsequent retries.
+fn ChatPaneState.clear_agent_status_if_in_flight(
+    mut s: ChatPaneState,
+    profile: zonda.chats.AgentProfileKind,
+) {
+    if s.remove_in_flight_agent_status(profile) {
         s.bump_revision()
     }
 }
@@ -381,13 +342,7 @@ fn ChatPaneState.clear_agent_status_if_in_flight(
 fn ChatPaneState.clear_in_flight_agent_statuses(mut s: ChatPaneState) {
     let cleared = false
     for p in ALL_PROFILES {
-        let key = profile_as_str(p)
-        let in_flight = match s.agent_status_map.get_view(key) {
-            .Some(.Checking) | .Some(.Installing) => true,
-            _ => false,
-        }
-        if in_flight {
-            let _ = s.agent_status_map.remove(key)
+        if s.remove_in_flight_agent_status(p) {
             cleared = true
         }
     }
@@ -842,16 +797,16 @@ fn ChatPaneState.select_loaded_thread(mut s: ChatPaneState, move thread: zonda.c
     s.fallback_permission_policy = thread.preferences.fallback_permission_policy
     let thread_profile = thread.profile
     let preferences = thread.preferences.clone()
-    if same_thread && s.thread_session_config is .Some(cfg) {
-        let effective = cfg.clone()
-        overlay_thread_preferences_on_config(mut effective, preferences)
-        s.thread_session_config = .Some(move effective)
+    let base_cfg: Option<zonda.acp.SessionConfigState> = if same_thread && s.thread_session_config is .Some(cfg) {
+        .Some(cfg.clone())
     } else if s.session_config.lookup(profile_as_str(thread_profile)) is .Some(base) {
-        let effective = base.clone()
-        overlay_thread_preferences_on_config(mut effective, preferences)
-        s.thread_session_config = .Some(move effective)
+        .Some(base.clone())
     } else if s.thread_session_config is .Some(cfg) {
-        let effective = cfg.clone()
+        .Some(cfg.clone())
+    } else {
+        .None
+    }
+    if move base_cfg is .Some(effective) {
         overlay_thread_preferences_on_config(mut effective, preferences)
         s.thread_session_config = .Some(move effective)
     }
@@ -1085,19 +1040,14 @@ fn ChatPaneState.restore_pending_attachments(
     if pending.is_empty() { return }
     let newly_staged = std.mem.replace(mut s.staged_attachments_val, [])
     let merged: Vec<StagedChatAttachment> = []
-    for attachment in move pending {
-        if merged.len() >= MAX_ATTACHMENTS { break }
-        let dup = for item in merged {
-            if same_staged_attachment(item, attachment) { break true }
-        } else { false }
-        if !dup { merged.push(move attachment) }
-    }
-    for attachment in move newly_staged {
-        if merged.len() >= MAX_ATTACHMENTS { break }
-        let dup = for item in merged {
-            if same_staged_attachment(item, attachment) { break true }
-        } else { false }
-        if !dup { merged.push(move attachment) }
+    for batch in [move pending, move newly_staged] {
+        for attachment in batch {
+            if merged.len() >= MAX_ATTACHMENTS { break }
+            let dup = for item in merged {
+                if same_staged_attachment(item, attachment) { break true }
+            } else { false }
+            if !dup { merged.push(attachment.clone()) }
+        }
     }
     s.staged_attachments_val = move merged
     s.bump_revision()

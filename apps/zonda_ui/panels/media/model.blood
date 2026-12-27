@@ -206,25 +206,28 @@ pub struct MediaRowKeys {
 /// Distinct `SmartMedia.id` values that sanitize to the same base segment (for example `"cam-1"`
 /// and `"cam:1"`) receive a unique `-{n}` suffix applied consistently across the card, badges,
 /// and inner rows.
+fn allocate_unique_media_segment(mut used: Map<str, bool>, raw_id: str) -> str {
+    let base = sanitize_media_key_segment(raw_id)
+    if !used.contains(base) {
+        used.insert(base.clone(), true)
+        return base
+    }
+    let suffix: u64 = 2
+    loop {
+        let candidate = "$base-$suffix"
+        if !used.contains(candidate) {
+            used.insert(candidate.clone(), true)
+            return candidate
+        }
+        suffix = zonda.client.saturating_add_u64(suffix, 1)
+    }
+}
+
 pub fn allocate_media_row_keys(items: [SmartMediaListItem]) -> Vec<MediaRowKeys> {
     let used: Map<str, bool> = Map.new()
     let out: Vec<MediaRowKeys> = Vec.with_capacity(items.len)
     for item in items {
-        let base = sanitize_media_key_segment(item.id)
-        let seg = if !used.contains(base) {
-            used.insert(base.clone(), true)
-            base
-        } else {
-            let suffix: u64 = 2
-            loop {
-                let candidate = "$base-$suffix"
-                if !used.contains(candidate) {
-                    used.insert(candidate.clone(), true)
-                    break candidate
-                }
-                suffix = zonda.client.saturating_add_u64(suffix, 1)
-            }
-        }
+        let seg = allocate_unique_media_segment(mut used, item.id)
         out.push(MediaRowKeys {
             item: media_item_element_key(seg)
             row_top: "media-row-top-$seg"
@@ -281,13 +284,6 @@ pub fn trim_unicode(s: str) -> str {
     "${s[start..end]}"
 }
 
-priv fn contains_nul_byte(raw: str) -> bool {
-    for i in 0..raw.len() {
-        if raw.byte(i) == 0u8 { return true }
-    }
-    false
-}
-
 priv fn has_parent_dir_component(path: str) -> bool {
     let n = path.len()
     let i: u64 = 0
@@ -303,7 +299,7 @@ priv fn has_parent_dir_component(path: str) -> bool {
 
 /// Validates a user-entered absolute path for Smart Media Import or Relink without panicking.
 pub fn validate_media_input_path(raw: str) -> Result<str, MediaInputError> {
-    if contains_nul_byte(raw) {
+    if zonda.doc.contains_nul(raw) {
         return .Err(.ContainsNul)
     }
     let trimmed = trim_unicode(raw)
@@ -322,30 +318,12 @@ pub fn validate_media_input_path(raw: str) -> Result<str, MediaInputError> {
 /// Pure transient state for the Left Sidebar Smart Media panel.
 @derive(Eq, Show)
 pub struct SmartMediaPanelState {
-    priv notice: Option<str> = .None
-    priv error: Option<str> = .None
-    priv busy: bool = false
+    pub notice: Option<str> = .None
+    pub error: Option<str> = .None
+    pub busy: bool = false
 }
 
 pub fn SmartMediaPanelState.new() -> SmartMediaPanelState { SmartMediaPanelState {} }
-
-pub fn SmartMediaPanelState.notice(s: SmartMediaPanelState) -> Option<str> { s.notice.clone() }
-
-pub fn SmartMediaPanelState.set_notice(mut s: SmartMediaPanelState, notice: Option<str>) {
-    s.notice = notice.clone()
-}
-
-pub fn SmartMediaPanelState.error(s: SmartMediaPanelState) -> Option<str> { s.error.clone() }
-
-pub fn SmartMediaPanelState.set_error(mut s: SmartMediaPanelState, error: Option<str>) {
-    s.error = error.clone()
-}
-
-pub fn SmartMediaPanelState.busy(s: SmartMediaPanelState) -> bool { s.busy }
-
-pub fn SmartMediaPanelState.set_busy(mut s: SmartMediaPanelState, busy: bool) {
-    s.busy = busy
-}
 
 pub fn SmartMediaPanelState.reset(mut s: SmartMediaPanelState) {
     s.notice = .None
@@ -354,12 +332,6 @@ pub fn SmartMediaPanelState.reset(mut s: SmartMediaPanelState) {
 }
 
 // --- Wire request builders and JSON response decoders ---
-
-priv fn json_str(value: str) -> str {
-    let b = std.bytes.Bytes.with_capacity(value.len() + 2)
-    std.json.push_str(mut b, value)
-    std.text.from_utf8_lossy(b.view_of())
-}
 
 /// Builds JSON payload for `POST /v1/projects/media/import`.
 pub fn build_import_media_body(
@@ -375,12 +347,12 @@ pub fn build_import_media_body(
         fail zonda.client.ClientError.PathTraversal { path: source_path.clone() }
     }
     let parts: Vec<str> = [
-        "\"project_dir\":${json_str(project_dir)}"
-        "\"source_path\":${json_str(source_path)}"
+        "\"project_dir\":${zonda_ui.json_text(project_dir)}"
+        "\"source_path\":${zonda_ui.json_text(source_path)}"
         "\"is_ai_generated\":${if is_ai_generated { "true" } else { "false" }}"
     ]
-    if media_id is .Some(id) { parts.push("\"media_id\":${json_str(id)}") }
-    if asset_file_name is .Some(name) { parts.push("\"asset_file_name\":${json_str(name)}") }
+    if media_id is .Some(id) { parts.push("\"media_id\":${zonda_ui.json_text(id)}") }
+    if asset_file_name is .Some(name) { parts.push("\"asset_file_name\":${zonda_ui.json_text(name)}") }
     "{${std.text.join(parts, ",")}}"
 }
 
@@ -406,12 +378,12 @@ pub fn build_relink_media_body(
         }
     }
     let parts: Vec<str> = [
-        "\"project_dir\":${json_str(project_dir)}"
+        "\"project_dir\":${zonda_ui.json_text(project_dir)}"
         "\"require_checksum_match\":${if require_checksum_match { "true" } else { "false" }}"
     ]
-    if media_id is .Some(id) { parts.push("\"media_id\":${json_str(id)}") }
-    if candidate_path is .Some(cand) { parts.push("\"candidate_path\":${json_str(cand)}") }
-    if search_dir is .Some(dir) { parts.push("\"search_dir\":${json_str(dir)}") }
+    if media_id is .Some(id) { parts.push("\"media_id\":${zonda_ui.json_text(id)}") }
+    if candidate_path is .Some(cand) { parts.push("\"candidate_path\":${zonda_ui.json_text(cand)}") }
+    if search_dir is .Some(dir) { parts.push("\"search_dir\":${zonda_ui.json_text(dir)}") }
     "{${std.text.join(parts, ",")}}"
 }
 
@@ -421,8 +393,8 @@ pub fn build_consolidate_media_body(
     media_ids: [str],
 ) -> str fails { zonda.client.ClientError } {
     zonda.client.validate_no_traversal(project_dir)?
-    let encoded_ids: Vec<str> = [json_str(id) for id in media_ids]
-    "{\"project_dir\":${json_str(project_dir)},\"media_ids\":[${std.text.join(encoded_ids, ",")}]}"
+    let encoded_ids: Vec<str> = [zonda_ui.json_text(id) for id in media_ids]
+    "{\"project_dir\":${zonda_ui.json_text(project_dir)},\"media_ids\":[${std.text.join(encoded_ids, ",")}]}"
 }
 
 priv fn parse_media_kind_str(raw: str) -> Option<zonda.doc.MediaKind> {
