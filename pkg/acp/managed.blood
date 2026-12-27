@@ -33,6 +33,22 @@ priv const STAGING_MANIFEST: str = "{\"name\":\"zonda-managed-agent\",\"private\
 pub struct ManagedVersionMetadata {
     pub installed_version: Option<str> = .None
     pub available_version: Option<str> = .None
+    /// Relative executable path inside `<agents_dir>/<kind>/<version>/` for standalone native
+    /// binary installs (`.None` for standard npm package installs).
+    pub bin_rel_path: Option<str> = .None
+}
+
+/// Specification of a SHA-256-verified standalone native binary archive (ACP Registry `binary`
+/// distribution) installed directly into `<agents_dir>/<kind>/<version>/`.
+@derive(Eq, Show)
+pub struct ManagedBinaryArtifact {
+    pub version: str
+    pub archive_url: str
+    pub sha256: str
+    pub cmd: str
+    pub args: Vec<str> = []
+    pub is_zip: bool = false
+    pub strip_components: u64 = 0
 }
 
 /// Outcome of an automatic or explicit managed-adapter update attempt.
@@ -498,6 +514,14 @@ priv fn read_managed_metadata(agents_dir: str, kind: AgentProfileKind) -> Manage
             meta.available_version = .Some(s)
         }
     }
+    if value.get_view("bin_rel_path") is .Some(bp) {
+        if bp.as_str() is .Some(s) {
+            let safe = try sanitize_archive_components(s, DEFAULT_MAX_PATH_BYTES, 0u64)
+            if safe is .Ok(.Some(comps)) {
+                meta.bin_rel_path = .Some(std.text.join(comps, "/"))
+            }
+        }
+    }
     meta
 }
 
@@ -510,7 +534,10 @@ priv fn encode_managed_metadata(meta: ManagedVersionMetadata) -> str {
         .Some(v) => std.json.encode(v),
         .None => "null",
     }
-    "{\"installed_version\":$installed,\"available_version\":$available}"
+    match meta.bin_rel_path {
+        .Some(bp) => "{\"installed_version\":$installed,\"available_version\":$available,\"bin_rel_path\":${std.json.encode(bp)}}",
+        .None => "{\"installed_version\":$installed,\"available_version\":$available}",
+    }
 }
 
 priv fn write_managed_metadata(
@@ -551,6 +578,19 @@ priv fn is_real_release_dir(agents_dir: str, kind: AgentProfileKind, version: st
     }
 }
 
+priv fn resolve_bin_rel_path(install_root: str, bin_rel_path: str) -> Option<str> needs { std.sys.Fs } {
+    let safe = try sanitize_archive_components(bin_rel_path, DEFAULT_MAX_PATH_BYTES, 0u64)
+    let .Ok(.Some(comps)) = move safe else { return .None }
+    let root_res = try std.sys.Fs.resolve(install_root)
+    let .Ok(install_root_canonical) = root_res else { return .None }
+    let candidate = join_dest_path(install_root, comps)
+    if is_contained_executable(install_root_canonical, candidate) {
+        .Some(candidate)
+    } else {
+        .None
+    }
+}
+
 priv fn resolve_managed_bin_for_version(
     agents_dir: str,
     kind: AgentProfileKind,
@@ -559,6 +599,12 @@ priv fn resolve_managed_bin_for_version(
 ) -> Option<str> needs { std.sys.Fs } {
     if !is_real_release_dir(agents_dir, kind, version) { return .None }
     let install_root = std.path.join(managed_kind_dir(agents_dir, kind), version)
+    let meta = read_managed_metadata(agents_dir, kind)
+    if meta.installed_version == .Some(version.clone()) {
+        if meta.bin_rel_path is .Some(rel) {
+            return resolve_bin_rel_path(install_root, rel)
+        }
+    }
     resolve_bin_path(install_root, kind, package)
 }
 
@@ -630,6 +676,9 @@ pub enum AgentInstallError {
     NpmFailed { package: str, detail: str }
     BinMissing { package: str, bin: str }
     SmokeFailed { package: str, detail: str }
+    DownloadFailed { url: str, detail: str }
+    ArchiveFailed { detail: str }
+    RuntimeFailed { detail: str }
 }
 
 /// Exact Rust variant name for harness error reporting.
@@ -642,6 +691,9 @@ pub fn AgentInstallError.kind(e: AgentInstallError) -> str {
         .NpmFailed { .. } => "NpmFailed",
         .BinMissing { .. } => "BinMissing",
         .SmokeFailed { .. } => "SmokeFailed",
+        .DownloadFailed { .. } => "DownloadFailed",
+        .ArchiveFailed { .. } => "ArchiveFailed",
+        .RuntimeFailed { .. } => "RuntimeFailed",
     }
 }
 
@@ -655,6 +707,9 @@ pub fn AgentInstallError.message(e: AgentInstallError) -> str {
         .NpmFailed { package, detail } => "npm could not install $package: $detail",
         .BinMissing { package, bin } => "$package was installed but does not provide `$bin`",
         .SmokeFailed { package, detail } => "$package failed its ACP initialize check: $detail",
+        .DownloadFailed { url, detail } => "could not download `$url`: $detail",
+        .ArchiveFailed { detail } => "could not unpack archive: $detail",
+        .RuntimeFailed { detail } => "could not prepare managed Node.js runtime: $detail",
     }
 }
 
@@ -892,8 +947,9 @@ priv fn run_npm_install(
     npm: str,
     staging: str,
     package: ManagedAgentPackage,
+    extra_bin_dir: Option<str>,
     timeout_ns: u64,
-) -> () needs { std.sys.Process } fails { AgentInstallError } {
+) -> () needs { std.sys.Env, std.sys.Process } fails { AgentInstallError } {
     if timeout_ns == 0 {
         fail AgentInstallError.TimedOut { seconds: 0 }
     }
@@ -908,6 +964,11 @@ priv fn run_npm_install(
     ]
     cmd.cwd = staging.clone()
     cmd.timeout_ns = timeout_ns
+    if extra_bin_dir is .Some(bin_dir) {
+        let overrides: Map<str, str> = Map.new()
+        overrides.insert("PATH", prepend_path_env(std.sys.Env.var("PATH"), bin_dir))
+        cmd.env = .Some(build_merged_env(overrides))
+    }
     let run_res = try std.sys.run_bytes(cmd, 0)
     let output = match run_res {
         .Ok(output) => output,
@@ -942,19 +1003,59 @@ priv fn resolve_npm_program(npm_program: Option<str>) -> Result<str, AgentInstal
     }
 }
 
+/// Resolves `(npm_program, optional_managed_bin_dir)` honoring explicit override,
+/// `ZONDA_AGENT_BINARY_PREFERENCE=system`, and automatic managed Node.js LTS bootstrapping.
+priv fn resolve_npm_with_runtime(
+    agents_dir: str,
+    npm_program: Option<str>,
+    sibling_dir: Option<str>,
+    node_spec: Option<NodeRuntimeSpec>,
+    timeout_ns: u64,
+    fetch: |str, u64, u64| -> Result<Vec<u8>, AgentInstallError>,
+) -> Result<(str, Option<str>), AgentInstallError> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if npm_program is .Some(explicit) {
+        return .Ok((explicit.clone(), .None))
+    }
+    if agent_binary_preference_from_env() is .PreferSystem {
+        if find_program_on_path("npm") is .Some(sys_npm) {
+            return .Ok((sys_npm, .None))
+        }
+    }
+    if find_existing_managed_node(agents_dir, sibling_dir) is .Some(rt) {
+        return .Ok((rt.npm_bin, .Some(rt.bin_dir)))
+    }
+    if node_spec is .Some(spec) {
+        let ensured = try ensure_managed_node_with_spec(agents_dir, sibling_dir, spec, timeout_ns, fetch)
+        return match move ensured {
+            .Ok(rt) => .Ok((rt.npm_bin, .Some(rt.bin_dir))),
+            .Err(err) => .Err(err),
+        }
+    }
+    match find_program_on_path("npm") {
+        .Some(sys_npm) => .Ok((sys_npm, .None)),
+        .None => .Err(AgentInstallError.NpmNotFound),
+    }
+}
+
 /// Resolves the latest version published for `package` through `npm view` (OS argv, bounded by
 /// `timeout_ns`), rejecting unsafe or non-semver output before it can name a directory.
 priv fn resolve_latest_version(
     npm: str,
     package: ManagedAgentPackage,
+    extra_bin_dir: Option<str>,
     timeout_ns: u64,
-) -> Result<str, AgentInstallError> needs { std.sys.Process } {
+) -> Result<str, AgentInstallError> needs { std.sys.Env, std.sys.Process } {
     if timeout_ns == 0 {
         return .Err(AgentInstallError.TimedOut { seconds: 0 })
     }
     let cmd = std.sys.command(npm)
     cmd.args = ["view", package.npm_package.clone(), "version", "--json"]
     cmd.timeout_ns = timeout_ns
+    if extra_bin_dir is .Some(bin_dir) {
+        let overrides: Map<str, str> = Map.new()
+        overrides.insert("PATH", prepend_path_env(std.sys.Env.var("PATH"), bin_dir))
+        cmd.env = .Some(build_merged_env(overrides))
+    }
     let run_res = try std.sys.run_bytes(cmd, 0)
     let output = match move run_res {
         .Ok(output) => output,
@@ -1053,6 +1154,7 @@ priv fn stage_agent_release(
     kind: AgentProfileKind,
     npm: str,
     package: ManagedAgentPackage,
+    extra_bin_dir: Option<str>,
     timeout_ns: u64,
 ) -> Result<str, AgentInstallError> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let kind_dir = managed_kind_dir(agents_dir, kind)
@@ -1062,7 +1164,7 @@ priv fn stage_agent_release(
         .Ok(_) => (),
         .Err(e) => return .Err(move e),
     }
-    let installed = try run_npm_install(npm, staging, package, timeout_ns)
+    let installed = try run_npm_install(npm, staging, package, extra_bin_dir, timeout_ns)
     match move installed {
         .Ok(_) => (),
         .Err(e) => {
@@ -1077,11 +1179,15 @@ priv fn stage_agent_release(
             bin: package.bin.clone(),
         })
     }
+    let env: Map<str, str> = Map.new()
+    if extra_bin_dir is .Some(bin_dir) {
+        env.insert("PATH", prepend_path_env(std.sys.Env.var("PATH"), bin_dir))
+    }
     let profile = AgentProfile {
         kind,
         program: bin.clone(),
         args: package.args.clone(),
-        env: Map.new(),
+        env,
         limits: AcpLimits.default(),
     }
     let smoke = try AcpSession.initialize_only(profile.without_browser(), staging)
@@ -1100,35 +1206,15 @@ priv fn stage_agent_release(
     .Ok(staging)
 }
 
-/// Installs the latest release for `kind` under `agents_dir` and returns its executable.
-/// Already installed is success. `npm_program` overrides the `npm` found on `PATH`.
-pub fn install_managed_agent(
+priv fn install_managed_agent_with_resolved_npm(
     agents_dir: str,
     kind: AgentProfileKind,
-    npm_program: Option<str>,
+    base_package: ManagedAgentPackage,
+    npm: str,
+    extra_bin_dir: Option<str>,
     timeout_ns: u64,
 ) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { AgentInstallError } {
-    let .Some(base_package) = managed_agent_package(kind) else {
-        fail AgentInstallError.NotInstallable
-    }
-    if managed_agent_program(agents_dir, kind) is .Some(existing) {
-        return existing
-    }
-    if timeout_ns == 0 {
-        fail AgentInstallError.TimedOut { seconds: 0 }
-    }
-    // Installs of other agents may run meanwhile. One of this agent finds it installed after us.
-    let lock = take_install_lock(agents_dir, kind, timeout_ns)?
-    defer { std.sys.Fs.close(move lock) ?? () }
-    if managed_agent_program(agents_dir, kind) is .Some(existing) {
-        return existing
-    }
-    let npm_res = resolve_npm_program(npm_program)
-    let npm = match move npm_res {
-        .Ok(found) => found,
-        .Err(err) => fail err,
-    }
-    let latest_res = resolve_latest_version(npm, base_package, effective_resolve_timeout_ns(timeout_ns))
+    let latest_res = resolve_latest_version(npm, base_package, extra_bin_dir, effective_resolve_timeout_ns(timeout_ns))
     let version = match move latest_res {
         .Ok(version) => version,
         .Err(err) => fail err,
@@ -1139,7 +1225,7 @@ pub fn install_managed_agent(
         bin: base_package.bin.clone(),
         args: base_package.args.clone(),
     }
-    let staged_res = stage_agent_release(agents_dir, kind, npm, package, timeout_ns)
+    let staged_res = stage_agent_release(agents_dir, kind, npm, package, extra_bin_dir, timeout_ns)
     let staging = match move staged_res {
         .Ok(path) => path,
         .Err(err) => fail err,
@@ -1176,39 +1262,231 @@ pub fn install_managed_agent(
     }
 }
 
-/// Checks the registry for a newer release of an already-installed adapter and upgrades it
-/// atomically. Never fails: network/registry problems are `.Skipped`, failed staged smoke checks
-/// or promotion are `.RolledBack` with the previous working adapter left in place.
-pub fn upgrade_managed_agent(
+/// Installs the latest release for `kind` under `agents_dir` and returns its executable.
+/// Already installed is success. `npm_program` overrides the `npm` found on `PATH`.
+pub fn install_managed_agent(
     agents_dir: str,
     kind: AgentProfileKind,
     npm_program: Option<str>,
     timeout_ns: u64,
-) -> ManagedUpdateOutcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { AgentInstallError } {
     let .Some(base_package) = managed_agent_package(kind) else {
-        return .NotInstalled
+        fail AgentInstallError.NotInstallable
     }
-    if managed_agent_installed_version(agents_dir, kind) is .None {
-        return .NotInstalled
+    if managed_agent_program(agents_dir, kind) is .Some(existing) {
+        return existing
     }
-    let lock_res = try take_install_lock(agents_dir, kind, timeout_ns)
-    let lock = match move lock_res {
-        .Ok(fd) => move fd,
-        .Err(err) => return .Skipped { reason: err.message() },
+    if timeout_ns == 0 {
+        fail AgentInstallError.TimedOut { seconds: 0 }
     }
+    // Installs of other agents may run meanwhile. One of this agent finds it installed after us.
+    let lock = take_install_lock(agents_dir, kind, timeout_ns)?
     defer { std.sys.Fs.close(move lock) ?? () }
-    let .Some(current_version) = managed_agent_installed_version(agents_dir, kind) else {
-        return .NotInstalled
-    }
-    if managed_agent_program(agents_dir, kind) is .None {
-        return .NotInstalled
+    if managed_agent_program(agents_dir, kind) is .Some(existing) {
+        return existing
     }
     let npm_res = resolve_npm_program(npm_program)
     let npm = match move npm_res {
         .Ok(found) => found,
-        .Err(err) => return .Skipped { reason: err.message() },
+        .Err(err) => fail err,
     }
-    let latest_res = resolve_latest_version(npm, base_package, effective_resolve_timeout_ns(timeout_ns))
+    install_managed_agent_with_resolved_npm(agents_dir, kind, base_package, npm, .None, timeout_ns)?
+}
+
+/// Installs the latest release for `kind` under `agents_dir`, automatically bootstrapping Zonda's
+/// private Node.js LTS runtime via `fetch` when no explicit `npm_program` or preferred system
+/// `npm` is active.
+pub fn install_managed_agent_with_node_spec(
+    agents_dir: str,
+    kind: AgentProfileKind,
+    npm_program: Option<str>,
+    sibling_dir: Option<str>,
+    node_spec: Option<NodeRuntimeSpec>,
+    timeout_ns: u64,
+    fetch: |str, u64, u64| -> Result<Vec<u8>, AgentInstallError>,
+) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { AgentInstallError } {
+    let .Some(base_package) = managed_agent_package(kind) else {
+        fail AgentInstallError.NotInstallable
+    }
+    if managed_agent_program(agents_dir, kind) is .Some(existing) {
+        return existing
+    }
+    if timeout_ns == 0 {
+        fail AgentInstallError.TimedOut { seconds: 0 }
+    }
+    let lock = take_install_lock(agents_dir, kind, timeout_ns)?
+    defer { std.sys.Fs.close(move lock) ?? () }
+    if managed_agent_program(agents_dir, kind) is .Some(existing) {
+        return existing
+    }
+    let resolved = resolve_npm_with_runtime(agents_dir, npm_program, sibling_dir, node_spec, timeout_ns, fetch)
+    let (npm, extra_bin_dir) = match move resolved {
+        .Ok(pair) => pair,
+        .Err(err) => fail err,
+    }
+    install_managed_agent_with_resolved_npm(agents_dir, kind, base_package, npm, extra_bin_dir, timeout_ns)?
+}
+
+/// Installs the latest release for `kind` under `agents_dir`, automatically bootstrapping Zonda's
+/// host-pinned Node.js LTS runtime when needed (ADR-0007).
+pub fn install_managed_agent_with_runtime(
+    agents_dir: str,
+    kind: AgentProfileKind,
+    npm_program: Option<str>,
+    sibling_dir: Option<str>,
+    timeout_ns: u64,
+    fetch: |str, u64, u64| -> Result<Vec<u8>, AgentInstallError>,
+) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { AgentInstallError } {
+    install_managed_agent_with_node_spec(
+        agents_dir,
+        kind,
+        npm_program,
+        sibling_dir,
+        host_node_runtime_spec(),
+        timeout_ns,
+        fetch,
+    )?
+}
+
+/// Downloads, SHA-256-verifies, extracts, containment-checks, smoke-tests (`AcpSession.initialize_only`),
+/// and atomically promotes a standalone native binary archive for `kind` (ADR-0007 Slice 2).
+pub fn install_managed_binary_archive(
+    agents_dir: str,
+    kind: AgentProfileKind,
+    artifact: ManagedBinaryArtifact,
+    timeout_ns: u64,
+    fetch: |str, u64, u64| -> Result<Vec<u8>, AgentInstallError>,
+) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { AgentInstallError } {
+    if managed_agent_package(kind) is .None {
+        fail AgentInstallError.NotInstallable
+    }
+    if !is_safe_managed_version(artifact.version) {
+        fail AgentInstallError.ArchiveFailed {
+            detail: "unsafe binary artifact version `${artifact.version}`",
+        }
+    }
+    let cmd_comps_res = try sanitize_archive_components(artifact.cmd, DEFAULT_MAX_PATH_BYTES, 0u64)
+    let cmd_comps = match move cmd_comps_res {
+        .Ok(.Some(comps)) => comps,
+        .Ok(.None) => fail AgentInstallError.ArchiveFailed { detail: "binary artifact cmd cannot be empty" },
+        .Err(err) => fail AgentInstallError.ArchiveFailed { detail: err.message() },
+    }
+    if timeout_ns == 0 {
+        fail AgentInstallError.TimedOut { seconds: 0 }
+    }
+    let lock = take_install_lock(agents_dir, kind, timeout_ns)?
+    defer { std.sys.Fs.close(move lock) ?? () }
+
+    let fetched = fetch(artifact.archive_url, DEFAULT_MAX_ARCHIVE_BYTES, timeout_ns)
+    let archive = match move fetched {
+        .Ok(bytes) => bytes,
+        .Err(err) => fail err,
+    }
+    if !verify_sha256(archive.view_of(), artifact.sha256) {
+        fail AgentInstallError.ArchiveFailed {
+            detail: "SHA-256 digest mismatch for ${artifact.archive_url} (expected ${artifact.sha256}, got ${sha256_hex(archive.view_of())})",
+        }
+    }
+
+    let kind_dir = managed_kind_dir(agents_dir, kind)
+    let made = try std.sys.Fs.make_dir_all(kind_dir)
+    match made {
+        .Ok(_) => (),
+        .Err(e) => fail managed_io_error(kind_dir, e),
+    }
+    let staging = std.path.join(kind_dir, ".staging-bin-${artifact.version}-${std.sys.Process.pid()}")
+    remove_dir_if_present(staging)?
+
+    let extracted = try extract_archive(
+        archive.view_of(),
+        staging,
+        artifact.is_zip,
+        ExtractOptions {
+            limits: ArchiveLimits.default(),
+            strip_components: artifact.strip_components,
+            expected_sha256: .Some(artifact.sha256.clone()),
+        },
+    )
+    match extracted {
+        .Ok(_) => (),
+        .Err(err) => {
+            cleanup_staging_quiet(staging)
+            fail AgentInstallError.ArchiveFailed { detail: err.message() }
+        },
+    }
+
+    let bin_rel = std.text.join(cmd_comps, "/")
+    let pkg_label = "${kind.as_str()}@${artifact.version}"
+    let .Some(staged_bin) = resolve_bin_rel_path(staging, bin_rel) else {
+        cleanup_staging_quiet(staging)
+        fail AgentInstallError.BinMissing {
+            package: pkg_label,
+            bin: artifact.cmd.clone(),
+        }
+    }
+
+    let profile = AgentProfile {
+        kind,
+        program: staged_bin,
+        args: artifact.args.clone(),
+        env: Map.new(),
+        limits: AcpLimits.default(),
+    }
+    let smoke = try AcpSession.initialize_only(profile.without_browser(), staging)
+    match move smoke {
+        .Ok(session) => session.close(),
+        .Err(.AuthRequired { .. }) => (),
+        .Err(err) => {
+            cleanup_staging_quiet(staging)
+            fail AgentInstallError.SmokeFailed {
+                package: pkg_label,
+                detail: err.message(),
+            }
+        },
+    }
+
+    let final_dir = std.path.join(kind_dir, artifact.version)
+    let renamed = try rename_staging_to(staging, final_dir)
+    match move renamed {
+        .Ok(_) => (),
+        .Err(err) => {
+            cleanup_staging_quiet(staging)
+            fail err
+        },
+    }
+    let wrote = try write_managed_metadata(
+        agents_dir,
+        kind,
+        ManagedVersionMetadata {
+            installed_version: .Some(artifact.version.clone()),
+            available_version: .Some(artifact.version.clone()),
+            bin_rel_path: .Some(bin_rel),
+        },
+    )
+    match move wrote {
+        .Ok(_) => (),
+        .Err(err) => {
+            cleanup_staging_quiet(final_dir)
+            fail err
+        },
+    }
+    cleanup_other_releases(kind_dir, final_dir)
+    match managed_agent_program(agents_dir, kind) {
+        .Some(program) => program,
+        .None => fail AgentInstallError.BinMissing { package: pkg_label, bin: artifact.cmd.clone() },
+    }
+}
+
+priv fn upgrade_managed_agent_with_resolved_npm(
+    agents_dir: str,
+    kind: AgentProfileKind,
+    base_package: ManagedAgentPackage,
+    current_version: str,
+    npm: str,
+    extra_bin_dir: Option<str>,
+    timeout_ns: u64,
+) -> ManagedUpdateOutcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let latest_res = resolve_latest_version(npm, base_package, extra_bin_dir, effective_resolve_timeout_ns(timeout_ns))
     let latest = match move latest_res {
         .Ok(version) => version,
         .Err(err) => return .Skipped { reason: err.message() },
@@ -1218,7 +1496,7 @@ pub fn upgrade_managed_agent(
     }
     update_available_version_best_effort(agents_dir, kind, latest)
     if compare_versions(latest, current_version) <= 0 {
-        return .UpToDate { version: current_version }
+        return .UpToDate { version: current_version.clone() }
     }
     let package = ManagedAgentPackage {
         npm_package: base_package.npm_package.clone(),
@@ -1226,7 +1504,7 @@ pub fn upgrade_managed_agent(
         bin: base_package.bin.clone(),
         args: base_package.args.clone(),
     }
-    let staged_res = stage_agent_release(agents_dir, kind, npm, package, timeout_ns)
+    let staged_res = stage_agent_release(agents_dir, kind, npm, package, extra_bin_dir, timeout_ns)
     let staging = match move staged_res {
         .Ok(path) => path,
         .Err(err) => return .RolledBack {
@@ -1279,8 +1557,86 @@ pub fn upgrade_managed_agent(
     // Keep the previous release until an idle update check can clean it up: an active turn may
     // still be running from the old release while this upgrade promotes the new one.
     .Upgraded {
-        previous_version: current_version,
+        previous_version: current_version.clone(),
         version: latest,
         program: new_program,
     }
+}
+
+/// Checks the registry for a newer release of an already-installed adapter and upgrades it
+/// atomically. Never fails: network/registry problems are `.Skipped`, failed staged smoke checks
+/// or promotion are `.RolledBack` with the previous working adapter left in place.
+pub fn upgrade_managed_agent(
+    agents_dir: str,
+    kind: AgentProfileKind,
+    npm_program: Option<str>,
+    timeout_ns: u64,
+) -> ManagedUpdateOutcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(base_package) = managed_agent_package(kind) else {
+        return .NotInstalled
+    }
+    if managed_agent_installed_version(agents_dir, kind) is .None {
+        return .NotInstalled
+    }
+    let lock_res = try take_install_lock(agents_dir, kind, timeout_ns)
+    let lock = match move lock_res {
+        .Ok(fd) => move fd,
+        .Err(err) => return .Skipped { reason: err.message() },
+    }
+    defer { std.sys.Fs.close(move lock) ?? () }
+    let .Some(current_version) = managed_agent_installed_version(agents_dir, kind) else {
+        return .NotInstalled
+    }
+    if managed_agent_program(agents_dir, kind) is .None {
+        return .NotInstalled
+    }
+    let npm_res = resolve_npm_program(npm_program)
+    let npm = match move npm_res {
+        .Ok(found) => found,
+        .Err(err) => return .Skipped { reason: err.message() },
+    }
+    upgrade_managed_agent_with_resolved_npm(agents_dir, kind, base_package, current_version, npm, .None, timeout_ns)
+}
+
+/// As [`upgrade_managed_agent`], automatically resolving or bootstrapping Zonda's private
+/// Node.js LTS runtime when no explicit `npm_program` or preferred system `npm` is active.
+pub fn upgrade_managed_agent_with_runtime(
+    agents_dir: str,
+    kind: AgentProfileKind,
+    npm_program: Option<str>,
+    sibling_dir: Option<str>,
+    timeout_ns: u64,
+    fetch: |str, u64, u64| -> Result<Vec<u8>, AgentInstallError>,
+) -> ManagedUpdateOutcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(base_package) = managed_agent_package(kind) else {
+        return .NotInstalled
+    }
+    if managed_agent_installed_version(agents_dir, kind) is .None {
+        return .NotInstalled
+    }
+    let lock_res = try take_install_lock(agents_dir, kind, timeout_ns)
+    let lock = match move lock_res {
+        .Ok(fd) => move fd,
+        .Err(err) => return .Skipped { reason: err.message() },
+    }
+    defer { std.sys.Fs.close(move lock) ?? () }
+    let .Some(current_version) = managed_agent_installed_version(agents_dir, kind) else {
+        return .NotInstalled
+    }
+    if managed_agent_program(agents_dir, kind) is .None {
+        return .NotInstalled
+    }
+    let resolved = resolve_npm_with_runtime(
+        agents_dir,
+        npm_program,
+        sibling_dir,
+        host_node_runtime_spec(),
+        timeout_ns,
+        fetch,
+    )
+    let (npm, extra_bin_dir) = match move resolved {
+        .Ok(pair) => pair,
+        .Err(err) => return .Skipped { reason: err.message() },
+    }
+    upgrade_managed_agent_with_resolved_npm(agents_dir, kind, base_package, current_version, npm, extra_bin_dir, timeout_ns)
 }

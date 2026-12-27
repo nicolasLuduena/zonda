@@ -1,0 +1,569 @@
+namespace zonda.acp
+
+// ---- Synthetic TAR.GZ and ZIP builders shared by pkg/acp tests ----
+
+priv struct TestTarEntry {
+    name: str
+    typeflag: u8
+    mode: u32
+    linkname: str
+    data: Vec<u8>
+}
+
+priv fn push_octal_field(mut block: [u8; 512], offset: u64, width: u64, value: u64) {
+    let digits = width - 1u64
+    let v = value
+    let i = digits
+    while i > 0u64 {
+        i -= 1u64
+        block[offset + i] = 48u8 + (v & 7u64).to_u8()
+        v = v >> 3u64
+    }
+    block[offset + digits] = 0u8
+}
+
+priv fn copy_str_into_block(mut block: [u8; 512], offset: u64, max_len: u64, s: str) {
+    let n = std.num.min<u64>(s.len(), max_len)
+    for i in 0u64..n {
+        block[offset + i] = s.byte(i)
+    }
+}
+
+priv fn build_tar_header_block(entry: TestTarEntry) -> [u8; 512] {
+    let block: [u8; 512] = [0u8; 512]
+    copy_str_into_block(mut block, 0u64, 100u64, entry.name)
+    push_octal_field(mut block, 100u64, 8u64, entry.mode.to_u64())
+    push_octal_field(mut block, 108u64, 8u64, 0u64)
+    push_octal_field(mut block, 116u64, 8u64, 0u64)
+    push_octal_field(mut block, 124u64, 12u64, entry.data.len())
+    push_octal_field(mut block, 136u64, 12u64, 1700000000u64)
+    for i in 148u64..156u64 { block[i] = 32u8 }
+    block[156u64] = entry.typeflag
+    copy_str_into_block(mut block, 157u64, 100u64, entry.linkname)
+    // USTAR magic + version
+    copy_str_into_block(mut block, 257u64, 6u64, "ustar")
+    block[263u64] = 48u8
+    block[264u64] = 48u8
+    let sum: u64 = 0u64
+    for i in 0u64..512u64 { sum += block[i].to_u64() }
+    push_octal_field(mut block, 148u64, 7u64, sum)
+    block[155u64] = 32u8
+    block
+}
+
+priv fn append_tar_entry(mut tar: std.bytes.Bytes, entry: TestTarEntry) {
+    if entry.name.len() > 100u64 {
+        let name_bytes = std.bytes.of_str(entry.name)
+        name_bytes.push(0u8)
+        let long_entry = TestTarEntry {
+            name: "././@LongLink",
+            typeflag: 76u8, // 'L'
+            mode: 0o644u32,
+            linkname: "",
+            data: move name_bytes,
+        }
+        append_tar_entry(mut tar, long_entry)
+    }
+    let header = build_tar_header_block(entry)
+    tar.push_bytes(header)
+    if entry.data.len() > 0u64 {
+        tar.push_bytes(entry.data.view_of())
+        let rem = entry.data.len() % 512u64
+        if rem > 0u64 {
+            let pad = 512u64 - rem
+            for _ in 0u64..pad { tar.push_byte(0u8) }
+        }
+    }
+}
+
+priv fn build_test_tar_gz(entries: Vec<TestTarEntry>) -> Vec<u8> {
+    let tar = std.bytes.Bytes.new()
+    for entry in entries {
+        append_tar_entry(mut tar, entry)
+    }
+    for _ in 0u64..1024u64 { tar.push_byte(0u8) }
+    std.compress.gzip.compress(tar.view_of())
+}
+
+priv fn tar_file_entry(name: str, mode: u32, content: str) -> TestTarEntry {
+    TestTarEntry {
+        name: name.clone(),
+        typeflag: 48u8, // '0'
+        mode,
+        linkname: "",
+        data: std.bytes.of_str(content),
+    }
+}
+
+priv fn tar_dir_entry(name: str) -> TestTarEntry {
+    TestTarEntry {
+        name: name.clone(),
+        typeflag: 53u8, // '5'
+        mode: 0o755u32,
+        linkname: "",
+        data: [],
+    }
+}
+
+priv fn tar_symlink_entry(name: str, target: str) -> TestTarEntry {
+    TestTarEntry {
+        name: name.clone(),
+        typeflag: 50u8, // '2'
+        mode: 0o777u32,
+        linkname: target.clone(),
+        data: [],
+    }
+}
+
+priv struct TestZipEntry {
+    name: str
+    data: Vec<u8>
+    deflate: bool
+    unix_mode: u32
+    /// When `.Some(n)`, writes `n` into the ZIP header's uncompressed_size field to simulate
+    /// deceptive zip bombs.
+    lie_uncomp_size: Option<u32> = .None
+    /// When `.Some(c)`, overrides the header CRC-32 to test corruption checks.
+    override_crc: Option<u32> = .None
+}
+
+priv struct ZipCdRecord {
+    name: str
+    method: u16
+    crc: u32
+    comp_size: u32
+    uncomp_size: u32
+    unix_mode: u32
+    local_offset: u32
+}
+
+priv fn build_test_zip(entries: Vec<TestZipEntry>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let records: Vec<ZipCdRecord> = []
+    for entry in entries {
+        let local_offset = out.len().to_u32()
+        let crc = match entry.override_crc {
+            .Some(c) => c,
+            .None => std.hash.crc32(entry.data.view_of()),
+        }
+        let method: u16 = if entry.deflate { 8u16 } else { 0u16 }
+        let comp: Vec<u8> = if entry.deflate {
+            std.compress.deflate.deflate(entry.data.view_of())
+        } else {
+            entry.data.clone()
+        }
+        let uncomp_size = match entry.lie_uncomp_size {
+            .Some(n) => n,
+            .None => entry.data.len().to_u32(),
+        }
+        let comp_size = comp.len().to_u32()
+        let name_bytes = std.bytes.of_str(entry.name)
+
+        // Local file header
+        out.push_u32_le(0x04034B50u32)
+        out.push_u16_le(20u16) // version needed
+        out.push_u16_le(0u16)  // flags
+        out.push_u16_le(method)
+        out.push_u16_le(0u16)  // mod time
+        out.push_u16_le(0u16)  // mod date
+        out.push_u32_le(crc)
+        out.push_u32_le(comp_size)
+        out.push_u32_le(uncomp_size)
+        out.push_u16_le(name_bytes.len().to_u16())
+        out.push_u16_le(0u16)  // extra len
+        out.push_bytes(name_bytes.view_of())
+        out.push_bytes(comp.view_of())
+
+        records.push(ZipCdRecord {
+            name: entry.name.clone(),
+            method,
+            crc,
+            comp_size,
+            uncomp_size,
+            unix_mode: entry.unix_mode,
+            local_offset,
+        })
+    }
+    let cd_offset = out.len().to_u32()
+    for rec in records {
+        let name_bytes = std.bytes.of_str(rec.name)
+        out.push_u32_le(0x02014B50u32)
+        out.push_u16_le((3u16 << 8u16) | 20u16) // Unix creator OS
+        out.push_u16_le(20u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(rec.method)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(rec.crc)
+        out.push_u32_le(rec.comp_size)
+        out.push_u32_le(rec.uncomp_size)
+        out.push_u16_le(name_bytes.len().to_u16())
+        out.push_u16_le(0u16) // extra
+        out.push_u16_le(0u16) // comment
+        out.push_u16_le(0u16) // disk start
+        out.push_u16_le(0u16) // internal attr
+        out.push_u32_le(rec.unix_mode << 16u32) // external attr
+        out.push_u32_le(rec.local_offset)
+        out.push_bytes(name_bytes.view_of())
+    }
+    let cd_size = out.len().to_u32() - cd_offset
+    // EOCD
+    out.push_u32_le(0x06054B50u32)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(records.len().to_u16())
+    out.push_u16_le(records.len().to_u16())
+    out.push_u32_le(cd_size)
+    out.push_u32_le(cd_offset)
+    out.push_u16_le(0u16)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---- SHA-256 tests ----
+
+test "archive sha256_hex and verify_sha256 match RFC vectors and reject malformed digests" {
+    let empty_digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert sha256_hex(b"") == empty_digest
+    assert verify_sha256(b"", empty_digest)
+    assert verify_sha256(b"", "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855")
+
+    let abc = std.bytes.of_str("abc")
+    let abc_digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert sha256_hex(abc.view_of()) == abc_digest
+    assert verify_sha256(abc.view_of(), abc_digest)
+    assert !verify_sha256(abc.view_of(), empty_digest)
+
+    // Non-64-char and non-hex strings must be rejected.
+    assert !verify_sha256(b"", "")
+    assert !verify_sha256(b"", "e3b0c44298fc1c14")
+    assert !verify_sha256(b"", "${empty_digest}00")
+    assert !verify_sha256(b"", "z3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+}
+
+// ---- TAR.GZ round-trip tests ----
+
+test "archive extract_tar_gz extracts files, dirs, exec modes, safe relative symlinks, and strips top component" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("archive_tgz_ok_")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let archive = build_test_tar_gz([
+            tar_dir_entry("node-v26.15.1-linux-x64/"),
+            tar_dir_entry("node-v26.15.1-linux-x64/bin/"),
+            tar_file_entry("node-v26.15.1-linux-x64/bin/node", 0o755u32, "#!/bin/sh\necho v26.15.1\n"),
+            tar_file_entry("node-v26.15.1-linux-x64/lib/node_modules/npm/bin/npm-cli.js", 0o755u32, "#!/bin/sh\necho 11.0.0\n"),
+            tar_file_entry("node-v26.15.1-linux-x64/README.md", 0o644u32, "hello node"),
+            tar_symlink_entry("node-v26.15.1-linux-x64/bin/npm", "../lib/node_modules/npm/bin/npm-cli.js"),
+        ])
+        let digest = sha256_hex(archive.view_of())
+        let dest = std.path.join(root, "out")
+        let stats = extract_tar_gz(archive.view_of(), dest, ExtractOptions {
+            strip_components: 1u64,
+            expected_sha256: .Some(digest),
+        })?
+
+        assert stats.entries == 6u64
+        assert stats.extracted_bytes > 0u64
+        assert std.sys.Fs.read_text(std.path.join(dest, "README.md"))? == "hello node"
+        assert std.sys.Fs.read_text(std.path.join(dest, "bin/node"))? == "#!/bin/sh\necho v26.15.1\n"
+
+        // Executable bits preserved on bin/node (0o755) and absent on README.md (0o644).
+        if !(std.os.target() is .Windows) {
+            let node_st = std.sys.Fs.stat(std.path.join(dest, "bin/node"))?
+            assert (node_st.mode & 0o111u16) != 0u16
+            let readme_st = std.sys.Fs.stat(std.path.join(dest, "README.md"))?
+            assert (readme_st.mode & 0o111u16) == 0u16
+
+            // Safe relative symlink points to the extracted target inside dest.
+            let npm_link = std.path.join(dest, "bin/npm")
+            let link_st = std.sys.Fs.lstat(npm_link)?
+            assert link_st.kind is .Symlink
+            let resolved_npm = std.sys.Fs.resolve(npm_link)?
+            let resolved_dest = std.sys.Fs.resolve(dest)?
+            assert managed_path_starts_with(resolved_npm, resolved_dest)
+            assert std.sys.Fs.read_text(npm_link)? == "#!/bin/sh\necho 11.0.0\n"
+        }
+    }
+}
+
+test "archive extract_tar_gz supports GNU longname and PAX path headers" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("archive_tgz_long_")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let deep_name = "pkg-root/very_long_directory_segment_alpha/very_long_directory_segment_beta/very_long_directory_segment_gamma/very_long_file_name.txt"
+        assert deep_name.len() > 100u64
+
+        // PAX extended header record for a second file.
+        let pax_path = "pkg-root/pax/sub/file.txt"
+        let kv = "path=${pax_path}\n"
+        let rec_len = kv.len() + 3u64 // "NN " + kv
+        let pax_rec = "${rec_len} ${kv}"
+        assert pax_rec.len() == rec_len
+
+        let archive = build_test_tar_gz([
+            tar_file_entry(deep_name, 0o644u32, "gnu-long"),
+            TestTarEntry {
+                name: "PaxHeaders/file",
+                typeflag: 120u8, // 'x'
+                mode: 0o644u32,
+                linkname: "",
+                data: std.bytes.of_str(pax_rec),
+            },
+            tar_file_entry("pkg-root/placeholder", 0o644u32, "pax-body"),
+        ])
+        let dest = std.path.join(root, "out")
+        let _ = extract_tar_gz(archive.view_of(), dest, ExtractOptions { strip_components: 1u64 })?
+
+        let rel_deep = "very_long_directory_segment_alpha/very_long_directory_segment_beta/very_long_directory_segment_gamma/very_long_file_name.txt"
+        assert std.sys.Fs.read_text(std.path.join(dest, rel_deep))? == "gnu-long"
+        assert std.sys.Fs.read_text(std.path.join(dest, "pax/sub/file.txt"))? == "pax-body"
+    }
+}
+
+// ---- ZIP round-trip tests ----
+
+test "archive extract_zip extracts stored and deflated entries with Unix exec mode bits" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("archive_zip_ok_")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let archive = build_test_zip([
+            TestZipEntry {
+                name: "node-v26.15.1-win-x64/",
+                data: [],
+                deflate: false,
+                unix_mode: 0o040755u32,
+            },
+            TestZipEntry {
+                name: "node-v26.15.1-win-x64/bin/tool",
+                data: std.bytes.of_str("#!/bin/sh\necho stored\n"),
+                deflate: false,
+                unix_mode: 0o100755u32,
+            },
+            TestZipEntry {
+                name: "node-v26.15.1-win-x64/docs/readme.txt",
+                data: std.bytes.of_str("deflated payload repeated repeated repeated repeated repeated"),
+                deflate: true,
+                unix_mode: 0o100644u32,
+            },
+        ])
+        let digest = sha256_hex(archive.view_of())
+        let dest = std.path.join(root, "out")
+        let stats = extract_zip(archive.view_of(), dest, ExtractOptions {
+            strip_components: 1u64,
+            expected_sha256: .Some(digest),
+        })?
+
+        assert stats.entries == 3u64
+        assert std.sys.Fs.read_text(std.path.join(dest, "bin/tool"))? == "#!/bin/sh\necho stored\n"
+        assert std.sys.Fs.read_text(std.path.join(dest, "docs/readme.txt"))? == "deflated payload repeated repeated repeated repeated repeated"
+        if !(std.os.target() is .Windows) {
+            let tool_st = std.sys.Fs.stat(std.path.join(dest, "bin/tool"))?
+            assert (tool_st.mode & 0o111u16) != 0u16
+            let doc_st = std.sys.Fs.stat(std.path.join(dest, "docs/readme.txt"))?
+            assert (doc_st.mode & 0o111u16) == 0u16
+        }
+    }
+}
+
+// ---- Adversarial tests ----
+
+test "archive adversarial: sha256 mismatch fails before touching disk" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("archive_sha_fail_")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let tgz = build_test_tar_gz([tar_file_entry("a.txt", 0o644u32, "hello")])
+        let dest_tgz = std.path.join(root, "never-created-tgz")
+        let res_tgz = try extract_tar_gz(tgz.view_of(), dest_tgz, ExtractOptions {
+            expected_sha256: .Some("0000000000000000000000000000000000000000000000000000000000000000"),
+        })
+        assert res_tgz is .Err(.Sha256Mismatch { .. })
+        assert !(std.sys.Fs.exists(dest_tgz)?)
+
+        let zip = build_test_zip([TestZipEntry {
+            name: "a.txt",
+            data: std.bytes.of_str("hello"),
+            deflate: true,
+            unix_mode: 0o100644u32,
+        }])
+        let dest_zip = std.path.join(root, "never-created-zip")
+        let res_zip = try extract_zip(zip.view_of(), dest_zip, ExtractOptions {
+            expected_sha256: .Some("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"),
+        })
+        assert res_zip is .Err(.Sha256Mismatch { .. })
+        assert !(std.sys.Fs.exists(dest_zip)?)
+    }
+}
+
+test "archive adversarial: traversal, absolute, drive-prefix, and backslash paths are rejected" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("archive_paths_")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let bad_paths = [
+            "../escape.txt",
+            "top/../../escape.txt",
+            "/abs/path.txt",
+            "\\abs\\path.txt",
+            "C:\\escape.txt",
+            "C:escape.txt",
+            "sub\\..\\escape.txt",
+        ]
+        for i in 0u64..bad_paths.len() {
+            let p = bad_paths[i]
+            let tgz = build_test_tar_gz([tar_file_entry(p, 0o644u32, "evil")])
+            let dest_t = std.path.join(root, "tgz_$i")
+            let rt = try extract_tar_gz(tgz.view_of(), dest_t, ExtractOptions { strip_components: 1u64 })
+            assert rt is .Err(.UnsafePath { .. })
+
+            let zip = build_test_zip([TestZipEntry {
+                name: p.clone(),
+                data: std.bytes.of_str("evil"),
+                deflate: false,
+                unix_mode: 0o100644u32,
+            }])
+            let dest_z = std.path.join(root, "zip_$i")
+            let rz = try extract_zip(zip.view_of(), dest_z, ExtractOptions { strip_components: 1u64 })
+            assert rz is .Err(.UnsafePath { .. })
+        }
+    }
+}
+
+test "archive adversarial: escaping symlink, absolute symlink, and symlink-parent write are rejected" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("archive_links_")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        // Relative symlink escaping root.
+        let esc = build_test_tar_gz([
+            tar_symlink_entry("top/bin/evil", "../../outside"),
+        ])
+        assert (try extract_tar_gz(esc.view_of(), std.path.join(root, "esc"), ExtractOptions { strip_components: 1u64 })) is .Err(.UnsafeLink { .. })
+
+        // Absolute symlink target.
+        let abs = build_test_tar_gz([
+            tar_symlink_entry("top/bin/evil", "/etc/passwd"),
+        ])
+        assert (try extract_tar_gz(abs.view_of(), std.path.join(root, "abs"), ExtractOptions { strip_components: 1u64 })) is .Err(.UnsafeLink { .. })
+
+        // Symlink-then-write-through-symlink attack inside root.
+        let chain = build_test_tar_gz([
+            tar_dir_entry("top/real_dir/"),
+            tar_symlink_entry("top/link_dir", "real_dir"),
+            tar_file_entry("top/link_dir/payload.txt", 0o644u32, "pwned"),
+        ])
+        let chain_res = try extract_tar_gz(chain.view_of(), std.path.join(root, "chain"), ExtractOptions { strip_components: 1u64 })
+        assert chain_res is .Err(.UnsafePath { .. })
+
+        // Escaping hardlink in tar.
+        let hlink = build_test_tar_gz([
+            TestTarEntry {
+                name: "top/h",
+                typeflag: 49u8, // '1'
+                mode: 0o644u32,
+                linkname: "../outside",
+                data: [],
+            },
+        ])
+        assert (try extract_tar_gz(hlink.view_of(), std.path.join(root, "hlink"), ExtractOptions { strip_components: 1u64 })) is .Err(.UnsafeLink { .. })
+    }
+}
+
+test "archive adversarial: zip bomb and tar-gz bomb abort during inflate" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("archive_bomb_")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        // 256 KiB of zeros compresses to ~300 bytes in DEFLATE/gzip.
+        let zeros: Vec<u8> = Vec.filled(262_144u64, 0u8)
+
+        // 1. Deceptive ZIP bomb (header lies about uncompressed size = 16, actual inflate = 256 KiB).
+        let zip_bomb = build_test_zip([TestZipEntry {
+            name: "bomb.bin",
+            data: zeros.clone(),
+            deflate: true,
+            unix_mode: 0o100644u32,
+            lie_uncomp_size: .Some(16u32),
+        }])
+        assert zip_bomb.len() < 4096u64
+        let tight = ArchiveLimits {
+            max_archive_bytes: 1024u64 * 1024u64,
+            max_extracted_bytes: 4096u64,
+            max_entries: 64u64,
+            max_single_file_bytes: 4096u64,
+            max_path_bytes: 256u64,
+        }
+        let zip_res = try extract_zip(zip_bomb.view_of(), std.path.join(root, "zip_bomb"), ExtractOptions { limits: tight })
+        assert zip_res is .Err(.ExtractedBytesExceeded { .. }) || zip_res is .Err(.FileTooLarge { .. })
+
+        // 2. Tar-gzip bomb (single 256 KiB file with 4 KiB extracted limit).
+        let tgz_bomb = build_test_tar_gz([TestTarEntry {
+            name: "bomb.bin",
+            typeflag: 48u8,
+            mode: 0o644u32,
+            linkname: "",
+            data: move zeros,
+        }])
+        let tgz_res = try extract_tar_gz(tgz_bomb.view_of(), std.path.join(root, "tgz_bomb"), ExtractOptions { limits: tight })
+        assert tgz_res is .Err(.ExtractedBytesExceeded { .. }) || tgz_res is .Err(.FileTooLarge { .. })
+
+        // 3. Raw gzip bomb (256 KiB of all-zero tar EOF flood).
+        let zero_flood = std.compress.gzip.compress(Vec.filled(262_144u64, 0u8).view_of())
+        let flood_res = try extract_tar_gz(zero_flood.view_of(), std.path.join(root, "flood_bomb"), ExtractOptions { limits: tight })
+        assert flood_res is .Err(.ExtractedBytesExceeded { .. })
+    }
+}
+
+test "archive adversarial: archive size cap, entry count overflow, and corrupt/truncated inputs fail cleanly" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("archive_limits_")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        // Entry-count overflow in both formats.
+        let tgz_many = build_test_tar_gz([
+            tar_file_entry("a.txt", 0o644u32, "1"),
+            tar_file_entry("b.txt", 0o644u32, "2"),
+            tar_file_entry("c.txt", 0o644u32, "3"),
+        ])
+        let max_two = ArchiveLimits { max_entries: 2u64 }
+        assert (try extract_tar_gz(tgz_many.view_of(), std.path.join(root, "many_t"), ExtractOptions { limits: max_two })) is .Err(.TooManyEntries { max: 2u64 })
+
+        let zip_many = build_test_zip([
+            TestZipEntry { name: "a.txt", data: std.bytes.of_str("1"), deflate: false, unix_mode: 0o100644u32 },
+            TestZipEntry { name: "b.txt", data: std.bytes.of_str("2"), deflate: false, unix_mode: 0o100644u32 },
+            TestZipEntry { name: "c.txt", data: std.bytes.of_str("3"), deflate: false, unix_mode: 0o100644u32 },
+        ])
+        assert (try extract_zip(zip_many.view_of(), std.path.join(root, "many_z"), ExtractOptions { limits: max_two })) is .Err(.TooManyEntries { max: 2u64 })
+
+        // Archive size limit.
+        let tiny_cap = ArchiveLimits { max_archive_bytes: 16u64 }
+        assert (try extract_tar_gz(tgz_many.view_of(), std.path.join(root, "big_t"), ExtractOptions { limits: tiny_cap })) is .Err(.ArchiveTooLarge { .. })
+        assert (try extract_zip(zip_many.view_of(), std.path.join(root, "big_z"), ExtractOptions { limits: tiny_cap })) is .Err(.ArchiveTooLarge { .. })
+
+        // Corrupt / truncated inputs must fail with CorruptArchive without panicking.
+        assert (try extract_tar_gz(b"not a gzip", std.path.join(root, "c1"), ExtractOptions {})) is .Err(.CorruptArchive { .. })
+        assert (try extract_tar_gz(tgz_many.slice(0u64, tgz_many.len() / 2u64).view_of(), std.path.join(root, "c2"), ExtractOptions {})) is .Err(.CorruptArchive { .. })
+        assert (try extract_zip(b"not a zip", std.path.join(root, "c3"), ExtractOptions {})) is .Err(.CorruptArchive { .. })
+        assert (try extract_zip(zip_many.slice(0u64, zip_many.len() / 2u64).view_of(), std.path.join(root, "c4"), ExtractOptions {})) is .Err(.CorruptArchive { .. })
+
+        // Bad ZIP CRC-32.
+        let bad_crc = build_test_zip([TestZipEntry {
+            name: "a.txt",
+            data: std.bytes.of_str("hello"),
+            deflate: true,
+            unix_mode: 0o100644u32,
+            override_crc: .Some(0xDEADBEEFu32),
+        }])
+        assert (try extract_zip(bad_crc.view_of(), std.path.join(root, "c5"), ExtractOptions {})) is .Err(.CorruptArchive { .. })
+    }
+}
