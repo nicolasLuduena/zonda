@@ -25,6 +25,8 @@ def _sample(elapsed_s: float, **overrides) -> dict:
         "daemon_drm_total_mib": 0.0,
         "play_toggles": 10,
         "scrubs": 5,
+        "ui_shots": 4,
+        "ui_frame_changes": 2,
         "edits": 20,
         "undos": 6,
         "redos": 6,
@@ -56,6 +58,8 @@ class StudioSoakTests(unittest.TestCase):
         summary = evaluate_soak_samples(samples, 3600.0)
         self.assertEqual(summary["deltas"]["ui_rss_mib"], 2.5)
         self.assertEqual(summary["peak_deltas"]["daemon_rss_mib"], 50.0)
+        self.assertEqual(summary["totals"]["ui_shots"], 4)
+        self.assertEqual(summary["totals"]["ui_frame_changes"], 2)
 
     def test_evaluate_rejects_mid_run_peak_spike(self) -> None:
         samples = [
@@ -83,6 +87,24 @@ class StudioSoakTests(unittest.TestCase):
         ]
         with self.assertRaisesRegex(Problem, "at least 2 steady-state samples"):
             evaluate_soak_samples(samples, 3600.0)
+
+    def test_evaluate_rejects_zero_ui_shots(self) -> None:
+        samples = [
+            _sample(0.0, ui_shots=0, ui_frame_changes=0),
+            _sample(15.0, ui_shots=0, ui_frame_changes=0),
+            _sample(30.0, ui_shots=0, ui_frame_changes=0),
+        ]
+        with self.assertRaisesRegex(Problem, "no live UI frame captures recorded"):
+            evaluate_soak_samples(samples, 30.0)
+
+    def test_evaluate_rejects_zero_ui_frame_changes(self) -> None:
+        samples = [
+            _sample(0.0, ui_shots=2, ui_frame_changes=0),
+            _sample(15.0, ui_shots=2, ui_frame_changes=0),
+            _sample(30.0, ui_shots=2, ui_frame_changes=0),
+        ]
+        with self.assertRaisesRegex(Problem, "rendered no frame changes"):
+            evaluate_soak_samples(samples, 30.0)
 
 
 if __name__ == "__main__":

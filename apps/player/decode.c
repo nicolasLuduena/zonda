@@ -194,8 +194,6 @@ static void look_at(Converter *c, const Source *s) {
         if (c->square_h < 2) c->square_h = 2;
         if (c->square_w & 1) c->square_w--;
         if (c->square_h & 1) c->square_h--;
-        if (c->square_w < 2) c->square_w = 2;
-        if (c->square_h < 2) c->square_h = 2;
     }
     fit_within_max_dim(c->square_w, c->square_h, &c->square_w, &c->square_h);
     c->turned = turned_by(st);

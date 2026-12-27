@@ -477,6 +477,7 @@ def studio_soak(args, scratch: str) -> None:
                         if stop_ev.wait(0.8):
                             break
                         if step == 0 or step % 10 == 0:
+                            expect(desk.window_live(), "zonda_ui window disappeared from Sway desk after scrub")
                             h_after = desk.capture_shot_sha256()
                             expect(h_after is not None, "failed to capture post-scrub frame from zonda_ui")
                             bump("ui_shots")
@@ -543,6 +544,9 @@ def studio_soak(args, scratch: str) -> None:
                     stop_ev.set()
 
             # Worker 3: Real ACP chat turns backed by out/zonda-mock-acp.
+            # `zondad` executes each turn through the live ACP agent and broadcasts chat events
+            # over the WebSocket subscribed to by `zonda_ui` (while `editor-first` keeps the
+            # timeline and canvas viewport open for real playback and scrubbing drags).
             def chat_worker() -> None:
                 client = daemon.client()
                 thread_idx = 0
@@ -763,6 +767,7 @@ def evaluate_soak_samples(samples: list[dict], duration_s: float) -> dict:
     expect(final["exports_mp4"] > 0 and final["exports_png"] > 0, f"expected both MP4 and PNG exports, got {final['exports_mp4']} mp4, {final['exports_png']} png")
     if "ui_shots" in final:
         expect(final["ui_shots"] > 0, "no live UI frame captures recorded")
+        expect(final.get("ui_frame_changes", 0) > 0, "zonda_ui rendered no frame changes across playback/scrubbing")
 
     # Steady-state flatness check after warm-up (first 5 minutes for 60m soak, or 20% for shorter runs).
     warmup_s = min(300.0, duration_s * 0.2)
@@ -813,6 +818,8 @@ def evaluate_soak_samples(samples: list[dict], duration_s: float) -> dict:
         "totals": {
             "play_toggles": final["play_toggles"],
             "scrubs": final["scrubs"],
+            "ui_shots": final.get("ui_shots", 0),
+            "ui_frame_changes": final.get("ui_frame_changes", 0),
             "edits": final["edits"],
             "undos": final["undos"],
             "redos": final["redos"],
