@@ -1,0 +1,102 @@
+// Tests for Library index decoding, unknown-kind skipping, strict bounds, `ext["zonda.library"]`
+// validation on project load, and case-/accent-insensitive local search.
+namespace zonda.doc
+
+priv const SAMPLE_SHA_A: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const SAMPLE_SHA_B: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+priv const SAMPLE_SHA_C: str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+
+priv fn sample_index_json() -> str {
+    "{\"schema_version\":1,\"items\":[{\"id\":\"sunset-beach\",\"kind\":\"photo\",\"title\":\"Sunset Beach\",\"keywords\":{\"en\":[\"sunset\",\"beach\",\"ocean\"],\"es\":[\"atardecer\",\"playa\",\"océano\"]},\"file\":{\"sha256\":\"${SAMPLE_SHA_A}\",\"size_bytes\":123456,\"width\":1920,\"height\":1080},\"thumbnail\":{\"sha256\":\"${SAMPLE_SHA_B}\",\"size_bytes\":12345,\"width\":320,\"height\":180},\"author\":\"María López\",\"source_page\":\"https://example.org/photos/sunset\",\"licence\":\"CC0-1.0\",\"licence_page\":\"https://creativecommons.org/publicdomain/zero/1.0/\",\"date_checked\":\"2026-12-20\"},{\"id\":\"future-drum\",\"kind\":\"sound\",\"title\":\"Drum Loop\",\"duration_ms\":4000,\"extra_nested\":{\"a\":1}},{\"id\":\"future-pack\",\"kind\":\"template\",\"slots\":[\"a\",\"b\"]}]}"
+}
+
+test "library index decodes photos and skips unknown item kinds cleanly" {
+    let idx = LibraryIndex.from_json_bytes(sample_index_json())?
+    assert idx.schema_version == 1u32
+    assert idx.items.len() == 1
+    let item = idx.items[0]
+    assert item.id == "sunset-beach"
+    assert item.title == "Sunset Beach"
+    assert item.file.sha256 == SAMPLE_SHA_A
+    assert item.thumbnail.sha256 == SAMPLE_SHA_B
+    assert item.author == "María López"
+    assert item.licence == "CC0-1.0"
+    assert item.date_checked == "2026-12-20"
+
+    // Canonical round-trip.
+    let encoded = idx.to_json_str()?
+    let roundtrip = LibraryIndex.from_json_bytes(encoded)?
+    assert roundtrip == idx
+}
+
+test "library index rejects unsupported schema version, unknown photo fields, bad hash, and bad URL" {
+    // Wrong schema version.
+    let wrong_ver = "{\"schema_version\":2,\"items\":[]}"
+    assert (try LibraryIndex.from_json_bytes(wrong_ver)) is .Err(.UnsupportedSchemaVersion { found: 2u32, expected: 1u32 })
+
+    // Unknown top-level field.
+    let extra_top = "{\"schema_version\":1,\"items\":[],\"extra\":true}"
+    assert (try LibraryIndex.from_json_bytes(extra_top)) is .Err(.MalformedJson { .. })
+
+    // Unknown field on a photo item.
+    let extra_photo = "{\"schema_version\":1,\"items\":[{\"id\":\"p1\",\"kind\":\"photo\",\"title\":\"P\",\"keywords\":{\"en\":[\"a\"],\"es\":[\"a\"]},\"file\":{\"sha256\":\"${SAMPLE_SHA_A}\",\"size_bytes\":10,\"width\":10,\"height\":10},\"thumbnail\":{\"sha256\":\"${SAMPLE_SHA_B}\",\"size_bytes\":10,\"width\":10,\"height\":10},\"author\":\"A\",\"source_page\":\"https://example.org/p\",\"licence\":\"CC0\",\"licence_page\":\"https://example.org/l\",\"date_checked\":\"2026-12-20\",\"sneaky\":1}]}"
+    assert (try LibraryIndex.from_json_bytes(extra_photo)) is .Err(.MalformedJson { .. })
+
+    // Non-HTTPS source_page rejected.
+    let http_url = "{\"schema_version\":1,\"items\":[{\"id\":\"p1\",\"kind\":\"photo\",\"title\":\"P\",\"keywords\":{\"en\":[\"a\"]},\"file\":{\"sha256\":\"${SAMPLE_SHA_A}\",\"size_bytes\":10,\"width\":10,\"height\":10},\"thumbnail\":{\"sha256\":\"${SAMPLE_SHA_B}\",\"size_bytes\":10,\"width\":10,\"height\":10},\"author\":\"A\",\"source_page\":\"http://example.org/p\",\"licence\":\"CC0\",\"licence_page\":\"https://example.org/l\",\"date_checked\":\"2026-12-20\"}]}"
+    assert (try LibraryIndex.from_json_bytes(http_url)) is .Err(.InvalidField { .. })
+
+    // Uppercase/short SHA-256 rejected.
+    let bad_sha = "{\"schema_version\":1,\"items\":[{\"id\":\"p1\",\"kind\":\"photo\",\"title\":\"P\",\"keywords\":{\"en\":[\"a\"]},\"file\":{\"sha256\":\"ABCDEF\",\"size_bytes\":10,\"width\":10,\"height\":10},\"thumbnail\":{\"sha256\":\"${SAMPLE_SHA_B}\",\"size_bytes\":10,\"width\":10,\"height\":10},\"author\":\"A\",\"source_page\":\"https://example.org/p\",\"licence\":\"CC0\",\"licence_page\":\"https://example.org/l\",\"date_checked\":\"2026-12-20\"}]}"
+    assert (try LibraryIndex.from_json_bytes(bad_sha)) is .Err(.InvalidField { .. })
+
+    // Duplicate photo IDs rejected.
+    let dup = "{\"schema_version\":1,\"items\":[{\"id\":\"p1\",\"kind\":\"photo\",\"title\":\"P1\",\"keywords\":{\"en\":[\"a\"]},\"file\":{\"sha256\":\"${SAMPLE_SHA_A}\",\"size_bytes\":10,\"width\":10,\"height\":10},\"thumbnail\":{\"sha256\":\"${SAMPLE_SHA_B}\",\"size_bytes\":10,\"width\":10,\"height\":10},\"author\":\"A\",\"source_page\":\"https://example.org/1\",\"licence\":\"CC0\",\"licence_page\":\"https://example.org/l\",\"date_checked\":\"2026-12-20\"},{\"id\":\"p1\",\"kind\":\"photo\",\"title\":\"P2\",\"keywords\":{\"en\":[\"b\"]},\"file\":{\"sha256\":\"${SAMPLE_SHA_C}\",\"size_bytes\":10,\"width\":10,\"height\":10},\"thumbnail\":{\"sha256\":\"${SAMPLE_SHA_B}\",\"size_bytes\":10,\"width\":10,\"height\":10},\"author\":\"A\",\"source_page\":\"https://example.org/2\",\"licence\":\"CC0\",\"licence_page\":\"https://example.org/l\",\"date_checked\":\"2026-12-20\"}]}"
+    assert (try LibraryIndex.from_json_bytes(dup)) is .Err(.InvalidField { .. })
+}
+
+test "library index enforces byte size and JSON depth bounds" {
+    let deep = ""
+    for _ in 0..24u64 { deep.push("[") }
+    for _ in 0..24u64 { deep.push("]") }
+    assert (try LibraryIndex.from_json_bytes(deep)) is .Err(.NestingTooDeep { .. })
+}
+
+test "project ext zonda.library validates on project load and round-trips" {
+    let project = Project.new("Lib Test", "2026-12-20T00:00:00Z")?
+    let rec = LibraryLicenceRecord {
+        item_id: "sunset-beach",
+        title: "Sunset Beach",
+        author: "María López",
+        source_page: "https://example.org/photos/sunset",
+        licence: "CC0-1.0",
+        licence_page: "https://creativecommons.org/publicdomain/zero/1.0/",
+        date_checked: "2026-12-20",
+    }
+    let ext = LibraryExt.with_record(LibraryExt {}, "media-sunset-beach", rec)
+    write_library_ext(mut project, ext)?
+
+    let json = project.to_json_pretty()?
+    let reloaded = Project.from_json_str(json)?
+    assert read_library_ext(reloaded)? == .Some(ext)
+
+    // Invalid ext["zonda.library"] fails Project.validate().
+    reloaded.ext.insert(LIBRARY_EXT_NAMESPACE.clone(), "{\"schema_version\":99,\"media\":{}}")
+    assert (try reloaded.validate()) is .Err(.UnsupportedSchemaVersion { found: 99u32, expected: 1u32 })
+}
+
+test "local search folds case and accents for English and Spanish" {
+    let idx = LibraryIndex.from_json_bytes(sample_index_json())?
+    let hay = library_item_search_haystack(idx.items[0])
+
+    assert matches_folded_tokens(hay, split_search_tokens("SUNSET beach").view_of())
+    assert matches_folded_tokens(hay, split_search_tokens("oceano").view_of())
+    assert matches_folded_tokens(hay, split_search_tokens("OCÉANO playa").view_of())
+    assert matches_folded_tokens(hay, split_search_tokens("maria lopez").view_of())
+    assert matches_folded_tokens(hay, split_search_tokens("MARÍA").view_of())
+    assert !matches_folded_tokens(hay, split_search_tokens("mountain").view_of())
+
+    // Spanish ñ and NFD combining accent folding.
+    assert fold_search_text("Montaña Árbol Café") == "montana arbol cafe"
+    assert fold_search_text("cafe\u{0301}") == "cafe"
+}

@@ -1,0 +1,175 @@
+/// Outbound HTTPS fetches for the Library index and content-addressed files via `pkg/https_client`.
+/// Enforces single fixed host (or test-only loopback override when `ZT_LOOPBACK=1`), HTTPS-only,
+/// SSRF blocking, zero redirects, zero query/user headers, exact size, SHA-256, and image checks.
+namespace zondad
+
+const LIBRARY_INDEX_TIMEOUT_MS: u64 = 15_000
+const LIBRARY_FILE_TIMEOUT_MS: u64 = 30_000
+
+/// Resolves the Library base URL (`https://<LIBRARY_HOST>` in production, or the validated
+/// loopback override `ZONDA_LIBRARY_BASE_URL` strictly when `policy.allows_loopback_for_tests()`).
+/// Returns `.Ok(.None)` when `LIBRARY_HOST` is empty and no test override is active.
+pub fn library_base_url(policy: zonda.tools.HttpEndpointPolicy) -> Result<Option<str>, LibraryError> needs { std.sys.Env } {
+    if policy.allows_loopback_for_tests() {
+        if variable("ZONDA_LIBRARY_BASE_URL") is .Some(raw) {
+            let trimmed = without_last_slash(raw.trim())
+            if (try zonda.tools.parse_validated_http_endpoint_url(trimmed, policy)) is .Err(_) {
+                return .Err(.RedirectBlocked)
+            }
+            return .Ok(.Some(trimmed))
+        }
+    }
+    if LIBRARY_HOST == "" {
+        return .Ok(.None)
+    }
+    let url = "https://${LIBRARY_HOST}"
+    if (try zonda.tools.parse_validated_http_endpoint_url(url, policy)) is .Err(_) {
+        return .Err(.RedirectBlocked)
+    }
+    .Ok(.Some(url))
+}
+
+/// Fetches and validates `<base_url>/index.json`. Sends zero query parameters, search words,
+/// project data, or identifying headers.
+pub fn fetch_library_index(
+    base_url: str,
+    policy: zonda.tools.HttpEndpointPolicy,
+) -> Result<zonda.doc.LibraryIndex, LibraryError> needs { std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
+    let tls = match (try trusted_roots()) {
+        .Ok(cfg) => cfg,
+        .Err(_) => return .Err(.ConnectionFailed),
+    }
+    let url = "${base_url}/index.json"
+    let sent = try zonda.https_client.send_http_request_raw(zonda.https_client.HttpRequest {
+        url,
+        url_mode: .ManifestEndpoint,
+        method: .Get,
+        headers: [],
+        body: .None,
+        timeout_ms: LIBRARY_INDEX_TIMEOUT_MS,
+        max_response_bytes: zonda.doc.MAX_LIBRARY_INDEX_BYTES,
+        policy,
+        tls,
+        redactions: [],
+    }, .None)
+    let resp = match move sent {
+        .Ok(.Response(r)) => r,
+        .Ok(.Cancelled) => return .Err(.ConnectionFailed),
+        .Err(err) => return .Err(map_library_https_error(err)),
+    }
+    if resp.status >= 300u16 && resp.status < 400u16 {
+        return .Err(.RedirectBlocked)
+    }
+    if resp.status != 200u16 {
+        return .Err(.ConnectionFailed)
+    }
+    let parsed = try zonda.doc.LibraryIndex.from_json_bytes(resp.body.view_of())
+    match parsed {
+        .Ok(idx) => .Ok(idx.clone()),
+        .Err(.FileTooLarge { .. }) => .Err(.Oversized),
+        .Err(_) => .Err(.MalformedIndex),
+    }
+}
+
+/// Fetches a content-addressed photo or thumbnail (`<base_url>/<sha256>`), verifying:
+/// 1. No redirects, no private/SSRF targets, strict byte cap;
+/// 2. Exact byte length matching `expected.size_bytes`;
+/// 3. Exact SHA-256 digest matching `expected.sha256`;
+/// 4. Valid still image magic bytes and decodable structure (`probe_image_bytes`).
+pub fn fetch_library_bytes(
+    base_url: str,
+    expected: zonda.doc.LibraryMediaFile,
+    max_bytes: u64,
+    policy: zonda.tools.HttpEndpointPolicy,
+) -> Result<Vec<u8>, LibraryError> needs { std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
+    if !zonda.doc.is_valid_library_sha256(expected.sha256) {
+        return .Err(.HashMismatch)
+    }
+    if expected.size_bytes == 0 || expected.size_bytes > max_bytes {
+        return .Err(.Oversized)
+    }
+    let tls = match (try trusted_roots()) {
+        .Ok(cfg) => cfg,
+        .Err(_) => return .Err(.ConnectionFailed),
+    }
+    let url = "${base_url}/${expected.sha256}"
+    let sent = try zonda.https_client.send_http_request_raw(zonda.https_client.HttpRequest {
+        url,
+        url_mode: .ManifestEndpoint,
+        method: .Get,
+        headers: [],
+        body: .None,
+        timeout_ms: LIBRARY_FILE_TIMEOUT_MS,
+        max_response_bytes: std.num.min(expected.size_bytes, max_bytes),
+        policy,
+        tls,
+        redactions: [],
+    }, .None)
+    let resp = match move sent {
+        .Ok(.Response(r)) => r,
+        .Ok(.Cancelled) => return .Err(.ConnectionFailed),
+        .Err(err) => return .Err(map_library_https_error(err)),
+    }
+    if resp.status >= 300u16 && resp.status < 400u16 {
+        return .Err(.RedirectBlocked)
+    }
+    if resp.status != 200u16 {
+        return .Err(.ConnectionFailed)
+    }
+    if resp.body.len() > expected.size_bytes {
+        return .Err(.Oversized)
+    }
+    if resp.body.len() != expected.size_bytes {
+        return .Err(.ConnectionFailed)
+    }
+    let actual_sha = std.enc.hex_32(std.crypto.sha256(resp.body.view_of()))
+    if actual_sha != expected.sha256 {
+        return .Err(.HashMismatch)
+    }
+    if !media_import.is_known_image_magic(resp.body.view_of()) {
+        return .Err(.HashMismatch)
+    }
+    let probed = try zonda.doc.probe_image_bytes(resp.body.view_of(), resp.body.len(), expected.sha256)
+    if probed is .Err(_) {
+        return .Err(.HashMismatch)
+    }
+    .Ok(resp.body)
+}
+
+/// Infers a clean image file extension from verified magic bytes.
+pub fn sniff_image_ext(bytes: [u8]) -> str {
+    if bytes.len() >= 8
+        && bytes[0] == 0x89u8
+        && bytes[1] == 'P'
+        && bytes[2] == 'N'
+        && bytes[3] == 'G'
+    {
+        return "png"
+    }
+    if bytes.len() >= 2 && bytes[0] == 0xFFu8 && bytes[1] == 0xD8u8 {
+        return "jpg"
+    }
+    if bytes.len() >= 12
+        && bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F'
+        && bytes[8] == 'W' && bytes[9] == 'E' && bytes[10] == 'B' && bytes[11] == 'P'
+    {
+        return "webp"
+    }
+    if bytes.len() >= 2 && bytes[0] == 'B' && bytes[1] == 'M' {
+        return "bmp"
+    }
+    if bytes.len() >= 6 && bytes[0] == 'G' && bytes[1] == 'I' && bytes[2] == 'F' {
+        return "gif"
+    }
+    "jpg"
+}
+
+priv fn map_library_https_error(err: zonda.https_client.HttpsError) -> LibraryError {
+    match err {
+        .PayloadTooLarge { .. } => .Oversized,
+        .SsrfBlocked { .. } => .RedirectBlocked,
+        .Timeout { .. } | .Transport { .. } | .TlsError { .. } => .NeedsInternet,
+        .HttpStatus { status, .. } if status >= 300u16 && status < 400u16 => .RedirectBlocked,
+        _ => .ConnectionFailed,
+    }
+}

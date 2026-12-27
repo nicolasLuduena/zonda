@@ -1,0 +1,437 @@
+/// End-to-end daemon tests for `/v1/library/*`:
+/// - Unconfigured host keeps Library hidden (`configured: false`);
+/// - Index fetch, once-a-day cache, offline fallback preserving last good copy;
+/// - Request privacy audit (no search words, project content, or identifiers sent);
+/// - Bounded thumbnail cache under user's cache folder with oldest-first eviction;
+/// - Verified photo add: SHA-256 + size check, import into `assets/`, `ext["zonda.library"]`,
+///   and page placement in ONE undoable step, plus reuse on second add (including offline);
+/// - Adversarial failures (wrong hash, oversized file, malformed/huge index, redirect, cut
+///   connection, SSRF private IP) leave project unchanged with one plain sentence.
+namespace zondad
+
+priv fn lib_test_png(r: u8, g: u8, b: u8, w: u32, h: u32) -> Vec<u8> fails { zonda.picture.PictureError } {
+    let pixels: Vec<u8> = Vec.with_capacity((w * h * 4u32).to_u64())
+    for _ in 0..(w * h).to_u64() {
+        pixels.push(r)
+        pixels.push(g)
+        pixels.push(b)
+        pixels.push(255u8)
+    }
+    let img = zonda.picture.RgbaImageBuffer { width: w, height: h, pixels }
+    zonda.picture.encode_png_bytes(img)?
+}
+
+priv fn sha256_hex_bytes(bytes: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(bytes))
+}
+
+priv fn library_mock_server_py() -> str {
+    r#"import http.server, json, os, socketserver, sys
+
+root = sys.argv[1]
+log_path = sys.argv[2]
+port_path = sys.argv[3]
+mode_path = sys.argv[4]
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+    def do_GET(self):
+        rec = {"method": "GET", "path": self.path, "headers": dict(self.headers.items())}
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec) + "\n")
+        mode = "ok"
+        if os.path.exists(mode_path):
+            mode = open(mode_path, "r", encoding="utf-8").read().strip()
+        if mode == "redirect":
+            self.send_response(302)
+            self.send_header("Location", "https://evil.example.invalid/steal")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if mode == "cut":
+            self.connection.close()
+            return
+        if mode == "malformed_index" and self.path == "/index.json":
+            body = b"{not valid json"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if mode == "huge_index" and self.path == "/index.json":
+            body = b"x" * (4 * 1024 * 1024 + 64)
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except BrokenPipeError:
+                pass
+            return
+        if mode == "wrong_hash" and self.path != "/index.json":
+            body = open(os.path.join(root, "alt_photo"), "rb").read()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if mode == "oversized_file" and self.path != "/index.json":
+            body = b"\x89PNG\r\n\x1a\n" + (b"A" * 50000)
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except BrokenPipeError:
+                pass
+            return
+        name = self.path.lstrip("/")
+        if "/" in name or ".." in name or not name:
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        fp = os.path.join(root, name)
+        if not os.path.isfile(fp):
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        body = open(fp, "rb").read()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    allow_reuse_address = True
+
+srv = Server(("127.0.0.1", 0), Handler)
+port = srv.server_address[1]
+with open(port_path + ".tmp", "w", encoding="utf-8") as f:
+    f.write(str(port))
+os.replace(port_path + ".tmp", port_path)
+srv.serve_forever()
+"#
+}
+
+priv struct LibServer {
+    base_url: str,
+    serve_dir: str,
+    log_path: str,
+    mode_path: str,
+}
+
+priv fn start_lib_server(root: str) -> (std.sys.IoChild, LibServer) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Failure, std.sys.IoError } {
+    let serve_dir = std.path.join(root, "serve")
+    std.sys.Fs.make_dir_all(serve_dir)?
+    let script = std.path.join(root, "lib_server.py")
+    let log_path = std.path.join(root, "requests.jsonl")
+    let port_path = std.path.join(root, "port.txt")
+    let mode_path = std.path.join(root, "mode.txt")
+    std.sys.write_text(script, library_mock_server_py())?
+    std.sys.write_text(mode_path, "ok")?
+    let cmd = std.sys.command("python3")
+    cmd.args = [script, serve_dir.clone(), log_path.clone(), port_path.clone(), mode_path.clone()]
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Inherit,
+        own_group: true,
+        reset_sigpipe: true,
+    })?
+    let port = ""
+    for _ in 0..100u64 {
+        let p = std.sys.Fs.read_text(port_path) ?? ""
+        if !p.trim().is_empty() {
+            port = p.trim()
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    if port.is_empty() {
+        std.sys.IoChild.abort(move child)
+        fail Failure { message: "mock library server failed to start" }
+    }
+    (move child, LibServer { base_url: "http://127.0.0.1:${port}", serve_dir, log_path, mode_path })
+}
+
+priv fn lib_facts(root: str) -> Facts {
+    let cache = std.path.join(root, "user_cache")
+    let cfg = std.path.join(root, "config")
+    Facts {
+        pid: 1u32,
+        stopping: false,
+        default_config_dir: .Some(cfg.clone()),
+        config_dir: cfg,
+        app_cache: .Some(CacheRoot { base: cache, parts: ["app"] }),
+    }
+}
+
+priv fn make_test_project_with_page(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, zonda.doc.DocError } {
+    let dir = std.path.join(root, "proj")
+    std.sys.Fs.make_dir_all(dir)?
+    let now = "2026-12-20T00:00:00Z"
+    let p = zonda.doc.Project.new("Library Proj", now)?
+    let page = zonda.doc.Page {
+        id: "page-1",
+        name: "Page 1",
+        width: 1080u32,
+        height: 1080u32,
+        background: zonda.doc.ColorRgba { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+        layers: [],
+    }
+    let comp = zonda.doc.Composition {
+        id: "comp-1",
+        name: "Poster",
+        body: .Static { pages: [page] },
+    }
+    let deliv = zonda.doc.Deliverable {
+        id: "d-1",
+        name: "Poster",
+        composition_id: "comp-1",
+        format: .Png,
+        width: 1080u32,
+        height: 1080u32,
+    }
+    p.compositions.insert("comp-1", comp)
+    p.deliverables.insert("d-1", deliv)
+    let _ = zonda.doc.save_project_dir(dir, p)?
+    let real = std.sys.Fs.resolve(dir)?
+    real
+}
+
+priv fn count_log_lines(log_path: str) -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(log_path) ?? return 0u64
+    let n: u64 = 0
+    for line in text.split("\n") {
+        if !line.trim().is_empty() { n += 1 }
+    }
+    n
+}
+
+test "library unconfigured host returns configured=false and strict policy blocks private IPs" {
+    provide { std.sys.Host, zonda.https_client.HttpsFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_lib_unconf_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let facts = lib_facts(td.path())
+        let strict = zonda.tools.HttpEndpointPolicy.strict()
+
+        // LIBRARY_HOST is empty -> hidden / unconfigured.
+        let r = handle_library_index(facts, strict)
+        assert r.status == 200u16
+        assert r.body.contains("\"configured\":false")
+
+        // Strict policy rejects private / loopback / metadata addresses even if called directly.
+        assert fetch_library_index("http://127.0.0.1:9999", strict) is .Err(.RedirectBlocked) | .Err(.ConnectionFailed) | .Err(.NeedsInternet)
+        assert fetch_library_index("https://169.254.169.254", strict) is .Err(.RedirectBlocked) | .Err(.ConnectionFailed) | .Err(.NeedsInternet)
+        assert fetch_library_index("https://10.0.0.1", strict) is .Err(.RedirectBlocked) | .Err(.ConnectionFailed) | .Err(.NeedsInternet)
+    }
+}
+
+test "library index daily cache, privacy audit, bounded thumbnail cache, atomic add/undo, reuse, and offline" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, zonda.https_client.HttpsFfi,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe
+    } {
+        let td = std.test.TempDir.with_prefix("zondad_lib_e2e_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let (child, srv) = start_lib_server(root)?
+        defer { std.sys.IoChild.abort(move child) }
+
+        let photo1 = lib_test_png(220u8, 40u8, 30u8, 64u32, 48u32)?
+        let thumb1 = lib_test_png(220u8, 40u8, 30u8, 16u32, 12u32)?
+        let photo2 = lib_test_png(30u8, 180u8, 220u8, 64u32, 48u32)?
+        let thumb2 = lib_test_png(30u8, 180u8, 220u8, 16u32, 12u32)?
+        let sha_p1 = sha256_hex_bytes(photo1.view_of())
+        let sha_t1 = sha256_hex_bytes(thumb1.view_of())
+        let sha_p2 = sha256_hex_bytes(photo2.view_of())
+        let sha_t2 = sha256_hex_bytes(thumb2.view_of())
+
+        std.sys.Fs.write(std.path.join(srv.serve_dir, sha_p1), photo1)?
+        std.sys.Fs.write(std.path.join(srv.serve_dir, sha_t1), thumb1)?
+        std.sys.Fs.write(std.path.join(srv.serve_dir, sha_p2), photo2)?
+        std.sys.Fs.write(std.path.join(srv.serve_dir, sha_t2), thumb2)?
+
+        let index_json = "{\"schema_version\":1,\"items\":[{\"id\":\"sunset-beach\",\"kind\":\"photo\",\"title\":\"Sunset Beach\",\"keywords\":{\"en\":[\"sunset\",\"beach\"],\"es\":[\"atardecer\",\"playa\"]},\"file\":{\"sha256\":\"${sha_p1}\",\"size_bytes\":${photo1.len()},\"width\":64,\"height\":48},\"thumbnail\":{\"sha256\":\"${sha_t1}\",\"size_bytes\":${thumb1.len()},\"width\":16,\"height\":12},\"author\":\"María López\",\"source_page\":\"https://example.org/p1\",\"licence\":\"CC0-1.0\",\"licence_page\":\"https://creativecommons.org/publicdomain/zero/1.0/\",\"date_checked\":\"2026-12-20\"},{\"id\":\"ocean-wave\",\"kind\":\"photo\",\"title\":\"Ocean Wave\",\"keywords\":{\"en\":[\"ocean\",\"wave\"],\"es\":[\"océano\",\"ola\"]},\"file\":{\"sha256\":\"${sha_p2}\",\"size_bytes\":${photo2.len()},\"width\":64,\"height\":48},\"thumbnail\":{\"sha256\":\"${sha_t2}\",\"size_bytes\":${thumb2.len()},\"width\":16,\"height\":12},\"author\":\"Carlos Ruiz\",\"source_page\":\"https://example.org/p2\",\"licence\":\"Public Domain\",\"licence_page\":\"https://example.org/pd\",\"date_checked\":\"2026-12-21\"},{\"id\":\"future-sound\",\"kind\":\"sound\",\"title\":\"Rain\"}]}"
+        std.sys.write_text(std.path.join(srv.serve_dir, "index.json"), index_json)?
+
+        let facts = lib_facts(root)
+        let policy = zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
+        let base: Option<str> = .Some(srv.base_url.clone())
+
+        // 1. First index fetch downloads index.json and skips unknown kind "sound".
+        let r1 = handle_library_index(facts, policy, base)
+        assert r1.status == 200u16
+        assert r1.body.contains("\"configured\":true")
+        assert r1.body.contains("\"sunset-beach\"")
+        assert r1.body.contains("\"ocean-wave\"")
+        assert !r1.body.contains("\"future-sound\"")
+        assert count_log_lines(srv.log_path) == 1u64
+
+        // 2. Second index fetch within 24 hours uses disk cache: ZERO extra HTTP requests!
+        let r2 = handle_library_index(facts, policy, base)
+        assert r2.status == 200u16 && r2.body.contains("\"sunset-beach\"")
+        assert count_log_lines(srv.log_path) == 1u64
+
+        // 3. Thumbnail fetch stores in user cache folder; second call hits cache with ZERO requests!
+        let t1_req = "{\"item_id\":\"sunset-beach\"}"
+        let tr1 = handle_library_thumbnail(std.bytes.of_str(t1_req).view_of(), facts, policy, thumb1.len() + thumb2.len() + 64u64, base)
+        assert tr1.status == 200u16 && tr1.body.contains("\"cached\":false") && tr1.body.contains("user_cache")
+        let reqs_after_t1 = count_log_lines(srv.log_path)
+        assert reqs_after_t1 == 2u64
+        let tr1_again = handle_library_thumbnail(std.bytes.of_str(t1_req).view_of(), facts, policy, thumb1.len() + thumb2.len() + 64u64, base)
+        assert tr1_again.status == 200u16 && tr1_again.body.contains("\"cached\":true")
+        assert count_log_lines(srv.log_path) == reqs_after_t1
+
+        // 4. Bounded thumbnail cache eviction: cap smaller than both thumbnails -> older thumb1 is evicted while keep_name (thumb2) stays!
+        let t2_req = "{\"item_id\":\"ocean-wave\"}"
+        let tight_cap = std.num.max(thumb1.len(), thumb2.len())
+        let tr2 = handle_library_thumbnail(std.bytes.of_str(t2_req).view_of(), facts, policy, tight_cap, base)
+        assert tr2.status == 200u16
+        let cache_dir = resolve_library_cache_dir(facts).ok() ?? fail Failure { message: "no cache dir" }
+        let thumbs_dir = std.path.join(cache_dir, "thumbs")
+        assert std.sys.Fs.exists(std.path.join(thumbs_dir, "${sha_t2}.img"))?
+        assert !(std.sys.Fs.exists(std.path.join(thumbs_dir, "${sha_t1}.img"))?)
+
+        // 5. Add photo with placement -> downloads, imports into assets/, sets ext["zonda.library"], places layer in ONE undoable step!
+        let proj = make_test_project_with_page(root)?
+        let desk = Desk { project: proj.clone(), session: .None }
+        let add_body = "{\"project_dir\":${quoted(proj)},\"item_id\":\"sunset-beach\",\"placement\":{\"composition_id\":\"comp-1\",\"page_id\":\"page-1\",\"at_x\":540.0,\"at_y\":540.0}}"
+        let (add_reply, add_change) = desk.handle_library_add(std.bytes.of_str(add_body).view_of(), facts, policy, base)?
+        assert add_reply.status == 200u16
+        assert add_reply.body.contains("\"reused\":false")
+        assert add_change is .Some(_)
+
+        let loaded = zonda.doc.load_project_dir(proj)?
+        assert loaded.media.len() == 1u64
+        let lib_ext = zonda.doc.read_library_ext(loaded)?
+        assert lib_ext is .Some(ext) && ext.media.len() == 1u64
+        let .Some(comp1) = loaded.compositions.get_view("comp-1") else { assert false; return }
+        let .Static { pages: pages1 } = comp1.body else { assert false; return }
+        assert pages1[0].layers.len() == 1u64
+
+        // 6. Adding the SAME item a second time reuses the existing file (works even when offline/cut!).
+        std.sys.write_text(srv.mode_path, "cut")?
+        let reqs_before_reuse = count_log_lines(srv.log_path)
+        let (add2_reply, _) = desk.handle_library_add(std.bytes.of_str(add_body).view_of(), facts, policy, base)?
+        assert add2_reply.status == 200u16
+        assert add2_reply.body.contains("\"reused\":true")
+        assert count_log_lines(srv.log_path) == reqs_before_reuse
+        let loaded2 = zonda.doc.load_project_dir(proj)?
+        assert loaded2.media.len() == 1u64
+        let assets_list = std.sys.Fs.list(std.path.join(proj, "assets"))?
+        assert assets_list.len() == 1u64
+
+        // 7. Undo reverts the second placement, and a second undo reverts the first add (media + ext + layer) in ONE step!
+        let _ = desk.apply(.Undo)?
+        let _ = desk.apply(.Undo)?
+        let after_undo = zonda.doc.load_project_dir(proj)?
+        assert after_undo.media.len() == 0u64
+        assert zonda.doc.read_library_ext(after_undo)? is .None
+        let .Some(comp_u) = after_undo.compositions.get_view("comp-1") else { assert false; return }
+        let .Static { pages: pages_u } = comp_u.body else { assert false; return }
+        assert pages_u[0].layers.len() == 0u64
+
+        // 8. Offline: adding an un-downloaded item says "Needs internet." and leaves project unchanged.
+        let add_ocean = "{\"project_dir\":${quoted(proj)},\"item_id\":\"ocean-wave\"}"
+        let (off_reply, off_change) = desk.handle_library_add(std.bytes.of_str(add_ocean).view_of(), facts, policy, base)?
+        assert off_reply.status == 503u16
+        assert off_reply.body.contains("Needs internet.")
+        assert off_change is .None
+        assert zonda.doc.load_project_dir(proj)?.media.len() == 0u64
+
+        // 9. Privacy audit: server saw ONLY /index.json and /<sha256> with zero query params, search words, or project paths.
+        let log_text = std.sys.Fs.read_text(srv.log_path)?
+        assert !log_text.contains("?")
+        assert !log_text.contains("proj")
+        assert !log_text.contains("Library Proj")
+        assert !log_text.contains("sunset-beach")
+        assert !log_text.contains("Authorization")
+    }
+}
+
+test "library rejects wrong hash, oversized file, malformed/huge index, redirect, and cut connection without changing project" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, zonda.https_client.HttpsFfi,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe
+    } {
+        let td = std.test.TempDir.with_prefix("zondad_lib_adv_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let (child, srv) = start_lib_server(root)?
+        defer { std.sys.IoChild.abort(move child) }
+
+        let photo = lib_test_png(10u8, 20u8, 30u8, 32u32, 32u32)?
+        let alt_photo = lib_test_png(250u8, 240u8, 230u8, 32u32, 32u32)?
+        // Ensure alt_photo has identical byte length to photo so hash check specifically triggers.
+        let sha_p = sha256_hex_bytes(photo.view_of())
+        std.sys.Fs.write(std.path.join(srv.serve_dir, sha_p), photo)?
+        let same_len_alt: Vec<u8> = []
+        for i in 0..photo.len() {
+            same_len_alt.push(if i < alt_photo.len() { alt_photo[i] } else { 0u8 })
+        }
+        std.sys.Fs.write(std.path.join(srv.serve_dir, "alt_photo"), same_len_alt)?
+
+        let index_json = "{\"schema_version\":1,\"items\":[{\"id\":\"p-adv\",\"kind\":\"photo\",\"title\":\"Adv Photo\",\"keywords\":{\"en\":[\"adv\"],\"es\":[\"adv\"]},\"file\":{\"sha256\":\"${sha_p}\",\"size_bytes\":${photo.len()},\"width\":32,\"height\":32},\"thumbnail\":{\"sha256\":\"${sha_p}\",\"size_bytes\":${photo.len()},\"width\":32,\"height\":32},\"author\":\"Author\",\"source_page\":\"https://example.org/a\",\"licence\":\"CC0\",\"licence_page\":\"https://example.org/l\",\"date_checked\":\"2026-12-20\"}]}"
+        std.sys.write_text(std.path.join(srv.serve_dir, "index.json"), index_json)?
+
+        let facts = lib_facts(root)
+        let policy = zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
+        let base: Option<str> = .Some(srv.base_url.clone())
+
+        // Seed the good index first.
+        let seed = handle_library_index(facts, policy, base)
+        assert seed.status == 200u16 && seed.body.contains("\"p-adv\"")
+        let cache_dir = resolve_library_cache_dir(facts).ok() ?? fail Failure { message: "no cache dir" }
+
+        let proj = make_test_project_with_page(root)?
+        let desk = Desk { project: proj.clone(), session: .None }
+        let add_body = "{\"project_dir\":${quoted(proj)},\"item_id\":\"p-adv\"}"
+
+        // A. Wrong hash -> rejected (422), project unchanged.
+        std.sys.write_text(srv.mode_path, "wrong_hash")?
+        let (r_hash, c_hash) = desk.handle_library_add(std.bytes.of_str(add_body).view_of(), facts, policy, base)?
+        assert r_hash.status == 422u16 && r_hash.body.contains("checksum") && c_hash is .None
+        assert zonda.doc.load_project_dir(proj)?.media.len() == 0u64
+
+        // B. Oversized file -> rejected (413), project unchanged.
+        std.sys.write_text(srv.mode_path, "oversized_file")?
+        let (r_big, c_big) = desk.handle_library_add(std.bytes.of_str(add_body).view_of(), facts, policy, base)?
+        assert r_big.status == 413u16 && r_big.body.contains("larger than allowed") && c_big is .None
+        assert zonda.doc.load_project_dir(proj)?.media.len() == 0u64
+
+        // C. Redirect -> refused (502), NOT followed, project unchanged.
+        std.sys.write_text(srv.mode_path, "redirect")?
+        let (r_redir, c_redir) = desk.handle_library_add(std.bytes.of_str(add_body).view_of(), facts, policy, base)?
+        assert r_redir.status == 502u16 && r_redir.body.contains("redirected") && c_redir is .None
+        assert zonda.doc.load_project_dir(proj)?.media.len() == 0u64
+
+        // D. Malformed index (force stale meta) -> keeps last good cached list AND reports error!
+        let _ = save_index_meta(cache_dir, 0i64)
+        std.sys.write_text(srv.mode_path, "malformed_index")?
+        let r_bad_idx = handle_library_index(facts, policy, base)
+        assert r_bad_idx.status == 200u16
+        assert r_bad_idx.body.contains("\"p-adv\"")
+        assert r_bad_idx.body.contains("\"malformed_index\"")
+
+        // E. Huge index (> 4 MiB) -> keeps last good cached list AND reports oversized!
+        let _ = save_index_meta(cache_dir, 0i64)
+        std.sys.write_text(srv.mode_path, "huge_index")?
+        let r_huge_idx = handle_library_index(facts, policy, base)
+        assert r_huge_idx.status == 200u16
+        assert r_huge_idx.body.contains("\"p-adv\"")
+        assert r_huge_idx.body.contains("\"oversized\"")
+
+        // F. Redirect on index -> keeps last good cached list AND reports redirect_blocked!
+        let _ = save_index_meta(cache_dir, 0i64)
+        std.sys.write_text(srv.mode_path, "redirect")?
+        let r_redir_idx = handle_library_index(facts, policy, base)
+        assert r_redir_idx.status == 200u16
+        assert r_redir_idx.body.contains("\"p-adv\"")
+        assert r_redir_idx.body.contains("\"redirect_blocked\"")
+    }
+}

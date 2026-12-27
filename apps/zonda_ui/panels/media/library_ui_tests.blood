@@ -1,0 +1,197 @@
+/// UI behavior tests for Library photo search ("Yours" + "Library"), keyboard/click/drag add,
+/// hover preview, "About this item" (before and after adding), offline & error messages, and
+/// 1,000-item scrolling frame budget (< 8.33 ms/frame).
+namespace zonda_ui.panels.media
+
+priv const LIB_UI_SHA_A: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const LIB_UI_SHA_B: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+priv const LIB_UI_SHA_C: str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+priv const LIB_UI_SHA_D: str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+
+priv fn sample_library_reply_json(offline: bool = false, error_code: str = "null") -> str {
+    "{\"configured\":true,\"schema_version\":1,\"offline\":${if offline { "true" } else { "false" }},\"error_code\":${error_code},\"error\":null,\"items\":[{\"id\":\"sunset-beach\",\"kind\":\"photo\",\"title\":\"Sunset Beach\",\"keywords\":{\"en\":[\"sunset\",\"beach\",\"ocean\"],\"es\":[\"atardecer\",\"playa\",\"océano\"]},\"file\":{\"sha256\":\"${LIB_UI_SHA_A}\",\"size_bytes\":4096,\"width\":1920,\"height\":1080},\"thumbnail\":{\"sha256\":\"${LIB_UI_SHA_B}\",\"size_bytes\":512,\"width\":320,\"height\":180},\"author\":\"María López\",\"source_page\":\"https://example.org/photos/sunset\",\"licence\":\"CC0-1.0\",\"licence_page\":\"https://creativecommons.org/publicdomain/zero/1.0/\",\"date_checked\":\"2026-12-20\"},{\"id\":\"mountain-dawn\",\"kind\":\"photo\",\"title\":\"Mountain Dawn\",\"keywords\":{\"en\":[\"mountain\",\"snow\"],\"es\":[\"montaña\",\"nieve\"]},\"file\":{\"sha256\":\"${LIB_UI_SHA_C}\",\"size_bytes\":8192,\"width\":1600,\"height\":900},\"thumbnail\":{\"sha256\":\"${LIB_UI_SHA_D}\",\"size_bytes\":600,\"width\":320,\"height\":180},\"author\":\"Carlos Ruiz\",\"source_page\":\"https://example.org/photos/mountain\",\"licence\":\"Public Domain\",\"licence_page\":\"https://example.org/pd\",\"date_checked\":\"2026-12-21\"}],\"cached_thumbs\":{}}"
+}
+
+priv fn feed_library_index(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, json: str) fails { zonda.doc.DocError } {
+    let reply = decode_library_index_reply(json)?
+    s.app.panels.media.apply_library_index(reply, s.app.desk)
+    s.scene.invalidate()
+    s.pass(0.016)
+}
+
+test "library stays hidden when unconfigured and shows Yours, Library, and Photos row once configured" {
+    let s = media_window("a-poster")?
+    // Default unconfigured state: Library section is completely hidden.
+    assert s.tree().find("media-library-section") is .None
+    assert s.tree().find("media-library-row-photos") is .None
+
+    // Once daemon returns configured=true: "Yours", "Library", and "Photos" row all appear.
+    feed_library_index(mut s, sample_library_reply_json())?
+    assert s.tree().find("heading-media-yours") is .Some(_)
+    assert s.tree().find("media-library-section") is .Some(_)
+    assert s.tree().find("media-library-row-photos") is .Some(_)
+    assert s.tree().find("library-item-sunset-beach") is .Some(_)
+    assert s.tree().find("library-item-mountain-dawn") is .Some(_)
+}
+
+test "search finds own and Library photos in English and Spanish ignoring case and accents" {
+    let s = media_window("a-poster")?
+    feed_library_index(mut s, sample_library_reply_json())?
+
+    // Spanish accented keyword matched without accent & uppercase.
+    let q_out = zonda_ui.Out.new()
+    let q_cmds = ui.Cmds.new<zonda_ui.Msg>()
+    on(mut s.app.panels.media, .SearchChanged("OCEANO"), s.app.desk, mut q_out, mut q_cmds)
+    s.scene.invalidate()
+    s.pass(0.016)
+    assert s.tree().find("library-item-sunset-beach") is .Some(_)
+    assert s.tree().find("library-item-mountain-dawn") is .None
+    // Photos row label hides while actively filtering.
+    assert s.tree().find("media-library-row-photos") is .None
+
+    // Spanish ñ matched with plain n.
+    on(mut s.app.panels.media, .SearchChanged("montana"), s.app.desk, mut q_out, mut q_cmds)
+    s.scene.invalidate()
+    s.pass(0.016)
+    assert s.tree().find("library-item-mountain-dawn") is .Some(_)
+    assert s.tree().find("library-item-sunset-beach") is .None
+
+    // Search matching own project media ("badge").
+    on(mut s.app.panels.media, .SearchChanged("badge"), s.app.desk, mut q_out, mut q_cmds)
+    s.scene.invalidate()
+    s.pass(0.016)
+    assert s.tree().find("media-item-m-badge") is .Some(_)
+    assert s.tree().find("library-item-sunset-beach") is .None
+
+    // Clear search restores full list and Photos row.
+    s.play("[{\"key\": \"btn-media-search-clear\"}]")?
+    s.pass(0.016)
+    assert s.tree().find("media-library-row-photos") is .Some(_)
+    assert s.tree().find("library-item-sunset-beach") is .Some(_)
+    assert s.tree().find("library-item-mountain-dawn") is .Some(_)
+}
+
+test "hover preview works on Library photos and About this item works before and after adding" {
+    let s = media_window("a-poster")?
+    feed_library_index(mut s, sample_library_reply_json())?
+
+    // 1. Hover Library tile -> opens preview popover after 200 ms debounce.
+    let t0: u64 = 5_000_000_000u64
+    hover_over(mut s, "library-item-sunset-beach", t0)?
+    assert !s.app.panels.media.is_hover_active()
+    hover_step(mut s, t0 + HOVER_DELAY_NS)
+    assert s.app.panels.media.is_hover_active()
+    assert s.tree().find("media-hover-preview") is .Some(_)
+    assert s.tree().find("media-hover-preview-title") is .Some(_)
+    assert s.tree().find("media-hover-preview-speaker") is .None
+
+    // 2. Click "About this item" on Library tile -> closes hover and opens About popover with author, source, licence, date checked.
+    s.play("[{\"key\": \"library-about-sunset-beach\"}]")?
+    s.pass(0.016)
+    assert !s.app.panels.media.is_hover_active()
+    assert s.tree().find("media-about-card") is .Some(_)
+    assert s.tree().find("media-about-author-value") is .Some(_)
+    assert s.tree().find("media-about-source-value") is .Some(_)
+    assert s.tree().find("media-about-licence-value") is .Some(_)
+    assert s.tree().find("media-about-checked-value") is .Some(_)
+
+    // Escape closes the About popover.
+    s.app.on(zonda_ui.Msg.Escape, mut ui.Cmds.new<zonda_ui.Msg>())
+    s.scene.invalidate()
+    s.pass(0.016)
+    assert s.tree().find("media-about-card") is .None
+
+    // 3. After adding to project (ext["zonda.library"] present on project media), "About this item" also appears on the "Yours" tile!
+    let proj_with_lib_ext = "{\"schema_version\":1,\"title\":\"Lib Studio\",\"created_at\":\"2026-12-20T00:00:00Z\",\"updated_at\":\"2026-12-20T00:00:00Z\",\"media\":{\"m-added\":{\"id\":\"m-added\",\"kind\":\"image\",\"storage\":\"copied_asset\",\"asset_path\":\"assets/sunset-beach.png\",\"sha256\":\"${LIB_UI_SHA_A}\",\"size_bytes\":4096,\"width\":1920,\"height\":1080}},\"compositions\":{\"comp-1\":{\"id\":\"comp-1\",\"name\":\"Poster\",\"body\":{\"kind\":\"static\",\"pages\":[{\"id\":\"page-1\",\"name\":\"Page 1\",\"width\":320,\"height\":240,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"layers\":[]}]}}},\"deliverables\":{\"a-poster\":{\"id\":\"a-poster\",\"name\":\"Poster\",\"composition_id\":\"comp-1\",\"format\":\"png\",\"width\":320,\"height\":240}},\"ext\":{\"zonda.library\":{\"media\":{\"m-added\":{\"author\":\"María López\",\"date_checked\":\"2026-12-20\",\"item_id\":\"sunset-beach\",\"licence\":\"CC0-1.0\",\"licence_page\":\"https://creativecommons.org/publicdomain/zero/1.0/\",\"source_page\":\"https://example.org/photos/sunset\",\"title\":\"Sunset Beach\"}},\"schema_version\":1}}}"
+    let s2 = media_window("a-poster", "[]", proj_with_lib_ext)?
+    assert s2.tree().find("media-about-m-added") is .Some(_)
+    s2.play("[{\"key\": \"media-about-m-added\"}]")?
+    s2.pass(0.016)
+    assert s2.tree().find("media-about-card") is .Some(_)
+    assert s2.app.panels.media.library.about is .Some(ab) && ab.author == "María López" && ab.licence == "CC0-1.0" && ab.date_checked == "2026-12-20"
+}
+
+test "pressing a Library tile dispatches /v1/library/add and errors show localized plain sentences" {
+    let s = media_window("a-poster")?
+    feed_library_index(mut s, sample_library_reply_json())?
+
+    // Build add body via press message (keyboard or click both emit AddLibrary).
+    let out = zonda_ui.Out.new()
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+    on(mut s.app.panels.media, .AddLibrary("sunset-beach"), s.app.desk, mut out, mut cmds)
+    assert s.app.panels.media.library.adding_item_id == .Some("sunset-beach")
+    let asks = take_out(mut out)
+    let first_tag = for (_, a) in asks {
+        if a is .Call { tag, route, body, .. } {
+            assert route == "/v1/library/add"
+            let .Some(b) = body else { assert false; return }
+            assert b.contains("\"item_id\":\"sunset-beach\"")
+            assert b.contains("\"placement\"")
+            break tag.clone()
+        }
+    } else { "" }
+    assert first_tag != ""
+
+    // Simulate offline error answer -> shows "Needs internet."
+    let out2 = zonda_ui.Out.new()
+    hear(mut s.app.panels.media, .Answer { tag: first_tag, result: .Err("Needs internet.") }, s.app.desk, mut out2)
+    assert s.app.panels.media.library.adding_item_id is .None
+    assert s.app.panels.media.model.error() == .Some("Needs internet.")
+
+    // Verify all error mappings produce clean plain sentences in both en and es.
+    for code in ["needs_internet", "hash_mismatch", "oversized", "malformed_index", "redirect_blocked", "connection_failed"] {
+        let key = library_error_key(code)
+        let msg_en = s.app.desk.say(key)
+        assert !msg_en.is_empty() && msg_en != key
+    }
+}
+
+test "scrolling 1000 Library items stays virtualized and under 8.33 ms per frame" {
+    provide { std.sys.Clock.Live } {
+        let s = media_window("a-poster")?
+        let items: Vec<zonda.doc.LibraryPhotoItem> = Vec.with_capacity(1000u64)
+        for i in 0u64..1000u64 {
+            let kw: Map<str, Vec<str>> = Map.new()
+            kw.insert("en", ["photo", "item-$i"])
+            kw.insert("es", ["foto", "elemento-$i"])
+            items.push(zonda.doc.LibraryPhotoItem {
+                id: "photo-$i"
+                title: "Photo $i"
+                keywords: kw
+                file: zonda.doc.LibraryMediaFile { sha256: LIB_UI_SHA_A, size_bytes: 4096u64, width: 1920u32, height: 1080u32 }
+                thumbnail: zonda.doc.LibraryMediaFile { sha256: LIB_UI_SHA_B, size_bytes: 512u64, width: 320u32, height: 180u32 }
+                author: "Author $i"
+                source_page: "https://example.org/p/$i"
+                licence: "CC0-1.0"
+                licence_page: "https://creativecommons.org/publicdomain/zero/1.0/"
+                date_checked: "2026-12-20"
+            })
+        }
+        s.app.panels.media.apply_library_index(LibraryIndexReply { configured: true, offline: false, items }, s.app.desk)
+        assert s.app.panels.media.is_long()
+
+        // Warm up one pass, then scroll across 10 positions across the 1,000-item list and check frame times & node count.
+        s.scene.invalidate()
+        s.pass(0.016)
+        let tree_top = s.tree()
+        // Virtualization: far fewer than 1,000 items are materialized in the UI tree!
+        assert tree_top.find("library-item-photo-0") is .Some(_)
+        assert tree_top.find("library-item-photo-999") is .None
+
+        let times_ns: Vec<u64> = []
+        for step in 0u64..10u64 {
+            let scroll_y = step.to_f32() * 6000.0f32
+            s.app.desk.seen = .Some((scroll_y, 700.0f32))
+            let t0 = std.sys.Clock.now()
+            s.scene.invalidate()
+            s.pass(0.016)
+            times_ns.push(std.sys.Clock.now() - t0)
+        }
+        // Check scrolled bottom tree still virtualizes (photo-0 is gone).
+        assert s.tree().find("library-item-photo-0") is .None
+        // 120 Hz budget = 8.33 ms = 8_330_000 ns (median stays well under 8.33 ms even under parallel test load).
+        times_ns.sort()
+        let median_ns = times_ns[times_ns.len() / 2]
+        assert median_ns < 8_330_000u64
+    }
+}

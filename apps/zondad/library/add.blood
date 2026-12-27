@@ -1,0 +1,448 @@
+/// `POST /v1/library/add`: downloads (or reuses an existing asset with matching SHA-256), verifies
+/// size and SHA-256, runs ordinary `smart_media_import`, records licence provenance in
+/// `ext["zonda.library"]`, and optionally places the photo on the active page/timeline — all in
+/// ONE atomic undoable Transaction.
+namespace zondad
+
+const DEFAULT_STILL_TICKS: i64 = zonda.time.TICKS_PER_SECOND * 3
+const LEAST_PHOTO_TICKS: i64 = zonda.time.TICKS_PER_SECOND / 2
+
+/// `POST /v1/library/add` handler executed inside the project's serialized edit queue (`Desk`).
+pub fn Desk.handle_library_add(
+    mut d: Desk,
+    body: [u8],
+    facts: Facts,
+    policy: zonda.tools.HttpEndpointPolicy,
+    base_override: Option<str> = .None,
+) -> (Reply, Option<Change>) needs {
+    media_import.MediaImportFfi, text.TextFfi, zonda.https_client.HttpsFfi,
+    std.sys.Clock, std.sys.Env, std.sys.Fs
+} fails { EditError } {
+    let req = match decode_library_add_request(body) {
+        .Ok(r) => r,
+        .Err(err) => return (err.to_reply(), .None),
+    }
+    let cache_dir = match resolve_library_cache_dir(facts) {
+        .Ok(dir) => dir,
+        .Err(err) => return (err.to_reply(), .None),
+    }
+    let .Some(idx) = load_cached_index(cache_dir) else {
+        return (LibraryError.ItemNotFound { item_id: req.item_id }.to_reply(), .None)
+    }
+    let .Some(item) = find_library_item(idx, req.item_id) else {
+        return (LibraryError.ItemNotFound { item_id: req.item_id }.to_reply(), .None)
+    }
+
+    d.open(req.project_dir)?
+    let .Some(s) = std.mem.take(mut d.session) else { fail not_open() }
+    let before = s.seen.clone()
+    let project_before = s.store.project()
+
+    // 1. Reuse existing SmartMedia with identical SHA-256 if its file is present on disk.
+    let reused_media = find_reusable_library_media(d.project, project_before, item.file.sha256)
+    let reused = reused_media is .Some(_)
+    let newly_created_asset: Option<str> = .None
+    let target_media: zonda.doc.SmartMedia = match reused_media {
+        .Some(existing) => existing,
+        .None => {
+            let base_url = match base_override {
+                .Some(b) => b.clone(),
+                .None => match library_base_url(policy) {
+                    .Ok(.Some(b)) => b,
+                    .Ok(.None) => {
+                        d.session = .Some(move s)
+                        return (LibraryError.Unconfigured.to_reply(), .None)
+                    }
+                    .Err(err) => {
+                        d.session = .Some(move s)
+                        return (err.to_reply(), .None)
+                    }
+                },
+            }
+            let bytes = match fetch_library_bytes(base_url, item.file, zonda.doc.MAX_LIBRARY_PHOTO_BYTES, policy) {
+                .Ok(b) => b,
+                .Err(err) => {
+                    d.session = .Some(move s)
+                    return (err.to_reply(), .None)
+                }
+            }
+            let ext = sniff_image_ext(bytes.view_of())
+            let tmp_dir = match ensure_library_subdir(cache_dir, LIBRARY_TMP_DIR) {
+                .Ok(td) => td,
+                .Err(err) => {
+                    d.session = .Some(move s)
+                    return (err.to_reply(), .None)
+                }
+            }
+            let tmp_name = "${item.file.sha256}.${ext}"
+            let tmp_path = match write_atomic_private(tmp_dir, tmp_name, bytes.view_of()) {
+                .Ok(p) => p,
+                .Err(err) => {
+                    d.session = .Some(move s)
+                    return (err.to_reply(), .None)
+                }
+            }
+            defer { let _ = remove_media_file_quiet(tmp_path) }
+
+            let chosen_id = derive_library_media_id(item.id, project_before.media)
+            let asset_name = "${sanitize_library_stem(item.id)}.${ext}"
+            let existing_assets_before = asset_files(d.project)
+            let options = media_import.ImportOptions {
+                asset_file_name: .Some(asset_name),
+                is_ai_generated: true,
+                copy: .Always,
+            }
+            let imported_res = try media_import.smart_media_import(d.project, tmp_path, chosen_id, options)
+            let imported = match imported_res {
+                .Ok(m) => m,
+                .Err(err) => {
+                    d.session = .Some(move s)
+                    fail EditError.Media(err)
+                }
+            }
+            newly_created_asset = detect_newly_created_asset(d.project, imported, existing_assets_before)
+            imported
+        }
+    }
+
+    // 2. Build ONE atomic Transaction: AddSmartMedia (if new) + SetProjectExt("zonda.library") + optional placement.
+    let commands: Vec<zonda.proto.Command> = []
+    if !reused {
+        commands.push(zonda.proto.Command.AddSmartMedia { media: target_media.clone() })
+    }
+    let existing_ext: zonda.doc.LibraryExt = match (try zonda.doc.read_library_ext(project_before)) {
+        .Ok(.Some(e)) => e,
+        _ => zonda.doc.LibraryExt {},
+    }
+    let record = item.licence_record()
+    let needs_ext = match existing_ext.media.get_view(target_media.id) {
+        .Some(cur) => cur.to_owned() != record,
+        .None => true,
+    }
+    if needs_ext {
+        let next_ext = existing_ext.with_record(target_media.id, record)
+        let ext_val = match (try next_ext.to_ext_value()) {
+            .Ok(v) => v,
+            .Err(e) => {
+                if newly_created_asset is .Some(created) { rollback_imported_asset_file(d.project, created) }
+                d.session = .Some(move s)
+                fail EditError.Doc(e)
+            }
+        }
+        commands.push(zonda.proto.Command.SetProjectExt {
+            r#namespace: zonda.doc.LIBRARY_EXT_NAMESPACE,
+            value: .Some(ext_val),
+        })
+    }
+
+    if req.placement is .Some(place) {
+        let placed = build_library_placement_commands(project_before, target_media, item.title, place)
+        match move placed {
+            .Ok(extra) => {
+                for cmd in move extra { commands.push(move cmd) }
+            }
+            .Err(err) => {
+                if newly_created_asset is .Some(created) { rollback_imported_asset_file(d.project, created) }
+                d.session = .Some(move s)
+                fail err
+            }
+        }
+    }
+
+    // If reused, ext already matched, and no placement was requested, return cleanly without an empty tx.
+    if commands.is_empty() {
+        let rev = s.store.revision()
+        d.session = .Some(move s)
+        let json = encode_library_add_reply(d.project, item.id, target_media.id, true, rev, .None)
+        return (Reply { status: 200, body: json }, .None)
+    }
+
+    let label = match req.placement {
+        .Some(p) => match p.tx_label {
+            .Some(lbl) if !zonda.doc.is_blank(lbl) => lbl.clone(),
+            _ => "Add library photo `${item.title}`",
+        },
+        _ => "Add library photo `${item.title}`",
+    }
+    let tx_built = try zonda.proto.Transaction.new(label, move commands)
+    let tx = match move tx_built {
+        .Ok(t) => t,
+        .Err(err) => {
+            if newly_created_asset is .Some(created) { rollback_imported_asset_file(d.project, created) }
+            d.session = .Some(move s)
+            fail EditError.Proto(err)
+        }
+    }
+
+    let made = try commit_media(mut s, tx)
+    if made is .Err(_) {
+        if newly_created_asset is .Some(created) { rollback_imported_asset_file(d.project, created) }
+    }
+    let kept = try s.wrote()
+    match move made {
+        .Err(err) => {
+            if kept is .Ok(_) && s.seen == before { d.session = .Some(move s) }
+            fail err
+        }
+        .Ok(diff) => {
+            let rev = diff.revision
+            if kept is .Ok(_) { d.session = .Some(move s) }
+            let (_, change) = Change.of(d.project, diff)?
+            let json = encode_library_add_reply(d.project, item.id, target_media.id, reused, rev, .Some(diff))
+            (Reply { status: 200, body: json }, .Some(change))
+        }
+    }
+}
+
+priv fn find_reusable_library_media(
+    project_dir: str,
+    project: zonda.doc.Project,
+    sha256: str,
+) -> Option<zonda.doc.SmartMedia> needs { std.sys.Fs } {
+    for id in zonda.doc.sorted_keys(project.media) {
+        let .Some(m) = project.media.get_view(id) else { continue }
+        if !(m.kind is .Image) || m.sha256 != sha256 { continue }
+        if (try zonda.doc.resolve_smart_media_path(project_dir, m.to_owned())) is .Ok(path) {
+            if (try std.sys.Fs.stat(path)) is .Ok(st) && (st.kind is .File) {
+                return .Some(m.to_owned())
+            }
+        }
+    }
+    .None
+}
+
+priv fn sanitize_library_stem(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for ch in raw.chars() {
+        if (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' {
+            out.push_byte(ch.to_u8())
+        } else if ch >= 'A' && ch <= 'Z' {
+            out.push_byte((ch + 32u32).to_u8())
+        } else {
+            out.push_byte('-')
+        }
+    }
+    let clean = trim_dashes(out.to_str() ?? "")
+    let capped = if clean.len() > 40 { "${clean[0..40]}" } else { clean }
+    let stem = trim_dashes(capped)
+    if stem.is_empty() { "library-photo" } else { stem }
+}
+
+priv fn derive_library_media_id(item_id: str, existing: Map<str, zonda.doc.SmartMedia>) -> str {
+    let base = "media-${sanitize_library_stem(item_id)}"
+    if !existing.contains(base) { return base }
+    let suffix: u32 = 2
+    loop {
+        let candidate = "${base}-${suffix}"
+        if !existing.contains(candidate) { return candidate }
+        suffix = if suffix < std.u32.MAX { suffix + 1 } else { std.u32.MAX }
+    }
+}
+
+priv fn free_doc_id(base: str, taken: Set<str>) -> str {
+    if !taken.contains(base) { return base.clone() }
+    let n: u64 = 2
+    while taken.contains("${base}-${n}") { n += 1 }
+    "${base}-${n}"
+}
+
+priv fn lib_seat_of(media: zonda.doc.SmartMedia, width: u32, height: u32, at: Option<(f32, f32)>) -> zonda.doc.Transform2D {
+    let (x, y) = at ?? (width.to_f32() / 2.0, height.to_f32() / 2.0)
+    let fit = std.num.min(
+        width.to_f32() / std.num.max(media.width, 1u32).to_f32(),
+        height.to_f32() / std.num.max(media.height, 1u32).to_f32(),
+    )
+    let scale = std.num.min(fit, 1.0)
+    zonda.doc.Transform2D { x, y, scale_x: scale, scale_y: scale, rotation_deg: 0.0f32 }
+}
+
+priv fn lib_leaves_free(taken: Result<zonda.time.TimeRange, zonda.doc.DocError>, range: zonda.time.TimeRange) -> bool {
+    taken is .Ok(t) && !t.intersects(range)
+}
+
+/// Computes placement commands (static layer or timed clip/track) for an added Library photo.
+priv fn build_library_placement_commands(
+    project: zonda.doc.Project,
+    media: zonda.doc.SmartMedia,
+    title: str,
+    place: LibraryAddPlacement,
+) -> Result<Vec<zonda.proto.Command>, EditError> {
+    let .Some(comp) = project.compositions.get_view(place.composition_id) else {
+        return .Err(EditError.Doc(.MissingReference { kind: "composition", id: place.composition_id.clone() }))
+    }
+    let at: Option<(f32, f32)> = match (place.at_x, place.at_y) {
+        (.Some(x), .Some(y)) => .Some((x, y)),
+        _ => .None,
+    }
+    match comp.body {
+        .Static { pages } => {
+            if pages.is_empty() { return .Ok([]) }
+            let page_idx: u64 = 0
+            if place.page_id is .Some(pid) {
+                for i in 0..pages.len() {
+                    if pages[i].id == pid { page_idx = i; break }
+                }
+            }
+            let page = pages[page_idx]
+            let taken: Set<str> = Set.new()
+            for l in page.layers { let _ = taken.insert(l.id.clone()) }
+            let layer = zonda.doc.Layer {
+                id: free_doc_id("layer-${media.id}", taken),
+                name: title.clone(),
+                visible: true,
+                opacity: 1.0f32,
+                transform: lib_seat_of(media, page.width, page.height, at),
+                content: .Image { media_id: media.id.clone() },
+            }
+            .Ok([.AddLayer { composition_id: place.composition_id.clone(), page_id: page.id.clone(), layer }])
+        }
+        .Timed { timeline } => {
+            let start_raw = place.time_ticks ?? 0i64
+            let start_clamped = std.num.max(start_raw, 0i64)
+            let start = zonda.time.Ticks.new(std.num.min(start_clamped, timeline.duration.value))
+            let whole_val = match place.still_ticks {
+                .Some(st) if st > 0i64 => st,
+                _ => DEFAULT_STILL_TICKS,
+            }
+            let whole = zonda.time.Ticks.new(whole_val)
+            let left = timeline.duration.value - start.value
+            let onto: Option<zonda.doc.Track> = if place.lane_track_id is .Some(tid) {
+                let found: Option<zonda.doc.Track> = .None
+                for t in timeline.tracks {
+                    if t.id == tid && (t.kind is .Video) { found = .Some(t.clone()); break }
+                }
+                found
+            } else { .None }
+            let followed = onto is .Some(t) && t.clips.any(|c| c.timeline_in >= start)
+            let duration = if !followed && left >= LEAST_PHOTO_TICKS && left < whole.value {
+                zonda.time.Ticks.new(left)
+            } else {
+                whole
+            }
+            let range = match (try zonda.time.TimeRange.from_start_duration(start, duration)) {
+                .Ok(r) => r,
+                .Err(e) => return .Err(EditError.Doc(.Time(e))),
+            }
+            let commands: Vec<zonda.proto.Command> = []
+            let end = range.end
+            let sounds = project.audio_tracks_for(place.composition_id)
+            if onto is .Some(track) {
+                let behind = [c.clone() for c in track.clips if c.timeline_in >= range.start]
+                let first_behind = std.i64.MAX
+                for c in behind { first_behind = std.num.min(first_behind, c.timeline_in.value) }
+                if first_behind < range.end.value {
+                    let by = zonda.time.Ticks.new(range.end.value - first_behind)
+                    behind.sort_by(|a, b| b.timeline_in.value.cmp(a.timeline_in.value))
+                    let moves: Vec<zonda.proto.Command> = []
+                    for c in behind {
+                        let to = match (try c.timeline_in.checked_add(by)) {
+                            .Ok(v) => v,
+                            .Err(e) => return .Err(EditError.Doc(.Time(e))),
+                        }
+                        let c_end = match (try to.checked_add(c.duration)) {
+                            .Ok(v) => v,
+                            .Err(e) => return .Err(EditError.Doc(.Time(e))),
+                        }
+                        if c_end > end { end = c_end }
+                        moves.push(.MoveClip {
+                            composition_id: place.composition_id.clone(),
+                            track_id: track.id.clone(),
+                            clip_id: c.id.clone(),
+                            target_track_id: .None,
+                            new_timeline_in: to,
+                        })
+                    }
+                    if end > timeline.duration {
+                        commands.push(.UpdateTimeline { composition_id: place.composition_id.clone(), duration: .Some(end) })
+                    }
+                    for mv in move moves { commands.push(move mv) }
+                } else if end > timeline.duration {
+                    commands.push(.UpdateTimeline { composition_id: place.composition_id.clone(), duration: .Some(end) })
+                }
+            } else if end > timeline.duration {
+                commands.push(.UpdateTimeline { composition_id: place.composition_id.clone(), duration: .Some(end) })
+            }
+
+            let tracks: Set<str> = Set.new()
+            let clips: Set<str> = Set.new()
+            for t in timeline.tracks { let _ = tracks.insert(t.id.clone()); for c in t.clips { let _ = clips.insert(c.id.clone()) } }
+            for t in sounds { let _ = tracks.insert(t.id.clone()); for c in t.clips { let _ = clips.insert(c.id.clone()) } }
+
+            let one = match (try zonda.time.Rational.new(1, 1)) {
+                .Ok(r) => r,
+                .Err(e) => return .Err(EditError.Doc(.Time(e))),
+            }
+            let has_lane = place.lane_track_id is .Some(_) || place.lane_empty
+            let goes_video = if has_lane { true }
+                else if at is .Some(_) || place.time_ticks is .Some(_) { false }
+                else if timeline.tracks.all(|t| t.kind is .Caption) { true }
+                else { timeline.tracks.any(|t| t.kind is .Video && t.visible && t.clips.all(|c| lib_leaves_free(try c.timeline_range(), range))) }
+            let kind: zonda.doc.TrackKind = if goes_video { .Video } else { .Overlay }
+            let clip = zonda.doc.Clip {
+                id: free_doc_id("clip-${media.id}", clips),
+                name: title.clone(),
+                media_id: media.id.clone(),
+                timeline_in: start,
+                duration,
+                source_in: zonda.time.ZERO,
+                playback_rate: one,
+                opacity: 1.0f32,
+                transform: lib_seat_of(media, timeline.width, timeline.height, at),
+            }
+            let free: Option<str> = if onto is .Some(t) { .Some(t.id.clone()) } else { .None }
+            let above: u64 = 0
+            for i in 0..timeline.tracks.len() {
+                let t = timeline.tracks[i]
+                if t.kind == .Video || t.kind == kind { above = i + 1 }
+                if free is .None && t.kind == kind && t.visible && t.clips.all(|c| lib_leaves_free(try c.timeline_range(), range)) {
+                    free = .Some(t.id.clone())
+                }
+            }
+            match free {
+                .Some(track_id) => commands.push(.AddClip { composition_id: place.composition_id.clone(), track_id, clip }),
+                .None => {
+                    let tid = free_doc_id(if kind == .Video { "track-video" } else { "track-overlay" }, tracks)
+                    let tname = if kind == .Video {
+                        (place.track_name_video ?? "Video").clone()
+                    } else {
+                        (place.track_name_overlay ?? "Overlay").clone()
+                    }
+                    commands.push(.AddTrack {
+                        composition_id: place.composition_id.clone(),
+                        track: zonda.doc.Track { id: tid, name: tname, kind, visible: true, clips: [clip] },
+                        index: .Some(above),
+                    })
+                }
+            }
+            .Ok(commands)
+        }
+    }
+}
+
+priv fn encode_library_add_reply(
+    project_dir: str,
+    item_id: str,
+    media_id: str,
+    reused: bool,
+    revision: u64,
+    diff: Option<zonda.proto.DocumentDiff>,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("project_dir", project_dir)
+    w.field_str("item_id", item_id)
+    w.field_str("media_id", media_id)
+    w.field_bool("reused", reused)
+    w.field_u64("revision", revision)
+    if diff is .Some(d) {
+        if (try d.to_json_pretty()) is .Ok(dj) {
+            w.key("diff")
+            match (try w.raw(dj)) {
+                .Ok(_) => {}
+                .Err(_) => w.null()
+            }
+        }
+    }
+    w.end_object()
+    w.finish()
+}

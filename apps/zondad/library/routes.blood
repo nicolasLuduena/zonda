@@ -1,0 +1,454 @@
+/// `/v1/library/*`: ready-made photo index, bounded thumbnail cache, and verified photo add.
+namespace zondad
+
+/// Fixed production host for the Library CDN (empty until the hosting domain is configured).
+pub const LIBRARY_HOST: str = ""
+
+/// Minimum interval between automatic `index.json` refreshes (24 hours).
+pub const LIBRARY_INDEX_REFRESH_SECS: i64 = 86_400
+
+/// Maximum total bytes kept in the user's Library thumbnail cache (128 MiB).
+pub const LIBRARY_THUMB_CACHE_MAX_BYTES: u64 = 128 * 1024 * 1024
+
+pub const LIBRARY_INDEX_PATH: str = "/v1/library/index"
+pub const LIBRARY_THUMBNAIL_PATH: str = "/v1/library/thumbnail"
+pub const LIBRARY_ADD_PATH: str = "/v1/library/add"
+
+pub fn library() -> Group {
+    Group {
+        name: "library",
+        paths: [LIBRARY_INDEX_PATH, LIBRARY_THUMBNAIL_PATH, LIBRARY_ADD_PATH],
+    }
+}
+
+/// Structured Library failure categories, each mapping to one plain sentence and an HTTP status.
+@derive(Eq, Show)
+pub enum LibraryError {
+    Unconfigured
+    NeedsInternet
+    RedirectBlocked
+    Oversized
+    HashMismatch
+    MalformedIndex
+    ConnectionFailed
+    ItemNotFound { item_id: str }
+    InvalidRequest { reason: str }
+    CacheIo { detail: str }
+}
+
+pub fn LibraryError.code(e: LibraryError) -> str {
+    match e {
+        .Unconfigured => "unconfigured",
+        .NeedsInternet => "needs_internet",
+        .RedirectBlocked => "redirect_blocked",
+        .Oversized => "oversized",
+        .HashMismatch => "hash_mismatch",
+        .MalformedIndex => "malformed_index",
+        .ConnectionFailed => "connection_failed",
+        .ItemNotFound { .. } => "item_not_found",
+        .InvalidRequest { .. } => "invalid_request",
+        .CacheIo { .. } => "cache_io",
+    }
+}
+
+pub fn LibraryError.http_status(e: LibraryError) -> u16 {
+    match e {
+        .Unconfigured | .NeedsInternet => 503u16,
+        .RedirectBlocked | .ConnectionFailed => 502u16,
+        .Oversized => 413u16,
+        .HashMismatch | .MalformedIndex => 422u16,
+        .ItemNotFound { .. } => 404u16,
+        .InvalidRequest { .. } => 400u16,
+        .CacheIo { .. } => 500u16,
+    }
+}
+
+/// One plain sentence describing the failure for HTTP/CLI callers (never leaks internals or secrets).
+pub fn LibraryError.plain_message(e: LibraryError) -> str {
+    match e {
+        .Unconfigured => "The library is not configured yet.",
+        .NeedsInternet => "Needs internet.",
+        .RedirectBlocked => "The library server redirected the request, which is not allowed.",
+        .Oversized => "The library file was larger than allowed, so nothing was changed.",
+        .HashMismatch => "The downloaded photo did not match its expected checksum, so nothing was changed.",
+        .MalformedIndex => "The library catalogue could not be read, so the previous list was kept.",
+        .ConnectionFailed => "Could not reach the library right now.",
+        .ItemNotFound { .. } => "That library photo is no longer in the catalogue.",
+        .InvalidRequest { reason } => reason.clone(),
+        .CacheIo { .. } => "Could not store the library cache on disk.",
+    }
+}
+
+pub fn LibraryError.to_reply(e: LibraryError) -> Reply {
+    Reply.error(e.http_status(), e.plain_message())
+}
+
+/// Request payload for `POST /v1/library/thumbnail`.
+@derive(Eq, Show)
+pub struct LibraryThumbnailRequest {
+    pub item_id: str,
+}
+
+/// Optional placement instructions for `POST /v1/library/add` so importing and placing on the
+/// open deliverable/composition happen in ONE atomic undoable Transaction.
+@derive(Eq, Show)
+pub struct LibraryAddPlacement {
+    pub composition_id: str,
+    pub page_id: Option<str> = .None,
+    pub at_x: Option<f32> = .None,
+    pub at_y: Option<f32> = .None,
+    pub time_ticks: Option<i64> = .None,
+    pub lane_track_id: Option<str> = .None,
+    pub lane_empty: bool = false,
+    pub still_ticks: Option<i64> = .None,
+    pub track_name_video: Option<str> = .None,
+    pub track_name_overlay: Option<str> = .None,
+    pub tx_label: Option<str> = .None,
+}
+
+/// Request payload for `POST /v1/library/add`.
+@derive(Eq, Show)
+pub struct LibraryAddRequest {
+    pub project_dir: str,
+    pub item_id: str,
+    pub placement: Option<LibraryAddPlacement> = .None,
+}
+
+/// Handles read-only Library endpoints (`GET /v1/library/index`, `POST /v1/library/thumbnail`)
+/// on the non-blocking reader worker pool.
+pub fn answer_library_reads(
+    request: Request,
+    facts: Facts,
+    policy: zonda.tools.HttpEndpointPolicy,
+    thumb_max_bytes: u64 = LIBRARY_THUMB_CACHE_MAX_BYTES,
+) -> Reply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
+    match (request.path, request.method) {
+        (path, .Get) if path == LIBRARY_INDEX_PATH => handle_library_index(facts, policy),
+        (path, .Post) if path == LIBRARY_THUMBNAIL_PATH => handle_library_thumbnail(request.body.view_of(), facts, policy, thumb_max_bytes),
+        (path, _) if path == LIBRARY_INDEX_PATH || path == LIBRARY_THUMBNAIL_PATH => Reply.error(405, "method not allowed"),
+        _ => Reply.error(404, "not found"),
+    }
+}
+
+/// `GET /v1/library/index`: loads cached index, refreshes at most once a day, keeps last good copy.
+pub fn handle_library_index(
+    facts: Facts,
+    policy: zonda.tools.HttpEndpointPolicy,
+    base_override: Option<str> = .None,
+) -> Reply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
+    let base_opt: Option<str> = match base_override {
+        .Some(b) => .Some(b.clone()),
+        .None => match library_base_url(policy) {
+            .Ok(b) => b,
+            .Err(err) => return err.to_reply(),
+        },
+    }
+    let .Some(base_url) = base_opt else {
+        return Reply { status: 200, body: encode_library_index_reply(false, zonda.doc.LibraryIndex {}, false, .None, Map.new()) }
+    }
+    let cache_dir = match resolve_library_cache_dir(facts) {
+        .Ok(d) => d,
+        .Err(err) => return err.to_reply(),
+    }
+    let now_s = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let cached = load_cached_index(cache_dir)
+    let meta = load_index_meta(cache_dir)
+    let stale = match (cached, meta) {
+        (.Some(_), .Some(m)) => now_s < m.last_checked_unix_s || (now_s - m.last_checked_unix_s) >= LIBRARY_INDEX_REFRESH_SECS,
+        _ => true,
+    }
+
+    let final_index = cached.clone() ?? zonda.doc.LibraryIndex {}
+    let offline = false
+    let error: Option<LibraryError> = .None
+
+    if stale {
+        let fetched = fetch_library_index(base_url, policy)
+        match move fetched {
+            .Ok(fresh) => {
+                let _ = save_cached_index(cache_dir, fresh, now_s)
+                final_index = fresh
+            }
+            .Err(err) => {
+                if err is .NeedsInternet | .ConnectionFailed {
+                    offline = true
+                }
+                error = .Some(err)
+                // Keep the last good cached index on disk untouched.
+            }
+        }
+    }
+
+    let cached_thumbs = collect_cached_thumb_paths(cache_dir, final_index)
+    let body = encode_library_index_reply(true, final_index, offline, error, cached_thumbs)
+    Reply { status: 200, body }
+}
+
+/// `POST /v1/library/thumbnail`: returns canonical local cache path for an item's verified thumbnail.
+pub fn handle_library_thumbnail(
+    body: [u8],
+    facts: Facts,
+    policy: zonda.tools.HttpEndpointPolicy,
+    thumb_max_bytes: u64 = LIBRARY_THUMB_CACHE_MAX_BYTES,
+    base_override: Option<str> = .None,
+) -> Reply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
+    let req = match decode_library_thumbnail_request(body) {
+        .Ok(r) => r,
+        .Err(err) => return err.to_reply(),
+    }
+    let cache_dir = match resolve_library_cache_dir(facts) {
+        .Ok(d) => d,
+        .Err(err) => return err.to_reply(),
+    }
+    let .Some(idx) = load_cached_index(cache_dir) else {
+        return LibraryError.ItemNotFound { item_id: req.item_id }.to_reply()
+    }
+    let .Some(item) = find_library_item(idx, req.item_id) else {
+        return LibraryError.ItemNotFound { item_id: req.item_id }.to_reply()
+    }
+
+    // Check thumbnail cache first (works offline!).
+    if lookup_cached_thumb_path(cache_dir, item.thumbnail) is .Some(existing) {
+        return Reply { status: 200, body: encode_library_thumbnail_reply(item.id, item.thumbnail.sha256, existing, true) }
+    }
+
+    let base_url = match base_override {
+        .Some(b) => b.clone(),
+        .None => match library_base_url(policy) {
+            .Ok(.Some(b)) => b,
+            .Ok(.None) => return LibraryError.Unconfigured.to_reply(),
+            .Err(err) => return err.to_reply(),
+        },
+    }
+    let bytes = match fetch_library_bytes(base_url, item.thumbnail, zonda.doc.MAX_LIBRARY_THUMBNAIL_BYTES, policy) {
+        .Ok(b) => b,
+        .Err(err) => return err.to_reply(),
+    }
+    let saved_path = match store_cached_thumb(cache_dir, item.thumbnail.sha256, bytes.view_of(), thumb_max_bytes) {
+        .Ok(p) => p,
+        .Err(err) => return err.to_reply(),
+    }
+    Reply { status: 200, body: encode_library_thumbnail_reply(item.id, item.thumbnail.sha256, saved_path, false) }
+}
+
+pub fn find_library_item(idx: zonda.doc.LibraryIndex, item_id: str) -> Option<zonda.doc.LibraryPhotoItem> {
+    for item in idx.items {
+        if item.id == item_id { return .Some(item.clone()) }
+    }
+    .None
+}
+
+// ---- Strict Request / Response JSON Codecs ----
+
+pub fn decode_library_thumbnail_request(body: [u8]) -> Result<LibraryThumbnailRequest, LibraryError> {
+    if body.len > MAX_BODY {
+        return .Err(.Oversized)
+    }
+    if (try zonda.doc.validate_json_depth(body, zonda.proto.DEFAULT_MAX_PROTO_JSON_DEPTH)) is .Err(_) {
+        return .Err(.InvalidRequest { reason: "JSON nesting depth exceeded" })
+    }
+    let text = match (try std.text.from_utf8_slice(body)) {
+        .Ok(s) => s,
+        .Err(_) => return .Err(.InvalidRequest { reason: "invalid UTF-8 in JSON payload" }),
+    }
+    let parsed: Result<LibraryThumbnailRequest, zonda.doc.DocError> = try {
+        let r = zonda.doc.JsonReader.new(text)
+        r.begin_object()?
+        let item_id: Option<str> = .None
+        let first = true
+        while r.next_key(first)? is .Some(key) {
+            first = false
+            match key {
+                "item_id" => {
+                    if item_id is .Some(_) { fail zonda.doc.malformed(.Data, "duplicate field `item_id`") }
+                    item_id = .Some(r.read_str()?)
+                },
+                _ => fail zonda.doc.malformed(.Data, "unknown field `${key}`"),
+            }
+        }
+        r.expect_eof()?
+        let .Some(id) = item_id else { fail zonda.doc.malformed(.Data, "missing field `item_id`") }
+        zonda.doc.validate_identifier(id, "item_id")?
+        LibraryThumbnailRequest { item_id: move id }
+    }
+    match move parsed {
+        .Ok(req) => .Ok(req),
+        .Err(e) => .Err(.InvalidRequest { reason: e.message() }),
+    }
+}
+
+pub fn decode_library_add_request(body: [u8]) -> Result<LibraryAddRequest, LibraryError> {
+    if body.len > MAX_BODY {
+        return .Err(.Oversized)
+    }
+    if (try zonda.doc.validate_json_depth(body, zonda.proto.DEFAULT_MAX_PROTO_JSON_DEPTH)) is .Err(_) {
+        return .Err(.InvalidRequest { reason: "JSON nesting depth exceeded" })
+    }
+    let text = match (try std.text.from_utf8_slice(body)) {
+        .Ok(s) => s,
+        .Err(_) => return .Err(.InvalidRequest { reason: "invalid UTF-8 in JSON payload" }),
+    }
+    let parsed: Result<LibraryAddRequest, zonda.doc.DocError> = try {
+        let r = zonda.doc.JsonReader.new(text)
+        r.begin_object()?
+        let project_dir: Option<str> = .None
+        let item_id: Option<str> = .None
+        let placement: Option<LibraryAddPlacement> = .None
+        let seen_placement = false
+        let first = true
+        while r.next_key(first)? is .Some(key) {
+            first = false
+            match key {
+                "project_dir" => {
+                    if project_dir is .Some(_) { fail zonda.doc.malformed(.Data, "duplicate field `project_dir`") }
+                    project_dir = .Some(r.read_str()?)
+                },
+                "item_id" => {
+                    if item_id is .Some(_) { fail zonda.doc.malformed(.Data, "duplicate field `item_id`") }
+                    item_id = .Some(r.read_str()?)
+                },
+                "placement" => {
+                    if seen_placement { fail zonda.doc.malformed(.Data, "duplicate field `placement`") }
+                    seen_placement = true
+                    if r.peek() is .Some('n') {
+                        let raw = r.read_raw_value()?
+                        if raw != "null" { fail zonda.doc.malformed(.Data, "expected null or placement object") }
+                    } else {
+                        placement = .Some(decode_library_placement(mut r)?)
+                    }
+                },
+                _ => fail zonda.doc.malformed(.Data, "unknown field `${key}`"),
+            }
+        }
+        r.expect_eof()?
+        let .Some(pd) = project_dir else { fail zonda.doc.malformed(.Data, "missing field `project_dir`") }
+        let .Some(id) = item_id else { fail zonda.doc.malformed(.Data, "missing field `item_id`") }
+        zonda.doc.validate_no_traversal_str(pd)?
+        zonda.doc.validate_identifier(id, "item_id")?
+        LibraryAddRequest { project_dir: move pd, item_id: move id, placement }
+    }
+    match move parsed {
+        .Ok(req) => .Ok(req),
+        .Err(e) => .Err(.InvalidRequest { reason: e.message() }),
+    }
+}
+
+priv fn decode_library_placement(mut r: zonda.doc.JsonReader) -> LibraryAddPlacement fails { zonda.doc.DocError } {
+    r.begin_object()?
+    let composition_id: Option<str> = .None
+    let page_id: Option<str> = .None
+    let at_x: Option<f32> = .None
+    let at_y: Option<f32> = .None
+    let time_ticks: Option<i64> = .None
+    let lane_track_id: Option<str> = .None
+    let lane_empty = false
+    let still_ticks: Option<i64> = .None
+    let track_name_video: Option<str> = .None
+    let track_name_overlay: Option<str> = .None
+    let tx_label: Option<str> = .None
+    let seen: Set<str> = Set.new()
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        if !seen.insert(key.clone()) { fail zonda.doc.malformed(.Data, "duplicate field `${key}`") }
+        match key {
+            "composition_id" => composition_id = .Some(r.read_str()?),
+            "page_id" => page_id = read_opt_str_doc(mut r)?,
+            "at_x" => at_x = read_opt_f32_doc(mut r)?,
+            "at_y" => at_y = read_opt_f32_doc(mut r)?,
+            "time_ticks" => time_ticks = r.read_opt_i64()?,
+            "lane_track_id" => lane_track_id = read_opt_str_doc(mut r)?,
+            "lane_empty" => lane_empty = r.read_bool()?,
+            "still_ticks" => still_ticks = r.read_opt_i64()?,
+            "track_name_video" => track_name_video = read_opt_str_doc(mut r)?,
+            "track_name_overlay" => track_name_overlay = read_opt_str_doc(mut r)?,
+            "tx_label" => tx_label = read_opt_str_doc(mut r)?,
+            _ => fail zonda.doc.malformed(.Data, "unknown field `${key}`"),
+        }
+    }
+    let .Some(cid) = composition_id else { fail zonda.doc.malformed(.Data, "missing field `composition_id`") }
+    zonda.doc.validate_identifier(cid, "placement.composition_id")?
+    if page_id is .Some(pid) { zonda.doc.validate_identifier(pid, "placement.page_id")? }
+    if lane_track_id is .Some(tid) { zonda.doc.validate_identifier(tid, "placement.lane_track_id")? }
+    LibraryAddPlacement {
+        composition_id: move cid,
+        page_id,
+        at_x,
+        at_y,
+        time_ticks,
+        lane_track_id,
+        lane_empty,
+        still_ticks,
+        track_name_video,
+        track_name_overlay,
+        tx_label,
+    }
+}
+
+priv fn read_opt_str_doc(mut r: zonda.doc.JsonReader) -> Option<str> fails { zonda.doc.DocError } {
+    if r.peek() is .Some('n') {
+        let raw = r.read_raw_value()?
+        if raw != "null" { fail zonda.doc.malformed(.Data, "expected null or string") }
+        return .None
+    }
+    .Some(r.read_str()?)
+}
+
+priv fn read_opt_f32_doc(mut r: zonda.doc.JsonReader) -> Option<f32> fails { zonda.doc.DocError } {
+    if r.peek() is .Some('n') {
+        let raw = r.read_raw_value()?
+        if raw != "null" { fail zonda.doc.malformed(.Data, "expected null or number") }
+        return .None
+    }
+    .Some(r.read_f32()?)
+}
+
+priv fn encode_library_index_reply(
+    configured: bool,
+    idx: zonda.doc.LibraryIndex,
+    offline: bool,
+    error: Option<LibraryError>,
+    cached_thumbs: Map<str, str>,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("configured", configured)
+    w.field_u64("schema_version", idx.schema_version.to_u64())
+    w.field_bool("offline", offline)
+    if error is .Some(e) {
+        w.field_str("error_code", e.code())
+        w.field_str("error", e.plain_message())
+    } else {
+        w.key("error_code")
+        w.null()
+        w.key("error")
+        w.null()
+    }
+    w.key("items")
+    w.begin_array()
+    for item in idx.items {
+        zonda.doc.write_library_photo_item(item, mut w)
+    }
+    w.end_array()
+    w.key("cached_thumbs")
+    w.begin_object()
+    for sha in zonda.doc.sorted_keys(cached_thumbs) {
+        if cached_thumbs.get_view(sha) is .Some(path) {
+            w.field_str(sha, path)
+        }
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+fn encode_library_thumbnail_reply(item_id: str, sha256: str, path: str, cached: bool) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("item_id", item_id)
+    w.field_str("sha256", sha256)
+    w.field_str("path", path)
+    w.field_bool("cached", cached)
+    w.end_object()
+    w.finish()
+}
