@@ -69,6 +69,13 @@ test "the clock of an overlay comes from the whole ticks and not from the projec
         moving.set_clock(eff.sha256(), seconds * OV_SECOND)
         assert moving.uniform_params[3] == [phase, 0.0f32, 0.0, 0.0]
     }
+    // No number at all stands still, and never reaches the shader.
+    for wrong in [std.f32.NAN, std.f32.INFINITY, -std.f32.INFINITY] {
+        let moving = EvaluatedShaderPass.builtin("f", "light-leak", .LightLeak, ov_params(.LightLeak, 1.0))
+        moving.uniform_params[1][1] = wrong
+        moving.set_clock(BUILTIN_LIGHT_LEAK_SHA256, 5 * OV_SECOND)
+        assert moving.uniform_params[3] == [0.0f32, 0.0, 0.0, 0.0]
+    }
     // The other effects keep what is in there.
     let still = EvaluatedShaderPass.builtin("f", "vignette", .Vignette, [[1.0f32, 2.0, 3.0, 4.0], [0.0f32, 0.0, 0.0, 0.0], [0.0f32, 0.0, 0.0, 0.0], [5.0f32, 6.0, 7.0, 8.0]])
     still.set_clock(BUILTIN_VIGNETTE_SHA256, OV_SECOND)
@@ -148,10 +155,22 @@ test "overlays go one after the other, keep what is see-through, and bear any nu
                 let p: [[f32; 4]; 4] = [[wild, wild, wild, wild], [wild, wild, wild, wild], [wild, wild, wild, wild], [wild, wild, wild, wild]]
                 let a = gpu.render_frame_rgba(mut renderer, dir, ov_frame(std.i64.MAX, [EvaluatedShaderPass.builtin("f", eff.name(), eff, p)]))?
                 assert px_at(a, 0u32, 0u32) == [0u8, 0u8, 0u8, 255u8]
+                // Light only adds to the grey, and the strongest grain takes no more than this from it.
+                let seen = px_at(a, OV_W * 3 / 4, OV_H / 2)
+                assert seen[0] >= (if eff is .FilmGrain { 30u8 } else { 109u8 }) && seen[3] == 255u8
             }
         }
         renderer.release_gpu()
         gpu.close()
         rm_tree(dir)
+    }
+}
+
+test "a pass whose numbers are beyond an f32 is refused" {
+    for (number, taken) in [("0.5", true), ("3e38", true), ("1e40", false), ("-1e40", false)] {
+        let json = "{\"binding_id\":\"f\",\"shader_id\":\"film-grain\",\"kind\":\"filter\",\"expected_sha256\":\"$BUILTIN_FILM_GRAIN_SHA256\",\"source\":{\"storage\":\"inline\",\"wgsl\":\"\"},\"uniform_params\":[[0,0,0,0],[1,$number,0,0],[0,0,0,0],[0,0,0,0]]}"
+        let bytes = std.bytes.of_str(json)
+        let came = try parse_shader_pass_cursor(std.json.Cursor.new(bytes.view_of()))
+        if taken { assert came is .Ok(_) } else { assert came is .Err(RenderError.InvalidField { field: "shader.uniform_params", .. }) }
     }
 }

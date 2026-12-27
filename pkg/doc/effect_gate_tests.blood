@@ -29,6 +29,10 @@ test "effect_gate: all 12 zonda.data built-in effects classify by recomputed SHA
     let saw_vignette = false
     let saw_cube_lut = false
     let saw_agx = false
+    let saw_streaks = false
+    let saw_leak = false
+    let saw_grain = false
+    let saw_dust = false
     let saw_crossfade_cur = false
     let saw_crossfade_leg = false
     let saw_wipe_cur = false
@@ -92,6 +96,10 @@ test "effect_gate: all 12 zonda.data built-in effects classify by recomputed SHA
         if entry.sha256 == BUILTIN_VIGNETTE_SHA256 { saw_vignette = true }
         if entry.sha256 == BUILTIN_CUBE_LUT_SHA256 { saw_cube_lut = true }
         if entry.sha256 == BUILTIN_AGX_TONE_MAP_SHA256 { saw_agx = true }
+        if entry.sha256 == BUILTIN_MOTION_STREAKS_SHA256 { saw_streaks = true }
+        if entry.sha256 == BUILTIN_LIGHT_LEAK_SHA256 { saw_leak = true }
+        if entry.sha256 == BUILTIN_FILM_GRAIN_SHA256 { saw_grain = true }
+        if entry.sha256 == BUILTIN_DUST_PARTICLES_SHA256 { saw_dust = true }
         if entry.sha256 == BUILTIN_CROSSFADE_SHA256 { saw_crossfade_cur = true }
         if entry.sha256 == BUILTIN_CROSSFADE_LEGACY_020_SHA256 { saw_crossfade_leg = true }
         if entry.sha256 == BUILTIN_WIPE_HORIZONTAL_SHA256 { saw_wipe_cur = true }
@@ -102,6 +110,10 @@ test "effect_gate: all 12 zonda.data built-in effects classify by recomputed SHA
     assert saw_vignette
     assert saw_cube_lut
     assert saw_agx
+    assert saw_streaks
+    assert saw_leak
+    assert saw_grain
+    assert saw_dust
     assert saw_crossfade_cur
     assert saw_crossfade_leg
     assert saw_wipe_cur
@@ -437,5 +449,50 @@ test "effect_gate: timed transitions admit 0.2.0/0.3.0 legacy digests and skip c
     match bi_out.frame.layers[1] {
         .Image(img) => assert img.layer_id == "cb",
         _ => assert false,
+    }
+}
+
+/// A pass with this built-in shader, known by its digest or by its text.
+priv fn pass_of(id: str, by_text: bool) -> EvaluatedShaderPass {
+    let digest = zonda.data.builtin_effect_digest(id) ?? ""
+    let kind: ShaderKind = if id == "crossfade" { .Transition } else { .Filter }
+    EvaluatedShaderPass {
+        binding_id: "b", shader_id: "any-name", kind, expected_sha256: .None, uniform_params: [[0.0f32, 0.0, 0.0, 0.0], [0.0f32, 0.0, 0.0, 0.0], [0.0f32, 0.0, 0.0, 0.0], [0.0f32, 0.0, 0.0, 0.0]]
+        source: .Inline { wgsl: if by_text { zonda.data.builtin_effect_wgsl(id) ?? "" } else { "" } }
+        builtin_effect: if by_text { .None } else { classify_builtin_digest(digest, kind) }
+    }
+}
+
+test "a frame follows the time when a layer, a side of a transition or a matte has an overlay on it" {
+    let photo = EvaluatedVisualSource.Image(EvaluatedImageLayer { layer_id: "l", media_id: "m", asset_path: "assets/m.png", source_width: 8, source_height: 8, transform: Transform2D.identity(), opacity: 1.0f32 })
+    let empty = EvaluatedFrame {
+        time: zonda.time.ZERO, composition_id: "c", page_id: .None, canvas_width: 8, canvas_height: 8, output_width: 8, output_height: 8
+        background: ColorRgba.from_u8(0, 0, 0, 255), layers: []
+    }
+    assert !empty.follows_time()
+    for (id, follows) in [
+        ("motion-streaks", true), ("light-leak", true), ("film-grain", true), ("dust-particles", true)
+        ("color-grade", false), ("vignette", false), ("cube-lut", false), ("agx-tone-map", false)
+    ] {
+        for by_text in [false, true] {
+            let still = pass_of("vignette", by_text)
+            let filtered = EvaluatedLayer.Filtered(EvaluatedFilteredLayer { source: photo.clone(), filters: [still.clone(), pass_of(id, by_text)] })
+            let on_layer = empty.clone()
+            on_layer.layers = [filtered.clone()]
+            assert on_layer.follows_time() == follows
+            let on_matte = empty.clone()
+            on_matte.matte_sources = [EvaluatedMatteSource { layer: filtered }]
+            assert on_matte.follows_time() == follows
+            for first in [true, false] {
+                let with = EvaluatedTransitionInput { source: photo.clone(), filters: [pass_of(id, by_text)] }
+                let without = EvaluatedTransitionInput { source: photo.clone(), filters: [still.clone()] }
+                let between = empty.clone()
+                between.layers = [.Transition(EvaluatedTransitionLayer {
+                    transition_id: "t", from: if first { with.clone() } else { without.clone() }, to: if first { without } else { with }, shader: pass_of("crossfade", by_text)
+                    overlap_start: zonda.time.ZERO, overlap_duration: zonda.time.ZERO, elapsed_ticks: zonda.time.ZERO, progress_bps: 0u16, progress: 0.0f32
+                })]
+                assert between.follows_time() == follows
+            }
+        }
     }
 }

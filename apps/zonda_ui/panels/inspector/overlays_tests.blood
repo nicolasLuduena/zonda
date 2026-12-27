@@ -36,9 +36,9 @@ test "each overlay is put on, brings its numbers, and is taken off, on a layer i
         for id in ["motion-streaks", "light-leak", "film-grain", "dust-particles"] {
             press(mut s, "edit-effect-$id")?
             assert done(mut s)?.label.contains(effect_name(id, s.app.desk))
-            for r in OVERLAY_ROWS { assert has(mut s, "${r.key}-row") == (r.filter == id) }
+            for r in OVERLAY_ROWS { assert has(mut s, "${r.key}-row") == (r.filter == id && r.param != "speed") }
             for r in OVERLAY_ROWS {
-                if r.filter != id { continue }
+                if r.filter != id || r.param == "speed" { continue }
                 assert reads(mut s, "${r.key}-value") == r.shown(r.normal)
                 press(mut s, "${r.key}-inc")?
                 let _ = done(mut s)?
@@ -65,5 +65,78 @@ test "a seed is a whole number, and one from elsewhere stays in reach" {
         rework(mut s) { mut p => p.ext.insert(zonda.doc.SHADER_EFFECTS_EXT_NAMESPACE.clone(), ext.clone()) }
         let .Some(f) = overlay_on(project_of(s)?, on, "film-grain") else { assert false; return }
         assert f.params.lookup("seed") == .Some(.Float(kept)) && reads(mut s, "edit-grain-seed-value") == "${format_rounded_i64(kept)}"
+    }
+}
+
+test "a clip has the speed of an overlay too" {
+    let s = on_clip("track-vid", "clip-intro")?
+    let on = clip_at("track-vid", "clip-intro")
+    for (id, key) in [("motion-streaks", "edit-streaks-speed"), ("light-leak", "edit-leak-speed"), ("dust-particles", "edit-dust-speed")] {
+        press(mut s, "edit-effect-$id")?
+        let _ = done(mut s)?
+        press(mut s, "$key-dec")?
+        let _ = done(mut s)?
+        let .Some(f) = overlay_on(project_of(s)?, on, id) else { assert false; return }
+        assert f.params.lookup("speed") == .Some(.Float(0.9f32)) && reads(mut s, "$key-value") == "0.90×"
+    }
+}
+
+/// Puts this shader of the project in place of the one under the same name, and these numbers on what uses it.
+priv fn hand_written(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, on: Picked, id: str, wgsl: Option<str>, numbers: [(str, f32)]) fails { zonda.doc.DocError } {
+    let project = project_of(s)?
+    let .Some(ext) = zonda.doc.read_shader_effects_ext(project)? else { fail .InvalidField { field: "ext", reason: "no filter" } }
+    let .Some(asset) = ext.shaders.remove(id) else { fail .InvalidField { field: "shader", reason: "not there" } }
+    if wgsl is .Some(code) { asset.source = .Inline { wgsl: code.clone() }; asset.sha256 = .None }
+    // Whoever writes the file writes the bounds too.
+    for i in 0..asset.params.len() { asset.params[i].min = .None; asset.params[i].max = .None }
+    ext.shaders.insert(id.clone(), move asset)
+    let .Some(all) = every_filter(project, on) else { fail .InvalidField { field: "filter", reason: "not there" } }
+    for i in 0..all.len() { if all[i].shader_id == id { for (name, x) in numbers { all[i].params.insert(name.clone(), .Float(x)) } } }
+    if on is .Clip { composition_id, track_id, clip_id } { put_filters(mut ext.clip_filters, [composition_id.clone(), track_id.clone(), clip_id.clone()], move all) }
+    let next = project.clone()
+    zonda.doc.write_shader_effects_ext(mut next, ext)?
+    let value = next.ext.lookup(zonda.doc.SHADER_EFFECTS_EXT_NAMESPACE) ?? ""
+    rework(mut s) { mut p => p.ext.insert(zonda.doc.SHADER_EFFECTS_EXT_NAMESPACE.clone(), value.clone()) }
+}
+
+test "numbers beyond the bounds read as they are drawn, and any press brings them back" {
+    let on = clip_at("track-vid", "clip-intro")
+    for (key, param, sign, after) in [
+        ("edit-streaks-seed", "seed", "dec", 65_534.0f32), ("edit-streaks-seed", "seed", "inc", 65_535.0), ("edit-streaks-strength", "strength", "dec", 0.9)
+        ("edit-streaks-strength", "strength", "inc", 1.0), ("edit-streaks-speed", "speed", "dec", 3.9), ("edit-streaks-speed", "speed", "inc", 4.0)
+        ("edit-streaks-angle", "angle", "inc", -165.0)
+    ] {
+        let s = on_clip("track-vid", "clip-intro")?
+        press(mut s, "edit-effect-motion-streaks")?
+        let _ = done(mut s)?
+        hand_written(mut s, on, "motion-streaks", .None, [("seed", 70_000.0f32), ("strength", 1.0e30), ("speed", 1.0e30), ("angle", -1.0e30)])?
+        assert reads(mut s, "edit-streaks-seed-value") == "65535" && reads(mut s, "edit-streaks-strength-value") == "100%"
+        assert reads(mut s, "edit-streaks-speed-value") == "4.00×" && reads(mut s, "edit-streaks-angle-value") == "-180°"
+        press(mut s, "$key-$sign")?
+        let _ = done(mut s)?
+        let .Some(f) = overlay_on(project_of(s)?, on, "motion-streaks") else { assert false; return }
+        let .Some(.Float(now)) = f.params.lookup(param) else { assert false; return }
+        assert std.f32.abs(now - after) < 0.001
+    }
+}
+
+test "a shader of somebody else under the name of an overlay is not that overlay, and stays as it is" {
+    let on = clip_at("track-vid", "clip-intro")
+    for wgsl in ["${zonda.data.builtin_effect_wgsl("motion-streaks") ?? ""} ", zonda.data.builtin_effect_wgsl("film-grain") ?? ""] {
+        let s = on_clip("track-vid", "clip-intro")?
+        press(mut s, "edit-effect-motion-streaks")?
+        let _ = done(mut s)?
+        assert has(mut s, "edit-streaks-strength-row")
+        hand_written(mut s, on, "motion-streaks", .Some(wgsl.clone()), [])?
+        assert !has(mut s, "edit-streaks-strength-row") && !effects_on(project_of(s)?, on).contains("motion-streaks")
+        assert make(.Effect { id: "motion-streaks", on: true }, on, s.app.desk) is .None
+        assert make(.FilterNumber { dial: .Overlay(.StreakSpeed), value: 2.0 }, on, s.app.desk) is .None
+        // Another effect goes beside it.
+        press(mut s, "edit-effect-film-grain")?
+        let _ = done(mut s)?
+        let .Some(ext) = zonda.doc.read_shader_effects_ext(project_of(s)?)? else { assert false; return }
+        assert ext.shaders.get_view("motion-streaks") is .Some(a) && a.source == .Inline { wgsl: wgsl.clone() }
+        let .Some(all) = every_filter(project_of(s)?, on) else { assert false; return }
+        assert all.len() == 2
     }
 }
