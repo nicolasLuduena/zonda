@@ -136,10 +136,12 @@ test "transcript span and silence argument parsers" {
     assert (try parse_silence_arg("-1")) is .Err(CliError.InvalidTranscriptCutArg { .. })
 }
 
-test "L2 export and render-frame validate flags and PDF refusal" {
+test "L2 export and render-frame validate flags and run multipage PDF export" {
     assert (try select_export_format(false, false, false, false, false))
         is .Err(CliError.MissingExportFormat)
     assert (try select_export_format(true, true, false, false, false))
+        is .Err(CliError.MultipleExportFormats)
+    assert (try select_export_format(true, false, false, true, false))
         is .Err(CliError.MultipleExportFormats)
     assert select_export_format(true, false, false, false, false)? is .Png
     assert select_export_format(false, true, false, false, false)? is .Jpg
@@ -147,15 +149,112 @@ test "L2 export and render-frame validate flags and PDF refusal" {
     assert select_export_format(false, false, false, true, false)? is .Pdf
     assert select_export_format(false, false, false, false, true)? is .Mp4
 
-    // The PDF refusal message is exact and says "in this version".
-    assert CliError.message(CliError.UnsupportedFeature { feature: "PDF export" })
-        == "PDF export is not supported in this version"
-
     assert (try validate_render_frame_args(-1i64, false, false))
         is .Err(CliError.Doc(_))
     assert (try validate_render_frame_args(0i64, true, true))
         is .Err(CliError.ConflictingRenderTarget)
     assert (try validate_render_frame_args(0i64, false, false)) is .Ok(_)
+
+    // End-to-end `zonda export --pdf` on a 3-page static composition with distinct page sizes.
+    provide {
+        std.sys.Host,
+        export.NoopExportControl(),
+        export.ExportFastFfi,
+        frames.FramesFfi,
+        mix.MixFfi,
+        encode.EncodeFfi,
+        render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles,
+        std.Unsafe
+    } {
+        let td = std.r#test.TempDir.with_prefix("zonda_cli_pdf")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let proj_dir = std.path.join(td.path(), "deck")
+        std.sys.Fs.make_dir_all(proj_dir)?
+        let proj = zonda.doc.Project.new("CLI PDF", "2026-12-26T00:00:00Z")?
+        proj.compositions.insert("comp-carousel", zonda.doc.Composition {
+            id: "comp-carousel",
+            name: "Carousel",
+            body: .Static {
+                pages: [
+                    zonda.doc.Page {
+                        id: "p1", name: "Slide 1", width: 64u32, height: 48u32,
+                        background: zonda.doc.ColorRgba.from_u8(210u8, 50u8, 40u8, 255u8),
+                        layers: [],
+                    },
+                    zonda.doc.Page {
+                        id: "p2", name: "Slide 2", width: 80u32, height: 60u32,
+                        background: zonda.doc.ColorRgba.from_u8(40u8, 190u8, 70u8, 255u8),
+                        layers: [],
+                    },
+                    zonda.doc.Page {
+                        id: "p3", name: "Slide 3", width: 48u32, height: 96u32,
+                        background: zonda.doc.ColorRgba.from_u8(40u8, 70u8, 210u8, 255u8),
+                        layers: [],
+                    },
+                ],
+            },
+        })
+        proj.deliverables.insert("deliv-carousel", zonda.doc.Deliverable {
+            id: "deliv-carousel",
+            name: "Carousel",
+            composition_id: "comp-carousel",
+            format: .Pdf,
+            width: 64u32,
+            height: 48u32,
+            copy_docs: [],
+        })
+        let _ = zonda.doc.save_project_dir(proj_dir, proj)?
+
+        // Traversal --out fails cleanly before creating `exports/`.
+        let trav = try run_export(
+            false, false, false, true, false,
+            proj_dir,
+            .Some("deliv-carousel"),
+            .None,
+            .Some("../escape.pdf"),
+            .None,
+            false,
+        )
+        assert trav is .Err(CliError.Export(export.ExportError.Doc(zonda.doc.DocError.PathTraversal { .. })))
+        assert !std.sys.Fs.exists(std.path.join(proj_dir, zonda.doc.EXPORTS_DIR_NAME))?
+
+        // Default multi-page PDF export creates `<project>/exports/deliv-carousel.pdf`.
+        run_export(
+            false, false, false, true, false,
+            proj_dir,
+            .None,
+            .None,
+            .None,
+            .None,
+            false,
+        )?
+        let pdf_path = std.path.join(std.path.join(proj_dir, zonda.doc.EXPORTS_DIR_NAME), "deliv-carousel.pdf")
+        assert std.sys.Fs.exists(pdf_path)?
+        let info = render.inspect_pdf_bytes(std.sys.Fs.read(pdf_path)?.view_of())?
+        assert info.version == "1.4" && info.page_count == 3u64 && info.pages.len() == 3u64
+        assert info.pages[0].width_pt == 64u32 && info.pages[0].height_pt == 48u32
+            && info.pages[0].image_width == 64u32 && info.pages[0].image_height == 48u32
+        assert info.pages[1].width_pt == 80u32 && info.pages[1].height_pt == 60u32
+            && info.pages[1].image_width == 80u32 && info.pages[1].image_height == 60u32
+        assert info.pages[2].width_pt == 48u32 && info.pages[2].height_pt == 96u32
+            && info.pages[2].image_width == 48u32 && info.pages[2].image_height == 96u32
+
+        // Explicit --out and --out-dir with --json.
+        let custom_dir = std.path.join(td.path(), "custom-out")
+        run_export(
+            false, false, false, true, false,
+            proj_dir,
+            .Some("deliv-carousel"),
+            .None,
+            .Some("deck.pdf"),
+            .Some(custom_dir.clone()),
+            true,
+        )?
+        let custom_pdf = std.path.join(custom_dir, "deck.pdf")
+        assert std.sys.Fs.exists(custom_pdf)?
+        assert render.inspect_pdf_bytes(std.sys.Fs.read(custom_pdf)?.view_of())?.page_count == 3u64
+    }
 }
 
 test "absolutize_validated rejects traversal and debug spellings match Rust" {

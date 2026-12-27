@@ -1,0 +1,82 @@
+// Translated from `crates/zonda-render/src/pdf.rs` tests plus bounds and error-path tests.
+namespace zonda.picture
+
+priv fn solid_pdf_page(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) -> RgbaImageBuffer fails { PictureError } {
+    let count = w.to_u64() * h.to_u64()
+    let pixels: Vec<u8> = Vec.with_capacity(count * 4u64)
+    for _ in 0u64..count {
+        pixels.push(r)
+        pixels.push(g)
+        pixels.push(b)
+        pixels.push(a)
+    }
+    RgbaImageBuffer.new(w, h, move pixels)?
+}
+
+test "encode_and_inspect_multipage_pdf_preserves_order_and_dimensions" {
+    let pages: Vec<RgbaImageBuffer> = [
+        solid_pdf_page(64u32, 48u32, 220u8, 40u8, 40u8, 255u8)?,
+        solid_pdf_page(80u32, 60u32, 40u8, 200u8, 60u8, 255u8)?,
+        solid_pdf_page(48u32, 96u32, 40u8, 60u8, 220u8, 255u8)?,
+    ]
+    let pdf = encode_pdf_bytes(pages)?
+    let info = inspect_pdf_bytes(pdf.view_of())?
+    assert info.version == "1.4"
+    assert info.page_count == 3u64
+    assert info.pages == [
+        PdfPageInfo { width_pt: 64u32, height_pt: 48u32, image_width: 64u32, image_height: 48u32 },
+        PdfPageInfo { width_pt: 80u32, height_pt: 60u32, image_width: 80u32, image_height: 60u32 },
+        PdfPageInfo { width_pt: 48u32, height_pt: 96u32, image_width: 48u32, image_height: 96u32 },
+    ]
+
+    // Deterministic output: re-encoding produces byte-for-byte identical PDF.
+    let pdf2 = encode_pdf_bytes(pages)?
+    assert pdf == pdf2
+}
+
+test "encode_pdf_bytes_with_quality_and_from_jpegs_match_structure_and_validate_inputs" {
+    let page = solid_pdf_page(32u32, 24u32, 180u8, 120u8, 60u8, 255u8)?
+    let pages: Vec<RgbaImageBuffer> = [page]
+    let high = encode_pdf_bytes_with_quality(pages, 98u8)?
+    let small = encode_pdf_bytes_with_quality(pages, 75u8)?
+    assert inspect_pdf_bytes(high.view_of())?.page_count == 1u64
+    assert inspect_pdf_bytes(small.view_of())?.page_count == 1u64
+
+    assert (try encode_pdf_bytes_with_quality(pages, 0u8)) is .Err(.ImageEncode { .. })
+    assert (try encode_pdf_bytes_with_quality(pages, 101u8)) is .Err(.ImageEncode { .. })
+
+    let bad_jpeg: Vec<PdfEncodedPage> = [PdfEncodedPage {
+        width: 16u32,
+        height: 16u32,
+        jpeg_bytes: [0x00u8, 0x01u8].to_vec(),
+    }]
+    assert (try encode_pdf_from_jpegs(bad_jpeg)) is .Err(.ImageEncode { .. })
+
+    let zero_dim: Vec<PdfEncodedPage> = [PdfEncodedPage {
+        width: 0u32,
+        height: 16u32,
+        jpeg_bytes: [0xFFu8, 0xD8u8].to_vec(),
+    }]
+    assert (try encode_pdf_from_jpegs(zero_dim)) is .Err(.InvalidDimensions { .. })
+}
+
+test "encode_pdf_rejects_empty_and_overlimit_pages_and_inspect_rejects_garbage" {
+    let empty: Vec<RgbaImageBuffer> = []
+    assert (try encode_pdf_bytes(empty)) is .Err(.ImageEncode { .. })
+
+    let too_many: Vec<PdfEncodedPage> = Vec.with_capacity(MAX_PDF_PAGES + 1u64)
+    for _ in 0u64..(MAX_PDF_PAGES + 1u64) {
+        too_many.push(PdfEncodedPage {
+            width: 8u32,
+            height: 8u32,
+            jpeg_bytes: [0xFFu8, 0xD8u8].to_vec(),
+        })
+    }
+    assert (try encode_pdf_from_jpegs(too_many)) is .Err(.ImageEncode { .. })
+
+    assert (try inspect_pdf_bytes(b"")) is .Err(.ImageDecode { .. })
+    assert (try inspect_pdf_bytes(b"not a pdf")) is .Err(.ImageDecode { .. })
+    assert (try inspect_pdf_bytes(b"%PDF-1.4\ntruncated")) is .Err(.ImageDecode { .. })
+    assert (try inspect_pdf_bytes(b"%PDF-\nstartxref\n0\n%%EOF\n")) is .Err(.ImageDecode { .. })
+    assert (try inspect_pdf_bytes(b"%PDF-1.4\nstartxref\n99999\n%%EOF\n")) is .Err(.ImageDecode { .. })
+}

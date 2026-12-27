@@ -290,7 +290,7 @@ export-profile-jpg-desc = Small files for photos, accepted everywhere.
 export-profile-webp-label = WebP
 export-profile-webp-desc = Smallest files, for websites.
 export-profile-pdf-label = PDF
-export-profile-pdf-desc = Multi-page vector/print PDF
+export-profile-pdf-desc = One document with all pages, ready to share or print.
 export-start-button = Pick something to export
 export-start-selected-button = Export { $count } things
 export-jobs-heading = Your files
@@ -1229,6 +1229,7 @@ r5-export-start-pictures = { $count ->
     [one] Export the picture
    *[other] Export { $count } pictures
 }
+r5-export-start-pdf = Export as PDF
 r5-export-under-way = It is being made, see below
 r5-export-beside = This makes a new file. The ones you have stay as they are.
 r5-export-copy-why = Copy the details
@@ -1594,7 +1595,7 @@ settings-export-folder-own = In the exports folder of each project
 settings-export-folder-pick = Choose where exports go
 settings-export-folder-failed = Exports can’t go there. Choose another folder.
 settings-export-quality = Quality
-settings-export-quality-about = For videos and JPG pictures. Better quality makes larger files.
+settings-export-quality-about = For videos, JPG pictures, and PDFs. Better quality makes larger files.
 settings-export-quality-words = export, compression, file size, video, JPG, social
 export-quality-high = Best
 export-quality-social = For sharing
