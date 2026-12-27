@@ -156,6 +156,12 @@ remove_installed_files() (
       "share/doc/${PKG_NAME}/LICENSE"
       "share/doc/${PKG_NAME}/THIRD-PARTY-NOTICES.md"
       share/doc/"${PKG_NAME}"/LICENSE-*.txt
+      "share/doc/${PKG_NAME}/BLOOD-LICENSE.txt"
+      "share/doc/${PKG_NAME}/BLOOD-THIRD-PARTY-NOTICES.md"
+      "share/doc/${PKG_NAME}/UNICODE-LICENSE.txt"
+      "share/doc/${PKG_NAME}/LICENSES-MANIFEST.md"
+      "share/doc/${PKG_NAME}/LICENSES-MANIFEST.json"
+      "share/doc/${PKG_NAME}/FFMPEG-BUILD-INFO.txt"
     )
   fi
   for file in "${files[@]}" "${FILE_LIST}"; do
