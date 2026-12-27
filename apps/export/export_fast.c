@@ -1,13 +1,13 @@
 // Fast BGRA8->RGBA8 readback conversion (bit-exact with `crates/zonda-render/src/offscreen.rs`)
-// and Linux RSS / monotonic timing helpers for `apps/export`.
-#define _GNU_SOURCE
+// and cross-platform RSS / monotonic timing helpers for `apps/export`.
 #pragma STDC FP_CONTRACT OFF
+
+#include "../platform_compat.h"
 
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#include <time.h>
 
 static inline uint8_t float_to_u8(float v) {
     if (v < 0.0f) v = 0.0f;
@@ -70,37 +70,14 @@ int32_t export_bgra8_unpremultiply_to_rgba8(
     return 0;
 }
 
-static int64_t read_proc_status_kb(const char *field_prefix) {
-    FILE *f = fopen("/proc/self/status", "re");
-    if (!f) return -1;
-    char line[256];
-    size_t plen = strlen(field_prefix);
-    int64_t value = -1;
-    while (fgets(line, sizeof(line), f)) {
-        if (strncmp(line, field_prefix, plen) == 0) {
-            unsigned long long kb = 0;
-            if (sscanf(line + plen, "%llu", &kb) == 1) {
-                value = (int64_t)kb;
-            }
-            break;
-        }
-    }
-    fclose(f);
-    return value;
-}
-
 int64_t export_vmrss_kb(void) {
-    return read_proc_status_kb("VmRSS:");
+    return zonda_vmrss_kb();
 }
 
 int64_t export_vmhwm_kb(void) {
-    return read_proc_status_kb("VmHWM:");
+    return zonda_vmhwm_kb();
 }
 
 uint64_t export_monotonic_ns(void) {
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
-        return 0;
-    }
-    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+    return zonda_mono_ns();
 }

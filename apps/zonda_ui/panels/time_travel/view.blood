@@ -42,7 +42,7 @@ pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
 
                 v.col("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                     view_drawer_header(mut v, drawer_title, desk)
-                    view_undo_redo_bar(mut v, desk)
+                    view_undo_redo_bar(mut v, s, desk)
                     view_create_section(mut v, s, desk)
                     view_filter_bar(mut v, s, desk)
                     view_news(mut v, s, desk)
@@ -98,7 +98,7 @@ priv fn view_history_action_btn(
     }
 }
 
-priv fn view_undo_redo_bar(mut v: ui.View<Msg>, desk: zonda_ui.Desk) {
+priv fn view_undo_redo_bar(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
     let t = desk.theme
     let rev_value: u64 = if desk.mirror is .Some(m) { m.revision } else { 0 }
     let rev_args = zonda.i18n.Args.new()
@@ -112,7 +112,7 @@ priv fn view_undo_redo_bar(mut v: ui.View<Msg>, desk: zonda_ui.Desk) {
             "time-travel-undo-btn",
             desk.say("cmd-edit-undo-title"),
             "Ctrl+Z",
-            desk.is_command_enabled("edit.undo"),
+            !s.restore_in_flight && desk.is_command_enabled("edit.undo"),
             t,
             Msg.Undo,
         )
@@ -121,7 +121,7 @@ priv fn view_undo_redo_bar(mut v: ui.View<Msg>, desk: zonda_ui.Desk) {
             "time-travel-redo-btn",
             desk.say("cmd-edit-redo-title"),
             "Ctrl+Shift+Z",
-            desk.is_command_enabled("edit.redo"),
+            !s.restore_in_flight && desk.is_command_enabled("edit.redo"),
             t,
             Msg.Redo,
         )
@@ -173,14 +173,21 @@ priv fn view_filter_bar(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
     }
 }
 
+/// From here, the command bar or the chat.
+priv fn is_restoring(s: State, desk: zonda_ui.Desk) -> bool { s.restore_in_flight || desk.is_restoring }
+
 /// What came of the last thing that was done here, and why nobody can go back right now.
 priv fn view_news(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
-    if s.error is .None && s.notice is .None && !desk.ai_works { return }
+    if s.error is .None && s.notice is .None && !desk.ai_works && !is_restoring(s, desk) { return }
     v.col("news", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_XS, style: v.style(ui.Style { pad: ui.Insets { left: zonda_ui.PANE_PAD, right: zonda_ui.PANE_PAD, top: kit.SPACE_SM } }) }) { mut v =>
         if s.error is .Some(err_msg) {
             zonda_ui.banner(mut v, "time-travel-error-banner", .Error, err_msg, CONTENT_W, desk, text_msg)
         } else if s.notice is .Some(notice_msg) {
             zonda_ui.banner(mut v, "time-travel-notice", .Success, notice_msg, CONTENT_W, desk, text_msg)
+        }
+        if is_restoring(s, desk) {
+            v.text_box("time-travel-restoring", desk.say("time-travel-restoring"), .Fill, .Hug, v.style(ui.Style { font: kit.font_small(), color: .Some(desk.theme.text_secondary), pad: ui.Insets.xy(zonda_ui.WORDS_IN, 0.0) }))
+            probe.name(mut v, "time-travel-restoring")
         }
         if desk.ai_works {
             v.text_box("time-travel-waits", desk.say("time-travel-err-agent-running"), .Fill, .Hug, v.style(ui.Style { font: kit.font_small(), color: .Some(desk.theme.text_secondary), pad: ui.Insets.xy(zonda_ui.WORDS_IN, 0.0) }))
@@ -210,7 +217,7 @@ priv fn view_snapshot_list(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
         if first > 0 { v.spacer("above", .Fill, .Fixed { pt: first.to_f32() * ROW_STEP }) }
         for idx in first..end {
             let snap = s.snapshots[matching[idx]]
-            view_version(mut v, idx, snap, s.words(snap, desk), s.selected_snapshot_id is .Some(id) && id == snap.snapshot_id, desk)
+            view_version(mut v, idx, snap, s.words(snap, desk), s.selected_snapshot_id is .Some(id) && id == snap.snapshot_id, is_restoring(s, desk), desk)
         }
         if end < count { v.spacer("below", .Fill, .Fixed { pt: (count - end).to_f32() * ROW_STEP }) }
 
@@ -223,8 +230,10 @@ priv fn view_snapshot_list(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
     }
 }
 
-priv fn view_version(mut v: ui.View<Msg>, idx: u64, snap: TimeTravelSnapshot, words: VersionWords, is_selected: bool, desk: zonda_ui.Desk) {
+priv fn view_version(mut v: ui.View<Msg>, idx: u64, snap: TimeTravelSnapshot, words: VersionWords, is_selected: bool, restoring: bool, desk: zonda_ui.Desk) {
     let t = desk.theme
+    // Nobody can go back now.
+    let waits = desk.ai_works || restoring
     let rev = zonda.i18n.Args.new()
     rev.text("rev", "${snap.revision}")
     let exact = if zonda_ui.seconds_of(snap.created_at) is .Some(at) { zonda_ui.exact_time(at, desk) } else { snap.created_at.clone() }
@@ -239,19 +248,19 @@ priv fn view_version(mut v: ui.View<Msg>, idx: u64, snap: TimeTravelSnapshot, wo
 
         let key = "time-travel-restore-$idx"
         let look = kit.row_style(t, is_selected)
-        if desk.ai_works { look.hover_bg = look.bg }
+        if waits { look.hover_bg = look.bg }
         v.col(key, ui.Box { w: .Fill, h: .Fixed { pt: ROW_H }, gap: kit.SPACE_HAIR, justify: .Center, style: v.style(look) }) { mut v =>
-            if desk.ai_works { v.describe(ui.DISABLED, "") } else { v.on_click(Msg.Restore(snap.snapshot_id.clone())) }
+            if waits { v.describe(ui.DISABLED, "") } else { v.on_click(Msg.Restore(snap.snapshot_id.clone())) }
             probe.name(mut v, key)
             probe.note(mut v, .Role, "button")
             probe.note(mut v, .Label, desk.say_about("versions-go-back-to", "name", words.title))
             // Not a tip: it would cover the next version, and the canvas already shows this one.
-            probe.note(mut v, .Description, desk.say(if desk.ai_works { "time-travel-err-agent-running" } else { "time-travel-restore-tooltip" }))
-            if is_selected && !desk.ai_works { v.describe(ui.SELECTABLE | ui.SELECTED, "") }
+            probe.note(mut v, .Description, desk.say(if desk.ai_works { "time-travel-err-agent-running" } else if restoring { "time-travel-restoring" } else { "time-travel-restore-tooltip" }))
+            if is_selected && !waits { v.describe(ui.SELECTABLE | ui.SELECTED, "") }
 
             let label_font = kit.sans(kit.TYPE_UI_PT, if is_selected { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
             let shown = zonda_ui.cut(mut v, words.title, label_font, room)
-            v.text_box("time-travel-label-$idx", shown, .Fill, .Hug, v.style(ui.Style { font: label_font, color: .Some(if desk.ai_works { t.text_secondary } else { t.text_primary }) }))
+            v.text_box("time-travel-label-$idx", shown, .Fill, .Hug, v.style(ui.Style { font: label_font, color: .Some(if waits { t.text_disabled } else { t.text_primary }) }))
             probe.name(mut v, "time-travel-label-$idx")
             if shown != words.title { probe.note(mut v, .Label, words.title) }
 
@@ -262,15 +271,15 @@ priv fn view_version(mut v: ui.View<Msg>, idx: u64, snap: TimeTravelSnapshot, wo
                 v.row("time-travel-kind-$idx", ui.Box { w: .Hug, h: .Hug, align: .Center }) { mut v =>
                     probe.name(mut v, "time-travel-kind-$idx")
                     probe.note(mut v, .Label, words.by)
-                    zonda_ui.unbroken(mut v, "text", words.by, small, v.style(ui.Style { font: small, color: .Some(t.text_secondary) }))
+                    zonda_ui.unbroken(mut v, "text", words.by, small, v.style(ui.Style { font: small, color: .Some(if waits { t.text_disabled } else { t.text_secondary }) }))
                 }
-                zonda_ui.line(mut v, "time-travel-time-$idx", words.when, small, t.text_muted, std.num.max(room - by_w - kit.SPACE_SM, 20.0))
+                zonda_ui.line(mut v, "time-travel-time-$idx", words.when, small, if waits { t.text_disabled } else { t.text_muted }, std.num.max(room - by_w - kit.SPACE_SM, 20.0))
                 probe.name(mut v, "time-travel-time-$idx")
                 probe.note(mut v, .Description, exact)
                 probe.note(mut v, .Help, exact)
             }
         }
-        if !desk.ai_works { zonda_ui.while_pointed(mut v, desk, Msg.Point(snap.snapshot_id.clone()), .Leave) }
+        if !waits { zonda_ui.while_pointed(mut v, desk, Msg.Point(snap.snapshot_id.clone()), .Leave) }
         kit.button(mut v, "time-travel-compare-$idx", compare, zonda_ui.QUIET, t, Msg.Compare(snap.snapshot_id.clone()))
         probe.note(mut v, .Help, desk.say("versions-compare-tooltip"))
         probe.note(mut v, .Description, words.title)
