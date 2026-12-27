@@ -281,7 +281,22 @@ test "top-level manifest probes match Rust serde probe rules" {
 
     // Caption styles probe
     assert looks_like_caption_style_manifest(std.bytes.of_str("{\"caption_styles\":[]}"), lim)
+    assert looks_like_caption_style_manifest(std.bytes.of_str("{\"id\":\"x\",\"caption_styles\":[1],\"extra\":true}"), lim)
+    assert looks_like_caption_style_manifest(std.bytes.of_str("{\"caption_styles\":123}"), lim)
     assert !looks_like_caption_style_manifest(std.bytes.of_str("{\"caption_styles\":null}"), lim)
+    assert !looks_like_caption_style_manifest(std.bytes.of_str("{\"platform_presets\":[]}"), lim)
+    assert !looks_like_caption_style_manifest(std.bytes.of_str("{\"caption_styles\":[],\"caption_styles\":[]}"), lim)
+    assert !looks_like_caption_style_manifest(std.bytes.of_str("{\"caption_styles\":[]} trailing"), lim)
+    assert !looks_like_caption_style_manifest(std.bytes.of_str("{\"caption_styles\":[],\"bad\":}"), lim)
+    assert !looks_like_caption_style_manifest(std.bytes.of_str("[]"), lim)
+    let tiny = PluginParseLimits { max_bytes: 10u64, max_depth: 1u64, max_files: 4u64, max_skill_bytes: 64u64 }
+    assert !looks_like_caption_style_manifest(std.bytes.of_str("{\"caption_styles\":[]}"), tiny)
+    assert !looks_like_caption_style_manifest(
+        std.bytes.of_str("{\"caption_styles\":[[]]}"),
+        PluginParseLimits { max_bytes: 256u64, max_depth: 1u64, max_files: 4u64, max_skill_bytes: 64u64 },
+    )
+    let bad_utf8: Vec<u8> = [0x7Bu8, 0xFFu8, 0x7Du8]
+    assert !looks_like_caption_style_manifest(bad_utf8.view_of(), lim)
 
     // Shader pack probe
     assert looks_like_shader_pack_manifest(std.bytes.of_str("{\"shaders\":[]}"), lim)
@@ -314,6 +329,57 @@ test "caption styles global top-level file and non-regular manifest files" {
         assert k.plugin_id == "user.top.cs"
         assert k.preset.name == "Top Karaoke"
         assert test_has_warning_code(reg.warnings(), .InvalidManifest)
+    }
+}
+
+test "caption styles tier precedence, top-level plugins json, and adversarial symlink warnings" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.test.TempDir.with_prefix("zonda-plugins-cs-prec")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let global_cfg = std.path.join(tmp.path(), "global")
+        let project_dir = std.path.join(tmp.path(), "project")
+        let global_pack = std.path.join(std.path.join(global_cfg, PLUGINS_DIR_NAME), "global-cs")
+        let project_pack = std.path.join(std.path.join(project_dir, PLUGINS_DIR_NAME), "project-cs")
+        std.sys.Fs.make_dir_all(global_pack)?
+        std.sys.Fs.make_dir_all(project_pack)?
+
+        test_write_text(
+            std.path.join(global_pack, CAPTION_STYLE_MANIFEST_FILE_NAME),
+            sample_caption_style_json("user.global.cs", "karaoke", "Global Karaoke"),
+        )?
+        test_write_text(
+            std.path.join(std.path.join(global_cfg, PLUGINS_DIR_NAME), "top-level.json"),
+            sample_caption_style_json("user.top.cs", "top-style", "Top Style"),
+        )?
+
+        let reg_global = PluginRegistry.discover(.Some(global_cfg.clone()), .Some(project_dir.clone()))?
+        assert reg_global.warnings().is_empty()
+        let .Some(gk) = reg_global.caption_style("karaoke") else { assert false; return () }
+        assert gk.source == .Global && gk.preset.name == "Global Karaoke"
+        assert reg_global.caption_style("top-style") is .Some(_)
+
+        // Project-local overrides global
+        test_write_text(
+            std.path.join(project_pack, CAPTION_STYLE_MANIFEST_FILE_NAME),
+            sample_caption_style_json("proj.local.cs", "karaoke", "Project Karaoke"),
+        )?
+        // Symlink escape outside plugins root emits PathTraversal warning without breaking builtins
+        let outside = std.path.join(tmp.path(), "outside-cs.json")
+        test_write_text(outside, sample_caption_style_json("escape.cs", "escaped", "Escaped"))?
+        let escape_dir = std.path.join(std.path.join(project_dir, PLUGINS_DIR_NAME), "escape-cs")
+        std.sys.Fs.make_dir_all(escape_dir)?
+        let sym_ok = match try std.sys.Fs.symlink(outside, std.path.join(escape_dir, CAPTION_STYLE_MANIFEST_FILE_NAME)) {
+            .Ok(_) => true,
+            .Err(e) => if std.os.target() is .Windows { false } else { fail e },
+        }
+
+        let reg_proj = PluginRegistry.discover(.Some(global_cfg), .Some(project_dir))?
+        let .Some(pk) = reg_proj.caption_style("karaoke") else { assert false; return () }
+        assert pk.source == .ProjectLocal && pk.preset.name == "Project Karaoke"
+        assert reg_proj.caption_style("escaped") is .None
+        if sym_ok {
+            assert test_has_warning_code(reg_proj.warnings(), .PathTraversal)
+        }
     }
 }
 
