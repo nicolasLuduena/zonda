@@ -487,3 +487,80 @@ test "a tool's program is a plain name or an absolute path" {
     for good in ["bloodshot", "whisper-cli", "tool.v2", "/opt/my tools/bloodshot"] { validate_tool_binary(good)? }
     for bad in ["./bloodshot", "bin/bloodshot", "scripts/bloodshot", "bin\\bloodshot", ".\\bloodshot", "bloodshot/", "../bloodshot"] { assert (try validate_tool_binary(bad)).is_err() }
 }
+
+test "body_template rejects spoofed brace-wrapped literals in sensitive keys" {
+    let bad_bodies: Vec<str> = [
+        "{\"api_key\":\"{x}raw-literal-secret}\",\"prompt\":\"{prompt}\"}",
+        "{\"auth_token\":\"{a}my-raw-api-key{b}\",\"prompt\":\"{prompt}\"}",
+        "{\"password\":\"{}\",\"prompt\":\"{prompt}\"}",
+        "{\"api_key\":\"{ }\",\"prompt\":\"{prompt}\"}",
+        "{\"api_key\":\"{Bearer raw-token}\",\"prompt\":\"{prompt}\"}",
+        "{\"api_key\":\"{secret:not-dollar}\",\"prompt\":\"{prompt}\"}",
+        "{\"api_key\":\"my-hardcoded-literal-key-$${secret:DUMMY}\",\"prompt\":\"{prompt}\"}",
+        "{\"auth_token\":\"raw-prefix-$${env:DUMMY}\",\"prompt\":\"{prompt}\"}",
+        "{\"api_key\":[\"my-hardcoded-key\"],\"prompt\":\"{prompt}\"}",
+        "{\"auth\":{\"nested\":\"my-hardcoded-key\"},\"prompt\":\"{prompt}\"}",
+        "{\"credentials\":{\"items\":[\"my-hardcoded-key\"]},\"prompt\":\"{prompt}\"}",
+    ]
+    for raw in bad_bodies {
+        let cfg = sample_http_cfg("https://api.example.com/v1/submit", "https://api.example.com/v1/jobs/{job_id}")
+        cfg.submit.body_template = parse_json_val(raw)
+        assert (try cfg.validate(HttpEndpointPolicy.strict())) is .Err(.InvalidField { field: "media_tool.backend.submit.body_template", .. })
+    }
+
+    let ok_bodies: Vec<str> = [
+        "{\"api_key\":\"{api_key_param}\",\"prompt\":\"{prompt}\"}",
+        "{\"api_key\":\"$${secret:MY_API_KEY}\",\"prompt\":\"{prompt}\"}",
+        "{\"api_key\":\"Bearer $${secret:MY_API_KEY}\",\"prompt\":\"{prompt}\"}",
+        "{\"auth_token\":\"$${env:MY_AUTH_TOKEN}\",\"prompt\":\"{prompt}\"}",
+        "{\"api_key\":[\"$${secret:KEY_1}\",\"{alt_key}\"],\"prompt\":\"{prompt}\"}",
+        "{\"auth\":{\"token_val\":\"$${secret:MY_TOKEN}\"},\"max_tokens\":1024,\"prompt\":\"{prompt}\"}",
+    ]
+    for raw in ok_bodies {
+        let cfg = sample_http_cfg("https://api.example.com/v1/submit", "https://api.example.com/v1/jobs/{job_id}")
+        cfg.submit.body_template = parse_json_val(raw)
+        cfg.validate(HttpEndpointPolicy.strict())?
+    }
+}
+
+test "general and legacy args_template reject stray closing braces before placeholders" {
+    let bad_general: Vec<Vec<str>> = [
+        ["--prompt", "x } {prompt}"],
+        ["--prompt", "{prompt} } {seed}"],
+        ["--prompt", "x } {"],
+    ]
+    for args in bad_general {
+        let cfg = SubprocessBackendConfig {
+            binary: "tool-bin",
+            args_template: args.clone(),
+            env: Map.new(),
+            timeout_ms: 10_000,
+            max_output_bytes: 1024 * 1024,
+            output_extension: .Some("png"),
+        }
+        assert (try cfg.validate()) is .Err(.InvalidField { field: "media_tool.backend.args_template", .. })
+    }
+
+    let bad_legacy: Vec<Vec<str>> = [
+        ["-f", "x } {audio_path}"],
+        ["-f", "{audio_path} } {language}"],
+    ]
+    for args in bad_legacy {
+        let m = MediaToolManifest {
+            schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION,
+            id: "user.whisper.stray-brace",
+            name: "Stray Brace Whisper",
+            version: "1.0.0",
+            description: .None,
+            kind: .Transcribe,
+            binary: "whisper-cli",
+            args_template: args.clone(),
+            timeout_ms: 10_000,
+            max_output_bytes: 1024 * 1024,
+            output_format: .WhisperJson,
+            default_model_path: .None,
+            backend: .None,
+        }
+        assert (try m.validate()) is .Err(.InvalidField { field: "media_tool.args_template", .. })
+    }
+}

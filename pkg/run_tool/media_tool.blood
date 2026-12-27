@@ -163,13 +163,32 @@ pub fn read_bounded_output_file(
         fail .OutputTooLarge { tool_id: tool_id.clone(), max_bytes: max_output_bytes }
     }
 
-    let fd = try { std.sys.Fs.open(path, .Read)? } catch { err => fail run_io_error(path, err) }
+    let fd = try {
+        std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    } catch {
+        std.sys.IoError { kind: .IsDir, .. } => fail .NotAFile { path: path.clone() },
+        std.sys.IoError { kind: .Other { code }, .. } => {
+            if code == std.os.ELOOP {
+                fail .PathTraversal { path: path.clone() }
+            }
+            fail run_io_error(path, std.sys.io(.Other { code }, path))
+        },
+        err => fail run_io_error(path, err),
+    }
     defer std.sys.Fs.close_quiet(move fd)
 
     // Re-check fstat on the open descriptor against TOCTOU replacement.
     let fd_meta = try { std.sys.Fs.stat_fd(fd)? } catch { err => fail run_io_error(path, err) }
     if !(fd_meta.kind is .File) {
         fail .NotAFile { path: path.clone() }
+    }
+    let same_identity = match (sym_meta.file_id(), fd_meta.file_id()) {
+        (.Some(a), .Some(b)) => a == b,
+        (.None, .None) => sym_meta.len == fd_meta.len && sym_meta.modified == fd_meta.modified,
+        _ => false,
+    }
+    if !same_identity {
+        fail .PathTraversal { path: path.clone() }
     }
     if fd_meta.len > max_output_bytes {
         fail .OutputTooLarge { tool_id: tool_id.clone(), max_bytes: max_output_bytes }

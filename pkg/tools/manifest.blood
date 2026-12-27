@@ -1337,7 +1337,29 @@ priv fn validate_http_headers(headers: Map<str, str>, field: str) fails { ToolEr
     }
 }
 
+priv fn is_valid_param_placeholder(s: str) -> bool {
+    let n = s.len()
+    if n < 3 || n > 66 || s.byte(0) != '{' || s.byte(n - 1) != '}' {
+        return false
+    }
+    for i in 1..(n - 1) {
+        let b = s.byte(i)
+        if !is_ascii_alnum(b) && b != '_' && b != '-' {
+            return false
+        }
+    }
+    true
+}
+
 priv fn validate_body_template(value: std.json.Value, depth: u64) fails { ToolError } {
+    validate_body_template_inner(value, depth, false)?
+}
+
+priv fn validate_body_template_inner(
+    value: std.json.Value,
+    depth: u64,
+    in_sensitive: bool,
+) fails { ToolError } {
     if depth > 32 {
         fail .NestingTooDeep { max_depth: 32 }
     }
@@ -1350,7 +1372,7 @@ priv fn validate_body_template(value: std.json.Value, depth: u64) fails { ToolEr
                     reason: "body_template string cannot contain NUL bytes",
                 }
             }
-            let _ = validate_secret_and_env_refs(s, "media_tool.backend.submit.body_template")?
+            let has_ref = validate_secret_and_env_refs(s, "media_tool.backend.submit.body_template")?
             let remainder = strip_secret_and_env_refs(s)
             if looks_like_raw_credential_value(remainder) {
                 fail .InvalidField {
@@ -1358,30 +1380,39 @@ priv fn validate_body_template(value: std.json.Value, depth: u64) fails { ToolEr
                     reason: "raw credential tokens are forbidden in submit.body_template",
                 }
             }
+            if in_sensitive {
+                if is_valid_param_placeholder(s) {
+                    // Pure standalone `{param}` placeholder is allowed.
+                } else if has_ref {
+                    let trimmed_rem = trim_unicode_ws(remainder)
+                    let allowed_prefix = trimmed_rem.is_empty()
+                        || match ascii_lower(trimmed_rem) {
+                            "bearer" | "basic" | "token" | "key" => true,
+                            _ => false,
+                        }
+                    if !allowed_prefix {
+                        fail .InvalidField {
+                            field: "media_tool.backend.submit.body_template",
+                            reason: "credential-like fields in submit.body_template cannot mix hardcoded literal credentials with secret refs",
+                        }
+                    }
+                } else {
+                    fail .InvalidField {
+                        field: "media_tool.backend.submit.body_template",
+                        reason: "credential-like fields in submit.body_template must use $${secret:...} or $${env:...}",
+                    }
+                }
+            }
         },
         .List { items } => {
             for i in 0..items.len() {
-                validate_body_template(items[i], depth + 1)?
+                validate_body_template_inner(items[i], depth + 1, in_sensitive)?
             }
         },
         .Object { keys, values } => {
             for i in 0..keys.len() {
-                let k = keys[i]
-                let v = values[i]
-                if v is .Str { value: s } {
-                    let has_ref = validate_secret_and_env_refs(
-                        s,
-                        "media_tool.backend.submit.body_template",
-                    )?
-                    let is_param_placeholder = s.starts_with("{") && s.ends_with("}")
-                    if is_sensitive_key_name(k) && !has_ref && !is_param_placeholder {
-                        fail .InvalidField {
-                            field: "media_tool.backend.submit.body_template",
-                            reason: "credential-like fields in submit.body_template must use $${secret:...} or $${env:...}",
-                        }
-                    }
-                }
-                validate_body_template(v, depth + 1)?
+                let child_sensitive = in_sensitive || is_sensitive_key_name(keys[i])
+                validate_body_template_inner(values[i], depth + 1, child_sensitive)?
             }
         },
     }
@@ -1432,15 +1463,8 @@ priv fn validate_general_args_template(args_template: Vec<str>) fails { ToolErro
                 std.NotFound => .None,
             }
             let .Some(open_idx) = open_opt else { break }
-            let name_start = open_idx + 1
-            if name_start >= wn {
-                fail .InvalidField {
-                    field: "media_tool.backend.args_template",
-                    reason: "unclosed placeholder in args_template",
-                }
-            }
             let close_opt: Option<u64> = try {
-                .Some(without_refs.find_from("}", name_start)?)
+                .Some(without_refs.find_from("}", pos)?)
             } catch {
                 std.NotFound => .None,
             }
@@ -1450,6 +1474,13 @@ priv fn validate_general_args_template(args_template: Vec<str>) fails { ToolErro
                     reason: "unclosed placeholder in args_template",
                 }
             }
+            if close_idx < open_idx {
+                fail .InvalidField {
+                    field: "media_tool.backend.args_template",
+                    reason: "unmatched closing brace in args_template",
+                }
+            }
+            let name_start = open_idx + 1
             let name = "${without_refs[name_start..close_idx]}"
             let name_bad = name.is_empty() || name.len() > 64
             if !name_bad {
@@ -1518,7 +1549,7 @@ priv fn validate_legacy_args_template(args_template: Vec<str>) fails { ToolError
             }
             let .Some(open_idx) = open_opt else { break }
             let close_opt: Option<u64> = try {
-                .Some(arg.find_from("}", open_idx)?)
+                .Some(arg.find_from("}", pos)?)
             } catch {
                 std.NotFound => .None,
             }
@@ -1526,6 +1557,12 @@ priv fn validate_legacy_args_template(args_template: Vec<str>) fails { ToolError
                 fail .InvalidField {
                     field: "media_tool.args_template",
                     reason: "unclosed placeholder in args_template",
+                }
+            }
+            if close_idx < open_idx {
+                fail .InvalidField {
+                    field: "media_tool.args_template",
+                    reason: "unmatched closing brace in args_template",
                 }
             }
             let token = "${arg[open_idx..close_idx + 1]}"
