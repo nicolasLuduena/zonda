@@ -62,6 +62,10 @@ How a **Clip**, **Shape** or **Timed Text** of a timed Composition comes in, mov
 
 The value of one property of a timed **Layer** at one exact tick, counted from the Layer's start, and how it goes on to the next one: linear, hold, ease in, ease out, ease in and out, or a cubic Bézier curve. The keyframes of one property are its keyframe track, which stands in for the Layer's own value. **Movement** comes on top. _Avoid_: "track" alone, which is a lane of a **Timeline**.
 
+## Camera
+
+How a timed **Composition**, or one **Clip** in it, is seen: a named move, or keyframes for where the camera looks, how close it is and how it is turned, and optionally a drift, the sway of a hand that is the same every time for the same seed. A clip's camera lies under that of its Composition. Clips, Shapes and Timed Texts keep their own places, and captions stay where they are. A pan is named after the way the camera goes, so the picture goes the other way. _Avoid_: **Movement**, which moves one item over the canvas.
+
 ## Copy Doc
 
 A first-class plain-text Markdown file stored under `docs/` in a Project and attached to a Deliverable (for scripts, social captions, ad copy, or creative notes). Copy Docs are edited via Commands and captured alongside `zonda.json` in Time Travel Snapshots.

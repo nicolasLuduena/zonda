@@ -1,0 +1,283 @@
+/// The camera in Edit: how a whole film, or one clip in it, is seen. One press gives it a slow move or an unsteady hand,
+/// and by hand it gets keyframes of its own where the playhead is. Pointing plays a choice on the canvas.
+namespace zonda_ui.panels.inspector
+
+priv const STEP_DRIFT: f32 = 0.001
+priv const STEP_ZOOM: f32 = 0.05
+priv const STEP_TURN: f32 = 1.0
+
+/// What a camera is for: the film, the clip in it or none, when that starts and how long it lasts, and the canvas.
+@derive(Eq)
+struct Filmed { composition_id: str, clip_id: Option<str>, start: i64, duration: i64, canvas: [f32; 2] }
+
+/// None for what no camera is for: a page, a shape, a text, sound and captions.
+fn filmed(project: zonda.doc.Project, on: Picked) -> Option<Filmed> {
+    let (id, of): (str, Option<(str, str)>) = match on {
+        .Film { composition_id } => (composition_id.clone(), .None)
+        .Clip { composition_id, track_id, clip_id } => (composition_id.clone(), .Some((track_id.clone(), clip_id.clone())))
+        .Layer(_) => return .None
+    }
+    let .Some(comp) = project.compositions.get_view(id) else { return .None }
+    let .Timed { timeline } = comp.body else { return .None }
+    let canvas = [timeline.width.to_f32(), timeline.height.to_f32()]
+    let .Some((track_id, clip_id)) = of else { return .Some(Filmed { composition_id: id, clip_id: .None, start: 0, duration: timeline.duration.value, canvas }) }
+    for track in timeline.tracks {
+        if track.id != track_id || track.kind is .Caption { continue }
+        for clip in track.clips { if clip.id == clip_id { return .Some(Filmed { composition_id: id, clip_id: .Some(clip_id), start: clip.timeline_in.value, duration: clip.duration.value, canvas }) } }
+    }
+    .None
+}
+
+fn camera_of(project: zonda.doc.Project, of: Filmed) -> zonda.doc.CameraMotion {
+    let .Ok(.Some(ext)) = (try zonda.doc.read_camera_ext(project)) else { return zonda.doc.CameraMotion {} }
+    ext.of(of.composition_id, of.clip_id) ?? zonda.doc.CameraMotion {}
+}
+
+/// Where the playhead is in it. None: beside it.
+priv fn Filmed.tick(of: Filmed, playhead: zonda.time.Ticks) -> Option<zonda.time.Ticks> {
+    // After the end of a film its last picture is seen.
+    let at = (if of.clip_id is .None { std.num.min(playhead.value, of.duration) } else { playhead.value }) - of.start
+    if at < 0 || at > of.duration { .None } else { .Some(zonda.time.Ticks.new(at)) }
+}
+
+/// `track` with this value at a tick. It goes on from there as the keyframe that was there did, else as the one before.
+priv fn with_key(track: Vec<zonda.doc.Keyframe<f32>>, at: zonda.time.Ticks, value: f32) -> Vec<zonda.doc.Keyframe<f32>> {
+    let interpolation = zonda.doc.Interpolation.Linear
+    let out: Vec<zonda.doc.Keyframe<f32>> = []
+    for key in track { if key.at <= at { interpolation = key.interpolation }; if key.at < at { out.push(key) } }
+    out.push(zonda.doc.Keyframe { at, value, interpolation })
+    for key in track { if key.at > at { out.push(key) } }
+    out
+}
+
+/// The camera's four tracks changed by one function.
+priv fn each_track(k: zonda.doc.CameraKeyframes, change: |Vec<zonda.doc.Keyframe<f32>>| -> Vec<zonda.doc.Keyframe<f32>>) -> zonda.doc.CameraKeyframes {
+    zonda.doc.CameraKeyframes { x: change(k.x), y: change(k.y), scale: change(k.scale), rotation: change(k.rotation) }
+}
+
+/// The ticks that have a keyframe, in their order.
+fn camera_ticks(k: zonda.doc.CameraKeyframes) -> Vec<i64> {
+    let all: Vec<i64> = []
+    for track in [k.x.clone(), k.y.clone(), k.scale.clone(), k.rotation.clone()] { for key in track { all.push(key.at.value) } }
+    all.sort()
+    let out: Vec<i64> = []
+    for at in all { if out.is_empty() || out[out.len() - 1] != at { out.push(at) } }
+    out
+}
+
+/// The camera with `change` in it. The hand stays as it is while the move is changed, and the other way around.
+priv fn filmed_with(was: zonda.doc.CameraMotion, change: Change, of: Filmed, playhead: zonda.time.Ticks) -> Option<zonda.doc.CameraMotion> {
+    let next = was.clone()
+    match change {
+        .CameraMove(.None) => { next.preset = .None; next.keyframes = zonda.doc.CameraKeyframes {} }
+        .CameraMove(.Some(kind)) => {
+            next.preset = .Some(if was.preset is .Some(p) { zonda.doc.CameraPreset { kind, ..p } } else { zonda.doc.CameraPreset { kind } })
+            next.keyframes = zonda.doc.CameraKeyframes {}
+        }
+        // What is seen stays, and becomes one's own.
+        .CameraByHand => { next.keyframes = was.tracks(zonda.time.Ticks.new(of.duration), of.canvas); next.preset = .None }
+        .CameraHand(yes) => { if yes == (was.drift is .Some(_)) { return .None }; next.drift = if yes { .Some(zonda.doc.CameraDrift {}) } else { .None } }
+        .CameraKey(yes) => {
+            let .Some(at) = of.tick(playhead) else { return .None }
+            let now = was.keyframes.at(at)
+            next.keyframes = if yes { zonda.doc.CameraKeyframes { x: with_key(was.keyframes.x, at, now.x), y: with_key(was.keyframes.y, at, now.y), scale: with_key(was.keyframes.scale, at, now.scale), rotation: with_key(was.keyframes.rotation, at, now.rotation) } }
+                else { each_track(was.keyframes) { track => [key for key in track if key.at != at] } }
+        }
+        .CameraEase(way) => {
+            let .Some(at) = of.tick(playhead) else { return .None }
+            next.keyframes = each_track(was.keyframes) { track => [(if key.at == at { zonda.doc.Keyframe { interpolation: way, ..key } } else { key }) for key in track] }
+        }
+        .CameraNumber { dial, value } => match dial {
+            .CameraStrength => {
+                let .Some(p) = was.preset else { return .None }
+                next.preset = .Some(zonda.doc.CameraPreset { strength: hundredths(std.f32.clamp(value, zonda.doc.MIN_CAMERA_STRENGTH, zonda.doc.MAX_CAMERA_STRENGTH)), ..p })
+            }
+            .CameraDrift => {
+                let .Some(d) = was.drift else { return .None }
+                next.drift = .Some(zonda.doc.CameraDrift { amount: std.f32.clamp(std.f32.round(value * 1000.0) / 1000.0, zonda.doc.MIN_DRIFT_AMOUNT, zonda.doc.MAX_DRIFT_AMOUNT), ..d })
+            }
+            _ => {
+                if was.keyframes.is_empty() || !std.f32.is_finite(value) { return .None }
+                let .Some(at) = of.tick(playhead) else { return .None }
+                match dial {
+                    .CameraX => next.keyframes.x = with_key(was.keyframes.x, at, std.f32.clamp(value, zonda.doc.CAMERA_PANS.low, zonda.doc.CAMERA_PANS.high))
+                    .CameraY => next.keyframes.y = with_key(was.keyframes.y, at, std.f32.clamp(value, zonda.doc.CAMERA_PANS.low, zonda.doc.CAMERA_PANS.high))
+                    .CameraZoom => next.keyframes.scale = with_key(was.keyframes.scale, at, hundredths(std.f32.clamp(value, zonda.doc.CAMERA_SCALES.low, zonda.doc.CAMERA_SCALES.high)))
+                    .CameraTurn => next.keyframes.rotation = with_key(was.keyframes.rotation, at, std.f32.clamp(value, zonda.doc.CAMERA_TURNS.low, zonda.doc.CAMERA_TURNS.high))
+                    _ => return .None
+                }
+            }
+        }
+        _ => return .None
+    }
+    if next == was { .None } else { .Some(next) }
+}
+
+/// Whether it is one of the changes to a camera.
+fn Change.is_of_camera(c: Change) -> bool { c is .CameraMove(_) | .CameraByHand | .CameraHand(_) | .CameraKey(_) | .CameraEase(_) | .CameraNumber { .. } }
+
+/// None when it changes nothing, or what is picked has no camera.
+priv fn change_camera(change: Change, on: Picked, project: zonda.doc.Project, desk: zonda_ui.Desk) -> Option<zonda.proto.Transaction> {
+    let .Some(of) = filmed(project, on) else { return .None }
+    let .Some(next) = filmed_with(camera_of(project, of), change, of, desk.playhead) else { return .None }
+    let camera: Option<zonda.doc.CameraMotion> = if next.is_empty() { .None } else { .Some(next) }
+    one(desk.say("edit-tx-camera"), .SetCamera { composition_id: of.composition_id.clone(), clip_id: of.clip_id.clone(), camera })
+}
+
+/// The part of the film in which `change` can be seen. None for one that is seen at the playhead, or that leaves nothing
+/// to see.
+priv fn camera_played(change: Change, on: Picked, project: zonda.doc.Project, desk: zonda_ui.Desk) -> Option<zonda_ui.PlayedPart> {
+    let .Some(of) = filmed(project, on) else { return .None }
+    let (from, to, still) = match change {
+        .CameraMove(.Some(kind)) => (0i64, of.duration - 1, if kind is .ZoomOut | .PanLeft | .PanUp { 0i64 } else { of.duration - 1 })
+        .CameraNumber { dial: .CameraStrength, .. } => (0i64, of.duration - 1, if camera_of(project, of).preset is .Some(p) && p.kind is .ZoomOut | .PanLeft | .PanUp { 0i64 } else { of.duration - 1 })
+        .CameraHand(true) | .CameraNumber { dial: .CameraDrift, .. } => (0i64, of.duration - 1, of.duration / 2)
+        .CameraEase(_) => {
+            let .Some(at) = of.tick(desk.playhead) else { return .None }
+            let next: Option<i64> = .None
+            for tick in camera_ticks(camera_of(project, of).keyframes) { if tick > at.value && next is .None { next = .Some(tick) } }
+            let .Some(until) = next else { return .None }
+            let end = std.num.min(until, of.duration - 1)
+            (at.value, end, at.value + (end - at.value) / 2)
+        }
+        _ => return .None
+    }
+    if to <= from { return .None }
+    let ms = std.num.clamp((to - from) / (zonda.time.TICKS_PER_SECOND / 1000), 1, LONGEST_PLAY_MS)
+    .Some(zonda_ui.PlayedPart { from: zonda.time.Ticks.new(of.start + from), to: zonda.time.Ticks.new(of.start + to), still: zonda.time.Ticks.new(of.start + still), lasts_ns: ms.to_u64() * 1_000_000 })
+}
+
+// ---- What is seen
+
+priv fn camera_move_key(kind: zonda.doc.CameraMove) -> str {
+    match kind { .ZoomIn => "edit-camera-zoom-in", .ZoomOut => "edit-camera-zoom-out", .PanLeft => "edit-camera-pan-left", .PanRight => "edit-camera-pan-right", .PanUp => "edit-camera-pan-up", .PanDown => "edit-camera-pan-down" }
+}
+
+/// `1.5%`.
+priv fn format_sway(amount: f32) -> str {
+    let n = std.f32.round(std.f32.clamp(amount, 0.0, 1.0) * 1000.0).to_u64()
+    "${n / 10}.${n % 10}%"
+}
+
+priv fn camera_number(dial: Dial, value: f32) -> str {
+    match dial {
+        .CameraDrift => format_sway(value)
+        .CameraStrength | .CameraZoom => percent(value)
+        .CameraTurn => "${format_rounded_i64(value)}°"
+        _ => "${format_rounded_i64(value)} px"
+    }
+}
+
+priv fn camera_dial_key(dial: Dial) -> str {
+    match dial { .CameraStrength => "edit-strength", .CameraDrift => "edit-camera-sway", .CameraX => "edit-camera-x", .CameraY => "edit-camera-y", .CameraZoom => "edit-camera-zoom", _ => "inspector-rotation-label" }
+}
+
+/// What the canvas says of a change to a camera that it shows.
+priv fn camera_words(change: Change, desk: zonda_ui.Desk) -> str {
+    let what = match change {
+        .CameraMove(.None) | .CameraHand(false) => "edit-move-none"
+        .CameraMove(.Some(kind)) => camera_move_key(kind)
+        .CameraByHand => "edit-camera-by-hand"
+        .CameraHand(_) => "edit-camera-handheld"
+        .CameraKey(yes) => if yes { "edit-camera-key-add" } else { "edit-camera-key-remove" }
+        .CameraEase(way) => way_label(way)
+        .CameraNumber { dial, value } => return "${desk.say(camera_dial_key(dial))} ${camera_number(dial, value)}"
+        _ => "edit-camera"
+    }
+    "${desk.say("edit-camera")}: ${desk.say(what)}"
+}
+
+/// Whether the choices show: once they were opened or closed for this, or else when it has a camera.
+priv fn State.shows_camera(s: State, on: Picked, now: zonda.doc.CameraMotion) -> bool { if s.camera is .Some((of, open)) && of == on { open } else { !now.is_empty() } }
+
+/// The line that opens it, the moves, the hand, and what a camera by hand has at the playhead. Nothing for what has none.
+fn camera(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, project: zonda.doc.Project, on: Picked, room: f32) {
+    let .Some(of) = filmed(project, on) else { return }
+    let now = camera_of(project, of)
+    let open = s.shows_camera(on, now)
+    fold(mut v, "edit-camera", desk.say("edit-camera"), open, .Camera { on: on.clone(), open: !open }, desk)
+    if !open { return }
+    if of.clip_id is .None { hint(mut v, "edit-camera-hint", desk.say("edit-camera-hint"), desk.theme) }
+
+    let by_hand = !now.keyframes.is_empty()
+    let moves: Vec<(zonda_ui.Item, Change)> = [(zonda_ui.Item { key: "edit-camera-move-none", label: desk.say("edit-move-none"), chosen: now.preset is .None && !by_hand }, .CameraMove(.None))]
+    for kind in zonda.doc.CAMERA_MOVES { moves.push((zonda_ui.Item { key: "edit-camera-move-${slug(.Some(kind.as_str()))}", label: desk.say(camera_move_key(kind)), chosen: now.preset is .Some(p) && p.kind == kind }, .CameraMove(.Some(kind)))) }
+    moves.push((zonda_ui.Item { key: "edit-camera-move-by-hand", label: desk.say("edit-camera-by-hand"), chosen: by_hand }, .CameraByHand))
+    camera_group(mut v, s, "edit-camera-move", moves, 2, if now.preset is .Some(p) { .Some((Dial.CameraStrength, p.strength)) } else { .None }, on, room, desk)
+    if by_hand { own_camera(mut v, s, desk, now, of, on, room) }
+
+    let hands: Vec<(zonda_ui.Item, Change)> = [
+        (zonda_ui.Item { key: "edit-camera-hand-none", label: desk.say("edit-move-none"), chosen: now.drift is .None }, .CameraHand(false))
+        (zonda_ui.Item { key: "edit-camera-hand-on", label: desk.say("edit-camera-handheld"), chosen: now.drift is .Some(_) }, .CameraHand(true))
+    ]
+    camera_group(mut v, s, "edit-camera-hand", hands, 2, if now.drift is .Some(d) { .Some((Dial.CameraDrift, d.amount)) } else { .None }, on, room, desk)
+}
+
+priv fn camera_group(mut v: ui.View<Msg>, s: State, key: str, choices: Vec<(zonda_ui.Item, Change)>, columns: u64, number: Option<(Dial, f32)>, on: Picked, room: f32, desk: zonda_ui.Desk) {
+    let items = [c.0.clone() for c in choices]
+    let changes = [c.1.clone() for c in choices]
+    v.col("$key-group", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_XS }) { mut v =>
+        kit.section_heading(mut v, "$key-heading", desk.say(key), "", desk.theme) { mut _v => }
+        zonda_ui.segments(mut v, key, items.view_of(), columns, room, true, desk, |i, hand| hand_on(changes.view_of(), on, i, hand))
+        let .Some((dial, kept)) = number else { return }
+        let (low, high, by) = if dial is .CameraDrift { (zonda.doc.MIN_DRIFT_AMOUNT, zonda.doc.MAX_DRIFT_AMOUNT, STEP_DRIFT) } else { (zonda.doc.MIN_CAMERA_STRENGTH, zonda.doc.MAX_CAMERA_STRENGTH, STEP_STRENGTH) }
+        camera_row(mut v, s, "$key-number", dial, kept, (low, high), (low, high), by, by, on, room, desk)
+    }
+}
+
+/// `ends` are those of the slider, and `most` the least and the most that there is.
+priv fn camera_row(mut v: ui.View<Msg>, s: State, key: str, dial: Dial, kept: f32, ends: (f32, f32), most: (f32, f32), by: f32, step: f32, on: Picked, room: f32, desk: zonda_ui.Desk) {
+    let now = s.shown_value(dial, on, kept)
+    number_row(mut v, NumberSpec {
+        key: key.clone(), label: desk.say(camera_dial_key(dial)), shown: camera_number(dial, now), dial, value: now, low: std.num.min(ends.0, kept), high: std.num.max(ends.1, kept), step
+        less: .CameraNumber { dial, value: std.f32.clamp(kept - by, most.0, most.1) }, more: .CameraNumber { dial, value: std.f32.clamp(kept + by, most.0, most.1) }
+    }, on, true, room, desk)
+}
+
+/// The keyframes of a camera by hand: the way to the ones beside the playhead, whether there is one here, what the camera
+/// has here, which another value makes a keyframe of, and how it goes on.
+priv fn own_camera(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, now: zonda.doc.CameraMotion, of: Filmed, on: Picked, room: f32) {
+    let t = desk.theme
+    let .Some(at) = of.tick(desk.playhead) else { hint(mut v, "edit-camera-outside", desk.say("edit-camera-outside"), t); return }
+    let (before, after): (Option<i64>, Option<i64>) = (.None, .None)
+    for tick in camera_ticks(now.keyframes) { if tick < at.value { before = .Some(tick) }; if tick > at.value && tick <= of.duration && after is .None { after = .Some(tick) } }
+    let here = camera_ticks(now.keyframes).contains(at.value)
+    let change = Change.CameraKey(!here)
+    v.row("edit-camera-key-row", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: kit.SPACE_SM, style: v.style(ui.Style { pad: ui.Insets { left: zonda_ui.WORDS_IN } }) }) { mut v =>
+        probe.name(mut v, "edit-camera-key-row")
+        zonda_ui.line(mut v, "label", desk.say("edit-camera-key"), kit.font_ui(), t.text_primary, std.num.max(room - zonda_ui.WORDS_IN - 3.0 * kit.CONTROL_MD - 4.0 * kit.SPACE_SM, 40.0))
+        v.row("buttons", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: kit.SPACE_HAIR }) { mut v =>
+            step_to(mut v, "edit-camera-key-before", .Earlier, desk.say("edit-camera-key-before"), before, of, desk)
+            let words = desk.say(if here { "edit-camera-key-remove" } else { "edit-camera-key-add" })
+            kit.icon_button(mut v, "edit-camera-key", if here { .Key } else { .KeyOff }, words, kit.IconButtonSpec { kind: .Quiet, is_on: .Some(here), tooltip: words.clone() }, t, Msg.Keep { on: on.clone(), change: change.clone() })
+            zonda_ui.while_pointed(mut v, desk, Msg.Point { on: on.clone(), change: change.clone() }, .Leave)
+            step_to(mut v, "edit-camera-key-after", .Later, desk.say("edit-camera-key-after"), after, of, desk)
+        }
+    }
+    let stand = now.keyframes.at(at)
+    let (w, h) = (of.canvas[0] * 0.5, of.canvas[1] * 0.5)
+    let pans = (zonda.doc.CAMERA_PANS.low, zonda.doc.CAMERA_PANS.high)
+    camera_row(mut v, s, "edit-camera-x", .CameraX, stand.x, (-w, w), pans, STEP_POS_PX, 1.0, on, room, desk)
+    camera_row(mut v, s, "edit-camera-y", .CameraY, stand.y, (-h, h), pans, STEP_POS_PX, 1.0, on, room, desk)
+    camera_row(mut v, s, "edit-camera-zoom", .CameraZoom, stand.scale, (0.5, 3.0), (zonda.doc.CAMERA_SCALES.low, zonda.doc.CAMERA_SCALES.high), STEP_ZOOM, 0.01, on, room, desk)
+    camera_row(mut v, s, "edit-camera-rotation", .CameraTurn, stand.rotation, (-45.0, 45.0), (zonda.doc.CAMERA_TURNS.low, zonda.doc.CAMERA_TURNS.high), STEP_TURN, 0.5, on, room, desk)
+    if !here { return }
+    let way: Option<zonda.doc.Interpolation> = .None
+    for track in [now.keyframes.x.clone(), now.keyframes.y.clone(), now.keyframes.scale.clone(), now.keyframes.rotation.clone()] { for key in track { if key.at == at && way is .None { way = .Some(key.interpolation) } } }
+    let items: Vec<zonda_ui.Item> = []
+    let changes: Vec<Change> = []
+    let curve = if way is .Some(one) && one is .CubicBezier { .. } { one } else { FIRST_CURVE }
+    for (name, one) in [("linear", zonda.doc.Interpolation.Linear), ("hold", .Hold), ("in", .EaseIn), ("out", .EaseOut), ("in-out", .EaseInOut), ("bezier", curve)] {
+        items.push(zonda_ui.Item { key: "edit-camera-ease-$name", label: desk.say(way_label(one)), chosen: way == .Some(one) })
+        changes.push(.CameraEase(one))
+    }
+    v.col("edit-camera-ease-group", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_XS }) { mut v =>
+        kit.section_heading(mut v, "edit-camera-ease-heading", desk.say("keyframe-ease"), "", t) { mut _v => }
+        zonda_ui.segments(mut v, "edit-camera-ease", items.view_of(), 2, room, true, desk, |i, hand| hand_on(changes.view_of(), on, i, hand))
+    }
+}
+
+/// A button that takes the playhead to a keyframe of the camera.
+priv fn step_to(mut v: ui.View<Msg>, key: str, icon: kit.Icon, words: str, to: Option<i64>, of: Filmed, desk: zonda_ui.Desk) {
+    kit.icon_button(mut v, key, icon, words, kit.IconButtonSpec { kind: .Quiet, disabled: to is .None, tooltip: words.clone() }, desk.theme, if to is .Some(tick) { Msg.GoTo(of.start + tick) } else { .Nothing })
+}
