@@ -52,8 +52,10 @@ priv fn plugin_cache_record_project_config(
     cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
     project_dir: Option<str>,
     cfg_dir: str,
-) {
+) needs { std.sys.Fs } {
     let .Some(proj) = project_dir else { return () }
+    // Never poison `project_configs` with an existing non-directory file path.
+    if (std.sys.Fs.exists(cfg_dir) ?? false) && !registry_path_is_dir(cfg_dir) { return () }
     std.sync.Shared.with_mutex<PluginCache, ()>(cache, |mut c: PluginCache| {
         if !c.project_configs.contains(proj) && c.project_configs.len() >= MAX_CACHED_PLUGIN_VIEWS {
             let keys = c.project_configs.keys_view()
@@ -149,7 +151,6 @@ fn get_or_load_plugins_with(
     project_dir: Option<str>,
     discover: || -> Result<zonda.plugins.PluginRegistry, zonda.plugins.PluginError>,
 ) -> zonda.plugins.PluginRegistry needs { std.sys.Fs } fails { EditError } {
-    plugin_cache_record_project_config(cache, project_dir, cfg_dir)
     let cfg_key = plugin_config_cache_key(cfg_dir)
     let key = match project_dir {
         .Some(proj) => plugin_project_view_key(cfg_key, proj),
@@ -158,7 +159,10 @@ fn get_or_load_plugins_with(
     let attempt: u64 = 1
     loop {
         let (found, start_gen) = plugin_cache_lookup(cache, key)
-        if found is .Some(registry) { return registry.clone() }
+        if found is .Some(registry) {
+            plugin_cache_record_project_config(cache, project_dir, cfg_dir)
+            return registry.clone()
+        }
 
         let discovered = match discover() { .Ok(registry) => registry, .Err(e) => fail EditError.Plugin(e) }
 
@@ -181,8 +185,12 @@ fn get_or_load_plugins_with(
                 }
             },
         )
-        if decision is .Some(registry) { return registry.clone() }
+        if decision is .Some(registry) {
+            plugin_cache_record_project_config(cache, project_dir, cfg_dir)
+            return registry.clone()
+        }
         if attempt == MAX_PLUGIN_LOAD_ATTEMPTS {
+            plugin_cache_record_project_config(cache, project_dir, cfg_dir)
             discovered.withhold_warnings()
             return discovered
         }
@@ -208,14 +216,17 @@ fn reload_plugins_registry_with(
     project_dir: Option<str>,
     discover: || -> Result<zonda.plugins.PluginRegistry, zonda.plugins.PluginError>,
 ) -> zonda.plugins.PluginRegistry needs { std.sys.Fs } fails { EditError } {
-    plugin_cache_record_project_config(cache, project_dir, cfg_dir)
     let cfg_key = plugin_config_cache_key(cfg_dir)
     let attempt: u64 = 1
     loop {
         let start_gen = plugin_cache_generation(cache)
         let discovered = match discover() { .Ok(registry) => registry, .Err(e) => fail EditError.Plugin(e) }
-        if publish_reloaded_plugins(cache, cfg_key, project_dir, discovered, start_gen) { return discovered }
+        if publish_reloaded_plugins(cache, cfg_key, project_dir, discovered, start_gen) {
+            plugin_cache_record_project_config(cache, project_dir, cfg_dir)
+            return discovered
+        }
         if attempt == MAX_PLUGIN_LOAD_ATTEMPTS {
+            plugin_cache_record_project_config(cache, project_dir, cfg_dir)
             discovered.withhold_warnings()
             return discovered
         }
