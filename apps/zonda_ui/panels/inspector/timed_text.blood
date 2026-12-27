@@ -1,0 +1,111 @@
+/// Text over a film, for Edit: a text layer on a page that has no name. So all that Edit offers for the text of a page
+/// works on it too, and only what comes out is another command. It takes no effect and joins no picture under it.
+namespace zonda_ui.panels.inspector
+
+/// The page of such a layer. No page of a project is called so, for an id is never empty.
+pub const TIMED_PAGE_ID: str = ""
+
+pub fn LayerRef.is_timed(at: LayerRef) -> bool { at.page_id == TIMED_PAGE_ID }
+
+pub fn timed_layer(text: zonda.doc.TimedTextLayer) -> zonda.doc.Layer {
+    zonda.doc.Layer {
+        id: text.id.clone(), name: text.name.clone(), visible: text.visible, locked: text.locked, opacity: text.opacity, transform: text.transform
+        content: .Text { text: text.text.clone(), language: text.language.clone(), style: text.style.clone() }
+    }
+}
+
+/// The text that is picked in the timeline, on a page as large as the film.
+priv fn picked_timed_text(desk: zonda_ui.Desk) -> Option<ResolvedSelectedLayer> {
+    if !picks_timed_text(desk) { return .None }
+    let .Some(clip) = desk.selected_timeline_clip else { return .None }
+    let .Some(m) = desk.mirror else { return .None }
+    let .Some(comp_id) = desk.active_composition_id() else { return .None }
+    let .Some(comp) = m.project.compositions.get_view(comp_id) else { return .None }
+    let .Timed { timeline } = comp.body else { return .None }
+    let .Some(text) = zonda_ui.panels.timeline.find_text(m.project, comp_id, clip.clip_id) else { return .None }
+    let layer = timed_layer(text)
+    .Some(ResolvedSelectedLayer {
+        composition_id: comp_id, page_index: 0, page_count: 1, layer: layer.clone()
+        page: zonda.doc.Page { id: TIMED_PAGE_ID, name: comp.name.clone(), width: timeline.width, height: timeline.height, background: timeline.background, layers: [layer] }
+    })
+}
+
+/// Whether it is a text that is picked in the timeline, there or not.
+fn picks_timed_text(desk: zonda_ui.Desk) -> bool { desk.selected_timeline_clip is .Some(c) && c.track_id == zonda_ui.panels.timeline.TEXT_TRACK_ID && !c.is_audio }
+
+/// The project variable that `property` of this layer follows.
+pub fn tie(project: zonda.doc.Project, at: LayerRef, property: zonda.doc.LayerProperty) -> Option<str> {
+    if !at.is_timed() { return if project.layer_binding(at.composition_id, at.page_id, at.layer_id, property) is .Some(id) { .Some(id.as_str()) } else { .None } }
+    let .Some(text) = zonda_ui.panels.timeline.find_text(project, at.composition_id, at.layer_id) else { return .None }
+    match property {
+        .TextContent => text.text_variable.clone()
+        .TextFontFamily => text.font_variable.clone()
+        .TextColor => text.color_variable.clone()
+        _ => .None
+    }
+}
+
+/// All variables that the layer follows.
+pub fn ties(project: zonda.doc.Project, at: LayerRef) -> Vec<str> {
+    if !at.is_timed() { return [b.variable_id.as_str().clone() for b in project.variable_bindings if b.layer_id == at.layer_id && b.page_id == at.page_id && b.composition_id == at.composition_id] }
+    let all: Vec<str> = []
+    for property in [zonda.doc.LayerProperty.TextContent, .TextFontFamily, .TextColor] { if tie(project, at, property) is .Some(id) { all.push(id) } }
+    all
+}
+
+/// Has the text follow a variable, or none. Only its words, its font and its color can.
+priv fn timed_binding(at: LayerRef, property: zonda.doc.LayerProperty, move variable_id: Option<zonda.doc.VariableId>) -> zonda.proto.Command {
+    let to: Option<zonda.proto.VariableBindingUpdate> = .Some(match move variable_id { .Some(id) => .Set { variable_id: id }, .None => .Clear })
+    let (composition_id, text_id) = (at.composition_id.clone(), at.layer_id.clone())
+    match property {
+        .TextFontFamily => .UpdateTimedText { composition_id, text_id, font_variable: to }
+        .TextColor => .UpdateTimedText { composition_id, text_id, color_variable: to }
+        _ => .UpdateTimedText { composition_id, text_id, text_variable: to }
+    }
+}
+
+/// What a text layer says, and how it looks.
+priv fn write_text(at: LayerRef, text: str, language: str, style: zonda.doc.TextStyle) -> zonda.proto.Command {
+    if at.is_timed() { return .UpdateTimedText { composition_id: at.composition_id.clone(), text_id: at.layer_id.clone(), text: .Some(text.clone()), style: .Some(style.clone()) } }
+    let content = zonda.doc.LayerKind.Text { text: text.clone(), language: language.clone(), style: style.clone() }
+    .UpdateLayer { composition_id: at.composition_id.clone(), page_id: at.page_id.clone(), layer_id: at.layer_id.clone(), content: .Some(move content) }
+}
+
+priv fn lock_timed(at: LayerRef, locked: bool) -> zonda.proto.Command { .SetTimedTextLock { composition_id: at.composition_id.clone(), text_id: at.layer_id.clone(), locked } }
+
+/// Shows or hides it. A locked one is unlocked for that, and locked again.
+priv fn show_timed(at: LayerRef, visible: bool, locked: bool, label: str) -> Option<zonda.proto.Transaction> {
+    let show = zonda.proto.Command.UpdateTimedText { composition_id: at.composition_id.clone(), text_id: at.layer_id.clone(), visible: .Some(visible) }
+    if locked { several(label, [lock_timed(at, false), move show, lock_timed(at, true)]) } else { one(label, move show) }
+}
+
+/// A copy right above it, a little to the side, for the same time.
+priv fn duplicate_timed(at: LayerRef, project: zonda.doc.Project, desk: zonda_ui.Desk) -> Option<zonda.proto.Transaction> {
+    let texts = project.timed_texts_for(at.composition_id)
+    let .Some(from) = texts.find_index(|t| t.id == at.layer_id) else { return .None }
+    let id = "${at.layer_id}-copy"
+    let n: u64 = 2
+    while texts.any(|t| t.id == id) { id = "${at.layer_id}-copy-$n"; n += 1 }
+    let copy = zonda.doc.TimedTextLayer { id, name: desk.say_about("edit-copy-of", "name", texts[from].name), ..texts[from].clone() }
+    copy.transform.x += COPY_ASIDE
+    copy.transform.y += COPY_ASIDE
+    one(desk.say("edit-duplicate"), .AddTimedText { composition_id: at.composition_id.clone(), text_layer: copy, index: .Some(from + 1) })
+}
+
+/// One place further to the front, where the last of the list is, or to the back. None when it is there already.
+priv fn raise_timed(at: LayerRef, up: bool, project: zonda.doc.Project, desk: zonda_ui.Desk) -> Option<zonda.proto.Transaction> {
+    let texts = project.timed_texts_for(at.composition_id)
+    let .Some(from) = texts.find_index(|t| t.id == at.layer_id) else { return .None }
+    if up && from + 1 >= texts.len() || !up && from == 0 { return .None }
+    one(desk.say("layers-tx-reorder"), .ReorderTimedText { composition_id: at.composition_id.clone(), text_id: at.layer_id.clone(), to_index: if up { from + 1 } else { from - 1 } })
+}
+
+/// When it shows.
+priv fn timing(mut v: ui.View<Msg>, desk: zonda_ui.Desk, project: zonda.doc.Project, at: LayerRef, room: f32) {
+    let .Some(text) = zonda_ui.panels.timeline.find_text(project, at.composition_id, at.layer_id) else { return }
+    v.col("timing-group", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_XS }) { mut v =>
+        kit.section_heading(mut v, "inspector-timing-heading", desk.say("inspector-timing-heading"), "", desk.theme) { mut _v => }
+        kv_row(mut v, "timeline-in", desk.say("inspector-clip-in-label"), format_timecode(text.timeline_in), true, room, desk)
+        kv_row(mut v, "duration", desk.say("inspector-clip-duration-label"), format_timecode(text.duration), true, room, desk)
+    }
+}

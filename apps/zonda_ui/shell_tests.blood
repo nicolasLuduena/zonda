@@ -62,7 +62,7 @@ test "without a project the window asks what to make, and leaves out what needs 
     for key in ["kit-root", "zonda-shell-root", "top-chrome-bar", "command-bar", "daemon-status-chip", "start-screen", "start-title", "start-carousel", "start-poster", "start-reel", "start-wide", "start-open-folder", "start-continue", "btn-start-project"] {
         assert t.find(key) is .Some(_)
     }
-    for key in ["projects-switcher-trigger", "btn-undo", "btn-redo", "btn-open-export-drawer", "pane-slot-resources", "splitter-left-center", "pane-slot-chat", "splitter-center-right", "left-pane-tabs", "active-revision-badge", "shell-error-banner"] {
+    for key in ["btn-toggle-left", "btn-toggle-right", "projects-switcher-trigger", "btn-undo", "btn-redo", "btn-open-export-drawer", "pane-slot-resources", "splitter-left-center", "pane-slot-chat", "splitter-center-right", "left-pane-tabs", "active-revision-badge", "shell-error-banner"] {
         assert t.find(key) is .None
     }
     assert s.get("daemon-status-chip")?.label == .Some("Connected")
@@ -380,6 +380,223 @@ test "Ctrl+B puts the left pane away and back, and a command that needs it opens
     redraw(mut s)
     assert s.tree().find("pane-slot-resources") is .Some(_) && s.get("left-tab-media")?.selected
     assert s.tree().find("resource-slot-media-body") is .Some(_) && s.tree().find("resource-slot-layers-body") is .None
+}
+
+test "Ctrl+Shift+B and btn-toggle-right collapse and restore the right pane, dismiss popovers, and auto-open on tab actions" {
+    assert left_toggle_icon(true) == .PanelLeftClose && left_toggle_icon(false) == .PanelLeftOpen
+    assert right_toggle_icon(true) == .PanelRightClose && right_toggle_icon(false) == .PanelRightOpen
+
+    let s = window_with_project()?
+    let right_btn = s.get("btn-toggle-right")?
+    let export_btn = s.get("btn-open-export-drawer")?
+    assert right_btn.rect[0] >= export_btn.rect[0] + export_btn.rect[2]
+    assert right_btn.label == .Some("Hide the right pane")
+    assert right_btn.help is .Some(h) && h.contains("Ctrl+Shift+B")
+    assert s.tree().find("pane-slot-chat") is .Some(_) && s.tree().find("splitter-center-right") is .Some(_)
+    let open_canvas_w = width_of(mut s, "pane-slot-canvas")?
+    let open_right_w = width_of(mut s, "pane-slot-chat")?
+
+    // Focus a right-pane field, then collapse via btn-toggle-right.
+    s.app.do_ask(.Chat, .Typing(true))
+    assert s.app.desk.typing
+    s.play("[{\"key\": \"btn-toggle-right\"}]")?
+    assert s.tree().warnings == []
+    assert !s.app.desk.layout.is_right_open() && !s.app.desk.typing
+    assert s.tree().find("pane-slot-chat") is .None && s.tree().find("splitter-center-right") is .None
+    let hidden_btn = s.get("btn-toggle-right")?
+    assert hidden_btn.label == .Some("Show the right pane") && hidden_btn.help is .Some(h) && h.contains("Ctrl+Shift+B")
+    assert std.f64.abs(width_of(mut s, "pane-slot-canvas")? - (open_canvas_w + open_right_w + zonda.layout.SPLITTER_WIDTH.to_f64())) < 1.0
+
+    // Picking a layer while the right pane is collapsed keeps it collapsed.
+    s.app.desk.layout.selection.selected_layer_id = .Some("layer-1")
+    s.app.follow_pick(.None)
+    redraw(mut s)
+    assert !s.app.desk.layout.is_right_open() && s.tree().find("pane-slot-chat") is .None
+    s.app.desk.layout.selection.selected_layer_id = .None
+
+    // Ctrl+Shift+B restores the right pane and its splitter cleanly.
+    let ctrl_shift_b = "[{\"type\": \"key\", \"name\": \"b\", \"ctrl\": true, \"shift\": true}]"
+    s.play(ctrl_shift_b)?
+    assert s.tree().warnings == []
+    assert s.app.desk.layout.is_right_open() && s.tree().find("pane-slot-chat") is .Some(_) && s.tree().find("splitter-center-right") is .Some(_)
+    assert std.f64.abs(width_of(mut s, "pane-slot-chat")? - open_right_w) < 1.0
+
+    // Hiding the right pane via Ctrl+Shift+B while a chat popover is open dismisses the popover too.
+    s.app.show_section(.Skills)
+    redraw(mut s)
+    assert s.tree().find("skills-popover") is .Some(_) && zonda_ui.panels.chat.has_open_popover(s.app.panels.chat)
+    s.play(ctrl_shift_b)?
+    assert !s.app.desk.layout.is_right_open() && !zonda_ui.panels.chat.has_open_popover(s.app.panels.chat) && s.tree().find("skills-popover") is .None
+
+    // Collapsing both side panes expands the center canvas to full window width minus outer edges without warnings.
+    s.play("[{\"type\": \"key\", \"name\": \"b\", \"ctrl\": true}]")?
+    assert s.tree().warnings == []
+    assert !s.app.desk.layout.is_left_open() && !s.app.desk.layout.is_right_open()
+    for gone in ["pane-slot-resources", "splitter-left-center", "pane-slot-chat", "splitter-center-right"] {
+        assert s.tree().find(gone) is .None
+    }
+    assert std.f64.abs(width_of(mut s, "pane-slot-canvas")? - (WINDOW_W - 2.0 * zonda.layout.EDGE_WIDTH).to_f64()) < 1.0
+
+    // Explicit right-pane tab actions auto-open the right pane.
+    s.app.do_ask(.Palette, .ShowTab(.CopyDoc))
+    redraw(mut s)
+    assert s.app.desk.layout.is_right_open() && s.app.desk.layout.selection.active_chat_tab == .CopyDoc
+    assert s.tree().find("pane-slot-chat") is .Some(_)
+
+    s.play(ctrl_shift_b)?
+    assert !s.app.desk.layout.is_right_open()
+    s.app.do_ask(.Palette, .ShowSection(.BrandPresets))
+    redraw(mut s)
+    assert s.app.desk.layout.is_right_open() && s.app.desk.layout.selection.active_chat_tab == .Inspector
+
+    s.play(ctrl_shift_b)?
+    assert !s.app.desk.layout.is_right_open()
+    s.app.do_ask(.Palette, .ShowTab(.Inspector))
+    redraw(mut s)
+    assert s.app.desk.layout.is_right_open()
+
+    // Command Palette "view.right_pane" toggles the right pane closed and back open.
+    s.play("[{\"type\": \"key\", \"name\": \"k\", \"ctrl\": true}, {\"t\": 0.05, \"type\": \"type\", \"text\": \"right pane\", \"every\": 0.01}, {\"t\": 0.25, \"type\": \"key\", \"name\": \"Enter\"}]")?
+    assert !s.app.desk.layout.is_right_open() && s.tree().find("pane-slot-chat") is .None
+    s.play("[{\"type\": \"key\", \"name\": \"k\", \"ctrl\": true}, {\"t\": 0.05, \"type\": \"type\", \"text\": \"right pane\", \"every\": 0.01}, {\"t\": 0.25, \"type\": \"key\", \"name\": \"Enter\"}]")?
+    assert s.app.desk.layout.is_right_open() && s.tree().find("pane-slot-chat") is .Some(_)
+
+    // Driving a right-pane tab action through the Command Palette UI (AskAgent / Skills) reopens the right pane.
+    s.play(ctrl_shift_b)?
+    assert !s.app.desk.layout.is_right_open()
+    s.play("[{\"type\": \"key\", \"name\": \"k\", \"ctrl\": true}, {\"t\": 0.05, \"type\": \"type\", \"text\": \"make the title warmer\", \"every\": 0.01}, {\"t\": 0.35, \"type\": \"key\", \"name\": \"Enter\"}]")?
+    assert s.app.desk.layout.is_right_open() && s.app.desk.layout.selection.active_chat_tab == .Chat && s.tree().find("pane-slot-chat") is .Some(_)
+
+    s.play(ctrl_shift_b)?
+    assert !s.app.desk.layout.is_right_open()
+    s.play("[{\"type\": \"key\", \"name\": \"k\", \"ctrl\": true}, {\"t\": 0.05, \"type\": \"type\", \"text\": \"Skills\", \"every\": 0.01}, {\"t\": 0.20, \"type\": \"key\", \"name\": \"Enter\"}]")?
+    assert s.app.desk.layout.is_right_open() && s.tree().find("skills-popover") is .Some(_)
+}
+
+test "collapsing the right pane surfaces error and permission banners, drops hidden selections and drags, and ignores collapsed splitters" {
+    // Start screen (no project): Ctrl+Shift+B and RightPane must not silently collapse the right pane.
+    let empty = window()?
+    empty.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: picture(.None) })
+    redraw(mut empty)
+    empty.play("[{\"type\": \"key\", \"name\": \"b\", \"ctrl\": true, \"shift\": true}]")?
+    empty.app.on(Msg.RightPane { open: false, window_w: WINDOW_W }, mut ui.Cmds.new<Msg>())
+    assert empty.app.desk.layout.is_right_open()
+
+    let s = window_with_project()?
+    let ctrl_shift_b = "[{\"type\": \"key\", \"name\": \"b\", \"ctrl\": true, \"shift\": true}]"
+
+    // Stale right-pane and relocated banner text selections (including held drags) clear on right-pane toggle,
+    // keeping cursor .Default so Escape deselects the active layer instead of being swallowed.
+    let span = kit.TextSpan { from: 0u64, to: 4u64 }
+    for owner in ["chat/t1/prompt", "transcript/tr-1", "copy-doc-markdown-preview", "connect/command", "shell-error-banner", "chat/other-thread/chat-permission-question"] {
+        s.app.desk.notice = .Some(Notice { text: "Disk full" })
+        s.app.desk.layout.selection.selected_layer_id = .Some("layer-1")
+        s.app.desk.text.selection = .Some(kit.TextSelection { owner: owner.clone(), anchor: span, reach: span, unit: .Letter, press: (0.0, 0.0), is_held: true })
+        s.app.on(Msg.RightPane { open: false, window_w: WINDOW_W }, mut ui.Cmds.new<Msg>())
+        assert s.app.desk.text.selection is .None && cursor(s.app, s.scene) == .Default
+        s.app.on(Msg.Escape, mut ui.Cmds.new<Msg>())
+        assert s.app.picked() is .None
+        // Also clear when toggling back open while a banner selection was held in the center workspace.
+        s.app.desk.text.selection = .Some(kit.TextSelection { owner: owner.clone(), anchor: span, reach: span, unit: .Letter, press: (0.0, 0.0), is_held: true })
+        s.app.on(Msg.RightPane { open: true, window_w: WINDOW_W }, mut ui.Cmds.new<Msg>())
+        assert s.app.desk.text.selection is .None && cursor(s.app, s.scene) == .Default
+    }
+    s.app.desk.notice = .None
+    let layer_ref = zonda_ui.panels.inspector.LayerRef { composition_id: "comp-still", page_id: "page-1", layer_id: "box-1" }
+    s.app.panels.inspector.pulled = .Some(zonda_ui.panels.inspector.Pulled { on: .Layer(layer_ref), dial: .Opacity, value: 0.5 })
+    assert s.app.panels.inspector.is_pulling()
+    s.app.on(Msg.RightPane { open: false, window_w: WINDOW_W }, mut ui.Cmds.new<Msg>())
+    assert !s.app.panels.inspector.is_pulling()
+
+    // Collapsed .CenterRight splitter .Start must be ignored so dragging and ResizeEW cursor never stick.
+    s.app.on_splitter(.CenterRight, .Start, WINDOW_W)
+    assert s.app.dragging is .None && cursor(s.app, s.scene) == .Default
+
+    // Shell error notices remain visible and dismissible in the center workspace while the right pane is collapsed.
+    s.app.show_refused("/projects/Other", false)
+    redraw(mut s)
+    assert s.tree().warnings == [] && s.tree().find("shell-error-banner") is .Some(_)
+    s.play("[{\"key\": \"shell-error-banner-dismiss\"}]")?
+    assert s.app.desk.notice is .None
+
+    // Pending AI permission prompts while collapsed highlight btn-toggle-right, render visibly in center, and Review reopens the right pane.
+    let perm = zonda.acp.PermissionRequest {
+        request_id: "perm-1", tool_call_id: "tc-1", title: .Some("Update title"), kind: .Some("edit")
+        options: [
+            zonda.acp.PermissionOption { option_id: "allow", name: "Allow", kind: .AllowOnce }
+            zonda.acp.PermissionOption { option_id: "deny", name: "Deny", kind: .RejectOnce }
+        ]
+    }
+    assert s.app.panels.chat.pane.push_permission_request("other-thread", "turn-1", perm)
+    redraw(mut s)
+    assert s.tree().warnings == []
+    assert s.get("btn-toggle-right")?.selected
+    assert s.tree().find("chat-global-permission-banner") is .Some(_)
+    assert s.tree().find("chat-permission-review-btn") is .Some(_)
+    s.play("[{\"key\": \"chat-permission-review-btn\"}]")?
+    assert s.app.desk.layout.is_right_open() && s.app.desk.layout.selection.active_chat_tab == .Chat
+    assert !s.get("btn-toggle-right")?.selected
+
+    // Active-thread permission prompt rendered in the center workspace while collapsed includes the conversation name.
+    let active_thread = zonda_ui.panels.chat.make_thread("active-thread", [])
+    active_thread.title = .Some("Spring Poster")
+    s.app.panels.chat.pane.select_loaded_thread(move active_thread)
+    let active_perm = zonda.acp.PermissionRequest {
+        request_id: "perm-active", tool_call_id: "tc-2", title: .Some("Save changes"), kind: .Some("edit")
+        options: [zonda.acp.PermissionOption { option_id: "allow", name: "Allow", kind: .AllowOnce }]
+    }
+    assert s.app.panels.chat.pane.push_permission_request("active-thread", "turn-2", active_perm)
+    s.play(ctrl_shift_b)?
+    assert !s.app.desk.layout.is_right_open()
+    let prompt_node = s.get("chat-permission-prompt")?
+    assert prompt_node.label is .Some(lbl) && lbl.contains("Spring Poster")
+}
+
+priv fn active_job(dir: str) -> zonda_ui.panels.providers.MediaJobRecord {
+    zonda_ui.panels.providers.MediaJobRecord {
+        job_id: "mjob-1", project_dir: dir.clone(), tool_id: "user.cloud.image", tool_kind: "image_gen"
+        backend_kind: "http_async", state: .Running { progress: 0.4 }
+        created_at: "2026-12-20T00:00:00Z", updated_at: "2026-12-20T00:00:01Z"
+    }
+}
+
+test "top bar keeps zero overlap at narrow and wide widths in English and Spanish" {
+    for locale in ["en", "es"] {
+        for width in [MIN_WINDOW_W, WINDOW_W, 1440.0f32] {
+            for (ws_live, disconnected, has_job) in [(true, false, false), (false, false, false), (true, true, false), (true, false, true), (false, false, true)] {
+                if width != MIN_WINDOW_W && (!ws_live || disconnected || has_job) { continue }
+                let s: probe.Stage<Shell, Msg> = probe.Stage.open(Shell.new(LaunchConfig { locale: .Some(locale.clone()) }, true)?, width, WINDOW_H)
+                let m = mirror(DIR)?
+                m.project.title = "Launch Campaign Q2 Extra Long Title"
+                s.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: picture(.Some(move m)) })
+                s.app.desk.ws_live = ws_live
+                if disconnected { s.app.desk.status = .Disconnected { reason: "offline" } }
+                if has_job { s.app.panels.providers.jobs.upsert_job(active_job(DIR)) }
+                s.app.desk.layout.set_viewport_width(width)
+                redraw(mut s)
+                assert s.tree().warnings == []
+                let left = s.get("top-bar-left")?.rect
+                let bar = s.get("command-bar")?.rect
+                let right = s.get("top-bar-right")?.rect
+                let toggle = s.get("btn-toggle-right")?.rect
+                let exp = s.get("btn-open-export-drawer")?.rect
+                assert left[0] + left[2] <= bar[0] + 0.5
+                assert bar[0] + bar[2] <= right[0] + 0.5
+                assert right[0] + right[2] <= width.to_f64() + 0.5
+                assert toggle[0] >= exp[0] + exp[2] - 0.5
+            }
+        }
+    }
+    // Sub-minimum tiled width (600pt, es, job + syncing) must produce zero layout overflow warnings.
+    let tiny: probe.Stage<Shell, Msg> = probe.Stage.open(Shell.new(LaunchConfig { locale: .Some("es") }, true)?, 600.0, WINDOW_H)
+    let m = mirror(DIR)?
+    m.project.title = "Launch Campaign Q2 Extra Long Title"
+    tiny.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: picture(.Some(move m)) })
+    tiny.app.desk.ws_live = false
+    tiny.app.panels.providers.jobs.upsert_job(active_job(DIR))
+    tiny.app.desk.layout.set_viewport_width(600.0)
+    redraw(mut tiny)
+    assert tiny.tree().warnings == []
 }
 
 test "what the pointer is over is only painted: no part of the window is drawn anew for it" {

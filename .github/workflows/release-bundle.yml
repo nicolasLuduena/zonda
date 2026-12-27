@@ -1,6 +1,6 @@
 name: Release Bundles
 
-# Builds the Linux archive and AppImage and tests them. Only release-changeset.yml asks to publish them too.
+# Builds the Linux, macOS, and Windows release bundles and tests them. Only release-changeset.yml asks to publish them too.
 on:
   workflow_call:
     inputs:
@@ -8,6 +8,25 @@ on:
         description: Make the GitHub release, and its tag, from the commit that is built
         type: boolean
         default: false
+    secrets:
+      MACOS_SIGNING_CERT_P12_BASE64:
+        required: false
+      MACOS_SIGNING_CERT_PASSWORD:
+        required: false
+      MACOS_SIGNING_IDENTITY:
+        required: false
+      MACOS_NOTARY_KEY_P8_BASE64:
+        required: false
+      MACOS_NOTARY_KEY_ID:
+        required: false
+      MACOS_NOTARY_ISSUER_ID:
+        required: false
+      WINDOWS_SIGNING_CERT_PFX_BASE64:
+        required: false
+      WINDOWS_SIGNING_CERT_PASSWORD:
+        required: false
+      WINDOWS_SIGNING_TIMESTAMP_URL:
+        required: false
   workflow_dispatch:
 
 permissions: {}
@@ -16,7 +35,7 @@ env:
   # The file name of the ADR in docs/adr/ that says under which licence we give out FFmpeg. There must be
   # one before anyone can get our builds, and anyone can download the artifacts of a workflow of a public
   # repository. While this is empty, the bundles are built and tested but don't leave the runner.
-  FFMPEG_LICENCE_ADR: ""
+  FFMPEG_LICENCE_ADR: "0006-ffmpeg-release-licensing.md"
 
 jobs:
   bundle:
@@ -65,6 +84,7 @@ jobs:
           set -euo pipefail
           VERSION=$(python3 scripts/release-changeset.py version)
           packaging/linux/stage-bundle.sh --stage-dir out/bundle/stage --expected-version "$VERSION" --max-glibc 2.43 \
+            --ffmpeg-license /usr/share/doc/ffmpeg/LICENSE.txt \
             --archive "out/bundle/release/zonda-$VERSION-linux-x64.tar.zst"
           packaging/linux/build-appimage.sh --stage-dir out/bundle/stage --runtime "$RUNNER_TEMP/runtime" \
             --out "out/bundle/release/Zonda-$VERSION-x86_64.AppImage"
@@ -82,9 +102,361 @@ jobs:
           path: out/bundle/release/
           if-no-files-found: error
 
+  bundle-macos:
+    name: macOS archive and DMG (arm64)
+    runs-on: macos-15
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Look for the decision on FFmpeg's licence
+        id: licence
+        env:
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          if [ -n "$FFMPEG_LICENCE_ADR" ] && [ -f "docs/adr/$FFMPEG_LICENCE_ADR" ]; then
+            echo "decided=true" >> "$GITHUB_OUTPUT"
+          elif [ "$PUBLISH" = true ]; then
+            echo "::error::Nothing can be published before an ADR settles FFmpeg's licence, as docs/adr/0004 asks. Then set FFMPEG_LICENCE_ADR in this workflow."
+            exit 1
+          else
+            echo "::notice::The bundles are not uploaded, because no ADR settles FFmpeg's licence yet (docs/adr/0004)."
+          fi
+      - name: Cache Blood toolchain, wgpu-native, HarfBuzz, and LGPL FFmpeg
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/zonda/blood-*/release
+            ~/.cache/zonda/wgpu-native-*
+            ~/.cache/zonda/harfbuzz-*
+            ~/.cache/zonda/ffmpeg-macos-*
+          key: release-macos-arm64-${{ hashFiles('tools/blood.py', 'tools/fetch-harfbuzz.patch', 'tools/build-macos-ffmpeg.sh') }}
+      - name: Install LLVM, LGPL FFmpeg, and zstd
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+        run: |
+          set -euo pipefail
+          brew install llvm zstd
+          if brew list --formula ffmpeg >/dev/null 2>&1; then
+            brew uninstall --ignore-dependencies ffmpeg
+          fi
+          tools/build-macos-ffmpeg.sh --install-deps --github-env
+          /opt/homebrew/opt/llvm/bin/clang --version
+      - name: Build zondad
+        run: tools/blood build --release zondad.main -o out/zondad
+      - name: Build zonda_cli
+        run: tools/blood build --release zonda_cli.main -o out/zonda_cli
+      - name: Build zonda_ui
+        run: tools/blood build --release zonda_ui.main -o out/zonda_ui
+      - name: Prepare macOS signing credentials
+        env:
+          MACOS_SIGNING_CERT_P12_BASE64: ${{ secrets.MACOS_SIGNING_CERT_P12_BASE64 }}
+          MACOS_SIGNING_CERT_PASSWORD: ${{ secrets.MACOS_SIGNING_CERT_PASSWORD }}
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          MACOS_NOTARY_KEY_P8_BASE64: ${{ secrets.MACOS_NOTARY_KEY_P8_BASE64 }}
+          MACOS_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          MACOS_NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          if [ -z "${MACOS_SIGNING_CERT_P12_BASE64//[[:space:]]/}" ]; then
+            echo "::notice::The macOS bundle will be ad-hoc signed because MACOS_SIGNING_CERT_P12_BASE64 is not configured."
+            exit 0
+          fi
+
+          KEYCHAIN_PATH="$RUNNER_TEMP/zonda-signing.keychain-db"
+          P12_PATH="$RUNNER_TEMP/zonda-signing.p12"
+          NOTARY_KEY_PATH="$RUNNER_TEMP/zonda-notary.p8"
+          IDENTITY_FILE="$RUNNER_TEMP/zonda-sign-identity"
+
+          KEYCHAIN_PASS="$(openssl rand -hex 24)"
+          echo "::add-mask::$KEYCHAIN_PASS"
+
+          (
+            umask 077
+            OUT_PATH="$P12_PATH" B64_DATA="$MACOS_SIGNING_CERT_P12_BASE64" python3 -c \
+              'import base64, os, pathlib; pathlib.Path(os.environ["OUT_PATH"]).write_bytes(base64.b64decode(os.environ["B64_DATA"]))'
+          )
+
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$P12_PATH" \
+            -k "$KEYCHAIN_PATH" \
+            -P "$MACOS_SIGNING_CERT_PASSWORD" \
+            -T /usr/bin/codesign
+          rm -f "$P12_PATH"
+          security set-key-partition-list \
+            -S apple-tool:,apple:,codesign: \
+            -s \
+            -k "$KEYCHAIN_PASS" \
+            "$KEYCHAIN_PATH"
+
+          EXISTING_KEYCHAINS=()
+          while IFS= read -r kc; do
+            kc="${kc#"${kc%%[![:space:]]*}"}"
+            kc="${kc%\"}"
+            kc="${kc#\"}"
+            if [ -n "$kc" ]; then
+              EXISTING_KEYCHAINS+=("$kc")
+            fi
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "$KEYCHAIN_PATH" "${EXISTING_KEYCHAINS[@]+"${EXISTING_KEYCHAINS[@]}"}"
+
+          SIGN_IDENTITY="$MACOS_SIGNING_IDENTITY"
+          if [ -z "$SIGN_IDENTITY" ]; then
+            SIGN_IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | awk -F'"' '/Developer ID Application:/ { print $2; exit }')"
+            if [ -z "$SIGN_IDENTITY" ]; then
+              echo "::error::No 'Developer ID Application:' identity found in the imported macOS signing certificate." >&2
+              exit 1
+            fi
+          fi
+          (
+            umask 077
+            printf '%s' "$SIGN_IDENTITY" > "$IDENTITY_FILE"
+          )
+
+          if [ -n "$MACOS_NOTARY_KEY_P8_BASE64" ] || [ -n "$MACOS_NOTARY_KEY_ID" ] || [ -n "$MACOS_NOTARY_ISSUER_ID" ]; then
+            if [ -z "$MACOS_NOTARY_KEY_P8_BASE64" ] || [ -z "$MACOS_NOTARY_KEY_ID" ] || [ -z "$MACOS_NOTARY_ISSUER_ID" ]; then
+              echo "::error::MACOS_NOTARY_KEY_P8_BASE64, MACOS_NOTARY_KEY_ID, and MACOS_NOTARY_ISSUER_ID must all be set together." >&2
+              exit 1
+            fi
+            (
+              umask 077
+              OUT_PATH="$NOTARY_KEY_PATH" B64_DATA="$MACOS_NOTARY_KEY_P8_BASE64" python3 -c \
+                'import base64, os, pathlib; pathlib.Path(os.environ["OUT_PATH"]).write_bytes(base64.b64decode(os.environ["B64_DATA"]))'
+            )
+          else
+            echo "::notice::macOS bundle will be Developer ID signed without notarization because MACOS_NOTARY_* secrets are not configured."
+          fi
+      - name: Stage Zonda.app, archive, and DMG
+        env:
+          MACOS_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          MACOS_NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          VERSION=$(python3 scripts/release-changeset.py version)
+          FFMPEG_LIC="$ZONDA_FFMPEG_LICENSE"
+          if [ ! -f "$FFMPEG_LIC" ]; then
+            echo "::error::Missing LGPL FFmpeg license file: $FFMPEG_LIC" >&2
+            exit 1
+          fi
+          EXTRA_ARGS=(--ffmpeg-lib "$ZONDA_FFMPEG_LIB" --ffmpeg-license "$FFMPEG_LIC")
+          if [ -f "$RUNNER_TEMP/zonda-sign-identity" ]; then
+            SIGN_IDENTITY="$(cat "$RUNNER_TEMP/zonda-sign-identity")"
+            EXTRA_ARGS+=(--sign-identity "$SIGN_IDENTITY")
+            if [ -f "$RUNNER_TEMP/zonda-notary.p8" ]; then
+              EXTRA_ARGS+=(
+                --notarize-key "$RUNNER_TEMP/zonda-notary.p8"
+                --notarize-key-id "$MACOS_NOTARY_KEY_ID"
+                --notarize-issuer "$MACOS_NOTARY_ISSUER_ID"
+              )
+            fi
+          fi
+          packaging/macos/stage-bundle.sh \
+            --stage-dir out/bundle/macos/stage \
+            --expected-version "$VERSION" \
+            "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}" \
+            --archive "out/bundle/release/zonda-$VERSION-macos-arm64.tar.zst" \
+            --dmg "out/bundle/release/Zonda-$VERSION-arm64.dmg"
+      - name: Clean up macOS signing credentials
+        if: always()
+        run: |
+          set +e
+          KEYCHAIN_PATH="$RUNNER_TEMP/zonda-signing.keychain-db"
+          if [ -f "$KEYCHAIN_PATH" ]; then
+            security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true
+          fi
+          rm -f \
+            "$KEYCHAIN_PATH" \
+            "$RUNNER_TEMP/zonda-signing.p12" \
+            "$RUNNER_TEMP/zonda-notary.p8" \
+            "$RUNNER_TEMP/zonda-sign-identity"
+          exit 0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.licence.outputs.decided == 'true'
+        with:
+          name: zonda-macos-arm64
+          path: out/bundle/release/
+          if-no-files-found: error
+
+  bundle-windows:
+    name: Windows zip archive (x64)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Configure LF line endings on Windows
+        shell: pwsh
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.symlinks false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Look for the decision on FFmpeg's licence
+        id: licence
+        shell: pwsh
+        env:
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:FFMPEG_LICENCE_ADR -and (Test-Path (Join-Path 'docs/adr' $env:FFMPEG_LICENCE_ADR))) {
+            Add-Content -Path $env:GITHUB_OUTPUT -Value 'decided=true'
+          } elseif ($env:PUBLISH -eq 'true') {
+            Write-Output '::error::Nothing can be published before an ADR settles FFmpeg''s licence, as docs/adr/0004 asks. Then set FFMPEG_LICENCE_ADR in this workflow.'
+            exit 1
+          } else {
+            Write-Output '::notice::The bundles are not uploaded, because no ADR settles FFmpeg''s licence yet (docs/adr/0004).'
+          }
+      - name: Cache Blood toolchain, wgpu-native, HarfBuzz, and Windows SDKs
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/zonda/blood-*/release
+            ~/.cache/zonda/wgpu-native-*
+            ~/.cache/zonda/harfbuzz-*
+            ~/.cache/zonda/win-sdks
+          key: release-windows-x86_64-${{ hashFiles('tools/blood.py', 'tools/fetch-harfbuzz.patch', 'tools/fetch-win-sdks.py') }}
+      - name: Provision LLVM, MSVC environment, and FFmpeg/libcurl SDKs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $llvmDirs = @(
+            'C:\Program Files\LLVM\bin',
+            'C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin'
+          )
+          foreach ($tool in @('clang.exe', 'lld-link.exe', 'llvm-dlltool.exe')) {
+            if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
+              foreach ($dir in $llvmDirs) {
+                if (Test-Path (Join-Path $dir $tool)) {
+                  $env:PATH = "$dir;$env:PATH"
+                  Add-Content -Path $env:GITHUB_PATH -Value $dir
+                  break
+                }
+              }
+            }
+          }
+          if (-not (Get-Command clang.exe -ErrorAction SilentlyContinue) -or -not (Get-Command lld-link.exe -ErrorAction SilentlyContinue) -or -not (Get-Command llvm-dlltool.exe -ErrorAction SilentlyContinue)) {
+            choco install llvm -y --no-progress
+            $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
+            Add-Content -Path $env:GITHUB_PATH -Value 'C:\Program Files\LLVM\bin'
+          }
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) { throw "Visual Studio C++ build tools not found" }
+          $vcvars = Join-Path $vsPath 'VC\Auxiliary\Build\vcvars64.bat'
+          $lines = cmd /c "`"$vcvars`" >nul && set"
+          foreach ($line in $lines) {
+            if ($line -match '^(INCLUDE|LIB|LIBPATH)=(.*)$') {
+              [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process')
+              Add-Content -Path $env:GITHUB_ENV -Value $line
+            }
+          }
+          python tools/fetch-win-sdks.py --github-env
+      - name: Build zondad, zonda_cli, and zonda_ui
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .\tools\blood.cmd build --release zondad.main -o out\zondad.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\tools\blood.cmd build --release zonda_cli.main -o out\zonda_cli.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\tools\blood.cmd build --release zonda_ui.main -o out\zonda_ui.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Import Windows Authenticode signing certificate
+        shell: pwsh
+        env:
+          WINDOWS_SIGNING_CERT_PFX_BASE64: ${{ secrets.WINDOWS_SIGNING_CERT_PFX_BASE64 }}
+          WINDOWS_SIGNING_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGNING_CERT_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGNING_CERT_PFX_BASE64)) {
+            Write-Output '::notice::Windows binaries will be unsigned because WINDOWS_SIGNING_CERT_PFX_BASE64 is not configured.'
+            exit 0
+          }
+          $pfxPath = Join-Path $env:RUNNER_TEMP 'zonda-signing.pfx'
+          $b64 = ($env:WINDOWS_SIGNING_CERT_PFX_BASE64 -replace '\s+', '')
+          [System.IO.File]::WriteAllBytes($pfxPath, [System.Convert]::FromBase64String($b64))
+          if ([string]::IsNullOrEmpty($env:WINDOWS_SIGNING_CERT_PASSWORD)) {
+            $imported = @(Import-PfxCertificate -FilePath $pfxPath -CertStoreLocation 'Cert:\CurrentUser\My')
+          } else {
+            $securePass = ConvertTo-SecureString -String $env:WINDOWS_SIGNING_CERT_PASSWORD -AsPlainText -Force
+            $imported = @(Import-PfxCertificate -FilePath $pfxPath -CertStoreLocation 'Cert:\CurrentUser\My' -Password $securePass)
+          }
+          Remove-Item -Path $pfxPath -Force -ErrorAction SilentlyContinue
+          $leaf = $imported | Where-Object { $_.HasPrivateKey } | Select-Object -First 1
+          if (-not $leaf) {
+            throw 'Imported PFX did not contain a certificate with a private key.'
+          }
+          $thumbprint = $leaf.Thumbprint
+          $allThumbprints = ($imported | ForEach-Object { $_.Thumbprint }) -join ','
+          Add-Content -Path $env:GITHUB_ENV -Value "ZONDA_WIN_SIGN_THUMBPRINT=$thumbprint"
+          Add-Content -Path $env:GITHUB_ENV -Value "ZONDA_WIN_IMPORTED_THUMBPRINTS=$allThumbprints"
+      - name: Stage and pack Windows zip archive
+        shell: pwsh
+        env:
+          WINDOWS_SIGNING_TIMESTAMP_URL: ${{ secrets.WINDOWS_SIGNING_TIMESTAMP_URL }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (python scripts/release-changeset.py version).Trim()
+          $stageArgs = @(
+            'packaging/windows/stage-bundle.py',
+            '--stage-dir', 'out/bundle/windows/stage',
+            '--dll-dir', $env:ZONDA_FFMPEG_BIN,
+            '--dll-dir', $env:ZONDA_CURL_BIN,
+            '--ffmpeg-license', $env:ZONDA_FFMPEG_LICENSE,
+            '--expected-version', $version,
+            '--archive', "out/bundle/release/zonda-$version-windows-x64.zip"
+          )
+          if ($env:ZONDA_WIN_SIGN_THUMBPRINT) {
+            $stageArgs += @('--sign-thumbprint', $env:ZONDA_WIN_SIGN_THUMBPRINT)
+            if ($env:WINDOWS_SIGNING_TIMESTAMP_URL) {
+              $stageArgs += @('--timestamp-url', $env:WINDOWS_SIGNING_TIMESTAMP_URL)
+            }
+          }
+          python @stageArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Clean up Windows signing certificate
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          if ($env:ZONDA_WIN_IMPORTED_THUMBPRINTS) {
+            foreach ($tp in ($env:ZONDA_WIN_IMPORTED_THUMBPRINTS -split ',')) {
+              if ($tp) {
+                $certPath = "Cert:\CurrentUser\My\$tp"
+                if (Test-Path $certPath) {
+                  Remove-Item -Path $certPath -Force -ErrorAction SilentlyContinue
+                }
+              }
+            }
+          } elseif ($env:ZONDA_WIN_SIGN_THUMBPRINT) {
+            $certPath = "Cert:\CurrentUser\My\$env:ZONDA_WIN_SIGN_THUMBPRINT"
+            if (Test-Path $certPath) {
+              Remove-Item -Path $certPath -Force -ErrorAction SilentlyContinue
+            }
+          }
+          $pfxPath = Join-Path $env:RUNNER_TEMP 'zonda-signing.pfx'
+          if (Test-Path $pfxPath) {
+            Remove-Item -Path $pfxPath -Force -ErrorAction SilentlyContinue
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.licence.outputs.decided == 'true'
+        with:
+          name: zonda-windows-x64
+          path: out/bundle/release/
+          if-no-files-found: error
+
   publish:
     name: Publish the GitHub release
-    needs: bundle
+    needs: [bundle, bundle-macos, bundle-windows]
     if: inputs.publish
     runs-on: ubuntu-26.04
     timeout-minutes: 15
@@ -98,6 +470,14 @@ jobs:
         with:
           name: zonda-linux-x64
           path: release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: zonda-macos-arm64
+          path: release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: zonda-windows-x64
+          path: release
       # `latest.json` goes here (#211): make it from the files in release/, sign it with
       # ZONDA_UPDATE_SIGNING_KEY and put it in release/ too. v0.3.0 installs what that file offers, so a release
       # must not hold it before #211 knows how v0.3.0 takes a Blood bundle.
@@ -107,7 +487,11 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+          rm -f release/SHA256SUMS.txt
+          (cd release && LC_ALL=C sha256sum -- * > "$RUNNER_TEMP/SHA256SUMS.txt")
+          mv "$RUNNER_TEMP/SHA256SUMS.txt" release/SHA256SUMS.txt
           (cd release && sha256sum --check SHA256SUMS.txt)
+          cat release/SHA256SUMS.txt
           VERSION=$(python3 scripts/release-changeset.py version)
           RELEASED=$(scripts/release-published "$VERSION")
           if [ "$RELEASED" = yes ]; then

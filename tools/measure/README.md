@@ -4,12 +4,14 @@ Is it right, is it fast, and is the sound with the picture? Every tool explains 
 
 | Tool | Answers |
 |---|---|
+| `release-bench` | Runs all 7 release-hardening benchmarks (`#248`) on a private headless Sway desktop (`tools/desk`), writes JSON & Markdown reports, enforces fixed budgets, and compares against hardware-scoped baselines in `baselines/` (failing on broken budgets or >15% regressions). Uses `--film 4` (1 base 1080p60 track + 3 overlays) for `playback_120hz`, `beep-probe 960` (20 ms gap threshold) + `max_ms < 8.33 ms` for `edit_during_playback`, and `player_check --offscreen --sound --log` for `av_sync` (real PipeWire output without wlroots headless timer drift; display latency is checked separately by `latency`). Refuses to run timing gates in CI / emulated GPUs. |
 | `bench` | How long does a refresh take at 120 Hz, also right after a cut? |
 | `sync` | How far is the sound from the picture: at the start, after a loop, a seek, `set_spans`, a long pause, or a sound server that slept? How soon after a call? |
 | `latency SPANS` | Do pictures reach the screen in the refresh the player aimed at? |
 | `private COMMAND` | Runs a command with a screen and speaker of its own. `bench`, `sync`, and `latency` start themselves this way |
 | `make-media DIR` | Makes the test clips. They stay out of git |
 | `offer` | Hands one file to another machine |
+| `test_release_bench.py` | Pure deterministic unit tests for `release-bench` (hardware fingerprinting, repeat spread, budgets, +15% regression comparator, parsers, and CI guard). Safe in CI. |
 
 `bench` and `sync` take `--film N`: the same clips as a composition of N video tracks, played by `player.Film` as the app does, with every picture drawn by `render`.
 

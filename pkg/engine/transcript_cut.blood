@@ -450,9 +450,29 @@ priv fn refuse_shared_transcript(
     }
 }
 
+/// `known` and what a cut takes out now. The new ranges count in the transcript as the cuts before left it.
+priv fn add_cut_from_source(
+    known: Vec<zonda.time.TimeRange>,
+    removed_ranges: Vec<zonda.time.TimeRange>,
+) -> Vec<zonda.time.TimeRange> fails { EngineError } {
+    let all = known.clone()
+    for range in removed_ranges.view_of() {
+        all.push(try {
+            zonda.time.TimeRange {
+                start: zonda.proto.expand_tick_across_removed_ranges(range.start, known)?,
+                end: zonda.proto.expand_tick_across_removed_ranges(range.end, known)?,
+            }
+        } catch {
+            _ => fail cut_err("failed to find the cut in the source media"),
+        })
+    }
+    coalesce_time_ranges(all)
+}
+
 priv fn updated_transcript_asset(
     old_asset: zonda.doc.TranscriptAsset,
     new_doc: zonda.doc.TranscriptDocument,
+    removed_ranges: Vec<zonda.time.TimeRange>,
     media: Map<str, zonda.doc.SmartMedia>,
 ) -> zonda.doc.TranscriptAsset fails { EngineError } {
     let rendered = try { new_doc.to_json_pretty()? } catch { e => fail .Doc(e) }
@@ -464,6 +484,7 @@ priv fn updated_transcript_asset(
     asset.size_bytes = rendered.len()
     asset.word_count = new_doc.words.len().to_u32()
     asset.duration = new_doc.duration()
+    if old_asset.source_media_id is .Some(_) { asset.cut_from_source = add_cut_from_source(old_asset.cut_from_source, removed_ranges)? }
     try { asset.validate(media)? } catch { e => fail .Doc(e) }
     asset
 }
@@ -584,7 +605,7 @@ priv fn apply_transcript_cut(
         fail cut_err("transcript cut cannot reduce timeline duration to zero")
     }
     let (new_doc, removed_words) = build_updated_transcript(old_doc, plan.transcript_removed_ranges)?
-    let new_asset = updated_transcript_asset(old_asset, new_doc, project.media)?
+    let new_asset = updated_transcript_asset(old_asset, new_doc, plan.transcript_removed_ranges, project.media)?
     let new_transcripts = project.transcripts.clone()
     new_transcripts.insert(transcript_id.clone(), new_asset.clone())
 
@@ -613,6 +634,8 @@ priv fn apply_transcript_cut(
     for shape in new_shapes.view_of() {
         let _ = try { shape.validate(new_duration, project.variables)? } catch { e => fail .Doc(e) }
     }
+    let (new_texts, text_transitions) = timed_texts_after_cut(project.timed_texts_for(composition_id), plan.timeline_removed_ranges)?
+    for text in new_texts { let _ = try { text.validate(new_duration, project.variables)? } catch { e => fail .Doc(e) } }
 
     // Everything has passed.
     let new_timeline = timeline.clone()
@@ -623,6 +646,7 @@ priv fn apply_transcript_cut(
         project.audio_tracks.insert(composition_id.clone(), move new_audio_tracks)
     }
     if !shape_transitions.is_empty() { store_timed_shapes(mut project, composition_id, new_shapes) }
+    if !text_transitions.is_empty() { store_timed_texts(mut project, composition_id, new_texts) }
     project.transcripts.insert(transcript_id.clone(), new_asset.clone())
     transcript_docs.insert(transcript_id.clone(), move new_doc)
 
@@ -636,6 +660,7 @@ priv fn apply_transcript_cut(
         track_deltas: track_deltas.clone(),
         audio_track_deltas: audio_track_deltas.clone(),
         timed_shape_transitions: shape_transitions.clone(),
+        timed_text_transitions: text_transitions.clone(),
         old_transcript_asset: old_asset.clone(),
         new_transcript_asset: new_asset.clone(),
         removed_words: removed_words.clone(),
@@ -652,6 +677,7 @@ priv fn apply_transcript_cut(
         track_deltas: move track_deltas,
         audio_track_deltas: move audio_track_deltas,
         timed_shape_transitions: move shape_transitions,
+        timed_text_transitions: move text_transitions,
         old_transcript_asset: move new_asset,
         new_transcript_asset: move old_asset,
         removed_words: move removed_words,

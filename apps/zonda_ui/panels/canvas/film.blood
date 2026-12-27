@@ -18,7 +18,13 @@ struct FilmPress {
 
 /// The clip where the hand has it.
 @derive(Eq)
-pub struct PulledClip { track_id: str, clip_id: str, transform: zonda.doc.Transform2D }
+pub struct PulledClip {
+    track_id: str
+    clip_id: str
+    transform: zonda.doc.Transform2D
+    /// What a text wraps at while its side is pulled.
+    max_width: Option<f32> = .None
+}
 
 /// No id has a line break in it.
 priv fn clip_key(track_id: str, clip_id: str) -> str { "$track_id\n$clip_id" }
@@ -28,7 +34,19 @@ fn clip_of_key(key: str) -> Option<(str, str)> {
     .Some(("${key[..at]}", "${key[at + 1..]}"))
 }
 
-/// The open film's name and its clips that are seen at the playhead, the lowest first. Captions lie where their
+/// The key of a text over the film. Texts are on no track.
+fn is_text_key(track_id: str) -> bool { track_id == zonda_ui.panels.timeline.TEXT_TRACK_ID }
+
+/// A text over the film as a layer that says and looks like what is drawn.
+fn film_text(project: zonda.doc.Project, of: zonda.doc.TimedTextLayer) -> Option<zonda.doc.Layer> {
+    let .Ok((text, style)) = (try of.resolve(project.variables)) else { return .None }
+    .Some(zonda.doc.Layer {
+        id: clip_key(zonda_ui.panels.timeline.TEXT_TRACK_ID, of.id), name: of.name.clone(), visible: of.visible, locked: of.locked, opacity: of.opacity
+        transform: of.transform, content: .Text { text, language: of.language.clone(), style }
+    })
+}
+
+/// The open film's name and its clips and texts that are seen at the playhead, the lowest first. Captions lie where their
 /// style says, so they are not among them.
 fn film_page(desk: zonda_ui.Desk) -> Option<(str, zonda.doc.Page)> {
     let .Some(m) = desk.mirror else { return .None }
@@ -45,6 +63,10 @@ fn film_page(desk: zonda_ui.Desk) -> Option<(str, zonda.doc.Page)> {
                     if at < c.timeline_in.value || at >= c.timeline_in.value + c.duration.value || c.opacity <= 0.0 { continue }
                     layers.push(zonda.doc.Layer { id: clip_key(track.id, c.id), name: c.name.clone(), visible: true, opacity: c.opacity, transform: c.transform, content: .Image { media_id: c.media_id.clone() } })
                 }
+            }
+            for one in m.project.timed_texts_for(comp_id) {
+                if !one.visible || one.opacity <= 0.0 || at < one.timeline_in.value || at >= one.timeline_in.value + one.duration.value { continue }
+                if film_text(m.project, one) is .Some(layer) { layers.push(layer) }
             }
             .Some((comp_id, zonda.doc.Page { id: FILM_PAGE, name: comp.name.clone(), width: timeline.width, height: timeline.height, background: timeline.background, layers }))
         }
@@ -70,9 +92,9 @@ fn State.film_overlay(s: State, desk: zonda_ui.Desk, vp: zonda.canvas_math.Canva
     let .Some(m) = desk.mirror else { return .None }
     let picked = if s.manipulation.active_drag is .Some(drag) { Option<str>.Some(drag.layer_id.clone()) } else { s.picked_on_page(desk) }
     let .Some(id) = picked else { return .None }
-    let .Some((_, page)) = film_page(desk) else { return .None }
+    let .Some((comp_id, page)) = film_page(desk) else { return .None }
     let .Some(at) = page.layers.find_index(|l| l.id == id) else { return .None }
-    let size = zonda.canvas_math.layer_natural_size(m.project, page.layers[at])
+    let size = if s.picked_box(m.project, comp_id, page, id) is .Some(known) { Option<[f32; 2]>.Some(known.size) } else { zonda.canvas_math.layer_natural_size_for_page_with_text(m.project, .Some(comp_id.clone()), page.id, page.layers[at], canvas_panel_text_measurer) }
     if size is .None { return .None }
     zonda.canvas_math.compute_selected_layer_overlay_with_size(m.project, page, id, s.effective_selected_layer_transform(id), vp, size)
 }
@@ -84,7 +106,7 @@ pub fn State.pulled_clip(s: State) -> Option<PulledClip> {
         else if s.pending_layer_preview is .Some(p) { (p.layer_id.clone(), p.transform) }
         else { return .None }
     let .Some((track_id, clip_id)) = clip_of_key(key) else { return .None }
-    .Some(PulledClip { track_id, clip_id, transform })
+    .Some(PulledClip { track_id, clip_id, transform, max_width: if s.wrap_shown(key) is .Some(w) { .Some(w.max_width) } else { .None } })
 }
 
 /// Whether the film plays: at once, for the daemon may answer before the next refresh. What the arrow keys still
@@ -108,17 +130,35 @@ pub fn State.tend_film(mut s: State, desk: zonda_ui.Desk, plays: bool) -> bool {
     !there
 }
 
+/// What puts a clip or a text where it was pulled to. A text keeps its own style, and not what it follows.
+priv fn pull_command(drag: zonda.canvas_math.ActiveLayerDrag, desk: zonda_ui.Desk) -> Option<zonda.proto.Command> {
+    let .Some((track_id, clip_id)) = clip_of_key(drag.layer_id) else { return .None }
+    let composition_id = drag.composition_id.clone()
+    let transform: Option<zonda.doc.Transform2D> = .Some(drag.preview_transform)
+    if !is_text_key(track_id) { return .Some(.UpdateClip { composition_id, track_id, clip_id, transform }) }
+    let .Some(wrap) = drag.preview_wrap else { return .Some(.UpdateTimedText { composition_id, text_id: clip_id, transform }) }
+    let .Some(m) = desk.mirror else { return .None }
+    let .Some(own) = zonda_ui.panels.timeline.find_text(m.project, composition_id, clip_id) else { return .None }
+    .Some(.UpdateTimedText { composition_id, text_id: clip_id, transform, style: .Some(zonda.doc.TextStyle { max_width: .Some(wrap.max_width), ..own.style.clone() }) })
+}
+
 /// A clip was pulled and is let go: one change, and one step to undo.
 fn State.finish_film_pull(mut s: State, drag: zonda.canvas_math.ActiveLayerDrag, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     let _ = s.manipulation.cancel_drag()
-    if !zonda.canvas_math.transform_exceeds_epsilon(drag.start_transform, drag.preview_transform) { return }
-    let .Some((track_id, clip_id)) = clip_of_key(drag.layer_id) else { return }
-    let label = desk.say(match drag.mode { .Move => "canvas-tx-move-clip", .Scale(_) | .Wrap(_) => "canvas-tx-scale-clip", .Rotate => "canvas-tx-rotate-clip" })
+    if drag.preview_wrap is .None && !zonda.canvas_math.transform_exceeds_epsilon(drag.start_transform, drag.preview_transform) { return }
+    let .Some(command) = pull_command(drag, desk) else { return }
+    let of_text = clip_of_key(drag.layer_id) is .Some((track_id, _)) && is_text_key(track_id)
+    let label = desk.say(match drag.mode {
+        .Move => if of_text { "canvas-tx-move-layer" } else { "canvas-tx-move-clip" }
+        .Scale(_) => if of_text { "canvas-tx-scale-layer" } else { "canvas-tx-scale-clip" }
+        .Wrap(_) => "canvas-tx-wrap-text"
+        .Rotate => if of_text { "canvas-tx-rotate-layer" } else { "canvas-tx-rotate-clip" }
+    })
     let made = try {
-        zonda.proto.Transaction.single(label, .UpdateClip { composition_id: drag.composition_id.clone(), track_id, clip_id, transform: .Some(drag.preview_transform) })?.to_json_pretty()?
+        zonda.proto.Transaction.single(label, move command)?.to_json_pretty()?
     }
     let .Ok(transaction) = move made else { return }
-    s.pending_layer_preview = .Some(PendingLayerPreview { composition_id: drag.composition_id.clone(), page_id: FILM_PAGE, layer_id: drag.layer_id.clone(), transform: drag.preview_transform })
+    s.pending_layer_preview = .Some(PendingLayerPreview { composition_id: drag.composition_id.clone(), page_id: FILM_PAGE, layer_id: drag.layer_id.clone(), transform: drag.preview_transform, wrap: drag.preview_wrap })
     s.keys.asked += 1
     out.ask(.Edit { tag: TAG_TRANSFORM_LAYER, transaction })
 }

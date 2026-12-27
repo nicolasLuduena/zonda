@@ -150,6 +150,8 @@ _Static_assert(sizeof(DWRITE_GLYPH_METRICS) == 28, "DWRITE_GLYPH_METRICS size");
 // Forward COM interface declarations.
 typedef struct IDWriteLocalizedStrings  IDWriteLocalizedStrings;
 typedef struct IDWriteFontFile          IDWriteFontFile;
+typedef struct IDWriteFontFileLoader    IDWriteFontFileLoader;
+typedef struct IDWriteFontFileStream    IDWriteFontFileStream;
 typedef struct IDWriteFontFace          IDWriteFontFace;
 typedef struct IDWriteFont              IDWriteFont;
 typedef struct IDWriteFontFamily        IDWriteFontFamily;
@@ -192,6 +194,12 @@ static const GUID UI_IID_IDWriteTextAnalysisSource = {
 static const GUID UI_IID_IDWriteTextAnalysisSink = {
     0x5810CD44, 0x0CA0, 0x4701, { 0xB3, 0xFA, 0xBE, 0xC5, 0x18, 0x2A, 0xE4, 0xF6 }
 };
+static const GUID UI_IID_IDWriteFontFileLoader = {
+    0x727CAD4E, 0xD6AF, 0x4C9E, { 0x8A, 0x08, 0xD6, 0x95, 0xB1, 0x1C, 0xAA, 0x49 }
+};
+static const GUID UI_IID_IDWriteFontFileStream = {
+    0x6D4865FE, 0x0AB8, 0x4D91, { 0x8F, 0x62, 0x5D, 0xD6, 0xBE, 0x34, 0xA3, 0xE0 }
+};
 
 #define DW_IUNKNOWN_VTBL(T) \
     HRESULT (STDMETHODCALLTYPE *QueryInterface)(T *This, REFIID riid, void **ppv); \
@@ -201,6 +209,27 @@ static const GUID UI_IID_IDWriteTextAnalysisSink = {
 // Opaque COM interfaces (only IUnknown methods invoked directly).
 typedef struct IDWriteFontFileVtbl { DW_IUNKNOWN_VTBL(IDWriteFontFile); } IDWriteFontFileVtbl;
 struct IDWriteFontFile { const IDWriteFontFileVtbl *lpVtbl; };
+
+// IDWriteFontFileStream (implemented in C by text_win.c for in-memory font loading).
+typedef struct IDWriteFontFileStreamVtbl {
+    DW_IUNKNOWN_VTBL(IDWriteFontFileStream);
+    HRESULT (STDMETHODCALLTYPE *ReadFileFragment)(
+        IDWriteFontFileStream *This, const void **fragmentStart, UINT64 fileOffset, UINT64 fragmentSize, void **fragmentContext
+    );                                                                                                 // 3
+    void    (STDMETHODCALLTYPE *ReleaseFileFragment)(IDWriteFontFileStream *This, void *fragmentContext); // 4
+    HRESULT (STDMETHODCALLTYPE *GetFileSize)(IDWriteFontFileStream *This, UINT64 *fileSize);           // 5
+    HRESULT (STDMETHODCALLTYPE *GetLastWriteTime)(IDWriteFontFileStream *This, UINT64 *lastWriteTime); // 6
+} IDWriteFontFileStreamVtbl;
+struct IDWriteFontFileStream { const IDWriteFontFileStreamVtbl *lpVtbl; };
+
+// IDWriteFontFileLoader (implemented in C by text_win.c for in-memory font loading).
+typedef struct IDWriteFontFileLoaderVtbl {
+    DW_IUNKNOWN_VTBL(IDWriteFontFileLoader);
+    HRESULT (STDMETHODCALLTYPE *CreateStreamFromKey)(
+        IDWriteFontFileLoader *This, const void *fontFileReferenceKey, UINT32 fontFileReferenceKeySize, IDWriteFontFileStream **fontFileStream
+    );                                                                                                 // 3
+} IDWriteFontFileLoaderVtbl;
+struct IDWriteFontFileLoader { const IDWriteFontFileLoaderVtbl *lpVtbl; };
 
 typedef struct IDWriteFontSetVtbl { DW_IUNKNOWN_VTBL(IDWriteFontSet); } IDWriteFontSetVtbl;
 struct IDWriteFontSet { const IDWriteFontSetVtbl *lpVtbl; };
@@ -371,13 +400,15 @@ typedef struct IDWriteFactory3Vtbl {
     void   *slot05_RegisterFontCollectionLoader;                                                       // 5
     void   *slot06_UnregisterFontCollectionLoader;                                                     // 6
     HRESULT (STDMETHODCALLTYPE *CreateFontFileReference)(IDWriteFactory3 *This, const WCHAR *path, const FILETIME *last_write, IDWriteFontFile **out); // 7
-    void   *slot08_CreateCustomFontFileReference;                                                      // 8
+    HRESULT (STDMETHODCALLTYPE *CreateCustomFontFileReference)(
+        IDWriteFactory3 *This, const void *key, UINT32 key_size, IDWriteFontFileLoader *loader, IDWriteFontFile **out
+    );                                                                                                 // 8
     void   *slot09_CreateFontFace;                                                                     // 9
     void   *slot10_CreateRenderingParams;                                                              // 10
     void   *slot11_CreateMonitorRenderingParams;                                                       // 11
     void   *slot12_CreateCustomRenderingParams;                                                        // 12
-    void   *slot13_RegisterFontFileLoader;                                                             // 13
-    void   *slot14_UnregisterFontFileLoader;                                                           // 14
+    HRESULT (STDMETHODCALLTYPE *RegisterFontFileLoader)(IDWriteFactory3 *This, IDWriteFontFileLoader *loader);   // 13
+    HRESULT (STDMETHODCALLTYPE *UnregisterFontFileLoader)(IDWriteFactory3 *This, IDWriteFontFileLoader *loader); // 14
     void   *slot15_CreateTextFormat;                                                                   // 15
     void   *slot16_CreateTypography;                                                                   // 16
     void   *slot17_GetGdiInterop;                                                                      // 17

@@ -15,6 +15,8 @@ pub struct State {
     last_skills_ext: Option<str> = .None
     hydrated: bool = false
     tag_seq: u64 = 0
+    /// The answer to a toggle came too late to be shown. The list is asked for once no toggle is on its way.
+    missed_toggle: bool = false
 }
 
 pub enum Msg {
@@ -47,6 +49,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             s.model.reset_for_project_switch(desk.project_dir())
             s.active_badges.clear()
             s.in_flight.clear()
+            s.missed_toggle = false
             s.last_skills_ext = extract_skills_ext(desk)
             s.hydrated = false
             if desk.is_connected() {
@@ -59,6 +62,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
                 s.model.reset_for_project_switch(desk.project_dir())
                 s.active_badges.clear()
                 s.in_flight.clear()
+                s.missed_toggle = false
                 s.last_skills_ext = extract_skills_ext(desk)
                 s.hydrated = false
             }
@@ -71,6 +75,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             s.model.reset_for_disconnect()
             s.active_badges.clear()
             s.in_flight.clear()
+            s.missed_toggle = false
             s.hydrated = false
         }
         .LocaleChanged => refresh_active_badges(mut s, desk)
@@ -89,7 +94,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             }
         }
         .Answer { tag, result } => on_answer(mut s, tag, result, desk, mut out)
-        .Refused { tag, .. } => on_refused(mut s, tag)
+        .Refused { tag, .. } => on_refused(mut s, tag, desk, mut out)
         _ => {}
     }
 }
@@ -319,6 +324,8 @@ priv fn on_answer(mut s: State, tag: str, result: Result<str, str>, desk: zonda_
                     .Ok(cat) => if s.model.apply_toggle_result(project_dir, request_gen, skill_id, cat) {
                         refresh_active_badges(mut s, desk)
                         out.ask(.Say(""))
+                    } else {
+                        s.missed_toggle = true
                     }
                     .Err(err) => {
                         let msg = desk.say_about("skills-toggle-failed", "reason", localize_skill_error_reason(desk.i18n, err))
@@ -332,17 +339,26 @@ priv fn on_answer(mut s: State, tag: str, result: Result<str, str>, desk: zonda_
                     s.model.fail_toggle(skill_id, request_gen, msg)
                 }
             }
+            catch_up(mut s, desk, mut out)
         }
     }
 }
 
-priv fn on_refused(mut s: State, tag: str) {
+/// Asks for the list when a toggle that the daemon has done doesn't show in it.
+priv fn catch_up(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if !s.missed_toggle || s.model.has_pending_toggles() || !desk.is_connected() { return }
+    s.missed_toggle = false
+    request_fetch(mut s, desk, mut out)
+}
+
+priv fn on_refused(mut s: State, tag: str, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     let .Some(kind) = s.in_flight.remove(tag) else { return }
     match kind {
         .Reload { project_dir, request_gen } => if project_dir == s.model.active_project_dir { s.model.cancel_reload(request_gen) }
         .Toggle { project_dir, skill_id, request_gen } => if project_dir == s.model.active_project_dir { s.model.cancel_toggle(skill_id, request_gen) }
         .Fetch { .. } => {}
     }
+    catch_up(mut s, desk, mut out)
 }
 
 priv fn extract_skills_ext(desk: zonda_ui.Desk) -> Option<str> {
@@ -377,7 +393,7 @@ pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, high: f32 = 416.
         v.row("skills-title", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
             v.text("words", desk.say("skills-open-tooltip"), v.style(ui.Style { font: kit.font_ui_medium(), color: .Some(t.text_primary), pad: ui.Insets.xy(zonda_ui.WORDS_IN, 0.0) }))
             let tip = desk.say("skills-reload-tooltip")
-            kit.button(mut v, "btn-reload-skills", desk.say(if reloading { "skills-reloading-btn" } else { "skills-reload-btn" }), kit.ButtonSpec { kind: .Quiet, size: .Sm, tooltip: tip.clone(), disabled: !is_connected || reloading }, t, .Reload)
+            kit.button(mut v, "btn-reload-skills", desk.say(if reloading { "skills-reloading-btn" } else { "skills-reload-btn" }), kit.ButtonSpec { kind: .Quiet, size: .Sm, tooltip: tip.clone(), disabled: !is_connected || reloading || s.model.has_pending_toggles() }, t, .Reload)
             probe.note(mut v, .Description, tip)
         }
 
