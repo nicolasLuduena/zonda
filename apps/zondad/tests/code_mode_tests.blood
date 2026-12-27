@@ -2,19 +2,20 @@
 /// for the experimental Code Mode MCP surface.
 namespace zondad
 
-fn code_mode_settings() -> PlanSettings {
-    PlanSettings {
-        folders: PluginFolders {},
-        policy: zonda.tools.HttpEndpointPolicy.strict(),
-        code_mode_enabled: true,
-    }
-}
-
 fn cm_daemon_bin() -> str needs { std.sys.Env, std.sys.Fs } {
     let from_env = std.sys.Env.var("ZONDA_DAEMON_BIN") ?? ""
     if from_env != "" { return from_env }
     if std.sys.Fs.exists("out/zondad") ?? false {
         return std.sys.Fs.resolve("out/zondad") ?? ""
+    }
+    ""
+}
+
+fn cm_mock_acp_bin() -> str needs { std.sys.Env, std.sys.Fs } {
+    let from_env = std.sys.Env.var("ZONDA_MOCK_ACP_BIN") ?? ""
+    if from_env != "" { return from_env }
+    if std.sys.Fs.exists("out/zonda-mock-acp") ?? false {
+        return std.sys.Fs.resolve("out/zonda-mock-acp") ?? ""
     }
     ""
 }
@@ -60,7 +61,7 @@ test "code mode is off by default and exposes only execute when enabled" {
         assert call_off.contains("unknown MCP tool `execute`")
 
         // Enabled: only `execute` listed (< 1 KB), valid call routes to Sorted.CodeMode.
-        let list_on = match sort_call(std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"), .Owner, code_mode_settings()) {
+        let list_on = match sort_call(std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"), .Owner, no_settings(), true) {
             .Answered { reply } => reply.body,
             _ => "",
         }
@@ -71,7 +72,8 @@ test "code mode is off by default and exposes only execute when enabled" {
         let ok_call = sort_call(
             std.bytes.of_str(call_text("execute", "{\"project_dir\":${quoted(proj_a)},\"code\":\"return 42\"}")),
             .Owner,
-            code_mode_settings(),
+            no_settings(),
+            true,
         )
         assert ok_call is .CodeMode { .. }
 
@@ -80,7 +82,8 @@ test "code mode is off by default and exposes only execute when enabled" {
         let cross = sort_call(
             std.bytes.of_str(call_text("execute", "{\"project_dir\":${quoted(proj_b)},\"code\":\"return 1\"}")),
             agent,
-            code_mode_settings(),
+            no_settings(),
+            true,
         )
         let .Answered { reply: cross_reply } = cross else { assert false; return }
         assert cross_reply.body.contains("\"isError\":true")
@@ -88,7 +91,20 @@ test "code mode is off by default and exposes only execute when enabled" {
     }
 }
 
-test "code mode survives helper crash, malformed helper output, and wall-clock kill timeout" {
+test "encode_tool_result_line degrades gracefully when JSON escaping expands past MAX_WIRE_LINE_BYTES" {
+    // 300 KiB of quotes is well under MAX_WIRE_LINE_BYTES (512 KiB) raw, but double-escaping
+    // inside `HelperToolResult.payload_json` expands it past 600 KiB.
+    let raw_quotes = std.text.repeat("\"", 300_000)
+    let raw = zonda.code_mode.HelperToolResult { seq: 7, ok: true, payload_json: raw_quotes }
+    let line = encode_tool_result_line(raw, "inspect_project")
+    assert line.len() <= zonda.code_mode.MAX_WIRE_LINE_BYTES
+    let trimmed = "${line.trim()}"
+    let decoded = zonda.code_mode.decode_helper_tool_result(trimmed)
+    let .Ok(res) = decoded else { assert false; return }
+    assert res.seq == 7 && !res.ok && res.payload_json.contains("exceeds wire limit")
+}
+
+test "code mode survives helper crash, malformed helper output, kill timeout, and accepts 20s timeout_ms" {
     provide { std.sys.Host } {
         let td = std.test.TempDir.with_prefix("zondad_cm_crash_")?
         defer std.test.TempDir.close_quiet(move td)
@@ -115,7 +131,7 @@ test "code mode survives helper crash, malformed helper output, and wall-clock k
             secrets: [],
             helper_bin: "/bin/false",
             own: dummy_door.clone(),
-        }, dummy_door.clone())
+        }, dummy_door)
         assert crash_reply.body.contains("\"isError\":true")
         assert crash_reply.body.contains("terminated unexpectedly")
 
@@ -130,7 +146,7 @@ test "code mode survives helper crash, malformed helper output, and wall-clock k
             secrets: [],
             helper_bin: junk,
             own: dummy_door.clone(),
-        }, dummy_door.clone())
+        }, dummy_door)
         assert junk_reply.body.contains("\"isError\":true")
         assert junk_reply.body.contains("protocol error")
 
@@ -153,6 +169,26 @@ test "code mode survives helper crash, malformed helper output, and wall-clock k
         assert timeout_reply.body.contains("\"isError\":true")
         assert timeout_reply.body.contains("timed out")
         assert elapsed_ms < 2_500
+
+        // 4. Valid timeout_ms above 10_000 (20_000 <= HARD_MAX_TIMEOUT_MS) does not fail with EPERM
+        let zondad = cm_daemon_bin()
+        if zondad != "" {
+            let long_limits = zonda.code_mode.SandboxLimits.standard()
+            long_limits.timeout_ms = 20_000
+            let long_reply = run_code_mode_job(CodeModeJob {
+                who: 4,
+                call_id: "4",
+                code: "return 123",
+                project: root.clone(),
+                agent: "",
+                limits: long_limits,
+                secrets: [],
+                helper_bin: zondad,
+                own: dummy_door.clone(),
+            }, dummy_door)
+            assert long_reply.body.contains("\"isError\":false")
+            assert long_reply.body.contains("\"value\":123")
+        }
     }
 }
 
@@ -254,7 +290,7 @@ return {
     }
 }
 
-test "live zondad --code-mode survives adversarial scripts, blocks host escape, and scrubs secrets" {
+test "live zondad --code-mode survives adversarial scripts, blocks host escape, and scrubs multi-line and padded secrets" {
     provide { std.sys.Host } {
         let zondad = cm_daemon_bin()
         if zondad == "" { std.sys.Stdio.eprintln("skipped, no zondad: build out/zondad or set ZONDA_DAEMON_BIN"); return }
@@ -270,14 +306,18 @@ test "live zondad --code-mode survives adversarial scripts, blocks host escape, 
         defer { std.sys.IoChild.abort(move daemon) }
         let door = film_door("${root}/run/daemon.json")?
 
-        // Store a real user secret so Front.secret_cache tracks it.
+        // Store single-line, multi-line, and whitespace-padded secrets.
         let secret = "sk-zonda-codemode-secret-99887766"
-        let (s_status, _) = door.post("/v1/secrets/set", "{\"key\":\"OPENAI_API_KEY\",\"value\":${quoted(secret)}}", 5_000)?
-        assert s_status == 200
+        let inner_line = "PRIVATE-KEY-INNER-LINE-44556677"
+        let multiline = "-----BEGIN TEST KEY-----\n${inner_line}\n-----END TEST KEY-----"
+        let padded_core = "sk-padded-secret-11223344"
+        let padded = "  ${padded_core}  "
+        assert door.post("/v1/secrets/set", "{\"key\":\"OPENAI_API_KEY\",\"value\":${quoted(secret)}}", 5_000)?.0 == 200
+        assert door.post("/v1/secrets/set", "{\"key\":\"SIGNING_PEM\",\"value\":${quoted(multiline)}}", 5_000)?.0 == 200
+        assert door.post("/v1/secrets/set", "{\"key\":\"PADDED_TOKEN\",\"value\":${quoted(padded)}}", 5_000)?.0 == 200
 
         // 1. Endless loop
         let (st1, b1) = cm_mcp_post(door, call_text("execute", "{\"project_dir\":${quoted(project)},\"code\":\"while true do end\"}"), 10_000)?
-        if !b1.contains("Limit") { let _ = dbg("LIVE_LOOP_FAIL st=${st1} body=${b1}") }
         assert st1 == 200 && b1.contains("\"isError\":true") && b1.contains("Limit")
 
         // 2. Huge string bomb
@@ -297,17 +337,17 @@ test "live zondad --code-mode survives adversarial scripts, blocks host escape, 
         let (st5, b5) = cm_mcp_post(door, call_text("execute", "{\"project_dir\":${quoted(project)},\"code\":\"return tools.delete_project({project_dir='/tmp',confirm_title='x'})\"}"), 10_000)?
         assert st5 == 200 && b5.contains("\"isError\":true") && b5.contains("not permitted in Code Mode")
 
-        // 6. Secret redaction in return value, logs, and errors
-        let echo_code = "print('log:' .. '${secret}') return { leaked = '${secret}' }"
+        // 6. Secret redaction in return value, logs, and errors (including inner lines & trimmed forms)
+        let echo_code = "print('log:' .. '${secret} ' .. '${inner_line} ' .. '${padded_core}') return { s = '${secret}', m = '${inner_line}', p = '${padded_core}' }"
         let (st6, b6) = cm_mcp_post(door, call_text("execute", "{\"project_dir\":${quoted(project)},\"code\":${std.json.encode(echo_code)}}"), 10_000)?
         assert st6 == 200 && b6.contains("\"isError\":false")
-        assert !b6.contains(secret)
+        assert !b6.contains(secret) && !b6.contains(inner_line) && !b6.contains(padded_core)
         assert b6.contains("[REDACTED]")
 
-        let err_code = "error('boom ${secret}')"
+        let err_code = "error('boom ${secret} ${inner_line} ${padded_core}')"
         let (st7, b7) = cm_mcp_post(door, call_text("execute", "{\"project_dir\":${quoted(project)},\"code\":${std.json.encode(err_code)}}"), 10_000)?
         assert st7 == 200 && b7.contains("\"isError\":true")
-        assert !b7.contains(secret)
+        assert !b7.contains(secret) && !b7.contains(inner_line) && !b7.contains(padded_core)
         assert b7.contains("[REDACTED]")
 
         // Daemon is still completely healthy after all adversarial runs!
@@ -316,60 +356,77 @@ test "live zondad --code-mode survives adversarial scripts, blocks host escape, 
     }
 }
 
-test "Turn Undo reverts every edit made across multiple dispatch_transaction calls in one turn" {
-    provide {
-        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
-        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi, std.Unsafe
-    } {
-        let td = std.test.TempDir.with_prefix("zondad_cm_undo_")?
+/// Polls `project`'s saved title until it matches `wanted`.
+fn wait_project_title(project: str, wanted: str) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    for _ in 0..200 {
+        if (try saved_project(project)) is .Ok(p) && p.title == wanted {
+            return true
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    false
+}
+
+/// Polls `/v1/chats/undo-turn` past 409 (turn still running) until the turn ends.
+fn wait_turn_undo(door: OwnDoor, body: str) -> u16 needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Unanswered } {
+    for _ in 0..200 {
+        let (st, _) = door.post("/v1/chats/undo-turn", body, 5_000)?
+        if st != 409u16 {
+            return st
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    409u16
+}
+
+test "live zondad --code-mode enforces Agent scope and Turn Undo reverts all script edits" {
+    provide { std.sys.Host } {
+        let zondad = cm_daemon_bin()
+        let mock_acp = cm_mock_acp_bin()
+        if zondad == "" || mock_acp == "" {
+            std.sys.Stdio.eprintln("skipped, need zondad and mock_acp: build out/zondad and out/zonda-mock-acp")
+            return
+        }
+        let td = std.test.TempDir.with_prefix("zondad_cm_live_undo_")?
         defer std.test.TempDir.close_quiet(move td)
         let root = std.sys.Fs.resolve(td.path())?
-        let p = cm_make_overflow_project(root, "undo-multi")?
-        let cfg = std.path.join(root, "cfg")
-        std.sys.Fs.make_dir_all(cfg)?
+        let project = cm_make_overflow_project(root, "undo-live")?
+        let foreign = cm_make_overflow_project(root, "foreign-proj")?
 
-        let chats = std.sync.Mutex.new(Chats.new())
-        defer { Chats.release(std.sync.Mutex.into_inner(move chats)) }
-        let done = std.sync.Channel.new<Done>(8)
-        defer { std.sync.Channel.release(move done) }
-        let poller = std.sys.Poll.open()?
-        let waker = poller.waker(token(KIND_WAKE, 0, 0)) ?? { assert false; return }
-        defer { std.sys.Waker.release(move waker) }
+        let cmd = std.sys.command(zondad)
+        cmd.args = ["--runtime-dir", "${root}/run", "--config-dir", "${root}/cfg", "--projects-dir", "${root}/projects", "--code-mode"]
+        cmd.env = .Some(["HOME=${root}"])
+        let daemon = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
+        defer { std.sys.IoChild.abort(move daemon) }
+        let door = film_door("${root}/run/daemon.json")?
 
-        let turn = zonda.chats.ChatTurn { turn_id: "turn-cm", turn_index: 1, prompt: "p", assistant_text: "", status: .Running, started_at: NOW }
-        let room = chats.with { mut c =>
-            let i = c.room_for(p, "chat-cm")
-            c.rooms[i].live = .Some(LiveTurn.new(turn, 1_000, []))
-            c.rooms[i].id
-        }
-        let rooms = ChatDesk { chats, done, waker, port: 0, guard: "", config_dir: cfg.clone() }
-        let d = Desk { project: p.clone(), session: .None }
+        // Lua script run by the real session-scoped mock ACP agent in ONE `execute` call:
+        // 1) Verifies cross-project access via OwnDoor + zonda-agent is rejected.
+        // 2) Applies TWO separate dispatch_transaction mutations on the bound project.
+        let lua_code = "local ok_other = pcall(function() return tools.inspect_project({ project_dir = ${std.json.encode(foreign)} }) end)\nassert(not ok_other, 'foreign project must be refused')\nlocal r1 = tools.dispatch_transaction({ transaction = { label = 'step 1', commands = { { type = 'set_project_title', title = 'After Step 1' } } } })\nlocal r2 = tools.dispatch_transaction({ transaction = { label = 'step 2', commands = { { type = 'set_project_title', title = 'After Step 2' } } } })\nreturn { rev1 = r1.revision, rev2 = r2.revision }"
+        let script_path = std.path.join(root, "cm-turn.json")
+        let mock_script = "{\"steps\":[{\"id\":\"cm-exec\",\"title\":\"Run Code Mode\",\"kind\":\"edit\",\"tool\":\"execute\",\"arguments\":{\"code\":${std.json.encode(lua_code)}}}]}"
+        std.sys.write_text(script_path, mock_script)?
 
-        // Simulate two separate bridged `dispatch_transaction` sub-calls from one Code Mode script.
-        let tx1 = "{\"transaction\":{\"label\":\"step 1\",\"commands\":[{\"type\":\"set_project_title\",\"title\":\"After Step 1\"}]}}"
-        let tx2 = "{\"transaction\":{\"label\":\"step 2\",\"commands\":[{\"type\":\"set_project_title\",\"title\":\"After Step 2\"}]}}"
+        // Start a real chat session with mock_acp bound to `project`
+        let start_body = "{\"project_dir\":${quoted(project)},\"profile\":\"mock\",\"program\":${quoted(mock_acp)},\"args\":[\"--script\",${quoted(script_path)}]}"
+        let (st_start, raw_start) = door.post("/v1/chats/start", start_body, 10_000)?
+        assert st_start == 200
+        let thread_id = there(json_of(raw_start)?.get("thread")?.get("id")?.as_str())?
 
-        let t1 = rooms.note_before(room, p)
-        assert t1 == "turn-cm"
-        let (r1, _) = d.called("dispatch_transaction", tx1)?
-        assert !r1.starts_with("refused")
-        rooms.note_changes(room, p, t1)
+        // Trigger the turn: mock_acp calls `execute` over real `/v1/mcp` with its session token
+        let prompt_body = "{\"project_dir\":${quoted(project)},\"thread_id\":${quoted(thread_id)},\"prompt\":\"[mcp-script] run code mode\"}"
+        let (st_prompt, raw_prompt) = door.post("/v1/chats/prompt", prompt_body, 10_000)?
+        assert st_prompt == 200
+        let turn_id = there(json_of(raw_prompt)?.get("turn_id")?.as_str())?
 
-        let t2 = rooms.note_before(room, p)
-        assert t2 == "turn-cm"
-        let (r2, _) = d.called("dispatch_transaction", tx2)?
-        assert !r2.starts_with("refused")
-        rooms.note_changes(room, p, t2)
+        // Wait for both transactions from inside `execute` to commit
+        assert wait_project_title(project, "After Step 2")
 
-        assert saved_project(p)?.title == "After Step 2"
-
-        let key = RoomKey { id: room, project: p.clone(), thread: "chat-cm" }
-        let .Some(receipt) = rooms.receipt(key, "turn-cm") else { assert false; return }
-        assert receipt.link.pre_revision == 0 && receipt.link.post_revision == 2
-
-        // Restoring the single Turn Undo pre-turn snapshot cleanly reverts BOTH script transactions!
-        let (restored, _) = d.called("restore_snapshot", "{\"snapshot_id\":${quoted(receipt.link.pre_snapshot_id)}}")?
-        assert !restored.starts_with("refused")
-        assert saved_project(p)?.title == "Carousel"
+        // Call real `/v1/chats/undo-turn` (waiting past 409 while the turn finishes)
+        let undo_body = "{\"project_dir\":${quoted(project)},\"thread_id\":${quoted(thread_id)},\"turn_id\":${quoted(turn_id)}}"
+        assert wait_turn_undo(door, undo_body)? == 200
+        // Single Turn Undo cleanly reverted BOTH bridged transactions back to original title!
+        assert saved_project(project)?.title == "Carousel"
     }
 }

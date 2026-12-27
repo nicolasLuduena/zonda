@@ -6,7 +6,7 @@ namespace zondad
 const TOOL_WORKERS: u64 = 4
 
 /// An MCP request to look at. `agent` is the sender's own token, or `""` for the user's programs.
-struct ToolJob { who: u64, agent: str, request: Request, settings: PlanSettings }
+struct ToolJob { who: u64, agent: str, request: Request, settings: PlanSettings, code_mode_enabled: bool = false }
 
 /// What becomes of it.
 enum Sorted {
@@ -42,10 +42,10 @@ fn work_tools(
 ) needs { std.sys.Fs } {
     loop {
         let job = jobs.recv() ?? return
-        let ToolJob { who, agent, request, settings } = move job
+        let ToolJob { who, agent, request, settings, code_mode_enabled } = move job
         let caller: Option<Caller> = if agent == "" { .Some(.Owner) } else { chats.with { mut c => c.caller(agent) } }
         let sorted: Sorted = match caller {
-            .Some(who_calls) => sort_request(request, who_calls, settings),
+            .Some(who_calls) => sort_request(request, who_calls, settings, code_mode_enabled),
             .None => .Answered { reply: Reply.error(401, "invalid bearer token") },
         }
         let result = ask_before_paid(measured_call(move sorted, settings, mask_turns), caller, chats)
@@ -54,13 +54,13 @@ fn work_tools(
     }
 }
 
-fn sort_request(request: Request, caller: Caller, settings: PlanSettings) -> Sorted needs { std.sys.Fs } {
+fn sort_request(request: Request, caller: Caller, settings: PlanSettings, code_mode_enabled: bool = false) -> Sorted needs { std.sys.Fs } {
     if !(request.method is .Post) { return .Answered { reply: Reply.only_allows("POST") } }
-    sort_call(request.body.view_of(), caller, settings)
+    sort_call(request.body.view_of(), caller, settings, code_mode_enabled)
 }
 
 /// `handle_mcp` of `crates/zondad/src/mcp.rs`.
-fn sort_call(body: [u8], caller: Caller, settings: PlanSettings) -> Sorted needs { std.sys.Fs } {
+fn sort_call(body: [u8], caller: Caller, settings: PlanSettings, code_mode_enabled: bool = false) -> Sorted needs { std.sys.Fs } {
     let read = try read_rpc(body)
     let rpc = match move read { .Ok(r) => r, .Err(e) => return .Answered { reply: e.to_reply() } }
     if rpc.version != "2.0" { return .Answered { reply: rpc_error(rpc.id, RPC_INVALID_REQUEST, "invalid jsonrpc version; expected \"2.0\"") } }
@@ -72,7 +72,7 @@ fn sort_call(body: [u8], caller: Caller, settings: PlanSettings) -> Sorted needs
         "initialize" => .Answered { reply: rpc_result(rpc.id, "{\"capabilities\":{\"tools\":{\"listChanged\":false}},\"protocolVersion\":\"${MCP_PROTOCOL_VERSION}\",\"serverInfo\":{\"name\":\"zonda-mcp\",\"version\":\"${zonda.proto.VERSION}\"}}") },
         "ping" => .Answered { reply: rpc_result(rpc.id, "{}") },
         "tools/list" => {
-            let list = if settings.code_mode_enabled {
+            let list = if code_mode_enabled {
                 zonda.code_mode.execute_tool_descriptor_json()
             } else {
                 as_value(zonda.data.tool_descriptors(), false)
@@ -80,14 +80,14 @@ fn sort_call(body: [u8], caller: Caller, settings: PlanSettings) -> Sorted needs
             .Answered { reply: rpc_result(rpc.id, "{\"tools\":${list}}") }
         }
         "tools/call" => {
-            let sorted = try sort_tool(rpc, caller, settings)
+            let sorted = try sort_tool(rpc, caller, settings, code_mode_enabled)
             match move sorted { .Ok(it) => it, .Err(Failure { message }) => .Answered { reply: tool_refusal(rpc.id, message) } }
         }
         other => .Answered { reply: rpc_error(rpc.id, RPC_UNKNOWN_METHOD, "unknown MCP method `${other}`") },
     }
 }
 
-fn sort_tool(rpc: RpcCall, caller: Caller, settings: PlanSettings) -> Sorted needs { std.sys.Fs } fails { Failure } {
+fn sort_tool(rpc: RpcCall, caller: Caller, settings: PlanSettings, code_mode_enabled: bool = false) -> Sorted needs { std.sys.Fs } fails { Failure } {
     let read = try read_call(rpc.params)
     let (tool, raw_args) = match move read {
         .Ok(found) => found,
@@ -101,7 +101,7 @@ fn sort_tool(rpc: RpcCall, caller: Caller, settings: PlanSettings) -> Sorted nee
     match tool_home(tool, if tool == "run_media_tool" { args.text_if_any("tool_name") ?? "" } else { "" }) {
         .Nobody => .Answered { reply: rpc_error(rpc.id, RPC_INVALID_PARAMS, "unknown MCP tool `${tool}`") },
         .CodeMode => {
-            if !settings.code_mode_enabled {
+            if !code_mode_enabled {
                 return .Answered { reply: rpc_error(rpc.id, RPC_INVALID_PARAMS, "unknown MCP tool `${tool}`") }
             }
             args.only(["code", "project_dir"])?
@@ -169,7 +169,7 @@ fn canonical_if_there(path: str) -> str needs { std.sys.Fs } {
 
 /// Takes in client `i`'s request to the MCP server.
 fn Front.ask_tool(mut f: Front, i: u64, move request: Request) {
-    f.tool_jobs.push(ToolJob { who: f.name(i), agent: f.clients[i].agent.clone(), request: move request, settings: f.plan_settings() })
+    f.tool_jobs.push(ToolJob { who: f.name(i), agent: f.clients[i].agent.clone(), request: move request, settings: f.plan_settings(), code_mode_enabled: f.code_mode_enabled })
 }
 
 /// A worker has read an MCP request.
@@ -198,7 +198,7 @@ fn Front.sorted(mut f: Front, who: u64, move request: Request, move sorted: Sort
                     project,
                     agent: f.clients[i].agent.clone(),
                     limits: zonda.code_mode.SandboxLimits.standard(),
-                    secrets: f.secret_cache.all_secrets(),
+                    secrets: secret_forms(f.secret_cache.all_secrets()),
                     helper_bin: f.guard.clone(),
                     own: door.clone(),
                 })

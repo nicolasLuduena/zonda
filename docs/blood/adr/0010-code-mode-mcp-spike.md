@@ -170,7 +170,8 @@ With a single `execute` tool:
 In the spike:
 - `tool_home("execute", "")` returns `ToolHome.CodeMode` (never `.Turn`).
 - `Front.sorted` dispatches `Sorted.CodeMode` to a dedicated `CODE_MODE_WORKERS` (2) pool spawned
-  outside `Edits` (`apps/zondad/run.blood:run_turn_with_code_mode`).
+  outside `Edits` (`apps/zondad/main.blood:serve`, joined after `f.hang_up_all()` and the
+  `!f.chats_ended` shutdown guard).
 - Each bridged `tools.<name>(args)` call posts a normal JSON-RPC 2.0 `tools/call` to `/v1/mcp` over
   loopback via `OwnDoor.post(MCP_PATH, ..., job.agent)`.
 - Each individual sub-call acquires and releases the project's `Standing` slot normally, so
@@ -187,8 +188,9 @@ In the spike:
   capture **one** `pre-turn` Time Travel Snapshot before the first mutating sub-call and keep it for
   the rest of the turn (`if t.snapshot != "" { return }`). Restoring the turn's single pre-turn
   snapshot cleanly reverts every `dispatch_transaction` made during the entire `execute` script
-  (verified in `Turn Undo reverts every edit made across multiple dispatch_transaction calls in one
-  turn`: rev 0 -> rev 1 -> rev 2 -> restored back to rev 0).
+  (verified live end-to-end with `zonda-mock-acp` over `/v1/mcp` + `OwnDoor` + `/v1/chats/undo-turn`
+  in `live zondad --code-mode enforces Agent scope and Turn Undo reverts all script edits`: rev 0 ->
+  rev 1 -> rev 2 -> restored back to rev 0).
 - **Secret scrubbing: YES.** `Front.sorted` snapshots `f.secret_cache.all_secrets()` into every
   `CodeModeJob`. The daemon bridge scrubs (a) every bridged tool result before it enters the helper
   pipe, and (b) the final `value_json`, `logs`, and `message` via `zonda.code_mode.scrub_outcome` /

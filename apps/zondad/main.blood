@@ -152,7 +152,19 @@ fn serve(addr: std.sys.SocketAddr, folder: str, o: Options) needs {
     defer { remove_discovery(folder, me) }
     listening = -1
     let own = OwnDoor { port, addr: match addr { .V4 { ip, .. } => .V4 { ip, port }, .V6 { .. } => std.sys.SocketAddr.V6 { ip: std.sys.Ipv6Addr.LOCALHOST, port } }, token: own_token }
+    let waker = f.poller.waker(token(KIND_WAKE, 0, 0)) ?? fail Failure { message: "cannot wait for workers" }
+    defer { std.sys.Waker.release(move waker) }
+    let done = std.sync.Channel.new<Done>(0)
+    defer { std.sync.Channel.release(move done) }
     let code_mode_jobs = std.sync.Channel.new<CodeModeJob>(0)
     defer { std.sync.Channel.release(move code_mode_jobs) }
-    run(mut f, signals, folder, me, own, code_mode_jobs)?
+    scope {
+        let cm_workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..CODE_MODE_WORKERS {
+            cm_workers.push_linear(fork { work_code_mode(code_mode_jobs, done, waker) })
+        }
+        run(mut f, signals, folder, me, own, waker, done, code_mode_jobs)
+        std.sync.Channel.close(code_mode_jobs)
+        for w in move cm_workers { std.tasks.Task.join_ok(move w) }
+    }
 }

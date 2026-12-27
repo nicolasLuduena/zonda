@@ -50,9 +50,14 @@ pub fn scrub_outcome(outcome: ScriptOutcome, secrets: Vec<str>) -> ScriptOutcome
     }
 }
 
+/// Maximum `search(query)` calls permitted within a single script execution.
+pub const MAX_SEARCH_CALLS: u64 = 64
+
 priv struct RunState {
     limits: SandboxLimits,
     tool_calls: u64 = 0,
+    search_calls: u64 = 0,
+    catalog: Option<Vec<ToolEntry>> = .None,
     logs: Vec<str> = [],
     log_bytes: u64 = 0,
     truncated_logs: bool = false,
@@ -86,7 +91,7 @@ tools = setmetatable({}, {
 priv layer SandboxHost(state: std.sync.Shared<std.sync.Mutex<RunState>>): lua.Host needs { ToolBridge } {
     fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
         if name == "__zonda_search" {
-            return handle_search(args)?
+            return handle_search(state, args)?
         }
         if name == "__zonda_call" {
             return handle_tool_call(state, args)?
@@ -110,7 +115,10 @@ priv layer SandboxHost(state: std.sync.Shared<std.sync.Mutex<RunState>>): lua.Ho
     }
 }
 
-priv fn handle_search(args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+priv fn handle_search(
+    state: view std.sync.Shared<std.sync.Mutex<RunState>>,
+    args: [lua.Value],
+) -> Vec<lua.Value> fails { lua.Error } {
     let query = ""
     if args.len() >= 1 && !lua.Value.is_nil(args[0]) {
         let .Some(q) = lua.Value.to_str(args[0]) else {
@@ -131,7 +139,29 @@ priv fn handle_search(args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
         }
         limit = n.to_u64()
     }
-    let matches = search_tools(query, limit)
+    let (matches, exceeded): (Vec<ToolEntry>, bool) = state.with { m =>
+        m.with { mut s =>
+            if s.search_calls >= MAX_SEARCH_CALLS {
+                (Vec.new<ToolEntry>(), true)
+            } else {
+                s.search_calls += 1
+                if s.catalog is .None {
+                    s.catalog = .Some(build_catalog())
+                }
+                let found: Vec<ToolEntry> = match s.catalog {
+                    .Some(cat) => search_catalog(cat, query, limit),
+                    .None => Vec.new<ToolEntry>(),
+                }
+                (found, false)
+            }
+        }
+    }
+    if exceeded {
+        fail lua.Error {
+            kind: .Limit,
+            message: "script exceeded maximum search calls (${MAX_SEARCH_CALLS})",
+        }
+    }
     let rows: Vec<lua.Entry> = []
     for i in 0..matches.len() {
         let m = matches[i]
