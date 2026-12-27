@@ -504,6 +504,12 @@ pub fn validate_mcp_server_config(cfg: McpServerConfig) fails { AcpError } {
                         reason: "stdio MCP env entries are invalid",
                     }
                 }
+                if is_dangerous_stdio_env_key(k) {
+                    fail .InvalidProfile {
+                        field: "mcp_server.env",
+                        reason: "stdio MCP env key `$k` is forbidden for security reasons",
+                    }
+                }
             }
         },
     }
@@ -545,9 +551,9 @@ pub fn build_zonda_mcp_server_config(url: str, bearer_token: str) -> McpServerCo
     }
 }
 
-/// Validates an HTTPS URL (non-empty host, optional valid port `1..=65535`, no userinfo/control).
+/// Validates an HTTPS URL (non-empty host, optional valid port `1..=65535`, no userinfo/control/whitespace).
 pub fn validate_https_url(url: str) -> Option<str> {
-    if url.is_empty() || contains_rust_control(url) || contains_ascii_whitespace(url) {
+    if url.is_empty() || contains_rust_control(url) || contains_ascii_whitespace(url) || contains_unicode_whitespace(url) {
         return .Some("MCP HTTP URL cannot be empty or contain whitespace/control characters")
     }
     if !url.starts_with("https://") {
@@ -563,7 +569,7 @@ pub fn validate_https_url(url: str) -> Option<str> {
 
 /// Validates a loopback `http://` URL (`127.0.0.1:<port>`, `localhost:<port>`, `[::1]:<port>`).
 pub fn validate_loopback_http_url_str(url: str) -> Option<str> {
-    if url.is_empty() || contains_rust_control(url) || contains_ascii_whitespace(url) {
+    if url.is_empty() || contains_rust_control(url) || contains_ascii_whitespace(url) || contains_unicode_whitespace(url) {
         return .Some("MCP HTTP URL cannot be empty or contain whitespace/control characters")
     }
     if !url.starts_with("http://") {
@@ -672,6 +678,9 @@ priv fn validate_host_port(authority: str) -> Option<str> {
 
 priv fn parse_nonzero_port(raw: str) -> bool {
     if raw.is_empty() {
+        return false
+    }
+    if raw.len() > 1 && raw.byte(0) == '0' {
         return false
     }
     for i in 0..raw.len() {
@@ -797,11 +806,16 @@ priv fn is_hex_byte(b: u8) -> bool {
     is_ascii_digit(b) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
 }
 
-/// Validates a stdio MCP command path for traversal (`..`), matching Rust's
-/// `validate_no_traversal` + `validate_stdio_command_no_traversal`.
+/// Validates a stdio MCP command path for traversal (`..`) and trailing directory separators.
 pub fn validate_stdio_command_no_traversal(command: str) fails { AcpError } {
     if command.is_empty() || command.contains("\0") {
         fail .PathTraversal { path: command.clone() }
+    }
+    if command.ends_with("/") || command.ends_with("\\") {
+        fail .InvalidExternalMcp {
+            field: "command",
+            reason: "stdio command cannot end with a directory separator",
+        }
     }
     let start = 0u64
     let i = 0u64
@@ -818,38 +832,83 @@ pub fn validate_stdio_command_no_traversal(command: str) fails { AcpError } {
     ()
 }
 
-/// Returns `true` when `command` refers to a shell interpreter or command-trampoline wrapper.
+/// Returns `true` when `key` is a loader, shell, or runtime code-injection environment variable
+/// that must never be set on a stdio MCP subprocess.
+pub fn is_dangerous_stdio_env_key(key: str) -> bool {
+    let lower = ascii_lower_str(key)
+    if lower.starts_with("dyld_") {
+        return true
+    }
+    match lower {
+        "ld_preload"
+        | "ld_library_path"
+        | "ld_audit"
+        | "bash_env"
+        | "env"
+        | "zdotdir"
+        | "node_options"
+        | "pythonstartup"
+        | "pythonpath"
+        | "rubyopt"
+        | "perl5opt"
+        | "ifs"
+        | "path" => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` when `command` refers to a shell interpreter, command-trampoline wrapper,
+/// or general-purpose script interpreter that must never be launched as a stdio MCP command.
 pub fn is_shell_interpreter(command: str) -> bool {
     let trimmed = trim_whitespace(command)
     if trimmed.is_empty() {
         return false
     }
+    // Strip any trailing path separators so `/bin/sh/` cannot bypass basename matching.
+    let end = trimmed.len()
+    while end > 0 && (trimmed.byte(end - 1) == '/' || trimmed.byte(end - 1) == '\\') {
+        end -= 1
+    }
+    if end == 0 {
+        return false
+    }
+    let clean = "${trimmed[..end]}"
     let last_sep: Option<u64> = .None
-    for i in 0..trimmed.len() {
-        let b = trimmed.byte(i)
+    for i in 0..clean.len() {
+        let b = clean.byte(i)
         if b == '/' || b == '\\' {
             last_sep = .Some(i)
         }
     }
     let basename_raw = match last_sep {
-        .Some(i) => "${trimmed[i + 1..]}",
-        .None => "${trimmed}",
+        .Some(i) => "${clean[i + 1..]}",
+        .None => clean,
     }
     let basename = ascii_lower_str(basename_raw)
     if basename == "command.com" {
         return true
     }
-    let stem = if basename.ends_with(".exe") {
-        "${basename[..basename.len() - 4]}"
-    } else if basename.ends_with(".cmd") {
-        "${basename[..basename.len() - 4]}"
-    } else if basename.ends_with(".bat") {
-        "${basename[..basename.len() - 4]}"
-    } else if basename.ends_with(".com") {
+    let stem = if basename.ends_with(".exe") || basename.ends_with(".cmd") || basename.ends_with(".bat") || basename.ends_with(".com") {
         "${basename[..basename.len() - 4]}"
     } else {
         basename.clone()
     }
+    // Also inspect the prefix before the first `.` to block distro/wrapper suffixes such as
+    // `sh.distrib`, `bash.real`, or `sh.sh`.
+    let dot_stem: Option<str> = match find_byte(basename, '.') {
+        .Some(dot) if dot > 0 => .Some("${basename[..dot]}"),
+        _ => .None,
+    }
+    if matches_denied_command_stem(stem) {
+        return true
+    }
+    if dot_stem is .Some(ds) && matches_denied_command_stem(ds) {
+        return true
+    }
+    false
+}
+
+priv fn matches_denied_command_stem(stem: str) -> bool {
     let shells: [str; 20] = [
         "sh", "bash", "dash", "ash", "zsh", "fish", "ksh", "csh", "tcsh", "mksh", "rbash", "cmd",
         "powershell", "pwsh", "wsl", "nu", "nushell", "elvish", "xonsh", "ion",
@@ -859,13 +918,32 @@ pub fn is_shell_interpreter(command: str) -> bool {
             return true
         }
     }
-    let wrappers: [str; 23] = [
+    let wrappers: [str; 31] = [
         "env", "busybox", "toybox", "xargs", "nohup", "timeout", "stdbuf", "setsid", "chroot",
         "nice", "ionice", "sudo", "su", "doas", "runuser", "script", "expect", "osascript",
-        "wscript", "cscript", "mshta", "rundll32", "regsvr32",
+        "wscript", "cscript", "mshta", "rundll32", "regsvr32", "pkexec", "systemd-run", "strace",
+        "flock", "unshare", "nsenter", "chrt", "taskset",
     ]
     for wrapper in wrappers {
         if matches_exact_or_versioned(stem, wrapper) {
+            return true
+        }
+    }
+    let interpreters: [str; 12] = [
+        "python", "node", "nodejs", "perl", "ruby", "awk", "gawk", "mawk", "nawk", "lua", "php",
+        "tclsh",
+    ]
+    for interp in interpreters {
+        if matches_exact_or_versioned(stem, interp) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn contains_unicode_whitespace(s: str) -> bool {
+    for ch in s.chars() {
+        if is_rust_whitespace(ch) {
             return true
         }
     }

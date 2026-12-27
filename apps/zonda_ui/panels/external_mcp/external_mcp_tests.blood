@@ -1,5 +1,5 @@
 /// Tests for External MCP Servers UI state, secret masking, #177 edit/rename/multi-secret
-/// preservation, and headless Settings/Palette integration.
+/// preservation, probe uniqueness, Command Palette navigation, Dev Mode redaction, and headless Settings.
 namespace zonda_ui.panels.external_mcp
 
 test "external_mcp preserves typed secrets on validation and daemon errors and clears only on upsert success" {
@@ -43,7 +43,7 @@ test "external_mcp preserves typed secrets on validation and daemon errors and c
     assert st.model.secret_rows.len() == 1 && st.model.secret_rows[0].value.is_empty()
 }
 
-test "external_mcp edit tracks identity for safe rename, multi-secret editing, and secret deletion" {
+test "external_mcp edit tracks identity for safe rename, multi-secret editing, toggle, and delete" {
     let desk = zonda_ui.Desk.new(zonda_ui.LaunchConfig {}, true)?
     desk.status = .Connected { pid: 1u32, port: 4321u16 }
     desk.overlay = .Some(.Settings(.Advanced))
@@ -52,7 +52,7 @@ test "external_mcp edit tracks identity for safe rename, multi-secret editing, a
     let cmds = ui.Cmds.new<zonda_ui.Msg>()
 
     let list_json = "{\"servers\":[{\"name\":\"figma\",\"enabled\":false,\"transport\":{\"type\":\"http\",\"url\":\"https://mcp.figma.com/v1\",\"headers\":[{\"name\":\"Authorization\",\"value\":\"[REDACTED]\"},{\"name\":\"X-Org\",\"value\":\"[REDACTED]\"}]},\"allow_insecure_loopback\":false}]}"
-    hear(mut st, .Answer { tag: TAG_LIST, result: .Ok(list_json) }, desk, mut out)
+    hear(mut st, .Answer { tag: TAG_LIST, result: .Ok(list_json.clone()) }, desk, mut out)
     assert st.model.servers.len() == 1
 
     // Enter Edit mode -> populates both existing headers and tracks original identity + enabled=false
@@ -83,18 +83,81 @@ test "external_mcp edit tracks identity for safe rename, multi-secret editing, a
     assert body.contains("\"name\":\"X-Team\",\"value\":\"$${secret:TEAM_TOK}\"")
     assert !body.contains("X-Org")
 
+    // ToggleServer round-trip updates server list & status message
+    out = zonda_ui.Out.new()
+    on(mut st, .ToggleServer { name: "figma", enabled: true }, desk, mut out, mut cmds)
+    assert st.model.in_flight
+    let toggled_json = "{\"server\":{\"name\":\"figma\",\"enabled\":true,\"transport\":{\"type\":\"http\",\"url\":\"https://mcp.figma.com/v1\",\"headers\":[{\"name\":\"Authorization\",\"value\":\"[REDACTED]\"}]},\"allow_insecure_loopback\":false},\"servers\":[{\"name\":\"figma\",\"enabled\":true,\"transport\":{\"type\":\"http\",\"url\":\"https://mcp.figma.com/v1\",\"headers\":[{\"name\":\"Authorization\",\"value\":\"[REDACTED]\"}]},\"allow_insecure_loopback\":false}]}"
+    hear(mut st, .Answer { tag: TAG_TOGGLE, result: .Ok(toggled_json) }, desk, mut out)
+    assert !st.model.in_flight && st.model.servers.len() == 1 && st.model.servers[0].enabled
+    assert st.model.status_message is .Some(_)
+
+    // DeleteServer round-trip for the currently edited server clears the list AND resets Edit mode
+    out = zonda_ui.Out.new()
+    on(mut st, .DeleteServer("figma"), desk, mut out, mut cmds)
+    assert st.model.in_flight
+    hear(mut st, .Answer { tag: TAG_DELETE, result: .Ok("{\"deleted\":\"figma\",\"servers\":[]}") }, desk, mut out)
+    assert !st.model.in_flight && st.model.servers.is_empty()
+    assert !st.model.is_editing() && st.model.name_input == ""
+
     // CancelEdit exits edit mode cleanly and wipes drafts
+    hear(mut st, .Answer { tag: TAG_LIST, result: .Ok(list_json.clone()) }, desk, mut out)
+    on(mut st, .BeginEdit("figma"), desk, mut out, mut cmds)
+    assert st.model.is_editing()
     on(mut st, .CancelEdit, desk, mut out, mut cmds)
     assert !st.model.is_editing() && st.model.name_input == "" && st.model.secret_rows.len() == 1
 }
 
-test "external_mcp widget tree and Show never expose raw secrets in headless settings" {
+test "external_mcp preserves stdio args with spaces on edit and rejects duplicate headers/env in wire decode" {
+    let spaced_args: Vec<str> = ["--config", "/my dir/cfg \"file\".json", "--mode", "read"]
+    let formatted = format_stdio_args(spaced_args)
+    assert parse_stdio_args(formatted) == spaced_args
+
+    // Round-trip through begin_edit -> build_upsert_body
+    let st = ExternalMcpState.new()
+    st.begin_edit(ExternalMcpServerEntry {
+        name: "local-tool",
+        enabled: true,
+        transport: .Stdio {
+            command: "zonda-helper",
+            args: spaced_args,
+            env: [("TOKEN", EXTERNAL_MCP_SECRET_MASK)],
+        },
+        allow_insecure_loopback: false,
+    })
+    let .Ok((_, body)) = st.build_upsert_body(.None) else { assert false; return }
+    assert body.contains("\"/my dir/cfg \\\"file\\\".json\"")
+
+    // Wire codec rejects case-insensitive duplicate HTTP headers and duplicate stdio env keys
+    let dup_http = "{\"servers\":[{\"name\":\"a\",\"enabled\":true,\"transport\":{\"type\":\"http\",\"url\":\"https://example.com\",\"headers\":[{\"name\":\"X-Key\",\"value\":\"[REDACTED]\"},{\"name\":\"x-key\",\"value\":\"[REDACTED]\"}]}}]}"
+    assert (try decode_list_response(dup_http)) is .Err(.MalformedJson { .. })
+
+    let dup_env = "{\"servers\":[{\"name\":\"b\",\"enabled\":true,\"transport\":{\"type\":\"stdio\",\"command\":\"zonda-helper\",\"args\":[],\"env\":{\"TOK\":\"[REDACTED]\",\"TOK\":\"[REDACTED]\"}}}]}"
+    assert (try decode_list_response(dup_env)) is .Err(.MalformedJson { .. })
+
+    // Dev Mode secrets_in extracts header & env secrets from /v1/external-mcp/upsert
+    let upsert_secrets = zonda_ui.secrets_in(
+        "/v1/external-mcp/upsert",
+        "{\"server\":{\"name\":\"s\",\"enabled\":true,\"transport\":{\"type\":\"http\",\"url\":\"https://example.com\",\"headers\":[{\"name\":\"Authorization\",\"value\":\"Bearer trace-secret-123\"}]}}}",
+    )
+    assert upsert_secrets.contains("trace-secret-123")
+    assert upsert_secrets.contains("Bearer trace-secret-123")
+    let stdio_upsert_secrets = zonda_ui.secrets_in(
+        "/v1/external-mcp/upsert",
+        "{\"server\":{\"name\":\"s\",\"enabled\":true,\"transport\":{\"type\":\"stdio\",\"command\":\"zonda-helper\",\"args\":[],\"env\":{\"LINEAR_MCP\":\"lin-trace-secret-456\"}}}}",
+    )
+    assert stdio_upsert_secrets.contains("lin-trace-secret-456")
+}
+
+test "external_mcp headless settings render has zero probe warnings with 2 servers, case-distinct env keys, and edit mode" {
     let stage = probe.Stage.open(zonda_ui.Shell.new(zonda_ui.LaunchConfig {}, true)?, 1440.0, 900.0)
     stage.app.take_in(.Connected { pid: 1u32, port: 4321u16, picture: zonda_ui.panels.connect.a_picture(false)? })
     stage.app.show(.Settings(.Advanced))
-    stage.app.settle()
-    stage.scene.invalidate()
-    stage.pass(0.1)
+
+    // Populate 2 servers including case-distinct stdio env keys (`API_KEY` and `api_key`)
+    let two_servers = "{\"servers\":[{\"name\":\"figma\",\"enabled\":true,\"transport\":{\"type\":\"http\",\"url\":\"https://mcp.figma.com/v1\",\"headers\":[{\"name\":\"Authorization\",\"value\":\"[REDACTED]\"}]},\"allow_insecure_loopback\":false},{\"name\":\"linear\",\"enabled\":false,\"transport\":{\"type\":\"stdio\",\"command\":\"zonda-helper\",\"args\":[\"--mode\",\"read\"],\"env\":{\"API_KEY\":\"[REDACTED]\",\"api_key\":\"[REDACTED]\"}},\"allow_insecure_loopback\":false}]}"
+    let out = zonda_ui.Out.new()
+    hear(mut stage.app.panels.external_mcp, .Answer { tag: TAG_LIST, result: .Ok(two_servers) }, stage.app.desk, mut out)
 
     let raw_secret = "sk-never-leak-to-ui-tree-7777"
     let row_id = stage.app.panels.external_mcp.model.secret_rows[0].id
@@ -103,14 +166,73 @@ test "external_mcp widget tree and Show never expose raw secrets in headless set
     stage.scene.invalidate()
     stage.pass(0.1)
 
-    let tree_json = stage.tree().json()
+    let tree = stage.tree()
+    let tree_json = tree.json()
     assert tree_json.contains(SECTION_KEY)
+    assert tree_json.contains("external-mcp-badge-figma")
+    assert tree_json.contains("external-mcp-badge-linear")
+    assert tree_json.contains("external-mcp-secret-linear-0")
+    assert tree_json.contains("external-mcp-secret-linear-1")
     assert !tree_json.contains(raw_secret)
     assert !std.text.show(stage.app.panels.external_mcp).contains(raw_secret)
-    assert stage.tree().warnings == []
+    assert tree.warnings == []
+
+    // Enter Edit mode and verify edit heading + Cancel button render cleanly with zero warnings
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+    on(mut stage.app.panels.external_mcp, .BeginEdit("figma"), stage.app.desk, mut out, mut cmds)
+    stage.app.settle()
+    stage.scene.invalidate()
+    stage.pass(0.1)
+    let edit_tree = stage.tree()
+    let edit_json = edit_tree.json()
+    assert edit_json.contains("external-mcp-form-heading")
+    assert edit_json.contains(CANCEL_EDIT_BTN_KEY)
+    assert edit_tree.warnings == []
 
     // Closing Settings wipes unsent secret draft
     stage.play("[{\"type\": \"key\", \"name\": \"Escape\"}]")?
     stage.app.settle()
     assert stage.app.panels.external_mcp.model.secret_rows[0].value.is_empty()
+}
+
+test "command palette exposes External MCP and Providers without an active project and navigates to Settings Advanced" {
+    let stage = probe.Stage.open(zonda_ui.Shell.new(zonda_ui.LaunchConfig {}, true)?, 1440.0, 900.0)
+    stage.app.take_in(.Connected { pid: 1u32, port: 4321u16, picture: zonda_ui.panels.connect.a_picture(false)? })
+    assert stage.app.desk.mirror is .None
+
+    // Open Command Palette and query "mcp" (non-empty query with NO active project)
+    stage.app.show(.Palette)
+    stage.app.on(zonda_ui.from_palette(.QueryChanged("mcp")), mut ui.Cmds.new<zonda_ui.Msg>())
+    stage.app.settle()
+    stage.scene.invalidate()
+    stage.pass(0.1)
+    let mcp_rows = stage.app.panels.palette.palette.filtered()
+    let has_ext_mcp = for r in mcp_rows { if r.item.id == "settings.external_mcp" { break true } } else { false }
+    assert has_ext_mcp
+    assert stage.tree().json().contains("External MCP Servers")
+
+    // Confirm External MCP entry by clicking the rendered palette row -> opens Settings -> Advanced & seeks External MCP
+    assert !mcp_rows.is_empty() && mcp_rows[0].item.id == "settings.external_mcp"
+    stage.play("[{\"t\": 0.02, \"type\": \"tap\", \"key\": \"palette-item-0\", \"hold\": 0.02}]")?
+    stage.app.settle()
+    stage.scene.invalidate()
+    stage.pass(0.1)
+    assert stage.app.desk.overlay == .Some(.Settings(.Advanced))
+    let adv_tree = stage.tree()
+    assert adv_tree.json().contains(SECTION_KEY)
+    assert adv_tree.warnings == []
+
+    // Also verify SeekExternalMcp directly populates `settings.sought` for `"external-mcp"`
+    stage.app.on(zonda_ui.from_settings(.SeekExternalMcp), mut ui.Cmds.new<zonda_ui.Msg>())
+    assert stage.app.panels.settings.sought is .Some(entry) && entry.id == "external-mcp"
+
+    // Re-open Command Palette and query "providers" (also available with NO active project)
+    stage.app.show(.Palette)
+    stage.app.on(zonda_ui.from_palette(.QueryChanged("providers")), mut ui.Cmds.new<zonda_ui.Msg>())
+    stage.app.settle()
+    stage.scene.invalidate()
+    stage.pass(0.1)
+    let prov_rows = stage.app.panels.palette.palette.filtered()
+    let has_providers = for r in prov_rows { if r.item.id == "providers.open" { break true } } else { false }
+    assert has_providers
 }

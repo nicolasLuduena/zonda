@@ -1,7 +1,5 @@
 // User-scoped External MCP Server registry (`~/.config/zonda/external-mcp.json`), validation,
-// atomic `0600` persistence, redaction, and in-memory secret resolution, ported from
-// `crates/zonda-acp/src/external_mcp.rs` (ADR-0005, #210) with safe rename and multi-secret edit
-// support (#177).
+// SSRF/command/env security guards, redaction, and launch-time in-memory secret resolution.
 namespace zonda.acp
 
 /// User-scoped External MCP Server registry filename under `~/.config/zonda/`.
@@ -23,8 +21,6 @@ priv const MAX_SECRET_REF_KEY_BYTES: u64 = 128
 priv const MAX_SECRET_REFS_PER_VALUE: u64 = 8
 priv const MAX_SECRET_REFS_PER_SERVER: u64 = 64
 priv const MAX_RESOLVED_VALUE_BYTES: u64 = 16 * 1024
-priv const MAX_USER_SECRET_STORE_BYTES: u64 = 256 * 1024
-priv const USER_SECRET_STORE_FILE_NAME: str = "secrets.json"
 priv const MIN_SCRUBBED_SECRET_BYTES: u64 = 4
 
 /// Bounded parsing and capacity limits for [[ExternalMcpRegistry]].
@@ -37,6 +33,17 @@ pub struct ExternalMcpLimits {
 
 pub fn ExternalMcpLimits.default() -> ExternalMcpLimits { ExternalMcpLimits {} }
 
+/// How an edit upsert handles previously stored header/env secrets when the transport kind matches.
+@derive(Copy, Eq, Show)
+pub enum UpsertSecretPolicy {
+    /// Overwrite all headers/env with the incoming transport as provided.
+    ReplaceAll
+    /// Preserve unlisted existing keys and inherit values for listed keys whose incoming value is empty.
+    PreserveExisting
+    /// Inherit values for listed keys whose incoming value is empty, and delete unlisted existing keys.
+    PreserveListedOnly
+}
+
 /// User-scoped third-party MCP server entry persisted under `~/.config/zonda/external-mcp.json`.
 /// Its `Show` implementation redacts all HTTP header and stdio env values.
 @derive(Eq)
@@ -44,8 +51,8 @@ pub struct ExternalMcpServer {
     pub name: str
     pub enabled: bool = true
     pub transport: McpTransport
-    /// Explicit opt-in allowing `http://` loopback endpoints (`127.0.0.1`, `localhost`, `[::1]`)
-    /// for local development or hermetic CI tests. Defaults to `false` (`https://` required).
+    /// Explicit opt-in allowing loopback endpoints (`127.0.0.1`, `localhost`, `[::1]`, including
+    /// `http://` with explicit port) for local development or hermetic tests. Defaults to `false`.
     pub allow_insecure_loopback: bool = false
 }
 
@@ -80,9 +87,9 @@ impl std.Show for ExternalMcpServer {
     }
 }
 
-/// Validates server name, transport security rules (HTTPS default, no shell interpreters or
-/// command wrappers, no traversal/NUL/CRLF injection), and symbolic secret reference syntax
-/// and expansion count bounds.
+/// Validates server name, transport security rules (HTTPS + SSRF host guards, no credentials in
+/// URLs or stdio args, no shell/wrapper/script interpreters, no dangerous env-var injection, no
+/// traversal/NUL/CRLF injection), and symbolic secret reference syntax and count bounds.
 pub fn ExternalMcpServer.validate(s: ExternalMcpServer) fails { AcpError } {
     validate_external_mcp_name(s.name)?
 
@@ -139,7 +146,7 @@ pub fn ExternalMcpServer.validate(s: ExternalMcpServer) fails { AcpError } {
             if is_shell_interpreter(command) {
                 fail AcpError.InvalidExternalMcp {
                     field: "command",
-                    reason: "shell interpreters and command wrappers are forbidden for External MCP stdio commands",
+                    reason: "shell interpreters, wrappers, and script runtimes are forbidden for External MCP stdio commands",
                 }
             }
             if args.len() > MAX_EXTERNAL_MCP_ARGS {
@@ -148,11 +155,12 @@ pub fn ExternalMcpServer.validate(s: ExternalMcpServer) fails { AcpError } {
                     reason: "too many stdio args (${args.len()} > max $MAX_EXTERNAL_MCP_ARGS)",
                 }
             }
-            for arg in args {
-                if arg.contains("\0") {
+            for i in 0..args.len() {
+                validate_stdio_arg(args[i])?
+                if i + 1 < args.len() && is_sensitive_stdio_flag(args[i]) && !args[i + 1].is_empty() {
                     fail AcpError.InvalidExternalMcp {
                         field: "args",
-                        reason: "stdio args cannot contain NUL bytes",
+                        reason: "credential flags are not permitted in stdio args; pass secrets via env",
                     }
                 }
             }
@@ -168,6 +176,12 @@ pub fn ExternalMcpServer.validate(s: ExternalMcpServer) fails { AcpError } {
                     fail AcpError.InvalidExternalMcp {
                         field: "env",
                         reason: "stdio env key is invalid",
+                    }
+                }
+                if is_dangerous_stdio_env_key(k) {
+                    fail AcpError.InvalidExternalMcp {
+                        field: "env",
+                        reason: "stdio env key `$k` is forbidden for security reasons",
                     }
                 }
                 if v.contains("\0") {
@@ -229,7 +243,11 @@ pub fn ExternalMcpServer.resolve_to_mcp_config(
 
 /// Resolves `${env:VAR}` and `${secret:KEY}` references strictly in memory, returning both
 /// the validated [[McpServerConfig]] and the deduplicated sorted list of secret/credential values
-/// that must be scrubbed from persisted chat logs, events, answers, and diagnostics.
+/// that must be scrubbed from persisted chat logs, events, answers, MCP outputs, and diagnostics.
+///
+/// Consistent with [[ExternalMcpServer.redacted]], EVERY resolved HTTP header value and EVERY
+/// resolved stdio env value with byte length `>= MIN_SCRUBBED_SECRET_BYTES` is registered for
+/// scrubbing (along with auth-scheme tails and URI userinfo credentials).
 pub fn ExternalMcpServer.resolve_to_mcp_config_with_secrets(
     s: ExternalMcpServer,
     lookup: |SecretRefKind, str| -> Option<str>,
@@ -251,7 +269,7 @@ pub fn ExternalMcpServer.resolve_to_mcp_config_with_secrets(
                         reason: "resolved HTTP header value cannot contain control characters",
                     }
                 }
-                collect_http_header_secrets(resolved, mut sensitive)
+                collect_resolved_secret_material(resolved, mut sensitive)
                 resolved_headers.insert(k.clone(), resolved)
             }
             .Http { url: url.clone(), headers: resolved_headers }
@@ -260,7 +278,7 @@ pub fn ExternalMcpServer.resolve_to_mcp_config_with_secrets(
             let resolved_env: Map<str, str> = Map.new()
             for k in sorted_string_keys(env) {
                 let .Some(raw_v) = env.lookup(k) else { continue }
-                let (resolved, had_refs) = resolve_secret_references(
+                let (resolved, _) = resolve_secret_references(
                     s.name, raw_v, "env", lookup, mut sensitive,
                 )?
                 if resolved.contains("\0") {
@@ -269,13 +287,7 @@ pub fn ExternalMcpServer.resolve_to_mcp_config_with_secrets(
                         reason: "resolved stdio env value cannot contain NUL bytes",
                     }
                 }
-                let had_uri_creds = collect_uri_userinfo_credentials(resolved, mut sensitive)
-                if had_uri_creds || should_collect_resolved_value(k, resolved, had_refs) {
-                    if resolved.len() >= MIN_SCRUBBED_SECRET_BYTES {
-                        sensitive.insert(resolved.clone(), true)
-                    }
-                    collect_auth_scheme_tail(resolved, mut sensitive)
-                }
+                collect_resolved_secret_material(resolved, mut sensitive)
                 resolved_env.insert(k.clone(), resolved)
             }
             .Stdio { command: command.clone(), args: args.clone(), env: resolved_env }
@@ -350,127 +362,6 @@ pub fn ExternalMcpRegistry.validate_with_limits(r: ExternalMcpRegistry, limits: 
     ()
 }
 
-/// Loads `<config_dir>/external-mcp.json` using default bounds. Returns an empty registry when
-/// `config_dir` or `external-mcp.json` does not yet exist.
-pub fn ExternalMcpRegistry.load(config_dir: str) -> ExternalMcpRegistry needs { std.sys.Fs } fails { AcpError } {
-    ExternalMcpRegistry.load_with_limits(config_dir, ExternalMcpLimits.default())?
-}
-
-/// Loads `<config_dir>/external-mcp.json` enforcing `limits`, traversal checks, and symlink
-/// escape rejection.
-pub fn ExternalMcpRegistry.load_with_limits(
-    config_dir: str,
-    limits: ExternalMcpLimits,
-) -> ExternalMcpRegistry needs { std.sys.Fs } fails { AcpError } {
-    validate_no_traversal(config_dir)?
-    let clean = ext_normalize_symlink_path(config_dir)?
-    let dir_stat = ext_lstat_opt(clean)?
-    let .Some(dst) = dir_stat else {
-        return ExternalMcpRegistry.empty()
-    }
-    if dst.kind is .Symlink {
-        fail AcpError.PathTraversal { path: clean }
-    }
-    if !(dst.kind is .Dir) {
-        fail AcpError.NotADirectory { path: clean }
-    }
-    let canonical_cfg = ext_canonicalize(clean)?
-    let cstat = ext_lstat_opt(canonical_cfg)?
-    if !(cstat is .Some(st) && st.kind is .Dir) {
-        fail AcpError.NotADirectory { path: canonical_cfg }
-    }
-
-    let candidate = ext_join_path(canonical_cfg, EXTERNAL_MCP_FILE_NAME)
-    let fstat = ext_lstat_opt(candidate)?
-    let .Some(fst) = fstat else {
-        return ExternalMcpRegistry.empty()
-    }
-    if fst.kind is .Symlink {
-        fail AcpError.PathTraversal { path: candidate }
-    }
-    if !(fst.kind is .File) {
-        fail AcpError.NotAFile { path: candidate }
-    }
-    let canonical_file = ext_canonicalize(candidate)?
-    if !ext_path_within_dir(canonical_file, canonical_cfg) {
-        fail AcpError.PathTraversal { path: candidate }
-    }
-
-    let fd = ext_open_nofollow(canonical_file)?
-    defer { std.sys.Fs.close_quiet(move fd) }
-    let fd_stat_res = try std.sys.Fs.stat_fd(fd)
-    let fd_stat = match fd_stat_res {
-        .Ok(st) => st,
-        .Err(err) => fail acp_io_error(canonical_file, err),
-    }
-    if !(fd_stat.kind is .File) {
-        fail AcpError.NotAFile { path: canonical_file }
-    }
-    if fd_stat.len > limits.max_bytes {
-        fail AcpError.FileTooLarge { actual: fd_stat.len, max: limits.max_bytes }
-    }
-
-    let bytes = ext_read_bounded_fd(fd, canonical_file, limits.max_bytes, fd_stat.len)?
-    validate_json_depth(bytes.view_of(), limits.max_depth)?
-    let utf8_res = try std.text.from_utf8(bytes)
-    let text = match utf8_res {
-        .Ok(t) => t,
-        .Err(err) => fail AcpError.InvalidUtf8 { valid_up_to: err.at, reason: "invalid UTF-8 sequence" },
-    }
-    let registry = ExternalMcpRegistry.decode_json(text)?
-    registry.validate_with_limits(limits)?
-    registry
-}
-
-/// Atomically persists the registry to `<config_dir>/external-mcp.json` with `0600`
-/// permissions on Unix. Creates a missing `config_dir` with `0700` permissions on Unix.
-pub fn ExternalMcpRegistry.save(r: ExternalMcpRegistry, config_dir: str) -> str needs { std.sys.Fs } fails { AcpError } {
-    validate_no_traversal(config_dir)?
-    r.validate()?
-
-    let clean = ext_normalize_symlink_path(config_dir)?
-    let existing = ext_lstat_opt(clean)?
-    match existing {
-        .Some(st) => {
-            if st.kind is .Symlink {
-                fail AcpError.PathTraversal { path: clean }
-            }
-            if !(st.kind is .Dir) {
-                fail AcpError.NotADirectory { path: clean }
-            }
-        },
-        .None => ext_create_dir_all_private(clean)?,
-    }
-
-    let canonical_cfg = ext_canonicalize(clean)?
-    let cstat = ext_lstat_opt(canonical_cfg)?
-    if !(cstat is .Some(st) && st.kind is .Dir) {
-        fail AcpError.NotADirectory { path: canonical_cfg }
-    }
-
-    let final_path = ext_join_path(canonical_cfg, EXTERNAL_MCP_FILE_NAME)
-    if ext_lstat_opt(final_path)? is .Some(fst) {
-        if fst.kind is .Symlink {
-            fail AcpError.PathTraversal { path: final_path }
-        }
-        if !(fst.kind is .File) {
-            fail AcpError.NotAFile { path: final_path }
-        }
-    }
-
-    let rendered = r.encode_pretty_json()
-    rendered.push("\n")
-    if rendered.len() > DEFAULT_MAX_EXTERNAL_MCP_FILE_BYTES {
-        fail AcpError.FileTooLarge {
-            actual: rendered.len(),
-            max: DEFAULT_MAX_EXTERNAL_MCP_FILE_BYTES,
-        }
-    }
-
-    ext_write_atomic_0600(canonical_cfg, final_path, EXTERNAL_MCP_FILE_NAME, std.bytes.of_str(rendered))?
-    final_path
-}
-
 /// Looks up a configured External MCP Server by name (case-insensitive).
 pub fn ExternalMcpRegistry.get(r: ExternalMcpRegistry, name: str) -> Option<ExternalMcpServer> {
     for srv in r.servers {
@@ -500,23 +391,8 @@ pub fn ExternalMcpRegistry.upsert(mut r: ExternalMcpRegistry, move server: Exter
     r.servers.push(move server)
 }
 
-/// How an edit upsert handles previously stored header/env secrets when the transport kind matches.
-@derive(Copy, Eq, Show)
-pub enum UpsertSecretPolicy {
-    /// Overwrite all headers/env with the incoming transport as provided.
-    ReplaceAll
-    /// Preserve unlisted existing keys and inherit values for listed keys whose incoming value is empty.
-    PreserveExisting
-    /// Inherit values for listed keys whose incoming value is empty, and delete unlisted existing keys.
-    PreserveListedOnly
-}
-
 /// Validates and inserts or updates an External MCP Server while preserving existing
 /// headers or environment variables when editing a server with the same transport kind.
-///
-/// Incoming entries overwrite matching keys unless the incoming value is empty and the key
-/// already exists, in which case the existing value is retained. Keys not mentioned in the
-/// incoming transport are kept intact.
 pub fn ExternalMcpRegistry.upsert_preserving_secrets(
     mut r: ExternalMcpRegistry,
     move server: ExternalMcpServer,
@@ -530,7 +406,8 @@ pub fn ExternalMcpRegistry.upsert_preserving_secrets(
 ///   `ExternalMcpNotFound` if missing, or `InvalidExternalMcp` if the new `server.name` collides
 ///   with a *different* server).
 /// - `policy` controls how existing header/env secrets are preserved or pruned when the transport
-///   kind matches the target entry.
+///   kind matches the target entry. Under `.PreserveExisting` / `.PreserveListedOnly`, an empty
+///   value for a brand-new key (not present on the existing server) is rejected instead of storing `""`.
 pub fn ExternalMcpRegistry.upsert_editing(
     mut r: ExternalMcpRegistry,
     previous_name: Option<str>,
@@ -551,7 +428,6 @@ pub fn ExternalMcpRegistry.upsert_editing(
             let .Some(pos) = found else {
                 fail AcpError.ExternalMcpNotFound { name: prev.clone() }
             }
-            // Reject rename collisions with any other existing server.
             for i in 0..r.servers.len() {
                 if i != pos && ascii_eq_ignore_case(r.servers[i].name, server.name) {
                     fail AcpError.InvalidExternalMcp {
@@ -580,7 +456,7 @@ pub fn ExternalMcpRegistry.upsert_editing(
                 r.servers[pos].transport,
                 server.transport,
                 policy is .PreserveListedOnly,
-            )
+            )?
             server.validate()?
         }
         let stored = server.clone()
@@ -588,6 +464,9 @@ pub fn ExternalMcpRegistry.upsert_editing(
         return stored
     }
 
+    if !(policy is .ReplaceAll) {
+        reject_empty_transport_values(server.transport)?
+    }
     if r.servers.len() >= DEFAULT_MAX_EXTERNAL_MCP_SERVERS {
         fail AcpError.TooManyExternalMcpServers {
             actual: r.servers.len() + 1,
@@ -599,11 +478,37 @@ pub fn ExternalMcpRegistry.upsert_editing(
     stored
 }
 
+priv fn reject_empty_transport_values(transport: McpTransport) fails { AcpError } {
+    match transport {
+        .Http { headers, .. } => {
+            for k in sorted_string_keys(headers) {
+                if headers.lookup(k) is .Some(v) && v.is_empty() {
+                    fail AcpError.InvalidExternalMcp {
+                        field: "headers",
+                        reason: "new HTTP header `$k` cannot have an empty value",
+                    }
+                }
+            }
+        },
+        .Stdio { env, .. } => {
+            for k in sorted_string_keys(env) {
+                if env.lookup(k) is .Some(v) && v.is_empty() {
+                    fail AcpError.InvalidExternalMcp {
+                        field: "env",
+                        reason: "new stdio env entry `$k` cannot have an empty value",
+                    }
+                }
+            }
+        },
+    }
+    ()
+}
+
 priv fn merge_preserved_transport(
     existing: McpTransport,
     incoming: McpTransport,
     prune_unlisted: bool,
-) -> McpTransport {
+) -> McpTransport fails { AcpError } {
     match (existing, incoming) {
         (.Http { headers: existing_headers, .. }, .Http { url, headers }) => {
             let merged: Map<str, str> = Map.new()
@@ -622,8 +527,10 @@ priv fn merge_preserved_transport(
                         remove_header_ci(mut merged, k)
                         merged.insert(old_k, old_v)
                     } else {
-                        remove_header_ci(mut merged, k)
-                        merged.insert(k.clone(), v.clone())
+                        fail AcpError.InvalidExternalMcp {
+                            field: "headers",
+                            reason: "new HTTP header `$k` cannot have an empty value",
+                        }
                     }
                 } else {
                     remove_header_ci(mut merged, k)
@@ -643,15 +550,25 @@ priv fn merge_preserved_transport(
             }
             for k in sorted_string_keys(env) {
                 let .Some(v) = env.lookup(k) else { continue }
-                if v.is_empty() && existing_env.lookup(k) is .Some(old_v) {
-                    merged.insert(k.clone(), old_v.clone())
+                if v.is_empty() {
+                    if existing_env.lookup(k) is .Some(old_v) {
+                        merged.insert(k.clone(), old_v.clone())
+                    } else {
+                        fail AcpError.InvalidExternalMcp {
+                            field: "env",
+                            reason: "new stdio env entry `$k` cannot have an empty value",
+                        }
+                    }
                 } else {
                     merged.insert(k.clone(), v.clone())
                 }
             }
             .Stdio { command: command.clone(), args: args.clone(), env: merged }
         },
-        (_, other) => other.clone(),
+        (_, other) => {
+            reject_empty_transport_values(other)?
+            other.clone()
+        },
     }
 }
 
@@ -730,7 +647,7 @@ pub fn ExternalMcpRegistry.resolve_enabled_servers(
 
 /// Resolves all enabled servers into validated wire [[McpServerConfig]] entries alongside
 /// every deduplicated sensitive/resolved string value that must be scrubbed from persisted
-/// chat logs, events, answers, and diagnostics.
+/// chat logs, events, answers, MCP outputs, and diagnostics.
 pub fn ExternalMcpRegistry.resolve_enabled_servers_with_secrets(
     r: ExternalMcpRegistry,
     lookup: |SecretRefKind, str| -> Option<str>,
@@ -749,109 +666,227 @@ pub fn ExternalMcpRegistry.resolve_enabled_servers_with_secrets(
     (configs, sorted_string_keys(sensitive))
 }
 
-/// Reads an optional user-scoped secret store map (`<config_dir>/secrets.json`) when present,
-/// enforcing traversal, symlink (both `config_dir` and `secrets.json`), size, depth, and `0600`
-/// mode bounds on Unix.
-/// Missing or insecure files return an empty map so `${env:...}` works without a secret store file.
-pub fn load_optional_user_secret_store(config_dir: str) -> Map<str, str> needs { std.sys.Fs } {
-    let out: Map<str, str> = Map.new()
-    if (try validate_no_traversal(config_dir)).is_err() { return out }
-    let clean = match (try ext_normalize_symlink_path(config_dir)) {
-        .Ok(p) => p,
-        .Err(_) => return out,
-    }
-    let dir_stat = match (try ext_lstat_opt(clean)) {
-        .Ok(.Some(st)) => st,
-        _ => return out,
-    }
-    if dir_stat.kind is .Symlink || !(dir_stat.kind is .Dir) { return out }
-    let canonical_cfg = match (try ext_canonicalize(clean)) {
-        .Ok(p) => p,
-        .Err(_) => return out,
-    }
-    let candidate = ext_join_path(canonical_cfg, USER_SECRET_STORE_FILE_NAME)
-    let fstat = match (try ext_lstat_opt(candidate)) {
-        .Ok(.Some(st)) => st,
-        _ => return out,
-    }
-    if fstat.kind is .Symlink || !(fstat.kind is .File) { return out }
-    let canonical_file = match (try ext_canonicalize(candidate)) {
-        .Ok(p) => p,
-        .Err(_) => return out,
-    }
-    if !ext_path_within_dir(canonical_file, canonical_cfg) { return out }
-    // Require owner-only permissions (0600 / no group or other bits) on Unix.
-    if fstat.mode != 0u16 && (fstat.mode & 0o077u16) != 0u16 { return out }
-
-    let fd = match (try ext_open_nofollow(canonical_file)) {
-        .Ok(fd) => fd,
-        .Err(_) => return out,
-    }
-    defer { std.sys.Fs.close_quiet(move fd) }
-    let fd_stat = match (try std.sys.Fs.stat_fd(fd)) {
-        .Ok(st) => st,
-        .Err(_) => return out,
-    }
-    if !(fd_stat.kind is .File) { return out }
-    if fd_stat.mode != 0u16 && (fd_stat.mode & 0o077u16) != 0u16 { return out }
-    if fd_stat.len > MAX_USER_SECRET_STORE_BYTES { return out }
-
-    let bytes = match (try ext_read_bounded_fd(fd, canonical_file, MAX_USER_SECRET_STORE_BYTES, fd_stat.len)) {
-        .Ok(b) => b,
-        .Err(_) => return out,
-    }
-    if (try validate_json_depth(bytes.view_of(), 8)).is_err() { return out }
-    let text = match (try std.text.from_utf8(bytes)) {
-        .Ok(t) => t,
-        .Err(_) => return out,
-    }
-    let val = match (try parse_json_strict(text)) {
-        .Ok(v) => v,
-        .Err(_) => return out,
-    }
-    let map_val: std.json.Value = val.clone()
-    if val.get_view("secrets") is .Some(sv) && sv.is_object() {
-        map_val = sv.to_owned()
-    }
-    let .Object { keys, values } = map_val else { return out }
-    let n = std.num.min<u64>(keys.len(), values.len())
-    for i in 0..n {
-        let k = keys.get(i)
-        let v = values.get(i)
-        if v.as_str() is .Some(s) {
-            out.insert(k.clone(), s.clone())
-        } else if v.get_view("value") is .Some(inner) && inner.as_str() is .Some(s) {
-            out.insert(k.clone(), s.clone())
-        }
-    }
-    out
-}
-
-// ---- Validation Helpers ----
+// ---- URL, SSRF, Args, and Name Validation Helpers ----
 
 priv fn validate_external_http_url(url: str, allow_insecure_loopback: bool) fails { AcpError } {
-    if url.starts_with("https://") {
-        if validate_https_url(url) is .Some(reason) {
-            fail AcpError.InvalidExternalMcp { field: "url", reason }
+    if url.is_empty() || contains_rust_control(url) || contains_ascii_whitespace(url) || contains_unicode_whitespace(url) {
+        fail AcpError.InvalidExternalMcp {
+            field: "url",
+            reason: "External MCP HTTP URL cannot be empty or contain whitespace/control characters",
         }
-        return ()
     }
-    if url.starts_with("http://") {
-        if !allow_insecure_loopback {
-            fail AcpError.InvalidExternalMcp {
-                field: "url",
-                reason: "External MCP HTTP endpoints require `https://` unless `allow_insecure_loopback` is enabled for a loopback address",
+    let is_https = url.starts_with("https://")
+    let is_http = url.starts_with("http://")
+    if !is_https && !is_http {
+        fail AcpError.InvalidExternalMcp {
+            field: "url",
+            reason: "External MCP HTTP URL must use `https://` scheme",
+        }
+    }
+    if is_http && !allow_insecure_loopback {
+        fail AcpError.InvalidExternalMcp {
+            field: "url",
+            reason: "External MCP HTTP endpoints require `https://` unless `allow_insecure_loopback` is enabled for a loopback address",
+        }
+    }
+    // Check explicit authority syntax: strict non-leading-zero nonzero port, no non-canonical numeric IPv4 hostnames.
+    let rest = if is_https { "${url[8..]}" } else { "${url[7..]}" }
+    let authority_end = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            authority_end = i
+            break
+        }
+    }
+    let authority = "${rest[..authority_end]}"
+    if authority.is_empty() || authority.contains("@") {
+        fail AcpError.InvalidExternalMcp {
+            field: "url",
+            reason: "External MCP HTTP URL authority is malformed or contains userinfo",
+        }
+    }
+    if url.contains("#") {
+        fail AcpError.InvalidExternalMcp {
+            field: "url",
+            reason: "External MCP HTTP URL cannot contain fragments",
+        }
+    }
+    if find_byte(rest, '?') is .Some(q_idx) {
+        let query = "${rest[q_idx + 1..]}"
+        for pair in query.split("&") {
+            if find_byte(pair, '=') is .Some(eq) {
+                let k = ascii_lower_str("${pair[..eq]}")
+                if k == "key" || k == "token" || k == "secret" || k == "password"
+                    || k == "passwd" || zonda.tools.is_sensitive_key_name(k) {
+                    fail AcpError.InvalidExternalMcp {
+                        field: "url",
+                        reason: "credential query parameters are forbidden in External MCP HTTP URLs; pass secrets via headers",
+                    }
+                }
             }
         }
+    }
+    validate_strict_authority_port_and_host(authority)?
+
+    // Delegate SSRF IP/hostname, `${...}`, and URL-credential validation to `zonda.tools`.
+    let policy = if allow_insecure_loopback {
+        zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
+    } else {
+        zonda.tools.HttpEndpointPolicy.strict()
+    }
+    let parsed = try zonda.tools.parse_validated_http_endpoint_url(url, policy)
+    if parsed is .Err(err) {
+        fail AcpError.InvalidExternalMcp {
+            field: "url",
+            reason: err.message(),
+        }
+    }
+    if is_http {
         if validate_loopback_http_url_str(url) is .Some(reason) {
             fail AcpError.InvalidExternalMcp { field: "url", reason }
         }
+    }
+    ()
+}
+
+priv fn validate_strict_authority_port_and_host(authority: str) fails { AcpError } {
+    if authority.starts_with("[") {
+        let after_open = "${authority[1..]}"
+        let .Some(close_idx) = find_byte(after_open, ']') else {
+            fail AcpError.InvalidExternalMcp { field: "url", reason: "unclosed IPv6 literal in MCP URL" }
+        }
+        let remainder = "${after_open[close_idx + 1..]}"
+        if !remainder.is_empty() {
+            if !remainder.starts_with(":") {
+                fail AcpError.InvalidExternalMcp { field: "url", reason: "invalid port delimiter after IPv6 host" }
+            }
+            let port_str = "${remainder[1..]}"
+            if !is_strict_nonzero_port(port_str) {
+                fail AcpError.InvalidExternalMcp { field: "url", reason: "invalid port in MCP URL (must be 1..=65535 without leading zeros)" }
+            }
+        }
         return ()
     }
-    fail AcpError.InvalidExternalMcp {
-        field: "url",
-        reason: "External MCP HTTP URL must use `https://` scheme",
+    let host = match find_byte(authority, ':') {
+        .Some(colon) => {
+            let port_str = "${authority[colon + 1..]}"
+            if !is_strict_nonzero_port(port_str) {
+                fail AcpError.InvalidExternalMcp { field: "url", reason: "invalid port in MCP URL (must be 1..=65535 without leading zeros)" }
+            }
+            "${authority[..colon]}"
+        },
+        .None => authority.clone(),
     }
+    if is_noncanonical_numeric_ipv4_host(host) {
+        fail AcpError.InvalidExternalMcp {
+            field: "url",
+            reason: "non-canonical numeric, hex, or octal IPv4 hostnames are forbidden",
+        }
+    }
+    ()
+}
+
+priv fn is_strict_nonzero_port(raw: str) -> bool {
+    if raw.is_empty() || raw.len() > 5 || (raw.len() > 1 && raw.byte(0) == '0') { return false }
+    let n: u64 = 0
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if !is_ascii_digit(b) { return false }
+        n = n * 10u64 + (b - '0').to_u64()
+    }
+    n > 0u64 && n <= 65535u64
+}
+
+/// Rejects legacy/WHATWG non-canonical IPv4 host shorthands that bypass dotted-quad IPv4 checks,
+/// such as decimal integer (`2130706433`), hex (`0x7f000001`), octal (`0177.0.0.1`), or short
+/// dotted-numeric forms (`127.1`, `127.0.1`), while allowing canonical dotted-quad IPv4 (checked
+/// by `zonda.tools.parse_ip_addr`) and normal DNS hostnames.
+priv fn is_noncanonical_numeric_ipv4_host(host: str) -> bool {
+    if host.is_empty() { return false }
+    if zonda.tools.parse_ipv4(host) is .Some(_) { return false }
+    let labels = host.split(".")
+    if labels.is_empty() { return false }
+    let last = labels[labels.len() - 1]
+    if is_numeric_ipv4_label(last) {
+        return true
+    }
+    let all_numeric = for lbl in labels {
+        if !is_numeric_ipv4_label(lbl) { break false }
+    } else { true }
+    all_numeric
+}
+
+priv fn is_numeric_ipv4_label(label: str) -> bool {
+    if label.is_empty() { return false }
+    let lower = ascii_lower_str(label)
+    if lower.starts_with("0x") {
+        if lower.len() <= 2 { return false }
+        for i in 2..lower.len() {
+            let b = lower.byte(i)
+            let is_hex = is_ascii_digit(b) || (b >= 'a' && b <= 'f')
+            if !is_hex { return false }
+        }
+        return true
+    }
+    for i in 0..lower.len() {
+        if !is_ascii_digit(lower.byte(i)) { return false }
+    }
+    true
+}
+
+/// Validates one stdio argv entry: rejects NUL bytes, `${...}` secret references (which belong in
+/// `Stdio.env`, never in process argv), raw credential shapes, sensitive `--flag=value` pairs, and
+/// URI userinfo credentials.
+priv fn validate_stdio_arg(arg: str) fails { AcpError } {
+    if arg.contains("\0") {
+        fail AcpError.InvalidExternalMcp {
+            field: "args",
+            reason: "stdio args cannot contain NUL bytes",
+        }
+    }
+    if arg.contains("$${") {
+        fail AcpError.InvalidExternalMcp {
+            field: "args",
+            reason: "secret references are not permitted in stdio args; pass secrets via env",
+        }
+    }
+    if zonda.tools.looks_like_raw_credential_value(arg) {
+        fail AcpError.InvalidExternalMcp {
+            field: "args",
+            reason: "raw credentials are not permitted in stdio args; pass secrets via env",
+        }
+    }
+    let tmp_map: Map<str, bool> = Map.new()
+    if collect_uri_userinfo_credentials(arg, mut tmp_map) {
+        fail AcpError.InvalidExternalMcp {
+            field: "args",
+            reason: "URI credentials are not permitted in stdio args; pass secrets via env",
+        }
+    }
+    if find_byte(arg, '=') is .Some(eq) && eq > 0 && eq + 1 < arg.len() {
+        let lhs = "${arg[..eq]}"
+        if is_sensitive_stdio_flag(lhs) {
+            fail AcpError.InvalidExternalMcp {
+                field: "args",
+                reason: "credential flags are not permitted in stdio args; pass secrets via env",
+            }
+        }
+    }
+    ()
+}
+
+priv fn is_sensitive_stdio_flag(arg: str) -> bool {
+    if !arg.starts_with("-") { return false }
+    let strip_start: u64 = 0
+    while strip_start < arg.len() && arg.byte(strip_start) == '-' {
+        strip_start += 1
+    }
+    if strip_start >= arg.len() { return false }
+    let flag = ascii_lower_str("${arg[strip_start..]}")
+    flag == "key" || flag == "token" || flag == "secret" || flag == "password"
+        || flag == "passwd" || flag == "api-key" || flag == "api_key"
+        || flag == "bearer" || zonda.tools.is_sensitive_key_name(flag)
 }
 
 priv fn validate_external_mcp_name(name: str) fails { AcpError } {
@@ -878,7 +913,7 @@ priv fn validate_external_mcp_name(name: str) fails { AcpError } {
         }
     }
     if name.contains("..") || name.contains("/") || name.contains("\\") || name.contains("\0")
-        || contains_rust_control(name) || contains_rust_whitespace(name) {
+        || contains_rust_control(name) || contains_unicode_whitespace(name) {
         fail AcpError.InvalidExternalMcp {
             field: "name",
             reason: "server name contains forbidden whitespace, control, or path characters",
@@ -901,13 +936,6 @@ priv fn validate_external_mcp_name(name: str) fails { AcpError } {
         }
     }
     ()
-}
-
-priv fn contains_rust_whitespace(s: str) -> bool {
-    for ch in s.chars() {
-        if is_rust_whitespace(ch) { return true }
-    }
-    false
 }
 
 priv fn ext_header_name_invalid(k: str) -> bool {
@@ -1090,7 +1118,9 @@ priv fn parse_secret_ref_body(body: str, field: str) -> (SecretRefKind, str) fai
 
 // ---- Sensitive Value Collection for Scrubbing ----
 
-priv fn collect_http_header_secrets(resolved: str, mut sensitive: Map<str, bool>) {
+/// Collects every resolved header/env value with length >= MIN_SCRUBBED_SECRET_BYTES along with
+/// auth-scheme tails and embedded URI userinfo credentials.
+priv fn collect_resolved_secret_material(resolved: str, mut sensitive: Map<str, bool>) {
     if resolved.len() >= MIN_SCRUBBED_SECRET_BYTES {
         sensitive.insert(resolved.clone(), true)
     }
@@ -1123,8 +1153,6 @@ priv fn collect_uri_userinfo_credentials(value: str, mut sensitive: Map<str, boo
     let found = false
     let search_from: u64 = 0
     while find_sub_from(value, "://", search_from) is .Some(sep) {
-        // Walk backwards across ASCII scheme bytes; any multibyte UTF-8 byte (>= 0x80) stops cleanly
-        // at a UTF-8 character boundary because valid scheme bytes are strictly ASCII (< 0x80).
         let scheme_start = sep
         while scheme_start > 0 {
             let b = value.byte(scheme_start - 1)
@@ -1167,7 +1195,7 @@ priv fn collect_uri_userinfo_credentials(value: str, mut sensitive: Map<str, boo
                     sensitive.insert(pass, true)
                 }
             }
-        } else if looks_like_credential_literal(userinfo) {
+        } else if zonda.tools.looks_like_raw_credential_value(userinfo) {
             found = true
             if userinfo.len() >= MIN_SCRUBBED_SECRET_BYTES {
                 sensitive.insert(userinfo, true)
@@ -1176,362 +1204,6 @@ priv fn collect_uri_userinfo_credentials(value: str, mut sensitive: Map<str, boo
     }
     found
 }
-
-priv fn should_collect_resolved_value(field_key: str, resolved: str, had_refs: bool) -> bool {
-    if resolved.len() < MIN_SCRUBBED_SECRET_BYTES { return false }
-    if had_refs { return true }
-    is_sensitive_field_name(field_key) || looks_like_credential_literal(resolved)
-}
-
-priv fn is_sensitive_field_name(key: str) -> bool {
-    let lower = ascii_lower_str(key)
-    let needles: [str; 18] = [
-        "auth", "token", "secret", "key", "pass", "pwd", "cred", "cookie", "session",
-        "dsn", "conn", "database_url", "private", "bearer", "jwt", "oauth", "signature", "sig",
-    ]
-    for needle in needles {
-        if lower.contains(needle) { return true }
-    }
-    // Match `pat` only as an isolated alphanumeric segment (so `PATH` is not matched).
-    let seg_start: u64 = 0
-    let i: u64 = 0
-    while i <= lower.len() {
-        let is_sep = i == lower.len() || !is_ascii_alnum(lower.byte(i))
-        if is_sep {
-            if i > seg_start && "${lower[seg_start..i]}" == "pat" {
-                return true
-            }
-            seg_start = i + 1
-        }
-        i += 1
-    }
-    false
-}
-
-priv fn looks_like_credential_literal(value: str) -> bool {
-    let trimmed = trim_whitespace(value)
-    let lower = ascii_lower_str(trimmed)
-    if lower.starts_with("bearer ") || lower.starts_with("basic ") || lower.starts_with("token ") {
-        return true
-    }
-    let prefixes: [str; 18] = [
-        "sk-", "sk_", "pk_", "rk_", "figd_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
-        "github_pat_", "glpat-", "xoxb-", "xoxp-", "xox", "npm_", "hf_", "r8_",
-    ]
-    for prefix in prefixes {
-        if trimmed.starts_with(prefix) { return true }
-    }
-    false
-}
-
-// ---- Strict JSON Codecs (compatible with Rust `external-mcp.json` & `/v1/external-mcp*`) ----
-
-pub fn McpTransport.push_json(t: McpTransport, mut out: std.bytes.Bytes) {
-    match t {
-        .Http { url, headers } => {
-            out.push_str("{\"type\":\"http\",\"url\":")
-            out.push_str(std.json.encode(url))
-            out.push_str(",\"headers\":[")
-            let keys = sorted_string_keys(headers)
-            for i in 0..keys.len() {
-                if i > 0 { out.push_byte(',') }
-                let k = keys[i]
-                let v = headers.lookup(k) ?? ""
-                out.push_str("{\"name\":")
-                out.push_str(std.json.encode(k))
-                out.push_str(",\"value\":")
-                out.push_str(std.json.encode(v))
-                out.push_byte('}')
-            }
-            out.push_str("]}")
-        },
-        .Stdio { command, args, env } => {
-            out.push_str("{\"type\":\"stdio\",\"command\":")
-            out.push_str(std.json.encode(command))
-            out.push_str(",\"args\":[")
-            for i in 0..args.len() {
-                if i > 0 { out.push_byte(',') }
-                out.push_str(std.json.encode(args[i]))
-            }
-            out.push_str("],\"env\":{")
-            let keys = sorted_string_keys(env)
-            for i in 0..keys.len() {
-                if i > 0 { out.push_byte(',') }
-                let k = keys[i]
-                let v = env.lookup(k) ?? ""
-                out.push_str(std.json.encode(k))
-                out.push_byte(':')
-                out.push_str(std.json.encode(v))
-            }
-            out.push_str("}}")
-        },
-    }
-}
-
-pub fn McpTransport.from_json_value(v: std.json.Value) -> McpTransport fails { AcpError } {
-    if !v.is_object() {
-        fail AcpError.MalformedJson { class: "json Data", reason: "expected object for McpTransport" }
-    }
-    let .Object { keys, .. } = v else {
-        fail AcpError.MalformedJson { class: "json Data", reason: "expected object for McpTransport" }
-    }
-    let .Some(type_v) = v.get_view("type") else {
-        fail AcpError.MalformedJson { class: "json Data", reason: "missing tag `type`" }
-    }
-    let .Some(kind) = type_v.as_str() else {
-        fail AcpError.MalformedJson { class: "json Data", reason: "expected string for `type`" }
-    }
-    match kind {
-        "http" => {
-            ext_check_known_keys(keys, ["type", "url", "headers"])?
-            let .Some(url_v) = v.get_view("url") else {
-                fail AcpError.MalformedJson { class: "json Data", reason: "missing field `url`" }
-            }
-            let .Some(url) = url_v.as_str() else {
-                fail AcpError.MalformedJson { class: "json Data", reason: "expected string for `url`" }
-            }
-            let headers: Map<str, str> = Map.new()
-            if v.get_view("headers") is .Some(hv) {
-                if !hv.is_array() {
-                    fail AcpError.MalformedJson { class: "json Data", reason: "expected array for `headers`" }
-                }
-                let seen_lower: Set<str> = Set.new()
-                for i in 0..hv.len() {
-                    let .Some(entry) = hv.at_view(i) else { continue }
-                    if !entry.is_object() {
-                        fail AcpError.MalformedJson { class: "json Data", reason: "expected object for HTTP header" }
-                    }
-                    let .Object { keys: hkeys, .. } = entry else {
-                        fail AcpError.MalformedJson { class: "json Data", reason: "expected object for HTTP header" }
-                    }
-                    ext_check_known_keys(hkeys, ["name", "value"])?
-                    let .Some(hn_v) = entry.get_view("name") else {
-                        fail AcpError.MalformedJson { class: "json Data", reason: "missing header `name`" }
-                    }
-                    let .Some(hn) = hn_v.as_str() else {
-                        fail AcpError.MalformedJson { class: "json Data", reason: "expected string for header `name`" }
-                    }
-                    let .Some(val_v) = entry.get_view("value") else {
-                        fail AcpError.MalformedJson { class: "json Data", reason: "missing header `value`" }
-                    }
-                    let .Some(hval) = val_v.as_str() else {
-                        fail AcpError.MalformedJson { class: "json Data", reason: "expected string for header `value`" }
-                    }
-                    if !seen_lower.insert(ascii_lower_str(hn)) {
-                        fail AcpError.MalformedJson {
-                            class: "json Data",
-                            reason: "duplicate HTTP header `$hn` in MCP server config",
-                        }
-                    }
-                    headers.insert(hn.clone(), hval.clone())
-                }
-            }
-            .Http { url: url.clone(), headers }
-        },
-        "stdio" => {
-            ext_check_known_keys(keys, ["type", "command", "args", "env"])?
-            let .Some(cmd_v) = v.get_view("command") else {
-                fail AcpError.MalformedJson { class: "json Data", reason: "missing field `command`" }
-            }
-            let .Some(command) = cmd_v.as_str() else {
-                fail AcpError.MalformedJson { class: "json Data", reason: "expected string for `command`" }
-            }
-            let args: Vec<str> = []
-            if v.get_view("args") is .Some(av) {
-                if !av.is_array() {
-                    fail AcpError.MalformedJson { class: "json Data", reason: "expected array for `args`" }
-                }
-                for i in 0..av.len() {
-                    let .Some(item) = av.at_view(i) else { continue }
-                    let .Some(s) = item.as_str() else {
-                        fail AcpError.MalformedJson { class: "json Data", reason: "expected string in `args`" }
-                    }
-                    args.push(s.clone())
-                }
-            }
-            let env: Map<str, str> = Map.new()
-            if v.get_view("env") is .Some(ev) {
-                if !ev.is_object() {
-                    fail AcpError.MalformedJson { class: "json Data", reason: "expected object for `env`" }
-                }
-                let .Object { keys: ekeys, values: evals } = ev else {
-                    fail AcpError.MalformedJson { class: "json Data", reason: "expected object for `env`" }
-                }
-                let seen_env: Set<str> = Set.new()
-                let n = std.num.min<u64>(ekeys.len(), evals.len())
-                for i in 0..n {
-                    let ek = ekeys.get(i)
-                    if !seen_env.insert(ek.clone()) {
-                        fail AcpError.MalformedJson { class: "json Data", reason: "duplicate env key `$ek`" }
-                    }
-                    let .Some(val_s) = evals.get(i).as_str() else {
-                        fail AcpError.MalformedJson { class: "json Data", reason: "expected string value in `env`" }
-                    }
-                    env.insert(ek.clone(), val_s.clone())
-                }
-            }
-            .Stdio { command: command.clone(), args, env }
-        },
-        _ => fail AcpError.MalformedJson { class: "json Data", reason: "unknown McpTransport `$kind`" },
-    }
-}
-
-pub fn ExternalMcpServer.push_json(s: ExternalMcpServer, mut out: std.bytes.Bytes) {
-    out.push_str("{\"name\":")
-    out.push_str(std.json.encode(s.name))
-    out.push_str(",\"enabled\":")
-    out.push_str(if s.enabled { "true" } else { "false" })
-    out.push_str(",\"transport\":")
-    s.transport.push_json(mut out)
-    out.push_str(",\"allow_insecure_loopback\":")
-    out.push_str(if s.allow_insecure_loopback { "true" } else { "false" })
-    out.push_byte('}')
-}
-
-pub fn ExternalMcpServer.encode_json(s: ExternalMcpServer) -> str {
-    let out = std.bytes.Bytes.new()
-    s.push_json(mut out)
-    out.into_str_lossy()
-}
-
-pub fn ExternalMcpServer.from_json_value(v: std.json.Value) -> ExternalMcpServer fails { AcpError } {
-    if !v.is_object() {
-        fail AcpError.MalformedJson { class: "json Data", reason: "expected object for ExternalMcpServer" }
-    }
-    let .Object { keys, .. } = v else {
-        fail AcpError.MalformedJson { class: "json Data", reason: "expected object for ExternalMcpServer" }
-    }
-    ext_check_known_keys(keys, ["name", "enabled", "transport", "allow_insecure_loopback"])?
-    let .Some(name_v) = v.get_view("name") else {
-        fail AcpError.MalformedJson { class: "json Data", reason: "missing field `name`" }
-    }
-    let .Some(name) = name_v.as_str() else {
-        fail AcpError.MalformedJson { class: "json Data", reason: "expected string for `name`" }
-    }
-    let enabled = match v.get_view("enabled") {
-        .Some(ev) => match ev.as_bool() {
-            .Some(b) => b,
-            .None => fail AcpError.MalformedJson { class: "json Data", reason: "expected boolean for `enabled`" },
-        },
-        .None => true,
-    }
-    let .Some(tv) = v.get_view("transport") else {
-        fail AcpError.MalformedJson { class: "json Data", reason: "missing field `transport`" }
-    }
-    let transport = McpTransport.from_json_value(tv.clone())?
-    let allow_insecure_loopback = match v.get_view("allow_insecure_loopback") {
-        .Some(av) => match av.as_bool() {
-            .Some(b) => b,
-            .None => fail AcpError.MalformedJson {
-                class: "json Data",
-                reason: "expected boolean for `allow_insecure_loopback`",
-            },
-        },
-        .None => false,
-    }
-    ExternalMcpServer { name: name.clone(), enabled, transport, allow_insecure_loopback }
-}
-
-pub fn ExternalMcpServer.decode_json(text: str) -> ExternalMcpServer fails { AcpError } {
-    let v = parse_json_strict(text)?
-    ExternalMcpServer.from_json_value(v)?
-}
-
-pub fn RedactedExternalMcpServer.push_json(s: RedactedExternalMcpServer, mut out: std.bytes.Bytes) {
-    out.push_str("{\"name\":")
-    out.push_str(std.json.encode(s.name))
-    out.push_str(",\"enabled\":")
-    out.push_str(if s.enabled { "true" } else { "false" })
-    out.push_str(",\"transport\":")
-    s.transport.push_json(mut out)
-    out.push_str(",\"allow_insecure_loopback\":")
-    out.push_str(if s.allow_insecure_loopback { "true" } else { "false" })
-    out.push_byte('}')
-}
-
-pub fn RedactedExternalMcpServer.encode_json(s: RedactedExternalMcpServer) -> str {
-    let out = std.bytes.Bytes.new()
-    s.push_json(mut out)
-    out.into_str_lossy()
-}
-
-pub fn RedactedExternalMcpServer.from_json_value(v: std.json.Value) -> RedactedExternalMcpServer fails { AcpError } {
-    let s = ExternalMcpServer.from_json_value(v)?
-    RedactedExternalMcpServer {
-        name: s.name,
-        enabled: s.enabled,
-        transport: s.transport,
-        allow_insecure_loopback: s.allow_insecure_loopback,
-    }
-}
-
-pub fn ExternalMcpRegistry.encode_json(r: ExternalMcpRegistry) -> str {
-    let out = std.bytes.Bytes.new()
-    out.push_str("{\"schema_version\":")
-    out.push_u64(r.schema_version.to_u64())
-    out.push_str(",\"servers\":[")
-    for i in 0..r.servers.len() {
-        if i > 0 { out.push_byte(',') }
-        r.servers[i].push_json(mut out)
-    }
-    out.push_str("]}")
-    out.into_str_lossy()
-}
-
-pub fn ExternalMcpRegistry.encode_pretty_json(r: ExternalMcpRegistry) -> str {
-    let compact = r.encode_json()
-    std.json.format_pretty(compact) ?? compact
-}
-
-pub fn ExternalMcpRegistry.decode_json(text: str) -> ExternalMcpRegistry fails { AcpError } {
-    let v = parse_json_strict(text)?
-    if !v.is_object() {
-        fail AcpError.MalformedJson { class: "json Data", reason: "expected object for ExternalMcpRegistry" }
-    }
-    let .Object { keys, .. } = v else {
-        fail AcpError.MalformedJson { class: "json Data", reason: "expected object for ExternalMcpRegistry" }
-    }
-    ext_check_known_keys(keys, ["schema_version", "servers"])?
-    let .Some(ver_v) = v.get_view("schema_version") else {
-        fail AcpError.MalformedJson { class: "json Data", reason: "missing field `schema_version`" }
-    }
-    let .Some(ver_u64) = ver_v.as_u64() else {
-        fail AcpError.MalformedJson { class: "json Data", reason: "expected unsigned integer for `schema_version`" }
-    }
-    if ver_u64 > 4_294_967_295u64 {
-        fail AcpError.MalformedJson { class: "json Data", reason: "`schema_version` out of u32 range" }
-    }
-    let .Some(sv) = v.get_view("servers") else {
-        fail AcpError.MalformedJson { class: "json Data", reason: "missing field `servers`" }
-    }
-    if !sv.is_array() {
-        fail AcpError.MalformedJson { class: "json Data", reason: "expected array for `servers`" }
-    }
-    let servers: Vec<ExternalMcpServer> = []
-    for i in 0..sv.len() {
-        let .Some(item) = sv.at_view(i) else { continue }
-        servers.push(ExternalMcpServer.from_json_value(item.clone())?)
-    }
-    ExternalMcpRegistry { schema_version: ver_u64.to_u32(), servers }
-}
-
-priv fn ext_check_known_keys(keys: buf<str>, allowed: [str]) fails { AcpError } {
-    let seen: Set<str> = Set.new()
-    for i in 0..keys.len() {
-        let k = keys.get(i)
-        let ok = for j in 0..allowed.len {
-            if k == allowed[j] { break true }
-        } else { false }
-        if !ok {
-            fail AcpError.MalformedJson { class: "json Data", reason: "unknown field `$k`" }
-        }
-        if !seen.insert(k.clone()) {
-            fail AcpError.MalformedJson { class: "json Data", reason: "duplicate field `$k`" }
-        }
-    }
-}
-
-// ---- Low-level String & Filesystem Helpers ----
 
 priv fn ext_is_ascii_alpha(b: u8) -> bool {
     (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
@@ -1543,239 +1215,4 @@ priv fn find_byte_from_ext(s: str, ch: u8, from: u64) -> Option<u64> {
         if s.byte(i) == ch { return .Some(i) }
     }
     .None
-}
-
-/// Normalizes `path` before `lstat` by collapsing trailing `/` and `/.` so POSIX `lstat` cannot
-/// silently follow a symlink via trailing separators.
-priv fn ext_normalize_symlink_path(path: str) -> str fails { AcpError } {
-    if path.is_empty() {
-        fail AcpError.PathTraversal { path: path.clone() }
-    }
-    let cur = path.clone()
-    loop {
-        if cur.len() > 1 && cur.ends_with("/") {
-            cur = "${cur[..cur.len() - 1]}"
-            continue
-        }
-        if cur.len() > 2 && cur.ends_with("/.") {
-            cur = "${cur[..cur.len() - 2]}"
-            continue
-        }
-        break
-    }
-    if cur.is_empty() {
-        fail AcpError.PathTraversal { path: path.clone() }
-    }
-    cur
-}
-
-priv fn ext_join_path(dir: str, leaf: str) -> str {
-    if dir.ends_with("/") { "$dir$leaf" } else { "$dir/$leaf" }
-}
-
-priv fn ext_path_within_dir(file_path: str, dir_path: str) -> bool {
-    if dir_path == "/" { return file_path.starts_with("/") }
-    let prefix = if dir_path.ends_with("/") { dir_path.clone() } else { "$dir_path/" }
-    file_path.starts_with(prefix)
-}
-
-priv fn ext_lstat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { AcpError } {
-    let res = try std.sys.Fs.lstat(path)
-    match res {
-        .Ok(st) => .Some(st),
-        .Err(err) => if err.kind is .NotFound { .None } else { fail acp_io_error(path, err) },
-    }
-}
-
-priv fn ext_canonicalize(path: str) -> str needs { std.sys.Fs } fails { AcpError } {
-    let res = try std.sys.Fs.resolve(path)
-    match res {
-        .Ok(p) => p,
-        .Err(err) => fail acp_io_error(path, err),
-    }
-}
-
-priv fn ext_open_nofollow(path: str) -> std.os.Fd needs { std.sys.Fs } fails { AcpError } {
-    let res = try std.sys.Fs.open(path, .ReadNonBlockNoFollow)
-    match res {
-        .Ok(fd) => fd,
-        .Err(err) => match err.kind {
-            .IsDir => fail AcpError.NotAFile { path: path.clone() },
-            .Other { code } if code == std.os.ELOOP => fail AcpError.PathTraversal { path: path.clone() },
-            _ => fail acp_io_error(path, err),
-        },
-    }
-}
-
-priv fn ext_read_bounded_fd(
-    fd: std.os.Fd,
-    path: str,
-    max_bytes: u64,
-    hint_len: u64,
-) -> Vec<u8> needs { std.sys.Fs } fails { AcpError } {
-    let cap = if hint_len < max_bytes { hint_len } else { max_bytes }
-    let buf = std.bytes.Bytes.with_capacity(cap)
-    let read_cap = max_bytes + 1
-    let total: u64 = 0
-    while total < read_cap {
-        let got_res = try std.sys.Fs.read_some_max(fd, mut buf, read_cap - total)
-        let got = match got_res {
-            .Ok(n) => n,
-            .Err(err) => fail acp_io_error(path, err),
-        }
-        if got == 0 { break }
-        total += got
-    }
-    let bytes = std.bytes.Bytes.into_vec(move buf)
-    if bytes.len() > max_bytes {
-        fail AcpError.FileTooLarge { actual: bytes.len(), max: max_bytes }
-    }
-    bytes
-}
-
-priv fn ext_parent_of(path: str) -> Option<str> {
-    if path.is_empty() || path == "/" { return .None }
-    let last_sep: Option<u64> = .None
-    for i in 0..path.len() {
-        if path.byte(i) == '/' { last_sep = .Some(i) }
-    }
-    match last_sep {
-        .None => .None,
-        .Some(0) => .Some("/"),
-        .Some(idx) => .Some("${path[..idx]}"),
-    }
-}
-
-priv fn ext_create_dir_all_private(target: str) needs { std.sys.Fs } fails { AcpError } {
-    let missing: Vec<str> = []
-    let cur = target.clone()
-    loop {
-        match ext_lstat_opt(cur)? {
-            .Some(st) => {
-                if st.kind is .Symlink {
-                    let follow = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(cur))
-                    match follow {
-                        .Ok(tst) => if !(tst.kind is .Dir) { fail AcpError.NotADirectory { path: cur } },
-                        .Err(_) => fail AcpError.PathTraversal { path: cur },
-                    }
-                } else if !(st.kind is .Dir) {
-                    fail AcpError.NotADirectory { path: cur }
-                }
-                break
-            },
-            .None => {
-                missing.push(cur.clone())
-                let .Some(parent) = ext_parent_of(cur) else { break }
-                cur = parent
-            },
-        }
-    }
-    let idx = missing.len()
-    while idx > 0 {
-        idx -= 1
-        let step = missing[idx].clone()
-        let made = try std.sys.Fs.create_dir_mode(step, 0o700u32)
-        match made {
-            .Ok(_) => (),
-            .Err(err) => {
-                if err.kind is .Exists {
-                    let .Some(st) = ext_lstat_opt(step)? else { fail acp_io_error(step, err) }
-                    if st.kind is .Symlink { fail AcpError.PathTraversal { path: step } }
-                    if !(st.kind is .Dir) { fail AcpError.NotADirectory { path: step } }
-                } else {
-                    fail acp_io_error(step, err)
-                }
-            },
-        }
-    }
-}
-
-priv fn ext_write_atomic_0600(
-    canonical_cfg: str,
-    final_path: str,
-    name: str,
-    bytes: [u8],
-) needs { std.sys.Fs } fails { AcpError } {
-    let (pid, seed) = std.sys.Fs.temp_seed(name)
-    let last_tmp: str = ""
-    for attempt: u64 in 0..64 {
-        let seq = std.u64.wrapping_add(seed, attempt)
-        let tmp_path = ext_join_path(canonical_cfg, ".$name.$pid.$seq.tmp")
-        let opened = try std.sys.Fs.open_mode_os(
-            std.path.OsPath.from_str(tmp_path),
-            .CreateNew,
-            0o600u32,
-        )
-        match opened {
-            .Ok(fd) => {
-                ext_finish_atomic_0600(move fd, tmp_path, final_path, canonical_cfg, bytes)?
-                return ()
-            },
-            .Err(err) => {
-                if err.kind is .Exists {
-                    last_tmp = move tmp_path
-                    continue
-                }
-                fail acp_io_error(tmp_path, err)
-            },
-        }
-    }
-    fail AcpError.Io { path: last_tmp, kind: "AlreadyExists", reason: "failed to allocate temporary file" }
-}
-
-priv fn ext_finish_atomic_0600(
-    move fd: std.os.Fd,
-    tmp_path: str,
-    final_path: str,
-    canonical_cfg: str,
-    bytes: [u8],
-) needs { std.sys.Fs } fails { AcpError } {
-    if std.sys.Fs.native_fd(fd) is .Some(_) {
-        let mode_res = try std.sys.set_file_mode(fd, 0o600u32)
-        if mode_res is .Err(err) {
-            std.sys.Fs.close_quiet(move fd)
-            let _ = ext_remove_quiet(tmp_path)
-            fail acp_io_error(tmp_path, err)
-        }
-    }
-    let write_res = try {
-        std.sys.Fs.write_all(fd, bytes)?
-        std.sys.Fs.sync(fd, .Stable)?
-    }
-    if write_res is .Err(err) {
-        std.sys.Fs.close_quiet(move fd)
-        let _ = ext_remove_quiet(tmp_path)
-        fail acp_io_error(tmp_path, err)
-    }
-    let close_res = try std.sys.Fs.close(move fd)
-    if close_res is .Err(err) {
-        let _ = ext_remove_quiet(tmp_path)
-        fail acp_io_error(tmp_path, err)
-    }
-    let rename_res = try std.sys.Fs.rename(tmp_path, final_path)
-    match rename_res {
-        .Ok(_) => { let _ = ext_sync_dir_quiet(canonical_cfg) },
-        .Err(err) => {
-            let _ = ext_remove_quiet(tmp_path)
-            fail acp_io_error(final_path, err)
-        },
-    }
-}
-
-priv fn ext_remove_quiet(path: str) -> bool needs { std.sys.Fs } {
-    try {
-        std.sys.Fs.remove(path)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-}
-
-priv fn ext_sync_dir_quiet(dir: str) -> bool needs { std.sys.Fs } {
-    try {
-        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
 }

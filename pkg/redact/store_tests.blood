@@ -212,3 +212,36 @@ test "load_scrubbed_user_secrets_checked distinguishes missing files from transi
         assert load_scrubbed_user_secrets_checked("$dir/../cfg") is .TransientError { .. }
     }
 }
+
+test "load_scrubbed_external_mcp_secrets reads 0600 external-mcp.json and rejects lax mode or symlinks" {
+    provide { std.sys.SystemFs } {
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda-ext-mcp-redact-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+
+        // Missing file returns empty
+        assert load_scrubbed_external_mcp_secrets(dir).is_empty()
+
+        let json = "{\"schema_version\":1,\"servers\":[{\"name\":\"remote\",\"enabled\":true,\"transport\":{\"type\":\"http\",\"url\":\"https://mcp.example.com\",\"headers\":[{\"name\":\"Authorization\",\"value\":\"Bearer live-http-secret-99\"},{\"name\":\"X-Ref\",\"value\":\"$${secret:FIGMA_TOKEN}\"},{\"name\":\"X-Short\",\"value\":\"1\"}]},\"allow_insecure_loopback\":false},{\"name\":\"local\",\"enabled\":true,\"transport\":{\"type\":\"stdio\",\"command\":\"zonda-helper\",\"args\":[],\"env\":{\"LINEAR_MCP\":\"lin_api_secret_custom_777\",\"QUOTED\":\"my\\\"secret\\\\val\"}},\"allow_insecure_loopback\":false}]}"
+        let ext_path = std.path.join(dir, EXTERNAL_MCP_STORE_FILE_NAME)
+        write_file_mode(ext_path, std.bytes.of_str(json), 0o600u32)?
+
+        let loaded = load_scrubbed_external_mcp_secrets(dir)
+        assert loaded.contains("Bearer live-http-secret-99")
+        assert loaded.contains("live-http-secret-99")
+        assert loaded.contains("lin_api_secret_custom_777")
+        assert loaded.contains("my\"secret\\val")
+        assert loaded.contains("my\\\"secret\\\\val")
+        assert !loaded.contains("$${secret:FIGMA_TOKEN}")
+        assert !loaded.contains("1")
+
+        // Lax 0644 permissions are ignored
+        write_file_mode(ext_path, std.bytes.of_str(json), 0o644u32)?
+        assert load_scrubbed_external_mcp_secrets(dir).is_empty()
+
+        // extract_external_mcp_secrets_from_value also handles single-server upsert payloads
+        let upsert_val = std.json.decode("{\"server\":{\"name\":\"local\",\"enabled\":true,\"transport\":{\"type\":\"stdio\",\"command\":\"zonda-helper\",\"args\":[],\"env\":{\"CUSTOM_KEY\":\"raw-upsert-secret-88\"}}}}")?
+        let from_upsert = extract_external_mcp_secrets_from_value(upsert_val)
+        assert from_upsert.contains("raw-upsert-secret-88")
+    }
+}
