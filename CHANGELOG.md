@@ -2,6 +2,19 @@
 
 All notable user-facing changes to Zonda are recorded in this file via [`.changesets/`](.changesets/README.md).
 
+## [0.5.0] - 2026-12-27
+
+### Features
+
+- Clips, shapes and texts in a video can move with one press: pick one, open **Movement** in Edit, and choose how it comes in, what it does while it shows, and how it goes out. Pointing at a choice shows it on the canvas first. Movement keeps fitting when you trim, split or move the item, and agents can set it too. Shapes over a video now have their own lane in the timeline.
+- Replaced the left-pane toggle chevron with procedural rounded-frame sidebar toggle icons (`PanelLeft`/`PanelRight`) and made the right pane collapsible via the top bar, `Ctrl+Shift+B`, and the Command Palette.
+- You can now put titles and other text over a video. Add one from the timeline or the command bar, drag, trim and split its bar, change its words, font and color in Edit, and pull it into place on the canvas. Your AI can do the same, so it no longer has to bake text into a video file.
+
+### Fixes & Improvements
+
+- Going back in a chat asks first when later requests or your own changes would be undone too, and marks what was undone. While a Copy Doc has text that isn't saved, no version is restored, from the chat, the versions or the command bar. While Zonda isn't connected, Send waits with your text and files in place, and Reconnect brings the app back. An answer to the AI's question, or a cancel, that doesn't arrive brings the question back. Opening a chat of another AI no longer offers the models of the last one.
+- Without captions, a press on a word of the transcript goes to where its clip really plays it, also when the clip starts later, is trimmed, plays at another speed, or had words cut before. Words that a cut would take from the wrong place can't be cut. While Zonda goes back to a version, whether from the list, the command bar or the chat, all of them say so, and Undo, Redo and other versions wait. Reload in the skills waits for a switch that is still on its way, and an old answer no longer replaces a newer list.
+
 ## [0.4.0] - 2026-12-27
 
 ### Features

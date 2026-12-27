@@ -7,6 +7,8 @@ namespace zonda_ui.panels.inspector
 pub enum Picked {
     Layer(LayerRef)
     Clip { composition_id: str, track_id: str, clip_id: str }
+    /// A whole film, which has nothing but a camera to change here.
+    Film { composition_id: str }
 }
 
 @derive(Eq, Show)
@@ -36,8 +38,29 @@ pub enum Change {
     Captions(str)
     Duplicate
     Delete
+    /// One step to the front, or to the back, among the texts over a film.
+    Raise(bool)
     Shown(bool)
     Locked(bool)
+    /// How an item of a film comes in, what it does while it shows, and how it goes out.
+    MoveIn(Option<zonda.doc.EdgeMove>)
+    MoveWhile(Option<zonda.doc.HoldMove>)
+    MoveOut(Option<zonda.doc.EdgeMove>)
+    /// How long a move in or out is, in seconds, or how strong what it does meanwhile is.
+    MoveNumber { dial: Dial, value: f32 }
+    /// The keyframe of a shape where the playhead is: there or not, its value, and how it goes on. See `keyframes.blood`.
+    KeyOn { group: zonda_ui.panels.timeline.KeyGroup, on: bool }
+    KeyValue { property: zonda.doc.ShapeProperty, value: zonda.doc.KeyframeValue }
+    Ease(zonda.doc.Interpolation)
+    /// How a film or a clip is seen, see `camera.blood`: a slow move, one by hand, an unsteady hand, another way for it to sway, a keyframe where the
+    /// playhead is, how that one goes on, and a number of any of them.
+    CameraMove(Option<zonda.doc.CameraMove>)
+    CameraByHand
+    CameraHand(bool)
+    CameraReseed
+    CameraKey(bool)
+    CameraEase(zonda.doc.Interpolation)
+    CameraNumber { dial: Dial, value: f32 }
 }
 
 /// The built-in effects for a layer or a clip, and the words for each.
@@ -69,8 +92,11 @@ pub fn make(change: Change, on: Picked, desk: zonda_ui.Desk) -> Option<zonda_ui.
             change_layer(change, on, at, layer, m.project, desk)
         }
         .Clip { composition_id, track_id, clip_id } => change_clip(change, on, composition_id, track_id, clip_id, m.project, desk)
+        .Film { .. } => if change.is_of_camera() { change_camera(change, on, m.project, desk) } else { return .None }
     }
-    zonda_ui.Choice.of("inspector-edit", in_words(change, desk), tx)
+    let .Some(choice) = zonda_ui.Choice.of("inspector-edit", in_words(change, desk), tx) else { return .None }
+    choice.plays = if change is .Ease(_) { eased_part(on, m.project, desk) } else if change.is_of_camera() { camera_played(change, on, m.project, desk) } else { played(change, on, m.project) }
+    .Some(choice)
 }
 
 /// What the canvas says that it shows.
@@ -101,8 +127,12 @@ priv fn in_words(change: Change, desk: zonda_ui.Desk) -> str {
         .Captions(id) => caption_style_name(id, desk)
         .Duplicate => desk.say("edit-duplicate")
         .Delete => desk.say("edit-delete")
+        .Raise(up) => desk.say(if up { "palette-layer-forward" } else { "palette-layer-backward" })
         .Shown(yes) => desk.say(if yes { "layers-visibility-show" } else { "layers-visibility-hide" })
         .Locked(yes) => desk.say(if yes { "layers-lock-lock" } else { "layers-lock-unlock" })
+        .MoveIn(_) | .MoveWhile(_) | .MoveOut(_) | .MoveNumber { .. } => movement_words(change, desk)
+        .KeyOn { .. } | .KeyValue { .. } | .Ease(_) => keyframe_words(change, desk)
+        .CameraMove(_) | .CameraByHand | .CameraHand(_) | .CameraReseed | .CameraKey(_) | .CameraEase(_) | .CameraNumber { .. } => camera_words(change, desk)
     }
 }
 
@@ -174,8 +204,8 @@ pub fn shown_shape_color(project: zonda.doc.Project, at: LayerRef, shape: zonda.
 }
 
 priv fn bound(project: zonda.doc.Project, at: LayerRef, property: zonda.doc.LayerProperty) -> Option<zonda.doc.VariableValue> {
-    let .Some(id) = project.layer_binding(at.composition_id, at.page_id, at.layer_id, property) else { return .None }
-    let .Some(v) = project.variables.get_view(id.as_str()) else { return .None }
+    let .Some(id) = tie(project, at, property) else { return .None }
+    let .Some(v) = project.variables.get_view(id) else { return .None }
     .Some(v.value.clone())
 }
 
@@ -189,6 +219,20 @@ pub fn shown_opacity(project: zonda.doc.Project, at: LayerRef, opacity: f32) -> 
 }
 
 priv fn change_layer(change: Change, on: Picked, at: LayerRef, layer: zonda.doc.Layer, project: zonda.doc.Project, desk: zonda_ui.Desk) -> Option<zonda.proto.Transaction> {
+    // A camera is for a film and its clips.
+    if change.is_of_camera() { return .None }
+    if at.is_timed() {
+        match change {
+            .MoveIn(_) | .MoveWhile(_) | .MoveOut(_) | .MoveNumber { .. } => return change_movement(change, on, project, desk)
+            .Effect { .. } | .FilterNumber { .. } | .Blend(_) | .Lut(_) | .Matte(_) | .KeyOn { .. } | .KeyValue { .. } | .Ease(_) => return .None
+            .Raise(up) => return raise_timed(at, up, project, desk)
+            .Duplicate => return duplicate_timed(at, project, desk)
+            .Delete => return one(desk.say("edit-delete"), .RemoveTimedText { composition_id: at.composition_id.clone(), text_id: at.layer_id.clone() })
+            .Shown(yes) => return if yes == layer.visible { .None } else { show_timed(at, yes, layer.locked, desk.say("layers-tx-toggle-visibility")) }
+            .Locked(yes) => return if yes == layer.locked { .None } else { one(desk.say("layers-tx-toggle-lock"), lock_timed(at, yes)) }
+            _ => {}
+        }
+    }
     match change {
         .Place(to) => if to == layer.transform { .None } else { build_inspector_transform_tx(at, to, desk.say("inspector-tx-transform-layer")) }
         .Opacity(o) => {
@@ -199,14 +243,14 @@ priv fn change_layer(change: Change, on: Picked, at: LayerRef, layer: zonda.doc.
         .Fill(fill) => {
             let .Shape(shape) = layer.content else { return .None }
             if shape.geometry is .Line { .. } { return .None }
-            let is_bound = project.layer_binding(at.composition_id, at.page_id, at.layer_id, .ShapeFillColor) is .Some(_)
+            let is_bound = tie(project, at, .ShapeFillColor) is .Some(_)
             if fill == shape.fill && !is_bound { return .None }
             let tx = build_inspector_shape_fill_tx(at.composition_id, at.page_id, at.layer_id, fill, desk.say("inspector-tx-shape-fill"))
             by_hand(tx, at, .ShapeFillColor, project)
         }
         .Stroke(stroke) => {
             let .Shape(shape) = layer.content else { return .None }
-            let is_bound = project.layer_binding(at.composition_id, at.page_id, at.layer_id, .ShapeStrokeColor) is .Some(_)
+            let is_bound = tie(project, at, .ShapeStrokeColor) is .Some(_)
             let same = match stroke { .Clear => shape.stroke is .None, .Set { stroke: next } => shape.stroke == .Some(next) }
             if same && !is_bound { return .None }
             let tx = build_inspector_shape_stroke_tx(at.composition_id, at.page_id, at.layer_id, stroke, desk.say("inspector-tx-shape-stroke"))
@@ -228,11 +272,15 @@ priv fn change_layer(change: Change, on: Picked, at: LayerRef, layer: zonda.doc.
         }
         .Effect { id, on: yes } => change_effect(id, yes, on, project, desk)
         .FilterNumber { .. } | .Blend(_) | .Lut(_) | .Matte(_) => change_joined(change, on, project, desk)
-        .Captions(_) => .None
+        // A layer of a page changes its place in Layers.
+        .Captions(_) | .Raise(_) => .None
         .Duplicate => duplicate(at, layer, project, desk)
         .Delete => one(desk.say("edit-delete"), .RemoveLayer { composition_id: at.composition_id.clone(), page_id: at.page_id.clone(), layer_id: at.layer_id.clone() })
         .Shown(yes) => if yes == layer.visible { .None } else { build_toggle_layer_visibility_tx(project, at, desk.say("layers-tx-toggle-visibility")) }
         .Locked(yes) => if yes == layer.locked { .None } else { build_toggle_layer_lock_tx(project, at, desk.say("layers-tx-toggle-lock")) }
+        // Nothing on a page moves.
+        .MoveIn(_) | .MoveWhile(_) | .MoveOut(_) | .MoveNumber { .. } | .KeyOn { .. } | .KeyValue { .. } | .Ease(_) => .None
+        .CameraMove(_) | .CameraByHand | .CameraHand(_) | .CameraReseed | .CameraKey(_) | .CameraEase(_) | .CameraNumber { .. } => .None
     }
 }
 
@@ -244,13 +292,15 @@ priv fn several(label: str, move commands: Vec<zonda.proto.Command>) -> Option<z
     match (try zonda.proto.Transaction.new(label, move commands)) { .Ok(tx) => .Some(move tx), .Err(_) => .None }
 }
 
-priv fn binding(at: LayerRef, property: zonda.doc.LayerProperty, move variable_id: Option<zonda.doc.VariableId>) -> zonda.proto.Command {
+/// Has `property` of the layer follow a variable, or none.
+pub fn binding(at: LayerRef, property: zonda.doc.LayerProperty, move variable_id: Option<zonda.doc.VariableId>) -> zonda.proto.Command {
+    if at.is_timed() { return timed_binding(at, property, move variable_id) }
     .BindLayerVariable { composition_id: at.composition_id.clone(), page_id: at.page_id.clone(), layer_id: at.layer_id.clone(), property, variable_id }
 }
 
 /// What is set by hand follows the brand no more, or nothing would be seen of it.
 priv fn by_hand(move tx: Option<zonda.proto.Transaction>, at: LayerRef, property: zonda.doc.LayerProperty, project: zonda.doc.Project) -> Option<zonda.proto.Transaction> {
-    if project.layer_binding(at.composition_id, at.page_id, at.layer_id, property) is .None { return move tx }
+    if tie(project, at, property) is .None { return move tx }
     let .Some(made) = tx else { return .None }
     let commands = made.commands.clone()
     commands.push(binding(at, property, .None))
@@ -259,7 +309,7 @@ priv fn by_hand(move tx: Option<zonda.proto.Transaction>, at: LayerRef, property
 
 /// Binds `property` to a variable, after `first`.
 priv fn follow(id: str, at: LayerRef, property: zonda.doc.LayerProperty, move first: Vec<zonda.proto.Command>, project: zonda.doc.Project, desk: zonda_ui.Desk) -> Option<zonda.proto.Transaction> {
-    if project.layer_binding(at.composition_id, at.page_id, at.layer_id, property) is .Some(now) && now.as_str() == id && first.is_empty() { return .None }
+    if tie(project, at, property) is .Some(now) && now == id && first.is_empty() { return .None }
     let .Ok(variable_id) = (try zonda.doc.VariableId.new(id)) else { return .None }
     let commands = move first
     commands.push(binding(at, property, .Some(variable_id)))
@@ -309,10 +359,9 @@ priv fn change_text(change: Change, at: LayerRef, layer: zonda.doc.Layer, projec
         .TextColor(c) => { next.color = c; property = .Some(.TextColor) }
         _ => return .None
     }
-    let is_bound = property is .Some(p) && project.layer_binding(at.composition_id, at.page_id, at.layer_id, p) is .Some(_)
+    let is_bound = property is .Some(p) && tie(project, at, p) is .Some(_)
     if words == text && next == style && !is_bound { return .None }
-    let content = zonda.doc.LayerKind.Text { text: words, language: language.clone(), style: next }
-    let tx = one(label, .UpdateLayer { composition_id: at.composition_id.clone(), page_id: at.page_id.clone(), layer_id: at.layer_id.clone(), content: .Some(move content) })
+    let tx = one(label, write_text(at, words, language, next))
     if property is .Some(p) { by_hand(move tx, at, p, project) } else { move tx }
 }
 
@@ -322,8 +371,7 @@ pub fn put_words(words: str, at: LayerRef, desk: zonda_ui.Desk) -> Option<zonda_
     let .Some(layer) = find_static_layer(m.project, at) else { return .None }
     let .Text { language, style, .. } = layer.content else { return .None }
     if layer.locked { return .None }
-    let content = zonda.doc.LayerKind.Text { text: words.clone(), language: language.clone(), style: style.clone() }
-    let tx = one(desk.say("edit-tx-words"), .UpdateLayer { composition_id: at.composition_id.clone(), page_id: at.page_id.clone(), layer_id: at.layer_id.clone(), content: .Some(move content) })
+    let tx = one(desk.say("edit-tx-words"), write_text(at, words, language, style))
     zonda_ui.Choice.of("inspector-edit", desk.say("edit-words"), tx)
 }
 
@@ -360,7 +408,24 @@ priv fn duplicate(at: LayerRef, layer: zonda.doc.Layer, project: zonda.doc.Proje
 const COPY_ASIDE: f32 = 24.0
 
 priv fn change_clip(change: Change, on: Picked, composition_id: str, track_id: str, clip_id: str, project: zonda.doc.Project, desk: zonda_ui.Desk) -> Option<zonda.proto.Transaction> {
+    if track_id == zonda_ui.panels.timeline.SHAPE_TRACK_ID {
+        let .Some(shape) = zonda_ui.panels.timeline.find_shape(project, composition_id, clip_id) else { return .None }
+        if change is .Locked(yes) { return if yes == shape.locked { .None } else { one(desk.say("layers-tx-toggle-lock"), .SetTimedShapeLock { composition_id: composition_id.clone(), shape_id: clip_id.clone(), locked: yes }) } }
+        if shape.locked { return .None }
+        if change is .KeyOn { .. } | .KeyValue { .. } | .Ease(_) { return change_keyframes(change, composition_id, shape, desk) }
+        if change is .Opacity(o) {
+            if !std.f32.is_finite(o) { return .None }
+            let next = std.f32.round(std.f32.clamp(o, 0.0f32, 1.0f32) * 100.0f32) / 100.0f32
+            // With keyframes the shape's own opacity isn't seen, so the one at the playhead changes.
+            if !shape.keyframes.opacity.is_empty() {
+                return if percent(next) == percent(opacity_now(shape, desk.playhead).0) { .None } else { change_keyframes(.KeyValue { property: .Opacity, value: .Number { value: next } }, composition_id, shape, desk) }
+            }
+            return if percent(next) == percent(shape.opacity) { .None } else { one(desk.say("inspector-tx-layer-opacity"), .UpdateTimedShape { composition_id: composition_id.clone(), shape_id: clip_id.clone(), opacity: .Some(next) }) }
+        }
+    }
     match change {
+        .MoveIn(_) | .MoveWhile(_) | .MoveOut(_) | .MoveNumber { .. } => change_movement(change, on, project, desk)
+        .CameraMove(_) | .CameraByHand | .CameraHand(_) | .CameraReseed | .CameraKey(_) | .CameraEase(_) | .CameraNumber { .. } => change_camera(change, on, project, desk)
         .Opacity(o) => if clip_opacity(project, composition_id, track_id, clip_id) is .Some(now) && percent(o) == percent(now) { .None } else { build_inspector_clip_opacity_tx(composition_id, track_id, clip_id, o, desk.say("inspector-tx-clip-opacity")) }
         // An effect works on a picture, which sound and captions have none of.
         .Effect { id, on: yes } => if joined(project, on) is .None { .None } else { change_effect(id, yes, on, project, desk) }
@@ -409,19 +474,23 @@ priv fn change_effect(id: str, yes: bool, on: Picked, project: zonda.doc.Project
 
 /// A number of what is picked, with a slider of its own.
 @derive(Copy, Eq, Show)
-pub enum Dial { Size, Opacity, X, Y, Scale, Rotation, StrokeWidth, Radius, Angle, Exposure, Contrast, Shoulder, FilmStrength, LutStrength }
+pub enum Dial { Size, Opacity, X, Y, Scale, Rotation, StrokeWidth, Radius, Angle, Exposure, Contrast, Shoulder, FilmStrength, LutStrength, MoveInLength, MoveOutLength, MoveStrength, ScaleX, ScaleY, CurveX1, CurveY1, CurveX2, CurveY2, CameraStrength, CameraDrift, CameraPeriod, CameraX, CameraY, CameraZoom, CameraTurn }
 
 /// `value` for this number, as a change of what is picked now.
 pub fn dial_change(dial: Dial, value: f32, on: Picked, desk: zonda_ui.Desk) -> Option<Change> {
     if dial is .Opacity { return .Some(.Opacity(std.f32.clamp(value, 0.0f32, 1.0f32))) }
     if dial.knob() is .Some(_) { return .Some(.FilterNumber { dial, value }) }
-    let .Layer(at) = on else { return .None }
+    if dial is .CameraStrength | .CameraDrift | .CameraPeriod | .CameraX | .CameraY | .CameraZoom | .CameraTurn { return .Some(.CameraNumber { dial, value }) }
+    if dial is .MoveInLength | .MoveOutLength | .MoveStrength { return .Some(.MoveNumber { dial, value }) }
     let .Some(m) = desk.mirror else { return .None }
+    if shape_of(on, m.project) is .Some((_, shape)) { return key_dial_change(dial, value, shape, desk) }
+    let .Layer(at) = on else { return .None }
     let .Some(layer) = find_static_layer(m.project, at) else { return .None }
     let place = layer.transform
     match dial {
         .Size => .Some(.FontSize(value))
-        .Opacity | .Exposure | .Contrast | .Shoulder | .FilmStrength | .LutStrength => .None
+        .Opacity | .Exposure | .Contrast | .Shoulder | .FilmStrength | .LutStrength | .MoveInLength | .MoveOutLength | .MoveStrength => .None
+        .ScaleX | .ScaleY | .CurveX1 | .CurveY1 | .CurveX2 | .CurveY2 | .CameraStrength | .CameraDrift | .CameraPeriod | .CameraX | .CameraY | .CameraZoom | .CameraTurn => .None
         .X => .Some(.Place(zonda.doc.Transform2D { x: value, ..place }))
         .Y => .Some(.Place(zonda.doc.Transform2D { y: value, ..place }))
         .Rotation => .Some(.Place(zonda.doc.Transform2D { rotation_deg: normalize_rotation_deg(value), ..place }))
@@ -450,8 +519,9 @@ pub fn scaled(place: zonda.doc.Transform2D, to: f32) -> zonda.doc.Transform2D {
 pub fn center_on_page(at: LayerRef, desk: zonda_ui.Desk) -> Option<Change> {
     let .Some(m) = desk.mirror else { return .None }
     let .Some(comp) = m.project.compositions.get_view(at.composition_id) else { return .None }
-    let .Static { pages } = comp.body else { return .None }
     let .Some(layer) = find_static_layer(m.project, at) else { return .None }
+    if comp.body is .Timed { timeline } { return .Some(.Place(zonda.doc.Transform2D { x: timeline.width.to_f32() / 2.0, y: timeline.height.to_f32() / 2.0, ..layer.transform })) }
+    let .Static { pages } = comp.body else { return .None }
     for page in pages {
         if page.id == at.page_id { return .Some(.Place(zonda.doc.Transform2D { x: page.width.to_f32() / 2.0, y: page.height.to_f32() / 2.0, ..layer.transform })) }
     }

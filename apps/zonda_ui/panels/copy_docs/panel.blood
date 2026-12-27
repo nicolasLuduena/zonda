@@ -52,8 +52,12 @@ pub struct State {
     /// Monotonic document-load generation (incremented on doc switch/revert/reload) to guard paste.
     pub doc_version: u64 = 1u64
     pub catalog: SocialCopyCatalog = SocialCopyCatalog.new()
+    /// Cached live Social Copy guide metrics keyed by `(draft_rev, guide)` so `view()` stays O(1).
+    pub metrics_cache: Option<CachedGuideMetrics> = .None
     /// The save that the mirror hasn't shown yet.
     pub saving: Option<PendingSaveNotice> = .None
+    /// Template-inserted notice waiting for `.Synced` to select the newly created doc.
+    pub pending_template_notice: Option<(str, str, str)> = .None
     /// Requests without an answer, oldest first. Send each with the tag `REQUEST`.
     pub requests: Vec<Request> = []
     /// Deliverable and doc that the editor shows (kept synced with `editor` for compatibility).
@@ -137,6 +141,8 @@ pub enum Msg {
     CopyRecoverable(u64)
     DiscardRecoverable(u64)
     GenerateVoiceover
+    SelectPlatform(str)
+    InsertTemplate { deliverable_id: str, template_id: str, platform_id: str, template_name: str, default_path: str }
     /// Somebody selects or copies some of the preview or of a banner.
     Text(kit.TextAct)
     Nothing
@@ -180,12 +186,38 @@ priv fn bump_doc_buffer(mut s: State) {
     s.doc_version = if s.doc_version == std.u64.MAX { 1u64 } else { s.doc_version + 1u64 }
 }
 
+/// Refreshes `s.metrics_cache` whenever the active draft revision or selected guide changed,
+/// so `view()` renders in O(1) without rescanning large Copy Docs at 120 Hz.
+pub fn State.refresh_metrics_cache(mut s: State) {
+    let .Some(guide) = resolve_selected_copy_guide(s.catalog, s.editor.selected_platform_id()) else {
+        s.metrics_cache = .None
+        return
+    }
+    let rev = s.editor.draft_rev()
+    if s.metrics_cache is .Some(cached) && cached.draft_rev == rev && cached.guide == guide {
+        return
+    }
+    let prev_count = match s.metrics_cache {
+        .Some(c) => c.compute_count,
+        .None => 0u64,
+    }
+    let metrics = evaluate_copy_guide_live(guide, s.editor.draft_content())
+    s.metrics_cache = .Some(CachedGuideMetrics {
+        draft_rev: rev,
+        guide,
+        metrics,
+        compute_count: std.u64.saturating_add(prev_count, 1u64),
+    })
+}
+
 priv fn apply_buf_to_editor(mut s: State) {
     let next = s.buf.text()
     if s.editor.draft_content() != next {
         s.editor.set_draft_content(next)
         s.saving = .None
+        s.pending_template_notice = .None
         s.notice = ""
+        s.refresh_metrics_cache()
         mark_journal_dirty(mut s)
     }
 }
@@ -257,16 +289,68 @@ pub fn State.flush_journal_if_dirty(mut s: State, desk: zonda_ui.Desk, force: bo
     s.flush_journal(desk, force, false)
 }
 
+priv fn State.flush_for_close(mut s: State, desk: zonda_ui.Desk) needs { std.sys.Fs, std.sys.Clock } {
+    for attempt in 0u64..JOURNAL_CLOSE_TRIES {
+        let _ = s.flush_journal(desk, true, true)
+        if !s.journal_dirty || s.journal_busy_since_ns is .None { break }
+        if attempt + 1u64 < JOURNAL_CLOSE_TRIES {
+            std.sys.Clock.sleep(std.time.millis(JOURNAL_CLOSE_WAIT_MS))
+        }
+    }
+}
+
+/// Attempts to persist unsaved Copy Doc drafts to the recovery journal before closing the window.
+/// Returns `true` when closing cannot lose unsaved text (no own unsaved drafts, or the final
+/// durable write succeeded and marked the journal left). Returns `false` when unsaved drafts remain
+/// unprotected because the journal is off or the final write failed, leaving the journal active so
+/// the user can go back and continue editing.
+pub fn State.try_close_journal(mut s: State, desk: zonda_ui.Desk) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if s.editor.snapshot_own_unsaved_drafts().is_empty() { return true }
+    if s.journal_left { return true }
+    if !s.journal_loaded { let _ = s.load_journal_if_needed(desk) }
+    let .Some(cfg) = desk.config_dir else {
+        s.journal_error = .Some("no config_dir")
+        s.journal_warning = .Some(desk.say("copy-doc-journal-disabled-banner"))
+        return false
+    }
+    if cfg.is_empty() {
+        s.journal_error = .Some("empty config_dir")
+        s.journal_warning = .Some(desk.say("copy-doc-journal-disabled-banner"))
+        return false
+    }
+    s.journal_dirty = true
+    s.flush_for_close(desk)
+    if s.journal_dirty || s.journal_error is .Some(_) {
+        if s.journal_busy_since_ns is .Some(_) && s.journal_error is .None {
+            s.journal_error = .Some("Busy")
+            s.journal_warning = .Some(desk.say("copy-doc-journal-busy-banner"))
+        }
+        return false
+    }
+    s.journal_left = true
+    true
+}
+
+/// Best-effort, non-blocking removal of this window's own session entries from the on-disk
+/// recovery journal when the user explicitly confirmed "Discard and close". Never sleeps or
+/// blocks closing if the journal is off, locked, or unwritable.
+pub fn State.discard_journal_on_close(mut s: State, desk: zonda_ui.Desk) needs { std.sys.Fs } {
+    s.journal_left = true
+    if !s.journal_has_file || s.session_id.is_empty() { return }
+    let .Some(cfg) = desk.config_dir else { return }
+    if cfg.is_empty() { return }
+    if (try save_draft_journal(cfg, [], s.session_id, s.discarded_disk_drafts, s.now_ns, false)) is .Ok(_) {
+        s.journal_dirty = false
+        s.discarded_disk_drafts.clear()
+    }
+}
+
 /// Leaves this window's drafts in the journal for the next window, which is offered them. Waits up
 /// to a second for another process that holds the journal. Nothing is written after this.
 pub fn State.close_journal(mut s: State, desk: zonda_ui.Desk) needs { std.sys.Fs, std.sys.Clock } {
     if s.journal_left || !s.journal_loaded { return }
     if !s.editor.snapshot_own_unsaved_drafts().is_empty() { s.journal_dirty = true }
-    for _ in 0u64..JOURNAL_CLOSE_TRIES {
-        let _ = s.flush_journal(desk, true, true)
-        if !s.journal_dirty || s.journal_busy_since_ns is .None { break }
-        std.sys.Clock.sleep(std.time.millis(JOURNAL_CLOSE_WAIT_MS))
-    }
+    s.flush_for_close(desk)
     s.journal_left = true
 }
 
@@ -400,6 +484,7 @@ priv fn sync_editor(mut s: State, desk: zonda_ui.Desk, force_replace_draft: bool
             s.pending_select_copy_doc_id = .None
             sync_open_pair(mut s)
             bump_doc_buffer(mut s)
+            s.refresh_metrics_cache()
             if s.editor.snapshot_own_unsaved_drafts() != before_snap { mark_journal_dirty(mut s) }
             return
         }
@@ -409,6 +494,7 @@ priv fn sync_editor(mut s: State, desk: zonda_ui.Desk, force_replace_draft: bool
     if changed_text is .Some(_) {
         bump_doc_buffer(mut s)
     }
+    s.refresh_metrics_cache()
     if s.editor.snapshot_own_unsaved_drafts() != before_snap { mark_journal_dirty(mut s) }
 }
 
@@ -529,6 +615,61 @@ priv fn trigger_generate_voiceover(mut s: State, desk: zonda_ui.Desk, mut out: z
     }
 }
 
+priv fn trigger_insert_copy_template(
+    mut s: State,
+    deliverable_id: str,
+    template_id: str,
+    platform_id: str,
+    template_name: str,
+    default_path: str,
+    desk: zonda_ui.Desk,
+    mut out: zonda_ui.Out,
+) {
+    if copy_doc_tx_in_flight(s) { return }
+    let .Some(m) = desk.mirror else { return }
+    s.editor.select_platform(platform_id)
+    s.refresh_metrics_cache()
+    let active_doc_id = s.editor.active_copy_doc_id()
+    let target_doc_id = resolve_template_target_doc_id(
+        m.project,
+        deliverable_id,
+        active_doc_id,
+        template_id,
+        default_path,
+    )
+    let lang: Option<str> = .Some(desk.i18n.resolved_locale())
+    match build_instantiate_copy_template_body_json(
+        m.project_dir,
+        deliverable_id,
+        template_id,
+        active_doc_id,
+        lang,
+        desk.config_dir,
+    ) {
+        .Ok(body) => {
+            out.ask(.Say(""))
+            s.editor.set_error_message(.None)
+            s.editor.set_status_notice(.None)
+            s.notice = ""
+            s.saving = .None
+            s.pending_template_notice = .None
+            s.pending_select_copy_doc_id = .Some(target_doc_id.clone())
+            s.requests.push(.Template {
+                deliverable_id: deliverable_id.clone(),
+                copy_doc_id: target_doc_id,
+                template_name: template_name.clone(),
+            })
+            out.call_project_edit(desk, REQUEST, "/v1/plugins/social-copy/instantiate", .Some(body))
+        },
+        .Err(err_key) => {
+            s.saving = .None
+            let reason = desk.say(err_key)
+            let msg = desk.say_about("copy-doc-template-failed", "reason", reason)
+            s.editor.set_error_message(.Some(msg))
+        },
+    }
+}
+
 priv fn edit(mut s: State, act: EditorAct, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     if act is .Paste { ask_for_paste(mut s, desk, mut out); return }
     if s.buf.act(act, TAG_COPY_EDITOR, mut out) { apply_buf_to_editor(mut s) }
@@ -581,7 +722,7 @@ priv fn ask_for_paste(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) 
 /// real window, and forgets the focus of an editor that is no longer on screen. Says whether the
 /// window has to be drawn anew.
 pub fn State.look_after_editor(mut s: State, desk: zonda_ui.Desk, sh: ui.Window) -> bool needs { ui.WindowHost } {
-    if !desk.layout.is_right_open() || desk.layout.selection.active_chat_tab != .CopyDoc || s.editor.is_preview_open() { s.editor_focused = false }
+    if !desk.layout.is_right_open() || desk.layout.selection.active_chat_tab != .CopyDoc || s.editor.is_preview_open() || desk.has_blocking_modal() { s.editor_focused = false }
     if !s.buf.is_unmeasured() { return false }
     if !(sh.measure_text("x", kit.TYPE_BODY_PT, kit.FACE_TEXT, "") > 0.0) { return false }
     s.buf.learn_widths(mut s.widths, MAX_MEASURED_AT_ONCE, |part| sh.measure_text(part, kit.TYPE_BODY_PT, kit.FACE_TEXT, ""))
@@ -592,12 +733,14 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         .Text(act) => out.answer_text(act)
         .SelectDoc(doc_id) => {
             s.pending_select_copy_doc_id = .None
+            s.pending_template_notice = .None
             s.saving = .None
             let .Some(m) = desk.mirror else { return }
             let selected_deliv = desk.layout.selection.selected_deliverable_id.clone()
             if s.editor.select_copy_doc(m, selected_deliv, doc_id) is .Some(_) {
                 sync_open_pair(mut s)
                 bump_doc_buffer(mut s)
+                s.refresh_metrics_cache()
                 s.notice = ""
                 mark_journal_dirty(mut s)
             }
@@ -609,6 +752,7 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
                 s.editor.set_draft_content(next)
                 s.saving = .None
                 s.notice = ""
+                s.refresh_metrics_cache()
                 mark_journal_dirty(mut s)
             }
         }
@@ -625,6 +769,7 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
             s.notice = ""
             let _ = s.editor.revert_draft()
             bump_doc_buffer(mut s)
+            s.refresh_metrics_cache()
             mark_journal_dirty(mut s)
         }
         .Undo => {
@@ -652,6 +797,7 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
             s.notice = ""
             let _ = s.editor.accept_external_update()
             bump_doc_buffer(mut s)
+            s.refresh_metrics_cache()
             mark_journal_dirty(mut s)
         }
         .CopyRecoverable(id) => {
@@ -673,6 +819,22 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
             }
         }
         .GenerateVoiceover => trigger_generate_voiceover(mut s, desk, mut out)
+        .SelectPlatform(platform_id) => {
+            s.editor.select_platform(platform_id)
+            s.refresh_metrics_cache()
+        }
+        .InsertTemplate { deliverable_id, template_id, platform_id, template_name, default_path } => {
+            trigger_insert_copy_template(
+                mut s,
+                deliverable_id,
+                template_id,
+                platform_id,
+                template_name,
+                default_path,
+                desk,
+                mut out,
+            )
+        }
         .Nothing => {}
     }
 }
@@ -681,6 +843,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
     match event {
         .ProjectChanged => {
             s.saving = .None
+            s.pending_template_notice = .None
             s.requests.clear()
             s.pending_select_copy_doc_id = .None
             s.pending_paste = .None
@@ -703,6 +866,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
         .Disconnected => {
             // Keep unsaved drafts intact across daemon disconnects! Only clear in-flight requests.
             s.saving = .None
+            s.pending_template_notice = .None
             s.requests.clear()
             s.pending_select_copy_doc_id = .None
             s.pending_paste = .None
@@ -713,7 +877,14 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
         }
         .SelectionChanged => {
             s.pending_select_copy_doc_id = .None
+            s.pending_template_notice = .None
             sync_editor(mut s, desk, false)
+        }
+        .OverlayChanged { was: _, now } => {
+            if now is .Some(_) {
+                s.editor_focused = false
+                s.buf.composing = ""
+            }
         }
         .PluginsChanged => request_plugins(mut s, desk, mut out)
         .EventsMissed => {
@@ -727,6 +898,14 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
                 s.saving = .None
                 s.notice = text.clone()
                 s.editor.set_status_notice(.Some(text))
+            }
+            let tpl_notice = s.pending_template_notice.clone()
+            if tpl_notice is .Some((deliv_id, doc_id, text))
+                && s.editor.is_open(deliv_id, doc_id)
+            {
+                s.pending_template_notice = .None
+                s.notice = text.clone()
+                s.editor.set_status_notice(.Some(text.clone()))
             }
         }
         .Clipboard { tag, text } => {
@@ -772,8 +951,19 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
                             for (deliv_id, copy_doc_id) in written {
                                 if s.editor.replace_draft_of(deliv_id, copy_doc_id) is .Some(_) {
                                     bump_doc_buffer(mut s)
+                                    s.refresh_metrics_cache()
                                 }
                                 s.open = .Some((deliv_id.clone(), copy_doc_id.clone()))
+                            }
+                            if request is .Template { deliverable_id, copy_doc_id, template_name } {
+                                let notice = desk.say_about("copy-doc-template-inserted-notice", "name", template_name)
+                                if s.editor.is_open(deliverable_id, copy_doc_id) {
+                                    s.pending_template_notice = .None
+                                    s.notice = notice.clone()
+                                    s.editor.set_status_notice(.Some(notice))
+                                } else {
+                                    s.pending_template_notice = .Some((deliverable_id.clone(), copy_doc_id.clone(), notice))
+                                }
                             }
                             if !written.is_empty() { mark_journal_dirty(mut s) }
                         }
@@ -781,9 +971,16 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
                     .Err(reason) => {
                         s.pending_select_copy_doc_id = .None
                         s.saving = .None
-                        if asked is .Some(req) && req != .History {
-                            let localized = localize_copy_doc_error(desk, reason)
-                            s.editor.set_error_message(.Some(localized))
+                        match asked {
+                            .Some(.Template { .. }) => {
+                                let msg = desk.say_about("copy-doc-template-failed", "reason", reason)
+                                s.editor.set_error_message(.Some(msg))
+                            }
+                            .Some(req) if req != .History => {
+                                let localized = localize_copy_doc_error(desk, reason)
+                                s.editor.set_error_message(.Some(localized))
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -793,6 +990,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
                 if !stale && result is .Ok(body) {
                     if SocialCopyCatalog.from_plugins_json(body) is .Ok(cat) {
                         s.catalog = move cat
+                        s.refresh_metrics_cache()
                     }
                 }
             } else if tag == TAG_COPY_DRAFT {

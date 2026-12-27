@@ -2966,3 +2966,47 @@ int64_t frames_test_realpath(
     free(resolved);
     return (int64_t)n;
 }
+
+static size_t copy_cstr_bounded(const char *src, uint8_t *dst, size_t cap, bool *truncated) {
+    if (!src || !dst || cap == 0) return 0;
+    size_t n = strlen(src);
+    if (n > cap) {
+        if (truncated) *truncated = true;
+        n = cap;
+    }
+    memcpy(dst, src, n);
+    return n;
+}
+
+void frames_ffmpeg_runtime_info(
+    uint8_t *version_buf, size_t version_cap, size_t *out_version_len,
+    uint8_t *license_buf, size_t license_cap, size_t *out_license_len,
+    uint8_t *config_buf, size_t config_cap, size_t *out_config_len,
+    uint32_t *out_flags
+) {
+    bool truncated = false;
+    if (out_version_len) {
+        *out_version_len = copy_cstr_bounded(av_version_info(), version_buf, version_cap, &truncated);
+    }
+    if (out_license_len) {
+        *out_license_len = copy_cstr_bounded(avutil_license(), license_buf, license_cap, &truncated);
+    }
+    if (out_config_len) {
+        *out_config_len = copy_cstr_bounded(avutil_configuration(), config_buf, config_cap, &truncated);
+    }
+    uint32_t flags = 0;
+    if (avcodec_find_decoder(AV_CODEC_ID_H264) != NULL) flags |= 1u;
+    if (avcodec_find_encoder_by_name("libx264") != NULL) flags |= 2u;
+    if (avcodec_find_encoder_by_name("libx264") != NULL
+        || avcodec_find_encoder_by_name("libopenh264") != NULL
+        || avcodec_find_encoder(AV_CODEC_ID_H264) != NULL) {
+        flags |= 4u;
+    }
+    if (avcodec_find_encoder_by_name("aac") != NULL
+        || avcodec_find_encoder_by_name("libfdk_aac") != NULL
+        || avcodec_find_encoder(AV_CODEC_ID_AAC) != NULL) {
+        flags |= 8u;
+    }
+    if (truncated) flags |= 16u;
+    if (out_flags) *out_flags = flags;
+}
