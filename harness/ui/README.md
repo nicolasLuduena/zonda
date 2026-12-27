@@ -60,17 +60,15 @@ s.play("[{\"key\": \"btn-more\"}]")?
 assert s.get("menu-add")?.text == .Some("Add a layer")
 ```
 
-## What `compare-ui` reports
+## Driving a real window (`tools/desk`)
 
-By name: `missing`, `extra`, `renamed`, `moved`, `resized`, `clipped`, `reordered`, `parent`, `role`, `text`,
-`label`, `help`, `description`, `opacity`, `state`; and `window` and `warning`. Before the list it says
-which tolerances applied, how many numbers they covered, how many elements have no name, and which fields of a tree it
-doesn't compare. Colours, corners and text styles are among those: look at the pictures.
-
-An intended difference goes to `accepted/FLOW.json` in this folder, or the file after `--accept`:
+`probe` drives an app deterministically without a compositor (unit tests via `probe.Stage`, scripted
+snapshots via `--snap`, and element trees via `--tree`). For real-window GUI, input, sound, portal,
+and visual side-by-side checks on a private headless Sway screen, use `tools/desk`:
 
 ```
-[{"kind": "extra", "name": "btn-new-thing", "why": "Rust has no such button; see ADR 0012"}]
+tools/desk run TEST.desk --app out/zonda_ui --project DIR --out OUT
+tools/desk compare TEST.desk --project DIR --app-a a=CMD --app-b b=CMD --out OUT
 ```
 
-It is still printed, with the reason, and it fails once the difference is gone.
+See `AGENTS.md` for the full set of `.desk` script verbs and interactive `tools/desk start` commands.

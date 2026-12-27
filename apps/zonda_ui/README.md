@@ -176,3 +176,11 @@ out/zonda_ui --size 1440x900 --snap out/a.png --tree out/a.json --at 1.2 -- \
 ```
 
 `warnings` in the tree must be empty: each one is text that is cut or a box that sticks out. Look at 1440x900 and 860x560. Stop the daemon of `$dir/run` afterwards, by the `pid` in its `daemon.json`.
+
+To drive the real window on a private screen (input, sound, portals, or two apps side by side), use `tools/desk`:
+
+```sh
+tools/desk run FLOW.desk --app out/zonda_ui --project "$dir/projects/NAME" --out out/desk-run
+```
+
+See `AGENTS.md` for `tools/desk compare` and interactive desk commands.
