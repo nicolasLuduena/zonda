@@ -363,6 +363,13 @@ test "caption styles tier precedence, top-level plugins json, and adversarial sy
             std.path.join(project_pack, CAPTION_STYLE_MANIFEST_FILE_NAME),
             sample_caption_style_json("proj.local.cs", "karaoke", "Project Karaoke"),
         )?
+        // Malformed hex color inside plugins/ emits MalformedManifest warning without breaking builtins
+        let bad_hex_dir = std.path.join(std.path.join(project_dir, PLUGINS_DIR_NAME), "bad-hex-cs")
+        std.sys.Fs.make_dir_all(bad_hex_dir)?
+        test_write_text(
+            std.path.join(bad_hex_dir, CAPTION_STYLE_MANIFEST_FILE_NAME),
+            sample_caption_style_json("bad.hex.cs", "bad-color", "Bad Color").replace("#FFCC00", "#ZZZZZZ"),
+        )?
         // Symlink escape outside plugins root emits PathTraversal warning without breaking builtins
         let outside = std.path.join(tmp.path(), "outside-cs.json")
         test_write_text(outside, sample_caption_style_json("escape.cs", "escaped", "Escaped"))?
@@ -376,10 +383,59 @@ test "caption styles tier precedence, top-level plugins json, and adversarial sy
         let reg_proj = PluginRegistry.discover(.Some(global_cfg), .Some(project_dir))?
         let .Some(pk) = reg_proj.caption_style("karaoke") else { assert false; return () }
         assert pk.source == .ProjectLocal && pk.preset.name == "Project Karaoke"
+        assert reg_proj.caption_style(zonda.caption_styles.CAPTION_STYLE_WORD_HIGHLIGHT_ID) is .Some(_)
+        assert reg_proj.caption_style(zonda.caption_styles.CAPTION_STYLE_POP_ID) is .Some(_)
+        assert reg_proj.caption_style("bad-color") is .None
         assert reg_proj.caption_style("escaped") is .None
+        assert test_has_warning_code(reg_proj.warnings(), .MalformedManifest)
         if sym_ok {
             assert test_has_warning_code(reg_proj.warnings(), .PathTraversal)
         }
+
+        // Deterministic sorted order of caption_styles()
+        let all_styles = reg_proj.caption_styles()
+        assert all_styles.len() == 4u64
+        assert all_styles[0u64].preset.id == "karaoke"
+        assert all_styles[1u64].preset.id == "pop"
+        assert all_styles[2u64].preset.id == "top-style"
+        assert all_styles[3u64].preset.id == "word-highlight"
+
+        // Apply transaction rejects unknown preset with CaptionStyleNotFound and builds valid tx for known preset
+        let project = zonda.doc.Project.new("Caption Apply Test", "2026-12-15T00:00:00Z")?
+        project.compositions.insert(
+            "comp-reel",
+            zonda.doc.Composition {
+                id: "comp-reel",
+                name: "Reel",
+                body: .Timed {
+                    timeline: zonda.doc.Timeline {
+                        width: 1080u32,
+                        height: 1920u32,
+                        background: zonda.doc.ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8),
+                        frame_rate: zonda.time.FrameRate { num: 30u32, den: 1u32 },
+                        duration: zonda.time.Ticks.new(1000),
+                        tracks: [
+                            zonda.doc.Track {
+                                id: "track-captions",
+                                name: "Captions",
+                                kind: .Caption,
+                                visible: true,
+                                clips: [],
+                            },
+                        ],
+                    },
+                },
+            },
+        )
+        let opts = zonda.caption_styles.ApplyCaptionStyleOptions {
+            composition_id: "comp-reel",
+            track_id: "track-captions",
+            clip_ids: .None,
+        }
+        assert (try reg_proj.build_apply_caption_style_transaction("nonexistent", project, opts))
+            is .Err(.CaptionStyleNotFound { .. })
+        let tx = reg_proj.build_apply_caption_style_transaction("karaoke", project, opts)?
+        assert tx.commands.len() == 1u64
     }
 }
 
