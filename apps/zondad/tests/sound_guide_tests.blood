@@ -48,3 +48,80 @@ test "agents see that an audio track is a guide when inspecting the project and 
         assert after_undo.contains("\"guide_track_id\":\"voice\"")
     }
 }
+
+test "daemon export_start worker excludes guide song identically to the same project without the guide" {
+    provide {
+        Machine, export.ExportFastFfi, frames.FramesFfi, mix.MixFfi, encode.EncodeFfi,
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles,
+        std.Unsafe
+    } {
+        let td = std.test.TempDir.with_prefix("zondad_guide_exp_")?
+        defer std.test.TempDir.close_quiet(move td)
+
+        // Build two identical projects: `plain` (voice only) and `guided` (voice + loud guide song).
+        let plain_dir = sounding_colors(std.path.join(td.path(), "plain"))?
+        let guided_dir = sounding_colors(std.path.join(td.path(), "guided"))?
+
+        let song_wav = tone_wav(2, 0.7)
+        std.sys.Fs.write("${guided_dir}/assets/guide.wav", song_wav)?
+        let gp = zonda.doc.load_project_dir(guided_dir)?
+        gp.media.insert("m-guide", zonda.doc.SmartMedia {
+            id: "m-guide", kind: .Audio, storage: .CopiedAsset, asset_path: "assets/guide.wav"
+            sha256: zonda.doc.sha256_bytes(song_wav), size_bytes: song_wav.len(), width: 0, height: 0
+            duration: .Some(zonda.time.Ticks.new(2 * SECOND))
+        })
+        let one = zonda.time.Rational.new(1, 1)?
+        gp.add_audio_track("c", zonda.doc.AudioTrack {
+            id: "guide-song", name: "Hit Song", gain: 1.0f32
+            clips: [zonda.doc.AudioClip {
+                id: "ac-guide", name: "Hit Song", media_id: "m-guide"
+                timeline_in: zonda.time.ZERO, duration: zonda.time.Ticks.new(2 * SECOND)
+                source_in: zonda.time.ZERO, playback_rate: one, gain: 1.0f32
+            }]
+        })?
+        let ext = zonda.doc.SoundExt {}
+        ext.set_guide_track("c", .Some("guide-song"))
+        zonda.doc.write_sound_ext(mut gp, ext)?
+        let _ = zonda.doc.save_project_dir(guided_dir, gp)?
+
+        let done_ch = std.sync.Channel.new<Done>(512)
+        defer { std.sync.Channel.release(move done_ch) }
+        let poller = std.sys.Poll.open()?
+        let waker = poller.waker(token(KIND_WAKE, 0, 0))?
+        defer { std.sys.Waker.release(move waker) }
+        let cancel = std.sync.Shared.new_atomic<u8>(0u8)
+        defer std.sync.Shared.release_atomic<u8>(move cancel)
+
+        let p_plan = export_start_tool(plain_dir, "d", .Some("mp4"), .Some("plain.mp4"))?
+        let g_plan = export_start_tool(guided_dir, "d", .Some("mp4"), .Some("guided.mp4"))?
+
+        run_export_job(ExportRun {
+            job_id: "exp-plain", project_dir: p_plan.project_dir, deliverable_id: p_plan.deliverable_id,
+            composition_id: p_plan.composition_id, format: p_plan.format, total_frames: p_plan.total_frames,
+            project: p_plan.project, plan: p_plan.plan, out_dir: p_plan.out_dir, beside: p_plan.beside,
+        }, done_ch, waker, cancel)
+        run_export_job(ExportRun {
+            job_id: "exp-guided", project_dir: g_plan.project_dir, deliverable_id: g_plan.deliverable_id,
+            composition_id: g_plan.composition_id, format: g_plan.format, total_frames: g_plan.total_frames,
+            project: g_plan.project, plan: g_plan.plan, out_dir: g_plan.out_dir, beside: g_plan.beside,
+        }, done_ch, waker, cancel)
+
+        let plain_out: Option<str> = .None
+        let guided_out: Option<str> = .None
+        while done_ch.try_recv() is .Ok(ev) {
+            if ev is .ExportFinished { job_id, outcome: .Completed { output_paths }, .. } {
+                if job_id == "exp-plain" && !output_paths.is_empty() { plain_out = .Some(output_paths[0].clone()) }
+                if job_id == "exp-guided" && !output_paths.is_empty() { guided_out = .Some(output_paths[0].clone()) }
+            }
+        }
+        let .Some(p_path) = plain_out else { assert false; return }
+        let .Some(g_path) = guided_out else { assert false; return }
+
+        let pcm_plain = mix.decode_audio_pcm_48k_stereo(p_path)?
+        let pcm_guided = mix.decode_audio_pcm_48k_stereo(g_path)?
+        assert pcm_plain.samples.len() == pcm_guided.samples.len() && pcm_plain.samples.len() > 0
+        for i in 0..pcm_plain.samples.len() {
+            assert pcm_plain.samples[i] == pcm_guided.samples[i]
+        }
+    }
+}
