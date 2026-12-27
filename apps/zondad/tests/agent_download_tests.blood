@@ -825,3 +825,49 @@ test "chat_install_agent_with_node_spec bootstraps managed Node over TLS and lau
         assert std.sys.Fs.exists(marker_file)?
     }
 }
+
+test "chat_install_agent and chat_agent_status propagate cfg.sibling_dir runtime on install and launch" {
+    provide { Machine, std.tasks.PoolTasks } {
+        if std.os.target() is .Windows { return }
+        let td = zondad_test_temp_dir("zondad_sibling_runtime_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let agents_dir = std.path.join(root, "agents")
+        let sibling_dir = std.path.join(root, "bundle")
+        let sibling_bin = std.path.join(std.path.join(std.path.join(sibling_dir, "runtime"), "node"), "bin")
+        std.sys.Fs.make_dir_all(sibling_bin)?
+        let mock_agent = zonda.acp.find_mock_acp_binary()?
+        let marker_file = std.path.join(root, "sibling-node-launched.txt")
+
+        let node_path = std.path.join(sibling_bin, "node")
+        let npm_path = std.path.join(sibling_bin, "npm")
+        let node_script = "#!/bin/sh\nif [ \"$$1\" = \"--version\" ]; then printf 'v26.15.1\\n'; exit 0; fi\nprintf 'sibling\\n' >> \"$marker_file\"\nexec \"$mock_agent\"\n"
+        let npm_script = "#!/bin/sh\nif [ \"$$1\" = \"--version\" ]; then printf '11.0.0\\n'; exit 0; fi\ncase \"$$1\" in view|info|show) printf '\"99.6.0\"\\n'; exit 0 ;; esac\nmkdir -p node_modules/.bin\ncat > node_modules/.bin/codex-acp <<'EOF'\n#!/bin/sh\nexec node \"$$@\"\nEOF\nchmod +x node_modules/.bin/codex-acp\n"
+        write_exec_script(node_path, node_script)?
+        write_exec_script(npm_path, npm_script)?
+
+        // Note: no network needed because bundled sibling runtime satisfies install AND launch.
+        let cfg = ChatSettingsConfig.new()
+            .with_agents_dir(agents_dir.clone())
+            .with_sibling_dir(sibling_dir.clone())
+        let installed = chat_install_agent_with_node_spec(
+            cfg.clone(),
+            "",
+            ChatAgentInstallRequest { profile: .Codex },
+            .None,
+            AgentDownloadConfig.production(),
+        )
+        assert installed.state == .Ready
+        assert installed.installed_version == .Some("99.6.0")
+        assert zonda.acp.find_existing_managed_node(agents_dir, .None).is_none()
+        assert std.sys.Fs.exists(marker_file)?
+
+        // Verify direct chat_agent_status and resolve_agent_profile_with_sibling also inject sibling bin_dir.
+        let resolved = resolve_agent_profile_with_sibling(.Codex, .None, .None, .Some(agents_dir), .Some(sibling_dir))?
+        let path_val = resolved.env.lookup("PATH") ?? ""
+        let expected_bin = std.sys.Fs.resolve(sibling_bin) ?? sibling_bin
+        assert path_val.starts_with(expected_bin)
+        let probed = chat_agent_status(cfg, "", ChatAgentStatusRequest { profile: .Codex })
+        assert probed.state == .Ready
+    }
+}
