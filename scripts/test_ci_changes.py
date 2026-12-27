@@ -167,18 +167,22 @@ class CiChangesTest(unittest.TestCase):
 
         media_block = job_block("apps-media")
         kit_block = job_block("apps-kit")
-        apps_block = job_block("apps")
+        daemon_cli_block = job_block("apps-daemon-cli")
+        ui_block = job_block("apps-ui")
         tools_block = job_block("tools-and-scripts")
 
         self.assertIn("needs.changes.outputs.apps_media != 'false'", media_block)
         self.assertIn("needs.changes.outputs.apps_kit != 'false'", kit_block)
+        self.assertIn("needs.changes.outputs.apps_daemon_cli != 'false'", daemon_cli_block)
+        self.assertIn("needs.changes.outputs.apps_ui != 'false'", ui_block)
         self.assertIn("needs.changes.outputs.programs != 'false'", tools_block)
         self.assertIn("tools/test-tools", tools_block)
         self.assertIn("python3 scripts/test_ci_changes.py", tools_block)
 
         media_wired = apps_in_run_ci_test(media_block)
         kit_wired = apps_in_run_ci_test(kit_block)
-        apps_wired = apps_in_run_ci_test(apps_block)
+        daemon_cli_wired = apps_in_run_ci_test(daemon_cli_block)
+        ui_wired = apps_in_run_ci_test(ui_block)
 
         expected_previously_omitted = {
             "encode",
@@ -190,14 +194,15 @@ class CiChangesTest(unittest.TestCase):
             "probe",
             "probe_demo",
         }
-        all_wired = media_wired | kit_wired | apps_wired
+        all_wired = media_wired | kit_wired | daemon_cli_wired | ui_wired
         self.assertTrue(
             expected_previously_omitted.issubset(all_wired),
             f"missing omitted suites from ci.yml: {sorted(expected_previously_omitted - all_wired)}",
         )
         self.assertEqual(media_wired, ci_changes.MEDIA_PACKAGES)
         self.assertEqual(kit_wired, ci_changes.KIT_PACKAGES)
-        self.assertEqual(apps_wired, ci_changes.DAEMON_CLI_PACKAGES | ci_changes.UI_PACKAGES)
+        self.assertEqual(daemon_cli_wired, ci_changes.DAEMON_CLI_PACKAGES)
+        self.assertEqual(ui_wired, ci_changes.UI_PACKAGES)
 
         changes_block = job_block("changes")
         for job_key in ci_changes.ALL_JOBS:
