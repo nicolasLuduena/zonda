@@ -443,3 +443,106 @@ test "import leaves the project to the daemon, whether it answers, stops halfway
         assert !std.sys.Fs.exists(std.path.join(folder, "assets"))?
     }
 }
+
+priv fn cli_push_le(mut out: std.bytes.Bytes, value: u64, bytes: u64) {
+    for i in 0..bytes { out.push_byte(((value >> (8 * i)) & 255).to_u8()) }
+}
+
+priv fn cli_tone_wav(seconds: u64, freq_hz: f64, amplitude: f64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let put = seconds * 48_000 * 4
+    out.push_str("RIFF")
+    cli_push_le(mut out, 36 + put, 4)
+    out.push_str("WAVEfmt ")
+    for (value, bytes) in [(16u64, 4u64), (1, 2), (2, 2), (48_000, 4), (192_000, 4), (4, 2), (16, 2)] {
+        cli_push_le(mut out, value, bytes)
+    }
+    out.push_str("data")
+    cli_push_le(mut out, put, 4)
+    for i in 0..seconds * 48_000 {
+        let phase = 2.0 * std.f64.PI * freq_hz * i.to_f64() / 48_000.0
+        let v = std.f64.round(std.f64.sin(phase) * amplitude * 32_767.0).to_i64()
+        let sample = (if v < 0 { v + 65_536 } else { v }).to_u64()
+        cli_push_le(mut out, sample, 2)
+        cli_push_le(mut out, sample, 2)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn cli_make_reel_dir(root: str, with_guide: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError, zonda.doc.DocError, zonda.time.TimeError } {
+    std.sys.Fs.make_dir_all(std.path.join(root, "assets"))?
+    let canon = zonda.doc.canonicalize_existing(root)?
+    let p = zonda.doc.Project.new("CLI Guide Reel", "2026-12-27T06:00:00Z")?
+    let one_sec = zonda.time.Ticks.from_seconds(1)?
+    let one_rate = zonda.time.Rational.new(1, 1)?
+    p.compositions.insert("reel", zonda.doc.Composition {
+        id: "reel", name: "Reel"
+        body: .Timed {
+            timeline: zonda.doc.Timeline {
+                width: 64, height: 64, background: zonda.doc.ColorRgba.from_u8(20, 40, 60, 255)
+                frame_rate: zonda.time.FrameRate.new(30, 1)?, duration: one_sec, tracks: []
+            }
+        }
+    })
+    p.deliverables.insert("d-reel", zonda.doc.Deliverable {
+        id: "d-reel", name: "Reel", composition_id: "reel", format: .Mp4, width: 64, height: 64
+    })
+    let voice_wav = cli_tone_wav(1, 440.0, 0.25)
+    std.sys.Fs.write(std.path.join(canon, "assets/voice.wav"), voice_wav)?
+    p.media.insert("m-voice", zonda.doc.SmartMedia {
+        id: "m-voice", kind: .Audio, storage: .CopiedAsset, asset_path: "assets/voice.wav"
+        sha256: zonda.doc.sha256_bytes(voice_wav.view_of()), size_bytes: voice_wav.len()
+        width: 0, height: 0, duration: .Some(one_sec)
+    })
+    p.add_audio_track("reel", zonda.doc.AudioTrack {
+        id: "track-voice", name: "Voice", gain: 1.0f32
+        clips: [zonda.doc.AudioClip {
+            id: "aclip-voice", name: "Voice", media_id: "m-voice"
+            timeline_in: zonda.time.ZERO, duration: one_sec, source_in: zonda.time.ZERO, playback_rate: one_rate, gain: 1.0f32
+        }]
+    })?
+    if with_guide {
+        let song_wav = cli_tone_wav(1, 880.0, 0.7)
+        std.sys.Fs.write(std.path.join(canon, "assets/song.wav"), song_wav)?
+        p.media.insert("m-song", zonda.doc.SmartMedia {
+            id: "m-song", kind: .Audio, storage: .CopiedAsset, asset_path: "assets/song.wav"
+            sha256: zonda.doc.sha256_bytes(song_wav.view_of()), size_bytes: song_wav.len()
+            width: 0, height: 0, duration: .Some(one_sec)
+        })
+        p.add_audio_track("reel", zonda.doc.AudioTrack {
+            id: "track-guide", name: "Hit Song", gain: 1.0f32
+            clips: [zonda.doc.AudioClip {
+                id: "aclip-guide", name: "Hit Song", media_id: "m-song"
+                timeline_in: zonda.time.ZERO, duration: one_sec, source_in: zonda.time.ZERO, playback_rate: one_rate, gain: 1.0f32
+            }]
+        })?
+        let ext = zonda.doc.SoundExt {}
+        ext.set_guide_track("reel", .Some("track-guide"))
+        zonda.doc.write_sound_ext(mut p, ext)?
+    }
+    let _ = zonda.doc.save_project_dir(canon, p)?
+    canon
+}
+
+test "CLI export --mp4 excludes guide song identically to the same project without the guide" {
+    provide {
+        export.NoopExportControl(), export.ExportFastFfi, frames.FramesFfi, mix.MixFfi, encode.EncodeFfi,
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles,
+        std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio
+    } {
+        let td = std.test.TempDir.with_prefix("zonda_cli_guide_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let plain_dir = cli_make_reel_dir(std.path.join(td.path(), "plain"), false)?
+        let guided_dir = cli_make_reel_dir(std.path.join(td.path(), "guided"), true)?
+
+        run_export(false, false, false, false, true, plain_dir, .Some("d-reel"), .None, .Some("plain.mp4"), .None, true)?
+        run_export(false, false, false, false, true, guided_dir, .Some("d-reel"), .None, .Some("guided.mp4"), .None, true)?
+
+        let pcm_plain = mix.decode_audio_pcm_48k_stereo(std.path.join(plain_dir, "exports/plain.mp4"))?
+        let pcm_guided = mix.decode_audio_pcm_48k_stereo(std.path.join(guided_dir, "exports/guided.mp4"))?
+        assert pcm_plain.samples.len() == pcm_guided.samples.len() && pcm_plain.samples.len() > 0
+        for i in 0..pcm_plain.samples.len() {
+            assert pcm_plain.samples[i] == pcm_guided.samples[i]
+        }
+    }
+}

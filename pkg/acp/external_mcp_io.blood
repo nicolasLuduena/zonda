@@ -1,0 +1,419 @@
+// Atomic `0600` persistence, strict owner-only permission & symlink/FIFO guards, and on-disk
+// stdio command symlink resolution for [[ExternalMcpRegistry]].
+namespace zonda.acp
+
+/// Checks whether a stdio command on disk (whether path-qualified or resolved via `PATH`)
+/// canonicalizes via symlinks to a denied shell or execution trampoline.
+pub fn ExternalMcpServer.validate_command_on_disk(s: ExternalMcpServer) needs { std.sys.Env, std.sys.Fs } fails { AcpError } {
+    s.validate_command_on_disk_with_path(std.sys.Env.var("PATH"))?
+}
+
+/// Same as [[ExternalMcpServer.validate_command_on_disk]] with an explicit `PATH` value.
+pub fn ExternalMcpServer.validate_command_on_disk_with_path(
+    s: ExternalMcpServer,
+    path_env: Option<str>,
+) needs { std.sys.Fs } fails { AcpError } {
+    let .Stdio { command, .. } = s.transport else { return () }
+    if command.contains("/") || command.contains("\\") {
+        let resolved = try std.sys.Fs.resolve(command)
+        if resolved is .Ok(target) && is_shell_interpreter(target) {
+            fail AcpError.InvalidExternalMcp {
+                field: "command",
+                reason: "stdio command symlink resolves to a forbidden shell or execution trampoline",
+            }
+        }
+        return ()
+    }
+    let .Some(path_str) = path_env else { return () }
+    for dir in path_str.split(":") {
+        if dir.is_empty() { continue }
+        let candidate = ext_join_path(dir, command)
+        // Skip non-existent, non-directory (ENOTDIR), or inaccessible (EACCES) PATH entries
+        // just as POSIX execvp does, while still checking every accessible match.
+        let st_res = try std.sys.Fs.lstat(candidate)
+        let .Ok(st) = st_res else { continue }
+        if !(st.kind is .File | .Symlink) { continue }
+        let resolved = try std.sys.Fs.resolve(candidate)
+        if resolved is .Ok(target) && is_shell_interpreter(target) {
+            fail AcpError.InvalidExternalMcp {
+                field: "command",
+                reason: "stdio command on PATH resolves to a forbidden shell or execution trampoline",
+            }
+        }
+    }
+    ()
+}
+
+/// Loads `<config_dir>/external-mcp.json` using default bounds. Returns an empty registry when
+/// `config_dir` or `external-mcp.json` does not yet exist.
+pub fn ExternalMcpRegistry.load(config_dir: str) -> ExternalMcpRegistry needs { std.sys.Env, std.sys.Fs } fails { AcpError } {
+    ExternalMcpRegistry.load_with_limits(config_dir, ExternalMcpLimits.default())?
+}
+
+/// Loads `<config_dir>/external-mcp.json` enforcing `limits`, traversal checks, symlink escape
+/// rejection, FIFO/non-file rejection, and Unix `0600` owner-only permission checks.
+pub fn ExternalMcpRegistry.load_with_limits(
+    config_dir: str,
+    limits: ExternalMcpLimits,
+) -> ExternalMcpRegistry needs { std.sys.Env, std.sys.Fs } fails { AcpError } {
+    validate_no_traversal(config_dir)?
+    let clean = ext_normalize_symlink_path(config_dir)?
+    let dir_stat = ext_lstat_opt(clean)?
+    let .Some(dst) = dir_stat else {
+        return ExternalMcpRegistry.empty()
+    }
+    if dst.kind is .Symlink {
+        fail AcpError.PathTraversal { path: clean }
+    }
+    if !(dst.kind is .Dir) {
+        fail AcpError.NotADirectory { path: clean }
+    }
+    let canonical_cfg = ext_canonicalize(clean)?
+    let cstat = ext_lstat_opt(canonical_cfg)?
+    if !(cstat is .Some(st) && st.kind is .Dir) {
+        fail AcpError.NotADirectory { path: canonical_cfg }
+    }
+
+    let candidate = ext_join_path(canonical_cfg, EXTERNAL_MCP_FILE_NAME)
+    let fstat = ext_lstat_opt(candidate)?
+    let .Some(fst) = fstat else {
+        return ExternalMcpRegistry.empty()
+    }
+    if fst.kind is .Symlink {
+        fail AcpError.PathTraversal { path: candidate }
+    }
+    if !(fst.kind is .File) {
+        fail AcpError.NotAFile { path: candidate }
+    }
+    if fst.mode != 0u16 && (fst.mode & 0o077u16) != 0u16 {
+        fail AcpError.InvalidExternalMcp {
+            field: "permissions",
+            reason: "external-mcp.json has insecure permissions (group/world access forbidden; must be 0600)",
+        }
+    }
+    let canonical_file = ext_canonicalize(candidate)?
+    if !ext_path_within_dir(canonical_file, canonical_cfg) {
+        fail AcpError.PathTraversal { path: candidate }
+    }
+
+    let fd = ext_open_nofollow(canonical_file)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let fd_stat_res = try std.sys.Fs.stat_fd(fd)
+    let fd_stat = match fd_stat_res {
+        .Ok(st) => st,
+        .Err(err) => fail acp_io_error(canonical_file, err),
+    }
+    if !(fd_stat.kind is .File) {
+        fail AcpError.NotAFile { path: canonical_file }
+    }
+    if fd_stat.mode != 0u16 && (fd_stat.mode & 0o077u16) != 0u16 {
+        fail AcpError.InvalidExternalMcp {
+            field: "permissions",
+            reason: "external-mcp.json has insecure permissions (group/world access forbidden; must be 0600)",
+        }
+    }
+    if fd_stat.len > limits.max_bytes {
+        fail AcpError.FileTooLarge { actual: fd_stat.len, max: limits.max_bytes }
+    }
+
+    let bytes = ext_read_bounded_fd(fd, canonical_file, limits.max_bytes, fd_stat.len)?
+    validate_json_depth(bytes.view_of(), limits.max_depth)?
+    let utf8_res = try std.text.from_utf8(bytes)
+    let text = match utf8_res {
+        .Ok(t) => t,
+        .Err(err) => fail AcpError.InvalidUtf8 { valid_up_to: err.at, reason: "invalid UTF-8 sequence" },
+    }
+    let registry = ExternalMcpRegistry.decode_json(text)?
+    registry.validate_with_limits(limits)?
+    for srv in registry.servers {
+        srv.validate_command_on_disk()?
+    }
+    registry
+}
+
+/// Atomically persists the registry to `<config_dir>/external-mcp.json` with `0600`
+/// permissions on Unix. Creates a missing `config_dir` with `0700` permissions on Unix.
+pub fn ExternalMcpRegistry.save(r: ExternalMcpRegistry, config_dir: str) -> str needs { std.sys.Env, std.sys.Fs } fails { AcpError } {
+    validate_no_traversal(config_dir)?
+    r.validate()?
+    for srv in r.servers {
+        srv.validate_command_on_disk()?
+    }
+
+    let clean = ext_normalize_symlink_path(config_dir)?
+    let existing = ext_lstat_opt(clean)?
+    match existing {
+        .Some(st) => {
+            if st.kind is .Symlink {
+                fail AcpError.PathTraversal { path: clean }
+            }
+            if !(st.kind is .Dir) {
+                fail AcpError.NotADirectory { path: clean }
+            }
+        },
+        .None => ext_create_dir_all_private(clean)?,
+    }
+
+    let canonical_cfg = ext_canonicalize(clean)?
+    let cstat = ext_lstat_opt(canonical_cfg)?
+    if !(cstat is .Some(st) && st.kind is .Dir) {
+        fail AcpError.NotADirectory { path: canonical_cfg }
+    }
+
+    let final_path = ext_join_path(canonical_cfg, EXTERNAL_MCP_FILE_NAME)
+    if ext_lstat_opt(final_path)? is .Some(fst) {
+        if fst.kind is .Symlink {
+            fail AcpError.PathTraversal { path: final_path }
+        }
+        if !(fst.kind is .File) {
+            fail AcpError.NotAFile { path: final_path }
+        }
+    }
+
+    let rendered = r.encode_pretty_json()
+    rendered.push("\n")
+    if rendered.len() > DEFAULT_MAX_EXTERNAL_MCP_FILE_BYTES {
+        fail AcpError.FileTooLarge {
+            actual: rendered.len(),
+            max: DEFAULT_MAX_EXTERNAL_MCP_FILE_BYTES,
+        }
+    }
+
+    ext_write_atomic_0600(canonical_cfg, final_path, EXTERNAL_MCP_FILE_NAME, std.bytes.of_str(rendered))?
+    final_path
+}
+
+// ---- Filesystem Helpers ----
+
+priv fn ext_normalize_symlink_path(path: str) -> str fails { AcpError } {
+    if path.is_empty() {
+        fail AcpError.PathTraversal { path: path.clone() }
+    }
+    let cur = path.clone()
+    loop {
+        if cur.len() > 1 && cur.ends_with("/") {
+            cur = "${cur[..cur.len() - 1]}"
+            continue
+        }
+        if cur.len() > 2 && cur.ends_with("/.") {
+            cur = "${cur[..cur.len() - 2]}"
+            continue
+        }
+        break
+    }
+    if cur.is_empty() {
+        fail AcpError.PathTraversal { path: path.clone() }
+    }
+    cur
+}
+
+priv fn ext_join_path(dir: str, leaf: str) -> str {
+    if dir.ends_with("/") { "$dir$leaf" } else { "$dir/$leaf" }
+}
+
+priv fn ext_path_within_dir(file_path: str, dir_path: str) -> bool {
+    if dir_path == "/" { return file_path.starts_with("/") }
+    let prefix = if dir_path.ends_with("/") { dir_path.clone() } else { "$dir_path/" }
+    file_path.starts_with(prefix)
+}
+
+priv fn ext_lstat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { AcpError } {
+    let res = try std.sys.Fs.lstat(path)
+    match res {
+        .Ok(st) => .Some(st),
+        .Err(err) => if err.kind is .NotFound { .None } else { fail acp_io_error(path, err) },
+    }
+}
+
+priv fn ext_canonicalize(path: str) -> str needs { std.sys.Fs } fails { AcpError } {
+    let res = try std.sys.Fs.resolve(path)
+    match res {
+        .Ok(p) => p,
+        .Err(err) => fail acp_io_error(path, err),
+    }
+}
+
+priv fn ext_open_nofollow(path: str) -> std.os.Fd needs { std.sys.Fs } fails { AcpError } {
+    let res = try std.sys.Fs.open(path, .ReadNonBlockNoFollow)
+    match res {
+        .Ok(fd) => fd,
+        .Err(err) => match err.kind {
+            .IsDir => fail AcpError.NotAFile { path: path.clone() },
+            .Other { code } if code == std.os.ELOOP => fail AcpError.PathTraversal { path: path.clone() },
+            _ => fail acp_io_error(path, err),
+        },
+    }
+}
+
+priv fn ext_read_bounded_fd(
+    fd: std.os.Fd,
+    path: str,
+    max_bytes: u64,
+    hint_len: u64,
+) -> Vec<u8> needs { std.sys.Fs } fails { AcpError } {
+    let cap = if hint_len < max_bytes { hint_len } else { max_bytes }
+    let buf = std.bytes.Bytes.with_capacity(cap)
+    let read_cap = max_bytes + 1
+    let total: u64 = 0
+    while total < read_cap {
+        let got_res = try std.sys.Fs.read_some_max(fd, mut buf, read_cap - total)
+        let got = match got_res {
+            .Ok(n) => n,
+            .Err(err) => fail acp_io_error(path, err),
+        }
+        if got == 0 { break }
+        total += got
+    }
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+    if bytes.len() > max_bytes {
+        fail AcpError.FileTooLarge { actual: bytes.len(), max: max_bytes }
+    }
+    bytes
+}
+
+priv fn ext_parent_of(path: str) -> Option<str> {
+    if path.is_empty() || path == "/" { return .None }
+    let last_sep: Option<u64> = .None
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { last_sep = .Some(i) }
+    }
+    match last_sep {
+        .None => .None,
+        .Some(0) => .Some("/"),
+        .Some(idx) => .Some("${path[..idx]}"),
+    }
+}
+
+priv fn ext_create_dir_all_private(target: str) needs { std.sys.Fs } fails { AcpError } {
+    let missing: Vec<str> = []
+    let cur = target.clone()
+    loop {
+        match ext_lstat_opt(cur)? {
+            .Some(st) => {
+                if st.kind is .Symlink {
+                    let follow = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(cur))
+                    match follow {
+                        .Ok(tst) => if !(tst.kind is .Dir) { fail AcpError.NotADirectory { path: cur } },
+                        .Err(_) => fail AcpError.PathTraversal { path: cur },
+                    }
+                } else if !(st.kind is .Dir) {
+                    fail AcpError.NotADirectory { path: cur }
+                }
+                break
+            },
+            .None => {
+                missing.push(cur.clone())
+                let .Some(parent) = ext_parent_of(cur) else { break }
+                cur = parent
+            },
+        }
+    }
+    let idx = missing.len()
+    while idx > 0 {
+        idx -= 1
+        let step = missing[idx].clone()
+        let made = try std.sys.Fs.create_dir_mode(step, 0o700u32)
+        match made {
+            .Ok(_) => (),
+            .Err(err) => {
+                if err.kind is .Exists {
+                    let .Some(st) = ext_lstat_opt(step)? else { fail acp_io_error(step, err) }
+                    if st.kind is .Symlink { fail AcpError.PathTraversal { path: step } }
+                    if !(st.kind is .Dir) { fail AcpError.NotADirectory { path: step } }
+                } else {
+                    fail acp_io_error(step, err)
+                }
+            },
+        }
+    }
+}
+
+priv fn ext_write_atomic_0600(
+    canonical_cfg: str,
+    final_path: str,
+    name: str,
+    bytes: [u8],
+) needs { std.sys.Fs } fails { AcpError } {
+    let (pid, seed) = std.sys.Fs.temp_seed(name)
+    let last_tmp: str = ""
+    for attempt: u64 in 0..64 {
+        let seq = std.u64.wrapping_add(seed, attempt)
+        let tmp_path = ext_join_path(canonical_cfg, ".$name.$pid.$seq.tmp")
+        let opened = try std.sys.Fs.open_mode_os(
+            std.path.OsPath.from_str(tmp_path),
+            .CreateNew,
+            0o600u32,
+        )
+        match opened {
+            .Ok(fd) => {
+                ext_finish_atomic_0600(move fd, tmp_path, final_path, canonical_cfg, bytes)?
+                return ()
+            },
+            .Err(err) => {
+                if err.kind is .Exists {
+                    last_tmp = move tmp_path
+                    continue
+                }
+                fail acp_io_error(tmp_path, err)
+            },
+        }
+    }
+    fail AcpError.Io { path: last_tmp, kind: "AlreadyExists", reason: "failed to allocate temporary file" }
+}
+
+priv fn ext_finish_atomic_0600(
+    move fd: std.os.Fd,
+    tmp_path: str,
+    final_path: str,
+    canonical_cfg: str,
+    bytes: [u8],
+) needs { std.sys.Fs } fails { AcpError } {
+    if std.sys.Fs.native_fd(fd) is .Some(_) {
+        let mode_res = try std.sys.set_file_mode(fd, 0o600u32)
+        if mode_res is .Err(err) {
+            std.sys.Fs.close_quiet(move fd)
+            let _ = ext_remove_quiet(tmp_path)
+            fail acp_io_error(tmp_path, err)
+        }
+    }
+    let write_res = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    if write_res is .Err(err) {
+        std.sys.Fs.close_quiet(move fd)
+        let _ = ext_remove_quiet(tmp_path)
+        fail acp_io_error(tmp_path, err)
+    }
+    let close_res = try std.sys.Fs.close(move fd)
+    if close_res is .Err(err) {
+        let _ = ext_remove_quiet(tmp_path)
+        fail acp_io_error(tmp_path, err)
+    }
+    let rename_res = try std.sys.Fs.rename(tmp_path, final_path)
+    match rename_res {
+        .Ok(_) => { let _ = ext_sync_dir_quiet(canonical_cfg) },
+        .Err(err) => {
+            let _ = ext_remove_quiet(tmp_path)
+            fail acp_io_error(final_path, err)
+        },
+    }
+}
+
+priv fn ext_remove_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn ext_sync_dir_quiet(dir: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}

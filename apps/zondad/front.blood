@@ -151,7 +151,7 @@ struct SecretRefreshJob {
 }
 enum Done {
     Resolved { who: u64, path: str },
-    Answered { who: u64, reply: Reply, refreshes_secrets: bool = false, eager_secrets: Vec<str> = [], changes_preferences: bool = false },
+    Answered { who: u64, reply: Reply, refreshes_secrets: bool = false, eager_secrets: Vec<str> = [], changes_preferences: bool = false, invalidates_idle_chats: bool = false },
     Secrets { gen: u64, outcome: zonda.redact.SecretLoadOutcome },
     Media_planned { who: u64, plan: MediaPlan },
     Job_progress { number: u64, value: f32 },
@@ -234,8 +234,10 @@ struct Front {
     config_dir: Option<str>,
     default_config_dir: Option<str> = .None,
     agents_dir: Option<str>,
-    /// Cached scrubbable user secrets from `<config_dir>/secrets.json` for live WS and HTTP redaction.
+    /// Cached scrubbable user secrets from `<config_dir>/secrets.json` and External MCP config for live WS and HTTP redaction.
     secret_cache: SecretCache,
+    /// Last `Chats.secrets_gen` synced into `secret_cache`.
+    chat_secrets_gen: u64 = 0,
     projects_dir: Option<str> = .None,
     clients: Vec<Client>,
     feeds: Vec<Feed>,
@@ -264,6 +266,10 @@ struct Front {
     http_policy: zonda.tools.HttpEndpointPolicy = zonda.tools.HttpEndpointPolicy.strict(),
     /// Requests to the MCP server, for the workers that read them.
     tool_jobs: Vec<ToolJob> = [],
+    /// Experimental Code Mode script runs (off by default, outside `Edits`).
+    code_mode_enabled: bool = false,
+    code_mode_jobs: Vec<CodeModeJob> = [],
+    own_door: Option<OwnDoor> = .None,
     /// Work for the task that hands out what is about chats.
     chat_jobs: Vec<ChatJob> = [],
     /// How many turns run in the chats of each project.
@@ -472,7 +478,17 @@ fn Front.advance(mut f: Front, i: u64, chats: std.sync.Mutex<Chats>) needs { std
 fn Front.answer(mut f: Front, i: u64, reply: Reply) needs { std.sys.Net, std.sys.Poll } {
     if f.clients[i].conn.tx.len() == 0 {
         let call = f.clients[i].call_id.clone()
-        if call == "" { reply.write(f.now.date, mut f.clients[i].conn.tx) } else { tool_shaped(call, reply).write(f.now.date, mut f.clients[i].conn.tx) }
+        if call == "" {
+            reply.write(f.now.date, mut f.clients[i].conn.tx)
+        } else {
+            let shaped = tool_shaped(call, reply)
+            let known = f.secret_cache.all_secrets()
+            if !known.is_empty() {
+                let forms = zonda.redact.expand_secrets_with_json_escaped(secret_forms(known))
+                shaped.body = zonda.redact.scrub_string(shaped.body, forms)
+            }
+            shaped.write(f.now.date, mut f.clients[i].conn.tx)
+        }
     }
     if reply.stops { f.stopping = true }
     f.leave(i)
@@ -613,6 +629,25 @@ fn Front.dispatch(mut f: Front, i: u64, move request: Request, chats: std.sync.M
     }
 }
 
+/// Pulls any runtime-resolved External MCP secrets (such as `${env:VAR}`) learned by `Chats`
+/// before spawning an agent into `Front.secret_cache` synchronously before processing completions
+/// or socket events.
+fn Front.sync_chat_secrets(mut f: Front, chats: std.sync.Mutex<Chats>) {
+    let update: Option<(u64, Vec<str>)> = chats.with { c =>
+        if c.secrets_gen == f.chat_secrets_gen {
+            .None
+        } else {
+            .Some((c.secrets_gen, c.secrets.clone()))
+        }
+    }
+    if update is .Some((gen, secrets)) {
+        f.chat_secrets_gen = gen
+        if !secrets.is_empty() {
+            f.secret_cache.remember_active(secrets)
+        }
+    }
+}
+
 /// A worker finished something for a client, who may be gone by now.
 fn Front.finished(
     mut f: Front,
@@ -621,9 +656,10 @@ fn Front.finished(
     chats: std.sync.Mutex<Chats>,
 ) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
     match move done {
-        .Answered { who, reply, refreshes_secrets, eager_secrets, changes_preferences } => {
+        .Answered { who, reply, refreshes_secrets, eager_secrets, changes_preferences, invalidates_idle_chats } => {
             // Which of two changes was the last is known only to the file.
             if changes_preferences { f.follow_preferences() }
+            if invalidates_idle_chats { f.chat_jobs.push(.InvalidateIdle) }
             if refreshes_secrets {
                 if !eager_secrets.is_empty() {
                     f.secret_cache.remember_active(eager_secrets)
