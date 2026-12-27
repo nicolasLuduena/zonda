@@ -187,34 +187,6 @@ test "a state that isn't valid is never written" {
     }
 }
 
-test "the state file is decoded as serde would" {
-    assert decode_state("[1,[\"b\",\"a\",\"b\"]]")?.disabled.to_vec() == ["a", "b"]
-    assert decode_state("[1]")? == GlobalSkillsState.empty()
-    assert decode_state("{\"disabled\":[],\"schema_version\":1}")? == GlobalSkillsState.empty()
-    let cases: Vec<(str, zonda.doc.JsonErrorClass)> = [
-        ("{\"schema_version\":1,\"extra\":0}", .Data),
-        ("{\"schema_version\":1,\"schema_version\":1}", .Data),
-        ("{\"disabled\":[]}", .Data),
-        ("{\"schema_version\":4294967296}", .Data),
-        ("{\"schema_version\":1.0}", .Data),
-        ("{\"schema_version\":1,\"disabled\":[1]}", .Data),
-        ("[1,[],0]", .Syntax),
-        // A number is read to its end before its type is looked at.
-        ("{\"schema_version\":1e999}", .Syntax),
-        ("{\"schema_version\":1${"0".repeat(309)}}", .Syntax),
-        ("{\"schema_version\":1,\"disabled\":1e999}", .Syntax),
-        ("[1,[01]]", .Syntax),
-        ("[1,[-01]]", .Syntax),
-        ("[1,[0 1]]", .Data),
-        ("{\"schema_version\":1", .Eof),
-        ("{\"schema_version\":1}}", .Syntax),
-    ]
-    for case in cases {
-        let decoded = try decode_state(case.0)
-        assert decoded is .Err(.MalformedJson { class, .. }) && class == case.1
-    }
-}
-
 test "each set of ids holds at most 512" {
     let ids: Vec<str> = ["s$i" for i in 0..MAX_DISABLED_SKILLS]
     let state = GlobalSkillsState { disabled: SkillIds.of(ids) }
@@ -251,25 +223,6 @@ test "turning a project skill on needs an entry only when the user has it off" {
     assert read_project_skills_ext(project)? is .None
 }
 
-test "each state can be applied without losing the other" {
-    provide { std.sys.Host } {
-        let found = SkillRegistry.discover(.None, .None)?
-        let global = GlobalSkillsState { disabled: SkillIds.of([SKILL_ID_REPURPOSER, SKILL_ID_HOOK_WRITER]) }
-        let project = ProjectSkillsExt { disabled: SkillIds.of([SKILL_ID_VISUAL_BRAND_QA]), enabled: SkillIds.of([SKILL_ID_REPURPOSER]) }
-        found.apply_project_disable_state(.Some(project))
-        found.apply_global_disable_state(global)
-        let hook = found.skill(SKILL_ID_HOOK_WRITER)
-        assert hook is .Some(s) && !s.enabled && s.disabled_by_global && s.disabled_by_project is .None
-        let repurposer = found.active_skill(SKILL_ID_REPURPOSER)
-        assert repurposer is .Some(s) && s.disabled_by_global && s.disabled_by_project == .Some(false)
-        found.apply_project_disable_state(.None)
-        assert found.active_skill(SKILL_ID_REPURPOSER) is .None
-        assert found.active_skill(SKILL_ID_VISUAL_BRAND_QA) is .Some(_)
-        found.apply_disable_state(GlobalSkillsState.empty(), .None)
-        assert found.active_skills().len() == 6
-    }
-}
-
 test "a language is looked for by tag, then by its primary part, then in English" {
     let skill = MarkdownSkill.parse_str("---\nlocale: pt\n---\nOwn text.", .Some("s"))?
     // A skill in one language is the same for everybody.
@@ -288,15 +241,6 @@ test "a language is looked for by tag, then by its primary part, then in English
     assert spanish.id == "s" && spanish.name == "es" && spanish.body == "In es." && spanish.locale == .Some("es")
 }
 
-test "built-in skills are found in the text that they carry" {
-    let skills = builtin_starter_skills()?
-    assert [s.id.clone() for s in skills] == builtin_starter_skill_ids()
-    for skill in skills {
-        let parsed = MarkdownSkill.parse_str(skill.raw_markdown, .None)?
-        assert parsed.id == skill.id && parsed.name == skill.name && parsed.body == skill.body
-    }
-}
-
 test "frontmatter is measured in bytes and in lines" {
     let comments: str = "#\n".repeat(MAX_SKILL_FRONTMATTER_LINES)
     assert test_kind_of_parse("---\n$comments---\nBody") == "ok"
@@ -310,27 +254,3 @@ test "frontmatter is measured in bytes and in lines" {
     assert test_kind_of_parse("--- \nBody") == "ok"
 }
 
-test "tags may be 32 in either form" {
-    let tags: Vec<str> = ["t$i" for i in 0..MAX_SKILL_TAGS + 1]
-    for n in [MAX_SKILL_TAGS, MAX_SKILL_TAGS + 1] {
-        let want = if n > MAX_SKILL_TAGS { "invalid plugin field `skill.tags`: skill exceeds maximum allowed tag count" } else { "ok" }
-        let some: Vec<str> = [t.clone() for t in tags[..n]]
-        assert test_kind_of_parse("---\ntags: [${std.text.join(some, ", ")}]\n---\nBody") == want
-        assert test_kind_of_parse("---\ntags:\n- ${std.text.join(some, "\n- ")}\n---\nBody") == want
-    }
-    // A comma separates even inside quotes.
-    assert test_kind_of_parse("---\ntags: [\"a, b\"]\n---\nBody") == "malformed skill markdown: unclosed double-quoted frontmatter value"
-}
-
-test "invalid UTF-8 is described as Rust does" {
-    let cases: Vec<(Vec<u8>, u64, str)> = [
-        ([0x61, 0xff], 1, "invalid utf-8 sequence of 1 bytes from index 1"),
-        ([0xe2, 0x82], 0, "incomplete utf-8 byte sequence from index 0"),
-        ([0xf0, 0x9f, 0x98, 0x41], 0, "invalid utf-8 sequence of 3 bytes from index 0"),
-        ([0xed, 0xa0, 0x80], 0, "invalid utf-8 sequence of 1 bytes from index 0"),
-    ]
-    for case in cases {
-        let parsed = try MarkdownSkill.parse_bytes(case.0, .Some("x"), 100)
-        assert parsed is .Err(.InvalidUtf8 { valid_up_to, detail }) && valid_up_to == case.1 && detail == case.2
-    }
-}

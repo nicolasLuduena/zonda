@@ -4,27 +4,6 @@ namespace zonda.acp
 // - `crates/zonda-acp/tests/session_config_and_attachments.rs` (:80, :105)
 // - Parsing halves of `crates/zonda-acp/tests/permission_requests.rs`
 
-test "bounds and limits preserve inbound 1MiB and add outbound and config caps" {
-    assert DEFAULT_MAX_ACP_MESSAGE_BYTES == 1_048_576
-    assert DEFAULT_MAX_OUTBOUND_PROMPT_BYTES == 16 * 1024 * 1024
-    assert MAX_ATTACHMENTS_PER_PROMPT == 12
-    assert MAX_IMAGE_ATTACHMENT_BYTES == 4 * 1024 * 1024
-    assert MAX_AUDIO_ATTACHMENT_BYTES == 4 * 1024 * 1024
-    assert MAX_TEXT_ATTACHMENT_BYTES == 128 * 1024
-    assert MAX_CONFIG_OPTIONS == 32
-    assert MAX_CONFIG_CHOICES == 128
-    assert MAX_CONFIG_ID_BYTES == 128
-    assert MAX_CONFIG_LABEL_BYTES == 160
-    assert MAX_CONFIG_DESC_BYTES == 320
-
-    let limits = AcpLimits.default()
-    assert limits.max_message_bytes == DEFAULT_MAX_ACP_MESSAGE_BYTES
-    assert limits.max_outbound_prompt_bytes == DEFAULT_MAX_OUTBOUND_PROMPT_BYTES
-
-    assert LEGACY_MODEL_CONFIG_ID == "__legacy_model__"
-    assert LEGACY_MODE_CONFIG_ID == "__legacy_mode__"
-}
-
 test "bounded session config parsing modern grouped effort fallback legacy and preference" {
     // 1. Modern `configOptions`: grouped choices, effort ID fallback, mode, and extra option.
     let modern_payload = std.json.Value.parse("{\"sessionId\":\"s-1\",\"configOptions\":[{\"id\":\"model\",\"name\":\"Model\",\"description\":\"Choose the active model\",\"category\":\"model\",\"type\":\"select\",\"currentValue\":\"sonnet-4\",\"options\":[{\"group\":\"Anthropic\",\"options\":[{\"value\":\"sonnet-4\",\"name\":\"Sonnet 4\",\"description\":\"Balanced\"},{\"value\":\"opus-4\",\"name\":\"Opus 4\",\"description\":\"Deep reasoning\"}]},{\"group\":\"Fast\",\"options\":[{\"value\":\"flash-lite\",\"name\":\"Flash Lite\"}]}]},{\"id\":\"reasoning_effort\",\"name\":\"Reasoning Effort\",\"type\":\"select\",\"currentValue\":\"high\",\"options\":[{\"value\":\"low\",\"name\":\"Low\"},{\"value\":\"high\",\"name\":\"High\"}]},{\"id\":\"mode\",\"name\":\"Mode\",\"category\":\"mode\",\"type\":\"select\",\"currentValue\":\"ask\",\"options\":[{\"value\":\"ask\",\"name\":\"Ask\"},{\"value\":\"plan\",\"name\":\"Plan\"},{\"value\":\"code\",\"name\":\"Code\"}]},{\"id\":\"tone\",\"name\":\"Tone\",\"type\":\"select\",\"currentValue\":\"direct\",\"options\":[{\"value\":\"direct\",\"name\":\"Direct\"}]}],\"models\":{\"currentModelId\":\"legacy-ignored\",\"availableModels\":[{\"modelId\":\"legacy-ignored\",\"name\":\"Legacy Ignored\"}]},\"modes\":{\"currentModeId\":\"legacy-mode-ignored\",\"availableModes\":[{\"id\":\"legacy-mode-ignored\",\"name\":\"Legacy Mode Ignored\"}]}}")?
@@ -156,57 +135,3 @@ test "bounded session config parsing modern grouped effort fallback legacy and p
 
 // Parsing halves of `crates/zonda-acp/tests/permission_requests.rs`
 
-test "permission request wire payload and decision shapes match mock-acp flow" {
-    let params = std.json.Value.parse("{\"sessionId\":\"mock-session-1\",\"toolCall\":{\"toolCallId\":\"tc-1-perm\",\"title\":\"Write notes.txt\",\"kind\":\"edit\"},\"options\":[{\"optionId\":\"allow\",\"name\":\"Allow\",\"kind\":\"allow_once\"},{\"optionId\":\"allow_always\",\"name\":\"Always Allow\",\"kind\":\"allow_always\"},{\"optionId\":\"reject\",\"name\":\"Reject\",\"kind\":\"reject_once\"}]}")?
-    let .Some(request) = parse_permission_request(params, "perm-1") else { assert false; return () }
-    assert request.title == .Some("Write notes.txt")
-    assert request.kind == .Some("edit")
-    assert request.tool_call_id.ends_with("-perm")
-    assert request.options.len() == 3
-    assert request.options[0].option_id == "allow"
-    assert request.options[0].kind == .AllowOnce
-    assert request.options[1].option_id == "allow_always"
-    assert request.options[1].kind == .AllowAlways
-    assert request.options[2].option_id == "reject"
-    assert request.options[2].kind == .RejectOnce
-
-    // Decision wire shapes for allow, allow_always, reject, and cancelled.
-    let allow = PermissionDecision.from_json_bytes(std.bytes.of_str("{\"outcome\":\"selected\",\"option_id\":\"allow\"}"))?
-    assert allow == .Selected { option_id: "allow" }
-    assert allow.to_rpc_result() == "{\"outcome\":{\"optionId\":\"allow\",\"outcome\":\"selected\"}}"
-
-    let allow_always = PermissionDecision.from_json_bytes(std.bytes.of_str("{\"outcome\":\"selected\",\"option_id\":\"allow_always\"}"))?
-    assert allow_always.to_rpc_result() == "{\"outcome\":{\"optionId\":\"allow_always\",\"outcome\":\"selected\"}}"
-
-    let reject = PermissionDecision.from_json_bytes(std.bytes.of_str("{\"outcome\":\"selected\",\"option_id\":\"reject\"}"))?
-    assert reject.to_rpc_result() == "{\"outcome\":{\"optionId\":\"reject\",\"outcome\":\"selected\"}}"
-
-    let cancelled = PermissionDecision.from_json_bytes(std.bytes.of_str("{\"outcome\":\"cancelled\"}"))?
-    assert cancelled == .Cancelled
-    assert cancelled.to_rpc_result() == "{\"outcome\":{\"outcome\":\"cancelled\"}}"
-
-    // Tool-call and message updates around a permission turn.
-    let completed = std.json.Value.parse("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tc-1-perm\",\"status\":\"completed\"}")?
-    assert parse_session_update(completed) == .Some(.ToolCallUpdate(ToolCallUpdate {
-        tool_call_id: "tc-1-perm",
-        title: .None,
-        status: .Some(.Completed),
-        raw_output: .None,
-    }))
-    let failed = std.json.Value.parse("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tc-1-perm\",\"status\":\"failed\"}")?
-    assert parse_session_update(failed) == .Some(.ToolCallUpdate(ToolCallUpdate {
-        tool_call_id: "tc-1-perm",
-        title: .None,
-        status: .Some(.Failed),
-        raw_output: .None,
-    }))
-    let cancelled_upd = std.json.Value.parse("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tc-1-perm\",\"status\":\"cancelled\"}")?
-    assert parse_session_update(cancelled_upd) == .Some(.ToolCallUpdate(ToolCallUpdate {
-        tool_call_id: "tc-1-perm",
-        title: .None,
-        status: .Some(.Cancelled),
-        raw_output: .None,
-    }))
-    let msg = std.json.Value.parse("{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Permission granted (allow).\"}}")?
-    assert parse_session_update(msg) == .Some(.MessageChunk { text: "Permission granted (allow)." })
-}

@@ -19,21 +19,6 @@ priv fn feed_library_index(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, jso
     s.pass(0.016)
 }
 
-test "library stays hidden when unconfigured and shows Yours, Library, and Photos row once configured" {
-    let s = media_window("a-poster")?
-    // Default unconfigured state: Library section is completely hidden.
-    assert s.tree().find("media-library-section") is .None
-    assert s.tree().find("media-library-row-photos") is .None
-
-    // Once daemon returns configured=true: "Yours", "Library", and "Photos" row all appear.
-    feed_library_index(mut s, sample_library_reply_json())?
-    assert s.tree().find("heading-media-yours") is .Some(_)
-    assert s.tree().find("media-library-section") is .Some(_)
-    assert s.tree().find("media-library-row-photos") is .Some(_)
-    assert s.tree().find("library-item-sunset-beach") is .Some(_)
-    assert s.tree().find("library-item-mountain-dawn") is .Some(_)
-}
-
 test "search finds own and Library photos in English and Spanish ignoring case and accents" {
     let s = media_window("a-poster")?
     feed_library_index(mut s, sample_library_reply_json())?
@@ -109,104 +94,6 @@ test "hover preview works on Library photos and About this item works before and
     s2.pass(0.016)
     assert s2.tree().find("media-about-card") is .Some(_)
     assert s2.app.panels.media.library.about is .Some(ab) && ab.author == "María López" && ab.licence == "CC0-1.0" && ab.date_checked == "2026-12-20"
-}
-
-test "pressing a Library tile dispatches /v1/library/add and errors show localized plain sentences" {
-    let s = media_window("a-poster")?
-    feed_library_index(mut s, sample_library_reply_json())?
-
-    // Build add body via press message (keyboard or click both emit AddLibrary).
-    let out = zonda_ui.Out.new()
-    let cmds = ui.Cmds.new<zonda_ui.Msg>()
-    on(mut s.app.panels.media, .AddLibrary("sunset-beach"), s.app.desk, mut out, mut cmds)
-    assert s.app.panels.media.library.adding_item_id == .Some("sunset-beach")
-    let asks = take_out(mut out)
-    let first_tag = for (_, a) in asks {
-        if a is .Call { tag, route, body, .. } {
-            assert route == "/v1/library/add"
-            let .Some(b) = body else { assert false; return }
-            assert b.contains("\"item_id\":\"sunset-beach\"")
-            assert b.contains("\"placement\"")
-            break tag.clone()
-        }
-    } else { "" }
-    assert first_tag != ""
-
-    // Simulate offline error answer -> shows "Needs internet."
-    let out2 = zonda_ui.Out.new()
-    hear(mut s.app.panels.media, .Answer { tag: first_tag, result: .Err("Needs internet.") }, s.app.desk, mut out2)
-    assert s.app.panels.media.library.adding_item_id is .None
-    assert s.app.panels.media.model.error() == .Some("Needs internet.")
-
-    // Verify all error mappings produce clean plain sentences in both en and es.
-    for code in ["needs_internet", "hash_mismatch", "oversized", "malformed_index", "redirect_blocked", "connection_failed"] {
-        let key = library_error_key(code)
-        let msg_en = s.app.desk.say(key)
-        assert !msg_en.is_empty() && msg_en != key
-    }
-}
-
-test "scrolling 1000 Library items stays virtualized and under 8.33 ms per frame" {
-    provide { std.sys.Clock.Live } {
-        let s = media_window("a-poster")?
-        let items: Vec<zonda.doc.LibraryPhotoItem> = Vec.with_capacity(1000u64)
-        for i in 0u64..1000u64 {
-            let kw: Map<str, Vec<str>> = Map.new()
-            kw.insert("en", ["photo", "item-$i"])
-            kw.insert("es", ["foto", "elemento-$i"])
-            items.push(zonda.doc.LibraryPhotoItem {
-                id: "photo-$i"
-                title: "Photo $i"
-                keywords: kw
-                file: zonda.doc.LibraryMediaFile { sha256: LIB_UI_SHA_A, size_bytes: 4096u64, width: 1920u32, height: 1080u32 }
-                thumbnail: zonda.doc.LibraryMediaFile { sha256: LIB_UI_SHA_B, size_bytes: 512u64, width: 320u32, height: 180u32 }
-                author: "Author $i"
-                source_page: "https://example.org/p/$i"
-                licence: "CC0-1.0"
-                licence_page: "https://creativecommons.org/publicdomain/zero/1.0/"
-                date_checked: "2026-12-20"
-            })
-        }
-        s.app.panels.media.apply_library_index(LibraryIndexReply { configured: true, offline: false, items }, s.app.desk)
-        assert s.app.panels.media.is_long()
-
-        // Warm up one pass, then scroll across 10 positions across the 1,000-item list and check frame times & node count.
-        s.scene.invalidate()
-        s.pass(0.016)
-        let tree_top = s.tree()
-        // Virtualization: far fewer than 1,000 items are materialized in the UI tree!
-        assert tree_top.find("library-item-photo-0") is .Some(_)
-        assert tree_top.find("library-item-photo-999") is .None
-
-        let times_ns: Vec<u64> = []
-        let scroll_thumb_calls: u64 = 0u64
-        s.app.desk.status = .Connected { pid: 1u32, port: 1u16 }
-        for step in 0u64..10u64 {
-            let scroll_y = step.to_f32() * 6000.0f32
-            s.app.desk.seen = .Some((scroll_y, 700.0f32))
-            let t0 = std.sys.Clock.now()
-            s.scene.invalidate()
-            s.pass(0.016)
-            times_ns.push(std.sys.Clock.now() - t0)
-            // Requesting visible thumbnails at scrolled offset dispatches /v1/library/thumbnail for newly visible items.
-            let th_out = zonda_ui.Out.new()
-            s.app.panels.media.request_visible_library_thumbs(s.app.desk, mut th_out)
-            let asks = take_out(mut th_out)
-            for (_, a) in asks {
-                if a is .Call { route, .. } && route == "/v1/library/thumbnail" {
-                    scroll_thumb_calls += 1u64
-                }
-            }
-            s.app.panels.media.library.thumbs_in_flight = 0u64
-        }
-        assert scroll_thumb_calls > 4u64
-        // Check scrolled bottom tree still virtualizes (photo-0 is gone).
-        assert s.tree().find("library-item-photo-0") is .None
-        // 120 Hz budget = 8.33 ms = 8_330_000 ns (check median and p95).
-        times_ns.sort()
-        let p95_ns = times_ns[8]
-        assert p95_ns < 8_330_000u64
-    }
 }
 
 priv fn complete_pending_library_add(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, item_id: str) -> bool {

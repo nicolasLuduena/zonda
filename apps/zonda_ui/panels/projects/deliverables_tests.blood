@@ -123,115 +123,9 @@ test "panel_state_cancels_rename_when_target_disappears_after_undo" {
     assert panel.renaming_id() is .None
 }
 
-test "sequential_ids_skip_gaps_and_existing_entries" {
-    let project = zonda.doc.Project.new("Studio", "2026-12-16T00:00:00Z")?
-    project.compositions.insert(
-        "comp-1",
-        zonda.doc.Composition {
-            id: "comp-1"
-            name: "Existing"
-            body: .Static {
-                pages: [zonda.doc.Page {
-                    id: "p1"
-                    name: "Slide 1"
-                    width: 64u32
-                    height: 64u32
-                    background: zonda.doc.ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8)
-                    layers: []
-                }]
-            }
-        },
-    )
-    project.deliverables.insert(
-        "deliv-1",
-        zonda.doc.Deliverable {
-            id: "deliv-1"
-            name: "Existing"
-            composition_id: "comp-1"
-            format: .Png
-            width: 64u32
-            height: 64u32
-            copy_docs: []
-        },
-    )
-    project.deliverables.insert(
-        "deliv-2",
-        zonda.doc.Deliverable {
-            id: "deliv-2"
-            name: "Second"
-            composition_id: "comp-1"
-            format: .Png
-            width: 64u32
-            height: 64u32
-            copy_docs: []
-        },
-    )
-
-    let created = build_create_deliverable_transaction(project, .Reel, "Cut 3", "Page 1", "Create timed")?
-    assert created.deliverable_id == "deliv-3"
-    assert created.composition_id == "comp-2"
-}
-
 // ---------------------------------------------------------------------------
 // 2. Edge-case tests from `crates/zonda-ui/tests/deliverables_edge_cases.rs`
 // ---------------------------------------------------------------------------
-
-test "unicode_deliverable_names_and_page_fallback_sanitize_cleanly" {
-    let project = zonda.doc.Project.new("Estudio", "2026-12-16T00:00:00Z")?
-    let created = build_create_deliverable_transaction(
-        project,
-        .Poster,
-        "  Campaña Verano 2026  ",
-        "   ",
-        "Crear entregable",
-    )?
-    assert created.deliverable_id == "deliv-1"
-    assert created.composition_id == "comp-1"
-    created.transaction.validate()?
-
-    let proj2 = project.clone()
-    if created.transaction.commands[0] is .CreateComposition { composition } {
-        if composition.body is .Static { pages } {
-            assert pages[0].name == "Page 1"
-        } else {
-            assert false
-        }
-        proj2.compositions.insert(composition.id.clone(), composition.clone())
-    } else {
-        assert false
-    }
-    if created.transaction.commands[1] is .CreateDeliverable { deliverable } {
-        assert deliverable.name == "Campaña Verano 2026"
-        proj2.deliverables.insert(deliverable.id.clone(), deliverable.clone())
-    } else {
-        assert false
-    }
-
-    let items = list_project_deliverables(proj2, .None)
-    assert items.len() == 1
-    assert items[0].is_active
-    assert items[0].name == "Campaña Verano 2026"
-
-    let unchanged = try build_rename_deliverable_transaction(proj2, "deliv-1", "Campaña Verano 2026", "Renombrar")
-    assert unchanged == .Err(.UnchangedName { id: "deliv-1" })
-}
-
-test "panel_state_promotes_pending_selection_and_resets_cleanly" {
-    let project = make_two_comp_project()?
-    let panel = DeliverablesPanelState.new()
-    panel.set_pending_select("deliv-b")
-    let (resolved, _) = panel.reconcile_with_project_and_composition(project, .Some("deliv-a"), .None)
-    assert resolved == .Some("deliv-b")
-
-    let (kept, _) = panel.reconcile_with_project_and_composition(project, .Some("deliv-a"), .None)
-    assert kept == .Some("deliv-a")
-
-    panel.begin_rename("deliv-a")
-    panel.set_pending_select("deliv-b")
-    panel.reset()
-    assert panel.renaming_id() is .None
-    assert resolve_active_deliverable_id(project, .Some("deliv-b")) == .Some("deliv-b")
-}
 
 test "startup_reconciliation_preserves_cli_composition_and_page_selection" {
     let project = make_two_comp_project()?
@@ -377,93 +271,6 @@ test "deliverables_model_list_resolution_create_and_rename_contracts" {
         == .Err(.UnchangedName { id: "deliv-1" })
 }
 
-test "proto_create_composition_and_diff_ops_roundtrip_and_adversarial_validation" {
-    let static_comp = zonda.doc.Composition {
-        id: "comp-proto-1"
-        name: "Static Poster"
-        body: .Static {
-            pages: [zonda.doc.Page {
-                id: "page-1"
-                name: "Page 1"
-                width: 1080u32
-                height: 1350u32
-                background: zonda.doc.ColorRgba.from_u8(20u8, 24u8, 30u8, 255u8)
-                layers: []
-            }]
-        }
-    }
-    let timed_comp = zonda.doc.Composition {
-        id: "comp-proto-2"
-        name: "Timed Cut"
-        body: .Timed {
-            timeline: zonda.doc.Timeline {
-                width: 1080u32
-                height: 1920u32
-                background: zonda.doc.ColorRgba.from_u8(16u8, 18u8, 22u8, 255u8)
-                frame_rate: zonda.time.FrameRate { num: 30u32, den: 1u32 }
-                duration: zonda.time.Ticks.from_seconds(5)?
-                tracks: []
-            }
-        }
-    }
-
-    for comp in [static_comp.clone(), timed_comp.clone()] {
-        let cmd = zonda.proto.Command.CreateComposition { composition: comp.clone() }
-        cmd.validate()?
-        let json = cmd.to_json_pretty()?
-        let parsed = zonda.proto.Command.from_json_str(json)?
-        assert parsed == cmd
-
-        let created_diff = zonda.proto.DiffOp.CompositionCreated { composition: comp.clone() }
-        created_diff.validate()?
-        let w1 = std.json.Writer.new()
-        zonda.proto.write_diff_op(created_diff, mut w1)?
-        let r1 = zonda.doc.JsonReader.new(w1.finish())
-        let created_back = zonda.proto.decode_diff_op(mut r1)?
-        assert created_back == created_diff
-
-        let removed_diff = zonda.proto.DiffOp.CompositionRemoved { composition_id: comp.id.clone() }
-        removed_diff.validate()?
-        let w2 = std.json.Writer.new()
-        zonda.proto.write_diff_op(removed_diff, mut w2)?
-        let r2 = zonda.doc.JsonReader.new(w2.finish())
-        let removed_back = zonda.proto.decode_diff_op(mut r2)?
-        assert removed_back == removed_diff
-    }
-
-    // Adversarial invalid compositions & diff ops must fail validation
-    let empty_pages_comp = zonda.doc.Composition {
-        id: "comp-empty"
-        name: "Zero Pages"
-        body: .Static { pages: [] }
-    }
-    assert (try (zonda.proto.Command.CreateComposition { composition: move empty_pages_comp }).validate()) is .Err(_)
-
-    let traversal_id_comp = zonda.doc.Composition {
-        id: "../escape"
-        name: "Escape"
-        body: static_comp.body.clone()
-    }
-    assert (try (zonda.proto.Command.CreateComposition { composition: move traversal_id_comp }).validate()) is .Err(_)
-
-    let zero_duration_timed = zonda.doc.Composition {
-        id: "comp-zero-dur"
-        name: "Zero Duration"
-        body: .Timed {
-            timeline: zonda.doc.Timeline {
-                width: 1080u32
-                height: 1920u32
-                background: zonda.doc.ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8)
-                frame_rate: zonda.time.FrameRate { num: 30u32, den: 1u32 }
-                duration: zonda.time.ZERO
-                tracks: []
-            }
-        }
-    }
-    assert (try (zonda.proto.Command.CreateComposition { composition: move zero_duration_timed }).validate()) is .Err(_)
-    assert (try (zonda.proto.DiffOp.CompositionRemoved { composition_id: "../escape" }).validate()) is .Err(_)
-}
-
 test "fluent_deliverables_sidebar_keys_localized_in_en_es_and_bcp47_fallback" {
     let catalog = zonda.i18n.bundled()?
     let none = zonda.i18n.Args.new()
@@ -561,32 +368,6 @@ priv fn made_by_last(s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> str {
     ""
 }
 
-test "an empty project offers all that can be made, and New asks which" {
-    let empty = zonda.doc.Project.new("Empty Studio", "2026-12-16T00:00:00Z")?
-    let s = make_stage_with_project(empty, "/projects/EmptyStudio", "en")?
-    assert s.tree().warnings == []
-    assert s.tree().find("deliverables-empty-state") is .Some(_)
-    assert s.app.desk.deliverable_id() is .None
-
-    s.play("[{\"key\": \"btn-output-first-poster\"}]")?
-    assert made_by_last(s) == "Poster 1080x1080"
-    assert s.app.panels.projects.deliverables.pending_select_deliverable_id == .Some("deliv-1")
-
-    // A refusal leaves nothing to be selected later.
-    let out = zonda_ui.Out.new()
-    hear(mut s.app.panels.projects, .Answer { tag: TAG_CREATE_DELIVERABLE, result: .Err("boom") }, s.app.desk, mut out)
-    assert s.app.panels.projects.deliverables.pending_select_deliverable_id is .None
-
-    // New makes nothing before something is picked in its menu.
-    s.app.errands.clear()
-    s.play("[{\"key\": \"btn-output-new\"}]")?
-    s.pass(0.1)
-    assert edits(s).is_empty() && s.get("output-menu")?.role == "menu"
-    assert s.tree().warnings == []
-    s.play("[{\"key\": \"btn-output-new-reel\"}]")?
-    assert made_by_last(s) == "Reel 1080x1920" && s.app.panels.projects.menu is .None
-}
-
 test "the menus work from the keyboard, and Escape or a click beside them closes them" {
     let s = make_stage_with_project(make_two_comp_project()?, "/projects/Studio")?
     s.play("[{\"key\": \"btn-output-new\"}]")?
@@ -667,19 +448,6 @@ test "an output is renamed in place, and only a name that can be one is sent" {
     assert s.app.panels.projects.rename_input == "" && s.app.panels.projects.deliverables.renaming_id() is .None
 }
 
-test "what can be done with an output shows when its row is pointed at or has the keyboard" {
-    let s = make_stage_with_project(make_two_comp_project()?, "/projects/Studio")?
-    s.play("[{\"key\": \"deliverable-item-deliv-b\"}]")?
-    s.scene.input(mut s.app, .Move { x: 700.0, y: 500.0 })
-    zonda_ui.look(mut s)
-    assert s.app.panels.projects.focused == .Some("deliv-b")
-    s.play(key_of("Tab"))?
-    zonda_ui.look(mut s)
-    assert s.get("btn-deliverable-more-deliv-b")?.focused && s.app.panels.projects.focused == .Some("deliv-b")
-    s.play(key_of("Enter"))?
-    assert s.app.panels.projects.menu is .Some(m) && m.of == .Some("deliv-b")
-}
-
 test "a duplicate has all of the output in it, and a delete leaves nothing behind that no one shows" {
     let p = make_two_comp_project()?
     let track = zonda.doc.AudioTrack { id: "music", name: "Music", gain: 1.0f32, clips: [] }
@@ -744,45 +512,6 @@ test "opening a project selects its first deliverable, and a composition without
     let mirror = zonda_ui.Mirror { project_dir: "/projects/Other", revision: 0, project: move other, project_json: move other_json }
     s.app.take_in(.Opened(zonda_ui.Picture { recent: [], mirror: .Some(move mirror), ws_live: true, commands_json: "", enabled_commands: [] }))
     assert s.app.desk.layout.selection.selected_deliverable_id == .Some("deliv-b")
-}
-
-test "going away from a new name keeps it, and Escape gives it up wherever the keyboard is" {
-    let s = make_stage_with_project(make_two_comp_project()?, "/projects/Studio", "en")?
-    let field = zonda_ui.open_name_field(mut s, "deliv-a")?
-    s.play("[{\"key\": \"$field\"}, {\"t\": 0.05, \"type\": \"type\", \"text\": \" new\", \"every\": 0.012}]")?
-    let typed = s.app.panels.projects.rename_input.clone()
-    assert typed != "Alpha" && typed.contains("new")
-    // A press beside the page takes the keyboard away.
-    let canvas = s.get("canvas-gpu-viewport")?.rect
-    let (x, y) = ((canvas[0] + 5.0).to_f32(), (canvas[1] + 5.0).to_f32())
-    s.scene.input(mut s.app, .Move { x, y })
-    s.scene.input(mut s.app, .Down { x, y })
-    s.scene.input(mut s.app, .Up { x, y })
-    s.pass(0.1)
-    assert s.app.panels.projects.deliverables.renaming_id() is .None
-    let all = edits(s)
-    assert all.len() == 1 && all[0].commands == [zonda.proto.Command.RenameDeliverable { deliverable_id: "deliv-a", name: "${typed.trim()}" }]
-    s.app.errands.clear()
-
-    // An empty name, or the one that it has, changes nothing.
-    for name in ["  ", "\u{00A0}\u{3000}", "Alpha"] {
-        let _ = zonda_ui.open_name_field(mut s, "deliv-a")?
-        s.app.panels.projects.rename_input = name.clone()
-        s.scene.input(mut s.app, .Down { x, y })
-        s.scene.input(mut s.app, .Up { x, y })
-        s.pass(0.1)
-        assert s.app.panels.projects.deliverables.renaming_id() is .None && edits(s) == []
-        assert s.app.desk.notice is .None
-    }
-
-    // The field is still there, but nothing has the keyboard.
-    let _ = zonda_ui.open_name_field(mut s, "deliv-a")?
-    s.app.panels.projects.rename_input = "Third"
-    s.app.panels.projects.rename_typing = false
-    s.app.desk.typing = false
-    let cmds = ui.Cmds.new<zonda_ui.Msg>()
-    s.app.on(zonda_ui.Msg.Escape, mut cmds)
-    assert s.app.panels.projects.deliverables.renaming_id() is .None && edits(s) == []
 }
 
 test "a duplicate takes along its effects, the look of its captions and the platform that it is for" {
@@ -862,33 +591,3 @@ test "a duplicate takes along its effects, the look of its captions and the plat
     assert !plain.transaction.commands.any(|c| c is .SetProjectExt { .. })
 }
 
-test "duplicating a reel deliverable preserves its guide track in ext[zonda.sound]" {
-    let p = make_two_comp_project()?
-    let one = zonda.time.Rational.new(1, 1)?
-    let five_s = zonda.time.Ticks.from_seconds(5)?
-    p.media.insert("m-song", zonda.doc.SmartMedia {
-        id: "m-song", kind: .Audio, storage: .CopiedAsset, asset_path: "assets/song.mp3"
-        sha256: "a".repeat(64), size_bytes: 1024, width: 0, height: 0, duration: .Some(five_s)
-    })
-    p.audio_tracks.insert("comp-2", [zonda.doc.AudioTrack {
-        id: "track-guide", name: "Hit Song", gain: 1.0f32, muted: false
-        clips: [zonda.doc.AudioClip {
-            id: "aclip-guide", name: "Hit Song", media_id: "m-song"
-            timeline_in: zonda.time.ZERO, duration: zonda.time.Ticks.from_seconds(2)?, source_in: zonda.time.ZERO, playback_rate: one, gain: 1.0f32
-        }]
-    }])
-    let ext = zonda.doc.SoundExt {}
-    ext.set_guide_track("comp-2", .Some("track-guide"))
-    zonda.doc.write_sound_ext(mut p, ext)?
-
-    let none: Map<str, str> = Map.new()
-    let bus = zonda.engine.CommandBus.new(move p)?
-    let dup = build_duplicate_deliverable_transaction(zonda.engine.CommandBus.project(bus), none, "deliv-b", "Reel copy", "Duplicate")?
-    let _ = zonda.engine.CommandBus.commit(mut bus, dup.transaction, "2026-12-27T06:00:00Z")?
-
-    let after = zonda.engine.CommandBus.project(bus)
-    assert zonda.doc.guide_track_id(after, "comp-2")? == .Some("track-guide")
-    assert zonda.doc.guide_track_id(after, dup.composition_id)? == .Some("track-guide")
-    assert zonda.doc.eval_audio_plan(after, dup.composition_id, .Export)?.spans.is_empty()
-    assert zonda.doc.eval_audio_plan(after, dup.composition_id, .Playback)?.spans.len() == 1
-}

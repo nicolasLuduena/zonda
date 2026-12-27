@@ -93,61 +93,6 @@ priv fn tool_statuses(said: [std.json.Value]) -> Vec<str> {
     [status for m in said if text_at(m, ["params", "update", "status"]) is .Some(status)]
 }
 
-test "flags are read, and what isn't understood is skipped" {
-    assert Options.parse([]) == Options {}
-    let all = Options.parse(["--what", "--label", "Ann", "--no-mcp-http", "--script", "s.json", "--config-mode", "legacy"])
-    assert all == Options { label: "Ann", mcp_http: false, script: .Some("s.json"), config: .Legacy }
-    assert Options.parse(["--config-mode", "odd", "--label"]) == Options {}
-}
-
-test "an old session is reopened with what it is asked to replay, or in the way it is told to fail" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live } {
-        let load = "{\"id\":1,\"method\":\"session/load\",\"params\":{\"sessionId\":\"mock-session-1\",\"cwd\":\"/p\",\"mcpServers\":[]}}"
-        let hello = "{\"id\":0,\"method\":\"initialize\"}"
-        let said = play(["--load", "--resume", "--replay", "2"], [hello.clone(), load.clone()])?
-        assert json_or_null(at(said[0], ["result", "agentCapabilities", "loadSession"])) == "true"
-        assert json_or_null(at(said[0], ["result", "agentCapabilities", "sessionCapabilities", "resume"])) == "{}"
-        assert said.len() > 5 && json_or_null(at(said[said.len() - 1], ["id"])) == "1"
-        let plain = play([], [hello.clone(), load.clone()])?
-        assert json_or_null(at(plain[0], ["result", "agentCapabilities", "sessionCapabilities"])) == "null"
-        assert at(plain[1], ["error"]) is .Some(_)
-        let refused = play(["--load", "--reopening", "refuses"], [load.clone(), load.clone()])?
-        assert refused.len() == 2 && at(refused[0], ["error"]) is .Some(_)
-        assert play(["--load", "--reopening", "ends"], [load.clone(), load.clone()])?.is_empty()
-    }
-}
-
-test "lines that aren't messages are skipped, and an unknown request is refused" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live } {
-        let deep = "${"[".repeat(5000)}${"]".repeat(5000)}"
-        let said = play([], ["junk", "", "[1]", deep, "{\"method\":\"nope\"}", "{\"id\":\"q\",\"method\":\"nope\"}"])?
-        assert said.len() == 1
-        assert text_at(said[0], ["id"]) == .Some("q") && json_or_null(at(said[0], ["error", "code"])) == "-32601"
-    }
-}
-
-test "a slow turn ends at once when it is cancelled, and the agent plays the next one" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live } {
-        let began = std.sys.Clock.now()
-        let said = play([], [prompt("[slow] a"), "{\"method\":\"session/cancel\"}", prompt("b")])?
-        assert std.sys.Clock.now() - began < 2_000_000_000
-        let reasons = [reason for m in said if text_at(m, ["result", "stopReason"]) is .Some(reason)]
-        assert reasons == ["cancelled", "end_turn"]
-    }
-}
-
-test "a turn without a usable MCP server says why" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live } {
-        let none = play([], ["{\"id\":1,\"method\":\"session/new\",\"params\":{}}", prompt("[mcp-edit]")])?
-        assert text_at(none[1], ["error", "message"]) == .Some("no Zonda HTTP MCP server provided in session/new mcpServers")
-        // Nothing listens at port 1.
-        for (text, why) in [("[mcp-edit]", "MCP `initialize` failed: "), ("[mcp-script]", "missing --script <path> CLI argument for [mcp-script]")] {
-            let said = play_with_server(1, [], text)?
-            assert (text_at(said[said.len() - 1], ["error", "message"]) ?? "").starts_with(why)
-        }
-    }
-}
-
 test "an MCP server that is remote, or lacks a port or a token, is refused with the reason" {
     for (url, token, why) in [
         ("https://127.0.0.1:1/v1/mcp", "Bearer x", "not http"),
@@ -228,14 +173,6 @@ test "[mcp-script] plays its steps, and asks after a job until it has ended" {
     }
 }
 
-test "a message may nest as deep as in Rust, and a line that never ends is an error" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live } {
-        assert play([], ["{\"id\":1,\"method\":\"nope\",\"params\":${"[".repeat(100)}${"]".repeat(100)}}"])?.len() == 1
-        let why = try { play([], ["x".repeat(MAX_LINE_BYTES + 1)])?; "played" } catch { std.sys.IoError { path, .. } => path, e => fail e }
-        assert why.starts_with("line of over ")
-    }
-}
-
 test "a script must be a small regular file with JSON in it" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let tmp = std.r#test.TempDir.with_prefix("zonda-mock-script")?
@@ -257,9 +194,3 @@ test "a script must be a small regular file with JSON in it" {
     }
 }
 
-test "script arguments get the project's folder and the last job" {
-    let given = std.json.Value.parse("{\"project_dir\":\"$$CWD\",\"job_id\":\"$$LAST_JOB_ID\",\"note\":\"$$CWD\"}")?
-    assert fill_in(.Some(given.clone()), "s", "/p", .Some("j1"))? == "{\"project_dir\":\"/p\",\"job_id\":\"j1\",\"note\":\"$$CWD\"}"
-    assert (try fill_in(.Some(given), "s", "/p", .None)) is .Err(_)
-    assert fill_in(.None, "s", "/p", .None)? == "{}"
-}

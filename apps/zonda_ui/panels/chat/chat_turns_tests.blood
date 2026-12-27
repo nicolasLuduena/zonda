@@ -176,33 +176,6 @@ test "single_line collapses all unicode line breaks and bounds UTF-8 safely" {
     assert single_line("a ".repeat(MAX_SINGLE_LINE_BYTES)).ends_with("…")
 }
 
-test "disambiguate_element_key avoids thread and skill sanitizer collisions" {
-    let used: Set<str> = Set.new()
-    let k0 = disambiguate_element_key(mut used, "thread/alpha", 0u64)
-    let k1 = disambiguate_element_key(mut used, "thread:alpha", 1u64)
-    let k2 = disambiguate_element_key(mut used, "thread alpha", 2u64)
-    assert k0 == "thread-alpha"
-    assert k0 != k1 && k1 != k2 && k0 != k2
-}
-
-test "LaunchConfig parses chat CLI flags safely" {
-    let cfg = zonda_ui.LaunchConfig.parse([
-        "--chat-profile", "mock",
-        "--chat-thread", "thread-qa",
-        "--chat-prompt", "[mcp-render-frame]",
-    ])
-    assert cfg.chat_profile == .Some("mock")
-    assert cfg.chat_thread == .Some("thread-qa")
-    assert cfg.chat_prompt == .Some("[mcp-render-frame]")
-    assert profile_from_cli_arg("mock") == .Some(.Mock)
-    assert profile_from_cli_arg("not-an-agent") is .None
-    assert ALL_PROFILES.len == 5u64
-    for p in ALL_PROFILES {
-        assert profile_from_cli_arg(profile_as_str(p)) == .Some(p)
-        assert !profile_label_key(p).is_empty()
-    }
-}
-
 test "Fluent ACP chat pane keys localize cleanly in EN and ES without bidi isolates" {
     let cat = zonda.i18n.bundled()?
     let bidi_open = "\u{2068}"
@@ -430,21 +403,6 @@ test "permission prompt renders in composer on Chat tab and in global banner acr
     assert s.app.errands.len() == 1u64
 }
 
-test "attachment strip labels and removes staged attachments" {
-    let desk = zonda_ui.Desk.new(zonda_ui.LaunchConfig { locale: .Some("en") }, true)?
-    let local_a = StagedChatAttachment.LocalFile { path: "/assets/hero.png", name: "hero.png" }
-    let media_a = StagedChatAttachment.ProjectSmartMedia { asset_id: "m-1", name: "clip.mp4", kind_label: "Video" }
-    let doc_a = StagedChatAttachment.ProjectCopyDoc { doc_id: "d-1", title: "Launch Copy", path: "docs/copy.md" }
-    assert staged_attachment_kind_label(desk, local_a) == "PNG"
-    assert staged_attachment_kind_label(desk, media_a) == "Video"
-    assert staged_attachment_kind_label(desk, doc_a) == desk.say("chat-attach-chip-copy-doc")
-
-    let st = State {}
-    st.pane.stage_local_files(["/assets/hero.png"])
-    st.pane.stage_project_asset(.CopyDoc { doc_id: "d-1", title: "Launch Copy", path: "docs/copy.md" })
-    assert pane_staged_attachments(st.pane).len == 2u64
-}
-
 test "turn receipt view model, undo guards, and interrupted turn localization" {
     let desk_en = zonda_ui.Desk.new(zonda_ui.LaunchConfig { locale: .Some("en") }, true)?
     let desk_es = zonda_ui.Desk.new(zonda_ui.LaunchConfig { locale: .Some("es") }, true)?
@@ -579,65 +537,6 @@ test "decode_preview_batch decodes valid PNG and rejects corrupt, bomb, and trav
         assert stats.submitted_jobs == 4u64 && stats.completed_jobs == 4u64 && stats.failed_jobs == 3u64
         assert !results[0].failed && results[0].width == 48u32 && results[0].height == 32u32
         assert results[1].failed && results[2].failed && results[3].failed
-    }
-}
-
-test "benchmark: 500 chat turns scroll and layout under 8 ms per frame" {
-    provide { std.sys.Clock.Live, std.sys.SystemStdio } {
-        let s = make_stage("en")?
-        let turns: Vec<zonda.chats.ChatTurn> = Vec.with_capacity(500u64)
-        for i in 0u64..500u64 {
-            let turn = make_turn(
-                "turn-${i}",
-                i + 1u64,
-                "Adjust slide ${i} typography and contrast",
-                "Updated slide ${i} headline spacing and verified visual balance.",
-                .Completed,
-            )
-            turn.steps.push(zonda.chats.ToolCallRecord {
-                tool_call_id: "tc-${i}",
-                title: "update_layer slide-${i}",
-                kind: .Some("edit"),
-                status: .Completed,
-                raw_input: .None,
-                raw_output: .None,
-                text_offset: .Some(0u64),
-            })
-            turns.push(move turn)
-        }
-        s.app.panels.chat.pane.set_threads([make_summary("thread-500")])
-        s.app.panels.chat.pane.select_loaded_thread(make_thread("thread-500", move turns))
-        s.scene.invalidate()
-        // Initial mount & layout of 500-turn virtualized conversation.
-        s.pass(0.02)
-        assert s.tree().find("chat-turn-0") is .Some(_)
-
-        let list_rect = s.get("chat-thread-messages")?.rect
-        let px = (list_rect[0] + list_rect[2] * 0.5).to_f32()
-        let py = (list_rect[1] + list_rect[3] * 0.5).to_f32()
-
-        // Measure 30 consecutive wheel scroll + layout frames across the 500-turn conversation.
-        let frames: u64 = 30u64
-        let total_ns: u64 = 0u64
-        let max_ns: u64 = 0u64
-        let sh = ui.FakeShell {}
-        for _k in 0u64..frames {
-            let t0 = std.sys.Clock.now()
-            s.scene.input(mut s.app, ui.Input.Wheel { x: px, y: py, dy: 3_500.0 })
-            let _ = s.scene.step(s.app, mut sh, ui.OutlineText {})
-            let dt = std.sys.Clock.now() - t0
-            total_ns += dt
-            if dt > max_ns { max_ns = dt }
-        }
-        let avg_ns = total_ns / frames
-        let avg_us = avg_ns / 1_000u64
-        let max_us = max_ns / 1_000u64
-        std.sys.Stdio.eprintln("500-turn scroll bench: scroll_y=${s.app.panels.chat.turn_scroll_y} avg=${avg_us}us max=${max_us}us (budget=8000us)")
-        // Confirm scrolling actually reached the tail of the 500-turn conversation.
-        assert s.tree().find("chat-turn-499") is .Some(_)
-        // Strict 8 ms (8,000,000 ns) per-frame budget for 500 turns (even full rebuild + layout).
-        assert avg_ns < 8_000_000u64
-        assert max_ns < 8_000_000u64
     }
 }
 

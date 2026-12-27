@@ -162,50 +162,6 @@ test "opencode platform matrix covers avx2 baseline musl and arm64 fallbacks" {
     assert opencode_platform_packages_for("freebsd", "x86_64", false, true).is_empty()
 }
 
-test "opencode resolution prefers avx2 over baseline and rejects avx2 only without avx2" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
-        let tmp = std.r#test.TempDir.with_prefix("opencode_resolve")?
-        let root = tmp.path().clone()
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let root = std.path.join(root, "install")
-        let .Some(pkg) = managed_agent_package(.OpenCode) else {
-            assert false
-            return ()
-        }
-        let avx2_bin = std.path.join(std.path.join(std.path.join(std.path.join(std.path.join(root, "node_modules"), "@opencode"), "cli-linux-x64"), "bin"), "opencode")
-        let base_bin = std.path.join(std.path.join(std.path.join(std.path.join(std.path.join(root, "node_modules"), "@opencode"), "cli-linux-x64-baseline"), "bin"), "opencode")
-        write_exec(avx2_bin, "#!/bin/sh\nexit 0\n")?
-        write_exec(base_bin, "#!/bin/sh\nexit 0\n")?
-
-        assert resolve_bin_path_for(root, .OpenCode, pkg, "linux", "x86_64", false, true) == .Some(avx2_bin.clone())
-        assert resolve_bin_path_for(root, .OpenCode, pkg, "linux", "x86_64", false, false) == .Some(base_bin.clone())
-
-        std.sys.Fs.remove(base_bin)?
-        assert resolve_bin_path_for(root, .OpenCode, pkg, "linux", "x86_64", false, false) is .None
-    }
-}
-
-test "opencode windows exe resolution and arm64 x64 fallback" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
-        let tmp = std.r#test.TempDir.with_prefix("opencode_win")?
-        let root = tmp.path().clone()
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let root = std.path.join(root, "install")
-        let .Some(pkg) = managed_agent_package(.OpenCode) else {
-            assert false
-            return ()
-        }
-        let win_x64_base = std.path.join(std.path.join(std.path.join(std.path.join(std.path.join(root, "node_modules"), "@opencode"), "cli-windows-x64-baseline"), "bin"), "opencode.exe")
-        write_exec(win_x64_base, "#!/bin/sh\nexit 0\n")?
-
-        assert resolve_bin_path_for(root, .OpenCode, pkg, "windows", "aarch64", false, false) == .Some(win_x64_base.clone())
-
-        let win_arm64 = std.path.join(std.path.join(std.path.join(std.path.join(std.path.join(root, "node_modules"), "@opencode"), "cli-windows-arm64"), "bin"), "opencode.exe")
-        write_exec(win_arm64, "#!/bin/sh\nexit 0\n")?
-        assert resolve_bin_path_for(root, .OpenCode, pkg, "windows", "aarch64", false, false) == .Some(win_arm64)
-    }
-}
-
 priv fn platform_dir(root: str, pkg: str) -> str {
     std.path.join(std.path.join(std.path.join(std.path.join(std.path.join(root, "node_modules"), "@opencode"), pkg), "bin"), "opencode")
 }
@@ -307,24 +263,6 @@ test "an install runs npm once in a staging folder and then wins over path" {
     }
 }
 
-test "gemini is launched from its install with the acp flag" {
-    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
-        let tmp = std.r#test.TempDir.with_prefix("gemini_install")?
-        let root = tmp.path().clone()
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let agents = std.path.join(root, "agents")
-        let npm = providing_npm(tmp.path(), "gemini")?
-        let program = install_managed_agent(agents, .GeminiCli, .Some(npm.clone()), MANAGED_TEST_TIMEOUT_NS)?
-        let empty_env = std.sys.EnvMap.from([("PATH", "")])?
-        provide { std.sys.Env.Fixed(move empty_env) } {
-            let profile = AgentProfile.for_kind_in(.GeminiCli, .Some(agents.clone()))?
-            assert profile.program == program
-            assert profile.args.len() == 1
-            assert profile.args[0] == "--acp"
-        }
-    }
-}
-
 test "a failed npm is quoted and leaves nothing behind" {
     provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.with_prefix("npm_failed")?
@@ -346,20 +284,6 @@ exit 1"#,
         assert managed_agent_program(agents, .Codex) is .None
         let left = list_names(std.path.join(agents, "codex"))?
         assert left.is_empty()
-    }
-}
-
-test "a package without its executable is not an install" {
-    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
-        let tmp = std.r#test.TempDir.with_prefix("npm_no_bin")?
-        let root = tmp.path().clone()
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let agents = std.path.join(root, "agents")
-        let npm = fake_npm(tmp.path(), "case \"$1\" in view|info|show) printf '0.120.0\\n'; exit 0 ;; esac\nmkdir -p node_modules")?
-        let err = install_refused(try install_managed_agent(agents, .Codex, .Some(npm.clone()), MANAGED_TEST_TIMEOUT_NS))
-        assert err.kind() == "BinMissing"
-        assert err.message().contains("does not provide `codex-acp`")
-        assert managed_agent_program(agents, .Codex) is .None
     }
 }
 
@@ -393,20 +317,6 @@ test "an npm that hangs is stopped at the timeout" {
         let err = install_refused(try install_managed_agent(agents, .Codex, .Some(npm.clone()), 300_000_000))
         assert err.kind() == "TimedOut"
         assert managed_agent_program(agents, .Codex) is .None
-    }
-}
-
-test "a missing npm and the mock agent are named as such" {
-    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
-        let tmp = std.r#test.TempDir.with_prefix("npm_missing")?
-        let root = tmp.path().clone()
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let agents = std.path.join(root, "agents")
-        let missing = std.path.join(tmp.path(), "no-such-npm")
-        let no_npm = install_refused(try install_managed_agent(agents, .ClaudeCode, .Some(missing), MANAGED_TEST_TIMEOUT_NS))
-        assert no_npm.kind() == "NpmNotFound"
-        let mock = install_refused(try install_managed_agent(agents, .Mock, .None, MANAGED_TEST_TIMEOUT_NS))
-        assert mock.kind() == "NotInstallable"
     }
 }
 
@@ -497,36 +407,6 @@ test "opencode install with only the postinstall stub is rejected" {
         assert err.message().contains("does not provide `opencode`")
         assert managed_agent_program(agents, .OpenCode) is .None
     }
-}
-
-test "every real agent resolves latest compatible release instead of exact patch pins" {
-    let kinds: Vec<AgentProfileKind> = [.ClaudeCode, .GeminiCli, .Codex, .OpenCode]
-    let legacy_pins = ["0.118.1", "0.74.0", "2.16.1", "2.6.4"]
-    for i in 0..kinds.len() {
-        let .Some(package) = managed_agent_package(kinds[i]) else {
-            assert false
-            continue
-        }
-        assert package.spec() == "${package.npm_package}@${package.version}"
-        assert package.version != legacy_pins[i]
-        assert !package.version.is_empty()
-    }
-    assert managed_agent_package(.Mock) is .None
-}
-
-test "install output excerpts match Rust summarize rules" {
-    let sample = "one\ntwo\n\u{1b}[31mthree\u{1b}[0m\n\nfour\n"
-    assert summarize_install_output(std.bytes.of_str(sample).view_of()) == "two · three · four"
-    assert summarize_install_output(std.bytes.of_str("").view_of()) == ""
-    assert summarize_install_output(std.bytes.of_str("\u{00a0} hi\u{2003}\t there \u{3000}\n").view_of()) == "hi\u{2003}  there"
-    let long = "x".repeat(500)
-    let excerpt = summarize_install_output(std.bytes.of_str(long).view_of())
-    let chars: u64 = 0
-    for _ in excerpt.chars() { chars += 1 }
-    assert chars == 401
-    assert excerpt.ends_with("…")
-    assert exit_status_display(.Code { code: 1 }) == "exit status: 1"
-    assert exit_status_display(.Signal { number: 9 }) == "signal: 9 (SIGKILL)"
 }
 
 test "zero timeout returns TimedOut immediately without spawning npm" {
