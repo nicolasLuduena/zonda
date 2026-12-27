@@ -1606,3 +1606,106 @@ test "captions say where the words are before the clip of the film does" {
     assert view.timeline_offset == ms(4_000) && word_seek_target_tick(view, 3) == .Some(ms(4_500))
     assert view.can_cut && cut is .Ok(_)
 }
+
+/// Where a clip begins on the timeline, how long it is, where in its media it begins, and its speed; in ms.
+@derive(Copy)
+priv struct Piece { at: i64, long: i64, from: i64, num: i64 = 1, den: i64 = 1 }
+
+priv fn clips_of(pieces: [Piece], id: str, plain: zonda.doc.Clip) -> Vec<zonda.doc.Clip> fails { zonda.time.TimeError } {
+    let made: Vec<zonda.doc.Clip> = []
+    for one in pieces {
+        made.push(zonda.doc.Clip { id: "$id-${made.len()}", media_id: id.clone(), timeline_in: ms(one.at), duration: ms(one.long), source_in: ms(one.from), playback_rate: zonda.time.Rational.new(one.num, one.den)?, ..plain.clone() })
+    }
+    made
+}
+
+/// A film of ten seconds with these clips of the media `talk`, these captions, and these words, of which cuts took `cut`.
+priv fn film_of(media: [Piece], captions: [Piece], words: [(i64, i64)], cut: [(i64, i64)]) -> (zonda.doc.Project, Map<str, zonda.doc.TranscriptDocument>)
+    fails { zonda.doc.DocError, zonda.time.TimeError } {
+    let (project, docs) = film_of_talk(zonda.time.ZERO, zonda.time.ZERO, zonda.time.Rational.new(1, 1)?)?
+    let .Some(comp) = project.compositions.lookup("comp-reel") else { assert false; return (move project, move docs) }
+    let .Timed { timeline: old } = comp.body else { assert false; return (move project, move docs) }
+    let timeline = old.clone()
+    let plain = timeline.tracks[0].clips[0].clone()
+    timeline.tracks = [
+        zonda.doc.Track { id: "track-v", name: "Film", kind: .Video, visible: true, clips: clips_of(media, "talk", plain)? }
+        zonda.doc.Track { id: "track-c", name: "Captions", kind: .Caption, visible: true, clips: clips_of(captions, "tr-talk", plain)? }
+    ]
+    project.compositions.insert("comp-reel", zonda.doc.Composition { id: "comp-reel", name: "Launch Reel", body: .Timed { timeline: move timeline } })
+    let said: Vec<zonda.doc.TranscriptWord> = []
+    for (start, end) in words { said.push(zonda.doc.TranscriptWord { index: said.len().to_u32(), text: "word", start: ms(start), end: ms(end) }) }
+    let doc = zonda.doc.TranscriptDocument { schema_version: 1, id: "tr-talk", source_media_id: .Some("talk"), language: "en", words: move said }
+    let taken: Vec<zonda.time.TimeRange> = [zonda.time.TimeRange { start: ms(a), end: ms(b) } for (a, b) in cut]
+    project.transcripts.insert("tr-talk", zonda.doc.TranscriptAsset { cut_from_source: move taken, ..transcript_asset_from_doc(doc)? })
+    docs.insert("tr-talk", move doc)
+    (move project, move docs)
+}
+
+/// Where each word is, and `-` before one that can't be cut.
+priv fn places(project: zonda.doc.Project, docs: Map<str, zonda.doc.TranscriptDocument>) -> str {
+    let parts: Vec<str> = []
+    let i = 0u32
+    while pick_in(project, docs, i) is .Some((view, cut)) && i.to_u64() < view.words.len() {
+        assert view.can_cut == cut.is_ok()
+        parts.push("${if view.can_cut { "" } else { "-" }}${view.words[i.to_u64()].timeline_start.as_i64() / 705_600}")
+        i += 1
+    }
+    std.text.join(parts, " ")
+}
+
+priv fn talk() -> Vec<(i64, i64)> { [(0, 180), (200, 320), (340, 480), (500, 640)] }
+
+test "after cuts at the start of a clip without captions the other words are found and cut in the right place" {
+    let none: [Piece] = []
+    // As the engine leaves it: see its test "cuts remember what they took from the media".
+    for at in [0i64, 2_000] {
+        let (once, docs) = film_of([Piece { at, long: 820, from: 180 }], none, [(20, 140), (160, 300), (320, 460)], [(0, 180)])?
+        assert places(once, docs) == "${at + 20} ${at + 160} ${at + 320}"
+        let .Some((view, cut)) = pick_in(once, docs, 0) else { assert false; return }
+        assert view.timeline_offset == ms(at) && cut is .Ok(_)
+
+        let (twice, left) = film_of([Piece { at, long: 20, from: 180 }, Piece { at: at + 20, long: 680, from: 320 }], none, [(40, 180), (200, 340)], [(0, 180), (200, 320)])?
+        assert places(twice, left) == "${at + 40} ${at + 200}"
+    }
+    // Words on both sides of an earlier cut go together.
+    let (project, docs) = film_of([Piece { at: 0, long: 190, from: 0 }, Piece { at: 190, long: 680, from: 330 }], none, [(0, 180), (200, 340), (360, 500)], [(190, 330)])?
+    assert places(project, docs) == "0 200 360"
+    let all = try build_transcript_cut_transaction(project, docs, "comp-reel", "tr-talk", .DeleteSpans, WordSpanSelection.range(0, 1), zonda.time.ZERO, "Cut")
+    assert all is .Ok(_)
+}
+
+test "each clip of the same media says where its own words are, and one that can't be cut is refused" {
+    let none: [Piece] = []
+    let uncut: [(i64, i64)] = []
+    // The second half plays twice as fast; or later, after something else; or not at all.
+    let (fast, docs) = film_of([Piece { at: 0, long: 330, from: 0 }, Piece { at: 330, long: 500, from: 330, num: 2 }], none, talk(), uncut)?
+    assert places(fast, docs) == "0 200 -335 -415"
+    let (later, docs) = film_of([Piece { at: 0, long: 330, from: 0 }, Piece { at: 1_000, long: 670, from: 330 }], none, talk(), uncut)?
+    assert places(later, docs) == "0 200 1010 1170"
+    // What plays between the two isn't theirs to take.
+    let across = try build_transcript_cut_transaction(later, docs, "comp-reel", "tr-talk", .DeleteSpans, WordSpanSelection.range(1, 2), zonda.time.ZERO, "Cut")
+    assert across == .Err(.ClipTrimmedOrRetimed)
+    let (short, docs) = film_of([Piece { at: 0, long: 330, from: 0 }], none, talk(), uncut)?
+    assert places(short, docs) == "0 200 -340 -500"
+}
+
+test "captions that are trimmed or at another speed don't let a cut take something else" {
+    let none: [Piece] = []
+    let uncut: [(i64, i64)] = []
+    let (trimmed, docs) = film_of(none, [Piece { at: 1_000, long: 300, from: 340 }], talk(), uncut)?
+    assert places(trimmed, docs) == "-660 -860 1000 1160"
+    let (fast, docs) = film_of(none, [Piece { at: 1_000, long: 320, from: 0, num: 2 }], talk(), uncut)?
+    assert places(fast, docs) == "-1000 -1100 -1170 -1250"
+    // One caption per word has nothing in the pauses.
+    let (words, docs) = film_of(none, [Piece { at: 1_000, long: 180, from: 0 }, Piece { at: 1_200, long: 120, from: 200 }, Piece { at: 1_340, long: 140, from: 340 }], talk(), uncut)?
+    assert (try build_transcript_cut_transaction(words, docs, "comp-reel", "tr-talk", .DeleteSpans, WordSpanSelection.range(0, 2), ms(1_000), "Cut")) is .Ok(_)
+}
+
+test "a transcript file that doesn't name its media is held to the clips that the project names" {
+    let none: [Piece] = []
+    let uncut: [(i64, i64)] = []
+    let (project, docs) = film_of([Piece { at: 2_000, long: 700, from: 300 }], none, talk(), uncut)?
+    let .Some(doc) = docs.lookup("tr-talk") else { assert false; return }
+    docs.insert("tr-talk", zonda.doc.TranscriptDocument { source_media_id: .None, ..doc })
+    assert places(project, docs) == "-1700 -1900 2040 2200"
+}

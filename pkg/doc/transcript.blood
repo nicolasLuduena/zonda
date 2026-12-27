@@ -48,6 +48,9 @@ pub struct TranscriptAsset {
     pub size_bytes: u64
     pub word_count: u32
     pub duration: zonda.time.Ticks
+    /// What cuts took out of the source media, in ticks of the media itself, sorted and apart. A cut moves
+    /// the words together, so without this nobody could tell any more where in the media a word is said.
+    pub cut_from_source: Vec<zonda.time.TimeRange> = []
 }
 
 /// Reads `null` or returns false without consuming anything else.
@@ -398,6 +401,15 @@ pub fn TranscriptAsset.validate_structure(a: TranscriptAsset) fails { DocError }
             reason: "transcript duration must be strictly positive",
         }
     }
+    let field = "transcript.cut_from_source"
+    if a.cut_from_source.len() > MAX_TRANSCRIPT_WORDS { fail .InvalidField { field, reason: "too many cut ranges" } }
+    let after = zonda.time.Ticks.new(-1)
+    for range in a.cut_from_source.view_of() {
+        if range.start <= after || range.end <= range.start {
+            fail .InvalidField { field, reason: "cut ranges must be sorted, apart and of positive length" }
+        }
+        after = range.end
+    }
 }
 
 pub fn TranscriptAsset.validate(a: TranscriptAsset, media: Map<str, SmartMedia>) fails { DocError } {
@@ -617,6 +629,7 @@ pub fn decode_transcript_asset(mut r: JsonReader) -> TranscriptAsset fails { Doc
     let size_bytes: Option<u64> = .None
     let word_count: Option<u32> = .None
     let duration: Option<zonda.time.Ticks> = .None
+    let cut_from_source: Option<Vec<zonda.time.TimeRange>> = .None
     let first = true
     while r.next_key(first)? is .Some(key) {
         first = false
@@ -654,6 +667,18 @@ pub fn decode_transcript_asset(mut r: JsonReader) -> TranscriptAsset fails { Doc
                 if duration is .Some(_) { fail malformed(.Data, "duplicate field `duration`") }
                 duration = .Some(zonda.time.Ticks.new(doc_json_read_i64(mut r)?))
             },
+            "cut_from_source" => {
+                if cut_from_source is .Some(_) { fail malformed(.Data, "duplicate field `cut_from_source`") }
+                r.begin_array()?
+                let list: Vec<zonda.time.TimeRange> = []
+                let first_range = true
+                while r.next_elem(first_range)? {
+                    first_range = false
+                    if list.len() >= MAX_TRANSCRIPT_WORDS { fail malformed(.Data, "too many elements in `cut_from_source`") }
+                    list.push(decode_cut_range(mut r)?)
+                }
+                cut_from_source = .Some(move list)
+            },
             _ => fail malformed(.Data, "unknown field `$key`"),
         }
     }
@@ -673,7 +698,32 @@ pub fn decode_transcript_asset(mut r: JsonReader) -> TranscriptAsset fails { Doc
         size_bytes: sizev,
         word_count: wcv,
         duration: durv,
+        cut_from_source: cut_from_source ?? [],
     }
+}
+
+priv fn decode_cut_range(mut r: JsonReader) -> zonda.time.TimeRange fails { DocError } {
+    r.begin_object()?
+    let start: Option<zonda.time.Ticks> = .None
+    let end: Option<zonda.time.Ticks> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "start" => {
+                if start is .Some(_) { fail malformed(.Data, "duplicate field `start`") }
+                start = .Some(zonda.time.Ticks.new(doc_json_read_i64(mut r)?))
+            },
+            "end" => {
+                if end is .Some(_) { fail malformed(.Data, "duplicate field `end`") }
+                end = .Some(zonda.time.Ticks.new(doc_json_read_i64(mut r)?))
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(from) = start else { fail malformed(.Data, "missing field `start`") }
+    let .Some(to) = end else { fail malformed(.Data, "missing field `end`") }
+    zonda.time.TimeRange { start: from, end: to }
 }
 
 pub fn write_transcript_asset(a: TranscriptAsset, mut w: std.json.Writer) {
@@ -688,6 +738,18 @@ pub fn write_transcript_asset(a: TranscriptAsset, mut w: std.json.Writer) {
     w.field_u64("size_bytes", a.size_bytes)
     w.field_u64("word_count", a.word_count.to_u64())
     w.field_i64("duration", a.duration.as_i64())
+    // Only where there was a cut, so that every other project file stays as it is.
+    if !a.cut_from_source.is_empty() {
+        w.key("cut_from_source")
+        w.begin_array()
+        for range in a.cut_from_source.view_of() {
+            w.begin_object()
+            w.field_i64("start", range.start.as_i64())
+            w.field_i64("end", range.end.as_i64())
+            w.end_object()
+        }
+        w.end_array()
+    }
     w.end_object()
 }
 
