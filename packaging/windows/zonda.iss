@@ -172,6 +172,6 @@ end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
-  if CurUninstallStep = ssPostUninstall then
+  if CurUninstallStep = usPostUninstall then
     RemoveDirFromUserPath(ExpandConstant('{app}\bin'));
 end;
