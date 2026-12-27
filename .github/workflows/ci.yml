@@ -24,6 +24,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       pure: ${{ steps.detect.outputs.pure }}
+      lint_ratchet: ${{ steps.detect.outputs.lint_ratchet }}
       apps_media: ${{ steps.detect.outputs.apps_media }}
       apps_kit: ${{ steps.detect.outputs.apps_kit }}
       apps_daemon_cli: ${{ steps.detect.outputs.apps_daemon_cli }}
@@ -116,6 +117,57 @@ jobs:
         run: |
           export ZONDA_DAEMON_BIN=$GITHUB_WORKSPACE/out/zondad ZONDA_MOCK_ACP_BIN=$GITHUB_WORKSPACE/out/zonda-mock-acp
           ../tools/blood test --slowest 10
+
+  lint-ratchet:
+    name: Apps check and lint ratchet
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.lint_ratchet != 'false' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - name: Check all apps packages
+        run: |
+          set -euo pipefail
+          mapfile -t APPS < <(git ls-files 'apps/*/package.blood' | sed 's|/package\.blood$||' | sort -u)
+          tools/blood check "${APPS[@]}"
+      - name: Enforce merge-base lint ratchet (pkg and apps)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MG_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "push" ]; then
+            echo "lint-ratchet: push event; skipping merge-base ratchet (enforced on PRs and merge_group)."
+            exit 0
+          fi
+          base=""
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if [ -n "$PR_HEAD_SHA" ] \
+              && [ "$(git rev-parse --verify --quiet HEAD^2 2>/dev/null || true)" = "$PR_HEAD_SHA" ] \
+              && [ -z "$(git rev-parse --verify --quiet HEAD^3 2>/dev/null || true)" ] \
+              && head_p1=$(git rev-parse --verify --quiet HEAD^1 2>/dev/null); then
+              base="$head_p1"
+            elif [ -n "$BASE_REF" ] && git rev-parse --verify --quiet "origin/${BASE_REF}^{commit}" >/dev/null 2>&1; then
+              base="origin/${BASE_REF}"
+            else
+              base="$PR_BASE_SHA"
+            fi
+          elif [ "$EVENT_NAME" = "merge_group" ]; then
+            base="$MG_BASE_SHA"
+          fi
+          if [ -z "$base" ]; then
+            echo "::error::lint-ratchet could not determine base commit for event '$EVENT_NAME'" >&2
+            exit 2
+          fi
+          tools/ratchet-lint --base "$base" --workspace root
 
   apps-media:
     name: Apps (media)
@@ -656,6 +708,7 @@ jobs:
       - changes
       - build-linux-test-bins
       - pure
+      - lint-ratchet
       - apps-media
       - apps-kit
       - apps-daemon-cli
@@ -671,6 +724,7 @@ jobs:
           CHANGES_RESULT: ${{ needs.changes.result }}
           BUILD_LINUX_TEST_BINS_RESULT: ${{ needs.build-linux-test-bins.result }}
           PURE_RESULT: ${{ needs.pure.result }}
+          LINT_RATCHET_RESULT: ${{ needs.lint-ratchet.result }}
           APPS_MEDIA_RESULT: ${{ needs.apps-media.result }}
           APPS_KIT_RESULT: ${{ needs.apps-kit.result }}
           APPS_DAEMON_CLI_RESULT: ${{ needs.apps-daemon-cli.result }}
@@ -691,6 +745,7 @@ jobs:
           for pair in \
             "build-linux-test-bins:$BUILD_LINUX_TEST_BINS_RESULT" \
             "pure:$PURE_RESULT" \
+            "lint-ratchet:$LINT_RATCHET_RESULT" \
             "apps-media:$APPS_MEDIA_RESULT" \
             "apps-kit:$APPS_KIT_RESULT" \
             "apps-daemon-cli:$APPS_DAEMON_CLI_RESULT" \

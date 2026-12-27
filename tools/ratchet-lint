@@ -1,0 +1,1143 @@
+#!/usr/bin/env python3
+"""Merge-base `blood lint` multiset diff ratchet for Zonda.
+
+Compares `blood lint --json` findings (both warnings and advice) between
+`merge-base(HEAD, --base)` and the current working tree (or `--head`) across
+touched Zonda packages (excluding `vendor/` and `pkg/vendor/`).
+
+Ratchet invariants:
+  - Findings are compared as multisets keyed on `(rule, file, def_name, severity)`.
+  - Git file renames (`git diff --find-renames`) map baseline paths to head paths so
+    renaming or moving a file preserves baseline credit.
+  - Line/column shifts do not affect the key and never cause false positives.
+  - Deleting an existing finding in one `(rule, file, def_name, severity)` bucket
+    never grants budget to introduce a new finding in another bucket.
+  - Both `warning` and `advice` findings are enforced.
+
+Exit codes:
+  0  No newly introduced findings (or no touched Zonda `.blood` packages)
+  1  One or more newly introduced findings detected
+  2  Usage, git, tool, or `blood lint` refusal/parse error
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import dataclasses
+import json
+import os
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+GIT_REPO_ENV_OVERRIDES = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+)
+
+LINT_CONFIG_ALLOWED_KEYS = frozenset({"allow", "affine", "lexicon", "cache_keys"})
+
+
+@dataclasses.dataclass(frozen=True)
+class LintConfig:
+    allow: frozenset[str] = frozenset()
+    affine: frozenset[str] = frozenset()
+    lexicon: bool = False
+    cache_keys: bool = False
+
+
+class RatchetError(Exception):
+    """Operational error (usage, git, I/O, or compiler refusal); maps to exit code 2."""
+
+
+@dataclasses.dataclass(frozen=True)
+class LintFinding:
+    rule: str
+    severity: str
+    file: str
+    def_name: str
+    line: int = 0
+    col: int = 0
+    message: str = ""
+    suggestion: str = ""
+
+
+@dataclasses.dataclass(frozen=True)
+class Regression:
+    rule: str
+    severity: str
+    file: str
+    def_name: str
+    occurrence: int
+    line: int
+    col: int
+    message: str
+    suggestion: str = ""
+
+
+@dataclasses.dataclass(frozen=True)
+class RatchetReport:
+    base_sha: str
+    head_label: str
+    workspace: str
+    packages: tuple[str, ...]
+    base_total: int
+    head_total: int
+    added: int
+    resolved: int
+    regressions: tuple[Regression, ...]
+    base_skipped: bool = False
+    config_weakenings: tuple[str, ...] = ()
+
+    @property
+    def passed(self) -> bool:
+        return self.added == 0 and len(self.config_weakenings) == 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "status": "pass" if self.passed else "fail",
+            "base_sha": self.base_sha,
+            "head_label": self.head_label,
+            "workspace": self.workspace,
+            "packages": list(self.packages),
+            "base_total": self.base_total,
+            "head_total": self.head_total,
+            "added": self.added,
+            "resolved": self.resolved,
+            "base_skipped": self.base_skipped,
+            "config_weakenings": list(self.config_weakenings),
+            "regressions": [dataclasses.asdict(r) for r in self.regressions],
+        }
+
+
+def parse_lint_config(raw: str | bytes, *, label: str = "blood-lint.json") -> LintConfig:
+    """Parse and validate a `blood-lint.json` configuration file."""
+    if isinstance(raw, bytes):
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise RatchetError(f"{label}: invalid UTF-8: {exc}") from exc
+    else:
+        text = raw
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        raise RatchetError(f"{label}: invalid JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise RatchetError(f"{label}: expected a JSON object")
+
+    unknown = sorted(set(data.keys()) - LINT_CONFIG_ALLOWED_KEYS)
+    if unknown:
+        raise RatchetError(f"{label}: unknown key(s): {', '.join(unknown)}")
+
+    def _parse_str_list(key: str) -> frozenset[str]:
+        val = data.get(key)
+        if val is None:
+            return frozenset()
+        if not isinstance(val, list) or not all(isinstance(x, str) and x for x in val):
+            raise RatchetError(f"{label}: '{key}' must be a list of non-empty strings")
+        return frozenset(val)
+
+    def _parse_bool(key: str) -> bool:
+        val = data.get(key)
+        if val is None:
+            return False
+        if not isinstance(val, bool):
+            raise RatchetError(f"{label}: '{key}' must be a boolean")
+        return val
+
+    return LintConfig(
+        allow=_parse_str_list("allow"),
+        affine=_parse_str_list("affine"),
+        lexicon=_parse_bool("lexicon"),
+        cache_keys=_parse_bool("cache_keys"),
+    )
+
+
+def detect_config_weakenings(
+    rel_path: str,
+    base_cfg: LintConfig | None,
+    head_cfg: LintConfig | None,
+) -> list[str]:
+    """Return human-readable descriptions of any lint-config weakenings from BASE to HEAD."""
+    reasons: list[str] = []
+    if base_cfg is not None and head_cfg is None:
+        reasons.append(f"{rel_path}: deleted lint config file")
+        return reasons
+    if head_cfg is None:
+        return reasons
+
+    eff_base = base_cfg if base_cfg is not None else LintConfig()
+    added_allow = sorted(head_cfg.allow - eff_base.allow)
+    if added_allow:
+        reasons.append(f'{rel_path}: added rule(s) to "allow": {", ".join(added_allow)}')
+    added_affine = sorted(head_cfg.affine - eff_base.affine)
+    if added_affine:
+        reasons.append(f'{rel_path}: added declaration(s) to "affine": {", ".join(added_affine)}')
+    if eff_base.lexicon and not head_cfg.lexicon:
+        reasons.append(f'{rel_path}: disabled "lexicon" (was true)')
+    if eff_base.cache_keys and not head_cfg.cache_keys:
+        reasons.append(f'{rel_path}: disabled "cache_keys" (was true)')
+    return reasons
+
+
+def normalize_rel_path(path: str) -> str:
+    """Normalize a repository-relative path to POSIX separators with no leading `./`."""
+    norm = path.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm
+
+
+def parse_lint_json(
+    raw: str | bytes,
+    *,
+    label: str = "blood lint",
+    file_prefix: str = "",
+) -> tuple[int, list[LintFinding]]:
+    """Parse and validate a `blood lint --json` payload.
+
+    Returns `(warning_count, findings)` containing both warnings and advice.
+    Raises `RatchetError` on malformed JSON, compiler refusal payloads, or mismatched counters.
+    """
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError) as exc:
+        raise RatchetError(f"{label}: invalid JSON output: {exc}") from exc
+
+    if not isinstance(data, dict):
+        raise RatchetError(f"{label}: expected a JSON object")
+
+    if data.get("ok") is False:
+        stage = str(data.get("stage") or "").strip()
+        prefix = f"{label}: blood {stage} refused" if stage else f"{label}: blood refused"
+        diags = data.get("diagnostics")
+        if isinstance(diags, list):
+            for item in diags:
+                if isinstance(item, str) and item.strip():
+                    first = next((ln.strip() for ln in item.splitlines() if ln.strip()), "")
+                    if first:
+                        raise RatchetError(f"{prefix}: {first}")
+        err_kind = str(data.get("error") or "").strip()
+        msg = str(data.get("message") or "").strip()
+        if err_kind and msg:
+            raise RatchetError(f"{prefix} ({err_kind}): {msg}")
+        if msg:
+            raise RatchetError(f"{prefix}: {msg}")
+        if err_kind:
+            raise RatchetError(f"{prefix} ({err_kind})")
+        raise RatchetError(prefix)
+
+    raw_findings = data.get("findings")
+    if not isinstance(raw_findings, list):
+        raise RatchetError(f"{label}: missing 'findings' array")
+
+    findings: list[LintFinding] = []
+    warnings = 0
+    advices = 0
+    norm_prefix = normalize_rel_path(file_prefix).rstrip("/")
+
+    for idx, item in enumerate(raw_findings):
+        loc = f"{label} findings[{idx}]"
+        if not isinstance(item, dict):
+            raise RatchetError(f"{loc}: must be a JSON object")
+        rule = item.get("rule")
+        if not isinstance(rule, str) or not rule:
+            raise RatchetError(f"{loc}: 'rule' must be a non-empty string")
+        sev_raw = item.get("severity")
+        if not isinstance(sev_raw, str):
+            raise RatchetError(f"{loc}: 'severity' must be a string")
+        sev = sev_raw.lower()
+        if sev == "warning":
+            warnings += 1
+        elif sev == "advice":
+            advices += 1
+        else:
+            raise RatchetError(f"{loc}: unsupported severity {sev_raw!r}")
+
+        def_name = item.get("def_name") or ""
+        if not isinstance(def_name, str):
+            raise RatchetError(f"{loc}: 'def_name' must be a string")
+        message = item.get("message") or ""
+        if not isinstance(message, str):
+            raise RatchetError(f"{loc}: 'message' must be a string")
+        suggestion = item.get("suggestion") or ""
+        if not isinstance(suggestion, str):
+            raise RatchetError(f"{loc}: 'suggestion' must be a string")
+
+        file_path = ""
+        line = 0
+        col = 0
+        span = item.get("span")
+        if span is not None:
+            if not isinstance(span, dict):
+                raise RatchetError(f"{loc}.span: must be an object or null")
+            raw_file = span.get("file") or ""
+            if not isinstance(raw_file, str):
+                raise RatchetError(f"{loc}.span.file: must be a string")
+            file_path = normalize_rel_path(raw_file)
+            if file_path and norm_prefix and not file_path.startswith(f"{norm_prefix}/"):
+                file_path = f"{norm_prefix}/{file_path}"
+            raw_line = span.get("line")
+            if raw_line is not None:
+                if not isinstance(raw_line, int) or isinstance(raw_line, bool) or raw_line < 0:
+                    raise RatchetError(f"{loc}.span.line: must be a non-negative int")
+                line = raw_line
+            raw_col = span.get("col")
+            if raw_col is not None:
+                if not isinstance(raw_col, int) or isinstance(raw_col, bool) or raw_col < 0:
+                    raise RatchetError(f"{loc}.span.col: must be a non-negative int")
+                col = raw_col
+
+        findings.append(
+            LintFinding(
+                rule=rule,
+                severity=sev,
+                file=file_path,
+                def_name=def_name,
+                line=line,
+                col=col,
+                message=message,
+                suggestion=suggestion,
+            )
+        )
+
+    for key, expected in (
+        ("count", len(findings)),
+        ("warnings", warnings),
+        ("advice", advices),
+    ):
+        val = data.get(key)
+        if val is not None:
+            if not isinstance(val, int) or isinstance(val, bool) or val != expected:
+                raise RatchetError(
+                    f"{label}: counter '{key}' ({val!r}) does not match findings ({expected})"
+                )
+
+    return warnings, findings
+
+
+def diff_findings(
+    base: list[LintFinding],
+    head: list[LintFinding],
+    renames: dict[str, str] | None = None,
+) -> tuple[int, int, list[Regression]]:
+    """Compare BASE and HEAD findings as per-`(rule, file, def_name, severity)` multisets.
+
+    `renames` maps normalized BASE file paths to normalized HEAD file paths so renamed
+    files preserve baseline credit. Line and column shifts are ignored. Deleting a finding
+    in one bucket never offsets adding a finding in another bucket.
+
+    Returns `(added, resolved, regressions)` where `len(regressions) == added`.
+    """
+    rename_map: dict[str, str] = {}
+    if renames:
+        for old_p, new_p in renames.items():
+            rename_map[normalize_rel_path(old_p)] = normalize_rel_path(new_p)
+
+    BucketKey = tuple[str, str, str, str]
+
+    base_counts: collections.Counter[BucketKey] = collections.Counter()
+    base_msgs: collections.Counter[tuple[BucketKey, str]] = collections.Counter()
+    for bf in base:
+        norm_file = normalize_rel_path(bf.file)
+        mapped_file = rename_map.get(norm_file, norm_file)
+        key: BucketKey = (bf.rule, mapped_file, bf.def_name, bf.severity.lower())
+        base_counts[key] += 1
+        base_msgs[(key, bf.message)] += 1
+
+    head_by_bucket: dict[BucketKey, list[LintFinding]] = collections.defaultdict(list)
+    head_counts: collections.Counter[BucketKey] = collections.Counter()
+    for hf in head:
+        norm_file = normalize_rel_path(hf.file)
+        sev = hf.severity.lower()
+        key = (hf.rule, norm_file, hf.def_name, sev)
+        head_counts[key] += 1
+        head_by_bucket[key].append(
+            LintFinding(
+                rule=hf.rule,
+                severity=sev,
+                file=norm_file,
+                def_name=hf.def_name,
+                line=hf.line,
+                col=hf.col,
+                message=hf.message,
+                suggestion=hf.suggestion,
+            )
+        )
+
+    added = 0
+    resolved = 0
+    for key, hc in head_counts.items():
+        bc = base_counts.get(key, 0)
+        if hc > bc:
+            added += hc - bc
+    for key, bc in base_counts.items():
+        hc = head_counts.get(key, 0)
+        if bc > hc:
+            resolved += bc - hc
+
+    regressions: list[Regression] = []
+    if added > 0:
+        for key in sorted(head_by_bucket.keys()):
+            hc = head_counts[key]
+            bc = base_counts.get(key, 0)
+            delta = hc - bc
+            if delta <= 0:
+                continue
+
+            items = sorted(
+                head_by_bucket[key],
+                key=lambda f: (f.file, f.line, f.col, f.rule, f.def_name, f.severity, f.message),
+            )
+
+            # Pass 1: consume HEAD items whose exact message existed in BASE so we report
+            # newly added messages even when inserted at an earlier line in the same def.
+            matched_indices: set[int] = set()
+            for idx, item in enumerate(items):
+                mk = (key, item.message)
+                if base_msgs[mk] > 0:
+                    base_msgs[mk] -= 1
+                    matched_indices.add(idx)
+
+            # Pass 2: report up to `delta` unmatched items (preserving deterministic 1-based
+            # occurrence ordinals within the bucket).
+            picked = 0
+            for idx, item in enumerate(items):
+                if idx in matched_indices:
+                    continue
+                regressions.append(
+                    Regression(
+                        rule=item.rule,
+                        severity=item.severity,
+                        file=item.file,
+                        def_name=item.def_name,
+                        occurrence=idx + 1,
+                        line=item.line,
+                        col=item.col,
+                        message=item.message,
+                        suggestion=item.suggestion,
+                    )
+                )
+                picked += 1
+                if picked == delta:
+                    break
+
+    regressions.sort(
+        key=lambda r: (r.file, r.line, r.col, r.severity, r.rule, r.def_name, r.occurrence, r.message)
+    )
+    return added, resolved, regressions
+
+
+def _run_git(repo_root: Path, args: list[str], *, binary: bool = False) -> subprocess.CompletedProcess[Any]:
+    cmd = ["git", "-C", str(repo_root), *args]
+    try:
+        return subprocess.run(cmd, capture_output=True, text=not binary)
+    except OSError as exc:
+        raise RatchetError(f"failed to run git: {exc}") from exc
+
+
+def _split_nul(data: bytes) -> list[str]:
+    if not data:
+        return []
+    parts = data.split(b"\x00")
+    if parts and parts[-1] == b"":
+        parts.pop()
+    return [p.decode("utf-8", errors="surrogateescape") for p in parts]
+
+
+def resolve_repo_root(explicit_root: Path | None) -> Path:
+    start = explicit_root or Path.cwd()
+    res = _run_git(start, ["rev-parse", "--show-toplevel"])
+    if res.returncode != 0 or not res.stdout.strip():
+        detail = (res.stderr or res.stdout).strip()
+        raise RatchetError(f"not inside a git repository ({start}): {detail}")
+    return Path(res.stdout.strip()).resolve()
+
+
+def resolve_commit(repo_root: Path, rev: str) -> str:
+    res = _run_git(repo_root, ["rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}"])
+    if res.returncode != 0 or not res.stdout.strip():
+        raise RatchetError(f"cannot resolve commit ref {rev!r}")
+    return res.stdout.strip()
+
+
+def resolve_merge_base(repo_root: Path, base_ref: str, head_oid: str) -> str:
+    base_oid = resolve_commit(repo_root, base_ref)
+    res = _run_git(repo_root, ["merge-base", base_oid, head_oid])
+    if res.returncode != 0 or not res.stdout.strip():
+        detail = (res.stderr or res.stdout).strip()
+        raise RatchetError(f"git merge-base {base_ref!r} {head_oid[:12]} failed: {detail}")
+    return res.stdout.strip()
+
+
+def collect_git_changes(
+    repo_root: Path,
+    base_sha: str,
+    head_rev: str | None,
+) -> tuple[list[str], dict[str, str]]:
+    """Return `(changed_paths, renames)` between `base_sha` and `head_rev` (or live worktree)."""
+    args = [
+        "--literal-pathspecs",
+        "-c",
+        "core.quotepath=false",
+        "diff",
+        "--name-status",
+        "--find-renames",
+        "--no-ext-diff",
+        "--no-textconv",
+        "-z",
+        base_sha,
+    ]
+    if head_rev is not None:
+        args.append(head_rev)
+
+    res = _run_git(repo_root, args, binary=True)
+    if res.returncode != 0:
+        detail = res.stderr.decode("utf-8", errors="replace").strip()
+        raise RatchetError(f"git diff --name-status failed: {detail}")
+
+    tokens = _split_nul(res.stdout)
+    changed: list[str] = []
+    renames: dict[str, str] = {}
+
+    i = 0
+    while i < len(tokens):
+        status = tokens[i]
+        i += 1
+        if not status or i >= len(tokens):
+            raise RatchetError("truncated git diff --name-status output")
+        code = status[0]
+        if code in ("R", "C"):
+            if i + 1 >= len(tokens):
+                raise RatchetError("truncated rename/copy record in git diff --name-status")
+            old_p = normalize_rel_path(tokens[i])
+            new_p = normalize_rel_path(tokens[i + 1])
+            i += 2
+            changed.append(old_p)
+            changed.append(new_p)
+            if code == "R":
+                renames[old_p] = new_p
+        else:
+            path = normalize_rel_path(tokens[i])
+            i += 1
+            changed.append(path)
+
+    if head_rev is None:
+        unt = _run_git(
+            repo_root,
+            [
+                "--literal-pathspecs",
+                "-c",
+                "core.quotepath=false",
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "-z",
+            ],
+            binary=True,
+        )
+        if unt.returncode != 0:
+            detail = unt.stderr.decode("utf-8", errors="replace").strip()
+            raise RatchetError(f"git ls-files --others failed: {detail}")
+        for p in _split_nul(unt.stdout):
+            changed.append(normalize_rel_path(p))
+
+    return sorted(set(changed)), renames
+
+
+def package_for_path(path: str, workspace: str) -> str | None:
+    """Map a repo-relative `.blood` path to its Zonda package dir, or None if outside scope.
+
+    Excludes `vendor/**`, `pkg/vendor/**`, and root manifests.
+    """
+    norm = normalize_rel_path(path)
+    if not norm.endswith(".blood"):
+        return None
+    parts = norm.split("/")
+    if len(parts) < 3:
+        return None
+    top, pkg = parts[0], parts[1]
+    if top == "vendor":
+        return None
+    if top == "pkg":
+        if pkg == "vendor":
+            return None
+        return f"pkg/{pkg}"
+    if top == "apps":
+        if workspace == "pkg":
+            return None
+        return f"apps/{pkg}"
+    return None
+
+
+def normalize_explicit_package(raw: str, workspace: str) -> str:
+    norm = normalize_rel_path(raw).rstrip("/")
+    if not norm:
+        raise RatchetError("empty package name in --packages")
+    if workspace == "pkg":
+        if norm.startswith("apps/"):
+            raise RatchetError(f"--packages {raw!r} is outside --workspace pkg")
+        if not norm.startswith("pkg/"):
+            norm = f"pkg/{norm}"
+        if norm == "pkg/vendor" or norm.startswith("pkg/vendor/"):
+            raise RatchetError(f"refusing vendored package {raw!r}")
+        return norm
+    parts = norm.split("/")
+    if len(parts) != 2 or parts[0] not in ("pkg", "apps") or (parts[0] == "pkg" and parts[1] == "vendor"):
+        raise RatchetError(
+            f"invalid package {raw!r} for --workspace root (expected pkg/<name> or apps/<name>)"
+        )
+    return norm
+
+
+def discover_all_packages(checkout: Path, workspace: str) -> list[str]:
+    """Return all sorted non-vendor Zonda packages present in `checkout` for `workspace`."""
+    found: list[str] = []
+    tops = ("pkg",) if workspace == "pkg" else ("pkg", "apps")
+    for top in tops:
+        base = checkout / top
+        if not base.is_dir():
+            continue
+        for manifest in sorted(base.glob("*/package.blood")):
+            pkg = manifest.parent.name
+            if top == "pkg" and pkg == "vendor":
+                continue
+            found.append(f"{top}/{pkg}")
+    return sorted(set(found))
+
+
+def _read_git_blob_text(repo_root: Path, rev: str, rel_path: str) -> str | None:
+    """Read a regular-file blob at `rev:rel_path`, or return None if absent."""
+    tree = _run_git(
+        repo_root,
+        ["--literal-pathspecs", "ls-tree", "-z", rev, "--", rel_path],
+        binary=True,
+    )
+    if tree.returncode != 0:
+        detail = tree.stderr.decode("utf-8", errors="replace").strip()
+        raise RatchetError(f"git ls-tree {rev}:{rel_path} failed: {detail}")
+    entries = _split_nul(tree.stdout)
+    if not entries:
+        return None
+    header = entries[0].split("\t", 1)[0]
+    mode = header.split(" ", 1)[0]
+    if mode not in ("100644", "100755"):
+        raise RatchetError(f"{rev}:{rel_path}: expected a regular file (git mode {mode})")
+    blob = _run_git(repo_root, ["cat-file", "blob", f"{rev}:{rel_path}"], binary=True)
+    if blob.returncode != 0:
+        detail = blob.stderr.decode("utf-8", errors="replace").strip()
+        raise RatchetError(f"git cat-file blob {rev}:{rel_path} failed: {detail}")
+    try:
+        return blob.stdout.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise RatchetError(f"{rev}:{rel_path}: invalid UTF-8: {exc}") from exc
+
+
+def _read_worktree_text(repo_root: Path, rel_path: str) -> str | None:
+    """Read a regular file from the live worktree (refusing symlinks/dirs), or None if absent."""
+    full = repo_root / rel_path
+    try:
+        st = os.lstat(full)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise RatchetError(f"{rel_path}: stat failed: {exc}") from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise RatchetError(f"{rel_path}: expected a regular file (refusing symlink or directory)")
+    try:
+        return full.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise RatchetError(f"{rel_path}: read failed: {exc}") from exc
+
+
+def check_lint_configs(
+    repo_root: Path,
+    base_sha: str,
+    head_oid: str | None,
+    workspace: str,
+) -> tuple[list[str], dict[str, str | None]]:
+    """Inspect lint config files between BASE and HEAD.
+
+    Returns `(weakenings, changed_head_raws)` where `changed_head_raws` maps every
+    changed lint config path to its HEAD text (or None if deleted).
+    """
+    config_paths = ("pkg/blood-lint.json",) if workspace == "pkg" else ("blood-lint.json", "pkg/blood-lint.json")
+    weakenings: list[str] = []
+    changed_head_raws: dict[str, str | None] = {}
+
+    for rel_path in config_paths:
+        base_raw = _read_git_blob_text(repo_root, base_sha, rel_path)
+        head_raw = (
+            _read_git_blob_text(repo_root, head_oid, rel_path)
+            if head_oid is not None
+            else _read_worktree_text(repo_root, rel_path)
+        )
+        if base_raw == head_raw:
+            continue
+        base_cfg = (
+            parse_lint_config(base_raw, label=f"{base_sha[:10]}:{rel_path}")
+            if base_raw is not None
+            else None
+        )
+        head_cfg = (
+            parse_lint_config(head_raw, label=rel_path)
+            if head_raw is not None
+            else None
+        )
+        changed_head_raws[rel_path] = head_raw
+        weakenings.extend(detect_config_weakenings(rel_path, base_cfg, head_cfg))
+
+    return weakenings, changed_head_raws
+
+
+def existing_packages(checkout: Path, packages: list[str]) -> list[str]:
+    """Return sorted subset of `packages` that exist with a `package.blood` in `checkout`."""
+    found: list[str] = []
+    for pkg in packages:
+        if (checkout / pkg / "package.blood").is_file():
+            found.append(pkg)
+    return sorted(set(found))
+
+
+def run_blood_lint(
+    *,
+    repo_root: Path,
+    checkout: Path,
+    workspace: str,
+    packages: list[str],
+    blood_bin: Path | None,
+    blood_db: Path | None,
+    label: str,
+) -> list[LintFinding]:
+    """Run `blood lint --json` on `packages` inside `checkout` and return parsed findings."""
+    if not packages:
+        return []
+
+    if workspace == "pkg":
+        cwd = checkout / "pkg"
+        operands = [p.removeprefix("pkg/") for p in packages]
+        file_prefix = "pkg/"
+    else:
+        cwd = checkout
+        operands = ["workspace.blood", *packages]
+        file_prefix = ""
+
+    if blood_bin is not None:
+        cmd = [str(blood_bin), "lint", "--json", *operands]
+    else:
+        default_blood = repo_root / "tools" / "blood"
+        heavy = repo_root / "tools" / "heavy"
+        if heavy.is_file() and os.access(heavy, os.X_OK):
+            cmd = [str(heavy), str(default_blood), "lint", "--json", *operands]
+        else:
+            cmd = [str(default_blood), "lint", "--json", *operands]
+
+    env = os.environ.copy()
+    if workspace == "pkg":
+        env["ZONDA_BLOOD_PURE"] = "1"
+    if blood_db is not None:
+        blood_db.parent.mkdir(parents=True, exist_ok=True)
+        env["BLOOD_DB"] = str(blood_db)
+
+    try:
+        res = subprocess.run(cmd, cwd=str(cwd), env=env, capture_output=True, text=True)
+    except OSError as exc:
+        raise RatchetError(f"{label}: failed to execute {cmd[0]}: {exc}") from exc
+
+    if not res.stdout.strip():
+        detail = res.stderr.strip() or f"exit code {res.returncode}"
+        raise RatchetError(f"{label}: blood lint produced no JSON output ({detail})")
+
+    warnings, findings = parse_lint_json(
+        res.stdout,
+        label=label,
+        file_prefix=file_prefix,
+    )
+    rc_ok = (res.returncode == 0 and warnings == 0) or (res.returncode == 1 and warnings > 0)
+    if not rc_ok:
+        detail = res.stderr.strip()
+        suffix = f": {detail}" if detail else ""
+        raise RatchetError(
+            f"{label}: blood lint exited {res.returncode} with {warnings} warning(s) "
+            f"(expected 0 with 0 warnings or 1 with >=1 warning){suffix}"
+        )
+    return findings
+
+
+class _TempWorktree:
+    """Context manager owning a detached git worktree and scratch directory."""
+
+    def __init__(self, repo_root: Path) -> None:
+        self.repo_root = repo_root
+        self.tmp_dir: Path | None = None
+        self.wt_path: Path | None = None
+        self.registered = False
+        self._prev_sigterm: Any = None
+        self._prev_sigint: Any = None
+
+    def __enter__(self) -> "_TempWorktree":
+        self.tmp_dir = Path(tempfile.mkdtemp(prefix="zonda-ratchet-lint-"))
+        self.wt_path = self.tmp_dir / "wt"
+
+        def _handle_signal(signum: int, _frame: Any) -> None:
+            # Only raise SystemExit here so subprocess.run kills and reaps any active
+            # child process before __exit__ removes the temporary worktree and db dir.
+            raise SystemExit(128 + signum)
+
+        self._prev_sigterm = signal.signal(signal.SIGTERM, _handle_signal)
+        self._prev_sigint = signal.signal(signal.SIGINT, _handle_signal)
+        return self
+
+    def checkout(self, rev: str, label: str) -> Path:
+        assert self.wt_path is not None
+        if not self.registered:
+            res = _run_git(
+                self.repo_root,
+                ["worktree", "add", "--detach", "--quiet", str(self.wt_path), rev],
+            )
+            if self.wt_path.exists():
+                self.registered = True
+            if res.returncode != 0:
+                detail = (res.stderr or res.stdout).strip()
+                raise RatchetError(f"git worktree add ({label}) failed: {detail}")
+            return self.wt_path
+
+        res = _run_git(self.wt_path, ["checkout", "--detach", "--force", "--quiet", rev])
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout).strip()
+            raise RatchetError(f"git checkout ({label}) failed: {detail}")
+        clean = _run_git(self.wt_path, ["clean", "-fdxq"])
+        if clean.returncode != 0:
+            detail = (clean.stderr or clean.stdout).strip()
+            raise RatchetError(f"git clean ({label}) failed: {detail}")
+        return self.wt_path
+
+    def cleanup(self) -> None:
+        if self.registered and self.wt_path is not None:
+            _run_git(self.repo_root, ["worktree", "remove", "--force", str(self.wt_path)])
+            self.registered = False
+        if self.tmp_dir is not None and self.tmp_dir.exists():
+            shutil.rmtree(self.tmp_dir, ignore_errors=True)
+            self.tmp_dir = None
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        try:
+            self.cleanup()
+        finally:
+            if self._prev_sigterm is not None:
+                signal.signal(signal.SIGTERM, self._prev_sigterm)
+            if self._prev_sigint is not None:
+                signal.signal(signal.SIGINT, self._prev_sigint)
+
+
+def format_human_report(report: RatchetReport) -> str:
+    short_sha = report.base_sha[:10]
+    pkg_count = len(report.packages)
+    if report.config_weakenings:
+        lines = [
+            f"lint ratchet FAILED: lint configuration weakened vs {short_sha}:",
+            *(f"  - {reason}" for reason in report.config_weakenings),
+            "Pass --allow-config-weakening only for intentional, reviewed config relaxations.",
+        ]
+        return "\n".join(lines) + "\n"
+
+    if report.added == 0:
+        if pkg_count == 0:
+            return f"ok: lint ratchet clean vs {short_sha} (0 touched Zonda .blood packages)\n"
+        if report.base_skipped:
+            return (
+                f"ok: lint ratchet clean vs {short_sha} "
+                f"(0 findings on {report.head_label}; {pkg_count} package(s))\n"
+            )
+        return (
+            f"ok: lint ratchet clean vs {short_sha} "
+            f"(0 new; base={report.base_total} -> head={report.head_total}, "
+            f"-{report.resolved} resolved; {pkg_count} package(s))\n"
+        )
+
+    lines: list[str] = [
+        (
+            f"lint ratchet FAILED: {report.added} new finding(s) vs {short_sha} "
+            f"(base={report.base_total} -> head={report.head_total}, "
+            f"-{report.resolved} resolved; {pkg_count} package(s))"
+        ),
+        "",
+    ]
+
+    rows: list[tuple[str, str, str, str, str]] = []
+    for reg in report.regressions:
+        loc = f"{reg.file}:{reg.line}" if reg.file and reg.line > 0 else (reg.file or "<spanless>")
+        defn = reg.def_name or "<unknown>"
+        msg = " ".join(reg.message.split())
+        rows.append((reg.severity, reg.rule, loc, defn, msg))
+
+    headers = ("SEVERITY", "RULE", "LOCATION", "DEFINITION", "MESSAGE")
+    widths = [
+        max(len(headers[i]), *(len(r[i]) for r in rows))
+        for i in range(4)
+    ]
+    fmt = f"{{:<{widths[0]}}}  {{:<{widths[1]}}}  {{:<{widths[2]}}}  {{:<{widths[3]}}}  {{}}"
+    lines.append(fmt.format(*headers))
+    lines.append(
+        fmt.format(
+            "-" * widths[0],
+            "-" * widths[1],
+            "-" * widths[2],
+            "-" * widths[3],
+            "-" * len(headers[4]),
+        )
+    )
+    for row in rows:
+        lines.append(fmt.format(*row))
+    return "\n".join(lines) + "\n"
+
+
+def run_ratchet(
+    *,
+    repo_root: Path,
+    base_ref: str,
+    head_ref: str | None = None,
+    workspace: str = "root",
+    explicit_packages: list[str] | None = None,
+    blood_bin: Path | None = None,
+    allow_config_weakening: bool = False,
+) -> RatchetReport:
+    for var in GIT_REPO_ENV_OVERRIDES:
+        if os.environ.get(var):
+            raise RatchetError(
+                f"refusing to run with {var} set; unset repository-local Git overrides"
+            )
+
+    if head_ref is not None:
+        head_oid = resolve_commit(repo_root, head_ref)
+        head_label = head_ref
+        head_commit_for_git: str | None = head_oid
+    else:
+        head_oid = resolve_commit(repo_root, "HEAD")
+        head_label = "worktree"
+        head_commit_for_git = None
+
+    base_sha = resolve_merge_base(repo_root, base_ref, head_oid)
+
+    # Guard against disarming blood-lint.json / pkg/blood-lint.json before any fast-path return.
+    weakenings, changed_configs = check_lint_configs(
+        repo_root, base_sha, head_commit_for_git, workspace
+    )
+    if weakenings and not allow_config_weakening:
+        return RatchetReport(
+            base_sha=base_sha,
+            head_label=head_label,
+            workspace=workspace,
+            packages=(),
+            base_total=0,
+            head_total=0,
+            added=0,
+            resolved=0,
+            regressions=(),
+            base_skipped=True,
+            config_weakenings=tuple(weakenings),
+        )
+
+    changed_paths, renames = collect_git_changes(repo_root, base_sha, head_commit_for_git)
+    watched_manifests = (
+        {"pkg/workspace.blood"} if workspace == "pkg" else {"workspace.blood", "pkg/workspace.blood"}
+    )
+    config_or_manifest_changed = bool(changed_configs) or any(
+        p in watched_manifests for p in changed_paths
+    )
+
+    if explicit_packages:
+        candidate_packages = sorted(
+            {normalize_explicit_package(p, workspace) for p in explicit_packages}
+        )
+    else:
+        touched: set[str] = set()
+        for path in changed_paths:
+            pkg = package_for_path(path, workspace)
+            if pkg is not None:
+                touched.add(pkg)
+        candidate_packages = sorted(touched)
+
+    if not candidate_packages and not config_or_manifest_changed:
+        return RatchetReport(
+            base_sha=base_sha,
+            head_label=head_label,
+            workspace=workspace,
+            packages=(),
+            base_total=0,
+            head_total=0,
+            added=0,
+            resolved=0,
+            regressions=(),
+            base_skipped=True,
+        )
+
+    with _TempWorktree(repo_root) as wt:
+        assert wt.tmp_dir is not None
+        if head_ref is None:
+            head_checkout = repo_root
+            head_db: Path | None = None
+        else:
+            head_checkout = wt.checkout(head_oid, "head")
+            head_db = wt.tmp_dir / "head-db"
+
+        if config_or_manifest_changed and not explicit_packages:
+            candidate_packages = sorted(
+                set(candidate_packages) | set(discover_all_packages(head_checkout, workspace))
+            )
+
+        head_pkgs = existing_packages(head_checkout, candidate_packages)
+        head_findings = run_blood_lint(
+            repo_root=repo_root,
+            checkout=head_checkout,
+            workspace=workspace,
+            packages=head_pkgs,
+            blood_bin=blood_bin,
+            blood_db=head_db,
+            label="head lint",
+        )
+
+        # Fast-path: 0 findings on HEAD guarantees 0 regressions, so skip BASE checkout & lint.
+        if not head_findings:
+            return RatchetReport(
+                base_sha=base_sha,
+                head_label=head_label,
+                workspace=workspace,
+                packages=tuple(candidate_packages),
+                base_total=0,
+                head_total=0,
+                added=0,
+                resolved=0,
+                regressions=(),
+                base_skipped=True,
+            )
+
+        base_checkout = wt.checkout(base_sha, "base")
+        # When lint config was tightened (no weakening), evaluate BASE under HEAD's stricter
+        # config so preexisting debt uncovered by a newly enabled rule does not block adoption
+        # while any newly introduced finding in code still fails.
+        active_cfg = "pkg/blood-lint.json" if workspace == "pkg" else "blood-lint.json"
+        if not weakenings and active_cfg in changed_configs:
+            head_cfg_raw = changed_configs[active_cfg]
+            target_cfg = base_checkout / active_cfg
+            if head_cfg_raw is not None:
+                target_cfg.parent.mkdir(parents=True, exist_ok=True)
+                target_cfg.write_text(head_cfg_raw, encoding="utf-8")
+
+        base_pkgs = existing_packages(base_checkout, candidate_packages)
+        base_db = wt.tmp_dir / "base-db"
+        base_findings = run_blood_lint(
+            repo_root=repo_root,
+            checkout=base_checkout,
+            workspace=workspace,
+            packages=base_pkgs,
+            blood_bin=blood_bin,
+            blood_db=base_db,
+            label="base lint",
+        )
+
+    added, resolved, regressions = diff_findings(base_findings, head_findings, renames=renames)
+    return RatchetReport(
+        base_sha=base_sha,
+        head_label=head_label,
+        workspace=workspace,
+        packages=tuple(candidate_packages),
+        base_total=len(base_findings),
+        head_total=len(head_findings),
+        added=added,
+        resolved=resolved,
+        regressions=tuple(regressions),
+        base_skipped=False,
+    )
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog="ratchet-lint",
+        description="Enforce a merge-base multiset lint ratchet using `blood lint --json`.",
+    )
+    ap.add_argument("--base", required=True, help="Base git ref to compute merge-base against.")
+    ap.add_argument(
+        "--head",
+        default=None,
+        help="Compare against commit REF instead of the live working tree.",
+    )
+    ap.add_argument(
+        "--workspace",
+        choices=("root", "pkg"),
+        default="root",
+        help="Workspace to lint: 'root' (pkg/* and apps/* via workspace.blood) or 'pkg' (pure pkg/*).",
+    )
+    ap.add_argument(
+        "--packages",
+        nargs="+",
+        default=None,
+        help="Explicit package paths to lint (overrides diff-based touched-package detection).",
+    )
+    ap.add_argument(
+        "--blood",
+        type=Path,
+        default=None,
+        help="Override path to the blood executable (default: tools/blood via tools/heavy).",
+    )
+    ap.add_argument(
+        "--repo-root",
+        type=Path,
+        default=None,
+        help="Git repository root (default: top-level of current directory).",
+    )
+    ap.add_argument(
+        "--allow-config-weakening",
+        action="store_true",
+        help="Permit intentional, reviewed relaxations to blood-lint.json / pkg/blood-lint.json.",
+    )
+    ap.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON report to stdout.",
+    )
+    return ap
+
+
+def main(argv: list[str]) -> int:
+    ap = build_arg_parser()
+    args = ap.parse_args(argv)
+    try:
+        repo_root = resolve_repo_root(args.repo_root)
+        blood_bin = args.blood.resolve() if args.blood is not None else None
+        report = run_ratchet(
+            repo_root=repo_root,
+            base_ref=args.base,
+            head_ref=args.head,
+            workspace=args.workspace,
+            explicit_packages=args.packages,
+            blood_bin=blood_bin,
+            allow_config_weakening=args.allow_config_weakening,
+        )
+    except RatchetError as exc:
+        print(f"ratchet-lint: error: {exc}", file=sys.stderr)
+        return 2
+
+    if args.json:
+        print(json.dumps(report.to_dict(), indent=2))
+    else:
+        sys.stdout.write(format_human_report(report))
+
+    return 0 if report.passed else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
