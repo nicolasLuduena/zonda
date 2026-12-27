@@ -836,9 +836,15 @@ priv fn OffscreenGpu.export_scenes_inner(
             reason: "cannot export 0 pages",
         }
     }
+    if format is .Pdf && scenes.len() > zonda.picture.MAX_PDF_PAGES {
+        fail RenderError.InvalidField {
+            field: "composition.pages",
+            reason: "PDF page count ${scenes.len()} exceeds maximum supported limit ${zonda.picture.MAX_PDF_PAGES}",
+        }
+    }
 
     let page_count = scenes.len()
-    let planned_file_count = if format is .Pdf { 1u64 } else { page_count }
+    let planned_file_count = format.output_file_count(page_count)
 
     // 1. Resolve and validate EVERY target path up front before rendering or creating any dirs.
     let output_paths: Vec<str> = Vec.with_capacity(planned_file_count)
@@ -912,6 +918,47 @@ priv fn OffscreenGpu.export_scenes_inner(
 // Translated acceptance tests (`acceptance_multipage_export_and_parity.rs`)
 // and R3 symlink / directory-target security tests
 // ============================================================================
+
+/// Extracts raw `/DCTDecode` JPEG streams in object order from a generated PDF for parity decoding.
+priv fn extract_test_pdf_jpegs(bytes: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let needle = b"/Filter /DCTDecode"
+    let stream_tag = b"stream\n"
+    let end_tag = b"\nendstream"
+    let i: u64 = 0u64
+    while i + needle.len() <= bytes.len() {
+        if std.bytes.eq(bytes[i..i + needle.len()], needle) {
+            let s = i + needle.len()
+            let found_s = false
+            while s + stream_tag.len() <= bytes.len() {
+                if std.bytes.eq(bytes[s..s + stream_tag.len()], stream_tag) {
+                    found_s = true
+                    break
+                }
+                s += 1u64
+            }
+            if !found_s { break }
+            let data_start = s + stream_tag.len()
+            let e = data_start
+            let found_e = false
+            while e + end_tag.len() <= bytes.len() {
+                if std.bytes.eq(bytes[e..e + end_tag.len()], end_tag) {
+                    found_e = true
+                    break
+                }
+                e += 1u64
+            }
+            if !found_e { break }
+            let jpg: Vec<u8> = Vec.with_capacity(e - data_start)
+            jpg.push_bytes(bytes[data_start..e])
+            out.push(move jpg)
+            i = e + end_tag.len()
+        } else {
+            i += 1u64
+        }
+    }
+    out
+}
 
 priv fn assert_non_blank_rgba(img: RgbaImageBuffer) {
     assert !img.pixels.is_empty()
@@ -1139,6 +1186,24 @@ test "acceptance_multipage_export_and_parity: three_page_export_png_jpg_webp_mee
                 image_height: scenes[2].output_height,
             },
         ]
+        // Decode every embedded `/DCTDecode` JPEG stream from the exported PDF and verify
+        // rendered content parity (PSNR >= 35 dB) and distinct per-page order.
+        let pdf_jpegs = extract_test_pdf_jpegs(pdf_bytes.view_of())
+        assert pdf_jpegs.len() == 3u64
+        let pdf_decoded: Vec<RgbaImageBuffer> = []
+        let pi: u64 = 0u64
+        while pi < 3u64 {
+            let img = decode_image_bytes(pdf_jpegs[pi].view_of())?
+            assert_non_blank_rgba(img)
+            assert img.width == references[pi].width && img.height == references[pi].height
+            let metrics = compare_rgba_images(references[pi], img)?
+            assert metrics.psnr_db >= 35.0
+            pdf_decoded.push(move img)
+            pi += 1u64
+        }
+        assert pdf_decoded[0] != pdf_decoded[1]
+        assert pdf_decoded[1] != pdf_decoded[2]
+        assert pdf_decoded[0] != pdf_decoded[2]
 
         // MP4 format is also refused by static image export.
         let mp4_res = try gpu.export_scenes(mut renderer, project_dir, scenes, zonda.doc.ExportFormat.Mp4, "video.mp4")
@@ -1188,6 +1253,15 @@ test "acceptance_multipage_export_and_parity: adversarial_multipage_export_rejec
         let empty: Vec<EvaluatedScene> = []
         let empty_res = try gpu.export_scenes(mut renderer, project_dir, empty, zonda.doc.ExportFormat.Pdf, "empty.pdf")
         assert empty_res is .Err(RenderError.InvalidField { field: "composition.pages", .. })
+        assert !std.sys.Fs.exists(exports_dir)?
+
+        // Over-limit PDF page count must be rejected BEFORE rendering or creating `exports/`.
+        let too_many: Vec<EvaluatedScene> = Vec.with_capacity(zonda.picture.MAX_PDF_PAGES + 1u64)
+        for _ in 0u64..(zonda.picture.MAX_PDF_PAGES + 1u64) {
+            too_many.push(scenes[0].clone())
+        }
+        let over_res = try gpu.export_scenes(mut renderer, project_dir, too_many, zonda.doc.ExportFormat.Pdf, "huge.pdf")
+        assert over_res is .Err(RenderError.InvalidField { field: "composition.pages", .. })
         assert !std.sys.Fs.exists(exports_dir)?
 
         // Traversal targets must be rejected as PathTraversal before creating `exports/`.
