@@ -189,32 +189,50 @@ priv fn tint(mut v: ui.View<Msg>, font: ui.Font, color: ui.Color) -> ui.StyleId 
 
 // The top bar.
 
+/// How much of the top-bar update notice fits beside the command bar without overlapping it.
+@derive(Copy, Eq, Show)
+priv enum UpdateNoticeMode { Hidden, Compact, Full }
+
 /// Where the command bar is in this window, and how much of the project's name shows. The bar is in the
 /// middle of the window while both sides leave it room, and the name gives way before the bar does.
 @derive(Copy, Eq, Show)
-priv struct TopPlace { name_w: f32, bar_x: f32, bar_w: f32 }
+priv struct TopPlace { name_w: f32, bar_x: f32, bar_w: f32, update_mode: UpdateNoticeMode = .Hidden }
+
+priv fn pick_update_mode(mut v: ui.View<Msg>, s: Shell, free_room: f32) -> UpdateNoticeMode {
+    if s.desk.visible_update() is .None { return .Hidden }
+    let full_need = update_notice_w(mut v, s, .Full) + kit.SPACE_SM
+    if full_need <= free_room { return .Full }
+    let compact_need = update_notice_w(mut v, s, .Compact) + kit.SPACE_SM
+    if compact_need <= free_room { return .Compact }
+    .Hidden
+}
 
 priv fn top_place(mut v: ui.View<Msg>, s: Shell) -> TopPlace {
     let edge = zonda.layout.EDGE_WIDTH
     let w = v.width()
+    let right_base = edge + top_right_base_w(mut v, s) + BESIDE_BAR
     if s.desk.mirror is .None {
         // Only Zonda's name stands left of the bar then.
         let left = edge + 2.0 * kit.SPACE_MD + std.f32.ceil(v.measure_text("Zonda", name_font())) + BESIDE_BAR
-        let right = edge + top_right_w(mut v, s) + BESIDE_BAR
+        let update_mode = pick_update_mode(mut v, s, w - left - BAR_MIN_W - right_base)
+        let upd_w = update_notice_w(mut v, s, update_mode)
+        let right = right_base + if upd_w > 0.0 { upd_w + kit.SPACE_SM } else { 0.0 }
         let bar_w = std.num.max(std.num.min(w - left - right, BAR_MAX_W), BAR_MIN_W)
         let bar_x = std.num.max(std.num.min((w - bar_w) / 2.0, w - right - bar_w), left)
-        return TopPlace { name_w: 0.0, bar_x: std.f32.round(bar_x), bar_w: std.f32.round(bar_w) }
+        return TopPlace { name_w: 0.0, bar_x: std.f32.round(bar_x), bar_w: std.f32.round(bar_w), update_mode }
     }
     // What stands left of the bar besides the name, and what stands right of it, each with the gap to the bar.
     let left = edge + kit.CONTROL_MD + kit.SPACE_HAIR + BESIDE_NAME + 3.0 * kit.SPACE_HAIR + top_button_w(mut v, s.desk.say("cmd-edit-undo-title")) + kit.SPACE_HAIR + top_button_w(mut v, s.desk.say("cmd-edit-redo-title")) + BESIDE_BAR
-    let right = edge + top_right_w(mut v, s) + BESIDE_BAR
+    let update_mode = pick_update_mode(mut v, s, w - left - 48.0 - BAR_MIN_W - right_base)
+    let upd_w = update_notice_w(mut v, s, update_mode)
+    let right = right_base + if upd_w > 0.0 { upd_w + kit.SPACE_SM } else { 0.0 }
     let wants = std.f32.ceil(v.measure_text(project_name(s), name_font()))
     let name_w = std.num.max(std.num.min(std.num.min(wants, NAME_MAX_W), w - left - right - BAR_KEEPS_W), 48.0)
     let room = w - left - name_w - right
     let bar_w = std.num.max(std.num.min(room, BAR_MAX_W), BAR_MIN_W)
     let middle = (w - bar_w) / 2.0
     let bar_x = std.num.max(std.num.min(middle, w - right - bar_w), left + name_w)
-    TopPlace { name_w, bar_x: std.f32.round(bar_x), bar_w: std.f32.round(bar_w) }
+    TopPlace { name_w, bar_x: std.f32.round(bar_x), bar_w: std.f32.round(bar_w), update_mode }
 }
 
 /// What the project's button takes besides the name.
@@ -233,7 +251,7 @@ priv fn status_words(s: Shell) -> str {
     }
 }
 
-priv fn top_right_w(mut v: ui.View<Msg>, s: Shell) -> f32 {
+priv fn top_right_base_w(mut v: ui.View<Msg>, s: Shell) -> f32 {
     // The gear, which is always there.
     let w: f32 = kit.CONTROL_MD + kit.SPACE_SM
     if s.desk.mirror is .Some(_) { w += top_button_w(mut v, s.desk.say("history-open-button")) + kit.SPACE_SM + kit.button_width(mut v, s.desk.say("export-open-button"), kit.ButtonSpec { kind: .Primary, size: .Lg }) + kit.SPACE_SM }
@@ -241,39 +259,49 @@ priv fn top_right_w(mut v: ui.View<Msg>, s: Shell) -> f32 {
     if words != "" { w += std.f32.ceil(v.measure_text(words, kit.font_small_medium())) + kit.SPACE_SM }
     let jobs = zonda_ui.panels.providers.chip_width(mut v, s.panels.providers, s.desk)
     if jobs > 0.0 { w += jobs + kit.SPACE_SM }
-    let upd = update_notice_w(mut v, s)
-    if upd > 0.0 { w += upd + kit.SPACE_SM }
     w
 }
 
-priv fn update_notice_w(mut v: ui.View<Msg>, s: Shell) -> f32 {
+priv fn update_notice_w(mut v: ui.View<Msg>, s: Shell, mode: UpdateNoticeMode) -> f32 {
+    if mode is .Hidden { return 0.0 }
     let .Some(ver) = s.desk.visible_update() else { return 0.0 }
-    let label = s.desk.say_about("updater-notice-label", "version", ver.canonical())
+    let ver_str = ver.canonical()
+    let btn_spec = kit.ButtonSpec { kind: .Quiet, size: .Sm, in_box: true }
+    let border = 2.0 * kit.HAIRLINE_W
+    if mode is .Compact {
+        let open_w = kit.button_width(mut v, "v$ver_str", btn_spec)
+        return border + kit.SPACE_XS + open_w + kit.SPACE_XS + kit.CONTROL_SM + kit.SPACE_XS
+    }
+    let label = s.desk.say_about("updater-notice-label", "version", ver_str)
     let open = s.desk.say("updater-notice-open")
-    let open_w = kit.button_width(mut v, open, kit.ButtonSpec { kind: .Quiet, size: .Sm, in_box: true })
-    kit.SPACE_SM + std.f32.ceil(v.measure_text(label, kit.font_small_medium())) + kit.SPACE_XS + open_w + kit.SPACE_XS + kit.CONTROL_SM + kit.SPACE_XS
+    let open_w = kit.button_width(mut v, open, btn_spec)
+    border + kit.SPACE_SM + std.f32.ceil(v.measure_text(label, kit.font_small_medium())) + kit.SPACE_XS + open_w + kit.SPACE_XS + kit.CONTROL_SM + kit.SPACE_XS
 }
 
-priv fn update_notice(mut v: ui.View<Msg>, s: Shell) {
+priv fn update_notice(mut v: ui.View<Msg>, s: Shell, mode: UpdateNoticeMode) {
+    if mode is .Hidden { return }
     let .Some(ver) = s.desk.visible_update() else { return }
     let t = s.desk.theme
     let ver_str = ver.canonical()
     let label = s.desk.say_about("updater-notice-label", "version", ver_str)
-    let open_label = s.desk.say("updater-notice-open")
+    let open_label = if mode is .Compact { "v$ver_str" } else { s.desk.say("updater-notice-open") }
     let open_tip = s.desk.say_about("updater-notice-open-tooltip", "version", ver_str)
     let dismiss_label = s.desk.say_about("updater-notice-dismiss", "version", ver_str)
+    let pad = if mode is .Compact { ui.Insets.xy(kit.SPACE_XS, 0.0) } else { ui.Insets { left: kit.SPACE_SM, right: kit.SPACE_XS } }
     let pill = v.style(ui.Style {
         bg: .Some(t.bg_surface_raised)
         border: .Some(t.border_subtle)
         border_w: kit.HAIRLINE_W
         radius: kit.RADIUS_CONTROL
-        pad: ui.Insets { left: kit.SPACE_SM, right: kit.SPACE_XS }
+        pad
     })
     v.row("update-notice", ui.Box { w: .Hug, h: .Fixed { pt: kit.CONTROL_MD }, gap: kit.SPACE_XS, align: .Center, style: pill }) { mut v =>
         probe.name(mut v, "update-notice")
         probe.note(mut v, .Role, "status")
         probe.note(mut v, .Label, label)
-        unbroken(mut v, "update-notice-label", label, kit.font_small_medium(), tint(mut v, kit.font_small_medium(), t.text_primary))
+        if mode is .Full {
+            unbroken(mut v, "update-notice-label", label, kit.font_small_medium(), tint(mut v, kit.font_small_medium(), t.text_primary))
+        }
         kit.button(mut v, "btn-update-open", open_label, kit.ButtonSpec { kind: .Quiet, size: .Sm, in_box: true, aria_label: open_tip.clone(), tooltip: open_tip }, t, .OpenUpdateRelease)
         kit.icon_button(mut v, "btn-update-dismiss", .Close, dismiss_label.clone(), kit.IconButtonSpec { size: .Sm, in_box: true, tooltip: dismiss_label }, t, .DismissUpdate)
     }
@@ -298,7 +326,7 @@ priv fn top_bar(mut v: ui.View<Msg>, s: Shell, place: TopPlace) {
             }
             v.row("top-bar-right", ui.Box { w: .Hug, h: .Hug, gap: kit.SPACE_SM, align: .Center }) { mut v =>
                 probe.name(mut v, "top-bar-right")
-                if !covered { update_notice(mut v, s) }
+                if !covered { update_notice(mut v, s, place.update_mode) }
                 v.scope("jobs", from_providers) { mut v => zonda_ui.panels.providers.view_chip(mut v, s.panels.providers, s.desk) }
                 status_chip(mut v, s)
                 if s.desk.mirror is .Some(m) && !covered { versions_button(mut v, s, m.revision) }

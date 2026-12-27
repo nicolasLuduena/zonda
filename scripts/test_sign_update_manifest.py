@@ -12,6 +12,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT_PATH = Path(__file__).resolve().parent / "sign-update-manifest.py"
 SPEC = importlib.util.spec_from_file_location("sign_update_manifest", SCRIPT_PATH)
 assert SPEC is not None and SPEC.loader is not None
@@ -39,6 +40,41 @@ class SignUpdateManifestTests(unittest.TestCase):
             self.assertTrue(MOD.verify_ed25519(expected_pub, b"", sig, backend=backend))
             bad = bytes([sig[0] ^ 1]) + sig[1:]
             self.assertFalse(MOD.verify_ed25519(expected_pub, b"", bad, backend=backend))
+
+    def test_small_order_and_non_canonical_ed25519_rejected_on_both_backends(self) -> None:
+        seed = bytes([0x42] * 32)
+        good_pub = MOD.pubkey_from_seed(seed)
+        msg = b"rune-update-v1\x00target\x00zonda\x00"
+        good_sig = MOD.sign_ed25519(seed, msg)
+
+        small_order_hexes = [
+            "0100000000000000000000000000000000000000000000000000000000000000",
+            "0100000000000000000000000000000000000000000000000000000000000080",
+            "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+            "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "0000000000000000000000000000000000000000000000000000000000000080",
+            "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+            "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+            "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+            "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+            # Non-canonical y = p (2^255 - 19).
+            "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        ]
+        for h in small_order_hexes:
+            pt = bytes.fromhex(h)
+            with self.assertRaises(ValueError):
+                MOD.parse_public_keys(h)
+            forged_trivial = pt + (b"\x00" * 32)
+            for backend in ("cryptography", "openssl"):
+                self.assertFalse(MOD.verify_ed25519(pt, msg, forged_trivial, backend=backend))
+                self.assertFalse(MOD.verify_ed25519(pt, msg, good_sig, backend=backend))
+                self.assertFalse(MOD.verify_ed25519(good_pub, msg, pt + good_sig[32:], backend=backend))
+
+        # Non-canonical S >= L is rejected even with valid R and valid pubkey.
+        s_noncanon = (MOD._ED25519_L).to_bytes(32, "little")
+        for backend in ("cryptography", "openssl"):
+            self.assertFalse(MOD.verify_ed25519(good_pub, msg, good_sig[:32] + s_noncanon, backend=backend))
 
     def test_canonical_signing_tuple_exact_bytes(self) -> None:
         msg = MOD.target_signing_message(
@@ -100,15 +136,12 @@ class SignUpdateManifestTests(unittest.TestCase):
             self.assertEqual(doc["release"]["version"], "0.4.0")
             self.assertEqual(doc["release"]["rollout_percent"], 100)
             self.assertNotIn("required", doc["release"])
-            # Targets are sorted deterministically by target_key.
             self.assertEqual(list(doc["release"]["targets"].keys()), ["linux-x64-appimage", "linux-x64-zst"])
 
-            # Verify with cryptography AND openssl backends.
             pks = MOD.parse_public_keys(pub_hex)
             for backend in ("cryptography", "openssl"):
                 MOD.verify_manifest(manifest, pks, assets_dir=root, backend=backend)
 
-            # Cross-check: building with openssl backend produces byte-identical JSON.
             manifest_ossl = MOD.build_manifest_json(
                 version="0.4.0",
                 channel="stable",
@@ -123,7 +156,7 @@ class SignUpdateManifestTests(unittest.TestCase):
             )
             self.assertEqual(manifest, manifest_ossl)
 
-            # Tampering with version, sequence, size, or signature fails verification.
+            # Tampering with version, sequence, or missing signature fails verification.
             tampered_ver = json.loads(manifest)
             tampered_ver["release"]["version"] = "0.4.1"
             with self.assertRaises(ValueError):
@@ -139,12 +172,11 @@ class SignUpdateManifestTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 MOD.verify_manifest(json.dumps(missing_sig), pks)
 
-            # Wrong public key fails verification.
             wrong_pub = MOD.pubkey_from_seed(bytes([7] * 32))
             with self.assertRaises(ValueError):
                 MOD.verify_manifest(manifest, [wrong_pub])
 
-            # Symlinked artifact is refused.
+            # Symlinked artifact is refused (via O_NOFOLLOW).
             link = root / "link.tar.zst"
             link.symlink_to(zst)
             with self.assertRaises(ValueError):
@@ -156,7 +188,107 @@ class SignUpdateManifestTests(unittest.TestCase):
                     signing_seed=seed,
                 )
 
-    def test_cli_build_verify_and_key_env(self) -> None:
+    def test_verify_manifest_rejects_smuggling_type_confusion_bad_urls_and_non_canonical_b64(self) -> None:
+        seed = bytes([0x55] * 32)
+        pks = [MOD.pubkey_from_seed(seed)]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            zst = root / "zonda-0.4.0-linux-x64.tar.zst"
+            zst.write_bytes(b"payload")
+            valid_str = MOD.build_manifest_json(
+                version="0.4.0",
+                channel="stable",
+                sequence=10,
+                targets=[("linux-x64-zst", zst, zst.name)],
+                signing_seed=seed,
+            )
+            base_doc = json.loads(valid_str)
+
+            # Duplicate JSON keys rejected.
+            dup_json = valid_str.replace('"schema": 1,', '"schema": 2, "schema": 1,', 1)
+            with self.assertRaises(ValueError):
+                MOD.verify_manifest(dup_json, pks)
+
+            # Boolean / float schema rejected.
+            for bad_schema in (True, 1.0, "1"):
+                d = json.loads(valid_str)
+                d["schema"] = bad_schema
+                with self.assertRaises(ValueError):
+                    MOD.verify_manifest(json.dumps(d), pks)
+
+            # Invalid rollout_percent / required types rejected.
+            for bad_rp in (True, False, -1, 101, 50.5, "100"):
+                d = json.loads(valid_str)
+                d["release"]["rollout_percent"] = bad_rp
+                with self.assertRaises(ValueError):
+                    MOD.verify_manifest(json.dumps(d), pks)
+            d_req = json.loads(valid_str)
+            d_req["release"]["required"] = "true"
+            with self.assertRaises(ValueError):
+                MOD.verify_manifest(json.dumps(d_req), pks)
+
+            # Unsafe URLs rejected even when assets_dir is omitted.
+            for bad_url in (
+                "../evil.tar.zst",
+                "/etc/passwd",
+                "foo/bar.tar.zst",
+                "http://example.com/a.tar.zst",
+                "https://user:pass@example.com/a.tar.zst",
+                "https://example.com/../a.tar.zst",
+                "a.tar.zst\r\nX-Injected: 1",
+                " a.tar.zst",
+            ):
+                d = json.loads(valid_str)
+                d["release"]["targets"]["linux-x64-zst"]["url"] = bad_url
+                with self.assertRaises(ValueError):
+                    MOD.verify_manifest(json.dumps(d), pks)
+
+            # Safe https:// URL passes when assets_dir is None (signature binds size+sha256, not url).
+            d_https = json.loads(valid_str)
+            d_https["release"]["targets"]["linux-x64-zst"]["url"] = (
+                "https://github.com/nicolasLuduena/zonda/releases/download/v0.4.0/zonda-0.4.0-linux-x64.tar.zst"
+            )
+            MOD.verify_manifest(json.dumps(d_https), pks)
+
+            # Non-canonical base64 signature (whitespace or malleated padding bits before '==') rejected.
+            good_sig_b64 = base_doc["release"]["targets"]["linux-x64-zst"]["signature"]
+            self.assertEqual(len(good_sig_b64), 88)
+            self.assertTrue(good_sig_b64.endswith("=="))
+            d_ws = json.loads(valid_str)
+            d_ws["release"]["targets"]["linux-x64-zst"]["signature"] = f" {good_sig_b64} "
+            with self.assertRaises(ValueError):
+                MOD.verify_manifest(json.dumps(d_ws), pks)
+
+            # Flip a non-canonical trailing pad bit in the 86th base64 char (index 85).
+            alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+            idx = alphabet.index(good_sig_b64[85])
+            malleated_char = alphabet[idx ^ 1]
+            malleated_sig = good_sig_b64[:85] + malleated_char + "=="
+            self.assertEqual(base64.b64decode(malleated_sig), base64.b64decode(good_sig_b64))
+            self.assertNotEqual(malleated_sig, good_sig_b64)
+            d_mal = json.loads(valid_str)
+            d_mal["release"]["targets"]["linux-x64-zst"]["signature"] = malleated_sig
+            with self.assertRaises(ValueError):
+                MOD.verify_manifest(json.dumps(d_mal), pks)
+
+    def test_parse_target_spec_handles_at_sign_in_directory_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            at_dir = Path(tmp) / "build@1"
+            at_dir.mkdir()
+            bundle = at_dir / "zonda-0.4.0-linux-x64.tar.zst"
+            bundle.write_bytes(b"at-dir-bundle")
+
+            key, path, url = MOD.parse_target_spec(f"linux-x64-zst={bundle}")
+            self.assertEqual(key, "linux-x64-zst")
+            self.assertEqual(path, bundle)
+            self.assertEqual(url, "zonda-0.4.0-linux-x64.tar.zst")
+
+            key2, path2, url2 = MOD.parse_target_spec(f"linux-x64-zst={bundle}@custom-name.tar.zst")
+            self.assertEqual(key2, "linux-x64-zst")
+            self.assertEqual(path2, bundle)
+            self.assertEqual(url2, "custom-name.tar.zst")
+
+    def test_cli_build_verify_key_env_and_refuses_symlink_out(self) -> None:
         seed = bytes([0xAB] * 32)
         seed_b64 = base64.b64encode(seed).decode("ascii")
         pub_b64 = base64.b64encode(MOD.pubkey_from_seed(seed)).decode("ascii")
@@ -216,6 +348,38 @@ class SignUpdateManifestTests(unittest.TestCase):
             self.assertEqual(verify.returncode, 0, verify.stderr)
             self.assertIn("verified latest.json v0.4.0", verify.stdout)
 
+            # Symlink destination on -o is refused and leaves victim untouched.
+            victim = root / "victim.txt"
+            victim.write_text("DO-NOT-OVERWRITE", encoding="utf-8")
+            sym_out = root / "sym-latest.json"
+            sym_out.symlink_to(victim)
+            sym_build = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT_PATH),
+                    "build",
+                    "--version",
+                    "0.4.0",
+                    "--channel",
+                    "stable",
+                    "--sequence",
+                    "100",
+                    "--target",
+                    f"linux-x64-zst={zst}",
+                    "--key-env",
+                    "TEST_SIGN_SEED",
+                    "--require-signature",
+                    "-o",
+                    str(sym_out),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(sym_build.returncode, 0)
+            self.assertEqual(victim.read_text(encoding="utf-8"), "DO-NOT-OVERWRITE")
+
             # Missing key env fails closed when --require-signature is set.
             env.pop("TEST_SIGN_SEED")
             fail_build = subprocess.run(
@@ -243,6 +407,28 @@ class SignUpdateManifestTests(unittest.TestCase):
                 check=False,
             )
             self.assertNotEqual(fail_build.returncode, 0)
+
+    def test_release_workflows_enforce_signed_latest_json_and_pinned_public_key(self) -> None:
+        bundle_wf = (REPO_ROOT / ".github" / "workflows" / "release-bundle.yml").read_text(encoding="utf-8")
+        changeset_wf = (REPO_ROOT / ".github" / "workflows" / "release-changeset.yml").read_text(encoding="utf-8")
+
+        for required in (
+            "ZONDA_UPDATE_SIGNING_KEY",
+            "ZONDA_UPDATE_PUBLIC_KEYS",
+            "scripts/sign-update-manifest.py build",
+            "--require-signature",
+            "-o release/latest.json",
+            "scripts/sign-update-manifest.py verify",
+            '--public-key "$ZONDA_UPDATE_PUBLIC_KEYS"',
+            'if [ -z "${ZONDA_UPDATE_PUBLIC_KEYS:-}" ]; then',
+            "release/*",
+        ):
+            self.assertIn(required, bundle_wf, f"release-bundle.yml missing `{required}`")
+
+        # Must NEVER derive the verifying key from the signing key as a self-verification fallback.
+        self.assertNotIn("sign-update-manifest.py pubkey", bundle_wf)
+
+        self.assertIn("ZONDA_UPDATE_SIGNING_KEY: ${{ secrets.ZONDA_UPDATE_SIGNING_KEY }}", changeset_wf)
 
 
 if __name__ == "__main__":

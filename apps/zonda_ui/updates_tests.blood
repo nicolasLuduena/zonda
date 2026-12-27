@@ -1,7 +1,8 @@
 /// Behavior and security tests for the GitHub Releases update notice:
 /// version parsing & numeric ordering, local fake HTTPS server (non-identifying headers,
 /// spoofed URL rejection, malformed/prerelease/draft/error/oversize/timeout/TLS/SSRF/offline),
-/// off-UI-thread worker & zero-request opt-out, dismissal persistence, and EN/ES UI + settings.
+/// off-UI-thread worker (interval re-check, drained wake, zero-request opt-out, live OFF<->ON),
+/// dismissal persistence, 860x560 EN/ES top-bar non-overlap, browser-error notice, and settings UI.
 namespace zonda_ui
 
 priv fn update_test_server_script() -> str {
@@ -38,11 +39,9 @@ k_bad, c_bad = make_leaf('bad', ca2_key, ca2_crt)
 
 lock = threading.Lock()
 log_path = os.path.join(d, 'requests.jsonl')
-counts = {}
 
 def record(route, hdrs):
     with lock:
-        counts[route] = counts.get(route, 0) + 1
         with open(log_path, 'a', encoding='utf-8') as f:
             f.write(json.dumps({'route': route, 'headers': hdrs}) + '\n')
 
@@ -64,7 +63,7 @@ def handle(conn):
                 hdrs[hk.strip().lower()] = hv.strip()
         record(route, hdrs)
         status = '200 OK'
-        if route == '/newer':
+        if route in ('/newer', '/disabled-canary', '/interval-check', '/toggle-on'):
             body = json.dumps({
                 'tag_name': 'v99.10.0',
                 'draft': False,
@@ -79,6 +78,8 @@ def handle(conn):
             body = json.dumps({'tag_name': 'v99.10.0', 'draft': False, 'prerelease': True}).encode()
         elif route == '/draft-flag':
             body = json.dumps({'tag_name': 'v99.10.0', 'draft': True, 'prerelease': False}).encode()
+        elif route == '/missing-flags':
+            body = json.dumps({'tag_name': 'v99.10.0'}).encode()
         elif route == '/prerelease-tag':
             body = json.dumps({'tag_name': 'v99.10.0-rc.1', 'draft': False, 'prerelease': False}).encode()
         elif route == '/malformed-tag':
@@ -89,12 +90,10 @@ def handle(conn):
             status = '500 Internal Server Error'
             body = b'{"message":"boom"}'
         elif route == '/oversized':
-            body = ('{"tag_name":"v99.10.0","pad":"' + ('x' * 300000) + '"}').encode()
+            body = ('{"tag_name":"v99.10.0","draft":false,"prerelease":false,"pad":"' + ('x' * 300000) + '"}').encode()
         elif route == '/slow':
             time.sleep(5.0)
-            body = json.dumps({'tag_name': 'v99.10.0'}).encode()
-        elif route == '/disabled-canary':
-            body = json.dumps({'tag_name': 'v99.10.0'}).encode()
+            body = json.dumps({'tag_name': 'v99.10.0', 'draft': False, 'prerelease': False}).encode()
         else:
             status = '404 Not Found'
             body = b'{}'
@@ -137,7 +136,6 @@ def serve(cert, key):
 
 p_ok, s_ok = serve(c_ok, k_ok)
 p_bad, s_bad = serve(c_bad, k_bad)
-# Reserve and immediately close a port for offline testing.
 s_closed = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 s_closed.bind(('127.0.0.1', 0))
 p_closed = s_closed.getsockname()[1]
@@ -148,11 +146,7 @@ with open(ready_path + '.tmp', 'w', encoding='utf-8') as f:
     json.dump({'ok': p_ok, 'bad': p_bad, 'closed': p_closed}, f)
 os.replace(ready_path + '.tmp', ready_path)
 
-stop_path = os.path.join(d, 'stop')
-while not os.path.exists(stop_path):
-    time.sleep(0.05)
-s_ok.close()
-s_bad.close()
+threading.Event().wait()
 "#
 }
 
@@ -177,7 +171,6 @@ priv fn start_fake_release_server() -> (std.sys.IoChild, FakeReleaseServer) need
         own_group: true,
         reset_sigpipe: true,
     })?
-    // Wait up to 10 s for the server to generate certs and bind sockets.
     let ready_path = "$dir/ready.json"
     let deadline = std.sys.Clock.now() + 10_000_000_000u64
     let ready_raw = ""
@@ -212,7 +205,18 @@ priv fn stop_fake_release_server(move child: std.sys.IoChild, srv: FakeReleaseSe
     let _ = try std.sys.Fs.remove_tree(srv.tmp_dir)
 }
 
-test "stable version parsing and numeric ordering reject older, equal, prerelease, and malformed versions" {
+priv fn count_route_hits(tmp_dir: str, route: str) -> u64 needs { std.sys.Fs } {
+    let maybe_log: Option<str> = try std.sys.Fs.read_text("$tmp_dir/requests.jsonl")
+    let raw = maybe_log ?? ""
+    let needle = "\"route\": \"$route\""
+    let hits: u64 = 0
+    for line in raw.split("\n") {
+        if line.contains(needle) { hits += 1 }
+    }
+    hits
+}
+
+test "stable version parsing, numeric ordering, env opt-out, and dismissed_update decode validation" {
     let .Some(v9) = StableVersion.parse("0.9.0") else { assert false; return }
     let .Some(v10) = StableVersion.parse("v0.10.0") else { assert false; return }
     assert v10.canonical() == "0.10.0"
@@ -244,15 +248,34 @@ test "stable version parsing and numeric ordering reject older, equal, prereleas
         "{\"tag_name\":\"v0.8.9\",\"draft\":false,\"prerelease\":false}"
         "{\"tag_name\":\"v0.10.0\",\"draft\":true,\"prerelease\":false}"
         "{\"tag_name\":\"v0.10.0\",\"draft\":false,\"prerelease\":true}"
-        "{\"tag_name\":\"v0.10.0\",\"draft\":\"false\"}"
+        "{\"tag_name\":\"v0.10.0\",\"draft\":\"false\",\"prerelease\":false}"
+        // Omitted draft or prerelease fails closed.
+        "{\"tag_name\":\"v0.10.0\"}"
+        "{\"tag_name\":\"v0.10.0\",\"draft\":false}"
+        "{\"tag_name\":\"v0.10.0\",\"prerelease\":false}"
         "{\"tag_name\":\"v0.10.0-beta.1\",\"draft\":false,\"prerelease\":false}"
-        "{\"tag_name\":\"next\"}"
+        "{\"tag_name\":\"next\",\"draft\":false,\"prerelease\":false}"
         "{}"
         "[]"
         "{broken"
     ] {
         assert parse_latest_release_offer(std.bytes.of_str(ignored).view_of(), "0.9.0") is .None
     }
+
+    // ZONDA_DISABLE_AUTOUPDATE parsing.
+    assert !is_autoupdate_disabled_env(.None)
+    for off_val in ["", " ", "0", "false", "no", "off"] {
+        assert !is_autoupdate_disabled_env(.Some(off_val.clone()))
+    }
+    for on_val in ["1", " 1 ", "true", "TRUE", "yes", " yes "] {
+        assert is_autoupdate_disabled_env(.Some(on_val.clone()))
+    }
+
+    // window.json dismissed_update validation rejects non-canonical / malformed values.
+    for bad_dismissed in ["v99.0.0", "99.0.0-rc.1", "01.2.3", "bad", " 99.0.0"] {
+        assert decode_window_settings("{\"version\":1,\"look\":\"dark\",\"left_width\":300,\"right_width\":400,\"dismissed_update\":\"$bad_dismissed\"}") is .None
+    }
+    assert decode_window_settings("{\"version\":1,\"look\":\"dark\",\"left_width\":300,\"right_width\":400,\"dismissed_update\":\"99.0.0\"}") is .Some(ok_ws) && ok_ws.dismissed_update == "99.0.0"
 }
 
 test "local fake HTTPS server verifies non-identifying headers, spoofed URL immunity, bounds, TLS, SSRF, and offline handling" {
@@ -284,8 +307,8 @@ test "local fake HTTPS server verifies non-identifying headers, spoofed URL immu
         assert !first_line.contains("0.3.0")
         assert !first_line.contains("linux")
 
-        // Equal, older, prerelease, draft, malformed, invalid JSON, 500, and oversized responses show nothing.
-        for route in ["/equal", "/older", "/prerelease-flag", "/draft-flag", "/prerelease-tag", "/malformed-tag", "/bad-json", "/server-error", "/oversized"] {
+        // Equal, older, prerelease, draft, omitted flags, malformed, invalid JSON, 500, and oversized responses show nothing.
+        for route in ["/equal", "/older", "/prerelease-flag", "/draft-flag", "/missing-flags", "/prerelease-tag", "/malformed-tag", "/bad-json", "/server-error", "/oversized"] {
             let got = fetch_newer_release(
                 UpdateEndpoint { url: "https://127.0.0.1:${srv.ok_port}$route", tls: tls.clone(), allow_loopback_for_tests: true },
                 "0.3.0",
@@ -330,79 +353,94 @@ test "local fake HTTPS server verifies non-identifying headers, spoofed URL immu
     }
 }
 
-test "background worker runs off UI thread, makes zero requests when disabled, and stops promptly when cancelled" {
+test "background worker runs off UI thread, honors OFF<->ON sync_updates, re-checks on interval, drains wake, and cancels promptly" {
     provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live, std.sys.SystemProcess, std.tasks.PoolTasks, zonda.https_client.HttpsFfi } {
         let (srv_child, srv) = start_fake_release_server()?
         defer { stop_fake_release_server(move srv_child, srv) }
         let tls = zonda.https_client.TlsConfig.with_custom_ca_pem(srv.ca_pem)
 
-        // 1. Setting OFF -> zero requests made.
-        let enabled_off = std.sync.Shared.new_atomic<u8>(0u8)
-        defer { std.sync.Shared.release_atomic<u8>(move enabled_off) }
-        let stop_off = std.sync.Shared.new_atomic<u8>(0u8)
-        defer { std.sync.Shared.release_atomic<u8>(move stop_off) }
-        let wake_off = std.sync.Channel.new<u8>(0)
-        defer { std.sync.Channel.release(move wake_off) }
-        let results_off = std.sync.Channel.new<StableVersion>(0)
-        defer { std.sync.Channel.release(move results_off) }
+        // 1. Setting OFF at start -> zero requests; flipping ON via sync_updates wakes worker and fetches once.
+        let enabled_tog = std.sync.Shared.new_atomic<u8>(0u8)
+        defer { std.sync.Shared.release_atomic<u8>(move enabled_tog) }
+        let stop_tog = std.sync.Shared.new_atomic<u8>(0u8)
+        defer { std.sync.Shared.release_atomic<u8>(move stop_tog) }
+        let wake_tog = std.sync.Channel.new<u8>(0)
+        defer { std.sync.Channel.release(move wake_tog) }
+        let results_tog = std.sync.Channel.new<StableVersion>(0)
+        defer { std.sync.Channel.release(move results_tog) }
+        let shell = Shell.new(LaunchConfig {}, true)?
+        shell.desk.check_updates = false
         scope {
             let worker = fork {
-                let en = enabled_off.share()
+                let en = enabled_tog.share()
                 defer { std.sync.Shared.release_atomic<u8>(move en) }
-                let st = stop_off.share()
+                let st = stop_tog.share()
                 defer { std.sync.Shared.release_atomic<u8>(move st) }
                 update_check_worker(
-                    UpdateEndpoint { url: "https://127.0.0.1:${srv.ok_port}/disabled-canary", tls: tls.clone(), allow_loopback_for_tests: true },
+                    UpdateEndpoint { url: "https://127.0.0.1:${srv.ok_port}/toggle-on", tls: tls.clone(), allow_loopback_for_tests: true },
                     "0.3.0",
                     UPDATE_CHECK_INTERVAL_NS,
                     en,
                     st,
-                    wake_off,
-                    results_off,
+                    wake_tog,
+                    results_tog,
                 )
             }
             std.sys.Clock.sleep(std.time.millis(150))
-            update_flag_set(stop_off, true)
-            std.sync.Channel.close(wake_off)
+            assert count_route_hits(srv.tmp_dir, "/toggle-on") == 0
+            // Flip ON via sync_updates (and enqueue duplicate wakes to confirm coalescing/drain).
+            shell.desk.check_updates = true
+            let _ = sync_updates(mut shell, true, enabled_tog, wake_tog, results_tog)
+            let _ = wake_tog.send(1u8)
+            let _ = wake_tog.send(1u8)
+            let got = results_tog.recv_timeout(5_000_000_000u64)
+            assert got == .Ok(StableVersion { major: 99, minor: 10, patch: 0 })
+            std.sys.Clock.sleep(std.time.millis(120))
+            // Stale wake signals were drained so it did NOT burst-refetch within the 24 h interval.
+            assert count_route_hits(srv.tmp_dir, "/toggle-on") == 1
+            // Flip OFF again via sync_updates.
+            shell.desk.check_updates = false
+            let _ = sync_updates(mut shell, true, enabled_tog, wake_tog, results_tog)
+            assert !update_flag_is_set(enabled_tog)
+            update_flag_set(stop_tog, true)
+            std.sync.Channel.close(wake_tog)
             std.tasks.Task.join_ok(move worker)
         }
-        assert results_off.try_recv() is .Err(_)
-        let maybe_log: Option<str> = try std.sys.Fs.read_text("${srv.tmp_dir}/requests.jsonl")
-        let req_log = maybe_log ?? ""
-        assert !req_log.contains("/disabled-canary")
 
-        // 2. Setting ON -> checks off UI thread and delivers newer version.
-        let enabled_on = std.sync.Shared.new_atomic<u8>(1u8)
-        defer { std.sync.Shared.release_atomic<u8>(move enabled_on) }
-        let stop_on = std.sync.Shared.new_atomic<u8>(0u8)
-        defer { std.sync.Shared.release_atomic<u8>(move stop_on) }
-        let wake_on = std.sync.Channel.new<u8>(0)
-        defer { std.sync.Channel.release(move wake_on) }
-        let results_on = std.sync.Channel.new<StableVersion>(0)
-        defer { std.sync.Channel.release(move results_on) }
-        let got: Option<StableVersion> = .None
+        // 2. Interval re-check loop: with a 120 ms interval, performs initial check + re-check without spinning.
+        let enabled_int = std.sync.Shared.new_atomic<u8>(1u8)
+        defer { std.sync.Shared.release_atomic<u8>(move enabled_int) }
+        let stop_int = std.sync.Shared.new_atomic<u8>(0u8)
+        defer { std.sync.Shared.release_atomic<u8>(move stop_int) }
+        let wake_int = std.sync.Channel.new<u8>(0)
+        defer { std.sync.Channel.release(move wake_int) }
+        let results_int = std.sync.Channel.new<StableVersion>(0)
+        defer { std.sync.Channel.release(move results_int) }
+        let seen_count: u64 = 0
         scope {
             let worker = fork {
-                let en = enabled_on.share()
+                let en = enabled_int.share()
                 defer { std.sync.Shared.release_atomic<u8>(move en) }
-                let st = stop_on.share()
+                let st = stop_int.share()
                 defer { std.sync.Shared.release_atomic<u8>(move st) }
                 update_check_worker(
-                    UpdateEndpoint { url: "https://127.0.0.1:${srv.ok_port}/newer", tls: tls.clone(), allow_loopback_for_tests: true },
+                    UpdateEndpoint { url: "https://127.0.0.1:${srv.ok_port}/interval-check", tls: tls.clone(), allow_loopback_for_tests: true },
                     "0.3.0",
-                    UPDATE_CHECK_INTERVAL_NS,
+                    120_000_000u64,
                     en,
                     st,
-                    wake_on,
-                    results_on,
+                    wake_int,
+                    results_int,
                 )
             }
-            if results_on.recv_timeout(5_000_000_000u64) is .Ok(v) { got = .Some(v) }
-            update_flag_set(stop_on, true)
-            std.sync.Channel.close(wake_on)
+            if results_int.recv_timeout(5_000_000_000u64) is .Ok(_) { seen_count += 1 }
+            if results_int.recv_timeout(5_000_000_000u64) is .Ok(_) { seen_count += 1 }
+            update_flag_set(stop_int, true)
+            std.sync.Channel.close(wake_int)
             std.tasks.Task.join_ok(move worker)
         }
-        assert got == .Some(StableVersion { major: 99, minor: 10, patch: 0 })
+        let interval_hits = count_route_hits(srv.tmp_dir, "/interval-check")
+        assert seen_count == 2 && interval_hits >= 2 && interval_hits <= 4
 
         // 3. Cancellation interrupts an in-flight slow check promptly without stalling shutdown.
         let enabled_slow = std.sync.Shared.new_atomic<u8>(1u8)
@@ -439,7 +477,7 @@ test "background worker runs off UI thread, makes zero requests when disabled, a
     }
 }
 
-test "update notice renders in EN and ES, opens only repo release page, remembers dismissal until newer version, and respects settings toggle" {
+test "update notice renders in EN and ES, never overlaps command-bar at 860x560, handles browser error, remembers dismissal, and toggles via settings click" {
     provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live } {
         let dir = own_folder("zonda-upd-ui")?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
@@ -495,12 +533,20 @@ test "update notice renders in EN and ES, opens only repo release page, remember
         // `again` remembered Spanish from `window.json`.
         assert again.tree().find("update-notice") is .Some(n2) && n2.label == .Some("v99.1.0 disponible")
 
-        // Settings search finds the update toggle in EN and ES, and toggling it off hides and persists.
+        // Settings search finds the update toggle in EN and ES, scrolls it into view, and clicking the switch toggles & persists.
         assert zonda_ui.panels.settings.search(again.app.desk, "updates")[0].id == "updates"
         assert zonda_ui.panels.settings.search(again.app.desk, "actualizaciones")[0].id == "updates"
-        again.app.show(.Settings(.Advanced))
+        again.play("[{\"type\": \"key\", \"name\": \",\", \"ctrl\": true}]")?
         redraw(mut again)
-        again.app.on(Msg.SetCheckUpdates(false), mut ui.Cmds.new<Msg>())
+        again.play("[{\"type\": \"key\", \"name\": \"f\", \"ctrl\": true}]")?
+        redraw(mut again)
+        again.play("[{\"type\": \"type\", \"text\": \"actualizaciones\", \"every\": 0.01}]")?
+        redraw(mut again)
+        again.play("[{\"type\": \"key\", \"name\": \"Enter\"}]")?
+        redraw(mut again)
+        let _ = again.app.follow_settings(mut again.scene)
+        redraw(mut again)
+        again.play("[{\"key\": \"settings-updates-switch\"}]")?
         redraw(mut again)
         assert !again.app.desk.check_updates
         assert again.app.desk.visible_update() is .None
@@ -513,5 +559,72 @@ test "update notice renders in EN and ES, opens only repo release page, remember
         third.app.desk.config_dir = .Some(dir.clone())
         third.app.remember_window(dir)
         assert !third.app.desk.check_updates
+    }
+}
+
+test "narrow 860x560 window in EN and ES never overlaps command-bar with update-notice" {
+    // 1. With a project open at 860x560 (EN & ES) and 920x560 (ES): command-bar NEVER overlaps top-bar-right.
+    for (w, tag, must_show) in [(MIN_WINDOW_W, "en", true), (MIN_WINDOW_W, "es", false), (920.0f32, "es", true)] {
+        let narrow = probe.Stage.open(Shell.new(LaunchConfig {}, true)?, w, MIN_WINDOW_H)
+        narrow.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: zonda_ui.panels.connect.a_picture(true)? })
+        narrow.app.desk.ws_live = true
+        narrow.app.desk.i18n.set_locale(tag)?
+        narrow.app.desk.available_update = .Some(StableVersion { major: 99, minor: 0, patch: 0 })
+        narrow.app.settle()
+        redraw(mut narrow)
+        let bar_rect = narrow.get("command-bar")?.rect
+        let right_rect = narrow.get("top-bar-right")?.rect
+        assert bar_rect[0] + bar_rect[2] <= right_rect[0]
+        if must_show || narrow.tree().find("update-notice") is .Some(_) {
+            let notice_rect = narrow.get("update-notice")?.rect
+            assert bar_rect[0] + bar_rect[2] <= notice_rect[0]
+            // Clicking btn-update-open hits the button rather than being stolen by command-bar.
+            narrow.app.errands = []
+            narrow.play("[{\"key\": \"btn-update-open\"}]")?
+            assert narrow.app.errands.len() == 1
+            assert narrow.app.errands[0].ask == Ask.OpenPage { tag: "update-release", url: "https://github.com/nicolasLuduena/zonda/releases/tag/v99.0.0" }
+            // Clicking btn-update-dismiss dismisses cleanly.
+            narrow.play("[{\"key\": \"btn-update-dismiss\"}]")?
+            redraw(mut narrow)
+            assert narrow.tree().find("update-notice") is .None
+        }
+        // When extra right-side status chrome crowds the bar, it still never overlaps.
+        narrow.app.desk.dismissed_update = .None
+        narrow.app.desk.ws_live = false
+        redraw(mut narrow)
+        let bar_crowded = narrow.get("command-bar")?.rect
+        let right_crowded = narrow.get("top-bar-right")?.rect
+        assert bar_crowded[0] + bar_crowded[2] <= right_crowded[0]
+    }
+
+    // 2. Start screen at 860x560 in BOTH EN and ES shows update-notice with zero overlap.
+    for tag in ["en", "es"] {
+        let start = probe.Stage.open(Shell.new(LaunchConfig {}, true)?, MIN_WINDOW_W, MIN_WINDOW_H)
+        start.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: zonda_ui.panels.connect.a_picture(false)? })
+        start.app.desk.ws_live = true
+        start.app.desk.i18n.set_locale(tag)?
+        start.app.desk.available_update = .Some(StableVersion { major: 99, minor: 0, patch: 0 })
+        start.app.settle()
+        redraw(mut start)
+        let bar_rect = start.get("command-bar")?.rect
+        let notice_rect = start.get("update-notice")?.rect
+        assert bar_rect[0] + bar_rect[2] <= notice_rect[0]
+    }
+}
+
+test "update release page browser launch failure surfaces service-why-browser notice" {
+    provide { ui.WindowHost, ui.LinuxDesktop, std.sys.Clock.Live, std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.SystemProcess } {
+        let s = Shell.new(LaunchConfig {}, false)?
+        let orders = std.sync.Channel.new<Request>(0)
+        defer { std.sync.Channel.release(move orders) }
+        let news = std.sync.Channel.new<News>(0)
+        defer { std.sync.Channel.release(move news) }
+        let sh = ui.Window.headless(.Dark)
+        defer { sh.close() }
+        // Non-https URL forces open_page_in_os to return Err without spawning a browser.
+        let bad_url = "not-a-valid-page"
+        s.errands.push(Errand { from: .Settings, ask: .OpenPage { tag: "update-release", url: bad_url.clone() } })
+        assert s.pump_host(orders, news, mut sh)
+        assert s.desk.notice is .Some(n) && n.text == s.desk.say_about("service-why-browser", "url", bad_url)
     }
 }

@@ -87,18 +87,17 @@ pub fn should_show_update(
 }
 
 /// Parses a GitHub `/releases/latest` JSON body with strict size/depth bounds, rejecting drafts,
-/// prereleases, malformed tags, and versions that are not newer than `current_version`.
+/// prereleases, omitted `draft`/`prerelease` flags, malformed tags, and versions that are not
+/// newer than `current_version`.
 pub fn parse_latest_release_offer(body: [u8], current_version: str) -> Option<StableVersion> {
     if body.len() > UPDATE_CHECK_MAX_BYTES { return .None }
     let parsed = try zonda.https_client.parse_bounded_json(body)
     let .Ok(doc) = move parsed else { return .None }
     if !doc.is_object() { return .None }
-    if doc.get_view("draft") is .Some(dv) {
-        if dv.as_bool() != .Some(false) { return .None }
-    }
-    if doc.get_view("prerelease") is .Some(pv) {
-        if pv.as_bool() != .Some(false) { return .None }
-    }
+    let .Some(dv) = doc.get_view("draft") else { return .None }
+    if dv.as_bool() != .Some(false) { return .None }
+    let .Some(pv) = doc.get_view("prerelease") else { return .None }
+    if pv.as_bool() != .Some(false) { return .None }
     let .Some(tag_val) = doc.get_view("tag_name") else { return .None }
     let .Some(tag) = tag_val.as_str() else { return .None }
     let .Some(candidate) = StableVersion.parse(tag) else { return .None }
@@ -182,12 +181,15 @@ pub fn update_check_worker(
             if (try wake.recv()) is .Err(_) { break }
             continue
         }
+        // Drain any coalesced wake signals queued before or during rapid setting toggles.
+        while wake.try_recv() is .Ok(_) {}
         let offer = fetch_newer_release(endpoint, current_version, || update_flag_is_set(stop) || !update_flag_is_set(enabled))
         if offer is .Some(ver) && !update_flag_is_set(stop) && update_flag_is_set(enabled) {
             let _ = results.send(ver)
         }
         if update_flag_is_set(stop) { break }
         if !update_flag_is_set(enabled) { continue }
+        while wake.try_recv() is .Ok(_) {}
         let until = std.sys.Clock.now().saturating_add(interval_ns)
         loop {
             if update_flag_is_set(stop) || !update_flag_is_set(enabled) { break }
