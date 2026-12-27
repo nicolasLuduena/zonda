@@ -174,8 +174,8 @@ pub fn shown_shape_color(project: zonda.doc.Project, at: LayerRef, shape: zonda.
 }
 
 priv fn bound(project: zonda.doc.Project, at: LayerRef, property: zonda.doc.LayerProperty) -> Option<zonda.doc.VariableValue> {
-    let .Some(id) = project.layer_binding(at.composition_id, at.page_id, at.layer_id, property) else { return .None }
-    let .Some(v) = project.variables.get_view(id.as_str()) else { return .None }
+    let .Some(id) = tie(project, at, property) else { return .None }
+    let .Some(v) = project.variables.get_view(id) else { return .None }
     .Some(v.value.clone())
 }
 
@@ -189,6 +189,16 @@ pub fn shown_opacity(project: zonda.doc.Project, at: LayerRef, opacity: f32) -> 
 }
 
 priv fn change_layer(change: Change, on: Picked, at: LayerRef, layer: zonda.doc.Layer, project: zonda.doc.Project, desk: zonda_ui.Desk) -> Option<zonda.proto.Transaction> {
+    if at.is_timed() {
+        match change {
+            .Effect { .. } | .FilterNumber { .. } | .Blend(_) | .Lut(_) | .Matte(_) => return .None
+            .Duplicate => return duplicate_timed(at, project, desk)
+            .Delete => return one(desk.say("edit-delete"), .RemoveTimedText { composition_id: at.composition_id.clone(), text_id: at.layer_id.clone() })
+            .Shown(yes) => return if yes == layer.visible { .None } else { show_timed(at, yes, layer.locked, desk.say("layers-tx-toggle-visibility")) }
+            .Locked(yes) => return if yes == layer.locked { .None } else { one(desk.say("layers-tx-toggle-lock"), lock_timed(at, yes)) }
+            _ => {}
+        }
+    }
     match change {
         .Place(to) => if to == layer.transform { .None } else { build_inspector_transform_tx(at, to, desk.say("inspector-tx-transform-layer")) }
         .Opacity(o) => {
@@ -199,14 +209,14 @@ priv fn change_layer(change: Change, on: Picked, at: LayerRef, layer: zonda.doc.
         .Fill(fill) => {
             let .Shape(shape) = layer.content else { return .None }
             if shape.geometry is .Line { .. } { return .None }
-            let is_bound = project.layer_binding(at.composition_id, at.page_id, at.layer_id, .ShapeFillColor) is .Some(_)
+            let is_bound = tie(project, at, .ShapeFillColor) is .Some(_)
             if fill == shape.fill && !is_bound { return .None }
             let tx = build_inspector_shape_fill_tx(at.composition_id, at.page_id, at.layer_id, fill, desk.say("inspector-tx-shape-fill"))
             by_hand(tx, at, .ShapeFillColor, project)
         }
         .Stroke(stroke) => {
             let .Shape(shape) = layer.content else { return .None }
-            let is_bound = project.layer_binding(at.composition_id, at.page_id, at.layer_id, .ShapeStrokeColor) is .Some(_)
+            let is_bound = tie(project, at, .ShapeStrokeColor) is .Some(_)
             let same = match stroke { .Clear => shape.stroke is .None, .Set { stroke: next } => shape.stroke == .Some(next) }
             if same && !is_bound { return .None }
             let tx = build_inspector_shape_stroke_tx(at.composition_id, at.page_id, at.layer_id, stroke, desk.say("inspector-tx-shape-stroke"))
@@ -244,13 +254,15 @@ priv fn several(label: str, move commands: Vec<zonda.proto.Command>) -> Option<z
     match (try zonda.proto.Transaction.new(label, move commands)) { .Ok(tx) => .Some(move tx), .Err(_) => .None }
 }
 
-priv fn binding(at: LayerRef, property: zonda.doc.LayerProperty, move variable_id: Option<zonda.doc.VariableId>) -> zonda.proto.Command {
+/// Has `property` of the layer follow a variable, or none.
+pub fn binding(at: LayerRef, property: zonda.doc.LayerProperty, move variable_id: Option<zonda.doc.VariableId>) -> zonda.proto.Command {
+    if at.is_timed() { return timed_binding(at, property, move variable_id) }
     .BindLayerVariable { composition_id: at.composition_id.clone(), page_id: at.page_id.clone(), layer_id: at.layer_id.clone(), property, variable_id }
 }
 
 /// What is set by hand follows the brand no more, or nothing would be seen of it.
 priv fn by_hand(move tx: Option<zonda.proto.Transaction>, at: LayerRef, property: zonda.doc.LayerProperty, project: zonda.doc.Project) -> Option<zonda.proto.Transaction> {
-    if project.layer_binding(at.composition_id, at.page_id, at.layer_id, property) is .None { return move tx }
+    if tie(project, at, property) is .None { return move tx }
     let .Some(made) = tx else { return .None }
     let commands = made.commands.clone()
     commands.push(binding(at, property, .None))
@@ -259,7 +271,7 @@ priv fn by_hand(move tx: Option<zonda.proto.Transaction>, at: LayerRef, property
 
 /// Binds `property` to a variable, after `first`.
 priv fn follow(id: str, at: LayerRef, property: zonda.doc.LayerProperty, move first: Vec<zonda.proto.Command>, project: zonda.doc.Project, desk: zonda_ui.Desk) -> Option<zonda.proto.Transaction> {
-    if project.layer_binding(at.composition_id, at.page_id, at.layer_id, property) is .Some(now) && now.as_str() == id && first.is_empty() { return .None }
+    if tie(project, at, property) is .Some(now) && now == id && first.is_empty() { return .None }
     let .Ok(variable_id) = (try zonda.doc.VariableId.new(id)) else { return .None }
     let commands = move first
     commands.push(binding(at, property, .Some(variable_id)))
@@ -309,10 +321,9 @@ priv fn change_text(change: Change, at: LayerRef, layer: zonda.doc.Layer, projec
         .TextColor(c) => { next.color = c; property = .Some(.TextColor) }
         _ => return .None
     }
-    let is_bound = property is .Some(p) && project.layer_binding(at.composition_id, at.page_id, at.layer_id, p) is .Some(_)
+    let is_bound = property is .Some(p) && tie(project, at, p) is .Some(_)
     if words == text && next == style && !is_bound { return .None }
-    let content = zonda.doc.LayerKind.Text { text: words, language: language.clone(), style: next }
-    let tx = one(label, .UpdateLayer { composition_id: at.composition_id.clone(), page_id: at.page_id.clone(), layer_id: at.layer_id.clone(), content: .Some(move content) })
+    let tx = one(label, write_text(at, words, language, next))
     if property is .Some(p) { by_hand(move tx, at, p, project) } else { move tx }
 }
 
@@ -322,8 +333,7 @@ pub fn put_words(words: str, at: LayerRef, desk: zonda_ui.Desk) -> Option<zonda_
     let .Some(layer) = find_static_layer(m.project, at) else { return .None }
     let .Text { language, style, .. } = layer.content else { return .None }
     if layer.locked { return .None }
-    let content = zonda.doc.LayerKind.Text { text: words.clone(), language: language.clone(), style: style.clone() }
-    let tx = one(desk.say("edit-tx-words"), .UpdateLayer { composition_id: at.composition_id.clone(), page_id: at.page_id.clone(), layer_id: at.layer_id.clone(), content: .Some(move content) })
+    let tx = one(desk.say("edit-tx-words"), write_text(at, words, language, style))
     zonda_ui.Choice.of("inspector-edit", desk.say("edit-words"), tx)
 }
 
@@ -450,8 +460,9 @@ pub fn scaled(place: zonda.doc.Transform2D, to: f32) -> zonda.doc.Transform2D {
 pub fn center_on_page(at: LayerRef, desk: zonda_ui.Desk) -> Option<Change> {
     let .Some(m) = desk.mirror else { return .None }
     let .Some(comp) = m.project.compositions.get_view(at.composition_id) else { return .None }
-    let .Static { pages } = comp.body else { return .None }
     let .Some(layer) = find_static_layer(m.project, at) else { return .None }
+    if comp.body is .Timed { timeline } { return .Some(.Place(zonda.doc.Transform2D { x: timeline.width.to_f32() / 2.0, y: timeline.height.to_f32() / 2.0, ..layer.transform })) }
+    let .Static { pages } = comp.body else { return .None }
     for page in pages {
         if page.id == at.page_id { return .Some(.Place(zonda.doc.Transform2D { x: page.width.to_f32() / 2.0, y: page.height.to_f32() / 2.0, ..layer.transform })) }
     }

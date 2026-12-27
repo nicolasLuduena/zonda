@@ -164,8 +164,7 @@ pub fn followed(desk: zonda_ui.Desk) -> Vec<str> {
     let ids: Vec<str> = []
     let .Some(m) = desk.mirror else { return ids }
     let .Some(.Layer(at)) = zonda_ui.panels.inspector.picked(desk) else { return ids }
-    for b in m.project.variable_bindings { if b.layer_id == at.layer_id && b.page_id == at.page_id && b.composition_id == at.composition_id { ids.push(b.variable_id.as_str().clone()) } }
-    ids
+    zonda_ui.panels.inspector.ties(m.project, at)
 }
 
 /// Gives a variable its value, and makes it when there is none, called `name`.
@@ -216,6 +215,9 @@ pub fn uses_of(project: zonda.doc.Project) -> Map<str, Uses> {
             if one.fill_variable is .Some(f) { count(mut uses, f, one.locked) }
             if one.stroke_variable is .Some(f) { count(mut uses, f, one.locked) }
         }
+        for one in project.timed_texts_for(composition_id) {
+            for id in [one.text_variable, one.font_variable, one.color_variable] { if id is .Some(f) { count(mut uses, f, one.locked) } }
+        }
         let .Some(comp) = project.compositions.get_view(composition_id) else { continue }
         let .Static { pages } = comp.body else { continue }
         for page in pages { for layer in page.layers { if layer.locked { let _ = locked.insert("$composition_id\n${page.id}\n${layer.id}") } } }
@@ -262,6 +264,17 @@ priv fn as_they_look(id: str, project: zonda.doc.Project) -> Vec<zonda.proto.Com
         if layer.locked { commands.push(.SetLayerLock { composition_id: at.composition_id.clone(), page_id: at.page_id.clone(), layer_id: at.layer_id.clone(), locked: false }) }
         commands.push(change)
         if layer.locked { commands.push(.SetLayerLock { composition_id: at.composition_id, page_id: at.page_id, layer_id: at.layer_id, locked: true }) }
+    }
+    for composition_id in zonda.doc.sorted_keys(project.compositions) {
+        for one in project.timed_texts_for(composition_id) {
+            let next = one.style.clone()
+            if one.color_variable == .Some(id.clone()) && v.value is .Color(c) { next.color = c }
+            if one.font_variable == .Some(id.clone()) && v.value is .Font(f) { next.font_family = f.clone() }
+            if next == one.style { continue }
+            if one.locked { commands.push(.SetTimedTextLock { composition_id: composition_id.clone(), text_id: one.id.clone(), locked: false }) }
+            commands.push(.UpdateTimedText { composition_id: composition_id.clone(), text_id: one.id.clone(), style: .Some(next) })
+            if one.locked { commands.push(.SetTimedTextLock { composition_id: composition_id.clone(), text_id: one.id.clone(), locked: true }) }
+        }
     }
     let .Color(c) = v.value else { return commands }
     for composition_id in zonda.doc.sorted_keys(project.compositions) {
@@ -366,7 +379,7 @@ pub fn has_design(project: zonda.doc.Project) -> bool {
     !colors.is_empty() || !fonts.is_empty()
 }
 
-priv fn is_free(project: zonda.doc.Project, at: zonda_ui.panels.inspector.LayerRef, property: zonda.doc.LayerProperty) -> bool { project.layer_binding(at.composition_id, at.page_id, at.layer_id, property) is .None }
+priv fn is_free(project: zonda.doc.Project, at: zonda_ui.panels.inspector.LayerRef, property: zonda.doc.LayerProperty) -> bool { zonda_ui.panels.inspector.tie(project, at, property) is .None }
 
 priv fn site(at: zonda_ui.panels.inspector.LayerRef, property: zonda.doc.LayerProperty) -> Site {
     .Layer { composition_id: at.composition_id.clone(), page_id: at.page_id.clone(), layer_id: at.layer_id.clone(), property }
@@ -396,10 +409,18 @@ priv fn in_design(project: zonda.doc.Project) -> (Vec<Used<zonda.doc.ColorRgba>>
                     }
                 }
             }
-            .Timed { .. } => for one in project.timed_shapes_for(composition_id) {
+            .Timed { .. } => {
+                for one in project.timed_texts_for(composition_id) {
+                    if one.locked { continue }
+                    let at = zonda_ui.panels.inspector.LayerRef { composition_id: composition_id.clone(), page_id: zonda_ui.panels.inspector.TIMED_PAGE_ID, layer_id: one.id.clone() }
+                    if one.color_variable is .None { note(mut colors, one.style.color, site(at, .TextColor), true, 0.0) }
+                    if one.font_variable is .None { note(mut fonts, one.style.font_family, site(at, .TextFontFamily), true, one.style.font_size * one.transform.scale_y) }
+                }
+                for one in project.timed_shapes_for(composition_id) {
                 if one.locked { continue }
                 if one.shape.fill is .Solid(c) && c.a > 0.0 && one.fill_variable is .None { note(mut colors, c, .Timed { composition_id: composition_id.clone(), shape_id: one.id.clone(), stroke: false }, false, 0.0) }
                 if one.shape.stroke is .Some(st) && st.color.a > 0.0 && one.stroke_variable is .None { note(mut colors, st.color, .Timed { composition_id: composition_id.clone(), shape_id: one.id.clone(), stroke: true }, false, 0.0) }
+                }
             }
         }
     }
@@ -447,7 +468,7 @@ priv fn define(mut commands: Vec<zonda.proto.Command>, project: zonda.doc.Projec
     commands.push(.DefineVariable { variable: zonda.doc.Variable { id: variable_id.clone(), name: .Some(name.clone()), value: value.clone() } })
     for site in sites {
         match site {
-            .Layer { composition_id, page_id, layer_id, property } => commands.push(.BindLayerVariable { composition_id: composition_id.clone(), page_id: page_id.clone(), layer_id: layer_id.clone(), property, variable_id: .Some(variable_id.clone()) })
+            .Layer { composition_id, page_id, layer_id, property } => commands.push(zonda_ui.panels.inspector.binding(zonda_ui.panels.inspector.LayerRef { composition_id: composition_id.clone(), page_id: page_id.clone(), layer_id: layer_id.clone() }, property, .Some(variable_id.clone())))
             .Timed { composition_id, shape_id, stroke } => {
                 let to = zonda.proto.VariableBindingUpdate.Set { variable_id: variable_id.clone() }
                 commands.push(if stroke { zonda.proto.Command.UpdateTimedShape { composition_id: composition_id.clone(), shape_id: shape_id.clone(), stroke_variable: .Some(move to) } }

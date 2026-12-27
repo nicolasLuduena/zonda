@@ -49,3 +49,58 @@ test "a pull ends when another film opens, though its clip has the same name the
         assert s.tend_film(desk, false) == ends && s.manipulation.is_dragging() != ends
     }
 }
+
+/// The page of the canvas tests as a film of 4 s, with two texts over it. The second starts at 2 s.
+priv fn film_with_texts() -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails { zonda.i18n.Error, zonda.doc.DocError, zonda.time.TimeError } {
+    let stage = rot_stage(rot_put(0.0), 1440.0, 900.0, "en")?
+    let project = rot_project(rot_put(0.0))?
+    project.compositions.insert("comp-canvas", zonda.doc.Composition { id: "comp-canvas", name: "Film", body: .Timed { timeline: zonda.doc.Timeline {
+        width: 640, height: 360, background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255), frame_rate: zonda.time.FrameRate.new(30, 1)?, duration: zonda.time.Ticks.from_seconds(4)?, tracks: []
+    } } })
+    project.variables.insert("who", zonda.doc.Variable { id: zonda.doc.VariableId.from_unchecked("who"), value: .String("some words that wrap") })
+    let texts: Vec<zonda.doc.TimedTextLayer> = []
+    for (id, from) in [("one", 0i64), ("two", 2)] {
+        texts.push(zonda.doc.TimedTextLayer {
+            id: id.clone(), name: id.clone(), timeline_in: zonda.time.Ticks.from_seconds(from)?, duration: zonda.time.Ticks.from_seconds(2)?, visible: true, opacity: 1.0
+            transform: zonda.doc.Transform2D { x: 320.0, y: 180.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 }, text: "own words", language: "en", text_variable: .Some("who")
+            style: zonda.doc.TextStyle { font_family: "Inter", font_size: 24.0, font_weight: 400, color: zonda.doc.ColorRgba.from_u8(255, 255, 255, 255), alignment: .Left, max_width: .Some(300.0) }
+        })
+    }
+    project.timed_texts.insert("comp-canvas", texts)
+    clm_sync_project(mut stage, project, 1)?
+    stage.app.panels.timeline.selected_clip = .Some(zonda_ui.panels.timeline.SelectedTimelineClip { track_id: zonda_ui.panels.timeline.TEXT_TRACK_ID, clip_id: "one", is_audio: false })
+    stage.app.settle()
+    stage.app.errands.clear()
+    rot_draw(mut stage)
+    stage
+}
+
+test "a text over a film that stands still is one of its layers, as it is drawn, and only while it shows" {
+    let stage = film_with_texts()?
+    let .Some((_, page)) = film_page(stage.app.desk) else { assert false; return }
+    assert page.layers.len() == 1 && clip_of_key(page.layers[0].id) == .Some(("", "one"))
+    assert page.layers[0].content is .Text { text, .. } && text == "some words that wrap"
+    stage.app.desk.playhead = zonda.time.Ticks.from_seconds(2)?
+    assert film_page(stage.app.desk) is .Some((_, later)) && later.layers.len() == 1 && clip_of_key(later.layers[0].id) == .Some(("", "two"))
+}
+
+test "a text over a film is pulled at its corner and its side, and each is one change of that text" {
+    for (handle, wraps) in [("canvas-handle-bottom-right", false), ("canvas-handle-right", true)] {
+        let stage = film_with_texts()?
+        let at = hdl_press(mut stage, handle)?
+        hdl_to(mut stage, at.0 - 60.0, at.1 - 20.0)
+        let .Some(shown) = stage.app.panels.canvas.pulled_clip() else { assert false; return }
+        assert shown.track_id == "" && shown.clip_id == "one" && (shown.max_width is .Some(_)) == wraps
+        hdl_up(mut stage, at.0 - 60.0, at.1 - 20.0)
+        let made: Vec<zonda.proto.Transaction> = []
+        for errand in stage.app.errands { if errand.ask is .Edit { transaction, .. } { made.push(zonda.proto.Transaction.from_json_str(transaction)?) } }
+        assert made.len() == 1 && made[0].commands.len() == 1
+        let .UpdateTimedText { composition_id, text_id, transform: .Some(to), style, text, .. } = made[0].commands[0] else { assert false; return }
+        // What it says and what it follows is not touched.
+        assert composition_id == "comp-canvas" && text_id == "one" && text is .None
+        if wraps { assert to.scale_x == 1.0 && style is .Some(st) && st.max_width == shown.max_width && st.max_width is .Some(w) && w < 300.0 && st.font_size == 24.0 }
+        else { assert to.scale_x < 1.0 && to.scale_x == to.scale_y && style is .None }
+        // It stays there until the project has it.
+        assert stage.app.panels.canvas.pulled_clip() is .Some(kept) && kept == shown
+    }
+}

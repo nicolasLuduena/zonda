@@ -47,6 +47,8 @@ pub struct SelectedTimelineClip {
 /// Canonical display category for the four multi-track Timeline lanes.
 @derive(Copy, Eq, Hash, Show)
 pub enum TimelineLaneKind {
+    /// Of the text over a film, above all others, and only when there is some.
+    Text
     Video
     Overlay
     Audio
@@ -64,6 +66,7 @@ pub const ALL_TIMELINE_LANE_KINDS: [TimelineLaneKind; 4] = [
 /// Fluent `.ftl` key for this lane category's display title.
 pub fn TimelineLaneKind.label_key(kind: TimelineLaneKind) -> str {
     match kind {
+        .Text => "timeline-track-text"
         .Video => "timeline-track-video"
         .Overlay => "timeline-track-overlay"
         .Audio => "timeline-track-audio"
@@ -74,6 +77,7 @@ pub fn TimelineLaneKind.label_key(kind: TimelineLaneKind) -> str {
 /// Stable element key suffix for this lane category.
 pub fn TimelineLaneKind.key_slug(kind: TimelineLaneKind) -> str {
     match kind {
+        .Text => "text"
         .Video => "video"
         .Overlay => "overlay"
         .Audio => "audio"
@@ -228,16 +232,17 @@ pub fn build_timeline_snapshot(project: zonda.doc.Project, composition_id: str) 
     let audio_tracks = project.audio_tracks_for(composition_id)
     let dur = timeline.duration
 
-    let lanes: Vec<TimelineLaneView> = []
+    let lanes = text_lanes(project, composition_id, dur)
 
     for lane_kind in ALL_TIMELINE_LANE_KINDS {
         match lane_kind {
+            .Text => {}
             .Video | .Overlay | .Captions => {
                 let target_kind: zonda.doc.TrackKind = match lane_kind {
                     .Video => .Video
                     .Overlay => .Overlay
                     .Captions => .Caption
-                    .Audio => continue
+                    .Text | .Audio => continue
                 }
                 let matched_any = false
                 for track in timeline.tracks {
@@ -369,6 +374,8 @@ pub fn resolve_selected_clip(
                     if c.id == sel.clip_id { return .Some(sel.clone()) }
                 }
             }
+        } else if sel.track_id == TEXT_TRACK_ID {
+            if find_text(project, composition_id, sel.clip_id) is .Some(_) { return .Some(sel.clone()) }
         } else {
             for t in timeline.tracks {
                 if t.id != sel.track_id { continue }
@@ -386,7 +393,7 @@ pub fn resolve_selected_clip(
 pub fn next_unique_clip_id(project: zonda.doc.Project, composition_id: str, base_clip_id: str) -> str {
     let used: Set<str> = Set.new()
     if get_timed_timeline(project, composition_id) is .Some(timeline) {
-        for track in timeline.tracks {
+        for track in with_text_track(project, composition_id, timeline).tracks {
             for clip in track.clips {
                 let _ = used.insert(clip.id.clone())
             }
@@ -419,11 +426,20 @@ pub fn edit_step_ticks(frame_rate: zonda.time.FrameRate, step_frames: i64) -> zo
     if fallback is .Ok(t) { t } else { zonda.time.Ticks.new(1i64) }
 }
 
+/// The clip and its track. A text comes with a track of its own, for the others don't stand in its way.
 priv fn find_track_and_clip(
+    project: zonda.doc.Project,
+    composition_id: str,
     timeline: zonda.doc.Timeline,
     track_id: str,
     clip_id: str,
 ) -> Option<(zonda.doc.Track, zonda.doc.Clip)> {
+    if track_id == TEXT_TRACK_ID {
+        let .Some(texts) = text_track(project, composition_id) else { return .None }
+        let .Some(at) = texts.clips.find_index(|c| c.id == clip_id) else { return .None }
+        let clip = texts.clips[at].clone()
+        return .Some((zonda.doc.Track { clips: [clip.clone()], ..texts }, clip))
+    }
     for track in timeline.tracks {
         if track.id != track_id { continue }
         for clip in track.clips {
@@ -537,7 +553,7 @@ pub fn build_split_clip_transaction(
     tx_label: str,
 ) -> Option<(str, zonda.proto.Transaction)> {
     let .Some(timeline) = get_timed_timeline(project, composition_id) else { return .None }
-    let .Some((track, clip)) = find_track_and_clip(timeline, track_id, clip_id) else { return .None }
+    let .Some((track, clip)) = find_track_and_clip(project, composition_id, timeline, track_id, clip_id) else { return .None }
     let .Some(range) = clip_timeline_range(clip) else { return .None }
     if split_at.as_i64() <= range.start.as_i64() || split_at.as_i64() >= range.end.as_i64() {
         return .None
@@ -559,6 +575,10 @@ pub fn build_split_clip_transaction(
     }
 
     let new_clip_id = next_unique_clip_id(project, composition_id, clip_id)
+    if track_id == TEXT_TRACK_ID {
+        let .Some(tx) = split_text(project, composition_id, clip_id, split_at, new_clip_id, tx_label) else { return .None }
+        return .Some((move new_clip_id, move tx))
+    }
     let .Some(tx) = make_single_tx(
         tx_label,
         zonda.proto.Command.SplitClip {
@@ -585,7 +605,7 @@ pub fn build_trim_clip_in_transaction(
     tx_label: str,
 ) -> Option<zonda.proto.Transaction> {
     let .Some(timeline) = get_timed_timeline(project, composition_id) else { return .None }
-    let .Some((track, clip)) = find_track_and_clip(timeline, track_id, clip_id) else { return .None }
+    let .Some((track, clip)) = find_track_and_clip(project, composition_id, timeline, track_id, clip_id) else { return .None }
     let .Some(range) = clip_timeline_range(clip) else { return .None }
 
     if new_timeline_in.as_i64() < 0i64
@@ -625,6 +645,7 @@ pub fn build_trim_clip_in_transaction(
     if !source_bounds_fit(project, track.kind, clip, new_duration, new_source_in) {
         return .None
     }
+    if track_id == TEXT_TRACK_ID { return place_text(project, composition_id, clip_id, .Some(new_timeline_in), .Some(new_duration), tx_label) }
 
     make_single_tx(
         tx_label,
@@ -650,7 +671,7 @@ pub fn build_trim_clip_out_transaction(
     tx_label: str,
 ) -> Option<zonda.proto.Transaction> {
     let .Some(timeline) = get_timed_timeline(project, composition_id) else { return .None }
-    let .Some((track, clip)) = find_track_and_clip(timeline, track_id, clip_id) else { return .None }
+    let .Some((track, clip)) = find_track_and_clip(project, composition_id, timeline, track_id, clip_id) else { return .None }
 
     if new_duration.as_i64() <= 0i64 || new_duration.as_i64() == clip.duration.as_i64() {
         return .None
@@ -663,6 +684,7 @@ pub fn build_trim_clip_out_transaction(
     if !source_bounds_fit(project, track.kind, clip, new_duration, clip.source_in) {
         return .None
     }
+    if track_id == TEXT_TRACK_ID { return place_text(project, composition_id, clip_id, .None, .Some(new_duration), tx_label) }
 
     make_single_tx(
         tx_label,
@@ -687,7 +709,7 @@ pub fn resolve_trim_in_target(
     playhead: zonda.time.Ticks,
 ) -> Option<zonda.time.Ticks> {
     let .Some(timeline) = get_timed_timeline(project, composition_id) else { return .None }
-    let .Some((_, clip)) = find_track_and_clip(timeline, track_id, clip_id) else { return .None }
+    let .Some((_, clip)) = find_track_and_clip(project, composition_id, timeline, track_id, clip_id) else { return .None }
     let .Some(range) = clip_timeline_range(clip) else { return .None }
     if playhead.as_i64() > range.start.as_i64() && playhead.as_i64() < range.end.as_i64() {
         return .Some(playhead)
@@ -714,7 +736,7 @@ pub fn resolve_trim_out_target(
     playhead: zonda.time.Ticks,
 ) -> Option<zonda.time.Ticks> {
     let .Some(timeline) = get_timed_timeline(project, composition_id) else { return .None }
-    let .Some((_, clip)) = find_track_and_clip(timeline, track_id, clip_id) else { return .None }
+    let .Some((_, clip)) = find_track_and_clip(project, composition_id, timeline, track_id, clip_id) else { return .None }
     let .Some(range) = clip_timeline_range(clip) else { return .None }
     if playhead.as_i64() > range.start.as_i64() && playhead.as_i64() < range.end.as_i64() {
         let sub_res = try playhead.checked_sub(range.start)
@@ -754,12 +776,12 @@ pub fn build_move_clip_transaction(
     tx_label: str,
 ) -> Option<zonda.proto.Transaction> {
     let .Some(timeline) = get_timed_timeline(project, composition_id) else { return .None }
-    let .Some((source_track, clip)) = find_track_and_clip(timeline, track_id, clip_id) else { return .None }
+    let .Some((source_track, clip)) = find_track_and_clip(project, composition_id, timeline, track_id, clip_id) else { return .None }
     let dest_track_id = match target_track_id {
         .Some(tid) => tid.clone()
         .None => track_id.clone()
     }
-    let dest_track_opt: Option<zonda.doc.Track> = .None
+    let dest_track_opt: Option<zonda.doc.Track> = if dest_track_id == track_id { .Some(source_track.clone()) } else { .None }
     for t in timeline.tracks {
         if t.id == dest_track_id {
             dest_track_opt = .Some(t.clone())
@@ -782,6 +804,8 @@ pub fn build_move_clip_transaction(
     if new_range.end.as_i64() > timeline.duration.as_i64() || has_track_overlap(dest_track, clip_id, new_range) {
         return .None
     }
+
+    if track_id == TEXT_TRACK_ID { return place_text(project, composition_id, clip_id, .Some(new_timeline_in), .None, tx_label) }
 
     let wire_target: Option<str> = match target_track_id {
         .Some(tid) if tid != track_id => .Some(tid.clone())
@@ -813,7 +837,7 @@ pub fn resolve_nudge_move_target(
         return .None
     }
     let .Some(timeline) = get_timed_timeline(project, composition_id) else { return .None }
-    let .Some((track, clip)) = find_track_and_clip(timeline, track_id, clip_id) else { return .None }
+    let .Some((track, clip)) = find_track_and_clip(project, composition_id, timeline, track_id, clip_id) else { return .None }
     let step = edit_step_ticks(timeline.frame_rate, DEFAULT_EDIT_STEP_FRAMES)
 
     let max_res = try timeline.duration.checked_sub(clip.duration)
@@ -887,7 +911,8 @@ pub fn build_ripple_delete_clip_transaction(
     tx_label: str,
 ) -> Option<zonda.proto.Transaction> {
     let .Some(timeline) = get_timed_timeline(project, target.composition_id) else { return .None }
-    let .Some(_) = find_track_and_clip(timeline, target.track_id, target.clip_id) else { return .None }
+    let .Some(_) = find_track_and_clip(project, target.composition_id, timeline, target.track_id, target.clip_id) else { return .None }
+    if target.track_id == TEXT_TRACK_ID { return remove_text(project, target.composition_id, target.clip_id, tx_label) }
 
     make_single_tx(
         tx_label,
@@ -994,7 +1019,7 @@ pub fn start_clip_drag(
     rail_w: f32,
 ) -> Option<ClipDragPreview> {
     let .Some(timeline) = get_timed_timeline(project, composition_id) else { return .None }
-    let .Some((_, clip)) = find_track_and_clip(timeline, track_id, clip_id) else { return .None }
+    let .Some((_, clip)) = find_track_and_clip(project, composition_id, timeline, track_id, clip_id) else { return .None }
     .Some(ClipDragPreview {
         track_id: track_id.clone(),
         clip_id: clip_id.clone(),
@@ -1035,6 +1060,7 @@ priv fn clip_neighbor_bounds(
 /// Where every other clip of the composition starts and ends, whatever its lane.
 priv fn other_edges(project: zonda.doc.Project, timeline: zonda.doc.Timeline, composition_id: str, clip_id: str) -> Vec<i64> {
     let out: Vec<i64> = []
+    for one in project.timed_texts_for(composition_id) { if one.id != clip_id { out.push(one.timeline_in.value); out.push(one.timeline_in.value.saturating_add(one.duration.value)) } }
     for track in timeline.tracks {
         for c in track.clips { if c.id != clip_id { out.push(c.timeline_in.value); out.push(c.timeline_in.value.saturating_add(c.duration.value)) } }
     }
@@ -1128,7 +1154,7 @@ pub fn update_clip_drag(
         return
     }
     let .Some(timeline) = get_timed_timeline(project, composition_id) else { return }
-    let .Some((track, clip)) = find_track_and_clip(timeline, drag.track_id, drag.clip_id) else { return }
+    let .Some((track, clip)) = find_track_and_clip(project, composition_id, timeline, drag.track_id, drag.clip_id) else { return }
     let dur = timeline.duration.as_i64()
     if dur <= 0i64 || drag.rail_w <= 0.0 { return }
 

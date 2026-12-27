@@ -1,0 +1,78 @@
+namespace zonda_ui.panels.timeline
+
+priv const S: i64 = zonda.time.TICKS_PER_SECOND
+
+/// The multitrack film of 2 s, with these texts: id, start and length in tenths of a second.
+priv fn with_texts(texts: [(str, i64, i64)], locked: bool = false) -> zonda.doc.Project fails { zonda.doc.DocError } {
+    let p = zonda.doc.Project.from_json_str(MULTITRACK_PROJECT_JSON)?
+    let all: Vec<zonda.doc.TimedTextLayer> = []
+    for (id, from, long) in texts {
+        all.push(zonda.doc.TimedTextLayer {
+            id: id.clone(), name: "Title", timeline_in: zonda.time.Ticks.new(from * S / 10), duration: zonda.time.Ticks.new(long * S / 10), visible: true, locked, opacity: 1.0
+            transform: zonda.doc.Transform2D { x: 64.0, y: 48.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 }, text: "\nWords of $id\nmore", language: "en"
+            style: zonda.doc.TextStyle { font_family: "Liberation Sans", font_size: 12.0, font_weight: 700, color: zonda.doc.ColorRgba.from_u8(255, 255, 255, 255), alignment: .Center }
+        })
+    }
+    p.timed_texts.insert("comp-reel", all)
+    p.validate()?
+    p
+}
+
+priv fn stage_with(project: zonda.doc.Project) -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails { zonda.doc.DocError, zonda.i18n.Error } { make_stage_with_json(project.to_json_pretty()?, "/projects/CampaignStudio", "en", .Some("a-reel"))? }
+
+priv fn at(tenths: i64) -> zonda.time.Ticks { zonda.time.Ticks.new(tenths * S / 10) }
+
+test "a film with text has as few lanes for it as show each one whole, on top, and one without has none" {
+    let plain = build_timeline_snapshot(zonda.doc.Project.from_json_str(MULTITRACK_PROJECT_JSON)?, "comp-reel")
+    assert plain is .Some(p) && p.lanes.len() == 4 && p.lanes.all(|l| !(l.lane_kind is .Text))
+    let .Some(snap) = build_timeline_snapshot(with_texts([("late", 10i64, 5i64), ("one", 0, 10), ("over", 5, 10)])?, "comp-reel") else { assert false; return }
+    assert [l.lane_kind for l in snap.lanes] == [.Text, .Text, .Video, .Overlay, .Audio, .Captions]
+    assert [c.name.clone() for c in snap.lanes[0].clips] == ["Words of one", "Words of late"] && [c.clip_id.clone() for c in snap.lanes[1].clips] == ["over"]
+}
+
+test "a text is moved, trimmed, split and removed, whatever other text is there" {
+    let p = with_texts([("one", 5i64, 10i64), ("other", 0, 20)])?
+    let id = "comp-reel"
+    let pick: Option<SelectedTimelineClip> = .Some(SelectedTimelineClip { track_id: TEXT_TRACK_ID, clip_id: "one", is_audio: false })
+    assert resolve_selected_clip(p, id, pick) == pick
+    let .Some(moved) = build_move_clip_transaction(p, id, TEXT_TRACK_ID, "one", .None, at(8), "m") else { assert false; return }
+    assert moved.commands == [.UpdateTimedText { composition_id: id.clone(), text_id: "one", timeline_in: .Some(at(8)) }]
+    assert build_move_clip_transaction(p, id, TEXT_TRACK_ID, "one", .None, at(11), "m") is .None
+    // A text has no source that ends: its start goes back to that of the film.
+    let .Some(start) = build_trim_clip_in_transaction(p, id, TEXT_TRACK_ID, "one", at(0), "t") else { assert false; return }
+    assert start.commands == [.UpdateTimedText { composition_id: id.clone(), text_id: "one", timeline_in: .Some(at(0)), duration: .Some(at(15)) }]
+    let .Some(end) = build_trim_clip_out_transaction(p, id, TEXT_TRACK_ID, "one", at(15), "t") else { assert false; return }
+    assert end.commands == [.UpdateTimedText { composition_id: id.clone(), text_id: "one", duration: .Some(at(15)) }]
+    let .Some((new_id, split)) = build_split_clip_transaction(p, id, TEXT_TRACK_ID, "one", at(9), "s") else { assert false; return }
+    assert split.commands.len() == 2 && split.commands[0] == .UpdateTimedText { composition_id: id.clone(), text_id: "one", duration: .Some(at(4)) }
+    assert split.commands[1] is .AddTimedText { text_layer, index, .. } && text_layer.id == new_id && text_layer.timeline_in == at(9) && text_layer.duration == at(6) && index == .Some(1)
+    let .Some(gone) = build_ripple_delete_clip_transaction(p, TimelineClipRef { composition_id: id.clone(), track_id: TEXT_TRACK_ID, clip_id: "one" }, "r") else { assert false; return }
+    assert gone.commands == [.RemoveTimedText { composition_id: id.clone(), text_id: "one" }]
+    let can = compute_edit_availability(p, id, pick, at(9))
+    assert can.can_split && can.can_trim_in && can.can_trim_out && can.can_move_left && can.can_move_right && can.can_ripple_delete
+    let none = compute_edit_availability(with_texts([("one", 5i64, 10i64)], true)?, id, pick, at(9))
+    assert !none.can_split && !none.can_trim_in && !none.can_move_right && !none.can_ripple_delete
+}
+
+test "a bar of text is picked and dragged in the timeline, and Escape brings it back" {
+    let stage = stage_with(with_texts([("one", 0i64, 10i64)])?)?
+    assert stage.tree().find("timeline-lane-text") is .Some(_)
+    stage.play("[{\"t\": 0.02, \"type\": \"drag\", \"key\": \"timeline-clip-one\", \"dx\": 60, \"dur\": 0.08}]")?
+    assert stage.app.panels.timeline.selected_clip == .Some(SelectedTimelineClip { track_id: TEXT_TRACK_ID, clip_id: "one", is_audio: false })
+    let made = take_edit_transactions(mut stage)?
+    assert made.len() == 1 && made[0].commands[0] is .UpdateTimedText { text_id, timeline_in: .Some(to), duration: .None, .. } && text_id == "one" && to > at(0)
+}
+
+test "a new text starts at the playhead, ends with the film, and is picked once it is there" {
+    for (playhead, from, long) in [(5i64, 5i64, 15i64), (19, 0, 20)] {
+        let stage = stage_with(zonda.doc.Project.from_json_str(MULTITRACK_PROJECT_JSON)?)?
+        stage.app.desk.playhead = at(playhead)
+        stage.play("[{\"t\": 0.02, \"type\": \"click\", \"key\": \"btn-timeline-add-text\"}]")?
+        let made = take_edit_transactions(mut stage)?
+        assert made.len() == 1 && made[0].commands.len() == 1
+        let .AddTimedText { composition_id, text_layer, index: .None } = made[0].commands[0] else { assert false; return }
+        assert composition_id == "comp-reel" && text_layer.timeline_in == at(from) && text_layer.duration == at(long) && text_layer.text == "Your title"
+        assert text_layer.transform.x == 64.0 && text_layer.transform.y == 48.0
+        assert stage.app.panels.timeline.pending_select_clip == .Some((TEXT_TRACK_ID, "text-1"))
+    }
+}
