@@ -1,0 +1,224 @@
+/// Guardrail & behavior tests for the single-decoder Smart Media hover preview engine (`hover.c` + `hover.blood`).
+namespace player
+
+priv const HOVER_TEST_SLOT: ui.ExternalSlot = ui.ExternalSlot { raw: 5u32 }
+
+priv fn wait_hover_state(wanted: HoverState, timeout_ms: u64) -> HoverSnapshot needs { Media, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    loop {
+        let snap = hover_poll()
+        if snap.state == wanted || snap.state == .Failed { return snap }
+        if std.sys.Clock.now() >= deadline { return snap }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+priv fn wait_hover_idle_cleanup(timeout_ms: u64) -> HoverStats needs { Media, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    loop {
+        let st = hover_stats()
+        if st.active_decoders == 0 && st.active_audio == 0 && st.buffer_bytes == 0 { return st }
+        if std.sys.Clock.now() >= deadline { return st }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+/// Builds a tiny valid 4x4 PNG on disk via `zonda.data` / raw PNG bytes isn't needed; use `fixture` or ffmpeg test helper.
+priv fn make_4k_60fps_mp4(dst: str) needs { frames.FramesFfi } {
+    let rc = frames.FramesFfi.test_make_long_h264_mp4(std.bytes.of_str(dst).view_of(), 3840u32, 2160u32, 60u32, 1u32, 30u64)
+    assert rc == 0i32
+}
+
+test "hover preview downscales 4K 60fps video to <=480px and <=30fps under strict memory ceiling" {
+    provide { Media, frames.FramesFfi, ui.WindowHost, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        defer hover_close()
+        let td = std.r#test.TempDir.with_prefix("hover_4k")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let clip = td.join("uhd_60fps.mp4")?
+        make_4k_60fps_mp4(clip)
+
+        let sh = ui.Window.open(640.0, 480.0, "hover-4k", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Scale1x })
+        defer { sh.clear_external(HOVER_TEST_SLOT); sh.close() }
+
+        // Even if a caller asks for 4K @ 120fps, C clamps strictly to <=480x360 and <=30fps.
+        hover_start(clip, .Video, 3840u32, 2160u32, 120u32, false)
+        let snap = wait_hover_state(.Ready, 3000)
+        assert snap.state == .Ready
+        assert snap.width > 0u32 && snap.width <= HOVER_MAX_WIDTH
+        assert snap.height > 0u32 && snap.height <= HOVER_MAX_HEIGHT
+        assert hover_show(sh, HOVER_TEST_SLOT)
+
+        // Let several frames play (~350 ms) and confirm FPS cap drops excess 60fps frames while RAM stays tiny.
+        let deadline = std.sys.Clock.now() + 350_000_000u64
+        while std.sys.Clock.now() < deadline {
+            let cur = hover_poll()
+            if cur.fresh_frame { assert hover_show(sh, HOVER_TEST_SLOT) }
+            let st = hover_stats()
+            assert st.active_decoders <= 1u64
+            assert st.active_audio == 0u64 // muted by default
+            assert st.buffer_bytes < 2u64 * 1024u64 * 1024u64 // < 2 MB even for 4K footage!
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        let st = hover_stats()
+        assert st.frames_emitted >= 2u64
+        assert st.frames_dropped_fps >= 1u64
+
+        // Stopping immediately cancels decoder and releases all preview buffers.
+        hover_stop()
+        sh.clear_external(HOVER_TEST_SLOT)
+        let clean = wait_hover_idle_cleanup(1000)
+        assert clean.active_decoders == 0u64 && clean.active_audio == 0u64 && clean.buffer_bytes == 0u64
+    }
+}
+
+test "hover preview decodes png, jpg, and webp images and releases buffers on stop" {
+    provide { Media, ui.WindowHost, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        defer hover_close()
+        let sh = ui.Window.open(640.0, 480.0, "hover-img", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Scale1x })
+        defer { sh.clear_external(HOVER_TEST_SLOT); sh.close() }
+
+        for name in ["a2_sample_quad.png", "image_quad.jpg", "image_quad.webp"] {
+            let path = fixture(name)?
+            hover_start(path, .Image, HOVER_MAX_WIDTH, HOVER_MAX_HEIGHT, HOVER_MAX_FPS, false)
+            let snap = wait_hover_state(.Ready, 2000)
+            assert snap.state == .Ready
+            assert snap.has_audio == .Some(false)
+            assert snap.width > 0u32 && snap.width <= HOVER_MAX_WIDTH
+            assert snap.height > 0u32 && snap.height <= HOVER_MAX_HEIGHT
+            assert hover_show(sh, HOVER_TEST_SLOT)
+            assert hover_stats().active_audio == 0u64
+        }
+
+        hover_stop()
+        sh.clear_external(HOVER_TEST_SLOT)
+        let clean = wait_hover_idle_cleanup(1000)
+        assert clean.active_decoders == 0u64 && clean.active_audio == 0u64 && clean.buffer_bytes == 0u64
+    }
+}
+
+test "hover preview video starts muted, toggles audio on/off, and stops audio immediately on leave" {
+    provide { Media, ui.WindowHost, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        defer hover_close()
+        let clip = fixture("p5_av_sample.mp4")?
+        let sh = ui.Window.open(640.0, 480.0, "hover-av", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Scale1x })
+        defer { sh.clear_external(HOVER_TEST_SLOT); sh.close() }
+
+        hover_start(clip, .Video, HOVER_MAX_WIDTH, HOVER_MAX_HEIGHT, HOVER_MAX_FPS, false)
+        let snap = wait_hover_state(.Ready, 2000)
+        assert snap.state == .Ready
+        assert snap.has_audio == .Some(true)
+        assert hover_stats().active_audio == 0u64 // muted by default
+
+        // Unmute: starts a single audio stream.
+        hover_set_muted(false, 0.8f32)
+        let deadline = std.sys.Clock.now() + 1000_000_000u64
+        while hover_stats().active_audio == 0u64 && std.sys.Clock.now() < deadline {
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        assert hover_stats().active_audio == 1u64
+
+        // Mute: audio stops promptly with zero lingering streams.
+        hover_set_muted(true, 0.8f32)
+        let mute_deadline = std.sys.Clock.now() + 1000_000_000u64
+        while hover_stats().active_audio > 0u64 && std.sys.Clock.now() < mute_deadline {
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        assert hover_stats().active_audio == 0u64
+
+        // Unmute again, then leave (hover_stop) -> audio and buffers drop to zero.
+        hover_set_muted(false, 0.8f32)
+        let deadline2 = std.sys.Clock.now() + 1000_000_000u64
+        while hover_stats().active_audio == 0u64 && std.sys.Clock.now() < deadline2 {
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        assert hover_stats().active_audio == 1u64
+        hover_stop()
+        let clean = wait_hover_idle_cleanup(1000)
+        assert clean.active_decoders == 0u64 && clean.active_audio == 0u64 && clean.buffer_bytes == 0u64
+    }
+}
+
+test "hover preview audio produces normalized waveform and stays muted until speaker toggle" {
+    provide { Media, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        defer hover_close()
+        let clip = fixture("p5_av_sample.mp4")?
+        hover_start(clip, .Audio, HOVER_MAX_WIDTH, HOVER_MAX_HEIGHT, HOVER_MAX_FPS, false)
+        let snap = wait_hover_state(.Ready, 2000)
+        assert snap.state == .Ready
+        assert snap.has_audio == .Some(true)
+        let bars = hover_waveform()
+        assert bars.len() == HOVER_WAVEFORM_BARS
+        let any_nonzero = false
+        for b in bars {
+            assert b >= 0.0f32 && b <= 1.0f32
+            if b > 0.0f32 { any_nonzero = true }
+        }
+        assert any_nonzero
+        assert hover_stats().active_audio == 0u64
+
+        hover_set_muted(false, 1.0f32)
+        let deadline = std.sys.Clock.now() + 1000_000_000u64
+        while hover_stats().active_audio == 0u64 && std.sys.Clock.now() < deadline {
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        assert hover_stats().active_audio == 1u64
+        hover_stop()
+        let clean = wait_hover_idle_cleanup(1000)
+        assert clean.active_decoders == 0u64 && clean.active_audio == 0u64 && clean.buffer_bytes == 0u64
+    }
+}
+
+test "hover preview rapid sweep across 25 items stays non-blocking and leaks zero resources" {
+    provide { Media, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        defer hover_close()
+        let clip = fixture("p5_av_sample.mp4")?
+        let t0 = std.sys.Clock.now()
+        for _ in 0u64..25u64 {
+            hover_start(clip, .Video, HOVER_MAX_WIDTH, HOVER_MAX_HEIGHT, HOVER_MAX_FPS, false)
+            assert hover_stats().active_decoders <= 1u64
+        }
+        hover_stop()
+        let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+        assert elapsed_ms < 100u64 // UI thread never blocks during rapid sweeps
+        let clean = wait_hover_idle_cleanup(1000)
+        assert clean.active_decoders == 0u64 && clean.active_audio == 0u64 && clean.buffer_bytes == 0u64
+    }
+}
+
+test "hover preview fails gracefully on corrupt, missing, playlist, and named-pipe inputs" {
+    provide { Media, media_open.Watch, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        defer hover_close()
+        let td = std.r#test.TempDir.with_prefix("hover_bad")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        // Corrupt image & video
+        let bad = td.join("corrupt.mp4")?
+        std.sys.write_text(bad, "not a real media file at all")?
+        hover_start(bad, .Video, HOVER_MAX_WIDTH, HOVER_MAX_HEIGHT, HOVER_MAX_FPS, false)
+        assert wait_hover_state(.Failed, 1500).state == .Failed
+
+        hover_start(bad, .Image, HOVER_MAX_WIDTH, HOVER_MAX_HEIGHT, HOVER_MAX_FPS, false)
+        assert wait_hover_state(.Failed, 1500).state == .Failed
+
+        // Missing file
+        hover_start(td.join("does-not-exist.png")?, .Image, HOVER_MAX_WIDTH, HOVER_MAX_HEIGHT, HOVER_MAX_FPS, false)
+        assert wait_hover_state(.Failed, 1500).state == .Failed
+
+        // Playlist renamed to .mp4 and named pipe: must fail without opening referenced files or blocking!
+        let lists = media_open.playlists(std.sys.Fs.resolve(td.path())?, zonda.doc.canonicalize_existing(fixture("p5_av_sample.mp4")?)?)?
+        let pipe = td.join("pipe.mp4")?
+        assert media_open.Watch.mkfifo(std.bytes.of_str(pipe).view_of()) == 0
+        let paths = lists.paths.clone()
+        paths.push(pipe)
+        for path in paths {
+            let watch = lists.watch()
+            hover_start(path, .Video, HOVER_MAX_WIDTH, HOVER_MAX_HEIGHT, HOVER_MAX_FPS, false)
+            assert wait_hover_state(.Failed, 1500).state == .Failed
+            assert !media_open.opened(watch)
+        }
+
+        hover_stop()
+        let clean = wait_hover_idle_cleanup(1000)
+        assert clean.active_decoders == 0u64 && clean.active_audio == 0u64 && clean.buffer_bytes == 0u64
+    }
+}

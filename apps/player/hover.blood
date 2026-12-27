@@ -1,0 +1,112 @@
+/// Single-decoder, memory-bounded background hover preview engine for Smart Media items.
+/// Backed by `hover.c`, isolated from the main timeline `Player`/`Film` and settings `sample.c`.
+namespace player
+
+pub const HOVER_MAX_WIDTH: u32 = 480u32
+pub const HOVER_MAX_HEIGHT: u32 = 360u32
+pub const HOVER_MAX_FPS: u32 = 30u32
+pub const HOVER_WAVEFORM_BARS: u64 = 64u64
+
+@derive(Copy, Eq, Show)
+pub enum HoverKind { Image, Video, Audio }
+
+@derive(Copy, Eq, Show)
+pub enum HoverState { Idle, Loading, Ready, Failed }
+
+@derive(Copy, Eq, Show)
+pub struct HoverSnapshot {
+    pub state: HoverState = .Idle
+    pub has_audio: Option<bool> = .None
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub seq: u64 = 0u64
+    pub progress: f32 = 0.0f32
+    pub fresh_frame: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct HoverStats {
+    pub active_decoders: u64 = 0u64
+    pub active_audio: u64 = 0u64
+    pub buffer_bytes: u64 = 0u64
+    pub frames_emitted: u64 = 0u64
+    pub frames_dropped_fps: u64 = 0u64
+}
+
+/// Starts decoding a hover preview for `path` on the single background worker thread, muted by default.
+/// Any previous hover preview and its audio stop immediately.
+pub fn hover_start(path: str, kind: HoverKind, max_w: u32, max_h: u32, max_fps: u32, heard: bool) needs { Media } {
+    let kind_code: u64 = match kind { .Image => 1u64, .Video => 2u64, .Audio => 3u64 }
+    let w = std.num.clamp(max_w, 16u32, HOVER_MAX_WIDTH).to_u64()
+    let h = std.num.clamp(max_h, 16u32, HOVER_MAX_HEIGHT).to_u64()
+    let fps = std.num.clamp(max_fps, 1u32, HOVER_MAX_FPS).to_u64()
+    Media.hover_start(std.bytes.of_str(path).view_of(), kind_code, w, h, fps, if heard { 1u64 } else { 0u64 })
+}
+
+/// Immediately cancels any active hover preview decoder, stops hover audio, and schedules buffer release.
+pub fn hover_stop() needs { Media } { Media.hover_stop() }
+
+/// Toggles hover preview audio mute state. Audio starts only when unmuted and stops immediately on mute.
+pub fn hover_set_muted(muted: bool, volume: f32) needs { Media } {
+    let v = std.num.clamp(if std.f32.is_finite(volume) { volume } else { 1.0f32 }, 0.0f32, 1.0f32)
+    Media.hover_set_muted(if muted { 1u64 } else { 0u64 }, (v * v * 1000.0 + 0.5).to_u64())
+}
+
+/// Non-blocking poll of the hover preview worker state.
+pub fn hover_poll() -> HoverSnapshot needs { Media } {
+    let raw_state: u64 = 0u64
+    let raw_audio: u64 = 2u64
+    let w: u64 = 0u64
+    let h: u64 = 0u64
+    let seq: u64 = 0u64
+    let progress_bp: u64 = 0u64
+    let fresh = Media.hover_poll(mut raw_state, mut raw_audio, mut w, mut h, mut seq, mut progress_bp)
+    let state: HoverState = match raw_state {
+        0u64 => .Idle
+        1u64 => .Loading
+        2u64 => .Ready
+        _ => .Failed
+    }
+    let has_audio: Option<bool> = match raw_audio {
+        0u64 => .Some(false)
+        1u64 => .Some(true)
+        _ => .None
+    }
+    HoverSnapshot {
+        state
+        has_audio
+        width: w.to_u32()
+        height: h.to_u32()
+        seq
+        progress: std.num.clamp(progress_bp.to_f32() / 10000.0f32, 0.0f32, 1.0f32)
+        fresh_frame: fresh != 0u64
+    }
+}
+
+/// Uploads the staged downscaled video (YUV420P) or image (RGBA8) frame to `slot` on `sh`.
+pub fn hover_show(sh: ui.Window, slot: ui.ExternalSlot) -> bool needs { Media, ui.WindowHost } {
+    Media.hover_show(sh.host_handle(), slot.raw.to_u64()) != 0u64
+}
+
+/// Reads the computed normalized audio waveform peaks (up to 64 bars in `[0.0, 1.0]`).
+pub fn hover_waveform() -> Vec<f32> needs { Media } {
+    let raw: [f32; 64] = [0.0f32; 64]
+    let n = std.num.min(Media.hover_waveform(mut raw), HOVER_WAVEFORM_BARS)
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0u64..n { out.push(raw[i]) }
+    out
+}
+
+/// Returns current guardrail counters (active decoders, active audio streams, buffer bytes, fps drops).
+pub fn hover_stats() -> HoverStats needs { Media } {
+    let active_decoders: u64 = 0u64
+    let active_audio: u64 = 0u64
+    let buffer_bytes: u64 = 0u64
+    let frames_emitted: u64 = 0u64
+    let frames_dropped_fps: u64 = 0u64
+    Media.hover_stats(mut active_decoders, mut active_audio, mut buffer_bytes, mut frames_emitted, mut frames_dropped_fps)
+    HoverStats { active_decoders, active_audio, buffer_bytes, frames_emitted, frames_dropped_fps }
+}
+
+/// Stops all hover preview threads and releases every buffer. Call on shutdown.
+pub fn hover_close() needs { Media } { Media.hover_close() }

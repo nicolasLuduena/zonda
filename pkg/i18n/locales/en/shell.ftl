@@ -569,6 +569,10 @@ media-err-empty-path = Enter an absolute local file or folder path first.
 media-err-nul-byte = Media path cannot contain NUL characters.
 media-err-not-absolute = Media path must be an absolute local path.
 media-err-path-traversal = Media path cannot contain parent traversal segments.
+media-hover-preview-mute = Mute preview audio
+media-hover-preview-unmute = Unmute preview audio
+media-hover-preview-no-audio = No audio track
+media-hover-preview-label = Preview of { $name }
 
 # Left Sidebar Configurable Skills Panel & Reload Plugins/Skills (U3e)
 cmd-category-plugins = Plugins

@@ -569,6 +569,10 @@ media-err-empty-path = Introduce primero una ruta local absoluta de archivo o ca
 media-err-nul-byte = La ruta del medio no puede contener caracteres NUL.
 media-err-not-absolute = La ruta del medio debe ser una ruta local absoluta.
 media-err-path-traversal = La ruta del medio no puede contener segmentos relativos de subida.
+media-hover-preview-mute = Silenciar vista previa
+media-hover-preview-unmute = Activar sonido de la vista previa
+media-hover-preview-no-audio = Sin pista de audio
+media-hover-preview-label = Vista previa de { $name }
 
 # Panel de habilidades configurables en la barra lateral y recarga de complementos (U3e)
 cmd-category-plugins = Complementos
