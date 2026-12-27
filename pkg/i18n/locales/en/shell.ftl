@@ -169,6 +169,7 @@ video-playhead-track-label = Timeline playhead progress
 # Multi-Track Timeline UI, 120Hz Scrubbing & Edit Actions (U4d)
 timeline-track-overlay = Overlay
 timeline-track-text = Text
+timeline-track-shapes = Shapes
 timeline-action-split = Split
 timeline-action-split-tooltip = Split selected clip at exact playhead tick
 timeline-action-trim-in = Trim the start
@@ -1410,6 +1411,29 @@ edit-center-on-page = Center on page
 edit-effect-add = Add effect: { $name }
 edit-effect-remove = Remove effect: { $name }
 edit-captions-use = Captions: { $name }
+# Movement of what is picked in a film.
+edit-movement = Movement
+edit-tx-movement = Change movement
+edit-move-in = In
+edit-move-while = While it shows
+edit-move-out = Out
+edit-move-none = None
+edit-move-fade = Fade
+edit-move-zoom = Zoom
+edit-move-pop = Pop
+edit-move-from-left = From left
+edit-move-from-right = From right
+edit-move-from-top = From top
+edit-move-from-bottom = From bottom
+edit-move-to-left = To left
+edit-move-to-right = To right
+edit-move-to-top = To top
+edit-move-to-bottom = To bottom
+edit-move-zoom-in = Slow zoom in
+edit-move-zoom-out = Slow zoom out
+edit-move-pan-left = Pan left
+edit-move-pan-right = Pan right
+edit-move-length = Length
 # What becomes of words that somebody else changed, or that could not be saved.
 words-changed-meanwhile = This text was changed while you were writing. Yours will be kept.
 words-kept-over-other = This text was changed while you were writing. Yours was kept.

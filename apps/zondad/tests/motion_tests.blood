@@ -1,0 +1,44 @@
+/// An agent finds out what movements there are, sets one, looks at it, and is told what is wrong with a bad one.
+namespace zondad
+
+test "an agent lists the movements, sets one on a clip, takes it back, and gets a reason for one that isn't there" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi, std.Unsafe
+    } {
+        let td = std.test.TempDir.with_prefix("zondad_motion_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = timed_project(td.path(), "motion")?
+        let d = desk_for(folder)?
+
+        let choices = described("{\"filter\":\"set_motion\"}")?
+        for one in zonda.doc.IN_MOVES { assert choices.contains("\"${one.as_str()}\"") }
+        for one in zonda.doc.HOLD_MOVES { assert choices.contains("\"${one.as_str()}\"") }
+
+        let ask = "{\"transaction\":{\"label\":\"Move\",\"commands\":[{\"type\":\"set_motion\",\"composition_id\":\"c\",\"item_kind\":\"clip\",\"item_id\":\"clip-a\",\"motion\":MOTION}]}}"
+        let (made, _) = d.called("dispatch_transaction", ask.replace("MOTION", "{\"in\":{\"move\":\"slide_left\"},\"while\":{\"move\":\"zoom_in\"},\"out\":{\"move\":\"fade\",\"length\":141120000}}"))?
+        assert !made.starts_with("refused")
+        let .Some(ext) = zonda.doc.read_motion_ext(zonda.doc.load_project_dir(folder)?)? else { assert false; return }
+        let .Some(motion) = ext.of("c", .clip("clip-a")) else { assert false; return }
+        assert motion.enter == .Some(zonda.doc.EdgeMotion { kind: .SlideLeft })
+        assert motion.leave == .Some(zonda.doc.EdgeMotion { kind: .Fade, length: zonda.time.Ticks.new(141_120_000) })
+
+        for (bad, says) in [("{\"in\":{\"move\":\"spin\"}}", "spin"), ("{\"while\":{\"move\":\"zoom_in\",\"strength\":7}}", "strength"), ("{\"in\":{\"move\":\"fade\",\"ease\":1}}", "ease")] {
+            let (answer, _) = d.called("dispatch_transaction", ask.replace("MOTION", bad))?
+            assert answer.starts_with("refused") && answer.contains(says)
+        }
+        // A file that was changed by hand into nonsense says so, and nothing falls over.
+        let path = std.path.join(folder, zonda.doc.PROJECT_FILE_NAME)
+        let good = std.sys.Fs.read_text(path)?
+        std.sys.Fs.write(path, std.bytes.of_str(good.replace("slide_left", "spin")))?
+        match try zonda.doc.load_project_dir(folder) {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.message().contains("spin") }
+        }
+        std.sys.Fs.write(path, std.bytes.of_str(good))?
+
+        let _ = d.called("undo", "{}")?
+        let now = zonda.doc.load_project_dir(folder)?
+        assert !now.ext.contains(zonda.doc.MOTION_EXT_NAMESPACE)
+    }
+}

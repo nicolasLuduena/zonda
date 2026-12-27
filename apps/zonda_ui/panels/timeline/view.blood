@@ -33,13 +33,13 @@ priv const CROWDED_CAPTION_W: f32 = 40.0
 
 priv fn lane_h(kind: TimelineLaneKind, empty: bool) -> f32 {
     if empty { return EMPTY_LANE_H }
-    match kind { .Text => 24.0, .Video => 38.0, .Overlay => 26.0, .Audio => 28.0, .Captions => 24.0 }
+    match kind { .Text | .Shape => 24.0, .Video => 38.0, .Overlay => 26.0, .Audio => 28.0, .Captions => 24.0 }
 }
 
 /// The edge and the fill of a clip, by its lane.
 pub fn timeline_lane_accent(t: kit.Theme, kind: TimelineLaneKind) -> (ui.Color, ui.Color) {
     match kind {
-        .Text => (t.text_secondary, t.bg_surface_raised)
+        .Text | .Shape => (t.text_secondary, t.bg_surface_raised)
         .Video => (t.border_strong, t.bg_surface_raised)
         .Overlay => (t.status_ok, t.status_ok_soft)
         .Audio => (t.accent_rose, t.accent_rose_soft)
@@ -404,11 +404,11 @@ priv fn view_caught(mut v: ui.View<Msg>, look: Look, at: i64, t: kit.Theme) {
 // ---- The lanes
 
 priv fn view_tracks_container(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, snapshot: TimelineSnapshot, picked: Option<SelectedTimelineClip>, look: Look) {
-    let seen: [u64; 5] = [0, 0, 0, 0, 0]
+    let seen: [u64; 6] = [0, 0, 0, 0, 0, 0]
     v.scroll("timeline-tracks-container", ui.Box { w: .Fill, h: .Fill, min_h: 0.0, gap: kit.SPACE_HAIR }) { mut v =>
         probe.name(mut v, "timeline-tracks-container")
         for lane in snapshot.lanes {
-            let which: u64 = match lane.lane_kind { .Video => 0, .Overlay => 1, .Audio => 2, .Captions => 3, .Text => 4 }
+            let which: u64 = match lane.lane_kind { .Video => 0, .Overlay => 1, .Audio => 2, .Captions => 3, .Text => 4, .Shape => 5 }
             let slug = lane.lane_kind.key_slug()
             let lane_key = if seen[which] == 0u64 { "timeline-lane-$slug" } else { "timeline-lane-$slug-${seen[which]}" }
             seen[which] += 1
@@ -499,7 +499,7 @@ priv fn view_crowd(mut v: ui.View<Msg>, desk: zonda_ui.Desk, kind: TimelineLaneK
     let args = zonda.i18n.Args.new()
     args.number("count", count.cast_signed())
     let label = desk.say_with(if kind is .Captions { "r5-crowd-captions" } else { "r5-crowd-clips" }, args)
-    let key = if kind is .Text { "timeline-texts-${first.clip_id}" } else { "timeline-crowd-${first.clip_id}" }
+    let key = if kind is .Text { "timeline-texts-${first.clip_id}" } else if kind is .Shape { "timeline-shapes-${first.clip_id}" } else { "timeline-crowd-${first.clip_id}" }
     v.row("pos-$key", ui.Box { w: .Hug, h: .Hug, style: v.style(ui.Style { pad: ui.Insets { left: x, top: kit.SPACE_HAIR } }) }) { mut v =>
         let style = v.style(ui.Style {
             bg: .Some(tint), hover_bg: .Some(tint), pressed_bg: .Some(tint), border_w: kit.HAIRLINE_W
@@ -519,7 +519,7 @@ priv fn view_crowd(mut v: ui.View<Msg>, desk: zonda_ui.Desk, kind: TimelineLaneK
 /// The picture of a clip: its image, and how large that is.
 priv fn strip_of(s: State, clip: TimelineClipView) -> Option<(ui.ImageId, ClipVisualKind, f32)> {
     // It may have the id of a clip that has one.
-    if clip.lane_kind is .Text { return .None }
+    if clip.lane_kind is .Text | .Shape { return .None }
     let .Some(key) = s.strip_clip_keys.get_view(clip.clip_id) else { return .None }
     let .Some(image) = s.strip_images.lookup(key.clone()) else { return .None }
     let .Some(pixels) = s.strip_pixels.get_view(key.clone()) else { return .None }
@@ -540,8 +540,7 @@ priv fn view_clip_block(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, clip
     tip.text("start", zonda_ui.panels.player.format_clock(shown_in, look.duration))
     tip.text("duration", zonda_ui.panels.player.format_clock(shown_dur, look.duration))
 
-    let of_text = clip.lane_kind is .Text
-    let key = if of_text { "$TEXT_KEY${clip.clip_id}" } else { "$CLIP_KEY${clip.clip_id}" }
+    let key = "${key_of(clip.lane_kind)}${clip.clip_id}"
     let track_id = clip.track_id.clone()
     let clip_id = clip.clip_id.clone()
     let is_audio = clip.is_audio
@@ -567,7 +566,7 @@ priv fn view_clip_block(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, clip
                 view_strip(mut v, clip, image, kind, aspect, look, shown_in.value, end, x, w, clip_h)
             }
             if w >= 34.0 { view_clip_name(mut v, clip, desk, w) }
-            if is_selected && !is_audio && !(of_text && is_locked_text(desk, clip_id)) && w >= CLIP_MIN_EDGE_WIDTH_PT { view_grips(mut v, desk, has_start, has_end) }
+            if is_selected && !is_audio && !is_locked_bar(desk, track_id, clip_id) && w >= CLIP_MIN_EDGE_WIDTH_PT { view_grips(mut v, desk, has_start, has_end) }
         }
     }
 }
@@ -639,8 +638,8 @@ priv fn view_piece(mut v: ui.View<Msg>, key: str, image: ui.ImageId, image_w: f3
 
 priv fn view_clip_name(mut v: ui.View<Msg>, clip: TimelineClipView, desk: zonda_ui.Desk, w: f32) {
     let t = desk.theme
-    let on = if clip.lane_kind is .Text { TEXT_KEY } else { CLIP_KEY }
-    if clip.lane_kind is .Captions | .Text {
+    let on = key_of(clip.lane_kind)
+    if clip.lane_kind is .Captions | .Text | .Shape {
         // Nothing is behind these words but the tint.
         v.row("words", ui.Box { w: .Fill, h: .Fill, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(kit.SPACE_XS, 0.0) }) }) { mut v =>
             zonda_ui.line(mut v, "name", clip.name, kit.sans(kit.TYPE_TINY_PT, ui.FACE_MEDIUM), t.text_primary, std.num.max(w - 2.0 * kit.SPACE_XS - 2.0 * kit.HAIRLINE_W, 10.0))
@@ -675,11 +674,16 @@ priv fn view_grips(mut v: ui.View<Msg>, desk: zonda_ui.Desk, has_start: bool, ha
 priv const CLIP_KEY: str = "timeline-clip-"
 /// A text over the film can have the id of a clip.
 priv const TEXT_KEY: str = "timeline-text-"
+/// So can a shape.
+priv const SHAPE_KEY: str = "timeline-shape-"
 
-priv fn is_locked_text(desk: zonda_ui.Desk, text_id: str) -> bool {
+/// How the names of the bars of a lane begin.
+priv fn key_of(kind: TimelineLaneKind) -> str { match kind { .Text => TEXT_KEY, .Shape => SHAPE_KEY, _ => CLIP_KEY } }
+
+priv fn is_locked_bar(desk: zonda_ui.Desk, track_id: str, id: str) -> bool {
     let .Some(m) = desk.mirror else { return false }
     let .Some(open) = desk.active_composition_id() else { return false }
-    m.project.timed_texts_for(open).any(|t| t.id == text_id && t.locked)
+    is_locked_over_film(m.project, open, track_id, id)
 }
 
 /// When a clip of the film starts, and how long it is.
@@ -692,17 +696,19 @@ priv fn times_of(timeline: zonda.doc.Timeline, clip_id: str) -> Option<(i64, i64
 pub fn State.is_at_clip_end(s: State, desk: zonda_ui.Desk, w: ui.Scene<zonda_ui.Msg>) -> bool {
     if s.clip_drag is .Some(d) { return !(d.kind is .Move) }
     let .Some((name, at)) = probe.name_over(w) else { return false }
-    let of_text = name.starts_with(TEXT_KEY)
-    if !of_text && !name.starts_with(CLIP_KEY) { return false }
-    let id = "${name[(if of_text { TEXT_KEY.len() } else { CLIP_KEY.len() })..]}"
+    let track_id = if name.starts_with(TEXT_KEY) { TEXT_TRACK_ID } else { SHAPE_TRACK_ID }
+    let begins = if name.starts_with(TEXT_KEY) { TEXT_KEY } else if name.starts_with(SHAPE_KEY) { SHAPE_KEY } else { CLIP_KEY }
+    if !name.starts_with(begins) { return false }
+    let id = "${name[begins.len()..]}"
     let .Some(m) = desk.mirror else { return false }
     let .Some(open) = desk.active_composition_id() else { return false }
     let .Some(c) = m.project.compositions.get_view(open) else { return false }
     let .Timed { timeline } = c.body else { return false }
     let part = s.part(timeline.duration)
     let end = classify_clip_drag_kind(w.eph.pointer_x - at.x, at.w)
-    let found: Option<(i64, i64)> = if !of_text { times_of(timeline, id) }
-        else if find_text(m.project, open, id) is .Some(text) && !text.locked { .Some((text.timeline_in.value, text.duration.value)) }
+    let found: Option<(i64, i64)> = if begins == CLIP_KEY { times_of(timeline, id) }
+        else if is_locked_over_film(m.project, open, track_id, id) { .None }
+        else if find_track_and_clip(m.project, open, timeline, track_id, id) is .Some((_, bar)) { .Some((bar.timeline_in.value, bar.duration.value)) }
         else { .None }
     let .Some((from, long)) = found else { return false }
     // Only an end that shows can be pulled.

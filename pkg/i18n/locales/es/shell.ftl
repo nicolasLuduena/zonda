@@ -169,6 +169,7 @@ video-playhead-track-label = Progreso del cabezal en la línea de tiempo
 # Línea de tiempo multipista, desplazamiento a 120Hz y acciones de edición (U4d)
 timeline-track-overlay = Superposición
 timeline-track-text = Texto
+timeline-track-shapes = Formas
 timeline-action-split = Dividir
 timeline-action-split-tooltip = Dividir el clip seleccionado en el instante exacto del cabezal
 timeline-action-trim-in = Recortar el inicio
@@ -1413,6 +1414,29 @@ edit-center-on-page = Centrar en la página
 edit-effect-add = Poner efecto: { $name }
 edit-effect-remove = Quitar efecto: { $name }
 edit-captions-use = Subtítulos: { $name }
+# Movement of what is picked in a film.
+edit-movement = Movimiento
+edit-tx-movement = Cambiar movimiento
+edit-move-in = Entrada
+edit-move-while = Mientras se ve
+edit-move-out = Salida
+edit-move-none = Ninguno
+edit-move-fade = Fundido
+edit-move-zoom = Zoom
+edit-move-pop = Rebote
+edit-move-from-left = De izquierda
+edit-move-from-right = De derecha
+edit-move-from-top = De arriba
+edit-move-from-bottom = De abajo
+edit-move-to-left = A izquierda
+edit-move-to-right = A derecha
+edit-move-to-top = Arriba
+edit-move-to-bottom = Abajo
+edit-move-zoom-in = Acercar
+edit-move-zoom-out = Alejar
+edit-move-pan-left = Paneo izq.
+edit-move-pan-right = Paneo der.
+edit-move-length = Duración
 # What becomes of words that somebody else changed, or that could not be saved.
 words-changed-meanwhile = Este texto cambió mientras escribías. Se guardará el tuyo.
 words-kept-over-other = Este texto cambió mientras escribías. Se guardó el tuyo.
