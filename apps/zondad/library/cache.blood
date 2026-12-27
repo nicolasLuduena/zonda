@@ -1,0 +1,315 @@
+/// User-scoped Library cache: last good `index.json`, daily refresh timestamp, and bounded
+/// thumbnail cache under `<app_cache>/library/`. All directory/file operations reject symlinks,
+/// verify canonical containment, and write atomically.
+namespace zondad
+
+const LIBRARY_CACHE_DIR: str = "library"
+const LIBRARY_INDEX_FILE: str = "index.json"
+const LIBRARY_META_FILE: str = "index_meta.json"
+const LIBRARY_THUMBS_DIR: str = "thumbs"
+const LIBRARY_TMP_DIR: str = "tmp"
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+struct LibraryIndexMeta {
+    last_checked_unix_s: i64,
+}
+
+/// Resolves and privately creates `<app_cache>/library/` without following symlinks.
+pub fn resolve_library_cache_dir(facts: Facts) -> Result<str, LibraryError> needs { std.sys.Env, std.sys.Fs } {
+    let root = match facts.app_cache {
+        .Some(r) => r,
+        .None => match app_cache_root(facts.config_dir) {
+            .Some(r) => r,
+            .None => return .Err(.CacheIo { detail: "could not determine user cache folder" }),
+        },
+    }
+    let path = root.base.clone()
+    for part in root.parts {
+        path = std.path.join(path, part)
+    }
+    let cache_root = try { private_folder(path)? } catch { e => return .Err(.CacheIo { detail: e.message }) }
+    let lib_dir = try { private_folder(std.path.join(cache_root, LIBRARY_CACHE_DIR))? } catch { e => return .Err(.CacheIo { detail: e.message }) }
+    .Ok(lib_dir)
+}
+
+/// Ensures a subdirectory (`thumbs` or `tmp`) exists inside `cache_dir` with `0700` permissions
+/// and no symlinks, returning its canonical path.
+pub fn ensure_library_subdir(cache_dir: str, name: str) -> Result<str, LibraryError> needs { std.sys.Fs } {
+    let sub = try { private_folder(std.path.join(cache_dir, name))? } catch { e => return .Err(.CacheIo { detail: e.message }) }
+    if !path_within_dir(sub, cache_dir) {
+        return .Err(.CacheIo { detail: "library cache subdir escaped cache root" })
+    }
+    .Ok(sub)
+}
+
+/// Writes `bytes` atomically to `dest_path` (temp file in same folder, `0600`, rename) and
+/// refuses any symlink at `dest_path`.
+pub fn write_atomic_private(dir: str, file_name: str, bytes: [u8]) -> Result<str, LibraryError> needs { std.sys.Clock, std.sys.Fs } {
+    if file_name.is_empty() || file_name.contains("/") || file_name.contains("\\") || file_name == "." || file_name == ".." {
+        return .Err(.CacheIo { detail: "invalid cache filename" })
+    }
+    let dest = std.path.join(dir, file_name)
+    let st = try std.sys.Fs.lstat(dest)
+    if st is .Ok(meta) && (meta.kind is .Symlink) {
+        return .Err(.CacheIo { detail: "symlink rejected at cache destination" })
+    }
+    let stamp = std.sys.Clock.now()
+    let tmp_name = ".tmp-${stamp}-${file_name}"
+    let tmp_path = std.path.join(dir, tmp_name)
+    let opened = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp_path), .CreateNew, 0o600u32)
+    let fd = match move opened {
+        .Ok(f) => f,
+        .Err(e) => return .Err(.CacheIo { detail: e.kind.message() }),
+    }
+    let wrote: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    if wrote is .Err(e) {
+        std.sys.Fs.close_quiet(move fd)
+        let _ = remove_media_file_quiet(tmp_path)
+        return .Err(.CacheIo { detail: e.kind.message() })
+    }
+    if (try std.sys.Fs.close(move fd)) is .Err(e) {
+        let _ = remove_media_file_quiet(tmp_path)
+        return .Err(.CacheIo { detail: e.kind.message() })
+    }
+    let renamed = try std.sys.Fs.rename(tmp_path, dest)
+    if renamed is .Err(e) {
+        let _ = remove_media_file_quiet(tmp_path)
+        return .Err(.CacheIo { detail: e.kind.message() })
+    }
+    let canon = try std.sys.Fs.resolve(dest)
+    match canon {
+        .Ok(real) => if path_within_dir(real, dir) { .Ok(real) } else { .Err(.CacheIo { detail: "cache file escaped cache root" }) },
+        .Err(e) => .Err(.CacheIo { detail: e.kind.message() }),
+    }
+}
+
+/// Writes `bytes` exclusively (`O_CREAT | O_EXCL`, mode `0600`) to a per-request unique filename
+/// inside `dir` so concurrent cross-project downloads never collide or unlink each other's files.
+pub fn write_unique_temp_private(
+    dir: str,
+    prefix: str,
+    ext: str,
+    bytes: [u8],
+) -> Result<str, LibraryError> needs { std.sys.Clock, std.sys.Fs } {
+    let (pid, seed) = std.sys.Fs.temp_seed(prefix)
+    let now_ns = std.sys.Clock.now()
+    for attempt: u64 in 0..64 {
+        let name = "${prefix}-${pid}-${seed}-${now_ns}-${attempt}.${ext}"
+        let path = std.path.join(dir, name)
+        let opened = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600u32)
+        match move opened {
+            .Ok(fd) => {
+                let wrote: Result<(), std.sys.IoError> = try {
+                    std.sys.Fs.write_all(fd, bytes)?
+                    std.sys.Fs.sync(fd, .Stable)?
+                }
+                if wrote is .Err(e) {
+                    std.sys.Fs.close_quiet(move fd)
+                    let _ = remove_media_file_quiet(path)
+                    return .Err(.CacheIo { detail: e.kind.message() })
+                }
+                if (try std.sys.Fs.close(move fd)) is .Err(e) {
+                    let _ = remove_media_file_quiet(path)
+                    return .Err(.CacheIo { detail: e.kind.message() })
+                }
+                let canon = try std.sys.Fs.resolve(path)
+                return match canon {
+                    .Ok(real) => if path_within_dir(real, dir) {
+                        .Ok(real)
+                    } else {
+                        let _ = remove_media_file_quiet(path)
+                        .Err(.CacheIo { detail: "temp file escaped cache root" })
+                    },
+                    .Err(e) => {
+                        let _ = remove_media_file_quiet(path)
+                        .Err(.CacheIo { detail: e.kind.message() })
+                    },
+                }
+            }
+            .Err(e) => {
+                if e.kind is .Exists { continue }
+                return .Err(.CacheIo { detail: e.kind.message() })
+            }
+        }
+    }
+    .Err(.CacheIo { detail: "could not allocate unique temp file" })
+}
+
+/// Loads the cached Library index from disk, refreshing it on demand from the host if missing
+/// (for example after an external cache wipe).
+pub fn load_or_refresh_index(
+    cache_dir: str,
+    policy: zonda.tools.HttpEndpointPolicy,
+    base_override: Option<str> = .None,
+) -> Result<Option<zonda.doc.LibraryIndex>, LibraryError> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
+    if load_cached_index(cache_dir) is .Some(cached) {
+        return .Ok(.Some(cached))
+    }
+    let base_opt: Option<str> = match base_override {
+        .Some(b) => .Some(b.clone()),
+        .None => library_base_url(policy)?,
+    }
+    let .Some(base_url) = base_opt else { return .Ok(.None) }
+    let fresh = fetch_library_index(base_url, policy)?
+    let now_s = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let _ = save_cached_index(cache_dir, fresh, now_s)
+    .Ok(.Some(fresh))
+}
+
+/// Reads regular file bytes strictly inside `dir`, rejecting symlinks and oversized files.
+priv fn read_bounded_cache_file(dir: str, file_name: str, max_bytes: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if file_name.is_empty() || file_name.contains("/") || file_name.contains("\\") || file_name == "." || file_name == ".." {
+        return .None
+    }
+    let path = std.path.join(dir, file_name)
+    let meta = std.sys.Fs.lstat(path) ?? return .None
+    if !(meta.kind is .File) || meta.len > max_bytes { return .None }
+    let real = std.sys.Fs.resolve(path) ?? return .None
+    if !path_within_dir(real, dir) { return .None }
+    let bytes = std.sys.Fs.read(real) ?? return .None
+    if bytes.len() > max_bytes { return .None }
+    .Some(bytes)
+}
+
+/// Loads the last good cached `LibraryIndex` from disk, returning `.None` if absent or corrupt.
+pub fn load_cached_index(cache_dir: str) -> Option<zonda.doc.LibraryIndex> needs { std.sys.Fs } {
+    let bytes = read_bounded_cache_file(cache_dir, LIBRARY_INDEX_FILE, zonda.doc.MAX_LIBRARY_INDEX_BYTES) ?? return .None
+    let parsed = try zonda.doc.LibraryIndex.from_json_bytes(bytes.view_of())
+    match move parsed {
+        .Ok(idx) => .Some(idx),
+        .Err(_) => .None,
+    }
+}
+
+/// Atomically persists a validated `LibraryIndex` and updates `index_meta.json`.
+pub fn save_cached_index(cache_dir: str, idx: zonda.doc.LibraryIndex, now_unix_s: i64) -> Result<(), LibraryError> needs { std.sys.Clock, std.sys.Fs } {
+    let encoded = try { idx.to_json_str()? } catch { _ => return .Err(.MalformedIndex) }
+    let _ = write_atomic_private(cache_dir, LIBRARY_INDEX_FILE, std.bytes.of_str(encoded).view_of())?
+    save_index_meta(cache_dir, now_unix_s)?
+    .Ok(())
+}
+
+pub fn load_index_meta(cache_dir: str) -> Option<LibraryIndexMeta> needs { std.sys.Fs } {
+    let bytes = read_bounded_cache_file(cache_dir, LIBRARY_META_FILE, 4096u64) ?? return .None
+    let text = std.text.from_utf8_slice(bytes.view_of()) ?? return .None
+    let parsed = try std.json.decode<LibraryIndexMeta>(text)
+    match parsed {
+        .Ok(m) => .Some(m),
+        .Err(_) => .None,
+    }
+}
+
+pub fn save_index_meta(cache_dir: str, now_unix_s: i64) -> Result<(), LibraryError> needs { std.sys.Clock, std.sys.Fs } {
+    let encoded = std.json.encode(LibraryIndexMeta { last_checked_unix_s: now_unix_s })
+    let _ = write_atomic_private(cache_dir, LIBRARY_META_FILE, std.bytes.of_str(encoded).view_of())?
+    .Ok(())
+}
+
+/// Returns the canonical cached thumbnail file path if it exists, is not a symlink, matches
+/// `expected.size_bytes`, and passes SHA-256 verification.
+pub fn lookup_cached_thumb_path(cache_dir: str, expected: zonda.doc.LibraryMediaFile) -> Option<str> needs { std.sys.Fs } {
+    if !zonda.doc.is_valid_library_sha256(expected.sha256) { return .None }
+    let thumbs_dir = std.path.join(cache_dir, LIBRARY_THUMBS_DIR)
+    let real_thumbs = std.sys.Fs.resolve(thumbs_dir) ?? return .None
+    if !path_within_dir(real_thumbs, cache_dir) { return .None }
+    let file_name = "${expected.sha256}.img"
+    let candidate = std.path.join(real_thumbs, file_name)
+    let meta = std.sys.Fs.lstat(candidate) ?? return .None
+    if !(meta.kind is .File) || meta.len != expected.size_bytes { return .None }
+    let real = std.sys.Fs.resolve(candidate) ?? return .None
+    if !path_within_dir(real, real_thumbs) { return .None }
+    let bytes = std.sys.Fs.read(real) ?? return .None
+    if bytes.len() != expected.size_bytes { return .None }
+    if std.enc.hex_32(std.crypto.sha256(bytes.view_of())) != expected.sha256 { return .None }
+    .Some(real)
+}
+
+/// Collects a map `sha256 -> canonical local path` for every item in `idx` whose thumbnail is
+/// already present in the user's cache folder (fast stat+size check so offline lists render
+/// thumbnails immediately without re-hashing 1,000 files on every index read).
+pub fn collect_cached_thumb_paths(cache_dir: str, idx: zonda.doc.LibraryIndex) -> Map<str, str> needs { std.sys.Fs } {
+    let out: Map<str, str> = Map.new()
+    let thumbs_dir = std.path.join(cache_dir, LIBRARY_THUMBS_DIR)
+    let real_thumbs = std.sys.Fs.resolve(thumbs_dir) ?? return out
+    if !path_within_dir(real_thumbs, cache_dir) { return out }
+    for item in idx.items {
+        let sha = item.thumbnail.sha256
+        if !zonda.doc.is_valid_library_sha256(sha) || out.contains(sha) { continue }
+        let candidate = std.path.join(real_thumbs, "${sha}.img")
+        let meta = std.sys.Fs.lstat(candidate) ?? continue
+        if !(meta.kind is .File) || meta.len != item.thumbnail.size_bytes { continue }
+        let real = std.sys.Fs.resolve(candidate) ?? continue
+        if path_within_dir(real, real_thumbs) {
+            out.insert(sha.clone(), real)
+        }
+    }
+    out
+}
+
+/// Atomically stores verified thumbnail bytes under `<cache_dir>/thumbs/<sha256>.img` and enforces
+/// the total cache byte limit by evicting the oldest thumbnails first.
+pub fn store_cached_thumb(
+    cache_dir: str,
+    sha256: str,
+    bytes: [u8],
+    max_total_bytes: u64,
+) -> Result<str, LibraryError> needs { std.sys.Clock, std.sys.Fs } {
+    if !zonda.doc.is_valid_library_sha256(sha256) {
+        return .Err(.HashMismatch)
+    }
+    let thumbs_dir = ensure_library_subdir(cache_dir, LIBRARY_THUMBS_DIR)?
+    let file_name = "${sha256}.img"
+    let saved = write_atomic_private(thumbs_dir, file_name, bytes)?
+    evict_thumb_cache_to_limit(thumbs_dir, max_total_bytes, file_name)
+    .Ok(saved)
+}
+
+priv struct ThumbEntry {
+    name: str,
+    len: u64,
+    modified_ns: i64,
+}
+
+/// Enforces `max_total_bytes` on `thumbs_dir` by removing the oldest regular `.img` files first
+/// (never removing `keep_name`, never following symlinks, never leaving `thumbs_dir`).
+pub fn evict_thumb_cache_to_limit(thumbs_dir: str, max_total_bytes: u64, keep_name: str) needs { std.sys.Fs } {
+    let listed = std.sys.Fs.list(thumbs_dir) ?? return
+    let entries: Vec<ThumbEntry> = []
+    let total: u64 = 0
+    for e in listed {
+        if !e.name.ends_with(".img") { continue }
+        let p = std.path.join(thumbs_dir, e.name)
+        let st = std.sys.Fs.lstat(p) ?? continue
+        if !(st.kind is .File) { continue }
+        total = total.saturating_add(st.len)
+        entries.push(ThumbEntry {
+            name: e.name.clone(),
+            len: st.len,
+            modified_ns: st.modified.ns,
+        })
+    }
+    if total <= max_total_bytes { return }
+    entries.sort_by(|a, b| {
+        if a.modified_ns != b.modified_ns {
+            a.modified_ns.cmp(b.modified_ns)
+        } else {
+            std.text.cmp(a.name, b.name)
+        }
+    })
+    for entry in entries {
+        if total <= max_total_bytes { break }
+        if entry.name == keep_name { continue }
+        let p = std.path.join(thumbs_dir, entry.name)
+        let st = std.sys.Fs.lstat(p) ?? continue
+        if !(st.kind is .File) { continue }
+        let real = std.sys.Fs.resolve(p) ?? continue
+        if !path_within_dir(real, thumbs_dir) { continue }
+        if remove_media_file_quiet(real) {
+            total = if total > entry.len { total - entry.len } else { 0 }
+        }
+    }
+}

@@ -29,13 +29,27 @@ priv fn Grid.of(room: f32) -> Grid {
 fn Grid.row_h(g: Grid) -> f32 { g.tile_h + GAP }
 
 /// Whether only the files near the visible part are there.
-pub fn State.is_long(s: State) -> bool { s.listed.files.len() > MANY_FILES }
+pub fn State.is_long(s: State) -> bool {
+    s.filtered.own_indices.len() > MANY_FILES || s.filtered.library_indices.len() > MANY_FILES
+}
 
 /// The files that are near the visible part.
 fn Grid.shown(g: Grid, desk: zonda_ui.Desk, count: u64) -> (u64, u64) {
     let rows = (count + g.across - 1) / g.across
     let (first, end) = zonda_ui.rows_in_sight(desk, 0.0, rows, g.row_h(), if count > MANY_FILES { std.num.max(count, 1000) } else { 0 })
     (first * g.across, std.num.min(end * g.across, count))
+}
+
+/// The Library photos that are near the visible part (virtualized so 1,000+ items stay under 8.33 ms/frame).
+pub fn Grid.shown_library(g: Grid, s: State, desk: zonda_ui.Desk) -> (u64, u64) {
+    let lib_count = s.filtered.library_indices.len()
+    if lib_count == 0 { return (0, 0) }
+    let own_rows = (s.filtered.own_indices.len() + g.across - 1) / g.across
+    let own_top = own_rows.to_f32() * g.row_h()
+    let lib_rows = (lib_count + g.across - 1) / g.across
+    let total_all = if lib_count > MANY_FILES { std.num.max(lib_count, 1000) } else { 0 }
+    let (first, end) = zonda_ui.rows_in_sight(desk, own_top, lib_rows, g.row_h(), total_all)
+    (first * g.across, std.num.min(end * g.across, lib_count))
 }
 
 /// The room in the left pane.
@@ -45,6 +59,12 @@ priv fn list_room(left: f32) -> f32 { zonda_ui.pane_room(left) }
 pub fn list_id() -> ui.Id {
     ui.key("window").child("page").child("workspace-body").child("pane-slot-resources").child("pane-resources-scroll").child("slot-resources-sections")
         .child("resource-slot-media-body").child("media").child("smart-media-sidebar-panel").child("smart-media-list")
+}
+
+/// The list of Library photo tiles as a node of the window.
+pub fn lib_list_id() -> ui.Id {
+    ui.key("window").child("page").child("workspace-body").child("pane-slot-resources").child("pane-resources-scroll").child("slot-resources-sections")
+        .child("resource-slot-media-body").child("media").child("smart-media-sidebar-panel").child("media-library-section").child("media-library-list")
 }
 
 /// The line to type a path in, for `cmds.focus`.
@@ -71,19 +91,33 @@ fn Listed.of(desk: zonda_ui.Desk) -> Listed {
 
 /// Which files are in sight now.
 pub fn State.sight(s: State, desk: zonda_ui.Desk) -> Sight {
-    let (first, end) = grid_of(desk).shown(desk, s.listed.files.len())
-    Sight { list: s.list_state, first, end }
+    let g = grid_of(desk)
+    let (first, end) = g.shown(desk, s.filtered.own_indices.len())
+    let (lib_first, lib_end) = if s.library.configured { g.shown_library(s, desk) } else { (0u64, 0u64) }
+    Sight { list: s.list_state, first, end, lib_first, lib_end }
 }
 
-/// The files whose pictures are in sight.
+/// The files whose pictures are in sight (both project media and cached Library thumbnails).
 pub fn State.in_sight(s: State, desk: zonda_ui.Desk) -> Vec<zonda_ui.FileWish> {
-    let (first, end) = grid_of(desk).shown(desk, s.listed.files.len())
+    let g = grid_of(desk)
+    let (first, end) = g.shown(desk, s.filtered.own_indices.len())
     let out: Vec<zonda_ui.FileWish> = []
-    for i in first..end {
+    for pos in first..end {
+        let i = s.filtered.own_indices[pos]
         let media = s.listed.media[i]
         if s.listed.files[i].missing_reason is .Some(_) { continue }
         let known = s.known(desk, media, false)
         out.push(file_wish(media, known.family))
+    }
+    if s.library.configured {
+        let (lf, le) = g.shown_library(s, desk)
+        for pos in lf..le {
+            let idx = s.filtered.library_indices[pos]
+            let item = s.library.entries[idx].item
+            if s.library.thumb_paths.get_cloned(item.thumbnail.sha256) is .Some(local_path) {
+                out.push(library_thumb_wish(item, local_path))
+            }
+        }
     }
     out
 }
@@ -98,32 +132,257 @@ pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
     v.col("smart-media-sidebar-panel", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_SM }) { mut v =>
         probe.name(mut v, "smart-media-sidebar-panel")
         let .Some(m) = desk.mirror else { return }
-        let count = s.listed.files.len()
+        let own_total = s.listed.files.len()
+        let own_count = s.filtered.own_indices.len()
+        let lib_count = if s.library.configured { s.filtered.library_indices.len() } else { 0u64 }
+        let searching = !zonda.doc.is_blank(s.search_query)
         let room = list_room(zonda_ui.pane_widths(mut v, desk).left)
         kit.section_heading(mut v, "heading-media", desk.say("media-heading"), "", t) { mut v => head_buttons(mut v, s, desk) }
+        if own_total > 0 || s.library.configured || searching {
+            search_line(mut v, s, desk)
+        }
         if s.path_for is .Some(what) { path_line(mut v, s, what, desk) }
         if m.missing_media > 0 { missing_words(mut v, s, m.missing_media, desk) }
         if s.model.error() is .Some(said) { zonda_ui.banner(mut v, "media-panel-error", .Error, said, room, desk, text_msg) }
         else if s.model.notice() is .Some(said) { zonda_ui.banner(mut v, "media-panel-notice", .Success, said, room, desk, text_msg) }
-        if count == 0 { nothing_yet(mut v, s, desk); return }
+        if !s.library.configured && own_total == 0 && !searching { nothing_yet(mut v, s, desk); return }
 
         let g = Grid.of(room)
-        v.col("smart-media-list", ui.Box { w: .Fill, h: .Hug }) { mut v =>
-            probe.name(mut v, "smart-media-list")
+        if searching && own_count == 0 && lib_count == 0 {
+            v.text_box("media-search-empty", desk.say("media-search-empty"), .Fill, .Hug, v.style(ui.Style { font: kit.font_small(), color: .Some(t.text_muted), pad: ui.Insets.xy(zonda_ui.WORDS_IN, 0.0) }))
+            probe.name(mut v, "media-search-empty")
+            return
+        }
+
+        if s.library.configured && own_count > 0 {
+            section_label(mut v, "heading-media-yours", desk.say("media-section-yours"), t)
+        } else if s.library.configured && !searching && own_total == 0 {
+            nothing_yet(mut v, s, desk)
+        }
+
+        if own_count > 0 {
+            v.col("smart-media-list", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                probe.name(mut v, "smart-media-list")
+                probe.note(mut v, .Role, "list")
+                let (first, end) = g.shown(desk, own_count)
+                if first > 0 { v.spacer("above", .Fill, .Fixed { pt: (first / g.across).to_f32() * g.row_h() }) }
+                let i = first
+                while i < end {
+                    let row = i / g.across
+                    v.row("row-$row", ui.Box { w: .Fill, h: .Fixed { pt: g.row_h() }, gap: GAP }) { mut v =>
+                        for pos in i..std.num.min(i + g.across, end) {
+                            let at = s.filtered.own_indices[pos]
+                            tile(mut v, s, desk, s.listed.files[at], s.listed.media[at], s.listed.keys[at], g)
+                        }
+                    }
+                    i += g.across
+                }
+                let below = (own_count - end + g.across - 1) / g.across
+                if below > 0 { v.spacer("below", .Fill, .Fixed { pt: below.to_f32() * g.row_h() }) }
+            }
+        }
+
+        if s.library.configured {
+            library_section(mut v, s, desk, g, room, searching)
+        }
+    }
+}
+
+priv fn search_line(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
+    let t = desk.theme
+    v.row("media-search-row", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: kit.SPACE_XS }) { mut v =>
+        let field = zonda_ui.LineField {
+            box_key: "media-search-box"
+            key: "media-search-input"
+            hint: desk.say("media-search-placeholder")
+            value: s.search_query.clone()
+        }
+        v.col("search-fill", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            zonda_ui.line_field(mut v, field, t, Msg.Nothing, Msg.Nothing, Msg.SearchTyping(true), Msg.SearchTyping(false)) { move text => Msg.SearchChanged(move text) }
+        }
+        if !s.search_query.is_empty() {
+            let clear = desk.say("media-search-clear")
+            kit.icon_button(mut v, "btn-media-search-clear", .Close, clear, kit.IconButtonSpec { size: .Sm, tooltip: desk.say("media-search-clear") }, t, Msg.ClearSearch)
+        }
+    }
+}
+
+priv fn section_label(mut v: ui.View<Msg>, key: str, label: str, t: kit.Theme) {
+    v.row(key, ui.Box { w: .Fill, h: .Hug, align: .Center, gap: kit.SPACE_XS, style: v.style(ui.Style { pad: ui.Insets.xy(zonda_ui.WORDS_IN, kit.SPACE_HAIR) }) }) { mut v =>
+        probe.name(mut v, key)
+        v.text_box("label", label, .Fill, .Hug, v.style(ui.Style { font: kit.font_small(), color: .Some(t.text_muted) }))
+    }
+}
+
+priv fn library_section(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, g: Grid, room: f32, searching: bool) {
+    let t = desk.theme
+    let lib_count = s.filtered.library_indices.len()
+    v.col("media-library-section", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_XS }) { mut v =>
+        probe.name(mut v, "media-library-section")
+        v.row("heading-media-library", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: kit.SPACE_XS, style: v.style(ui.Style { pad: ui.Insets.xy(zonda_ui.WORDS_IN, kit.SPACE_HAIR) }) }) { mut v =>
+            probe.name(mut v, "heading-media-library")
+            v.text_box("label", desk.say("media-section-library"), .Fill, .Hug, v.style(ui.Style { font: kit.font_small(), color: .Some(t.text_muted) }))
+            if s.library.offline {
+                kit.badge(mut v, "media-library-offline-badge", desk.say("media-library-offline-badge"), .Neutral, t)
+            }
+        }
+        if s.library.error_code is .Some(code) && !s.library.offline {
+            zonda_ui.banner(mut v, "media-library-error", .Warning, desk.say(library_error_key(code)), room, desk, text_msg)
+        }
+        if lib_count == 0 { return }
+        if !searching {
+            section_label(mut v, "media-library-row-photos", desk.say("media-library-row-photos"), t)
+        }
+        v.col("media-library-list", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            probe.name(mut v, "media-library-list")
             probe.note(mut v, .Role, "list")
-            let (first, end) = g.shown(desk, count)
+            let about_label = desk.say("media-library-about")
+            let adding_label = desk.say("media-library-adding")
+            let rest_look = kit.row_style(t, false)
+            rest_look.pad = ui.Insets.all(PAD)
+            let rest_style = v.style(rest_look)
+            let drag_look = kit.row_style(t, false)
+            drag_look.pad = ui.Insets.all(PAD)
+            drag_look.bg = .Some(t.bg_surface_hover)
+            let drag_style = v.style(drag_look)
+            let (first, end) = g.shown_library(s, desk)
             if first > 0 { v.spacer("above", .Fill, .Fixed { pt: (first / g.across).to_f32() * g.row_h() }) }
             let i = first
             while i < end {
                 let row = i / g.across
                 v.row("row-$row", ui.Box { w: .Fill, h: .Fixed { pt: g.row_h() }, gap: GAP }) { mut v =>
-                    for at in i..std.num.min(i + g.across, end) { tile(mut v, s, desk, s.listed.files[at], s.listed.media[at], s.listed.keys[at], g) }
+                    for pos in i..std.num.min(i + g.across, end) {
+                        let entry = s.library.entries[s.filtered.library_indices[pos]]
+                        library_tile(mut v, s, desk, entry, g, about_label, adding_label, rest_style, drag_style)
+                    }
                 }
                 i += g.across
             }
-            let below = (count - end + g.across - 1) / g.across
+            let below = (lib_count - end + g.across - 1) / g.across
             if below > 0 { v.spacer("below", .Fill, .Fixed { pt: below.to_f32() * g.row_h() }) }
         }
+    }
+}
+
+priv fn library_tile(
+    mut v: ui.View<Msg>,
+    s: State,
+    desk: zonda_ui.Desk,
+    entry: LibraryEntry,
+    g: Grid,
+    about_label: str,
+    adding_label: str,
+    rest_style: ui.StyleId,
+    drag_style: ui.StyleId,
+) {
+    let t = desk.theme
+    let item = entry.item
+    let adding = s.library.adding_item_id is .Some(aid) && aid == item.id
+    let busy = s.model.busy()
+    let dragged = s.drag is .Some(d) && d.library_item is .Some(_) && d.id == item.id
+    let meta = if adding { adding_label } else { item.author }
+    v.col(entry.key_item, ui.Box { w: .Fixed { pt: g.tile_w }, h: .Fixed { pt: g.tile_h }, gap: kit.SPACE_XS, style: if dragged { drag_style } else { rest_style } }) { mut v =>
+        if !busy {
+            v.on_click(Msg.AddLibrary(item.id.clone()))
+            v.on_drag(|ev| .Some(Msg.DragLibraryTile { id: item.id.clone(), ev }))
+        }
+        probe.name(mut v, entry.key_item)
+        probe.note(mut v, .Role, "listitem")
+        probe.note(mut v, .Label, item.title)
+        probe.note(mut v, .Description, entry.description)
+        if busy { v.describe(ui.DISABLED, "") }
+        let room = g.picture_w
+        library_picture_with_shot(mut v, desk, entry.shot_id, !busy, g.picture_w, g.picture_h)
+        v.col("words", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_HAIR }) { mut v =>
+            zonda_ui.line(mut v, entry.key_name, item.title, kit.font_ui(), if !busy { t.text_primary } else { t.text_disabled }, room)
+            probe.name(mut v, entry.key_name)
+            v.row("meta-row", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: kit.SPACE_HAIR }) { mut v =>
+                let meta_w = std.num.max(room - kit.CONTROL_SM, kit.SPACE_LG)
+                zonda_ui.line(mut v, entry.key_meta, meta, kit.font_small(), t.text_muted, meta_w)
+                probe.name(mut v, entry.key_meta)
+                kit.icon_button_anchored(
+                    mut v
+                    entry.key_about
+                    .Dots
+                    about_label
+                    kit.IconButtonSpec { size: .Sm, in_row: true, tooltip: about_label.clone() }
+                    t
+                    Msg.OpenAboutLibrary { id: item.id.clone(), at: ui.Rect.zero() }
+                ) { at => Msg.OpenAboutLibrary { id: item.id.clone(), at } }
+            }
+        }
+    }
+}
+
+pub fn library_picture(mut v: ui.View<Msg>, desk: zonda_ui.Desk, item: zonda.doc.LibraryPhotoItem, works: bool, w: f32, h: f32) {
+    library_picture_with_shot(mut v, desk, library_shot_id(item.id), works, w, h)
+}
+
+priv fn library_picture_with_shot(mut v: ui.View<Msg>, desk: zonda_ui.Desk, shot_id: str, works: bool, w: f32, h: f32) {
+    let t = desk.theme
+    v.col("picture", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(t.bg_surface_raised), radius: kit.RADIUS_SMALL, clip_children: true }) }) { mut v =>
+        v.decorative()
+        let shot = desk.shots.of_file(shot_id)
+        if shot is .Some(.Still(image)) {
+            let size = if desk.shots.size_of(shot_id) is .Some(one) { one } else { ui.Size { w: zonda_ui.FILE_W, h: zonda_ui.FILE_H } }
+            let k = w / zonda_ui.FILE_W
+            v.image_styled("image", ui.Size { w: size.w * k, h: size.h * k }, image, v.style(ui.Style { opacity: if works { 1.0 } else { 0.45 } }))
+        } else {
+            kit.icon(mut v, "kind", .Picture, kit.ICON_ROW, if works { t.text_muted } else { t.text_disabled })
+        }
+    }
+}
+
+/// Prefix for selectable readout owners inside the "About this item" popover.
+pub const ABOUT_TEXT_OWNER: str = "media-about-"
+
+/// Whether `owner` belongs to the currently open "About this item" popover.
+pub fn State.shows_about_text(s: State, owner: str) -> bool {
+    s.library.about is .Some(ab) && owner.starts_with(ab.owner_prefix)
+}
+
+/// Floating "About this item" popover showing author, source page, licence, licence page, and date checked.
+pub fn view_about(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
+    let .Some(about) = s.library.about else { return }
+    let t = desk.theme
+    let spec = kit.PopoverSpec { width: 320.0, anchor: .Some(about.anchor), dismiss_on_escape: false }
+    let room = spec.width - 2.0 * kit.SPACE_MD
+    kit.popover(mut v, "media-about-popover", true, spec, t, Msg.CloseAbout) { mut v =>
+        v.col("media-about-card", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_SM, style: v.style(ui.Style { pad: ui.Insets.all(kit.SPACE_MD) }) }) { mut v =>
+            probe.name(mut v, "media-about-card")
+            probe.note(mut v, .Role, "dialog")
+            probe.note(mut v, .Label, desk.say("media-library-about"))
+            v.row("about-head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: kit.SPACE_XS }) { mut v =>
+                v.col("title-box", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                    zonda_ui.line(mut v, "media-about-title", about.title, kit.font_ui_medium(), t.text_primary, room - kit.CONTROL_SM)
+                    probe.name(mut v, "media-about-title")
+                }
+                let close = desk.say("media-library-about-close")
+                kit.icon_button(mut v, "btn-media-about-close", .Close, close, kit.IconButtonSpec { size: .Sm, tooltip: desk.say("media-library-about-close") }, t, Msg.CloseAbout)
+            }
+            about_field(mut v, "media-about-author", "${about.owner_prefix}author", desk.say("media-library-about-author"), about.author, room, desk)
+            about_field(mut v, "media-about-source", "${about.owner_prefix}source", desk.say("media-library-about-source"), about.source_page, room, desk)
+            about_field(mut v, "media-about-licence", "${about.owner_prefix}licence", desk.say("media-library-about-licence"), about.licence, room, desk)
+            about_field(mut v, "media-about-licence-page", "${about.owner_prefix}licence-page", desk.say("media-library-about-licence-page"), about.licence_page, room, desk)
+            about_field(mut v, "media-about-checked", "${about.owner_prefix}checked", desk.say("media-library-about-checked"), about.date_checked, room, desk)
+        }
+    }
+}
+
+priv fn about_field(mut v: ui.View<Msg>, key: str, owner: str, label: str, value: str, room: f32, desk: zonda_ui.Desk) {
+    let t = desk.theme
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_HAIR }) { mut v =>
+        probe.name(mut v, key)
+        v.text_box("label", label, .Fill, .Hug, v.style(ui.Style { font: kit.font_small(), color: .Some(t.text_muted) }))
+        zonda_ui.readout(mut v, zonda_ui.Readout {
+            key: "$key-value"
+            owner: owner.clone()
+            text: value.clone()
+            font: kit.font_ui()
+            color: t.text_primary
+            room
+            name: .Some("$key-value")
+        }, desk, text_msg)
     }
 }
 
@@ -183,7 +442,7 @@ priv fn tile(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, item: SmartMedi
     let kind = kind_words(desk, media)
     let why: Option<str> = if cant is .Some(c) { .Some(desk.say(c.key())) } else { .None }
     let reads = described(desk, item, kind, why, cant, badge)
-    let dragged = s.drag is .Some(d) && d.id == item.id
+    let dragged = s.drag is .Some(d) && d.library_item is .None && d.id == item.id
     let look = kit.row_style(t, false)
     look.pad = ui.Insets.all(PAD)
     if dragged { look.bg = .Some(t.bg_surface_hover) }
@@ -215,9 +474,34 @@ priv fn tile(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, item: SmartMedi
             let (line, key, ink) = if missing { (desk.say("media-missing-item-badge"), keys.missing_badge.clone(), t.status_error) }
                 else if why is .Some(w) { (w.clone(), keys.row_meta.clone(), t.text_muted) }
                 else { (kind.clone(), keys.row_meta.clone(), t.text_muted) }
-            if two_lines { v.text_box(key, line, .Fixed { pt: room }, .Hug, v.style(ui.Style { font: kit.font_small(), color: .Some(ink) })) }
-            else { zonda_ui.line(mut v, key, line, kit.font_small(), ink, room) }
-            probe.name(mut v, key)
+            let has_about = s.own_library_records.contains(item.id)
+            if has_about {
+                let about_label = desk.say("media-library-about")
+                v.row("meta-row", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: kit.SPACE_HAIR }) { mut v =>
+                    let meta_w = std.num.max(room - kit.CONTROL_SM, kit.SPACE_LG)
+                    if two_lines {
+                        v.text_box(key, line, .Fixed { pt: meta_w }, .Hug, v.style(ui.Style { font: kit.font_small(), color: .Some(ink) }))
+                    } else {
+                        zonda_ui.line(mut v, key, line, kit.font_small(), ink, meta_w)
+                    }
+                    probe.name(mut v, key)
+                    kit.icon_button_anchored(
+                        mut v
+                        keys.about
+                        .Dots
+                        about_label
+                        kit.IconButtonSpec { size: .Sm, in_row: true, tooltip: about_label.clone() }
+                        t
+                        Msg.OpenAboutOwn { id: item.id.clone(), at: ui.Rect.zero() }
+                    ) { at => Msg.OpenAboutOwn { id: item.id.clone(), at } }
+                }
+            } else if two_lines {
+                v.text_box(key, line, .Fixed { pt: room }, .Hug, v.style(ui.Style { font: kit.font_small(), color: .Some(ink) }))
+                probe.name(mut v, key)
+            } else {
+                zonda_ui.line(mut v, key, line, kit.font_small(), ink, room)
+                probe.name(mut v, key)
+            }
         }
     }
 }
