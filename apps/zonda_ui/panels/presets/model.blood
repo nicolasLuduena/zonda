@@ -6,20 +6,34 @@
 /// (Brand Kits UI is intentionally omitted per #214; existing `zonda.json` data is preserved).
 namespace zonda_ui.panels.presets
 
+/// Namespaced `Project.ext` key storing the active Brand Kit metadata (`zonda.plugins` contract).
+pub const BRAND_KIT_EXT_NAMESPACE: str = "zonda.brand_kit"
+
 /// Namespaced `Project.ext` prefix storing per-composition Platform Preset metadata.
 pub const PLATFORM_PRESET_EXT_PREFIX: str = "zonda.platform_preset"
 
 /// Canonical display ordering for Zonda's four built-in Platform Presets.
 pub const CANONICAL_PRESET_ORDER: [str; 4] = ["9:16", "4:5", "1:1", "16:9"]
 
+const PREFERRED_SWATCH_ORDER: [str; 6] = ["primary", "accent", "secondary", "text", "surface", "background"]
+
 /// Maximum UTF-8 byte length permitted for a pack identifier.
 pub const MAX_PACK_ID_LEN: u64 = 128
+
+/// Maximum number of discovered Brand Kits retained in a parsed `BrandPresetsCatalog`.
+pub const MAX_CATALOG_BRAND_KITS: u64 = 128
 
 /// Maximum number of discovered Platform Presets retained in a parsed `BrandPresetsCatalog`.
 pub const MAX_CATALOG_PLATFORM_PRESETS: u64 = 128
 
 /// Maximum number of raw catalog array items scanned from a single `/v1/plugins` response.
 pub const MAX_RAW_CATALOG_SCAN: u64 = 256
+
+/// Maximum number of palette entries decoded per Brand Kit.
+pub const MAX_PALETTE_ENTRIES: u64 = 64
+
+/// Maximum number of typography entries decoded per Brand Kit.
+pub const MAX_TYPOGRAPHY_ENTRIES: u64 = 32
 
 /// Maximum number of platform tags retained per Platform Preset.
 pub const MAX_PLATFORMS_PER_PRESET: u64 = 32
@@ -80,9 +94,116 @@ pub fn is_size_of(project: zonda.doc.Project, item: PlatformPresetItem, composit
     }
 }
 
-/// Decoded Platform Preset catalog returned by `GET /v1/plugins` or `POST /v1/plugins/reload`.
+/// Whether a Brand Kit is active in the current Project, and whether its values were edited since.
+@derive(Copy, Eq, Show)
+pub enum BrandKitStatus {
+    NotInUse
+    InUse
+    InUseChanged
+}
+
+/// Read-only UI view model for a discovered Brand Kit pack fetched from `zondad`.
+@derive(Eq, Show)
+pub struct BrandKitItem {
+    pub id: str
+    pub plugin_id: str = ""
+    pub name: str
+    pub version: str = "0.1.0"
+    pub description: Option<str> = .None
+    pub palette: Map<str, zonda.doc.ColorRgba> = Map.new()
+    pub typography: Map<str, str> = Map.new()
+    pub font_sizes: Map<str, f32> = Map.new()
+    pub logo_path: Option<str> = .None
+    pub voice_notes: Option<str> = .None
+    pub source: PluginPackSource = .BuiltIn
+    /// The whole manifest, as the daemon knows it (for zero-mutation hover preview).
+    pub whole: Option<zonda.plugins.BrandKitManifest> = .None
+}
+
+/// Returns palette swatches in canonical semantic order (`primary`, `accent`, `secondary`, `text`,
+/// `surface`, `background`), followed by any remaining custom tokens sorted lexicographically.
+pub fn BrandKitItem.ordered_swatches(kit: BrandKitItem) -> Vec<(str, zonda.doc.ColorRgba)> {
+    let out: Vec<(str, zonda.doc.ColorRgba)> = []
+    for key in PREFERRED_SWATCH_ORDER {
+        if kit.palette.get_cloned(key) is .Some(color) {
+            out.push((key.clone(), color))
+        }
+    }
+    for key in zonda.doc.sorted_keys(kit.palette) {
+        let is_pref = false
+        for pk in PREFERRED_SWATCH_ORDER { if pk == key { is_pref = true; break } }
+        if !is_pref {
+            if kit.palette.get_cloned(key) is .Some(color) {
+                out.push((key.clone(), color))
+            }
+        }
+    }
+    out
+}
+
+/// Checks whether `kit` is the project's active Brand Kit, and whether any of its applied values
+/// have been modified in this project.
+pub fn brand_kit_status(project: zonda.doc.Project, kit: BrandKitItem) -> BrandKitStatus {
+    let .Ok(.Some(applied)) = (try zonda.plugins.read_applied_brand_kit(project)) else {
+        return .NotInUse
+    }
+    if applied.brand_kit_id != kit.id {
+        return .NotInUse
+    }
+    // Compare live project variables against the values recorded when the kit was applied.
+    for key in zonda.doc.sorted_keys(applied.palette) {
+        let .Some(expected) = applied.palette.get_cloned(key) else { continue }
+        match project.variables.get_view("color.$key") {
+            .Some(v) if v.value == .Color(expected) => (),
+            _ => return .InUseChanged,
+        }
+    }
+    for key in zonda.doc.sorted_keys(applied.typography) {
+        let .Some(expected) = applied.typography.get_cloned(key) else { continue }
+        match project.variables.get_view("font.$key") {
+            .Some(v) if v.value == .Font(expected) => (),
+            _ => return .InUseChanged,
+        }
+    }
+    for key in zonda.doc.sorted_keys(applied.font_sizes) {
+        let .Some(expected) = applied.font_sizes.get_cloned(key) else { continue }
+        let matched = false
+        if project.variables.get_view("font_size.$key") is .Some(v) && v.value is .Scalar(live) {
+            if std.f32.abs(live - expected) <= 0.0001f32 { matched = true }
+        }
+        if !matched { return .InUseChanged }
+    }
+    if applied.logo_path is .Some(expected_logo) {
+        match project.variables.get_view(zonda.plugins.BRAND_KIT_LOGO_VARIABLE_ID) {
+            .Some(v) if v.value == .String(expected_logo) => (),
+            _ => return .InUseChanged,
+        }
+    }
+    if applied.voice_notes is .Some(expected_voice) {
+        match project.variables.get_view(zonda.plugins.BRAND_KIT_VOICE_NOTES_VARIABLE_ID) {
+            .Some(v) if v.value == .String(expected_voice) => (),
+            _ => return .InUseChanged,
+        }
+    }
+    .InUse
+}
+
+/// Builds a preview-only `zonda_ui.Choice` applying `kit` onto `desk.mirror` without writing to
+/// disk or mutating revision/history (`POST /v1/projects/preview`).
+pub fn kit_preview_choice(kit: BrandKitItem, desk: zonda_ui.Desk) -> Option<zonda_ui.Choice> {
+    let .Some(m) = desk.mirror else { return .None }
+    let .Some(manifest) = kit.whole else { return .None }
+    if brand_kit_status(m.project, kit) == .InUse { return .None }
+    let pid = if kit.plugin_id == "" { kit.id.clone() } else { kit.plugin_id.clone() }
+    let .Ok(commands) = (try manifest.apply_commands(pid, m.project)) else { return .None }
+    let label = desk.say_about("brand-kits-use-item", "name", kit.name)
+    zonda_ui.Choice.of_all("brand-kit-preview", label, "Apply Brand Kit ${kit.id}", move commands)
+}
+
+/// Decoded Brand Kit and Platform Preset catalog returned by `GET /v1/plugins` or `POST /v1/plugins/reload`.
 @derive(Eq, Show)
 pub struct BrandPresetsCatalog {
+    pub brand_kits: Vec<BrandKitItem> = []
     pub platform_presets: Vec<PlatformPresetItem> = []
     pub has_custom_video_gen_tool: bool = false
     pub warning_count: u64 = 0
@@ -124,6 +245,21 @@ priv fn parse_plugins_catalog_value(root: view std.json.Value) -> Result<BrandPr
         }
     }
 
+    let brand_kits: Vec<BrandKitItem> = []
+    if json_obj_last_idx(keys, "brand_kits") is .Some(b_idx) {
+        let .List { items } = values[b_idx] else {
+            return .Err("brand_kits field must be a JSON array")
+        }
+        let scan_limit = if items.len() < MAX_RAW_CATALOG_SCAN { items.len() } else { MAX_RAW_CATALOG_SCAN }
+        for i in 0u64..scan_limit {
+            if brand_kits.len() >= MAX_CATALOG_BRAND_KITS { break }
+            if parse_brand_kit_entry(items[i]) is .Some(item) {
+                brand_kits.push(move item)
+            }
+        }
+    }
+    sort_brand_kits(mut brand_kits)
+
     let platform_presets: Vec<PlatformPresetItem> = []
     if json_obj_last_idx(keys, "platform_presets") is .Some(p_idx) {
         let .List { items } = values[p_idx] else {
@@ -153,6 +289,7 @@ priv fn parse_plugins_catalog_value(root: view std.json.Value) -> Result<BrandPr
     }
 
     .Ok(BrandPresetsCatalog {
+        brand_kits
         platform_presets
         has_custom_video_gen_tool
         warning_count
@@ -478,6 +615,109 @@ pub fn build_reload_plugins_body(project_dir: Option<str>, config_dir: Option<st
         parts.push("\"config_dir\":${zonda_ui.json_text(dir)}")
     }
     "{${std.text.join(parts, ",")}}"
+}
+
+priv fn brand_kit_sort_rank(kit: BrandKitItem) -> u64 {
+    match kit.source {
+        .ProjectLocal => 0
+        .Global => 1
+        .BuiltIn => match kit.id {
+            "zonda.brand.studio-ember" => 2
+            "zonda.brand.cobalt-signal" => 3
+            _ => 4
+        }
+    }
+}
+
+priv fn sort_brand_kits(mut kits: Vec<BrandKitItem>) {
+    let n = kits.len()
+    if n <= 1 { return }
+    let i: u64 = 1
+    while i < n {
+        let j = i
+        while j > 0 && brand_kit_precedes(kits[j], kits[j - 1]) {
+            kits.swap(j, j - 1)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+priv fn brand_kit_precedes(a: BrandKitItem, b: BrandKitItem) -> bool {
+    let ra = brand_kit_sort_rank(a)
+    let rb = brand_kit_sort_rank(b)
+    if ra != rb { ra < rb } else { a.id < b.id }
+}
+
+priv fn parse_brand_kit_entry(entry: view std.json.Value) -> Option<BrandKitItem> {
+    let .Object { keys, values } = entry else { return .None }
+    let .Some(bk_idx) = json_obj_last_idx(keys, "brand_kit") else { return .None }
+    let raw_bk = std.json.encode(values[bk_idx])
+    let parsed_manifest = try zonda.plugins.BrandKitManifest.from_json_str(raw_bk)
+    let .Ok(manifest) = parsed_manifest else { return .None }
+    if validate_pack_id(manifest.id) is .Err(_) { return .None }
+    let .Some(clean_name) = bounded_str(manifest.name, MAX_PACK_STRING_BYTES) else { return .None }
+
+    let plugin_id = manifest.id.clone()
+    if json_obj_last_idx(keys, "plugin_id") is .Some(pid_idx) {
+        if values[pid_idx].as_str() is .Some(raw_pid) {
+            if bounded_str(raw_pid, MAX_PACK_ID_LEN) is .Some(clean_pid) {
+                plugin_id = clean_pid
+            }
+        }
+    }
+    let source: PluginPackSource = if json_obj_last_idx(keys, "source") is .Some(s_idx) {
+        parse_source(values[s_idx].as_str())
+    } else {
+        .BuiltIn
+    }
+
+    .Some(BrandKitItem {
+        id: manifest.id.clone()
+        plugin_id
+        name: clean_name
+        version: manifest.version.clone()
+        description: manifest.description.clone()
+        palette: manifest.palette.clone()
+        typography: manifest.typography.clone()
+        font_sizes: manifest.font_sizes.clone()
+        logo_path: manifest.logo_path.clone()
+        voice_notes: manifest.voice_notes.clone()
+        source
+        whole: .Some(manifest)
+    })
+}
+
+/// Returns the deterministic element key for a Brand Kit selector item.
+pub fn brand_kit_element_key(kit_id: str) -> str {
+    "brand-kit-item-${sanitize_key_segment(kit_id)}"
+}
+
+/// Builds the validated JSON request body for `POST /v1/plugins/brand-kits/apply`.
+pub fn build_apply_brand_kit_body(
+    project_dir: str,
+    brand_kit_id: str,
+    config_dir: Option<str>,
+) -> Result<str, str> {
+    if (try zonda.client.validate_no_traversal(project_dir)) is .Err(e) {
+        return .Err(e.message())
+    }
+    if config_dir is .Some(dir) {
+        if (try zonda.client.validate_no_traversal(dir)) is .Err(e) {
+            return .Err(e.message())
+        }
+    }
+    if validate_pack_id(brand_kit_id) is .Err(err) {
+        return .Err(err)
+    }
+    let parts: Vec<str> = [
+        "\"project_dir\":${zonda_ui.json_text(project_dir)}"
+        "\"brand_kit_id\":${zonda_ui.json_text(brand_kit_id)}"
+    ]
+    if config_dir is .Some(dir) {
+        parts.push("\"config_dir\":${zonda_ui.json_text(dir)}")
+    }
+    .Ok("{${std.text.join(parts, ",")}}")
 }
 
 /// Builds the validated JSON request body for `POST /v1/plugins/presets/apply`.

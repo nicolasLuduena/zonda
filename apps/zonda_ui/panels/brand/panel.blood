@@ -10,8 +10,16 @@ priv const TAG_VOICE: str = "brand-voice"
 priv const TAG_KEEP_VOICE: str = "brand-keep-voice"
 priv const TAG_HEX: str = "brand-hex"
 priv const TAG_NAME: str = "brand-name"
+priv const TAG_APPLY_KIT: str = "brand-kit-apply"
+priv const TAG_CREATE_KIT: str = "brand-kit-create"
 
 pub struct State {
+    /// Discovered Brand Kits (built-in, global, project-local), synced from `presets.catalog`.
+    pub kits: Vec<zonda_ui.panels.presets.BrandKitItem> = []
+    /// Whether the inline "New" brand kit chooser (Copy / Ask AI) is open.
+    pub new_open: bool = false
+    /// Name of the kit currently being saved via "Copy into this project".
+    creating_kit_name: str = ""
     /// The color, the font or the logo whose choices are unfolded.
     pub open: Option<str> = .None
     /// The open color as its sliders have it, for a gray keeps no hue.
@@ -62,6 +70,11 @@ pub enum Msg {
     Point(Make)
     Leave
     Press(Make)
+    PointKit(str)
+    PressKit(str)
+    ToggleNew
+    CopyKitToProject
+    AskAiNewKit
     Open(Option<str>)
     Pull { id: str, part: Part, turn: zonda_ui.Slide }
     Hex { id: str, text: str }
@@ -84,11 +97,31 @@ pub fn State.is_pulling(s: State) -> bool { s.pulling }
 
 pub fn State.is_writing(s: State) -> bool { s.pen.focused || s.hex is .Some(_) || s.name is .Some(_) }
 
-pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut _cmds: ui.Cmds<zonda_ui.Msg>) {
+pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut cmds: ui.Cmds<zonda_ui.Msg>) {
     match msg {
         .Point(what) => if !s.pulling && !s.is_typing_value() { out.point(make(what, desk)) } else { out.ask(.Pointed) }
         .Leave => if !s.pulling && !s.is_typing_value() { out.ask(.EndPreview) }
         .Press(what) => press(mut s, what, desk, mut out)
+        .PointKit(id) => {
+            if !s.pulling && !s.is_typing_value() {
+                let preview: Option<zonda_ui.Choice> = .None
+                for k in s.kits {
+                    if k.id == id { preview = zonda_ui.panels.presets.kit_preview_choice(k, desk); break }
+                }
+                out.point(preview)
+            } else {
+                out.ask(.Pointed)
+            }
+        }
+        .PressKit(id) => apply_kit(mut s, id, desk, mut out)
+        .ToggleNew => { s.new_open = !s.new_open; out.ask(.EndPreview) }
+        .CopyKitToProject => copy_kit_to_project(mut s, desk, mut out)
+        .AskAiNewKit => {
+            s.new_open = false
+            out.ask(.EndPreview)
+            out.ask(.ShowTab(.Chat))
+            cmds.send(zonda_ui.from_chat(.WriteDraft("${desk.say("brand-kits-new-ai-prompt")} ")))
+        }
         .Open(id) => { keep_name(mut s, desk, mut out); keep_hex(mut s, desk, mut out); s.open = id.clone(); s.drop_fields(); s.mix = .None; s.meet(desk); out.ask(.EndPreview) }
         .Pull { id, part, turn } => pull(mut s, id, part, turn, desk, mut out)
         .Hex { id, text } => {
@@ -117,6 +150,7 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         }
         .Drop => {
             s.pulling = false
+            s.new_open = false
             s.drop_fields()
             s.mix = .None
             if s.pen.words is .Written { s.pen.drop_words() }
@@ -135,6 +169,125 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         .Import => out.ask(.ShowSection(.Media))
         .Nothing => {}
     }
+}
+
+priv fn apply_kit(mut s: State, id: str, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    s.new_open = false
+    out.ask(.EndPreview)
+    if !desk.is_connected() {
+        out.ask(.Say(desk.say_about("brand-kit-apply-failed", "reason", desk.say("skills-err-disconnected"))))
+        return
+    }
+    let .Some(project_dir) = desk.project_dir() else {
+        out.ask(.Say(desk.say_about("brand-kit-apply-failed", "reason", desk.say("time-travel-err-no-active-project"))))
+        return
+    }
+    match zonda_ui.panels.presets.build_apply_brand_kit_body(project_dir, id, desk.launch.config_dir) {
+        .Ok(body) => {
+            out.ask(.Say(""))
+            out.call_project_edit(desk, TAG_APPLY_KIT, "/v1/plugins/brand-kits/apply", .Some(body))
+        }
+        .Err(reason) => out.ask(.Say(desk.say_about("brand-kit-apply-failed", "reason", reason)))
+    }
+}
+
+priv fn copy_kit_to_project(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    s.new_open = false
+    out.ask(.EndPreview)
+    if !desk.is_connected() {
+        out.ask(.Say(desk.say_about("brand-kits-copy-failed", "reason", desk.say("skills-err-disconnected"))))
+        return
+    }
+    let .Some(m) = desk.mirror else {
+        out.ask(.Say(desk.say_about("brand-kits-copy-failed", "reason", desk.say("time-travel-err-no-active-project"))))
+        return
+    }
+    let (new_name, body) = build_copy_kit_body(m.project_dir, m.project, s.kits.view_of(), desk)
+    s.creating_kit_name = new_name
+    out.ask(.Say(""))
+    out.call_project(desk, TAG_CREATE_KIT, "/v1/plugins/brand-kits/create", .Some(body))
+}
+
+/// Builds a `POST /v1/plugins/brand-kits/create` JSON body copying the active kit or current
+/// project brand variables into a new unique project-local Brand Kit.
+pub fn build_copy_kit_body(
+    project_dir: str,
+    project: zonda.doc.Project,
+    kits: [zonda_ui.panels.presets.BrandKitItem],
+    desk: zonda_ui.Desk,
+) -> (str, str) {
+    let base_name = desk.say("brand-kits-copy-default-name")
+    if (try zonda.plugins.read_applied_brand_kit(project)) is .Ok(.Some(applied)) {
+        base_name = desk.say_about("brand-kits-copy-name", "name", applied.name)
+    } else if !zonda.doc.is_blank(project.title) {
+        base_name = project.title.clone()
+    }
+    let used_ids: Set<str> = Set.new()
+    for k in kits { let _ = used_ids.insert(k.id.clone()) }
+    let base_slug = zonda_ui.panels.presets.sanitize_key_segment(base_name)
+    let kit_id = "project.brand.$base_slug"
+    let n: u64 = 2
+    while used_ids.contains(kit_id) {
+        kit_id = "project.brand.$base_slug-$n"
+        n += 1
+    }
+    let display_name = if n > 2 { "$base_name ${n - 1}" } else { base_name }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("project_dir", project_dir)
+    w.field_str("id", kit_id)
+    w.field_str("name", display_name)
+    w.field_str("version", "1.0.0")
+
+    // Palette: live color.* variables, falling back to a single primary color if none exist yet.
+    w.key("palette")
+    w.begin_object()
+    let colors = colors_of(project)
+    if colors.is_empty() {
+        w.field_str("primary", "#1E58F5")
+    } else {
+        for c in colors {
+            let key = if c.id.starts_with("color.") { "${c.id[6..]}" } else { c.id.clone() }
+            if !key.contains(".") && !zonda.doc.is_blank(key) {
+                w.field_str(key, zonda_ui.panels.inspector.format_hex_rgba(c.color))
+            }
+        }
+    }
+    w.end_object()
+
+    // Typography: live font.* variables.
+    let fonts = fonts_of(project)
+    if !fonts.is_empty() {
+        w.key("typography")
+        w.begin_object()
+        for f in fonts {
+            let key = if f.id.starts_with("font.") { "${f.id[5..]}" } else { f.id.clone() }
+            if !key.contains(".") && !zonda.doc.is_blank(key) && !zonda.doc.is_blank(f.family) {
+                w.field_str(key, f.family)
+            }
+        }
+        w.end_object()
+    }
+
+    // Optional logo_path if asset.logo points to an image asset path inside the project.
+    if logo_of(project) is .Some(media) && !(media.storage is .PathReference) {
+        if (try zonda.plugins.validate_brand_logo_path(media.asset_path)) is .Ok(_) {
+            w.field_str("logo_path", media.asset_path)
+        }
+    }
+
+    // Optional voice_notes.
+    let voice = voice_of(project)
+    if !zonda.doc.is_blank(voice) {
+        w.field_str("voice_notes", voice)
+    }
+
+    if desk.launch.config_dir is .Some(cfg) {
+        w.field_str("config_dir", cfg)
+    }
+    w.end_object()
+    (display_name, w.finish())
 }
 
 priv fn press(mut s: State, what: Make, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
@@ -199,17 +352,61 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
     match event {
         .ProjectChanged => {
             s.open = .None
+            s.new_open = false
             s.mix = .None
             s.drop_fields()
             s.pulling = false
         }
         .Synced { .. } => s.meet(desk)
-        .Answer { tag, result } => answered(mut s, tag, result is .Ok(_), desk, mut out)
+        .Answer { tag, result } => answered_result(mut s, tag, result, desk, mut out)
         .Refused { tag, .. } => answered(mut s, tag, false, desk, mut out)
         .Clipboard { tag, text } => if tag == TAG_VOICE && s.pen.paste(text) is .Changed { s.pen.wrote() }
         _ => {}
     }
     mind(mut s, desk, mut out)
+}
+
+priv fn answered_result(mut s: State, tag: str, result: Result<str, str>, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if tag == TAG_APPLY_KIT {
+        match result {
+            .Ok(body) => {
+                out.ask(.Say(""))
+                if (try zonda.client.parse_tx_response(body)) is .Ok(tx) && desk.is_open(tx.project_dir) {
+                    out.ask(.OpenProject { path: tx.project_dir })
+                }
+            }
+            .Err(reason) => out.ask(.Say(desk.say_about("brand-kit-apply-failed", "reason", reason)))
+        }
+        return
+    }
+    if tag == TAG_CREATE_KIT {
+        match result {
+            .Ok(_) => {
+                let saved_name = s.creating_kit_name.clone()
+                s.creating_kit_name = ""
+                if saved_name != "" {
+                    out.ask(.Say(desk.say_about("brand-kits-copy-saved", "name", saved_name)))
+                }
+                if (try zonda_ui.panels.presets.build_reload_plugins_body(desk.project_dir(), desk.launch.config_dir)) is .Ok(body) {
+                    out.call_project(desk, "brand-reload-kits", "/v1/plugins/reload", .Some(body))
+                }
+            }
+            .Err(reason) => {
+                s.creating_kit_name = ""
+                out.ask(.Say(desk.say_about("brand-kits-copy-failed", "reason", reason)))
+            }
+        }
+        return
+    }
+    if tag == "brand-reload-kits" {
+        if result is .Ok(raw) {
+            if zonda_ui.panels.presets.BrandPresetsCatalog.from_plugins_json(raw) is .Ok(cat) {
+                s.kits = move cat.brand_kits
+            }
+        }
+        return
+    }
+    answered(mut s, tag, result is .Ok(_), desk, mut out)
 }
 
 priv fn answered(mut s: State, tag: str, ok: bool, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
