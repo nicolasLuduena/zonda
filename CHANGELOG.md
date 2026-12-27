@@ -2,6 +2,20 @@
 
 All notable user-facing changes to Zonda are recorded in this file via [`.changesets/`](.changesets/README.md).
 
+## [0.6.0] - 2026-12-27
+
+### Features
+
+- A video, or one clip in it, can be filmed by a camera. Open **Camera** in Edit and choose a slow zoom or a pan, a handheld sway, or set keyframes of your own for where it looks, how close it is and how it is turned. Pointing at a choice shows it on the canvas first, playback and the exported MP4 look the same, and nothing in your media changes. Captions stay where they are. Agents can set a camera too.
+- Agents can animate the shapes over a video with keyframes: place, size, rotation, opacity, fill color, stroke width and corner radius, each at exact moments and with its own easing. Every change can be undone, and so can a whole turn.
+- Shapes over a film can be animated by hand. Each keyframe is a diamond on the shape's bar in the timeline: press it to go there, drag it to another moment, or press Delete. Edit adds and removes keyframes at the playhead and eases them, up to a curve of one's own, and moving a shape with keyframes on the picture changes the moment that is shown. A shape with keyframes that is split looks as it did in both halves.
+- Four new animated effects for layers and clips: wind streaks (`motion-streaks`), a light leak with a sun flare (`light-leak`), film grain (`film-grain`) and floating dust (`dust-particles`). Edit has sliders for each, and `apply_shader_filter` applies them. Each keeps a seed in the project, so playback, single frames and exports show the same picture at the same moment.
+- Add `zonda doctor` health diagnostics with redacted bug-report export, complete third-party license manifests, reproducible Linux bundles, and clean-container smoke tests.
+
+### Fixes & Improvements
+
+- Add Windows `.exe` installer (Inno Setup 6), multi-resolution Windows and macOS application icons, release install instructions, and live Windows daemon/auto-spawn smoke checks (#397).
+
 ## [0.5.0] - 2026-12-27
 
 ### Features
