@@ -2,12 +2,12 @@
 namespace zonda_ui.panels.inspector
 
 /// `film_with` with the shape picked, which shows from 1 s to 3 s, the playhead at `at` tenths, and these keyframes.
-priv fn keyed_shape(at: i64, keyframes: zonda.doc.ShapeKeyframes, locked: bool = false, locale: str = "en") -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails { zonda.i18n.Error, zonda.doc.DocError, zonda.time.TimeError } {
+priv fn keyed_shape(at: i64, keyframes: zonda.doc.ShapeKeyframes, locked: bool = false, locale: str = "en", stroke: Option<zonda.doc.ShapeStroke> = .None) -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails { zonda.i18n.Error, zonda.doc.DocError, zonda.time.TimeError } {
     let s = film_with((zonda_ui.panels.timeline.SHAPE_TRACK_ID, "one"), .None, locked, locale)?
     let .Some(m) = s.app.desk.mirror else { return s }
     let next = m.clone()
     let shape = next.project.timed_shapes_for(FILM)[0].clone()
-    next.project.timed_shapes.insert(FILM.clone(), [zonda.doc.TimedShapeLayer { keyframes: keyframes.clone(), ..shape }])
+    next.project.timed_shapes.insert(FILM.clone(), [zonda.doc.TimedShapeLayer { keyframes: keyframes.clone(), shape: zonda.doc.ShapeLayer { stroke, ..shape.shape.clone() }, ..shape }])
     next.project.validate()?
     next.project_json = next.project.to_json_pretty()?
     next.revision += 1
@@ -138,4 +138,43 @@ test "the keyboard reaches every control of the keyframes" {
         if s.app.previews.wished is .Some(w) && !seen.contains(w.label) { seen.push(w.label.clone()) }
     }
     for label in ["Hold", "Ease in & out", "Cubic Bézier", "Add a keyframe: Turn", "Remove the keyframe: Position"] { assert seen.contains(label) }
+}
+
+test "the outline, the corners and the fill of a keyframe change there, and keep how they go on" {
+    let (red, blue) = (zonda.doc.ColorRgba.from_u8(255, 0, 0, 255), zonda.doc.ColorRgba.from_u8(0, 0, 255, 255))
+    let s = keyed_shape(10, zonda.doc.ShapeKeyframes {
+        stroke_width: [key(0, 4.0, .EaseIn), key(10, 8.0)], corner_radius: [key(0, 10.0, .Hold), key(10, 20.0)]
+        fill_color: [zonda.doc.Keyframe { at: ticks(0), value: red, interpolation: .EaseOut }, zonda.doc.Keyframe { at: ticks(10), value: blue, interpolation: .Linear }]
+    }, false, "en", .Some(zonda.doc.ShapeStroke { color: blue, width: 2.0 }))?
+    assert s.tree().warnings == []
+    for (name, wanted) in [
+        ("edit-key-stroke-width-inc", set(.StrokeWidth, 0, 4.0 + STEP_STROKE_WIDTH_PX, .EaseIn)), ("edit-key-stroke-width-dec", set(.StrokeWidth, 0, 4.0 - STEP_STROKE_WIDTH_PX, .EaseIn))
+        ("edit-key-corner-radius-inc", set(.CornerRadius, 0, 10.0 + STEP_CORNER_RADIUS_PX, .Hold)), ("edit-key-corner-radius-dec", set(.CornerRadius, 0, 10.0 - STEP_CORNER_RADIUS_PX, .Hold))
+    ] {
+        tap_choice(mut s, name)?
+        assert take_single_edit_tx(mut s)?.commands == [wanted.clone()]
+    }
+    let (name, color) = shape_swatch_palette()[0]
+    assert color != red
+    tap_choice(mut s, "edit-key-fill-$name")?
+    assert take_single_edit_tx(mut s)?.commands == [.SetTimedShapeKeyframe { composition_id: FILM.clone(), shape_id: "one", property: .FillColor, at: ticks(0), value: .Color { color }, interpolation: .EaseOut }]
+}
+
+test "a curve with any valid numbers is shown, and changing one gives a valid curve" {
+    for (value, shown) in [(-0.25f32, "-0.25"), (0.0, "0.00"), (1.05, "1.05"), (-2.0, "-2.00"), (std.f32.INFINITY, "0.00"), (std.f32.NAN, "0.00")] { assert format_hundredths(value) == shown }
+    for y in [-1.0e20f32, 1.0e20, -std.f32.MAX, std.f32.MAX] {
+        assert format_hundredths(y) != "" && format_hundredths(y).starts_with("-") == (y < 0.0)
+        let way = zonda.doc.Interpolation.CubicBezier { x1: 0.25, y1: y, x2: 0.5, y2: y }
+        for dial in CURVE_DIALS {
+            let .Some(.Ease(next)) = curve_with(way, dial, y) else { assert false; return }
+            next.validate()?
+        }
+        assert curve_with(way, .CurveY1, y) == .Some(.Ease(way))
+        let s = keyed_shape(10, zonda.doc.ShapeKeyframes { x: [key(0, 100.0, way), key(10, 300.0)] })?
+        assert s.tree().warnings == [] && s.tree().find("edit-ease-y1-row") is .Some(_)
+        tap_choice(mut s, "edit-ease-x1-inc")?
+        assert take_single_edit_tx(mut s)?.commands == [eased(.X, 0, .CubicBezier { x1: 0.3, y1: y, x2: 0.5, y2: y })]
+    }
+    let large = keyed_shape(10, zonda.doc.ShapeKeyframes { scale_x: [key(0, std.f32.MAX)], rotation: [key(0, -std.f32.MAX)] })?
+    assert large.tree().find("edit-key-scale-x-row") is .Some(_)
 }
