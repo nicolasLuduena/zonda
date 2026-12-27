@@ -117,18 +117,102 @@ priv fn is_replayed_probe(m: ui.engine.Mark) -> bool {
         && m.field_label is .None
 }
 
-priv fn record_size(d: ui.engine.Decl, at: u64) -> u64 {
-    d.bytes[at + 11].to_u64() + d.bytes[at + 12].to_u64() * 256 + d.bytes[at + 13].to_u64() * 65536
+/// Validates and parses a probe record header at `at` in `d.bytes`, returning `(what, id_bits, size)`.
+priv fn parse_record_at(d: ui.engine.Decl, at: u64) -> Option<(u8, u64, u64)> {
+    let n = d.bytes.len()
+    if at == 0u64 || at + HEAD > n || d.bytes[at - 1u64] != 0u8
+        || d.bytes[at] != TAG || d.bytes[at + 1u64] != TAG2 { return .None }
+    let what = d.bytes[at + 2u64]
+    if what > 4u8 { return .None }
+    let size = d.bytes[at + 11u64].to_u64()
+        + d.bytes[at + 12u64].to_u64() * 256u64
+        + d.bytes[at + 13u64].to_u64() * 65536u64
+    if at + HEAD + size > n { return .None }
+    let id_bits = std.bytes.load_u64_le(d.bytes.view_of(), at + 3u64)
+    .Some((what, id_bits, size))
 }
 
-priv fn record_id_bits(d: ui.engine.Decl, at: u64) -> u64 {
-    let bits: u64 = 0u64
-    let i: u64 = 0u64
-    while i < 8u64 {
-        bits = bits | (d.bytes[at + 3u64 + i].to_u64() << (i * 8u64))
-        i += 1u64
+/// Byte span `[lo, hi)` owned by `node` strictly after its own visible text and before its next sibling.
+priv fn node_byte_span(d: ui.engine.Decl, node: u64) -> (u64, u64) {
+    let n = d.bytes.len()
+    if node >= d.len() { return (n, n) }
+    let raw_lo = d.text_at[node].to_u64() + d.text_len[node].to_u64()
+    let lo = if raw_lo <= n { raw_lo } else { n }
+    let end_node = d.end[node].to_u64()
+    let raw_hi = if end_node < d.len() { d.text_at[end_node].to_u64() } else { n }
+    let clamped_hi = if raw_hi <= n { raw_hi } else { n }
+    (lo, if clamped_hi >= lo { clamped_hi } else { lo })
+}
+
+priv fn is_live_mark_at(d: ui.engine.Decl, pos: u64) -> bool {
+    for m in d.marks {
+        if m.value_len == 0u32 && m.value_at.to_u64() == pos { return true }
     }
-    bits
+    false
+}
+
+/// Scans `d.bytes[from..limit)` for the first unclaimed record targeting `target_id`.
+/// Always advances by 1 on non-matches so stray `TAG, TAG2` bytes with bogus lengths never abort scanning.
+priv fn find_replayed_in(d: ui.engine.Decl, from: u64, limit: u64, target_id: u64, claimed: Set<u64>) -> Option<(u64, u8, u64)> {
+    if target_id == 0u64 || from >= limit { return .None }
+    let pos = if from == 0u64 { 1u64 } else { from }
+    while pos + HEAD <= limit {
+        if parse_record_at(d, pos) is .Some((what, id_bits, size)) {
+            if pos + HEAD + size <= limit && id_bits == target_id && !claimed.contains(pos) {
+                return .Some((pos, what, size))
+            }
+        }
+        pos += 1u64
+    }
+    .None
+}
+
+/// Zero-allocation role lookup for a single hovered memo-replayed node. Scans `node`'s local byte span
+/// `[lo, hi)` first and stops as soon as all `replayed_count` marks on `node` are accounted for.
+priv fn matches_replayed_role(d: ui.engine.Decl, node: u64, replayed_count: u64, has_live: bool, role: str) -> bool {
+    if node >= d.len() || replayed_count == 0u64 { return false }
+    let target_id = d.id[node].bits
+    if target_id == 0u64 { return false }
+    let (lo, hi) = node_byte_span(d, node)
+    let role_code = Note.Role.code()
+    let role_bytes = std.bytes.of_str(role)
+    let matched: u64 = 0u64
+
+    let pos = if lo == 0u64 { 1u64 } else { lo }
+    while pos + HEAD <= hi {
+        if parse_record_at(d, pos) is .Some((what, id_bits, size)) {
+            if pos + HEAD + size <= hi && id_bits == target_id && (!has_live || !is_live_mark_at(d, pos)) {
+                if what == role_code && size == role_bytes.len() {
+                    let text_slice: [u8] = d.bytes.view_of()[pos + HEAD..pos + HEAD + size]
+                    if text_slice == role_bytes { return true }
+                }
+                matched += 1u64
+                if matched >= replayed_count { return false }
+                pos += HEAD + size
+                continue
+            }
+        }
+        pos += 1u64
+    }
+
+    // Only scan past `hi` when an out-of-subtree `note_id` attached after `node` closed inside a memo.
+    let bytes_len = d.bytes.len()
+    let tail = if hi == 0u64 { 1u64 } else { hi }
+    while tail + HEAD <= bytes_len && matched < replayed_count {
+        if parse_record_at(d, tail) is .Some((what, id_bits, size)) {
+            if id_bits == target_id && (!has_live || !is_live_mark_at(d, tail)) {
+                if what == role_code && size == role_bytes.len() {
+                    let text_slice: [u8] = d.bytes.view_of()[tail + HEAD..tail + HEAD + size]
+                    if text_slice == role_bytes { return true }
+                }
+                matched += 1u64
+                tail += HEAD + size
+                continue
+            }
+        }
+        tail += 1u64
+    }
+    false
 }
 
 priv fn is_within_hovered<Msg>(w: ui.Scene<Msg>, d: ui.engine.Decl, mark_node: u32, over: u32) -> bool {
@@ -146,33 +230,49 @@ priv fn is_within_hovered<Msg>(w: ui.Scene<Msg>, d: ui.engine.Decl, mark_node: u
 pub fn is_over_role<Msg>(w: ui.Scene<Msg>, role: str) -> bool {
     let d = w.slab.v.decl
     let .Some(over) = d.find(w.hovered()) else { return false }
-    let has_replayed = false
-    for m in d.marks {
-        if m.node < over { continue }
-        if is_replayed_probe(m) {
-            has_replayed = true
+    let marks_len = d.marks.len()
+    let i: u64 = 0u64
+    while i < marks_len {
+        let m = d.marks[i]
+        if m.node < over {
+            i += 1u64
             continue
         }
-        if !is_said(d, m, Note.Role.code(), role) { continue }
-        if is_within_hovered(w, d, m.node, over) { return true }
-    }
-    if has_replayed {
-        for s in said(d) {
-            if s.node.to_u32() >= over && s.what == Note.Role.code() && s.text == role
-                && is_within_hovered(w, d, s.node.to_u32(), over) {
+        if is_replayed_probe(m) {
+            let node_u32 = m.node
+            let replayed_count: u64 = 0u64
+            let has_live = false
+            let j = i
+            while j < marks_len && d.marks[j].node == node_u32 {
+                let mj = d.marks[j]
+                if is_replayed_probe(mj) {
+                    replayed_count += 1u64
+                } else {
+                    if mj.value_len == 0u32 && mj.value_at != 0u32 { has_live = true }
+                    if is_said(d, mj, Note.Role.code(), role) && is_within_hovered(w, d, node_u32, over) {
+                        return true
+                    }
+                }
+                j += 1u64
+            }
+            if is_within_hovered(w, d, node_u32, over)
+                && matches_replayed_role(d, node_u32.to_u64(), replayed_count, has_live, role) {
                 return true
             }
+            i = j
+            continue
         }
+        if is_said(d, m, Note.Role.code(), role) && is_within_hovered(w, d, m.node, over) { return true }
+        i += 1u64
     }
     false
 }
 
 priv fn is_said(d: ui.engine.Decl, m: ui.engine.Mark, what: u8, text: str) -> bool {
+    if m.value_len != 0u32 { return false }
     let at = m.value_at.to_u64()
-    if m.value_len != 0u32 || at == 0u64 || at + HEAD > d.bytes.len()
-        || d.bytes[at] != TAG || d.bytes[at + 1] != TAG2 || d.bytes[at + 2] != what { return false }
-    let size = record_size(d, at)
-    if size != text.len() || at + HEAD + size > d.bytes.len() { return false }
+    let .Some((rec_what, _, size)) = parse_record_at(d, at) else { return false }
+    if rec_what != what || size != text.len() { return false }
     let said: [u8] = d.bytes.view_of()[at + HEAD..at + HEAD + size]
     said == std.bytes.of_str(text)
 }
@@ -211,54 +311,66 @@ struct Said { node: u64, what: u8, text: str }
 
 fn said(d: ui.engine.Decl) -> Vec<Said> {
     let out: Vec<Said> = []
-    let seen_at: Vec<u64> = []
     let has_replayed = false
     for m in d.marks {
         if is_replayed_probe(m) {
             has_replayed = true
-            continue
+            break
         }
-        let at = m.value_at.to_u64()
-        if m.value_len != 0u32 || at == 0u64 || at + HEAD > d.bytes.len()
-            || d.bytes[at] != TAG || d.bytes[at + 1] != TAG2 { continue }
-        let size = record_size(d, at)
-        if at + HEAD + size > d.bytes.len() { continue }
-        seen_at.push(at)
-        out.push(Said { node: m.node.to_u64(), what: d.bytes[at + 2], text: std.text.from_utf8_lossy(d.bytes.view_of()[at + HEAD..at + HEAD + size]) })
     }
-    if !has_replayed { return out }
-    let bytes_len = d.bytes.len()
-    let pos: u64 = 0u64
-    while pos + HEAD <= bytes_len {
-        if d.bytes[pos] != TAG || d.bytes[pos + 1] != TAG2 {
-            pos += 1u64
-            continue
-        }
-        let size = record_size(d, pos)
-        if pos + HEAD + size > bytes_len { break }
-        let already = false
-        for a in seen_at {
-            if a == pos {
-                already = true
-                break
+    if !has_replayed {
+        for m in d.marks {
+            if m.value_len != 0u32 { continue }
+            let at = m.value_at.to_u64()
+            if parse_record_at(d, at) is .Some((what, _, size)) {
+                out.push(Said {
+                    node: m.node.to_u64(),
+                    what,
+                    text: std.text.from_utf8_lossy(d.bytes.view_of()[at + HEAD..at + HEAD + size]),
+                })
             }
         }
-        if !already {
-            let id_bits = record_id_bits(d, pos)
-            if id_bits != 0u64 && d.find(ui.Id { bits: id_bits }) is .Some(node) {
-                let idx = out.len()
+        return out
+    }
+    // Pre-claim live marks' byte offsets so replayed marks never steal live outer overrides.
+    let claimed: Set<u64> = Set.new()
+    for m in d.marks {
+        if m.value_len != 0u32 { continue }
+        let at = m.value_at.to_u64()
+        if parse_record_at(d, at) is .Some(_) { claimed.insert(at) }
+    }
+    // Walk `d.marks` in exact order so memoized marks stay ahead of live outer overrides on the same
+    // node and each mark stays attached to its own `m.node` (preserving duplicate `ui.Id` siblings).
+    let bytes_len = d.bytes.len()
+    for m in d.marks {
+        if is_replayed_probe(m) {
+            let node = m.node.to_u64()
+            if node >= d.len() { continue }
+            let target_id = d.id[node].bits
+            let (lo, hi) = node_byte_span(d, node)
+            let found: Option<(u64, u8, u64)> = match find_replayed_in(d, lo, hi, target_id, claimed) {
+                .Some(hit) => .Some(hit),
+                .None => find_replayed_in(d, hi, bytes_len, target_id, claimed),
+            }
+            if found is .Some((pos, what, size)) {
+                claimed.insert(pos)
                 out.push(Said {
-                    node: node.to_u64(),
-                    what: d.bytes[pos + 2],
+                    node,
+                    what,
                     text: std.text.from_utf8_lossy(d.bytes.view_of()[pos + HEAD..pos + HEAD + size]),
                 })
-                while idx > 0u64 && out[idx - 1u64].node > out[idx].node {
-                    out.swap(idx, idx - 1u64)
-                    idx -= 1u64
-                }
             }
+            continue
         }
-        pos += HEAD + size
+        if m.value_len != 0u32 { continue }
+        let at = m.value_at.to_u64()
+        if parse_record_at(d, at) is .Some((what, _, size)) {
+            out.push(Said {
+                node: m.node.to_u64(),
+                what,
+                text: std.text.from_utf8_lossy(d.bytes.view_of()[at + HEAD..at + HEAD + size]),
+            })
+        }
     }
     out
 }

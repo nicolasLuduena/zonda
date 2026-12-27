@@ -165,9 +165,20 @@ class CiChangesTest(unittest.TestCase):
                     found.update(re.findall(r"\bapps/([a-z0-9_]+)\b", line))
             return found
 
-        media_wired = apps_in_run_ci_test(job_block("apps-media"))
-        kit_wired = apps_in_run_ci_test(job_block("apps-kit"))
-        apps_wired = apps_in_run_ci_test(job_block("apps"))
+        media_block = job_block("apps-media")
+        kit_block = job_block("apps-kit")
+        apps_block = job_block("apps")
+        tools_block = job_block("tools-and-scripts")
+
+        self.assertIn("needs.changes.outputs.apps_media != 'false'", media_block)
+        self.assertIn("needs.changes.outputs.apps_kit != 'false'", kit_block)
+        self.assertIn("needs.changes.outputs.programs != 'false'", tools_block)
+        self.assertIn("tools/test-tools", tools_block)
+        self.assertIn("python3 scripts/test_ci_changes.py", tools_block)
+
+        media_wired = apps_in_run_ci_test(media_block)
+        kit_wired = apps_in_run_ci_test(kit_block)
+        apps_wired = apps_in_run_ci_test(apps_block)
 
         expected_previously_omitted = {
             "encode",

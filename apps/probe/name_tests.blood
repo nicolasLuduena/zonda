@@ -118,6 +118,127 @@ test "a memoized subtree keeps names, notes, and hover queries even when shifted
     let .Some((hovered_help, _)) = probe.help_over(w) else { assert false; return }
     assert hovered_help == "Memo help"
     assert probe.is_over_role(w, "memo-role")
+    assert !probe.is_over_role(w, "other-role")
+}
+
+@derive(Copy) struct OuterOverrideMemo {}
+
+impl ui.App<Msg> for OuterOverrideMemo {
+    fn draw(_s: Self, mut v: ui.View<Msg>) {
+        v.col("root", ui.Box {}) { mut v =>
+            let cached_id = v.scope_id().child("cached")
+            let btn_id = cached_id.child("go")
+            v.col_rev("cached", 1, ui.Box {}) { mut v =>
+                v.button("go", "Go", Msg.Go)
+                probe.name(mut v, "inner-name")
+                probe.note(mut v, .Help, "inner-help")
+            }
+            // Live outer override applied after the memoized subtree replays.
+            probe.name_id(mut v, btn_id, "outer-name")
+            probe.note_id(mut v, btn_id, .Help, "outer-help")
+        }
+    }
+    fn on(mut _s: Self, _msg: Msg, mut _cmds: ui.Cmds<Msg>) {}
+}
+
+test "memo replay preserves inner-before-outer override order across frames" {
+    let app = OuterOverrideMemo {}
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<Msg>(16, 300.0, 200.0)
+    let _ = w.step(app, mut sh, ui.OutlineText {})
+    let frame1 = names(w)
+    assert frame1 == "2=inner-name 2=inner-help 2=outer-name 2=outer-help "
+
+    w.invalidate()
+    let _ = w.step(app, mut sh, ui.OutlineText {})
+    let frame2 = names(w)
+    assert frame2 == frame1
+}
+
+@derive(Copy) struct DuplicateIdMemo {}
+
+impl ui.App<Msg> for DuplicateIdMemo {
+    fn draw(_s: Self, mut v: ui.View<Msg>) {
+        v.col("root", ui.Box {}) { mut v =>
+            v.col_rev("cached", 1, ui.Box {}) { mut v =>
+                v.button("dup", "One", Msg.Go)
+                probe.name(mut v, "first-dup")
+                v.button("dup", "Two", Msg.Go)
+                probe.name(mut v, "second-dup")
+            }
+        }
+    }
+    fn on(mut _s: Self, _msg: Msg, mut _cmds: ui.Cmds<Msg>) {}
+}
+
+test "duplicate ui.Id siblings inside col_rev keep names on their own nodes" {
+    let app = DuplicateIdMemo {}
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<Msg>(16, 300.0, 200.0)
+    let _ = w.step(app, mut sh, ui.OutlineText {})
+    assert names(w) == "2=first-dup 3=second-dup "
+
+    w.invalidate()
+    let _ = w.step(app, mut sh, ui.OutlineText {})
+    assert names(w) == "2=first-dup 3=second-dup "
+}
+
+@derive(Copy) struct AdversarialBytesMemo {}
+
+impl ui.App<Msg> for AdversarialBytesMemo {
+    fn draw(_s: Self, mut v: ui.View<Msg>) {
+        v.col("root", ui.Box {}) { mut v =>
+            v.text("victim", "Victim", ui.StyleId.none())
+            let victim_bits = v.decl.id[1].bits
+            // Inject a stray TAG/TAG2 header with a huge 16 MiB length and a forged record
+            // targeting the unmarked `victim` node into `decl.bytes` before the memoized block.
+            v.decl.bytes.push(0u8)
+            v.decl.bytes.push(255u8)
+            v.decl.bytes.push(254u8)
+            v.decl.bytes.push(0u8)
+            for _ in 0u64..8 { v.decl.bytes.push(0u8) }
+            v.decl.bytes.push(255u8)
+            v.decl.bytes.push(255u8)
+            v.decl.bytes.push(255u8)
+
+            v.decl.bytes.push(0u8)
+            v.decl.bytes.push(255u8)
+            v.decl.bytes.push(254u8)
+            v.decl.bytes.push(0u8)
+            for shift in [0u64, 8, 16, 24, 32, 40, 48, 56] {
+                v.decl.bytes.push(((victim_bits >> shift) & 255u64).to_u8())
+            }
+            v.decl.bytes.push(6u8)
+            v.decl.bytes.push(0u8)
+            v.decl.bytes.push(0u8)
+            std.buf.push_str(mut v.decl.bytes.items, "forged")
+
+            v.col_rev("cached", 1, ui.Box {}) { mut v =>
+                v.button("ok", "Ok", Msg.Go)
+                probe.name(mut v, "real-memo")
+                probe.note(mut v, .Role, "real-role")
+            }
+        }
+    }
+    fn on(mut _s: Self, _msg: Msg, mut _cmds: ui.Cmds<Msg>) {}
+}
+
+test "stray TAG/TAG2 bytes neither truncate replayed records nor forge unmarked nodes" {
+    let app = AdversarialBytesMemo {}
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<Msg>(16, 300.0, 200.0)
+    let _ = w.step(app, mut sh, ui.OutlineText {})
+    assert names(w) == "3=real-memo 3=real-role "
+
+    w.invalidate()
+    let _ = w.step(app, mut sh, ui.OutlineText {})
+    assert names(w) == "3=real-memo 3=real-role "
+
+    let btn_id = w.slab.v.decl.id[3]
+    let .Some(btn_rect) = w.rect_of(btn_id) else { assert false; return }
+    w.input(mut app, ui.Input.Move { x: btn_rect.x + btn_rect.w * 0.5, y: btn_rect.y + btn_rect.h * 0.5 })
+    let _ = w.step(app, mut sh, ui.OutlineText {})
+    assert probe.is_over_role(w, "real-role")
 }
 
 @derive(Copy) struct Inner {}

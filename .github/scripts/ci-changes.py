@@ -30,6 +30,9 @@ ALL_JOBS = (
     "workflows",
 )
 
+LINUX_APP_JOBS = ("apps_media", "apps_kit", "apps_daemon_cli", "apps_ui")
+LINUX_ALL_JOBS = ("pure", *LINUX_APP_JOBS, "programs")
+
 # Paths that cannot affect any build, test, or workflow check.
 INERT_PATTERNS = (
     re.compile(r"^docs/(?!adr/)"),
@@ -166,12 +169,8 @@ def compute_affected_jobs(
         if path.startswith(".github/"):
             result["workflows"] = True
             if any(p.search(path) for p in LINUX_SETUP_PATTERNS):
-                result["pure"] = True
-                result["apps_media"] = True
-                result["apps_kit"] = True
-                result["apps_daemon_cli"] = True
-                result["apps_ui"] = True
-                result["programs"] = True
+                for job in LINUX_ALL_JOBS:
+                    result[job] = True
             continue
 
         if any(p.search(path) for p in INERT_PATTERNS):
@@ -179,25 +178,14 @@ def compute_affected_jobs(
 
         # Vendored blood/ui libraries affect every non-pure app and release binary.
         if path.startswith("vendor/"):
-            result["pure"] = True  # zondad links render/ui
-            result["apps_media"] = True
-            result["apps_kit"] = True
-            result["apps_daemon_cli"] = True
-            result["apps_ui"] = True
-            result["programs"] = True
-            result["cross_platform_build"] = True
+            for job in (*LINUX_ALL_JOBS, "cross_platform_build"):
+                result[job] = True  # zondad links render/ui
             continue
 
         # Pure workspace manifest or vendored pure packages under pkg/vendor/.
         if path == "pkg/workspace.blood" or path.startswith("pkg/vendor/"):
-            result["pure"] = True
-            result["cross_platform_pure"] = True
-            result["apps_media"] = True
-            result["apps_kit"] = True
-            result["apps_daemon_cli"] = True
-            result["apps_ui"] = True
-            result["programs"] = True
-            result["cross_platform_build"] = True
+            for job in (*LINUX_ALL_JOBS, "cross_platform_pure", "cross_platform_build"):
+                result[job] = True
             continue
 
         # Recognized workspace package under pkg/<name>/ or apps/<name>/.
@@ -227,11 +215,8 @@ def compute_affected_jobs(
             return all_true()
 
         if path == "tools/ci-test":
-            result["apps_media"] = True
-            result["apps_kit"] = True
-            result["apps_daemon_cli"] = True
-            result["apps_ui"] = True
-            result["programs"] = True
+            for job in (*LINUX_APP_JOBS, "programs"):
+                result[job] = True
             continue
 
         if path == "tools/build-macos-ffmpeg.sh":
