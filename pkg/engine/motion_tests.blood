@@ -1,0 +1,173 @@
+/// Movement set by an agent or by the window, and what the film's own edits do to it. Every step can be undone.
+namespace zonda.engine
+
+priv const MO_AT: str = "2026-12-27T10:00:00Z"
+
+priv fn mo_edge(kind: zonda.doc.EdgeMove) -> Option<zonda.doc.EdgeMotion> { .Some(zonda.doc.EdgeMotion { kind }) }
+
+priv fn mo_all() -> zonda.doc.ItemMotion {
+    zonda.doc.ItemMotion { enter: mo_edge(.SlideLeft), hold: .Some(zonda.doc.HoldMotion { kind: .ZoomIn }), leave: mo_edge(.Fade) }
+}
+
+priv fn mo_set(item: zonda.doc.MotionItem, motion: Option<zonda.doc.ItemMotion>) -> zonda.proto.Command { .SetMotion { composition_id: TC_COMP, item: item.clone(), motion } }
+
+priv fn mo_shape(id: str) -> zonda.proto.Command {
+    .AddTimedShape { composition_id: TC_COMP, shape_layer: zonda.doc.TimedShapeLayer {
+        id: id.clone(), name: "Panel", timeline_in: tc_ms(0), duration: tc_ms(2000), visible: true, opacity: 1.0f32, transform: tc_transform(300.0f32)
+        shape: zonda.doc.ShapeLayer { geometry: .Rect { width: 100.0f32, height: 20.0f32, corner_radius: 0.0f32 }, fill: .Solid(zonda.doc.ColorRgba.from_u8(0, 0, 0, 255)), stroke: .None }
+    } }
+}
+
+/// The film of `tx_bus`, with a shape and a title in it.
+priv fn mo_bus() -> CommandBus fails { EngineError, zonda.proto.ProtoError, zonda.doc.DocError, zonda.time.TimeError } {
+    let bus = tx_bus()?
+    let _ = bus.commit(tc_tx(mo_shape("panel"))?, MO_AT)?
+    let _ = bus.commit(tc_tx(tx_add("title", 0, 2000))?, MO_AT)?
+    bus
+}
+
+priv fn mo_of(bus: CommandBus, item: zonda.doc.MotionItem) -> Option<zonda.doc.ItemMotion> fails { zonda.doc.DocError } {
+    let .Some(ext) = zonda.doc.read_motion_ext(bus.project())? else { return .None }
+    ext.of(TC_COMP, item)
+}
+
+/// Commits the command, then takes it back and does it again: both must lead where they were.
+priv fn mo_do(mut bus: CommandBus, command: zonda.proto.Command) needs { std.test.Asserts } fails { EngineError, zonda.proto.ProtoError, zonda.doc.DocError } {
+    let before = bus.project().to_json_pretty()?
+    let diff = bus.commit(tc_tx(command)?, MO_AT)?
+    diff.validate()?
+    let after = bus.project().to_json_pretty()?
+    let _ = bus.undo()?
+    assert bus.project().to_json_pretty()? == before
+    let _ = bus.redo()?
+    assert bus.project().to_json_pretty()? == after
+}
+
+test "a clip, a shape and a title each get a movement, which can be changed and taken away" {
+    let bus = mo_bus()?
+    let plain = bus.project().to_json_pretty()?
+    for item in [zonda.doc.MotionItem.clip("clip-v1"), .clip("clip-ov1"), .shape("panel"), .text("title")] {
+        mo_do(mut bus, mo_set(item, .Some(mo_all())))?
+        assert mo_of(bus, item)? == .Some(mo_all())
+        mo_do(mut bus, mo_set(item, .Some(zonda.doc.ItemMotion { enter: mo_edge(.Pop) })))?
+        assert mo_of(bus, item)? == .Some(zonda.doc.ItemMotion { enter: mo_edge(.Pop) })
+        mo_do(mut bus, mo_set(item, .None))?
+        assert mo_of(bus, item)? is .None
+    }
+    // Nothing is left of it in the file.
+    assert bus.project().to_json_pretty()? == plain
+}
+
+test "what can't move is refused and nothing changes" {
+    let bus = mo_bus()?
+    let _ = bus.commit(tc_tx(.SetTimedShapeLock { composition_id: TC_COMP, shape_id: "panel", locked: true })?, MO_AT)?
+    let _ = bus.commit(tc_tx(.SetTimedTextLock { composition_id: TC_COMP, text_id: "title", locked: true })?, MO_AT)?
+    let before = bus.project().to_json_pretty()?
+    assert (try bus.commit(tc_tx(mo_set(.shape("panel"), .Some(mo_all())))?, MO_AT)) is .Err(.LayerLocked { .. })
+    assert (try bus.commit(tc_tx(mo_set(.text("title"), .Some(mo_all())))?, MO_AT)) is .Err(.LayerLocked { .. })
+    assert (try bus.commit(tc_tx(mo_set(.clip("cap-0"), .Some(mo_all())))?, MO_AT)) is .Err(.Doc(.InvalidField { .. }))
+    assert (try bus.commit(tc_tx(mo_set(.shape("clip-v1"), .Some(mo_all())))?, MO_AT)) is .Err(.NotFound { .. })
+    assert (try bus.commit(tc_tx(mo_set(.clip("nobody"), .None))?, MO_AT)) is .Err(.NotFound { .. })
+    assert (try bus.commit(tc_tx(.SetMotion { composition_id: "nowhere", item: .clip("clip-v1"), motion: .None })?, MO_AT)) is .Err(.NotFound { .. })
+    let odd = zonda.proto.Command.SetProjectExt { r#namespace: zonda.doc.MOTION_EXT_NAMESPACE.clone(), value: .Some("{\"schema_version\":1,\"clips\":{\"$TC_COMP\":{\"clip-v1\":{\"in\":{\"move\":\"spin\"}}}}}") }
+    assert (try bus.commit(tc_tx(odd)?, MO_AT)) is .Err(.Doc(_))
+    assert bus.project().to_json_pretty()? == before
+}
+
+test "trimming and moving leave the choice alone, so it fits again" {
+    let bus = mo_bus()?
+    let _ = bus.commit(tc_tx(mo_set(.clip("clip-v1"), .Some(mo_all())))?, MO_AT)?
+    let _ = bus.commit(tc_tx(mo_set(.text("title"), .Some(mo_all())))?, MO_AT)?
+    mo_do(mut bus, .TrimClip { composition_id: TC_COMP, track_id: "track-video", clip_id: "clip-v1", timeline_in: tc_ms(500), duration: tc_ms(300), source_in: tc_ms(500) })?
+    mo_do(mut bus, .MoveClip { composition_id: TC_COMP, track_id: "track-video", clip_id: "clip-v1", target_track_id: .None, new_timeline_in: tc_ms(2000) })?
+    mo_do(mut bus, .UpdateTimedText { composition_id: TC_COMP, text_id: "title", timeline_in: .Some(tc_ms(900)), duration: .Some(tc_ms(100)) })?
+    assert mo_of(bus, .clip("clip-v1"))? == .Some(mo_all())
+    assert mo_of(bus, .text("title"))? == .Some(mo_all())
+    // It is played where the clip is now: not there at first, and at rest between the two moves, which share 300 ms.
+    let .Some(start) = zonda.doc.motion_at(bus.project(), TC_COMP, .clip("clip-v1"), tc_ms(2000))? else { assert false; return }
+    assert start.dx <= -1080.0f32
+    let .Some(middle) = zonda.doc.motion_at(bus.project(), TC_COMP, .clip("clip-v1"), tc_ms(2150))? else { assert false; return }
+    assert (middle.dx, middle.opacity) == (0.0f32, 1.0f32)
+}
+
+test "split, a clip comes in with its first part and goes out with its second" {
+    let bus = mo_bus()?
+    let _ = bus.commit(tc_tx(mo_set(.clip("clip-v1"), .Some(mo_all())))?, MO_AT)?
+    mo_do(mut bus, .SplitClip { composition_id: TC_COMP, track_id: "track-video", clip_id: "clip-v1", split_at: tc_ms(1000), new_clip_id: "second" })?
+    assert mo_of(bus, .clip("clip-v1"))? == .Some(zonda.doc.ItemMotion { leave: .None, ..mo_all() })
+    assert mo_of(bus, .clip("second"))? == .Some(zonda.doc.ItemMotion { enter: .None, ..mo_all() })
+    // One that only comes in leaves nothing for the second part.
+    let _ = bus.commit(tc_tx(mo_set(.clip("clip-ov1"), .Some(zonda.doc.ItemMotion { enter: mo_edge(.Pop) })))?, MO_AT)?
+    mo_do(mut bus, .SplitClip { composition_id: TC_COMP, track_id: "track-overlay", clip_id: "clip-ov1", split_at: tc_ms(1000), new_clip_id: "over-2" })?
+    assert mo_of(bus, .clip("clip-ov1"))? == .Some(zonda.doc.ItemMotion { enter: mo_edge(.Pop) })
+    assert mo_of(bus, .clip("over-2"))? is .None
+}
+
+test "a cut through a clip shares its movement between what is left of it" {
+    let bus = mo_bus()?
+    let _ = bus.commit(tc_tx(mo_set(.clip("clip-v1"), .Some(mo_all())))?, MO_AT)?
+    let range = zonda.time.TimeRange.new(tc_ms(1000), tc_ms(1500))?
+    mo_do(mut bus, .RippleDelete { composition_id: TC_COMP, target: .Range { range } })?
+    assert mo_of(bus, .clip("clip-v1"))? == .Some(zonda.doc.ItemMotion { leave: .None, ..mo_all() })
+    assert mo_of(bus, .clip("clip-v1-r"))? == .Some(zonda.doc.ItemMotion { enter: .None, ..mo_all() })
+}
+
+test "two words cut out of a clip leave three parts, and the middle one only does what the clip did all along" {
+    let bus = mo_bus()?
+    let _ = bus.commit(tc_tx(mo_set(.clip("clip-v1"), .Some(mo_all())))?, MO_AT)?
+    mo_do(mut bus, tc_cut("tr-1", .DeleteSpans, [tc_words(1, 1), tc_words(3, 3)]))?
+    // The last word ends the film, so the clip has two parts here.
+    assert mo_of(bus, .clip("clip-v1"))? == .Some(zonda.doc.ItemMotion { leave: .None, ..mo_all() })
+    assert mo_of(bus, .clip("clip-v1-r"))? == .Some(zonda.doc.ItemMotion { enter: .None, ..mo_all() })
+
+    let three = mo_bus()?
+    let _ = three.commit(tc_tx(mo_set(.clip("clip-v1"), .Some(mo_all())))?, MO_AT)?
+    mo_do(mut three, tc_cut("tr-1", .DeleteSpans, [tc_words(0, 0), tc_words(2, 2)]))?
+    let count = 0u64
+    for track in tracks_of(three.project(), TC_COMP) {
+        if track.id != "track-video" { continue }
+        for i in 0..track.clips.len() {
+            count += 1
+            let .Some(own) = mo_of(three, .clip(track.clips[i].id))? else { assert false; return }
+            assert own.hold == mo_all().hold
+            assert own.enter is .Some(_) == (i == 0)
+            assert own.leave is .Some(_) == (i == track.clips.len() - 1)
+        }
+    }
+    assert count == 2
+}
+
+test "what is removed takes its movement along, and undo brings it back" {
+    let bus = mo_bus()?
+    for item in [zonda.doc.MotionItem.clip("clip-v1"), .clip("clip-ov1"), .shape("panel"), .text("title")] { let _ = bus.commit(tc_tx(mo_set(item, .Some(mo_all())))?, MO_AT)? }
+    mo_do(mut bus, .RemoveTimedShape { composition_id: TC_COMP, shape_id: "panel" })?
+    assert mo_of(bus, .shape("panel"))? is .None
+    mo_do(mut bus, .RemoveTimedText { composition_id: TC_COMP, text_id: "title" })?
+    assert mo_of(bus, .text("title"))? is .None
+    mo_do(mut bus, .RemoveTrack { composition_id: TC_COMP, track_id: "track-overlay" })?
+    assert mo_of(bus, .clip("clip-ov1"))? is .None
+    assert mo_of(bus, .clip("clip-v1"))? == .Some(mo_all())
+    // A new shape by the old id starts without any.
+    mo_do(mut bus, mo_shape("panel"))?
+    assert mo_of(bus, .shape("panel"))? is .None
+    mo_do(mut bus, .RippleDelete { composition_id: TC_COMP, target: .Clip { track_id: "track-video", clip_id: "clip-v1" } })?
+    assert !bus.project().ext.contains(zonda.doc.MOTION_EXT_NAMESPACE)
+}
+
+test "a composition takes the movement of everything in it along, and undo brings it back" {
+    let bus = mo_bus()?
+    let _ = bus.commit(tc_tx(mo_set(.clip("clip-v1"), .Some(mo_all())))?, MO_AT)?
+    let before = bus.project().to_json_pretty()?
+    let _ = bus.commit(tc_tx(.RemoveComposition { composition_id: TC_COMP })?, MO_AT)?
+    assert !bus.project().ext.contains(zonda.doc.MOTION_EXT_NAMESPACE)
+    let _ = bus.undo()?
+    assert bus.project().to_json_pretty()? == before
+}
+
+test "movement that an older window left behind isn't taken over by a new item" {
+    let bus = mo_bus()?
+    let stale = zonda.proto.Command.SetProjectExt { r#namespace: zonda.doc.MOTION_EXT_NAMESPACE.clone(), value: .Some("{\"schema_version\":1,\"texts\":{\"$TC_COMP\":{\"late\":{\"in\":{\"move\":\"fade\",\"length\":10}}}}}") }
+    let _ = bus.commit(tc_tx(stale)?, MO_AT)?
+    mo_do(mut bus, tx_add("late", 0, 500))?
+    assert mo_of(bus, .text("late"))? is .None
+}
