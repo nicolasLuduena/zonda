@@ -498,3 +498,54 @@ test "a skill whose file goes while it is changed is not found, but the others h
         assert told == [(404u16, true)]
     }
 }
+
+test "skill routes use remembered per-project config_dir when config_dir is omitted" {
+    provide { Machine, std.tasks.PoolTasks } {
+        let td = zondad_test_temp_dir("zondad_skills_cfg_remember_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let default_cfg = std.path.join(td.path(), "default-cfg")
+        let custom_cfg = std.path.join(td.path(), "custom-cfg")
+        std.sys.Fs.make_dir_all(default_cfg)?
+        std.sys.Fs.make_dir_all(std.path.join(custom_cfg, "skills"))?
+        std.sys.write_text(
+            std.path.join(custom_cfg, "skills/custom-global-skill.md"),
+            "---\nid: custom-global-skill\nname: Custom Global Skill\ndescription: Lives in custom config_dir.\n---\nCustom body.",
+        )?
+        let folder = timed_project(td.path(), "proj")?
+        let facts = Facts {
+            pid: 78,
+            stopping: false,
+            default_config_dir: .Some(default_cfg.clone()),
+            config_dir: default_cfg.clone(),
+            chat_config_dir: .Some(default_cfg.clone()),
+            agents_dir: .None,
+        }
+        let cache = std.sync.Shared.new_mutex<PluginCache>(PluginCache.new(false))
+        defer { std.sync.Shared.release_mutex<PluginCache>(move cache) }
+        let skills_lock = std.sync.Shared.new_mutex<u8>(0u8)
+        defer { std.sync.Shared.release_mutex<u8>(move skills_lock) }
+
+        // First load project with explicit custom_cfg so PluginCache remembers project_configs[folder] = custom_cfg.
+        let loaded = load_plugins_response(cache, .Some(folder.clone()), .Some(custom_cfg.clone()), false, default_cfg)?
+        assert loaded.skill("custom-global-skill") is .Some(_)
+
+        // 1. GET /v1/skills?project=<folder> (omitting config_dir) must still see custom-global-skill.
+        let list_reply = answer_skills(asked_with_query(.Get, "/v1/skills", "project=${folder}"), facts, cache)
+        assert list_reply.status == 200
+        assert list_reply.body.contains("custom-global-skill")
+
+        // 2. POST /v1/skills/reload with only project_dir must keep using custom_cfg.
+        let reload_reply = answer_skills(posted("/v1/skills/reload", "{\"project_dir\":${quoted(folder)}}"), facts, cache)
+        assert reload_reply.status == 200
+        assert reload_reply.body.contains("custom-global-skill")
+
+        // 3. POST /v1/skills/toggle with only project_dir must find custom-global-skill and write skills-state.json in custom_cfg.
+        let toggle_body = "{\"project_dir\":${quoted(folder)},\"skill_id\":\"custom-global-skill\",\"enabled\":false,\"scope\":\"global\"}"
+        let d = Desk { project: folder.clone(), session: .None }
+        let (toggle_reply, _) = toggle_skill_in_desk(mut d, std.bytes.of_str(toggle_body), facts, skills_lock, cache)?
+        assert toggle_reply.status == 200
+        assert toggle_reply.body.contains("\"enabled\":false")
+        assert std.sys.Fs.exists(std.path.join(custom_cfg, "skills-state.json"))?
+        assert !(std.sys.Fs.exists(std.path.join(default_cfg, "skills-state.json"))?)
+    }
+}
