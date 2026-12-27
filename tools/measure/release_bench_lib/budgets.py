@@ -125,8 +125,9 @@ def evaluate_report(
     baseline_path: str | None = None,
 ) -> dict[str, Any]:
     """Evaluate all budgets and (when hardware matches) compare against a repo baseline."""
-    cur_hw = report.get("hardware") or {}
-    benchmarks = report.get("benchmarks")
+    raw_hw = report.get("hardware") if isinstance(report, dict) else None
+    cur_hw = raw_hw if isinstance(raw_hw, dict) else {}
+    benchmarks = report.get("benchmarks") if isinstance(report, dict) else None
 
     baseline_status = "no_baseline_for_hardware"
     baseline_matched = False
@@ -134,11 +135,13 @@ def evaluate_report(
     hardware_mismatch_reason: str | None = None
 
     if baseline is not None:
-        base_hw = baseline.get("hardware") or {}
+        raw_base_hw = baseline.get("hardware") if isinstance(baseline, dict) else None
+        base_hw = raw_base_hw if isinstance(raw_base_hw, dict) else {}
         if same_hardware(cur_hw, base_hw):
             baseline_status = "compared"
             baseline_matched = True
-            baseline_benchmarks = baseline.get("benchmarks") or {}
+            raw_bb = baseline.get("benchmarks") if isinstance(baseline, dict) else None
+            baseline_benchmarks = raw_bb if isinstance(raw_bb, dict) else {}
         else:
             baseline_status = "hardware_mismatch"
             hardware_mismatch_reason = (
@@ -192,9 +195,11 @@ def evaluate_report(
             }
             continue
 
-        metrics = result.get("metrics") or {}
+        raw_metrics = result.get("metrics")
+        metrics = raw_metrics if isinstance(raw_metrics, dict) else {}
         base_bench = baseline_benchmarks.get(bid) if isinstance(baseline_benchmarks, dict) else None
-        base_metrics = (base_bench.get("metrics") or {}) if isinstance(base_bench, dict) else {}
+        raw_base_metrics = base_bench.get("metrics") if isinstance(base_bench, dict) else None
+        base_metrics = raw_base_metrics if isinstance(raw_base_metrics, dict) else {}
         check_rows: list[dict[str, Any]] = []
         b_ok = True
         r_ok = True
@@ -339,7 +344,10 @@ def evaluate_report(
         if not b_ok:
             status = "budget_failed"
         elif not r_ok:
-            status = "baseline_incomplete" if any(c.get("missing_in_baseline") for c in check_rows) and not regressions else "regression_failed"
+            has_bench_reg = any(
+                not c["regression_ok"] and not c.get("missing_in_baseline") for c in check_rows
+            )
+            status = "regression_failed" if has_bench_reg else "baseline_incomplete"
 
         per_benchmark[bid] = {
             "status": status,
@@ -383,8 +391,10 @@ def _fmt_spread(summary: Any, unit: str) -> str:
 
 
 def render_markdown(report: dict[str, Any], evaluation: dict[str, Any]) -> str:
-    hw = report.get("hardware") or {}
-    gpu = hw.get("primary_gpu") or {}
+    raw_hw = report.get("hardware") if isinstance(report, dict) else None
+    hw = raw_hw if isinstance(raw_hw, dict) else {}
+    raw_gpu = hw.get("primary_gpu")
+    gpu = raw_gpu if isinstance(raw_gpu, dict) else {}
     verdict = "PASS" if evaluation["passed"] else "FAIL"
     reg_limit = float(evaluation.get("regression_limit_pct", REGRESSION_LIMIT_PCT))
 
@@ -413,21 +423,24 @@ def render_markdown(report: dict[str, Any], evaluation: dict[str, Any]) -> str:
         "|---|---|---|---|---:|---|",
     ]
 
-    benchmarks = report.get("benchmarks") or {}
-    eval_map = evaluation.get("benchmarks") or {}
+    raw_benchmarks = report.get("benchmarks") if isinstance(report, dict) else None
+    benchmarks = raw_benchmarks if isinstance(raw_benchmarks, dict) else {}
+    eval_map = evaluation.get("benchmarks") if isinstance(evaluation.get("benchmarks"), dict) else {}
 
     for bid in ALL_BENCHMARK_IDS:
         if bid not in benchmarks:
             continue
         spec = BUDGETS[bid]
         res = benchmarks[bid]
-        ev = eval_map.get(bid) or {}
-        metrics = res.get("metrics") or {}
-        if res.get("error"):
+        ev = eval_map.get(bid) if isinstance(eval_map.get(bid), dict) else {}
+        if not isinstance(res, dict) or res.get("error"):
+            err_text = res.get("error") if isinstance(res, dict) else "malformed benchmark entry"
             lines.append(
-                f"| **{spec['title']}** (`{bid}`) | {spec['budget_text']} | ERROR: {res['error']} | — | — | **ERROR** |"
+                f"| **{spec['title']}** (`{bid}`) | {spec['budget_text']} | ERROR: {err_text} | — | — | **ERROR** |"
             )
             continue
+        raw_metrics = res.get("metrics")
+        metrics = raw_metrics if isinstance(raw_metrics, dict) else {}
 
         measured_parts: list[str] = []
         base_parts: list[str] = []
@@ -513,7 +526,10 @@ def render_markdown(report: dict[str, Any], evaluation: dict[str, Any]) -> str:
     for bid, res in benchmarks.items():
         if not isinstance(res, dict):
             continue
-        for mname, entry in (res.get("metrics") or {}).items():
+        rm = res.get("metrics")
+        if not isinstance(rm, dict):
+            continue
+        for mname, entry in rm.items():
             if isinstance(entry, dict) and entry.get("count", 0) >= 2 and not entry.get("agrees_within_15pct", True):
                 noisy.append(f"`{bid}.{mname}`: runs={entry.get('values')} (spread {entry.get('spread_pct')}%)")
     lines.extend(["", "## Repeatability", ""])

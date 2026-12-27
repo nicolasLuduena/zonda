@@ -24,7 +24,7 @@ EMULATED_GPU_MARKERS = (
     "qemu",
 )
 
-HARDWARE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,127}$")
+HARDWARE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,127}\Z")
 
 CI_BOOL_ENV_VARS = (
     "GITHUB_ACTIONS",

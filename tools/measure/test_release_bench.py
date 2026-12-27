@@ -171,7 +171,7 @@ GPU1:
         self.assertNotEqual(id1, id3)
         self.assertEqual(hardware.validate_hardware_id(id1), id1)
 
-        for bad in ("", "../evil", "../../tmp/attacker", "/etc/passwd", "a/b", "bad..id", "UPPER", None, 123, True):
+        for bad in ("", "../evil", "../../tmp/attacker", "/etc/passwd", "a/b", "bad..id", "UPPER", "safe-id\n", None, 123, True):
             with self.assertRaises(ValueError):
                 hardware.validate_hardware_id(bad)
 
@@ -329,14 +329,34 @@ class BudgetsAndComparisonTests(unittest.TestCase):
         self.assertFalse(budgets.evaluate_report(r_neg, None)["passed"])
 
         # Matched baseline missing a benchmark -> FAIL (baseline_incomplete, not silently skipped)
+        # Even when an earlier benchmark regressed, the missing-baseline benchmark keeps `baseline_incomplete`.
         base = _make_passing_report()
         del base["benchmarks"]["scroll_chat_500"]
         cur = _make_passing_report()
+        cur["benchmarks"]["cold_start"]["metrics"]["first_frame_ms"] = stats.summarize_runs([260.0, 265.0, 262.0])
         ev_gap = budgets.evaluate_report(cur, base)
         self.assertFalse(ev_gap["passed"])
         self.assertEqual(ev_gap["baseline_status"], "baseline_incomplete")
+        self.assertEqual(ev_gap["benchmarks"]["cold_start"]["status"], "regression_failed")
+        self.assertEqual(ev_gap["benchmarks"]["scroll_chat_500"]["status"], "baseline_incomplete")
         self.assertEqual(ev_gap["baseline_gaps"][0]["benchmark"], "scroll_chat_500")
-        self.assertIn("Missing Baseline Entries", budgets.render_markdown(cur, ev_gap))
+        md_gap = budgets.render_markdown(cur, ev_gap)
+        self.assertIn("Missing Baseline Entries", md_gap)
+        self.assertIn("FAIL (missing baseline metric)", md_gap)
+
+    def test_non_dict_json_shapes_fail_cleanly_without_attribute_error(self) -> None:
+        # Malformed report["hardware"] = [], benchmarks["cold_start"] = "corrupt", metrics = []
+        r_bad = _make_passing_report()
+        r_bad["hardware"] = []
+        r_bad["benchmarks"]["cold_start"] = "corrupt"
+        r_bad["benchmarks"]["scroll_chat_500"] = {"metrics": []}
+        ev = budgets.evaluate_report(r_bad, [])  # non-dict baseline too
+        self.assertFalse(ev["passed"])
+        self.assertEqual(ev["baseline_status"], "hardware_mismatch")
+        self.assertEqual(ev["benchmarks"]["cold_start"]["status"], "error")
+        self.assertEqual(ev["benchmarks"]["scroll_chat_500"]["status"], "budget_failed")
+        md = budgets.render_markdown(r_bad, ev)
+        self.assertIn("ERROR: malformed benchmark entry", md)
 
     def test_fails_when_any_budget_broken_without_baseline(self) -> None:
         r1 = _make_passing_report()
@@ -512,6 +532,17 @@ class CliSeamTests(unittest.TestCase):
             ):
                 r_bad = subprocess.run([sys.executable, script, *bad_args], capture_output=True, text=True)
                 self.assertEqual(r_bad.returncode, 2, f"expected rc=2 for {bad_args}, got {r_bad.returncode}")
+
+            # Non-dict baseline JSON (`[]`) in --compare-only must exit 2 cleanly (no AttributeError)
+            list_base = tmp / "list-baseline.json"
+            list_base.write_text("[]\n")
+            r_list = subprocess.run(
+                [sys.executable, script, "--compare-only", str(cur_path), "--baseline", str(list_base)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_list.returncode, 2)
+            self.assertIn("baseline JSON root must be an object", r_list.stderr)
 
             # CI guard refuses live benchmark execution -> rc 2
             ci_env = dict(os.environ)
