@@ -19,12 +19,22 @@ file reveal via `sd-bus` in `libsystemd`), `pkg/ui/package.blood` (linking `dial
 on any button),
 and two new files: `pkg/ui/window/linux_gpu.blood` and `pkg/ui/window/linux_dialog.blood`.
 Outside the host there are three: `pkg/ui/routing/routes.blood` keeps decorative parts out of the Tab
-order, and `pkg/ui/slab/field.blood`, `routing/ephemera.blood` and `step.blood` let the pointer select
-in single-line fields (`press_field`, `drag_field`), which upstream only places the caret in. The test
-of that is in `apps/kit/kit_tests.blood`. And in `step.blood` and `routing/ephemera.blood` Space presses the
+order, and `pkg/ui/authority/contract.blood`, `pkg/ui/slab/field.blood`, `routing/ephemera.blood` and
+`step.blood` let the pointer select in single-line fields (`press_field`, `drag_field`), including
+per-cluster visual spans (`GlyphStop.lead`/`trail`/`rtl`) for right-to-left and mixed-direction
+hit-testing, double-click word selection, and disjoint selection highlights. The test of that is in
+`apps/kit/kit_tests.blood`. And in `step.blood` and `routing/ephemera.blood` Space presses the
 control that Tab or a screen reader went to (`tabbed`, `tabbed_press`) before a shortcut of the window with `View.key` gets
 it, as Space is for playing. Upstream asks the shortcuts first, and a view can't know what has the focus.
 The test is in `apps/zonda_ui/panels/player/panel_tests.blood`.
+Right-to-left and mixed-direction text on Linux and Windows: `pkg/ui/ui_bidi.h` (new, portable UAX #9
+mirroring `pkg/ui/tokens/bidi.blood`) and `pkg/ui/linux/bidi_linux.h` (new, Linux font-switch and
+multi-scalar emoji LTR sub-run helper) split runs containing RTL or Arabic-number scalars and shape
+each visual run with its own direction (and script-covering font on Linux) in `linux/text_linux.c`,
+`ui_text_measure` in `linux/wgpu_linux.c`, and DirectWrite `win/text_win.c` (with logical-order line
+breaking before L1/L2 in `emit_wrapped`). `pkg/ui/field/offsets.blood` repairs negative Arabic
+contextual overshoots while preserving zero-width clusters. Pure LTR/ASCII runs exit on an 8-byte scan.
+The tests are `apps/gpu_route/bidi_test.c` and the DirectWrite bidi contract check in `pkg/ui/win_shell_tests.blood`.
 Emojis: `pkg/ui/linux/emoji_linux.h` (new) finds them in a text and gets their pictures from the system's
 colour font. `text_linux.c` draws them, `ui_text_measure` in `wgpu_linux.c` measures them the same way, and
 `glyph_fs` in `shaders.wgsl.inc` colours them. Upstream has none on Linux: its only other font is DejaVu Sans

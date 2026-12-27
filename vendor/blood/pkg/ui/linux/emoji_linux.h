@@ -117,7 +117,9 @@ static inline uint32_t ui_missing_at(FT_Face own, const hb_glyph_info_t *info, u
     while (at < end && at > cluster && (s[at] & 0xC0u) == 0x80u) at++;
     while (at < end) {
         uint32_t cp = ui_utf8_scalar_at(s, len, at);
-        bool hidden = cp == 0x200Cu || cp == 0x200Du || (cp >= 0xFE00u && cp <= 0xFE0Fu) || (cp >= 0xE0000u && cp <= 0xE0FFFu);
+        bool hidden = cp == 0x200Bu || cp == 0x200Cu || cp == 0x200Du || cp == 0x200Eu || cp == 0x200Fu
+            || cp == 0x2060u || (cp >= 0x202Au && cp <= 0x202Eu) || (cp >= 0x2066u && cp <= 0x2069u)
+            || (cp >= 0xFE00u && cp <= 0xFE0Fu) || (cp >= 0xE0000u && cp <= 0xE0FFFu);
         if (!hidden && FT_Get_Char_Index(own, cp) == 0u) return at;
         do at++; while (at < end && (s[at] & 0xC0u) == 0x80u);
     }
@@ -205,8 +207,12 @@ static inline uint32_t ui_emoji_span(UiEmoji *e, FT_Library lib, const uint8_t *
     for (bool first = true;; first = false) {
         uint32_t mark = ui_utf8_scalar_at(s, len, p);
         if (mark == 0xFE0Eu && first && !missing) return 0u;
-        if ((mark == 0xFE0Fu || mark == 0xFE0Eu) && UI_EMOJI_ROOM(3u)) { p += 3u; asked = asked || mark == 0xFE0Fu; }
-        else if (mark >= 0x1F3FBu && mark <= 0x1F3FFu && UI_EMOJI_ROOM(4u)) { p += 4u; asked = true; }
+        if ((mark == 0xFE0Fu || mark == 0xFE0Eu) && UI_EMOJI_ROOM(3u)) {
+            p += 3u;
+            asked = asked || mark == 0xFE0Fu;
+            mark = ui_utf8_scalar_at(s, len, p);
+        }
+        if (mark >= 0x1F3FBu && mark <= 0x1F3FFu && UI_EMOJI_ROOM(4u)) { p += 4u; asked = true; }
         // The letters of a region's flag.
         else while (mark >= 0xE0020u && mark <= 0xE007Fu && UI_EMOJI_ROOM(4u)) { p += 4u; mark = ui_utf8_scalar_at(s, len, p); }
         if (!UI_EMOJI_NEXT(0x200Du)) break;

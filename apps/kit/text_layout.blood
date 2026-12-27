@@ -1,9 +1,7 @@
-/// Measured text layout for the multi-line editor: where every character of a text stands once
-/// its long lines are wrapped. Drawing, pointer hits and caret movement all ask this one layout,
-/// so they can't disagree about where a line breaks.
-///
-/// Characters are placed left to right. Right-to-left text is drawn correctly, but its caret and
-/// its selection in fields are approximate. Text to read selects whole rows of it (#274).
+/// Measured text layout for wrapped text, chat, transcripts and editors: where every character
+/// stands once long lines are wrapped, with UAX #9 bidirectional reordering for right-to-left
+/// and mixed-direction lines. Drawing, pointer hits, carets and selection highlights all ask this
+/// one layout, so they cannot disagree.
 namespace kit
 
 /// Height of one row, which is what Rust's `TextArea` gives 12.5 pt text.
@@ -108,9 +106,31 @@ pub struct TextPos {
     pub upstream: bool = false
 }
 
+/// One directional run on a wrapped row, in visual left-to-right order.
+@derive(Copy, Eq, Show)
+struct VisualRun {
+    first: u64
+    last: u64
+    level: u8
+    x: f32
+    w: f32
+}
+
+fn VisualRun.is_rtl(r: VisualRun) -> bool { (r.level & 1u8) != 0u8 }
+
 /// The characters `first..last` of the layout. `soft` rows end because the line is too long.
 @derive(Copy, Eq, Show)
-priv struct TextRow { first: u64, last: u64, soft: bool }
+priv struct TextRow {
+    first: u64
+    last: u64
+    soft: bool
+    /// Slice `run_first..run_end` into `TextLayout.runs` for bidi rows; equal for pure LTR fast path.
+    run_first: u64 = 0u64
+    run_end: u64 = 0u64
+    base_rtl: bool = false
+    /// Visual row width (excludes hanging wrap spaces on soft-wrapped RTL rows); `< 0` means pure LTR.
+    vis_w: f32 = -1.0
+}
 
 pub struct TextLayout {
     /// Where each character starts, and at the end the text's length.
@@ -118,47 +138,336 @@ pub struct TextLayout {
     /// How far each character is from the start of its line, wrapped or not.
     priv x: Vec<f32>
     priv rows: Vec<TextRow>
+    /// Visual runs for rows that need UAX #9 bidi reordering; empty for pure LTR layouts.
+    priv runs: Vec<VisualRun> = []
+}
+
+/// Chunk size in bytes when measuring prefix widths inside an RTL run (matches `ui.bidi_offsets`).
+priv const BIDI_MEASURE_CHUNK: u64 = 128u64
+
+/// What `lay_out_bidi` asks its width closure for: either one grapheme's incremental advance,
+/// or a whole contextual span width (for RTL segments such as Arabic joining; `< 0` if unused).
+@derive(Copy)
+enum WidthAsk {
+    Advance { from: u64, at: u64, end: u64 }
+    Span { lo: u64, hi: u64 }
 }
 
 /// Wraps `text` to `width`. `measure` gives the width of what `widths` doesn't know.
 pub fn lay_out_text(text: str, width: f32, widths: GlyphWidths, measure: |str| -> f32) -> TextLayout {
-    lay_out(text, width, |_| false) { from, at, end =>
-        let whole = match widths.known(text, from, end) { .Some(w) => w, .None => measure("${text[from..end]}") }
-        let alone = if from == at { 0.0 } else {
-            match widths.known(text, from, at) { .Some(w) => w, .None => measure("${text[from..at]}") }
+    lay_out_bidi(text, width, |_| false, |_| false) { ask =>
+        match ask {
+            .Span { lo, hi } => measure("${text[lo..hi]}")
+            .Advance { from, at, end } => {
+                let whole = match widths.known(text, from, end) { .Some(w) => w, .None => measure("${text[from..end]}") }
+                let alone = if from == at { 0.0 } else {
+                    match widths.known(text, from, at) { .Some(w) => w, .None => measure("${text[from..at]}") }
+                }
+                whole - alone
+            }
         }
-        whole - alone
     }
 }
 
-/// Wraps `text` to `width`. `advance(from, at, end)` says how much the character `at..end` adds to
-/// its line, after the character that starts at `from` (`at` itself at the start of a line).
-/// It is asked once for each character, in order. No row starts at an offset that `glued` holds
-/// for, unless a row is too narrow for what is glued.
-fn lay_out(text: str, width: f32, glued: |u64| -> bool, advance: |u64, u64, u64| -> f32) -> TextLayout {
+/// Wraps `text` to `width`, with optional whole-span measurement (`WidthAsk.Span`, returning `< 0`
+/// if unused) for contextual RTL shaping (such as Arabic joining) and `style_break(at)` for
+/// style-run edges. Pure LTR paragraphs never invoke UAX #9 or `WidthAsk.Span`.
+fn lay_out_bidi(
+    text: str,
+    width: f32,
+    glued: |u64| -> bool,
+    style_break: |u64| -> bool,
+    ask_width: |WidthAsk| -> f32,
+) -> TextLayout {
+    lay_out_bidi_impl(text, width, false, glued, style_break, ask_width)
+}
+
+/// Like `lay_out_bidi`, keeping embedded line breaks on row 0 (for single-line fields).
+fn lay_out_single_line_bidi(
+    text: str,
+    width: f32,
+    ask_width: |WidthAsk| -> f32,
+) -> TextLayout {
+    lay_out_bidi_impl(text, width, true, |_| false, |_| false, ask_width)
+}
+
+priv fn lay_out_bidi_impl(
+    text: str,
+    width: f32,
+    single_line: bool,
+    glued: |u64| -> bool,
+    style_break: |u64| -> bool,
+    ask_width: |WidthAsk| -> f32,
+) -> TextLayout {
     let out = TextLayout { at: Vec.with_capacity(text.len() + 1u64), x: Vec.with_capacity(text.len() + 1u64), rows: [] }
     let line_first: u64 = 0u64
+    let maybe_bidi = false
     let x: f32 = 0.0
     let at: u64 = 0u64
     while at < text.len() {
         out.at.push(at)
         out.x.push(x)
         let end = next_cluster(text, at)
-        if starts_newline(text, at) {
-            out.wrap(text, line_first, width, glued)
+        if !single_line && starts_newline(text, at) {
+            out.finish_paragraph(text, line_first, width, maybe_bidi, glued, style_break, ask_width)
             line_first = out.at.len()
+            maybe_bidi = false
             x = 0.0
         } else {
+            if !maybe_bidi && has_bidi_lead_byte(text, at, end) { maybe_bidi = true }
             let ix = out.at.len() - 1u64
             let from = if ix > line_first { out.at[ix - 1u64] } else { at }
-            x += std.num.max<f32>(advance(from, at, end), 0.0)
+            x += std.num.max<f32>(ask_width(.Advance { from, at, end }), 0.0)
         }
         at = end
     }
     out.at.push(text.len())
     out.x.push(x)
-    out.wrap(text, line_first, width, glued)
+    out.finish_paragraph(text, line_first, width, maybe_bidi, glued, style_break, ask_width)
     out
+}
+
+/// Every scalar with UAX #9 class `R`, `AL`, or `AN` is `>= U+0590` (leading UTF-8 byte `>= 0xD6`).
+priv fn has_bidi_lead_byte(text: str, at: u64, end: u64) -> bool {
+    let p = at
+    while p < end {
+        if text.byte(p) >= 0xD6u8 { return true }
+        p += 1u64
+    }
+    false
+}
+
+/// Exact check whether `text[lo..hi]` contains any UAX #9 `R`, `AL`, or `AN` scalar, with zero
+/// heap allocation (so non-ASCII LTR paragraphs with punctuation like `—` or `…` exit cheaply).
+priv fn slice_has_rtl_or_an(text: str, lo: u64, hi: u64) -> bool {
+    let p = lo
+    while p < hi {
+        let ch = std.text.decode_char(text, p)
+        if ch.c >= 0x0590u32 {
+            let cls = ui.tokens.bidi_class(ch.c)
+            if cls == ui.tokens.BIDI_R || cls == ui.tokens.BIDI_AL || cls == ui.tokens.BIDI_AN { return true }
+        }
+        p += ch.len
+    }
+    false
+}
+
+/// Returns `piece` ready to hand to a standalone `View.text_box`: if `is_rtl` is true and `piece`
+/// contains non-whitespace characters with no strong `R`/`AL` scalar of its own (e.g. neutral-only
+/// `")"` or `" > "`), prepends RLM (`U+200F`) so the host shapes it RTL with UAX #9 L4 mirroring.
+fn bidi_draw_text(piece: str, is_rtl: bool) -> str {
+    if !is_rtl || piece.is_empty() { return piece.clone() }
+    let has_non_ws = false
+    let p: u64 = 0u64
+    while p < piece.len() {
+        let ch = std.text.decode_char(piece, p)
+        if !is_space(ch.c) { has_non_ws = true }
+        if ch.c >= 0x0590u32 {
+            let cls = ui.tokens.bidi_class(ch.c)
+            if cls == ui.tokens.BIDI_R || cls == ui.tokens.BIDI_AL { return piece.clone() }
+        }
+        p += ch.len
+    }
+    if !has_non_ws { return piece.clone() }
+    "\u{200F}$piece"
+}
+
+/// Packed UAX #9 class of the grapheme cluster `text[lo..hi]`, matching `ui.bidi_offsets`.
+priv fn cluster_bidi_packed(text: str, lo: u64, hi: u64) -> u8 {
+    let cl = ui.tokens.BidiCluster.new()
+    let p = lo
+    while p < hi {
+        let ch = std.text.decode_char(text, p)
+        cl.push(ch.c)
+        p += ch.len
+    }
+    cl.finish()
+}
+
+/// Wraps one paragraph (`line_first..last`) and, when it contains RTL/AN scalars, refines RTL run
+/// advances with contextual span measurement and builds UAX #9 visual runs for each wrapped row.
+priv fn TextLayout.finish_paragraph(
+    mut l: TextLayout,
+    text: str,
+    line_first: u64,
+    width: f32,
+    maybe_bidi: bool,
+    glued: |u64| -> bool,
+    style_break: |u64| -> bool,
+    ask_width: |WidthAsk| -> f32,
+) {
+    let last = l.at.len() - 1u64
+    if !maybe_bidi || last <= line_first || !slice_has_rtl_or_an(text, l.at[line_first], l.at[last]) {
+        l.wrap(text, line_first, width, glued)
+        return
+    }
+
+    let n = last - line_first
+    let packed: Vec<u8> = Vec.with_capacity(n)
+    let first_strong: u8 = 0u8 // 0 none, 1 L, 2 R/AL
+    for i in 0u64..n {
+        let lo = l.at[line_first + i]
+        let hi = l.at[line_first + i + 1u64]
+        let pk = cluster_bidi_packed(text, lo, hi)
+        packed.push(pk)
+        let cls = pk & ui.tokens.BIDI_CLASS_MASK
+        if first_strong == 0u8 {
+            if cls == ui.tokens.BIDI_R || cls == ui.tokens.BIDI_AL { first_strong = 2u8 }
+            else if cls == ui.tokens.BIDI_L { first_strong = 1u8 }
+        }
+    }
+
+    let base_rtl = first_strong == 2u8
+    let levels = packed.clone()
+    ui.tokens.bidi_resolve_implicit_in_place(mut levels, base_rtl)
+
+    // Refine RTL runs with whole-span prefix measurement so Arabic joining & ligatures match HarfBuzz.
+    l.refine_rtl_advances(line_first, levels.view_of(), style_break, ask_width)
+
+    let first_row = l.rows.len()
+    l.wrap(text, line_first, width, glued)
+    for row in first_row..l.rows.len() {
+        l.build_bidi_row(text, row, line_first, packed.view_of(), levels.view_of(), base_rtl)
+    }
+}
+
+/// Recomputes `l.x` inside RTL segments using bounded-chunk prefix measurement when `WidthAsk.Span`
+/// is supplied (returns `>= 0.0`), preserving LTR advances and style-run padding unchanged.
+priv fn TextLayout.refine_rtl_advances(
+    mut l: TextLayout,
+    line_first: u64,
+    levels: [u8],
+    style_break: |u64| -> bool,
+    ask_width: |WidthAsk| -> f32,
+) {
+    let n = levels.len()
+    if n == 0u64 { return }
+    let adv: Vec<f32> = Vec.with_capacity(n)
+    for i in 0u64..n { adv.push(l.x[line_first + i + 1u64] - l.x[line_first + i]) }
+
+    let changed = false
+    let i: u64 = 0u64
+    while i < n {
+        if (levels[i] & 1u8) == 0u8 { i += 1u64; continue }
+        let lvl = levels[i]
+        let j = i + 1u64
+        while j < n && levels[j] == lvl && !style_break(l.at[line_first + j]) { j += 1u64 }
+        // Measure prefix widths across this contiguous same-level, same-style RTL segment.
+        let probe = ask_width(.Span { lo: l.at[line_first + i], hi: l.at[line_first + j] })
+        if probe < 0.0 { break }
+        if j - i > 1u64 {
+            let m = j - i
+            let prefix: Vec<f32> = Vec.with_capacity(m + 1u64)
+            prefix.push(0.0)
+            let chunk_start = i
+            let chunk_base: f32 = 0.0
+            let k = i + 1u64
+            while k <= j {
+                if k - 1u64 > chunk_start && l.at[line_first + k] - l.at[line_first + chunk_start] > BIDI_MEASURE_CHUNK {
+                    chunk_start = k - 1u64
+                    chunk_base = prefix[chunk_start - i]
+                }
+                let raw = if k == j && chunk_start == i { probe }
+                    else { ask_width(.Span { lo: l.at[line_first + chunk_start], hi: l.at[line_first + k] }) }
+                let cur = if std.f32.is_finite(raw) && raw >= 0.0 { chunk_base + raw } else { prefix[prefix.len() - 1u64] }
+                prefix.push(cur)
+                k += 1u64
+            }
+            // Contextual shaping (Arabic joining/ligatures) can make a longer prefix narrower than
+            // a shorter one; repair negative overshoots while keeping zero-width clusters at 0.0.
+            let total_w = prefix[m]
+            if total_w > 0.0 {
+                let q = m
+                while q > 1u64 {
+                    let kk = q - 1u64
+                    if prefix[kk] <= prefix[q] { q = kk; continue }
+                    let p = kk
+                    while p > 0u64 && prefix[p] > prefix[q] { p -= 1u64 }
+                    let span = (q - p).to_f32()
+                    for idx in (p + 1u64)..q {
+                        prefix[idx] = prefix[p] + (prefix[q] - prefix[p]) * ((idx - p).to_f32() / span)
+                    }
+                    q = p
+                }
+            }
+            for idx in 0u64..m {
+                adv[i + idx] = std.num.max<f32>(prefix[idx + 1u64] - prefix[idx], 0.0)
+            }
+            changed = true
+        } else {
+            if std.f32.is_finite(probe) && probe >= 0.0 {
+                adv[i] = probe
+                changed = true
+            }
+        }
+        i = j
+    }
+    if !changed { return }
+    let pen: f32 = 0.0
+    l.x[line_first] = 0.0
+    for k in 0u64..n {
+        pen += adv[k]
+        l.x[line_first + k + 1u64] = pen
+    }
+}
+
+/// Applies per-line UAX #9 L1 and L2 to wrapped row `row`, storing its visual runs left-to-right.
+priv fn TextLayout.build_bidi_row(
+    mut l: TextLayout,
+    text: str,
+    row: u64,
+    line_first: u64,
+    packed: [u8],
+    levels: [u8],
+    base_rtl: bool,
+) {
+    let r = l.rows[row]
+    r.base_rtl = base_rtl
+    if r.last <= r.first {
+        r.vis_w = 0.0
+        l.rows[row] = r
+        return
+    }
+    // On a soft-wrapped RTL row, hanging wrap spaces are not drawn and must not shift the row right.
+    let vis_last = r.last
+    if r.soft && base_rtl {
+        while vis_last > r.first && is_space(std.text.scalar_at(text, l.at[vis_last - 1u64])) {
+            vis_last -= 1u64
+        }
+    }
+    if vis_last <= r.first {
+        r.vis_w = 0.0
+        l.rows[row] = r
+        return
+    }
+
+    let n = vis_last - r.first
+    let row_lvls: Vec<u8> = Vec.with_capacity(n)
+    for k in 0u64..n { row_lvls.push(levels[(r.first - line_first) + k]) }
+    // UAX #9 L1: trailing whitespace / BN / isolate formatters on this line reset to paragraph level.
+    let para_level: u8 = if base_rtl { 1u8 } else { 0u8 }
+    let l1 = n
+    while l1 > 0u64 && (packed[(r.first - line_first) + (l1 - 1u64)] & ui.tokens.BIDI_ORIG_L1_RESET) != 0u8 {
+        l1 -= 1u64
+        row_lvls[l1] = para_level
+    }
+
+    let bidi_runs: Vec<ui.tokens.BidiRun> = []
+    ui.tokens.bidi_coalesce_and_reorder(row_lvls.view_of(), mut bidi_runs)
+
+    let run_first = l.runs.len()
+    let pen: f32 = 0.0
+    for br in bidi_runs {
+        let rf = r.first + br.start
+        let rl = rf + br.len
+        let rw = l.x[rl] - l.x[rf]
+        l.runs.push(VisualRun { first: rf, last: rl, level: br.level, x: pen, w: rw })
+        pen += rw
+    }
+    r.run_first = run_first
+    r.run_end = l.runs.len()
+    r.vis_w = pen
+    l.rows[row] = r
 }
 
 /// Adds the rows of the line whose characters are `first..`, up to the last one that is there.
@@ -235,8 +544,120 @@ pub fn TextLayout.height(l: TextLayout) -> f32 { l.rows.len().to_f32() * TEXT_RO
 /// The bytes of the text in `row`, without its line break.
 pub fn TextLayout.row_bytes(l: TextLayout, row: u64) -> (u64, u64) { (l.at[l.rows[row].first], l.at[l.rows[row].last]) }
 
-/// How wide `row` is, with the spaces at its end.
-pub fn TextLayout.row_width(l: TextLayout, row: u64) -> f32 { l.x[l.rows[row].last] - l.x[l.rows[row].first] }
+/// How wide `row` is, with the spaces at its end (excluding hanging wrap spaces on RTL rows).
+pub fn TextLayout.row_width(l: TextLayout, row: u64) -> f32 {
+    let r = l.rows[row]
+    if r.vis_w >= 0.0 { r.vis_w } else { l.x[r.last] - l.x[r.first] }
+}
+
+/// Whether `row` was reordered by UAX #9.
+fn TextLayout.is_bidi_row(l: TextLayout, row: u64) -> bool { l.rows[row].run_end > l.rows[row].run_first }
+
+/// Moves inline-code `pad` from the logical start/end clusters of each `(r_start, r_end)` code run
+/// onto its visual leftmost and visual rightmost clusters on each bidi row, so hit-testing, carets,
+/// selection highlights, and drawn outer-padded code pills agree to 0.00 pt even on mixed-direction
+/// chips such as `` `hi שלום` `` or `` `שלום hi` ``.
+fn TextLayout.rebalance_bidi_chip_pads(mut l: TextLayout, code_runs: [(u64, u64)], pad: f32) {
+    if l.runs.is_empty() || code_runs.is_empty() || !(pad > 0.0) { return }
+    for row in 0u64..l.rows.len() {
+        let r = l.rows[row]
+        if r.run_end <= r.run_first || r.last <= r.first { continue }
+        let row_lo_byte = l.at[r.first]
+        let row_hi_byte = l.at[r.last]
+        let n = r.last - r.first
+        let adv: Vec<f32> = Vec.with_capacity(n)
+        for k in 0u64..n { adv.push(l.x[r.first + k + 1u64] - l.x[r.first + k]) }
+        let changed = false
+        for (r_start, r_end) in code_runs {
+            if r_end <= row_lo_byte || r_start >= row_hi_byte { continue }
+            let lo_ix = std.num.max(r.first, l.index_of(r_start))
+            let hi_ix = std.num.min(r.last, l.index_of(r_end))
+            if hi_ix <= lo_ix { continue }
+            let has_start = r_start >= row_lo_byte && r_start < row_hi_byte
+            let has_end = r_end > row_lo_byte && r_end <= row_hi_byte
+            if !has_start && !has_end { continue }
+            let vis_left: Option<u64> = .None
+            let vis_right: Option<u64> = .None
+            for ri in r.run_first..r.run_end {
+                let vr = l.runs[ri]
+                let ov_lo = std.num.max(vr.first, lo_ix)
+                let ov_hi = std.num.min(vr.last, hi_ix)
+                if ov_hi <= ov_lo { continue }
+                let left_cl = if vr.is_rtl() { ov_hi - 1u64 } else { ov_lo }
+                let right_cl = if vr.is_rtl() { ov_lo } else { ov_hi - 1u64 }
+                if vis_left is .None { vis_left = .Some(left_cl) }
+                vis_right = .Some(right_cl)
+            }
+            let .Some(vl) = vis_left else { continue }
+            let .Some(vr_cl) = vis_right else { continue }
+            if has_start { adv[lo_ix - r.first] -= pad }
+            if has_end { adv[(hi_ix - 1u64) - r.first] -= pad }
+            if has_start { adv[vl - r.first] += pad }
+            if has_end { adv[vr_cl - r.first] += pad }
+            changed = true
+        }
+        if !changed { continue }
+        let base_x = l.x[r.first]
+        let acc = base_x
+        for k in 0u64..n {
+            acc += std.num.max<f32>(adv[k], 0.0)
+            l.x[r.first + k + 1u64] = acc
+        }
+        let pen: f32 = 0.0
+        for ri in r.run_first..r.run_end {
+            let vr = l.runs[ri]
+            let rw = l.x[vr.last] - l.x[vr.first]
+            l.runs[ri] = VisualRun { x: pen, w: rw, ..vr }
+            pen += rw
+        }
+        l.rows[row] = TextRow { vis_w: pen, ..r }
+    }
+}
+
+/// Whether the paragraph containing `row` has right-to-left base direction (UAX #9 P2/P3).
+pub fn TextLayout.row_base_rtl(l: TextLayout, row: u64) -> bool { l.rows[row].base_rtl }
+
+/// Visual runs of `row` in left-to-right visual order (empty for pure LTR rows).
+fn TextLayout.row_runs(l: TextLayout, row: u64) -> [VisualRun] {
+    let r = l.rows[row]
+    l.runs.view_of()[r.run_first..r.run_end]
+}
+
+/// Byte offset of cluster index `ix`.
+fn TextLayout.at_byte(l: TextLayout, ix: u64) -> u64 { l.at[ix] }
+
+/// Logical advance between cluster `first` and byte offset `byte`.
+fn TextLayout.x_delta(l: TextLayout, first: u64, byte: u64) -> f32 { l.x[l.index_of(byte)] - l.x[first] }
+
+/// Number of clusters on `row` (`r.last - r.first`).
+fn TextLayout.row_cluster_bounds(l: TextLayout, row: u64) -> (u64, u64) { (l.rows[row].first, l.rows[row].last) }
+
+/// Visual interval `(left, right, is_rtl)` of cluster `ix` on a bidi `row`.
+fn TextLayout.cluster_visual(l: TextLayout, row: u64, ix: u64) -> (f32, f32, bool) {
+    let r = l.rows[row]
+    for ri in r.run_first..r.run_end {
+        let run = l.runs[ri]
+        if ix >= run.first && ix < run.last {
+            let d0 = l.x[ix] - l.x[run.first]
+            let d1 = l.x[ix + 1u64] - l.x[run.first]
+            return if run.is_rtl() { (run.x + run.w - d1, run.x + run.w - d0, true) }
+                else { (run.x + d0, run.x + d1, false) }
+        }
+    }
+    (0.0, 0.0, r.base_rtl)
+}
+
+/// Visual interval `(left, right)` of the cluster starting at `byte` on `row` (for both bidi and LTR rows).
+fn TextLayout.cluster_x_bounds(l: TextLayout, row: u64, byte: u64) -> (f32, f32) {
+    let r = l.rows[row]
+    let ix = l.index_of(byte)
+    if r.run_end > r.run_first {
+        let (left, right, _) = l.cluster_visual(row, ix)
+        return (left, right)
+    }
+    let next_ix = if ix + 1u64 <= r.last { ix + 1u64 } else { ix }
+    (l.x[ix] - l.x[r.first], l.x[next_ix] - l.x[r.first])
+}
 
 /// The last character that starts at or before `at`.
 priv fn TextLayout.index_of(l: TextLayout, at: u64) -> u64 {
@@ -263,17 +684,79 @@ pub fn TextLayout.row_of(l: TextLayout, pos: TextPos) -> u64 {
 /// How far the character that starts at `at` is from the left edge of `row`, which holds it.
 fn TextLayout.x_in(l: TextLayout, row: u64, at: u64) -> f32 { l.x[l.index_of(at)] - l.x[l.rows[row].first] }
 
+/// Caret x offset inside `row` at cluster index `ix`, matching UAX #9 and `ui.bidi_offsets`.
+priv fn TextLayout.bidi_caret_x(l: TextLayout, row: u64, ix: u64) -> f32 {
+    let r = l.rows[row]
+    if ix <= r.first { return if r.base_rtl { r.vis_w } else { 0.0 } }
+    if ix >= r.last { return if r.base_rtl { 0.0 } else { r.vis_w } }
+    let prev: Option<VisualRun> = .None
+    let next: Option<VisualRun> = .None
+    for ri in r.run_first..r.run_end {
+        let run = l.runs[ri]
+        if ix > run.first && ix < run.last {
+            let d = l.x[ix] - l.x[run.first]
+            return if run.is_rtl() { run.x + run.w - d } else { run.x + d }
+        }
+        if ix == run.last { prev = .Some(run) }
+        if ix == run.first { next = .Some(run) }
+    }
+    match (prev, next) {
+        (.Some(p), .Some(n)) => if p.level <= n.level {
+            if p.is_rtl() { p.x } else { p.x + p.w }
+        } else {
+            if n.is_rtl() { n.x + n.w } else { n.x }
+        }
+        (.Some(p), .None) => if p.is_rtl() { p.x } else { p.x + p.w }
+        (.None, .Some(n)) => if n.is_rtl() { n.x + n.w } else { n.x }
+        (.None, .None) => if r.base_rtl { 0.0 } else { r.vis_w }
+    }
+}
+
 /// Where the caret stands: its distance from the left edge, and its row.
 pub fn TextLayout.caret(l: TextLayout, pos: TextPos) -> (f32, u64) {
     let row = l.row_of(pos)
     let r = l.rows[row]
     let ix = std.num.min(std.num.max(l.index_of(pos.at), r.first), r.last)
+    if r.run_end > r.run_first { return (l.bidi_caret_x(row, ix), row) }
     (l.x[ix] - l.x[r.first], row)
+}
+
+/// The visual run of `row` containing `x` (clamped to the first or last run).
+priv fn TextLayout.run_at_x(l: TextLayout, row: u64, x: f32) -> VisualRun {
+    let r = l.rows[row]
+    let picked = l.runs[r.run_first]
+    for ri in r.run_first..r.run_end {
+        let run = l.runs[ri]
+        if x < run.x { break }
+        picked = run
+        if x <= run.x + run.w { break }
+    }
+    picked
 }
 
 /// The place in `row` that is nearest to `x`.
 pub fn TextLayout.nearest(l: TextLayout, row: u64, x: f32) -> TextPos {
     let r = l.rows[row]
+    if r.run_end > r.run_first {
+        if r.first >= r.last { return TextPos { at: l.at[r.first] } }
+        if x <= 0.0 {
+            return if r.base_rtl { TextPos { at: l.at[r.last], upstream: r.soft } } else { TextPos { at: l.at[r.first] } }
+        }
+        if x >= r.vis_w {
+            return if r.base_rtl { TextPos { at: l.at[r.first] } } else { TextPos { at: l.at[r.last], upstream: r.soft } }
+        }
+        let run = l.run_at_x(row, x)
+        let local = if run.is_rtl() { std.num.max<f32>((run.x + run.w) - x, 0.0) } else { std.num.max<f32>(x - run.x, 0.0) }
+        let want = l.x[run.first] + local
+        let lo = run.first
+        let hi = run.last
+        while lo < hi {
+            let mid = (lo + hi) / 2u64
+            if l.x[mid] < want { lo = mid + 1u64 } else { hi = mid }
+        }
+        let ix = if lo > run.first && want - l.x[lo - 1u64] < l.x[lo] - want { lo - 1u64 } else { lo }
+        return TextPos { at: l.at[ix], upstream: r.soft && ix == r.last }
+    }
     let want = l.x[r.first] + x
     let lo = r.first
     let hi = r.last
@@ -289,6 +772,15 @@ pub fn TextLayout.nearest(l: TextLayout, row: u64, x: f32) -> TextPos {
 /// Where the letter under `x` starts in `row`: its first or last letter for a point beside it.
 fn TextLayout.letter_at(l: TextLayout, row: u64, x: f32) -> u64 {
     let r = l.rows[row]
+    if r.run_end > r.run_first {
+        if r.first >= r.last { return l.at[r.first] }
+        let cx = std.num.clamp<f32>(x, 0.0, r.vis_w)
+        let run = l.run_at_x(row, cx)
+        let local = if run.is_rtl() { std.num.max<f32>((run.x + run.w) - cx, 0.0) } else { std.num.max<f32>(cx - run.x, 0.0) }
+        let ix = run.first
+        while ix + 1u64 < run.last && l.x[ix + 1u64] - l.x[run.first] <= local { ix += 1u64 }
+        return l.at[ix]
+    }
     let ix = r.first
     while ix + 1u64 < r.last && l.x[ix + 1u64] - l.x[r.first] <= x { ix += 1u64 }
     l.at[ix]
@@ -313,6 +805,12 @@ pub fn TextLayout.hit(l: TextLayout, x: f32, y: f32) -> TextPos {
     l.nearest(std.num.min(row, l.rows.len() - 1u64), x)
 }
 
+/// The letter under a point of the text, for double-click word and triple-click line selection.
+pub fn TextLayout.letter_hit(l: TextLayout, x: f32, y: f32) -> TextPos {
+    let row = if y > 0.0 { std.f32.floor(y / TEXT_ROW_H).to_u64() } else { 0u64 }
+    TextPos { at: l.letter_at(std.num.min(row, l.rows.len() - 1u64), x) }
+}
+
 /// The start or the end of the row that `pos` is in.
 pub fn TextLayout.row_edge(l: TextLayout, pos: TextPos, end: bool) -> TextPos {
     let r = l.rows[l.row_of(pos)]
@@ -329,10 +827,59 @@ pub fn TextLayout.vertical(l: TextLayout, pos: TextPos, x: Option<f32>, down: bo
     (l.nearest(if down { row + rows } else { row - rows }, keep), keep)
 }
 
+/// The visual highlight spans `(left, wide)` of `row` covering logical bytes `lo..hi`.
+/// Pure LTR rows emit at most one span; mixed-direction rows may emit disjoint spans.
+pub fn TextLayout.selected_rects(l: TextLayout, row: u64, lo: u64, hi: u64) -> Vec<(f32, f32)> {
+    let r = l.rows[row]
+    if r.run_end == r.run_first {
+        return match l.selected(row, lo, hi) { .Some(one) => [one], .None => [] }
+    }
+    let (from, to) = l.row_bytes(row)
+    if hi <= lo || hi < from || lo > to { return [] }
+    let out: Vec<(f32, f32)> = []
+    for ri in r.run_first..r.run_end {
+        let run = l.runs[ri]
+        let r_from = l.at[run.first]
+        let r_to = l.at[run.last]
+        let s_lo = std.num.max(lo, r_from)
+        let s_hi = std.num.min(hi, r_to)
+        if s_lo >= s_hi { continue }
+        let d0 = l.x[l.index_of(s_lo)] - l.x[run.first]
+        let d1 = l.x[l.index_of(s_hi)] - l.x[run.first]
+        let left = if run.is_rtl() { run.x + run.w - d1 } else { run.x + d0 }
+        let wide = d1 - d0
+        if !(wide > 0.0) { continue }
+        if !out.is_empty() {
+            let last = out.len() - 1u64
+            let prev = out[last]
+            if std.f32.abs((prev.0 + prev.1) - left) < 0.05 {
+                out[last] = (prev.0, (left + wide) - prev.0)
+                continue
+            }
+        }
+        out.push((left, wide))
+    }
+    let break_too = !r.soft && hi > to && row + 1u64 < l.rows.len()
+    if break_too {
+        let edge = if r.vis_w > 0.0 { r.vis_w } else { 0.0 }
+        if !out.is_empty() && std.f32.abs((out[out.len() - 1u64].0 + out[out.len() - 1u64].1) - edge) < 0.05 {
+            let last = out.len() - 1u64
+            out[last] = (out[last].0, out[last].1 + NEWLINE_MARK_W)
+        } else {
+            out.push((edge, NEWLINE_MARK_W))
+        }
+    }
+    out
+}
+
 /// The part of `row` between the offsets `lo` and `hi`, as its left edge and width. `None` when
 /// there is nothing of it.
 pub fn TextLayout.selected(l: TextLayout, row: u64, lo: u64, hi: u64) -> Option<(f32, f32)> {
     let r = l.rows[row]
+    if r.run_end > r.run_first {
+        let rects = l.selected_rects(row, lo, hi)
+        return if rects.is_empty() { .None } else { .Some(rects[0u64]) }
+    }
     let (from, to) = l.row_bytes(row)
     if hi <= lo || hi < from || lo > to { return .None }
     let left = l.x[l.index_of(std.num.max(lo, from))] - l.x[r.first]

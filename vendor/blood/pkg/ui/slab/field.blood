@@ -133,6 +133,116 @@ fn field_hit_stops(stops: [ui.authority.GlyphStop], first: u32, count: u32, loca
 }
 
 @budget(max_heap_allocs: 0)
+priv fn field_has_bidi_spans(stops: [ui.authority.GlyphStop], first: u32, count: u32) -> bool {
+    field_stops_valid(stops, first, count) && count > 1u32 && stops[first.to_u64()].lead >= 0.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn field_hit_bidi_stops(stops: [ui.authority.GlyphStop], first: u32, count: u32, local_x: f32) -> u32 {
+    let (min_x, max_x) = field_stops_bounds(stops, first, count)
+    let line_w = ui.nonneg_f32(max_x - min_x)
+    let f = first.to_u64()
+    let n = count.to_u64()
+    let base_rtl = stops[f].x > stops[f + n - 1u64].x
+    if local_x <= 0.0 {
+        return field_u64_to_u32(if base_rtl { stops[f + n - 1u64].byte } else { stops[f].byte })
+    }
+    if local_x >= line_w {
+        return field_u64_to_u32(if base_rtl { stops[f].byte } else { stops[f + n - 1u64].byte })
+    }
+    for k in 0..(n - 1u64) {
+        let s = stops[f + k]
+        if s.lead < 0.0 { continue }
+        let lo = s.lead - min_x
+        let hi = s.trail - min_x
+        if local_x >= lo && local_x <= hi {
+            let mid = (lo + hi) * 0.5
+            let next_byte = stops[f + k + 1u64].byte
+            return if s.rtl {
+                field_u64_to_u32(if local_x >= mid { s.byte } else { next_byte })
+            } else {
+                field_u64_to_u32(if local_x < mid { s.byte } else { next_byte })
+            }
+        }
+    }
+    field_hit_stops(stops, first, count, local_x)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn field_letter_at_bidi_stops(stops: [ui.authority.GlyphStop], first: u32, count: u32, local_x: f32) -> u64 {
+    let (min_x, max_x) = field_stops_bounds(stops, first, count)
+    let line_w = ui.nonneg_f32(max_x - min_x)
+    let cx = field_clamp_f32(local_x, 0.0, line_w)
+    let f = first.to_u64()
+    let n = count.to_u64()
+    let best_byte = stops[f].byte
+    let best_d = 1e30f32
+    for k in 0..(n - 1u64) {
+        let s = stops[f + k]
+        if s.lead < 0.0 { continue }
+        let lo = s.lead - min_x
+        let hi = s.trail - min_x
+        if cx >= lo && cx <= hi { return s.byte }
+        let mid = (lo + hi) * 0.5
+        let d = std.f32.abs(cx - mid)
+        if d < best_d { best_d = d; best_byte = s.byte }
+    }
+    best_byte
+}
+
+@budget(max_heap_allocs: 0)
+priv fn field_paint_bidi_selection(
+    mut shown: ui.engine.Shown,
+    node: u32,
+    stops: [ui.authority.GlyphStop],
+    first: u32,
+    count: u32,
+    sel_lo: u32,
+    sel_hi: u32,
+    ox: f32,
+    oy: f32,
+    h: f32,
+    scroll: f32,
+    color: ui.Color,
+) {
+    let (min_x, _) = field_stops_bounds(stops, first, count)
+    let f = first.to_u64()
+    let n = count.to_u64()
+    let lo_b = sel_lo.to_u64()
+    let hi_b = sel_hi.to_u64()
+    let has_seg = false
+    let seg_lo: f32 = 0.0
+    let seg_hi: f32 = 0.0
+    for k in 0..(n - 1u64) {
+        let s = stops[f + k]
+        if s.byte < lo_b || s.byte >= hi_b || s.lead < 0.0 { continue }
+        let c_lo = (s.lead - min_x) - scroll
+        let c_hi = (s.trail - min_x) - scroll
+        if !(c_hi > c_lo) { continue }
+        if has_seg && c_lo <= seg_hi + 0.5 && c_hi >= seg_lo - 0.5 {
+            if c_lo < seg_lo { seg_lo = c_lo }
+            if c_hi > seg_hi { seg_hi = c_hi }
+        } else {
+            if has_seg && seg_hi > seg_lo && shown.field_paints.len() + 2u64 < shown.field_paints.cap() {
+                shown.field_paints.push(ui.engine.PaintAt {
+                    node
+                    mark: ui.PaintRect { at: ui.Rect.new(ox + seg_lo, oy, seg_hi - seg_lo, h), fill: color }
+                })
+            }
+            has_seg = true
+            seg_lo = c_lo
+            seg_hi = c_hi
+        }
+    }
+    if has_seg && seg_hi > seg_lo && shown.field_paints.len() + 1u64 < shown.field_paints.cap() {
+        shown.field_paints.push(ui.engine.PaintAt {
+            node
+            mark: ui.PaintRect { at: ui.Rect.new(ox + seg_lo, oy, seg_hi - seg_lo, h), fill: color }
+        })
+    }
+}
+
+@budget(max_heap_allocs: 0)
 fn field_text_align(st: ui.Style, font: ui.Font) -> ui.TextAlign {
     match st.text_align {
         .Some(a) => a
@@ -353,15 +463,19 @@ fn refresh_field_chrome_with<T: ui.engine.TextSystem>(decl: ui.engine.Decl, fiel
         let align_dx = field_align_offset(field_text_align(st, decl.font[i]), tr.w, line_w, wide_field)
         let ox = (tr.x - at.x) + align_dx
         if anchor != head {
-            let ax = field_x_at(bytes, text_at, value_len, stops, f.first_stop, f.stop_count, anchor, line_w, scroll)
-            let hx = field_x_at(bytes, text_at, value_len, stops, f.first_stop, f.stop_count, head, line_w, scroll)
-            let x0 = if ax < hx { ax } else { hx }
-            let w = if ax < hx { hx - ax } else { ax - hx }
-            if w > 0.0 {
-                shown.field_paints.push(ui.engine.PaintAt {
-                    node: f.node
-                    mark: ui.PaintRect { at: ui.Rect.new(ox + x0, oy, w, h), fill: selection_color }
-                })
+            if field_has_bidi_spans(stops, f.first_stop, f.stop_count) {
+                field_paint_bidi_selection(mut shown, f.node, stops, f.first_stop, f.stop_count, sel_lo, sel_hi, ox, oy, h, scroll, selection_color)
+            } else {
+                let ax = field_x_at(bytes, text_at, value_len, stops, f.first_stop, f.stop_count, anchor, line_w, scroll)
+                let hx = field_x_at(bytes, text_at, value_len, stops, f.first_stop, f.stop_count, head, line_w, scroll)
+                let x0 = if ax < hx { ax } else { hx }
+                let w = if ax < hx { hx - ax } else { ax - hx }
+                if w > 0.0 {
+                    shown.field_paints.push(ui.engine.PaintAt {
+                        node: f.node
+                        mark: ui.PaintRect { at: ui.Rect.new(ox + x0, oy, w, h), fill: selection_color }
+                    })
+                }
             }
         }
         let raw_cx = ox + field_x_at(bytes, text_at, value_len, stops, f.first_stop, f.stop_count, head, line_w, scroll)
@@ -1013,7 +1127,9 @@ fn place_field_hit<Msg>(mut w: ui.Scene<Msg>, id: ui.Id, x: f32, keep: Option<ui
     if field_stops_valid(rstops, route.first_stop, route.stop_count) {
         let line_w = if df.value_len == 0u32 { 0.0 } else { field_stops_width(rstops, route.first_stop, route.stop_count) }
         let local = base_x - field_align_offset(df.align, tr.w, line_w, df.wide_field)
-        let off = if df.value_len == 0u32 { 0u32 } else { field_hit_stops(rstops, route.first_stop, route.stop_count, local) }
+        let off = if df.value_len == 0u32 { 0u32 }
+            else if field_has_bidi_spans(rstops, route.first_stop, route.stop_count) { field_hit_bidi_stops(rstops, route.first_stop, route.stop_count, local) }
+            else { field_hit_stops(rstops, route.first_stop, route.stop_count, local) }
         return sync_field_eph(mut w, id, ui.FieldSelection { anchor: off.to_u64(), caret: off.to_u64() }) || canceled
     }
     let .Some(span) = current_span(w, id) else { return sync_field_eph(mut w, id, fallback) || canceled }
@@ -1023,6 +1139,18 @@ fn place_field_hit<Msg>(mut w: ui.Scene<Msg>, id: ui.Id, x: f32, keep: Option<ui
     let local = base_x - field_align_offset(df.align, tr.w, total, df.wide_field)
     let off = field_hit_clusters(bytes, span, local, total)
     sync_field_eph(mut w, id, ui.FieldSelection { anchor: off.to_u64(), caret: off.to_u64() }) || canceled
+}
+
+@budget(max_heap_allocs: 0)
+priv fn field_letter_at_x<Msg>(w: ui.Scene<Msg>, id: ui.Id, x: f32, fallback: u64) -> u64 {
+    let .Some(route) = w.pointer_field_route(id) else { return fallback }
+    let .Some(df) = w.pointer_displayed_field(route.target) else { return fallback }
+    if df.value_len == 0u32 { return 0u64 }
+    let rstops: [ui.authority.GlyphStop] = if w.routing.pointer_frozen { w.routing.pointer_routes.stops.view_of() } else { w.latch.routes().stops.view_of() }
+    if !field_has_bidi_spans(rstops, route.first_stop, route.stop_count) { return fallback }
+    let line_w = field_stops_width(rstops, route.first_stop, route.stop_count)
+    let local = (x - df.text_rect.x) - df.slide_dx - field_align_offset(df.align, df.text_rect.w, line_w, df.wide_field)
+    field_letter_at_bidi_stops(rstops, route.first_stop, route.stop_count, local)
 }
 
 /// Follows `place_field_hit`: a second click selects the word there, and a third everything.
@@ -1035,7 +1163,11 @@ fn press_field<Msg>(mut w: ui.Scene<Msg>, id: ui.Id, clicks: u32) -> bool {
     // What was pressed is an older text than the field has now.
     if !(w.pointer_field_route(id) is .Some(route) && route.text_rev == f.text_rev) { return false }
     let at = hit.at.to_u64()
-    let (from, to) = match clicks { 0u32 | 1u32 => (at, at), 2u32 => field_word_at(w, id, at), _ => (0u64, f.value_len.to_u64()) }
+    let (from, to) = match clicks {
+        0u32 | 1u32 => (at, at)
+        2u32 => field_word_at(w, id, field_letter_at_x(w, id, w.eph.pointer_x, at))
+        _ => (0u64, f.value_len.to_u64())
+    }
     w.eph.field_press = .Some(ui.engine.FieldPress { field: id, text_rev: f.text_rev, from, to, by_word: clicks == 2u32 })
     if from == to { return false }
     sync_field_eph(mut w, id, ui.FieldSelection { anchor: from, caret: to })
@@ -1053,7 +1185,7 @@ fn drag_field<Msg>(mut w: ui.Scene<Msg>, x: f32) -> bool {
     let .Some(hit) = w.eph.caret else { return false }
     if hit.field != id { return false }
     let at = hit.at.to_u64()
-    let (lo, hi) = if press.by_word { field_word_at(w, id, at) } else { (at, at) }
+    let (lo, hi) = if press.by_word { field_word_at(w, id, field_letter_at_x(w, id, x, at)) } else { (at, at) }
     let next = if lo < press.from { ui.FieldSelection { anchor: press.to, caret: lo } }
         else { ui.FieldSelection { anchor: press.from, caret: std.num.max(press.to, hi) } }
     let _ = sync_field_eph(mut w, id, next)

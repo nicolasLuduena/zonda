@@ -9,6 +9,7 @@
 #include "../ui_clips.h"
 #if UI_LINUX_HAS_TEXT
 #include "emoji_linux.h"
+#include "bidi_linux.h"
 UI_LINUX_DEP_LIB("harfbuzz");
 UI_LINUX_DEP_LIB("fontconfig");
 UI_LINUX_DEP_LIB("freetype");
@@ -103,6 +104,7 @@ typedef struct {
     uint32_t glyph_count;
     float    width_px;
     void    *buf;
+    uint8_t  base_mode; // 0 auto (P2/P3), 1 forced LTR, 2 forced RTL
     bool     used;
 } ShapeEntry;
 
@@ -558,12 +560,13 @@ UiSymbolFile ui_symbol_file(int face) {
     return f;
 }
 
-static uint64_t hash_shape_key(uint32_t font_key, uint32_t fb_key, const uint8_t *s, uint32_t len) {
+static uint64_t hash_shape_key(uint32_t font_key, uint32_t fb_key, uint8_t base_mode, const uint8_t *s, uint32_t len) {
     uint64_t h = 0xcbf29ce484222325uLL;
     uint64_t hdr = ((uint64_t)font_key << 32) | (uint64_t)fb_key;
     for (uint32_t b = 0; b < 8u; b++) {
         h = (h ^ ((hdr >> (b * 8u)) & 0xFFuLL)) * 0x00000100000001b3uLL;
     }
+    h = (h ^ (uint64_t)base_mode) * 0x00000100000001b3uLL;
     for (uint32_t b = 0; b < 4u; b++) {
         h = (h ^ (((uint64_t)len >> (b * 8u)) & 0xFFuLL)) * 0x00000100000001b3uLL;
     }
@@ -593,54 +596,47 @@ static uint32_t ensure_shaped(UiText *t, uint32_t need) {
     return need;
 }
 
-// Shapes 'len' bytes; a glyph 'f' lacks comes from the fallback or a symbol face, and an emoji from
-// the emoji font. Answers the glyph count and, through width_px, their whole advance, and returns the
-// glyphs in *out_glyphs. ui_text_measure (wgpu_linux.c) goes the same way.
-static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, uint32_t len, float *width_px, const Shaped **out_glyphs) {
-    if (!s || len == 0u) {
-        *width_px = 0.0f;
-        *out_glyphs = t->shaped;
-        return 0u;
-    }
-    uint32_t fb_key = fb ? fb->key : 0u;
-    bool cacheable = len <= SHAPE_CACHE_MAX_BYTES;
-    uint64_t key_hash = 0uLL;
-    ShapeEntry *victim = NULL;
-    if (cacheable) {
-        key_hash = hash_shape_key(f->key, fb_key, s, len);
-        ShapeEntry *set = &t->shapes[(key_hash & (SHAPE_CACHE_SETS - 1u)) * SHAPE_CACHE_WAYS];
-        for (uint32_t way = 0; way < SHAPE_CACHE_WAYS; way++) {
-            if (set[way].used && set[way].hash == key_hash && set[way].font_key == f->key &&
-                set[way].fb_key == fb_key && set[way].byte_len == len &&
-                memcmp(shape_entry_bytes(&set[way]), s, (size_t)len) == 0) {
-                set[way].last_use = ++t->clock;
-                *width_px = set[way].width_px;
-                *out_glyphs = set[way].glyph_count > 0u ? shape_entry_glyphs(&set[way]) : t->shaped;
-                return set[way].glyph_count;
-            }
-            if (!set[way].used) {
-                if (!victim || victim->used) victim = &set[way];
-            } else if (!victim || (victim->used && set[way].last_use < victim->last_use)) {
-                victim = &set[way];
-            }
+// Picks the font for a non-space scalar inside a bidi run: primary f, fallback fb, or an
+// installed system font via ui_symbol_face so Hebrew and Arabic shape in a face that covers them.
+static SizedFont *pick_run_font(UiText *t, SizedFont *f, SizedFont *fb, uint32_t px_q4, uint32_t cp, uint32_t *out_from) {
+    if (FT_Get_Char_Index(f->ft, cp) != 0u) { *out_from = FROM_OWN; return f; }
+    if (fb && FT_Get_Char_Index(fb->ft, cp) != 0u) { *out_from = FROM_FALLBACK; return fb; }
+    int sface = ui_symbol_face(cp);
+    if (sface >= 0) {
+        SizedFont *sf = get_font_px(t, SYMBOL_SLOT + (uint32_t)sface, px_q4);
+        if (sf && FT_Get_Char_Index(sf->ft, cp) != 0u) {
+            *out_from = FROM_SYMBOLS + (uint32_t)sface;
+            return sf;
         }
     }
+    *out_from = FROM_OWN;
+    return f;
+}
+
+static void shape_segment(
+    UiText *t, SizedFont *f, SizedFont *fb, SizedFont *run_f, uint32_t run_from,
+    const uint8_t *s, uint32_t total_len, uint32_t seg_start, uint32_t seg_len,
+    bool force_dir, bool is_rtl, bool any_emoji,
+    uint32_t *io_n, uint32_t *io_cap, float *io_w, bool *io_cut
+) {
+    if (seg_len == 0u || !run_f) return;
+    uint32_t seg_end = seg_start + seg_len;
     hb_buffer_clear_contents(t->buf);
-    // HarfBuzz's UTF-8 entry points take int lengths; a run longer than int can hold is cut there.
-    int hb_len = len > 0x7FFFFFFFu ? 0x7FFFFFFF : (int)len;
-    hb_buffer_add_utf8(t->buf, (const char *)s, hb_len, 0, hb_len);
+    int hb_total = total_len > 0x7FFFFFFFu ? 0x7FFFFFFF : (int)total_len;
+    int hb_seg = seg_len > 0x7FFFFFFFu ? 0x7FFFFFFF : (int)seg_len;
+    hb_buffer_add_utf8(t->buf, (const char *)s, hb_total, seg_start, hb_seg);
     hb_buffer_guess_segment_properties(t->buf);
-    hb_shape(f->hb, t->buf, NULL, 0);
+    if (force_dir) hb_buffer_set_direction(t->buf, is_rtl ? HB_DIRECTION_RTL : HB_DIRECTION_LTR);
+    hb_shape(run_f->hb, t->buf, NULL, 0);
     unsigned int count = 0;
     const hb_glyph_info_t *info = hb_buffer_get_glyph_infos(t->buf, &count);
     const hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(t->buf, &count);
-    bool any_emoji = ui_emoji_any(s, len);
     float px = (float)(f->key & 0xFFFFu) * 0.25f;
-    uint32_t cap = ensure_shaped(t, (uint32_t)count);
-    // An emoji can take more or fewer glyphs than HarfBuzz gave, so n is no sign of a run cut short.
-    bool cut = false;
-    uint32_t n = 0, from = 0, to = 0, lost_in = UINT32_MAX, resume = 0;
-    float w = 0.0f;
+    uint32_t n = *io_n;
+    uint32_t cap = ensure_shaped(t, n + (uint32_t)count);
+    bool cut = *io_cut;
+    uint32_t from = 0, to = 0, lost_in = UINT32_MAX, resume = 0;
+    float w = *io_w;
     for (uint32_t i = 0; i < count; i++) {
         uint32_t at = info[i].cluster;
         // The rest of an emoji's own characters.
@@ -650,6 +646,7 @@ static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, 
             .gid = info[i].codepoint, .cluster = info[i].cluster,
             .adv = (float)pos[i].x_advance / 64.0f,
             .dx = (float)pos[i].x_offset / 64.0f, .dy = (float)pos[i].y_offset / 64.0f,
+            .from = run_from,
         };
         if (!any_emoji && g.gid != 0u) {
             t->shaped[n++] = g;
@@ -657,30 +654,38 @@ static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, 
             continue;
         }
         uint32_t span = 0;
-        const UiEmojiSeq *seq = any_emoji && ui_emoji_starts(s, len, at) ? ui_emoji_at(&t->emoji, t->ft, s, len, at, false, &span) : NULL;
+        const UiEmojiSeq *seq = any_emoji && ui_emoji_starts(s, seg_end, at) ? ui_emoji_at(&t->emoji, t->ft, s, seg_end, at, false, &span) : NULL;
         uint32_t lost = at;
         if (g.gid == 0 && !seq) {
             bool again = lost_in == at;
-            lost = ui_missing_at(f->ft, info, count, i, s, len, again ? resume : at);
+            lost = ui_missing_at(run_f->ft, info, count, i, s, seg_end, again ? resume : at);
             // The rest of an emoji that a letter is joined to.
             if (lost == UINT32_MAX && again) continue;
-            if (lost == UINT32_MAX) lost = at;
+            if (lost == UINT32_MAX) {
+                if (ui_bidi_is_format_neutral(ui_utf8_scalar_at(s, seg_end, at))) continue;
+                lost = at;
+            }
             lost_in = at;
-            if (lost != at && any_emoji) seq = ui_emoji_at(&t->emoji, t->ft, s, len, lost, false, &span);
+            if (lost != at && any_emoji) seq = ui_emoji_at(&t->emoji, t->ft, s, seg_end, lost, false, &span);
             resume = lost + (seq ? span : 1u);
         }
         if (g.gid == 0 && !seq) {
-            uint32_t cp = ui_utf8_scalar_at(s, len, lost);
-            SizedFont *other = fb;
-            uint32_t whose = FROM_FALLBACK;
+            uint32_t cp = ui_utf8_scalar_at(s, seg_end, lost);
+            SizedFont *other = (run_f != f) ? f : fb;
+            uint32_t whose = (run_f != f) ? FROM_OWN : FROM_FALLBACK;
             FT_UInt fg = other ? FT_Get_Char_Index(other->ft, cp) : 0u;
-            if (!fg && ui_emoji_may_be(cp)) {
+            if (!fg && run_f != f && fb && fb != run_f) {
+                other = fb;
+                whose = FROM_FALLBACK;
+                fg = FT_Get_Char_Index(other->ft, cp);
+            }
+            if (!fg && (cp >= 0x80u || ui_emoji_may_be(cp))) {
                 int face = ui_symbol_face(cp);
                 other = face >= 0 ? get_font_px(t, SYMBOL_SLOT + (uint32_t)face, f->key & 0xFFFFu) : NULL;
                 whose = FROM_SYMBOLS + (uint32_t)face;
                 fg = other ? FT_Get_Char_Index(other->ft, cp) : 0u;
                 // No font has a letter for it.
-                if (!fg) seq = ui_emoji_at(&t->emoji, t->ft, s, len, lost, true, &span);
+                if (!fg && ui_emoji_may_be(cp)) seq = ui_emoji_at(&t->emoji, t->ft, s, seg_end, lost, true, &span);
                 if (seq) resume = lost + span;
             }
             if (fg && FT_Load_Glyph(other->ft, fg, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) == 0) {
@@ -705,6 +710,110 @@ static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, 
         t->shaped[n++] = g;
         w += g.adv;
     }
+    *io_n = n;
+    *io_cap = cap;
+    *io_w = w;
+    *io_cut = cut;
+}
+
+typedef struct {
+    UiText    *t;
+    SizedFont *f;
+    SizedFont *fb;
+    uint32_t   px_q4;
+} TextPickCtx;
+
+static void *text_pick_font_cb(void *ctx, uint32_t cp, uint32_t *out_from, FT_Face *out_ft) {
+    TextPickCtx *pc = (TextPickCtx *)ctx;
+    SizedFont *sf = pick_run_font(pc->t, pc->f, pc->fb, pc->px_q4, cp, out_from);
+    *out_ft = sf ? sf->ft : NULL;
+    return sf;
+}
+
+// Splits a single directional run by shaping font and isolates multi-scalar emoji sequences into
+// LTR sub-runs, emitting sub-runs in visual order.
+static void shape_bidi_run(
+    UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, uint32_t total_len,
+    const UiBidiRun *r, bool any_emoji,
+    uint32_t *io_n, uint32_t *io_cap, float *io_w, bool *io_cut
+) {
+    bool is_rtl = (r->level & 1u) != 0u;
+    TextPickCtx pick_ctx = { .t = t, .f = f, .fb = fb, .px_q4 = f->key & 0xFFFFu };
+    UiBidiSubRun stack_subs[UI_BIDI_STACK_SUBRUNS];
+    UiBidiSubRun *subs = stack_subs;
+    uint32_t nsub = ui_bidi_split_subruns(
+        &t->emoji, t->ft, s, r, any_emoji, f, FROM_OWN,
+        text_pick_font_cb, &pick_ctx, stack_subs, UI_BIDI_STACK_SUBRUNS, &subs
+    );
+    if (is_rtl) {
+        for (uint32_t idx = nsub; idx > 0u; ) {
+            idx--;
+            shape_segment(t, f, fb, (SizedFont *)subs[idx].font, subs[idx].from, s, total_len,
+                          subs[idx].start, subs[idx].len, true, subs[idx].is_rtl, any_emoji,
+                          io_n, io_cap, io_w, io_cut);
+        }
+    } else {
+        for (uint32_t idx = 0u; idx < nsub; idx++) {
+            shape_segment(t, f, fb, (SizedFont *)subs[idx].font, subs[idx].from, s, total_len,
+                          subs[idx].start, subs[idx].len, true, subs[idx].is_rtl, any_emoji,
+                          io_n, io_cap, io_w, io_cut);
+        }
+    }
+    if (subs != stack_subs) free(subs);
+}
+
+// Shapes 'len' bytes; a glyph 'f' lacks comes from the fallback or a symbol face, and an emoji from
+// the emoji font. Answers the glyph count and, through width_px, their whole advance, and returns the
+// glyphs in *out_glyphs. ui_text_measure (wgpu_linux.c) goes the same way.
+static uint32_t shape_with_base(
+    UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, uint32_t len,
+    bool force_base, bool forced_base_rtl, float *width_px, const Shaped **out_glyphs
+) {
+    if (!s || len == 0u) {
+        *width_px = 0.0f;
+        *out_glyphs = t->shaped;
+        return 0u;
+    }
+    uint32_t fb_key = fb ? fb->key : 0u;
+    uint8_t base_mode = force_base ? (forced_base_rtl ? 2u : 1u) : 0u;
+    bool cacheable = len <= SHAPE_CACHE_MAX_BYTES;
+    uint64_t key_hash = 0uLL;
+    ShapeEntry *victim = NULL;
+    if (cacheable) {
+        key_hash = hash_shape_key(f->key, fb_key, base_mode, s, len);
+        ShapeEntry *set = &t->shapes[(key_hash & (SHAPE_CACHE_SETS - 1u)) * SHAPE_CACHE_WAYS];
+        for (uint32_t way = 0; way < SHAPE_CACHE_WAYS; way++) {
+            if (set[way].used && set[way].hash == key_hash && set[way].font_key == f->key &&
+                set[way].fb_key == fb_key && set[way].base_mode == base_mode && set[way].byte_len == len &&
+                memcmp(shape_entry_bytes(&set[way]), s, (size_t)len) == 0) {
+                set[way].last_use = ++t->clock;
+                *width_px = set[way].width_px;
+                *out_glyphs = set[way].glyph_count > 0u ? shape_entry_glyphs(&set[way]) : t->shaped;
+                return set[way].glyph_count;
+            }
+            if (!set[way].used) {
+                if (!victim || victim->used) victim = &set[way];
+            } else if (!victim || (victim->used && set[way].last_use < victim->last_use)) {
+                victim = &set[way];
+            }
+        }
+    }
+    bool any_emoji = ui_emoji_any(s, len);
+    bool cut = false;
+    uint32_t n = 0u, cap = t->shaped_cap;
+    float w = 0.0f;
+    bool need_bidi = (force_base && forced_base_rtl) || ui_bidi_has_rtl(s, len);
+    if (!need_bidi) {
+        shape_segment(t, f, fb, f, FROM_OWN, s, len, 0u, len, false, false, any_emoji, &n, &cap, &w, &cut);
+    } else {
+        UiBidiRun stack_runs[UI_BIDI_STACK_RUNS];
+        UiBidiRun *runs = stack_runs;
+        uint32_t nruns = ui_bidi_visual_runs_with_base(s, len, force_base, forced_base_rtl, stack_runs, UI_BIDI_STACK_RUNS, &runs);
+        for (uint32_t ri = 0u; ri < nruns; ri++) {
+            shape_bidi_run(t, f, fb, s, len, &runs[ri], any_emoji, &n, &cap, &w, &cut);
+        }
+        if (runs != stack_runs) free(runs);
+    }
     *width_px = w;
     if (cacheable && victim && n <= SHAPE_CACHE_MAX_GLYPHS && !cut) {
         size_t glyph_bytes = (size_t)n * sizeof(Shaped);
@@ -718,7 +827,7 @@ static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, 
                 .hash = key_hash, .last_use = ++t->clock,
                 .font_key = f->key, .fb_key = fb_key,
                 .byte_len = len, .glyph_count = n, .width_px = w,
-                .buf = raw, .used = true,
+                .buf = raw, .base_mode = base_mode, .used = true,
             };
             *out_glyphs = n > 0u ? shape_entry_glyphs(victim) : t->shaped;
             return n;
@@ -726,6 +835,10 @@ static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, 
     }
     *out_glyphs = t->shaped;
     return n;
+}
+
+static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, uint32_t len, float *width_px, const Shaped **out_glyphs) {
+    return shape_with_base(t, f, fb, s, len, false, false, width_px, out_glyphs);
 }
 
 typedef struct {
@@ -825,6 +938,8 @@ static void emit_line(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const ui
 }
 
 // A run taller than 2.2 lines: each paragraph wrapped greedily at its spaces.
+// Paragraphs with RTL break in logical order first and run UAX #9 L1/L2 per wrapped line
+// (preserving the paragraph base direction) so line 0 holds the first logical words.
 static void emit_wrapped(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const uint8_t *s, uint32_t len, const TextRun *tr) {
     float sc = t->scale;
     float box_x = tr->rect[0] * sc, box_w = tr->rect[2] * sc;
@@ -836,33 +951,166 @@ static void emit_wrapped(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const
     while (p0 <= len) {
         uint32_t p1 = p0;
         while (p1 < len && s[p1] != '\n') p1++;
-        float pw = 0.0f;
-        const Shaped *shaped = NULL;
-        uint32_t n = p1 > p0 ? shape(t, f, fb, s + p0, p1 - p0, &pw, &shaped) : 0u;
-        uint32_t start = 0;
-        do {
-            if (base + f->descent_px > bottom + 0.5f || lines >= MAX_LINES) return;
-            float w = 0.0f;
-            uint32_t i = start, brk = UINT32_MAX;
-            while (i < n) {
-                float a = shaped[i].adv;
-                bool space = s[p0 + shaped[i].cluster] == ' ';
-                if (w + a > box_w && i > start) {
-                    // HostText.wrap consumes the first space if none in this run fit.
-                    if (space && brk != i - 1u) brk = i;
-                    break;
+        uint32_t plen = p1 - p0;
+        if (plen > 0u && ui_bidi_has_rtl(s + p0, plen)) {
+            const uint8_t *para = s + p0;
+            bool para_rtl = ui_bidi_para_base_rtl(para, plen);
+            float space_w = 0.0f;
+            const Shaped *sp_g = NULL;
+            (void)shape(t, f, fb, (const uint8_t *)" ", 1u, &space_w, &sp_g);
+            uint32_t lstart = 0u;
+            uint32_t carry_s = UINT32_MAX, carry_e = 0u;
+            float carry_w = 0.0f;
+            while (lstart < plen) {
+                if (base + f->descent_px > bottom + 0.5f || lines >= MAX_LINES) return;
+                float line_w = 0.0f;
+                uint32_t fit = lstart;
+                uint32_t scan = lstart;
+                uint32_t first_word_end = plen;
+                while (scan < plen) {
+                    uint32_t sp_start = scan;
+                    while (scan < plen && para[scan] == ' ') scan++;
+                    float sp_add = (float)(scan - sp_start) * space_w;
+                    if (scan >= plen) {
+                        if (fit == lstart || line_w + sp_add <= box_w) fit = plen;
+                        break;
+                    }
+                    uint32_t w_start = scan;
+                    uint32_t w_end = scan;
+                    while (w_end < plen && para[w_end] != ' ') w_end++;
+                    if (first_word_end == plen) first_word_end = w_end;
+                    uint32_t w_len = w_end - w_start;
+                    float ww = 0.0f;
+                    bool word_fits = true;
+                    if (carry_s == w_start && carry_e == w_end) {
+                        ww = carry_w;
+                        word_fits = (line_w + sp_add + ww <= box_w);
+                    } else if (w_len <= 128u) {
+                        const Shaped *wg = NULL;
+                        (void)shape_with_base(t, f, fb, para + w_start, w_len, true, para_rtl, &ww, &wg);
+                        word_fits = (line_w + sp_add + ww <= box_w);
+                    } else {
+                        uint32_t cs = w_start;
+                        while (cs < w_end) {
+                            uint32_t ce = ui_bidi_utf8_chunk_end(para, w_end, cs, 128u);
+                            float cw = 0.0f;
+                            const Shaped *cg = NULL;
+                            (void)shape_with_base(t, f, fb, para + cs, ce - cs, true, para_rtl, &cw, &cg);
+                            ww += cw;
+                            if (line_w + sp_add + ww > box_w) {
+                                word_fits = false;
+                                break;
+                            }
+                            cs = ce;
+                        }
+                    }
+                    if (word_fits) {
+                        line_w += sp_add + ww;
+                        fit = w_end;
+                        scan = w_end;
+                        carry_s = UINT32_MAX;
+                    } else {
+                        if (w_len <= 128u) {
+                            carry_s = w_start;
+                            carry_e = w_end;
+                            carry_w = ww;
+                        } else {
+                            carry_s = UINT32_MAX;
+                        }
+                        break;
+                    }
                 }
-                if (space) brk = i;
-                w += a;
-                i++;
+                uint32_t lend = fit;
+                uint32_t next = fit;
+                if (fit > lstart) {
+                    if (fit < plen && para[fit] == ' ') next = fit + 1u;
+                } else {
+                    // Single word wider than box_w (or > 128 bytes): advance in bounded <= 128-byte
+                    // UTF-8 chunks and binary-search only the overflowing chunk (O(N_visible)).
+                    uint32_t limit = first_word_end > lstart ? first_word_end : plen;
+                    uint32_t c_start = lstart;
+                    float accum = 0.0f;
+                    while (c_start < limit && para[c_start] == ' ') {
+                        if (c_start > lstart && accum + space_w > box_w) break;
+                        accum += space_w;
+                        c_start++;
+                    }
+                    uint32_t best = c_start;
+                    while (c_start < limit) {
+                        uint32_t c_end = ui_bidi_utf8_chunk_end(para, limit, c_start, 128u);
+                        float cw = 0.0f;
+                        const Shaped *cg = NULL;
+                        (void)shape_with_base(t, f, fb, para + c_start, c_end - c_start, true, para_rtl, &cw, &cg);
+                        if (accum + cw <= box_w) {
+                            accum += cw;
+                            best = c_end;
+                            c_start = c_end;
+                            continue;
+                        }
+                        uint32_t offs[129];
+                        uint32_t noffs = 0u;
+                        uint32_t p = c_start;
+                        while (p < c_end && noffs < 128u) {
+                            offs[noffs++] = p;
+                            uint32_t np = c_end;
+                            (void)ui_bidi_decode_utf8(para, c_end, p, &np);
+                            p = np > p ? np : (p + 1u);
+                        }
+                        offs[noffs] = c_end;
+                        uint32_t lo = 0u, hi = noffs;
+                        while (hi - lo > 1u) {
+                            uint32_t mid = (lo + hi) / 2u;
+                            float mw = 0.0f;
+                            const Shaped *mg = NULL;
+                            (void)shape_with_base(t, f, fb, para + c_start, offs[mid] - c_start, true, para_rtl, &mw, &mg);
+                            if (accum + mw <= box_w) lo = mid;
+                            else hi = mid;
+                        }
+                        if (c_start == lstart && lo == 0u && noffs > 0u) lo = 1u;
+                        best = offs[lo];
+                        break;
+                    }
+                    lend = best > lstart ? best : ui_bidi_utf8_chunk_end(para, plen, lstart, 1u);
+                    next = (lend < plen && para[lend] == ' ') ? (lend + 1u) : lend;
+                    carry_s = UINT32_MAX;
+                }
+                float lw = 0.0f;
+                const Shaped *lg = NULL;
+                uint32_t ln = shape_with_base(t, f, fb, para + lstart, lend - lstart, true, para_rtl, &lw, &lg);
+                emit_range(t, em, f, fb, lg, 0u, ln, box_x, base);
+                lines++;
+                base += pitch;
+                lstart = next;
             }
-            uint32_t end = i, next = i;
-            if (i < n && brk != UINT32_MAX && brk > start) { end = brk; next = brk + 1; }
-            emit_range(t, em, f, fb, shaped, start, end, box_x, base);
-            lines++;
-            base += pitch;
-            start = next;
-        } while (start < n);
+        } else {
+            float pw = 0.0f;
+            const Shaped *shaped = NULL;
+            uint32_t n = plen > 0u ? shape(t, f, fb, s + p0, plen, &pw, &shaped) : 0u;
+            uint32_t start = 0;
+            do {
+                if (base + f->descent_px > bottom + 0.5f || lines >= MAX_LINES) return;
+                float w = 0.0f;
+                uint32_t i = start, brk = UINT32_MAX;
+                while (i < n) {
+                    float a = shaped[i].adv;
+                    bool space = s[p0 + shaped[i].cluster] == ' ';
+                    if (w + a > box_w && i > start) {
+                        // HostText.wrap consumes the first space if none in this run fit.
+                        if (space && brk != i - 1u) brk = i;
+                        break;
+                    }
+                    if (space) brk = i;
+                    w += a;
+                    i++;
+                }
+                uint32_t end = i, next = i;
+                if (i < n && brk != UINT32_MAX && brk > start) { end = brk; next = brk + 1; }
+                emit_range(t, em, f, fb, shaped, start, end, box_x, base);
+                lines++;
+                base += pitch;
+                start = next;
+            } while (start < n);
+        }
         if (p1 >= len) break;
         p0 = p1 + 1;
     }

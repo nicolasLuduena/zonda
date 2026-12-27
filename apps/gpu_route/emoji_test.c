@@ -148,9 +148,10 @@ static void moves_and_fades(Win w) {
 static void joined_to_a_letter(Win w) {
     static const char *const letters[] = { "a", "ه", "1" };
     for (int i = 0; i < 3; i++) {
-        char s[16];
-        snprintf(s, sizeof(s), "%s\u200D😀", letters[i]);
-        float both = wide(w, letters[i], 16) + wide(w, "😀", 16);
+        char prefix[8], s[16];
+        snprintf(prefix, sizeof(prefix), "%s\u200D", letters[i]);
+        snprintf(s, sizeof(s), "%s😀", prefix);
+        float both = wide(w, prefix, 16) + wide(w, "😀", 16);
         CHECK(fabsf(wide(w, s, 16) - both) < 0.01f, "%s is %g wide, not %g", s, wide(w, s, 16), both);
         draw(w, "😀", 16, false, 255, 0);
         int coloured = all(w).coloured;

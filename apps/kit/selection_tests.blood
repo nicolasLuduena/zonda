@@ -259,34 +259,137 @@ test "two clicks take a letter of several characters whole" {
     }
 }
 
-test "a line with right-to-left letters is selected whole" {
-    // Two lines, of which only the second has such letters, and the wrapped rest of that.
+test "right-to-left and mixed-direction lines select, highlight and copy in reading order" {
+    // Row 0: "one two" (LTR)
+    // Row 1: "שלום עולם" (RTL: visually [עולם 0..4] [' ' 4..5] [שלום 5..9])
+    // Row 2: "three" (LTR)
     let source = "one two\nשלום עולם\nthree"
     let s = open_reader(reader(source))
-    click(mut s, 1.0, 1u64, 2u64)?
+
+    // Double-click on the left word ("עולם") vs the right word ("שלום"): highlight matches each word.
+    click(mut s, 1.5, 1u64, 2u64)?
     s.play(COPY)?
-    assert s.app.copied == ["שלום עולם"]
-    // A drag inside of it, in both directions.
-    for (from, to) in [(1u64, 3u64), (7u64, 5u64)] {
-        drag(mut s, (from, 1u64), (to, 1u64))?
-        s.play(COPY)?
-        assert s.app.copied[s.app.copied.len() - 1u64] == "שלום עולם"
-    }
-    // Into it and out of it, from both sides.
-    drag(mut s, (4u64, 0u64), (2u64, 1u64))?
+    assert s.app.copied[s.app.copied.len() - 1u64] == "עולם"
+    let left_marks = marks(s)
+    assert left_marks.len() == 1u64 && std.f32.abs(left_marks[0].at.x) < 0.01 && std.f32.abs(left_marks[0].at.w - 4.0 * LETTER_W) < 0.05
+
+    click(mut s, 7.0, 1u64, 2u64)?
     s.play(COPY)?
-    assert s.app.copied[s.app.copied.len() - 1u64] == "two\nשלום עולם"
-    drag(mut s, (2u64, 1u64), (4u64, 0u64))?
+    assert s.app.copied[s.app.copied.len() - 1u64] == "שלום"
+    let right_marks = marks(s)
+    assert right_marks.len() == 1u64 && std.f32.abs(right_marks[0].at.x - 5.0 * LETTER_W) < 0.05 && std.f32.abs(right_marks[0].at.w - 4.0 * LETTER_W) < 0.05
+
+    // Drag across the right word ("שלום", cols 9 -> 5) and backwards (5 -> 9): copies "שלום" in reading order.
+    drag(mut s, (9u64, 1u64), (5u64, 1u64))?
     s.play(COPY)?
-    assert s.app.copied[s.app.copied.len() - 1u64] == "two\nשלום עולם"
-    drag(mut s, (2u64, 1u64), (3u64, 2u64))?
+    assert s.app.copied[s.app.copied.len() - 1u64] == "שלום"
+    drag(mut s, (5u64, 1u64), (9u64, 1u64))?
     s.play(COPY)?
-    assert s.app.copied[s.app.copied.len() - 1u64] == "שלום עולם\nthr"
-    // A click is still only a click.
+    assert s.app.copied[s.app.copied.len() - 1u64] == "שלום"
+
+    // Drag across the left word ("עולם", cols 4 -> 0): copies "עולם".
+    drag(mut s, (4u64, 1u64), (0u64, 1u64))?
+    s.play(COPY)?
+    assert s.app.copied[s.app.copied.len() - 1u64] == "עולם"
+
+    // Drag from row 0 ("two") into row 1 ("שלום"): copies "two\nשלום", not the whole RTL row.
+    drag(mut s, (4u64, 0u64), (5u64, 1u64))?
+    s.play(COPY)?
+    assert s.app.copied[s.app.copied.len() - 1u64] == "two\nשלום"
+
+    // Drag out of row 1 (from left edge of "שלום" at col 5) into row 2 ("thr" at col 3): copies " עולם\nthr".
+    drag(mut s, (5u64, 1u64), (3u64, 2u64))?
+    s.play(COPY)?
+    assert s.app.copied[s.app.copied.len() - 1u64] == " עולם\nthr"
+
+    // Triple-click still selects the full line.
+    click(mut s, 2.0, 1u64, 3u64)?
+    s.play(COPY)?
+    assert s.app.copied[s.app.copied.len() - 1u64] == "שלום עולם"
+
+    // A single click selects nothing.
     let n = s.app.copied.len()
     click(mut s, 2.0, 1u64, 1u64)?
     s.play(COPY)?
     assert s.app.copied.len() == n && s.app.tools.selected_in("one") is .None
+
+    // Mixed LTR + RTL ("hi שלום"): visually [h 0][i 1][' ' 2][ם 3][ו 4][ל 5][ש 6].
+    // Dragging from col 1 (start of 'i') to col 5 (between 'ל' and 'ו') selects "i של" with TWO disjoint highlights.
+    let mix = open_reader(reader("hi שלום"))
+    drag(mut mix, (1u64, 0u64), (5u64, 0u64))?
+    mix.play(COPY)?
+    assert mix.app.copied == ["i של"]
+    let disjoint = marks(mix)
+    assert disjoint.len() == 2u64
+    assert std.f32.abs(disjoint[0].at.x - 1.0 * LETTER_W) < 0.05 && std.f32.abs(disjoint[0].at.w - 2.0 * LETTER_W) < 0.05
+    assert std.f32.abs(disjoint[1].at.x - 5.0 * LETTER_W) < 0.05 && std.f32.abs(disjoint[1].at.w - 2.0 * LETTER_W) < 0.05
+}
+
+test "bold, code and links keep right-to-left visual order and copy in reading order" {
+    let source = "שלום **עולם** `code` [קישור](https://zonda.local)"
+    let s = open_reader(Reader { look: .Markdown, ..reader(source) })
+    // Double-clicking each rendered piece where it is drawn selects that exact word.
+    let checked: u64 = 0u64
+    for e in s.tree().elements {
+        let .Some(text) = e.text else { continue }
+        if e.rect[1] > s.get("one")?.rect[3] { continue }
+        let trimmed = text.trim()
+        if trimmed == "" { continue }
+        let x = e.rect[0] + e.rect[2] * 0.5
+        let y = e.rect[1] + e.rect[3] * 0.5
+        s.play("[{\"type\": \"tap\", \"x\": $x, \"y\": $y, \"hold\": 0.02}, {\"t\": 0.1, \"type\": \"tap\", \"x\": $x, \"y\": $y, \"hold\": 0.02}]")?
+        s.play(COPY)?
+        s.pass(1.0)
+        assert s.app.copied[s.app.copied.len() - 1u64] == trimmed
+        checked += 1u64
+    }
+    assert checked == 4u64
+    // Triple-click copies the whole RTL Markdown line in logical reading order.
+    let line = s.get("one")?.rect
+    let cx = line[0] + 20.0
+    let cy = line[1] + 8.0
+    s.play("[{\"type\": \"tap\", \"x\": $cx, \"y\": $cy, \"hold\": 0.02}, {\"t\": 0.1, \"type\": \"tap\", \"x\": $cx, \"y\": $cy, \"hold\": 0.02}, {\"t\": 0.2, \"type\": \"tap\", \"x\": $cx, \"y\": $cy, \"hold\": 0.02}]")?
+    s.play(COPY)?
+    assert s.app.copied[s.app.copied.len() - 1u64] == "שלום עולם code קישור"
+}
+
+test "mixed-direction inline code chips align hits and highlights with drawn text" {
+    for source in ["`hi שלום`", "`שלום hi`"] {
+        let s = open_reader(Reader { look: .Markdown, ..reader(source) })
+        let hi_rect: Option<[f64; 4]> = .None
+        let heb_rect: Option<[f64; 4]> = .None
+        for e in s.tree().elements {
+            let .Some(txt) = e.text else { continue }
+            if txt.trim() == "hi" { hi_rect = .Some(e.rect) }
+            else if txt.trim() == "שלום" { heb_rect = .Some(e.rect) }
+        }
+        let .Some(hr) = hi_rect else { assert false; return }
+        let .Some(sr) = heb_rect else { assert false; return }
+        // In "`hi שלום`", "שלום" starts right at drawn sr[0]; in "`שלום hi`", the trailing space of
+        // RTL "שלום " sits on the visual left at sr[0], so "שלום" starts one mono char after sr[0].
+        let want_heb_x = if source == "`hi שלום`" { sr[0].to_f32() } else { sr[0].to_f32() + 12.0 * 0.6 }
+        // Clicking within 2 pt of the visual left edge of "שלום" must select "שלום" (not be shifted
+        // 4 pt into the adjacent piece), and its highlight starts at want_heb_x (within 0.2 pt).
+        let sx = want_heb_x.to_f64() + 2.0
+        let sy = sr[1] + sr[3] * 0.5
+        s.play("[{\"type\": \"tap\", \"x\": $sx, \"y\": $sy, \"hold\": 0.02}, {\"t\": 0.1, \"type\": \"tap\", \"x\": $sx, \"y\": $sy, \"hold\": 0.02}]")?
+        s.play(COPY)?
+        s.pass(1.0)
+        assert s.app.copied[s.app.copied.len() - 1u64] == "שלום"
+        let heb_marks = marks(s)
+        assert heb_marks.len() == 1u64
+        assert std.f32.abs(heb_marks[0].at.x - want_heb_x) < 0.2
+
+        // Double-clicking near the right edge of "hi" hits "hi" cleanly without CHIP_PAD drift.
+        let hx = hr[0] + 12.0 * 0.6 * 1.5
+        let hy = hr[1] + hr[3] * 0.5
+        s.play("[{\"type\": \"tap\", \"x\": $hx, \"y\": $hy, \"hold\": 0.02}, {\"t\": 0.1, \"type\": \"tap\", \"x\": $hx, \"y\": $hy, \"hold\": 0.02}]")?
+        s.play(COPY)?
+        s.pass(1.0)
+        assert s.app.copied[s.app.copied.len() - 1u64] == "hi"
+        let hi_marks = marks(s)
+        assert hi_marks.len() == 1u64 && hi_marks[0].at.x <= hr[0].to_f32() + 0.2 && hi_marks[0].at.right() >= (hr[0] + 12.0 * 0.6 * 2.0).to_f32() - 0.2
+    }
 }
 
 test "two clicks in a table select a word of the cell under the pointer" {
@@ -500,4 +603,59 @@ test "line breaks in a line are spaces, and all of it is copied" {
     assert s.get("ticker")?.text == .Some("One two three four")
     tap_times(mut s, 10.0, 3u64)?
     assert ticker_copy(mut s)? == "One two three four" && is_lit(s, 0.0, 18.0 * 7.2)
+}
+
+test "a truncated right-to-left selectable_line aligns clicks, highlights and hidden tail copy" {
+    // "שלום עולם בדיקה" cut to 17 bytes ("שלום עולם…"): 10 visual chars, 7.2 pt each = 72.0 pt.
+    // Visually left-to-right: ["…" 0..1] ["עולם" 1..5] [" " 5..6] ["שלום" 6..10].
+    let s = open_ticker(Ticker { now: "שלום עולם בדיקה", letters: 17 })
+    assert s.get("ticker")?.text == .Some("שלום עולם…") && s.get("ticker")?.label == .Some("שלום עולם בדיקה")
+
+    // Double-click "שלום" (right side, cols 6..10): copies "שלום" and highlights [6, 10].
+    tap_times(mut s, 8.0, 2u64)?
+    assert ticker_copy(mut s)? == "שלום" && is_lit(s, 6.0 * 7.2, 10.0 * 7.2)
+
+    // Double-click "עולם" (middle, cols 1..5): copies "עולם" and highlights [1, 5].
+    tap_times(mut s, 3.0, 2u64)?
+    assert ticker_copy(mut s)? == "עולם" && is_lit(s, 1.0 * 7.2, 5.0 * 7.2)
+
+    // Double-click "…" (left side, cols 0..1): copies hidden last word "בדיקה" and highlights "…".
+    tap_times(mut s, 0.5, 2u64)?
+    assert ticker_copy(mut s)? == "בדיקה" && is_lit(s, 0.0, 1.0 * 7.2)
+
+    // Drag across visible words without reaching "…" (col 9.9 -> 1.1): copies "שלום עולם".
+    pull(mut s, 9.9, 1.1)?
+    assert ticker_copy(mut s)? == "שלום עולם" && is_lit(s, 1.0 * 7.2, 10.0 * 7.2)
+
+    // Drag from "שלום" into "…" (col 9.9 -> 0.5): copies full uncut text including hidden tail.
+    pull(mut s, 9.9, 0.5)?
+    assert ticker_copy(mut s)? == "שלום עולם בדיקה" && is_lit(s, 0.0, 10.0 * 7.2)
+}
+
+@derive(Copy)
+priv struct MultiCutApp { part: TextSpan }
+
+impl ui.App<u64> for MultiCutApp {
+    fn draw(s: Self, mut v: ui.View<u64>) {
+        let t = theme()
+        let tools = TextTools.new()
+        let font = font_small()
+        let page = TextPage.new()
+        page.add_cut_line("שלום עולם בדיקה", "שלום עולם…", font, ui.Rect.new(0.0, 0.0, 72.0, 16.0), "\n", tools) { part, f => v.measure_text(part, f) }
+        page.add_line("second", font, ui.Rect.new(0.0, 20.0, 60.0, 16.0), "\n", tools) { part, f => v.measure_text(part, f) }
+        v.col("root", ui.Box { w: .Fixed { pt: 200.0 }, h: .Fixed { pt: 60.0 } }) { mut v =>
+            page.paint_selection(mut v, s.part, 0.0, 0.0, t)
+        }
+    }
+    fn on(mut _s: Self, _msg: u64, mut _cmds: ui.Cmds<u64>) {}
+}
+
+test "TextPage.paint_line does not highlight ellipsis on a cut_prefix line when selection starts at its end" {
+    let first_len = "שלום עולם בדיקה".len()
+    // Selection starts at `at0 + first_len` (the separator before "second") and extends into "second".
+    let s: probe.Stage<MultiCutApp, u64> = probe.Stage.open(MultiCutApp { part: TextSpan { from: first_len, to: first_len + 7u64 } }, 200.0, 60.0)
+    let soft = theme().accent_soft
+    let rects = [p.mark.at for p in s.scene.slab.v.decl.paints if p.mark.fill == soft]
+    // Only line 1 (y == 20.0) should be highlighted; line 0 (y == 0.0) must have zero highlights.
+    assert rects.len() == 1u64 && rects[0].y == 20.0
 }

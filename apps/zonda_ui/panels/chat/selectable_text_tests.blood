@@ -251,3 +251,111 @@ test "a selection doesn't follow to another thread" {
     s.pass(0.05)
     assert copy(mut s)? is .None
 }
+
+test "right-to-left and mixed-direction chat prompts, markdown and steps place and copy in reading order" {
+    let turn = make_turn(
+        "turn-rtl",
+        1u64,
+        "שלום עולם",
+        "שלום **עולם** `code` [קישור](https://zonda.local)\n\nhi שלום",
+        .Completed,
+    )
+    turn.steps = [
+        zonda.chats.ToolCallRecord {
+            tool_call_id: "tc-rtl",
+            title: "שלום 123 עולם",
+            kind: .Some("read"),
+            status: .Completed,
+            raw_input: .None,
+            raw_output: .None,
+            text_offset: .Some(0u64),
+        }
+    ]
+    let s = open_chat([move turn])?
+
+    // Prompt "שלום עולם": left word is "עולם", right word is "שלום".
+    double_click_in(mut s, "chat-turn-prompt-text-0", (1.5 * BODY_LETTER_W, 8.0))?
+    assert copy(mut s)? == .Some("עולם")
+    double_click_in(mut s, "chat-turn-prompt-text-0", (7.0 * BODY_LETTER_W, 8.0))?
+    assert copy(mut s)? == .Some("שלום")
+    drag_in(mut s, "chat-turn-prompt-text-0", (9.0 * BODY_LETTER_W - 0.5, 8.0), (-4.0 * BODY_LETTER_W, 0.0))?
+    assert copy(mut s)? == .Some("שלום")
+
+    // Markdown RTL line: bold, code and link sit right-to-left (קישור < code < עולם < שלום).
+    let md_rect = s.get("chat-turn-markdown-0")?.rect
+    let x_link: f64 = -1.0
+    let x_code: f64 = -1.0
+    let x_bold: f64 = -1.0
+    let x_first: f64 = -1.0
+    for e in s.tree().elements {
+        let .Some(txt) = e.text else { continue }
+        if e.rect[1] < md_rect[1] - 0.5 || e.rect[1] > md_rect[1] + BODY_LINE_H { continue }
+        let trimmed = txt.trim()
+        if trimmed == "קישור" { x_link = e.rect[0] }
+        else if trimmed == "code" { x_code = e.rect[0] }
+        else if trimmed == "עולם" { x_bold = e.rect[0] }
+        else if trimmed == "שלום" { x_first = e.rect[0] }
+    }
+    assert x_link >= 0.0 && x_link < x_code && x_code < x_bold && x_bold < x_first
+
+    // Double-click each styled word at its rendered position and confirm reading-order copy.
+    for target in ["קישור", "code", "עולם", "שלום"] {
+        let found: Option<[f64; 4]> = .None
+        for e in s.tree().elements {
+            if e.text is .Some(txt) && txt.trim() == target && e.rect[1] >= md_rect[1] - 0.5 && e.rect[1] <= md_rect[1] + BODY_LINE_H {
+                found = .Some(e.rect)
+                break
+            }
+        }
+        let .Some(r) = found else { assert false; return }
+        let cx = r[0] + r[2] * 0.5
+        let cy = r[1] + r[3] * 0.5
+        s.play("[{\"type\": \"tap\", \"x\": $cx, \"y\": $cy, \"hold\": 0.02}, {\"t\": 0.1, \"type\": \"tap\", \"x\": $cx, \"y\": $cy, \"hold\": 0.02}]")?
+        s.pass(1.0)
+        assert copy(mut s)? == .Some(target.clone())
+    }
+
+    // Second paragraph "hi שלום" (below first line + 8pt block gap): drag from 'i' to 'ל' -> "i של".
+    drag_in(mut s, "chat-turn-markdown-0", (1.0 * BODY_LETTER_W + 0.5, BODY_LINE_H + 14.0), (4.0 * BODY_LETTER_W, 0.0))?
+    assert copy(mut s)? == .Some("i של")
+
+    // Truncated RTL step title selects visible words accurately and copies hidden tail when reaching "…".
+    let long_title = "שלום עולם בדיקה ארוכה מאוד של כותרת צעד בשיחה שתיחתך עם שלוש נקודות בקצה"
+    let turn_cut = make_turn("turn-rtl-cut", 2u64, "Go", "Done.", .Completed)
+    turn_cut.steps = [
+        zonda.chats.ToolCallRecord {
+            tool_call_id: "tc-rtl-cut",
+            title: long_title.clone(),
+            kind: .Some("read"),
+            status: .Completed,
+            raw_input: .None,
+            raw_output: .None,
+            text_offset: .Some(0u64),
+        }
+    ]
+    let sc = open_chat([move turn_cut])?
+    let drawn: Option<[f64; 4]> = .None
+    for e in sc.tree().elements {
+        if e.label == .Some(long_title.clone()) && e.text is .Some(shown) && shown.ends_with("…") {
+            drawn = .Some(e.rect)
+            break
+        }
+    }
+    let .Some(tr) = drawn else { assert false; return }
+    let row = sc.get("chat-step-toggle-tc-rtl-cut")?.rect
+    let step_letter: f64 = 12.0 * 0.6
+    let sy = row[1] + 12.0
+    // Right end of the truncated RTL title is "שלום"; dragging across it selects "שלום" without opening the step.
+    let right_x = tr[0] + tr[2] - 0.5
+    sc.play("[{\"type\": \"drag\", \"x\": $right_x, \"y\": $sy, \"dx\": ${-4.0 * step_letter}, \"dy\": 0, \"dur\": 0.1}]")?
+    assert copy(mut sc)? == .Some("שלום")
+    assert sc.tree().find("chat-step-details-tc-rtl-cut") is .None
+    // Dragging from the right end across "…" at the left end copies the full uncut RTL title including the hidden tail.
+    sc.play("[{\"type\": \"drag\", \"x\": $right_x, \"y\": $sy, \"dx\": ${-(tr[2] - 2.0)}, \"dy\": 0, \"dur\": 0.1}]")?
+    assert copy(mut sc)? == .Some(long_title.clone())
+    // Double-clicking "…" at the left end selects the hidden last word "בקצה".
+    let ex = tr[0] + 3.0
+    sc.play("[{\"type\": \"tap\", \"x\": $ex, \"y\": $sy, \"hold\": 0.02}, {\"t\": 0.1, \"type\": \"tap\", \"x\": $ex, \"y\": $sy, \"hold\": 0.02}]")?
+    sc.pass(1.0)
+    assert copy(mut sc)? == .Some("בקצה")
+}
