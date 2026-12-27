@@ -6,8 +6,17 @@ description: >-
 runs:
   using: composite
   steps:
-    # The tools keep these in ~/.cache/zonda because CI doesn't set ZONDA_BLOOD_CACHE.
-    - name: Cache the toolchain, wgpu-native, HarfBuzz and FFmpeg
+    # Split FFmpeg from Blood/wgpu/HarfBuzz so touching unrelated fetch scripts (e.g. Windows SDKs)
+    # or setup comments never triggers a 6-minute FFmpeg 9.0.2 rebuild across every Linux job.
+    - name: Restore FFmpeg 9.0.2 cache
+      id: ffmpeg_cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/zonda/ffmpeg-9.0.2-lgpl.tar
+        key: ffmpeg-ubuntu-26.04-9.0.2-lgpl-v1
+
+    # Key only on Linux-relevant toolchain/native-dep fetch scripts (excludes tools/fetch-win-sdks.py).
+    - name: Cache Blood toolchain, wgpu-native, and HarfBuzz
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
@@ -15,8 +24,7 @@ runs:
           ~/.cache/zonda/wgpu-native-*.a
           ~/.cache/zonda/harfbuzz-*.a
           ~/.cache/zonda/harfbuzz-*.a.sha256
-          ~/.cache/zonda/ffmpeg-*.tar
-        key: toolchain-ubuntu-26.04-${{ hashFiles('tools/fetch-*', '.github/actions/setup/action.yml') }}
+        key: blood-deps-ubuntu-26.04-${{ hashFiles('tools/blood.py', 'tools/fetch-toolchain', 'tools/fetch-wgpu', 'tools/fetch-harfbuzz', 'tools/fetch-harfbuzz.patch') }}
 
     # The last two lines are for FFmpeg. DejaVu Sans is there because it is wide: the window brings its own
     # typeface, and a test that measures words in the system's would fail here (#282).
@@ -28,12 +36,22 @@ runs:
           clang lld pkg-config unzip rsync btrfs-progs fonts-dejavu-core libvulkan1 mesa-vulkan-drivers
           libwayland-dev libxcb1-dev libxcb-randr0-dev libxkbcommon-dev libfreetype-dev libharfbuzz-dev
           libfontconfig-dev libsystemd-dev libdbus-1-dev libcurl4-openssl-dev libpipewire-0.3-dev
-          nasm zlib1g-dev libxml2-dev librsvg2-dev libopenh264-dev libvpx-dev libaom-dev libtheora-dev
+          zlib1g-dev libxml2-dev librsvg2-dev libopenh264-dev libvpx-dev libaom-dev libtheora-dev
           libvorbis-dev libopus-dev libmp3lame-dev libgsm1-dev libopencore-amrnb-dev libwebp-dev libjxl-dev
         )
+        if [ ! -f ~/.cache/zonda/ffmpeg-9.0.2-lgpl.tar ]; then
+          PACKAGES+=(nasm)
+        fi
+        # Skip ~40 MB of unused translation/DEP-11/command-not-found apt indexes.
         # The runners' own mirror sometimes trickles for minutes, which apt's timeouts don't notice.
         fetch() {
-          sudo timeout "$1" bash -c 'apt-get update -qq && apt-get install -y -qq --no-install-recommends --download-only "${@}"' _ "${PACKAGES[@]}"
+          sudo timeout "$1" bash -c '
+            apt-get update -qq \
+              -o Acquire::Languages=none \
+              -o Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false \
+              -o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false &&
+            apt-get install -y -qq --no-install-recommends --download-only "${@}"
+          ' _ "${PACKAGES[@]}"
         }
         fetch 90 || { sudo sed -i '/azure/d' /etc/apt/apt-mirrors.txt; fetch 300; }
         sudo apt-get install -y -qq --no-install-recommends "${PACKAGES[@]}"
@@ -78,3 +96,11 @@ runs:
           exit 1
         fi
         test -f /usr/share/doc/ffmpeg/LICENSE.txt
+
+    # Save FFmpeg immediately after building so even if tests fail, subsequent jobs/runs get a cache hit.
+    - name: Save FFmpeg 9.0.2 cache
+      if: steps.ffmpeg_cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/zonda/ffmpeg-9.0.2-lgpl.tar
+        key: ${{ steps.ffmpeg_cache.outputs.cache-primary-key }}
