@@ -1,0 +1,235 @@
+/// Unit and fixture-workspace tests for `zonda.catalog`.
+namespace zonda.catalog
+
+priv fn write_fixture_file(base: str, rel: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full = "${base}/${rel}"
+    if (try std.path.parent_in(std.path.host_flavor(), full)) is .Ok(parent) {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.write_text(full, content)?
+}
+
+priv fn make_sample_workspace(base: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_fixture_file(base, "workspace.blood", "Workspace { members: [\"pkg/*\", \"apps/*\"] }\n")?
+    write_fixture_file(base, "pkg/doc/package.blood", "Package { name: \"zonda.doc\" }\n")?
+    write_fixture_file(base, "pkg/doc/project.blood", r#"namespace zonda.doc
+
+/// Maximum pages in a static composition.
+pub const MAX_PAGES: u64 = 128
+
+/// Root creative studio document.
+@derive(Eq)
+pub struct Project {
+    pub title: str
+}
+
+/// Validates the project invariants.
+pub fn Project.validate(p: Project) -> bool {
+    p.title.len() > 0
+}
+
+priv fn internal_helper() -> u64 { 0 }
+"#)?
+    write_fixture_file(base, "pkg/doc/project_tests.blood",
+        "namespace zonda.doc\npub fn leaked_test_helper() -> u64 { 1 }\n"
+    )?
+    write_fixture_file(base, "pkg/vendor/http/http.blood",
+        "namespace http\npub fn vendor_only_fn() -> u64 { 2 }\n"
+    )?
+    write_fixture_file(base, "pkg/proto/package.blood", "Package { name: \"zonda.proto\" }\n")?
+    write_fixture_file(base, "pkg/proto/command.blood", r#"namespace zonda.proto
+
+/// Atomic edit command.
+pub enum Command {
+    /// Creates a new composition.
+    CreateComposition {
+        id: str
+    }
+    /// Renames a deliverable.
+    RenameDeliverable {
+        deliverable_id: str
+        name: str
+    }
+}
+
+/// Signed transaction batch.
+pub struct Transaction {
+    pub commands: Vec<Command>
+}
+"#)?
+    write_fixture_file(base, "pkg/proto/diff.blood", r#"namespace zonda.proto
+
+/// Reversible document diff operation.
+pub enum DiffOp {
+    CompositionCreated {
+        id: str
+    }
+}
+"#)?
+    write_fixture_file(base, "apps/render/package.blood", "Package { name: \"render\" }\n")?
+    write_fixture_file(base, "apps/render/scene.blood", r#"namespace render
+
+/// GPU scene renderer.
+pub struct SceneRenderer { pub width: u32 }
+
+/// Renders one evaluated frame to RGBA.
+pub fn render_frame(r: SceneRenderer) -> bool { r.width > 0 }
+"#)?
+    write_fixture_file(base, "apps/zondad/package.blood", "Package { name: \"zondad\" }\n")?
+    write_fixture_file(base, "apps/zondad/mcp/routes.blood", r#"namespace zondad
+pub fn tool_home(t: str) -> u64 {
+    match t {
+        "render_frame" | "inspect_project" => 1u64,
+        _ => 0u64,
+    }
+}
+"#)?
+    write_fixture_file(base, "apps/zondad/mcp/tools.blood", r#"namespace zondad
+fn Desk.tool_result() {
+    match w {
+        .Render_frame { deliverable_id } => {},
+        .Inspect_project { view } => {},
+    }
+}
+"#)?
+    write_fixture_file(base, "pkg/data/tool_descriptors.json",
+        "[{\"name\":\"render_frame\",\"description\":\"Render one frame of a deliverable for visual QA.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"deliverable_id\"],\"properties\":{\"deliverable_id\":{\"type\":\"string\"},\"page_index\":{\"type\":\"integer\"}}}},{\"name\":\"inspect_project\",\"description\":\"Inspect project summary and sections.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"full\":{\"type\":\"boolean\"}}}}]"
+    )?
+    write_fixture_file(base, "docs/adr/README.md", "# ADR Index\n")?
+    write_fixture_file(base, "docs/adr/0001-crate-dag.md",
+        "# ADR-0001: Fixed Downward Crate DAG\n\n- **Status:** Accepted\n\n## Context\n\nEnforces strict downward dependencies.\n"
+    )?
+    write_fixture_file(base, "docs/blood/adr/0002-repo-layout.md",
+        "# Blood ADR-0002: Pure pkg workspace layout\n\n- **Status:** Accepted\n\n## Context\n\nPure Blood packages live under pkg/.\n"
+    )?
+}
+
+test "tokenize splits camelCase, snake_case, and dotted paths" {
+    let t1 = tokenize("SceneRenderer.render_frame")
+    assert t1 == ["scene", "renderer", "render", "frame"]
+    let t2 = tokenize("ADR-0001")
+    assert t2 == ["adr", "0001"]
+    let t3 = tokenize("HTTPSClient")
+    assert t3 == ["https", "client"]
+}
+
+test "build_index indexes pub APIs, proto variants, MCP tools, and ADRs while skipping tests and vendor" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("zonda_catalog_idx_")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        make_sample_workspace(td.path())?
+
+        let idx = build_index(td.path())?
+        assert idx.api_count == 6u64
+        assert idx.proto_count == 6u64
+        assert idx.mcp_count == 2u64
+        assert idx.adr_count == 2u64
+
+        // Test files, priv functions, vendor packages, and ADR README are excluded.
+        for e in idx.entries {
+            assert !e.name.contains("leaked_test_helper")
+            assert !e.name.contains("internal_helper")
+            assert !e.name.contains("vendor_only_fn")
+            assert !e.source.contains("README.md")
+        }
+
+        // Verify MCP tool handler resolution and signature formatting.
+        let rf_hits = search_index(idx, "render_frame", .Some(.Mcp))
+        assert rf_hits.len() == 1u64
+        let rf = idx.entries[rf_hits[0u64].entry_idx]
+        assert rf.name == "render_frame"
+        assert rf.source == "apps/zondad/mcp/tools.blood:4"
+        assert rf.handler == "Desk.tool_result (.Render_frame)"
+        assert rf.signature == "render_frame(deliverable_id, page_index?)"
+    }
+}
+
+test "search_index ranks exact matches first and filters cleanly by kind" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("zonda_catalog_search_")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        make_sample_workspace(td.path())?
+
+        let idx = build_index(td.path())?
+
+        // Unfiltered "render_frame" returns MCP tool first, then render.render_frame API.
+        let hits = search_index(idx, "render_frame", .None)
+        assert hits.len() >= 2u64
+        assert idx.entries[hits[0u64].entry_idx].kind == .Mcp
+        assert idx.entries[hits[0u64].entry_idx].name == "render_frame"
+        assert idx.entries[hits[1u64].entry_idx].kind == .Api
+        assert idx.entries[hits[1u64].entry_idx].name == "render.render_frame"
+
+        // Proto filter ranks Command.CreateComposition first.
+        let proto_hits = search_index(idx, "CreateComposition", .Some(.Proto))
+        assert proto_hits.len() >= 1u64
+        assert idx.entries[proto_hits[0u64].entry_idx].name == "Command.CreateComposition"
+        assert idx.entries[proto_hits[0u64].entry_idx].subkind == "command"
+
+        // ADR query finds both ADRs deterministically.
+        let adr_hits = search_index(idx, "ADR", .Some(.Adr))
+        assert adr_hits.len() == 2u64
+        assert idx.entries[adr_hits[0u64].entry_idx].source == "docs/adr/0001-crate-dag.md:1"
+        assert idx.entries[adr_hits[1u64].entry_idx].source == "docs/blood/adr/0002-repo-layout.md:1"
+    }
+}
+
+test "run_in emits valid parseable JSON, respects --limit, and rejects invalid CLI flags with exit 2" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("zonda_catalog_cli_")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        make_sample_workspace(td.path())?
+
+        let (code, out, err) = run_in(td.path(), ["render_frame", "--json", "--limit", "1"])?
+        assert code == 0u8
+        assert err == ""
+        let parsed = std.json.Value.parse(out)?
+        assert (parsed.get_view("ok") ?? std.json.Value.Null).as_bool() == .Some(true)
+        assert (parsed.get_view("query") ?? std.json.Value.Null).as_str() == .Some("render_frame")
+        assert (parsed.get_view("returned") ?? std.json.Value.Null).as_u64() == .Some(1u64)
+
+        // Empty query in --json mode lists entire index deterministically.
+        let (code_all, out_all, _) = run_in(td.path(), ["--json"])?
+        assert code_all == 0u8
+        let parsed_all = std.json.Value.parse(out_all)?
+        assert (parsed_all.get_view("total") ?? std.json.Value.Null).as_u64() == .Some(16u64)
+        assert (parsed_all.get_view("returned") ?? std.json.Value.Null).as_u64() == .Some(16u64)
+
+        // Invalid --kind returns exit 2 with JSON error when --json is set.
+        let (code_bad_kind, out_bad_kind, _) = run_in(td.path(), ["--kind", "bogus", "--json"])?
+        assert code_bad_kind == 2u8
+        let parsed_bad = std.json.Value.parse(out_bad_kind)?
+        assert (parsed_bad.get_view("ok") ?? std.json.Value.Null).as_bool() == .Some(false)
+
+        // Zero --limit returns exit 2.
+        let (code_zero, _, err_zero) = run_in(td.path(), ["--limit", "0"])?
+        assert code_zero == 2u8
+        assert err_zero.contains("must be greater than 0")
+
+        // --help returns exit 0.
+        let (code_help, out_help, _) = run_in(td.path(), ["--help"])?
+        assert code_help == 0u8
+        assert out_help.contains("usage: tools/catalog")
+
+        // Human-readable output includes header, source, and signature.
+        let (code_txt, out_txt, err_txt) = run_in(td.path(), ["Project", "--kind=api"])?
+        assert code_txt == 0u8
+        assert err_txt == ""
+        assert out_txt.contains("[api/struct] zonda.doc.Project")
+        assert out_txt.contains("pkg/doc/project.blood:")
+
+        // Zero-match query exits 0 cleanly.
+        let (code_none, out_none, _) = run_in(td.path(), ["nonexistent_symbol_xyz"])?
+        assert code_none == 0u8
+        assert out_none.contains("No matching catalog entries")
+
+        // Repeated runs are byte-for-byte deterministic.
+        let (_, json_a, _) = run_in(td.path(), ["--json"])?
+        let (_, json_b, _) = run_in(td.path(), ["--json"])?
+        assert json_a == json_b
+
+        // Workspace root validation detects valid vs invalid directories.
+        assert is_zonda_root(td.path())?
+        assert !is_zonda_root("${td.path()}/pkg")?
+    }
+}

@@ -1,0 +1,298 @@
+/// MCP tool scanner (`pkg/data/tool_descriptors.json` + `apps/zondad/mcp/`) and ADR scanner (`docs/adr/`, `docs/blood/adr/`).
+namespace zonda.catalog
+
+/// Builds the full Zonda catalog index from `root`.
+pub fn build_index(root: str) -> Index needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let idx = Index.new()
+    let files = collect_source_files(root)?
+    for (pkg_rel, rel_path) in files {
+        let text = std.sys.Fs.read_text("${root}/${rel_path}")?
+        scan_blood_file(mut idx, pkg_rel, rel_path, text)
+    }
+    scan_mcp_tools(mut idx, root)?
+    scan_adrs(mut idx, root)?
+    idx
+}
+
+// ── MCP tool indexing ──────────────────────────────────────────────────────────
+
+priv struct McpHandler {
+    source: str
+    label: str
+}
+
+priv fn scan_mcp_handlers(root: str) -> Map<str, McpHandler> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Map<str, McpHandler> = Map.new()
+
+    // 1. Routing table (`apps/zondad/mcp/routes.blood`) as baseline fallback for every tool.
+    let routes_rel = "apps/zondad/mcp/routes.blood"
+    if std.sys.Fs.exists("${root}/${routes_rel}")? {
+        let lines = std.text.lines(std.sys.Fs.read_text("${root}/${routes_rel}")?)
+        for i in 0u64..lines.len() {
+            let line = lines[i]
+            let p: u64 = 0u64
+            while p < line.len() {
+                let a = line.find_from("\"", p) catch { NotFound => break }
+                let b = line.find_from("\"", a + 1u64) catch { NotFound => break }
+                let token = sub(line, a + 1u64, b)
+                if is_mcp_tool_ident(token) && !out.contains_str(token) {
+                    out.insert(move token, McpHandler { source: "${routes_rel}:${i + 1u64}", label: "tool_home" })
+                }
+                p = b + 1u64
+            }
+        }
+    }
+
+    // 2. Argument parsers (`apps/zondad/mcp/args.blood`) give exact per-tool parse arms.
+    let args_rel = "apps/zondad/mcp/args.blood"
+    if std.sys.Fs.exists("${root}/${args_rel}")? {
+        let lines = std.text.lines(std.sys.Fs.read_text("${root}/${args_rel}")?)
+        for i in 0u64..lines.len() {
+            let trimmed = lines[i].trim()
+            if trimmed.starts_with("\"") && trimmed.contains("=>") {
+                let close = trimmed.find_from("\"", 1u64) catch { NotFound => continue }
+                let name = sub(trimmed, 1u64, close)
+                if is_mcp_tool_ident(name) {
+                    out.insert(move name, McpHandler { source: "${args_rel}:${i + 1u64}", label: "read_tool" })
+                }
+            }
+        }
+    }
+
+    // 3. Tool execution arms (`apps/zondad/mcp/tools.blood` -> `Desk.tool_result`).
+    let tools_rel = "apps/zondad/mcp/tools.blood"
+    if std.sys.Fs.exists("${root}/${tools_rel}")? {
+        let lines = std.text.lines(std.sys.Fs.read_text("${root}/${tools_rel}")?)
+        for i in 0u64..lines.len() {
+            let trimmed = lines[i].trim()
+            if trimmed.starts_with(".") && trimmed.len() > 2u64 && is_upper(trimmed.byte(1u64)) {
+                let q = skip_word(trimmed, 1u64)
+                let variant = sub(trimmed, 1u64, q)
+                let snake = variant_to_tool_name(variant)
+                let label = "Desk.tool_result (.${variant})"
+                out.insert(move snake, McpHandler { source: "${tools_rel}:${i + 1u64}", label })
+            }
+        }
+    }
+
+    // 4. Loop/triage special tools (`apps/zondad/mcp/triage.blood`).
+    let triage_rel = "apps/zondad/mcp/triage.blood"
+    if std.sys.Fs.exists("${root}/${triage_rel}")? {
+        let lines = std.text.lines(std.sys.Fs.read_text("${root}/${triage_rel}")?)
+        for i in 0u64..lines.len() {
+            let line = lines[i]
+            if line.contains("\"describe_commands\"") {
+                out.insert("describe_commands", McpHandler { source: "${triage_rel}:${i + 1u64}", label: "sort_tool (describe_commands)" })
+            } else if line.contains("\"export_start\"") {
+                out.insert("export_start", McpHandler { source: "${triage_rel}:${i + 1u64}", label: "read_loop_tool" })
+            } else if line.contains("\"media_job_status\"") {
+                out.insert("media_job_status", McpHandler { source: "${triage_rel}:${i + 1u64}", label: "read_loop_tool" })
+                out.insert("media_job_cancel", McpHandler { source: "${triage_rel}:${i + 1u64}", label: "read_loop_tool" })
+            } else if line.contains(".Export_list") {
+                out.insert("export_status", McpHandler { source: "${triage_rel}:${i + 1u64}", label: "read_loop_tool" })
+                out.insert("export_cancel", McpHandler { source: "${triage_rel}:${i + 1u64}", label: "read_loop_tool" })
+            } else if line.contains(".CodeMode =>") {
+                out.insert("execute", McpHandler { source: "${triage_rel}:${i + 1u64}", label: "sort_tool (CodeMode)" })
+            }
+        }
+    }
+
+    out
+}
+
+priv fn is_mcp_tool_ident(s: str) -> bool {
+    if s.len() < 3u64 { return false }
+    if !is_lower(s.byte(0u64)) { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if !(is_lower(b) || is_digit(b) || b == '_') { return false }
+    }
+    true
+}
+
+priv fn variant_to_tool_name(variant: str) -> str {
+    if variant == "Dispatch" { return "dispatch_transaction" }
+    std.text.ascii_lower_str(variant)
+}
+
+priv fn format_mcp_signature(name: str, schema: std.json.Value) -> str {
+    let req: Set<str> = Set.new()
+    if schema.get_view("required") is .Some(rv) {
+        if rv is .List { items } {
+            for i in 0u64..items.len() {
+                if items[i].as_str() is .Some(s) {
+                    let _ = req.insert(move s)
+                }
+            }
+        }
+    }
+    let req_params: Vec<str> = []
+    let opt_params: Vec<str> = []
+    if schema.get_view("properties") is .Some(pv) {
+        if pv is .Object { keys, .. } {
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                if req.contains_str(k) {
+                    req_params.push(k.clone())
+                } else {
+                    opt_params.push("${k}?")
+                }
+            }
+        }
+    }
+    req_params.sort()
+    opt_params.sort()
+    let params: Vec<str> = []
+    for r in req_params { params.push(r.clone()) }
+    for o in opt_params { params.push(o.clone()) }
+    "${name}(${std.text.join(params, ", ")})"
+}
+
+priv fn index_tool_array_json(
+    mut idx: Index,
+    raw_json: str,
+    fallback_source: str,
+    handlers: Map<str, McpHandler>,
+) {
+    let parsed = try std.json.Value.parse(raw_json)
+    let .Ok(.List { items }) = parsed else { return }
+    for i in 0u64..items.len() {
+        let item = items[i]
+        let .Some(name_val) = item.get_view("name") else { continue }
+        let .Some(name) = name_val.as_str() else { continue }
+        let desc = if item.get_view("description") is .Some(dv) { dv.as_str() ?? "" } else { "" }
+        let sig = if item.get_view("inputSchema") is .Some(sv) {
+            format_mcp_signature(name, sv)
+        } else {
+            "${name}()"
+        }
+        let (source, handler) = match handlers.get_view_str(name) {
+            .Some(h) => (h.source.clone(), h.label.clone()),
+            .None => (fallback_source.clone(), "zondad.mcp"),
+        }
+        idx.push(Entry {
+            kind: .Mcp,
+            subkind: "tool",
+            name,
+            package: "apps/zondad",
+            source,
+            signature: sig,
+            summary: truncate_text(collapse_ws(desc), 220u64),
+            handler,
+        })
+    }
+}
+
+/// Scans Zonda MCP tool descriptors (`pkg/data/tool_descriptors.json` + Code Mode `execute`).
+pub fn scan_mcp_tools(mut idx: Index, root: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let handlers = scan_mcp_handlers(root)?
+    let desc_rel = "pkg/data/tool_descriptors.json"
+    if std.sys.Fs.exists("${root}/${desc_rel}")? {
+        let raw = std.sys.Fs.read_text("${root}/${desc_rel}")?
+        index_tool_array_json(mut idx, raw, "${desc_rel}:1", handlers)
+    }
+
+    // Also include the Code Mode `execute` MCP tool if present.
+    let cm_rel = "pkg/code_mode/catalog.blood"
+    if std.sys.Fs.exists("${root}/${cm_rel}")? {
+        let cm_text = std.sys.Fs.read_text("${root}/${cm_rel}")?
+        if cm_text.contains("\"name\":\"execute\"") {
+            let (source, handler) = match handlers.get_view_str("execute") {
+                .Some(h) => (h.source.clone(), h.label.clone()),
+                .None => ("${cm_rel}:55", "code_mode.execute"),
+            }
+            idx.push(Entry {
+                kind: .Mcp,
+                subkind: "tool",
+                name: "execute",
+                package: "apps/zondad",
+                source,
+                signature: "execute(code, project_dir?)",
+                summary: "Run a sandboxed Lua 5.1 script with lazy tool discovery via search(query) and typed tools.<name>(args) bindings in one turn.",
+                handler,
+            })
+        }
+    }
+}
+
+// ── ADR indexing ───────────────────────────────────────────────────────────────
+
+/// Scans Architecture Decision Records under `docs/adr/` and `docs/blood/adr/`.
+pub fn scan_adrs(mut idx: Index, root: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for dir in ["docs/adr", "docs/blood/adr"] {
+        let full_dir = "${root}/${dir}"
+        if !std.sys.Fs.exists(full_dir)? { continue }
+        let files: Vec<str> = []
+        for ent in std.sys.Fs.list(full_dir)? {
+            if ent.kind != .File || !ent.name.ends_with(".md") || ent.name == "README.md" { continue }
+            files.push(ent.name.clone())
+        }
+        files.sort()
+        let subkind = if dir == "docs/blood/adr" { "blood-adr" } else { "adr" }
+        for filename in files {
+            let rel = "${dir}/${filename}"
+            let text = std.sys.Fs.read_text("${root}/${rel}")?
+            let (title, summary) = parse_adr_markdown(text, filename)
+            idx.push(Entry {
+                kind: .Adr,
+                subkind: subkind.clone(),
+                name: title,
+                package: dir.clone(),
+                source: "${rel}:1",
+                summary,
+            })
+        }
+    }
+}
+
+priv fn parse_adr_markdown(text: str, fallback_name: str) -> (str, str) {
+    let lines = std.text.lines(text)
+    let title = ""
+    let status = ""
+    let para: Vec<str> = []
+    let in_body = false
+    for line in lines {
+        let t = line.trim()
+        if title.len() == 0u64 && t.starts_with("# ") {
+            title = sub(t, 2u64, t.len()).trim()
+            continue
+        }
+        if status.len() == 0u64 && t.contains("Status:") {
+            let at = t.find("Status:") catch { NotFound => 0u64 }
+            let val = sub(t, at + 7u64, t.len()).replace("*", "").trim()
+            if val.len() > 0u64 { status = val }
+            continue
+        }
+        if t.starts_with("## ") {
+            if para.len() > 0u64 { break }
+            in_body = true
+            continue
+        }
+        if !in_body { continue }
+        if t.len() == 0u64 {
+            if para.len() > 0u64 { break }
+            continue
+        }
+        if t.starts_with("|") || t.starts_with("```") {
+            if para.len() > 0u64 { break }
+            continue
+        }
+        para.push(move t)
+    }
+    if title.len() == 0u64 {
+        title = if fallback_name.ends_with(".md") {
+            sub(fallback_name, 0u64, fallback_name.len() - 3u64)
+        } else {
+            fallback_name.clone()
+        }
+    }
+    let body = collapse_ws(std.text.join(para, " "))
+    let summary = if status.len() > 0u64 && body.len() > 0u64 {
+        "[${status}] ${body}"
+    } else if status.len() > 0u64 {
+        "[${status}]"
+    } else {
+        body
+    }
+    (title, truncate_text(summary, 200u64))
+}

@@ -1,0 +1,198 @@
+/// Core types and low-level text scanning helpers for `zonda.catalog`.
+namespace zonda.catalog
+
+/// Entry category indexed by `tools/catalog`.
+@derive(Copy, Eq, Show)
+pub enum EntryKind {
+    Api
+    Proto
+    Mcp
+    Adr
+}
+
+pub fn EntryKind.as_str(k: EntryKind) -> str {
+    match k {
+        .Api => "api",
+        .Proto => "proto",
+        .Mcp => "mcp",
+        .Adr => "adr",
+    }
+}
+
+/// Deterministic tie-breaking rank for search and listing order.
+pub fn EntryKind.rank(k: EntryKind) -> u64 {
+    match k {
+        .Mcp => 0u64,
+        .Proto => 1u64,
+        .Adr => 2u64,
+        .Api => 3u64,
+    }
+}
+
+pub fn parse_kind(raw: str) -> Option<EntryKind> {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "api" => .Some(.Api),
+        "proto" => .Some(.Proto),
+        "mcp" => .Some(.Mcp),
+        "adr" => .Some(.Adr),
+        _ => .None,
+    }
+}
+
+/// One indexed symbol, protocol type/variant, MCP tool, or ADR document.
+@derive(Eq, Show)
+pub struct Entry {
+    pub kind: EntryKind
+    pub subkind: str
+    pub name: str
+    pub package: str
+    pub source: str
+    pub signature: str = ""
+    pub summary: str = ""
+    pub handler: str = ""
+    pub variants: Vec<str> = []
+}
+
+/// Full in-memory index constructed from a Zonda checkout.
+pub struct Index {
+    pub entries: Vec<Entry> = []
+    pub api_count: u64 = 0u64
+    pub proto_count: u64 = 0u64
+    pub mcp_count: u64 = 0u64
+    pub adr_count: u64 = 0u64
+}
+
+pub fn Index.new() -> Index { Index {} }
+
+pub fn Index.push(mut idx: Index, move entry: Entry) {
+    match entry.kind {
+        .Api => idx.api_count += 1u64,
+        .Proto => idx.proto_count += 1u64,
+        .Mcp => idx.mcp_count += 1u64,
+        .Adr => idx.adr_count += 1u64,
+    }
+    idx.entries.push(move entry)
+}
+
+/// Scored search result pointing into `Index.entries`.
+@derive(Copy, Eq, Show)
+pub struct SearchHit {
+    pub entry_idx: u64
+    pub score: u64
+}
+
+/// Parsed CLI options for `tools/catalog`.
+pub struct CliArgs {
+    pub query: str = ""
+    pub json: bool = false
+    pub kind: Option<EntryKind> = .None
+    pub limit: Option<u64> = .None
+    pub root: Option<str> = .None
+    pub help: bool = false
+}
+
+/// Error returned on refused CLI arguments or missing workspace root.
+pub struct CliError {
+    pub detail: str
+}
+
+// ── Byte & text helpers ────────────────────────────────────────────────────────
+
+pub fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+pub fn is_upper(b: u8) -> bool { b >= 'A' && b <= 'Z' }
+pub fn is_lower(b: u8) -> bool { b >= 'a' && b <= 'z' }
+pub fn is_alnum(b: u8) -> bool { is_digit(b) || is_upper(b) || is_lower(b) }
+pub fn is_word(b: u8) -> bool { is_alnum(b) || b == '_' }
+pub fn is_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' }
+
+pub fn sub(s: str, a: u64, b: u64) -> str {
+    let lo = std.num.min(a, s.len())
+    let hi = std.num.min(std.num.max(b, lo), s.len())
+    std.text.from_utf8_lossy(s[lo..hi])
+}
+
+pub fn skip_word(s: str, from: u64) -> u64 { std.text.skip_bytes(s, from, |b| is_word(b)) }
+pub fn skip_space(s: str, from: u64) -> u64 { std.text.skip_bytes(s, from, |b| is_space(b)) }
+
+pub fn scan_dotted(s: str, from: u64) -> u64 {
+    let q = skip_word(s, from)
+    while q + 1u64 < s.len() && s.byte(q) == '.' && is_word(s.byte(q + 1u64)) {
+        q = skip_word(s, q + 1u64)
+    }
+    q
+}
+
+pub fn has_word_at(s: str, at: u64, w: str) -> bool {
+    s.matches_at(at, w)
+        && (at == 0u64 || !is_word(s.byte(at - 1u64)))
+        && (at + w.len() == s.len() || !is_word(s.byte(at + w.len())))
+}
+
+pub fn count_nl(s: str, end: u64) -> u64 {
+    let hi = std.num.min(end, s.len())
+    std.bytes.count_byte(s[0u64..hi], '\n')
+}
+
+pub fn after_last(s: str, sep: str) -> str {
+    let at = s.rfind(sep) catch { NotFound => return s.clone() }
+    sub(s, at + sep.len(), s.len())
+}
+
+pub fn strip_line_comments(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    let in_str = false
+    while i < s.len() {
+        let b = s.byte(i)
+        if in_str {
+            out.push_byte(b)
+            if b == '\\' && i + 1u64 < s.len() {
+                out.push_byte(s.byte(i + 1u64))
+                i += 2u64
+                continue
+            }
+            if b == '"' { in_str = false }
+            i += 1u64
+        } else if b == '"' {
+            in_str = true
+            out.push_byte(b)
+            i += 1u64
+        } else if b == '/' && i + 1u64 < s.len() && s.byte(i + 1u64) == '/' {
+            i = std.text.skip_bytes(s, i + 2u64, |c| c != '\n')
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out.into_str_lossy()
+}
+
+pub fn collapse_ws(s: str) -> str {
+    std.text.join(s.split_whitespace(), " ")
+}
+
+/// Truncates `text` cleanly at a UTF-8 character boundary to at most `max_chars`.
+pub fn truncate_text(text: str, max_chars: u64) -> str {
+    if max_chars <= 3u64 { return text.clone() }
+    let chars: u64 = 0u64
+    let cut: u64 = 0u64
+    let have_cut = false
+    for i in 0u64..text.len() {
+        if (text.byte(i) & 0xC0u8) != 0x80u8 {
+            if chars == max_chars - 1u64 {
+                cut = i
+                have_cut = true
+            }
+            chars += 1u64
+            if chars > max_chars { break }
+        }
+    }
+    if chars <= max_chars || !have_cut { return text.clone() }
+    let head = sub(text, 0u64, cut)
+    let sp = head.rfind(" ") catch { NotFound => return "${head}..." }
+    if sp > max_chars / 2u64 {
+        "${sub(head, 0u64, sp)}..."
+    } else {
+        "${head}..."
+    }
+}

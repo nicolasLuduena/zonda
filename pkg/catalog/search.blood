@@ -1,0 +1,183 @@
+/// Tokenizer, relevance scorer, and deterministic sorting for `zonda.catalog`.
+namespace zonda.catalog
+
+/// Splits identifiers and prose into lowercase alphanumeric tokens (camelCase, PascalCase, snake_case, paths).
+pub fn tokenize(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if i + 1u64 < text.len() && (is_lower(b) || is_digit(b)) && is_upper(text.byte(i + 1u64)) {
+            cur.push_byte(b)
+            out.push(std.text.from_utf8_lossy(cur.view_of()))
+            cur.clear()
+            cur.push_byte(std.text.ascii_lower(text.byte(i + 1u64)))
+            i += 2u64
+        } else if i + 2u64 < text.len() && is_upper(b) && is_upper(text.byte(i + 1u64)) && is_lower(text.byte(i + 2u64)) {
+            cur.push_byte(std.text.ascii_lower(b))
+            out.push(std.text.from_utf8_lossy(cur.view_of()))
+            cur.clear()
+            cur.push_byte(std.text.ascii_lower(text.byte(i + 1u64)))
+            cur.push_byte(text.byte(i + 2u64))
+            i += 3u64
+        } else if is_alnum(b) {
+            cur.push_byte(std.text.ascii_lower(b))
+            i += 1u64
+        } else {
+            if cur.len() > 0u64 {
+                out.push(std.text.from_utf8_lossy(cur.view_of()))
+                cur.clear()
+            }
+            i += 1u64
+        }
+    }
+    if cur.len() > 0u64 {
+        out.push(std.text.from_utf8_lossy(cur.view_of()))
+    }
+    out
+}
+
+priv fn dedup_tokens(raw: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for t in raw {
+        if seen.insert(t.clone()) {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+priv fn has_exact_token(toks: [str], needle: str) -> bool {
+    std.slice.any(toks, |t| t == needle)
+}
+
+priv fn has_prefix_token(toks: [str], needle: str) -> bool {
+    std.slice.any(toks, |t| t.starts_with(needle))
+}
+
+/// Scores a single catalog entry against a non-empty query; returns `0` for non-matches.
+pub fn score_entry(entry: Entry, q_low: str, q_tokens: [str]) -> u64 {
+    let name_low = std.text.ascii_lower_str(entry.name)
+    let short_low = std.text.ascii_lower_str(after_last(entry.name, "."))
+    let kind_str = entry.kind.as_str()
+
+    if q_low == name_low { return 1200u64 }
+    if q_low == short_low { return 1050u64 }
+
+    let base_score: u64 = 0u64
+    if name_low.contains(q_low) {
+        if short_low == q_low {
+            base_score = 1050u64
+        } else if name_low.ends_with(q_low) {
+            base_score = 860u64
+        } else if name_low.starts_with(q_low) || short_low.starts_with(q_low) {
+            base_score = 820u64
+        } else {
+            base_score = 740u64
+        }
+    } else if q_low == kind_str {
+        base_score = 700u64
+    }
+
+    if q_tokens.len() == 0u64 { return base_score }
+
+    let name_toks = tokenize(entry.name)
+    let pkg_low = std.text.ascii_lower_str(entry.package)
+    let src_low = std.text.ascii_lower_str(entry.source)
+    let sig_low = std.text.ascii_lower_str(entry.signature)
+    let sum_low = std.text.ascii_lower_str(entry.summary)
+    let hdl_low = std.text.ascii_lower_str(entry.handler)
+    let vars_low = if entry.variants.len() > 0u64 {
+        std.text.ascii_lower_str(std.text.join(entry.variants, " "))
+    } else {
+        ""
+    }
+
+    let pts: u64 = 0u64
+    let matched_all = for tok in q_tokens {
+        if has_exact_token(name_toks.view_of(), tok) {
+            pts += 320u64
+        } else if tok == kind_str || tok == entry.subkind {
+            pts += 240u64
+        } else if has_prefix_token(name_toks.view_of(), tok) {
+            pts += 210u64
+        } else if name_low.contains(tok) {
+            pts += 160u64
+        } else if pkg_low.contains(tok) || src_low.contains(tok) || hdl_low.contains(tok) {
+            pts += 100u64
+        } else if sig_low.contains(tok) || vars_low.contains(tok) {
+            pts += 70u64
+        } else if sum_low.contains(tok) {
+            pts += 40u64
+        } else {
+            break false
+        }
+    } else {
+        true
+    }
+
+    let token_score = if matched_all { pts / q_tokens.len() } else { 0u64 }
+    std.num.max(base_score, token_score)
+}
+
+/// Searches `idx` with optional `kind_filter` and returns deterministically sorted hits.
+pub fn search_index(idx: Index, query: str, kind_filter: Option<EntryKind>) -> Vec<SearchHit> {
+    let trimmed = query.trim()
+    let hits: Vec<SearchHit> = []
+    if trimmed.len() == 0u64 {
+        for i in 0u64..idx.entries.len() {
+            if kind_filter is .Some(want) && idx.entries[i].kind != want { continue }
+            hits.push(SearchHit { entry_idx: i, score: 0u64 })
+        }
+        std.slice.sort_by(mut hits.view_of_mut(), |a, b| compare_entries(idx.entries[a.entry_idx], idx.entries[b.entry_idx]))
+        return hits
+    }
+
+    let q_low = std.text.ascii_lower_str(trimmed)
+    let q_tokens = dedup_tokens(tokenize(trimmed))
+    for i in 0u64..idx.entries.len() {
+        if kind_filter is .Some(want) && idx.entries[i].kind != want { continue }
+        let s = score_entry(idx.entries[i], q_low, q_tokens.view_of())
+        if s > 0u64 {
+            hits.push(SearchHit { entry_idx: i, score: s })
+        }
+    }
+
+    std.slice.sort_by(mut hits.view_of_mut(), |a, b| {
+        if a.score > b.score {
+            Ordering.Less
+        } else if a.score < b.score {
+            Ordering.Greater
+        } else {
+            compare_search_tie(idx.entries[a.entry_idx], idx.entries[b.entry_idx])
+        }
+    })
+    hits
+}
+
+priv fn compare_entries(a: Entry, b: Entry) -> Ordering {
+    let ra = a.kind.rank()
+    let rb = b.kind.rank()
+    if ra != rb {
+        return if ra < rb { Ordering.Less } else { Ordering.Greater }
+    }
+    let nc = a.name.cmp(b.name)
+    if nc != Ordering.Equal { return nc }
+    a.source.cmp(b.source)
+}
+
+priv fn compare_search_tie(a: Entry, b: Entry) -> Ordering {
+    let ra = a.kind.rank()
+    let rb = b.kind.rank()
+    if ra != rb {
+        return if ra < rb { Ordering.Less } else { Ordering.Greater }
+    }
+    if a.name.len() != b.name.len() {
+        return if a.name.len() < b.name.len() { Ordering.Less } else { Ordering.Greater }
+    }
+    let nc = a.name.cmp(b.name)
+    if nc != Ordering.Equal { return nc }
+    a.source.cmp(b.source)
+}

@@ -1,0 +1,310 @@
+/// CLI entry point, workspace root discovery, and JSON/text formatters for `tools/catalog`.
+namespace zonda.catalog
+
+priv const USAGE: str = "usage: tools/catalog [-h] [--json] [--kind api|proto|mcp|adr] [--limit N] [--root DIR] [query ...]"
+priv const HELP: str =
+    "usage: tools/catalog [-h] [--json] [--kind api|proto|mcp|adr] [--limit N] [--root DIR] [query ...]\n\nSearch Zonda public APIs, pkg/proto commands/diffs, apps/zondad MCP tools, and ADRs.\n\npositional arguments:\n  query       words, substring, or qualified name (omit to list index)\n\noptions:\n  -h, --help  show this help message and exit\n  --json      emit machine-readable JSON\n  --kind K    filter to one category: api, proto, mcp, or adr\n  --limit N   positive result count cap (default: 15 text, 20 JSON search; unlimited for empty JSON)\n  --root DIR  explicit Zonda checkout root (default: discover from cwd or ZONDA_REPO_ROOT)\n"
+
+/// Parses CLI arguments (excluding argv[0]).
+pub fn parse_args(args: [str]) -> CliArgs fails { CliError } {
+    let out = CliArgs {}
+    let query_parts: Vec<str> = []
+    let rest_positional = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        i += 1u64
+        if rest_positional {
+            query_parts.push(a.clone())
+            continue
+        }
+        if a == "--" {
+            rest_positional = true
+        } else if a == "-h" || a == "--help" {
+            out.help = true
+            return out
+        } else if a == "--json" {
+            out.json = true
+        } else if a == "--kind" || a.starts_with("--kind=") {
+            let val = if a.starts_with("--kind=") {
+                sub(a, 7u64, a.len())
+            } else if i < args.len() {
+                let v = args[i].clone()
+                i += 1u64
+                v
+            } else {
+                fail CliError { detail: "argument --kind: expected one value (api|proto|mcp|adr)" }
+            }
+            let .Some(k) = parse_kind(val) else {
+                fail CliError { detail: "argument --kind: invalid value '${val}' (expected api, proto, mcp, or adr)" }
+            }
+            out.kind = .Some(k)
+        } else if a == "--limit" || a.starts_with("--limit=") {
+            let val = if a.starts_with("--limit=") {
+                sub(a, 8u64, a.len())
+            } else if i < args.len() {
+                let v = args[i].clone()
+                i += 1u64
+                v
+            } else {
+                fail CliError { detail: "argument --limit: expected a positive integer" }
+            }
+            let parsed = try { std.num.parse_u64(val.trim())? } catch {
+                std.Malformed { .. } => fail CliError { detail: "argument --limit: invalid positive integer '${val}'" }
+                std.Overflow { .. } => fail CliError { detail: "argument --limit: integer overflow '${val}'" }
+            }
+            if parsed == 0u64 {
+                fail CliError { detail: "argument --limit: must be greater than 0" }
+            }
+            out.limit = .Some(parsed)
+        } else if a == "--root" || a.starts_with("--root=") {
+            let val = if a.starts_with("--root=") {
+                sub(a, 7u64, a.len())
+            } else if i < args.len() {
+                let v = args[i].clone()
+                i += 1u64
+                v
+            } else {
+                fail CliError { detail: "argument --root: expected a directory path" }
+            }
+            if val.trim().len() == 0u64 {
+                fail CliError { detail: "argument --root: path must not be empty" }
+            }
+            out.root = .Some(val)
+        } else if a.starts_with("-") && a.len() > 1u64 {
+            fail CliError { detail: "unrecognized argument: ${a}" }
+        } else {
+            query_parts.push(a.clone())
+        }
+    }
+    out.query = std.text.join(query_parts, " ").trim()
+    out
+}
+
+/// Discovers the Zonda repository root from `ZONDA_REPO_ROOT` or by walking up from `cwd`.
+pub fn find_workspace_root() -> str needs { std.sys.Fs, std.sys.Env } fails { CliError, std.sys.IoError } {
+    if std.sys.Env.var("ZONDA_REPO_ROOT") is .Some(env_root) {
+        let trimmed = env_root.trim()
+        if trimmed.len() > 0u64 {
+            if is_zonda_root(trimmed)? {
+                return "${trimmed}"
+            }
+            fail CliError { detail: "ZONDA_REPO_ROOT does not point to a Zonda workspace: ${trimmed}" }
+        }
+    }
+    let cur = std.sys.Fs.resolve(".")?
+    let flavor = std.path.host_flavor()
+    for _depth in 0u64..64u64 {
+        if is_zonda_root(cur)? {
+            return cur
+        }
+        let parent = std.path.parent_in(flavor, cur) catch { NotFound => break }
+        if parent == cur || parent.len() == 0u64 { break }
+        cur = parent
+    }
+    fail CliError { detail: "could not locate Zonda workspace root (workspace.blood + pkg/ + apps/); pass --root DIR" }
+}
+
+pub fn is_zonda_root(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exists("${dir}/workspace.blood")?
+        && std.sys.Fs.exists("${dir}/pkg")?
+        && std.sys.Fs.exists("${dir}/apps")?
+}
+
+/// Serializes catalog results into deterministic JSON.
+pub fn encode_json(
+    idx: Index,
+    args: CliArgs,
+    total_matches: u64,
+    hits: [SearchHit],
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("query", args.query)
+    w.key("kind")
+    match args.kind {
+        .Some(k) => w.str(k.as_str()),
+        .None => w.null(),
+    }
+    w.field_u64("total", total_matches)
+    w.field_u64("returned", hits.len())
+    w.key("counts")
+    w.begin_object()
+    w.field_u64("api", idx.api_count)
+    w.field_u64("proto", idx.proto_count)
+    w.field_u64("mcp", idx.mcp_count)
+    w.field_u64("adr", idx.adr_count)
+    w.end_object()
+    w.key("results")
+    w.begin_array()
+    for hit in hits {
+        let e = idx.entries[hit.entry_idx]
+        w.begin_object()
+        w.field_str("kind", e.kind.as_str())
+        w.field_str("subkind", e.subkind)
+        w.field_str("name", e.name)
+        w.field_str("package", e.package)
+        w.field_str("source", e.source)
+        if e.signature.len() > 0u64 {
+            w.field_str("signature", e.signature)
+        }
+        if e.handler.len() > 0u64 {
+            w.field_str("handler", e.handler)
+        }
+        if e.summary.len() > 0u64 {
+            w.field_str("summary", e.summary)
+        }
+        if e.variants.len() > 0u64 {
+            w.field_array("variants", |w| {
+                for v in e.variants { w.str(v) }
+            })
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    "${w.finish()}\n"
+}
+
+/// Formats catalog results as compact human-readable text.
+pub fn format_text(
+    idx: Index,
+    args: CliArgs,
+    total_matches: u64,
+    hits: [SearchHit],
+) -> str {
+    if hits.len() == 0u64 {
+        return "No matching catalog entries.\n"
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("${hits.len()} of ${total_matches} (index: ${idx.api_count} api, ${idx.proto_count} proto, ${idx.mcp_count} mcp, ${idx.adr_count} adr)\n")
+    for hit in hits {
+        let e = idx.entries[hit.entry_idx]
+        out.push_str("[${e.kind.as_str()}/${e.subkind}] ${e.name}  ${e.source}\n")
+        if args.query.len() > 0u64 {
+            if e.signature.len() > 0u64 {
+                out.push_str("  ${e.signature}\n")
+            }
+            if e.handler.len() > 0u64 {
+                out.push_str("  handler: ${e.handler}\n")
+            }
+            if e.summary.len() > 0u64 {
+                out.push_str("  ${truncate_text(e.summary, 140u64)}\n")
+            }
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn wants_json(args: [str]) -> bool {
+    std.slice.any(args, |a| a == "--json")
+}
+
+priv fn error_json(message: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", false)
+    w.field_str("error", message)
+    w.end_object()
+    "${w.finish()}\n"
+}
+
+/// Testable entry point executing `args` against `root`; returns `(exit_code, stdout, stderr)`.
+pub fn run_in(root: str, args: [str]) -> (u8, str, str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let parsed = parse_args(args) catch {
+        CliError { detail } => return if wants_json(args) {
+            (2u8, error_json(detail), "")
+        } else {
+            (2u8, "", "${USAGE}\ncatalog: error: ${detail}\n")
+        }
+    }
+    if parsed.help {
+        return (0u8, HELP.clone(), "")
+    }
+    let target_root = parsed.root ?? root.clone()
+    let idx = build_index(target_root)?
+    let matches = search_index(idx, parsed.query, parsed.kind)
+    let default_limit = if parsed.json {
+        if parsed.query.len() > 0u64 { 20u64 } else { matches.len() }
+    } else {
+        if parsed.query.len() > 0u64 { 15u64 } else { 40u64 }
+    }
+    let lim = parsed.limit ?? default_limit
+    let shown = if matches.len() > lim { matches.view_of()[0u64..lim].to_vec() } else { matches.clone() }
+    let text = if parsed.json {
+        encode_json(idx, parsed, matches.len(), shown.view_of())
+    } else {
+        format_text(idx, parsed, matches.len(), shown.view_of())
+    }
+    (0u8, text, "")
+}
+
+priv fn write_stdout_or_report(text: str) -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(text) catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("catalog: ${path}: ${kind.message()}")
+            return false
+        }
+    }
+    true
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let args: Vec<str> = []
+        while std.sys.Env.arg(args.len()) is .Some(a) {
+            args.push(move a)
+        }
+        let parsed_preview = try parse_args(args.view_of())
+        let root = match parsed_preview {
+            .Ok(cli) => {
+                if cli.help {
+                    return if write_stdout_or_report(HELP) { 0u8 } else { 1u8 }
+                }
+                match cli.root {
+                    .Some(explicit) => explicit,
+                    .None => find_workspace_root() catch {
+                        CliError { detail } => {
+                            if cli.json {
+                                let _ = write_stdout_or_report(error_json(detail))
+                            } else {
+                                std.sys.Stdio.eprintln("catalog: ${detail}")
+                            }
+                            return 1u8
+                        }
+                        std.sys.IoError { kind, path } => {
+                            std.sys.Stdio.eprintln("catalog: ${path}: ${kind.message()}")
+                            return 1u8
+                        }
+                    },
+                }
+            }
+            .Err(CliError { detail }) => {
+                if wants_json(args.view_of()) {
+                    let _ = write_stdout_or_report(error_json(detail))
+                } else {
+                    std.sys.Stdio.eprintln("${USAGE}\ncatalog: error: ${detail}")
+                }
+                return 2u8
+            }
+        }
+        let (code, out, err) = run_in(root, args.view_of()) catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("catalog: ${path}: ${kind.message()}")
+                return 1u8
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("catalog: invalid UTF-8 input")
+                return 1u8
+            }
+        }
+        if out.len() > 0u64 && !write_stdout_or_report(out) {
+            return 1u8
+        }
+        if err.len() > 0u64 {
+            std.sys.Stdio.eprintln(err.trim_end())
+        }
+        code
+    }
+}
