@@ -14,6 +14,7 @@
 #   0  All compared files are bit-for-bit identical.
 #   1  One or more files differed (exact file list and first-byte/ELF-section diagnostics printed).
 set -euo pipefail
+umask 0022
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
@@ -56,8 +57,9 @@ fi
 export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH_ARG}"
 
 if [[ -n "${KEEP_DIR}" ]]; then
-  WORK_DIR="${KEEP_DIR}"
+  WORK_DIR="$(realpath -m "${KEEP_DIR}")"
   mkdir -p "${WORK_DIR}"
+  rm -rf "${WORK_DIR}/pass1" "${WORK_DIR}/pass2" "${WORK_DIR}/pass1.sha256" "${WORK_DIR}/pass2.sha256"
 else
   WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/zonda-repro.XXXXXX")"
   trap 'rm -rf "${WORK_DIR}"' EXIT
@@ -119,32 +121,45 @@ fi
 echo "=== Comparing pass 1 vs pass 2 ==="
 MANIFEST1="${WORK_DIR}/pass1.sha256"
 MANIFEST2="${WORK_DIR}/pass2.sha256"
-(cd "${WORK_DIR}/pass1" && find stage release -type f | LC_ALL=C sort | xargs sha256sum) > "${MANIFEST1}"
-(cd "${WORK_DIR}/pass2" && find stage release -type f | LC_ALL=C sort | xargs sha256sum) > "${MANIFEST2}"
+(cd "${WORK_DIR}/pass1" && find stage release -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum --) > "${MANIFEST1}"
+(cd "${WORK_DIR}/pass2" && find stage release -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum --) > "${MANIFEST2}"
 
 if diff -u "${MANIFEST1}" "${MANIFEST2}"; then
   echo "REPRODUCIBLE: all staged files and release artifacts are bit-for-bit identical across both builds."
   echo "--- Release artifact SHA-256 checksums ---"
-  (cd "${WORK_DIR}/pass1/release" && LC_ALL=C ls -1 | xargs sha256sum)
+  (cd "${WORK_DIR}/pass1/release" && find . -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort | xargs -d '\n' -r sha256sum --)
   exit 0
 fi
 
 echo "" >&2
 echo "DIFFERENCES DETECTED between pass 1 and pass 2:" >&2
-while read -r hash1 relpath; do
-  hash2="$(awk -v p="${relpath}" '$2 == p {print $1}' "${MANIFEST2}")"
+mapfile -t ALL_PATHS < <(
+  {
+    awk '{sub(/^[^ ]+  /, ""); print}' "${MANIFEST1}"
+    awk '{sub(/^[^ ]+  /, ""); print}' "${MANIFEST2}"
+  } | LC_ALL=C sort -u
+)
+for relpath in "${ALL_PATHS[@]}"; do
+  hash1="$(awk -v p="${relpath}" '{h=$1; sub(/^[^ ]+  /, ""); if ($0 == p) print h}' "${MANIFEST1}")"
+  hash2="$(awk -v p="${relpath}" '{h=$1; sub(/^[^ ]+  /, ""); if ($0 == p) print h}' "${MANIFEST2}")"
   if [[ "${hash1}" != "${hash2}" ]]; then
     f1="${WORK_DIR}/pass1/${relpath}"
     f2="${WORK_DIR}/pass2/${relpath}"
-    s1="$(stat -c '%s' "${f1}")"
-    s2="$(stat -c '%s' "${f2}")"
-    echo "  DIFF ${relpath}: pass1=${hash1} (${s1}B) vs pass2=${hash2} (${s2}B)" >&2
-    first_diff="$(cmp "${f1}" "${f2}" 2>&1 || true)"
-    echo "       ${first_diff}" >&2
-    if command -v readelf >/dev/null 2>&1 && file "${f1}" 2>/dev/null | grep -q ELF; then
-      echo "       ELF build-id / note comparison:" >&2
-      diff -u <(readelf -n "${f1}" 2>/dev/null || true) <(readelf -n "${f2}" 2>/dev/null || true) | sed 's/^/         /' >&2 || true
+    if [[ -z "${hash1}" ]]; then
+      echo "  ONLY IN PASS 2: ${relpath} (${hash2})" >&2
+    elif [[ -z "${hash2}" ]]; then
+      echo "  ONLY IN PASS 1: ${relpath} (${hash1})" >&2
+    else
+      s1="$(stat -c '%s' "${f1}")"
+      s2="$(stat -c '%s' "${f2}")"
+      echo "  DIFF ${relpath}: pass1=${hash1} (${s1}B) vs pass2=${hash2} (${s2}B)" >&2
+      first_diff="$(cmp "${f1}" "${f2}" 2>&1 || true)"
+      echo "       ${first_diff}" >&2
+      if command -v readelf >/dev/null 2>&1 && file "${f1}" 2>/dev/null | grep -q ELF; then
+        echo "       ELF build-id / note comparison:" >&2
+        diff -u <(readelf -n "${f1}" 2>/dev/null || true) <(readelf -n "${f2}" 2>/dev/null || true) | sed 's/^/         /' >&2 || true
+      fi
     fi
   fi
-done < "${MANIFEST1}"
+done
 exit 1

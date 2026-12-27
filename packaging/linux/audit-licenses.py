@@ -3,7 +3,7 @@
 
 Inspects:
   - The exact FFmpeg build and its configure flags (LGPL / GPL / GPLv3 / nonfree),
-    and checks for conflicts with docs/adr/0004-ffmpeg-packaging-and-licensing.md.
+    and checks FFmpeg distribution licensing gate compliance.
   - Bundled shared libraries in <stage-dir>/lib/ (if --stage-dir is passed).
   - Bundled fonts (apps/text/fonts/).
   - Pinned HarfBuzz static library and patch (tools/fetch-harfbuzz).
@@ -17,9 +17,9 @@ Outputs deterministic (timestamp-free, sorted) files into --out-dir:
   - FFMPEG-BUILD-INFO.txt
 
 Exit codes:
-  0  Audit succeeded (may still report an ADR-0004 pending decision notice unless --strict-publish).
-  1  Unredistributable nonfree FFmpeg build detected or missing required metadata.
-  2  --strict-publish was requested and an ADR-0004 conflict / pending maintainer decision exists.
+  0  Audit succeeded (may still report a pending maintainer licensing decision unless --strict-publish).
+  1  Unredistributable nonfree FFmpeg build/library detected or explicit --zonda-bin inspection failed.
+  2  --strict-publish was requested and the FFmpeg maintainer licensing decision is still pending.
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ import sys
 from typing import Any
 
 
-# Known license mappings for FFmpeg configure --enable-lib* flags and bundled shared libs.
+# Known license mappings for FFmpeg configure --enable-* flags and bundled shared libs.
 KNOWN_LIB_LICENSES: dict[str, tuple[str, str]] = {
     "avcodec": ("FFmpeg libavcodec", "Follows FFmpeg build tier (LGPLv2.1+ / GPLv2+ / GPLv3+)"),
     "avformat": ("FFmpeg libavformat", "Follows FFmpeg build tier (LGPLv2.1+ / GPLv2+ / GPLv3+)"),
@@ -70,10 +70,13 @@ KNOWN_LIB_LICENSES: dict[str, tuple[str, str]] = {
     "brotlidec": ("Brotli", "MIT"),
     "brotlienc": ("Brotli", "MIT"),
     "brotlicommon": ("Brotli", "MIT"),
+    "rsvg": ("librsvg", "LGPL-2.1-or-later"),
     "rsvg-2": ("librsvg", "LGPL-2.1-or-later"),
     "xml2": ("libxml2", "MIT"),
     "z": ("zlib", "Zlib"),
+    "zlib": ("zlib", "Zlib"),
     "bz2": ("bzip2", "bzip2-1.0.6"),
+    "bzlib": ("bzip2", "bzip2-1.0.6"),
     "lzma": ("XZ Utils / liblzma", "0BSD / Public Domain"),
     "zstd": ("Zstandard", "BSD-3-Clause OR GPL-2.0-only"),
     "openh264": ("Cisco OpenH264", "BSD-2-Clause"),
@@ -98,7 +101,7 @@ KNOWN_LIB_LICENSES: dict[str, tuple[str, str]] = {
     "speex": ("Speex", "BSD-3-Clause"),
     "snappy": ("Snappy", "BSD-3-Clause"),
     "zimg": ("zimg", "WTFPL"),
-    "dav1d": ("dav1d", "BSD-2-Clause"),
+    "xvid": ("Xvid", "GPL-2.0-or-later"),
     "xvidcore": ("Xvid", "GPL-2.0-or-later"),
 }
 
@@ -126,6 +129,16 @@ NONFREE_FLAGS = {
     "--enable-openssl",
     "--enable-cuda-nvcc",
 }
+
+NONFREE_SO_STEMS = {"fdk-aac"}
+GPL_SO_STEMS = {"x264", "x265", "xvidcore", "vidstab", "rubberband"}
+VERSION3_SO_STEMS = {"opencore-amrnb", "opencore-amrwb", "gmp", "vmaf"}
+
+DEFERRING_LICENCE_ADR = "0004-ffmpeg-packaging-and-licensing.md"
+
+
+class AuditError(RuntimeError):
+    """Raised when an explicit inspection target fails and must fail closed."""
 
 
 def sha256_file(path: pathlib.Path) -> str:
@@ -157,9 +170,14 @@ def parse_release_workflow(path: pathlib.Path) -> dict[str, str]:
     if not path.is_file():
         return info
     text = path.read_text(encoding="utf-8")
-    m_adr = re.search(r'^\s*FFMPEG_LICENCE_ADR:\s*"([^"]*)"', text, re.MULTILINE)
+    m_adr = re.search(
+        r"""^\s*FFMPEG_LICENCE_ADR:\s*(?:"([^"]*)"|'([^']*)'|([^\s#]+))""",
+        text,
+        re.MULTILINE,
+    )
     if m_adr:
-        info["ffmpeg_licence_adr"] = m_adr.group(1).strip()
+        raw_val = next((g for g in m_adr.groups() if g is not None), "")
+        info["ffmpeg_licence_adr"] = raw_val.strip()
     m_url = re.search(r"^\s*URL:\s*(\S+type2-runtime\S+)", text, re.MULTILINE)
     if m_url:
         info["appimage_runtime_url"] = m_url.group(1).strip()
@@ -190,32 +208,43 @@ def parse_ci_ffmpeg(path: pathlib.Path) -> dict[str, str]:
     return info
 
 
-def parse_ffmpeg_from_zonda(zonda_bin: str) -> dict[str, Any] | None:
+def parse_ffmpeg_from_zonda(zonda_bin: str) -> dict[str, Any]:
+    """Queries linked FFmpeg info from an explicit zonda binary; fails closed on error."""
+    clean_env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": "/nonexistent",
+        "LC_ALL": "C",
+    }
     try:
         res = subprocess.run(
             [zonda_bin, "doctor", "--json"],
             capture_output=True,
             text=True,
+            env=clean_env,
             timeout=15,
             check=False,
         )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise AuditError(f"failed to execute --zonda-bin `{zonda_bin}`: {exc}") from exc
+    if res.returncode != 0:
+        raise AuditError(
+            f"--zonda-bin `{zonda_bin} doctor --json` exited {res.returncode}: {res.stderr.strip()}"
+        )
     if not res.stdout.strip():
-        return None
+        raise AuditError(f"--zonda-bin `{zonda_bin} doctor --json` produced empty output")
     try:
         data = json.loads(res.stdout)
-    except json.JSONDecodeError:
-        return None
+    except json.JSONDecodeError as exc:
+        raise AuditError(f"--zonda-bin `{zonda_bin} doctor --json` emitted invalid JSON: {exc}") from exc
     ff = data.get("ffmpeg")
-    if isinstance(ff, dict) and ff.get("linked_version"):
-        return {
-            "source": "linked_binary (zonda doctor)",
-            "version": str(ff.get("linked_version", "")),
-            "license_string": str(ff.get("linked_license", "")),
-            "configuration": str(ff.get("linked_configuration", "")),
-        }
-    return None
+    if not isinstance(ff, dict) or not ff.get("linked_version"):
+        raise AuditError(f"--zonda-bin `{zonda_bin} doctor --json` did not report ffmpeg.linked_version")
+    return {
+        "source": "linked_binary (zonda doctor)",
+        "version": str(ff.get("linked_version", "")),
+        "license_string": str(ff.get("linked_license", "")),
+        "configuration": str(ff.get("linked_configuration", "")),
+    }
 
 
 def parse_ffmpeg_from_cli(ffmpeg_bin: str) -> dict[str, Any] | None:
@@ -250,13 +279,25 @@ def parse_ffmpeg_from_cli(ffmpeg_bin: str) -> dict[str, Any] | None:
     }
 
 
-def classify_ffmpeg_flags(configuration: str, license_string: str = "") -> dict[str, Any]:
+def normalize_so_stem(filename: str) -> str:
+    base = filename
+    if ".so" in base:
+        base = base.split(".so", 1)[0]
+    if base.startswith("lib"):
+        base = base[3:]
+    return base
+
+
+def classify_ffmpeg_flags(
+    configuration: str,
+    license_string: str = "",
+    staged_libs: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     tokens = configuration.split()
     enable_gpl = "--enable-gpl" in tokens
     enable_version3 = "--enable-version3" in tokens
     enable_nonfree = "--enable-nonfree" in tokens
 
-    # Also detect nonfree/gpl triggers from license_string if configuration was empty/abbreviated.
     lic_low = license_string.lower()
     if "nonfree" in lic_low or "unredistributable" in lic_low:
         enable_nonfree = True
@@ -271,22 +312,42 @@ def classify_ffmpeg_flags(configuration: str, license_string: str = "") -> dict[
     gpl_triggers = sorted(t for t in tokens if t in GPL_FLAGS)
     version3_triggers = sorted(t for t in tokens if t in VERSION3_FLAGS)
     nonfree_triggers = sorted(t for t in tokens if t in NONFREE_FLAGS)
+
+    # Also enforce license triggers from any actually staged shared libraries in stage/lib/.
+    for lib in staged_libs or []:
+        stem = normalize_so_stem(str(lib.get("filename", "")))
+        if stem in NONFREE_SO_STEMS:
+            nonfree_triggers.append(f"staged:{lib['filename']}")
+        if stem in GPL_SO_STEMS:
+            gpl_triggers.append(f"staged:{lib['filename']}")
+        if stem in VERSION3_SO_STEMS:
+            version3_triggers.append(f"staged:{lib['filename']}")
+
+    gpl_triggers = sorted(set(gpl_triggers))
+    version3_triggers = sorted(set(version3_triggers))
+    nonfree_triggers = sorted(set(nonfree_triggers))
+
+    effective_gpl = enable_gpl or bool(gpl_triggers)
+    effective_version3 = enable_version3 or bool(version3_triggers)
+    effective_nonfree = enable_nonfree or bool(nonfree_triggers)
+
     enabled_libs = sorted(
         t.removeprefix("--enable-")
         for t in tokens
-        if t.startswith("--enable-lib") or t in {"--enable-zlib", "--enable-bzlib", "--enable-lzma", "--enable-gnutls", "--enable-openssl"}
+        if t.startswith("--enable-lib")
+        or t in {"--enable-zlib", "--enable-bzlib", "--enable-lzma", "--enable-gnutls", "--enable-openssl"}
     )
 
-    if enable_nonfree or nonfree_triggers:
+    if effective_nonfree:
         tier = "nonfree"
         effective_license = "NONFREE (unredistributable)"
-    elif enable_gpl and enable_version3:
+    elif effective_gpl and effective_version3:
         tier = "gplv3"
         effective_license = "GPL-3.0-or-later"
-    elif enable_gpl:
+    elif effective_gpl:
         tier = "gplv2"
         effective_license = "GPL-2.0-or-later"
-    elif enable_version3:
+    elif effective_version3:
         tier = "lgplv3"
         effective_license = "LGPL-3.0-or-later"
     else:
@@ -296,9 +357,9 @@ def classify_ffmpeg_flags(configuration: str, license_string: str = "") -> dict[
     return {
         "tier": tier,
         "effective_license": effective_license,
-        "enable_gpl": enable_gpl,
-        "enable_version3": enable_version3,
-        "enable_nonfree": enable_nonfree,
+        "enable_gpl": effective_gpl,
+        "enable_version3": effective_version3,
+        "enable_nonfree": effective_nonfree,
         "gpl_triggers": gpl_triggers,
         "version3_triggers": version3_triggers,
         "nonfree_triggers": nonfree_triggers,
@@ -307,39 +368,37 @@ def classify_ffmpeg_flags(configuration: str, license_string: str = "") -> dict[
     }
 
 
-def normalize_so_stem(filename: str) -> str:
-    # e.g. libavcodec.so.63 -> avcodec, libopencore-amrnb.so.0 -> opencore-amrnb
-    base = filename
-    if ".so" in base:
-        base = base.split(".so", 1)[0]
-    if base.startswith("lib"):
-        base = base[3:]
-    return base
-
-
-def inspect_staged_libs(stage_dir: pathlib.Path | None) -> list[dict[str, str]]:
+def inspect_staged_libs(stage_dir: pathlib.Path | None) -> tuple[list[dict[str, Any]], list[str]]:
     if stage_dir is None:
-        return []
+        return [], []
     lib_dir = stage_dir / "lib"
     if not lib_dir.is_dir():
-        return []
-    entries: list[dict[str, str]] = []
+        return [], []
+    entries: list[dict[str, Any]] = []
+    unmapped: list[str] = []
     for path in sorted(lib_dir.iterdir(), key=lambda p: p.name):
         if not path.is_file():
             continue
         stem = normalize_so_stem(path.name)
-        component, lic = KNOWN_LIB_LICENSES.get(
-            stem, (stem, "System/upstream transitive library (inspect distro package metadata)")
-        )
+        known = KNOWN_LIB_LICENSES.get(stem)
+        if known is not None:
+            component, lic = known
+            mapped = True
+        else:
+            component = stem
+            lic = "UNMAPPED — add explicit license entry in packaging/linux/audit-licenses.py"
+            mapped = False
+            unmapped.append(path.name)
         entries.append(
             {
                 "filename": path.name,
                 "component": component,
                 "license": lic,
+                "mapped": mapped,
                 "sha256": sha256_file(path),
             }
         )
-    return entries
+    return entries, unmapped
 
 
 def inspect_fonts(repo_root: pathlib.Path) -> list[dict[str, str]]:
@@ -383,22 +442,45 @@ def inspect_vendored_packages(repo_root: pathlib.Path) -> dict[str, Any]:
     }
 
 
-def evaluate_adr_0004(
+def validate_decision_file(repo_root: pathlib.Path, adr_filename: str) -> tuple[bool, str]:
+    """Validates that `adr_filename` is a safe single filename inside `docs/adr/` and NOT the deferring doc."""
+    if not adr_filename:
+        return False, ""
+    if (
+        "/" in adr_filename
+        or "\\" in adr_filename
+        or ".." in adr_filename
+        or "\x00" in adr_filename
+        or adr_filename.startswith(".")
+    ):
+        return False, f"invalid decision filename `{adr_filename}` (must be a bare filename under docs/adr/)"
+    if adr_filename == DEFERRING_LICENCE_ADR:
+        return (
+            False,
+            f"`{DEFERRING_LICENCE_ADR}` defers the licensing decision; a distinct follow-up decision document is required",
+        )
+    adr_dir = (repo_root / "docs" / "adr").resolve()
+    candidate = (adr_dir / adr_filename).resolve()
+    if candidate.parent != adr_dir or not candidate.is_file():
+        return False, f"decision file `docs/adr/{adr_filename}` does not exist"
+    return True, ""
+
+
+def evaluate_licensing_gate(
     ff_class: dict[str, Any],
     repo_root: pathlib.Path,
     adr_filename: str,
 ) -> dict[str, Any]:
-    adr_path = (repo_root / "docs" / "adr" / adr_filename) if adr_filename else None
-    adr_decided = bool(adr_filename and adr_path and adr_path.is_file())
+    adr_decided, rejection_reason = validate_decision_file(repo_root, adr_filename)
     tier = ff_class["tier"]
 
     if tier == "nonfree":
         return {
             "status": "conflict_nonfree",
             "publish_allowed": False,
-            "adr_file": adr_filename,
+            "adr_file": "",
             "summary": (
-                "CONFLICT WITH ADR-0004: FFmpeg was built with --enable-nonfree or a nonfree codec "
+                "CONFLICT: FFmpeg includes --enable-nonfree or a nonfree codec/library "
                 f"({', '.join(ff_class['nonfree_triggers']) or 'nonfree'}). "
                 "Nonfree FFmpeg binaries are not redistributable. Maintainer action required."
             ),
@@ -416,6 +498,7 @@ def evaluate_adr_0004(
                     f"distribution terms governed by docs/adr/{adr_filename}."
                 ),
             }
+        reason_note = f" ({rejection_reason})" if rejection_reason else ""
         return {
             "status": "conflict_adr_0004_pending",
             "publish_allowed": False,
@@ -423,10 +506,10 @@ def evaluate_adr_0004(
             "summary": (
                 "CONFLICT / PENDING MAINTAINER DECISION (docs/adr/0004-ffmpeg-packaging-and-licensing.md): "
                 f"This FFmpeg build is {ff_class['effective_license']} "
-                f"(flags: {', '.join(ff_class['gpl_triggers'] + ff_class['version3_triggers'])}). "
-                "ADR-0004 requires a follow-up maintainer ADR choosing Option A (GPL + corresponding source offer), "
+                f"(triggers: {', '.join(ff_class['gpl_triggers'] + ff_class['version3_triggers'])}){reason_note}. "
+                "A follow-up maintainer decision choosing Option A (GPL + corresponding source offer), "
                 "Option B (LGPL + OpenH264 / hardware encoders), or Option C (hybrid LGPL decode + external ffmpeg encode) "
-                "and setting FFMPEG_LICENCE_ADR in .github/workflows/release-bundle.yml before public binary distribution."
+                "must be named in FFMPEG_LICENCE_ADR in .github/workflows/release-bundle.yml before public binary distribution."
             ),
         }
 
@@ -441,13 +524,14 @@ def evaluate_adr_0004(
             ),
         }
 
+    reason_note = f" ({rejection_reason})" if rejection_reason else ""
     return {
         "status": "lgpl_pending_adr_0004",
         "publish_allowed": False,
         "adr_file": "",
         "summary": (
-            f"FFmpeg build is {ff_class['effective_license']} (no GPL/nonfree flags), "
-            "but docs/adr/0004-ffmpeg-packaging-and-licensing.md still requires a maintainer follow-up ADR "
+            f"FFmpeg build is {ff_class['effective_license']} (no GPL/nonfree flags){reason_note}, "
+            "but docs/adr/0004-ffmpeg-packaging-and-licensing.md still requires a follow-up maintainer decision "
             "named in FFMPEG_LICENCE_ADR before public binary publication."
         ),
     }
@@ -455,22 +539,22 @@ def evaluate_adr_0004(
 
 def render_markdown(manifest: dict[str, Any]) -> str:
     ff = manifest["ffmpeg"]
-    adr = manifest["adr_0004"]
+    gate = manifest["adr_0004"]
     lines: list[str] = [
         "# Zonda Linux Release License Manifest",
         "",
         "Complete license inventory of every component shipped in this Zonda Linux release bundle.",
         "",
-        "## 1. FFmpeg Build & ADR-0004 Licensing Status",
+        "## 1. FFmpeg Build & Distribution Licensing Status",
         "",
         f"- **Version:** `{ff['version'] or 'unknown'}`",
         f"- **Inspection source:** `{ff['source']}`",
         f"- **Effective license tier:** `{ff['classification']['effective_license']}` (`{ff['classification']['tier']}`)",
-        f"- **GPL enabled (`--enable-gpl`):** `{ff['classification']['enable_gpl']}`",
-        f"- **Version 3 enabled (`--enable-version3`):** `{ff['classification']['enable_version3']}`",
-        f"- **Nonfree enabled (`--enable-nonfree`):** `{ff['classification']['enable_nonfree']}`",
-        f"- **ADR-0004 status:** `{adr['status']}`",
-        f"- **Maintainer note:** {adr['summary']}",
+        f"- **GPL enabled (`--enable-gpl` / GPL libs):** `{ff['classification']['enable_gpl']}`",
+        f"- **Version 3 enabled (`--enable-version3` / v3 libs):** `{ff['classification']['enable_version3']}`",
+        f"- **Nonfree enabled (`--enable-nonfree` / nonfree libs):** `{ff['classification']['enable_nonfree']}`",
+        f"- **Licensing gate status:** `{gate['status']}`",
+        f"- **Maintainer note:** {gate['summary']}",
         "",
         "### Enabled FFmpeg External Libraries",
         "",
@@ -478,7 +562,10 @@ def render_markdown(manifest: dict[str, Any]) -> str:
     if ff["classification"]["enabled_libs"]:
         for lib in ff["classification"]["enabled_libs"]:
             stem = lib.removeprefix("lib")
-            comp, lic = KNOWN_LIB_LICENSES.get(stem, (lib, "See upstream library license"))
+            comp, lic = KNOWN_LIB_LICENSES.get(
+                stem,
+                KNOWN_LIB_LICENSES.get(lib, (lib, "UNMAPPED — update packaging/linux/audit-licenses.py")),
+            )
             lines.append(f"- `{lib}` ({comp}): {lic}")
     else:
         lines.append("- *(none parsed)*")
@@ -535,6 +622,19 @@ def render_markdown(manifest: dict[str, Any]) -> str:
     else:
         lines.append("*(No staged `lib/` directory inspected in this run.)*")
 
+    if manifest["unmapped_shared_libs"]:
+        lines.extend(
+            [
+                "",
+                "### Unmapped Bundled Shared Libraries",
+                "",
+                "The following staged shared libraries lack an explicit license mapping in `packaging/linux/audit-licenses.py`:",
+                "",
+            ]
+        )
+        for name in manifest["unmapped_shared_libs"]:
+            lines.append(f"- `{name}`")
+
     lines.extend(
         [
             "",
@@ -547,7 +647,7 @@ def render_markdown(manifest: dict[str, Any]) -> str:
             "- `LICENSE-OFL-1.1.txt` — SIL Open Font License 1.1 (Liberation Fonts)",
             "- `LICENSE-Noto-COLRv1.txt` — SIL Open Font License 1.1 (Noto Color Emoji)",
             "- `LICENSES-MANIFEST.md` / `LICENSES-MANIFEST.json` — This generated manifest",
-            "- `FFMPEG-BUILD-INFO.txt` — Exact FFmpeg build flags and ADR-0004 status",
+            "- `FFMPEG-BUILD-INFO.txt` — Exact FFmpeg build flags and licensing gate status",
             "",
         ]
     )
@@ -556,7 +656,7 @@ def render_markdown(manifest: dict[str, Any]) -> str:
 
 def render_ffmpeg_info(manifest: dict[str, Any]) -> str:
     ff = manifest["ffmpeg"]
-    adr = manifest["adr_0004"]
+    gate = manifest["adr_0004"]
     return "\n".join(
         [
             f"ffmpeg_version={ff['version']}",
@@ -567,9 +667,9 @@ def render_ffmpeg_info(manifest: dict[str, Any]) -> str:
             f"enable_version3={str(ff['classification']['enable_version3']).lower()}",
             f"enable_nonfree={str(ff['classification']['enable_nonfree']).lower()}",
             f"enabled_libs={','.join(ff['classification']['enabled_libs'])}",
-            f"adr_0004_status={adr['status']}",
-            f"adr_0004_file={adr['adr_file']}",
-            f"adr_0004_summary={adr['summary']}",
+            f"adr_0004_status={gate['status']}",
+            f"adr_0004_file={gate['adr_file']}",
+            f"adr_0004_summary={gate['summary']}",
             f"configuration={ff['configuration']}",
             "",
         ]
@@ -597,25 +697,32 @@ def build_manifest(
             "license_string": ffmpeg_license_str or "",
             "configuration": ffmpeg_config,
         }
-    if ff_raw is None and zonda_bin:
+    elif zonda_bin:
+        # Fail closed when --zonda-bin is explicitly requested: never silently fall back.
         ff_raw = parse_ffmpeg_from_zonda(zonda_bin)
-    if ff_raw is None and ffmpeg_bin:
-        ff_raw = parse_ffmpeg_from_cli(ffmpeg_bin)
-    if ff_raw is None:
-        ff_raw = {
-            "source": "ci_setup_action (.github/actions/setup/action.yml)",
-            "version": ci_ff["version"],
-            "license_string": "",
-            "configuration": ci_ff["configuration"],
-        }
+    else:
+        if ffmpeg_bin:
+            ff_raw = parse_ffmpeg_from_cli(ffmpeg_bin)
+        if ff_raw is None:
+            ff_raw = {
+                "source": "ci_setup_action (.github/actions/setup/action.yml)",
+                "version": ci_ff["version"],
+                "license_string": "",
+                "configuration": ci_ff["configuration"],
+            }
 
-    ff_class = classify_ffmpeg_flags(ff_raw["configuration"], ff_raw.get("license_string", ""))
+    bundled_libs, unmapped_libs = inspect_staged_libs(stage_dir)
+    ff_class = classify_ffmpeg_flags(
+        ff_raw["configuration"],
+        ff_raw.get("license_string", ""),
+        staged_libs=bundled_libs,
+    )
     adr_file = (
         ffmpeg_licence_adr_override
         if ffmpeg_licence_adr_override is not None
         else wf["ffmpeg_licence_adr"]
     )
-    adr_status = evaluate_adr_0004(ff_class, repo_root, adr_file)
+    gate_status = evaluate_licensing_gate(ff_class, repo_root, adr_file)
 
     hb_build = parse_shell_var(repo_root / "tools" / "fetch-harfbuzz", "BUILD")
     hb_version = hb_build.split("-", 1)[0] if hb_build else ""
@@ -632,7 +739,7 @@ def build_manifest(
             "ci_pinned_sha256": ci_ff["sha256"],
             "classification": ff_class,
         },
-        "adr_0004": adr_status,
+        "adr_0004": gate_status,
         "harfbuzz": {
             "version": hb_version,
             "build": hb_build,
@@ -659,7 +766,8 @@ def build_manifest(
         },
         "fonts": inspect_fonts(repo_root),
         "vendored": inspect_vendored_packages(repo_root),
-        "bundled_shared_libs": inspect_staged_libs(stage_dir),
+        "bundled_shared_libs": bundled_libs,
+        "unmapped_shared_libs": unmapped_libs,
     }
 
 
@@ -668,31 +776,35 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo-root", type=pathlib.Path, default=pathlib.Path(__file__).resolve().parents[2])
     parser.add_argument("--stage-dir", type=pathlib.Path, default=None)
     parser.add_argument("--out-dir", type=pathlib.Path, default=None)
-    parser.add_argument("--zonda-bin", default=None, help="Optional staged zonda binary to query linked FFmpeg")
+    parser.add_argument("--zonda-bin", default=None, help="Staged zonda binary to query linked FFmpeg (fails closed)")
     parser.add_argument("--ffmpeg-bin", default="ffmpeg", help="Fallback ffmpeg CLI binary (empty string to skip)")
-    parser.add_argument("--ffmpeg-config", default=None, help="Explicit FFmpeg configure flags string (for testing)")
+    parser.add_argument("--ffmpeg-config", default=None, help="Explicit FFmpeg configure flags string")
     parser.add_argument("--ffmpeg-version", default=None, help="Explicit FFmpeg version string (with --ffmpeg-config)")
-    parser.add_argument("--ffmpeg-license", default=None, help="Explicit FFmpeg avutil_license() string (with --ffmpeg-config)")
+    parser.add_argument("--ffmpeg-license", default=None, help="Explicit FFmpeg avutil_license() string")
     parser.add_argument("--ffmpeg-licence-adr", default=None, help="Override FFMPEG_LICENCE_ADR filename in docs/adr/")
     parser.add_argument(
         "--strict-publish",
         action="store_true",
-        help="Exit non-zero (2) if ADR-0004 maintainer decision is still pending",
+        help="Exit non-zero (2) if the FFmpeg maintainer licensing decision is still pending",
     )
     parser.add_argument("--json", action="store_true", help="Print JSON manifest to stdout")
     args = parser.parse_args(argv)
 
     repo_root = args.repo_root.resolve()
-    manifest = build_manifest(
-        repo_root=repo_root,
-        stage_dir=args.stage_dir.resolve() if args.stage_dir else None,
-        ffmpeg_config=args.ffmpeg_config,
-        ffmpeg_version=args.ffmpeg_version,
-        ffmpeg_license_str=args.ffmpeg_license,
-        ffmpeg_bin=args.ffmpeg_bin or None,
-        zonda_bin=args.zonda_bin,
-        ffmpeg_licence_adr_override=args.ffmpeg_licence_adr,
-    )
+    try:
+        manifest = build_manifest(
+            repo_root=repo_root,
+            stage_dir=args.stage_dir.resolve() if args.stage_dir else None,
+            ffmpeg_config=args.ffmpeg_config,
+            ffmpeg_version=args.ffmpeg_version,
+            ffmpeg_license_str=args.ffmpeg_license,
+            ffmpeg_bin=args.ffmpeg_bin or None,
+            zonda_bin=args.zonda_bin,
+            ffmpeg_licence_adr_override=args.ffmpeg_licence_adr,
+        )
+    except AuditError as exc:
+        print(f"license-audit: error: {exc}", file=sys.stderr)
+        return 1
 
     md = render_markdown(manifest)
     ff_txt = render_ffmpeg_info(manifest)
@@ -700,21 +812,31 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.out_dir:
         args.out_dir.mkdir(parents=True, exist_ok=True)
-        (args.out_dir / "LICENSES-MANIFEST.md").write_text(md, encoding="utf-8")
-        (args.out_dir / "LICENSES-MANIFEST.json").write_text(js, encoding="utf-8")
-        (args.out_dir / "FFMPEG-BUILD-INFO.txt").write_text(ff_txt, encoding="utf-8")
+        for name, body in (
+            ("LICENSES-MANIFEST.md", md),
+            ("LICENSES-MANIFEST.json", js),
+            ("FFMPEG-BUILD-INFO.txt", ff_txt),
+        ):
+            target = args.out_dir / name
+            target.write_text(body, encoding="utf-8")
+            target.chmod(0o644)
 
     if args.json:
         sys.stdout.write(js)
     else:
-        adr = manifest["adr_0004"]
+        gate = manifest["adr_0004"]
         ff = manifest["ffmpeg"]
         print(
             f"license-audit: FFmpeg {ff['version']} [{ff['classification']['effective_license']}] "
-            f"(source: {ff['source']}, adr_0004: {adr['status']})"
+            f"(source: {ff['source']}, gate: {gate['status']})"
         )
-        if not adr["publish_allowed"]:
-            print(f"license-audit: {adr['summary']}", file=sys.stderr)
+        if manifest["unmapped_shared_libs"]:
+            print(
+                f"license-audit: warning: unmapped staged shared libraries: {', '.join(manifest['unmapped_shared_libs'])}",
+                file=sys.stderr,
+            )
+        if not gate["publish_allowed"]:
+            print(f"license-audit: {gate['summary']}", file=sys.stderr)
 
     status = manifest["adr_0004"]["status"]
     if status == "conflict_nonfree":

@@ -14,24 +14,34 @@ Run automatically by `packaging/linux/stage-bundle.sh` into `<stage>/share/doc/z
   and its configure flags (`--enable-gpl`, `--enable-version3`, `--enable-nonfree`, codec libraries),
   bundled shared libraries, fonts (`Noto-COLRv1.ttf`, `Liberation*.ttf`), HarfBuzz (`13.0.0` + patch),
   `wgpu-native` (`v29.0.1.1`), Blood runtime and vendored packages, and AppImage `type2-runtime`.
-- `FFMPEG-BUILD-INFO.txt` — machine-parseable FFmpeg version, effective license tier, flags, and ADR-0004 status.
-- Refuses any `--enable-nonfree` build (exit 1).
+- `FFMPEG-BUILD-INFO.txt` — machine-parseable FFmpeg version, effective license tier, flags, and licensing status.
+- Refuses any `--enable-nonfree` build or staged nonfree library (e.g. `libfdk-aac.so.*`) with exit 1,
+  and fails closed if `--zonda-bin` inspection fails.
 - Reports any conflict with `docs/adr/0004-ffmpeg-packaging-and-licensing.md` (e.g., GPLv3+ CI FFmpeg without a
-  maintainer follow-up ADR in `FFMPEG_LICENCE_ADR`) to the maintainer instead of silently deciding it.
+  distinct follow-up maintainer ADR in `FFMPEG_LICENCE_ADR`) to the maintainer instead of silently deciding it.
 
-### 2. Reproducible Packaging Check (`packaging/linux/verify-reproducible.sh`)
+### 2. Reproducible Packaging & Build Check (`packaging/linux/verify-reproducible.sh`)
 
 ```bash
-# Full double-compile + double-stage check from the same commit:
+# Full double-compile + double-stage check from the same commit (runs locally or on dedicated runners):
 packaging/linux/verify-reproducible.sh --runtime /path/to/runtime-x86_64
 
-# Packaging-only check (reuses prebuilt out/ binaries, runs in seconds):
+# Packaging-only check (used in CI to stay within the 60-minute release job budget):
 packaging/linux/verify-reproducible.sh --skip-compile --bin-dir out --runtime /path/to/runtime-x86_64
 ```
 
-Uses a fixed `SOURCE_DATE_EPOCH` (defaulting to the `HEAD` commit timestamp), GNU tar with sorted entries,
-numeric `0:0` ownership, single-threaded `zstd -T1`, and deterministic `mksquashfs -processors 1 -mkfs-time -all-time`.
-If any file differs across the two passes, the script reports the exact file, byte offset, and ELF note diff.
+- **Why CI uses `--skip-compile`:** Compiling `zondad`, `zonda_cli`, and `zonda_ui` in release mode twice
+  inside one runner job would double release wall time past the 60-minute job timeout. CI therefore verifies
+  bit-for-bit packaging determinism (`stage-bundle.sh` + `build-appimage.sh` + `audit-licenses.py`) on every
+  release run, while full double-compile verification is run via `verify-reproducible.sh` without `--skip-compile`.
+- **Empirical double-compile result (`zonda_cli.main`):** Compiling `zonda_cli.main --release` twice from
+  scratch in two isolated `BLOOD_DB` build stores on the same commit produced bit-for-bit identical ELF
+  binaries (matching SHA-256).
+- **Determinism guarantees:** Fixed `SOURCE_DATE_EPOCH` (defaulting to `HEAD` commit timestamp), `umask 0022`
+  plus explicit directory/file mode normalization (`0755`/`0644`), GNU tar with sorted entries and `0:0`
+  numeric ownership, single-threaded `zstd -T1`, and deterministic `mksquashfs -processors 1 -mkfs-time -all-time`.
+  If any file differs across the two passes (or exists only in one pass), `verify-reproducible.sh` reports the
+  exact path, byte offset, and ELF note diff.
 
 ### 3. Clean-Container Smoke Test (`packaging/linux/test-containers.sh`)
 
@@ -43,15 +53,16 @@ packaging/linux/test-containers.sh \
 ```
 
 Runs inside clean Ubuntu (`ubuntu:26.04`), Fedora (`fedora:44`), and Arch (`archlinux:latest`) containers
-matching ADR-0009's glibc 2.43 baseline, with **only** minimal runtime desktop libraries installed (no FFmpeg,
-no compilers, no `-dev`/`-devel` packages, no host `$HOME`). Verifies:
+matching the glibc 2.43 baseline (`docs/blood/adr/0009-linux-bundles.md`), with **only** minimal runtime
+desktop libraries installed (no FFmpeg, no compilers, no `-dev`/`-devel` packages, no host `$HOME`). Verifies:
 
 - Archive installation (`install-linux.sh`), binary startup (`zonda --version`, `zonda doctor --json`,
   `zonda doctor --report`, `zondad --help`, `zonda-ui --help`), and clean uninstallation.
 - AppImage startup (`APPIMAGE_EXTRACT_AND_RUN=1`) and extracted bundle inspection.
-- `ldd` resolution: zero `not found` libraries and every bundled library resolves from `$ORIGIN/../lib`.
+- `ldd` resolution: zero `not found` libraries on binaries and bundled `.so` files (checking sibling bundled
+  libs with `LD_LIBRARY_PATH=<bundle>/lib`) and every bundled library resolves from `$ORIGIN/../lib`.
 - `readelf -d`: `DT_RPATH=$ORIGIN/../lib` on binaries, empty RPATH/RUNPATH on bundled libraries.
-- Zero developer/host paths in staged metadata, docs, or `zonda doctor --report` output.
+- Zero developer/host paths in staged metadata, docs, ELF binary strings, or `zonda doctor --report` output.
 - Complete third-party notices and license manifest present in `share/doc/zonda-ui/`.
 
 ---

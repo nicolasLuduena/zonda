@@ -5,6 +5,7 @@
 #
 # The AppImage does not update itself.
 set -euo pipefail
+umask 0022
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
@@ -97,7 +98,10 @@ exec "${HERE}/usr/bin/zonda-ui" "$@"
 EOF
 chmod 0755 "${APPDIR}/AppRun"
 
-# Normalize mtimes across the AppDir for bit-for-bit reproducible SquashFS output.
+# Normalize directory modes, file modes, and mtimes across AppDir regardless of host umask.
+find "${APPDIR}" -type d -exec chmod 0755 {} +
+find "${APPDIR}" -type f -perm -0100 -exec chmod 0755 {} +
+find "${APPDIR}" -type f ! -perm -0100 -exec chmod 0644 {} +
 find "${APPDIR}" -exec touch -h -d "@${SOURCE_DATE_EPOCH_ARG}" {} +
 
 SQUASH_IMG="${WORK_DIR}/appdir.squashfs"
@@ -119,6 +123,13 @@ mkdir -p "$(dirname "${OUT_PATH}")"
 cat "${RUNTIME_BIN}" "${SQUASH_IMG}" > "${OUT_PATH}"
 chmod 0755 "${OUT_PATH}"
 
+# Handle relative --out paths without a slash (e.g. `--out Zonda.AppImage`) when executing.
+if [[ "${OUT_PATH}" == */* ]]; then
+  OUT_EXEC="${OUT_PATH}"
+else
+  OUT_EXEC="./${OUT_PATH}"
+fi
+
 # Verify ELF64 magic + SquashFS `hsqs` magic right after the ELF runtime.
 RUNTIME_SIZE="$(stat -c '%s' "${RUNTIME_BIN}")"
 HSQS_MAGIC="$(dd if="${OUT_PATH}" bs=1 skip="${RUNTIME_SIZE}" count=4 2>/dev/null)"
@@ -130,10 +141,10 @@ fi
 # The app starts from the AppImage: unpacked, which works without FUSE, and mounted where FUSE is there.
 EXTRACT_TMP="${WORK_DIR}/extract-check"
 mkdir -p "${EXTRACT_TMP}"
-env -u LD_LIBRARY_PATH APPIMAGE_EXTRACT_AND_RUN=1 TMPDIR="${EXTRACT_TMP}" "${OUT_PATH}" --help >/dev/null
+env -u LD_LIBRARY_PATH APPIMAGE_EXTRACT_AND_RUN=1 TMPDIR="${EXTRACT_TMP}" "${OUT_EXEC}" --help >/dev/null
 echo "Verified that the AppImage starts (extract-and-run)"
 if [[ -r /dev/fuse && -w /dev/fuse ]]; then
-  if env -u LD_LIBRARY_PATH -u APPIMAGE_EXTRACT_AND_RUN "${OUT_PATH}" --help >/dev/null 2>&1; then
+  if env -u LD_LIBRARY_PATH -u APPIMAGE_EXTRACT_AND_RUN "${OUT_EXEC}" --help >/dev/null 2>&1; then
     echo "Verified that the AppImage starts (FUSE)"
   else
     echo "Note: /dev/fuse present but FUSE mount unavailable in this environment; extract-and-run verified."

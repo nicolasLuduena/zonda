@@ -11,6 +11,7 @@
 #   share/doc/zonda-ui/                   (notices, Blood & font licences, LICENSES-MANIFEST.{md,json},
 #                                          FFMPEG-BUILD-INFO.txt, and LICENSE-FFMPEG.txt with --ffmpeg-license)
 set -euo pipefail
+umask 0022
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
@@ -34,7 +35,7 @@ Usage: stage-bundle.sh [options]
   --expected-version <ver>     Fail unless the staged `zonda --version` reports this version
   --max-glibc <ver>            Fail when a staged file needs a newer glibc than this
   --source-date-epoch <epoch>  Timestamp for reproducible archive packing (default: SOURCE_DATE_EPOCH or git HEAD commit time)
-  --strict-licenses            Fail if ADR-0004 maintainer licensing decision is still pending
+  --strict-licenses            Fail if the FFmpeg maintainer licensing decision is still pending
 EOF
 }
 
@@ -169,7 +170,7 @@ fi
 "${STAGE_DIR}/bin/zondad" --help >/dev/null || die "bin/zondad does not start"
 "${STAGE_DIR}/bin/zonda-ui" --help >/dev/null || die "bin/zonda-ui does not start"
 
-# 7. Generate complete deterministic license manifest (including exact FFmpeg build & ADR-0004 status).
+# 7. Generate complete deterministic license manifest (including exact FFmpeg build and licensing status).
 audit_args=(
   --repo-root "${REPO_ROOT}"
   --stage-dir "${STAGE_DIR}"
@@ -193,7 +194,9 @@ if [[ -n "${HOME:-}" && "${HOME}" != "/" ]]; then
   fi
 fi
 
-# Normalize mtimes so both the staged directory and any downstream AppImage/archive are deterministic.
+# Normalize directory permissions and file mtimes regardless of host umask for reproducible packing.
+find "${STAGE_DIR}" -type d -exec chmod 0755 {} +
+chmod 0644 "${DOC_DIR}"/*
 find "${STAGE_DIR}" -exec touch -h -d "@${SOURCE_DATE_EPOCH_ARG}" {} +
 
 echo "Staged Linux x64 bundle at ${STAGE_DIR} ($(find "${stage_lib}" -type f | wc -l) libraries, $(du -sh "${STAGE_DIR}" | cut -f1), epoch=${SOURCE_DATE_EPOCH_ARG})"

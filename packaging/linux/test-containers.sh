@@ -6,12 +6,13 @@
 #   - Any shared library is missing (`ldd` reports `not found`).
 #   - Any bundled library resolves from the system instead of `$ORIGIN/../lib`.
 #   - Any binary or bundled library carries an unexpected RPATH/RUNPATH.
-#   - Any developer/host path appears in staged metadata, docs, desktop files, or doctor reports.
+#   - Any developer/host path appears in staged metadata, docs, desktop files, ELF strings, or doctor reports.
 #   - Required third-party license notices or manifests are missing.
 #   - The archive installer, zonda/zondad/zonda-ui, zonda doctor, uninstaller, or AppImage fail.
 #
 # See packaging/linux/clean-system-testing.md for what containers cannot verify (tracked in #217).
 set -euo pipefail
+umask 0022
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
@@ -24,7 +25,7 @@ RUNTIME="auto"
 EXPECTED_VERSION=""
 SKIP_PULL=0
 
-# Container images matching ADR-0009's glibc 2.43+ baseline. Override via env vars if needed.
+# Container images matching the glibc 2.43+ Linux bundle baseline. Override via env vars if needed.
 IMG_UBUNTU="${ZONDA_CONTAINER_UBUNTU:-ubuntu:26.04}"
 IMG_FEDORA="${ZONDA_CONTAINER_FEDORA:-fedora:44}"
 IMG_ARCH="${ZONDA_CONTAINER_ARCH:-archlinux:latest}"
@@ -32,13 +33,13 @@ IMG_ARCH="${ZONDA_CONTAINER_ARCH:-archlinux:latest}"
 usage() {
   cat <<'EOF'
 Usage: test-containers.sh --archive <zonda-*.tar.zst> [options]
-  --archive <file>           Path to zonda-<ver>-linux-x64.tar.zst (required)
-  --appimage <file>          Path to Zonda-<ver>-x86_64.AppImage (optional; tested when provided)
-  --installer <file>         Path to install-linux.sh (default: packaging/linux/install.sh)
-  --distros <csv>            Comma-separated distros to test: ubuntu,fedora,arch (default: all three)
+  --archive <file>                Path to zonda-<ver>-linux-x64.tar.zst (required)
+  --appimage <file>               Path to Zonda-<ver>-x86_64.AppImage (optional; tested when provided)
+  --installer <file>              Path to install-linux.sh (default: packaging/linux/install.sh)
+  --distros <csv>                 Comma-separated distros to test: ubuntu,fedora,arch (default: all three)
   --runtime <auto|docker|podman>  Container runtime (default: auto)
-  --expected-version <ver>   Assert `zonda --version` outputs `zonda <ver>`
-  --skip-pull                Do not pull images before running (use local cache only)
+  --expected-version <ver>        Assert `zonda --version` outputs `zonda <ver>`
+  --skip-pull                     Do not pull images before running (use local cache only)
 EOF
 }
 
@@ -76,12 +77,14 @@ fi
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/zonda-container-test.XXXXXX")"
 trap 'rm -rf "${WORK_DIR}"' EXIT
+chmod 0755 "${WORK_DIR}"
 
 RELEASE_MOUNT="${WORK_DIR}/release"
 mkdir -p "${RELEASE_MOUNT}"
-cp "${ARCHIVE}" "${RELEASE_MOUNT}/$(basename "${ARCHIVE}")"
-install -m 0755 "${INSTALLER}" "${RELEASE_MOUNT}/install-linux.sh"
+chmod 0755 "${RELEASE_MOUNT}"
 ARCHIVE_NAME="$(basename "${ARCHIVE}")"
+install -m 0644 "${ARCHIVE}" "${RELEASE_MOUNT}/${ARCHIVE_NAME}"
+install -m 0755 "${INSTALLER}" "${RELEASE_MOUNT}/install-linux.sh"
 APPIMAGE_NAME=""
 if [[ -n "${APPIMAGE}" ]]; then
   APPIMAGE_NAME="$(basename "${APPIMAGE}")"
@@ -125,7 +128,7 @@ case "${DISTRO}" in
       systemd-libs dbus-libs libcurl-minimal pipewire-libs vulkan-loader
     ;;
   arch)
-    pacman -Sy --noconfirm --needed \
+    pacman -Syu --noconfirm --needed \
       ca-certificates tar zstd binutils file \
       wayland libxcb libxkbcommon \
       freetype2 harfbuzz fontconfig \
@@ -191,13 +194,16 @@ check_tree() {
     done < <(ldd "${bpath}")
   done
 
+  # Bundled libraries have RPATH stripped (programs set DT_RPATH=$ORIGIN/../lib), so pass
+  # LD_LIBRARY_PATH="${lib_real}" only to this direct `.so` probe so sibling bundled libs resolve
+  # while any missing system dependency still fails with `=> not found`.
   for libf in "${root}"/lib/*; do
     [[ -f "${libf}" ]] || continue
     local lrpath
     lrpath="$(readelf -d "${libf}" | sed -n 's/.*(\(RPATH\|RUNPATH\)).*\[\(.*\)\]/\2/p')"
     [[ -z "${lrpath}" ]] || die "${label}: $(basename "${libf}") has non-empty RPATH/RUNPATH '${lrpath}'"
-    if ldd "${libf}" 2>/dev/null | grep -Fq "=> not found"; then
-      die "${label}: $(basename "${libf}") has unresolved dependencies: $(ldd "${libf}" | grep -F 'not found')"
+    if LD_LIBRARY_PATH="${lib_real}" ldd "${libf}" 2>/dev/null | grep -Fq "=> not found"; then
+      die "${label}: $(basename "${libf}") has unresolved dependencies: $(LD_LIBRARY_PATH="${lib_real}" ldd "${libf}" | grep -F 'not found')"
     fi
   done
 
@@ -216,14 +222,25 @@ check_tree() {
     [[ -s "${doc}/${req}" ]] || die "${label}: missing or empty license file ${doc}/${req}"
   done
 
-  log "${label}: scanning metadata/docs for developer paths"
-  local dev_pats=("/home/runner" "/__w/" "/.cache/zonda" "/Users/")
+  log "${label}: scanning metadata/docs and binaries for developer paths"
+  local dev_pats=("/home/" "/home/runner" "/__w/" "/.cache/zonda" "/Users/")
   [[ -z "${FORBIDDEN_BUILD_HOME}" || "${FORBIDDEN_BUILD_HOME}" == "/" ]] || dev_pats+=("${FORBIDDEN_BUILD_HOME}")
   [[ -z "${FORBIDDEN_BUILD_REPO}" || "${FORBIDDEN_BUILD_REPO}" == "/" ]] || dev_pats+=("${FORBIDDEN_BUILD_REPO}")
   for pat in "${dev_pats[@]}"; do
     if grep -rnF -- "${pat}" "${root}/share/applications" "${doc}" >/dev/null 2>&1; then
       die "${label}: found developer path '${pat}' in staged metadata/docs"
     fi
+  done
+  local elf_pats=("/home/runner/" "/__w/" "/.cache/zonda")
+  [[ -z "${FORBIDDEN_BUILD_HOME}" || "${FORBIDDEN_BUILD_HOME}" == "/" ]] || elf_pats+=("${FORBIDDEN_BUILD_HOME}")
+  [[ -z "${FORBIDDEN_BUILD_REPO}" || "${FORBIDDEN_BUILD_REPO}" == "/" ]] || elf_pats+=("${FORBIDDEN_BUILD_REPO}")
+  for elf in "${root}"/bin/* "${root}"/lib/*; do
+    [[ -f "${elf}" ]] || continue
+    for pat in "${elf_pats[@]}"; do
+      if strings -n 8 "${elf}" 2>/dev/null | grep -Fq -- "${pat}"; then
+        die "${label}: binary $(basename "${elf}") contains developer path '${pat}'"
+      fi
+    done
   done
 
   log "${label}: running binaries"
