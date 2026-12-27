@@ -1087,3 +1087,53 @@ test "social copy catalog parsing, live evaluation across ok warning overflow, a
         assert es_desk.say(err_key) != err_key
     }
 }
+
+test "inserting a starter template with no active doc preserves notice and refreshes cache when Answer precedes Synced" {
+    let .Ok(cat) = SocialCopyCatalog.from_plugins_json(SAMPLE_SOCIAL_COPY_PLUGINS_JSON) else {
+        assert false
+        return ()
+    }
+    let m0 = sample_mirror("/zonda-tests/sc-empty", 1u64, false, [])?
+    let desk = zonda_ui.Desk.new(zonda_ui.LaunchConfig { locale: .Some("en") }, true)?
+    desk.mirror = .Some(m0)
+    let s = State { catalog: move cat }
+    let out = zonda_ui.Out.new()
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+    hear(mut s, .ProjectChanged, desk, mut out)
+    assert s.editor.active_copy_doc_id() is .None
+
+    // Click 1-click starter template while deliverable has no active Copy Doc.
+    on(
+        mut s,
+        .InsertTemplate {
+            deliverable_id: "deliv-social"
+            template_id: "tiktok-hook-caption"
+            platform_id: "tiktok"
+            template_name: "TikTok Hook & Caption"
+            default_path: "docs/tiktok-caption.md"
+        },
+        desk,
+        mut out,
+        mut cmds,
+    )
+    assert s.pending_select_copy_doc_id == .Some("tiktok-hook-caption")
+
+    // HTTP .Answer arrives BEFORE WS .Synced.
+    hear(mut s, .Answer { tag: REQUEST, result: .Ok("{}") }, desk, mut out)
+    assert s.pending_template_notice is .Some(_)
+
+    // WS .Synced arrives with the newly instantiated Copy Doc -> selects it, preserves notice, refreshes cache!
+    let tpl_body = "# TikTok Hook\n\nSave this! #zonda\n"
+    desk.mirror = .Some(sample_mirror("/zonda-tests/sc-empty", 2u64, false, [
+        ("tiktok-hook-caption", "TikTok Hook & Caption", "docs/tiktok-caption.md", .Some("en"), tpl_body.clone())
+    ])?)
+    hear(mut s, .Synced { ours: true }, desk, mut out)
+    assert s.editor.active_copy_doc_id() == .Some("tiktok-hook-caption")
+    assert s.pending_select_copy_doc_id is .None
+    assert s.pending_template_notice is .None
+    assert s.editor.status_notice() == .Some("Inserted template: TikTok Hook & Caption")
+    assert s.metrics_cache is .Some(c)
+        && c.draft_rev == s.editor.draft_rev()
+        && c.metrics.grapheme_count == count_graphemes(tpl_body)
+        && c.metrics.has_cta
+}

@@ -56,6 +56,8 @@ pub struct State {
     pub metrics_cache: Option<CachedGuideMetrics> = .None
     /// The save that the mirror hasn't shown yet.
     pub saving: Option<PendingSaveNotice> = .None
+    /// Template-inserted notice waiting for `.Synced` to select the newly created doc.
+    pub pending_template_notice: Option<(str, str, str)> = .None
     /// Requests without an answer, oldest first. Send each with the tag `REQUEST`.
     pub requests: Vec<Request> = []
     /// Deliverable and doc that the editor shows (kept synced with `editor` for compatibility).
@@ -213,6 +215,7 @@ priv fn apply_buf_to_editor(mut s: State) {
     if s.editor.draft_content() != next {
         s.editor.set_draft_content(next)
         s.saving = .None
+        s.pending_template_notice = .None
         s.notice = ""
         s.refresh_metrics_cache()
         mark_journal_dirty(mut s)
@@ -429,6 +432,7 @@ priv fn sync_editor(mut s: State, desk: zonda_ui.Desk, force_replace_draft: bool
             s.pending_select_copy_doc_id = .None
             sync_open_pair(mut s)
             bump_doc_buffer(mut s)
+            s.refresh_metrics_cache()
             if s.editor.snapshot_own_unsaved_drafts() != before_snap { mark_journal_dirty(mut s) }
             return
         }
@@ -596,6 +600,7 @@ priv fn trigger_insert_copy_template(
             s.editor.set_status_notice(.None)
             s.notice = ""
             s.saving = .None
+            s.pending_template_notice = .None
             s.pending_select_copy_doc_id = .Some(target_doc_id.clone())
             s.requests.push(.Template {
                 deliverable_id: deliverable_id.clone(),
@@ -676,6 +681,7 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         .Text(act) => out.answer_text(act)
         .SelectDoc(doc_id) => {
             s.pending_select_copy_doc_id = .None
+            s.pending_template_notice = .None
             s.saving = .None
             let .Some(m) = desk.mirror else { return }
             let selected_deliv = desk.layout.selection.selected_deliverable_id.clone()
@@ -785,6 +791,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
     match event {
         .ProjectChanged => {
             s.saving = .None
+            s.pending_template_notice = .None
             s.requests.clear()
             s.pending_select_copy_doc_id = .None
             s.pending_paste = .None
@@ -807,6 +814,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
         .Disconnected => {
             // Keep unsaved drafts intact across daemon disconnects! Only clear in-flight requests.
             s.saving = .None
+            s.pending_template_notice = .None
             s.requests.clear()
             s.pending_select_copy_doc_id = .None
             s.pending_paste = .None
@@ -817,6 +825,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
         }
         .SelectionChanged => {
             s.pending_select_copy_doc_id = .None
+            s.pending_template_notice = .None
             sync_editor(mut s, desk, false)
         }
         .PluginsChanged => request_plugins(mut s, desk, mut out)
@@ -831,6 +840,14 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
                 s.saving = .None
                 s.notice = text.clone()
                 s.editor.set_status_notice(.Some(text))
+            }
+            let tpl_notice = s.pending_template_notice.clone()
+            if tpl_notice is .Some((deliv_id, doc_id, text))
+                && s.editor.is_open(deliv_id, doc_id)
+            {
+                s.pending_template_notice = .None
+                s.notice = text.clone()
+                s.editor.set_status_notice(.Some(text.clone()))
             }
         }
         .Clipboard { tag, text } => {
@@ -880,10 +897,15 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
                                 }
                                 s.open = .Some((deliv_id.clone(), copy_doc_id.clone()))
                             }
-                            if request is .Template { template_name, .. } {
+                            if request is .Template { deliverable_id, copy_doc_id, template_name } {
                                 let notice = desk.say_about("copy-doc-template-inserted-notice", "name", template_name)
-                                s.notice = notice.clone()
-                                s.editor.set_status_notice(.Some(notice))
+                                if s.editor.is_open(deliverable_id, copy_doc_id) {
+                                    s.pending_template_notice = .None
+                                    s.notice = notice.clone()
+                                    s.editor.set_status_notice(.Some(notice))
+                                } else {
+                                    s.pending_template_notice = .Some((deliverable_id.clone(), copy_doc_id.clone(), notice))
+                                }
                             }
                             if !written.is_empty() { mark_journal_dirty(mut s) }
                         }
