@@ -731,6 +731,7 @@ test "transcript_cut_transaction_builder_validates_and_rejects_adversarial_input
         .CannotDeleteAllWords { word_count: 6u32 },
         .NoRemovableRanges,
         .SpanExceedsTimelineDuration,
+        .ClipTrimmedOrRetimed,
         .SharedAcrossCompositions { transcript_id: "tr-en", other_composition_id: "comp-reel-2" },
         .Protocol { reason: "empty label" },
     ]
@@ -1517,4 +1518,91 @@ test "headless transcript viewer: seek, span cut, undo, and Spanish diacritics a
             format_transcript_tree_marker("tr-es", 6u32, .Some(WordSpanSelection.single(3u32)), .Some(es_w3_start))
         )
     }
+}
+
+priv fn ms(n: i64) -> zonda.time.Ticks { zonda.time.Ticks.new(n * 705_600i64) }
+
+/// A film of ten seconds without captions. The media `talk` that was transcribed plays in it once.
+priv fn film_of_talk(timeline_in: zonda.time.Ticks, source_in: zonda.time.Ticks, rate: zonda.time.Rational, as_sound: bool = false) -> (zonda.doc.Project, Map<str, zonda.doc.TranscriptDocument>)
+    fails { zonda.doc.DocError, zonda.time.TimeError } {
+    let (project, _) = build_timed_project_in_memory("Talk", "tr-cap", "en", en_words(), zonda.time.ZERO)?
+    let doc = make_six_word_transcript("tr-talk", "en", en_words(), .Some("talk"))?
+    project.transcripts.clear()
+    project.transcripts.insert("tr-talk", transcript_asset_from_doc(doc)?)
+    let .Some(comp) = project.compositions.lookup("comp-reel") else { assert false; return (move project, Map.new()) }
+    let .Timed { timeline: old } = comp.body else { assert false; return (move project, Map.new()) }
+    let timeline = old.clone()
+    timeline.duration = ms(10_000)
+    let clip = timeline.tracks[0].clips[0].clone()
+    clip.id = "clip-talk"
+    clip.media_id = "talk"
+    clip.timeline_in = timeline_in
+    clip.source_in = source_in
+    clip.playback_rate = rate
+    clip.duration = ms(2_000)
+    timeline.tracks = if as_sound { [] } else { [zonda.doc.Track { id: "track-v", name: "Film", kind: .Video, visible: true, clips: [clip.clone()] }] }
+    if as_sound {
+        project.audio_tracks.insert("comp-reel", [zonda.doc.AudioTrack { id: "track-a", name: "Sound", gain: 1.0f32, clips: [zonda.doc.AudioClip { id: "clip-talk", name: "Talk", media_id: "talk", timeline_in, duration: clip.duration, source_in, playback_rate: rate, gain: 1.0f32 }] }])
+    }
+    project.compositions.insert("comp-reel", zonda.doc.Composition { id: "comp-reel", name: "Launch Reel", body: .Timed { timeline: move timeline } })
+    let docs: Map<str, zonda.doc.TranscriptDocument> = Map.new()
+    docs.insert("tr-talk", move doc)
+    (move project, move docs)
+}
+
+/// The film with the word at `index` picked, and what becomes of cutting it.
+priv fn pick_in(project: zonda.doc.Project, docs: Map<str, zonda.doc.TranscriptDocument>, index: u32) -> Option<(ActiveTranscriptView, Result<zonda.proto.Transaction, TranscriptActionError>)> {
+    let panel = TranscriptPanelState.new()
+    let _ = panel.select_word_span(index, index)
+    let .Some(view) = resolve_active_transcript_view(project, docs, .Some("deliv-timed"), .None, panel) else { return .None }
+    let cut = try build_transcript_cut_transaction(project, docs, "comp-reel", "tr-talk", .DeleteSpans, WordSpanSelection.single(index), view.timeline_offset, "Cut")
+    .Some((move view, move cut))
+}
+
+test "without captions the words are where the clip of their film or sound plays them" {
+    let one = zonda.time.Rational.new(1, 1)?
+    // Two seconds into the film, from 300 ms of the file on. The word is said 500 ms into the file.
+    for as_sound in [false, true] {
+        let (project, docs) = film_of_talk(ms(2_000), ms(300), one, as_sound)?
+        let .Some((view, cut)) = pick_in(project, docs, 3) else { assert false; return }
+        assert view.timeline_offset == ms(1_700)
+        assert word_seek_target_tick(view, 3) == .Some(ms(2_200))
+        assert view.selected_timeline_range == .Some((ms(2_200), ms(2_340)))
+        assert view.can_cut
+        assert cut is .Ok(tx) && tx.commands[0] is .TranscriptCut { timeline_offset: .Some(at), .. } && at == ms(1_700)
+        // This one is trimmed away. A cut would take what plays before the clip.
+        let .Some((gone, refused)) = pick_in(project, docs, 0) else { assert false; return }
+        assert !gone.can_cut && !gone.can_keep && refused == .Err(.ClipTrimmedOrRetimed)
+    }
+}
+
+test "words of a clip at another speed are found exactly, and are not cut in the wrong place" {
+    for (num, den, said_at) in [(2i64, 1i64, 2_100i64), (2, 3, 2_300), (1, 2, 2_400)] {
+        let (project, docs) = film_of_talk(ms(2_000), ms(300), zonda.time.Rational.new(num, den)?)?
+        let .Some((view, cut)) = pick_in(project, docs, 3) else { assert false; return }
+        assert word_seek_target_tick(view, 3) == .Some(ms(said_at))
+        assert !view.can_cut && !view.can_keep && cut == .Err(.ClipTrimmedOrRetimed)
+    }
+    // Trimmed by more than there is before it: found, but no offset says that to the daemon.
+    let (project, docs) = film_of_talk(zonda.time.ZERO, ms(300), zonda.time.Rational.new(1, 1)?)?
+    let .Some((view, cut)) = pick_in(project, docs, 3) else { assert false; return }
+    assert word_seek_target_tick(view, 3) == .Some(ms(200))
+    assert !view.can_cut && cut == .Err(.ClipTrimmedOrRetimed)
+}
+
+test "captions say where the words are before the clip of the film does" {
+    let (project, docs) = film_of_talk(ms(2_000), ms(300), zonda.time.Rational.new(1, 1)?)?
+    let .Some(comp) = project.compositions.lookup("comp-reel") else { assert false; return }
+    let .Timed { timeline: old } = comp.body else { assert false; return }
+    let timeline = old.clone()
+    let caption = timeline.tracks[0].clips[0].clone()
+    caption.id = "cap-0"
+    caption.media_id = "tr-talk"
+    caption.timeline_in = ms(4_050)
+    caption.source_in = ms(50)
+    timeline.tracks.push(zonda.doc.Track { id: "track-c", name: "Captions", kind: .Caption, visible: true, clips: [move caption] })
+    project.compositions.insert("comp-reel", zonda.doc.Composition { id: "comp-reel", name: "Launch Reel", body: .Timed { timeline: move timeline } })
+    let .Some((view, cut)) = pick_in(project, docs, 3) else { assert false; return }
+    assert view.timeline_offset == ms(4_000) && word_seek_target_tick(view, 3) == .Some(ms(4_500))
+    assert view.can_cut && cut is .Ok(_)
 }
