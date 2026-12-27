@@ -1,0 +1,509 @@
+// Acceptance tests for Social Copy Helpers discovery, precedence, exact Unicode grapheme/lint
+// evaluation, Copy Doc template instantiation, adversarial manifest bounds, and Core layer boundary.
+namespace zonda.plugins
+
+priv fn sc_project_with_deliverable() -> zonda.doc.Project fails { zonda.doc.DocError } {
+    let raw = """
+        {"schema_version":1,"title":"Social Copy Test","created_at":"2026-12-15T12:00:00Z","updated_at":"2026-12-15T12:00:00Z",
+         "compositions":{"comp-1":{"id":"comp-1","name":"Main","body":{"kind":"static","pages":[{"id":"page-1","name":"Page 1","width":1080,"height":1920,"background":{"r":0.06,"g":0.07,"b":0.08,"a":1.0},"layers":[]}]}}},
+         "deliverables":{"deliv-1":{"id":"deliv-1","name":"Vertical Cut","composition_id":"comp-1","format":"png","width":1080,"height":1920,"copy_docs":[]}}}
+        """
+    zonda.doc.Project.from_json_str(raw)?
+}
+
+test "discovers builtin social copy helpers and honors global and project-local precedence" {
+    provide { std.sys.SystemFs } {
+        let builtin_only = PluginRegistry.discover(.None, .None)?
+        assert builtin_only.warnings().is_empty()
+
+        for guide_id in [
+            COPY_GUIDE_TIKTOK_ID,
+            COPY_GUIDE_REELS_ID,
+            COPY_GUIDE_SHORTS_ID,
+            COPY_GUIDE_LINKEDIN_ID,
+            COPY_GUIDE_CAROUSEL_ID,
+            COPY_GUIDE_X_POST_ID,
+        ] {
+            let .Some(resolved) = builtin_only.copy_guide(guide_id) else {
+                assert false
+                return ()
+            }
+            assert resolved.source == .BuiltIn
+            assert resolved.plugin_id == BUILTIN_SOCIAL_COPY_PLUGIN_ID
+        }
+
+        for template_id in [
+            COPY_TEMPLATE_TIKTOK_HOOK_ID,
+            COPY_TEMPLATE_REELS_CAPTION_ID,
+            COPY_TEMPLATE_SHORTS_POST_ID,
+            COPY_TEMPLATE_LINKEDIN_POST_ID,
+            COPY_TEMPLATE_CAROUSEL_SLIDES_ID,
+        ] {
+            let .Some(resolved) = builtin_only.copy_template(template_id) else {
+                assert false
+                return ()
+            }
+            assert resolved.source == .BuiltIn
+            assert resolved.plugin_id == BUILTIN_SOCIAL_COPY_PLUGIN_ID
+            assert resolved.template.localized_bodies.contains("en")
+            assert resolved.template.localized_bodies.contains("es")
+        }
+
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda-social-copy-prec")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let global_cfg = std.path.join(tmp.path(), "global-cfg")
+        let project_dir = std.path.join(tmp.path(), "project")
+
+        let g_plugins = std.path.join(global_cfg, PLUGINS_DIR_NAME)
+        std.sys.Fs.make_dir_all(g_plugins)?
+        test_write_text(
+            std.path.join(g_plugins, "global-social-copy.json"),
+            """
+            {
+                "schema_version": 1,
+                "id": "studio.global.social-copy",
+                "name": "Global Social Copy Pack",
+                "version": "1.1.0",
+                "copy_guides": [
+                    {
+                        "platform_id": "tiktok",
+                        "name": "Global TikTok Strict",
+                        "max_graphemes": 500,
+                        "warn_at_graphemes": 400,
+                        "hook_max_graphemes": 80,
+                        "max_hashtags": 4,
+                        "recommend_cta": true
+                    },
+                    {
+                        "platform_id": "threads",
+                        "name": "Threads Post",
+                        "max_graphemes": 500,
+                        "warn_at_graphemes": 425,
+                        "recommend_cta": false
+                    }
+                ],
+                "copy_templates": [
+                    {
+                        "id": "tiktok-hook-caption",
+                        "name": "Global TikTok Starter",
+                        "platform_id": "tiktok",
+                        "kind": "hook",
+                        "default_path": "docs/tiktok-global.md",
+                        "default_body": "# Global Hook\\n\\nWatch until the end.\\n"
+                    }
+                ]
+            }
+            """,
+        )?
+
+        let p_pack = std.path.join(std.path.join(project_dir, PLUGINS_DIR_NAME), "campaign-copy")
+        std.sys.Fs.make_dir_all(p_pack)?
+        test_write_text(
+            std.path.join(p_pack, SOCIAL_COPY_MANIFEST_FILE_NAME),
+            """
+            {
+                "schema_version": 1,
+                "id": "campaign.local.social-copy",
+                "name": "Campaign Local Social Copy",
+                "version": "2.0.0",
+                "copy_guides": [
+                    {
+                        "platform_id": "tiktok",
+                        "name": "Campaign TikTok Ultra-Short",
+                        "max_graphemes": 150,
+                        "warn_at_graphemes": 120,
+                        "hook_max_graphemes": 60,
+                        "max_hashtags": 3,
+                        "recommend_cta": true
+                    }
+                ],
+                "copy_templates": [
+                    {
+                        "id": "campaign-launch-es",
+                        "name": "Lanzamiento de Campaña",
+                        "platform_id": "tiktok",
+                        "kind": "caption",
+                        "default_path": "docs/es/lanzamiento.md",
+                        "default_body": "# Lanzamiento\\n\\n¡Ya llegó la nueva colección! 🚀\\n\\n## Llamada a la acción\\nComenta tu favorito.\\n",
+                        "localized_bodies": {
+                            "es-AR": "# Lanzamiento AR\\n\\n¡Llegó la nueva colección a Córdoba! 🚀\\n\\n## Llamada a la acción\\nContanos qué te pareció.\\n"
+                        }
+                    }
+                ]
+            }
+            """,
+        )?
+
+        let global_view = PluginRegistry.discover(.Some(global_cfg.clone()), .None)?
+        assert global_view.warnings().is_empty()
+        assert global_view.copy_guide(COPY_GUIDE_TIKTOK_ID) is .Some(g)
+            && g.source == .Global && g.guide.max_graphemes == 500u64
+
+        let merged = PluginRegistry.discover(.Some(global_cfg), .Some(project_dir))?
+        assert merged.warnings().is_empty()
+        assert merged.copy_guide(COPY_GUIDE_TIKTOK_ID) is .Some(p)
+            && p.source == .ProjectLocal
+            && p.guide.name == "Campaign TikTok Ultra-Short"
+            && p.guide.max_graphemes == 150u64
+
+        assert merged.copy_guide("threads") is .Some(th) && th.source == .Global
+        assert merged.copy_guide(COPY_GUIDE_LINKEDIN_ID) is .Some(li) && li.source == .BuiltIn
+        assert merged.copy_template(COPY_TEMPLATE_TIKTOK_HOOK_ID) is .Some(gt) && gt.source == .Global
+        assert merged.copy_template("campaign-launch-es") is .Some(pt) && pt.source == .ProjectLocal
+    }
+}
+
+test "evaluates grapheme limits accurately for en and es accents combining marks and emojis" {
+    let guide = PlatformCopyGuide {
+        platform_id: "test-short",
+        name: "Short Test Guide",
+        max_graphemes: 20u64,
+        warn_at_graphemes: .Some(16u64),
+        hook_max_graphemes: .Some(20u64),
+        max_hashtags: .Some(3u64),
+        recommend_cta: false,
+        notes: .None,
+    }
+
+    // 1. English ASCII strictly under warn threshold (12 graphemes, 12 bytes).
+    let en_ok = "Launch day!!"
+    assert count_graphemes(en_ok) == 12u64
+    let eval_en_ok = guide.evaluate("test.plugin", .BuiltIn, en_ok)?
+    assert eval_en_ok.grapheme_count == 12u64
+    assert eval_en_ok.utf8_byte_count == 12u64
+    assert eval_en_ok.limit == 20u64
+    assert eval_en_ok.warn_at == 16u64
+    assert eval_en_ok.remaining_count == 8u64
+    assert eval_en_ok.overflow_count == 0u64
+    assert eval_en_ok.status == .Ok
+    assert eval_en_ok.diagnostics.is_empty()
+
+    // 2. Spanish accents + NFD combining mark + ZWJ family + regional flag + VS16 heart:
+    //    16 graphemes total while UTF-8 byte length is > 60.
+    let es_warn = "¡áéíóúñ¿ e\u{0301}🚀👨\u{200d}👩\u{200d}👧\u{200d}👦🇦🇷❤️!!"
+    assert count_graphemes(es_warn) == 16u64
+    assert es_warn.len() > 60u64
+    let eval_es_warn = guide.evaluate("test.plugin", .BuiltIn, es_warn)?
+    assert eval_es_warn.grapheme_count == 16u64
+    assert eval_es_warn.utf8_byte_count == es_warn.len()
+    assert eval_es_warn.limit == 20u64
+    assert eval_es_warn.remaining_count == 4u64
+    assert eval_es_warn.overflow_count == 0u64
+    assert eval_es_warn.status == .Warning
+    assert eval_es_warn.diagnostics.any(|d| d.code == .CharacterLimitWarning && d.severity == .Warning)
+
+    // 3. Exact limit boundary (20 graphemes): 0 remaining, 0 overflow, Warning.
+    let es_exact = "${es_warn}ñáéí"
+    assert count_graphemes(es_exact) == 20u64
+    let eval_exact = guide.evaluate("test.plugin", .BuiltIn, es_exact)?
+    assert eval_exact.grapheme_count == 20u64
+    assert eval_exact.remaining_count == 0u64
+    assert eval_exact.overflow_count == 0u64
+    assert eval_exact.status == .Warning
+
+    // 4. Overflow by 3 graphemes (23 graphemes): 0 remaining, 3 overflow, Overflow + Error diagnostic.
+    let es_overflow = "${es_exact}🔥¡¿"
+    assert count_graphemes(es_overflow) == 23u64
+    let eval_overflow = guide.evaluate("test.plugin", .BuiltIn, es_overflow)?
+    assert eval_overflow.grapheme_count == 23u64
+    assert eval_overflow.remaining_count == 0u64
+    assert eval_overflow.overflow_count == 3u64
+    assert eval_overflow.status == .Overflow
+    assert eval_overflow.diagnostics.any(|d| d.code == .CharacterLimitOverflow && d.severity == .Error)
+}
+
+test "copy lint checks measure hook hashtags and cta accurately across markdown docs" {
+    let reg = PluginRegistry.builtin()?
+
+    let doc_with_findings = "# TikTok Copy\n\n## Gancho\n¡Este gancho en español supera a propósito los cien grafemas permitidos antes del corte para disparar la advertencia del pliegue 🚀🔥!\n\n## Cuerpo\nMira la referencia en https://example.com/guia#seccion y revisa los detalles.\n\n#diseño #campaña #acción2026 #edición #video #creación\n"
+
+    assert count_hashtags(doc_with_findings) == 6u64
+    assert measure_hook_graphemes(doc_with_findings) > 100u64
+    assert !detect_cta(doc_with_findings)
+    // Uppercase accented Spanish CTA heading is detected properly.
+    assert detect_cta("## LLAMADA A LA ACCIÓN\nHola")
+
+    let eval = reg.evaluate_copy_guide(COPY_GUIDE_TIKTOK_ID, doc_with_findings)?
+    assert eval.status == .Ok
+    assert eval.hashtag_count == 6u64
+    assert eval.max_hashtags == .Some(5u64)
+    assert !eval.has_cta
+    assert eval.diagnostics.any(|d| d.code == .HookExceedsFoldLimit)
+    assert eval.diagnostics.any(|d| d.code == .HashtagCountExceeded)
+    assert eval.diagnostics.any(|d| d.code == .MissingCta && d.severity == .Info)
+
+    // Built-in Spanish TikTok starter template passes all lint checks cleanly.
+    let .Some(es_tpl) = reg.copy_template(COPY_TEMPLATE_TIKTOK_HOOK_ID) else {
+        assert false
+        return ()
+    }
+    let es_body = es_tpl.template.resolve_body(.Some("es"))
+    let clean_eval = reg.evaluate_copy_guide(COPY_GUIDE_TIKTOK_ID, es_body)?
+    assert clean_eval.status == .Ok
+    assert clean_eval.has_cta
+    assert clean_eval.hashtag_count == 3u64
+    assert clean_eval.diagnostics.is_empty()
+}
+
+test "instantiating copy template emits create and update commands without mutating project" {
+    let reg = PluginRegistry.builtin()?
+    let project = sc_project_with_deliverable()?
+    let before_json = project.to_json_pretty()?
+
+    // 1. New Copy Doc with regional BCP-47 tag ("es-419" falls back to "es" body).
+    let opts_es = CopyTemplateInstantiateOptions.for_deliverable("deliv-1")
+    opts_es.language = .Some("es-419")
+    opts_es.path = .Some("docs/es/tiktok.md")
+
+    let create_cmds = reg.instantiate_copy_template_commands(COPY_TEMPLATE_TIKTOK_HOOK_ID, project, opts_es)?
+    let create_tx = reg.build_instantiate_copy_template_transaction(COPY_TEMPLATE_TIKTOK_HOOK_ID, project, opts_es)?
+    create_tx.validate()?
+    assert create_tx.commands == create_cmds
+    assert project.to_json_pretty()? == before_json
+
+    assert create_cmds.len() == 1u64
+    match create_cmds[0u64] {
+        .CreateCopyDoc { deliverable_id, copy_doc, content } => {
+            assert deliverable_id == "deliv-1"
+            assert copy_doc.id == COPY_TEMPLATE_TIKTOK_HOOK_ID
+            assert copy_doc.path == "docs/es/tiktok.md"
+            assert copy_doc.language == .Some("es-419")
+            assert content.contains("¡Deja de hacer scroll!")
+        },
+        _ => assert false,
+    }
+
+    // 2. Unknown BCP-47 locale ("fr-CA") falls back deterministically to default_body.
+    let opts_fr = CopyTemplateInstantiateOptions.for_deliverable("deliv-1")
+    opts_fr.language = .Some("fr-CA")
+    let fr_cmds = reg.instantiate_copy_template_commands(COPY_TEMPLATE_TIKTOK_HOOK_ID, project, opts_fr)?
+    match fr_cmds[0u64] {
+        .CreateCopyDoc { copy_doc, content, .. } => {
+            assert copy_doc.language == .Some("fr-CA")
+            assert content.contains("Stop scrolling")
+        },
+        _ => assert false,
+    }
+
+    // 3. Existing Copy Doc: overwrite_existing=true emits UpdateCopyDoc; false fails with InvalidField.
+    let deliv = project.deliverables.lookup("deliv-1") ?? { assert false; return () }
+    deliv.copy_docs.push(zonda.doc.CopyDoc {
+        id: COPY_TEMPLATE_TIKTOK_HOOK_ID,
+        title: "Existing TikTok Copy",
+        path: "docs/es/tiktok.md",
+        language: .Some("es"),
+    })
+    project.deliverables.insert("deliv-1", move deliv)
+
+    let update_cmds = reg.instantiate_copy_template_commands(COPY_TEMPLATE_TIKTOK_HOOK_ID, project, opts_es)?
+    match update_cmds[0u64] {
+        .UpdateCopyDoc { deliverable_id, copy_doc_id, content } => {
+            assert deliverable_id == "deliv-1"
+            assert copy_doc_id == COPY_TEMPLATE_TIKTOK_HOOK_ID
+            assert content.contains("¡Deja de hacer scroll!")
+        },
+        _ => assert false,
+    }
+
+    opts_es.overwrite_existing = false
+    let err = try reg.instantiate_copy_template_commands(COPY_TEMPLATE_TIKTOK_HOOK_ID, project, opts_es)
+    assert err is .Err(.InvalidField { .. })
+}
+
+test "reusing same template across multiple deliverables derives unique default paths" {
+    let reg = PluginRegistry.builtin()?
+    let project = sc_project_with_deliverable()?
+    project.deliverables.insert("deliv-2", zonda.doc.Deliverable {
+        id: "deliv-2",
+        name: "Second Vertical Cut",
+        composition_id: "comp-1",
+        format: .Png,
+        width: 1080u32,
+        height: 1920u32,
+        copy_docs: [],
+    })
+
+    // 1. First deliverable gets canonical default_path.
+    let cmds_1 = reg.instantiate_copy_template_commands(
+        COPY_TEMPLATE_TIKTOK_HOOK_ID,
+        project,
+        CopyTemplateInstantiateOptions.for_deliverable("deliv-1"),
+    )?
+    let .CreateCopyDoc { copy_doc: doc_1, .. } = cmds_1[0u64] else { assert false; return () }
+    assert doc_1.path == "docs/tiktok-caption.md"
+    let d1 = project.deliverables.lookup("deliv-1") ?? { assert false; return () }
+    d1.copy_docs.push(doc_1.clone())
+    project.deliverables.insert("deliv-1", move d1)
+
+    // 2. Second deliverable derives scoped path docs/deliv-2/tiktok-caption.md.
+    let cmds_2 = reg.instantiate_copy_template_commands(
+        COPY_TEMPLATE_TIKTOK_HOOK_ID,
+        project,
+        CopyTemplateInstantiateOptions.for_deliverable("deliv-2"),
+    )?
+    let .CreateCopyDoc { copy_doc: doc_2, .. } = cmds_2[0u64] else { assert false; return () }
+    assert doc_2.path == "docs/deliv-2/tiktok-caption.md"
+    let d2 = project.deliverables.lookup("deliv-2") ?? { assert false; return () }
+    d2.copy_docs.push(doc_2.clone())
+    project.deliverables.insert("deliv-2", move d2)
+
+    // 3. Re-instantiating on deliv-2 updates cleanly.
+    let opts_2_es = CopyTemplateInstantiateOptions.for_deliverable("deliv-2")
+    opts_2_es.language = .Some("es")
+    let cmds_2_upd = reg.instantiate_copy_template_commands(COPY_TEMPLATE_TIKTOK_HOOK_ID, project, opts_2_es)?
+    assert cmds_2_upd.len() == 1u64
+        && cmds_2_upd[0u64] is .UpdateCopyDoc { deliverable_id: "deliv-2", copy_doc_id: "tiktok-hook-caption", .. }
+
+    // 4. Occupied untracked path in occupied_paths triggers numeric suffix fallback.
+    project.deliverables.insert("deliv-3", zonda.doc.Deliverable {
+        id: "deliv-3",
+        name: "Third Cut",
+        composition_id: "comp-1",
+        format: .Png,
+        width: 1080u32,
+        height: 1920u32,
+        copy_docs: [],
+    })
+    let opts_3 = CopyTemplateInstantiateOptions.for_deliverable("deliv-3")
+    let _ = opts_3.occupied_paths.insert("docs/deliv-3/tiktok-caption.md")
+    let cmds_3 = reg.instantiate_copy_template_commands(COPY_TEMPLATE_TIKTOK_HOOK_ID, project, opts_3)?
+    let .CreateCopyDoc { copy_doc: doc_3, .. } = cmds_3[0u64] else { assert false; return () }
+    assert doc_3.path == "docs/deliv-3/tiktok-caption-2.md"
+}
+
+test "rejects untrusted oversized deep traversing duplicate unknown and invalid social copy manifests" {
+    provide { std.sys.SystemFs } {
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda-social-copy-adv")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let project_dir = std.path.join(tmp.path(), "project")
+        let plugins_dir = std.path.join(project_dir, PLUGINS_DIR_NAME)
+        std.sys.Fs.make_dir_all(plugins_dir)?
+
+        // 1. Oversized manifest (> 256 KiB).
+        let big_dir = std.path.join(plugins_dir, "oversized")
+        std.sys.Fs.make_dir_all(big_dir)?
+        let pad = "a".repeat(DEFAULT_MAX_PLUGIN_MANIFEST_BYTES + 1024u64)
+        test_write_text(
+            std.path.join(big_dir, SOCIAL_COPY_MANIFEST_FILE_NAME),
+            "{\"schema_version\":1,\"id\":\"big.copy\",\"name\":\"Big\",\"version\":\"1.0.0\",\"copy_guides\":[{\"platform_id\":\"big\",\"name\":\"Big\",\"max_graphemes\":100,\"notes\":\"$pad\"}]}",
+        )?
+
+        // 2. Excessively nested JSON (> 32 depth).
+        let deep_dir = std.path.join(plugins_dir, "deep")
+        std.sys.Fs.make_dir_all(deep_dir)?
+        let deep = DEFAULT_MAX_PLUGIN_MANIFEST_DEPTH + 10u64
+        test_write_text(
+            std.path.join(deep_dir, SOCIAL_COPY_MANIFEST_FILE_NAME),
+            "${"{".repeat(deep)}${"}".repeat(deep)}",
+        )?
+
+        // 3. Malformed JSON.
+        let mal_dir = std.path.join(plugins_dir, "malformed")
+        std.sys.Fs.make_dir_all(mal_dir)?
+        test_write_text(std.path.join(mal_dir, SOCIAL_COPY_MANIFEST_FILE_NAME), "{not valid json")?
+
+        // 4. Path traversal in template default_path.
+        test_write_text(
+            std.path.join(plugins_dir, "traversal-copy.json"),
+            """
+            {
+                "schema_version": 1,
+                "id": "evil.traversal",
+                "name": "Evil Traversal",
+                "version": "1.0.0",
+                "copy_templates": [
+                    {
+                        "id": "evil-tpl",
+                        "name": "Evil Template",
+                        "platform_id": "tiktok",
+                        "kind": "caption",
+                        "default_path": "docs/../../etc/passwd.md",
+                        "default_body": "pwn"
+                    }
+                ]
+            }
+            """,
+        )?
+
+        // 5. Invalid bounds (warn_at_graphemes > max_graphemes).
+        test_write_text(
+            std.path.join(plugins_dir, "bad-bounds.json"),
+            """
+            {
+                "schema_version": 1,
+                "id": "bad.bounds",
+                "name": "Bad Bounds",
+                "version": "1.0.0",
+                "copy_guides": [
+                    {
+                        "platform_id": "broken-limit",
+                        "name": "Broken",
+                        "max_graphemes": 50,
+                        "warn_at_graphemes": 100
+                    }
+                ]
+            }
+            """,
+        )?
+
+        // Direct strict parser checks: empty manifest, invalid BCP-47, unknown field, duplicate key.
+        assert (try SocialCopyManifest.from_json_str("{\"schema_version\":1,\"id\":\"empty.pack\",\"name\":\"Empty\",\"version\":\"1.0.0\"}"))
+            is .Err(.InvalidField { .. })
+        assert (try SocialCopyManifest.from_json_str(
+            "{\"schema_version\":1,\"id\":\"bad.locale\",\"name\":\"Bad\",\"version\":\"1.0.0\",\"copy_templates\":[{\"id\":\"t1\",\"name\":\"T\",\"platform_id\":\"tiktok\",\"kind\":\"caption\",\"default_path\":\"docs/ok.md\",\"default_body\":\"Hi\",\"localized_bodies\":{\"not a valid tag!\":\"Bonjour\"}}]}",
+        )) is .Err(.InvalidField { .. })
+        assert (try SocialCopyManifest.from_json_str(
+            "{\"schema_version\":1,\"id\":\"unk.pack\",\"name\":\"Unk\",\"version\":\"1.0.0\",\"extra\":1,\"copy_guides\":[{\"platform_id\":\"x\",\"name\":\"X\",\"max_graphemes\":100}]}",
+        )) is .Err(.MalformedJson { .. })
+        assert (try SocialCopyManifest.from_json_str(
+            "{\"schema_version\":1,\"id\":\"dup.pack\",\"id\":\"dup2.pack\",\"name\":\"Dup\",\"version\":\"1.0.0\",\"copy_guides\":[{\"platform_id\":\"x\",\"name\":\"X\",\"max_graphemes\":100}]}",
+        )) is .Err(.MalformedJson { .. })
+
+        // 6. Symlink escaping plugins directory.
+        let outside = std.path.join(tmp.path(), "outside-social-copy.json")
+        test_write_text(
+            outside,
+            "{\"schema_version\":1,\"id\":\"escaped.pack\",\"name\":\"Escaped\",\"version\":\"1.0.0\",\"copy_guides\":[{\"platform_id\":\"escaped-platform\",\"name\":\"Escaped\",\"max_graphemes\":100}]}",
+        )?
+        std.sys.Fs.symlink(outside, std.path.join(plugins_dir, "symlink-escape.json"))?
+
+        let reg = PluginRegistry.discover(.None, .Some(project_dir))?
+        assert test_has_warning_code(reg.warnings(), .ManifestTooLarge)
+        assert test_has_warning_code(reg.warnings(), .NestingTooDeep)
+        assert test_has_warning_code(reg.warnings(), .MalformedManifest)
+        assert test_has_warning_code(reg.warnings(), .PathTraversal)
+        assert test_has_warning_code(reg.warnings(), .InvalidManifest)
+
+        assert reg.copy_guide("big") is .None
+        assert reg.copy_guide("broken-limit") is .None
+        assert reg.copy_guide("escaped-platform") is .None
+        assert reg.copy_template("evil-tpl") is .None
+        assert reg.copy_guide(COPY_GUIDE_TIKTOK_ID) is .Some(_)
+    }
+}
+
+test "zonda doc core remains free of social platform copy concepts" {
+    provide { std.sys.SystemFs } {
+        let doc_dir = if std.sys.Fs.exists("doc/package.blood")? { "doc" } else { "pkg/doc" }
+        let forbidden = [
+            "tiktok",
+            "instagram",
+            "youtube_shorts",
+            "linkedin",
+            "social_copy",
+            "copy_guide",
+            "hashtag",
+            "character_limit",
+        ]
+        let checked: u64 = 0u64
+        for entry in std.sys.Fs.list(doc_dir)? {
+            if !entry.name.ends_with(".blood") || entry.name.ends_with("_tests.blood") { continue }
+            let src = std.text.lower(std.sys.Fs.read_text(std.path.join(doc_dir, entry.name))?)
+            for token in forbidden {
+                assert !src.contains(token)
+            }
+            checked += 1u64
+        }
+        assert checked > 5u64
+    }
+}

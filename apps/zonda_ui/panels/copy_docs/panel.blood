@@ -137,6 +137,8 @@ pub enum Msg {
     CopyRecoverable(u64)
     DiscardRecoverable(u64)
     GenerateVoiceover
+    SelectPlatform(str)
+    InsertTemplate { deliverable_id: str, template_id: str, platform_id: str }
     /// Somebody selects or copies some of the preview or of a banner.
     Text(kit.TextAct)
     Nothing
@@ -529,6 +531,47 @@ priv fn trigger_generate_voiceover(mut s: State, desk: zonda_ui.Desk, mut out: z
     }
 }
 
+priv fn trigger_insert_copy_template(
+    mut s: State,
+    deliverable_id: str,
+    template_id: str,
+    platform_id: str,
+    desk: zonda_ui.Desk,
+    mut out: zonda_ui.Out,
+) {
+    if copy_doc_tx_in_flight(s) { return }
+    let .Some(m) = desk.mirror else { return }
+    s.editor.select_platform(platform_id)
+    let lang: Option<str> = .Some(desk.i18n.resolved_locale())
+    match build_instantiate_copy_template_body_json(
+        m.project_dir,
+        deliverable_id,
+        template_id,
+        lang,
+        desk.config_dir,
+    ) {
+        .Ok(body) => {
+            out.ask(.Say(""))
+            s.editor.set_error_message(.None)
+            s.editor.set_status_notice(.None)
+            s.notice = ""
+            s.saving = .None
+            s.pending_select_copy_doc_id = .Some(template_id.clone())
+            s.requests.push(.Template {
+                deliverable_id: deliverable_id.clone(),
+                copy_doc_id: template_id.clone(),
+            })
+            out.call_project_edit(desk, REQUEST, "/v1/plugins/social-copy/instantiate", .Some(body))
+        },
+        .Err(err_key) => {
+            s.saving = .None
+            let reason = localize_copy_doc_error(desk, err_key)
+            let msg = desk.say_about("copy-doc-template-failed", "reason", reason)
+            s.editor.set_error_message(.Some(msg))
+        },
+    }
+}
+
 priv fn edit(mut s: State, act: EditorAct, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     if act is .Paste { ask_for_paste(mut s, desk, mut out); return }
     if s.buf.act(act, TAG_COPY_EDITOR, mut out) { apply_buf_to_editor(mut s) }
@@ -673,6 +716,10 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
             }
         }
         .GenerateVoiceover => trigger_generate_voiceover(mut s, desk, mut out)
+        .SelectPlatform(platform_id) => s.editor.select_platform(platform_id)
+        .InsertTemplate { deliverable_id, template_id, platform_id } => {
+            trigger_insert_copy_template(mut s, deliverable_id, template_id, platform_id, desk, mut out)
+        }
         .Nothing => {}
     }
 }
@@ -781,9 +828,16 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
                     .Err(reason) => {
                         s.pending_select_copy_doc_id = .None
                         s.saving = .None
-                        if asked is .Some(req) && req != .History {
-                            let localized = localize_copy_doc_error(desk, reason)
-                            s.editor.set_error_message(.Some(localized))
+                        match asked {
+                            .Some(.Template { .. }) => {
+                                let msg = desk.say_about("copy-doc-template-failed", "reason", reason)
+                                s.editor.set_error_message(.Some(msg))
+                            }
+                            .Some(req) if req != .History => {
+                                let localized = localize_copy_doc_error(desk, reason)
+                                s.editor.set_error_message(.Some(localized))
+                            }
+                            _ => {}
                         }
                     }
                 }

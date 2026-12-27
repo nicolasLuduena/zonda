@@ -909,3 +909,133 @@ test "a triple click takes a line without its line break, LF or CRLF" {
     ed.move_paragraph(true, .Collapse)
     assert ed.selection.caret == 3u64
 }
+
+priv const SAMPLE_SOCIAL_COPY_PLUGINS_JSON: str = """
+{
+  "copy_guides": [
+    {
+      "guide": {
+        "platform_id": "x-post",
+        "name": "X Short Post",
+        "max_graphemes": 280,
+        "warn_at_graphemes": 240,
+        "hook_max_graphemes": 120,
+        "max_hashtags": 2,
+        "recommend_cta": false
+      },
+      "plugin_id": "zonda.builtin.social-copy",
+      "source": "built_in"
+    },
+    {
+      "guide": {
+        "platform_id": "tiktok",
+        "name": "TikTok Caption",
+        "max_graphemes": 2200,
+        "warn_at_graphemes": 1870,
+        "hook_max_graphemes": 100,
+        "max_hashtags": 5,
+        "recommend_cta": true
+      },
+      "plugin_id": "zonda.builtin.social-copy",
+      "source": "built_in"
+    }
+  ],
+  "copy_templates": [
+    {
+      "template": {
+        "id": "tiktok-hook-caption",
+        "name": "TikTok Hook & Caption",
+        "platform_id": "tiktok",
+        "kind": "hook",
+        "default_path": "docs/tiktok-caption.md",
+        "default_body": "# TikTok\\n\\nHook."
+      },
+      "plugin_id": "zonda.builtin.social-copy",
+      "source": "built_in"
+    },
+    {
+      "template": {
+        "id": "reels-caption",
+        "name": "Instagram Reels Caption",
+        "platform_id": "instagram-reels",
+        "kind": "caption",
+        "default_path": "docs/reels-caption.md",
+        "default_body": "# Reels\\n\\nHook."
+      },
+      "plugin_id": "zonda.builtin.social-copy",
+      "source": "built_in"
+    }
+  ],
+  "media_tools": []
+}
+"""
+
+test "social copy catalog parsing, live evaluation across ok warning overflow, and UI guide/template flow" {
+    let parsed = SocialCopyCatalog.from_plugins_json(SAMPLE_SOCIAL_COPY_PLUGINS_JSON)
+    assert parsed is .Ok(_)
+    let .Ok(cat) = move parsed else { return () }
+    // Canonical order places tiktok before x-post even though x-post appeared first in JSON.
+    assert cat.copy_guides.len() == 2u64
+    assert cat.copy_guides[0u64].platform_id == "tiktok"
+    assert cat.copy_guides[1u64].platform_id == "x-post"
+    assert cat.copy_templates.len() == 2u64
+
+    // Exact Unicode grapheme / hashtag / hook / CTA evaluation across Ok, Warning, Overflow.
+    let x_guide = cat.copy_guides[1u64].clone()
+    let es_emoji = "¡áéíóúñ¿ e\u{0301}🚀👨\u{200d}👩\u{200d}👧\u{200d}👦🇦🇷❤️!!"
+    let m_ok = evaluate_copy_guide_live(x_guide, es_emoji)
+    assert m_ok.grapheme_count == 16u64 && m_ok.status == .Ok && m_ok.remaining_count == 264u64 && m_ok.overflow_count == 0u64
+
+    let exact_280 = "é".repeat(280u64)
+    let m_warn = evaluate_copy_guide_live(x_guide, exact_280)
+    assert m_warn.grapheme_count == 280u64 && m_warn.status == .Warning && m_warn.remaining_count == 0u64 && m_warn.overflow_count == 0u64
+
+    let over_281 = "${exact_280}🚀"
+    let m_over = evaluate_copy_guide_live(x_guide, over_281)
+    assert m_over.grapheme_count == 281u64 && m_over.status == .Overflow && m_over.overflow_count == 1u64
+
+    // Headless stage test: load catalog into panel, switch platform chip, check warning/overflow,
+    // and click a 1-click starter template button to dispatch POST /v1/plugins/social-copy/instantiate.
+    let m = sample_mirror("/zonda-tests/sc-ui", 1u64, false, [
+        ("copy-caption", "Launch Caption", "docs/caption.md", .Some("en"), over_281.clone())
+    ])?
+    let stage: probe.Stage<zonda_ui.Shell, zonda_ui.Msg> = probe.Stage.open(
+        zonda_ui.Shell.new(zonda_ui.LaunchConfig { locale: .Some("en") }, true)?,
+        zonda_ui.WINDOW_W,
+        zonda_ui.WINDOW_H,
+    )
+    stage.app.take_in(.Connected {
+        pid: 1u32
+        port: 9999u16
+        picture: zonda_ui.Picture { recent: [], mirror: .Some(m), ws_live: true, commands_json: "", enabled_commands: [] }
+    })
+    stage.app.panels.copy_docs.catalog = cat
+    stage.app.errands.clear()
+    stage.scene.invalidate()
+    stage.pass(0.1)
+
+    stage.play("[{\"t\": 0.02, \"type\": \"tap\", \"key\": \"chat-tab-copy\", \"hold\": 0.02}]")?
+    let t0 = stage.tree()
+    assert t0.warnings == []
+    assert t0.find(COPY_DOC_GUIDES_SECTION_KEY) is .Some(_)
+    assert t0.find(COPY_DOC_GUIDE_SELECTOR_KEY) is .Some(_)
+    assert t0.find(COPY_DOC_TEMPLATES_SECTION_KEY) is .Some(_)
+    assert t0.find(COPY_DOC_LIMIT_STATUS_KEY) is .Some(st) && st.text == .Some("Within limit")
+    assert t0.find(COPY_DOC_CHAR_COUNTER_KEY) is .Some(cnt) && cnt.text == .Some("281 / 2200 chars")
+
+    // Switch to X Short Post (280 limit) -> 281 graphemes triggers Over limit!
+    stage.play("[{\"t\": 0.02, \"type\": \"tap\", \"key\": \"copy-doc-guide-chip-x-post\", \"hold\": 0.02}]")?
+    let t_over = stage.tree()
+    assert t_over.warnings == []
+    assert t_over.find(COPY_DOC_LIMIT_STATUS_KEY) is .Some(st) && st.text == .Some("Over limit")
+    assert t_over.find(COPY_DOC_CHAR_COUNTER_KEY) is .Some(cnt) && cnt.text == .Some("281 / 280 chars")
+    assert t_over.find(COPY_DOC_LIMIT_DETAIL_KEY) is .Some(det) && det.text == .Some("Over by 1 chars")
+
+    // Click 1-click starter template button -> dispatches POST /v1/plugins/social-copy/instantiate.
+    stage.app.errands.clear()
+    stage.play("[{\"t\": 0.02, \"type\": \"tap\", \"key\": \"copy-doc-template-btn-tiktok-hook-caption\", \"hold\": 0.02}]")?
+    assert stage.app.errands.len() == 1u64
+    assert stage.app.errands[0u64].ask is .Call { route: "/v1/plugins/social-copy/instantiate", body: .Some(body), .. }
+        && body.contains("\"template_id\":\"tiktok-hook-caption\"")
+        && body.contains("\"deliverable_id\":\"deliv-social\"")
+}
