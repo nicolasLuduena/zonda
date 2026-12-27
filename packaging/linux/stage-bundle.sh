@@ -8,7 +8,8 @@
 #   share/zonda-ui/install-linux.sh       (uninstalls an installed bundle)
 #   share/applications/com.zonda.studio.desktop
 #   share/icons/hicolor/<size>x<size>/apps/zonda-ui.png
-#   share/doc/zonda-ui/                   (notices, licences of the fonts, LICENSE-FFMPEG.txt with --ffmpeg-license)
+#   share/doc/zonda-ui/                   (notices, Blood & font licences, LICENSES-MANIFEST.{md,json},
+#                                          FFMPEG-BUILD-INFO.txt, and LICENSE-FFMPEG.txt with --ffmpeg-license)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -20,16 +21,20 @@ ARCHIVE=""
 FFMPEG_LICENSE=""
 EXPECTED_VERSION=""
 MAX_GLIBC=""
+SOURCE_DATE_EPOCH_ARG="${SOURCE_DATE_EPOCH:-}"
+STRICT_LICENSES=0
 
 usage() {
   cat <<'EOF'
 Usage: stage-bundle.sh [options]
-  --bin-dir <dir>           Dir with zonda_ui, zondad and zonda_cli, built with --release (default: out)
-  --stage-dir <dir>         Destination staging directory (recreated cleanly; default: out/bundle/stage)
-  --archive <file>          Also pack the staged bundle into this .tar.zst
-  --ffmpeg-license <file>   Optional FFmpeg license text to bundle
-  --expected-version <ver>  Fail unless the staged `zonda --version` reports this version
-  --max-glibc <ver>         Fail when a staged file needs a newer glibc than this
+  --bin-dir <dir>              Dir with zonda_ui, zondad and zonda_cli, built with --release (default: out)
+  --stage-dir <dir>            Destination staging directory (recreated cleanly; default: out/bundle/stage)
+  --archive <file>             Also pack the staged bundle into this .tar.zst
+  --ffmpeg-license <file>      Optional FFmpeg license text to bundle
+  --expected-version <ver>     Fail unless the staged `zonda --version` reports this version
+  --max-glibc <ver>            Fail when a staged file needs a newer glibc than this
+  --source-date-epoch <epoch>  Timestamp for reproducible archive packing (default: SOURCE_DATE_EPOCH or git HEAD commit time)
+  --strict-licenses            Fail if ADR-0004 maintainer licensing decision is still pending
 EOF
 }
 
@@ -41,18 +46,29 @@ while [[ $# -gt 0 ]]; do
     --ffmpeg-license) FFMPEG_LICENSE="$2"; shift 2 ;;
     --expected-version) EXPECTED_VERSION="$2"; shift 2 ;;
     --max-glibc) MAX_GLIBC="$2"; shift 2 ;;
+    --source-date-epoch) SOURCE_DATE_EPOCH_ARG="$2"; shift 2 ;;
+    --strict-licenses) STRICT_LICENSES=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "error: unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
 
 die() { echo "error: $*" >&2; exit 1; }
-TOOLS=(patchelf readelf ldd)
+TOOLS=(patchelf readelf ldd python3)
 [[ -z "${ARCHIVE}" ]] || TOOLS+=(tar zstd)
 for tool in "${TOOLS[@]}"; do
   command -v "${tool}" >/dev/null || die "${tool} not found"
 done
 unset LD_LIBRARY_PATH
+
+if [[ -z "${SOURCE_DATE_EPOCH_ARG}" ]]; then
+  if command -v git >/dev/null 2>&1 && git -C "${REPO_ROOT}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    SOURCE_DATE_EPOCH_ARG="$(git -C "${REPO_ROOT}" log -1 --format=%ct HEAD)"
+  else
+    SOURCE_DATE_EPOCH_ARG="0"
+  fi
+fi
+[[ "${SOURCE_DATE_EPOCH_ARG}" =~ ^[0-9]+$ ]] || die "invalid --source-date-epoch: ${SOURCE_DATE_EPOCH_ARG}"
 
 rm -rf "${STAGE_DIR}"
 mkdir -p "${STAGE_DIR}/bin" "${STAGE_DIR}/lib" "${STAGE_DIR}/share/applications" \
@@ -99,21 +115,27 @@ done
 patchelf --remove-rpath "${STAGE_DIR}"/lib/*
 patchelf --force-rpath --set-rpath '$ORIGIN/../lib' "${STAGE_DIR}"/bin/*
 
-# 3. The desktop entry, icons, installer and licences.
+# 3. The desktop entry, icons, installer and complete third-party licences.
 install -m 0644 "${SCRIPT_DIR}/com.zonda.studio.desktop" "${STAGE_DIR}/share/applications/com.zonda.studio.desktop"
 install -m 0755 "${SCRIPT_DIR}/install.sh" "${STAGE_DIR}/share/zonda-ui/install-linux.sh"
 for sz in 16 22 24 32 48 64 128 256 512; do
   icon="icons/hicolor/${sz}x${sz}/apps/zonda-ui.png"
   install -D -m 0644 "${REPO_ROOT}/packaging/${icon}" "${STAGE_DIR}/share/${icon}"
 done
-install -m 0644 "${REPO_ROOT}/THIRD-PARTY-NOTICES.md" "${REPO_ROOT}"/apps/text/fonts/LICENSE-*.txt "${STAGE_DIR}/share/doc/zonda-ui/"
+DOC_DIR="${STAGE_DIR}/share/doc/zonda-ui"
+install -m 0644 "${REPO_ROOT}/THIRD-PARTY-NOTICES.md" "${REPO_ROOT}"/apps/text/fonts/LICENSE-*.txt "${DOC_DIR}/"
+install -m 0644 "${REPO_ROOT}/pkg/vendor/LICENSE" "${DOC_DIR}/BLOOD-LICENSE.txt"
+install -m 0644 "${REPO_ROOT}/pkg/vendor/THIRD-PARTY-NOTICES.md" "${DOC_DIR}/BLOOD-THIRD-PARTY-NOTICES.md"
+install -m 0644 "${REPO_ROOT}/pkg/vendor/UNICODE-LICENSE.txt" "${DOC_DIR}/UNICODE-LICENSE.txt"
 if [[ -n "${FFMPEG_LICENSE}" ]]; then
-  install -m 0644 "${FFMPEG_LICENSE}" "${STAGE_DIR}/share/doc/zonda-ui/LICENSE-FFMPEG.txt"
+  install -m 0644 "${FFMPEG_LICENSE}" "${DOC_DIR}/LICENSE-FFMPEG.txt"
 fi
 
-# 4. Every library must come from where step 2 says.
+# 4. Every library must come from where step 2 says, and RPATHs must hold zero host paths.
 stage_lib="$(realpath "${STAGE_DIR}/lib")"
 for bin in "${PROGRAMS[@]}"; do
+  rpath="$(readelf -d "${STAGE_DIR}/bin/${bin}" | sed -n 's/.*(\(RPATH\|RUNPATH\)).*\[\(.*\)\]/\2/p')"
+  [[ "${rpath}" == '$ORIGIN/../lib' ]] || die "${bin} has unexpected RPATH/RUNPATH: '${rpath}'"
   while read -r name _ path _; do
     if [[ "${path}" == not ]]; then
       die "${bin} does not find ${name}"
@@ -121,6 +143,10 @@ for bin in "${PROGRAMS[@]}"; do
       die "${bin} takes ${name} from ${path}, not from the bundle"
     fi
   done < <(ldd "${STAGE_DIR}/bin/${bin}" | grep -F '=>')
+done
+for libfile in "${STAGE_DIR}"/lib/*; do
+  lib_rpath="$(readelf -d "${libfile}" | sed -n 's/.*(\(RPATH\|RUNPATH\)).*\[\(.*\)\]/\2/p')"
+  [[ -z "${lib_rpath}" ]] || die "$(basename "${libfile}") still has RPATH/RUNPATH: '${lib_rpath}'"
 done
 
 # 5. The oldest system that it runs on.
@@ -142,11 +168,42 @@ if [[ -n "${EXPECTED_VERSION}" && "${banner}" != "zonda ${EXPECTED_VERSION}" ]];
 fi
 "${STAGE_DIR}/bin/zondad" --help >/dev/null || die "bin/zondad does not start"
 "${STAGE_DIR}/bin/zonda-ui" --help >/dev/null || die "bin/zonda-ui does not start"
-echo "Staged Linux x64 bundle at ${STAGE_DIR} ($(find "${stage_lib}" -type f | wc -l) libraries, $(du -sh "${STAGE_DIR}" | cut -f1))"
+
+# 7. Generate complete deterministic license manifest (including exact FFmpeg build & ADR-0004 status).
+audit_args=(
+  --repo-root "${REPO_ROOT}"
+  --stage-dir "${STAGE_DIR}"
+  --out-dir "${DOC_DIR}"
+  --zonda-bin "${STAGE_DIR}/bin/zonda"
+)
+if [[ "${STRICT_LICENSES}" -eq 1 ]]; then
+  audit_args+=(--strict-publish)
+fi
+python3 "${SCRIPT_DIR}/audit-licenses.py" "${audit_args[@]}"
+
+# 8. Refuse developer paths in staged metadata/documentation files.
+for dev_pat in "/home/" "/Users/" "/__w/" "/home/runner/" "/.cache/zonda"; do
+  if grep -rnF -- "${dev_pat}" "${STAGE_DIR}/share/applications" "${DOC_DIR}" >/dev/null 2>&1; then
+    die "staged metadata/docs contain developer path '${dev_pat}'"
+  fi
+done
+if [[ -n "${HOME:-}" && "${HOME}" != "/" ]]; then
+  if grep -rnF -- "${HOME}" "${STAGE_DIR}/share/applications" "${DOC_DIR}" >/dev/null 2>&1; then
+    die "staged metadata/docs contain host HOME path"
+  fi
+fi
+
+# Normalize mtimes so both the staged directory and any downstream AppImage/archive are deterministic.
+find "${STAGE_DIR}" -exec touch -h -d "@${SOURCE_DATE_EPOCH_ARG}" {} +
+
+echo "Staged Linux x64 bundle at ${STAGE_DIR} ($(find "${stage_lib}" -type f | wc -l) libraries, $(du -sh "${STAGE_DIR}" | cut -f1), epoch=${SOURCE_DATE_EPOCH_ARG})"
 
 if [[ -n "${ARCHIVE}" ]]; then
   mkdir -p "$(dirname "${ARCHIVE}")"
-  tar --sort=name --owner=0 --group=0 --numeric-owner -cf - -C "${STAGE_DIR}" bin lib share \
-    | zstd -q -19 -T0 -f -o "${ARCHIVE}"
+  # Single-threaded zstd (-T1) and GNU tar with fixed mtime/owner produce bit-for-bit reproducible archives.
+  tar --sort=name --format=gnu --owner=0 --group=0 --numeric-owner \
+    --mtime="@${SOURCE_DATE_EPOCH_ARG}" \
+    -cf - -C "${STAGE_DIR}" bin lib share \
+    | zstd -q -19 -T1 -f -o "${ARCHIVE}"
   echo "Packed ${ARCHIVE} ($(stat -c '%s' "${ARCHIVE}") bytes)"
 fi

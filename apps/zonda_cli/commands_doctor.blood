@@ -1,0 +1,1470 @@
+// `zonda doctor`: system, compositor, GPU, sound server, FFmpeg, Whisper, ACP agent, and daemon
+// health diagnostics with actionable remediation and guaranteed-redacted bug-report output.
+namespace zonda_cli
+
+@derive(Copy, Eq, Show)
+pub enum CheckStatus {
+    Ok
+    Warn
+    Error
+}
+
+pub fn CheckStatus.as_str(s: CheckStatus) -> str {
+    match s {
+        .Ok => "ok",
+        .Warn => "warn",
+        .Error => "error",
+    }
+}
+
+pub fn CheckStatus.tag(s: CheckStatus) -> str {
+    match s {
+        .Ok => "[OK]",
+        .Warn => "[WARN]",
+        .Error => "[ERROR]",
+    }
+}
+
+@derive(Eq, Show)
+pub struct DoctorCheck {
+    pub id: str
+    pub title: str
+    pub status: CheckStatus
+    pub summary: str
+    pub details: Vec<str>
+    pub remediation: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct DoctorSystemInfo {
+    pub zonda_version: str
+    pub os_pretty: str
+    pub kernel: str
+    pub arch: str
+    pub has_avx2: bool
+    pub glibc_version: str
+}
+
+@derive(Eq, Show)
+pub struct DoctorCompositorInfo {
+    pub session_type: str
+    pub current_desktop: str
+    pub wayland_display_set: bool
+    pub wayland_socket_ok: bool
+    pub x11_display_set: bool
+    pub portal_available: bool
+}
+
+@derive(Eq, Show)
+pub struct DoctorGpuInfo {
+    pub available: bool
+    pub adapter_name: str
+    pub is_software: bool
+    pub detail: str
+}
+
+@derive(Eq, Show)
+pub struct DoctorSoundInfo {
+    pub backend: str
+    pub pipewire_socket: bool
+    pub pulse_socket: bool
+    pub tools_found: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct DoctorFfmpegInfo {
+    pub linked_version: str
+    pub linked_license: str
+    pub linked_configuration: str
+    pub has_h264_decoder: bool
+    pub has_libx264: bool
+    pub has_h264_encoder: bool
+    pub has_aac_encoder: bool
+    pub cli_on_path: bool
+}
+
+@derive(Eq, Show)
+pub struct DoctorWhisperInfo {
+    pub cli_found: bool
+    pub binary_name: str
+}
+
+@derive(Eq, Show)
+pub struct DoctorAgentEntry {
+    pub kind: str
+    pub source: str
+}
+
+@derive(Eq, Show)
+pub struct DoctorDaemonInfo {
+    pub state: str
+    pub binary_found: bool
+    pub runtime_dir_exists: bool
+    pub runtime_dir_mode_ok: bool
+    pub lock_held: bool
+    pub discovery_exists: bool
+    pub discovery_mode_ok: bool
+    pub protocol_version: Option<u64>
+    pub port: Option<u16>
+    pub health_status: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct DoctorReport {
+    pub zonda_version: str
+    pub redacted: bool
+    pub system: DoctorSystemInfo
+    pub compositor: DoctorCompositorInfo
+    pub gpu: DoctorGpuInfo
+    pub sound: DoctorSoundInfo
+    pub ffmpeg: DoctorFfmpegInfo
+    pub whisper: DoctorWhisperInfo
+    pub agents: Vec<DoctorAgentEntry>
+    pub daemon: DoctorDaemonInfo
+    pub checks: Vec<DoctorCheck>
+}
+
+/// Sensitive personal/host values collected solely to scrub them from bug reports.
+pub struct RedactionContext {
+    /// Ordered longest-first pairs of `(literal, replacement)`.
+    pub replacements: Vec<(str, str)>
+}
+
+pub fn RedactionContext.from_env(global: GlobalOpts) -> RedactionContext needs { std.sys.Env, std.sys.Fs } {
+    let raw_pairs: Vec<(str, str)> = []
+
+    if global.runtime_dir is .Some(v) { push_non_trivial(mut raw_pairs, v, "<RUNTIME_DIR>") }
+    if global.config_dir is .Some(v) { push_non_trivial(mut raw_pairs, v, "<CONFIG_DIR>") }
+    if global.projects_dir is .Some(v) { push_non_trivial(mut raw_pairs, v, "<PROJECTS_DIR>") }
+
+    let env_paths: Vec<(str, str)> = [
+        ("ZONDA_RUNTIME_DIR", "<RUNTIME_DIR>"),
+        ("ZONDA_CONFIG_DIR", "<CONFIG_DIR>"),
+        ("ZONDA_PROJECTS_DIR", "<PROJECTS_DIR>"),
+        ("XDG_RUNTIME_DIR", "<XDG_RUNTIME_DIR>"),
+        ("XDG_CONFIG_HOME", "<XDG_CONFIG_HOME>"),
+        ("XDG_DATA_HOME", "<XDG_DATA_HOME>"),
+        ("XDG_STATE_HOME", "<XDG_STATE_HOME>"),
+        ("XDG_CACHE_HOME", "<XDG_CACHE_HOME>"),
+        ("HOME", "<HOME>"),
+    ]
+    for pair in env_paths {
+        if std.sys.Env.var_non_empty(pair.0) is .Some(v) {
+            push_non_trivial(mut raw_pairs, v, pair.1)
+        }
+    }
+
+    if (try std.sys.Fs.resolve(".")) is .Ok(cwd) {
+        push_non_trivial(mut raw_pairs, cwd, "<CWD>")
+    }
+
+    if read_trimmed_file("/proc/sys/kernel/hostname") is .Some(host) {
+        if host != "localhost" && host != "localhost.localdomain" {
+            push_non_trivial(mut raw_pairs, host, "<HOST>")
+        }
+    }
+    if std.sys.Env.var_non_empty("HOSTNAME") is .Some(host) {
+        if host != "localhost" && host != "localhost.localdomain" {
+            push_non_trivial(mut raw_pairs, host, "<HOST>")
+        }
+    }
+
+    // Username values come last so full paths like `/home/<user>/...` collapse to `<HOME>` first.
+    for key in ["USER", "LOGNAME", "USERNAME"] {
+        if std.sys.Env.var_non_empty(key) is .Some(u) {
+            if u.len() >= 2u64 && u != "root" && u != "linux" && u != "usr" {
+                push_non_trivial(mut raw_pairs, u, "<USER>")
+            }
+        }
+    }
+
+    // Sort longest literal first so specific subdirectories redact before prefixes.
+    let sorted = sort_replacements_longest_first(raw_pairs)
+    RedactionContext { replacements: sorted }
+}
+
+priv fn push_non_trivial(mut pairs: Vec<(str, str)>, val: str, repl: str) {
+    let trimmed = "${val.trim()}"
+    let clean = zonda.client.strip_trailing_dir_separators(trimmed)
+    if clean.len() < 2u64 || clean == "/" || clean == "/tmp" || clean == "/usr" || clean == "/var" {
+        return ()
+    }
+    // Avoid duplicates.
+    for existing in pairs.view_of() {
+        if existing.0 == clean { return () }
+    }
+    pairs.push((clean, repl.clone()))
+}
+
+priv fn sort_replacements_longest_first(items: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = items.clone()
+    let n = out.len()
+    let i: u64 = 0u64
+    while i < n {
+        let j: u64 = i + 1u64
+        while j < n {
+            if out[j].0.len() > out[i].0.len() {
+                let tmp = out[i].clone()
+                out[i] = out[j].clone()
+                out[j] = tmp
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Redacts personal paths, usernames, hostnames, API keys, bearer tokens, and long hex secrets.
+pub fn redact_text(raw: str, ctx: RedactionContext) -> str {
+    let s = raw.clone()
+    // 1. Exact personal paths / host / user from context (longest-first).
+    for pair in ctx.replacements.view_of() {
+        if pair.0.len() > 0u64 && s.contains(pair.0) {
+            s = s.replace(pair.0, pair.1)
+        }
+    }
+    // 2. Generic `/home/<user>` and `/Users/<user>` segments.
+    s = redact_home_prefix(s, "/home/", "/home/<USER>")
+    s = redact_home_prefix(s, "/Users/", "/Users/<USER>")
+    // 3. Bearer tokens, known API key prefixes, key=value secrets, and >=32-char hex tokens.
+    s = redact_bearer_tokens(s)
+    s = redact_known_secret_prefixes(s)
+    s = redact_kv_secrets(s)
+    s = redact_long_hex_tokens(s)
+    s
+}
+
+priv fn is_path_segment_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b == '-'
+        || b == '.'
+}
+
+priv fn is_token_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b == '-'
+        || b == '.'
+        || b == '+'
+        || b == '/'
+        || b == '='
+}
+
+priv fn is_hex_char(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn redact_home_prefix(s: str, prefix: str, replacement: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let plen = prefix.len()
+    let i: u64 = 0u64
+    while i < n {
+        if i + plen <= n && "${s[i..i + plen]}" == prefix {
+            // Skip already-redacted `<USER>`.
+            if i + plen + 6u64 <= n && "${s[i + plen..i + plen + 6u64]}" == "<USER>" {
+                out.push_str(replacement)
+                i = i + plen + 6u64
+                continue
+            }
+            let j = i + plen
+            while j < n && is_path_segment_char(s.byte(j)) {
+                j += 1u64
+            }
+            if j > i + plen {
+                out.push_str(replacement)
+                i = j
+                continue
+            }
+        }
+        out.push_byte(s.byte(i))
+        i += 1u64
+    }
+    out.to_str() ?? s
+}
+
+priv fn redact_bearer_tokens(s: str) -> str {
+    let low = std.text.ascii_lower_str(s)
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        if i + 7u64 <= n && "${low[i..i + 7u64]}" == "bearer " {
+            out.push_str("Bearer <REDACTED>")
+            let j = i + 7u64
+            while j < n && s.byte(j) == ' ' { j += 1u64 }
+            while j < n && is_token_char(s.byte(j)) { j += 1u64 }
+            i = j
+            continue
+        }
+        out.push_byte(s.byte(i))
+        i += 1u64
+    }
+    out.to_str() ?? s
+}
+
+priv fn redact_known_secret_prefixes(s: str) -> str {
+    let prefixes: Vec<str> = [
+        "github_pat_",
+        "sk-ant-",
+        "sk-proj-",
+        "sk-live-",
+        "sk-test-",
+        "sk-",
+        "AIza",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "xoxb-",
+        "xoxp-",
+        "AKIA",
+        "el_",
+    ]
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let matched: u64 = 0u64
+        // Ensure we are at a token boundary so words like `model_x` don't match `el_`.
+        let at_boundary = i == 0u64 || !is_path_segment_char(s.byte(i - 1u64))
+        if at_boundary {
+            for pref in prefixes.view_of() {
+                let plen = pref.len()
+                if i + plen <= n && "${s[i..i + plen]}" == pref {
+                    let j = i + plen
+                    while j < n && is_token_char(s.byte(j)) { j += 1u64 }
+                    if j >= i + plen + 4u64 {
+                        matched = j
+                        break
+                    }
+                }
+            }
+        }
+        if matched > i {
+            out.push_str("<REDACTED_SECRET>")
+            i = matched
+        } else {
+            out.push_byte(s.byte(i))
+            i += 1u64
+        }
+    }
+    out.to_str() ?? s
+}
+
+priv fn redact_kv_secrets(s: str) -> str {
+    let keys: Vec<str> = [
+        "authorization",
+        "api_key",
+        "apikey",
+        "password",
+        "secret",
+        "token",
+    ]
+    let low = std.text.ascii_lower_str(s)
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let handled = false
+        let at_boundary = i == 0u64 || !is_path_segment_char(s.byte(i - 1u64))
+        if at_boundary {
+            for key in keys.view_of() {
+                let klen = key.len()
+                if i + klen < n && "${low[i..i + klen]}" == key {
+                    let p = i + klen
+                    // Optional closing quote in JSON (`"token": "..."`).
+                    let json_quoted = p < n && s.byte(p) == '"'
+                    if json_quoted { p += 1u64 }
+                    while p < n && s.byte(p) == ' ' { p += 1u64 }
+                    if p < n && (s.byte(p) == '=' || s.byte(p) == ':') {
+                        let sep_end = p + 1u64
+                        while sep_end < n && s.byte(sep_end) == ' ' { sep_end += 1u64 }
+                        let val_quoted = sep_end < n && (s.byte(sep_end) == '"' || s.byte(sep_end) == '\'')
+                        let qchar: u8 = if val_quoted { s.byte(sep_end) } else { 0u8 }
+                        let vstart = if val_quoted { sep_end + 1u64 } else { sep_end }
+                        let vend = vstart
+                        if val_quoted {
+                            while vend < n && s.byte(vend) != qchar { vend += 1u64 }
+                        } else {
+                            while vend < n && is_token_char(s.byte(vend)) { vend += 1u64 }
+                        }
+                        if vend > vstart {
+                            out.push_str("${s[i..vstart]}")
+                            out.push_str("<REDACTED>")
+                            if val_quoted && vend < n {
+                                out.push_byte(qchar)
+                                i = vend + 1u64
+                            } else {
+                                i = vend
+                            }
+                            handled = true
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        if !handled {
+            out.push_byte(s.byte(i))
+            i += 1u64
+        }
+    }
+    out.to_str() ?? s
+}
+
+priv fn redact_long_hex_tokens(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        if is_hex_char(s.byte(i)) {
+            let j = i
+            while j < n && is_hex_char(s.byte(j)) { j += 1u64 }
+            let run = j - i
+            let left_ok = i == 0u64 || !is_path_segment_char(s.byte(i - 1u64))
+            let right_ok = j == n || !is_path_segment_char(s.byte(j))
+            if run >= 32u64 && left_ok && right_ok {
+                out.push_str("<REDACTED_HEX>")
+                i = j
+                continue
+            }
+            out.push_str("${s[i..j]}")
+            i = j
+            continue
+        }
+        out.push_byte(s.byte(i))
+        i += 1u64
+    }
+    out.to_str() ?? s
+}
+
+/// Applies `redact_text` across every field of a `DoctorReport` and marks `redacted = true`.
+pub fn redact_report(r: DoctorReport, ctx: RedactionContext) -> DoctorReport {
+    let red_checks: Vec<DoctorCheck> = []
+    for c in r.checks {
+        let dets: Vec<str> = []
+        for d in c.details { dets.push(redact_text(d, ctx)) }
+        let rem: Option<str> = match c.remediation {
+            .Some(m) => .Some(redact_text(m, ctx)),
+            .None => .None,
+        }
+        red_checks.push(DoctorCheck {
+            id: c.id,
+            title: c.title,
+            status: c.status,
+            summary: redact_text(c.summary, ctx),
+            details: dets,
+            remediation: rem,
+        })
+    }
+    let red_tools: Vec<str> = []
+    for t in r.sound.tools_found { red_tools.push(redact_text(t, ctx)) }
+
+    DoctorReport {
+        zonda_version: redact_text(r.zonda_version, ctx),
+        redacted: true,
+        system: DoctorSystemInfo {
+            zonda_version: redact_text(r.system.zonda_version, ctx),
+            os_pretty: redact_text(r.system.os_pretty, ctx),
+            kernel: redact_text(r.system.kernel, ctx),
+            arch: redact_text(r.system.arch, ctx),
+            has_avx2: r.system.has_avx2,
+            glibc_version: redact_text(r.system.glibc_version, ctx),
+        },
+        compositor: DoctorCompositorInfo {
+            session_type: redact_text(r.compositor.session_type, ctx),
+            current_desktop: redact_text(r.compositor.current_desktop, ctx),
+            wayland_display_set: r.compositor.wayland_display_set,
+            wayland_socket_ok: r.compositor.wayland_socket_ok,
+            x11_display_set: r.compositor.x11_display_set,
+            portal_available: r.compositor.portal_available,
+        },
+        gpu: DoctorGpuInfo {
+            available: r.gpu.available,
+            adapter_name: redact_text(r.gpu.adapter_name, ctx),
+            is_software: r.gpu.is_software,
+            detail: redact_text(r.gpu.detail, ctx),
+        },
+        sound: DoctorSoundInfo {
+            backend: redact_text(r.sound.backend, ctx),
+            pipewire_socket: r.sound.pipewire_socket,
+            pulse_socket: r.sound.pulse_socket,
+            tools_found: red_tools,
+        },
+        ffmpeg: DoctorFfmpegInfo {
+            linked_version: redact_text(r.ffmpeg.linked_version, ctx),
+            linked_license: redact_text(r.ffmpeg.linked_license, ctx),
+            linked_configuration: redact_text(r.ffmpeg.linked_configuration, ctx),
+            has_h264_decoder: r.ffmpeg.has_h264_decoder,
+            has_libx264: r.ffmpeg.has_libx264,
+            has_h264_encoder: r.ffmpeg.has_h264_encoder,
+            has_aac_encoder: r.ffmpeg.has_aac_encoder,
+            cli_on_path: r.ffmpeg.cli_on_path,
+        },
+        whisper: DoctorWhisperInfo {
+            cli_found: r.whisper.cli_found,
+            binary_name: redact_text(r.whisper.binary_name, ctx),
+        },
+        agents: r.agents.clone(),
+        daemon: DoctorDaemonInfo {
+            state: redact_text(r.daemon.state, ctx),
+            binary_found: r.daemon.binary_found,
+            runtime_dir_exists: r.daemon.runtime_dir_exists,
+            runtime_dir_mode_ok: r.daemon.runtime_dir_mode_ok,
+            lock_held: r.daemon.lock_held,
+            discovery_exists: r.daemon.discovery_exists,
+            discovery_mode_ok: r.daemon.discovery_mode_ok,
+            protocol_version: r.daemon.protocol_version,
+            port: r.daemon.port,
+            health_status: match r.daemon.health_status {
+                .Some(hs) => .Some(redact_text(hs, ctx)),
+                .None => .None,
+            },
+        },
+        checks: red_checks,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Environment & system probes (strictly read-only; never reads project or secret files)
+// ---------------------------------------------------------------------------
+
+priv fn read_trimmed_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let res: Result<str, ()> = try { .Ok(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .Err(()),
+        std.Malformed { .. } => .Err(()),
+    }
+    match res {
+        .Ok(text) => {
+            let t = "${text.trim()}"
+            if t.is_empty() { .None } else { .Some(t) }
+        },
+        .Err(_) => .None,
+    }
+}
+
+priv fn find_on_path(program: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path_env) = std.sys.Env.var_non_empty("PATH") else { return false }
+    for dir in path_env.split(":") {
+        if dir.is_empty() { continue }
+        let candidate = std.path.join(dir, program)
+        let ok = try { std.sys.Fs.exists(candidate)? } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn run_short_command(program: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.timeout_ns = 2_000_000_000u64
+    let res = try std.sys.run_bytes(cmd, 4096u64)
+    let out = match res {
+        .Ok(o) => o,
+        .Err(_) => return .None,
+    }
+    let ok = match out.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+    if !ok { return .None }
+    let text = std.text.from_utf8_lossy(out.stdout.view_of())
+    let t = "${text.trim()}"
+    if !t.is_empty() { return .Some(t) }
+    let err_text = std.text.from_utf8_lossy(out.stderr.view_of())
+    let et = "${err_text.trim()}"
+    if !et.is_empty() { .Some(et) } else { .None }
+}
+
+priv fn probe_os_pretty() -> str needs { std.sys.Fs } {
+    let .Some(content) = read_trimmed_file("/etc/os-release") else { return "Linux" }
+    for line in content.lines() {
+        if line.starts_with("PRETTY_NAME=") {
+            let raw = "${line[12u64..]}"
+            let clean = "${raw.trim()}"
+            if clean.len() >= 2u64 && clean.starts_with("\"") && clean.ends_with("\"") {
+                return "${clean[1u64..clean.len() - 1u64]}"
+            }
+            return clean
+        }
+    }
+    "Linux"
+}
+
+priv fn probe_avx2() -> bool needs { std.sys.Fs } {
+    let .Some(info) = read_trimmed_file("/proc/cpuinfo") else { return false }
+    for line in info.lines() {
+        if !line.contains("avx2") { continue }
+        for word in std.text.split_whitespace(line) {
+            if word == "avx2" { return true }
+        }
+    }
+    false
+}
+
+priv fn probe_glibc_version() -> str needs { std.sys.Process } {
+    let .Some(out) = run_short_command("ldd", ["--version"]) else { return "unknown" }
+    for line in out.lines() {
+        let words = std.text.split_whitespace(line)
+        if !words.is_empty() {
+            let last = words[words.len() - 1u64].clone()
+            if last.contains(".") {
+                return last
+            }
+        }
+        break
+    }
+    "unknown"
+}
+
+priv fn host_arch_str() -> str {
+    match std.os.host_cpu() {
+        .X86_64 => "x86_64",
+        .Aarch64 => "aarch64",
+    }
+}
+
+priv fn probe_system() -> (DoctorSystemInfo, DoctorCheck) needs { std.sys.Fs, std.sys.Process } {
+    let os_pretty = probe_os_pretty()
+    let kernel = read_trimmed_file("/proc/sys/kernel/osrelease") ?? "unknown"
+    let arch = host_arch_str()
+    let has_avx2 = probe_avx2()
+    let glibc = probe_glibc_version()
+
+    let info = DoctorSystemInfo {
+        zonda_version: zonda.proto.VERSION.clone(),
+        os_pretty: os_pretty.clone(),
+        kernel: kernel.clone(),
+        arch: arch.clone(),
+        has_avx2,
+        glibc_version: glibc.clone(),
+    }
+
+    let details: Vec<str> = [
+        "Zonda: ${zonda.proto.VERSION}",
+        "OS: $os_pretty",
+        "Kernel: $kernel ($arch)",
+        "AVX2: ${if has_avx2 { "yes" } else { "no" }}",
+        "glibc: $glibc",
+    ]
+    let (status, summary, remediation) = if !has_avx2 {
+        (
+            CheckStatus.Error,
+            "$os_pretty ($arch) — CPU lacks AVX2",
+            Option<str>.Some("Zonda Linux builds require an x86-64 CPU with AVX2 (x86-64-v3)."),
+        )
+    } else {
+        (
+            CheckStatus.Ok,
+            "Zonda ${zonda.proto.VERSION} on $os_pretty (kernel $kernel, $arch, AVX2, glibc $glibc)",
+            Option<str>.None,
+        )
+    }
+    (info, DoctorCheck { id: "system", title: "System", status, summary, details, remediation })
+}
+
+priv fn probe_compositor() -> (DoctorCompositorInfo, DoctorCheck) needs { std.sys.Env, std.sys.Fs } {
+    let session_type = std.sys.Env.var_non_empty("XDG_SESSION_TYPE") ?? "unset"
+    let desktop = std.sys.Env.var_non_empty("XDG_CURRENT_DESKTOP") ?? "unset"
+    let wayland_opt = std.sys.Env.var_non_empty("WAYLAND_DISPLAY")
+    let wayland_set = wayland_opt is .Some(_)
+    let x11_set = std.sys.Env.var_non_empty("DISPLAY") is .Some(_)
+
+    let wayland_socket_ok = false
+    if wayland_opt is .Some(wd) {
+        if wd.starts_with("/") {
+            wayland_socket_ok = try { std.sys.Fs.exists(wd)? } catch { std.sys.IoError { .. } => false }
+        } else if std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") is .Some(rt) {
+            let sock = std.path.join(rt, wd)
+            wayland_socket_ok = try { std.sys.Fs.exists(sock)? } catch { std.sys.IoError { .. } => false }
+        }
+    }
+
+    let portal_available = find_on_path("xdg-desktop-portal")
+        || (try { std.sys.Fs.exists("/usr/libexec/xdg-desktop-portal")? } catch { std.sys.IoError { .. } => false })
+        || (try { std.sys.Fs.exists("/usr/lib/xdg-desktop-portal")? } catch { std.sys.IoError { .. } => false })
+
+    let info = DoctorCompositorInfo {
+        session_type: session_type.clone(),
+        current_desktop: desktop.clone(),
+        wayland_display_set: wayland_set,
+        wayland_socket_ok,
+        x11_display_set: x11_set,
+        portal_available,
+    }
+
+    let details: Vec<str> = [
+        "Session type: $session_type",
+        "Desktop: $desktop",
+        "Wayland socket: ${if wayland_socket_ok { "reachable" } else if wayland_set { "WAYLAND_DISPLAY set, socket missing" } else { "not set" }}",
+        "X11 DISPLAY: ${if x11_set { "set" } else { "not set" }}",
+        "xdg-desktop-portal: ${if portal_available { "available" } else { "not found" }}",
+    ]
+
+    let (status, summary, remediation) = if wayland_socket_ok {
+        if portal_available {
+            (CheckStatus.Ok, "Wayland ($desktop) with xdg-desktop-portal", Option<str>.None)
+        } else {
+            (
+                CheckStatus.Warn,
+                "Wayland ($desktop), but xdg-desktop-portal not found",
+                Option<str>.Some("Install xdg-desktop-portal and a desktop backend (e.g. xdg-desktop-portal-gtk) for native file dialogs."),
+            )
+        }
+    } else if x11_set {
+        let rem = if portal_available {
+            "Running on X11 fallback; Wayland is recommended for lowest-latency 120 Hz presentation."
+        } else {
+            "Running on X11 fallback and xdg-desktop-portal is missing; install xdg-desktop-portal-gtk for native file dialogs."
+        }
+        (CheckStatus.Warn, "X11 ($desktop)", Option<str>.Some(rem))
+    } else if wayland_set {
+        (
+            CheckStatus.Warn,
+            "WAYLAND_DISPLAY is set but the compositor socket is missing",
+            Option<str>.Some("Verify your Wayland compositor is running and XDG_RUNTIME_DIR points to your active session."),
+        )
+    } else {
+        (
+            CheckStatus.Warn,
+            "Headless (no Wayland or X11 display detected)",
+            Option<str>.Some("Start a Wayland or X11 desktop session before launching zonda-ui. Headless CLI commands (zonda export, zonda render-frame) still work."),
+        )
+    }
+
+    (info, DoctorCheck { id: "compositor", title: "Compositor", status, summary, details, remediation })
+}
+
+priv fn probe_gpu() -> (DoctorGpuInfo, DoctorCheck) needs { render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe } {
+    let gpu_res = try render.OffscreenGpu.new()
+    match move gpu_res {
+        .Ok(gpu) => {
+            let adapter_opt = gpu.adapter_info()
+            gpu.close()
+            match adapter_opt {
+                .Some(ad) => {
+                    let info = DoctorGpuInfo {
+                        available: true,
+                        adapter_name: ad.name.clone(),
+                        is_software: ad.is_software,
+                        detail: if ad.is_software { "software Vulkan fallback" } else { "hardware Vulkan" },
+                    }
+                    let details: Vec<str> = [
+                        "Adapter: ${ad.name}",
+                        "Acceleration: ${if ad.is_software { "software (CPU)" } else { "hardware (GPU)" }}",
+                    ]
+                    if ad.is_software {
+                        (
+                            info,
+                            DoctorCheck {
+                                id: "gpu",
+                                title: "GPU",
+                                status: .Warn,
+                                summary: "Software Vulkan renderer (${ad.name})",
+                                details,
+                                remediation: .Some("Install your GPU's Vulkan ICD driver (e.g. mesa-vulkan-drivers, vulkan-radeon, vulkan-intel, or nvidia-utils) so rendering and 120 Hz playback run on hardware."),
+                            },
+                        )
+                    } else {
+                        (
+                            info,
+                            DoctorCheck {
+                                id: "gpu",
+                                title: "GPU",
+                                status: .Ok,
+                                summary: "${ad.name} (hardware Vulkan)",
+                                details,
+                                remediation: .None,
+                            },
+                        )
+                    }
+                },
+                .None => {
+                    let info = DoctorGpuInfo {
+                        available: true,
+                        adapter_name: "unknown",
+                        is_software: false,
+                        detail: "Vulkan device opened without adapter name",
+                    }
+                    (
+                        info,
+                        DoctorCheck {
+                            id: "gpu",
+                            title: "GPU",
+                            status: .Warn,
+                            summary: "Vulkan device initialized (adapter name unavailable)",
+                            details: ["Adapter: unknown"],
+                            remediation: .Some("Update your Vulkan ICD driver if rendering behaves unexpectedly."),
+                        },
+                    )
+                },
+            }
+        },
+        .Err(err) => {
+            let msg = render.RenderError.message(err)
+            let info = DoctorGpuInfo {
+                available: false,
+                adapter_name: "",
+                is_software: false,
+                detail: msg.clone(),
+            }
+            (
+                info,
+                DoctorCheck {
+                    id: "gpu",
+                    title: "GPU",
+                    status: .Error,
+                    summary: "No Vulkan GPU adapter available ($msg)",
+                    details: ["Error: $msg"],
+                    remediation: .Some("Install libvulkan1 and a Vulkan driver for your GPU (e.g. mesa-vulkan-drivers, vulkan-radeon, vulkan-intel, or nvidia-utils)."),
+                },
+            )
+        },
+    }
+}
+
+priv fn probe_sound() -> (DoctorSoundInfo, DoctorCheck) needs { std.sys.Env, std.sys.Fs } {
+    let pw_sock = false
+    let pulse_sock = false
+
+    if std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") is .Some(rt) {
+        let pw_name = std.sys.Env.var_non_empty("PIPEWIRE_REMOTE") ?? "pipewire-0"
+        let pw_path = if pw_name.starts_with("/") { pw_name } else { std.path.join(rt, pw_name) }
+        pw_sock = try { std.sys.Fs.exists(pw_path)? } catch { std.sys.IoError { .. } => false }
+        let pulse_path = std.path.join(std.path.join(rt, "pulse"), "native")
+        pulse_sock = try { std.sys.Fs.exists(pulse_path)? } catch { std.sys.IoError { .. } => false }
+    }
+    if std.sys.Env.var_non_empty("PULSE_SERVER") is .Some(_) {
+        pulse_sock = true
+    }
+
+    let tools_found: Vec<str> = []
+    for tool in ["pw-cli", "wpctl", "pactl"] {
+        if find_on_path(tool) {
+            tools_found.push(tool.clone())
+        }
+    }
+
+    let backend = if pw_sock {
+        "pipewire"
+    } else if pulse_sock {
+        "pulseaudio"
+    } else {
+        "none"
+    }
+
+    let info = DoctorSoundInfo {
+        backend: backend.clone(),
+        pipewire_socket: pw_sock,
+        pulse_socket: pulse_sock,
+        tools_found: tools_found.clone(),
+    }
+
+    let tools_summary = if tools_found.is_empty() { "none".clone() } else { std.text.join(tools_found, ", ") }
+    let details: Vec<str> = [
+        "PipeWire socket: ${if pw_sock { "reachable" } else { "not found" }}",
+        "PulseAudio socket: ${if pulse_sock { "reachable" } else { "not found" }}",
+        "Audio CLI tools: $tools_summary",
+    ]
+
+    let (status, summary, remediation) = if pw_sock {
+        (CheckStatus.Ok, "PipeWire socket reachable", Option<str>.None)
+    } else if pulse_sock {
+        (
+            CheckStatus.Warn,
+            "PulseAudio detected, but PipeWire socket not found",
+            Option<str>.Some("Zonda's audio engine connects to PipeWire directly. Enable PipeWire (`systemctl --user enable --now pipewire pipewire-pulse wireplumber`) for live timeline audio."),
+        )
+    } else {
+        (
+            CheckStatus.Warn,
+            "No PipeWire or PulseAudio sound server socket detected",
+            Option<str>.Some("Start PipeWire in your user session (`systemctl --user enable --now pipewire wireplumber`). Headless CLI exports still work without a sound server."),
+        )
+    }
+
+    (info, DoctorCheck { id: "sound", title: "Sound Server", status, summary, details, remediation })
+}
+
+priv fn probe_ffmpeg() -> (DoctorFfmpegInfo, DoctorCheck) needs { std.sys.Env, std.sys.Fs, frames.FramesFfi } {
+    let rt = frames.ffmpeg_runtime_info()
+    let cli_found = find_on_path("ffmpeg")
+    let info = DoctorFfmpegInfo {
+        linked_version: rt.version.clone(),
+        linked_license: rt.license.clone(),
+        linked_configuration: rt.configuration.clone(),
+        has_h264_decoder: rt.has_h264_decoder,
+        has_libx264: rt.has_libx264,
+        has_h264_encoder: rt.has_h264_encoder,
+        has_aac_encoder: rt.has_aac_encoder,
+        cli_on_path: cli_found,
+    }
+
+    let details: Vec<str> = [
+        "Linked FFmpeg: ${rt.version}",
+        "Linked license: ${rt.license}",
+        "H.264 decoder: ${if rt.has_h264_decoder { "yes" } else { "no" }}",
+        "H.264 encoder: ${if rt.has_libx264 { "yes (libx264)" } else if rt.has_h264_encoder { "yes" } else { "no" }}",
+        "AAC encoder: ${if rt.has_aac_encoder { "yes" } else { "no" }}",
+        "External ffmpeg CLI on PATH: ${if cli_found { "yes" } else { "no (not required)" }}",
+    ]
+
+    let (status, summary, remediation) = if rt.version.is_empty() || !rt.has_h264_decoder {
+        (
+            CheckStatus.Error,
+            "Linked FFmpeg missing or lacks H.264 decode support",
+            Option<str>.Some("Reinstall Zonda or ensure the bundled FFmpeg 9 shared libraries in ../lib are intact."),
+        )
+    } else if !rt.has_h264_encoder || !rt.has_aac_encoder {
+        (
+            CheckStatus.Warn,
+            "Linked FFmpeg ${rt.version} (${rt.license}) — missing H.264 or AAC encoder",
+            Option<str>.Some("MP4 export requires both an H.264 encoder (libx264/libopenh264) and an AAC encoder in the linked FFmpeg libraries."),
+        )
+    } else {
+        (
+            CheckStatus.Ok,
+            "Linked FFmpeg ${rt.version} (${rt.license}, H.264 decode/encode + AAC ready)",
+            Option<str>.None,
+        )
+    }
+
+    (info, DoctorCheck { id: "ffmpeg", title: "FFmpeg", status, summary, details, remediation })
+}
+
+priv fn probe_whisper() -> (DoctorWhisperInfo, DoctorCheck) needs { std.sys.Env, std.sys.Fs } {
+    let has_whisper_cli = find_on_path("whisper-cli")
+    let has_whisper = if has_whisper_cli { false } else { find_on_path("whisper") }
+
+    let (found, bin_name) = if has_whisper_cli {
+        (true, "whisper-cli".clone())
+    } else if has_whisper {
+        (true, "whisper".clone())
+    } else {
+        (false, "whisper-cli".clone())
+    }
+
+    let info = DoctorWhisperInfo { cli_found: found, binary_name: bin_name.clone() }
+    let details: Vec<str> = [
+        "Expected binary: whisper-cli",
+        "On PATH: ${if has_whisper_cli { "whisper-cli" } else if has_whisper { "whisper (not whisper-cli)" } else { "not found" }}",
+    ]
+
+    let (status, summary, remediation) = if has_whisper_cli {
+        (CheckStatus.Ok, "whisper-cli found on PATH", Option<str>.None)
+    } else if has_whisper {
+        (
+            CheckStatus.Warn,
+            "Found `whisper` on PATH, but Zonda's built-in tool expects `whisper-cli` (whisper.cpp)",
+            Option<str>.Some("Install whisper.cpp (`whisper-cli`) on PATH or configure a custom Media Tool plugin pointing at your Whisper binary (docs/adr/0003-whisper-external-process-tool-plugin.md)."),
+        )
+    } else {
+        (
+            CheckStatus.Warn,
+            "whisper-cli not found on PATH (optional: needed only for local transcription)",
+            Option<str>.Some("Install whisper.cpp (`whisper-cli`) on PATH and download a GGML Whisper model to enable local speech-to-text transcription."),
+        )
+    }
+
+    (info, DoctorCheck { id: "whisper", title: "Whisper", status, summary, details, remediation })
+}
+
+priv fn managed_agent_exists(config_dir_opt: Option<str>, kind: str, bin: str) -> bool needs { std.sys.Fs } {
+    let .Some(cfg) = config_dir_opt else { return false }
+    let path = std.path.join(
+        std.path.join(
+            std.path.join(std.path.join(std.path.join(cfg, "agents"), kind), "node_modules"),
+            ".bin",
+        ),
+        bin,
+    )
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn probe_agents(global: GlobalOpts) -> (Vec<DoctorAgentEntry>, DoctorCheck) needs { std.sys.Env, std.sys.Fs } {
+    let cfg_opt: Option<str> = try { .Some(resolve_config_abs(global.config_dir)?) } catch {
+        _ => .None,
+    }
+
+    let specs: Vec<(str, str, str)> = [
+        ("claude-code", "claude-agent-acp", "claude"),
+        ("gemini-cli", "gemini", "gemini"),
+        ("codex", "codex-acp", "codex"),
+        ("opencode", "opencode", "opencode"),
+    ]
+
+    let entries: Vec<DoctorAgentEntry> = []
+    let available_names: Vec<str> = []
+    let details: Vec<str> = []
+
+    for spec in specs {
+        let kind = spec.0
+        let acp_bin = spec.1
+        let alt_bin = spec.2
+        let on_path = find_on_path(acp_bin) || (alt_bin != acp_bin && find_on_path(alt_bin))
+        let is_managed = managed_agent_exists(cfg_opt, kind, acp_bin)
+        let src = if on_path && is_managed {
+            "system+managed"
+        } else if on_path {
+            "system"
+        } else if is_managed {
+            "managed"
+        } else {
+            "not installed"
+        }
+        entries.push(DoctorAgentEntry { kind: kind.clone(), source: src.clone() })
+        details.push("$kind: $src")
+        if src != "not installed" {
+            available_names.push("$kind ($src)")
+        }
+    }
+
+    let (status, summary, remediation) = if !available_names.is_empty() {
+        (
+            CheckStatus.Ok,
+            "Available: ${std.text.join(available_names, ", ")}",
+            Option<str>.None,
+        )
+    } else {
+        (
+            CheckStatus.Warn,
+            "No ACP agent CLI found (optional: needed only for AI chat)",
+            Option<str>.Some("Install an ACP agent CLI (claude-code, gemini-cli, codex, or opencode) on PATH or install one from Zonda's Chat settings."),
+        )
+    }
+
+    (entries, DoctorCheck { id: "agents", title: "ACP Agents", status, summary, details, remediation })
+}
+
+priv fn daemon_binary_available() -> bool needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("ZONDA_DAEMON_BIN") is .Some(explicit) {
+        let ok = try { std.sys.Fs.exists(explicit)? } catch { std.sys.IoError { .. } => false }
+        if ok { return true }
+    }
+    if (try std.sys.Fs.resolve("/proc/self/exe")) is .Ok(exe) {
+        if (try std.path.parent(exe)) is .Ok(dir) {
+            let sibling = std.path.join(dir, "zondad")
+            let ok = try { std.sys.Fs.exists(sibling)? } catch { std.sys.IoError { .. } => false }
+            if ok { return true }
+        }
+    }
+    find_on_path("zondad")
+}
+
+priv fn probe_daemon(global: GlobalOpts) -> (DoctorDaemonInfo, DoctorCheck) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.os.Libc,
+} {
+    let bin_found = daemon_binary_available()
+    let rt_opt: Option<str> = try { .Some(resolve_runtime_abs(global.runtime_dir, global.config_dir)?) } catch {
+        _ => .None,
+    }
+
+    let rt_exists = false
+    let rt_mode_ok = true
+    let lock_held = false
+    let disc_exists = false
+    let disc_mode_ok = true
+
+    if rt_opt is .Some(rt_raw) {
+        let rt = zonda.client.strip_trailing_dir_separators(rt_raw)
+        if (try std.os.lstat(rt)) is .Ok(st) {
+            rt_exists = true
+            let mode = std.sys.stat_mode(st).to_u32()
+            rt_mode_ok = (mode & S_IFMT_MASK) == S_IFDIR_KIND && (mode & 0o7077u32) == 0u32
+        }
+        if rt_exists {
+            lock_held = is_daemon_lock_held(rt)
+            let dj = std.path.join(rt, zonda.client.DISCOVERY_FILE_NAME)
+            if (try std.os.lstat(dj)) is .Ok(dst) {
+                disc_exists = true
+                let dmode = std.sys.stat_mode(dst).to_u32()
+                disc_mode_ok = (dmode & S_IFMT_MASK) == S_IFREG_KIND && (dmode & 0o7177u32) == 0u32
+            }
+        }
+    }
+
+    // Probe running daemon without ever spawning one or exposing the bearer token.
+    let conn_res = try connect_existing_session(global)
+    match move conn_res {
+        .Ok(client) => {
+            let info_d = client.discovery()
+            let health_res = try client.health()
+            match health_res {
+                .Ok(health) => {
+                    let info = DoctorDaemonInfo {
+                        state: "running",
+                        binary_found: bin_found,
+                        runtime_dir_exists: rt_exists,
+                        runtime_dir_mode_ok: rt_mode_ok,
+                        lock_held,
+                        discovery_exists: disc_exists,
+                        discovery_mode_ok: disc_mode_ok,
+                        protocol_version: .Some(health.protocol_version.to_u64()),
+                        port: .Some(info_d.port),
+                        health_status: .Some(health.status.clone()),
+                    }
+                    let details: Vec<str> = [
+                        "State: running",
+                        "Loopback port: ${info_d.port}",
+                        "Protocol version: ${health.protocol_version}",
+                        "Health: ${health.status}",
+                        "zondad binary: ${if bin_found { "found" } else { "not found" }}",
+                    ]
+                    return (
+                        info,
+                        DoctorCheck {
+                            id: "daemon",
+                            title: "Daemon (zondad)",
+                            status: .Ok,
+                            summary: "zondad running (port=${info_d.port}, protocol_version=${health.protocol_version}, status=${health.status})",
+                            details,
+                            remediation: .None,
+                        },
+                    )
+                },
+                .Err(herr) => {
+                    let msg = herr.message()
+                    let info = DoctorDaemonInfo {
+                        state: "unhealthy",
+                        binary_found: bin_found,
+                        runtime_dir_exists: rt_exists,
+                        runtime_dir_mode_ok: rt_mode_ok,
+                        lock_held,
+                        discovery_exists: disc_exists,
+                        discovery_mode_ok: disc_mode_ok,
+                        protocol_version: .None,
+                        port: .Some(info_d.port),
+                        health_status: .None,
+                    }
+                    return (
+                        info,
+                        DoctorCheck {
+                            id: "daemon",
+                            title: "Daemon (zondad)",
+                            status: .Error,
+                            summary: "zondad discovery found but health probe failed ($msg)",
+                            details: ["State: unhealthy", "Error: $msg"],
+                            remediation: .Some("Run `zonda daemon stop` (or stop the stale zondad process) and retry so Zonda starts a fresh daemon."),
+                        },
+                    )
+                },
+            }
+        },
+        .Err(cerr) => {
+            let is_unsafe = (rt_exists && !rt_mode_ok) || (disc_exists && !disc_mode_ok)
+            let state = if is_unsafe { "unsafe_permissions" } else if !bin_found { "missing_binary" } else { "stopped" }
+            let info = DoctorDaemonInfo {
+                state: state.clone(),
+                binary_found: bin_found,
+                runtime_dir_exists: rt_exists,
+                runtime_dir_mode_ok: rt_mode_ok,
+                lock_held,
+                discovery_exists: disc_exists,
+                discovery_mode_ok: disc_mode_ok,
+                protocol_version: .None,
+                port: .None,
+                health_status: .None,
+            }
+            let details: Vec<str> = [
+                "State: $state",
+                "zondad binary: ${if bin_found { "found" } else { "not found" }}",
+                "Runtime dir: ${if !rt_exists { "not created yet" } else if rt_mode_ok { "0700 ok" } else { "unsafe mode/type" }}",
+                "Discovery file: ${if !disc_exists { "absent" } else if disc_mode_ok { "0600 ok" } else { "unsafe mode/type" }}",
+                "Lock held: ${if lock_held { "yes" } else { "no" }}",
+            ]
+            if is_unsafe {
+                return (
+                    info,
+                    DoctorCheck {
+                        id: "daemon",
+                        title: "Daemon (zondad)",
+                        status: .Error,
+                        summary: "Runtime directory or discovery file has unsafe permissions",
+                        details,
+                        remediation: .Some("Ensure the Zonda runtime directory is a regular 0700 directory owned by your user and remove any stale daemon.json while zondad is stopped."),
+                    },
+                )
+            }
+            if !bin_found {
+                return (
+                    info,
+                    DoctorCheck {
+                        id: "daemon",
+                        title: "Daemon (zondad)",
+                        status: .Error,
+                        summary: "zondad binary not found beside zonda or on PATH",
+                        details,
+                        remediation: .Some("Reinstall Zonda so `zondad` sits beside `zonda`, or set ZONDA_DAEMON_BIN to the absolute path of `zondad`."),
+                    },
+                )
+            }
+            let _ = cerr
+            let summary = if disc_exists && !lock_held {
+                "zondad stopped (stale discovery file present; will clean up automatically on next start)"
+            } else {
+                "zondad stopped (starts automatically on demand)"
+            }
+            let (st, rem) = if disc_exists && !lock_held {
+                (CheckStatus.Warn, Option<str>.Some("Run any zonda command (e.g. `zonda project ls`) or launch zonda-ui to start a fresh zondad instance."))
+            } else {
+                (CheckStatus.Ok, Option<str>.None)
+            }
+            (
+                info,
+                DoctorCheck {
+                    id: "daemon",
+                    title: "Daemon (zondad)",
+                    status: st,
+                    summary,
+                    details,
+                    remediation: rem,
+                },
+            )
+        },
+    }
+}
+
+/// Runs all diagnostic checks without mutating state or reading projects/secrets.
+pub fn collect_doctor_report(global: GlobalOpts) -> DoctorReport needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Process,
+    std.os.Libc,
+    frames.FramesFfi,
+    render.Wgpu,
+    render.Memory,
+    render.WgpuCallbacks,
+    std.Unsafe,
+} {
+    let (sys_info, sys_check) = probe_system()
+    let (comp_info, comp_check) = probe_compositor()
+    let (gpu_info, gpu_check) = probe_gpu()
+    let (snd_info, snd_check) = probe_sound()
+    let (ff_info, ff_check) = probe_ffmpeg()
+    let (wh_info, wh_check) = probe_whisper()
+    let (ag_info, ag_check) = probe_agents(global)
+    let (dm_info, dm_check) = probe_daemon(global)
+
+    DoctorReport {
+        zonda_version: zonda.proto.VERSION.clone(),
+        redacted: false,
+        system: sys_info,
+        compositor: comp_info,
+        gpu: gpu_info,
+        sound: snd_info,
+        ffmpeg: ff_info,
+        whisper: wh_info,
+        agents: ag_info,
+        daemon: dm_info,
+        checks: [sys_check, comp_check, gpu_check, snd_check, ff_check, wh_check, ag_check, dm_check],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Formatting (human terminal, Markdown bug report, and structured JSON)
+// ---------------------------------------------------------------------------
+
+pub fn format_doctor_text(r: DoctorReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("Zonda Doctor (v${r.zonda_version})\n")
+    out.push_str("----------------------------------------\n")
+    for c in r.checks.view_of() {
+        out.push_str("${c.status.tag()} ${c.title}: ${c.summary}\n")
+        if c.remediation is .Some(fix) {
+            out.push_str("       What to do: $fix\n")
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn format_doctor_markdown(r: DoctorReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_str("# Zonda Diagnostic Report\n\n")
+    out.push_str("> Redacted for bug reports: contains system diagnostics only. ")
+    out.push_str("No secrets, auth credentials, API keys, project content, recent project lists, or personal paths are included.\n\n")
+    out.push_str("- **Zonda version:** `${r.zonda_version}`\n")
+    out.push_str("- **Redacted:** `${if r.redacted { "true" } else { "false" }}`\n\n")
+    out.push_str("## Summary\n\n")
+    for c in r.checks.view_of() {
+        out.push_str("- **${c.status.tag()} ${c.title}:** ${c.summary}\n")
+        if c.remediation is .Some(fix) {
+            out.push_str("  - *What to do:* $fix\n")
+        }
+    }
+    out.push_str("\n## Details\n\n")
+    for c in r.checks.view_of() {
+        out.push_str("### ${c.title}\n\n")
+        for d in c.details.view_of() {
+            out.push_str("- $d\n")
+        }
+        if c.remediation is .Some(fix) {
+            out.push_str("- **What to do:** $fix\n")
+        }
+        out.push_str("\n")
+    }
+    out.to_str() ?? ""
+}
+
+priv fn json_opt_u64(v: Option<u64>) -> str {
+    match v { .Some(x) => "$x", .None => "null" }
+}
+
+priv fn json_opt_u16(v: Option<u16>) -> str {
+    match v { .Some(x) => "$x", .None => "null" }
+}
+
+priv fn json_opt_str(v: Option<str>) -> str {
+    match v { .Some(x) => json_str(x), .None => "null" }
+}
+
+pub fn format_doctor_json(r: DoctorReport) -> str fails { CliError } {
+    let sys_json = make_object([
+        ("zonda_version", json_str(r.system.zonda_version)),
+        ("os_pretty", json_str(r.system.os_pretty)),
+        ("kernel", json_str(r.system.kernel)),
+        ("arch", json_str(r.system.arch)),
+        ("has_avx2", json_bool(r.system.has_avx2)),
+        ("glibc_version", json_str(r.system.glibc_version)),
+    ])
+    let comp_json = make_object([
+        ("session_type", json_str(r.compositor.session_type)),
+        ("current_desktop", json_str(r.compositor.current_desktop)),
+        ("wayland_display_set", json_bool(r.compositor.wayland_display_set)),
+        ("wayland_socket_ok", json_bool(r.compositor.wayland_socket_ok)),
+        ("x11_display_set", json_bool(r.compositor.x11_display_set)),
+        ("portal_available", json_bool(r.compositor.portal_available)),
+    ])
+    let gpu_json = make_object([
+        ("available", json_bool(r.gpu.available)),
+        ("adapter_name", json_str(r.gpu.adapter_name)),
+        ("is_software", json_bool(r.gpu.is_software)),
+        ("detail", json_str(r.gpu.detail)),
+    ])
+    let snd_tools: Vec<str> = []
+    for t in r.sound.tools_found.view_of() { snd_tools.push(json_str(t)) }
+    let snd_json = make_object([
+        ("backend", json_str(r.sound.backend)),
+        ("pipewire_socket", json_bool(r.sound.pipewire_socket)),
+        ("pulse_socket", json_bool(r.sound.pulse_socket)),
+        ("tools_found", make_array(snd_tools)),
+    ])
+    let ff_json = make_object([
+        ("linked_version", json_str(r.ffmpeg.linked_version)),
+        ("linked_license", json_str(r.ffmpeg.linked_license)),
+        ("linked_configuration", json_str(r.ffmpeg.linked_configuration)),
+        ("has_h264_decoder", json_bool(r.ffmpeg.has_h264_decoder)),
+        ("has_libx264", json_bool(r.ffmpeg.has_libx264)),
+        ("has_h264_encoder", json_bool(r.ffmpeg.has_h264_encoder)),
+        ("has_aac_encoder", json_bool(r.ffmpeg.has_aac_encoder)),
+        ("cli_on_path", json_bool(r.ffmpeg.cli_on_path)),
+    ])
+    let wh_json = make_object([
+        ("cli_found", json_bool(r.whisper.cli_found)),
+        ("binary_name", json_str(r.whisper.binary_name)),
+    ])
+    let ag_items: Vec<str> = []
+    for a in r.agents.view_of() {
+        ag_items.push(make_object([("kind", json_str(a.kind)), ("source", json_str(a.source))]))
+    }
+    let dm_json = make_object([
+        ("state", json_str(r.daemon.state)),
+        ("binary_found", json_bool(r.daemon.binary_found)),
+        ("runtime_dir_exists", json_bool(r.daemon.runtime_dir_exists)),
+        ("runtime_dir_mode_ok", json_bool(r.daemon.runtime_dir_mode_ok)),
+        ("lock_held", json_bool(r.daemon.lock_held)),
+        ("discovery_exists", json_bool(r.daemon.discovery_exists)),
+        ("discovery_mode_ok", json_bool(r.daemon.discovery_mode_ok)),
+        ("protocol_version", json_opt_u64(r.daemon.protocol_version)),
+        ("port", json_opt_u16(r.daemon.port)),
+        ("health_status", json_opt_str(r.daemon.health_status)),
+    ])
+
+    let check_items: Vec<str> = []
+    for c in r.checks.view_of() {
+        let dets: Vec<str> = []
+        for d in c.details.view_of() { dets.push(json_str(d)) }
+        check_items.push(make_object([
+            ("id", json_str(c.id)),
+            ("title", json_str(c.title)),
+            ("status", json_str(c.status.as_str())),
+            ("summary", json_str(c.summary)),
+            ("details", make_array(dets)),
+            ("remediation", json_opt_str(c.remediation)),
+        ]))
+    }
+
+    let compact = make_object([
+        ("zonda_version", json_str(r.zonda_version)),
+        ("redacted", json_bool(r.redacted)),
+        ("system", sys_json),
+        ("compositor", comp_json),
+        ("gpu", gpu_json),
+        ("sound", snd_json),
+        ("ffmpeg", ff_json),
+        ("whisper", wh_json),
+        ("agents", make_array(ag_items)),
+        ("daemon", dm_json),
+        ("checks", make_array(check_items)),
+    ])
+    pretty_newline(compact)?
+}
+
+pub fn run_doctor(global: GlobalOpts, json: bool, report_path: Option<str>) -> () needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Process,
+    std.os.Libc,
+    frames.FramesFfi,
+    render.Wgpu,
+    render.Memory,
+    render.WgpuCallbacks,
+    std.Unsafe,
+} fails { CliError } {
+    let raw_report = collect_doctor_report(global)
+    let ctx = RedactionContext.from_env(global)
+    let safe_report = redact_report(raw_report, ctx)
+
+    if report_path is .Some(dest_raw) {
+        let dest = absolutize_validated(dest_raw)?
+        let content = if json {
+            format_doctor_json(safe_report)?
+        } else {
+            format_doctor_markdown(safe_report)
+        }
+        // Final defense-in-depth redaction pass over the rendered document.
+        let scrubbed = redact_text(content, ctx)
+        try { std.sys.write_text(dest, scrubbed)? } catch {
+            err => fail CliError.Message { text: "failed to write diagnostic report: ${io_error_text(err)}" },
+        }
+        say("Wrote redacted diagnostic report to $dest")
+        return ()
+    }
+
+    if json {
+        say_raw(format_doctor_json(safe_report)?)
+    } else {
+        say_raw(format_doctor_text(safe_report))
+    }
+}

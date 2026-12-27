@@ -1,21 +1,26 @@
 #!/usr/bin/env bash
 # Build a Type-2 x86_64 AppImage from a staged Linux bundle directory using:
 #   - official pinned AppImage/type2-runtime (ELF64 + static FUSE3/extract-and-run)
-#   - standard mksquashfs (zstd compression)
+#   - standard mksquashfs (zstd compression, deterministic timestamps and single-processor ordering)
 #
 # The AppImage does not update itself.
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+
 STAGE_DIR=""
 RUNTIME_BIN=""
 OUT_PATH=""
+SOURCE_DATE_EPOCH_ARG="${SOURCE_DATE_EPOCH:-}"
 
 usage() {
   cat <<'EOF'
-Usage: build-appimage.sh --stage-dir <dir> --runtime <runtime-x86_64> --out <Zonda.AppImage>
-  --stage-dir <dir>         Staged Linux bundle dir produced by stage-bundle.sh
-  --runtime <file>          Pinned AppImage/type2-runtime ELF64 runtime-x86_64 binary
-  --out <file>              Output .AppImage file path
+Usage: build-appimage.sh --stage-dir <dir> --runtime <runtime-x86_64> --out <Zonda.AppImage> [options]
+  --stage-dir <dir>            Staged Linux bundle dir produced by stage-bundle.sh
+  --runtime <file>             Pinned AppImage/type2-runtime ELF64 runtime-x86_64 binary
+  --out <file>                 Output .AppImage file path
+  --source-date-epoch <epoch>  Timestamp for reproducible SquashFS image (default: SOURCE_DATE_EPOCH or git HEAD commit time)
 EOF
 }
 
@@ -24,6 +29,7 @@ while [[ $# -gt 0 ]]; do
     --stage-dir) STAGE_DIR="$2"; shift 2 ;;
     --runtime) RUNTIME_BIN="$2"; shift 2 ;;
     --out) OUT_PATH="$2"; shift 2 ;;
+    --source-date-epoch) SOURCE_DATE_EPOCH_ARG="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "error: unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -43,6 +49,18 @@ if [[ -z "${OUT_PATH}" ]]; then
 fi
 if ! command -v mksquashfs >/dev/null 2>&1; then
   echo "error: mksquashfs not found (install squashfs-tools)" >&2
+  exit 1
+fi
+
+if [[ -z "${SOURCE_DATE_EPOCH_ARG}" ]]; then
+  if command -v git >/dev/null 2>&1 && git -C "${REPO_ROOT}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    SOURCE_DATE_EPOCH_ARG="$(git -C "${REPO_ROOT}" log -1 --format=%ct HEAD)"
+  else
+    SOURCE_DATE_EPOCH_ARG="0"
+  fi
+fi
+if [[ ! "${SOURCE_DATE_EPOCH_ARG}" =~ ^[0-9]+$ ]]; then
+  echo "error: invalid --source-date-epoch: ${SOURCE_DATE_EPOCH_ARG}" >&2
   exit 1
 fi
 
@@ -79,14 +97,22 @@ exec "${HERE}/usr/bin/zonda-ui" "$@"
 EOF
 chmod 0755 "${APPDIR}/AppRun"
 
+# Normalize mtimes across the AppDir for bit-for-bit reproducible SquashFS output.
+find "${APPDIR}" -exec touch -h -d "@${SOURCE_DATE_EPOCH_ARG}" {} +
+
 SQUASH_IMG="${WORK_DIR}/appdir.squashfs"
-mksquashfs "${APPDIR}" "${SQUASH_IMG}" \
+# Unset SOURCE_DATE_EPOCH in mksquashfs's env because squashfs-tools refuses having both
+# SOURCE_DATE_EPOCH and explicit -mkfs-time / -all-time flags at the same time.
+env -u SOURCE_DATE_EPOCH mksquashfs "${APPDIR}" "${SQUASH_IMG}" \
   -root-owned \
   -noappend \
   -comp zstd \
   -Xcompression-level 19 \
   -b 131072 \
   -no-xattrs \
+  -processors 1 \
+  -mkfs-time "${SOURCE_DATE_EPOCH_ARG}" \
+  -all-time "${SOURCE_DATE_EPOCH_ARG}" \
   -quiet
 
 mkdir -p "$(dirname "${OUT_PATH}")"
@@ -114,4 +140,4 @@ if [[ -r /dev/fuse && -w /dev/fuse ]]; then
   fi
 fi
 
-echo "Built AppImage: ${OUT_PATH} ($(stat -c '%s' "${OUT_PATH}") bytes)"
+echo "Built AppImage: ${OUT_PATH} ($(stat -c '%s' "${OUT_PATH}") bytes, epoch=${SOURCE_DATE_EPOCH_ARG})"
