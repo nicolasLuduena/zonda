@@ -1625,23 +1625,43 @@ static void emit_wrapped(UiText *t, EmitCtx *em, uint32_t fslot, const uint8_t *
                     while (w_end < plen && para[w_end] != ' ') w_end++;
                     if (first_word_end == plen) first_word_end = w_end;
                     uint32_t w_len = w_end - w_start;
-                    if (w_len > 128u) break;
                     float ww = 0.0f;
+                    bool word_fits = true;
                     if (carry_s == w_start && carry_e == w_end) {
                         ww = carry_w;
-                    } else {
+                        word_fits = (line_w + sp_add + ww <= box_w);
+                    } else if (w_len <= 128u) {
                         const ShapedGlyph *wg = NULL;
                         (void)shape_cached_with_base(t, fslot, para + w_start, w_len, em_px, true, para_rtl, &wg, &ww);
+                        word_fits = (line_w + sp_add + ww <= box_w);
+                    } else {
+                        uint32_t cs = w_start;
+                        while (cs < w_end) {
+                            uint32_t ce = ui_bidi_utf8_chunk_end(para, w_end, cs, 128u);
+                            float cw = 0.0f;
+                            const ShapedGlyph *cg = NULL;
+                            (void)shape_cached_with_base(t, fslot, para + cs, ce - cs, em_px, true, para_rtl, &cg, &cw);
+                            ww += cw;
+                            if (line_w + sp_add + ww > box_w) {
+                                word_fits = false;
+                                break;
+                            }
+                            cs = ce;
+                        }
                     }
-                    if (line_w + sp_add + ww <= box_w) {
+                    if (word_fits) {
                         line_w += sp_add + ww;
                         fit = w_end;
                         scan = w_end;
                         carry_s = UINT32_MAX;
                     } else {
-                        carry_s = w_start;
-                        carry_e = w_end;
-                        carry_w = ww;
+                        if (w_len <= 128u) {
+                            carry_s = w_start;
+                            carry_e = w_end;
+                            carry_w = ww;
+                        } else {
+                            carry_s = UINT32_MAX;
+                        }
                         break;
                     }
                 }

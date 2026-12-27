@@ -34,7 +34,7 @@ each visual run with its own direction (and script-covering font on Linux) in `l
 `ui_text_measure` in `linux/wgpu_linux.c`, and DirectWrite `win/text_win.c` (with logical-order line
 breaking before L1/L2 in `emit_wrapped`). `pkg/ui/field/offsets.blood` repairs negative Arabic
 contextual overshoots while preserving zero-width clusters. Pure LTR/ASCII runs exit on an 8-byte scan.
-The test is `apps/gpu_route/bidi_test.c`.
+The tests are `apps/gpu_route/bidi_test.c` and the DirectWrite bidi contract check in `pkg/ui/win_shell_tests.blood`.
 Emojis: `pkg/ui/linux/emoji_linux.h` (new) finds them in a text and gets their pictures from the system's
 colour font. `text_linux.c` draws them, `ui_text_measure` in `wgpu_linux.c` measures them the same way, and
 `glyph_fs` in `shaders.wgsl.inc` colours them. Upstream has none on Linux: its only other font is DejaVu Sans

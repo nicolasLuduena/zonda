@@ -379,6 +379,58 @@ static void check_wrapped_rtl_linear_performance(float pt) {
     ui_gpu_destroy(g);
 }
 
+static void check_wrapped_rtl_over_128b_token_single_line(float pt) {
+    // A >128-byte token (e.g. diacritic-heavy word or URL) in an RTL paragraph must stay on 1 line
+    // when the box is wide enough for the whole line (no premature break at 128 bytes).
+    const uint32_t WW = 1280u, WH = 120u;
+    UiGpu *g = ui_gpu_create(NULL, WW, WH, 1.0f);
+    if (!g) { fprintf(stderr, "no GPU for >128B token test\n"); exit(2); }
+    static const char sans[] = "apps/kit/fonts/InstrumentSans-Regular.ttf";
+    if (!ui_gpu_register_face(g, 16, (const uint8_t *)sans, sizeof(sans) - 1, 0)) {
+        fprintf(stderr, "no window font\n");
+        exit(2);
+    }
+    char line[256];
+    strcpy(line, "שלום ");
+    // 132-byte ASCII URL token (> 128 bytes) that easily fits within 1240 px at 14 pt.
+    for (int i = 0; i < 132; i++) {
+        size_t cur = strlen(line);
+        line[cur] = (i % 10 == 9) ? '/' : (char)('a' + (i % 26));
+        line[cur + 1] = '\0';
+    }
+    strcat(line, " עולם");
+
+    float small_pt = 12.0f;
+    float full_w = ui_text_measure(ui_gpu_text(g), 1.0f, (const uint8_t *)line, strlen(line), small_pt, 16, NULL, 0);
+    CHECK(full_w > 100.0f && full_w < 1200.0f, ">128B token line width %g unexpected", full_w);
+
+    float bg = 0.01f;
+    QuadInst q = { .rect = { 0, 0, (float)WW, (float)WH }, .fill = { (_Float16)bg, (_Float16)bg, (_Float16)bg, 1 } };
+    // Box height 100 > small_pt * 2.2 triggers emit_wrapped; box width 1240 fits the full line on row 0.
+    TextRun tr = {
+        .rect = { 10.0f, 8.0f, 1240.0f, 100.0f },
+        .byte_len = (uint32_t)strlen(line),
+        .size_milli = (uint16_t)(small_pt * 16),
+        .face = 16,
+        .align = UI_RUN_ON_DARK,
+    };
+    memset(tr.rgba, 235, 3);
+    tr.rgba[3] = 255;
+    for (int i = 0; i < 2; i++) {
+        ui_gpu_render(g, &q, 1, &tr, 1, (const uint8_t *)line, strlen(line), NULL, 0, NULL, 0, NULL, 0, 0);
+    }
+    uint8_t *buf = calloc((size_t)WW * WH * 4, 1);
+    (void)ui_gpu_read_pixels(g, buf, (uint64_t)WW * WH * 4);
+    Win ww = { .g = g, .w = WW, .h = WH };
+    Ink k = ink_in(buf, ww, 0, (int)WW);
+    // Single line at 12 pt spans roughly y=8..26 (height < 22 px); wrapping to 2-3 lines would push bottom >= 36.
+    CHECK(k.count > 100 && k.bottom < 30,
+          ">128B token wrapped prematurely: ink y=%d..%d (count=%d)", k.top, k.bottom, k.count);
+    free(buf);
+    ui_gpu_destroy(g);
+    (void)pt;
+}
+
 int main(void) {
     Win w = open_win();
     float pt = 18.0f;
@@ -392,5 +444,6 @@ int main(void) {
     ui_gpu_destroy(w.g);
     check_wrapped_rtl_line_order(pt);
     check_wrapped_rtl_linear_performance(pt);
+    check_wrapped_rtl_over_128b_token_single_line(pt);
     return failed != 0;
 }
