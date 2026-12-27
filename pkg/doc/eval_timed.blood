@@ -142,6 +142,7 @@ priv fn eval_timed_timeline(
     }
     let caption_styles_ext = read_caption_styles_ext(project)?
     let shader_effects_ext = read_shader_effects_ext(project)?
+    let motion_ext = read_motion_ext(project)?
     let evaluated_layers: Vec<EvaluatedLayer> = []
     let compositing: Vec<LayerCompositing> = []
     let mattes = TimedMattes {}
@@ -201,11 +202,7 @@ priv fn eval_timed_timeline(
 
                 if policy is .Built_in {
                     let asset_opt = shader_ext.shaders.get_view(tr.shader_id)
-                    let is_builtin = match asset_opt {
-                        .Some(asset) => classify_builtin_shader(asset).is_some(),
-                        .None => false,
-                    }
-                    if !is_builtin {
+                    if !draws_transition(shader_ext, tr, policy) {
                         let sk_kind: ShaderKind = match asset_opt {
                             .Some(asset) => asset.kind,
                             .None => .Transition,
@@ -272,7 +269,7 @@ priv fn eval_timed_timeline(
                     if caption_layer_clip(track, layer) is .Some(clip) {
                         note_clip_compositing(
                             project, composition_id, timeline, clip, t, evaluated_layers.len(),
-                            caption_styles_ext, shader_effects_ext, policy, mut skipped, mut mattes, mut compositing,
+                            caption_styles_ext, shader_effects_ext, motion_ext, policy, mut skipped, mut mattes, mut compositing,
                         )?
                     }
                     evaluated_layers.push(move layer)
@@ -293,7 +290,7 @@ priv fn eval_timed_timeline(
             // A transition is one picture: it goes by the clip of the two that is on the upper track.
             note_clip_compositing(
                 project, composition_id, timeline, clip, t, evaluated_layers.len(),
-                caption_styles_ext, shader_effects_ext, policy, mut skipped, mut mattes, mut compositing,
+                caption_styles_ext, shader_effects_ext, motion_ext, policy, mut skipped, mut mattes, mut compositing,
             )?
 
             if transition_emit_map.get_view(clip_key) is .Some(active_tr) {
@@ -307,7 +304,7 @@ priv fn eval_timed_timeline(
                         project,
                         from_track.id,
                         from_track.kind,
-                        from_clip,
+                        moved_clip(project, composition_id, timeline, from_track.kind, from_clip, motion_ext, shader_effects_ext, policy, t)?,
                         t,
                         timeline.width,
                         timeline.height,
@@ -316,7 +313,7 @@ priv fn eval_timed_timeline(
                         project,
                         to_track.id,
                         to_track.kind,
-                        to_clip,
+                        moved_clip(project, composition_id, timeline, to_track.kind, to_clip, motion_ext, shader_effects_ext, policy, t)?,
                         t,
                         timeline.width,
                         timeline.height,
@@ -376,7 +373,7 @@ priv fn eval_timed_timeline(
                 project,
                 track.id,
                 track.kind,
-                clip,
+                moved_clip(project, composition_id, timeline, track.kind, clip, motion_ext, shader_effects_ext, policy, t)?,
                 t,
                 timeline.width,
                 timeline.height,
@@ -397,10 +394,12 @@ priv fn eval_timed_timeline(
     }
 
     // Evaluate active visible timed Shape overlays in author order on top of tracks.
-    for timed_shape in project.timed_shapes_for(composition_id) {
-        if !timed_shape.visible { continue }
-        let range = timed_shape.timeline_range()?
+    for kept_shape in project.timed_shapes_for(composition_id) {
+        if !kept_shape.visible { continue }
+        let range = kept_shape.timeline_range()?
         if !range.contains(t) { continue }
+        // Movement comes on top of where the keyframes have the shape.
+        let timed_shape = kept_shape.at_tick(t)?
 
         let resolved_shape = timed_shape.shape.clone()
         if timed_shape.fill_variable is .Some(fill_var_id) {
@@ -417,12 +416,13 @@ priv fn eval_timed_timeline(
             }
         }
         resolved_shape.validate()?
+        let pose = shape_pose(timeline, composition_id, timed_shape, motion_ext, t)? ?? MotionPose {}
 
         evaluated_layers.push(.Shape(EvaluatedShapeLayer {
             layer_id: timed_shape.id.clone(),
             shape: move resolved_shape,
-            transform: timed_shape.transform,
-            opacity: timed_shape.opacity,
+            transform: pose.of(timed_shape.transform),
+            opacity: timed_shape.opacity * pose.opacity,
         }))
     }
 
@@ -431,13 +431,14 @@ priv fn eval_timed_timeline(
         if !timed_text.visible { continue }
         if !timed_text.timeline_range()?.contains(t) { continue }
         let (text, style) = timed_text.resolve(project.variables)?
+        let pose = text_pose(timeline, composition_id, timed_text, text, style, motion_ext, t)? ?? MotionPose {}
         evaluated_layers.push(.Text(EvaluatedTextLayer {
             layer_id: timed_text.id.clone(),
             text,
             language: timed_text.language.clone(),
             style,
-            transform: timed_text.transform,
-            opacity: timed_text.opacity,
+            transform: pose.of(timed_text.transform),
+            opacity: timed_text.opacity * pose.opacity,
         }))
     }
 
@@ -523,12 +524,13 @@ priv fn note_clip_compositing(
     place: u64,
     caption_styles_ext: Option<AppliedCaptionStylesExt>,
     shader_effects_ext: Option<AppliedShaderEffectsExt>,
+    motion_ext: Option<AppliedMotionExt>,
     policy: EffectPolicy,
     mut skipped: Vec<SkippedEffect>,
     mut mattes: TimedMattes,
     mut compositing: Vec<LayerCompositing>,
 ) fails { DocError } {
-    let matte = eval_clip_matte(project, composition_id, timeline, clip, t, caption_styles_ext, shader_effects_ext, policy, mut skipped, mut mattes)?
+    let matte = eval_clip_matte(project, composition_id, timeline, clip, t, caption_styles_ext, shader_effects_ext, motion_ext, policy, mut skipped, mut mattes)?
     if clip.blend_mode != .Normal || matte is .Some(_) {
         compositing.push(LayerCompositing { layer: place, blend_mode: clip.blend_mode, matte })
     }
@@ -544,6 +546,7 @@ priv fn eval_clip_matte(
     t: zonda.time.Ticks,
     caption_styles_ext: Option<AppliedCaptionStylesExt>,
     shader_effects_ext: Option<AppliedShaderEffectsExt>,
+    motion_ext: Option<AppliedMotionExt>,
     policy: EffectPolicy,
     mut skipped: Vec<SkippedEffect>,
     mut mattes: TimedMattes,
@@ -561,13 +564,13 @@ priv fn eval_clip_matte(
     let track = timeline.tracks[track_idx]
     // The effects of a source that is also drawn are told of there.
     let unseen: Vec<SkippedEffect> = []
-    let found = eval_track_source(project, composition_id, timeline, track, t, caption_styles_ext, shader_effects_ext, policy, mut unseen)?
+    let found = eval_track_source(project, composition_id, timeline, track, t, caption_styles_ext, shader_effects_ext, motion_ext, policy, mut unseen)?
     if !track.visible { for one in unseen { skipped.push(one.clone()) } }
     let place: Option<u64> = match move found {
         .Some((layer, clip_idx)) => {
             let own = eval_clip_matte(
                 project, composition_id, timeline, track.clips[clip_idx], t,
-                caption_styles_ext, shader_effects_ext, policy, mut skipped, mut mattes,
+                caption_styles_ext, shader_effects_ext, motion_ext, policy, mut skipped, mut mattes,
             )?
             mattes.sources.push(EvaluatedMatteSource { layer: move layer, matte: own })
             .Some(mattes.sources.len() - 1)
@@ -587,6 +590,7 @@ priv fn eval_track_source(
     t: zonda.time.Ticks,
     caption_styles_ext: Option<AppliedCaptionStylesExt>,
     shader_effects_ext: Option<AppliedShaderEffectsExt>,
+    motion_ext: Option<AppliedMotionExt>,
     policy: EffectPolicy,
     mut skipped: Vec<SkippedEffect>,
 ) -> Option<(EvaluatedLayer, u64)> fails { DocError } {
@@ -603,7 +607,7 @@ priv fn eval_track_source(
     for at in 0..track.clips.len() {
         let clip = track.clips[at]
         if !clip.timeline_range()?.contains(t) { continue }
-        let source = eval_timed_clip_visual_source(project, track.id, track.kind, clip, t, timeline.width, timeline.height)?
+        let source = eval_timed_clip_visual_source(project, track.id, track.kind, moved_clip(project, composition_id, timeline, track.kind, clip, motion_ext, shader_effects_ext, policy, t)?, t, timeline.width, timeline.height)?
         let filters = match shader_effects_ext {
             .Some(ext) => evaluate_clip_filters_with_policy(ext, composition_id, track.id, clip.id, policy, mut skipped)?,
             .None => [],

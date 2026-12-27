@@ -104,3 +104,71 @@ test "a text over a film is pulled at its corner and its side, and each is one c
         assert stage.app.panels.canvas.pulled_clip() is .Some(kept) && kept == shown
     }
 }
+
+/// The same film with the text in the middle of coming in from the left, and a shape under it that zooms all along.
+priv fn film_that_moves() -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails { zonda.i18n.Error, zonda.doc.DocError, zonda.time.TimeError } {
+    let stage = film_with_texts()?
+    let .Some(m) = stage.app.desk.mirror else { return stage }
+    let project = m.project.clone()
+    let rest = zonda.doc.Transform2D { x: 320.0, y: 180.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 20.0 }
+    project.timed_shapes.insert("comp-canvas", [zonda.doc.TimedShapeLayer {
+        id: "one", name: "Box", timeline_in: zonda.time.ZERO, duration: zonda.time.Ticks.from_seconds(4)?, visible: true, opacity: 0.5, transform: rest
+        shape: zonda.doc.ShapeLayer { geometry: .Rect { width: 200.0, height: 100.0, corner_radius: 0.0 }, fill: .Solid(zonda.doc.ColorRgba.from_u8(255, 0, 0, 255)) }
+    }])
+    let ext = zonda.doc.AppliedMotionExt {}
+    ext.set("comp-canvas", .text("one"), .Some(zonda.doc.ItemMotion { enter: .Some(zonda.doc.EdgeMotion { kind: .SlideLeft, length: zonda.time.Ticks.from_seconds(1)? }) }))
+    ext.set("comp-canvas", .shape("one"), .Some(zonda.doc.ItemMotion { hold: .Some(zonda.doc.HoldMotion { kind: .ZoomIn, strength: 0.5 }) }))
+    if ext.to_ext_value()? is .Some(json) { project.ext.insert(zonda.doc.MOTION_EXT_NAMESPACE.clone(), json) }
+    clm_sync_project(mut stage, project, 2)?
+    stage.app.settle()
+    stage.app.errands.clear()
+    rot_draw(mut stage)
+    stage
+}
+
+test "what moves is on the canvas where it is drawn, and a drag in the middle of that changes where it rests" {
+    let stage = film_that_moves()?
+    // The shape has grown by a quarter after half of its time.
+    stage.app.desk.playhead = zonda.time.Ticks.from_seconds(2)?
+    let .Some((_, page)) = film_page(stage.app.desk) else { assert false; return }
+    assert clip_of_key(page.layers[0].id) == .Some((zonda_ui.panels.timeline.SHAPE_TRACK_ID, "one"))
+    clm_assert_approx(page.layers[0].transform.scale_x, 1.25, 0.001)
+    let .Some(m) = stage.app.desk.mirror else { assert false; return }
+    let layer = page.layers[0].clone()
+    let to = zonda.doc.Transform2D { x: layer.transform.x + 30.0, y: layer.transform.y - 10.0, scale_x: layer.transform.scale_x * 2.0, scale_y: layer.transform.scale_y * 2.0, rotation_deg: 40.0 }
+    let drag = zonda.canvas_math.ActiveLayerDrag { composition_id: "comp-canvas", page_id: FILM_PAGE, layer_id: layer.id.clone(), mode: .Move, natural_size: [200.0f32, 100.0], start_canvas_point: [0.0f32, 0.0], start_transform: layer.transform, preview_transform: to, moved: true }
+    let .Some(command) = pull_command(drag, pose_now(stage.app.desk, "comp-canvas", zonda_ui.panels.timeline.SHAPE_TRACK_ID, "one"), stage.app.desk) else { assert false; return }
+    let .UpdateTimedShape { shape_id: "one", transform: .Some(rest), .. } = command else { assert false; return }
+    clm_assert_approx(rest.x, 350.0, 0.01)
+    clm_assert_approx(rest.y, 170.0, 0.01)
+    clm_assert_approx(rest.scale_x, 2.0, 0.001)
+    clm_assert_approx(rest.rotation_deg, 40.0, 0.001)
+    assert m.project.ext.get_view(zonda.doc.MOTION_EXT_NAMESPACE) is .Some(_)
+}
+
+test "a text that is dragged while it slides in goes where the hand takes it, and rests as far away from where it did" {
+    let stage = film_that_moves()?
+    stage.app.do_ask(.Timeline, .Seek { ticks: zonda.time.Ticks.from_millis(700)?.value, settled: true })
+    stage.app.settle()
+    stage.app.errands.clear()
+    rot_draw(mut stage)
+    let .Some((_, page)) = film_page(stage.app.desk) else { assert false; return }
+    let .Some(at) = page.layers.find_index(|l| clip_of_key(l.id) == .Some((zonda_ui.panels.timeline.TEXT_TRACK_ID, "one"))) else { assert false; return }
+    assert page.layers[at].transform.x < 319.0
+    let start = page.layers[at].transform
+    let handle = hdl_press(mut stage, "canvas-handle-bottom-right")?
+    hdl_to(mut stage, handle.0 - 40.0, handle.1 - 10.0)
+    let .Some(shown) = stage.app.panels.canvas.pulled_clip() else { assert false; return }
+    // It is drawn under the hand, and nothing jumps back to the place of rest.
+    assert shown.transform.x < start.x && start.x - shown.transform.x < 40.0 && shown.transform.scale_x < start.scale_x
+    // The film may go on to another moment while the hand holds it.
+    stage.app.do_ask(.Timeline, .Seek { ticks: zonda.time.Ticks.from_millis(100)?.value, settled: true })
+    stage.app.settle()
+    hdl_up(mut stage, handle.0 - 40.0, handle.1 - 10.0)
+    let made = clm_take_edit_transactions(mut stage)?
+    assert made.len() == 1 && made[0].commands.len() == 1
+    let .UpdateTimedText { transform: .Some(rest), .. } = made[0].commands[0] else { assert false; return }
+    clm_assert_approx(rest.x - shown.transform.x, 320.0 - start.x, 0.01)
+    clm_assert_approx(rest.y, shown.transform.y, 0.01)
+    clm_assert_approx(rest.scale_x, shown.transform.scale_x, 0.001)
+}

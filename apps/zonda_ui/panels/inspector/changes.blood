@@ -40,6 +40,12 @@ pub enum Change {
     Raise(bool)
     Shown(bool)
     Locked(bool)
+    /// How an item of a film comes in, what it does while it shows, and how it goes out.
+    MoveIn(Option<zonda.doc.EdgeMove>)
+    MoveWhile(Option<zonda.doc.HoldMove>)
+    MoveOut(Option<zonda.doc.EdgeMove>)
+    /// How long a move in or out is, in seconds, or how strong what it does meanwhile is.
+    MoveNumber { dial: Dial, value: f32 }
 }
 
 /// The built-in effects for a layer or a clip, and the words for each.
@@ -72,7 +78,9 @@ pub fn make(change: Change, on: Picked, desk: zonda_ui.Desk) -> Option<zonda_ui.
         }
         .Clip { composition_id, track_id, clip_id } => change_clip(change, on, composition_id, track_id, clip_id, m.project, desk)
     }
-    zonda_ui.Choice.of("inspector-edit", in_words(change, desk), tx)
+    let .Some(choice) = zonda_ui.Choice.of("inspector-edit", in_words(change, desk), tx) else { return .None }
+    choice.plays = played(change, on, m.project)
+    .Some(choice)
 }
 
 /// What the canvas says that it shows.
@@ -106,6 +114,7 @@ priv fn in_words(change: Change, desk: zonda_ui.Desk) -> str {
         .Raise(up) => desk.say(if up { "palette-layer-forward" } else { "palette-layer-backward" })
         .Shown(yes) => desk.say(if yes { "layers-visibility-show" } else { "layers-visibility-hide" })
         .Locked(yes) => desk.say(if yes { "layers-lock-lock" } else { "layers-lock-unlock" })
+        .MoveIn(_) | .MoveWhile(_) | .MoveOut(_) | .MoveNumber { .. } => movement_words(change, desk)
     }
 }
 
@@ -194,6 +203,7 @@ pub fn shown_opacity(project: zonda.doc.Project, at: LayerRef, opacity: f32) -> 
 priv fn change_layer(change: Change, on: Picked, at: LayerRef, layer: zonda.doc.Layer, project: zonda.doc.Project, desk: zonda_ui.Desk) -> Option<zonda.proto.Transaction> {
     if at.is_timed() {
         match change {
+            .MoveIn(_) | .MoveWhile(_) | .MoveOut(_) | .MoveNumber { .. } => return change_movement(change, on, project, desk)
             .Effect { .. } | .FilterNumber { .. } | .Blend(_) | .Lut(_) | .Matte(_) => return .None
             .Raise(up) => return raise_timed(at, up, project, desk)
             .Duplicate => return duplicate_timed(at, project, desk)
@@ -248,6 +258,8 @@ priv fn change_layer(change: Change, on: Picked, at: LayerRef, layer: zonda.doc.
         .Delete => one(desk.say("edit-delete"), .RemoveLayer { composition_id: at.composition_id.clone(), page_id: at.page_id.clone(), layer_id: at.layer_id.clone() })
         .Shown(yes) => if yes == layer.visible { .None } else { build_toggle_layer_visibility_tx(project, at, desk.say("layers-tx-toggle-visibility")) }
         .Locked(yes) => if yes == layer.locked { .None } else { build_toggle_layer_lock_tx(project, at, desk.say("layers-tx-toggle-lock")) }
+        // Nothing on a page moves.
+        .MoveIn(_) | .MoveWhile(_) | .MoveOut(_) | .MoveNumber { .. } => .None
     }
 }
 
@@ -375,7 +387,18 @@ priv fn duplicate(at: LayerRef, layer: zonda.doc.Layer, project: zonda.doc.Proje
 const COPY_ASIDE: f32 = 24.0
 
 priv fn change_clip(change: Change, on: Picked, composition_id: str, track_id: str, clip_id: str, project: zonda.doc.Project, desk: zonda_ui.Desk) -> Option<zonda.proto.Transaction> {
+    if track_id == zonda_ui.panels.timeline.SHAPE_TRACK_ID {
+        let .Some(shape) = zonda_ui.panels.timeline.find_shape(project, composition_id, clip_id) else { return .None }
+        if change is .Locked(yes) { return if yes == shape.locked { .None } else { one(desk.say("layers-tx-toggle-lock"), .SetTimedShapeLock { composition_id: composition_id.clone(), shape_id: clip_id.clone(), locked: yes }) } }
+        if shape.locked { return .None }
+        if change is .Opacity(o) {
+            if !std.f32.is_finite(o) { return .None }
+            let next = std.f32.round(std.f32.clamp(o, 0.0f32, 1.0f32) * 100.0f32) / 100.0f32
+            return if percent(next) == percent(shape.opacity) { .None } else { one(desk.say("inspector-tx-layer-opacity"), .UpdateTimedShape { composition_id: composition_id.clone(), shape_id: clip_id.clone(), opacity: .Some(next) }) }
+        }
+    }
     match change {
+        .MoveIn(_) | .MoveWhile(_) | .MoveOut(_) | .MoveNumber { .. } => change_movement(change, on, project, desk)
         .Opacity(o) => if clip_opacity(project, composition_id, track_id, clip_id) is .Some(now) && percent(o) == percent(now) { .None } else { build_inspector_clip_opacity_tx(composition_id, track_id, clip_id, o, desk.say("inspector-tx-clip-opacity")) }
         // An effect works on a picture, which sound and captions have none of.
         .Effect { id, on: yes } => if joined(project, on) is .None { .None } else { change_effect(id, yes, on, project, desk) }
@@ -424,19 +447,20 @@ priv fn change_effect(id: str, yes: bool, on: Picked, project: zonda.doc.Project
 
 /// A number of what is picked, with a slider of its own.
 @derive(Copy, Eq, Show)
-pub enum Dial { Size, Opacity, X, Y, Scale, Rotation, StrokeWidth, Radius, Angle, Exposure, Contrast, Shoulder, FilmStrength, LutStrength }
+pub enum Dial { Size, Opacity, X, Y, Scale, Rotation, StrokeWidth, Radius, Angle, Exposure, Contrast, Shoulder, FilmStrength, LutStrength, MoveInLength, MoveOutLength, MoveStrength }
 
 /// `value` for this number, as a change of what is picked now.
 pub fn dial_change(dial: Dial, value: f32, on: Picked, desk: zonda_ui.Desk) -> Option<Change> {
     if dial is .Opacity { return .Some(.Opacity(std.f32.clamp(value, 0.0f32, 1.0f32))) }
     if dial.knob() is .Some(_) { return .Some(.FilterNumber { dial, value }) }
+    if dial is .MoveInLength | .MoveOutLength | .MoveStrength { return .Some(.MoveNumber { dial, value }) }
     let .Layer(at) = on else { return .None }
     let .Some(m) = desk.mirror else { return .None }
     let .Some(layer) = find_static_layer(m.project, at) else { return .None }
     let place = layer.transform
     match dial {
         .Size => .Some(.FontSize(value))
-        .Opacity | .Exposure | .Contrast | .Shoulder | .FilmStrength | .LutStrength => .None
+        .Opacity | .Exposure | .Contrast | .Shoulder | .FilmStrength | .LutStrength | .MoveInLength | .MoveOutLength | .MoveStrength => .None
         .X => .Some(.Place(zonda.doc.Transform2D { x: value, ..place }))
         .Y => .Some(.Place(zonda.doc.Transform2D { y: value, ..place }))
         .Rotation => .Some(.Place(zonda.doc.Transform2D { rotation_deg: normalize_rotation_deg(value), ..place }))
