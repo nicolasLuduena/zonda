@@ -1010,8 +1010,8 @@ priv fn Shell.run(mut s: Shell, move errand: Errand, orders: std.sync.Channel<Re
         .Redo => if open is .Some(_) { s.order(orders, from, "redo", open, true, .Redo) }
         .NewProject { name, untitled } => s.order(orders, from, "new-project", .None, true, .NewProject { name: name.clone(), untitled: untitled.clone() })
         .OpenProject { path } => s.order(orders, from, "open-project", .None, true, .OpenProject { path: path.clone() })
-        .PickFolder { tag, title } => s.pick(sh, from, tag, ui.OpenFileOptions { title: .Some(title.clone()), can_choose_files: false, can_choose_directories: true })
-        .PickFiles { tag, title, extensions, many } => s.pick(sh, from, tag, ui.OpenFileOptions { title: .Some(title.clone()), allows_multiple: many, allowed_extensions: extensions.clone() })
+        .PickFolder { tag, title } => return s.pick(sh, from, tag, ui.OpenFileOptions { title: .Some(title.clone()), can_choose_files: false, can_choose_directories: true })
+        .PickFiles { tag, title, extensions, many } => return s.pick(sh, from, tag, ui.OpenFileOptions { title: .Some(title.clone()), allows_multiple: many, allowed_extensions: extensions.clone() })
         .ReadClipboard { tag } => {
             if sh.clipboard_read() is .Some(text) {
                 s.tell(.Some(from), .Clipboard { tag: tag.clone(), text: move text })
@@ -1079,27 +1079,46 @@ priv fn Shell.order(mut s: Shell, orders: std.sync.Channel<Request>, from: Panel
     let _ = orders.send(Request { id, project_dir: project_dir.clone(), order: move order })
 }
 
-/// Without a window there is no dialog, so nothing gets picked.
-priv fn Shell.pick(mut s: Shell, sh: ui.Window, from: PanelId, tag: str, options: ui.OpenFileOptions) needs { ui.LinuxDesktop } {
-    if s.desk.headless || s.dialog is .Some(_) { s.tell(.Some(from), .Unpicked { tag: tag.clone() }); return }
-    let started = try sh.start_open_files(options)
-    match started {
-        .Ok(_) => s.dialog = .Some((from, tag.clone()))
+/// Without a window there is no dialog, so nothing gets picked. True when the panel has its answer at once.
+priv fn Shell.pick(mut s: Shell, sh: ui.Window, from: PanelId, tag: str, options: ui.OpenFileOptions) -> bool needs { ui.LinuxDesktop } {
+    if s.desk.headless || s.dialog is .Some(_) {
+        s.tell(.Some(from), .Unpicked { tag: tag.clone() })
+        s.settle()
+        return true
+    }
+    s.dialog_opened(from, tag, try sh.start_open_files(options))
+}
+
+/// What came of opening the dialog. True when the panel was told.
+fn Shell.dialog_opened(mut s: Shell, from: PanelId, tag: str, result: Result<(), ui.DesktopError>) -> bool {
+    match result {
+        .Ok(_) => { s.dialog = .Some((from, tag.clone())); return false }
         .Err(e) => s.tell(.Some(from), .Answer { tag: tag.clone(), result: .Err("$e") })
     }
+    s.settle()
+    true
 }
 
 priv fn Shell.watch_dialog(mut s: Shell, sh: ui.Window) -> bool needs { ui.LinuxDesktop } {
-    let .Some((from, tag)) = s.dialog.clone() else { return false }
-    let state = try sh.poll_dialog()
-    match state {
-        .Ok(.Pending) => return false
-        .Ok(.Cancelled) => { s.dialog = .None; s.tell(.Some(from), .Unpicked { tag }) }
-        // Escape and the window's own close button end it in a way that the portal does not call a cancel.
-        .Err(.Failed { .. }) => { s.dialog = .None; s.tell(.Some(from), .Unpicked { tag }) }
-        .Ok(.Selected { paths }) => { s.dialog = .None; s.tell(.Some(from), .Picked { tag, paths: paths.clone() }) }
-        .Err(e) => { s.dialog = .None; s.tell(.Some(from), .Answer { tag, result: .Err("$e") }) }
+    if s.dialog is .None { return false }
+    s.dialog_polled(try sh.poll_dialog())
+}
+
+/// What `ui.Window.poll_dialog` says when Escape or the dialog's own close button ended it, for the portal calls
+/// neither a cancel. It says the same when the portal itself is lost, and nothing tells the two apart.
+const CLOSED_BY_HAND: str = "Linux desktop portal operation failed (code -4)"
+
+/// What became of the open dialog. True when it is over and the panel was told.
+fn Shell.dialog_polled(mut s: Shell, state: Result<ui.DialogPoll, ui.DesktopError>) -> bool {
+    if state is .Ok(.Pending) { return false }
+    let .Some((from, tag)) = std.mem.take(mut s.dialog) else { return false }
+    let event: Event = match state {
+        .Ok(.Selected { paths }) => .Picked { tag, paths: paths.clone() }
+        .Ok(_) => .Unpicked { tag }
+        .Err(.Failed { message }) if message == CLOSED_BY_HAND => .Unpicked { tag }
+        .Err(e) => .Answer { tag, result: .Err("$e") }
     }
+    s.tell(.Some(from), event)
     s.settle()
     true
 }

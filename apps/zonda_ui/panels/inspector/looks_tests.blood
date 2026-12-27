@@ -349,6 +349,71 @@ test "after a dialog that chose nothing or did not open another can be opened" {
     }
 }
 
+/// Presses the button and leaves what it asks for to the test.
+priv fn ask_for_file(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) fails { probe.Refused } {
+    if !has(mut s, "edit-lut-choose") { press(mut s, "edit-looks")? }
+    press(mut s, "edit-lut-choose")?
+    assert s.app.errands.len() == 1 && s.get("edit-lut-choose")?.disabled
+}
+
+test "a dialog that does not open answers in the same turn of the window's loop, and it is drawn again" {
+    for headless in [true, false] {
+        let s = on_layer(DOT)?
+        s.app.desk.headless = headless
+        provide { ui.WindowHost, ui.LinuxDesktop, std.sys.Clock.Live, std.sys.FsSys, std.sys.SystemFs } {
+            let orders = std.sync.Channel.new<zonda_ui.Request>(0)
+            defer { std.sync.Channel.release(move orders) }
+            let news = std.sync.Channel.new<zonda_ui.News>(0)
+            defer { std.sync.Channel.release(move news) }
+            // A window that is closed opens no dialog, on every computer.
+            let sh = ui.Window.open(zonda_ui.WINDOW_W, zonda_ui.WINDOW_H, "dialogs", .Dark, .Headless { scale: .Scale1x })
+            sh.close()
+            // The loop is at rest before it and after it, so that the answer alone is what draws it again.
+            let _ = s.app.pump(orders, news, mut sh)
+            assert !s.app.pump(orders, news, mut sh)
+            ask_for_file(mut s)?
+            assert s.app.pump(orders, news, mut sh)
+            assert !s.app.pump(orders, news, mut sh)
+        }
+        let said = s.app.desk.say("edit-lut-why-other")
+        assert if headless { s.app.desk.notice is .None } else { s.app.desk.notice is .Some(n) && n.text == said }
+        redraw(mut s)
+        assert !s.get("edit-lut-choose")?.disabled
+    }
+}
+
+test "without a portal the reason is on the screen at once" {
+    let s = on_layer(DOT)?
+    ask_for_file(mut s)?
+    s.app.errands.clear()
+    assert s.app.dialog_opened(.Inspector, "inspector-pick-lut", .Err(.NoPortal))
+    let said = s.app.desk.say("edit-lut-why-other")
+    assert s.app.desk.notice is .Some(n) && n.text == said
+    redraw(mut s)
+    assert !s.get("edit-lut-choose")?.disabled
+}
+
+test "a dialog that is closed says nothing, and one that fails says so" {
+    let ends: Vec<(Result<ui.DialogPoll, ui.DesktopError>, bool)> = [
+        (.Ok(.Cancelled), false), (.Err(.Failed { message: "Linux desktop portal operation failed (code -4)" }), false)
+        (.Err(.Failed { message: "desktop host returned invalid UTF-8 path" }), true), (.Err(.Failed { message: "desktop host returned empty path segment" }), true)
+        (.Err(.Failed { message: "desktop dialog result size out of bounds" }), true), (.Err(.Failed { message: "desktop dialog result copy failed" }), true)
+        (.Err(.NoPortal), true), (.Err(.WindowClosed), true)
+    ]
+    for (end, says) in ends {
+        let s = on_layer(DOT)?
+        ask_for_file(mut s)?
+        s.app.errands.clear()
+        assert !s.app.dialog_opened(.Inspector, "inspector-pick-lut", .Ok(()))
+        assert !s.app.dialog_polled(.Ok(.Pending)) && s.get("edit-lut-choose")?.disabled
+        assert s.app.dialog_polled(end)
+        assert s.app.desk.notice is .Some(_) == says
+        redraw(mut s)
+        assert !s.get("edit-lut-choose")?.disabled && s.app.panels.inspector.lut_sent.is_empty()
+        assert !s.app.dialog_polled(end)
+    }
+}
+
 test "a copy for one project keeps nobody waiting in another, and each answer is for its own" {
     let s = on_layer(DOT)?
     press(mut s, "edit-looks")?
