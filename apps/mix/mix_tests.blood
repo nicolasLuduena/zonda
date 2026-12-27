@@ -327,3 +327,31 @@ test "mix_error_messages_describe_audio_not_video" {
     let .Err(e) = bad_sr else { assert false; return }
     assert e.message().starts_with("audio encode failed: ")
 }
+
+@budget(max_heap_allocs: 0)
+priv fn mix_hot_math_zero_alloc(buf: StereoPcmBuffer, rate: zonda.time.Rational) -> (u64, f32) fails { MixError } {
+    let acc_frames: u64 = 0u64
+    let acc_sample: f32 = 0.0f32
+    let half_s = zonda.time.Ticks.new(zonda.time.TICKS_PER_SECOND / 2i64)
+    for i in 0u64..64u64 {
+        let t = zonda.time.Ticks.new(i.to_i64() * 14_700i64)
+        let f0 = ticks_to_sample_floor(t, TARGET_AUDIO_SAMPLE_RATE)?
+        let f1 = ticks_to_sample_ceil(t, TARGET_AUDIO_SAMPLE_RATE)?
+        let back = sample_to_ticks(f0, TARGET_AUDIO_SAMPLE_RATE)?
+        acc_frames += f0 + f1 + back.as_i64().to_u64()
+        acc_sample += soft_clip_sample((i.to_f64() - 32.0) / 24.0)
+        if compute_span_source_window(48_000u64, t, half_s, zonda.time.ZERO, rate)? is .Some((a, b)) {
+            acc_frames += b - a
+        }
+    }
+    acc_sample += buf.peak_abs()
+    (acc_frames, acc_sample)
+}
+
+test "@budget: hot mix math helpers allocate zero heap memory" {
+    let buf = StereoPcmBuffer.new_silence(TARGET_AUDIO_SAMPLE_RATE, 256u64)?
+    buf.samples[10] = 0.75f32
+    let rate = zonda.time.Rational.new(3, 2)?
+    let (frames, peak_sum) = mix_hot_math_zero_alloc(buf, rate)?
+    assert frames > 0u64 && std.f32.is_finite(peak_sum)
+}

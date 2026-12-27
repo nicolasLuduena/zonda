@@ -25,7 +25,7 @@ Run heavy builds and large test runs via `tools/heavy` to serialize memory-inten
 
 Before `pure-pkg-tests` and `app-tests`, run `tools/build-bin zondad.main -o out/zondad && tools/build-bin mock_acp.main -o out/zonda-mock-acp && tools/build-bin mock_media_tool.main -o out/zonda-mock-media-tool`, and set `ZONDA_DAEMON_BIN`, `ZONDA_MOCK_ACP_BIN`, and `ZONDA_MOCK_MEDIA_TOOL_BIN` to their absolute paths. Without them, some live tests fail and older ones print `"skipped"` and pass. `tools/ci-test <packages..>` sets all three and treats any `"skipped"` output as a failure.
 
-Suites with tier `ci` run on GitHub for every pull request. The tests CI leaves out are listed in `tools/ci-test`; run those locally.
+Suites with tier `ci` run on GitHub for every pull request. Tests skipped on CPU-only CI are annotated with `@tag("gpu")` in their test files (and timing-sensitive tests run sequentially via `@tag("realtime")`); run `@tag("gpu")` tests locally.
 
 | Suite | Command | Tier |
 | --- | --- | --- |
