@@ -18,13 +18,13 @@ pub fn main() -> u8 {
         // For the film: its decoders and speaker, the window's GPU, and the renderer's.
         player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe
         text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
-        kit.FontFiles, zonda.open_files.OpenFilesSys
+        kit.FontFiles, zonda.open_files.OpenFilesSys, zonda.https_client.HttpsFfi
     } {
         zonda.open_files.keep_from_programs()
         for arg in std.os.args() { if arg == "--help" || arg == "-h" { return help() } }
         let plan = try { probe.plan()? } catch { probe.Refused { why } => { std.sys.Stdio.eprintln(why); return 2u8 } }
         let .Some((launch, paths)) = asked(plan) else { return 1u8 }
-        if std.sys.Env.var("ZONDA_DISABLE_TIMELINE_CACHE") is .Some(_) { run_playing(plan, launch, paths) } else { run_with_strips(plan, launch, paths) }
+        run_with_updates(plan, launch, paths)
     }
 }
 
@@ -43,8 +43,73 @@ fn asked(plan: probe.Plan) -> Option<(LaunchConfig, zonda.client.DaemonPaths)> n
     .Some((launch, paths))
 }
 
+priv fn sync_updates(
+    mut app: Shell,
+    allowed: bool,
+    enabled: std.sync.Shared<std.sync.Atomic<u8>>,
+    wake: std.sync.Channel<u8>,
+    results: std.sync.Channel<StableVersion>,
+) -> bool {
+    let want = allowed && app.desk.check_updates
+    let was = update_flag_is_set(enabled)
+    if want != was {
+        update_flag_set(enabled, want)
+        if want { let _ = wake.send(1u8) }
+    }
+    app.pump_updates(results)
+}
+
+/// Runs the desktop app with the off-UI-thread update checker beside it. Headless runs and
+/// `ZONDA_DISABLE_AUTOUPDATE` never touch the network; if the saved setting is off, zero requests
+/// are made.
+priv fn run_with_updates(plan: probe.Plan, launch: LaunchConfig, paths: zonda.client.DaemonPaths) -> u8
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, kit.FontFiles, frames.FramesFfi, mix.MixFfi, zonda.https_client.HttpsFfi
+    } {
+    let update_allowed = !plan.headless && !is_autoupdate_disabled_env(std.sys.Env.var("ZONDA_DISABLE_AUTOUPDATE"))
+    let initial_check = if read_window_settings(paths.config_dir) is .Some(kept) { kept.check_updates } else { true }
+    let update_enabled = std.sync.Shared.new_atomic<u8>(if update_allowed && initial_check { 1u8 } else { 0u8 })
+    defer { std.sync.Shared.release_atomic<u8>(move update_enabled) }
+    let update_stop = std.sync.Shared.new_atomic<u8>(0u8)
+    defer { std.sync.Shared.release_atomic<u8>(move update_stop) }
+    let update_wake = std.sync.Channel.new<u8>(0)
+    defer { std.sync.Channel.release(move update_wake) }
+    let update_results = std.sync.Channel.new<StableVersion>(0)
+    defer { std.sync.Channel.release(move update_results) }
+    scope {
+        let update_worker = fork {
+            let enabled = update_enabled.share()
+            defer { std.sync.Shared.release_atomic<u8>(move enabled) }
+            let stop = update_stop.share()
+            defer { std.sync.Shared.release_atomic<u8>(move stop) }
+            if update_allowed {
+                update_check_worker(UpdateEndpoint.production(), zonda.proto.VERSION, UPDATE_CHECK_INTERVAL_NS, enabled, stop, update_wake, update_results)
+            }
+        }
+        let status = if std.sys.Env.var("ZONDA_DISABLE_TIMELINE_CACHE") is .Some(_) {
+            run_playing_with(plan, launch, paths) { mut app => sync_updates(mut app, update_allowed, update_enabled, update_wake, update_results) }
+        } else {
+            run_with_strips_with(plan, launch, paths) { mut app => sync_updates(mut app, update_allowed, update_enabled, update_wake, update_results) }
+        }
+        update_flag_set(update_stop, true)
+        std.sync.Channel.close(update_wake)
+        std.tasks.Task.join_ok(move update_worker)
+        status
+    }
+}
+
 /// Runs the app with the film, but without pictures on the timeline's clips.
 fn run_playing(plan: probe.Plan, launch: LaunchConfig, paths: zonda.client.DaemonPaths) -> u8
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, kit.FontFiles, frames.FramesFfi, mix.MixFfi
+    } {
+    run_playing_with(plan, launch, paths) { mut _app => false }
+}
+
+@inline
+priv fn run_playing_with(plan: probe.Plan, launch: LaunchConfig, paths: zonda.client.DaemonPaths, on_pump: |mut Shell| -> bool) -> u8
     needs {
         ui.WindowHost, ui.LinuxDesktop, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks
         player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, kit.FontFiles, frames.FramesFfi, mix.MixFfi
@@ -53,14 +118,15 @@ fn run_playing(plan: probe.Plan, launch: LaunchConfig, paths: zonda.client.Daemo
         show_with_previews(plan, mut app, paths, launch.daemon_url) { mut app, mut sh =>
             let changed = if app.desk.headless { app.pump(orders, news, mut sh) } else { app.pump_host(orders, news, mut sh) }
             zonda_ui.dev.set_active(dev_active, app.dev.enabled)
-            changed
+            on_pump(mut app) || changed
         }
     }
 }
 
 /// Runs the app with all it has. Another thread makes the pictures for the timeline's clips, one reads its sounds, one the
 /// pictures of the open page, and one the photos of the film.
-fn run_with_strips(plan: probe.Plan, launch: LaunchConfig, paths: zonda.client.DaemonPaths) -> u8
+@inline
+priv fn run_with_strips_with(plan: probe.Plan, launch: LaunchConfig, paths: zonda.client.DaemonPaths, on_pump: |mut Shell| -> bool) -> u8
     needs {
         ui.WindowHost, ui.LinuxDesktop, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks
         player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, kit.FontFiles, frames.FramesFfi, mix.MixFfi
@@ -91,6 +157,7 @@ fn run_with_strips(plan: probe.Plan, launch: LaunchConfig, paths: zonda.client.D
                 app.panels.player.trade_photos(photo_jobs, photos)
                 let changed = if app.desk.headless { app.pump_with_timeline_cache(orders, news, strip_jobs, strip_results, mut sh) } else { app.pump_host_with_timeline_cache(orders, news, strip_jobs, strip_results, mut sh) }
                 zonda_ui.dev.set_active(dev_active, app.dev.enabled)
+                changed = on_pump(mut app) || changed
                 app.panels.canvas.pump_live(picture_jobs, picture_news)
                 app.panels.timeline.pump_waves(app.desk, wave_jobs, wave_news) || changed
             }

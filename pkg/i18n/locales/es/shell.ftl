@@ -696,6 +696,10 @@ updater-error-button = Error al actualizar
 updater-error-tooltip = { $reason } — Haz clic para reintentar
 updater-export-in-progress = Espera a que terminen las exportaciones activas antes de reiniciar para actualizar.
 updater-unsaved-copy-doc = Guarda o descarta lo que cambiaste en el texto y reinicia para actualizar.
+updater-notice-label = v{ $version } disponible
+updater-notice-open = Ver versión
+updater-notice-open-tooltip = Abrir la página de GitHub de Zonda v{ $version }
+updater-notice-dismiss = Descartar aviso de actualización de la v{ $version }
 
 # W0-6 Inspector contextual y W0-7 Zoom / Paneo del lienzo
 inspector-layer-locked-hint = Desbloquea esta capa para cambiarla.
@@ -1636,6 +1640,9 @@ settings-tools-failed = No se puede abrir la carpeta: { $reason }
 settings-dev = Modo desarrollador
 settings-dev-about = Muestra lo rápido que dibuja Zonda y anota lo que pasa. F12 marca un problema.
 settings-dev-words = depurar, traza, rendimiento, HUD
+settings-updates = Buscar actualizaciones
+settings-updates-about = Consulta los lanzamientos de GitHub al abrir Zonda y una vez al día, sin enviar datos personales.
+settings-updates-words = actualizaciones, versiones, lanzamientos, nueva versión, buscar
 settings-diagnostics = Diagnóstico
 settings-diagnostics-about = Versión, sistema, conexión, tema e idioma, para enviarlos junto con un problema. Sin claves ni nombres de proyectos.
 settings-diagnostics-words = versión, informe de error, soporte, sistema
