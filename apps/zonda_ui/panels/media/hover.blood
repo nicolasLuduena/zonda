@@ -42,7 +42,6 @@ pub struct HoverActive {
     pub texture_ready: bool = false
     pub frame_w: u32 = 0u32
     pub frame_h: u32 = 0u32
-    pub frame_seq: u64 = 0u64
     pub failed: bool = false
     pub waveform: Vec<f32> = []
     pub progress: f32 = 0.0f32
@@ -53,8 +52,8 @@ pub struct HoverActive {
 pub struct HoverState {
     pub pending_id: Option<str> = .None
     pub pending_since_ns: u64 = 0u64
-    pub pending_anchor: ui.Rect = ui.Rect.zero()
     pub active: Option<HoverActive> = .None
+    pub just_unmuted: bool = false
     pub needs_stop: bool = false
     pub slot_bound: bool = false
 }
@@ -86,7 +85,12 @@ pub fn State.is_hover_busy(s: State) -> bool {
 
 /// Whether hover preview audio is currently unmuted and active.
 pub fn State.hover_wants_sound(s: State) -> bool {
-    s.hover.active is .Some(a) && !a.muted && (a.kind == .Audio || (a.kind == .Video && a.has_audio != .Some(false)))
+    s.hover.active is .Some(a) && !a.failed && !a.muted && (a.kind == .Audio || (a.kind == .Video && a.has_audio != .Some(false)))
+}
+
+/// Returns `true` once right after the user clicked the hover speaker toggle to unmute.
+pub fn State.take_just_unmuted(mut s: State) -> bool {
+    std.mem.replace(mut s.hover.just_unmuted, false)
 }
 
 pub fn State.hover_active_id(s: State) -> Option<str> {
@@ -101,6 +105,7 @@ pub fn State.hover_is_muted(s: State) -> bool {
 pub fn State.dismiss_hover(mut s: State) -> bool {
     s.hover.pending_id = .None
     s.hover.pending_since_ns = 0u64
+    s.hover.just_unmuted = false
     if s.hover.active is .Some(_) {
         s.hover.active = .None
         s.hover.needs_stop = true
@@ -111,6 +116,7 @@ pub fn State.dismiss_hover(mut s: State) -> bool {
 
 /// Forces hover preview audio back to muted (for example when the main timeline starts playing).
 pub fn State.mute_hover(mut s: State) -> bool {
+    s.hover.just_unmuted = false
     let .Some(a) = std.mem.replace(mut s.hover.active, .None) else { return false }
     let changed = !a.muted
     if changed {
@@ -124,10 +130,11 @@ pub fn State.mute_hover(mut s: State) -> bool {
 /// Toggles speaker mute on the currently open hover preview.
 pub fn State.toggle_hover_mute(mut s: State) {
     let .Some(a) = std.mem.replace(mut s.hover.active, .None) else { return }
-    let can_sound = a.kind == .Audio || (a.kind == .Video && a.has_audio != .Some(false))
+    let can_sound = !a.failed && (a.kind == .Audio || (a.kind == .Video && a.has_audio != .Some(false)))
     if can_sound {
         a.muted = !a.muted
         a.pending_mute_sync = true
+        if !a.muted { s.hover.just_unmuted = true } else { s.hover.just_unmuted = false }
     }
     s.hover.active = .Some(move a)
 }
@@ -281,10 +288,8 @@ pub fn State.follow_hover(
     if s.hover.pending_id != .Some(tile_id.clone()) {
         s.hover.pending_id = .Some(move tile_id)
         s.hover.pending_since_ns = now_ns
-        s.hover.pending_anchor = rect
         return closed_old
     }
-    s.hover.pending_anchor = rect
     if now_ns >= s.hover.pending_since_ns + HOVER_DELAY_NS {
         s.hover.pending_id = .None
         s.hover.pending_since_ns = 0u64
@@ -366,7 +371,6 @@ pub fn State.tend_hover(mut s: State, desk: zonda_ui.Desk, mut sh: ui.Window, vo
                 } else {
                     picture = true
                 }
-                a.frame_seq = snap.seq
             }
         } else if a.kind == .Audio {
             if a.waveform.is_empty() && snap.state == .Ready {
@@ -395,6 +399,7 @@ pub fn State.close_hover(mut s: State, mut sh: ui.Window) needs { player.Media, 
     s.hover.pending_id = .None
     s.hover.pending_since_ns = 0u64
     s.hover.active = .None
+    s.hover.just_unmuted = false
     s.hover.needs_stop = false
     player.hover_stop()
     if s.hover.slot_bound {
@@ -464,19 +469,11 @@ pub fn view_hover(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
 
     let outer = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { left: x, top: y } })
     v.col("media-hover-place", ui.Box { w: .Fill, h: .Fill, style: outer }) { mut v =>
-        let interactive = a.kind is .Video | .Audio
-        let card_style = v.style(ui.Style {
-            overlay: true
-            blocks_input: interactive
-            bg: .Some(t.bg_surface)
-            border: .Some(t.border_strong)
-            border_w: kit.HAIRLINE_W
-            radius: kit.RADIUS_PANE
-            pad: ui.Insets.all(pad)
-            shadow_blur: kit.FLOAT_BLUR
-            shadow_dy: kit.FLOAT_DY
-            shadow_alpha: t.shade
-        })
+        let interactive = !a.failed && a.kind is .Video | .Audio
+        let card_look = kit.float_style(t)
+        card_look.blocks_input = interactive
+        card_look.pad = ui.Insets.all(pad)
+        let card_style = v.style(card_look)
         v.col("media-hover-preview", ui.Box { w: .Fixed { pt: card_w }, h: .Hug, gap: kit.SPACE_XS, style: card_style }) { mut v =>
             probe.name(mut v, "media-hover-preview")
             probe.note(mut v, .Role, "region")
@@ -493,7 +490,7 @@ pub fn view_hover(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
                     v.decorative()
                     view_hover_media_body(mut v, desk, a, disp_w, disp_h, box_w, box_h)
                 }
-                if a.kind is .Video | .Audio {
+                if !a.failed && a.kind is .Video | .Audio {
                     view_hover_speaker(mut v, desk, a)
                 }
             }
@@ -524,8 +521,8 @@ priv fn view_hover_media_body(mut v: ui.View<Msg>, desk: zonda_ui.Desk, a: Hover
             let unmuted = !a.muted
             let played_ink = t.accent
             let rest_ink = if unmuted { t.text_secondary } else { t.text_muted }
-            let wave_w = box_w - 20.0
-            let wave_h = box_h - 24.0
+            let wave_w = box_w - 2.0 * kit.SPACE_MD
+            let wave_h = box_h - 2.0 * kit.SPACE_MD
             v.canvas_static("hover-wave", ui.Size { w: wave_w, h: wave_h }) { mut c =>
                 let count = std.num.max(bars.len(), 1u64)
                 let step = wave_w / count.to_f32()
@@ -536,7 +533,7 @@ priv fn view_hover_media_body(mut v: ui.View<Msg>, desk: zonda_ui.Desk, a: Hover
                     let frac = (i.to_f32() + 0.5) / count.to_f32()
                     let pen = if unmuted && frac <= progress { pen_played } else { pen_rest }
                     let x = (i.to_f32() + 0.5) * step
-                    let half = std.num.max(std.num.clamp(bars[i], 0.0, 1.0) * (wave_h - 6.0) / 2.0, 1.5)
+                    let half = std.num.max(std.num.clamp(bars[i], 0.0, 1.0) * (wave_h - kit.SPACE_SM) / 2.0, 1.5)
                     c.line(ui.canvas.Pt.new(x, wave_h / 2.0 - half), ui.canvas.Pt.new(x, wave_h / 2.0 + half), pen)
                 }
             }

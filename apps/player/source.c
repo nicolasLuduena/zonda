@@ -5,6 +5,8 @@
 #include <limits.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 #define MAX_INVALID 64
 
@@ -209,4 +211,36 @@ void decoding_close(Decoding *d) {
     swr_free(&d->swr);
     av_channel_layout_uninit(&d->layout);
     av_freep(&d->buf);
+}
+
+static bool dominates_matrix(int64_t m0, int64_t m1, int64_t n0, int64_t n1) {
+    int64_t a = llabs(m0), b = llabs(m1), c = llabs(n0), d = llabs(n1);
+    int64_t least = a < b ? a : b, worst = c > d ? c : d;
+    return least > 0 && worst * 64 <= least;
+}
+
+Turned turned_by(const AVStream *st) {
+    const AVPacketSideData *sd = av_packet_side_data_get(
+        st->codecpar->coded_side_data, st->codecpar->nb_coded_side_data, AV_PKT_DATA_DISPLAYMATRIX);
+    int32_t m[5];
+    if (!sd || !sd->data || sd->size < sizeof(m)) return (Turned){ 0 };
+    memcpy(m, sd->data, sizeof(m));
+    if (dominates_matrix(m[0], m[4], m[1], m[3])) return (Turned){ false, m[0] < 0, m[4] < 0 };
+    if (dominates_matrix(m[1], m[3], m[0], m[4])) return (Turned){ true, m[1] < 0, m[3] < 0 };
+    return (Turned){ 0 };
+}
+
+void turn_plane(uint8_t *to, int to_stride, const uint8_t *from, int stride, int w, int h, Turned t) {
+    enum { ROWS = 8 }; // of the source at a time, so that its lines stay in the cache
+    int out_h = t.transpose ? w : h;
+    for (int first = 0; t.transpose && first < h; first += ROWS)
+        for (int y = 0; y < out_h; y++)
+            for (int k = first, x = t.reverse_columns ? w - 1 - y : y; k < h && k < first + ROWS; k++)
+                to[(ptrdiff_t)y * to_stride + (t.reverse_rows ? h - 1 - k : k)] = from[(ptrdiff_t)k * stride + x];
+    for (int y = 0; !t.transpose && y < h; y++) {
+        const uint8_t *row = from + (ptrdiff_t)(t.reverse_rows ? h - 1 - y : y) * stride;
+        uint8_t *out = to + (ptrdiff_t)y * to_stride;
+        if (!t.reverse_columns) memcpy(out, row, (size_t)w);
+        else for (int x = 0; x < w; x++) out[w - 1 - x] = row[x];
+    }
 }

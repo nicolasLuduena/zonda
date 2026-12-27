@@ -46,6 +46,11 @@ bool source_next(Source *s, AVFrame *f);
 // The frame's time in ticks from the stream's start. One without a time stamp follows the last by `step`.
 bool frame_time(const Source *s, const AVFrame *f, bool any, int64_t last, int64_t step, int64_t *out);
 
+// Display-matrix orientation shared by decode.c and hover.c.
+typedef struct { bool transpose, reverse_columns, reverse_rows; } Turned;
+Turned turned_by(const AVStream *st);
+void turn_plane(uint8_t *to, int to_stride, const uint8_t *from, int stride, int w, int h, Turned t);
+
 // The samples `from` to `until` of a file's sound, counted at 48 kHz from the stream's start.
 typedef struct Decoding {
     Source src;
