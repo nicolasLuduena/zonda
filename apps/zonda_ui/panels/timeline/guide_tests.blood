@@ -270,3 +270,170 @@ test "build_use_song_transaction refuses blank song name and high-gain volume st
         _ => assert false
     }
 }
+
+test "audio clip direct drag (Move, TrimIn, TrimOut), Trim-In, and move-left emit exact UpdateAudioClip transactions" {
+    let p = guide_test_project(true)?
+    let one_s = zonda.time.Ticks.new(1i64 * zonda.time.TICKS_PER_SECOND)
+    let two_s = zonda.time.Ticks.new(2i64 * zonda.time.TICKS_PER_SECOND)
+    let three_s = zonda.time.Ticks.new(3i64 * zonda.time.TICKS_PER_SECOND)
+    let half_s = zonda.time.Ticks.new(zonda.time.TICKS_PER_SECOND / 2i64)
+    let tracks = p.audio_tracks_for("comp-reel")
+    tracks[0].clips[0].timeline_in = one_s
+    tracks[0].clips[0].duration = three_s
+    tracks[0].clips[0].source_in = one_s
+    p.audio_tracks.insert("comp-reel", move tracks)
+
+    let labels = TimelineDragLabels {
+        move_label: "Move audio",
+        trim_in_label: "Trim audio in",
+        trim_out_label: "Trim audio out",
+    }
+
+    // 1) Direct drag: Move right (+1s) and Move left (-1s) on a 500pt rail (100pt = 1s on 5s timeline).
+    let .Some(move_right) = start_clip_drag(p, "comp-reel", "track-guide", "aclip-guide", .Move, 500.0f32, true) else {
+        assert false
+        return
+    }
+    assert move_right.is_audio && !move_right.moved
+    assert build_clip_drag_commit_transaction(move_right, p, "comp-reel", labels) is .None
+    update_clip_drag(mut move_right, p, "comp-reel", zonda.time.ZERO, 100.0f32)
+    assert move_right.moved && move_right.preview_timeline_in == two_s && move_right.preview_duration == three_s
+    let .Some(move_right_tx) = build_clip_drag_commit_transaction(move_right, p, "comp-reel", labels) else {
+        assert false
+        return
+    }
+    assert move_right_tx.label == "Move audio" && move_right_tx.commands.len() == 1
+    assert move_right_tx.commands[0] is .UpdateAudioClip {
+        composition_id: "comp-reel",
+        track_id: "track-guide",
+        clip_id: "aclip-guide",
+        timeline_in: .Some(t),
+        duration: .None,
+        source_in: .None,
+        ..
+    } && t == two_s
+
+    let .Some(move_left) = start_clip_drag(p, "comp-reel", "track-guide", "aclip-guide", .Move, 500.0f32, true) else {
+        assert false
+        return
+    }
+    update_clip_drag(mut move_left, p, "comp-reel", two_s, -100.0f32)
+    assert move_left.moved && move_left.preview_timeline_in == zonda.time.ZERO
+    let .Some(move_left_tx) = build_clip_drag_commit_transaction(move_left, p, "comp-reel", labels) else {
+        assert false
+        return
+    }
+    assert move_left_tx.commands[0] is .UpdateAudioClip {
+        track_id: "track-guide",
+        clip_id: "aclip-guide",
+        timeline_in: .Some(t),
+        duration: .None,
+        source_in: .None,
+        ..
+    } && t == zonda.time.ZERO
+
+    // 2) Direct drag: TrimIn inward (+0.5s) and outward (-0.5s) shift timeline_in, duration, and source_in together.
+    let .Some(trim_in_inward) = start_clip_drag(p, "comp-reel", "track-guide", "aclip-guide", .TrimIn, 500.0f32, true) else {
+        assert false
+        return
+    }
+    update_clip_drag(mut trim_in_inward, p, "comp-reel", zonda.time.ZERO, 50.0f32)
+    let expected_in_1 = zonda.time.Ticks.new(one_s.as_i64() + half_s.as_i64())
+    let expected_dur_1 = zonda.time.Ticks.new(three_s.as_i64() - half_s.as_i64())
+    assert trim_in_inward.moved && trim_in_inward.preview_timeline_in == expected_in_1 && trim_in_inward.preview_duration == expected_dur_1
+    let .Some(trim_in_tx1) = build_clip_drag_commit_transaction(trim_in_inward, p, "comp-reel", labels) else {
+        assert false
+        return
+    }
+    assert trim_in_tx1.label == "Trim audio in"
+    match trim_in_tx1.commands[0] {
+        .UpdateAudioClip { track_id, clip_id, timeline_in: .Some(ti), duration: .Some(d), source_in: .Some(si), .. } => {
+            assert track_id == "track-guide" && clip_id == "aclip-guide"
+            assert ti == expected_in_1 && d == expected_dur_1 && si == expected_in_1
+        }
+        _ => assert false
+    }
+
+    let .Some(trim_in_outward) = start_clip_drag(p, "comp-reel", "track-guide", "aclip-guide", .TrimIn, 500.0f32, true) else {
+        assert false
+        return
+    }
+    update_clip_drag(mut trim_in_outward, p, "comp-reel", zonda.time.ZERO, -50.0f32)
+    let expected_dur_2 = zonda.time.Ticks.new(three_s.as_i64() + half_s.as_i64())
+    assert trim_in_outward.moved && trim_in_outward.preview_timeline_in == half_s && trim_in_outward.preview_duration == expected_dur_2
+    let .Some(trim_in_tx2) = build_clip_drag_commit_transaction(trim_in_outward, p, "comp-reel", labels) else {
+        assert false
+        return
+    }
+    match trim_in_tx2.commands[0] {
+        .UpdateAudioClip { track_id, clip_id, timeline_in: .Some(ti), duration: .Some(d), source_in: .Some(si), .. } => {
+            assert track_id == "track-guide" && clip_id == "aclip-guide"
+            assert ti == half_s && d == expected_dur_2 && si == half_s
+        }
+        _ => assert false
+    }
+
+    // 3) Direct drag: TrimOut shorter (-1s).
+    let .Some(trim_out) = start_clip_drag(p, "comp-reel", "track-guide", "aclip-guide", .TrimOut, 500.0f32, true) else {
+        assert false
+        return
+    }
+    update_clip_drag(mut trim_out, p, "comp-reel", zonda.time.ZERO, -100.0f32)
+    assert trim_out.moved && trim_out.preview_duration == two_s
+    let .Some(trim_out_tx) = build_clip_drag_commit_transaction(trim_out, p, "comp-reel", labels) else {
+        assert false
+        return
+    }
+    assert trim_out_tx.label == "Trim audio out"
+    assert trim_out_tx.commands[0] is .UpdateAudioClip {
+        track_id: "track-guide",
+        clip_id: "aclip-guide",
+        timeline_in: .None,
+        duration: .Some(d),
+        source_in: .None,
+        ..
+    } && d == two_s
+
+    // 4) Model + UI button Trim-In and move-left on the selected audio clip.
+    let sel = SelectedTimelineClip { track_id: "track-guide", clip_id: "aclip-guide", is_audio: true }
+    let avail = compute_edit_availability(p, "comp-reel", .Some(sel), two_s)
+    assert !avail.can_split && avail.can_trim_in && avail.can_trim_out && avail.can_move_left && avail.can_move_right && avail.can_ripple_delete
+
+    assert resolve_trim_in_target(p, "comp-reel", "track-guide", "aclip-guide", two_s, true) == .Some(two_s)
+    let .Some(nudge_left) = resolve_nudge_move_target(p, "comp-reel", "track-guide", "aclip-guide", -1i64, true) else {
+        assert false
+        return
+    }
+    assert nudge_left.as_i64() < one_s.as_i64()
+
+    let s = make_stage_with_json(p.to_json_pretty()?, "/tmp/guide-audio-edits", "en", .Some("deliv-reel"))?
+    s.app.panels.timeline.select_timeline_clip("track-guide", "aclip-guide", true)
+    s.app.desk.selected_timeline_clip = s.app.panels.timeline.selected_clip.clone()
+    s.app.desk.playhead = two_s
+    s.scene.invalidate()
+    s.pass(0.05)
+
+    assert !s.get("btn-timeline-trim-in")?.disabled
+    assert !s.get("btn-timeline-move-left")?.disabled
+
+    s.play("[{\"t\": 0.02, \"type\": \"tap\", \"key\": \"btn-timeline-trim-in\"}]")?
+    let trim_in_ui_txs = take_edit_transactions(mut s)?
+    assert trim_in_ui_txs.len() == 1
+    match trim_in_ui_txs[0].commands[0] {
+        .UpdateAudioClip { track_id, clip_id, timeline_in: .Some(ti), duration: .Some(d), source_in: .Some(si), .. } => {
+            assert track_id == "track-guide" && clip_id == "aclip-guide"
+            assert ti == two_s && d == two_s && si == two_s
+        }
+        _ => assert false
+    }
+
+    s.play("[{\"t\": 0.02, \"type\": \"tap\", \"key\": \"btn-timeline-move-left\"}]")?
+    let move_left_ui_txs = take_edit_transactions(mut s)?
+    assert move_left_ui_txs.len() == 1
+    match move_left_ui_txs[0].commands[0] {
+        .UpdateAudioClip { track_id, clip_id, timeline_in: .Some(ti), duration: .None, source_in: .None, .. } => {
+            assert track_id == "track-guide" && clip_id == "aclip-guide" && ti == nudge_left
+        }
+        _ => assert false
+    }
+}
