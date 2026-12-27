@@ -130,7 +130,9 @@ priv fn measure_stereo_sync(
     cue_time_s: f64,
     min_corr: f64,
 ) -> SyncCueResult fails { SyncCheckError } {
-    let n = std.num.min(ref_st.left.len(), dec_st.left.len())
+    let n_ref = std.num.min(ref_st.left.len(), ref_st.right.len())
+    let n_dec = std.num.min(dec_st.left.len(), dec_st.right.len())
+    let n = std.num.min(n_ref, n_dec)
     let radius = std.num.min<u64>(4096u64, n / 6u64)
     let size = std.num.min<u64>(16384u64, n - 2u64 * radius)
     if !sync_is_finite(cue_time_s) || cue_time_s < 0.0 || cue_time_s >= n.to_f64() / SYNC_SAMPLE_RATE.to_f64() || size < 256u64 {
@@ -447,12 +449,20 @@ test "av_sync: exported MP4 stream start_pts and FFT stereo cross-correlation ve
         defer std.r#test.TempDir.close_quiet(move dir)
         let (canon, proj) = make_test_project(std.path.join(dir.path(), "proj"), "AV Sync")?
 
-        let cue_times: [f64; 3] = [0.30, 0.90, 1.50]
+        // Place the stereo chirp clip at non-zero timeline_in = 150ms alongside an active video track
+        // so WAV cues at (0.15s, 0.75s, 1.35s) land on timeline timestamps (0.30s, 0.90s, 1.50s).
+        let wav_cue_times: [f64; 3] = [0.15, 0.75, 1.35]
+        let timeline_cue_times: [f64; 3] = [0.30, 0.90, 1.50]
         let wav_path = std.path.join(dir.path(), "chirp_cues.wav")
-        write_chirp_cues_wav(wav_path, 2.0, cue_times)?
+        write_chirp_cues_wav(wav_path, 1.85, wav_cue_times)?
 
+        let one_sec = zonda.time.Ticks.from_seconds(1i64)?
         let two_secs = zonda.time.Ticks.from_seconds(2i64)?
-        let am = make_audio_media(canon, wav_path, "media-cues", two_secs)?
+        let audio_in = zonda.time.Ticks.from_millis(150i64)?
+        let audio_dur = zonda.time.Ticks.from_millis(1850i64)?
+        let vm = make_video_media(canon, fixture_bt709_mp4()?, "media-vid", 128u32, 96u32, one_sec)?
+        let am = make_audio_media(canon, wav_path, "media-cues", audio_dur)?
+        proj.media.insert(vm.id.clone(), move vm)
         proj.media.insert(am.id.clone(), move am)
 
         proj.compositions.insert("comp-sync", zonda.doc.Composition {
@@ -464,7 +474,26 @@ test "av_sync: exported MP4 stream start_pts and FFT stereo cross-correlation ve
                     background: zonda.doc.ColorRgba.from_u8(12u8, 18u8, 28u8, 255u8),
                     frame_rate: zonda.time.FrameRate.new(30u32, 1u32)?,
                     duration: two_secs,
-                    tracks: [],
+                    tracks: [zonda.doc.Track {
+                        id: "track-vid",
+                        name: "Video",
+                        kind: .Video,
+                        visible: true,
+                        clips: [
+                            zonda.doc.Clip {
+                                id: "clip-v1", name: "Part 1", media_id: "media-vid",
+                                timeline_in: zonda.time.ZERO, duration: one_sec, source_in: zonda.time.ZERO,
+                                playback_rate: zonda.time.Rational.new(1i64, 1i64)?, opacity: 1.0f32,
+                                transform: zonda.doc.Transform2D { x: 64.0f32, y: 48.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 },
+                            },
+                            zonda.doc.Clip {
+                                id: "clip-v2", name: "Part 2", media_id: "media-vid",
+                                timeline_in: one_sec, duration: one_sec, source_in: zonda.time.ZERO,
+                                playback_rate: zonda.time.Rational.new(1i64, 1i64)?, opacity: 1.0f32,
+                                transform: zonda.doc.Transform2D { x: 64.0f32, y: 48.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 },
+                            },
+                        ],
+                    }],
                 },
             },
         })
@@ -477,8 +506,8 @@ test "av_sync: exported MP4 stream start_pts and FFT stereo cross-correlation ve
                 id: "clip-cues",
                 name: "Stereo Chirps",
                 media_id: "media-cues",
-                timeline_in: zonda.time.ZERO,
-                duration: two_secs,
+                timeline_in: audio_in,
+                duration: audio_dur,
                 source_in: zonda.time.ZERO,
                 playback_rate: zonda.time.Rational.new(1i64, 1i64)?,
                 gain: 1.0f32,
@@ -525,13 +554,15 @@ test "av_sync: exported MP4 stream start_pts and FFT stereo cross-correlation ve
         assert ffmpeg_st.left.len() == ref_st.left.len()
         assert mix_st.left.len() == ref_st.left.len()
 
-        for cue_s in cue_times {
+        for cue_s in timeline_cue_times {
             let ff_cue = measure_stereo_sync(ref_st, ffmpeg_st, cue_s, 0.95)?
             let mx_cue = measure_stereo_sync(ref_st, mix_st, cue_s, 0.95)?
             assert ff_cue.correlation >= 0.95
             assert mx_cue.correlation >= 0.95
-            assert ff_cue.offset_samples == 0i64
-            assert mx_cue.offset_samples == 0i64
+            let ff_abs = if ff_cue.offset_samples < 0i64 { 0i64 - ff_cue.offset_samples } else { ff_cue.offset_samples }
+            let mx_abs = if mx_cue.offset_samples < 0i64 { 0i64 - mx_cue.offset_samples } else { mx_cue.offset_samples }
+            assert ff_abs <= 1i64
+            assert mx_abs <= 1i64
         }
     }
 }

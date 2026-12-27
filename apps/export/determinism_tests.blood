@@ -1,11 +1,11 @@
 /// Shuffled-seek vs. sequential vs. cold-replay export determinism receipt tests (#448).
 ///
-/// Exercises Zonda's full export render stack (`DecoderCache` video backward/forward seeks,
-/// `SceneRenderer.for_export()`, `ReusableOffscreenTarget`, `render_project_frame`, animated
-/// keyframed transforms, styled animated captions, built-in time-varying shader overlays, and
-/// safe-zone guides) across `[6, 0, 3, 2, 5, 1, 4]` shuffled seek order, cold single-frame
-/// `--replay`, and sequential `[0, 1, 2, 3, 4, 5, 6]`, asserting exact byte-for-byte RGBA8 and
-/// SHA-256 receipt equality.
+/// Exercises Zonda's full export render stack (`DecoderCache` video backward/forward seeks across
+/// all 3 distinct color bands of `v1_bt709_quads.mp4`, `SceneRenderer.for_export()`,
+/// `ReusableOffscreenTarget`, `render_project_frame`, animated keyframed transforms, styled
+/// animated captions, built-in time-varying shader overlays, and safe-zone guides) across
+/// `[24, 0, 12, 8, 20, 4, 16]` shuffled seek order, cold single-frame `--replay`, and sequential
+/// `[0, 4, 8, 12, 16, 20, 24]`, asserting exact byte-for-byte RGBA8 and SHA-256 receipt equality.
 namespace export
 
 priv fn ex_det_ms(ms: i64) -> zonda.time.Ticks fails { zonda.time.TimeError } {
@@ -24,7 +24,7 @@ priv fn render_order_with_shared_pipeline(
     timeline: zonda.doc.Timeline,
     guides: Option<render.GuideOverlayConfig>,
     order: [u64],
-    frame_count: u64,
+    slot_count: u64,
 ) -> (Vec<str>, Vec<Vec<u8>>) needs {
     ExportFastFfi,
     frames.FramesFfi,
@@ -32,8 +32,8 @@ priv fn render_order_with_shared_pipeline(
     text.TextFfi,
     std.Unsafe, std.sys.Fs, std.sys.Stdio
 } fails { ExportError } {
-    let hashes: Vec<str> = Vec.filled(frame_count, "")
-    let pixels: Vec<Vec<u8>> = Vec.filled(frame_count, [])
+    let hashes: Vec<str> = Vec.filled(slot_count, "")
+    let pixels: Vec<Vec<u8>> = Vec.filled(slot_count, [])
 
     let renderer = render.SceneRenderer.for_export()
     let _ = renderer.load_project_fonts(canon, proj)
@@ -67,7 +67,7 @@ priv fn render_order_with_shared_pipeline(
     (move hashes, move pixels)
 }
 
-test "determinism: export shuffled-seek [6,0,3,2,5,1,4] matches cold render_project_frame and sequential render byte-for-byte" {
+test "determinism: export shuffled-seek [24,0,12,8,20,4,16] across all 3 video bands matches cold render_project_frame and sequential render byte-for-byte" {
     provide {
         ExportFastFfi,
         frames.FramesFfi,
@@ -81,9 +81,21 @@ test "determinism: export shuffled-seek [6,0,3,2,5,1,4] matches cold render_proj
 
         let one_sec = zonda.time.Ticks.from_seconds(1i64)?
         let vmedia = make_video_media(canon, fixture_bt709_mp4()?, "media-vid", 128u32, 96u32, one_sec)?
+        let vid_asset_abs = std.path.join(canon, vmedia.asset_path)
         proj.media.insert(vmedia.id.clone(), move vmedia)
         let imedia = zonda.doc.import_image_copy(canon, fixture_quad_png()?, "media-quad", .None)?
         proj.media.insert(imedia.id.clone(), move imedia)
+
+        // Pin that the source fixture actually changes decoded video pixels across all 3 bands
+        // (frames 0..9, 10..19, 20..29) so DecoderCache backward/forward seeks & YUV uploads are genuinely exercised.
+        let frame_tick_30 = 23_520_000i64
+        let band0 = frames.decode_frame_at(vid_asset_abs, zonda.time.Ticks.new(0i64 * frame_tick_30))?
+        let band1 = frames.decode_frame_at(vid_asset_abs, zonda.time.Ticks.new(12i64 * frame_tick_30))?
+        let band2 = frames.decode_frame_at(vid_asset_abs, zonda.time.Ticks.new(24i64 * frame_tick_30))?
+        let b0_sha = std.enc.hex_32(std.crypto.sha256(band0.to_rgba8()?.view_of()))
+        let b1_sha = std.enc.hex_32(std.crypto.sha256(band1.to_rgba8()?.view_of()))
+        let b2_sha = std.enc.hex_32(std.crypto.sha256(band2.to_rgba8()?.view_of()))
+        assert b0_sha != b1_sha && b1_sha != b2_sha && b0_sha != b2_sha
 
         let tx_doc = zonda.doc.TranscriptDocument {
             schema_version: 1u32,
@@ -91,9 +103,9 @@ test "determinism: export shuffled-seek [6,0,3,2,5,1,4] matches cold render_proj
             source_media_id: .None,
             language: "en",
             words: [
-                zonda.doc.TranscriptWord { index: 0u32, text: "Seek", start: ex_det_ms(0)?, end: ex_det_ms(80)?, confidence_bps: .Some(9900u16) },
-                zonda.doc.TranscriptWord { index: 1u32, text: "order", start: ex_det_ms(80)?, end: ex_det_ms(160)?, confidence_bps: .Some(9900u16) },
-                zonda.doc.TranscriptWord { index: 2u32, text: "invariance", start: ex_det_ms(160)?, end: ex_det_ms(260)?, confidence_bps: .Some(9900u16) },
+                zonda.doc.TranscriptWord { index: 0u32, text: "Seek", start: ex_det_ms(0)?, end: ex_det_ms(330)?, confidence_bps: .Some(9900u16) },
+                zonda.doc.TranscriptWord { index: 1u32, text: "order", start: ex_det_ms(330)?, end: ex_det_ms(660)?, confidence_bps: .Some(9900u16) },
+                zonda.doc.TranscriptWord { index: 2u32, text: "invariance", start: ex_det_ms(660)?, end: ex_det_ms(1000)?, confidence_bps: .Some(9900u16) },
             ],
         }
         let tx_asset = zonda.doc.save_transcript_asset(canon, tx_doc, .None)?
@@ -117,7 +129,6 @@ test "determinism: export shuffled-seek [6,0,3,2,5,1,4] matches cold render_proj
             })
         }
 
-        let dur_total = ex_det_ms(300)?
         proj.compositions.insert("comp-det", zonda.doc.Composition {
             id: "comp-det",
             name: "Export Determinism",
@@ -127,7 +138,7 @@ test "determinism: export shuffled-seek [6,0,3,2,5,1,4] matches cold render_proj
                     height: 128u32,
                     background: zonda.doc.ColorRgba.from_u8(10u8, 16u8, 28u8, 255u8),
                     frame_rate: zonda.time.FrameRate.new(30u32, 1u32)?,
-                    duration: dur_total,
+                    duration: one_sec,
                     tracks: [
                         zonda.doc.Track {
                             id: "track-video",
@@ -139,7 +150,7 @@ test "determinism: export shuffled-seek [6,0,3,2,5,1,4] matches cold render_proj
                                 name: "BT.709 Video",
                                 media_id: "media-vid",
                                 timeline_in: zonda.time.ZERO,
-                                duration: dur_total,
+                                duration: one_sec,
                                 source_in: zonda.time.ZERO,
                                 playback_rate: rate_one,
                                 opacity: 1.0f32,
@@ -156,7 +167,7 @@ test "determinism: export shuffled-seek [6,0,3,2,5,1,4] matches cold render_proj
                                 name: "Quad",
                                 media_id: "media-quad",
                                 timeline_in: zonda.time.ZERO,
-                                duration: dur_total,
+                                duration: one_sec,
                                 source_in: zonda.time.ZERO,
                                 playback_rate: rate_one,
                                 opacity: 0.75f32,
@@ -180,7 +191,7 @@ test "determinism: export shuffled-seek [6,0,3,2,5,1,4] matches cold render_proj
             id: "shape-mover",
             name: "Moving Badge",
             timeline_in: zonda.time.ZERO,
-            duration: dur_total,
+            duration: one_sec,
             visible: true,
             opacity: 0.85f32,
             transform: zonda.doc.Transform2D { x: 32.0f32, y: 32.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 },
@@ -190,9 +201,9 @@ test "determinism: export shuffled-seek [6,0,3,2,5,1,4] matches cold render_proj
                 stroke: .None,
             },
             keyframes: zonda.doc.ShapeKeyframes {
-                x: [ex_det_key(0, 32.0f32, .Linear)?, ex_det_key(240, 152.0f32, .Linear)?],
-                y: [ex_det_key(0, 28.0f32, .EaseOut)?, ex_det_key(240, 68.0f32, .Linear)?],
-                rotation: [ex_det_key(0, 0.0f32, .Linear)?, ex_det_key(240, 60.0f32, .Linear)?],
+                x: [ex_det_key(0, 32.0f32, .Linear)?, ex_det_key(900, 152.0f32, .Linear)?],
+                y: [ex_det_key(0, 28.0f32, .EaseOut)?, ex_det_key(900, 68.0f32, .Linear)?],
+                rotation: [ex_det_key(0, 0.0f32, .Linear)?, ex_det_key(900, 60.0f32, .Linear)?],
             },
         })?
 
@@ -269,30 +280,29 @@ test "determinism: export shuffled-seek [6,0,3,2,5,1,4] matches cold render_proj
         defer gpu.close()
 
         let guides: Option<render.GuideOverlayConfig> = .Some(render.GuideOverlayConfig.standard_safe_zones())
-        let frame_count: u64 = 7u64
-        let shuffled_order: [u64; 7] = [6u64, 0u64, 3u64, 2u64, 5u64, 1u64, 4u64]
-        let seq_order: [u64; 7] = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64]
+        let slot_count: u64 = 30u64
+        // Spans all 3 distinct video bands of `v1_bt709_quads.mp4` (0..9, 10..19, 20..29) in shuffled order.
+        let shuffled_order: [u64; 7] = [24u64, 0u64, 12u64, 8u64, 20u64, 4u64, 16u64]
+        let seq_order: [u64; 7] = [0u64, 4u64, 8u64, 12u64, 16u64, 20u64, 24u64]
 
-        // 1. Shuffled-seek order [6, 0, 3, 2, 5, 1, 4] on shared SceneRenderer + DecoderCache + ReusableOffscreenTarget.
+        // 1. Shuffled-seek order on shared SceneRenderer + DecoderCache + ReusableOffscreenTarget.
         let (shuf_hashes, shuf_pixels) = render_order_with_shared_pipeline(
-            mut gpu, canon, proj, "comp-det", timeline, guides, shuffled_order, frame_count,
+            mut gpu, canon, proj, "comp-det", timeline, guides, shuffled_order, slot_count,
         )?
 
         let unique: Set<str> = Set.new()
-        for h in shuf_hashes {
-            let _ = unique.insert(h.clone())
+        for idx in shuffled_order {
+            let _ = unique.insert(shuf_hashes[idx].clone())
         }
-        assert unique.len() == frame_count
+        assert unique.len() == 7u64
 
-        // 2. Sequential order [0, 1, 2, 3, 4, 5, 6] on a separate shared pipeline.
+        // 2. Sequential order on a separate shared pipeline.
         let (seq_hashes, seq_pixels) = render_order_with_shared_pipeline(
-            mut gpu, canon, proj, "comp-det", timeline, guides, seq_order, frame_count,
+            mut gpu, canon, proj, "comp-det", timeline, guides, seq_order, slot_count,
         )?
-        let i: u64 = 0u64
-        while i < frame_count {
-            assert seq_hashes[i] == shuf_hashes[i]
-            assert std.bytes.eq(seq_pixels[i].view_of(), shuf_pixels[i].view_of())
-            i += 1u64
+        for idx in seq_order {
+            assert seq_hashes[idx] == shuf_hashes[idx]
+            assert std.bytes.eq(seq_pixels[idx].view_of(), shuf_pixels[idx].view_of())
         }
 
         // 3. Cold single-frame replay via `render_project_frame` (fresh SceneRenderer & DecoderCache per frame).
