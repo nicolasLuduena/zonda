@@ -88,6 +88,20 @@ static inline uint32_t ui_bidi_decode_utf8(const uint8_t *s, uint32_t len, uint3
     return 0xFFFDu;
 }
 
+// Advances up to max_bytes from start within [start, limit) on a UTF-8 scalar boundary,
+// always advancing at least one scalar when start < limit.
+static inline uint32_t ui_bidi_utf8_chunk_end(const uint8_t *s, uint32_t limit, uint32_t start, uint32_t max_bytes) {
+    uint32_t end = start;
+    while (end < limit) {
+        uint32_t next_p = limit;
+        (void)ui_bidi_decode_utf8(s, limit, end, &next_p);
+        if (next_p <= end) next_p = end + 1u;
+        if (end > start && next_p - start > max_bytes) break;
+        end = next_p;
+    }
+    return end;
+}
+
 // Mirrors ui.tokens.bidi_class(cp) in pkg/ui/tokens/bidi.blood.
 static inline uint8_t ui_bidi_class(uint32_t cp) {
     if (cp < 0x80u) {

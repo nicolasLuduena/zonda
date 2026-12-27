@@ -207,8 +207,12 @@ static inline uint32_t ui_emoji_span(UiEmoji *e, FT_Library lib, const uint8_t *
     for (bool first = true;; first = false) {
         uint32_t mark = ui_utf8_scalar_at(s, len, p);
         if (mark == 0xFE0Eu && first && !missing) return 0u;
-        if ((mark == 0xFE0Fu || mark == 0xFE0Eu) && UI_EMOJI_ROOM(3u)) { p += 3u; asked = asked || mark == 0xFE0Fu; }
-        else if (mark >= 0x1F3FBu && mark <= 0x1F3FFu && UI_EMOJI_ROOM(4u)) { p += 4u; asked = true; }
+        if ((mark == 0xFE0Fu || mark == 0xFE0Eu) && UI_EMOJI_ROOM(3u)) {
+            p += 3u;
+            asked = asked || mark == 0xFE0Fu;
+            mark = ui_utf8_scalar_at(s, len, p);
+        }
+        if (mark >= 0x1F3FBu && mark <= 0x1F3FFu && UI_EMOJI_ROOM(4u)) { p += 4u; asked = true; }
         // The letters of a region's flag.
         else while (mark >= 0xE0020u && mark <= 0xE007Fu && UI_EMOJI_ROOM(4u)) { p += 4u; mark = ui_utf8_scalar_at(s, len, p); }
         if (!UI_EMOJI_NEXT(0x200Du)) break;

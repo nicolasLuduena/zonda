@@ -164,8 +164,9 @@ pub fn TextPage.paint_line<Msg>(p: TextPage, mut v: ui.View<Msg>, n: u64, part: 
     let one = p.texts[n]
     let .Some(at) = one.at else { return }
     let full_len = match one.cut_prefix { .Some((_, fl)) => fl, .None => one.styled.text.len() }
-    if part.to < at || part.from > at + full_len { return }
+    if part.to <= at || part.from >= at + full_len { return }
     let (lo, hi) = (if part.from > at { part.from - at } else { 0u64 }, std.num.min(part.to - at, full_len))
+    if hi <= lo { return }
     let (vis_lo, vis_hi) = match one.cut_prefix {
         .Some((keep_len, _)) => {
             let shown_len = one.styled.text.len()
@@ -209,7 +210,7 @@ priv fn StyledText.is_run_boundary(s: StyledText, at: u64) -> bool {
 priv fn StyledText.lay_out(s: StyledText, width: f32, fonts: FontWidths, measure: |str, ui.Font| -> f32) -> TextLayout {
     let run: u64 = 0u64
     let start: u64 = 0u64
-    lay_out_bidi(s.text, width, |at| s.is_inside_chip(at), |at| s.is_run_boundary(at)) { ask =>
+    let layout = lay_out_bidi(s.text, width, |at| s.is_inside_chip(at), |at| s.is_run_boundary(at)) { ask =>
         match ask {
             .Advance { from, at, end } => {
                 while run + 1u64 < s.runs.len() && s.runs[run].end <= at { start = s.runs[run].end; run += 1u64 }
@@ -233,6 +234,14 @@ priv fn StyledText.lay_out(s: StyledText, width: f32, fonts: FontWidths, measure
             }
         }
     }
+    let code_runs: Vec<(u64, u64)> = []
+    let r_start: u64 = 0u64
+    for r in s.runs {
+        if r.kind == .Code { code_runs.push((r_start, r.end)) }
+        r_start = r.end
+    }
+    if !code_runs.is_empty() { layout.rebalance_bidi_chip_pads(code_runs.view_of(), CHIP_PAD) }
+    layout
 }
 
 /// Whether inline code goes on across `at`, so that a line shouldn't end there.
@@ -310,36 +319,23 @@ priv fn PlacedText.pieces(p: PlacedText, row: u64) -> Vec<Piece> {
                 for seg in segs { out.push(seg) }
             }
         }
-        // For mixed-direction inline code chips split across visual runs, move CHIP_PAD onto the
-        // outer visual left/right edges of each contiguous chip span so padding never lands between pieces.
+        // Tag visual outer left/right edges of each contiguous `.Code` run span (`TextLayout` already
+        // placed `CHIP_PAD` on those exact visual outer clusters in `rebalance_bidi_chip_pads`).
         let i: u64 = 0u64
         while i < out.len() {
             if out[i].kind != .Code { i += 1u64; continue }
             let run_id = out[i].run_idx
             let j = i + 1u64
             while j < out.len() && out[j].kind == .Code && out[j].run_idx == run_id { j += 1u64 }
-            if j - i > 1u64 {
-                let has_start = false
-                let has_end = false
-                for k in i..j {
-                    if out[k].is_start { has_start = true }
-                    if out[k].is_end { has_end = true }
-                }
-                let cursor = out[i].x
-                for k in i..j {
-                    let pc = out[k]
-                    let nat = pc.w - (if pc.is_start { CHIP_PAD } else { 0.0 }) - (if pc.is_end { CHIP_PAD } else { 0.0 })
-                    let pl = k == i && has_start
-                    let pr = k + 1u64 == j && has_end
-                    let nw = std.num.max<f32>(nat, 0.0) + (if pl { CHIP_PAD } else { 0.0 }) + (if pr { CHIP_PAD } else { 0.0 })
-                    out[k] = Piece { x: cursor, w: nw, pad_left: pl, pad_right: pr, ..pc }
-                    cursor += nw
-                }
-            } else {
-                let pc = out[i]
-                let pl = if pc.is_rtl { pc.is_end } else { pc.is_start }
-                let pr = if pc.is_rtl { pc.is_start } else { pc.is_end }
-                out[i] = Piece { pad_left: pl, pad_right: pr, ..pc }
+            let has_start = false
+            let has_end = false
+            for k in i..j {
+                if out[k].is_start { has_start = true }
+                if out[k].is_end { has_end = true }
+            }
+            for k in i..j {
+                let pc = out[k]
+                out[k] = Piece { pad_left: k == i && has_start, pad_right: k + 1u64 == j && has_end, ..pc }
             }
             i = j
         }

@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define W 460u
 #define H 60u
@@ -180,8 +181,14 @@ static void check_arabic_and_digits(Win w, float pt) {
 }
 
 static void check_rtl_multi_scalar_emoji(Win w, float pt) {
-    // Multi-scalar emojis inside RTL runs must not duplicate glyphs or inflate width.
-    const char *emojis[] = { "👍🏽", "👨‍👩‍👧‍👦", "🏳️‍🌈", "👩‍❤️‍💋‍👨" };
+    // Multi-scalar emojis (including VS16 + skin-tone sequences like ✌️🏽) inside RTL runs
+    // must not split, duplicate glyphs, or inflate width.
+    const char *emojis[] = {
+        "👍🏽", "👨‍👩‍👧‍👦", "🏳️‍🌈", "👩‍❤️‍💋‍👨",
+        "\xE2\x9C\x8C\xEF\xB8\x8F\xF0\x9F\x8F\xBD", // ✌️🏽
+        "\xE2\x98\x9D\xEF\xB8\x8F\xF0\x9F\x8F\xBD", // ☝️🏽
+        "\xE2\x9C\x8D\xEF\xB8\x8F\xF0\x9F\x8F\xBD", // ✍️🏽
+    };
     for (size_t i = 0; i < sizeof(emojis) / sizeof(emojis[0]); i++) {
         char buf[128];
         snprintf(buf, sizeof(buf), "שלום %s עולם", emojis[i]);
@@ -308,6 +315,70 @@ static void check_wrapped_rtl_line_order(float pt) {
     ui_gpu_destroy(g);
 }
 
+static double now_ms(void) {
+    struct timespec ts;
+    timespec_get(&ts, TIME_UTC);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+}
+
+static void check_wrapped_rtl_linear_performance(float pt) {
+    // 18 KB wrapped RTL paragraph and 18 KB unbreakable RTL word must wrap in linear time (not O(N^2)).
+    const uint32_t WW = 420u, WH = 480u;
+    UiGpu *g = ui_gpu_create(NULL, WW, WH, 1.0f);
+    if (!g) { fprintf(stderr, "no GPU for wrapped perf test\n"); exit(2); }
+    static const char sans[] = "apps/kit/fonts/InstrumentSans-Regular.ttf";
+    if (!ui_gpu_register_face(g, 16, (const uint8_t *)sans, sizeof(sans) - 1, 0)) {
+        fprintf(stderr, "no window font\n");
+        exit(2);
+    }
+    const size_t cap = 18432u;
+    char *words = malloc(cap + 64u);
+    char *unbroken = malloc(cap + 64u);
+    const char *phrase = "שלום עולם בדיקה ";
+    const size_t plen = strlen(phrase);
+    size_t wlen = 0;
+    while (wlen + plen < cap) { memcpy(words + wlen, phrase, plen); wlen += plen; }
+    words[wlen] = '\0';
+    const char *word = "שלום";
+    const size_t ulen_step = strlen(word);
+    size_t ulen = 0;
+    while (ulen + ulen_step < cap) { memcpy(unbroken + ulen, word, ulen_step); ulen += ulen_step; }
+    unbroken[ulen] = '\0';
+
+    float bg = 0.01f;
+    QuadInst q = { .rect = { 0, 0, (float)WW, (float)WH }, .fill = { (_Float16)bg, (_Float16)bg, (_Float16)bg, 1 } };
+    // Warm font/glyph atlas first so we measure wrapping + shaping work cleanly.
+    TextRun warm = {
+        .rect = { 10.0f, 8.0f, 380.0f, 440.0f },
+        .byte_len = (uint32_t)plen,
+        .size_milli = (uint16_t)(pt * 16),
+        .face = 16,
+        .align = UI_RUN_ON_DARK,
+    };
+    memset(warm.rgba, 235, 3);
+    warm.rgba[3] = 255;
+    ui_gpu_render(g, &q, 1, &warm, 1, (const uint8_t *)phrase, plen, NULL, 0, NULL, 0, NULL, 0, 0);
+
+    TextRun tr_words = warm;
+    tr_words.byte_len = (uint32_t)wlen;
+    double t0 = now_ms();
+    ui_gpu_render(g, &q, 1, &tr_words, 1, (const uint8_t *)words, wlen, NULL, 0, NULL, 0, NULL, 0, 0);
+    double dt_words = now_ms() - t0;
+
+    TextRun tr_unbroken = warm;
+    tr_unbroken.byte_len = (uint32_t)ulen;
+    double t1 = now_ms();
+    ui_gpu_render(g, &q, 1, &tr_unbroken, 1, (const uint8_t *)unbroken, ulen, NULL, 0, NULL, 0, NULL, 0, 0);
+    double dt_unbroken = now_ms() - t1;
+
+    CHECK(dt_words < 25.0, "18 KB wrapped RTL paragraph too slow: %.2f ms (limit 25 ms)", dt_words);
+    CHECK(dt_unbroken < 25.0, "18 KB unbreakable RTL word too slow: %.2f ms (limit 25 ms)", dt_unbroken);
+
+    free(words);
+    free(unbroken);
+    ui_gpu_destroy(g);
+}
+
 int main(void) {
     Win w = open_win();
     float pt = 18.0f;
@@ -320,5 +391,6 @@ int main(void) {
     check_rtl_neutral_mirroring_and_subrun_boundary(w, pt);
     ui_gpu_destroy(w.g);
     check_wrapped_rtl_line_order(pt);
+    check_wrapped_rtl_linear_performance(pt);
     return failed != 0;
 }

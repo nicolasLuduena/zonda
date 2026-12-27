@@ -353,6 +353,45 @@ test "bold, code and links keep right-to-left visual order and copy in reading o
     assert s.app.copied[s.app.copied.len() - 1u64] == "שלום עולם code קישור"
 }
 
+test "mixed-direction inline code chips align hits and highlights with drawn text" {
+    for source in ["`hi שלום`", "`שלום hi`"] {
+        let s = open_reader(Reader { look: .Markdown, ..reader(source) })
+        let hi_rect: Option<[f64; 4]> = .None
+        let heb_rect: Option<[f64; 4]> = .None
+        for e in s.tree().elements {
+            let .Some(txt) = e.text else { continue }
+            if txt.trim() == "hi" { hi_rect = .Some(e.rect) }
+            else if txt.trim() == "שלום" { heb_rect = .Some(e.rect) }
+        }
+        let .Some(hr) = hi_rect else { assert false; return }
+        let .Some(sr) = heb_rect else { assert false; return }
+        // In "`hi שלום`", "שלום" starts right at drawn sr[0]; in "`שלום hi`", the trailing space of
+        // RTL "שלום " sits on the visual left at sr[0], so "שלום" starts one mono char after sr[0].
+        let want_heb_x = if source == "`hi שלום`" { sr[0].to_f32() } else { sr[0].to_f32() + 12.0 * 0.6 }
+        // Clicking within 2 pt of the visual left edge of "שלום" must select "שלום" (not be shifted
+        // 4 pt into the adjacent piece), and its highlight starts at want_heb_x (within 0.2 pt).
+        let sx = want_heb_x.to_f64() + 2.0
+        let sy = sr[1] + sr[3] * 0.5
+        s.play("[{\"type\": \"tap\", \"x\": $sx, \"y\": $sy, \"hold\": 0.02}, {\"t\": 0.1, \"type\": \"tap\", \"x\": $sx, \"y\": $sy, \"hold\": 0.02}]")?
+        s.play(COPY)?
+        s.pass(1.0)
+        assert s.app.copied[s.app.copied.len() - 1u64] == "שלום"
+        let heb_marks = marks(s)
+        assert heb_marks.len() == 1u64
+        assert std.f32.abs(heb_marks[0].at.x - want_heb_x) < 0.2
+
+        // Double-clicking near the right edge of "hi" hits "hi" cleanly without CHIP_PAD drift.
+        let hx = hr[0] + 12.0 * 0.6 * 1.5
+        let hy = hr[1] + hr[3] * 0.5
+        s.play("[{\"type\": \"tap\", \"x\": $hx, \"y\": $hy, \"hold\": 0.02}, {\"t\": 0.1, \"type\": \"tap\", \"x\": $hx, \"y\": $hy, \"hold\": 0.02}]")?
+        s.play(COPY)?
+        s.pass(1.0)
+        assert s.app.copied[s.app.copied.len() - 1u64] == "hi"
+        let hi_marks = marks(s)
+        assert hi_marks.len() == 1u64 && hi_marks[0].at.x <= hr[0].to_f32() + 0.2 && hi_marks[0].at.right() >= (hr[0] + 12.0 * 0.6 * 2.0).to_f32() - 0.2
+    }
+}
+
 test "two clicks in a table select a word of the cell under the pointer" {
     let source = "| a supercalifrag | word1 word2 word3 word4 |\n| - | - |\n| 1 | 2 |"
     let s = open_reader(Reader { look: .Markdown, width: 240.0, ..reader(source) })
@@ -591,4 +630,32 @@ test "a truncated right-to-left selectable_line aligns clicks, highlights and hi
     // Drag from "שלום" into "…" (col 9.9 -> 0.5): copies full uncut text including hidden tail.
     pull(mut s, 9.9, 0.5)?
     assert ticker_copy(mut s)? == "שלום עולם בדיקה" && is_lit(s, 0.0, 10.0 * 7.2)
+}
+
+@derive(Copy)
+priv struct MultiCutApp { part: TextSpan }
+
+impl ui.App<u64> for MultiCutApp {
+    fn draw(s: Self, mut v: ui.View<u64>) {
+        let t = theme()
+        let tools = TextTools.new()
+        let font = font_small()
+        let page = TextPage.new()
+        page.add_cut_line("שלום עולם בדיקה", "שלום עולם…", font, ui.Rect.new(0.0, 0.0, 72.0, 16.0), "\n", tools) { part, f => v.measure_text(part, f) }
+        page.add_line("second", font, ui.Rect.new(0.0, 20.0, 60.0, 16.0), "\n", tools) { part, f => v.measure_text(part, f) }
+        v.col("root", ui.Box { w: .Fixed { pt: 200.0 }, h: .Fixed { pt: 60.0 } }) { mut v =>
+            page.paint_selection(mut v, s.part, 0.0, 0.0, t)
+        }
+    }
+    fn on(mut _s: Self, _msg: u64, mut _cmds: ui.Cmds<u64>) {}
+}
+
+test "TextPage.paint_line does not highlight ellipsis on a cut_prefix line when selection starts at its end" {
+    let first_len = "שלום עולם בדיקה".len()
+    // Selection starts at `at0 + first_len` (the separator before "second") and extends into "second".
+    let s: probe.Stage<MultiCutApp, u64> = probe.Stage.open(MultiCutApp { part: TextSpan { from: first_len, to: first_len + 7u64 } }, 200.0, 60.0)
+    let soft = theme().accent_soft
+    let rects = [p.mark.at for p in s.scene.slab.v.decl.paints if p.mark.fill == soft]
+    // Only line 1 (y == 20.0) should be highlighted; line 0 (y == 0.0) must have zero highlights.
+    assert rects.len() == 1u64 && rects[0].y == 20.0
 }
