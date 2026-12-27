@@ -819,3 +819,41 @@ test "a locked timed shape in the way refuses the cut" {
     assert (try bus.commit(tc_tx(tc_cut("tr-1", .DeleteSpans, [tc_words(1, 1)]))?, "2026-12-20T18:02:00Z")) is .Err(.LayerLocked { .. })
     assert bus.project().to_json_pretty()? == before.to_json_pretty()?
 }
+
+priv fn tc_span(a: i64, b: i64) -> zonda.time.TimeRange { zonda.time.TimeRange { start: tc_ms(a), end: tc_ms(b) } }
+
+/// The numbers are those of the transcript panel's test "after cuts at the start of a clip without captions".
+test "cuts remember what they took from the media, one after the other, and undo forgets it" {
+    let doc = tc_doc("tr-en", "en", [("One", 0, 180), ("two", 200, 320), ("three", 340, 480), ("four", 500, 640)])
+    let project = tc_project(doc, 4000, 0)?
+    let timeline = find_timeline(project, TC_COMP)?.clone()
+    timeline.tracks = [tc_track("track-video", .Video, [tc_clip("clip-v1", "media-video", 2000, 1000, 0)?])]
+    replace_timeline(mut project, TC_COMP, move timeline)?
+    let docs: Map<str, zonda.doc.TranscriptDocument> = Map.new()
+    docs.insert("tr-en", doc.clone())
+    let before = project.to_json_pretty()?
+
+    let undo: Vec<zonda.proto.DiffOp> = []
+    for (first, clips, cut) in [
+        (0u32, "2000+820 from 180", [tc_span(0, 180)].to_vec()),
+        (0, "2000+20 from 180, 2020+680 from 320", [tc_span(0, 180), tc_span(200, 320)].to_vec()),
+    ] {
+        let cmd = zonda.proto.Command.TranscriptCut { composition_id: TC_COMP, transcript_id: "tr-en", mode: .DeleteSpans, spans: [tc_words(first, first)], timeline_offset: .Some(tc_ms(2000)) }
+        let (_, inverse) = apply_transcript_cut_command(mut project, mut docs, cmd)?
+        undo.push(inverse.clone())
+        let parts: Vec<str> = []
+        for c in find_timeline(project, TC_COMP)?.tracks[0].clips { parts.push("${c.timeline_in.as_i64() / 705_600}+${c.duration.as_i64() / 705_600} from ${c.source_in.as_i64() / 705_600}") }
+        assert std.text.join(parts, ", ") == clips
+        let .Some(asset) = project.transcripts.lookup("tr-en") else { fail std.NotFound {} }
+        assert asset.cut_from_source == cut
+    }
+    assert tc_said(docs.lookup("tr-en")) == "0:three 40-180, 1:four 200-340"
+    while !undo.is_empty() { replay_transcript_op(mut project, mut docs, undo.pop()?)? }
+    assert project.to_json_pretty()? == before && docs.lookup("tr-en") == .Some(doc.clone())
+
+    // Keep takes what is before the words and what is after them.
+    let keep = zonda.proto.Command.TranscriptCut { composition_id: TC_COMP, transcript_id: "tr-en", mode: .KeepSpans, spans: [tc_words(1, 2)], timeline_offset: .Some(tc_ms(2000)) }
+    let _ = apply_transcript_cut_command(mut project, mut docs, keep)?
+    let .Some(kept) = project.transcripts.lookup("tr-en") else { fail std.NotFound {} }
+    assert kept.cut_from_source == [tc_span(0, 200), tc_span(480, 640)].to_vec()
+}
