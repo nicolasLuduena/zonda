@@ -1,0 +1,537 @@
+/// Sample-exact export MP4 A/V sync verification using pure-Blood radix-2 FFT normalized stereo
+/// cross-correlation and `ffprobe` stream `start_pts` inspection (#448).
+namespace export
+
+priv const SYNC_SAMPLE_RATE: u64 = 48_000u64
+
+priv struct SyncStereo {
+    left: Vec<f64>
+    right: Vec<f64>
+}
+
+@derive(Copy, Show)
+priv struct SyncCueResult {
+    time_s: f64
+    offset_samples: i64
+    correlation: f64
+}
+
+priv struct SyncCheckError {
+    detail: str
+}
+
+priv fn sync_err(detail: str) -> SyncCheckError {
+    SyncCheckError { detail: detail.clone() }
+}
+
+priv fn sync_is_finite(x: f64) -> bool {
+    (std.f64.to_bits(x) & std.f64.INF) != std.f64.INF
+}
+
+/// In-place iterative radix-2 Cooley-Tukey FFT; `re.len()` and `im.len()` must be equal powers of two.
+priv fn fft_radix2(mut re: Vec<f64>, mut im: Vec<f64>, invert: bool) {
+    let n = re.len()
+    let j: u64 = 0u64
+    let i: u64 = 1u64
+    while i < n {
+        let bit = n >> 1u64
+        while (j & bit) != 0u64 {
+            j ^= bit
+            bit >>= 1u64
+        }
+        j ^= bit
+        if i < j {
+            let tr = re[i]; re[i] = re[j]; re[j] = tr
+            let ti = im[i]; im[i] = im[j]; im[j] = ti
+        }
+        i += 1u64
+    }
+    let len: u64 = 2u64
+    let sign = if invert { 2.0 * std.f64.PI } else { -2.0 * std.f64.PI }
+    while len <= n {
+        let (wi_step, wr_step) = std.f64.sin_cos(sign / len.to_f64())
+        let half = len >> 1u64
+        let base: u64 = 0u64
+        while base < n {
+            let wr = 1.0
+            let wi = 0.0
+            let k: u64 = 0u64
+            while k < half {
+                let ur = re[base + k]
+                let ui = im[base + k]
+                let vr = re[base + k + half] * wr - im[base + k + half] * wi
+                let vi = re[base + k + half] * wi + im[base + k + half] * wr
+                re[base + k] = ur + vr
+                im[base + k] = ui + vi
+                re[base + k + half] = ur - vr
+                im[base + k + half] = ui - vi
+                let nw = wr * wr_step - wi * wi_step
+                wi = wr * wi_step + wi * wr_step
+                wr = nw
+                k += 1u64
+            }
+            base += len
+        }
+        len <<= 1u64
+    }
+    if invert {
+        let inv = 1.0 / n.to_f64()
+        let idx: u64 = 0u64
+        while idx < n {
+            re[idx] *= inv
+            im[idx] *= inv
+            idx += 1u64
+        }
+    }
+}
+
+priv fn add_channel_xcorr(
+    dec_ch: [f64],
+    ref_ch: [f64],
+    xo: u64,
+    xl: u64,
+    yo: u64,
+    yl: u64,
+    ym: f64,
+    fft_len: u64,
+    mut ar: Vec<f64>,
+    mut ai: Vec<f64>,
+) {
+    let xr: Vec<f64> = Vec.filled(fft_len, 0.0)
+    let xi: Vec<f64> = Vec.filled(fft_len, 0.0)
+    let yr: Vec<f64> = Vec.filled(fft_len, 0.0)
+    let yi: Vec<f64> = Vec.filled(fft_len, 0.0)
+    let i: u64 = 0u64
+    while i < xl {
+        xr[i] = dec_ch[xo + i]
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < yl {
+        yr[j] = ref_ch[yo + j] - ym
+        j += 1u64
+    }
+    fft_radix2(mut xr, mut xi, false)
+    fft_radix2(mut yr, mut yi, false)
+    let k: u64 = 0u64
+    while k < fft_len {
+        ar[k] += xr[k] * yr[k] + xi[k] * yi[k]
+        ai[k] += xi[k] * yr[k] - xr[k] * yi[k]
+        k += 1u64
+    }
+}
+
+/// Measures the sample offset around `cue_time_s` between `ref_st` (pre-encode master) and
+/// `dec_st` (decoded MP4 audio) via FFT normalized stereo cross-correlation.
+/// A positive `offset_samples` means `dec_st` is late relative to `ref_st`.
+priv fn measure_stereo_sync(
+    ref_st: SyncStereo,
+    dec_st: SyncStereo,
+    cue_time_s: f64,
+    min_corr: f64,
+) -> SyncCueResult fails { SyncCheckError } {
+    let n = std.num.min(ref_st.left.len(), dec_st.left.len())
+    let radius = std.num.min<u64>(4096u64, n / 6u64)
+    let size = std.num.min<u64>(16384u64, n - 2u64 * radius)
+    if !sync_is_finite(cue_time_s) || cue_time_s < 0.0 || cue_time_s >= n.to_f64() / SYNC_SAMPLE_RATE.to_f64() || size < 256u64 {
+        fail sync_err("cue outside usable audio range")
+    }
+    let center = std.f64.round_ties_even(cue_time_s * SYNC_SAMPLE_RATE.to_f64()).to_i64() - (size / 3u64).to_i64()
+    let start = std.num.clamp(center, radius.to_i64(), (n - size - radius).to_i64()).to_u64()
+
+    let sl = 0.0
+    let sr = 0.0
+    let j: u64 = 0u64
+    while j < size {
+        sl += ref_st.left[start + j]
+        sr += ref_st.right[start + j]
+        j += 1u64
+    }
+    let ml = sl / size.to_f64()
+    let mr = sr / size.to_f64()
+    let ye = 0.0
+    j = 0u64
+    while j < size {
+        let dl = ref_st.left[start + j] - ml
+        let dr = ref_st.right[start + j] - mr
+        ye += dl * dl + dr * dr
+        j += 1u64
+    }
+
+    let xo = start - radius
+    let xl = size + 2u64 * radius
+    let fft_len: u64 = 1u64
+    while fft_len < xl {
+        fft_len <<= 1u64
+    }
+    let ar: Vec<f64> = Vec.filled(fft_len, 0.0)
+    let ai: Vec<f64> = Vec.filled(fft_len, 0.0)
+    add_channel_xcorr(dec_st.left.view_of(), ref_st.left.view_of(), xo, xl, start, size, ml, fft_len, mut ar, mut ai)
+    add_channel_xcorr(dec_st.right.view_of(), ref_st.right.view_of(), xo, xl, start, size, mr, fft_len, mut ar, mut ai)
+    fft_radix2(mut ar, mut ai, true)
+
+    let energy: Vec<f64> = Vec.with_capacity(xl + 1u64)
+    energy.push(0.0)
+    let run = 0.0
+    let i: u64 = 0u64
+    while i < xl {
+        let a = dec_st.left[xo + i]
+        let b = dec_st.right[xo + i]
+        run += a * a + b * b
+        energy.push(run)
+        i += 1u64
+    }
+
+    let best: u64 = 0u64
+    let peak = -1e300
+    let k: u64 = 0u64
+    while k <= 2u64 * radius {
+        let prod = (energy[k + size] - energy[k]) * ye
+        let scale = std.f64.sqrt(if prod > 0.0 { prod } else { 0.0 })
+        let sim = ar[k] / (if scale > 1e-18 { scale } else { 1e-18 })
+        if k == 0u64 || sim > peak {
+            peak = sim
+            best = k
+        }
+        k += 1u64
+    }
+    if !sync_is_finite(peak) || peak < min_corr {
+        fail sync_err("no reliable sync correlation peak (got ${std.text.fmt_f64_fixed(peak, 4)}, required >= ${std.text.fmt_f64_fixed(min_corr, 4)})")
+    }
+    SyncCueResult {
+        time_s: cue_time_s,
+        offset_samples: best.to_i64() - radius.to_i64(),
+        correlation: std.f64.round_ties_even(peak * 1_000_000.0) / 1_000_000.0,
+    }
+}
+
+priv fn stereo_from_interleaved_f32(samples: [f32]) -> SyncStereo {
+    let frames = samples.len() / 2u64
+    let left: Vec<f64> = Vec.with_capacity(frames)
+    let right: Vec<f64> = Vec.with_capacity(frames)
+    let i: u64 = 0u64
+    while i < frames {
+        left.push(samples[i * 2u64].to_f64())
+        right.push(samples[i * 2u64 + 1u64].to_f64())
+        i += 1u64
+    }
+    SyncStereo { left: move left, right: move right }
+}
+
+/// Writes a deterministic 48 kHz stereo PCM16 WAV containing sharp frequency-swept stereo chirp
+/// bursts at `cue_times_s` (band-limited 350..3200 Hz so AAC preserves waveform correlation > 0.95
+/// with a unique, non-periodic peak).
+priv fn write_chirp_cues_wav(
+    path: str,
+    duration_secs: f64,
+    cue_times_s: [f64],
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sample_rate = SYNC_SAMPLE_RATE.to_u32()
+    let channels: u16 = 2u16
+    let num_frames = std.f64.round(sample_rate.to_f64() * duration_secs).to_u64()
+    let total_samples = num_frames * channels.to_u64()
+    let data_bytes = (total_samples * 2u64).to_u32()
+    let byte_rate = sample_rate * channels.to_u32() * 2u32
+    let block_align = channels * 2u16
+
+    let out: Vec<u8> = Vec.with_capacity(44u64 + data_bytes.to_u64())
+    out.push_bytes(b"RIFF")
+    write_u32_le(mut out, 36u32 + data_bytes)
+    out.push_bytes(b"WAVE")
+    out.push_bytes(b"fmt ")
+    write_u32_le(mut out, 16u32)
+    write_u16_le(mut out, 1u16)
+    write_u16_le(mut out, channels)
+    write_u32_le(mut out, sample_rate)
+    write_u32_le(mut out, byte_rate)
+    write_u16_le(mut out, block_align)
+    write_u16_le(mut out, 16u16)
+    out.push_bytes(b"data")
+    write_u32_le(mut out, data_bytes)
+
+    let burst_dur = 0.12
+    let two_pi = 2.0 * std.f64.PI
+    let sr_f = sample_rate.to_f64()
+    let i: u64 = 0u64
+    while i < num_frames {
+        let t = i.to_f64() / sr_f
+        let vl = 0.0
+        let vr = 0.0
+        for cue in cue_times_s {
+            let dt = t - cue
+            if dt >= 0.0 && dt < burst_dur {
+                let u = dt / burst_dur
+                // Hann window for clean spectral localization + sharp attack/release.
+                let env = 0.5 * (1.0 - std.f64.cos(two_pi * u)) * 0.72
+                // Linear chirp phase: 2*pi * (f0*dt + 0.5*(f1-f0)/dur * dt^2)
+                let f0_l = 350.0; let f1_l = 3200.0
+                let f0_r = 450.0; let f1_r = 2800.0
+                let phase_l = two_pi * (f0_l * dt + 0.5 * (f1_l - f0_l) * dt * dt / burst_dur)
+                let phase_r = two_pi * (f0_r * dt + 0.5 * (f1_r - f0_r) * dt * dt / burst_dur)
+                vl += env * std.f64.sin(phase_l)
+                vr += env * std.f64.sin(phase_r)
+            }
+        }
+        let sl = std.f64.round(std.f64.clamp(vl, -1.0, 1.0) * 32767.0).to_i64().to_i16()
+        let sr = std.f64.round(std.f64.clamp(vr, -1.0, 1.0) * 32767.0).to_i64().to_i16()
+        write_i16_le(mut out, sl)
+        write_i16_le(mut out, sr)
+        i += 1u64
+    }
+    std.sys.Fs.write(path, out)?
+}
+
+priv fn sync_run_stdout(program: str, move args: Vec<str>) -> Vec<u8>
+    needs { std.sys.Process } fails { SyncCheckError, std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(cmd, opts)?
+    let buf = std.bytes.Bytes.new()
+    let got: Result<(), std.sys.IoError> = try {
+        while child.read_stdout_some(mut buf)? > 0u64 {}
+        .Ok(())
+    } catch { e => .Err(e) }
+    match move got {
+        .Ok(()) => {
+            if child.wait()? != (std.sys.Exit.Code { code: 0 }) {
+                fail sync_err("${program} returned non-zero exit status")
+            }
+            std.bytes.Bytes.into_vec(move buf)
+        },
+        .Err(e) => {
+            child.abort()
+            fail e
+        },
+    }
+}
+
+priv struct StreamStartPts {
+    video_start_pts: i64
+    audio_start_pts: i64
+    audio_sample_rate: str
+    audio_channels: i64
+}
+
+priv fn sync_field_i64(s: view std.json.Value, key: str) -> Option<i64> {
+    if s.get_view(key) is .Some(v) { v.as_i64() } else { .None }
+}
+
+priv fn ffprobe_av_start_pts(mp4_path: str) -> StreamStartPts
+    needs { std.sys.Process } fails { SyncCheckError, std.sys.IoError } {
+    let info = sync_run_stdout("ffprobe", move [
+        "-v", "error", "-show_entries", "stream=codec_type,start_pts,sample_rate,channels",
+        "-of", "json", mp4_path.clone(),
+    ])?
+    let doc = std.json.Value.parse_bytes(info.view_of()) catch {
+        std.json.Bad { .. } => fail sync_err("invalid ffprobe JSON"),
+    }
+    let .Some(streams) = doc.get_view("streams") else {
+        fail sync_err("missing streams in ffprobe output")
+    }
+    let video_pts: Option<i64> = .None
+    let audio_pts: Option<i64> = .None
+    let audio_sr = ""
+    let audio_ch: i64 = 0i64
+    let i: u64 = 0u64
+    while i < streams.len() {
+        if streams.at_view(i) is .Some(s) {
+            if s.get_view("codec_type") is .Some(ct) {
+                if ct.as_str() == .Some("video") {
+                    video_pts = sync_field_i64(s, "start_pts")
+                } else if ct.as_str() == .Some("audio") {
+                    audio_pts = sync_field_i64(s, "start_pts")
+                    if s.get_view("sample_rate") is .Some(v) {
+                        audio_sr = (v.as_str() ?? "").clone()
+                    }
+                    audio_ch = sync_field_i64(s, "channels") ?? 0i64
+                }
+            }
+        }
+        i += 1u64
+    }
+    let .Some(vp) = video_pts else { fail sync_err("missing video stream start_pts") }
+    let .Some(ap) = audio_pts else { fail sync_err("missing audio stream start_pts") }
+    StreamStartPts {
+        video_start_pts: vp,
+        audio_start_pts: ap,
+        audio_sample_rate: move audio_sr,
+        audio_channels: audio_ch,
+    }
+}
+
+priv fn ffmpeg_decode_audio_stereo(mp4_path: str) -> SyncStereo
+    needs { std.sys.Process } fails { SyncCheckError, std.sys.IoError } {
+    let pcm = sync_run_stdout("ffmpeg", move [
+        "-nostdin", "-v", "error", "-xerror", "-i", mp4_path.clone(),
+        "-map", "0:a:0", "-f", "f32le", "-c:a", "pcm_f32le", "pipe:1",
+    ])?
+    let frames = pcm.len() / 8u64
+    let left: Vec<f64> = Vec.with_capacity(frames)
+    let right: Vec<f64> = Vec.with_capacity(frames)
+    let i: u64 = 0u64
+    while i < frames {
+        left.push(std.f32.from_bits(std.bytes.load_u32_le(pcm.view_of(), i * 8u64)).to_f64())
+        right.push(std.f32.from_bits(std.bytes.load_u32_le(pcm.view_of(), i * 8u64 + 4u64)).to_f64())
+        i += 1u64
+    }
+    SyncStereo { left: move left, right: move right }
+}
+
+// ============================================================================
+// Unit tests for FFT normalized stereo cross-correlation
+// ============================================================================
+
+priv fn make_test_noise_stereo(n: u64, shift: i64) -> SyncStereo {
+    let rng = std.rand.seeded(42u64)
+    let sl: Vec<f64> = Vec.from_fn(n, |_| (rng.next() % 2001u64).to_f64() / 1000.0 - 1.0)
+    let sr: Vec<f64> = Vec.from_fn(n, |_| (rng.next() % 2001u64).to_f64() / 1000.0 - 1.0)
+    let left: Vec<f64> = Vec.with_capacity(n)
+    let right: Vec<f64> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let idx = i.to_i64() - shift
+        if idx >= 0i64 && idx < n.to_i64() {
+            left.push(sl[idx.to_u64()])
+            right.push(sr[idx.to_u64()])
+        } else {
+            left.push(0.0)
+            right.push(0.0)
+        }
+        i += 1u64
+    }
+    SyncStereo { left: move left, right: move right }
+}
+
+test "av_sync: FFT normalized stereo cross-correlation recovers zero, positive, and negative sample offsets" {
+    let r = make_test_noise_stereo(SYNC_SAMPLE_RATE, 0i64)
+    let same = measure_stereo_sync(r, r, 0.4, 0.95)?
+    assert same.offset_samples == 0i64 && same.correlation > 0.9999
+
+    let late = measure_stereo_sync(r, make_test_noise_stereo(SYNC_SAMPLE_RATE, 137i64), 0.4, 0.95)?
+    assert late.offset_samples == 137i64 && late.correlation > 0.999
+
+    let early = measure_stereo_sync(r, make_test_noise_stereo(SYNC_SAMPLE_RATE, -91i64), 0.4, 0.95)?
+    assert early.offset_samples == -91i64 && early.correlation > 0.999
+
+    // Silent audio and out-of-range cues must be rejected.
+    let silent = SyncStereo {
+        left: Vec.filled(SYNC_SAMPLE_RATE, 0.0),
+        right: Vec.filled(SYNC_SAMPLE_RATE, 0.0),
+    }
+    let sil_res = try measure_stereo_sync(silent, silent, 0.3, 0.90)
+    assert sil_res is .Err(_)
+    let oor_res = try measure_stereo_sync(r, r, 1.5, 0.90)
+    assert oor_res is .Err(_)
+}
+
+// ============================================================================
+// End-to-end sample-exact Export MP4 A/V Sync Test
+// ============================================================================
+
+test "av_sync: exported MP4 stream start_pts and FFT stereo cross-correlation verify sample-tight A/V alignment" {
+    provide {
+        NoopExportControl(),
+        ExportFastFfi,
+        frames.FramesFfi,
+        mix.MixFfi,
+        encode.EncodeFfi,
+        render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles,
+        std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio,
+        std.sys.SystemProcess
+    } {
+        let dir = std.r#test.TempDir.with_prefix("x0_av_sync")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (canon, proj) = make_test_project(std.path.join(dir.path(), "proj"), "AV Sync")?
+
+        let cue_times: [f64; 3] = [0.30, 0.90, 1.50]
+        let wav_path = std.path.join(dir.path(), "chirp_cues.wav")
+        write_chirp_cues_wav(wav_path, 2.0, cue_times)?
+
+        let two_secs = zonda.time.Ticks.from_seconds(2i64)?
+        let am = make_audio_media(canon, wav_path, "media-cues", two_secs)?
+        proj.media.insert(am.id.clone(), move am)
+
+        proj.compositions.insert("comp-sync", zonda.doc.Composition {
+            id: "comp-sync",
+            name: "AV Sync Cue Test",
+            body: .Timed {
+                timeline: zonda.doc.Timeline {
+                    width: 128u32, height: 96u32,
+                    background: zonda.doc.ColorRgba.from_u8(12u8, 18u8, 28u8, 255u8),
+                    frame_rate: zonda.time.FrameRate.new(30u32, 1u32)?,
+                    duration: two_secs,
+                    tracks: [],
+                },
+            },
+        })
+        proj.add_audio_track("comp-sync", zonda.doc.AudioTrack {
+            id: "track-cues",
+            name: "Chirp Cues",
+            gain: 1.0f32,
+            muted: false,
+            clips: [zonda.doc.AudioClip {
+                id: "clip-cues",
+                name: "Stereo Chirps",
+                media_id: "media-cues",
+                timeline_in: zonda.time.ZERO,
+                duration: two_secs,
+                source_in: zonda.time.ZERO,
+                playback_rate: zonda.time.Rational.new(1i64, 1i64)?,
+                gain: 1.0f32,
+                muted: false,
+            }],
+        })?
+        let _ = zonda.doc.save_project_dir(canon, proj)?
+
+        // 1. Mix pre-encode master stereo PCM buffer directly via Zonda's mixer.
+        let audio_plan = zonda.doc.eval_audio_plan(proj, "comp-sync", .Export)?
+        let .Some(pre_pcm) = mix.mix_audio_plan(canon, proj, audio_plan)? else {
+            assert false
+            return
+        }
+        let ref_st = stereo_from_interleaved_f32(pre_pcm.samples.view_of())
+
+        // 2. Run Zonda's real timed MP4 export pipeline.
+        let gpu = render.OffscreenGpu.new()?
+        defer gpu.close()
+        let .Completed(rep) = run_timed_mp4_export(mut gpu, TimedMp4ExportRequest {
+            project_dir: canon.clone(),
+            project: proj.clone(),
+            composition_id: "comp-sync",
+            output_width: 128u32,
+            output_height: 96u32,
+            rel_out: "av-sync.mp4",
+        })? else {
+            assert false
+            return
+        }
+        let mp4_path = rep.encode_report.output_path
+
+        // 3. Check container stream start_pts via ffprobe (both video and audio start cleanly at 0).
+        let pts = ffprobe_av_start_pts(mp4_path)?
+        assert pts.video_start_pts == 0i64
+        assert pts.audio_start_pts == 0i64
+        assert pts.audio_sample_rate == "48000"
+        assert pts.audio_channels == 2i64
+
+        // 4. Decode via ffmpeg CLI and via Zonda's own mix decoder, then cross-correlate every cue.
+        let ffmpeg_st = ffmpeg_decode_audio_stereo(mp4_path)?
+        let mix_pcm = mix.decode_audio_pcm_48k_stereo(mp4_path)?
+        let mix_st = stereo_from_interleaved_f32(mix_pcm.samples.view_of())
+        assert ffmpeg_st.left.len() == ref_st.left.len()
+        assert mix_st.left.len() == ref_st.left.len()
+
+        for cue_s in cue_times {
+            let ff_cue = measure_stereo_sync(ref_st, ffmpeg_st, cue_s, 0.95)?
+            let mx_cue = measure_stereo_sync(ref_st, mix_st, cue_s, 0.95)?
+            assert ff_cue.correlation >= 0.95
+            assert mx_cue.correlation >= 0.95
+            assert ff_cue.offset_samples == 0i64
+            assert mx_cue.offset_samples == 0i64
+        }
+    }
+}

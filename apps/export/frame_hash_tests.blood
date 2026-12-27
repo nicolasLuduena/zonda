@@ -1,0 +1,475 @@
+/// Unit and integration tests for zero-allocation 128-bit WyHash static-frame deduplication (#448).
+namespace export
+
+priv fn fh_base_frame() -> zonda.doc.EvaluatedFrame {
+    zonda.doc.EvaluatedFrame {
+        time: zonda.time.Ticks.new(0i64),
+        composition_id: "comp-1",
+        page_id: .None,
+        canvas_width: 128u32,
+        canvas_height: 96u32,
+        output_width: 128u32,
+        output_height: 96u32,
+        background: zonda.doc.ColorRgba.from_u8(16u8, 24u8, 32u8, 255u8),
+        layers: [
+            .Shape(zonda.doc.EvaluatedShapeLayer {
+                layer_id: "rect-1",
+                shape: zonda.doc.ShapeLayer {
+                    geometry: .Rect { width: 60.0f32, height: 40.0f32, corner_radius: 4.0f32 },
+                    fill: .Solid(zonda.doc.ColorRgba.from_u8(200u8, 80u8, 40u8, 255u8)),
+                    stroke: .Some(zonda.doc.ShapeStroke {
+                        color: zonda.doc.ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8),
+                        width: 2.0f32,
+                    }),
+                },
+                transform: zonda.doc.Transform2D {
+                    x: 64.0f32, y: 48.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32,
+                },
+                opacity: 1.0f32,
+            }),
+        ],
+        compositing: [],
+        matte_sources: [],
+    }
+}
+
+test "frame_hash: deterministic, canonicalizes -0.0, and detects subtle field deltas" {
+    let f0 = fh_base_frame()
+    let h0 = hash_evaluated_frame(f0, 128u32, 96u32, .None)
+    assert h0 == hash_evaluated_frame(f0, 128u32, 96u32, .None)
+    assert h0.lo != 0u64 && h0.hi != 0u64
+
+    // 1. Canonicalizing -0.0f32 -> +0.0f32 produces identical digest.
+    let f_neg0 = fh_base_frame()
+    f_neg0.layers[0] = .Shape(zonda.doc.EvaluatedShapeLayer {
+        layer_id: "rect-1",
+        shape: zonda.doc.ShapeLayer {
+            geometry: .Rect { width: 60.0f32, height: 40.0f32, corner_radius: 4.0f32 },
+            fill: .Solid(zonda.doc.ColorRgba.from_u8(200u8, 80u8, 40u8, 255u8)),
+            stroke: .Some(zonda.doc.ShapeStroke {
+                color: zonda.doc.ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8),
+                width: 2.0f32,
+            }),
+        },
+        transform: zonda.doc.Transform2D {
+            x: 64.0f32, y: 48.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: -0.0f32,
+        },
+        opacity: 1.0f32,
+    })
+    assert hash_evaluated_frame(f_neg0, 128u32, 96u32, .None) == h0
+
+    // Advancing frame.time on a purely static frame keeps the same digest.
+    let f_later = zonda.doc.EvaluatedFrame { time: zonda.time.Ticks.new(23_520_000i64), ..fh_base_frame() }
+    assert hash_evaluated_frame(f_later, 128u32, 96u32, .None) == h0
+
+    // 2. 1px transform delta invalidates hash.
+    let f_move = fh_base_frame()
+    if f_move.layers[0] is .Shape(s) {
+        let moved = zonda.doc.EvaluatedShapeLayer {
+            transform: zonda.doc.Transform2D { x: 65.0f32, ..s.transform },
+            ..s.clone()
+        }
+        f_move.layers[0] = .Shape(move moved)
+    }
+    assert hash_evaluated_frame(f_move, 128u32, 96u32, .None) != h0
+
+    // 3. Opacity delta invalidates hash.
+    let f_opac = fh_base_frame()
+    if f_opac.layers[0] is .Shape(s) {
+        let faded = zonda.doc.EvaluatedShapeLayer { opacity: 0.99f32, ..s.clone() }
+        f_opac.layers[0] = .Shape(move faded)
+    }
+    assert hash_evaluated_frame(f_opac, 128u32, 96u32, .None) != h0
+
+    // 4. Target output dimension, background, and guides changes invalidate hash.
+    assert hash_evaluated_frame(f0, 256u32, 96u32, .None) != h0
+    let f_bg = zonda.doc.EvaluatedFrame {
+        background: zonda.doc.ColorRgba.from_u8(17u8, 24u8, 32u8, 255u8),
+        ..fh_base_frame()
+    }
+    assert hash_evaluated_frame(f_bg, 128u32, 96u32, .None) != h0
+    assert hash_evaluated_frame(f0, 128u32, 96u32, .Some(render.GuideOverlayConfig.standard_safe_zones())) != h0
+
+    // 5. Video clip source_time tick delta invalidates hash.
+    let v_base = zonda.doc.EvaluatedVideoLayer {
+        track_id: "tv",
+        clip_id: "cv",
+        media_id: "mv",
+        storage: .CopiedAsset,
+        asset_path: "assets/v.mp4",
+        source_time: zonda.time.Ticks.new(1000i64),
+        source_width: 128u32,
+        source_height: 96u32,
+        transform: zonda.doc.Transform2D { x: 64.0f32, y: 48.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 },
+        opacity: 1.0f32,
+    }
+    let fv1 = zonda.doc.EvaluatedFrame { layers: [.Video(v_base.clone())], ..fh_base_frame() }
+    let fv2 = zonda.doc.EvaluatedFrame {
+        layers: [.Video(zonda.doc.EvaluatedVideoLayer { source_time: zonda.time.Ticks.new(1001i64), ..v_base.clone() })],
+        ..fh_base_frame()
+    }
+    assert hash_evaluated_frame(fv1, 128u32, 96u32, .None) != hash_evaluated_frame(fv2, 128u32, 96u32, .None)
+
+    // 6. Caption word highlight change invalidates hash.
+    let w0 = zonda.doc.EvaluatedCaptionWord {
+        clip_id: "c0", word_index: 0u64, text: "Hello", byte_start: 0u64, byte_end: 5u64,
+        state: .Active, timeline_in: zonda.time.ZERO, duration: zonda.time.Ticks.new(100i64),
+        elapsed_ticks: zonda.time.Ticks.new(20i64), progress_bps: 2000u16, progress: 0.2f32,
+        scale: 1.1f32, color: zonda.doc.ColorRgba.from_u8(255u8, 220u8, 0u8, 255u8), font_weight: 700u16,
+    }
+    let w1 = zonda.doc.EvaluatedCaptionWord {
+        clip_id: "c1", word_index: 1u64, text: "world", byte_start: 6u64, byte_end: 11u64,
+        state: .Upcoming, timeline_in: zonda.time.Ticks.new(100i64), duration: zonda.time.Ticks.new(100i64),
+        elapsed_ticks: zonda.time.ZERO, progress_bps: 0u16, progress: 0.0f32,
+        scale: 1.0f32, color: zonda.doc.ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8), font_weight: 400u16,
+    }
+    let cap_base = zonda.doc.EvaluatedCaptionLayer {
+        track_id: "tc", active_clip_id: .Some("c0"), active_word_index: .Some(0u64),
+        full_text: "Hello world", language: "en", mode: .WordHighlight,
+        font_family: "sans-serif", font_size: 24.0f32, alignment: .Center, max_width: .None,
+        base_color: zonda.doc.ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8),
+        active_color: zonda.doc.ColorRgba.from_u8(255u8, 220u8, 0u8, 255u8),
+        spoken_color: zonda.doc.ColorRgba.from_u8(200u8, 200u8, 200u8, 255u8),
+        background_pill: .None, outline: .None, shadow: .None,
+        words: [w0.clone(), w1.clone()],
+        transform: zonda.doc.Transform2D { x: 64.0f32, y: 80.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 },
+        opacity: 1.0f32,
+    }
+    let cap_next = zonda.doc.EvaluatedCaptionLayer {
+        active_clip_id: .Some("c1"),
+        active_word_index: .Some(1u64),
+        words: [
+            zonda.doc.EvaluatedCaptionWord { state: .Spoken, ..w0.clone() },
+            zonda.doc.EvaluatedCaptionWord { state: .Active, ..w1.clone() },
+        ],
+        ..cap_base.clone()
+    }
+    let fc1 = zonda.doc.EvaluatedFrame { layers: [.Caption(cap_base)], ..fh_base_frame() }
+    let fc2 = zonda.doc.EvaluatedFrame { layers: [.Caption(cap_next)], ..fh_base_frame() }
+    assert hash_evaluated_frame(fc1, 128u32, 96u32, .None) != hash_evaluated_frame(fc2, 128u32, 96u32, .None)
+
+    // 7. Effect param delta, LUT path delta, and static vs time-dependent shader behavior.
+    let img_src = zonda.doc.EvaluatedVisualSource.Image(zonda.doc.EvaluatedImageLayer {
+        layer_id: "im", media_id: "m1", asset_path: "assets/p.png",
+        source_width: 64u32, source_height: 64u32,
+        transform: zonda.doc.Transform2D { x: 64.0f32, y: 48.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 },
+        opacity: 1.0f32,
+    })
+    let params_a = [[0.5f32, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]
+    let params_b = [[0.51f32, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]
+    let pass_vig = zonda.doc.EvaluatedShaderPass {
+        binding_id: "b1", shader_id: "vignette", kind: .Filter,
+        source: .Inline { wgsl: "" },
+        expected_sha256: .Some(render.BUILTIN_VIGNETTE_SHA256),
+        uniform_params: params_a,
+        builtin_effect: .Some(.Vignette),
+        lut: .None,
+    }
+    let ff_vig_t0 = zonda.doc.EvaluatedFrame {
+        time: zonda.time.Ticks.new(0i64),
+        layers: [.Filtered(zonda.doc.EvaluatedFilteredLayer { source: img_src.clone(), filters: [pass_vig.clone()] })],
+        ..fh_base_frame()
+    }
+    let ff_vig_t1 = zonda.doc.EvaluatedFrame { time: zonda.time.Ticks.new(23_520_000i64), ..ff_vig_t0.clone() }
+    let ff_vig_param = zonda.doc.EvaluatedFrame {
+        time: zonda.time.Ticks.new(0i64),
+        layers: [.Filtered(zonda.doc.EvaluatedFilteredLayer {
+            source: img_src.clone(),
+            filters: [zonda.doc.EvaluatedShaderPass { uniform_params: params_b, ..pass_vig.clone() }],
+        })],
+        ..fh_base_frame()
+    }
+    let ff_lut_a = zonda.doc.EvaluatedFrame {
+        layers: [.Filtered(zonda.doc.EvaluatedFilteredLayer {
+            source: img_src.clone(),
+            filters: [zonda.doc.EvaluatedShaderPass {
+                shader_id: "cube-lut",
+                builtin_effect: .Some(.CubeLut),
+                lut: .Some("assets/warm.cube"),
+                ..pass_vig.clone()
+            }],
+        })],
+        ..fh_base_frame()
+    }
+    let ff_lut_b = zonda.doc.EvaluatedFrame {
+        layers: [.Filtered(zonda.doc.EvaluatedFilteredLayer {
+            source: img_src.clone(),
+            filters: [zonda.doc.EvaluatedShaderPass {
+                shader_id: "cube-lut",
+                builtin_effect: .Some(.CubeLut),
+                lut: .Some("assets/cool.cube"),
+                ..pass_vig.clone()
+            }],
+        })],
+        ..fh_base_frame()
+    }
+    // Static Vignette holds across ticks, but flips on param change; LUT flips on path change.
+    assert hash_evaluated_frame(ff_vig_t0, 128u32, 96u32, .None) == hash_evaluated_frame(ff_vig_t1, 128u32, 96u32, .None)
+    assert hash_evaluated_frame(ff_vig_t0, 128u32, 96u32, .None) != hash_evaluated_frame(ff_vig_param, 128u32, 96u32, .None)
+    assert hash_evaluated_frame(ff_lut_a, 128u32, 96u32, .None) != hash_evaluated_frame(ff_lut_b, 128u32, 96u32, .None)
+
+    // Time-dependent FilmGrain and unverified (builtin_effect == .None) MUST flip across ticks.
+    let pass_grain = zonda.doc.EvaluatedShaderPass {
+        shader_id: "film-grain",
+        builtin_effect: .Some(.FilmGrain),
+        ..pass_vig.clone()
+    }
+    let fg_t0 = zonda.doc.EvaluatedFrame {
+        time: zonda.time.Ticks.new(0i64),
+        layers: [.Filtered(zonda.doc.EvaluatedFilteredLayer { source: img_src.clone(), filters: [pass_grain] })],
+        ..fh_base_frame()
+    }
+    let fg_t1 = zonda.doc.EvaluatedFrame { time: zonda.time.Ticks.new(23_520_000i64), ..fg_t0.clone() }
+    assert hash_evaluated_frame(fg_t0, 128u32, 96u32, .None) != hash_evaluated_frame(fg_t1, 128u32, 96u32, .None)
+
+    let pass_unverified = zonda.doc.EvaluatedShaderPass { builtin_effect: .None, ..pass_vig.clone() }
+    let fu_t0 = zonda.doc.EvaluatedFrame {
+        time: zonda.time.Ticks.new(0i64),
+        layers: [.Filtered(zonda.doc.EvaluatedFilteredLayer { source: img_src.clone(), filters: [pass_unverified] })],
+        ..fh_base_frame()
+    }
+    let fu_t1 = zonda.doc.EvaluatedFrame { time: zonda.time.Ticks.new(23_520_000i64), ..fu_t0.clone() }
+    assert hash_evaluated_frame(fu_t0, 128u32, 96u32, .None) != hash_evaluated_frame(fu_t1, 128u32, 96u32, .None)
+
+    // 8. Blend mode and track matte changes invalidate hash.
+    let f_blend_a = zonda.doc.EvaluatedFrame {
+        compositing: [zonda.doc.LayerCompositing { layer: 0u64, blend_mode: .Multiply, matte: .None }],
+        ..fh_base_frame()
+    }
+    let f_blend_b = zonda.doc.EvaluatedFrame {
+        compositing: [zonda.doc.LayerCompositing { layer: 0u64, blend_mode: .Screen, matte: .None }],
+        ..fh_base_frame()
+    }
+    assert hash_evaluated_frame(f_blend_a, 128u32, 96u32, .None) != h0
+    assert hash_evaluated_frame(f_blend_a, 128u32, 96u32, .None) != hash_evaluated_frame(f_blend_b, 128u32, 96u32, .None)
+
+    // 9. Advancing Audio layers do NOT bust static visual dedup.
+    let aud_base = zonda.doc.EvaluatedAudioLayer {
+        track_id: "ta", clip_id: "ca", media_id: "ma", storage: .CopiedAsset,
+        asset_path: "assets/a.wav", source_time: zonda.time.Ticks.new(0i64),
+        timeline_in: zonda.time.ZERO, duration: zonda.time.Ticks.new(705_600_000i64),
+        source_in: zonda.time.ZERO, playback_rate: zonda.time.Rational { num: 1i64, den: 1i64 },
+        effective_gain: 1.0f32,
+    }
+    let fa_t0 = zonda.doc.EvaluatedFrame { layers: [fh_base_frame().layers[0].clone(), .Audio(aud_base.clone())], ..fh_base_frame() }
+    let fa_t1 = zonda.doc.EvaluatedFrame {
+        time: zonda.time.Ticks.new(23_520_000i64),
+        layers: [fh_base_frame().layers[0].clone(), .Audio(zonda.doc.EvaluatedAudioLayer { source_time: zonda.time.Ticks.new(23_520_000i64), ..aud_base })],
+        ..fh_base_frame()
+    }
+    assert hash_evaluated_frame(fa_t0, 128u32, 96u32, .None) == hash_evaluated_frame(fa_t1, 128u32, 96u32, .None)
+}
+
+test "frame_hash: timed MP4 static-frame dedup hits on held frames, invalidates on cuts and time-varying shaders, and produces bit-exact output" {
+    provide {
+        NoopExportControl(),
+        ExportFastFfi,
+        frames.FramesFfi,
+        mix.MixFfi,
+        encode.EncodeFfi,
+        render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles,
+        std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio
+    } {
+        let dir = std.r#test.TempDir.with_prefix("x0_wyhash_dedup")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (canon, proj) = make_test_project(std.path.join(dir.path(), "proj"), "Dedup Test")?
+
+        let quad = zonda.doc.import_image_copy(canon, fixture_quad_png()?, "photo-a", .None)?
+        proj.media.insert(quad.id.clone(), move quad)
+        let other = zonda.doc.import_image_copy(canon, std.sys.Fs.resolve("tests/fixtures/image_quad.jpg")?, "photo-b", .None)?
+        proj.media.insert(other.id.clone(), move other)
+
+        let one_sec = zonda.time.Ticks.from_seconds(1i64)?
+        let half_sec = zonda.time.Ticks.from_millis(500i64)?
+
+        // Comp 1: 30 completely static frames (photo + text + shape) -> 29 dedup hits.
+        proj.compositions.insert("comp-static", zonda.doc.Composition {
+            id: "comp-static",
+            name: "Static 1s",
+            body: .Timed {
+                timeline: zonda.doc.Timeline {
+                    width: 128u32, height: 96u32,
+                    background: zonda.doc.ColorRgba.from_u8(18u8, 28u8, 44u8, 255u8),
+                    frame_rate: zonda.time.FrameRate.new(30u32, 1u32)?,
+                    duration: one_sec,
+                    tracks: [zonda.doc.Track {
+                        id: "t-img", name: "Photo", kind: .Overlay, visible: true,
+                        clips: [zonda.doc.Clip {
+                            id: "c-a", name: "Photo A", media_id: "photo-a",
+                            timeline_in: zonda.time.ZERO, duration: one_sec, source_in: zonda.time.ZERO,
+                            playback_rate: zonda.time.Rational.new(1i64, 1i64)?, opacity: 1.0f32,
+                            transform: zonda.doc.Transform2D { x: 64.0f32, y: 48.0f32, scale_x: 1.5f32, scale_y: 1.5f32, rotation_deg: 0.0f32 },
+                        }],
+                    }],
+                },
+            },
+        })
+
+        // Comp 2: Two static clips back-to-back (0..0.5s photo-a, 0.5..1.0s photo-b) -> 28 dedup hits.
+        proj.compositions.insert("comp-cut", zonda.doc.Composition {
+            id: "comp-cut",
+            name: "Static Cut",
+            body: .Timed {
+                timeline: zonda.doc.Timeline {
+                    width: 128u32, height: 96u32,
+                    background: zonda.doc.ColorRgba.from_u8(18u8, 28u8, 44u8, 255u8),
+                    frame_rate: zonda.time.FrameRate.new(30u32, 1u32)?,
+                    duration: one_sec,
+                    tracks: [zonda.doc.Track {
+                        id: "t-img", name: "Photos", kind: .Overlay, visible: true,
+                        clips: [
+                            zonda.doc.Clip {
+                                id: "c-a", name: "Photo A", media_id: "photo-a",
+                                timeline_in: zonda.time.ZERO, duration: half_sec, source_in: zonda.time.ZERO,
+                                playback_rate: zonda.time.Rational.new(1i64, 1i64)?, opacity: 1.0f32,
+                                transform: zonda.doc.Transform2D { x: 64.0f32, y: 48.0f32, scale_x: 1.5f32, scale_y: 1.5f32, rotation_deg: 0.0f32 },
+                            },
+                            zonda.doc.Clip {
+                                id: "c-b", name: "Photo B", media_id: "photo-b",
+                                timeline_in: half_sec, duration: half_sec, source_in: zonda.time.ZERO,
+                                playback_rate: zonda.time.Rational.new(1i64, 1i64)?, opacity: 1.0f32,
+                                transform: zonda.doc.Transform2D { x: 64.0f32, y: 48.0f32, scale_x: 1.5f32, scale_y: 1.5f32, rotation_deg: 0.0f32 },
+                            },
+                        ],
+                    }],
+                },
+            },
+        })
+
+        // Comp 3: Static photo with time-dependent FilmGrain -> 0 dedup hits.
+        proj.compositions.insert("comp-grain", zonda.doc.Composition {
+            id: "comp-grain",
+            name: "Grain 1s",
+            body: .Timed {
+                timeline: zonda.doc.Timeline {
+                    width: 128u32, height: 96u32,
+                    background: zonda.doc.ColorRgba.from_u8(18u8, 28u8, 44u8, 255u8),
+                    frame_rate: zonda.time.FrameRate.new(30u32, 1u32)?,
+                    duration: one_sec,
+                    tracks: [zonda.doc.Track {
+                        id: "t-img", name: "Photo", kind: .Video, visible: true,
+                        clips: [zonda.doc.Clip {
+                            id: "c-g", name: "Photo G", media_id: "photo-a",
+                            timeline_in: zonda.time.ZERO, duration: one_sec, source_in: zonda.time.ZERO,
+                            playback_rate: zonda.time.Rational.new(1i64, 1i64)?, opacity: 1.0f32,
+                            transform: zonda.doc.Transform2D { x: 64.0f32, y: 48.0f32, scale_x: 1.5f32, scale_y: 1.5f32, rotation_deg: 0.0f32 },
+                        }],
+                    }],
+                },
+            },
+        })
+        let fx = zonda.doc.AppliedShaderEffectsExt.default()
+        fx.shaders.insert("film-grain", zonda.doc.ShaderAsset {
+            id: "film-grain",
+            name: "film-grain",
+            kind: .Filter,
+            source: .Inline { wgsl: zonda.data.builtin_effect_wgsl("film-grain") ?? "" },
+            sha256: .None,
+            params: [
+                zonda.doc.ShaderParamSpec { name: "all", slot: 0u8, default: .Vec4([0.5f32, 0.5, 1.0, 0.5]) },
+                zonda.doc.ShaderParamSpec { name: "seed", slot: 1u8, default: .Float(2.0f32) },
+            ],
+        })
+        let g_clips: Map<str, Vec<zonda.doc.ShaderFilterBinding>> = Map.new()
+        g_clips.insert("c-g", [zonda.doc.ShaderFilterBinding { id: "fg-1", shader_id: "film-grain" }])
+        let g_tracks: Map<str, Map<str, Vec<zonda.doc.ShaderFilterBinding>>> = Map.new()
+        g_tracks.insert("t-img", move g_clips)
+        fx.clip_filters.insert("comp-grain", move g_tracks)
+        zonda.doc.write_shader_effects_ext(mut proj, fx)?
+        let _ = zonda.doc.save_project_dir(canon, proj)?
+
+        let gpu = render.OffscreenGpu.new()?
+        defer gpu.close()
+
+        // 1. Static composition: 29/30 frames deduplicated, bit-exact match vs non-deduped frame encode.
+        let .Completed(static_rep) = run_timed_mp4_export(mut gpu, TimedMp4ExportRequest {
+            project_dir: canon.clone(),
+            project: proj.clone(),
+            composition_id: "comp-static",
+            output_width: 128u32,
+            output_height: 96u32,
+            rel_out: "static.mp4",
+        })? else { assert false; return }
+        assert static_rep.encode_report.frames_encoded == 30u64
+        assert static_rep.dedup_hits == 29u64
+
+        // Reference export encoding every frame fresh without dedup must produce bit-identical MP4 bytes!
+        let ref_mp4_cfg = encode.Mp4EncodeConfig {
+            width: 128u32, height: 96u32,
+            frame_rate: encode.FrameRate { num: 30u32, den: 1u32 },
+            total_frames: 30u64,
+            crf: DEFAULT_CRF,
+            audio: .None,
+        }
+        let ref_enc = encode.open_project_h264_mp4_encoder(canon, "static-nodedup.mp4", ref_mp4_cfg)?
+        let frame_tick = 23_520_000i64
+        let ref_loop_res = try {
+            let fi: u64 = 0u64
+            while fi < 30u64 {
+                let rendered = render_project_frame(mut gpu, FrameRenderRequest {
+                    project_dir: canon.clone(),
+                    project: proj.clone(),
+                    composition_id: .Some("comp-static"),
+                    time: zonda.time.Ticks.new(fi.to_i64() * frame_tick),
+                })?
+                try {
+                    ref_enc.encode_rgba_frame(rendered.image.pixels.view_of(), fi)?
+                } catch { e => fail ExportError.Encode(e) }
+                fi += 1u64
+            }
+        }
+        match ref_loop_res {
+            .Ok(()) => {},
+            .Err(e) => {
+                ref_enc.abort()
+                fail e
+            },
+        }
+        let ref_enc_rep = ref_enc.finish()?
+        let dedup_sha = std.enc.hex_32(std.crypto.sha256(std.sys.Fs.read(static_rep.encode_report.output_path)?.view_of()))
+        let nodedup_sha = std.enc.hex_32(std.crypto.sha256(std.sys.Fs.read(ref_enc_rep.output_path)?.view_of()))
+        assert dedup_sha == nodedup_sha
+
+        // 2. Cut composition: 28/30 frames deduplicated (frame 0 and frame 15 rendered).
+        let .Completed(cut_rep) = run_timed_mp4_export(mut gpu, TimedMp4ExportRequest {
+            project_dir: canon.clone(),
+            project: proj.clone(),
+            composition_id: "comp-cut",
+            output_width: 128u32,
+            output_height: 96u32,
+            rel_out: "cut.mp4",
+        })? else { assert false; return }
+        assert cut_rep.encode_report.frames_encoded == 30u64
+        assert cut_rep.dedup_hits == 28u64
+
+        let cut_path = cut_rep.encode_report.output_path
+        let before_cut_golden = render_project_frame(mut gpu, FrameRenderRequest {
+            project_dir: canon.clone(), project: proj.clone(),
+            composition_id: .Some("comp-cut"), time: zonda.time.Ticks.new(14i64 * frame_tick),
+        })?
+        let after_cut_golden = render_project_frame(mut gpu, FrameRenderRequest {
+            project_dir: canon.clone(), project: proj.clone(),
+            composition_id: .Some("comp-cut"), time: zonda.time.Ticks.new(15i64 * frame_tick),
+        })?
+        let dec_14 = frames.decode_frame_at(cut_path, zonda.time.Ticks.new(14i64 * frame_tick))?
+        let dec_15 = frames.decode_frame_at(cut_path, zonda.time.Ticks.new(15i64 * frame_tick))?
+        let img_14 = render.RgbaImageBuffer.new(dec_14.width, dec_14.height, dec_14.to_rgba8()?)?
+        let img_15 = render.RgbaImageBuffer.new(dec_15.width, dec_15.height, dec_15.to_rgba8()?)?
+        assert render.compare_rgba_images(before_cut_golden.image, img_14)?.psnr_db >= 32.0
+        assert render.compare_rgba_images(after_cut_golden.image, img_15)?.psnr_db >= 32.0
+        assert img_14 != img_15
+
+        // 3. Time-dependent FilmGrain composition: 0 dedup hits (never false-hits).
+        let .Completed(grain_rep) = run_timed_mp4_export(mut gpu, TimedMp4ExportRequest {
+            project_dir: canon.clone(),
+            project: proj.clone(),
+            composition_id: "comp-grain",
+            output_width: 128u32,
+            output_height: 96u32,
+            rel_out: "grain.mp4",
+        })? else { assert false; return }
+        assert grain_rep.encode_report.frames_encoded == 30u64
+        assert grain_rep.dedup_hits == 0u64
+    }
+}

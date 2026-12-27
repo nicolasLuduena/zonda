@@ -1,0 +1,313 @@
+/// Shuffled-seek vs. sequential vs. cold-replay export determinism receipt tests (#448).
+///
+/// Exercises Zonda's full export render stack (`DecoderCache` video backward/forward seeks,
+/// `SceneRenderer.for_export()`, `ReusableOffscreenTarget`, `render_project_frame`, animated
+/// keyframed transforms, styled animated captions, built-in time-varying shader overlays, and
+/// safe-zone guides) across `[6, 0, 3, 2, 5, 1, 4]` shuffled seek order, cold single-frame
+/// `--replay`, and sequential `[0, 1, 2, 3, 4, 5, 6]`, asserting exact byte-for-byte RGBA8 and
+/// SHA-256 receipt equality.
+namespace export
+
+priv fn ex_det_ms(ms: i64) -> zonda.time.Ticks fails { zonda.time.TimeError } {
+    zonda.time.Ticks.from_millis(ms)?
+}
+
+priv fn ex_det_key(ms: i64, value: f32, interp: zonda.doc.Interpolation) -> zonda.doc.Keyframe<f32> fails { zonda.time.TimeError } {
+    zonda.doc.Keyframe { at: ex_det_ms(ms)?, value, interpolation: interp }
+}
+
+priv fn render_order_with_shared_pipeline(
+    mut gpu: render.OffscreenGpu,
+    canon: str,
+    proj: zonda.doc.Project,
+    comp_id: str,
+    timeline: zonda.doc.Timeline,
+    guides: Option<render.GuideOverlayConfig>,
+    order: [u64],
+    frame_count: u64,
+) -> (Vec<str>, Vec<Vec<u8>>) needs {
+    ExportFastFfi,
+    frames.FramesFfi,
+    render.Wgpu, render.Memory, render.WgpuCallbacks,
+    text.TextFfi,
+    std.Unsafe, std.sys.Fs, std.sys.Stdio
+} fails { ExportError } {
+    let hashes: Vec<str> = Vec.filled(frame_count, "")
+    let pixels: Vec<Vec<u8>> = Vec.filled(frame_count, [])
+
+    let renderer = render.SceneRenderer.for_export()
+    let _ = renderer.load_project_fonts(canon, proj)
+    let _ = renderer.ensure_device(gpu.device_key(), gpu.device())
+    let target = ReusableOffscreenTarget.new(mut gpu, timeline.width, timeline.height)?
+    let decoders = DecoderCache.new()
+
+    let run_res = try {
+        for idx in order {
+            let ticks = try { timeline.frame_tick(idx)? } catch { e => fail ExportError.Doc(e) }
+            let eval_res = try {
+                zonda.doc.eval_with_policy(proj, comp_id, ticks, .Built_in)?
+            } catch { e => fail ExportError.Doc(e) }
+            upload_frame_video_layers(mut decoders, mut renderer, gpu.queue(), canon, proj, eval_res.frame)?
+            let rf = render.EvaluatedFrame.from_doc(eval_res.frame)
+            target.render_frame(mut gpu, mut renderer, canon, rf, guides)?
+            let raw = target.pixels()
+            hashes[idx] = std.enc.hex_32(std.crypto.sha256(raw))
+            let copy: Vec<u8> = Vec.with_capacity_u8(raw.len())
+            copy.push_bytes(raw)
+            pixels[idx] = move copy
+        }
+    }
+
+    decoders.close()
+    target.close()
+    renderer.release_gpu()
+    renderer.close_text_engine()
+    run_res?
+
+    (move hashes, move pixels)
+}
+
+test "determinism: export shuffled-seek [6,0,3,2,5,1,4] matches cold render_project_frame and sequential render byte-for-byte" {
+    provide {
+        ExportFastFfi,
+        frames.FramesFfi,
+        render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles,
+        std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio
+    } {
+        let dir = std.r#test.TempDir.with_prefix("x0_det_receipts")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (canon, proj) = make_test_project(std.path.join(dir.path(), "proj"), "Export Determinism")?
+
+        let one_sec = zonda.time.Ticks.from_seconds(1i64)?
+        let vmedia = make_video_media(canon, fixture_bt709_mp4()?, "media-vid", 128u32, 96u32, one_sec)?
+        proj.media.insert(vmedia.id.clone(), move vmedia)
+        let imedia = zonda.doc.import_image_copy(canon, fixture_quad_png()?, "media-quad", .None)?
+        proj.media.insert(imedia.id.clone(), move imedia)
+
+        let tx_doc = zonda.doc.TranscriptDocument {
+            schema_version: 1u32,
+            id: "tx-exp-det",
+            source_media_id: .None,
+            language: "en",
+            words: [
+                zonda.doc.TranscriptWord { index: 0u32, text: "Seek", start: ex_det_ms(0)?, end: ex_det_ms(80)?, confidence_bps: .Some(9900u16) },
+                zonda.doc.TranscriptWord { index: 1u32, text: "order", start: ex_det_ms(80)?, end: ex_det_ms(160)?, confidence_bps: .Some(9900u16) },
+                zonda.doc.TranscriptWord { index: 2u32, text: "invariance", start: ex_det_ms(160)?, end: ex_det_ms(260)?, confidence_bps: .Some(9900u16) },
+            ],
+        }
+        let tx_asset = zonda.doc.save_transcript_asset(canon, tx_doc, .None)?
+        let tx_id = tx_asset.id.clone()
+        proj.transcripts.insert(tx_id.clone(), move tx_asset)
+
+        let rate_one = zonda.time.Rational.new(1i64, 1i64)?
+        let cap_clips: Vec<zonda.doc.Clip> = []
+        for w in tx_doc.words {
+            let dur = zonda.time.Ticks.new(w.end.as_i64() - w.start.as_i64())
+            cap_clips.push(zonda.doc.Clip {
+                id: "cap-${w.index}",
+                name: w.text.clone(),
+                media_id: tx_id.clone(),
+                timeline_in: w.start,
+                duration: dur,
+                source_in: w.start,
+                playback_rate: rate_one,
+                opacity: 1.0f32,
+                transform: zonda.doc.Transform2D { x: 96.0f32, y: 104.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 },
+            })
+        }
+
+        let dur_total = ex_det_ms(300)?
+        proj.compositions.insert("comp-det", zonda.doc.Composition {
+            id: "comp-det",
+            name: "Export Determinism",
+            body: .Timed {
+                timeline: zonda.doc.Timeline {
+                    width: 192u32,
+                    height: 128u32,
+                    background: zonda.doc.ColorRgba.from_u8(10u8, 16u8, 28u8, 255u8),
+                    frame_rate: zonda.time.FrameRate.new(30u32, 1u32)?,
+                    duration: dur_total,
+                    tracks: [
+                        zonda.doc.Track {
+                            id: "track-video",
+                            name: "Main Video",
+                            kind: .Video,
+                            visible: true,
+                            clips: [zonda.doc.Clip {
+                                id: "clip-vid",
+                                name: "BT.709 Video",
+                                media_id: "media-vid",
+                                timeline_in: zonda.time.ZERO,
+                                duration: dur_total,
+                                source_in: zonda.time.ZERO,
+                                playback_rate: rate_one,
+                                opacity: 1.0f32,
+                                transform: zonda.doc.Transform2D { x: 96.0f32, y: 64.0f32, scale_x: 1.5f32, scale_y: 1.3333334f32, rotation_deg: 0.0f32 },
+                            }],
+                        },
+                        zonda.doc.Track {
+                            id: "track-overlay",
+                            name: "Overlay",
+                            kind: .Overlay,
+                            visible: true,
+                            clips: [zonda.doc.Clip {
+                                id: "clip-quad",
+                                name: "Quad",
+                                media_id: "media-quad",
+                                timeline_in: zonda.time.ZERO,
+                                duration: dur_total,
+                                source_in: zonda.time.ZERO,
+                                playback_rate: rate_one,
+                                opacity: 0.75f32,
+                                transform: zonda.doc.Transform2D { x: 148.0f32, y: 40.0f32, scale_x: 1.4f32, scale_y: 1.4f32, rotation_deg: 12.0f32 },
+                            }],
+                        },
+                        zonda.doc.Track {
+                            id: "track-captions",
+                            name: "Captions",
+                            kind: .Caption,
+                            visible: true,
+                            clips: move cap_clips,
+                        },
+                    ],
+                },
+            },
+        })
+
+        // Animated keyframed shape over video + overlay.
+        proj.add_timed_shape("comp-det", zonda.doc.TimedShapeLayer {
+            id: "shape-mover",
+            name: "Moving Badge",
+            timeline_in: zonda.time.ZERO,
+            duration: dur_total,
+            visible: true,
+            opacity: 0.85f32,
+            transform: zonda.doc.Transform2D { x: 32.0f32, y: 32.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 },
+            shape: zonda.doc.ShapeLayer {
+                geometry: .Rect { width: 38.0f32, height: 24.0f32, corner_radius: 4.0f32 },
+                fill: .Solid(zonda.doc.ColorRgba.from_u8(240u8, 120u8, 30u8, 255u8)),
+                stroke: .None,
+            },
+            keyframes: zonda.doc.ShapeKeyframes {
+                x: [ex_det_key(0, 32.0f32, .Linear)?, ex_det_key(240, 152.0f32, .Linear)?],
+                y: [ex_det_key(0, 28.0f32, .EaseOut)?, ex_det_key(240, 68.0f32, .Linear)?],
+                rotation: [ex_det_key(0, 0.0f32, .Linear)?, ex_det_key(240, 60.0f32, .Linear)?],
+            },
+        })?
+
+        // Styled captions + time-varying built-in overlays (light-leak + film-grain).
+        let cap_style = zonda.doc.CaptionStyle {
+            mode: .WordHighlight,
+            font_family: "Liberation Sans",
+            font_size: .Some(18.0f32),
+            font_weight: 700u16,
+            active_font_weight: 700u16,
+            alignment: .Center,
+            max_width: .Some(176.0f32),
+            max_words_per_line: 3u8,
+            max_gap_ticks: .None,
+            base_color: zonda.doc.ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8),
+            active_color: zonda.doc.ColorRgba.from_u8(250u8, 204u8, 21u8, 255u8),
+            spoken_color: zonda.doc.ColorRgba.from_u8(200u8, 210u8, 225u8, 255u8),
+            scale_curve: zonda.doc.CaptionScaleCurve {
+                base_scale: 1.0f32, peak_scale: 1.15f32, settle_scale: 1.05f32,
+                peak_at: 0.35f32, easing: .EaseOutCubic,
+            },
+            background_pill: .Some(zonda.doc.CaptionPillStyle {
+                scope: .ActiveWord,
+                color: zonda.doc.ColorRgba.from_u8(20u8, 24u8, 48u8, 210u8),
+                padding_x: 6.0f32, padding_y: 3.0f32, corner_radius: 6.0f32,
+            }),
+            outline: .None,
+            shadow: .None,
+        }
+        let c_tracks: Map<str, zonda.doc.CaptionTrackStyle> = Map.new()
+        c_tracks.insert("track-captions", zonda.doc.CaptionTrackStyle {
+            track_style: .Some(zonda.doc.AppliedCaptionStyleRef {
+                preset_id: .None, plugin_id: .None, style: move cap_style,
+            }),
+            clip_styles: Map.new(),
+        })
+        let all_cap_tracks: Map<str, Map<str, zonda.doc.CaptionTrackStyle>> = Map.new()
+        all_cap_tracks.insert("comp-det", move c_tracks)
+        zonda.doc.write_caption_styles_ext(mut proj, zonda.doc.AppliedCaptionStylesExt {
+            schema_version: zonda.doc.CAPTION_STYLE_EXT_SCHEMA_VERSION,
+            tracks: move all_cap_tracks,
+        })?
+
+        let fx = zonda.doc.AppliedShaderEffectsExt.default()
+        let fx_binds: Vec<zonda.doc.ShaderFilterBinding> = []
+        for id in ["light-leak", "film-grain"] {
+            fx.shaders.insert(id.clone(), zonda.doc.ShaderAsset {
+                id: id.clone(),
+                name: id.clone(),
+                kind: .Filter,
+                source: .Inline { wgsl: zonda.data.builtin_effect_wgsl(id) ?? "" },
+                sha256: .None,
+                params: [
+                    zonda.doc.ShaderParamSpec { name: "all", slot: 0u8, default: .Vec4([0.5f32, 0.5, 1.0, 0.5]) },
+                    zonda.doc.ShaderParamSpec { name: "seed", slot: 1u8, default: .Float(5.0f32) },
+                    zonda.doc.ShaderParamSpec { name: "speed", slot: 1u8, component: 1u8, default: .Float(1.0f32) },
+                ],
+            })
+            fx_binds.push(zonda.doc.ShaderFilterBinding { id: "ef-${id}", shader_id: id.clone() })
+        }
+        let fx_clips: Map<str, Vec<zonda.doc.ShaderFilterBinding>> = Map.new()
+        fx_clips.insert("clip-quad", move fx_binds)
+        let fx_tracks: Map<str, Map<str, Vec<zonda.doc.ShaderFilterBinding>>> = Map.new()
+        fx_tracks.insert("track-overlay", move fx_clips)
+        fx.clip_filters.insert("comp-det", move fx_tracks)
+        zonda.doc.write_shader_effects_ext(mut proj, fx)?
+
+        let _ = zonda.doc.save_project_dir(canon, proj)?
+
+        let .Some(comp) = proj.compositions.get_view("comp-det") else { assert false; return }
+        let .Timed { timeline } = comp.body else { assert false; return }
+
+        let gpu = render.OffscreenGpu.new()?
+        defer gpu.close()
+
+        let guides: Option<render.GuideOverlayConfig> = .Some(render.GuideOverlayConfig.standard_safe_zones())
+        let frame_count: u64 = 7u64
+        let shuffled_order: [u64; 7] = [6u64, 0u64, 3u64, 2u64, 5u64, 1u64, 4u64]
+        let seq_order: [u64; 7] = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64]
+
+        // 1. Shuffled-seek order [6, 0, 3, 2, 5, 1, 4] on shared SceneRenderer + DecoderCache + ReusableOffscreenTarget.
+        let (shuf_hashes, shuf_pixels) = render_order_with_shared_pipeline(
+            mut gpu, canon, proj, "comp-det", timeline, guides, shuffled_order, frame_count,
+        )?
+
+        let unique: Set<str> = Set.new()
+        for h in shuf_hashes {
+            let _ = unique.insert(h.clone())
+        }
+        assert unique.len() == frame_count
+
+        // 2. Sequential order [0, 1, 2, 3, 4, 5, 6] on a separate shared pipeline.
+        let (seq_hashes, seq_pixels) = render_order_with_shared_pipeline(
+            mut gpu, canon, proj, "comp-det", timeline, guides, seq_order, frame_count,
+        )?
+        let i: u64 = 0u64
+        while i < frame_count {
+            assert seq_hashes[i] == shuf_hashes[i]
+            assert std.bytes.eq(seq_pixels[i].view_of(), shuf_pixels[i].view_of())
+            i += 1u64
+        }
+
+        // 3. Cold single-frame replay via `render_project_frame` (fresh SceneRenderer & DecoderCache per frame).
+        for idx in shuffled_order {
+            let ticks = timeline.frame_tick(idx)?
+            let cold = render_project_frame(mut gpu, FrameRenderRequest {
+                project_dir: canon.clone(),
+                project: proj.clone(),
+                composition_id: .Some("comp-det"),
+                time: ticks,
+                guides: .Some(render.GuideOverlayConfig.standard_safe_zones()),
+            })?
+            let cold_sha = std.enc.hex_32(std.crypto.sha256(cold.image.pixels.view_of()))
+            assert cold_sha == shuf_hashes[idx]
+            assert std.bytes.eq(cold.image.pixels.view_of(), shuf_pixels[idx].view_of())
+        }
+    }
+}

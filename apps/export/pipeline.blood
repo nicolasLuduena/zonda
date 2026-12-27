@@ -182,20 +182,20 @@ pub fn eval_deliverable_pages_with_policy(
 // Bounded video decoder cache (at most `MAX_CACHED_VIDEO_DECODERS` open sessions)
 // ============================================================================
 
-priv linear struct DecoderEntry {
+linear struct DecoderEntry {
     path: str
     session: frames.VideoDecoderSession
 }
 
-priv linear struct DecoderCache {
+linear struct DecoderCache {
     entries: Vec<DecoderEntry>
 }
 
-priv fn DecoderCache.new() -> DecoderCache {
+fn DecoderCache.new() -> DecoderCache {
     DecoderCache { entries: [] }
 }
 
-priv fn DecoderCache.close(move cache: DecoderCache) needs { frames.FramesFfi } {
+fn DecoderCache.close(move cache: DecoderCache) needs { frames.FramesFfi } {
     let DecoderCache { entries } = cache
     for entry in move entries {
         let DecoderEntry { path: _, session } = entry
@@ -255,7 +255,7 @@ priv fn DecoderCache.decode_at(
     }
 }
 
-priv fn upload_frame_video_layers(
+fn upload_frame_video_layers(
     mut cache: DecoderCache,
     mut renderer: render.SceneRenderer,
     queue: u64,
@@ -647,6 +647,7 @@ priv fn run_timed_mp4_frame_loop(
     total_frames: u64,
     mixed_audio: Option<mix.StereoPcmBuffer>,
     mut skipped_effects: Vec<zonda.doc.SkippedEffect>,
+    mut dedup_hits: u64,
 ) -> TimedLoopStatus needs {
     ExportControl,
     ExportFastFfi,
@@ -659,6 +660,7 @@ priv fn run_timed_mp4_frame_loop(
 } fails { ExportError } {
     let seen_skipped: Set<str> = Set.new()
     let audio_frames_fed: u64 = 0u64
+    let prev_hash: Option<FrameHash> = .None
 
     let frame_idx: u64 = 0u64
     while frame_idx < total_frames {
@@ -682,17 +684,29 @@ priv fn run_timed_mp4_frame_loop(
             push_unique_skipped(mut skipped_effects, mut seen_skipped, eval_res.skipped_effects.view_of())
         }
 
-        upload_frame_video_layers(
-            mut decoders,
-            mut renderer,
-            gpu.queue(),
-            canonical_dir,
-            req.project,
+        let frame_hash = hash_evaluated_frame(
             eval_res.frame,
-        )?
+            req.output_width,
+            req.output_height,
+            req.guides,
+        )
+        let is_dedup_hit = frame_idx > 0u64 && prev_hash == .Some(frame_hash)
+        if is_dedup_hit {
+            dedup_hits += 1u64
+        } else {
+            upload_frame_video_layers(
+                mut decoders,
+                mut renderer,
+                gpu.queue(),
+                canonical_dir,
+                req.project,
+                eval_res.frame,
+            )?
 
-        let render_frame = render.EvaluatedFrame.from_doc(eval_res.frame)
-        target.render_frame(mut gpu, mut renderer, canonical_dir, render_frame, req.guides)?
+            let render_frame = render.EvaluatedFrame.from_doc(eval_res.frame)
+            target.render_frame(mut gpu, mut renderer, canonical_dir, render_frame, req.guides)?
+            prev_hash = .Some(frame_hash)
+        }
 
         try {
             encoder.encode_rgba_frame(target.pixels(), frame_idx)?
@@ -896,6 +910,7 @@ pub fn run_timed_mp4_export(
     let _ = renderer.ensure_device(gpu.device_key(), gpu.device())
     let decoders = DecoderCache.new()
     let skipped_effects: Vec<zonda.doc.SkippedEffect> = []
+    let dedup_hits: u64 = 0u64
 
     let loop_res = try run_timed_mp4_frame_loop(
         mut gpu,
@@ -909,6 +924,7 @@ pub fn run_timed_mp4_export(
         total_frames,
         mixed_audio,
         mut skipped_effects,
+        mut dedup_hits,
     )
 
     decoders.close()
@@ -936,6 +952,7 @@ pub fn run_timed_mp4_export(
             .Completed(TimedMp4ExportReport {
                 encode_report: move encode_report,
                 skipped_effects: move skipped_effects,
+                dedup_hits,
             })
         },
     }
