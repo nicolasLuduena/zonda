@@ -1,0 +1,254 @@
+/// Deterministic mock media tool for live daemon/UI integration tests.
+/// Supports only the flags used by the live tests: image/mask/matte fixtures, embedded video-only
+/// MP4 generation, synthesized 48 kHz stereo PCM WAV generation, input validation, progress lines,
+/// and sleep delays. Never invokes a shell.
+namespace mock_media_tool
+
+const WAV_SAMPLE_RATE: u32 = 48_000
+const WAV_CHANNELS: u16 = 2
+const WAV_BITS_PER_SAMPLE: u16 = 16
+const MAX_GENERATED_WAV_MS: u64 = 60_000
+const MAX_SLEEP_MS: u64 = 60_000
+
+@derive(Eq, Show)
+pub struct MockError {
+    pub code: u8
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct Options {
+    pub out_path: Option<str> = .None
+    pub input_image_path: Option<str> = .None
+    pub fixture_path: Option<str> = .None
+    pub mask_path: Option<str> = .None
+    pub text_file_path: Option<str> = .None
+    pub generate_mp4_video_only: bool = false
+    pub generate_wav_ms: Option<u64> = .None
+    pub sleep_ms: u64 = 0
+    pub emit_progress: bool = false
+}
+
+/// Parses CLI arguments after the program name. Rejects unknown flags and missing/invalid values
+/// with exit code 2.
+pub fn Options.parse(args: [str]) -> Options fails { MockError } {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        let flag = args[i]
+        match flag {
+            "--generate-mp4-video-only" => {
+                o.generate_mp4_video_only = true
+                i += 1
+            },
+            "--progress" => {
+                o.emit_progress = true
+                i += 1
+            },
+            "--out" | "--output-path" => {
+                let v = take_value(args, i, flag)?
+                o.out_path = .Some(v)
+                i += 2
+            },
+            "--input-image" => {
+                let v = take_value(args, i, flag)?
+                o.input_image_path = .Some(v)
+                i += 2
+            },
+            "--fixture" => {
+                let v = take_value(args, i, flag)?
+                o.fixture_path = .Some(v)
+                i += 2
+            },
+            "--mask" => {
+                let v = take_value(args, i, flag)?
+                o.mask_path = .Some(v)
+                i += 2
+            },
+            "--text-file" => {
+                let v = take_value(args, i, flag)?
+                o.text_file_path = .Some(v)
+                i += 2
+            },
+            "--generate-wav-ms" => {
+                let v = take_value(args, i, flag)?
+                let parsed = try { std.num.parse_u64(v)? } catch {
+                    _ => fail MockError { code: 2, message: "invalid --generate-wav-ms integer" },
+                }
+                o.generate_wav_ms = .Some(parsed)
+                i += 2
+            },
+            "--sleep-ms" => {
+                let v = take_value(args, i, flag)?
+                let parsed = try { std.num.parse_u64(v)? } catch {
+                    _ => fail MockError { code: 2, message: "invalid --sleep-ms integer" },
+                }
+                if parsed > MAX_SLEEP_MS {
+                    fail MockError { code: 2, message: "--sleep-ms exceeds limit ($MAX_SLEEP_MS)" }
+                }
+                o.sleep_ms = parsed
+                i += 2
+            },
+            "--prompt" | "--negative-prompt" | "--aspect-ratio" | "--language" | "--mode" => {
+                let _ = take_value(args, i, flag)?
+                i += 2
+            },
+            _ => fail MockError { code: 2, message: "unexpected argument: $flag" },
+        }
+    }
+    o
+}
+
+priv fn take_value(args: [str], i: u64, flag: str) -> str fails { MockError } {
+    if i + 1 >= args.len() {
+        fail MockError { code: 2, message: "missing value for $flag" }
+    }
+    args[i + 1].clone()
+}
+
+/// Synthesizes a 48 kHz, 2-channel, 16-bit PCM WAV holding a sine tone at `freq_hz` for
+/// `duration_ms` milliseconds (within `1..=60_000`).
+pub fn synth_stereo_wav_48khz(duration_ms: u64, freq_hz: f64) -> Vec<u8> fails { MockError } {
+    if duration_ms == 0 || duration_ms > MAX_GENERATED_WAV_MS {
+        fail MockError { code: 2, message: "--generate-wav-ms must be within 1..=$MAX_GENERATED_WAV_MS" }
+    }
+    let frame_count = (WAV_SAMPLE_RATE.to_u64() * duration_ms) / 1000u64
+    let bytes_per_sample = (WAV_BITS_PER_SAMPLE / 8u16).to_u64()
+    let block_align = WAV_CHANNELS * (WAV_BITS_PER_SAMPLE / 8u16)
+    let byte_rate = WAV_SAMPLE_RATE * WAV_CHANNELS.to_u32() * bytes_per_sample.to_u32()
+    let data_bytes = frame_count * block_align.to_u64()
+    let riff_size = 36u64 + data_bytes
+
+    let out = std.bytes.Bytes.with_capacity(44u64 + data_bytes)
+    out.push_str("RIFF")
+    out.push_u32_le(riff_size.to_u32())
+    out.push_str("WAVE")
+    out.push_str("fmt ")
+    out.push_u32_le(16u32)
+    out.push_u16_le(1u16)
+    out.push_u16_le(WAV_CHANNELS)
+    out.push_u32_le(WAV_SAMPLE_RATE)
+    out.push_u32_le(byte_rate)
+    out.push_u16_le(block_align)
+    out.push_u16_le(WAV_BITS_PER_SAMPLE)
+    out.push_str("data")
+    out.push_u32_le(data_bytes.to_u32())
+
+    let amplitude = 16_000.0
+    let rate_f = WAV_SAMPLE_RATE.to_f64()
+    let two_pi_freq = 2.0 * std.f64.PI * freq_hz
+    for i in 0u64..frame_count {
+        let t = i.to_f64() / rate_f
+        let raw = std.f64.round(amplitude * std.f64.sin(two_pi_freq * t)).to_i64()
+        let clamped = std.num.clamp<i64>(raw, -32_768i64, 32_767i64)
+        let bits = (clamped & 0xFFFFi64).to_u16()
+        out.push_u16_le(bits)
+        out.push_u16_le(bits)
+    }
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn has_png_signature(bytes: [u8]) -> bool {
+    if bytes.len() < 8 { return false }
+    bytes[0] == 0x89u8
+        && bytes[1] == 0x50u8
+        && bytes[2] == 0x4Eu8
+        && bytes[3] == 0x47u8
+        && bytes[4] == 0x0Du8
+        && bytes[5] == 0x0Au8
+        && bytes[6] == 0x1Au8
+        && bytes[7] == 0x0Au8
+}
+
+priv fn write_output(out_path: Option<str>, bytes: Vec<u8>) needs { std.sys.Fs, std.sys.Stdio } fails { MockError } {
+    match out_path {
+        .Some(path) => {
+            try { std.sys.Fs.write(path, bytes)? } catch {
+                e => fail MockError { code: 1, message: "failed to write $path: ${e.kind.message()}" },
+            }
+        },
+        .None => {
+            try { std.sys.Stdio.write_out(bytes.view_of())? } catch {
+                e => fail MockError { code: 1, message: "failed to write stdout: ${e.kind.message()}" },
+            }
+        },
+    }
+}
+
+pub fn run_args(args: [str]) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { MockError } {
+    let opts = Options.parse(args)?
+
+    if opts.input_image_path is .Some(inp) {
+        let stat = try { std.sys.Fs.stat(inp)? } catch {
+            e => fail MockError { code: 3, message: "failed to stat --input-image $inp: ${e.kind.message()}" },
+        }
+        if !(stat.kind is .File) || stat.len == 0 {
+            fail MockError { code: 3, message: "--input-image $inp is not a non-empty file" }
+        }
+    }
+
+    if opts.mask_path is .Some(mask) {
+        let mask_bytes = try { std.sys.Fs.read(mask)? } catch {
+            e => fail MockError { code: 3, message: "failed to read --mask $mask: ${e.kind.message()}" },
+        }
+        if !has_png_signature(mask_bytes.view_of()) {
+            fail MockError { code: 3, message: "--mask $mask is not a valid PNG" }
+        }
+    }
+
+    if opts.text_file_path is .Some(path) {
+        let _ = try { std.sys.Fs.read_text(path)? } catch {
+            e => fail MockError { code: 3, message: "failed to read --text-file $path" },
+        }
+    }
+
+    if opts.emit_progress {
+        std.sys.Stdio.eprintln("ZONDA_PROGRESS:0.25")
+    }
+
+    if opts.sleep_ms > 0 {
+        let half = opts.sleep_ms / 2u64
+        if half > 0 {
+            std.sys.Clock.sleep(std.time.millis(half.to_i64()))
+        }
+        if opts.emit_progress {
+            std.sys.Stdio.eprintln("ZONDA_PROGRESS:0.75")
+        }
+        let rem = opts.sleep_ms - half
+        if rem > 0 {
+            std.sys.Clock.sleep(std.time.millis(rem.to_i64()))
+        }
+    }
+
+    let output: Vec<u8> = if opts.generate_wav_ms is .Some(wav_ms) {
+        synth_stereo_wav_48khz(wav_ms, 440.0)?
+    } else if opts.generate_mp4_video_only {
+        try { embedded_video_only_mp4()? } catch {
+            _ => fail MockError { code: 1, message: "embedded video-only MP4 fixture is corrupt" },
+        }
+    } else if opts.fixture_path is .Some(fixture) {
+        try { std.sys.Fs.read(fixture)? } catch {
+            e => fail MockError { code: 3, message: "failed to read fixture $fixture: ${e.kind.message()}" },
+        }
+    } else {
+        fail MockError { code: 2, message: "missing required --fixture <path>, --generate-mp4-video-only, or --generate-wav-ms <ms>" }
+    }
+
+    write_output(opts.out_path, output)?
+
+    if opts.emit_progress {
+        std.sys.Stdio.eprintln("ZONDA_PROGRESS:1.0")
+    }
+}
+
+pub fn main() {
+    provide { std.sys.Host } {
+        try { run_args(std.os.args().view_of())? } catch {
+            e => {
+                std.sys.Stdio.eprintln(e.message)
+                std.sys.Process.exit(e.code)
+            },
+        }
+    }
+}

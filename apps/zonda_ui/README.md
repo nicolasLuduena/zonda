@@ -161,8 +161,8 @@ From the repository root:
 
 ```sh
 tools/blood check apps/zonda_ui
-tools/blood build zondad.main -o out/zondad && tools/blood build mock_acp.main -o out/zonda-mock-acp
-ZONDA_DAEMON_BIN=$PWD/out/zondad ZONDA_MOCK_ACP_BIN=$PWD/out/zonda-mock-acp tools/blood test apps/zonda_ui
+tools/build-bin zondad.main -o out/zondad && tools/build-bin mock_acp.main -o out/zonda-mock-acp && tools/build-bin mock_media_tool.main -o out/zonda-mock-media-tool
+ZONDA_DAEMON_BIN=$PWD/out/zondad ZONDA_MOCK_ACP_BIN=$PWD/out/zonda-mock-acp ZONDA_MOCK_MEDIA_TOOL_BIN=$PWD/out/zonda-mock-media-tool tools/blood test apps/zonda_ui
 ```
 
 Without `zondad`, the live tests print "skipped" and pass. In a `probe.Stage`, `zonda_ui.TO_SPANISH` switches the language from the command bar.
