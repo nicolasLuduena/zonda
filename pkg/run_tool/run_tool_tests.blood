@@ -5,7 +5,12 @@
 // output-file modes, symlink rejection, and temporary file cleanup.
 namespace zonda.run_tool
 
-priv fn python_bin() -> str { "/usr/bin/python3" }
+priv fn python_bin() -> str needs { std.sys.Env, std.sys.Fs } {
+    if !(std.os.target() is .Windows) && (std.sys.Fs.exists("/usr/bin/python3") ?? false) {
+        return "/usr/bin/python3"
+    }
+    std.sys.which("python3", .BinaryOnly) ?? std.sys.which("python", .BinaryOnly) ?? "/usr/bin/python3"
+}
 
 priv fn wait_pid_dead(pid: u64) -> bool needs { std.sys.Process, std.sys.Clock } {
     for _ in 0..50 {
@@ -101,6 +106,7 @@ test "M2 and M3: cancelled job inside fork aborts child with closed pipes withou
 
         // M3: snapshot host environment BEFORE `fork` (std.sys.Env is non-shareable).
         let host_snap = snapshot_host_env()
+        let py = python_bin()
         let started = std.sys.Clock.now()
 
         let res: Result<BoundedSubprocessOutput, RunToolError> = scope {
@@ -108,7 +114,7 @@ test "M2 and M3: cancelled job inside fork aborts child with closed pipes withou
             let child_task = fork {
                 try run_bounded_subprocess(BoundedSubprocessRequest {
                     tool_id: "test.m2_cancel",
-                    program: python_bin(),
+                    program: py.clone(),
                     args: ["-c", script.clone(), pid_file.clone()],
                     env_policy: .InheritSanitized(host_snap.clone()),
                     timeout_ms: 30_000,
@@ -292,6 +298,7 @@ test "preserves literal shell metacharacters in argv without invoking a shell" {
 }
 
 test "sanitizes inherited environment snapshot and supports explicit-only environment" {
+    if std.os.target() is .Windows { return }
     provide { std.sys.Host } {
         let overrides: Map<str, str> = Map.new()
         overrides.insert("ZONDA_TEST_CUSTOM", "hello-env")
@@ -423,6 +430,7 @@ test "run_media_tool_subprocess handles output_prefix, output_path, oversized fi
 // A bare name must never mean a program in the working folder. The system reads the real `PATH`, so this
 // test starts itself again with a relative entry in it, in a folder that brings such a program.
 test "a tool that is not installed is not replaced by a program in the working folder" {
+    if !(std.os.target() is .Linux) { return }
     provide { std.sys.Host } {
         if std.sys.Env.var("ZONDA_PLANTED_FOLDER") is .Some(folder) {
             let tool = zonda.tools.MediaToolManifest {
@@ -481,31 +489,34 @@ test "allocate_temp_audio_wav_path sanitizes stems and read_bounded_output_file 
         assert dir_res is .Err(.NotAFile { .. })
 
         // Output file symlink escape rejected with PathTraversal AND cleaned up.
-        let outside = "$canonical_root/outside.json"
-        std.sys.write_text(outside, "{\"words\":[{\"text\":\"x\",\"start_ms\":0,\"end_ms\":10}]}")?
-        let sym_script = "import os, sys; os.symlink(sys.argv[2], sys.argv[1])"
-        let sym_wav = "$canonical_root/sym.wav"
-        std.sys.write_text(sym_wav, "RIFF")?
-        let sym_tool = zonda.tools.MediaToolManifest {
-            schema_version: zonda.tools.PLUGIN_MANIFEST_SCHEMA_VERSION,
-            id: "mock.symlink_out",
-            name: "Mock Symlink Out",
-            version: "0.1.0",
-            kind: .Transcribe,
-            binary: python_bin(),
-            args_template: ["-c", sym_script, "{output_path}", outside.clone(), "{audio_path}"],
-            timeout_ms: 5_000,
-            max_output_bytes: 4096,
-            output_format: .WhisperJson,
+        if !(std.os.target() is .Windows) {
+            let outside = "$canonical_root/outside.json"
+            std.sys.write_text(outside, "{\"words\":[{\"text\":\"x\",\"start_ms\":0,\"end_ms\":10}]}")?
+            let sym_script = "import os, sys; os.symlink(sys.argv[2], sys.argv[1])"
+            let sym_wav = "$canonical_root/sym.wav"
+            std.sys.write_text(sym_wav, "RIFF")?
+            let sym_tool = zonda.tools.MediaToolManifest {
+                schema_version: zonda.tools.PLUGIN_MANIFEST_SCHEMA_VERSION,
+                id: "mock.symlink_out",
+                name: "Mock Symlink Out",
+                version: "0.1.0",
+                kind: .Transcribe,
+                binary: python_bin(),
+                args_template: ["-c", sym_script, "{output_path}", outside.clone(), "{audio_path}"],
+                timeout_ms: 5_000,
+                max_output_bytes: 4096,
+                output_format: .WhisperJson,
+            }
+            let sym_res = try run_media_tool_subprocess(sym_tool, sym_wav, "en", .None)
+            assert sym_res is .Err(.PathTraversal { .. })
+            // Outside file untouched and symlink removed.
+            assert std.sys.Fs.exists(outside)?
         }
-        let sym_res = try run_media_tool_subprocess(sym_tool, sym_wav, "en", .None)
-        assert sym_res is .Err(.PathTraversal { .. })
-        // Outside file untouched and symlink removed.
-        assert std.sys.Fs.exists(outside)?
     }
 }
 
 test "a program that Zonda offers to start is a plain file that may be run, and no link to one" {
+    if std.os.target() is .Windows { return }
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("zonda-rt-plain-")?
         defer tmp.close_quiet()
