@@ -1,8 +1,6 @@
 /// Unit tests for `apps/mock_media_tool`: flag parsing, WAV synthesis, fixture copying,
-/// embedded video-only MP4 output, input/mask/text validation, progress reporting, and exit codes.
+/// embedded video-only MP4 output, bounded regular-file validation, progress reporting, and exit codes.
 namespace mock_media_tool
-
-priv const MINIMAL_PNG_HEADER: [u8; 8] = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
 
 priv fn read_u16_le(bytes: [u8], at: u64) -> u16 {
     bytes[at].to_u16() | (bytes[at + 1].to_u16() << 8u16)
@@ -15,7 +13,7 @@ priv fn read_u32_le(bytes: [u8], at: u64) -> u32 {
         | (bytes[at + 3].to_u32() << 24u32)
 }
 
-test "Options.parse accepts all live-test flags and rejects unknown or incomplete ones" {
+test "Options.parse accepts all live-test flags and rejects unknown, incomplete, or unused ones" {
     let args: Vec<str> = [
         "--prompt", "hero", "--negative-prompt", "blur", "--aspect-ratio", "16:9",
         "--language", "es-419", "--mode", "erase",
@@ -24,7 +22,7 @@ test "Options.parse accepts all live-test flags and rejects unknown or incomplet
     ]
     let parsed = Options.parse(args.view_of())?
     assert parsed == Options {
-        out_path: .Some("/out.png")
+        out_path: "/out.png"
         input_image_path: .Some("/in.png")
         fixture_path: .Some("/fx.png")
         mask_path: .Some("/mask.png")
@@ -36,10 +34,26 @@ test "Options.parse accepts all live-test flags and rejects unknown or incomplet
     }
 
     assert (try Options.parse(["--unknown"])).err() == .Some(MockError { code: 2, message: "unexpected argument: --unknown" })
+    assert (try Options.parse(["--output-path", "/out.png", "--fixture", "/fx.png"])).err() == .Some(MockError { code: 2, message: "unexpected argument: --output-path" })
+    assert (try Options.parse(["--fixture", "/fx.png"])).err() == .Some(MockError { code: 2, message: "missing required --out <path>" })
+    assert (try Options.parse(["--out", "/out.png"])).err() == .Some(MockError { code: 2, message: "missing required --fixture <path>, --generate-mp4-video-only, or --generate-wav-ms <ms>" })
     assert (try Options.parse(["--out"])).err() == .Some(MockError { code: 2, message: "missing value for --out" })
     assert (try Options.parse(["--prompt"])).err() == .Some(MockError { code: 2, message: "missing value for --prompt" })
-    assert (try Options.parse(["--sleep-ms", "nope"])) is .Err(MockError { code: 2, .. })
-    assert (try Options.parse(["--generate-wav-ms", "nope"])) is .Err(MockError { code: 2, .. })
+    assert (try Options.parse(["--sleep-ms", "nope", "--fixture", "/fx.png", "--out", "/out.png"])) is .Err(MockError { code: 2, .. })
+    assert (try Options.parse(["--generate-wav-ms", "nope", "--out", "/out.wav"])) is .Err(MockError { code: 2, .. })
+    assert (try Options.parse(["--generate-wav-ms", "0", "--out", "/out.wav"])) is .Err(MockError { code: 2, .. })
+    assert (try Options.parse(["--generate-wav-ms", "60001", "--out", "/out.wav"])) is .Err(MockError { code: 2, .. })
+}
+
+test "invalid CLI flags fail fast before progress output or sleep" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let t0 = std.sys.Clock.now()
+        assert (try run_args(["--progress", "--sleep-ms", "5000", "--out", "/nothing"])) is .Err(MockError { code: 2, .. })
+        assert (try run_args(["--progress", "--sleep-ms", "5000", "--generate-wav-ms", "0", "--out", "/vo.wav"])) is .Err(MockError { code: 2, .. })
+        let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+        assert elapsed_ms < 500u64
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
 }
 
 test "synth_stereo_wav_48khz produces valid RIFF PCM header and exact 400ms frame count" {
@@ -71,6 +85,10 @@ test "run_args copies fixture, validates input-image, mask PNG magic, and text-f
         std.sys.Fs.write("/mask.png", png_mask)?
         std.sys.Fs.write("/bad_mask.png", [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8])?
         std.sys.write_text("/script.md", "Welcome to Zonda Studio.")?
+        std.sys.Fs.write("/bad_utf8.txt", [0xFFu8, 0xFEu8])?
+        std.sys.Fs.make_dir_all("/a-dir")?
+        let huge_text = Vec.filled<u8>(MAX_TEXT_FILE_BYTES + 1u64, 'a')
+        std.sys.Fs.write("/huge.txt", huge_text)?
 
         // Valid image + mask + fixture roundtrip.
         run_args([
@@ -83,16 +101,28 @@ test "run_args copies fixture, validates input-image, mask PNG magic, and text-f
         assert (try run_args(["--input-image", "/missing.png", "--fixture", "/fx.png", "--out", "/x"])) is .Err(MockError { code: 3, .. })
         assert (try run_args(["--input-image", "/empty.png", "--fixture", "/fx.png", "--out", "/x"])) is .Err(MockError { code: 3, .. })
 
-        // Non-PNG --mask fails with code 3.
+        // Non-PNG or non-regular --mask fails with code 3.
         assert (try run_args(["--mask", "/bad_mask.png", "--fixture", "/fx.png", "--out", "/x"])) is .Err(MockError { code: 3, .. })
+        assert (try run_args(["--mask", "/a-dir", "--fixture", "/fx.png", "--out", "/x"])) is .Err(MockError { code: 3, .. })
 
-        // Missing --text-file fails with code 3; valid --text-file + WAV succeeds.
+        // Non-regular --fixture fails with code 3.
+        assert (try run_args(["--fixture", "/a-dir", "--out", "/x"])) is .Err(MockError { code: 3, .. })
+
+        // Missing, non-regular, invalid-UTF-8, or oversized --text-file fails with code 3; valid --text-file + WAV succeeds.
         assert (try run_args(["--text-file", "/gone.md", "--generate-wav-ms", "100", "--out", "/vo.wav"])) is .Err(MockError { code: 3, .. })
+        assert (try run_args(["--text-file", "/a-dir", "--generate-wav-ms", "100", "--out", "/vo.wav"])) is .Err(MockError { code: 3, .. })
+        assert (try run_args(["--text-file", "/bad_utf8.txt", "--generate-wav-ms", "100", "--out", "/vo.wav"])) is .Err(MockError { code: 3, .. })
+        assert (try run_args(["--text-file", "/huge.txt", "--generate-wav-ms", "100", "--out", "/vo.wav"])) is .Err(MockError { code: 3, .. })
         run_args(["--text-file", "/script.md", "--language", "es-419", "--generate-wav-ms", "100", "--out", "/vo.wav"])?
         assert std.sys.Fs.read("/vo.wav")?.len() == 44u64 + 19_200u64
+    }
+}
 
-        // Missing output source fails with code 2.
-        assert (try run_args(["--out", "/nothing"])) is .Err(MockError { code: 2, .. })
+test "non-regular device files like /dev/zero are rejected with exit 3 instead of trapping" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        assert (try run_args(["--fixture", "/dev/zero", "--out", "/tmp/unused"])) is .Err(MockError { code: 3, .. })
+        assert (try run_args(["--mask", "/dev/zero", "--generate-mp4-video-only", "--out", "/tmp/unused"])) is .Err(MockError { code: 3, .. })
+        assert (try run_args(["--text-file", "/dev/zero", "--generate-wav-ms", "100", "--out", "/tmp/unused"])) is .Err(MockError { code: 3, .. })
     }
 }
 
@@ -107,13 +137,5 @@ test "run_args emits embedded video-only MP4 and progress lines with sleep" {
         assert err.contains("ZONDA_PROGRESS:0.25")
         assert err.contains("ZONDA_PROGRESS:0.75")
         assert err.contains("ZONDA_PROGRESS:1.0")
-    }
-}
-
-test "run_args writes to stdout when --out is omitted" {
-    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture } {
-        std.sys.Fs.write("/fx.bin", [0x41u8, 0x42u8, 0x43u8])?
-        run_args(["--fixture", "/fx.bin"])?
-        assert std.sys.Stdio.Capture.stdout_text()? == "ABC"
     }
 }

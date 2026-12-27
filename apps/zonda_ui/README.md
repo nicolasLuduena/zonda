@@ -165,7 +165,7 @@ tools/build-bin zondad.main -o out/zondad && tools/build-bin mock_acp.main -o ou
 ZONDA_DAEMON_BIN=$PWD/out/zondad ZONDA_MOCK_ACP_BIN=$PWD/out/zonda-mock-acp ZONDA_MOCK_MEDIA_TOOL_BIN=$PWD/out/zonda-mock-media-tool tools/blood test apps/zonda_ui
 ```
 
-Without `zondad`, the live tests print "skipped" and pass. In a `probe.Stage`, `zonda_ui.TO_SPANISH` switches the language from the command bar.
+The three media-tool live tests fail hard without `zondad` and `zonda-mock-media-tool` (via absolute paths in `ZONDA_DAEMON_BIN` and `ZONDA_MOCK_MEDIA_TOOL_BIN`); older daemon live tests still print "skipped" and pass without `zondad`. In a `probe.Stage`, `zonda_ui.TO_SPANISH` switches the language from the command bar.
 
 To see the window without a screen, in both looks and at both sizes, with folders of your own so that nothing touches the real ones:
 

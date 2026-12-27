@@ -9,6 +9,9 @@ const WAV_CHANNELS: u16 = 2
 const WAV_BITS_PER_SAMPLE: u16 = 16
 const MAX_GENERATED_WAV_MS: u64 = 60_000
 const MAX_SLEEP_MS: u64 = 60_000
+const MAX_FIXTURE_BYTES: u64 = 64 * 1024 * 1024
+const MAX_MASK_BYTES: u64 = 64 * 1024 * 1024
+const MAX_TEXT_FILE_BYTES: u64 = 1024 * 1024
 
 @derive(Eq, Show)
 pub struct MockError {
@@ -18,7 +21,7 @@ pub struct MockError {
 
 @derive(Eq, Show)
 pub struct Options {
-    pub out_path: Option<str> = .None
+    pub out_path: str = ""
     pub input_image_path: Option<str> = .None
     pub fixture_path: Option<str> = .None
     pub mask_path: Option<str> = .None
@@ -29,8 +32,9 @@ pub struct Options {
     pub emit_progress: bool = false
 }
 
-/// Parses CLI arguments after the program name. Rejects unknown flags and missing/invalid values
-/// with exit code 2.
+/// Parses and validates CLI arguments after the program name before any progress output or sleep.
+/// Rejects unknown flags, missing/invalid values, out-of-range WAV durations, missing `--out`, or
+/// missing output source with exit code 2.
 pub fn Options.parse(args: [str]) -> Options fails { MockError } {
     let o = Options {}
     let i: u64 = 0
@@ -45,9 +49,9 @@ pub fn Options.parse(args: [str]) -> Options fails { MockError } {
                 o.emit_progress = true
                 i += 1
             },
-            "--out" | "--output-path" => {
+            "--out" => {
                 let v = take_value(args, i, flag)?
-                o.out_path = .Some(v)
+                o.out_path = v
                 i += 2
             },
             "--input-image" => {
@@ -75,6 +79,9 @@ pub fn Options.parse(args: [str]) -> Options fails { MockError } {
                 let parsed = try { std.num.parse_u64(v)? } catch {
                     _ => fail MockError { code: 2, message: "invalid --generate-wav-ms integer" },
                 }
+                if parsed == 0 || parsed > MAX_GENERATED_WAV_MS {
+                    fail MockError { code: 2, message: "--generate-wav-ms must be within 1..=$MAX_GENERATED_WAV_MS" }
+                }
                 o.generate_wav_ms = .Some(parsed)
                 i += 2
             },
@@ -95,6 +102,12 @@ pub fn Options.parse(args: [str]) -> Options fails { MockError } {
             },
             _ => fail MockError { code: 2, message: "unexpected argument: $flag" },
         }
+    }
+    if o.out_path.is_empty() {
+        fail MockError { code: 2, message: "missing required --out <path>" }
+    }
+    if o.generate_wav_ms is .None && !o.generate_mp4_video_only && o.fixture_path is .None {
+        fail MockError { code: 2, message: "missing required --fixture <path>, --generate-mp4-video-only, or --generate-wav-ms <ms>" }
     }
     o
 }
@@ -161,18 +174,25 @@ priv fn has_png_signature(bytes: [u8]) -> bool {
         && bytes[7] == 0x0Au8
 }
 
-priv fn write_output(out_path: Option<str>, bytes: Vec<u8>) needs { std.sys.Fs, std.sys.Stdio } fails { MockError } {
-    match out_path {
-        .Some(path) => {
-            try { std.sys.Fs.write(path, bytes)? } catch {
-                e => fail MockError { code: 1, message: "failed to write $path: ${e.kind.message()}" },
-            }
-        },
-        .None => {
-            try { std.sys.Stdio.write_out(bytes.view_of())? } catch {
-                e => fail MockError { code: 1, message: "failed to write stdout: ${e.kind.message()}" },
-            }
-        },
+priv fn read_bounded_regular_file(path: str, label: str, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs } fails { MockError } {
+    let stat = try { std.sys.Fs.stat(path)? } catch {
+        e => fail MockError { code: 3, message: "failed to stat $label $path: ${e.kind.message()}" },
+    }
+    if !(stat.kind is .File) {
+        fail MockError { code: 3, message: "$label $path is not a regular file" }
+    }
+    if stat.len > max_bytes {
+        fail MockError { code: 3, message: "$label $path exceeds maximum size ($max_bytes bytes)" }
+    }
+    let bytes = try { std.sys.Fs.read_regular_bounded(path, max_bytes)? } catch {
+        e => fail MockError { code: 3, message: "failed to read $label $path: ${e.kind.message()}" },
+    }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+priv fn write_output(out_path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { MockError } {
+    try { std.sys.Fs.write(out_path, bytes)? } catch {
+        e => fail MockError { code: 1, message: "failed to write $out_path: ${e.kind.message()}" },
     }
 }
 
@@ -189,17 +209,16 @@ pub fn run_args(args: [str]) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } 
     }
 
     if opts.mask_path is .Some(mask) {
-        let mask_bytes = try { std.sys.Fs.read(mask)? } catch {
-            e => fail MockError { code: 3, message: "failed to read --mask $mask: ${e.kind.message()}" },
-        }
+        let mask_bytes = read_bounded_regular_file(mask, "--mask", MAX_MASK_BYTES)?
         if !has_png_signature(mask_bytes.view_of()) {
             fail MockError { code: 3, message: "--mask $mask is not a valid PNG" }
         }
     }
 
     if opts.text_file_path is .Some(path) {
-        let _ = try { std.sys.Fs.read_text(path)? } catch {
-            e => fail MockError { code: 3, message: "failed to read --text-file $path" },
+        let text_bytes = read_bounded_regular_file(path, "--text-file", MAX_TEXT_FILE_BYTES)?
+        if !std.bytes.is_valid_utf8(text_bytes.view_of()) {
+            fail MockError { code: 3, message: "--text-file $path is not valid UTF-8" }
         }
     }
 
@@ -228,9 +247,7 @@ pub fn run_args(args: [str]) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } 
             _ => fail MockError { code: 1, message: "embedded video-only MP4 fixture is corrupt" },
         }
     } else if opts.fixture_path is .Some(fixture) {
-        try { std.sys.Fs.read(fixture)? } catch {
-            e => fail MockError { code: 3, message: "failed to read fixture $fixture: ${e.kind.message()}" },
-        }
+        read_bounded_regular_file(fixture, "--fixture", MAX_FIXTURE_BYTES)?
     } else {
         fail MockError { code: 2, message: "missing required --fixture <path>, --generate-mp4-video-only, or --generate-wav-ms <ms>" }
     }

@@ -45,12 +45,12 @@ priv fn sample_matte_text_layer() -> zonda.doc.Layer {
     }
 }
 
-priv fn write_matte_rgba_png(path: str) needs { std.sys.Fs } fails { std.sys.IoError, zonda.picture.PictureError } {
+priv fn write_matte_rgba_png(path: str, fg: [u8; 4]) needs { std.sys.Fs } fails { std.sys.IoError, zonda.picture.PictureError } {
     let pixels: Vec<u8> = []
     for y in 0u32..16u32 {
         for x in 0u32..16u32 {
             if x >= 4u32 && x < 12u32 && y >= 4u32 && y < 12u32 {
-                pixels.push(230u8); pixels.push(80u8); pixels.push(50u8); pixels.push(255u8)
+                pixels.push(fg[0]); pixels.push(fg[1]); pixels.push(fg[2]); pixels.push(fg[3])
             } else {
                 pixels.push(0u8); pixels.push(0u8); pixels.push(0u8); pixels.push(0u8)
             }
@@ -321,8 +321,9 @@ test "daemon_connection_and_bridge_matte_segment_end_to_end" {
 
         let src_png = std.path.join(fixtures_dir, "source.png")
         let cutout_png = std.path.join(fixtures_dir, "cutout.png")
-        write_matte_rgba_png(src_png)?
-        write_matte_rgba_png(cutout_png)?
+        write_matte_rgba_png(src_png, [230u8, 80u8, 50u8, 255u8])?
+        write_matte_rgba_png(cutout_png, [40u8, 190u8, 120u8, 255u8])?
+        let cutout_sha = zonda.doc.sha256_file(cutout_png)?
 
         let project = zonda.doc.Project.new("Matte UI Demo", "2026-12-21T00:00:00Z")?
         let _ = zonda.doc.save_project_dir(proj_dir, project)?
@@ -331,6 +332,7 @@ test "daemon_connection_and_bridge_matte_segment_end_to_end" {
         let imported = zonda.doc.import_image_copy(canonical_proj, src_png, "media-src", .None)?
         let src_disk = std.path.join(canonical_proj, imported.asset_path)
         let src_sha_before = zonda.doc.sha256_file(src_disk)?
+        assert cutout_sha != src_sha_before
         project.media.insert(imported.id.clone(), imported)
 
         let layer = sample_matte_image_layer(false)
@@ -404,14 +406,14 @@ test "daemon_connection_and_bridge_matte_segment_end_to_end" {
 
         let list_body = zonda_ui.panels.providers.media_jobs_list_body(canonical_proj)?
         let deadline = std.sys.Clock.now() + 15_000_000_000u64
-        let cutout_asset: Option<str> = .None
+        let cutout_asset: Option<(str, str)> = .None
         while std.sys.Clock.now() < deadline && cutout_asset is .None {
             let jobs_raw = client.call("/v1/media-jobs/list", .Some(list_body.clone()))?
             let (_, jobs) = zonda_ui.panels.providers.decode_media_jobs_list(jobs_raw)?
             for j in jobs {
                 if j.job_id == job_id {
                     match j.state {
-                        .Succeeded { asset_id, .. } => { cutout_asset = .Some(asset_id.clone()); break }
+                        .Succeeded { asset_id, relative_path } => { cutout_asset = .Some((asset_id.clone(), relative_path.clone())); break }
                         .Failed { reason } => { std.sys.Stdio.eprintln("matte_segment job failed: $reason"); assert false; return }
                         _ => {}
                     }
@@ -419,8 +421,9 @@ test "daemon_connection_and_bridge_matte_segment_end_to_end" {
             }
             if cutout_asset is .None { std.sys.Clock.sleep(std.time.millis(25)) }
         }
-        let .Some(cutout_asset_id) = move cutout_asset else { assert false; return }
+        let .Some((cutout_asset_id, cutout_rel_path)) = move cutout_asset else { assert false; return }
         assert cutout_asset_id != "media-src"
+        assert zonda.doc.sha256_file(std.path.join(canonical_proj, cutout_rel_path))? == cutout_sha
 
         // 5. Updated layer on disk preserves Transform2D and source SHA-256 is strictly unchanged.
         let updated = zonda.doc.load_project_dir(canonical_proj)?
