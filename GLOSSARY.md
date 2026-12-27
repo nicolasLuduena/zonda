@@ -58,6 +58,10 @@ A text **Layer** over a timed Composition, such as a title or a name, with an ex
 
 How a **Clip**, **Shape** or **Timed Text** of a timed Composition comes in, moves while it shows, and goes out: at most one named choice for each, with a length for the ends and a strength for the middle. The choice is stored, not the places it leads to, so it fits again when the item is trimmed. _Avoid_: animation; keyframe, which is a value set by hand at one tick.
 
+## Keyframe
+
+The value of one property of a timed **Layer** at one exact tick, counted from the Layer's start, and how it goes on to the next one: linear, hold, ease in, ease out, ease in and out, or a cubic Bézier curve. The keyframes of one property are its keyframe track, which stands in for the Layer's own value. **Movement** comes on top. _Avoid_: "track" alone, which is a lane of a **Timeline**.
+
 ## Copy Doc
 
 A first-class plain-text Markdown file stored under `docs/` in a Project and attached to a Deliverable (for scripts, social captions, ad copy, or creative notes). Copy Docs are edited via Commands and captured alongside `zonda.json` in Time Travel Snapshots.

@@ -1,0 +1,266 @@
+/// Keyframes: what the file keeps, what is refused, and what a shape looks like at a tick.
+namespace zonda.doc
+
+priv fn kt_ms(ms: i64) -> zonda.time.Ticks { zonda.time.Ticks.new(ms * zonda.time.TICKS_PER_SECOND / 1000) }
+
+priv fn kt_key(ms: i64, value: f32, interpolation: Interpolation) -> Keyframe<f32> { Keyframe { at: kt_ms(ms), value, interpolation } }
+
+priv fn kt_near(a: f64, b: f64) -> bool { std.f64.abs(a - b) < 0.00001 }
+
+/// A card that shows from 1 s to 3 s.
+priv fn kt_card(keyframes: ShapeKeyframes) -> TimedShapeLayer {
+    TimedShapeLayer {
+        id: "card", name: "Card", timeline_in: kt_ms(1_000), duration: kt_ms(2_000), visible: true, opacity: 0.8f32
+        transform: Transform2D { x: 500.0f32, y: 250.0f32, ..Transform2D.identity() }
+        shape: ShapeLayer {
+            geometry: .Rect { width: 200.0f32, height: 100.0f32, corner_radius: 0.0f32 }, fill: .Solid(ColorRgba.from_u8(255, 0, 0, 255))
+            stroke: .Some(ShapeStroke { color: ColorRgba.from_u8(0, 0, 255, 255), width: 4.0f32 })
+        }
+        keyframes: keyframes.clone()
+    }
+}
+
+/// A film of 1000 × 500 with that card.
+priv fn kt_project(card: TimedShapeLayer) -> Project fails { DocError, zonda.time.TimeError } {
+    let project = Project.new("Keys", "2026-12-27T00:00:00Z")?
+    project.compositions.insert("film", Composition { id: "film", name: "Film", body: .Timed { timeline: Timeline {
+        width: 1_000, height: 500, background: ColorRgba.from_u8(0, 0, 0, 255), frame_rate: zonda.time.FrameRate.new(25, 1)?, duration: kt_ms(10_000), tracks: []
+    } } })
+    project.variables.insert("accent", Variable { id: VariableId.new("accent")?, name: .None, value: .Color(ColorRgba.from_u8(1, 2, 3, 255)), ext: Map.new() })
+    project.add_timed_shape("film", card.clone())?
+    project
+}
+
+priv fn kt_shown(project: Project, t: zonda.time.Ticks) -> EvaluatedShapeLayer fails { DocError } {
+    let frame = eval(project, "film", t)?
+    let .Shape(shape) = frame.layers[0] else { fail .MissingReference { kind: "layer", id: "card" } }
+    shape.validate()?
+    shape.clone()
+}
+
+/// All nine tracks and all six ways between them.
+priv fn kt_every_track() -> ShapeKeyframes {
+    ShapeKeyframes {
+        x: [kt_key(0, -100.0f32, .EaseOut), kt_key(400, 500.0f32, .Linear)]
+        y: [kt_key(0, 0.0f32, .Hold), kt_key(1_000, 250.0f32, .Linear)]
+        scale_x: [kt_key(0, 0.0f32, .CubicBezier { x1: 0.34f32, y1: 1.56f32, x2: 0.64f32, y2: 1.0f32 }), kt_key(500, 1.0f32, .Linear)]
+        scale_y: [kt_key(0, 2.0f32, .EaseIn), kt_key(500, 1.0f32, .Linear)]
+        rotation: [kt_key(0, 0.0f32, .EaseInOut), kt_key(2_000, 720.0f32, .Linear)]
+        opacity: [kt_key(0, 0.0f32, .Linear), kt_key(1_000, 1.0f32, .Linear)]
+        fill_color: [
+            Keyframe { at: kt_ms(0), value: ColorRgba { r: 1.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }, interpolation: .Linear }
+            Keyframe { at: kt_ms(1_000), value: ColorRgba { r: 0.0f32, g: 0.5f32, b: 1.0f32, a: 0.0f32 }, interpolation: .Linear }
+        ]
+        stroke_width: [kt_key(0, 0.0f32, .Linear), kt_key(1_000, 8.0f32, .Linear)]
+        corner_radius: [kt_key(0, 0.0f32, .Linear), kt_key(1_000, 50.0f32, .Linear)]
+    }
+}
+
+test "every way starts at 0, ends at 1, and is where its curve says between" {
+    let bezier = Interpolation.CubicBezier { x1: 0.42f32, y1: 0.0f32, x2: 0.58f32, y2: 1.0f32 }
+    for one in [Interpolation.Linear, .Hold, .EaseIn, .EaseOut, .EaseInOut, bezier] {
+        assert one.ease(0.0) == 0.0
+        assert one.ease(1.0) == 1.0
+    }
+    assert Interpolation.Linear.ease(0.25) == 0.25
+    assert Interpolation.Hold.ease(0.999) == 0.0
+    assert Interpolation.EaseIn.ease(0.5) == 0.125
+    assert Interpolation.EaseOut.ease(0.5) == 0.875
+    assert Interpolation.EaseInOut.ease(0.25) == 0.0625
+    assert Interpolation.EaseInOut.ease(0.75) == 0.9375
+    // CSS `ease-in-out`: the middle is its centre, and the sides mirror each other.
+    assert kt_near(bezier.ease(0.5), 0.5)
+    assert kt_near(bezier.ease(0.25), 0.12916193) && kt_near(bezier.ease(0.75), 1.0 - 0.12916193)
+    // Points on the diagonal make a straight line. Handles at the far corners make x stand still in the middle, and it is still found.
+    assert kt_near(Interpolation.CubicBezier { x1: 0.2f32, y1: 0.2f32, x2: 0.7f32, y2: 0.7f32 }.ease(0.3), 0.3)
+    let steep = Interpolation.CubicBezier { x1: 1.0f32, y1: 0.0f32, x2: 0.0f32, y2: 1.0f32 }
+    assert steep.ease(0.499) < 0.5 && steep.ease(0.501) > 0.5
+    assert Interpolation.CubicBezier { x1: 0.34f32, y1: 1.56f32, x2: 0.64f32, y2: 1.0f32 }.ease(0.6) > 1.0
+}
+
+test "a track has exactly the values that were set, holds the first and the last, and doesn't drift over a long film" {
+    let far = zonda.time.Ticks.new(std.i64.MAX)
+    let track: Vec<Keyframe<f32>> = [kt_key(100, 0.1f32, .Linear), kt_key(200, 0.7f32, .Hold), kt_key(300, -3.3f32, .Linear), Keyframe { at: far, value: 9.9f32, interpolation: .Linear }]
+    for key in track { assert number_at(track, key.at, ANY_NUMBER) == .Some(key.value) }
+    assert number_at(track, zonda.time.ZERO, ANY_NUMBER) == .Some(0.1f32)
+    assert number_at(track, kt_ms(150), ANY_NUMBER) == .Some(0.4f32)
+    assert number_at(track, zonda.time.Ticks.new(kt_ms(300).value - 1), ANY_NUMBER) == .Some(0.7f32)
+    assert number_at([], kt_ms(5), ANY_NUMBER) is .None
+    // The way between two values is the same wherever the two are.
+    let late = 1_000_000_000i64
+    let moved: Vec<Keyframe<f32>> = [kt_key(late, 0.0f32, .EaseInOut), kt_key(late + 400, 1.0f32, .Linear)]
+    let first: Vec<Keyframe<f32>> = [kt_key(0, 0.0f32, .EaseInOut), kt_key(400, 1.0f32, .Linear)]
+    for ms in [1i64, 133, 200, 399] { assert number_at(moved, kt_ms(late + ms), ANY_NUMBER) == number_at(first, kt_ms(ms), ANY_NUMBER) }
+}
+
+test "a hold keeps its value until the very last tick, however long it is" {
+    for (last, end) in [(9_007_199_254_740_992i64, 9_007_199_254_740_993i64), (std.i64.MAX - 511, std.i64.MAX), (std.i64.MAX - 1, std.i64.MAX)] {
+        let (from, to) = (zonda.time.ZERO, zonda.time.Ticks.new(end))
+        let track: Vec<Keyframe<f32>> = [Keyframe { at: from, value: 1.0f32, interpolation: .Hold }, Keyframe { at: to, value: 2.0f32, interpolation: .Linear }]
+        assert number_at(track, zonda.time.Ticks.new(last), ANY_NUMBER) == .Some(1.0f32)
+        assert number_at(track, to, ANY_NUMBER) == .Some(2.0f32)
+    }
+}
+
+test "a track that was never checked doesn't overflow" {
+    for start in [-1i64, std.i64.MIN] {
+        let (from, to) = (zonda.time.Ticks.new(start), zonda.time.Ticks.new(std.i64.MAX))
+        let track: Vec<Keyframe<f32>> = [Keyframe { at: from, value: 0.0f32, interpolation: .Linear }, Keyframe { at: to, value: 1.0f32, interpolation: .Linear }]
+        let .Some(middle) = number_at(track, zonda.time.Ticks.new(start / 2 + std.i64.MAX / 2), ANY_NUMBER) else { assert false; return }
+        assert kt_near(middle.to_f64(), 0.5)
+        let black = ColorRgba { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+        let colors: Vec<Keyframe<ColorRgba>> = [Keyframe { at: from, value: black, interpolation: .Linear }, Keyframe { at: to, value: ColorRgba { r: 1.0f32, ..black }, interpolation: .Linear }]
+        let .Some(color) = color_at(colors, zonda.time.Ticks.new(start / 2 + std.i64.MAX / 2)) else { assert false; return }
+        assert kt_near(color.r.to_f64(), 0.5)
+    }
+    // Out of order.
+    let mixed: Vec<Keyframe<f32>> = [kt_key(5, 1.0f32, .Linear), kt_key(-9, 2.0f32, .Linear), kt_key(3, 3.0f32, .Linear)]
+    for ms in -10i64..10 { assert number_at(mixed, kt_ms(ms), ANY_NUMBER) is .Some(_) }
+}
+
+test "a curve that overshoots stays within what the property can be" {
+    let over = Interpolation.CubicBezier { x1: 0.3f32, y1: 4.0f32, x2: 0.6f32, y2: 4.0f32 }
+    let track: Vec<Keyframe<f32>> = [kt_key(0, 0.5f32, over), kt_key(100, 1.0f32, .Linear)]
+    assert number_at(track, kt_ms(50), ZERO_TO_ONE) == .Some(1.0f32)
+    let .Some(free) = number_at(track, kt_ms(50), ANY_NUMBER) else { assert false; return }
+    assert free > 1.0f32
+    let huge: Vec<Keyframe<f32>> = [kt_key(0, ANY_NUMBER.low, over), kt_key(100, ANY_NUMBER.high, .Linear)]
+    assert number_at(huge, kt_ms(50), ANY_NUMBER) == .Some(ANY_NUMBER.high)
+}
+
+test "all nine properties change at once, and rest where the last keyframe has them" {
+    let project = kt_project(kt_card(kt_every_track()))?
+    let start = kt_shown(project, kt_ms(1_000))?
+    assert start.transform == Transform2D { x: -100.0f32, y: 0.0f32, scale_x: 0.0f32, scale_y: 2.0f32, rotation_deg: 0.0f32 }
+    assert start.opacity == 0.0f32
+    assert start.shape.stroke is .None
+    let middle = kt_shown(project, kt_ms(1_500))?
+    assert middle.transform == Transform2D { x: 500.0f32, y: 0.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 45.0f32 }
+    assert middle.opacity == 0.5f32
+    assert middle.shape.fill == .Solid(ColorRgba { r: 0.5f32, g: 0.25f32, b: 0.5f32, a: 0.5f32 })
+    assert middle.shape.stroke == .Some(ShapeStroke { color: ColorRgba.from_u8(0, 0, 255, 255), width: 4.0f32 })
+    assert middle.shape.geometry == .Rect { width: 200.0f32, height: 100.0f32, corner_radius: 25.0f32 }
+    let end = kt_shown(project, zonda.time.Ticks.new(kt_ms(3_000).value - 1))?
+    assert end.opacity == 1.0f32 && end.transform.y == 250.0f32
+    assert end.shape.geometry == .Rect { width: 200.0f32, height: 100.0f32, corner_radius: 50.0f32 }
+    // The scale overshoots on its way.
+    assert kt_shown(project, kt_ms(1_300))?.transform.scale_x > 1.0f32
+}
+
+test "a property without a track keeps the layer's own value" {
+    let card = kt_card(ShapeKeyframes { x: [kt_key(0, 7.0f32, .Linear)] })
+    let shown = kt_shown(kt_project(card)?, kt_ms(2_000))?
+    assert shown.transform == Transform2D { x: 7.0f32, ..card.transform }
+    assert shown.shape == card.shape && shown.opacity == card.opacity
+}
+
+test "movement comes on top of keyframes, and is at rest where they have the shape" {
+    let keyframes = ShapeKeyframes { x: [kt_key(0, 100.0f32, .Linear), kt_key(2_000, 900.0f32, .Linear)], opacity: [kt_key(0, 0.5f32, .Linear)] }
+    let still = kt_project(kt_card(keyframes))?
+    let moving = still.clone()
+    let ext = AppliedMotionExt {}
+    ext.set("film", .shape("card"), .Some(ItemMotion { enter: .Some(EdgeMotion { kind: .Zoom, length: kt_ms(400) }), hold: .Some(HoldMotion { kind: .PanLeft, strength: 0.1f32 }) }))
+    let .Some(value) = ext.to_ext_value()? else { assert false; return }
+    moving.ext.insert(MOTION_EXT_NAMESPACE.clone(), value)
+    for ms in [1_000i64, 1_100, 1_399, 1_400, 2_000, 2_999] {
+        let (alone, both) = (kt_shown(still, kt_ms(ms))?, kt_shown(moving, kt_ms(ms))?)
+        let .Some(pose) = motion_at(moving, "film", .shape("card"), kt_ms(ms), .All)? else { assert false; return }
+        assert both.transform == pose.of(alone.transform)
+        assert both.opacity == alone.opacity * pose.opacity
+    }
+    assert kt_shown(moving, kt_ms(1_000))?.opacity == 0.0f32
+}
+
+test "a shape that grows over the canvas doesn't jump in the middle of a pan" {
+    let grow = ShapeKeyframes { scale_x: [kt_key(0, 4.0f32, .Linear), kt_key(2_000, 6.0f32, .Linear)] }
+    let project = kt_project(TimedShapeLayer { transform: Transform2D { x: 500.0f32, y: 250.0f32, scale_x: 5.0f32, scale_y: 6.0f32, rotation_deg: 0.0f32 }, ..kt_card(grow) })?
+    let ext = AppliedMotionExt {}
+    ext.set("film", .shape("card"), .Some(ItemMotion { hold: .Some(HoldMotion { kind: .PanLeft, strength: 0.4f32 }) }))
+    let .Some(value) = ext.to_ext_value()? else { assert false; return }
+    project.ext.insert(MOTION_EXT_NAMESPACE.clone(), value)
+    let before = kt_shown(project, kt_ms(1_000))?.transform.scale_x
+    for ms in 1i64..200 {
+        let now = kt_shown(project, kt_ms(1_000 + ms * 10))?.transform.scale_x
+        assert now > before && now - before < 0.02f32
+        before = now
+    }
+}
+
+test "keyframes come back from the file as they were, and a shape without them is written as before" {
+    let plain = kt_project(kt_card(ShapeKeyframes {}))?.to_json_pretty()?
+    assert !plain.contains("keyframes")
+    assert Project.from_json_str(plain)?.to_json_pretty()? == plain
+
+    let project = kt_project(kt_card(kt_every_track()))?
+    let raw = project.to_json_pretty()?
+    let again = Project.from_json_str(raw)?
+    assert again.timed_shapes_for("film") == project.timed_shapes_for("film")
+    assert again.to_json_pretty()? == raw
+}
+
+/// Reads the card with this written as its `keyframes`.
+priv fn kt_read(keyframes: str) -> TimedShapeLayer fails { DocError } {
+    let w = std.json.Writer.new()
+    write_timed_shape_layer(kt_card(ShapeKeyframes { x: [kt_key(0, 1.0f32, .Hold)] }), mut w)
+    let raw = w.finish()
+    let own = "{\"x\":[{\"at\":0,\"value\":1.0,\"interpolation\":\"hold\"}]}"
+    assert raw.contains(own)
+    let r = JsonReader.new(raw.replace(own, keyframes))
+    let layer = decode_timed_shape_layer(mut r)?
+    r.expect_eof()?
+    let _ = layer.validate_structure()?
+    layer
+}
+
+test "a file with malformed keyframes is refused" {
+    let _ = kt_read("{\"x\":[{\"interpolation\":{\"cubic_bezier\":[0,-1,1,2]},\"value\":2,\"at\":5}]}")?
+    let key = "{\"at\":0,\"value\":1,\"interpolation\":\"linear\"}"
+    let bad: Vec<str> = [
+        "{}", "null", "[]", "{\"x\":[]}", "{\"x\":null}", "{\"z\":[$key]}", "{\"x\":[$key],\"x\":[$key]}"
+        "{\"x\":[{\"at\":0,\"value\":1}]}", "{\"x\":[{\"at\":0,\"interpolation\":\"linear\"}]}", "{\"x\":[{\"value\":1,\"interpolation\":\"linear\"}]}"
+        "{\"x\":[{\"at\":0,\"value\":1,\"interpolation\":\"linear\",\"more\":1}]}", "{\"x\":[{\"at\":0,\"at\":1,\"value\":1,\"interpolation\":\"linear\"}]}"
+        "{\"x\":[{\"at\":0.5,\"value\":1,\"interpolation\":\"linear\"}]}", "{\"x\":[{\"at\":0,\"value\":1e999,\"interpolation\":\"linear\"}]}", "{\"x\":[{\"at\":0,\"value\":1e39,\"interpolation\":\"linear\"}]}"
+        "{\"x\":[{\"at\":0,\"value\":\"1\",\"interpolation\":\"linear\"}]}", "{\"x\":[{\"at\":0,\"value\":1,\"interpolation\":\"spring\"}]}"
+        "{\"x\":[{\"at\":0,\"value\":1,\"interpolation\":{}}]}", "{\"x\":[{\"at\":0,\"value\":1,\"interpolation\":{\"cubic_bezier\":[0,0,1]}}]}"
+        "{\"x\":[{\"at\":0,\"value\":1,\"interpolation\":{\"cubic_bezier\":[0,0,1,1,1]}}]}", "{\"x\":[{\"at\":0,\"value\":1,\"interpolation\":{\"cubic_bezier\":[1.1,0,1,1]}}]}"
+        "{\"x\":[{\"at\":0,\"value\":1,\"interpolation\":{\"cubic_bezier\":[0,0,-0.1,1]}}]}"
+        "{\"x\":[$key,$key]}", "{\"x\":[{\"at\":9,\"value\":1,\"interpolation\":\"linear\"},$key]}", "{\"x\":[{\"at\":-1,\"value\":1,\"interpolation\":\"linear\"}]}"
+        "{\"opacity\":[{\"at\":0,\"value\":1.01,\"interpolation\":\"linear\"}]}", "{\"stroke_width\":[{\"at\":0,\"value\":-1,\"interpolation\":\"linear\"}]}"
+        "{\"stroke_width\":[{\"at\":0,\"value\":1025,\"interpolation\":\"linear\"}]}", "{\"corner_radius\":[{\"at\":0,\"value\":50.5,\"interpolation\":\"linear\"}]}"
+        "{\"fill_color\":[$key]}", "{\"fill_color\":[{\"at\":0,\"value\":{\"r\":2,\"g\":0,\"b\":0,\"a\":1},\"interpolation\":\"linear\"}]}"
+        "{\"fill_color\":[{\"at\":0,\"value\":{\"r\":1,\"g\":0,\"b\":0},\"interpolation\":\"linear\"}]}"
+    ]
+    for one in bad {
+        let read = try kt_read(one)
+        if read is .Ok(_) { let _ = dbg(one.clone()) }
+        assert read is .Err(_)
+    }
+}
+
+test "a track has room for the most keyframes and no more" {
+    let keys: Vec<str> = []
+    for n in 0..MAX_KEYFRAMES_PER_TRACK { keys.push("{\"at\":$n,\"value\":1,\"interpolation\":\"linear\"}") }
+    let most = std.text.join(keys, ",")
+    let card = kt_read("{\"x\":[$most]}")?
+    assert card.keyframes.x.len() == MAX_KEYFRAMES_PER_TRACK
+    assert (try kt_read("{\"x\":[$most,{\"at\":99999,\"value\":1,\"interpolation\":\"linear\"}]}")) is .Err(.MalformedJson { .. })
+    card.keyframes.x.push(kt_key(5_000, 1.0f32, .Linear))
+    assert (try card.validate_structure()) is .Err(.InvalidField { field: "timed_shape.keyframes.x", .. })
+}
+
+test "a track for what the shape doesn't have is refused" {
+    let color: Vec<Keyframe<ColorRgba>> = [Keyframe { at: kt_ms(0), value: ColorRgba.from_u8(1, 2, 3, 255), interpolation: .Linear }]
+    let filled = kt_card(ShapeKeyframes { fill_color: color })
+    let _ = filled.validate_structure()?
+    assert (try TimedShapeLayer { fill_variable: .Some("accent"), ..filled.clone() }.validate_structure()) is .Err(.InvalidField { field: "timed_shape.keyframes.fill_color", .. })
+    filled.shape.fill = .None
+    assert (try filled.validate_structure()) is .Err(.InvalidField { field: "timed_shape.keyframes.fill_color", .. })
+    let lined = kt_card(ShapeKeyframes { stroke_width: [kt_key(0, 1.0f32, .Linear)] })
+    lined.shape.stroke = .None
+    assert (try lined.validate_structure()) is .Err(.InvalidField { field: "timed_shape.keyframes.stroke_width", .. })
+    let round = kt_card(ShapeKeyframes { corner_radius: [kt_key(0, 1.0f32, .Linear)] })
+    round.shape.geometry = .Ellipse { width: 10.0f32, height: 10.0f32 }
+    assert (try round.validate_structure()) is .Err(.InvalidField { field: "timed_shape.keyframes.corner_radius", .. })
+    let nan = kt_card(ShapeKeyframes { y: [kt_key(0, std.f32.from_bits(0x7fc0_0000u32), .Linear)] })
+    assert (try nan.validate_structure()) is .Err(.InvalidField { field: "timed_shape.keyframes.y", .. })
+}
