@@ -17,7 +17,7 @@ pub const PLUGIN_MANIFEST_FILE_NAME: str = "plugin.json"
 pub const MEDIA_TOOL_MANIFEST_FILE_NAME: str = "tool.json"
 
 /// Standard manifest filename for Animated Caption Style packs (`caption-styles.json`).
-pub const CAPTION_STYLE_MANIFEST_FILE_NAME: str = "caption-styles.json"
+pub const CAPTION_STYLE_MANIFEST_FILE_NAME: str = zonda.caption_styles.CAPTION_STYLE_MANIFEST_FILE_NAME
 
 /// Standard skills directory name under `<config_dir>/skills/` and `<project>/plugins/skills/`.
 pub const SKILLS_DIR_NAME: str = "skills"
@@ -93,8 +93,6 @@ priv fn PluginParseLimits.to_presets(l: PluginParseLimits) -> zonda.presets.Plug
     zonda.presets.PluginParseLimits {
         max_bytes: l.max_bytes,
         max_depth: l.max_depth,
-        max_files: l.max_files,
-        max_skill_bytes: l.max_skill_bytes,
     }
 }
 
@@ -111,7 +109,6 @@ priv fn PluginParseLimits.to_caption_styles(
     zonda.caption_styles.PluginParseLimits {
         max_bytes: l.max_bytes,
         max_depth: l.max_depth,
-        max_files: l.max_files,
     }
 }
 
@@ -489,19 +486,6 @@ pub fn PluginRegistry.brand_kit(reg: PluginRegistry, id: str) -> Option<Resolved
     reg.brand_kits_map.lookup(id)
 }
 
-/// Emits typed `zonda.proto.Command`s applying `brand_kit_id` onto `project`'s generic Core
-/// `Variable`s and namespaced `ext` metadata without mutating `project` directly.
-pub fn PluginRegistry.apply_brand_kit_commands(
-    reg: PluginRegistry,
-    brand_kit_id: str,
-    project: zonda.doc.Project,
-) -> Vec<zonda.proto.Command> fails { PluginError } {
-    let .Some(resolved) = reg.brand_kits_map.get_view(brand_kit_id) else {
-        fail .BrandKitNotFound { brand_kit_id: brand_kit_id.clone() }
-    }
-    resolved.brand_kit.apply_commands(resolved.plugin_id, project)?
-}
-
 /// Builds a validated atomic `zonda.proto.Transaction` applying `brand_kit_id` onto `project`.
 pub fn PluginRegistry.build_apply_brand_kit_transaction(
     reg: PluginRegistry,
@@ -780,23 +764,8 @@ pub fn PluginRegistry.apply_disable_state(
     global: zonda.skills.GlobalSkillsState,
     project: Option<zonda.skills.ProjectSkillsExt>,
 ) {
-    let keys = zonda.doc.sorted_keys(reg.skills_map)
-    for id in keys {
-        let .Some(resolved) = reg.skills_map.lookup(id) else { continue }
-        let disabled_by_global = global.is_disabled(id)
-        let disabled_by_project: Option<bool> = match project {
-            .Some(ext) => ext.disabled_override(id),
-            .None => .None,
-        }
-        resolved.disabled_by_global = disabled_by_global
-        resolved.disabled_by_project = disabled_by_project
-        resolved.enabled = match disabled_by_project {
-            .Some(true) => false,
-            .Some(false) => true,
-            .None => !disabled_by_global,
-        }
-        reg.skills_map.insert(id.clone(), move resolved)
-    }
+    reg.apply_global_disable_state(global)
+    reg.apply_project_disable_state(project)
 }
 
 /// Updates global disable flags in-place while preserving each skill's existing per-project override.
@@ -877,24 +846,6 @@ pub fn PluginRegistry.build_apply_platform_preset_transaction(
     }
     let label = "Apply Platform Preset ${resolved.preset.id}"
     try { zonda.proto.Transaction.new(label, move commands)? } catch { e => fail .Proto(e) }
-}
-
-/// Emits typed `zonda.proto.Command`s applying caption style `preset_id` onto `project`
-/// without mutating `project` directly (ADR-0001).
-pub fn PluginRegistry.apply_caption_style_commands(
-    reg: PluginRegistry,
-    preset_id: str,
-    project: zonda.doc.Project,
-    options: zonda.caption_styles.ApplyCaptionStyleOptions,
-) -> Vec<zonda.proto.Command> fails { PluginError } {
-    let .Some(resolved) = reg.caption_styles_map.get_view(preset_id) else {
-        fail .CaptionStyleNotFound { preset_id: preset_id.clone() }
-    }
-    try {
-        resolved.preset.apply_commands(resolved.plugin_id, project, options)?
-    } catch {
-        e => fail from_caption_style_error(e),
-    }
 }
 
 /// Builds a validated atomic `zonda.proto.Transaction` applying caption style `preset_id` onto `project`.
@@ -1308,36 +1259,7 @@ priv fn PluginRegistry.scan_parent_plugins_dir(
         },
     }
 
-    let mult = limits.max_files.saturating_mul(4u64)
-    let read_cap: u64 = if mult < 1u64 { 1u64 } else { mult }
-    let entries: Vec<DirEntryName> = []
-    let truncated_valid = for entry in listed.entries {
-        if entries.len() >= read_cap {
-            break true
-        }
-        entries.push(DirEntryName {
-            text: entry.name.clone(),
-            raw: std.bytes.of_str(entry.name),
-        })
-    } else {
-        false
-    }
-    let dir_truncated = if truncated_valid {
-        true
-    } else {
-        for raw in listed.invalid {
-            if entries.len() >= read_cap {
-                break true
-            }
-            entries.push(DirEntryName {
-                text: std.text.from_utf8_lossy(raw),
-                raw: raw.clone(),
-            })
-        } else {
-            false
-        }
-    }
-    entries.sort_by(|a: DirEntryName, b: DirEntryName| -> std.Ordering { std.text.cmp(a.text, b.text) })
+    let (entries, dir_truncated) = collect_sorted_dir_entries(listed, limits.max_files)
 
     let scanned: u64 = 0u64
     let emitted_too_many = for item in entries {
@@ -1533,21 +1455,8 @@ priv fn PluginRegistry.load_manifest_file(
     limits: PluginParseLimits,
     http_policy: zonda.tools.HttpEndpointPolicy,
 ) needs { std.sys.Fs } {
-    let bytes = match (try read_bounded_regular_file(manifest_path, limits.max_bytes)) {
-        .Ok(b) => b,
-        .Err(.ManifestTooLarge { actual, max }) => {
-            reg.warnings_list.push(PluginWarning {
-                source,
-                path: manifest_path.clone(),
-                code: .ManifestTooLarge,
-                message: "plugin manifest exceeds size limit ($actual bytes > $max bytes)",
-            })
-            return ()
-        },
-        .Err(err) => {
-            reg.push_manifest_warning(manifest_path, source, err)
-            return ()
-        },
+    let .Some(bytes) = reg.read_manifest_bytes_or_warn(manifest_path, source, limits, "plugin") else {
+        return ()
     }
 
     if looks_like_media_tool_manifest(bytes.view_of(), limits) {
@@ -1601,6 +1510,69 @@ priv fn PluginRegistry.load_manifest_file(
     }
 }
 
+priv fn collect_sorted_dir_entries(
+    listed: std.os.DirListing,
+    max_files: u64,
+) -> (Vec<DirEntryName>, bool) {
+    let mult = max_files.saturating_mul(4u64)
+    let read_cap: u64 = if mult < 1u64 { 1u64 } else { mult }
+    let entries: Vec<DirEntryName> = []
+    let truncated_valid = for entry in listed.entries {
+        if entries.len() >= read_cap {
+            break true
+        }
+        entries.push(DirEntryName {
+            text: entry.name.clone(),
+            raw: std.bytes.of_str(entry.name),
+        })
+    } else {
+        false
+    }
+    let dir_truncated = if truncated_valid {
+        true
+    } else {
+        for raw in listed.invalid {
+            if entries.len() >= read_cap {
+                break true
+            }
+            entries.push(DirEntryName {
+                text: std.text.from_utf8_lossy(raw),
+                raw: raw.clone(),
+            })
+        } else {
+            false
+        }
+    }
+    entries.sort_by(|a: DirEntryName, b: DirEntryName| -> std.Ordering { std.text.cmp(a.text, b.text) })
+    (move entries, dir_truncated)
+}
+
+priv fn PluginRegistry.read_manifest_bytes_or_warn(
+    mut reg: PluginRegistry,
+    manifest_path: str,
+    source: PluginSource,
+    limits: PluginParseLimits,
+    label: str,
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try {
+        .Some(read_bounded_regular_file(manifest_path, limits.max_bytes)?)
+    } catch {
+        PluginError.ManifestTooLarge { actual, max } => {
+            reg.warnings_list.push(PluginWarning {
+                source,
+                path: manifest_path.clone(),
+                code: .ManifestTooLarge,
+                message: "$label manifest exceeds size limit ($actual bytes > $max bytes)",
+            })
+            .None
+        },
+        err => {
+            reg.push_manifest_warning(manifest_path, source, err)
+            .None
+        },
+    }
+}
+
 priv fn PluginRegistry.load_media_tool_file(
     mut reg: PluginRegistry,
     manifest_path: str,
@@ -1608,21 +1580,8 @@ priv fn PluginRegistry.load_media_tool_file(
     limits: PluginParseLimits,
     http_policy: zonda.tools.HttpEndpointPolicy,
 ) needs { std.sys.Fs } {
-    let bytes = match (try read_bounded_regular_file(manifest_path, limits.max_bytes)) {
-        .Ok(b) => b,
-        .Err(.ManifestTooLarge { actual, max }) => {
-            reg.warnings_list.push(PluginWarning {
-                source,
-                path: manifest_path.clone(),
-                code: .ManifestTooLarge,
-                message: "media tool manifest exceeds size limit ($actual bytes > $max bytes)",
-            })
-            return ()
-        },
-        .Err(err) => {
-            reg.push_manifest_warning(manifest_path, source, err)
-            return ()
-        },
+    let .Some(bytes) = reg.read_manifest_bytes_or_warn(manifest_path, source, limits, "media tool") else {
+        return ()
     }
 
     let res = try zonda.tools.MediaToolManifest.from_json_bytes_with_policy(
@@ -1645,21 +1604,8 @@ priv fn PluginRegistry.load_caption_style_file(
     source: PluginSource,
     limits: PluginParseLimits,
 ) needs { std.sys.Fs } {
-    let bytes = match (try read_bounded_regular_file(manifest_path, limits.max_bytes)) {
-        .Ok(b) => b,
-        .Err(.ManifestTooLarge { actual, max }) => {
-            reg.warnings_list.push(PluginWarning {
-                source,
-                path: manifest_path.clone(),
-                code: .ManifestTooLarge,
-                message: "caption style pack manifest exceeds size limit ($actual bytes > $max bytes)",
-            })
-            return ()
-        },
-        .Err(err) => {
-            reg.push_manifest_warning(manifest_path, source, err)
-            return ()
-        },
+    let .Some(bytes) = reg.read_manifest_bytes_or_warn(manifest_path, source, limits, "caption style pack") else {
+        return ()
     }
     reg.parse_and_register_caption_styles(manifest_path, bytes.view_of(), source, limits)
 }
@@ -1723,21 +1669,8 @@ priv fn PluginRegistry.load_brand_kit_file(
     source: PluginSource,
     limits: PluginParseLimits,
 ) needs { std.sys.Fs } {
-    let bytes = match (try read_bounded_regular_file(manifest_path, limits.max_bytes)) {
-        .Ok(b) => b,
-        .Err(.ManifestTooLarge { actual, max }) => {
-            reg.warnings_list.push(PluginWarning {
-                source,
-                path: manifest_path.clone(),
-                code: .ManifestTooLarge,
-                message: "brand kit manifest exceeds size limit ($actual bytes > $max bytes)",
-            })
-            return ()
-        },
-        .Err(err) => {
-            reg.push_manifest_warning(manifest_path, source, err)
-            return ()
-        },
+    let .Some(bytes) = reg.read_manifest_bytes_or_warn(manifest_path, source, limits, "brand kit") else {
+        return ()
     }
     reg.parse_and_register_brand_kit(manifest_path, bytes.view_of(), project_root, source, limits)
 }
@@ -1781,21 +1714,8 @@ priv fn PluginRegistry.load_social_copy_file(
     source: PluginSource,
     limits: PluginParseLimits,
 ) needs { std.sys.Fs } {
-    let bytes = match (try read_bounded_regular_file(manifest_path, limits.max_bytes)) {
-        .Ok(b) => b,
-        .Err(.ManifestTooLarge { actual, max }) => {
-            reg.warnings_list.push(PluginWarning {
-                source,
-                path: manifest_path.clone(),
-                code: .ManifestTooLarge,
-                message: "social copy manifest exceeds size limit ($actual bytes > $max bytes)",
-            })
-            return ()
-        },
-        .Err(err) => {
-            reg.push_manifest_warning(manifest_path, source, err)
-            return ()
-        },
+    let .Some(bytes) = reg.read_manifest_bytes_or_warn(manifest_path, source, limits, "social copy") else {
+        return ()
     }
     reg.parse_and_register_social_copy(manifest_path, bytes.view_of(), source, limits)
 }
@@ -1839,7 +1759,6 @@ priv fn PluginRegistry.push_manifest_warning(
         | .CopyTemplateNotFound { .. }
         | .CaptionStyleNotFound { .. }
         | .ShaderNotFound { .. }
-        | .MockBinaryNotFound
         | .Proto(_) => .InvalidManifest,
         .ShaderTooLarge { .. } => .ShaderTooLarge,
         .InvalidShader { .. } => .InvalidShader,
@@ -2023,36 +1942,7 @@ priv fn PluginRegistry.scan_skills_root(
         },
     }
 
-    let mult = limits.max_files.saturating_mul(4u64)
-    let read_cap: u64 = if mult < 1u64 { 1u64 } else { mult }
-    let entries: Vec<DirEntryName> = []
-    let truncated_valid = for entry in listed.entries {
-        if entries.len() >= read_cap {
-            break true
-        }
-        entries.push(DirEntryName {
-            text: entry.name.clone(),
-            raw: std.bytes.of_str(entry.name),
-        })
-    } else {
-        false
-    }
-    let dir_truncated = if truncated_valid {
-        true
-    } else {
-        for raw in listed.invalid {
-            if entries.len() >= read_cap {
-                break true
-            }
-            entries.push(DirEntryName {
-                text: std.text.from_utf8_lossy(raw),
-                raw: raw.clone(),
-            })
-        } else {
-            false
-        }
-    }
-    entries.sort_by(|a: DirEntryName, b: DirEntryName| -> std.Ordering { std.text.cmp(a.text, b.text) })
+    let (entries, dir_truncated) = collect_sorted_dir_entries(listed, limits.max_files)
 
     let scanned: u64 = 0u64
     let emitted_too_many = for item in entries {
@@ -2280,7 +2170,6 @@ priv fn PluginRegistry.push_skill_warning(
         | .CopyTemplateNotFound { .. }
         | .CaptionStyleNotFound { .. }
         | .ShaderNotFound { .. }
-        | .MockBinaryNotFound
         | .Proto(_)
         | .Doc(.InvalidField { .. })
         | .Doc(.InvalidProjectName { .. }) => .InvalidSkill,

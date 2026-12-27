@@ -204,3 +204,51 @@ test "replacing shadowing plugin without preset restores lower tier builtin pres
         assert project_preset.source == .ProjectLocal
     }
 }
+
+test "discovery rejects lone surrogates, null shaders, dotfile json, non-regular files, and huge max_files overflow" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("zonda-plugins-review")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let plugins_dir = std.path.join(root, PLUGINS_DIR_NAME)
+        std.sys.Fs.make_dir_all(plugins_dir)?
+
+        std.sys.Fs.write(std.path.join(plugins_dir, "surrogate.json"), std.bytes.of_str("{\"shaders\":\"\\uD800\"}"))?
+        std.sys.Fs.write(std.path.join(plugins_dir, "null_shaders.json"), std.bytes.of_str("{\"shaders\":null}"))?
+        std.sys.Fs.write(std.path.join(plugins_dir, ".json"), std.bytes.of_str("{not-valid-json"))?
+
+        let reg = PluginRegistry.discover(.None, .Some(root.clone()))?
+        assert reg.warnings().len() == 2u64
+        for w in reg.warnings() {
+            assert w.code == .MalformedManifest
+            let norm_w = w.path.replace("\\", "/")
+            assert !norm_w.ends_with("/.json")
+        }
+
+        let dir_res = try read_bounded_regular_file(plugins_dir, DEFAULT_MAX_PLUGIN_MANIFEST_BYTES)
+        assert dir_res is .Err(.Io { .. })
+
+        let target_file = std.path.join(root, "real.json")
+        std.sys.Fs.write(target_file, std.bytes.of_str("{}"))?
+        let sym_file = std.path.join(root, "sym.json")
+        let sym_ok = match try std.sys.Fs.symlink(target_file, sym_file) {
+            .Ok(_) => true,
+            .Err(e) => if std.os.target() is .Windows { false } else { fail e },
+        }
+        if sym_ok {
+            let sym_res = try read_bounded_regular_file(sym_file, DEFAULT_MAX_PLUGIN_MANIFEST_BYTES)
+            assert sym_res is .Err(.PathTraversal { .. })
+        }
+
+        let huge_limits = PluginParseLimits {
+            max_bytes: DEFAULT_MAX_PLUGIN_MANIFEST_BYTES,
+            max_depth: DEFAULT_MAX_PLUGIN_MANIFEST_DEPTH,
+            max_files: std.u64.MAX,
+            max_skill_bytes: DEFAULT_MAX_SKILL_BYTES,
+        }
+        let empty_proj = std.path.join(root, "empty")
+        std.sys.Fs.make_dir_all(std.path.join(empty_proj, PLUGINS_DIR_NAME))?
+        let reg_huge = PluginRegistry.discover_with_limits(.None, .Some(empty_proj), huge_limits)?
+        assert reg_huge.warnings().is_empty()
+    }
+}

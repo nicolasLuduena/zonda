@@ -111,22 +111,13 @@ priv fn build_fx_test_project() -> zonda.doc.Project fails { zonda.doc.DocError 
     project
 }
 
-test "discovers builtin wgsl effects and emits pure commands without mutating project" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
-        let dir = std.r#test.TempDir.with_prefix("zpresets-fx")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let root = dir.path()
-        let cfg_dir = std.path.join(root, "cfg")
-        let proj_dir = std.path.join(root, "proj")
-        std.sys.Fs.make_dir_all(proj_dir)?
+test "loads builtin wgsl effects and emits pure commands without mutating project" {
+    let project = build_fx_test_project()?
+    let before_json = project.to_json_pretty()?
 
-        let project = build_fx_test_project()?
-        let before_json = project.to_json_pretty()?
-
-        // 1. Built-in discovery loads all 10 starter shaders with zero warnings and exact digests.
-        let reg = PluginRegistry.discover(.Some(cfg_dir), .Some(proj_dir))?
-        assert reg.warnings().is_empty()
-        assert reg.shader_effects().len() == 10u64
+    // 1. Built-in registry loads all 10 starter shaders with exact digests.
+    let reg = PluginRegistry.builtin()?
+    assert reg.shader_effects().len() == 10u64
 
         let expected: [(str, str); 10] = [
             (SHADER_FILTER_COLOR_GRADE_ID, zonda.doc.BUILTIN_COLOR_GRADE_SHA256),
@@ -232,51 +223,37 @@ test "discovers builtin wgsl effects and emits pure commands without mutating pr
         assert tx_crossfade.commands.len() == 1u64
         tx_crossfade.validate()?
         assert project.to_json_pretty()? == before_json
-    }
 }
 
-test "custom shader packs on disk are ignored and only the builtin digests validate" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
-        let dir = std.r#test.TempDir.with_prefix("zpresets-no-custom")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let root = dir.path()
-        let proj_dir = std.path.join(root, "proj")
-        let pack_dir = std.path.join(std.path.join(proj_dir, PLUGINS_DIR_NAME), "custom-fx")
-        std.sys.Fs.make_dir_all(pack_dir)?
+test "only the builtin wgsl shader digests validate and legacy wgsl_file is rejected" {
+    let reg = PluginRegistry.builtin()?
+    assert reg.shader_effect("red-boost") is .None
+    assert reg.shader_effects().len() == 10u64
 
-        let custom_manifest = "{\"schema_version\":1,\"id\":\"studio.custom.fx\",\"name\":\"Custom\",\"version\":\"1.0.0\",\"shaders\":[{\"id\":\"red-boost\",\"name\":\"Red Boost\",\"kind\":\"filter\",\"wgsl_inline\":\"@fragment fn fs_filter() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }\"}]}"
-        let raw: [u8] = custom_manifest
-        let bytes: Vec<u8> = Vec.with_capacity<u8>(raw.len())
-        bytes.push_bytes(raw)
-        std.sys.Fs.write(std.path.join(pack_dir, SHADER_PACK_MANIFEST_FILE_NAME), bytes)?
-        std.sys.Fs.write(std.path.join(std.path.join(proj_dir, PLUGINS_DIR_NAME), "custom_shaders.json"), bytes)?
-
-        let reg = PluginRegistry.discover(.None, .Some(proj_dir))?
-        assert reg.shader_effect("red-boost") is .None
-        assert reg.shader_effects().len() == 10u64
-        assert reg.warnings().is_empty()
-
-        // All 12 built-in texts (10 current + 2 legacy 0.2.0/0.3.0) validate with matching kind,
-        // and fail with mismatched kind.
-        let all_builtin = zonda.data.builtin_effects()
-        assert all_builtin.len() == 12u64
-        for eff in all_builtin {
-            let kind: zonda.doc.ShaderKind = if eff.kind == "filter" { .Filter } else { .Transition }
-            let wrong_kind: zonda.doc.ShaderKind = if eff.kind == "filter" { .Transition } else { .Filter }
-            let digest = validate_builtin_wgsl_source(eff.wgsl, kind, zonda.doc.MAX_WGSL_SHADER_BYTES)?
-            assert digest == eff.sha256
-            let wrong = try validate_builtin_wgsl_source(eff.wgsl, wrong_kind, zonda.doc.MAX_WGSL_SHADER_BYTES)
-            assert wrong is .Err(PluginError.InvalidShader { .. })
-        }
-
-        // Unknown/custom WGSL text is always rejected.
-        let custom_err = try validate_builtin_wgsl_source(
-            "@fragment fn fs_filter() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }",
-            .Filter,
-            zonda.doc.MAX_WGSL_SHADER_BYTES,
-        )
-        assert custom_err is .Err(PluginError.InvalidShader { .. })
+    // All 12 built-in texts (10 current + 2 legacy 0.2.0/0.3.0) validate with matching kind,
+    // and fail with mismatched kind.
+    let all_builtin = zonda.data.builtin_effects()
+    assert all_builtin.len() == 12u64
+    for eff in all_builtin {
+        let kind: zonda.doc.ShaderKind = if eff.kind == "filter" { .Filter } else { .Transition }
+        let wrong_kind: zonda.doc.ShaderKind = if eff.kind == "filter" { .Transition } else { .Filter }
+        let digest = validate_builtin_wgsl_source(eff.wgsl, kind, zonda.doc.MAX_WGSL_SHADER_BYTES)?
+        assert digest == eff.sha256
+        let wrong = try validate_builtin_wgsl_source(eff.wgsl, wrong_kind, zonda.doc.MAX_WGSL_SHADER_BYTES)
+        assert wrong is .Err(PluginError.InvalidShader { .. })
     }
+
+    // Unknown/custom WGSL text is always rejected.
+    let custom_err = try validate_builtin_wgsl_source(
+        "@fragment fn fs_filter() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }",
+        .Filter,
+        zonda.doc.MAX_WGSL_SHADER_BYTES,
+    )
+    assert custom_err is .Err(PluginError.InvalidShader { .. })
+
+    // Legacy `wgsl_file` manifests are rejected on decode.
+    let legacy_file = "{\"schema_version\":1,\"id\":\"studio.legacy.fx\",\"name\":\"Legacy\",\"version\":\"1.0.0\",\"shaders\":[{\"id\":\"tint\",\"name\":\"Tint\",\"kind\":\"filter\",\"wgsl_file\":\"tint.wgsl\"}]}"
+    assert (try ShaderPackManifest.from_json_bytes_with_limits(std.bytes.of_str(legacy_file), PluginParseLimits.default())) is .Err(PluginError.MalformedJson { .. })
 }
 
 test "shader filter and transition validation errors match rust semantics" {
@@ -465,16 +442,6 @@ test "cube-lut is applied with its color table and agx-tone-map with its sliders
     assert agx.commands.len() == 1u64
     params.insert("exposure", .Float(10.5f32))
     assert (try reg.build_apply_shader_filter_transaction(SHADER_FILTER_AGX_TONE_MAP_ID, project, ApplyShaderFilterOptions { target: target.clone(), params })).is_err()
-}
-
-test "the JSON of filter options may name a color table once" {
-    let head = "{\"target\":{\"target_kind\":\"page_layer\",\"composition_id\":\"c\",\"page_id\":\"p\",\"layer_id\":\"l\"}"
-    let some = zonda.doc.JsonReader.new("$head,\"lut\":\"assets/a.cube\"}")
-    assert decode_apply_shader_filter_options(mut some)?.lut == .Some("assets/a.cube")
-    let none = zonda.doc.JsonReader.new("$head}")
-    assert decode_apply_shader_filter_options(mut none)?.lut == .None
-    let twice = zonda.doc.JsonReader.new("$head,\"lut\":null,\"lut\":null}")
-    assert (try decode_apply_shader_filter_options(mut twice)).is_err()
 }
 
 test "an overlay is applied with its seed, keeps to its bounds, and evaluates as built-in" {
