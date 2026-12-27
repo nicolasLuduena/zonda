@@ -1,12 +1,10 @@
-// Unified declarative Plugin Registry discovering Platform Presets, Animated Caption Styles,
-// Markdown Skills, and Media Tools across built-in, global (`<config_dir>/plugins/`,
-// `<config_dir>/caption-styles.json`, `<config_dir>/skills/`), and project-local
-// (`<project>/plugins/`, `<project>/plugins/skills/`) tiers, ported from
-// `crates/zonda-plugin/src/registry.rs`.
+// Unified declarative Plugin Registry discovering Brand Kits, Platform Presets, Animated Caption
+// Styles, Social Copy Helpers, Markdown Skills, and Media Tools across built-in, global
+// (`<config_dir>/plugins/`, `<config_dir>/caption-styles.json`, `<config_dir>/skills/`), and
+// project-local (`<project>/plugins/`, `<project>/plugins/skills/`) tiers.
 //
-// Settled scope (#209, #213, #214): custom shader packs, social copy templates, and brand kits
-// are left out. Encountering one in a `plugins/` folder emits one clear warning naming it and
-// continues loading all other valid presets, caption styles, skills, and media tools.
+// Custom shader packs (#209) remain left out and emit one clear warning while loading all other
+// valid brand kits, presets, caption styles, social copy packs, skills, and media tools.
 namespace zonda.plugins
 
 /// Standard plugins directory name under `<config_dir>/plugins/` and `<project>/plugins/`.
@@ -27,10 +25,10 @@ pub const SKILLS_DIR_NAME: str = "skills"
 /// Global per-user skills disable state file under `<config_dir>/skills-state.json`.
 pub const SKILLS_STATE_FILE_NAME: str = "skills-state.json"
 
-/// Left-out Brand Kit manifest filename (#214) — emits a warning when encountered on disk.
+/// Standard manifest filename inside a Brand Kit pack subdirectory (`<plugins>/<pack>/brand-kit.json`).
 pub const BRAND_KIT_MANIFEST_FILE_NAME: str = "brand-kit.json"
 
-/// Left-out Social Copy manifest filename (#213) — emits a warning when encountered on disk.
+/// Standard manifest filename inside a Social Copy Helpers pack subdirectory (`<plugins>/<pack>/social-copy.json`).
 pub const SOCIAL_COPY_MANIFEST_FILE_NAME: str = "social-copy.json"
 
 /// Left-out custom Shader Pack manifest filename (#209) — emits a warning when encountered on disk.
@@ -252,32 +250,39 @@ pub struct ResolvedShaderEffect {
 }
 
 /// Unified declarative Plugin Registry holding merged Built-in -> Global -> Project-local packs,
-/// media tools, caption styles, built-in shader effects, skills, and warnings.
+/// media tools, caption styles, social copy guides and templates, built-in shader effects, skills,
+/// and warnings.
 pub struct PluginRegistry {
     priv plugins_map: Map<str, LoadedPlugin>
     priv platform_presets_map: Map<str, ResolvedPlatformPreset>
+    priv brand_kits_map: Map<str, ResolvedBrandKit>
     priv media_tools_map: Map<str, ResolvedMediaTool>
     priv skills_map: Map<str, zonda.skills.ResolvedSkill>
     priv caption_styles_map: Map<str, ResolvedCaptionStyle>
     priv shader_effects_map: Map<str, ResolvedShaderEffect>
+    priv copy_guides_map: Map<str, ResolvedCopyGuide>
+    priv copy_templates_map: Map<str, ResolvedCopyTemplate>
     priv warnings_list: Vec<PluginWarning>
 }
 
-/// Constructs a pure registry containing only Zonda's built-in Platform Presets, built-in Media Tools,
-/// built-in starter Markdown Skills, built-in Animated Caption Styles, and built-in WGSL Shader Effects
-/// (no filesystem access required).
+/// Constructs a pure registry containing only Zonda's built-in Brand Kits, built-in Platform
+/// Presets, built-in Media Tools, built-in starter Markdown Skills, built-in Animated Caption
+/// Styles, built-in Social Copy Helpers, and built-in WGSL Shader Effects (no filesystem access).
 pub fn PluginRegistry.builtin() -> PluginRegistry fails { PluginError } {
     let reg = PluginRegistry {
         plugins_map: Map.new(),
         platform_presets_map: Map.new(),
+        brand_kits_map: Map.new(),
         media_tools_map: Map.new(),
         skills_map: Map.new(),
         caption_styles_map: Map.new(),
         shader_effects_map: Map.new(),
+        copy_guides_map: Map.new(),
+        copy_templates_map: Map.new(),
         warnings_list: [],
     }
 
-    // 1. Built-in Platform Presets & six built-in WGSL shader effects.
+    // 1. Built-in Platform Presets & ten built-in WGSL shader effects.
     let builtin_presets_reg = try {
         zonda.presets.PluginRegistry.builtin()?
     } catch {
@@ -335,6 +340,15 @@ pub fn PluginRegistry.builtin() -> PluginRegistry fails { PluginError } {
     let builtin_caption_styles = zonda.caption_styles.builtin_caption_styles_manifest()
     try { builtin_caption_styles.validate()? } catch { e => fail from_caption_style_error(e) }
     reg.register_caption_style_pack(move builtin_caption_styles, .BuiltIn, .None)
+
+    // 5. Built-in Social Copy Helpers pack.
+    let builtin_social_copy = builtin_social_copy_manifest()?
+    reg.register_social_copy_manifest(move builtin_social_copy, .BuiltIn, .None)
+
+    // 6. Built-in Brand Kits (`zonda.brand.studio-ember`, `zonda.brand.cobalt-signal`).
+    for kit in move builtin_brand_kit_manifests()? {
+        reg.register_brand_kit(move kit, BUILTIN_BRAND_KITS_PLUGIN_ID, .BuiltIn, .None)
+    }
 
     reg.rebuild_platform_presets()
     reg
@@ -460,6 +474,46 @@ pub fn PluginRegistry.platform_preset(reg: PluginRegistry, id: str) -> Option<Re
     reg.platform_presets_map.lookup(id)
 }
 
+/// Returns all active Brand Kits sorted deterministically by Brand Kit ID.
+pub fn PluginRegistry.brand_kits(reg: PluginRegistry) -> Vec<ResolvedBrandKit> {
+    let out: Vec<ResolvedBrandKit> = []
+    for key in zonda.doc.sorted_keys(reg.brand_kits_map) {
+        let .Some(bk) = reg.brand_kits_map.lookup(key) else { continue }
+        out.push(move bk)
+    }
+    out
+}
+
+/// Looks up an active Brand Kit by ID.
+pub fn PluginRegistry.brand_kit(reg: PluginRegistry, id: str) -> Option<ResolvedBrandKit> {
+    reg.brand_kits_map.lookup(id)
+}
+
+/// Emits typed `zonda.proto.Command`s applying `brand_kit_id` onto `project`'s generic Core
+/// `Variable`s and namespaced `ext` metadata without mutating `project` directly.
+pub fn PluginRegistry.apply_brand_kit_commands(
+    reg: PluginRegistry,
+    brand_kit_id: str,
+    project: zonda.doc.Project,
+) -> Vec<zonda.proto.Command> fails { PluginError } {
+    let .Some(resolved) = reg.brand_kits_map.get_view(brand_kit_id) else {
+        fail .BrandKitNotFound { brand_kit_id: brand_kit_id.clone() }
+    }
+    resolved.brand_kit.apply_commands(resolved.plugin_id, project)?
+}
+
+/// Builds a validated atomic `zonda.proto.Transaction` applying `brand_kit_id` onto `project`.
+pub fn PluginRegistry.build_apply_brand_kit_transaction(
+    reg: PluginRegistry,
+    brand_kit_id: str,
+    project: zonda.doc.Project,
+) -> zonda.proto.Transaction fails { PluginError } {
+    let .Some(resolved) = reg.brand_kits_map.get_view(brand_kit_id) else {
+        fail .BrandKitNotFound { brand_kit_id: brand_kit_id.clone() }
+    }
+    resolved.brand_kit.build_apply_transaction(resolved.plugin_id, project)?
+}
+
 /// Returns all active Media Tools sorted deterministically by tool ID.
 pub fn PluginRegistry.media_tools(reg: PluginRegistry) -> Vec<ResolvedMediaTool> {
     let out: Vec<ResolvedMediaTool> = []
@@ -562,6 +616,95 @@ pub fn PluginRegistry.shader_effect(
     shader_id: str,
 ) -> Option<ResolvedShaderEffect> {
     reg.shader_effects_map.lookup(shader_id)
+}
+
+/// Returns all active Social Copy platform guides sorted deterministically by platform ID.
+pub fn PluginRegistry.copy_guides(reg: PluginRegistry) -> Vec<ResolvedCopyGuide> {
+    let out: Vec<ResolvedCopyGuide> = []
+    for key in zonda.doc.sorted_keys(reg.copy_guides_map) {
+        let .Some(g) = reg.copy_guides_map.lookup(key) else { continue }
+        out.push(move g)
+    }
+    out
+}
+
+/// Looks up an active Social Copy platform guide by platform ID.
+pub fn PluginRegistry.copy_guide(
+    reg: PluginRegistry,
+    platform_id: str,
+) -> Option<ResolvedCopyGuide> {
+    reg.copy_guides_map.lookup(platform_id)
+}
+
+/// Returns all active Social Copy starter templates sorted deterministically by template ID.
+pub fn PluginRegistry.copy_templates(reg: PluginRegistry) -> Vec<ResolvedCopyTemplate> {
+    let out: Vec<ResolvedCopyTemplate> = []
+    for key in zonda.doc.sorted_keys(reg.copy_templates_map) {
+        let .Some(t) = reg.copy_templates_map.lookup(key) else { continue }
+        out.push(move t)
+    }
+    out
+}
+
+/// Looks up an active Social Copy starter template by template ID.
+pub fn PluginRegistry.copy_template(
+    reg: PluginRegistry,
+    template_id: str,
+) -> Option<ResolvedCopyTemplate> {
+    reg.copy_templates_map.lookup(template_id)
+}
+
+/// Evaluates UTF-8/grapheme character limits and copy-lint checks for `content` against the
+/// active `PlatformCopyGuide` identified by `platform_id`.
+pub fn PluginRegistry.evaluate_copy_guide(
+    reg: PluginRegistry,
+    platform_id: str,
+    content: str,
+) -> CopyGuideEvaluation fails { PluginError } {
+    let .Some(resolved) = reg.copy_guides_map.get_view(platform_id) else {
+        fail .CopyGuideNotFound { platform_id: platform_id.clone() }
+    }
+    resolved.guide.evaluate(resolved.plugin_id, resolved.source, content)?
+}
+
+/// Evaluates `content` against every active Social Copy guide in deterministic platform ID order.
+pub fn PluginRegistry.evaluate_all_copy_guides(
+    reg: PluginRegistry,
+    content: str,
+) -> Vec<CopyGuideEvaluation> fails { PluginError } {
+    let out: Vec<CopyGuideEvaluation> = []
+    for key in zonda.doc.sorted_keys(reg.copy_guides_map) {
+        let .Some(resolved) = reg.copy_guides_map.get_view(key) else { continue }
+        out.push(resolved.guide.evaluate(resolved.plugin_id, resolved.source, content)?)
+    }
+    out
+}
+
+/// Emits typed `zonda.proto.Command`s instantiating `template_id` onto a Deliverable without
+/// mutating `project`.
+pub fn PluginRegistry.instantiate_copy_template_commands(
+    reg: PluginRegistry,
+    template_id: str,
+    project: zonda.doc.Project,
+    options: CopyTemplateInstantiateOptions,
+) -> Vec<zonda.proto.Command> fails { PluginError } {
+    let .Some(resolved) = reg.copy_templates_map.get_view(template_id) else {
+        fail .CopyTemplateNotFound { template_id: template_id.clone() }
+    }
+    resolved.template.instantiate_commands(project, options)?
+}
+
+/// Builds a validated atomic `zonda.proto.Transaction` instantiating `template_id` onto `project`.
+pub fn PluginRegistry.build_instantiate_copy_template_transaction(
+    reg: PluginRegistry,
+    template_id: str,
+    project: zonda.doc.Project,
+    options: CopyTemplateInstantiateOptions,
+) -> zonda.proto.Transaction fails { PluginError } {
+    let .Some(resolved) = reg.copy_templates_map.get_view(template_id) else {
+        fail .CopyTemplateNotFound { template_id: template_id.clone() }
+    }
+    resolved.template.build_instantiate_transaction(project, options)?
 }
 
 /// Returns structured warnings emitted while loading untrusted global or project-local manifests.
@@ -960,6 +1103,51 @@ priv fn PluginRegistry.register_caption_style_pack(
     }
 }
 
+priv fn PluginRegistry.register_social_copy_manifest(
+    mut reg: PluginRegistry,
+    move manifest: SocialCopyManifest,
+    source: PluginSource,
+    manifest_path: Option<str>,
+) {
+    let plugin_id = manifest.id.clone()
+    for guide in manifest.copy_guides {
+        let should_insert = match reg.copy_guides_map.get_view(guide.platform_id) {
+            .Some(existing) => source.rank() >= existing.source.rank(),
+            .None => true,
+        }
+        if should_insert {
+            let pid = guide.platform_id.clone()
+            reg.copy_guides_map.insert(
+                move pid,
+                ResolvedCopyGuide {
+                    guide: guide.clone(),
+                    plugin_id: plugin_id.clone(),
+                    source,
+                    manifest_path: manifest_path.clone(),
+                },
+            )
+        }
+    }
+    for tpl in manifest.copy_templates {
+        let should_insert = match reg.copy_templates_map.get_view(tpl.id) {
+            .Some(existing) => source.rank() >= existing.source.rank(),
+            .None => true,
+        }
+        if should_insert {
+            let tid = tpl.id.clone()
+            reg.copy_templates_map.insert(
+                move tid,
+                ResolvedCopyTemplate {
+                    template: tpl.clone(),
+                    plugin_id: plugin_id.clone(),
+                    source,
+                    manifest_path: manifest_path.clone(),
+                },
+            )
+        }
+    }
+}
+
 priv fn PluginRegistry.rebuild_platform_presets(mut reg: PluginRegistry) {
     reg.platform_presets_map = Map.new()
     let tiers: [PluginSource; 3] = [.BuiltIn, .Global, .ProjectLocal]
@@ -1214,9 +1402,15 @@ priv fn PluginRegistry.scan_parent_plugins_dir(
             continue
         }
 
+        let project_root: Option<str> = if source == .ProjectLocal {
+            .Some(canonical_parent.clone())
+        } else {
+            .None
+        }
+
         if path_is_file(canonical_entry) {
             if has_json_extension(canonical_entry) {
-                reg.load_manifest_file(canonical_entry, source, limits, http_policy)
+                reg.load_manifest_file(canonical_entry, project_root, source, limits, http_policy)
             }
         } else if path_is_dir(canonical_entry) {
             if source == .ProjectLocal && entry_name == SKILLS_DIR_NAME {
@@ -1251,19 +1445,9 @@ priv fn PluginRegistry.scan_parent_plugins_dir(
                             if manifest_file_name == MEDIA_TOOL_MANIFEST_FILE_NAME {
                                 reg.load_media_tool_file(manifest_path, source, limits, http_policy)
                             } else if manifest_file_name == BRAND_KIT_MANIFEST_FILE_NAME {
-                                reg.warn_left_out_manifest_file(
-                                    manifest_path,
-                                    source,
-                                    "brand kit",
-                                    BRAND_KIT_MANIFEST_FILE_NAME,
-                                )
+                                reg.load_brand_kit_file(manifest_path, project_root, source, limits)
                             } else if manifest_file_name == SOCIAL_COPY_MANIFEST_FILE_NAME {
-                                reg.warn_left_out_manifest_file(
-                                    manifest_path,
-                                    source,
-                                    "social copy",
-                                    SOCIAL_COPY_MANIFEST_FILE_NAME,
-                                )
+                                reg.load_social_copy_file(manifest_path, source, limits)
                             } else if manifest_file_name == CAPTION_STYLE_MANIFEST_FILE_NAME {
                                 reg.load_caption_style_file(manifest_path, source, limits)
                             } else if manifest_file_name == SHADER_PACK_MANIFEST_FILE_NAME {
@@ -1274,7 +1458,7 @@ priv fn PluginRegistry.scan_parent_plugins_dir(
                                     SHADER_PACK_MANIFEST_FILE_NAME,
                                 )
                             } else {
-                                reg.load_manifest_file(manifest_path, source, limits, http_policy)
+                                reg.load_manifest_file(manifest_path, project_root, source, limits, http_policy)
                             }
                         } else {
                             reg.warnings_list.push(PluginWarning {
@@ -1319,7 +1503,7 @@ priv fn PluginRegistry.scan_parent_plugins_dir(
     }
 }
 
-/// Safely verifies a left-out manifest file (`brand-kit.json`, `social-copy.json`, or `shaders.json`)
+/// Safely verifies a left-out manifest file (`shaders.json`)
 /// with `.ReadNonBlockNoFollow` + `stat_fd` and emits one clear warning naming the dropped feature.
 priv fn PluginRegistry.warn_left_out_manifest_file(
     mut reg: PluginRegistry,
@@ -1344,6 +1528,7 @@ priv fn PluginRegistry.warn_left_out_manifest_file(
 priv fn PluginRegistry.load_manifest_file(
     mut reg: PluginRegistry,
     manifest_path: str,
+    project_root: Option<str>,
     source: PluginSource,
     limits: PluginParseLimits,
     http_policy: zonda.tools.HttpEndpointPolicy,
@@ -1382,22 +1567,12 @@ priv fn PluginRegistry.load_manifest_file(
     }
 
     if looks_like_brand_kit_manifest(bytes.view_of(), limits) {
-        reg.warnings_list.push(PluginWarning {
-            source,
-            path: manifest_path.clone(),
-            code: .InvalidManifest,
-            message: "brand kit manifest is not supported and was skipped",
-        })
+        reg.parse_and_register_brand_kit(manifest_path, bytes.view_of(), project_root, source, limits)
         return ()
     }
 
     if looks_like_social_copy_manifest(bytes.view_of(), limits) {
-        reg.warnings_list.push(PluginWarning {
-            source,
-            path: manifest_path.clone(),
-            code: .InvalidManifest,
-            message: "social copy manifest is not supported and was skipped",
-        })
+        reg.parse_and_register_social_copy(manifest_path, bytes.view_of(), source, limits)
         return ()
     }
 
@@ -1506,6 +1681,143 @@ priv fn PluginRegistry.parse_and_register_caption_styles(
         },
         .Err(err) => {
             reg.push_manifest_warning(manifest_path, source, from_caption_style_error(err))
+        },
+    }
+}
+
+priv fn PluginRegistry.register_brand_kit(
+    mut reg: PluginRegistry,
+    move brand_kit: BrandKitManifest,
+    plugin_id: str,
+    source: PluginSource,
+    manifest_path: Option<str>,
+) {
+    let should_insert = match reg.brand_kits_map.get_view(brand_kit.id) {
+        .Some(existing) => source.rank() >= existing.source.rank(),
+        .None => true,
+    }
+    if should_insert {
+        let key = brand_kit.id.clone()
+        reg.brand_kits_map.insert(
+            move key,
+            ResolvedBrandKit {
+                brand_kit: move brand_kit,
+                plugin_id: plugin_id.clone(),
+                source,
+                manifest_path: manifest_path.clone(),
+            },
+        )
+    }
+}
+
+priv fn parent_dir_of(path: str) -> Option<str> {
+    let end = path.len()
+    while end > 1u64 && path.byte(end - 1u64) == '/' { end -= 1u64 }
+    let i = end
+    while i > 0u64 && path.byte(i - 1u64) != '/' { i -= 1u64 }
+    if i == 0u64 { return .None }
+    if i == 1u64 { return .Some("/") }
+    .Some("${path[..i - 1u64]}")
+}
+
+priv fn PluginRegistry.load_brand_kit_file(
+    mut reg: PluginRegistry,
+    manifest_path: str,
+    project_root: Option<str>,
+    source: PluginSource,
+    limits: PluginParseLimits,
+) needs { std.sys.Fs } {
+    let bytes = match (try read_bounded_regular_file(manifest_path, limits.max_bytes)) {
+        .Ok(b) => b,
+        .Err(.ManifestTooLarge { actual, max }) => {
+            reg.warnings_list.push(PluginWarning {
+                source,
+                path: manifest_path.clone(),
+                code: .ManifestTooLarge,
+                message: "brand kit manifest exceeds size limit ($actual bytes > $max bytes)",
+            })
+            return ()
+        },
+        .Err(err) => {
+            reg.push_manifest_warning(manifest_path, source, err)
+            return ()
+        },
+    }
+    reg.parse_and_register_brand_kit(manifest_path, bytes.view_of(), project_root, source, limits)
+}
+
+priv fn PluginRegistry.parse_and_register_brand_kit(
+    mut reg: PluginRegistry,
+    manifest_path: str,
+    bytes: [u8],
+    project_root: Option<str>,
+    source: PluginSource,
+    limits: PluginParseLimits,
+) needs { std.sys.Fs } {
+    let kit = match (try BrandKitManifest.from_json_bytes_with_limits(bytes, limits)) {
+        .Ok(k) => k,
+        .Err(err) => {
+            reg.push_manifest_warning(manifest_path, source, err)
+            return ()
+        },
+    }
+    if kit.logo_path is .Some(logo_path) {
+        if parent_dir_of(manifest_path) is .Some(manifest_dir) {
+            if (try check_optional_logo_within_root(manifest_dir, logo_path)) is .Err(err) {
+                reg.push_manifest_warning(manifest_path, source, err)
+                return ()
+            }
+        }
+        if project_root is .Some(proj_root) {
+            if (try check_optional_logo_within_root(proj_root, logo_path)) is .Err(err) {
+                reg.push_manifest_warning(manifest_path, source, err)
+                return ()
+            }
+        }
+    }
+    let plugin_id = kit.id.clone()
+    reg.register_brand_kit(move kit, plugin_id, source, .Some(manifest_path.clone()))
+}
+
+priv fn PluginRegistry.load_social_copy_file(
+    mut reg: PluginRegistry,
+    manifest_path: str,
+    source: PluginSource,
+    limits: PluginParseLimits,
+) needs { std.sys.Fs } {
+    let bytes = match (try read_bounded_regular_file(manifest_path, limits.max_bytes)) {
+        .Ok(b) => b,
+        .Err(.ManifestTooLarge { actual, max }) => {
+            reg.warnings_list.push(PluginWarning {
+                source,
+                path: manifest_path.clone(),
+                code: .ManifestTooLarge,
+                message: "social copy manifest exceeds size limit ($actual bytes > $max bytes)",
+            })
+            return ()
+        },
+        .Err(err) => {
+            reg.push_manifest_warning(manifest_path, source, err)
+            return ()
+        },
+    }
+    reg.parse_and_register_social_copy(manifest_path, bytes.view_of(), source, limits)
+}
+
+priv fn PluginRegistry.parse_and_register_social_copy(
+    mut reg: PluginRegistry,
+    manifest_path: str,
+    bytes: [u8],
+    source: PluginSource,
+    limits: PluginParseLimits,
+) {
+    let res = try SocialCopyManifest.from_json_bytes_with_limits(bytes, limits)
+    match res {
+        .Ok(manifest) => {
+            reg.register_social_copy_manifest(move manifest, source, .Some(manifest_path.clone()))
+        },
+        .Err(err) => {
+            reg.push_manifest_warning(manifest_path, source, err)
         },
     }
 }

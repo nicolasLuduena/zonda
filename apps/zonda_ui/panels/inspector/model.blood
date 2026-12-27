@@ -307,6 +307,7 @@ pub fn build_inspector_transform_tx(
         scale_y: std.f32.clamp(transform.scale_y, MIN_SCALE, MAX_SCALE),
         rotation_deg: normalize_rotation_deg(transform.rotation_deg),
     }
+    if target.is_timed() { return one(tx_label, .UpdateTimedText { composition_id: target.composition_id.clone(), text_id: target.layer_id.clone(), transform: .Some(sanitized) }) }
     let res = try zonda.proto.Transaction.single(
         tx_label,
         .TransformLayer {
@@ -332,6 +333,7 @@ pub fn build_inspector_layer_opacity_tx(
         return .None
     }
     let clamped = std.f32.round(std.f32.clamp(opacity, 0.0f32, 1.0f32) * 100.0f32) / 100.0f32
+    if target.is_timed() { return one(tx_label, .UpdateTimedText { composition_id: target.composition_id.clone(), text_id: target.layer_id.clone(), opacity: .Some(clamped) }) }
     let res = try zonda.proto.Transaction.single(
         tx_label,
         .UpdateLayer {
@@ -598,6 +600,7 @@ pub enum TimelineLaneKind {
     Overlay
     Audio
     Captions
+    Shape
 }
 
 /// Fluent `.ftl` key for this lane category's display title.
@@ -607,6 +610,7 @@ pub fn TimelineLaneKind.label_key(k: TimelineLaneKind) -> str {
         .Overlay => "timeline-track-overlay"
         .Audio => "timeline-track-audio"
         .Captions => "timeline-track-captions"
+        .Shape => "timeline-track-shapes"
     }
 }
 
@@ -626,7 +630,12 @@ pub struct ResolvedSelectedClip {
     pub is_audio: bool
     /// It shows a still picture, which has no place in a file that runs, and no speed.
     pub is_photo: bool
+    /// A shape can be locked, and is then only looked at.
+    pub locked: bool = false
     pub opacity: f32
+    pub track_gain: f32 = 1.0f32
+    pub track_muted: bool = false
+    pub is_guide: bool = false
 }
 
 priv fn track_kind_to_lane(kind: zonda.doc.TrackKind) -> TimelineLaneKind {
@@ -661,6 +670,7 @@ priv fn make_visual_clip_target(
 }
 
 priv fn make_audio_clip_target(
+    proj: zonda.doc.Project,
     comp_id: str,
     track: zonda.doc.AudioTrack,
     clip: zonda.doc.AudioClip,
@@ -679,6 +689,9 @@ priv fn make_audio_clip_target(
         is_audio: true,
         is_photo: false,
         opacity: 1.0f32,
+        track_gain: track.gain,
+        track_muted: track.muted,
+        is_guide: zonda.doc.is_guide_track(proj, comp_id, track.id),
     }
 }
 
@@ -698,10 +711,17 @@ pub fn resolve_selected_clip(
                 if track.id != sel.track_id { continue }
                 for clip in track.clips {
                     if clip.id == sel.clip_id {
-                        return .Some(make_audio_clip_target(comp_id, track, clip))
+                        return .Some(make_audio_clip_target(proj, comp_id, track, clip))
                     }
                 }
             }
+        } else if sel.track_id == zonda_ui.panels.timeline.SHAPE_TRACK_ID {
+            let .Some(shape) = zonda_ui.panels.timeline.find_shape(proj, comp_id, sel.clip_id) else { return .None }
+            let .Ok(playback_rate) = (try zonda.time.Rational.new(1, 1)) else { return .None }
+            return .Some(ResolvedSelectedClip {
+                composition_id: comp_id.clone(), track_id: sel.track_id.clone(), track_name: "", clip_id: shape.id.clone(), name: shape.name.clone(), lane_kind: .Shape
+                timeline_in: shape.timeline_in, duration: shape.duration, source_in: zonda.time.ZERO, playback_rate, is_audio: false, is_photo: false, locked: shape.locked, opacity: shape.opacity
+            })
         } else {
             for track in timeline.tracks {
                 if track.id != sel.track_id { continue }
@@ -730,11 +750,12 @@ pub fn format_playback_rate(rate: zonda.time.Rational) -> str {
     if neg && scaled > 0u64 { "-$whole.${pad2(frac)}×" } else { "$whole.${pad2(frac)}×" }
 }
 
-/// Finds a static layer by `target` inside `project`.
+/// Finds a layer of a page, or a text over a film, by `target` inside `project`.
 pub fn find_static_layer(
     project: zonda.doc.Project,
     target: LayerRef,
 ) -> Option<zonda.doc.Layer> {
+    if target.is_timed() { return if zonda_ui.panels.timeline.find_text(project, target.composition_id, target.layer_id) is .Some(text) { .Some(timed_layer(text)) } else { .None } }
     let .Some(comp) = project.compositions.get_view(target.composition_id) else { return .None }
     let .Static { pages } = comp.body else { return .None }
     for page in pages {
@@ -814,9 +835,9 @@ pub fn resolve_active_static_page_info(desk: zonda_ui.Desk) -> Option<(str, u64,
     .Some((resolved.id, page_idx, resolved.pages.len(), resolved.pages[page_idx].clone()))
 }
 
-/// Resolves the currently selected static layer on the active page (matching `resolve_selected_static_layer`).
+/// The layer that is picked on the open page, or the text that is picked over a film.
 pub fn resolve_selected_static_layer(desk: zonda_ui.Desk) -> Option<ResolvedSelectedLayer> {
-    let .Some(sel_id) = desk.layout.selection.selected_layer_id else { return .None }
+    let .Some(sel_id) = desk.layout.selection.selected_layer_id else { return picked_timed_text(desk) }
     let .Some((comp_id, page_idx, page_count, page)) = resolve_active_static_page_info(desk) else {
         return .None
     }
@@ -892,26 +913,27 @@ pub fn resolve_text_layer_with_bindings(
     let resolved_style = style.clone()
 
     if composition_id is .Some(comp_id) {
-        if project.layer_binding(comp_id, page_id, layer.id, .Opacity) is .Some(var_id)
-            && project.variables.get_view(var_id.as_str()) is .Some(v)
+        let at = LayerRef { composition_id: comp_id.clone(), page_id: page_id.clone(), layer_id: layer.id.clone() }
+        if tie(project, at, .Opacity) is .Some(var_id)
+            && project.variables.get_view(var_id) is .Some(v)
             && v.value is .Scalar(op)
         {
             resolved_opacity = op
         }
-        if project.layer_binding(comp_id, page_id, layer.id, .TextContent) is .Some(var_id)
-            && project.variables.get_view(var_id.as_str()) is .Some(v)
+        if tie(project, at, .TextContent) is .Some(var_id)
+            && project.variables.get_view(var_id) is .Some(v)
             && v.value is .String(bound_text)
         {
             resolved_text = bound_text.clone()
         }
-        if project.layer_binding(comp_id, page_id, layer.id, .TextFontFamily) is .Some(var_id)
-            && project.variables.get_view(var_id.as_str()) is .Some(v)
+        if tie(project, at, .TextFontFamily) is .Some(var_id)
+            && project.variables.get_view(var_id) is .Some(v)
             && v.value is .Font(bound_family)
         {
             resolved_style.font_family = bound_family.clone()
         }
-        if project.layer_binding(comp_id, page_id, layer.id, .TextFontSize) is .Some(var_id)
-            && project.variables.get_view(var_id.as_str()) is .Some(v)
+        if tie(project, at, .TextFontSize) is .Some(var_id)
+            && project.variables.get_view(var_id) is .Some(v)
             && v.value is .Scalar(bound_size)
         {
             resolved_style.font_size = bound_size

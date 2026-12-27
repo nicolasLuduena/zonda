@@ -64,9 +64,11 @@ fn still_ticks(desk: zonda_ui.Desk) -> i64 { zonda.time.TICKS_PER_SECOND / 1000 
 priv const LEAST_TICKS: i64 = zonda.time.TICKS_PER_SECOND / 2
 
 /// The file's name without its ending, as people call it.
-pub fn plain_name(media: zonda.doc.SmartMedia) -> str {
-    let name = path_file_name(media.asset_path) ?? media.id.clone()
-    if zonda.doc.is_blank(name) { return media.id.clone() }
+/// Derives a plain display name from a path (stripping directories and final extension),
+/// falling back to `fallback` when the basename is empty or blank.
+pub fn plain_stem(path: str, fallback: str) -> str {
+    let name = path_file_name(path) ?? fallback.clone()
+    if zonda.doc.is_blank(name) { return fallback.clone() }
     let bytes = std.bytes.of_str(name)
     for i in 1..bytes.len() {
         if bytes[bytes.len() - i] != 46u8 { continue }
@@ -75,6 +77,10 @@ pub fn plain_name(media: zonda.doc.SmartMedia) -> str {
         return if zonda.doc.is_blank(stem) { name } else { stem }
     }
     name
+}
+
+pub fn plain_name(media: zonda.doc.SmartMedia) -> str {
+    plain_stem(media.asset_path, media.id)
 }
 
 /// Why adding it now would do nothing, without working out what it would do.
@@ -93,7 +99,7 @@ pub fn reason_against(desk: zonda_ui.Desk, media: zonda.doc.SmartMedia, known: K
             }
         }
         .Timed { .. } => {
-            if media.kind == .Font { return .Some(.NeedsText) }
+            if media.kind == .Font { return if (try font_on_film_text(m.project, desk, comp_id, known)) is .Err(c) { .Some(c) } else { .None } }
             if known.unreadable || media.kind != .Image && !(media.duration is .Some(d) && d > zonda.time.ZERO) { return .Some(.Unreadable) }
             if media.kind == .Video && known.sound is .None { return .Some(.Reading) }
             .None
@@ -121,7 +127,7 @@ priv fn additions(desk: zonda_ui.Desk, media: zonda.doc.SmartMedia, known: Known
             if media.kind == .Font { return font_on_picked_text(m.project, desk, comp_id, page, known)? }
             [.AddLayer { composition_id: comp_id, page_id: page.id.clone(), layer: picture_layer(page, media, spot) }]
         }
-        .Timed { timeline } => in_reel(m.project, desk, comp_id, timeline, media, known, spot)?
+        .Timed { timeline } => if media.kind == .Font { font_on_film_text(m.project, desk, comp_id, known)? } else { in_reel(m.project, desk, comp_id, timeline, media, known, spot)? }
     }
 }
 
@@ -173,6 +179,16 @@ priv fn font_on_picked_text(project: zonda.doc.Project, desk: zonda_ui.Desk, com
         composition_id: comp_id.clone(), page_id: page.id.clone(), layer_id: layer.id.clone()
         content: .Some(.Text { text: text.clone(), language: language.clone(), style: zonda.doc.TextStyle { font_family: known.family.clone(), ..style.clone() } })
     }]
+}
+
+priv fn font_on_film_text(project: zonda.doc.Project, desk: zonda_ui.Desk, comp_id: str, known: Known) -> Vec<zonda.proto.Command> fails { CantPlace } {
+    let .Some(picked) = desk.selected_timeline_clip else { fail .NeedsText }
+    if picked.is_audio || picked.track_id != zonda_ui.panels.timeline.TEXT_TRACK_ID { fail .NeedsText }
+    let .Some(text) = zonda_ui.panels.timeline.find_text(project, comp_id, picked.clip_id) else { fail .NeedsText }
+    if text.locked { fail .TextLocked }
+    if known.family == "" { fail .Unreadable }
+    if text.font_variable is .Some(_) { fail .FontBound }
+    [.UpdateTimedText { composition_id: comp_id.clone(), text_id: text.id.clone(), style: .Some(zonda.doc.TextStyle { font_family: known.family.clone(), ..text.style.clone() }) }]
 }
 
 // ---- In a reel
@@ -242,7 +258,7 @@ priv fn in_reel(project: zonda.doc.Project, desk: zonda_ui.Desk, comp_id: str, t
         id: free_id("aclip-${media.id}", clips), name, media_id: media.id.clone(), timeline_in: start, duration, source_in: zonda.time.ZERO, playback_rate: one, gain: 1.0f32
     }
     for t in sounds {
-        if t.muted || !t.clips.all(|c| leaves_free(try c.timeline_range(), range)) { continue }
+        if t.muted || zonda.doc.is_guide_track(project, comp_id, t.id) || !t.clips.all(|c| leaves_free(try c.timeline_range(), range)) { continue }
         commands.push(.AddAudioClip { composition_id: comp_id.clone(), track_id: t.id.clone(), clip: move sound })
         return commands
     }

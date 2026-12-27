@@ -1,0 +1,1209 @@
+// Declarative Brand Kit plugin pack manifest, validation, logo path/symlink guards,
+// and atomic `zonda.proto.Command` / `Transaction` builders (ported from
+// `crates/zonda-plugin/src/brand_kit.rs`, strictly outside `zonda.doc` Core).
+namespace zonda.plugins
+
+/// Canonical plugin ID for Zonda's built-in Brand Kits pack.
+pub const BUILTIN_BRAND_KITS_PLUGIN_ID: str = "zonda.builtin.brand-kits"
+
+/// Canonical Brand Kit ID for Zonda Studio Ember.
+pub const BUILTIN_BRAND_KIT_STUDIO_ID: str = "zonda.brand.studio-ember"
+
+/// Canonical Brand Kit ID for Cobalt Signal.
+pub const BUILTIN_BRAND_KIT_COBALT_ID: str = "zonda.brand.cobalt-signal"
+
+/// Namespaced key under `Project.ext` and `Variable.ext` storing applied Brand Kit metadata.
+pub const BRAND_KIT_EXT_NAMESPACE: str = "zonda.brand_kit"
+
+/// Canonical Core `VariableId` bound to a Brand Kit's logo asset reference.
+pub const BRAND_KIT_LOGO_VARIABLE_ID: str = "asset.logo"
+
+/// Canonical Core `VariableId` bound to a Brand Kit's voice notes.
+pub const BRAND_KIT_VOICE_NOTES_VARIABLE_ID: str = "voice.notes"
+
+/// Maximum number of palette color entries allowed inside a single Brand Kit manifest.
+pub const MAX_BRAND_KIT_COLORS: u64 = 64u64
+
+/// Maximum number of typography font-family entries allowed inside a single Brand Kit manifest.
+pub const MAX_BRAND_KIT_FONTS: u64 = 32u64
+
+/// Maximum number of font-size scalar entries allowed inside a single Brand Kit manifest.
+pub const MAX_BRAND_KIT_FONT_SIZES: u64 = 32u64
+
+/// Maximum UTF-8 byte length allowed for a Brand Kit token segment (e.g. `"primary"`, `"heading"`).
+pub const MAX_BRAND_TOKEN_KEY_BYTES: u64 = 64u64
+
+/// Maximum UTF-8 byte length allowed for a Brand Kit `logo_path`.
+pub const MAX_BRAND_LOGO_PATH_BYTES: u64 = 512u64
+
+/// Maximum UTF-8 byte length allowed for Brand Kit `voice_notes` (16 KiB).
+pub const MAX_BRAND_VOICE_NOTES_BYTES: u64 = 16u64 * 1024u64
+
+const MAX_PACK_DIR_SLUG_BYTES: u64 = 48u64
+const PACK_DIR_HASH_HEX_LEN: u64 = 8u64
+
+/// Derives a deterministic, collision-free, filesystem-safe `<pack-dir>` name under
+/// `<project>/plugins/` from a validated Brand Kit identifier (`brand-kit-<slug>-<hash>`).
+pub fn brand_kit_pack_dir_name(id: str) -> str fails { PluginError } {
+    validate_bk_plugin_id(id, "brand_kit.id")?
+
+    let slug = std.bytes.Bytes.new()
+    let last_was_dash = false
+    for i in 0u64..id.len() {
+        if slug.len() >= MAX_PACK_DIR_SLUG_BYTES { break }
+        let b = id.byte(i)
+        let is_alnum = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if is_alnum {
+            slug.push_byte(ascii_lower(b))
+            last_was_dash = false
+        } else if b == '_' {
+            slug.push_byte('_')
+            last_was_dash = false
+        } else if !last_was_dash && slug.len() > 0u64 {
+            slug.push_byte('-')
+            last_was_dash = true
+        }
+    }
+    let raw_slug = slug.to_str() ?? ""
+    let start: u64 = 0u64
+    let end = raw_slug.len()
+    while start < end && raw_slug.byte(start) == '-' { start += 1u64 }
+    while end > start && raw_slug.byte(end - 1u64) == '-' { end -= 1u64 }
+    let safe_slug = if start >= end { "kit" } else { "${raw_slug[start..end]}" }
+
+    let digest = zonda.doc.sha256_bytes(std.bytes.of_str(id))
+    let short_hash = if digest.len() >= PACK_DIR_HASH_HEX_LEN {
+        "${digest[..PACK_DIR_HASH_HEX_LEN]}"
+    } else {
+        digest
+    }
+    "brand-kit-$safe_slug-$short_hash"
+}
+
+/// Declarative Brand Kit plugin pack manifest (strictly outside `zonda.doc` Core).
+@derive(Eq, Show)
+pub struct BrandKitManifest {
+    pub schema_version: u32
+    pub id: str
+    pub name: str
+    pub version: str
+    pub description: Option<str> = .None
+    pub palette: Map<str, zonda.doc.ColorRgba> = Map.new()
+    pub typography: Map<str, str> = Map.new()
+    pub font_sizes: Map<str, f32> = Map.new()
+    pub logo_path: Option<str> = .None
+    pub voice_notes: Option<str> = .None
+}
+
+/// Typed namespaced metadata persisted in `Project.ext["zonda.brand_kit"]`.
+@derive(Eq, Show)
+pub struct AppliedBrandKitMetadata {
+    pub brand_kit_id: str
+    pub plugin_id: str
+    pub name: str
+    pub version: str
+    pub palette: Map<str, zonda.doc.ColorRgba> = Map.new()
+    pub typography: Map<str, str> = Map.new()
+    pub font_sizes: Map<str, f32> = Map.new()
+    pub logo_path: Option<str> = .None
+    pub voice_notes: Option<str> = .None
+    pub bound_variables: Vec<str> = []
+}
+
+/// Resolved declarative Brand Kit pack entry paired with its owning plugin ID and winning tier.
+@derive(Eq, Show)
+pub struct ResolvedBrandKit {
+    pub brand_kit: BrandKitManifest
+    pub plugin_id: str
+    pub source: PluginSource
+    pub manifest_path: Option<str> = .None
+}
+
+/// Parses the built-in Brand Kit starter manifests from `zonda.data` (`zonda.brand.studio-ember`
+/// and `zonda.brand.cobalt-signal`), referencing bundled Liberation fonts and real bundled PNG logos.
+pub fn builtin_brand_kit_manifests() -> Vec<BrandKitManifest> fails { PluginError } {
+    let .Some(raw) = zonda.data.builtin("brand_kits") else {
+        fail .InvalidField { field: "brand_kits", reason: "missing built-in brand kits data" }
+    }
+    let r = zonda.doc.JsonReader.new(raw)
+    try { r.begin_array()? } catch { e => fail bk_doc_err(e) }
+    let out: Vec<BrandKitManifest> = []
+    let first = true
+    loop {
+        let more = try { r.next_elem(first)? } catch { e => fail bk_doc_err(e) }
+        if !more { break }
+        first = false
+        let kit = decode_brand_kit_manifest(mut r)?
+        kit.validate()?
+        out.push(move kit)
+    }
+    try { r.expect_eof()? } catch { e => fail bk_doc_err(e) }
+    out
+}
+
+/// Validates all Brand Kit fields, token bounds, color ranges, font names, logo path safety,
+/// and voice-note limits exhaustively.
+pub fn BrandKitManifest.validate(m: BrandKitManifest) fails { PluginError } {
+    if m.schema_version != zonda.presets.PLUGIN_MANIFEST_SCHEMA_VERSION {
+        fail .UnsupportedSchemaVersion {
+            found: m.schema_version,
+            expected: zonda.presets.PLUGIN_MANIFEST_SCHEMA_VERSION,
+        }
+    }
+    validate_bk_plugin_id(m.id, "brand_kit.id")?
+    validate_bk_label(m.name, "brand_kit.name")?
+    validate_bk_label(m.version, "brand_kit.version")?
+    if m.description is .Some(desc) && zonda.doc.contains_nul(desc) {
+        fail .InvalidField {
+            field: "brand_kit.description",
+            reason: "description cannot contain NUL bytes",
+        }
+    }
+    validate_palette(m.palette)?
+    validate_typography(m.typography)?
+    validate_font_sizes(m.font_sizes)?
+    if m.logo_path is .Some(logo) {
+        validate_brand_logo_path(logo)?
+    }
+    if m.voice_notes is .Some(notes) {
+        validate_voice_notes(notes)?
+    }
+    ()
+}
+
+/// Parses and validates an untrusted Brand Kit manifest byte slice using `PluginParseLimits.default()`.
+pub fn BrandKitManifest.from_json_bytes(bytes: [u8]) -> BrandKitManifest fails { PluginError } {
+    BrandKitManifest.from_json_bytes_with_limits(bytes, PluginParseLimits.default())?
+}
+
+/// Parses and validates an untrusted Brand Kit manifest byte slice with explicit pre-decode
+/// byte-size and JSON nesting-depth bounds.
+pub fn BrandKitManifest.from_json_bytes_with_limits(
+    bytes: [u8],
+    limits: PluginParseLimits,
+) -> BrandKitManifest fails { PluginError } {
+    if bytes.len() > limits.max_bytes {
+        fail .ManifestTooLarge { actual: bytes.len(), max: limits.max_bytes }
+    }
+    if !zonda.doc.check_json_depth(bytes, limits.max_depth) {
+        fail .NestingTooDeep { max_depth: limits.max_depth }
+    }
+    let text = match (try std.text.from_utf8_slice(bytes)) {
+        .Ok(s) => s,
+        .Err(_) => fail .InvalidUtf8 { valid_up_to: 0u64, detail: "invalid UTF-8 sequence" },
+    }
+    let r = zonda.doc.JsonReader.new(text)
+    let manifest = decode_brand_kit_manifest(mut r)?
+    try { r.expect_eof()? } catch { e => fail bk_doc_err(e) }
+    manifest.validate()?
+    manifest
+}
+
+/// Parses and validates an untrusted UTF-8 Brand Kit JSON string using `PluginParseLimits.default()`.
+pub fn BrandKitManifest.from_json_str(input: str) -> BrandKitManifest fails { PluginError } {
+    BrandKitManifest.from_json_bytes(std.bytes.of_str(input))?
+}
+
+/// Emits typed `zonda.proto.Command`s binding this Brand Kit's tokens onto Core `Variable`s
+/// and namespaced `Project.ext["zonda.brand_kit"]` without mutating `project`.
+pub fn BrandKitManifest.apply_commands(
+    m: BrandKitManifest,
+    plugin_id: str,
+    project: zonda.doc.Project,
+) -> Vec<zonda.proto.Command> fails { PluginError } {
+    m.validate()?
+    validate_bk_plugin_id(plugin_id, "plugin.id")?
+
+    let commands: Vec<zonda.proto.Command> = []
+    let bound_variables: Vec<str> = []
+    let touched_ids: Set<str> = Set.new()
+
+    for key in zonda.doc.sorted_keys(m.palette) {
+        let .Some(color) = m.palette.get_cloned(key) else { continue }
+        let var_id = brand_kit_color_variable_id(key)?
+        let display_name = "${m.name} Color ($key)"
+        let cmd = build_upsert_variable_command(
+            project,
+            var_id,
+            display_name,
+            .Color(color),
+            m.id,
+            plugin_id,
+            "palette.$key",
+        )?
+        bound_variables.push(var_id.as_str().clone())
+        let _ = touched_ids.insert(var_id.as_str().clone())
+        commands.push(move cmd)
+    }
+
+    for key in zonda.doc.sorted_keys(m.typography) {
+        let .Some(family) = m.typography.get_cloned(key) else { continue }
+        let var_id = brand_kit_font_variable_id(key)?
+        let display_name = "${m.name} Font ($key)"
+        let cmd = build_upsert_variable_command(
+            project,
+            var_id,
+            display_name,
+            .Font(family),
+            m.id,
+            plugin_id,
+            "typography.$key",
+        )?
+        bound_variables.push(var_id.as_str().clone())
+        let _ = touched_ids.insert(var_id.as_str().clone())
+        commands.push(move cmd)
+    }
+
+    for key in zonda.doc.sorted_keys(m.font_sizes) {
+        let .Some(size) = m.font_sizes.get_cloned(key) else { continue }
+        let var_id = brand_kit_font_size_variable_id(key)?
+        let display_name = "${m.name} Font Size ($key)"
+        let cmd = build_upsert_variable_command(
+            project,
+            var_id,
+            display_name,
+            .Scalar(size),
+            m.id,
+            plugin_id,
+            "font_size.$key",
+        )?
+        bound_variables.push(var_id.as_str().clone())
+        let _ = touched_ids.insert(var_id.as_str().clone())
+        commands.push(move cmd)
+    }
+
+    let logo_var_id = try { zonda.doc.VariableId.new(BRAND_KIT_LOGO_VARIABLE_ID)? } catch { e => fail .Doc(e) }
+    match m.logo_path {
+        .Some(logo) => {
+            let cmd = build_upsert_variable_command(
+                project,
+                logo_var_id,
+                "${m.name} Logo",
+                .String(logo.clone()),
+                m.id,
+                plugin_id,
+                "logo",
+            )?
+            bound_variables.push(logo_var_id.as_str().clone())
+            let _ = touched_ids.insert(logo_var_id.as_str().clone())
+            commands.push(move cmd)
+        },
+        .None => {
+            if project.variables.contains(BRAND_KIT_LOGO_VARIABLE_ID) {
+                let cmd = build_clear_and_detach_string_command(project, logo_var_id)?
+                let _ = touched_ids.insert(logo_var_id.as_str().clone())
+                commands.push(move cmd)
+            }
+        },
+    }
+
+    let voice_var_id = try { zonda.doc.VariableId.new(BRAND_KIT_VOICE_NOTES_VARIABLE_ID)? } catch { e => fail .Doc(e) }
+    match m.voice_notes {
+        .Some(notes) => {
+            let cmd = build_upsert_variable_command(
+                project,
+                voice_var_id,
+                "${m.name} Voice Notes",
+                .String(notes.clone()),
+                m.id,
+                plugin_id,
+                "voice_notes",
+            )?
+            bound_variables.push(voice_var_id.as_str().clone())
+            let _ = touched_ids.insert(voice_var_id.as_str().clone())
+            commands.push(move cmd)
+        },
+        .None => {
+            if project.variables.contains(BRAND_KIT_VOICE_NOTES_VARIABLE_ID) {
+                let cmd = build_clear_and_detach_string_command(project, voice_var_id)?
+                let _ = touched_ids.insert(voice_var_id.as_str().clone())
+                commands.push(move cmd)
+            }
+        },
+    }
+
+    // Detach any remaining tokens from a previously applied Brand Kit that this kit omits
+    // so stale `Variable.ext["zonda.brand_kit"]` ownership tags never linger after switching.
+    let stale_ids: Vec<str> = []
+    if (try read_applied_brand_kit(project)) is .Ok(.Some(prior)) {
+        for raw_id in prior.bound_variables {
+            if (try zonda.doc.VariableId.new(raw_id)) is .Ok(vid)
+                && !touched_ids.contains(vid.as_str())
+                && !stale_ids.contains(vid.as_str())
+            {
+                stale_ids.push(vid.as_str().clone())
+            }
+        }
+    }
+    for var_id in zonda.doc.sorted_keys(project.variables) {
+        if project.variables.get_view(var_id) is .Some(v) {
+            if v.ext.contains(BRAND_KIT_EXT_NAMESPACE)
+                && !touched_ids.contains(var_id)
+                && !stale_ids.contains(var_id)
+            {
+                stale_ids.push(var_id.clone())
+            }
+        }
+    }
+    stale_ids.sort()
+    for stale_key in stale_ids {
+        let .Some(existing) = project.variables.get_view(stale_key) else { continue }
+        if !existing.ext.contains(BRAND_KIT_EXT_NAMESPACE) { continue }
+        let cleaned_ext = existing.ext.clone()
+        let _ = cleaned_ext.remove(BRAND_KIT_EXT_NAMESPACE)
+        let stale_vid = try { zonda.doc.VariableId.new(stale_key)? } catch { e => fail .Doc(e) }
+        let cmd = zonda.proto.Command.SetVariable {
+            variable_id: stale_vid,
+            value: existing.value.clone(),
+            ext: .Some(move cleaned_ext),
+        }
+        try { cmd.validate()? } catch { e => fail .Proto(e) }
+        commands.push(move cmd)
+    }
+
+    let metadata = AppliedBrandKitMetadata {
+        brand_kit_id: m.id.clone(),
+        plugin_id: plugin_id.clone(),
+        name: m.name.clone(),
+        version: m.version.clone(),
+        palette: m.palette.clone(),
+        typography: m.typography.clone(),
+        font_sizes: m.font_sizes.clone(),
+        logo_path: m.logo_path.clone(),
+        voice_notes: m.voice_notes.clone(),
+        bound_variables,
+    }
+    metadata.validate()?
+
+    let w = std.json.Writer.new()
+    write_applied_brand_kit_metadata(metadata, mut w)
+    let ext_cmd = zonda.proto.Command.SetProjectExt {
+        r#namespace: BRAND_KIT_EXT_NAMESPACE.clone(),
+        value: .Some(w.finish()),
+    }
+    try { ext_cmd.validate()? } catch { e => fail .Proto(e) }
+    commands.push(move ext_cmd)
+
+    commands
+}
+
+/// Builds a validated atomic `zonda.proto.Transaction` applying this Brand Kit onto `project`.
+pub fn BrandKitManifest.build_apply_transaction(
+    m: BrandKitManifest,
+    plugin_id: str,
+    project: zonda.doc.Project,
+) -> zonda.proto.Transaction fails { PluginError } {
+    let commands = m.apply_commands(plugin_id, project)?
+    let label = "Apply Brand Kit ${m.id}"
+    try { zonda.proto.Transaction.new(label, commands)? } catch { e => fail .Proto(e) }
+}
+
+/// Validates all persisted Brand Kit metadata fields exhaustively.
+pub fn AppliedBrandKitMetadata.validate(meta: AppliedBrandKitMetadata) fails { PluginError } {
+    validate_bk_plugin_id(meta.brand_kit_id, "applied_brand_kit.brand_kit_id")?
+    validate_bk_plugin_id(meta.plugin_id, "applied_brand_kit.plugin_id")?
+    validate_bk_label(meta.name, "applied_brand_kit.name")?
+    validate_bk_label(meta.version, "applied_brand_kit.version")?
+    validate_palette(meta.palette)?
+    validate_typography(meta.typography)?
+    validate_font_sizes(meta.font_sizes)?
+    if meta.logo_path is .Some(logo) {
+        validate_brand_logo_path(logo)?
+    }
+    if meta.voice_notes is .Some(notes) {
+        validate_voice_notes(notes)?
+    }
+    let max_bound = MAX_BRAND_KIT_COLORS
+        .saturating_add(MAX_BRAND_KIT_FONTS)
+        .saturating_add(MAX_BRAND_KIT_FONT_SIZES)
+        .saturating_add(2u64)
+    if meta.bound_variables.len() > max_bound {
+        fail .InvalidField {
+            field: "applied_brand_kit.bound_variables",
+            reason: "bound_variables exceeds maximum Brand Kit token count",
+        }
+    }
+    for var_id in meta.bound_variables {
+        let _ = try { zonda.doc.VariableId.new(var_id)? } catch { e => fail .Doc(e) }
+    }
+    ()
+}
+
+/// Reads and validates the active Brand Kit metadata from `project.ext["zonda.brand_kit"]`.
+pub fn read_applied_brand_kit(
+    project: zonda.doc.Project,
+) -> Option<AppliedBrandKitMetadata> fails { PluginError } {
+    let .Some(raw) = project.ext.get_cloned(BRAND_KIT_EXT_NAMESPACE) else { return .None }
+    let r = zonda.doc.JsonReader.new(raw)
+    let parsed = decode_applied_brand_kit_metadata(mut r)?
+    try { r.expect_eof()? } catch { e => fail bk_doc_err(e) }
+    parsed.validate()?
+    .Some(move parsed)
+}
+
+/// Returns the canonical Core `VariableId` for a Brand Kit palette color key (`color.<key>`).
+pub fn brand_kit_color_variable_id(key: str) -> zonda.doc.VariableId fails { PluginError } {
+    validate_brand_token_key(key, "brand_kit.palette")?
+    try { zonda.doc.VariableId.new("color.$key")? } catch { e => fail .Doc(e) }
+}
+
+/// Returns the canonical Core `VariableId` for a Brand Kit typography font key (`font.<key>`).
+pub fn brand_kit_font_variable_id(key: str) -> zonda.doc.VariableId fails { PluginError } {
+    validate_brand_token_key(key, "brand_kit.typography")?
+    try { zonda.doc.VariableId.new("font.$key")? } catch { e => fail .Doc(e) }
+}
+
+/// Returns the canonical Core `VariableId` for a Brand Kit font-size key (`font_size.<key>`).
+pub fn brand_kit_font_size_variable_id(key: str) -> zonda.doc.VariableId fails { PluginError } {
+    validate_brand_token_key(key, "brand_kit.font_sizes")?
+    try { zonda.doc.VariableId.new("font_size.$key")? } catch { e => fail .Doc(e) }
+}
+
+/// Validates a relative Brand Kit `logo_path` against path traversal, absolute paths, backslashes,
+/// NUL/control bytes, and excessive length.
+pub fn validate_brand_logo_path(raw: str) fails { PluginError } {
+    if zonda.doc.is_blank(raw) {
+        fail .InvalidField {
+            field: "brand_kit.logo_path",
+            reason: "logo_path cannot be empty or whitespace",
+        }
+    }
+    if raw.len() > MAX_BRAND_LOGO_PATH_BYTES {
+        fail .InvalidField {
+            field: "brand_kit.logo_path",
+            reason: "logo_path exceeds maximum byte length",
+        }
+    }
+    if zonda.doc.contains_nul(raw) || bk_has_control(raw) {
+        fail .InvalidField {
+            field: "brand_kit.logo_path",
+            reason: "logo_path cannot contain NUL or control characters",
+        }
+    }
+    let has_drive = raw.len() >= 2u64 && raw.byte(1u64) == ':'
+    if raw.contains("\\") || raw.starts_with("/") || raw.starts_with("~") || has_drive {
+        fail .PathTraversal { path: raw.clone() }
+    }
+    if (try zonda.doc.validate_no_traversal_str(raw)) is .Err(_) {
+        fail .PathTraversal { path: raw.clone() }
+    }
+    let count: u64 = 0u64
+    for segment in raw.split("/") {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            fail .PathTraversal { path: raw.clone() }
+        }
+        count = count.saturating_add(1u64)
+    }
+    if count == 0u64 {
+        fail .PathTraversal { path: raw.clone() }
+    }
+    ()
+}
+
+/// Checks that if `logo_path` exists under `canonical_root`, neither the target nor any
+/// intermediate directory component is a symlink (escaping, dangling, or intra-root) and the
+/// target is a regular file.
+pub fn check_optional_logo_within_root(
+    canonical_root: str,
+    logo_path: str,
+) needs { std.sys.Fs } fails { PluginError } {
+    validate_brand_logo_path(logo_path)?
+
+    let cursor = canonical_root.clone()
+    for segment in logo_path.split("/") {
+        cursor = join_path(cursor, segment)
+        match (try std.sys.Fs.stat(cursor)) {
+            .Ok(st) => {
+                if st.kind is .Symlink {
+                    fail .PathTraversal { path: cursor }
+                }
+            },
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => return (),
+            .Err(std.sys.IoError { kind, .. }) => fail io_plugin_error(cursor, kind),
+        }
+    }
+
+    let resolved = match (try zonda.doc.canonicalize_existing(cursor)) {
+        .Ok(p) => p,
+        .Err(_) => fail .PathTraversal { path: cursor },
+    }
+    if !path_within(resolved, canonical_root) {
+        fail .PathTraversal { path: cursor }
+    }
+    if !path_is_file(resolved) {
+        fail .InvalidField {
+            field: "brand_kit.logo_path",
+            reason: "resolved logo_path must be a regular file",
+        }
+    }
+    ()
+}
+
+/// Strictly validates an optional project-relative `logo_path` against `root`:
+/// rejects path traversal, absolute paths, any symlink component along the path (escaping,
+/// dangling, or intra-project), and non-regular files when the target already exists.
+pub fn validate_optional_brand_logo_within_root(
+    root: str,
+    logo_path: str,
+) needs { std.sys.Fs } fails { PluginError } {
+    if (try zonda.doc.validate_no_traversal_str(root)) is .Err(_) {
+        fail .PathTraversal { path: root.clone() }
+    }
+    let canonical_root = match (try zonda.doc.canonicalize_existing(root)) {
+        .Ok(p) => p,
+        .Err(e) => fail .Doc(e),
+    }
+    check_optional_logo_within_root(canonical_root, logo_path)?
+    ()
+}
+
+/// Resolves an existing Brand Kit logo file strictly inside `root`, rejecting path traversal,
+/// dangling symlinks, symlink escapes, and non-regular files.
+pub fn resolve_brand_kit_logo_path(
+    root: str,
+    logo_path: str,
+) -> str needs { std.sys.Fs } fails { PluginError } {
+    validate_optional_brand_logo_within_root(root, logo_path)?
+    let canonical_root = match (try zonda.doc.canonicalize_existing(root)) {
+        .Ok(p) => p,
+        .Err(e) => fail .Doc(e),
+    }
+    let candidate = join_path(canonical_root, logo_path)
+    let canonical = match (try zonda.doc.canonicalize_existing(candidate)) {
+        .Ok(p) => p,
+        .Err(e) => fail .Doc(e),
+    }
+    if !path_within(canonical, canonical_root) {
+        fail .PathTraversal { path: canonical }
+    }
+    if !path_is_file(canonical) {
+        fail .InvalidField {
+            field: "brand_kit.logo_path",
+            reason: "resolved logo_path must be a regular file",
+        }
+    }
+    canonical
+}
+
+/// Parses a strict `#RRGGBB` or `#RRGGBBAA` hex sRGB color string into `ColorRgba`.
+pub fn parse_hex_color(input: str) -> zonda.doc.ColorRgba fails { PluginError } {
+    if !input.starts_with("#") {
+        fail .InvalidField {
+            field: "brand_kit.palette",
+            reason: "hex color must start with `#` (`#RRGGBB` or `#RRGGBBAA`)",
+        }
+    }
+    let hex_len = input.len() - 1u64
+    if hex_len != 6u64 && hex_len != 8u64 {
+        fail .InvalidField {
+            field: "brand_kit.palette",
+            reason: "hex color must be `#RRGGBB` or `#RRGGBBAA`",
+        }
+    }
+    let r = parse_hex_pair(input.byte(1u64), input.byte(2u64))?
+    let g = parse_hex_pair(input.byte(3u64), input.byte(4u64))?
+    let b = parse_hex_pair(input.byte(5u64), input.byte(6u64))?
+    let a = if hex_len == 8u64 {
+        parse_hex_pair(input.byte(7u64), input.byte(8u64))?
+    } else {
+        255u8
+    }
+    zonda.doc.ColorRgba.from_u8(r, g, b, a)
+}
+
+priv fn parse_hex_pair(hi: u8, lo: u8) -> u8 fails { PluginError } {
+    let h = hex_nibble(hi)?
+    let l = hex_nibble(lo)?
+    (h << 4u8) | l
+}
+
+priv fn hex_nibble(b: u8) -> u8 fails { PluginError } {
+    if b >= '0' && b <= '9' { return b - '0' }
+    if b >= 'a' && b <= 'f' { return b - 'a' + 10u8 }
+    if b >= 'A' && b <= 'F' { return b - 'A' + 10u8 }
+    fail .InvalidField {
+        field: "brand_kit.palette",
+        reason: "hex color contains non-hexadecimal characters",
+    }
+}
+
+priv fn validate_bk_plugin_id(id: str, field: str) fails { PluginError } {
+    try { zonda.presets.validate_plugin_identifier(id, field)? } catch { e => fail from_presets_error(e) }
+}
+
+priv fn validate_bk_label(val: str, field: str) fails { PluginError } {
+    try { zonda.doc.validate_label(val, field)? } catch { e => fail .Doc(e) }
+}
+
+priv fn validate_brand_token_key(key: str, field: str) fails { PluginError } {
+    try { zonda.doc.validate_identifier(key, field)? } catch { e => fail .Doc(e) }
+    if key.len() > MAX_BRAND_TOKEN_KEY_BYTES {
+        fail .InvalidField { field: field.clone(), reason: "brand kit token key exceeds maximum length" }
+    }
+    if key.contains(".") || bk_has_whitespace(key) {
+        fail .InvalidField { field: field.clone(), reason: "brand kit token key cannot contain dots or whitespace" }
+    }
+    ()
+}
+
+priv fn validate_palette(palette: Map<str, zonda.doc.ColorRgba>) fails { PluginError } {
+    if palette.is_empty() || palette.len() > MAX_BRAND_KIT_COLORS {
+        fail .InvalidField {
+            field: "brand_kit.palette",
+            reason: "palette must define between 1 and 64 color tokens",
+        }
+    }
+    for key in zonda.doc.sorted_keys(palette) {
+        let .Some(color) = palette.get_cloned(key) else { continue }
+        validate_brand_token_key(key, "brand_kit.palette")?
+        try { color.validate()? } catch { e => fail .Doc(e) }
+    }
+    ()
+}
+
+priv fn validate_typography(typography: Map<str, str>) fails { PluginError } {
+    if typography.len() > MAX_BRAND_KIT_FONTS {
+        fail .InvalidField {
+            field: "brand_kit.typography",
+            reason: "typography exceeds maximum allowed font tokens (32)",
+        }
+    }
+    for key in zonda.doc.sorted_keys(typography) {
+        let .Some(family) = typography.get_view(key) else { continue }
+        validate_brand_token_key(key, "brand_kit.typography")?
+        if zonda.doc.is_blank(family) {
+            fail .InvalidField {
+                field: "brand_kit.typography",
+                reason: "font family cannot be empty or whitespace",
+            }
+        }
+        if family.len() > zonda.doc.MAX_FONT_FAMILY_BYTES {
+            fail .InvalidField {
+                field: "brand_kit.typography",
+                reason: "font family exceeds maximum length",
+            }
+        }
+        if zonda.doc.contains_nul(family) || bk_has_control(family) {
+            fail .InvalidField {
+                field: "brand_kit.typography",
+                reason: "font family cannot contain NUL or control characters",
+            }
+        }
+    }
+    ()
+}
+
+priv fn validate_font_sizes(font_sizes: Map<str, f32>) fails { PluginError } {
+    if font_sizes.len() > MAX_BRAND_KIT_FONT_SIZES {
+        fail .InvalidField {
+            field: "brand_kit.font_sizes",
+            reason: "font_sizes exceeds maximum allowed entries (32)",
+        }
+    }
+    for key in zonda.doc.sorted_keys(font_sizes) {
+        let .Some(size) = font_sizes.get_cloned(key) else { continue }
+        validate_brand_token_key(key, "brand_kit.font_sizes")?
+        if !zonda.doc.is_finite_f32(size) || size < zonda.doc.MIN_FONT_SIZE || size > zonda.doc.MAX_FONT_SIZE {
+            fail .InvalidField {
+                field: "brand_kit.font_sizes",
+                reason: "font size must be finite and within [1.0, 1024.0]",
+            }
+        }
+    }
+    ()
+}
+
+priv fn validate_voice_notes(notes: str) fails { PluginError } {
+    if zonda.doc.is_blank(notes) {
+        fail .InvalidField {
+            field: "brand_kit.voice_notes",
+            reason: "voice_notes cannot be empty or whitespace when specified",
+        }
+    }
+    let cap = if MAX_BRAND_VOICE_NOTES_BYTES < zonda.doc.MAX_VARIABLE_STRING_BYTES {
+        MAX_BRAND_VOICE_NOTES_BYTES
+    } else {
+        zonda.doc.MAX_VARIABLE_STRING_BYTES
+    }
+    if notes.len() > cap {
+        fail .InvalidField {
+            field: "brand_kit.voice_notes",
+            reason: "voice_notes exceeds maximum allowed length (16 KiB)",
+        }
+    }
+    if zonda.doc.contains_nul(notes) {
+        fail .InvalidField {
+            field: "brand_kit.voice_notes",
+            reason: "voice_notes cannot contain NUL bytes",
+        }
+    }
+    ()
+}
+
+priv fn build_upsert_variable_command(
+    project: zonda.doc.Project,
+    variable_id: zonda.doc.VariableId,
+    display_name: str,
+    value: zonda.doc.VariableValue,
+    brand_kit_id: str,
+    plugin_id: str,
+    role: str,
+) -> zonda.proto.Command fails { PluginError } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("brand_kit_id", brand_kit_id)
+    w.field_str("plugin_id", plugin_id)
+    w.field_str("role", role)
+    w.end_object()
+    let brand_ext_entry = w.finish()
+
+    let cmd: zonda.proto.Command = match project.variables.get_view(variable_id.as_str()) {
+        .Some(existing) => {
+            let expected = value.value_type()
+            let actual = existing.value.value_type()
+            if actual != expected {
+                fail .VariableTypeMismatch {
+                    variable_id: variable_id.as_str().clone(),
+                    expected,
+                    actual,
+                }
+            }
+            let merged_ext = existing.ext.clone()
+            merged_ext.insert(BRAND_KIT_EXT_NAMESPACE.clone(), brand_ext_entry)
+            .SetVariable {
+                variable_id: variable_id.clone(),
+                value: value.clone(),
+                ext: .Some(move merged_ext),
+            }
+        },
+        .None => {
+            let ext: Map<str, str> = Map.new()
+            ext.insert(BRAND_KIT_EXT_NAMESPACE.clone(), brand_ext_entry)
+            .DefineVariable {
+                variable: zonda.doc.Variable {
+                    id: variable_id.clone(),
+                    name: .Some(display_name.clone()),
+                    value: value.clone(),
+                    ext,
+                },
+            }
+        },
+    }
+    try { cmd.validate()? } catch { e => fail .Proto(e) }
+    cmd
+}
+
+priv fn build_clear_and_detach_string_command(
+    project: zonda.doc.Project,
+    variable_id: zonda.doc.VariableId,
+) -> zonda.proto.Command fails { PluginError } {
+    let .Some(existing) = project.variables.get_view(variable_id.as_str()) else {
+        fail .InvalidField {
+            field: "brand_kit.variable",
+            reason: "expected existing string variable to clear",
+        }
+    }
+    let actual = existing.value.value_type()
+    if actual != .String {
+        fail .VariableTypeMismatch {
+            variable_id: variable_id.as_str().clone(),
+            expected: .String,
+            actual,
+        }
+    }
+    let cleaned_ext = existing.ext.clone()
+    let _ = cleaned_ext.remove(BRAND_KIT_EXT_NAMESPACE)
+    let cmd = zonda.proto.Command.SetVariable {
+        variable_id: variable_id.clone(),
+        value: .String(""),
+        ext: .Some(move cleaned_ext),
+    }
+    try { cmd.validate()? } catch { e => fail .Proto(e) }
+    cmd
+}
+
+// ---------------------------------------------------------------------------
+// Strict JSON decoders (deny unknown fields, reject duplicate keys, bounded)
+// ---------------------------------------------------------------------------
+
+pub fn decode_brand_kit_manifest(
+    mut r: zonda.doc.JsonReader,
+) -> BrandKitManifest fails { PluginError } {
+    try { r.begin_object()? } catch { e => fail bk_doc_err(e) }
+    let schema_version: Option<u32> = .None
+    let id: Option<str> = .None
+    let name: Option<str> = .None
+    let version: Option<str> = .None
+    let description: Option<str> = .None
+    let palette: Option<Map<str, zonda.doc.ColorRgba>> = .None
+    let typography: Map<str, str> = Map.new()
+    let font_sizes: Map<str, f32> = Map.new()
+    let logo_path: Option<str> = .None
+    let voice_notes: Option<str> = .None
+    let seen: Vec<str> = []
+    let first = true
+    loop {
+        let next = try { r.next_key(first)? } catch { e => fail bk_doc_err(e) }
+        let .Some(key) = next else { break }
+        first = false
+        if seen.contains(key) {
+            fail .MalformedJson { class: .Data, detail: "duplicate field `$key`" }
+        }
+        seen.push(key.clone())
+        match key {
+            "schema_version" => {
+                let v = try { r.read_u64()? } catch { e => fail bk_doc_err(e) }
+                if v > 4294967295u64 {
+                    fail .MalformedJson { class: .Data, detail: "schema_version overflows u32" }
+                }
+                schema_version = .Some(v.to_u32())
+            },
+            "id" => id = .Some(try { r.read_str()? } catch { e => fail bk_doc_err(e) }),
+            "name" => name = .Some(try { r.read_str()? } catch { e => fail bk_doc_err(e) }),
+            "version" => version = .Some(try { r.read_str()? } catch { e => fail bk_doc_err(e) }),
+            "description" => {
+                if !zonda.doc.doc_json_try_null(mut r) {
+                    description = .Some(try { r.read_str()? } catch { e => fail bk_doc_err(e) })
+                }
+            },
+            "palette" => palette = .Some(decode_brand_palette(mut r)?),
+            "typography" => {
+                if !zonda.doc.doc_json_try_null(mut r) {
+                    typography = decode_brand_typography(mut r)?
+                }
+            },
+            "font_sizes" => {
+                if !zonda.doc.doc_json_try_null(mut r) {
+                    font_sizes = decode_brand_font_sizes(mut r)?
+                }
+            },
+            "logo_path" => {
+                if !zonda.doc.doc_json_try_null(mut r) {
+                    logo_path = .Some(try { r.read_str()? } catch { e => fail bk_doc_err(e) })
+                }
+            },
+            "voice_notes" => {
+                if !zonda.doc.doc_json_try_null(mut r) {
+                    voice_notes = .Some(try { r.read_str()? } catch { e => fail bk_doc_err(e) })
+                }
+            },
+            _ => fail .MalformedJson {
+                class: .Data,
+                detail: "unknown field `$key`, expected one of `schema_version`, `id`, `name`, `version`, `description`, `palette`, `typography`, `font_sizes`, `logo_path`, `voice_notes`",
+            },
+        }
+    }
+    let .Some(sv) = schema_version else { fail .MalformedJson { class: .Data, detail: "missing field `schema_version`" } }
+    let .Some(kit_id) = id else { fail .MalformedJson { class: .Data, detail: "missing field `id`" } }
+    let .Some(kit_name) = name else { fail .MalformedJson { class: .Data, detail: "missing field `name`" } }
+    let .Some(kit_ver) = version else { fail .MalformedJson { class: .Data, detail: "missing field `version`" } }
+    let .Some(kit_pal) = palette else { fail .MalformedJson { class: .Data, detail: "missing field `palette`" } }
+    BrandKitManifest {
+        schema_version: sv,
+        id: kit_id,
+        name: kit_name,
+        version: kit_ver,
+        description,
+        palette: kit_pal,
+        typography,
+        font_sizes,
+        logo_path,
+        voice_notes,
+    }
+}
+
+priv fn decode_applied_brand_kit_metadata(
+    mut r: zonda.doc.JsonReader,
+) -> AppliedBrandKitMetadata fails { PluginError } {
+    try { r.begin_object()? } catch { e => fail bk_doc_err(e) }
+    let brand_kit_id: Option<str> = .None
+    let plugin_id: Option<str> = .None
+    let name: Option<str> = .None
+    let version: Option<str> = .None
+    let palette: Option<Map<str, zonda.doc.ColorRgba>> = .None
+    let typography: Map<str, str> = Map.new()
+    let font_sizes: Map<str, f32> = Map.new()
+    let logo_path: Option<str> = .None
+    let voice_notes: Option<str> = .None
+    let bound_variables: Option<Vec<str>> = .None
+    let seen: Vec<str> = []
+    let first = true
+    loop {
+        let next = try { r.next_key(first)? } catch { e => fail bk_doc_err(e) }
+        let .Some(key) = next else { break }
+        first = false
+        if seen.contains(key) {
+            fail .MalformedJson { class: .Data, detail: "duplicate field `$key`" }
+        }
+        seen.push(key.clone())
+        match key {
+            "brand_kit_id" => brand_kit_id = .Some(try { r.read_str()? } catch { e => fail bk_doc_err(e) }),
+            "plugin_id" => plugin_id = .Some(try { r.read_str()? } catch { e => fail bk_doc_err(e) }),
+            "name" => name = .Some(try { r.read_str()? } catch { e => fail bk_doc_err(e) }),
+            "version" => version = .Some(try { r.read_str()? } catch { e => fail bk_doc_err(e) }),
+            "palette" => palette = .Some(decode_brand_palette(mut r)?),
+            "typography" => {
+                if !zonda.doc.doc_json_try_null(mut r) {
+                    typography = decode_brand_typography(mut r)?
+                }
+            },
+            "font_sizes" => {
+                if !zonda.doc.doc_json_try_null(mut r) {
+                    font_sizes = decode_brand_font_sizes(mut r)?
+                }
+            },
+            "logo_path" => {
+                if !zonda.doc.doc_json_try_null(mut r) {
+                    logo_path = .Some(try { r.read_str()? } catch { e => fail bk_doc_err(e) })
+                }
+            },
+            "voice_notes" => {
+                if !zonda.doc.doc_json_try_null(mut r) {
+                    voice_notes = .Some(try { r.read_str()? } catch { e => fail bk_doc_err(e) })
+                }
+            },
+            "bound_variables" => {
+                try { r.begin_array()? } catch { e => fail bk_doc_err(e) }
+                let items: Vec<str> = []
+                let af = true
+                loop {
+                    let more = try { r.next_elem(af)? } catch { e => fail bk_doc_err(e) }
+                    if !more { break }
+                    af = false
+                    items.push(try { r.read_str()? } catch { e => fail bk_doc_err(e) })
+                }
+                bound_variables = .Some(move items)
+            },
+            _ => fail .MalformedJson { class: .Data, detail: "unknown field `$key` in applied brand kit metadata" },
+        }
+    }
+    let .Some(bk_id) = brand_kit_id else { fail .MalformedJson { class: .Data, detail: "missing field `brand_kit_id`" } }
+    let .Some(pid) = plugin_id else { fail .MalformedJson { class: .Data, detail: "missing field `plugin_id`" } }
+    let .Some(n) = name else { fail .MalformedJson { class: .Data, detail: "missing field `name`" } }
+    let .Some(ver) = version else { fail .MalformedJson { class: .Data, detail: "missing field `version`" } }
+    let .Some(pal) = palette else { fail .MalformedJson { class: .Data, detail: "missing field `palette`" } }
+    let .Some(bound) = bound_variables else { fail .MalformedJson { class: .Data, detail: "missing field `bound_variables`" } }
+    AppliedBrandKitMetadata {
+        brand_kit_id: bk_id,
+        plugin_id: pid,
+        name: n,
+        version: ver,
+        palette: pal,
+        typography,
+        font_sizes,
+        logo_path,
+        voice_notes,
+        bound_variables: bound,
+    }
+}
+
+priv fn decode_brand_palette(
+    mut r: zonda.doc.JsonReader,
+) -> Map<str, zonda.doc.ColorRgba> fails { PluginError } {
+    try { r.begin_object()? } catch { e => fail bk_doc_err(e) }
+    let map: Map<str, zonda.doc.ColorRgba> = Map.new()
+    let first = true
+    loop {
+        let next = try { r.next_key(first)? } catch { e => fail bk_doc_err(e) }
+        let .Some(key) = next else { break }
+        first = false
+        if map.len() >= MAX_BRAND_KIT_COLORS {
+            fail .MalformedJson {
+                class: .Data,
+                detail: "brand_kit.palette exceeds maximum allowed color entries (64)",
+            }
+        }
+        if map.contains(key) {
+            fail .MalformedJson {
+                class: .Data,
+                detail: "duplicate color key in brand_kit.palette",
+            }
+        }
+        let raw_val = try { r.read_raw_value()? } catch { e => fail bk_doc_err(e) }
+        let color = if raw_val.starts_with("\"") {
+            let sr = zonda.doc.JsonReader.new(raw_val)
+            let hex = try { sr.read_str()? } catch { e => fail bk_doc_err(e) }
+            try { sr.expect_eof()? } catch { e => fail bk_doc_err(e) }
+            parse_hex_color(hex)?
+        } else if raw_val.starts_with("{") {
+            let cr = zonda.doc.JsonReader.new(raw_val)
+            let c = try { zonda.doc.decode_color_rgba(mut cr)? } catch { e => fail bk_doc_err(e) }
+            try { cr.expect_eof()? } catch { e => fail bk_doc_err(e) }
+            c
+        } else {
+            fail .MalformedJson {
+                class: .Data,
+                detail: "expected ColorRgba object or `#RRGGBB[AA]` hex string in brand_kit.palette",
+            }
+        }
+        map.insert(move key, color)
+    }
+    map
+}
+
+priv fn decode_brand_typography(mut r: zonda.doc.JsonReader) -> Map<str, str> fails { PluginError } {
+    try { r.begin_object()? } catch { e => fail bk_doc_err(e) }
+    let map: Map<str, str> = Map.new()
+    let first = true
+    loop {
+        let next = try { r.next_key(first)? } catch { e => fail bk_doc_err(e) }
+        let .Some(key) = next else { break }
+        first = false
+        if map.len() >= MAX_BRAND_KIT_FONTS {
+            fail .InvalidField {
+                field: "brand_kit.typography",
+                reason: "typography exceeds maximum allowed font tokens (32)",
+            }
+        }
+        if map.contains(key) {
+            fail .MalformedJson { class: .Data, detail: "duplicate font key `$key` in brand_kit.typography" }
+        }
+        let family = try { r.read_str()? } catch { e => fail bk_doc_err(e) }
+        map.insert(move key, move family)
+    }
+    map
+}
+
+priv fn decode_brand_font_sizes(mut r: zonda.doc.JsonReader) -> Map<str, f32> fails { PluginError } {
+    try { r.begin_object()? } catch { e => fail bk_doc_err(e) }
+    let map: Map<str, f32> = Map.new()
+    let first = true
+    loop {
+        let next = try { r.next_key(first)? } catch { e => fail bk_doc_err(e) }
+        let .Some(key) = next else { break }
+        first = false
+        if map.len() >= MAX_BRAND_KIT_FONT_SIZES {
+            fail .InvalidField {
+                field: "brand_kit.font_sizes",
+                reason: "font_sizes exceeds maximum allowed entries (32)",
+            }
+        }
+        if map.contains(key) {
+            fail .MalformedJson { class: .Data, detail: "duplicate key `$key` in brand_kit.font_sizes" }
+        }
+        let val = try { r.read_f32()? } catch { e => fail bk_doc_err(e) }
+        map.insert(move key, val)
+    }
+    map
+}
+
+priv fn bk_doc_err(e: zonda.doc.DocError) -> PluginError {
+    match e {
+        .MalformedJson { class, detail } => .MalformedJson { class, detail: detail.clone() },
+        .NestingTooDeep { max_depth } => .NestingTooDeep { max_depth },
+        .FileTooLarge { actual, max } => .ManifestTooLarge { actual, max },
+        .PathTraversal { path } => .PathTraversal { path: path.clone() },
+        other => .Doc(other.clone()),
+    }
+}
+
+priv fn bk_has_control(s: str) -> bool {
+    for ch in s.chars() {
+        if ch <= 0x1Fu32 || (ch >= 0x7Fu32 && ch <= 0x9Fu32) { return true }
+    }
+    false
+}
+
+priv fn bk_has_whitespace(s: str) -> bool {
+    for ch in s.chars() {
+        if ch == 0x20u32 || (ch >= 0x09u32 && ch <= 0x0Du32) || ch == 0x85u32 || ch == 0xA0u32
+            || ch == 0x1680u32 || (ch >= 0x2000u32 && ch <= 0x200Au32)
+            || ch == 0x2028u32 || ch == 0x2029u32 || ch == 0x202Fu32 || ch == 0x205Fu32 || ch == 0x3000u32
+        {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Canonical compact JSON writers matching Rust serde_json field order
+// ---------------------------------------------------------------------------
+
+/// Encodes `BrandKitManifest` to canonical compact JSON.
+pub fn write_brand_kit_manifest(m: BrandKitManifest, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_u64("schema_version", m.schema_version.to_u64())
+    w.field_str("id", m.id)
+    w.field_str("name", m.name)
+    w.field_str("version", m.version)
+    if m.description is .Some(desc) { w.field_str("description", desc) }
+    w.key("palette")
+    w.begin_object()
+    for key in zonda.doc.sorted_keys(m.palette) {
+        let .Some(c) = m.palette.get_cloned(key) else { continue }
+        w.key(key)
+        zonda.doc.write_color_rgba(c, mut w)
+    }
+    w.end_object()
+    w.key("typography")
+    w.begin_object()
+    for key in zonda.doc.sorted_keys(m.typography) {
+        let .Some(fam) = m.typography.get_view(key) else { continue }
+        w.field_str(key, fam)
+    }
+    w.end_object()
+    if !m.font_sizes.is_empty() {
+        w.key("font_sizes")
+        w.begin_object()
+        for key in zonda.doc.sorted_keys(m.font_sizes) {
+            let .Some(sz) = m.font_sizes.get_cloned(key) else { continue }
+            w.field_f32(key, sz)
+        }
+        w.end_object()
+    }
+    if m.logo_path is .Some(logo) { w.field_str("logo_path", logo) }
+    if m.voice_notes is .Some(notes) { w.field_str("voice_notes", notes) }
+    w.end_object()
+}
+
+/// Encodes `AppliedBrandKitMetadata` to canonical compact JSON.
+pub fn write_applied_brand_kit_metadata(meta: AppliedBrandKitMetadata, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("brand_kit_id", meta.brand_kit_id)
+    w.field_str("plugin_id", meta.plugin_id)
+    w.field_str("name", meta.name)
+    w.field_str("version", meta.version)
+    w.key("palette")
+    w.begin_object()
+    for key in zonda.doc.sorted_keys(meta.palette) {
+        let .Some(c) = meta.palette.get_cloned(key) else { continue }
+        w.key(key)
+        zonda.doc.write_color_rgba(c, mut w)
+    }
+    w.end_object()
+    w.key("typography")
+    w.begin_object()
+    for key in zonda.doc.sorted_keys(meta.typography) {
+        let .Some(fam) = meta.typography.get_view(key) else { continue }
+        w.field_str(key, fam)
+    }
+    w.end_object()
+    if !meta.font_sizes.is_empty() {
+        w.key("font_sizes")
+        w.begin_object()
+        for key in zonda.doc.sorted_keys(meta.font_sizes) {
+            let .Some(sz) = meta.font_sizes.get_cloned(key) else { continue }
+            w.field_f32(key, sz)
+        }
+        w.end_object()
+    }
+    if meta.logo_path is .Some(logo) { w.field_str("logo_path", logo) }
+    if meta.voice_notes is .Some(notes) { w.field_str("voice_notes", notes) }
+    w.key("bound_variables")
+    w.begin_array()
+    for var_id in meta.bound_variables { w.str(var_id) }
+    w.end_array()
+    w.end_object()
+}
+
+/// Encodes `ResolvedBrandKit` to canonical compact JSON matching Rust `serde_json`.
+pub fn write_resolved_brand_kit(r: ResolvedBrandKit, mut w: std.json.Writer) {
+    w.begin_object()
+    w.key("brand_kit")
+    write_brand_kit_manifest(r.brand_kit, mut w)
+    w.field_str("plugin_id", r.plugin_id)
+    w.field_str("source", r.source.as_str())
+    if r.manifest_path is .Some(path) { w.field_str("manifest_path", path) }
+    w.end_object()
+}

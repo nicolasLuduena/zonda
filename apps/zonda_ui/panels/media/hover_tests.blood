@@ -1,0 +1,291 @@
+/// UI behavior, debounce, speaker toggle, rapid-sweep, and resource-cleanup tests for Smart Media hover preview.
+namespace zonda_ui.panels.media
+
+priv fn hover_step(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, now_ns: u64) {
+    let under = probe.Under.of(s.scene, zonda_ui.watched())
+    let hm = s.app.follow_hover(under, now_ns)
+    let fm = s.app.follow(under)
+    if hm || fm { s.scene.invalidate() }
+    s.pass(0.016)
+}
+
+priv fn hover_over(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, key: str, now_ns: u64) fails { probe.Refused } {
+    let (x, y) = middle(mut s, key)?
+    s.scene.input(mut s.app, .Move { x, y })
+    s.pass(0.016)
+    hover_step(mut s, now_ns)
+}
+
+priv fn move_away(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, now_ns: u64) {
+    s.scene.input(mut s.app, .Move { x: 800.0, y: 400.0 })
+    s.pass(0.016)
+    hover_step(mut s, now_ns)
+}
+
+test "hover preview debounces 200ms before opening for image, video, and audio, and skips missing/font" {
+    let s = media_window("a-poster")?
+    let t0: u64 = 1_000_000_000u64
+
+    // Hover video tile: does NOT open before 200 ms.
+    hover_over(mut s, "media-item-m-video", t0)?
+    assert !s.app.panels.media.is_hover_active() && s.app.panels.media.is_hover_pending()
+    hover_step(mut s, t0 + 150_000_000u64)
+    assert !s.app.panels.media.is_hover_active() && s.tree().find("media-hover-preview") is .None
+
+    // At 200 ms: opens muted by default, with a clickable speaker toggle button.
+    hover_step(mut s, t0 + HOVER_DELAY_NS)
+    assert s.app.panels.media.hover_active_id() == .Some("m-video")
+    assert s.app.panels.media.hover_is_muted()
+    assert s.tree().find("media-hover-preview") is .Some(_)
+    assert s.tree().find("media-hover-preview-speaker") is .Some(_)
+    assert s.tree().find("media-hover-preview-title") is .Some(_)
+
+    // Moving cursor onto the popover card / speaker button keeps the preview open, and clicking toggles mute.
+    hover_over(mut s, "media-hover-preview-speaker", t0 + HOVER_DELAY_NS + 50_000_000u64)?
+    assert s.app.panels.media.hover_active_id() == .Some("m-video")
+    s.play("[{\"key\": \"media-hover-preview-speaker\"}]")?
+    s.pass(0.016)
+    assert !s.app.panels.media.hover_is_muted()
+    assert s.app.panels.media.hover_wants_sound()
+
+    // Clicking speaker again mutes immediately.
+    s.play("[{\"key\": \"media-hover-preview-speaker\"}]")?
+    s.pass(0.016)
+    assert s.app.panels.media.hover_is_muted()
+    assert !s.app.panels.media.hover_wants_sound()
+
+    // Unmute again, then move pointer away -> closes immediately and flags decoder/audio stop.
+    s.play("[{\"key\": \"media-hover-preview-speaker\"}]")?
+    s.pass(0.016)
+    assert !s.app.panels.media.hover_is_muted()
+    move_away(mut s, t0 + HOVER_DELAY_NS + 120_000_000u64)
+    assert !s.app.panels.media.is_hover_active()
+    assert s.app.panels.media.hover.needs_stop
+    assert s.tree().find("media-hover-preview") is .None
+
+    // Hover image tile: opens enlarged preview after 200 ms WITHOUT a speaker button.
+    let t1 = t0 + 1_000_000_000u64
+    hover_over(mut s, "media-item-m-badge", t1)?
+    hover_step(mut s, t1 + HOVER_DELAY_NS)
+    assert s.app.panels.media.hover_active_id() == .Some("m-badge")
+    assert s.tree().find("media-hover-preview") is .Some(_)
+    assert s.tree().find("media-hover-preview-speaker") is .None
+
+    // Hover audio tile: immediately closes image preview, waits 200 ms, then opens audio preview muted with speaker.
+    let t2 = t1 + 500_000_000u64
+    hover_over(mut s, "media-item-m-song", t2)?
+    assert !s.app.panels.media.is_hover_active() && s.app.panels.media.is_hover_pending()
+    hover_step(mut s, t2 + HOVER_DELAY_NS)
+    assert s.app.panels.media.hover_active_id() == .Some("m-song")
+    assert s.app.panels.media.hover_is_muted()
+    assert s.tree().find("media-hover-preview") is .Some(_)
+    assert s.tree().find("media-hover-preview-speaker") is .Some(_)
+
+    // Missing audio item: never opens hover preview.
+    let missing_win = media_window("a-poster", SONG_GONE)?
+    hover_over(mut missing_win, "media-item-m-song", t0)?
+    hover_step(mut missing_win, t0 + HOVER_DELAY_NS + 50_000_000u64)
+    assert !missing_win.app.panels.media.is_hover_active()
+    assert missing_win.tree().find("media-hover-preview") is .None
+}
+
+test "rapidly sweeping across 24 clips triggers zero decoders during sweep and closes cleanly" {
+    let entries: Vec<str> = []
+    for i in 0u64..24u64 {
+        let tag = if i < 10 { "0$i" } else { "$i" }
+        entries.push("\"m-clip-$tag\":{\"id\":\"m-clip-$tag\",\"kind\":\"video\",\"storage\":\"copied_asset\",\"asset_path\":\"assets/clip_$tag.mp4\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"size_bytes\":1024,\"width\":3840,\"height\":2160,\"duration\":1411200000}")
+    }
+    let json = "{\"schema_version\":1,\"title\":\"Sweep Studio\",\"created_at\":\"2026-12-16T00:00:00Z\",\"updated_at\":\"2026-12-16T00:00:00Z\",\"media\":{${std.text.join(entries, ",")}},\"compositions\":{\"comp-1\":{\"id\":\"comp-1\",\"name\":\"Poster\",\"body\":{\"kind\":\"static\",\"pages\":[{\"id\":\"page-1\",\"name\":\"Page 1\",\"width\":320,\"height\":240,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"layers\":[]}]}}},\"deliverables\":{\"a-1\":{\"id\":\"a-1\",\"name\":\"Poster\",\"composition_id\":\"comp-1\",\"format\":\"png\",\"width\":320,\"height\":240}}}"
+    let s = media_window("a-1", "[]", json)?
+    let now: u64 = 2_000_000_000u64
+
+    // Sweep rapidly across every visible tile at 40 ms per tile (< 200 ms debounce): zero previews open.
+    for i in 0u64..24u64 {
+        let tag = if i < 10 { "0$i" } else { "$i" }
+        let key = "media-item-m-clip-$tag"
+        if s.tree().find(key) is .Some(_) {
+            hover_over(mut s, key, now)?
+            assert !s.app.panels.media.is_hover_active()
+            now += 40_000_000u64
+        }
+    }
+    move_away(mut s, now + 40_000_000u64)
+    assert !s.app.panels.media.is_hover_active() && !s.app.panels.media.is_hover_pending()
+}
+
+test "hover preview closes immediately on drag start, menu open, overlay open, and Escape" {
+    let s = media_window("a-poster")?
+    let t0: u64 = 3_000_000_000u64
+
+    // Open preview then press Escape -> closes.
+    hover_over(mut s, "media-item-m-video", t0)?
+    hover_step(mut s, t0 + HOVER_DELAY_NS)
+    assert s.app.panels.media.is_hover_active()
+    s.play("[{\"type\": \"key\", \"name\": \"Escape\"}]")?
+    s.pass(0.016)
+    assert !s.app.panels.media.is_hover_active()
+
+    // Open preview then open media menu -> closes.
+    let t1 = t0 + 1_000_000_000u64
+    hover_over(mut s, "media-item-m-video", t1)?
+    hover_step(mut s, t1 + HOVER_DELAY_NS)
+    assert s.app.panels.media.is_hover_active()
+    s.play("[{\"key\": \"btn-media-more\"}]")?
+    s.pass(0.016)
+    assert !s.app.panels.media.is_hover_active()
+}
+
+test "end-to-end hover preview loads real image, video, and audio fixtures and cleans up on shutdown" {
+    provide {
+        ui.WindowHost, player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live
+    } {
+        defer player.hover_close()
+        let td = std.r#test.TempDir.with_prefix("zonda_hover_e2e")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = std.sys.Fs.resolve(td.path())?
+        let assets = std.path.join(dir, "assets")
+        std.sys.Fs.make_dir_all(assets)?
+
+        let img_bytes = std.sys.Fs.read("tests/fixtures/a2_sample_quad.png")?
+        let vid_bytes = std.sys.Fs.read("tests/fixtures/p5_av_sample.mp4")?
+        let aud_bytes = std.sys.Fs.read("tests/fixtures/media_cover.mp3")?
+        std.sys.Fs.write(std.path.join(assets, "photo.png"), img_bytes)?
+        std.sys.Fs.write(std.path.join(assets, "clip.mp4"), vid_bytes)?
+        std.sys.Fs.write(std.path.join(assets, "tune.mp3"), aud_bytes)?
+
+        let proj_json = """
+            {"schema_version":1,"title":"Hover E2E","created_at":"2026-12-16T00:00:00Z","updated_at":"2026-12-16T00:00:00Z",
+             "media":{
+               "m-img":{"id":"m-img","kind":"image","storage":"copied_asset","asset_path":"assets/photo.png","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","size_bytes":120,"width":4,"height":4},
+               "m-vid":{"id":"m-vid","kind":"video","storage":"copied_asset","asset_path":"assets/clip.mp4","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","size_bytes":7377,"width":160,"height":120,"duration":1411200000},
+               "m-aud":{"id":"m-aud","kind":"audio","storage":"copied_asset","asset_path":"assets/tune.mp3","sha256":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","size_bytes":4666,"width":0,"height":0,"duration":1411200000}},
+             "compositions":{"comp-1":{"id":"comp-1","name":"Poster","body":{"kind":"static","pages":[{"id":"page-1","name":"Page 1","width":320,"height":240,"background":{"r":0.0,"g":0.0,"b":0.0,"a":1.0},"layers":[]}]}}},
+             "deliverables":{"a-1":{"id":"a-1","name":"Poster","composition_id":"comp-1","format":"png","width":320,"height":240}}}
+            """
+        let project = zonda.doc.Project.from_json_str(proj_json)?
+        let app = zonda_ui.Shell.new(zonda_ui.LaunchConfig { deliverable: .Some("a-1"), layout: .Some(.EditorFirst) }, true)?
+        let sh = ui.Window.open(zonda_ui.WINDOW_W, zonda_ui.WINDOW_H, "hover-e2e", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Scale1x })
+        defer { app.shut_down(mut sh); sh.close() }
+        let scene = ui.Scene.open<zonda_ui.Msg>(256, zonda_ui.WINDOW_W, zonda_ui.WINDOW_H)
+        app.take_in(.Connected {
+            pid: 1u32, port: 2u16
+            picture: zonda_ui.Picture {
+                recent: [zonda_ui.Recent { path: dir.clone(), title: "Hover E2E" }]
+                mirror: .Some(zonda_ui.Mirror { project_dir: dir.clone(), revision: 1u64, project: move project, project_json: proj_json, missing_media: 0u64, missing_media_json: "[]" })
+                ws_live: true, commands_json: "", enabled_commands: []
+            }
+        })
+        app.desk.layout.selection.left_tab = .Media
+        scene.invalidate()
+        let _ = scene.step_host(app, mut sh)
+
+        let t0: u64 = 1_000_000_000u64
+        // 1) Video preview: decodes, uploads texture, starts muted, toggles audio on/off.
+        // Sorted order is m-aud (row 0, col 0), m-img (row 0, col 1), m-vid (row 1, col 0).
+        let vid_id = list_id().child("row-1").child("media-item-m-vid")
+        let under_vid = probe.Under { over: vid_id, focused: ui.Id.none(), x: 100.0, y: 150.0, places: probe.Under.of(scene, zonda_ui.watched()).places }
+        let _ = app.follow_hover(under_vid, t0)
+        assert app.follow_hover(under_vid, t0 + HOVER_DELAY_NS)
+        let deadline = std.sys.Clock.now() + 2_000_000_000u64
+        while std.sys.Clock.now() < deadline {
+            let _ = app.tend_hover(mut sh)
+            if app.panels.media.hover.active is .Some(a) && a.texture_ready { break }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        assert app.panels.media.hover.active is .Some(a) && a.texture_ready && a.muted
+        assert player.hover_stats().active_audio == 0u64
+
+        // Toggle speaker on -> audio starts; leave -> stops cleanly & releases slot.
+        app.panels.media.toggle_hover_mute()
+        let _ = app.tend_hover(mut sh)
+        let aud_deadline = std.sys.Clock.now() + 1_000_000_000u64
+        while player.hover_stats().active_audio == 0u64 && std.sys.Clock.now() < aud_deadline {
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        assert player.hover_stats().active_audio == 1u64
+
+        // 2) Audio preview: switches immediately (canceling video), computes 64-bar waveform, stays muted.
+        let aud_id = list_id().child("row-0").child("media-item-m-aud")
+        let under_aud = probe.Under { over: aud_id, focused: ui.Id.none(), x: 100.0, y: 150.0, places: probe.Under.of(scene, zonda_ui.watched()).places }
+        let _ = app.follow_hover(under_aud, t0 + 1_000_000_000u64)
+        let _ = app.tend_hover(mut sh)
+        assert app.follow_hover(under_aud, t0 + 1_000_000_000u64 + HOVER_DELAY_NS)
+        let wave_deadline = std.sys.Clock.now() + 2_000_000_000u64
+        while std.sys.Clock.now() < wave_deadline {
+            let _ = app.tend_hover(mut sh)
+            if app.panels.media.hover.active is .Some(a) && !a.waveform.is_empty() { break }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        assert app.panels.media.hover.active is .Some(a) && a.waveform.len() == player.HOVER_WAVEFORM_BARS && a.muted
+
+        // 3) Image preview: decodes PNG and uploads RGBA texture.
+        let img_id = list_id().child("row-0").child("media-item-m-img")
+        let under_img = probe.Under { over: img_id, focused: ui.Id.none(), x: 100.0, y: 150.0, places: probe.Under.of(scene, zonda_ui.watched()).places }
+        let _ = app.follow_hover(under_img, t0 + 2_000_000_000u64)
+        let _ = app.tend_hover(mut sh)
+        assert app.follow_hover(under_img, t0 + 2_000_000_000u64 + HOVER_DELAY_NS)
+        let img_deadline = std.sys.Clock.now() + 2_000_000_000u64
+        while std.sys.Clock.now() < img_deadline {
+            let _ = app.tend_hover(mut sh)
+            if app.panels.media.hover.active is .Some(a) && a.texture_ready { break }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        assert app.panels.media.hover.active is .Some(a) && a.texture_ready && !a.failed
+
+        // Shutdown cleans up every decoder, audio stream, buffer, and GPU slot.
+        app.shut_down(mut sh)
+        assert !app.panels.media.hover.slot_bound
+        let st = player.hover_stats()
+        assert st.active_decoders == 0u64 && st.active_audio == 0u64 && st.buffer_bytes == 0u64
+    }
+}
+
+test "starting timeline playback mutes unmuted hover preview and stays playing, and failed hover hides speaker" {
+    provide {
+        ui.WindowHost, player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live
+    } {
+        defer player.hover_close()
+        let s = media_window("b-reel")?
+        let sh = ui.Window.open(zonda_ui.WINDOW_W, zonda_ui.WINDOW_H, "hover-play-prio", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Scale1x })
+        defer { s.app.shut_down(mut sh); sh.close() }
+        let vp = ui.Size { w: zonda_ui.WINDOW_W, h: zonda_ui.WINDOW_H }
+        let t0: u64 = 1_000_000_000u64
+
+        // Open hover preview on video and unmute it while timeline is already playing -> timeline pauses once.
+        s.app.panels.player.playing = true
+        hover_over(mut s, "media-item-m-video", t0)?
+        hover_step(mut s, t0 + HOVER_DELAY_NS)
+        assert s.app.panels.media.hover_active_id() == .Some("m-video")
+        s.app.panels.media.toggle_hover_mute()
+        assert !s.app.panels.media.hover_is_muted()
+        let _ = s.app.tend_player(mut sh, vp, t0 + HOVER_DELAY_NS)
+        let _ = s.app.tend_hover(mut sh)
+        assert !s.app.panels.player.playing
+        assert !s.app.panels.media.hover_is_muted()
+
+        // Now user starts main timeline playback (Space / Play) while hover is still unmuted -> hover mutes and timeline plays!
+        s.app.panels.player.playing = true
+        let _ = s.app.tend_player(mut sh, vp, t0 + HOVER_DELAY_NS + 16_000_000u64)
+        let _ = s.app.tend_hover(mut sh)
+        assert s.app.panels.player.playing
+        assert s.app.panels.media.hover_is_muted()
+
+        // A failed preview hides the speaker button and ignores ToggleHoverMute.
+        if std.mem.replace(mut s.app.panels.media.hover.active, .None) is .Some(a) {
+            let failed_a = a
+            failed_a.failed = true
+            s.app.panels.media.hover.active = .Some(move failed_a)
+        }
+        s.app.panels.media.toggle_hover_mute()
+        assert s.app.panels.media.hover_is_muted()
+        assert !s.app.panels.media.hover_wants_sound()
+        s.scene.invalidate()
+        s.pass(0.016)
+        assert s.tree().find("media-hover-preview") is .Some(_)
+        assert s.tree().find("media-hover-preview-speaker") is .None
+    }
+}

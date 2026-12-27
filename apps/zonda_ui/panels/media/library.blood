@@ -1,0 +1,440 @@
+/// Ready-made Library UI state, daemon wire codecs, local case-/accent-insensitive search
+/// filtering, thumbnail path tracking, placement payload builder, and "About this item" model.
+///
+/// Kept strictly free of direct network calls and engine/daemon imports (UI asks only `zondad`).
+namespace zonda_ui.panels.media
+
+pub const TAG_LIBRARY_INDEX: str = "media-library-index"
+pub const TAG_LIBRARY_THUMB_PREFIX: str = "media-library-thumb-"
+
+/// Maximum concurrent thumbnail fetches requested from `zondad` while scrolling.
+priv const MAX_IN_FLIGHT_THUMBS: u64 = 4
+
+/// Precomputed UI view model for a single Library photo item (built once on index load).
+@derive(Eq, Show)
+pub struct LibraryEntry {
+    pub item: zonda.doc.LibraryPhotoItem
+    pub haystack: str
+    pub shot_id: str
+    pub description: str
+    pub key_item: str
+    pub key_name: str
+    pub key_meta: str
+    pub key_about: str
+}
+
+/// Read-only licence & attribution details shown in the "About this item" popover.
+pub struct LibraryAbout {
+    pub owner_prefix: str
+    pub title: str
+    pub author: str
+    pub source_page: str
+    pub licence: str
+    pub licence_page: str
+    pub date_checked: str
+    pub anchor: ui.Rect
+}
+
+/// Precomputed local search filter indices into `State.listed` and `State.library.entries`.
+@derive(Eq, Show)
+pub struct FilteredMedia {
+    pub own_indices: Vec<u64> = []
+    pub library_indices: Vec<u64> = []
+}
+
+/// Client-side state for the Library section of the Media tab.
+pub struct LibraryState {
+    /// True once `zondad` reports a configured Library host (false keeps the section hidden).
+    pub configured: bool = false
+    /// True while a `GET /v1/library/index` request is currently in flight.
+    pub loading_index: bool = false
+    pub offline: bool = false
+    pub error_code: Option<str> = .None
+    pub entries: Vec<LibraryEntry> = []
+    /// Map from thumbnail `sha256` -> canonical local file path in the user's cache folder.
+    pub thumb_paths: Map<str, str> = Map.new()
+    /// Item ids whose thumbnails have been requested in this session.
+    pub thumb_requested: Set<str> = Set.new()
+    pub thumbs_in_flight: u64 = 0
+    /// Library item currently being downloaded/added by `zondad`, if any.
+    pub adding_item_id: Option<str> = .None
+    /// Open "About this item" popover, if any.
+    pub about: Option<LibraryAbout> = .None
+}
+
+/// Decoded payload of `GET /v1/library/index`.
+@derive(Eq, Show)
+pub struct LibraryIndexReply {
+    pub configured: bool
+    pub offline: bool
+    pub error_code: Option<str> = .None
+    pub error: Option<str> = .None
+    pub items: Vec<zonda.doc.LibraryPhotoItem> = []
+    pub cached_thumbs: Map<str, str> = Map.new()
+}
+
+/// Decoded payload of `POST /v1/library/thumbnail`.
+@derive(Eq, Show)
+pub struct LibraryThumbnailReply {
+    pub item_id: str
+    pub sha256: str
+    pub path: str
+    pub cached: bool
+}
+
+/// Decoded payload of `POST /v1/library/add`.
+@derive(Eq, Show)
+pub struct LibraryAddReply {
+    pub project_dir: str
+    pub item_id: str
+    pub media_id: str
+    pub reused: bool
+    pub revision: u64
+}
+
+/// Maps a Library daemon error code or message to its localized Fluent key (one plain sentence).
+pub fn library_error_key(code_or_reason: str) -> str {
+    let lower = std.text.ascii_lower_str(code_or_reason)
+    if lower == "needs_internet" || lower.contains("needs internet") || lower.contains("timed out") || lower.contains("connection refused") {
+        return "media-library-needs-internet"
+    }
+    if lower == "hash_mismatch" || lower.contains("checksum") {
+        return "media-library-err-hash"
+    }
+    if lower == "oversized" || lower.contains("larger than allowed") || lower.contains("payload exceeds") {
+        return "media-library-err-oversized"
+    }
+    if lower == "malformed_index" || lower.contains("catalogue could not be read") {
+        return "media-library-err-malformed-index"
+    }
+    if lower == "redirect_blocked" || lower.contains("redirect") {
+        return "media-library-err-redirect"
+    }
+    if lower == "connection_failed" || lower.contains("could not reach the library") {
+        return "media-library-err-connection"
+    }
+    "media-library-err-unavailable"
+}
+
+/// Builds collision-free, sanitized `LibraryEntry` view models with precomputed search haystacks.
+pub fn build_library_entries(items: [zonda.doc.LibraryPhotoItem]) -> Vec<LibraryEntry> {
+    let used: Map<str, bool> = Map.new()
+    let out: Vec<LibraryEntry> = Vec.with_capacity(items.len)
+    for item in items {
+        let base = sanitize_media_key_segment(item.id)
+        let seg = if !used.contains(base) {
+            used.insert(base.clone(), true)
+            base
+        } else {
+            let suffix: u64 = 2
+            loop {
+                let cand = "$base-$suffix"
+                if !used.contains(cand) {
+                    used.insert(cand.clone(), true)
+                    break cand
+                }
+                suffix = zonda.client.saturating_add_u64(suffix, 1)
+            }
+        }
+        out.push(LibraryEntry {
+            haystack: zonda.doc.library_item_search_haystack(item)
+            shot_id: library_shot_id(item.id)
+            description: "${item.title}. ${item.author}. ${item.licence}."
+            item: item.clone()
+            key_item: "library-item-$seg"
+            key_name: "library-name-$seg"
+            key_meta: "library-meta-$seg"
+            key_about: "library-about-$seg"
+        })
+    }
+    out
+}
+
+/// Returns the synthetic `desk.shots` id used to cache the decoded thumbnail of a Library item.
+pub fn library_shot_id(item_id: str) -> str { "lib:$item_id" }
+
+/// Creates a `FileWish` pointing at the daemon-cached local thumbnail file for a Library item.
+pub fn library_thumb_wish(item: zonda.doc.LibraryPhotoItem, local_path: str) -> zonda_ui.FileWish {
+    let synthetic = zonda.doc.SmartMedia {
+        id: library_shot_id(item.id)
+        kind: .Image
+        storage: .PathReference
+        asset_path: local_path.clone()
+        sha256: item.thumbnail.sha256.clone()
+        size_bytes: item.thumbnail.size_bytes
+        width: item.thumbnail.width
+        height: item.thumbnail.height
+    }
+    zonda_ui.FileWish {
+        stamp: "lib ${item.thumbnail.sha256} $local_path"
+        family: ""
+        media: synthetic
+    }
+}
+
+/// Recomputes `s.filtered` (own media + Library photos) and `s.own_library_records` from the
+/// active project, Library entries, and `s.search_query`. Never called inside `view()`.
+pub fn State.rebuild_filtered(mut s: State, desk: zonda_ui.Desk) {
+    s.own_library_records.clear()
+    if desk.mirror is .Some(m) {
+        if (try zonda.doc.read_library_ext(m.project)) is .Ok(.Some(ext)) {
+            s.own_library_records = ext.media
+        }
+    }
+
+    let tokens = zonda.doc.split_search_tokens(s.search_query)
+    let own_out: Vec<u64> = []
+    let lib_out: Vec<u64> = []
+    if tokens.is_empty() {
+        for i in 0u64..s.listed.files.len() { own_out.push(i) }
+        for i in 0u64..s.library.entries.len() { lib_out.push(i) }
+    } else {
+        for i in 0u64..s.listed.files.len() {
+            let item = s.listed.files[i]
+            let media = s.listed.media[i]
+            let family = if media.kind == .Font && s.lookup_loaded_font(media) is .Some(f) { f.family_name } else { "" }
+            let kind_word = desk.say(media_kind_label_key(item.kind))
+            let hay = zonda.doc.fold_search_text("${item.display_name} ${item.id} $family $kind_word")
+            if zonda.doc.matches_folded_tokens(hay, tokens.view_of()) {
+                own_out.push(i)
+            }
+        }
+        for i in 0u64..s.library.entries.len() {
+            if zonda.doc.matches_folded_tokens(s.library.entries[i].haystack, tokens.view_of()) {
+                lib_out.push(i)
+            }
+        }
+    }
+    s.filtered = FilteredMedia { own_indices: move own_out, library_indices: move lib_out }
+}
+
+/// Applies a decoded `GET /v1/library/index` reply to panel state and refreshes search results.
+pub fn State.apply_library_index(mut s: State, reply: LibraryIndexReply, desk: zonda_ui.Desk) {
+    s.library.configured = reply.configured
+    s.library.offline = reply.offline
+    s.library.error_code = reply.error_code.clone()
+    if !reply.items.is_empty() || s.library.entries.is_empty() {
+        s.library.entries = build_library_entries(reply.items.view_of())
+    }
+    for sha in zonda.doc.sorted_keys(reply.cached_thumbs) {
+        if reply.cached_thumbs.get_cloned(sha) is .Some(path) {
+            s.library.thumb_paths.insert(sha.clone(), path)
+        }
+    }
+    s.rebuild_filtered(desk)
+    s.list_state += 1
+}
+
+/// Dispatches `GET /v1/library/index` when the Media tab is opened (avoiding duplicate in-flight
+/// requests while allowing `zondad`'s 24-hour cache freshness check on reopen).
+pub fn request_library_index(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if !desk.is_connected() || s.library.loading_index { return }
+    s.library.loading_index = true
+    out.call(TAG_LIBRARY_INDEX, "/v1/library/index")
+}
+
+/// Called when the Media tab is opened or becomes visible while connected: asks `zondad` for the
+/// Library index (once per open; daemon enforces 24h freshness) and queues visible thumbnails.
+pub fn State.on_media_opened(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if !desk.is_connected() || !desk.layout.is_left_open() || desk.layout.selection.left_tab != .Media { return }
+    request_library_index(mut s, desk, mut out)
+    s.request_visible_library_thumbs(desk, mut out)
+}
+
+/// Drops cached local thumbnail paths and request tracking after the user clears the app cache.
+pub fn State.clear_library_thumb_cache(mut s: State) {
+    s.library.thumb_paths.clear()
+    s.library.thumb_requested.clear()
+    s.list_state += 1
+}
+
+/// Requests uncached thumbnails for visible Library items (up to `MAX_IN_FLIGHT_THUMBS` at once).
+pub fn State.request_visible_library_thumbs(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if !desk.is_connected() || !s.library.configured || s.library.offline { return }
+    if s.library.thumbs_in_flight >= MAX_IN_FLIGHT_THUMBS { return }
+    let lib_count = s.filtered.library_indices.len()
+    if lib_count == 0 { return }
+    let g = grid_of(desk)
+    let (first, end) = g.shown_library(s, desk)
+    for pos in first..end {
+        if s.library.thumbs_in_flight >= MAX_IN_FLIGHT_THUMBS { break }
+        let idx = s.filtered.library_indices[pos]
+        let item = s.library.entries[idx].item
+        if s.library.thumb_paths.contains(item.thumbnail.sha256) { continue }
+        if !s.library.thumb_requested.insert(item.id.clone()) { continue }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("item_id", item.id)
+        w.end_object()
+        let tag = "${TAG_LIBRARY_THUMB_PREFIX}${item.id}"
+        s.library.thumbs_in_flight += 1
+        out.call(tag, "/v1/library/thumbnail", .Some(w.finish()))
+    }
+}
+
+/// Builds the `POST /v1/library/add` request JSON including localized `tx_label` and placement
+/// for the open output (if any) so importing, recording `ext["zonda.library"]`, and placing happen
+/// in ONE undoable step.
+pub fn build_library_add_body(
+    desk: zonda_ui.Desk,
+    project_dir: str,
+    item: zonda.doc.LibraryPhotoItem,
+    spot: Spot,
+) -> str {
+    let tx_label = desk.say_about("media-library-tx-add", "name", item.title)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("project_dir", project_dir)
+    w.field_str("item_id", item.id)
+    w.field_str("tx_label", tx_label)
+    if desk.mirror is .Some(m) && desk.active_composition_id() is .Some(comp_id) {
+        if m.project.compositions.get_view(comp_id) is .Some(comp) {
+            w.key("placement")
+            w.begin_object()
+            w.field_str("composition_id", comp_id)
+            match comp.body {
+                .Static { pages } => {
+                    if !pages.is_empty() {
+                        let pid = desk.page_id ?? pages[0].id.clone()
+                        w.field_str("page_id", pid)
+                    }
+                    if spot.at is .Some((x, y)) {
+                        w.field_f64("at_x", x.to_f64())
+                        w.field_f64("at_y", y.to_f64())
+                    }
+                }
+                .Timed { timeline } => {
+                    if spot.time is .Some(drop_t) {
+                        w.field_i64("time_ticks", drop_t.value)
+                    } else {
+                        let playhead = if desk.playhead > timeline.duration { timeline.duration } else { desk.playhead }
+                        w.field_i64("playhead_ticks", playhead.value)
+                    }
+                    w.field_i64("still_ticks", still_ticks(desk))
+                    if spot.at is .Some((x, y)) {
+                        w.field_f64("at_x", x.to_f64())
+                        w.field_f64("at_y", y.to_f64())
+                    }
+                    if spot.lane is .Some(.Track(tid)) {
+                        w.field_str("lane_track_id", tid)
+                    } else if spot.lane is .Some(.Empty) {
+                        w.field_bool("lane_empty", true)
+                    }
+                    w.field_str("track_name_video", desk.say("timeline-track-video"))
+                    w.field_str("track_name_overlay", desk.say("timeline-track-overlay"))
+                }
+            }
+            w.field_str("tx_label", tx_label)
+            w.end_object()
+        }
+    }
+    w.end_object()
+    w.finish()
+}
+
+// ---- Wire Decoders ----
+
+pub fn decode_library_index_reply(body: str) -> LibraryIndexReply fails { zonda.doc.DocError } {
+    let r = zonda.doc.JsonReader.new(body)
+    r.begin_object()?
+    let configured = false
+    let offline = false
+    let error_code: Option<str> = .None
+    let error: Option<str> = .None
+    let raw_items: Option<str> = .None
+    let schema_version: u32 = zonda.doc.LIBRARY_INDEX_SCHEMA_VERSION
+    let cached_thumbs: Map<str, str> = Map.new()
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "configured" => configured = r.read_bool()?
+            "schema_version" => schema_version = r.read_u32()?
+            "offline" => offline = r.read_bool()?
+            "error_code" => error_code = read_nullable_json_str(mut r)?
+            "error" => error = read_nullable_json_str(mut r)?
+            "items" => raw_items = .Some(r.read_raw_value()?)
+            "cached_thumbs" => {
+                r.begin_object()?
+                let tf = true
+                while r.next_key(tf)? is .Some(sha) {
+                    tf = false
+                    let path = r.read_str()?
+                    cached_thumbs.insert(move sha, move path)
+                }
+            }
+            _ => { let _ = r.read_raw_value()? }
+        }
+    }
+    r.expect_eof()?
+    let items: Vec<zonda.doc.LibraryPhotoItem> = if raw_items is .Some(raw) {
+        let wrapped = "{\"schema_version\":${schema_version},\"items\":${raw}}"
+        zonda.doc.LibraryIndex.from_json_bytes(wrapped)?.items
+    } else {
+        []
+    }
+    LibraryIndexReply { configured, offline, error_code, error, items, cached_thumbs }
+}
+
+pub fn decode_library_thumbnail_reply(body: str) -> LibraryThumbnailReply fails { zonda.doc.DocError } {
+    let r = zonda.doc.JsonReader.new(body)
+    r.begin_object()?
+    let item_id = ""
+    let sha256 = ""
+    let path = ""
+    let cached = false
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "item_id" => item_id = r.read_str()?
+            "sha256" => sha256 = r.read_str()?
+            "path" => path = r.read_str()?
+            "cached" => cached = r.read_bool()?
+            _ => { let _ = r.read_raw_value()? }
+        }
+    }
+    r.expect_eof()?
+    LibraryThumbnailReply { item_id, sha256, path, cached }
+}
+
+pub fn decode_library_add_reply(body: str) -> LibraryAddReply fails { zonda.doc.DocError } {
+    let r = zonda.doc.JsonReader.new(body)
+    r.begin_object()?
+    let project_dir = ""
+    let item_id = ""
+    let media_id = ""
+    let reused = false
+    let revision: u64 = 0
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "project_dir" => project_dir = r.read_str()?
+            "item_id" => item_id = r.read_str()?
+            "media_id" => media_id = r.read_str()?
+            "reused" => reused = r.read_bool()?
+            "revision" => revision = r.read_u64()?
+            _ => { let _ = r.read_raw_value()? }
+        }
+    }
+    r.expect_eof()?
+    LibraryAddReply { project_dir, item_id, media_id, reused, revision }
+}
+
+priv fn read_nullable_json_str(mut r: zonda.doc.JsonReader) -> Option<str> fails { zonda.doc.DocError } {
+    if r.peek() is .Some('n') {
+        let raw = r.read_raw_value()?
+        if raw != "null" { fail zonda.doc.malformed(.Data, "expected null or string") }
+        return .None
+    }
+    .Some(r.read_str()?)
+}
+
+/// Finds a Library entry by `item_id`.
+pub fn State.find_library_entry(s: State, item_id: str) -> Option<LibraryEntry> {
+    for e in s.library.entries {
+        if e.item.id == item_id { return .Some(e.clone()) }
+    }
+    .None
+}

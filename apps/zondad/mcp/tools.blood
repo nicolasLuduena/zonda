@@ -90,6 +90,22 @@ fn Desk.tool_result(
             let registry = refresh_project_skill_state(registry, canonical)
             return (ToolAnswer { structured: plugins_response_json(registry) }, .None)
         },
+        .Evaluate_copy_guide { deliverable_id, copy_doc_id, copy_doc_path, content, platform_id } => {
+            let project: Option<str> = if call.project == "" { .None } else { .Some(call.project.clone()) }
+            let json = evaluate_copy_guide_json_in_desk(
+                mut d,
+                project,
+                deliverable_id,
+                copy_doc_id,
+                copy_doc_path,
+                content,
+                platform_id,
+                .None,
+                facts,
+                cache,
+            )?
+            return (ToolAnswer { structured: json }, .None)
+        },
         .List_projects => return (ToolAnswer { structured: list_projects_result(facts)? }, .None),
         .Create_project { name } => {
             let (text, change) = d.create_project_result(facts, registry_lock, name)?
@@ -110,6 +126,30 @@ fn Desk.tool_result(
             return (ToolAnswer { structured: text }, .Some(change))
         }
         // These open it after they have looked at what they are given.
+        .Create_brand_kit {
+            id, name, version, description, palette_json, typography_json,
+            font_sizes_json, logo_path, voice_notes, overwrite,
+        } => {
+            let json = create_brand_kit_in_desk(
+                mut d,
+                CreateBrandKitAsk {
+                    project_dir: call.project.clone(),
+                    id: id.clone(),
+                    name: name.clone(),
+                    version: version.clone(),
+                    description: description.clone(),
+                    palette_json: palette_json.clone(),
+                    typography_json: typography_json.clone(),
+                    font_sizes_json: font_sizes_json.clone(),
+                    logo_path: logo_path.clone(),
+                    voice_notes: voice_notes.clone(),
+                    overwrite,
+                },
+                facts,
+                cache,
+            )?
+            return (ToolAnswer { structured: json }, .None)
+        },
         .Import_media { source_path, media_id, move_from_cache } => return media_answer(import_media_tool(mut d, call.project, source_path, media_id, move_from_cache, preferences_or_default(facts.config_dir).import_policy())?),
         .Relink_media { media_id, new_source_path } => return media_answer(relink_media_tool(mut d, call.project, media_id, new_source_path)?),
         .Consolidate_media { media_id } => return media_answer(consolidate_media_tool(mut d, call.project, media_id)?),
@@ -127,6 +167,10 @@ fn Desk.tool_result(
         .Undo => { let (reply, change) = d.change(.Undo)?; return (ToolAnswer { structured: reply.body }, change) }
         .Redo => { let (reply, change) = d.change(.Redo)?; return (ToolAnswer { structured: reply.body }, change) }
         .Restore_snapshot { snapshot } => { let (reply, change) = d.change(.Restore { id: snapshot.clone() })?; return (ToolAnswer { structured: reply.body }, change) }
+        .Apply_brand_kit { brand_kit_id } => {
+            let tx = build_apply_brand_kit_tx(d, brand_kit_id, .None, facts, cache)?
+            return d.committed(tx, call.include_diff)?
+        },
         .Apply_platform_preset { composition_id, preset_id } => {
             let registry = style_registry_for(d, .None, facts, cache)?
             let tx = try {
@@ -190,6 +234,24 @@ fn Desk.tool_result(
             } catch { e => fail EditError.Plugin(e) }
             return d.committed(tx, call.include_diff)?
         },
+        .Instantiate_copy_template {
+            deliverable_id, template_id, copy_doc_id, title, path, language, overwrite_existing,
+        } => {
+            let tx = build_instantiate_copy_template_tx(
+                d,
+                deliverable_id,
+                template_id,
+                copy_doc_id,
+                title,
+                path,
+                language,
+                overwrite_existing ?? true,
+                .None,
+                facts,
+                cache,
+            )?
+            return d.committed(tx, call.include_diff)?
+        },
         _ => (),
     }
     let .Some(s) = d.session else { fail not_open() }
@@ -205,6 +267,9 @@ fn Desk.tool_result(
             zonda.doc.write_deliverable(it, mut w)
             w.key("composition")
             match project.compositions.get_view(it.composition_id) { .Some(c) => zonda.doc.write_composition(c, mut w), .None => w.null() }
+            if (try zonda.doc.guide_track_id(project, it.composition_id)) is .Ok(.Some(tid)) {
+                w.field_str("guide_track_id", tid)
+            }
             w.end_object()
             let both = w.finish()
             "${head},\"revision\":${s.store.revision()},\"copy_docs\":${std.json.encode(zonda.doc.sorted_keys(s.store.copy_docs()))},${both[1..both.len()]}"

@@ -1,0 +1,324 @@
+// Translated from `crates/zonda-render/src/pdf.rs` tests plus bounds, JPEG validation,
+// embedded stream decode, and adversarial parser tests.
+namespace zonda.picture
+
+priv fn solid_pdf_page(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) -> RgbaImageBuffer fails { PictureError } {
+    let count = w.to_u64() * h.to_u64()
+    let pixels: Vec<u8> = Vec.with_capacity(count * 4u64)
+    for _ in 0u64..count {
+        pixels.push(r)
+        pixels.push(g)
+        pixels.push(b)
+        pixels.push(a)
+    }
+    RgbaImageBuffer.new(w, h, move pixels)?
+}
+
+/// Builds a minimal valid synthetic PDF with customizable catalog/pages/page/image headers
+/// and xref/trailer so negative parser tests can target individual structural faults.
+priv fn synth_pdf(
+    pages_dict: str,
+    page_dict: str,
+    image_dict_extra: str,
+    image_stream: [u8],
+    xref_gen: str,
+    trailer_size: u64,
+    bad_page_offset: Option<u64>,
+) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    let hdr: [u8; 15] = [
+        0x25u8, 0x50u8, 0x44u8, 0x46u8, 0x2Du8, 0x31u8, 0x2Eu8, 0x34u8, 0x0Au8,
+        0x25u8, 0xE2u8, 0xE3u8, 0xCFu8, 0xD3u8, 0x0Au8,
+    ]
+    for b in hdr { out.push(b) }
+    let off1 = out.len()
+    push_ascii(mut out, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+    let off2 = out.len()
+    push_ascii(mut out, "2 0 obj\n${pages_dict}\nendobj\n")
+    let off3 = out.len()
+    push_ascii(mut out, "3 0 obj\n${page_dict}\nendobj\n")
+    let off4 = out.len()
+    push_ascii(mut out, "4 0 obj\n<< /Length 1 >>\nstream\nQ\nendstream\nendobj\n")
+    let off5 = out.len()
+    push_ascii(mut out, "5 0 obj\n<< ${image_dict_extra} >>\nstream\n")
+    out.push_bytes(image_stream)
+    push_ascii(mut out, "\nendstream\nendobj\n")
+    let xref_off = out.len()
+    let p_off = bad_page_offset ?? off3
+    push_ascii(mut out, "xref\n0 6\n0000000000 65535 f \n")
+    push_ascii(mut out, "${format_u64_padded10(off1)} ${xref_gen} n \n")
+    push_ascii(mut out, "${format_u64_padded10(off2)} ${xref_gen} n \n")
+    push_ascii(mut out, "${format_u64_padded10(p_off)} ${xref_gen} n \n")
+    push_ascii(mut out, "${format_u64_padded10(off4)} ${xref_gen} n \n")
+    push_ascii(mut out, "${format_u64_padded10(off5)} ${xref_gen} n \n")
+    push_ascii(mut out, "trailer\n<< /Size ${trailer_size} /Root 1 0 R >>\nstartxref\n${xref_off}\n%%EOF\n")
+    out
+}
+
+test "encode_and_inspect_multipage_pdf_preserves_order_dimensions_and_decoded_page_pixels" {
+    let pages: Vec<RgbaImageBuffer> = [
+        solid_pdf_page(64u32, 48u32, 220u8, 40u8, 40u8, 255u8)?,
+        solid_pdf_page(80u32, 60u32, 40u8, 200u8, 60u8, 255u8)?,
+        solid_pdf_page(48u32, 96u32, 40u8, 60u8, 220u8, 255u8)?,
+    ]
+    let pdf = encode_pdf_bytes(pages)?
+    let info = inspect_pdf_bytes(pdf.view_of())?
+    assert info.version == "1.4"
+    assert info.page_count == 3u64
+    assert info.pages == [
+        PdfPageInfo { width_pt: 64u32, height_pt: 48u32, image_width: 64u32, image_height: 48u32 },
+        PdfPageInfo { width_pt: 80u32, height_pt: 60u32, image_width: 80u32, image_height: 60u32 },
+        PdfPageInfo { width_pt: 48u32, height_pt: 96u32, image_width: 48u32, image_height: 96u32 },
+    ]
+
+    // Extract and decode every embedded JPEG stream to verify actual content, order, and PSNR.
+    let jpegs = extract_pdf_page_jpegs(pdf.view_of())?
+    assert jpegs.len() == 3u64
+    let decoded: Vec<RgbaImageBuffer> = []
+    for i in 0u64..3u64 {
+        let img = decode_image_bytes(jpegs[i].view_of())?
+        assert img.width == pages[i].width && img.height == pages[i].height
+        let metrics = compare_rgba_images(pages[i], img)?
+        assert metrics.psnr_db >= 35.0
+        decoded.push(move img)
+    }
+    // Page 0 is red-dominant, page 1 is green-dominant, page 2 is blue-dominant (exact order).
+    assert decoded[0].pixels[0] > 180u8 && decoded[0].pixels[1] < 80u8 && decoded[0].pixels[2] < 80u8
+    assert decoded[1].pixels[1] > 160u8 && decoded[1].pixels[0] < 80u8 && decoded[1].pixels[2] < 80u8
+    assert decoded[2].pixels[2] > 180u8 && decoded[2].pixels[0] < 80u8 && decoded[2].pixels[1] < 80u8
+
+    // Deterministic output: re-encoding produces byte-for-byte identical PDF.
+    let pdf2 = encode_pdf_bytes(pages)?
+    assert pdf == pdf2
+}
+
+test "encode_pdf_bytes_with_quality_and_from_jpegs_validate_jpeg_integrity_and_dimensions" {
+    let page = solid_pdf_page(32u32, 24u32, 180u8, 120u8, 60u8, 255u8)?
+    let pages: Vec<RgbaImageBuffer> = [page]
+    let high = encode_pdf_bytes_with_quality(pages, 98u8)?
+    let small = encode_pdf_bytes_with_quality(pages, 75u8)?
+    assert inspect_pdf_bytes(high.view_of())?.page_count == 1u64
+    assert inspect_pdf_bytes(small.view_of())?.page_count == 1u64
+
+    assert (try encode_pdf_bytes_with_quality(pages, 0u8)) is .Err(.ImageEncode { .. })
+    assert (try encode_pdf_bytes_with_quality(pages, 101u8)) is .Err(.ImageEncode { .. })
+
+    let valid_jpeg = encode_jpg_bytes(pages[0], DEFAULT_JPG_QUALITY)?
+
+    // Valid JPEG with matching dimensions succeeds.
+    let ok_pages: Vec<PdfEncodedPage> = [PdfEncodedPage {
+        width: 32u32,
+        height: 24u32,
+        jpeg_bytes: valid_jpeg.clone(),
+    }]
+    let ok_pdf = encode_pdf_from_jpegs(ok_pages)?
+    assert inspect_pdf_bytes(ok_pdf.view_of())?.page_count == 1u64
+
+    // Non-JPEG bytes rejected.
+    let bad_magic: Vec<PdfEncodedPage> = [PdfEncodedPage {
+        width: 32u32,
+        height: 24u32,
+        jpeg_bytes: [0x00u8, 0x01u8, 0x02u8].to_vec(),
+    }]
+    assert (try encode_pdf_from_jpegs(bad_magic)) is .Err(.ImageEncode { .. })
+
+    // 2-byte SOI-only / truncated JPEG without EOI rejected.
+    let soi_only: Vec<PdfEncodedPage> = [PdfEncodedPage {
+        width: 32u32,
+        height: 24u32,
+        jpeg_bytes: [0xFFu8, 0xD8u8].to_vec(),
+    }]
+    assert (try encode_pdf_from_jpegs(soi_only)) is .Err(.ImageEncode { .. })
+    let truncated: Vec<u8> = Vec.with_capacity(valid_jpeg.len() - 4u64)
+    truncated.push_bytes(valid_jpeg.view_of()[0u64..(valid_jpeg.len() - 4u64)])
+    let trunc_pages: Vec<PdfEncodedPage> = [PdfEncodedPage {
+        width: 32u32,
+        height: 24u32,
+        jpeg_bytes: move truncated,
+    }]
+    assert (try encode_pdf_from_jpegs(trunc_pages)) is .Err(.ImageEncode { .. })
+
+    // Corrupt JPEG with SOI + EOI but no valid SOF header rejected.
+    let corrupt_pages: Vec<PdfEncodedPage> = [PdfEncodedPage {
+        width: 32u32,
+        height: 24u32,
+        jpeg_bytes: [0xFFu8, 0xD8u8, 0xFFu8, 0xE0u8, 0x00u8, 0x02u8, 0xFFu8, 0xD9u8].to_vec(),
+    }]
+    assert (try encode_pdf_from_jpegs(corrupt_pages)) is .Err(.ImageEncode { .. })
+
+    // Scanless fake JPEG (`SOI + SOF0(16x16, 3ch) + EOI`, missing `SOS`) rejected.
+    let scanless_jpeg: Vec<u8> = [
+        0xFFu8, 0xD8u8,
+        0xFFu8, 0xC0u8, 0x00u8, 0x11u8, 0x08u8,
+        0x00u8, 0x10u8, 0x00u8, 0x10u8, 0x03u8,
+        0x01u8, 0x11u8, 0x00u8, 0x02u8, 0x11u8, 0x00u8, 0x03u8, 0x11u8, 0x00u8,
+        0xFFu8, 0xD9u8,
+    ].to_vec()
+    let scanless_pages: Vec<PdfEncodedPage> = [PdfEncodedPage {
+        width: 16u32,
+        height: 16u32,
+        jpeg_bytes: move scanless_jpeg,
+    }]
+    assert (try encode_pdf_from_jpegs(scanless_pages)) is .Err(.ImageEncode { .. })
+
+    // Fake `0xFF 0xDA` bytes hidden inside a COM segment (no real SOS segment) rejected.
+    let spoofed_sos_jpeg: Vec<u8> = [
+        0xFFu8, 0xD8u8,
+        0xFFu8, 0xFEu8, 0x00u8, 0x06u8, 0xFFu8, 0xDAu8, 0x00u8, 0x02u8,
+        0xFFu8, 0xC0u8, 0x00u8, 0x11u8, 0x08u8,
+        0x00u8, 0x10u8, 0x00u8, 0x10u8, 0x03u8,
+        0x01u8, 0x11u8, 0x00u8, 0x02u8, 0x11u8, 0x00u8, 0x03u8, 0x11u8, 0x00u8,
+        0xFFu8, 0xD9u8,
+    ].to_vec()
+    let spoofed_sos_pages: Vec<PdfEncodedPage> = [PdfEncodedPage {
+        width: 16u32,
+        height: 16u32,
+        jpeg_bytes: move spoofed_sos_jpeg,
+    }]
+    assert (try encode_pdf_from_jpegs(spoofed_sos_pages)) is .Err(.ImageEncode { .. })
+
+    // Valid large canvas (> 64M pixels, within MAX_CANVAS_DIMENSION: 9000x9000 = 81M pixels)
+    // with `SOI + SOF0 + SOS + EOI` is accepted without hitting the 64M-pixel decode allocation cap.
+    let large_canvas_jpeg: Vec<u8> = [
+        0xFFu8, 0xD8u8,
+        0xFFu8, 0xC0u8, 0x00u8, 0x11u8, 0x08u8,
+        0x23u8, 0x28u8, 0x23u8, 0x28u8, 0x03u8,
+        0x01u8, 0x11u8, 0x00u8, 0x02u8, 0x11u8, 0x00u8, 0x03u8, 0x11u8, 0x00u8,
+        0xFFu8, 0xDAu8, 0x00u8, 0x0Cu8, 0x03u8,
+        0x01u8, 0x00u8, 0x02u8, 0x00u8, 0x03u8, 0x00u8,
+        0x00u8, 0x3Fu8, 0x00u8,
+        0x00u8,
+        0xFFu8, 0xD9u8,
+    ].to_vec()
+    let large_pages: Vec<PdfEncodedPage> = [PdfEncodedPage {
+        width: 9_000u32,
+        height: 9_000u32,
+        jpeg_bytes: move large_canvas_jpeg,
+    }]
+    let large_pdf = encode_pdf_from_jpegs(large_pages)?
+    let large_info = inspect_pdf_bytes(large_pdf.view_of())?
+    assert large_info.page_count == 1u64
+        && large_info.pages[0].width_pt == 9_000u32
+        && large_info.pages[0].height_pt == 9_000u32
+
+    // Valid JPEG whose header dimensions disagree with page metadata rejected.
+    let wrong_dims: Vec<PdfEncodedPage> = [PdfEncodedPage {
+        width: 64u32,
+        height: 24u32,
+        jpeg_bytes: valid_jpeg.clone(),
+    }]
+    assert (try encode_pdf_from_jpegs(wrong_dims)) is .Err(.ImageEncode { .. })
+
+    // Zero or over-limit dimensions rejected.
+    let zero_dims: Vec<PdfEncodedPage> = [PdfEncodedPage {
+        width: 0u32,
+        height: 16u32,
+        jpeg_bytes: valid_jpeg.clone(),
+    }]
+    assert (try encode_pdf_from_jpegs(zero_dims)) is .Err(.InvalidDimensions { .. })
+    let huge_dims: Vec<PdfEncodedPage> = [PdfEncodedPage {
+        width: MAX_CANVAS_DIMENSION + 1u32,
+        height: 16u32,
+        jpeg_bytes: valid_jpeg,
+    }]
+    assert (try encode_pdf_from_jpegs(huge_dims)) is .Err(.InvalidDimensions { .. })
+}
+
+test "encode_pdf_rejects_empty_and_overlimit_pages_and_inspect_rejects_malformed_pdfs" {
+    let empty: Vec<RgbaImageBuffer> = []
+    assert (try encode_pdf_bytes(empty)) is .Err(.ImageEncode { .. })
+
+    let tiny_jpeg = encode_jpg_bytes(solid_pdf_page(8u32, 8u32, 10u8, 20u8, 30u8, 255u8)?, DEFAULT_JPG_QUALITY)?
+    let too_many: Vec<PdfEncodedPage> = Vec.with_capacity(MAX_PDF_PAGES + 1u64)
+    for _ in 0u64..(MAX_PDF_PAGES + 1u64) {
+        too_many.push(PdfEncodedPage {
+            width: 8u32,
+            height: 8u32,
+            jpeg_bytes: tiny_jpeg.clone(),
+        })
+    }
+    assert (try encode_pdf_from_jpegs(too_many)) is .Err(.ImageEncode { .. })
+
+    // Basic garbage / truncated headers.
+    assert (try inspect_pdf_bytes(b"")) is .Err(.ImageDecode { .. })
+    assert (try inspect_pdf_bytes(b"not a pdf")) is .Err(.ImageDecode { .. })
+    assert (try inspect_pdf_bytes(b"%PDF-1.4\ntruncated")) is .Err(.ImageDecode { .. })
+    assert (try inspect_pdf_bytes(b"%PDF-\nstartxref\n0\n%%EOF\n")) is .Err(.ImageDecode { .. })
+    assert (try inspect_pdf_bytes(b"%PDF-1.4\nstartxref\n99999\n%%EOF\n")) is .Err(.ImageDecode { .. })
+
+    // Unterminated >32-byte header line is rejected without scanning the whole buffer.
+    let long_hdr: Vec<u8> = Vec.new<u8>()
+    push_ascii(mut long_hdr, "%PDF-1.4")
+    for _ in 0u64..64u64 { long_hdr.push(0x20u8) }
+    push_ascii(mut long_hdr, "\nstartxref\n0\n%%EOF\n")
+    assert (try inspect_pdf_bytes(long_hdr.view_of())) is .Err(.ImageDecode { .. })
+
+    // Oversized xref section (> MAX_XREF_SECTION_BYTES) rejected before UTF-8/line splitting.
+    let big_xref: Vec<u8> = Vec.with_capacity(MAX_XREF_SECTION_BYTES + 256u64)
+    push_ascii(mut big_xref, "%PDF-1.4\n")
+    let big_xref_off = big_xref.len()
+    push_ascii(mut big_xref, "xref\n0 2\n0000000000 65535 f \n")
+    for _ in 0u64..(MAX_XREF_SECTION_BYTES + 64u64) { big_xref.push(0x20u8) }
+    push_ascii(mut big_xref, "\ntrailer\n<< /Size 2 /Root 1 0 R >>\nstartxref\n${big_xref_off}\n%%EOF\n")
+    assert (try inspect_pdf_bytes(big_xref.view_of())) is .Err(.ImageDecode { .. })
+
+    let good_pages = "<< /Type /Pages /Count 1 /Kids [ 3 0 R ] >>"
+    let good_page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 8 8] /Resources << /XObject << /Im0 5 0 R >> >> /Contents 4 0 R >>"
+    let good_img = "/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${tiny_jpeg.len()}"
+
+    // Sanity check: baseline synthetic PDF parses cleanly.
+    let baseline = synth_pdf(good_pages, good_page, good_img, tiny_jpeg.view_of(), "00000", 6u64, .None)
+    assert inspect_pdf_bytes(baseline.view_of())?.page_count == 1u64
+
+    // Bad xref offset pointing to wrong prefix.
+    let bad_off = synth_pdf(good_pages, good_page, good_img, tiny_jpeg.view_of(), "00000", 6u64, .Some(1u64))
+    assert (try inspect_pdf_bytes(bad_off.view_of())) is .Err(.ImageDecode { .. })
+
+    // Invalid xref generation > 65535 and non-numeric generation.
+    let bad_gen = synth_pdf(good_pages, good_page, good_img, tiny_jpeg.view_of(), "70000", 6u64, .None)
+    assert (try inspect_pdf_bytes(bad_gen.view_of())) is .Err(.ImageDecode { .. })
+    let alpha_gen = synth_pdf(good_pages, good_page, good_img, tiny_jpeg.view_of(), "abcde", 6u64, .None)
+    assert (try inspect_pdf_bytes(alpha_gen.view_of())) is .Err(.ImageDecode { .. })
+
+    // Trailer /Size mismatch.
+    let bad_size = synth_pdf(good_pages, good_page, good_img, tiny_jpeg.view_of(), "00000", 99u64, .None)
+    assert (try inspect_pdf_bytes(bad_size.view_of())) is .Err(.ImageDecode { .. })
+
+    // /Pages /Count vs /Kids mismatch.
+    let count_mismatch = synth_pdf("<< /Type /Pages /Count 2 /Kids [ 3 0 R ] >>", good_page, good_img, tiny_jpeg.view_of(), "00000", 6u64, .None)
+    assert (try inspect_pdf_bytes(count_mismatch.view_of())) is .Err(.ImageDecode { .. })
+
+    // Duplicate /Kids references (also blocks MAX_PDF_PAGES bypass via repeated refs).
+    let dup_kids = synth_pdf("<< /Type /Pages /Count 2 /Kids [ 3 0 R 3 0 R ] >>", good_page, good_img, tiny_jpeg.view_of(), "00000", 6u64, .None)
+    assert (try inspect_pdf_bytes(dup_kids.view_of())) is .Err(.ImageDecode { .. })
+
+    // /Count > MAX_PDF_PAGES rejected.
+    let over_count = synth_pdf("<< /Type /Pages /Count 1025 /Kids [ 3 0 R ] >>", good_page, good_img, tiny_jpeg.view_of(), "00000", 6u64, .None)
+    assert (try inspect_pdf_bytes(over_count.view_of())) is .Err(.ImageDecode { .. })
+
+    // /Type /Pages cannot spoof /Type /Page on a kid object.
+    let spoof_page = synth_pdf(good_pages, "<< /Type /Pages /Parent 2 0 R /MediaBox [0 0 8 8] /Resources << /XObject << /Im0 5 0 R >> >> /Contents 4 0 R >>", good_img, tiny_jpeg.view_of(), "00000", 6u64, .None)
+    assert (try inspect_pdf_bytes(spoof_page.view_of())) is .Err(.ImageDecode { .. })
+
+    // Zero-area and inverted /MediaBox rejected.
+    let zero_mb = synth_pdf(good_pages, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 0 8] /Resources << /XObject << /Im0 5 0 R >> >> /Contents 4 0 R >>", good_img, tiny_jpeg.view_of(), "00000", 6u64, .None)
+    assert (try inspect_pdf_bytes(zero_mb.view_of())) is .Err(.ImageDecode { .. })
+    let inv_mb = synth_pdf(good_pages, "<< /Type /Page /Parent 2 0 R /MediaBox [10 0 8 8] /Resources << /XObject << /Im0 5 0 R >> >> /Contents 4 0 R >>", good_img, tiny_jpeg.view_of(), "00000", 6u64, .None)
+    assert (try inspect_pdf_bytes(inv_mb.view_of())) is .Err(.ImageDecode { .. })
+
+    // Zero or over-limit image XObject dimensions rejected, and /WidthX does not shadow /Width.
+    let zero_img_w = synth_pdf(good_pages, good_page, "/Type /XObject /Subtype /Image /Width 0 /Height 8 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${tiny_jpeg.len()}", tiny_jpeg.view_of(), "00000", 6u64, .None)
+    assert (try inspect_pdf_bytes(zero_img_w.view_of())) is .Err(.ImageDecode { .. })
+    let big_img_w = synth_pdf(good_pages, good_page, "/Type /XObject /Subtype /Image /Width ${MAX_CANVAS_DIMENSION + 1u32} /Height 8 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${tiny_jpeg.len()}", tiny_jpeg.view_of(), "00000", 6u64, .None)
+    assert (try inspect_pdf_bytes(big_img_w.view_of())) is .Err(.ImageDecode { .. })
+    let prefix_key = synth_pdf(good_pages, good_page, "/Type /XObject /Subtype /Image /WidthX 999 /Width 8 /Height 8 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${tiny_jpeg.len()}", tiny_jpeg.view_of(), "00000", 6u64, .None)
+    assert inspect_pdf_bytes(prefix_key.view_of())?.pages[0].image_width == 8u32
+
+    // /Length mismatch before endstream rejected.
+    let bad_len = synth_pdf(good_pages, good_page, "/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length 4", tiny_jpeg.view_of(), "00000", 6u64, .None)
+    assert (try inspect_pdf_bytes(bad_len.view_of())) is .Err(.ImageDecode { .. })
+
+    // Missing JPEG SOI in /DCTDecode stream rejected.
+    let bad_soi = synth_pdf(good_pages, good_page, "/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length 4", b"NOJP", "00000", 6u64, .None)
+    assert (try inspect_pdf_bytes(bad_soi.view_of())) is .Err(.ImageDecode { .. })
+}

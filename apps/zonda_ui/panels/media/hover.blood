@@ -1,0 +1,738 @@
+/// Smart Media hover preview: debounced popover for images, videos (<=480px, <=30fps, muted by default),
+/// and audio clips (waveform + muted-by-default playback), backed by the single background decoder in `player`.
+namespace zonda_ui.panels.media
+
+/// Hover debounce before opening the popover and starting any decoder (200 ms).
+pub const HOVER_DELAY_NS: u64 = 200_000_000u64
+/// External GPU texture slot dedicated to the single Smart Media hover preview.
+pub const HOVER_PREVIEW_SLOT: ui.ExternalSlot = ui.ExternalSlot { raw: 5u32 }
+
+priv const HOVER_CARD_W: f32 = 272.0
+priv const HOVER_MEDIA_MAX_W: f32 = 256.0
+priv const HOVER_MEDIA_MAX_H: f32 = 192.0
+priv const HOVER_AUDIO_H: f32 = 96.0
+priv const HOVER_FOOTER_H: f32 = 34.0
+priv const HOVER_MARGIN: f32 = zonda.layout.EDGE_WIDTH
+/// Small overlap with the hovered tile's edge so moving onto the speaker button crosses zero gap.
+priv const HOVER_BRIDGE_PX: f32 = 2.0
+
+/// Node ID of the hover preview popover card in `frame.blood`.
+pub fn hover_card_id() -> ui.Id {
+    ui.key("window").child("media_hover").child("media-hover-place").child("media-hover-preview")
+}
+
+/// Node ID of the clickable speaker toggle overlay button inside the hover preview card.
+pub fn hover_speaker_id() -> ui.Id {
+    hover_card_id().child("media-box").child("speaker-row").child("media-hover-preview-speaker")
+}
+
+/// State of the currently open hover preview popover (at most one at a time).
+pub struct HoverActive {
+    pub id: str
+    pub display_name: str
+    pub kind: zonda.doc.MediaKind
+    pub media: zonda.doc.SmartMedia
+    pub duration: Option<zonda.time.Ticks> = .None
+    pub src_w: u32 = 0u32
+    pub src_h: u32 = 0u32
+    pub anchor: ui.Rect
+    pub muted: bool = true
+    pub has_audio: Option<bool> = .None
+    pub decoder_started: bool = false
+    pub texture_ready: bool = false
+    pub frame_w: u32 = 0u32
+    pub frame_h: u32 = 0u32
+    pub failed: bool = false
+    pub waveform: Vec<f32> = []
+    pub progress: f32 = 0.0f32
+    pub pending_mute_sync: bool = false
+    /// Non-empty when previewing a ready-made Library photo tile.
+    pub library_item_id: Option<str> = .None
+    pub library_meta: Option<str> = .None
+    pub local_thumb_path: Option<str> = .None
+}
+
+/// Pure hover preview state owned by `zonda_ui.panels.media.State`.
+pub struct HoverState {
+    pub pending_id: Option<str> = .None
+    pub pending_since_ns: u64 = 0u64
+    pub active: Option<HoverActive> = .None
+    pub just_unmuted: bool = false
+    pub needs_stop: bool = false
+    pub slot_bound: bool = false
+    /// Focused node whose keyboard preview was explicitly dismissed (e.g. via Escape) until focus moves.
+    pub dismissed_focus: ui.Id = ui.Id.none()
+}
+
+/// Result of pumping the hover preview worker for one refresh.
+@derive(Copy, Eq, Show)
+pub struct HoverTended {
+    pub redraw: bool = false
+    pub picture: bool = false
+}
+
+pub fn State.is_hover_pending(s: State) -> bool { s.hover.pending_id is .Some(_) }
+
+pub fn State.is_hover_active(s: State) -> bool { s.hover.active is .Some(_) }
+
+/// Whether the main loop should wake up promptly (debouncing, loading, playing video, or playing audio).
+pub fn State.is_hover_busy(s: State) -> bool {
+    if s.hover.pending_id is .Some(_) || s.hover.needs_stop { return true }
+    let .Some(a) = s.hover.active else { return false }
+    if !a.decoder_started { return true }
+    if a.failed { return false }
+    match a.kind {
+        .Video => true
+        .Image => !a.texture_ready
+        .Audio => a.waveform.is_empty() || !a.muted
+        .Font => false
+    }
+}
+
+/// Whether hover preview audio is currently unmuted and active.
+pub fn State.hover_wants_sound(s: State) -> bool {
+    s.hover.active is .Some(a) && !a.failed && !a.muted && (a.kind == .Audio || (a.kind == .Video && a.has_audio != .Some(false)))
+}
+
+/// Returns `true` once right after the user clicked the hover speaker toggle to unmute.
+pub fn State.take_just_unmuted(mut s: State) -> bool {
+    std.mem.replace(mut s.hover.just_unmuted, false)
+}
+
+pub fn State.hover_active_id(s: State) -> Option<str> {
+    if s.hover.active is .Some(a) { .Some(a.id.clone()) } else { .None }
+}
+
+pub fn State.hover_is_muted(s: State) -> bool {
+    if s.hover.active is .Some(a) { a.muted } else { true }
+}
+
+/// Dismisses any pending or active hover preview and flags the C worker/slot for immediate cleanup.
+pub fn State.dismiss_hover(mut s: State) -> bool {
+    s.hover.pending_id = .None
+    s.hover.pending_since_ns = 0u64
+    s.hover.just_unmuted = false
+    if s.hover.active is .Some(_) {
+        s.hover.active = .None
+        s.hover.needs_stop = true
+        return true
+    }
+    false
+}
+
+/// Forces hover preview audio back to muted (for example when the main timeline starts playing).
+pub fn State.mute_hover(mut s: State) -> bool {
+    s.hover.just_unmuted = false
+    let .Some(a) = std.mem.replace(mut s.hover.active, .None) else { return false }
+    let changed = !a.muted
+    if changed {
+        a.muted = true
+        a.pending_mute_sync = true
+    }
+    s.hover.active = .Some(move a)
+    changed
+}
+
+/// Toggles speaker mute on the currently open hover preview.
+pub fn State.toggle_hover_mute(mut s: State) {
+    let .Some(a) = std.mem.replace(mut s.hover.active, .None) else { return }
+    let can_sound = !a.failed && (a.kind == .Audio || (a.kind == .Video && a.has_audio != .Some(false)))
+    if can_sound {
+        a.muted = !a.muted
+        a.pending_mute_sync = true
+        if !a.muted { s.hover.just_unmuted = true } else { s.hover.just_unmuted = false }
+    }
+    s.hover.active = .Some(move a)
+}
+
+priv fn is_previewable_kind(kind: zonda.doc.MediaKind) -> bool {
+    kind is .Image | .Video | .Audio
+}
+
+priv fn is_hover_popover_node(over: ui.Id) -> bool {
+    !over.is_none() && (over == hover_card_id() || over == hover_speaker_id())
+}
+
+@derive(Copy)
+priv enum HoverTarget {
+    Own { idx: u64, anchor: ui.Rect }
+    Library { entry_idx: u64, anchor: ui.Rect }
+}
+
+/// Resolves which visible own-media or Library tile is under `over` or pointer `(pointer_x, pointer_y)`.
+priv fn hovered_tile(
+    s: State,
+    desk: zonda_ui.Desk,
+    over: ui.Id,
+    pointer_x: f32,
+    pointer_y: f32,
+    pane_rect: Option<ui.Rect>,
+    list_rect: Option<ui.Rect>,
+    lib_list_rect: Option<ui.Rect>,
+) -> Option<HoverTarget> {
+    let g = grid_of(desk)
+    let own_count = s.filtered.own_indices.len()
+    let lib_count = if s.library.configured { s.filtered.library_indices.len() } else { 0u64 }
+
+    if !over.is_none() {
+        if own_count > 0 {
+            let (first, end) = g.shown(desk, own_count)
+            let root = list_id()
+            for pos in first..end {
+                let row = pos / g.across
+                let at = s.filtered.own_indices[pos]
+                let id = root.child("row-$row").child(s.listed.keys[at].item)
+                if id == over {
+                    let item = s.listed.files[at]
+                    if item.missing_reason is .Some(_) || !is_previewable_kind(item.kind) { return .None }
+                    return .Some(.Own { idx: at, anchor: tile_rect_of(g, list_rect, pos) })
+                }
+            }
+        }
+        if lib_count > 0 {
+            let (lf, le) = g.shown_library(s, desk)
+            let lroot = lib_list_id()
+            for pos in lf..le {
+                let row = pos / g.across
+                let entry_idx = s.filtered.library_indices[pos]
+                let id = lroot.child("row-$row").child(s.library.entries[entry_idx].key_item)
+                if id == over {
+                    return .Some(.Library { entry_idx, anchor: tile_rect_of(g, lib_list_rect, pos) })
+                }
+            }
+        }
+    }
+
+    // Fallback to O(1) geometry hit-test so non-placeable (disabled) video/audio tiles on static pages still preview on hover.
+    let .Some(pr) = pane_rect else { return .None }
+    if pr.w <= 0.0 || pr.h <= 0.0 || !pr.contains(pointer_x, pointer_y) { return .None }
+    if own_count > 0 && list_rect is .Some(lr) {
+        if grid_hit_pos(g, lr, pointer_x, pointer_y, own_count) is .Some(pos) {
+            let at = s.filtered.own_indices[pos]
+            let item = s.listed.files[at]
+            if item.missing_reason is .None && is_previewable_kind(item.kind) {
+                return .Some(.Own { idx: at, anchor: tile_rect_of(g, list_rect, pos) })
+            }
+            return .None
+        }
+    }
+    if lib_count > 0 && lib_list_rect is .Some(llr) {
+        if grid_hit_pos(g, llr, pointer_x, pointer_y, lib_count) is .Some(pos) {
+            let entry_idx = s.filtered.library_indices[pos]
+            return .Some(.Library { entry_idx, anchor: tile_rect_of(g, lib_list_rect, pos) })
+        }
+    }
+    .None
+}
+
+priv fn grid_hit_pos(g: Grid, lr: ui.Rect, pointer_x: f32, pointer_y: f32, count: u64) -> Option<u64> {
+    let rel_x = pointer_x - lr.x
+    let rel_y = pointer_y - lr.y
+    if rel_x < 0.0 || rel_y < 0.0 { return .None }
+    let row_h = g.row_h()
+    let col_stride = g.tile_w + GAP
+    if row_h <= 0.0 || col_stride <= 0.0 { return .None }
+    let row = (rel_y / row_h).to_u64()
+    let col = (rel_x / col_stride).to_u64()
+    if col >= g.across { return .None }
+    if rel_y - row.to_f32() * row_h > g.tile_h || rel_x - col.to_f32() * col_stride > g.tile_w { return .None }
+    let pos = row * g.across + col
+    if pos >= count { return .None }
+    .Some(pos)
+}
+
+priv fn tile_rect_of(g: Grid, list_rect: Option<ui.Rect>, at: u64) -> ui.Rect {
+    let row = at / g.across
+    let col = at % g.across
+    match list_rect {
+        .Some(lr) => ui.Rect {
+            x: lr.x + col.to_f32() * (g.tile_w + GAP)
+            y: lr.y + row.to_f32() * g.row_h()
+            w: g.tile_w
+            h: g.tile_h
+        }
+        .None => ui.Rect { x: 0.0, y: 0.0, w: g.tile_w, h: g.tile_h }
+    }
+}
+
+priv fn activate_hover(s: State, desk: zonda_ui.Desk, at: u64, anchor: ui.Rect) -> Option<HoverActive> {
+    if at >= s.listed.files.len() || at >= s.listed.media.len() { return .None }
+    let item = s.listed.files[at]
+    let media = s.listed.media[at]
+    if item.missing_reason is .Some(_) || !is_previewable_kind(media.kind) { return .None }
+    let has_audio: Option<bool> = match media.kind {
+        .Image => .Some(false)
+        .Audio => .Some(true)
+        .Video => desk.shots.has_sound(media.id)
+        .Font => .Some(false)
+    }
+    .Some(HoverActive {
+        id: media.id.clone()
+        display_name: item.display_name.clone()
+        kind: media.kind
+        media: media.clone()
+        duration: media.duration
+        src_w: media.width
+        src_h: media.height
+        anchor
+        muted: true
+        has_audio
+    })
+}
+
+priv fn activate_library_hover(s: State, entry_idx: u64, anchor: ui.Rect) -> Option<HoverActive> {
+    if entry_idx >= s.library.entries.len() { return .None }
+    let item = s.library.entries[entry_idx].item
+    let local_thumb = s.library.thumb_paths.get_cloned(item.thumbnail.sha256)
+    let synthetic = zonda.doc.SmartMedia {
+        id: library_shot_id(item.id)
+        kind: .Image
+        storage: .PathReference
+        asset_path: local_thumb.clone() ?? ""
+        sha256: item.thumbnail.sha256.clone()
+        size_bytes: item.thumbnail.size_bytes
+        width: item.file.width
+        height: item.file.height
+    }
+    .Some(HoverActive {
+        id: library_shot_id(item.id)
+        display_name: item.title.clone()
+        kind: .Image
+        media: synthetic
+        src_w: item.file.width
+        src_h: item.file.height
+        anchor
+        muted: true
+        has_audio: .Some(false)
+        library_item_id: .Some(item.id.clone())
+        library_meta: .Some("${item.author} · ${item.licence}")
+        local_thumb_path: local_thumb
+    })
+}
+
+/// Resolves a keyboard-focused media or Library tile (for keyboard-driven preview).
+priv fn focused_tile(
+    s: State,
+    desk: zonda_ui.Desk,
+    focused: ui.Id,
+    list_rect: Option<ui.Rect>,
+    lib_list_rect: Option<ui.Rect>,
+) -> Option<HoverTarget> {
+    if focused.is_none() { return .None }
+    let g = grid_of(desk)
+    let own_count = s.filtered.own_indices.len()
+    if own_count > 0 {
+        let (first, end) = g.shown(desk, own_count)
+        let root = list_id()
+        for pos in first..end {
+            let row = pos / g.across
+            let at = s.filtered.own_indices[pos]
+            if root.child("row-$row").child(s.listed.keys[at].item) == focused {
+                let item = s.listed.files[at]
+                if item.missing_reason is .Some(_) || !is_previewable_kind(item.kind) { return .None }
+                return .Some(.Own { idx: at, anchor: tile_rect_of(g, list_rect, pos) })
+            }
+        }
+    }
+    let lib_count = if s.library.configured { s.filtered.library_indices.len() } else { 0u64 }
+    if lib_count > 0 {
+        let (lf, le) = g.shown_library(s, desk)
+        let lroot = lib_list_id()
+        for pos in lf..le {
+            let row = pos / g.across
+            let entry_idx = s.filtered.library_indices[pos]
+            if lroot.child("row-$row").child(s.library.entries[entry_idx].key_item) == focused {
+                return .Some(.Library { entry_idx, anchor: tile_rect_of(g, lib_list_rect, pos) })
+            }
+        }
+    }
+    .None
+}
+
+/// Pure hover state-machine step called before each refresh. Returns `true` if the scene needs redraw.
+/// Supports both pointer hover (`over` / `(pointer_x, pointer_y)`) and keyboard focus (`focused`).
+pub fn State.follow_hover(
+    mut s: State,
+    desk: zonda_ui.Desk,
+    over: ui.Id,
+    pointer_x: f32,
+    pointer_y: f32,
+    pane_rect: Option<ui.Rect>,
+    list_rect: Option<ui.Rect>,
+    popover_rect: Option<ui.Rect>,
+    now_ns: u64,
+    lib_list_rect: Option<ui.Rect> = .None,
+    focused: ui.Id = ui.Id.none(),
+) -> bool {
+    if focused != s.hover.dismissed_focus {
+        s.hover.dismissed_focus = ui.Id.none()
+    }
+    if !desk.layout.is_left_open()
+        || desk.layout.selection.left_tab != .Media
+        || desk.overlay is .Some(_)
+        || s.menu is .Some(_)
+        || s.library.about is .Some(_)
+        || s.drag is .Some(_)
+        || desk.mirror is .None
+    {
+        return s.dismiss_hover()
+    }
+
+    // Moving the pointer onto an interactive preview popover (video/audio with speaker button) keeps it alive.
+    let interactive_popover = s.hover.active is .Some(a) && !a.failed && a.kind is .Video | .Audio
+    let over_popover = interactive_popover && (is_hover_popover_node(over)
+        || (popover_rect is .Some(pr) && pr.w > 0.0 && pr.h > 0.0 && pr.contains(pointer_x, pointer_y)))
+    if over_popover {
+        s.hover.pending_id = .None
+        return false
+    }
+
+    let pointer_target = hovered_tile(s, desk, over, pointer_x, pointer_y, pane_rect, list_rect, lib_list_rect)
+    let from_keyboard = pointer_target is .None
+    let target_opt: Option<HoverTarget> = match pointer_target {
+        .Some(t) => .Some(t)
+        .None => if !focused.is_none() && focused != s.hover.dismissed_focus {
+            focused_tile(s, desk, focused, list_rect, lib_list_rect)
+        } else {
+            .None
+        }
+    }
+    let .Some(target) = target_opt else {
+        return s.dismiss_hover()
+    }
+    let (tile_id, rect) = match target {
+        .Own { idx, anchor } => (s.listed.files[idx].id.clone(), anchor)
+        .Library { entry_idx, anchor } => (library_shot_id(s.library.entries[entry_idx].item.id), anchor)
+    }
+
+    // Already previewing this exact item: keep it open and update anchor if scrolled.
+    if s.hover.active is .Some(a) && a.id == tile_id {
+        s.hover.pending_id = .None
+        let moved = a.anchor != rect
+        if moved {
+            if std.mem.replace(mut s.hover.active, .None) is .Some(held) {
+                let updated = held
+                updated.anchor = rect
+                s.hover.active = .Some(move updated)
+            }
+        }
+        return moved
+    }
+
+    // Moved onto a different item: immediately close the old preview and start debounce (or open right away on keyboard focus).
+    let closed_old = if s.hover.active is .Some(_) { s.dismiss_hover() } else { false }
+    if from_keyboard {
+        s.hover.pending_id = .None
+        s.hover.pending_since_ns = 0u64
+        s.hover.active = match target {
+            .Own { idx, anchor } => activate_hover(s, desk, idx, anchor)
+            .Library { entry_idx, anchor } => activate_library_hover(s, entry_idx, anchor)
+        }
+        return s.hover.active is .Some(_) || closed_old
+    }
+    if s.hover.pending_id != .Some(tile_id.clone()) {
+        s.hover.pending_id = .Some(move tile_id)
+        s.hover.pending_since_ns = now_ns
+        return closed_old
+    }
+    if now_ns >= s.hover.pending_since_ns + HOVER_DELAY_NS {
+        s.hover.pending_id = .None
+        s.hover.pending_since_ns = 0u64
+        s.hover.active = match target {
+            .Own { idx, anchor } => activate_hover(s, desk, idx, anchor)
+            .Library { entry_idx, anchor } => activate_library_hover(s, entry_idx, anchor)
+        }
+        return s.hover.active is .Some(_) || closed_old
+    }
+    closed_old
+}
+
+/// Syncs the single background C decoder & GPU external slot with `s.hover`. Non-blocking.
+pub fn State.tend_hover(mut s: State, desk: zonda_ui.Desk, mut sh: ui.Window, volume: f32) -> HoverTended
+    needs { player.Media, ui.WindowHost, std.sys.Fs } {
+    if s.hover.needs_stop {
+        s.hover.needs_stop = false
+        player.hover_stop()
+        if s.hover.slot_bound {
+            sh.clear_external(HOVER_PREVIEW_SLOT)
+            s.hover.slot_bound = false
+        }
+    }
+    let .Some(a) = std.mem.replace(mut s.hover.active, .None) else { return HoverTended {} }
+    let redraw = false
+    let picture = false
+
+    if !a.decoder_started {
+        let kind: Option<player.HoverKind> = match a.kind {
+            .Image => .Some(.Image)
+            .Video => .Some(.Video)
+            .Audio => .Some(.Audio)
+            .Font => .None
+        }
+        let resolved: Option<str> = if a.local_thumb_path is .Some(lp) && lp != "" {
+            .Some(lp.clone())
+        } else if desk.mirror is .Some(m) {
+            try { Option.Some(zonda.doc.resolve_smart_media_path(m.project_dir, a.media)?) } catch { _ => .None }
+        } else {
+            .None
+        }
+        if kind is .Some(hk) && resolved is .Some(path) && path != "" {
+            player.hover_start(path, hk, player.HOVER_MAX_WIDTH, player.HOVER_MAX_HEIGHT, player.HOVER_MAX_FPS, !desk.headless)
+            a.decoder_started = true
+        } else {
+            a.decoder_started = true
+            a.failed = true
+            redraw = true
+        }
+    }
+
+    if a.pending_mute_sync {
+        a.pending_mute_sync = false
+        player.hover_set_muted(a.muted, volume)
+        redraw = true
+    }
+
+    if !a.failed {
+        let snap = player.hover_poll()
+        if snap.has_audio is .Some(v) && a.has_audio != .Some(v) {
+            a.has_audio = .Some(v)
+            if !v && !a.muted {
+                a.muted = true
+                player.hover_set_muted(true, volume)
+            }
+            redraw = true
+        }
+        if snap.state == .Failed {
+            a.failed = true
+            if s.hover.slot_bound {
+                sh.clear_external(HOVER_PREVIEW_SLOT)
+                s.hover.slot_bound = false
+            }
+            a.texture_ready = false
+            redraw = true
+        } else if a.kind is .Image | .Video {
+            if snap.fresh_frame && player.hover_show(sh, HOVER_PREVIEW_SLOT) {
+                s.hover.slot_bound = true
+                if !a.texture_ready || a.frame_w != snap.width || a.frame_h != snap.height {
+                    a.texture_ready = true
+                    a.frame_w = snap.width
+                    a.frame_h = snap.height
+                    redraw = true
+                } else {
+                    picture = true
+                }
+            }
+        } else if a.kind == .Audio {
+            if a.waveform.is_empty() && snap.state == .Ready {
+                let bars = player.hover_waveform()
+                if !bars.is_empty() {
+                    a.waveform = move bars
+                    redraw = true
+                }
+            }
+            if !a.muted && std.f32.abs(snap.progress - a.progress) >= 0.015f32 {
+                a.progress = snap.progress
+                redraw = true
+            } else if a.muted && a.progress > 0.0f32 {
+                a.progress = 0.0f32
+                redraw = true
+            }
+        }
+    }
+
+    s.hover.active = .Some(move a)
+    HoverTended { redraw, picture }
+}
+
+/// Immediately stops hover preview decoder, audio, and clears the GPU slot (used on window shutdown).
+pub fn State.close_hover(mut s: State, mut sh: ui.Window) needs { player.Media, ui.WindowHost } {
+    s.hover.pending_id = .None
+    s.hover.pending_since_ns = 0u64
+    s.hover.active = .None
+    s.hover.just_unmuted = false
+    s.hover.needs_stop = false
+    player.hover_stop()
+    if s.hover.slot_bound {
+        sh.clear_external(HOVER_PREVIEW_SLOT)
+        s.hover.slot_bound = false
+    }
+}
+
+// ---- Popover layout & rendering
+
+/// Computes the display size `(w, h)` of the preview frame inside the popover card.
+pub fn hover_media_size(kind: zonda.doc.MediaKind, frame_w: u32, frame_h: u32, src_w: u32, src_h: u32) -> (f32, f32) {
+    if kind == .Audio { return (HOVER_MEDIA_MAX_W, HOVER_AUDIO_H) }
+    let (w, h): (f32, f32) = if frame_w > 0u32 && frame_h > 0u32 {
+        (frame_w.to_f32(), frame_h.to_f32())
+    } else if src_w > 0u32 && src_h > 0u32 {
+        (src_w.to_f32(), src_h.to_f32())
+    } else {
+        (HOVER_MEDIA_MAX_W, 144.0f32)
+    }
+    let (fw, fh) = zonda_ui.fit_in(w, h, HOVER_MEDIA_MAX_W, HOVER_MEDIA_MAX_H)
+    (std.num.max(fw, 64.0), std.num.max(fh, 48.0))
+}
+
+/// Computes the clamped `(x, y)` viewport coordinates of the hover preview popover beside `anchor`.
+pub fn hover_popover_place(anchor: ui.Rect, card_w: f32, card_h: f32, vp_w: f32, vp_h: f32) -> (f32, f32) {
+    let right_x = std.f32.floor(anchor.x + anchor.w) - HOVER_BRIDGE_PX
+    let left_x = std.f32.ceil(anchor.x - card_w) + HOVER_BRIDGE_PX
+    let x = if right_x + card_w <= vp_w - HOVER_MARGIN {
+        right_x
+    } else if left_x >= HOVER_MARGIN {
+        left_x
+    } else {
+        std.num.max(vp_w - card_w - HOVER_MARGIN, HOVER_MARGIN)
+    }
+    let top_min = zonda_ui.TOP_BAR_H + HOVER_MARGIN
+    let top_max = std.num.max(vp_h - card_h - HOVER_MARGIN, top_min)
+    let y = std.num.clamp(anchor.y, top_min, top_max)
+    (x, y)
+}
+
+priv fn hover_meta_line(desk: zonda_ui.Desk, a: HoverActive) -> str {
+    let parts: Vec<str> = []
+    if a.library_meta is .Some(lm) {
+        parts.push(lm.clone())
+    } else {
+        let kind = desk.say(media_kind_label_key(a.kind))
+        if a.duration is .Some(d) && a.kind != .Image {
+            parts.push("$kind, ${short_time(d)}")
+        } else {
+            parts.push(move kind)
+        }
+    }
+    if a.kind is .Image | .Video && a.src_w > 0u32 && a.src_h > 0u32 {
+        parts.push("${a.src_w}×${a.src_h}")
+    }
+    std.text.join(parts, " · ")
+}
+
+/// Draws the Smart Media hover preview popover over the workspace panes.
+pub fn view_hover(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
+    let .Some(a) = s.hover.active else { return }
+    let t = desk.theme
+    let (disp_w, disp_h) = hover_media_size(a.kind, a.frame_w, a.frame_h, a.src_w, a.src_h)
+    let card_w = HOVER_CARD_W
+    let pad = kit.SPACE_SM
+    let box_w = HOVER_MEDIA_MAX_W
+    let box_h = disp_h
+    let card_h = box_h + 2.0 * pad + kit.SPACE_XS + HOVER_FOOTER_H
+    let (x, y) = hover_popover_place(a.anchor, card_w, card_h, v.width(), v.height())
+
+    let outer = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { left: x, top: y } })
+    v.col("media-hover-place", ui.Box { w: .Fill, h: .Fill, style: outer }) { mut v =>
+        let interactive = !a.failed && a.kind is .Video | .Audio
+        let card_look = kit.float_style(t)
+        card_look.blocks_input = interactive
+        card_look.pad = ui.Insets.all(pad)
+        let card_style = v.style(card_look)
+        v.col("media-hover-preview", ui.Box { w: .Fixed { pt: card_w }, h: .Hug, gap: kit.SPACE_XS, style: card_style }) { mut v =>
+            probe.name(mut v, "media-hover-preview")
+            probe.note(mut v, .Role, "region")
+            probe.note(mut v, .Label, desk.say_about("media-hover-preview-label", "name", a.display_name))
+
+            let media_style = v.style(ui.Style {
+                bg: .Some(t.bg_canvas)
+                radius: kit.inner_corner(kit.RADIUS_PANE, pad)
+                clip_children: true
+            })
+            v.stack("media-box", ui.Box { w: .Fixed { pt: box_w }, h: .Fixed { pt: box_h }, style: media_style }) { mut v =>
+                v.col("media-hover-preview-media", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                    probe.name(mut v, "media-hover-preview-media")
+                    v.decorative()
+                    view_hover_media_body(mut v, desk, a, disp_w, disp_h, box_w, box_h)
+                }
+                if !a.failed && a.kind is .Video | .Audio {
+                    view_hover_speaker(mut v, desk, a)
+                }
+            }
+
+            v.col("footer", ui.Box { w: .Fill, h: .Fixed { pt: HOVER_FOOTER_H }, gap: kit.SPACE_HAIR }) { mut v =>
+                v.decorative()
+                zonda_ui.line(mut v, "media-hover-preview-title", a.display_name, kit.font_ui_medium(), t.text_primary, box_w)
+                probe.name(mut v, "media-hover-preview-title")
+                zonda_ui.line(mut v, "media-hover-preview-meta", hover_meta_line(desk, a), kit.font_small(), t.text_muted, box_w)
+                probe.name(mut v, "media-hover-preview-meta")
+            }
+        }
+    }
+}
+
+priv fn view_hover_media_body(mut v: ui.View<Msg>, desk: zonda_ui.Desk, a: HoverActive, disp_w: f32, disp_h: f32, box_w: f32, box_h: f32) {
+    let t = desk.theme
+    if a.kind == .Audio {
+        let bars: Vec<f32> = if !a.waveform.is_empty() {
+            a.waveform.clone()
+        } else if desk.shots.of_file(a.id) is .Some(.Loudness(fallback)) {
+            fallback.clone()
+        } else {
+            []
+        }
+        if !bars.is_empty() {
+            let progress = if a.muted { 0.0f32 } else { a.progress }
+            let unmuted = !a.muted
+            let played_ink = t.accent
+            let rest_ink = if unmuted { t.text_secondary } else { t.text_muted }
+            let wave_w = box_w - 2.0 * kit.SPACE_MD
+            let wave_h = box_h - 2.0 * kit.SPACE_MD
+            v.canvas_static("hover-wave", ui.Size { w: wave_w, h: wave_h }) { mut c =>
+                let count = std.num.max(bars.len(), 1u64)
+                let step = wave_w / count.to_f32()
+                let stroke_w = std.num.max(step * 0.55, 1.5)
+                let pen_played = ui.canvas.StrokeStyle { width: stroke_w, ink: played_ink, caps: ui.CAP_ROUND }
+                let pen_rest = ui.canvas.StrokeStyle { width: stroke_w, ink: rest_ink, caps: ui.CAP_ROUND }
+                for i in 0u64..bars.len() {
+                    let frac = (i.to_f32() + 0.5) / count.to_f32()
+                    let pen = if unmuted && frac <= progress { pen_played } else { pen_rest }
+                    let x = (i.to_f32() + 0.5) * step
+                    let half = std.num.max(std.num.clamp(bars[i], 0.0, 1.0) * (wave_h - kit.SPACE_SM) / 2.0, 1.5)
+                    c.line(ui.canvas.Pt.new(x, wave_h / 2.0 - half), ui.canvas.Pt.new(x, wave_h / 2.0 + half), pen)
+                }
+            }
+            probe.name(mut v, "media-hover-preview-waveform")
+        } else {
+            kit.icon(mut v, "kind", .Wave, kit.ICON_MAIN, t.text_muted)
+        }
+        return
+    }
+
+    if a.texture_ready && !a.failed {
+        v.image("live", ui.Size { w: disp_w, h: disp_h }, ui.ImageId.external(HOVER_PREVIEW_SLOT))
+        probe.name(mut v, "media-hover-preview-live")
+        return
+    }
+
+    // Loading or graceful fallback: show the existing static thumbnail immediately, never blocking.
+    if desk.shots.of_file(a.id) is .Some(.Still(thumb)) {
+        v.image("fallback", ui.Size { w: disp_w, h: disp_h }, thumb)
+        probe.name(mut v, "media-hover-preview-fallback")
+    } else {
+        kit.icon(mut v, "kind", if a.kind == .Video { .Film } else { .Picture }, kit.ICON_MAIN, t.text_muted)
+    }
+}
+
+priv fn view_hover_speaker(mut v: ui.View<Msg>, desk: zonda_ui.Desk, a: HoverActive) {
+    let t = desk.theme
+    let has_sound = a.kind == .Audio || a.has_audio != .Some(false)
+    let is_unmuted = has_sound && !a.muted
+    let icon = if is_unmuted { kit.Icon.Sound } else { kit.Icon.Muted }
+    let label = desk.say(if !has_sound {
+        "media-hover-preview-no-audio"
+    } else if a.muted {
+        "media-hover-preview-unmute"
+    } else {
+        "media-hover-preview-mute"
+    })
+    let spec = kit.IconButtonSpec {
+        kind: .Secondary
+        size: .Sm
+        disabled: !has_sound
+        is_on: .Some(is_unmuted)
+        tooltip: label.clone()
+    }
+    v.row("speaker-row", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, style: v.style(ui.Style { pad: ui.Insets.all(kit.SPACE_XS) }) }) { mut v =>
+        kit.icon_button(mut v, "media-hover-preview-speaker", icon, label, spec, t, Msg.ToggleHoverMute)
+    }
+}

@@ -1,0 +1,214 @@
+// Unit and adversarial tests for `ext["zonda.sound"]` and `eval_audio_plan` purpose handling.
+namespace zonda.doc
+
+priv fn snd_secs(s: i64) -> zonda.time.Ticks {
+    zonda.time.Ticks.new(s * zonda.time.TICKS_PER_SECOND)
+}
+
+priv fn snd_project(with_ordinary_audio: bool, with_guide: bool) -> Project fails { DocError } {
+    let p = Project.new("Reel Guide Test", "2026-12-27T06:00:00Z")?
+    p.media.insert("m-photo", SmartMedia {
+        id: "m-photo",
+        kind: .Image,
+        storage: .CopiedAsset,
+        asset_path: "assets/photo.png",
+        sha256: "a".repeat(64),
+        size_bytes: 1024,
+        width: 1080,
+        height: 1920,
+    })
+    p.media.insert("m-voice", SmartMedia {
+        id: "m-voice",
+        kind: .Audio,
+        storage: .CopiedAsset,
+        asset_path: "assets/voice.wav",
+        sha256: "b".repeat(64),
+        size_bytes: 2048,
+        width: 0,
+        height: 0,
+        duration: .Some(snd_secs(5)),
+    })
+    p.media.insert("m-song", SmartMedia {
+        id: "m-song",
+        kind: .Audio,
+        storage: .CopiedAsset,
+        asset_path: "assets/song.mp3",
+        sha256: "c".repeat(64),
+        size_bytes: 4096,
+        width: 0,
+        height: 0,
+        duration: .Some(snd_secs(10)),
+    })
+    let one = try { zonda.time.Rational.new(1, 1)? } catch { e => fail .Time(e) }
+    let fps = try { zonda.time.FrameRate.new(30, 1)? } catch { e => fail .Time(e) }
+    p.compositions.insert("comp-reel", Composition {
+        id: "comp-reel",
+        name: "Reel",
+        body: .Timed {
+            timeline: Timeline {
+                width: 1080,
+                height: 1920,
+                background: ColorRgba.from_u8(0, 0, 0, 255),
+                frame_rate: fps,
+                duration: snd_secs(5),
+                tracks: [Track {
+                    id: "track-v1",
+                    name: "Video",
+                    kind: .Video,
+                    visible: true,
+                    clips: [Clip {
+                        id: "clip-p1",
+                        name: "Photo",
+                        media_id: "m-photo",
+                        timeline_in: zonda.time.ZERO,
+                        duration: snd_secs(5),
+                        source_in: zonda.time.ZERO,
+                        playback_rate: one,
+                        opacity: 1.0f32,
+                        transform: Transform2D { x: 540.0f32, y: 960.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 },
+                    }],
+                }],
+            },
+        },
+    })
+    let audio_tracks: Vec<AudioTrack> = []
+    if with_ordinary_audio {
+        audio_tracks.push(AudioTrack {
+            id: "track-voice",
+            name: "Voiceover",
+            gain: 1.0f32,
+            clips: [AudioClip {
+                id: "aclip-voice",
+                name: "Voice",
+                media_id: "m-voice",
+                timeline_in: zonda.time.ZERO,
+                duration: snd_secs(5),
+                source_in: zonda.time.ZERO,
+                playback_rate: one,
+                gain: 0.8f32,
+            }],
+        })
+    }
+    if with_guide {
+        audio_tracks.push(AudioTrack {
+            id: "track-guide",
+            name: "Hit Song",
+            gain: 0.75f32,
+            clips: [AudioClip {
+                id: "aclip-guide",
+                name: "Hit Song",
+                media_id: "m-song",
+                timeline_in: zonda.time.ZERO,
+                duration: snd_secs(5),
+                source_in: zonda.time.ZERO,
+                playback_rate: one,
+                gain: 1.0f32,
+            }],
+        })
+        let ext = SoundExt {}
+        ext.set_guide_track("comp-reel", .Some("track-guide"))
+        write_sound_ext(mut p, ext)?
+    }
+    if !audio_tracks.is_empty() {
+        p.audio_tracks.insert("comp-reel", move audio_tracks)
+    }
+    p
+}
+
+test "sound ext round-trips cleanly and omits key when empty" {
+    let plain = snd_project(true, false)?
+    let plain_json = plain.to_json_pretty()?
+    assert !plain_json.contains(SOUND_EXT_NAMESPACE)
+    let plain_reloaded = Project.from_json_str(plain_json)?
+    assert read_sound_ext(plain_reloaded)? is .None
+    assert eval_audio_plan(plain_reloaded, "comp-reel", .Playback)? == eval_audio_plan(plain_reloaded, "comp-reel", .Export)?
+
+    let guided = snd_project(true, true)?
+    let guided_json = guided.to_json_pretty()?
+    assert guided_json.contains(SOUND_EXT_NAMESPACE)
+    let reloaded = Project.from_json_str(guided_json)?
+    assert guide_track_id(reloaded, "comp-reel")? == .Some("track-guide")
+    assert is_guide_track(reloaded, "comp-reel", "track-guide")
+    assert !is_guide_track(reloaded, "comp-reel", "track-voice")
+
+    // Replacing the guide keeps only one guide per composition.
+    let ext = read_sound_ext(reloaded)? ?? SoundExt {}
+    ext.set_guide_track("comp-reel", .Some("track-voice"))
+    write_sound_ext(mut reloaded, ext)?
+    assert guide_track_id(reloaded, "comp-reel")? == .Some("track-voice")
+
+    // Clearing the last guide removes `ext["zonda.sound"]` completely.
+    let ext2 = read_sound_ext(reloaded)? ?? SoundExt {}
+    ext2.set_guide_track("comp-reel", .None)
+    assert ext2.is_empty()
+    write_sound_ext(mut reloaded, ext2)?
+    assert !reloaded.ext.contains(SOUND_EXT_NAMESPACE)
+    assert !reloaded.to_json_pretty()?.contains(SOUND_EXT_NAMESPACE)
+}
+
+test "eval_audio_plan includes guide for Playback and matches project without guide for Export" {
+    let without_guide = snd_project(true, false)?
+    let with_guide = snd_project(true, true)?
+
+    let playback = eval_audio_plan(with_guide, "comp-reel", .Playback)?
+    assert playback.has_explicit_audio_tracks
+    assert playback.spans.len() == 2
+    assert playback.spans[0].track_id == "track-voice"
+    assert playback.spans[1].track_id == "track-guide"
+
+    let export_with_guide = eval_audio_plan(with_guide, "comp-reel", .Export)?
+    let export_without_guide = eval_audio_plan(without_guide, "comp-reel", .Export)?
+    assert export_with_guide == export_without_guide
+    assert export_with_guide.spans.len() == 1
+    assert export_with_guide.spans[0].track_id == "track-voice"
+}
+
+test "reel whose only sound is the guide has empty export audio plan and no explicit tracks" {
+    let guide_only = snd_project(false, true)?
+    let silent = snd_project(false, false)?
+
+    let playback = eval_audio_plan(guide_only, "comp-reel", .Playback)?
+    assert playback.has_explicit_audio_tracks
+    assert playback.spans.len() == 1
+    assert playback.spans[0].track_id == "track-guide"
+
+    let export_plan = eval_audio_plan(guide_only, "comp-reel", .Export)?
+    let silent_plan = eval_audio_plan(silent, "comp-reel", .Export)?
+    assert export_plan == silent_plan
+    assert export_plan.spans.is_empty()
+    assert !export_plan.has_explicit_audio_tracks
+}
+
+test "sound ext rejects untrusted malformed JSON, unknown fields, empty maps, and over-limit entries" {
+    let base = snd_project(false, false)?
+    let bad_payloads: [str; 12] = [
+        "{}",
+        "{\"schema_version\":2,\"compositions\":{\"comp-reel\":{\"guide_track_id\":\"t\"}}}",
+        "{\"schema_version\":1}",
+        "{\"schema_version\":1,\"compositions\":{}}",
+        "{\"schema_version\":1,\"compositions\":{\"comp-reel\":{}}}",
+        "{\"schema_version\":1,\"compositions\":{\"comp-reel\":{\"guide_track_id\":\"\"}}}",
+        "{\"schema_version\":1,\"compositions\":{\"comp-reel\":{\"guide_track_id\":\"../evil\"}}}",
+        "{\"schema_version\":1,\"compositions\":{\"comp-reel\":{\"guide_track_id\":null}}}",
+        "{\"schema_version\":1,\"compositions\":{\"comp-reel\":{\"guide_track_id\":\"t\",\"extra\":1}}}",
+        "{\"schema_version\":1,\"compositions\":{\"comp-reel\":{\"guide_track_id\":\"t\"}},\"extra\":true}",
+        "{\"schema_version\":1,\"compositions\":{\"../bad\":{\"guide_track_id\":\"t\"}}}",
+        "{\"schema_version\":1,\"compositions\":{\"comp-reel\":{\"guide_track_id\":\"t\"},\"comp-reel\":{\"guide_track_id\":\"u\"}}}",
+    ]
+    for payload in bad_payloads {
+        let p = base.clone()
+        p.ext.insert(SOUND_EXT_NAMESPACE.clone(), payload.clone())
+        assert (try p.validate()).is_err()
+        assert (try read_sound_ext(p)).is_err()
+    }
+
+    // Exceeding MAX_SOUND_COMPOSITIONS must fail cleanly during decode without panic.
+    let entries: Vec<str> = []
+    for i in 0u64..(MAX_SOUND_COMPOSITIONS + 1) {
+        entries.push("\"c-$i\":{\"guide_track_id\":\"t-$i\"}")
+    }
+    let flood = base.clone()
+    flood.ext.insert(SOUND_EXT_NAMESPACE.clone(), "{\"schema_version\":1,\"compositions\":{${std.text.join(entries, ",")}}}")
+    assert (try flood.validate()).is_err()
+    assert (try read_sound_ext(flood)).is_err()
+}

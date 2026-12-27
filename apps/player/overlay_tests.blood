@@ -1,0 +1,119 @@
+/// The built-in overlays in the window: the same picture as `render-frame` at each tick, in time for the next refresh.
+namespace player
+
+fn give_overlays(mut p: zonda.doc.Project, on: [(str, str, str)]) fails { zonda.doc.DocError } {
+    let fx = zonda.doc.read_shader_effects_ext(p)? ?? zonda.doc.AppliedShaderEffectsExt.default()
+    for (track, clip, id) in on {
+        fx.shaders.insert(id.clone(), zonda.doc.ShaderAsset {
+            id: id.clone(), name: id.clone(), kind: .Filter, source: .Inline { wgsl: zonda.data.builtin_effect_wgsl(id) ?? "" }, sha256: .None
+            params: [
+                zonda.doc.ShaderParamSpec { name: "all", slot: 0u8, default: .Vec4([0.7f32, 0.5, 1.0, 0.5]) }
+                zonda.doc.ShaderParamSpec { name: "seed", slot: 1u8, default: .Float(3.0f32) }
+                zonda.doc.ShaderParamSpec { name: "speed", slot: 1u8, component: 1u8, default: .Float(1.0f32) }
+                zonda.doc.ShaderParamSpec { name: "color", slot: 2u8, default: .Vec4([1.0f32, 0.9, 0.7, 1.0]) }
+            ]
+        })
+        let all = fx.clip_filters.remove("show") ?? Map.new()
+        let in_track = all.remove(track) ?? Map.new()
+        let filters = in_track.remove(clip) ?? []
+        filters.push(filter("o-$id", id))
+        in_track.insert(clip.clone(), filters)
+        all.insert(track.clone(), in_track)
+        fx.clip_filters.insert("show", all)
+    }
+    zonda.doc.write_shader_effects_ext(mut p, fx)?
+    p.validate()?
+}
+
+test "overlays play and are sought as render-frame draws them, also on a photo that stands still" {
+    provide {
+        Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio
+    } {
+        let td = std.r#test.TempDir.with_prefix("film_overlays")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let p = show(dir)?
+        // On videos, in a transition, and on a photo, one of them before another filter.
+        give_overlays(mut p, [("v1", "q1", "film-grain"), ("v2", "a1", "motion-streaks"), ("v1", "q2", "light-leak"), ("i", "i1", "dust-particles"), ("i", "i1", "film-grain")])?
+        let sh = window()
+        let reference = Reference.open(dir, p)?
+        let view = FilmView.whole(320, 180)
+        let f = Film.open(p, dir, "show", SLOT, .Off, true)?
+        let worst: u8 = 0
+        assert f.pump(p, view, mut sh, START, HZ120)
+        f.play()
+        for i in 0u64..250 {
+            let _ = f.pump(p, view, mut sh, START + i * HZ120, HZ120)
+            worst = std.num.max(worst, render.compare_rgba_images(on_screen(mut f, sh)?, reference.at(dir, p, "show", f.position(), view)?)?.max_channel_delta)
+        }
+        assert worst == 0
+        f.pause()
+        for at in [650i64, 1199, 250, 1300, 650, 1599] {
+            f.seek(ms(at))
+            f.pump(p, view, mut sh, START, HZ120)
+            assert render.compare_rgba_images(on_screen(mut f, sh)?, reference.at(dir, p, "show", ms(at), view)?)?.max_channel_delta == 0
+        }
+        f.close(mut sh)
+        reference.close()
+        sh.close()
+    }
+}
+
+test "a photo under an overlay is drawn anew at each refresh, and one without is not" {
+    provide {
+        Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio
+    } {
+        let td = std.r#test.TempDir.with_prefix("film_overlay_pace")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let still = zonda.doc.Project.new("Photo", "2026-12-27T10:00:00Z")?
+        // As large as the film, for a filter draws as many pixels as the photo has.
+        let px: Vec<u8> = Vec.with_capacity(1920 * 1080 * 4)
+        for y in 0u64..1080 { for x in 0u64..1920 { px.push((x * 255 / 1920).to_u8()); px.push((y * 255 / 1080).to_u8()); px.push(110u8); px.push(255u8) } }
+        let bytes = render.encode_png_bytes(render.RgbaImageBuffer.new(1920u32, 1080u32, move px)?)?
+        std.sys.Fs.make_dir_all(std.path.join(dir, "assets"))?
+        std.sys.Fs.write(std.path.join(dir, "assets/photo.png"), bytes)?
+        still.media.insert("photo", zonda.doc.SmartMedia {
+            id: "photo", kind: .Image, storage: .CopiedAsset, asset_path: "assets/photo.png"
+            sha256: zonda.doc.sha256_bytes(bytes.view_of()), size_bytes: bytes.len(), width: 1920u32, height: 1080u32, duration: .None
+        })
+        let one = clip("p", "photo", 0, 3000, 0, 1, 1)?
+        one.transform = zonda.doc.Transform2D { x: 960.0f32, y: 540.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 }
+        add_timed(mut still, "show", 1920, 1080, 3000, [track("v", .Overlay, [one])])?
+        let moving = still.clone()
+        give_overlays(mut moving, [("v", "p", "motion-streaks"), ("v", "p", "light-leak"), ("v", "p", "dust-particles"), ("v", "p", "film-grain")])?
+        for (p, overlays) in [(still, false), (moving, true)] {
+            let sh = window()
+            // Without a graphics card the processor draws, a tenth of a second and more for each: there the budget says
+            // nothing, and a few frames say whether each is drawn.
+            let is_software = if render.adapter_of(sh.lent_adapter()) is .Some(card) { card.is_software } else { true }
+            let frames: u64 = if is_software { 12 } else { 300 }
+            let f = Film.open(p, dir, "show", SLOT, .Off, true)?
+            let view = FilmView.whole(1920, 1080)
+            let _ = f.pump(p, view, mut sh, START, HZ120)
+            let _ = on_screen(mut f, sh)?
+            f.play()
+            let took: Vec<u64> = []
+            let began = std.sys.Clock.now()
+            let (late, drawn) = (0u64, 0u64)
+            for i in 0..frames {
+                let from = std.sys.Clock.now()
+                if f.pump(p, view, mut sh, START + i * HZ120, HZ120) { drawn += 1 }
+                let spent = std.sys.Clock.now() - from
+                if spent > HZ120 { late += 1 }
+                took.push(spent)
+            }
+            took.sort()
+            // Reading the last picture back waits until the GPU has drawn them all: `pump` only hands them over.
+            let _ = on_screen(mut f, sh)?
+            let each = (std.sys.Clock.now() - began) / frames
+            std.sys.Stdio.eprintln("overlays $overlays: $drawn drawn, half in ${took[frames / 2] / 1000} us, 99 of 100 in ${took[(frames - 1) * 99 / 100] / 1000} us, the slowest ${took[frames - 1] / 1000} us, $late late; with the GPU ${each / 1000} us each")
+            assert if overlays { drawn >= frames - 1 } else { drawn <= 2 }
+            assert is_software || late == 0 && each < HZ120
+            f.close(mut sh)
+            sh.close()
+        }
+    }
+}

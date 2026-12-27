@@ -89,7 +89,7 @@ test "set_items preserves selected item by id across refresh" {
     let state = PaletteState.new()
     state.open(move initial_items)
 
-    // Pick `locale.switch:en` explicitly (enabled offline; External MCP is omitted per #210).
+    // Pick `locale.switch:en` explicitly (enabled offline).
     let en_idx: Option<u64> = .None
     let filtered = state.filtered()
     for i in 0..filtered.len() {
@@ -307,25 +307,38 @@ test "command_palette: fuzzy filtering is deterministic and keyboard navigation 
     assert !state.is_open()
 }
 
-test "dropped brand kit and external mcp palette entries are omitted" {
+test "brand kit palette entries appear as Use <name> with a project while global external mcp and providers entries surface with or without a project" {
     let catalog = zonda.i18n.bundled()?
     let reg = sample_daemon_registry()
     reg.commands.push(CommandDescriptor {
-        id: "brand_kit.apply.studio-dark", title_key: "cmd-brand-kit-apply-item", category_key: "cmd-category-brand"
+        id: "brand_kit.apply.studio-dark", title_key: "cmd-brand-kit-apply-item", category_key: "cmd-category-brand-kit"
         keywords: ["brand", "kit"], enabled: true, requires_project: true
-        args: [CommandArgSpec { name: "brand_kit_id", label_key: "arg-brand-kit", kind: .String, required: true, default_value: .Some("studio-dark") }]
+        args: [
+            CommandArgSpec { name: "brand_kit_id", label_key: "cmd-arg-brand-kit-id", kind: .String, required: true, default_value: .Some("studio-dark") }
+            CommandArgSpec { name: "brand_kit_name", label_key: "cmd-arg-brand-kit-name", kind: .String, required: false, default_value: .Some("Studio Dark") }
+        ]
     })
     reg.commands.push(CommandDescriptor {
         id: "settings.external_mcp", title_key: "cmd-settings-external-mcp-title", category_key: "cmd-category-settings"
         keywords: ["mcp"], enabled: true, requires_project: false, args: []
     })
-    let online = build_palette_items(catalog, .Some(reg), [], .Some("/tmp/projects/alpha"))
-    assert !online.any(|i| i.id.starts_with("brand_kit.apply"))
-    assert !online.any(|i| i.id == "settings.external_mcp")
+    let online = build_palette_items(catalog, .Some(reg.clone()), [], .Some("/tmp/projects/alpha"))
+    assert online.any(|i| i.id == "brand_kit.apply.studio-dark" && i.title == "Use Studio Dark")
+    assert online.any(|i| i.id == PALETTE_CMD_EXTERNAL_MCP_ID && i.action == .OpenExternalMcpSettings)
+    assert online.any(|i| i.id == PALETTE_CMD_OPEN_PROVIDERS_ID && i.enabled)
+
+    // Connected daemon with NO active project must still surface global drawers (#177) while hiding project-only brand kits.
+    let no_project_reg = CommandRegistryResponse {
+        schema_version: 1, active_project: .None, commands: reg.commands.clone(), projects: []
+    }
+    let connected_no_proj = build_palette_items(catalog, .Some(no_project_reg), [], .None)
+    assert !connected_no_proj.any(|i| i.id.starts_with("brand_kit.apply"))
+    assert connected_no_proj.any(|i| i.id == PALETTE_CMD_EXTERNAL_MCP_ID && i.enabled)
+    assert connected_no_proj.any(|i| i.id == PALETTE_CMD_OPEN_PROVIDERS_ID && i.enabled)
 
     let offline = build_palette_items(catalog, .None, [], .None)
     assert !offline.any(|i| i.id.starts_with("brand_kit.apply"))
-    assert !offline.any(|i| i.id == "settings.external_mcp")
+    assert offline.any(|i| i.id == PALETTE_CMD_EXTERNAL_MCP_ID)
 }
 
 test "extension hook lets sibling panels contribute and remove palette entries" {
@@ -667,5 +680,137 @@ test "command_palette: daemon connection fetches command registry and rejects tr
         // Undo on empty history returns structured HTTP error (not panic).
         let undo_res = try client.call("/v1/projects/undo", .Some("{\"project_dir\":${zonda_ui.json_text(proj_dir)}}"))
         assert undo_res is .Err(_)
+    }
+}
+
+test "command_palette: brand kit hover preview, Spanish localization, and keyboard apply" {
+    let payload = "{\"brand_kits\":[{\"brand_kit\":{\"schema_version\":1,\"id\":\"zonda.brand.cobalt-signal\",\"name\":\"Cobalt Signal\",\"version\":\"0.1.0\",\"palette\":{\"primary\":\"#1E58F5\"},\"typography\":{\"heading\":\"Liberation Serif\"}},\"plugin_id\":\"zonda.builtin.brand-kits\",\"source\":\"built_in\"}],\"platform_presets\":[]}"
+    let .Ok(cat) = zonda_ui.panels.presets.BrandPresetsCatalog.from_plugins_json(payload) else { assert false; return }
+
+    let desk = zonda_ui.Desk.new(zonda_ui.LaunchConfig {}, true)?
+    desk.status = .Connected { pid: 1u32, port: 2u16 }
+    let project = zonda.doc.Project.new("Palette Brand Test", "2026-01-01T00:00:00Z")?
+    desk.mirror = .Some(zonda_ui.Mirror { project_dir: "/projects/A", revision: 1u64, project: project.clone() })
+
+    let action = PaletteAction.ApplyBrandKit { brand_kit_id: "zonda.brand.cobalt-signal", name: "Cobalt Signal" }
+    // point_of(.ApplyBrandKit) returns a Preview Ask with the kit's apply transaction
+    let .Some(ask) = point_of(action.clone(), [], cat.brand_kits.view_of(), desk) else { assert false; return }
+    assert ask is .Preview { label: "Use Cobalt Signal", change: .Transaction(_) }
+
+    // Spanish palette formats "Usar Cobalt Signal"
+    let es_cat = zonda.i18n.bundled()?
+    let _ = es_cat.set_locale("es")?
+    let reg = CommandRegistryResponse {
+        schema_version: 1u32,
+        active_project: .Some("/projects/A"),
+        commands: [
+            CommandDescriptor {
+                id: "brand_kit.apply.zonda-brand-cobalt-signal",
+                title_key: "cmd-brand-kit-apply",
+                category_key: "cmd-category-brand",
+                keywords: ["brand", "cobalt"],
+                shortcut: .None,
+                enabled: true,
+                requires_project: true,
+                args: [
+                    CommandArgSpec { name: "brand_kit_id", label_key: "cmd-arg-brand-kit", kind: .String, required: true, default_value: .Some("zonda.brand.cobalt-signal") },
+                    CommandArgSpec { name: "brand_kit_name", label_key: "cmd-arg-brand-kit-name", kind: .String, required: false, default_value: .Some("Cobalt Signal") },
+                ],
+            },
+        ],
+        projects: [],
+    }
+    let es_items = build_palette_items(es_cat, .Some(reg.clone()), [], .Some("/projects/A"))
+    assert es_items.any(|i| i.action == action && i.title == "Usar Cobalt Signal")
+
+    // Keyboard filtering + Enter confirmation dispatches POST /v1/plugins/brand-kits/apply
+    let en_items = build_palette_items(desk.i18n, .Some(reg), [], .Some("/projects/A"))
+    let p = State { kits: cat.brand_kits.clone() }
+    p.palette.open(move en_items)
+    let out = zonda_ui.Out.new()
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+    on(mut p, .QueryChanged("cobalt"), desk, mut out, mut cmds)
+    assert p.palette.selected_item() is .Some(sel) && sel.action == action
+    let _ = out.take()
+    on(mut p, .ConfirmSelected, desk, mut out, mut cmds)
+    assert out.asks.any(|a| a.1 is .Call { tag: "palette-apply-brand-kit", route: "/v1/plugins/brand-kits/apply", .. })
+}
+
+test "command_palette: view.right_pane entry switches label and action with right_open in en and es" {
+    let desk = zonda_ui.Desk.new(zonda_ui.LaunchConfig { locale: .Some("en") }, true)?
+    let st = State {}
+    // Disabled on the start screen when no project is open.
+    let items_no_project = build_items(st, desk)
+    assert items_no_project.any(|it| it.id == "view.right_pane" && !it.enabled)
+
+    desk.mirror = .Some(zonda_ui.Mirror {
+        project_dir: "/projects/Demo", revision: 1, can_undo: false
+        project: zonda.doc.Project.new("Demo", "2026-12-15T00:00:00Z")?, project_json: "{}"
+    })
+    let items_open = build_items(st, desk)
+    assert items_open.any(|it| it.id == "view.right_pane" && it.enabled && it.title == "Hide the right pane" && it.shortcut == .Some("Ctrl+Shift+B") && it.action == .ToggleRightPane { open: false })
+
+    desk.layout.set_right_open(false)
+    let items_closed = build_items(st, desk)
+    assert items_closed.any(|it| it.id == "view.right_pane" && it.enabled && it.title == "Show the right pane" && it.shortcut == .Some("Ctrl+Shift+B") && it.action == .ToggleRightPane { open: true })
+
+    let _ = desk.i18n.set_locale("es")?
+    let items_es_closed = build_items(st, desk)
+    assert items_es_closed.any(|it| it.id == "view.right_pane" && it.enabled && it.title == "Mostrar el panel derecho" && it.shortcut == .Some("Ctrl+Shift+B") && it.action == .ToggleRightPane { open: true })
+    desk.layout.set_right_open(true)
+    let items_es_open = build_items(st, desk)
+    assert items_es_open.any(|it| it.id == "view.right_pane" && it.enabled && it.title == "Ocultar el panel derecho" && it.shortcut == .Some("Ctrl+Shift+B") && it.action == .ToggleRightPane { open: false })
+}
+
+priv fn row_of(s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, id: str) -> Option<PaletteItem> {
+    for one in build_items(s.app.panels.palette, s.app.desk) { if one.id == id || one.action is .RestoreTimeTravelSnapshot { snapshot_id, .. } && snapshot_id == id { return .Some(one.clone()) } }
+    .None
+}
+
+priv fn command_json(id: str) -> str { "{\"id\":\"$id\",\"title_key\":\"cmd-edit-undo-title\",\"category_key\":\"cmd-category-edit\",\"keywords\":[],\"enabled\":true,\"requires_project\":true,\"args\":[]}" }
+
+test "while the project goes back to a version, from wherever, the command bar offers no other step" {
+    let sh = zonda_ui.Shell.new(zonda_ui.LaunchConfig { locale: .Some("en") }, true)?
+    sh.desk.status = .Connected { pid: 1u32, port: 2u16 }
+    sh.desk.mirror = .Some(make_mirror("/projects/A")?)
+    sh.desk.enabled_commands = ["edit.undo", "edit.redo"]
+    sh.desk.commands_json = "{\"schema_version\":1,\"active_project\":\"/projects/A\",\"commands\":[${command_json("edit.undo")},${command_json("edit.redo")},${command_json("snapshot.restore")}],\"projects\":[]}"
+    sh.panels.palette.snapshots = [TimeTravelSnapshot { snapshot_id: "snap-1", label: "Saved Cut", kind: .Named, created_at: "2026-12-15T12:00:00Z", revision: 1 }]
+    let s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg> = probe.Stage.open(move sh, zonda_ui.WINDOW_W, zonda_ui.WINDOW_H)
+    for id in ["edit.undo", "edit.redo", "snap-1"] { assert row_of(s, id) is .Some(it) && it.enabled }
+    assert row_of(s, "snap-1") is .Some(it) && it.point is .Some(_)
+
+    // Chosen here, one press is enough.
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+    let out = zonda_ui.Out.new()
+    s.app.panels.palette.palette.open(build_items(s.app.panels.palette, s.app.desk), .Some(.Versions))
+    let .Some(version) = row_of(s, "snap-1") else { assert false; return }
+    on(mut s.app.panels.palette, .ClickItem(version.id.clone()), s.app.desk, mut out, mut cmds)
+    assert out.take().any(|pair| pair.1 is .Call { route: "/v1/projects/snapshots/restore", .. }) && s.app.panels.palette.restore_in_flight
+
+    for from in ["bar", "chat", "drawer"] {
+        s.app.panels.palette.restore_in_flight = from == "bar"
+        s.app.panels.chat.undo_in_flight = from == "chat"
+        s.app.panels.time_travel.restore_in_flight = from == "drawer"
+        s.app.settle()
+        assert s.app.desk.is_restoring && !s.app.desk.is_command_enabled("edit.undo")
+        for id in ["edit.undo", "edit.redo", "snap-1"] { assert row_of(s, id) is .Some(it) && !it.enabled && it.point is .None }
+        assert row_of(s, "snap-1") is .Some(it) && it.subtitle == .Some("Going back…")
+        for action in [PaletteAction.Undo, .Redo, .RestoreTimeTravelSnapshot { snapshot_id: "snap-1", label: "" }] { execute_action(action.clone(), [], s.app.desk, mut out, mut cmds) }
+        zonda_ui.panels.time_travel.on(mut s.app.panels.time_travel, .Restore("snap-1"), s.app.desk, mut out, mut cmds)
+        zonda_ui.panels.time_travel.on(mut s.app.panels.time_travel, .Undo, s.app.desk, mut out, mut cmds)
+        assert out.take().is_empty()
+    }
+    s.app.panels.time_travel.restore_in_flight = false
+
+    // However it ends, all of it is offered again.
+    let ends: Vec<zonda_ui.Event> = [.Answer { tag: "palette-restore-snapshot", result: .Err("no") }, .Refused { tag: "palette-restore-snapshot", project_dir: "/projects/A" }, .Disconnected, .ProjectChanged]
+    for event in ends {
+        s.app.panels.palette.restore_in_flight = true
+        s.app.settle()
+        assert s.app.desk.is_restoring
+        hear(mut s.app.panels.palette, event.clone(), s.app.desk, mut out)
+        s.app.settle()
+        assert !s.app.panels.palette.restore_in_flight && !s.app.desk.is_restoring
     }
 }

@@ -27,12 +27,12 @@ name ▾  Undo  Redo   [ command bar                ]   Versions  Export     60 
 └─────────────────────┘ └ timeline ────────────┘ └─────────────────────┘
 ```
 
-`pkg/layout` holds the widths, the tabs and whether the left pane is open; `frame.blood` only draws them.
+`pkg/layout` holds the widths, the tabs and whether the side panes are open; `frame.blood` only draws them.
 
-- **Widths.** Ask `pane_widths(v, desk)` for the room there is. Never assume a width: the sides start at 236 and 316 and can be dragged. A closed left pane is 0 wide.
+- **Widths.** Ask `pane_widths(v, desk)` for the room there is. Never assume a width: the sides start at 236 and 316 and can be dragged. A closed side pane is 0 wide.
 - **Left pane.** `Ctrl+B` closes and opens it. It starts closed in a window narrower than 980, until somebody opens it.
-- **Right pane.** Picking a layer or a clip shows Edit. Letting it go returns to the tab from before, unless a tab was chosen by hand meanwhile (`Shell.follow_pick`). A panel only changes the selection; the tab follows.
-- **Bringing a panel up.** Ask `.ShowSection(..)` or `.ShowTab(..)`, and let the shell find the place and open the left pane.
+- **Right pane.** `Ctrl+Shift+B` closes and opens it. Picking a layer or a clip shows Edit (without reopening a collapsed pane). Letting it go returns to the tab from before, unless a tab was chosen by hand meanwhile (`Shell.follow_pick`). A panel only changes the selection; the tab follows.
+- **Bringing a panel up.** Ask `.ShowSection(..)` or `.ShowTab(..)`, and let the shell find the place and open the side pane it lives in.
 - **Canvas height.** `stage_place` says where the canvas starts and how high it is. It moves down while the command bar's menu is open, so the menu never covers the picture. Whatever is placed over the canvas from outside (the film) takes its place from there too.
 - **`slot-brand`** holds the Brand panel. Brand kits (#214) go above its colors.
 
@@ -122,7 +122,13 @@ It reaches its AI once, or its text and files go back to the project and the cha
 | Cancel, or Remove | gone | not shown yet | while its chat is made: back into the message box, and the daemon forgets the empty chat (`discard_empty`). After that the daemon ends the turn; it is told again once it has the message, in case the cancel overtook it | the daemon ends the turn |
 | The window closes | is in the message box of its project next time | is in the message box of the next project | as when it waits | |
 
-Send while the daemon is away follows the same rule: without a connected AI, or behind others that wait, the request waits; with one in use it goes out, which brings the daemon back.
+While the daemon is away Send can't be pressed, and the text and the files stay in the message box. Reconnect above it, and Enter in it, ask the daemon for the list of chats, which brings it back. What the command bar asks for (`AskFor`) still goes out, or waits.
+
+A question of an AI leaves the screen while its answer, or a cancel, is on its way (`held_permissions`). It comes back when that fails. When the daemon says that nobody waited for the answer, it is asked once more, and then no more.
+
+#### Going back in a chat
+
+Before and After of a turn go back at once when nothing came after it. Otherwise the turn first says what else is undone (`going_back`). Until the project changes again, the turn then says what happened and the undone ones are marked. A text that isn't saved stops both (`desk.has_unsaved_copy`). `nothing_lost_tests.blood` checks this and the two paragraphs above.
 
 A daemon that died is looked for again by itself, after 1 s, 2 s, 4 s and so on up to every minute (`Comeback` in `bridge.blood`). One that was stopped removed its `daemon.json`, and stays stopped until something is asked of it.
 
@@ -161,11 +167,11 @@ From the repository root:
 
 ```sh
 tools/blood check apps/zonda_ui
-tools/blood build zondad.main -o out/zondad && tools/blood build mock_acp.main -o out/zonda-mock-acp
-ZONDA_DAEMON_BIN=$PWD/out/zondad ZONDA_MOCK_ACP_BIN=$PWD/out/zonda-mock-acp tools/blood test apps/zonda_ui
+tools/build-bin zondad.main -o out/zondad && tools/build-bin mock_acp.main -o out/zonda-mock-acp && tools/build-bin mock_media_tool.main -o out/zonda-mock-media-tool
+ZONDA_DAEMON_BIN=$PWD/out/zondad ZONDA_MOCK_ACP_BIN=$PWD/out/zonda-mock-acp ZONDA_MOCK_MEDIA_TOOL_BIN=$PWD/out/zonda-mock-media-tool tools/blood test apps/zonda_ui
 ```
 
-Without `zondad`, the live tests print "skipped" and pass. In a `probe.Stage`, `zonda_ui.TO_SPANISH` switches the language from the command bar.
+The three media-tool live tests fail hard without `zondad` and `zonda-mock-media-tool` (via absolute paths in `ZONDA_DAEMON_BIN` and `ZONDA_MOCK_MEDIA_TOOL_BIN`); older daemon live tests still print "skipped" and pass without `zondad`. In a `probe.Stage`, `zonda_ui.TO_SPANISH` switches the language from the command bar.
 
 To see the window without a screen, in both looks and at both sizes, with folders of your own so that nothing touches the real ones:
 

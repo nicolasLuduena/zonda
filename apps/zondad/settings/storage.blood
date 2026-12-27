@@ -9,6 +9,8 @@ namespace zondad
 /// How deep and how far a walk goes at most.
 const MAX_CACHE_DEPTH: u64 = 8
 const MAX_CACHE_ENTRIES: u64 = 100_000
+/// Grace period protecting freshly staged Library temp files from mid-add cache clearing.
+const LIBRARY_TMP_GRACE_NS: i64 = 60_000_000_000i64
 
 /// A folder of ours: `parts` below `base`, which the user chose and which may lie behind links.
 @derive(Eq, Show)
@@ -32,7 +34,7 @@ enum CacheKind {
 }
 
 fn CacheKind.of_folder(name: str) -> CacheKind {
-    match name { "thumbnails" | "waveforms" | "filmstrips" => .Regenerable, "models" => .Model, _ => .Temporary }
+    match name { "thumbnails" | "waveforms" | "filmstrips" | "library" => .Regenerable, "models" => .Model, _ => .Temporary }
 }
 
 @derive(Copy, Eq, Show, std.Json)
@@ -124,7 +126,19 @@ struct Clearing {
 }
 
 /// One walk through the caches. With a `clearing` it removes what it may.
-struct CacheWalk { found: StorageUse = StorageUse {}, entries: u64 = 0, clearing: Option<Clearing> = .None, freed: u64 = 0 }
+struct CacheWalk {
+    found: StorageUse = StorageUse {},
+    entries: u64 = 0,
+    clearing: Option<Clearing> = .None,
+    freed: u64 = 0,
+    app_library_dir: Option<str> = .None,
+}
+
+priv fn resolved_app_library_dir(root: CacheRoot) -> Option<str> needs { std.sys.Fs } {
+    let dir = std.sys.Fs.resolve(root.base) ?? return .None
+    for part in root.parts { dir = std.path.join(dir, part) }
+    .Some(std.path.join(dir, "library"))
+}
 
 fn CacheWalk.root(mut w: CacheWalk, root: CacheRoot, whole: Option<CacheKind>) needs { std.sys.Fs } {
     // Nothing has been put there yet.
@@ -195,7 +209,21 @@ fn CacheWalk.enter_path(mut w: CacheWalk, at: str, real: str, rest: [str], kind:
 }
 
 fn CacheWalk.file_verified(mut w: CacheWalk, at: str, real: str, entry: std.sys.Stat, kind: CacheKind) needs { std.sys.Fs } {
-    if w.clearing is .Some(c) && kind != .Model && entry.modified <= c.began && !c.used.contains(real) {
+    // Keep the anchored app-cache Library catalogue index across cache clears and exclude it from
+    // `regenerable_bytes` so Settings does not report permanently unclearable cache; thumbnails and
+    // expired temp files under `library/thumbs/` and `library/tmp/` remain clearable.
+    if w.app_library_dir is .Some(lib_dir) {
+        if real == std.path.join(lib_dir, "index.json") || real == std.path.join(lib_dir, "index_meta.json") {
+            return
+        }
+    }
+    let in_active_lib_tmp = if w.app_library_dir is .Some(lib_dir) && w.clearing is .Some(c) {
+        let tmp_dir = std.path.join(lib_dir, "tmp")
+        (real.starts_with("${tmp_dir}/") || real.starts_with("${tmp_dir}\\")) && entry.modified.ns > c.began.ns - LIBRARY_TMP_GRACE_NS
+    } else {
+        false
+    }
+    if w.clearing is .Some(c) && kind != .Model && !in_active_lib_tmp && entry.modified <= c.began && !c.used.contains(real) {
         let again = try std.sys.Fs.lstat(at)
         if again is .Ok(now_st) && now_st.kind is .File && now_st.file_id() == entry.file_id() {
             if (try std.sys.Fs.remove(at)) is .Ok(_) { w.freed += entry.len; return }
@@ -214,6 +242,7 @@ fn CacheWalk.count_file(mut w: CacheWalk, len: u64, kind: CacheKind) {
 
 /// Walks through the caches of the app and of `project`, which is a real path or `""`. The models are only counted.
 fn CacheWalk.all(mut w: CacheWalk, project: str, facts: Facts) needs { std.sys.Fs } {
+    if facts.app_cache is .Some(root) { w.app_library_dir = resolved_app_library_dir(root) }
     if project != "" { w.root(project_cache(project), .None) }
     if facts.app_cache is .Some(root) { w.root(root, .None) }
     if facts.models is .Some(root) { w.root(root, .Some(.Model)) }

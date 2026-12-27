@@ -1,0 +1,389 @@
+/// Daemon-side runner for Code Mode `execute` calls.
+///
+/// Runs on dedicated `code_mode_jobs` workers OUTSIDE `Edits`, so `execute` never holds a
+/// project's per-project edit slot while its own bridged tool calls execute via `OwnDoor`
+/// through `/v1/mcp`. Every sub-call inherits the caller's exact auth/project scope,
+/// Turn Undo snapshot tracking, and secret scrubbing.
+namespace zondad
+
+const CODE_MODE_WORKERS: u64 = 2
+const CODE_MODE_POLL_SLICE_NS: u64 = 20_000_000
+
+struct CodeModeJob {
+    who: u64,
+    call_id: str,
+    code: str,
+    project: str,
+    agent: str,
+    limits: zonda.code_mode.SandboxLimits,
+    secrets: Vec<str>,
+    helper_bin: str,
+    own: OwnDoor,
+}
+
+fn work_code_mode(
+    jobs: std.sync.Channel<CodeModeJob>,
+    done: std.sync.Channel<Done>,
+    waker: std.sys.Waker,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random } {
+    loop {
+        let job = jobs.recv() ?? return
+        let who = job.who
+        let own = job.own.clone()
+        let reply = run_code_mode_job(job, own)
+        let _ = done.send(Done.Answered { who, reply })
+        waker.wake()
+    }
+}
+
+/// Runs one Code Mode script in a fresh isolated helper subprocess with wall-clock kill timeout.
+fn run_code_mode_job(
+    job: CodeModeJob,
+    own: OwnDoor,
+) -> Reply needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random } {
+    let lim = job.limits.clamped()
+    if job.code.len() > lim.max_source_bytes {
+        return tool_refusal(job.call_id, "Code Mode script (${job.code.len()} bytes) exceeds limit of ${lim.max_source_bytes} bytes")
+    }
+    if job.helper_bin == "" {
+        return tool_refusal(job.call_id, "Code Mode helper binary is unavailable")
+    }
+    let key_bytes = try std.sys.Random.bytes(16)
+    let (hash_key_lo, hash_key_hi) = match key_bytes {
+        .Ok(bs) => (read_le_u64(bs, 0), read_le_u64(bs, 8)),
+        .Err(_) => return tool_refusal(job.call_id, "failed to generate sandbox hash key"),
+    }
+    let timeout_ns = lim.timeout_ms * 1_000_000
+    let deadline = std.sys.Clock.now().saturating_add(timeout_ns)
+
+    let cmd = std.sys.command(job.helper_bin)
+    cmd.args = [CODE_MODE_HELPER_ARG, "${std.sys.Process.pid()}"]
+    // Empty environment and root cwd: zero tokens, zero secrets, zero project paths.
+    cmd.env = .Some([])
+    if !(std.os.target() is .Windows) {
+        cmd.cwd = "/"
+    }
+    cmd.timeout_ns = timeout_ns
+
+    let spawned = try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+    })
+    let child = match move spawned {
+        .Ok(c) => c,
+        .Err(e) => return tool_refusal(job.call_id, "failed to start Code Mode helper: ${e.kind.message()}"),
+    }
+    defer { std.sys.IoChild.abort(move child) }
+
+    let run_req = zonda.code_mode.HelperRunRequest {
+        code: job.code.clone(),
+        limits: lim.clone(),
+        hash_key_lo,
+        hash_key_hi,
+    }
+    let req_line = "${std.json.encode(run_req)}\n"
+    if !write_all_to_child(mut child, std.bytes.of_str(req_line), deadline) {
+        return tool_refusal(job.call_id, "failed to send script to Code Mode helper before timeout")
+    }
+
+    let stdout_buf = std.bytes.Bytes.new()
+    let bridged_calls: u64 = 0
+    loop {
+        let read = read_line_from_child(mut child, mut stdout_buf, deadline)
+        let line = match move read {
+            .Line(text) => text,
+            .TimedOut => return tool_refusal(job.call_id, "Code Mode script timed out after ${lim.timeout_ms} ms"),
+            .TooLarge => return tool_refusal(job.call_id, "Code Mode helper exceeded maximum wire frame size"),
+            .Closed => return tool_refusal(job.call_id, "Code Mode helper terminated unexpectedly"),
+        }
+        let msg = match zonda.code_mode.decode_helper_message(line) {
+            .Ok(m) => m,
+            .Err(err) => return tool_refusal(job.call_id, "Code Mode helper protocol error: ${err}"),
+        }
+        if msg.kind == "tool_call" {
+            bridged_calls += 1
+            let result = if bridged_calls > lim.max_tool_calls {
+                zonda.code_mode.HelperToolResult {
+                    seq: msg.seq,
+                    ok: false,
+                    payload_json: "script exceeded maximum tool calls (${lim.max_tool_calls})",
+                }
+            } else if !zonda.code_mode.is_allowed_tool(msg.tool) {
+                zonda.code_mode.HelperToolResult {
+                    seq: msg.seq,
+                    ok: false,
+                    payload_json: "tool `${msg.tool}` is not permitted in Code Mode",
+                }
+            } else {
+                let now = std.sys.Clock.now()
+                if now >= deadline {
+                    return tool_refusal(job.call_id, "Code Mode script timed out after ${lim.timeout_ms} ms")
+                }
+                let rem_ms = (deadline - now) / 1_000_000
+                let call_ms = if rem_ms < 50 { 50 } else { rem_ms }
+                bridge_mcp_tool_call(
+                    BridgedCall { seq: msg.seq, tool: msg.tool.clone(), args_json: msg.args_json, project: job.project.clone(), agent: job.agent.clone() },
+                    job.secrets,
+                    own,
+                    call_ms,
+                    lim.max_result_bytes * 4,
+                )
+            }
+            let reply_line = encode_tool_result_line(result, msg.tool)
+            if !write_all_to_child(mut child, std.bytes.of_str(reply_line), deadline) {
+                return tool_refusal(job.call_id, "Code Mode helper closed before receiving tool reply")
+            }
+            continue
+        }
+        if msg.kind == "done" {
+            let clean = zonda.code_mode.scrub_outcome(zonda.code_mode.ScriptOutcome {
+                ok: true,
+                value_json: msg.value_json,
+                logs: msg.logs,
+                truncated_logs: msg.truncated_logs,
+                tool_calls: msg.tool_calls,
+            }, job.secrets)
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("ok"); w.bool(true)
+            w.key("value"); w.raw(clean.value_json) ?? w.null()
+            w.key("logs"); w.raw(std.json.encode(clean.logs)) ?? w.null()
+            w.key("truncated_logs"); w.bool(clean.truncated_logs)
+            w.key("tool_calls"); w.u64(clean.tool_calls)
+            w.end_object()
+            return tool_answer(job.call_id, as_value(w.finish(), false))
+        }
+        if msg.kind == "error" {
+            let clean = zonda.code_mode.scrub_outcome(zonda.code_mode.ScriptOutcome {
+                ok: false,
+                error_kind: msg.error_kind,
+                message: msg.message,
+                logs: msg.logs,
+                truncated_logs: msg.truncated_logs,
+                tool_calls: msg.tool_calls,
+            }, job.secrets)
+            let detail = if clean.error_kind != "" {
+                "${clean.error_kind}: ${clean.message}"
+            } else {
+                clean.message
+            }
+            return tool_refusal(job.call_id, detail)
+        }
+        return tool_refusal(job.call_id, "Code Mode helper emitted unknown message kind `${msg.kind}`")
+    }
+}
+
+struct BridgedCall {
+    seq: u64,
+    tool: str,
+    args_json: str,
+    project: str,
+    agent: str,
+}
+
+/// Forwards a single bridged `tools.<name>(args)` call through `zondad`'s real `/v1/mcp`
+/// endpoint via `OwnDoor`, preserving auth, project scope, edit-queue ordering, and Turn Undo.
+fn bridge_mcp_tool_call(
+    call: BridgedCall,
+    secrets: Vec<str>,
+    own: OwnDoor,
+    timeout_ms: u64,
+    max_payload_bytes: u64,
+) -> zonda.code_mode.HelperToolResult needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let seq = call.seq
+    let tool = call.tool
+    let merged_args = match merge_project_dir(call.args_json, call.project, call.agent) {
+        .Ok(j) => j,
+        .Err(msg) => return zonda.code_mode.HelperToolResult { seq, ok: false, payload_json: msg },
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("jsonrpc"); w.str("2.0")
+    w.key("id"); w.u64(seq)
+    w.key("method"); w.str("tools/call")
+    w.key("params")
+    w.begin_object()
+    w.key("name"); w.str(tool)
+    w.key("arguments"); w.raw(merged_args) ?? { w.begin_object(); w.end_object() }
+    w.end_object()
+    w.end_object()
+    let rpc_body = w.finish()
+
+    let posted = try own.post(MCP_PATH, rpc_body, timeout_ms, call.agent)
+    let (status, raw_body) = match move posted {
+        .Ok(pair) => pair,
+        .Err(.Unreached) => return zonda.code_mode.HelperToolResult { seq, ok: false, payload_json: "daemon MCP endpoint unreachable" },
+        .Err(.Lost) => return zonda.code_mode.HelperToolResult { seq, ok: false, payload_json: "bridged tool call timed out or disconnected" },
+    }
+    let body_text = (try std.text.from_utf8_slice(raw_body)).ok() ?? ""
+    if status != 200u16 {
+        let err_msg = std.json.Cursor.new(std.bytes.of_str(body_text)).str_or("error", "MCP HTTP status ${status}") ?? "MCP HTTP status ${status}"
+        return zonda.code_mode.HelperToolResult { seq, ok: false, payload_json: zonda.redact.scrub_string(err_msg, secrets) }
+    }
+    let parsed = try std.json.Value.parse(body_text)
+    let .Ok(root) = move parsed else {
+        return zonda.code_mode.HelperToolResult { seq, ok: false, payload_json: "malformed MCP JSON-RPC response" }
+    }
+    if root.get_view("error") is .Some(err_val) {
+        let msg = match err_val.get_view("message") {
+            .Some(m) => m.as_str() ?? "MCP JSON-RPC error",
+            .None => "MCP JSON-RPC error",
+        }
+        return zonda.code_mode.HelperToolResult { seq, ok: false, payload_json: zonda.redact.scrub_string(msg, secrets) }
+    }
+    let .Some(res_val) = root.get_view("result") else {
+        return zonda.code_mode.HelperToolResult { seq, ok: false, payload_json: "MCP response missing `result`" }
+    }
+    let is_err = match res_val.get_view("isError") {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+    if is_err {
+        let err_text = first_text_block(res_val) ?? "tool refused request"
+        return zonda.code_mode.HelperToolResult { seq, ok: false, payload_json: zonda.redact.scrub_string(err_text, secrets) }
+    }
+    let payload = match res_val.get_view("structuredContent") {
+        .Some(sc) => sc.encode(),
+        .None => match first_text_block(res_val) {
+            .Some(t) => std.json.encode(t),
+            .None => "{}",
+        },
+    }
+    let scrubbed = zonda.redact.scrub_string(payload, secrets)
+    let cap = if max_payload_bytes > zonda.code_mode.MAX_WIRE_LINE_BYTES - 1024 {
+        zonda.code_mode.MAX_WIRE_LINE_BYTES - 1024
+    } else {
+        max_payload_bytes
+    }
+    if scrubbed.len() > cap {
+        return zonda.code_mode.HelperToolResult {
+            seq,
+            ok: false,
+            payload_json: "tool `${tool}` response (${scrubbed.len()} bytes) exceeds Code Mode bridge limit (${cap} bytes)",
+        }
+    }
+    zonda.code_mode.HelperToolResult { seq, ok: true, payload_json: scrubbed }
+}
+
+/// Encodes a `HelperToolResult` wire line and enforces `MAX_WIRE_LINE_BYTES` after JSON
+/// escaping so escaping expansion (e.g. quotes/backslashes) yields a clean tool error
+/// instead of overflowing the helper's stdin frame limit.
+fn encode_tool_result_line(result: zonda.code_mode.HelperToolResult, tool: str) -> str {
+    let encoded = "${std.json.encode(result)}\n"
+    if encoded.len() <= zonda.code_mode.MAX_WIRE_LINE_BYTES {
+        return encoded
+    }
+    let too_big = zonda.code_mode.HelperToolResult {
+        seq: result.seq,
+        ok: false,
+        payload_json: "tool `${tool}` encoded bridge reply (${encoded.len()} bytes) exceeds wire limit (${zonda.code_mode.MAX_WIRE_LINE_BYTES} bytes)",
+    }
+    "${std.json.encode(too_big)}\n"
+}
+
+/// Ensures `project_dir` is populated when omitted (using the authorized `execute` project)
+/// while still letting explicit foreign `project_dir` arguments flow to `/v1/mcp` for rejection.
+fn merge_project_dir(args_json: str, project: str, agent: str) -> Result<str, str> {
+    let trimmed = std.text.trim(args_json)
+    if trimmed == "" || trimmed == "null" {
+        if project == "" || agent != "" { return .Ok("{}") }
+        return .Ok("{\"project_dir\":${std.json.encode(project)}}")
+    }
+    let r = zonda.doc.JsonReader.new(trimmed)
+    let fields = r.read_raw_map() ?? return .Err("tool arguments must be a JSON object")
+    if !fields.contains("project_dir") && project != "" {
+        fields.insert("project_dir", std.json.encode(project))
+    }
+    .Ok(raw_object(fields))
+}
+
+fn first_text_block(result: view std.json.Value) -> Option<str> {
+    let .Some(.List { items }) = result.get_view("content") else { return .None }
+    for i in 0..items.len() {
+        let block = items.get(i)
+        if block.get_view("type") is .Some(tv) && tv.as_str() == .Some("text") {
+            if block.get_view("text") is .Some(tx) && tx.as_str() is .Some(s) {
+                return .Some(s.clone())
+            }
+        }
+    }
+    .None
+}
+
+enum ChildLine {
+    Line(str),
+    TimedOut,
+    TooLarge,
+    Closed,
+}
+
+fn read_line_from_child(
+    mut child: std.sys.IoChild,
+    mut buf: std.bytes.Bytes,
+    deadline: u64,
+) -> ChildLine needs { std.sys.Clock } {
+    let chunk = std.bytes.Bytes.with_capacity(8_192)
+    loop {
+        if std.bytes.find_byte_opt(buf.view_of(), '\n') is .Some(nl) {
+            let raw = buf.view_range(0, nl).to_vec()
+            buf.consume(nl + 1)
+            let text = (try std.text.from_utf8_slice(raw)).ok() ?? ""
+            return .Line(text)
+        }
+        if buf.len() > zonda.code_mode.MAX_WIRE_LINE_BYTES {
+            return .TooLarge
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            return .TimedOut
+        }
+        let rem = deadline - now
+        let wait_ns = if rem < CODE_MODE_POLL_SLICE_NS { rem } else { CODE_MODE_POLL_SLICE_NS }
+        chunk.clear()
+        match (try child.read_stdout_within(mut chunk, wait_ns)) {
+            .Ok(0) => {
+                if buf.len() > 0 {
+                    let raw = buf.view_of().to_vec()
+                    buf.clear()
+                    let text = (try std.text.from_utf8_slice(raw)).ok() ?? ""
+                    return .Line(text)
+                }
+                return .Closed
+            }
+            .Ok(_) => buf.push_bytes(chunk.view_of()),
+            .Err(e) => match e.kind {
+                .TimedOut | .WouldBlock => (),
+                _ => return .Closed,
+            },
+        }
+    }
+}
+
+fn write_all_to_child(mut child: std.sys.IoChild, data: [u8], deadline: u64) -> bool needs { std.sys.Clock } {
+    let sent: u64 = 0
+    while sent < data.len {
+        if std.sys.Clock.now() >= deadline { return false }
+        match (try child.write_some(data[sent..])) {
+            .Ok(0) => return false,
+            .Ok(n) => sent += n,
+            .Err(e) => match e.kind {
+                .WouldBlock => std.sys.Clock.sleep(std.time.millis(2)),
+                _ => return false,
+            },
+        }
+    }
+    true
+}
+
+fn read_le_u64(bs: Vec<u8>, offset: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..8u64 {
+        if offset + i < bs.len() {
+            out = out | (bs[offset + i].to_u64() << (i * 8))
+        }
+    }
+    out
+}
