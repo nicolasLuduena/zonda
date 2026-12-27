@@ -44,6 +44,7 @@ pub struct LivePage {
     pub drawn: u64 = 0
     priv renderer: Option<render.SceneRenderer> = .None
     priv gpu: Option<ui.LentGpu> = .None
+    priv offscreen: Option<render.OffscreenGpu> = .None
     priv target: Option<render.RenderTarget> = .None
     /// Which page the pictures in the renderer are of, and which state of the project its fonts.
     priv page: str = ""
@@ -183,48 +184,100 @@ priv fn LivePage.take_picture(mut l: LivePage, sh: ui.Window) needs { ui.LinuxGp
     let PictureNews { page: _, media_id, asset_path, picture } = move one
     l.there.insert(picture_key(media_id, asset_path))
     let .Some(read) = move picture else { return }
-    let .Some(gpu) = sh.lend_gpu() else { return }
-    if l.gpu != .Some(gpu) { l.leave_gpu() }
-    let renderer = std.mem.replace(mut l.renderer, .None) ?? render.SceneRenderer.new()
-    let _ = renderer.ensure_device(render.DeviceKey { id: gpu.id }, gpu.device)
-    l.gpu = .Some(gpu)
-    // One that isn't taken is read by the draw itself.
-    let _ = try renderer.take_image(gpu.queue, move read)
-    l.renderer = .Some(move renderer)
+    if sh.lend_gpu() is .Some(gpu) {
+        if l.gpu != .Some(gpu) { l.leave_gpu() }
+        let renderer = std.mem.replace(mut l.renderer, .None) ?? render.SceneRenderer.new()
+        let _ = renderer.ensure_device(render.DeviceKey { id: gpu.id }, gpu.device)
+        l.gpu = .Some(gpu)
+        // One that isn't taken is read by the draw itself.
+        let _ = try renderer.take_image(gpu.queue, move read)
+        l.renderer = .Some(move renderer)
+        return
+    }
+    let .Some(og) = std.mem.replace(mut l.offscreen, .None) else { return }
+    if !og.is_lost() {
+        let renderer = std.mem.replace(mut l.renderer, .None) ?? render.SceneRenderer.new()
+        let _ = renderer.ensure_device(og.device_key(), og.device())
+        let _ = try renderer.take_image(og.queue(), move read)
+        l.renderer = .Some(move renderer)
+    }
+    l.offscreen = .Some(move og)
 }
 
 priv fn LivePage.draw(mut l: LivePage, m: zonda_ui.Mirror, scene: zonda.doc.EvaluatedScene, guides: Option<GuideOverlayConfig>, mut sh: ui.Window)
     needs { ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { render.RenderError } {
     let lent = sh.lend_gpu()
-    if lent != l.gpu { l.leave_gpu() }
-    let .Some(gpu) = lent else { fail render.RenderError.DeviceNotInitialized }
-    // Taken out first: a pattern would bind a copy.
+    if lent is .Some(gpu) {
+        // Zero-copy Linux path: draw directly on the window's lent wgpu device.
+        if lent != l.gpu || l.offscreen is .Some(_) { l.leave_gpu() }
+        // Taken out first: a pattern would bind a copy.
+        let renderer = std.mem.replace(mut l.renderer, .None) ?? render.SceneRenderer.new()
+        let done = try {
+            let _ = renderer.ensure_device(render.DeviceKey { id: gpu.id }, gpu.device)
+            l.gpu = lent
+            // At the beginning of each pull too: a font file may have changed on the disk.
+            if !l.on || l.fonts != .Some(m.revision) { let _ = renderer.load_project_fonts(m.project_dir, m.project); l.fonts = .Some(m.revision) }
+            // As large as the daemon's picture, so that both look the same when they are shown smaller.
+            let (w, h) = (scene.output_width, scene.output_height)
+            let fits = l.target is .Some(t) && t.width == w && t.height == h
+            if !fits {
+                let made = renderer.create_render_target(gpu.queue, w, h, render.FORMAT_BGRA8_UNORM)?
+                if !sh.show_texture(LIVE_SLOT, made.texture) { made.close(); fail render.RenderError.InvalidField { field: "texture", reason: "the window doesn't show it" } }
+                if std.mem.replace(mut l.target, .Some(made)) is .Some(held) { let old = held; old.close() }
+            }
+            let .Some(target) = l.target else { fail render.RenderError.DeviceNotInitialized }
+            let params = render.ViewportDrawParams.full_target(w, h, render.FORMAT_BGRA8_UNORM, true)
+            let frame = render.EvaluatedFrame.from_scene(render.EvaluatedScene.from_doc(scene))
+            renderer.render_frame_to_target(gpu.queue, target, m.project_dir, frame, params, guides_to_draw(guides))?
+        }
+        l.renderer = .Some(move renderer)
+        done?
+        return
+    }
+
+    // Cross-platform macOS/Windows fallback: render on OffscreenGpu, read back premultiplied BGRA8,
+    // and upload via non-stalling upload_external_premul.
+    if l.gpu is .Some(_) { l.leave_gpu() }
+    let og = match std.mem.replace(mut l.offscreen, .None) {
+        .Some(held) => {
+            if held.is_lost() {
+                held.close()
+                l.leave_gpu()
+                render.OffscreenGpu.new()?
+            } else {
+                move held
+            }
+        }
+        .None => render.OffscreenGpu.new()?
+    }
     let renderer = std.mem.replace(mut l.renderer, .None) ?? render.SceneRenderer.new()
     let done = try {
-        let _ = renderer.ensure_device(render.DeviceKey { id: gpu.id }, gpu.device)
-        l.gpu = lent
-        // At the beginning of each pull too: a font file may have changed on the disk.
+        let _ = renderer.ensure_device(og.device_key(), og.device())
         if !l.on || l.fonts != .Some(m.revision) { let _ = renderer.load_project_fonts(m.project_dir, m.project); l.fonts = .Some(m.revision) }
-        // As large as the daemon's picture, so that both look the same when they are shown smaller.
         let (w, h) = (scene.output_width, scene.output_height)
         let fits = l.target is .Some(t) && t.width == w && t.height == h
         if !fits {
-            let made = renderer.create_render_target(gpu.queue, w, h, render.FORMAT_BGRA8_UNORM)?
-            if !sh.show_texture(LIVE_SLOT, made.texture) { made.close(); fail render.RenderError.InvalidField { field: "texture", reason: "the window doesn't show it" } }
+            let made = renderer.create_render_target(og.queue(), w, h, render.FORMAT_BGRA8_UNORM)?
             if std.mem.replace(mut l.target, .Some(made)) is .Some(held) { let old = held; old.close() }
         }
         let .Some(target) = l.target else { fail render.RenderError.DeviceNotInitialized }
         let params = render.ViewportDrawParams.full_target(w, h, render.FORMAT_BGRA8_UNORM, true)
         let frame = render.EvaluatedFrame.from_scene(render.EvaluatedScene.from_doc(scene))
-        renderer.render_frame_to_target(gpu.queue, target, m.project_dir, frame, params, guides_to_draw(guides))?
+        renderer.render_frame_to_target(og.queue(), target, m.project_dir, frame, params, guides_to_draw(guides))?
+        let pixels = og.readback_texture_bgra8_premul(target.texture, w, h)?
+        if !sh.upload_external_premul(LIVE_SLOT, pixels.view_of(), w.to_u64(), h.to_u64()) {
+            fail render.RenderError.InvalidField { field: "texture", reason: "the window doesn't show it" }
+        }
     }
     l.renderer = .Some(move renderer)
+    l.offscreen = .Some(move og)
     done?
 }
 
 priv fn LivePage.leave_gpu(mut l: LivePage) needs { render.Wgpu, render.Memory } {
     if std.mem.replace(mut l.target, .None) is .Some(held) { let old = held; old.close() }
     if std.mem.replace(mut l.renderer, .None) is .Some(held) { let r = move held; r.release_gpu(); l.renderer = .Some(move r) }
+    if std.mem.replace(mut l.offscreen, .None) is .Some(held) { let og = move held; og.close_known_state() }
     l.gpu = .None
     l.scene = .None
 }

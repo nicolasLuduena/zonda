@@ -33,6 +33,52 @@ typedef void (*UiMetalPostPassFn)(void *ctx, void *mtl_device, void *mtl_cmd_buf
 void *blood_mac_nswindow(uint64_t host);
 void  blood_mac_set_post_pass(uint64_t host, UiMetalPostPassFn fn, void *ctx);
 
+// Thin join between shell_mac.m and dialog_mac.m (link-safe when dialog_mac.m is omitted).
+typedef void (*UiMacDialogCloseHook)(uint64_t host);
+void ui_mac_dialog_set_close_hook(UiMacDialogCloseHook on_close);
+bool ui_mac_shell_alive(uint64_t host);
+
+// Cross-platform Zonda UI host extensions (unified across Linux, macOS, and Windows).
+uint64_t blood_ui_next_shown_ns(uint64_t host, uint64_t *refresh_ns);
+uint64_t blood_ui_upload_external_premul(
+    uint64_t host, uint64_t slot, const uint8_t *pixels, uint64_t pixels_len,
+    uint64_t w, uint64_t h, uint64_t row_bytes
+);
+uint64_t blood_ui_upload_external_yuv420(
+    uint64_t host, uint64_t slot, const uint8_t *const planes[3], const uint32_t strides[3], uint32_t w, uint32_t h
+);
+uint64_t blood_ui_font_bytes(
+    uint64_t host, uint64_t face, const uint8_t *bytes, uint64_t bytes_len, uint64_t weight
+);
+int32_t blood_ui_dialog_open(
+    uint64_t host,
+    const uint8_t *title, uint64_t title_len,
+    const uint8_t *prompt, uint64_t prompt_len,
+    const uint8_t *dir, uint64_t dir_len,
+    const uint8_t *exts_nl, uint64_t exts_nl_len,
+    uint32_t flags
+);
+int32_t blood_ui_dialog_save(
+    uint64_t host,
+    const uint8_t *title, uint64_t title_len,
+    const uint8_t *prompt, uint64_t prompt_len,
+    const uint8_t *dir, uint64_t dir_len,
+    const uint8_t *default_name, uint64_t default_name_len,
+    const uint8_t *exts_nl, uint64_t exts_nl_len
+);
+int32_t  blood_ui_dialog_poll(uint64_t host, uint64_t *out_token, uint64_t *out_len);
+int32_t  blood_ui_dialog_cancel(uint64_t host);
+uint64_t blood_ui_dialog_result_copy(uint64_t token, uint8_t *out, uint64_t out_cap);
+void     blood_ui_dialog_result_free(uint64_t token);
+int32_t  blood_ui_open_url(uint64_t host, const uint8_t *url, uint64_t url_len);
+int32_t  blood_ui_reveal_file(uint64_t host, const uint8_t *path, uint64_t path_len);
+int32_t  blood_ui_notify(
+    const uint8_t *title, uint64_t title_len,
+    const uint8_t *body, uint64_t body_len,
+    uint32_t has_subtitle, const uint8_t *subtitle, uint64_t subtitle_len,
+    uint32_t has_identifier, const uint8_t *identifier, uint64_t identifier_len
+);
+
 // Default NSNotificationCenter names posted by UiWinDelegate when AppKit reports a failed
 // full-screen transition via windowDidFailToEnterFullScreen: or windowDidFailToExitFullScreen:
 // (AppKit defines no public NSWindow notification constants for those two delegate callbacks).
@@ -103,6 +149,7 @@ uint64_t ui_metal_render_frame(
     float sidebar_w_pt, uint32_t flags
 );
 bool     ui_metal_register_face(UiMetal *m, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight);
+bool     ui_metal_register_face_bytes(UiMetal *m, uint32_t face, const uint8_t *bytes, uint64_t len, uint32_t weight);
 bool     ui_metal_set_face_features(UiMetal *m, uint32_t face, const uint8_t *spec, uint64_t spec_len);
 uint64_t ui_metal_field_offsets(UiMetal *m, const uint8_t *text, uint64_t len, float size, uint64_t face, const uint64_t *bytes, uint64_t count, float *out, uint64_t cap);
 bool     ui_metal_measure_text_cached(UiMetal *m, const uint8_t *text, uint64_t text_len, float size_pt, uint32_t weight, float *width);
@@ -112,6 +159,8 @@ uint32_t ui_metal_upload_image(UiMetal *m, uint32_t image, const uint8_t *rgba, 
 void     ui_metal_release_image(UiMetal *m, uint32_t image);
 bool     ui_metal_set_external(UiMetal *m, uint32_t slot, uint32_t kind, void *object, uint32_t flags);
 bool     ui_metal_upload_external(UiMetal *m, uint32_t slot, const uint8_t *px, uint64_t len, uint32_t w, uint32_t h, uint64_t row_bytes, uint32_t order);
+bool     ui_metal_upload_external_premul(UiMetal *m, uint32_t slot, const uint8_t *px, uint64_t len, uint32_t w, uint32_t h, uint64_t row_bytes);
+bool     ui_metal_upload_external_yuv420(UiMetal *m, uint32_t slot, const uint8_t *const planes[3], const uint32_t strides[3], uint32_t w, uint32_t h);
 bool     ui_metal_clear_external(UiMetal *m, uint32_t slot);
 uint64_t ui_metal_evict_icon(UiMetal *m, const uint8_t *key, uint64_t key_len);
 void     ui_metal_set_icon_ready_cb(UiMetal *m, void (*cb)(void *), void *ctx);
