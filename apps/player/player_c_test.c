@@ -57,7 +57,7 @@ void player_mix_close(void);
 void player_hover_start(const uint8_t *path, uint64_t path_len, uint64_t kind, uint64_t max_w, uint64_t max_h, uint64_t max_fps, uint64_t heard);
 void player_hover_stop(void);
 void player_hover_set_muted(uint64_t muted, uint64_t thousandths);
-uint64_t player_hover_poll(uint64_t *out_state, uint64_t *out_has_audio, uint64_t *out_w, uint64_t *out_h, uint64_t *out_seq, uint64_t *out_progress_bp);
+uint64_t player_hover_poll(uint64_t *out_state, uint64_t *out_has_audio, uint64_t *out_w, uint64_t *out_h, uint64_t *out_progress_bp);
 uint64_t player_hover_show(uint64_t host, uint64_t slot);
 uint64_t player_hover_waveform(float *out_bars, uint64_t cap);
 void player_hover_stats(uint64_t *out_active_decoders, uint64_t *out_active_audio, uint64_t *out_buffer_bytes, uint64_t *out_frames_emitted, uint64_t *out_frames_dropped_fps);
@@ -429,8 +429,8 @@ static int test_over_8192px_video(const char *tmp_dir) {
     player_hover_start((const uint8_t *)wide, strlen(wide), 2, 320, 180, 24, 0);
     bool got_ready = false;
     for (int i = 0; i < 200; i++) {
-        uint64_t st = 0, ha = 0, w = 0, h = 0, seq = 0, prog = 0;
-        (void)player_hover_poll(&st, &ha, &w, &h, &seq, &prog);
+        uint64_t st = 0, ha = 0, w = 0, h = 0, prog = 0;
+        (void)player_hover_poll(&st, &ha, &w, &h, &prog);
         if (st == 2) {
             CHECK(w > 0 && w <= 320 && h > 0 && h <= 180);
             CHECK(player_hover_show(1, 2) > 0);
@@ -522,8 +522,8 @@ static int test_hover_and_sample_threads(const char *fixtures_dir, const char *t
     // 1. Hover image, video, audio, muted/unmuted (heard=0 so no PipeWire server needed), rapid switch.
     player_hover_start((const uint8_t *)img, strlen(img), 1, 320, 180, 30, 0);
     for (int i = 0; i < 100; i++) {
-        uint64_t st = 0, ha = 0, w = 0, h = 0, seq = 0, prog = 0;
-        if (player_hover_poll(&st, &ha, &w, &h, &seq, &prog) && st == 2) {
+        uint64_t st = 0, ha = 0, w = 0, h = 0, prog = 0;
+        if (player_hover_poll(&st, &ha, &w, &h, &prog) && st == 2) {
             CHECK(player_hover_show(1, 2) > 0);
             break;
         }
@@ -532,8 +532,8 @@ static int test_hover_and_sample_threads(const char *fixtures_dir, const char *t
 
     player_hover_start((const uint8_t *)vid, strlen(vid), 2, 320, 180, 30, 0);
     for (int i = 0; i < 100; i++) {
-        uint64_t st = 0, ha = 0, w = 0, h = 0, seq = 0, prog = 0;
-        if (player_hover_poll(&st, &ha, &w, &h, &seq, &prog)) {
+        uint64_t st = 0, ha = 0, w = 0, h = 0, prog = 0;
+        if (player_hover_poll(&st, &ha, &w, &h, &prog)) {
             (void)player_hover_show(1, 2);
             if (i == 5) player_hover_set_muted(0, 500);
             if (i == 10) break;

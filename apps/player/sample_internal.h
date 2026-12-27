@@ -32,5 +32,8 @@ typedef struct {
 // Renders `frames` stereo samples from `s` into `out`, fading out smoothly once `s->stop` is set.
 void sample_render(Sample *s, float *out, uint32_t frames);
 
+// Polls until `s` finishes playing, fades out, or stalls waiting for a speaker.
+bool sample_wait_until_done(Sample *s, bool ok);
+
 // OS backend: plays `s->sound` to the default output device. False: no speaker takes it.
 bool sample_play_device(Sample *s);

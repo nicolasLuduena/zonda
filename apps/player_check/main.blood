@@ -3,11 +3,7 @@
 ///   player_check cut.spans                         plays in a window (Space, F, Escape)
 ///   player_check cut.spans --window-bench 1200     same window, prints frame timing after N frames
 ///   player_check cut.spans --bench 600             offscreen at 120 Hz, prints frame timing
-///   player_check cut.spans --selftest              offscreen: pauses and plays on, checks both
-///   player_check cut.spans --frames T.txt          no window: the frame for each position in T.txt
-///   player_check cut.spans --pcm out.f32           no window: the samples of one round
 ///   player_check cut.spans --do steps.txt          plays, pauses and seeks as the file says (`steps.blood`)
-///   player_check cut.spans --scrub T.txt           offscreen: seeks to each position in T.txt (`scrub.blood`)
 ///   player_check cut.spans --film 3 ...            as a composition, with the clips on that many tracks (`film.blood`)
 ///   ... --offscreen                                without a window, so without a report from a display
 ///   ... --shot out.png                             offscreen only: saves the last frame
@@ -93,13 +89,9 @@ struct Options {
     path: str = ""
     bench: u64 = 0
     offscreen: bool = false
-    selftest: bool = false
     log: bool = false
     shot: str = ""
-    frames: str = ""
-    pcm: str = ""
     steps: str = ""
-    scrub: str = ""
     sound: Option<player.Sound> = .None
     /// How many times over the film has the clips. 0: played by `Player`.
     film: u64 = 0
@@ -116,18 +108,14 @@ fn parse() -> Option<Options> needs { std.sys.Env } {
                 o.bench = std.sys.Env.arg(i)?.parse_u64() ?? 0
                 i += 1
             }
-            "--selftest" => { o.selftest = true; o.offscreen = true }
             "--log" => o.log = true
             "--offscreen" => o.offscreen = true
             "--do" => { o.steps = std.sys.Env.arg(i)?; i += 1 }
-            "--scrub" => { o.scrub = std.sys.Env.arg(i)?; o.offscreen = true; i += 1 }
             "--sound" => o.sound = .Some(.On)
             "--mute" => o.sound = .Some(.Muted)
             "--no-sound" => o.sound = .Some(.Off)
             "--film" => { o.film = std.sys.Env.arg(i)?.parse_u64() ?? 0; i += 1 }
             "--shot" => { o.shot = std.sys.Env.arg(i)?; i += 1 }
-            "--frames" => { o.frames = std.sys.Env.arg(i)?; i += 1 }
-            "--pcm" => { o.pcm = std.sys.Env.arg(i)?; i += 1 }
             _ => { if o.path != "" { return .None }; o.path = arg }
         }
     }
@@ -156,41 +144,6 @@ fn line(name: str, mut xs: Vec<u64>) needs { std.sys.Stdio } {
     say("${name}: p50 ${ms3(at(xs, 50))}  p95 ${ms3(at(xs, 95))}  p99 ${ms3(at(xs, 99))}  max ${ms3(at(xs, 100))} ms")
 }
 
-/// Space at fixed refreshes after the clock starts, through the same event queue a window fills.
-@derive(Copy)
-struct SelfTest { tick: u64 = 0, waited: u64 = 0, held: i64 = 0, failed: u64 = 0 }
-
-fn SelfTest.expect(mut t: SelfTest, what: str, ok: bool, at: i64) needs { std.sys.Stdio } {
-    if !ok { t.failed += 1 }
-    say("${if ok { "ok  " } else { "FAIL" }} ${what} (at ${clock_text(at)})")
-}
-
-/// Returns false once the last check has run.
-fn SelfTest.step(mut t: SelfTest, sh: ui.Window, app: App) -> bool needs { ui.WindowHost, std.sys.Stdio } {
-    let second = zonda.time.TICKS_PER_SECOND
-    // A speaker that slept takes a while to start.
-    if app.at == 0 && t.tick == 0 && t.waited < 360 { t.waited += 1; return true }
-    match t.tick {
-        60 => {
-            t.expect("plays", app.playing && app.at > second / 5 && app.at < second * 6 / 10, app.at)
-            let _ = sh.post_event(ui.engine.EV_KEY, 0u32, 32, 0)
-        }
-        64 => t.held = app.at
-        120 => {
-            t.expect("Space holds the frame", !app.playing && app.at == t.held, app.at)
-            let _ = sh.post_event(ui.engine.EV_KEY, 0u32, 32, 0)
-        }
-        180 => {
-            let moved = app.at - t.held
-            t.expect("Space plays on from there", app.playing && moved > second * 3 / 10 && moved < second * 55 / 100, app.at)
-            return false
-        }
-        _ => {}
-    }
-    t.tick += 1
-    true
-}
-
 pub fn main() -> u8 {
     provide {
         ui.WindowHost, player.Media, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemFs, std.sys.Clock.Live, std.tasks.PoolTasks
@@ -204,47 +157,32 @@ fn run() -> u8
         ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
     } {
     let .Some(o) = parse() else {
-        std.sys.Stdio.eprintln("usage: player_check SPANS [--bench N | --window-bench N | --selftest | --do FILE | --scrub FILE | --frames FILE | --pcm FILE] [--film N] [--offscreen] [--shot out.png] [--sound | --mute | --no-sound] [--log]")
+        std.sys.Stdio.eprintln("usage: player_check SPANS [--bench N | --window-bench N | --do FILE] [--film N] [--offscreen] [--shot out.png] [--sound | --mute | --no-sound] [--log]")
         return 2
     }
     let steps: Vec<Step> = []
-    let positions = ""
     let made = try {
         let timeline = Timeline.parse(std.sys.Fs.read_text(o.path)?)?
         let duration = timeline.duration
-        let offline = o.frames != "" || o.pcm != ""
-        let sound = if offline { player.Sound.Off } else { o.sound ?? (if o.offscreen { player.Sound.Muted } else { player.Sound.On }) }
+        let sound = o.sound ?? (if o.offscreen { player.Sound.Muted } else { player.Sound.On })
         if o.steps != "" { steps = read_steps(std.sys.Fs.read_text(o.steps)?)? }
-        if o.scrub != "" { positions = std.sys.Fs.read_text(o.scrub)? }
-        if o.film > 0 && !offline && o.scrub == "" && !o.selftest {
+        if o.film > 0 {
             let done: Option<u8> = try show_film(o, timeline, sound, steps)
             if done is .Some(code) { return code }
             std.sys.Stdio.eprintln("player_check: ${o.path}: these spans make no film")
             return 1
         }
-        // Before the lanes start, or their first pictures would miss their sums.
-        if o.frames != "" || o.scrub != "" { player.Media.hash_pictures() }
-        let p = player.Player.open(move timeline.spans, duration, sound)?
-        if offline {
-            if o.frames != "" { print_frames(mut p, std.sys.Fs.read_text(o.frames)?)? }
-            if o.pcm != "" {
-                let samples = (duration.value + player.SAMPLE - 1) / player.SAMPLE
-                std.sys.Fs.write_atomic(o.pcm, sound_bytes(mut p, samples.to_u64()).view_of())?
-            }
-            p.close()
-            return 0
-        }
-        p
+        player.Player.open(move timeline.spans, duration, sound)?
     } catch {
         std.sys.IoError { .. } => { std.sys.Stdio.eprintln("player_check: cannot read or write a file"); return 1 }
         std.Malformed { .. } | std.Overflow { .. } => { std.sys.Stdio.eprintln("player_check: ${o.path}: not a list of spans"); return 1 }
         why => { std.sys.Stdio.eprintln("player_check: ${o.path}: ${why}"); return 1 }
     }
-    show(o, mut made, move steps, positions)
+    show(o, mut made, move steps)
 }
 
-/// Opens the window and plays until it closes, or until the bench, the self-test or the script is over.
-fn show(o: Options, mut p: player.Player, move steps: Vec<Step>, positions: str) -> u8 needs { ui.WindowHost, player.Media, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+/// Opens the window and plays until it closes, or until the bench or the script is over.
+fn show(o: Options, mut p: player.Player, move steps: Vec<Step>) -> u8 needs { ui.WindowHost, player.Media, std.sys.Stdio, std.sys.Clock } {
     let mode = if o.offscreen { ui.SurfaceMode.Headless { scale: .Scale1x } } else { ui.SurfaceMode.Standard {} }
     let sh = ui.Window.open(W, H, "player_check", ui.tokens.Theme.Dark, mode)
     if !sh.is_open() {
@@ -259,13 +197,6 @@ fn show(o: Options, mut p: player.Player, move steps: Vec<Step>, positions: str)
         p.close()
         return 1
     }
-    if positions != "" {
-        let done: Option<()> = try scrub(mut p, sh, positions, o.sound ?? .Muted)
-        if done is .None { std.sys.Stdio.eprintln("player_check: ${o.scrub}: not a list of positions") }
-        sh.close()
-        p.close()
-        return if done is .None { 1 } else { 0 }
-    }
     p.play()
     let app = App { length: p.schedule.duration }
     let w = ui.Scene.open<Msg>(64, W, H)
@@ -273,7 +204,6 @@ fn show(o: Options, mut p: player.Player, move steps: Vec<Step>, positions: str)
     let text = ui.OutlineText { advance: 8.5 }
 
     let bench = Bench {}
-    let checks = SelfTest {}
     let began = ui.WindowHost.now_ns()
     let second_ns = began
     let second_frames: u64 = 0
@@ -285,7 +215,6 @@ fn show(o: Options, mut p: player.Player, move steps: Vec<Step>, positions: str)
     if o.offscreen { let _ = sh.post_event(ui.engine.EV_FOCUS, 0u32, 1, 0) }
     let open = true
     while open {
-        if o.selftest && !checks.step(sh, app) { break }
         // Asks for no wait: a window's pace comes from `present`, which waits for the display.
         let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 16u64)
         open = sh.poll_inputs(if app.playing || o.offscreen { 0 } else { 8 }, mut into, mut w, mut app, text)
@@ -336,7 +265,7 @@ fn show(o: Options, mut p: player.Player, move steps: Vec<Step>, positions: str)
     if o.shot != "" { say(if sh.screenshot(o.shot) { "saved ${o.shot}" } else { "screenshot failed" }) }
     sh.close()
     p.close()
-    if checks.failed > 0 { 1 } else { 0 }
+    0
 }
 
 /// `picture SHOWN_NS POSITION SPAN TIME`, or `picture SHOWN_NS POSITION gap`.

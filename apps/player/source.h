@@ -61,6 +61,13 @@ typedef struct { bool transpose, reverse_columns, reverse_rows; } Turned;
 Turned turned_by(const AVStream *st);
 void turn_plane(uint8_t *to, int to_stride, const uint8_t *from, int stride, int w, int h, Turned t);
 
+static inline bool valid_yuv420_planes(const AVFrame *f) {
+    if (!f || f->width <= 0 || f->height <= 0) return false;
+    int cw = f->width / 2 + (f->width & 1);
+    return f->data[0] && f->data[1] && f->data[2] &&
+        f->linesize[0] >= f->width && f->linesize[1] >= cw && f->linesize[2] >= cw;
+}
+
 // The samples `from` to `until` of a file's sound, counted at 48 kHz from the stream's start.
 typedef struct Decoding {
     Source src;

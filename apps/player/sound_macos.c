@@ -1,9 +1,9 @@
 // The macOS CoreAudio backend of the player: DefaultOutput AudioUnit at 48 kHz interleaved
 // Float32 stereo, converting `AudioTimeStamp.mHostTime` + output device/stream latency into the
 // `zonda_mono_ns()` clock domain for `sound_ring_render`, and publishing the default output name.
+#include "audio_macos.h"
 #include "sound_ring.h"
 
-#include <AudioToolbox/AudioToolbox.h>
 #include <CoreAudio/CoreAudio.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <mach/mach_time.h>
@@ -12,9 +12,7 @@
 #include <string.h>
 
 static struct {
-    AudioComponentInstance unit;
-    bool initialized;
-    bool running;
+    ZondaCaOutput out;
     bool listener_added;
     mach_timebase_info_data_t timebase;
     _Atomic uint64_t output_latency_ns;
@@ -111,10 +109,10 @@ static void ca_refresh_device_info(void) {
     }
 
     Float64 au_latency_sec = 0.0;
-    if (CA.unit && CA.initialized) {
+    if (CA.out.unit && CA.out.initialized) {
         UInt32 sz = sizeof(au_latency_sec);
         if (AudioUnitGetProperty(
-                CA.unit, kAudioUnitProperty_Latency, kAudioUnitScope_Global, 0, &au_latency_sec, &sz) != noErr ||
+                CA.out.unit, kAudioUnitProperty_Latency, kAudioUnitScope_Global, 0, &au_latency_sec, &sz) != noErr ||
             au_latency_sec < 0.0) {
             au_latency_sec = 0.0;
         }
@@ -178,18 +176,7 @@ void player_sound_close(void) {
             kAudioObjectSystemObject, &CA_DEFAULT_OUTPUT_ADDR, ca_default_device_changed, NULL);
         CA.listener_added = false;
     }
-    if (CA.running) {
-        AudioOutputUnitStop(CA.unit);
-        CA.running = false;
-    }
-    if (CA.initialized) {
-        AudioUnitUninitialize(CA.unit);
-        CA.initialized = false;
-    }
-    if (CA.unit) {
-        AudioComponentInstanceDispose(CA.unit);
-        CA.unit = NULL;
-    }
+    zonda_ca_output_close(&CA.out);
     memset(&CA, 0, sizeof(CA));
     sound_ring_clear();
 }
@@ -204,47 +191,14 @@ uint64_t player_sound_open(uint64_t mute) {
         CA.timebase.denom = 1;
     }
 
-    AudioComponentDescription desc = {
-        .componentType = kAudioUnitType_Output,
-        .componentSubType = kAudioUnitSubType_DefaultOutput,
-        .componentManufacturer = kAudioUnitManufacturer_Apple,
-        .componentFlags = 0,
-        .componentFlagsMask = 0,
-    };
-    AudioComponent comp = AudioComponentFindNext(NULL, &desc);
-    bool ok = comp && AudioComponentInstanceNew(comp, &CA.unit) == noErr && CA.unit;
-
-    if (ok) {
-        AudioStreamBasicDescription asbd = {
-            .mSampleRate = (Float64)SOUND_RATE,
-            .mFormatID = kAudioFormatLinearPCM,
-            .mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
-            .mBytesPerPacket = 2 * sizeof(float),
-            .mFramesPerPacket = 1,
-            .mBytesPerFrame = 2 * sizeof(float),
-            .mChannelsPerFrame = 2,
-            .mBitsPerChannel = 32,
-        };
-        ok = AudioUnitSetProperty(
-            CA.unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &asbd, sizeof(asbd)) == noErr;
-    }
-    if (ok) {
-        AURenderCallbackStruct cb = { .inputProc = ca_render_cb, .inputProcRefCon = NULL };
-        ok = AudioUnitSetProperty(
-            CA.unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &cb, sizeof(cb)) == noErr;
-    }
-    if (ok) {
-        ok = AudioUnitInitialize(CA.unit) == noErr;
-        if (ok) CA.initialized = true;
-    }
+    bool ok = zonda_ca_output_init(&CA.out, ca_render_cb, NULL);
     if (ok) {
         ca_refresh_device_info();
         if (AudioObjectAddPropertyListener(
                 kAudioObjectSystemObject, &CA_DEFAULT_OUTPUT_ADDR, ca_default_device_changed, NULL) == noErr) {
             CA.listener_added = true;
         }
-        ok = AudioOutputUnitStart(CA.unit) == noErr;
-        if (ok) CA.running = true;
+        ok = zonda_ca_output_start(&CA.out);
     }
 
     if (!ok) {

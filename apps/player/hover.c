@@ -17,6 +17,7 @@
 #include <malloc.h>
 #endif
 
+#include <libavutil/pixdesc.h>
 #include <libswscale/swscale.h>
 
 // Cross-platform GPU upload hooks from Blood's UI host (same as decode.c).
@@ -69,7 +70,6 @@ typedef struct {
     uint8_t *rgba;
     uint32_t w, h;
     uint64_t bytes;
-    uint64_t seq;
 } HoverFrame;
 
 typedef struct {
@@ -125,7 +125,6 @@ static struct {
     int64_t video_pts_ticks;
     uint64_t progress_bp; // 0..10000
     uint32_t out_w, out_h;
-    uint64_t next_seq;
     bool ready_fresh;
     HoverFrame ready;
     HoverFrame trash[HOVER_TRASH_CAP];
@@ -189,19 +188,12 @@ static bool hover_job_superseded(uint64_t job) {
 static bool hover_gone_watch(const void *who, uint64_t job) {
     const HoverWatch *w = who;
     if (hover_job_superseded(job)) return true;
-    return w && w->deadline_ns != 0 && mono_ns() > w->deadline_ns;
+    return w && w->deadline_ns != 0 && zonda_mono_ns() > w->deadline_ns;
 }
 
 static int hover_avio_interrupt(void *opaque) {
     const HoverWatch *w = opaque;
     return w && hover_gone_watch(w, w->job) ? 1 : 0;
-}
-
-static bool valid_yuv420(const AVFrame *f) {
-    if (!f || f->width <= 0 || f->height <= 0) return false;
-    int cw = (f->width + 1) / 2;
-    return f->data[0] && f->data[1] && f->data[2] &&
-        f->linesize[0] >= f->width && f->linesize[1] >= cw && f->linesize[2] >= cw;
 }
 
 static bool valid_source_dims(int w, int h) {
@@ -366,7 +358,7 @@ static AVFrame *alloc_yuv420(uint32_t w, uint32_t h) {
     f->height = (int)h;
     f->colorspace = AVCOL_SPC_BT709;
     f->color_range = AVCOL_RANGE_MPEG;
-    if (av_frame_get_buffer(f, 32) < 0 || !valid_yuv420(f)) {
+    if (av_frame_get_buffer(f, 32) < 0 || !valid_yuv420_planes(f)) {
         av_frame_free(&f);
         return NULL;
     }
@@ -385,22 +377,35 @@ static enum AVPixelFormat clean_pix_fmt(enum AVPixelFormat fmt, enum AVColorRang
     }
 }
 
-static AVFrame *scale_to_yuv420(struct SwsContext **sws, AVFrame *in, uint32_t scale_w, uint32_t scale_h, Turned turn) {
-    if (!in || !valid_video_source_dims(in->width, in->height)) return NULL;
-    AVFrame *scaled = alloc_yuv420(scale_w, scale_h);
-    if (!scaled) return NULL;
+static bool hover_prepare_sws(
+    struct SwsContext **sws, const AVFrame *in, uint32_t dst_w, uint32_t dst_h,
+    enum AVPixelFormat dst_fmt, int full_out
+) {
+    if (!in || in->width <= 0 || in->height <= 0 || dst_w == 0 || dst_h == 0 ||
+        dst_w > (uint32_t)INT_MAX || dst_h > (uint32_t)INT_MAX) {
+        return false;
+    }
     enum AVColorRange src_range = in->color_range;
     enum AVPixelFormat src_fmt = clean_pix_fmt((enum AVPixelFormat)in->format, &src_range);
+    if (src_fmt == AV_PIX_FMT_NONE || !av_pix_fmt_desc_get(src_fmt)) return false;
     *sws = sws_getCachedContext(*sws, in->width, in->height, src_fmt,
-        (int)scale_w, (int)scale_h, AV_PIX_FMT_YUV420P, SWS_BILINEAR, NULL, NULL, NULL);
-    if (!*sws) { av_frame_free(&scaled); return NULL; }
+        (int)dst_w, (int)dst_h, dst_fmt, SWS_BILINEAR, NULL, NULL, NULL);
+    if (!*sws) return false;
     int src_cs = (in->colorspace == AVCOL_SPC_BT470BG || in->colorspace == AVCOL_SPC_SMPTE170M)
         ? SWS_CS_ITU601 : SWS_CS_ITU709;
     int full_in = src_range == AVCOL_RANGE_JPEG ? 1 : 0;
     sws_setColorspaceDetails(*sws, sws_getCoefficients(src_cs), full_in,
-        sws_getCoefficients(SWS_CS_ITU709), 0, 0, 1 << 16, 1 << 16);
-    if (sws_scale(*sws, (const uint8_t *const *)in->data, in->linesize, 0, in->height,
-                  scaled->data, scaled->linesize) <= 0 || !valid_yuv420(scaled)) {
+        sws_getCoefficients(SWS_CS_ITU709), full_out, 0, 1 << 16, 1 << 16);
+    return true;
+}
+
+static AVFrame *scale_to_yuv420(struct SwsContext **sws, AVFrame *in, uint32_t scale_w, uint32_t scale_h, Turned turn) {
+    if (!in || !valid_video_source_dims(in->width, in->height)) return NULL;
+    AVFrame *scaled = alloc_yuv420(scale_w, scale_h);
+    if (!scaled) return NULL;
+    if (!hover_prepare_sws(sws, in, scale_w, scale_h, AV_PIX_FMT_YUV420P, 0) ||
+        sws_scale(*sws, (const uint8_t *const *)in->data, in->linesize, 0, in->height,
+                  scaled->data, scaled->linesize) <= 0 || !valid_yuv420_planes(scaled)) {
         av_frame_free(&scaled);
         return NULL;
     }
@@ -425,16 +430,10 @@ static uint8_t *scale_to_rgba(struct SwsContext **sws, AVFrame *in, uint32_t out
     if (atomic_load_explicit(&H.buffer_bytes, memory_order_relaxed) + total > HOVER_MAX_BUFFER_BYTES) return NULL;
     uint8_t *rgba = malloc(total);
     if (!rgba) return NULL;
-    enum AVColorRange src_range = in->color_range;
-    enum AVPixelFormat src_fmt = clean_pix_fmt((enum AVPixelFormat)in->format, &src_range);
-    *sws = sws_getCachedContext(*sws, in->width, in->height, src_fmt,
-        (int)out_w, (int)out_h, AV_PIX_FMT_RGBA, SWS_BILINEAR, NULL, NULL, NULL);
-    if (!*sws) { free(rgba); return NULL; }
-    int src_cs = (in->colorspace == AVCOL_SPC_BT470BG || in->colorspace == AVCOL_SPC_SMPTE170M)
-        ? SWS_CS_ITU601 : SWS_CS_ITU709;
-    int full_in = src_range == AVCOL_RANGE_JPEG ? 1 : 0;
-    sws_setColorspaceDetails(*sws, sws_getCoefficients(src_cs), full_in,
-        sws_getCoefficients(SWS_CS_ITU709), 1, 0, 1 << 16, 1 << 16);
+    if (!hover_prepare_sws(sws, in, out_w, out_h, AV_PIX_FMT_RGBA, 1)) {
+        free(rgba);
+        return NULL;
+    }
     uint8_t *dst_data[4] = { rgba, NULL, NULL, NULL };
     int dst_linesize[4] = { (int)stride, 0, 0, 0 };
     if (sws_scale(*sws, (const uint8_t *const *)in->data, in->linesize, 0, in->height,
@@ -448,7 +447,7 @@ static uint8_t *scale_to_rgba(struct SwsContext **sws, AVFrame *in, uint32_t out
 static void sleep_until_ns_or_job_change(uint64_t job, uint64_t target_ns) {
     zonda_mutex_lock(&H.mu);
     while (!H.quit && atomic_load_explicit(&H.job, memory_order_acquire) == job) {
-        if (mono_ns() >= target_ns) break;
+        if (zonda_mono_ns() >= target_ns) break;
         zonda_cond_timedwait_until_ns(&H.cv, &H.mu, target_ns);
     }
     zonda_mutex_unlock(&H.mu);
@@ -460,8 +459,6 @@ static void publish_frame(uint64_t job, HoverFrame f, int64_t pts_ticks, int64_t
     zonda_mutex_lock(&H.mu);
     if (atomic_load_explicit(&H.job, memory_order_acquire) == job && !H.quit) {
         trash_push_locked(&H.ready);
-        H.next_seq++;
-        f.seq = H.next_seq;
         H.ready = f;
         H.ready_fresh = true;
         H.out_w = f.w;
@@ -502,7 +499,7 @@ static void run_image_job(uint64_t job, const char *path, uint32_t max_w, uint32
         mark_failed(job);
         return;
     }
-    HoverWatch watch = { .job = job, .deadline_ns = mono_ns() + HOVER_IMAGE_BUDGET_NS };
+    HoverWatch watch = { .job = job, .deadline_ns = zonda_mono_ns() + HOVER_IMAGE_BUDGET_NS };
     AVIOInterruptCB icb = { .callback = hover_avio_interrupt, .opaque = &watch };
     Source src = { .gone = hover_gone_watch, .who = &watch, .job = job };
     if (!source_open_bounded(&src, path, AVMEDIA_TYPE_VIDEO, HOVER_DECODER_THREADS, HOVER_MAX_SOURCE_PIXELS, &icb)) {
@@ -544,7 +541,7 @@ static void run_video_job(uint64_t job, const char *path, uint32_t max_w, uint32
         mark_failed(job);
         return;
     }
-    HoverWatch watch = { .job = job, .deadline_ns = mono_ns() + HOVER_VIDEO_FIRST_FRAME_BUDGET_NS };
+    HoverWatch watch = { .job = job, .deadline_ns = zonda_mono_ns() + HOVER_VIDEO_FIRST_FRAME_BUDGET_NS };
     AVIOInterruptCB icb = { .callback = hover_avio_interrupt, .opaque = &watch };
     Source src = { .gone = hover_gone_watch, .who = &watch, .job = job };
     if (!source_open_bounded(&src, path, AVMEDIA_TYPE_VIDEO, HOVER_DECODER_THREADS, HOVER_MAX_SOURCE_PIXELS, &icb)) {
@@ -552,13 +549,6 @@ static void run_video_job(uint64_t job, const char *path, uint32_t max_w, uint32
         return;
     }
     atomic_store_explicit(&H.active_decoders, 1, memory_order_relaxed);
-
-    if (!valid_video_source_dims(src.dec->width, src.dec->height)) {
-        source_close(&src);
-        atomic_store_explicit(&H.active_decoders, 0, memory_order_relaxed);
-        mark_failed(job);
-        return;
-    }
 
     bool has_audio = av_find_best_stream(src.fmt, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0) >= 0;
     int64_t duration_ticks = format_duration_ticks(&src);
@@ -639,7 +629,7 @@ static void run_video_job(uint64_t job, const char *path, uint32_t max_w, uint32
             if (!scaled) continue;
 
             if (loop_frames == 0) {
-                wall_origin_ns = mono_ns();
+                wall_origin_ns = zonda_mono_ns();
                 pts_origin_ticks = pts;
                 // First frame decoded within budget: lift the first-frame startup deadline for steady playback.
                 watch.deadline_ns = 0;
@@ -647,7 +637,7 @@ static void run_video_job(uint64_t job, const char *path, uint32_t max_w, uint32
                 __int128 delta_ticks = (__int128)pts - (__int128)pts_origin_ticks;
                 if (delta_ticks > 0) {
                     __int128 delta_ns128 = delta_ticks * 1000000000 / TICKS;
-                    uint64_t now = mono_ns();
+                    uint64_t now = zonda_mono_ns();
                     uint64_t max_due = now + HOVER_MAX_FRAME_SLEEP_NS;
                     __int128 target128 = (__int128)wall_origin_ns + delta_ns128;
                     uint64_t due_ns = target128 > (__int128)max_due ? max_due : (uint64_t)target128;
@@ -688,9 +678,9 @@ static void run_video_job(uint64_t job, const char *path, uint32_t max_w, uint32
             break;
         }
         // Wait out the last frame's interval before looping back to the beginning.
-        sleep_until_ns_or_job_change(job, mono_ns() + (uint64_t)((__int128)min_interval * 1000000000uLL / TICKS));
+        sleep_until_ns_or_job_change(job, zonda_mono_ns() + (uint64_t)((__int128)min_interval * 1000000000uLL / TICKS));
         if (hover_gone_watch(&watch, job)) break;
-        watch.deadline_ns = mono_ns() + HOVER_VIDEO_FIRST_FRAME_BUDGET_NS;
+        watch.deadline_ns = zonda_mono_ns() + HOVER_VIDEO_FIRST_FRAME_BUDGET_NS;
         if (!source_seek(&src, 0)) {
             source_close(&src);
             if (!source_open_bounded(&src, path, AVMEDIA_TYPE_VIDEO, HOVER_DECODER_THREADS, HOVER_MAX_SOURCE_PIXELS, &icb)) {
@@ -736,7 +726,7 @@ static bool wave_sink(void *to, float *stereo, int64_t frames) {
 }
 
 static void run_audio_job(uint64_t job, const char *path) {
-    WaveAcc acc = { .watch = { .job = job, .deadline_ns = mono_ns() + HOVER_WAVE_BUDGET_NS } };
+    WaveAcc acc = { .watch = { .job = job, .deadline_ns = zonda_mono_ns() + HOVER_WAVE_BUDGET_NS } };
     Decoding d = {
         .src = { .gone = hover_gone_watch, .who = &acc.watch, .job = job },
         .from = 0,
@@ -877,8 +867,6 @@ static bool audio_is_gone(const void *who, uint64_t job) {
     return audio_session_stopped((const HoverAudioSession *)who);
 }
 
-static void audio_rest(uint64_t ns) { zonda_sleep_ns(ns); }
-
 static void update_audio_progress(HoverAudioSession *a) {
     if (a->duration_samples <= 0) return;
     uint64_t played = atomic_load_explicit(&a->played_frames, memory_order_relaxed);
@@ -893,7 +881,7 @@ static void update_audio_progress(HoverAudioSession *a) {
 }
 
 static void advance_silent_drain(HoverAudioSession *a) {
-    uint64_t elapsed_ns = mono_ns() - a->silent_start_ns;
+    uint64_t elapsed_ns = zonda_mono_ns() - a->silent_start_ns;
     uint64_t target_read = (uint64_t)((__int128)elapsed_ns * SOUND_RATE / 1000000000uLL);
     uint64_t w = atomic_load_explicit(&a->write_pos, memory_order_acquire);
     uint64_t cur_r = atomic_load_explicit(&a->read_pos, memory_order_relaxed);
@@ -915,7 +903,7 @@ static bool audio_ring_push(void *to, float *stereo, int64_t frames) {
         uint64_t used = w - r;
         uint64_t free_space = used < HOVER_AUDIO_RING_FRAMES ? HOVER_AUDIO_RING_FRAMES - used : 0;
         if (free_space == 0) {
-            audio_rest(5000000uLL);
+            zonda_sleep_ns(5000000uLL);
             continue;
         }
         uint64_t take = (uint64_t)frames < free_space ? (uint64_t)frames : free_space;
@@ -969,12 +957,11 @@ static void run_audio_session(uint64_t audio_job, const HoverAudioReq *req) {
         .gain = HOVER_AUDIO_FADE,
         .volume = req->volume,
         .heard = req->heard,
-        .loop = true,
         .start_sample = req->start_sample > 0 ? req->start_sample : 0,
         .duration_samples = req->duration_samples > 0 ? req->duration_samples : 0,
         .owner_job = req->owner_job,
         .audio_job = audio_job,
-        .silent_start_ns = mono_ns(),
+        .silent_start_ns = zonda_mono_ns(),
     };
 
     Decoding d = {
@@ -994,7 +981,7 @@ static void run_audio_session(uint64_t audio_job, const HoverAudioReq *req) {
 
         // Only run the decode loop if silent mode OR output device opened cleanly (avoids spinning without a consumer).
         if (!a.heard || dev != NULL) {
-            a.silent_start_ns = mono_ns();
+            a.silent_start_ns = zonda_mono_ns();
             AVFrame *f = av_frame_alloc();
             while (f && !audio_session_stopped(&a)) {
                 Decoded r = decoding_step(&d, f);
@@ -1003,7 +990,7 @@ static void run_audio_session(uint64_t audio_job, const HoverAudioReq *req) {
                     advance_silent_drain(&a);
                     uint64_t w = atomic_load_explicit(&a.write_pos, memory_order_acquire);
                     uint64_t cur_r = atomic_load_explicit(&a.read_pos, memory_order_relaxed);
-                    if (w - cur_r >= HOVER_AUDIO_RING_FRAMES / 2) audio_rest(HOVER_AUDIO_STEP_NS);
+                    if (w - cur_r >= HOVER_AUDIO_RING_FRAMES / 2) zonda_sleep_ns(HOVER_AUDIO_STEP_NS);
                 } else {
                     update_audio_progress(&a);
                 }
@@ -1015,7 +1002,7 @@ static void run_audio_session(uint64_t audio_job, const HoverAudioReq *req) {
                 if (r == BROKEN) break;
                 if (r == ENDED) {
                     decoding_flush(&d);
-                    if (!a.loop || audio_session_stopped(&a)) break;
+                    if (audio_session_stopped(&a)) break;
                     if (!decoding_restart(&d, req->path)) break;
                     d.from = 0;
                 }
@@ -1199,7 +1186,7 @@ void player_hover_set_muted(uint64_t muted, uint64_t thousandths) {
 
 uint64_t player_hover_poll(
     uint64_t *out_state, uint64_t *out_has_audio, uint64_t *out_w, uint64_t *out_h,
-    uint64_t *out_seq, uint64_t *out_progress_bp
+    uint64_t *out_progress_bp
 ) {
     zonda_once(&H_once, hover_sync_init);
     zonda_mutex_lock(&H.mu);
@@ -1207,7 +1194,6 @@ uint64_t player_hover_poll(
     if (out_has_audio) *out_has_audio = H.has_audio < 0 ? 2u : (uint64_t)H.has_audio;
     if (out_w) *out_w = H.out_w;
     if (out_h) *out_h = H.out_h;
-    if (out_seq) *out_seq = H.next_seq;
     if (out_progress_bp) *out_progress_bp = H.progress_bp;
     uint64_t fresh = H.ready_fresh ? 1u : 0u;
     zonda_mutex_unlock(&H.mu);
@@ -1226,7 +1212,7 @@ uint64_t player_hover_show(uint64_t host, uint64_t slot) {
     }
     zonda_mutex_unlock(&H.mu);
 
-    if (H.shown.fmt == HOVER_FRAME_YUV420 && H.shown.yuv && valid_yuv420(H.shown.yuv)) {
+    if (H.shown.fmt == HOVER_FRAME_YUV420 && H.shown.yuv && valid_yuv420_planes(H.shown.yuv)) {
         const AVFrame *f = H.shown.yuv;
         const uint8_t *const planes[3] = { f->data[0], f->data[1], f->data[2] };
         const uint32_t strides[3] = { (uint32_t)f->linesize[0], (uint32_t)f->linesize[1], (uint32_t)f->linesize[2] };

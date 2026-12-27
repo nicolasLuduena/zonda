@@ -14,16 +14,15 @@ const M2_ERR_NOT_A_DIRECTORY: i32 = 8
 const M2_ERR_INVALID_FIELD: i32 = 9
 const M2_ERR_CHECKSUM_MISMATCH: i32 = 10
 const M2_ERR_IO: i32 = 11
-const M2_ERR_FFMPEG_INIT: i32 = 12
 const M2_REFLINK_UNSUPPORTED: i32 = 13
 const M2_ERR_HASH_IO: i32 = 14
 
 // Video probe field indices matching `media_import.c`.
 const VF_CODED_WIDTH: u64 = 0
 const VF_CODED_HEIGHT: u64 = 1
-const VF_SAR_NUM: u64 = 2
-const VF_SAR_DEN: u64 = 3
-const VF_HAS_MATRIX: u64 = 4
+const VF_DISPLAY_WIDTH: u64 = 2
+const VF_DISPLAY_HEIGHT: u64 = 3
+const VF_ORIENT_FLAGS: u64 = 4
 const VF_AVG_FPS_NUM: u64 = 5
 const VF_AVG_FPS_DEN: u64 = 6
 const VF_R_FPS_NUM: u64 = 7
@@ -66,8 +65,6 @@ const ERR_BUF_BYTES: u64 = 4352
 /// Threads may share it: the C side keeps only atomic counters and thread-local test hooks, and every
 /// FFmpeg context belongs to one call.
 pub shareable extern service MediaImportFfi {
-    fn sha256_bytes(data: [u8], mut out_hex: [u8]) = "m2_sha256_bytes"
-
     fn sha256_file(
         path: [u8],
         mut out_hex: [u8],
@@ -108,7 +105,6 @@ pub shareable extern service MediaImportFfi {
     fn probe_video(
         path: [u8],
         mut out_fields: [i64],
-        mut matrix_buf: [u8],
         mut codec_buf: [u8],
         mut out_codec_len: u64,
         mut err_buf: [u8],
@@ -192,17 +188,9 @@ pub shareable extern service MediaImportFfi {
     fn truncate(path: [u8], new_len: u64) -> i32 = "m2_truncate"
 }
 
-priv fn alloc_zero_bytes(n: u64) -> Vec<u8> {
-    let v: Vec<u8> = Vec.with_capacity(n)
-    for _ in 0..n { v.push(0u8) }
-    v
-}
+priv fn alloc_zero_bytes(n: u64) -> Vec<u8> { Vec.filled(n, 0u8) }
 
-priv fn alloc_zero_i64s(n: u64) -> Vec<i64> {
-    let v: Vec<i64> = Vec.with_capacity(n)
-    for _ in 0..n { v.push(0i64) }
-    v
-}
+priv fn alloc_zero_i64s(n: u64) -> Vec<i64> { Vec.filled(n, 0i64) }
 
 priv fn c_err_string(buf: [u8]) -> str {
     let n: u64 = 0
@@ -282,9 +270,6 @@ priv fn map_c_error(
             actual: detail,
         }
     }
-    if rc == M2_ERR_FFMPEG_INIT {
-        return MediaError.FfmpegInit { message: detail }
-    }
     if rc == M2_ERR_IO {
         return MediaError.Io {
             path: if detail.is_empty() { path.clone() } else { detail },
@@ -340,13 +325,6 @@ priv fn extract_frame_rate(avg_num: i64, avg_den: i64, r_num: i64, r_den: i64) -
     zonda.time.FrameRate { num: 30, den: 1 }
 }
 
-/// Computes the lowercase 64-character SHA-256 hex digest of `bytes`.
-pub fn sha256_bytes(bytes: [u8]) -> str needs { MediaImportFfi } {
-    let hex_buf = alloc_zero_bytes(64)
-    MediaImportFfi.sha256_bytes(bytes, mut hex_buf.items.slice_mut(0, 64))
-    try { std.text.from_utf8(hex_buf)? } catch { std.Malformed { .. } => "sha256-utf8-error" }
-}
-
 /// Streams a regular file read-only (never following symlinks or blocking on FIFOs) and returns
 /// its lowercase 64-character SHA-256 hex digest.
 pub fn sha256_file(path: str) -> str needs { MediaImportFfi } fails { MediaError } {
@@ -374,7 +352,6 @@ pub fn probe_video(path: str) -> VideoProbe needs { MediaImportFfi } fails { Med
     validate_path_no_traversal(path)?
     let pbytes = std.bytes.of_str(path)
     let fields = alloc_zero_i64s(VF_COUNT)
-    let matrix_buf = alloc_zero_bytes(36)
     let codec_buf = alloc_zero_bytes(128)
     let codec_len: u64 = 0
     let err_buf = alloc_zero_bytes(ERR_BUF_BYTES)
@@ -383,7 +360,6 @@ pub fn probe_video(path: str) -> VideoProbe needs { MediaImportFfi } fails { Med
     let rc = MediaImportFfi.probe_video(
         pbytes.view_of(),
         mut fields.items.slice_mut(0, VF_COUNT),
-        mut matrix_buf.items.slice_mut(0, 36),
         mut codec_buf.items.slice_mut(0, 128),
         mut codec_len,
         mut err_buf.items.slice_mut(0, ERR_BUF_BYTES),
@@ -395,27 +371,21 @@ pub fn probe_video(path: str) -> VideoProbe needs { MediaImportFfi } fails { Med
 
     let coded_w_i = fields[VF_CODED_WIDTH]
     let coded_h_i = fields[VF_CODED_HEIGHT]
-    if coded_w_i <= 0 || coded_h_i <= 0 || coded_w_i > std.u32.MAX.to_i64() || coded_h_i > std.u32.MAX.to_i64() {
+    let disp_w_i = fields[VF_DISPLAY_WIDTH]
+    let disp_h_i = fields[VF_DISPLAY_HEIGHT]
+    if disp_w_i <= 0 || disp_h_i <= 0 || disp_w_i > std.u32.MAX.to_i64() || disp_h_i > std.u32.MAX.to_i64() {
         let w = if coded_w_i > 0 && coded_w_i <= std.u32.MAX.to_i64() { coded_w_i.cast_unsigned().to_u32() } else { 0u32 }
         let h = if coded_h_i > 0 && coded_h_i <= std.u32.MAX.to_i64() { coded_h_i.cast_unsigned().to_u32() } else { 0u32 }
         fail MediaError.InvalidDimensions { width: w, height: h }
     }
-    let coded_w = coded_w_i.cast_unsigned().to_u32()
-    let coded_h = coded_h_i.cast_unsigned().to_u32()
-
-    let orientation = if fields[VF_HAS_MATRIX] != 0 {
-        Orientation.from_display_matrix(matrix_buf.view_of())
-    } else {
-        Orientation.upright()
+    let width = disp_w_i.cast_unsigned().to_u32()
+    let height = disp_h_i.cast_unsigned().to_u32()
+    let orient_flags = fields[VF_ORIENT_FLAGS]
+    let orientation = Orientation {
+        transpose: (orient_flags & 1) != 0,
+        reverse_columns: (orient_flags & 2) != 0,
+        reverse_rows: (orient_flags & 4) != 0,
     }
-
-    let geometry = DisplayGeometry.new(
-        coded_w,
-        coded_h,
-        fields[VF_SAR_NUM].to_i32(),
-        fields[VF_SAR_DEN].to_i32(),
-        orientation,
-    )?
 
     // Validate time base and start time (rejects out-of-range start times like `media_far_start.mkv`
     // and non-positive time bases cleanly).
@@ -469,7 +439,6 @@ pub fn probe_video(path: str) -> VideoProbe needs { MediaImportFfi } fails { Med
         0u64
     }
 
-    let (width, height) = geometry.display_size()
     let codec_name = bytes_prefix_to_str(codec_buf.view_of(), codec_len)?
     let flags = fields[VF_FLAGS]
     let max_u16 = std.u16.MAX.to_i64()
@@ -612,7 +581,6 @@ pub fn extract_audio_to_wav_with_limit(
     }
     let duration = ticks_from_tb(sample_count.cast_signed(), 1, WHISPER_AUDIO_SAMPLE_RATE.to_i64())?
     AudioExtractReport {
-        wav_path: output_wav_path.clone(),
         sample_rate: WHISPER_AUDIO_SAMPLE_RATE,
         channels: WHISPER_AUDIO_CHANNELS,
         sample_count,
@@ -674,7 +642,7 @@ pub fn probe_font_file(path: str) -> zonda.doc.FontProbe needs { MediaImportFfi 
         fail MediaError.Doc(zonda.doc.DocError.InvalidFont { reason: "font file changed while it was read" })
     }
 
-    let family_name = font_family_name(data.view_of())?
+    let family_name = try { zonda.doc.font_family_name(data.view_of())? } catch { d => fail MediaError.Doc(d) }
     let digest = zonda.doc.sha256_bytes(data.view_of())
     zonda.doc.FontProbe { family_name, size_bytes, sha256: digest }
 }
@@ -884,7 +852,7 @@ pub fn smart_media_import(
     let only_refers = options.copy is .Never && !must_copy
 
     // 1. Font candidates (checked before image & FFmpeg probes).
-    if is_font_candidate(source_path, magic_slice.view_of()) {
+    if zonda.doc.is_font_candidate(source_path, magic_slice.view_of()) {
         let fprobe = probe_font_file(source_path)?
         let (asset_path, _) = copy_asset_ffi(canonical_project, source_path, requested_name, explicit_name, fprobe.sha256)?
         let media = zonda.doc.SmartMedia {

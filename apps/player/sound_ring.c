@@ -9,9 +9,6 @@
 static _Atomic uint32_t loudness = 1000;
 static SoundRing S;
 
-static uint64_t samples_ns(uint64_t n) { return sound_samples_ns(n); }
-static uint64_t ns_samples(uint64_t ns) { return sound_ns_samples(ns); }
-
 static void mark(Mark *m, uint64_t cue, uint64_t at) {
     uint64_t q = atomic_load_explicit(&m->seq, memory_order_relaxed);
     atomic_store_explicit(&m->seq, q + 1, memory_order_relaxed);
@@ -101,21 +98,21 @@ static uint32_t copy(float *out, uint32_t n, bool up) {
 static void play(float *out, uint32_t n, uint64_t due) {
     int64_t off = (int64_t)(due - S.next_ns);
     if (S.begun && off > -SOUND_MS && off < SOUND_MS) S.next_ns = due;
-    uint64_t skip = due > S.next_ns ? ns_samples(due - S.next_ns) : 0;
+    uint64_t skip = due > S.next_ns ? sound_ns_samples(due - S.next_ns) : 0;
     if (skip) {
         uint64_t r = atomic_load_explicit(&S.read, memory_order_relaxed), have = left(r), now = skip < have ? skip : have;
         atomic_store_explicit(&S.read, r + now, memory_order_release);
-        S.next_ns += samples_ns(now);
+        S.next_ns += sound_samples_ns(now);
         S.gain = 0;
         if (now < skip) return;
     }
-    uint64_t lead = S.next_ns > due ? ns_samples(S.next_ns - due) : 0;
+    uint64_t lead = S.next_ns > due ? sound_ns_samples(S.next_ns - due) : 0;
     if (lead >= n) return;
-    uint64_t at = due + samples_ns(lead), sample = atomic_load_explicit(&S.read, memory_order_relaxed) - S.base;
+    uint64_t at = due + sound_samples_ns(lead), sample = atomic_load_explicit(&S.read, memory_order_relaxed) - S.base;
     uint32_t got = copy(out + lead * 2, n - (uint32_t)lead, true);
     if (got) { publish(S.cue, sample, at); S.begun = true; }
     if (S.begun && got < n - lead) atomic_fetch_add_explicit(&S.underruns, 1, memory_order_relaxed);
-    S.next_ns = at + samples_ns(got);
+    S.next_ns = at + sound_samples_ns(got);
 }
 
 void sound_ring_reset(bool mute) {
@@ -148,11 +145,11 @@ void sound_ring_render(float *out, uint32_t frames, uint64_t due_ns) {
     if (S.gain == 0) enter_cue();
     if (cue && cue == S.cue) {
         if (S.asked != cue) { S.asked = cue; S.next_ns = from; }
-        play(out + faded * 2, frames - faded, due + samples_ns(faded));
+        play(out + faded * 2, frames - faded, due + sound_samples_ns(faded));
     }
 
-    S.expect_ns = due + samples_ns(frames);
-    atomic_store_explicit(&S.free_ns, S.expect_ns + samples_ns(frames), memory_order_relaxed); // one buffer more may be on its way
+    S.expect_ns = due + sound_samples_ns(frames);
+    atomic_store_explicit(&S.free_ns, S.expect_ns + sound_samples_ns(frames), memory_order_relaxed); // one buffer more may be on its way
     atomic_store_explicit(&S.ran_ns, zonda_mono_ns(), memory_order_release);
 }
 

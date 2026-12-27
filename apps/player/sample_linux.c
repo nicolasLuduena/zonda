@@ -52,19 +52,7 @@ bool sample_play_device(Sample *s) {
             PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS | PW_STREAM_FLAG_RT_PROCESS, params, 1) == 0;
     }
     pw_thread_loop_unlock(loop);
-    uint32_t last = 0;
-    for (int still = 0; ok;) {
-        uint32_t at = atomic_load_explicit(&s->at, memory_order_acquire);
-        if (at >= s->count || atomic_load_explicit(&s->faded, memory_order_acquire)) {
-            zonda_sleep_ns(SAMPLE_TAIL_NS);
-            break;
-        }
-        still = at == last ? still + 1 : 0;
-        last = at;
-        // Whoever stops it does not wait for a speaker that takes nothing.
-        if (still > (atomic_load(&s->stop) ? 5 : SAMPLE_PATIENCE)) ok = false;
-        zonda_sleep_ns(SAMPLE_STEP_NS);
-    }
+    ok = sample_wait_until_done(s, ok);
     pw_thread_loop_lock(loop);
     if (ls.stream) pw_stream_destroy(ls.stream);
     pw_thread_loop_unlock(loop);

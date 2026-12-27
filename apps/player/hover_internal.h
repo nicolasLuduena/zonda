@@ -19,7 +19,6 @@ typedef struct {
     uint32_t gain;
     float volume;
     bool heard;
-    bool loop;
     int64_t start_sample;
     int64_t duration_samples;
     uint64_t owner_job;

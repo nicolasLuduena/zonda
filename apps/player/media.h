@@ -11,10 +11,6 @@
 #define PATH_MAX 4096
 #endif
 
-static inline uint64_t mono_ns(void) {
-    return zonda_mono_ns();
-}
-
 // The ring of samples between the sound decoder and the speaker. Its writer is one thread.
 void ring_cue(uint64_t cue); // what is written from now on belongs to `cue`
 uint32_t ring_space(void);

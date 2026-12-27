@@ -545,25 +545,3 @@ uint32_t check_getpid(void) {
     return (uint32_t)getpid();
 }
 
-int64_t check_vmrss_kb(void) {
-    FILE *f = fopen("/proc/self/status", "r");
-    if (!f) return -1;
-    char line[256];
-    int64_t kb = -1;
-    while (fgets(line, sizeof(line), f)) {
-        if (strncmp(line, "VmRSS:", 6) == 0) {
-            long long val = 0;
-            if (sscanf(line + 6, "%lld", &val) == 1) {
-                kb = (int64_t)val;
-            }
-            break;
-        }
-    }
-    fclose(f);
-    return kb;
-}
-
-double check_sin(double x) { return sin(x); }
-double check_sqrt(double x) { return sqrt(x); }
-double check_log10(double x) { return log10(x); }
-

@@ -1,5 +1,5 @@
 // C23 FFmpeg random-access & sequential video frame decoder, display orientation/SAR geometry,
-// planar YUV420P->RGBA8 conversion, and recycled 3-buffer async FrameHandoff for `frames`.
+// and planar YUV420P->RGBA8 conversion for `frames`.
 // Ported from `crates/zonda-media/src/{decode.rs, display.rs, handoff.rs}`.
 #if defined(__clang__)
 #pragma STDC FP_CONTRACT OFF
@@ -8,11 +8,11 @@
 #endif
 
 #include "../platform_compat.h"
+#include "display_geometry.h"
 
 #include <errno.h>
 #include <limits.h>
 #include <math.h>
-#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -40,14 +40,10 @@ __extension__ typedef unsigned __int128 u128;
 
 // Constants matching `zonda-time`, `zonda-doc`, and `zonda-media`.
 static const int64_t TICKS_PER_SECOND = 705600000LL;
-static const uint32_t MAX_CANVAS_DIMENSION = 16384u;
-static const uint32_t MAX_STRETCHED_SIDE = 8192u;
-static const uint64_t MAX_STRETCHED_PIXELS = (1ULL << 26);
-static const uint32_t MAX_STRETCH = 4096u;
+static const uint32_t MAX_CANVAS_DIMENSION = ZONDA_DG_MAX_CANVAS_DIMENSION;
 static const uint64_t MAX_PROBE_PACKET_SCAN = 1000000ULL;
 static const int64_t FORWARD_DECODE_WINDOW_SECS = 5LL;
 static const size_t TRANSPOSED_ROWS = 8;
-static const size_t MAX_RECYCLED_BUFFERS = 3;
 static const int MAX_CONSECUTIVE_INVALID_READS = 64;
 
 enum FramesStatus {
@@ -97,13 +93,6 @@ typedef struct FramesFrameMeta {
     uint32_t color_space;
     uint32_t color_range;
 } FramesFrameMeta;
-
-typedef struct FramesHandoffStatsRaw {
-    uint64_t published_count;
-    uint64_t overwritten_count;
-    uint64_t recycled_count;
-    uint64_t pool_len;
-} FramesHandoffStatsRaw;
 
 #include "../media_open/ffmpeg_once.h"
 
@@ -303,108 +292,7 @@ static int64_t frame_rate_step_or_default(uint32_t fps_num, uint32_t fps_den) {
     return 33LL * (TICKS_PER_SECOND / 1000LL);
 }
 
-// ---- Display orientation and SAR geometry (port of `crates/zonda-media/src/display.rs`)
-
-typedef struct Orientation {
-    bool transpose;
-    bool reverse_columns;
-    bool reverse_rows;
-} Orientation;
-
-typedef struct DisplayGeometry {
-    uint32_t square_width;
-    uint32_t square_height;
-    Orientation orientation;
-} DisplayGeometry;
-
-static uint64_t uabs_i32(int32_t v) {
-    return v < 0 ? (uint64_t)(-(int64_t)v) : (uint64_t)v;
-}
-
-static bool matrix_dominates(int32_t m0, int32_t m1, int32_t n0, int32_t n1) {
-    const uint64_t MAX_SKEW = 64ULL;
-    uint64_t ma = uabs_i32(m0);
-    uint64_t mb = uabs_i32(m1);
-    uint64_t na = uabs_i32(n0);
-    uint64_t nb = uabs_i32(n1);
-    uint64_t least = ma < mb ? ma : mb;
-    uint64_t worst = na > nb ? na : nb;
-    return least > 0 && worst * MAX_SKEW <= least;
-}
-
-static Orientation orientation_from_display_matrix(const uint8_t *bytes, size_t len) {
-    Orientation upright = { false, false, false };
-    if (!bytes || len < 20) return upright;
-    int32_t cells[5];
-    memcpy(cells, bytes, sizeof(cells));
-    int32_t a = cells[0];
-    int32_t b = cells[1];
-    int32_t c = cells[3];
-    int32_t d = cells[4];
-    if (matrix_dominates(a, d, b, c)) {
-        return (Orientation){
-            .transpose = false,
-            .reverse_columns = a < 0,
-            .reverse_rows = d < 0,
-        };
-    }
-    if (matrix_dominates(b, c, a, d)) {
-        return (Orientation){
-            .transpose = true,
-            .reverse_columns = b < 0,
-            .reverse_rows = c < 0,
-        };
-    }
-    return upright;
-}
-
-static u128 isqrt_u128(u128 n) {
-    if (n < 2u) return n;
-    int bits = 0;
-    u128 tmp = n;
-    while (tmp > 0u) {
-        tmp >>= 1;
-        bits++;
-    }
-    u128 x = (u128)1u << ((bits + 1) / 2);
-    for (;;) {
-        u128 y = (x + n / x) >> 1;
-        if (y >= x) return x;
-        x = y;
-    }
-}
-
-static void fit_stretched(
-    uint64_t width, uint32_t coded_width, uint32_t coded_height, uint32_t *out_w, uint32_t *out_h
-) {
-    uint64_t max_sat = (uint64_t)coded_width * (uint64_t)MAX_STRETCH;
-    uint32_t max_stretch_u32 = max_sat > UINT32_MAX ? UINT32_MAX : (uint32_t)max_sat;
-    uint32_t max_width = MAX_STRETCHED_SIDE;
-    if (coded_width > max_width) max_width = coded_width;
-    if (coded_height > max_width) max_width = coded_height;
-    if (max_stretch_u32 < max_width) max_width = max_stretch_u32;
-
-    uint64_t coded_pixels = (uint64_t)coded_width * (uint64_t)coded_height;
-    uint64_t max_pixels = MAX_STRETCHED_PIXELS > coded_pixels ? MAX_STRETCHED_PIXELS : coded_pixels;
-
-    if (width <= (uint64_t)max_width && width * (uint64_t)coded_height <= max_pixels) {
-        *out_w = (uint32_t)width;
-        *out_h = coded_height;
-        return;
-    }
-
-    u128 wide = (u128)(width > 1ULL ? width : 1ULL);
-    u128 tall = (u128)(coded_height > 1u ? coded_height : 1u);
-    u128 widest = isqrt_u128(((u128)max_pixels * wide) / tall);
-    u128 fitted_w = widest;
-    if (fitted_w < 1u) fitted_w = 1u;
-    if (fitted_w > (u128)max_width) fitted_w = (u128)max_width;
-    u128 fitted_h = (fitted_w * tall) / wide;
-    if (fitted_h < 1u) fitted_h = 1u;
-
-    *out_w = fitted_w <= UINT32_MAX ? (uint32_t)fitted_w : max_width;
-    *out_h = fitted_h <= UINT32_MAX ? (uint32_t)fitted_h : coded_height;
-}
+// ---- Display orientation and SAR geometry (canonical math in `display_geometry.h`)
 
 static int display_geometry_new(
     uint32_t coded_width,
@@ -416,38 +304,14 @@ static int display_geometry_new(
     uint32_t *out_bad_w,
     uint32_t *out_bad_h
 ) {
-    if (coded_width == 0 || coded_height == 0 || coded_width > MAX_CANVAS_DIMENSION ||
-        coded_height > MAX_CANVAS_DIMENSION) {
+    if (!zonda_display_geometry_compute(
+            coded_width, coded_height, sar_num, sar_den, orientation, out
+        )) {
         if (out_bad_w) *out_bad_w = coded_width;
         if (out_bad_h) *out_bad_h = coded_height;
         return FRAMES_ERR_INVALID_DIMENSIONS;
     }
-    uint64_t num = 1ULL;
-    uint64_t den = 1ULL;
-    if (sar_num > 0 && sar_den > 0) {
-        num = (uint64_t)sar_num;
-        den = (uint64_t)sar_den;
-    }
-    uint64_t stretched = ((uint64_t)coded_width * num + den / 2ULL) / den;
-    if (stretched < 1ULL) stretched = 1ULL;
-
-    uint32_t sq_w = 0;
-    uint32_t sq_h = 0;
-    fit_stretched(stretched, coded_width, coded_height, &sq_w, &sq_h);
-    out->square_width = sq_w;
-    out->square_height = sq_h;
-    out->orientation = orientation;
     return FRAMES_OK;
-}
-
-static void display_geometry_size(DisplayGeometry g, uint32_t *out_w, uint32_t *out_h) {
-    if (g.orientation.transpose) {
-        *out_w = g.square_height;
-        *out_h = g.square_width;
-    } else {
-        *out_w = g.square_width;
-        *out_h = g.square_height;
-    }
 }
 
 static int display_geometry_of_stream(
@@ -862,10 +726,6 @@ static int frame_converter_scale(
     uint32_t *out_bad_h
 ) {
     enum AVPixelFormat src_fmt = (enum AVPixelFormat)av_frame->format;
-    if (!av_frame->data[0] || src_fmt == AV_PIX_FMT_NONE) {
-        set_err(err_buf, err_cap, "decoded frame has missing pixel data or format");
-        return FRAMES_ERR_DECODE_FAILED;
-    }
     int nplanes = av_pix_fmt_count_planes(src_fmt);
     if (nplanes <= 0 || nplanes > AV_NUM_DATA_POINTERS) {
         set_err(err_buf, err_cap, "unsupported decoded frame pixel format");
@@ -1349,31 +1209,30 @@ int32_t frames_session_open(
     uint32_t *out_bad_h
 ) {
     *out_handle = 0;
-    char *path = NULL;
-    int rc = validate_regular_media_file(path_ptr, path_len, &path, err_buf, err_cap, out_errno);
-    if (rc != FRAMES_OK) return rc;
 
-    // First probe (matches Rust `VideoDecoderSession::open` which runs `probe_video` then re-opens
-    // cleanly so packet-count scanning does not leave the demuxer at EOF).
-    VideoSource probe_src;
-    rc = video_source_open(path, &probe_src, err_buf, err_cap, out_bad_w, out_bad_h);
-    if (rc != FRAMES_OK) {
-        free(path);
-        return rc;
-    }
+    // First probe (runs `frames_probe_video` then re-opens cleanly so packet-count scanning does
+    // not leave the demuxer at EOF).
     FramesProbeRaw probe_data;
-    rc = fill_probe_from_source(
-        &probe_src, &probe_data, codec_buf, codec_cap, out_codec_len, err_buf, err_cap
+    int rc = frames_probe_video(
+        path_ptr,
+        path_len,
+        &probe_data,
+        codec_buf,
+        codec_cap,
+        out_codec_len,
+        err_buf,
+        err_cap,
+        out_errno,
+        out_bad_w,
+        out_bad_h
     );
-    video_source_close(&probe_src);
-    free(path);
-    path = NULL;
     if (rc != FRAMES_OK) {
         return rc;
     }
 
     // Re-validate before the second open to close TOCTOU window (symlink/FIFO/type swap)
     // and ensure display dimensions match `probe_data`.
+    char *path = NULL;
     rc = validate_regular_media_file(path_ptr, path_len, &path, err_buf, err_cap, out_errno);
     if (rc != FRAMES_OK) return rc;
 
@@ -1415,9 +1274,8 @@ int32_t frames_session_open(
 static int session_seek_and_reset(
     VideoDecoderSession *s, int64_t target, uint8_t *err_buf, size_t err_cap
 ) {
-    int64_t clamped = target < 0 ? 0 : target;
     int rc = seek_container(
-        s->src.ictx, s->src.decoder, s->src.stream_start_ticks, clamped, err_buf, err_cap
+        s->src.ictx, s->src.decoder, s->src.stream_start_ticks, target, err_buf, err_cap
     );
     if (rc != FRAMES_OK) return rc;
     picture_free(&s->current);
@@ -1561,32 +1419,28 @@ int32_t frames_session_decode_at(
                     s->current = next;
                 }
             }
-            if (s->current.frame != NULL) {
-                DecodedPicture *front = picture_queue_front(&s->buffered_ahead);
-                if (s->current.pts == target_ticks || (front && front->pts > target_ticks) ||
-                    s->at_eof) {
-                    return frame_converter_convert(
-                        &s->converter,
-                        s->current.frame,
-                        s->current.pts,
-                        out_meta,
-                        y_buf,
-                        y_cap,
-                        u_buf,
-                        u_cap,
-                        v_buf,
-                        v_cap,
-                        err_buf,
-                        err_cap,
-                        out_bad_w,
-                        out_bad_h
-                    );
-                }
-                i128 delta = (i128)target_ticks - (i128)s->current.pts;
-                needs_seek = delta > (i128)forward_window;
-            } else {
-                needs_seek = true;
+            DecodedPicture *front = picture_queue_front(&s->buffered_ahead);
+            if (s->current.pts == target_ticks || (front && front->pts > target_ticks) ||
+                s->at_eof) {
+                return frame_converter_convert(
+                    &s->converter,
+                    s->current.frame,
+                    s->current.pts,
+                    out_meta,
+                    y_buf,
+                    y_cap,
+                    u_buf,
+                    u_cap,
+                    v_buf,
+                    v_cap,
+                    err_buf,
+                    err_cap,
+                    out_bad_w,
+                    out_bad_h
+                );
             }
+            i128 delta = (i128)target_ticks - (i128)s->current.pts;
+            needs_seek = delta > (i128)forward_window;
         }
     } else {
         needs_seek = target_ticks > forward_window;
@@ -1641,778 +1495,6 @@ uint64_t frames_session_decoded_frame_count(uint64_t handle) {
 void frames_session_destroy(uint64_t handle) {
     if (handle == 0) return;
     session_free((VideoDecoderSession *)(uintptr_t)handle);
-}
-
-// ---- Asynchronous Video Decoder with 3-buffer recycled FrameHandoff & coalesced SeekMailbox
-
-enum DecodeReqKind {
-    REQ_SEEK = 0,
-    REQ_PLAYBACK = 1,
-};
-
-typedef struct HandoffSlot {
-    FramesFrameMeta meta;
-    uint8_t *y_plane;
-    size_t y_cap;
-    size_t y_len;
-    uint8_t *u_plane;
-    size_t u_cap;
-    size_t u_len;
-    uint8_t *v_plane;
-    size_t v_cap;
-    size_t v_len;
-    struct HandoffSlot *next; // for pool list
-} HandoffSlot;
-
-static void handoff_slot_free(HandoffSlot *slot) {
-    if (!slot) return;
-    free(slot->y_plane);
-    free(slot->u_plane);
-    free(slot->v_plane);
-    free(slot);
-}
-
-static bool handoff_slot_ensure_layout(HandoffSlot *slot, uint32_t w, uint32_t h) {
-    size_t y_len = (size_t)w * (size_t)h;
-    size_t uv_w = ((size_t)w + 1u) / 2u;
-    size_t uv_h = ((size_t)h + 1u) / 2u;
-    size_t uv_len = uv_w * uv_h;
-
-    if (slot->y_cap < y_len) {
-        uint8_t *ny = realloc(slot->y_plane, y_len);
-        if (!ny) return false;
-        slot->y_plane = ny;
-        slot->y_cap = y_len;
-    }
-    if (slot->u_cap < uv_len) {
-        uint8_t *nu = realloc(slot->u_plane, uv_len);
-        if (!nu) return false;
-        slot->u_plane = nu;
-        slot->u_cap = uv_len;
-    }
-    if (slot->v_cap < uv_len) {
-        uint8_t *nv = realloc(slot->v_plane, uv_len);
-        if (!nv) return false;
-        slot->v_plane = nv;
-        slot->v_cap = uv_len;
-    }
-    slot->y_len = y_len;
-    slot->u_len = uv_len;
-    slot->v_len = uv_len;
-    return true;
-}
-
-typedef struct AsyncVideoDecoder {
-    char *path;
-    FramesProbeRaw probe;
-    zonda_thread_t thread;
-    bool thread_started;
-
-    // Mailbox state
-    zonda_mutex_t mail_mu;
-    zonda_cond_t mail_cv;
-    bool has_pending;
-    int64_t pending_target;
-    enum DecodeReqKind pending_kind;
-    uint64_t coalesced_seeks;
-    bool in_flight;
-    bool shutdown;
-    bool has_last_error;
-    char last_error[512];
-    bool has_fatal_error;
-    char fatal_error[512];
-    uint64_t wake_count;
-
-    // 3-buffer recycled FrameHandoff state
-    zonda_mutex_t handoff_mu;
-    uint64_t next_seq;
-    HandoffSlot *latest;
-    HandoffSlot *pool_head;
-    size_t pool_len;
-    uint64_t published_count;
-    uint64_t overwritten_count;
-    uint64_t recycled_count;
-} AsyncVideoDecoder;
-
-static HandoffSlot *handoff_checkout(AsyncVideoDecoder *a) {
-    zonda_mutex_lock(&a->handoff_mu);
-    HandoffSlot *slot = a->pool_head;
-    if (slot) {
-        a->pool_head = slot->next;
-        slot->next = NULL;
-        a->pool_len--;
-        a->recycled_count++;
-        zonda_mutex_unlock(&a->handoff_mu);
-        return slot;
-    }
-    zonda_mutex_unlock(&a->handoff_mu);
-
-    return calloc(1, sizeof(HandoffSlot));
-}
-
-static void handoff_return_slot(AsyncVideoDecoder *a, HandoffSlot *slot) {
-    if (!slot) return;
-    HandoffSlot *to_free = NULL;
-    zonda_mutex_lock(&a->handoff_mu);
-    if (a->pool_len < MAX_RECYCLED_BUFFERS) {
-        slot->next = a->pool_head;
-        a->pool_head = slot;
-        a->pool_len++;
-    } else {
-        to_free = slot;
-    }
-    zonda_mutex_unlock(&a->handoff_mu);
-    if (to_free) handoff_slot_free(to_free);
-}
-
-static void handoff_publish(AsyncVideoDecoder *a, HandoffSlot *slot) {
-    zonda_mutex_lock(&a->handoff_mu);
-    uint64_t seq = a->next_seq++;
-    slot->meta.seq = seq;
-    a->published_count++;
-    HandoffSlot *prev = a->latest;
-    a->latest = slot;
-    if (prev) {
-        a->overwritten_count++;
-        if (a->pool_len < MAX_RECYCLED_BUFFERS) {
-            prev->next = a->pool_head;
-            a->pool_head = prev;
-            a->pool_len++;
-            prev = NULL;
-        }
-    }
-    zonda_mutex_unlock(&a->handoff_mu);
-    if (prev) handoff_slot_free(prev);
-}
-
-static bool async_has_pending_or_shutdown(AsyncVideoDecoder *a) {
-    zonda_mutex_lock(&a->mail_mu);
-    bool res = a->has_pending || a->shutdown;
-    zonda_mutex_unlock(&a->mail_mu);
-    return res;
-}
-
-static void async_set_error(AsyncVideoDecoder *a, const char *msg) {
-    zonda_mutex_lock(&a->mail_mu);
-    a->has_last_error = true;
-    snprintf(a->last_error, sizeof(a->last_error), "%s", msg ? msg : "decode failed");
-    a->wake_count++;
-    zonda_cond_broadcast(&a->mail_cv);
-    zonda_mutex_unlock(&a->mail_mu);
-}
-
-static void async_set_fatal_error(AsyncVideoDecoder *a, const char *msg) {
-    zonda_mutex_lock(&a->mail_mu);
-    if (!a->shutdown && !a->has_fatal_error) {
-        a->has_fatal_error = true;
-        snprintf(a->fatal_error, sizeof(a->fatal_error), "%s", msg ? msg : "fatal worker error");
-        a->has_pending = false;
-        a->in_flight = false;
-        a->wake_count++;
-        zonda_cond_broadcast(&a->mail_cv);
-    }
-    zonda_mutex_unlock(&a->mail_mu);
-}
-
-static void *async_worker_main(void *arg) {
-    AsyncVideoDecoder *a = (AsyncVideoDecoder *)arg;
-    uint8_t err_buf[512];
-    err_buf[0] = '\0';
-
-    char *validated_path = NULL;
-    int rc = validate_regular_media_file(
-        (const uint8_t *)a->path, strlen(a->path), &validated_path, err_buf, sizeof(err_buf), NULL
-    );
-    if (rc != FRAMES_OK) {
-        async_set_fatal_error(a, (const char *)err_buf);
-        return NULL;
-    }
-
-    VideoSource src;
-    rc = video_source_open(validated_path, &src, err_buf, sizeof(err_buf), NULL, NULL);
-    free(validated_path);
-    if (rc != FRAMES_OK) {
-        async_set_fatal_error(a, (const char *)err_buf);
-        return NULL;
-    }
-
-    uint32_t reopened_w = 0;
-    uint32_t reopened_h = 0;
-    display_geometry_size(src.geometry, &reopened_w, &reopened_h);
-    if (reopened_w != a->probe.width || reopened_h != a->probe.height) {
-        video_source_close(&src);
-        async_set_fatal_error(a, "media file display dimensions changed between probe and open");
-        return NULL;
-    }
-
-    AVPacket *pkt = av_packet_alloc();
-    if (!pkt) {
-        video_source_close(&src);
-        async_set_fatal_error(a, "out of memory allocating packet");
-        return NULL;
-    }
-
-    FrameConverter converter;
-    frame_converter_init(&converter, src.geometry, a->probe.color_space, a->probe.color_range);
-
-    DecodedPicture current = { 0 };
-    PictureQueue buffered_ahead = { 0 };
-    bool has_last_pts = false;
-    int64_t last_decoded_pts = 0;
-    bool has_last_published_pts = false;
-    int64_t last_published_pts = 0;
-    bool at_eof = false;
-    bool needs_resync = false;
-    uint64_t decoded_frame_count = 0;
-
-    const int64_t forward_window = FORWARD_DECODE_WINDOW_SECS * TICKS_PER_SECOND;
-    const int64_t tb_num = src.time_base.num;
-    const int64_t tb_den = src.time_base.den;
-    const int64_t frame_step = frame_rate_step_or_default(a->probe.fps_num, a->probe.fps_den);
-
-    for (;;) {
-        int64_t target = 0;
-        enum DecodeReqKind kind = REQ_SEEK;
-
-        zonda_mutex_lock(&a->mail_mu);
-        if (a->in_flight) {
-            a->in_flight = false;
-            zonda_cond_broadcast(&a->mail_cv);
-        }
-        while (!a->shutdown && !a->has_pending) {
-            zonda_cond_wait(&a->mail_cv, &a->mail_mu);
-        }
-        if (a->shutdown) {
-            zonda_mutex_unlock(&a->mail_mu);
-            break;
-        }
-        target = a->pending_target;
-        kind = a->pending_kind;
-        a->has_pending = false;
-        a->in_flight = true;
-        a->has_last_error = false;
-        a->last_error[0] = '\0';
-        zonda_mutex_unlock(&a->mail_mu);
-
-        int64_t clamped_target = target < 0 ? 0 : target;
-        bool preempted = false;
-        bool decode_ok = true;
-        err_buf[0] = '\0';
-
-        bool already_satisfied = false;
-        bool needs_seek = false;
-        if (needs_resync) {
-            needs_seek = true;
-        } else if (current.frame != NULL) {
-            if (clamped_target < current.pts) {
-                needs_seek = true;
-            } else {
-                while (true) {
-                    DecodedPicture *front = picture_queue_front(&buffered_ahead);
-                    if (!front || front->pts > clamped_target) break;
-                    DecodedPicture next;
-                    if (picture_queue_pop(&buffered_ahead, &next)) {
-                        picture_free(&current);
-                        current = next;
-                    }
-                }
-                if (current.frame != NULL) {
-                    DecodedPicture *front = picture_queue_front(&buffered_ahead);
-                    if (current.pts == clamped_target ||
-                        (front && front->pts > clamped_target) || at_eof) {
-                        already_satisfied = true;
-                    } else {
-                        i128 delta = (i128)clamped_target - (i128)current.pts;
-                        needs_seek = delta > (i128)forward_window;
-                    }
-                } else {
-                    needs_seek = true;
-                }
-            }
-        } else {
-            needs_seek = clamped_target > forward_window;
-        }
-
-        if (!already_satisfied) {
-            if (needs_seek) {
-                rc = seek_container(
-                    src.ictx, src.decoder, src.stream_start_ticks, clamped_target, err_buf, sizeof(err_buf)
-                );
-                if (rc != FRAMES_OK) {
-                    decode_ok = false;
-                } else {
-                    picture_free(&current);
-                    picture_queue_clear(&buffered_ahead);
-                    has_last_pts = false;
-                    last_decoded_pts = 0;
-                    at_eof = false;
-                    needs_resync = true;
-                }
-            }
-
-            if (decode_ok) {
-                bool reached = false;
-                rc = drain_session_frames(
-                    src.decoder,
-                    tb_num,
-                    tb_den,
-                    src.stream_start_ticks,
-                    frame_step,
-                    clamped_target,
-                    &current,
-                    &buffered_ahead,
-                    &has_last_pts,
-                    &last_decoded_pts,
-                    &decoded_frame_count,
-                    false,
-                    &reached,
-                    err_buf,
-                    sizeof(err_buf)
-                );
-                if (rc != FRAMES_OK) {
-                    decode_ok = false;
-                } else if (!reached) {
-                    if (current.frame != NULL) needs_resync = false;
-                    if (async_has_pending_or_shutdown(a)) {
-                        preempted = true;
-                    } else {
-                        int bad_reads = 0;
-                        for (;;) {
-                            int r = av_read_frame(src.ictx, pkt);
-                            if (r == AVERROR_INVALIDDATA) {
-                                if (++bad_reads >= MAX_CONSECUTIVE_INVALID_READS) break;
-                                if (async_has_pending_or_shutdown(a)) {
-                                    preempted = true;
-                                    break;
-                                }
-                                continue;
-                            }
-                            if (r < 0) break;
-                            bad_reads = 0;
-
-                            if (pkt->stream_index != src.stream_index) {
-                                av_packet_unref(pkt);
-                                if (async_has_pending_or_shutdown(a)) {
-                                    preempted = true;
-                                    break;
-                                }
-                                continue;
-                            }
-                            if (current.frame == NULL) needs_resync = true;
-                            int sr = avcodec_send_packet(src.decoder, pkt);
-                            av_packet_unref(pkt);
-                            if (sr >= 0) {
-                                rc = drain_session_frames(
-                                    src.decoder,
-                                    tb_num,
-                                    tb_den,
-                                    src.stream_start_ticks,
-                                    frame_step,
-                                    clamped_target,
-                                    &current,
-                                    &buffered_ahead,
-                                    &has_last_pts,
-                                    &last_decoded_pts,
-                                    &decoded_frame_count,
-                                    false,
-                                    &reached,
-                                    err_buf,
-                                    sizeof(err_buf)
-                                );
-                                if (rc != FRAMES_OK) {
-                                    decode_ok = false;
-                                    break;
-                                }
-                                if (reached) break;
-                            }
-                            if (current.frame != NULL) needs_resync = false;
-                            if (async_has_pending_or_shutdown(a)) {
-                                preempted = true;
-                                break;
-                            }
-                        }
-
-                        if (decode_ok && !preempted && !reached && !at_eof &&
-                            !async_has_pending_or_shutdown(a)) {
-                            (void)avcodec_send_packet(src.decoder, NULL);
-                            at_eof = true;
-                            bool ignored = false;
-                            rc = drain_session_frames(
-                                src.decoder,
-                                tb_num,
-                                tb_den,
-                                src.stream_start_ticks,
-                                frame_step,
-                                clamped_target,
-                                &current,
-                                &buffered_ahead,
-                                &has_last_pts,
-                                &last_decoded_pts,
-                                &decoded_frame_count,
-                                true,
-                                &ignored,
-                                err_buf,
-                                sizeof(err_buf)
-                            );
-                            if (rc != FRAMES_OK) decode_ok = false;
-                        }
-                        if (current.frame != NULL) needs_resync = false;
-                        if (decode_ok && async_has_pending_or_shutdown(a)) {
-                            preempted = true;
-                        }
-                    }
-                }
-            }
-
-            if (decode_ok && !preempted) {
-                if (current.frame == NULL) {
-                    DecodedPicture first;
-                    if (picture_queue_pop(&buffered_ahead, &first)) {
-                        current = first;
-                    }
-                }
-                if (current.frame != NULL) {
-                    needs_resync = false;
-                } else {
-                    needs_resync = true;
-                    decode_ok = false;
-                    set_err(err_buf, sizeof(err_buf), "stream produced no decodable video frames");
-                }
-            }
-        }
-
-        if (decode_ok && !preempted && current.frame != NULL) {
-            bool suppress_dup = (kind == REQ_PLAYBACK) && has_last_published_pts &&
-                                (last_published_pts == current.pts);
-            if (!suppress_dup) {
-                HandoffSlot *slot = handoff_checkout(a);
-                uint32_t dw = 0, dh = 0;
-                display_geometry_size(src.geometry, &dw, &dh);
-                if (!slot || !handoff_slot_ensure_layout(slot, dw, dh)) {
-                    handoff_slot_free(slot);
-                    decode_ok = false;
-                    set_err(err_buf, sizeof(err_buf), "out of memory allocating handoff planes");
-                } else {
-                    rc = frame_converter_convert(
-                        &converter,
-                        current.frame,
-                        current.pts,
-                        &slot->meta,
-                        slot->y_plane,
-                        slot->y_len,
-                        slot->u_plane,
-                        slot->u_len,
-                        slot->v_plane,
-                        slot->v_len,
-                        err_buf,
-                        sizeof(err_buf),
-                        NULL,
-                        NULL
-                    );
-                    if (rc != FRAMES_OK) {
-                        handoff_slot_free(slot);
-                        decode_ok = false;
-                    } else {
-                        handoff_publish(a, slot);
-                        has_last_published_pts = true;
-                        last_published_pts = current.pts;
-                        zonda_mutex_lock(&a->mail_mu);
-                        a->wake_count++;
-                        zonda_cond_broadcast(&a->mail_cv);
-                        zonda_mutex_unlock(&a->mail_mu);
-                    }
-                }
-            }
-        }
-
-        if (!decode_ok) {
-            picture_free(&current);
-            picture_queue_clear(&buffered_ahead);
-            has_last_pts = false;
-            last_decoded_pts = 0;
-            at_eof = false;
-            needs_resync = true;
-            has_last_published_pts = false;
-            async_set_error(a, (const char *)err_buf);
-        }
-    }
-
-    picture_free(&current);
-    picture_queue_destroy(&buffered_ahead);
-    av_packet_free(&pkt);
-    frame_converter_destroy(&converter);
-    video_source_close(&src);
-    return NULL;
-}
-
-int32_t frames_async_open(
-    const uint8_t *path_ptr,
-    size_t path_len,
-    uint64_t *out_handle,
-    FramesProbeRaw *out_probe,
-    uint8_t *codec_buf,
-    size_t codec_cap,
-    uint64_t *out_codec_len,
-    uint8_t *err_buf,
-    size_t err_cap,
-    int32_t *out_errno,
-    uint32_t *out_bad_w,
-    uint32_t *out_bad_h
-) {
-    *out_handle = 0;
-    char *path = NULL;
-    int rc = validate_regular_media_file(path_ptr, path_len, &path, err_buf, err_cap, out_errno);
-    if (rc != FRAMES_OK) return rc;
-
-    VideoSource probe_src;
-    rc = video_source_open(path, &probe_src, err_buf, err_cap, out_bad_w, out_bad_h);
-    if (rc != FRAMES_OK) {
-        free(path);
-        return rc;
-    }
-    FramesProbeRaw probe_data;
-    rc = fill_probe_from_source(
-        &probe_src, &probe_data, codec_buf, codec_cap, out_codec_len, err_buf, err_cap
-    );
-    video_source_close(&probe_src);
-    if (rc != FRAMES_OK) {
-        free(path);
-        return rc;
-    }
-
-    AsyncVideoDecoder *a = calloc(1, sizeof(AsyncVideoDecoder));
-    if (!a) {
-        free(path);
-        set_err(err_buf, err_cap, "out of memory allocating async decoder");
-        return FRAMES_ERR_OPEN_FAILED;
-    }
-    a->path = path;
-    a->probe = probe_data;
-    a->next_seq = 1;
-    zonda_mutex_init(&a->mail_mu);
-    zonda_cond_init(&a->mail_cv);
-    zonda_mutex_init(&a->handoff_mu);
-
-    int prc = zonda_thread_create(&a->thread, async_worker_main, a);
-    if (prc != 0) {
-        if (out_errno) *out_errno = prc;
-        set_err(err_buf, err_cap, strerror(prc));
-        zonda_mutex_destroy(&a->handoff_mu);
-        zonda_cond_destroy(&a->mail_cv);
-        zonda_mutex_destroy(&a->mail_mu);
-        free(a->path);
-        free(a);
-        return FRAMES_ERR_IO;
-    }
-    a->thread_started = true;
-    *out_probe = probe_data;
-    *out_handle = (uint64_t)(uintptr_t)a;
-    return FRAMES_OK;
-}
-
-static void async_request(AsyncVideoDecoder *a, int64_t target, enum DecodeReqKind kind) {
-    zonda_mutex_lock(&a->mail_mu);
-    if (a->has_fatal_error) {
-        zonda_mutex_unlock(&a->mail_mu);
-        return;
-    }
-    if (a->has_pending) {
-        a->coalesced_seeks++;
-    }
-    enum DecodeReqKind eff = kind;
-    if (a->has_pending && a->pending_kind == REQ_SEEK && kind == REQ_PLAYBACK) {
-        eff = REQ_SEEK;
-    }
-    a->has_pending = true;
-    a->pending_target = target;
-    a->pending_kind = eff;
-    a->has_last_error = false;
-    a->last_error[0] = '\0';
-    zonda_cond_broadcast(&a->mail_cv);
-    zonda_mutex_unlock(&a->mail_mu);
-}
-
-void frames_async_request_seek(uint64_t handle, int64_t target_ticks) {
-    if (handle == 0) return;
-    async_request((AsyncVideoDecoder *)(uintptr_t)handle, target_ticks, REQ_SEEK);
-}
-
-void frames_async_request_frame(uint64_t handle, int64_t target_ticks) {
-    if (handle == 0) return;
-    async_request((AsyncVideoDecoder *)(uintptr_t)handle, target_ticks, REQ_PLAYBACK);
-}
-
-uint32_t frames_async_wait_settled(uint64_t handle, uint64_t timeout_ms) {
-    if (handle == 0) return 1u;
-    AsyncVideoDecoder *a = (AsyncVideoDecoder *)(uintptr_t)handle;
-
-    uint64_t now = zonda_mono_ns();
-    uint64_t deadline_ns = (timeout_ms > (UINT64_MAX - now) / 1000000ULL)
-        ? UINT64_MAX
-        : now + timeout_ms * 1000000ULL;
-
-    zonda_mutex_lock(&a->mail_mu);
-    uint32_t settled = 0;
-    for (;;) {
-        if (a->shutdown || a->has_fatal_error || (!a->has_pending && !a->in_flight)) {
-            settled = 1u;
-            break;
-        }
-        int r = zonda_cond_timedwait_until_ns(&a->mail_cv, &a->mail_mu, deadline_ns);
-        if (r != 0 && r != EINTR) {
-            settled = (a->shutdown || a->has_fatal_error || (!a->has_pending && !a->in_flight))
-                          ? 1u
-                          : 0u;
-            break;
-        }
-    }
-    zonda_mutex_unlock(&a->mail_mu);
-    return settled;
-}
-
-uint32_t frames_async_try_take_newer(
-    uint64_t handle,
-    uint64_t uploaded_seq,
-    FramesFrameMeta *out_meta,
-    uint8_t *y_buf,
-    size_t y_cap,
-    uint8_t *u_buf,
-    size_t u_cap,
-    uint8_t *v_buf,
-    size_t v_cap,
-    uint64_t *out_slot_id
-) {
-    if (out_slot_id) *out_slot_id = 0;
-    if (handle == 0 || !out_meta) return 0u;
-    AsyncVideoDecoder *a = (AsyncVideoDecoder *)(uintptr_t)handle;
-
-    zonda_mutex_lock(&a->handoff_mu);
-    if (!a->latest || a->latest->meta.seq <= uploaded_seq) {
-        zonda_mutex_unlock(&a->handoff_mu);
-        return 0u;
-    }
-    HandoffSlot *slot = a->latest;
-    if (y_cap < slot->y_len || u_cap < slot->u_len || v_cap < slot->v_len ||
-        (slot->y_len > 0 && !y_buf) || (slot->u_len > 0 && !u_buf) ||
-        (slot->v_len > 0 && !v_buf)) {
-        zonda_mutex_unlock(&a->handoff_mu);
-        return 0u;
-    }
-    a->latest = NULL;
-    zonda_mutex_unlock(&a->handoff_mu);
-
-    // Copy planes outside `handoff_mu` so the worker thread is never stalled on memcpy,
-    // then immediately return `slot` to the bounded pool.
-    *out_meta = slot->meta;
-    if (slot->y_len > 0) memcpy(y_buf, slot->y_plane, slot->y_len);
-    if (slot->u_len > 0) memcpy(u_buf, slot->u_plane, slot->u_len);
-    if (slot->v_len > 0) memcpy(v_buf, slot->v_plane, slot->v_len);
-    if (out_slot_id) *out_slot_id = slot->meta.seq;
-
-    handoff_return_slot(a, slot);
-    return 1u;
-}
-
-void frames_async_recycle(uint64_t handle, uint64_t slot_id) {
-    // `frames_async_try_take_newer` copies planes into caller-owned buffers outside `handoff_mu`
-    // and immediately returns the C-side slot to `pool_head` (bounded by `MAX_RECYCLED_BUFFERS`),
-    // so `recycle` is a safe idempotent no-op kept for API compatibility.
-    (void)handle;
-    (void)slot_id;
-}
-
-void frames_async_stats(uint64_t handle, FramesHandoffStatsRaw *out_stats) {
-    memset(out_stats, 0, sizeof(*out_stats));
-    if (handle == 0) return;
-    AsyncVideoDecoder *a = (AsyncVideoDecoder *)(uintptr_t)handle;
-    zonda_mutex_lock(&a->handoff_mu);
-    out_stats->published_count = a->published_count;
-    out_stats->overwritten_count = a->overwritten_count;
-    out_stats->recycled_count = a->recycled_count;
-    out_stats->pool_len = (uint64_t)a->pool_len;
-    zonda_mutex_unlock(&a->handoff_mu);
-}
-
-uint64_t frames_async_coalesced_seeks(uint64_t handle) {
-    if (handle == 0) return 0;
-    AsyncVideoDecoder *a = (AsyncVideoDecoder *)(uintptr_t)handle;
-    zonda_mutex_lock(&a->mail_mu);
-    uint64_t n = a->coalesced_seeks;
-    zonda_mutex_unlock(&a->mail_mu);
-    return n;
-}
-
-uint64_t frames_async_wake_count(uint64_t handle) {
-    if (handle == 0) return 0;
-    AsyncVideoDecoder *a = (AsyncVideoDecoder *)(uintptr_t)handle;
-    zonda_mutex_lock(&a->mail_mu);
-    uint64_t n = a->wake_count;
-    zonda_mutex_unlock(&a->mail_mu);
-    return n;
-}
-
-int64_t frames_async_last_error(uint64_t handle, uint8_t *err_buf, size_t err_cap) {
-    if (handle == 0) return -1;
-    AsyncVideoDecoder *a = (AsyncVideoDecoder *)(uintptr_t)handle;
-    zonda_mutex_lock(&a->mail_mu);
-    const char *msg = NULL;
-    if (a->has_fatal_error) {
-        msg = a->fatal_error;
-    } else if (a->has_last_error) {
-        msg = a->last_error;
-    }
-    int64_t out_len = -1;
-    if (msg) {
-        size_t len = strlen(msg);
-        if (err_buf && err_cap > 0) {
-            size_t n = len < err_cap ? len : err_cap;
-            memcpy(err_buf, msg, n);
-            out_len = (int64_t)n;
-        } else {
-            out_len = 0;
-        }
-    }
-    zonda_mutex_unlock(&a->mail_mu);
-    return out_len;
-}
-
-uint32_t frames_async_has_failed(uint64_t handle) {
-    if (handle == 0) return 0u;
-    AsyncVideoDecoder *a = (AsyncVideoDecoder *)(uintptr_t)handle;
-    zonda_mutex_lock(&a->mail_mu);
-    uint32_t res = a->has_fatal_error ? 1u : 0u;
-    zonda_mutex_unlock(&a->mail_mu);
-    return res;
-}
-
-void frames_async_destroy(uint64_t handle) {
-    if (handle == 0) return;
-    AsyncVideoDecoder *a = (AsyncVideoDecoder *)(uintptr_t)handle;
-
-    zonda_mutex_lock(&a->mail_mu);
-    a->shutdown = true;
-    a->in_flight = false;
-    zonda_cond_broadcast(&a->mail_cv);
-    zonda_mutex_unlock(&a->mail_mu);
-
-    if (a->thread_started) {
-        zonda_thread_join(a->thread);
-        a->thread_started = false;
-    }
-
-    handoff_slot_free(a->latest);
-    a->latest = NULL;
-    while (a->pool_head) {
-        HandoffSlot *next = a->pool_head->next;
-        handoff_slot_free(a->pool_head);
-        a->pool_head = next;
-    }
-
-    zonda_mutex_destroy(&a->handoff_mu);
-    zonda_cond_destroy(&a->mail_cv);
-    zonda_mutex_destroy(&a->mail_mu);
-    free(a->path);
-    free(a);
 }
 
 // ---- Planar YUV420P -> RGBA8 conversion (exact match for `handoff.rs::to_rgba8`)
@@ -2500,16 +1582,6 @@ int32_t frames_yuv420p_to_rgba8(
         }
     }
     return FRAMES_OK;
-}
-
-// Fast FNV-1a 64-bit hash for exact plane comparison against the Rust oracle.
-uint64_t frames_hash_bytes(const uint8_t *ptr, size_t len) {
-    uint64_t h = 0xcbf29ce484222325ULL;
-    for (size_t i = 0; i < len; i++) {
-        h ^= (uint64_t)ptr[i];
-        h *= 0x100000001b3ULL;
-    }
-    return h;
 }
 
 // ---- Test helpers for translated unit & edge-case tests
@@ -2843,94 +1915,6 @@ cleanup:
     return ret;
 }
 
-// Copies `src` to `dst` with every packet whose PTS >= `from_sec` filled with 0xFF.
-// Mirrors `acceptance_media_orientation_and_cover_art.rs::write_with_undecodable_tail`.
-int32_t frames_test_corrupt_tail_from_sec(
-    const uint8_t *src_ptr,
-    size_t src_len,
-    const uint8_t *dst_ptr,
-    size_t dst_len,
-    int64_t from_sec,
-    uint32_t *out_patched
-) {
-    ensure_ffmpeg_initialized();
-    *out_patched = 0;
-    char *src_path = dup_path_bytes(src_ptr, src_len);
-    char *dst_path = dup_path_bytes(dst_ptr, dst_len);
-    if (!src_path || !dst_path) {
-        free(src_path);
-        free(dst_path);
-        return -1;
-    }
-
-    FILE *rf = zonda_fopen_utf8(src_path, "rb");
-    if (!rf) {
-        free(src_path);
-        free(dst_path);
-        return -1;
-    }
-    fseek(rf, 0, SEEK_END);
-    long fsize = ftell(rf);
-    fseek(rf, 0, SEEK_SET);
-    if (fsize <= 0) {
-        fclose(rf);
-        free(src_path);
-        free(dst_path);
-        return -1;
-    }
-    uint8_t *bytes = malloc((size_t)fsize);
-    if (!bytes || fread(bytes, 1, (size_t)fsize, rf) != (size_t)fsize) {
-        free(bytes);
-        fclose(rf);
-        free(src_path);
-        free(dst_path);
-        return -1;
-    }
-    fclose(rf);
-
-    AVFormatContext *ictx = NULL;
-    AVPacket *pkt = NULL;
-    int ret = -1;
-    uint32_t patched = 0;
-
-    if (media_open(&ictx, src_path, NULL, 0) < 0) goto cleanup;
-    pkt = av_packet_alloc();
-    if (!pkt) goto cleanup;
-
-    while (av_read_frame(ictx, pkt) >= 0) {
-        AVStream *st = ictx->streams[pkt->stream_index];
-        if (pkt->pts != AV_NOPTS_VALUE && pkt->pos >= 0 && pkt->size > 0) {
-            i128 lhs = (i128)pkt->pts * (i128)st->time_base.num;
-            i128 rhs = (i128)from_sec * (i128)st->time_base.den;
-            if (lhs >= rhs) {
-                size_t start = (size_t)pkt->pos;
-                size_t sz = (size_t)pkt->size;
-                if (start + sz <= (size_t)fsize) {
-                    memset(bytes + start, 0xFF, sz);
-                    patched++;
-                }
-            }
-        }
-        av_packet_unref(pkt);
-    }
-
-    FILE *wf = zonda_fopen_utf8(dst_path, "wb");
-    if (!wf) goto cleanup;
-    bool wrote = fwrite(bytes, 1, (size_t)fsize, wf) == (size_t)fsize;
-    fclose(wf);
-    if (!wrote) goto cleanup;
-    *out_patched = patched;
-    ret = 0;
-
-cleanup:
-    av_packet_free(&pkt);
-    if (ictx) avformat_close_input(&ictx);
-    free(bytes);
-    free(src_path);
-    free(dst_path);
-    return ret;
-}
-
 int32_t frames_test_symlink(
     const uint8_t *target_ptr, size_t target_len, const uint8_t *link_ptr, size_t link_len
 ) {
@@ -2963,6 +1947,61 @@ int64_t frames_test_realpath(
     memcpy(out_buf, resolved, n);
     free(resolved);
     return (int64_t)n;
+}
+
+uint32_t frames_test_orientation_from_matrix(const uint8_t *bytes, size_t len) {
+    Orientation o = orientation_from_display_matrix(bytes, len);
+    return (o.transpose ? 1u : 0u) | (o.reverse_columns ? 2u : 0u) | (o.reverse_rows ? 4u : 0u);
+}
+
+int32_t frames_test_display_geometry(
+    uint32_t coded_w,
+    uint32_t coded_h,
+    int32_t sar_num,
+    int32_t sar_den,
+    uint32_t orient_flags,
+    uint32_t *out_w,
+    uint32_t *out_h
+) {
+    Orientation o = {
+        .transpose = (orient_flags & 1u) != 0,
+        .reverse_columns = (orient_flags & 2u) != 0,
+        .reverse_rows = (orient_flags & 4u) != 0,
+    };
+    DisplayGeometry g;
+    if (!zonda_display_geometry_compute(coded_w, coded_h, sar_num, sar_den, o, &g)) {
+        return FRAMES_ERR_INVALID_DIMENSIONS;
+    }
+    display_geometry_size(g, out_w, out_h);
+    return FRAMES_OK;
+}
+
+int32_t frames_test_copy_plane_oriented(
+    const uint8_t *src,
+    size_t src_len,
+    int32_t src_stride,
+    size_t width,
+    size_t height,
+    uint32_t orient_flags,
+    uint8_t *dst,
+    size_t dst_len
+) {
+    if (width == 0 || height == 0 || src_stride <= 0 || (size_t)src_stride < width) {
+        return FRAMES_ERR_DECODE_FAILED;
+    }
+    if ((height - 1u) > (SIZE_MAX - width) / (size_t)src_stride) {
+        return FRAMES_ERR_DECODE_FAILED;
+    }
+    size_t need_src = (height - 1u) * (size_t)src_stride + width;
+    if (src_len < need_src) {
+        return FRAMES_ERR_DECODE_FAILED;
+    }
+    Orientation o = {
+        .transpose = (orient_flags & 1u) != 0,
+        .reverse_columns = (orient_flags & 2u) != 0,
+        .reverse_rows = (orient_flags & 4u) != 0,
+    };
+    return copy_plane_oriented(src, src_stride, width, height, o, dst, dst_len, NULL, 0);
 }
 
 static size_t copy_cstr_bounded(const char *src, uint8_t *dst, size_t cap, bool *truncated) {

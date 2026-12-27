@@ -22,7 +22,7 @@ harness/soak/run studio out/zondad --ui out/zonda_ui --mock-acp out/zonda-mock-a
 | --- | --- | --- |
 | `player` | `apps/player/{source,decode,mixer,sound_ring,sound_linux,sample,sample_linux,hover,hover_linux}.c` (multi-lane decode, >8,192 px downscaling, `16384x2` even clamping, `16384x12288` area-bomb rejection, mixer, lock-free sound ring, hover preview, short samples) | None |
 | `player-sound` | `apps/player/{sound_ring,sound_linux,sound_test}.c` (cue isolation, fade, seqlock marks) | None |
-| `frames` | `apps/frames/frames.c` (time math, probing, sync sessions, >8,192 px video, YUV420P->RGBA8, async handoff) | None |
+| `frames` | `apps/frames/frames.c` (time math, probing, sync sessions, >8,192 px video, YUV420P->RGBA8) | None |
 | `encode` | `apps/encode/encode.c` (H.264+AAC MP4 muxing, staged temp files, early destroy, dimension/NULL/path guards, concurrent encodes) | None |
 | `media_import` | `apps/media_import/media_import.c` (SHA-256, bounded reads, directory inspection, video/audio probe, WAV extraction, asset copy, fault injection) | None |
 | `mix` | `apps/mix/mix.c` (audio probe, windowed 48 kHz stereo resampling, streaming, adversarial inputs, concurrent threads) | None |
@@ -42,7 +42,7 @@ harness/soak/run studio out/zondad --ui out/zonda_ui --mock-acp out/zonda-mock-a
 | `player-sound` | Concurrent seqlock cue/mark writer vs reader | None |
 | `player` | Full Zonda thread concurrency (4 video lanes, audio decoder, multi-clip mixer, RT sound ring consumer, hover video/audio workers, detached sample thread) with single-threaded FFmpeg H.264 decoder (`-DZONDA_TSAN_SINGLE_THREAD_DECODE=1`) so every Zonda-vs-Zonda `AVFrame`/buffer handoff is verified unsuppressed | None |
 | `player-mt-ffmpeg` | Same `apps/player` concurrency with multi-threaded FFmpeg H.264 frame-threading (`FILM_THREADS=4` / `threads=0`) | `tsan.supp` (FFmpeg H.264 workers) |
-| `frames` | Concurrent `frames_async_open` worker threads with rapid seek/frame requests, handoff, and buffer recycling | None |
+| `frames` | Concurrent `frames_session_open` / `frames_session_decode_at` worker threads | None |
 | `mix` | Concurrent multi-threaded `mix_probe_audio`, `mix_decode_window_48k_stereo`, and `mix_stream_*` | None |
 | `encode` | Concurrent multi-threaded MP4 encoding and process-wide one-time FFmpeg initialization | None |
 | `media_import` | Concurrent multi-threaded media probing and process-wide one-time FFmpeg initialization | None |

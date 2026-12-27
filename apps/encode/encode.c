@@ -35,7 +35,6 @@ enum EncodeStatus {
     ENCODE_ERR_NOT_A_DIRECTORY = 3,
     ENCODE_ERR_IO = 4,
     ENCODE_ERR_IO_EXISTS = 5,
-    ENCODE_ERR_FFMPEG_INIT = 6,
 };
 
 static atomic_uint_fast64_t g_export_temp_counter = 0;
@@ -74,19 +73,6 @@ static char *dup_slice(const uint8_t *ptr, size_t len) {
     if (len > 0 && ptr) memcpy(s, ptr, len);
     s[len] = '\0';
     return s;
-}
-
-// Component-wise prefix check (`path` equals `root` or starts with `root/`).
-static bool path_is_within(const char *path, const char *root) {
-    return zonda_path_is_within(path, root);
-}
-
-static char *path_join2(const char *a, const char *b) {
-    return zonda_path_join2(a, b);
-}
-
-static char *path_parent(const char *p) {
-    return zonda_path_parent(p);
 }
 
 // Matches `zonda_doc::validate_no_traversal`: rejects empty, NUL, and `..` segments.
@@ -211,7 +197,7 @@ static int verify_existing_child_within_root(
     int32_t *out_errno
 ) {
     *out_existing = NULL;
-    char *candidate = path_join2(root_canonical, child_name);
+    char *candidate = zonda_path_join2(root_canonical, child_name);
     if (!candidate) {
         set_err(err_buf, err_cap, "out of memory");
         return ENCODE_ERR_ENCODE_FAILED;
@@ -242,7 +228,7 @@ static int verify_existing_child_within_root(
         free(candidate);
         return ENCODE_ERR_IO;
     }
-    if (!path_is_within(resolved, root_canonical)) {
+    if (!zonda_path_is_within(resolved, root_canonical)) {
         set_err(err_buf, err_cap, candidate);
         free(resolved);
         free(candidate);
@@ -276,7 +262,7 @@ static int resolve_segments_within_root(
     for (size_t idx = 0; idx < segs->count; idx++) {
         const char *seg = segs->items[idx];
         if (missing_ancestor) {
-            char *next = path_join2(current, seg);
+            char *next = zonda_path_join2(current, seg);
             free(current);
             if (!next) {
                 set_err(err_buf, err_cap, "out of memory");
@@ -294,7 +280,7 @@ static int resolve_segments_within_root(
             return rc;
         }
         if (existing) {
-            if (!path_is_within(existing, root_dir)) {
+            if (!zonda_path_is_within(existing, root_dir)) {
                 set_err(err_buf, err_cap, original_rel);
                 free(existing);
                 free(current);
@@ -310,7 +296,7 @@ static int resolve_segments_within_root(
                 }
             } else {
                 // Keep un-resolved child path so `reject_existing_directory` sees symlinks at the final name!
-                char *direct = path_join2(current, seg);
+                char *direct = zonda_path_join2(current, seg);
                 free(existing);
                 free(current);
                 if (!direct) {
@@ -324,7 +310,7 @@ static int resolve_segments_within_root(
             current = existing;
         } else {
             missing_ancestor = true;
-            char *next = path_join2(current, seg);
+            char *next = zonda_path_join2(current, seg);
             free(current);
             if (!next) {
                 set_err(err_buf, err_cap, "out of memory");
@@ -407,7 +393,7 @@ static int resolve_nonexistent_dir_anchor(
             }
             char *anchored = canonical;
             for (size_t i = tail.count; i > 0; i--) {
-                char *next = path_join2(anchored, tail.items[i - 1]);
+                char *next = zonda_path_join2(anchored, tail.items[i - 1]);
                 free(anchored);
                 if (!next) {
                     free(cursor);
@@ -543,7 +529,7 @@ static int verify_export_parent_unchanged(
     }
 
     if (is_project_root) {
-        char *expected_exports = path_join2(root_dir, "exports");
+        char *expected_exports = zonda_path_join2(root_dir, "exports");
         if (!expected_exports) {
             free(canonical_parent);
             set_err(err_buf, err_cap, "out of memory");
@@ -578,8 +564,8 @@ static int verify_export_parent_unchanged(
             free(canonical_parent);
             return ENCODE_ERR_IO;
         }
-        bool ok = path_is_within(canonical_exports, root_dir) &&
-                  path_is_within(canonical_parent, canonical_exports);
+        bool ok = zonda_path_is_within(canonical_exports, root_dir) &&
+                  zonda_path_is_within(canonical_parent, canonical_exports);
         free(expected_exports);
         free(canonical_exports);
         if (!ok) {
@@ -588,7 +574,7 @@ static int verify_export_parent_unchanged(
             return ENCODE_ERR_PATH_TRAVERSAL;
         }
     } else {
-        if (!path_is_within(canonical_parent, root_dir)) {
+        if (!zonda_path_is_within(canonical_parent, root_dir)) {
             set_err(err_buf, err_cap, parent_dir);
             free(canonical_parent);
             return ENCODE_ERR_PATH_TRAVERSAL;
@@ -597,7 +583,7 @@ static int verify_export_parent_unchanged(
 
     // Also check lstat on every component from `root_dir` down to `parent_dir`
     // so an intra-root symlink swap of a parent folder is refused too.
-    if (path_is_within(parent_dir, root_dir)) {
+    if (zonda_path_is_within(parent_dir, root_dir)) {
         size_t rlen = strlen(root_dir);
         size_t rroot = zonda_path_root_len(root_dir);
         while (rlen > rroot && zonda_is_sep(root_dir[rlen - 1])) rlen--;
@@ -614,7 +600,7 @@ static int verify_export_parent_unchanged(
             while (*next_slash != '\0' && !zonda_is_sep(*next_slash)) next_slash++;
             size_t slen = (size_t)(next_slash - rel);
             char *seg = dup_slice((const uint8_t *)rel, slen);
-            char *joined = seg ? path_join2(walk, seg) : NULL;
+            char *joined = seg ? zonda_path_join2(walk, seg) : NULL;
             free(seg);
             free(walk);
             if (!joined) {
@@ -710,7 +696,7 @@ static int reserve_staged_temp_mp4(
         char name[128];
         snprintf(name, sizeof(name), ".zonda-export-%u-%llu-%s.tmp.mp4",
                  (unsigned)pid, (unsigned long long)seq, hex);
-        char *candidate = path_join2(parent_dir, name);
+        char *candidate = zonda_path_join2(parent_dir, name);
         if (!candidate) {
             set_err(err_buf, err_cap, "out of memory");
             return ENCODE_ERR_ENCODE_FAILED;
@@ -801,9 +787,6 @@ typedef struct EncodeHandle {
     AVRational video_stream_tb;
     AVFrame *yuv_frame;
     AVPacket *pkt;
-    uint8_t *u_scratch;
-    uint8_t *v_scratch;
-    size_t uv_len;
 
     AVCodecContext *actx;
     int audio_stream_idx;
@@ -844,10 +827,6 @@ static void close_mux_only(EncodeHandle *h) {
         avformat_free_context(h->octx);
         h->octx = NULL;
     }
-    free(h->u_scratch);
-    h->u_scratch = NULL;
-    free(h->v_scratch);
-    h->v_scratch = NULL;
     free(h->audio_pending);
     h->audio_pending = NULL;
     h->audio_pending_len = 0;
@@ -1178,74 +1157,60 @@ static int init_ffmpeg_mux(
         return ENCODE_ERR_ENCODE_FAILED;
     }
 
-    h->uv_len = ((size_t)h->width / 2) * ((size_t)h->height / 2);
-    h->u_scratch = malloc(h->uv_len);
-    h->v_scratch = malloc(h->uv_len);
-    if (!h->u_scratch || !h->v_scratch) {
-        set_err(err_buf, err_cap, "out of memory");
-        return ENCODE_ERR_ENCODE_FAILED;
-    }
-    memset(h->u_scratch, 128, h->uv_len);
-    memset(h->v_scratch, 128, h->uv_len);
     h->mux_active = true;
     return ENCODE_OK;
 }
 
-static int drain_video_packets(EncodeHandle *h, char *err_buf, size_t err_cap) {
+static int drain_packets(
+    EncodeHandle *h,
+    AVCodecContext *ctx,
+    int stream_idx,
+    AVRational enc_tb,
+    AVRational stream_tb,
+    bool ensure_duration,
+    const char *label,
+    char *err_buf,
+    size_t err_cap
+) {
     char avmsg[256];
     char msg[512];
     for (;;) {
-        int ret = avcodec_receive_packet(h->vctx, h->pkt);
+        int ret = avcodec_receive_packet(ctx, h->pkt);
         if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) {
             return ENCODE_OK;
         }
         if (ret < 0) {
             format_av_err(ret, avmsg, sizeof(avmsg));
-            snprintf(msg, sizeof(msg), "H.264 encoder receive_packet failed: %s", avmsg);
+            snprintf(msg, sizeof(msg), "%s encoder receive_packet failed: %s", label, avmsg);
             set_err(err_buf, err_cap, msg);
             return ENCODE_ERR_ENCODE_FAILED;
         }
-        h->pkt->stream_index = h->video_stream_idx;
-        if (h->pkt->duration <= 0) {
+        h->pkt->stream_index = stream_idx;
+        if (ensure_duration && h->pkt->duration <= 0) {
             h->pkt->duration = 1;
         }
-        av_packet_rescale_ts(h->pkt, h->video_enc_tb, h->video_stream_tb);
+        av_packet_rescale_ts(h->pkt, enc_tb, stream_tb);
         ret = av_interleaved_write_frame(h->octx, h->pkt);
         av_packet_unref(h->pkt);
         if (ret < 0) {
             format_av_err(ret, avmsg, sizeof(avmsg));
-            snprintf(msg, sizeof(msg), "failed to mux H.264 packet: %s", avmsg);
+            snprintf(msg, sizeof(msg), "failed to mux %s packet: %s", label, avmsg);
             set_err(err_buf, err_cap, msg);
             return ENCODE_ERR_ENCODE_FAILED;
         }
     }
 }
 
+static int drain_video_packets(EncodeHandle *h, char *err_buf, size_t err_cap) {
+    return drain_packets(
+        h, h->vctx, h->video_stream_idx, h->video_enc_tb, h->video_stream_tb, true, "H.264", err_buf, err_cap
+    );
+}
+
 static int drain_audio_packets(EncodeHandle *h, char *err_buf, size_t err_cap) {
-    char avmsg[256];
-    char msg[512];
-    for (;;) {
-        int ret = avcodec_receive_packet(h->actx, h->pkt);
-        if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) {
-            return ENCODE_OK;
-        }
-        if (ret < 0) {
-            format_av_err(ret, avmsg, sizeof(avmsg));
-            snprintf(msg, sizeof(msg), "AAC encoder receive_packet failed: %s", avmsg);
-            set_err(err_buf, err_cap, msg);
-            return ENCODE_ERR_ENCODE_FAILED;
-        }
-        h->pkt->stream_index = h->audio_stream_idx;
-        av_packet_rescale_ts(h->pkt, h->audio_enc_tb, h->audio_stream_tb);
-        ret = av_interleaved_write_frame(h->octx, h->pkt);
-        av_packet_unref(h->pkt);
-        if (ret < 0) {
-            format_av_err(ret, avmsg, sizeof(avmsg));
-            snprintf(msg, sizeof(msg), "failed to mux AAC audio packet: %s", avmsg);
-            set_err(err_buf, err_cap, msg);
-            return ENCODE_ERR_ENCODE_FAILED;
-        }
-    }
+    return drain_packets(
+        h, h->actx, h->audio_stream_idx, h->audio_enc_tb, h->audio_stream_tb, false, "AAC audio", err_buf, err_cap
+    );
 }
 
 static int send_audio_chunk(
@@ -1347,11 +1312,13 @@ static int write_rgba8_to_bt709_yuv420p(
         }
     }
 
+    uint8_t *u_plane = h->yuv_frame->data[1];
+    uint8_t *v_plane = h->yuv_frame->data[2];
     for (size_t by = 0; by < uv_h; by++) {
         const uint8_t *row0 = rgba8 + (by * 2) * w * 4;
         const uint8_t *row1 = rgba8 + (by * 2 + 1) * w * 4;
-        uint8_t *u_row = h->u_scratch + by * uv_w;
-        uint8_t *v_row = h->v_scratch + by * uv_w;
+        uint8_t *u_row = u_plane + by * (size_t)u_stride;
+        uint8_t *v_row = v_plane + by * (size_t)v_stride;
         for (size_t bx = 0; bx < uv_w; bx++) {
             const uint8_t *p00 = row0 + (bx * 2) * 4;
             const uint8_t *p01 = row0 + (bx * 2 + 1) * 4;
@@ -1382,13 +1349,6 @@ static int write_rgba8_to_bt709_yuv420p(
             if (v_val > 240.0f) v_val = 240.0f;
             v_row[bx] = (uint8_t)v_val;
         }
-    }
-
-    uint8_t *u_plane = h->yuv_frame->data[1];
-    uint8_t *v_plane = h->yuv_frame->data[2];
-    for (size_t row = 0; row < uv_h; row++) {
-        memcpy(u_plane + row * (size_t)u_stride, h->u_scratch + row * uv_w, uv_w);
-        memcpy(v_plane + row * (size_t)v_stride, h->v_scratch + row * uv_w, uv_w);
     }
     return ENCODE_OK;
 }
@@ -1555,7 +1515,7 @@ int32_t encode_open_project(
     }
     free(project_dir);
 
-    char *exports_candidate = path_join2(canonical_project, "exports");
+    char *exports_candidate = zonda_path_join2(canonical_project, "exports");
     if (!exports_candidate) {
         free(canonical_project);
         free(rel_str);
@@ -1616,7 +1576,7 @@ int32_t encode_open_project(
         return rc;
     }
 
-    char *parent_dir = path_parent(final_path);
+    char *parent_dir = zonda_path_parent(final_path);
     if (!parent_dir) {
         set_err(ebuf, err_cap, final_path);
         free(final_path);
@@ -1624,8 +1584,8 @@ int32_t encode_open_project(
         return ENCODE_ERR_PATH_TRAVERSAL;
     }
 
-    char *expected_exports = path_join2(canonical_project, "exports");
-    if (!expected_exports || !path_is_within(parent_dir, expected_exports)) {
+    char *expected_exports = zonda_path_join2(canonical_project, "exports");
+    if (!expected_exports || !zonda_path_is_within(parent_dir, expected_exports)) {
         set_err(ebuf, err_cap, parent_dir);
         free(expected_exports);
         free(parent_dir);
@@ -1772,7 +1732,7 @@ int32_t encode_open_in_dir(
         return rc;
     }
 
-    char *parent_dir = path_parent(final_path);
+    char *parent_dir = zonda_path_parent(final_path);
     if (!parent_dir) {
         set_err(ebuf, err_cap, final_path);
         free(final_path);
@@ -1806,7 +1766,7 @@ int32_t encode_open_in_dir(
         return ENCODE_ERR_IO;
     }
     free(output_dir);
-    if (!path_is_within(parent_dir, canonical_base)) {
+    if (!zonda_path_is_within(parent_dir, canonical_base)) {
         set_err(ebuf, err_cap, parent_dir);
         free(canonical_base);
         free(parent_dir);
