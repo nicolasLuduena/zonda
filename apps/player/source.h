@@ -13,6 +13,10 @@
 #define TICKS 705600000LL // per second
 #define SAMPLE_TICKS (TICKS / SOUND_RATE)
 #define MAX_DIM 8192
+#define MAX_CODED_DIM 16384
+// Coded pixel area cap (67,108,864 px): allows panoramic >8K video such as 16384x4096 or 8448x4320
+// while blocking hostile multi-hundred-MiB frames (e.g. 16384x12288) before allocation.
+#define MAX_CODED_PIXELS ((uint64_t)MAX_DIM * (uint64_t)MAX_DIM)
 
 typedef struct {
     AVFormatContext *fmt;

@@ -834,15 +834,17 @@ test "OS default directories follow Linux XDG, macOS Library, and Windows AppDat
     ])?
     provide { std.sys.Env.Fixed(win_env) } {
         let cfg = resolve_config_dir_for(.Windows, .None)?
-        assert cfg.ends_with("Roaming/Zonda") || cfg.ends_with("Roaming\\Zonda")
+        assert cfg == "C:\\Users\\alice\\AppData\\Roaming\\Zonda"
         let rt = resolve_runtime_dir_for(.Windows, .None, cfg)?
-        assert rt.ends_with("Local/Zonda") || rt.ends_with("Local\\Zonda")
+        assert rt == "C:\\Users\\alice\\AppData\\Local\\Zonda"
+        let proj = resolve_projects_dir_for(.Windows, .None)?
+        assert proj == "C:\\Users\\alice\\ZondaProjects"
     }
 
     let win_fallback_env = std.sys.EnvMap.from([("USERPROFILE", "C:\\Users\\alice")])?
     provide { std.sys.Env.Fixed(win_fallback_env) } {
         let cfg = resolve_config_dir_for(.Windows, .None)?
-        assert cfg.ends_with(".config/zonda") || cfg.ends_with(".config\\zonda")
+        assert cfg == "C:\\Users\\alice\\.config\\zonda"
         assert resolve_runtime_dir_for(.Windows, .None, cfg)? == cfg
     }
 
@@ -1224,3 +1226,62 @@ test "a project preview is read strictly" {
     }
 }
 
+test "Windows sibling zondad discovery and DaemonPaths handle backslash and verbatim paths" {
+    // 1. Standard Windows install layout: sibling zondad.exe next to zonda-ui.exe.
+    let win_cands: Vec<str> = zondad_sibling_candidates_in(
+        .Windows,
+        "C:\\Program Files\\Zonda\\bin\\zonda-ui.exe",
+        "zondad.exe",
+    )
+    assert win_cands.len() == 1u64
+    assert win_cands[0u64] == "C:\\Program Files\\Zonda\\bin\\zondad.exe"
+
+    // 2. Windows verbatim prefix (\\?\C:\...) returned by GetFinalPathNameByHandle / self_path.
+    let verb_cands: Vec<str> = zondad_sibling_candidates_in(
+        .Windows,
+        "\\\\?\\C:\\Program Files\\Zonda\\bin\\zonda-ui.exe",
+        "zondad.exe",
+    )
+    assert verb_cands.len() == 1u64
+    assert verb_cands[0u64] == "\\\\?\\C:\\Program Files\\Zonda\\bin\\zondad.exe"
+
+    // 3. Windows test runner under deps\ checks deps\zondad.exe then parent profile dir.
+    let deps_cands: Vec<str> = zondad_sibling_candidates_in(
+        .Windows,
+        "C:\\src\\zonda\\target\\debug\\deps\\client_tests.exe",
+        "zondad.exe",
+    )
+    assert deps_cands.len() == 2u64
+    assert deps_cands[0u64] == "C:\\src\\zonda\\target\\debug\\deps\\zondad.exe"
+    assert deps_cands[1u64] == "C:\\src\\zonda\\target\\debug\\zondad.exe"
+
+    // 4. POSIX sibling & deps layout remains unchanged.
+    let posix_cands: Vec<str> = zondad_sibling_candidates_in(
+        .Posix,
+        "/opt/zonda/target/debug/deps/client_tests",
+        "zondad",
+    )
+    assert posix_cands.len() == 2u64
+    assert posix_cands[0u64] == "/opt/zonda/target/debug/deps/zondad"
+    assert posix_cands[1u64] == "/opt/zonda/target/debug/zondad"
+
+    // 5. validate_no_traversal accepts Windows drive & verbatim paths and rejects traversal / NUL.
+    validate_no_traversal("C:\\Users\\alice\\AppData\\Local\\Zonda")?
+    validate_no_traversal("\\\\?\\C:\\Program Files\\Zonda\\bin\\zondad.exe")?
+    assert (try validate_no_traversal("\\\\?\\C:\\Users\\alice\\..\\bob")) is .Err(ClientError.PathTraversal { .. })
+    assert (try validate_no_traversal("C:\\Users\\alice\u{0000}\\Zonda")) is .Err(ClientError.PathTraversal { .. })
+
+    // 6. DaemonPaths.resolve accepts Windows drive & verbatim overrides cleanly.
+    provide { std.sys.Host } {
+        let p: DaemonPaths = DaemonPaths.resolve(
+            .Some("C:\\Users\\alice\\AppData\\Local\\Zonda"),
+            .Some("C:\\Users\\alice\\AppData\\Roaming\\Zonda"),
+            .Some("C:\\Users\\alice\\ZondaProjects"),
+            .Some("\\\\?\\C:\\Program Files\\Zonda\\bin\\zondad.exe"),
+        )?
+        assert p.runtime_dir == "C:\\Users\\alice\\AppData\\Local\\Zonda"
+        assert p.config_dir == "C:\\Users\\alice\\AppData\\Roaming\\Zonda"
+        assert p.projects_dir == "C:\\Users\\alice\\ZondaProjects"
+        assert p.daemon_bin_override == .Some("\\\\?\\C:\\Program Files\\Zonda\\bin\\zondad.exe")
+    }
+}

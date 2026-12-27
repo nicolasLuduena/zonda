@@ -1,0 +1,439 @@
+/// Release hardening tests (#247):
+/// - 1-hour timeline with 200 clips: open, work, and release memory & GPU textures on close
+/// - 50-page carousel: open, work, and release memory & GPU textures on close
+/// - 500-turn chat: open, work, and release memory & GPU textures on close
+/// - Lost GPU device and rapid window resizing without crashing
+namespace zonda_ui
+
+priv fn make_hardening_mirror(project_dir: str, project: zonda.doc.Project) -> Mirror fails { zonda.doc.DocError } {
+    let project_json = project.to_json_pretty()?
+    Mirror {
+        project_dir: project_dir.clone()
+        revision: 1u64
+        project: project.clone()
+        project_json
+    }
+}
+
+priv fn make_1hour_200_clip_project() -> zonda.doc.Project fails { zonda.time.TimeError, zonda.doc.DocError } {
+    let p = zonda.doc.Project.new("hour-200", "Hour200")?
+    let one_hour = zonda.time.Ticks.from_seconds(3_600i64)?
+    let clip_len = zonda.time.Ticks.from_seconds(18i64)? // 200 * 18s = 3,600s (1 hour)
+    let fps = zonda.time.FrameRate.new(30u32, 1u32)?
+    let rate = zonda.time.Rational.new(1i64, 1i64)?
+
+    // 10 distinct media assets reused across 200 clips (100 video + 100 audio).
+    for m in 0u64..10u64 {
+        let hex_digit = "${m}"
+        let sha = hex_digit.repeat(64u64)
+        let kind: zonda.doc.MediaKind = if m < 5u64 { .Video } else { .Audio }
+        let (w, h) = if m < 5u64 { (1920u32, 1080u32) } else { (0u32, 0u32) }
+        let path = if m < 5u64 { "assets/clip_${m}.mp4" } else { "assets/audio_${m}.wav" }
+        p.media.insert("m-${m}", zonda.doc.SmartMedia {
+            id: "m-${m}", kind, storage: .CopiedAsset, asset_path: path
+            sha256: sha, size_bytes: 1_048_576u64, width: w, height: h, duration: .Some(one_hour)
+        })
+    }
+
+    let vclips: Vec<zonda.doc.Clip> = Vec.with_capacity(200u64)
+    for i in 0u64..200u64 {
+        let start = zonda.time.Ticks.from_seconds((i * 18u64).to_i64())?
+        vclips.push(zonda.doc.Clip {
+            id: "vclip-${i}", name: "Clip ${i}", media_id: "m-${i % 5u64}"
+            timeline_in: start, duration: clip_len, source_in: zonda.time.ZERO
+            playback_rate: rate, opacity: 1.0f32, transform: zonda.doc.Transform2D.identity()
+        })
+    }
+    let aclips: Vec<zonda.doc.AudioClip> = Vec.with_capacity(20u64)
+    for i in 0u64..20u64 {
+        let start = zonda.time.Ticks.from_seconds((i * 180u64).to_i64())?
+        let span = zonda.time.Ticks.from_seconds(180i64)?
+        aclips.push(zonda.doc.AudioClip {
+            id: "aclip-${i}", name: "Audio ${i}", media_id: "m-${5u64 + (i % 5u64)}"
+            timeline_in: start, duration: span, source_in: zonda.time.ZERO
+            playback_rate: rate, gain: 1.0f32, muted: false
+        })
+    }
+
+    p.compositions.insert("comp-hour", zonda.doc.Composition {
+        id: "comp-hour", name: "One Hour Edit"
+        body: .Timed { timeline: zonda.doc.Timeline {
+            width: 1920u32, height: 1080u32, background: zonda.doc.ColorRgba.from_u8(16, 18, 22, 255)
+            frame_rate: fps, duration: one_hour
+            tracks: [zonda.doc.Track { id: "t-video", name: "Video", kind: .Video, visible: true, clips: move vclips }]
+        } }
+    })
+    p.audio_tracks.insert("comp-hour", [
+        zonda.doc.AudioTrack { id: "t-audio", name: "Audio", gain: 1.0f32, muted: false, clips: move aclips }
+    ])
+    p.deliverables.insert("deliv-hour", zonda.doc.Deliverable {
+        id: "deliv-hour", name: "1h Film", composition_id: "comp-hour"
+        format: .Mp4, width: 1920u32, height: 1080u32, copy_docs: []
+    })
+    p
+}
+
+priv fn make_50_page_carousel_project() -> zonda.doc.Project fails { zonda.doc.DocError } {
+    let p = zonda.doc.Project.new("carousel-50", "Carousel50")?
+    let pages: Vec<zonda.doc.Page> = Vec.with_capacity(50u64)
+    for i in 0u64..50u64 {
+        let layer = zonda.doc.Layer {
+            id: "bg-${i}", name: "Card ${i}", visible: true, opacity: 1.0f32
+            transform: zonda.doc.Transform2D { x: 40.0f32, y: 40.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 }
+            content: .Shape(zonda.doc.ShapeLayer {
+                geometry: zonda.doc.ShapeGeometry.Rect { width: 1000.0f32, height: 1270.0f32, corner_radius: 16.0f32 }
+                fill: .Solid(zonda.doc.ColorRgba.from_u8(((i * 19u64) % 255u64).to_u8(), 80u8, 160u8, 255u8))
+                stroke: .None
+            })
+        }
+        pages.push(zonda.doc.Page {
+            id: "page-${i}", name: "Slide ${i + 1u64}"
+            width: 1080u32, height: 1350u32
+            background: zonda.doc.ColorRgba.from_u8(20u8, 22u8, 28u8, 255u8)
+            layers: [move layer]
+        })
+    }
+    p.compositions.insert("comp-carousel-50", zonda.doc.Composition {
+        id: "comp-carousel-50", name: "50-Page Carousel"
+        body: .Static { pages: move pages }
+    })
+    p.deliverables.insert("deliv-carousel-50", zonda.doc.Deliverable {
+        id: "deliv-carousel-50", name: "Carousel 50", composition_id: "comp-carousel-50"
+        format: .Png, width: 1080u32, height: 1350u32, copy_docs: []
+    })
+    p
+}
+
+priv fn read_vm_rss_kib() -> Option<u64> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text("/proc/self/status")? } catch { _ => return .None }
+    for line in text.lines() {
+        if line.starts_with("VmRSS:") {
+            let rest = line[6u64..].trim()
+            let parts = rest.split_whitespace()
+            if !parts.is_empty() {
+                let parsed: Option<u64> = try { parts[0].parse_u64()? }
+                if parsed is .Some(v) { return .Some(v) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn open_project_in_shell(mut s: Shell, move mirror: Option<Mirror>) {
+    let ws_live = mirror is .Some(_)
+    s.take_in(.Opened(Picture {
+        recent: []
+        mirror: move mirror
+        ws_live
+        commands_json: "[]"
+        enabled_commands: []
+        preferences: .None
+    }))
+}
+
+test "release hardening: 1-hour timeline with 200 clips opens, works, and releases memory on close" {
+    provide {
+        ui.WindowHost, kit.FontFiles, ui.LinuxDesktop, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemStdio
+    } {
+        let shell = Shell.new(LaunchConfig { locale: .Some("en"), layout: .Some(.EditorFirst) }, false)?
+        let stage: probe.Stage<Shell, Msg> = probe.Stage.open(move shell, WINDOW_W, WINDOW_H)
+        let win = ui.Window.open(WINDOW_W, WINDOW_H, "Hardening-200Clips", .Dark, .Headless { scale: .Scale1x })
+        assert win.is_open()
+        stage.app.dress(mut win)
+        defer {
+            stage.app.panels.timeline.release_strip_images(mut win)
+            win.close()
+        }
+
+        let strip_jobs = std.sync.Channel.new<zonda_ui.panels.timeline.TimelineCacheJob>(64)
+        defer std.sync.Channel.release(move strip_jobs)
+        let strip_results = std.sync.Channel.new<zonda_ui.panels.timeline.TimelineCacheResult>(64)
+        defer std.sync.Channel.release(move strip_results)
+        let wave_jobs = std.sync.Channel.new<zonda_ui.panels.timeline.WaveJob>(64)
+        defer std.sync.Channel.release(move wave_jobs)
+        let wave_news = std.sync.Channel.new<zonda_ui.panels.timeline.WaveNews>(64)
+        defer std.sync.Channel.release(move wave_news)
+
+        let rss_before = read_vm_rss_kib()
+        let rss_after_cycle0: Option<u64> = .None
+        let rss_after_cycle1: Option<u64> = .None
+
+        // Open, work, and close twice to verify clean release on close and zero ratcheting.
+        for cycle in 0u64..2u64 {
+            let proj_dir = "/tmp/zonda-hardening-hour-${cycle}"
+            let proj = make_1hour_200_clip_project()?
+            let mirror = make_hardening_mirror(proj_dir, proj)?
+            open_project_in_shell(mut stage.app, .Some(move mirror))
+            stage.app.desk.layout.selection.selected_deliverable_id = .Some("deliv-hour")
+            stage.app.desk.composition_id = .Some("comp-hour")
+            stage.scene.invalidate()
+            stage.pass(0.02)
+
+            // Populate timeline strip plan, strip pixel cache, GPU strip textures, and waveforms.
+            let _ = stage.app.panels.timeline.pump_strip_cache(mut win, stage.app.desk, strip_jobs, strip_results)
+            assert stage.app.panels.timeline.strip_clip_keys.len() == 200u64
+
+            let unique: Set<zonda_ui.panels.timeline.TimelineCacheContentKey> = Set.new()
+            let stale_key: Option<zonda_ui.panels.timeline.TimelineCacheContentKey> = .None
+            for cid in stage.app.panels.timeline.strip_clip_keys.keys_view() {
+                if stage.app.panels.timeline.strip_clip_keys.get_view(cid) is .Some(k) {
+                    if stale_key is .None { stale_key = .Some(k.to_owned()) }
+                    unique.insert(k.to_owned())
+                }
+            }
+            assert unique.len() > 0u64
+            for key in unique.items_view() {
+                let rgba = Vec.filled(160u64 * 40u64 * 4u64, 140u8)
+                let img_id = win.replace_image(ui.ImageId.none(), rgba.view_of(), 160u64, 40u64)
+                assert !img_id.is_none()
+                stage.app.panels.timeline.strip_pixels.insert(key.clone(), zonda_ui.panels.timeline.CachedStripPixels { width: 160u32, height: 40u32, rgba })
+                stage.app.panels.timeline.strip_images.insert(key.clone(), img_id)
+            }
+            let _ = stage.app.panels.timeline.pump_waves(stage.app.desk, wave_jobs, wave_news)
+            assert stage.app.panels.timeline.strip_images.len() == unique.len()
+            assert stage.app.panels.timeline.strip_pixels.len() == unique.len()
+            assert !stage.app.panels.timeline.waves.sounds.is_empty()
+
+            // Exercise real timeline work: scrub to 30m into the 1-hour timeline, select clip 100, and dispatch Move edit.
+            let cmds = ui.Cmds.new<Msg>()
+            stage.app.on(Msg.Panel(.Timeline(.Scrub { fraction: 0.25f32, kind: .Start })), mut cmds)
+            stage.app.on(Msg.Panel(.Timeline(.Scrub { fraction: 0.5f32, kind: .Move })), mut cmds)
+            stage.app.on(Msg.Panel(.Timeline(.Scrub { fraction: 0.5f32, kind: .End })), mut cmds)
+            assert stage.app.desk.playhead > zonda.time.ZERO
+            stage.app.on(Msg.Panel(.Timeline(.SelectClip { track_id: "t-video", clip_id: "vclip-100", is_audio: false })), mut cmds)
+            assert stage.app.panels.timeline.selected_clip is .Some(_)
+            stage.app.on(Msg.Panel(.Timeline(.Move(1i64))), mut cmds)
+            stage.scene.invalidate()
+            stage.pass(0.02)
+            assert stage.tree().find("timeline-tracks-container") is .Some(_)
+
+            // Close project -> all strip GPU textures, pixel buffers, clip keys, and waveforms must be released.
+            open_project_in_shell(mut stage.app, .None)
+            let _ = stage.app.panels.timeline.pump_strip_cache(mut win, stage.app.desk, strip_jobs, strip_results)
+            let _ = stage.app.panels.timeline.pump_waves(stage.app.desk, wave_jobs, wave_news)
+            assert stage.app.panels.timeline.strip_images.is_empty()
+            assert stage.app.panels.timeline.strip_pixels.len() == 0u64
+            assert stage.app.panels.timeline.strip_clip_keys.is_empty()
+            assert stage.app.panels.timeline.waves.sounds.is_empty()
+
+            // Late/in-flight strip worker reply from the closed project must be dropped without repopulating caches or GPU textures.
+            if stale_key is .Some(sk) {
+                let late_rgba = Vec.filled(160u64 * 40u64 * 4u64, 99u8)
+                let _ = strip_results.try_send(zonda_ui.panels.timeline.TimelineCacheResult {
+                    key: sk, width: 160u32, height: 40u32, rgba: move late_rgba, from_disk_cache: false, failed: false
+                })
+                let _ = stage.app.panels.timeline.pump_strip_cache(mut win, stage.app.desk, strip_jobs, strip_results)
+                assert stage.app.panels.timeline.strip_images.is_empty()
+                assert stage.app.panels.timeline.strip_pixels.len() == 0u64
+            }
+
+            if cycle == 0u64 { rss_after_cycle0 = read_vm_rss_kib() }
+            else { rss_after_cycle1 = read_vm_rss_kib() }
+        }
+        // Verify RSS does not ratchet up across repeated 1h/200-clip open/close cycles on Linux.
+        if rss_before is .Some(_) && rss_after_cycle0 is .Some(r0) && rss_after_cycle1 is .Some(r1) {
+            assert r1 <= r0 + 65_536u64 // <= 64 MiB variance between identical cycles
+        }
+    }
+}
+
+test "release hardening: 50-page carousel opens, navigates all pages, and releases memory on close" {
+    provide {
+        ui.WindowHost, kit.FontFiles, ui.LinuxDesktop, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.Clock.Live
+    } {
+        let shell = Shell.new(LaunchConfig { locale: .Some("en"), layout: .Some(.EditorFirst) }, false)?
+        let stage: probe.Stage<Shell, Msg> = probe.Stage.open(move shell, WINDOW_W, WINDOW_H)
+        let win = ui.Window.open(WINDOW_W, WINDOW_H, "Hardening-Carousel50", .Dark, .Headless { scale: .Scale1x })
+        assert win.is_open()
+        stage.app.dress(mut win)
+        defer {
+            stage.app.panels.canvas.release_image(mut win)
+            stage.app.release_pictures(mut win)
+            win.close()
+        }
+
+        let pic_jobs = std.sync.Channel.new<PictureJob>(64)
+        defer std.sync.Channel.release(move pic_jobs)
+        let pic_answers = std.sync.Channel.new<PictureAnswer>(64)
+        defer std.sync.Channel.release(move pic_answers)
+
+        let rss_before = read_vm_rss_kib()
+        let proj = make_50_page_carousel_project()?
+        let mirror = make_hardening_mirror("/tmp/zonda-hardening-carousel-50", proj)?
+        open_project_in_shell(mut stage.app, .Some(move mirror))
+        stage.app.desk.layout.selection.selected_deliverable_id = .Some("deliv-carousel-50")
+        stage.app.desk.composition_id = .Some("comp-carousel-50")
+        stage.app.desk.page_id = .Some("page-0")
+        let _ = stage.app.pump_pictures(pic_jobs, pic_answers, mut win)
+
+        // Upload 50 page thumbnail textures and navigate across all 50 slides.
+        for i in 0u64..50u64 {
+            let px = Vec.filled(64u64 * 80u64 * 4u64, ((i * 5u64) % 255u64).to_u8())
+            let img = win.replace_image(ui.ImageId.none(), px.view_of(), 64u64, 80u64)
+            assert !img.is_none()
+            stage.app.desk.shots.pages.insert("deliv-carousel-50\npage-${i}", PageShot.Still(img))
+        }
+        assert stage.app.desk.shots.pages.len() == 50u64
+
+        for i in 0u64..50u64 {
+            stage.app.desk.page_id = .Some("page-${i}")
+            stage.scene.invalidate()
+            stage.pass(0.02)
+            assert stage.tree().find("slide-strip-cards") is .Some(_)
+        }
+
+        // Upload active canvas image too.
+        stage.app.panels.canvas.frame_buffer = .Some(zonda.picture.RgbaImageBuffer.new(64u32, 80u32, Vec.filled(64u64 * 80u64 * 4u64, 200u8))?)
+        stage.app.panels.canvas.dirty_upload = true
+        assert stage.app.panels.canvas.sync_image(mut win)
+        assert !stage.app.panels.canvas.uploaded_image.is_none()
+
+        // Close project -> all 50 page thumbnails, output shots, and canvas GPU image must be released.
+        open_project_in_shell(mut stage.app, .None)
+        let _ = stage.app.pump_pictures(pic_jobs, pic_answers, mut win)
+        let _ = stage.app.panels.canvas.sync_image(mut win)
+        assert stage.app.desk.shots.pages.is_empty()
+        assert stage.app.desk.shots.outputs.is_empty()
+        assert stage.app.panels.canvas.active_static is .None
+        assert stage.app.panels.canvas.frame_buffer is .None
+        assert stage.app.panels.canvas.uploaded_image.is_none()
+        if rss_before is .Some(rb) && read_vm_rss_kib() is .Some(ra) {
+            assert ra <= rb + 131_072u64
+        }
+    }
+}
+
+test "release hardening: 500-turn chat opens, scrolls, and releases memory & preview textures on close" {
+    provide {
+        ui.WindowHost, kit.FontFiles, ui.LinuxDesktop, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.Clock.Live
+    } {
+        let shell = Shell.new(LaunchConfig { locale: .Some("en"), layout: .Some(.ChatFirst) }, false)?
+        let stage: probe.Stage<Shell, Msg> = probe.Stage.open(move shell, WINDOW_W, WINDOW_H)
+        let win = ui.Window.open(WINDOW_W, WINDOW_H, "Hardening-Chat500", .Dark, .Headless { scale: .Scale1x })
+        assert win.is_open()
+        stage.app.dress(mut win)
+        defer {
+            stage.app.panels.chat.release_previews(mut win)
+            win.close()
+        }
+
+        let rss_before = read_vm_rss_kib()
+        let proj = zonda.doc.Project.new("chat-500", "Chat500")?
+        let mirror = make_hardening_mirror("/tmp/zonda-hardening-chat-500", proj)?
+        open_project_in_shell(mut stage.app, .Some(move mirror))
+
+        let turns: Vec<zonda.chats.ChatTurn> = Vec.with_capacity(500u64)
+        for i in 0u64..500u64 {
+            turns.push(zonda.chats.ChatTurn {
+                turn_id: "turn-${i}", turn_index: i + 1u64
+                prompt: "Edit slide ${i} copy and layout"
+                assistant_text: "Applied typography and spacing update ${i}."
+                status: .Completed
+                started_at: "2026-12-27T00:00:00Z"
+                completed_at: .Some("2026-12-27T00:00:01Z")
+                steps: [zonda.chats.ToolCallRecord {
+                    tool_call_id: "tc-${i}", title: "dispatch_transaction #${i}", kind: .Some("edit")
+                    status: .Completed, raw_input: .None, raw_output: .None, text_offset: .Some(0u64)
+                }]
+            })
+        }
+        let summary = zonda.chats.ChatThreadSummary {
+            id: "thread-500", profile: .ClaudeCode, title: .Some("500-Turn Session")
+            turn_count: 500u64, created_at: "2026-12-27T00:00:00Z", updated_at: "2026-12-27T00:01:00Z"
+        }
+        let thread = zonda.chats.ChatThread {
+            schema_version: 1u32, id: "thread-500", project_dir: "/tmp/zonda-hardening-chat-500"
+            profile: .ClaudeCode, title: .Some("500-Turn Session")
+            created_at: "2026-12-27T00:00:00Z", updated_at: "2026-12-27T00:01:00Z", turns: move turns
+        }
+        stage.app.panels.chat.pane.set_threads([move summary])
+        stage.app.panels.chat.pane.select_loaded_thread(move thread)
+
+        // Upload preview textures into chat panel and mount/scroll all 500 turns.
+        let sample_key = zonda_ui.panels.chat.ChatPreviewKey {
+            project_dir: "/tmp/zonda-hardening-chat-500", path_key: ".zonda/cache/qa/prev-0.png", sha256: .None
+        }
+        for i in 0u64..8u64 {
+            let px = Vec.filled(48u64 * 32u64 * 4u64, 180u8)
+            let img = win.replace_image(ui.ImageId.none(), px.view_of(), 48u64, 32u64)
+            assert !img.is_none()
+            let key = zonda_ui.panels.chat.ChatPreviewKey {
+                project_dir: "/tmp/zonda-hardening-chat-500", path_key: ".zonda/cache/qa/prev-${i}.png", sha256: .None
+            }
+            stage.app.panels.chat.preview_cache.insert_pixel(key.clone(), move px)
+            stage.app.panels.chat.preview_images.insert(key, img)
+        }
+        stage.scene.invalidate()
+        stage.pass(0.02)
+        assert stage.tree().find("chat-turn-0") is .Some(_)
+        assert stage.app.panels.chat.preview_images.len() == 8u64
+        assert stage.app.panels.chat.preview_cache.is_tracked(sample_key)
+
+        // Actively scroll across the 500-turn conversation before closing.
+        for _ in 0u64..5u64 {
+            let cmds = ui.Cmds.new<Msg>()
+            stage.app.on(Msg.Panel(.Chat(.Text(.Scroll { dy: 600.0f32, list_h: 500.0f32 }))), mut cmds)
+            stage.scene.invalidate()
+            stage.pass(0.02)
+        }
+
+        // Close project -> chat thread and preview textures must be dropped and released.
+        open_project_in_shell(mut stage.app, .None)
+        let _ = stage.app.panels.chat.pump_previews(mut win, stage.app.desk)
+        assert stage.app.panels.chat.pane.active_thread() is .None
+        assert stage.app.panels.chat.preview_images.is_empty()
+        assert !stage.app.panels.chat.preview_cache.is_tracked(sample_key)
+        if rss_before is .Some(rb) && read_vm_rss_kib() is .Some(ra) {
+            assert ra <= rb + 131_072u64
+        }
+    }
+}
+
+test "release hardening: quick window resizing and lost GPU device never crash zonda_ui" {
+    provide {
+        ui.WindowHost, ui.LinuxGpu, kit.FontFiles, ui.LinuxDesktop, player.Media,
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe,
+        std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemStdio
+    } {
+        let shell = Shell.new(LaunchConfig { locale: .Some("en"), layout: .Some(.EditorFirst) }, false)?
+        let sh = ui.Window.open(WINDOW_W, WINDOW_H, "Hardening-ResizeLostGpu", .Dark, .Headless { scale: .Scale1x })
+        assert sh.is_open()
+        shell.dress(mut sh)
+        let scene = ui.Scene.open<Msg>(512, WINDOW_W, WINDOW_H)
+
+        let proj = make_50_page_carousel_project()?
+        let mirror = make_hardening_mirror("/tmp/zonda-hardening-resize", proj)?
+        open_project_in_shell(mut shell, .Some(move mirror))
+        shell.desk.layout.selection.selected_deliverable_id = .Some("deliv-carousel-50")
+        shell.desk.composition_id = .Some("comp-carousel-50")
+        shell.desk.page_id = .Some("page-0")
+
+        // 1. Rapid window resize storm (tiny, narrow, wide, tall, odd fractional sizes).
+        let sizes: [(f32, f32)] = [
+            (320.0f32, 240.0f32), (1600.0f32, 900.0f32), (640.0f32, 480.0f32),
+            (1920.0f32, 1080.0f32), (400.0f32, 300.0f32), (1280.0f32, 800.0f32),
+            (800.0f32, 400.0f32), (1440.0f32, 900.0f32), (100.0f32, 100.0f32),
+            (1280.0f32, 800.0f32),
+        ]
+        for round in 0u64..4u64 {
+            for (rw, rh) in sizes {
+                scene.input(mut shell, ui.Input.Resize { width: rw, height: rh })
+                scene.invalidate()
+                let _ = shell.refresh_window(mut scene, mut sh, 1_000_000_000u64 + round * 100_000_000u64)
+            }
+        }
+
+        // 2. Destroy the lent GPU device mid-session and continue pumping + resizing.
+        let .Some(gpu) = sh.lend_gpu() else { assert false; return }
+        render.Wgpu.destroy_device(gpu.device)
+        for i in 0u64..10u64 {
+            scene.input(mut shell, ui.Input.Resize { width: 800.0f32 + i.to_f32() * 40.0f32, height: 600.0f32 + i.to_f32() * 20.0f32 })
+            scene.invalidate()
+            let _ = shell.refresh_window(mut scene, mut sh, 5_000_000_000u64 + i * 16_000_000u64)
+        }
+        assert sh.lend_gpu() is .None
+
+        shell.shut_down(mut sh)
+        sh.close()
+    }
+}

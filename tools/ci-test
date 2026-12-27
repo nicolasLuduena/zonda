@@ -2,7 +2,6 @@
 # Runs the tests of the packages it is given as CI does: all of them but those in LEFT_OUT. It fails when
 # there is anything that it was asked to run and didn't.
 #   tools/ci-test apps/zonda_ui apps/text
-#   CI_TEST_SHARD=1/3 tools/ci-test apps/zonda_ui
 # Build zondad, zonda-mock-acp, and zonda-mock-media-tool into out/ first for apps/zonda_ui. Without them some tests fail, and others
 # print "skipped" and pass, so a "skipped" in the output is a failure here.
 set -euo pipefail
@@ -15,30 +14,22 @@ LEFT_OUT=(
     'zonda_ui.panels.player.while it plays the window is never built, and looks as if it had been'
 )
 
-# Tests that must run in their own `blood test` invocation (no concurrent sibling tests).
-# Slow CPU-rendered tests no longer need to be listed here: `BLOOD_TEST_TIMEOUT_MS` is raised below so
-# they share one workspace load/link invocation instead of paying ~30-45s startup overhead per test.
+# Tests that assert their own real-time wall-clock budget (frame rate, scroll latency, or --realtime
+# wait_s). GitHub's CPU-only runners keep them within budget only while no other test runs.
+# Tests that merely take >30s under parallel load stay in the batched run with BLOOD_TEST_TIMEOUT_MS=120000
+# so we don't pay ~45s of Blood startup/relink overhead per test.
 ALONE=(
+    # --realtime walks with wall-clock wait_s deadlines.
+    'zonda_ui.closing the window in the middle of signing in ends the page, and the draft is there next time'
+    'zonda_ui.the first walk: from the first start over connecting an AI to the first answered request'
 )
 
 die() { echo "ci-test: $*" >&2; exit 1; }
 [ $# -gt 0 ] || { echo "usage: ci-test PACKAGE..." >&2; exit 2; }
 export ZONDA_DAEMON_BIN=$PWD/out/zondad ZONDA_MOCK_ACP_BIN=$PWD/out/zonda-mock-acp ZONDA_MOCK_MEDIA_TOOL_BIN=$PWD/out/zonda-mock-media-tool
-export BLOOD_TEST_TIMEOUT_MS=${BLOOD_TEST_TIMEOUT_MS:-120000}
 for bin in "$ZONDA_DAEMON_BIN" "$ZONDA_MOCK_ACP_BIN" "$ZONDA_MOCK_MEDIA_TOOL_BIN"; do
     [ -x "$bin" ] || echo "ci-test: $bin is not built, so the tests that start it will fail" >&2
 done
-
-shard_idx=0
-shard_total=0
-if [ -n "${CI_TEST_SHARD:-}" ]; then
-    [[ $CI_TEST_SHARD =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]] \
-        || die "invalid CI_TEST_SHARD '$CI_TEST_SHARD' (expected I/N, e.g. 1/3)"
-    shard_idx=${BASH_REMATCH[1]}
-    shard_total=${BASH_REMATCH[2]}
-    (( shard_idx <= shard_total )) \
-        || die "invalid CI_TEST_SHARD '$CI_TEST_SHARD': index exceeds shard count"
-fi
 
 # The names of all tests of the packages.
 all=
@@ -57,34 +48,26 @@ for name in "${LEFT_OUT[@]}" "${ALONE[@]}"; do
     [[ $'\n'$all != *$'\n'"$package".* ]] || grep -qxF -- "$name" <<< "$all" || die "there is no test called: $name"
 done
 # grep fails when it prints nothing.
-left_out=
-if [ ${#LEFT_OUT[@]} -gt 0 ]; then
-    left_out=$(grep -xF -f <(printf '%s\n' "${LEFT_OUT[@]}") <<< "$all") || true
-fi
-alone=
-if [ ${#ALONE[@]} -gt 0 ]; then
-    alone=$(grep -xF -f <(printf '%s\n' "${ALONE[@]}") <<< "$all") || true
-fi
-exclude=()
-[ ${#LEFT_OUT[@]} -eq 0 ] || exclude+=("${LEFT_OUT[@]}")
-[ ${#ALONE[@]} -eq 0 ] || exclude+=("${ALONE[@]}")
-if [ ${#exclude[@]} -gt 0 ]; then
-    together=$(grep -vxF -f <(printf '%s\n' "${exclude[@]}") <<< "$all") || true
-else
-    together=$all
-fi
+left_out=$(grep -xF -f <(printf '%s\n' "${LEFT_OUT[@]}") <<< "$all") || true
+alone=$(grep -xF -f <(printf '%s\n' "${ALONE[@]}") <<< "$all") || true
+together=$(grep -vxF -f <(printf '%s\n' "${LEFT_OUT[@]}" "${ALONE[@]}") <<< "$all") || true
 [ -n "$together$alone" ] || die "all tests of $* are left out"
 
-# Deterministically interleave tests across shards when CI_TEST_SHARD=I/N is set.
-shard_filter() {
-    [ "$shard_total" -gt 0 ] || { printf '%s' "$1"; return; }
-    [ -n "$1" ] || return 0
-    awk -v idx="$shard_idx" -v total="$shard_total" '((NR - 1) % total) + 1 == idx' <<< "$1"
+# Optional deterministic sharding across parallel CI runners: CI_TEST_SHARD=i/N (1-indexed).
+# Both `together` and `alone` are partitioned round-robin so slow tests spread evenly across shards.
+shard_lines() {
+    local idx=$1 total=$2
+    awk -v idx="$idx" -v total="$total" 'NF && ((NR - 1) % total) == (idx - 1)'
 }
-if [ "$shard_total" -gt 0 ]; then
-    together=$(shard_filter "$together")
-    alone=$(shard_filter "$alone")
-    [ -n "$together$alone" ] || die "shard $CI_TEST_SHARD has no tests for $*"
+if [ -n "${CI_TEST_SHARD:-}" ]; then
+    [[ $CI_TEST_SHARD =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]] \
+        || die "invalid CI_TEST_SHARD '$CI_TEST_SHARD' (expected INDEX/TOTAL, 1-indexed)"
+    shard_idx=${BASH_REMATCH[1]}
+    shard_total=${BASH_REMATCH[2]}
+    [ "$shard_idx" -le "$shard_total" ] \
+        || die "invalid CI_TEST_SHARD '$CI_TEST_SHARD': index exceeds total"
+    [ -z "$together" ] || together=$(shard_lines "$shard_idx" "$shard_total" <<< "$together")
+    [ -z "$alone" ] || alone=$(shard_lines "$shard_idx" "$shard_total" <<< "$alone")
 fi
 
 log=$(mktemp); trap 'rm -f "$log"' EXIT
@@ -94,7 +77,8 @@ run() {
     local name n picks=()
     while IFS= read -r name; do picks+=(-k "$name"); done <<< "$1"
     n=$((${#picks[@]} / 2))
-    BLOOD_NO_VERDICT_CACHE=1 tools/blood test --exact --slowest 10 --show-output "${picks[@]}" 2>&1 | tee "$log" || failed=1
+    BLOOD_NO_VERDICT_CACHE=1 BLOOD_TEST_TIMEOUT_MS="${BLOOD_TEST_TIMEOUT_MS:-120000}" \
+        tools/blood test --exact --slowest 10 --show-output "${picks[@]}" 2>&1 | tee "$log" || failed=1
     grep -qx "ok listed=0 picked=$n executed=$n passed=$n failed=0 skipped=0 refused=0" "$log" \
         || { echo "ci-test: not all of these $n tests ran and passed" >&2; failed=1; }
     if grep '^skipped' "$log"; then echo "ci-test: the tests above did nothing" >&2; failed=1; fi

@@ -4,6 +4,36 @@ Zonda is a local-first, non-destructive creative studio and media composition wo
 
 ---
 
+## Download & Install
+
+Prebuilt binaries for Windows, macOS, and Linux are published on the [GitHub Releases](https://github.com/nicolasLuduena/zonda/releases/latest) page. Every release includes a `SHA256SUMS.txt` file for verifying downloads.
+
+### Windows (x64)
+
+- **Installer (recommended):** Download and run `Zonda-<version>-windows-x64-setup.exe`. It installs per-user by default (no admin required), creates Start Menu and Desktop shortcuts, adds the `zonda` CLI to your user `PATH`, and registers the `zonda://` protocol handler.
+  - *Unsigned builds:* If Windows Defender SmartScreen displays "Windows protected your PC", click **More info** → **Run anyway**.
+- **Portable archive:** Download and extract `zonda-<version>-windows-x64.zip`, then run `bin\zonda-ui.exe` (or `bin\zonda.exe` from a terminal).
+
+### macOS (Apple Silicon / arm64)
+
+- **Disk image (recommended):** Download `Zonda-<version>-arm64.dmg`, open it, and drag **Zonda.app** into **Applications**.
+  - *Unsigned / ad-hoc builds:* On first launch, Control-click (right-click) **Zonda.app** → **Open** → **Open** to bypass Gatekeeper, or run `xattr -cr /Applications/Zonda.app` in Terminal.
+- **Tarball:** Download and extract `zonda-<version>-macos-arm64.tar.zst` to get `Zonda.app`.
+
+### Linux (x64)
+
+- **AppImage:** Download `Zonda-<version>-x86_64.AppImage`, mark it executable, and run it:
+  ```bash
+  chmod +x Zonda-<version>-x86_64.AppImage
+  ./Zonda-<version>-x86_64.AppImage
+  ```
+- **Per-user installer:** Install into `~/.local/lib/zonda-ui` with desktop entry, icons, and `~/.local/bin/{zonda-ui,zonda}` symlinks:
+  ```bash
+  curl -fsSL https://github.com/nicolasLuduena/zonda/releases/latest/download/install-linux.sh | bash
+  ```
+
+---
+
 ## Building & Running from Source (Linux x64)
 
 ### Prerequisites
@@ -41,6 +71,12 @@ tools/blood test apps/render apps/text apps/media_import apps/mock_acp apps/zond
 
 # Multi-client daemon soak test
 harness/soak/run check out/zondad
+
+# C sanitizer suites (ASan+LSan+UBSan and TSan across all native C layers; see tools/sanitizers/README.md)
+tools/check-c-sanitizers
+
+# Live studio soak (zonda_ui + zondad + Sway desk; see harness/soak/README.md)
+harness/soak/run studio out/zondad --ui out/zonda_ui --mock-acp out/zonda-mock-acp --minutes 60
 ```
 
 ---
@@ -51,4 +87,5 @@ harness/soak/run check out/zondad
 - [`GLOSSARY.md`](GLOSSARY.md) — Canonical domain terminology
 - [`docs/adr/`](docs/adr/README.md) — Domain architecture ADRs
 - [`docs/blood/`](docs/blood/) — Blood implementation ADRs (`docs/blood/adr/`) and port reports
+- [`tools/sanitizers/README.md`](tools/sanitizers/README.md) — C sanitizer runner (`tools/check-c-sanitizers`), coverage, and third-party suppression policy
 - [`CHANGELOG.md`](CHANGELOG.md) — Release history

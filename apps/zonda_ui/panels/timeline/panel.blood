@@ -82,6 +82,8 @@ pub struct State {
     pub strip_sync_stamp: str = ""
     /// The project whose clips the worker is asked for.
     strip_project: str = ""
+    /// Deferred project-switch notification to send to the strip worker if `jobs_tx` was full.
+    strip_pending_project_notify: Option<str> = .None
     /// How loud the sounds are: see `wave.blood`.
     pub waves: Waves = Waves {}
 }
@@ -100,6 +102,7 @@ pub fn State.stop_strip_cache_worker(mut s: State) {
     s.strip_worker.stop()
     s.strip_submit_queue.clear()
     s.strip_in_flight = Set.new()
+    s.strip_pending_project_notify = .None
 }
 
 /// Recomputes the active Composition cache plan when the mirror, Composition, or revision changes.
@@ -137,19 +140,30 @@ pub fn State.sync_timeline_media_cache(mut s: State, move plan: CompositionCache
     }
 }
 
-/// Once another project is open, or none, nothing more is read for the last one.
-priv fn State.tell_worker_of_project(mut s: State, now: str, jobs_tx: std.sync.Channel<TimelineCacheJob>) {
+/// Once another project is open, or none, nothing more is read for the last one and its cached
+/// strip textures and decoded pixel buffers are released immediately.
+priv fn State.tell_worker_of_project(mut s: State, mut sh: ui.Window, now: str, jobs_tx: std.sync.Channel<TimelineCacheJob>) needs { ui.WindowHost } {
     if now == s.strip_project { return }
     let was = std.mem.replace(mut s.strip_project, now.clone())
     if was == "" { return }
-    s.strip_submit_queue.clear()
+    s.clear_strip_cache(mut sh)
     // What is dropped can be asked for again, should the same project come back.
-    s.strip_in_flight = Set.new()
     s.strip_sync_stamp = ""
-    let _ = jobs_tx.try_send(opened_job(now))
+    match jobs_tx.try_send(opened_job(now.clone())) {
+        .Ok(_) => { s.strip_pending_project_notify = .None }
+        .Err(.Full { item: _ }) => { s.strip_pending_project_notify = .Some(now.clone()) }
+        .Err(.Closed { item: _ }) => { s.strip_pending_project_notify = .None }
+    }
 }
 
 priv fn State.submit_pending_strip_jobs(mut s: State, jobs_tx: std.sync.Channel<TimelineCacheJob>) {
+    if s.strip_pending_project_notify is .Some(dir) {
+        match jobs_tx.try_send(opened_job(dir.clone())) {
+            .Ok(_) => { s.strip_pending_project_notify = .None }
+            .Err(.Full { item: _ }) => { return }
+            .Err(.Closed { item: _ }) => { s.strip_pending_project_notify = .None }
+        }
+    }
     if s.strip_submit_queue.is_empty() { return }
     let pending = std.mem.replace(mut s.strip_submit_queue, [])
     let queued: u64 = 0u64
@@ -212,6 +226,11 @@ priv fn State.drain_timeline_cache_results_bounded(
     for result in move results {
         let key = result.key.clone()
         let _ = s.strip_in_flight.remove(key.clone())
+        // Drop stale results from a closed or previous project so late worker replies
+        // never repopulate pixel caches or GPU textures after `clear_strip_cache`.
+        if s.strip_project == "" || key.project_dir != s.strip_project {
+            continue
+        }
         if !result.failed && result.width > 0u32 && result.height > 0u32 {
             s.strip_pixels.insert(
                 key.clone(),
@@ -237,6 +256,9 @@ priv fn State.drain_timeline_cache_results_bounded(
     while idx < pending_uploads.len() {
         let key = pending_uploads[idx].clone()
         idx += 1u64
+        if s.strip_project == "" || key.project_dir != s.strip_project {
+            continue
+        }
         if attempted >= max_uploads {
             s.strip_upload_pending.push(key)
             continue
@@ -285,7 +307,7 @@ pub fn State.pump_strip_cache(
     results_rx: std.sync.Channel<TimelineCacheResult>,
 ) -> bool needs { ui.WindowHost, std.sys.Clock } {
     s.enable_strip_cache_worker()
-    s.tell_worker_of_project(desk.project_dir() ?? "", jobs_tx)
+    s.tell_worker_of_project(mut sh, desk.project_dir() ?? "", jobs_tx)
     s.refresh_timeline_media_cache_plan(desk)
     s.submit_pending_strip_jobs(jobs_tx)
     if desk.headless && TimelineCacheWorker.pending_count(s.strip_worker) > 0u64 {
@@ -312,8 +334,9 @@ pub fn State.has_pending_strip_cache(s: State) -> bool {
         || s.waves.is_waiting()
 }
 
-/// Releases every uploaded strip GPU texture and clears the in-memory pixel cache.
-pub fn State.release_strip_images(mut s: State, mut sh: ui.Window) needs { ui.WindowHost } {
+/// Releases every uploaded strip GPU texture and clears the in-memory pixel cache without
+/// stopping the background cache worker (used on project switch/close).
+priv fn State.clear_strip_cache(mut s: State, mut sh: ui.Window) needs { ui.WindowHost } {
     let keys: Vec<TimelineCacheContentKey> = []
     for k in s.strip_images.keys_view() {
         keys.push(k.clone())
@@ -328,6 +351,11 @@ pub fn State.release_strip_images(mut s: State, mut sh: ui.Window) needs { ui.Wi
     s.strip_upload_retries = Map.new()
     s.strip_submit_queue.clear()
     s.strip_in_flight = Set.new()
+}
+
+/// Releases every uploaded strip GPU texture, clears the in-memory pixel cache, and stops the worker.
+pub fn State.release_strip_images(mut s: State, mut sh: ui.Window) needs { ui.WindowHost } {
+    s.clear_strip_cache(mut sh)
     s.strip_worker.stop()
 }
 

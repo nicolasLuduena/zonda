@@ -105,12 +105,10 @@ typedef struct FramesHandoffStatsRaw {
     uint64_t pool_len;
 } FramesHandoffStatsRaw;
 
-static zonda_once_t g_ffmpeg_init_once = ZONDA_ONCE_INIT;
-static void do_ffmpeg_init(void) {
-    av_log_set_level(AV_LOG_QUIET);
-}
+#include "../media_open/ffmpeg_once.h"
+
 static void ensure_ffmpeg_initialized(void) {
-    zonda_once(&g_ffmpeg_init_once, do_ffmpeg_init);
+    zonda_ffmpeg_quiet_once();
 }
 
 static void set_err(uint8_t *buf, size_t cap, const char *msg) {

@@ -114,17 +114,19 @@ case "${DISTRO}" in
     apt-get update -qq
     apt-get install -y -qq --no-install-recommends \
       ca-certificates tar zstd binutils file \
-      libwayland-client0 libxcb1 libxcb-randr0 libxkbcommon0 \
+      libwayland-client0 libxcb1 libxcb-randr0 libxcb-shm0 libxcb-render0 libxkbcommon0 \
+      libx11-6 libxext6 libxrender1 libdrm2 \
       libfreetype6 libharfbuzz0b libfontconfig1 \
       libsystemd0 libdbus-1-3 libvulkan1
     # Handle Ubuntu t64 package naming cleanly.
-    apt-get install -y -qq --no-install-recommends libcurl4t64 libpipewire-0.3-0t64 \
-      || apt-get install -y -qq --no-install-recommends libcurl4 libpipewire-0.3-0
+    apt-get install -y -qq --no-install-recommends libcurl4t64 libpipewire-0.3-0t64 libglib2.0-0t64 \
+      || apt-get install -y -qq --no-install-recommends libcurl4 libpipewire-0.3-0 libglib2.0-0
     ;;
   fedora)
     dnf install -y -q --setopt=install_weak_deps=False \
-      ca-certificates tar zstd binutils file shadow-utils \
+      ca-certificates tar zstd binutils file shadow-utils util-linux \
       libwayland-client libxcb libxkbcommon \
+      libX11 libXext libXrender libdrm glib2 \
       freetype harfbuzz fontconfig \
       systemd-libs dbus-libs libcurl-minimal pipewire-libs vulkan-loader
     ;;
@@ -132,6 +134,7 @@ case "${DISTRO}" in
     pacman -Syu --noconfirm --needed \
       ca-certificates tar zstd binutils file \
       wayland libxcb libxkbcommon \
+      libx11 libxext libxrender libdrm glib2 \
       freetype2 harfbuzz fontconfig \
       systemd-libs dbus curl libpipewire vulkan-icd-loader >/dev/null
     ;;
@@ -216,6 +219,10 @@ chmod 0755 "${RELEASE_MOUNT}/verify-inside.sh"
 
 IFS=',' read -ra DISTRO_LIST <<< "${DISTROS}"
 FAILED=0
+LOG_DIR="${WORK_DIR}/distro-logs"
+mkdir -p "${LOG_DIR}"
+
+declare -A PIDS IMAGES
 
 for distro in "${DISTRO_LIST[@]}"; do
   case "${distro}" in
@@ -224,24 +231,41 @@ for distro in "${DISTRO_LIST[@]}"; do
     arch)   image="${IMG_ARCH}" ;;
     *) die "unknown distro '${distro}' (expected ubuntu, fedora, or arch)" ;;
   esac
+  IMAGES["${distro}"]="${image}"
+done
 
-  echo "=== Clean-container smoke test: ${distro} (${image}) via ${RUNTIME} ==="
-  if [[ "${SKIP_PULL}" -eq 0 ]]; then
-    "${RUNTIME}" pull "${image}"
-  fi
+# Run clean-container smoke tests across all requested distros in parallel.
+for distro in "${DISTRO_LIST[@]}"; do
+  image="${IMAGES[${distro}]}"
+  log_file="${LOG_DIR}/${distro}.log"
+  (
+    set -euo pipefail
+    echo "=== Clean-container smoke test: ${distro} (${image}) via ${RUNTIME} ==="
+    if [[ "${SKIP_PULL}" -eq 0 ]]; then
+      "${RUNTIME}" pull "${image}"
+    fi
+    "${RUNTIME}" run --rm \
+      -v "${RELEASE_MOUNT}:/release:ro" \
+      "${image}" \
+      bash /release/verify-inside.sh \
+        "${distro}" \
+        "${ARCHIVE_NAME}" \
+        "${APPIMAGE_NAME}" \
+        "${EXPECTED_VERSION}" \
+        "${HOME:-}" \
+        "${REPO_ROOT}"
+  ) > "${log_file}" 2>&1 &
+  PIDS["${distro}"]=$!
+done
 
-  if "${RUNTIME}" run --rm \
-    -v "${RELEASE_MOUNT}:/release:ro" \
-    "${image}" \
-    bash /release/verify-inside.sh \
-      "${distro}" \
-      "${ARCHIVE_NAME}" \
-      "${APPIMAGE_NAME}" \
-      "${EXPECTED_VERSION}" \
-      "${HOME:-}" \
-      "${REPO_ROOT}"; then
+for distro in "${DISTRO_LIST[@]}"; do
+  image="${IMAGES[${distro}]}"
+  log_file="${LOG_DIR}/${distro}.log"
+  if wait "${PIDS[${distro}]}"; then
+    cat "${log_file}"
     echo "PASS: ${distro} (${image})"
   else
+    cat "${log_file}" >&2
     echo "FAIL: ${distro} (${image})" >&2
     FAILED=1
   fi

@@ -1,0 +1,50 @@
+/// Regression tests for >8,192 px wide video playback in `player.Film`.
+namespace player
+
+test "video wider than 8192 px opens, downscales, plays on a real GPU, and closes without crashing" {
+    provide {
+        Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio
+    } {
+        let td = std.r#test.TempDir.with_prefix("player_over_8192")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        std.sys.Fs.make_dir_all(std.path.join(dir, "assets"))?
+        let mp4_path = std.path.join(dir, "assets/wide_8448x64.mp4")
+        let mk_rc = frames.FramesFfi.test_make_long_h264_mp4(
+            std.bytes.of_str(mp4_path), 8448u32, 64u32, 10u32, 1u32, 5u64
+        )
+        assert mk_rc == 0
+
+        let bytes = std.sys.Fs.read(mp4_path)?
+        let p = zonda.doc.Project.new("wide-8k", "Wide8K")?
+        p.media.insert("wide", zonda.doc.SmartMedia {
+            id: "wide", kind: .Video, storage: .CopiedAsset, asset_path: "assets/wide_8448x64.mp4"
+            sha256: zonda.doc.sha256_bytes(bytes.view_of()), size_bytes: bytes.len(), width: 8448u32, height: 64u32, duration: .Some(ms(500))
+        })
+        add_timed(mut p, "show", 320, 180, 500, [track("v", .Video, [clip("w1", "wide", 0, 500, 0, 1, 1)?])])?
+
+        let sh = ui.Window.open(320.0, 180.0, "wide8k", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Scale1x })
+        assert sh.is_open()
+        let view = FilmView { width: 320u32, height: 180u32, rect: [0.0f32, 0.0f32, 320.0f32, 180.0f32], guides: .None }
+        let f = Film.open(p, dir, "show", SLOT, .Off, true)?
+        let drew = false
+        for i in 0u64..10 {
+            if f.pump(p, view, mut sh, 1_000_000_000u64 + i * 8_333_333u64, 8_333_333u64) { drew = true; break }
+        }
+        assert drew && f.texture() is .Some(_) && f.fault() is .None
+        assert f.stats().uploads > 0u64
+
+        // Play and scrub across the >8,192 px clip without crashing.
+        f.play()
+        for i in 0u64..15 {
+            let _ = f.pump(p, view, mut sh, 2_000_000_000u64 + i * 8_333_333u64, 8_333_333u64)
+        }
+        f.seek(ms(250))
+        let _ = f.pump(p, view, mut sh, 3_000_000_000u64, 8_333_333u64)
+        assert f.fault() is .None
+
+        f.close(mut sh)
+        sh.close()
+    }
+}

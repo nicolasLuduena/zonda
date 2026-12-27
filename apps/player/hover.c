@@ -209,6 +209,11 @@ static bool valid_source_dims(int w, int h) {
     return (uint64_t)w * (uint64_t)h <= HOVER_MAX_SOURCE_PIXELS;
 }
 
+static bool valid_video_source_dims(int w, int h) {
+    if (w <= 0 || h <= 0 || w > MAX_CODED_DIM || h > MAX_CODED_DIM) return false;
+    return (uint64_t)w * (uint64_t)h <= HOVER_MAX_SOURCE_PIXELS;
+}
+
 // ---- Pre-open image header dimension sniffer (blocks decompression bombs before FFmpeg opens)
 
 static uint32_t read_be32(const uint8_t *p) {
@@ -381,7 +386,7 @@ static enum AVPixelFormat clean_pix_fmt(enum AVPixelFormat fmt, enum AVColorRang
 }
 
 static AVFrame *scale_to_yuv420(struct SwsContext **sws, AVFrame *in, uint32_t scale_w, uint32_t scale_h, Turned turn) {
-    if (!in || !valid_source_dims(in->width, in->height)) return NULL;
+    if (!in || !valid_video_source_dims(in->width, in->height)) return NULL;
     AVFrame *scaled = alloc_yuv420(scale_w, scale_h);
     if (!scaled) return NULL;
     enum AVColorRange src_range = in->color_range;
@@ -548,7 +553,7 @@ static void run_video_job(uint64_t job, const char *path, uint32_t max_w, uint32
     }
     atomic_store_explicit(&H.active_decoders, 1, memory_order_relaxed);
 
-    if (!valid_source_dims(src.dec->width, src.dec->height)) {
+    if (!valid_video_source_dims(src.dec->width, src.dec->height)) {
         source_close(&src);
         atomic_store_explicit(&H.active_decoders, 0, memory_order_relaxed);
         mark_failed(job);
@@ -561,9 +566,9 @@ static void run_video_job(uint64_t job, const char *path, uint32_t max_w, uint32
     Turned turn = turned_by(st);
     AVRational sar = av_guess_sample_aspect_ratio(src.fmt, (AVStream *)st, NULL);
     if (sar.num <= 0 || sar.den <= 0) sar = (AVRational){ 1, 1 };
-    // Compute SAR-scaled display width in 128-bit arithmetic and clamp to [2, MAX_DIM] before narrowing.
+    // Compute SAR-scaled display width in 128-bit arithmetic and clamp to [2, MAX_CODED_DIM] before fitting.
     unsigned __int128 wide128 = ((unsigned __int128)(uint32_t)src.dec->width * (uint32_t)sar.num + (uint32_t)sar.den / 2u) / (uint32_t)sar.den;
-    uint32_t disp_w = wide128 < 2u ? 2u : wide128 > MAX_DIM ? (uint32_t)MAX_DIM : (uint32_t)wide128;
+    uint32_t disp_w = wide128 < 2u ? 2u : wide128 > MAX_CODED_DIM ? (uint32_t)MAX_CODED_DIM : (uint32_t)wide128;
     uint32_t disp_h = (uint32_t)src.dec->height;
     if (disp_h < 2u) disp_h = 2u;
     if (turn.transpose) { uint32_t tmp = disp_w; disp_w = disp_h; disp_h = tmp; }
@@ -599,7 +604,7 @@ static void run_video_job(uint64_t job, const char *path, uint32_t max_w, uint32
 
         while (!hover_gone_watch(&watch, job)) {
             if (!source_next(&src, raw)) break;
-            if (!valid_source_dims(raw->width, raw->height)) {
+            if (!valid_video_source_dims(raw->width, raw->height)) {
                 av_frame_unref(raw);
                 ok = false;
                 break;

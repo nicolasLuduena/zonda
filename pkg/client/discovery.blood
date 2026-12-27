@@ -44,33 +44,34 @@ pub fn resolve_config_dir_for(os: std.os.Os, override_dir: Option<str>) -> str n
         validate_no_traversal(dir)?
         return dir
     }
+    let flavor: std.path.PathFlavor = if os is .Windows { .Windows } else { .Posix }
     match os {
         .Windows => {
             if env_non_empty("APPDATA") is .Some(appdata) {
-                let dir: str = std.path.join(appdata, "Zonda")
+                let dir: str = std.path.join_in(flavor, appdata, "Zonda")
                 validate_no_traversal(dir)?
                 return dir
             }
             let home: str = resolve_home_dir()?
-            std.path.join(std.path.join(home, ".config"), "zonda")
+            std.path.join_in(flavor, std.path.join_in(flavor, home, ".config"), "zonda")
         },
         .MacOs => {
             if env_non_empty("XDG_CONFIG_HOME") is .Some(xdg) {
-                let dir: str = std.path.join(xdg, "zonda")
+                let dir: str = std.path.join_in(flavor, xdg, "zonda")
                 validate_no_traversal(dir)?
                 return dir
             }
             let home: str = resolve_home_dir()?
-            std.path.join(std.path.join(std.path.join(home, "Library"), "Application Support"), "Zonda")
+            std.path.join_in(flavor, std.path.join_in(flavor, std.path.join_in(flavor, home, "Library"), "Application Support"), "Zonda")
         },
         _ => {
             if env_non_empty("XDG_CONFIG_HOME") is .Some(xdg) {
-                let dir: str = std.path.join(xdg, "zonda")
+                let dir: str = std.path.join_in(flavor, xdg, "zonda")
                 validate_no_traversal(dir)?
                 return dir
             }
             let home: str = resolve_home_dir()?
-            std.path.join(std.path.join(home, ".config"), "zonda")
+            std.path.join_in(flavor, std.path.join_in(flavor, home, ".config"), "zonda")
         },
     }
 }
@@ -88,17 +89,18 @@ pub fn resolve_runtime_dir_for(os: std.os.Os, override_dir: Option<str>, config_
         validate_no_traversal(dir)?
         return dir
     }
+    let flavor: std.path.PathFlavor = if os is .Windows { .Windows } else { .Posix }
     match os {
         .Windows => {
             if env_non_empty("LOCALAPPDATA") is .Some(local) {
-                let dir: str = std.path.join(local, "Zonda")
+                let dir: str = std.path.join_in(flavor, local, "Zonda")
                 validate_no_traversal(dir)?
                 return dir
             }
         },
         _ => {
             if env_non_empty("XDG_RUNTIME_DIR") is .Some(xdg) {
-                let dir: str = std.path.join(xdg, "zonda")
+                let dir: str = std.path.join_in(flavor, xdg, "zonda")
                 validate_no_traversal(dir)?
                 return dir
             }
@@ -109,6 +111,10 @@ pub fn resolve_runtime_dir_for(os: std.os.Os, override_dir: Option<str>, config_
 }
 
 pub fn resolve_projects_dir(override_dir: Option<str>) -> str needs { std.sys.Env } fails { ClientError } {
+    resolve_projects_dir_for(std.os.target(), override_dir)?
+}
+
+pub fn resolve_projects_dir_for(os: std.os.Os, override_dir: Option<str>) -> str needs { std.sys.Env } fails { ClientError } {
     if override_dir is .Some(dir) {
         validate_no_traversal(dir)?
         return dir.clone()
@@ -117,8 +123,9 @@ pub fn resolve_projects_dir(override_dir: Option<str>) -> str needs { std.sys.En
         validate_no_traversal(dir)?
         return dir
     }
+    let flavor: std.path.PathFlavor = if os is .Windows { .Windows } else { .Posix }
     let home: str = resolve_home_dir()?
-    std.path.join(home, "ZondaProjects")
+    std.path.join_in(flavor, home, "ZondaProjects")
 }
 
 priv fn resolve_home_dir() -> str needs { std.sys.Env } fails { ClientError } {
@@ -341,7 +348,7 @@ priv fn read_from_dir_with_uid(
     let canonical_rt: str = try { std.sys.Fs.resolve(rt_check_path)? } catch {
         err => fail ClientError.Io { path: runtime_dir.clone(), detail: "resolve failed: ${err.kind}" },
     }
-    let discovery_path: str = std.path.join(canonical_rt, DISCOVERY_FILE_NAME)
+    let discovery_path: str = std.path.join_in(std.path.host_flavor(), canonical_rt, DISCOVERY_FILE_NAME)
 
     // 2. Check lstat first for a clear SymlinkRejected error, then open with O_NOFOLLOW + stat_fd
     //    so a concurrent symlink swap between lstat and open cannot bypass the check.
@@ -435,11 +442,37 @@ priv fn read_from_dir_with_uid(
     info
 }
 
+/// Computes candidate sibling `zondad` executable paths next to `self_path` (and one level up
+/// when running from a `deps/` directory) using `flavor` path semantics.
+pub fn zondad_sibling_candidates_in(
+    flavor: std.path.PathFlavor,
+    self_path: str,
+    exe_name: str,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    let parent_opt: Option<str> = try { .Some(std.path.parent_in(flavor, self_path)?) } catch {
+        std.NotFound { .. } => .None,
+    }
+    if parent_opt is .Some(parent) {
+        out.push(std.path.join_in(flavor, parent, exe_name))
+        if std.path.file_name_view_in(flavor, parent) == .Some("deps") {
+            let grand_opt: Option<str> = try { .Some(std.path.parent_in(flavor, parent)?) } catch {
+                std.NotFound { .. } => .None,
+            }
+            if grand_opt is .Some(profile_dir) {
+                out.push(std.path.join_in(flavor, profile_dir, exe_name))
+            }
+        }
+    }
+    out
+}
+
 /// Locates the `zondad` executable via explicit override, `ZONDA_DAEMON_BIN`, sibling of current
 /// executable (including `../zondad` from `deps/`), or `PATH`.
 pub fn find_zondad_binary(
     explicit_override: Option<str> = .None,
 ) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ClientError } {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
     let exe_name: str = if std.os.target() is .Windows { "zondad.exe" } else { "zondad" }
 
     if explicit_override is .Some(path) {
@@ -461,24 +494,9 @@ pub fn find_zondad_binary(
         std.sys.IoError { .. } => .None,
     }
     if self_opt is .Some(current) {
-        let parent_opt: Option<str> = try { .Some(std.path.parent(current)?) } catch {
-            std.NotFound { .. } => .None,
-        }
-        if parent_opt is .Some(parent) {
-            let sibling: str = std.path.join(parent, exe_name)
-            if is_regular_file(sibling) {
-                return sibling
-            }
-            if std.path.file_name_view(parent) == .Some("deps") {
-                let grand_opt: Option<str> = try { .Some(std.path.parent(parent)?) } catch {
-                    std.NotFound { .. } => .None,
-                }
-                if grand_opt is .Some(profile_dir) {
-                    let target_sibling: str = std.path.join(profile_dir, exe_name)
-                    if is_regular_file(target_sibling) {
-                        return target_sibling
-                    }
-                }
+        for candidate in zondad_sibling_candidates_in(flavor, current, exe_name) {
+            if is_regular_file(candidate) {
+                return candidate.clone()
             }
         }
     }
