@@ -96,10 +96,14 @@ test "mix_pcm_clips_rejects_invalid_inputs_and_handles_fractional_speeds" {
         playback_rate: rate_half,
         gain: 1.0f32,
     }])?
-    // Frame 1 at 0.5x interpolates halfway between src frame 0 and src frame 1.
+    // Interior frame 101 at 0.5x interpolates halfway between src frame 50 and src frame 51.
+    let expected_l101 = (50.5f64 / 4800.0f64 * 0.8f64).to_f32()
+    assert std.f32.abs(half_mixed.samples[202] - expected_l101) < 1e-6f32
+    assert std.f32.abs(half_mixed.samples[203] + expected_l101) < 1e-6f32
+    // Boundary frame 1 stays close to linear ramp even under Blackman-sinc edge clamping.
     let expected_l1 = (0.5f64 / 4800.0f64 * 0.8f64).to_f32()
-    assert std.f32.abs(half_mixed.samples[2] - expected_l1) < 1e-6f32
-    assert std.f32.abs(half_mixed.samples[3] + expected_l1) < 1e-6f32
+    assert std.f32.abs(half_mixed.samples[2] - expected_l1) < 1e-4f32
+    assert std.f32.abs(half_mixed.samples[3] + expected_l1) < 1e-4f32
 
     let fast_mixed = mix_pcm_clips(hundred_ms, [PcmMixClip {
         pcm: ramp_buf,
@@ -109,9 +113,122 @@ test "mix_pcm_clips_rejects_invalid_inputs_and_handles_fractional_speeds" {
         playback_rate: rate_1p5,
         gain: 0.5f32,
     }])?
-    // Frame 1 at 1.5x reads src frame 1.5, scaled by 0.5.
+    // Interior frame 101 at 1.5x reads src frame 151.5, scaled by 0.5.
+    let expected_fast_l101 = (151.5f64 / 4800.0f64 * 0.8f64 * 0.5f64).to_f32()
+    assert std.f32.abs(fast_mixed.samples[202] - expected_fast_l101) < 1e-6f32
     let expected_fast_l1 = (1.5f64 / 4800.0f64 * 0.8f64 * 0.5f64).to_f32()
-    assert std.f32.abs(fast_mixed.samples[2] - expected_fast_l1) < 1e-6f32
+    assert std.f32.abs(fast_mixed.samples[2] - expected_fast_l1) < 1e-4f32
+}
+
+test "variable_rate_resampling_attenuates_aliasing_above_nyquist_and_preserves_inband_tones" {
+    // 200 ms at 48 kHz = 9600 stereo frames.
+    let src_frames = 9_600u64
+    let two_pi = 2.0 * std.f64.PI
+
+    // 16 kHz sine at 2x speed would fold to 16 kHz alias under linear interpolation;
+    // bandlimited Blackman-sinc (cutoff = 0.92 / 2.0 * 24 kHz = 11.04 kHz) must reject it.
+    let hi_samples: Vec<f32> = Vec.with_capacity(src_frames * 2u64)
+    let lo_samples: Vec<f32> = Vec.with_capacity(src_frames * 2u64)
+    for f in 0..src_frames {
+        let t = f.to_f64() / 48_000.0
+        let hi = (0.8 * std.f64.sin(two_pi * 16_000.0 * t)).to_f32()
+        let lo = (0.8 * std.f64.sin(two_pi * 1_000.0 * t)).to_f32()
+        hi_samples.push(hi)
+        hi_samples.push(hi)
+        lo_samples.push(lo)
+        lo_samples.push(lo)
+    }
+
+    let rate_two = zonda.time.Rational.new(2, 1)?
+    let rate_half = zonda.time.Rational.new(1, 2)?
+    let hundred_ms = zonda.time.Ticks.from_millis(100)?
+    let win_start = zonda.time.Ticks.from_millis(10)?
+    let win_end = zonda.time.Ticks.from_millis(90)?
+
+    let hi_2x = mix_pcm_clips(hundred_ms, [PcmMixClip {
+        pcm: StereoPcmBuffer { sample_rate: TARGET_AUDIO_SAMPLE_RATE, samples: move hi_samples },
+        timeline_in: zonda.time.ZERO,
+        duration: hundred_ms,
+        source_in: zonda.time.ZERO,
+        playback_rate: rate_two,
+        gain: 1.0f32,
+    }])?
+    let alias_rms = hi_2x.rms_in_range(win_start, win_end)?
+    // 0.8 sine has RMS ~0.566; > 35 dB anti-aliasing attenuation keeps alias RMS below 0.01.
+    assert alias_rms < 0.01
+
+    let lo_buf = StereoPcmBuffer { sample_rate: TARGET_AUDIO_SAMPLE_RATE, samples: move lo_samples }
+    let lo_2x = mix_pcm_clips(hundred_ms, [PcmMixClip {
+        pcm: lo_buf.dup(),
+        timeline_in: zonda.time.ZERO,
+        duration: hundred_ms,
+        source_in: zonda.time.ZERO,
+        playback_rate: rate_two,
+        gain: 1.0f32,
+    }])?
+    let inband_2x_rms = lo_2x.rms_in_range(win_start, win_end)?
+    let expected_rms = 0.8 / std.f64.sqrt(2.0)
+    assert std.f64.abs(inband_2x_rms - expected_rms) < 0.01
+
+    let lo_half = mix_pcm_clips(hundred_ms, [PcmMixClip {
+        pcm: move lo_buf,
+        timeline_in: zonda.time.ZERO,
+        duration: hundred_ms,
+        source_in: zonda.time.ZERO,
+        playback_rate: rate_half,
+        gain: 1.0f32,
+    }])?
+    let inband_half_rms = lo_half.rms_in_range(win_start, win_end)?
+    assert std.f64.abs(inband_half_rms - expected_rms) < 0.01
+}
+
+test "loudness_mastering_and_true_peak_limiter_hit_lufs_target_and_respect_ceiling" {
+    // 1.5s stereo 997 Hz sine at amplitude 0.05 (-26.02 dBFS / ~-26 LUFS).
+    let frames = 72_000u64
+    let two_pi = 2.0 * std.f64.PI
+    let quiet: Vec<f32> = Vec.with_capacity(frames * 2u64)
+    for f in 0..frames {
+        let v = (0.05 * std.f64.sin(two_pi * 997.0 * f.to_f64() / 48_000.0)).to_f32()
+        quiet.push(v)
+        quiet.push(v)
+    }
+    let quiet_buf = StereoPcmBuffer { sample_rate: TARGET_AUDIO_SAMPLE_RATE, samples: move quiet }
+
+    let before = measure_stereo_pcm_lufs(quiet_buf.dup())?
+    assert std.f32.abs(before.integrated_lufs - (-26.02f32)) < 0.25f32
+
+    // Web default mastering (-14 LUFS, -1.0 dBTP).
+    let web = master_stereo_pcm(quiet_buf.dup(), LoudnessMasterConfig.web_default())?
+    let web_stats = measure_stereo_pcm_lufs(web.dup())?
+    assert std.f32.abs(web_stats.integrated_lufs - (-14.0f32)) < 0.5f32
+    assert web_stats.true_peak_dbtp <= -0.9f32
+    assert web_stats.clipped_samples == 0u64
+    assert web.peak_abs() <= 1.0f32
+
+    // Broadcast EBU R128 mastering (-23 LUFS, -1.0 dBTP) attenuates hot buffer down cleanly.
+    let ebu = master_stereo_pcm(web, LoudnessMasterConfig.broadcast_ebu_r128())?
+    let ebu_stats = measure_stereo_pcm_lufs(ebu)?
+    assert std.f32.abs(ebu_stats.integrated_lufs - (-23.0f32)) < 0.5f32
+    assert ebu_stats.true_peak_dbtp <= -0.9f32
+
+    // 4x true-peak brickwall limiter caps +24 dB drive + non-finite inputs strictly below ceiling.
+    let dirty = quiet_buf.dup()
+    dirty.samples[10] = std.f32.NAN
+    dirty.samples[11] = std.f32.INFINITY
+    let limited = limit_stereo_pcm_true_peak(dirty, 24.0f32, -1.0f32)?
+    let lim_stats = measure_stereo_pcm_lufs(limited.dup())?
+    assert lim_stats.true_peak_dbtp <= -0.8f32
+    assert lim_stats.clipped_samples == 0u64
+    for i in 0..limited.samples.len() {
+        let s = limited.samples[i]
+        assert std.f32.is_finite(s) && s >= -1.0f32 && s <= 1.0f32
+    }
+
+    // Invalid configs and malformed buffers are rejected cleanly.
+    assert (try LoudnessMasterConfig { target_lufs: -2.0f32, ceiling_dbtp: -1.0f32 }.validate()).is_err()
+    assert (try LoudnessMasterConfig { target_lufs: -14.0f32, ceiling_dbtp: 1.0f32 }.validate()).is_err()
+    assert (try LoudnessMasterConfig { target_lufs: std.f32.NAN, ceiling_dbtp: -1.0f32 }.validate()).is_err()
+    assert (try limit_stereo_pcm_true_peak(quiet_buf, 30.0f32, -1.0f32)).is_err()
 }
 
 test "mix_error_messages_describe_audio_not_video" {

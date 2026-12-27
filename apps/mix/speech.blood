@@ -107,3 +107,196 @@ fn measure_stream(handle: u64, max_frames: u64) -> SpeechTiming needs { MixFfi }
         if count < SPEECH_CHUNK_FRAMES * 2 { return scan.finish() }
     }
 }
+
+/// Speech-analysis sample rate expected by `audio.PauseSegmenter`.
+const PAUSE_ANALYSIS_SR: u32 = 16_000u32
+const PAUSE_FRAMES_PER_MS: u64 = 16u64
+const MAX_ADAPTIVE_PAUSE_CUTS: u64 = 4_096u64
+
+/// Repairs transient clicks and mouth pops in place across both channels of a 16 kHz or 48 kHz
+/// stereo PCM buffer via `audio.declick`. Returns the total number of click patches applied across
+/// left and right channels.
+pub fn declick_stereo_pcm(
+    mut buf: StereoPcmBuffer,
+    strength: audio.DeclickStrength,
+) -> u64 fails { MixError } {
+    if buf.sample_rate != 16_000u32 && buf.sample_rate != 48_000u32 {
+        fail MixError.EncodeFailed {
+            message: "declick requires 16000 or 48000 Hz stereo PCM, got ${buf.sample_rate} Hz",
+        }
+    }
+    if buf.samples.len() % TARGET_AUDIO_CHANNELS.to_u64() != 0u64 {
+        fail MixError.EncodeFailed { message: "stereo PCM buffer length must be even" }
+    }
+    let frames = buf.frame_count()
+    if frames == 0u64 { return 0u64 }
+
+    let left: Vec<f32> = Vec.with_capacity(frames)
+    let right: Vec<f32> = Vec.with_capacity(frames)
+    for i in 0..frames {
+        let l = buf.samples[2u64 * i]
+        let r = buf.samples[2u64 * i + 1u64]
+        left.push(if std.f32.is_finite(l) { l } else { 0.0f32 })
+        right.push(if std.f32.is_finite(r) { r } else { 0.0f32 })
+    }
+    let .Some(count_l) = audio.declick(mut left.items.slice_mut(0, frames), buf.sample_rate, strength) else {
+        fail MixError.EncodeFailed { message: "declick rejected sample rate ${buf.sample_rate} Hz" }
+    }
+    let .Some(count_r) = audio.declick(mut right.items.slice_mut(0, frames), buf.sample_rate, strength) else {
+        fail MixError.EncodeFailed { message: "declick rejected sample rate ${buf.sample_rate} Hz" }
+    }
+    for i in 0..frames {
+        buf.samples[2u64 * i] = left[i]
+        buf.samples[2u64 * i + 1u64] = right[i]
+    }
+    count_l + count_r
+}
+
+/// Feeds interleaved stereo PCM into a streaming 16 kHz mono resampler and adaptive
+/// `audio.PauseSegmenter`, appending cut timestamps (in milliseconds) to `cuts`.
+priv fn feed_pause_segmenter(
+    stereo: [f32],
+    mut resampler: audio.MonoResampler,
+    mut segmenter: audio.PauseSegmenter,
+    mut mono_buf: Vec<f32>,
+    mut out_16k: Vec<f32>,
+    mut raw_cuts: Vec<u64>,
+    mut cuts_ms: Vec<u64>,
+) {
+    let frames = stereo.len() / 2u64
+    let pos: u64 = 0u64
+    while pos < frames && cuts_ms.len() < MAX_ADAPTIVE_PAUSE_CUTS {
+        let take = std.num.min(mono_buf.len(), frames - pos)
+        for i in 0..take {
+            let l = stereo[2u64 * (pos + i)]
+            let r = stereo[2u64 * (pos + i) + 1u64]
+            let fl = if std.f32.is_finite(l) { l } else { 0.0f32 }
+            let fr = if std.f32.is_finite(r) { r } else { 0.0f32 }
+            mono_buf[i] = 0.5f32 * (fl + fr)
+        }
+        let in_off: u64 = 0u64
+        while in_off < take && cuts_ms.len() < MAX_ADAPTIVE_PAUSE_CUTS {
+            let counts = resampler.process(
+                mono_buf.view_of()[in_off..take],
+                mut out_16k.items.slice_mut(0, out_16k.len()),
+            )
+            if counts.written > 0u64 {
+                push_pause_cuts(
+                    mut segmenter,
+                    out_16k.view_of()[0..counts.written],
+                    mut raw_cuts,
+                    mut cuts_ms,
+                )
+            }
+            if counts.consumed == 0u64 && counts.written == 0u64 { break }
+            in_off += counts.consumed
+        }
+        pos += take
+    }
+}
+
+priv fn flush_pause_segmenter(
+    mut resampler: audio.MonoResampler,
+    mut segmenter: audio.PauseSegmenter,
+    mut out_16k: Vec<f32>,
+    mut raw_cuts: Vec<u64>,
+    mut cuts_ms: Vec<u64>,
+) {
+    while cuts_ms.len() < MAX_ADAPTIVE_PAUSE_CUTS {
+        let n = resampler.flush(mut out_16k.items.slice_mut(0, out_16k.len()))
+        if n == 0u64 { break }
+        push_pause_cuts(mut segmenter, out_16k.view_of()[0..n], mut raw_cuts, mut cuts_ms)
+    }
+}
+
+priv fn push_pause_cuts(
+    mut segmenter: audio.PauseSegmenter,
+    samples_16k: [f32],
+    mut raw_cuts: Vec<u64>,
+    mut cuts_ms: Vec<u64>,
+) {
+    let found = segmenter.push_cuts(samples_16k, mut raw_cuts.items.slice_mut(0, raw_cuts.len()))
+    for i in 0..found {
+        if cuts_ms.len() >= MAX_ADAPTIVE_PAUSE_CUTS { break }
+        cuts_ms.push(raw_cuts[i] / PAUSE_FRAMES_PER_MS)
+    }
+}
+
+/// Finds adaptive noise-floor speech pause cut points (in milliseconds) in an in-memory stereo
+/// PCM buffer by downsampling to 16 kHz mono via `audio.MonoResampler` and running
+/// `audio.PauseSegmenter`.
+pub fn segment_speech_pauses(
+    buf: StereoPcmBuffer,
+    thresholds: audio.PauseThresholds,
+) -> Vec<u64> fails { MixError } {
+    if buf.sample_rate == 0u32 {
+        fail MixError.EncodeFailed { message: "audio sample_rate must be greater than zero" }
+    }
+    if buf.samples.len() % TARGET_AUDIO_CHANNELS.to_u64() != 0u64 {
+        fail MixError.EncodeFailed { message: "stereo PCM buffer length must be even" }
+    }
+    let resampler = audio.MonoResampler.new(buf.sample_rate, PAUSE_ANALYSIS_SR)
+    let segmenter = audio.PauseSegmenter.new(thresholds)
+    let mono_buf = alloc_zero_f32s(4_800u64)
+    let out_16k = alloc_zero_f32s(4_800u64)
+    let raw_cuts: Vec<u64> = Vec.filled(64u64, 0u64)
+    let cuts_ms: Vec<u64> = []
+    feed_pause_segmenter(
+        buf.samples.view_of(),
+        mut resampler,
+        mut segmenter,
+        mut mono_buf,
+        mut out_16k,
+        mut raw_cuts,
+        mut cuts_ms,
+    )
+    flush_pause_segmenter(mut resampler, mut segmenter, mut out_16k, mut raw_cuts, mut cuts_ms)
+    cuts_ms
+}
+
+/// Streams an audio file once and returns adaptive noise-floor speech pause cut timestamps (in
+/// milliseconds) via `audio.MonoResampler` and `audio.PauseSegmenter`.
+pub fn segment_speech_file_pauses(
+    path: str,
+    thresholds: audio.PauseThresholds,
+) -> Vec<u64> needs { MixFfi } fails { MixError } {
+    let handle = open_stream(path)?
+    defer MixFfi.stream_close(handle)
+    let resampler = audio.MonoResampler.new(TARGET_AUDIO_SAMPLE_RATE, PAUSE_ANALYSIS_SR)
+    let segmenter = audio.PauseSegmenter.new(thresholds)
+    let chunk = alloc_zero_f32s(SPEECH_CHUNK_FRAMES * 2u64)
+    let mono_buf = alloc_zero_f32s(4_800u64)
+    let out_16k = alloc_zero_f32s(4_800u64)
+    let raw_cuts: Vec<u64> = Vec.filled(64u64, 0u64)
+    let cuts_ms: Vec<u64> = []
+    let err_buf = alloc_zero_bytes(512u64)
+    let total_frames: u64 = 0u64
+    loop {
+        let count: u64 = 0u64
+        let rc = MixFfi.stream_read(
+            handle,
+            mut chunk.items.slice_mut(0, SPEECH_CHUNK_FRAMES * 2u64),
+            mut count,
+            mut err_buf.items.slice_mut(0, 512u64),
+        )
+        if rc != MIX_OK { fail map_c_error(rc, path, err_buf.view_of(), 0) }
+        total_frames += count / 2u64
+        if total_frames > MAX_SPEECH_FRAMES {
+            fail MixError.DecodeFailed { message: "audio is too long to segment speech pauses" }
+        }
+        if count > 0u64 {
+            feed_pause_segmenter(
+                chunk.view_of()[0..count],
+                mut resampler,
+                mut segmenter,
+                mut mono_buf,
+                mut out_16k,
+                mut raw_cuts,
+                mut cuts_ms,
+            )
+        }
+        if count < SPEECH_CHUNK_FRAMES * 2u64 { break }
+    }
+    flush_pause_segmenter(mut resampler, mut segmenter, mut out_16k, mut raw_cuts, mut cuts_ms)
+    cuts_ms
+}
