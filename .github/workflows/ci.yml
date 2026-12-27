@@ -14,8 +14,35 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # Build the Linux test helper binaries once and share them across Pure packages, daemon/CLI, and UI.
+  # Avoids compiling zondad (2-3m each) and mock agents 3x in parallel on every CI run.
+  build-linux-test-bins:
+    name: Build Linux test binaries
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - name: Build zondad, mock_acp, and mock_media_tool
+        run: |
+          tools/blood build zondad.main -o out/zondad
+          tools/blood build mock_acp.main -o out/zonda-mock-acp
+          tools/blood build mock_media_tool.main -o out/zonda-mock-media-tool
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-test-bins
+          path: |
+            out/zondad
+            out/zonda-mock-acp
+            out/zonda-mock-media-tool
+          retention-days: 1
+          if-no-files-found: error
+
   pure:
     name: Pure packages
+    needs: build-linux-test-bins
     runs-on: ubuntu-26.04
     timeout-minutes: 45
     steps:
@@ -23,6 +50,13 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup
+      - name: Download prebuilt daemon and mock agent
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-test-bins
+          path: out
+      - name: Restore executable permissions on test binaries
+        run: chmod +x out/zondad out/zonda-mock-acp out/zonda-mock-media-tool
       - name: Check
         working-directory: pkg
         run: ../tools/blood check
@@ -32,26 +66,42 @@ jobs:
         run: |
           mapfile -t OURS < <(git ls-files '*/package.blood' | cut -d/ -f1 | grep -vx vendor | sort -u)
           ../tools/blood lint "${OURS[@]}"
-      - name: Build the daemon and the mock agent that the tests start
-        run: |
-          tools/blood build zondad.main -o out/zondad
-          tools/blood build mock_acp.main -o out/zonda-mock-acp
       - name: Test
         working-directory: pkg
         run: |
           export ZONDA_DAEMON_BIN=$GITHUB_WORKSPACE/out/zondad ZONDA_MOCK_ACP_BIN=$GITHUB_WORKSPACE/out/zonda-mock-acp
           ../tools/blood test --slowest 10
 
+  apps-media:
+    name: Apps (media)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      # The tests of apps/media_import copy files in out/. On Btrfs they are cloned, as for many users; the
+      # runner's disk can't do that.
+      - name: Put out/ on Btrfs
+        run: |
+          truncate -s 4G "$RUNNER_TEMP/btrfs"
+          mkfs.btrfs -q "$RUNNER_TEMP/btrfs"
+          mkdir out
+          sudo mount -o loop "$RUNNER_TEMP/btrfs" out
+          sudo chown "$USER" out
+      - name: Test
+        run: tools/ci-test apps/render apps/text apps/media_import apps/mix apps/export apps/frames apps/player
+
   apps:
     name: Apps (${{ matrix.name }})
+    needs: build-linux-test-bins
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: media
-            packages: apps/render apps/text apps/media_import apps/mix apps/export apps/frames apps/player
           - name: daemon and CLI
             packages: apps/zondad apps/zonda_cli apps/mock_acp apps/mock_media_tool
           - name: UI
@@ -61,25 +111,13 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup
-      # The daemon and UI tests start these, and the soak check the daemon.
-      - name: Build zondad and mock agent
-        if: matrix.name != 'media'
-        run: |
-          tools/blood build zondad.main -o out/zondad
-          tools/blood build mock_acp.main -o out/zonda-mock-acp
-      - name: Build the mock media tool
-        if: matrix.name == 'UI'
-        run: tools/blood build mock_media_tool.main -o out/zonda-mock-media-tool
-      # The tests of apps/media_import copy files in out/. On Btrfs they are cloned, as for many users; the
-      # runner's disk can't do that.
-      - name: Put out/ on Btrfs
-        if: matrix.name == 'media'
-        run: |
-          truncate -s 4G "$RUNNER_TEMP/btrfs"
-          mkfs.btrfs -q "$RUNNER_TEMP/btrfs"
-          mkdir out
-          sudo mount -o loop "$RUNNER_TEMP/btrfs" out
-          sudo chown "$USER" out
+      - name: Download prebuilt daemon and mock binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-test-bins
+          path: out
+      - name: Restore executable permissions on test binaries
+        run: chmod +x out/zondad out/zonda-mock-acp out/zonda-mock-media-tool
       - name: Test
         env:
           PACKAGES: ${{ matrix.packages }}
