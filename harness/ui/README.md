@@ -21,8 +21,8 @@ out/probe_demo --script harness/ui/scripts/demo.json --snap demo.png --tree demo
 | `--fps N` (60), `--scale 1\|2` (2) | frames per second, pixels per point |
 | `--realtime` | takes each frame when the real clock gets there, for what a daemon has to do in between |
 | `--settle` | up to three more layouts before saving |
-| `--size WxH` | the window in points; not in Rust |
-| `--keep-going` | a step whose element is missing becomes a warning in the tree; not in Rust |
+| `--size WxH` | the window in points |
+| `--keep-going` | a step whose element is missing becomes a warning in the tree |
 
 A time is in seconds, or `mark:NAME`, `mark:NAME+0.2`. The app gets every other argument, and all after `--`.
 The exit status is 1 when a script can't be played to its end or a file can't be saved.
@@ -42,9 +42,9 @@ name) or `x` and `y`. Without `type` an event is a tap.
 | `wheel` | `dx`, `dy` (which way the content moves), `phase`, `precise` |
 | `mark` | `name` |
 
-`wait_s` waits for an element to appear; `note` is a comment. Everything else that Rust knows (`scroll`,
-`resize`, `rotate`, `paste`, `focus_key`, double clicks, other buttons, a wheel with modifiers) is
-refused with a message. Add it in `apps/probe/script.blood` when a flow needs it.
+`wait_s` waits for an element to appear; `note` is a comment. Unsupported event types and inputs (`scroll`,
+`resize`, `rotate`, `paste`, `focus_key`, double clicks, other buttons, a wheel with modifiers) are
+refused with a message. Add them in `apps/probe/script.blood` when a flow needs them.
 
 ## Use it in an app
 

@@ -180,7 +180,7 @@ out/zonda_ui --size 1440x900 --snap out/a.png --tree out/a.json --at 1.2 -- \
 To drive the real window on a private screen (input, sound, portals, or two apps side by side), use `tools/desk`:
 
 ```sh
-tools/desk run FLOW.desk --app out/zonda_ui --project "$dir/projects/NAME" --out out/desk-run
+tools/desk run apps/zonda_ui/flows/scrub_play.desk --app out/zonda_ui --project "$dir/projects/NAME" --out out/desk-run
 ```
 
-See `AGENTS.md` for `tools/desk compare` and interactive desk commands.
+Flows that reference extra template variables (such as `${ZONDAD}` or `${LOCALE}` in `copy_docs.desk` and `dev-mode.desk`) take them via `--var KEY=VALUE`. See `AGENTS.md` for `tools/desk compare` and interactive desk commands.
