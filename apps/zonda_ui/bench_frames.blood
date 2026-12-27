@@ -1,0 +1,91 @@
+/// Opt-in per-frame timing recorder for `tools/measure/release-bench`.
+/// Inactive unless `ZONDA_BENCH_FRAMES` names an output path; zero overhead when off.
+namespace zonda_ui
+
+priv const MAX_BENCH_FRAMES: u64 = 50_000u64
+
+@derive(Copy)
+pub struct BenchFrame {
+    pub t_ns: u64
+    pub work_ns: u64
+    pub cpu_ns: u64
+    pub gpu_us: u64
+    pub is_paint: bool
+    pub has_project: bool
+    pub playing: bool
+    pub revision: u64
+    pub underruns: u64
+}
+
+pub struct BenchRecorder {
+    pub path: str = ""
+    pub boot_ns: u64 = 0u64
+    pub window_open_ns: u64 = 0u64
+    pub frames: Vec<BenchFrame> = []
+}
+
+pub fn BenchRecorder.open(path: Option<str>, boot_ns: u64, window_open_ns: u64) -> BenchRecorder {
+    match path {
+        .Some(p) if p != "" => BenchRecorder { path: p.clone(), boot_ns, window_open_ns, frames: [] },
+        _ => BenchRecorder {},
+    }
+}
+
+pub fn BenchRecorder.enabled(r: BenchRecorder) -> bool { r.path != "" }
+
+pub fn BenchRecorder.record(mut r: BenchRecorder, frame: BenchFrame) {
+    if r.path == "" || r.frames.len() >= MAX_BENCH_FRAMES { return }
+    r.frames.push(frame)
+}
+
+/// Formats all recorded frames as JSONL: one `meta` line followed by one `frame` line per present.
+pub fn BenchRecorder.to_jsonl(r: BenchRecorder) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64 + r.frames.len() * 160u64)
+    out.push_str("{\"event\":\"meta\",\"boot_ns\":")
+    out.push_u64(r.boot_ns)
+    out.push_str(",\"window_open_ns\":")
+    out.push_u64(r.window_open_ns)
+    out.push_str(",\"frame_count\":")
+    out.push_u64(r.frames.len())
+    out.push_str("}\n")
+    for i in 0u64..r.frames.len() {
+        let f = r.frames[i]
+        out.push_str("{\"event\":\"frame\",\"idx\":")
+        out.push_u64(i)
+        out.push_str(",\"t_ns\":")
+        out.push_u64(f.t_ns)
+        out.push_str(",\"work_ns\":")
+        out.push_u64(f.work_ns)
+        out.push_str(",\"cpu_ns\":")
+        out.push_u64(f.cpu_ns)
+        out.push_str(",\"gpu_us\":")
+        out.push_u64(f.gpu_us)
+        out.push_str(",\"kind\":\"")
+        out.push_str(if f.is_paint { "paint" } else { "build" })
+        out.push_str("\",\"has_project\":")
+        out.push_str(if f.has_project { "true" } else { "false" })
+        out.push_str(",\"playing\":")
+        out.push_str(if f.playing { "true" } else { "false" })
+        out.push_str(",\"revision\":")
+        out.push_u64(f.revision)
+        out.push_str(",\"underruns\":")
+        out.push_u64(f.underruns)
+        out.push_str("}\n")
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn BenchRecorder.flush(r: BenchRecorder) needs { std.sys.Fs, std.sys.Stdio } {
+    if r.path == "" { return }
+    let text = r.to_jsonl()
+    let bytes = std.bytes.of_str(text)
+    let parent = std.path.parent(r.path) ?? ""
+    try {
+        if parent != "" {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+        std.sys.Fs.write_atomic(r.path, bytes.view_of())?
+    } catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("bench frames write failed: ${kind.message()}")
+    }
+}

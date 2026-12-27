@@ -1,0 +1,298 @@
+#!/usr/bin/env python3
+"""release-bench: repeatable release-hardening performance benchmark suite & baseline gate (#248).
+
+Runs all 7 release benchmarks on an isolated private headless desktop (tools/desk), writes JSON
+and Markdown reports, and compares them against a hardware-matched baseline in tools/measure/baselines/.
+Exits non-zero when any fixed budget is broken or any gated metric is >15% worse than the same-hardware
+baseline. Refuses to run timing gates in CI or on emulated/software GPUs.
+
+Examples:
+  tools/measure/release-bench --out out/measure/latest
+  tools/measure/release-bench --repeat 3 --write-baseline
+  tools/measure/release-bench --only cold_start,playback_120hz --repeat 2
+  tools/measure/release-bench --compare-only out/measure/latest/report.json
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import json
+import os
+import pathlib
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+
+HERE = pathlib.Path(__file__).resolve().parent
+REPO_ROOT = HERE.parent.parent
+BASELINES_DIR = HERE / "baselines"
+
+sys.path.insert(0, str(HERE))
+
+from release_bench_lib import budgets, hardware, runners  # noqa: E402
+
+
+def _git_info() -> tuple[str, bool]:
+    sha = "unknown"
+    dirty = False
+    try:
+        r = subprocess.run(["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=5)
+        if r.returncode == 0:
+            sha = r.stdout.strip()
+        r2 = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "status", "--porcelain"], capture_output=True, text=True, timeout=5
+        )
+        if r2.returncode == 0:
+            dirty = bool(r2.stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return sha, dirty
+
+
+def _needed_binaries(selected: list[str]) -> set[str]:
+    needed: set[str] = set()
+    for bid in selected:
+        if bid in ("cold_start", "edit_during_playback", "scroll_timeline_1h", "scroll_chat_500"):
+            needed.update(("zonda_ui", "zondad"))
+        elif bid in ("playback_120hz", "av_sync"):
+            needed.add("player_check")
+        elif bid == "export_10min_1080p":
+            needed.add("export")
+    return needed
+
+
+def _parse_only(raw: str | None) -> list[str]:
+    if not raw:
+        return list(budgets.ALL_BENCHMARK_IDS)
+    items = [s.strip() for s in raw.split(",") if s.strip()]
+    unknown = [s for s in items if s not in budgets.BUDGETS]
+    if unknown:
+        raise ValueError(
+            f"unknown benchmark(s): {', '.join(unknown)}. Valid: {', '.join(budgets.ALL_BENCHMARK_IDS)}"
+        )
+    return items
+
+
+def _load_baseline(hw_id: str, explicit: pathlib.Path | None) -> tuple[dict | None, str | None]:
+    if explicit is not None:
+        if not explicit.is_file():
+            raise FileNotFoundError(f"baseline file not found: {explicit}")
+        return json.loads(explicit.read_text()), str(explicit)
+    auto_path = BASELINES_DIR / f"{hw_id}.json"
+    if auto_path.is_file():
+        return json.loads(auto_path.read_text()), str(auto_path.relative_to(REPO_ROOT))
+    return None, None
+
+
+def main(argv: list[str] | None = None) -> int:
+    cli = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    cli.add_argument("--out", type=pathlib.Path, help="Output directory for report.json and report.md")
+    cli.add_argument("--json", dest="json_out", type=pathlib.Path, help="Explicit path for JSON report")
+    cli.add_argument("--md", dest="md_out", type=pathlib.Path, help="Explicit path for Markdown report")
+    cli.add_argument("--repeat", type=int, default=3, help="Repeated runs per benchmark (default: 3, min: 2)")
+    cli.add_argument(
+        "--export-repeat",
+        type=int,
+        default=None,
+        help="Optional repeat count override for export_10min_1080p (default: same as --repeat, min: 2)",
+    )
+    cli.add_argument(
+        "--only",
+        type=str,
+        default=None,
+        help=f"Comma-separated subset of benchmarks ({','.join(budgets.ALL_BENCHMARK_IDS)})",
+    )
+    cli.add_argument("--baseline", type=pathlib.Path, default=None, help="Explicit baseline JSON to compare against")
+    cli.add_argument(
+        "--write-baseline",
+        action="store_true",
+        help="Write/update tools/measure/baselines/<hardware_id>.json after a full run",
+    )
+    cli.add_argument(
+        "--compare-only",
+        type=pathlib.Path,
+        default=None,
+        help="Compare an existing report.json against the hardware-matched baseline without running benchmarks",
+    )
+    cli.add_argument("--no-build", action="store_true", help="Do not auto-build missing out/ binaries")
+    cli.add_argument(
+        "--playback-frames",
+        type=int,
+        default=1200,
+        help="Frames per run for playback_120hz (default: 1200 = 10 s at 120 Hz)",
+    )
+    cli.add_argument(
+        "--export-secs",
+        type=int,
+        default=600,
+        help="Export clip duration in seconds (default: 600 = 10 minutes; non-600 cannot write baselines)",
+    )
+    cli.add_argument(
+        "--allow-emulated-gpu",
+        action="store_true",
+        help="Override CI / emulated-GPU refusal (debugging only; never for real baselines)",
+    )
+    args = cli.parse_args(argv)
+
+    # Compare-only mode: pure evaluation, safe anywhere (including CI).
+    if args.compare_only is not None:
+        if not args.compare_only.is_file():
+            print(f"release-bench: report not found: {args.compare_only}", file=sys.stderr)
+            return 2
+        report = json.loads(args.compare_only.read_text())
+        hw_id = (report.get("hardware") or {}).get("hardware_id", "")
+        try:
+            baseline, bpath = _load_baseline(hw_id, args.baseline)
+        except FileNotFoundError as exc:
+            print(f"release-bench: {exc}", file=sys.stderr)
+            return 2
+        ev = budgets.evaluate_report(report, baseline, baseline_path=bpath)
+        report["evaluation"] = ev
+        md = budgets.render_markdown(report, ev)
+        if args.json_out:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(json.dumps(report, indent=2) + "\n")
+        if args.md_out:
+            args.md_out.parent.mkdir(parents=True, exist_ok=True)
+            args.md_out.write_text(md)
+        elif args.out:
+            args.out.mkdir(parents=True, exist_ok=True)
+            (args.out / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+            (args.out / "report.md").write_text(md)
+        else:
+            print(md)
+        return 0 if ev["passed"] else 1
+
+    if args.repeat < 2:
+        print("release-bench: --repeat must be >= 2 so every value reports repeated-run spread", file=sys.stderr)
+        return 2
+    export_repeat = args.repeat if args.export_repeat is None else args.export_repeat
+    if export_repeat < 2:
+        print("release-bench: --export-repeat must be >= 2", file=sys.stderr)
+        return 2
+
+    try:
+        selected = _parse_only(args.only)
+    except ValueError as exc:
+        print(f"release-bench: {exc}", file=sys.stderr)
+        return 2
+
+    if args.write_baseline:
+        if set(selected) != set(budgets.ALL_BENCHMARK_IDS):
+            print("release-bench: --write-baseline requires all 7 benchmarks (omit --only)", file=sys.stderr)
+            return 2
+        if args.export_secs != 600:
+            print("release-bench: --write-baseline requires full 10-minute export (--export-secs 600)", file=sys.stderr)
+            return 2
+        if args.playback_frames < 1200:
+            print("release-bench: --write-baseline requires --playback-frames >= 1200", file=sys.stderr)
+            return 2
+
+    ci_reason = hardware.detect_ci_environment()
+    hw = hardware.detect_hardware()
+    if not args.allow_emulated_gpu:
+        if ci_reason is not None:
+            print(
+                f"release-bench: refusing to run GPU timing gates in CI ({ci_reason}). "
+                "Timing gates run only on real local GPU hardware.",
+                file=sys.stderr,
+            )
+            return 2
+        if hw.get("gpu_emulated"):
+            print(
+                f"release-bench: refusing to run GPU timing gates on emulated/software GPU "
+                f"({hw['primary_gpu'].get('name', 'unknown')}). Pass --allow-emulated-gpu only for debugging.",
+                file=sys.stderr,
+            )
+            return 2
+
+    out_dir = args.out or (
+        REPO_ROOT
+        / "out/measure"
+        / datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    )
+    json_path = args.json_out or (out_dir / "report.json")
+    md_path = args.md_out or (out_dir / "report.md")
+
+    bins = runners.ensure_binaries(REPO_ROOT, _needed_binaries(selected), auto_build=not args.no_build)
+    git_sha, git_dirty = _git_info()
+    load_start = round(os.getloadavg()[0], 2)
+    ts_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    print(f"release-bench: hardware_id={hw['hardware_id']}", flush=True)
+    print(f"release-bench: gpu={hw['primary_gpu']['name']} ({hw['primary_gpu']['driver']}), load={load_start}", flush=True)
+
+    results: dict[str, dict] = {}
+    for bid in selected:
+        print(f"==> running {bid} (repeat={export_repeat if bid == 'export_10min_1080p' else args.repeat}) ...", flush=True)
+        try:
+            if bid == "cold_start":
+                results[bid] = runners.run_cold_start(REPO_ROOT, bins, args.repeat)
+            elif bid == "playback_120hz":
+                results[bid] = runners.run_playback_120hz(
+                    REPO_ROOT, HERE, bins, args.repeat, frames=args.playback_frames, film_layers=3
+                )
+            elif bid == "av_sync":
+                results[bid] = runners.run_av_sync(REPO_ROOT, HERE, bins, args.repeat)
+            elif bid == "edit_during_playback":
+                results[bid] = runners.run_edit_during_playback(REPO_ROOT, HERE, bins, args.repeat)
+            elif bid == "scroll_timeline_1h":
+                results[bid] = runners.run_scroll_timeline_1h(REPO_ROOT, HERE, bins, args.repeat)
+            elif bid == "scroll_chat_500":
+                results[bid] = runners.run_scroll_chat_500(REPO_ROOT, bins, args.repeat)
+            elif bid == "export_10min_1080p":
+                results[bid] = runners.run_export_10min_1080p(
+                    bins, export_repeat, duration_secs=args.export_secs
+                )
+        except Exception as exc:
+            print(f"  ERROR in {bid}: {exc}", file=sys.stderr, flush=True)
+            results[bid] = {"error": str(exc), "metrics": {}, "runs": []}
+
+    load_end = round(os.getloadavg()[0], 2)
+    report = {
+        "schema_version": 1,
+        "timestamp_utc": ts_utc,
+        "git_sha": git_sha,
+        "git_dirty": git_dirty,
+        "repeat": args.repeat,
+        "export_repeat": export_repeat,
+        "host_load_start": load_start,
+        "host_load_end": load_end,
+        "hardware": hw,
+        "benchmarks": results,
+    }
+
+    try:
+        baseline, bpath = _load_baseline(hw["hardware_id"], args.baseline)
+    except FileNotFoundError as exc:
+        print(f"release-bench: {exc}", file=sys.stderr)
+        return 2
+
+    if args.write_baseline:
+        BASELINES_DIR.mkdir(parents=True, exist_ok=True)
+        target = BASELINES_DIR / f"{hw['hardware_id']}.json"
+        target.write_text(json.dumps(report, indent=2) + "\n")
+        print(f"release-bench: wrote baseline -> {target.relative_to(REPO_ROOT)}", flush=True)
+        baseline = report
+        bpath = str(target.relative_to(REPO_ROOT))
+
+    ev = budgets.evaluate_report(report, baseline, baseline_path=bpath)
+    report["evaluation"] = ev
+    md = budgets.render_markdown(report, ev)
+
+    json_path.parent.mkdir(parents=True, exist_ok=True)
+    md_path.parent.mkdir(parents=True, exist_ok=True)
+    json_path.write_text(json.dumps(report, indent=2) + "\n")
+    md_path.write_text(md)
+
+    print(f"release-bench: wrote {json_path} and {md_path}", flush=True)
+    print(md, flush=True)
+    return 0 if ev["passed"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
