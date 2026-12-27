@@ -244,9 +244,7 @@ pub struct TimelineCacheWorker {
     priv stopped: bool = false
 }
 
-pub fn TimelineCacheWorker.new() -> TimelineCacheWorker { TimelineCacheWorker.start() }
-
-pub fn TimelineCacheWorker.start() -> TimelineCacheWorker { TimelineCacheWorker {} }
+pub fn TimelineCacheWorker.new() -> TimelineCacheWorker { TimelineCacheWorker {} }
 
 /// Records `count` jobs accepted by the non-blocking channel send.
 pub fn TimelineCacheWorker.record_submitted(mut w: TimelineCacheWorker, count: u64) {
@@ -297,20 +295,10 @@ pub fn TimelineCacheWorker.drain_results(
     mut w: TimelineCacheWorker,
     results_rx: std.sync.Channel<TimelineCacheResult>,
 ) -> Vec<TimelineCacheResult> {
-    let out = std.mem.replace(mut w.results, [])
     while results_rx.try_recv() is .Ok(result) {
-        w.in_flight = w.in_flight.saturating_sub(1u64)
-        w.stats_val.completed_jobs += 1u64
-        if result.failed {
-            w.stats_val.failed_jobs += 1u64
-        } else if result.from_disk_cache {
-            w.stats_val.disk_cache_hits += 1u64
-        } else {
-            w.stats_val.disk_cache_misses += 1u64
-        }
-        out.push(move result)
+        w.accept_result(move result)
     }
-    out
+    std.mem.replace(mut w.results, [])
 }
 
 /// Returns a snapshot of worker job and disk hit/miss counters.
@@ -429,13 +417,6 @@ priv fn execute_cache_job(job: TimelineCacheJob) -> TimelineCacheResult needs { 
     }
 }
 
-/// In-memory index of clip thumbnail RGBA strips and audio waveform strips for the active timed
-/// Composition, backed by `<project>/.zonda/cache/`.
-pub struct TimelineMediaCache {
-    pub filmstrips: Map<str, CachedFilmstrip> = Map.new()
-    pub waveforms: Map<str, CachedWaveform> = Map.new()
-}
-
 /// Decoded strip or overlay RGBA pixels retained in the UI memory cache.
 @derive(Show)
 pub struct CachedStripPixels {
@@ -458,10 +439,6 @@ pub fn TimelinePixelCache.len(c: TimelinePixelCache) -> u64 { c.entries.len() }
 
 pub fn TimelinePixelCache.contains(c: TimelinePixelCache, key: TimelineCacheContentKey) -> bool {
     c.entries.contains(key)
-}
-
-pub fn TimelinePixelCache.lookup(c: TimelinePixelCache, key: TimelineCacheContentKey) -> Option<CachedStripPixels> {
-    c.entries.lookup(key)
 }
 
 pub fn TimelinePixelCache.get_view(c: TimelinePixelCache, key: TimelineCacheContentKey) -> Option<view CachedStripPixels> {
@@ -740,35 +717,6 @@ priv fn read_cached_filmstrip(
     })
 }
 
-/// Loads or generates a deterministic filmstrip PNG thumbnail cache under
-/// `<project>/.zonda/cache/thumbnails/` for a video clip without mutating source media.
-priv fn load_or_generate_video_filmstrip(
-    project_dir: str,
-    project: zonda.doc.Project,
-    media_id: str,
-    source_in: zonda.time.Ticks,
-    source_duration: zonda.time.Ticks,
-    tile_count: u32,
-    tile_width: u32,
-    tile_height: u32,
-) -> CachedFilmstrip needs { std.sys.Fs, frames.FramesFfi } fails { TimelineCacheError } {
-    let .Some(media) = project.media.get_view(media_id) else {
-        fail TimelineCacheError.Doc(zonda.doc.DocError.MissingReference {
-            kind: "smart_media",
-            id: media_id.clone(),
-        })
-    }
-    load_or_generate_video_filmstrip_for_media(
-        project_dir,
-        media.to_owned(),
-        source_in,
-        source_duration,
-        tile_count,
-        tile_width,
-        tile_height,
-    )?
-}
-
 fn load_or_generate_video_filmstrip_for_media(
     project_dir: str,
     media: zonda.doc.SmartMedia,
@@ -902,29 +850,6 @@ priv fn render_filmstrip_strip(
     strip_pixels
 }
 
-/// Loads or generates a compact thumbnail PNG under `<project>/.zonda/cache/thumbnails/` for an
-/// overlay image clip without mutating source media.
-priv fn load_or_generate_image_thumbnail(
-    project_dir: str,
-    project: zonda.doc.Project,
-    media_id: str,
-    thumb_width: u32,
-    thumb_height: u32,
-) -> CachedFilmstrip needs { std.sys.Fs } fails { TimelineCacheError } {
-    let .Some(media) = project.media.get_view(media_id) else {
-        fail TimelineCacheError.Doc(zonda.doc.DocError.MissingReference {
-            kind: "smart_media",
-            id: media_id.clone(),
-        })
-    }
-    load_or_generate_image_thumbnail_for_media(
-        project_dir,
-        media.to_owned(),
-        thumb_width,
-        thumb_height,
-    )?
-}
-
 fn load_or_generate_image_thumbnail_for_media(
     project_dir: str,
     media: zonda.doc.SmartMedia,
@@ -988,33 +913,6 @@ fn load_or_generate_image_thumbnail_for_media(
         rgba: resized,
         from_cache: false,
     }
-}
-
-/// Loads or generates an audio waveform peak summary JSON file under
-/// `<project>/.zonda/cache/waveforms/` using windowed audio decoding for
-/// `[source_in, source_in + source_duration)` without mutating source media.
-priv fn load_or_generate_waveform_peaks(
-    project_dir: str,
-    project: zonda.doc.Project,
-    media_id: str,
-    source_in: zonda.time.Ticks,
-    source_duration: zonda.time.Ticks,
-    bin_count: u64,
-) -> CachedWaveform needs { std.sys.Fs, mix.MixFfi } fails { TimelineCacheError } {
-    let .Some(media) = project.media.get_view(media_id) else {
-        fail TimelineCacheError.Doc(zonda.doc.DocError.MissingReference {
-            kind: "smart_media",
-            id: media_id.clone(),
-        })
-    }
-    load_or_generate_waveform_peaks_for_media(
-        project_dir,
-        media.to_owned(),
-        source_in,
-        source_duration,
-        bin_count,
-        mut Heard {},
-    ) { _last => false }?
 }
 
 priv fn read_cached_waveform(
@@ -1215,75 +1113,6 @@ pub fn compute_waveform_peaks(interleaved_stereo: [f32], bin_count: u64) -> Vec<
         peaks[bin_idx] = std.f32.round(peak * 10_000.0f32) / 10_000.0f32
     }
     peaks
-}
-
-/// Populates filmstrip thumbnails and waveform peak caches under `<project>/.zonda/cache/` for
-/// all video, overlay, and audio clips in `composition_id`. Errors on individual unreadable media
-/// are skipped gracefully so the Timeline remains responsive.
-priv fn warm_timeline_media_cache(
-    project_dir: str,
-    project: zonda.doc.Project,
-    composition_id: str,
-) -> TimelineMediaCache needs { std.sys.Fs, frames.FramesFfi, mix.MixFfi } {
-    let cache = TimelineMediaCache {}
-    let .Some(timeline) = get_timed_timeline(project, composition_id) else { return cache }
-
-    for track in timeline.tracks {
-        for clip in track.clips {
-            let source_dur = scaled_source_duration(clip.duration, clip.playback_rate)
-            match strip_kind(project, track.kind, clip.media_id) {
-                .Video => {
-                    let res = try load_or_generate_video_filmstrip(
-                        project_dir,
-                        project,
-                        clip.media_id,
-                        clip.source_in,
-                        source_dur,
-                        DEFAULT_FILMSTRIP_TILES,
-                        DEFAULT_THUMB_TILE_WIDTH,
-                        DEFAULT_THUMB_TILE_HEIGHT,
-                    )
-                    match res {
-                        .Ok(strip) => cache.filmstrips.insert(clip.id.clone(), strip),
-                        .Err(_) => {},
-                    }
-                },
-                .Overlay => {
-                    let res = try load_or_generate_image_thumbnail(
-                        project_dir,
-                        project,
-                        clip.media_id,
-                        DEFAULT_THUMB_TILE_WIDTH,
-                        DEFAULT_THUMB_TILE_HEIGHT,
-                    )
-                    match res {
-                        .Ok(thumb) => cache.filmstrips.insert(clip.id.clone(), thumb),
-                        .Err(_) => {},
-                    }
-                },
-                .Caption => {}
-            }
-        }
-    }
-
-    for audio_track in project.audio_tracks_for(composition_id) {
-        for clip in audio_track.clips {
-            let source_dur = scaled_source_duration(clip.duration, clip.playback_rate)
-            let res = try load_or_generate_waveform_peaks(
-                project_dir,
-                project,
-                clip.media_id,
-                clip.source_in,
-                source_dur,
-                DEFAULT_WAVEFORM_BINS,
-            )
-            match res {
-                .Ok(wf) => cache.waveforms.insert(clip.id.clone(), wf),
-                .Err(_) => {},
-            }
-        }
-    }
-    cache
 }
 
 pub fn scaled_source_duration(duration: zonda.time.Ticks, rate: zonda.time.Rational) -> zonda.time.Ticks {

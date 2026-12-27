@@ -105,7 +105,7 @@ test "safe-zone preset resolution infers aspect ratio and validates applied pres
 
     let proj = zonda.doc.Project.from_json_str(CAROUSEL_JSON)?
     let .Some(inferred) = resolve_composition_safe_zones(proj, "comp-carousel", 320u32, 240u32) else { assert false; return }
-    assert inferred.aspect_ratio == "4:3" && !inferred.from_applied_preset
+    assert inferred.aspect_ratio == "4:3" && inferred.source != .AppliedPreset
 
     // Valid applied preset matching dimensions wins over inferred aspect
     proj.ext.insert(
@@ -113,11 +113,11 @@ test "safe-zone preset resolution infers aspect ratio and validates applied pres
         "{\"preset_id\":\"ig-feed\",\"plugin_id\":\"zonda.builtin\",\"name\":\"IG Feed\",\"aspect_ratio\":\"4:3 Custom\",\"width\":320,\"height\":240,\"platforms\":[\"instagram\"],\"export_defaults\":{\"format\":\"png\",\"frame_rate\":{\"num\":30,\"den\":1}},\"safe_zones\":{\"action_safe\":{\"x\":0.05,\"y\":0.05,\"width\":0.9,\"height\":0.9},\"title_safe\":{\"x\":0.1,\"y\":0.1,\"width\":0.8,\"height\":0.8}}}",
     )
     let .Some(applied) = resolve_composition_safe_zones(proj, "comp-carousel", 320u32, 240u32) else { assert false; return }
-    assert applied.from_applied_preset && applied.aspect_ratio == "4:3 Custom"
+    assert applied.source == .AppliedPreset && applied.aspect_ratio == "4:3 Custom"
 
     // Stale applied preset with mismatched dimensions falls back to inferred aspect
     let .Some(stale_fallback) = resolve_composition_safe_zones(proj, "comp-carousel", 1080u32, 1350u32) else { assert false; return }
-    assert !stale_fallback.from_applied_preset && stale_fallback.aspect_ratio == "4:5"
+    assert stale_fallback.source != .AppliedPreset && stale_fallback.aspect_ratio == "4:5"
 }
 
 test "built-in shader gate checks recomputed inline SHA-256 + kind and names skipped custom effects" {
@@ -143,7 +143,7 @@ test "built-in shader gate checks recomputed inline SHA-256 + kind and names ski
         sha256: .Some(zonda.doc.BUILTIN_COLOR_GRADE_SHA256),
         params: [],
     }
-    assert !is_builtin_shader(spoofed)
+    assert zonda.doc.classify_builtin_shader(spoofed) is .None
 
     // 3. File-backed shader is NEVER built-in, even with a built-in sha256
     let file_backed = zonda.doc.ShaderAsset {
@@ -154,7 +154,7 @@ test "built-in shader gate checks recomputed inline SHA-256 + kind and names ski
         sha256: .Some(zonda.doc.BUILTIN_VIGNETTE_SHA256),
         params: [],
     }
-    assert !is_builtin_shader(file_backed)
+    assert zonda.doc.classify_builtin_shader(file_backed) is .None
 
     // 4. Genuine inline built-in Color grade WGSL IS built-in (recomputed SHA-256 matches)
     let genuine = zonda.doc.ShaderAsset {
@@ -165,7 +165,7 @@ test "built-in shader gate checks recomputed inline SHA-256 + kind and names ski
         sha256: .None,
         params: [],
     }
-    assert is_builtin_shader(genuine)
+    assert zonda.doc.classify_builtin_shader(genuine) is .Some(_)
 
     // 5. Skipped-effects detector reports only custom/file-backed enabled filters on visible layers
     let proj = zonda.doc.Project.from_json_str(CAROUSEL_JSON)?
@@ -973,7 +973,7 @@ test "M4: zoomed (>100%) and left/up-panned viewport honors negative coordinates
     stage.scene.invalidate()
     stage.pass(0.1)
 
-    let .Some(expected) = fit_canvas_rect_in_slot_with_zoom_and_pan(
+    let .Some(expected) = zonda.canvas_math.fit_canvas_rect_in_slot_with_zoom_and_pan(
         [0.0, 0.0, vp_rect[2].to_f32(), vp_rect[3].to_f32()],
         320u32,
         240u32,
@@ -1061,7 +1061,7 @@ test "M6: parse_applied_preset_json rejects empty platforms, control/bidi/traver
     for bad in invalid_payloads {
         proj.ext.insert(key.clone(), bad.clone())
         let .Some(res) = resolve_composition_safe_zones(proj, "comp-carousel", 320u32, 240u32) else { assert false; return }
-        assert !res.from_applied_preset
+        assert res.source != .AppliedPreset
         assert res.aspect_ratio == "4:3"
     }
 }
@@ -1136,7 +1136,7 @@ test "live daemon e2e: render-frame, slide strip add page, reorder page, and OOB
         ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio
         std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, kit.FontFiles
     } {
-        let .Some(zondad) = live_zondad_bin() else {
+        let .Some(_zondad) = live_zondad_bin() else {
             std.sys.Stdio.eprintln("skipped live canvas daemon test: set ZONDA_DAEMON_BIN")
             return
         }
@@ -1157,12 +1157,6 @@ test "live daemon e2e: render-frame, slide strip add page, reorder page, and OOB
 
         std.sys.write_text(std.path.join(proj_dir, "zonda.json"), CAROUSEL_JSON)?
         let canonical = std.sys.Fs.resolve(proj_dir)?
-        let paths = zonda.client.DaemonPaths {
-            runtime_dir: runtime_dir.clone(),
-            config_dir: config_dir.clone(),
-            projects_dir: projects_dir.clone(),
-            daemon_bin_override: .Some(zondad.clone()),
-        }
 
         // Run real headless shell: add page (page-4) then move page-4 left into index 2
         let script_path = std.path.join(root, "edit-pages.json")
@@ -1172,11 +1166,6 @@ test "live daemon e2e: render-frame, slide strip add page, reorder page, and OOB
             "[{\"t\": 0.05, \"type\": \"tap\", \"key\": \"btn-slide-add-page\", \"hold\": 0.02}, {\"t\": 0.25, \"type\": \"tap\", \"key\": \"btn-slide-move-left\", \"hold\": 0.02}]",
         )?
         let plan = probe.Plan.parse(["--script", script_path, "--tree", tree_path.clone(), "--fps", "120", "--at", "0.50"])?
-        let launch = zonda_ui.LaunchConfig {
-            project: .Some(canonical.clone()),
-            layout: .Some(.EditorFirst),
-            locale: .Some("en"),
-        }
         let code = zonda_ui.run_shell(probe.Plan {
             rest: [
                 "--runtime-dir", runtime_dir.clone(),
@@ -1188,8 +1177,6 @@ test "live daemon e2e: render-frame, slide strip add page, reorder page, and OOB
             ],
             ..plan
         })
-        let _ = launch
-        let _ = paths
         assert code == 0u8
         let tree = probe.Tree.parse(std.sys.Fs.read_text(tree_path)?)?
         assert tree.warnings == []

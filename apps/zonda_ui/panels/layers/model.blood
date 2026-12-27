@@ -73,12 +73,8 @@ pub struct LayerTreeEntry {
     pub visible: bool
     pub locked: bool
     pub is_selected: bool
-    /// 0-based back-to-front painter's index inside `Page.layers`.
-    pub doc_index: u64
     /// 0-based top-to-bottom visual stacking rank (`0` = frontmost layer).
     pub stacking_rank: u64
-    /// Tree nesting depth under its parent `Page` container (`1`).
-    pub depth: u64
     pub can_move_up: bool
     pub can_move_down: bool
 }
@@ -103,7 +99,6 @@ pub struct TimedClipNode {
     pub clip_id: str
     pub name: str
     pub is_selected: bool
-    pub depth: u64
 }
 
 /// Read-only view model for a collapsible `zonda.doc.Track` inside a timed Composition.
@@ -128,8 +123,6 @@ pub enum CompositionLayerHierarchy {
 @derive(Eq, Show)
 pub struct ActiveCompositionLayerTree {
     pub composition_id: str
-    pub composition_name: str
-    pub total_layer_count: u64
     pub hierarchy: CompositionLayerHierarchy
 }
 
@@ -143,18 +136,6 @@ pub enum LayerTreeActionError {
     LayerLocked { layer_id: str }
     ReorderOutOfBounds { layer_id: str, direction: LayerReorderDirection }
     Protocol { reason: str }
-}
-
-pub fn LayerTreeActionError.message(err: LayerTreeActionError) -> str {
-    match err {
-        .CompositionNotFound { id } => "composition `$id` not found in project"
-        .CompositionNotStatic { id } => "composition `$id` is not a static composition"
-        .PageNotFound { composition_id, page_id } => "page `$page_id` not found in composition `$composition_id`"
-        .LayerNotFound { composition_id, page_id, layer_id } => "layer `$layer_id` not found on page `$page_id` in composition `$composition_id`"
-        .LayerLocked { layer_id } => "layer `$layer_id` is locked and cannot be reordered"
-        .ReorderOutOfBounds { layer_id, direction } => "layer `$layer_id` cannot move $direction beyond stacking bounds"
-        .Protocol { reason } => "failed to construct valid protocol transaction: $reason"
-    }
 }
 
 /// Maps a `LayerTreeActionError` into a localized Fluent string for UI error surfaces.
@@ -280,43 +261,6 @@ pub fn LayersPanelState.reset(mut s: LayersPanelState) {
     s.collapsed_containers.clear()
 }
 
-/// Resolves the active `Composition` ID using the canonical precedence from Rust
-/// (`brand_presets::resolve_active_composition_id`):
-/// 1. `selected_deliverable_id`'s composition (if present in `project.compositions`)
-/// 2. `selected_composition_id` (if present in `project.compositions`)
-/// 3. First deliverable (in sorted ID order) whose composition exists in `project.compositions`
-/// 4. First composition in `project.compositions` (in sorted ID order)
-pub fn resolve_active_composition_id(
-    project: zonda.doc.Project,
-    selected_deliverable_id: Option<str>,
-    selected_composition_id: Option<str>,
-) -> Option<str> {
-    if selected_deliverable_id is .Some(deliv_id)
-        && project.deliverables.get_view(deliv_id) is .Some(deliv)
-        && project.compositions.contains(deliv.composition_id)
-    {
-        return .Some(deliv.composition_id.clone())
-    }
-    if selected_composition_id is .Some(cid) && project.compositions.contains(cid) {
-        return .Some(cid.clone())
-    }
-    let deliv_ids = project.deliverables.keys()
-    deliv_ids.sort()
-    for deliv_id in deliv_ids {
-        if project.deliverables.get_view(deliv_id) is .Some(deliv)
-            && project.compositions.contains(deliv.composition_id)
-        {
-            return .Some(deliv.composition_id.clone())
-        }
-    }
-    let comp_ids = project.compositions.keys()
-    comp_ids.sort()
-    if !comp_ids.is_empty() {
-        return .Some(comp_ids[0].clone())
-    }
-    .None
-}
-
 /// The row at `stacking_rank` of `page`, counted from the front. `selected`: the layer that is picked on it.
 pub fn layer_entry(composition_id: str, page: zonda.doc.Page, stacking_rank: u64, selected: Option<str>) -> LayerTreeEntry {
     let doc_index = page.layers.len() - 1u64 - stacking_rank
@@ -331,9 +275,7 @@ pub fn layer_entry(composition_id: str, page: zonda.doc.Page, stacking_rank: u64
         visible: layer.visible
         locked: layer.locked
         is_selected: selected is .Some(id) && id == layer.id
-        doc_index
         stacking_rank
-        depth: 1u64
         can_move_up
         can_move_down
     }
@@ -342,7 +284,7 @@ pub fn layer_entry(composition_id: str, page: zonda.doc.Page, stacking_rank: u64
 /// Clip `at` of `track`. `selected`: the clip that is picked, of this track.
 pub fn clip_node(track: zonda.doc.Track, at: u64, selected: Option<str>) -> TimedClipNode {
     let clip = track.clips[at]
-    TimedClipNode { track_id: track.id.clone(), clip_id: clip.id.clone(), name: clip.name.clone(), is_selected: selected is .Some(id) && id == clip.id, depth: 1u64 }
+    TimedClipNode { track_id: track.id.clone(), clip_id: clip.id.clone(), name: clip.name.clone(), is_selected: selected is .Some(id) && id == clip.id }
 }
 
 /// Projects the active `Composition`'s hierarchical Layer (or timed Track/Clip) tree in
@@ -359,7 +301,7 @@ pub fn build_active_composition_layer_tree(
     // The track of the clip. Without it, that of any track with this id.
     selected_track_id: Option<str> = .None,
 ) -> Option<ActiveCompositionLayerTree> {
-    let .Some(comp_id) = resolve_active_composition_id(project, selected_deliverable_id, selected_composition_id) else {
+    let .Some(comp_id) = zonda_ui.resolve_active_composition_id(project, selected_deliverable_id, selected_composition_id) else {
         return .None
     }
     let .Some(comp) = project.compositions.get_view(comp_id) else {
@@ -381,14 +323,12 @@ pub fn build_active_composition_layer_tree(
                 active_page_id = .Some(pages[0].id.clone())
             }
 
-            let total_layer_count: u64 = 0
             let page_groups: Vec<LayerPageGroup> = Vec.with_capacity(pages.len())
 
             for page in pages {
                 let is_active_page = active_page_id == .Some(page.id.clone())
                 let is_collapsed = panel_state.is_collapsed(page.id)
                 let layer_len = page.layers.len()
-                total_layer_count = saturating_add_u64(total_layer_count, layer_len)
 
                 let entries: Vec<LayerTreeEntry> = []
                 if with_rows {
@@ -408,19 +348,15 @@ pub fn build_active_composition_layer_tree(
 
             .Some(ActiveCompositionLayerTree {
                 composition_id: comp.id.clone()
-                composition_name: comp.name.clone()
-                total_layer_count
                 hierarchy: .Static { pages: move page_groups }
             })
         }
         .Timed { timeline } => {
-            let total_layer_count: u64 = 0
             let track_groups: Vec<TimedTrackGroup> = Vec.with_capacity(timeline.tracks.len())
 
             for track in zonda_ui.panels.timeline.with_text_track(project, comp.id, timeline).tracks {
                 // The captions hold a clip for each word, so theirs is the one that starts closed.
                 let is_collapsed = panel_state.is_collapsed(track.id) != (track.kind == .Caption)
-                total_layer_count = saturating_add_u64(total_layer_count, track.clips.len())
 
                 let clips: Vec<TimedClipNode> = []
                 if with_rows { for i in 0..track.clips.len() { clips.push(clip_node(track, i, if selected_track_id is .Some(on) && on != track.id { .None } else { selected_layer_or_clip_id })) } }
@@ -437,8 +373,6 @@ pub fn build_active_composition_layer_tree(
 
             .Some(ActiveCompositionLayerTree {
                 composition_id: comp.id.clone()
-                composition_name: comp.name.clone()
-                total_layer_count
                 hierarchy: .Timed { tracks: move track_groups }
             })
         }
@@ -524,7 +458,7 @@ pub fn build_reorder_layer_transaction(
 
     let to_index: u64 = match direction {
         .Up => {
-            let next = saturating_add_u64(from_index, 1u64)
+            let next = zonda.client.saturating_add_u64(from_index, 1u64)
             if next >= page.layers.len() {
                 fail .ReorderOutOfBounds { layer_id: target.layer_id.clone(), direction }
             }
@@ -687,7 +621,7 @@ pub fn build_insert_shape_layer_transaction(
             false
         }
         if !exists { break candidate }
-        seq = saturating_add_u64(seq, 1u64)
+        seq = zonda.client.saturating_add_u64(seq, 1u64)
     }
 
     let (shape, transform) = build_quick_shape_for_canvas(preset, page.width, page.height)
@@ -740,7 +674,7 @@ pub fn build_insert_timed_shape_transaction(
             false
         }
         if !found { break candidate }
-        seq = saturating_add_u64(seq, 1u64)
+        seq = zonda.client.saturating_add_u64(seq, 1u64)
     }
 
     let default_span = zonda.time.Ticks.new(3i64 * zonda.time.TICKS_PER_SECOND)
@@ -846,37 +780,9 @@ pub fn layer_clip_item_key(track_id: str, clip_id: str) -> str {
 
 /// Sanitizes an arbitrary identifier into a stable lowercase element key segment.
 pub fn sanitize_segment(raw: str) -> str {
-    let out: Vec<u8> = []
-    let prev_dot = false
-    let at: u64 = 0
-    while at < raw.len() {
-        let decoded = std.text.decode_char(raw, at)
-        at += decoded.len
-        let cp: u32 = decoded.c
-        let lower: u32 = if cp >= 65u32 && cp <= 90u32 { cp + 32u32 } else { cp }
-        if (lower >= 97u32 && lower <= 122u32)
-            || (lower >= 48u32 && lower <= 57u32)
-            || lower == 95u32
-            || lower == 45u32
-        {
-            out.push(lower.to_u8())
-            prev_dot = false
-        } else if lower == 46u32 {
-            if !prev_dot {
-                out.push(46u8)
-                prev_dot = true
-            }
-        } else {
-            out.push(45u8)
-            prev_dot = false
-        }
-    }
-    let text = std.text.from_utf8_lossy(out)
-    let start: u64 = 0
-    let end = text.len()
-    while start < end && text.byte(start) == '.' { start += 1 }
-    while end > start && text.byte(end - 1) == '.' { end -= 1 }
-    if start >= end { "node" } else { "${text[start..end]}" }
+    let all_dots = for i in 0..raw.len() { if raw.byte(i) != '.' { break false } } else { true }
+    if all_dots { return "node" }
+    zonda_ui.panels.presets.sanitize_key_segment(raw)
 }
 
 priv fn find_static_layer(
@@ -918,8 +824,4 @@ priv fn single_tx(
         .Ok(tx) => move tx
         .Err(err) => fail .Protocol { reason: err.message() }
     }
-}
-
-priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
-    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
 }

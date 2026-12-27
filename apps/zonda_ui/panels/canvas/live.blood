@@ -208,6 +208,40 @@ priv fn LivePage.take_picture(mut l: LivePage, sh: ui.Window) needs { ui.LinuxGp
     l.offscreen = .Some(move og)
 }
 
+priv fn LivePage.render_to_target(
+    mut l: LivePage,
+    mut renderer: render.SceneRenderer,
+    key: render.DeviceKey,
+    device: u64,
+    queue: u64,
+    m: zonda_ui.Mirror,
+    scene: zonda.doc.EvaluatedScene,
+    guides: Option<GuideOverlayConfig>,
+    bind_texture: bool,
+    mut sh: ui.Window,
+) -> u64
+    needs { ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { render.RenderError } {
+    let _ = renderer.ensure_device(key, device)
+    // At the beginning of each pull too: a font file may have changed on the disk.
+    if !l.on || l.fonts != .Some(m.revision) { let _ = renderer.load_project_fonts(m.project_dir, m.project); l.fonts = .Some(m.revision) }
+    // As large as the daemon's picture, so that both look the same when they are shown smaller.
+    let (w, h) = (scene.output_width, scene.output_height)
+    let fits = l.target is .Some(t) && t.width == w && t.height == h
+    if !fits {
+        let made = renderer.create_render_target(queue, w, h, render.FORMAT_BGRA8_UNORM)?
+        if bind_texture && !sh.show_texture(LIVE_SLOT, made.texture) {
+            made.close()
+            fail render.RenderError.InvalidField { field: "texture", reason: "the window doesn't show it" }
+        }
+        if std.mem.replace(mut l.target, .Some(made)) is .Some(held) { let old = held; old.close() }
+    }
+    let .Some(target) = l.target else { fail render.RenderError.DeviceNotInitialized }
+    let params = render.ViewportDrawParams.full_target(w, h, render.FORMAT_BGRA8_UNORM, true)
+    let frame = render.EvaluatedFrame.from_scene(render.EvaluatedScene.from_doc(scene))
+    renderer.render_frame_to_target(queue, target, m.project_dir, frame, params, guides_to_draw(guides))?
+    target.texture
+}
+
 priv fn LivePage.draw(mut l: LivePage, m: zonda_ui.Mirror, scene: zonda.doc.EvaluatedScene, guides: Option<GuideOverlayConfig>, mut sh: ui.Window)
     needs { ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { render.RenderError } {
     let lent = sh.lend_gpu()
@@ -217,22 +251,8 @@ priv fn LivePage.draw(mut l: LivePage, m: zonda_ui.Mirror, scene: zonda.doc.Eval
         // Taken out first: a pattern would bind a copy.
         let renderer = std.mem.replace(mut l.renderer, .None) ?? render.SceneRenderer.new()
         let done = try {
-            let _ = renderer.ensure_device(render.DeviceKey { id: gpu.id }, gpu.device)
             l.gpu = lent
-            // At the beginning of each pull too: a font file may have changed on the disk.
-            if !l.on || l.fonts != .Some(m.revision) { let _ = renderer.load_project_fonts(m.project_dir, m.project); l.fonts = .Some(m.revision) }
-            // As large as the daemon's picture, so that both look the same when they are shown smaller.
-            let (w, h) = (scene.output_width, scene.output_height)
-            let fits = l.target is .Some(t) && t.width == w && t.height == h
-            if !fits {
-                let made = renderer.create_render_target(gpu.queue, w, h, render.FORMAT_BGRA8_UNORM)?
-                if !sh.show_texture(LIVE_SLOT, made.texture) { made.close(); fail render.RenderError.InvalidField { field: "texture", reason: "the window doesn't show it" } }
-                if std.mem.replace(mut l.target, .Some(made)) is .Some(held) { let old = held; old.close() }
-            }
-            let .Some(target) = l.target else { fail render.RenderError.DeviceNotInitialized }
-            let params = render.ViewportDrawParams.full_target(w, h, render.FORMAT_BGRA8_UNORM, true)
-            let frame = render.EvaluatedFrame.from_scene(render.EvaluatedScene.from_doc(scene))
-            renderer.render_frame_to_target(gpu.queue, target, m.project_dir, frame, params, guides_to_draw(guides))?
+            let _ = l.render_to_target(mut renderer, render.DeviceKey { id: gpu.id }, gpu.device, gpu.queue, m, scene, guides, true, mut sh)?
         }
         l.renderer = .Some(move renderer)
         done?
@@ -256,19 +276,9 @@ priv fn LivePage.draw(mut l: LivePage, m: zonda_ui.Mirror, scene: zonda.doc.Eval
     }
     let renderer = std.mem.replace(mut l.renderer, .None) ?? render.SceneRenderer.new()
     let done = try {
-        let _ = renderer.ensure_device(og.device_key(), og.device())
-        if !l.on || l.fonts != .Some(m.revision) { let _ = renderer.load_project_fonts(m.project_dir, m.project); l.fonts = .Some(m.revision) }
+        let texture = l.render_to_target(mut renderer, og.device_key(), og.device(), og.queue(), m, scene, guides, false, mut sh)?
         let (w, h) = (scene.output_width, scene.output_height)
-        let fits = l.target is .Some(t) && t.width == w && t.height == h
-        if !fits {
-            let made = renderer.create_render_target(og.queue(), w, h, render.FORMAT_BGRA8_UNORM)?
-            if std.mem.replace(mut l.target, .Some(made)) is .Some(held) { let old = held; old.close() }
-        }
-        let .Some(target) = l.target else { fail render.RenderError.DeviceNotInitialized }
-        let params = render.ViewportDrawParams.full_target(w, h, render.FORMAT_BGRA8_UNORM, true)
-        let frame = render.EvaluatedFrame.from_scene(render.EvaluatedScene.from_doc(scene))
-        renderer.render_frame_to_target(og.queue(), target, m.project_dir, frame, params, guides_to_draw(guides))?
-        let pixels = og.readback_texture_bgra8_premul(target.texture, w, h)?
+        let pixels = og.readback_texture_bgra8_premul(texture, w, h)?
         if !sh.upload_external_premul(LIVE_SLOT, pixels.view_of(), w.to_u64(), h.to_u64()) {
             fail render.RenderError.InvalidField { field: "texture", reason: "the window doesn't show it" }
         }

@@ -73,7 +73,6 @@ pub struct State {
     pub uploaded_image: ui.ImageId = ui.ImageId.none()
     /// Custom/unsupported effect names not drawn on the active page/composition (#209).
     pub skipped_effects: Vec<str> = []
-    pub tx_in_flight: bool = false
     /// The picture of `desk.preview`. Everything else in here is about the project itself, so that it
     /// is all still there when the preview ends. None when nothing is drawn of what the preview shows.
     pub preview_image: ui.ImageId = ui.ImageId.none()
@@ -233,7 +232,29 @@ pub fn State.clear_for_project_switch(mut s: State) {
     s.pending_fallback_reply = .None
     s.dirty_upload = false
     s.skipped_effects.clear()
-    s.tx_in_flight = false
+}
+
+priv fn State.apply_decoded_frame(
+    mut s: State,
+    expected: RenderRequestKey,
+    sha: str,
+    move ovs: Vec<LayerTextOverflow>,
+    move res: Result<zonda.picture.RgbaImageBuffer, str>,
+) {
+    match move res {
+        .Ok(buf) => {
+            s.frame_buffer = .Some(move buf)
+            s.frame_sha256 = .Some(sha.clone())
+            s.rendered_key = .Some(expected.clone())
+            s.rendered_text_overflows = move ovs
+            s.frame_error = .None
+            s.dirty_upload = true
+        }
+        .Err(reason) => {
+            // Preserve the last usable picture if the decoded PNG is unusable.
+            s.frame_error = .Some(reason)
+        }
+    }
 }
 
 /// Resolves any pending `.zonda/cache/qa/` fallback PNG, then uploads or replaces the decoded
@@ -245,20 +266,7 @@ pub fn State.sync_image(mut s: State, mut sh: ui.Window) -> bool needs { ui.Wind
     if std.mem.replace(mut s.pending_fallback_reply, .None) is .Some((expected, reply)) {
         let sha = reply.sha256.clone()
         let ovs = reply.text_overflows.clone()
-        match decode_render_frame_png_with_fallback(reply) {
-            .Ok(buf) => {
-                s.frame_buffer = .Some(move buf)
-                s.frame_sha256 = .Some(sha)
-                s.rendered_key = .Some(expected)
-                s.rendered_text_overflows = move ovs
-                s.frame_error = .None
-                s.dirty_upload = true
-            }
-            .Err(reason) => {
-                // Preserve the last usable picture if the disk fallback is unusable.
-                s.frame_error = .Some(reason)
-            }
-        }
+        s.apply_decoded_frame(expected, sha, move ovs, decode_render_frame_png_with_fallback(reply))
     }
     if s.frame_buffer is .None {
         if !s.uploaded_image.is_none() {
@@ -523,7 +531,6 @@ priv fn trigger_add_page(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Ou
     ) else { return }
 
     s.pending_select_page_id = .Some(new_page_id)
-    s.tx_in_flight = true
     out.ask(.Edit { tag: TAG_ADD_PAGE, transaction: tx_json })
 }
 
@@ -549,7 +556,6 @@ priv fn trigger_reorder_active_page(mut s: State, delta: i64, desk: zonda_ui.Des
         tx_label,
     ) else { return }
 
-    s.tx_in_flight = true
     out.ask(.Edit { tag: TAG_REORDER_PAGE, transaction: tx_json })
 }
 
@@ -624,7 +630,6 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             s.render_in_flight = false
             s.in_flight_seq = .None
             s.pending_fallback_reply = .None
-            s.tx_in_flight = false
             s.pending_select_page_id = .None
         }
         .OverlayChanged { now, .. } => {
@@ -640,7 +645,6 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
                     s.in_flight_seq = .None
                 }
             } else if tag == TAG_ADD_PAGE || tag == TAG_REORDER_PAGE {
-                s.tx_in_flight = false
                 s.pending_select_page_id = .None
             } else if tag == TAG_TRANSFORM_LAYER {
                 s.pending_layer_preview = .None
@@ -664,7 +668,6 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
                     }
                 }
             } else if tag == TAG_ADD_PAGE || tag == TAG_REORDER_PAGE {
-                s.tx_in_flight = false
                 if result is .Err(_) {
                     s.pending_select_page_id = .None
                 }
@@ -708,18 +711,5 @@ priv fn handle_render_frame_reply(mut s: State, body: str, desk: zonda_ui.Desk) 
     }
     let sha = reply.sha256.clone()
     let ovs = reply.text_overflows.clone()
-    match decode_render_frame_png(reply) {
-        .Ok(buf) => {
-            s.frame_buffer = .Some(move buf)
-            s.frame_sha256 = .Some(sha)
-            s.rendered_key = .Some(expected)
-            s.rendered_text_overflows = move ovs
-            s.frame_error = .None
-            s.dirty_upload = true
-        }
-        .Err(reason) => {
-            // Preserve the last usable picture if the decoded PNG is unusable.
-            s.frame_error = .Some(reason)
-        }
-    }
+    s.apply_decoded_frame(expected, sha, move ovs, decode_render_frame_png(reply))
 }

@@ -291,11 +291,11 @@ test "formatting helpers match frozen Rust edge cases" {
     assert format_hex_rgba(zonda.doc.ColorRgba.from_u8(255u8, 128u8, 15u8, 255u8)) == "#FF800F"
     assert format_hex_rgba(zonda.doc.ColorRgba { r: 2.0f32, g: -1.0f32, b: std.f32.NAN, a: 1.0f32 }) == "#FF0000"
 
-    // format_timecode (exact integer arithmetic)
-    assert format_timecode(zonda.time.ZERO) == "00:00:00.000"
-    assert format_timecode(zonda.time.Ticks.new(-100i64)) == "00:00:00.000"
-    assert format_timecode(zonda.time.Ticks.new(zonda.time.TICKS_PER_SECOND)) == "00:00:01.000"
-    assert format_timecode(zonda.time.Ticks.new(zonda.time.TICKS_PER_SECOND * 3661i64 + zonda.time.TICKS_PER_SECOND / 2i64)) == "01:01:01.500"
+    // format_timecode (delegated to canonical player.format_timecode)
+    assert zonda_ui.panels.player.format_timecode(zonda.time.ZERO) == "00:00:00.000"
+    assert zonda_ui.panels.player.format_timecode(zonda.time.Ticks.new(-100i64)) == "00:00:00.000"
+    assert zonda_ui.panels.player.format_timecode(zonda.time.Ticks.new(zonda.time.TICKS_PER_SECOND)) == "00:00:01.000"
+    assert zonda_ui.panels.player.format_timecode(zonda.time.Ticks.new(zonda.time.TICKS_PER_SECOND * 3661i64 + zonda.time.TICKS_PER_SECOND / 2i64)) == "01:01:01.500"
 
     // format_frame_rate
     assert format_frame_rate(zonda.time.FrameRate { num: 30u32, den: 1u32 }) == "30"
@@ -450,33 +450,64 @@ test "detect_text_layer_overflow respects variable bindings, spaced layer ids, v
     })
 
     // Bound long text with spaced layer_id overflows max_width
-    let .Some(ov1) = detect_text_layer_overflow(project, page, l_bound_text, l_bound_text.transform) else {
+    let .Some(ov1) = detect_text_layer_overflow_with(project, .None, page, l_bound_text, l_bound_text.transform, { text, _l, st => estimate_text_natural_size(text, st) }) else {
         assert false; return
     }
     assert ov1.overflow_x_px > 0.0f32
 
     // Bound large font_size overflows max_width
-    let .Some(ov2) = detect_text_layer_overflow(project, page, l_bound_size, l_bound_size.transform) else {
+    let .Some(ov2) = detect_text_layer_overflow_with(project, .None, page, l_bound_size, l_bound_size.transform, { text, _l, st => estimate_text_natural_size(text, st) }) else {
         assert false; return
     }
     assert ov2.overflow_x_px > 0.0f32
 
     // Opacity bound to 0.0 is skipped (no overflow)
-    assert detect_text_layer_overflow(project, page, l_bound_zero, l_bound_zero.transform) is .None
+    assert detect_text_layer_overflow_with(project, .None, page, l_bound_zero, l_bound_zero.transform, { text, _l, st => estimate_text_natural_size(text, st) }) is .None
 
     // Short text fits cleanly
-    assert detect_text_layer_overflow(project, page, l_fits, l_fits.transform) is .None
+    assert detect_text_layer_overflow_with(project, .None, page, l_fits, l_fits.transform, { text, _l, st => estimate_text_natural_size(text, st) }) is .None
 
     // Hidden layer is skipped
-    assert detect_text_layer_overflow(project, page, l_hidden, l_hidden.transform) is .None
+    assert detect_text_layer_overflow_with(project, .None, page, l_hidden, l_hidden.transform, { text, _l, st => estimate_text_natural_size(text, st) }) is .None
 
     // Zero scale or NaN transform rejected safely
-    assert detect_text_layer_overflow(
+    assert detect_text_layer_overflow_with(
         project,
+        .None,
         page,
         l_bound_text,
         zonda.doc.Transform2D { scale_x: 0.0f32, ..l_bound_text.transform },
+        { text, _l, st => estimate_text_natural_size(text, st) },
     ) is .None
+
+    // Valid zonda.doc layer IDs containing ".." (e.g. "hero..title") or >1024 bytes still detect
+    // overflow on both inspector and canvas paths instead of failing diagnostics layer-ID validation.
+    for special_id in ["hero..title", "x".repeat(1100)] {
+        let l_special = make_text_layer(special_id, "SUPERLONGUNBREAKABLETEXTTHATOVERFLOWS", true, base_style)
+        let .Some(ov_insp) = detect_text_layer_overflow_with(
+            project,
+            .Some("comp-1"),
+            page,
+            l_special,
+            l_special.transform,
+            { text, _l, st => estimate_text_natural_size(text, st) },
+        ) else {
+            assert false; return
+        }
+        assert ov_insp.overflow_x_px > 0.0f32
+        let .Some(eval_canvas) = zonda_ui.panels.canvas.evaluate_single_text_layer_overflow_with_measurer(
+            project,
+            .Some("comp-1"),
+            page,
+            l_special,
+            l_special.transform,
+            .None,
+            { span, st => zonda_ui.panels.canvas.measure_span_fallback(span, st.font_size, st.font_weight) },
+        ) else {
+            assert false; return
+        }
+        assert eval_canvas.overflow is .Some(ov_c) && ov_c.overflow_x_px > 0.0f32
+    }
 }
 
 test "text layer inspector script edits emit exact Rust-parity Transaction JSON for every control" {
@@ -787,22 +818,19 @@ test "image layer inspector remove background lifecycle and project/disconnect c
     assert !s.app.panels.inspector.matte_start_in_flight
     assert s.app.panels.inspector.has_active_matte_segment_job()
 
-    // Disconnect clears stale jobs and preview transform so Remove Background is never stuck.
-    s.app.panels.inspector.preview_transform = .Some(("layer-img", zonda.doc.Transform2D { x: 50.0f32, ..zonda.doc.Transform2D.identity() }))
+    // Disconnect clears stale jobs so Remove Background is never stuck.
     s.app.take_in(.Disconnected { reason: "offline" })
     assert !s.app.panels.inspector.has_active_matte_segment_job()
-    assert s.app.panels.inspector.preview_transform is .None
 }
 
 test "project switch clears selected layer and inspector transient state" {
     let s = make_stage("en", true)?
     s.app.desk.layout.selection.selected_layer_id = .Some("layer-text")
     s.app.panels.inspector.matte_start_in_flight = true
-    s.app.panels.inspector.preview_transform = .Some(("layer-text", zonda.doc.Transform2D { x: 99.0f32, ..zonda.doc.Transform2D.identity() }))
     s.app.panels.inspector.more = true
     s.scene.invalidate()
     s.pass(0.1)
-    assert text_inside(s.tree(), "inspector-pos-x-value") == "99 px"
+    assert text_inside(s.tree(), "inspector-pos-x-value") == "540 px"
 
     // Open a different project -> shell clears selected_layer_id and broadcasts ProjectChanged.
     let proj2 = zonda.doc.Project.from_json_str(RICH_PROJECT_JSON)?
@@ -822,7 +850,6 @@ test "project switch clears selected layer and inspector transient state" {
     s.app.take_in(.Opened(move pic2))
     assert s.app.desk.layout.selection.selected_layer_id is .None
     assert !s.app.panels.inspector.matte_start_in_flight
-    assert s.app.panels.inspector.preview_transform is .None
     s.scene.invalidate()
     s.pass(0.1)
     assert s.tree().find("inspector-layer-section") is .None
