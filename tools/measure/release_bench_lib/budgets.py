@@ -79,7 +79,10 @@ def _is_valid_number(value: Any) -> bool:
         return False
     if not isinstance(value, (int, float)):
         return False
-    return math.isfinite(float(value))
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
 
 
 def _check_op(value: float, op: str, limit: float | None) -> bool:
@@ -395,13 +398,20 @@ def _fmt_spread(summary: Any, unit: str) -> str:
     return f"{med} {unit} [{lo}–{hi}, spread {sp_str}]"
 
 
+def _fmt_float(value: Any, fmt: str = ".2f") -> str:
+    if not _is_valid_number(value):
+        return "n/a"
+    return format(float(value), fmt)
+
+
 def render_markdown(report: dict[str, Any], evaluation: dict[str, Any]) -> str:
     raw_hw = report.get("hardware") if isinstance(report, dict) else None
     hw = raw_hw if isinstance(raw_hw, dict) else {}
     raw_gpu = hw.get("primary_gpu")
     gpu = raw_gpu if isinstance(raw_gpu, dict) else {}
     verdict = "PASS" if evaluation["passed"] else "FAIL"
-    reg_limit = float(evaluation.get("regression_limit_pct", REGRESSION_LIMIT_PCT))
+    raw_reg_limit = evaluation.get("regression_limit_pct", REGRESSION_LIMIT_PCT)
+    reg_limit = float(raw_reg_limit) if _is_valid_number(raw_reg_limit) else REGRESSION_LIMIT_PCT
 
     lines = [
         f"# Zonda Release Performance Benchmark Report — **{verdict}**",
@@ -409,7 +419,7 @@ def render_markdown(report: dict[str, Any], evaluation: dict[str, Any]) -> str:
         f"- **Timestamp (UTC):** `{report.get('timestamp_utc', '')}`",
         f"- **Git commit:** `{report.get('git_sha', 'unknown')}` (dirty: `{report.get('git_dirty', False)}`)",
         f"- **Repeats per benchmark:** `{report.get('repeat', 0)}`",
-        f"- **Host load (1m avg at start / end):** `{report.get('host_load_start', 0.0):.2f}` / `{report.get('host_load_end', 0.0):.2f}`",
+        f"- **Host load (1m avg at start / end):** `{_fmt_float(report.get('host_load_start', 0.0))}` / `{_fmt_float(report.get('host_load_end', 0.0))}`",
         f"- **Baseline status:** `{evaluation.get('baseline_status')}`"
         + (f" (`{evaluation.get('baseline_path')}`)" if evaluation.get("baseline_path") else ""),
         "",

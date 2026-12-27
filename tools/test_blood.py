@@ -7,9 +7,9 @@ import difflib
 import hashlib
 import importlib.util
 import io
-import os
 import pathlib
 import re
+import shlex
 import stat
 import sys
 import tarfile
@@ -82,7 +82,7 @@ class BloodPyHarfBuzzTests(unittest.TestCase):
             fake_clang = tmp / "fake-clang"
             fake_clang.write_text(
                 "#!/bin/sh\n"
-                f"printf '%s\\n' \"$@\" > {str(cc_log)!r}\n"
+                f"printf '%s\\n' \"$@\" > {shlex.quote(str(cc_log))}\n"
                 "out=''\n"
                 "while [ $# -gt 0 ]; do\n"
                 "  if [ \"$1\" = '-o' ]; then out=\"$2\"; shift 2; continue; fi\n"
@@ -171,6 +171,58 @@ class BloodPyApplyPatchTests(unittest.TestCase):
             ["l2\n", "l3\n", "added_after_3\n", "l4\n", "l5\n", "added_at_end\n"],
             context=0,
         )
+
+    def test_pure_insertion_into_empty_file_preserves_trailing_newline(self) -> None:
+        blood_py = _load_blood_py()
+        with tempfile.TemporaryDirectory(prefix="zonda-test-patch-empty-") as td:
+            root = pathlib.Path(td)
+            target = root / "empty.txt"
+            patch_file = root / "empty.patch"
+            target.write_bytes(b"")
+            patch_file.write_text(
+                "--- a/empty.txt\n"
+                "+++ b/empty.txt\n"
+                "@@ -0,0 +1,2 @@\n"
+                "+alpha\n"
+                "+beta\n",
+                encoding="utf-8",
+            )
+            blood_py._apply_patch(root, patch_file)
+            self.assertEqual(target.read_bytes(), b"alpha\nbeta\n")
+
+    def test_patch_adding_or_removing_trailing_newline(self) -> None:
+        blood_py = _load_blood_py()
+        with tempfile.TemporaryDirectory(prefix="zonda-test-patch-nl-") as td:
+            root = pathlib.Path(td)
+            target = root / "nl.txt"
+            patch_file = root / "nl.patch"
+
+            # Add trailing newline to a file lacking one.
+            target.write_bytes(b"first\nsecond")
+            patch_file.write_text(
+                "--- a/nl.txt\n"
+                "+++ b/nl.txt\n"
+                "@@ -2 +2 @@\n"
+                "-second\n"
+                "\\ No newline at end of file\n"
+                "+second\n",
+                encoding="utf-8",
+            )
+            blood_py._apply_patch(root, patch_file)
+            self.assertEqual(target.read_bytes(), b"first\nsecond\n")
+
+            # Remove trailing newline from a file having one.
+            patch_file.write_text(
+                "--- a/nl.txt\n"
+                "+++ b/nl.txt\n"
+                "@@ -2 +2 @@\n"
+                "-second\n"
+                "+second\n"
+                "\\ No newline at end of file\n",
+                encoding="utf-8",
+            )
+            blood_py._apply_patch(root, patch_file)
+            self.assertEqual(target.read_bytes(), b"first\nsecond")
 
 
 if __name__ == "__main__":

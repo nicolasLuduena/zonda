@@ -5,11 +5,13 @@ from __future__ import annotations
 
 import os
 import pathlib
+import shlex
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -51,8 +53,16 @@ class ScreenRecorderTests(unittest.TestCase):
         path.chmod(path.stat().st_mode | stat.S_IXUSR)
         return path
 
-    def _run_recorder_scenario(self, ffmpeg_body: str, *, with_audio: bool = False):
-        with tempfile.TemporaryDirectory(prefix="zonda-test-rec-") as td:
+    def _run_recorder_scenario(
+        self,
+        ffmpeg_body: str,
+        *,
+        cap_body: str | None = None,
+        with_audio: bool = False,
+        ff_stop_timeout: float = 10.0,
+        record_wait_s: float = 0.0,
+    ):
+        with tempfile.TemporaryDirectory(prefix="zonda-test-rec ") as td:
             tmp = pathlib.Path(td)
             fake_bin = tmp / "bin"
             fake_bin.mkdir()
@@ -60,19 +70,24 @@ class ScreenRecorderTests(unittest.TestCase):
             # Fake desk-capture emits a few raw bytes and exits cleanly on SIGTERM.
             fake_cap = self._make_script(
                 fake_bin / "fake-capture",
-                "#!/bin/sh\n"
-                "trap 'exit 0' TERM INT\n"
-                "printf '0123456789abcdef'\n"
-                "while :; do sleep 0.05; done\n",
+                cap_body
+                if cap_body is not None
+                else (
+                    "#!/bin/sh\n"
+                    "trap 'exit 0' TERM INT\n"
+                    "printf '0123456789abcdef'\n"
+                    "while :; do sleep 0.05; done\n"
+                ),
             )
             self._make_script(fake_bin / "ffmpeg", ffmpeg_body)
 
-            # Fake pw-record if audio recording is enabled (records that it stopped cleanly).
+            # Fake pw-record if audio recording is enabled (safe even with spaces in TMPDIR).
             audio_stopped = tmp / "audio_stopped"
             self._make_script(
                 fake_bin / "pw-record",
                 "#!/bin/sh\n"
-                f"trap 'echo stopped > {str(audio_stopped)!r}; exit 0' INT TERM\n"
+                f"OUT={shlex.quote(str(audio_stopped))}\n"
+                "trap 'echo stopped > \"$OUT\"; exit 0' INT TERM\n"
                 "while :; do sleep 0.05; done\n",
             )
 
@@ -91,9 +106,12 @@ class ScreenRecorderTests(unittest.TestCase):
                 fps=10,
                 target="screen",
             )
+            rec._ff_stop_timeout = ff_stop_timeout
             with mock.patch.object(observe, "capture_bin", return_value=fake_cap):
                 with mock.patch.dict(os.environ, {"PATH": env["PATH"]}):
                     rec.start()
+                    if record_wait_s > 0:
+                        time.sleep(record_wait_s)
                     try:
                         result = rec.stop()
                     except Exception as exc:
@@ -133,6 +151,61 @@ class ScreenRecorderTests(unittest.TestCase):
         )
         self.assertIsNone(exc, f"unexpected error: {exc}")
         self.assertIsInstance(result, dict)
+
+    def test_stop_raises_on_capture_nonzero_exit(self) -> None:
+        result, exc, audio_stopped = self._run_recorder_scenario(
+            "#!/bin/sh\ncat >/dev/null\nexit 0\n",
+            cap_body="#!/bin/sh\necho 'capture fatal: missing output' >&2\nexit 1\n",
+            with_audio=True,
+            record_wait_s=0.1,
+        )
+        self.assertIsNone(result)
+        self.assertIsInstance(exc, RuntimeError)
+        self.assertIn("capture fatal: missing output", str(exc))
+        self.assertTrue(audio_stopped, "AudioRecorder must be stopped when desk-capture fails")
+
+    def test_stop_no_deadlock_when_capture_streams_while_ffmpeg_floods_stderr(self) -> None:
+        # Capture continuously writes >128 KiB to stdout while ffmpeg floods >150 KiB to stderr
+        # and reads stdin; must stop cleanly without hitting the 3s SIGKILL fallback.
+        t0 = time.monotonic()
+        result, exc, _ = self._run_recorder_scenario(
+            "#!/bin/sh\n"
+            "python3 -c 'import sys; sys.stderr.write(\"F\" * 160000 + \"\\n\"); sys.stderr.flush(); sys.stdin.buffer.read()'\n"
+            "exit 0\n",
+            cap_body=(
+                "#!/bin/sh\n"
+                "exec python3 -c '"
+                "import signal, sys, time; "
+                "run = [True]; "
+                "signal.signal(signal.SIGTERM, lambda *_: run.__setitem__(0, False)); "
+                "chunk = b\"A\" * 16384\n"
+                "while run[0]:\n"
+                "  try:\n"
+                "    sys.stdout.buffer.write(chunk); sys.stdout.buffer.flush(); time.sleep(0.01)\n"
+                "  except BrokenPipeError:\n"
+                "    break\n"
+                "'\n"
+            ),
+            record_wait_s=0.15,
+        )
+        elapsed = time.monotonic() - t0
+        self.assertIsNone(exc, f"unexpected error: {exc}")
+        self.assertIsInstance(result, dict)
+        self.assertLess(elapsed, 2.5, f"expected clean fast stop without 3s SIGKILL stall, took {elapsed:.2f}s")
+
+    def test_stop_kills_ffmpeg_on_timeout_and_stops_audio(self) -> None:
+        result, exc, audio_stopped = self._run_recorder_scenario(
+            "#!/bin/sh\n"
+            "echo 'ffmpeg hung here' >&2\n"
+            "exec sleep 30\n",
+            with_audio=True,
+            ff_stop_timeout=0.25,
+        )
+        self.assertIsNone(result)
+        self.assertIsInstance(exc, RuntimeError)
+        self.assertIn("timed out", str(exc))
+        self.assertIn("ffmpeg hung here", str(exc))
+        self.assertTrue(audio_stopped, "AudioRecorder must be stopped when ffmpeg times out")
 
 
 class DeskBeepProbeCTests(unittest.TestCase):
@@ -193,6 +266,36 @@ int main(void) {
     long long expected_delay_ns = (long long)(((__int128)10000000000LL * 1000000000LL) / 48000);
     long long expected_buf_ns = (256LL * 1000000000LL) / 48000LL;
     assert(first == t.now - expected_buf_ns - expected_delay_ns);
+
+    // Out-of-range result that overflows signed 64-bit `long long` must return 0 (no silent wrap).
+    t.now = LLONG_MAX;
+    t.delay = -1000000000000LL;
+    t.rate.num = 1;
+    t.rate.denom = 1;
+    assert(desk_beep_compute_first_ns(&t, 0, &first) == 0);
+
+    // Direct test of buffer processing guard: time_rc != 0 with garbage pw_time must emit nothing.
+    struct pw_time garbage_t;
+    memset(&garbage_t, 0xA5, sizeof garbage_t);
+    float samples[4] = { 0.5f, 0.5f, 0.5f, 0.5f };
+    long q = 1 << 20;
+    FILE *memf = tmpfile();
+    assert(memf != NULL);
+    assert(desk_beep_process_buffer(&garbage_t, -1, (const uint8_t *)samples, sizeof samples, 0, sizeof samples, 0.02f, &q, memf) == 0);
+    assert(ftell(memf) == 0);
+
+    // Out-of-bounds chunk->offset > maxsize must return 0 without reading past buffer.
+    t.now = 1000000000LL;
+    t.delay = 0;
+    t.rate.num = 1;
+    t.rate.denom = 48000;
+    assert(desk_beep_process_buffer(&t, 0, (const uint8_t *)samples, sizeof samples, 64, sizeof samples, 0.02f, &q, memf) == 0);
+    assert(ftell(memf) == 0);
+
+    // Valid time_rc == 0 with chunk->size > maxsize clamps safely and emits one beep line.
+    assert(desk_beep_process_buffer(&t, 0, (const uint8_t *)samples, sizeof samples, 0, 99999, 0.02f, &q, memf) == 1);
+    assert(ftell(memf) > 0);
+    fclose(memf);
     return 0;
 }
 """
@@ -206,7 +309,9 @@ int main(void) {
                 cc, "-O1", "-Wall", "-Wextra", "-Werror",
                 f"-I{HERE}", str(src), *flags, "-lm", "-o", str(bin_path),
             ]
-            if _supports_sanitizer("-fsanitize=undefined"):
+            if _supports_sanitizer("-fsanitize=address,undefined"):
+                cmd.insert(1, "-fsanitize=address,undefined")
+            elif _supports_sanitizer("-fsanitize=undefined"):
                 cmd.insert(1, "-fsanitize=undefined")
             r = subprocess.run(cmd, capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, f"compile failed:\n{r.stderr}")
@@ -288,9 +393,29 @@ int main(void) {
     assert(watch_raw_frame_step(&st, &fs4, &prev_ns, &luma, &changed) == 0);
     assert(changed == 1.0);
 
-    // Frame 6: invalid/overflowing dimensions must fail cleanly.
-    struct FrameState fs_bad = { .fmt = WL_SHM_FORMAT_XRGB8888, .w = 0, .h = 8, .stride = 0, .buf = &shm4 };
-    assert(watch_raw_frame_step(&st, &fs_bad, &prev_ns, &luma, &changed) != 0);
+    // Frame 6: invalid/overflowing dimensions and out-of-bounds shm buffer/stride must fail cleanly (no ASan over-read).
+    struct FrameState fs_zero = { .fmt = WL_SHM_FORMAT_XRGB8888, .w = 0, .h = 8, .stride = 0, .buf = &shm4 };
+    assert(watch_raw_frame_step(&st, &fs_zero, &prev_ns, &luma, &changed) != 0);
+
+    struct FrameState fs_null_buf = { .fmt = WL_SHM_FORMAT_XRGB8888, .w = 4, .h = 4, .stride = 16, .buf = NULL };
+    assert(watch_raw_frame_step(&st, &fs_null_buf, &prev_ns, &luma, &changed) != 0);
+
+    struct ShmBuf shm_null_data = { .data = NULL, .size = 64, .fmt = WL_SHM_FORMAT_XRGB8888, .w = 4, .h = 4, .stride = 16 };
+    struct FrameState fs_null_data = { .fmt = WL_SHM_FORMAT_XRGB8888, .w = 4, .h = 4, .stride = 16, .buf = &shm_null_data };
+    assert(watch_raw_frame_step(&st, &fs_null_data, &prev_ns, &luma, &changed) != 0);
+
+    // Undersized stride (< w * 4) must be rejected before convert_to_rgb24 reads row[4*x+2].
+    struct FrameState fs_short_stride = { .fmt = WL_SHM_FORMAT_XRGB8888, .w = 4, .h = 4, .stride = 8, .buf = &shm4 };
+    assert(watch_raw_frame_step(&st, &fs_short_stride, &prev_ns, &luma, &changed) != 0);
+
+    // Undersized buffer (h * stride > buf->size) must be rejected before reading past heap buffer.
+    uint8_t *small_heap = malloc(16);
+    assert(small_heap != NULL);
+    memset(small_heap, 0, 16);
+    struct ShmBuf shm_small = { .data = small_heap, .size = 16, .fmt = WL_SHM_FORMAT_XRGB8888, .w = 4, .h = 4, .stride = 16 };
+    struct FrameState fs_small_buf = { .fmt = WL_SHM_FORMAT_XRGB8888, .w = 4, .h = 4, .stride = 16, .buf = &shm_small };
+    assert(watch_raw_frame_step(&st, &fs_small_buf, &prev_ns, &luma, &changed) != 0);
+    free(small_heap);
 
     watch_raw_state_free(&st);
     return 0;

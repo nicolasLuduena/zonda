@@ -291,9 +291,28 @@ static void watch_raw_state_free(struct WatchRawState *st) {
     memset(st, 0, sizeof *st);
 }
 
+static int frame_buf_valid(const struct FrameState *fs) {
+    if (!fs || !fs->buf || !fs->buf->data) return 0;
+    size_t w = fs->w;
+    size_t h = fs->h;
+    size_t stride = fs->stride;
+    if (w == 0 || h == 0) return 0;
+    if (w > SIZE_MAX / 4) return 0;
+    size_t min_stride = w * 4;
+    if (stride < min_stride) return 0;
+    if (h > SIZE_MAX / stride) return 0;
+    if (h * stride > fs->buf->size) return 0;
+    return 1;
+}
+
 static int watch_raw_frame_step(struct WatchRawState *st, const struct FrameState *fs,
                                 uint64_t *prev_ns, double *out_luma, double *out_changed) {
-    if (fs->w == 0 || fs->h == 0 || (size_t)fs->w > SIZE_MAX / 3 / (size_t)fs->h) {
+    if (!frame_buf_valid(fs)) {
+        fprintf(stderr, "desk-capture: invalid frame buffer or dimensions (%ux%u, stride=%u)\n",
+                fs ? fs->w : 0, fs ? fs->h : 0, fs ? fs->stride : 0);
+        return -1;
+    }
+    if ((size_t)fs->w > SIZE_MAX / 3 / (size_t)fs->h) {
         fprintf(stderr, "desk-capture: invalid frame dimensions %ux%u\n", fs->w, fs->h);
         return -1;
     }
@@ -356,8 +375,13 @@ int main(int argc, char **argv) {
                         "       desk-capture watch [--frames-out PATH] [--raw-stdout] [--damage] [--fps N] [--duration SEC] [--region X,Y,W,H] [--cursor]\n");
         return 2;
     }
-    signal(SIGTERM, on_sig);
-    signal(SIGINT, on_sig);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_sig;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; // no SA_RESTART so blocking stdout write() exits cleanly on SIGTERM/SIGINT
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
 
     const char *mode = argv[1];
@@ -411,7 +435,14 @@ int main(int argc, char **argv) {
             fprintf(stderr, "desk-capture: frame grab failed\n");
             return 1;
         }
-        size_t nbytes = (size_t)fs.w * fs.h * 3;
+        if (!frame_buf_valid(&fs) || (size_t)fs.w > SIZE_MAX / 3 / (size_t)fs.h) {
+            fprintf(stderr, "desk-capture: invalid frame buffer or dimensions (%ux%u, stride=%u)\n",
+                    fs.w, fs.h, fs.stride);
+            shm_free(&cap.cache);
+            wl_display_disconnect(cap.dpy);
+            return 1;
+        }
+        size_t nbytes = (size_t)fs.w * (size_t)fs.h * 3;
         uint8_t *rgb = malloc(nbytes);
         if (!rgb) return 1;
         convert_to_rgb24(&fs, rgb);

@@ -9,6 +9,7 @@ import json
 import math
 import os
 import pathlib
+import shlex
 import shutil
 import stat
 import subprocess
@@ -410,6 +411,23 @@ class BudgetsAndComparisonTests(unittest.TestCase):
         self.assertIn("`p99_ms`: 2.15 ms [2.1–2.25, spread n/a]", md_partial)
         self.assertIn("`p99_ms`: 3.3 ms [3.2–3.4, spread n/a]", md_partial)
 
+        # Huge JSON integer (10**400 overflows float()) and null/non-numeric host_load must fail closed without raising.
+        huge = 10**400
+        rep_huge = _make_passing_report()
+        rep_huge["host_load_start"] = None
+        rep_huge["host_load_end"] = "not-a-float"
+        rep_huge["benchmarks"]["cold_start"]["metrics"]["first_frame_ms"] = {
+            "median": huge,
+            "min": huge,
+            "max": huge,
+            "spread_pct": huge,
+        }
+        ev_huge = budgets.evaluate_report(rep_huge, None)
+        self.assertFalse(ev_huge["passed"])
+        md_huge = budgets.render_markdown(rep_huge, ev_huge)
+        self.assertIn("`n/a` / `n/a`", md_huge)
+        self.assertIn("`first_frame_ms`: n/a", md_huge)
+
     def test_fails_when_any_budget_broken_without_baseline(self) -> None:
         r1 = _make_passing_report()
         r1["benchmarks"]["cold_start"]["metrics"]["first_frame_ms"] = stats.summarize_runs([505.0, 510.0, 512.0])
@@ -691,7 +709,7 @@ class MeasureScriptsAndParityTests(unittest.TestCase):
         build_bin.write_text(
             "#!/bin/sh\n"
             "set -eu\n"
-            f"printf '%s\\n' \"$*\" >> {str(build_log)!r}\n"
+            f"printf '%s\\n' \"$*\" >> {shlex.quote(str(build_log))}\n"
             "entry=\"$1\"; shift\n"
             "out=''\n"
             "while [ $# -gt 0 ]; do\n"
@@ -764,7 +782,7 @@ class MeasureScriptsAndParityTests(unittest.TestCase):
                     "  if [ \"$1\" = '-o' ]; then out=\"$2\"; shift 2; continue; fi\n"
                     "  shift\n"
                     "done\n"
-                    "printf '#!/bin/sh\\nsleep 5\\n' > \"$out\"\n"
+                    "printf '#!/bin/sh\\nexec sleep 5\\n' > \"$out\"\n"
                     "chmod +x \"$out\"\n",
                 ),
             ):
@@ -796,6 +814,27 @@ class MeasureScriptsAndParityTests(unittest.TestCase):
             self.assertNotIn("FileNotFoundError", r_sync.stderr)
             self.assertNotIn("Traceback", r_sync.stderr)
             self.assertTrue((repo / "out" / "player_check").is_file())
+
+            # Running bench/sync/latency must not leave untracked __pycache__ in tools/measure.
+            self.assertFalse((measure_dir / "__pycache__").exists(), "bench/sync/latency wrote __pycache__")
+
+    def test_player_check_override_resolves_relative_path(self) -> None:
+        import _player_bin  # type: ignore
+
+        with tempfile.TemporaryDirectory(prefix="zonda-player-override-") as td:
+            tmp = pathlib.Path(td)
+            stub = tmp / "my_player_check"
+            stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
+            orig_cwd = os.getcwd()
+            try:
+                os.chdir(tmp)
+                with mock.patch.dict(os.environ, {"ZONDA_PLAYER_CHECK_BIN": "my_player_check"}):
+                    resolved = _player_bin.ensure_player_check(HERE.parent.parent)
+            finally:
+                os.chdir(orig_cwd)
+            self.assertTrue(resolved.is_absolute(), f"expected absolute path, got {resolved}")
+            self.assertEqual(resolved, stub.resolve())
 
     def test_verify_parity_uses_existing_harness_fixtures_path(self) -> None:
         repo_root = HERE.parent.parent

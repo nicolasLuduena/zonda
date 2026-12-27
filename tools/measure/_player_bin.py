@@ -11,7 +11,7 @@ def ensure_player_check(repo_root: pathlib.Path) -> pathlib.Path:
     """Return an executable `player_check` binary, building it via `tools/build-bin` if needed."""
     override = os.environ.get("ZONDA_PLAYER_CHECK_BIN")
     if override:
-        path = pathlib.Path(override)
+        path = pathlib.Path(override).resolve()
         if not (path.is_file() and os.access(path, os.X_OK)):
             raise FileNotFoundError(f"ZONDA_PLAYER_CHECK_BIN is not an executable file: {path}")
         return path
