@@ -606,13 +606,19 @@ priv fn by_source(move clips: Vec<PlacedClip>) -> ClipsBySource {
     ClipsBySource { clips: move clips, reach: move reach, earliest }
 }
 
-/// The clip that shows `tick`, the first on the timeline when several do.
-fn ClipsBySource.at(s: ClipsBySource, tick: zonda.time.Ticks) -> Option<PlacedClip> {
+/// How many of the clips begin at `tick` or before it.
+priv fn ClipsBySource.begun(s: ClipsBySource, tick: zonda.time.Ticks) -> u64 {
     let (low, high) = (0u64, s.clips.len())
     while low < high {
         let mid = low + (high - low) / 2
         if s.clips[mid].source_in <= tick { low = mid + 1 } else { high = mid }
     }
+    low
+}
+
+/// The clip that shows `tick`, the first on the timeline when several do.
+fn ClipsBySource.at(s: ClipsBySource, tick: zonda.time.Ticks) -> Option<PlacedClip> {
+    let low = s.begun(tick)
     let found: Option<PlacedClip> = .None
     while low > 0 && s.reach[low - 1] > tick {
         low -= 1
@@ -620,6 +626,24 @@ fn ClipsBySource.at(s: ClipsBySource, tick: zonda.time.Ticks) -> Option<PlacedCl
         if tick < clip.source_out && (found is .None || found is .Some(f) && clip.plays.start < f.plays.start) { found = .Some(clip) }
     }
     found
+}
+
+/// Whether clips at the usual speed show all from `from` to `to`, each tick `shift` later on the timeline.
+fn ClipsBySource.plays_all(s: ClipsBySource, from: zonda.time.Ticks, to: zonda.time.Ticks, shift: zonda.time.Ticks) -> bool {
+    let at = from
+    while at < to {
+        let next = at
+        let low = s.begun(at)
+        while low > 0 && s.reach[low - 1] > next {
+            low -= 1
+            let clip = s.clips[low]
+            if clip.source_out <= next || clip.rate.num() != clip.rate.den() { continue }
+            if (try clip.plays.start.checked_sub(clip.source_in)) == .Ok(shift) { next = clip.source_out }
+        }
+        if next == at { return false }
+        at = next
+    }
+    true
 }
 
 /// Where the words of a transcript are on the timeline. Its captions say it first: a cut moves them along with
@@ -636,9 +660,9 @@ struct PlacedWord {
     end: zonda.time.Ticks
     /// What to add to a tick of the transcript to get there.
     offset: zonda.time.Ticks
-    /// How much of the media was cut before the word. None when a caption says where it is.
-    cut_before: Option<zonda.time.Ticks>
-    /// A clip at the usual speed shows it. Else a cut can't take it, or it was trimmed away.
+    /// A caption says where it is, not the media.
+    by_caption: bool
+    /// A clip at the usual speed shows its start. Else a cut can't take it, or it was trimmed away.
     can_cut: bool
 }
 
@@ -679,9 +703,11 @@ fn TranscriptPlacement.of(
 /// Where the ticks from `start` to `end` of the transcript are, which no cut lies between. Without any clip
 /// that says so, the transcript starts with the timeline.
 fn TranscriptPlacement.find(p: TranscriptPlacement, start: zonda.time.Ticks, end: zonda.time.Ticks) -> PlacedWord {
-    let plain = PlacedWord { start, end, offset: zonda.time.ZERO, cut_before: .None, can_cut: true }
-    let in_media = (try zonda.proto.expand_tick_across_removed_ranges(start, p.cut))
+    let in_media = try zonda.proto.expand_tick_across_removed_ranges(start, p.cut)
+    // Cuts that lead out of time say nothing about where the word is, so none may follow them.
+    let is_known = in_media is .Ok(_)
     let source = match in_media { .Ok(tick) => tick, .Err(_) => start }
+    let plain = PlacedWord { start, end, offset: zonda.time.ZERO, by_caption: false, can_cut: is_known }
     let (clip, from, is_caption, is_shown) = if p.captions.at(start) is .Some(c) { (c, start, true, true) }
         else if p.media.at(source) is .Some(c) { (c, source, false, true) }
         else if p.captions.earliest is .Some(c) { (c, start, true, false) }
@@ -693,45 +719,51 @@ fn TranscriptPlacement.find(p: TranscriptPlacement, start: zonda.time.Ticks, end
             start: at,
             end: clip.on_timeline(from.checked_add(end.checked_sub(start)?)?)?,
             offset: at.checked_sub(start)?,
-            cut_before: if is_caption { .None } else { .Some(from.checked_sub(start)?) },
-            can_cut: is_shown && clip.rate.num() == clip.rate.den(),
+            by_caption: is_caption,
+            can_cut: is_known && is_shown && clip.rate.num() == clip.rate.den(),
         }
     } catch { _ => PlacedWord { can_cut: false, ..plain } }
 }
 
 /// Whether taking the words from `first` to `last` out at `offset` takes what is said there and nothing else.
 fn TranscriptPlacement.can_cut(p: TranscriptPlacement, words: Vec<zonda.doc.TranscriptWord>, first: u64, last: u64, offset: zonda.time.Ticks) -> bool {
+    if (try zonda.proto.expand_tick_across_removed_ranges(words[last].end, p.cut)) is .Err(_) { return false }
     if p.captions.clips.is_empty() && p.media.clips.is_empty() { return true }
-    // Media has to play all through words that follow each other, pauses included. After an earlier cut
-    // it goes on elsewhere in the media, and with it a new stretch begins.
-    let stretch: Option<(zonda.time.TimeRange, zonda.time.Ticks)> = .None
+    // Captions may leave out the pauses. Media has to play all through them, so words that it places are
+    // looked at together, with the pauses around them.
+    let stretch: Option<(zonda.time.Ticks, zonda.time.Ticks)> = .None
     for i in first..=last {
-        let word = p.find(words[i].start, words[i].end)
+        let (start, end) = (words[i].start, words[i].end)
+        let word = p.find(start, end)
         if !word.can_cut || word.offset != offset { return false }
-        let here = zonda.time.TimeRange { start: word.start, end: word.end }
-        if stretch is .Some((range, before)) {
-            if word.cut_before == .Some(before) { stretch = .Some((zonda.time.TimeRange { start: range.start, end: here.end }, before)); continue }
-            if !p.is_filled(range, offset, before) { return false }
+        if word.by_caption {
+            if !p.captions.plays_all(start, end, offset) { return false }
+            if stretch is .Some((from, to)) && !p.media_plays(from, max_ticks(to, start), offset) { return false }
+            stretch = .None
+        } else {
+            stretch = .Some(if stretch is .Some((from, to)) { (from, max_ticks(to, end)) } else if i > first && words[i - 1].end < start { (words[i - 1].end, end) } else { (start, end) })
         }
-        stretch = if word.cut_before is .Some(before) { .Some((here, before)) } else { .None }
     }
-    if stretch is .Some((range, before)) { p.is_filled(range, offset, before) } else { true }
+    if stretch is .Some((from, to)) { p.media_plays(from, to, offset) } else { true }
 }
 
-/// Whether the media plays all through `range`, at the usual speed and with its words `offset` from the transcript.
-priv fn TranscriptPlacement.is_filled(p: TranscriptPlacement, range: zonda.time.TimeRange, offset: zonda.time.Ticks, cut_before: zonda.time.Ticks) -> bool {
-    let .Ok(shift) = try offset.checked_sub(cut_before) else { return false }
-    let at = range.start
-    while at < range.end {
-        let next = at
-        for one in p.media.clips {
-            if one.rate.num() != one.rate.den() || one.plays.start > at || one.plays.end <= next { continue }
-            if (try one.plays.start.checked_sub(one.source_in)) == .Ok(shift) { next = one.plays.end }
+/// Whether the media plays all from `from` to `to` of the transcript, `offset` later on the timeline. After each
+/// earlier cut it goes on elsewhere in the media.
+priv fn TranscriptPlacement.media_plays(p: TranscriptPlacement, from: zonda.time.Ticks, to: zonda.time.Ticks, offset: zonda.time.Ticks) -> bool {
+    try {
+        let at = from
+        let gone = zonda.time.ZERO
+        for range in p.cut {
+            let joint = range.start.checked_sub(gone)?
+            if joint >= to { break }
+            if joint > at {
+                if !p.media.plays_all(at.checked_add(gone)?, range.start, offset.checked_sub(gone)?) { return false }
+                at = joint
+            }
+            gone = gone.checked_add(range.end.checked_sub(range.start)?)?
         }
-        if next == at { return false }
-        at = next
-    }
-    true
+        p.media.plays_all(at.checked_add(gone)?, to.checked_add(gone)?, offset.checked_sub(gone)?)
+    } catch { _ => false }
 }
 
 /// Resolves the active timed `Composition`'s clickable Whisper transcript view.
