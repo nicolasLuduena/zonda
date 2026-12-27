@@ -9,6 +9,9 @@ on:
         type: boolean
         default: false
     secrets:
+      ZONDA_UPDATE_SIGNING_KEY:
+        description: Ed25519 signing seed for rune-update latest.json manifest
+        required: false
       MACOS_SIGNING_CERT_P12_BASE64:
         required: false
       MACOS_SIGNING_CERT_PASSWORD:
@@ -520,27 +523,58 @@ jobs:
         with:
           name: zonda-windows-x64
           path: release
-      # `latest.json` goes here (#211): make it from the files in release/, sign it with
-      # ZONDA_UPDATE_SIGNING_KEY and put it in release/ too. v0.3.0 installs what that file offers, so a release
-      # must not hold it before #211 knows how v0.3.0 takes a Blood bundle.
-      - name: Publish
+      - name: Sign latest.json and publish
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          ZONDA_UPDATE_SIGNING_KEY: ${{ secrets.ZONDA_UPDATE_SIGNING_KEY }}
+          ZONDA_UPDATE_PUBLIC_KEYS: ${{ vars.ZONDA_UPDATE_PUBLIC_KEYS }}
         run: |
           set -euo pipefail
           rm -f release/SHA256SUMS.txt
-          (cd release && LC_ALL=C sha256sum -- * > "$RUNNER_TEMP/SHA256SUMS.txt")
-          mv "$RUNNER_TEMP/SHA256SUMS.txt" release/SHA256SUMS.txt
-          (cd release && sha256sum --check SHA256SUMS.txt)
-          cat release/SHA256SUMS.txt
           VERSION=$(python3 scripts/release-changeset.py version)
           RELEASED=$(scripts/release-published "$VERSION")
           if [ "$RELEASED" = yes ]; then
             echo "::notice::v$VERSION was published while this was being built."
             exit 0
           fi
+          case "$VERSION" in
+            *-beta*) CHANNEL=beta ;;
+            *-*) CHANNEL=dev ;;
+            *) CHANNEL=stable ;;
+          esac
           python3 scripts/release-changeset.py notes "$VERSION" > "$RUNNER_TEMP/notes.md"
+          if [ -z "${ZONDA_UPDATE_SIGNING_KEY:-}" ]; then
+            echo "::error::Refusing to publish unsigned release: configure the ZONDA_UPDATE_SIGNING_KEY secret."
+            exit 1
+          fi
+          if [ -z "${ZONDA_UPDATE_PUBLIC_KEYS:-}" ]; then
+            echo "::error::Refusing to publish release without pinned ZONDA_UPDATE_PUBLIC_KEYS repository variable."
+            exit 1
+          fi
+          python3 scripts/sign-update-manifest.py build \
+            --version "$VERSION" \
+            --channel "$CHANNEL" \
+            --sequence "$GITHUB_RUN_ID" \
+            --target "linux-x64-zst=release/zonda-$VERSION-linux-x64.tar.zst" \
+            --target "linux-x64-appimage=release/Zonda-$VERSION-x86_64.AppImage" \
+            --notes-file "$RUNNER_TEMP/notes.md" \
+            --key-env ZONDA_UPDATE_SIGNING_KEY \
+            --require-signature \
+            -o release/latest.json
+          python3 scripts/sign-update-manifest.py verify \
+            --public-key "$ZONDA_UPDATE_PUBLIC_KEYS" \
+            --assets-dir release \
+            release/latest.json
+          (
+            cd release
+            find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' \
+              | LC_ALL=C sort | xargs -d '\n' -r sha256sum -- > "$RUNNER_TEMP/SHA256SUMS.txt"
+            mv "$RUNNER_TEMP/SHA256SUMS.txt" SHA256SUMS.txt
+            sha256sum --check SHA256SUMS.txt
+          )
+          cat release/SHA256SUMS.txt
           ARGS=(--target "$GITHUB_SHA" --title "Zonda v$VERSION" --notes-file "$RUNNER_TEMP/notes.md")
           if [[ $VERSION == *-* ]]; then ARGS+=(--prerelease); fi
           gh release create "v$VERSION" "${ARGS[@]}" release/*

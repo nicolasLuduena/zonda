@@ -1,0 +1,205 @@
+/// Checks GitHub Releases off the UI thread at start and once a day, using `zonda.https_client`.
+/// It only reports a newer stable version so the window can show a small, dismissible notice; it
+/// never downloads or installs anything, sends nothing identifying the user, and always opens the
+/// canonical GitHub release page of this repository regardless of what the server returned.
+namespace zonda_ui
+
+pub const UPDATE_RELEASES_API_URL: str = "https://api.github.com/repos/nicolasLuduena/zonda/releases/latest"
+pub const UPDATE_RELEASE_PAGE_BASE: str = "https://github.com/nicolasLuduena/zonda/releases/tag/"
+pub const UPDATE_CHECK_TIMEOUT_MS: u64 = 10_000u64
+pub const UPDATE_CHECK_MAX_BYTES: u64 = 262_144u64
+pub const UPDATE_CHECK_INTERVAL_NS: u64 = 86_400_000_000_000u64
+pub const UPDATE_USER_AGENT: str = "Zonda"
+pub const UPDATE_ACCEPT_HEADER: str = "application/vnd.github+json"
+
+/// A stable `major.minor.patch` release version. Prereleases, build metadata, leading zeros, and
+/// malformed text are rejected so they never surface as update notices.
+@derive(Copy, Eq, Show)
+pub struct StableVersion {
+    pub major: u64
+    pub minor: u64
+    pub patch: u64
+}
+
+/// Parses a strict stable SemVer string (`1.2.3` or `v1.2.3`). Rejects prereleases, build metadata,
+/// whitespace, leading zeros (except `0`), non-ASCII digits, and integer overflow.
+pub fn StableVersion.parse(raw: str) -> Option<StableVersion> {
+    if raw.is_empty() || raw.len() > 64 { return .None }
+    let body = if raw.starts_with("v") { "${raw[1..raw.len()]}" } else { raw.clone() }
+    if body.is_empty() { return .None }
+    let parts = body.split(".")
+    if parts.len() != 3 { return .None }
+    let .Some(major) = parse_version_part(parts[0]) else { return .None }
+    let .Some(minor) = parse_version_part(parts[1]) else { return .None }
+    let .Some(patch) = parse_version_part(parts[2]) else { return .None }
+    .Some(StableVersion { major, minor, patch })
+}
+
+priv fn parse_version_part(part: str) -> Option<u64> {
+    if part.is_empty() || part.len() > 20 { return .None }
+    if part.len() > 1 && part.byte(0) == '0' { return .None }
+    for i in 0u64..part.len() {
+        let b = part.byte(i)
+        if b < '0' || b > '9' { return .None }
+    }
+    try std.num.parse_u64(part)
+}
+
+/// Canonical `major.minor.patch` form (without leading `v`), for display and persistence.
+pub fn StableVersion.canonical(v: StableVersion) -> str { "${v.major}.${v.minor}.${v.patch}" }
+
+/// Numeric version ordering: `0.10.0` is newer than `0.9.0`.
+pub fn StableVersion.is_newer_than(a: StableVersion, b: StableVersion) -> bool {
+    if a.major != b.major { return a.major > b.major }
+    if a.minor != b.minor { return a.minor > b.minor }
+    a.patch > b.patch
+}
+
+/// Canonical release page on this repository for `v`. Ignores any URL from the API response.
+pub fn release_page_url(v: StableVersion) -> str { "${UPDATE_RELEASE_PAGE_BASE}v${v.canonical()}" }
+
+/// Whether stable `candidate` is strictly newer than the running `current_raw` version.
+/// If `current_raw` is a prerelease like `0.4.0-beta.1`, stable `0.4.0` counts as newer.
+pub fn is_newer_than_current(candidate: StableVersion, current_raw: str) -> bool {
+    if StableVersion.parse(current_raw) is .Some(cur) {
+        return candidate.is_newer_than(cur)
+    }
+    // Check for `major.minor.patch-prerelease` on the running build itself.
+    let .Ok(dash) = try current_raw.find("-") else { return false }
+    if dash == 0 || dash + 1 >= current_raw.len() { return false }
+    let base_text = "${current_raw[..dash]}"
+    let .Some(base) = StableVersion.parse(base_text) else { return false }
+    candidate == base || candidate.is_newer_than(base)
+}
+
+/// The version to show in the notice, if checking is enabled and a newer undismissed version exists.
+pub fn should_show_update(
+    available: Option<StableVersion>,
+    dismissed: Option<StableVersion>,
+    check_updates: bool,
+    current_version: str,
+) -> Option<StableVersion> {
+    if !check_updates { return .None }
+    let .Some(v) = available else { return .None }
+    if !is_newer_than_current(v, current_version) { return .None }
+    if dismissed is .Some(d) && !v.is_newer_than(d) { return .None }
+    .Some(v)
+}
+
+/// Parses a GitHub `/releases/latest` JSON body with strict size/depth bounds, rejecting drafts,
+/// prereleases, omitted `draft`/`prerelease` flags, malformed tags, and versions that are not
+/// newer than `current_version`.
+pub fn parse_latest_release_offer(body: [u8], current_version: str) -> Option<StableVersion> {
+    if body.len() > UPDATE_CHECK_MAX_BYTES { return .None }
+    let parsed = try zonda.https_client.parse_bounded_json(body)
+    let .Ok(doc) = move parsed else { return .None }
+    if !doc.is_object() { return .None }
+    let .Some(dv) = doc.get_view("draft") else { return .None }
+    if dv.as_bool() != .Some(false) { return .None }
+    let .Some(pv) = doc.get_view("prerelease") else { return .None }
+    if pv.as_bool() != .Some(false) { return .None }
+    let .Some(tag_val) = doc.get_view("tag_name") else { return .None }
+    let .Some(tag) = tag_val.as_str() else { return .None }
+    let .Some(candidate) = StableVersion.parse(tag) else { return .None }
+    if !is_newer_than_current(candidate, current_version) { return .None }
+    .Some(candidate)
+}
+
+/// Endpoint and bounds for one update check. Production always uses `UpdateEndpoint.production()`.
+pub struct UpdateEndpoint {
+    pub url: str = UPDATE_RELEASES_API_URL
+    pub tls: zonda.https_client.TlsConfig = zonda.https_client.TlsConfig.system()
+    pub allow_loopback_for_tests: bool = false
+    pub timeout_ms: u64 = UPDATE_CHECK_TIMEOUT_MS
+    pub max_response_bytes: u64 = UPDATE_CHECK_MAX_BYTES
+}
+
+pub fn UpdateEndpoint.production() -> UpdateEndpoint { UpdateEndpoint {} }
+
+/// Minimal non-identifying headers sent with every update check request.
+pub fn update_request_headers() -> Vec<zonda.https_client.HttpHeader> {
+    [
+        zonda.https_client.HttpHeader { name: "Accept", value: UPDATE_ACCEPT_HEADER }
+        zonda.https_client.HttpHeader { name: "User-Agent", value: UPDATE_USER_AGENT }
+    ]
+}
+
+/// Fetches the latest GitHub release and returns a newer stable version, or `.None` silently on
+/// any network, TLS, timeout, size-limit, HTTP, or parsing failure.
+pub fn fetch_newer_release(
+    endpoint: UpdateEndpoint,
+    current_version: str,
+    stopped: || -> bool,
+) -> Option<StableVersion> needs { zonda.https_client.HttpsFfi } {
+    let req = zonda.https_client.PublicGetRequest {
+        url: endpoint.url.clone(),
+        headers: update_request_headers(),
+        timeout_ms: endpoint.timeout_ms,
+        max_response_bytes: endpoint.max_response_bytes,
+        tls: endpoint.tls.clone(),
+        allow_loopback_for_tests: endpoint.allow_loopback_for_tests,
+    }
+    let outcome = try zonda.https_client.send_public_get_until(req, stopped)
+    let .Ok(.Body(bytes)) = move outcome else { return .None }
+    parse_latest_release_offer(bytes.view_of(), current_version)
+}
+
+/// True when `ZONDA_DISABLE_AUTOUPDATE` explicitly opts out (`1`, `true`, `yes`).
+pub fn is_autoupdate_disabled_env(raw: Option<str>) -> bool {
+    let .Some(text) = raw else { return false }
+    let clean = std.text.lower(text.trim())
+    clean == "1" || clean == "true" || clean == "yes"
+}
+
+pub fn update_flag_is_set(flag: std.sync.Shared<std.sync.Atomic<u8>>) -> bool {
+    std.sync.Shared.with<std.sync.Atomic<u8>, bool>(flag, |word: std.sync.Atomic<u8>| -> bool {
+        std.sync.Atomic.load(word, std.sync.Ordering.Acquire) != 0u8
+    })
+}
+
+pub fn update_flag_set(flag: std.sync.Shared<std.sync.Atomic<u8>>, on: bool) {
+    let val: u8 = if on { 1u8 } else { 0u8 }
+    std.sync.Shared.with<std.sync.Atomic<u8>, ()>(flag, |word: std.sync.Atomic<u8>| {
+        std.sync.Atomic.store(word, val, std.sync.Ordering.Release)
+    })
+}
+
+/// Background worker that checks once at start (when enabled) and then every `interval_ns` (24 h).
+/// When disabled, makes zero requests until enabled. Exits promptly when `stop` is set or `wake` closes.
+pub fn update_check_worker(
+    endpoint: UpdateEndpoint,
+    current_version: str,
+    interval_ns: u64,
+    enabled: std.sync.Shared<std.sync.Atomic<u8>>,
+    stop: std.sync.Shared<std.sync.Atomic<u8>>,
+    wake: std.sync.Channel<u8>,
+    results: std.sync.Channel<StableVersion>,
+) needs { std.sys.Clock, zonda.https_client.HttpsFfi } {
+    loop {
+        if update_flag_is_set(stop) { break }
+        if !update_flag_is_set(enabled) {
+            if (try wake.recv()) is .Err(_) { break }
+            continue
+        }
+        // Drain any coalesced wake signals queued before or during rapid setting toggles.
+        while wake.try_recv() is .Ok(_) {}
+        let offer = fetch_newer_release(endpoint, current_version, || update_flag_is_set(stop) || !update_flag_is_set(enabled))
+        if offer is .Some(ver) && !update_flag_is_set(stop) && update_flag_is_set(enabled) {
+            let _ = results.send(ver)
+        }
+        if update_flag_is_set(stop) { break }
+        if !update_flag_is_set(enabled) { continue }
+        while wake.try_recv() is .Ok(_) {}
+        let until = std.sys.Clock.now().saturating_add(interval_ns)
+        loop {
+            if update_flag_is_set(stop) || !update_flag_is_set(enabled) { break }
+            let now = std.sys.Clock.now()
+            if now >= until { break }
+            match wake.recv_timeout(until - now) {
+                .Ok(_) => break
+                .Err(.Timeout) => break
+                .Err(.Closed) => return
+            }
+        }
+    }
+}
