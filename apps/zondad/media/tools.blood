@@ -24,9 +24,30 @@ pub fn import_media_tool(
     move_from_cache: bool = false,
     copy: media_import.CopyPolicy = .UpTo { bytes: media_import.MAX_COPY_IMPORT_BYTES },
 ) -> MediaToolOutcome needs { media_import.MediaImportFfi, text.TextFfi, std.sys.Clock, std.sys.Fs } fails { EditError } {
+    import_media_with_options(
+        mut d,
+        canonical_dir,
+        source_path,
+        media_id,
+        move_from_cache,
+        media_import.ImportOptions { is_ai_generated: move_from_cache, copy },
+    )?
+}
+
+fn import_media_with_options(
+    mut d: Desk,
+    canonical_dir: str,
+    source_path: str,
+    media_id: Option<str>,
+    move_from_cache: bool,
+    options: media_import.ImportOptions,
+) -> MediaToolOutcome needs { media_import.MediaImportFfi, text.TextFfi, std.sys.Clock, std.sys.Fs } fails { EditError } {
     validate_regular_source_path(source_path, "source_path")?
     if media_id is .Some(id) {
         try { zonda.doc.validate_identifier(id, "media_id")? } catch { e => fail EditError.Doc(e) }
+    }
+    if options.asset_file_name is .Some(name) {
+        try { let _ = zonda.doc.validate_asset_file_name(name)? } catch { e => fail EditError.Doc(e) }
     }
     check_regular_source_lstat(source_path, "source_path")?
 
@@ -50,12 +71,12 @@ pub fn import_media_tool(
     }
 
     let existing_assets_before = asset_files(d.project)
-    let options = media_import.ImportOptions { copy }
-    // A large file is otherwise left where it is and only referred to, and this one goes away.
-    if move_from_cache { options.is_ai_generated = true }
+    let effective_options = options.clone()
+    // A large file is otherwise left where it is and only referred to, and a staged one goes away.
+    if move_from_cache { effective_options.is_ai_generated = true }
     // What is read is the very path that was checked and is removed.
     let from = if staged is .Some(source) { source.path.clone() } else { source_path.clone() }
-    let imported_res = try media_import.smart_media_import(d.project, from, chosen_id, options)
+    let imported_res = try media_import.smart_media_import(d.project, from, chosen_id, effective_options)
     let imported = match imported_res {
         .Ok(m) => m,
         .Err(err) => {
@@ -65,27 +86,13 @@ pub fn import_media_tool(
     }
 
     let newly_created_asset = detect_newly_created_asset(d.project, imported, existing_assets_before)
-    let built = try zonda.proto.Transaction.single(
-        "Import smart media `${imported.id}`",
-        zonda.proto.Command.AddSmartMedia { media: imported.clone() },
+    let made = try commit_imported_smart_media(
+        d.project,
+        mut s.store,
+        imported,
+        newly_created_asset,
+        zonda.secrets.now_rfc3339(),
     )
-    let tx = match built {
-        .Ok(t) => t,
-        .Err(err) => {
-            if newly_created_asset is .Some(created) {
-                rollback_imported_asset_file(d.project, created)
-            }
-            d.session = .Some(move s)
-            fail EditError.Proto(err)
-        }
-    }
-
-    let made = try commit_media(mut s, tx)
-    if made is .Err(_) {
-        if newly_created_asset is .Some(created) {
-            rollback_imported_asset_file(d.project, created)
-        }
-    }
     let kept = try s.wrote()
     match made {
         .Err(err) => {
@@ -202,11 +209,20 @@ pub fn consolidate_media_tool(
     media_id: Option<str>,
 ) -> MediaToolOutcome needs { media_import.MediaImportFfi, std.sys.Clock, std.sys.Fs } fails { EditError } {
     let media_ids: Vec<str> = match media_id {
-        .Some(id) => {
-            try { zonda.doc.validate_identifier(id, "media_id")? } catch { e => fail EditError.Doc(e) }
-            [id.clone()]
-        }
+        .Some(id) => [id.clone()],
         .None => [],
+    }
+    consolidate_media_ids(mut d, canonical_dir, media_ids, "media_id")?
+}
+
+fn consolidate_media_ids(
+    mut d: Desk,
+    canonical_dir: str,
+    media_ids: Vec<str>,
+    field_name: str,
+) -> MediaToolOutcome needs { media_import.MediaImportFfi, std.sys.Clock, std.sys.Fs } fails { EditError } {
+    for id in media_ids {
+        try { zonda.doc.validate_identifier(id, field_name)? } catch { e => fail EditError.Doc(e) }
     }
 
     d.open(canonical_dir)?

@@ -73,16 +73,6 @@ pub fn derive_media_id(source_path: str, existing: Map<str, zonda.doc.SmartMedia
     }
 }
 
-/// Component-wise directory containment check matching Rust's `Path::starts_with`.
-priv fn path_within_dir(path: str, dir: str) -> bool {
-    if dir == "/" { return path.starts_with("/") }
-    let flavor = std.path.host_flavor()
-    let norm = std.path.trim_dir_in(flavor, dir)
-    if path == norm { return true }
-    if norm.ends_with("/") || (flavor is .Windows && norm.ends_with("\\")) { return path.starts_with(norm) }
-    path.starts_with("${norm}/") || (flavor is .Windows && path.starts_with("${norm}\\"))
-}
-
 priv fn remove_media_file_quiet(path: str) -> bool needs { std.sys.Fs } {
     try {
         std.sys.Fs.remove(path)?
@@ -116,7 +106,7 @@ pub fn rollback_imported_asset_file(canonical_project: str, created_file: str) n
         .Ok(p) => p,
         .Err(_) => return,
     }
-    if !path_within_dir(canon_created, canon_assets) { return }
+    if !path_within_root(canon_created, canon_assets) { return }
 
     let referenced = Set.new<str>()
     let keys = persisted.media.keys_view()
@@ -301,73 +291,19 @@ pub fn Desk.handle_media_import(
     copy: media_import.CopyPolicy = .UpTo { bytes: media_import.MAX_COPY_IMPORT_BYTES },
 ) -> (Reply, Option<Change>) needs { media_import.MediaImportFfi, text.TextFfi, std.sys.Clock, std.sys.Fs } fails { EditError } {
     let req = decode_import_media_request(body)?
-    if req.asset_file_name is .None && !req.is_ai_generated {
-        let out = import_media_tool(mut d, req.project_dir, req.source_path, req.media_id, false, copy)?
-        return (Reply { status: 200, body: out.json }, out.change)
-    }
-    validate_regular_source_path(req.source_path, "source_path")?
-    if req.media_id is .Some(id) {
-        try { zonda.doc.validate_identifier(id, "media_id")? } catch { e => fail EditError.Doc(e) }
-    }
-    if req.asset_file_name is .Some(name) {
-        try { let _ = zonda.doc.validate_asset_file_name(name)? } catch { e => fail EditError.Doc(e) }
-    }
-    check_regular_source_lstat(req.source_path, "source_path")?
-
-    d.open(req.project_dir)?
-    let .Some(s) = std.mem.take(mut d.session) else { fail not_open() }
-    let before = s.seen.clone()
-
-    let chosen_id = match req.media_id {
-        .Some(id) => {
-            if s.store.project().media.contains(id) {
-                d.session = .Some(move s)
-                fail EditError.Engine(.DuplicateId { kind: "smart_media", id })
-            }
-            id
-        }
-        .None => derive_media_id(req.source_path, s.store.project().media),
-    }
-
-    let existing_assets_before = asset_files(d.project)
-    let options = media_import.ImportOptions {
-        asset_file_name: req.asset_file_name,
-        is_ai_generated: req.is_ai_generated,
-        copy,
-    }
-    let imported_res = try media_import.smart_media_import(d.project, req.source_path, chosen_id, options)
-    let imported = match imported_res {
-        .Ok(m) => m,
-        .Err(err) => {
-            d.session = .Some(move s)
-            fail EditError.Media(err)
-        }
-    }
-
-    let newly_created_asset = detect_newly_created_asset(d.project, imported, existing_assets_before)
-    let made = try commit_imported_smart_media(
-        d.project,
-        mut s.store,
-        imported,
-        newly_created_asset,
-        zonda.secrets.now_rfc3339(),
-    )
-    let kept = try s.wrote()
-    match made {
-        .Err(err) => {
-            if kept is .Ok(_) && s.seen == before { d.session = .Some(move s) }
-            fail err
-        }
-        .Ok(diff) => {
-            let project = s.store.project()
-            if kept is .Ok(_) { d.session = .Some(move s) }
-            let missing = (try zonda.doc.inspect_missing_media(d.project, project)).ok() ?? []
-            let (_, change) = Change.of(d.project, diff)?
-            let font = describe_imported_font(d.project, project, imported)
-            let json = import_media_json(d.project, imported, missing, diff, font)?
-            (Reply { status: 200, body: json }, .Some(change))
-        }
-    }
+    let out = import_media_with_options(
+        mut d,
+        req.project_dir,
+        req.source_path,
+        req.media_id,
+        false,
+        media_import.ImportOptions {
+            asset_file_name: req.asset_file_name,
+            is_ai_generated: req.is_ai_generated,
+            copy,
+        },
+    )?
+    (Reply { status: 200, body: out.json }, out.change)
 }
 
 /// `POST /v1/projects/media/status`.
@@ -491,73 +427,7 @@ pub fn Desk.handle_media_consolidate(
     body: [u8],
 ) -> (Reply, Option<Change>) needs { media_import.MediaImportFfi, std.sys.Clock, std.sys.Fs } fails { EditError } {
     let req = decode_consolidate_media_request(body)?
-    if req.media_ids.is_empty() {
-        let out = consolidate_media_tool(mut d, req.project_dir, .None)?
-        return (Reply { status: 200, body: out.json }, out.change)
-    }
-    if req.media_ids.len() == 1 {
-        let out = consolidate_media_tool(mut d, req.project_dir, .Some(req.media_ids[0].clone()))?
-        return (Reply { status: 200, body: out.json }, out.change)
-    }
-    for id in req.media_ids {
-        try { zonda.doc.validate_identifier(id, "media_ids")? } catch { e => fail EditError.Doc(e) }
-    }
-
-    d.open(req.project_dir)?
-    let .Some(s) = std.mem.take(mut d.session) else { fail not_open() }
-    let before = s.seen.clone()
-
-    let report_res = try media_import.consolidate_project_media(d.project, s.store.project(), req.media_ids)
-    let report = match report_res {
-        .Ok(r) => r,
-        .Err(err) => {
-            d.session = .Some(move s)
-            fail EditError.Media(err)
-        }
-    }
-
-    if report.consolidated.is_empty() {
-        let rev = s.store.revision()
-        d.session = .Some(move s)
-        let json = consolidate_media_json(d.project, [], report.already_local_count, rev, rev, .None)?
-        return (Reply { status: 200, body: json }, .None)
-    }
-
-    let commands: Vec<zonda.proto.Command> = []
-    for entry in report.consolidated {
-        commands.push(zonda.proto.Command.UpdateSmartMedia { media: entry.media.clone() })
-    }
-    let made: Result<zonda.proto.DocumentDiff, EditError> = try {
-        let tx = try {
-            zonda.proto.Transaction.new("Consolidate media into project", move commands)?
-        } catch {
-            e => fail EditError.Proto(e),
-        }
-        try { s.store.commit(tx, zonda.secrets.now_rfc3339())? } catch { e => fail EditError.Engine(move e) }
-    }
-    if made is .Err(_) {
-        report.rollback_created_files(d.project)
-    }
-    let kept = try s.wrote()
-    match made {
-        .Err(err) => {
-            if kept is .Ok(_) && s.seen == before { d.session = .Some(move s) }
-            fail err
-        }
-        .Ok(diff) => {
-            if kept is .Ok(_) { d.session = .Some(move s) }
-            let base_revision = diff.base_revision
-            let revision = diff.revision
-            let (_, change) = Change.of(d.project, diff)?
-            let json = consolidate_media_json(
-                d.project,
-                report.consolidated,
-                report.already_local_count,
-                base_revision,
-                revision,
-                .Some(diff),
-            )?
-            (Reply { status: 200, body: json }, .Some(change))
-        }
-    }
+    let field_name = if req.media_ids.len() == 1 { "media_id" } else { "media_ids" }
+    let out = consolidate_media_ids(mut d, req.project_dir, req.media_ids, field_name)?
+    (Reply { status: 200, body: out.json }, out.change)
 }

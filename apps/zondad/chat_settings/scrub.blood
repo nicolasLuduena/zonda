@@ -6,13 +6,6 @@
 /// (4) is scrubbed from chat streams, live snapshots, API errors, MCP outputs, and persisted chats.
 namespace zondad
 
-/// Merges a session's active secrets with newly resolved secrets so rotated or removed secrets
-/// from an active turn continue to be scrubbed until that turn ends.
-/// Ported from `crates/zondad/src/chat.rs:active_and_resolved_secrets`.
-pub fn active_and_resolved_secrets(active: Vec<str>, resolved: Vec<str>) -> Vec<str> {
-    zonda.redact.merge_secret_lists(active, resolved)
-}
-
 /// Loads all scrubbable user secrets from `<config_dir>/secrets.json` AND literal External MCP
 /// credentials from `<config_dir>/external-mcp.json` (byte length `>= 4`, plus JSON-escaped
 /// variants when distinct), returning an empty list if `config_dir` is absent or unreadable.
@@ -21,14 +14,6 @@ pub fn resolve_user_secrets_for_session(config_dir: Option<str>) -> Vec<str> nee
     let user = zonda.redact.load_scrubbed_user_secrets(dir)
     let ext = zonda.redact.load_scrubbed_external_mcp_secrets(dir)
     zonda.redact.merge_secret_lists(user, ext)
-}
-
-/// Checked loader for `secrets.json` cache refresh: returns `Loaded { secrets: [] }` when
-/// `config_dir` or `secrets.json` is legitimately absent, and `TransientError` on I/O, permission,
-/// symlink/FIFO, depth, size, or JSON parse failures so callers keep the last known good list.
-pub fn resolve_user_secrets_checked(config_dir: Option<str>) -> zonda.redact.SecretLoadOutcome needs { std.sys.Fs } {
-    let .Some(dir) = config_dir else { return .Loaded { secrets: [] } }
-    zonda.redact.load_scrubbed_user_secrets_checked(dir)
 }
 
 /// Checked loader combining `<config_dir>/secrets.json` and literal External MCP credentials from
@@ -258,17 +243,6 @@ priv fn json_has_partial_hold(val: std.json.Value, secrets: Vec<str>) -> bool {
     zonda.redact.hold_back_json_value(val, secrets) != val
 }
 
-priv fn compare_str_asc(a: str, b: str) -> std.Ordering {
-    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
-    for i in 0..min_len {
-        let ab = a.byte(i)
-        let bb = b.byte(i)
-        if ab < bb { return .Less }
-        if ab > bb { return .Greater }
-    }
-    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
-}
-
 /// Stateful per-turn stream redactor for live WebSocket `AgentEvent` streams.
 ///
 /// Holds back partial secrets across consecutive `MessageChunk`, `ThoughtChunk`, and in-progress
@@ -280,7 +254,6 @@ pub struct ChatStreamRedactor {
     priv message_scrubber: zonda.redact.StreamScrubber
     priv thought_scrubber: zonda.redact.StreamScrubber
     priv pending_tools: Map<str, PendingToolHold>
-    priv last_emitted_seq: Option<u64> = .None
 }
 
 pub fn ChatStreamRedactor.new(secrets: Vec<str>) -> ChatStreamRedactor {
@@ -289,7 +262,6 @@ pub fn ChatStreamRedactor.new(secrets: Vec<str>) -> ChatStreamRedactor {
         message_scrubber: zonda.redact.StreamScrubber.new(secrets),
         thought_scrubber: zonda.redact.StreamScrubber.new(secrets),
         pending_tools: Map.new(),
-        last_emitted_seq: .None,
     }
 }
 
@@ -394,13 +366,7 @@ pub fn ChatStreamRedactor.flush_pending(mut r: ChatStreamRedactor) -> Vec<zonda.
         out.push(zonda.acp.AgentEvent.ThoughtChunk { text: thought_tail })
     }
     if r.pending_tools.len() > 0 {
-        let keys: Vec<str> = []
-        let view = r.pending_tools.keys_view()
-        for i in 0..view.len {
-            keys.push(view[i].clone())
-        }
-        keys.sort_by(compare_str_asc)
-        for tool_id in keys {
+        for tool_id in zonda.acp.sorted_string_keys(r.pending_tools) {
             if r.pending_tools.remove(tool_id) is .Some(hold) {
                 let clean_id = zonda.redact.scrub_string(tool_id, r.secrets)
                 let clean_title: Option<str> = match hold.title {
@@ -428,7 +394,7 @@ pub fn ChatStreamRedactor.flush_pending(mut r: ChatStreamRedactor) -> Vec<zonda.
 /// any buffered partial-secret tails).
 pub fn ChatStreamRedactor.add_secrets(mut r: ChatStreamRedactor, extra: Vec<str>) {
     if extra.is_empty() { return }
-    let merged = active_and_resolved_secrets(r.secrets, extra)
+    let merged = zonda.redact.merge_secret_lists(r.secrets, extra)
     if merged == r.secrets { return }
     r.secrets = merged
     r.message_scrubber.add_secrets(extra)
@@ -607,43 +573,21 @@ priv fn scrub_chat_thread_value(thread_val: std.json.Value, secrets: Vec<str>) -
     }
 }
 
-priv fn scrub_chat_summary_value(summary_val: std.json.Value, secrets: Vec<str>) -> std.json.Value {
-    match summary_val {
+priv fn scrub_single_str_field_value(val: std.json.Value, field: str, secrets: Vec<str>) -> std.json.Value {
+    match val {
         .Object { keys, values } => {
             let obj = std.json.object()
             let count = if keys.len() < values.len() { keys.len() } else { values.len() }
             for i in 0..count {
                 let k = keys[i]
                 let v = values[i]
-                let next_v = match k {
-                    "title" => match v.as_str() {
+                let next_v = if k == field {
+                    match v.as_str() {
                         .Some(s) => std.json.Value.Str { value: zonda.redact.scrub_string(s, secrets) },
                         .None => v.clone(),
-                    },
-                    _ => v.clone(),
-                }
-                obj.push(k, next_v)
-            }
-            obj.finish()
-        },
-        other => other.clone(),
-    }
-}
-
-priv fn scrub_unreadable_chat_value(entry_val: std.json.Value, secrets: Vec<str>) -> std.json.Value {
-    match entry_val {
-        .Object { keys, values } => {
-            let obj = std.json.object()
-            let count = if keys.len() < values.len() { keys.len() } else { values.len() }
-            for i in 0..count {
-                let k = keys[i]
-                let v = values[i]
-                let next_v = match k {
-                    "reason" => match v.as_str() {
-                        .Some(s) => std.json.Value.Str { value: zonda.redact.scrub_string(s, secrets) },
-                        .None => v.clone(),
-                    },
-                    _ => v.clone(),
+                    }
+                } else {
+                    v.clone()
                 }
                 obj.push(k, next_v)
             }
@@ -699,7 +643,7 @@ pub fn scrub_chat_http_body(path: str, body: [u8], secrets: Vec<str>) -> Vec<u8>
                             .List { items } => {
                                 let next_list: buf<std.json.Value> = std.buf.new()
                                 for j in 0..items.len() {
-                                    std.buf.push(mut next_list, scrub_chat_summary_value(items[j], secrets))
+                                    std.buf.push(mut next_list, scrub_single_str_field_value(items[j], "title", secrets))
                                 }
                                 std.json.Value.List { items: move next_list }
                             },
@@ -709,7 +653,7 @@ pub fn scrub_chat_http_body(path: str, body: [u8], secrets: Vec<str>) -> Vec<u8>
                             .List { items } => {
                                 let next_list: buf<std.json.Value> = std.buf.new()
                                 for j in 0..items.len() {
-                                    std.buf.push(mut next_list, scrub_unreadable_chat_value(items[j], secrets))
+                                    std.buf.push(mut next_list, scrub_single_str_field_value(items[j], "reason", secrets))
                                 }
                                 std.json.Value.List { items: move next_list }
                             },
@@ -727,7 +671,7 @@ pub fn scrub_chat_http_body(path: str, body: [u8], secrets: Vec<str>) -> Vec<u8>
             } else if path == zonda.chats.CHAT_RENAME_PATH && val.get_view("thread") is .Some(_) {
                 let obj = std.json.object()
                 let count = if keys.len() < values.len() { keys.len() } else { values.len() }
-                for i in 0..count { obj.push(keys[i], if keys[i] == "thread" { scrub_chat_summary_value(values[i], secrets) } else { values[i].clone() }) }
+                for i in 0..count { obj.push(keys[i], if keys[i] == "thread" { scrub_single_str_field_value(values[i], "title", secrets) } else { values[i].clone() }) }
                 std.bytes.of_str(obj.finish().encode())
             } else if path == "/v1/chats/config" {
                 let obj = std.json.object()

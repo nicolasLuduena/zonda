@@ -44,11 +44,7 @@ test "plugin cache is bounded and a global reload clears project views" {
             let _ = get_or_load_plugins(cache, cfg, .Some(proj))?
             i += 1
         }
-        let count = std.sync.Shared.with_mutex<PluginCache, u64>(
-            cache,
-            |mut c: PluginCache| -> u64 { c.entries.len() },
-        )
-        assert count == MAX_CACHED_PLUGIN_VIEWS
+        assert cached_view_count(cache) == MAX_CACHED_PLUGIN_VIEWS
         let kept_global = std.sync.Shared.with_mutex<PluginCache, bool>(
             cache,
             |mut c: PluginCache| -> bool {
@@ -63,11 +59,7 @@ test "plugin cache is bounded and a global reload clears project views" {
         assert kept_global
 
         let _ = reload_plugins_registry(cache, cfg, .None)?
-        let after = std.sync.Shared.with_mutex<PluginCache, u64>(
-            cache,
-            |mut c: PluginCache| -> u64 { c.entries.len() },
-        )
-        assert after == 1
+        assert cached_view_count(cache) == 1
         let project_views = std.sync.Shared.with_mutex<PluginCache, u64>(
             cache,
             |mut c: PluginCache| -> u64 {
@@ -307,7 +299,7 @@ test "a key that is saved after a warning was kept is out of it from then on" {
             }
             let facts = Facts { pid: 77, stopping: false, default_config_dir: .Some(cfg.clone()), config_dir: cfg.clone(), chat_config_dir: .Some(cfg.clone()), agents_dir: .None }
             for step in ["GET", "SET", "GET"] {
-                let (group, request) = if step == "SET" { ("secrets", post_request("/v1/secrets/set", "{\"key\":\"OWN_KEY\",\"value\":\"$key\"}")) } else { ("plugins", asked(.Get, "/v1/plugins")) }
+                let (group, request) = if step == "SET" { ("secrets", posted("/v1/secrets/set", "{\"key\":\"OWN_KEY\",\"value\":\"$key\"}")) } else { ("plugins", asked(.Get, "/v1/plugins")) }
                 let _ = jobs.send(Job.Answer { who: 1, group: group.clone(), request: move request, facts: facts.clone() })
                 if (try done.recv()) is .Ok(.Answered { reply, .. }) { told.push("${reply.status} ${reply.body}") }
             }
@@ -344,7 +336,7 @@ test "warnings are withheld while nobody can tell what the secrets are" {
             defer { std.sync.Shared.release_mutex<PluginCache>(move cache) }
             let reply = answer_plugins(asked(.Get, "/v1/plugins"), facts, cache)
             assert reply.status == 200 && reply.body.contains(key) == is_told && reply.body.contains("\"warnings\":[]") != is_told
-            let again = answer_plugins(post_request("/v1/plugins/reload", "{}"), facts, cache)
+            let again = answer_plugins(posted("/v1/plugins/reload", "{}"), facts, cache)
             assert again.status == 200 && again.body.contains(key) == is_told
         }
     }
@@ -579,5 +571,26 @@ test "skill routes use remembered per-project config_dir when config_dir is omit
         assert sym_first.status == 200 && sym_first.body.contains("symlink-dir-skill")
         let sym_followup = answer_skills(asked_with_query(.Get, "/v1/skills", "project=${folder}"), facts, cache)
         assert sym_followup.status == 200 && sym_followup.body.contains("symlink-dir-skill")
+    }
+}
+
+test "project-scope skill toggle surfaces corrupt global skills-state.json instead of swallowing errors" {
+    provide { Machine } {
+        let td = zondad_test_temp_dir("zondad_skill_corrupt_state_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let cfg = std.path.join(td.path(), "cfg")
+        std.sys.Fs.make_dir_all(cfg)?
+        let folder = init_project_in(td.path(), "Corrupt Skill State", "2026-12-20T00:00:00Z")?.folder
+        let facts = Facts { pid: 1, stopping: false, config_dir: cfg.clone() }
+        let cache = std.sync.Shared.new_mutex<PluginCache>(PluginCache.new(false))
+        defer { std.sync.Shared.release_mutex<PluginCache>(move cache) }
+        let skills_lock = std.sync.Shared.new_mutex<u8>(0u8)
+        defer { std.sync.Shared.release_mutex<u8>(move skills_lock) }
+
+        std.sys.write_text(std.path.join(cfg, "skills-state.json"), "{not-valid-json")?
+        let toggle_body = "{\"project_dir\":${quoted(folder)},\"skill_id\":\"${zonda.skills.SKILL_ID_HOOK_WRITER}\",\"enabled\":false,\"scope\":\"project\"}"
+        let d = Desk { project: folder.clone(), session: .None }
+        let res = try toggle_skill_in_desk(mut d, std.bytes.of_str(toggle_body), facts, skills_lock, cache)
+        assert res is .Err(.Plugin(_))
     }
 }

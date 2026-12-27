@@ -9,6 +9,7 @@ who is signing in. The fakes are
 shell scripts in a temporary config folder, so nobody is signed in anywhere.
 """
 import concurrent.futures, http.client, json, os, pathlib, subprocess, sys, tempfile, time
+from live_jobs import check, wait_for
 
 FAKE = r"""#!/bin/sh
 D='@D@'
@@ -32,17 +33,6 @@ BINS = {"codex": "codex-acp", "gemini-cli": "gemini", "claude-code": "claude-age
 METHODS = '[{"id":"api-key","name":"API Key"},{"id":"chat-gpt","name":"ChatGPT"}]'
 # What the adapter offers over SSH: the second one has the id it has without SSH.
 CLAUDE_METHODS = '[{"id":"claude-login","name":"Log in","type":"terminal","args":["--cli"]},{"id":"console-login","name":"Console","type":"terminal","args":["--cli","auth","login","--console"]}]'
-
-def check(ok, what, seen=""):
-    if not ok: raise SystemExit(f"FAILED: {what}\n  {seen}")
-    print(f"ok: {what}")
-
-def wait_for(what, test, seconds=10):
-    until = time.monotonic() + seconds
-    while time.monotonic() < until:
-        if got := test(): return got
-        time.sleep(0.02)
-    raise SystemExit(f"FAILED: waited {seconds} s for {what}")
 
 def alive(pid):
     # A zombie is as good as gone.
@@ -68,7 +58,7 @@ def main():
             daemon = subprocess.Popen([zondad, "--runtime-dir", run, "--config-dir", config, "--projects-dir", root / "projects"],
                 env={"PATH": "/usr/bin", "HOME": tmp, **env}, stdout=log, stderr=log)
             daemons.append(daemon)
-            found = json.loads(wait_for("the daemon", lambda: (run / "daemon.json").exists() and (run / "daemon.json").read_text()))
+            found = json.loads(wait_for("the daemon", 10, lambda: (run / "daemon.json").exists() and (run / "daemon.json").read_text()))
             return daemon, found["port"], found["token"]
 
         daemons = []
@@ -95,7 +85,7 @@ def main():
             check(end(begin("/v1/chats/agent-sign-in", {"profile": "codex", "method_id": "nope"}))[0] == 400, "an unknown method is refused")
 
             first = begin("/v1/chats/agent-sign-in", {"profile": "codex"})
-            wait_for("the page", lambda: len(pids("codex")) == 1)
+            wait_for("the page", 10, lambda: len(pids("codex")) == 1)
             started = time.monotonic()
             with concurrent.futures.ThreadPoolExecutor(8) as pool:
                 states = [a[1]["state"] for a in pool.map(status, ["codex", "gemini-cli"] * 3)]
@@ -103,15 +93,15 @@ def main():
 
             again = begin("/v1/chats/agent-sign-in", {"profile": "codex"})
             check(end(first)[0] == 409, "asking again replaces the sign-in")
-            wait_for("the second page", lambda: len(pids("codex")) == 2)
+            wait_for("the second page", 10, lambda: len(pids("codex")) == 2)
             check(not alive(pids("codex")[0]) and alive(pids("codex")[1]), "only the newer one runs")
 
             again.close()
-            wait_for("the agent to end", lambda: not alive(pids("codex")[1]))
+            wait_for("the agent to end", 10, lambda: not alive(pids("codex")[1]))
             check(status("codex")[1]["state"] == "signed_out", "a dropped request ends its sign-in")
 
             other = begin("/v1/chats/agent-sign-in", {"profile": "gemini-cli", "method_id": "chat-gpt"})
-            wait_for("the other page", lambda: pids("gemini-cli"))
+            wait_for("the other page", 10, lambda: pids("gemini-cli"))
             (shared["gemini-cli"] / "finish").touch()
             code, got = end(other)
             check(code == 200 and got["state"] == "ready", "another agent signs in afterwards, and the answer says so", got)
@@ -127,12 +117,12 @@ def main():
             # One that reads the answers goes on until nobody wants it any more.
             (shared["codex"] / "reads").touch()
             flood = begin("/v1/chats/agent-sign-in", {"profile": "codex"})
-            wait_for("the flood", lambda: len(pids("codex")) == 4)
+            wait_for("the flood", 10, lambda: len(pids("codex")) == 4)
             time.sleep(1)
             check(alive(pids("codex")[3]), "a flood that is read goes on")
             started = time.monotonic()
             flood.close()
-            wait_for("the flooding agent to end", lambda: not alive(pids("codex")[3]))
+            wait_for("the flooding agent to end", 10, lambda: not alive(pids("codex")[3]))
             check(time.monotonic() - started < 5, "a dropped request ends it")
             (shared["codex"] / "flood").unlink()
             (shared["codex"] / "finish").touch()
@@ -143,11 +133,11 @@ def main():
             check(daemon.poll() is None, "the daemon is still there")
             (shared["codex"] / "flood").touch()
             last = begin("/v1/chats/agent-sign-in", {"profile": "codex"})
-            wait_for("the last page", lambda: len(pids("codex")) == 6)
+            wait_for("the last page", 10, lambda: len(pids("codex")) == 6)
             started = time.monotonic()
             daemon.terminate()
             daemon.wait(10)
-            wait_for("the last agent to end", lambda: not alive(pids("codex")[5]))
+            wait_for("the last agent to end", 10, lambda: not alive(pids("codex")[5]))
             check(time.monotonic() - started < 5, "stopping the daemon ends a sign-in, also of an agent that floods us")
             last.close()
 

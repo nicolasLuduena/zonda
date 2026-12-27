@@ -74,26 +74,21 @@ priv fn exp_record(job_id: str, project_dir: str, total: u64) -> ExportRecord {
     }
 }
 
-priv fn exp_posted(path: str, body: str) -> Request {
-    let bytes = std.bytes.Bytes.new()
-    bytes.push_str(body)
-    Request {
-        method: .Post,
-        path: path.clone(),
-        query: "",
-        socket_key: "",
-        body: move bytes,
-    }
-}
-
 test "MCP export output_name and job_id validation match Rust" {
-    assert (try validate_export_output_name("hero.png")) is .Ok(_)
-    assert (try validate_export_output_name("social/instagram-story.png")) is .Ok(_)
+    assert (try validate_output_name("hero.png")) is .Ok(_)
+    assert (try validate_output_name("social/instagram-story.png")) is .Ok(_)
     for bad in [
         "",
         "   ",
+        "\u{00A0}",
+        "\u{3000}",
         "../escape.png",
         "a/../../escape.png",
+        "C:../escape.png",
+        "C:..",
+        "c:../a.png",
+        "C:escape.png",
+        "C:.hidden.png",
         "/absolute.png",
         "a\\b.png",
         ".hidden.png",
@@ -101,11 +96,12 @@ test "MCP export output_name and job_id validation match Rust" {
         "a//b.png",
         "nul\u{0}.png",
     ] {
-        assert (try validate_export_output_name(bad)) is .Err(e) && e is .InvalidExportRequest { .. }
+        assert (try validate_output_name(bad)) is .Err(e) && e is .InvalidExportRequest { .. }
+        assert (try resolve_base_output_name(.Some(bad.clone()), "deliv", .Png, 1u64)) is .Err(e) && e is .InvalidExportRequest { .. }
     }
-    let long = "a".repeat(MAX_EXPORT_OUTPUT_NAME_BYTES)
+    let long = "a".repeat(export.MAX_OUTPUT_NAME_BYTES)
     let too_long = "${long}.png"
-    assert (try validate_export_output_name(too_long)) is .Err(e) && e is .InvalidExportRequest { .. }
+    assert (try validate_output_name(too_long)) is .Err(e) && e is .InvalidExportRequest { .. }
 
     assert (try validate_export_job_id("export-1")) is .Ok(_)
     for bad in ["", "   ", "job/1", "job\\1", "..", "job..1", "job\u{0}"] {
@@ -210,7 +206,7 @@ test "an export without a name of its own lies beside the files that are there" 
     }
 }
 
-fn exp_start(folder: str, more: str) -> Request { exp_posted("/v1/exports/start", "{\"project_dir\":${std.json.encode(folder)},\"deliverable_id\":\"deliv\"${more}}") }
+fn exp_start(folder: str, more: str) -> Request { posted("/v1/exports/start", "{\"project_dir\":${std.json.encode(folder)},\"deliverable_id\":\"deliv\"${more}}") }
 
 test "an export goes to the folder that was asked for, where nothing is replaced, and as good as asked for" {
     provide { std.sys.Host } {
@@ -294,10 +290,6 @@ priv fn exp_front(move poller: std.sys.Poller, move clients: Vec<Client>) -> Fro
         now: http.Now { ms: 0u64, date: [0u8; 37] },
         stopping: false,
     }
-}
-
-priv fn exp_close_fd_quiet(move fd: std.os.Fd) needs { std.sys.Net } {
-    let _ = try std.sys.Net.close(move fd)
 }
 
 priv fn exp_close_raw_quiet(raw: i32) needs { std.sys.Net } {
@@ -447,7 +439,7 @@ test "export starts enforce MAX_ACTIVE_EXPORT_JOBS and refuse the ninth with 409
             std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 },
             std.sys.ListenOptions {},
         )?
-        defer exp_close_fd_quiet(move listener)
+        defer { let _ = try std.sys.Net.close(move listener) }
         let port = std.sys.Net.local_port(listener)?
         let client_socket = std.sys.Net.connect(
             std.sys.SocketAddr.localhost(port),
@@ -456,7 +448,7 @@ test "export starts enforce MAX_ACTIVE_EXPORT_JOBS and refuse the ninth with 409
         let client_raw = std.os.into_raw(move client_socket)
         defer exp_close_raw_quiet(client_raw)
         let server_socket = std.sys.Net.accept(listener)?
-        defer exp_close_fd_quiet(move server_socket)
+        defer { let _ = try std.sys.Net.close(move server_socket) }
 
         let client = Client {
             fd: client_raw,

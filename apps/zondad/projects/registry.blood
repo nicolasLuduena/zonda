@@ -56,7 +56,8 @@ pub fn RegistryError.to_reply(err: RegistryError) -> Reply {
 }
 
 /// One recent-project record stored in `<config_dir>/projects.json`.
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
 pub struct RegistryEntry {
     pub path: str,
     pub title: str,
@@ -85,7 +86,8 @@ pub fn RegistryEntry.validate(entry: RegistryEntry) fails { RegistryError } {
 }
 
 /// Hybrid Project registry listing recently created or opened Zonda Projects.
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
 pub struct ProjectRegistry {
     pub schema_version: u32,
     pub projects: Vec<RegistryEntry>,
@@ -211,9 +213,7 @@ priv fn registry_remove_project(
 
 /// Serializes `ProjectRegistry` as compact JSON for HTTP responses.
 pub fn ProjectRegistry.to_json(reg: ProjectRegistry) -> str {
-    let w = std.json.Writer.new()
-    write_project_registry(reg, mut w)
-    w.finish()
+    std.json.encode(reg)
 }
 
 /// Serializes `ProjectRegistry` as pretty-printed JSON with a trailing newline for `projects.json`.
@@ -264,105 +264,39 @@ priv fn registry_save(
     }
 }
 
-priv fn write_project_registry(reg: ProjectRegistry, mut w: std.json.Writer) {
-    w.begin_object()
-    w.field_u64("schema_version", reg.schema_version.to_u64())
-    w.key("projects")
-    w.begin_array()
-    for entry in reg.projects {
-        w.begin_object()
-        w.field_str("path", entry.path)
-        w.field_str("title", entry.title)
-        w.field_str("last_opened", entry.last_opened)
-        w.end_object()
+priv fn validate_strict_json_value(mut r: zonda.doc.JsonReader) fails { zonda.doc.DocError } {
+    r.skip_ws()
+    if r.at >= r.src.len() { fail zonda.doc.malformed(.Eof, "EOF while parsing a value") }
+    match r.src.byte(r.at) {
+        '{' => {
+            r.begin_object()?
+            let seen: Set<str> = Set.new()
+            let first = true
+            while r.next_key(first)? is .Some(key) {
+                first = false
+                if !seen.insert(key.clone()) { fail zonda.doc.malformed(.Data, "duplicate field `${key}`") }
+                validate_strict_json_value(mut r)?
+            }
+        },
+        '[' => {
+            r.begin_array()?
+            let first = true
+            while r.next_elem(first)? {
+                first = false
+                validate_strict_json_value(mut r)?
+            }
+        },
+        _ => r.skip_any_value()?,
     }
-    w.end_array()
-    w.end_object()
 }
 
 priv fn decode_project_registry(text: str) -> ProjectRegistry fails { RegistryError } {
     let r = zonda.doc.JsonReader.new(text)
-    try { r.begin_object()? } catch { e => fail .MalformedJson { detail: e.message() } }
-    let schema_version: Option<u32> = .None
-    let projects: Option<Vec<RegistryEntry>> = .None
-    let first = true
-    loop {
-        let next = try { r.next_key(first)? } catch { e => fail .MalformedJson { detail: e.message() } }
-        let .Some(key) = next else { break }
-        first = false
-        match key {
-            "schema_version" => {
-                if schema_version is .Some(_) {
-                    fail .MalformedJson { detail: "duplicate field `schema_version`" }
-                }
-                let v = try { r.read_u32()? } catch { e => fail .MalformedJson { detail: e.message() } }
-                schema_version = .Some(v)
-            },
-            "projects" => {
-                if projects is .Some(_) {
-                    fail .MalformedJson { detail: "duplicate field `projects`" }
-                }
-                projects = .Some(decode_registry_entries(mut r)?)
-            },
-            _ => fail .MalformedJson { detail: "unknown field `${key}`" },
-        }
-    }
-    try { r.expect_eof()? } catch { e => fail .MalformedJson { detail: e.message() } }
-    let .Some(sv) = schema_version else {
-        fail .MalformedJson { detail: "missing field `schema_version`" }
-    }
-    let .Some(entries) = projects else {
-        fail .MalformedJson { detail: "missing field `projects`" }
-    }
-    ProjectRegistry { schema_version: sv, projects: move entries }
-}
-
-priv fn decode_registry_entries(mut r: zonda.doc.JsonReader) -> Vec<RegistryEntry> fails { RegistryError } {
-    try { r.begin_array()? } catch { e => fail .MalformedJson { detail: e.message() } }
-    let list: Vec<RegistryEntry> = []
-    let first = true
-    loop {
-        let more = try { r.next_elem(first)? } catch { e => fail .MalformedJson { detail: e.message() } }
-        if !more { break }
-        first = false
-        list.push(decode_registry_entry(mut r)?)
-    }
-    list
-}
-
-priv fn decode_registry_entry(mut r: zonda.doc.JsonReader) -> RegistryEntry fails { RegistryError } {
-    try { r.begin_object()? } catch { e => fail .MalformedJson { detail: e.message() } }
-    let path: Option<str> = .None
-    let title: Option<str> = .None
-    let last_opened: Option<str> = .None
-    let first = true
-    loop {
-        let next = try { r.next_key(first)? } catch { e => fail .MalformedJson { detail: e.message() } }
-        let .Some(key) = next else { break }
-        first = false
-        match key {
-            "path" => {
-                if path is .Some(_) { fail .MalformedJson { detail: "duplicate field `path`" } }
-                let v = try { r.read_str()? } catch { e => fail .MalformedJson { detail: e.message() } }
-                path = .Some(v)
-            },
-            "title" => {
-                if title is .Some(_) { fail .MalformedJson { detail: "duplicate field `title`" } }
-                let v = try { r.read_str()? } catch { e => fail .MalformedJson { detail: e.message() } }
-                title = .Some(v)
-            },
-            "last_opened" => {
-                if last_opened is .Some(_) { fail .MalformedJson { detail: "duplicate field `last_opened`" } }
-                let v = try { r.read_str()? } catch { e => fail .MalformedJson { detail: e.message() } }
-                last_opened = .Some(v)
-            },
-            _ => fail .MalformedJson { detail: "unknown field `${key}`" },
-        }
-    }
-    let .Some(p) = path else { fail .MalformedJson { detail: "missing field `path`" } }
-    let .Some(t) = title else { fail .MalformedJson { detail: "missing field `title`" } }
-    let .Some(lo) = last_opened else { fail .MalformedJson { detail: "missing field `last_opened`" } }
-    RegistryEntry { path: p, title: t, last_opened: lo }
+    try {
+        validate_strict_json_value(mut r)?
+        r.expect_eof()?
+    } catch { e => fail .MalformedJson { detail: e.message() } }
+    try { std.json.decode<ProjectRegistry>(text)? } catch { e => fail .MalformedJson { detail: std.text.show(e) } }
 }
 
 /// Opens `path` non-blockingly without following symlinks (`O_NONBLOCK | O_NOFOLLOW`),

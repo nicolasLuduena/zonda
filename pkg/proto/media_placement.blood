@@ -1,0 +1,219 @@
+/// Shared pure media placement and timed-reel ripple-shift helpers consumed by both `zondad`
+/// (Library add) and `zonda_ui` (Media panel placement).
+namespace zonda.proto
+
+/// Less room than this at the end of a reel does not truncate a newly placed still photo.
+pub const LEAST_PHOTO_TICKS: i64 = zonda.time.TICKS_PER_SECOND / 2
+
+/// Inputs for placing a visual or audio item onto a timed reel.
+pub struct TimedVisualPlacement {
+    pub comp_id: str,
+    pub media: zonda.doc.SmartMedia,
+    pub clip_name: str,
+    pub start: zonda.time.Ticks,
+    pub whole_duration: zonda.time.Ticks,
+    pub at: Option<(f32, f32)> = .None,
+    pub explicit_time: bool = false,
+    pub lane_track_id: Option<str> = .None,
+    pub lane_empty: bool = false,
+    pub track_name_video: str = "Video",
+    pub track_name_overlay: str = "Overlay",
+}
+
+/// Planned commands and allocated IDs from [[plan_timed_visual_placement]].
+pub struct TimedVisualPlan {
+    pub commands: Vec<Command>,
+    pub tracks: Set<str>,
+    pub clips: Set<str>,
+    pub start: zonda.time.Ticks,
+    pub duration: zonda.time.Ticks,
+    pub range: zonda.time.TimeRange,
+    pub sounds: Vec<zonda.doc.AudioTrack>,
+    pub one: zonda.time.Rational,
+}
+
+/// Returns `base`, or `base-2`, `base-3`, ... when already present in `taken`.
+pub fn free_doc_id(base: str, taken: Set<str>) -> str {
+    if !taken.contains(base) { return base.clone() }
+    let n: u64 = 2
+    while taken.contains("${base}-${n}") { n += 1 }
+    "${base}-${n}"
+}
+
+/// Where a picture or video lies on a page or reel of size `width`x`height`, centered at `at`
+/// (or canvas center). Videos fit to fill one side; images keep 1:1 scale when they fit.
+pub fn seat_of(media: zonda.doc.SmartMedia, width: u32, height: u32, at: Option<(f32, f32)>) -> zonda.doc.Transform2D {
+    let (x, y) = at ?? (width.to_f32() / 2.0, height.to_f32() / 2.0)
+    let fits = std.num.min(
+        width.to_f32() / std.num.max(media.width, 1u32).to_f32(),
+        height.to_f32() / std.num.max(media.height, 1u32).to_f32(),
+    )
+    let scale = if media.kind == .Video { fits } else { std.num.min(fits, 1.0) }
+    zonda.doc.Transform2D { x, y, scale_x: scale, scale_y: scale, rotation_deg: 0.0f32 }
+}
+
+/// Returns `true` when `taken` is a valid range that does not intersect `range`.
+pub fn leaves_free(taken: Result<zonda.time.TimeRange, zonda.doc.DocError>, range: zonda.time.TimeRange) -> bool {
+    taken is .Ok(t) && !t.intersects(range)
+}
+
+/// Returns `true` when `sound` runs in sync with `clip` (same file, same playback rate, aligned offsets).
+pub fn is_sound_of(sound: zonda.doc.AudioClip, clip: zonda.doc.Clip) -> bool {
+    if sound.media_id != clip.media_id || sound.playback_rate != clip.playback_rate { return false }
+    let .Ok(film_ticks) = (try sound.timeline_in.checked_sub(clip.timeline_in)) else { return false }
+    let .Ok(file_ticks) = (try sound.source_in.checked_sub(clip.source_in)) else { return false }
+    let film = film_ticks.value
+    let file = file_ticks.value
+    let a = std.u64.mul_wide(film.unsigned_abs(), clip.playback_rate.num().unsigned_abs())
+    let b = std.u64.mul_wide(file.unsigned_abs(), clip.playback_rate.den().unsigned_abs())
+    (film < 0) == (file < 0) && a.hi == b.hi && a.lo == b.lo
+}
+
+/// Shifts downstream clips on `track` AND their synced + subsequent audio clips so video-lane
+/// photo insertions keep audio in sync, returning the move commands and the furthest clip end.
+pub fn clear_room_for_clip(
+    comp_id: str,
+    track: zonda.doc.Track,
+    sounds: Vec<zonda.doc.AudioTrack>,
+    range: zonda.time.TimeRange,
+) -> (Vec<Command>, zonda.time.Ticks) fails { zonda.time.TimeError } {
+    let commands: Vec<Command> = []
+    let last = zonda.time.ZERO
+    let behind = [c.clone() for c in track.clips if c.timeline_in >= range.start]
+    if behind.is_empty() { return (commands, zonda.time.ZERO) }
+    let first = behind[0].timeline_in.value
+    for c in behind { first = std.num.min(first, c.timeline_in.value) }
+    if first >= range.end.value { return (commands, zonda.time.ZERO) }
+    let by = range.end.checked_sub(zonda.time.Ticks.new(first))?
+    behind.sort_by(|a, b| b.timeline_in.value.cmp(a.timeline_in.value))
+    for c in behind {
+        let to = c.timeline_in.checked_add(by)?
+        let end = to.checked_add(c.duration)?
+        if end > last { last = end }
+        commands.push(.MoveClip {
+            composition_id: comp_id.clone(),
+            track_id: track.id.clone(),
+            clip_id: c.id.clone(),
+            target_track_id: .None,
+            new_timeline_in: to,
+        })
+    }
+    for t in sounds {
+        let from: Option<i64> = .None
+        for a in t.clips {
+            if a.timeline_in >= range.start && behind.any(|c| is_sound_of(a, c)) {
+                from = match from {
+                    .Some(cur) => .Some(std.num.min(cur, a.timeline_in.value)),
+                    .None => .Some(a.timeline_in.value),
+                }
+            }
+        }
+        let .Some(from_ticks) = from else { continue }
+        let along = [a.clone() for a in t.clips if a.timeline_in.value >= from_ticks]
+        along.sort_by(|a, b| b.timeline_in.value.cmp(a.timeline_in.value))
+        for a in along {
+            let to = a.timeline_in.checked_add(by)?
+            let end = to.checked_add(a.duration)?
+            if end > last { last = end }
+            commands.push(.UpdateAudioClip {
+                composition_id: comp_id.clone(),
+                track_id: t.id.clone(),
+                clip_id: a.id.clone(),
+                timeline_in: .Some(to),
+            })
+        }
+    }
+    (commands, last)
+}
+
+/// Computes timed-reel placement commands (timeline extension, ripple shift, and visual clip/track).
+pub fn plan_timed_visual_placement(
+    project: zonda.doc.Project,
+    timeline: zonda.doc.Timeline,
+    input: TimedVisualPlacement,
+) -> TimedVisualPlan fails { zonda.time.TimeError } {
+    if input.start.value < 0 || timeline.duration.value < 0 {
+        fail zonda.time.TimeError.InvalidRange { start: input.start, end: timeline.duration }
+    }
+    let left = timeline.duration.value - input.start.value
+    let onto: Option<zonda.doc.Track> = if input.lane_track_id is .Some(tid) {
+        let found: Option<zonda.doc.Track> = .None
+        for t in timeline.tracks {
+            if t.id == tid && (t.kind is .Video) { found = .Some(t.clone()); break }
+        }
+        found
+    } else { .None }
+    let followed = onto is .Some(t) && t.clips.any(|c| c.timeline_in >= input.start)
+    let duration = if input.media.kind != .Video && !followed && left >= LEAST_PHOTO_TICKS && left < input.whole_duration.value {
+        zonda.time.Ticks.new(left)
+    } else {
+        input.whole_duration
+    }
+    let range = zonda.time.TimeRange.from_start_duration(input.start, duration)?
+
+    let commands: Vec<Command> = []
+    let sounds = project.audio_tracks_for(input.comp_id)
+    let moves: Vec<Command> = []
+    let end = range.end
+    if onto is .Some(track) {
+        let (made, last) = clear_room_for_clip(input.comp_id, track, sounds, range)?
+        moves = move made
+        if last > end { end = last }
+    }
+    if end > timeline.duration {
+        commands.push(.UpdateTimeline { composition_id: input.comp_id.clone(), duration: .Some(end) })
+    }
+    for mv in move moves { commands.push(move mv) }
+
+    let tracks: Set<str> = Set.new()
+    let clips: Set<str> = Set.new()
+    for t in timeline.tracks { let _ = tracks.insert(t.id.clone()); for c in t.clips { let _ = clips.insert(c.id.clone()) } }
+    for t in sounds { let _ = tracks.insert(t.id.clone()); for c in t.clips { let _ = clips.insert(c.id.clone()) } }
+
+    let one = zonda.time.Rational.new(1, 1)?
+    if input.media.kind != .Audio {
+        let has_lane = input.lane_track_id is .Some(_) || input.lane_empty
+        let goes_video = if input.media.kind == .Video || has_lane { true }
+            else if input.at is .Some(_) || input.explicit_time { false }
+            else if timeline.tracks.all(|t| t.kind is .Caption) { true }
+            else { timeline.tracks.any(|t| t.kind is .Video && t.visible && t.clips.all(|c| leaves_free(try c.timeline_range(), range))) }
+        let kind: zonda.doc.TrackKind = if goes_video { .Video } else { .Overlay }
+        let id = free_doc_id("clip-${input.media.id}", clips)
+        let _ = clips.insert(id.clone())
+        let clip = zonda.doc.Clip {
+            id,
+            name: input.clip_name.clone(),
+            media_id: input.media.id.clone(),
+            timeline_in: input.start,
+            duration,
+            source_in: zonda.time.ZERO,
+            playback_rate: one,
+            opacity: 1.0f32,
+            transform: seat_of(input.media, timeline.width, timeline.height, input.at),
+        }
+        let free: Option<str> = if onto is .Some(t) { .Some(t.id.clone()) } else { .None }
+        let above: u64 = 0
+        for i in 0..timeline.tracks.len() {
+            let t = timeline.tracks[i]
+            if t.kind == .Video || t.kind == kind { above = i + 1 }
+            if free is .None && t.kind == kind && t.visible && t.clips.all(|c| leaves_free(try c.timeline_range(), range)) {
+                free = .Some(t.id.clone())
+            }
+        }
+        match free {
+            .Some(track_id) => commands.push(.AddClip { composition_id: input.comp_id.clone(), track_id, clip }),
+            .None => {
+                let tid = free_doc_id(if kind == .Video { "track-video" } else { "track-overlay" }, tracks)
+                let _ = tracks.insert(tid.clone())
+                let tname = if kind == .Video { input.track_name_video.clone() } else { input.track_name_overlay.clone() }
+                commands.push(.AddTrack {
+                    composition_id: input.comp_id.clone(),
+                    track: zonda.doc.Track { id: tid, name: tname, kind, visible: true, clips: [clip] },
+                    index: .Some(above),
+                })
+            }
+        }
+    }
+
+    TimedVisualPlan { commands, tracks, clips, start: input.start, duration, range, sounds, one }
+}

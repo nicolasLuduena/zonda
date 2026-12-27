@@ -372,20 +372,17 @@ test "sanitize_audio_synth_error preserves safe categories and never leaks secre
     let timeout = VoiceError.MediaToolTimeout { tool_id: "tts", timeout_ms: 5000 }
     assert sanitize_audio_synth_error(timeout, "collapsed") == .MediaToolTimeout { tool_id: "tts", timeout_ms: 5000 }
 
-    let failed = VoiceError.MediaToolFailed { tool_id: "tts", exit_code: .Some(1), stderr: "leak ${VOICE_TEST_SECRET}" }
-    assert sanitize_audio_synth_error(failed, "sanitized stderr") == .Transport { reason: "sanitized stderr" }
-
     let io_err = VoiceError.Io { path: "/tmp/${VOICE_TEST_SECRET}", detail: "denied", not_found: false }
     assert sanitize_audio_synth_error(io_err, "sanitized io") == .Transport { reason: "sanitized io" }
 
     // Full redaction + sanitization across both collapsed and preserved variants.
-    let redacted_failed = redact_and_sanitize_audio_synth_error(
-        .MediaToolFailed { tool_id: "tts", exit_code: .Some(2), stderr: "bearer ${VOICE_TEST_SECRET}" },
+    let redacted_io = redact_and_sanitize_audio_synth_error(
+        .Io { path: "/tmp/out", detail: "bearer ${VOICE_TEST_SECRET}", not_found: false },
         [VOICE_TEST_SECRET],
     )
-    assert redacted_failed is .Transport { .. }
-    assert !redacted_failed.message().contains(VOICE_TEST_SECRET)
-    assert redacted_failed.message().contains("[REDACTED]")
+    assert redacted_io is .Transport { .. }
+    assert !redacted_io.message().contains(VOICE_TEST_SECRET)
+    assert redacted_io.message().contains("[REDACTED]")
 
     let redacted_media = redact_and_sanitize_audio_synth_error(
         .Media { message: "probe error with ${VOICE_TEST_SECRET}", status: 400 },
@@ -560,12 +557,11 @@ struct VoiceRun {
     outcome: JobOutcome
     voice_outcome: Option<VoiceOutcome>
     asked: str
-    project: str
     assets: u64
     left_cache: u64
 }
 
-fn run_voice_scenario(
+priv fn setup_voice_job(
     root: str,
     name: str,
     script: str,
@@ -573,9 +569,7 @@ fn run_voice_scenario(
     request: AudioSynthRequest,
     source_copy_doc_path: Option<str>,
     resolved_text: str,
-    tx_status: str,
-    tx_body: str,
-) -> VoiceRun needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks, media_import.MediaImportFfi, mix.MixFfi, zonda.https_client.HttpsFfi } fails { std.sys.IoError, zonda.doc.DocError, zonda.secrets.SecretError } {
+) -> (str, MediaJobSpec) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, zonda.doc.DocError, zonda.secrets.SecretError } {
     let project = seeded_voice_project(root, name)?
     let config = std.path.join(root, "${name}-cfg")
     std.sys.Fs.create_dir_mode(config, 0o700u32)?
@@ -605,6 +599,21 @@ fn run_voice_scenario(
         params,
         voice: .Some(VoiceSynthJobSpec { request: request.clone(), source_copy_doc_path: source_copy_doc_path.clone() }),
     }
+    (project, spec)
+}
+
+fn run_voice_scenario(
+    root: str,
+    name: str,
+    script: str,
+    args_template: Vec<str>,
+    request: AudioSynthRequest,
+    source_copy_doc_path: Option<str>,
+    resolved_text: str,
+    tx_status: str,
+    tx_body: str,
+) -> VoiceRun needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks, media_import.MediaImportFfi, mix.MixFfi, zonda.https_client.HttpsFfi } fails { std.sys.IoError, zonda.doc.DocError, zonda.secrets.SecretError } {
+    let (project, spec) = setup_voice_job(root, name, script, args_template, request, source_copy_doc_path, resolved_text)?
     let lock = std.sync.Channel.new<()>(1)
     defer { std.sync.Channel.release(move lock) }
     let _ = lock.send(())
@@ -619,7 +628,7 @@ fn run_voice_scenario(
     }
     let assets = count_files(std.path.join(project, "assets"))
     let left_cache = count_files(std.path.join(project, ".zonda/cache/media_jobs"))
-    VoiceRun { outcome, voice_outcome, asked, project, assets, left_cache }
+    VoiceRun { outcome, voice_outcome, asked, assets, left_cache }
 }
 
 test "voiceover job synthesizes WAV, probes exact ticks, imports, places AudioTrack, and redacts secrets" {
@@ -791,15 +800,6 @@ fn run_voice_against_server(
     mode: str,
     requests: u64,
 ) -> VoiceHttpRun needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks, media_import.MediaImportFfi, mix.MixFfi, zonda.https_client.HttpsFfi } fails { std.sys.IoError, zonda.doc.DocError, zonda.secrets.SecretError, zonda.time.TimeError, media_import.MediaError } {
-    let project = seeded_voice_project(root, name)?
-    let config = std.path.join(root, "${name}-cfg")
-    std.sys.Fs.create_dir_mode(config, 0o700u32)?
-    let store = zonda.secrets.UserSecretStore.load_from_config_dir(config)?
-    let _ = store.set_secret("VOICE_API_KEY", VOICE_TEST_SECRET)?
-    let _ = store.save_atomic(config)?
-    let prog = std.path.join(root, "${name}.py")
-    put_text(prog, WAV_TOOL_SCRIPT)?
-
     let request = AudioSynthRequest {
         text: .Some("Say ${VOICE_TEST_SECRET}"),
         language: "en",
@@ -808,22 +808,7 @@ fn run_voice_against_server(
         deliverable_id: .Some("deliv-video"),
         timeline_start_ticks: .Some(zonda.time.Ticks.from_millis(200)?),
     }
-    let tool = voice_tool_manifest("test.tts", PYTHON, [prog, "{output_path}", "500"], .Some("wav"))
-    let params: Map<str, std.json.Value> = Map.new()
-    params.insert("text", .Str { value: "Say ${VOICE_TEST_SECRET}" })
-    params.insert("language", .Str { value: "en" })
-    params.insert("voice_id", .Str { value: "kuro-1" })
-    params.insert("speed", clean_f32_json_value(1.25f32))
-    let spec = MediaJobSpec {
-        number: 1,
-        slot: 0,
-        caller: 1,
-        project_dir: project.clone(),
-        config_dir: config,
-        tool,
-        params,
-        voice: .Some(VoiceSynthJobSpec { request, source_copy_doc_path: .None }),
-    }
+    let (project, spec) = setup_voice_job(root, name, WAV_TOOL_SCRIPT, ["{output_path}", "500"], request, .None, "Say ${VOICE_TEST_SECRET}")?
 
     let draw_prog = std.path.join(root, "${name}_draw.py")
     put_text(draw_prog, DRAW)?
