@@ -2,17 +2,39 @@
 // stdio command symlink resolution for [[ExternalMcpRegistry]].
 namespace zonda.acp
 
-/// Checks whether a stdio command on disk (when given as a path containing `/` or `\`) resolves
-/// via symlinks to a denied shell, wrapper, or script interpreter.
-pub fn ExternalMcpServer.validate_command_on_disk(s: ExternalMcpServer) needs { std.sys.Fs } fails { AcpError } {
+/// Checks whether a stdio command on disk (whether path-qualified or resolved via `PATH`)
+/// canonicalizes via symlinks to a denied shell or execution trampoline.
+pub fn ExternalMcpServer.validate_command_on_disk(s: ExternalMcpServer) needs { std.sys.Env, std.sys.Fs } fails { AcpError } {
+    s.validate_command_on_disk_with_path(std.sys.Env.var("PATH"))?
+}
+
+/// Same as [[ExternalMcpServer.validate_command_on_disk]] with an explicit `PATH` value.
+pub fn ExternalMcpServer.validate_command_on_disk_with_path(
+    s: ExternalMcpServer,
+    path_env: Option<str>,
+) needs { std.sys.Fs } fails { AcpError } {
     let .Stdio { command, .. } = s.transport else { return () }
-    if !command.contains("/") && !command.contains("\\") { return () }
-    let resolved = try std.sys.Fs.resolve(command)
-    if resolved is .Ok(target) {
-        if is_shell_interpreter(target) {
+    if command.contains("/") || command.contains("\\") {
+        let resolved = try std.sys.Fs.resolve(command)
+        if resolved is .Ok(target) && is_shell_interpreter(target) {
             fail AcpError.InvalidExternalMcp {
                 field: "command",
-                reason: "stdio command symlink resolves to a forbidden shell, wrapper, or script interpreter",
+                reason: "stdio command symlink resolves to a forbidden shell or execution trampoline",
+            }
+        }
+        return ()
+    }
+    let .Some(path_str) = path_env else { return () }
+    for dir in path_str.split(":") {
+        if dir.is_empty() { continue }
+        let candidate = ext_join_path(dir, command)
+        if ext_lstat_opt(candidate)? is .Some(st) && (st.kind is .File | .Symlink) {
+            let resolved = try std.sys.Fs.resolve(candidate)
+            if resolved is .Ok(target) && is_shell_interpreter(target) {
+                fail AcpError.InvalidExternalMcp {
+                    field: "command",
+                    reason: "stdio command on PATH resolves to a forbidden shell or execution trampoline",
+                }
             }
         }
     }
@@ -21,7 +43,7 @@ pub fn ExternalMcpServer.validate_command_on_disk(s: ExternalMcpServer) needs { 
 
 /// Loads `<config_dir>/external-mcp.json` using default bounds. Returns an empty registry when
 /// `config_dir` or `external-mcp.json` does not yet exist.
-pub fn ExternalMcpRegistry.load(config_dir: str) -> ExternalMcpRegistry needs { std.sys.Fs } fails { AcpError } {
+pub fn ExternalMcpRegistry.load(config_dir: str) -> ExternalMcpRegistry needs { std.sys.Env, std.sys.Fs } fails { AcpError } {
     ExternalMcpRegistry.load_with_limits(config_dir, ExternalMcpLimits.default())?
 }
 
@@ -30,7 +52,7 @@ pub fn ExternalMcpRegistry.load(config_dir: str) -> ExternalMcpRegistry needs { 
 pub fn ExternalMcpRegistry.load_with_limits(
     config_dir: str,
     limits: ExternalMcpLimits,
-) -> ExternalMcpRegistry needs { std.sys.Fs } fails { AcpError } {
+) -> ExternalMcpRegistry needs { std.sys.Env, std.sys.Fs } fails { AcpError } {
     validate_no_traversal(config_dir)?
     let clean = ext_normalize_symlink_path(config_dir)?
     let dir_stat = ext_lstat_opt(clean)?
@@ -108,7 +130,7 @@ pub fn ExternalMcpRegistry.load_with_limits(
 
 /// Atomically persists the registry to `<config_dir>/external-mcp.json` with `0600`
 /// permissions on Unix. Creates a missing `config_dir` with `0700` permissions on Unix.
-pub fn ExternalMcpRegistry.save(r: ExternalMcpRegistry, config_dir: str) -> str needs { std.sys.Fs } fails { AcpError } {
+pub fn ExternalMcpRegistry.save(r: ExternalMcpRegistry, config_dir: str) -> str needs { std.sys.Env, std.sys.Fs } fails { AcpError } {
     validate_no_traversal(config_dir)?
     r.validate()?
     for srv in r.servers {

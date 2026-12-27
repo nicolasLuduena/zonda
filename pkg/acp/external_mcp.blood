@@ -146,7 +146,7 @@ pub fn ExternalMcpServer.validate(s: ExternalMcpServer) fails { AcpError } {
             if is_shell_interpreter(command) {
                 fail AcpError.InvalidExternalMcp {
                     field: "command",
-                    reason: "shell interpreters, wrappers, and script runtimes are forbidden for External MCP stdio commands",
+                    reason: "shell interpreters and execution trampolines are forbidden for External MCP stdio commands",
                 }
             }
             if args.len() > MAX_EXTERNAL_MCP_ARGS {
@@ -245,9 +245,11 @@ pub fn ExternalMcpServer.resolve_to_mcp_config(
 /// the validated [[McpServerConfig]] and the deduplicated sorted list of secret/credential values
 /// that must be scrubbed from persisted chat logs, events, answers, MCP outputs, and diagnostics.
 ///
-/// Consistent with [[ExternalMcpServer.redacted]], EVERY resolved HTTP header value and EVERY
-/// resolved stdio env value with byte length `>= MIN_SCRUBBED_SECRET_BYTES` is registered for
-/// scrubbing (along with auth-scheme tails and URI userinfo credentials).
+/// Scrubs all resolved `Http.headers` values (`>= 4` bytes), all resolved `${secret:...}` /
+/// `${env:...}` substitutions, all URI userinfo credentials, all auth-scheme tails, all literal
+/// secret segments around `${...}`, all `Stdio.env` values under secret-like keys, and any
+/// non-trivial token-shaped custom-key `Stdio.env` literals without over-scrubbing benign config
+/// words (`true`, `info`, `read`, `production`, etc.).
 pub fn ExternalMcpServer.resolve_to_mcp_config_with_secrets(
     s: ExternalMcpServer,
     lookup: |SecretRefKind, str| -> Option<str>,
@@ -260,7 +262,7 @@ pub fn ExternalMcpServer.resolve_to_mcp_config_with_secrets(
             let resolved_headers: Map<str, str> = Map.new()
             for k in sorted_string_keys(headers) {
                 let .Some(raw_v) = headers.lookup(k) else { continue }
-                let (resolved, _) = resolve_secret_references(
+                let (resolved, had_refs) = resolve_secret_references(
                     s.name, raw_v, "headers", lookup, mut sensitive,
                 )?
                 if contains_rust_control(resolved) {
@@ -269,7 +271,10 @@ pub fn ExternalMcpServer.resolve_to_mcp_config_with_secrets(
                         reason: "resolved HTTP header value cannot contain control characters",
                     }
                 }
-                collect_resolved_secret_material(resolved, mut sensitive)
+                if had_refs {
+                    collect_template_literal_secrets(raw_v, true, mut sensitive)
+                }
+                collect_resolved_http_secret_material(resolved, mut sensitive)
                 resolved_headers.insert(k.clone(), resolved)
             }
             .Http { url: url.clone(), headers: resolved_headers }
@@ -278,7 +283,7 @@ pub fn ExternalMcpServer.resolve_to_mcp_config_with_secrets(
             let resolved_env: Map<str, str> = Map.new()
             for k in sorted_string_keys(env) {
                 let .Some(raw_v) = env.lookup(k) else { continue }
-                let (resolved, _) = resolve_secret_references(
+                let (resolved, had_refs) = resolve_secret_references(
                     s.name, raw_v, "env", lookup, mut sensitive,
                 )?
                 if resolved.contains("\0") {
@@ -287,7 +292,11 @@ pub fn ExternalMcpServer.resolve_to_mcp_config_with_secrets(
                         reason: "resolved stdio env value cannot contain NUL bytes",
                     }
                 }
-                collect_resolved_secret_material(resolved, mut sensitive)
+                let secret_key = is_secret_like_env_key(k)
+                if had_refs {
+                    collect_template_literal_secrets(raw_v, secret_key, mut sensitive)
+                }
+                collect_resolved_stdio_secret_material(k, resolved, secret_key, mut sensitive)
                 resolved_env.insert(k.clone(), resolved)
             }
             .Stdio { command: command.clone(), args: args.clone(), env: resolved_env }
@@ -851,10 +860,10 @@ priv fn validate_stdio_arg(arg: str) fails { AcpError } {
             reason: "secret references are not permitted in stdio args; pass secrets via env",
         }
     }
-    if zonda.tools.looks_like_raw_credential_value(arg) {
+    if zonda.tools.looks_like_raw_credential_value(arg) || contains_inline_http_auth_pattern(arg) {
         fail AcpError.InvalidExternalMcp {
             field: "args",
-            reason: "raw credentials are not permitted in stdio args; pass secrets via env",
+            reason: "raw credentials and inline HTTP auth headers are not permitted in stdio args; pass secrets via env",
         }
     }
     let tmp_map: Map<str, bool> = Map.new()
@@ -874,6 +883,30 @@ priv fn validate_stdio_arg(arg: str) fails { AcpError } {
         }
     }
     ()
+}
+
+priv fn contains_inline_http_auth_pattern(arg: str) -> bool {
+    let lower = ascii_lower_str(arg)
+    for pat in [
+        "authorization:",
+        "proxy-authorization:",
+        "x-api-key:",
+        "x-auth-token:",
+        "x-goog-api-key:",
+        "xi-api-key:",
+        "api-key:",
+        "cookie:",
+        "set-cookie:",
+    ] {
+        if lower.contains(pat) { return true }
+    }
+    for scheme in ["bearer ", "basic "] {
+        if find_sub_from(lower, scheme, 0) is .Some(pos) {
+            let after = trim_whitespace("${lower[pos + scheme.len()..]}")
+            if !after.is_empty() { return true }
+        }
+    }
+    false
 }
 
 priv fn is_sensitive_stdio_flag(arg: str) -> bool {
@@ -1118,14 +1151,118 @@ priv fn parse_secret_ref_body(body: str, field: str) -> (SecretRefKind, str) fai
 
 // ---- Sensitive Value Collection for Scrubbing ----
 
-/// Collects every resolved header/env value with length >= MIN_SCRUBBED_SECRET_BYTES along with
+/// Collects every resolved HTTP header value (`>= MIN_SCRUBBED_SECRET_BYTES`) along with
 /// auth-scheme tails and embedded URI userinfo credentials.
-priv fn collect_resolved_secret_material(resolved: str, mut sensitive: Map<str, bool>) {
+priv fn collect_resolved_http_secret_material(resolved: str, mut sensitive: Map<str, bool>) {
     if resolved.len() >= MIN_SCRUBBED_SECRET_BYTES {
         sensitive.insert(resolved.clone(), true)
     }
     collect_auth_scheme_tail(resolved, mut sensitive)
     let _ = collect_uri_userinfo_credentials(resolved, mut sensitive)
+}
+
+/// Collects scrubbable material from a resolved `Stdio.env` entry: always scrubs URI userinfo
+/// credentials, auth-scheme tails, values under secret-like env keys, and non-trivial token-shaped
+/// custom-key literals, without over-scrubbing benign config words (`true`, `info`, `read`, `production`).
+priv fn collect_resolved_stdio_secret_material(
+    _key: str,
+    resolved: str,
+    secret_key: bool,
+    mut sensitive: Map<str, bool>,
+) {
+    let had_uri_creds = collect_uri_userinfo_credentials(resolved, mut sensitive)
+    collect_auth_scheme_tail(resolved, mut sensitive)
+    if (secret_key || had_uri_creds || is_nontrivial_env_secret_literal(resolved))
+        && resolved.len() >= MIN_SCRUBBED_SECRET_BYTES {
+        sensitive.insert(resolved.clone(), true)
+    }
+}
+
+/// Extracts non-trivial literal secret segments surrounding `${...}` templates (for example
+/// `"sk-inline-secret-9999:${env:REGION}"` -> `"sk-inline-secret-9999"`), skipping auth scheme
+/// prefixes like `"Bearer"`.
+priv fn collect_template_literal_secrets(raw: str, always_header_or_secret_key: bool, mut sensitive: Map<str, bool>) {
+    let cursor: u64 = 0
+    while cursor < raw.len() {
+        let seg = match find_sub_from(raw, "$${", cursor) {
+            .Some(start) => {
+                let s = "${raw[cursor..start]}"
+                let next_pos = match find_byte_from_ext(raw, '}', start + 2) {
+                    .Some(end) => end + 1,
+                    .None => raw.len(),
+                }
+                cursor = next_pos
+                s
+            },
+            .None => {
+                let s = "${raw[cursor..]}"
+                cursor = raw.len()
+                s
+            },
+        }
+        let cleaned = trim_template_segment(seg)
+        if cleaned.len() < MIN_SCRUBBED_SECRET_BYTES { continue }
+        let lower = ascii_lower_str(cleaned)
+        if lower == "bearer" || lower == "basic" || lower == "token" { continue }
+        if (always_header_or_secret_key && !is_benign_config_word(lower))
+            || is_nontrivial_env_secret_literal(cleaned) {
+            sensitive.insert(cleaned, true)
+        }
+    }
+}
+
+priv fn trim_template_segment(seg: str) -> str {
+    let s = trim_whitespace(seg)
+    let start: u64 = 0
+    let end = s.len()
+    while start < end && (s.byte(start) == ':' || s.byte(start) == '=' || s.byte(start) == '/' || s.byte(start) == '@') {
+        start += 1
+    }
+    while end > start && (s.byte(end - 1) == ':' || s.byte(end - 1) == '=' || s.byte(end - 1) == '/' || s.byte(end - 1) == '@') {
+        end -= 1
+    }
+    trim_whitespace("${s[start..end]}")
+}
+
+priv fn is_secret_like_env_key(key: str) -> bool {
+    let lower = ascii_lower_str(key)
+    zonda.tools.is_sensitive_key_name(lower)
+        || lower.ends_with("_pat")
+        || lower.ends_with("-pat")
+        || lower == "pat"
+        || lower.contains("private_key")
+        || lower.contains("access_key")
+        || lower.contains("client_secret")
+}
+
+priv fn is_benign_config_word(lower: str) -> bool {
+    match lower {
+        "true" | "false" | "info" | "debug" | "warn" | "warning" | "error" | "trace" | "fatal"
+        | "silent" | "verbose" | "development" | "production" | "staging" | "testing" | "test"
+        | "local" | "localhost" | "read" | "write" | "readonly" | "readwrite" | "none" | "null"
+        | "auto" | "default" | "enabled" | "disabled" | "utf8" | "utf-8" | "json" | "text"
+        | "plain" => true,
+        _ => false,
+    }
+}
+
+priv fn is_nontrivial_env_secret_literal(val: str) -> bool {
+    if zonda.tools.looks_like_raw_credential_value(val) { return true }
+    if val.len() < 8 { return false }
+    let trimmed = trim_whitespace(val)
+    if trimmed.len() < 8 { return false }
+    let lower = ascii_lower_str(trimmed)
+    if is_benign_config_word(lower) { return false }
+    let has_upper = false
+    let has_lower = false
+    let has_non_alpha = false
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b >= 'A' && b <= 'Z' { has_upper = true }
+        else if b >= 'a' && b <= 'z' { has_lower = true }
+        else { has_non_alpha = true }
+    }
+    has_non_alpha || (has_upper && has_lower)
 }
 
 priv fn collect_auth_scheme_tail(resolved: str, mut sensitive: Map<str, bool>) {
