@@ -289,6 +289,42 @@ pub fn State.flush_journal_if_dirty(mut s: State, desk: zonda_ui.Desk, force: bo
     s.flush_journal(desk, force, false)
 }
 
+/// Attempts to persist unsaved Copy Doc drafts to the recovery journal before closing the window.
+/// Returns `true` when closing cannot lose unsaved text (no own unsaved drafts, or the final
+/// durable write succeeded and marked the journal left). Returns `false` when unsaved drafts remain
+/// unprotected because the journal is off or the final write failed, leaving the journal active so
+/// the user can go back and continue editing.
+pub fn State.try_close_journal(mut s: State, desk: zonda_ui.Desk) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if s.editor.snapshot_own_unsaved_drafts().is_empty() { return true }
+    if s.journal_left { return true }
+    if !s.journal_loaded { let _ = s.load_journal_if_needed(desk) }
+    let .Some(cfg) = desk.config_dir else {
+        s.journal_error = .Some("no config_dir")
+        s.journal_warning = .Some(desk.say("copy-doc-journal-disabled-banner"))
+        return false
+    }
+    if cfg.is_empty() {
+        s.journal_error = .Some("empty config_dir")
+        s.journal_warning = .Some(desk.say("copy-doc-journal-disabled-banner"))
+        return false
+    }
+    s.journal_dirty = true
+    for _ in 0u64..JOURNAL_CLOSE_TRIES {
+        let _ = s.flush_journal(desk, true, true)
+        if !s.journal_dirty || s.journal_busy_since_ns is .None { break }
+        std.sys.Clock.sleep(std.time.millis(JOURNAL_CLOSE_WAIT_MS))
+    }
+    if s.journal_dirty || s.journal_error is .Some(_) {
+        if s.journal_busy_since_ns is .Some(_) && s.journal_error is .None {
+            s.journal_error = .Some("Busy")
+            s.journal_warning = .Some(desk.say("copy-doc-journal-busy-banner"))
+        }
+        return false
+    }
+    s.journal_left = true
+    true
+}
+
 /// Leaves this window's drafts in the journal for the next window, which is offered them. Waits up
 /// to a second for another process that holds the journal. Nothing is written after this.
 pub fn State.close_journal(mut s: State, desk: zonda_ui.Desk) needs { std.sys.Fs, std.sys.Clock } {

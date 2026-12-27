@@ -47,6 +47,10 @@ pub enum Msg {
     DevCopyTrace
     /// Collapse or expand the live performance HUD.
     DevCollapseHud
+    /// Dismisses the close-warning dialog and leads to an unsaved Copy Doc draft.
+    CloseWarningGoBack
+    /// Confirms discarding unprotected unsaved Copy Doc drafts and closes the window.
+    CloseWarningDiscard
 }
 
 /// A request that has no answer yet.
@@ -91,6 +95,8 @@ pub struct Shell {
     pictures: Pictures = Pictures {}
     /// Dev Mode: trace buffer, F12 bookmarks, frame telemetry, and HUD state.
     dev: zonda_ui.dev.State = zonda_ui.dev.State.new()
+    /// True once the user confirmed discarding unsaved drafts to close the window.
+    closing: bool = false
 }
 
 pub fn Shell.new(launch: LaunchConfig, headless: bool) -> Shell fails { zonda.i18n.Error } {
@@ -116,6 +122,7 @@ impl ui.App<Msg> for Shell {
         if s.dev.enabled { s.record_msg(msg) }
         let was_palette = s.desk.overlay == .Some(.Palette)
         let was_settings = s.desk.overlay is .Some(.Settings(_))
+        let was_close_warning = s.desk.overlay == .Some(.CloseWarning)
         let pick = s.picked()
         s.tab_chosen = false
         // Nobody did anything: a tip stays while something is waited for.
@@ -162,6 +169,8 @@ impl ui.App<Msg> for Shell {
             .DevMarkBug => s.request_bookmark()
             .DevCopyTrace => s.dev.pending_copy_trace = true
             .DevCollapseHud => s.dev.hud_collapsed = !s.dev.hud_collapsed
+            .CloseWarningGoBack => s.go_back_to_unsaved_draft(mut cmds)
+            .CloseWarningDiscard => s.discard_and_close(mut cmds)
         }
         s.settle()
         s.follow_pick(pick)
@@ -181,6 +190,10 @@ impl ui.App<Msg> for Shell {
         }
         // After the command bar, which lets go of the keyboard when it closes.
         if !was_settings && s.desk.overlay is .Some(.Settings(_)) { cmds.focus(zonda_ui.panels.settings.search_id()) }
+        if !was_close_warning && s.desk.overlay == .Some(.CloseWarning) {
+            s.desk.typing = false
+            cmds.focus(close_warning_go_back_id())
+        }
         s.mind_selection()
     }
 }
@@ -366,10 +379,52 @@ priv fn Shell.open_settings(mut s: Shell, mut cmds: ui.Cmds<Msg>) {
 
 /// The command bar with the versions, the projects or the messages in it.
 priv fn Shell.open_bar(mut s: Shell, scope: zonda_ui.panels.palette.Scope) {
+    if s.desk.overlay == .Some(.CloseWarning) { return }
     if s.desk.overlay == .Some(.Palette) && s.panels.palette.scope() == .Some(scope) { s.set_overlay(.None); return }
     s.out.speak_for(.Palette)
     s.panels.palette.enter(scope, s.desk, mut s.out)
     s.show(.Palette)
+}
+
+/// Handles a window close request (titlebar close button, WM close, Ctrl+Q / Cmd+Q).
+/// Returns `true` when closing cannot lose unsaved Copy Doc text (none exists, or the final
+/// recovery-journal write succeeded). Returns `false` and opens the confirmation dialog when
+/// unsaved Copy Doc drafts remain unprotected.
+pub fn Shell.request_close(mut s: Shell, mut w: ui.Scene<Msg>) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if s.closing { return true }
+    if s.desk.overlay == .Some(.CloseWarning) { return false }
+    if s.panels.copy_docs.try_close_journal(s.desk) { return true }
+    ui.dispatch(mut w, mut s, Msg.Show(.CloseWarning))
+    false
+}
+
+/// Dismisses the close-warning dialog and navigates directly to an unsaved Copy Doc draft.
+priv fn Shell.go_back_to_unsaved_draft(mut s: Shell, mut cmds: ui.Cmds<Msg>) {
+    s.set_overlay(.None)
+    if s.desk.mirror is .None { return }
+    if s.panels.copy_docs.editor.is_dirty() {
+        s.panels.copy_docs.editor.set_preview_open(false)
+        s.choose_tab(.CopyDoc)
+        return
+    }
+    if s.panels.copy_docs.editor.first_reachable_kept_draft() is .Some((deliv_id, copy_doc_id)) {
+        s.do_ask(.CopyDocs, .SelectDeliverable(.Some(deliv_id)))
+        s.say_to(.CopyDocs(.SelectDoc(copy_doc_id)), mut cmds)
+        s.panels.copy_docs.editor.set_preview_open(false)
+        s.choose_tab(.CopyDoc)
+        return
+    }
+    // Draft lives in another Project or belongs to a removed/replaced Copy Doc:
+    // the Copy Doc tab shows `copy-doc-recoverable-panel` at the top.
+    s.choose_tab(.CopyDoc)
+}
+
+/// Confirms discarding unprotected unsaved Copy Doc drafts and closes the window immediately.
+priv fn Shell.discard_and_close(mut s: Shell, mut cmds: ui.Cmds<Msg>) {
+    s.closing = true
+    s.panels.copy_docs.journal_left = true
+    s.set_overlay(.None)
+    cmds.quit()
 }
 
 /// Escape does one thing, the first of these that there is to do, wherever the keyboard is: it ends a
@@ -386,13 +441,15 @@ priv fn Shell.escape(mut s: Shell, mut cmds: ui.Cmds<Msg>) {
             if was_seen { return }
         }
         // The panel closes it, for some have something to forget first.
-        s.say_to(match one {
+        let close_msg: PanelMsg = match one {
             .Palette => .Palette(.Escape)
             .Export => .Export(.Close)
             .TimeTravel => .TimeTravel(.Close)
             .Settings(_) => .Settings(.Close)
             .ImageGen | .VideoGen => .Generate(.Close)
-        }, mut cmds)
+            .CloseWarning => { s.go_back_to_unsaved_draft(mut cmds); return }
+        }
+        s.say_to(move close_msg, mut cmds)
         return
     }
     if s.panels.projects.menu is .Some(_) { s.say_to(.Projects(.CloseMenu), mut cmds); return }
@@ -535,9 +592,9 @@ fn Shell.reconcile_inpaint_mask_overlay(mut s: Shell) {
     }
 }
 
-/// Undo and Redo: not under an open drawer, and only when the daemon offers them.
+/// Undo and Redo: not under an open drawer or close warning, and only when the daemon offers them.
 fn Shell.edit_history(mut s: Shell, command: str, move ask: Ask) {
-    if !s.desk.has_open_drawer() && s.desk.is_command_enabled(command) { s.push_errand(.Projects, move ask) }
+    if !s.desk.has_open_drawer() && s.desk.overlay != .Some(.CloseWarning) && s.desk.is_command_enabled(command) { s.push_errand(.Projects, move ask) }
 }
 
 fn Shell.on_splitter(mut s: Shell, handle: zonda.layout.SplitterHandle, event: kit.SplitterEvent, window_w: f32) {
@@ -1357,6 +1414,8 @@ priv fn shell_msg_name(msg: Msg) -> str {
         .DevMarkBug => "DevMarkBug"
         .DevCopyTrace => "DevCopyTrace"
         .DevCollapseHud => "DevCollapseHud"
+        .CloseWarningGoBack => "CloseWarningGoBack"
+        .CloseWarningDiscard => "CloseWarningDiscard"
         .Text(_) => "Text"
     }
 }

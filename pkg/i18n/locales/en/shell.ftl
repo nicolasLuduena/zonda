@@ -475,6 +475,17 @@ copy-doc-recoverable-copy-btn = Copy text
 copy-doc-recoverable-discard-btn = Discard draft
 copy-doc-recoverable-copy-failed = Could not copy the draft. Try again, or select the text and copy it.
 copy-doc-save-refused-other-project = Not saved: “{ $project }” was no longer the open project. Your text is kept as an unsaved draft there. Open “{ $project }” to save it.
+copy-doc-close-warning-title = Unsaved text will be lost
+copy-doc-close-warning-body = { $count ->
+    [one] You have { $count } unsaved draft that could not be saved for recovery. If you close Zonda now, it will be lost.
+   *[other] You have { $count } unsaved drafts that could not be saved for recovery. If you close Zonda now, they will be lost.
+}
+copy-doc-close-warning-projects = { $count ->
+    [one] Project: { $projects }
+   *[other] Projects: { $projects }
+}
+copy-doc-close-warning-go-back-btn = Go back
+copy-doc-close-warning-discard-btn = Discard and close
 copy-doc-editor-placeholder = Write the words that go with it…
 copy-doc-editor-aria-label = Caption
 copy-doc-guides-heading = Character limits
