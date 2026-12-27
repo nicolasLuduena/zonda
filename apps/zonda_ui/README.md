@@ -27,12 +27,12 @@ name ▾  Undo  Redo   [ command bar                ]   Versions  Export     60 
 └─────────────────────┘ └ timeline ────────────┘ └─────────────────────┘
 ```
 
-`pkg/layout` holds the widths, the tabs and whether the left pane is open; `frame.blood` only draws them.
+`pkg/layout` holds the widths, the tabs and whether the side panes are open; `frame.blood` only draws them.
 
-- **Widths.** Ask `pane_widths(v, desk)` for the room there is. Never assume a width: the sides start at 236 and 316 and can be dragged. A closed left pane is 0 wide.
+- **Widths.** Ask `pane_widths(v, desk)` for the room there is. Never assume a width: the sides start at 236 and 316 and can be dragged. A closed side pane is 0 wide.
 - **Left pane.** `Ctrl+B` closes and opens it. It starts closed in a window narrower than 980, until somebody opens it.
-- **Right pane.** Picking a layer or a clip shows Edit. Letting it go returns to the tab from before, unless a tab was chosen by hand meanwhile (`Shell.follow_pick`). A panel only changes the selection; the tab follows.
-- **Bringing a panel up.** Ask `.ShowSection(..)` or `.ShowTab(..)`, and let the shell find the place and open the left pane.
+- **Right pane.** `Ctrl+Shift+B` closes and opens it. Picking a layer or a clip shows Edit (without reopening a collapsed pane). Letting it go returns to the tab from before, unless a tab was chosen by hand meanwhile (`Shell.follow_pick`). A panel only changes the selection; the tab follows.
+- **Bringing a panel up.** Ask `.ShowSection(..)` or `.ShowTab(..)`, and let the shell find the place and open the side pane it lives in.
 - **Canvas height.** `stage_place` says where the canvas starts and how high it is. It moves down while the command bar's menu is open, so the menu never covers the picture. Whatever is placed over the canvas from outside (the film) takes its place from there too.
 - **`slot-brand`** holds the Brand panel. Brand kits (#214) go above its colors.
 
