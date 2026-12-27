@@ -10,7 +10,7 @@ const SERVICE_READERS: u64 = 2
 const STOP_MS: u64 = 10_000
 
 /// Runs the daemon until it is asked to stop. `own` is how our workers reach us.
-fn run(mut f: Front, signals: std.sys.SignalWatcher, folder: str, me: Discovery, own: OwnDoor) needs {
+fn run(mut f: Front, signals: std.sys.SignalWatcher, folder: str, me: Discovery, own: OwnDoor, code_mode_jobs: std.sync.Channel<CodeModeJob>) needs {
     std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks,
     media_import.MediaImportFfi, zonda.https_client.HttpsFfi,
     export.ExportFastFfi, frames.FramesFfi, mix.MixFfi, encode.EncodeFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
@@ -83,6 +83,7 @@ fn run(mut f: Front, signals: std.sys.SignalWatcher, folder: str, me: Discovery,
     defer { Chats.release(std.sync.Mutex.into_inner(move chats)) }
     let guard = std.sys.Process.self_path() ?? ""
     f.guard = guard.clone()
+    f.own_door = .Some(own.clone())
     scope {
         let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for n in 0..WORKERS + INSTALL_WORKERS + 1 + AGENT_STATUS_WORKERS + SIGN_IN_WORKERS {
@@ -139,7 +140,7 @@ fn run(mut f: Front, signals: std.sys.SignalWatcher, folder: str, me: Discovery,
         for _ in 0..MAX_ACTIVE_MEDIA_JOBS {
             workers.push_linear(fork { work_media_jobs(media_queue, done, commit_lock, cancels, own.clone(), waker) })
         }
-        f.turn(signals, folder, me, jobs, agent_status_jobs, agent_install_jobs, agent_update_jobs, agent_sign_in_jobs, service_jobs, service_reads, agent_cells, secret_jobs, edit_jobs, transcript_jobs, transcript_stop, tool_jobs, media_queue, cancels, export_jobs, export_cancel, chat_jobs, live_media, live_plugins, done, chats)
+        run_turn_with_code_mode(mut f, signals, folder, me, jobs, agent_status_jobs, agent_install_jobs, agent_update_jobs, agent_sign_in_jobs, service_jobs, service_reads, agent_cells, secret_jobs, edit_jobs, transcript_jobs, transcript_stop, tool_jobs, code_mode_jobs, media_queue, cancels, export_jobs, export_cancel, chat_jobs, live_media, live_plugins, done, chats, waker)
         // A worker may be asking us for something, and nobody answers any more.
         f.hang_up_all()
         // An agent that is only starting cannot be told to stop. The system ends it with us.
@@ -285,6 +286,48 @@ fn work_secrets(
     }
 }
 
+/// Runs the event loop alongside the isolated Code Mode worker pool.
+fn run_turn_with_code_mode(
+    mut f: Front,
+    signals: std.sys.SignalWatcher,
+    folder: str,
+    me: Discovery,
+    jobs: std.sync.Channel<Job>,
+    agent_status_jobs: std.sync.Channel<Job>,
+    agent_install_jobs: std.sync.Channel<Job>,
+    agent_update_jobs: std.sync.Channel<Job>,
+    agent_sign_in_jobs: std.sync.Channel<Job>,
+    service_jobs: std.sync.Channel<Job>,
+    service_reads: std.sync.Channel<Job>,
+    agent_cells: Vec<std.sync.Atomic<u64>>,
+    secret_jobs: std.sync.Channel<SecretRefreshJob>,
+    edit_jobs: std.sync.Channel<EditJob>,
+    transcript_jobs: std.sync.Channel<TranscriptJob>,
+    transcript_stop: std.sync.Channel<()>,
+    tool_jobs: std.sync.Channel<ToolJob>,
+    code_mode_jobs: std.sync.Channel<CodeModeJob>,
+    media_queue: std.sync.Channel<MediaJobSpec>,
+    cancels: Vec<std.sync.Atomic<u64>>,
+    export_jobs: std.sync.Channel<ExportRun>,
+    export_cancel: std.sync.Shared<std.sync.Atomic<u8>>,
+    chat_jobs: std.sync.Channel<ChatJob>,
+    live_media: std.sync.Channel<LiveOrder>,
+    live_plugins: std.sync.Channel<LiveOrder>,
+    done: std.sync.Channel<Done>,
+    chats: std.sync.Mutex<Chats>,
+    waker: std.sys.Waker,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.tasks.Tasks } {
+    scope {
+        let cm_workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..CODE_MODE_WORKERS {
+            cm_workers.push_linear(fork { work_code_mode(code_mode_jobs, done, waker) })
+        }
+        f.turn(signals, folder, me, jobs, agent_status_jobs, agent_install_jobs, agent_update_jobs, agent_sign_in_jobs, service_jobs, service_reads, agent_cells, secret_jobs, edit_jobs, transcript_jobs, transcript_stop, tool_jobs, code_mode_jobs, media_queue, cancels, export_jobs, export_cancel, chat_jobs, live_media, live_plugins, done, chats)
+        std.sync.Channel.close(code_mode_jobs)
+        for w in move cm_workers { std.tasks.Task.join_ok(move w) }
+    }
+}
+
 fn Front.turn(
     mut f: Front,
     signals: std.sys.SignalWatcher,
@@ -303,6 +346,7 @@ fn Front.turn(
     transcript_jobs: std.sync.Channel<TranscriptJob>,
     transcript_stop: std.sync.Channel<()>,
     tool_jobs: std.sync.Channel<ToolJob>,
+    code_mode_jobs: std.sync.Channel<CodeModeJob>,
     media_queue: std.sync.Channel<MediaJobSpec>,
     cancels: Vec<std.sync.Atomic<u64>>,
     export_jobs: std.sync.Channel<ExportRun>,
@@ -335,6 +379,8 @@ fn Front.turn(
         for job in move given_transcripts { let _ = transcript_jobs.send(move job) }
         let given_tools = std.mem.take(mut f.tool_jobs)
         for job in move given_tools { let _ = tool_jobs.send(move job) }
+        let given_code_mode = std.mem.take(mut f.code_mode_jobs)
+        for job in move given_code_mode { let _ = code_mode_jobs.send(move job) }
         let given_chats = std.mem.take(mut f.chat_jobs)
         for job in move given_chats { let _ = chat_jobs.send(move job) }
         let given = std.mem.take(mut f.jobs)

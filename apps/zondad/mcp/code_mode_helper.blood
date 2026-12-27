@@ -1,0 +1,199 @@
+/// Isolated helper process that executes one sandboxed Code Mode script.
+///
+/// Spawned by `zondad` with an empty environment, no project directory, no tokens or keys,
+/// and strict OS rlimits. Inside the helper, only `std.sys.Stdio` is exposed to the script
+/// bridge — no filesystem, environment, network, or subprocess capabilities exist.
+namespace zondad
+
+const CODE_MODE_HELPER_ARG: str = "--code-mode-helper"
+
+const PR_SET_DUMPABLE: i32 = 4
+const PR_SET_NO_NEW_PRIVS: i32 = 38
+
+// Linux x86-64 resource limit numbers.
+const RLIMIT_CPU: i32 = 0
+const RLIMIT_FSIZE: i32 = 1
+const RLIMIT_DATA: i32 = 2
+const RLIMIT_CORE: i32 = 4
+
+/// Hard OS data-segment ceiling for the helper (512 MiB; comfortably above Blood's baseline
+/// virtual arena footprint and the 16 MiB Lua VM heap cap while bounding runaway allocations).
+const HELPER_RLIMIT_DATA_BYTES: u64 = 536_870_912
+
+@repr(C)
+@derive(Copy)
+struct OsRlimit {
+    cur: u64,
+    max: u64,
+}
+
+extern service HelperRlimit {
+    fn setrlimit(resource: i32, limit: OsRlimit) -> i32 fails { std.os.Errno } = "setrlimit"
+}
+
+struct HelperInbox {
+    bytes: std.bytes.Bytes,
+    scanned: u64 = 0,
+    ended: bool = false,
+}
+
+fn HelperInbox.new() -> HelperInbox {
+    HelperInbox { bytes: std.bytes.Bytes.new() }
+}
+
+fn HelperInbox.read_line(mut inbox: HelperInbox) -> Option<str> needs { std.sys.Stdio } {
+    loop {
+        let len = inbox.bytes.len()
+        if std.bytes.find_byte_opt(inbox.bytes.view_range(inbox.scanned, len), '\n') is .Some(at) {
+            let end = inbox.scanned + at
+            let raw = inbox.bytes.view_range(0, end).to_vec()
+            inbox.bytes.consume(std.num.min(end + 1, len))
+            inbox.scanned = 0
+            return (try std.text.from_utf8_slice(raw)).ok()
+        }
+        inbox.scanned = len
+        if inbox.ended {
+            if len == 0 { return .None }
+            let raw = inbox.bytes.view_range(0, len).to_vec()
+            inbox.bytes.clear()
+            inbox.scanned = 0
+            return (try std.text.from_utf8_slice(raw)).ok()
+        }
+        let got: u64 = std.sys.Stdio.read_in(mut inbox.bytes) ?? 0
+        if got == 0 { inbox.ended = true }
+        if inbox.bytes.len() > zonda.code_mode.MAX_WIRE_LINE_BYTES {
+            return .None
+        }
+    }
+}
+
+struct PipeBridgeState {
+    inbox: HelperInbox,
+    next_seq: u64 = 0,
+}
+
+layer StdioToolBridge(state: std.sync.Shared<std.sync.Mutex<PipeBridgeState>>): zonda.code_mode.ToolBridge needs { std.sys.Stdio } {
+    fn invoke(tool: str, args_json: str) -> zonda.code_mode.ToolOutcome {
+        let seq = state.with { m =>
+            m.with { mut s =>
+                s.next_seq += 1
+                s.next_seq
+            }
+        }
+        let msg = zonda.code_mode.HelperMessage {
+            kind: "tool_call",
+            seq,
+            tool: tool.clone(),
+            args_json: args_json.clone(),
+        }
+        let encoded = "${std.json.encode(msg)}\n"
+        if (try std.sys.Stdio.write_out(std.bytes.of_str(encoded))) is .Err(_) {
+            return .Err { message: "failed to send tool call to daemon" }
+        }
+        let line_opt = state.with { m => m.with { mut s => s.inbox.read_line() } }
+        let .Some(line) = line_opt else {
+            return .Err { message: "daemon closed tool bridge before replying" }
+        }
+        match zonda.code_mode.decode_helper_tool_result(line) {
+            .Ok(res) => {
+                if res.seq != seq {
+                    return .Err { message: "out-of-sequence tool bridge reply" }
+                }
+                if res.ok {
+                    .Ok { json: res.payload_json }
+                } else {
+                    .Err { message: res.payload_json }
+                }
+            }
+            .Err(msg) => .Err { message: msg },
+        }
+    }
+}
+
+fn apply_helper_rlimits(timeout_ms: u64) needs { Parent, HelperRlimit } fails { std.os.Errno } {
+    let _ = Parent.prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)?
+    let _ = Parent.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)?
+    let _ = HelperRlimit.setrlimit(RLIMIT_FSIZE, OsRlimit { cur: 0, max: 0 })?
+    let _ = HelperRlimit.setrlimit(RLIMIT_CORE, OsRlimit { cur: 0, max: 0 })?
+    let _ = HelperRlimit.setrlimit(RLIMIT_DATA, OsRlimit { cur: HELPER_RLIMIT_DATA_BYTES, max: HELPER_RLIMIT_DATA_BYTES })?
+    let cpu_secs = (timeout_ms + 999) / 1000 + 2
+    let capped_cpu = if cpu_secs > 35 { 35 } else { cpu_secs }
+    let _ = HelperRlimit.setrlimit(RLIMIT_CPU, OsRlimit { cur: capped_cpu, max: capped_cpu })?
+}
+
+fn write_helper_message(msg: zonda.code_mode.HelperMessage) needs { std.sys.Stdio } {
+    let line = "${std.json.encode(msg)}\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(line)) ?? ()
+}
+
+/// Entry point for `zondad --code-mode-helper <daemon_pid>`.
+fn run_code_mode_helper(args: Vec<str>) -> u8 needs { Parent, HelperRlimit, std.sys.Stdio } {
+    // Die immediately if the parent daemon dies.
+    let tied = try { let _ = Parent.prctl(PR_SET_PDEATHSIG, SIGKILL.to_u64(), 0, 0, 0)?; true } catch { std.os.Errno { .. } => false }
+    if !tied || args.len() < 1 || "${Parent.getppid()}" != args[0] {
+        return 1
+    }
+    // Apply baseline limits before touching any untrusted bytes; refuse to run if hardening fails.
+    if (try apply_helper_rlimits(zonda.code_mode.SandboxLimits.standard().timeout_ms)) is .Err(_) {
+        return 1
+    }
+
+    let inbox = HelperInbox.new()
+    let .Some(first_line) = inbox.read_line() else {
+        write_helper_message(zonda.code_mode.HelperMessage {
+            kind: "error",
+            error_kind: "Protocol",
+            message: "helper received empty stdin",
+        })
+        return 1
+    }
+    let req = match zonda.code_mode.decode_helper_run(first_line) {
+        .Ok(r) => r,
+        .Err(msg) => {
+            write_helper_message(zonda.code_mode.HelperMessage {
+                kind: "error",
+                error_kind: "Protocol",
+                message: msg,
+            })
+            return 1
+        }
+    }
+    let lim = req.limits.clamped()
+    if (try apply_helper_rlimits(lim.timeout_ms)) is .Err(_) {
+        write_helper_message(zonda.code_mode.HelperMessage {
+            kind: "error",
+            error_kind: "Sandbox",
+            message: "failed to apply OS resource limits",
+        })
+        return 1
+    }
+    let hash_key = zonda.code_mode.sip_key_from_u64s(req.hash_key_lo, req.hash_key_hi)
+
+    let bridge_state = std.sync.Shared.new_mutex<PipeBridgeState>(PipeBridgeState { inbox: move inbox })
+    defer { std.sync.Shared.release_mutex<PipeBridgeState>(move bridge_state) }
+    let shared_bridge = bridge_state.share()
+    defer { std.sync.Shared.release_mutex<PipeBridgeState>(move shared_bridge) }
+
+    let outcome = provide { StdioToolBridge(shared_bridge) } {
+        zonda.code_mode.run_script(req.code, lim, hash_key)
+    }
+    if outcome.ok {
+        write_helper_message(zonda.code_mode.HelperMessage {
+            kind: "done",
+            value_json: outcome.value_json,
+            logs: outcome.logs,
+            truncated_logs: outcome.truncated_logs,
+            tool_calls: outcome.tool_calls,
+        })
+    } else {
+        write_helper_message(zonda.code_mode.HelperMessage {
+            kind: "error",
+            error_kind: outcome.error_kind,
+            message: outcome.message,
+            logs: outcome.logs,
+            truncated_logs: outcome.truncated_logs,
+            tool_calls: outcome.tool_calls,
+        })
+    }
+    0
+}

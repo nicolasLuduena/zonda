@@ -139,3 +139,4 @@ TLS stack, the `cabi` packages export C ABIs, and the `refusals` ones hold progr
 | `walk` | MIT, © Anomaly | `.Env`, `.Fs`; the libc symbol `getattrlistbulk`, called on macOS only |
 | `watch` | MIT, © Anomaly | `.Clock`, `.Env`, `.Fs`; the libc symbols `symlink`, `chmod` and `renameat2` in its manifest. inotify and epoll come from `std.sys` |
 | `color` | MIT, © Anomaly | none (`caps: []`), pure, no dependencies |
+| `lua` | MIT, © Anomaly | none (`caps: []`), pure, no dependencies (sandboxed Lua 5.1 interpreter) |

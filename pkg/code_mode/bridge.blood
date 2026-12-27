@@ -1,0 +1,355 @@
+/// Resource limits, bounded JSON <-> Lua value conversion, and strict wire framing for
+/// the isolated Code Mode helper subprocess.
+namespace zonda.code_mode
+
+/// Hard ceilings so no caller or wire frame can request unbounded resources.
+pub const HARD_MAX_SOURCE_BYTES: u64 = 65_536
+pub const HARD_MAX_STEPS: u64 = 2_000_000
+pub const HARD_MAX_DEPTH: u64 = 128
+pub const HARD_MAX_TABLES: u64 = 32_768
+pub const HARD_MAX_MEM_BYTES: u64 = 33_554_432
+pub const HARD_MAX_TOOL_CALLS: u64 = 64
+pub const HARD_MAX_OUTPUT_BYTES: u64 = 65_536
+pub const HARD_MAX_RESULT_BYTES: u64 = 262_144
+pub const HARD_MAX_VALUE_DEPTH: u64 = 64
+pub const HARD_MAX_TIMEOUT_MS: u64 = 30_000
+
+/// Maximum JSON wire line exchanged between `zondad` and the helper process.
+pub const MAX_WIRE_LINE_BYTES: u64 = 524_288
+
+/// Explicit execution limits enforced on every Code Mode script run.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SandboxLimits {
+    pub max_source_bytes: u64 = 32_768,
+    pub max_steps: u64 = 500_000,
+    pub max_depth: u64 = 64,
+    pub max_tables: u64 = 16_384,
+    pub max_mem_bytes: u64 = 16_777_216,
+    pub max_tool_calls: u64 = 32,
+    pub max_output_bytes: u64 = 32_768,
+    pub max_result_bytes: u64 = 131_072,
+    pub max_value_depth: u64 = 32,
+    pub timeout_ms: u64 = 10_000,
+}
+
+pub fn SandboxLimits.standard() -> SandboxLimits { SandboxLimits {} }
+
+/// Returns a copy of `l` clamped to positive values within hard global ceilings.
+pub fn SandboxLimits.clamped(l: SandboxLimits) -> SandboxLimits {
+    SandboxLimits {
+        max_source_bytes: clamp_u64(l.max_source_bytes, 64, HARD_MAX_SOURCE_BYTES),
+        max_steps: clamp_u64(l.max_steps, 1_000, HARD_MAX_STEPS),
+        max_depth: clamp_u64(l.max_depth, 8, HARD_MAX_DEPTH),
+        max_tables: clamp_u64(l.max_tables, 64, HARD_MAX_TABLES),
+        max_mem_bytes: clamp_u64(l.max_mem_bytes, 262_144, HARD_MAX_MEM_BYTES),
+        max_tool_calls: clamp_u64(l.max_tool_calls, 1, HARD_MAX_TOOL_CALLS),
+        max_output_bytes: clamp_u64(l.max_output_bytes, 256, HARD_MAX_OUTPUT_BYTES),
+        max_result_bytes: clamp_u64(l.max_result_bytes, 256, HARD_MAX_RESULT_BYTES),
+        max_value_depth: clamp_u64(l.max_value_depth, 4, HARD_MAX_VALUE_DEPTH),
+        timeout_ms: clamp_u64(l.timeout_ms, 50, HARD_MAX_TIMEOUT_MS),
+    }
+}
+
+priv fn clamp_u64(v: u64, lo: u64, hi: u64) -> u64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+// ---- Wire protocol between zondad and helper subprocess ----
+
+/// Initial run command sent from `zondad` to the helper on stdin.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct HelperRunRequest {
+    pub code: str,
+    pub limits: SandboxLimits,
+    pub hash_key_lo: u64,
+    pub hash_key_hi: u64,
+}
+
+/// Reply sent from `zondad` to the helper after executing a bridged `tool_call`.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct HelperToolResult {
+    pub seq: u64,
+    pub ok: bool,
+    pub payload_json: str,
+}
+
+/// One framed message emitted by the helper process on stdout.
+///
+/// `kind` is `"tool_call"`, `"done"`, or `"error"`.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct HelperMessage {
+    pub kind: str,
+    pub seq: u64 = 0,
+    pub tool: str = "",
+    pub args_json: str = "{}",
+    pub value_json: str = "null",
+    pub error_kind: str = "",
+    pub message: str = "",
+    pub logs: Vec<str> = [],
+    pub truncated_logs: bool = false,
+    pub tool_calls: u64 = 0,
+}
+
+pub fn decode_helper_run(line: str) -> Result<HelperRunRequest, str> {
+    if line.len() > MAX_WIRE_LINE_BYTES {
+        return .Err("helper request exceeds max wire line size")
+    }
+    if !zonda.redact.json_depth_within(line, HARD_MAX_VALUE_DEPTH) {
+        return .Err("helper request exceeds max JSON nesting depth")
+    }
+    match (try std.json.decode<HelperRunRequest>(line)) {
+        .Ok(v) => .Ok(v),
+        .Err(_) => .Err("malformed helper run request"),
+    }
+}
+
+pub fn decode_helper_tool_result(line: str) -> Result<HelperToolResult, str> {
+    if line.len() > MAX_WIRE_LINE_BYTES {
+        return .Err("tool result exceeds max wire line size")
+    }
+    if !zonda.redact.json_depth_within(line, HARD_MAX_VALUE_DEPTH) {
+        return .Err("tool result exceeds max JSON nesting depth")
+    }
+    match (try std.json.decode<HelperToolResult>(line)) {
+        .Ok(v) => .Ok(v),
+        .Err(_) => .Err("malformed helper tool result"),
+    }
+}
+
+pub fn decode_helper_message(line: str) -> Result<HelperMessage, str> {
+    if line.len() > MAX_WIRE_LINE_BYTES {
+        return .Err("helper message exceeds max wire line size")
+    }
+    if !zonda.redact.json_depth_within(line, HARD_MAX_VALUE_DEPTH) {
+        return .Err("helper message exceeds max JSON nesting depth")
+    }
+    match (try std.json.decode<HelperMessage>(line)) {
+        .Ok(v) => .Ok(v),
+        .Err(_) => .Err("malformed helper message"),
+    }
+}
+
+// ---- Bounded JSON <-> Lua conversion ----
+
+/// Parses `raw` JSON into a `lua.Value`, enforcing `max_bytes` and `max_depth` before parsing.
+pub fn json_to_lua(raw: str, max_depth: u64, max_bytes: u64) -> Result<lua.Value, str> {
+    if raw.len() > max_bytes {
+        return .Err("JSON payload of ${raw.len()} bytes exceeds limit of ${max_bytes} bytes")
+    }
+    if !zonda.redact.json_depth_within(raw, max_depth) {
+        return .Err("JSON nesting depth exceeds limit of ${max_depth}")
+    }
+    let parsed = try std.json.Value.parse(raw)
+    match move parsed {
+        .Ok(v) => json_val_to_lua(v, 0, max_depth),
+        .Err(_) => .Err("invalid JSON payload"),
+    }
+}
+
+priv fn json_val_to_lua(v: view std.json.Value, depth: u64, max_depth: u64) -> Result<lua.Value, str> {
+    if depth > max_depth {
+        return .Err("value nesting depth exceeds limit of ${max_depth}")
+    }
+    match v {
+        .Null => .Ok(.Nil),
+        .Bool { value } => .Ok(.Bool(value)),
+        .Number { value: n } => {
+            let num = std.num.parse_f64(n.text) ?? 0.0
+            .Ok(.Num(num))
+        }
+        .Str { value } => .Ok(lua.Value.from_str(value)),
+        .List { items } => {
+            let entries: Vec<lua.Entry> = Vec.with_capacity<lua.Entry>(items.len())
+            for i in 0..items.len() {
+                let elem = match json_val_to_lua(items.get(i), depth + 1, max_depth) {
+                    .Ok(x) => x,
+                    .Err(e) => return .Err(e),
+                }
+                entries.push(lua.Entry { key: lua.Value.from_i64((i + 1).to_i64()), value: move elem })
+            }
+            .Ok(.Table(move entries))
+        }
+        .Object { keys, values } => {
+            let entries: Vec<lua.Entry> = Vec.with_capacity<lua.Entry>(keys.len())
+            for i in 0..keys.len() {
+                let elem = match json_val_to_lua(values.get(i), depth + 1, max_depth) {
+                    .Ok(x) => x,
+                    .Err(e) => return .Err(e),
+                }
+                entries.push(lua.Entry { key: lua.Value.from_str(keys.get(i)), value: move elem })
+            }
+            .Ok(.Table(move entries))
+        }
+    }
+}
+
+/// Builds a `std.crypto.SipKey` from two 64-bit words.
+pub fn sip_key_from_u64s(lo: u64, hi: u64) -> std.crypto.SipKey {
+    let bytes: [u8; 16] = [
+        (lo & 0xffu64).to_u8(),
+        ((lo >> 8) & 0xffu64).to_u8(),
+        ((lo >> 16) & 0xffu64).to_u8(),
+        ((lo >> 24) & 0xffu64).to_u8(),
+        ((lo >> 32) & 0xffu64).to_u8(),
+        ((lo >> 40) & 0xffu64).to_u8(),
+        ((lo >> 48) & 0xffu64).to_u8(),
+        ((lo >> 56) & 0xffu64).to_u8(),
+        (hi & 0xffu64).to_u8(),
+        ((hi >> 8) & 0xffu64).to_u8(),
+        ((hi >> 16) & 0xffu64).to_u8(),
+        ((hi >> 24) & 0xffu64).to_u8(),
+        ((hi >> 32) & 0xffu64).to_u8(),
+        ((hi >> 40) & 0xffu64).to_u8(),
+        ((hi >> 48) & 0xffu64).to_u8(),
+        ((hi >> 56) & 0xffu64).to_u8(),
+    ]
+    std.crypto.SipKey.from_bytes(bytes)
+}
+
+/// Serializes `val` into compact JSON while enforcing `max_depth` and `max_bytes` incrementally
+/// on every byte written (preventing exponential serialization blowup).
+pub fn lua_to_json(val: lua.Value, max_depth: u64, max_bytes: u64) -> Result<str, str> {
+    let out = std.bytes.Bytes.new()
+    match write_lua_json(mut out, val, 0, max_depth, max_bytes) {
+        .Ok(_) => match (try out.to_str()) {
+            .Ok(s) => .Ok(s),
+            .Err(_) => .Err("serialized JSON is not valid UTF-8"),
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn push_bounded(mut out: std.bytes.Bytes, text: str, max_bytes: u64) -> Result<(), str> {
+    if out.len() + text.len() > max_bytes {
+        return .Err("serialized result exceeds limit of ${max_bytes} bytes")
+    }
+    out.push_str(text)
+    .Ok(())
+}
+
+priv fn write_lua_json(
+    mut out: std.bytes.Bytes,
+    val: view lua.Value,
+    depth: u64,
+    max_depth: u64,
+    max_bytes: u64,
+) -> Result<(), str> {
+    if depth > max_depth {
+        return .Err("value nesting depth exceeds limit of ${max_depth}")
+    }
+    match val {
+        .Nil => push_bounded(mut out, "null", max_bytes),
+        .Bool(b) => push_bounded(mut out, if b { "true" } else { "false" }, max_bytes),
+        .Num(x) => {
+            if !std.f64.is_finite(x) {
+                return push_bounded(mut out, "null", max_bytes)
+            }
+            if std.f64.trunc(x) == x && x >= -9_007_199_254_740_992.0 && x <= 9_007_199_254_740_992.0 {
+                let n = x.to_i64()
+                push_bounded(mut out, "${n}", max_bytes)
+            } else {
+                push_bounded(mut out, std.json.encode(x), max_bytes)
+            }
+        }
+        .Str(bs) => {
+            let .Some(s) = (try std.text.from_utf8_slice(bs)).ok() else {
+                return .Err("Lua string is not valid UTF-8")
+            }
+            push_bounded(mut out, std.json.encode(s), max_bytes)
+        }
+        .Function => .Err("functions cannot be serialized to JSON"),
+        .Table(entries) => {
+            if entries.is_empty() {
+                return push_bounded(mut out, "{}", max_bytes)
+            }
+            if is_lua_sequence(entries) {
+                match push_bounded(mut out, "[", max_bytes) {
+                    .Ok(_) => (),
+                    .Err(e) => return .Err(e),
+                }
+                let n = entries.len()
+                for idx in 1..=n {
+                    if idx > 1 {
+                        match push_bounded(mut out, ",", max_bytes) {
+                            .Ok(_) => (),
+                            .Err(e) => return .Err(e),
+                        }
+                    }
+                    let pos = find_seq_index(entries, idx.to_i64())
+                    match write_lua_json(mut out, entries[pos].value, depth + 1, max_depth, max_bytes) {
+                        .Ok(_) => (),
+                        .Err(e) => return .Err(e),
+                    }
+                }
+                push_bounded(mut out, "]", max_bytes)
+            } else {
+                match push_bounded(mut out, "{", max_bytes) {
+                    .Ok(_) => (),
+                    .Err(e) => return .Err(e),
+                }
+                let first = true
+                for i in 0..entries.len() {
+                    let key_str = match entries[i].key {
+                        .Str(kb) => match (try std.text.from_utf8_slice(kb)).ok() {
+                            .Some(s) => s,
+                            .None => return .Err("table key is not valid UTF-8"),
+                        },
+                        .Num(kn) => {
+                            if std.f64.is_finite(kn) && std.f64.trunc(kn) == kn {
+                                "${kn.to_i64()}"
+                            } else {
+                                std.json.encode(kn)
+                            }
+                        }
+                        _ => return .Err("table keys must be strings or numbers for JSON serialization"),
+                    }
+                    if !first {
+                        match push_bounded(mut out, ",", max_bytes) {
+                            .Ok(_) => (),
+                            .Err(e) => return .Err(e),
+                        }
+                    }
+                    first = false
+                    match push_bounded(mut out, "${std.json.encode(key_str)}:", max_bytes) {
+                        .Ok(_) => (),
+                        .Err(e) => return .Err(e),
+                    }
+                    match write_lua_json(mut out, entries[i].value, depth + 1, max_depth, max_bytes) {
+                        .Ok(_) => (),
+                        .Err(e) => return .Err(e),
+                    }
+                }
+                push_bounded(mut out, "}", max_bytes)
+            }
+        }
+    }
+}
+
+/// True when `entries` holds contiguous integer keys `1..=entries.len()` with no duplicates.
+priv fn is_lua_sequence(entries: Vec<lua.Entry>) -> bool {
+    let n = entries.len()
+    if n == 0 { return false }
+    let seen: Vec<bool> = []
+    for _ in 0..n { seen.push(false) }
+    for i in 0..n {
+        let .Some(k) = lua.Value.as_i64(entries[i].key) else { return false }
+        if k < 1 || k.to_u64() > n { return false }
+        let slot = (k - 1).to_u64()
+        if seen[slot] { return false }
+        seen[slot] = true
+    }
+    true
+}
+
+priv fn find_seq_index(entries: Vec<lua.Entry>, target: i64) -> u64 {
+    for i in 0..entries.len() {
+        if lua.Value.as_i64(entries[i].key) == .Some(target) {
+            return i
+        }
+    }
+    0
+}

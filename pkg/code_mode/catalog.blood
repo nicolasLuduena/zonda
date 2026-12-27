@@ -1,0 +1,271 @@
+/// Searchable catalog and strict tool allowlist for Code Mode.
+///
+/// Built purely from `zonda.data.tool_descriptors()`. Scripts only ever see and invoke
+/// approved project-scoped read, QA, and undoable edit tools; project lifecycle, export,
+/// plugin reload, recursive `execute`, and paid cloud media tools are excluded.
+namespace zonda.code_mode
+
+/// Default maximum number of tools returned by `search(query)`.
+pub const DEFAULT_SEARCH_LIMIT: u64 = 10
+/// Hard upper bound on `search(query, limit)` results.
+pub const MAX_SEARCH_LIMIT: u64 = 32
+/// Maximum bytes allowed in a `search(query)` string.
+pub const MAX_QUERY_BYTES: u64 = 256
+
+/// One approved tool entry exposed to in-sandbox `search(query)`.
+@derive(Eq, Show)
+pub struct ToolEntry {
+    pub name: str,
+    pub description: str,
+    pub signature: str,
+    pub required: Vec<str>,
+    pub mutating: bool,
+    pub input_schema_json: str,
+}
+
+/// Whether `name` is permitted inside Code Mode scripts.
+///
+/// Enforced both inside the pure sandbox and again in `zondad`'s daemon bridge.
+pub fn is_allowed_tool(name: str) -> bool {
+    match name {
+        // Project inspection & discovery
+        "inspect_project" | "inspect_deliverable" | "inspect_copy_docs" | "inspect_transcript"
+        | "inspect_layout_diagnostics" | "inspect_audio_mix" | "describe_commands"
+        | "list_snapshots" | "list_plugins" | "media_status"
+        // Visual QA
+        | "render_frame" | "render_contact_sheet"
+        // Project-scoped undoable edits & history
+        | "dispatch_transaction" | "apply_platform_preset" | "apply_caption_style"
+        | "apply_shader_filter" | "apply_clip_transition" | "undo" | "redo"
+        | "create_snapshot" | "restore_snapshot" => true,
+        _ => false,
+    }
+}
+
+/// Whether an allowed tool mutates project state (covered by per-turn Time Travel Snapshots).
+pub fn is_mutating_tool(name: str) -> bool {
+    match name {
+        "dispatch_transaction" | "apply_platform_preset" | "apply_caption_style"
+        | "apply_shader_filter" | "apply_clip_transition" | "undo" | "redo"
+        | "create_snapshot" | "restore_snapshot" => true,
+        _ => false,
+    }
+}
+
+/// The compact single-tool MCP `tools/list` JSON array exposed when Code Mode is enabled.
+pub fn execute_tool_descriptor_json() -> str {
+    "[{\"name\":\"execute\",\"description\":\"Run a sandboxed Lua 5.1 script with lazy tool discovery via search(query) and typed tools.<name>(args) bindings in one turn. Zero host filesystem, environment, network, or subprocess access. Returns the script result and print logs (secret-scrubbed).\",\"inputSchema\":{\"additionalProperties\":false,\"properties\":{\"code\":{\"description\":\"Sandboxed Lua 5.1 script calling search(query) and/or tools.<name>(args).\",\"type\":\"string\"},\"project_dir\":{\"description\":\"Canonical project directory path (optional when using a session-scoped MCP token).\",\"type\":\"string\"}},\"required\":[\"code\"],\"type\":\"object\"}}]"
+}
+
+/// Builds the full catalog of approved Code Mode tools from `zonda.data.tool_descriptors()`.
+pub fn build_catalog() -> Vec<ToolEntry> {
+    let out: Vec<ToolEntry> = []
+    let parsed = try std.json.Value.parse(zonda.data.tool_descriptors())
+    let .Ok(.List { items }) = parsed else { return out }
+    for i in 0..items.len() {
+        let item = items.get(i)
+        let .Some(name_val) = item.get_view("name") else { continue }
+        let .Some(name) = name_val.as_str() else { continue }
+        if !is_allowed_tool(name) { continue }
+        let desc = match item.get_view("description") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        let schema_val = item.get_view("inputSchema")
+        let required = match schema_val {
+            .Some(sv) => extract_required(sv),
+            .None => [],
+        }
+        let signature = match schema_val {
+            .Some(sv) => build_signature(name, sv, required),
+            .None => "tools.${name}({})",
+        }
+        let schema_json = match schema_val {
+            .Some(sv) => sv.encode(),
+            .None => "{}",
+        }
+        out.push(ToolEntry {
+            name: name.clone(),
+            description: first_sentence(desc, 220),
+            signature,
+            required,
+            mutating: is_mutating_tool(name),
+            input_schema_json: schema_json,
+        })
+    }
+    out
+}
+
+/// Searches the approved tool catalog by case-insensitive whitespace-separated query tokens.
+///
+/// An empty query lists approved tools in catalog order up to `limit`.
+pub fn search_tools(query: str, limit: u64 = DEFAULT_SEARCH_LIMIT) -> Vec<ToolEntry> {
+    let cap = if limit == 0 || limit > MAX_SEARCH_LIMIT { MAX_SEARCH_LIMIT } else { limit }
+    let catalog = build_catalog()
+    let trimmed = std.text.trim(query)
+    if trimmed == "" {
+        let out: Vec<ToolEntry> = []
+        for entry in move catalog {
+            if out.len() >= cap { break }
+            out.push(move entry)
+        }
+        return out
+    }
+    let tokens = query_tokens(trimmed)
+    if tokens.is_empty() {
+        let out: Vec<ToolEntry> = []
+        for entry in move catalog {
+            if out.len() >= cap { break }
+            out.push(move entry)
+        }
+        return out
+    }
+    let scored: Vec<(u64, ToolEntry)> = []
+    for entry in move catalog {
+        let score = match_score(entry, tokens)
+        if score > 0 {
+            scored.push((score, move entry))
+        }
+    }
+    // Insertion sort by descending score (small catalog <= 32 entries, stable).
+    let i: u64 = 1
+    while i < scored.len() {
+        let j = i
+        while j > 0 && scored[j].0 > scored[j - 1].0 {
+            let tmp_score = scored[j].0
+            let tmp_entry = ToolEntry {
+                name: scored[j].1.name.clone(),
+                description: scored[j].1.description.clone(),
+                signature: scored[j].1.signature.clone(),
+                required: scored[j].1.required.clone(),
+                mutating: scored[j].1.mutating,
+                input_schema_json: scored[j].1.input_schema_json.clone(),
+            }
+            scored[j] = (scored[j - 1].0, ToolEntry {
+                name: scored[j - 1].1.name.clone(),
+                description: scored[j - 1].1.description.clone(),
+                signature: scored[j - 1].1.signature.clone(),
+                required: scored[j - 1].1.required.clone(),
+                mutating: scored[j - 1].1.mutating,
+                input_schema_json: scored[j - 1].1.input_schema_json.clone(),
+            })
+            scored[j - 1] = (tmp_score, move tmp_entry)
+            j -= 1
+        }
+        i += 1
+    }
+    let out: Vec<ToolEntry> = []
+    for (_, entry) in move scored {
+        if out.len() >= cap { break }
+        out.push(move entry)
+    }
+    out
+}
+
+priv fn extract_required(schema: view std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(.List { items }) = schema.get_view("required") else { return out }
+    for i in 0..items.len() {
+        if items.get(i).as_str() is .Some(s) {
+            out.push(s.clone())
+        }
+    }
+    out
+}
+
+priv fn build_signature(name: str, schema: view std.json.Value, required: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    if schema.get_view("properties") is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            if k == "project_dir" { continue }
+            let ty = prop_type_summary(values.get(i))
+            let opt = if required.contains(k) { "" } else { "?" }
+            parts.push("${k}${opt}: ${ty}")
+        }
+    }
+    if parts.is_empty() {
+        "tools.${name}({})"
+    } else {
+        "tools.${name}({ ${std.text.join(parts, ", ")} })"
+    }
+}
+
+priv fn prop_type_summary(prop: view std.json.Value) -> str {
+    if prop.get_view("enum") is .Some(.List { items }) && items.len() > 0 && items.len() <= 6 {
+        let vals: Vec<str> = []
+        for i in 0..items.len() {
+            if items.get(i).as_str() is .Some(s) { vals.push("\"${s}\"") }
+        }
+        if !vals.is_empty() { return std.text.join(vals, "|") }
+    }
+    if prop.get_view("type") is .Some(t) && t.as_str() is .Some(ts) {
+        return ts.clone()
+    }
+    if prop.get_view("oneOf") is .Some(_) {
+        return "object"
+    }
+    "any"
+}
+
+priv fn first_sentence(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes { return text.clone() }
+    let cut = max_bytes
+    while cut > 0 && (text.byte(cut) & 0xc0u8) == 0x80u8 {
+        cut -= 1
+    }
+    "${text[0..cut]}..."
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn query_tokens(query: str) -> Vec<str> {
+    let lower = to_ascii_lower(query)
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= lower.len() {
+        let sep = i == lower.len() || lower.byte(i) == ' ' || lower.byte(i) == '\t'
+            || lower.byte(i) == '\n' || lower.byte(i) == ',' || lower.byte(i) == '_' || lower.byte(i) == '-'
+        if sep {
+            if i > start {
+                let tok = "${lower[start..i]}"
+                if !out.contains(tok) { out.push(tok) }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn match_score(entry: ToolEntry, tokens: Vec<str>) -> u64 {
+    let name_l = to_ascii_lower(entry.name)
+    let desc_l = to_ascii_lower(entry.description)
+    let sig_l = to_ascii_lower(entry.signature)
+    let total: u64 = 0
+    for tok in tokens {
+        let hit: u64 = 0
+        if name_l == tok {
+            hit = 100
+        } else if name_l.starts_with(tok) {
+            hit = 60
+        } else if name_l.contains(tok) {
+            hit = 40
+        } else if sig_l.contains(tok) {
+            hit = 20
+        } else if desc_l.contains(tok) {
+            hit = 10
+        }
+        if hit == 0 { return 0 }
+        total += hit
+    }
+    total
+}

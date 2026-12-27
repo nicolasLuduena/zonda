@@ -1,0 +1,222 @@
+namespace zonda.code_mode
+
+priv layer MockBridge(calls: std.sync.Shared<std.sync.Mutex<Vec<(str, str)>>>): ToolBridge {
+    fn invoke(tool: str, args_json: str) -> ToolOutcome {
+        calls.with { m => m.with { mut log => log.push((tool.clone(), args_json.clone())) } }
+        match tool {
+            "inspect_project" => .Ok {
+                json: "{\"project_dir\":\"/proj\",\"revision\":1,\"deliverables\":[{\"id\":\"deliv-1\",\"pages\":3}]}",
+            },
+            "inspect_layout_diagnostics" => {
+                if args_json.contains("\"page_index\":1") {
+                    .Ok {
+                        json: "{\"findings\":[{\"kind\":\"text_overflow\",\"layer_id\":\"title-2\",\"page_id\":\"page-2\"}],\"total_count\":1}",
+                    }
+                } else {
+                    .Ok { json: "{\"findings\":[],\"total_count\":0}" }
+                }
+            },
+            "dispatch_transaction" => .Ok {
+                json: "{\"base_revision\":1,\"revision\":2,\"op_count\":1,\"label\":\"fix overflow\"}",
+            },
+            "render_frame" => .Ok {
+                json: "{\"path\":\".zonda/cache/qa/frame.png\",\"diagnostics\":[]}",
+            },
+            other => .Err { message: "unexpected mock tool `${other}`" },
+        }
+    }
+}
+
+priv fn test_key() -> std.crypto.SipKey {
+    sip_key_from_u64s(0x0123_4567_89ab_cdefu64, 0xfedc_ba98_7654_3210u64)
+}
+
+priv fn run_with_mock(code: str, limits: SandboxLimits = SandboxLimits.standard()) -> (ScriptOutcome, Vec<(str, str)>) {
+    let calls = std.sync.Shared.new_mutex<Vec<(str, str)>>([])
+    defer { std.sync.Shared.release_mutex<Vec<(str, str)>>(move calls) }
+    let calls_for_host = calls.share()
+    defer { std.sync.Shared.release_mutex<Vec<(str, str)>>(move calls_for_host) }
+    let out = provide { MockBridge(calls_for_host) } {
+        run_script(code, limits, test_key())
+    }
+    let log = calls.with { m => m.with { mut v => std.mem.take(mut v) } }
+    (out, log)
+}
+
+test "catalog excludes dangerous and paid tools and search finds relevant tools" {
+    let all = build_catalog()
+    assert all.len() >= 15
+    assert is_allowed_tool("inspect_project")
+    assert is_allowed_tool("inspect_layout_diagnostics")
+    assert is_allowed_tool("dispatch_transaction")
+    assert is_allowed_tool("render_frame")
+    assert !is_allowed_tool("execute")
+    assert !is_allowed_tool("delete_project")
+    assert !is_allowed_tool("create_project")
+    assert !is_allowed_tool("export_start")
+    assert !is_allowed_tool("generate_image")
+    assert !is_allowed_tool("video_gen")
+
+    let layout = search_tools("layout overflow", 5)
+    assert !layout.is_empty()
+    assert layout[0].name == "inspect_layout_diagnostics"
+    assert layout[0].signature.contains("deliverable_id")
+
+    let desc = execute_tool_descriptor_json()
+    assert desc.len() < 1_000
+    assert desc.contains("\"name\":\"execute\"")
+}
+
+test "multi-step inspect, diagnose, patch, and render runs in one script" {
+    let script = r"
+local found = search('layout')
+assert(#found >= 1 and found[1].name == 'inspect_layout_diagnostics')
+
+local proj = tools.inspect_project({})
+local pages_with_overflow = {}
+for i = 0, proj.deliverables[1].pages - 1 do
+    local diag = tools.inspect_layout_diagnostics({ deliverable_id = 'deliv-1', page_index = i })
+    for _, f in ipairs(diag.findings) do
+        if f.kind == 'text_overflow' then
+            table.insert(pages_with_overflow, { page_id = f.page_id, layer_id = f.layer_id })
+        end
+    end
+end
+
+local tx_res = tools.dispatch_transaction({
+    transaction = {
+        label = 'fix overflow',
+        commands = { { op = 'update_layer', layer_id = pages_with_overflow[1].layer_id } },
+    },
+})
+local qa = tools.render_frame({ deliverable_id = 'deliv-1', page_index = 1 })
+print('fixed ' .. #pages_with_overflow .. ' layer(s)')
+return { fixed = #pages_with_overflow, revision = tx_res.revision, qa_path = qa.path }
+"
+    let (out, calls) = run_with_mock(script)
+    assert out.ok
+    assert out.tool_calls == 6
+    assert calls.len() == 6
+    assert calls[0].0 == "inspect_project"
+    assert calls[4].0 == "dispatch_transaction"
+    assert calls[5].0 == "render_frame"
+    assert out.value_json.contains("\"fixed\":1")
+    assert out.value_json.contains("\"revision\":2")
+    assert out.value_json.contains("\"qa_path\":\".zonda/cache/qa/frame.png\"")
+    assert out.logs.len() == 1 && out.logs[0] == "fixed 1 layer(s)"
+}
+
+test "sandbox blocks host escapes, disallowed tools, and read-only tools mutation" {
+    let (escape, calls) = run_with_mock("return { os = type(os), io = type(io), debug = type(debug), pkg = type(package), load = type(loadfile), dofile = type(dofile), req = type(require) }")
+    assert escape.ok
+    assert calls.is_empty()
+    assert escape.value_json.contains("\"os\":\"nil\"")
+    assert escape.value_json.contains("\"io\":\"nil\"")
+    assert escape.value_json.contains("\"debug\":\"nil\"")
+    assert escape.value_json.contains("\"pkg\":\"nil\"")
+    assert escape.value_json.contains("\"load\":\"nil\"")
+    assert escape.value_json.contains("\"dofile\":\"nil\"")
+    assert escape.value_json.contains("\"req\":\"nil\"")
+
+    let (bad_tool, calls2) = run_with_mock("return tools.delete_project({ project_dir = '/p', confirm_title = 'x' })")
+    assert !bad_tool.ok
+    assert bad_tool.message.contains("not permitted in Code Mode")
+    assert calls2.is_empty()
+
+    let (nested, calls3) = run_with_mock("return tools.execute({ code = 'return 1' })")
+    assert !nested.ok
+    assert nested.message.contains("not permitted in Code Mode")
+    assert calls3.is_empty()
+
+    let (ro, _) = run_with_mock("tools.foo = function() end")
+    assert !ro.ok
+    assert ro.message.contains("read-only")
+}
+
+test "adversarial scripts hit explicit limits without hanging or panicking" {
+    let tight = SandboxLimits {
+        max_source_bytes: 4_096,
+        max_steps: 50_000,
+        max_depth: 32,
+        max_tables: 1_024,
+        max_mem_bytes: 1_048_576,
+        max_tool_calls: 3,
+        max_output_bytes: 512,
+        max_result_bytes: 2_048,
+        max_value_depth: 12,
+        timeout_ms: 2_000,
+    }
+
+    // Endless loop
+    let (inf_loop, _) = run_with_mock("while true do end", tight)
+    assert !inf_loop.ok && inf_loop.error_kind == "Limit"
+
+    // pcall cannot swallow limit errors
+    let (pcall_loop, _) = run_with_mock("local ok = pcall(function() while true do end end) return ok", tight)
+    assert !pcall_loop.ok && pcall_loop.error_kind == "Limit"
+
+    // Huge string bomb
+    let (huge_str, _) = run_with_mock("local s = 'a' for i = 1, 30 do s = s .. s end return #s", tight)
+    assert !huge_str.ok && huge_str.error_kind == "Limit"
+
+    // Memory / table bomb
+    let (mem_bomb, _) = run_with_mock("local a = {} for i = 1, 50000 do a[i] = { x = '0123456789abcdef' .. i } end return #a", tight)
+    assert !mem_bomb.ok && mem_bomb.error_kind == "Limit"
+
+    // Deep recursion
+    let (rec_bomb, _) = run_with_mock("local function f(n) return f(n + 1) end return f(0)", tight)
+    assert !rec_bomb.ok && rec_bomb.error_kind == "Limit"
+
+    // DAG exponential JSON result bomb (must stop incrementally on depth/bytes!)
+    let (dag, _) = run_with_mock("local a = {} for i = 1, 20 do a = { a, a } end return a", tight)
+    assert !dag.ok && dag.error_kind == "Limit"
+
+    // Max tool calls (uncatchable even inside pcall!)
+    let (too_many_calls, calls) = run_with_mock("pcall(function() for i = 1, 10 do tools.inspect_project({}) end end) return 'escaped'", tight)
+    assert !too_many_calls.ok && too_many_calls.error_kind == "Limit"
+    assert calls.len() == 3
+
+    // Print output flood capped cleanly
+    let (flood, _) = run_with_mock("for i = 1, 200 do print('0123456789abcdef0123456789abcdef') end return 'ok'", tight)
+    assert flood.ok
+    assert flood.truncated_logs
+    assert flood.logs.len() < 20
+
+    // Oversized source rejected before compile
+    let big_src = "return '${std.text.repeat("a", 5_000)}'"
+    let (oversized, _) = run_with_mock(big_src, tight)
+    assert !oversized.ok && oversized.error_kind == "Limit"
+}
+
+test "secret scrubbing redacts value_json, logs, and errors" {
+    let secret = "sk-live-super-secret-token-987654321"
+    let raw = ScriptOutcome {
+        ok: false,
+        value_json: "{\"leaked\":\"${secret}\"}",
+        error_kind: "Runtime",
+        message: "boom ${secret}",
+        logs: ["hello ${secret} world"],
+        truncated_logs: false,
+        tool_calls: 1,
+    }
+    let clean = scrub_outcome(raw, [secret.clone()])
+    assert !clean.value_json.contains(secret)
+    assert !clean.message.contains(secret)
+    assert !clean.logs[0].contains(secret)
+    assert clean.value_json.contains("[REDACTED]")
+    assert clean.logs[0].contains("[REDACTED]")
+}
+
+test "wire protocol rejects unknown fields and oversized frames" {
+    let req = HelperRunRequest {
+        code: "return 1",
+        limits: SandboxLimits.standard(),
+        hash_key_lo: 1,
+        hash_key_hi: 2,
+    }
+    let encoded = std.json.encode(req)
+    assert decode_helper_run(encoded) == .Ok(req)
+    assert decode_helper_run("{\"code\":\"x\",\"limits\":{},\"hash_key_lo\":1,\"hash_key_hi\":2,\"extra\":1}") is .Err(_)
+    assert decode_helper_message("{\"kind\":\"done\",\"unknown_field\":true}") is .Err(_)
+    assert decode_helper_tool_result("{\"seq\":1,\"ok\":true,\"payload_json\":\"{}\",\"extra\":1}") is .Err(_)
+}
