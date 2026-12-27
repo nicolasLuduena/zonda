@@ -7,11 +7,18 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
+
+#ifdef MSG_NOSIGNAL
+#define ZONDA_SEND_FLAGS MSG_NOSIGNAL
+#else
+#define ZONDA_SEND_FLAGS 0
+#endif
 
 #define CHECK(cond) do { \
     if (!(cond)) { \
@@ -44,16 +51,16 @@ static void *server_thread(void *arg) {
             req[n] = '\0';
             if (strstr(req, "GET /big ")) {
                 const char *hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Zonda: big\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n";
-                (void)send(cfd, hdr, strlen(hdr), 0);
+                (void)send(cfd, hdr, strlen(hdr), ZONDA_SEND_FLAGS);
                 char body[4096];
                 memset(body, 'A', sizeof(body));
-                (void)send(cfd, body, sizeof(body), 0);
+                (void)send(cfd, body, sizeof(body), ZONDA_SEND_FLAGS);
             } else if (strstr(req, "GET /slow ")) {
                 for (int i = 0; i < 40 && !atomic_load_explicit(&srv->stop, memory_order_acquire); i++) {
                     usleep(10000);
                 }
                 const char *resp = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nslow";
-                (void)send(cfd, resp, strlen(resp), 0);
+                (void)send(cfd, resp, strlen(resp), ZONDA_SEND_FLAGS);
             } else {
                 const char *resp =
                     "HTTP/1.1 200 OK\r\n"
@@ -62,7 +69,7 @@ static void *server_thread(void *arg) {
                     "Content-Length: 11\r\n"
                     "Connection: close\r\n\r\n"
                     "{\"ok\":true}";
-                (void)send(cfd, resp, strlen(resp), 0);
+                (void)send(cfd, resp, strlen(resp), ZONDA_SEND_FLAGS);
             }
         }
         close(cfd);
@@ -196,6 +203,8 @@ static void *req_worker(void *arg) {
 }
 
 int main(void) {
+    signal(SIGPIPE, SIG_IGN);
+
     // 1. Cancel token refcount & signal checks.
     uint64_t c = zonda_https_cancel_new();
     CHECK(c != 0);

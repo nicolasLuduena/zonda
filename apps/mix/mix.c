@@ -61,14 +61,10 @@ static const int64_t MIX_SEEK_PREROLL_MS = 100LL;
 static const int64_t MIX_DECODE_STOP_MARGIN_FRAMES = 64LL;
 static const int64_t MIX_TICKS_PER_SECOND = 705600000LL;
 
-static zonda_once_t g_mix_ffmpeg_init_once = ZONDA_ONCE_INIT;
-
-static void do_mix_ffmpeg_init(void) {
-    av_log_set_level(AV_LOG_QUIET);
-}
+#include "../media_open/ffmpeg_once.h"
 
 static void ensure_ffmpeg_init(void) {
-    zonda_once(&g_mix_ffmpeg_init_once, do_mix_ffmpeg_init);
+    zonda_ffmpeg_quiet_once();
 }
 
 static void set_err(char *buf, size_t cap, const char *msg) {

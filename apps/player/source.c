@@ -1,5 +1,6 @@
 #include "source.h"
 #include "../media_open/media_open.h"
+#include "../media_open/ffmpeg_once.h"
 
 #include <limits.h>
 #include <stdio.h>
@@ -7,9 +8,6 @@
 #include <string.h>
 
 #define MAX_INVALID 64
-
-static zonda_once_t quiet_log_once = ZONDA_ONCE_INIT;
-static void quiet_av_log(void) { av_log_set_level(AV_LOG_QUIET); }
 
 // Rounds to the nearest tick, a half away from zero. False: it does not fit.
 static bool to_ticks(int64_t pts, AVRational tb, int64_t *out) {
@@ -60,14 +58,25 @@ static bool source_init_opened(
         s->dec = avcodec_alloc_context3(codec);
         r = s->dec ? avcodec_parameters_to_context(s->dec, st->codecpar) : AVERROR(ENOMEM);
         if (r >= 0 && type == AVMEDIA_TYPE_VIDEO) {
+#ifdef ZONDA_TSAN_SINGLE_THREAD_DECODE
+            (void)threads;
+            s->dec->thread_count = 1;
+#else
             s->dec->thread_count = threads;
-            if (max_pixels > 0 && max_pixels <= (uint64_t)INT64_MAX) s->dec->max_pixels = (int64_t)max_pixels;
+#endif
+            uint64_t cap_pixels = (max_pixels > 0 && max_pixels < MAX_CODED_PIXELS) ? max_pixels : MAX_CODED_PIXELS;
+            if (cap_pixels <= (uint64_t)INT64_MAX) s->dec->max_pixels = (int64_t)cap_pixels;
         }
         if (r >= 0) r = avcodec_open2(s->dec, codec, NULL);
         if (r >= 0 && type == AVMEDIA_TYPE_AUDIO && (s->dec->sample_rate <= 0 || s->dec->ch_layout.nb_channels <= 0)) r = AVERROR(EINVAL);
-        if (r >= 0 && type == AVMEDIA_TYPE_VIDEO && (s->dec->width <= 0 || s->dec->height <= 0 || s->dec->width > MAX_CODED_DIM || s->dec->height > MAX_CODED_DIM)) r = AVERROR(EINVAL);
-        if (r >= 0 && type == AVMEDIA_TYPE_VIDEO && max_pixels > 0 &&
-            (s->dec->width <= 0 || s->dec->height <= 0 || (uint64_t)s->dec->width * (uint64_t)s->dec->height > max_pixels)) r = AVERROR(EINVAL);
+        if (r >= 0 && type == AVMEDIA_TYPE_VIDEO) {
+            uint64_t cap_pixels = (max_pixels > 0 && max_pixels < MAX_CODED_PIXELS) ? max_pixels : MAX_CODED_PIXELS;
+            if (s->dec->width <= 0 || s->dec->height <= 0 ||
+                s->dec->width > MAX_CODED_DIM || s->dec->height > MAX_CODED_DIM ||
+                (uint64_t)s->dec->width * (uint64_t)s->dec->height > cap_pixels) {
+                r = AVERROR(EINVAL);
+            }
+        }
         if (r >= 0 && s->packet && find_start(s, type)) return true;
         if (r >= 0) r = AVERROR(ERANGE);
     }
@@ -82,10 +91,13 @@ bool source_open_bounded(
     uint64_t max_pixels, const AVIOInterruptCB *interrupt_cb
 ) {
     *s = (Source){ .packet = av_packet_alloc(), .gone = s->gone, .who = s->who, .job = s->job };
-    zonda_once(&quiet_log_once, quiet_av_log); // like Rust; what matters is printed below
+    zonda_ffmpeg_quiet_once(); // like Rust; what matters is printed below
+    uint64_t open_cap = (type == AVMEDIA_TYPE_VIDEO && (max_pixels == 0 || max_pixels > MAX_CODED_PIXELS))
+        ? MAX_CODED_PIXELS
+        : max_pixels;
     char why[AV_ERROR_MAX_STRING_SIZE] = "";
-    int r = media_open_bounded(&s->fmt, path, max_pixels, interrupt_cb, why, sizeof(why));
-    return source_init_opened(s, path, type, threads, max_pixels, r, why);
+    int r = media_open_bounded(&s->fmt, path, open_cap, interrupt_cb, why, sizeof(why));
+    return source_init_opened(s, path, type, threads, open_cap, r, why);
 }
 
 bool source_open(Source *s, const char *path, enum AVMediaType type, int threads) {
@@ -94,7 +106,7 @@ bool source_open(Source *s, const char *path, enum AVMediaType type, int threads
 
 bool source_open_mem(Source *s, const uint8_t *data, size_t len, enum AVMediaType type, int threads) {
     *s = (Source){ .packet = av_packet_alloc(), .gone = s->gone, .who = s->who, .job = s->job };
-    zonda_once(&quiet_log_once, quiet_av_log);
+    zonda_ffmpeg_quiet_once();
     char why[AV_ERROR_MAX_STRING_SIZE] = "";
     int r = media_open_mem(&s->fmt, data, len, why, sizeof(why));
     return source_init_opened(s, "<memory>", type, threads, 0, r, why);

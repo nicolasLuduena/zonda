@@ -63,11 +63,14 @@ static bool valid_dims(const AVFrame *f) {
 }
 
 static bool valid_coded_dims(const AVFrame *f) {
-    return f && f->width > 0 && f->height > 0 && f->width <= MAX_CODED_DIM && f->height <= MAX_CODED_DIM;
+    return f && f->width > 0 && f->height > 0 &&
+        f->width <= MAX_CODED_DIM && f->height <= MAX_CODED_DIM &&
+        (uint64_t)f->width * (uint64_t)f->height <= MAX_CODED_PIXELS;
 }
 
-// Scales `(w, h)` proportionally to fit inside `MAX_DIM x MAX_DIM` (8,192 px per side) so
-// panoramic / >8K video plays cleanly on GPUs with an 8,192 px 2D texture limit.
+// Scales `(w, h)` proportionally to fit inside `MAX_DIM x MAX_DIM` (8,192 px per side) with
+// even dimensions >= 2 (valid YUV420P) so panoramic / >8K video plays cleanly on GPUs with an
+// 8,192 px 2D texture limit.
 static void fit_within_max_dim(int w, int h, int *out_w, int *out_h) {
     if (w <= MAX_DIM && h <= MAX_DIM) { *out_w = w; *out_h = h; return; }
     uint64_t uw = (uint64_t)w, uh = (uint64_t)h;
@@ -79,10 +82,12 @@ static void fit_within_max_dim(int w, int h, int *out_w, int *out_h) {
         nh = MAX_DIM;
         nw = (uw * MAX_DIM + uh / 2) / uh;
     }
-    if (nw > 2 && (nw & 1)) nw--;
-    if (nh > 2 && (nh & 1)) nh--;
-    if (nw < 1) nw = 1;
-    if (nh < 1) nh = 1;
+    if (nw < 2) nw = 2;
+    if (nh < 2) nh = 2;
+    if (nw & 1) nw--;
+    if (nh & 1) nh--;
+    if (nw < 2) nw = 2;
+    if (nh < 2) nh = 2;
     *out_w = (int)nw;
     *out_h = (int)nh;
 }

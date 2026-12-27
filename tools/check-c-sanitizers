@@ -21,7 +21,8 @@ usage() {
 usage: tools/check-c-sanitizers [--asan-only | --tsan-only] [--filter SUBSTR] [--list] [--help]
 
 Runs all Zonda C test suites under ASan+LSan+UBSan and TSan using the checked-in
-third-party suppression files in tools/sanitizers/.
+third-party suppression files in tools/sanitizers/ (scoped strictly to the Vulkan/wgpu
+LSan suites and the multi-threaded-FFmpeg TSan pass).
 EOF
 }
 
@@ -58,6 +59,7 @@ ASAN_SUITES=(
 TSAN_SUITES=(
     player-sound
     player
+    player-mt-ffmpeg
     frames
     mix
     encode
@@ -104,10 +106,13 @@ read -r -a PW_FLAGS <<< "$(pkg-config --cflags --libs libpipewire-0.3)"
 read -r -a UI_FLAGS <<< "$(pkg-config --cflags --libs freetype2 harfbuzz fontconfig wayland-client xkbcommon xcb xcb-randr)"
 read -r -a UI_DIALOG_FLAGS <<< "$(pkg-config --cflags --libs freetype2 harfbuzz fontconfig wayland-client xkbcommon xcb xcb-randr libsystemd)"
 
+# Global defaults: ZERO suppressions. Third-party suppression files are applied ONLY to the
+# specific suites that link dlclosed Vulkan ICDs (lsan.supp) or uninstrumented FFmpeg H.264
+# frame-threading workers (tsan.supp).
 export ASAN_OPTIONS="detect_leaks=1:halt_on_error=1"
-export LSAN_OPTIONS="suppressions=$LSAN_SUPP"
+export LSAN_OPTIONS=""
 export UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1"
-export TSAN_OPTIONS="halt_on_error=1:suppressions=$TSAN_SUPP"
+export TSAN_OPTIONS="halt_on_error=1"
 
 PASSED=0
 FAILED=0
@@ -121,10 +126,17 @@ run_step() {
     local label="$1"; shift
     if ! matches_filter "$label"; then return 0; fi
     printf '==> %s\n' "$label"
-    if "$@"; then
+    # Run inside an explicit `set -euo pipefail` subshell so `if` / `||` never disables `-e`
+    # inside multi-command suite functions.
+    local rc=0
+    (
+        set -euo pipefail
+        "$@"
+    ) || rc=$?
+    if [[ $rc -eq 0 ]]; then
         PASSED=$((PASSED + 1))
     else
-        echo "FAILED: $label" >&2
+        echo "FAILED: $label (exit $rc)" >&2
         FAILED=$((FAILED + 1))
         FAIL_LIST+=("$label")
     fi
@@ -142,7 +154,7 @@ run_dialog_asan() {
 
     local dtd="$TD/dialog_run"
     mkdir -p "$dtd"
-    local sock="zonda_san_dlg_$$"
+    local sock="zonda_san_dlg_${BASHPID:-$$}"
     cat > "$dtd/bus.conf" <<EOF
 <!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
  "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
@@ -157,32 +169,37 @@ run_dialog_asan() {
   </policy>
 </busconfig>
 EOF
-    local dbus_pid="" portal_pid=""
+    DIALOG_DBUS_PID=""
+    DIALOG_PORTAL_PID=""
     cleanup_dialog() {
-        [[ -n "$portal_pid" ]] && kill "$portal_pid" 2>/dev/null || true
-        [[ -n "$portal_pid" ]] && wait "$portal_pid" 2>/dev/null || true
-        [[ -n "$dbus_pid" ]] && kill "$dbus_pid" 2>/dev/null || true
-        [[ -n "$dbus_pid" ]] && wait "$dbus_pid" 2>/dev/null || true
+        [[ -n "${DIALOG_PORTAL_PID:-}" ]] && kill "$DIALOG_PORTAL_PID" 2>/dev/null || true
+        [[ -n "${DIALOG_PORTAL_PID:-}" ]] && wait "$DIALOG_PORTAL_PID" 2>/dev/null || true
+        [[ -n "${DIALOG_DBUS_PID:-}" ]] && kill "$DIALOG_DBUS_PID" 2>/dev/null || true
+        [[ -n "${DIALOG_DBUS_PID:-}" ]] && wait "$DIALOG_DBUS_PID" 2>/dev/null || true
+        DIALOG_PORTAL_PID=""
+        DIALOG_DBUS_PID=""
     }
+    trap cleanup_dialog EXIT INT TERM
+
     dbus-daemon --config-file="$dtd/bus.conf" --nofork --nopidfile --print-address=4 4>"$dtd/addr" &
-    dbus_pid=$!
+    DIALOG_DBUS_PID=$!
     for _ in $(seq 1 50); do [[ -s "$dtd/addr" ]] && break; sleep 0.02; done
+    if [[ ! -s "$dtd/addr" ]]; then
+        echo "dialog_asan: dbus-daemon failed to print session bus address" >&2
+        return 1
+    fi
     local bus_addr
     bus_addr=$(cat "$dtd/addr")
     DBUS_SESSION_BUS_ADDRESS="$bus_addr" python3 apps/dialog_check/fake_portal.py >"$dtd/portal.out" 2>"$dtd/portal.err" &
-    portal_pid=$!
+    DIALOG_PORTAL_PID=$!
     for _ in $(seq 1 100); do grep -q READY "$dtd/portal.out" 2>/dev/null && break; sleep 0.02; done
-    local rc=0
     if ! grep -q READY "$dtd/portal.out" 2>/dev/null; then
-        rc=1
-    else
-        DBUS_SESSION_BUS_ADDRESS="$bus_addr" "$bin" "$dtd" --leak-check || rc=1
-        if [[ $rc -eq 0 ]]; then
-            DBUS_SESSION_BUS_ADDRESS="$bus_addr" "$bin" "$dtd" || rc=1
-        fi
+        echo "dialog_asan: fake_portal.py did not become READY" >&2
+        cat "$dtd/portal.err" >&2 || true
+        return 1
     fi
-    cleanup_dialog
-    return $rc
+    LSAN_OPTIONS="suppressions=$LSAN_SUPP" DBUS_SESSION_BUS_ADDRESS="$bus_addr" "$bin" "$dtd" --leak-check
+    LSAN_OPTIONS="suppressions=$LSAN_SUPP" DBUS_SESSION_BUS_ADDRESS="$bus_addr" "$bin" "$dtd"
 }
 
 run_asan_suite() {
@@ -245,21 +262,21 @@ run_asan_suite() {
                 apps/input_check/host_test.c "$HOST/wgpu_linux.c" "$HOST/text_linux.c" \
                 "$HOST/a11y_linux.c" "$HOST/protocols_linux.c" "$HOST/third_party/lib/libwgpu_native.a" \
                 "${UI_FLAGS[@]}" -lm -lpthread -o "$TD/asan_ui_input"
-            "$TD/asan_ui_input"
+            LSAN_OPTIONS="suppressions=$LSAN_SUPP" "$TD/asan_ui_input"
             ;;
         ui-gpu)
             clang "${ASAN_CFLAGS[@]}" -I"$HOST" -I"$HOST/third_party" -I"$HOST/../mac" \
                 apps/gpu_route/host_test.c "$HOST/wgpu_linux.c" "$HOST/text_linux.c" \
                 "$HOST/a11y_linux.c" "$HOST/protocols_linux.c" "$HOST/third_party/lib/libwgpu_native.a" \
                 "${UI_FLAGS[@]}" -lm -lpthread -o "$TD/asan_ui_gpu"
-            "$TD/asan_ui_gpu"
+            LSAN_OPTIONS="suppressions=$LSAN_SUPP" "$TD/asan_ui_gpu"
             ;;
         ui-emoji)
             clang "${ASAN_CFLAGS[@]}" -I"$HOST" -I"$HOST/third_party" -I"$HOST/../mac" \
                 apps/gpu_route/emoji_test.c "$HOST/shell_linux.c" "$HOST/wgpu_linux.c" "$HOST/text_linux.c" \
                 "$HOST/a11y_linux.c" "$HOST/protocols_linux.c" "$HOST/third_party/lib/libwgpu_native.a" \
                 "${UI_FLAGS[@]}" -lm -lpthread -o "$TD/asan_ui_emoji"
-            "$TD/asan_ui_emoji"
+            LSAN_OPTIONS="suppressions=$LSAN_SUPP" "$TD/asan_ui_emoji"
             ;;
         ui-dialog)
             run_dialog_asan
@@ -275,13 +292,28 @@ run_tsan_suite() {
             "$TD/tsan_sound"
             ;;
         player)
+            # Single-threaded FFmpeg H.264 decoder (`thread_count = 1`) with FULL Zonda thread
+            # concurrency (4 video lanes, audio decoder, mixer, RT sound ring consumer, hover
+            # video/audio workers, detached sample thread) and ZERO TSan suppressions so any
+            # Zonda-vs-Zonda AVFrame / buffer race is caught unsuppressed.
+            clang "${TSAN_CFLAGS[@]}" -DZONDA_TSAN_SINGLE_THREAD_DECODE=1 "${PW_FLAGS[@]}" \
+                apps/player/player_c_test.c apps/player/source.c apps/player/decode.c apps/player/mixer.c \
+                apps/player/sound_ring.c apps/player/sound_linux.c apps/player/sample.c apps/player/sample_linux.c \
+                apps/player/hover.c apps/player/hover_linux.c \
+                "${AV_ALL_FLAGS[@]}" -lm -lpthread -o "$TD/tsan_player_st"
+            mkdir -p "$TD/t_tsan_player_st"
+            "$TD/tsan_player_st" "$TD/t_tsan_player_st" tests/fixtures
+            ;;
+        player-mt-ffmpeg)
+            # Multi-threaded FFmpeg H.264 frame-threading pass (`FILM_THREADS=4` / `threads=0`)
+            # with `tsan.supp` scoped strictly to this suite for uninstrumented system FFmpeg.
             clang "${TSAN_CFLAGS[@]}" "${PW_FLAGS[@]}" \
                 apps/player/player_c_test.c apps/player/source.c apps/player/decode.c apps/player/mixer.c \
                 apps/player/sound_ring.c apps/player/sound_linux.c apps/player/sample.c apps/player/sample_linux.c \
                 apps/player/hover.c apps/player/hover_linux.c \
-                "${AV_ALL_FLAGS[@]}" -lm -lpthread -o "$TD/tsan_player"
-            mkdir -p "$TD/t_tsan_player"
-            "$TD/tsan_player" "$TD/t_tsan_player" tests/fixtures
+                "${AV_ALL_FLAGS[@]}" -lm -lpthread -o "$TD/tsan_player_mt"
+            mkdir -p "$TD/t_tsan_player_mt"
+            TSAN_OPTIONS="halt_on_error=1:suppressions=$TSAN_SUPP" "$TD/tsan_player_mt" "$TD/t_tsan_player_mt" tests/fixtures
             ;;
         frames)
             clang "${TSAN_CFLAGS[@]}" apps/frames/frames_c_test.c "${AV_FRAMES_FLAGS[@]}" -lm -lpthread -o "$TD/tsan_frames"
@@ -333,6 +365,10 @@ fi
 
 echo ""
 echo "check-c-sanitizers: passed=$PASSED failed=$FAILED"
+if [[ $PASSED -eq 0 && $FAILED -eq 0 ]]; then
+    echo "check-c-sanitizers: no suites matched filter '$FILTER'" >&2
+    exit 1
+fi
 if [[ $FAILED -gt 0 ]]; then
     printf 'failed suites: %s\n' "${FAIL_LIST[*]}" >&2
     exit 1

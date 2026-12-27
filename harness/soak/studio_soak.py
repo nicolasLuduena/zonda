@@ -41,6 +41,32 @@ def repo_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
+def parse_drm_memory_kib(text: str) -> tuple[float, float]:
+    """Parses `drm-memory-vram` and `drm-memory-gtt` from a single fdinfo file into KiB."""
+    vram_kib = 0.0
+    gtt_kib = 0.0
+    for key, target in (
+        (r"^drm-memory-vram:\s*(\d+)\s*(GiB|MiB|KiB|B)", "vram"),
+        (r"^drm-memory-gtt:\s*(\d+)\s*(GiB|MiB|KiB|B)", "gtt"),
+    ):
+        m = re.search(key, text, re.M)
+        if not m:
+            continue
+        val = float(m.group(1))
+        unit = m.group(2)
+        if unit == "GiB":
+            val *= 1024.0 * 1024.0
+        elif unit == "MiB":
+            val *= 1024.0
+        elif unit == "B":
+            val /= 1024.0
+        if target == "vram":
+            vram_kib += val
+        else:
+            gtt_kib += val
+    return vram_kib, gtt_kib
+
+
 def read_proc_metrics(pid: int) -> dict:
     """Reads RSS, RssAnon, open FD count, and deduplicated DRM GPU memory for `pid`."""
     out = {
@@ -92,23 +118,9 @@ def read_proc_metrics(pid: int) -> dict:
             continue
         if cid >= 0:
             seen_clients.add(cid)
-        for key, target in (
-            (r"^drm-memory-vram:\s*(\d+)\s*(KiB|MiB|B)", "vram"),
-            (r"^drm-memory-gtt:\s*(\d+)\s*(KiB|MiB|B)", "gtt"),
-        ):
-            m = re.search(key, text, re.M)
-            if not m:
-                continue
-            val = float(m.group(1))
-            unit = m.group(2)
-            if unit == "MiB":
-                val *= 1024.0
-            elif unit == "B":
-                val /= 1024.0
-            if target == "vram":
-                vram_kib += val
-            else:
-                gtt_kib += val
+        v_kib, g_kib = parse_drm_memory_kib(text)
+        vram_kib += v_kib
+        gtt_kib += g_kib
 
     out["drm_clients"] = len(seen_clients)
     out["drm_vram_mib"] = round(vram_kib / 1024.0, 2)
@@ -335,12 +347,15 @@ class DeskSession:
         )
         # Wait until the window appears on the Sway desk.
         deadline = time.monotonic() + 30.0
+        window_found = False
         while time.monotonic() < deadline:
             expect(self.ui_proc.poll() is None, "zonda_ui exited during startup")
             w = subprocess.run([self.desk_bin, "windows", self.desk_id], capture_output=True, text=True)
             if w.returncode == 0 and w.stdout.strip() and w.stdout.strip() != "[]":
+                window_found = True
                 break
             time.sleep(0.25)
+        expect(window_found, "zonda_ui window did not appear on Sway desk within 30s")
         time.sleep(1.5)
         return self.ui_proc.pid
 
@@ -399,8 +414,9 @@ def studio_soak(args, scratch: str) -> None:
         project_dir = seed_studio_project(setup_client, fixtures_dir)
 
         desk = DeskSession(desk_bin, args.ui, daemon, project_dir, out_dir)
-        ui_pid = desk.start()
+        samples: list[dict] = []
         try:
+            ui_pid = desk.start()
             # Worker 1: Live playback + scrubbing inside the real Sway desktop window (1280x800).
             def ui_playback_scrub_worker() -> None:
                 step = 0
@@ -465,12 +481,16 @@ def studio_soak(args, scratch: str) -> None:
 
                         # Every 3rd edit, undo then redo.
                         if step % 3 == 0 and not stop_ev.is_set():
-                            ust, _ = client.post("/v1/projects/undo", {"project_dir": project_dir})
+                            ust, uans = client.post("/v1/projects/undo", {"project_dir": project_dir})
                             if ust == 200:
                                 bump("undos")
-                            rst, _ = client.post("/v1/projects/redo", {"project_dir": project_dir})
+                            elif ust not in (400, 409):
+                                raise Problem(f"undo failed status={ust}: {uans}")
+                            rst, rans = client.post("/v1/projects/redo", {"project_dir": project_dir})
                             if rst == 200:
                                 bump("redos")
+                            elif rst not in (400, 409):
+                                raise Problem(f"redo failed status={rst}: {rans}")
                         if stop_ev.wait(2.5):
                             break
                 except Exception as exc:  # noqa: BLE001
@@ -571,16 +591,18 @@ def studio_soak(args, scratch: str) -> None:
                                 break
                             time.sleep(0.4)
                         if done_status == "completed":
-                            bump("exports_mp4" if is_mp4 else "exports_png")
                             out_file = exports_dir / out_name
-                            if out_file.is_file():
-                                expect(out_file.stat().st_size > 0, f"empty export file: {out_file}")
-                                try:
-                                    out_file.unlink()
-                                except OSError:
-                                    pass
+                            expect(out_file.is_file(), f"completed export missing output file: {out_file}")
+                            expect(out_file.stat().st_size > 0, f"empty export file: {out_file}")
+                            try:
+                                out_file.unlink()
+                            except OSError:
+                                pass
+                            bump("exports_mp4" if is_mp4 else "exports_png")
                         elif done_status == "failed":
                             raise Problem(f"export job {job_id} ({fmt}) failed: {done_err}")
+                        elif not stop_ev.is_set():
+                            raise Problem(f"export job {job_id} ({fmt}) timed out in state={done_status}")
                         if stop_ev.wait(12.0):
                             break
                 except Exception as exc:  # noqa: BLE001
@@ -596,7 +618,6 @@ def studio_soak(args, scratch: str) -> None:
             for t in threads:
                 t.start()
 
-            samples: list[dict] = []
             jsonl_path = out_dir / "metrics.jsonl"
             csv_path = out_dir / "metrics.csv"
             t_start = time.monotonic()
@@ -676,6 +697,13 @@ def studio_soak(args, scratch: str) -> None:
             w.writerows(samples)
 
     expect(not problems, "; ".join(problems))
+    summary = evaluate_soak_samples(samples, duration_s)
+    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    print(f"studio soak: PASS ({summary['duration_minutes']} min, {len(samples)} samples, summary={out_dir / 'summary.json'})")
+
+
+def evaluate_soak_samples(samples: list[dict], duration_s: float) -> dict:
+    """Validates progress and steady-state flatness (both end-to-end and peak growth)."""
     expect(len(samples) >= 2, f"expected at least 2 metric samples, got {len(samples)}")
 
     final = samples[-1]
@@ -683,12 +711,14 @@ def studio_soak(args, scratch: str) -> None:
     expect(final["scrubs"] > 0, "no timeline scrubs recorded")
     expect(final["edits"] > 0, "no edits recorded")
     expect(final["undos"] > 0, "no undos recorded")
+    expect(final["redos"] > 0, "no redos recorded")
     expect(final["chat_turns"] > 0, "no chat turns recorded")
     expect(final["exports_mp4"] > 0 and final["exports_png"] > 0, f"expected both MP4 and PNG exports, got {final['exports_mp4']} mp4, {final['exports_png']} png")
 
     # Steady-state flatness check after warm-up (first 5 minutes for 60m soak, or 20% for shorter runs).
     warmup_s = min(300.0, duration_s * 0.2)
-    steady = [s for s in samples if s["elapsed_s"] >= warmup_s] or samples
+    steady = [s for s in samples if s["elapsed_s"] >= warmup_s]
+    expect(len(steady) >= 2, f"expected at least 2 steady-state samples after warmup={warmup_s:.1f}s, got {len(steady)}")
     base, end = steady[0], steady[-1]
 
     ui_rss_delta = round(end["ui_rss_mib"] - base["ui_rss_mib"], 2)
@@ -697,6 +727,23 @@ def studio_soak(args, scratch: str) -> None:
     daemon_gpu_delta = round(end["daemon_drm_total_mib"] - base["daemon_drm_total_mib"], 2)
     ui_fd_delta = end["ui_fds"] - base["ui_fds"]
     daemon_fd_delta = end["daemon_fds"] - base["daemon_fds"]
+
+    peaks = {
+        "ui_rss_mib": max(s["ui_rss_mib"] for s in steady),
+        "daemon_rss_mib": max(s["daemon_rss_mib"] for s in steady),
+        "ui_drm_total_mib": max(s["ui_drm_total_mib"] for s in steady),
+        "daemon_drm_total_mib": max(s["daemon_drm_total_mib"] for s in steady),
+        "ui_fds": max(s["ui_fds"] for s in steady),
+        "daemon_fds": max(s["daemon_fds"] for s in steady),
+    }
+    peak_deltas = {
+        "ui_rss_mib": round(peaks["ui_rss_mib"] - base["ui_rss_mib"], 2),
+        "daemon_rss_mib": round(peaks["daemon_rss_mib"] - base["daemon_rss_mib"], 2),
+        "ui_drm_total_mib": round(peaks["ui_drm_total_mib"] - base["ui_drm_total_mib"], 2),
+        "daemon_drm_total_mib": round(peaks["daemon_drm_total_mib"] - base["daemon_drm_total_mib"], 2),
+        "ui_fds": peaks["ui_fds"] - base["ui_fds"],
+        "daemon_fds": peaks["daemon_fds"] - base["daemon_fds"],
+    }
 
     summary = {
         "duration_minutes": round(final["elapsed_s"] / 60.0, 2),
@@ -712,14 +759,8 @@ def studio_soak(args, scratch: str) -> None:
             "ui_fds": ui_fd_delta,
             "daemon_fds": daemon_fd_delta,
         },
-        "peaks": {
-            "ui_rss_mib": max(s["ui_rss_mib"] for s in steady),
-            "daemon_rss_mib": max(s["daemon_rss_mib"] for s in steady),
-            "ui_drm_total_mib": max(s["ui_drm_total_mib"] for s in steady),
-            "daemon_drm_total_mib": max(s["daemon_drm_total_mib"] for s in steady),
-            "ui_fds": max(s["ui_fds"] for s in steady),
-            "daemon_fds": max(s["daemon_fds"] for s in steady),
-        },
+        "peaks": peaks,
+        "peak_deltas": peak_deltas,
         "totals": {
             "play_toggles": final["play_toggles"],
             "scrubs": final["scrubs"],
@@ -731,14 +772,18 @@ def studio_soak(args, scratch: str) -> None:
             "exports_png": final["exports_png"],
         },
     }
-    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
 
-    # Enforce flat bounds across steady-state window.
+    # Enforce flat bounds across both end-to-end and peak steady-state windows.
     expect(ui_rss_delta <= 96.0, f"zonda_ui RSS grew by {ui_rss_delta} MiB after warm-up")
+    expect(peak_deltas["ui_rss_mib"] <= 96.0, f"zonda_ui peak RSS grew by {peak_deltas['ui_rss_mib']} MiB after warm-up")
     expect(daemon_rss_delta <= 96.0, f"zondad RSS grew by {daemon_rss_delta} MiB after warm-up")
+    expect(peak_deltas["daemon_rss_mib"] <= 96.0, f"zondad peak RSS grew by {peak_deltas['daemon_rss_mib']} MiB after warm-up")
     expect(ui_gpu_delta <= 96.0, f"zonda_ui GPU memory grew by {ui_gpu_delta} MiB after warm-up")
+    expect(peak_deltas["ui_drm_total_mib"] <= 96.0, f"zonda_ui peak GPU memory grew by {peak_deltas['ui_drm_total_mib']} MiB after warm-up")
     expect(daemon_gpu_delta <= 96.0, f"zondad GPU memory grew by {daemon_gpu_delta} MiB after warm-up")
+    expect(peak_deltas["daemon_drm_total_mib"] <= 96.0, f"zondad peak GPU memory grew by {peak_deltas['daemon_drm_total_mib']} MiB after warm-up")
     expect(ui_fd_delta <= 32, f"zonda_ui open FDs grew by {ui_fd_delta} after warm-up")
+    expect(peak_deltas["ui_fds"] <= 32, f"zonda_ui peak open FDs grew by {peak_deltas['ui_fds']} after warm-up")
     expect(daemon_fd_delta <= 32, f"zondad open FDs grew by {daemon_fd_delta} after warm-up")
-
-    print(f"studio soak: PASS ({summary['duration_minutes']} min, {len(samples)} samples, summary={out_dir / 'summary.json'})")
+    expect(peak_deltas["daemon_fds"] <= 32, f"zondad peak open FDs grew by {peak_deltas['daemon_fds']} after warm-up")
+    return summary

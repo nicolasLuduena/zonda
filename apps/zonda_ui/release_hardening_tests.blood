@@ -104,6 +104,21 @@ priv fn make_50_page_carousel_project() -> zonda.doc.Project fails { zonda.doc.D
     p
 }
 
+priv fn read_vm_rss_kib() -> Option<u64> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text("/proc/self/status")? } catch { _ => return .None }
+    for line in text.lines() {
+        if line.starts_with("VmRSS:") {
+            let rest = line[6u64..].trim()
+            let parts = rest.split_whitespace()
+            if !parts.is_empty() {
+                let parsed: Option<u64> = try { parts[0].parse_u64()? }
+                if parsed is .Some(v) { return .Some(v) }
+            }
+        }
+    }
+    .None
+}
+
 priv fn open_project_in_shell(mut s: Shell, move mirror: Option<Mirror>) {
     let ws_live = mirror is .Some(_)
     s.take_in(.Opened(Picture {
@@ -139,10 +154,15 @@ test "release hardening: 1-hour timeline with 200 clips opens, works, and releas
         let wave_news = std.sync.Channel.new<zonda_ui.panels.timeline.WaveNews>(64)
         defer std.sync.Channel.release(move wave_news)
 
+        let rss_before = read_vm_rss_kib()
+        let rss_after_cycle0: Option<u64> = .None
+        let rss_after_cycle1: Option<u64> = .None
+
         // Open, work, and close twice to verify clean release on close and zero ratcheting.
         for cycle in 0u64..2u64 {
+            let proj_dir = "/tmp/zonda-hardening-hour-${cycle}"
             let proj = make_1hour_200_clip_project()?
-            let mirror = make_hardening_mirror("/tmp/zonda-hardening-hour-${cycle}", proj)?
+            let mirror = make_hardening_mirror(proj_dir, proj)?
             open_project_in_shell(mut stage.app, .Some(move mirror))
             stage.app.desk.layout.selection.selected_deliverable_id = .Some("deliv-hour")
             stage.app.desk.composition_id = .Some("comp-hour")
@@ -154,8 +174,12 @@ test "release hardening: 1-hour timeline with 200 clips opens, works, and releas
             assert stage.app.panels.timeline.strip_clip_keys.len() == 200u64
 
             let unique: Set<zonda_ui.panels.timeline.TimelineCacheContentKey> = Set.new()
+            let stale_key: Option<zonda_ui.panels.timeline.TimelineCacheContentKey> = .None
             for cid in stage.app.panels.timeline.strip_clip_keys.keys_view() {
-                if stage.app.panels.timeline.strip_clip_keys.get_view(cid) is .Some(k) { unique.insert(k.to_owned()) }
+                if stage.app.panels.timeline.strip_clip_keys.get_view(cid) is .Some(k) {
+                    if stale_key is .None { stale_key = .Some(k.to_owned()) }
+                    unique.insert(k.to_owned())
+                }
             }
             assert unique.len() > 0u64
             for key in unique.items_view() {
@@ -170,7 +194,15 @@ test "release hardening: 1-hour timeline with 200 clips opens, works, and releas
             assert stage.app.panels.timeline.strip_pixels.len() == unique.len()
             assert !stage.app.panels.timeline.waves.sounds.is_empty()
 
-            // Exercise layout + scroll across the 1-hour timeline.
+            // Exercise real timeline work: scrub to 30m into the 1-hour timeline, select clip 100, and dispatch Move edit.
+            let cmds = ui.Cmds.new<Msg>()
+            stage.app.on(Msg.Panel(.Timeline(.Scrub { fraction: 0.25f32, kind: .Start })), mut cmds)
+            stage.app.on(Msg.Panel(.Timeline(.Scrub { fraction: 0.5f32, kind: .Move })), mut cmds)
+            stage.app.on(Msg.Panel(.Timeline(.Scrub { fraction: 0.5f32, kind: .End })), mut cmds)
+            assert stage.app.desk.playhead > zonda.time.ZERO
+            stage.app.on(Msg.Panel(.Timeline(.SelectClip { track_id: "t-video", clip_id: "vclip-100", is_audio: false })), mut cmds)
+            assert stage.app.panels.timeline.selected_clip is .Some(_)
+            stage.app.on(Msg.Panel(.Timeline(.Move(1i64))), mut cmds)
             stage.scene.invalidate()
             stage.pass(0.02)
             assert stage.tree().find("timeline-tracks-container") is .Some(_)
@@ -183,6 +215,24 @@ test "release hardening: 1-hour timeline with 200 clips opens, works, and releas
             assert stage.app.panels.timeline.strip_pixels.len() == 0u64
             assert stage.app.panels.timeline.strip_clip_keys.is_empty()
             assert stage.app.panels.timeline.waves.sounds.is_empty()
+
+            // Late/in-flight strip worker reply from the closed project must be dropped without repopulating caches or GPU textures.
+            if stale_key is .Some(sk) {
+                let late_rgba = Vec.filled(160u64 * 40u64 * 4u64, 99u8)
+                let _ = strip_results.try_send(zonda_ui.panels.timeline.TimelineCacheResult {
+                    key: sk, width: 160u32, height: 40u32, rgba: move late_rgba, from_disk_cache: false, failed: false
+                })
+                let _ = stage.app.panels.timeline.pump_strip_cache(mut win, stage.app.desk, strip_jobs, strip_results)
+                assert stage.app.panels.timeline.strip_images.is_empty()
+                assert stage.app.panels.timeline.strip_pixels.len() == 0u64
+            }
+
+            if cycle == 0u64 { rss_after_cycle0 = read_vm_rss_kib() }
+            else { rss_after_cycle1 = read_vm_rss_kib() }
+        }
+        // Verify RSS does not ratchet up across repeated 1h/200-clip open/close cycles on Linux.
+        if rss_before is .Some(_) && rss_after_cycle0 is .Some(r0) && rss_after_cycle1 is .Some(r1) {
+            assert r1 <= r0 + 65_536u64 // <= 64 MiB variance between identical cycles
         }
     }
 }
@@ -224,7 +274,7 @@ test "release hardening: 50-page carousel opens, navigates all pages, and releas
         }
         assert stage.app.desk.shots.pages.len() == 50u64
 
-        for target in ["page-0", "page-24", "page-49"] {
+        for target in ["page-0", "page-5", "page-10", "page-15", "page-20", "page-25", "page-30", "page-35", "page-40", "page-49"] {
             stage.app.desk.page_id = .Some(target.clone())
             stage.scene.invalidate()
             stage.pass(0.02)
@@ -313,6 +363,14 @@ test "release hardening: 500-turn chat opens, scrolls, and releases memory & pre
         assert stage.tree().find("chat-turn-0") is .Some(_)
         assert stage.app.panels.chat.preview_images.len() == 8u64
         assert stage.app.panels.chat.preview_cache.is_tracked(sample_key)
+
+        // Actively scroll across the 500-turn conversation before closing.
+        for _ in 0u64..5u64 {
+            let cmds = ui.Cmds.new<Msg>()
+            stage.app.on(Msg.Panel(.Chat(.Text(.Scroll { dy: 600.0f32, list_h: 500.0f32 }))), mut cmds)
+            stage.scene.invalidate()
+            stage.pass(0.02)
+        }
 
         // Close project -> chat thread and preview textures must be dropped and released.
         open_project_in_shell(mut stage.app, .None)

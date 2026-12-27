@@ -321,13 +321,69 @@ static bool make_wide_video_mp4(const char *path, int w, int h) {
     return r >= 0;
 }
 
-static int test_over_8192px_video(const char *tmp_dir) {
-    char wide[512];
-    snprintf(wide, sizeof(wide), "%s/wide_8448x64.mp4", tmp_dir);
-    if (!make_wide_video_mp4(wide, 8448, 64)) return 0; // encoder unavailable
+// Encodes a tiny valid single-frame PNG of dimensions `(w, h)` via FFmpeg so extreme aspect
+// ratios (e.g. `16384x2`) can be tested without codec macroblock height minimums.
+static bool make_solid_png(const char *path, int w, int h) {
+    const AVCodec *enc = avcodec_find_encoder(AV_CODEC_ID_PNG);
+    if (!enc) return false;
+    AVCodecContext *cc = avcodec_alloc_context3(enc);
+    AVFrame *f = av_frame_alloc();
+    AVPacket *pkt = av_packet_alloc();
+    bool ok = false;
+    if (cc && f && pkt) {
+        cc->width = w; cc->height = h; cc->pix_fmt = AV_PIX_FMT_RGB24;
+        cc->time_base = (AVRational){ 1, 1 };
+        if (avcodec_open2(cc, enc, NULL) >= 0) {
+            f->format = AV_PIX_FMT_RGB24; f->width = w; f->height = h;
+            if (av_frame_get_buffer(f, 32) >= 0) {
+                memset(f->data[0], 96, (size_t)f->linesize[0] * (size_t)h);
+                f->pts = 0;
+                if (avcodec_send_frame(cc, f) >= 0 && avcodec_receive_packet(cc, pkt) == 0) {
+                    FILE *fp = fopen(path, "wb");
+                    if (fp && fwrite(pkt->data, 1, (size_t)pkt->size, fp) == (size_t)pkt->size && fclose(fp) == 0) {
+                        ok = true;
+                    } else if (fp) {
+                        fclose(fp);
+                    }
+                }
+            }
+        }
+    }
+    av_packet_free(&pkt);
+    av_frame_free(&f);
+    avcodec_free_context(&cc);
+    return ok;
+}
 
-    // Both standard lane (`to_yuv420`) and film lane (`to_displayed`) must downscale >8,192 px
-    // video cleanly to <= 8,192 px without crashing or failing GPU upload.
+// Writes a minimal PNG header claiming `(w, h)` (e.g. `16384x12288` = 201 MP > MAX_CODED_PIXELS)
+// so area-cap rejection is tested without allocating hundreds of megabytes.
+static bool write_png_header_bomb(const char *path, uint32_t w, uint32_t h) {
+    uint8_t buf[33] = {
+        0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a,
+        0x00, 0x00, 0x00, 0x0d, 'I', 'H', 'D', 'R',
+        (uint8_t)(w >> 24), (uint8_t)(w >> 16), (uint8_t)(w >> 8), (uint8_t)w,
+        (uint8_t)(h >> 24), (uint8_t)(h >> 16), (uint8_t)(h >> 8), (uint8_t)h,
+        8, 2, 0, 0, 0,
+        0, 0, 0, 0,
+    };
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return false;
+    bool ok = fwrite(buf, 1, sizeof(buf), fp) == sizeof(buf);
+    return fclose(fp) == 0 && ok;
+}
+
+static bool never_gone(const void *who, uint64_t job) { (void)who; (void)job; return false; }
+
+static int test_over_8192px_video(const char *tmp_dir) {
+    char wide[512], extreme[512], bomb[512];
+    snprintf(wide, sizeof(wide), "%s/wide_8448x64.mp4", tmp_dir);
+    snprintf(extreme, sizeof(extreme), "%s/extreme_16384x2.png", tmp_dir);
+    snprintf(bomb, sizeof(bomb), "%s/bomb_16384x12288.png", tmp_dir);
+
+    CHECK(make_wide_video_mp4(wide, 8448, 64));
+
+    // 1. Both standard lane (`to_yuv420`) and film lane (`to_displayed`) must downscale >8,192 px
+    //    video cleanly to even dimensions <= 8,192 px without crashing or failing GPU upload.
     player_lane_start(0, (const uint8_t *)wide, strlen(wide), 0, TICKS);
     player_film_lane_start(1, (const uint8_t *)wide, strlen(wide), 0, TICKS);
     for (uint64_t lane = 0; lane < 2; lane++) {
@@ -337,22 +393,46 @@ static int test_over_8192px_video(const char *tmp_dir) {
         player_lane_take(lane);
         uint64_t w = 0, h = 0, hash = 0;
         player_lane_facts(lane, &w, &h, &hash);
-        CHECK(w > 0 && w <= MAX_DIM && h > 0 && h <= MAX_DIM);
+        CHECK(w >= 2 && w <= MAX_DIM && (w & 1u) == 0);
+        CHECK(h >= 2 && h <= MAX_DIM && (h & 1u) == 0);
         CHECK(player_lane_show(lane, 1, 1) > 0);
     }
+
+    // 2. Extreme aspect ratio `16384x2` must clamp proportionally to even >= 2 (`8192x2`), never odd `8192x1`.
+    CHECK(make_solid_png(extreme, 16384, 2));
+    player_lane_start(0, (const uint8_t *)extreme, strlen(extreme), 0, TICKS);
+    player_lane_wait(0, 10000000000ULL);
+    int64_t ex_at = -1;
+    CHECK(player_lane_next(0, &ex_at) == 1);
+    player_lane_take(0);
+    uint64_t ex_w = 0, ex_h = 0, ex_hash = 0;
+    player_lane_facts(0, &ex_w, &ex_h, &ex_hash);
+    CHECK(ex_w == MAX_DIM && ex_h == 2);
+    CHECK(player_lane_show(0, 1, 1) > 0);
     player_decode_close();
 
-    // Hover preview also handles >8,192 px video cleanly without crashing.
+    // 3. Hostile pixel-area bomb `16384x12288` (201 MP > MAX_CODED_PIXELS) must be rejected cleanly.
+    CHECK(write_png_header_bomb(bomb, 16384u, 12288u));
+    Source bomb_src = { .gone = never_gone };
+    CHECK(!source_open(&bomb_src, bomb, AVMEDIA_TYPE_VIDEO, 1));
+    source_close(&bomb_src);
+
+    // 4. Hover preview also decodes & downscales >8,192 px video within its pixel budget (must reach Ready, never silently time out).
     player_hover_start((const uint8_t *)wide, strlen(wide), 2, 320, 180, 24, 0);
-    for (int i = 0; i < 100; i++) {
+    bool got_ready = false;
+    for (int i = 0; i < 200; i++) {
         uint64_t st = 0, ha = 0, w = 0, h = 0, seq = 0, prog = 0;
-        if (player_hover_poll(&st, &ha, &w, &h, &seq, &prog)) {
-            CHECK(w <= 320 && h <= 180);
-            (void)player_hover_show(1, 2);
+        (void)player_hover_poll(&st, &ha, &w, &h, &seq, &prog);
+        if (st == 2) {
+            CHECK(w > 0 && w <= 320 && h > 0 && h <= 180);
+            CHECK(player_hover_show(1, 2) > 0);
+            got_ready = true;
             break;
         }
+        CHECK(st != 3); // must not fail on valid 8448x64 video
         zonda_sleep_ns(10000000ULL);
     }
+    CHECK(got_ready);
     player_hover_close();
     return 0;
 }

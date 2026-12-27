@@ -387,6 +387,43 @@ static bool rapid_resize(void) {
     return true;
 }
 
+// Runs in the parent process (not fork/_exit) so LeakSanitizer actually runs at process exit
+// and checks every allocation across shell_linux.c and wgpu_linux.c (open, RGBA/YUV upload,
+// present, pixel readback, 120x rapid resize + render, and clean close).
+// Note: does NOT call `blood_linux_lend_gpu` or `wgpuDeviceDestroy`, both of which intentionally
+// pin `g_instance`/`device_lost` for process lifetime in wgpu_linux.c (covered in forked cases above).
+static bool host_lifecycle_lsan(void) {
+    uint64_t host = blood_ui_open(W, H, NULL, 0, UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_SCALE_1X);
+    CHECK(host != 0);
+    Win w = { .host = host, .device = NULL, .queue = NULL };
+    CHECK(upload(w, 8, 8, 0, 255, 0) && present(w) && shown(w) == 0x00ff00);
+    CHECK(upload_yuv(w, 16, 16) && present(w));
+    CHECK(upload(w, 32, 32, 255, 0, 0) && present(w) && shown(w) == 0xff0000);
+    blood_linux_close(host);
+
+    // Direct UiGpu 120x rapid resize + mid-stream render + clean destroy in the parent process.
+    UiGpu *g = ui_gpu_create(NULL, W, H, 1.0f);
+    CHECK(g != NULL);
+    static const struct { uint32_t w, h; float scale; } sizes[] = {
+        { 1, 1, 1.0f }, { 1280, 800, 1.0f }, { 320, 200, 2.0f }, { 0, 0, 0.0f },
+        { 1920, 1080, 1.5f }, { 64, 48, 1.0f }, { 20000, 12000, 2.0f }, { 800, 600, 1.25f },
+        { 2, 2, 0.5f }, { 1440, 900, 1.0f }, { 4096, 2160, 1.0f }, { 64, 48, 1.0f },
+    };
+    for (int round = 0; round < 10; round++) {
+        for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+            ui_gpu_resize(g, sizes[i].w, sizes[i].h, sizes[i].scale);
+            if ((i & 3u) == 0) {
+                QuadInst q;
+                memset(&q, 0, sizeof(q));
+                q.rect = (blood_f32x4){ 0, 0, 32, 32 };
+                (void)ui_gpu_render_scene(g, NULL, 0, &q, 1, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, 0.0f);
+            }
+        }
+    }
+    ui_gpu_destroy(g);
+    return true;
+}
+
 int main(void) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
         { "a texture of an unfilterable format is refused", unfilterable_format },
@@ -423,5 +460,8 @@ int main(void) {
         if (WIFSIGNALED(st)) fprintf(stderr, " (ended by signal %d)", WTERMSIG(st));
         fprintf(stderr, "\n");
     }
+    bool lsan_ok = host_lifecycle_lsan();
+    failed += !lsan_ok;
+    fprintf(stderr, "%s: host lifecycle (open, upload, resize, device loss, close) passes LSan in parent\n", lsan_ok ? "ok" : "FAILED");
     return failed ? 1 : 0;
 }

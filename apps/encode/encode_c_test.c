@@ -114,9 +114,13 @@ int main(int argc, char **argv) {
     int32_t err_no = 0;
     uint64_t handle = 0;
 
-    // 1. Adversarial / invalid inputs.
+    // 1. Adversarial / invalid inputs (including verifying invalid dims do NOT create orphan dirs).
     CHECK(encode_open_in_dir((const uint8_t *)dir, strlen(dir), (const uint8_t *)"../escape.mp4", 13, 64, 64, 30, 1, 1, 23, 0, 48000, 128000, &handle, err, sizeof(err), &err_no) == ENCODE_ERR_PATH_TRAVERSAL);
-    CHECK(encode_open_in_dir((const uint8_t *)dir, strlen(dir), (const uint8_t *)"odd.mp4", 7, 63, 64, 30, 1, 1, 23, 0, 48000, 128000, &handle, err, sizeof(err), &err_no) == ENCODE_ERR_ENCODE_FAILED);
+    CHECK(encode_open_in_dir((const uint8_t *)dir, strlen(dir), (const uint8_t *)"orphan_odd/odd.mp4", 18, 63, 64, 30, 1, 1, 23, 0, 48000, 128000, &handle, err, sizeof(err), &err_no) == ENCODE_ERR_ENCODE_FAILED);
+    char orphan_dir[512];
+    snprintf(orphan_dir, sizeof(orphan_dir), "%s/orphan_odd", dir);
+    zonda_file_id orphan_st;
+    CHECK(zonda_stat_utf8(orphan_dir, &orphan_st) != 0);
     CHECK(encode_open_in_dir((const uint8_t *)dir, strlen(dir), (const uint8_t *)"zero.mp4", 8, 0, 64, 30, 1, 1, 23, 0, 48000, 128000, &handle, err, sizeof(err), &err_no) == ENCODE_ERR_ENCODE_FAILED);
     CHECK(encode_open_in_dir((const uint8_t *)dir, strlen(dir), (const uint8_t *)"huge.mp4", 8, 20000, 64, 30, 1, 1, 23, 0, 48000, 128000, &handle, err, sizeof(err), &err_no) == ENCODE_ERR_ENCODE_FAILED);
     CHECK(encode_frame_rgba(0, NULL, 0, 0, err, sizeof(err)) != ENCODE_OK);
@@ -128,9 +132,9 @@ int main(int argc, char **argv) {
     snprintf(staged, sizeof(staged), "%s/staged.tmp", dir);
     CHECK(encode_create_staged_temp_file_at((const uint8_t *)staged, strlen(staged), err, sizeof(err), &err_no) == ENCODE_OK);
     CHECK(encode_create_staged_temp_file_at((const uint8_t *)staged, strlen(staged), err, sizeof(err), &err_no) == ENCODE_ERR_IO_EXISTS);
-    (void)unlink(staged);
+    (void)zonda_unlink_utf8(staged);
 
-    // 3. Project export path (`exports/clip.mp4`).
+    // 3. Project export path (`exports/clip.mp4`) + NULL buffer pointer guards.
     char exports_dir[512];
     snprintf(exports_dir, sizeof(exports_dir), "%s/exports", dir);
     (void)zonda_mkdir_utf8(exports_dir, 0755u);
@@ -142,6 +146,16 @@ int main(int argc, char **argv) {
     // Early destroy without encode_finish must release all FFmpeg & temp resources cleanly.
     encode_destroy(handle);
     free(rgba);
+
+    // NULL rgba_ptr with matching byte length must fail cleanly without UB.
+    CHECK(encode_open_project((const uint8_t *)dir, strlen(dir), (const uint8_t *)"exports/null_rgba.mp4", 21, 64, 64, 30, 1, 2, 23, 1, 48000, 128000, &handle, err, sizeof(err), &err_no) == ENCODE_OK);
+    CHECK(encode_frame_rgba(handle, NULL, 64u * 64u * 4u, 0, err, sizeof(err)) == ENCODE_ERR_ENCODE_FAILED);
+    encode_destroy(handle);
+
+    // NULL samples_ptr with non-zero length must fail cleanly without UB.
+    CHECK(encode_open_project((const uint8_t *)dir, strlen(dir), (const uint8_t *)"exports/null_pcm.mp4", 20, 64, 64, 30, 1, 2, 23, 1, 48000, 128000, &handle, err, sizeof(err), &err_no) == ENCODE_OK);
+    CHECK(encode_audio_pcm_f32(handle, NULL, 4u, err, sizeof(err)) == ENCODE_ERR_ENCODE_FAILED);
+    encode_destroy(handle);
 
     // 4. Full video-only and video+audio encodes.
     CHECK(encode_clip(dir, "video_only.mp4", 64u, 64u, 8u, false) == 0);

@@ -228,14 +228,10 @@ static int64_t sat_sub_i64(int64_t a, int64_t b) {
     return out;
 }
 
-static zonda_once_t g_ffmpeg_init_once = ZONDA_ONCE_INIT;
-
-static void do_media_import_ffmpeg_init(void) {
-    av_log_set_level(AV_LOG_QUIET);
-}
+#include "../media_open/ffmpeg_once.h"
 
 static void ensure_ffmpeg_init(void) {
-    zonda_once(&g_ffmpeg_init_once, do_media_import_ffmpeg_init);
+    zonda_ffmpeg_quiet_once();
 }
 
 static void set_err(char *buf, size_t cap, const char *msg) {

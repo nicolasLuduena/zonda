@@ -65,7 +65,7 @@ int main(int argc, char **argv) {
 
     FILE *cf = fopen(corrupt, "wb");
     CHECK(cf && fwrite("corrupt-media-data", 1, 18, cf) == 18 && fclose(cf) == 0);
-    (void)unlink(sym);
+    (void)zonda_unlink_utf8(sym);
     CHECK(m2_symlink((const uint8_t *)vid, strlen(vid), (const uint8_t *)sym, strlen(sym)) == 0);
 
     CHECK(m2_sha256_file((const uint8_t *)corrupt, strlen(corrupt), hex, sizeof(hex), err, sizeof(err), &err_no) == 0);
@@ -142,7 +142,7 @@ int main(int argc, char **argv) {
         CHECK(args[i].rc == 0);
     }
 
-    (void)unlink(sym);
+    (void)zonda_unlink_utf8(sym);
     printf("media_import_c_test: PASS\n");
     return 0;
 }

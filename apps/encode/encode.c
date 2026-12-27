@@ -3,6 +3,7 @@
 #pragma STDC FP_CONTRACT OFF
 
 #include "../platform_compat.h"
+#include "../media_open/ffmpeg_once.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -38,7 +39,6 @@ enum EncodeStatus {
 };
 
 static atomic_uint_fast64_t g_export_temp_counter = 0;
-static zonda_once_t g_ffmpeg_init_once = ZONDA_ONCE_INIT;
 
 static void set_err(char *buf, size_t cap, const char *msg) {
     if (!buf || cap == 0) return;
@@ -55,12 +55,17 @@ static void format_av_err(int errnum, char *out, size_t cap) {
     }
 }
 
-static void do_ffmpeg_init(void) {
-    av_log_set_level(AV_LOG_QUIET);
+static void ensure_ffmpeg_init(void) {
+    zonda_ffmpeg_quiet_once();
 }
 
-static void ensure_ffmpeg_init(void) {
-    zonda_once(&g_ffmpeg_init_once, do_ffmpeg_init);
+static int validate_encode_dims(uint32_t width, uint32_t height, char *err_buf, size_t err_cap) {
+    if (width < 2u || height < 2u || width > 16384u || height > 16384u ||
+        (width & 1u) != 0u || (height & 1u) != 0u) {
+        set_err(err_buf, err_cap, "invalid video dimensions: must be even and in [2, 16384]");
+        return ENCODE_ERR_ENCODE_FAILED;
+    }
+    return ENCODE_OK;
 }
 
 static char *dup_slice(const uint8_t *ptr, size_t len) {
@@ -1407,9 +1412,7 @@ static int open_handle_common(
     size_t err_cap,
     int32_t *out_errno
 ) {
-    if (width < 2u || height < 2u || width > 16384u || height > 16384u ||
-        (width & 1u) != 0u || (height & 1u) != 0u) {
-        set_err(err_buf, err_cap, "invalid video dimensions: must be even and in [2, 16384]");
+    if (validate_encode_dims(width, height, err_buf, err_cap) != ENCODE_OK) {
         free(final_path);
         free(parent_dir);
         free(root_dir);
@@ -1632,6 +1635,14 @@ int32_t encode_open_project(
     }
     free(expected_exports);
 
+    rc = validate_encode_dims(width, height, ebuf, err_cap);
+    if (rc != ENCODE_OK) {
+        free(parent_dir);
+        free(final_path);
+        free(canonical_project);
+        return rc;
+    }
+
     rc = mkdir_p(parent_dir, ebuf, err_cap, out_errno);
     if (rc != ENCODE_OK) {
         free(parent_dir);
@@ -1769,6 +1780,14 @@ int32_t encode_open_in_dir(
         return ENCODE_ERR_PATH_TRAVERSAL;
     }
 
+    rc = validate_encode_dims(width, height, ebuf, err_cap);
+    if (rc != ENCODE_OK) {
+        free(parent_dir);
+        free(final_path);
+        free(output_dir);
+        return rc;
+    }
+
     rc = mkdir_p(output_dir, ebuf, err_cap, out_errno);
     if (rc != ENCODE_OK) {
         free(parent_dir);
@@ -1831,6 +1850,12 @@ int32_t encode_frame_rgba(
 
     if (!h || !h->mux_active) {
         set_err(ebuf, err_cap, "encoder is no longer active");
+        return ENCODE_ERR_ENCODE_FAILED;
+    }
+
+    if (!rgba_ptr) {
+        set_err(ebuf, err_cap, "RGBA frame buffer pointer is NULL");
+        fail_cleanup(h);
         return ENCODE_ERR_ENCODE_FAILED;
     }
 
@@ -1913,6 +1938,11 @@ int32_t encode_audio_pcm_f32(
     if (samples_len % 2 != 0) {
         snprintf(msg, sizeof(msg), "interleaved stereo PCM length %zu must be even", samples_len);
         set_err(ebuf, err_cap, msg);
+        fail_cleanup(h);
+        return ENCODE_ERR_ENCODE_FAILED;
+    }
+    if (samples_len > 0 && !samples_ptr) {
+        set_err(ebuf, err_cap, "audio PCM buffer pointer is NULL");
         fail_cleanup(h);
         return ENCODE_ERR_ENCODE_FAILED;
     }

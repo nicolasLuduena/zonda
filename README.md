@@ -41,6 +41,12 @@ tools/blood test apps/render apps/text apps/media_import apps/mock_acp apps/zond
 
 # Multi-client daemon soak test
 harness/soak/run check out/zondad
+
+# C sanitizer suites (ASan+LSan+UBSan and TSan across all native C layers; see tools/sanitizers/README.md)
+tools/check-c-sanitizers
+
+# Live studio soak (zonda_ui + zondad + Sway desk; see harness/soak/README.md)
+harness/soak/run studio out/zondad --ui out/zonda_ui --mock-acp out/zonda-mock-acp --minutes 60
 ```
 
 ---
@@ -51,4 +57,5 @@ harness/soak/run check out/zondad
 - [`GLOSSARY.md`](GLOSSARY.md) — Canonical domain terminology
 - [`docs/adr/`](docs/adr/README.md) — Domain architecture ADRs
 - [`docs/blood/`](docs/blood/) — Blood implementation ADRs (`docs/blood/adr/`) and port reports
+- [`tools/sanitizers/README.md`](tools/sanitizers/README.md) — C sanitizer runner (`tools/check-c-sanitizers`), coverage, and third-party suppression policy
 - [`CHANGELOG.md`](CHANGELOG.md) — Release history

@@ -38,7 +38,7 @@ static int test_probe_session_and_yuv(const char *tmp_dir, const char *fixtures_
 
     FILE *cf = fopen(corrupt, "wb");
     CHECK(cf && fwrite("garbage-video-bytes", 1, 19, cf) == 19 && fclose(cf) == 0);
-    (void)unlink(sym);
+    (void)zonda_unlink_utf8(sym);
     CHECK(frames_test_symlink((const uint8_t *)mp4, strlen(mp4), (const uint8_t *)sym, strlen(sym)) == 0);
 
     FramesProbeRaw probe = { 0 };
@@ -92,7 +92,8 @@ static int test_probe_session_and_yuv(const char *tmp_dir, const char *fixtures_
     // >8,192 px wide video (8448x64) probes and decodes cleanly without crashing.
     char wide[512];
     snprintf(wide, sizeof(wide), "%s/wide_8448x64.mp4", tmp_dir);
-    if (frames_test_make_long_h264_mp4((const uint8_t *)wide, strlen(wide), 8448u, 64u, 10u, 1u, 3u) == FRAMES_OK) {
+    CHECK(frames_test_make_long_h264_mp4((const uint8_t *)wide, strlen(wide), 8448u, 64u, 10u, 1u, 3u) == FRAMES_OK);
+    {
         uint64_t wh = 0;
         FramesProbeRaw wprobe = { 0 };
         CHECK(frames_session_open((const uint8_t *)wide, strlen(wide), &wh, &wprobe, codec, sizeof(codec), &codec_len, err, sizeof(err), &err_no, &bad_w, &bad_h) == FRAMES_OK);
@@ -108,7 +109,7 @@ static int test_probe_session_and_yuv(const char *tmp_dir, const char *fixtures_
         free(y); free(u); free(v);
     }
 
-    (void)unlink(sym);
+    (void)zonda_unlink_utf8(sym);
     return 0;
 }
 
