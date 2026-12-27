@@ -1,5 +1,7 @@
 namespace zonda.i18n
 
+const MAX_SELECT_DEPTH: u64 = 64
+
 /// Parses one `.ftl` source in the supported subset:
 /// - `#` comment lines (ignored, as `parse_runtime` ignores them);
 /// - messages `id = pattern` with a single-line pattern;
@@ -27,7 +29,7 @@ pub fn parse_ftl(locale: str, file: str, source: str) -> Vec<Message> fails { Er
                 fail syntax_reason(locale, file, source, at, "Expected a token starting with \"=\"")
             }
             at += 1
-            let pattern = parse_pattern(source, locale, file, mut at)?
+            let pattern = parse_pattern(source, locale, file, mut at, 0)?
             skip_blank_block(source, mut at)
             if at < source.len() {
                 let probe = at
@@ -47,7 +49,7 @@ pub fn parse_ftl(locale: str, file: str, source: str) -> Vec<Message> fails { Er
 }
 
 /// Line number (1-based) of byte `at`.
-pub fn line_of(source: str, at: u64) -> u64 {
+priv fn line_of(source: str, at: u64) -> u64 {
     let limit = if at < source.len() { at } else { source.len() }
     let line: u64 = 1
     for i in 0..limit {
@@ -56,7 +58,7 @@ pub fn line_of(source: str, at: u64) -> u64 {
     line
 }
 
-pub fn syntax_reason(locale: str, file: str, source: str, at: u64, reason: str) -> Error {
+priv fn syntax_reason(locale: str, file: str, source: str, at: u64, reason: str) -> Error {
     Error.ParseFtl { locale: locale.clone(), file: file.clone(), line: line_of(source, at), reason: reason.clone() }
 }
 
@@ -153,7 +155,7 @@ priv fn skip_blank_block(source: str, mut at: u64) -> u64 {
 
 /// `get_pattern` for the supported one-line patterns and select-variant patterns. Leaves `at`
 /// after the line's newline (or at EOF). Returns `None` when there is no value, as Fluent does.
-priv fn parse_pattern(source: str, locale: str, file: str, mut at: u64) -> Option<Pattern> fails { Error } {
+priv fn parse_pattern(source: str, locale: str, file: str, mut at: u64, depth: u64) -> Option<Pattern> fails { Error } {
     skip_spaces(source, mut at)
     if skip_eol(source, mut at) {
         skip_blank_block(source, mut at)
@@ -175,7 +177,7 @@ priv fn parse_pattern(source: str, locale: str, file: str, mut at: u64) -> Optio
     let ended = false
     while at < source.len() && !ended {
         if source.byte(at) == '{' {
-            let element = parse_placeable(source, locale, file, mut at)?
+            let element = parse_placeable(source, locale, file, mut at, depth)?
             last_non_blank = .Some(elements.len())
             elements.push(element)
         } else {
@@ -249,7 +251,7 @@ priv fn trim_fluent_end(text: str) -> str {
 }
 
 /// `get_placeable`: consumes `{`, the expression, and `}`.
-priv fn parse_placeable(source: str, locale: str, file: str, mut at: u64) -> Element fails { Error } {
+priv fn parse_placeable(source: str, locale: str, file: str, mut at: u64, depth: u64) -> Element fails { Error } {
     at += 1 // {
     skip_blank(source, mut at)
     if at >= source.len() {
@@ -261,7 +263,7 @@ priv fn parse_placeable(source: str, locale: str, file: str, mut at: u64) -> Ele
         let name = parse_identifier(source, locale, file, mut at)?
         skip_blank(source, mut at)
         if at + 1 < source.len() && source.byte(at) == '-' && source.byte(at + 1) == '>' {
-            return parse_select(source, locale, file, mut at, name)?
+            return parse_select(source, locale, file, mut at, name, depth)?
         }
         if at >= source.len() || source.byte(at) != '}' {
             fail syntax_reason(locale, file, source, at, "Expected a token starting with \"}\"")
@@ -336,7 +338,7 @@ priv fn parse_string_literal(source: str, locale: str, file: str, mut at: u64) -
                     taken += 1
                 }
                 if taken != count {
-                    let end = if p >= source.len() { p } else { p + 1 }
+                    let end = if p >= source.len() { p } else { p + std.text.decode_char(source, p).len }
                     let seq = "${source[hex_start..end]}"
                     let reason = "Invalid unicode escape sequence, \"$seq\""
                     fail syntax_reason(locale, file, source, p, reason)
@@ -376,7 +378,10 @@ priv fn hex_value(b: u8) -> u32 {
 }
 
 /// Parses a select expression; `at` points at the `->` after the selector variable.
-priv fn parse_select(source: str, locale: str, file: str, mut at: u64, name: str) -> Element fails { Error } {
+priv fn parse_select(source: str, locale: str, file: str, mut at: u64, name: str, depth: u64) -> Element fails { Error } {
+    if depth >= MAX_SELECT_DEPTH {
+        fail syntax_reason(locale, file, source, at, "select nesting depth exceeds maximum ($MAX_SELECT_DEPTH)")
+    }
     at += 2 // ->
     skip_spaces(source, mut at)
     if !skip_eol(source, mut at) {
@@ -407,7 +412,7 @@ priv fn parse_select(source: str, locale: str, file: str, mut at: u64, name: str
             fail syntax_reason(locale, file, source, at, "Expected a token starting with \"]\"")
         }
         at += 1
-        let pattern = parse_pattern(source, locale, file, mut at)?
+        let pattern = parse_pattern(source, locale, file, mut at, depth + 1)?
         let .Some(value) = pattern else {
             fail syntax_reason(locale, file, source, at, "Expected a value")
         }
