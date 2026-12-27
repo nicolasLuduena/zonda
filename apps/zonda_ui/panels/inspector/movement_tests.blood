@@ -185,3 +185,52 @@ test "a copy of a text moves as the text does" {
     let made = take_single_edit_tx(mut s)?
     assert made.commands.len() == 2 && made.commands[1] == .SetMotion { composition_id: FILM.clone(), item: .text("one-copy"), motion: .Some(motion) }
 }
+
+test "the opacity of a shape over a film is a whole percent from 0 to 100" {
+    let s = film_with((zonda_ui.panels.timeline.SHAPE_TRACK_ID, "one"))?
+    let .Some(m) = s.app.desk.mirror else { assert false; return }
+    let on = Picked.Clip { composition_id: FILM.clone(), track_id: zonda_ui.panels.timeline.SHAPE_TRACK_ID, clip_id: "one" }
+    for (asked, kept) in [(0.12345f32, 0.12f32), (7.0, 1.0), (-3.0, 0.0)] {
+        let .Some(tx) = change_clip(.Opacity(asked), on, FILM, zonda_ui.panels.timeline.SHAPE_TRACK_ID, "one", m.project, s.app.desk) else { assert false; return }
+        assert tx.commands == [.UpdateTimedShape { composition_id: FILM.clone(), shape_id: "one", opacity: .Some(kept) }]
+    }
+    for asked in [std.f32.NAN, std.f32.INFINITY, 0.501] { assert change_clip(.Opacity(asked), on, FILM, zonda_ui.panels.timeline.SHAPE_TRACK_ID, "one", m.project, s.app.desk) is .None }
+}
+
+/// Goes on with Tab until `key` has the keyboard, and presses `with` there.
+priv fn press_by_keyboard(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, key: str, with: ui.KeyIn) needs { std.test.Asserts } fails { probe.Refused } {
+    for _ in 0u64..150 {
+        if s.get(key)?.focused { break }
+        s.play("[{\"type\": \"key\", \"name\": \"Tab\"}]")?
+    }
+    assert s.get(key)?.focused
+    s.scene.input(mut s.app, ui.Input.Key { key: with })
+    s.scene.invalidate()
+    s.pass(0.1)
+}
+
+test "by keyboard alone a movement is chosen, changed, made longer, taken away and undone" {
+    let slides = zonda.doc.ItemMotion { enter: .Some(zonda.doc.EdgeMotion { kind: .SlideLeft }) }
+    for (track, item) in moving_kinds() {
+        for with in [ui.KeyIn.Enter, .Space] {
+            let s = film_with((track.clone(), "one"))?
+            press_by_keyboard(mut s, "edit-movement", with)?
+            press_by_keyboard(mut s, "edit-move-in-slide-left", with)?
+            assert take_single_edit_tx(mut s)?.commands == [.SetMotion { composition_id: FILM.clone(), item: item.clone(), motion: .Some(slides) }]
+
+            let moves = film_with((track.clone(), "one"), .Some(slides))?
+            for (key, motion) in [
+                ("edit-move-in-fade", Option<zonda.doc.ItemMotion>.Some(zonda.doc.ItemMotion { enter: .Some(zonda.doc.EdgeMotion { kind: .Fade }) }))
+                ("edit-move-in-length-inc", .Some(zonda.doc.ItemMotion { enter: .Some(zonda.doc.EdgeMotion { kind: .SlideLeft, length: ticks(5) }) }))
+                ("edit-move-in-none", .None)
+            ] {
+                press_by_keyboard(mut moves, key, with)?
+                assert take_single_edit_tx(mut moves)?.commands == [.SetMotion { composition_id: FILM.clone(), item: item.clone(), motion }]
+            }
+            // The control that was pressed keeps the keyboard, and Undo works from there.
+            moves.app.desk.enabled_commands = ["edit.undo"]
+            moves.play("[{\"type\": \"key\", \"name\": \"z\", \"ctrl\": true}]")?
+            assert moves.app.errands.len() == 1 && moves.app.errands[0].ask is .Undo
+        }
+    }
+}

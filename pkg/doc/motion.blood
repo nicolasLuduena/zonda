@@ -131,6 +131,8 @@ priv fn validate_motions(kept: Map<str, Map<str, ItemMotion>>) -> u64 fails { Do
     for composition_id in sorted_keys(kept) {
         validate_identifier(composition_id, "motion.composition_id")?
         let .Some(items) = kept.get_view(composition_id) else { continue }
+        // So there are no more compositions than moving items, and those are counted.
+        if items.is_empty() { fail .InvalidField { field: "motion", reason: "a composition is named in which nothing moves" } }
         count += items.len()
         for id in sorted_keys(items) {
             validate_identifier(id, "motion.item_id")?
@@ -306,6 +308,7 @@ priv fn decode_motions(mut r: JsonReader) -> Map<str, Map<str, ItemMotion>> fail
             if count > MAX_MOVING_ITEMS { fail malformed(.Data, "too many moving items") }
             items.insert(id, decode_item_motion(mut r)?)
         }
+        if items.is_empty() { fail malformed(.Data, "nothing moves in composition `$composition_id`") }
         out.insert(composition_id, items)
     }
     out
@@ -401,13 +404,17 @@ pub struct MotionPose {
 pub fn MotionPose.of(p: MotionPose, rest: Transform2D) -> Transform2D {
     let out = Transform2D { x: rest.x + p.dx, y: rest.y + p.dy, scale_x: rest.scale_x * p.scale, scale_y: rest.scale_y * p.scale, rotation_deg: rest.rotation_deg }
     // At the very end of what a number can hold there is nothing to add to.
-    if is_finite_f32(out.x) && is_finite_f32(out.y) && is_finite_f32(out.scale_x) && is_finite_f32(out.scale_y) { out } else { rest }
+    if is_finite_transform(out) { out } else { rest }
 }
 
 /// Where an item rests that is seen at `seen`: the other way around of `of`.
 pub fn MotionPose.back(p: MotionPose, seen: Transform2D) -> Transform2D {
-    Transform2D { x: seen.x - p.dx, y: seen.y - p.dy, scale_x: seen.scale_x / p.scale, scale_y: seen.scale_y / p.scale, rotation_deg: seen.rotation_deg }
+    let out = Transform2D { x: seen.x - p.dx, y: seen.y - p.dy, scale_x: seen.scale_x / p.scale, scale_y: seen.scale_y / p.scale, rotation_deg: seen.rotation_deg }
+    // Where `of` leaves an item at rest, this does too.
+    if is_finite_transform(out) { out } else { seen }
 }
+
+priv fn is_finite_transform(t: Transform2D) -> bool { is_finite_f32(t.x) && is_finite_f32(t.y) && is_finite_f32(t.scale_x) && is_finite_f32(t.scale_y) }
 
 /// An item that moves: when it shows, where it rests and how big it is before its transform.
 @derive(Copy)
@@ -449,10 +456,13 @@ priv fn pose_at(motion: ItemMotion, item: Mover, timeline: Timeline, t: zonda.ti
     let enter: Option<EdgeMotion> = if item.joined_in { .None } else { motion.enter }
     let leave: Option<EdgeMotion> = if item.joined_out { .None } else { motion.leave }
     let (enter_long, leave_long) = edge_lengths(enter, leave, item.duration)?
-    if enter is .Some(edge) { add_edge(mut pose, edge.kind, progress_f32_from_ticks(elapsed, enter_long), item, canvas) }
-    if leave is .Some(edge) { add_edge(mut pose, edge.kind, progress_f32_from_ticks(left, leave_long), item, canvas) }
+    if enter is .Some(edge) { add_edge(mut pose, edge.kind, edge_progress(elapsed, enter_long), item, canvas) }
+    if leave is .Some(edge) { add_edge(mut pose, edge.kind, edge_progress(left, leave_long), item, canvas) }
     pose
 }
+
+/// How far a move in or out is. One that was left without a single tick is over: the item is at rest.
+priv fn edge_progress(gone: zonda.time.Ticks, long: zonda.time.Ticks) -> f32 { if long <= zonda.time.ZERO { 1.0f32 } else { progress_f32_from_ticks(gone, long) } }
 
 /// How long an item that shows for `duration` comes in and goes out with this movement.
 pub fn ItemMotion.edge_lengths(m: ItemMotion, duration: zonda.time.Ticks) -> (zonda.time.Ticks, zonda.time.Ticks) fails { DocError } { edge_lengths(m.enter, m.leave, duration)? }
@@ -529,22 +539,22 @@ priv fn cover_scale(item: Mover, canvas: [f32; 2], dx: f64) -> f64 {
 }
 
 /// The clip as it is seen at `t`: with its movement in its place, size and opacity.
-priv fn moved_clip(project: Project, composition_id: str, timeline: Timeline, kind: TrackKind, clip: Clip, motions: Option<AppliedMotionExt>, effects: Option<AppliedShaderEffectsExt>, t: zonda.time.Ticks) -> Clip fails { DocError } {
-    let .Some(pose) = clip_pose(project, composition_id, timeline, kind, clip, motions, effects, t)? else { return clip.clone() }
+priv fn moved_clip(project: Project, composition_id: str, timeline: Timeline, kind: TrackKind, clip: Clip, motions: Option<AppliedMotionExt>, effects: Option<AppliedShaderEffectsExt>, policy: EffectPolicy, t: zonda.time.Ticks) -> Clip fails { DocError } {
+    let .Some(pose) = clip_pose(project, composition_id, timeline, kind, clip, motions, effects, policy, t)? else { return clip.clone() }
     Clip { transform: pose.of(clip.transform), opacity: clip.opacity * pose.opacity, ..clip.clone() }
 }
 
-priv fn clip_pose(project: Project, composition_id: str, timeline: Timeline, kind: TrackKind, clip: Clip, motions: Option<AppliedMotionExt>, effects: Option<AppliedShaderEffectsExt>, t: zonda.time.Ticks) -> Option<MotionPose> fails { DocError } {
+priv fn clip_pose(project: Project, composition_id: str, timeline: Timeline, kind: TrackKind, clip: Clip, motions: Option<AppliedMotionExt>, effects: Option<AppliedShaderEffectsExt>, policy: EffectPolicy, t: zonda.time.Ticks) -> Option<MotionPose> fails { DocError } {
     let .Some(ext) = motions else { return .None }
     if kind is .Caption { return .None }
     let .Some(motion) = kept_motion(ext.clips, composition_id, clip.id) else { return .None }
     let .Some(media) = project.media.get_view(clip.media_id) else { fail .MissingReference { kind: "smart_media", id: clip.media_id.clone() } }
-    let (joined_in, joined_out) = joined_sides(timeline, composition_id, clip, effects)
+    let (joined_in, joined_out) = joined_sides(timeline, composition_id, clip, effects, policy)
     .Some(pose_at(motion, Mover { start: clip.timeline_in, duration: clip.duration, rest: clip.transform, size: [media.width.to_f32(), media.height.to_f32()], solid: true, joined_in, joined_out }, timeline, t)?)
 }
 
-/// Whether a transition joins the clip to another where it starts and where it ends.
-priv fn joined_sides(timeline: Timeline, composition_id: str, clip: Clip, effects: Option<AppliedShaderEffectsExt>) -> (bool, bool) {
+/// Whether a transition joins the clip to another where it starts and where it ends. One that is not drawn joins nothing.
+priv fn joined_sides(timeline: Timeline, composition_id: str, clip: Clip, effects: Option<AppliedShaderEffectsExt>, policy: EffectPolicy) -> (bool, bool) {
     let .Some(ext) = effects else { return (false, false) }
     let .Some(transitions) = ext.transitions.get_view(composition_id) else { return (false, false) }
     let (starts, ends) = (false, false)
@@ -552,10 +562,16 @@ priv fn joined_sides(timeline: Timeline, composition_id: str, clip: Clip, effect
         if !one.enabled || (one.from_clip_id != clip.id && one.to_clip_id != clip.id) { continue }
         let .Some(from) = drawn_clip(timeline, one.from_track_id, one.from_clip_id) else { continue }
         let .Some(to) = drawn_clip(timeline, one.to_track_id, one.to_clip_id) else { continue }
-        if (try ClipTransitionBinding.overlap_range(from, to)) is .Err(_) { continue }
+        if (try ClipTransitionBinding.overlap_range(from, to)) is .Err(_) || !draws_transition(ext, one, policy) { continue }
         if one.to_clip_id == clip.id { starts = true } else { ends = true }
     }
     (starts, ends)
+}
+
+/// Whether `policy` lets the shader of a transition run.
+priv fn draws_transition(ext: AppliedShaderEffectsExt, one: ClipTransitionBinding, policy: EffectPolicy) -> bool {
+    if !(policy is .Built_in) { return true }
+    ext.shaders.get_view(one.shader_id) is .Some(asset) && classify_builtin_shader(asset) is .Some(_)
 }
 
 priv fn drawn_clip(timeline: Timeline, track_id: str, clip_id: str) -> Option<Clip> {
@@ -586,7 +602,9 @@ priv fn roomy_text_size(text: str, style: TextStyle) -> [f32; 2] {
     for line in text.split("\n") {
         let long = 0.0f32
         for _ in line.chars() { long += style.font_size }
-        if style.max_width is .Some(most) && most > 0.0f32 && long > most {
+        // However narrow the box is, a line has one letter at least.
+        let most = std.num.max(style.max_width ?? long, style.font_size)
+        if long > most {
             lines += std.f32.ceil(long / most)
             long = most
         } else { lines += 1.0f32 }
@@ -595,8 +613,8 @@ priv fn roomy_text_size(text: str, style: TextStyle) -> [f32; 2] {
     [widest, lines * style.font_size * 1.5f32]
 }
 
-/// What movement does to `item` of a timed composition at `t`. None when it doesn't show then, or has no movement.
-pub fn motion_at(project: Project, composition_id: str, item: MotionItem, t: zonda.time.Ticks) -> Option<MotionPose> fails { DocError } {
+/// What movement does to `item` of a timed composition at `t`, in a film drawn under `policy`. None when it doesn't show then, or has no movement.
+pub fn motion_at(project: Project, composition_id: str, item: MotionItem, t: zonda.time.Ticks, policy: EffectPolicy) -> Option<MotionPose> fails { DocError } {
     let motions = read_motion_ext(project)?
     let .Some(ext) = motions else { return .None }
     if ext.of(composition_id, item) is .None { return .None }
@@ -607,7 +625,7 @@ pub fn motion_at(project: Project, composition_id: str, item: MotionItem, t: zon
             for track in timeline.tracks {
                 let .Some(at) = find_clip_idx_opt(track.clips, item.id) else { continue }
                 if !track.clips[at].timeline_range()?.contains(t) { return .None }
-                return clip_pose(project, composition_id, timeline, track.kind, track.clips[at], motions, read_shader_effects_ext(project)?, t)?
+                return clip_pose(project, composition_id, timeline, track.kind, track.clips[at], motions, read_shader_effects_ext(project)?, policy, t)?
             }
             .None
         }

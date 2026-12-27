@@ -223,6 +223,15 @@ test "where a transition joins two clips, neither comes in nor goes out by itsel
     assert (from.opacity, to.opacity) == (0.8f32, 0.8f32)
     // The far side of each is its own still.
     assert mt_at(project, mt_ms(3_300))?.1 < 0.8f32
+
+    // Where only built-in effects run, this one is left out, so each clip comes in and goes out by itself.
+    let alone = eval_with_policy(project, "film", mt_ms(1_800), .Built_in)?
+    assert alone.skipped_effects.len() == 1 && alone.frame.layers.len() == 2
+    assert alone.frame.layers[0] is .Image(l) && mt_near(l.opacity, 0.4f32)
+    assert alone.frame.layers[1] is .Image(l) && mt_near(l.opacity, 0.6f32)
+    let .Some(goes) = motion_at(project, "film", .clip("a"), mt_ms(1_800), .Built_in)? else { assert false; return }
+    let .Some(stays) = motion_at(project, "film", .clip("a"), mt_ms(1_800), .All)? else { assert false; return }
+    assert mt_near(goes.opacity, 0.5f32) && stays.opacity == 1.0f32
 }
 
 test "a project keeps its movement, and one without it is written as before" {
@@ -275,6 +284,8 @@ test "movement that can't be played is refused with a reason" {
         "{\"schema_version\":1,\"tracks\":{}}"
         "{\"schema_version\":1,\"clips\":{\"film\":{\"clip\":$good,\"clip\":$good}}}"
         "{\"schema_version\":1,\"clips\":{\"film\":{},\"film\":{}}}"
+        "{\"schema_version\":1,\"clips\":{\"film\":{}}}"
+        "{\"schema_version\":1,\"clips\":{\"film\":{\"clip\":$good}},\"texts\":{\"film\":{}}}"
         "{\"schema_version\":1,\"clips\":{},\"clips\":{}}"
         "{\"schema_version\":1,\"texts\":{\"film\":{\"\":$good}}}"
         "7"
@@ -294,12 +305,54 @@ test "a move that doesn't say how long or how strong it is has a good default" {
 test "a place on the canvas goes back to where the item rests" {
     let project = mt_project([mt_clip(MT_CLIP, 1_000, 2_000)?])?
     mt_set(mut project, .clip(MT_CLIP), ItemMotion { enter: mt_edge(.SlideLeft, 400), hold: mt_hold(.PanLeft, 0.2f32) })?
-    let .Some(pose) = motion_at(project, "film", .clip(MT_CLIP), mt_ms(1_200))? else { assert false; return }
+    let .Some(pose) = motion_at(project, "film", .clip(MT_CLIP), mt_ms(1_200), .All)? else { assert false; return }
     let rest = mt_clip(MT_CLIP, 0, 1)?.transform
     let shown = pose.of(rest)
     assert shown == mt_at(project, mt_ms(1_200))?.0
     let back = pose.back(Transform2D { x: shown.x + 30.0f32, ..shown })
     assert mt_near(back.x, 530.0f32) && mt_near(back.y, 250.0f32) && mt_near(back.scale_x, 1.0f32)
-    assert motion_at(project, "film", .clip("nobody"), mt_ms(1_200))? is .None
-    assert motion_at(project, "film", .clip(MT_CLIP), mt_ms(500))? is .None
+    assert motion_at(project, "film", .clip("nobody"), mt_ms(1_200), .All)? is .None
+    assert motion_at(project, "film", .clip(MT_CLIP), mt_ms(500), .All)? is .None
+}
+
+test "a move that is left without a tick next to a very long one is over, and doesn't hide the item" {
+    let tick = Option<EdgeMotion>.Some(EdgeMotion { kind: .Fade, length: zonda.time.Ticks.new(1) })
+    let slide = Option<EdgeMotion>.Some(EdgeMotion { kind: .SlideLeft, length: zonda.time.Ticks.new(1) })
+    let long = Option<EdgeMotion>.Some(EdgeMotion { kind: .Zoom, length: MAX_EDGE_LENGTH })
+    for enter in [tick, slide] {
+        let project = mt_project([mt_clip(MT_CLIP, 1_000, 1_000)?])?
+        mt_set(mut project, .clip(MT_CLIP), ItemMotion { enter, leave: long })?
+        let (start, seen) = mt_at(project, mt_ms(1_000))?
+        assert start == mt_clip(MT_CLIP, 0, 1)?.transform && seen == 0.8f32
+        assert mt_near(mt_at(project, mt_ms(1_500))?.1, 0.4f32)
+    }
+    let project = mt_project([mt_clip(MT_CLIP, 1_000, 1_000)?])?
+    mt_set(mut project, .clip(MT_CLIP), ItemMotion { enter: mt_edge(.Fade, 10_000), leave: tick })?
+    assert mt_near(mt_at(project, mt_ms(1_500))?.1, 0.4f32)
+}
+
+test "a text in a box of next to no width slides by a finite way, and a place always goes back to one that is allowed" {
+    let project = mt_project([])?
+    let style = TextStyle { font_family: "Inter", font_size: 40.0f32, font_weight: 400, color: ColorRgba.from_u8(255, 255, 255, 255), alignment: .Center, max_width: .Some(1.0e-37f32) }
+    project.add_timed_text("film", TimedTextLayer { id: "name", name: "Name", timeline_in: zonda.time.ZERO, duration: mt_ms(2_000), visible: true, opacity: 1.0f32, transform: Transform2D { x: 500.0f32, y: 250.0f32, ..Transform2D.identity() }, text: "Ana Lopez", language: "es", style })?
+    for (kind, across, down) in [(EdgeMove.SlideLeft, -1.0f32, 0.0f32), (.SlideBottom, 0.0f32, 1.0f32)] {
+        mt_set(mut project, .text("name"), ItemMotion { enter: mt_edge(kind, 400) })?
+        let .Some(pose) = motion_at(project, "film", .text("name"), zonda.time.ZERO, .All)? else { assert false; return }
+        // A line a letter: 40 wide, and nine of them 60 high.
+        assert mt_near(pose.dx, across * 1_020.0f32) && mt_near(pose.dy, down * 770.0f32)
+        assert mt_at(project, zonda.time.ZERO)?.0 == pose.of(Transform2D { x: 500.0f32, y: 250.0f32, ..Transform2D.identity() })
+    }
+    let seen = Transform2D { x: 3.0f32, ..Transform2D.identity() }
+    for pose in [MotionPose { scale: 0.0f32 }, MotionPose { dx: std.f32.INFINITY }, MotionPose { dy: std.f32.NAN }, MotionPose { scale: 1.0e-39f32 }] { assert pose.back(seen) == seen }
+}
+
+test "a composition is only named in the movement of a project when something moves in it" {
+    let ext = AppliedMotionExt {}
+    ext.shapes.insert("film", Map.new())
+    assert (try ext.validate()) is .Err(_)
+    let flood = "{\"schema_version\":1,\"clips\":{\"c0\":{}"
+    for i in 1u64..2_000 { flood = "$flood,\"c$i\":{}" }
+    let project = mt_project([])?
+    project.ext.insert(MOTION_EXT_NAMESPACE.clone(), "$flood}}")
+    assert (try project.validate()) is .Err(_)
 }
