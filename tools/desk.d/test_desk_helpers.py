@@ -619,6 +619,113 @@ class DeskCleanedModulesTests(unittest.TestCase):
         self.assertEqual(r_help.returncode, 0, r_help.stderr)
         self.assertIn("{choose,cancel}", r_help.stdout)
 
+    def test_runner_wait_exit_and_expect_exit_share_exit_validation(self) -> None:
+        import input as desk_input  # noqa: E402
+        import runner  # noqa: E402
+        import runtime  # noqa: E402
+
+        class _FakeProc:
+            def __init__(self, rc: int) -> None:
+                self.pid = 999999
+                self.returncode: int | None = None
+                self._rc = rc
+                self._polls = 0
+
+            def poll(self) -> int | None:
+                self._polls += 1
+                if self._polls >= 2:
+                    self.returncode = self._rc
+                return self.returncode
+
+            def wait(self, timeout: float | None = None) -> int:
+                self.returncode = self._rc
+                return self._rc
+
+            def terminate(self) -> None:
+                self.returncode = self._rc
+
+            def kill(self) -> None:
+                self.returncode = self._rc
+
+        def run_with_proc(script_text: str, rc: int) -> dict:
+            with tempfile.TemporaryDirectory(prefix="zonda-test-exit-") as td:
+                tmp = pathlib.Path(td)
+                script = tmp / "case.desk"
+                script.write_text(script_text, encoding="utf-8")
+                out_dir = tmp / "out"
+                fake_meta = {"id": "fake-desk", "rt": str(tmp), "env": {}}
+                with (
+                    mock.patch.object(runtime, "start_desk", return_value=fake_meta),
+                    mock.patch.object(runtime, "stop_desk"),
+                    mock.patch.object(runtime, "guard_bin", return_value=pathlib.Path("/bin/true")),
+                    mock.patch.object(desk_input, "InputClient", return_value=mock.MagicMock()),
+                    mock.patch.object(observe, "screenshot", side_effect=RuntimeError("no compositor")),
+                    mock.patch.object(runner.subprocess, "Popen", side_effect=lambda *_a, **_kw: _FakeProc(rc)),
+                    mock.patch.object(runner.os, "killpg", side_effect=ProcessLookupError),
+                ):
+                    return runner.run_script(script, out_dir=out_dir)
+
+        # Both wait exit and expect exit succeed when the app exits with the expected code.
+        ok = run_with_proc("start /bin/true\nwait exit 0\nexpect exit code=0\n", rc=0)
+        self.assertEqual(ok["status"], "passed")
+
+        # Wrong exit code fails clearly in both wait exit and expect exit.
+        bad_expect = run_with_proc("start /bin/false\nexpect exit code=0 timeout=200ms\n", rc=7)
+        self.assertEqual(bad_expect["status"], "failed")
+        self.assertIn("app exited with code 7, expected 0", bad_expect["reason"])
+
+        bad_wait = run_with_proc("start /bin/false\nwait exit 0 timeout=200ms\n", rc=5)
+        self.assertEqual(bad_wait["status"], "failed")
+        self.assertIn("app exited with code 5, expected 0", bad_wait["reason"])
+
+        # Calling wait exit or expect exit before start fails with the verb-specific message.
+        no_app_wait = run_with_proc("wait exit 0\n", rc=0)
+        self.assertEqual(no_app_wait["status"], "failed")
+        self.assertIn("wait exit called with no running app", no_app_wait["reason"])
+
+        no_app_expect = run_with_proc("expect exit 0\n", rc=0)
+        self.assertEqual(no_app_expect["status"], "failed")
+        self.assertIn("expect exit called with no running app", no_app_expect["reason"])
+
+    def test_desk_input_and_desk_diff_compile_cleanly(self) -> None:
+        cc = shutil.which(os.environ.get("CC", "cc"))
+        if not cc:
+            self.skipTest("cc unavailable")
+
+        with tempfile.TemporaryDirectory(prefix="zonda-test-c-compile-") as td:
+            tmp = pathlib.Path(td)
+            if _has_pkg_config("libpng"):
+                diff_bin = tmp / "desk-diff"
+                r_diff = subprocess.run(
+                    [cc, "-O1", "-Wall", "-Wextra", "-Werror", str(HERE / "desk-diff.c"), *_pkg_flags("libpng"), "-o", str(diff_bin)],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(r_diff.returncode, 0, f"desk-diff.c compile failed:\n{r_diff.stderr}")
+
+            scanner = shutil.which("wayland-scanner")
+            if scanner and _has_pkg_config("wayland-client", "xkbcommon"):
+                proto_codes: list[str] = []
+                for xml_name in ("virtual-keyboard-unstable-v1.xml", "wlr-virtual-pointer-unstable-v1.xml"):
+                    xml = HERE / "protocols" / xml_name
+                    stem = xml.stem
+                    hdr = tmp / f"{stem}-client-protocol.h"
+                    code = tmp / f"{stem}-protocol.c"
+                    subprocess.run([scanner, "client-header", str(xml), str(hdr)], check=True)
+                    subprocess.run([scanner, "private-code", str(xml), str(code)], check=True)
+                    proto_codes.append(str(code))
+                inp_bin = tmp / "desk-input"
+                r_inp = subprocess.run(
+                    [
+                        cc, "-O1", "-Wall", "-Wextra", "-Werror",
+                        f"-I{tmp}", str(HERE / "desk-input.c"), *proto_codes,
+                        *_pkg_flags("wayland-client", "xkbcommon"), "-o", str(inp_bin),
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(r_inp.returncode, 0, f"desk-input.c compile failed:\n{r_inp.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()

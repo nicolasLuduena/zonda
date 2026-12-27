@@ -648,6 +648,88 @@ exit 0
                 res = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True, check=False)
                 self.assertEqual(res.returncode, 0, res.stderr)
 
+    def test_macos_stage_bundle_dylib_bfs_handles_frameworks_and_loader_path(self):
+        stage_script = (REPO / "packaging" / "macos" / "stage-bundle.sh").read_text(encoding="utf-8")
+        marker = 'python3 - "${MACOS_DIR}" "${FW_DIR}" "${FFMPEG_LIB}" <<\'PY\'\n'
+        start = stage_script.index(marker) + len(marker)
+        end = stage_script.index("\nPY\n", start)
+        bfs_py = stage_script[start:end]
+
+        macos_dir = self.tmp / "app" / "Contents" / "MacOS"
+        fw_dir = self.tmp / "app" / "Contents" / "Frameworks"
+        ffmpeg_lib = self.tmp / "ffmpeg" / "lib"
+        stub_bin = self.tmp / "macos-stubs"
+        for d in (macos_dir, fw_dir, ffmpeg_lib, stub_bin):
+            d.mkdir(parents=True)
+
+        exe = macos_dir / "zonda-ui"
+        exe.write_bytes(b"FAKE_MACHO_EXE")
+        exe.chmod(0o755)
+        avcodec = ffmpeg_lib / "libavcodec.63.dylib"
+        avutil = ffmpeg_lib / "libavutil.60.dylib"
+        avcodec.write_bytes(b"FAKE_AVCODEC")
+        avutil.write_bytes(b"FAKE_AVUTIL")
+
+        int_log = self.tmp / "install_name_tool.log"
+        write_exec(
+            stub_bin / "install_name_tool",
+            f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> {int_log}\nexit 0\n",
+        )
+        write_exec(
+            stub_bin / "otool",
+            f"""#!/bin/sh
+mode="$1"
+target="$2"
+if [ "$mode" = "-l" ]; then
+  case "$target" in
+    */zonda-ui)
+      printf 'Load command 1\\n  cmd LC_RPATH\\n  cmdsize 32\\n  path /opt/homebrew/lib (offset 12)\\n'
+      ;;
+  esac
+  exit 0
+fi
+if [ "$mode" = "-L" ]; then
+  printf '%s:\\n' "$target"
+  case "$target" in
+    */zonda-ui)
+      printf '\\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)\\n'
+      printf '\\t@executable_path/../Frameworks/prebundled.dylib (compatibility version 1.0.0)\\n'
+      printf '\\t{avcodec} (compatibility version 63.0.0)\\n'
+      ;;
+    *libavcodec.63.dylib)
+      printf '\\t{avcodec} (compatibility version 63.0.0)\\n'
+      printf '\\t@loader_path/libavutil.60.dylib (compatibility version 60.0.0)\\n'
+      printf '\\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)\\n'
+      ;;
+    *libavutil.60.dylib)
+      printf '\\t{avutil} (compatibility version 60.0.0)\\n'
+      printf '\\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)\\n'
+      ;;
+  esac
+  exit 0
+fi
+exit 1
+""",
+        )
+
+        env = os.environ.copy()
+        env["PATH"] = f"{stub_bin}:{env.get('PATH', '/usr/bin:/bin')}"
+        res = subprocess.run(
+            [sys.executable, "-c", bfs_py, str(macos_dir), str(fw_dir), str(ffmpeg_lib)],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, f"BFS script failed:\nstdout={res.stdout}\nstderr={res.stderr}")
+        self.assertTrue((fw_dir / "libavcodec.63.dylib").is_file())
+        self.assertTrue((fw_dir / "libavutil.60.dylib").is_file(), "@loader_path/ dylib must be resolved and bundled")
+        self.assertFalse((fw_dir / "prebundled.dylib").exists(), "@executable_path/../Frameworks/ ref must be skipped")
+        log_lines = int_log.read_text(encoding="utf-8")
+        self.assertIn("-id @rpath/libavcodec.63.dylib", log_lines)
+        self.assertIn("-id @rpath/libavutil.60.dylib", log_lines)
+        self.assertIn("-add_rpath @executable_path/../Frameworks", log_lines)
+
 
 if __name__ == "__main__":
     unittest.main()
