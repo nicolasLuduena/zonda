@@ -168,6 +168,7 @@ video-playhead-track-label = Progreso del cabezal en la línea de tiempo
 
 # Línea de tiempo multipista, desplazamiento a 120Hz y acciones de edición (U4d)
 timeline-track-overlay = Superposición
+timeline-track-text = Texto
 timeline-action-split = Dividir
 timeline-action-split-tooltip = Dividir el clip seleccionado en el instante exacto del cabezal
 timeline-action-trim-in = Recortar el inicio
@@ -186,6 +187,10 @@ timeline-tx-trim-out = Recortar fin de clip
 timeline-tx-move = Mover clip
 timeline-tx-ripple-delete = Eliminar clip con rizo
 timeline-lane-empty = Pista vacía
+timeline-text-add = Añadir texto
+timeline-text-add-tip = Pone un título en la imagen donde está el cabezal
+timed-text-name = Título
+timed-text-new-words = Tu título
 timeline-clip-tooltip = Seleccionar clip { $name } ({ $start } · { $duration })
 timeline-scrub-tooltip = Arrastra para desplazarte
 deliverable-kind-timed = Temporal

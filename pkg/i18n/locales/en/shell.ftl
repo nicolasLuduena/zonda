@@ -168,6 +168,7 @@ video-playhead-track-label = Timeline playhead progress
 
 # Multi-Track Timeline UI, 120Hz Scrubbing & Edit Actions (U4d)
 timeline-track-overlay = Overlay
+timeline-track-text = Text
 timeline-action-split = Split
 timeline-action-split-tooltip = Split selected clip at exact playhead tick
 timeline-action-trim-in = Trim the start
@@ -186,6 +187,10 @@ timeline-tx-trim-out = Trim clip out
 timeline-tx-move = Move clip
 timeline-tx-ripple-delete = Ripple delete clip
 timeline-lane-empty = Empty lane
+timeline-text-add = Add text
+timeline-text-add-tip = Put a title on the picture where the playhead is
+timed-text-name = Title
+timed-text-new-words = Your title
 timeline-clip-tooltip = Select clip { $name } ({ $start } · { $duration })
 timeline-scrub-tooltip = Drag to scrub
 deliverable-kind-timed = Timed
