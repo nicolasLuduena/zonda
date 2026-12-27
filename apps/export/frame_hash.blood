@@ -1,0 +1,594 @@
+/// Zero-allocation 128-bit WyHash digest over a canonicalized `zonda.doc.EvaluatedFrame`,
+/// output dimensions, and optional guide overlay config for static-frame deduplication in
+/// timed MP4 export.
+///
+/// Conservative soundness invariant:
+/// - Canonicalizes IEEE-754 `-0.0f32 -> +0.0f32` (and quiet NaN) before folding.
+/// - Folds every render-relevant field of `EvaluatedFrame` (canvas/output dimensions, background,
+///   every visual layer's identity, transform, opacity, geometry, fill, stroke, image/video media
+///   path & resolved `source_time` tick, text & styling, caption words/state/progress/styling,
+///   filter/transition shader passes, uniform params, LUTs, blend modes, track mattes, and matte
+///   sources) plus guide overlay rectangles.
+/// - `.Audio` layers are visual no-ops in `render` and hash as a constant tag (preserving layer
+///   index alignment for `compositing`) so advancing audio does not bust static visual dedup.
+/// - Whenever any shader pass follows time (`MotionStreaks`, `LightLeak`, `FilmGrain`,
+///   `DustParticles`) or is not a verified built-in (`builtin_effect` is `.None`, e.g. under
+///   `EffectPolicy.All`), `frame.time` is folded into the digest so time-varying shaders never
+///   falsely deduplicate across ticks.
+namespace export
+
+priv const WY_S0: u64 = 0xa076_1d64_78bd_642fu64
+priv const WY_S1: u64 = 0xe703_7ed1_a0b4_28dbu64
+priv const WY_S2: u64 = 0x8ebc_6af0_9c88_c6e3u64
+priv const WY_S3: u64 = 0x5899_65cc_7537_4cc3u64
+
+// Distinct domain-separation tags (never equal to WY_S0..WY_S3).
+priv const TAG_A: u64 = 0x9e37_79b9_7f4a_7c15u64
+priv const TAG_B: u64 = 0xbf58_476d_1ce4_e5b9u64
+priv const TAG_C: u64 = 0x94d0_49bb_1331_11ebu64
+priv const TAG_D: u64 = 0x517c_c1b7_2722_0a95u64
+
+/// 128-bit deterministic WyHash digest of an evaluated visual frame.
+@derive(Copy, Eq, Show)
+pub struct FrameHash {
+    pub lo: u64
+    pub hi: u64
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn wymix(a: u64, b: u64) -> u64 {
+    let w = a.mul_wide(b)
+    w.lo ^ w.hi
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn f32_canon_bits(v: f32) -> u32 {
+    let b = v.to_bits()
+    if b == 0x8000_0000u32 {
+        0u32
+    } else if (b & 0x7f80_0000u32) == 0x7f80_0000u32 && (b & 0x007f_ffffu32) != 0u32 {
+        0x7fc0_0000u32
+    } else {
+        b
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn pack_u32_pair(lo: u32, hi: u32) -> u64 {
+    lo.to_u64() | (hi.to_u64() << 32)
+}
+
+/// Cross-mixing 128-bit state step with Davies-Meyer-style feed-forward: both lanes mix `h.lo` and
+/// `h.hi` into both `wymix` operands and XOR back the opposite prior lane, so no `(a, b)` input can
+/// zero a lane or erase prior state.
+@inline @budget(max_heap_allocs: 0)
+fn wy_step(h: FrameHash, a: u64, b: u64) -> FrameHash {
+    let lo = wymix(a ^ h.lo ^ WY_S1, b ^ h.hi ^ WY_S2) ^ h.hi
+    let hi = wymix(b ^ h.hi ^ WY_S3, a ^ h.lo ^ WY_S0) ^ h.lo
+    FrameHash { lo, hi }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn wy_i64(h: FrameHash, v: i64, salt: u64) -> FrameHash {
+    if v >= 0i64 {
+        wy_step(h, v.to_u64(), salt)
+    } else {
+        let mag = (0i64 - (v + 1i64)).to_u64() + 1u64
+        wy_step(h, mag, salt ^ 0x8000_0000_0000_0000u64)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wy_str(h0: FrameHash, s: str) -> FrameHash {
+    let n = s.len()
+    let h = wy_step(h0, n, TAG_D)
+    let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let w0: u64 = s.byte(i).to_u64()
+            | (s.byte(i + 1u64).to_u64() << 8)
+            | (s.byte(i + 2u64).to_u64() << 16)
+            | (s.byte(i + 3u64).to_u64() << 24)
+            | (s.byte(i + 4u64).to_u64() << 32)
+            | (s.byte(i + 5u64).to_u64() << 40)
+            | (s.byte(i + 6u64).to_u64() << 48)
+            | (s.byte(i + 7u64).to_u64() << 56)
+        let w1: u64 = s.byte(i + 8u64).to_u64()
+            | (s.byte(i + 9u64).to_u64() << 8)
+            | (s.byte(i + 10u64).to_u64() << 16)
+            | (s.byte(i + 11u64).to_u64() << 24)
+            | (s.byte(i + 12u64).to_u64() << 32)
+            | (s.byte(i + 13u64).to_u64() << 40)
+            | (s.byte(i + 14u64).to_u64() << 48)
+            | (s.byte(i + 15u64).to_u64() << 56)
+        h = wy_step(h, w0, w1)
+        i += 16u64
+    }
+    if i < n {
+        let t0: u64 = 0u64
+        let t1: u64 = 0u64
+        let k: u64 = 0u64
+        while i < n {
+            let bv = s.byte(i).to_u64()
+            if k < 8u64 {
+                t0 = t0 | (bv << (k * 8u64))
+            } else {
+                t1 = t1 | (bv << ((k - 8u64) * 8u64))
+            }
+            i += 1u64
+            k += 1u64
+        }
+        h = wy_step(h, t0, t1 ^ (k << 56))
+    }
+    h
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn wy_opt_str(h: FrameHash, opt: Option<str>) -> FrameHash {
+    match opt {
+        .None => wy_step(h, 0u64, TAG_A),
+        .Some(s) => wy_str(wy_step(h, 1u64, TAG_A), s),
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn wy_opt_f32(h: FrameHash, opt: Option<f32>) -> FrameHash {
+    match opt {
+        .None => wy_step(h, 0u64, TAG_B),
+        .Some(v) => wy_step(h, 1u64, f32_canon_bits(v).to_u64()),
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn wy_opt_u64(h: FrameHash, opt: Option<u64>) -> FrameHash {
+    match opt {
+        .None => wy_step(h, 0u64, TAG_C),
+        .Some(v) => wy_step(h, 1u64, v),
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn wy_doc_color(h: FrameHash, c: zonda.doc.ColorRgba) -> FrameHash {
+    wy_step(
+        h,
+        pack_u32_pair(f32_canon_bits(c.r), f32_canon_bits(c.g)),
+        pack_u32_pair(f32_canon_bits(c.b), f32_canon_bits(c.a)),
+    )
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn wy_render_color(h: FrameHash, c: render.ColorRgba) -> FrameHash {
+    wy_step(
+        h,
+        pack_u32_pair(f32_canon_bits(c.r), f32_canon_bits(c.g)),
+        pack_u32_pair(f32_canon_bits(c.b), f32_canon_bits(c.a)),
+    )
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn wy_transform(h: FrameHash, t: zonda.doc.Transform2D, opacity: f32) -> FrameHash {
+    let h1 = wy_step(
+        h,
+        pack_u32_pair(f32_canon_bits(t.x), f32_canon_bits(t.y)),
+        pack_u32_pair(f32_canon_bits(t.scale_x), f32_canon_bits(t.scale_y)),
+    )
+    wy_step(h1, pack_u32_pair(f32_canon_bits(t.rotation_deg), f32_canon_bits(opacity)), TAG_B)
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn wy_storage_tag(s: zonda.doc.MediaStorage) -> u64 {
+    match s {
+        .CopiedAsset => 1u64,
+        .ReflinkedAsset => 2u64,
+        .PathReference => 3u64,
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn wy_text_alignment_tag(a: zonda.doc.TextAlignment) -> u64 {
+    match a {
+        .Start => 1u64,
+        .Center => 2u64,
+        .End => 3u64,
+        .Left => 4u64,
+        .Right => 5u64,
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn wy_caption_mode_tag(m: zonda.doc.CaptionAnimationMode) -> u64 {
+    match m {
+        .Karaoke => 1u64,
+        .WordHighlight => 2u64,
+        .Pop => 3u64,
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn wy_caption_word_state_tag(s: zonda.doc.CaptionWordState) -> u64 {
+    match s {
+        .Upcoming => 1u64,
+        .Active => 2u64,
+        .Spoken => 3u64,
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn wy_pill_scope_tag(s: zonda.doc.CaptionPillScope) -> u64 {
+    match s {
+        .None => 1u64,
+        .ActiveWord => 2u64,
+        .Phrase => 3u64,
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn wy_blend_mode_tag(m: zonda.doc.BlendMode) -> u64 {
+    match m {
+        .Normal => 1u64,
+        .Multiply => 2u64,
+        .Screen => 3u64,
+        .Overlay => 4u64,
+        .Add => 5u64,
+        .Difference => 6u64,
+        .SoftLight => 7u64,
+        .Darken => 8u64,
+        .Lighten => 9u64,
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn wy_matte_mode_tag(m: zonda.doc.TrackMatteMode) -> u64 {
+    match m {
+        .Alpha => 1u64,
+        .AlphaInverted => 2u64,
+        .Luma => 3u64,
+        .LumaInverted => 4u64,
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn wy_builtin_effect_tag(e: zonda.doc.BuiltinEffect) -> u64 {
+    match e {
+        .ColorGrade => 1u64,
+        .Vignette => 2u64,
+        .CubeLut => 3u64,
+        .AgxToneMap => 4u64,
+        .MotionStreaks => 5u64,
+        .LightLeak => 6u64,
+        .FilmGrain => 7u64,
+        .DustParticles => 8u64,
+        .Crossfade => 9u64,
+        .WipeHorizontal => 10u64,
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn wy_opt_matte(h: FrameHash, matte: Option<zonda.doc.EvaluatedMatte>) -> FrameHash {
+    match matte {
+        .None => wy_step(h, 0u64, TAG_C),
+        .Some(m) => {
+            let h1 = wy_step(h, 1u64, wy_matte_mode_tag(m.mode))
+            wy_opt_u64(h1, m.source)
+        },
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wy_image_layer(h0: FrameHash, v: zonda.doc.EvaluatedImageLayer) -> FrameHash {
+    let h = wy_step(h0, 1u64, pack_u32_pair(v.source_width, v.source_height))
+    h = wy_str(h, v.layer_id)
+    h = wy_str(h, v.media_id)
+    h = wy_str(h, v.asset_path)
+    wy_transform(h, v.transform, v.opacity)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wy_video_layer(h0: FrameHash, v: zonda.doc.EvaluatedVideoLayer) -> FrameHash {
+    let h = wy_step(h0, 2u64, pack_u32_pair(v.source_width, v.source_height))
+    h = wy_step(h, wy_storage_tag(v.storage), TAG_A)
+    h = wy_str(h, v.track_id)
+    h = wy_str(h, v.clip_id)
+    h = wy_str(h, v.media_id)
+    h = wy_str(h, v.asset_path)
+    h = wy_i64(h, v.source_time.as_i64(), TAG_B)
+    wy_transform(h, v.transform, v.opacity)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wy_shape_layer(h0: FrameHash, v: zonda.doc.EvaluatedShapeLayer) -> FrameHash {
+    let h = wy_str(wy_step(h0, 3u64, TAG_A), v.layer_id)
+    h = match v.shape.geometry {
+        .Rect { width, height, corner_radius } => {
+            let g1 = wy_step(h, 1u64, pack_u32_pair(f32_canon_bits(width), f32_canon_bits(height)))
+            wy_step(g1, f32_canon_bits(corner_radius).to_u64(), TAG_B)
+        },
+        .Ellipse { width, height } => {
+            wy_step(h, 2u64, pack_u32_pair(f32_canon_bits(width), f32_canon_bits(height)))
+        },
+        .Line { x2, y2 } => {
+            wy_step(h, 3u64, pack_u32_pair(f32_canon_bits(x2), f32_canon_bits(y2)))
+        },
+    }
+    h = match v.shape.fill {
+        .None => wy_step(h, 10u64, TAG_C),
+        .Solid(c) => wy_doc_color(wy_step(h, 11u64, TAG_C), c),
+        .LinearGradient { angle_deg, stops } => {
+            let fg = wy_step(h, 12u64, f32_canon_bits(angle_deg).to_u64())
+            fg = wy_step(fg, stops.len(), TAG_D)
+            let i: u64 = 0u64
+            while i < stops.len() {
+                let st = stops[i]
+                fg = wy_step(fg, f32_canon_bits(st.offset).to_u64(), i)
+                fg = wy_doc_color(fg, st.color)
+                i += 1u64
+            }
+            fg
+        },
+    }
+    h = match v.shape.stroke {
+        .None => wy_step(h, 0u64, TAG_D),
+        .Some(st) => {
+            let hs = wy_step(h, 1u64, f32_canon_bits(st.width).to_u64())
+            wy_doc_color(hs, st.color)
+        },
+    }
+    wy_transform(h, v.transform, v.opacity)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wy_text_layer(h0: FrameHash, v: zonda.doc.EvaluatedTextLayer) -> FrameHash {
+    let h = wy_step(h0, 4u64, TAG_A)
+    h = wy_str(h, v.layer_id)
+    h = wy_str(h, v.text)
+    h = wy_str(h, v.language)
+    h = wy_str(h, v.style.font_family)
+    h = wy_step(
+        h,
+        pack_u32_pair(f32_canon_bits(v.style.font_size), v.style.font_weight.to_u32()),
+        wy_text_alignment_tag(v.style.alignment),
+    )
+    h = wy_doc_color(h, v.style.color)
+    h = wy_opt_f32(h, v.style.max_width)
+    h = wy_opt_str(h, v.caption_track)
+    wy_transform(h, v.transform, v.opacity)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wy_caption_layer(h0: FrameHash, v: zonda.doc.EvaluatedCaptionLayer) -> FrameHash {
+    let h = wy_step(h0, 5u64, wy_caption_mode_tag(v.mode))
+    h = wy_str(h, v.track_id)
+    h = wy_opt_str(h, v.active_clip_id)
+    h = wy_opt_u64(h, v.active_word_index)
+    h = wy_str(h, v.full_text)
+    h = wy_str(h, v.language)
+    h = wy_str(h, v.font_family)
+    h = wy_step(h, f32_canon_bits(v.font_size).to_u64(), wy_text_alignment_tag(v.alignment))
+    h = wy_opt_f32(h, v.max_width)
+    h = wy_doc_color(h, v.base_color)
+    h = wy_doc_color(h, v.active_color)
+    h = wy_doc_color(h, v.spoken_color)
+    h = match v.background_pill {
+        .None => wy_step(h, 0u64, TAG_B),
+        .Some(p) => {
+            let hp = wy_step(h, 1u64, wy_pill_scope_tag(p.scope))
+            hp = wy_doc_color(hp, p.color)
+            hp = wy_step(
+                hp,
+                pack_u32_pair(f32_canon_bits(p.padding_x), f32_canon_bits(p.padding_y)),
+                f32_canon_bits(p.corner_radius).to_u64(),
+            )
+            hp
+        },
+    }
+    h = match v.outline {
+        .None => wy_step(h, 0u64, TAG_C),
+        .Some(o) => wy_doc_color(wy_step(h, 1u64, f32_canon_bits(o.width_px).to_u64()), o.color),
+    }
+    h = match v.shadow {
+        .None => wy_step(h, 0u64, TAG_D),
+        .Some(sh) => {
+            let hs = wy_doc_color(wy_step(h, 1u64, f32_canon_bits(sh.blur_px).to_u64()), sh.color)
+            wy_step(hs, pack_u32_pair(f32_canon_bits(sh.offset_x), f32_canon_bits(sh.offset_y)), TAG_A)
+        },
+    }
+    h = wy_step(h, v.words.len(), TAG_B)
+    let wi: u64 = 0u64
+    while wi < v.words.len() {
+        let w = v.words[wi]
+        h = wy_str(h, w.clip_id)
+        h = wy_step(h, w.word_index, wy_caption_word_state_tag(w.state))
+        h = wy_str(h, w.text)
+        h = wy_step(h, w.byte_start, w.byte_end)
+        h = wy_i64(h, w.timeline_in.as_i64(), TAG_A)
+        h = wy_i64(h, w.duration.as_i64(), TAG_B)
+        h = wy_i64(h, w.elapsed_ticks.as_i64(), TAG_C)
+        h = wy_step(
+            h,
+            pack_u32_pair(w.progress_bps.to_u32(), w.font_weight.to_u32()),
+            pack_u32_pair(f32_canon_bits(w.progress), f32_canon_bits(w.scale)),
+        )
+        h = wy_doc_color(h, w.color)
+        wi += 1u64
+    }
+    wy_transform(h, v.transform, v.opacity)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wy_visual_source(h0: FrameHash, src: zonda.doc.EvaluatedVisualSource) -> FrameHash {
+    match src {
+        .Image(v) => wy_image_layer(wy_step(h0, 101u64, TAG_A), v),
+        .Video(v) => wy_video_layer(wy_step(h0, 102u64, TAG_A), v),
+        .Text(v) => wy_text_layer(wy_step(h0, 103u64, TAG_A), v),
+        .Caption(v) => wy_caption_layer(wy_step(h0, 104u64, TAG_A), v),
+        .Shape(v) => wy_shape_layer(wy_step(h0, 105u64, TAG_A), v),
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wy_shader_pass(h0: FrameHash, pass: zonda.doc.EvaluatedShaderPass, frame_time: i64) -> FrameHash {
+    let kind_tag: u64 = match pass.kind {
+        .Filter => 1u64,
+        .Transition => 2u64,
+    }
+    let h = wy_step(h0, 200u64, kind_tag)
+    h = wy_str(h, pass.binding_id)
+    h = wy_str(h, pass.shader_id)
+    h = match pass.source {
+        .AssetFile { path } => wy_str(wy_step(h, 1u64, TAG_B), path),
+        .Inline { wgsl } => wy_str(wy_step(h, 2u64, TAG_B), wgsl),
+    }
+    h = wy_opt_str(h, pass.expected_sha256)
+    let r: u64 = 0u64
+    while r < 4u64 {
+        let row = pass.uniform_params[r]
+        h = wy_step(
+            h,
+            pack_u32_pair(f32_canon_bits(row[0]), f32_canon_bits(row[1])),
+            pack_u32_pair(f32_canon_bits(row[2]), f32_canon_bits(row[3])),
+        )
+        r += 1u64
+    }
+    h = wy_opt_str(h, pass.lut)
+    // Conservative time-dependency check: fold `frame_time` whenever the shader follows time
+    // (MotionStreaks, LightLeak, FilmGrain, DustParticles) OR is not a gate-verified built-in
+    // (so custom/EffectPolicy.All shaders reading `control.w` = `time_secs` never false-hit).
+    match pass.builtin_effect {
+        .Some(eff) => {
+            h = wy_step(h, 1u64, wy_builtin_effect_tag(eff))
+            if eff.follows_time() {
+                h = wy_i64(h, frame_time, TAG_D)
+            }
+        },
+        .None => {
+            h = wy_step(h, 0u64, TAG_C)
+            h = wy_i64(h, frame_time, TAG_D)
+        },
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wy_layer(h0: FrameHash, layer: zonda.doc.EvaluatedLayer, frame_time: i64) -> FrameHash {
+    match layer {
+        .Image(v) => wy_image_layer(h0, v),
+        .Video(v) => wy_video_layer(h0, v),
+        .Shape(v) => wy_shape_layer(h0, v),
+        .Text(v) => wy_text_layer(h0, v),
+        .Caption(v) => wy_caption_layer(h0, v),
+        // Audio layers are visual no-ops in `render`; fold a constant tag to preserve layer-index
+        // alignment for `compositing` without busting static visual dedup on advancing audio.
+        .Audio(_) => wy_step(h0, 6u64, TAG_D),
+        .Filtered(v) => {
+            let h = wy_visual_source(wy_step(h0, 7u64, v.filters.len()), v.source)
+            let fi: u64 = 0u64
+            while fi < v.filters.len() {
+                h = wy_shader_pass(h, v.filters[fi], frame_time)
+                fi += 1u64
+            }
+            h
+        },
+        .Transition(v) => {
+            let h = wy_str(wy_step(h0, 8u64, TAG_A), v.transition_id)
+            h = wy_visual_source(wy_step(h, v.from.filters.len(), TAG_B), v.from.source)
+            let fi: u64 = 0u64
+            while fi < v.from.filters.len() {
+                h = wy_shader_pass(h, v.from.filters[fi], frame_time)
+                fi += 1u64
+            }
+            h = wy_visual_source(wy_step(h, v.to.filters.len(), TAG_C), v.to.source)
+            let ti: u64 = 0u64
+            while ti < v.to.filters.len() {
+                h = wy_shader_pass(h, v.to.filters[ti], frame_time)
+                ti += 1u64
+            }
+            h = wy_shader_pass(h, v.shader, frame_time)
+            h = wy_i64(h, v.overlap_start.as_i64(), TAG_A)
+            h = wy_i64(h, v.overlap_duration.as_i64(), TAG_B)
+            h = wy_i64(h, v.elapsed_ticks.as_i64(), TAG_C)
+            wy_step(h, v.progress_bps.to_u64(), f32_canon_bits(v.progress).to_u64())
+        },
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wy_guides(h0: FrameHash, guides: Option<render.GuideOverlayConfig>) -> FrameHash {
+    match guides {
+        .None => wy_step(h0, 0u64, TAG_A),
+        .Some(cfg) => {
+            if !cfg.enabled || cfg.rects.is_empty() {
+                wy_step(h0, 1u64, TAG_A)
+            } else {
+                let h = wy_step(h0, 2u64, cfg.rects.len())
+                let i: u64 = 0u64
+                while i < cfg.rects.len() {
+                    let r = cfg.rects[i]
+                    h = wy_step(
+                        h,
+                        pack_u32_pair(f32_canon_bits(r.x), f32_canon_bits(r.y)),
+                        pack_u32_pair(f32_canon_bits(r.width), f32_canon_bits(r.height)),
+                    )
+                    h = wy_render_color(h, r.color)
+                    h = wy_step(h, f32_canon_bits(r.stroke_px).to_u64(), i)
+                    i += 1u64
+                }
+                h
+            }
+        },
+    }
+}
+
+/// Computes a deterministic 128-bit WyHash digest over a canonicalized `zonda.doc.EvaluatedFrame`,
+/// target render dimensions `(target_width, target_height)`, and optional `guides`.
+///
+/// Zero heap allocations (`@budget(max_heap_allocs: 0)`).
+@budget(max_heap_allocs: 0)
+pub fn hash_evaluated_frame(
+    frame: zonda.doc.EvaluatedFrame,
+    target_width: u32,
+    target_height: u32,
+    guides: Option<render.GuideOverlayConfig>,
+) -> FrameHash {
+    let dim_target = pack_u32_pair(target_width, target_height)
+    let dim_canvas = pack_u32_pair(frame.canvas_width, frame.canvas_height)
+    let h = FrameHash {
+        lo: wymix(WY_S0 ^ dim_target, WY_S1 ^ dim_canvas) ^ WY_S2,
+        hi: wymix(WY_S2 ^ dim_canvas, WY_S3 ^ dim_target) ^ WY_S0,
+    }
+    h = wy_step(h, pack_u32_pair(frame.output_width, frame.output_height), TAG_B)
+    h = wy_str(h, frame.composition_id)
+    h = wy_opt_str(h, frame.page_id)
+    h = wy_doc_color(h, frame.background)
+    h = wy_guides(h, guides)
+
+    let frame_time = frame.time.as_i64()
+
+    h = wy_step(h, frame.layers.len(), TAG_C)
+    let li: u64 = 0u64
+    while li < frame.layers.len() {
+        h = wy_step(h, li, TAG_A)
+        h = wy_layer(h, frame.layers[li], frame_time)
+        li += 1u64
+    }
+
+    h = wy_step(h, frame.compositing.len(), TAG_D)
+    let ci: u64 = 0u64
+    while ci < frame.compositing.len() {
+        let c = frame.compositing[ci]
+        h = wy_step(h, c.layer, wy_blend_mode_tag(c.blend_mode))
+        h = wy_opt_matte(h, c.matte)
+        ci += 1u64
+    }
+
+    h = wy_step(h, frame.matte_sources.len(), TAG_B)
+    let mi: u64 = 0u64
+    while mi < frame.matte_sources.len() {
+        let ms = frame.matte_sources[mi]
+        h = wy_step(h, mi, TAG_C)
+        h = wy_layer(h, ms.layer, frame_time)
+        h = wy_opt_matte(h, ms.matte)
+        mi += 1u64
+    }
+
+    h = wy_step(h, TAG_A, TAG_B)
+    wy_step(h, TAG_C, TAG_D)
+}
