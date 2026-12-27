@@ -1,0 +1,236 @@
+/// Sound metadata per timed composition, stored under `Project.ext["zonda.sound"]`.
+/// Records which audio track (if any) is the guide track: heard while editing and scrubbing,
+/// never exported.
+namespace zonda.doc
+
+/// Namespaced key under `Project.ext` for per-composition sound settings (guide track, etc.).
+pub const SOUND_EXT_NAMESPACE: str = "zonda.sound"
+
+/// Current schema version for `Project.ext["zonda.sound"]`.
+pub const SOUND_EXT_SCHEMA_VERSION: u32 = 1
+
+/// Maximum number of compositions that `Project.ext["zonda.sound"]` may record.
+pub const MAX_SOUND_COMPOSITIONS: u64 = 1_024
+
+/// Per-composition sound metadata stored under `Project.ext["zonda.sound"]`.
+@derive(Eq, Show)
+pub struct CompositionSound {
+    /// Audio track id used as a non-exported guide song, if this composition has one.
+    pub guide_track_id: Option<str> = .None
+}
+
+pub fn CompositionSound.is_empty(s: CompositionSound) -> bool {
+    s.guide_track_id is .None
+}
+
+pub fn CompositionSound.validate(s: CompositionSound) fails { DocError } {
+    if s.is_empty() {
+        fail .InvalidField {
+            field: "sound",
+            reason: "composition sound entry cannot be empty",
+        }
+    }
+    if s.guide_track_id is .Some(track_id) {
+        validate_identifier(track_id, "sound.guide_track_id")?
+    }
+}
+
+/// Payload stored under `Project.ext["zonda.sound"]`: per-composition sound metadata by composition id.
+@derive(Eq, Show)
+pub struct SoundExt {
+    pub schema_version: u32 = SOUND_EXT_SCHEMA_VERSION
+    pub compositions: Map<str, CompositionSound> = Map.new()
+}
+
+pub fn SoundExt.is_empty(ext: SoundExt) -> bool {
+    ext.compositions.is_empty()
+}
+
+pub fn SoundExt.validate(ext: SoundExt) fails { DocError } {
+    if ext.schema_version != SOUND_EXT_SCHEMA_VERSION {
+        fail .UnsupportedSchemaVersion {
+            found: ext.schema_version,
+            expected: SOUND_EXT_SCHEMA_VERSION,
+        }
+    }
+    if ext.compositions.is_empty() {
+        fail .InvalidField {
+            field: "sound.compositions",
+            reason: "sound extension compositions map cannot be empty",
+        }
+    }
+    if ext.compositions.len() > MAX_SOUND_COMPOSITIONS {
+        fail .InvalidField {
+            field: "sound.compositions",
+            reason: "too many compositions in sound extension",
+        }
+    }
+    for comp_id in sorted_keys(ext.compositions) {
+        validate_identifier(comp_id, "sound.composition_id")?
+        let .Some(entry) = ext.compositions.get_view(comp_id) else { continue }
+        entry.validate()?
+    }
+}
+
+/// Returns the guide track id for `composition_id`, if one is recorded.
+pub fn SoundExt.guide_track(ext: SoundExt, composition_id: str) -> Option<str> {
+    let .Some(entry) = ext.compositions.get_view(composition_id) else { return .None }
+    entry.guide_track_id.clone()
+}
+
+/// Returns `true` when `track_id` is recorded as the guide track for `composition_id`.
+pub fn SoundExt.is_guide_track(ext: SoundExt, composition_id: str, track_id: str) -> bool {
+    ext.guide_track(composition_id) == .Some(track_id.clone())
+}
+
+/// Sets or replaces the guide track for `composition_id` (at most one per composition),
+/// or clears it when `track_id` is `.None`, pruning empty composition entries.
+pub fn SoundExt.set_guide_track(mut ext: SoundExt, composition_id: str, track_id: Option<str>) {
+    let entry = ext.compositions.lookup(composition_id) ?? CompositionSound {}
+    entry.guide_track_id = track_id.clone()
+    if entry.is_empty() {
+        let _ = ext.compositions.remove(composition_id)
+    } else {
+        ext.compositions.insert(composition_id.clone(), move entry)
+    }
+}
+
+/// Removes all sound metadata for `composition_id`. Returns `true` if any entry was removed.
+pub fn SoundExt.forget_composition(mut ext: SoundExt, composition_id: str) -> bool {
+    ext.compositions.remove(composition_id) is .Some(_)
+}
+
+/// Clears the guide track record for `composition_id` if it points to `track_id`.
+/// Returns `true` when the record changed.
+pub fn SoundExt.forget_track(mut ext: SoundExt, composition_id: str, track_id: str) -> bool {
+    if !ext.is_guide_track(composition_id, track_id) { return false }
+    ext.set_guide_track(composition_id, .None)
+    true
+}
+
+/// Serializes `ext` to its canonical `Project.ext["zonda.sound"]` JSON value, or `.None`
+/// when empty so projects without sound metadata omit the key completely.
+pub fn SoundExt.to_ext_value(ext: SoundExt) -> Option<str> fails { DocError } {
+    if ext.is_empty() { return .None }
+    ext.validate()?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("schema_version", ext.schema_version.to_u64())
+    w.key("compositions")
+    w.begin_object()
+    for comp_id in sorted_keys(ext.compositions) {
+        let .Some(entry) = ext.compositions.get_view(comp_id) else { continue }
+        w.key(comp_id)
+        write_composition_sound(entry, mut w)
+    }
+    w.end_object()
+    w.end_object()
+    let r = JsonReader.new(w.finish())
+    let value = r.read_canonical_value()?
+    r.expect_eof()?
+    .Some(value)
+}
+
+priv fn write_composition_sound(entry: CompositionSound, mut w: std.json.Writer) {
+    w.begin_object()
+    if entry.guide_track_id is .Some(track_id) {
+        w.field_str("guide_track_id", track_id)
+    }
+    w.end_object()
+}
+
+/// Reads and strictly validates `Project.ext["zonda.sound"]` if present.
+pub fn read_sound_ext(project: Project) -> Option<SoundExt> fails { DocError } {
+    let .Some(raw) = project.ext.lookup(SOUND_EXT_NAMESPACE) else { return .None }
+    let r = JsonReader.new(raw)
+    let parsed = decode_sound_ext(mut r)?
+    r.expect_eof()?
+    parsed.validate()?
+    .Some(move parsed)
+}
+
+/// Writes `ext` into `Project.ext["zonda.sound"]`, or removes the key when `ext` is empty.
+pub fn write_sound_ext(mut project: Project, ext: SoundExt) fails { DocError } {
+    match ext.to_ext_value()? {
+        .Some(value) => project.ext.insert(SOUND_EXT_NAMESPACE.clone(), move value),
+        .None => { let _ = project.ext.remove(SOUND_EXT_NAMESPACE) },
+    }
+}
+
+/// Returns the validated guide track id for `composition_id`, failing if `ext["zonda.sound"]` is malformed.
+pub fn guide_track_id(project: Project, composition_id: str) -> Option<str> fails { DocError } {
+    let .Some(ext) = read_sound_ext(project)? else { return .None }
+    ext.guide_track(composition_id)
+}
+
+/// Convenience check returning whether `track_id` is the guide track of `composition_id`.
+/// Callers on export paths MUST use `eval_audio_plan(..., .Export)` instead.
+pub fn is_guide_track(project: Project, composition_id: str, track_id: str) -> bool {
+    match (try guide_track_id(project, composition_id)) {
+        .Ok(.Some(id)) => id == track_id,
+        _ => false,
+    }
+}
+
+priv fn decode_sound_ext(mut r: JsonReader) -> SoundExt fails { DocError } {
+    r.begin_object()?
+    let schema_version: Option<u32> = .None
+    let compositions: Option<Map<str, CompositionSound>> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "schema_version" => {
+                if schema_version is .Some(_) { fail malformed(.Data, "duplicate field `schema_version`") }
+                schema_version = .Some(doc_json_read_u32(mut r)?)
+            },
+            "compositions" => {
+                if compositions is .Some(_) { fail malformed(.Data, "duplicate field `compositions`") }
+                compositions = .Some(decode_sound_compositions(mut r)?)
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(version) = schema_version else { fail malformed(.Data, "missing field `schema_version`") }
+    let .Some(comps) = compositions else { fail malformed(.Data, "missing field `compositions`") }
+    SoundExt { schema_version: version, compositions: move comps }
+}
+
+priv fn decode_sound_compositions(mut r: JsonReader) -> Map<str, CompositionSound> fails { DocError } {
+    r.begin_object()?
+    let out: Map<str, CompositionSound> = Map.new()
+    let count = 0u64
+    let first = true
+    while r.next_key(first)? is .Some(comp_id) {
+        first = false
+        if out.contains(comp_id) { fail malformed(.Data, "duplicate field `$comp_id`") }
+        count += 1
+        if count > MAX_SOUND_COMPOSITIONS {
+            fail malformed(.Data, "too many compositions in sound extension")
+        }
+        out.insert(comp_id, decode_composition_sound(mut r)?)
+    }
+    if out.is_empty() {
+        fail malformed(.Data, "sound extension compositions map cannot be empty")
+    }
+    out
+}
+
+priv fn decode_composition_sound(mut r: JsonReader) -> CompositionSound fails { DocError } {
+    r.begin_object()?
+    let guide_track_id: Option<str> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "guide_track_id" => {
+                if guide_track_id is .Some(_) { fail malformed(.Data, "duplicate field `guide_track_id`") }
+                guide_track_id = .Some(r.read_str()?)
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let entry = CompositionSound { guide_track_id }
+    entry.validate()?
+    entry
+}

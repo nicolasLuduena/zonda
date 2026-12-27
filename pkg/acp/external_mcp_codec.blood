@@ -1,0 +1,308 @@
+// Strict JSON wire codecs for External MCP server configurations and registries
+// (rejecting unknown and duplicate fields).
+namespace zonda.acp
+
+pub fn McpTransport.push_json(t: McpTransport, mut out: std.bytes.Bytes) {
+    match t {
+        .Http { url, headers } => {
+            out.push_str("{\"type\":\"http\",\"url\":")
+            out.push_str(std.json.encode(url))
+            out.push_str(",\"headers\":[")
+            let keys = sorted_string_keys(headers)
+            for i in 0..keys.len() {
+                if i > 0 { out.push_byte(',') }
+                let k = keys[i]
+                let v = headers.lookup(k) ?? ""
+                out.push_str("{\"name\":")
+                out.push_str(std.json.encode(k))
+                out.push_str(",\"value\":")
+                out.push_str(std.json.encode(v))
+                out.push_byte('}')
+            }
+            out.push_str("]}")
+        },
+        .Stdio { command, args, env } => {
+            out.push_str("{\"type\":\"stdio\",\"command\":")
+            out.push_str(std.json.encode(command))
+            out.push_str(",\"args\":[")
+            for i in 0..args.len() {
+                if i > 0 { out.push_byte(',') }
+                out.push_str(std.json.encode(args[i]))
+            }
+            out.push_str("],\"env\":{")
+            let keys = sorted_string_keys(env)
+            for i in 0..keys.len() {
+                if i > 0 { out.push_byte(',') }
+                let k = keys[i]
+                let v = env.lookup(k) ?? ""
+                out.push_str(std.json.encode(k))
+                out.push_byte(':')
+                out.push_str(std.json.encode(v))
+            }
+            out.push_str("}}")
+        },
+    }
+}
+
+pub fn McpTransport.from_json_value(v: std.json.Value) -> McpTransport fails { AcpError } {
+    if !v.is_object() {
+        fail AcpError.MalformedJson { class: "json Data", reason: "expected object for McpTransport" }
+    }
+    let .Object { keys, .. } = v else {
+        fail AcpError.MalformedJson { class: "json Data", reason: "expected object for McpTransport" }
+    }
+    let .Some(type_v) = v.get_view("type") else {
+        fail AcpError.MalformedJson { class: "json Data", reason: "missing tag `type`" }
+    }
+    let .Some(kind) = type_v.as_str() else {
+        fail AcpError.MalformedJson { class: "json Data", reason: "expected string for `type`" }
+    }
+    match kind {
+        "http" => {
+            ext_check_known_keys(keys, ["type", "url", "headers"])?
+            let .Some(url_v) = v.get_view("url") else {
+                fail AcpError.MalformedJson { class: "json Data", reason: "missing field `url`" }
+            }
+            let .Some(url) = url_v.as_str() else {
+                fail AcpError.MalformedJson { class: "json Data", reason: "expected string for `url`" }
+            }
+            let headers: Map<str, str> = Map.new()
+            if v.get_view("headers") is .Some(hv) {
+                if !hv.is_array() {
+                    fail AcpError.MalformedJson { class: "json Data", reason: "expected array for `headers`" }
+                }
+                let seen_lower: Set<str> = Set.new()
+                for i in 0..hv.len() {
+                    let .Some(entry) = hv.at_view(i) else { continue }
+                    if !entry.is_object() {
+                        fail AcpError.MalformedJson { class: "json Data", reason: "expected object for HTTP header" }
+                    }
+                    let .Object { keys: hkeys, .. } = entry else {
+                        fail AcpError.MalformedJson { class: "json Data", reason: "expected object for HTTP header" }
+                    }
+                    ext_check_known_keys(hkeys, ["name", "value"])?
+                    let .Some(hn_v) = entry.get_view("name") else {
+                        fail AcpError.MalformedJson { class: "json Data", reason: "missing header `name`" }
+                    }
+                    let .Some(hn) = hn_v.as_str() else {
+                        fail AcpError.MalformedJson { class: "json Data", reason: "expected string for header `name`" }
+                    }
+                    let .Some(val_v) = entry.get_view("value") else {
+                        fail AcpError.MalformedJson { class: "json Data", reason: "missing header `value`" }
+                    }
+                    let .Some(hval) = val_v.as_str() else {
+                        fail AcpError.MalformedJson { class: "json Data", reason: "expected string for header `value`" }
+                    }
+                    if !seen_lower.insert(ascii_lower_str(hn)) {
+                        fail AcpError.MalformedJson {
+                            class: "json Data",
+                            reason: "duplicate HTTP header `$hn` in MCP server config",
+                        }
+                    }
+                    headers.insert(hn.clone(), hval.clone())
+                }
+            }
+            .Http { url: url.clone(), headers }
+        },
+        "stdio" => {
+            ext_check_known_keys(keys, ["type", "command", "args", "env"])?
+            let .Some(cmd_v) = v.get_view("command") else {
+                fail AcpError.MalformedJson { class: "json Data", reason: "missing field `command`" }
+            }
+            let .Some(command) = cmd_v.as_str() else {
+                fail AcpError.MalformedJson { class: "json Data", reason: "expected string for `command`" }
+            }
+            let args: Vec<str> = []
+            if v.get_view("args") is .Some(av) {
+                if !av.is_array() {
+                    fail AcpError.MalformedJson { class: "json Data", reason: "expected array for `args`" }
+                }
+                for i in 0..av.len() {
+                    let .Some(item) = av.at_view(i) else { continue }
+                    let .Some(s) = item.as_str() else {
+                        fail AcpError.MalformedJson { class: "json Data", reason: "expected string in `args`" }
+                    }
+                    args.push(s.clone())
+                }
+            }
+            let env: Map<str, str> = Map.new()
+            if v.get_view("env") is .Some(ev) {
+                if !ev.is_object() {
+                    fail AcpError.MalformedJson { class: "json Data", reason: "expected object for `env`" }
+                }
+                let .Object { keys: ekeys, values: evals } = ev else {
+                    fail AcpError.MalformedJson { class: "json Data", reason: "expected object for `env`" }
+                }
+                let seen_env: Set<str> = Set.new()
+                let n = std.num.min<u64>(ekeys.len(), evals.len())
+                for i in 0..n {
+                    let ek = ekeys.get(i)
+                    if !seen_env.insert(ek.clone()) {
+                        fail AcpError.MalformedJson { class: "json Data", reason: "duplicate env key `$ek`" }
+                    }
+                    let .Some(val_s) = evals.get(i).as_str() else {
+                        fail AcpError.MalformedJson { class: "json Data", reason: "expected string value in `env`" }
+                    }
+                    env.insert(ek.clone(), val_s.clone())
+                }
+            }
+            .Stdio { command: command.clone(), args, env }
+        },
+        _ => fail AcpError.MalformedJson { class: "json Data", reason: "unknown McpTransport `$kind`" },
+    }
+}
+
+pub fn ExternalMcpServer.push_json(s: ExternalMcpServer, mut out: std.bytes.Bytes) {
+    out.push_str("{\"name\":")
+    out.push_str(std.json.encode(s.name))
+    out.push_str(",\"enabled\":")
+    out.push_str(if s.enabled { "true" } else { "false" })
+    out.push_str(",\"transport\":")
+    s.transport.push_json(mut out)
+    out.push_str(",\"allow_insecure_loopback\":")
+    out.push_str(if s.allow_insecure_loopback { "true" } else { "false" })
+    out.push_byte('}')
+}
+
+pub fn ExternalMcpServer.encode_json(s: ExternalMcpServer) -> str {
+    let out = std.bytes.Bytes.new()
+    s.push_json(mut out)
+    out.into_str_lossy()
+}
+
+pub fn ExternalMcpServer.from_json_value(v: std.json.Value) -> ExternalMcpServer fails { AcpError } {
+    if !v.is_object() {
+        fail AcpError.MalformedJson { class: "json Data", reason: "expected object for ExternalMcpServer" }
+    }
+    let .Object { keys, .. } = v else {
+        fail AcpError.MalformedJson { class: "json Data", reason: "expected object for ExternalMcpServer" }
+    }
+    ext_check_known_keys(keys, ["name", "enabled", "transport", "allow_insecure_loopback"])?
+    let .Some(name_v) = v.get_view("name") else {
+        fail AcpError.MalformedJson { class: "json Data", reason: "missing field `name`" }
+    }
+    let .Some(name) = name_v.as_str() else {
+        fail AcpError.MalformedJson { class: "json Data", reason: "expected string for `name`" }
+    }
+    let enabled = match v.get_view("enabled") {
+        .Some(ev) => match ev.as_bool() {
+            .Some(b) => b,
+            .None => fail AcpError.MalformedJson { class: "json Data", reason: "expected boolean for `enabled`" },
+        },
+        .None => true,
+    }
+    let .Some(tv) = v.get_view("transport") else {
+        fail AcpError.MalformedJson { class: "json Data", reason: "missing field `transport`" }
+    }
+    let transport = McpTransport.from_json_value(tv.clone())?
+    let allow_insecure_loopback = match v.get_view("allow_insecure_loopback") {
+        .Some(av) => match av.as_bool() {
+            .Some(b) => b,
+            .None => fail AcpError.MalformedJson {
+                class: "json Data",
+                reason: "expected boolean for `allow_insecure_loopback`",
+            },
+        },
+        .None => false,
+    }
+    ExternalMcpServer { name: name.clone(), enabled, transport, allow_insecure_loopback }
+}
+
+pub fn ExternalMcpServer.decode_json(text: str) -> ExternalMcpServer fails { AcpError } {
+    let v = parse_json_strict(text)?
+    ExternalMcpServer.from_json_value(v)?
+}
+
+pub fn RedactedExternalMcpServer.push_json(s: RedactedExternalMcpServer, mut out: std.bytes.Bytes) {
+    out.push_str("{\"name\":")
+    out.push_str(std.json.encode(s.name))
+    out.push_str(",\"enabled\":")
+    out.push_str(if s.enabled { "true" } else { "false" })
+    out.push_str(",\"transport\":")
+    s.transport.push_json(mut out)
+    out.push_str(",\"allow_insecure_loopback\":")
+    out.push_str(if s.allow_insecure_loopback { "true" } else { "false" })
+    out.push_byte('}')
+}
+
+pub fn RedactedExternalMcpServer.encode_json(s: RedactedExternalMcpServer) -> str {
+    let out = std.bytes.Bytes.new()
+    s.push_json(mut out)
+    out.into_str_lossy()
+}
+
+pub fn RedactedExternalMcpServer.from_json_value(v: std.json.Value) -> RedactedExternalMcpServer fails { AcpError } {
+    let s = ExternalMcpServer.from_json_value(v)?
+    RedactedExternalMcpServer {
+        name: s.name,
+        enabled: s.enabled,
+        transport: s.transport,
+        allow_insecure_loopback: s.allow_insecure_loopback,
+    }
+}
+
+pub fn ExternalMcpRegistry.encode_json(r: ExternalMcpRegistry) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"schema_version\":")
+    out.push_u64(r.schema_version.to_u64())
+    out.push_str(",\"servers\":[")
+    for i in 0..r.servers.len() {
+        if i > 0 { out.push_byte(',') }
+        r.servers[i].push_json(mut out)
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+pub fn ExternalMcpRegistry.encode_pretty_json(r: ExternalMcpRegistry) -> str {
+    let compact = r.encode_json()
+    std.json.format_pretty(compact) ?? compact
+}
+
+pub fn ExternalMcpRegistry.decode_json(text: str) -> ExternalMcpRegistry fails { AcpError } {
+    let v = parse_json_strict(text)?
+    if !v.is_object() {
+        fail AcpError.MalformedJson { class: "json Data", reason: "expected object for ExternalMcpRegistry" }
+    }
+    let .Object { keys, .. } = v else {
+        fail AcpError.MalformedJson { class: "json Data", reason: "expected object for ExternalMcpRegistry" }
+    }
+    ext_check_known_keys(keys, ["schema_version", "servers"])?
+    let .Some(ver_v) = v.get_view("schema_version") else {
+        fail AcpError.MalformedJson { class: "json Data", reason: "missing field `schema_version`" }
+    }
+    let .Some(ver_u64) = ver_v.as_u64() else {
+        fail AcpError.MalformedJson { class: "json Data", reason: "expected unsigned integer for `schema_version`" }
+    }
+    if ver_u64 > 4_294_967_295u64 {
+        fail AcpError.MalformedJson { class: "json Data", reason: "`schema_version` out of u32 range" }
+    }
+    let .Some(sv) = v.get_view("servers") else {
+        fail AcpError.MalformedJson { class: "json Data", reason: "missing field `servers`" }
+    }
+    if !sv.is_array() {
+        fail AcpError.MalformedJson { class: "json Data", reason: "expected array for `servers`" }
+    }
+    let servers: Vec<ExternalMcpServer> = []
+    for i in 0..sv.len() {
+        let .Some(item) = sv.at_view(i) else { continue }
+        servers.push(ExternalMcpServer.from_json_value(item.clone())?)
+    }
+    ExternalMcpRegistry { schema_version: ver_u64.to_u32(), servers }
+}
+
+priv fn ext_check_known_keys(keys: buf<str>, allowed: [str]) fails { AcpError } {
+    let seen: Set<str> = Set.new()
+    for i in 0..keys.len() {
+        let k = keys.get(i)
+        let ok = for j in 0..allowed.len {
+            if k == allowed[j] { break true }
+        } else { false }
+        if !ok {
+            fail AcpError.MalformedJson { class: "json Data", reason: "unknown field `$k`" }
+        }
+        if !seen.insert(k.clone()) {
+            fail AcpError.MalformedJson { class: "json Data", reason: "duplicate field `$k`" }
+        }
+    }
+}

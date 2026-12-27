@@ -336,6 +336,7 @@ fn watched() -> Vec<ui.Id> {
         zonda_ui.panels.canvas.strip_id()
         lanes_id()
         lanes_id().child("timeline-lane-video")
+        zonda_ui.panels.media.hover_card_id()
     ]
 }
 
@@ -500,6 +501,7 @@ priv fn Shell.escape(mut s: Shell, mut cmds: ui.Cmds<Msg>) {
     }
     if s.panels.projects.menu is .Some(_) { s.say_to(.Projects(.CloseMenu), mut cmds); return }
     if s.panels.media.menu is .Some(_) { s.say_to(.Media(.CloseMenu), mut cmds); return }
+    if s.panels.media.is_hover_active() { s.say_to(.Media(.CloseHover), mut cmds); return }
     if chat_popover(s) { s.say_to(.Chat(.CloseComposerOverlays), mut cmds); return }
     // A conversation's name is written beside the canvas, so what lies over that can stay.
     if s.panels.chat.is_naming() {
@@ -829,7 +831,10 @@ fn Shell.do_ask(mut s: Shell, from: PanelId, move ask: Ask) {
         .MarkBugInTrace => s.request_bookmark()
         .CopyTracePath => s.dev.pending_copy_trace = true
         .Call { .. } | .Patch { .. } | .CancelCall { .. } | .Edit { .. } | .Undo | .Redo | .NewProject { .. } | .OpenProject { .. } | .PickFolder { .. } | .PickFiles { .. } | .ReadClipboard { .. } | .WriteClipboard { .. } | .RevealExportPath { .. } | .OpenToolsFolder { .. } | .OpenPage { .. } => {
-            if ask is .Call { route, body: .Some(body), .. } && key_in(zonda_ui.dev.strip_query(route), body) is .Some(key) { s.dev.add_secrets([key.clone()]) }
+            if ask is .Call { route, body: .Some(body), .. } {
+                let secrets = secrets_in(zonda_ui.dev.strip_query(route), body)
+                if !secrets.is_empty() { s.dev.add_secrets(secrets) }
+            }
             // What was written goes into the project that it was written for.
             if ask is .OpenProject { .. } | .NewProject { .. } {
                 s.finish_writing()
@@ -841,12 +846,16 @@ fn Shell.do_ask(mut s: Shell, from: PanelId, move ask: Ask) {
     s.mind_selection()
 }
 
-/// The key that goes to the daemon with this call, which the trace never shows.
-fn key_in(route: str, body: str) -> Option<str> {
-    let field = match route { "/v1/secrets/set" => "value", "/v1/services/connect" => "api_key", _ => return .None }
-    let parsed = std.json.Value.parse(body) ?? return .None
-    let held = parsed.get_view(field) ?? return .None
-    if held.as_str() is .Some(key) && key != "" { .Some(key.clone()) } else { .None }
+/// Secrets that go to the daemon with this call, which the Dev Mode trace must never show.
+pub fn secrets_in(route: str, body: str) -> Vec<str> {
+    if route == "/v1/external-mcp/upsert" {
+        let parsed = std.json.Value.parse(body) ?? return []
+        return zonda.redact.extract_external_mcp_secrets_from_value(parsed)
+    }
+    let field = match route { "/v1/secrets/set" => "value", "/v1/services/connect" => "api_key", _ => return [] }
+    let parsed = std.json.Value.parse(body) ?? return []
+    let held = parsed.get_view(field) ?? return []
+    if held.as_str() is .Some(key) && key != "" { [key.clone()] } else { [] }
 }
 
 /// How the names of the texts that only Developer Mode shows begin: its overlay's, and those below the film.
@@ -1020,12 +1029,25 @@ priv fn Shell.pump_end(mut s: Shell, mut sh: ui.Window, changed: bool) -> bool n
     dialog_changed || widths_changed || words_changed || fit_changed || brand_changed || editor_changed || img_changed || fonts_changed || compare_img_changed || chat_img_changed || journal_changed || dev_changed || rested || changed
 }
 
+/// Advances Smart Media hover preview debounce and open/close state from `under` and `now_ns`.
+pub fn Shell.follow_hover(mut s: Shell, under: probe.Under, now_ns: u64) -> bool {
+    let popover_rect: Option<ui.Rect> = if under.places.len() > 10 { under.places[10] } else { .None }
+    s.panels.media.follow_hover(s.desk, under.over, under.x, under.y, under.places[0], under.places[2], popover_rect, now_ns)
+}
+
+/// Pumps the background Smart Media hover preview decoder, GPU slot, and audio state.
+pub fn Shell.tend_hover(mut s: Shell, mut sh: ui.Window) -> zonda_ui.panels.media.HoverTended needs { player.Media, ui.WindowHost, std.sys.Fs } {
+    let volume = if s.panels.player.is_silent() { 1.0f32 } else { s.panels.player.volume }
+    s.panels.media.tend_hover(s.desk, mut sh, volume)
+}
+
 /// Lets the player, and the canvas, do their part of a refresh: `now_ns` is the time of it, `size` the window's in points.
 /// Says what changed. Not part of `pump`, for a test without media needs none of this.
 pub fn Shell.tend_player(mut s: Shell, mut sh: ui.Window, size: ui.Size, now_ns: u64) -> zonda_ui.panels.player.Tended
     needs { player.Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } {
-    // One of them at a time.
-    if s.panels.settings.has_sample() { s.panels.player.pause() }
+    // One of them at a time: unmuting hover pauses an already-playing timeline, while starting timeline play mutes hover.
+    if s.panels.settings.has_sample() || s.panels.media.take_just_unmuted() { s.panels.player.pause() }
+    if s.panels.player.playing { let _ = s.panels.media.mute_hover() }
     let volume = if s.panels.player.is_silent() { 1.0f32 } else { s.panels.player.volume }
     let heard = zonda_ui.panels.settings.tend_sample(mut s.panels.settings, volume, !s.desk.headless)
     let was_playing = s.panels.player.playing
@@ -1086,7 +1108,7 @@ fn Shell.dress(mut s: Shell, mut sh: ui.Window) needs { ui.WindowHost, kit.FontF
 }
 
 /// Whether it is worth looking again soon.
-pub fn Shell.is_busy(s: Shell) -> bool { s.waits_for_answer() || s.dialog is .Some(_) || s.desk.status is .Connecting || s.previews.will_retry() || s.plays_preview() || s.pictures.is_waiting() || s.panels.timeline.has_pending_strip_cache() }
+pub fn Shell.is_busy(s: Shell) -> bool { s.waits_for_answer() || s.dialog is .Some(_) || s.desk.status is .Connecting || s.previews.will_retry() || s.plays_preview() || s.pictures.is_waiting() || s.panels.timeline.has_pending_strip_cache() || s.panels.media.is_hover_busy() }
 
 /// Somebody waits for an answer that comes soon. The connect panel's calls take minutes, for a person has
 /// to sign in, and it looks after them itself.
@@ -1502,6 +1524,7 @@ fn panel_id_name(id: PanelId) -> str {
         .Export => "export"
         .TimeTravel => "time_travel"
         .Providers => "providers"
+        .ExternalMcp => "external_mcp"
         .Generate => "generate"
         .Connect => "connect"
         .Brand => "brand"
@@ -1529,6 +1552,7 @@ priv fn panel_msg_panel(p: PanelMsg) -> str {
         .Export(_) => "export"
         .TimeTravel(_) => "time_travel"
         .Providers(_) => "providers"
+        .ExternalMcp(_) => "external_mcp"
         .Generate(_) => "generate"
         .Connect(_) => "connect"
         .Brand(_) => "brand"

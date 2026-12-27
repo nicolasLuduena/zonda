@@ -3,6 +3,8 @@
 
 #include <limits.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 #define MAX_INVALID 64
 
@@ -47,17 +49,25 @@ static bool find_start(Source *s, enum AVMediaType type) {
     return file < least || to_ticks(file, AV_TIME_BASE_Q, &s->start);
 }
 
-static bool source_init_opened(Source *s, const char *label, enum AVMediaType type, int threads, int r, const char *why) {
+static bool source_init_opened(
+    Source *s, const char *label, enum AVMediaType type, int threads,
+    uint64_t max_pixels, int r, const char *why
+) {
     if (r >= 0 && (s->stream = pick_stream(s->fmt, type)) >= 0) {
         const AVStream *st = s->fmt->streams[s->stream];
         const AVCodec *codec = avcodec_find_decoder(st->codecpar->codec_id);
         s->tb = st->time_base;
         s->dec = avcodec_alloc_context3(codec);
         r = s->dec ? avcodec_parameters_to_context(s->dec, st->codecpar) : AVERROR(ENOMEM);
-        if (r >= 0 && type == AVMEDIA_TYPE_VIDEO) s->dec->thread_count = threads;
+        if (r >= 0 && type == AVMEDIA_TYPE_VIDEO) {
+            s->dec->thread_count = threads;
+            if (max_pixels > 0 && max_pixels <= (uint64_t)INT64_MAX) s->dec->max_pixels = (int64_t)max_pixels;
+        }
         if (r >= 0) r = avcodec_open2(s->dec, codec, NULL);
         if (r >= 0 && type == AVMEDIA_TYPE_AUDIO && (s->dec->sample_rate <= 0 || s->dec->ch_layout.nb_channels <= 0)) r = AVERROR(EINVAL);
         if (r >= 0 && type == AVMEDIA_TYPE_VIDEO && (s->dec->width > MAX_DIM || s->dec->height > MAX_DIM)) r = AVERROR(EINVAL);
+        if (r >= 0 && type == AVMEDIA_TYPE_VIDEO && max_pixels > 0 &&
+            (s->dec->width <= 0 || s->dec->height <= 0 || (uint64_t)s->dec->width * (uint64_t)s->dec->height > max_pixels)) r = AVERROR(EINVAL);
         if (r >= 0 && s->packet && find_start(s, type)) return true;
         if (r >= 0) r = AVERROR(ERANGE);
     }
@@ -67,12 +77,19 @@ static bool source_init_opened(Source *s, const char *label, enum AVMediaType ty
     return false;
 }
 
-bool source_open(Source *s, const char *path, enum AVMediaType type, int threads) {
+bool source_open_bounded(
+    Source *s, const char *path, enum AVMediaType type, int threads,
+    uint64_t max_pixels, const AVIOInterruptCB *interrupt_cb
+) {
     *s = (Source){ .packet = av_packet_alloc(), .gone = s->gone, .who = s->who, .job = s->job };
     zonda_once(&quiet_log_once, quiet_av_log); // like Rust; what matters is printed below
     char why[AV_ERROR_MAX_STRING_SIZE] = "";
-    int r = media_open(&s->fmt, path, why, sizeof(why));
-    return source_init_opened(s, path, type, threads, r, why);
+    int r = media_open_bounded(&s->fmt, path, max_pixels, interrupt_cb, why, sizeof(why));
+    return source_init_opened(s, path, type, threads, max_pixels, r, why);
+}
+
+bool source_open(Source *s, const char *path, enum AVMediaType type, int threads) {
+    return source_open_bounded(s, path, type, threads, 0, NULL);
 }
 
 bool source_open_mem(Source *s, const uint8_t *data, size_t len, enum AVMediaType type, int threads) {
@@ -80,7 +97,7 @@ bool source_open_mem(Source *s, const uint8_t *data, size_t len, enum AVMediaTyp
     zonda_once(&quiet_log_once, quiet_av_log);
     char why[AV_ERROR_MAX_STRING_SIZE] = "";
     int r = media_open_mem(&s->fmt, data, len, why, sizeof(why));
-    return source_init_opened(s, "<memory>", type, threads, r, why);
+    return source_init_opened(s, "<memory>", type, threads, 0, r, why);
 }
 
 bool source_seek(Source *s, int64_t at) {
@@ -226,4 +243,36 @@ void decoding_close(Decoding *d) {
     swr_free(&d->swr);
     av_channel_layout_uninit(&d->layout);
     av_freep(&d->buf);
+}
+
+static bool dominates_matrix(int64_t m0, int64_t m1, int64_t n0, int64_t n1) {
+    int64_t a = llabs(m0), b = llabs(m1), c = llabs(n0), d = llabs(n1);
+    int64_t least = a < b ? a : b, worst = c > d ? c : d;
+    return least > 0 && worst * 64 <= least;
+}
+
+Turned turned_by(const AVStream *st) {
+    const AVPacketSideData *sd = av_packet_side_data_get(
+        st->codecpar->coded_side_data, st->codecpar->nb_coded_side_data, AV_PKT_DATA_DISPLAYMATRIX);
+    int32_t m[5];
+    if (!sd || !sd->data || sd->size < sizeof(m)) return (Turned){ 0 };
+    memcpy(m, sd->data, sizeof(m));
+    if (dominates_matrix(m[0], m[4], m[1], m[3])) return (Turned){ false, m[0] < 0, m[4] < 0 };
+    if (dominates_matrix(m[1], m[3], m[0], m[4])) return (Turned){ true, m[1] < 0, m[3] < 0 };
+    return (Turned){ 0 };
+}
+
+void turn_plane(uint8_t *to, int to_stride, const uint8_t *from, int stride, int w, int h, Turned t) {
+    enum { ROWS = 8 }; // of the source at a time, so that its lines stay in the cache
+    int out_h = t.transpose ? w : h;
+    for (int first = 0; t.transpose && first < h; first += ROWS)
+        for (int y = 0; y < out_h; y++)
+            for (int k = first, x = t.reverse_columns ? w - 1 - y : y; k < h && k < first + ROWS; k++)
+                to[(ptrdiff_t)y * to_stride + (t.reverse_rows ? h - 1 - k : k)] = from[(ptrdiff_t)k * stride + x];
+    for (int y = 0; !t.transpose && y < h; y++) {
+        const uint8_t *row = from + (ptrdiff_t)(t.reverse_rows ? h - 1 - y : y) * stride;
+        uint8_t *out = to + (ptrdiff_t)y * to_stride;
+        if (!t.reverse_columns) memcpy(out, row, (size_t)w);
+        else for (int x = 0; x < w; x++) out[w - 1 - x] = row[x];
+    }
 }

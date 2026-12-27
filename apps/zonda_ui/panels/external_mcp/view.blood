@@ -1,0 +1,207 @@
+/// View for the External MCP Servers section inside Settings → Advanced.
+///
+/// SECURITY INVARIANT: Raw secret values NEVER enter `ui` text buffers, `v.describe`, or
+/// `probe.note`. Every header/env value in the form uses `zonda_ui.secret_box` and every
+/// configured server row displays only `EXTERNAL_MCP_SECRET_MASK`.
+namespace zonda_ui.panels.external_mcp
+
+/// Renders the External MCP Servers section (`w` wide) inside Settings → Advanced.
+pub fn view_section(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, w: f32) {
+    let t = desk.theme
+    let can_submit = desk.is_connected() && !s.model.in_flight
+    v.col(SECTION_KEY, ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_SM }) { mut v =>
+        probe.name(mut v, SECTION_KEY)
+        kit.section_heading(mut v, "external-mcp-heading", desk.say("external-mcp-drawer-title"), "", t) { mut _v => }
+        view_form(mut v, s.model, can_submit, desk, w)
+        if s.model.status_message is .Some(status) {
+            zonda_ui.banner(mut v, "external-mcp-status-banner", .Info, status, w, desk, text_msg)
+        }
+        if s.model.error_message is .Some(err) {
+            zonda_ui.banner(mut v, "external-mcp-error-banner", .Error, err, w, desk, text_msg)
+        }
+        view_list(mut v, s.model, can_submit, desk, w)
+    }
+}
+
+priv fn view_form(mut v: ui.View<Msg>, m: ExternalMcpState, can_submit: bool, desk: zonda_ui.Desk, w: f32) {
+    let t = desk.theme
+    let inner = std.num.max(w - 2.0 * kit.SPACE_MD, 120.0)
+    let card_st = v.style(ui.Style { bg: .Some(t.bg_canvas), radius: kit.RADIUS_CONTROL, pad: ui.Insets.all(kit.SPACE_MD) })
+    let heading = match m.editing_original_name {
+        .Some(orig) => desk.say_about("external-mcp-edit-heading", "name", orig)
+        .None => desk.say("external-mcp-add-heading")
+    }
+    v.col("form", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_SM, style: card_st }) { mut v =>
+        v.text_box("form-heading", heading, .Fill, .Hug, v.style(ui.Style { font: kit.font_ui_medium(), color: .Some(t.text_primary) }))
+        probe.name(mut v, "external-mcp-form-heading")
+
+        // Name + transport kind selector
+        v.row("name-row", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_SM, align: .Center }) { mut v =>
+            let http_label = desk.say("external-mcp-transport-http")
+            let stdio_label = desk.say("external-mcp-transport-stdio")
+            let http_spec = kit.ButtonSpec { kind: if m.transport_kind is .Http { .Primary } else { .Secondary }, size: .Md, in_box: true }
+            let stdio_spec = kit.ButtonSpec { kind: if m.transport_kind is .Stdio { .Primary } else { .Secondary }, size: .Md, in_box: true }
+            v.row("name-wrap", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                kit.text_field(mut v, NAME_INPUT_KEY, desk.say("external-mcp-name-label"), m.name_input, kit.TextFieldSpec {}, t) { move text => Msg.NameInput(move text) }
+                zonda_ui.keep_undo_keys(mut v, Msg.Nothing)
+            }
+            kit.button(mut v, TRANSPORT_HTTP_BTN_KEY, http_label, http_spec, t, Msg.SetTransport(.Http))
+            kit.button(mut v, TRANSPORT_STDIO_BTN_KEY, stdio_label, stdio_spec, t, Msg.SetTransport(.Stdio))
+        }
+
+        // Endpoint (URL for HTTP, command for Stdio)
+        let endpoint_label = desk.say(if m.transport_kind is .Http { "external-mcp-url-label" } else { "external-mcp-command-label" })
+        v.row("endpoint-row", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            kit.text_field(mut v, ENDPOINT_INPUT_KEY, endpoint_label, m.endpoint_input, kit.TextFieldSpec {}, t) { move text => Msg.EndpointInput(move text) }
+            zonda_ui.keep_undo_keys(mut v, Msg.Nothing)
+        }
+
+        // Loopback opt-in (HTTP) or Arguments (Stdio)
+        match m.transport_kind {
+            .Http => {
+                let loop_label = desk.say("external-mcp-loopback-label")
+                v.row("loopback-row", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_SM, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.text_box("loopback-label", loop_label, .Fill, .Hug, v.style(ui.Style { font: kit.font_small(), color: .Some(t.text_secondary) }))
+                    zonda_ui.switch(mut v, LOOPBACK_BTN_KEY, loop_label, zonda_ui.SwitchSpec { checked: m.allow_insecure_loopback }, t, Msg.ToggleLoopback)
+                }
+            },
+            .Stdio => {
+                v.row("args-row", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                    kit.text_field(mut v, ARGS_INPUT_KEY, desk.say("external-mcp-args-label"), m.args_input, kit.TextFieldSpec {}, t) { move text => Msg.ArgsInput(move text) }
+                    zonda_ui.keep_undo_keys(mut v, Msg.Nothing)
+                }
+            },
+        }
+
+        // Multi-secret header/env rows
+        v.col("secrets", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_SM }) { mut v =>
+            for row in m.secret_rows {
+                view_secret_row(mut v, row, can_submit, inner, desk)
+            }
+            v.row("add-secret-row", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                kit.button(mut v, ADD_SECRET_BTN_KEY, desk.say("external-mcp-secret-add-btn"), kit.ButtonSpec { kind: .Quiet, size: .Sm, in_box: true }, t, Msg.AddSecretRow)
+            }
+        }
+
+        // Save / Add + optional Cancel Edit
+        v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_SM, align: .Center }) { mut v =>
+            let save_label = desk.say(if m.is_editing() { "external-mcp-save-btn" } else { "external-mcp-add-btn" })
+            kit.button(mut v, SAVE_BTN_KEY, save_label, kit.ButtonSpec { kind: .Primary, size: .Md, in_box: true, disabled: !can_submit }, t, Msg.Submit)
+            if m.is_editing() {
+                kit.button(mut v, CANCEL_EDIT_BTN_KEY, desk.say("external-mcp-cancel-edit-btn"), kit.ButtonSpec { kind: .Quiet, size: .Md, in_box: true }, t, Msg.CancelEdit)
+            }
+        }
+    }
+}
+
+priv fn view_secret_row(mut v: ui.View<Msg>, row: SecretEntryDraft, can_submit: bool, inner: f32, desk: zonda_ui.Desk) {
+    let t = desk.theme
+    let id = row.id
+    let key_field_id = "external-mcp-secret-key-input-$id"
+    let val_field_id = "external-mcp-secret-value-input-$id"
+    let val_label = desk.say(if row.has_saved_value { "external-mcp-secret-kept-placeholder" } else { "external-mcp-secret-value-label" })
+    let remove_label = desk.say("external-mcp-secret-remove-btn")
+    let remove_spec = kit.ButtonSpec { kind: .Quiet, size: .Sm, in_box: true }
+
+    v.col("secret-$id", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_XS }) { mut v =>
+        v.row("key-row", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_XS, align: .Center }) { mut v =>
+            v.row("key-wrap", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                kit.text_field(mut v, key_field_id, desk.say("external-mcp-secret-key-label"), row.key, kit.TextFieldSpec {}, t) { move text => Msg.SecretKeyInput { id, text: move text } }
+                zonda_ui.keep_undo_keys(mut v, Msg.Nothing)
+            }
+            kit.button(mut v, "btn-external-mcp-secret-remove-$id", remove_label, remove_spec, t, Msg.RemoveSecretRow(id))
+        }
+        v.row("value-row", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_XS, align: .Center }) { mut v =>
+            let room = std.num.max(inner - zonda_ui.secret_buttons_width(mut v, desk, kit.SPACE_XS), 60.0)
+            zonda_ui.secret_box(mut v, val_field_id, val_label, row.value, room, t, Msg.Nothing)
+            v.on_input { move ev =>
+                match zonda_ui.secret_edit(ev) {
+                    .Some(.Nothing) => ui.Reply.Take
+                    .Some(edit) => ui.Reply.Send(Msg.SecretValueEdit { id, edit: move edit })
+                    .None => ui.Reply.Pass
+                }
+            }
+            zonda_ui.secret_buttons(
+                mut v,
+                val_field_id,
+                row.value,
+                kit.ButtonSpec { size: .Lg, in_box: true, disabled: !can_submit },
+                desk,
+                Msg.SecretValueEdit { id, edit: .Paste },
+                Msg.SecretValueEdit { id, edit: .Clear },
+            )
+        }
+    }
+}
+
+priv fn view_list(mut v: ui.View<Msg>, m: ExternalMcpState, can_submit: bool, desk: zonda_ui.Desk, w: f32) {
+    let t = desk.theme
+    if m.servers.is_empty() {
+        v.text_box("external-mcp-empty", desk.say("external-mcp-empty"), .Fill, .Hug, v.style(ui.Style { font: kit.font_small(), color: .Some(t.text_muted), pad: ui.Insets.xy(zonda_ui.WORDS_IN, 0.0) }))
+        probe.name(mut v, "external-mcp-empty")
+        return
+    }
+    v.col(LIST_KEY, ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_SM }) { mut v =>
+        probe.name(mut v, LIST_KEY)
+        for entry in m.servers {
+            view_server_row(mut v, entry, can_submit, desk, w)
+        }
+    }
+}
+
+priv fn view_server_row(mut v: ui.View<Msg>, entry: ExternalMcpServerEntry, can_submit: bool, desk: zonda_ui.Desk, w: f32) {
+    let t = desk.theme
+    let seg = zonda_ui.panels.providers.sanitize_key_segment(entry.name)
+    let row_key = "external-mcp-row-$seg"
+    let edit_key = "external-mcp-edit-$seg"
+    let toggle_key = "external-mcp-toggle-$seg"
+    let remove_key = "external-mcp-remove-$seg"
+    let badge = desk.say(match entry.transport { .Http { .. } => "external-mcp-transport-http", .Stdio { .. } => "external-mcp-transport-stdio" })
+    let endpoint = match entry.transport {
+        .Http { url, .. } => url.clone()
+        .Stdio { command, args, .. } => if args.is_empty() { command.clone() } else { "$command ${format_stdio_args(args)}" }
+    }
+    let secret_keys: Vec<str> = match entry.transport {
+        .Http { headers, .. } => [k.clone() for (k, _) in headers]
+        .Stdio { env, .. } => [k.clone() for (k, _) in env]
+    }
+    let edit_label = desk.say("external-mcp-edit-btn")
+    let toggle_label = desk.say(if entry.enabled { "external-mcp-toggle-enabled" } else { "external-mcp-toggle-disabled" })
+    let remove_label = desk.say("external-mcp-remove-btn")
+    let inner = std.num.max(w - 2.0 * kit.SPACE_MD, 100.0)
+    let row_st = v.style(ui.Style { bg: .Some(t.bg_surface_raised), radius: kit.RADIUS_CONTROL, pad: ui.Insets.all(kit.SPACE_MD) })
+
+    v.col(row_key, ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_XS, style: row_st }) { mut v =>
+        probe.name(mut v, row_key)
+        probe.note(mut v, .Role, "listitem")
+        probe.note(mut v, .Label, entry.name)
+
+        v.row("top", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_SM, align: .Center, justify: .SpaceBetween }) { mut v =>
+            let edit_spec = kit.ButtonSpec { kind: .Quiet, size: .Sm, in_box: true, disabled: !can_submit }
+            let toggle_spec = kit.ButtonSpec { kind: if entry.enabled { .Secondary } else { .Quiet }, size: .Sm, in_box: true, disabled: !can_submit }
+            let remove_spec = kit.ButtonSpec { kind: .Danger, size: .Sm, in_box: true, disabled: !can_submit }
+            let actions_w = kit.button_width(mut v, edit_label, edit_spec)
+                + kit.button_width(mut v, toggle_label, toggle_spec)
+                + kit.button_width(mut v, remove_label, remove_spec)
+                + 2.0 * kit.SPACE_XS
+            let badge_w = kit.badge_width(mut v, badge) + kit.SPACE_XS
+            let name_room = std.num.max(inner - actions_w - badge_w - kit.SPACE_SM, 40.0)
+            v.row("head", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_XS, align: .Center }) { mut v =>
+                zonda_ui.line(mut v, "external-mcp-name-$seg", entry.name, kit.font_ui_medium(), t.text_primary, name_room)
+                kit.badge(mut v, "external-mcp-badge-$seg", badge, .Neutral, t)
+            }
+            v.row("actions", ui.Box { w: .Hug, h: .Hug, gap: kit.SPACE_XS, align: .Center }) { mut v =>
+                kit.button(mut v, edit_key, edit_label, edit_spec, t, Msg.BeginEdit(entry.name.clone()))
+                kit.button(mut v, toggle_key, toggle_label, toggle_spec, t, Msg.ToggleServer { name: entry.name.clone(), enabled: !entry.enabled })
+                kit.button(mut v, remove_key, remove_label, remove_spec, t, Msg.DeleteServer(entry.name.clone()))
+            }
+        }
+        zonda_ui.line(mut v, "external-mcp-endpoint-$seg", endpoint, kit.numbers(kit.TYPE_SMALL_PT), t.text_secondary, inner)
+        for i in 0..secret_keys.len() {
+            let sk = secret_keys[i]
+            let sname = "external-mcp-secret-$seg-$i"
+            zonda_ui.line(mut v, sname, "$sk: $EXTERNAL_MCP_SECRET_MASK", kit.numbers(kit.TYPE_TINY_PT), t.text_muted, inner)
+            probe.name(mut v, sname)
+        }
+    }
+}

@@ -1,0 +1,432 @@
+/// Live integration, security, adversarial survival, secret redaction, and Turn Undo tests
+/// for the experimental Code Mode MCP surface.
+namespace zondad
+
+fn cm_daemon_bin() -> str needs { std.sys.Env, std.sys.Fs } {
+    let from_env = std.sys.Env.var("ZONDA_DAEMON_BIN") ?? ""
+    if from_env != "" { return from_env }
+    if std.sys.Fs.exists("out/zondad") ?? false {
+        return std.sys.Fs.resolve("out/zondad") ?? ""
+    }
+    ""
+}
+
+fn cm_mock_acp_bin() -> str needs { std.sys.Env, std.sys.Fs } {
+    let from_env = std.sys.Env.var("ZONDA_MOCK_ACP_BIN") ?? ""
+    if from_env != "" { return from_env }
+    if std.sys.Fs.exists("out/zonda-mock-acp") ?? false {
+        return std.sys.Fs.resolve("out/zonda-mock-acp") ?? ""
+    }
+    ""
+}
+
+fn cm_mcp_post(door: OwnDoor, body: str, limit_ms: u64 = 15_000) -> (u16, str) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Unanswered } {
+    let (status, raw) = door.post(MCP_PATH, body, limit_ms)?
+    (status, std.text.from_utf8_lossy(raw.view_of()))
+}
+
+fn cm_make_overflow_project(root: str, name: str) -> str needs { std.sys.Fs } fails { EditError, std.sys.IoError } {
+    let folder = init_project_in(root, name, NOW)?.folder
+    let pages: Vec<str> = []
+    for i in 0..3u64 {
+        let style = "{\"font_family\":\"Liberation Sans\",\"font_size\":40.0,\"font_weight\":400,\"color\":{\"r\":1.0,\"g\":1.0,\"b\":1.0,\"a\":1.0},\"alignment\":\"left\",\"max_width\":900.0}"
+        // x=400 with left alignment puts the text at -50 (out_of_bounds on every page).
+        let place = "{\"x\":400.0,\"y\":500.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0}"
+        let layer = "{\"id\":\"l${i}\",\"name\":\"Title ${i}\",\"visible\":true,\"opacity\":1.0,\"transform\":${place},\"content\":{\"kind\":\"text\",\"text\":\"Slide ${i} headline\",\"language\":\"en\",\"style\":${style}}}"
+        pages.push("{\"id\":\"p${i}\",\"name\":\"Page ${i}\",\"width\":1000,\"height\":1000,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"layers\":[${layer}]}")
+    }
+    let key = try { zonda.presets.composition_preset_ext_key("c")? } catch { e => fail EditError.Chat(.HostRejected { reason: e.message() }) }
+    let zones = "{\"action_safe\":{\"x\":0.05,\"y\":0.05,\"width\":0.9,\"height\":0.9},\"title_safe\":{\"x\":0.1,\"y\":0.1,\"width\":0.8,\"height\":0.8}}"
+    let preset = "{\"preset_id\":\"square\",\"plugin_id\":\"acme.square\",\"name\":\"Square\",\"aspect_ratio\":\"1:1\",\"width\":1000,\"height\":1000,\"platforms\":[\"Web\"],\"export_defaults\":{\"format\":\"png\",\"frame_rate\":{\"num\":30,\"den\":1}},\"safe_zones\":${zones}}"
+    let text = "{\"schema_version\":1,\"title\":\"Carousel\",\"created_at\":\"${NOW}\",\"updated_at\":\"${NOW}\",\"media\":{},\"compositions\":{\"c\":{\"id\":\"c\",\"name\":\"C\",\"body\":{\"kind\":\"static\",\"pages\":[${std.text.join(pages, ",")}]}}},\"deliverables\":{\"d\":{\"id\":\"d\",\"name\":\"D\",\"composition_id\":\"c\",\"format\":\"png\",\"width\":1000,\"height\":1000}},\"ext\":{${quoted(key)}:${preset}}}"
+    std.sys.write_text(std.path.join(folder, "zonda.json"), text)?
+    folder
+}
+
+test "code mode is off by default and exposes only execute when enabled" {
+    provide { Machine } {
+        let td = std.test.TempDir.with_prefix("zondad_cm_triage_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let proj_a = std.path.join(root, "a")
+        let proj_b = std.path.join(root, "b")
+        std.sys.Fs.make_dir_all(proj_a)?
+        std.sys.Fs.make_dir_all(proj_b)?
+
+        // Off by default: 43 tools listed and `execute` refused as unknown.
+        let list_off = rpc("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}", .Owner)
+        assert list_off.len() > 45_000
+        assert !list_off.contains("\"name\":\"execute\"")
+        let call_off = rpc(call_text("execute", "{\"project_dir\":${quoted(proj_a)},\"code\":\"return 1\"}"), .Owner)
+        assert call_off.contains("unknown MCP tool `execute`")
+
+        // Enabled: only `execute` listed (< 1 KB), valid call routes to Sorted.CodeMode.
+        let list_on = match sort_call(std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"), .Owner, no_settings(), true) {
+            .Answered { reply } => reply.body,
+            _ => "",
+        }
+        assert list_on.len() < 1_000
+        assert list_on.contains("\"name\":\"execute\"")
+        assert !list_on.contains("\"name\":\"inspect_project\"")
+
+        let ok_call = sort_call(
+            std.bytes.of_str(call_text("execute", "{\"project_dir\":${quoted(proj_a)},\"code\":\"return 42\"}")),
+            .Owner,
+            no_settings(),
+            true,
+        )
+        assert ok_call is .CodeMode { .. }
+
+        // Session-scoped Agent caller cannot target a foreign project_dir.
+        let agent = Caller.Agent { project: proj_a.clone(), room: 1 }
+        let cross = sort_call(
+            std.bytes.of_str(call_text("execute", "{\"project_dir\":${quoted(proj_b)},\"code\":\"return 1\"}")),
+            agent,
+            no_settings(),
+            true,
+        )
+        let .Answered { reply: cross_reply } = cross else { assert false; return }
+        assert cross_reply.body.contains("\"isError\":true")
+        assert cross_reply.body.contains("scoped strictly to its bound Project")
+    }
+}
+
+test "encode_tool_result_line degrades gracefully when JSON escaping expands past MAX_WIRE_LINE_BYTES" {
+    // 300 KiB of quotes is well under MAX_WIRE_LINE_BYTES (512 KiB) raw, but double-escaping
+    // inside `HelperToolResult.payload_json` expands it past 600 KiB.
+    let raw_quotes = std.text.repeat("\"", 300_000)
+    let raw = zonda.code_mode.HelperToolResult { seq: 7, ok: true, payload_json: raw_quotes }
+    let line = encode_tool_result_line(raw, "inspect_project")
+    assert line.len() <= zonda.code_mode.MAX_WIRE_LINE_BYTES
+    let trimmed = "${line.trim()}"
+    let decoded = zonda.code_mode.decode_helper_tool_result(trimmed)
+    let .Ok(res) = decoded else { assert false; return }
+    assert res.seq == 7 && !res.ok && res.payload_json.contains("exceeds wire limit")
+}
+
+test "code mode survives helper crash, malformed helper output, kill timeout, and accepts 20s timeout_ms" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("zondad_cm_crash_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let sleeper = std.path.join(root, "hang.sh")
+        let junk = std.path.join(root, "junk.sh")
+        std.sys.write_text(sleeper, "#!/bin/sh\nsleep 30\n")?
+        std.sys.write_text(junk, "#!/bin/sh\necho 'not-valid-json'\n")?
+        let cm1 = std.sys.command("chmod"); cm1.args = ["+x", sleeper.clone()]
+        assert std.sys.Process.run_status(cm1)?.status is .Code { code: 0 }
+        let cm2 = std.sys.command("chmod"); cm2.args = ["+x", junk.clone()]
+        assert std.sys.Process.run_status(cm2)?.status is .Code { code: 0 }
+
+        let dummy_door = OwnDoor { port: 1, addr: std.sys.SocketAddr.localhost(1), token: "deadbeef" }
+
+        // 1. Helper crashes immediately (/bin/false)
+        let crash_reply = run_code_mode_job(CodeModeJob {
+            who: 1,
+            call_id: "1",
+            code: "return 1",
+            project: root.clone(),
+            agent: "",
+            limits: zonda.code_mode.SandboxLimits.standard(),
+            secrets: [],
+            helper_bin: "/bin/false",
+            own: dummy_door.clone(),
+        }, dummy_door)
+        assert crash_reply.body.contains("\"isError\":true")
+        assert crash_reply.body.contains("terminated unexpectedly")
+
+        // 2. Helper emits malformed wire output
+        let junk_reply = run_code_mode_job(CodeModeJob {
+            who: 2,
+            call_id: "2",
+            code: "return 1",
+            project: root.clone(),
+            agent: "",
+            limits: zonda.code_mode.SandboxLimits.standard(),
+            secrets: [],
+            helper_bin: junk,
+            own: dummy_door.clone(),
+        }, dummy_door)
+        assert junk_reply.body.contains("\"isError\":true")
+        assert junk_reply.body.contains("protocol error")
+
+        // 3. Hanging helper is killed cleanly at wall-clock deadline
+        let fast_limits = zonda.code_mode.SandboxLimits.standard()
+        fast_limits.timeout_ms = 150
+        let t0 = std.sys.Clock.now()
+        let timeout_reply = run_code_mode_job(CodeModeJob {
+            who: 3,
+            call_id: "3",
+            code: "return 1",
+            project: root.clone(),
+            agent: "",
+            limits: fast_limits,
+            secrets: [],
+            helper_bin: sleeper,
+            own: dummy_door.clone(),
+        }, dummy_door)
+        let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000
+        assert timeout_reply.body.contains("\"isError\":true")
+        assert timeout_reply.body.contains("timed out")
+        assert elapsed_ms < 2_500
+
+        // 4. Valid timeout_ms above 10_000 (20_000 <= HARD_MAX_TIMEOUT_MS) does not fail with EPERM
+        let zondad = cm_daemon_bin()
+        if zondad != "" {
+            let long_limits = zonda.code_mode.SandboxLimits.standard()
+            long_limits.timeout_ms = 20_000
+            let long_reply = run_code_mode_job(CodeModeJob {
+                who: 4,
+                call_id: "4",
+                code: "return 123",
+                project: root.clone(),
+                agent: "",
+                limits: long_limits,
+                secrets: [],
+                helper_bin: zondad,
+                own: dummy_door.clone(),
+            }, dummy_door)
+            assert long_reply.body.contains("\"isError\":false")
+            assert long_reply.body.contains("\"value\":123")
+        }
+    }
+}
+
+test "live zondad --code-mode fixes multi-page layout issues in one turn without edit-slot deadlock" {
+    provide { std.sys.Host } {
+        let zondad = cm_daemon_bin()
+        if zondad == "" { std.sys.Stdio.eprintln("skipped, no zondad: build out/zondad or set ZONDA_DAEMON_BIN"); return }
+        let td = std.test.TempDir.with_prefix("zondad_cm_live_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let project = cm_make_overflow_project(root, "carousel")?
+
+        let cmd = std.sys.command(zondad)
+        cmd.args = ["--runtime-dir", "${root}/run", "--config-dir", "${root}/cfg", "--projects-dir", "${root}/projects", "--code-mode"]
+        cmd.env = .Some(["HOME=${root}"])
+        let daemon = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
+        defer { std.sys.IoChild.abort(move daemon) }
+        let door = film_door("${root}/run/daemon.json")?
+
+        // Confirm tools/list exposes only `execute`
+        let (ls_status, ls_body) = cm_mcp_post(door, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")?
+        assert ls_status == 200
+        assert ls_body.contains("\"name\":\"execute\"")
+        assert !ls_body.contains("\"name\":\"dispatch_transaction\"")
+
+        // One single `execute` script discovers tools, inspects project, diagnoses all 3 pages,
+        // patches every page in one batched transaction, re-checks diagnostics, and renders page 0.
+        let script = r"
+local found_diag = search('layout')
+assert(#found_diag >= 1 and found_diag[1].name == 'inspect_layout_diagnostics')
+local found_tx = search('transaction')
+assert(#found_tx >= 1)
+
+local proj = tools.inspect_project({ sections = { 'compositions', 'deliverables' } })
+local pages = proj.project.compositions.c.body.pages
+local commands = {}
+local before_issues = 0
+for idx = 0, #pages - 1 do
+    local diag = tools.inspect_layout_diagnostics({ deliverable_id = 'd', page_index = idx })
+    if diag.total_count > 0 then
+        before_issues = before_issues + diag.total_count
+        local page = pages[idx + 1]
+        local layer = page.layers[1]
+        table.insert(commands, {
+            type = 'update_layer',
+            composition_id = 'c',
+            page_id = page.id,
+            layer_id = layer.id,
+            transform = { x = 500.0, y = 500.0, scale_x = 1.0, scale_y = 1.0, rotation_deg = 0.0 },
+            content = {
+                kind = 'text',
+                text = layer.content.text,
+                language = 'en',
+                style = {
+                    font_family = 'Liberation Sans',
+                    font_size = 40.0,
+                    font_weight = 400,
+                    color = { r = 1.0, g = 1.0, b = 1.0, a = 1.0 },
+                    alignment = 'center',
+                    max_width = 900.0,
+                },
+            },
+        })
+    end
+end
+
+local commit = tools.dispatch_transaction({
+    transaction = { label = 'fix all page bounds', commands = commands },
+})
+
+local after_issues = 0
+for idx = 0, #pages - 1 do
+    local diag = tools.inspect_layout_diagnostics({ deliverable_id = 'd', page_index = idx })
+    after_issues = after_issues + diag.total_count
+end
+
+local frame = tools.render_frame({ deliverable_id = 'd', page_index = 0 })
+print('fixed ' .. #commands .. ' pages')
+return {
+    pages = #pages,
+    before_issues = before_issues,
+    fixed_pages = #commands,
+    after_issues = after_issues,
+    revision = commit.revision,
+    has_qa_png = type(frame.output_path) == 'string' and #frame.output_path > 0 and frame.png_bytes > 0,
+}
+"
+        let req = call_text("execute", "{\"project_dir\":${quoted(project)},\"code\":${std.json.encode(script)}}")
+        let (status, body) = cm_mcp_post(door, req, 20_000)?
+        assert status == 200
+        assert body.contains("\"isError\":false")
+        assert body.contains("\"pages\":3")
+        assert body.contains("\"before_issues\":9")
+        assert body.contains("\"fixed_pages\":3")
+        assert body.contains("\"after_issues\":0")
+        assert body.contains("\"revision\":1")
+        assert body.contains("\"has_qa_png\":true")
+        assert body.contains("\"tool_calls\":9")
+    }
+}
+
+test "live zondad --code-mode survives adversarial scripts, blocks host escape, and scrubs multi-line and padded secrets" {
+    provide { std.sys.Host } {
+        let zondad = cm_daemon_bin()
+        if zondad == "" { std.sys.Stdio.eprintln("skipped, no zondad: build out/zondad or set ZONDA_DAEMON_BIN"); return }
+        let td = std.test.TempDir.with_prefix("zondad_cm_adv_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let project = cm_make_overflow_project(root, "adv")?
+
+        let cmd = std.sys.command(zondad)
+        cmd.args = ["--runtime-dir", "${root}/run", "--config-dir", "${root}/cfg", "--projects-dir", "${root}/projects", "--code-mode"]
+        cmd.env = .Some(["HOME=${root}"])
+        let daemon = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
+        defer { std.sys.IoChild.abort(move daemon) }
+        let door = film_door("${root}/run/daemon.json")?
+
+        // Store single-line, multi-line, and whitespace-padded secrets.
+        let secret = "sk-zonda-codemode-secret-99887766"
+        let inner_line = "PRIVATE-KEY-INNER-LINE-44556677"
+        let multiline = "-----BEGIN TEST KEY-----\n${inner_line}\n-----END TEST KEY-----"
+        let padded_core = "sk-padded-secret-11223344"
+        let padded = "  ${padded_core}  "
+        assert door.post("/v1/secrets/set", "{\"key\":\"OPENAI_API_KEY\",\"value\":${quoted(secret)}}", 5_000)?.0 == 200
+        assert door.post("/v1/secrets/set", "{\"key\":\"SIGNING_PEM\",\"value\":${quoted(multiline)}}", 5_000)?.0 == 200
+        assert door.post("/v1/secrets/set", "{\"key\":\"PADDED_TOKEN\",\"value\":${quoted(padded)}}", 5_000)?.0 == 200
+
+        // 1. Endless loop
+        let (st1, b1) = cm_mcp_post(door, call_text("execute", "{\"project_dir\":${quoted(project)},\"code\":\"while true do end\"}"), 10_000)?
+        assert st1 == 200 && b1.contains("\"isError\":true") && b1.contains("Limit")
+
+        // 2. Huge string bomb
+        let (st2, b2) = cm_mcp_post(door, call_text("execute", "{\"project_dir\":${quoted(project)},\"code\":\"local s='a' for i=1,30 do s=s..s end return #s\"}"), 10_000)?
+        assert st2 == 200 && b2.contains("\"isError\":true") && b2.contains("Limit")
+
+        // 3. Memory / table bomb
+        let (st3, b3) = cm_mcp_post(door, call_text("execute", "{\"project_dir\":${quoted(project)},\"code\":\"local a={} for i=1,100000 do a[i]={x='0123456789abcdef'..i} end return #a\"}"), 10_000)?
+        assert st3 == 200 && b3.contains("\"isError\":true") && b3.contains("Limit")
+
+        // 4. Host escape check: no os, io, debug, package, loadfile, dofile, require
+        let (st4, b4) = cm_mcp_post(door, call_text("execute", "{\"project_dir\":${quoted(project)},\"code\":\"return { os=type(os), io=type(io), debug=type(debug), pkg=type(package), load=type(loadfile), req=type(require) }\"}"), 10_000)?
+        assert st4 == 200 && b4.contains("\"isError\":false")
+        assert b4.contains("\"os\":\"nil\"") && b4.contains("\"io\":\"nil\"") && b4.contains("\"debug\":\"nil\"")
+
+        // 5. Disallowed tool refused
+        let (st5, b5) = cm_mcp_post(door, call_text("execute", "{\"project_dir\":${quoted(project)},\"code\":\"return tools.delete_project({project_dir='/tmp',confirm_title='x'})\"}"), 10_000)?
+        assert st5 == 200 && b5.contains("\"isError\":true") && b5.contains("not permitted in Code Mode")
+
+        // 6. Secret redaction in return value, logs, and errors (including inner lines & trimmed forms)
+        let echo_code = "print('log:' .. '${secret} ' .. '${inner_line} ' .. '${padded_core}') return { s = '${secret}', m = '${inner_line}', p = '${padded_core}' }"
+        let (st6, b6) = cm_mcp_post(door, call_text("execute", "{\"project_dir\":${quoted(project)},\"code\":${std.json.encode(echo_code)}}"), 10_000)?
+        assert st6 == 200 && b6.contains("\"isError\":false")
+        assert !b6.contains(secret) && !b6.contains(inner_line) && !b6.contains(padded_core)
+        assert b6.contains("[REDACTED]")
+
+        let err_code = "error('boom ${secret} ${inner_line} ${padded_core}')"
+        let (st7, b7) = cm_mcp_post(door, call_text("execute", "{\"project_dir\":${quoted(project)},\"code\":${std.json.encode(err_code)}}"), 10_000)?
+        assert st7 == 200 && b7.contains("\"isError\":true")
+        assert !b7.contains(secret) && !b7.contains(inner_line) && !b7.contains(padded_core)
+        assert b7.contains("[REDACTED]")
+
+        // Daemon is still completely healthy after all adversarial runs!
+        let (st8, b8) = cm_mcp_post(door, call_text("execute", "{\"project_dir\":${quoted(project)},\"code\":\"return tools.inspect_project({}).revision\"}"), 10_000)?
+        assert st8 == 200 && b8.contains("\"isError\":false") && b8.contains("\"value\":0")
+    }
+}
+
+/// Polls `project`'s saved title until it matches `wanted`.
+fn wait_project_title(project: str, wanted: str) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    for _ in 0..200 {
+        if (try saved_project(project)) is .Ok(p) && p.title == wanted {
+            return true
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    false
+}
+
+/// Polls `/v1/chats/undo-turn` past 409 (turn still running) until the turn ends.
+fn wait_turn_undo(door: OwnDoor, body: str) -> u16 needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Unanswered } {
+    for _ in 0..200 {
+        let (st, _) = door.post("/v1/chats/undo-turn", body, 5_000)?
+        if st != 409u16 {
+            return st
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    409u16
+}
+
+test "live zondad --code-mode enforces Agent scope and Turn Undo reverts all script edits" {
+    provide { std.sys.Host } {
+        let zondad = cm_daemon_bin()
+        let mock_acp = cm_mock_acp_bin()
+        if zondad == "" || mock_acp == "" {
+            std.sys.Stdio.eprintln("skipped, need zondad and mock_acp: build out/zondad and out/zonda-mock-acp")
+            return
+        }
+        let td = std.test.TempDir.with_prefix("zondad_cm_live_undo_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let project = cm_make_overflow_project(root, "undo-live")?
+        let foreign = cm_make_overflow_project(root, "foreign-proj")?
+
+        let cmd = std.sys.command(zondad)
+        cmd.args = ["--runtime-dir", "${root}/run", "--config-dir", "${root}/cfg", "--projects-dir", "${root}/projects", "--code-mode"]
+        cmd.env = .Some(["HOME=${root}"])
+        let daemon = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
+        defer { std.sys.IoChild.abort(move daemon) }
+        let door = film_door("${root}/run/daemon.json")?
+
+        // Lua script run by the real session-scoped mock ACP agent in ONE `execute` call:
+        // 1) Verifies cross-project access via OwnDoor + zonda-agent is rejected.
+        // 2) Applies TWO separate dispatch_transaction mutations on the bound project.
+        let lua_code = "local ok_other = pcall(function() return tools.inspect_project({ project_dir = ${std.json.encode(foreign)} }) end)\nassert(not ok_other, 'foreign project must be refused')\nlocal r1 = tools.dispatch_transaction({ transaction = { label = 'step 1', commands = { { type = 'set_project_title', title = 'After Step 1' } } } })\nlocal r2 = tools.dispatch_transaction({ transaction = { label = 'step 2', commands = { { type = 'set_project_title', title = 'After Step 2' } } } })\nreturn { rev1 = r1.revision, rev2 = r2.revision }"
+        let script_path = std.path.join(root, "cm-turn.json")
+        let mock_script = "{\"steps\":[{\"id\":\"cm-exec\",\"title\":\"Run Code Mode\",\"kind\":\"edit\",\"tool\":\"execute\",\"arguments\":{\"code\":${std.json.encode(lua_code)}}}]}"
+        std.sys.write_text(script_path, mock_script)?
+
+        // Start a real chat session with mock_acp bound to `project`
+        let start_body = "{\"project_dir\":${quoted(project)},\"profile\":\"mock\",\"program\":${quoted(mock_acp)},\"args\":[\"--script\",${quoted(script_path)}]}"
+        let (st_start, raw_start) = door.post("/v1/chats/start", start_body, 10_000)?
+        assert st_start == 200
+        let thread_id = there(json_of(raw_start)?.get("thread")?.get("id")?.as_str())?
+
+        // Trigger the turn: mock_acp calls `execute` over real `/v1/mcp` with its session token
+        let prompt_body = "{\"project_dir\":${quoted(project)},\"thread_id\":${quoted(thread_id)},\"prompt\":\"[mcp-script] run code mode\"}"
+        let (st_prompt, raw_prompt) = door.post("/v1/chats/prompt", prompt_body, 10_000)?
+        assert st_prompt == 200
+        let turn_id = there(json_of(raw_prompt)?.get("turn_id")?.as_str())?
+
+        // Wait for both transactions from inside `execute` to commit
+        assert wait_project_title(project, "After Step 2")
+
+        // Call real `/v1/chats/undo-turn` (waiting past 409 while the turn finishes)
+        let undo_body = "{\"project_dir\":${quoted(project)},\"thread_id\":${quoted(thread_id)},\"turn_id\":${quoted(turn_id)}}"
+        assert wait_turn_undo(door, undo_body)? == 200
+        // Single Turn Undo cleanly reverted BOTH bridged transactions back to original title!
+        assert saved_project(project)?.title == "Carousel"
+    }
+}
