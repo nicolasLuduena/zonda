@@ -169,6 +169,9 @@ def compute_affected_jobs(
 
         if path.startswith(".github/"):
             result["workflows"] = True
+            if path == ".github/workflows/release-bundle.yml":
+                # ReleaseWorkflowHardeningTests and test_sign_update_manifest run under tools-and-scripts (programs).
+                result["programs"] = True
             if any(p.search(path) for p in LINUX_SETUP_PATTERNS):
                 for job in LINUX_ALL_JOBS:
                     result[job] = True

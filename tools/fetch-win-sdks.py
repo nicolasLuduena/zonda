@@ -187,6 +187,7 @@ def generate_def_from_dll(
         [str(tool), "--coff-exports", str(dll_path)],
         capture_output=True,
         text=True,
+        timeout=60,
     )
     if res.returncode != 0:
         die(
@@ -224,7 +225,7 @@ def build_short_import_lib(
             "-l",
             str(tmp_path),
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
         if res.returncode != 0 or not tmp_path.is_file() or tmp_path.stat().st_size == 0:
             die(
                 f"llvm-dlltool failed for {dll_name} ({res.returncode}): "
@@ -290,7 +291,6 @@ def ensure_ffmpeg_import_libs(ffmpeg_dir: Path) -> dict[str, Path]:
     bin_dir = ffmpeg_dir / "bin"
     lib_dir = ffmpeg_dir / "lib"
     stamp_file = ffmpeg_dir / ".shortlib.stamp"
-    want_stamp = f"{SHORTLIB_STAMP_VERSION}|{_read_sdk_stamp(ffmpeg_dir)}"
 
     discovered_dlls: dict[str, Path] = {}
     for base in ALL_FFMPEG_BASES:
@@ -303,6 +303,9 @@ def ensure_ffmpeg_import_libs(ffmpeg_dir: Path) -> dict[str, Path]:
             f"missing required FFmpeg runtime DLL(s) in {bin_dir}: "
             f"{', '.join(f'{b}-*.dll' for b in missing_req)}"
         )
+
+    dll_sig = ",".join(sorted(p.name for p in discovered_dlls.values()))
+    want_stamp = f"{SHORTLIB_STAMP_VERSION}|{_read_sdk_stamp(ffmpeg_dir)}|{dll_sig}"
 
     if (
         stamp_file.is_file()
@@ -346,11 +349,12 @@ def ensure_ffmpeg_import_libs(ffmpeg_dir: Path) -> dict[str, Path]:
 def ensure_libcurl_import_lib(curl_dir: Path) -> Path:
     lib_out = curl_dir / "lib" / "libcurl.lib"
     stamp_file = curl_dir / ".shortlib.stamp"
-    want_stamp = f"{SHORTLIB_STAMP_VERSION}|{_read_sdk_stamp(curl_dir)}"
 
     dll_file = _find_matching_dll(curl_dir / "bin", "libcurl")
     if dll_file is None:
         die(f"missing libcurl*.dll in {curl_dir / 'bin'}")
+
+    want_stamp = f"{SHORTLIB_STAMP_VERSION}|{_read_sdk_stamp(curl_dir)}|{dll_file.name}"
 
     if (
         lib_out.is_file()

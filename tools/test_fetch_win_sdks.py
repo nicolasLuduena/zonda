@@ -115,8 +115,9 @@ class FetchWinSdksTests(unittest.TestCase):
         fake_readobj = self.tmp / "llvm-readobj"
         fake_readobj.write_bytes(b"")
 
-        def fake_run(cmd, capture_output=True, text=True):
+        def fake_run(cmd, capture_output=True, text=True, timeout=None):
             self.assertEqual(cmd, [str(fake_readobj), "--coff-exports", str(dll)])
+            self.assertEqual(timeout, 60)
             return subprocess.CompletedProcess(cmd, 0, stdout=SAMPLE_COFF_EXPORTS, stderr="")
 
         with mock.patch.object(win_sdks.subprocess, "run", side_effect=fake_run):
@@ -151,7 +152,8 @@ class FetchWinSdksTests(unittest.TestCase):
         fake_dlltool.write_bytes(b"")
         invocations: list[list[str]] = []
 
-        def fake_run(cmd, capture_output=True, text=True):
+        def fake_run(cmd, capture_output=True, text=True, timeout=None):
+            self.assertEqual(timeout, 60)
             invocations.append(list(cmd))
             out_idx = cmd.index("-l") + 1
             pathlib.Path(cmd[out_idx]).write_bytes(b"!<arch>\nshort-import-lib")
@@ -181,6 +183,18 @@ class FetchWinSdksTests(unittest.TestCase):
             self.assertEqual(libs2, libs)
             self.assertEqual(invocations, [])
 
+            # Upgrading a DLL SONAME (avcodec-63.dll -> avcodec-64.dll) without changing .sha256
+            # must invalidate .shortlib.stamp and regenerate avcodec.lib with -D avcodec-64.dll.
+            (ff / "bin" / "avcodec-63.dll").unlink()
+            (ff / "lib" / "avcodec-63.def").unlink()
+            (ff / "bin" / "avcodec-64.dll").write_bytes(b"MZ-fake-dll-64")
+            (ff / "lib" / "avcodec-64.def").write_text("EXPORTS\n    avcodec_version\n", encoding="utf-8")
+            win_sdks.ensure_ffmpeg_import_libs(ff)
+            self.assertEqual(len(invocations), 5)
+            dll_args = [cmd[cmd.index("-D") + 1] for cmd in invocations]
+            self.assertIn("avcodec-64.dll", dll_args)
+            self.assertNotIn("avcodec-63.dll", dll_args)
+
     def test_ensure_ffmpeg_import_libs_synthesizes_defs_via_readobj_when_missing(self) -> None:
         ff = self._make_fake_ffmpeg_dir(with_defs=False)
         fake_dlltool = self.tmp / "llvm-dlltool"
@@ -190,7 +204,8 @@ class FetchWinSdksTests(unittest.TestCase):
         readobj_calls: list[str] = []
         dlltool_calls: list[str] = []
 
-        def fake_run(cmd, capture_output=True, text=True):
+        def fake_run(cmd, capture_output=True, text=True, timeout=None):
+            self.assertEqual(timeout, 60)
             if cmd[0] == str(fake_readobj):
                 self.assertEqual(cmd[1], "--coff-exports")
                 dll_name = pathlib.Path(cmd[2]).name
@@ -234,7 +249,8 @@ class FetchWinSdksTests(unittest.TestCase):
                 )
                 seen_readobj = []
 
-                def fake_run(cmd, capture_output=True, text=True):
+                def fake_run(cmd, capture_output=True, text=True, timeout=None):
+                    self.assertEqual(timeout, 60)
                     if cmd[0] == str(fake_readobj):
                         seen_readobj.append(cmd)
                         return subprocess.CompletedProcess(
@@ -283,7 +299,8 @@ class FetchWinSdksTests(unittest.TestCase):
         fake_dlltool.write_bytes(b"")
         gh_env = self.tmp / "github.env"
 
-        def fake_run(cmd, capture_output=True, text=True):
+        def fake_run(cmd, capture_output=True, text=True, timeout=None):
+            self.assertEqual(timeout, 60)
             pathlib.Path(cmd[cmd.index("-l") + 1]).write_bytes(b"!<arch>\nshort")
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 

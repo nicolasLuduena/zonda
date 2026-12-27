@@ -7,13 +7,16 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import pathlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import unittest
@@ -25,9 +28,12 @@ STAGE_BUNDLE = REPO / "packaging" / "linux" / "stage-bundle.sh"
 BUILD_APPIMAGE = REPO / "packaging" / "linux" / "build-appimage.sh"
 VERIFY_REPRO = REPO / "packaging" / "linux" / "verify-reproducible.sh"
 VERIFY_TREE = REPO / "packaging" / "linux" / "verify-bundle-tree.sh"
+MACOS_SIGN_BUNDLE = REPO / "packaging" / "macos" / "sign-bundle.sh"
+MACOS_SAFE_EXTRACT = REPO / "packaging" / "macos" / "safe-extract-archive.py"
 WIN_STAGE_BUNDLE = REPO / "packaging" / "windows" / "stage-bundle.py"
 WIN_VERIFY_DELAYLOAD = REPO / "packaging" / "windows" / "verify-delayload.py"
 RELEASE_WORKFLOW = REPO / ".github" / "workflows" / "release-bundle.yml"
+CI_WORKFLOW = REPO / ".github" / "workflows" / "ci.yml"
 FETCH_WIN_SDKS_TEST = REPO / "tools" / "test_fetch_win_sdks.py"
 
 
@@ -1035,6 +1041,195 @@ exit 1
         self.assertNotEqual(res_evil.returncode, 0)
         self.assertIn("traversal", res_evil.stderr.lower())
 
+        # --from-archive handles Windows backslash directory entries (`bin\`) cleanly.
+        win_slash_zip = self.tmp / "win-backslash.zip"
+        with zipfile.ZipFile(win_slash_zip, "w") as zf:
+            zf.writestr(zipfile.ZipInfo("bin\\"), b"")
+            zf.writestr(zipfile.ZipInfo("share\\doc\\zonda-ui\\"), b"")
+            for name in ("zonda-ui.exe", "zondad.exe", "zonda.exe"):
+                zf.writestr(f"bin\\{name}", b"MZ-fake-" + name.encode("ascii"))
+            for dll in (
+                "avcodec-63.dll",
+                "avformat-63.dll",
+                "avutil-61.dll",
+                "swscale-10.dll",
+                "swresample-7.dll",
+                "libcurl-x64.dll",
+            ):
+                zf.writestr(f"bin\\{dll}", b"MZ-fake-dll")
+            zf.writestr("share\\doc\\zonda-ui\\LICENSE", "MIT\n")
+        res_backslash = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(WIN_STAGE_BUNDLE),
+                "--from-archive",
+                str(win_slash_zip),
+                "--stage-dir",
+                str(self.tmp / "stage-backslash"),
+                "--no-smoke",
+                "--archive",
+                str(self.tmp / "repacked-backslash.zip"),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_backslash.returncode, 0, res_backslash.stdout + res_backslash.stderr)
+        self.assertTrue((self.tmp / "stage-backslash" / "bin" / "zonda-ui.exe").is_file())
+
+        # --from-archive rejects POSIX symlink entries (S_IFLNK) fail-closed.
+        symlink_zip = self.tmp / "symlink.zip"
+        with zipfile.ZipFile(symlink_zip, "w") as zf:
+            info = zipfile.ZipInfo("bin/zonda-ui.exe")
+            info.external_attr = (stat.S_IFLNK | 0o777) << 16
+            zf.writestr(info, "/etc/passwd")
+        res_sym = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(WIN_STAGE_BUNDLE),
+                "--from-archive",
+                str(symlink_zip),
+                "--stage-dir",
+                str(self.tmp / "stage-symlink"),
+                "--no-smoke",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(res_sym.returncode, 0)
+        self.assertIn("non-regular zip member", res_sym.stderr.lower())
+
+    def test_macos_sign_bundle_blocks_symlink_secret_exfiltration_and_accepts_clean_archive(self):
+        stub_bin = self.tmp / "macos-sign-stubs"
+        stub_bin.mkdir()
+        # Stub zstd as pass-through so this test runs deterministically without external zstd.
+        write_exec(
+            stub_bin / "zstd",
+            """#!/bin/sh
+if [ "$1" = "-dc" ]; then
+  cat "$2"
+  exit 0
+fi
+out=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "-o" ]; then out="$arg"; fi
+  prev="$arg"
+done
+cat > "$out"
+exit 0
+""",
+        )
+        write_exec(stub_bin / "codesign", "#!/bin/sh\nexit 0\n")
+        dmg_captured = self.tmp / "captured-dmg-icon.bin"
+        write_exec(
+            stub_bin / "hdiutil",
+            f"""#!/bin/sh
+src=""
+out=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "-srcfolder" ]; then src="$arg"; fi
+  prev="$arg"
+  out="$arg"
+done
+if [ -f "$src/.VolumeIcon.icns" ]; then
+  cp -f "$src/.VolumeIcon.icns" "{dmg_captured}"
+fi
+printf 'FAKE-DMG' > "$out"
+exit 0
+""",
+        )
+
+        env = os.environ.copy()
+        env["PATH"] = f"{stub_bin}:{env.get('PATH', '/usr/bin:/bin')}"
+
+        secret_p8 = self.tmp / "fake-notary-secret.p8"
+        secret_p8.write_text("FAKE-NOTARY-SECRET-PAYLOAD\n", encoding="utf-8")
+
+        def make_macos_tar(path: pathlib.Path, *, poison: str | None = None) -> None:
+            with tarfile.open(path, "w") as tf:
+                def add_bytes(name: str, data: bytes, mode: int = 0o644) -> None:
+                    ti = tarfile.TarInfo(name=name)
+                    ti.size = len(data)
+                    ti.mode = mode
+                    tf.addfile(ti, io.BytesIO(data))
+
+                for exe in ("zonda-ui", "zondad", "zonda"):
+                    add_bytes(f"Zonda.app/Contents/MacOS/{exe}", b"#!/bin/sh\nexit 0\n", mode=0o755)
+                if poison == "symlink_icns":
+                    ti = tarfile.TarInfo(name="Zonda.app/Contents/Resources/Zonda.icns")
+                    ti.type = tarfile.SYMTYPE
+                    ti.linkname = str(secret_p8)
+                    tf.addfile(ti)
+                else:
+                    add_bytes("Zonda.app/Contents/Resources/Zonda.icns", b"ICNS-CLEAN-ICON")
+                if poison == "hardlink":
+                    ti = tarfile.TarInfo(name="Zonda.app/Contents/Resources/hard.dat")
+                    ti.type = tarfile.LNKTYPE
+                    ti.linkname = "Zonda.app/Contents/MacOS/zonda"
+                    tf.addfile(ti)
+                if poison == "traversal":
+                    add_bytes("../escape.txt", b"boom")
+                if poison == "unexpected_top":
+                    add_bytes("evil.sh", b"echo pwned")
+                add_bytes("LICENSE", b"MIT\n")
+                add_bytes("THIRD-PARTY-NOTICES.md", b"notices\n")
+
+        # 1. Poisoned archives (symlinked Zonda.icns -> secret .p8, hardlink, traversal, extra top-level) MUST fail closed.
+        for kind in ("symlink_icns", "hardlink", "traversal", "unexpected_top"):
+            with self.subTest(poison=kind):
+                bad_arc = self.tmp / f"bad-{kind}.tar.zst"
+                make_macos_tar(bad_arc, poison=kind)
+                out_arc = self.tmp / f"out-{kind}.tar.zst"
+                out_dmg = self.tmp / f"out-{kind}.dmg"
+                res = subprocess.run(
+                    [
+                        str(MACOS_SIGN_BUNDLE),
+                        "--input-archive",
+                        str(bad_arc),
+                        "--out-archive",
+                        str(out_arc),
+                        "--out-dmg",
+                        str(out_dmg),
+                    ],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(res.returncode, 0, f"expected {kind} archive to fail")
+                self.assertFalse(out_dmg.exists(), f"DMG must not be produced for {kind}")
+                self.assertFalse(dmg_captured.exists(), f"secret must never be copied for {kind}")
+
+        # 2. Clean archive succeeds and copies clean icon into DMG.
+        clean_arc = self.tmp / "clean.tar.zst"
+        make_macos_tar(clean_arc)
+        out_arc = self.tmp / "out-clean.tar.zst"
+        out_dmg = self.tmp / "out-clean.dmg"
+        res_ok = subprocess.run(
+            [
+                str(MACOS_SIGN_BUNDLE),
+                "--input-archive",
+                str(clean_arc),
+                "--out-archive",
+                str(out_arc),
+                "--out-dmg",
+                str(out_dmg),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+        self.assertTrue(out_arc.is_file())
+        self.assertTrue(out_dmg.is_file())
+        self.assertEqual(dmg_captured.read_bytes(), b"ICNS-CLEAN-ICON")
+
     def test_fetch_win_sdks_unit_suite_passes(self):
         self.assertTrue(FETCH_WIN_SDKS_TEST.is_file())
         res = subprocess.run(
@@ -1205,6 +1400,73 @@ class ReleaseWorkflowHardeningTests(unittest.TestCase):
         self.assertIn("--verify-delayload", self._job_text(jobs["bundle-windows"]))
         self.assertIn("verify-delayload.py", self._job_text(jobs["verify-windows"]))
         self.assertIn("--smoke-system32-only", self._job_text(jobs["verify-windows"]))
+
+        # 7. Round 1 security regressions:
+        # (a) macOS safe extraction & private mktemp credentials dir.
+        self.assertIn("mktemp -d", self._job_text(jobs["sign-macos"]))
+        self.assertIn("ZONDA_MACOS_CREDS_DIR", self._job_text(jobs["sign-macos"]))
+        self.assertIn("safe-extract-archive.py", self._job_text(jobs["verify-macos"]))
+        self.assertNotIn("tar -xf", self._job_text(jobs["verify-macos"]))
+
+        # (b) No package manager (choco/brew/apt-get) runs at or after any credential/secret step in any sign-* job.
+        pkg_mgr_re = re.compile(r"\b(choco|brew|apt-get)\b")
+        secret_step_re = re.compile(r"(secrets\.|Import-PfxCertificate|security import)")
+        for sign_job_name in sign_jobs:
+            seen_secret_or_import = False
+            for step in jobs[sign_job_name]["steps"]:
+                step_text = json.dumps(step, sort_keys=True)
+                if secret_step_re.search(step_text):
+                    seen_secret_or_import = True
+                if pkg_mgr_re.search(step_text):
+                    self.assertFalse(
+                        seen_secret_or_import,
+                        f"job {sign_job_name!r} runs a package manager after importing/accessing secrets in step {step.get('name')!r}",
+                    )
+                    if "choco install" in step_text:
+                        self.assertIn(
+                            "--version=",
+                            step_text,
+                            f"job {sign_job_name!r} must pin --version= on choco install",
+                        )
+
+        # (c) publish verifies Linux SHA256SUMS.txt before deleting it, verifies install-linux.sh against
+        # trusted sparse-checkout, and uses explicit allowlisted RELEASE_ASSETS/RELEASE_PATHS (no release/*).
+        pub_run = "\n".join(str(s.get("run", "")) for s in jobs["publish"]["steps"])
+        pub_text = self._job_text(jobs["publish"])
+        self.assertIn("needs.bundle-linux.outputs.sums_sha256", pub_text)
+        idx_verify_sums = pub_run.index('verify_sha "release/SHA256SUMS.txt"')
+        idx_check_sums = pub_run.index("sha256sum --check SHA256SUMS.txt")
+        idx_rm_sums = pub_run.index("rm -f release/SHA256SUMS.txt")
+        self.assertLess(idx_verify_sums, idx_rm_sums)
+        self.assertLess(idx_check_sums, idx_rm_sums)
+        self.assertIn("cmp -s release/install-linux.sh packaging/linux/install.sh", pub_run)
+        self.assertIn("RELEASE_ASSETS=(", pub_run)
+        self.assertIn('"${RELEASE_PATHS[@]}"', pub_run)
+        self.assertNotIn("release/*", pub_text)
+
+        # (d) verify-windows inspects zonda.exe only once (combined with --smoke-system32-only).
+        win_verify_run = "\n".join(str(s.get("run", "")) for s in jobs["verify-windows"]["steps"])
+        self.assertEqual(
+            win_verify_run.count("verify-delayload.py"),
+            2,
+            "verify-windows should run verify-delayload.py once for zonda-ui/zondad and once for zonda.exe",
+        )
+        self.assertEqual(
+            win_verify_run.split("verify-delayload.py")[1].count("zonda.exe"),
+            0,
+            "zonda.exe must not be checked twice in verify-windows",
+        )
+
+        # (e) PR CI (ci.yml) exercises --verify-delayload, checks fetch-win-sdks.py exit code,
+        # provisions llvm-readobj.exe, and runs tools/test_fetch_win_sdks.py.
+        import yaml
+
+        ci_doc = yaml.safe_load(CI_WORKFLOW.read_text(encoding="utf-8"))
+        xp_build_text = self._job_text(ci_doc["jobs"]["cross-platform-build"])
+        self.assertIn("llvm-readobj.exe", xp_build_text)
+        self.assertIn("--verify-delayload", xp_build_text)
+        self.assertIn("python tools/fetch-win-sdks.py --github-env\\nif ($LASTEXITCODE -ne 0)", xp_build_text)
+        self.assertIn("python3 tools/test_fetch_win_sdks.py", self._job_text(ci_doc["jobs"]["tools-and-scripts"]))
 
 
 if __name__ == "__main__":

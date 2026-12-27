@@ -18,6 +18,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -659,15 +660,7 @@ def _smoke_check_live_daemon(bin_dir: Path, minimal_env: dict[str, str]) -> None
 def smoke_check(stage_dir: Path, expected_version: str | None) -> None:
     bin_dir = stage_dir / "bin"
     # Minimal PATH containing only Windows system dirs so all bundled DLLs must resolve from bin/.
-    sys_root = os.environ.get("SystemRoot", r"C:\Windows")
-    minimal_env = {
-        "SystemRoot": sys_root,
-        "SystemDrive": os.environ.get("SystemDrive", "C:"),
-        "WINDIR": sys_root,
-        "PATH": f"{sys_root}\\System32;{sys_root}",
-        "TEMP": os.environ.get("TEMP", f"{sys_root}\\Temp"),
-        "TMP": os.environ.get("TMP", f"{sys_root}\\Temp"),
-    }
+    minimal_env = _load_verify_delayload_module().build_system32_only_env()
 
     for staged_name, _, prefix in PROGRAMS:
         exe = bin_dir / staged_name
@@ -712,6 +705,13 @@ def safe_extract_unsigned_archive(archive_path: Path, stage_dir: Path) -> dict[s
     stage_resolved = stage_dir.resolve()
     with zipfile.ZipFile(archive_path, "r") as zf:
         for info in zf.infolist():
+            unix_mode = info.external_attr >> 16
+            file_type = stat.S_IFMT(unix_mode)
+            if file_type != 0 and file_type not in (stat.S_IFREG, stat.S_IFDIR):
+                die(
+                    f"refusing non-regular zip member (mode={oct(unix_mode)}): "
+                    f"{info.filename!r}"
+                )
             norm = info.filename.replace("\\", "/")
             if norm.startswith("/") or re.match(r"^[A-Za-z]:", norm):
                 die(f"refusing absolute path in archive: {info.filename!r}")
@@ -725,9 +725,14 @@ def safe_extract_unsigned_archive(archive_path: Path, stage_dir: Path) -> dict[s
                 target.relative_to(stage_resolved)
             except ValueError:
                 die(f"archive member escapes stage directory: {info.filename!r}")
-            if info.is_dir():
+            is_dir = info.is_dir() or norm.endswith("/") or file_type == stat.S_IFDIR
+            if is_dir:
+                if target.exists() and not target.is_dir():
+                    die(f"directory member collides with file: {info.filename!r}")
                 target.mkdir(parents=True, exist_ok=True)
             else:
+                if target.exists() and target.is_dir():
+                    die(f"file member collides with directory: {info.filename!r}")
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with zf.open(info, "r") as src, target.open("wb") as out:
                     shutil.copyfileobj(src, out, length=1024 * 1024)

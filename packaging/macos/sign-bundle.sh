@@ -73,7 +73,7 @@ if [[ "${SIGN_IDENTITY}" != "-" ]]; then
   [[ -f "${ENTITLEMENTS}" ]] || die "entitlements plist not found: ${ENTITLEMENTS}"
 fi
 
-for tool in codesign tar zstd hdiutil; do
+for tool in python3 codesign tar zstd hdiutil; do
   command -v "${tool}" >/dev/null || die "${tool} not found"
 done
 if [[ "${NOTARIZE}" -eq 1 ]]; then
@@ -93,17 +93,24 @@ trap cleanup EXIT
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/zonda-sign-macos.XXXXXX")"
 CLEANUP_DIRS+=("${WORK_DIR}")
 
-zstd -dc "${INPUT_ARCHIVE}" | tar -xf - -C "${WORK_DIR}"
+# Fail-closed extraction: rejects symlinks, hardlinks, special files, traversal,
+# and any member outside Zonda.app/ or the allowlisted top-level license files.
+python3 "${SCRIPT_DIR}/safe-extract-archive.py" "${INPUT_ARCHIVE}" "${WORK_DIR}"
 
 APP_DIR="${WORK_DIR}/Zonda.app"
 MACOS_DIR="${APP_DIR}/Contents/MacOS"
 FW_DIR="${APP_DIR}/Contents/Frameworks"
 ICNS_PATH="${APP_DIR}/Contents/Resources/Zonda.icns"
 
-[[ -d "${APP_DIR}" ]] || die "unsigned archive missing Zonda.app"
-[[ -f "${ICNS_PATH}" ]] || die "unsigned archive missing Zonda.app/Contents/Resources/Zonda.icns"
+# Defensive symlink checks even after safe extraction.
+if [[ -n "$(find "${WORK_DIR}" -type l -print -quit)" ]]; then
+  die "extracted archive unexpectedly contains a symlink"
+fi
+[[ ! -L "${APP_DIR}" && -d "${APP_DIR}" ]] || die "unsigned archive missing Zonda.app directory"
+[[ ! -L "${ICNS_PATH}" && -f "${ICNS_PATH}" ]] || die "unsigned archive missing regular file Zonda.app/Contents/Resources/Zonda.icns"
 for bin in zonda-ui zondad zonda; do
-  [[ -x "${MACOS_DIR}/${bin}" ]] || die "unsigned archive missing executable Contents/MacOS/${bin}"
+  [[ ! -L "${MACOS_DIR}/${bin}" && -f "${MACOS_DIR}/${bin}" && -x "${MACOS_DIR}/${bin}" ]] \
+    || die "unsigned archive missing regular executable Contents/MacOS/${bin}"
 done
 
 if [[ "${SIGN_IDENTITY}" == "-" ]]; then
@@ -111,11 +118,11 @@ if [[ "${SIGN_IDENTITY}" == "-" ]]; then
   echo "Verified ad-hoc signature on ${APP_DIR}"
 else
   for dylib in "${FW_DIR}"/*.dylib; do
-    [[ -f "${dylib}" ]] || continue
+    [[ ! -L "${dylib}" && -f "${dylib}" ]] || continue
     codesign --force --timestamp --options runtime --sign "${SIGN_IDENTITY}" "${dylib}"
   done
   for exe in "${MACOS_DIR}"/*; do
-    [[ -f "${exe}" ]] || continue
+    [[ ! -L "${exe}" && -f "${exe}" ]] || continue
     codesign --force --timestamp --options runtime --entitlements "${ENTITLEMENTS}" --sign "${SIGN_IDENTITY}" "${exe}"
   done
   codesign --force --timestamp --options runtime --entitlements "${ENTITLEMENTS}" --sign "${SIGN_IDENTITY}" "${APP_DIR}"
@@ -141,25 +148,27 @@ fi
 
 ARCHIVE_EXTRA=()
 for extra in LICENSE THIRD-PARTY-NOTICES.md LICENSE-FFMPEG.txt; do
-  if [[ -f "${WORK_DIR}/${extra}" ]]; then
+  if [[ ! -L "${WORK_DIR}/${extra}" && -f "${WORK_DIR}/${extra}" ]]; then
     ARCHIVE_EXTRA+=("${extra}")
   fi
 done
 
 mkdir -p "$(dirname "${OUT_ARCHIVE}")" "$(dirname "${OUT_DMG}")"
 if [[ "${SIGN_IDENTITY}" == "-" ]]; then
-  cp -f "${INPUT_ARCHIVE}" "${OUT_ARCHIVE}"
+  cp -Pf "${INPUT_ARCHIVE}" "${OUT_ARCHIVE}"
 else
   COPYFILE_DISABLE=1 tar -cf - -C "${WORK_DIR}" Zonda.app "${ARCHIVE_EXTRA[@]+"${ARCHIVE_EXTRA[@]}"}" \
     | zstd -q -19 -T0 -f -o "${OUT_ARCHIVE}"
 fi
-echo "Packed ${OUT_ARCHIVE} ($(stat -f '%z' "${OUT_ARCHIVE}") bytes, sha256=$(shasum -a 256 "${OUT_ARCHIVE}" | awk '{print $1}'))"
+archive_bytes="$(wc -c < "${OUT_ARCHIVE}" | tr -d ' ')"
+archive_sha="$(python3 -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "${OUT_ARCHIVE}")"
+echo "Packed ${OUT_ARCHIVE} (${archive_bytes} bytes, sha256=${archive_sha})"
 
 DMG_SRC="$(mktemp -d "${TMPDIR:-/tmp}/zonda-dmg.XXXXXX")"
 CLEANUP_DIRS+=("${DMG_SRC}")
-cp -R "${APP_DIR}" "${DMG_SRC}/Zonda.app"
+cp -RP "${APP_DIR}" "${DMG_SRC}/Zonda.app"
 ln -s /Applications "${DMG_SRC}/Applications"
-cp -f "${ICNS_PATH}" "${DMG_SRC}/.VolumeIcon.icns"
+cp -Pf "${ICNS_PATH}" "${DMG_SRC}/.VolumeIcon.icns"
 if command -v SetFile >/dev/null 2>&1; then
   SetFile -a C "${DMG_SRC}"
 elif [[ -x /usr/bin/SetFile ]]; then
@@ -184,4 +193,6 @@ if [[ "${NOTARIZE}" -eq 1 ]]; then
   spctl --assess --type open --context context:primary-signature -vv "${OUT_DMG}"
   echo "Notarized and stapled ${OUT_DMG}"
 fi
-echo "Packed ${OUT_DMG} ($(stat -f '%z' "${OUT_DMG}") bytes, sha256=$(shasum -a 256 "${OUT_DMG}" | awk '{print $1}'))"
+dmg_bytes="$(wc -c < "${OUT_DMG}" | tr -d ' ')"
+dmg_sha="$(python3 -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "${OUT_DMG}")"
+echo "Packed ${OUT_DMG} (${dmg_bytes} bytes, sha256=${dmg_sha})"

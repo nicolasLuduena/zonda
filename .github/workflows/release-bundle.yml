@@ -548,10 +548,14 @@ jobs:
             exit 0
           fi
 
-          KEYCHAIN_PATH="$RUNNER_TEMP/zonda-signing.keychain-db"
-          P12_PATH="$RUNNER_TEMP/zonda-signing.p12"
-          NOTARY_KEY_PATH="$RUNNER_TEMP/zonda-notary.p8"
-          IDENTITY_FILE="$RUNNER_TEMP/zonda-sign-identity"
+          CREDS_DIR="$(mktemp -d "${RUNNER_TEMP}/zonda-creds.XXXXXX")"
+          chmod 700 "$CREDS_DIR"
+          echo "ZONDA_MACOS_CREDS_DIR=$CREDS_DIR" >> "$GITHUB_ENV"
+
+          KEYCHAIN_PATH="$CREDS_DIR/zonda-signing.keychain-db"
+          P12_PATH="$CREDS_DIR/zonda-signing.p12"
+          NOTARY_KEY_PATH="$CREDS_DIR/zonda-notary.p8"
+          IDENTITY_FILE="$CREDS_DIR/zonda-sign-identity"
 
           KEYCHAIN_PASS="$(openssl rand -hex 24)"
           echo "::add-mask::$KEYCHAIN_PASS"
@@ -628,13 +632,14 @@ jobs:
           EXTRA_ARGS=()
           SIGNED=false
           NOTARIZED=false
-          if [ -f "$RUNNER_TEMP/zonda-sign-identity" ]; then
-            SIGN_IDENTITY="$(cat "$RUNNER_TEMP/zonda-sign-identity")"
+          CREDS_DIR="${ZONDA_MACOS_CREDS_DIR:-}"
+          if [ -n "$CREDS_DIR" ] && [ -f "$CREDS_DIR/zonda-sign-identity" ]; then
+            SIGN_IDENTITY="$(cat "$CREDS_DIR/zonda-sign-identity")"
             EXTRA_ARGS+=(--sign-identity "$SIGN_IDENTITY")
             SIGNED=true
-            if [ -f "$RUNNER_TEMP/zonda-notary.p8" ]; then
+            if [ -f "$CREDS_DIR/zonda-notary.p8" ]; then
               EXTRA_ARGS+=(
-                --notarize-key "$RUNNER_TEMP/zonda-notary.p8"
+                --notarize-key "$CREDS_DIR/zonda-notary.p8"
                 --notarize-key-id "$MACOS_NOTARY_KEY_ID"
                 --notarize-issuer "$MACOS_NOTARY_ISSUER_ID"
               )
@@ -660,15 +665,14 @@ jobs:
         if: always()
         run: |
           set +e
-          KEYCHAIN_PATH="$RUNNER_TEMP/zonda-signing.keychain-db"
-          if [ -f "$KEYCHAIN_PATH" ]; then
-            security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true
+          CREDS_DIR="${ZONDA_MACOS_CREDS_DIR:-}"
+          if [ -n "$CREDS_DIR" ]; then
+            KEYCHAIN_PATH="$CREDS_DIR/zonda-signing.keychain-db"
+            if [ -f "$KEYCHAIN_PATH" ]; then
+              security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true
+            fi
+            rm -rf "$CREDS_DIR"
           fi
-          rm -f \
-            "$KEYCHAIN_PATH" \
-            "$RUNNER_TEMP/zonda-signing.p12" \
-            "$RUNNER_TEMP/zonda-notary.p8" \
-            "$RUNNER_TEMP/zonda-sign-identity"
           exit 0
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -726,7 +730,7 @@ jobs:
 
           check="$(mktemp -d)"
           trap 'rm -rf "$check"' EXIT
-          zstd -dc "$archive" | tar -xf - -C "$check"
+          python3 packaging/macos/safe-extract-archive.py "$archive" "$check"
 
           app="$check/Zonda.app"
           [[ -d "$app" ]] || { echo "::error::macOS archive missing Zonda.app"; exit 1; }
@@ -1034,6 +1038,14 @@ jobs:
             /scripts/
           sparse-checkout-cone-mode: false
           persist-credentials: false
+      - name: Provision Inno Setup 6 (before importing signing credentials)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Get-Command ISCC.exe -ErrorAction SilentlyContinue) -and -not (Test-Path 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe')) {
+            choco install -y innosetup --version=6.7.1 --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
       - name: Download unsigned Windows bundle archive
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -1089,10 +1101,6 @@ jobs:
           WINDOWS_SIGNING_TIMESTAMP_URL: ${{ secrets.WINDOWS_SIGNING_TIMESTAMP_URL }}
         run: |
           $ErrorActionPreference = 'Stop'
-          if (-not (Get-Command ISCC.exe -ErrorAction SilentlyContinue) -and -not (Test-Path 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe')) {
-            choco install -y innosetup --no-progress
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
           $inZip = Join-Path $env:RUNNER_TEMP "in\zonda-$env:VERSION-windows-x64.zip"
           $outDir = Join-Path $env:RUNNER_TEMP 'out'
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
@@ -1256,14 +1264,13 @@ jobs:
             exit 1
           }
 
-          # Verify /DELAYLOAD tables on all three executables.
+          # Verify /DELAYLOAD tables on zonda-ui.exe and zondad.exe, and verify /DELAYLOAD +
+          # System32-only PATH smoke (no sibling DLLs) on zonda.exe in one pass per executable.
           python packaging/windows/verify-delayload.py `
             (Join-Path $binDir 'zonda-ui.exe') `
-            (Join-Path $binDir 'zondad.exe') `
-            (Join-Path $binDir 'zonda.exe')
+            (Join-Path $binDir 'zondad.exe')
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          # Verify System32-only PATH smoke on zonda.exe copied alone into an empty dir (no sibling DLLs).
           python packaging/windows/verify-delayload.py `
             --smoke-system32-only `
             --expected-version $env:VERSION `
@@ -1439,6 +1446,7 @@ jobs:
           VERSION: ${{ needs.bundle-linux.outputs.version }}
           EXPECTED_LINUX_TAR_SHA: ${{ needs.bundle-linux.outputs.tar_sha256 }}
           EXPECTED_LINUX_APPIMAGE_SHA: ${{ needs.bundle-linux.outputs.appimage_sha256 }}
+          EXPECTED_LINUX_SUMS_SHA: ${{ needs.bundle-linux.outputs.sums_sha256 }}
           EXPECTED_NOTES_SHA: ${{ needs.bundle-linux.outputs.notes_sha256 }}
           EXPECTED_MACOS_ARCHIVE_SHA: ${{ needs.sign-macos.outputs.archive_sha256 }}
           EXPECTED_MACOS_DMG_SHA: ${{ needs.sign-macos.outputs.dmg_sha256 }}
@@ -1448,7 +1456,6 @@ jobs:
           ZONDA_UPDATE_PUBLIC_KEYS: ${{ vars.ZONDA_UPDATE_PUBLIC_KEYS }}
         run: |
           set -euo pipefail
-          rm -f release/SHA256SUMS.txt
 
           verify_sha() {
             local file="$1" expected="$2" label="$3"
@@ -1459,6 +1466,17 @@ jobs:
               exit 1
             fi
           }
+
+          # Verify Linux SHA256SUMS.txt (covering tarball, AppImage, install-linux.sh,
+          # LICENSES-MANIFEST.md, and FFMPEG-BUILD-INFO.txt) BEFORE replacing it with the
+          # unified multi-platform SHA256SUMS.txt.
+          verify_sha "release/SHA256SUMS.txt" "$EXPECTED_LINUX_SUMS_SHA" "Linux SHA256SUMS.txt"
+          (cd release && sha256sum --check SHA256SUMS.txt)
+          if ! cmp -s release/install-linux.sh packaging/linux/install.sh; then
+            echo "::error::release/install-linux.sh does not match trusted packaging/linux/install.sh"
+            exit 1
+          fi
+          rm -f release/SHA256SUMS.txt
 
           verify_sha "release/zonda-$VERSION-linux-x64.tar.zst" "$EXPECTED_LINUX_TAR_SHA" "Linux tarball"
           verify_sha "release/Zonda-$VERSION-x86_64.AppImage" "$EXPECTED_LINUX_APPIMAGE_SHA" "Linux AppImage"
@@ -1484,10 +1502,29 @@ jobs:
             --assets-dir release \
             release/latest.json
 
+          RELEASE_ASSETS=(
+            "FFMPEG-BUILD-INFO.txt"
+            "LICENSES-MANIFEST.md"
+            "Zonda-$VERSION-arm64.dmg"
+            "Zonda-$VERSION-windows-x64-setup.exe"
+            "Zonda-$VERSION-x86_64.AppImage"
+            "install-linux.sh"
+            "latest.json"
+            "zonda-$VERSION-linux-x64.tar.zst"
+            "zonda-$VERSION-macos-arm64.tar.zst"
+            "zonda-$VERSION-windows-x64.zip"
+          )
+
           (
             cd release
-            find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' \
-              | LC_ALL=C sort | xargs -d '\n' -r sha256sum -- > "$RUNNER_TEMP/SHA256SUMS.txt"
+            actual_files="$(find . -maxdepth 1 -mindepth 1 -printf '%f\n' | LC_ALL=C sort)"
+            expected_files="$(printf '%s\n' "${RELEASE_ASSETS[@]}" | LC_ALL=C sort)"
+            if [ "$actual_files" != "$expected_files" ]; then
+              echo "::error::Unexpected or missing files in release/:"
+              diff -u <(printf '%s\n' "$expected_files") <(printf '%s\n' "$actual_files") || true
+              exit 1
+            fi
+            sha256sum -- "${RELEASE_ASSETS[@]}" > "$RUNNER_TEMP/SHA256SUMS.txt"
             mv "$RUNNER_TEMP/SHA256SUMS.txt" SHA256SUMS.txt
             sha256sum --check SHA256SUMS.txt
           )
@@ -1517,6 +1554,10 @@ jobs:
           - **macOS:** \`shasum -a 256 -c SHA256SUMS.txt --ignore-missing\`
           - **Windows (PowerShell):** \`Get-FileHash Zonda-${VERSION}-windows-x64-setup.exe -Algorithm SHA256\`
           EOF
+          RELEASE_PATHS=("release/SHA256SUMS.txt")
+          for asset in "${RELEASE_ASSETS[@]}"; do
+            RELEASE_PATHS+=("release/$asset")
+          done
           ARGS=(--target "$GITHUB_SHA" --title "Zonda v$VERSION" --notes-file "$RUNNER_TEMP/release-notes.md")
           if [[ $VERSION == *-* ]]; then ARGS+=(--prerelease); fi
-          gh release create "v$VERSION" "${ARGS[@]}" release/*
+          gh release create "v$VERSION" "${ARGS[@]}" "${RELEASE_PATHS[@]}"
