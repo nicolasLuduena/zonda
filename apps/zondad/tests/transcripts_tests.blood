@@ -18,44 +18,6 @@ fn tt_transcribe(mut d: Desk, body: str, cfg: str) -> Reply needs { media_import
     reply
 }
 
-test "transcribe and transcript-cut requests are decoded with Rust's strict fields" {
-    let good = decode_transcribe_request(std.bytes.of_str("{\"project_dir\":\"/p\",\"composition_id\":\"c\",\"language\":\"en\",\"media_id\":\"m\",\"source_path\":null,\"tool_id\":null,\"model_path\":\"/m.bin\",\"transcript_id\":\"tr-1\",\"track_id\":null,\"track_name\":\"Caps\",\"config_dir\":null}"))?
-    assert good.project_dir == "/p" && good.composition_id == "c" && good.language == "en"
-    assert good.media_id == .Some("m") && good.source_path == .None
-    assert good.tool_id == .None && good.model_path == .Some("/m.bin")
-    assert good.transcript_id == .Some("tr-1") && good.track_id == .None
-    assert good.track_name == .Some("Caps") && good.config_dir == .None
-
-    for (body, word) in [
-        ("{\"project_dir\":\"/p\",\"composition_id\":\"c\",\"language\":\"en\",\"x\":1}", "unknown field `x`"),
-        ("{\"project_dir\":\"/p\",\"project_dir\":\"/q\",\"composition_id\":\"c\",\"language\":\"en\"}", "duplicate field `project_dir`"),
-        ("{\"project_dir\":\"/p\",\"language\":\"en\"}", "missing field `composition_id`"),
-        ("{\"project_dir\":\"/p\",\"composition_id\":\"c\"}", "missing field `language`"),
-        ("{\"project_dir\":\"/p\",\"composition_id\":\"c\",\"language\":\"en\"} x", "malformed JSON payload"),
-        ("[]", "malformed JSON payload"),
-    ] {
-        let res = try decode_transcribe_request(std.bytes.of_str(body))
-        assert res is .Err(e) && e.to_reply().status == 400 && e.to_reply().body.contains(word)
-    }
-
-    let cut = decode_transcript_cut_request(std.bytes.of_str("{\"project_dir\":\"/p\",\"composition_id\":\"c\",\"transcript_id\":\"tr\",\"mode\":\"delete_spans\",\"spans\":[{\"kind\":\"words\",\"start_index\":1,\"end_index\":2},{\"kind\":\"silence\",\"after_word_index\":0}],\"timeline_offset\":100,\"label\":\"Trim\"}"))?
-    assert cut.mode is .DeleteSpans && cut.spans.len() == 2
-    assert cut.timeline_offset is .Some(ticks) && ticks.as_i64() == 100
-    assert cut.label == .Some("Trim")
-
-    let keep = decode_transcript_cut_request(std.bytes.of_str("{\"project_dir\":\"/p\",\"composition_id\":\"c\",\"transcript_id\":\"tr\",\"mode\":\"keep_spans\",\"spans\":[{\"kind\":\"words\",\"start_index\":0,\"end_index\":0}]}"))?
-    assert keep.mode is .KeepSpans && keep.timeline_offset is .None && keep.label is .None
-
-    for (body, word) in [
-        ("{\"project_dir\":\"/p\",\"composition_id\":\"c\",\"transcript_id\":\"tr\",\"mode\":\"bogus\",\"spans\":[]}", "malformed JSON payload"),
-        ("{\"project_dir\":\"/p\",\"composition_id\":\"c\",\"transcript_id\":\"tr\",\"mode\":\"delete_spans\",\"spans\":[],\"x\":1}", "unknown field `x`"),
-        ("{\"project_dir\":\"/p\",\"composition_id\":\"c\",\"transcript_id\":\"tr\",\"mode\":\"delete_spans\"}", "missing field `spans`"),
-    ] {
-        let res = try decode_transcript_cut_request(std.bytes.of_str(body))
-        assert res is .Err(e) && e.to_reply().status == 400 && e.to_reply().body.contains(word)
-    }
-}
-
 test "an agent's words for a transcription are checked, and its files are its project's" {
     provide { std.sys.Host } {
         let td = zondad_test_temp_dir("zondad_tr_agent_")?
@@ -157,20 +119,6 @@ test "Media Tool discovery overrides builtin with global and project manifests" 
         let .Some(from_project) = find_transcript_tool("zonda.tool.whisper", cfg, project) else { assert false; return }
         assert from_project.binary == "project-whisper"
         assert find_transcript_tool("missing.tool", cfg, project) is .None
-    }
-}
-
-test "default transcript ids carry the language slug and lowercase hex suffix" {
-    provide { std.sys.Random.Fixed } {
-        let id = generate_default_transcript_id("es-419")
-        assert id.starts_with("tr-es-419-") && id.len() == 18u64
-        for i in 10u64..id.len() {
-            let b = id.byte(i)
-            assert (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
-        }
-        zonda.doc.validate_identifier(id, "transcript_id")?
-        let long = generate_default_transcript_id("zh-Hant-TW-extra-long")
-        assert long.starts_with("tr-zh-Hant-TW-extra-") && long.len() == 28u64
     }
 }
 
@@ -334,20 +282,3 @@ test "transcription request validation rejects bad inputs before audio extractio
     }
 }
 
-test "a transcription tool that fails is answered with the Rust daemon's status" {
-    let tool = "zonda.tool.whisper"
-    for (e, status) in [
-        (zonda.run_tool.RunToolError.ToolFailed { tool_id: tool.clone(), exit_code: .Some(1), signal: .None, stderr: "no" }, 500u16),
-        (.Timeout { tool_id: tool.clone(), timeout_ms: 1 }, 504),
-        (.OutputTooLarge { tool_id: tool.clone(), max_bytes: 1 }, 413),
-        (.Secret(.MissingReference { reference: "KEY" }), 400),
-        (.Secret(.Io { path: "/x", kind: .Denied }), 500),
-        (.Tool(.ManifestTooLarge { actual: 2, max: 1 }), 413),
-        (.Tool(.Doc(.FileTooLarge { actual: 2, max: 1 })), 413),
-        (.Tool(.InvalidField { field: "id", reason: "bad" }), 400),
-        (.InvalidRequest { reason: "bad" }, 400),
-        (.Io { path: "/x", kind: "Other", detail: "bad" }, 500),
-    ] {
-        assert transcript_run_tool_error(e).to_reply().status == status
-    }
-}

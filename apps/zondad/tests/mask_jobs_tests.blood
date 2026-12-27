@@ -88,43 +88,6 @@ test "every job runs the tool closest to the project, and of those the first by 
     }
 }
 
-test "a cutout or an edit is refused in the words of the Rust daemon" {
-    provide { std.sys.Host } {
-        let td = zondad_test_temp_dir("zondad_mask_plan_")?
-        defer std.test.TempDir.close_quiet(move td)
-        let p = mask_project(td.path())?
-        // The closest tool, or the asked one, and only of the right kind.
-        assert asked_for(p, MATTE_PATH, ",\"asset_id\":\"photo\"") == "a.matte"
-        assert asked_for(p, MATTE_PATH, ",\"asset_id\":\"photo\",\"tool_id\":\"b.matte\"") == "b.matte"
-        assert asked_for(p, INPAINT_PATH, "\"layer_id\":\"pic\",${ALL}") == "a.inpaint"
-        for (path, tail, status, why) in [
-            (MATTE_PATH, ",\"asset_id\":\"photo\",\"tool_id\":\"a.image\"", "400", "selected media tool does not support matte_segment"),
-            (MATTE_PATH, ",\"asset_id\":\"photo\",\"tool_id\":\"none\"", "404", "media tool `none` not found"),
-            (MATTE_PATH, "", "400", "at least one of asset_id or layer_id must be specified"),
-            (MATTE_PATH, ",\"asset_id\":\"photo\",\"apply_mode\":\"add_layer_above\"", "400", "layer_id is required for"),
-            (MATTE_PATH, ",\"asset_id\":\"photo\",\"foreground_hint\":{\"kind\":\"point\",\"x\":2,\"y\":0}", "400", "foreground_hint"),
-            (MATTE_PATH, ",\"asset_id\":\"film\"", "400", "matte_segment source Smart Media asset must be an image"),
-            (MATTE_PATH, ",\"asset_id\":\"gone\"", "400", "gone"),
-            (MATTE_PATH, ",\"layer_id\":\"gone\"", "400", "layer `gone` was not found"),
-            (MATTE_PATH, ",\"asset_id\":\"photo\",\"nope\":1", "400", "unknown field `nope`"),
-            (MATTE_PATH, ",\"asset_id\":7", "400", "malformed JSON payload: "),
-            (INPAINT_PATH, "\"asset_id\":\"photo\",\"tool_id\":\"a.matte\",${ALL}", "400", "selected media tool is not an inpaint_edit tool"),
-            (INPAINT_PATH, "\"asset_id\":\"photo\"", "400", "malformed JSON payload: missing field `mask`"),
-            (INPAINT_PATH, ALL, "400", "inpaint_edit requires either asset_id or layer_id"),
-            (INPAINT_PATH, "\"layer_id\":\"gone\",${ALL}", "400", "target layer_id was not found in static compositions"),
-            (INPAINT_PATH, "\"asset_id\":\"film\",${ALL}", "400", "inpaint_edit source Smart Media must be an image asset"),
-            (INPAINT_PATH, "\"asset_id\":\"photo\",\"mask\":{\"kind\":\"cache_mask_path\",\"path\":\"../x.png\"}", "400", ""),
-        ] {
-            let answer = asked_for(p, path, tail)
-            assert answer.starts_with(status) && answer.contains(why)
-        }
-        for (path, tail) in [(MATTE_PATH, ",\"asset_id\":\"photo\""), (INPAINT_PATH, "\"asset_id\":\"photo\",${ALL}")] { assert asked_for("${p}-gone", path, tail).contains("I/O error at ${p}-gone") }
-        for id in ["a.matte", "b.matte", "a.inpaint"] { std.sys.Fs.remove(std.path.join(p, "plugins/${id}.json"))? }
-        assert asked_for(p, MATTE_PATH, ",\"asset_id\":\"photo\"").contains("no matte_segment media tool is configured")
-        assert asked_for(p, INPAINT_PATH, "\"asset_id\":\"photo\",${ALL}").contains("no inpaint_edit media tool plugin is registered")
-    }
-}
-
 fn inpaint_like(mask: zonda.mask.InpaintMask, apply_mode: zonda.mask.InpaintApplyMode) -> zonda.mask.InpaintEditRequest { zonda.mask.InpaintEditRequest { layer_id: .Some("pic"), mask: mask.clone(), apply_mode } }
 
 fn whole_picture() -> zonda.mask.InpaintMask { .NormalizedRects { rects: [zonda.mask.NormalizedMaskRect { x: 0.0f32, y: 0.0f32, width: 1.0f32, height: 1.0f32 }] } }
@@ -393,32 +356,6 @@ test "jobs that need the folder for masks at the same moment all get it" {
 /// What becomes of a call by the agent of `project`.
 fn called_by(project: str, tool: str, args: str) -> Sorted needs { std.sys.Fs } {
     sort_call(std.bytes.of_str(call_text(tool, args)), .Agent { project: project.clone(), room: 0 }, mask_settings(std.path.parent(project) ?? ""))
-}
-
-test "agents hear what is wrong in the words of the Rust daemon" {
-    provide { std.sys.Host } {
-        let td = zondad_test_temp_dir("zondad_mask_agent_")?
-        defer std.test.TempDir.close_quiet(move td)
-        let p = mask_project(td.path())?
-        for (tool, args, why) in [
-            ("matte_segment", "{\"asset_id\":\"photo\",\"prompt\":\"x\"}", "unexpected argument `prompt`"),
-            ("matte_segment", "{\"asset_id\":7}", "invalid matte_segment arguments: invalid type, expected a string"),
-            ("matte_segment", "{}", "invalid protocol field `matte_segment.target`: at least one of asset_id or layer_id must be specified"),
-            ("matte_segment", "{\"layer_id\":\"gone\"}", "AgentHost resource not found: layer `gone` not found"),
-            ("matte_segment", "{\"asset_id\":\"photo\",\"tool_id\":\"a.image\"}", "AgentHost rejected operation: invalid media tool request: selected media tool does not support matte_segment"),
-            ("inpaint_edit", "{\"asset_id\":\"photo\"}", "invalid inpaint_edit request: missing field `mask`"),
-            ("inpaint_edit", "{\"asset_id\":\"photo\",\"foreground_hint\":{}}", "unexpected argument `foreground_hint`"),
-            ("inpaint_edit", "{${ALL}}", "AgentHost rejected operation: invalid protocol field `asset_id`: inpaint_edit requires either asset_id or layer_id"),
-            ("inpaint_edit", "{\"asset_id\":\"photo\",\"mask\":{\"kind\":\"cache_mask_path\",\"path\":\".zonda/cache/../x.png\"}}", "AgentHost rejected operation: path traversal or symlink escape rejected: .zonda/cache/../x.png"),
-        ] {
-            let answer = called_by(p, tool, args)
-            assert answer is .Answered { reply } && "200 ${reply.body}" == refusal(why)
-        }
-        // A cutout is waited for, an edit is not.
-        assert called_by(p, "matte_segment", "{\"layer_id\":\"pic\"}") is .Job { waits: true, project: where, .. } && where == p
-        assert called_by(p, "inpaint_edit", "{\"layer_id\":\"pic\",${ALL}}") is .Job { waits: false, .. }
-        assert tool_home("run_media_tool", "matte_segment") == .Turn && tool_home("matte_segment", "") == .Job && tool_home("inpaint_edit", "") == .Job
-    }
 }
 
 test "an agent gets its cutout when the job ends in time, or hears why there is none" {

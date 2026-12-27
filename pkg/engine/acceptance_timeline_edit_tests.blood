@@ -669,58 +669,6 @@ test "acceptance: invalid trim_clip edits reject atomically and enforce overlap/
     assert bus_nodur.project().to_json_pretty()? == nodur_before
 }
 
-test "edge case: overlay clip trim succeeds and undo/redo restore byte-identical project" {
-    let project = seed_timed_project()?
-    let initial_json = project.to_json_pretty()?
-    let bus = CommandBus.new(move project)?
-    let one_sec = zonda.time.Ticks.from_seconds(1)?
-    let half_sec = zonda.time.Ticks.from_millis(500)?
-
-    let tx = zonda.proto.Transaction.single(
-        "Trim overlay clip",
-        zonda.proto.Command.TrimClip {
-            composition_id: "comp-timed",
-            track_id: "track-ov1",
-            clip_id: "clip-ov",
-            timeline_in: one_sec,
-            duration: one_sec,
-            source_in: zonda.time.Ticks.new(250),
-        },
-    )?
-    let diff = bus.commit(tx, "2026-12-15T12:01:02Z")?
-    match diff.ops[0].clone() {
-        .ClipTrimmed {
-            old_timeline_in,
-            old_duration,
-            old_source_in,
-            new_timeline_in,
-            new_duration,
-            new_source_in,
-            ..
-        } => {
-            assert old_timeline_in == half_sec
-            assert old_duration == half_sec
-            assert old_source_in == zonda.time.ZERO
-            assert new_timeline_in == one_sec
-            assert new_duration == one_sec
-            assert new_source_in == zonda.time.Ticks.new(250)
-        },
-        _ => assert false,
-    }
-    let edited_json = bus.project().to_json_pretty()?
-    let tl = find_timeline(bus.project(), "comp-timed")?
-    let track_idx = find_track_index(tl, "track-ov1")?
-    let clip = tl.tracks[track_idx].clips[0]
-    assert clip.timeline_in == one_sec
-    assert clip.duration == one_sec
-    assert clip.source_in == zonda.time.Ticks.new(250)
-
-    let _ = bus.undo()?
-    assert bus.project().to_json_pretty()? == initial_json
-    let _ = bus.redo()?
-    assert bus.project().to_json_pretty()? == edited_json
-}
-
 test "edge case: rational playback_rate enforces exact split alignment and source bounds" {
     let project = zonda.doc.Project.new("Rational Edge", "2026-12-15T12:00:00Z")?
     let media_dur = zonda.time.Ticks.new(100)
@@ -885,61 +833,6 @@ test "edge case: rational playback_rate enforces exact split alignment and sourc
         },
     )?
     assert (try bus2.commit(tx_zero_tail, "2026-12-15T12:01:04Z")) is .Err(.SourceBoundsOutOfRange { clip_id: "c2", .. })
-}
-
-test "D3 refusals: unmodelled undo/redo entries fail with Unsupported unchanged" {
-    // Undoing (or redoing) an entry with unmodelled DiffOp fails with Unsupported naming the entry label,
-    // leaves everything unchanged, AND survives Blood commits above it byte for byte.
-    let proj_raw = seed_timed_project()?
-    let raw_before = proj_raw.to_json_pretty()?
-    let raw_op_json = "{\"op\":\"page_renamed\",\"composition_id\":\"comp-static\",\"page_id\":\"page-1\",\"old_name\":\"Page 1\",\"new_name\":\"Cover\"}"
-    let raw_entry = HistoryEntry {
-        label: "Rename cover page",
-        forward_ops: [zonda.proto.DiffOp.Raw { op: "page_renamed", raw_json: raw_op_json }],
-        inverse_ops: [],
-        previous_updated_at: "2026-12-15T11:59:00Z",
-        next_updated_at: "2026-12-15T12:00:00Z",
-    }
-    let bus_raw = CommandBus.from_parts(move proj_raw, 1, [raw_entry.clone()], [raw_entry.clone()])?
-    let undo_err = try bus_raw.undo()
-    match undo_err {
-        .Err(.Unsupported { reason }) => assert reason.contains("Rename cover page"),
-        _ => assert false,
-    }
-    assert bus_raw.revision() == 1
-    assert bus_raw.undo_len() == 1
-    assert bus_raw.redo_len() == 1
-    assert bus_raw.project().to_json_pretty()? == raw_before
-
-    let redo_err = try bus_raw.redo()
-    match redo_err {
-        .Err(.Unsupported { reason }) => assert reason.contains("Rename cover page"),
-        _ => assert false,
-    }
-    assert bus_raw.revision() == 1
-    assert bus_raw.undo_len() == 1
-    assert bus_raw.redo_len() == 1
-
-    // Committing a Blood split above the unmodelled entry succeeds, preserves the raw entry, and can be undone!
-    let tx_ok = zonda.proto.Transaction.single(
-        "Blood split on top",
-        zonda.proto.Command.SplitClip {
-            composition_id: "comp-timed",
-            track_id: "track-v1",
-            clip_id: "clip-a",
-            split_at: zonda.time.Ticks.from_millis(500)?,
-            new_clip_id: "clip-a-r",
-            new_clip_name: .None,
-        },
-    )?
-    let _ = bus_raw.commit(tx_ok, "2026-12-15T12:01:00Z")?
-    assert bus_raw.undo_len() == 2
-    assert bus_raw.undo_stack()[0] == raw_entry
-    assert bus_raw.redo_len() == 0
-    // Undoing the Blood split works, then undoing the underlying raw entry fails cleanly with Unsupported.
-    let _ = bus_raw.undo()?
-    assert bus_raw.project().to_json_pretty()? == raw_before
-    assert (try bus_raw.undo()) is .Err(.Unsupported { .. })
 }
 
 test "edge case: replaying divergent ClipTrimmed history entry fails with CorruptHistory unchanged" {

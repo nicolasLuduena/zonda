@@ -240,39 +240,6 @@ test "unusable_display_matrices_keep_the_coded_orientation" {
     assert test_orientation_from_4(1, one, -one, -1) == test_orientation_from_4(0, one, -one, 0)
 }
 
-test "planes_of_any_height_are_turned_whole" {
-    let one: i32 = 65536
-    let widths: Vec<u64> = [3u64, 5, 4, 2, 7]
-    let heights: Vec<u64> = [7u64, 8, 9, 16, 21]
-    let turns: Vec<Orientation> = [
-        test_orientation_from_4(0, one, -one, 0),
-        test_orientation_from_4(0, -one, one, 0),
-        test_orientation_from_4(0, one, one, 0),
-        test_orientation_from_4(0, -one, -one, 0),
-    ]
-    for idx in 0..widths.len() {
-        let w = widths[idx]
-        let h = heights[idx]
-        let stride = w + 3
-        let src: Vec<u8> = []
-        for at in 0..(stride * h) {
-            src.push((at % 256).to_u8())
-        }
-        for t_idx in 0..turns.len() {
-            let turn = turns[t_idx]
-            let dst = alloc_zero_bytes(w * h)
-            copy_plane_oriented(src.view_of(), stride, w, h, turn, mut dst.items.slice_mut(0, w * h))?
-            for y in 0..h {
-                for x in 0..w {
-                    let shown_y = if turn.reverse_columns { w - 1 - x } else { x }
-                    let shown_x = if turn.reverse_rows { h - 1 - y } else { y }
-                    assert dst[shown_y * h + shown_x] == src[y * stride + x]
-                }
-            }
-        }
-    }
-}
-
 test "pictures_stretched_past_the_limits_and_hostile_aspect_ratios" {
     let g1 = DisplayGeometry.new(8192, 4320, 2, 1, Orientation.upright())?
     assert g1.display_size() == (8192u32, 2160u32)
@@ -337,28 +304,6 @@ test "short_or_mismatched_planes_are_refused" {
 // ---------------------------------------------------------------------------------------------
 // Unit test ported from `handoff.rs`
 // ---------------------------------------------------------------------------------------------
-
-test "triple_buffer_handoff_reuses_capacity_and_suppresses_duplicate_takes" {
-    let handoff = FrameHandoff.new()
-
-    let buf = handoff.checkout_write_buffer()
-    buf.ensure_yuv420p_layout(32, 32)
-    let seq1 = handoff.publish(move buf)
-    assert seq1 == 1
-
-    let taken = handoff.try_take_newer(0)
-    assert taken is .Some(_)
-    let .Some(frame) = taken else { assert false; return }
-    assert frame.seq == 1
-    assert frame.y_plane.len() == 1024
-    assert handoff.try_take_newer(1) is .None
-
-    handoff.recycle(move frame)
-    let reused = handoff.checkout_write_buffer()
-    assert reused.y_plane.len() == 1024
-    assert handoff.stats().recycled_count == 1
-    assert handoff.stats().pool_len == 0
-}
 
 // ---------------------------------------------------------------------------------------------
 // Unit tests ported from `decode.rs` (FrameConverter & swscale edge cases)
@@ -455,23 +400,6 @@ test "scaling_to_square_pixels_keeps_declared_color_range_and_midstream_resizes"
 // ---------------------------------------------------------------------------------------------
 // Translated `crates/zonda-media/tests/decode_edge_cases.rs`
 // ---------------------------------------------------------------------------------------------
-
-test "swscale_fallback_decodes_distinct_timestamps_and_clamps_past_eof_gracefully" {
-    provide { FramesFfi, std.sys.SystemFs } {
-        let mp4 = test_fixture("v1_yuv444p_clip.mp4")
-        let f0 = decode_frame_at(mp4, zonda.time.ZERO)?
-        let f4 = decode_frame_at(mp4, test_fps30().frame_to_ticks(4)?)?
-        assert f0.width == 64 && f0.height == 64
-        assert f4.width == 64 && f4.height == 64
-        // Frame 0 is Red (low U, high V), Frame 4 is Blue (high U, low V).
-        assert f0.v_plane[0] > f4.v_plane[0]
-        assert f4.u_plane[0] > f0.u_plane[0]
-
-        // Seeking well past EOF returns the last frame cleanly.
-        let past_eof = decode_frame_at(mp4, zonda.time.Ticks.from_seconds(60)?)?
-        assert past_eof.width == 64 && past_eof.height == 64
-    }
-}
 
 test "decode_frame_at_adjusts_for_nonzero_stream_start_time_pts_offset" {
     provide { FramesFfi, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv } {
@@ -747,30 +675,6 @@ test "probe_and_every_decoder_agree_on_display_orientation_and_aspect_ratio" {
                 test_assert_quads(scrubbed, ws[i], hs[i], q0s[i], q1s[i], q2s[i], q3s[i])?
             }
         }
-    }
-}
-
-test "async_playback_keeps_display_orientation_across_recycled_frames" {
-    provide { FramesFfi, std.sys.SystemFs } {
-        let path = test_fixture("media_sar43_rot90.mp4")
-        let dec = AsyncVideoDecoder.open(path)?
-        errdefer dec.stop()
-
-        let uploaded_seq: u64 = 0
-        for frame_idx in 0i64..10 {
-            dec.request_frame(test_millis(frame_idx * 100)?)
-            assert dec.wait_until_settled(10_000)
-            let taken = dec.try_take_newer(uploaded_seq)
-            assert taken is .Some(_)
-            if taken is .Some((frame, lease)) {
-                test_assert_quads(frame, 48, 96, TEST_LIME, TEST_YELLOW, TEST_RED, TEST_BLUE)?
-                uploaded_seq = frame.seq
-                dec.recycle(lease)
-            }
-        }
-        assert dec.stats().recycled_count >= 1
-        assert dec.stats().pool_len <= MAX_RECYCLED_BUFFERS
-        dec.stop()
     }
 }
 

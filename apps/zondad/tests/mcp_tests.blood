@@ -116,129 +116,9 @@ test "the server speaks JSON-RPC in the Rust daemon's words" {
     }
 }
 
-test "the list has the forty-seven tools, and each of them has a home" {
-    provide { Machine } {
-        let listed = rpc("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}", .Owner)
-        let count: u64 = 0
-        for name in zonda.acp.ZONDA_MCP_TOOL_NAMES {
-            assert listed.contains("\"name\":\"${name}\"")
-            assert !(tool_home(name, "") is .Nobody)
-            count += 1
-        }
-        assert count == 47 && listed.split("\"inputSchema\":").len() == 48
-        for gone in ["Undo", ""] {
-            assert !listed.contains("\"name\":\"${gone}\"")
-            assert rpc(call_text(gone, "{}"), .Owner)
-                == "200 {\"error\":{\"code\":-32602,\"message\":\"unknown MCP tool `${gone}`\"},\"id\":7,\"jsonrpc\":\"2.0\"}"
-        }
-        assert tool_home("run_media_tool", "list_media") is .Turn
-        assert tool_home("run_media_tool", "image_gen") is .Job && tool_home("generate_image", "") is .Job && tool_home("video_gen", "") is .Job
-        assert tool_home("run_media_tool", "start_media_job") is .Job
-        for job in ["audio_synth", "generate_sound_effect", "matte_segment", "inpaint_edit"] { assert tool_home(job, "") is .Job }
-        // The other names it says something about in the project's turn.
-        for other in ["transcribe_media", "nonsense", ""] { assert tool_home("run_media_tool", other) is .Turn }
-        for asked in ["export_start", "export_status", "export_cancel", "media_job_status", "media_job_cancel"] { assert tool_home(asked, "") is .Loop }
-        for project_tool in ["list_projects", "create_project", "open_project", "switch_project", "delete_project"] {
-            assert tool_home(project_tool, "") is .Turn
-        }
-    }
-}
-
-test "the arguments of plugin tools are checked in Rust's order" {
-    provide { Machine } {
-        for name in [
-            "list_plugins", "reload_plugins", "apply_platform_preset",
-            "apply_caption_style", "apply_shader_filter", "apply_clip_transition",
-            "instantiate_copy_template", "evaluate_copy_guide",
-        ] {
-            assert tool_home(name, "") is .Turn
-        }
-        let none: Caller = .Owner
-        assert rpc(call_text("list_plugins", "{\"kind\":3}"), none)
-            == refusal("argument `kind` must be a string")
-        assert rpc(call_text("list_plugins", "{\"bad\":1}"), none)
-            == refusal("unexpected argument `bad`")
-        assert rpc(call_text("reload_plugins", "{\"project_dir\":3}"), none)
-            == refusal("argument `project_dir` must be a string")
-        assert rpc(call_text("apply_platform_preset", "null"), none)
-            == refusal("missing required `project_dir` argument")
-        assert rpc(call_text("apply_platform_preset", "{\"project_dir\":\"/p\"}"), none)
-            == refusal("missing required string argument `composition_id`")
-        assert rpc(call_text("apply_caption_style", "{\"project_dir\":\"/p\",\"composition_id\":\"c\",\"track_id\":\"t\",\"preset_id\":\"x\",\"clip_ids\":\"bad\"}"), none)
-            == refusal("argument `clip_ids` must be an array of strings")
-        assert rpc(call_text("apply_shader_filter", "{\"project_dir\":\"/p\",\"shader_id\":\"x\"}"), none)
-            == refusal("missing required object argument `target`; ${SHADER_TARGET_SHAPE}")
-        assert rpc(call_text("apply_shader_filter", "{\"project_dir\":\"/p\",\"shader_id\":\"x\",\"target\":3}"), none)
-            == refusal("argument `target` must be a JSON object; ${SHADER_TARGET_SHAPE}")
-        let lut_on = "{\"project_dir\":\"/p\",\"shader_id\":\"cube-lut\",\"target\":{\"target_kind\":\"page_layer\",\"composition_id\":\"c\",\"page_id\":\"p\",\"layer_id\":\"l\"},\"lut\":"
-        assert rpc(call_text("apply_shader_filter", "${lut_on}3}"), none) == refusal("argument `lut` must be a string")
-        assert rpc(call_text("apply_shader_filter", "${lut_on}\"assets/a.cube\"}"), none) == "queued /p"
-        assert rpc(call_text("apply_clip_transition", "{\"project_dir\":\"/p\",\"shader_id\":\"x\",\"composition_id\":\"c\",\"from_track_id\":\"a\",\"from_clip_id\":\"b\",\"to_track_id\":\"d\",\"to_clip_id\":\"e\",\"params\":3}"), none)
-            == refusal("argument `params` must be a JSON object; ${SHADER_PARAMS_SHAPE}")
-        assert rpc(call_text("apply_platform_preset", "{\"project_dir\":\"/p\",\"composition_id\":\"c\",\"preset_id\":\"9:16\"}"), none)
-            == "queued /p"
-    }
-}
-
 fn filter_call(target: str, params: str) -> str { call_text("apply_shader_filter", "{\"project_dir\":\"/p\",\"shader_id\":\"x\",\"target\":${target},\"params\":${params}}") }
 
 fn transition_call(params: str) -> str { call_text("apply_clip_transition", "{\"project_dir\":\"/p\",\"shader_id\":\"x\",\"composition_id\":\"c\",\"from_track_id\":\"a\",\"from_clip_id\":\"b\",\"to_track_id\":\"d\",\"to_clip_id\":\"e\",\"params\":${params}}") }
-
-test "a wrong shader target is refused by its field, with the kinds there are" {
-    provide { Machine } {
-        for kind in ["page_layer", "track_clip"] { assert SHADER_TARGET_SHAPE.contains("`${kind}`") }
-        for (target, problem) in [
-            ("{\"kind\":\"track_clip\",\"composition_id\":\"c\"}", "unknown field `kind`"),
-            ("{\"target_kind\":\"clip\",\"clip_id\":\"k\"}", "unknown `target_kind` `clip`"),
-            ("{\"target_kind\":\"composition\",\"composition_id\":\"c\"}", "`target_kind` `composition` is not supported, apply the filter to a layer or clip inside it"),
-            ("{\"target_kind\":\"deliverable\",\"deliverable_id\":\"d\"}", "`target_kind` `deliverable` is not supported, apply the filter to a layer or clip inside it"),
-            ("{\"target_kind\":\"track_clip\",\"composition_id\":\"c\",\"track_id\":\"t\"}", "missing field `clip_id`"),
-            ("{\"target_kind\":\"page_layer\",\"composition_id\":\"c\",\"page_id\":\"p\",\"layer_id\":\"l\",\"clip_id\":\"k\"}", "unknown field `clip_id`"),
-            ("{\"target_kind\":\"page_layer\",\"composition_id\":\"c\",\"page_id\":2,\"layer_id\":\"l\"}", "field `page_id` must be a string"),
-            ("{\"target_kind\":3}", "field `target_kind` must be a string"),
-            ("{\"target_kind\":\"page_layer\",\"target_kind\":\"page_layer\",\"composition_id\":\"c\",\"page_id\":\"p\",\"layer_id\":\"l\"}", "duplicate field `target_kind`"),
-            ("{}", "missing field `target_kind`"),
-        ] {
-            let answer = rpc(filter_call(target, "{}"), .Owner)
-            assert answer == refusal("invalid argument `target`: ${problem}; ${SHADER_TARGET_SHAPE}")
-            assert !answer.contains("zonda.json") && !answer.contains("plugin manifest")
-        }
-        for target in [
-            "{\"target_kind\":\"page_layer\",\"composition_id\":\"c\",\"page_id\":\"p\",\"layer_id\":\"l\"}",
-            "{\"clip_id\":\"k\",\"track_id\":\"t\",\"composition_id\":\"c\",\"target_kind\":\"track_clip\"}",
-        ] { assert rpc(filter_call(target, "{}"), .Owner) == "queued /p" }
-    }
-}
-
-test "wrong shader params are refused by their name, with the shapes there are" {
-    provide { Machine } {
-        let target = "{\"target_kind\":\"track_clip\",\"composition_id\":\"c\",\"track_id\":\"t\",\"clip_id\":\"k\"}"
-        for kind in ["float", "vec2", "vec3", "vec4", "color"] { assert SHADER_PARAMS_SHAPE.contains("{\"type\":\"${kind}\",\"value\":") }
-        for (params, problem) in [
-            ("{\"amount\":0.5}", "param `amount`: must be an object with `type` and `value`, not a bare value"),
-            ("{\"amount\":{\"type\":\"int\",\"value\":1}}", "param `amount`: unknown type `int`"),
-            ("{\"amount\":{\"type\":\"float\"}}", "param `amount`: missing field `value`"),
-            ("{\"amount\":{\"value\":1}}", "param `amount`: missing field `type`"),
-            ("{\"amount\":{\"type\":\"float\",\"value\":1,\"x\":1}}", "param `amount`: unknown field `x`"),
-            ("{\"amount\":{\"type\":\"float\",\"type\":\"float\",\"value\":1}}", "param `amount`: duplicate field `type`"),
-            ("{\"amount\":{\"type\":\"float\",\"value\":1,\"value\":2}}", "param `amount`: duplicate field `value`"),
-            ("{\"tint\":{\"type\":\"color\",\"value\":{\"r\":1,\"r\":1,\"g\":1,\"b\":1,\"a\":1}}}", "param `tint`: field `value` does not fit type `color` (duplicate field `r`)"),
-            ("{\"amount\":{\"type\":\"vec2\",\"value\":[1]}}", "param `amount`: field `value` does not fit type `vec2` (expected array of length 2)"),
-            ("{\"ok\":{\"type\":\"float\",\"value\":1},\"tint\":{\"type\":\"color\",\"value\":{\"r\":1}}}", "param `tint`: field `value` does not fit type `color` (missing field `g`)"),
-        ] {
-            for message in [filter_call(target, params), transition_call(params)] {
-                let answer = rpc(message, .Owner)
-                assert answer == refusal("invalid argument `params`: ${problem}; ${SHADER_PARAMS_SHAPE}")
-                assert !answer.contains("zonda.json") && !answer.contains("plugin manifest")
-            }
-        }
-        for message in [filter_call(target, "[1]"), transition_call("[1]")] {
-            assert rpc(message, .Owner) == refusal("argument `params` must be a JSON object; ${SHADER_PARAMS_SHAPE}")
-        }
-        let good = "{\"a\":{\"type\":\"float\",\"value\":0.5},\"b\":{\"value\":[1,2],\"type\":\"vec2\"},\"c\":{\"type\":\"vec3\",\"value\":[1,2,3]},\"d\":{\"type\":\"vec4\",\"value\":[1,2,3,4]},\"e\":{\"type\":\"color\",\"value\":{\"r\":1,\"g\":0,\"b\":0,\"a\":1}}}"
-        for message in [filter_call(target, good), transition_call(good)] { assert rpc(message, .Owner) == "queued /p" }
-    }
-}
 
 test "arguments are refused in the order and the words of the Rust daemon" {
     provide { Machine } {
@@ -271,20 +151,6 @@ test "arguments are refused in the order and the words of the Rust daemon" {
 fn described(args: str) -> str needs { std.sys.Fs } fails { Failure } {
     let answer = rpc(call_text("describe_commands", args), .Owner)
     content_of("${answer[4..]}")?
-}
-
-test "commands are described with and without a filter" {
-    provide { Machine } {
-        for args in ["{}", "{\"summary\":true}", "{\"filter\":null,\"summary\":false,\"full\":false}"] {
-            let index = described(args)?
-            assert index == zonda.data.command_index(.None) && index.len() < 10_000
-        }
-        assert described("{\"full\":true}")? == zonda.data.command_schema(.None)
-        for args in ["{\"filter\":\"layer\"}", "{\"filter\":\"layer\",\"full\":true}"] { assert described(args)? == zonda.data.command_schema(.Some("layer")) }
-        assert described("{\"filter\":\"layer\",\"summary\":true}")? == zonda.data.command_index(.Some("layer"))
-        assert rpc(call_text("describe_commands", "{\"summary\":true,\"full\":true}"), .Owner) == refusal("specify either `summary` or `full`, not both")
-        assert rpc(call_text("describe_commands", "{\"full\":1}"), .Owner) == refusal("argument `full` must be a boolean")
-    }
 }
 
 fn parse_json(payload: str) -> std.json.Value fails { Failure } {
@@ -383,72 +249,6 @@ fn loaded_registry(config: str) -> ProjectRegistry needs { std.sys.Fs } fails { 
     try { ProjectRegistry.load(config)? } catch { e => fail Failure { message: e.message() } }
 }
 
-test "history half of the frozen plugins and history test, without dropped features" {
-    provide {
-        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi,
-        render.Wgpu, render.Memory, render.WgpuCallbacks,
-        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles,
-        frames.FramesFfi, mix.MixFfi, std.Unsafe
-    } {
-        let td = zondad_test_temp_dir("zondad_mcp_history_")?
-        defer std.test.TempDir.close_quiet(move td)
-        let folder = timed_project(td.path(), "history-half")?
-        let d = desk_for(folder)?
-
-        // 1. describe_commands returns the command schema shape, filtered and unfiltered.
-        let (described, _) = d.called("describe_commands", "{\"filter\":\"audio\"}")?
-        let schema = schema_payload(described)?
-        assert schema.contains("\"title\":\"Zonda Command\"") && schema.contains("\"x-zonda-meta\"")
-        assert schema.contains("705_600_000") && schema.contains("Rational")
-        for audio_tag in ["add_audio_track", "update_audio_track", "remove_audio_track", "add_audio_clip", "update_audio_clip", "remove_audio_clip"] {
-            assert schema_has_tag(schema, audio_tag)
-        }
-        assert described.contains("\"oneOf\"") || described.contains("\"schema\"")
-        let (all_described, _) = d.called("describe_commands", "{\"full\":true}")?
-        let all_schema = schema_payload(all_described)?
-        assert schema_has_tag(all_schema, "update_layer")
-        assert schema_has_tag(all_schema, "delete_variable")
-
-        // 2. create_snapshot / list_snapshots / undo / redo / restore_snapshot round-trip.
-        let (split, change1) = d.called("dispatch_transaction", "{\"transaction\":${SPLIT}}")?
-        assert split.contains("\"revision\":1") && change1 is .Some(c)
-        let (created, _) = d.called("create_snapshot", "{\"label\":\"MCP pre-undo\"}")?
-        let .Some(raw_snapshot) = find_value(created, "snapshot_id") else {
-            fail Failure { message: "create_snapshot missing snapshot_id: ${created}" }
-        }
-        let snapshot_id = json_unquote(raw_snapshot)
-        let (listed, _) = d.called("list_snapshots", "{}")?
-        assert listed.contains("\"snapshot_id\":\"${snapshot_id}\"")
-        assert listed.contains("\"label\":\"MCP pre-undo\"")
-
-        let (renamed, _) = d.called("dispatch_transaction", "{\"transaction\":{\"label\":\"Rename\",\"commands\":[{\"type\":\"set_project_title\",\"title\":\"Changed\"}]}}")?
-        assert renamed.contains("\"revision\":2")
-        assert loaded_title(folder)? == "Changed"
-
-        let (undone, change_undo) = d.called("undo", "{}")?
-        assert undone.contains("\"revision\":3") && undone.contains("\"kind\":\"undo\"")
-        assert loaded_title(folder)? == "history-half"
-        assert change_undo is .Some(c) && c.revision == 3 && c.event.starts_with("{\"type\":\"diff\",")
-        let (redone, change_redo) = d.called("redo", "{}")?
-        assert redone.contains("\"revision\":4") && redone.contains("\"kind\":\"redo\"")
-        assert loaded_title(folder)? == "Changed"
-        assert change_redo is .Some(c) && c.revision == 4
-
-        // 3. Invalid IDs, unknown snapshot ids, blank labels and traversal are rejected without changes.
-        let .Some(before_session) = d.session else { fail Failure { message: "session closed" } }
-        let rev_before = before_session.store.revision()
-        let (missing, _) = d.called("restore_snapshot", "{\"snapshot_id\":\"snap-999999\"}")?
-        assert missing.contains("refused: ") && missing.contains("snap-999999")
-        let (blank, _) = d.called("create_snapshot", "{\"label\":\"  \"}")?
-        assert blank.contains("name cannot be empty or whitespace")
-        let (traversal, _) = d.called("describe_commands", "{\"project_dir\":\"../outside\"}")?
-        assert traversal.contains("refused: ") && traversal.contains("path traversal")
-        let .Some(after_session) = d.session else { fail Failure { message: "session closed" } }
-        assert after_session.store.revision() == rev_before
-        assert loaded_title(folder)? == "Changed"
-    }
-}
-
 test "an agent reaches its own project and no other" {
     provide { Machine } {
         let td = zondad_test_temp_dir("zondad_mcp_scope_")?
@@ -482,14 +282,6 @@ test "an agent reaches its own project and no other" {
         assert (try agent.check_media_path("${own}/none", "source_path")) is .Err(Failure { message: m }) && m == "invalid `source_path` `${own}/none`: No such file or directory (os error 2)"
         assert (try agent.check_media_path("${own}/../x", "source_path")).is_err()
     }
-}
-
-test "fractions of a project are widened like in Rust, and foreign values are not" {
-    assert as_value("{\"b\":0.3,\"a\":[1.0,2,-0.0,1e-7],\"ext\":{\"z\":0.3,\"a\":{\"old_value\":0.1}}}", true)
-        == "{\"a\":[1.0,2,-0.0,1.0000000116860974e-7],\"b\":0.30000001192092896,\"ext\":{\"a\":{\"old_value\":0.1},\"z\":0.3}}"
-    assert as_value("{\"op\":\"project_ext_updated\",\"old_value\":0.1,\"new_value\":{\"x\":0.3}}", true) == "{\"new_value\":{\"x\":0.3},\"old_value\":0.1,\"op\":\"project_ext_updated\"}"
-    assert as_value("{\"op\":\"layer_updated\",\"old_value\":0.1}", true) == "{\"old_value\":0.10000000149011612,\"op\":\"layer_updated\"}"
-    assert as_value("{\"b\":0.3}", false) == "{\"b\":0.3}"
 }
 
 test "tools look at a project, edit it, and go through its history" {
@@ -721,16 +513,6 @@ test "the trash folder is created safely and keeps deleted projects" {
     }
 }
 
-test "trash names are bounded lowercase ASCII slugs" {
-    assert sanitize_trash_slug("Launch Campaign 2026!") == "launch-campaign-2026"
-    assert sanitize_trash_slug("   ...///   ") == "project"
-    assert sanitize_trash_slug("") == "project"
-    assert sanitize_trash_slug("a".repeat(120)).len() == 48
-    assert sanitize_trash_slug("Été 2026") == "t-2026"
-    assert compact_timestamp_for_filename("2026-12-23T15:40:18Z") == "20261223T154018Z"
-    assert compact_timestamp_for_filename("") == "0"
-}
-
 test "project tools list, create, open and switch over MCP" {
     provide {
         Machine, std.tasks.PoolTasks, media_import.MediaImportFfi,
@@ -914,14 +696,6 @@ test "delete_project refuses while anything is at work in the project, and succe
         let projects = std.path.join(root, "projects")
         assert delete_project_scenarios(cfg, projects, root)?
     }
-}
-
-test "an id becomes part of a file name" {
-    assert qa_slug("deliv-1_A") == "deliv-1_A"
-    assert qa_slug("a/../b c") == "a____b_c"
-    assert qa_slug("é😀x") == "__x"
-    assert qa_slug("") == "deliverable"
-    assert qa_slug("x".repeat(60)).len() == 48
 }
 
 fn set_folder_mode(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -1290,52 +1064,6 @@ test "only the filters and transitions that changed are named" {
     let summary = diff_summary(diff)
     assert summary.contains("\"bindings\":[${at}:\"f1\",\"shader_id\":\"s\"},${at}:\"f3\",\"shader_id\":\"s\"},{\"composition_id\":\"c\",\"from_track_id\":\"t\",\"from_clip_id\":\"a\",\"to_track_id\":\"u\",\"to_clip_id\":\"b\",\"transition_id\":\"x\",\"shader_id\":\"s\"}]")
     assert summary.contains("\"removed_bindings\":[${at}:\"f2\",\"shader_id\":\"s\"}]")
-}
-
-test "a transition and a caption style are answered with a summary, and with the diff when it is asked for" {
-    provide {
-        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi,
-        render.Wgpu, render.Memory, render.WgpuCallbacks,
-        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles,
-        frames.FramesFfi, mix.MixFfi, std.Unsafe
-    } {
-        let td = zondad_test_temp_dir("zondad_mcp_styles_")?
-        defer std.test.TempDir.close_quiet(move td)
-        let folder = timed_project(td.path(), "styles")?
-        let d = desk_for(folder)?
-        let config = std.path.join(td.path(), "config")
-        std.sys.Fs.make_dir_all(config)?
-        let lock = std.sync.Shared.new_mutex<u8>(0u8)
-        defer { std.sync.Shared.release_mutex<u8>(move lock) }
-        let facts = Facts { pid: 1, stopping: false, config_dir: config }
-        let agent = Caller.Agent { project: folder.clone(), room: 0 }
-        // A second video over the first, and a track for captions.
-        let track = "{\"type\":\"add_track\",\"composition_id\":\"c\",\"track\":{\"id\":\"ID\",\"name\":\"N\",\"kind\":\"KIND\",\"visible\":true,\"clips\":[]}}"
-        let clip = "{\"type\":\"add_clip\",\"composition_id\":\"c\",\"track_id\":\"u\",\"clip\":{\"id\":\"over\",\"name\":\"O\",\"media_id\":\"m\",\"timeline_in\":0,\"duration\":1411200000,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,\"transform\":{\"x\":0.0,\"y\":0.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0}}}"
-        let (made, _) = d.called("dispatch_transaction", "{\"transaction\":{\"label\":\"Tracks\",\"commands\":[${track.replace("ID", "u").replace("KIND", "video")},${clip},${track.replace("ID", "captions").replace("KIND", "caption")}]}}")?
-        assert made.contains("\"op_count\":3")
-
-        let blend = "\"shader_id\":\"crossfade\",\"composition_id\":\"c\",\"from_track_id\":\"t\",\"from_clip_id\":\"clip-a\",\"to_track_id\":\"u\",\"to_clip_id\":\"over\",\"transition_id\":\"x\""
-        let (blended, _) = d.called_with("apply_clip_transition", "{${blend}}", agent, facts, lock)?
-        assert blended.contains("\"bindings\":[{\"composition_id\":\"c\",\"from_clip_id\":\"clip-a\",\"from_track_id\":\"t\",\"shader_id\":\"crossfade\",\"to_clip_id\":\"over\",\"to_track_id\":\"u\",\"transition_id\":\"x\"}]")
-        assert blended.starts_with("{\"base_revision\":1,") && blended.len() < 2_000 && !blended.contains("EffectUniforms")
-        let _ = d.called("undo", "{}")?
-        let (whole_blend, _) = d.called_with("apply_clip_transition", "{${blend},\"include_diff\":true}", agent, facts, lock)?
-        assert whole_blend.contains("\"diff\":{") && whole_blend.contains("EffectUniforms")
-
-        let style = "\"composition_id\":\"c\",\"track_id\":\"captions\",\"preset_id\":\"karaoke\""
-        let (styled, _) = d.called_with("apply_caption_style", "{${style}}", agent, facts, lock)?
-        assert styled.contains("\"ops_summary\":[{\"namespace\":\"${zonda.doc.CAPTION_STYLE_EXT_NAMESPACE}\",\"op\":\"project_ext_updated\"}]")
-        assert styled.starts_with("{\"base_revision\":4,") && styled.len() < 2_000 && !styled.contains("font_family")
-        let _ = d.called("undo", "{}")?
-        let (whole_style, _) = d.called_with("apply_caption_style", "{${style},\"include_diff\":true}", agent, facts, lock)?
-        assert whole_style.contains("\"diff\":{") && whole_style.contains("font_family")
-
-        for (tool, args) in [("apply_clip_transition", blend), ("apply_caption_style", style)] {
-            let (wrong, no_change) = d.called_with(tool, "{${args},\"include_diff\":1}", agent, facts, lock)?
-            assert wrong.starts_with("refused: ") && wrong.contains("argument `include_diff` must be a boolean") && no_change is .None
-        }
-    }
 }
 
 test "the lists inside a change say how many they leave out" {

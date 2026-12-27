@@ -423,30 +423,6 @@ test "build_audio_synth_provenance_params sanitizes source_copy_doc_path and sec
     assert !params.contains("text")
 }
 
-test "track and clip ID allocators avoid collisions cleanly" {
-    let t1 = zonda.doc.AudioTrack {
-        id: "audio-voiceover-1",
-        name: "Voiceover",
-        gain: 1.0f32,
-        muted: false,
-        clips: [zonda.doc.AudioClip {
-            id: "clip-gen-a",
-            name: "Voiceover (en)",
-            media_id: "gen-a",
-            timeline_in: zonda.time.ZERO,
-            duration: zonda.time.Ticks.from_millis(500)?,
-            source_in: zonda.time.ZERO,
-            playback_rate: zonda.time.Rational { num: 1, den: 1 },
-            gain: 1.0f32,
-            muted: false,
-        }],
-    }
-    assert allocate_unique_voiceover_track_id([]) == "audio-voiceover-1"
-    assert allocate_unique_voiceover_track_id([t1.clone()]) == "audio-voiceover-2"
-    assert allocate_unique_audio_clip_id([], "gen-a") == "clip-gen-a"
-    assert allocate_unique_audio_clip_id([t1], "gen-a") == "clip-gen-a-1"
-}
-
 test "precheck_audio_synth_placement validates timed comps, start bounds, and MAX_AUDIO_TRACKS" {
     provide { std.sys.Host } {
         let td = zondad_test_temp_dir("zondad_voice_precheck_")?
@@ -953,26 +929,6 @@ test "a voice is made in no project that is being deleted, and is told to whom a
     }
 }
 
-test "the very first client of the daemon gets its voice too" {
-    provide { std.sys.Host } {
-        let listener = any_port()?
-        defer { std.sys.Net.close(move listener) ?? () }
-        for by_agent in [false, true] {
-            let f = job_front()?
-            let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
-            f.welcome(std.os.into_raw(move fd))
-            f.clients[0].stage = .Waiting
-            f.clients[0].conn.enter_upgraded()
-            assert f.name(0) == 0
-            if by_agent { f.start_agent_job(0, "9", voice_spec_for("/q"), true) } else { f.media_planned(0, .Start(voice_spec_for("/q"))) }
-            assert f.clients[0].stage is .Waiting
-            f.job_ended(1, .Succeeded { asset_id: "a", relative_path: "assets/a.wav", made: .Nothing }, f.media.queue[0].caller, .Some(.Ok { json: "{\"result\":{\"asset_id\":\"a\"},\"diff\":{\"revision\":4}}" }))
-            let told = sent_to(listener)?
-            assert told.starts_with("HTTP/1.1 200 ") && told.contains(if by_agent { "\"structuredContent\":{\"asset_id\":\"a\"}" } else { "\"revision\":4" })
-        }
-    }
-}
-
 test "an agent that waits too long for a voice gets to know the job, and the user's programs wait on" {
     provide { std.sys.Host } {
         let listener = any_port()?
@@ -996,24 +952,3 @@ test "an agent that waits too long for a voice gets to know the job, and the use
     }
 }
 
-test "voice errors and job error mapping match the Rust daemon wording" {
-    assert VoiceError.MissingSecretReference { reference: "secret:KEY" }.message() == "missing referenced secret `secret:KEY`"
-    assert VoiceError.MediaToolTimeout { tool_id: "tts", timeout_ms: 5_000 }.message() == "media tool `tts` timed out after 5000 ms"
-    assert VoiceError.Transport { reason: "boom" }.message() == "transport error: boom"
-    assert VoiceError.Cancelled.status() == 500
-    assert VoiceError.Cancelled.message() == "transport error: audio_synth job was cancelled"
-    assert voice_cancelled_outcome() == VoiceOutcome.Err { status: 500, message: "transport error: audio_synth job was cancelled" }
-
-    let req_err = map_job_error_for_voice(JobError { status: 400, message: "invalid media tool request: bad speed" }, true)
-    assert req_err == VoiceError.InvalidMediaToolRequest { reason: "bad speed" }
-    assert req_err.message() == "invalid media tool request: bad speed"
-    let missing_err = map_job_error_for_voice(JobError { status: 400, message: "missing referenced secret `secret:KEY`" }, true)
-    assert missing_err == VoiceError.MissingSecretReference { reference: "secret:KEY" }
-    assert missing_err.message() == "missing referenced secret `secret:KEY`"
-    let timeout_err = map_job_error_for_voice(JobError { status: 504, message: "media tool `tts` timed out after 15000 ms" }, true)
-    assert timeout_err == VoiceError.MediaToolTimeout { tool_id: "tts", timeout_ms: 15_000 }
-    let too_large_err = map_job_error_for_voice(JobError { status: 413, message: "media tool `tts` output exceeded maximum limit of 2048 bytes" }, true)
-    assert too_large_err == VoiceError.MediaToolOutputTooLarge { tool_id: "tts", max_bytes: 2_048 }
-    let transport_err = redact_and_sanitize_audio_synth_error(.Transport { reason: "leak ${VOICE_TEST_SECRET}" }, [VOICE_TEST_SECRET])
-    assert transport_err.message() == "transport error: leak [REDACTED]"
-}

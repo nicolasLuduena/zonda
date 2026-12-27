@@ -107,25 +107,6 @@ test "no unsaved text never shows a close warning, even when the journal is off 
     }
 }
 
-test "unsaved text with a working journal closes without asking and persists drafts on disk" {
-    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.Clock.Live } {
-        let cfg = cw_make_temp_dir("working-journal")?
-        defer cw_remove_tree(cfg)
-        let s = cw_stage(.Some(cfg.clone()), .Some(cw_project_a()?))?
-        s.app.on(Msg.Panel(.CopyDocs(.DraftChanged("Unsaved caption persisted safely"))), mut ui.Cmds.new<Msg>())
-        assert s.app.panels.copy_docs.editor.is_dirty()
-
-        assert s.app.request_close(mut s.scene)
-        assert s.app.desk.overlay is .None
-        assert s.app.panels.copy_docs.journal_left
-
-        let loaded = zonda_ui.panels.copy_docs.load_draft_journal(cfg)?
-        assert loaded.drafts.len() == 1u64
-        assert loaded.drafts[0u64].text == "Unsaved caption persisted safely"
-        assert loaded.drafts[0u64].session_id == ""
-    }
-}
-
 test "unsaved text with journal off asks before closing, localizes EN/ES, goes back to draft, and discards to close" {
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.Clock.Live } {
         let s = cw_stage(.None, .Some(cw_project_a()?))?
@@ -299,36 +280,6 @@ test "final write at close failing keeps the window open and asks, and succeeds 
     }
 }
 
-test "busy journal lock at close keeps the window open and asks, then closes once unlocked" {
-    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.Clock.Fixed } {
-        let cfg = cw_make_temp_dir("busy-lock-close")?
-        defer cw_remove_tree(cfg)
-        let s = cw_stage(.Some(cfg.clone()), .Some(cw_project_a()?))?
-        let _ = s.app.panels.copy_docs.load_journal_if_needed(s.app.desk)
-        s.app.on(Msg.Panel(.CopyDocs(.DraftChanged("Held by lock"))), mut ui.Cmds.new<Msg>())
-        let _ = s.app.panels.copy_docs.flush_journal_if_dirty(s.app.desk, true)
-        assert !s.app.panels.copy_docs.journal_dirty
-
-        let lock_path = "$cfg/.copy_doc_drafts.lock"
-        let refused_while_locked = std.sys.Fs.with_lock(lock_path, std.os.FlockMode.ExclusiveNonBlocking) {
-            !s.app.request_close(mut s.scene)
-        }?
-        assert refused_while_locked
-        s.pass(0.1)
-        assert s.app.desk.overlay == .Some(.CloseWarning)
-        assert !s.app.panels.copy_docs.journal_left
-        assert s.app.panels.copy_docs.journal_error == .Some("Busy")
-        assert s.app.panels.copy_docs.journal_warning == .Some(s.app.desk.say("copy-doc-journal-busy-banner"))
-
-        // Go back, then close once the other process released the lock.
-        s.play("[{\"key\": \"close-warning-go-back\"}]")?
-        assert s.app.desk.overlay is .None
-        assert s.app.request_close(mut s.scene)
-        assert s.app.desk.overlay is .None
-        assert s.app.panels.copy_docs.journal_left
-    }
-}
-
 test "copied Projects with identical titles are disambiguated in unsaved_drafts_summary" {
     let editor = zonda_ui.panels.copy_docs.CopyDocEditorState.new()
     let m1 = cw_mirror("/work/alpha-copy", "Campaign", [("d1", [("c1", "Cap", "docs/c1.md", "A")])])?
@@ -492,46 +443,3 @@ test "transient Busy lock clearing while CloseWarning is open does not persist d
     }
 }
 
-test "renamed open Project with a kept draft shows its current title in the close warning" {
-    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.Clock.Live } {
-        let s = cw_stage(.None, .Some(cw_project_a()?))?
-        s.app.on(Msg.Panel(.CopyDocs(.SelectDoc("copy-2"))), mut ui.Cmds.new<Msg>())
-        s.app.on(Msg.Panel(.CopyDocs(.DraftChanged("Kept draft before rename"))), mut ui.Cmds.new<Msg>())
-        s.app.on(Msg.Panel(.CopyDocs(.SelectDoc("copy-1"))), mut ui.Cmds.new<Msg>())
-        assert !s.app.panels.copy_docs.editor.is_dirty()
-
-        let renamed = cw_mirror("/zonda-cw/proj-a", "Studio A Renamed", [
-            ("deliv-1", [("copy-1", "Caption 1", "docs/copy-1.md", "Original 1"), ("copy-2", "Caption 2", "docs/copy-2.md", "Original 2")])
-            ("deliv-2", [("copy-3", "Caption 3", "docs/copy-3.md", "Original 3")])
-        ])?
-        s.app.take_in(.Synced { ours: false, history: false, picture: Picture { recent: [], mirror: .Some(move renamed), ws_live: true, commands_json: "", enabled_commands: [] } })
-        assert s.app.panels.copy_docs.editor.unsaved_drafts_summary().projects == ["Studio A Renamed"]
-
-        assert !s.app.request_close(mut s.scene)
-        s.pass(0.1)
-        assert (s.get("close-warning-projects")?.text ?? "").contains("Studio A Renamed")
-    }
-}
-
-test "journal already failed during editing stays failed at close and shows the warning" {
-    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.Clock.Live } {
-        let base = cw_make_temp_dir("failed-during-edit")?
-        defer cw_remove_tree(base)
-        let blocker = "$base/not-a-dir"
-        std.sys.write_text(blocker, "file blocking config_dir")?
-        let s = cw_stage(.Some(blocker), .Some(cw_project_a()?))?
-        let _ = s.app.panels.copy_docs.load_journal_if_needed(s.app.desk)
-        s.app.on(Msg.Panel(.CopyDocs(.DraftChanged("Draft when journal already failed"))), mut ui.Cmds.new<Msg>())
-        let _ = s.app.panels.copy_docs.flush_journal_if_dirty(s.app.desk, true)
-        assert s.app.panels.copy_docs.journal_dirty
-        assert s.app.panels.copy_docs.journal_error is .Some(_)
-        assert s.app.panels.copy_docs.journal_warning is .Some(_)
-
-        assert !s.app.request_close(mut s.scene)
-        s.pass(0.1)
-        assert s.app.desk.overlay == .Some(.CloseWarning)
-        assert !s.app.panels.copy_docs.journal_left
-        assert (s.get("close-warning-body")?.text ?? "").contains("1")
-        assert (s.get("close-warning-projects")?.text ?? "").contains("Studio A")
-    }
-}

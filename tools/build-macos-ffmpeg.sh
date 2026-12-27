@@ -12,7 +12,8 @@ FFMPEG_URL="https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz"
 FFMPEG_SHA256="8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e"
 
 # Permissive / LGPL-only Homebrew codec dependencies (zero GPL x264/x265).
-BREW_DEPS=(nasm pkg-config openh264 libvpx aom libvorbis opus lame webp)
+BREW_RUNTIME_DEPS=(openh264 libvpx aom libvorbis opus lame webp)
+BREW_BUILD_DEPS=(nasm pkg-config)
 
 CACHE_DIR="${ZONDA_BLOOD_CACHE:-$HOME/.cache/zonda}"
 PREFIX=""
@@ -43,12 +44,6 @@ done
 
 if [[ -z "${PREFIX}" ]]; then
   PREFIX="${CACHE_DIR}/ffmpeg-macos-${FFMPEG_VERSION}-lgpl"
-fi
-
-if [[ "${INSTALL_DEPS}" -eq 1 ]]; then
-  command -v brew >/dev/null || die "brew not found (required for --install-deps)"
-  HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 \
-    brew install "${BREW_DEPS[@]}"
 fi
 
 BREW_PREFIX="$(brew --prefix 2>/dev/null || echo /opt/homebrew)"
@@ -95,6 +90,24 @@ if [[ -x "${PREFIX}/bin/ffmpeg" && -f "${PREFIX}/LICENSE.txt" && -f "${PREFIX}/.
   if [[ "$(cat "${PREFIX}/.stamp")" == "${CONFIG_STAMP}" ]] \
     && find "${PREFIX}/lib" -maxdepth 1 -name 'libavcodec.*.dylib' | grep -q .; then
     need_build=0
+  fi
+fi
+
+if [[ "${INSTALL_DEPS}" -eq 1 ]]; then
+  command -v brew >/dev/null || die "brew not found (required for --install-deps)"
+  wanted=("${BREW_RUNTIME_DEPS[@]}")
+  if [[ "${need_build}" -eq 1 ]]; then
+    wanted+=("${BREW_BUILD_DEPS[@]}")
+  fi
+  missing=()
+  for dep in "${wanted[@]}"; do
+    if ! brew list --formula "${dep}" >/dev/null 2>&1; then
+      missing+=("${dep}")
+    fi
+  done
+  if [[ ${#missing[@]} -gt 0 ]]; then
+    HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 \
+      brew install "${missing[@]}"
   fi
 fi
 
