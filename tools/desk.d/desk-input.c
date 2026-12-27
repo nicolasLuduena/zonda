@@ -4,9 +4,7 @@
 // compositor input events (XKB layouts, dead keys, Compose, key repeat, pointer moves,
 // modifiers+clicks, all buttons, drags outside windows, discrete wheel and smooth scroll).
 #define _GNU_SOURCE
-#include <ctype.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <linux/input-event-codes.h>
 #include <poll.h>
 #include <signal.h>
@@ -40,9 +38,6 @@ struct State {
     struct xkb_context *xkb_ctx;
     struct xkb_keymap *keymap;
     struct xkb_state *xkb_st;
-    xkb_mod_mask_t held_mods_mask;
-    uint32_t held_keys[32];
-    int n_held;
 };
 
 static uint32_t now_ms(void) {
@@ -135,7 +130,6 @@ static int apply_layout(struct State *s, const char *layout, const char *variant
     if (s->keymap) xkb_keymap_unref(s->keymap);
     s->keymap = map;
     s->xkb_st = st;
-    s->n_held = 0;
     send_modifiers(s);
     wl_display_roundtrip(s->dpy);
     return 0;

@@ -10,8 +10,6 @@ import shlex
 import shutil
 import signal
 import subprocess
-import sys
-import tempfile
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -186,11 +184,6 @@ def _resolve_coord(tok: str, meta: dict[str, Any], win: dict[str, Any] | None) -
     return axis(xs, bx, bw), axis(ys, by, bh)
 
 
-def _image_is_uniform_black(png_path: pathlib.Path, black_ref: pathlib.Path) -> bool:
-    res = observe.compare_images(png_path, black_ref, channel=3, tolerance=0.0005)
-    return bool(res["match"])
-
-
 def run_script(
     script_path: pathlib.Path,
     *,
@@ -316,6 +309,17 @@ def run_script(
         app_proc = None
         app_watch_w = -1
 
+    def wait_app_exit(st: Step, t_out: float, want_code: int | None, verb_label: str) -> None:
+        if app_proc is None:
+            raise StepFailure(st, f"{verb_label} called with no running app")
+        dl = time.monotonic() + t_out
+        while time.monotonic() < dl and app_proc.poll() is None:
+            time.sleep(0.03)
+        if app_proc.poll() is None:
+            raise StepFailure(st, f"app did not exit within {t_out:.1f}s")
+        if want_code is not None and app_proc.returncode != want_code:
+            raise StepFailure(st, f"app exited with code {app_proc.returncode}, expected {want_code}")
+
     try:
         steps = parse_script(script_path, vars_map)
 
@@ -336,8 +340,6 @@ def run_script(
                     scale = kv["scale"]
                 if "hz" in kv:
                     hz = int(kv["hz"])
-            elif st.verb == "timeout" and st.args:
-                default_timeout = parse_duration(st.args[0])
             elif st.verb == "start":
                 break
         current_step = None
@@ -669,16 +671,7 @@ def run_script(
                         raise StepFailure(st, f"no sound detected on speaker within {t_out:.1f}s")
                 elif kind == "exit":
                     want_code = int(kv["code"]) if "code" in kv else (int(pos[0]) if pos else None)
-                    if app_proc is None:
-                        raise StepFailure(st, "wait exit called with no running app")
-                    while time.monotonic() < deadline:
-                        if app_proc.poll() is not None:
-                            break
-                        time.sleep(0.03)
-                    if app_proc.poll() is None:
-                        raise StepFailure(st, f"app did not exit within {t_out:.1f}s")
-                    if want_code is not None and app_proc.returncode != want_code:
-                        raise StepFailure(st, f"app exited with code {app_proc.returncode}, expected {want_code}")
+                    wait_app_exit(st, t_out, want_code, "wait exit")
                 else:
                     raise StepFailure(st, f"unknown wait condition '{kind}'")
             elif st.verb == "expect":
@@ -763,15 +756,7 @@ def run_script(
                 elif kind == "exit":
                     want_code = int(kv.get("code", pos[0] if pos else "0"))
                     t_out = parse_duration(kv.get("timeout", "3s"))
-                    if app_proc is None:
-                        raise StepFailure(st, "expect exit called with no running app")
-                    dl = time.monotonic() + t_out
-                    while time.monotonic() < dl and app_proc.poll() is None:
-                        time.sleep(0.03)
-                    if app_proc.poll() is None:
-                        raise StepFailure(st, f"app did not exit within {t_out:.1f}s")
-                    if app_proc.returncode != want_code:
-                        raise StepFailure(st, f"app exited with code {app_proc.returncode}, expected {want_code}")
+                    wait_app_exit(st, t_out, want_code, "expect exit")
                 else:
                     raise StepFailure(st, f"unknown expect check '{kind}'")
 

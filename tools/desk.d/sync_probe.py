@@ -18,8 +18,8 @@ HERE = pathlib.Path(__file__).resolve().parent
 
 def beep_probe_bin() -> pathlib.Path:
     return build.ensure_helper(
-        "desk-beep-probe",
-        [HERE / "desk-beep-probe.c"],
+        "beep-probe",
+        [HERE.parent / "measure" / "beep-probe.c"],
         pkg_libs=["libpipewire-0.3"],
         extra_flags=["-lm"],
     )
@@ -211,7 +211,18 @@ class SyncMonitor:
     def start(self) -> None:
         self.frames_jsonl.parent.mkdir(parents=True, exist_ok=True)
         self._probe = subprocess.Popen(
-            [str(beep_probe_bin()), str(self.audio_thresh)],
+            [
+                str(beep_probe_bin()),
+                "--name",
+                "desk-beep-probe",
+                "--target",
+                "desk-speaker",
+                "--latency",
+                "256/48000",
+                "--thresh",
+                str(self.audio_thresh),
+                "--beeps-only",
+            ],
             env=self.meta["env"],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,

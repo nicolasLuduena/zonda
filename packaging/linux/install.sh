@@ -460,16 +460,12 @@ install_symlink() {
 }
 
 install_symlink "${PKG_NAME}" "${PREFIX}/bin/${PKG_NAME}"
-if [[ -x "${PREFIX}/bin/${CLI_NAME}" ]]; then
-  install_symlink "${CLI_NAME}" "${PREFIX}/bin/${CLI_NAME}"
-fi
+install_symlink "${CLI_NAME}" "${PREFIX}/bin/${CLI_NAME}"
 
 echo ""
 echo "Installed ${APP_NAME} (${banner}) to ${PREFIX}"
 echo "  GUI launcher: ${LOCAL_BIN}/${PKG_NAME}"
-if [[ -x "${PREFIX}/bin/${CLI_NAME}" ]]; then
-  echo "  CLI command:  ${LOCAL_BIN}/${CLI_NAME}"
-fi
+echo "  CLI command:  ${LOCAL_BIN}/${CLI_NAME}"
 if [[ "${XDG_REGISTERED}" == "true" ]]; then
   echo "  Desktop entry: ${XDG_DATA_DIR}/applications/${WM_CLASS}.desktop"
 fi

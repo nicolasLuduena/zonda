@@ -35,8 +35,12 @@ sys.dont_write_bytecode = True
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 from _player_bin import ensure_player_check  # noqa: E402
+from release_bench_lib.runners import (  # noqa: E402
+    _write_sync_spans,
+    analyze_av_sync_trace,
+    ensure_beep_probe,
+)
 LIMIT = 4.0
-FLASH = SECOND // 10
 WHOLE = [(0, 20, 0)]  # clips as (timeline_in, duration, source_in), in seconds
 OTHER = [(0, 6, 9), (6.5, 13, 3)]
 # duration of the timeline, clips, steps. A step is (ms, words); positions in seconds.
@@ -56,14 +60,10 @@ RUNS = {
 
 
 def write_spans(name, duration, clips, file="flash-and-beep.mp4"):
-    path = WORK / f"{name}.spans"
-    lines = [f"duration {int(duration * SECOND)}"]
-    lines += [f"span {int(a * SECOND)} {int(b * SECOND)} {int(c * SECOND)} {WORK}/clips/{file}" for a, b, c in clips]
-    path.write_text("\n".join(lines) + "\n")
-    return path
+    return _write_sync_spans(WORK / f"{name}.spans", duration, clips, WORK / "clips" / file)
 
 
-def play(player_check, spans, steps, options, asleep=()):
+def play(player_check, probe_bin, spans, steps, options, asleep=()):
     """Runs the player with a script. Returns what it logged and what beep-probe heard, as words."""
     speaker = int(os.environ["ZONDA_PRIVATE_SPEAKER"])
     timers = [threading.Timer(0.6 + at, os.kill, (speaker, what)) for a, b in asleep for at, what in ((a, signal.SIGSTOP), (b, signal.SIGCONT))]
@@ -71,7 +71,7 @@ def play(player_check, spans, steps, options, asleep=()):
         timer.start()
     script = WORK / "sync.steps"
     script.write_text("".join(" ".join(map(str, s)) + "\n" for s in steps))
-    probe = subprocess.Popen([WORK / "beep-probe"], stdout=subprocess.PIPE, text=True)
+    probe = subprocess.Popen([probe_bin], stdout=subprocess.PIPE, text=True)
     time.sleep(0.6)
     try:
         run = subprocess.run([player_check, spans, "--do", script, "--sound", "--log", *options],
@@ -86,61 +86,19 @@ def play(player_check, spans, steps, options, asleep=()):
     return [line.split() for line in run.stderr.splitlines()], heard
 
 
-def due(clips, duration, position):
-    """The picture that belongs at a position in ticks: (clip, its time in the file), or None in a gap."""
-    for i, (start, length, source) in enumerate(clips):
-        inside = position % int(duration * SECOND) - int(start * SECOND)
-        if 0 <= inside < length * SECOND:
-            return i, (inside + int(source * SECOND)) * 60 // SECOND * SECOND // 60
-    return None
-
-
 def judge(name, log, heard):
     """The differences for the start and the end of each flash, and the count of wrong pictures."""
     duration, clips, steps = RUNS[name]
-    beeps, ends = ([int(w[1]) for w in heard if w[0] == what] for what in ("beep", "quiet"))
-    todo = [s for s in steps]
-    out, wrong, waits, lit, running, on, call = [], [], [], False, False, None, None
-    for w in log:
-        if w[0] == "call":
-            step = todo.pop(0)
-            if step[1] == "spans":
-                clips = step[3]
-            if step[1] != "play":
-                running, on, lit = False, None, False
-            call = [int(w[1]), step[1], int(w[2]), None]
-        elif w[0] == "start":
-            running = True
-            if w[-1] == "silent":
-                print("  started without the sound server")
-            if lit:
-                on = int(w[1])
-            if call:
-                waits.append((*call[1:], (int(w[1]) - call[0]) / 1e6))
-                call = None
-        elif w[0] == "picture":
-            shown, position = int(w[1]), int(w[2])
-            now = None if w[3] == "gap" else (int(w[3]), int(w[4]))
-            if now != due(clips, duration, position):
-                wrong.append(" ".join(w))
-            if call and call[3] is None:
-                call[3] = (shown - call[0]) / 1e6
-            was, lit = lit, now is not None and now[1] % SECOND < FLASH
-            if running and lit and not was:
-                on = shown
-            if running and was and not lit and on:
-                pair = [min(((s - p) / 1e6 for s in sounds), key=abs, default=1e9) for sounds, p in ((beeps, on), (ends, shown))]
-                out.append(pair if max(map(abs, pair)) < 400 else None)
-                on = None
-        else:
-            print("  " + " ".join(w))
+    out, wrong, waits, _, notes = analyze_av_sync_trace(duration, clips, steps, log, heard)
+    for note in notes:
+        print(note)
     return out, wrong, waits
 
 
-def stop(player_check, options):
+def stop(player_check, probe_bin, options):
     """The sound after a call that ends it: how long it goes on, in ms. False: one went on until the next call."""
     tone, none = write_spans("tone", 12, [(0, 6, 0)], "plain-30.mp4"), write_spans("none", 12, [], "")
-    log, heard = play(player_check, tone, [(1500, "spans", 0, none), (2500, "spans", 0, tone), (4000, "seek", 8 * SECOND), (5000, "seek", 0),
+    log, heard = play(player_check, probe_bin, tone, [(1500, "spans", 0, none), (2500, "spans", 0, tone), (4000, "seek", 8 * SECOND), (5000, "seek", 0),
                              (6500, "pause"), (7500, "quit")], options)
     quiet = [int(w[1]) for w in heard if w[0] == "quiet"]
     calls = [(int(w[1]), w[4]) for w in log if w[0] == "call"]
@@ -163,15 +121,8 @@ def main():
     if unknown := set(o.what) - {*RUNS, "stop"}:
         cli.error(f"unknown: {', '.join(unknown)}")
     subprocess.run([HERE / "make-media", WORK / "clips"], check=True)
-    flags = subprocess.run(["pkg-config", "--cflags", "--libs", "libpipewire-0.3"], check=True, capture_output=True, text=True).stdout.split()
     WORK.mkdir(parents=True, exist_ok=True)
-    tmp_probe = WORK / f"beep-probe.{os.getpid()}"
-    try:
-        subprocess.run(["cc", "-O2", "-o", tmp_probe, HERE / "beep-probe.c", *flags, "-lm"], check=True)
-        os.replace(tmp_probe, WORK / "beep-probe")
-    except BaseException:
-        tmp_probe.unlink(missing_ok=True)
-        raise
+    probe_bin = ensure_beep_probe(HERE)
     player_check = ensure_player_check(REPO_ROOT)
     options, failed = ["--offscreen"] if o.offscreen else [], 0
     if o.film:
@@ -181,7 +132,7 @@ def main():
             load = os.getloadavg()[0]
             print(f"== {name}{', offscreen' if o.offscreen else ''}{f', film of {o.film}' if o.film else ''}, run {i}, load {load:.1f}")
             if name == "stop":
-                failed += not stop(player_check, options)
+                failed += not stop(player_check, probe_bin, options)
                 continue
             duration, clips, steps = RUNS[name]
             script = []
@@ -190,7 +141,7 @@ def main():
                 if what == "spans":
                     rest[1] = write_spans(f"sync-{n}", duration, rest[1])
                 script.append((ms, what, *rest))
-            log, heard = play(player_check, write_spans("sync", duration, clips), script, options, ASLEEP if name == "asleep" else ())
+            log, heard = play(player_check, probe_bin, write_spans("sync", duration, clips), script, options, ASLEEP if name == "asleep" else ())
             if o.log:
                 o.log.mkdir(parents=True, exist_ok=True)
                 (o.log / f"{name}{'-off' if o.offscreen else ''}-{i}.txt").write_text("".join(" ".join(w) + "\n" for w in log + heard))

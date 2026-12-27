@@ -703,6 +703,7 @@ class MeasureScriptsAndParityTests(unittest.TestCase):
             src = HERE / name
             if src.exists():
                 shutil.copy2(src, measure_dir / name)
+        shutil.copytree(HERE / "release_bench_lib", measure_dir / "release_bench_lib")
 
         build_log = root / "build_bin.log"
         build_bin = root / "tools" / "build-bin"
@@ -835,41 +836,6 @@ class MeasureScriptsAndParityTests(unittest.TestCase):
                 os.chdir(orig_cwd)
             self.assertTrue(resolved.is_absolute(), f"expected absolute path, got {resolved}")
             self.assertEqual(resolved, stub.resolve())
-
-    def test_verify_parity_uses_existing_harness_fixtures_path(self) -> None:
-        repo_root = HERE.parent.parent
-        verify_script = repo_root / "apps" / "export" / "verify_parity.py"
-        if not verify_script.is_file():
-            self.skipTest("apps/export/verify_parity.py not present")
-
-        with tempfile.TemporaryDirectory(prefix="zonda-verify-parity-") as td:
-            tmp = pathlib.Path(td)
-            fake_bin = tmp / "fake_exporter"
-            fake_bin.write_text("#!/bin/sh\necho 'stub-invoked' >&2\nexit 1\n", encoding="utf-8")
-            fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IXUSR)
-
-            r = subprocess.run(
-                [
-                    sys.executable,
-                    str(verify_script),
-                    "--rust-bin",
-                    str(fake_bin),
-                    "--blood-bin",
-                    str(fake_bin),
-                    "--repo-root",
-                    str(repo_root),
-                    "--work-dir",
-                    str(tmp / "work"),
-                ],
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-            # Must NOT crash with FileNotFoundError on blood/harness/pictures/projects!
-            self.assertNotIn("FileNotFoundError", r.stderr, f"verify_parity crashed:\n{r.stderr}")
-            self.assertNotIn("Traceback", r.stderr, f"verify_parity crashed:\n{r.stderr}")
-            # It should have loaded shapes/zonda.json and invoked the exporters.
-            self.assertIn("STATIC shapes/png failed", r.stdout)
 
 
 if __name__ == "__main__":

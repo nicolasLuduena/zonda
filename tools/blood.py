@@ -214,7 +214,14 @@ def file_lock(lock_path: Path) -> Iterator[None]:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
-def download_file(url: str, dest: Path, expected_sha256: str) -> None:
+def download_file(
+    url: str,
+    dest: Path,
+    expected_sha256: str,
+    *,
+    timeout: int = 120,
+    user_agent: str = "zonda-blood-bootstrap/1",
+) -> None:
     curl = shutil.which("curl")
     last_err: str | None = None
     if curl:
@@ -232,10 +239,10 @@ def download_file(url: str, dest: Path, expected_sha256: str) -> None:
             return
         last_err = res.stderr.strip() or f"curl exited with {res.returncode}"
 
-    req = urllib.request.Request(url, headers={"User-Agent": "zonda-blood-bootstrap/1"})
+    req = urllib.request.Request(url, headers={"User-Agent": user_agent})
     for attempt in range(3):
         try:
-            with urllib.request.urlopen(req, timeout=120) as resp, dest.open("wb") as out:
+            with urllib.request.urlopen(req, timeout=timeout) as resp, dest.open("wb") as out:
                 shutil.copyfileobj(resp, out, length=1024 * 1024)
             actual = sha256_file(dest)
             if actual != expected_sha256:

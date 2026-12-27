@@ -4,9 +4,6 @@
 //   shot OUT.png [--region X,Y,W,H] [--cursor]
 //   watch [--frames-out PATH.jsonl] [--raw-stdout] [--region X,Y,W,H] [--damage] [--duration SEC] [--fps N] [--cursor]
 #define _GNU_SOURCE
-#include <errno.h>
-#include <fcntl.h>
-#include <math.h>
 #include <png.h>
 #include <signal.h>
 #include <stdint.h>
@@ -214,20 +211,13 @@ static int grab_frame(struct Cap *c, int with_damage, struct FrameState *out) {
 static void convert_to_rgb24(const struct FrameState *fs, uint8_t *dst) {
     const uint8_t *src = fs->buf->data;
     int y_inv = (fs->flags & ZWLR_SCREENCOPY_FRAME_V1_FLAGS_Y_INVERT) != 0;
-    int is_bgr = (fs->fmt == WL_SHM_FORMAT_XRGB8888 || fs->fmt == WL_SHM_FORMAT_ARGB8888);
     int is_rgb = (fs->fmt == WL_SHM_FORMAT_XBGR8888 || fs->fmt == WL_SHM_FORMAT_ABGR8888);
 
     for (uint32_t y = 0; y < fs->h; y++) {
         uint32_t sy = y_inv ? (fs->h - 1 - y) : y;
         const uint8_t *row = src + (size_t)sy * fs->stride;
         uint8_t *out = dst + (size_t)y * fs->w * 3;
-        if (is_bgr) {
-            for (uint32_t x = 0; x < fs->w; x++) {
-                out[3 * x + 0] = row[4 * x + 2];
-                out[3 * x + 1] = row[4 * x + 1];
-                out[3 * x + 2] = row[4 * x + 0];
-            }
-        } else if (is_rgb) {
+        if (is_rgb) {
             for (uint32_t x = 0; x < fs->w; x++) {
                 out[3 * x + 0] = row[4 * x + 0];
                 out[3 * x + 1] = row[4 * x + 1];

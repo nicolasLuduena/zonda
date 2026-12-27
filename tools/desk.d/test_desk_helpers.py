@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for tools/desk.d helpers: observe.ScreenRecorder, desk-beep-probe.c, desk-capture.c."""
+"""Unit tests for tools/desk.d helpers: observe.ScreenRecorder, measure/beep-probe.c, desk-capture.c."""
 
 from __future__ import annotations
 
@@ -214,11 +214,12 @@ class DeskBeepProbeCTests(unittest.TestCase):
         if not cc or not _has_pkg_config("libpipewire-0.3"):
             self.skipTest("cc or libpipewire-0.3 dev headers unavailable")
 
+        measure_dir = HERE.parent / "measure"
         with tempfile.TemporaryDirectory(prefix="zonda-test-beep-") as td:
             tmp = pathlib.Path(td)
-            bin_path = tmp / "desk-beep-probe"
+            bin_path = tmp / "beep-probe"
             flags = _pkg_flags("libpipewire-0.3")
-            cmd = [cc, "-O2", "-Wall", "-Wextra", "-Werror", str(HERE / "desk-beep-probe.c"), *flags, "-lm", "-o", str(bin_path)]
+            cmd = [cc, "-O2", "-Wall", "-Wextra", "-Werror", str(measure_dir / "beep-probe.c"), *flags, "-lm", "-o", str(bin_path)]
             if _supports_sanitizer("-fsanitize=undefined"):
                 cmd.insert(1, "-fsanitize=undefined")
             r = subprocess.run(cmd, capture_output=True, text=True)
@@ -233,7 +234,7 @@ class DeskBeepProbeCTests(unittest.TestCase):
                 "PIPEWIRE_RUNTIME_DIR": str(empty_rt),
                 "PIPEWIRE_REMOTE": "nonexistent-pw-core",
             }
-            run = subprocess.run([str(bin_path)], env=env, capture_output=True, text=True, timeout=5)
+            run = subprocess.run([str(bin_path), "--target", "desk-speaker", "--beeps-only"], env=env, capture_output=True, text=True, timeout=5)
             self.assertGreater(run.returncode, 0, f"expected clean non-zero exit without PipeWire, got rc={run.returncode} stderr={run.stderr!r}")
 
     def test_delay_math_avoids_64bit_overflow_and_rejects_invalid_rate(self) -> None:
@@ -241,9 +242,10 @@ class DeskBeepProbeCTests(unittest.TestCase):
         if not cc or not _has_pkg_config("libpipewire-0.3"):
             self.skipTest("cc or libpipewire-0.3 dev headers unavailable")
 
+        measure_dir = HERE.parent / "measure"
         harness = r"""
-#define DESK_BEEP_PROBE_NO_MAIN
-#include "desk-beep-probe.c"
+#define BEEP_PROBE_NO_MAIN
+#include "beep-probe.c"
 #include <assert.h>
 
 int main(void) {
@@ -254,7 +256,7 @@ int main(void) {
     // denom == 0 must be rejected without dividing by zero or reading garbage.
     t.rate.num = 1;
     t.rate.denom = 0;
-    assert(desk_beep_compute_first_ns(&t, 256, &first) == 0);
+    assert(beep_probe_compute_first_ns(&t, 256, &first) == 0);
 
     // Large delay that overflows signed 64-bit `t.delay * 1000000000LL` (~9.2e18):
     // 10_000_000_000 * 1_000_000_000 = 1e19 > INT64_MAX (9.22e18).
@@ -262,7 +264,7 @@ int main(void) {
     t.delay = 10000000000LL;
     t.rate.num = 1;
     t.rate.denom = 48000;
-    assert(desk_beep_compute_first_ns(&t, 256, &first) == 1);
+    assert(beep_probe_compute_first_ns(&t, 256, &first) == 1);
     long long expected_delay_ns = (long long)(((__int128)10000000000LL * 1000000000LL) / 48000);
     long long expected_buf_ns = (256LL * 1000000000LL) / 48000LL;
     assert(first == t.now - expected_buf_ns - expected_delay_ns);
@@ -272,16 +274,16 @@ int main(void) {
     t.delay = -1000000000000LL;
     t.rate.num = 1;
     t.rate.denom = 1;
-    assert(desk_beep_compute_first_ns(&t, 0, &first) == 0);
+    assert(beep_probe_compute_first_ns(&t, 0, &first) == 0);
 
     // Direct test of buffer processing guard: time_rc != 0 with garbage pw_time must emit nothing.
     struct pw_time garbage_t;
     memset(&garbage_t, 0xA5, sizeof garbage_t);
     float samples[4] = { 0.5f, 0.5f, 0.5f, 0.5f };
-    long q = 1 << 20;
+    struct BeepProbeState st = { .quiet_thresh = 4800, .quiet = 1 << 20, .thresh = 0.02f, .ended = 0, .expect = 0, .emit_quiet = 0, .emit_lost = 0 };
     FILE *memf = tmpfile();
     assert(memf != NULL);
-    assert(desk_beep_process_buffer(&garbage_t, -1, (const uint8_t *)samples, sizeof samples, 0, sizeof samples, 0.02f, &q, memf) == 0);
+    assert(beep_probe_process_buffer(&garbage_t, -1, (const uint8_t *)samples, sizeof samples, 0, sizeof samples, &st, memf) == 0);
     assert(ftell(memf) == 0);
 
     // Out-of-bounds chunk->offset > maxsize must return 0 without reading past buffer.
@@ -289,13 +291,35 @@ int main(void) {
     t.delay = 0;
     t.rate.num = 1;
     t.rate.denom = 48000;
-    assert(desk_beep_process_buffer(&t, 0, (const uint8_t *)samples, sizeof samples, 64, sizeof samples, 0.02f, &q, memf) == 0);
+    assert(beep_probe_process_buffer(&t, 0, (const uint8_t *)samples, sizeof samples, 64, sizeof samples, &st, memf) == 0);
     assert(ftell(memf) == 0);
 
     // Valid time_rc == 0 with chunk->size > maxsize clamps safely and emits one beep line.
-    assert(desk_beep_process_buffer(&t, 0, (const uint8_t *)samples, sizeof samples, 0, 99999, 0.02f, &q, memf) == 1);
+    assert(beep_probe_process_buffer(&t, 0, (const uint8_t *)samples, sizeof samples, 0, 99999, &st, memf) == 1);
     assert(ftell(memf) > 0);
     fclose(memf);
+
+    // Measure mode (emit_quiet=1, emit_lost=1) emits beep, quiet after quiet_thresh silence, and lost on gap.
+    FILE *mf = tmpfile();
+    assert(mf != NULL);
+    struct BeepProbeState mst = { .quiet_thresh = 2, .quiet = 10, .thresh = 0.02f, .ended = 0, .expect = 0, .emit_quiet = 1, .emit_lost = 1 };
+    float mix[4] = { 0.5f, 0.0f, 0.0f, 0.0f };
+    t.now = 1000000000LL;
+    t.delay = 0;
+    t.rate.num = 1;
+    t.rate.denom = 48000;
+    assert(beep_probe_process_buffer(&t, 0, (const uint8_t *)mix, sizeof mix, 0, sizeof mix, &mst, mf) == 1);
+    // Jump ahead by 5 ms (> 1 ms threshold) to trigger "lost".
+    t.now = 1005000000LL;
+    assert(beep_probe_process_buffer(&t, 0, (const uint8_t *)mix, sizeof mix, 0, sizeof mix, &mst, mf) == 1);
+    rewind(mf);
+    char outbuf[512];
+    size_t nread = fread(outbuf, 1, sizeof(outbuf) - 1, mf);
+    outbuf[nread] = '\0';
+    assert(strstr(outbuf, "beep ") != NULL);
+    assert(strstr(outbuf, "quiet ") != NULL);
+    assert(strstr(outbuf, "lost ") != NULL);
+    fclose(mf);
     return 0;
 }
 """
@@ -307,7 +331,7 @@ int main(void) {
             flags = _pkg_flags("libpipewire-0.3")
             cmd = [
                 cc, "-O1", "-Wall", "-Wextra", "-Werror",
-                f"-I{HERE}", str(src), *flags, "-lm", "-o", str(bin_path),
+                f"-I{measure_dir}", str(src), *flags, "-lm", "-o", str(bin_path),
             ]
             if _supports_sanitizer("-fsanitize=address,undefined"):
                 cmd.insert(1, "-fsanitize=address,undefined")

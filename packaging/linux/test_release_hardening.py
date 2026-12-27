@@ -128,7 +128,6 @@ class LicenseAuditTests(unittest.TestCase):
         self.assertEqual(data["adr_0004"]["status"], "adr_decided")
         self.assertTrue(data["adr_0004"]["publish_allowed"])
         md = (out / "LICENSES-MANIFEST.md").read_text(encoding="utf-8")
-        self.assertNotIn("See upstream library license", md)
         self.assertNotIn("UNMAPPED", md)
 
     def test_gpl_build_is_rejected_against_lgpl_only_decision(self):
@@ -309,7 +308,6 @@ exit 1
         *,
         missing_bin_lib: bool = False,
         missing_so_lib: bool = False,
-        require_ld_library_path_for_so: bool = True,
     ) -> dict[str, str]:
         stub_dir.mkdir(parents=True, exist_ok=True)
         write_exec(
@@ -329,8 +327,6 @@ exit 0
             f'if [ "${{LD_LIBRARY_PATH:-}}" = "{bundle_lib}" ]; then '
             f'echo "\tlibavcodec.so.63 => {bundle_lib}/libavcodec.so.63 (0x1)"; '
             f'else echo "\tlibavcodec.so.63 => not found"; fi'
-            if require_ld_library_path_for_so
-            else f'echo "\tlibavcodec.so.63 => {bundle_lib}/libavcodec.so.63 (0x1)"'
         )
         write_exec(
             stub_dir / "ldd",

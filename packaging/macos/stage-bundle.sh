@@ -332,12 +332,10 @@ while idx < len(queue):
     for ref in deps[start:]:
         if is_system_ref(ref):
             continue
-        if ref.startswith("@executable_path/../Frameworks/") or ref.startswith("@loader_path/"):
-            # If already pointing inside Frameworks, still ensure file exists.
-            if ref.startswith("@executable_path/../Frameworks/"):
-                continue
+        if ref.startswith("@executable_path/../Frameworks/"):
+            continue
         resolved = resolve_ref(ref, src_path, rpaths)
-        target_name = Path(ref).name if not ref.startswith("@") else Path(ref).name
+        target_name = Path(ref).name
         dest = fw_dir / target_name
         if target_name not in bundled:
             bundled[target_name] = resolved
