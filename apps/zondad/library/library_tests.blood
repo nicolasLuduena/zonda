@@ -622,5 +622,46 @@ test "library timed-reel click lands on Video track, video-lane drop shifts sync
         let _ = remove_media_file_quiet(std.path.join(cache_dir, "index.json"))
         let tr_re = handle_library_thumbnail(std.bytes.of_str("{\"item_id\":\"sky-photo\"}").view_of(), facts, policy, LIBRARY_THUMB_CACHE_MAX_BYTES, base)
         assert tr_re.status == 200u16
+
+        // 5. Pre-existing colliding asset filename (`assets/sky-photo.png` with different bytes) disambiguates cleanly instead of failing with 500!
+        let col_proj = make_test_timed_project(root, "proj_collision", false)?
+        let col_assets = std.path.join(col_proj, "assets")
+        std.sys.Fs.make_dir_all(col_assets)?
+        let existing_bytes = lib_test_png(255u8, 0u8, 0u8, 16u32, 16u32)?
+        let col_existing = std.path.join(col_assets, "sky-photo.png")
+        std.sys.Fs.write(col_existing, existing_bytes)?
+        let desk_col = Desk { project: col_proj.clone(), session: .None }
+        let (r_col, _) = run_library_add(mut desk_col, std.bytes.of_str("{\"project_dir\":${quoted(col_proj)},\"item_id\":\"sky-photo\"}").view_of(), facts, policy, base)?
+        assert r_col.status == 200u16
+        assert std.sys.Fs.read(col_existing)? == existing_bytes
+        assert std.sys.Fs.exists(std.path.join(col_assets, "sky-photo-2.png"))?
+        let p_col = zonda.doc.load_project_dir(col_proj)?
+        assert p_col.media.len() == 1u64
+
+        // 6. Cold-cache `prepare_library_add` validates `project_dir` and `placement` BEFORE fetching `/index.json` (0 outbound requests!).
+        let cold_facts = Facts {
+            pid: 1u32,
+            stopping: false,
+            default_config_dir: .Some(std.path.join(root, "cold_cfg")),
+            config_dir: std.path.join(root, "cold_cfg"),
+            app_cache: .Some(CacheRoot { base: std.path.join(root, "cold_cache"), parts: ["app"] }),
+        }
+        let reqs_before_cold = count_log_lines(srv.log_path)
+        let bad_dir_res = prepare_library_add(
+            std.bytes.of_str("{\"project_dir\":${quoted(std.path.join(root, "no-such-project"))},\"item_id\":\"sky-photo\"}").view_of(),
+            cold_facts,
+            policy,
+            base,
+        )
+        assert bad_dir_res is .Err(_)
+        assert count_log_lines(srv.log_path) == reqs_before_cold
+        let bad_place_res = prepare_library_add(
+            std.bytes.of_str("{\"project_dir\":${quoted(empty_proj)},\"item_id\":\"sky-photo\",\"placement\":{\"composition_id\":\"no-such-comp\"}}").view_of(),
+            cold_facts,
+            policy,
+            base,
+        )
+        assert bad_place_res is .Err(rep) && rep.status == 400u16
+        assert count_log_lines(srv.log_path) == reqs_before_cold
     }
 }

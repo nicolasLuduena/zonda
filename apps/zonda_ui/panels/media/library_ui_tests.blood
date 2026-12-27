@@ -209,6 +209,24 @@ test "scrolling 1000 Library items stays virtualized and under 8.33 ms per frame
     }
 }
 
+priv fn complete_pending_library_add(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, item_id: str) -> bool {
+    let found_tag = for e in s.app.errands {
+        if e.ask is .Call { tag, route, body, .. } && route == "/v1/library/add" {
+            if body is .Some(b) && b.contains("\"item_id\":\"$item_id\"") {
+                break tag.clone()
+            }
+        }
+    } else { "" }
+    s.app.errands.clear()
+    if found_tag == "" { return false }
+    let reply_json = "{\"project_dir\":\"/projects/MediaStudio\",\"item_id\":\"$item_id\",\"media_id\":\"media-$item_id\",\"reused\":false,\"revision\":2}"
+    let ack_out = zonda_ui.Out.new()
+    hear(mut s.app.panels.media, .Answer { tag: found_tag, result: .Ok(reply_json) }, s.app.desk, mut ack_out)
+    s.scene.invalidate()
+    s.pass(0.016)
+    true
+}
+
 test "library index is fetched only when Media tab opens, failed thumbs recover, keyboard focus previews, and DragLibraryTile drops onto canvas" {
     let s = media_window("a-poster")?
     s.app.desk.status = .Connected { pid: 1u32, port: 1u16 }
@@ -239,40 +257,66 @@ test "library index is fetched only when Media tab opens, failed thumbs recover,
     hear(mut s.app.panels.media, .Answer { tag: "${TAG_LIBRARY_THUMB_PREFIX}sunset-beach", result: .Err("Needs internet.") }, s.app.desk, mut th_out2)
     assert !s.app.panels.media.library.thumb_requested.contains("sunset-beach")
 
-    // 3. Keyboard focus on a Library tile opens the hover preview card immediately, and Escape dismisses it!
-    let tile_id = lib_list_id().child("row-0").child("library-item-sunset-beach")
+    // 3. Pointer click on a Library or own Media tile and moving pointer away must NOT open a stuck hover preview!
+    s.play("[{\"key\": \"library-item-sunset-beach\"}]")?
+    assert complete_pending_library_add(mut s, "sunset-beach")
     let t0: u64 = 9_000_000_000u64
-    let opened = s.app.panels.media.follow_hover(
-        s.app.desk
-        ui.Id.none()
-        900.0f32
-        500.0f32
-        .None
-        .None
-        .None
-        t0
-        .Some(ui.Rect { x: 16.0, y: 200.0, w: 220.0, h: 200.0 })
-        tile_id
-    )
-    assert opened && s.app.panels.media.is_hover_active()
-    s.app.panels.media.hover.dismissed_focus = tile_id
-    let _ = s.app.panels.media.dismiss_hover()
-    // Same focused tile stays dismissed after Escape until focus moves.
-    let stayed_closed = !s.app.panels.media.follow_hover(
-        s.app.desk
-        ui.Id.none()
-        900.0f32
-        500.0f32
-        .None
-        .None
-        .None
-        t0 + 100_000_000u64
-        .Some(ui.Rect { x: 16.0, y: 200.0, w: 220.0, h: 200.0 })
-        tile_id
-    )
-    assert stayed_closed && !s.app.panels.media.is_hover_active()
+    move_away(mut s, t0)
+    assert !s.scene.focus_visible()
+    assert !s.app.panels.media.is_hover_active()
+    assert s.tree().find("media-hover-preview") is .None
 
-    // 4. DragLibraryTile drops onto canvas with canvas coordinates (at_x, at_y) and top-level localized tx_label.
+    s.play("[{\"key\": \"media-item-m-badge\"}]")?
+    s.app.errands.clear()
+    move_away(mut s, t0 + 100_000_000u64)
+    assert !s.scene.focus_visible()
+    assert !s.app.panels.media.is_hover_active()
+    assert s.tree().find("media-hover-preview") is .None
+
+    // 4. End-to-end keyboard flow through `probe.Stage` & `Shell.follow_hover`:
+    //    Tab focus opens preview, Escape dismisses and keeps it dismissed, Enter & Space add via `/v1/library/add`.
+    let focused_sunset = false
+    for _ in 0u64..80u64 {
+        s.play("[{\"type\": \"key\", \"name\": \"Tab\"}]")?
+        hover_step(mut s, t0 + 200_000_000u64)
+        if s.tree().find("library-item-sunset-beach") is .Some(el) && el.focused && el.focus_visible {
+            focused_sunset = true
+            break
+        }
+    }
+    assert focused_sunset
+    assert s.app.panels.media.is_hover_active()
+    assert s.tree().find("media-hover-preview") is .Some(_)
+
+    // Escape closes the keyboard preview and keeps it closed while focus stays on the same tile.
+    s.play("[{\"type\": \"key\", \"name\": \"Escape\"}]")?
+    hover_step(mut s, t0 + 300_000_000u64)
+    assert !s.app.panels.media.is_hover_active()
+    assert s.tree().find("media-hover-preview") is .None
+
+    // Enter on the focused Library tile dispatches `/v1/library/add` for `sunset-beach`.
+    s.app.errands.clear()
+    s.play("[{\"type\": \"key\", \"name\": \"Enter\"}]")?
+    assert complete_pending_library_add(mut s, "sunset-beach")
+
+    // Tab forward to `mountain-dawn` opens its preview and Space adds it too.
+    let focused_mountain = false
+    for _ in 0u64..20u64 {
+        s.play("[{\"type\": \"key\", \"name\": \"Tab\"}]")?
+        hover_step(mut s, t0 + 400_000_000u64)
+        if s.tree().find("library-item-mountain-dawn") is .Some(el) && el.focused && el.focus_visible {
+            focused_mountain = true
+            break
+        }
+    }
+    assert focused_mountain
+    assert s.app.panels.media.is_hover_active()
+    s.app.errands.clear()
+    s.play("[{\"type\": \"key\", \"name\": \" \"}]")?
+    assert complete_pending_library_add(mut s, "mountain-dawn")
+
+    // 5. DragLibraryTile drops onto canvas with canvas coordinates (at_x, at_y) and top-level localized tx_label,
+    //    and `wants_sharp` ignores Library drags even if their ID collides with a project SmartMedia ID.
     let canvas_rect = ui.Rect { x: 300.0, y: 100.0, w: 600.0, h: 600.0 }
     s.app.desk.places.canvas = .Some(canvas_rect)
     s.app.desk.places.lies = s.app.panels.canvas.lies_in(s.app.desk, canvas_rect)
@@ -280,6 +324,17 @@ test "library index is fetched only when Media tab opens, failed thumbs recover,
     let drag_cmds = ui.Cmds.new<zonda_ui.Msg>()
     let tile_rect = ui.Rect { x: 20.0, y: 200.0, w: 100.0, h: 120.0 }
     on(mut s.app.panels.media, .DragLibraryTile { id: "sunset-beach", ev: ui.DragEvent { kind: .Start, x: 50.0, y: 240.0, start_x: 50.0, start_y: 240.0, dx: 0.0, dy: 0.0, rect: tile_rect } }, s.app.desk, mut drag_out, mut drag_cmds)
+    if std.mem.replace(mut s.app.panels.media.drag, .None) is .Some(held) {
+        let colliding = held
+        colliding.id = "m-badge"
+        s.app.panels.media.drag = .Some(move colliding)
+    }
+    assert s.app.panels.media.wants_sharp(s.app.desk, 1.0f32) is .None
+    if std.mem.replace(mut s.app.panels.media.drag, .None) is .Some(held) {
+        let restored = held
+        restored.id = "sunset-beach"
+        s.app.panels.media.drag = .Some(move restored)
+    }
     on(mut s.app.panels.media, .DragLibraryTile { id: "sunset-beach", ev: ui.DragEvent { kind: .Move, x: 600.0, y: 400.0, start_x: 50.0, start_y: 240.0, dx: 550.0, dy: 160.0, rect: tile_rect } }, s.app.desk, mut drag_out, mut drag_cmds)
     assert s.app.panels.media.drag is .Some(d) && d.library_item is .Some(_) && d.spot is .Some(_)
     on(mut s.app.panels.media, .DragLibraryTile { id: "sunset-beach", ev: ui.DragEvent { kind: .End, x: 600.0, y: 400.0, start_x: 50.0, start_y: 240.0, dx: 0.0, dy: 0.0, rect: tile_rect } }, s.app.desk, mut drag_out, mut drag_cmds)
@@ -293,7 +348,7 @@ test "library index is fetched only when Media tab opens, failed thumbs recover,
     } else { false }
     assert saw_drop
 
-    // 5. About text ownership drops selection on close and item switch.
+    // 6. About text ownership drops selection on close and item switch.
     s.app.panels.media.library.about = .Some(LibraryAbout {
         owner_prefix: "media-about-lib-sunset-beach-"
         title: "Sunset Beach"

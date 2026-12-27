@@ -46,6 +46,22 @@ pub fn prepare_library_add(
         .Ok(r) => r,
         .Err(err) => return .Err(err.to_reply()),
     }
+
+    // Validate project directory and placement targets upfront BEFORE touching cache or network.
+    let canon_proj = match (try zonda.doc.canonicalize_existing(req.project_dir)) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(EditError.Doc(e).to_reply()),
+    }
+    let snapshot = match (try zonda.doc.load_project_dir(canon_proj)) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(EditError.Doc(e).to_reply()),
+    }
+    if req.placement is .Some(place) {
+        if validate_library_placement_target(snapshot, place) is .Err(err) {
+            return .Err(err.to_reply())
+        }
+    }
+
     let cache_dir = match resolve_library_cache_dir(facts) {
         .Ok(dir) => dir,
         .Err(err) => return .Err(err.to_reply()),
@@ -59,21 +75,6 @@ pub fn prepare_library_add(
     }
     let .Some(item) = find_library_item(idx, req.item_id) else {
         return .Err(LibraryError.ItemNotFound { item_id: req.item_id }.to_reply())
-    }
-
-    // Validate project directory and placement targets upfront BEFORE downloading anything.
-    let canon_proj = match (try zonda.doc.canonicalize_existing(req.project_dir)) {
-        .Ok(p) => p,
-        .Err(e) => return .Err(EditError.Doc(e).to_reply()),
-    }
-    let snapshot = match (try zonda.doc.load_project_dir(canon_proj)) {
-        .Ok(p) => p,
-        .Err(e) => return .Err(EditError.Doc(e).to_reply()),
-    }
-    if req.placement is .Some(place) {
-        if validate_library_placement_target(snapshot, place) is .Err(err) {
-            return .Err(err.to_reply())
-        }
     }
 
     // Fast path: if the project already has a live SmartMedia with matching SHA-256, skip network!
@@ -153,8 +154,8 @@ pub fn Desk.commit_prepared_library_add(
             }
             let stem = sanitize_media_stem(item.id, "library-photo")
             let chosen_id = derive_media_id("${stem}.${prepared.ext}", project_before.media)
-            let asset_name = "${stem}.${prepared.ext}"
             let existing_assets_before = asset_files(d.project)
+            let asset_name = free_asset_file_name(d.project, stem, prepared.ext)
             let options = media_import.ImportOptions {
                 asset_file_name: .Some(asset_name),
                 is_ai_generated: true,
@@ -304,6 +305,26 @@ priv fn find_reusable_library_media(
         }
     }
     .None
+}
+
+priv fn asset_slot_free(assets_dir: str, name: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.lstat(std.path.join(assets_dir, name))) {
+        .Err(e) => e.kind is .NotFound,
+        .Ok(_) => false,
+    }
+}
+
+priv fn free_asset_file_name(project_dir: str, stem: str, ext: str) -> str needs { std.sys.Fs } {
+    let assets_dir = std.path.join(project_dir, zonda.doc.ASSETS_DIR_NAME)
+    let base = "${stem}.${ext}"
+    if asset_slot_free(assets_dir, base) { return base }
+    let n: u64 = 2u64
+    while n < 100_000u64 {
+        let candidate = "${stem}-${n}.${ext}"
+        if asset_slot_free(assets_dir, candidate) { return candidate }
+        n += 1u64
+    }
+    "${stem}-${n}.${ext}"
 }
 
 priv fn free_doc_id(base: str, taken: Set<str>) -> str {

@@ -640,3 +640,44 @@ test "a refused change of the preferences doesn't turn live reload on again" {
         assert seen == [(200, false), (400, false), (409, false)]
     }
 }
+
+test "library index files are excluded from regenerable_bytes and preserved across clear, while active library tmp files survive grace window" {
+    provide { Machine } {
+        let td = std.test.TempDir.with_prefix("zondad_clear_lib_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let p = init_project("${root}/p", "LibClear", "2026-01-01T00:00:00Z")?.folder
+        let facts = settings_facts("${root}/config", "${root}/projects")
+        facts.app_cache = .Some(CacheRoot { base: "${root}/config", parts: ["cache"] })
+
+        // Anchored app-cache library index + meta: NOT counted in regenerable_bytes and NOT deleted.
+        let idx_path = "${root}/config/cache/library/index.json"
+        let meta_path = "${root}/config/cache/library/index_meta.json"
+        let thumb_path = "${root}/config/cache/library/thumbs/abc.img"
+        // A project-cache file with the same suffix must NOT be treated as the anchored app-cache index.
+        let proj_fake_idx = "${p}/.zonda/cache/library/index.json"
+        plant(idx_path, 500)?
+        plant(meta_path, 60)?
+        plant(thumb_path, 200)?
+        plant(proj_fake_idx, 40)?
+
+        let before = storage_of(p, facts)
+        assert before.status == 200
+        assert before.body == "{\"temporary_bytes\":0,\"regenerable_bytes\":240,\"model_bytes\":0,\"is_partial\":false}"
+
+        let done = cleared(p, facts)
+        assert done.status == 200
+        assert done.body == "{\"freed_bytes\":240,\"storage\":{\"temporary_bytes\":0,\"regenerable_bytes\":0,\"model_bytes\":0,\"is_partial\":false}}"
+        assert std.sys.Fs.exists(idx_path)?
+        assert std.sys.Fs.exists(meta_path)?
+        assert !std.sys.Fs.exists(thumb_path)?
+        assert !std.sys.Fs.exists(proj_fake_idx)?
+
+        // A freshly staged in-flight file under `<app_cache>/library/tmp/` is protected by the grace window.
+        let staged_path = "${root}/config/cache/library/tmp/in_flight.png"
+        plant(staged_path, 128)?
+        let during = cleared("", facts)
+        assert during.status == 200 && during.body.starts_with("{\"freed_bytes\":0,")
+        assert std.sys.Fs.exists(staged_path)?
+    }
+}
