@@ -61,13 +61,14 @@ static const int64_t MIX_SEEK_PREROLL_MS = 100LL;
 static const int64_t MIX_DECODE_STOP_MARGIN_FRAMES = 64LL;
 static const int64_t MIX_TICKS_PER_SECOND = 705600000LL;
 
-static atomic_bool g_mix_ffmpeg_inited = false;
+static zonda_once_t g_mix_ffmpeg_init_once = ZONDA_ONCE_INIT;
+
+static void do_mix_ffmpeg_init(void) {
+    av_log_set_level(AV_LOG_QUIET);
+}
 
 static void ensure_ffmpeg_init(void) {
-    bool expected = false;
-    if (atomic_compare_exchange_strong(&g_mix_ffmpeg_inited, &expected, true)) {
-        av_log_set_level(AV_LOG_QUIET);
-    }
+    zonda_once(&g_mix_ffmpeg_init_once, do_mix_ffmpeg_init);
 }
 
 static void set_err(char *buf, size_t cap, const char *msg) {

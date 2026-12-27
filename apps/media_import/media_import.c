@@ -95,7 +95,6 @@ static const uint16_t M2_WHISPER_CHANNELS = 1;
 static const uint64_t M2_MAX_PROBE_PACKETS = 1000000ULL;
 static const size_t M2_WAV_HEADER_BYTES = 44;
 
-static atomic_bool g_ffmpeg_init = false;
 static atomic_uint_fast64_t g_import_temp_counter = 0;
 static atomic_uint_fast64_t g_audio_temp_counter = 0;
 
@@ -229,11 +228,14 @@ static int64_t sat_sub_i64(int64_t a, int64_t b) {
     return out;
 }
 
+static zonda_once_t g_ffmpeg_init_once = ZONDA_ONCE_INIT;
+
+static void do_media_import_ffmpeg_init(void) {
+    av_log_set_level(AV_LOG_QUIET);
+}
+
 static void ensure_ffmpeg_init(void) {
-    if (!atomic_load_explicit(&g_ffmpeg_init, memory_order_acquire)) {
-        av_log_set_level(AV_LOG_QUIET);
-        atomic_store_explicit(&g_ffmpeg_init, true, memory_order_release);
-    }
+    zonda_once(&g_ffmpeg_init_once, do_media_import_ffmpeg_init);
 }
 
 static void set_err(char *buf, size_t cap, const char *msg) {

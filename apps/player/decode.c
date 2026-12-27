@@ -62,6 +62,31 @@ static bool valid_dims(const AVFrame *f) {
     return f->width > 0 && f->height > 0 && f->width <= MAX_DIM && f->height <= MAX_DIM;
 }
 
+static bool valid_coded_dims(const AVFrame *f) {
+    return f && f->width > 0 && f->height > 0 && f->width <= MAX_CODED_DIM && f->height <= MAX_CODED_DIM;
+}
+
+// Scales `(w, h)` proportionally to fit inside `MAX_DIM x MAX_DIM` (8,192 px per side) so
+// panoramic / >8K video plays cleanly on GPUs with an 8,192 px 2D texture limit.
+static void fit_within_max_dim(int w, int h, int *out_w, int *out_h) {
+    if (w <= MAX_DIM && h <= MAX_DIM) { *out_w = w; *out_h = h; return; }
+    uint64_t uw = (uint64_t)w, uh = (uint64_t)h;
+    uint64_t nw, nh;
+    if (uw >= uh) {
+        nw = MAX_DIM;
+        nh = (uh * MAX_DIM + uw / 2) / uw;
+    } else {
+        nh = MAX_DIM;
+        nw = (uw * MAX_DIM + uh / 2) / uh;
+    }
+    if (nw > 2 && (nw & 1)) nw--;
+    if (nh > 2 && (nh & 1)) nh--;
+    if (nw < 1) nw = 1;
+    if (nh < 1) nh = 1;
+    *out_w = (int)nw;
+    *out_h = (int)nh;
+}
+
 static bool valid_yuv420_planes(const AVFrame *f) {
     int cw = (f->width + 1) / 2;
     return f->data[0] && f->data[1] && f->data[2] &&
@@ -83,15 +108,17 @@ static uint64_t picture_hash(const AVFrame *f) {
     return sum;
 }
 
-// Everything the shader does not take as is (other pixel formats, matrices or ranges) becomes
-// 4:2:0 BT.709 limited range here. Takes ownership of `in`.
+// Everything the shader does not take as is (other pixel formats, matrices, ranges, or frames
+// wider/taller than 8,192 px) becomes 4:2:0 BT.709 limited range <= MAX_DIM here. Takes ownership of `in`.
 static AVFrame *to_yuv420(struct SwsContext **sws, AVFrame *in) {
-    if (!valid_dims(in)) { av_frame_free(&in); return NULL; }
+    if (!valid_coded_dims(in)) { av_frame_free(&in); return NULL; }
+    int dst_w = in->width, dst_h = in->height;
+    fit_within_max_dim(in->width, in->height, &dst_w, &dst_h);
     bool m709 = in->colorspace == AVCOL_SPC_BT709 || (in->colorspace == AVCOL_SPC_UNSPECIFIED && in->height >= 720);
-    if (in->format == AV_PIX_FMT_YUV420P && m709 && in->color_range != AVCOL_RANGE_JPEG && valid_yuv420_planes(in)) return in;
+    if (dst_w == in->width && dst_h == in->height && in->format == AV_PIX_FMT_YUV420P && m709 && in->color_range != AVCOL_RANGE_JPEG && valid_yuv420_planes(in)) return in;
     AVFrame *out = av_frame_alloc();
     if (out) {
-        out->format = AV_PIX_FMT_YUV420P; out->width = in->width; out->height = in->height;
+        out->format = AV_PIX_FMT_YUV420P; out->width = dst_w; out->height = dst_h;
         out->colorspace = AVCOL_SPC_BT709; out->color_range = AVCOL_RANGE_MPEG;
         out->color_primaries = in->color_primaries; out->color_trc = in->color_trc;
         if (!*sws) *sws = sws_alloc_context();
@@ -159,6 +186,7 @@ static void look_at(Converter *c, const Source *s) {
         c->square_w = (int)fit;
         c->square_h = tall < 1 ? 1 : (int)tall;
     }
+    fit_within_max_dim(c->square_w, c->square_h, &c->square_w, &c->square_h);
     c->turned = turned_by(st);
     c->space = known_space(s->dec->colorspace);
     c->range = known_range(s->dec->color_range, s->dec->pix_fmt);
@@ -175,6 +203,7 @@ static AVFrame *picture_420(int w, int h) {
 // 4:2:0 at the size and the way up that a viewer sees. `colorspace` and `color_range` say how to read
 // it: always one of the two that the renderer knows. Takes ownership of `in`.
 static AVFrame *to_displayed(Converter *c, AVFrame *in) {
+    if (!valid_coded_dims(in)) { av_frame_free(&in); return NULL; }
     enum AVColorSpace space = in->colorspace == AVCOL_SPC_UNSPECIFIED ? c->space : known_space(in->colorspace);
     enum AVColorRange range = in->color_range != AVCOL_RANGE_UNSPECIFIED ? known_range(in->color_range, in->format)
         : full_range_format(in->format) ? AVCOL_RANGE_JPEG : c->range;
@@ -201,13 +230,13 @@ static AVFrame *to_displayed(Converter *c, AVFrame *in) {
 
 // Waits for room in the queue. False: the lane has other work now. Takes ownership of the picture.
 static bool offer(Lane *l, uint64_t job, Converter *c, Picture p) {
-    if (!valid_dims(p.f)) { drop(&p); return true; }
+    if (!valid_coded_dims(p.f)) { drop(&p); return true; }
     if (atomic_load_explicit(&hashing, memory_order_acquire)) {
         bool ok420 = (p.f->format == AV_PIX_FMT_YUV420P || p.f->format == AV_PIX_FMT_YUVJ420P) && valid_yuv420_planes(p.f);
         p.hash = ok420 ? picture_hash(p.f) : 0;
     }
     p.f = c->film ? to_displayed(c, p.f) : to_yuv420(&c->sws, p.f);
-    if (!p.f) return true;
+    if (!p.f || !valid_dims(p.f)) { drop(&p); return true; }
     zonda_mutex_lock(&l->mu);
     while (l->count == QUEUE && atomic_load_explicit(&l->job, memory_order_relaxed) == job) zonda_cond_wait(&l->cv, &l->mu);
     bool ok = atomic_load_explicit(&l->job, memory_order_relaxed) == job;

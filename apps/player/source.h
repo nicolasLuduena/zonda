@@ -13,6 +13,7 @@
 #define TICKS 705600000LL // per second
 #define SAMPLE_TICKS (TICKS / SOUND_RATE)
 #define MAX_DIM 8192
+#define MAX_CODED_DIM 16384
 
 typedef struct {
     AVFormatContext *fmt;

@@ -354,6 +354,39 @@ static bool timing_after_hiding(void) {
     return true;
 }
 
+// Rapid resize storm (including tiny, huge > max_dim, 0, fractional scale, and post-device-loss)
+// never crashes, corrupts state, or leaks targets.
+static bool rapid_resize(void) {
+    UiGpu *g = ui_gpu_create(NULL, W, H, 1.0f);
+    CHECK(g != NULL);
+    static const struct { uint32_t w, h; float scale; } sizes[] = {
+        { 1, 1, 1.0f }, { 1280, 800, 1.0f }, { 320, 200, 2.0f }, { 0, 0, 0.0f },
+        { 1920, 1080, 1.5f }, { 64, 48, 1.0f }, { 20000, 12000, 2.0f }, { 800, 600, 1.25f },
+        { 2, 2, 0.5f }, { 1440, 900, 1.0f }, { 4096, 2160, 1.0f }, { 64, 48, 1.0f },
+    };
+    for (int round = 0; round < 10; round++) {
+        for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+            ui_gpu_resize(g, sizes[i].w, sizes[i].h, sizes[i].scale);
+            // Present every few resizes to exercise target reallocation mid-stream.
+            if ((i & 3u) == 0) {
+                QuadInst q;
+                memset(&q, 0, sizeof(q));
+                q.rect = (blood_f32x4){ 0, 0, 32, 32 };
+                (void)ui_gpu_render_scene(g, NULL, 0, &q, 1, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, 0.0f);
+            }
+        }
+    }
+    // Lose the device and continue resizing rapidly: must answer safely without crashing.
+    void *d = NULL, *q = NULL;
+    CHECK(ui_gpu_lend(g, &d, &q) != 0);
+    wgpuDeviceDestroy(d);
+    for (int i = 0; i < 20; i++) {
+        ui_gpu_resize(g, (uint32_t)(100 + i * 37), (uint32_t)(80 + i * 29), 1.0f + (float)(i % 3) * 0.5f);
+    }
+    ui_gpu_destroy(g);
+    return true;
+}
+
 int main(void) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
         { "a texture of an unfilterable format is refused", unfilterable_format },
@@ -375,6 +408,7 @@ int main(void) {
         { "YUV uploads to an unseen window keep memory flat", unseen_yuv },
         { "RGBA uploads to an unseen window keep memory flat", unseen_rgba },
         { "frame timing works again after hiding the window", timing_after_hiding },
+        { "rapid resizing and resize after device loss never crash", rapid_resize },
     };
     int failed = 0;
     setrlimit(RLIMIT_CORE, &(struct rlimit){ 0 });

@@ -65,7 +65,7 @@ static bool source_init_opened(
         }
         if (r >= 0) r = avcodec_open2(s->dec, codec, NULL);
         if (r >= 0 && type == AVMEDIA_TYPE_AUDIO && (s->dec->sample_rate <= 0 || s->dec->ch_layout.nb_channels <= 0)) r = AVERROR(EINVAL);
-        if (r >= 0 && type == AVMEDIA_TYPE_VIDEO && (s->dec->width > MAX_DIM || s->dec->height > MAX_DIM)) r = AVERROR(EINVAL);
+        if (r >= 0 && type == AVMEDIA_TYPE_VIDEO && (s->dec->width <= 0 || s->dec->height <= 0 || s->dec->width > MAX_CODED_DIM || s->dec->height > MAX_CODED_DIM)) r = AVERROR(EINVAL);
         if (r >= 0 && type == AVMEDIA_TYPE_VIDEO && max_pixels > 0 &&
             (s->dec->width <= 0 || s->dec->height <= 0 || (uint64_t)s->dec->width * (uint64_t)s->dec->height > max_pixels)) r = AVERROR(EINVAL);
         if (r >= 0 && s->packet && find_start(s, type)) return true;

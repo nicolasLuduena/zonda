@@ -1,0 +1,339 @@
+#!/bin/bash
+# Builds and runs all Zonda C test suites under ASan+LSan+UBSan and TSan.
+# See tools/sanitizers/README.md for coverage and checked-in suppression files.
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+cd "$ROOT"
+
+SUPP_DIR="$ROOT/tools/sanitizers"
+LSAN_SUPP="$SUPP_DIR/lsan.supp"
+TSAN_SUPP="$SUPP_DIR/tsan.supp"
+HOST="vendor/blood/pkg/ui/linux"
+
+RUN_ASAN=1
+RUN_TSAN=1
+FILTER=""
+LIST_ONLY=0
+
+usage() {
+    cat <<'EOF'
+usage: tools/check-c-sanitizers [--asan-only | --tsan-only] [--filter SUBSTR] [--list] [--help]
+
+Runs all Zonda C test suites under ASan+LSan+UBSan and TSan using the checked-in
+third-party suppression files in tools/sanitizers/.
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --asan-only) RUN_TSAN=0; shift ;;
+        --tsan-only) RUN_ASAN=0; shift ;;
+        --filter)
+            [[ $# -ge 2 ]] || { echo "check-c-sanitizers: --filter requires a value" >&2; exit 2; }
+            FILTER="$2"; shift 2 ;;
+        --list) LIST_ONLY=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "check-c-sanitizers: unknown argument: $1" >&2; usage >&2; exit 2 ;;
+    esac
+done
+
+ASAN_SUITES=(
+    player-sound
+    player
+    frames
+    encode
+    media_import
+    mix
+    text
+    https_client
+    helpers
+    ui-core
+    ui-input
+    ui-gpu
+    ui-emoji
+    ui-dialog
+)
+
+TSAN_SUITES=(
+    player-sound
+    player
+    frames
+    mix
+    encode
+    media_import
+    https_client
+    helpers
+    ui-core
+)
+
+if [[ $LIST_ONLY -eq 1 ]]; then
+    if [[ $RUN_ASAN -eq 1 ]]; then
+        for s in "${ASAN_SUITES[@]}"; do echo "asan:$s"; done
+    fi
+    if [[ $RUN_TSAN -eq 1 ]]; then
+        for s in "${TSAN_SUITES[@]}"; do echo "tsan:$s"; done
+    fi
+    exit 0
+fi
+
+# Ensure pinned static libraries (wgpu-native, patched HarfBuzz) are staged.
+if [[ ! -f "$HOST/third_party/lib/libwgpu_native.a" ]]; then
+    "$ROOT/tools/fetch-wgpu"
+fi
+if [[ ! -f "apps/text/lib/libzonda_harfbuzz.a" ]]; then
+    "$ROOT/tools/fetch-harfbuzz"
+fi
+
+TD=$(mktemp -d "${TMPDIR:-/tmp}/zonda-c-sanitizers.XXXXXX")
+cleanup() {
+    rm -rf "$TD"
+}
+trap cleanup EXIT
+
+ASAN_CFLAGS=(-std=c23 -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra)
+TSAN_CFLAGS=(-std=c23 -g -O1 -fsanitize=thread -fno-omit-frame-pointer -Wall -Wextra)
+
+# Read pkg-config flags into arrays once.
+read -r -a AV_ALL_FLAGS <<< "$(pkg-config --cflags --libs libavformat libavcodec libavutil libswscale libswresample)"
+read -r -a AV_FRAMES_FLAGS <<< "$(pkg-config --cflags --libs libavformat libavcodec libavutil libswscale)"
+read -r -a AV_MIX_FLAGS <<< "$(pkg-config --cflags --libs libavformat libavcodec libavutil libswresample)"
+read -r -a AV_ENC_FLAGS <<< "$(pkg-config --cflags --libs libavformat libavcodec libavutil)"
+read -r -a AV_OPEN_FLAGS <<< "$(pkg-config --cflags --libs libavformat libavutil)"
+read -r -a PW_FLAGS <<< "$(pkg-config --cflags --libs libpipewire-0.3)"
+read -r -a UI_FLAGS <<< "$(pkg-config --cflags --libs freetype2 harfbuzz fontconfig wayland-client xkbcommon xcb xcb-randr)"
+read -r -a UI_DIALOG_FLAGS <<< "$(pkg-config --cflags --libs freetype2 harfbuzz fontconfig wayland-client xkbcommon xcb xcb-randr libsystemd)"
+
+export ASAN_OPTIONS="detect_leaks=1:halt_on_error=1"
+export LSAN_OPTIONS="suppressions=$LSAN_SUPP"
+export UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1"
+export TSAN_OPTIONS="halt_on_error=1:suppressions=$TSAN_SUPP"
+
+PASSED=0
+FAILED=0
+FAIL_LIST=()
+
+matches_filter() {
+    [[ -z "$FILTER" || "$1" == *"$FILTER"* ]]
+}
+
+run_step() {
+    local label="$1"; shift
+    if ! matches_filter "$label"; then return 0; fi
+    printf '==> %s\n' "$label"
+    if "$@"; then
+        PASSED=$((PASSED + 1))
+    else
+        echo "FAILED: $label" >&2
+        FAILED=$((FAILED + 1))
+        FAIL_LIST+=("$label")
+    fi
+}
+
+run_dialog_asan() {
+    local bin="$TD/dialog_test_asan"
+    clang "${ASAN_CFLAGS[@]}" -Wshadow -Werror \
+        -I"$HOST" -I"$HOST/third_party" -I"$HOST/../mac" \
+        apps/dialog_check/dialog_test.c \
+        "$HOST/dialog_linux.c" "$HOST/shell_linux.c" "$HOST/wgpu_linux.c" \
+        "$HOST/text_linux.c" "$HOST/a11y_linux.c" "$HOST/protocols_linux.c" \
+        "$HOST/third_party/lib/libwgpu_native.a" \
+        "${UI_DIALOG_FLAGS[@]}" -lm -lpthread -o "$bin"
+
+    local dtd="$TD/dialog_run"
+    mkdir -p "$dtd"
+    local sock="zonda_san_dlg_$$"
+    cat > "$dtd/bus.conf" <<EOF
+<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:abstract=$sock</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+EOF
+    local dbus_pid="" portal_pid=""
+    cleanup_dialog() {
+        [[ -n "$portal_pid" ]] && kill "$portal_pid" 2>/dev/null || true
+        [[ -n "$portal_pid" ]] && wait "$portal_pid" 2>/dev/null || true
+        [[ -n "$dbus_pid" ]] && kill "$dbus_pid" 2>/dev/null || true
+        [[ -n "$dbus_pid" ]] && wait "$dbus_pid" 2>/dev/null || true
+    }
+    dbus-daemon --config-file="$dtd/bus.conf" --nofork --nopidfile --print-address=4 4>"$dtd/addr" &
+    dbus_pid=$!
+    for _ in $(seq 1 50); do [[ -s "$dtd/addr" ]] && break; sleep 0.02; done
+    local bus_addr
+    bus_addr=$(cat "$dtd/addr")
+    DBUS_SESSION_BUS_ADDRESS="$bus_addr" python3 apps/dialog_check/fake_portal.py >"$dtd/portal.out" 2>"$dtd/portal.err" &
+    portal_pid=$!
+    for _ in $(seq 1 100); do grep -q READY "$dtd/portal.out" 2>/dev/null && break; sleep 0.02; done
+    local rc=0
+    if ! grep -q READY "$dtd/portal.out" 2>/dev/null; then
+        rc=1
+    else
+        DBUS_SESSION_BUS_ADDRESS="$bus_addr" "$bin" "$dtd" --leak-check || rc=1
+        if [[ $rc -eq 0 ]]; then
+            DBUS_SESSION_BUS_ADDRESS="$bus_addr" "$bin" "$dtd" || rc=1
+        fi
+    fi
+    cleanup_dialog
+    return $rc
+}
+
+run_asan_suite() {
+    local name="$1"
+    case "$name" in
+        player-sound)
+            clang "${ASAN_CFLAGS[@]}" "${PW_FLAGS[@]}" apps/player/sound_test.c -o "$TD/asan_sound" -lm -lpthread
+            "$TD/asan_sound"
+            ;;
+        player)
+            clang "${ASAN_CFLAGS[@]}" "${PW_FLAGS[@]}" \
+                apps/player/player_c_test.c apps/player/source.c apps/player/decode.c apps/player/mixer.c \
+                apps/player/sound_ring.c apps/player/sound_linux.c apps/player/sample.c apps/player/sample_linux.c \
+                apps/player/hover.c apps/player/hover_linux.c \
+                "${AV_ALL_FLAGS[@]}" -lm -lpthread -o "$TD/asan_player"
+            mkdir -p "$TD/t_asan_player"
+            "$TD/asan_player" "$TD/t_asan_player" tests/fixtures
+            ;;
+        frames)
+            clang "${ASAN_CFLAGS[@]}" apps/frames/frames_c_test.c "${AV_FRAMES_FLAGS[@]}" -lm -lpthread -o "$TD/asan_frames"
+            mkdir -p "$TD/t_asan_frames"
+            "$TD/asan_frames" "$TD/t_asan_frames" tests/fixtures
+            ;;
+        encode)
+            clang "${ASAN_CFLAGS[@]}" apps/encode/encode_c_test.c "${AV_ENC_FLAGS[@]}" -lm -lpthread -o "$TD/asan_encode"
+            mkdir -p "$TD/t_asan_encode"
+            "$TD/asan_encode" "$TD/t_asan_encode"
+            ;;
+        media_import)
+            clang "${ASAN_CFLAGS[@]}" apps/media_import/media_import_c_test.c "${AV_MIX_FLAGS[@]}" -lm -lpthread -o "$TD/asan_mi"
+            mkdir -p "$TD/t_asan_mi"
+            "$TD/asan_mi" "$TD/t_asan_mi" tests/fixtures
+            ;;
+        mix)
+            clang "${ASAN_CFLAGS[@]}" apps/mix/mix_c_test.c "${AV_MIX_FLAGS[@]}" -lm -lpthread -o "$TD/asan_mix"
+            mkdir -p "$TD/t_asan_mix"
+            "$TD/asan_mix" "$TD/t_asan_mix" tests/fixtures
+            ;;
+        text)
+            clang "${ASAN_CFLAGS[@]}" apps/text/text_c_test.c apps/text/lib/libzonda_harfbuzz.a -lm -lstdc++ -lpthread -o "$TD/asan_text"
+            "$TD/asan_text"
+            ;;
+        https_client)
+            clang "${ASAN_CFLAGS[@]}" pkg/https_client/https_shim_c_test.c -lcurl -lpthread -o "$TD/asan_https"
+            "$TD/asan_https"
+            ;;
+        helpers)
+            clang "${ASAN_CFLAGS[@]}" apps/export/export_fast_c_test.c "${AV_OPEN_FLAGS[@]}" -lm -lpthread -o "$TD/asan_helpers"
+            mkdir -p "$TD/t_asan_helpers"
+            "$TD/asan_helpers" "$TD/t_asan_helpers" tests/fixtures
+            ;;
+        ui-core)
+            clang "${ASAN_CFLAGS[@]}" -Ivendor/blood/pkg/ui vendor/blood/pkg/ui/ui_host_table_test.c -lpthread -o "$TD/asan_ui_table"
+            "$TD/asan_ui_table"
+            clang "${ASAN_CFLAGS[@]}" -Ivendor/blood/pkg/ui vendor/blood/pkg/ui/ui_shell_core_test.c -lpthread -o "$TD/asan_ui_shell"
+            "$TD/asan_ui_shell"
+            ;;
+        ui-input)
+            clang "${ASAN_CFLAGS[@]}" -I"$HOST" -I"$HOST/third_party" -I"$HOST/../mac" \
+                apps/input_check/host_test.c "$HOST/wgpu_linux.c" "$HOST/text_linux.c" \
+                "$HOST/a11y_linux.c" "$HOST/protocols_linux.c" "$HOST/third_party/lib/libwgpu_native.a" \
+                "${UI_FLAGS[@]}" -lm -lpthread -o "$TD/asan_ui_input"
+            "$TD/asan_ui_input"
+            ;;
+        ui-gpu)
+            clang "${ASAN_CFLAGS[@]}" -I"$HOST" -I"$HOST/third_party" -I"$HOST/../mac" \
+                apps/gpu_route/host_test.c "$HOST/wgpu_linux.c" "$HOST/text_linux.c" \
+                "$HOST/a11y_linux.c" "$HOST/protocols_linux.c" "$HOST/third_party/lib/libwgpu_native.a" \
+                "${UI_FLAGS[@]}" -lm -lpthread -o "$TD/asan_ui_gpu"
+            "$TD/asan_ui_gpu"
+            ;;
+        ui-emoji)
+            clang "${ASAN_CFLAGS[@]}" -I"$HOST" -I"$HOST/third_party" -I"$HOST/../mac" \
+                apps/gpu_route/emoji_test.c "$HOST/shell_linux.c" "$HOST/wgpu_linux.c" "$HOST/text_linux.c" \
+                "$HOST/a11y_linux.c" "$HOST/protocols_linux.c" "$HOST/third_party/lib/libwgpu_native.a" \
+                "${UI_FLAGS[@]}" -lm -lpthread -o "$TD/asan_ui_emoji"
+            "$TD/asan_ui_emoji"
+            ;;
+        ui-dialog)
+            run_dialog_asan
+            ;;
+    esac
+}
+
+run_tsan_suite() {
+    local name="$1"
+    case "$name" in
+        player-sound)
+            clang "${TSAN_CFLAGS[@]}" "${PW_FLAGS[@]}" apps/player/sound_test.c -o "$TD/tsan_sound" -lm -lpthread
+            "$TD/tsan_sound"
+            ;;
+        player)
+            clang "${TSAN_CFLAGS[@]}" "${PW_FLAGS[@]}" \
+                apps/player/player_c_test.c apps/player/source.c apps/player/decode.c apps/player/mixer.c \
+                apps/player/sound_ring.c apps/player/sound_linux.c apps/player/sample.c apps/player/sample_linux.c \
+                apps/player/hover.c apps/player/hover_linux.c \
+                "${AV_ALL_FLAGS[@]}" -lm -lpthread -o "$TD/tsan_player"
+            mkdir -p "$TD/t_tsan_player"
+            "$TD/tsan_player" "$TD/t_tsan_player" tests/fixtures
+            ;;
+        frames)
+            clang "${TSAN_CFLAGS[@]}" apps/frames/frames_c_test.c "${AV_FRAMES_FLAGS[@]}" -lm -lpthread -o "$TD/tsan_frames"
+            mkdir -p "$TD/t_tsan_frames"
+            "$TD/tsan_frames" "$TD/t_tsan_frames" tests/fixtures
+            ;;
+        mix)
+            clang "${TSAN_CFLAGS[@]}" apps/mix/mix_c_test.c "${AV_MIX_FLAGS[@]}" -lm -lpthread -o "$TD/tsan_mix"
+            mkdir -p "$TD/t_tsan_mix"
+            "$TD/tsan_mix" "$TD/t_tsan_mix" tests/fixtures
+            ;;
+        encode)
+            clang "${TSAN_CFLAGS[@]}" apps/encode/encode_c_test.c "${AV_ENC_FLAGS[@]}" -lm -lpthread -o "$TD/tsan_encode"
+            mkdir -p "$TD/t_tsan_encode"
+            "$TD/tsan_encode" "$TD/t_tsan_encode"
+            ;;
+        media_import)
+            clang "${TSAN_CFLAGS[@]}" apps/media_import/media_import_c_test.c "${AV_MIX_FLAGS[@]}" -lm -lpthread -o "$TD/tsan_mi"
+            mkdir -p "$TD/t_tsan_mi"
+            "$TD/tsan_mi" "$TD/t_tsan_mi" tests/fixtures
+            ;;
+        https_client)
+            clang "${TSAN_CFLAGS[@]}" pkg/https_client/https_shim_c_test.c -lcurl -lpthread -o "$TD/tsan_https"
+            "$TD/tsan_https"
+            ;;
+        helpers)
+            clang "${TSAN_CFLAGS[@]}" apps/export/export_fast_c_test.c "${AV_OPEN_FLAGS[@]}" -lm -lpthread -o "$TD/tsan_helpers"
+            mkdir -p "$TD/t_tsan_helpers"
+            "$TD/tsan_helpers" "$TD/t_tsan_helpers" tests/fixtures
+            ;;
+        ui-core)
+            clang "${TSAN_CFLAGS[@]}" -Ivendor/blood/pkg/ui vendor/blood/pkg/ui/ui_host_table_test.c -lpthread -o "$TD/tsan_ui_table"
+            "$TD/tsan_ui_table"
+            ;;
+    esac
+}
+
+if [[ $RUN_ASAN -eq 1 ]]; then
+    for s in "${ASAN_SUITES[@]}"; do
+        run_step "asan:$s" run_asan_suite "$s"
+    done
+fi
+
+if [[ $RUN_TSAN -eq 1 ]]; then
+    for s in "${TSAN_SUITES[@]}"; do
+        run_step "tsan:$s" run_tsan_suite "$s"
+    done
+fi
+
+echo ""
+echo "check-c-sanitizers: passed=$PASSED failed=$FAILED"
+if [[ $FAILED -gt 0 ]]; then
+    printf 'failed suites: %s\n' "${FAIL_LIST[*]}" >&2
+    exit 1
+fi

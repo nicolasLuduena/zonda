@@ -38,7 +38,7 @@ enum EncodeStatus {
 };
 
 static atomic_uint_fast64_t g_export_temp_counter = 0;
-static atomic_bool g_ffmpeg_init_done = false;
+static zonda_once_t g_ffmpeg_init_once = ZONDA_ONCE_INIT;
 
 static void set_err(char *buf, size_t cap, const char *msg) {
     if (!buf || cap == 0) return;
@@ -55,11 +55,12 @@ static void format_av_err(int errnum, char *out, size_t cap) {
     }
 }
 
+static void do_ffmpeg_init(void) {
+    av_log_set_level(AV_LOG_QUIET);
+}
+
 static void ensure_ffmpeg_init(void) {
-    if (!atomic_load_explicit(&g_ffmpeg_init_done, memory_order_acquire)) {
-        av_log_set_level(AV_LOG_QUIET);
-        atomic_store_explicit(&g_ffmpeg_init_done, true, memory_order_release);
-    }
+    zonda_once(&g_ffmpeg_init_once, do_ffmpeg_init);
 }
 
 static char *dup_slice(const uint8_t *ptr, size_t len) {
@@ -1406,6 +1407,15 @@ static int open_handle_common(
     size_t err_cap,
     int32_t *out_errno
 ) {
+    if (width < 2u || height < 2u || width > 16384u || height > 16384u ||
+        (width & 1u) != 0u || (height & 1u) != 0u) {
+        set_err(err_buf, err_cap, "invalid video dimensions: must be even and in [2, 16384]");
+        free(final_path);
+        free(parent_dir);
+        free(root_dir);
+        return ENCODE_ERR_ENCODE_FAILED;
+    }
+
     zonda_file_id pfd_st;
     zonda_fd_t parent_fd = zonda_open_dir_nofollow(parent_dir, &pfd_st);
     if (!zonda_fd_valid(parent_fd)) {

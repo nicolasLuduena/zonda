@@ -309,6 +309,64 @@ static int test_stream(const char *tmp_dir, const char *fixture_dir) {
     return 0;
 }
 
+typedef struct {
+    const char *wav;
+    const char *mp3;
+    int rc;
+} MixThreadArg;
+
+static void *mix_thread_worker(void *arg) {
+    MixThreadArg *a = (MixThreadArg *)arg;
+    int64_t fields[MIX_PF_COUNT];
+    uint8_t codec[64], err[512];
+    uint64_t codec_len = 0;
+    int32_t err_no = 0;
+    for (int i = 0; i < 4; i++) {
+        if (mix_probe_audio((const uint8_t *)a->wav, strlen(a->wav), fields, MIX_PF_COUNT, codec, sizeof(codec), &codec_len, err, sizeof(err), &err_no) != MIX_OK) {
+            a->rc = 1;
+            return NULL;
+        }
+        uint64_t h = 0, sc = 0;
+        if (mix_decode_window_48k_stereo((const uint8_t *)a->mp3, strlen(a->mp3), 0, 1, 12000, &h, &sc, err, sizeof(err), &err_no) != MIX_OK || h == 0 || sc == 0) {
+            a->rc = 1;
+            return NULL;
+        }
+        mix_pcm_buf_free(h);
+        uint64_t stream = 0, n = 0;
+        if (mix_stream_open((const uint8_t *)a->wav, strlen(a->wav), &stream, err, sizeof(err), &err_no) != MIX_OK || stream == 0) {
+            a->rc = 1;
+            return NULL;
+        }
+        float buf[1024];
+        if (mix_stream_read(stream, buf, 1024, &n, err, sizeof(err)) != MIX_OK || n == 0) {
+            mix_stream_close(stream);
+            a->rc = 1;
+            return NULL;
+        }
+        mix_stream_close(stream);
+    }
+    a->rc = 0;
+    return NULL;
+}
+
+static int test_concurrent_mix(const char *tmp_dir, const char *fixture_dir) {
+    char wav[512], mp3[512];
+    snprintf(wav, sizeof(wav), "%s/stream_44k.wav", tmp_dir);
+    snprintf(mp3, sizeof(mp3), "%s/media_cover.mp3", fixture_dir);
+
+    MixThreadArg args[4];
+    zonda_thread_t threads[4];
+    for (int i = 0; i < 4; i++) {
+        args[i] = (MixThreadArg){ .wav = wav, .mp3 = mp3, .rc = 1 };
+        CHECK(zonda_thread_create(&threads[i], mix_thread_worker, &args[i]) == 0);
+    }
+    for (int i = 0; i < 4; i++) {
+        zonda_thread_join(threads[i]);
+        CHECK(args[i].rc == 0);
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 3) {
         fprintf(stderr, "usage: %s <tmp_dir> <fixtures_dir>\n", argv[0]);
@@ -318,7 +376,8 @@ int main(int argc, char **argv) {
         | test_adversarial_inputs(argv[1])
         | test_valid_wav_and_windowed_decode(argv[1])
         | test_fixtures(argv[2])
-        | test_stream(argv[1], argv[2]);
+        | test_stream(argv[1], argv[2])
+        | test_concurrent_mix(argv[1], argv[2]);
     if (rc == 0) {
         printf("mix_c_test: PASS\n");
     }
