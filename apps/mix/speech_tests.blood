@@ -230,4 +230,51 @@ test "adaptive speech pause segmentation finds pauses across room tone in memory
         assert file_cuts.len() == 1u64
         assert file_cuts[0] >= 3_500u64 && file_cuts[0] <= 4_400u64
     }
+
+    // Low sample rates (< 8 kHz) are rejected cleanly to prevent extreme FIR upsampling blowup.
+    for low_sr in [0u32, 1u32, 1_000u32, 7_999u32] {
+        let tiny = StereoPcmBuffer { sample_rate: low_sr, samples: [0.0f32, 0.0f32, 0.0f32, 0.0f32] }
+        assert (try segment_speech_pauses(tiny.dup(), audio.PauseThresholds.default())).is_err()
+        assert (try detect_pcm_speech_endpoint(tiny, 200u32)).is_err()
+    }
+}
+
+test "live VAD endpoint detects speech onset, hysteresis hold, offset, and release tail" {
+    // 20 ms frames:
+    //   0..3 (0..60 ms): silence (0.1)
+    //   3..6 (60..120 ms): speech onset (0.8), hysteresis hold (0.40 >= 0.35), still speech (0.7)
+    //   6..11 (120..220 ms): silence (0.1) -> 100 ms trailing silence settles past grace_ms = 80 ms at frame 10 (200 ms)
+    let probs: Vec<f32> = [0.1f32, 0.1, 0.1, 0.8, 0.40, std.f32.NAN, 0.7, 0.1, 0.1, 0.1, 0.1, 0.1]
+    let res = detect_speech_endpoints(probs.view_of(), 20u32, 0.5f32, 0.35f32, 80u32)?
+    assert res.speech_start_ms == .Some(60u64)
+    assert res.speech_end_ms == .Some(140u64)
+    assert res.active_speech_ms == 80u64
+    assert res.settled_at_ms == .Some(220u64)
+
+    // Invalid parameters are rejected cleanly.
+    assert (try detect_speech_endpoints(probs.view_of(), 0u32, 0.5f32, -1.0f32, 80u32)).is_err()
+    assert (try detect_speech_endpoints(probs.view_of(), 20u32, 1.5f32, -1.0f32, 80u32)).is_err()
+    assert (try detect_speech_endpoints(probs.view_of(), 20u32, 0.5f32, 0.6f32, 80u32)).is_err()
+
+    // End-to-end 48 kHz PCM endpoint detection: 200 ms room tone, 400 ms speech, 500 ms room tone.
+    let total_frames = 48_000u64 * 11u64 / 10u64
+    let sp_start = 48_000u64 * 2u64 / 10u64
+    let sp_end = 48_000u64 * 6u64 / 10u64
+    let two_pi = 2.0 * std.f64.PI
+    let pcm_samples: Vec<f32> = Vec.with_capacity(total_frames * 2u64)
+    for f in 0..total_frames {
+        let t = f.to_f64() / 48_000.0
+        let amp = if f >= sp_start && f < sp_end { 0.3 } else { 0.001 }
+        let v = (amp * std.f64.sin(two_pi * 440.0 * t)).to_f32()
+        pcm_samples.push(v)
+        pcm_samples.push(v)
+    }
+    let pcm = StereoPcmBuffer { sample_rate: TARGET_AUDIO_SAMPLE_RATE, samples: move pcm_samples }
+    let pcm_ep = detect_pcm_speech_endpoint(pcm, 200u32)?
+    let .Some(st) = pcm_ep.speech_start_ms else { assert false; return }
+    let .Some(en) = pcm_ep.speech_end_ms else { assert false; return }
+    let .Some(settled) = pcm_ep.settled_at_ms else { assert false; return }
+    assert st >= 160u64 && st <= 260u64
+    assert en >= 560u64 && en <= 680u64
+    assert settled >= en + 180u64
 }

@@ -229,11 +229,18 @@ pub fn segment_speech_pauses(
     buf: StereoPcmBuffer,
     thresholds: audio.PauseThresholds,
 ) -> Vec<u64> fails { MixError } {
-    if buf.sample_rate == 0u32 {
-        fail MixError.EncodeFailed { message: "audio sample_rate must be greater than zero" }
+    if buf.sample_rate < MIN_AUDIO_SAMPLE_RATE {
+        fail MixError.EncodeFailed {
+            message: "audio sample_rate ${buf.sample_rate} Hz must be at least $MIN_AUDIO_SAMPLE_RATE Hz",
+        }
     }
     if buf.samples.len() % TARGET_AUDIO_CHANNELS.to_u64() != 0u64 {
         fail MixError.EncodeFailed { message: "stereo PCM buffer length must be even" }
+    }
+    if buf.frame_count() > MAX_AUDIO_MIX_SAMPLES {
+        fail MixError.EncodeFailed {
+            message: "audio frame count ${buf.frame_count()} exceeds maximum supported limit ($MAX_AUDIO_MIX_SAMPLES)",
+        }
     }
     let resampler = audio.MonoResampler.new(buf.sample_rate, PAUSE_ANALYSIS_SR)
     let segmenter = audio.PauseSegmenter.new(thresholds)
@@ -299,4 +306,165 @@ pub fn segment_speech_file_pauses(
     }
     flush_pause_segmenter(mut resampler, mut segmenter, mut out_16k, mut raw_cuts, mut cuts_ms)
     cuts_ms
+}
+
+/// Streaming speech-endpoint summary produced by [[detect_speech_endpoints]] using
+/// `audio.LiveVadEndpoint` hysteresis over per-frame speech probabilities.
+@derive(Copy, Eq, Show)
+pub struct SpeechEndpointResult {
+    /// Timestamp (ms) of the first speech onset, or `.None` if speech never triggered.
+    pub speech_start_ms: Option<u64> = .None
+    /// Timestamp (ms) of the end of the last active speech frame, or `.None` if speech never triggered.
+    pub speech_end_ms: Option<u64> = .None
+    /// Timestamp (ms) when trailing silence first settled past `grace_ms`, or `.None` if unsettled.
+    pub settled_at_ms: Option<u64> = .None
+    /// Total active speech duration (ms) observed.
+    pub active_speech_ms: u64 = 0u64
+}
+
+/// Runs `audio.LiveVadEndpoint` streaming hysteresis over per-frame speech probabilities
+/// `probs` (each frame lasting `frame_ms` ms) and reports onset, offset, active duration, and
+/// release-tail settlement past `grace_ms`. Pass `neg_threshold < 0.0` for the Silero default
+/// (`max(threshold - 0.15, 0.01)`).
+pub fn detect_speech_endpoints(
+    probs: [f32],
+    frame_ms: u32,
+    threshold: f32,
+    neg_threshold: f32,
+    grace_ms: u32,
+) -> SpeechEndpointResult fails { MixError } {
+    if frame_ms == 0u32 {
+        fail MixError.EncodeFailed { message: "VAD frame_ms must be greater than zero" }
+    }
+    if !std.f32.is_finite(threshold) || threshold < 0.0f32 || threshold > 1.0f32 {
+        fail MixError.EncodeFailed {
+            message: "VAD threshold $threshold must be finite and within [0.0, 1.0]",
+        }
+    }
+    if !std.f32.is_finite(neg_threshold) || neg_threshold > threshold {
+        fail MixError.EncodeFailed {
+            message: "VAD neg_threshold $neg_threshold must be finite and <= threshold",
+        }
+    }
+    let ep = audio.LiveVadEndpoint.new(threshold, neg_threshold, frame_ms)
+    let out = SpeechEndpointResult {}
+    let fms = frame_ms.to_u64()
+    for i in 0..probs.len() {
+        let active = ep.step(probs[i])
+        let frame_start = i * fms
+        let frame_end = (i + 1u64) * fms
+        if active != 0u32 {
+            if out.speech_start_ms is .None {
+                out.speech_start_ms = .Some(frame_start)
+            }
+            out.speech_end_ms = .Some(frame_end)
+            out.active_speech_ms += fms
+        } else if out.settled_at_ms is .None && ep.tail_settled(grace_ms) {
+            out.settled_at_ms = .Some(frame_end)
+        }
+    }
+    out
+}
+
+/// Resamples `buf` to 16 kHz mono via `audio.MonoResampler`, scores 20 ms frames against an
+/// adaptive noise floor (`audio.SpeechFrames`), and detects speech onset/offset and release-tail
+/// settlement via [[detect_speech_endpoints]] (`audio.LiveVadEndpoint`).
+pub fn detect_pcm_speech_endpoint(
+    buf: StereoPcmBuffer,
+    grace_ms: u32,
+) -> SpeechEndpointResult fails { MixError } {
+    if buf.sample_rate < MIN_AUDIO_SAMPLE_RATE {
+        fail MixError.EncodeFailed {
+            message: "audio sample_rate ${buf.sample_rate} Hz must be at least $MIN_AUDIO_SAMPLE_RATE Hz",
+        }
+    }
+    if buf.samples.len() % TARGET_AUDIO_CHANNELS.to_u64() != 0u64 {
+        fail MixError.EncodeFailed { message: "stereo PCM buffer length must be even" }
+    }
+    if buf.frame_count() > MAX_AUDIO_MIX_SAMPLES {
+        fail MixError.EncodeFailed {
+            message: "audio frame count ${buf.frame_count()} exceeds maximum supported limit ($MAX_AUDIO_MIX_SAMPLES)",
+        }
+    }
+    let frames = buf.frame_count()
+    if frames == 0u64 { return SpeechEndpointResult {} }
+
+    let resampler = audio.MonoResampler.new(buf.sample_rate, PAUSE_ANALYSIS_SR)
+    let mono_buf = alloc_zero_f32s(4_800u64)
+    let out_16k = alloc_zero_f32s(4_800u64)
+    let frame_buf = alloc_zero_f32s(audio.PAUSE_FRAME_SAMPLES)
+    let frame_len: u64 = 0u64
+    let floor = audio.SpeechFrames.new()
+    let probs: Vec<f32> = []
+
+    let pos: u64 = 0u64
+    while pos < frames {
+        let take = std.num.min(mono_buf.len(), frames - pos)
+        for i in 0..take {
+            let l = buf.samples[2u64 * (pos + i)]
+            let r = buf.samples[2u64 * (pos + i) + 1u64]
+            let fl = if std.f32.is_finite(l) { l } else { 0.0f32 }
+            let fr = if std.f32.is_finite(r) { r } else { 0.0f32 }
+            mono_buf[i] = 0.5f32 * (fl + fr)
+        }
+        let in_off: u64 = 0u64
+        while in_off < take {
+            let counts = resampler.process(
+                mono_buf.view_of()[in_off..take],
+                mut out_16k.items.slice_mut(0, out_16k.len()),
+            )
+            if counts.written > 0u64 {
+                score_vad_frames_16k(
+                    out_16k.view_of()[0..counts.written],
+                    mut frame_buf,
+                    mut frame_len,
+                    mut floor,
+                    mut probs,
+                )
+            }
+            if counts.consumed == 0u64 && counts.written == 0u64 { break }
+            in_off += counts.consumed
+        }
+        pos += take
+    }
+    loop {
+        let n = resampler.flush(mut out_16k.items.slice_mut(0, out_16k.len()))
+        if n == 0u64 { break }
+        score_vad_frames_16k(
+            out_16k.view_of()[0..n],
+            mut frame_buf,
+            mut frame_len,
+            mut floor,
+            mut probs,
+        )
+    }
+    detect_speech_endpoints(probs.view_of(), 20u32, 0.5f32, 0.35f32, grace_ms)?
+}
+
+priv fn score_vad_frames_16k(
+    samples_16k: [f32],
+    mut frame_buf: Vec<f32>,
+    mut frame_len: u64,
+    mut floor: audio.SpeechFrames,
+    mut probs: Vec<f32>,
+) {
+    let off: u64 = 0u64
+    let n = samples_16k.len()
+    while off < n {
+        let need = audio.PAUSE_FRAME_SAMPLES - frame_len
+        let take = std.num.min(n - off, need)
+        for i in 0..take {
+            frame_buf[frame_len + i] = samples_16k[off + i]
+        }
+        frame_len += take
+        off += take
+        if frame_len == audio.PAUSE_FRAME_SAMPLES {
+            let (lvl, fl) = floor.measure(frame_buf.view_of())
+            let speech_thresh = std.f32.max(fl + 12.0f32, -55.0f32)
+            // Map dB margin smoothly into [0, 1]: 0 dB margin -> 0.5, +12 dB -> 1.0, -12 dB -> 0.0.
+            let prob = std.f32.clamp(0.5f32 + (lvl - speech_thresh) / 24.0f32, 0.0f32, 1.0f32)
+            probs.push(prob)
+            frame_len = 0u64
+        }
+    }
 }

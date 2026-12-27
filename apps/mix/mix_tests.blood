@@ -229,6 +229,88 @@ test "loudness_mastering_and_true_peak_limiter_hit_lufs_target_and_respect_ceili
     assert (try LoudnessMasterConfig { target_lufs: -14.0f32, ceiling_dbtp: 1.0f32 }.validate()).is_err()
     assert (try LoudnessMasterConfig { target_lufs: std.f32.NAN, ceiling_dbtp: -1.0f32 }.validate()).is_err()
     assert (try limit_stereo_pcm_true_peak(quiet_buf, 30.0f32, -1.0f32)).is_err()
+
+    // Sample rates below MIN_AUDIO_SAMPLE_RATE (where BS.1770-4 K-weighting poles go unstable)
+    // are cleanly rejected across metering, mastering, and limiting.
+    for low_sr in [0u32, 1_000u32, 2_000u32, 7_999u32] {
+        let low_buf = StereoPcmBuffer { sample_rate: low_sr, samples: [0.2f32, 0.2f32, 0.2f32, 0.2f32] }
+        assert (try measure_stereo_pcm_lufs(low_buf.dup())).is_err()
+        assert (try master_stereo_pcm(low_buf.dup(), LoudnessMasterConfig.web_default())).is_err()
+        assert (try limit_stereo_pcm_true_peak(low_buf, 0.0f32, -1.0f32)).is_err()
+    }
+}
+
+test "compute_span_source_window_rejects_non_positive_playback_rates" {
+    let one_s = zonda.time.Ticks.from_seconds(1)?
+    let rate_zero = zonda.time.Rational.new(0, 1)?
+    let rate_neg = zonda.time.Rational.new(-1, 1)?
+    assert (try compute_span_source_window(48_000u64, zonda.time.ZERO, one_s, zonda.time.ZERO, rate_zero)) is .Err(MixError.EncodeFailed { .. })
+    assert (try compute_span_source_window(48_000u64, zonda.time.ZERO, one_s, zonda.time.ZERO, rate_neg)) is .Err(MixError.EncodeFailed { .. })
+}
+
+test "variable_rate_resampling_preserves_last_sample_when_frac_rounds_to_one" {
+    // `(2^54 - 1) / 2^54` rounds to `1.0` in IEEE-754 f64; on a 1-frame buffer, output frame 1
+    // has `abs_idx0 = 0`, `rem = 2^54 - 1`, and must NOT drop to `(0.0, 0.0)`.
+    let den = 18_014_398_509_481_984i64 // 2^54
+    let num = den - 1i64
+    let rate = zonda.time.Rational.new(num, den)?
+    let one_frame = StereoPcmBuffer { sample_rate: TARGET_AUDIO_SAMPLE_RATE, samples: [0.6f32, -0.6f32] }
+    let two_frames_ticks = sample_to_ticks(2u64, TARGET_AUDIO_SAMPLE_RATE)?
+    let mixed = mix_pcm_clips(two_frames_ticks, [PcmMixClip {
+        pcm: move one_frame,
+        timeline_in: zonda.time.ZERO,
+        duration: two_frames_ticks,
+        source_in: zonda.time.ZERO,
+        playback_rate: rate,
+        gain: 1.0f32,
+    }])?
+    assert mixed.frame_count() == 2u64
+    assert std.f32.abs(mixed.samples[2] - 0.6f32) < 1e-4f32
+    assert std.f32.abs(mixed.samples[3] + 0.6f32) < 1e-4f32
+}
+
+test "sidechain_ducking_attenuates_bed_under_active_speech_and_recovers_smoothly" {
+    // 1.5s stereo at 48 kHz:
+    //   bed: constant 220 Hz music tone at 0.5 amplitude across [0.0s, 1.5s)
+    //   voice: silent [0.0s, 0.3s), active 440 Hz tone at 0.5 across [0.3s, 0.7s), silent [0.7s, 1.5s)
+    let frames = 72_000u64
+    let voice_start = 14_400u64
+    let voice_end = 33_600u64
+    let two_pi = 2.0 * std.f64.PI
+    let bed_samples: Vec<f32> = Vec.with_capacity(frames * 2u64)
+    let sc_samples: Vec<f32> = Vec.with_capacity(frames * 2u64)
+    for f in 0..frames {
+        let t = f.to_f64() / 48_000.0
+        let b = (0.5 * std.f64.sin(two_pi * 220.0 * t)).to_f32()
+        bed_samples.push(b)
+        bed_samples.push(b)
+        let v: f32 = if f >= voice_start && f < voice_end {
+            (0.5 * std.f64.sin(two_pi * 440.0 * t)).to_f32()
+        } else {
+            0.0f32
+        }
+        sc_samples.push(v)
+        sc_samples.push(v)
+    }
+    let bed = StereoPcmBuffer { sample_rate: TARGET_AUDIO_SAMPLE_RATE, samples: move bed_samples }
+    let voice = StereoPcmBuffer { sample_rate: TARGET_AUDIO_SAMPLE_RATE, samples: move sc_samples }
+    let cfg = SidechainDuckConfig { depth_db: 12.0f32, threshold_dbfs: -30.0f32 }
+    let ducked = duck_stereo_pcm_under_voice(bed.dup(), voice.dup(), cfg)?
+
+    let rms_before = ducked.rms_in_range(zonda.time.Ticks.from_millis(50)?, zonda.time.Ticks.from_millis(250)?)?
+    let rms_during = ducked.rms_in_range(zonda.time.Ticks.from_millis(400)?, zonda.time.Ticks.from_millis(650)?)?
+    let rms_after = ducked.rms_in_range(zonda.time.Ticks.from_millis(1_200)?, zonda.time.Ticks.from_millis(1_450)?)?
+    // 12 dB ducking cuts amplitude to ~0.25x during speech, then recovers near full bed level.
+    assert rms_before > 0.30
+    assert rms_during < rms_before * 0.45
+    assert rms_after > rms_during * 2.0 && rms_after > rms_before * 0.90
+
+    // Invalid configs and wrong sample rates are rejected cleanly.
+    assert (try SidechainDuckConfig { depth_db: -1.0f32, threshold_dbfs: -30.0f32 }.validate()).is_err()
+    assert (try SidechainDuckConfig { depth_db: 24.0f32, threshold_dbfs: -30.0f32 }.validate()).is_err()
+    assert (try SidechainDuckConfig { depth_db: 9.0f32, threshold_dbfs: 2.0f32 }.validate()).is_err()
+    let bad_sr = StereoPcmBuffer.new_silence(44_100u32, 100u64)?
+    assert (try duck_stereo_pcm_under_voice(bad_sr, voice, SidechainDuckConfig.default())).is_err()
 }
 
 test "mix_error_messages_describe_audio_not_video" {
