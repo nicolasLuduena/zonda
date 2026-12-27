@@ -219,6 +219,10 @@ chmod 0755 "${RELEASE_MOUNT}/verify-inside.sh"
 
 IFS=',' read -ra DISTRO_LIST <<< "${DISTROS}"
 FAILED=0
+LOG_DIR="${WORK_DIR}/distro-logs"
+mkdir -p "${LOG_DIR}"
+
+declare -A PIDS IMAGES
 
 for distro in "${DISTRO_LIST[@]}"; do
   case "${distro}" in
@@ -227,24 +231,41 @@ for distro in "${DISTRO_LIST[@]}"; do
     arch)   image="${IMG_ARCH}" ;;
     *) die "unknown distro '${distro}' (expected ubuntu, fedora, or arch)" ;;
   esac
+  IMAGES["${distro}"]="${image}"
+done
 
-  echo "=== Clean-container smoke test: ${distro} (${image}) via ${RUNTIME} ==="
-  if [[ "${SKIP_PULL}" -eq 0 ]]; then
-    "${RUNTIME}" pull "${image}"
-  fi
+# Run clean-container smoke tests across all requested distros in parallel.
+for distro in "${DISTRO_LIST[@]}"; do
+  image="${IMAGES[${distro}]}"
+  log_file="${LOG_DIR}/${distro}.log"
+  (
+    set -euo pipefail
+    echo "=== Clean-container smoke test: ${distro} (${image}) via ${RUNTIME} ==="
+    if [[ "${SKIP_PULL}" -eq 0 ]]; then
+      "${RUNTIME}" pull "${image}"
+    fi
+    "${RUNTIME}" run --rm \
+      -v "${RELEASE_MOUNT}:/release:ro" \
+      "${image}" \
+      bash /release/verify-inside.sh \
+        "${distro}" \
+        "${ARCHIVE_NAME}" \
+        "${APPIMAGE_NAME}" \
+        "${EXPECTED_VERSION}" \
+        "${HOME:-}" \
+        "${REPO_ROOT}"
+  ) > "${log_file}" 2>&1 &
+  PIDS["${distro}"]=$!
+done
 
-  if "${RUNTIME}" run --rm \
-    -v "${RELEASE_MOUNT}:/release:ro" \
-    "${image}" \
-    bash /release/verify-inside.sh \
-      "${distro}" \
-      "${ARCHIVE_NAME}" \
-      "${APPIMAGE_NAME}" \
-      "${EXPECTED_VERSION}" \
-      "${HOME:-}" \
-      "${REPO_ROOT}"; then
+for distro in "${DISTRO_LIST[@]}"; do
+  image="${IMAGES[${distro}]}"
+  log_file="${LOG_DIR}/${distro}.log"
+  if wait "${PIDS[${distro}]}"; then
+    cat "${log_file}"
     echo "PASS: ${distro} (${image})"
   else
+    cat "${log_file}" >&2
     echo "FAIL: ${distro} (${image})" >&2
     FAILED=1
   fi
