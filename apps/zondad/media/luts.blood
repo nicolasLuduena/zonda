@@ -1,0 +1,99 @@
+/// `POST /v1/projects/luts/import`: copies a `.cube` file into the project's `assets/luts/`, where the filter
+/// `cube-lut` can use it. What the renderer would refuse is refused here, before anything is written.
+namespace zondad
+
+const LUT_IMPORT_PATH: str = "/v1/projects/luts/import"
+priv const LUTS_DIR_NAME: str = "luts"
+/// The longest name before `.cube`, so that the file system takes also that of the temporary file.
+priv const MAX_LUT_STEM_BYTES: u64 = 120
+
+fn Desk.import_lut(mut d: Desk, body: [u8]) -> Reply needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
+    let asked = read_edit_body(body, ["project_dir", "source_path"], [])?
+    let source = asked.text("source_path")
+    validate_regular_source_path(source, "source_path")?
+    d.open(asked.text("project_dir"))?
+    let text = checked_lut_text(source)?
+    let path = keep_lut(d.project, lut_stem(source), text)?
+    Reply { status: 200, body: "{\"project_dir\":${quoted(d.project)},\"lut\":${quoted(path)}}" }
+}
+
+priv fn lut_refused(status: u16, message: str) -> EditError { .Refused { status, message: message.clone() } }
+
+/// The text of the file at `source`, which is a color table that the renderer can use.
+priv fn checked_lut_text(source: str) -> str needs { std.sys.Fs } fails { EditError } {
+    let kind = try { std.sys.Fs.lstat(source)?.kind } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail lut_refused(404, "color table not found: ${source}")
+        std.sys.IoError { kind, .. } => fail lut_refused(400, "color table can't be read: ${kind.message()}")
+    }
+    if kind is .Symlink { fail lut_refused(400, "color table is a symbolic link: ${source}") }
+    if !(kind is .File) { fail lut_refused(400, "color table is not a regular file: ${source}") }
+    if !source.ends_with(".cube") && !source.ends_with(".CUBE") { fail lut_refused(400, "color table is not a .cube file: ${source}") }
+    try {
+        let text = render.read_lut_text(source)?
+        let _ = render.parse_lut(text)?
+        text
+    } catch {
+        render.RenderError.AssetTooLarge { max, .. } => fail lut_refused(413, "color table is too large: more than ${max} bytes")
+        render.RenderError.InvalidLut { reason } => fail lut_refused(400, "color table is not valid: ${reason}")
+        e => fail lut_refused(400, "color table can't be read: ${e.message()}")
+    }
+}
+
+/// The name of the file without its ending, with nothing in it that a path in the project can't have.
+priv fn lut_stem(source: str) -> str {
+    let raw = path_file_stem(source) ?? ""
+    let out = ""
+    for ch in raw.chars() {
+        if out.len() >= MAX_LUT_STEM_BYTES { break }
+        if ch == '/' || ch == '\\' || ch == ':' || zonda.doc.is_control(ch) { out.push("-") } else { out.push_char(ch) }
+    }
+    while out.contains("..") { out = out.replace("..", ".") }
+    // A name that begins with a dot would be hidden.
+    let from: u64 = 0
+    while from < out.len() && out.byte(from) == '.' { from += 1 }
+    let clean = "${out[from..].trim()}"
+    if clean == "" || clean == "cube" { "lut" } else { clean }
+}
+
+/// Writes the text under a name of its own in `assets/luts/` of `project`, a canonical path, and answers its path in
+/// the project. A file there that says the same is used as it is, and no other is replaced.
+priv fn keep_lut(project: str, stem: str, text: str) -> str needs { std.sys.Fs } fails { EditError } {
+    let bytes = std.bytes.of_str(text)
+    let hash = zonda.doc.sha256_bytes(bytes)
+    let assets = lut_folder(project, zonda.doc.ASSETS_DIR_NAME)?
+    let folder = lut_folder(assets, LUTS_DIR_NAME)?
+    for name in ["${stem}.cube", "${stem}-${hash[..8]}.cube", "${hash}.cube"] {
+        let rel = "${zonda.doc.ASSETS_DIR_NAME}/${LUTS_DIR_NAME}/${name}"
+        try { zonda.doc.validate_relative_lut_path(rel)? } catch { e => fail EditError.Doc(e) }
+        let at = std.path.join(folder, name)
+        if kind_at(at)? is .Some(kind) {
+            if kind is .File && (zonda.doc.sha256_file(at) ?? "") == hash { return rel }
+            continue
+        }
+        let _ = try { zonda.doc.write_atomic(folder, name, bytes)? } catch { e => fail EditError.Doc(e) }
+        return rel
+    }
+    fail lut_refused(409, "color table has no free name in assets/luts")
+}
+
+/// The folder `name` in `parent`, a canonical path, made when it is missing. A link in its place is refused.
+priv fn lut_folder(parent: str, name: str) -> str needs { std.sys.Fs } fails { EditError } {
+    let path = std.path.join(parent, name)
+    if kind_at(path)? is .None {
+        let made = try std.sys.Fs.create_dir_mode(path, 0o777)
+        if made is .Err(e) { if !(e.kind is .Exists) { fail agent_io(path, e.kind) } }
+    }
+    match kind_at(path)? {
+        .Some(.Dir) => path
+        .Some(.Symlink) => fail EditError.Doc(.PathTraversal { path })
+        _ => fail EditError.Doc(.NotADirectory { path })
+    }
+}
+
+/// What is at `path` itself, or `None` when nothing is.
+priv fn kind_at(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } fails { EditError } {
+    try { .Some(std.sys.Fs.lstat(path)?.kind) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None
+        std.sys.IoError { kind, .. } => fail agent_io(path, kind)
+    }
+}

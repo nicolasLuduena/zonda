@@ -1,0 +1,103 @@
+/// Taking a `.cube` file into a project: what is kept, under which name, and what is refused with nothing written.
+namespace zondad
+
+/// A table that leaves colors as they are, two steps a side.
+priv const PLAIN_CUBE: str = "TITLE \"Plain\"\nLUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n"
+
+priv fn import_body(folder: str, source: str) -> str { "{\"project_dir\":${quoted(folder)},\"source_path\":${quoted(source)}}" }
+
+/// The status and the words of the refusal of `source`, or "" when it was taken.
+priv fn lut_refusal(mut d: Desk, folder: str, source: str) -> (u16, str) needs { std.sys.Clock, std.sys.Fs } {
+    match try d.import_lut(std.bytes.of_str(import_body(folder, source))) {
+        .Ok(_) => (200, "")
+        .Err(.Refused { status, message }) => (status, message)
+        .Err(_) => (1, "another error")
+    }
+}
+
+test "a color table is copied under its own name, once, and a different one of that name gets another" {
+    provide { Machine } {
+        let td = std.test.TempDir.with_prefix("zondad_lut_import_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = init_project(std.path.join(td.path(), "proj"), "Tables", MEDIA_TEST_NOW)?.folder
+        let source = std.path.join(td.path(), "Kodak  Día.CUBE")
+        std.sys.write_text(source, PLAIN_CUBE)?
+        let d = desk_for(folder)?
+        let first = d.import_lut(std.bytes.of_str(import_body(folder, source)))?
+        assert first.status == 200 && first.body == "{\"project_dir\":${quoted(folder)},\"lut\":\"assets/luts/Kodak  Día.cube\"}"
+        zonda.doc.validate_relative_lut_path("assets/luts/Kodak  Día.cube")?
+        assert std.sys.Fs.read_text(std.path.join(folder, "assets/luts/Kodak  Día.cube"))? == PLAIN_CUBE
+        assert render.read_project_lut(folder, "assets/luts/Kodak  Día.cube")?.side == 2
+        // The same file again is the one that is there.
+        assert d.import_lut(std.bytes.of_str(import_body(folder, source)))?.body == first.body
+        assert std.sys.Fs.list(std.path.join(folder, "assets/luts"))?.len() == 1
+        std.sys.write_text(source, "$PLAIN_CUBE\n# another\n")?
+        let other = d.import_lut(std.bytes.of_str(import_body(folder, source)))?.body
+        assert other != first.body && other.contains("assets/luts/Kodak  Día-")
+        assert std.sys.Fs.read_text(std.path.join(folder, "assets/luts/Kodak  Día.cube"))? == PLAIN_CUBE
+        assert std.sys.Fs.list(std.path.join(folder, "assets/luts"))?.len() == 2
+    }
+}
+
+test "a name that a project path can't have is made into one that it can" {
+    for (path, stem) in [
+        ("/tmp/a..b.cube", "a.b"), ("/tmp/.cube", "lut"), ("/tmp/..cube", "lut"), ("/tmp/a\\b:c.cube", "a-b-c"),
+        ("/tmp/one\ntwo.cube", "one-two"), ("/tmp/...hid.den.cube", "hid.den"),
+    ] {
+        assert lut_stem(path) == stem
+        zonda.doc.validate_relative_lut_path("assets/luts/${lut_stem(path)}.cube")?
+    }
+    assert lut_stem("/tmp/${"ñ".repeat(200)}.cube").len() <= 124
+}
+
+test "a file that is no table for the renderer is refused, and the project stays as it was" {
+    provide { Machine } {
+        let td = std.test.TempDir.with_prefix("zondad_lut_refuse_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = init_project(std.path.join(td.path(), "proj"), "Tables", MEDIA_TEST_NOW)?.folder
+        let d = desk_for(folder)?
+        let had_assets = std.sys.Fs.exists(std.path.join(folder, "assets"))?
+        std.sys.write_text(std.path.join(td.path(), "good.cube"), PLAIN_CUBE)?
+        std.sys.Fs.symlink(std.path.join(td.path(), "good.cube"), std.path.join(td.path(), "link.cube"))?
+        std.sys.Fs.make_dir_all(std.path.join(td.path(), "folder.cube"))?
+        std.sys.write_text(std.path.join(td.path(), "table.txt"), PLAIN_CUBE)?
+        std.sys.write_text(std.path.join(td.path(), "flat.cube"), "LUT_1D_SIZE 2\n0 0 0\n1 1 1\n")?
+        std.sys.write_text(std.path.join(td.path(), "nan.cube"), PLAIN_CUBE.replace("1 1 1", "1 nan 1"))?
+        std.sys.write_text(std.path.join(td.path(), "inf.cube"), PLAIN_CUBE.replace("1 1 1", "1 1e999 1"))?
+        std.sys.write_text(std.path.join(td.path(), "short.cube"), PLAIN_CUBE.replace("1 1 1\n", ""))?
+        std.sys.write_text(std.path.join(td.path(), "wide.cube"), "LUT_3D_SIZE 66\n0 0 0\n")?
+        std.sys.Fs.write(std.path.join(td.path(), "bytes.cube"), [0xffu8, 0xfe, 0x00])?
+        std.sys.Fs.write(std.path.join(td.path(), "big.cube"), std.bytes.of_str(" ".repeat(render.MAX_LUT_FILE_BYTES + 1)))?
+        for (name, status, words) in [
+            ("link.cube", 400u16, "symbolic link"), ("folder.cube", 400, "not a regular file"), ("table.txt", 400, "not a .cube file"),
+            ("flat.cube", 400, "not valid"), ("nan.cube", 400, "not valid"), ("inf.cube", 400, "not valid"), ("short.cube", 400, "not valid"),
+            ("wide.cube", 400, "not valid"), ("bytes.cube", 400, "not valid"), ("big.cube", 413, "too large"), ("gone.cube", 404, "not found"),
+        ] {
+            let (got, said) = lut_refusal(mut d, folder, std.path.join(td.path(), name))
+            assert "$name $got" == "$name $status" && said.contains(words)
+        }
+        let (relative, _) = lut_refusal(mut d, folder, "good.cube")
+        let (climbing, _) = lut_refusal(mut d, folder, "${td.path()}/x/../good.cube")
+        assert relative >= 400 || relative == 1
+        assert climbing >= 400 || climbing == 1
+        assert std.sys.Fs.exists(std.path.join(folder, "assets"))? == had_assets
+        assert !std.sys.Fs.exists(std.path.join(folder, "assets/luts"))?
+    }
+}
+
+test "a link in the place of a folder of the project is not followed" {
+    provide { Machine } {
+        let td = std.test.TempDir.with_prefix("zondad_lut_link_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = init_project(std.path.join(td.path(), "proj"), "Tables", MEDIA_TEST_NOW)?.folder
+        let source = std.path.join(td.path(), "good.cube")
+        let outside = std.path.join(td.path(), "outside")
+        std.sys.write_text(source, PLAIN_CUBE)?
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.Fs.make_dir_all(std.path.join(folder, "assets"))?
+        std.sys.Fs.symlink(outside, std.path.join(folder, "assets/luts"))?
+        let d = desk_for(folder)?
+        assert (try d.import_lut(std.bytes.of_str(import_body(folder, source)))) is .Err(.Doc(.PathTraversal { .. }))
+        assert std.sys.Fs.list(outside)?.is_empty()
+    }
+}
