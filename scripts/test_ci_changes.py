@@ -222,6 +222,17 @@ class CiChangesTest(unittest.TestCase):
         jobs = ci_changes.compute_affected_jobs(["tools/desk.d/sync_probe.py"], REPO_ROOT)
         self.assertTrue(jobs["programs"])
 
+    def test_lint_ratchet_job_and_tests_wired_in_ci(self) -> None:
+        workflow = CI_WORKFLOW_PATH.read_text(encoding="utf-8")
+        self.assertIn("lint-ratchet:", workflow)
+        self.assertIn('tools/blood check "${APPS[@]}"', workflow)
+        self.assertIn('tools/ratchet-lint --base "$base" --workspace root', workflow)
+        self.assertIn("LINT_RATCHET_RESULT: ${{ needs.lint-ratchet.result }}", workflow)
+        self.assertTrue((REPO_ROOT / "tools" / "ratchet-lint").is_file())
+        self.assertTrue((REPO_ROOT / "tools" / "test_ratchet_lint.py").is_file())
+        script = TEST_TOOLS_PATH.read_text(encoding="utf-8")
+        self.assertIn("test_ratchet_lint.py", script)
+
 
 if __name__ == "__main__":
     unittest.main()
