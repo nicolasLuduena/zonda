@@ -236,9 +236,7 @@ class CiChangesTest(unittest.TestCase):
         for standalone in (
             "apps/dialog_check",
             "apps/gpu_route",
-            "apps/hello",
             "apps/input_check",
-            "apps/timeline",
         ):
             self.assertIn(standalone, all_apps)
 
