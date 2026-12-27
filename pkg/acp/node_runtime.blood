@@ -13,7 +13,23 @@ pub struct ManagedNodeRuntime {
     pub bin_dir: str
     pub node_bin: str
     pub npm_bin: str
+    pub npm_cli_js: Option<str> = .None
     pub version: str
+}
+
+/// Builds `(program, args)` to invoke `npm` for `rt` without ever spawning a `.cmd`/`.bat` shim:
+/// when `npm_cli_js` is available, runs `[rt.node_bin, npm_cli_js, ...extra_args]` directly.
+pub fn ManagedNodeRuntime.npm_command(rt: ManagedNodeRuntime, extra_args: Vec<str>) -> (str, Vec<str>) {
+    match rt.npm_cli_js {
+        .Some(cli_js) => {
+            let args: Vec<str> = [cli_js.clone()]
+            for a in extra_args {
+                args.push(a.clone())
+            }
+            (rt.node_bin.clone(), move args)
+        },
+        .None => (rt.npm_bin.clone(), extra_args.clone()),
+    }
 }
 
 /// Pinned Node.js distribution archive specification for one host target.
@@ -173,7 +189,7 @@ priv fn is_real_dir_nofollow(path: str) -> bool needs { std.sys.Fs } {
 }
 
 /// Validates a Node.js runtime root directory (`root`), verifying it is a real directory and that
-/// both `node` and `npm` exist as contained executables inside it.
+/// `node` plus bundled `npm-cli.js` (or, on Unix, an executable `bin/npm`) exist contained inside it.
 priv fn inspect_node_runtime_root(
     root: str,
     version: str,
@@ -188,20 +204,39 @@ priv fn inspect_node_runtime_root(
     if !is_contained_executable(root_canonical, node_bin) {
         return .None
     }
-    if !is_contained_executable(root_canonical, npm_bin) {
-        return .None
+    let npm_cli_candidate = if is_windows {
+        std.path.join(std.path.join(std.path.join(std.path.join(root, "node_modules"), "npm"), "bin"), "npm-cli.js")
+    } else {
+        std.path.join(std.path.join(std.path.join(std.path.join(std.path.join(root, "lib"), "node_modules"), "npm"), "bin"), "npm-cli.js")
+    }
+    let npm_cli_js: Option<str> = if is_contained_file_in_root(root_canonical, npm_cli_candidate) {
+        .Some(npm_cli_candidate)
+    } else {
+        .None
+    }
+    if is_windows {
+        if npm_cli_js.is_none() {
+            return .None
+        }
+    } else {
+        if npm_cli_js.is_none() && !is_contained_executable(root_canonical, npm_bin) {
+            return .None
+        }
     }
     .Some(ManagedNodeRuntime {
         root: root.clone(),
         bin_dir,
         node_bin,
         npm_bin,
+        npm_cli_js,
         version: version.clone(),
     })
 }
 
-priv fn resolve_node_bin_override() -> Option<ManagedNodeRuntime> needs { std.sys.Env, std.sys.Fs } {
-    let .Some(explicit) = std.sys.Env.var(ZONDA_NODE_BIN_ENV) else { return .None }
+priv fn resolve_node_bin_override_for(
+    explicit: str,
+    is_windows: bool,
+) -> Option<ManagedNodeRuntime> needs { std.sys.Fs } {
     if explicit.is_empty() { return .None }
     if (try validate_no_traversal(explicit)) is .Err(_) { return .None }
     let flavor = std.path.host_flavor()
@@ -216,16 +251,45 @@ priv fn resolve_node_bin_override() -> Option<ManagedNodeRuntime> needs { std.sy
         },
         _ => bin_dir.clone(),
     }
-    let is_windows = std.os.target() is .Windows
     let npm_name = if is_windows { "npm.cmd" } else { "npm" }
     let npm_bin = std.path.join(bin_dir, npm_name)
+    let npm_cli_js: Option<str> = if is_windows {
+        let beside = std.path.join(std.path.join(std.path.join(std.path.join(bin_dir, "node_modules"), "npm"), "bin"), "npm-cli.js")
+        if profile_is_regular_file(beside) {
+            .Some(beside)
+        } else {
+            .None
+        }
+    } else {
+        let lib_cli = std.path.join(std.path.join(std.path.join(std.path.join(std.path.join(root, "lib"), "node_modules"), "npm"), "bin"), "npm-cli.js")
+        if profile_is_regular_file(lib_cli) {
+            .Some(lib_cli)
+        } else {
+            .None
+        }
+    }
+    if is_windows {
+        if npm_cli_js.is_none() {
+            return .None
+        }
+    } else {
+        if npm_cli_js.is_none() && !profile_is_executable_file(npm_bin) {
+            return .None
+        }
+    }
     .Some(ManagedNodeRuntime {
         root,
         bin_dir,
         node_bin: explicit.clone(),
         npm_bin,
+        npm_cli_js,
         version: "override",
     })
+}
+
+priv fn resolve_node_bin_override() -> Option<ManagedNodeRuntime> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(explicit) = std.sys.Env.var(ZONDA_NODE_BIN_ENV) else { return .None }
+    resolve_node_bin_override_for(explicit, std.os.target() is .Windows)
 }
 
 priv fn find_existing_managed_node_for_version(
@@ -295,8 +359,9 @@ priv fn take_node_runtime_lock(
     }
 }
 
-priv fn smoke_check_runtime_binary(
+priv fn smoke_check_runtime_command(
     program: str,
+    args: Vec<str>,
     bin_dir: str,
     label: str,
     timeout_ns: u64,
@@ -308,7 +373,7 @@ priv fn smoke_check_runtime_binary(
     let overrides: Map<str, str> = Map.new()
     overrides.insert("PATH", prepend_path_env(std.sys.Env.var("PATH"), bin_dir))
     let cmd = std.sys.command(program)
-    cmd.args = ["--version"]
+    cmd.args = args.clone()
     cmd.env = .Some(build_merged_env(overrides))
     cmd.timeout_ns = smoke_timeout
     let run_res = try std.sys.run_bytes(cmd, 4096)
@@ -385,6 +450,7 @@ pub fn ensure_managed_node_with_spec(
     let staging = std.path.join(base_dir, ".staging-node-${spec.version}-${std.sys.Process.pid()}")
     remove_dir_if_present(staging)?
 
+    // Digest was verified in memory above before touching disk; pass `.None` to avoid hashing twice.
     let extract_res = try extract_archive(
         archive.view_of(),
         staging,
@@ -392,7 +458,7 @@ pub fn ensure_managed_node_with_spec(
         ExtractOptions {
             limits: ArchiveLimits.default(),
             strip_components: 1u64,
-            expected_sha256: .Some(spec.sha256.clone()),
+            expected_sha256: .None,
         },
     )
     match extract_res {
@@ -411,9 +477,10 @@ pub fn ensure_managed_node_with_spec(
         }
     }
 
+    let (npm_prog, npm_args) = staged_rt.npm_command(["--version"])
     let smoke_res: Result<(), AgentInstallError> = try {
-        smoke_check_runtime_binary(staged_rt.node_bin, staged_rt.bin_dir, "node", timeout_ns)?
-        smoke_check_runtime_binary(staged_rt.npm_bin, staged_rt.bin_dir, "npm", timeout_ns)?
+        smoke_check_runtime_command(staged_rt.node_bin, ["--version"], staged_rt.bin_dir, "node", timeout_ns)?
+        smoke_check_runtime_command(npm_prog, npm_args, staged_rt.bin_dir, "npm", timeout_ns)?
     }
     match move smoke_res {
         .Ok(_) => (),

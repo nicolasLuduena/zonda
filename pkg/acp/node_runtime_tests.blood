@@ -105,10 +105,11 @@ test "node runtime ensure_managed_node_with_spec downloads, verifies, smoke chec
         std.sys.Fs.make_dir_all(std.path.join(base_dir, "20.0.0/bin"))?
         std.sys.Fs.make_dir_all(std.path.join(base_dir, ".staging-node-old-99"))?
 
-        // Fake npm checks that `node` is reachable on PATH during smoke check!
+        // Fake node prints version on --version and executes script $1 otherwise (matching real
+        // `node <npm-cli.js> ...` invocation). Fake npm checks `node` is reachable on PATH!
         let archive = build_fake_node_tar_gz(
             PINNED_NODE_VERSION,
-            "#!/bin/sh\nprintf 'v26.15.1\\n'\n",
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then printf 'v26.15.1\\n'; exit 0; fi\nscript=\"$1\"; shift; exec \"$$script\" \"$@\"\n",
             "#!/bin/sh\nnode --version >/dev/null || exit 9\nprintf '11.0.0\\n'\n",
         )
         let spec = NodeRuntimeSpec {
@@ -233,7 +234,7 @@ test "node runtime rejects sha256 mismatch and rolls back failed smoke checks" {
         // Smoke failure (npm --version exits 1) rolls back staging and leaves nothing promoted.
         let broken_archive = build_fake_node_tar_gz(
             PINNED_NODE_VERSION,
-            "#!/bin/sh\nprintf 'v26.15.1\\n'\n",
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then printf 'v26.15.1\\n'; exit 0; fi\nscript=\"$1\"; shift; exec \"$$script\" \"$@\"\n",
             "#!/bin/sh\nprintf 'broken npm\\n' >&2\nexit 1\n",
         )
         let broken_spec = NodeRuntimeSpec {
@@ -369,5 +370,65 @@ test "node runtime resolution honors ZONDA_NODE_BIN override and sibling runtime
             }
             assert fallback.node_bin == sibling_node
         }
+    }
+}
+
+test "node runtime Windows layout requires npm-cli.js and npm_command avoids .cmd shims" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("node_rt_win_")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        // Windows root with node.exe + npm.cmd ONLY (no npm-cli.js) must be rejected so we never
+        // attempt to spawn .cmd under Blood 0.0.23 WhichMode.BinaryOnly.
+        let win_root = std.path.join(root, "win-node")
+        let win_node = std.path.join(win_root, "node.exe")
+        let win_npm_cmd = std.path.join(win_root, "npm.cmd")
+        write_exec(win_node, "#!/bin/sh\nexit 0\n")?
+        write_exec(win_npm_cmd, "@echo off\n")?
+        assert inspect_node_runtime_root(win_root, PINNED_NODE_VERSION, true) is .None
+        assert resolve_node_bin_override_for(win_node, true) is .None
+
+        // Adding contained node_modules/npm/bin/npm-cli.js (even non-executable 0o644) succeeds
+        // and npm_command invokes [node.exe, npm-cli.js, ...args] directly without .cmd.
+        let win_cli = std.path.join(win_root, "node_modules/npm/bin/npm-cli.js")
+        std.sys.Fs.make_dir_all(std.path.join(win_root, "node_modules/npm/bin"))?
+        std.sys.Fs.write(win_cli, std.bytes.of_str("// npm cli\n"))?
+        let .Some(rt) = inspect_node_runtime_root(win_root, PINNED_NODE_VERSION, true) else {
+            assert false
+            return ()
+        }
+        assert rt.npm_cli_js == .Some(win_cli.clone())
+        let (prog, args) = rt.npm_command(["install", "pkg"])
+        assert prog == win_node
+        assert args == [win_cli.clone(), "install", "pkg"]
+
+        let .Some(ov_win) = resolve_node_bin_override_for(win_node, true) else {
+            assert false
+            return ()
+        }
+        assert ov_win.npm_cli_js == .Some(win_cli)
+        let (ov_prog, ov_args) = ov_win.npm_command(["--version"])
+        assert ov_prog == win_node
+        assert ov_args.len() == 2u64 && ov_args[1] == "--version"
+
+        // Unix ZONDA_NODE_BIN pointing to standalone node without npm or npm-cli.js is rejected.
+        let lonely_node = std.path.join(root, "lonely/bin/node")
+        write_exec(lonely_node, "#!/bin/sh\nexit 0\n")?
+        assert resolve_node_bin_override_for(lonely_node, false) is .None
+
+        // Adding ../lib/node_modules/npm/bin/npm-cli.js makes the Unix override valid and invokes
+        // via [node, npm-cli.js, ...].
+        let unix_cli = std.path.join(root, "lonely/lib/node_modules/npm/bin/npm-cli.js")
+        std.sys.Fs.make_dir_all(std.path.join(root, "lonely/lib/node_modules/npm/bin"))?
+        std.sys.Fs.write(unix_cli, std.bytes.of_str("// npm cli\n"))?
+        let .Some(ov_unix) = resolve_node_bin_override_for(lonely_node, false) else {
+            assert false
+            return ()
+        }
+        assert ov_unix.npm_cli_js == .Some(unix_cli.clone())
+        let (uprog, uargs) = ov_unix.npm_command(["view", "pkg"])
+        assert uprog == lonely_node
+        assert uargs == [unix_cli, "view", "pkg"]
     }
 }

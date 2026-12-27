@@ -120,11 +120,17 @@ priv struct TestZipEntry {
     data: Vec<u8>
     deflate: bool
     unix_mode: u32
+    /// Creator OS byte placed in the upper byte of `version_made_by` (default `3` = Unix; `19` = macOS).
+    creator_os: u16 = 3u16
     /// When `.Some(n)`, writes `n` into the ZIP header's uncompressed_size field to simulate
     /// deceptive zip bombs.
     lie_uncomp_size: Option<u32> = .None
     /// When `.Some(c)`, overrides the header CRC-32 to test corruption checks.
     override_crc: Option<u32> = .None
+    /// When `.Some(m)`, writes `m` as the Local File Header compression method (mismatching CD).
+    override_lfh_method: Option<u16> = .None
+    /// When `.Some(n)`, writes `n` as the Local File Header filename (mismatching CD).
+    override_lfh_name: Option<str> = .None
 }
 
 priv struct ZipCdRecord {
@@ -134,6 +140,7 @@ priv struct ZipCdRecord {
     comp_size: u32
     uncomp_size: u32
     unix_mode: u32
+    creator_os: u16
     local_offset: u32
 }
 
@@ -147,6 +154,10 @@ priv fn build_test_zip(entries: Vec<TestZipEntry>) -> Vec<u8> {
             .None => std.hash.crc32(entry.data.view_of()),
         }
         let method: u16 = if entry.deflate { 8u16 } else { 0u16 }
+        let lfh_method: u16 = match entry.override_lfh_method {
+            .Some(m) => m,
+            .None => method,
+        }
         let comp: Vec<u8> = if entry.deflate {
             std.compress.deflate.deflate(entry.data.view_of())
         } else {
@@ -157,21 +168,25 @@ priv fn build_test_zip(entries: Vec<TestZipEntry>) -> Vec<u8> {
             .None => entry.data.len().to_u32(),
         }
         let comp_size = comp.len().to_u32()
-        let name_bytes = std.bytes.of_str(entry.name)
+        let lfh_name = match entry.override_lfh_name {
+            .Some(n) => n.clone(),
+            .None => entry.name.clone(),
+        }
+        let lfh_name_bytes = std.bytes.of_str(lfh_name)
 
         // Local file header
         out.push_u32_le(0x04034B50u32)
         out.push_u16_le(20u16) // version needed
         out.push_u16_le(0u16)  // flags
-        out.push_u16_le(method)
+        out.push_u16_le(lfh_method)
         out.push_u16_le(0u16)  // mod time
         out.push_u16_le(0u16)  // mod date
         out.push_u32_le(crc)
         out.push_u32_le(comp_size)
         out.push_u32_le(uncomp_size)
-        out.push_u16_le(name_bytes.len().to_u16())
+        out.push_u16_le(lfh_name_bytes.len().to_u16())
         out.push_u16_le(0u16)  // extra len
-        out.push_bytes(name_bytes.view_of())
+        out.push_bytes(lfh_name_bytes.view_of())
         out.push_bytes(comp.view_of())
 
         records.push(ZipCdRecord {
@@ -181,6 +196,7 @@ priv fn build_test_zip(entries: Vec<TestZipEntry>) -> Vec<u8> {
             comp_size,
             uncomp_size,
             unix_mode: entry.unix_mode,
+            creator_os: entry.creator_os,
             local_offset,
         })
     }
@@ -188,7 +204,7 @@ priv fn build_test_zip(entries: Vec<TestZipEntry>) -> Vec<u8> {
     for rec in records {
         let name_bytes = std.bytes.of_str(rec.name)
         out.push_u32_le(0x02014B50u32)
-        out.push_u16_le((3u16 << 8u16) | 20u16) // Unix creator OS
+        out.push_u16_le((rec.creator_os << 8u16) | 20u16)
         out.push_u16_le(20u16)
         out.push_u16_le(0u16)
         out.push_u16_le(rec.method)
@@ -565,5 +581,203 @@ test "archive adversarial: archive size cap, entry count overflow, and corrupt/t
             override_crc: .Some(0xDEADBEEFu32),
         }])
         assert (try extract_zip(bad_crc.view_of(), std.path.join(root, "c5"), ExtractOptions {})) is .Err(.CorruptArchive { .. })
+    }
+}
+
+test "archive adversarial: 2-symlink chain escape is rejected" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("archive_symchain_")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let archive = build_test_tar_gz([
+            tar_dir_entry("a/"),
+            tar_dir_entry("a/b/"),
+            tar_dir_entry("a/b/c/"),
+            tar_symlink_entry("a/b/c/link1", "../.."),
+            tar_symlink_entry("a/b/c/link2", "link1/../../outside"),
+        ])
+        let res = try extract_tar_gz(archive.view_of(), std.path.join(root, "out"), ExtractOptions {})
+        assert res is .Err(.UnsafeLink { .. })
+    }
+}
+
+test "archive adversarial: non-zero size on dir/symlink/hardlink and repeated PAX headers are rejected" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("archive_tar_hardening_")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        // (a) Directory entry with non-zero size must fail CorruptArchive.
+        let bad_dir = build_test_tar_gz([
+            TestTarEntry {
+                name: "sub/",
+                typeflag: 53u8, // '5'
+                mode: 0o755u32,
+                linkname: "",
+                data: std.bytes.of_str("unexpected payload"),
+            },
+        ])
+        assert (try extract_tar_gz(bad_dir.view_of(), std.path.join(root, "dir_sz"), ExtractOptions {})) is .Err(.CorruptArchive { .. })
+
+        // Symlink entry with non-zero size must fail CorruptArchive.
+        let bad_sym = build_test_tar_gz([
+            TestTarEntry {
+                name: "sub/link",
+                typeflag: 50u8, // '2'
+                mode: 0o777u32,
+                linkname: "target",
+                data: std.bytes.of_str("unexpected"),
+            },
+        ])
+        assert (try extract_tar_gz(bad_sym.view_of(), std.path.join(root, "sym_sz"), ExtractOptions {})) is .Err(.CorruptArchive { .. })
+
+        // Hardlink entry with non-zero size must fail CorruptArchive.
+        let bad_hl = build_test_tar_gz([
+            tar_file_entry("real.txt", 0o644u32, "ok"),
+            TestTarEntry {
+                name: "hl.txt",
+                typeflag: 49u8, // '1'
+                mode: 0o644u32,
+                linkname: "real.txt",
+                data: std.bytes.of_str("unexpected"),
+            },
+        ])
+        assert (try extract_tar_gz(bad_hl.view_of(), std.path.join(root, "hl_sz"), ExtractOptions {})) is .Err(.CorruptArchive { .. })
+
+        // (b) Repeated PAX 'x' headers are counted against max_entries.
+        let pax_entries: Vec<TestTarEntry> = []
+        let kv = "path=a.txt\n"
+        let rec = "${kv.len() + 3u64} ${kv}"
+        for _ in 0u64..5u64 {
+            pax_entries.push(TestTarEntry {
+                name: "PaxHeaders/p",
+                typeflag: 120u8, // 'x'
+                mode: 0o644u32,
+                linkname: "",
+                data: std.bytes.of_str(rec),
+            })
+        }
+        pax_entries.push(tar_file_entry("placeholder", 0o644u32, "ok"))
+        let pax_many = build_test_tar_gz(pax_entries)
+        let cap_entries = ArchiveLimits { max_entries: 3u64 }
+        assert (try extract_tar_gz(pax_many.view_of(), std.path.join(root, "pax_cnt"), ExtractOptions { limits: cap_entries })) is .Err(.TooManyEntries { max: 3u64 })
+
+        // (c) Cumulative PAX metadata bytes exceeding max_extracted_bytes are rejected.
+        let pad_val = "x".repeat(120)
+        let big_kv = "comment=${pad_val}\n"
+        let big_rec = "${big_kv.len() + 4u64} ${big_kv}"
+        assert big_rec.len() == big_kv.len() + 4u64
+        let pax_budget_entries: Vec<TestTarEntry> = []
+        for _ in 0u64..5u64 {
+            pax_budget_entries.push(TestTarEntry {
+                name: "PaxHeaders/b",
+                typeflag: 120u8,
+                mode: 0o644u32,
+                linkname: "",
+                data: std.bytes.of_str(big_rec),
+            })
+        }
+        pax_budget_entries.push(tar_file_entry("a.txt", 0o644u32, "ok"))
+        let pax_budget_tgz = build_test_tar_gz(pax_budget_entries)
+        let cap_bytes = ArchiveLimits { max_extracted_bytes: 256u64, max_entries: 64u64 }
+        assert (try extract_tar_gz(pax_budget_tgz.view_of(), std.path.join(root, "pax_bytes"), ExtractOptions { limits: cap_bytes })) is .Err(.ExtractedBytesExceeded { .. })
+    }
+}
+
+test "archive adversarial: non-UTF-8 PAX path fails CorruptArchive instead of falling back" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("archive_pax_utf8_")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        // Build PAX record: "12 path=\xff\xfe\n" (len = 12 bytes: "12 " (3) + "path=" (5) + 0xFF 0xFE (2) + "\n" (1) = 11 -> use "11 ")
+        let pax_bytes = std.bytes.Bytes.new()
+        pax_bytes.push_str("11 path=")
+        pax_bytes.push_byte(0xFFu8)
+        pax_bytes.push_byte(0xFEu8)
+        pax_bytes.push_byte(10u8)
+        assert pax_bytes.len() == 11u64
+
+        let archive = build_test_tar_gz([
+            TestTarEntry {
+                name: "PaxHeaders/bad",
+                typeflag: 120u8,
+                mode: 0o644u32,
+                linkname: "",
+                data: std.bytes.Bytes.into_vec(move pax_bytes),
+            },
+            tar_file_entry("fallback.txt", 0o644u32, "should-not-extract"),
+        ])
+        let dest = std.path.join(root, "out")
+        assert (try extract_tar_gz(archive.view_of(), dest, ExtractOptions {})) is .Err(.CorruptArchive { .. })
+        assert !(std.sys.Fs.exists(std.path.join(dest, "fallback.txt"))?)
+    }
+}
+
+test "archive adversarial: NTFS ADS colons rejected, macOS ZIP creator_os 19 preserves exec mode, and ZIP LFH mismatch rejected" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("archive_ads_mac_")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        // 1. NTFS ADS paths with ':' rejected in both TAR.GZ and ZIP.
+        for ads_path in ["foo:$$DATA", "dir/node.exe:stream"] {
+            let tgz = build_test_tar_gz([tar_file_entry(ads_path, 0o644u32, "ads")])
+            assert (try extract_tar_gz(tgz.view_of(), std.path.join(root, "ads_t"), ExtractOptions {})) is .Err(.UnsafePath { .. })
+            let zip = build_test_zip([TestZipEntry {
+                name: ads_path.clone(),
+                data: std.bytes.of_str("ads"),
+                deflate: false,
+                unix_mode: 0o100644u32,
+            }])
+            assert (try extract_zip(zip.view_of(), std.path.join(root, "ads_z"), ExtractOptions {})) is .Err(.UnsafePath { .. })
+        }
+
+        // 2. macOS ZIP (creator_os == 19) preserves 0o755 executable mode bits.
+        let mac_zip = build_test_zip([
+            TestZipEntry {
+                name: "bin/mac_tool",
+                data: std.bytes.of_str("#!/bin/sh\necho hi\n"),
+                deflate: true,
+                unix_mode: 0o100755u32,
+                creator_os: 19u16,
+            },
+            TestZipEntry {
+                name: "README.txt",
+                data: std.bytes.of_str("doc"),
+                deflate: false,
+                unix_mode: 0o100644u32,
+                creator_os: 19u16,
+            },
+        ])
+        let mac_dest = std.path.join(root, "mac_out")
+        let _ = extract_zip(mac_zip.view_of(), mac_dest, ExtractOptions {})?
+        if !(std.os.target() is .Windows) {
+            let tool_st = std.sys.Fs.stat(std.path.join(mac_dest, "bin/mac_tool"))?
+            assert (tool_st.mode & 0o111u16) != 0u16
+            let doc_st = std.sys.Fs.stat(std.path.join(mac_dest, "README.txt"))?
+            assert (doc_st.mode & 0o111u16) == 0u16
+        }
+
+        // 3. ZIP LFH-vs-CD method mismatch is rejected.
+        let bad_lfh_method = build_test_zip([TestZipEntry {
+            name: "a.txt",
+            data: std.bytes.of_str("hello"),
+            deflate: false,
+            unix_mode: 0o100644u32,
+            override_lfh_method: .Some(8u16),
+        }])
+        assert (try extract_zip(bad_lfh_method.view_of(), std.path.join(root, "lfh_m"), ExtractOptions {})) is .Err(.CorruptArchive { .. })
+
+        // 4. ZIP LFH-vs-CD filename mismatch is rejected.
+        let bad_lfh_name = build_test_zip([TestZipEntry {
+            name: "a.txt",
+            data: std.bytes.of_str("hello"),
+            deflate: false,
+            unix_mode: 0o100644u32,
+            override_lfh_name: .Some("b.txt"),
+        }])
+        assert (try extract_zip(bad_lfh_name.view_of(), std.path.join(root, "lfh_n"), ExtractOptions {})) is .Err(.CorruptArchive { .. })
     }
 }

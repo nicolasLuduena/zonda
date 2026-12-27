@@ -18,6 +18,9 @@ pub const DEFAULT_MAX_PATH_BYTES: u64 = 1024
 /// Maximum bytes buffered for a PAX extended header or GNU longname/longlink block.
 priv const MAX_TAR_META_ENTRY_BYTES: u64 = 64 * 1024
 
+/// Maximum cumulative bytes accepted across all PAX/GNU extended metadata headers in one tar archive.
+priv const MAX_TAR_META_TOTAL_BYTES: u64 = 16 * 1024 * 1024
+
 /// Chunk size used when streaming gzip decompression into the incremental tar extractor.
 priv const GZIP_STREAM_CHUNK_BYTES: u64 = 32 * 1024
 
@@ -212,6 +215,9 @@ priv fn sanitize_archive_components(
         if has_windows_drive_prefix(part) {
             fail ArchiveError.UnsafePath { path: raw.clone(), reason: "Windows drive prefix in component" }
         }
+        if part.contains(":") {
+            fail ArchiveError.UnsafePath { path: raw.clone(), reason: "colon in archive path component" }
+        }
         comps.push(part.clone())
     }
     if comps.is_empty() {
@@ -291,9 +297,17 @@ priv fn validate_relative_symlink_target(
             stack.push(link_comps[i].clone())
         }
     }
+    let seen_normal = false
     for part in target.split("/") {
         if part.is_empty() || part == "." { continue }
         if part == ".." {
+            if seen_normal {
+                fail ArchiveError.UnsafeLink {
+                    path: link_rel,
+                    target: target.clone(),
+                    reason: "symlink target contains `..` after a path component",
+                }
+            }
             if stack.is_empty() {
                 fail ArchiveError.UnsafeLink {
                     path: link_rel,
@@ -318,6 +332,14 @@ priv fn validate_relative_symlink_target(
                 reason: "Windows drive prefix in symlink target",
             }
         }
+        if part.contains(":") {
+            fail ArchiveError.UnsafeLink {
+                path: link_rel,
+                target: target.clone(),
+                reason: "colon in symlink target component",
+            }
+        }
+        seen_normal = true
         stack.push(part.clone())
     }
     if stack.is_empty() {
@@ -669,6 +691,7 @@ priv struct TarExtractor {
     pax_next: TarPaxOverrides = TarPaxOverrides {}
     zero_blocks: u64 = 0
     trailing_zero_bytes: u64 = 0
+    meta_bytes_total: u64 = 0
     entries: u64 = 0
     extracted_bytes: u64 = 0
 }
@@ -822,17 +845,25 @@ priv fn tar_parse_pax_records(data: [u8], mut dst: TarPaxOverrides) fails { Arch
         }
         if eq_pos < kv_end {
             let key_res = try std.text.from_utf8_slice(data[kv_start..eq_pos])
-            let val_res = try std.text.from_utf8_slice(data[eq_pos + 1u64..kv_end])
-            if key_res is .Ok(key) && val_res is .Ok(val) {
-                if key == "path" {
-                    dst.path = .Some(val)
-                } else if key == "linkpath" {
-                    dst.linkpath = .Some(val)
-                } else if key == "size" {
-                    let sz_opt: Option<u64> = try std.num.parse_u64(val)
-                    match sz_opt {
-                        .Some(sz) => dst.size = .Some(sz),
-                        .None => fail ArchiveError.CorruptArchive { reason: "invalid PAX size value" },
+            if key_res is .Ok(key) {
+                if key == "path" || key == "linkpath" || key == "size" {
+                    let val_res = try std.text.from_utf8_slice(data[eq_pos + 1u64..kv_end])
+                    let val = match val_res {
+                        .Ok(v) => v,
+                        .Err(_) => fail ArchiveError.CorruptArchive {
+                            reason: "non-UTF-8 PAX value for `$key`",
+                        },
+                    }
+                    if key == "path" {
+                        dst.path = .Some(val)
+                    } else if key == "linkpath" {
+                        dst.linkpath = .Some(val)
+                    } else if key == "size" {
+                        let sz_opt: Option<u64> = try std.num.parse_u64(val)
+                        match sz_opt {
+                            .Some(sz) => dst.size = .Some(sz),
+                            .None => fail ArchiveError.CorruptArchive { reason: "invalid PAX size value" },
+                        }
                     }
                 }
             }
@@ -889,9 +920,18 @@ priv fn TarExtractor.handle_header(mut t: TarExtractor, block: [u8]) needs { std
 
     // Extended metadata entries ('L', 'K', 'x', 'g').
     if typeflag == 76u8 || typeflag == 75u8 || typeflag == 120u8 || typeflag == 103u8 {
+        t.entries += 1u64
+        if t.entries > t.options.limits.max_entries {
+            fail ArchiveError.TooManyEntries { max: t.options.limits.max_entries }
+        }
         if hdr_size > MAX_TAR_META_ENTRY_BYTES {
             fail ArchiveError.PathTooLong { actual: hdr_size, max: MAX_TAR_META_ENTRY_BYTES }
         }
+        let max_meta_total = std.num.min<u64>(MAX_TAR_META_TOTAL_BYTES, t.options.limits.max_extracted_bytes)
+        if sat_add_u64(t.meta_bytes_total, hdr_size) > max_meta_total {
+            fail ArchiveError.ExtractedBytesExceeded { max: t.options.limits.max_extracted_bytes }
+        }
+        t.meta_bytes_total = sat_add_u64(t.meta_bytes_total, hdr_size)
         t.meta_buf.clear()
         t.meta_kind = match typeflag {
             76u8 => .GnuLongName,
@@ -1011,34 +1051,43 @@ priv fn TarExtractor.handle_header(mut t: TarExtractor, block: [u8]) needs { std
 
     // Directory ('5').
     if typeflag == 53u8 {
+        if eff_size != 0u64 {
+            fail ArchiveError.CorruptArchive { reason: "tar directory entry has non-zero size" }
+        }
         if comps_opt is .Some(comps) {
             let _ = ensure_safe_dirs(t.dest_dir, comps, comps.len())?
         }
-        t.remaining_body = eff_size
-        t.remaining_pad = eff_pad
-        t.phase = if eff_size > 0u64 { .SkipBody } else if eff_pad > 0u64 { .Padding } else { .Header }
+        t.remaining_body = 0u64
+        t.remaining_pad = 0u64
+        t.phase = .Header
         return ()
     }
 
     // Symbolic link ('2').
     if typeflag == 50u8 {
+        if eff_size != 0u64 {
+            fail ArchiveError.CorruptArchive { reason: "tar symlink entry has non-zero size" }
+        }
         if comps_opt is .Some(comps) {
             create_extracted_symlink(t.dest_dir, comps, eff_link, t.options.limits.max_path_bytes)?
         }
-        t.remaining_body = eff_size
-        t.remaining_pad = eff_pad
-        t.phase = if eff_size > 0u64 { .SkipBody } else if eff_pad > 0u64 { .Padding } else { .Header }
+        t.remaining_body = 0u64
+        t.remaining_pad = 0u64
+        t.phase = .Header
         return ()
     }
 
     // Hard link ('1').
     if typeflag == 49u8 {
+        if eff_size != 0u64 {
+            fail ArchiveError.CorruptArchive { reason: "tar hardlink entry has non-zero size" }
+        }
         if comps_opt is .Some(comps) {
             create_extracted_hardlink(t.dest_dir, t.dest_canonical, comps, eff_link, t.options)?
         }
-        t.remaining_body = eff_size
-        t.remaining_pad = eff_pad
-        t.phase = if eff_size > 0u64 { .SkipBody } else if eff_pad > 0u64 { .Padding } else { .Header }
+        t.remaining_body = 0u64
+        t.remaining_pad = 0u64
+        t.phase = .Header
         return ()
     }
 
@@ -1184,7 +1233,12 @@ pub fn extract_tar_gz(
 
     // Upper bound on uncompressed tar stream bytes (file payloads + headers/padding) to stop
     // decompression bombs even inside the gzip layer.
-    let tar_overhead = sat_add_u64(sat_mul_u64(options.limits.max_entries, 2048u64), 65536u64)
+    let max_meta_total = std.num.min<u64>(MAX_TAR_META_TOTAL_BYTES, options.limits.max_extracted_bytes)
+    let bounded_entries = std.num.min<u64>(
+        options.limits.max_entries,
+        sat_add_u64(options.limits.max_extracted_bytes / 512u64, 4096u64),
+    )
+    let tar_overhead = sat_add_u64(sat_add_u64(sat_mul_u64(bounded_entries, 1024u64), max_meta_total), 65536u64)
     let max_tar_bytes = sat_add_u64(options.limits.max_extracted_bytes, tar_overhead)
 
     let dec = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: max_tar_bytes })
@@ -1197,6 +1251,7 @@ pub fn extract_tar_gz(
 
     let run_res: Result<ExtractStats, ArchiveError> = try {
         let pos: u64 = 0u64
+        let total_decoded_bytes: u64 = 0u64
         while pos < data.len {
             let end = std.num.min<u64>(pos + GZIP_STREAM_CHUNK_BYTES, data.len)
             let step_res = try dec.push_bounded(data[pos..end], GZIP_STREAM_CHUNK_BYTES, mut out)
@@ -1204,8 +1259,15 @@ pub fn extract_tar_gz(
                 .Ok(pair) => pair,
                 .Err(ge) => fail map_gzip_error(ge, options.limits.max_extracted_bytes),
             }
+            if taken == 0u64 && produced == 0u64 {
+                fail ArchiveError.CorruptArchive { reason: "gzip decoder made no progress" }
+            }
             pos += taken
             if produced > 0u64 {
+                total_decoded_bytes = sat_add_u64(total_decoded_bytes, produced)
+                if total_decoded_bytes > max_tar_bytes {
+                    fail ArchiveError.ExtractedBytesExceeded { max: options.limits.max_extracted_bytes }
+                }
                 extractor.feed(out.view_of())?
                 out.clear()
             }
@@ -1217,6 +1279,10 @@ pub fn extract_tar_gz(
                     .Err(ge) => fail map_gzip_error(ge, options.limits.max_extracted_bytes),
                 }
                 if drained == 0u64 { break }
+                total_decoded_bytes = sat_add_u64(total_decoded_bytes, drained)
+                if total_decoded_bytes > max_tar_bytes {
+                    fail ArchiveError.ExtractedBytesExceeded { max: options.limits.max_extracted_bytes }
+                }
                 extractor.feed(out.view_of())?
                 out.clear()
             }
@@ -1228,6 +1294,10 @@ pub fn extract_tar_gz(
                 .Err(ge) => fail map_gzip_error(ge, options.limits.max_extracted_bytes),
             }
             if made > 0u64 {
+                total_decoded_bytes = sat_add_u64(total_decoded_bytes, made)
+                if total_decoded_bytes > max_tar_bytes {
+                    fail ArchiveError.ExtractedBytesExceeded { max: options.limits.max_extracted_bytes }
+                }
                 extractor.feed(out.view_of())?
                 out.clear()
             } else if !dec.is_finished() {
@@ -1384,7 +1454,8 @@ pub fn extract_zip(
         if name_len > options.limits.max_path_bytes {
             fail ArchiveError.PathTooLong { actual: name_len, max: options.limits.max_path_bytes }
         }
-        let name_res = try std.text.from_utf8_slice(data[cursor + 46u64..cursor + 46u64 + name_len])
+        let cd_name_start = cursor + 46u64
+        let name_res = try std.text.from_utf8_slice(data[cd_name_start..cd_name_start + name_len])
         let raw_name = match name_res {
             .Ok(s) => s,
             .Err(_) => fail ArchiveError.CorruptArchive { reason: "invalid UTF-8 in ZIP entry name" },
@@ -1409,29 +1480,43 @@ pub fn extract_zip(
         )?
 
         let creator_os = (version_made_by >> 8u16) & 0xFFu16
-        let unix_mode: u32 = if creator_os == 3u16 { ext_attr >> 16u32 } else { 0u32 }
+        let has_unix_mode = creator_os == 3u16 || creator_os == 19u16
+        let unix_mode: u32 = if has_unix_mode { ext_attr >> 16u32 } else { 0u32 }
         let unix_type: u32 = (unix_mode >> 12u32) & 0xFu32
-        let is_symlink = creator_os == 3u16 && unix_type == 0xAu32
-        let is_dir = raw_name.ends_with("/") || (creator_os == 3u16 && unix_type == 0x4u32)
-        if creator_os == 3u16 && unix_type != 0u32 && unix_type != 0x8u32 && unix_type != 0x4u32 && unix_type != 0xAu32 {
+        let is_symlink = has_unix_mode && unix_type == 0xAu32
+        let is_dir = raw_name.ends_with("/") || (has_unix_mode && unix_type == 0x4u32)
+        if has_unix_mode && unix_type != 0u32 && unix_type != 0x8u32 && unix_type != 0x4u32 && unix_type != 0xAu32 {
             fail ArchiveError.UnsupportedEntry {
                 path: raw_name,
                 reason: "unsupported Unix file type in ZIP entry",
             }
         }
 
-        // Verify local file header bounds.
+        // Verify local file header bounds and LFH-vs-CD consistency.
         if local_offset > cd_offset || cd_offset - local_offset < 30u64 {
             fail ArchiveError.CorruptArchive { reason: "ZIP local header offset out of bounds" }
         }
         if std.bytes.load_u32_le(data, local_offset) != ZIP_LOCAL_SIG {
             fail ArchiveError.CorruptArchive { reason: "invalid ZIP local file header signature" }
         }
+        let local_method = std.bytes.load_u16_le(data, local_offset + 8u64)
+        if local_method != method {
+            fail ArchiveError.CorruptArchive { reason: "ZIP local header compression method does not match central directory" }
+        }
         let local_name_len = std.bytes.load_u16_le(data, local_offset + 26u64).to_u64()
         let local_extra_len = std.bytes.load_u16_le(data, local_offset + 28u64).to_u64()
         let data_start = sat_add_u64(sat_add_u64(local_offset, 30u64), sat_add_u64(local_name_len, local_extra_len))
         if data_start > cd_offset || comp_size > cd_offset - data_start {
             fail ArchiveError.CorruptArchive { reason: "ZIP compressed payload extends past central directory" }
+        }
+        if local_name_len != name_len {
+            fail ArchiveError.CorruptArchive { reason: "ZIP local header filename length does not match central directory" }
+        }
+        let lfh_name_start = local_offset + 30u64
+        for i in 0u64..name_len {
+            if data[cd_name_start + i] != data[lfh_name_start + i] {
+                fail ArchiveError.CorruptArchive { reason: "ZIP local header filename does not match central directory" }
+            }
         }
 
         if is_dir {
@@ -1493,7 +1578,7 @@ pub fn extract_zip(
                 }
                 create_extracted_symlink(dest_dir, comps, target, options.limits.max_path_bytes)?
             } else {
-                let perm = if creator_os == 3u16 {
+                let perm = if has_unix_mode {
                     sanitized_file_mode(unix_mode & 0o777u32)
                 } else {
                     0o644u32
