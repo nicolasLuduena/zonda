@@ -669,3 +669,82 @@ test "command_palette: daemon connection fetches command registry and rejects tr
         assert undo_res is .Err(_)
     }
 }
+
+test "command_palette: view.right_pane entry switches label and action with right_open in en and es" {
+    let desk = zonda_ui.Desk.new(zonda_ui.LaunchConfig { locale: .Some("en") }, true)?
+    let st = State {}
+    // Disabled on the start screen when no project is open.
+    let items_no_project = build_items(st, desk)
+    assert items_no_project.any(|it| it.id == "view.right_pane" && !it.enabled)
+
+    desk.mirror = .Some(zonda_ui.Mirror {
+        project_dir: "/projects/Demo", revision: 1, can_undo: false
+        project: zonda.doc.Project.new("Demo", "2026-12-15T00:00:00Z")?, project_json: "{}"
+    })
+    let items_open = build_items(st, desk)
+    assert items_open.any(|it| it.id == "view.right_pane" && it.enabled && it.title == "Hide the right pane" && it.shortcut == .Some("Ctrl+Shift+B") && it.action == .ToggleRightPane { open: false })
+
+    desk.layout.set_right_open(false)
+    let items_closed = build_items(st, desk)
+    assert items_closed.any(|it| it.id == "view.right_pane" && it.enabled && it.title == "Show the right pane" && it.shortcut == .Some("Ctrl+Shift+B") && it.action == .ToggleRightPane { open: true })
+
+    let _ = desk.i18n.set_locale("es")?
+    let items_es_closed = build_items(st, desk)
+    assert items_es_closed.any(|it| it.id == "view.right_pane" && it.enabled && it.title == "Mostrar el panel derecho" && it.shortcut == .Some("Ctrl+Shift+B") && it.action == .ToggleRightPane { open: true })
+    desk.layout.set_right_open(true)
+    let items_es_open = build_items(st, desk)
+    assert items_es_open.any(|it| it.id == "view.right_pane" && it.enabled && it.title == "Ocultar el panel derecho" && it.shortcut == .Some("Ctrl+Shift+B") && it.action == .ToggleRightPane { open: false })
+}
+
+priv fn row_of(s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, id: str) -> Option<PaletteItem> {
+    for one in build_items(s.app.panels.palette, s.app.desk) { if one.id == id || one.action is .RestoreTimeTravelSnapshot { snapshot_id, .. } && snapshot_id == id { return .Some(one.clone()) } }
+    .None
+}
+
+priv fn command_json(id: str) -> str { "{\"id\":\"$id\",\"title_key\":\"cmd-edit-undo-title\",\"category_key\":\"cmd-category-edit\",\"keywords\":[],\"enabled\":true,\"requires_project\":true,\"args\":[]}" }
+
+test "while the project goes back to a version, from wherever, the command bar offers no other step" {
+    let sh = zonda_ui.Shell.new(zonda_ui.LaunchConfig { locale: .Some("en") }, true)?
+    sh.desk.status = .Connected { pid: 1u32, port: 2u16 }
+    sh.desk.mirror = .Some(make_mirror("/projects/A")?)
+    sh.desk.enabled_commands = ["edit.undo", "edit.redo"]
+    sh.desk.commands_json = "{\"schema_version\":1,\"active_project\":\"/projects/A\",\"commands\":[${command_json("edit.undo")},${command_json("edit.redo")},${command_json("snapshot.restore")}],\"projects\":[]}"
+    sh.panels.palette.snapshots = [TimeTravelSnapshot { snapshot_id: "snap-1", label: "Saved Cut", kind: .Named, created_at: "2026-12-15T12:00:00Z", revision: 1 }]
+    let s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg> = probe.Stage.open(move sh, zonda_ui.WINDOW_W, zonda_ui.WINDOW_H)
+    for id in ["edit.undo", "edit.redo", "snap-1"] { assert row_of(s, id) is .Some(it) && it.enabled }
+    assert row_of(s, "snap-1") is .Some(it) && it.point is .Some(_)
+
+    // Chosen here, one press is enough.
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+    let out = zonda_ui.Out.new()
+    s.app.panels.palette.palette.open(build_items(s.app.panels.palette, s.app.desk), .Some(.Versions))
+    let .Some(version) = row_of(s, "snap-1") else { assert false; return }
+    on(mut s.app.panels.palette, .ClickItem(version.id.clone()), s.app.desk, mut out, mut cmds)
+    assert out.take().any(|pair| pair.1 is .Call { route: "/v1/projects/snapshots/restore", .. }) && s.app.panels.palette.restore_in_flight
+
+    for from in ["bar", "chat", "drawer"] {
+        s.app.panels.palette.restore_in_flight = from == "bar"
+        s.app.panels.chat.undo_in_flight = from == "chat"
+        s.app.panels.time_travel.restore_in_flight = from == "drawer"
+        s.app.settle()
+        assert s.app.desk.is_restoring && !s.app.desk.is_command_enabled("edit.undo")
+        for id in ["edit.undo", "edit.redo", "snap-1"] { assert row_of(s, id) is .Some(it) && !it.enabled && it.point is .None }
+        assert row_of(s, "snap-1") is .Some(it) && it.subtitle == .Some("Going back…")
+        for action in [PaletteAction.Undo, .Redo, .RestoreTimeTravelSnapshot { snapshot_id: "snap-1", label: "" }] { execute_action(action.clone(), [], s.app.desk, mut out, mut cmds) }
+        zonda_ui.panels.time_travel.on(mut s.app.panels.time_travel, .Restore("snap-1"), s.app.desk, mut out, mut cmds)
+        zonda_ui.panels.time_travel.on(mut s.app.panels.time_travel, .Undo, s.app.desk, mut out, mut cmds)
+        assert out.take().is_empty()
+    }
+    s.app.panels.time_travel.restore_in_flight = false
+
+    // However it ends, all of it is offered again.
+    let ends: Vec<zonda_ui.Event> = [.Answer { tag: "palette-restore-snapshot", result: .Err("no") }, .Refused { tag: "palette-restore-snapshot", project_dir: "/projects/A" }, .Disconnected, .ProjectChanged]
+    for event in ends {
+        s.app.panels.palette.restore_in_flight = true
+        s.app.settle()
+        assert s.app.desk.is_restoring
+        hear(mut s.app.panels.palette, event.clone(), s.app.desk, mut out)
+        s.app.settle()
+        assert !s.app.panels.palette.restore_in_flight && !s.app.desk.is_restoring
+    }
+}

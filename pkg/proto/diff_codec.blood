@@ -1,5 +1,5 @@
 // Canonical JSON encoding (`write_diff_op`) and strict serde-compatible JSON decoding
-// (`decode_diff_op`, `decode_diff_op_or_raw`) for all 58 `DiffOp` variants plus `Raw`.
+// (`decode_diff_op`, `decode_diff_op_or_raw`) for all 62 `DiffOp` variants plus `Raw`.
 namespace zonda.proto
 
 /// Maps a `DocError` produced while deserializing an already-syntax-validated JSON slice
@@ -404,6 +404,7 @@ pub fn write_diff_op(op: DiffOp, mut w: std.json.Writer) fails { ProtoError } {
             track_transitions,
             audio_track_transitions,
             timed_shape_transitions,
+            timed_text_transitions,
         } => {
             w.begin_object()
             w.field_str("op", "timeline_ripple_applied")
@@ -426,6 +427,12 @@ pub fn write_diff_op(op: DiffOp, mut w: std.json.Writer) fails { ProtoError } {
                 for tr in timed_shape_transitions { write_timed_shape_transition(tr, mut w) }
                 w.end_array()
             }
+            if !timed_text_transitions.is_empty() {
+                w.key("timed_text_transitions")
+                w.begin_array()
+                for tr in timed_text_transitions { write_timed_text_transition(tr, mut w) }
+                w.end_array()
+            }
             w.end_object()
         },
         .TranscriptCutApplied {
@@ -438,6 +445,7 @@ pub fn write_diff_op(op: DiffOp, mut w: std.json.Writer) fails { ProtoError } {
             track_deltas,
             audio_track_deltas,
             timed_shape_transitions,
+            timed_text_transitions,
             old_transcript_asset,
             new_transcript_asset,
             removed_words,
@@ -475,6 +483,12 @@ pub fn write_diff_op(op: DiffOp, mut w: std.json.Writer) fails { ProtoError } {
                 w.key("timed_shape_transitions")
                 w.begin_array()
                 for tr in timed_shape_transitions { write_timed_shape_transition(tr, mut w) }
+                w.end_array()
+            }
+            if !timed_text_transitions.is_empty() {
+                w.key("timed_text_transitions")
+                w.begin_array()
+                for tr in timed_text_transitions { write_timed_text_transition(tr, mut w) }
                 w.end_array()
             }
             w.key("old_transcript_asset")
@@ -702,6 +716,44 @@ pub fn write_diff_op(op: DiffOp, mut w: std.json.Writer) fails { ProtoError } {
             zonda.doc.write_timed_shape_layer(shape_layer, mut w)
             w.end_object()
         },
+        .TimedTextAdded { composition_id, index, text_layer } => {
+            w.begin_object()
+            w.field_str("op", "timed_text_added")
+            w.field_str("composition_id", composition_id)
+            w.field_u64("index", index)
+            w.key("text_layer")
+            zonda.doc.write_timed_text_layer(text_layer, mut w)
+            w.end_object()
+        },
+        .TimedTextUpdated { composition_id, text_id, old_text, new_text } => {
+            w.begin_object()
+            w.field_str("op", "timed_text_updated")
+            w.field_str("composition_id", composition_id)
+            w.field_str("text_id", text_id)
+            w.key("old_text")
+            zonda.doc.write_timed_text_layer(old_text, mut w)
+            w.key("new_text")
+            zonda.doc.write_timed_text_layer(new_text, mut w)
+            w.end_object()
+        },
+        .TimedTextRemoved { composition_id, index, text_layer } => {
+            w.begin_object()
+            w.field_str("op", "timed_text_removed")
+            w.field_str("composition_id", composition_id)
+            w.field_u64("index", index)
+            w.key("text_layer")
+            zonda.doc.write_timed_text_layer(text_layer, mut w)
+            w.end_object()
+        },
+        .TimedTextReordered { composition_id, text_id, from_index, to_index } => {
+            w.begin_object()
+            w.field_str("op", "timed_text_reordered")
+            w.field_str("composition_id", composition_id)
+            w.field_str("text_id", text_id)
+            w.field_u64("from_index", from_index)
+            w.field_u64("to_index", to_index)
+            w.end_object()
+        },
         .Raw { raw_json, .. } => {
             try { w.raw(raw_json)? } catch { bad => fail proto_malformed(.Syntax, bad.format()) }
         },
@@ -831,8 +883,12 @@ priv fn decode_diff_op_by_tag(
         "project_title_updated" => decode_project_title_updated_fields(fields)?,
         "deliverable_updated" => decode_deliverable_updated_fields(fields)?,
         "timed_shape_added" => decode_timed_shape_added_or_removed_fields(fields, true)?,
+        "timed_text_added" => decode_timed_text_added_or_removed_fields(fields, true)?,
         "timed_shape_updated" => decode_timed_shape_updated_fields(fields)?,
+        "timed_text_updated" => decode_timed_text_updated_fields(fields)?,
         "timed_shape_removed" => decode_timed_shape_added_or_removed_fields(fields, false)?,
+        "timed_text_removed" => decode_timed_text_added_or_removed_fields(fields, false)?,
+        "timed_text_reordered" => decode_timed_text_reordered_fields(fields)?,
         _ => {
             if allow_raw {
                 DiffOp.Raw { op: kind.clone(), raw_json: obj_raw.clone() }
@@ -2050,6 +2106,7 @@ priv fn decode_timeline_ripple_applied_fields(fields: Vec<(str, str)>) -> DiffOp
     let track_transitions: Option<Vec<TrackClipsTransition>> = .None
     let audio_track_transitions: Option<Vec<AudioTrackClipsTransition>> = .None
     let timed_shape_transitions: Option<Vec<TimedShapeTransition>> = .None
+    let timed_text_transitions: Option<Vec<TimedTextTransition>> = .None
     for entry in fields {
         match entry.0 {
             "op" => {},
@@ -2073,6 +2130,10 @@ priv fn decode_timeline_ripple_applied_fields(fields: Vec<(str, str)>) -> DiffOp
                 if timed_shape_transitions is .Some(_) { fail proto_malformed(.Data, "duplicate field `timed_shape_transitions`") }
                 timed_shape_transitions = .Some(buf_timed_shape_transitions(entry.1)?)
             },
+            "timed_text_transitions" => {
+                if timed_text_transitions is .Some(_) { fail proto_malformed(.Data, "duplicate field `timed_text_transitions`") }
+                timed_text_transitions = .Some(buf_timed_text_transitions(entry.1)?)
+            },
             k => fail proto_malformed(.Data, "unknown field `$k`"),
         }
     }
@@ -2085,6 +2146,7 @@ priv fn decode_timeline_ripple_applied_fields(fields: Vec<(str, str)>) -> DiffOp
         track_transitions: move tt,
         audio_track_transitions: audio_track_transitions ?? [],
         timed_shape_transitions: timed_shape_transitions ?? [],
+        timed_text_transitions: timed_text_transitions ?? [],
     }
 }
 
@@ -2098,6 +2160,7 @@ priv fn decode_transcript_cut_applied_fields(fields: Vec<(str, str)>) -> DiffOp 
     let track_deltas: Option<Vec<TrackClipsDelta>> = .None
     let audio_track_deltas: Option<Vec<AudioTrackClipsDelta>> = .None
     let timed_shape_transitions: Option<Vec<TimedShapeTransition>> = .None
+    let timed_text_transitions: Option<Vec<TimedTextTransition>> = .None
     let old_transcript_asset: Option<zonda.doc.TranscriptAsset> = .None
     let new_transcript_asset: Option<zonda.doc.TranscriptAsset> = .None
     let removed_words: Option<Vec<zonda.doc.TranscriptWord>> = .None
@@ -2141,6 +2204,10 @@ priv fn decode_transcript_cut_applied_fields(fields: Vec<(str, str)>) -> DiffOp 
                 if timed_shape_transitions is .Some(_) { fail proto_malformed(.Data, "duplicate field `timed_shape_transitions`") }
                 timed_shape_transitions = .Some(buf_timed_shape_transitions(entry.1)?)
             },
+            "timed_text_transitions" => {
+                if timed_text_transitions is .Some(_) { fail proto_malformed(.Data, "duplicate field `timed_text_transitions`") }
+                timed_text_transitions = .Some(buf_timed_text_transitions(entry.1)?)
+            },
             "old_transcript_asset" => {
                 if old_transcript_asset is .Some(_) { fail proto_malformed(.Data, "duplicate field `old_transcript_asset`") }
                 old_transcript_asset = .Some(buf_transcript_asset(entry.1)?)
@@ -2177,6 +2244,7 @@ priv fn decode_transcript_cut_applied_fields(fields: Vec<(str, str)>) -> DiffOp 
         track_deltas: track_deltas ?? [],
         audio_track_deltas: audio_track_deltas ?? [],
         timed_shape_transitions: timed_shape_transitions ?? [],
+        timed_text_transitions: timed_text_transitions ?? [],
         old_transcript_asset: move oa,
         new_transcript_asset: move na,
         removed_words: removed_words ?? [],

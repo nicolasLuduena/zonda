@@ -181,6 +181,9 @@ typedef struct MacShell {
     uint32_t           inbox_tail;
     // Guarded by s->mu: highest timestamp emitted on EV_TICK/EV_RESIZE so frame clocks stay monotonic.
     uint64_t           last_tick_ns;
+    // Guarded by s->mu: most recent CADisplayLink presentation target & refresh duration (ns).
+    uint64_t           last_shown_target_ns;
+    uint64_t           last_refresh_ns;
 
     EventHandlerRef    hotkey_handler;
     // Carbon EventHotKeyID.signature for this shell/generation; atomic for cross-thread headless adopt.
@@ -226,6 +229,11 @@ static void sync_close_menu_for_key_window(NSWindow *ignoring);
 static bool            g_app_inited = false;
 static int32_t         g_launch_prev_pid = 0;
 static UiShellWake     g_wake_pending = UI_SHELL_WAKE_INIT;
+static _Atomic(UiMacDialogCloseHook) g_mac_dialog_close_hook = NULL;
+
+void ui_mac_dialog_set_close_hook(UiMacDialogCloseHook on_close) {
+    atomic_store_explicit(&g_mac_dialog_close_hook, on_close, memory_order_release);
+}
 
 _Static_assert((UI_COMMIT_COMPOSED & UI_MOD_REPEAT) == 0u, "UI_COMMIT_COMPOSED/UI_MOD_REPEAT overlap");
 
@@ -281,6 +289,11 @@ static inline void shell_borrow_cleanup(MacShell **sp) {
 
 #define BORROW_SHELL(var, host) \
     MacShell *var __attribute__((cleanup(shell_borrow_cleanup))) = borrow_shell(host)
+
+bool ui_mac_shell_alive(uint64_t host) {
+    BORROW_SHELL(s, host);
+    return s != NULL;
+}
 
 static bool mac_live_enter(uint64_t host) {
     BORROW_SHELL(s, host);
@@ -2180,15 +2193,23 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
     BORROW_SHELL(s, self.shellHandle);
     if (!s || !s->link_running) return;
     double target_s = 0.0;
+    double dur_s = 0.0;
     if (@available(macOS 14.0, *)) {
         CADisplayLink *dl = (CADisplayLink *)link;
-        if (dl) target_s = dl.targetTimestamp;
+        if (dl) {
+            target_s = dl.targetTimestamp;
+            dur_s = dl.duration;
+        }
     }
     uint64_t now_ns = shell_now_ns(s);
     bool live_modal = tl_live_poll.active && tl_live_poll.fn && !tl_live_poll.in_callback &&
         (s->in_live_resize || tl_live_poll.in_appkit_send);
     pthread_mutex_lock(&s->mu);
     uint64_t ts = shell_display_link_ns(target_s, now_ns, s->last_tick_ns);
+    s->last_shown_target_ns = ts;
+    if (isfinite(dur_s) && dur_s > 0.0 && dur_s < 1.0) {
+        s->last_refresh_ns = (uint64_t)llround(dur_s * 1e9);
+    }
     HostEvent ev = { .kind = 1u, .mods = 0, .a = 0, .b = 0, .t_ns = ts };
     if (live_modal) {
         s->last_tick_ns = ts;
@@ -3245,14 +3266,37 @@ static uint64_t blood_ui_poll_impl(
                                 .t_ns = ts,
                             });
                         }
-                    } else if (t == NSEventTypeRightMouseDown || t == NSEventTypeRightMouseUp || t == NSEventTypeRightMouseDragged) {
-                        bool over_overlay = overlay_active && shell_hit_view(dst, e.locationInWindow) == dst->overlay_metal_view;
-                        if (!over_overlay) {
+                    } else if (t == NSEventTypeRightMouseDown || t == NSEventTypeRightMouseUp || t == NSEventTypeRightMouseDragged ||
+                               t == NSEventTypeOtherMouseDown || t == NSEventTypeOtherMouseUp || t == NSEventTypeOtherMouseDragged) {
+                        bool is_right = (t == NSEventTypeRightMouseDown || t == NSEventTypeRightMouseUp || t == NSEventTypeRightMouseDragged);
+                        uint32_t btn_bits = is_right ? (1u << 16) : (2u << 16);
+                        NSView *hit_v = shell_hit_view(dst, e.locationInWindow);
+                        bool over_overlay = overlay_active && hit_v == dst->overlay_metal_view;
+                        if (!over_overlay && has_sibling && hosted_sibling_for_view(dst, hit_v)) {
                             end_shell_borrow(dst);
                             dst = NULL;
                             tl_live_poll.in_appkit_send = true;
                             [NSApp sendEvent:e];
                             tl_live_poll.in_appkit_send = false;
+                        } else if (dst->metal_view) {
+                            NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
+                            int32_t ax = (int32_t)lround(pt.x * inv_ui * 16.0);
+                            int32_t by = (int32_t)lround(pt.y * inv_ui * 16.0);
+                            uint32_t mods = translate_mods(e.modifierFlags);
+                            if (t == NSEventTypeRightMouseDown || t == NSEventTypeOtherMouseDown) {
+                                dst->pointer_on_sibling = false;
+                                inbox_push(dst, (HostEvent){ .kind = 4u, .mods = mods | btn_bits, .a = ax, .b = by, .t_ns = ts });
+                            } else if (t == NSEventTypeRightMouseDragged || t == NSEventTypeOtherMouseDragged) {
+                                dst->pointer_on_sibling = false;
+                                inbox_push(dst, (HostEvent){ .kind = 3u, .mods = mods, .a = ax, .b = by, .t_ns = ts });
+                            } else {
+                                inbox_push(dst, (HostEvent){ .kind = 5u, .mods = mods | btn_bits, .a = ax, .b = by, .t_ns = ts });
+                                if (!NSPointInRect(pt, dst->metal_view.bounds)) {
+                                    inbox_push(dst, (HostEvent){ .kind = 3u, .a = -16, .b = -16, .t_ns = ts });
+                                } else {
+                                    dst->pointer_on_sibling = false;
+                                }
+                            }
                         }
                     } else if (t == NSEventTypeKeyDown && shell_key_goes_to_sibling(dst, has_sibling, overlay_active)) {
                         bool pass_close = dst->tabbed;
@@ -3720,6 +3764,18 @@ uint64_t blood_ui_font(uint64_t host, uint64_t face, const uint8_t *spec, uint64
     return ok ? 1u : 0u;
 }
 
+uint64_t blood_ui_font_bytes(
+    uint64_t host, uint64_t face, const uint8_t *bytes, uint64_t bytes_len, uint64_t weight
+) {
+    BORROW_SHELL(s, host);
+    if (!s || !s->metal || face < 16u || face > 255u || !bytes || bytes_len == 0uLL) return 0uLL;
+    bool ok;
+    @autoreleasepool {
+        ok = ui_metal_register_face_bytes(s->metal, (uint32_t)face, bytes, bytes_len, (uint32_t)(weight > 3u ? 3u : weight));
+    }
+    return ok ? 1uLL : 0uLL;
+}
+
 uint64_t blood_ui_image(uint64_t host, uint64_t image, const uint8_t *rgba, uint64_t rgba_len, uint64_t w, uint64_t h) {
     BORROW_SHELL(s, host);
     if (!s || !s->metal || image > UINT32_MAX || w > UINT32_MAX || h > UINT32_MAX) return 0;
@@ -3766,6 +3822,61 @@ uint64_t blood_ui_upload_external_pixels(uint64_t host, uint64_t slot, const uin
         ok = ui_metal_upload_external(s->metal, (uint32_t)slot, pixels, pixels_len, (uint32_t)w, (uint32_t)h, row_bytes, (uint32_t)order);
     }
     return ok ? 1u : 0u;
+}
+
+uint64_t blood_ui_upload_external_premul(
+    uint64_t host, uint64_t slot, const uint8_t *pixels, uint64_t pixels_len,
+    uint64_t w, uint64_t h, uint64_t row_bytes
+) {
+    BORROW_SHELL(s, host);
+    if (!s || !s->metal || slot == 0 || slot > UI_MAX_EXTERNAL || w > UINT32_MAX || h > UINT32_MAX) return 0uLL;
+    bool ok;
+    @autoreleasepool {
+        ok = ui_metal_upload_external_premul(s->metal, (uint32_t)slot, pixels, pixels_len, (uint32_t)w, (uint32_t)h, row_bytes);
+    }
+    return ok ? 1uLL : 0uLL;
+}
+
+uint64_t blood_ui_upload_external_yuv420(
+    uint64_t host, uint64_t slot, const uint8_t *const planes[3], const uint32_t strides[3], uint32_t w, uint32_t h
+) {
+    BORROW_SHELL(s, host);
+    if (!s || !s->metal || slot == 0 || slot > UI_MAX_EXTERNAL) return 0uLL;
+    bool ok;
+    @autoreleasepool {
+        ok = ui_metal_upload_external_yuv420(s->metal, (uint32_t)slot, planes, strides, w, h);
+    }
+    return ok ? 1uLL : 0uLL;
+}
+
+uint64_t blood_ui_next_shown_ns(uint64_t host, uint64_t *refresh_ns) {
+    if (refresh_ns) *refresh_ns = 0uLL;
+    BORROW_SHELL(s, host);
+    if (!s || s->headless) return 0uLL;
+    pthread_mutex_lock(&s->mu);
+    uint64_t target = s->last_shown_target_ns;
+    uint64_t dur = s->last_refresh_ns;
+    pthread_mutex_unlock(&s->mu);
+    if (dur == 0uLL) {
+        @autoreleasepool {
+            NSScreen *scr = s->window ? s->window.screen : nil;
+            if (!scr) scr = [NSScreen mainScreen];
+            if (scr) {
+                NSInteger fps = [scr maximumFramesPerSecond];
+                if (fps > 0) dur = 1000000000uLL / (uint64_t)fps;
+            }
+        }
+    }
+    if (dur == 0uLL) return 0uLL;
+    uint64_t now = mac_mono_ns();
+    if (target == 0uLL) {
+        target = now + dur;
+    } else if (target <= now) {
+        uint64_t steps = ((now - target) / dur) + 1uLL;
+        target += steps * dur;
+    }
+    if (refresh_ns) *refresh_ns = dur;
+    return target;
 }
 
 uint64_t blood_ui_clear_external_texture(uint64_t host, uint64_t slot) {
@@ -5015,6 +5126,8 @@ uint64_t blood_ui_close(uint64_t host) {
         // keep headless shells closeable from any thread without dispatch_sync.
         return UI_CLOSE_WRONG_THREAD;
     }
+    UiMacDialogCloseHook hook = atomic_load_explicit(&g_mac_dialog_close_hook, memory_order_acquire);
+    if (hook) hook(host);
     (void)ui_host_table_close(&g_shells, host, wake_shell_for_close, finish_close_shell_cb);
     return 0uLL;
 }

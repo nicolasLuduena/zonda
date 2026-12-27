@@ -3,6 +3,12 @@
 - **Status:** Accepted
 - **Date:** 2026-12-23
 
+> **Note:** `tools/compare-ui` was removed in `816f4fe0` when the Rust workspace was retired, and
+> `probe_demo --compare` was removed afterwards. The decision below is kept as a historical record;
+> widget naming (`probe.name` / `apps/probe`) remains active for headless tests, `--tree`/`--snap`
+> inspection, and scripts, while live-window GUI checks and side-by-side comparisons now use
+> `tools/desk`.
+
 ## Context
 
 The Rust version is checked without a screen: a script finds elements by key, and `--tree` writes what is

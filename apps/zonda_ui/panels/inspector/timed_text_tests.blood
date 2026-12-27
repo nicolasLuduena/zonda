@@ -1,0 +1,70 @@
+namespace zonda_ui.panels.inspector
+
+priv const FILM: str = "comp-still"
+priv const PICKED: str = "name"
+
+/// The sample project with a film in place of the page, and a text over it that is picked.
+priv fn film_stage(locked: bool = false, locale: str = "en") -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails { zonda.i18n.Error, zonda.doc.DocError, zonda.time.TimeError } {
+    let s = make_stage(locale, false, true)?
+    let .Some(m) = s.app.desk.mirror else { return s }
+    let next = m.clone()
+    next.revision += 1
+    next.project.compositions.insert(FILM.clone(), zonda.doc.Composition { id: FILM.clone(), name: "Film", body: .Timed { timeline: zonda.doc.Timeline {
+        width: 640, height: 360, background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255), frame_rate: zonda.time.FrameRate.new(30, 1)?, duration: zonda.time.Ticks.from_seconds(4)?, tracks: []
+    } } })
+    next.project.timed_texts.insert(FILM.clone(), [zonda.doc.TimedTextLayer {
+        id: PICKED.clone(), name: "Name", timeline_in: zonda.time.ZERO, duration: zonda.time.Ticks.from_seconds(2)?, visible: true, locked, opacity: 1.0
+        transform: zonda.doc.Transform2D { x: 320.0, y: 180.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 }, text: "Ana Pérez", language: "es", style: make_text_style(40.0, .Some(300.0))
+    }])
+    next.project_json = next.project.to_json_pretty()?
+    s.app.desk.mirror = .Some(move next)
+    s.app.desk.layout.selection.selected_layer_id = .None
+    s.app.panels.timeline.selected_clip = .Some(zonda_ui.panels.timeline.SelectedTimelineClip { track_id: zonda_ui.panels.timeline.TEXT_TRACK_ID, clip_id: PICKED.clone(), is_audio: false })
+    s.app.settle()
+    s.app.errands.clear()
+    s.scene.invalidate()
+    s.pass(0.1)
+    s
+}
+
+test "a text over a film is edited like that of a page, with commands of its own and no effects" {
+    let s = film_stage()?
+    let tree = s.tree()
+    assert tree.warnings == []
+    assert tree.find("inspector-text-group") is .Some(_) && tree.find("inspector-timing-heading") is .Some(_)
+    assert s.get("inspector-layer-name")?.text == .Some("Name")
+    s.play("[{\"key\": \"inspector-more\"}]")?
+    s.scene.invalidate()
+    s.pass(0.1)
+
+    s.play("[{\"key\": \"inspector-pos-x-inc\"}]")?
+    let moved = take_single_edit_tx(mut s)?
+    assert moved.commands.len() == 1 && moved.commands[0] is .UpdateTimedText { composition_id, text_id, transform: .Some(to), style: .None, .. } && composition_id == FILM && text_id == PICKED && to.x == 330.0 && to.y == 180.0
+    s.play("[{\"key\": \"inspector-opacity-dec\"}]")?
+    let fainter = take_single_edit_tx(mut s)?
+    assert fainter.commands[0] is .UpdateTimedText { opacity: .Some(o), transform: .None, .. } && (o - 0.9).abs() < 1.0e-6
+    s.play("[{\"key\": \"inspector-font-size-inc\"}]")?
+    let larger = take_single_edit_tx(mut s)?
+    assert larger.commands[0] is .UpdateTimedText { style: .Some(style), text: .Some(words), .. } && style.font_size == 44.0 && style.max_width == .Some(300.0) && words == "Ana Pérez"
+    s.play("[{\"key\": \"inspector-layer-vis-btn\"}]")?
+    assert take_single_edit_tx(mut s)?.commands == [.UpdateTimedText { composition_id: FILM.clone(), text_id: PICKED.clone(), visible: .Some(false) }]
+    s.play("[{\"key\": \"inspector-layer-lock-btn\"}]")?
+    assert take_single_edit_tx(mut s)?.commands == [.SetTimedTextLock { composition_id: FILM.clone(), text_id: PICKED.clone(), locked: true }]
+    s.play("[{\"key\": \"edit-duplicate\"}]")?
+    let twice = take_single_edit_tx(mut s)?
+    assert twice.commands[0] is .AddTimedText { text_layer, index: .Some(1), .. } && text_layer.id == "name-copy" && text_layer.text == "Ana Pérez" && text_layer.transform.x > 320.0 && text_layer.timeline_in == zonda.time.ZERO
+    s.play("[{\"key\": \"edit-delete\"}]")?
+    assert take_single_edit_tx(mut s)?.commands == [.RemoveTimedText { composition_id: FILM.clone(), text_id: PICKED.clone() }]
+}
+
+test "a locked text over a film can only be unlocked, or shown and hidden" {
+    let s = film_stage(true, "es")?
+    assert s.tree().find("inspector-layer-locked-hint") is .Some(_)
+    s.play("[{\"key\": \"inspector-font-size-inc\"}]")?
+    assert s.app.errands.is_empty()
+    s.play("[{\"key\": \"inspector-layer-lock-btn\"}]")?
+    assert take_single_edit_tx(mut s)?.commands == [.SetTimedTextLock { composition_id: FILM.clone(), text_id: PICKED.clone(), locked: false }]
+    s.play("[{\"key\": \"inspector-layer-vis-btn\"}]")?
+    let hidden = take_single_edit_tx(mut s)?
+    assert hidden.commands.len() == 3 && hidden.commands[1] == .UpdateTimedText { composition_id: FILM.clone(), text_id: PICKED.clone(), visible: .Some(false) }
+}

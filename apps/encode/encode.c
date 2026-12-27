@@ -1,11 +1,11 @@
-// C23 FFmpeg glue and POSIX path-safe staging for `encode`, ported from
+// C23 FFmpeg glue and path-safe staging for `encode`, ported from
 // `crates/zonda-media/src/encode.rs` and `crates/zonda-doc/src/{media,paths}.rs`.
-#define _GNU_SOURCE
 #pragma STDC FP_CONTRACT OFF
+
+#include "../platform_compat.h"
 
 #include <ctype.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <limits.h>
 #include <math.h>
 #include <stdatomic.h>
@@ -14,9 +14,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/random.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
@@ -75,47 +72,15 @@ static char *dup_slice(const uint8_t *ptr, size_t len) {
 
 // Component-wise prefix check (`path` equals `root` or starts with `root/`).
 static bool path_is_within(const char *path, const char *root) {
-    size_t rlen = strlen(root);
-    if (rlen == 0) return false;
-    if (rlen == 1 && root[0] == '/') {
-        return path[0] == '/';
-    }
-    while (rlen > 1 && root[rlen - 1] == '/') rlen--;
-    if (strncmp(path, root, rlen) != 0) return false;
-    return path[rlen] == '\0' || path[rlen] == '/';
+    return zonda_path_is_within(path, root);
 }
 
 static char *path_join2(const char *a, const char *b) {
-    size_t alen = strlen(a);
-    size_t blen = strlen(b);
-    bool need_sep = (alen > 0 && a[alen - 1] != '/');
-    char *out = malloc(alen + (need_sep ? 1 : 0) + blen + 1);
-    if (!out) return NULL;
-    memcpy(out, a, alen);
-    size_t pos = alen;
-    if (need_sep) out[pos++] = '/';
-    memcpy(out + pos, b, blen);
-    out[pos + blen] = '\0';
-    return out;
+    return zonda_path_join2(a, b);
 }
 
 static char *path_parent(const char *p) {
-    size_t len = strlen(p);
-    while (len > 1 && p[len - 1] == '/') len--;
-    const char *slash = NULL;
-    for (size_t i = len; i > 0; i--) {
-        if (p[i - 1] == '/') {
-            slash = p + (i - 1);
-            break;
-        }
-    }
-    if (!slash) return NULL;
-    size_t plen = (slash == p) ? 1 : (size_t)(slash - p);
-    char *out = malloc(plen + 1);
-    if (!out) return NULL;
-    memcpy(out, p, plen);
-    out[plen] = '\0';
-    return out;
+    return zonda_path_parent(p);
 }
 
 // Matches `zonda_doc::validate_no_traversal`: rejects empty, NUL, and `..` segments.
@@ -172,7 +137,7 @@ static int parse_export_relative_segments(
             return ENCODE_ERR_PATH_TRAVERSAL;
         }
     }
-    if (rel[0] == '/') {
+    if (zonda_is_abs_path((const char *)rel, len)) {
         set_err(err_buf, err_cap, "absolute export path rejected");
         return ENCODE_ERR_PATH_TRAVERSAL;
     }
@@ -245,8 +210,8 @@ static int verify_existing_child_within_root(
         set_err(err_buf, err_cap, "out of memory");
         return ENCODE_ERR_ENCODE_FAILED;
     }
-    struct stat st;
-    if (lstat(candidate, &st) != 0) {
+    zonda_file_id st;
+    if (zonda_lstat_utf8(candidate, &st) != 0) {
         int e = errno;
         if (e == ENOENT) {
             free(candidate);
@@ -257,7 +222,7 @@ static int verify_existing_child_within_root(
         free(candidate);
         return ENCODE_ERR_IO;
     }
-    char *resolved = realpath(candidate, NULL);
+    char *resolved = zonda_realpath_utf8(candidate);
     if (!resolved) {
         int e = errno;
         if (e == ENOENT) {
@@ -293,9 +258,9 @@ static int resolve_segments_within_root(
     int32_t *out_errno
 ) {
     *out_final = NULL;
-    struct stat root_st;
-    bool missing_ancestor = (lstat(root_dir, &root_st) != 0);
-    char *current = strdup(root_dir);
+    zonda_file_id root_st;
+    bool missing_ancestor = (zonda_lstat_utf8(root_dir, &root_st) != 0);
+    char *current = zonda_strdup(root_dir);
     if (!current) {
         set_err(err_buf, err_cap, "out of memory");
         return ENCODE_ERR_ENCODE_FAILED;
@@ -330,8 +295,8 @@ static int resolve_segments_within_root(
                 return ENCODE_ERR_PATH_TRAVERSAL;
             }
             if (idx < last_idx) {
-                struct stat est;
-                if (stat(existing, &est) != 0 || !S_ISDIR(est.st_mode)) {
+                zonda_file_id est;
+                if (zonda_stat_utf8(existing, &est) != 0 || !est.is_dir) {
                     set_err(err_buf, err_cap, existing);
                     free(existing);
                     free(current);
@@ -369,19 +334,19 @@ static int resolve_segments_within_root(
 
 // Matches `reject_existing_directory` / `verify_final_target_not_symlink_or_dir`.
 static int reject_symlink_or_dir(const char *path, char *err_buf, size_t err_cap, int32_t *out_errno) {
-    struct stat st;
-    if (lstat(path, &st) != 0) {
+    zonda_file_id st;
+    if (zonda_lstat_utf8(path, &st) != 0) {
         int e = errno;
         if (e == ENOENT) return ENCODE_OK;
         *out_errno = e;
         set_err(err_buf, err_cap, path);
         return ENCODE_ERR_IO;
     }
-    if (S_ISLNK(st.st_mode)) {
+    if (st.is_symlink) {
         set_err(err_buf, err_cap, path);
         return ENCODE_ERR_PATH_TRAVERSAL;
     }
-    if (S_ISDIR(st.st_mode)) {
+    if (st.is_dir) {
         char msg[512];
         snprintf(msg, sizeof(msg), "export destination %s is a directory", path);
         set_err(err_buf, err_cap, msg);
@@ -395,7 +360,7 @@ static int resolve_nonexistent_dir_anchor(
     const char *target_dir, char **out_anchored, char *err_buf, size_t err_cap, int32_t *out_errno
 ) {
     *out_anchored = NULL;
-    char *cursor = strdup(target_dir);
+    char *cursor = zonda_strdup(target_dir);
     if (!cursor) {
         set_err(err_buf, err_cap, "out of memory");
         return ENCODE_ERR_ENCODE_FAILED;
@@ -411,9 +376,9 @@ static int resolve_nonexistent_dir_anchor(
     }
 
     for (;;) {
-        struct stat st;
-        if (lstat(cursor, &st) == 0) {
-            char *canonical = realpath(cursor, NULL);
+        zonda_file_id st;
+        if (zonda_lstat_utf8(cursor, &st) == 0) {
+            char *canonical = zonda_realpath_utf8(cursor);
             if (!canonical) {
                 int e = errno;
                 free(cursor);
@@ -426,8 +391,8 @@ static int resolve_nonexistent_dir_anchor(
                 set_err(err_buf, err_cap, target_dir);
                 return ENCODE_ERR_IO;
             }
-            struct stat cst;
-            if (stat(canonical, &cst) != 0 || !S_ISDIR(cst.st_mode)) {
+            zonda_file_id cst;
+            if (zonda_stat_utf8(canonical, &cst) != 0 || !cst.is_dir) {
                 set_err(err_buf, err_cap, canonical);
                 free(canonical);
                 free(cursor);
@@ -462,16 +427,17 @@ static int resolve_nonexistent_dir_anchor(
 
         // Pop last component.
         size_t len = strlen(cursor);
-        while (len > 1 && cursor[len - 1] == '/') {
+        size_t rlen = zonda_path_root_len(cursor);
+        while (len > rlen && zonda_is_sep(cursor[len - 1])) {
             cursor[--len] = '\0';
         }
-        if (len == 0 || (len == 1 && cursor[0] == '/')) {
+        if (len == 0 || len <= rlen) {
             free(cursor);
             seglist_free(&tail);
             set_err(err_buf, err_cap, target_dir);
             return ENCODE_ERR_PATH_TRAVERSAL;
         }
-        char *slash = strrchr(cursor, '/');
+        const char *slash = zonda_last_sep(cursor, len);
         const char *name = slash ? (slash + 1) : cursor;
         if (name[0] == '\0') {
             free(cursor);
@@ -490,14 +456,19 @@ static int resolve_nonexistent_dir_anchor(
             }
             tail.items = next;
         }
-        tail.items[tail.count++] = strdup(name);
+        tail.items[tail.count++] = zonda_strdup(name);
         if (!slash) {
             free(cursor);
-            cursor = strdup(".");
-        } else if (slash == cursor) {
-            cursor[1] = '\0';
+            cursor = zonda_strdup(".");
         } else {
-            *slash = '\0';
+            size_t idx = (size_t)(slash - cursor);
+            if (idx < rlen) {
+                cursor[rlen] = '\0';
+            } else if (idx == 0) {
+                cursor[1] = '\0';
+            } else {
+                cursor[idx] = '\0';
+            }
         }
         if (!cursor) {
             seglist_free(&tail);
@@ -508,28 +479,31 @@ static int resolve_nonexistent_dir_anchor(
 }
 
 static int mkdir_p(const char *dir, char *err_buf, size_t err_cap, int32_t *out_errno) {
-    char *copy = strdup(dir);
+    char *copy = zonda_strdup(dir);
     if (!copy) {
         set_err(err_buf, err_cap, "out of memory");
         return ENCODE_ERR_ENCODE_FAILED;
     }
     size_t len = strlen(copy);
-    while (len > 1 && copy[len - 1] == '/') copy[--len] = '\0';
+    size_t rlen = zonda_path_root_len(copy);
+    while (len > rlen && zonda_is_sep(copy[len - 1])) copy[--len] = '\0';
 
-    for (char *p = copy + 1; *p; p++) {
-        if (*p == '/') {
-            *p = '\0';
-            if (mkdir(copy, 0755) != 0 && errno != EEXIST) {
+    size_t start = rlen > 0 ? rlen : 1;
+    for (size_t i = start; i < len; i++) {
+        if (zonda_is_sep(copy[i])) {
+            char saved = copy[i];
+            copy[i] = '\0';
+            if (zonda_mkdir_utf8(copy, 0755) != 0 && errno != EEXIST) {
                 int e = errno;
                 *out_errno = e;
                 set_err(err_buf, err_cap, copy);
                 free(copy);
                 return ENCODE_ERR_IO;
             }
-            *p = '/';
+            copy[i] = saved;
         }
     }
-    if (mkdir(copy, 0755) != 0 && errno != EEXIST) {
+    if (zonda_mkdir_utf8(copy, 0755) != 0 && errno != EEXIST) {
         int e = errno;
         *out_errno = e;
         set_err(err_buf, err_cap, copy);
@@ -550,7 +524,7 @@ static int verify_export_parent_unchanged(
     size_t err_cap,
     int32_t *out_errno
 ) {
-    char *canonical_parent = realpath(parent_dir, NULL);
+    char *canonical_parent = zonda_realpath_utf8(parent_dir);
     if (!canonical_parent) {
         int e = errno;
         if (e == ENOENT) {
@@ -569,8 +543,8 @@ static int verify_export_parent_unchanged(
             set_err(err_buf, err_cap, "out of memory");
             return ENCODE_ERR_ENCODE_FAILED;
         }
-        struct stat est;
-        if (lstat(expected_exports, &est) != 0) {
+        zonda_file_id est;
+        if (zonda_lstat_utf8(expected_exports, &est) != 0) {
             int e = errno;
             free(canonical_parent);
             if (e == ENOENT) {
@@ -583,13 +557,13 @@ static int verify_export_parent_unchanged(
             free(expected_exports);
             return ENCODE_ERR_IO;
         }
-        if (S_ISLNK(est.st_mode)) {
+        if (est.is_symlink) {
             set_err(err_buf, err_cap, expected_exports);
             free(expected_exports);
             free(canonical_parent);
             return ENCODE_ERR_PATH_TRAVERSAL;
         }
-        char *canonical_exports = realpath(expected_exports, NULL);
+        char *canonical_exports = zonda_realpath_utf8(expected_exports);
         if (!canonical_exports) {
             int e = errno;
             *out_errno = e;
@@ -619,18 +593,20 @@ static int verify_export_parent_unchanged(
     // so an intra-root symlink swap of a parent folder is refused too.
     if (path_is_within(parent_dir, root_dir)) {
         size_t rlen = strlen(root_dir);
-        while (rlen > 1 && root_dir[rlen - 1] == '/') rlen--;
+        size_t rroot = zonda_path_root_len(root_dir);
+        while (rlen > rroot && zonda_is_sep(root_dir[rlen - 1])) rlen--;
         const char *rel = parent_dir + rlen;
-        char *walk = strdup(root_dir);
+        char *walk = zonda_strdup(root_dir);
         if (!walk) {
             free(canonical_parent);
             set_err(err_buf, err_cap, "out of memory");
             return ENCODE_ERR_ENCODE_FAILED;
         }
-        while (*rel == '/') rel++;
+        while (*rel != '\0' && zonda_is_sep(*rel)) rel++;
         while (*rel != '\0') {
-            const char *next_slash = strchr(rel, '/');
-            size_t slen = next_slash ? (size_t)(next_slash - rel) : strlen(rel);
+            const char *next_slash = rel;
+            while (*next_slash != '\0' && !zonda_is_sep(*next_slash)) next_slash++;
+            size_t slen = (size_t)(next_slash - rel);
             char *seg = dup_slice((const uint8_t *)rel, slen);
             char *joined = seg ? path_join2(walk, seg) : NULL;
             free(seg);
@@ -641,15 +617,15 @@ static int verify_export_parent_unchanged(
                 return ENCODE_ERR_ENCODE_FAILED;
             }
             walk = joined;
-            struct stat wst;
-            if (lstat(walk, &wst) != 0 || S_ISLNK(wst.st_mode) || !S_ISDIR(wst.st_mode)) {
+            zonda_file_id wst;
+            if (zonda_lstat_utf8(walk, &wst) != 0 || wst.is_symlink || !wst.is_dir) {
                 set_err(err_buf, err_cap, walk);
                 free(walk);
                 free(canonical_parent);
                 return ENCODE_ERR_PATH_TRAVERSAL;
             }
-            rel = next_slash ? next_slash + 1 : "";
-            while (*rel == '/') rel++;
+            rel = *next_slash ? next_slash + 1 : "";
+            while (*rel != '\0' && zonda_is_sep(*rel)) rel++;
         }
         free(walk);
     }
@@ -662,23 +638,23 @@ static int verify_export_parent_unchanged(
 static int create_staged_temp_file_c(
     const char *temp_path, char *err_buf, size_t err_cap, int32_t *out_errno
 ) {
-    int fd = open(temp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd < 0) {
+    zonda_fd_t fd = zonda_create_excl_nofollow(temp_path, false, 0600);
+    if (!zonda_fd_valid(fd)) {
         int e = errno;
         *out_errno = e;
         set_err(err_buf, err_cap, temp_path);
         return (e == EEXIST) ? ENCODE_ERR_IO_EXISTS : ENCODE_ERR_IO;
     }
-    close(fd);
+    zonda_close_fd(fd);
 
-    struct stat st;
-    if (lstat(temp_path, &st) != 0) {
+    zonda_file_id st;
+    if (zonda_lstat_utf8(temp_path, &st) != 0) {
         int e = errno;
         *out_errno = e;
         set_err(err_buf, err_cap, temp_path);
         return ENCODE_ERR_IO;
     }
-    if (S_ISLNK(st.st_mode) || !S_ISREG(st.st_mode)) {
+    if (st.is_symlink || !st.is_reg) {
         set_err(err_buf, err_cap, temp_path);
         return ENCODE_ERR_PATH_TRAVERSAL;
     }
@@ -707,21 +683,15 @@ static int reserve_staged_temp_mp4(
     const char *parent_dir, char **out_temp_path, char *err_buf, size_t err_cap, int32_t *out_errno
 ) {
     *out_temp_path = NULL;
-    pid_t pid = getpid();
+    uint32_t pid = zonda_getpid();
     for (int attempt = 0; attempt < 16; attempt++) {
         uint64_t seq = atomic_fetch_add_explicit(&g_export_temp_counter, 1, memory_order_relaxed);
         uint8_t rnd[16];
-        ssize_t got = 0;
-        while (got < 16) {
-            ssize_t r = getrandom(rnd + got, (size_t)(16 - got), 0);
-            if (r < 0) {
-                if (errno == EINTR) continue;
-                char msg[128];
-                snprintf(msg, sizeof(msg), "failed to generate random export staging nonce: %s", strerror(errno));
-                set_err(err_buf, err_cap, msg);
-                return ENCODE_ERR_ENCODE_FAILED;
-            }
-            got += r;
+        if (zonda_random_bytes(rnd, sizeof(rnd)) != 0) {
+            char msg[128];
+            snprintf(msg, sizeof(msg), "failed to generate random export staging nonce: %s", strerror(errno));
+            set_err(err_buf, err_cap, msg);
+            return ENCODE_ERR_ENCODE_FAILED;
         }
         char hex[33];
         static const char digits[] = "0123456789abcdef";
@@ -807,9 +777,9 @@ typedef struct EncodeHandle {
     char *temp_name;
     char *parent_dir;
     char *root_dir;
-    int parent_fd;
-    dev_t parent_dev;
-    ino_t parent_ino;
+    zonda_fd_t parent_fd;
+    uint64_t parent_dev;
+    uint64_t parent_ino;
     bool is_project_root;
     bool finalized;
     bool mux_active;
@@ -883,10 +853,10 @@ static void fail_cleanup(EncodeHandle *h) {
     if (!h) return;
     close_mux_only(h);
     if (!h->finalized) {
-        if (h->parent_fd >= 0 && h->temp_name) {
-            unlinkat(h->parent_fd, h->temp_name, 0);
+        if (zonda_fd_valid(h->parent_fd) && h->temp_name) {
+            zonda_unlinkat_utf8(h->parent_fd, h->parent_dir, h->temp_name);
         } else if (h->temp_path) {
-            unlink(h->temp_path);
+            zonda_unlink_utf8(h->temp_path);
         }
     }
 }
@@ -894,9 +864,9 @@ static void fail_cleanup(EncodeHandle *h) {
 static void free_handle(EncodeHandle *h) {
     if (!h) return;
     fail_cleanup(h);
-    if (h->parent_fd >= 0) {
-        close(h->parent_fd);
-        h->parent_fd = -1;
+    if (zonda_fd_valid(h->parent_fd)) {
+        zonda_close_fd(h->parent_fd);
+        h->parent_fd = ZONDA_INVALID_FD;
     }
     free(h->final_path);
     free(h->temp_path);
@@ -906,12 +876,126 @@ static void free_handle(EncodeHandle *h) {
     free(h);
 }
 
-static const AVCodec *select_h264_encoder(void) {
-    const AVCodec *c = avcodec_find_encoder_by_name("libx264");
-    if (c) return c;
-    c = avcodec_find_encoder_by_name("libopenh264");
-    if (c) return c;
-    return avcodec_find_encoder(AV_CODEC_ID_H264);
+static void append_unique_codec(
+    const AVCodec **list,
+    size_t *count,
+    size_t cap,
+    const AVCodec *cand
+) {
+    if (!cand || *count >= cap) return;
+    for (size_t i = 0; i < *count; i++) {
+        if (list[i] == cand || strcmp(list[i]->name, cand->name) == 0) {
+            return;
+        }
+    }
+    list[(*count)++] = cand;
+}
+
+static size_t collect_h264_encoders(const AVCodec **out, size_t cap) {
+    size_t n = 0;
+#if defined(__APPLE__)
+    append_unique_codec(out, &n, cap, avcodec_find_encoder_by_name("h264_videotoolbox"));
+#elif defined(_WIN32)
+    append_unique_codec(out, &n, cap, avcodec_find_encoder_by_name("h264_mf"));
+#endif
+    // Local developer builds may link system FFmpeg with libx264; official LGPL
+    // release builds omit libx264 and use OS hardware encoders + libopenh264 (ADR-0006).
+    append_unique_codec(out, &n, cap, avcodec_find_encoder_by_name("libx264"));
+    append_unique_codec(out, &n, cap, avcodec_find_encoder_by_name("libopenh264"));
+    append_unique_codec(out, &n, cap, avcodec_find_encoder(AV_CODEC_ID_H264));
+    return n;
+}
+
+static int open_h264_encoder(
+    EncodeHandle *h,
+    uint8_t crf,
+    bool needs_global_header,
+    AVRational enc_tb,
+    AVRational fps_rat,
+    const AVCodec **out_codec,
+    char *err_buf,
+    size_t err_cap
+) {
+    const AVCodec *cands[6];
+    size_t cand_count = collect_h264_encoders(cands, sizeof(cands) / sizeof(cands[0]));
+    if (cand_count == 0) {
+        set_err(
+            err_buf,
+            err_cap,
+            "no H.264 encoder (h264_videotoolbox / h264_mf / libx264 / libopenh264 / h264) available in FFmpeg runtime"
+        );
+        return ENCODE_ERR_ENCODE_FAILED;
+    }
+
+    uint32_t denom = h->fps_den > 0 ? h->fps_den : 1;
+    uint32_t gop = h->fps_num / denom;
+    if (gop < 1) gop = 1;
+    if (gop > 60) gop = 60;
+
+    int last_err = AVERROR_ENCODER_NOT_FOUND;
+    const char *last_name = cands[0]->name;
+
+    for (size_t i = 0; i < cand_count; i++) {
+        const AVCodec *cand = cands[i];
+        AVCodecContext *vctx = avcodec_alloc_context3(cand);
+        if (!vctx) {
+            set_err(err_buf, err_cap, "failed to create H.264 encoder context");
+            return ENCODE_ERR_ENCODE_FAILED;
+        }
+
+        vctx->width = (int)h->width;
+        vctx->height = (int)h->height;
+        vctx->pix_fmt = AV_PIX_FMT_YUV420P;
+        vctx->time_base = enc_tb;
+        vctx->framerate = fps_rat;
+        vctx->colorspace = AVCOL_SPC_BT709;
+        vctx->color_range = AVCOL_RANGE_MPEG;
+        vctx->color_primaries = AVCOL_PRI_BT709;
+        vctx->color_trc = AVCOL_TRC_BT709;
+        vctx->gop_size = (int)gop;
+        vctx->max_b_frames = 0;
+        if (needs_global_header) {
+            vctx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+        }
+
+        AVDictionary *vopts = NULL;
+        if (strcmp(cand->name, "libx264") == 0) {
+            char crf_str[16];
+            snprintf(crf_str, sizeof(crf_str), "%u", (unsigned)crf);
+            av_dict_set(&vopts, "crf", crf_str, 0);
+            av_dict_set(&vopts, "preset", "fast", 0);
+            av_dict_set(&vopts, "profile", "high", 0);
+        } else {
+            uint64_t pps = (uint64_t)h->width * (uint64_t)h->height * (uint64_t)h->fps_num / (uint64_t)denom;
+            uint64_t bps = pps * 4;
+            if (bps < 1000000ULL) bps = 1000000ULL;
+            if (bps > 20000000ULL) bps = 20000000ULL;
+            vctx->bit_rate = (int64_t)bps;
+            if (strcmp(cand->name, "libopenh264") == 0) {
+                av_dict_set(&vopts, "allow_skip_frames", "0", 0);
+            }
+        }
+
+        int ret = avcodec_open2(vctx, cand, &vopts);
+        av_dict_free(&vopts);
+        if (ret >= 0) {
+            h->vctx = vctx;
+            *out_codec = cand;
+            snprintf(h->encoder_name, sizeof(h->encoder_name), "%s", cand->name);
+            return ENCODE_OK;
+        }
+
+        last_err = ret;
+        last_name = cand->name;
+        avcodec_free_context(&vctx);
+    }
+
+    char avmsg[256];
+    char msg[512];
+    format_av_err(last_err, avmsg, sizeof(avmsg));
+    snprintf(msg, sizeof(msg), "failed to open H.264 encoder `%s`: %s", last_name, avmsg);
+    set_err(err_buf, err_cap, msg);
+    return ENCODE_ERR_ENCODE_FAILED;
 }
 
 static const AVCodec *select_aac_encoder(void) {
@@ -933,13 +1017,6 @@ static int init_ffmpeg_mux(
     ensure_ffmpeg_init();
     char avmsg[256];
     char msg[512];
-
-    const AVCodec *vcodec = select_h264_encoder();
-    if (!vcodec) {
-        set_err(err_buf, err_cap, "no H.264 encoder (libx264 / libopenh264 / h264) available in FFmpeg runtime");
-        return ENCODE_ERR_ENCODE_FAILED;
-    }
-    snprintf(h->encoder_name, sizeof(h->encoder_name), "%s", vcodec->name);
 
     const AVCodec *acodec = NULL;
     if (h->has_audio) {
@@ -973,62 +1050,20 @@ static int init_ffmpeg_mux(
     AVRational enc_tb = { (int)h->fps_den, (int)h->fps_num };
     AVRational fps_rat = { (int)h->fps_num, (int)h->fps_den };
 
+    const AVCodec *vcodec = NULL;
+    int open_rc = open_h264_encoder(
+        h, crf, needs_global_header, enc_tb, fps_rat, &vcodec, err_buf, err_cap
+    );
+    if (open_rc != ENCODE_OK) {
+        return open_rc;
+    }
+
     AVStream *ost = avformat_new_stream(h->octx, vcodec);
     if (!ost) {
         set_err(err_buf, err_cap, "failed to add H.264 video stream");
         return ENCODE_ERR_ENCODE_FAILED;
     }
     h->video_stream_idx = ost->index;
-
-    h->vctx = avcodec_alloc_context3(vcodec);
-    if (!h->vctx) {
-        set_err(err_buf, err_cap, "failed to create H.264 encoder context");
-        return ENCODE_ERR_ENCODE_FAILED;
-    }
-    h->vctx->width = (int)h->width;
-    h->vctx->height = (int)h->height;
-    h->vctx->pix_fmt = AV_PIX_FMT_YUV420P;
-    h->vctx->time_base = enc_tb;
-    h->vctx->framerate = fps_rat;
-    h->vctx->colorspace = AVCOL_SPC_BT709;
-    h->vctx->color_range = AVCOL_RANGE_MPEG;
-    h->vctx->color_primaries = AVCOL_PRI_BT709;
-    h->vctx->color_trc = AVCOL_TRC_BT709;
-
-    uint32_t denom = h->fps_den > 0 ? h->fps_den : 1;
-    uint32_t gop = h->fps_num / denom;
-    if (gop < 1) gop = 1;
-    if (gop > 60) gop = 60;
-    h->vctx->gop_size = (int)gop;
-    h->vctx->max_b_frames = 0;
-
-    if (needs_global_header) {
-        h->vctx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
-    }
-
-    AVDictionary *vopts = NULL;
-    if (strcmp(h->encoder_name, "libx264") == 0) {
-        char crf_str[16];
-        snprintf(crf_str, sizeof(crf_str), "%u", (unsigned)crf);
-        av_dict_set(&vopts, "crf", crf_str, 0);
-        av_dict_set(&vopts, "preset", "fast", 0);
-        av_dict_set(&vopts, "profile", "high", 0);
-    } else {
-        uint64_t pps = (uint64_t)h->width * (uint64_t)h->height * (uint64_t)h->fps_num / (uint64_t)denom;
-        uint64_t bps = pps * 4;
-        if (bps < 1000000ULL) bps = 1000000ULL;
-        if (bps > 20000000ULL) bps = 20000000ULL;
-        h->vctx->bit_rate = (int64_t)bps;
-    }
-
-    ret = avcodec_open2(h->vctx, vcodec, &vopts);
-    av_dict_free(&vopts);
-    if (ret < 0) {
-        format_av_err(ret, avmsg, sizeof(avmsg));
-        snprintf(msg, sizeof(msg), "failed to open H.264 encoder `%s`: %s", h->encoder_name, avmsg);
-        set_err(err_buf, err_cap, msg);
-        return ENCODE_ERR_ENCODE_FAILED;
-    }
 
     ret = avcodec_parameters_from_context(ost->codecpar, h->vctx);
     if (ret < 0) {
@@ -1371,8 +1406,9 @@ static int open_handle_common(
     size_t err_cap,
     int32_t *out_errno
 ) {
-    int parent_fd = open(parent_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-    if (parent_fd < 0) {
+    zonda_file_id pfd_st;
+    zonda_fd_t parent_fd = zonda_open_dir_nofollow(parent_dir, &pfd_st);
+    if (!zonda_fd_valid(parent_fd)) {
         int e = errno;
         if (e == ELOOP || e == ENOTDIR) {
             set_err(err_buf, err_cap, parent_dir);
@@ -1388,36 +1424,26 @@ static int open_handle_common(
         free(root_dir);
         return ENCODE_ERR_IO;
     }
-    struct stat pfd_st;
-    if (fstat(parent_fd, &pfd_st) != 0) {
-        *out_errno = errno;
-        close(parent_fd);
-        set_err(err_buf, err_cap, parent_dir);
-        free(final_path);
-        free(parent_dir);
-        free(root_dir);
-        return ENCODE_ERR_IO;
-    }
 
     char *temp_path = NULL;
     int rc = reserve_staged_temp_mp4(parent_dir, &temp_path, err_buf, err_cap, out_errno);
     if (rc != ENCODE_OK) {
-        close(parent_fd);
+        zonda_close_fd(parent_fd);
         free(final_path);
         free(parent_dir);
         free(root_dir);
         return rc;
     }
 
-    const char *slash = strrchr(temp_path, '/');
-    char *temp_name = strdup(slash ? (slash + 1) : temp_path);
+    const char *slash = zonda_last_sep(temp_path, strlen(temp_path));
+    char *temp_name = zonda_strdup(slash ? (slash + 1) : temp_path);
 
     EncodeHandle *h = calloc(1, sizeof(EncodeHandle));
     if (!h || !temp_name) {
         free(h);
         free(temp_name);
-        unlink(temp_path);
-        close(parent_fd);
+        zonda_unlink_utf8(temp_path);
+        zonda_close_fd(parent_fd);
         free(temp_path);
         free(final_path);
         free(parent_dir);
@@ -1437,8 +1463,8 @@ static int open_handle_common(
     h->parent_dir = parent_dir;
     h->root_dir = root_dir;
     h->parent_fd = parent_fd;
-    h->parent_dev = pfd_st.st_dev;
-    h->parent_ino = pfd_st.st_ino;
+    h->parent_dev = pfd_st.dev;
+    h->parent_ino = pfd_st.ino;
     h->is_project_root = is_project_root;
     h->has_audio = has_audio;
 
@@ -1496,7 +1522,7 @@ int32_t encode_open_project(
         return ENCODE_ERR_ENCODE_FAILED;
     }
 
-    char *canonical_project = realpath(project_dir, NULL);
+    char *canonical_project = zonda_realpath_utf8(project_dir);
     if (!canonical_project) {
         *out_errno = errno;
         set_err(ebuf, err_cap, project_dir);
@@ -1505,8 +1531,8 @@ int32_t encode_open_project(
         seglist_free(&segs);
         return ENCODE_ERR_IO;
     }
-    struct stat pst;
-    if (stat(canonical_project, &pst) != 0 || !S_ISDIR(pst.st_mode)) {
+    zonda_file_id pst;
+    if (zonda_stat_utf8(canonical_project, &pst) != 0 || !pst.is_dir) {
         set_err(ebuf, err_cap, canonical_project);
         free(canonical_project);
         free(project_dir);
@@ -1524,8 +1550,8 @@ int32_t encode_open_project(
         set_err(ebuf, err_cap, "out of memory");
         return ENCODE_ERR_ENCODE_FAILED;
     }
-    struct stat est;
-    if (lstat(exports_candidate, &est) == 0 && S_ISLNK(est.st_mode)) {
+    zonda_file_id est;
+    if (zonda_lstat_utf8(exports_candidate, &est) == 0 && est.is_symlink) {
         set_err(ebuf, err_cap, exports_candidate);
         free(exports_candidate);
         free(canonical_project);
@@ -1544,8 +1570,8 @@ int32_t encode_open_project(
     }
     char *exports_root = NULL;
     if (existing_exports) {
-        struct stat xst;
-        if (stat(existing_exports, &xst) != 0 || !S_ISDIR(xst.st_mode)) {
+        zonda_file_id xst;
+        if (zonda_stat_utf8(existing_exports, &xst) != 0 || !xst.is_dir) {
             set_err(ebuf, err_cap, existing_exports);
             free(existing_exports);
             free(exports_candidate);
@@ -1665,9 +1691,9 @@ int32_t encode_open_in_dir(
     }
 
     char *resolved_base = NULL;
-    struct stat ost;
-    if (lstat(output_dir, &ost) == 0) {
-        char *canon = realpath(output_dir, NULL);
+    zonda_file_id ost;
+    if (zonda_lstat_utf8(output_dir, &ost) == 0) {
+        char *canon = zonda_realpath_utf8(output_dir);
         if (!canon) {
             int e = errno;
             free(output_dir);
@@ -1681,8 +1707,8 @@ int32_t encode_open_in_dir(
             set_err(ebuf, err_cap, "failed to canonicalize output_dir");
             return ENCODE_ERR_IO;
         }
-        struct stat cst;
-        if (stat(canon, &cst) != 0 || !S_ISDIR(cst.st_mode)) {
+        zonda_file_id cst;
+        if (zonda_stat_utf8(canon, &cst) != 0 || !cst.is_dir) {
             set_err(ebuf, err_cap, canon);
             free(canon);
             free(output_dir);
@@ -1740,7 +1766,7 @@ int32_t encode_open_in_dir(
         free(output_dir);
         return rc;
     }
-    char *canonical_base = realpath(output_dir, NULL);
+    char *canonical_base = zonda_realpath_utf8(output_dir);
     free(output_dir);
     if (!canonical_base) {
         *out_errno = errno;
@@ -2023,11 +2049,11 @@ int32_t encode_finish(
         fail_cleanup(h);
         return rc;
     }
-    struct stat pre_parent_st;
-    if (lstat(h->parent_dir, &pre_parent_st) != 0 ||
-        S_ISLNK(pre_parent_st.st_mode) ||
-        pre_parent_st.st_dev != h->parent_dev ||
-        pre_parent_st.st_ino != h->parent_ino) {
+    zonda_file_id pre_parent_st;
+    if (zonda_lstat_utf8(h->parent_dir, &pre_parent_st) != 0 ||
+        pre_parent_st.is_symlink ||
+        pre_parent_st.dev != h->parent_dev ||
+        pre_parent_st.ino != h->parent_ino) {
         set_err(ebuf, err_cap, h->parent_dir);
         fail_cleanup(h);
         return ENCODE_ERR_PATH_TRAVERSAL;
@@ -2051,11 +2077,11 @@ int32_t encode_finish(
         return rc;
     }
 
-    struct stat cur_parent_st;
-    if (lstat(h->parent_dir, &cur_parent_st) != 0 ||
-        S_ISLNK(cur_parent_st.st_mode) ||
-        cur_parent_st.st_dev != h->parent_dev ||
-        cur_parent_st.st_ino != h->parent_ino) {
+    zonda_file_id cur_parent_st;
+    if (zonda_lstat_utf8(h->parent_dir, &cur_parent_st) != 0 ||
+        cur_parent_st.is_symlink ||
+        cur_parent_st.dev != h->parent_dev ||
+        cur_parent_st.ino != h->parent_ino) {
         set_err(ebuf, err_cap, h->parent_dir);
         fail_cleanup(h);
         return ENCODE_ERR_PATH_TRAVERSAL;
@@ -2067,7 +2093,7 @@ int32_t encode_finish(
         return rc;
     }
 
-    if (rename(h->temp_path, h->final_path) != 0) {
+    if (zonda_rename_utf8(h->temp_path, h->final_path) != 0) {
         *out_errno = errno;
         set_err(ebuf, err_cap, h->final_path);
         fail_cleanup(h);
