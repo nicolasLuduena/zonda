@@ -1,0 +1,315 @@
+/// Headless `vendor/blood/pkg/ui/inspect` verification suite for Zonda's real `Shell` views.
+/// Exercises `ui.audit_frame_panes`, `ui.lint_layout`, `ui.lint_contrast`, and
+/// `ui.lint_layout_invariance` with zero GPU or Sway dependency.
+namespace zonda_ui
+
+priv fn inspect_project() -> zonda.doc.Project fails { zonda.doc.DocError, zonda.time.TimeError } {
+    let three_s = zonda.time.Ticks.from_seconds(3)?
+    let p = zonda.doc.Project.new("Inspect Studio", "2026-12-15T00:00:00Z")?
+    p.media.insert("m-clip", zonda.doc.SmartMedia {
+        id: "m-clip", kind: .Video, storage: .CopiedAsset, asset_path: "assets/clip.mp4"
+        sha256: "a".repeat(64), size_bytes: 4096, width: 1080, height: 1920, duration: .Some(three_s)
+    })
+    p.compositions.insert("comp-still", zonda.doc.Composition {
+        id: "comp-still", name: "Poster"
+        body: .Static {
+            pages: [zonda.doc.Page {
+                id: "page-1", name: "Page 1", width: 1080, height: 1350
+                background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255), layers: []
+            }]
+        }
+    })
+    p.compositions.insert("comp-timed", zonda.doc.Composition {
+        id: "comp-timed", name: "Reel"
+        body: .Timed {
+            timeline: zonda.doc.Timeline {
+                width: 1080, height: 1920, background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255)
+                frame_rate: zonda.time.FrameRate.new(30, 1)?, duration: three_s
+                tracks: [zonda.doc.Track {
+                    id: "track-v1", name: "Video 1", kind: .Video, visible: true
+                    clips: [zonda.doc.Clip {
+                        id: "clip-1", name: "Opening Shot", media_id: "m-clip"
+                        timeline_in: zonda.time.ZERO, duration: three_s, source_in: zonda.time.ZERO
+                        playback_rate: zonda.time.Rational.new(1, 1)?, opacity: 1.0f32
+                        transform: zonda.doc.Transform2D { x: 540.0f32, y: 960.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 }
+                    }]
+                }]
+            }
+        }
+    })
+    p.deliverables.insert("a-poster", zonda.doc.Deliverable {
+        id: "a-poster", name: "Hero Poster", composition_id: "comp-still", format: .Png, width: 1080, height: 1350
+    })
+    p.deliverables.insert("b-reel", zonda.doc.Deliverable {
+        id: "b-reel", name: "Summer Reel", composition_id: "comp-timed", format: .Mp4, width: 1080, height: 1920
+    })
+    p
+}
+
+priv fn inspect_stage() -> probe.Stage<Shell, Msg> fails { zonda.i18n.Error } {
+    probe.Stage.open(Shell.new(LaunchConfig {}, true)?, WINDOW_W, WINDOW_H)
+}
+
+priv fn inspect_picture(move m: Option<Mirror>) -> Picture {
+    let recent: Vec<Recent> = [Recent { path: "/projects/InspectStudio", title: "Inspect Studio" }]
+    Picture { recent, mirror: move m, ws_live: true, commands_json: "", enabled_commands: ["edit.undo"] }
+}
+
+priv fn inspect_stage_with_project() -> probe.Stage<Shell, Msg> fails { zonda.i18n.Error, zonda.doc.DocError, zonda.time.TimeError } {
+    let s = inspect_stage()?
+    let p = inspect_project()?
+    let json = p.to_json_pretty()?
+    let m = Mirror {
+        project_dir: "/projects/InspectStudio"
+        revision: 3
+        can_undo: true
+        project: move p
+        project_json: move json
+    }
+    s.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: inspect_picture(.Some(move m)) })
+    s.app.errands.clear()
+    inspect_redraw(mut s)
+    s
+}
+
+priv fn inspect_redraw(mut s: probe.Stage<Shell, Msg>) {
+    s.scene.invalidate()
+    s.pass(0.1)
+}
+
+priv fn ui_theme_of(look: kit.Look) -> ui.tokens.Theme {
+    match look {
+        .Dark => ui.tokens.Theme.Dark
+        .Light => ui.tokens.Theme.Light
+    }
+}
+
+priv fn inspect_set_look(mut s: probe.Stage<Shell, Msg>, look: kit.Look) {
+    s.app.desk.theme = kit.theme_of(look)
+    inspect_redraw(mut s)
+}
+
+/// Runs `ui.audit_frame_panes` directly against the encoded GPU `FrameBuffers` of `s.scene`,
+/// returning all detected GPU draw defects (`ClipViolation`, `ZeroSizeDraw`, `NonFiniteDraw`, etc.).
+priv fn inspect_audit_gpu(s: probe.Stage<Shell, Msg>, theme: ui.tokens.Theme) -> Vec<ui.AuditWarning> {
+    let fb = ui.engine.FrameBuffers.empty()
+    fb.ensure_for(s.scene.slab.v.decl, s.scene.slab.shown)
+    ui.engine.encode_gpu(s.scene.slab.v.decl, s.scene.slab.shown, theme, mut fb)
+    let vp = ui.Rect.new(0.0, 0.0, s.scene.slab.v.vw, s.scene.slab.v.vh)
+    let warns: Vec<ui.AuditWarning> = []
+    ui.audit_frame_panes(
+        fb, [], [], [], [], [], [], [], [], [], [],
+        ui.AuditConfig { viewport: vp },
+        mut warns,
+    )
+    warns
+}
+
+/// Zero-alloc wrapper proving `ui.audit_frame_panes` allocates nothing on a clean encoded Zonda frame.
+@budget(max_heap_allocs: 0)
+priv fn audit_frame_panes_zero_alloc(fb: ui.engine.FrameBuffers, vp: ui.Rect, mut warns: Vec<ui.AuditWarning>) {
+    ui.audit_frame_panes(
+        fb, [], [], [], [], [], [], [], [], [], [],
+        ui.AuditConfig { viewport: vp },
+        mut warns,
+    )
+}
+
+priv fn dump_findings(label: str, mut s: probe.Stage<Shell, Msg>, findings: [ui.LayoutFinding]) needs { std.sys.Stdio } {
+    if findings.len() == 0u64 { return }
+    let tree = s.tree()
+    for f in findings {
+        let ni = f.node.to_u64()
+        let path = if ni < tree.elements.len() { tree.elements[ni].path.clone() } else { "<node:${f.node}>" }
+        let text = if ni < tree.elements.len() { tree.elements[ni].text ?? (tree.elements[ni].label ?? "") } else { "" }
+        std.sys.Stdio.eprintln("INSPECT [$label] rule=${f.rule.slug()} node=${f.node} path=$path text=\"$text\" measured=${f.measured} limit=${f.limit} detail=${f.detail}")
+    }
+}
+
+priv fn dump_audit_warnings(label: str, warns: [ui.AuditWarning]) needs { std.sys.Stdio } {
+    for w in warns {
+        std.sys.Stdio.eprintln("AUDIT [$label] kind=${w.kind.slug()} ref=${w.ref_id} detail=${w.detail}")
+    }
+}
+
+priv fn live_node_ids(s: probe.Stage<Shell, Msg>) -> Vec<ui.Id> {
+    let d = s.scene.slab.v.decl
+    let ids = Vec.with_capacity<ui.Id>(d.len())
+    for i in 0..d.len() {
+        if !d.id[i].is_none() {
+            ids.push(d.id[i])
+        }
+    }
+    ids
+}
+
+test "pkg/ui/inspect: audit_frame_panes reports zero GPU draw defects and zero allocs across shell views" {
+    provide { std.sys.SystemStdio } {
+        // 1. Connecting (pre-daemon) state
+        let empty = inspect_stage()?
+        for look in [kit.Look.Dark, kit.Look.Light] {
+            inspect_set_look(mut empty, look)
+            let warns = inspect_audit_gpu(empty, ui_theme_of(look))
+            dump_audit_warnings("connecting $look", warns.view_of())
+            assert warns.is_empty()
+        }
+
+        // 2. Start screen (connected, no project)
+        empty.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: inspect_picture(.None) })
+        inspect_redraw(mut empty)
+        for look in [kit.Look.Dark, kit.Look.Light] {
+            inspect_set_look(mut empty, look)
+            let warns = inspect_audit_gpu(empty, ui_theme_of(look))
+            dump_audit_warnings("start-screen $look", warns.view_of())
+            assert warns.is_empty()
+        }
+
+        // 3. Loaded project: Poster (static) + Reel (timeline + player) across right-pane tabs
+        let s = inspect_stage_with_project()?
+        for output in ["a-poster", "b-reel"] {
+            s.app.desk.layout.selection.selected_deliverable_id = .Some(output.clone())
+            for tab in [zonda.layout.ChatPaneTab.Chat, .Inspector, .CopyDoc, .Transcript] {
+                s.app.desk.layout.selection.active_chat_tab = tab
+                for look in [kit.Look.Dark, kit.Look.Light] {
+                    inspect_set_look(mut s, look)
+                    let warns = inspect_audit_gpu(s, ui_theme_of(look))
+                    dump_audit_warnings("$output $tab $look", warns.view_of())
+                    assert warns.is_empty()
+                }
+            }
+        }
+
+        // 4. Verify audit_frame_panes allocates zero heap memory on a clean encoded frame
+        s.app.desk.layout.selection.selected_deliverable_id = .Some("b-reel")
+        s.app.desk.layout.selection.active_chat_tab = .Chat
+        inspect_set_look(mut s, .Dark)
+        let fb = ui.engine.FrameBuffers.empty()
+        fb.ensure_for(s.scene.slab.v.decl, s.scene.slab.shown)
+        ui.engine.encode_gpu(s.scene.slab.v.decl, s.scene.slab.shown, ui.tokens.Theme.Dark, mut fb)
+        let vp = ui.Rect.new(0.0, 0.0, s.scene.slab.v.vw, s.scene.slab.v.vh)
+        let zero_warns: Vec<ui.AuditWarning> = []
+        audit_frame_panes_zero_alloc(fb, vp, mut zero_warns)
+        assert zero_warns.is_empty()
+    }
+}
+
+/// Strict layout-lint preset for Zonda's headless `Shell` views.
+/// Starts from `ui.LayoutLintConfig.strict()` and waives only `check_viewport_read`:
+/// `apps/zonda_ui/frame.blood` intentionally reads `v.width()` / `v.height()` for responsive
+/// 3-pane widths and overlay geometry. All other strict rules remain enforced at zero defects:
+/// `PillPadAsymmetry`, `RowAlignmentDrift`, `ContentOverflow`, `ClipSlice`, `ZeroSizeInteractive`,
+/// `TinyHitTarget`, `SiblingOverlap`, `DuplicateSiblingKey`, `TextBelow6pt`, `SquircleClip`,
+/// `RedundantOverdraw`, `CanvasOverflow`, and all `AuditDefect` categories.
+priv fn zonda_lint_config(look: kit.Look) -> ui.LayoutLintConfig {
+    ui.LayoutLintConfig {
+        theme: ui_theme_of(look),
+        check_viewport_read: false,
+        ..ui.LayoutLintConfig.strict()
+    }
+}
+
+test "pkg/ui/inspect: lint_layout across initial, start, poster, and timed reel views" {
+    provide { std.sys.SystemStdio } {
+        let total_findings: u64 = 0u64
+
+        // 1. Start screen (Dark & Light)
+        let empty = inspect_stage()?
+        empty.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: inspect_picture(.None) })
+        for look in [kit.Look.Dark, kit.Look.Light] {
+            inspect_set_look(mut empty, look)
+            let f_start = ui.lint_layout(empty.scene, zonda_lint_config(look))
+            dump_findings("start-screen $look", mut empty, f_start.view_of())
+            total_findings += f_start.len()
+        }
+
+        // 2. Loaded project: Poster & Reel with Chat + Inspector (Dark & Light)
+        let s = inspect_stage_with_project()?
+        for output in ["a-poster", "b-reel"] {
+            s.app.desk.layout.selection.selected_deliverable_id = .Some(output.clone())
+            for tab in [zonda.layout.ChatPaneTab.Chat, .Inspector] {
+                s.app.desk.layout.selection.active_chat_tab = tab
+                for look in [kit.Look.Dark, kit.Look.Light] {
+                    inspect_set_look(mut s, look)
+                    let f = ui.lint_layout(s.scene, zonda_lint_config(look))
+                    dump_findings("$output $tab $look", mut s, f.view_of())
+                    total_findings += f.len()
+                }
+            }
+        }
+        assert total_findings == 0u64
+    }
+}
+
+/// Checks `ui.lint_contrast` at WCAG 2.1 AA thresholds (`min_text: 4.5`, `min_ui: 3.0`):
+/// - Every enabled text/icon node must pass `ui.lint_contrast` with zero findings.
+/// - Inactive/disabled controls (`tree.elements[node].disabled`) are exempt from 4.5:1 under
+///   WCAG 2.1 SC 1.4.3, but Zonda still enforces a >= 3.0:1 readability floor on them.
+priv fn check_contrast_scene(label: str, mut s: probe.Stage<Shell, Msg>, look: kit.Look) -> u64 needs { std.sys.Stdio } {
+    let findings: Vec<ui.LayoutFinding> = []
+    ui.lint_contrast(s.scene, ui.ContrastConfig { theme: ui_theme_of(look) }, mut findings)
+    if findings.is_empty() { return 0u64 }
+    let tree = s.tree()
+    let violations: u64 = 0u64
+    for f in findings {
+        let ni = f.node.to_u64()
+        let is_disabled = ni < tree.elements.len() && tree.elements[ni].disabled
+        if !is_disabled || f.measured < 3.0f32 {
+            let path = if ni < tree.elements.len() { tree.elements[ni].path.clone() } else { "<node:${f.node}>" }
+            let text = if ni < tree.elements.len() { tree.elements[ni].text ?? (tree.elements[ni].label ?? "") } else { "" }
+            std.sys.Stdio.eprintln("INSPECT [$label] rule=${f.rule.slug()} node=${f.node} path=$path text=\"$text\" measured=${f.measured} limit=${f.limit} detail=${f.detail}")
+            violations += 1u64
+        }
+    }
+    violations
+}
+
+test "pkg/ui/inspect: lint_contrast verifies WCAG contrast in Dark and Light themes" {
+    provide { std.sys.SystemStdio } {
+        let total_findings: u64 = 0u64
+
+        let empty = inspect_stage()?
+        empty.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: inspect_picture(.None) })
+        for look in [kit.Look.Dark, kit.Look.Light] {
+            inspect_set_look(mut empty, look)
+            total_findings += check_contrast_scene("contrast start $look", mut empty, look)
+        }
+
+        let s = inspect_stage_with_project()?
+        for output in ["a-poster", "b-reel"] {
+            s.app.desk.layout.selection.selected_deliverable_id = .Some(output.clone())
+            for tab in [zonda.layout.ChatPaneTab.Chat, .Inspector] {
+                s.app.desk.layout.selection.active_chat_tab = tab
+                for look in [kit.Look.Dark, kit.Look.Light] {
+                    inspect_set_look(mut s, look)
+                    total_findings += check_contrast_scene("contrast $output $tab $look", mut s, look)
+                }
+            }
+        }
+        assert total_findings == 0u64
+    }
+}
+
+test "pkg/ui/inspect: lint_layout_invariance proves hover never causes layout shifts" {
+    provide { std.sys.SystemStdio } {
+        let s = inspect_stage_with_project()?
+        s.app.desk.layout.selection.selected_deliverable_id = .Some("b-reel")
+        s.app.desk.layout.selection.active_chat_tab = .Chat
+        inspect_redraw(mut s)
+
+        let ids = live_node_ids(s)
+        assert ids.len() > 20u64
+        let before = ui.snapshot_rects(s.scene, ids.view_of())
+        assert before.len() > 20u64
+
+        // Move pointer over interactive controls across top bar, left pane, right pane, and transport.
+        for key in ["btn-open-export-drawer", "btn-toggle-left", "left-tab-project", "btn-transport-play-pause", "btn-transport-mute"] {
+            if s.tree().find(key) is .None { continue }
+            s.play("[{\"type\": \"move\", \"key\": \"$key\"}]")?
+            let after = ui.snapshot_rects(s.scene, ids.view_of())
+            let shifts: Vec<ui.LayoutFinding> = []
+            ui.lint_layout_invariance(before.view_of(), after.view_of(), 0.01f32, mut shifts)
+            dump_findings("hover $key", mut s, shifts.view_of())
+            assert shifts.is_empty()
+        }
+    }
+}

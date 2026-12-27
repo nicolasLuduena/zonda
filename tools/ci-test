@@ -1,28 +1,15 @@
 #!/bin/bash
-# Runs the tests of the packages it is given as CI does: all of them but those in LEFT_OUT. It fails when
-# there is anything that it was asked to run and didn't.
+# Runs the tests of the packages it is given as CI does:
+#   - Tests annotated with `@tag("gpu")` are skipped on CPU-only CI runners and reported at the end.
+#   - Tests annotated with `@tag("realtime")` run one at a time in their own `blood test` invocation.
+#   - All remaining tests (`--skip-tag gpu --skip-tag realtime`) run together in one batched invocation.
+# Fails when anything it was asked to run did not run and pass.
 #   tools/ci-test apps/zonda_ui apps/text
-# Build zondad, zonda-mock-acp, and zonda-mock-media-tool into out/ first for apps/zonda_ui. Without them some tests fail, and others
-# print "skipped" and pass, so a "skipped" in the output is a failure here.
+#   CI_TEST_SHARD=1/4 tools/ci-test apps/zonda_ui
+# Build zondad, zonda-mock-acp, and zonda-mock-media-tool into out/ first for apps/zonda_ui. Without them
+# some tests fail, and others print "skipped" and pass, so a "skipped" in the output is a failure here.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-
-# Every test that CI leaves out, by its full name, with the reason above it.
-LEFT_OUT=(
-    # Must draw a film more than 40 times in half a second of real time. GitHub's runners have no GPU, and
-    # drawing on their CPU gets to 21, even with nothing else running.
-    'zonda_ui.panels.player.while it plays the window is never built, and looks as if it had been'
-)
-
-# Tests that assert their own real-time wall-clock budget (frame rate, scroll latency, or --realtime
-# wait_s). GitHub's CPU-only runners keep them within budget only while no other test runs.
-# Tests that merely take >30s under parallel load stay in the batched run with BLOOD_TEST_TIMEOUT_MS=120000
-# so we don't pay ~45s of Blood startup/relink overhead per test.
-ALONE=(
-    # --realtime walks with wall-clock wait_s deadlines.
-    'zonda_ui.closing the window in the middle of signing in ends the page, and the draft is there next time'
-    'zonda_ui.the first walk: from the first start over connecting an AI to the first answered request'
-)
 
 die() { echo "ci-test: $*" >&2; exit 1; }
 [ $# -gt 0 ] || { echo "usage: ci-test PACKAGE..." >&2; exit 2; }
@@ -31,34 +18,8 @@ for bin in "$ZONDA_DAEMON_BIN" "$ZONDA_MOCK_ACP_BIN" "$ZONDA_MOCK_MEDIA_TOOL_BIN
     [ -x "$bin" ] || echo "ci-test: $bin is not built, so the tests that start it will fail" >&2
 done
 
-# The names of all tests of the packages.
-all=
-for package in "$@"; do
-    [ -f "$package/package.blood" ] || die "not the folder of a package: $package"
-    list=$(tools/blood test --list --json "$package" | jq -r '.choices[].name') \
-        || { tools/blood test --list "$package" >&2 || true; die "Blood finds no tests in $package"; }
-    all+=$list$'\n'
-done
-all=$(LC_ALL=C sort -u <<< "${all%$'\n'}")
-
-# A name in the lists above that is no longer a test must not go unnoticed.
-for name in "${LEFT_OUT[@]}" "${ALONE[@]}"; do
-    package=${name%%.*}
-    [ -f "apps/$package/package.blood" ] || die "there is no package $package, for the test: $name"
-    [[ $'\n'$all != *$'\n'"$package".* ]] || grep -qxF -- "$name" <<< "$all" || die "there is no test called: $name"
-done
-# grep fails when it prints nothing.
-left_out=$(grep -xF -f <(printf '%s\n' "${LEFT_OUT[@]}") <<< "$all") || true
-alone=$(grep -xF -f <(printf '%s\n' "${ALONE[@]}") <<< "$all") || true
-together=$(grep -vxF -f <(printf '%s\n' "${LEFT_OUT[@]}" "${ALONE[@]}") <<< "$all") || true
-[ -n "$together$alone" ] || die "all tests of $* are left out"
-
-# Optional deterministic sharding across parallel CI runners: CI_TEST_SHARD=i/N (1-indexed).
-# Both `together` and `alone` are partitioned round-robin so slow tests spread evenly across shards.
-shard_lines() {
-    local idx=$1 total=$2
-    awk -v idx="$idx" -v total="$total" 'NF && ((NR - 1) % total) == (idx - 1)'
-}
+shard_idx=0
+shard_total=0
 if [ -n "${CI_TEST_SHARD:-}" ]; then
     [[ $CI_TEST_SHARD =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]] \
         || die "invalid CI_TEST_SHARD '$CI_TEST_SHARD' (expected INDEX/TOTAL, 1-indexed)"
@@ -66,24 +27,147 @@ if [ -n "${CI_TEST_SHARD:-}" ]; then
     shard_total=${BASH_REMATCH[2]}
     [ "$shard_idx" -le "$shard_total" ] \
         || die "invalid CI_TEST_SHARD '$CI_TEST_SHARD': index exceeds total"
-    [ -z "$together" ] || together=$(shard_lines "$shard_idx" "$shard_total" <<< "$together")
-    [ -z "$alone" ] || alone=$(shard_lines "$shard_idx" "$shard_total" <<< "$alone")
+fi
+
+# Verify every argument is a real package with at least one test.
+all=
+for package in "$@"; do
+    [ -f "$package/package.blood" ] || die "not the folder of a package: $package"
+    list=$(tools/blood test --list --json "$package" | jq -r '.choices[].name') \
+        || { tools/blood test --list "$package" >&2 || true; die "Blood finds no tests in $package"; }
+    [ -n "$list" ] || { tools/blood test --list "$package" >&2 || true; die "Blood finds no tests in $package"; }
+    all+=$list$'\n'
+done
+all=$(LC_ALL=C sort -u <<< "${all%$'\n'}")
+
+# Lists tests matching the given `--tag` / `--skip-tag` flags across `"$@"`.
+# Blood 0.0.23 exits 2 with `refusals: [{why: "no matching tests"}]` when a tag filter matches 0 tests;
+# treat that cleanly as an empty set while failing on any other error.
+list_filtered() {
+    local flags=()
+    while [ $# -gt 0 ] && [ "$1" != "--" ]; do flags+=("$1"); shift; done
+    shift # --
+    local raw rc=0
+    raw=$(tools/blood test --list --json "${flags[@]}" "$@") || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        jq -r '.choices[].name' <<< "$raw" | LC_ALL=C sort -u
+    elif [ "$rc" -eq 2 ] && jq -e '(.choices | length) == 0 and ((.refusals // []) | length > 0) and ((.refusals // []) | all(.why == "no matching tests"))' >/dev/null 2>&1 <<< "$raw"; then
+        return 0
+    else
+        die "Blood failed listing tests (${flags[*]}): $raw"
+    fi
+}
+
+left_out=$(list_filtered --tag gpu -- "$@")
+alone=$(list_filtered --tag realtime --skip-tag gpu -- "$@")
+# Derive the batched set from `all \ (left_out U alone)` to avoid a redundant workspace load,
+# while still passing `--skip-tag gpu --skip-tag realtime` when executing `together` below.
+excluded=$(printf '%s\n%s\n' "$left_out" "$alone" | sed '/^$/d' | LC_ALL=C sort -u)
+if [ -n "$excluded" ]; then
+    together=$(LC_ALL=C comm -23 <(printf '%s\n' "$all") <(printf '%s\n' "$excluded"))
+else
+    together=$all
+fi
+[ -n "$together$alone" ] || die "all tests of $* are left out"
+
+# Optional deterministic sharding across parallel CI runners: CI_TEST_SHARD=i/N (1-indexed).
+# Groups batched tests by module/panel prefix (e.g. `zonda_ui.panels.<panel>`) and assigns groups via
+# LPT greedy bin-packing so each shard compiles only its assigned panel closures with balanced counts.
+# `@tag("realtime")` tests are spread one-by-one across the lightest shards so sequential runs don't stack.
+if [ "$shard_total" -gt 0 ]; then
+    shard_out=$(python3 - "$shard_idx" "$shard_total" "$together" "$alone" <<'PY'
+import math
+import re
+import sys
+
+idx = int(sys.argv[1]) - 1
+total = int(sys.argv[2])
+together = [l for l in sys.argv[3].splitlines() if l]
+alone = [l for l in sys.argv[4].splitlines() if l]
+
+def group_key(name: str) -> str:
+    m = re.match(r'^([A-Za-z_][A-Za-z0-9_]*\.panels\.[a-z][a-z0-9_]*)\.', name)
+    if m:
+        return m.group(1)
+    m = re.match(r'^([A-Za-z_][A-Za-z0-9_]*\.[a-z][a-z0-9_]*)\.', name)
+    if m:
+        return m.group(1)
+    m = re.match(r'^([A-Za-z_][A-Za-z0-9_]*)\.', name)
+    if m:
+        return m.group(1)
+    return name
+
+# Group batched tests by module/panel prefix.
+groups = {}
+for t in together:
+    groups.setdefault(group_key(t), []).append(t)
+
+# Keep each panel/module group intact unless splitting is needed to balance shards (e.g. a single
+# group larger than ceil(N_tests / N_shards) or fewer groups than shards).
+chunks = []
+if together:
+    cap = math.ceil(len(together) / total)
+    for k in sorted(groups):
+        items = groups[k]
+        if len(items) <= cap:
+            chunks.append((k, items))
+        else:
+            parts = math.ceil(len(items) / cap)
+            base, rem = divmod(len(items), parts)
+            pos = 0
+            for p in range(parts):
+                sz = base + (1 if p < rem else 0)
+                chunks.append((f"{k}#{p}", items[pos:pos + sz]))
+                pos += sz
+    want_chunks = min(total, len(together))
+    while len(chunks) < want_chunks:
+        chunks.sort(key=lambda c: (-len(c[1]), c[0]))
+        k, items = chunks.pop(0)
+        mid = (len(items) + 1) // 2
+        chunks.append((f"{k}#0", items[:mid]))
+        chunks.append((f"{k}#1", items[mid:]))
+
+# LPT greedy bin-packing: largest module/panel groups first into the least-loaded shard.
+chunks.sort(key=lambda c: (-len(c[1]), c[0]))
+shard_together = [[] for _ in range(total)]
+shard_counts = [0] * total
+for _, items in chunks:
+    target = min(range(total), key=lambda s: (shard_counts[s], s))
+    shard_together[target].extend(items)
+    shard_counts[target] += len(items)
+
+# Spread sequential `@tag("realtime")` tests one-by-one across the lightest shards.
+shard_alone = [[] for _ in range(total)]
+for t in alone:
+    target = min(range(total), key=lambda s: (len(shard_alone[s]), shard_counts[s], s))
+    shard_alone[target].append(t)
+
+for t in sorted(shard_together[idx]):
+    print(f"T\t{t}")
+for t in sorted(shard_alone[idx]):
+    print(f"A\t{t}")
+PY
+    )
+    together=$(awk -F'\t' '$1 == "T" { print substr($0, 3) }' <<< "$shard_out")
+    alone=$(awk -F'\t' '$1 == "A" { print substr($0, 3) }' <<< "$shard_out")
 fi
 
 log=$(mktemp); trap 'rm -f "$log"' EXIT
 failed=0
 # Runs the tests named, one per line, at the same time. Blood may not answer from an earlier run.
 run() {
+    local names=$1; shift
+    local tag_flags=("$@")
     local name n picks=()
-    while IFS= read -r name; do picks+=(-k "$name"); done <<< "$1"
+    while IFS= read -r name; do picks+=(-k "$name"); done <<< "$names"
     n=$((${#picks[@]} / 2))
     BLOOD_NO_VERDICT_CACHE=1 BLOOD_TEST_TIMEOUT_MS="${BLOOD_TEST_TIMEOUT_MS:-120000}" \
-        tools/blood test --exact --slowest 10 --show-output "${picks[@]}" 2>&1 | tee "$log" || failed=1
+        tools/blood test --exact --slowest 10 --show-output "${tag_flags[@]}" "${picks[@]}" 2>&1 | tee "$log" || failed=1
     grep -qx "ok listed=0 picked=$n executed=$n passed=$n failed=0 skipped=0 refused=0" "$log" \
         || { echo "ci-test: not all of these $n tests ran and passed" >&2; failed=1; }
     if grep '^skipped' "$log"; then echo "ci-test: the tests above did nothing" >&2; failed=1; fi
 }
-[ -z "$together" ] || run "$together"
-while IFS= read -r name; do [ -z "$name" ] || run "$name"; done <<< "$alone"
-[ -z "$left_out" ] || printf 'Left out, for the reasons in tools/ci-test:\n%s\n' "$left_out"
+[ -z "$together" ] || run "$together" --skip-tag gpu --skip-tag realtime
+while IFS= read -r name; do [ -z "$name" ] || run "$name" --tag realtime --skip-tag gpu; done <<< "$alone"
+[ -z "$left_out" ] || printf 'Left out (@tag("gpu")):\n%s\n' "$left_out"
 exit $failed
