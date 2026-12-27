@@ -1,0 +1,422 @@
+/// Going back asks before it undoes later work and says what it did, an opened chat offers what its own AI offers, and
+/// what was typed or asked stays when the daemon can't be reached.
+namespace zonda_ui.panels.chat
+
+priv const UNDO: str = "/v1/chats/undo-turn"
+priv const RESTORE: str = "/v1/projects/snapshots/restore"
+priv const CHECK: str = "/v1/chats/agent-status"
+
+/// Two requests that changed the project. It is at revision 3, as the second one left it.
+priv fn two_changes() -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails { zonda.i18n.Error, zonda.doc.DocError } {
+    let s = make_stage("en")?
+    s.app.panels.chat.pane.select_loaded_thread(make_thread("chat-aaa", [changed("turn-1", 1, 1, 2), changed("turn-2", 2, 2, 3)]))
+    look(mut s)
+    s
+}
+
+/// The project was changed, by whomever.
+priv fn change(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) {
+    if s.app.desk.mirror is .Some(m) { s.app.desk.mirror = .Some(zonda_ui.Mirror { revision: m.revision + 1, ..m.clone() }) }
+    let _ = told(mut s, .Synced { ours: true })
+}
+
+priv fn summary_of(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, turn: u64) -> str fails { probe.Refused } { s.get("chat-turn-receipt-summary-$turn")?.text ?? "" }
+
+// ---- Going back
+
+test "the last request is undone at once, and the chat says so and marks it" {
+    let s = two_changes()?
+    tap(mut s, "chat-turn-before-btn-1")?
+    assert body_for(s, UNDO) is .Some(body) && body.contains("turn-2") && !has(mut s, "chat-turn-going-back-1")
+    // Nothing is said before it happened.
+    look(mut s)
+    assert !has(mut s, "chat-turn-went-back-1") && !summary_of(mut s, 1)?.contains("Undone")
+    change(mut s)
+    let _ = told(mut s, .Answer { tag: TAG_UNDO_TURN, result: .Ok("{}") })
+    assert s.get("chat-turn-went-back-1")?.text == .Some(s.app.desk.say("chat-went-before"))
+    assert summary_of(mut s, 1)?.ends_with("Undone") && !summary_of(mut s, 0)?.contains("Undone")
+    // The project is there now, so a second press asks for nothing.
+    s.app.errands.clear()
+    assert s.get("chat-turn-before-btn-1")?.help == .Some(s.app.desk.say("chat-turn-after-now"))
+    tap(mut s, "chat-turn-before-btn-1")?
+    assert body_for(s, UNDO) is .None
+    // With the next change that is over.
+    change(mut s)
+    assert !has(mut s, "chat-turn-went-back-1") && !summary_of(mut s, 1)?.contains("Undone")
+}
+
+test "going back past a later request asks first, and undoes only what was agreed to" {
+    for (button, route, key) in [("chat-turn-before-btn-0", UNDO, "chat-going-before"), ("chat-turn-after-btn-0", RESTORE, "chat-going-after")] {
+        let s = two_changes()?
+        tap(mut s, button)?
+        look(mut s)
+        assert body_for(s, route) is .None && has(mut s, "chat-turn-going-back-0") && collect_texts(s.tree()).contains(s.app.desk.say(key))
+        tap(mut s, "chat-turn-going-back-no-0")?
+        look(mut s)
+        assert body_for(s, route) is .None && !has(mut s, "chat-turn-going-back-0")
+        tap(mut s, button)?
+        look(mut s)
+        tap(mut s, "chat-turn-going-back-yes-0")?
+        assert body_for(s, route) is .Some(_)
+        change(mut s)
+        let _ = told(mut s, .Answer { tag: if route == UNDO { TAG_UNDO_TURN } else { TAG_AFTER_TURN }, result: .Ok("{}") })
+        look(mut s)
+        assert !has(mut s, "chat-turn-going-back-0") && has(mut s, "chat-turn-went-back-0")
+        // The later request is undone either way, and the pressed one only by Before.
+        assert summary_of(mut s, 1)?.contains("Undone") && summary_of(mut s, 0)?.contains("Undone") == (route == UNDO)
+    }
+}
+
+test "an edit by hand after the last request is later work too" {
+    let s = two_changes()?
+    change(mut s)
+    tap(mut s, "chat-turn-before-btn-1")?
+    look(mut s)
+    assert body_for(s, UNDO) is .None && has(mut s, "chat-turn-going-back-1")
+}
+
+test "what was said about going back belongs to its own chat" {
+    let s = two_changes()?
+    tap(mut s, "chat-turn-before-btn-1")?
+    change(mut s)
+    let _ = told(mut s, .Answer { tag: TAG_UNDO_TURN, result: .Ok("{}") })
+    // Turns are numbered alike in every chat.
+    s.app.panels.chat.pane.select_loaded_thread(make_thread("chat-bbb", [changed("turn-1", 1, 1, 2), changed("turn-2", 2, 2, 3)]))
+    look(mut s)
+    assert !has(mut s, "chat-turn-went-back-1") && !summary_of(mut s, 1)?.contains("Undone")
+}
+
+test "a failed undo leaves the receipts as they were" {
+    let s = two_changes()?
+    tap(mut s, "chat-turn-before-btn-1")?
+    let _ = told(mut s, .Answer { tag: TAG_UNDO_TURN, result: .Err("no such version") })
+    assert !has(mut s, "chat-turn-went-back-1") && !summary_of(mut s, 1)?.contains("Undone") && has(mut s, "chat-error-banner")
+}
+
+test "nobody goes back under a text that isn't saved, from the chat, the versions or the command bar" {
+    let s = zonda_ui.panels.copy_docs.editor_stage("Come and see")?
+    s.app.panels.chat.pane.select_loaded_thread(make_thread("chat-aaa", [changed("turn-1", 1, 0, 1)]))
+    s.play("[{\"key\": \"${zonda_ui.panels.copy_docs.COPY_DOC_EDITOR_INPUT_KEY}\"}, {\"t\": 0.1, \"type\": \"type\", \"text\": \"!\", \"every\": 0.01}]")?
+    s.app.settle()
+    assert s.app.desk.has_unsaved_copy
+    let why = s.app.desk.say("time-travel-err-unsaved-copy-doc")
+    tap(mut s, "chat-tab-chat")?
+    look(mut s)
+    s.app.errands.clear()
+    tap(mut s, "chat-turn-before-btn-0")?
+    assert body_for(s, UNDO) is .None && pane_chat_error(s.app.panels.chat.pane) is .Some(says) && says.contains(why)
+
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+    let out = zonda_ui.Out.new()
+    zonda_ui.panels.time_travel.on(mut s.app.panels.time_travel, .Restore("snap-1"), s.app.desk, mut out, mut cmds)
+    zonda_ui.panels.palette.execute_action(.RestoreTimeTravelSnapshot { snapshot_id: "snap-1", label: "Before" }, [], s.app.desk, mut out, mut cmds)
+    let said: u64 = 0
+    for (_, ask) in out.take() {
+        assert !(ask is .Call { .. })
+        if ask is .Say(words) && words.contains(why) { said += 1 }
+    }
+    assert said == 2 && !s.app.panels.time_travel.restore_in_flight
+
+    // Once it is given up, going back works again.
+    s.app.panels.copy_docs.editor.revert_draft()
+    s.app.settle()
+    assert !s.app.desk.has_unsaved_copy
+    tap(mut s, "chat-turn-before-btn-0")?
+    assert body_for(s, UNDO) is .Some(_)
+}
+
+test "Escape keeps the later work, before it closes what lies over the canvas" {
+    let s = two_changes()?
+    tap(mut s, "chat-turn-before-btn-0")?
+    look(mut s)
+    s.app.desk.over_canvas = .Some(.Compare)
+    strike(mut s, "Escape")?
+    look(mut s)
+    assert !has(mut s, "chat-turn-going-back-0") && s.app.desk.over_canvas == .Some(.Compare) && body_for(s, UNDO) is .None
+}
+
+// ---- What an opened chat offers to choose from
+
+priv fn offers(model: str) -> zonda.acp.SessionConfigState {
+    zonda.acp.SessionConfigState { options: [zonda.acp.SessionConfigOption {
+        id: "model", name: "Model", category: .Model, mechanism: .ConfigOption, current_value: model.clone()
+        options: [zonda.acp.SessionConfigChoice { value: model.clone(), name: model.clone() }]
+    }] }
+}
+
+priv fn model_shown(s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> str {
+    if s.app.panels.chat.pane.active_session_config() is .Some(config) && config.model_option() is .Some(model) { model.current_value.clone() } else { "" }
+}
+
+/// What is asked once the daemon has answered with this chat, whose AI is `profile`.
+priv fn opened(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, id: str, profile: zonda.chats.AgentProfileKind) -> Vec<str> {
+    let thread = make_thread(id, [])
+    thread.profile = profile
+    let asks = told(mut s, .Answer { tag: TAG_GET, result: .Ok("{\"project_dir\":\"$TEST_PROJECT_DIR\",\"thread\":${std.json.encode(thread)}}") })
+    [body.clone() for ask in asks if ask is .Call { route, body: .Some(body), .. } && route == CHECK]
+}
+
+test "a chat of another AI never offers the models of the last one, and asks what its own offers" {
+    let s = make_stage("en")?
+    s.app.desk.launch.check_agents = true
+    // As with the mock agent, each chat keeps its own AI here.
+    s.app.desk.launch.chat_profile = .Some("mock")
+    s.app.panels.chat.pane.session_config.insert("claude-code", offers("claude-model"))
+    assert opened(mut s, "chat-aaa", .ClaudeCode).is_empty() && model_shown(s) == "claude-model"
+
+    let asked = opened(mut s, "chat-bbb", .Codex)
+    assert asked.len() == 1 && asked[0].contains("\"codex\"") && model_shown(s) == ""
+    s.app.panels.chat.pane.apply_agent_status_config(.Codex, .Some(offers("codex-model")), .None)
+    assert model_shown(s) == "codex-model"
+    // Both are known now.
+    assert opened(mut s, "chat-aaa", .ClaudeCode).is_empty() && model_shown(s) == "claude-model"
+    assert opened(mut s, "chat-bbb", .Codex).is_empty() && model_shown(s) == "codex-model"
+}
+
+test "also the chat that was to be opened anyway gets nothing from another AI" {
+    let pane = new_chat_pane(.ClaudeCode)
+    pane.set_preferred_thread_id(.Some("chat-bbb"))
+    pane.apply_session_config_update(offers("claude-model"))
+    let thread = make_thread("chat-bbb", [])
+    thread.profile = .Codex
+    pane.select_loaded_thread(move thread)
+    assert pane.active_session_config() is .None
+}
+
+// ---- The daemon can't be reached
+
+priv fn away() -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails { zonda.i18n.Error, zonda.doc.DocError } {
+    let s = two_changes()?
+    s.app.panels.chat.set_draft("Make it warmer")
+    s.app.panels.chat.pane.stage_local_files(["/tmp/a.png"])
+    s.app.take_in(.Disconnected { reason: "gone" })
+    s.app.errands.clear()
+    redrawn(mut s)
+    s
+}
+
+priv fn keeps_draft(s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> bool {
+    let chat = s.app.panels.chat
+    chat.composer_input == "Make it warmer" && chat.pane.staged_attachments_val.len() == 1 && chat.sending.is_empty() && chat.waiting.requests.is_empty()
+}
+
+test "Send can't be pressed while the daemon is away, and what was written stays" {
+    let s = away()?
+    assert s.get("chat-send-btn")?.disabled && s.get("chat-send-btn")?.help == .Some(s.app.desk.say("chat-send-offline"))
+    assert has(mut s, "chat-offline")
+    tap(mut s, "chat-send-btn")?
+    assert keeps_draft(s) && body_for(s, "/v1/chats/prompt") is .None
+}
+
+test "Reconnect asks for the daemon once, and Send works when it is back" {
+    let s = away()?
+    tap(mut s, "chat-reconnect-btn")?
+    redrawn(mut s)
+    assert body_for(s, "/v1/chats/list") is .Some(_) && s.get("chat-reconnect-btn")?.disabled
+    // It didn't come: that is said, and it can be tried again.
+    let _ = told(mut s, .Answer { tag: TAG_RECONNECT, result: .Err("loopback transport error: connection refused") })
+    assert has(mut s, "chat-error-banner") && !s.get("chat-reconnect-btn")?.disabled && keeps_draft(s)
+    s.app.desk.status = .Connected { pid: 11u32, port: 4201u16 }
+    let _ = told(mut s, .Connected)
+    assert !has(mut s, "chat-offline") && !s.get("chat-send-btn")?.disabled && keeps_draft(s)
+}
+
+test "Enter while the daemon is away looks for it, and sends nothing" {
+    let s = away()?
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+    let out = zonda_ui.Out.new()
+    for _ in 0u64..2 { on(mut s.app.panels.chat, .SubmitComposer, s.app.desk, mut out, mut cmds) }
+    let tags: Vec<str> = [tag.clone() for (_, ask) in out.take() if ask is .Call { tag, .. }]
+    assert tags == [TAG_RECONNECT] && keeps_draft(s)
+}
+
+// ---- The questions of an AI
+
+/// What the last request to `wanted` is called.
+priv fn tag_for(s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, wanted: str) -> str {
+    let found = ""
+    for e in s.app.errands { if e.ask is .Call { tag, route, .. } && route == wanted { found = tag.clone() } }
+    found
+}
+
+/// Presses the first answer, and says what the request is called.
+priv fn answer_it(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> str fails { probe.Refused } {
+    s.app.errands.clear()
+    s.app.panels.chat.is_question_new = false
+    redrawn(mut s)
+    tap(mut s, "chat-permission-option-0")?
+    redrawn(mut s)
+    tag_for(s, "/v1/chats/permission")
+}
+
+priv fn permission_ack(answered: bool) -> str { "{\"project_dir\":\"$TEST_PROJECT_DIR\",\"thread_id\":\"chat-aaa\",\"request_id\":\"perm-1\",\"answered\":$answered}" }
+
+test "a question comes back when its answer didn't arrive, and is over when it did" {
+    let s = asked_in("en", (1440.0, 900.0))?
+    let first = answer_it(mut s)?
+    assert first != "" && !has(mut s, "chat-permission-prompt")
+    let _ = told(mut s, .Answer { tag: first.clone(), result: .Err("loopback transport error: connection refused") })
+    assert has(mut s, "chat-permission-prompt") && has(mut s, "chat-error-banner")
+    let second = answer_it(mut s)?
+    assert second != first
+    let _ = told(mut s, .Refused { tag: second, project_dir: TEST_PROJECT_DIR })
+    assert has(mut s, "chat-permission-prompt")
+    let third = answer_it(mut s)?
+    let _ = told(mut s, .Answer { tag: third.clone(), result: .Ok(permission_ack(true)) })
+    assert !has(mut s, "chat-permission-prompt") && !s.app.panels.chat.pane.has_pending_permissions()
+    // Nothing is left that a late failure could bring back.
+    let _ = told(mut s, .Answer { tag: third, result: .Err("gone") })
+    assert !has(mut s, "chat-permission-prompt")
+}
+
+test "a question that the daemon knows nothing of is asked once more, and then no more" {
+    let s = asked_in("en", (1440.0, 900.0))?
+    let first = answer_it(mut s)?
+    let _ = told(mut s, .Answer { tag: first, result: .Ok(permission_ack(false)) })
+    assert has(mut s, "chat-permission-prompt") && s.app.panels.chat.refresh_pending == .Some("chat-aaa")
+    assert pane_chat_error(s.app.panels.chat.pane) == .Some(s.app.desk.say("chat-permission-not-taken"))
+    let second = answer_it(mut s)?
+    let _ = told(mut s, .Answer { tag: second, result: .Ok(permission_ack(false)) })
+    assert !has(mut s, "chat-permission-prompt")
+}
+
+test "a question whose turn ended while its answer was on its way stays away" {
+    let s = asked_in("en", (1440.0, 900.0))?
+    let tag = answer_it(mut s)?
+    let _ = told(mut s, .Live { event: .AgentEvent { project_dir: TEST_PROJECT_DIR, thread_id: "chat-aaa", turn_id: "turn-1", sequence: 1, event_json: zonda.acp.AgentEvent.encode_json(.TurnCompleted { stop_reason: .EndTurn }) } })
+    let _ = told(mut s, .Answer { tag, result: .Err("gone") })
+    assert !s.app.panels.chat.pane.has_pending_permissions()
+}
+
+test "an answer that came too late says nothing about answering again" {
+    // The turn ends meanwhile, or the daemon says for the second time that nobody waits.
+    let s = asked_in("en", (1440.0, 900.0))?
+    let tag = answer_it(mut s)?
+    s.app.panels.chat.pane.clear_permissions("chat-aaa", .Some("turn-1"))
+    let _ = told(mut s, .Answer { tag, result: .Ok(permission_ack(false)) })
+    assert pane_chat_error(s.app.panels.chat.pane) is .None && !has(mut s, "chat-permission-prompt")
+
+    let s = asked_in("en", (1440.0, 900.0))?
+    for is_last in [false, true] {
+        let tag = answer_it(mut s)?
+        s.app.panels.chat.pane.set_chat_error(.None)
+        let _ = told(mut s, .Answer { tag, result: .Ok(permission_ack(false)) })
+        assert pane_chat_error(s.app.panels.chat.pane) is .None == is_last
+    }
+}
+
+test "what became of an answer is not said in another chat, and doesn't read that one again" {
+    let s = asked_in("en", (1440.0, 900.0))?
+    let tag = answer_it(mut s)?
+    s.app.panels.chat.pane.select_loaded_thread(make_thread("chat-bbb", []))
+    let asks = told(mut s, .Answer { tag, result: .Ok(permission_ack(false)) })
+    assert pane_chat_error(s.app.panels.chat.pane) is .None && s.app.panels.chat.refresh_pending is .None && asks.is_empty()
+    // The question itself is there again, and says where it comes from.
+    assert has(mut s, "chat-global-permission-banner")
+}
+
+priv fn cancel_ack(chat: str, cancelled: bool) -> str { "{\"project_dir\":\"$TEST_PROJECT_DIR\",\"thread_id\":\"$chat\",\"cancelled\":$cancelled}" }
+
+test "a cancel that fails brings the questions back, and one that works doesn't" {
+    for how in ["error", "refused", "nonsense", "found nothing", "done"] {
+        let s = asked_in("en", (1440.0, 900.0))?
+        s.app.panels.chat.set_draft("And then a reel")
+        redrawn(mut s)
+        tap(mut s, "chat-cancel-btn")?
+        redrawn(mut s)
+        let tag = tag_for(s, "/v1/chats/cancel")
+        assert tag != "" && !has(mut s, "chat-permission-prompt")
+        let _ = told(mut s, match how {
+            "refused" => .Refused { tag, project_dir: TEST_PROJECT_DIR }
+            "error" => .Answer { tag, result: .Err("gone") }
+            "nonsense" => .Answer { tag, result: .Ok("{}") }
+            _ => .Answer { tag, result: .Ok(cancel_ack("chat-aaa", how == "done")) }
+        })
+        assert has(mut s, "chat-permission-prompt") == (how != "done")
+        assert s.app.panels.chat.composer_input == "And then a reel"
+    }
+}
+
+test "the cancels of two chats don't answer for each other" {
+    let s = asked_in("en", (1440.0, 900.0))?
+    tap(mut s, "chat-cancel-btn")?
+    let first = tag_for(s, "/v1/chats/cancel")
+    s.app.panels.chat.pane.select_loaded_thread(make_thread("chat-bbb", [make_turn("turn-1", 1u64, "Make a reel", "", .Running)]))
+    assert s.app.panels.chat.pane.push_permission_request("chat-bbb", "turn-1", four_answers())
+    redrawn(mut s)
+    tap(mut s, "chat-cancel-btn")?
+    let second = tag_for(s, "/v1/chats/cancel")
+    assert first != second && !s.app.panels.chat.pane.has_pending_permissions()
+    let _ = told(mut s, .Answer { tag: first, result: .Ok(cancel_ack("chat-aaa", true)) })
+    assert !s.app.panels.chat.pane.has_pending_permissions()
+    let _ = told(mut s, .Answer { tag: second, result: .Err("gone") })
+    assert has(mut s, "chat-permission-prompt") && pane_current_permission(s.app.panels.chat.pane) is .Some(one) && one.thread_id == "chat-bbb"
+}
+
+test "questions whose answers are on their way count among the most that are kept" {
+    let pane = new_chat_pane(.Mock)
+    for i in 0u64..MAX_PENDING_PERMISSIONS {
+        let one = four_answers()
+        one.request_id = "perm-$i"
+        assert pane.push_permission_request("chat-${i % 2}", "turn-1", one)
+    }
+    assert pane.hold_permissions("chat-0", .None, "a")
+    let more = four_answers()
+    more.request_id = "one more"
+    assert !pane.push_permission_request("chat-2", "turn-1", more)
+    assert pane.give_back_permissions("a") && pane.pending_permissions.len() == MAX_PENDING_PERMISSIONS
+    // An answered one makes room.
+    assert pane.hold_permissions("chat-0", .Some("perm-0"), "b")
+    pane.let_go_of_permissions("b")
+    assert pane.push_permission_request("chat-2", "turn-1", more) && pane.pending_permissions.len() == MAX_PENDING_PERMISSIONS
+}
+
+// ---- Names
+
+test "the id of a chat without a name shows nowhere" {
+    for (locale, name) in [("en", "New conversation"), ("es", "Conversación nueva")] {
+        for title in [Option<str>.None, .Some("  ")] {
+            let s = make_stage(locale)?
+            let thread = make_thread("chat-18f2a", [make_turn("turn-1", 1u64, "Hi", "Hello", .Completed)])
+            thread.title = title.clone()
+            s.app.panels.chat.pane.set_threads([titled("chat-18f2a", title, "2026-12-10T10:00:00Z", 1), titled("chat-99c1", title, "2026-12-10T10:00:00Z", 1)])
+            s.app.panels.chat.pane.select_loaded_thread(move thread)
+            assert s.app.panels.chat.pane.push_permission_request("chat-99c1", "turn-1", four_answers())
+            redrawn(mut s)
+            assert s.get("chat-name-btn")?.label == .Some(name.clone()) && has(mut s, "chat-global-permission-banner")
+            assert !collect_texts(s.tree()).contains("chat-18f2a") && !collect_texts(s.tree()).contains("chat-99c1")
+            tap(mut s, "chat-name-btn")?
+            look(mut s)
+            assert has(mut s, "chat-list") && !collect_texts(s.tree()).contains("chat-18f2a") && !collect_texts(s.tree()).contains("chat-99c1")
+        }
+    }
+}
+
+/// For the test that every word can be read: a chat that asks about going back, one that went back, and one that looks for
+/// the daemon.
+fn going_back_states(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, state: str) {
+    s.app.panels.chat.pane.select_loaded_thread(make_thread("chat-aaa", [changed("turn-1", 1, 1, 2), changed("turn-2", 2, 2, 3)]))
+    let revision = if s.app.desk.mirror is .Some(m) { m.revision } else { 0 }
+    match state {
+        "asks" => s.app.panels.chat.going_back = .Some(GoingBack { thread_id: "chat-aaa", turn_id: "turn-1", side: .Before })
+        "went back" => s.app.panels.chat.went_back = .Some(WentBack { thread_id: "chat-aaa", turn_id: "turn-1", side: .Before, revision, is_there: true, is_done: true })
+        _ => { s.app.desk.status = .Disconnected { reason: "gone" }; s.app.panels.chat.is_reconnecting = true }
+    }
+}
+
+test "a chat that goes back stops undo everywhere, and doesn't go back while something else does" {
+    let s = two_changes()?
+    s.app.desk.enabled_commands = ["edit.undo"]
+    s.app.panels.palette.restore_in_flight = true
+    s.app.settle()
+    look(mut s)
+    s.app.errands.clear()
+    assert s.get("chat-turn-before-btn-1")?.disabled
+    tap(mut s, "chat-turn-before-btn-1")?
+    assert body_for(s, UNDO) is .None
+    s.app.panels.palette.restore_in_flight = false
+    s.app.settle()
+    look(mut s)
+    tap(mut s, "chat-turn-before-btn-1")?
+    assert body_for(s, UNDO) is .Some(_) && s.app.desk.is_restoring && !s.app.desk.is_command_enabled("edit.undo")
+}

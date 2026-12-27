@@ -1,14 +1,12 @@
-#define _GNU_SOURCE
 #include "source.h"
 #include "../media_open/media_open.h"
 
 #include <limits.h>
-#include <pthread.h>
 #include <stdio.h>
 
 #define MAX_INVALID 64
 
-static pthread_once_t quiet_log_once = PTHREAD_ONCE_INIT;
+static zonda_once_t quiet_log_once = ZONDA_ONCE_INIT;
 static void quiet_av_log(void) { av_log_set_level(AV_LOG_QUIET); }
 
 // Rounds to the nearest tick, a half away from zero. False: it does not fit.
@@ -23,12 +21,12 @@ static bool to_ticks(int64_t pts, AVRational tb, int64_t *out) {
 void source_close(Source *s) {
     av_packet_free(&s->packet);
     avcodec_free_context(&s->dec);
-    avformat_close_input(&s->fmt);
+    media_close_mem(&s->fmt);
 }
 
-bool same_file(const struct stat *a, const struct stat *b) {
-    return a->st_dev == b->st_dev && a->st_ino == b->st_ino && a->st_size == b->st_size
-        && a->st_mtim.tv_sec == b->st_mtim.tv_sec && a->st_mtim.tv_nsec == b->st_mtim.tv_nsec;
+bool same_file(const zonda_file_id *a, const zonda_file_id *b) {
+    return a->dev == b->dev && a->ino == b->ino && a->size == b->size
+        && a->mtime_sec == b->mtime_sec && a->mtime_nsec == b->mtime_nsec;
 }
 
 // The stream to use, or -1. Cover art is a video stream to FFmpeg, but never to Zonda.
@@ -49,11 +47,7 @@ static bool find_start(Source *s, enum AVMediaType type) {
     return file < least || to_ticks(file, AV_TIME_BASE_Q, &s->start);
 }
 
-bool source_open(Source *s, const char *path, enum AVMediaType type, int threads) {
-    *s = (Source){ .packet = av_packet_alloc(), .gone = s->gone, .who = s->who, .job = s->job };
-    pthread_once(&quiet_log_once, quiet_av_log); // like Rust; what matters is printed below
-    char why[AV_ERROR_MAX_STRING_SIZE] = "";
-    int r = media_open(&s->fmt, path, why, sizeof(why));
+static bool source_init_opened(Source *s, const char *label, enum AVMediaType type, int threads, int r, const char *why) {
     if (r >= 0 && (s->stream = pick_stream(s->fmt, type)) >= 0) {
         const AVStream *st = s->fmt->streams[s->stream];
         const AVCodec *codec = avcodec_find_decoder(st->codecpar->codec_id);
@@ -67,10 +61,26 @@ bool source_open(Source *s, const char *path, enum AVMediaType type, int threads
         if (r >= 0 && s->packet && find_start(s, type)) return true;
         if (r >= 0) r = AVERROR(ERANGE);
     }
-    if (r < 0) fprintf(stderr, "player: %s: %s\n", path, why[0] ? why : av_err2str(r));
+    if (r < 0) fprintf(stderr, "player: %s: %s\n", label, why[0] ? why : av_err2str(r));
     s->error = r < 0 ? r : AVERROR_STREAM_NOT_FOUND;
     source_close(s);
     return false;
+}
+
+bool source_open(Source *s, const char *path, enum AVMediaType type, int threads) {
+    *s = (Source){ .packet = av_packet_alloc(), .gone = s->gone, .who = s->who, .job = s->job };
+    zonda_once(&quiet_log_once, quiet_av_log); // like Rust; what matters is printed below
+    char why[AV_ERROR_MAX_STRING_SIZE] = "";
+    int r = media_open(&s->fmt, path, why, sizeof(why));
+    return source_init_opened(s, path, type, threads, r, why);
+}
+
+bool source_open_mem(Source *s, const uint8_t *data, size_t len, enum AVMediaType type, int threads) {
+    *s = (Source){ .packet = av_packet_alloc(), .gone = s->gone, .who = s->who, .job = s->job };
+    zonda_once(&quiet_log_once, quiet_av_log);
+    char why[AV_ERROR_MAX_STRING_SIZE] = "";
+    int r = media_open_mem(&s->fmt, data, len, why, sizeof(why));
+    return source_init_opened(s, "<memory>", type, threads, r, why);
 }
 
 bool source_seek(Source *s, int64_t at) {
@@ -170,6 +180,13 @@ static bool fit_resampler(Decoding *d, AVFrame *f) {
 
 bool decoding_open(Decoding *d, const char *path) {
     if (!source_open(&d->src, path, AVMEDIA_TYPE_AUDIO, 0)) return false;
+    int64_t target = d->from * SAMPLE_TICKS - (d->early ? d->early : TICKS / 10);
+    d->seeked = target > 0 && source_seek(&d->src, target);
+    return true;
+}
+
+bool decoding_open_mem(Decoding *d, const uint8_t *data, size_t len) {
+    if (!source_open_mem(&d->src, data, len, AVMEDIA_TYPE_AUDIO, 0)) return false;
     int64_t target = d->from * SAMPLE_TICKS - (d->early ? d->early : TICKS / 10);
     d->seeked = target > 0 && source_seek(&d->src, target);
     return true;
